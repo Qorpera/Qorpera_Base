@@ -2634,7 +2634,10 @@ describe("unified agents, the retired Members surface, and Thetaband orchestrati
 		);
 		await store.load();
 		await store.openSurface(inboxSurface.slug);
-		const view = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, inboxSurface.slug);
+		const view = new SurfaceView(
+			{ store, mount: () => undefined, openMigration: () => undefined },
+			inboxSurface.slug,
+		);
 		document.body.append(view.el);
 		try {
 			await flush();
