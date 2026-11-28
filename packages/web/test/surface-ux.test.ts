@@ -3629,6 +3629,7 @@ describe("a website's rail row", () => {
 		scroll.scrollTop = 0;
 		const dock = document.createElement("div");
 		dock.className = "rail-dock";
+		let scrollClientHeight = 800;
 		let dockHeight = 88;
 		const rect = (topPx: number, height: number): DOMRect =>
 			({
@@ -3642,8 +3643,9 @@ describe("a website's rail row", () => {
 				y: topPx,
 				toJSON: () => ({}),
 			}) as DOMRect;
-		scroll.getBoundingClientRect = () => rect(0, 800);
-		dock.getBoundingClientRect = () => rect(800 - dockHeight, dockHeight);
+		Object.defineProperty(scroll, "clientHeight", { get: () => scrollClientHeight, configurable: true });
+		scroll.getBoundingClientRect = () => rect(0, scrollClientHeight);
+		dock.getBoundingClientRect = () => rect(scrollClientHeight - dockHeight, dockHeight);
 		const ac = new AbortController();
 		const rail = new SurfaceRail(store, COMPANY, ac.signal);
 		scroll.append(rail.el, dock);
@@ -3670,6 +3672,14 @@ describe("a website's rail row", () => {
 			dockHeight = 376;
 			dockResizeCallback!();
 			expect(scroll.scrollTop).toBe(0);
+
+			scrollClientHeight = 1160;
+			dockHeight = 88;
+			dockResizeCallback!();
+			bottomRow.getBoundingClientRect = () => rect(700 - scroll.scrollTop, 80);
+			scrollClientHeight = 772;
+			dockResizeCallback!();
+			expect(scroll.scrollTop).toBe(104);
 
 			ac.abort();
 			expect(disconnected).toBeGreaterThan(0);
