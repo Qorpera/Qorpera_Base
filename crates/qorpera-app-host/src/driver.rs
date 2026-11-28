@@ -371,11 +371,22 @@ struct LxdEnvelope {
 #[derive(Debug, Clone, Deserialize)]
 struct LxdInstanceInfo {
     #[serde(default)]
+    name: String,
+    #[serde(default)]
     status: String,
     #[serde(default)]
     config: HashMap<String, String>,
     #[serde(default)]
+    expanded_config: HashMap<String, String>,
+    #[serde(default)]
     devices: HashMap<String, HashMap<String, String>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WebAppBudget {
+    pub max_containers: usize,
+    pub max_memory_bytes: u64,
+    pub max_running_cpu_millis: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -584,6 +595,25 @@ impl LxdUnixClient {
         let info: LxdInstanceInfo = serde_json::from_value(env.metadata)
             .map_err(|e| format!("lxd_instance_metadata_invalid: {e}"))?;
         Ok(Some(info))
+    }
+
+    async fn list_instances(&self, project: &str) -> Result<Vec<LxdInstanceInfo>, String> {
+        let path = if project.is_empty() || project == "default" {
+            "/1.0/instances?recursion=1".to_string()
+        } else {
+            format!(
+                "/1.0/instances?project={}&recursion=1",
+                encode_uri_component(project)
+            )
+        };
+        let (status, env) = self
+            .request_json(Method::GET, &path, None, LXD_CONTROL_TIMEOUT)
+            .await?;
+        if status.as_u16() >= 400 || env.kind == "error" {
+            return Err(format!("lxd_list_instances_error: {}", env.error));
+        }
+        serde_json::from_value(env.metadata)
+            .map_err(|e| format!("lxd_list_instances_invalid: {e}"))
     }
 
     async fn get_instance_status(&self, project: &str, name: &str) -> Result<Option<String>, String> {
@@ -836,7 +866,9 @@ pub struct LxdAppDriver {
     pub socket_path: PathBuf,
     pub oci_registry_scheme: Option<String>,
     pub oci_import: Option<OciImportConfig>,
+    pub budget: Option<WebAppBudget>,
     oci_locks: Arc<OciImportLocks>,
+    budget_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl LxdAppDriver {
@@ -862,12 +894,19 @@ impl LxdAppDriver {
             socket_path,
             oci_registry_scheme: None,
             oci_import: None,
+            budget: None,
             oci_locks: Arc::new(OciImportLocks::new()),
+            budget_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
     pub fn with_oci_import(mut self, config: OciImportConfig) -> Self {
         self.oci_import = Some(config);
+        self
+    }
+
+    pub fn with_budget(mut self, budget: WebAppBudget) -> Self {
+        self.budget = Some(budget);
         self
     }
 
@@ -903,29 +942,43 @@ impl AppRuntimeDriver for LxdAppDriver {
         let oci_scheme = self.oci_registry_scheme.clone();
         let oci_import = self.oci_import.clone();
         let oci_locks = Arc::clone(&self.oci_locks);
+        let budget = self.budget;
+        let budget_lock = Arc::clone(&self.budget_lock);
         Box::pin(async move {
             let image = spec
                 .oci_image_ref
                 .clone()
                 .ok_or_else(|| "lxd driver requires oci_image_ref".to_string())?;
+            if spec.memory_mb == 0 {
+                return Err("lxd driver requires memory_mb >= 1".to_string());
+            }
             let cname = Self::container_name(&spec.deployment_id);
             let cpu_cores = spec.vcpu_limit.ceil().max(1.0) as u32;
+            let target_cpu_millis = u64::from(cpu_cores).saturating_mul(1000);
+            let target_memory_bytes = u64::from(spec.memory_mb).saturating_mul(1024 * 1024);
+            let expected_memory = format!("{}MiB", spec.memory_mb);
+            let expected_cpu = cpu_cores.to_string();
 
             let existing = client.get_instance(&project, &cname).await?;
 
             let active_port = match existing {
                 None => {
+                    if let Some(b) = budget {
+                        check_web_app_budget(
+                            &client,
+                            &project,
+                            b,
+                            &cname,
+                            target_cpu_millis,
+                            target_memory_bytes,
+                        )
+                        .await?;
+                    }
                     let mut config = serde_json::Map::new();
                     config.insert("security.nesting".to_string(), serde_json::json!("false"));
                     config.insert("security.privileged".to_string(), serde_json::json!("false"));
-                    config.insert(
-                        "limits.memory".to_string(),
-                        serde_json::json!(format!("{}MiB", spec.memory_mb)),
-                    );
-                    config.insert(
-                        "limits.cpu".to_string(),
-                        serde_json::json!(cpu_cores.to_string()),
-                    );
+                    config.insert("limits.memory".to_string(), serde_json::json!(expected_memory));
+                    config.insert("limits.cpu".to_string(), serde_json::json!(expected_cpu));
                     config.insert(
                         "limits.processes".to_string(),
                         serde_json::json!(spec.pids_limit.to_string()),
@@ -974,6 +1027,22 @@ impl AppRuntimeDriver for LxdAppDriver {
                         raw_source
                     };
 
+                    let _budget_guard = if let Some(b) = budget {
+                        let guard = budget_lock.lock().await;
+                        check_web_app_budget(
+                            &client,
+                            &project,
+                            b,
+                            &cname,
+                            target_cpu_millis,
+                            target_memory_bytes,
+                        )
+                        .await?;
+                        Some(guard)
+                    } else {
+                        None
+                    };
+
                     let create_payload = serde_json::json!({
                         "name": cname,
                         "type": "container",
@@ -997,22 +1066,40 @@ impl AppRuntimeDriver for LxdAppDriver {
                     spec.port
                 }
                 Some(info) if info.status.eq_ignore_ascii_case("running") => {
+                    let needs_limit_patch = container_limits_differ(&info, &expected_memory, &expected_cpu);
                     if let Some(existing_port) = extract_bound_port(&info, &bind_ip) {
-                        logs.push(
-                            &spec.deployment_id,
-                            "system",
-                            format!("reattached running lxd container {cname} on {bind_ip}:{existing_port}"),
-                        );
-                        return Ok(AppInstanceHandle {
-                            deployment_id: spec.deployment_id,
-                            upstream_addr: format!("{bind_ip}:{existing_port}"),
-                            runtime_id: cname,
-                        });
+                        if !needs_limit_patch {
+                            logs.push(
+                                &spec.deployment_id,
+                                "system",
+                                format!("reattached running lxd container {cname} on {bind_ip}:{existing_port}"),
+                            );
+                            return Ok(AppInstanceHandle {
+                                deployment_id: spec.deployment_id,
+                                upstream_addr: format!("{bind_ip}:{existing_port}"),
+                                runtime_id: cname,
+                            });
+                        }
                     }
+                    let _budget_guard = if let Some(b) = budget {
+                        let guard = budget_lock.lock().await;
+                        check_web_app_budget(
+                            &client,
+                            &project,
+                            b,
+                            &cname,
+                            target_cpu_millis,
+                            target_memory_bytes,
+                        )
+                        .await?;
+                        Some(guard)
+                    } else {
+                        None
+                    };
                     client
                         .set_instance_state(&project, &cname, "stop", true, LXD_FREEZE_WAIT_SECS)
                         .await?;
-                    let patch_payload = build_port_patch(&bind_ip, spec.port);
+                    let patch_payload = build_instance_patch(&bind_ip, spec.port, &expected_memory, &expected_cpu);
                     client
                         .patch_instance(&project, &cname, patch_payload, LXD_STATE_WAIT_SECS)
                         .await?;
@@ -1022,25 +1109,43 @@ impl AppRuntimeDriver for LxdAppDriver {
                     spec.port
                 }
                 Some(info) if info.status.eq_ignore_ascii_case("frozen") => {
-                    if let Some(existing_port) = extract_bound_port(&info, &bind_ip) {
-                        client
-                            .set_instance_state(&project, &cname, "unfreeze", false, LXD_FREEZE_WAIT_SECS)
-                            .await?;
-                        logs.push(
-                            &spec.deployment_id,
-                            "system",
-                            format!("unfroze lxd container {cname} on {bind_ip}:{existing_port}"),
-                        );
-                        return Ok(AppInstanceHandle {
-                            deployment_id: spec.deployment_id,
-                            upstream_addr: format!("{bind_ip}:{existing_port}"),
-                            runtime_id: cname,
-                        });
+                    let needs_limit_patch = container_limits_differ(&info, &expected_memory, &expected_cpu);
+                    let _budget_guard = if let Some(b) = budget {
+                        let guard = budget_lock.lock().await;
+                        check_web_app_budget(
+                            &client,
+                            &project,
+                            b,
+                            &cname,
+                            target_cpu_millis,
+                            target_memory_bytes,
+                        )
+                        .await?;
+                        Some(guard)
+                    } else {
+                        None
+                    };
+                    if !needs_limit_patch {
+                        if let Some(existing_port) = extract_bound_port(&info, &bind_ip) {
+                            client
+                                .set_instance_state(&project, &cname, "unfreeze", false, LXD_FREEZE_WAIT_SECS)
+                                .await?;
+                            logs.push(
+                                &spec.deployment_id,
+                                "system",
+                                format!("unfroze lxd container {cname} on {bind_ip}:{existing_port}"),
+                            );
+                            return Ok(AppInstanceHandle {
+                                deployment_id: spec.deployment_id,
+                                upstream_addr: format!("{bind_ip}:{existing_port}"),
+                                runtime_id: cname,
+                            });
+                        }
                     }
                     client
                         .set_instance_state(&project, &cname, "stop", true, LXD_FREEZE_WAIT_SECS)
                         .await?;
-                    let patch_payload = build_port_patch(&bind_ip, spec.port);
+                    let patch_payload = build_instance_patch(&bind_ip, spec.port, &expected_memory, &expected_cpu);
                     client
                         .patch_instance(&project, &cname, patch_payload, LXD_STATE_WAIT_SECS)
                         .await?;
@@ -1050,15 +1155,44 @@ impl AppRuntimeDriver for LxdAppDriver {
                     spec.port
                 }
                 Some(info) => {
+                    let needs_limit_patch = container_limits_differ(&info, &expected_memory, &expected_cpu);
+                    let _budget_guard = if let Some(b) = budget {
+                        let guard = budget_lock.lock().await;
+                        check_web_app_budget(
+                            &client,
+                            &project,
+                            b,
+                            &cname,
+                            target_cpu_millis,
+                            target_memory_bytes,
+                        )
+                        .await?;
+                        Some(guard)
+                    } else {
+                        None
+                    };
                     let chosen_port = match extract_bound_port(&info, &bind_ip) {
+                        Some(existing_port)
+                            if !needs_limit_patch
+                                && (existing_port == spec.port
+                                    || is_loopback_port_available(&bind_ip, existing_port)) =>
+                        {
+                            existing_port
+                        }
                         Some(existing_port)
                             if existing_port == spec.port
                                 || is_loopback_port_available(&bind_ip, existing_port) =>
                         {
+                            let patch_payload =
+                                build_instance_patch(&bind_ip, existing_port, &expected_memory, &expected_cpu);
+                            client
+                                .patch_instance(&project, &cname, patch_payload, LXD_STATE_WAIT_SECS)
+                                .await?;
                             existing_port
                         }
                         _ => {
-                            let patch_payload = build_port_patch(&bind_ip, spec.port);
+                            let patch_payload =
+                                build_instance_patch(&bind_ip, spec.port, &expected_memory, &expected_cpu);
                             client
                                 .patch_instance(&project, &cname, patch_payload, LXD_STATE_WAIT_SECS)
                                 .await?;
@@ -1133,7 +1267,30 @@ impl AppRuntimeDriver for LxdAppDriver {
         let project = self.project.clone();
         let client = LxdUnixClient::new(self.socket_path.clone());
         let cname = Self::container_name(deployment_id);
+        let budget = self.budget;
+        let budget_lock = Arc::clone(&self.budget_lock);
         Box::pin(async move {
+            let _budget_guard = if let Some(b) = budget {
+                let guard = budget_lock.lock().await;
+                let info = client
+                    .get_instance(&project, &cname)
+                    .await?
+                    .ok_or_else(|| format!("lxd_instance_not_found: {cname}"))?;
+                let target_cpu_millis = parse_instance_cpu_millis(&info)?;
+                let target_memory_bytes = parse_instance_memory_bytes(&info)?;
+                check_web_app_budget(
+                    &client,
+                    &project,
+                    b,
+                    &cname,
+                    target_cpu_millis,
+                    target_memory_bytes,
+                )
+                .await?;
+                Some(guard)
+            } else {
+                None
+            };
             client
                 .set_instance_state(&project, &cname, "unfreeze", false, LXD_FREEZE_WAIT_SECS)
                 .await
@@ -1153,10 +1310,125 @@ impl AppRuntimeDriver for LxdAppDriver {
     }
 }
 
-fn build_port_patch(bind_ip: &str, port: u16) -> serde_json::Value {
+fn container_limits_differ(info: &LxdInstanceInfo, expected_memory: &str, expected_cpu: &str) -> bool {
+    info.config.get("limits.memory").map(|s| s.as_str()) != Some(expected_memory)
+        || info.config.get("limits.cpu").map(|s| s.as_str()) != Some(expected_cpu)
+}
+
+fn parse_instance_cpu_millis(info: &LxdInstanceInfo) -> Result<u64, String> {
+    let raw = info
+        .expanded_config
+        .get("limits.cpu")
+        .or_else(|| info.config.get("limits.cpu"))
+        .map(|s| s.as_str())
+        .ok_or_else(|| format!("web_app_budget_unreadable_instance: missing limits.cpu on {}", info.name))?;
+    let cores: u64 = raw
+        .parse()
+        .ok()
+        .filter(|&n| (1..=1024).contains(&n))
+        .ok_or_else(|| format!("web_app_budget_unreadable_instance: invalid limits.cpu {raw} on {}", info.name))?;
+    Ok(cores.saturating_mul(1000))
+}
+
+fn parse_lxd_memory_bytes_conservative(raw: &str) -> Option<u64> {
+    if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
+        return raw.parse::<u64>().ok().filter(|&n| n >= 1);
+    }
+    let (digits, mult): (&str, u64) = if let Some(d) = raw.strip_suffix("KiB").or_else(|| raw.strip_suffix("KB")) {
+        (d, 1024)
+    } else if let Some(d) = raw.strip_suffix("MiB").or_else(|| raw.strip_suffix("MB")) {
+        (d, 1024 * 1024)
+    } else if let Some(d) = raw.strip_suffix("GiB").or_else(|| raw.strip_suffix("GB")) {
+        (d, 1024 * 1024 * 1024)
+    } else if let Some(d) = raw.strip_suffix("TiB").or_else(|| raw.strip_suffix("TB")) {
+        (d, 1024_u64 * 1024 * 1024 * 1024)
+    } else {
+        return None;
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let count = digits.parse::<u64>().ok().filter(|&n| n >= 1)?;
+    count.checked_mul(mult)
+}
+
+fn parse_instance_memory_bytes(info: &LxdInstanceInfo) -> Result<u64, String> {
+    let raw = info
+        .expanded_config
+        .get("limits.memory")
+        .or_else(|| info.config.get("limits.memory"))
+        .map(|s| s.as_str())
+        .ok_or_else(|| format!("web_app_budget_unreadable_instance: missing limits.memory on {}", info.name))?;
+    parse_lxd_memory_bytes_conservative(raw)
+        .ok_or_else(|| format!("web_app_budget_unreadable_instance: invalid limits.memory {raw} on {}", info.name))
+}
+
+async fn check_web_app_budget(
+    client: &LxdUnixClient,
+    project: &str,
+    budget: WebAppBudget,
+    target_name: &str,
+    target_cpu_millis: u64,
+    target_memory_bytes: u64,
+) -> Result<(), String> {
+    if target_cpu_millis > budget.max_running_cpu_millis {
+        return Err(format!(
+            "web_app_budget_exceeded: requested cpu {target_cpu_millis}m exceeds limit {}m",
+            budget.max_running_cpu_millis
+        ));
+    }
+    if target_memory_bytes > budget.max_memory_bytes {
+        return Err(format!(
+            "web_app_budget_exceeded: requested memory {target_memory_bytes} exceeds limit {}",
+            budget.max_memory_bytes
+        ));
+    }
+    let instances = client.list_instances(project).await?;
+    let mut other_count: usize = 0;
+    let mut other_memory: u64 = 0;
+    let mut other_running_cpu: u64 = 0;
+    for inst in &instances {
+        if inst.name == target_name {
+            continue;
+        }
+        other_count = other_count.saturating_add(1);
+        other_memory = other_memory.saturating_add(parse_instance_memory_bytes(inst)?);
+        let suspended =
+            inst.status.eq_ignore_ascii_case("stopped") || inst.status.eq_ignore_ascii_case("frozen");
+        if !suspended {
+            other_running_cpu = other_running_cpu.saturating_add(parse_instance_cpu_millis(inst)?);
+        }
+    }
+    if other_count.saturating_add(1) > budget.max_containers {
+        return Err(format!(
+            "web_app_budget_exceeded: container count {} exceeds limit {}",
+            other_count.saturating_add(1),
+            budget.max_containers
+        ));
+    }
+    if other_memory.saturating_add(target_memory_bytes) > budget.max_memory_bytes {
+        return Err(format!(
+            "web_app_budget_exceeded: total memory {} exceeds limit {}",
+            other_memory.saturating_add(target_memory_bytes),
+            budget.max_memory_bytes
+        ));
+    }
+    if other_running_cpu.saturating_add(target_cpu_millis) > budget.max_running_cpu_millis {
+        return Err(format!(
+            "web_app_budget_exceeded: running cpu {}m exceeds limit {}m",
+            other_running_cpu.saturating_add(target_cpu_millis),
+            budget.max_running_cpu_millis
+        ));
+    }
+    Ok(())
+}
+
+fn build_instance_patch(bind_ip: &str, port: u16, memory_limit: &str, cpu_limit: &str) -> serde_json::Value {
     serde_json::json!({
         "config": {
             "environment.PORT": port.to_string(),
+            "limits.memory": memory_limit,
+            "limits.cpu": cpu_limit,
         },
         "devices": {
             "http-ingress": {

@@ -2145,3 +2145,269 @@ async fn stop_with_mismatched_expected_upstream_leaves_replacement_running() {
 
     manager.shutdown_all().await;
 }
+
+#[tokio::test]
+async fn lxd_driver_enforces_web_app_budget_and_patches_legacy_mb_limits() {
+    use http::Response;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use qorpera_app_host::driver::WebAppBudget;
+
+    struct MockInst {
+        status: String,
+        config: HashMap<String, String>,
+        devices: HashMap<String, HashMap<String, String>>,
+    }
+    struct MockLxdState {
+        containers: HashMap<String, MockInst>,
+        create_calls: AtomicUsize,
+        patch_calls: AtomicUsize,
+        unfreeze_calls: AtomicUsize,
+    }
+
+    let state = Arc::new(Mutex::new(MockLxdState {
+        containers: HashMap::new(),
+        create_calls: AtomicUsize::new(0),
+        patch_calls: AtomicUsize::new(0),
+        unfreeze_calls: AtomicUsize::new(0),
+    }));
+
+    let sock_path = PathBuf::from(format!("/tmp/qlxd-budget-test-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&sock_path);
+    let unix_listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+    let state_srv = Arc::clone(&state);
+    let srv_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = unix_listener.accept().await else {
+                break;
+            };
+            let st = Arc::clone(&state_srv);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let st_req = Arc::clone(&st);
+                    async move {
+                        let method = req.method().clone();
+                        let path = req.uri().path().to_string();
+                        let body_bytes = req.into_body().collect().await.unwrap().to_bytes();
+                        let json_reply = |code: StatusCode, v: serde_json::Value| {
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(code)
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::from(v.to_string())))
+                                    .unwrap(),
+                            )
+                        };
+
+                        if method == Method::GET && path == "/1.0/instances" {
+                            let guard = st_req.lock().unwrap();
+                            let list: Vec<serde_json::Value> = guard
+                                .containers
+                                .iter()
+                                .map(|(name, c)| {
+                                    serde_json::json!({
+                                        "name": name,
+                                        "status": c.status,
+                                        "config": c.config,
+                                        "expanded_config": c.config,
+                                        "devices": c.devices,
+                                    })
+                                })
+                                .collect();
+                            return json_reply(
+                                StatusCode::OK,
+                                serde_json::json!({ "type": "sync", "status_code": 200, "metadata": list }),
+                            );
+                        }
+
+                        if method == Method::POST && path == "/1.0/instances" {
+                            let val: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+                            let name = val["name"].as_str().unwrap().to_string();
+                            let config: HashMap<String, String> =
+                                serde_json::from_value(val["config"].clone()).unwrap();
+                            let devices: HashMap<String, HashMap<String, String>> =
+                                serde_json::from_value(val["devices"].clone()).unwrap();
+                            let mut guard = st_req.lock().unwrap();
+                            guard.create_calls.fetch_add(1, Ordering::SeqCst);
+                            guard.containers.insert(
+                                name,
+                                MockInst {
+                                    status: "Stopped".to_string(),
+                                    config,
+                                    devices,
+                                },
+                            );
+                            return json_reply(
+                                StatusCode::OK,
+                                serde_json::json!({ "type": "sync", "status_code": 200, "metadata": {} }),
+                            );
+                        }
+
+                        if let Some(rest) = path.strip_prefix("/1.0/instances/") {
+                            if let Some(name) = rest.strip_suffix("/state") {
+                                if method == Method::PUT {
+                                    let val: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+                                    let action = val["action"].as_str().unwrap();
+                                    let mut guard = st_req.lock().unwrap();
+                                    let Some(c) = guard.containers.get_mut(name) else {
+                                        return json_reply(
+                                            StatusCode::NOT_FOUND,
+                                            serde_json::json!({ "type": "error", "status_code": 404, "error": "not found" }),
+                                        );
+                                    };
+                                    match action {
+                                        "start" => c.status = "Running".to_string(),
+                                        "stop" => c.status = "Stopped".to_string(),
+                                        "freeze" => c.status = "Frozen".to_string(),
+                                        "unfreeze" => {
+                                            guard.unfreeze_calls.fetch_add(1, Ordering::SeqCst);
+                                            c.status = "Running".to_string();
+                                        }
+                                        _ => {}
+                                    }
+                                    return json_reply(
+                                        StatusCode::OK,
+                                        serde_json::json!({ "type": "sync", "status_code": 200, "metadata": {} }),
+                                    );
+                                }
+                            } else if method == Method::GET {
+                                let guard = st_req.lock().unwrap();
+                                return match guard.containers.get(rest) {
+                                    Some(c) => json_reply(
+                                        StatusCode::OK,
+                                        serde_json::json!({
+                                            "type": "sync",
+                                            "status_code": 200,
+                                            "metadata": {
+                                                "name": rest,
+                                                "status": c.status,
+                                                "config": c.config,
+                                                "expanded_config": c.config,
+                                                "devices": c.devices,
+                                            }
+                                        }),
+                                    ),
+                                    None => json_reply(
+                                        StatusCode::NOT_FOUND,
+                                        serde_json::json!({ "type": "error", "status_code": 404, "error": "not found" }),
+                                    ),
+                                };
+                            } else if method == Method::PATCH {
+                                let val: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+                                let mut guard = st_req.lock().unwrap();
+                                guard.patch_calls.fetch_add(1, Ordering::SeqCst);
+                                if let Some(c) = guard.containers.get_mut(rest) {
+                                    if let Some(cfg) = val["config"].as_object() {
+                                        for (k, v) in cfg {
+                                            if let Some(s) = v.as_str() {
+                                                c.config.insert(k.clone(), s.to_string());
+                                            }
+                                        }
+                                    }
+                                    if let Some(devs) = val["devices"].as_object() {
+                                        for (k, v) in devs {
+                                            if let Ok(m) = serde_json::from_value(v.clone()) {
+                                                c.devices.insert(k.clone(), m);
+                                            }
+                                        }
+                                    }
+                                }
+                                return json_reply(
+                                    StatusCode::OK,
+                                    serde_json::json!({ "type": "sync", "status_code": 200, "metadata": {} }),
+                                );
+                            }
+                        }
+                        json_reply(
+                            StatusCode::NOT_FOUND,
+                            serde_json::json!({ "type": "error", "status_code": 404, "error": "not found" }),
+                        )
+                    }
+                });
+                let _ = http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+
+    let driver = LxdAppDriver::with_socket_path(
+        "qorpera-web-apps".to_string(),
+        "qorpera-web-apps-egress".to_string(),
+        "127.0.0.1".to_string(),
+        sock_path.clone(),
+    )
+    .with_budget(WebAppBudget {
+        max_containers: 2,
+        max_memory_bytes: 1024 * 1024 * 1024,
+        max_running_cpu_millis: 1000,
+    });
+    let logs = Arc::new(LogRingBuffer::new(64, 16 * 1024));
+    let spec = |id: &str, port: u16, mem_mb: u32, vcpu: f32| AppLaunchSpec {
+        deployment_id: id.to_string(),
+        site_id: "site-budget".to_string(),
+        oci_image_ref: Some("a".repeat(64)),
+        command: None,
+        port,
+        health_path: "/health".to_string(),
+        memory_mb: mem_mb,
+        vcpu_limit: vcpu,
+        pids_limit: 256,
+        env: HashMap::new(),
+    };
+
+    driver
+        .start(spec("dep-a", 41001, 512, 1.0), Arc::clone(&logs))
+        .await
+        .unwrap();
+
+    let err_cpu = driver
+        .start(spec("dep-b", 41002, 512, 1.0), Arc::clone(&logs))
+        .await
+        .unwrap_err();
+    assert!(err_cpu.contains("web_app_budget_exceeded"), "got {err_cpu}");
+    assert_eq!(state.lock().unwrap().create_calls.load(Ordering::SeqCst), 1);
+
+    driver.freeze("dep-a").await.unwrap();
+    driver
+        .start(spec("dep-b", 41002, 512, 1.0), Arc::clone(&logs))
+        .await
+        .unwrap();
+    assert_eq!(state.lock().unwrap().create_calls.load(Ordering::SeqCst), 2);
+
+    let err_unfreeze = driver.unfreeze("dep-a").await.unwrap_err();
+    assert!(err_unfreeze.contains("web_app_budget_exceeded"), "got {err_unfreeze}");
+    assert_eq!(state.lock().unwrap().unfreeze_calls.load(Ordering::SeqCst), 0);
+
+    driver.stop("dep-b").await.unwrap();
+    let err_count = driver
+        .start(spec("dep-c", 41003, 256, 1.0), Arc::clone(&logs))
+        .await
+        .unwrap_err();
+    assert!(err_count.contains("web_app_budget_exceeded"), "got {err_count}");
+    assert_eq!(state.lock().unwrap().create_calls.load(Ordering::SeqCst), 2);
+
+    {
+        let mut guard = state.lock().unwrap();
+        guard
+            .containers
+            .get_mut("qapp-dep-b")
+            .unwrap()
+            .config
+            .insert("limits.memory".to_string(), "512MB".to_string());
+    }
+    driver
+        .start(spec("dep-b", 41002, 512, 1.0), Arc::clone(&logs))
+        .await
+        .unwrap();
+    {
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.patch_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            guard.containers.get("qapp-dep-b").unwrap().config.get("limits.memory").map(String::as_str),
+            Some("512MiB")
+        );
+    }
+
+    srv_task.abort();
+    let _ = std::fs::remove_file(&sock_path);
+}
