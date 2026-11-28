@@ -1382,8 +1382,13 @@ describe("AppWorkbenchView", () => {
 			lastPublishError: "APP_HOST_DEPLOY_FAILED_422",
 			publishBeingFixed: false,
 		});
-		const track = session(
-			[
+		const track = session([], {
+			id: SESSION,
+			surfaceId: failedSurface.id,
+			title: "Hybrid config",
+			state: "ready",
+			openChangeCount: 2,
+			changes: [
 				change(CHANGES[0], 1, "staged", {
 					sessionId: SESSION,
 					surfaceId: failedSurface.id,
@@ -1397,14 +1402,7 @@ describe("AppWorkbenchView", () => {
 					diffStats: { filesChanged: 2, additions: 14, deletions: 3 },
 				}),
 			],
-			{
-				id: SESSION,
-				surfaceId: failedSurface.id,
-				title: "Hybrid config",
-				state: "ready",
-				openChangeCount: 2,
-			},
-		);
+		});
 		const client = fakeClient({
 			listSurfaces: vi.fn(async () => [failedSurface]),
 			getSurfaceWorkspace: vi.fn(async () => workspace([track], { surface: failedSurface })),
