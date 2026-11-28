@@ -216,11 +216,16 @@ function changeStatusBadge(change: SurfaceChangeUnit): HTMLElement {
 function diffStatsLabel(change: SurfaceChangeUnit): string {
 	if (!change.diffStats) return "";
 	const { filesChanged, additions, deletions } = change.diffStats;
-	return t("{files} files · +{added} / -{removed}", {
-		files: filesChanged,
-		added: additions,
-		removed: deletions,
-	});
+	return filesChanged === 1
+		? t("1 file · +{added} / -{removed}", {
+				added: additions,
+				removed: deletions,
+			})
+		: t("{files} files · +{added} / -{removed}", {
+				files: filesChanged,
+				added: additions,
+				removed: deletions,
+			});
 }
 
 export interface AppWorkbenchOptions {

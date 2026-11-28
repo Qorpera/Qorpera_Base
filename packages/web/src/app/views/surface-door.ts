@@ -152,19 +152,35 @@ export function publishFailureText(detail: string | null | undefined): string | 
 		case "PREVIEW_BUILD_TOO_LARGE":
 			return t("The built site does not fit within the limits of a site, so nothing was published.");
 		default:
-			return null;
+			break;
 	}
+	const trimmed = detail?.trim() ?? "";
+	if (!trimmed) return null;
+	if (/^APP_HOST_DEPLOY_FAILED_\d+/.test(trimmed)) {
+		return t("The app server could not start cleanly, so nothing was published.");
+	}
+	if (/^The operation was aborted due to timeout$/i.test(trimmed)) {
+		return t("Publishing timed out before finishing, so nothing was published. Try again.");
+	}
+	return null;
 }
 
 export function publishFailureDetail(detail: string | null | undefined): string | null {
-	if (!detail || !buildFailureCode(detail)) return null;
-	const newline = detail.indexOf("\n");
-	if (newline < 0) return null;
-	const rest = detail
-		.slice(newline + 1)
-		.trim()
-		.replace(/\n{3,}/g, "\n\n");
-	return rest || null;
+	if (!detail) return null;
+	if (buildFailureCode(detail)) {
+		const newline = detail.indexOf("\n");
+		if (newline < 0) return null;
+		const rest = detail
+			.slice(newline + 1)
+			.trim()
+			.replace(/\n{3,}/g, "\n\n");
+		return rest || null;
+	}
+	const trimmed = detail.trim().replace(/\n{3,}/g, "\n\n");
+	if (trimmed && publishFailureText(detail)) {
+		return trimmed;
+	}
+	return null;
 }
 
 export function previewStatusText(frame: SurfacePreviewFrameState): string {
