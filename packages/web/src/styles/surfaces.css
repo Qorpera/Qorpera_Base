@@ -456,7 +456,7 @@ a.surface-address-row:hover { text-decoration: none; }
 	.surface-pill > .surface-pill-divider:has(+ .surface-zoom) { margin-right: 4px; }
 	.surface-pill > .surface-pill-divider:has(+ :is(.surface-publish, .surface-hide-panels)) { margin-right: 4px; }
 	.surface-pill:where(:has(> .surface-publish)) > .surface-pill-address { max-width: 112px; }
-	.surface-pill:where(:has(> .surface-publish)) > .surface-toggle > button { padding: 0 9px; font-size: 12.5px; }
+	:where(.surface-pill:has(> .surface-publish)) > .surface-toggle > button { padding: 0 9px; font-size: 12.5px; }
 	.surface-pill:where(:has(> .surface-publish)) .surface-publish-main { padding: 0 7px; font-size: 12.5px; }
 	.surface-pill:where(:has(> .surface-publish)) .surface-zoom-step { width: 24px; }
 	.surface-pill:where(:has(> .surface-publish)) .surface-zoom-value { min-width: 36px; padding: 0 3px; font-size: 12px; }
@@ -466,6 +466,7 @@ a.surface-address-row:hover { text-decoration: none; }
 	.surface-toggle[data-toggle="device"] > button { padding: 0 7px; }
 	.surface-pill-divider { margin: 0 6px; }
 	.surface-pill > .surface-pill-address { max-width: 150px; padding: 0 8px; }
+	.surface-pill:where(:has(> .surface-publish)) > .surface-pill-address { max-width: 112px; }
 	.surface-pill > :is(.surface-pill-address, .surface-publish) + .surface-pill-divider { margin-left: 2px; }
 	.surface-pill > .surface-zoom + .surface-pill-divider { margin-left: 2px; }
 	.surface-pill > .surface-pill-divider:has(+ .surface-zoom) { margin-right: 2px; }
