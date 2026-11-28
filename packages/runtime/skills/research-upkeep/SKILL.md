@@ -18,17 +18,18 @@ One look takes one whole post: every source, in one go.
 The second reader, never the one who wrote or corrected the post. Its brief is the research-check skill (`read_skill`), the part on a later look, and the post. Start a fresh helper with both if your run can. If it cannot, save the post's name in a note and ask with text starting "Second reader needed:", saying it is a later look and that nothing is needed from the founder. It returns one result for each source: holds, moved, changed or unread.
 
 ## Saving the look
-- Save the results as they came, one entry for every source, as the post's `looks`, in a merge that holds nothing else. The post's text is not touched.
+- Save the results as they came, under the day of the look, one entry for every source, as the post's `looks`, in a merge that holds nothing else: today with its list, and null for each older day the post still holds. The post's text is not touched.
+- The page reads each source's latest look, so two looks that wait may be approved in any order.
 - The monthly look is one change for all its posts, titled "Sources read again", with a supersedeKey of its own, so the next monthly look replaces one the founder has not approved yet.
 - A look at one post, asked for or before something leans on it, is a change of its own, with a supersedeKey that names that post. It never takes the monthly key: that would throw away the other posts' results.
 - unread counts up: 1 the first time, one more for each look in a row that could not read the page. It is never a change; after three in a row the source counts as gone.
+- A look that waits for the founder's approval is saved once they approve it. Until then it does not count toward three.
 - You set no mark. The page works it out from the looks, and nothing is stored twice.
 - When every source holds or only moved, say so in one sentence and stop.
-- A look that waits for the founder's approval is saved once they approve it. Until then it does not count toward three.
 
 ## After a mark
 Nothing is rewritten by itself. Prepare the fix, and say which of the two it is:
-- Only a figure moved and the answer stands. Write the corrected post whole: the page's figure, today as that source's opened day, and no look for that source. The second reader checks the corrected post before it is staged, as for any post. Stage it as one change together with every figure that names the post, corrected too. The founder sees old and new and approves; the marks go with that change.
+- Only a figure moved and the answer stands. Write the corrected post whole: the page's figure, today as that source's opened day, and only the latest look, without that source in it. The second reader checks the corrected post before it is staged, as for any post. Stage it as one change together with every figure that names the post, corrected too. The founder sees old and new and approves; the marks go with that change.
 - The answer falls, or a source is gone. That is new research: show a research plan and wait for the founder's yes, as the research-posts skill says. The marks stay until the new post has passed the second reader.
 - When unsure which, it is the second.
 

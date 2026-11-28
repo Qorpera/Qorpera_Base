@@ -65,16 +65,28 @@ const POST = {
 	sections: [{ heading: "What the pottery offers", paragraphs: ["Cups ordered in January are here in time. [1]"] }],
 };
 
-const holds = (n: number, day = DAY) => ({ n, day, result: "holds" });
-const CHANGED = { n: 1, day: DAY, result: "changed", was: "delivers in 6 weeks", now: "delivered in 14 weeks" };
-const MOVED = { n: 2, day: DAY, result: "moved", was: "7.4601 kr to the euro", now: "One euro is 7.4583 kr." };
-const unread = (count: number, day = DAY) => ({ n: 3, day, result: "unread", unread: count });
+const holds = (n: number) => ({ n, result: "holds" });
+const CHANGED = { n: 1, result: "changed", was: "delivers in 6 weeks", now: "delivered in 14 weeks" };
+const MOVED = { n: 2, result: "moved", was: "7.4601 kr to the euro", now: "One euro is 7.4583 kr." };
+const unread = (count: number) => ({ n: 3, result: "unread", unread: count });
+const ALL = [holds(1), holds(2), holds(3)];
+const LATER = "2026-11-10";
+const THIRD = "2026-11-24";
 
-const post = (looks?: readonly unknown[]): string => JSON.stringify(looks === undefined ? POST : { ...POST, looks });
-const look = (looks: unknown, path = POST_PATH): StudioPatchOp => ({
+const post = (entries?: readonly unknown[], day = DAY): string =>
+	JSON.stringify(entries === undefined ? POST : { ...POST, looks: { [day]: entries } });
+const look = (
+	entries: unknown,
+	options: { readonly day?: string; readonly path?: string; readonly clear?: readonly string[] } = {},
+): StudioPatchOp => ({
 	op: "merge_json",
-	path,
-	patch: { looks } as never,
+	path: options.path ?? POST_PATH,
+	patch: {
+		looks: {
+			[options.day ?? DAY]: entries,
+			...Object.fromEntries((options.clear ?? []).map((day) => [day, null])),
+		},
+	} as never,
 });
 const write = (path: string, content: string): StudioPatchOp => ({ op: "write_text", path, content });
 const signal = new AbortController().signal;
@@ -92,13 +104,12 @@ const staged = (ops: readonly StudioPatchOp[], files: Record<string, string>) =>
 describe("staging a later look at a post's sources", () => {
 	it("stages a look that returns one result for every source, without touching the post's text", async () => {
 		await expect(staged([look([CHANGED, MOVED, unread(1)])], { [POST_PATH]: post() })).resolves.toBeUndefined();
-		await expect(staged([look([holds(1), holds(2), holds(3)])], { [POST_PATH]: post() })).resolves.toBeUndefined();
+		await expect(staged([look(ALL)], { [POST_PATH]: post() })).resolves.toBeUndefined();
 	});
 
 	it("lets the looks of several posts share one change, beside one post written whole", () => {
-		const all = [holds(1), holds(2), holds(3)];
-		expect(() => checkStagedSurfaceDeliverables([look(all), look(all, OTHER_PATH)])).not.toThrow();
-		expect(() => checkStagedSurfaceDeliverables([look(all), write(OTHER_PATH, post())])).not.toThrow();
+		expect(() => checkStagedSurfaceDeliverables([look(ALL), look(ALL, { path: OTHER_PATH })])).not.toThrow();
+		expect(() => checkStagedSurfaceDeliverables([look(ALL), write(OTHER_PATH, post())])).not.toThrow();
 		expect(() => checkStagedSurfaceDeliverables([write(POST_PATH, post()), write(OTHER_PATH, post())])).toThrow(
 			"Stage each report (*.report.json) or standalone HTML document in its own stage_surface_patch call",
 		);
@@ -107,16 +118,22 @@ describe("staging a later look at a post's sources", () => {
 	it("refuses a look that carries anything else, or that removes the looks", () => {
 		expect(() =>
 			checkStagedSurfaceDeliverables([
-				{ op: "merge_json", path: POST_PATH, patch: { looks: [holds(1)], subtitle: "A newer line." } },
+				{ op: "merge_json", path: POST_PATH, patch: { looks: { [DAY]: ALL }, subtitle: "A newer line." } },
 			]),
 		).toThrow(
 			`${POST_PATH} would not keep this look at its sources: the merge also carries subtitle: a look is saved alone, as a merge_json that holds "looks" and nothing else. Fix "looks" and stage it again, alone; nothing was staged.`,
 		);
-		expect(() => checkStagedSurfaceDeliverables([look(null)])).toThrow(
-			"a merge cannot remove looks: they go when the corrected post is written whole, with write_text",
+		expect(() =>
+			checkStagedSurfaceDeliverables([{ op: "merge_json", path: POST_PATH, patch: { looks: null } }]),
+		).toThrow("a merge cannot remove looks: they go when the corrected post is written whole, with write_text");
+		expect(() => checkStagedSurfaceDeliverables([look([{ n: 1, result: "fails" }])])).toThrow(
+			`would not keep this look at its sources: looks.${DAY}[0].result must be one of holds, moved, changed, unread`,
 		);
-		expect(() => checkStagedSurfaceDeliverables([look([{ n: 1, day: DAY, result: "fails" }])])).toThrow(
-			"would not keep this look at its sources: looks[0].result must be one of holds, moved, changed, unread",
+		expect(() =>
+			checkStagedSurfaceDeliverables([{ op: "merge_json", path: POST_PATH, patch: { looks: ALL } as never }]),
+		).toThrow('looks must be {"YYYY-MM-DD":[one result for every source]}, keyed by the day of the look');
+		expect(() => checkStagedSurfaceDeliverables([look(ALL, { clear: [LATER] })])).toThrow(
+			`looks.${LATER} is cleared by the look of ${DAY}, which is older: a look clears only days before its own`,
 		);
 		expect(() =>
 			checkStagedSurfaceDeliverables([{ op: "merge_json", path: POST_PATH, patch: { sources: SOURCES } }]),
@@ -124,19 +141,15 @@ describe("staging a later look at a post's sources", () => {
 	});
 
 	it("refuses a look at a post it cannot read, or at a report that is not a research post", async () => {
-		await expect(staged([look([holds(1)])], {})).rejects.toThrow(
+		await expect(staged([look(ALL)], {})).rejects.toThrow(
 			"the post could not be read in this folder: a look is saved on a post that exists and can be read",
 		);
 		const plain = JSON.stringify({ headline: "Where 199 kr goes", sections: [{ heading: "The split" }] });
-		await expect(staged([look([holds(1)])], { [POST_PATH]: plain })).rejects.toThrow(
+		await expect(staged([look(ALL)], { [POST_PATH]: plain })).rejects.toThrow(
 			"the file is not a research post: only a post with sources is looked at again",
 		);
 		await expect(
-			checkStagedSurfaceLooks(
-				[{ op: "delete", path: POST_PATH }, look([holds(1)])],
-				page({ [POST_PATH]: post() }),
-				signal,
-			),
+			checkStagedSurfaceLooks([{ op: "delete", path: POST_PATH }, look(ALL)], page({ [POST_PATH]: post() }), signal),
 		).rejects.toThrow("the post could not be read in this folder");
 	});
 
@@ -147,12 +160,12 @@ describe("staging a later look at a post's sources", () => {
 		await expect(staged([look([holds(1), holds(2)])], { [POST_PATH]: post() })).rejects.toThrow(
 			"source 3 has no result",
 		);
-		await expect(staged([look([holds(1), holds(2), holds(3), holds(4)])], { [POST_PATH]: post() })).rejects.toThrow(
-			"looks[3].n is 4, which is not in sources",
+		await expect(staged([look([...ALL, { n: 4, result: "holds" }])], { [POST_PATH]: post() })).rejects.toThrow(
+			`looks.${DAY}[3].n is 4, which is not in sources`,
 		);
 		await expect(
 			staged([look([{ ...CHANGED, was: "delivery takes six weeks" }, holds(2), holds(3)])], { [POST_PATH]: post() }),
-		).rejects.toThrow("looks[0].was is not in the post: quote the post's own words exactly");
+		).rejects.toThrow(`looks.${DAY}[0].was is not in the post: quote the post's own words exactly`);
 	});
 
 	it("counts the looks in a row that could not read a source from the look saved before", async () => {
@@ -163,20 +176,17 @@ describe("staging a later look at a post's sources", () => {
 			"source 3 says unread 2, and it must be 1: the count is one more than the saved look before it when that one could not read the source either, and 1 otherwise",
 		);
 		const once = { [POST_PATH]: post([...others, unread(1)]) };
-		const later = "2026-11-10";
-		await expect(staged([look([holds(1, later), holds(2, later), unread(2, later)])], once)).resolves.toBeUndefined();
-		await expect(staged([look([holds(1, later), holds(2, later), unread(3, later)])], once)).rejects.toThrow(
-			"source 3 says unread 3, and it must be 2",
-		);
+		const second = (count: number) => [look([...others, unread(count)], { day: LATER, clear: [DAY] })];
+		await expect(staged(second(2), once)).resolves.toBeUndefined();
+		await expect(staged(second(3), once)).rejects.toThrow("source 3 says unread 3, and it must be 2");
 		await expect(staged([look([...others, unread(1)])], once)).resolves.toBeUndefined();
 		await expect(staged([look([...others, unread(2)])], once)).rejects.toThrow("it must be 1");
-		const twice = { [POST_PATH]: post([holds(1, later), holds(2, later), unread(2, later)]) };
-		const third = "2026-11-24";
+		const twice = { [POST_PATH]: post([...others, unread(2)], LATER) };
 		await expect(
-			staged([look([holds(1, third), holds(2, third), unread(3, third)])], twice),
+			staged([look([...others, unread(3)], { day: THIRD, clear: [LATER] })], twice),
 		).resolves.toBeUndefined();
-		const read = { [POST_PATH]: post([holds(1, later), holds(2, later), holds(3, later)]) };
-		await expect(staged([look([holds(1, third), holds(2, third), unread(2, third)])], read)).rejects.toThrow(
+		const read = { [POST_PATH]: post(ALL, LATER) };
+		await expect(staged([look([...others, unread(2)], { day: THIRD, clear: [LATER] })], read)).rejects.toThrow(
 			"it must be 1",
 		);
 	});
@@ -187,22 +197,51 @@ describe("staging a later look at a post's sources", () => {
 			...page({ [POST_PATH]: waiting }),
 			readSaved: vi.fn(async (path: string) => (path === POST_PATH ? post() : null)),
 		};
-		const later = "2026-11-10";
-		const second = (count: number) => [look([holds(1, later), holds(2, later), unread(count, later)])];
+		const second = (count: number) => [look([holds(1), holds(2), unread(count)], { day: LATER })];
 		await expect(checkStagedSurfaceLooks(second(1), folder, signal)).resolves.toBeUndefined();
 		await expect(checkStagedSurfaceLooks(second(2), folder, signal)).rejects.toThrow(
 			"source 3 says unread 2, and it must be 1",
 		);
 		expect(folder.readSaved).toHaveBeenCalledWith(POST_PATH, signal);
 		const approved = { ...page({ [POST_PATH]: post() }), readSaved: vi.fn(async () => waiting) };
-		await expect(checkStagedSurfaceLooks(second(2), approved, signal)).resolves.toBeUndefined();
+		await expect(
+			checkStagedSurfaceLooks(
+				[look([holds(1), holds(2), unread(2)], { day: LATER, clear: [DAY] })],
+				approved,
+				signal,
+			),
+		).resolves.toBeUndefined();
+	});
+
+	it("refuses the look when the approved post cannot be read, instead of counting from nothing", async () => {
+		const failing = {
+			...page({ [POST_PATH]: post() }),
+			readSaved: vi.fn(async () => {
+				throw new Error("gateway timeout");
+			}),
+		};
+		await expect(checkStagedSurfaceLooks([look([holds(1), holds(2), unread(1)])], failing, signal)).rejects.toThrow(
+			"the approved post could not be read just now, so the count of unread looks cannot be checked: stage the look again",
+		);
+		const notYetApproved = { ...page({ [POST_PATH]: post() }), readSaved: vi.fn(async () => null) };
+		await expect(
+			checkStagedSurfaceLooks([look([holds(1), holds(2), unread(1)])], notYetApproved, signal),
+		).resolves.toBeUndefined();
 	});
 
 	it("refuses a look dated before the look already saved", async () => {
-		const saved = { [POST_PATH]: post([holds(1, "2026-11-10"), holds(2, "2026-11-10"), holds(3, "2026-11-10")]) };
-		await expect(staged([look([holds(1), holds(2), holds(3)])], saved)).rejects.toThrow(
-			`the look at source 1 is dated ${DAY}, before the look already saved (2026-11-10)`,
+		await expect(staged([look(ALL)], { [POST_PATH]: post(ALL, LATER) })).rejects.toThrow(
+			`the look at source 1 is dated ${DAY}, before the look already saved (${LATER})`,
 		);
+	});
+
+	it("has a look clear the older days the post still holds, so the post keeps only its latest look", async () => {
+		const saved = { [POST_PATH]: post(ALL) };
+		await expect(staged([look(ALL, { day: LATER })], saved)).rejects.toThrow(
+			`the post still holds the look of ${DAY}: clear it in this same merge with null ("looks":{"${LATER}":[...],"${DAY}":null}), so the post keeps only its latest look`,
+		);
+		await expect(staged([look(ALL, { day: LATER, clear: [DAY] })], saved)).resolves.toBeUndefined();
+		await expect(staged([look(ALL, { clear: ["2026-10-01"] })], { [POST_PATH]: post() })).resolves.toBeUndefined();
 	});
 
 	it("holds a post written whole to its own looks: a corrected sentence cannot keep its old flag", async () => {
@@ -226,14 +265,17 @@ describe("staging a later look at a post's sources", () => {
 		const flagged = { [POST_PATH]: post([CHANGED, holds(2), holds(3)]) };
 		expect(() =>
 			checkStagedSurfaceDeliverables([
-				write(POST_PATH, JSON.stringify({ ...corrected, looks: [CHANGED, holds(2), holds(3)] })),
+				write(POST_PATH, JSON.stringify({ ...corrected, looks: { [DAY]: [CHANGED, holds(2), holds(3)] } })),
 			]),
-		).toThrow("looks[0].was is not in the post");
-		const fixed = [write(POST_PATH, JSON.stringify({ ...corrected, looks: [holds(2), holds(3)] }))];
+		).toThrow(`looks.${DAY}[0].was is not in the post`);
+		const fixed = [write(POST_PATH, JSON.stringify({ ...corrected, looks: { [DAY]: [holds(2), holds(3)] } }))];
 		await expect(staged(fixed, flagged)).resolves.toBeUndefined();
 		await expect(staged([write(POST_PATH, JSON.stringify(corrected))], flagged)).resolves.toBeUndefined();
 		await expect(
-			staged([write(POST_PATH, JSON.stringify({ ...POST, looks: [holds(1), holds(2), unread(3)] }))], flagged),
+			staged(
+				[write(POST_PATH, JSON.stringify({ ...POST, looks: { [DAY]: [holds(1), holds(2), unread(3)] } }))],
+				flagged,
+			),
 		).rejects.toThrow("source 3 says unread 3, and it must be 1");
 	});
 
@@ -247,7 +289,9 @@ describe("staging a later look at a post's sources", () => {
 		expect(folder.readText).toHaveBeenCalledTimes(1);
 		expect(folder.readText).toHaveBeenCalledWith(OTHER_PATH, signal);
 		const blind = { folderRoot: "surfaces/strategy", waitingOps: [], readLayout: async () => null };
-		await expect(checkStagedSurfaceLooks([look([holds(9)])], blind, signal)).resolves.toBeUndefined();
+		await expect(
+			checkStagedSurfaceLooks([look([{ n: 9, result: "holds" }])], blind, signal),
+		).resolves.toBeUndefined();
 	});
 
 	it("is checked by the staging tool itself, before anything is staged", async () => {
@@ -264,10 +308,10 @@ describe("staging a later look at a post's sources", () => {
 			{ stageSurfacePatch },
 			page({ [POST_PATH]: post() }),
 		);
-		const args = (looks: readonly unknown[]) => ({
+		const args = (entries: readonly unknown[]) => ({
 			title: "Sources read again",
 			summary: "The sources of one post were read again.",
-			ops: [{ op: "merge_json", path: POST_PATH, patch: { looks } }],
+			ops: [{ op: "merge_json", path: POST_PATH, patch: { looks: { [DAY]: entries } } }],
 			supersedeKey: "sources-read-again",
 		});
 		await expect(
@@ -347,7 +391,7 @@ describe("the audit's view of posts whose sources may have changed", () => {
 						}
 					: source,
 			),
-			looks: [CHANGED, holds(2), holds(3)],
+			looks: { [DAY]: [CHANGED, holds(2), holds(3)] },
 		};
 		expect(audit({ "layout.json": layout, [POST_PATH]: JSON.stringify(corrected) }, "2026-11-20")).toEqual([]);
 		expect(audit({ "layout.json": layout, [POST_PATH]: JSON.stringify(corrected) }, "2026-11-28")).toEqual([
@@ -388,6 +432,8 @@ describe("what the skills and the Co-Founder are told about a source that change
 	it("says when sources are read again, and that a post nothing rests on is left alone", () => {
 		expect(upkeep).toContain("when a source of it was last read more than 30 days ago");
 		expect(upkeep).toContain("It never takes the monthly key: that would throw away the other posts' results.");
+		expect(upkeep).toContain("so two looks that wait may be approved in any order");
+		expect(upkeep).toContain("today with its list, and null for each older day the post still holds");
 		expect(upkeep).toContain("Until then it does not count toward three.");
 		expect(upkeep).toContain("Once a month, for posts that figures or talks already rest on.");
 		expect(upkeep).toContain("A post nothing rests on is not looked at by itself.");

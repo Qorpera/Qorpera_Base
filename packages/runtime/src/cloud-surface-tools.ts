@@ -73,6 +73,7 @@ import {
 	type SurfaceSourceKind,
 	type SurfaceStatus,
 	type SurfaceTalk,
+	surfaceReportLookDays,
 	surfaceReportMarkedKey,
 	surfaceTalkPosts,
 	surfaceTalkStarter,
@@ -2021,22 +2022,23 @@ export async function checkStagedSurfaceTalks(
 	}
 }
 
-function savedLooks(text: string | null | undefined): Map<number, { readonly day: string; readonly unread: number }> {
-	const saved = new Map<number, { readonly day: string; readonly unread: number }>();
+function savedLooks(text: string | null | undefined, path: string) {
 	let post: unknown;
 	try {
 		post = text ? JSON.parse(text) : undefined;
 	} catch {
 		post = undefined;
 	}
-	for (const look of isPlainRecord(post) && Array.isArray(post.looks) ? post.looks : []) {
-		if (!isPlainRecord(look) || typeof look.n !== "number" || typeof look.day !== "string") continue;
-		saved.set(look.n, {
-			day: look.day,
-			unread: look.result === "unread" && typeof look.unread === "number" ? look.unread : 0,
-		});
+	const latest = new Map<number, { readonly day: string; readonly unread: number }>();
+	if (isPlainRecord(post)) {
+		try {
+			for (const look of parseSurfaceReportEvidence(post, { path }).looks ?? [])
+				latest.set(look.n, { day: look.day, unread: look.unread ?? 0 });
+		} catch (error) {
+			if (!(error instanceof WireValueError)) throw error;
+		}
 	}
-	return saved;
+	return { latest, days: surfaceReportLookDays(post) };
 }
 
 export async function checkStagedSurfaceLooks(
@@ -2059,8 +2061,8 @@ export async function checkStagedSurfaceLooks(
 			continue;
 		}
 		if (op.op !== "write_text" && op.op !== "merge_json") continue;
-		const looksOnly = op.op === "merge_json" && op.patch.looks !== undefined;
-		if (op.op === "merge_json" && !looksOnly) continue;
+		const patch = op.op === "merge_json" && isPlainRecord(op.patch.looks) ? op.patch.looks : undefined;
+		if (op.op === "merge_json" && patch === undefined) continue;
 		const before = staged.has(key) ? staged.get(key) : await read(key, signal);
 		let post: unknown;
 		if (op.op === "write_text") {
@@ -2085,8 +2087,12 @@ export async function checkStagedSurfaceLooks(
 			}
 			if (!isPlainRecord(current) || !nonEmptyString(current.question))
 				throw lookRefusal(op.path, "the file is not a research post: only a post with sources is looked at again");
-			post = { ...current, looks: op.patch.looks };
-			staged.set(key, JSON.stringify(post));
+			const day = Object.keys(patch ?? {}).find((name) => patch?.[name] !== null) ?? "";
+			post = { ...current, looks: { [day]: patch?.[day] } };
+			staged.set(
+				key,
+				JSON.stringify({ ...current, looks: mergeLayoutJson(current.looks, patch as Record<string, unknown>) }),
+			);
 		}
 		let looks: NonNullable<ReturnType<typeof parseSurfaceReportEvidence>["looks"]>;
 		let numbers: readonly number[];
@@ -2104,7 +2110,7 @@ export async function checkStagedSurfaceLooks(
 			}
 			throw error;
 		}
-		if (looksOnly) {
+		if (patch !== undefined) {
 			const looked = new Set(looks.map((look) => look.n));
 			const missed = numbers.filter((n) => !looked.has(n));
 			if (missed.length > 0)
@@ -2113,9 +2119,21 @@ export async function checkStagedSurfaceLooks(
 					`${missed.length === 1 ? "source" : "sources"} ${missed.slice(0, 12).join(", ")} ${missed.length === 1 ? "has" : "have"} no result: a look opens every source of the post and returns one result for each; a page that could not be read is "unread"`,
 				);
 		}
-		const saved = savedLooks(staging.readSaved ? await staging.readSaved(key, signal) : before);
+		let approved = before;
+		if (staging.readSaved) {
+			try {
+				approved = await staging.readSaved(key, signal);
+			} catch (error) {
+				if (signal.aborted) throw error;
+				throw lookRefusal(
+					op.path,
+					"the approved post could not be read just now, so the count of unread looks cannot be checked: stage the look again",
+				);
+			}
+		}
+		const saved = savedLooks(approved, op.path);
 		for (const look of looks) {
-			const last = saved.get(look.n);
+			const last = saved.latest.get(look.n);
 			if (last && look.day < last.day)
 				throw lookRefusal(
 					op.path,
@@ -2127,6 +2145,15 @@ export async function checkStagedSurfaceLooks(
 				throw lookRefusal(
 					op.path,
 					`source ${look.n} says unread ${look.unread}, and it must be ${expected}: the count is one more than the saved look before it when that one could not read the source either, and 1 otherwise`,
+				);
+		}
+		const day = looks[0]?.day;
+		if (patch !== undefined && day !== undefined) {
+			const kept = saved.days.filter((old) => old < day && patch[old] !== null);
+			if (kept.length > 0)
+				throw lookRefusal(
+					op.path,
+					`the post still holds the ${kept.length === 1 ? "look" : "looks"} of ${kept.slice(0, 6).join(", ")}: clear ${kept.length === 1 ? "it" : "each"} in this same merge with null ("looks":{"${day}":[...],"${kept[0]}":null}), so the post keeps only its latest look`,
 				);
 		}
 	}
