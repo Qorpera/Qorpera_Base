@@ -463,6 +463,7 @@ a.surface-address-row:hover { text-decoration: none; }
 }
 @container (max-width: 40em) {
 	.surface-toggle > button { padding: 0 10px; font-size: 12.5px; }
+	:where(.surface-pill:has(> .surface-publish)) > .surface-toggle > button { padding: 0 9px; }
 	.surface-toggle[data-toggle="device"] > button { padding: 0 7px; }
 	.surface-pill-divider { margin: 0 6px; }
 	.surface-pill > .surface-pill-address { max-width: 150px; padding: 0 8px; }
