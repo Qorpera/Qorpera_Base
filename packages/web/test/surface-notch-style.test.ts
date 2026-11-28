@@ -58,9 +58,9 @@ describe("surface notch track spacing", () => {
 			"padding: 0 7px",
 		);
 		const narrow = containerBlock("max-width: 40em");
-		expect(
-			declarations(".surface-pill:where(:has(> .surface-publish)) > .surface-pill-address", narrow),
-		).toContain("max-width: 112px");
+		expect(declarations(".surface-pill:where(:has(> .surface-publish)) > .surface-pill-address", narrow)).toContain(
+			"max-width: 112px",
+		);
 		expect(
 			declarations(":where(.surface-pill:has(> .surface-publish)) > .surface-toggle > button", narrow),
 		).toContain("padding: 0 9px");
