@@ -125,11 +125,13 @@ export class SurfaceWhys {
 			pill.setAttribute("aria-expanded", "true");
 			const settle = (): void => {
 				panel.style.left = "";
+				panel.style.maxWidth = "";
 				const page = wrap.closest<HTMLElement>(".surface-studio") ?? document.documentElement;
 				const frame = page.getBoundingClientRect();
 				const style = getComputedStyle(page);
 				const left = frame.left + Math.max(EDGE, Number.parseFloat(style.paddingLeft) || 0);
 				const right = frame.right - Math.max(EDGE, Number.parseFloat(style.paddingRight) || 0);
+				if (right > left) panel.style.maxWidth = `${right - left}px`;
 				const at = panel.getBoundingClientRect();
 				const shift = Math.min(at.right - right, at.left - left);
 				if (shift > 0) panel.style.left = `${-shift}px`;
