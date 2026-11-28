@@ -1978,9 +1978,9 @@ export function studioLookWarnings(snapshot: StudioInspectSnapshot, today: strin
 			warnings.push(
 				`${post} is flagged "Source changed": ${said.join("; ")}${standing.flags.length > said.length ? "; and more" : ""}. ${leaning ? `${leaning} ${one ? "rests on it and carries" : "rest on it and carry"} the mark. ` : ""}Nothing is rewritten by itself: prepare the fix for the founder (read_skill research-upkeep).`,
 			);
-		} else if (leaning && surfaceReportReadAgainDue(standing.read, today))
+		} else if (leaning && surfaceReportReadAgainDue(standing.oldest, today))
 			warnings.push(
-				`${post}: ${leaning} ${one ? "rests" : "rest"} on it, and its sources were last read on ${standing.read}, more than ${SURFACE_REPORT_LOOK_AGAIN_DAYS} days ago: have the second reader look again (read_skill research-upkeep).`,
+				`${post}: ${leaning} ${one ? "rests" : "rest"} on it, and a source of it was last read on ${standing.oldest}, more than ${SURFACE_REPORT_LOOK_AGAIN_DAYS} days ago: have the second reader look again (read_skill research-upkeep).`,
 			);
 	}
 	return warnings;

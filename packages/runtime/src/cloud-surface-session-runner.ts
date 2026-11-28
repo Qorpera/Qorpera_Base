@@ -1243,6 +1243,17 @@ export async function runSurfaceSessionTurn(
 								readSignal,
 							),
 						readText: readStudioText,
+						readSaved: async (relativePath, readSignal) => {
+							const rel = normalizeStudioRelativePath(relativePath, folderRoot);
+							return rel && folderReader
+								? readRawOptionalFolderText(
+										folderReader,
+										`${folderRoot}/${rel}`,
+										MAX_STUDIO_TEXT_READ_BYTES,
+										readSignal,
+									)
+								: null;
+						},
 					}
 				: undefined;
 			const narrateTool =

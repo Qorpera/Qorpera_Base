@@ -181,6 +181,23 @@ describe("staging a later look at a post's sources", () => {
 		);
 	});
 
+	it("takes the count from the look the founder approved, not from one that still waits", async () => {
+		const waiting = post([holds(1), holds(2), unread(1)]);
+		const folder = {
+			...page({ [POST_PATH]: waiting }),
+			readSaved: vi.fn(async (path: string) => (path === POST_PATH ? post() : null)),
+		};
+		const later = "2026-11-10";
+		const second = (count: number) => [look([holds(1, later), holds(2, later), unread(count, later)])];
+		await expect(checkStagedSurfaceLooks(second(1), folder, signal)).resolves.toBeUndefined();
+		await expect(checkStagedSurfaceLooks(second(2), folder, signal)).rejects.toThrow(
+			"source 3 says unread 2, and it must be 1",
+		);
+		expect(folder.readSaved).toHaveBeenCalledWith(POST_PATH, signal);
+		const approved = { ...page({ [POST_PATH]: post() }), readSaved: vi.fn(async () => waiting) };
+		await expect(checkStagedSurfaceLooks(second(2), approved, signal)).resolves.toBeUndefined();
+	});
+
 	it("refuses a look dated before the look already saved", async () => {
 		const saved = { [POST_PATH]: post([holds(1, "2026-11-10"), holds(2, "2026-11-10"), holds(3, "2026-11-10")]) };
 		await expect(staged([look([holds(1), holds(2), holds(3)])], saved)).rejects.toThrow(
@@ -309,7 +326,32 @@ describe("the audit's view of posts whose sources may have changed", () => {
 
 	it("names a post that a figure rests on once its sources were last read more than 30 days ago", () => {
 		expect(audit({ "layout.json": layout, [POST_PATH]: post() }, "2026-10-22")).toEqual([
-			`${POST_PATH}: 1 figure rests on it, and its sources were last read on 2026-09-21, more than 30 days ago: have the second reader look again (read_skill research-upkeep).`,
+			`${POST_PATH}: 1 figure rests on it, and a source of it was last read on 2026-09-21, more than 30 days ago: have the second reader look again (read_skill research-upkeep).`,
+		]);
+	});
+
+	it("reads a post whose correction was approved before an older look of it, and flags nothing", () => {
+		const corrected = {
+			...POST,
+			shortAnswer: [
+				"One pottery fires stoneware in series from 300 pieces and delivers in 14 weeks. [1]",
+				...POST.shortAnswer.slice(1),
+			],
+			sources: SOURCES.map((source) =>
+				source.n === 1
+					? {
+							...source,
+							backs: "Stoneware in series from 300 pieces, delivered in 14 weeks.",
+							opened: DAY,
+							checked: DAY,
+						}
+					: source,
+			),
+			looks: [CHANGED, holds(2), holds(3)],
+		};
+		expect(audit({ "layout.json": layout, [POST_PATH]: JSON.stringify(corrected) }, "2026-11-20")).toEqual([]);
+		expect(audit({ "layout.json": layout, [POST_PATH]: JSON.stringify(corrected) }, "2026-11-28")).toEqual([
+			`${POST_PATH}: 1 figure rests on it, and a source of it was last read on ${DAY}, more than 30 days ago: have the second reader look again (read_skill research-upkeep).`,
 		]);
 	});
 
@@ -344,7 +386,9 @@ describe("what the skills and the Co-Founder are told about a source that change
 	});
 
 	it("says when sources are read again, and that a post nothing rests on is left alone", () => {
-		expect(upkeep).toContain("when its sources were last read more than 30 days ago");
+		expect(upkeep).toContain("when a source of it was last read more than 30 days ago");
+		expect(upkeep).toContain("It never takes the monthly key: that would throw away the other posts' results.");
+		expect(upkeep).toContain("Until then it does not count toward three.");
 		expect(upkeep).toContain("Once a month, for posts that figures or talks already rest on.");
 		expect(upkeep).toContain("A post nothing rests on is not looked at by itself.");
 		expect(upkeep).toContain("When the founder asks, for the post they name.");

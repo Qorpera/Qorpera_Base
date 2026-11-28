@@ -94,7 +94,9 @@ const MOVED = { n: 3, day: DAY, result: "moved", was: "7.4601 kr to the euro", n
 const unread = (n: number, count: number, day = DAY) => ({ n, day, result: "unread", unread: count });
 
 const looked = (looks: readonly unknown[], changes: Record<string, unknown> = {}) => ({ ...POST, ...changes, looks });
-const read = (value: Record<string, unknown>) => () => parseSurfaceReportEvidence(value, { path: PATH, now: NOW });
+const read = (value: Record<string, unknown>) => () =>
+	parseSurfaceReportEvidence(value, { path: PATH, now: NOW, looks: "staged" });
+const saved = (value: Record<string, unknown>) => parseSurfaceReportEvidence(value, { path: PATH, now: NOW });
 const standing = (value: Record<string, unknown>) => surfaceReportStanding(value, read(value)());
 
 describe("a later look at a post's sources", () => {
@@ -110,7 +112,7 @@ describe("a later look at a post's sources", () => {
 			"method",
 			"notFound",
 		]);
-		expect(standing(POST)).toEqual({ read: "2026-11-21", flags: [], claims: [] });
+		expect(standing(POST)).toEqual({ read: "2026-11-21", oldest: "2026-11-21", flags: [], claims: [] });
 		expect(surfaceReportStanding({ headline: "Where 199 kr goes" }, {})).toEqual({ flags: [], claims: [] });
 	});
 
@@ -127,6 +129,7 @@ describe("a later look at a post's sources", () => {
 		const post = looked([CHANGED, holds(2), holds(3), holds(4), holds(5)]);
 		expect(standing(post)).toEqual({
 			read: DAY,
+			oldest: DAY,
 			flags: [
 				{
 					n: 1,
@@ -146,6 +149,7 @@ describe("a later look at a post's sources", () => {
 	it("flags nothing for a figure that moved while the claim stands", () => {
 		expect(standing(looked([holds(1), holds(2), MOVED, holds(4), holds(5)]))).toEqual({
 			read: DAY,
+			oldest: DAY,
 			flags: [],
 			claims: [],
 		});
@@ -157,6 +161,7 @@ describe("a later look at a post's sources", () => {
 		expect(standing(looked([...others, unread(4, SURFACE_REPORT_GONE_LOOKS - 1)])).flags).toEqual([]);
 		expect(standing(looked([...others, unread(4, SURFACE_REPORT_GONE_LOOKS)]))).toEqual({
 			read: DAY,
+			oldest: DAY,
 			flags: [
 				{
 					n: 4,
@@ -198,7 +203,13 @@ describe("a later look at a post's sources", () => {
 	});
 
 	it("takes the day the sources were last read from the latest look, or the latest check", () => {
-		expect(standing(looked([holds(1)])).read).toBe(DAY);
+		expect(standing(looked([holds(1)]))).toMatchObject({ read: DAY, oldest: "2026-11-21" });
+		const rechecked = looked([], {
+			sources: SOURCES.map((source) => (source.n === 1 ? { ...source, opened: DAY, checked: DAY } : source)),
+		});
+		expect(standing(rechecked)).toMatchObject({ read: DAY, oldest: "2026-11-21" });
+		expect(surfaceReportReadAgainDue(standing(rechecked).oldest, "2026-12-28")).toBe(true);
+		expect(surfaceReportReadAgainDue(standing(rechecked).read, "2026-12-28")).toBe(false);
 		expect(standing(looked([{ n: 1, day: "2026-11-21", result: "holds" }])).read).toBe("2026-11-21");
 		expect(surfaceReportReadAgainDue("2026-11-21", "2026-12-21")).toBe(false);
 		expect(surfaceReportReadAgainDue("2026-11-21", "2026-12-22")).toBe(true);
@@ -271,9 +282,49 @@ describe("what a saved look must say", () => {
 	});
 
 	it("checks the shape of a look saved by a merge, which comes without the post", () => {
-		const patch = (looks: unknown) => () => parseSurfaceReportEvidence({ looks }, { path: PATH, now: NOW });
+		const patch = (looks: unknown) => () =>
+			parseSurfaceReportEvidence({ looks }, { path: PATH, now: NOW, looks: "staged" });
 		expect(patch([holds(2), CHANGED, unread(40, 2)])()).toEqual({ looks: [holds(2), CHANGED, unread(40, 2)] });
 		expect(patch([{ n: 1, day: DAY, result: "gone" }])).toThrow("looks[0].result must be one of");
 		expect(surfaceReportMarkedKey({ looks: [{ ...CHANGED, now: "See note [7] on the page." }] })).toBeUndefined();
+	});
+});
+
+describe("a saved look that no longer fits its post", () => {
+	const corrected = {
+		...POST,
+		shortAnswer: [
+			"One pottery fires stoneware in series from 300 pieces and delivers in 14 weeks. [1]",
+			...POST.shortAnswer.slice(1),
+		],
+		sources: SOURCES.map((source) =>
+			source.n === 1
+				? {
+						...source,
+						backs: "Stoneware in series from 300 pieces, delivered in 14 weeks.",
+						opened: DAY,
+						checked: DAY,
+					}
+				: source,
+		),
+	};
+
+	it("drops out when the post is read, and leaves the post and its other looks whole", () => {
+		const stale = { ...corrected, looks: [CHANGED, holds(2), MOVED, unread(4, 1)] };
+		expect(read(stale)).toThrow("looks[0].was is not in the post");
+		const evidence = saved(stale);
+		expect(evidence.looks).toEqual([holds(2), MOVED, unread(4, 1)]);
+		expect(evidence.question).toBe(POST.question);
+		expect(evidence.shortAnswer).toEqual(corrected.shortAnswer);
+		expect(surfaceReportStanding(stale, evidence)).toMatchObject({ read: DAY, flags: [], claims: [] });
+	});
+
+	it("is dropped for any reason a staged look would be refused for, one look at a time", () => {
+		const before = { n: 1, day: "2026-11-01", result: "holds" };
+		const mixed = [holds(9), before, { n: 2, day: DAY, result: "gone" }, holds(3), holds(3), "holds", CHANGED];
+		expect(saved(looked(mixed)).looks).toEqual([holds(3), CHANGED]);
+		expect(saved({ ...POST, looks: { 1: holds(1) } }).looks).toEqual([]);
+		expect(saved({ ...POST, looks: "all hold" }).looks).toEqual([]);
+		expect(saved(looked([holds(1), holds(2)])).looks).toEqual([holds(1), holds(2)]);
 	});
 });

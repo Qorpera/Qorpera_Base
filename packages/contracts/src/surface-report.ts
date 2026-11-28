@@ -83,6 +83,7 @@ export interface SurfaceReportFlag {
 
 export interface SurfaceReportStanding {
 	readonly read?: string;
+	readonly oldest?: string;
 	readonly flags: readonly SurfaceReportFlag[];
 	readonly claims: readonly number[];
 }
@@ -90,6 +91,7 @@ export interface SurfaceReportStanding {
 export interface SurfaceReportEvidenceOptions {
 	readonly path?: string;
 	readonly now?: Date;
+	readonly looks?: "staged" | "saved";
 }
 
 const COVER_FILE = /\.(?:png|jpe?g|webp|gif|avif|svg)$/i;
@@ -264,12 +266,15 @@ function parseLooks(
 	sources: readonly SurfaceReportSource[] | undefined,
 	report: Readonly<Record<string, unknown>>,
 	now: Date,
+	staged: boolean,
 ): SurfaceReportLook[] {
 	const latest = new Date(now.getTime() + DAY_MS).toISOString().slice(0, 10);
 	const known = sources === undefined ? undefined : new Map(sources.map((source) => [source.n, source]));
 	const marked = known === undefined ? undefined : markedTexts(report);
 	const seen = new Set<number>();
-	return list(value, "looks", 0, SURFACE_REPORT_SOURCES_MAX).map((entry, index) => {
+	if (!staged && !Array.isArray(value)) return [];
+	const entries = staged ? list(value, "looks", 0, SURFACE_REPORT_SOURCES_MAX) : (value as readonly unknown[]);
+	const one = (entry: unknown, index: number): SurfaceReportLook => {
 		const label = `looks[${index}]`;
 		if (!isPlainObject(entry)) fail(label, 'must be {"n","day","result"}');
 		const n = entry.n;
@@ -318,7 +323,20 @@ function parseLooks(
 				);
 		}
 		return { n, day, result, was, now: says };
+	};
+	if (staged) return entries.map(one);
+	const kept: SurfaceReportLook[] = [];
+	entries.slice(0, SURFACE_REPORT_SOURCES_MAX).forEach((entry, index) => {
+		const taken = new Set(seen);
+		try {
+			kept.push(one(entry, index));
+		} catch (error) {
+			if (!(error instanceof WireValueError)) throw error;
+			seen.clear();
+			for (const n of taken) seen.add(n);
+		}
 	});
+	return kept;
 }
 
 function checkSourceMarks(value: unknown, label: string, known: ReadonlySet<number>): void {
@@ -378,7 +396,9 @@ export function parseSurfaceReportEvidence(
 	const notFound = report.notFound === undefined ? undefined : parseNotFound(report.notFound);
 	const related = report.related === undefined ? undefined : parseRelated(report.related, options.path);
 	const looks =
-		report.looks === undefined ? undefined : parseLooks(report.looks, sources, report, options.now ?? new Date());
+		report.looks === undefined
+			? undefined
+			: parseLooks(report.looks, sources, report, options.now ?? new Date(), options.looks === "staged");
 
 	if (question !== undefined) {
 		for (const [key, part] of Object.entries({ theme, shortAnswer, sources, method, notFound }))
@@ -412,10 +432,12 @@ export function surfaceReportStanding(
 	const sources = evidence.sources ?? [];
 	const looks = new Map((evidence.looks ?? []).map((look) => [look.n, look]));
 	let read = "";
+	let oldest = "";
 	for (const source of sources) {
 		const day = looks.get(source.n)?.day ?? "";
 		const latest = day > source.checked ? day : source.checked;
 		if (latest > read) read = latest;
+		if (oldest === "" || latest < oldest) oldest = latest;
 	}
 	const marked = looks.size === 0 ? undefined : markedTexts(report);
 	const flags: SurfaceReportFlag[] = [];
@@ -438,6 +460,7 @@ export function surfaceReportStanding(
 	}
 	return {
 		...(read === "" ? {} : { read }),
+		...(oldest === "" ? {} : { oldest }),
 		flags,
 		claims: [...new Set(flags.flatMap((flag) => flag.claims))].sort((a, b) => a - b),
 	};

@@ -1646,6 +1646,7 @@ export interface SurfaceLayoutStaging {
 	readonly waitingOps: readonly StudioPatchOp[] | null;
 	readLayout(signal: AbortSignal): Promise<string | null>;
 	readText?(relativePath: string, signal: AbortSignal): Promise<string | null>;
+	readSaved?(relativePath: string, signal: AbortSignal): Promise<string | null>;
 }
 
 export type StagedLayoutCheck = "checked" | "unchecked";
@@ -1835,7 +1836,7 @@ function validateReportMetrics(metrics: unknown, path: string): void {
 
 function checkReportEvidence(report: Readonly<Record<string, unknown>>, path: string): void {
 	try {
-		parseSurfaceReportEvidence(report, { path });
+		parseSurfaceReportEvidence(report, { path, looks: "staged" });
 	} catch (error) {
 		if (error instanceof WireValueError) throw reportRefusal(path, error.message);
 		throw error;
@@ -1874,7 +1875,7 @@ export function checkStagedSurfaceDeliverables(
 						"a merge cannot remove looks: they go when the corrected post is written whole, with write_text",
 					);
 				try {
-					parseSurfaceReportEvidence(op.patch, { path: op.path });
+					parseSurfaceReportEvidence(op.patch, { path: op.path, looks: "staged" });
 				} catch (error) {
 					if (error instanceof WireValueError) throw lookRefusal(op.path, error.message);
 					throw error;
@@ -2090,7 +2091,10 @@ export async function checkStagedSurfaceLooks(
 		let looks: NonNullable<ReturnType<typeof parseSurfaceReportEvidence>["looks"]>;
 		let numbers: readonly number[];
 		try {
-			const evidence = parseSurfaceReportEvidence(post as Record<string, unknown>, { path: op.path });
+			const evidence = parseSurfaceReportEvidence(post as Record<string, unknown>, {
+				path: op.path,
+				looks: "staged",
+			});
 			looks = evidence.looks ?? [];
 			numbers = (evidence.sources ?? []).map((source) => source.n);
 		} catch (error) {
@@ -2109,7 +2113,7 @@ export async function checkStagedSurfaceLooks(
 					`${missed.length === 1 ? "source" : "sources"} ${missed.slice(0, 12).join(", ")} ${missed.length === 1 ? "has" : "have"} no result: a look opens every source of the post and returns one result for each; a page that could not be read is "unread"`,
 				);
 		}
-		const saved = savedLooks(before);
+		const saved = savedLooks(staging.readSaved ? await staging.readSaved(key, signal) : before);
 		for (const look of looks) {
 			const last = saved.get(look.n);
 			if (last && look.day < last.day)
