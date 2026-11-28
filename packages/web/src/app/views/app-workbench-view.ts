@@ -30,7 +30,7 @@ import {
 } from "../surfaces-store.ts";
 import { SurfaceAddress } from "./surface-address-sheet.ts";
 import { SurfaceComposerImages } from "./surface-composer-images.ts";
-import { publishFailureDetail, publishFailureText, SurfaceDoorStage } from "./surface-door.ts";
+import { buildFailureCode, publishFailureDetail, publishFailureText, SurfaceDoorStage } from "./surface-door.ts";
 import { openPublishSheet } from "./surface-publish-sheet.ts";
 import { APPROVE_ARM_MS, approveLabel } from "./surface-session-drawer.ts";
 import type { SurfaceMount, SurfaceViewHost } from "./surface-view.ts";
@@ -327,7 +327,8 @@ export class AppWorkbenchView {
 	#disposed = false;
 	#barKey = "";
 	#bannerKey = "";
-	#fixingPublish = false;
+	readonly #fixingPublishSurfaces = new Set<string>();
+	readonly #publishFixSession = new Map<string, { readonly error: string; readonly sessionId: string }>();
 	#tracksKey = "";
 	#headKey = "";
 	#progressKey = "";
@@ -592,7 +593,6 @@ export class AppWorkbenchView {
 			this.#searchInput.value = "";
 			this.#barKey = "";
 			this.#bannerKey = "";
-			this.#fixingPublish = false;
 			this.#tracksKey = "";
 			this.#headKey = "";
 			this.#progressKey = "";
@@ -1043,6 +1043,28 @@ export class AppWorkbenchView {
 		);
 	}
 
+	#isPublishFailureFixable(surface: SurfaceSummary): boolean {
+		if (surface.publishStatus !== "failed") return false;
+		const code = buildFailureCode(surface.lastPublishError);
+		return code === null || code === "PREVIEW_BUILD_FAILED" || code === "PREVIEW_BUILD_TOO_LARGE";
+	}
+
+	#hasActivePublishFix(surface: SurfaceSummary): boolean {
+		const tracked = this.#publishFixSession.get(surface.id);
+		if (!tracked) return false;
+		const currentError = surface.lastPublishError ?? "";
+		if (surface.publishStatus !== "failed" || tracked.error !== currentError) {
+			this.#publishFixSession.delete(surface.id);
+			return false;
+		}
+		const session = this.#host.store.session(tracked.sessionId);
+		if (!session || !isRunningSession(session)) {
+			this.#publishFixSession.delete(surface.id);
+			return false;
+		}
+		return true;
+	}
+
 	#drawBanner(surface: SurfaceSummary): void {
 		const error = this.#host.store.state.error ?? "";
 		const publishError =
@@ -1052,9 +1074,12 @@ export class AppWorkbenchView {
 					t("The last publish failed. Try again.")
 				: "";
 		const publishDetail = surface.publishStatus === "failed" ? publishFailureDetail(surface.lastPublishError) : null;
-		const beingFixed = Boolean(publishError) && surface.publishBeingFixed === true;
+		const beingFixed =
+			Boolean(publishError) && (surface.publishBeingFixed === true || this.#hasActivePublishFix(surface));
 		const canWrite = this.#host.canWrite?.() !== false;
-		const key = JSON.stringify([error, publishError, publishDetail ?? "", beingFixed, canWrite, this.#fixingPublish]);
+		const canFix = Boolean(publishError) && !beingFixed && canWrite && this.#isPublishFailureFixable(surface);
+		const fixing = this.#fixingPublishSurfaces.has(surface.id);
+		const key = JSON.stringify([error, publishError, publishDetail ?? "", beingFixed, canFix, fixing]);
 		if (key === this.#bannerKey) return;
 		this.#bannerKey = key;
 		if (!error && !publishError) {
@@ -1095,16 +1120,16 @@ export class AppWorkbenchView {
 								{ class: "workbench-banner-actions" },
 								beingFixed
 									? h("span", { class: "workbench-banner-status" }, t("Being fixed"))
-									: canWrite
+									: canFix
 										? h(
 												"button",
 												{
 													type: "button",
 													class: "btn btn-small btn-primary",
-													disabled: this.#fixingPublish,
+													disabled: fixing,
 													"data-act": "fix-publish",
 												},
-												this.#fixingPublish ? t("Starting fix…") : t("Fix with assistant"),
+												fixing ? t("Starting fix…") : t("Fix with assistant"),
 											)
 										: null,
 								!beingFixed
@@ -2891,17 +2916,30 @@ export class AppWorkbenchView {
 				openPublishSheet(store, surface);
 				return;
 			case "fix-publish": {
-				if (this.#fixingPublish || this.#host.canWrite?.() === false) return;
-				this.#fixingPublish = true;
+				if (
+					this.#fixingPublishSurfaces.has(surface.id) ||
+					this.#host.canWrite?.() === false ||
+					surface.publishBeingFixed === true ||
+					this.#hasActivePublishFix(surface) ||
+					!this.#isPublishFailureFixable(surface)
+				) {
+					return;
+				}
+				const surfaceId = surface.id;
+				const errorSnapshot = surface.lastPublishError ?? "";
+				this.#fixingPublishSurfaces.add(surfaceId);
 				this.#drawBanner(surface);
 				const detail = publishFailureDetail(surface.lastPublishError) ?? surface.lastPublishError?.trim() ?? "";
 				const prompt = detail
 					? `Fix the publish build error so this app builds and publishes cleanly:\n\n${detail}`
 					: "Investigate and fix the last publish build failure so this app builds and publishes cleanly.";
 				try {
-					await store.startSession(surface.id, prompt, { previewBaseChangeIds: [] });
+					const created = await store.startSession(surfaceId, prompt, { previewBaseChangeIds: [] });
+					if (created) {
+						this.#publishFixSession.set(surfaceId, { error: errorSnapshot, sessionId: created.id });
+					}
 				} finally {
-					this.#fixingPublish = false;
+					this.#fixingPublishSurfaces.delete(surfaceId);
 					if (this.#surface) this.#drawBanner(this.#surface);
 				}
 				return;

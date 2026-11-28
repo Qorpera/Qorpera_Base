@@ -164,8 +164,7 @@ export function publishFailureDetail(detail: string | null | undefined): string 
 		.slice(newline + 1)
 		.trim()
 		.replace(/\n{3,}/g, "\n\n");
-	if (!rest) return null;
-	return rest.length > 600 ? `${rest.slice(0, 599).trimEnd()}…` : rest;
+	return rest || null;
 }
 
 export function previewStatusText(frame: SurfacePreviewFrameState): string {

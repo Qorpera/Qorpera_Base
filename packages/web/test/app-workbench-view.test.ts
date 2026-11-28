@@ -1241,9 +1241,13 @@ describe("AppWorkbenchView", () => {
 	});
 
 	it("resets empty composer height, disables attach while running, and formats publish error banners", async () => {
+		const longTailError =
+			'The build "npm run build" in "." exited with status 1 after 12 s.\n' +
+			`${"build output line padding ".repeat(26)}\n` +
+			"ERROR: /site/server: This key is not in the checks file's schema.";
 		let failedSurface = appSummary({
 			publishStatus: "failed",
-			lastPublishError: "PREVIEW_BUILD_FAILED\nexit code 1",
+			lastPublishError: `PREVIEW_BUILD_FAILED\n${longTailError}`,
 			publishBeingFixed: false,
 		});
 		const runningTrack = session([], {
@@ -1253,19 +1257,23 @@ describe("AppWorkbenchView", () => {
 			state: "running",
 			openChangeCount: 0,
 		});
-		const startSurfaceSession = vi.fn(async (_surfaceId: string, prompt: string) =>
-			session([], {
+		let startedFix: SurfaceSession | undefined;
+		const startSurfaceSession = vi.fn(async (_surfaceId: string, prompt: string) => {
+			startedFix = session([], {
 				id: SESSION_2,
 				surfaceId: failedSurface.id,
 				title: prompt.slice(0, 80),
 				prompt,
 				state: "running",
 				openChangeCount: 0,
-			}),
-		);
+			});
+			return startedFix;
+		});
 		const client = fakeClient({
 			listSurfaces: vi.fn(async () => [failedSurface]),
-			getSurfaceWorkspace: vi.fn(async () => workspace([runningTrack], { surface: failedSurface })),
+			getSurfaceWorkspace: vi.fn(async () =>
+				workspace(startedFix ? [runningTrack, startedFix] : [runningTrack], { surface: failedSurface }),
+			),
 			surfaceSessionImages: vi.fn(async () => ({ sessionId: SESSION, messages: [] })),
 			startSurfaceSession,
 		});
@@ -1289,21 +1297,45 @@ describe("AppWorkbenchView", () => {
 		expect(warnBanner.textContent).not.toContain("PREVIEW_BUILD_FAILED");
 		expect(warnBanner.querySelector('[data-act="open-publish"]')?.textContent).toBe("Retry");
 		const details = warnBanner.querySelector<HTMLDetailsElement>(".workbench-banner-details")!;
-		expect(details.querySelector(".workbench-banner-detail-text")?.textContent).toBe("exit code 1");
+		expect(details.querySelector(".workbench-banner-detail-text")?.textContent).toContain(
+			"ERROR: /site/server: This key is not in the checks file's schema.",
+		);
 		details.open = true;
 		view.update();
 		expect(view.el.querySelector<HTMLDetailsElement>(".workbench-banner-details")?.open).toBe(true);
 
 		warnBanner.querySelector<HTMLButtonElement>('[data-act="open-publish"]')!.click();
 		await flush();
-		expect(document.querySelector(".surface-sheet-error-pre")?.textContent).toBe("exit code 1");
+		expect(document.querySelector(".surface-sheet-error-pre")?.textContent).toContain(
+			"ERROR: /site/server: This key is not in the checks file's schema.",
+		);
 		document.querySelector<HTMLButtonElement>('[data-act="cancel"]')?.click();
 		await flush();
 
 		warnBanner.querySelector<HTMLButtonElement>('[data-act="fix-publish"]')!.click();
 		await flush();
+		view.update();
 		expect(startSurfaceSession).toHaveBeenCalledTimes(1);
-		expect(startSurfaceSession.mock.calls[0]?.[1]).toContain("exit code 1");
+		expect(startSurfaceSession.mock.calls[0]?.[1]).toContain(
+			"ERROR: /site/server: This key is not in the checks file's schema.",
+		);
+		expect(view.el.querySelector(".workbench-banner.is-warn .workbench-banner-status")?.textContent).toBe(
+			"Being fixed",
+		);
+		expect(view.el.querySelector('[data-act="fix-publish"]')).toBeNull();
+
+		failedSurface = {
+			...failedSurface,
+			lastPublishError: "PREVIEW_BUILD_NO_HOURS\nNo compute hours left",
+			publishBeingFixed: false,
+		};
+		await store.refreshSurfaces();
+		view.update();
+		expect(view.el.querySelector(".workbench-banner.is-warn")?.textContent).toContain(
+			"The company is out of computer hours, so nothing was published.",
+		);
+		expect(view.el.querySelector('[data-act="fix-publish"]')).toBeNull();
+		expect(view.el.querySelector('[data-act="open-publish"]')?.textContent).toBe("Retry");
 
 		failedSurface = { ...failedSurface, publishBeingFixed: true };
 		await store.refreshSurfaces();
