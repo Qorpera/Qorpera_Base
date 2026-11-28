@@ -1178,8 +1178,9 @@ export class AppWorkbenchView {
 		for (const id of [...this.#combineSelected]) {
 			if (!activeIds.has(id)) this.#combineSelected.delete(id);
 		}
-		if (active.length < 2 && this.#combining) {
+		if (active.length < 2 && (this.#combining || this.#explicitCombineActive)) {
 			this.#combining = false;
+			this.#explicitCombineActive = false;
 			this.#combineSelected.clear();
 		}
 		const combineBusy = Boolean(this.#host.store.state.busy[`combine-tracks:${surface.id}`]);
@@ -1258,7 +1259,9 @@ export class AppWorkbenchView {
 					{ class: "workbench-combine-hint" },
 					count === 0
 						? t("Select 2 to 8 tracks to preview or ship together.")
-						: t("{count} tracks selected", { count }),
+						: count === 1
+							? t("1 track selected")
+							: t("{count} tracks selected", { count }),
 				),
 				h(
 					"div",
@@ -1602,6 +1605,7 @@ export class AppWorkbenchView {
 		if (showProgress) {
 			const progressKey = JSON.stringify([
 				selected.id,
+				selected.state,
 				running,
 				selected.currentActivity ?? null,
 				steps,
@@ -1693,19 +1697,27 @@ export class AppWorkbenchView {
 				? h(
 						"ol",
 						{ class: "workbench-progress-steps" },
-						...steps.map((step) =>
-							h(
+						...steps.map((step) => {
+							const status =
+								!running && step.status === "in_progress"
+									? session.state === "failed"
+										? "failed"
+										: session.state === "needs_input"
+											? "pending"
+											: "done"
+									: step.status;
+							return h(
 								"li",
-								{ class: `workbench-step is-${step.status}` },
-								h("span", { class: `workbench-step-dot is-${step.status}`, "aria-hidden": "true" }),
+								{ class: `workbench-step is-${status}` },
+								h("span", { class: `workbench-step-dot is-${status}`, "aria-hidden": "true" }),
 								h(
 									"div",
 									{ class: "workbench-step-copy" },
 									h("span", { class: "workbench-step-label" }, step.label),
 									step.detail ? h("span", { class: "workbench-step-detail" }, step.detail) : null,
 								),
-							),
-						),
+							);
+						}),
 					)
 				: null,
 			checks
@@ -2138,6 +2150,8 @@ export class AppWorkbenchView {
 			primary?.errorDetail ?? null,
 			primary?.fixing ?? false,
 			primary?.kept?.previewId ?? null,
+			primary?.kept?.memberPass ?? null,
+			primary?.kept?.doorActionUrl ?? null,
 			syncingPreview,
 		]);
 		if (previewKey === this.#previewKey) {
@@ -3022,12 +3036,20 @@ export class AppWorkbenchView {
 				this.update(surface);
 				return;
 			}
-			case "toggle-combine":
+			case "toggle-combine": {
+				const wasExplicit = this.#explicitCombineActive;
 				this.#combining = !this.#combining;
 				this.#combineSelected.clear();
 				this.#disarm();
+				if (!this.#combining && wasExplicit) {
+					this.#explicitCombineActive = false;
+					this.#lastTrackAutoSyncKey = "";
+					this.#lastInitialTrackSyncKey = "";
+					this.#syncPreviewToSelection(surface, store.selectedTrackOf(surface.id));
+				}
 				this.update(surface);
 				return;
+			}
 			case "toggle-combine-item": {
 				const sessionId = target.dataset.session;
 				if (!sessionId) return;
@@ -3094,6 +3116,7 @@ export class AppWorkbenchView {
 				return;
 			}
 			case "refresh-preview":
+				this.#door.resetRetryState();
 				this.#lastTrackAutoSyncKey = "";
 				this.#lastInitialTrackSyncKey = "";
 				await store.retryPreview(surface.id, { keepExplicitCombine: this.#explicitCombineActive });

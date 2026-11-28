@@ -7,6 +7,7 @@ import type {
 } from "@qorpera/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { isAppWorkbenchSurface } from "../src/app/surface-kinds.ts";
+import { SITE_DOOR_PASS, SITE_DOOR_READY, SITE_DOOR_SHOWN } from "../src/app/views/site-view.ts";
 import { SurfaceRail } from "../src/app/views/surface-rail.ts";
 import { SurfaceView } from "../src/app/views/surface-view.ts";
 import { PAGE_CONTENT, PAGE_FRAME_URL, PAGE_READY } from "../src/ui/page-frame.ts";
@@ -1439,6 +1440,206 @@ describe("AppWorkbenchView", () => {
 			"The operation was aborted due to timeout",
 		);
 
+		view.dispose();
+		store.dispose();
+	});
+
+	it("syncs reminted kept preview passes, singularizes Combine selection, restores track preview on Combine exit, and settles stale step dots", async () => {
+		const webApp = appSummary();
+		let trackA: SurfaceSession = session(["staged"], {
+			id: SESSION,
+			surfaceId: webApp.id,
+			title: "3D Canvas Studio",
+			state: "ready",
+			progressSteps: [
+				{ id: "s1", label: "Build studio canvas", status: "done" },
+				{ id: "s2", label: "Verify layout", status: "in_progress" },
+			],
+		});
+		const trackB: SurfaceSession = session(["staged"], {
+			id: SESSION_2,
+			surfaceId: webApp.id,
+			title: "Room Dimensions Badge",
+			state: "failed",
+			progressSteps: [{ id: "b1", label: "Run typecheck", status: "in_progress" }],
+			changes: [
+				change(CHANGES[1], 1, "staged", { sessionId: SESSION_2, surfaceId: webApp.id, title: "Badge overlay" }),
+			],
+		});
+		let currentPreview: SurfacePreviewCompositionState = {
+			surfaceId: webApp.id,
+			mode: "single",
+			selectedSessionId: SESSION,
+			previewScope: "track",
+			primary: {
+				previewId: PREVIEW_IDS[0],
+				status: "failed",
+				doorActionUrl: null,
+				memberPass: null,
+				activeRoute: "/",
+				toggledChangeIds: [CHANGES[0]],
+				conflictReport: null,
+				errorDetail: "Reconciliation session timed out after worker retry",
+				kept: {
+					previewId: PREVIEW_IDS[1],
+					doorActionUrl: "https://stifteren-web-app--p0.qorpera.site/__qorpera/member",
+					memberPass: null,
+				},
+				fixing: false,
+			},
+			compareFrames: [],
+		};
+		const mintPreviewPass = vi.fn(async (previewId: string) => ({
+			previewId,
+			doorActionUrl: "https://stifteren-web-app--p0.qorpera.site/__qorpera/member",
+			memberPass: VALID_PASS,
+		}));
+		const selectSurfaceTrackPreview = vi.fn(
+			async (_surfaceId: string, opts?: { sessionId?: string | null; activeRoute?: string }) => {
+				currentPreview = {
+					surfaceId: webApp.id,
+					mode: "single",
+					selectedSessionId: opts?.sessionId ?? null,
+					previewScope: "track",
+					primary: {
+						previewId: PREVIEW_IDS[0],
+						status: "ready",
+						doorActionUrl: "https://stifteren-web-app--p0.qorpera.site/__qorpera/member",
+						memberPass: VALID_PASS,
+						activeRoute: opts?.activeRoute ?? "/",
+						toggledChangeIds: [CHANGES[0]],
+						conflictReport: null,
+						errorDetail: null,
+					},
+					compareFrames: [],
+				};
+				return currentPreview;
+			},
+		);
+		const combineSurfaceTracks = vi.fn(
+			async (_surfaceId: string, sessionIds: readonly string[]): Promise<SurfaceCombineTracksResult> => {
+				currentPreview = {
+					surfaceId: webApp.id,
+					mode: "single",
+					selectedSessionId: null,
+					previewScope: "explicit",
+					primary: {
+						previewId: PREVIEW_IDS[1],
+						status: "ready",
+						doorActionUrl: "https://stifteren-web-app--p0.qorpera.site/__qorpera/member",
+						memberPass: VALID_PASS,
+						activeRoute: "/",
+						toggledChangeIds: [CHANGES[0], CHANGES[1]],
+						conflictReport: null,
+						errorDetail: null,
+					},
+					compareFrames: [],
+				};
+				return { mode: "preview", sessionIds, previewState: currentPreview };
+			},
+		);
+		const client = fakeClient({
+			listSurfaces: vi.fn(async () => [webApp]),
+			getSurfaceWorkspace: vi.fn(async () =>
+				workspace([trackA, trackB], { surface: webApp, previewState: currentPreview }),
+			),
+			mintPreviewPass,
+			selectSurfaceTrackPreview,
+			combineSurfaceTracks,
+		});
+		const store = storeWith(client);
+		await store.load();
+		const view = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, "web-app");
+		document.body.append(view.el);
+		const unsub = store.store.subscribe(() => view.update());
+		for (let i = 0; i < 4; i++) {
+			await flush();
+			view.update();
+		}
+
+		expect(mintPreviewPass).toHaveBeenCalledWith(PREVIEW_IDS[1]);
+		const staging = view.el.querySelector<HTMLIFrameElement>(".surface-door-stage iframe.is-staging")!;
+		expect(staging).not.toBeNull();
+		const postMessage = vi.fn();
+		const fakeWin = { postMessage } as unknown as Window;
+		Object.defineProperty(staging, "contentWindow", { configurable: true, value: fakeWin });
+		const readyEvent = new MessageEvent("message", {
+			origin: location.origin,
+			data: { type: SITE_DOOR_READY },
+		});
+		Object.defineProperty(readyEvent, "source", { value: fakeWin });
+		window.dispatchEvent(readyEvent);
+		expect(postMessage).toHaveBeenCalledWith(
+			expect.objectContaining({ type: SITE_DOOR_PASS, pass: VALID_PASS }),
+			location.origin,
+		);
+		const shownEvent = new MessageEvent("message", {
+			origin: location.origin,
+			data: { type: SITE_DOOR_SHOWN },
+		});
+		Object.defineProperty(shownEvent, "source", { value: fakeWin });
+		window.dispatchEvent(shownEvent);
+		expect(view.el.querySelector(".surface-door-stage iframe.is-shown")).toBe(staging);
+		expect(view.el.querySelector<HTMLElement>(".surface-door-stage .surface-frame.is-waiting")?.hidden).toBe(true);
+		expect(view.el.querySelector<HTMLElement>(".surface-preview-pill")?.textContent).toBe(
+			"The preview could not be built.",
+		);
+
+		const stepDots = [...view.el.querySelectorAll(".workbench-step-dot")].map((el) => el.className);
+		expect(stepDots).toEqual(["workbench-step-dot is-done", "workbench-step-dot is-done"]);
+
+		trackA = { ...trackA, state: "needs_input" };
+		await store.refreshWorkspace(SURFACE);
+		view.update();
+		expect([...view.el.querySelectorAll(".workbench-step-dot")].map((el) => el.className)).toEqual([
+			"workbench-step-dot is-done",
+			"workbench-step-dot is-pending",
+		]);
+
+		trackA = { ...trackA, state: "running" };
+		await store.refreshWorkspace(SURFACE);
+		view.update();
+		expect([...view.el.querySelectorAll(".workbench-step-dot")].map((el) => el.className)).toEqual([
+			"workbench-step-dot is-done",
+			"workbench-step-dot is-in_progress",
+		]);
+
+		view.el.querySelector<HTMLButtonElement>(`[data-act="select-track"][data-session="${SESSION_2}"]`)!.click();
+		await flush();
+		view.update();
+		expect([...view.el.querySelectorAll(".workbench-step-dot")].map((el) => el.className)).toEqual([
+			"workbench-step-dot is-failed",
+		]);
+
+		view.el.querySelector<HTMLButtonElement>(`[data-act="select-track"][data-session="${SESSION}"]`)!.click();
+		await flush();
+		view.update();
+		view.el.querySelector<HTMLButtonElement>('[data-act="toggle-combine"]')!.click();
+		view.update();
+		view.el.querySelector<HTMLButtonElement>(`[data-act="toggle-combine-item"][data-session="${SESSION}"]`)!.click();
+		view.update();
+		expect(view.el.querySelector(".workbench-combine-hint")?.textContent).toBe("1 track selected");
+
+		view.el
+			.querySelector<HTMLButtonElement>(`[data-act="toggle-combine-item"][data-session="${SESSION_2}"]`)!
+			.click();
+		view.update();
+		expect(view.el.querySelector(".workbench-combine-hint")?.textContent).toBe("2 tracks selected");
+
+		view.el.querySelector<HTMLButtonElement>('[data-act="combine-preview"]')!.click();
+		await flush();
+		view.update();
+		expect(view.el.querySelector(".workbench-preview-scope")?.textContent).toBe("Combined (2 tracks)");
+
+		const selectCallsBeforeExit = selectSurfaceTrackPreview.mock.calls.length;
+		view.el.querySelector<HTMLButtonElement>('[data-act="toggle-combine"]')!.click();
+		await flush();
+		view.update();
+		expect(selectSurfaceTrackPreview).toHaveBeenCalledTimes(selectCallsBeforeExit + 1);
+		expect(selectSurfaceTrackPreview).toHaveBeenLastCalledWith(SURFACE, { sessionId: SESSION, activeRoute: "/" });
+		expect(view.el.querySelector(".workbench-preview-scope")?.textContent).toBe("Isolated track preview");
+
+		unsub();
 		view.dispose();
 		store.dispose();
 	});
