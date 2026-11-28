@@ -4,7 +4,7 @@ use crate::driver::{
 use crate::logs::LogRingBuffer;
 use bytes::Bytes;
 use http::Request;
-use http_body_util::Full;
+use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -40,6 +40,8 @@ pub struct DeployRequest {
     pub pids_limit: u32,
     #[serde(default)]
     pub env: HashMap<String, String>,
+    #[serde(default)]
+    pub is_preview: bool,
 }
 
 fn default_health_path() -> String {
@@ -270,8 +272,15 @@ impl AppLifecycleManager {
     }
 
     pub async fn deploy_blue_green(&self, req: DeployRequest) -> Result<DeploymentStatus, String> {
-        let site_lock = self.site_deploy_lock(&req.site_id)?;
-        let _site_guard = site_lock.lock().await;
+        let site_lock = if req.is_preview {
+            None
+        } else {
+            Some(self.site_deploy_lock(&req.site_id)?)
+        };
+        let _site_guard = match &site_lock {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
 
         let dep_lock = self.deployment_lock(&req.deployment_id)?;
         let (status, previous_live) = {
@@ -336,7 +345,9 @@ impl AppLifecycleManager {
             }
 
             let now_ms = unix_ms();
-            let previous_live = {
+            let previous_live = if req.is_preview {
+                None
+            } else {
                 let mut live_map = self.live_by_site.lock().map_err(|_| "lock_poisoned".to_string())?;
                 let prev = live_map.insert(req.site_id.clone(), req.deployment_id.clone());
                 if prev.as_deref() == Some(req.deployment_id.as_str()) {
@@ -713,11 +724,33 @@ impl AppLifecycleManager {
     }
 
     pub async fn stop_deployment(&self, deployment_id: &str) -> Result<(), String> {
+        let _ = self.stop_deployment_if_upstream(deployment_id, None).await?;
+        Ok(())
+    }
+
+    pub async fn stop_deployment_if_upstream(
+        &self,
+        deployment_id: &str,
+        expected_upstream_addr: Option<&str>,
+    ) -> Result<bool, String> {
         let dep_lock = self.deployment_lock(deployment_id)?;
         let res = {
             let _dep_guard = dep_lock.lock().await;
+            if let Some(expected) = expected_upstream_addr {
+                let actual = {
+                    let map = self.deployments.lock().map_err(|_| "lock_poisoned".to_string())?;
+                    map.get(deployment_id)
+                        .and_then(|entry| entry.handle.as_ref().map(|h| h.upstream_addr.clone()))
+                };
+                if let Some(actual_addr) = actual {
+                    if actual_addr != expected {
+                        return Ok(false);
+                    }
+                }
+            }
             self.stop_deployment_unlocked(deployment_id, InstanceState::Stopped, true)
-                .await
+                .await?;
+            Ok(true)
         };
         drop(dep_lock);
         self.prune_stopped_history();
@@ -1123,9 +1156,10 @@ async fn wait_for_thawed_health(
     let mut last_err = "not_ready".to_string();
     let mut step = THAW_HEALTH_INTERVAL;
     let mut last_running_check = Instant::now();
+    let mut sender: Option<hyper::client::conn::http1::SendRequest<Full<Bytes>>> = None;
     // WHY: Back off probes and throttle LXD state checks so a slow thaw cannot storm the LXD Unix socket at 100 req/s.
     while Instant::now() < deadline {
-        match probe_http(addr, &path).await {
+        match probe_http_reused(addr, &path, &mut sender).await {
             Ok(()) => return Ok(()),
             Err(err) => {
                 last_err = err;
@@ -1157,8 +1191,9 @@ async fn wait_for_health(
     };
     let mut last_err = "not_ready".to_string();
     let mut step = Duration::from_millis(10).min(interval);
+    let mut sender: Option<hyper::client::conn::http1::SendRequest<Full<Bytes>>> = None;
     while Instant::now() < deadline {
-        match probe_http(addr, &path).await {
+        match probe_http_reused(addr, &path, &mut sender).await {
             Ok(()) => return Ok(()),
             Err(err) => {
                 last_err = err;
@@ -1170,19 +1205,43 @@ async fn wait_for_health(
     Err(last_err)
 }
 
-async fn probe_http(addr: &str, path: &str) -> Result<(), String> {
-    let stream = tokio::time::timeout(Duration::from_millis(500), TcpStream::connect(addr))
-        .await
-        .map_err(|_| "connect_timeout".to_string())?
-        .map_err(|e| format!("connect: {e}"))?;
-    let _ = stream.set_nodelay(true);
-    let io = TokioIo::new(stream);
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
-        .await
-        .map_err(|e| format!("handshake: {e}"))?;
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
+async fn probe_http_reused(
+    addr: &str,
+    path: &str,
+    cached: &mut Option<hyper::client::conn::http1::SendRequest<Full<Bytes>>>,
+) -> Result<(), String> {
+    let reusable = match cached.take() {
+        Some(mut existing) if !existing.is_closed() => {
+            if existing.ready().await.is_ok() {
+                Some(existing)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    let mut sender = match reusable {
+        Some(existing) => existing,
+        None => {
+            let stream = tokio::time::timeout(Duration::from_millis(500), TcpStream::connect(addr))
+                .await
+                .map_err(|_| "connect_timeout".to_string())?
+                .map_err(|e| format!("connect: {e}"))?;
+            let _ = stream.set_nodelay(true);
+            let io = TokioIo::new(stream);
+            let (s, conn) = tokio::time::timeout(
+                Duration::from_millis(500),
+                hyper::client::conn::http1::handshake(io),
+            )
+            .await
+            .map_err(|_| "handshake_timeout".to_string())?
+            .map_err(|e| format!("handshake: {e}"))?;
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            s
+        }
+    };
     let req = Request::builder()
         .method("GET")
         .uri(path)
@@ -1193,10 +1252,15 @@ async fn probe_http(addr: &str, path: &str) -> Result<(), String> {
         .await
         .map_err(|_| "response_timeout".to_string())?
         .map_err(|e| format!("request: {e}"))?;
-    if res.status().is_success() {
+    let status = res.status();
+    let _ = tokio::time::timeout(Duration::from_millis(200), res.into_body().collect()).await;
+    if !sender.is_closed() {
+        *cached = Some(sender);
+    }
+    if status.is_success() {
         Ok(())
     } else {
-        Err(format!("status_{}", res.status().as_u16()))
+        Err(format!("status_{}", status.as_u16()))
     }
 }
 

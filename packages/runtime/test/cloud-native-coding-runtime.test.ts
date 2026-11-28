@@ -1,17 +1,29 @@
 import { createHash, randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { mkdir, mkdtemp, rm, stat } from "node:fs/promises";
+import { connect } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { CLAUDE_BOX_CODING_FOLDERS, CLAUDE_BOX_TOOLS, type ClaudeCodeBox } from "../src/cloud-claude-box.ts";
+import type { ClaudeWorkerLogins } from "../src/cloud-claude-worker.ts";
 import type { CloudCodingCommandGateway } from "../src/cloud-coding-command-tools.ts";
 import { HttpCloudCodingControl } from "../src/cloud-coding-control.ts";
+import { CODING_MAKE_PICTURE_SCHEMA } from "../src/cloud-coding-picture-tool.ts";
 import { CloudControlRpcEnded } from "../src/cloud-control-errors.ts";
 import {
+	boundClaudeSystemNote,
+	CLAUDE_CODING_SYSTEM_NOTE,
+	CLAUDE_SURFACE_CODING_SYSTEM_NOTE,
 	type CloudCodingNativeControl,
 	CloudNativeCodingRuntime,
 	type CloudNativeCodingTurnContext,
 	parseCloudCodingTurnContext,
 } from "../src/cloud-native-coding-runtime.ts";
+import { CHATGPT_PLAN_DIRECTORY } from "../src/cloud-native-isolation.ts";
 import type { NativeCompanyExecutionRequest } from "../src/cloud-native-provider-host.ts";
+import { nativeProviderFailureCode } from "../src/cloud-native-provider-service.ts";
 import { runCloudNativeRunToolSession } from "../src/cloud-native-run-tool-session.ts";
 import { CLOUD_RUN_ROW_READ_MS, CloudNativeToolRun } from "../src/cloud-native-tool-authority.ts";
 import {
@@ -21,6 +33,7 @@ import {
 	cloudToolJsonText,
 } from "../src/cloud-native-tool-boundary.ts";
 import { CloudNativeToolOperations } from "../src/cloud-native-tool-operations.ts";
+import { CloudPictureChannel } from "../src/cloud-picture-channel.ts";
 import { CLOUD_RUNTIME_NATIVE_BINARY_SHA256 } from "../src/cloud-runtime-bundle.generated.ts";
 import {
 	CloudRuntimeDiagnosticError,
@@ -29,6 +42,7 @@ import {
 } from "../src/cloud-runtime-observability.ts";
 import { SITE_NAME_RULE } from "../src/cloud-site-tools.ts";
 import type { CloudWakeEnvelope } from "../src/cloud-wake-bus.ts";
+import { folderWriterFixture } from "./fixtures/folder-writer-fixture.ts";
 import { nativeToolAuthorityFixture } from "./fixtures/native-tool-authority-fixture.ts";
 import { pngFile, pngHeader, pngRows } from "./fixtures/png-fixture.ts";
 
@@ -51,7 +65,7 @@ function fixture() {
 		turnId,
 		vmId,
 		harness: "codex",
-		model: null,
+		model: null as string | null,
 		repository,
 		branch: `qorpera/coding/${workerId}`,
 		baseSha: "a".repeat(40),
@@ -185,6 +199,15 @@ function fixture() {
 }
 
 describe("the coding composition of a native turn", () => {
+	it("fails closed on claude-code coding turns instead of falling back to Codex", async () => {
+		const f = fixture();
+		f.coding.harness = "claude-code";
+		(f.turn.wake.payload as Record<string, unknown>).coding = { harness: "claude-code" };
+		await expect(f.runtime.execute(f.request, "/private", f.context.signal, f.turn)).rejects.toThrow(
+			"CODING_CLAUDE_DRIVER_UNAVAILABLE",
+		);
+		expect(runCloudNativeRunToolSession).not.toHaveBeenCalled();
+	});
 	it("aborts a streaming native session when the session lease is revoked between tools", async () => {
 		vi.useFakeTimers();
 		const f = fixture();
@@ -281,17 +304,18 @@ describe("the coding composition of a native turn", () => {
 					// repository's checks file before a landing; the session writes the file and runs the same checks first.
 					"In a repository kept in Qorpera: never hand in half-done or failing work: it would not pass its checks, or would go in unfinished; hand in what is whole and passes its checks and name what is left, or, with nothing whole yet, call coding_ask.",
 					"In a repository kept in Qorpera, Qorpera runs the repository's checks before your commit goes into its default branch: the commands in .qorpera/checks.json, each from the top of a clean copy of what would go in (your commit, or your commit merged with the default branch when it moved), on this machine, with CI=true and stdin closed.",
-					"Only work whose every check passes goes in; otherwise nothing goes in and the turn fails with the check that failed and the end of its output.",
+					"Only work whose every check passes goes in; otherwise nothing goes in and the turn fails with the check that failed and the end of its output (plus parsed failed tests when artifacts are configured; full masked logs and declared artifacts are saved in the advisory folder code/<owner>/<name>/_check-runs/<runId>/ with the last 20 runs retained).",
 					'When the repository has no checks file, add one in this change: {"checks":[{"name":"install","run":"npm ci"},{"name":"test","run":"npm test"},{"name":"build","run":"npm run build"}]} for a Node project, or the commands that install, test and build yours;',
-					"each check has a name (lower case, digits, . _ -), a run command, and may have timeoutSeconds (10 to 1800, 600 when left out; at most 3600 in all) and cwd (a folder of the repository).",
-					'Checks run sequentially unless any check lists "needs" (an array of check names that must pass first), in which case ready checks run in parallel up to 4 at once (e.g. install first, then lint, typecheck and test with "needs":["install"], then build with "needs":["lint","typecheck","test"]); parallel checks share one copy, so do not let two of them write the same files.',
+					'each check has a name (lower case, digits, . _ -), a run command, and may have timeoutSeconds (10 to 1800, 600 when left out; counted with retries as timeoutSeconds * (1 + retries), at most 3600 s on the critical path and 7200 s total CPU), cwd (a folder of the repository), needs, exclusive, retries (0 to 2), paths, pathsIgnore, alwaysRun, env (non-reserved variables), secrets (least-privilege vault allow-list enforced at landing), and artifacts ({paths, when: "on_failure"|"always", format: "junit"|"tap"|"vitest-json"|"raw"}).',
+					"Top-level fields may also set maxParallel (1 to 8, default 4), failFast (default true), and caches ([{key, paths, restoreKeys}] using hash('<file>') templates, restored via CoW for untracked paths only without overwriting committed files and saved only after passing landings).",
+					'Checks run sequentially unless any check lists "needs" (an array of check names that must pass first), in which case ready checks run in parallel up to maxParallel at once (e.g. install first, then lint, typecheck and test with "needs":["install"], then build with "needs":["lint","typecheck","test"]); parallel checks share one copy, so do not let two of them write the same files (mark mutually-conflicting steps exclusive:true).',
 					// Own code storage, step 4 (20260930729000): a website's built folder, named in the checks file, is the
 					// change's site for What's new, within a site's limits and with none of the session's secret values.
 					'When the project is a website, add "site": {"folder": "dist"} to the checks file, with the folder your build writes:',
 					"once every check passed, Qorpera takes the web files in that folder (index.html at its top, at most 500 files and 25 MB in at most 100 folders, none hidden) as the site of this change, and nothing goes in when they are missing or hold one of this session's secret values.",
 					// Step 4's live proof (11 November 2026): What's new showed the site's address; a site's title is its name there.
 					// Step 5.1 (v247): the name makes the site's own host, and follows the kernel's name rule in its own words.
-					'It may also give "name", the name in the site\'s address https://<name>.qorpera.com/, used once, when the site is first made, and "title", the name members see for the site (1 to 120 characters on one line, no space at either end).',
+					'It may also give "name", the name in the site\'s address, used once, when the site is first made, and "title", the name members see for the site (1 to 120 characters on one line, no space at either end).',
 					`no space at either end). ${SITE_NAME_RULE} The site is served`,
 					// The first live site (Wristband, 11 November 2026) loaded /src/style.css from the top of the sites' domain,
 					// which the old host never served. Since site hosts (v247) a site is served at the top of its own address,
@@ -299,11 +323,11 @@ describe("the coding composition of a native turn", () => {
 					"The site is served at the top of an address of its own, so its pages, styles and scripts may link its files from / (/src/app.js) or relatively (src/app.js): both work.",
 					"Never build a key into the site.",
 					'For a full-stack or server-rendered webapp (Node, Next.js, Astro, SvelteKit, Python, Go or Docker), set "site": {"kind": "server", "port": 3000, "healthPath": "/health", "dockerfile": "Dockerfile", "name": "...", "title": "..."}',
-					"Every passing change deploys first to the Qorpera hosted domain (https://<name>.qorpera.site/, preview at https://<name>--next.qorpera.site/ via What's new), after which a founder or admin can make it public and attach a custom domain with automatic HTTPS in Sites.",
+					"Every passing change deploys first to the site's own address (What's new shows it, and a preview of the next version), after which a founder or admin can make it live with Go live and attach a custom domain with automatic HTTPS on the website's page in the app.",
 					"Make checks fast and honest: they must not need servers or ports your own commands hold, or files git does not track.",
 					// The session's copy is in its home, on the machine's disk, and is removed first, so a second run after a
 					// fix works.
-					'Before coding_finish, run them yourself the same way: rm -rf ~/qorpera-check && git clone --quiet --shared --no-checkout "$(git rev-parse --path-format=absolute --git-common-dir)" ~/qorpera-check && git -C ~/qorpera-check checkout --quiet --detach <commit>, then each command in ~/qorpera-check with CI=true.',
+					"Before coding_finish, run them yourself via coding_run_command with runChecks:true, cleanCopy:true, and (for websites) validateSite:true to test HEAD inside a clean git clone matching landing without landing on main; mid-session you can also call runChecks:true (with optional checkNames, auto-including transitive needs, and failFast) in the current worktree with CI=true QORPERA_CHECKS=1 (note: per-check secrets allow-lists are enforced at landing, whereas pre-flight runs with the session environment).",
 					"Never remove or weaken a check or a test to make it pass: the record of your change shows every change to the checks.",
 					"Never commit test output or logs as proof; the record says which checks passed. Write tests with a change that can be tested. Keep a README that says how to install, test, build and start the project.",
 					"the landing merges your commit with it, and the checks run on that merge; if the two conflict, the turn fails and says so",
@@ -843,7 +867,7 @@ describe("the coding composition of a native turn", () => {
 		expect(instructions).toContain("a new disk keeps only /company, which holds the repository");
 		// Own code storage, step 6: the machine's package caches, which its sessions and the checks share.
 		expect(instructions).toContain(
-			"start fresh. Packages you download with npm, pnpm, pip, uv and Playwright are kept on this machine for later sessions and for Qorpera's checks. ",
+			"start fresh. Packages you download with npm, pnpm, pip, uv, Playwright, Cargo, Go, Bun, Turborepo and sccache are kept on this machine for later sessions and for Qorpera's checks. ",
 		);
 		expect(f.gateway.start).not.toHaveBeenCalled();
 		expect(f.coding.submission).toMatchObject({
@@ -1694,8 +1718,112 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 		expect(finishDescription).toContain("staged on the session branch for founder Preview and approval");
 		expect(finishDescription).not.toContain("lands into");
 		expect(capturedInstructions).toContain("Surface Staged Mode");
+		expect(capturedInstructions).toContain("Surface Preview and CI contract");
+		expect(capturedInstructions).toContain('"surfaceGate": "stage"');
+		expect(capturedInstructions).toContain("apps/<repo>*/index.html");
+		expect(capturedInstructions).not.toContain("qorpera.site");
+		expect(capturedInstructions).not.toContain("What's new");
+		expect(capturedInstructions).not.toContain("gets the commit landed on its default branch");
 		expect(capturedPrompt).toContain("END_MARKER");
+		expect(Buffer.byteLength(capturedPrompt)).toBeLessThanOrEqual(64 * 1024);
 		expect(recordChange).toHaveBeenCalledTimes(1);
+	});
+
+	it("enforces the 64 KiB prompt byte cap after appending a large Surface turn brief", async () => {
+		const f = await fixture();
+		let capturedPrompt = "";
+		let admittedBytes = 0;
+		const baseCall = f.control.call;
+		f.control.call = vi.fn(async (method, args, signal) => {
+			if (method === "qorpera_begin_native_coding_execution") {
+				admittedBytes = Number(args.p_context_bytes);
+			}
+			return baseCall(method, args, signal);
+		});
+		f.turnContext.earlierTurns = Array.from({ length: 12 }, (_, index) => ({
+			sequence: index + 1,
+			input: {
+				from: index === 0 ? "dispatch" : "member",
+				text: index === 0 ? null : `Reply ${index}: ${"x".repeat(3200)}`,
+			},
+			submitted: {
+				kind: "finish",
+				summary: `Turn ${index + 1} summary ${"y".repeat(3200)}`,
+				question: null,
+				options: [],
+				headSha: "a".repeat(40),
+			},
+			outcome: {
+				state: "succeeded",
+				summary: `Outcome ${index + 1} ${"z".repeat(1200)}`,
+				reason: null,
+				needs: null,
+				options: [],
+				pullRequest: null,
+			},
+		}));
+		f.coding.sequence = 13;
+		f.turnContext.input = { from: "member", text: "Continue polishing the surface.", answers: null };
+
+		vi.mocked(runCloudNativeRunToolSession).mockImplementationOnce(async (options) => {
+			capturedPrompt = options.prompt ?? "";
+			const run = await CloudNativeToolRun.open(f.binding, f.control, options.signal);
+			try {
+				const adapters = await options.tools(
+					f.authority.identity,
+					new CloudNativeToolOperations(run, f.control),
+					run,
+				);
+				await options.beginExecution(
+					{
+						type: "namespace",
+						name: "qorpera",
+						tools: adapters.tools.map((tool) => ({
+							type: "function",
+							name: tool.name,
+							description: tool.description,
+							inputSchema: tool.inputSchema,
+						})),
+					},
+					options.signal,
+				);
+				const finish = adapters.tools.find((tool) => tool.name === "coding_finish")!;
+				await finish.execute(
+					finish.parseArguments({
+						operationKey: "finish-capped-surface",
+						headSha: "b".repeat(40),
+						summary: "Polished.",
+					}),
+					f.context,
+				);
+				return { providerSessionId: "native-thread", toolCalls: 1, codexVersion: "pinned", fencedRequests: 1 };
+			} finally {
+				run.close();
+			}
+		});
+
+		await f.runtime.execute(f.request, "/private", f.context.signal, {
+			...f.turn,
+			wake: { ...f.turn.wake, payload: { ...f.turn.wake.payload, sequence: 13 } },
+			surfaceSession: {
+				sessionId: "22222222-2222-4222-8222-222222222222",
+				surfaceSlug: "website",
+				surfaceTitle: "Website",
+				repositoryKey: "surfaces/website",
+				briefMarkdown: "Brief ".repeat(1400),
+				fullPrompt: "Full prompt ".repeat(1400),
+				identityContext: {
+					briefMarkdown: "Identity ".repeat(500),
+					voiceSummary: "Voice ".repeat(400),
+					tokensJson: `{"brand":"${"t".repeat(3000)}"}`,
+				},
+				recordChange: vi.fn(),
+			},
+		});
+
+		expect(Buffer.byteLength(capturedPrompt)).toBeLessThanOrEqual(64 * 1024);
+		expect(admittedBytes).toBe(Buffer.byteLength(capturedPrompt));
+		expect(capturedPrompt).toContain("# Surface Context: Website (website)");
 	});
 
 	it("shows the member's attached images through coding_view_attachment on a surface turn", async () => {
@@ -1904,5 +2032,2005 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 		expect(
 			parseCloudCodingTurnContext(omitted, { workerId: f.coding.workerId, sequence: 1 }, repository).secretNames,
 		).toEqual([]);
+	});
+
+	it("guides read-only and zero-commit coding turns to call coding_finish with unchanged headSha instead of coding_ask", async () => {
+		const f = fixture();
+		f.coding.repository = { host: "qorpera", owner: "company", name: "website", baseBranch: "main" };
+		vi.mocked(runCloudNativeRunToolSession).mockImplementationOnce(async (options) => {
+			const run = await CloudNativeToolRun.open(f.binding, f.control, options.signal);
+			try {
+				const adapters = await options.tools(
+					f.authority.identity,
+					new CloudNativeToolOperations(run, f.control),
+					run,
+				);
+				expect(options.runtimeInstructions).toContain(
+					"Never use coding_ask to hand off a read-only or no-change report",
+				);
+				expect(options.runtimeInstructions).toContain(
+					"never mention internal Qorpera tools, harnesses, or landing workflows in a coding_ask question",
+				);
+				expect(options.runtimeInstructions).toContain(
+					"when HEAD still equals the session's baseSha (no commits beyond the session base, and on GitHub with no open pull request), the platform completes the turn cleanly as a report-only handoff without adding a checks file, running checks, landing on the default branch, or opening a pull request; commits from earlier turns beyond baseSha that have not landed are handed in as usual.",
+				);
+				const finish = adapters.tools.find((tool) => tool.name === "coding_finish")!;
+				const ask = adapters.tools.find((tool) => tool.name === "coding_ask")!;
+				expect(finish.description).toContain("where HEAD still equals the session's baseSha");
+				expect(finish.description).toContain("report-only handoff");
+				expect(finish.description).toContain(
+					"without running checks, landing on the default branch, or opening a pull request; commits from earlier turns beyond baseSha that have not landed are handed in as usual.",
+				);
+				expect(
+					(finish.inputSchema as { properties: { headSha: { description?: string } } }).properties.headSha
+						.description,
+				).toContain("Equals the session's baseSha when no commits exist beyond the session base.");
+				expect(ask.description).toContain("never to hand off a read-only or no-change report");
+				expect(ask.description).toContain("never mention internal Qorpera tools, harnesses, or landing mechanics");
+				const correction = await options.turnCorrection?.(options.signal);
+				expect(correction).toContain(
+					"For a read-only or no-change task where HEAD still equals the session's baseSha",
+				);
+				expect(correction).toContain("nothing will be landed or pushed");
+				expect(correction).toContain("including an unlanded commit from an earlier turn");
+				expect(correction).toContain("without internal harness jargon");
+				await finish.execute(
+					finish.parseArguments({
+						operationKey: "readonly-handoff",
+						headSha: f.coding.baseSha,
+						summary: "Top-level files are index.html, styles.css, and README.md. No files were modified.",
+					}),
+					f.context,
+				);
+				expect(await options.turnCorrection?.(options.signal)).toBeUndefined();
+				return { providerSessionId: "native-thread", toolCalls: 1, codexVersion: "pinned", fencedRequests: 1 };
+			} finally {
+				run.close();
+			}
+		});
+		await f.runtime.execute(f.request, "/private", f.context.signal, f.turn);
+		expect(f.call).toHaveBeenCalledWith(
+			"qorpera_submit_coding_turn",
+			expect.objectContaining({
+				p_binding: f.binding,
+				p_submission: {
+					kind: "finish",
+					operationKey: "readonly-handoff",
+					headSha: f.coding.baseSha,
+					summary: "Top-level files are index.html, styles.css, and README.md. No files were modified.",
+				},
+			}),
+			expect.any(AbortSignal),
+		);
+
+		const surface = fixture();
+		surface.coding.repository = { host: "qorpera", owner: "surfaces", name: "website", baseBranch: "main" };
+		vi.mocked(runCloudNativeRunToolSession).mockImplementationOnce(async (options) => {
+			const run = await CloudNativeToolRun.open(surface.binding, surface.control, options.signal);
+			try {
+				const adapters = await options.tools(
+					surface.authority.identity,
+					new CloudNativeToolOperations(run, surface.control),
+					run,
+				);
+				expect(options.runtimeInstructions).toContain(
+					"Never use coding_ask to hand off a read-only or no-change report",
+				);
+				expect(options.runtimeInstructions).toContain(
+					"For a read-only, inspection, or no-change turn where HEAD still equals the session's baseSha (no commits beyond the session base), call coding_finish with that headSha",
+				);
+				const finish = adapters.tools.find((tool) => tool.name === "coding_finish")!;
+				expect(finish.description).toContain(
+					"For a read-only or no-change turn where HEAD still equals the session's baseSha",
+				);
+				const correction = await options.turnCorrection?.(options.signal);
+				expect(correction).toContain(
+					"For a read-only or no-change task where HEAD still equals the session's baseSha",
+				);
+				expect(correction).toContain("without internal harness jargon");
+				await finish.execute(
+					finish.parseArguments({
+						operationKey: "surface-readonly-handoff",
+						headSha: surface.coding.baseSha,
+						summary: "Inspected the surface workspace; no changes needed.",
+					}),
+					surface.context,
+				);
+				return {
+					providerSessionId: "native-surface-thread",
+					toolCalls: 1,
+					codexVersion: "pinned",
+					fencedRequests: 1,
+				};
+			} finally {
+				run.close();
+			}
+		});
+		await surface.runtime.execute(surface.request, "/private", surface.context.signal, {
+			...surface.turn,
+			surfaceSession: {
+				sessionId: randomUUID(),
+				surfaceSlug: "website",
+				surfaceTitle: "Website",
+				repositoryKey: "surfaces/website",
+				folderRoot: null,
+				briefMarkdown: null,
+				recordChange: vi.fn(),
+			},
+		});
+	});
+
+	it("offers make_picture with a picture channel on Codex logins with folder commit support and fences its inline images", async () => {
+		const f = fixture();
+		f.coding.repository = { host: "qorpera", owner: "surfaces", name: "website", baseBranch: "main" };
+		const worktree = `code/surfaces/website/worktrees/${f.coding.workerId}`;
+		const fw = await folderWriterFixture({
+			folders: ["code", "code/surfaces", "code/surfaces/website", "code/surfaces/website/worktrees", worktree],
+		});
+		const identityRoot = await mkdtemp(join(tmpdir(), "qorpera-coding-picture-"));
+		const png = pngFile(pngHeader(2, 1, 8, 2), pngRows([[255, 0, 0, 0, 0, 255]]));
+		const recordedViews: unknown[] = [];
+		const original = f.call.getMockImplementation()!;
+		f.call.mockImplementation(async (method, args, signal) => {
+			if (method === "qorpera_record_coding_context_view") {
+				recordedViews.push(args.p_view);
+				return {
+					schema: "qorpera.native-context-view-receipt/v1",
+					viewId: randomUUID(),
+					requestId: (args.p_view as { requestId: string }).requestId,
+					sha256: "e".repeat(64),
+					ordinal: recordedViews.length,
+				};
+			}
+			return original(method, args, signal);
+		});
+		const controlWithFolder: CloudCodingNativeControl = {
+			...f.control,
+			beginToolOperation: (binding, input, signal) => fw.operationControl.beginToolOperation(binding, input, signal),
+			completeToolOperation: (binding, input, signal) =>
+				fw.operationControl.completeToolOperation(binding, input, signal),
+			completeFolderToolOperation: (binding, input, signal) =>
+				fw.operationControl.completeFolderToolOperation!(binding, input, signal),
+		};
+		const runtime = new CloudNativeCodingRuntime({
+			control: controlWithFolder,
+			gateway: f.gatewayFactory,
+			command: ["codex"],
+			binarySha256: CLOUD_RUNTIME_NATIVE_BINARY_SHA256,
+		});
+		let offered: string[] = [];
+		let capturedInstructions = "";
+		let receivedPictures: CloudPictureChannel | undefined;
+		try {
+			vi.mocked(runCloudNativeRunToolSession).mockImplementationOnce(async (options) => {
+				receivedPictures = options.pictures;
+				capturedInstructions = options.runtimeInstructions ?? "";
+				options.pictures?.attach(async () => ({ png, revisedPrompt: "A calm studio hero." }));
+				const run = await CloudNativeToolRun.open(f.binding, options.controlPlane, options.signal);
+				try {
+					const adapters = await options.tools(
+						f.authority.identity,
+						new CloudNativeToolOperations(run, options.controlPlane),
+						run,
+					);
+					offered = adapters.tools.map((tool) => tool.name);
+					const boundary = new CloudNativeToolBoundary({
+						companyId: f.authority.identity.companyId,
+						runId: f.authority.identity.runId,
+						identity: f.authority.identity,
+						tools: adapters.tools,
+						assertActive: async () => undefined,
+						signal: options.signal,
+					});
+					try {
+						const invoked = await boundary.invoke("pic-1", "qorpera", "make_picture", {
+							operationKey: "hero-1",
+							path: "assets/hero.png",
+							prompt: "A calm studio hero of a matte headband on warm stone.",
+						});
+						expect(invoked.success).toBe(true);
+						expect(invoked.contentItems).toHaveLength(2);
+						const envelopeText = invoked.contentItems[0].text;
+						const answer = JSON.parse(JSON.parse(envelopeText).content.text);
+						expect(answer).toMatchObject({
+							schema: CODING_MAKE_PICTURE_SCHEMA,
+							state: "applied",
+							kind: "image",
+							path: "assets/hero.png",
+						});
+						const fenced = await boundary.fenceNativeResults([
+							{
+								kind: "function_call_output",
+								callId: "pic-1",
+								output: [
+									{ type: "input_text", text: envelopeText },
+									{ type: "input_image", sha256: answer.imageSha256 },
+								],
+							},
+						]);
+						const frame = {
+							schema: "qorpera.native-result-fence/v1" as const,
+							requestId: "req-pic-1",
+							threadId: "thread",
+							turnId: "turn",
+							purpose: "turn" as const,
+							outputs: [],
+						};
+						await adapters.recordContextView(frame, fenced, options.signal);
+						expect(recordedViews).toHaveLength(1);
+						await expect(
+							adapters.recordContextView(
+								{ ...frame, requestId: "req-pic-bad-hash" },
+								[{ ...fenced[0]!, imageSha256: "f".repeat(64) }],
+								options.signal,
+							),
+						).rejects.toThrow("CODING_CONTEXT_RESOURCES_REFUSED");
+					} finally {
+						boundary.close();
+					}
+					const finishTool = adapters.tools.find((tool) => tool.name === "coding_finish")!;
+					await finishTool.execute(
+						finishTool.parseArguments({
+							operationKey: "pic-finish",
+							summary: "Generated assets/hero.png.",
+							headSha: "b".repeat(40),
+						}),
+						f.context,
+					);
+					return {
+						providerSessionId: "native-pic-thread",
+						toolCalls: 2,
+						codexVersion: "pinned",
+						fencedRequests: 2,
+					};
+				} finally {
+					run.close();
+				}
+			});
+
+			await runtime.execute(f.request, identityRoot, f.context.signal, {
+				...f.turn,
+				folder: fw.folder,
+				surfaceSession: {
+					sessionId: randomUUID(),
+					surfaceSlug: "website",
+					surfaceTitle: "Website",
+					repositoryKey: "surfaces/website",
+					folderRoot: null,
+					briefMarkdown: null,
+					recordChange: vi.fn(),
+				},
+			});
+
+			expect(receivedPictures).toBeInstanceOf(CloudPictureChannel);
+			expect(offered).toEqual([
+				"coding_run_command",
+				"coding_read_command",
+				"coding_cancel_command",
+				"coding_record_change",
+				"make_picture",
+				"coding_finish",
+				"coding_ask",
+			]);
+			expect(fw.files.has(`${worktree}/assets/hero.png`)).toBe(true);
+			expect(capturedInstructions).toContain("Use make_picture to generate bespoke PNG imagery");
+			expect(capturedInstructions.split("multiple scrolled viewport-sized slices")).toHaveLength(2);
+			expect(capturedInstructions).toContain("1920x1200");
+			expect(capturedInstructions).toContain("structural skeleton and visual vibe");
+			expect(capturedInstructions).toContain("qorpera-identity.css");
+
+			await mkdir(join(identityRoot, CHATGPT_PLAN_DIRECTORY));
+			f.coding.submission = null;
+			let planOffered: string[] = [];
+			let planPictures: CloudPictureChannel | undefined;
+			let planInstructions = "";
+			vi.mocked(runCloudNativeRunToolSession).mockImplementationOnce(async (options) => {
+				planPictures = options.pictures;
+				planInstructions = options.runtimeInstructions ?? "";
+				const run = await CloudNativeToolRun.open(f.binding, options.controlPlane, options.signal);
+				try {
+					const adapters = await options.tools(
+						f.authority.identity,
+						new CloudNativeToolOperations(run, options.controlPlane),
+						run,
+					);
+					planOffered = adapters.tools.map((tool) => tool.name);
+					const finishTool = adapters.tools.find((tool) => tool.name === "coding_finish")!;
+					await finishTool.execute(
+						finishTool.parseArguments({
+							operationKey: "plan-finish",
+							summary: "Done without picture lane.",
+							headSha: "b".repeat(40),
+						}),
+						f.context,
+					);
+					return {
+						providerSessionId: "native-plan-thread",
+						toolCalls: 1,
+						codexVersion: "pinned",
+						fencedRequests: 1,
+					};
+				} finally {
+					run.close();
+				}
+			});
+
+			await runtime.execute(f.request, identityRoot, f.context.signal, {
+				...f.turn,
+				folder: fw.folder,
+			});
+
+			expect(planPictures).toBeUndefined();
+			expect(planOffered).not.toContain("make_picture");
+			expect(planInstructions).not.toContain("Use make_picture to generate bespoke PNG imagery");
+			expect(planInstructions).toContain("multiple scrolled viewport-sized slices");
+			expect(planInstructions).toContain("1920x1200");
+
+			const externalPictures = new CloudPictureChannel();
+			externalPictures.attach(async () => ({ png, revisedPrompt: "External lane" }));
+			f.coding.submission = null;
+			let externalCodexPictures: CloudPictureChannel | undefined;
+			let externalOffered: string[] = [];
+			vi.mocked(runCloudNativeRunToolSession).mockImplementationOnce(async (options) => {
+				externalCodexPictures = options.pictures;
+				const run = await CloudNativeToolRun.open(f.binding, options.controlPlane, options.signal);
+				try {
+					const adapters = await options.tools(
+						f.authority.identity,
+						new CloudNativeToolOperations(run, options.controlPlane),
+						run,
+					);
+					externalOffered = adapters.tools.map((tool) => tool.name);
+					const finishTool = adapters.tools.find((tool) => tool.name === "coding_finish")!;
+					await finishTool.execute(
+						finishTool.parseArguments({
+							operationKey: "external-pic-finish",
+							summary: "Done with external picture lane.",
+							headSha: "c".repeat(40),
+						}),
+						f.context,
+					);
+					return {
+						providerSessionId: "native-external-pic-thread",
+						toolCalls: 1,
+						codexVersion: "pinned",
+						fencedRequests: 1,
+					};
+				} finally {
+					run.close();
+				}
+			});
+
+			await runtime.execute(f.request, identityRoot, f.context.signal, {
+				...f.turn,
+				folder: fw.folder,
+				pictures: externalPictures,
+				attachPicturesToCodex: false,
+			});
+
+			expect(externalCodexPictures).toBeUndefined();
+			expect(externalOffered).toContain("make_picture");
+		} finally {
+			fw.run.close();
+			await rm(identityRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("returns warm conflict feedback from coding_finish on direct Qorpera repos without submitting until resolved", async () => {
+		const f = fixture();
+		f.coding.repository = { host: "qorpera", owner: "acme", name: "app", baseBranch: "main" };
+		const identityRoot = await mkdtemp(join(tmpdir(), "coding-preflight-finish-"));
+		const baseSha = "a".repeat(40);
+		const conflictSha = "b".repeat(40);
+		const resolvedSha = "c".repeat(40);
+		const startMock = vi.mocked(f.gateway.start);
+		let preflightCount = 0;
+		const ledger = new Map<string, { receiptId: string; result: unknown }>();
+		f.control.beginToolOperation.mockImplementation(async (b, input) => {
+			let row = ledger.get(input.logicalOperationKey);
+			if (!row) {
+				row = { receiptId: input.receiptId, result: null };
+				ledger.set(input.logicalOperationKey, row);
+			}
+			return {
+				run_id: b.runId,
+				receipt_id: row.receiptId,
+				state: row.result === null ? "executing" : "completed",
+				result: row.result,
+				output_snapshot_id: null,
+				proposal_id: null,
+				folder_commit_id: null,
+			};
+		});
+		f.control.completeToolOperation.mockImplementation(async (b, input) => {
+			const row = [...ledger.values()].find((r) => r.receiptId === input.receiptId);
+			if (row) row.result = structuredClone(input.result);
+			return { run_id: b.runId, receipt_id: input.receiptId, state: "completed", result: input.result };
+		});
+		startMock.mockImplementation(async (scope, req) => {
+			preflightCount += 1;
+			const payload =
+				preflightCount === 1
+					? {
+							baseRef: "refs/heads/main",
+							baseSha,
+							headSha: conflictSha,
+							mergeClean: false,
+							conflictedPaths: ["src/app.ts"],
+							conflictMessages: ["CONFLICT (content): Merge conflict in src/app.ts"],
+						}
+					: {
+							baseRef: "refs/heads/main",
+							baseSha,
+							headSha: resolvedSha,
+							mergeClean: true,
+							conflictedPaths: [],
+							conflictMessages: [],
+						};
+			const output = `QORPERA_FINISH_PREFLIGHT:${JSON.stringify(payload)}\n`;
+			const bytes = Buffer.byteLength(output, "utf8");
+			return {
+				schema: "qorpera.coding-command-result/v2",
+				workerId: scope.workerId,
+				commandId: req.commandId,
+				inputSha256: req.inputSha256,
+				state: "succeeded",
+				exitCode: 0,
+				output,
+				truncated: false,
+				log: {
+					offset: 0,
+					nextOffset: bytes,
+					totalBytes: bytes,
+					limitBytes: 67108864,
+					limitReached: false,
+				},
+			};
+		});
+
+		let firstFinishValue = "";
+		let secondFinishValue = "";
+		try {
+			vi.mocked(runCloudNativeRunToolSession).mockImplementationOnce(async (options) => {
+				const run = await CloudNativeToolRun.open(f.binding, options.controlPlane, options.signal);
+				try {
+					const adapters = await options.tools(
+						f.authority.identity,
+						new CloudNativeToolOperations(run, options.controlPlane),
+						run,
+					);
+					const finishTool = adapters.tools.find((tool) => tool.name === "coding_finish")!;
+					const first = await finishTool.execute(
+						finishTool.parseArguments({
+							operationKey: "finish-conflict-1",
+							summary: "First attempt.",
+							headSha: conflictSha,
+						}),
+						f.context,
+					);
+					firstFinishValue = first.kind === "text" ? first.value : "";
+					expect(f.coding.submission).toBeNull();
+					const second = await finishTool.execute(
+						finishTool.parseArguments({
+							operationKey: "finish-resolved-2",
+							summary: "Resolved merge conflict.",
+							headSha: resolvedSha,
+						}),
+						f.context,
+					);
+					secondFinishValue = second.kind === "text" ? second.value : "";
+					return {
+						providerSessionId: "native-preflight-thread",
+						toolCalls: 2,
+						codexVersion: "pinned",
+						fencedRequests: 2,
+					};
+				} finally {
+					run.close();
+				}
+			});
+
+			await f.runtime.execute(f.request, identityRoot, f.context.signal, f.turn);
+
+			const parsedConflict = JSON.parse(firstFinishValue) as Record<string, unknown>;
+			expect(parsedConflict).toMatchObject({
+				schema: "qorpera.coding-finish-conflict/v1",
+				state: "conflict",
+				baseBranch: "main",
+				baseSha,
+				headSha: conflictSha,
+				conflictedPaths: ["src/app.ts"],
+			});
+			expect(parsedConflict.conflictMessages).toContain("CONFLICT (content): Merge conflict in src/app.ts");
+			expect(JSON.parse(secondFinishValue)).toMatchObject({ state: "submitted", headSha: resolvedSha });
+			expect(f.coding.submission).toMatchObject({ headSha: resolvedSha, operationKey: "finish-resolved-2" });
+			expect(startMock).toHaveBeenCalledTimes(2);
+		} finally {
+			await rm(identityRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("fails open on preflight transport error and skips preflight for unchanged headSha and GitHub repos", async () => {
+		const identityRoot = await mkdtemp(join(tmpdir(), "coding-preflight-skip-"));
+		try {
+			const fTransport = fixture();
+			fTransport.coding.repository = { host: "qorpera", owner: "acme", name: "app", baseBranch: "main" };
+			fTransport.control.beginToolOperation.mockImplementation(async (b, input) => ({
+				run_id: b.runId,
+				receipt_id: input.receiptId,
+				state: "executing",
+				result: null,
+				output_snapshot_id: null,
+				proposal_id: null,
+				folder_commit_id: null,
+			}));
+			fTransport.control.completeToolOperation.mockImplementation(async (b, input) => ({
+				run_id: b.runId,
+				receipt_id: input.receiptId,
+				state: "completed",
+				result: input.result,
+			}));
+			vi.mocked(fTransport.gateway.start).mockRejectedValueOnce(new Error("transient guest unavailable"));
+			vi.mocked(runCloudNativeRunToolSession).mockImplementationOnce(async (options) => {
+				const run = await CloudNativeToolRun.open(fTransport.binding, options.controlPlane, options.signal);
+				try {
+					const adapters = await options.tools(
+						fTransport.authority.identity,
+						new CloudNativeToolOperations(run, options.controlPlane),
+						run,
+					);
+					const finishTool = adapters.tools.find((tool) => tool.name === "coding_finish")!;
+					await finishTool.execute(
+						finishTool.parseArguments({
+							operationKey: "finish-failopen",
+							summary: "Proceeds when preflight fails.",
+							headSha: "d".repeat(40),
+						}),
+						fTransport.context,
+					);
+					return { providerSessionId: "t1", toolCalls: 1, codexVersion: "pinned", fencedRequests: 1 };
+				} finally {
+					run.close();
+				}
+			});
+			await fTransport.runtime.execute(fTransport.request, identityRoot, fTransport.context.signal, fTransport.turn);
+			expect(fTransport.coding.submission).toMatchObject({ state: "submitted", headSha: "d".repeat(40) });
+			expect(fTransport.gateway.start).toHaveBeenCalledTimes(1);
+
+			const fUnchanged = fixture();
+			fUnchanged.coding.repository = { host: "qorpera", owner: "acme", name: "app", baseBranch: "main" };
+			vi.mocked(runCloudNativeRunToolSession).mockImplementationOnce(async (options) => {
+				const run = await CloudNativeToolRun.open(fUnchanged.binding, options.controlPlane, options.signal);
+				try {
+					const adapters = await options.tools(
+						fUnchanged.authority.identity,
+						new CloudNativeToolOperations(run, options.controlPlane),
+						run,
+					);
+					const finishTool = adapters.tools.find((tool) => tool.name === "coding_finish")!;
+					await finishTool.execute(
+						finishTool.parseArguments({
+							operationKey: "finish-unchanged",
+							summary: "No commits.",
+							headSha: fUnchanged.coding.baseSha,
+						}),
+						fUnchanged.context,
+					);
+					return { providerSessionId: "t2", toolCalls: 1, codexVersion: "pinned", fencedRequests: 1 };
+				} finally {
+					run.close();
+				}
+			});
+			await fUnchanged.runtime.execute(fUnchanged.request, identityRoot, fUnchanged.context.signal, fUnchanged.turn);
+			expect(fUnchanged.coding.submission).toMatchObject({ state: "submitted", headSha: fUnchanged.coding.baseSha });
+			expect(fUnchanged.gateway.start).not.toHaveBeenCalled();
+
+			const fGithub = fixture();
+			vi.mocked(runCloudNativeRunToolSession).mockImplementationOnce(async (options) => {
+				const run = await CloudNativeToolRun.open(fGithub.binding, options.controlPlane, options.signal);
+				try {
+					const adapters = await options.tools(
+						fGithub.authority.identity,
+						new CloudNativeToolOperations(run, options.controlPlane),
+						run,
+					);
+					const finishTool = adapters.tools.find((tool) => tool.name === "coding_finish")!;
+					await finishTool.execute(
+						finishTool.parseArguments({
+							operationKey: "finish-github",
+							summary: "GitHub draft PR.",
+							headSha: "e".repeat(40),
+						}),
+						fGithub.context,
+					);
+					return { providerSessionId: "t3", toolCalls: 1, codexVersion: "pinned", fencedRequests: 1 };
+				} finally {
+					run.close();
+				}
+			});
+			await fGithub.runtime.execute(fGithub.request, identityRoot, fGithub.context.signal, fGithub.turn);
+			expect(fGithub.gateway.start).not.toHaveBeenCalled();
+		} finally {
+			await rm(identityRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("keeps base Claude coding system notes compact (<= 14 KiB) without Codex-only tool names", () => {
+		for (const note of [CLAUDE_CODING_SYSTEM_NOTE, CLAUDE_SURFACE_CODING_SYSTEM_NOTE]) {
+			expect(Buffer.byteLength(note)).toBeLessThanOrEqual(14_000);
+			expect(note).toContain("mcp__qorpera__coding_finish");
+			expect(note).toContain("mcp__qorpera__coding_ask");
+			expect(note).not.toContain("coding_run_command");
+		}
+		expect(CLAUDE_SURFACE_CODING_SYSTEM_NOTE).toContain("mcp__qorpera__coding_record_change");
+
+		const twentyKib = `OPENING_STUDIO_CONTEXT\n${"a".repeat(20_000)}\nEvery turn MUST end with mcp__qorpera__coding_finish.`;
+		expect(boundClaudeSystemNote(twentyKib, 65_536)).toBe(twentyKib);
+
+		const hugeNote = `OPENING_STUDIO_CONTEXT\n${"🎯æøå".repeat(12_000)}\nEvery turn MUST end with mcp__qorpera__coding_finish.`;
+		expect(Buffer.byteLength(hugeNote)).toBeGreaterThan(65_536);
+		const bounded = boundClaudeSystemNote(hugeNote, 65_536);
+		expect(Buffer.byteLength(bounded)).toBeLessThanOrEqual(65_536);
+		expect(bounded.startsWith("OPENING_STUDIO_CONTEXT\n")).toBe(true);
+		expect(bounded).toContain("\n...[truncated]\n");
+		expect(bounded.endsWith("Every turn MUST end with mcp__qorpera__coding_finish.")).toBe(true);
+		expect(Buffer.from(bounded, "utf8").toString("utf8")).toBe(bounded);
+	});
+
+	it("executes a Claude Code coding turn over the local MCP bridge and records usage without invoking Codex", async () => {
+		const parent = await mkdtemp(join(tmpdir(), "qcc-drv-"));
+		const identityRoot = join(parent, "id");
+		await mkdir(identityRoot, { mode: 0o700 });
+		const sendMcp = async (socketPath: string, requests: Record<string, unknown>[]) => {
+			const socket = connect(socketPath);
+			await new Promise<void>((resolve, reject) => {
+				socket.once("connect", resolve);
+				socket.once("error", reject);
+			});
+			const responses: Record<string, unknown>[] = [];
+			let pending = "";
+			const nextResponse = () =>
+				new Promise<Record<string, unknown>>((resolve, reject) => {
+					const drain = () => {
+						const nl = pending.indexOf("\n");
+						if (nl >= 0) {
+							const line = pending.slice(0, nl);
+							pending = pending.slice(nl + 1);
+							socket.off("data", onData);
+							socket.off("error", reject);
+							resolve(JSON.parse(line) as Record<string, unknown>);
+							return true;
+						}
+						return false;
+					};
+					const onData = (chunk: Buffer) => {
+						pending += chunk.toString("utf8");
+						drain();
+					};
+					if (!drain()) {
+						socket.on("data", onData);
+						socket.once("error", reject);
+					}
+				});
+			try {
+				for (const req of requests) {
+					socket.write(`${JSON.stringify(req)}\n`);
+					if (Object.hasOwn(req, "id")) responses.push(await nextResponse());
+				}
+			} finally {
+				socket.destroy();
+			}
+			return responses;
+		};
+		try {
+			const f = fixture();
+			f.coding.harness = "claude-code";
+			f.coding.model = "claude-opus-5-5";
+			(f.coding as Record<string, unknown>).claude = { model: "claude-opus-5-5", effort: "high" };
+			(f.turn.wake.payload as Record<string, unknown>).harness = "claude-code";
+			(f.turn.wake.payload as Record<string, unknown>).claude = { model: "claude-opus-5-5", effort: "high" };
+			(f.turn.wake.payload as Record<string, unknown>).coding = { harness: "claude-code" };
+			const recordChange = vi.fn().mockResolvedValue({ changeId: randomUUID(), seq: 1, openChangeCount: 1 });
+			f.turn.surfaceSession = {
+				sessionId: randomUUID(),
+				surfaceSlug: "site",
+				surfaceTitle: "Site",
+				sourceKind: "code_repo",
+				briefMarkdown: null,
+				repositoryKey: "qorpera/test",
+				folderRoot: null,
+				explorationVariantLabel: null,
+				identityContext: null,
+				sharedAssets: null,
+				pointToChangeTarget: null,
+				conflictPaths: [],
+				conflictDetails: [],
+				previewBaseChanges: [],
+				openChanges: [],
+				resolvedChanges: [],
+				recordChange,
+			};
+			const logins: ClaudeWorkerLogins = {
+				open: vi.fn().mockResolvedValue({
+					claudeLoginId: randomUUID(),
+					version: 1,
+					envelopeSha256: "b".repeat(64),
+					files: new Map([[".credentials.json", Buffer.from('{"claudeAiOauth":{"accessToken":"secret"}}')]]),
+					fileSha256: {},
+				}),
+			};
+			const recordUsage = vi.fn().mockResolvedValue(undefined);
+			const channelOpen = vi.fn();
+			let observedLoginFolder = "";
+			let observedScratchRoot = "";
+			let observedMcpSocket = "";
+			const launch = vi.fn(async (options) => {
+				expect(options.homeFolders).toEqual(CLAUDE_BOX_CODING_FOLDERS);
+				expect(options.cwd).toBe(`/company/code/qorpera/test/worktrees/${f.scope.workerId}`);
+				expect(options.model).toBe("claude-opus-5-5");
+				expect(options.effort).toBe("high");
+				expect(options.mcp?.serverName).toBe("qorpera");
+				expect(options.tmpDir).toMatch(/^\/tmp\/qc-[0-9a-f]{12}$/);
+				expect(options.systemNote).toContain("mcp__qorpera__coding_finish");
+				observedScratchRoot = options.scratchRoot;
+				observedLoginFolder = "folder" in options.login ? options.login.folder : "";
+				observedMcpSocket = options.mcp?.socketPath ?? "";
+				const credsStat = await stat(join(observedLoginFolder, ".credentials.json"));
+				expect(credsStat.mode & 0o777).toBe(0o600);
+				let finishExit!: (code: number) => void;
+				const exited = new Promise<number>((resolve) => {
+					finishExit = resolve;
+				});
+				const close = vi.fn(async () => {
+					finishExit(0);
+				});
+				return {
+					lines: (async function* () {
+						yield JSON.stringify({
+							type: "system",
+							subtype: "init",
+							session_id: "claude-sess-1",
+							model: "claude-opus-5-5",
+							tools: [
+								...CLAUDE_BOX_TOOLS,
+								"mcp__qorpera__coding_record_change",
+								"mcp__qorpera__coding_finish",
+								"mcp__qorpera__coding_ask",
+							],
+						});
+						yield JSON.stringify({
+							type: "rate_limit_event",
+							rate_limit_info: {
+								unifiedWindows: {
+									seven_day: {
+										utilization: 0.25,
+										resetsAt: Math.floor(Date.now() / 1000) + 3600,
+									},
+								},
+							},
+						});
+						const mcpAnswers = await sendMcp(observedMcpSocket, [
+							{ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05" } },
+							{ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} },
+							{
+								jsonrpc: "2.0",
+								id: 3,
+								method: "tools/call",
+								params: {
+									name: "coding_record_change",
+									arguments: {
+										title: "Refresh hero",
+										summary: "Updated landing hero",
+										parentSha: "a".repeat(40),
+										commitSha: "b".repeat(40),
+									},
+								},
+							},
+							{
+								jsonrpc: "2.0",
+								id: 4,
+								method: "tools/call",
+								params: {
+									name: "coding_finish",
+									arguments: {
+										operationKey: "fin-1",
+										summary: "Committed refreshed hero.",
+										headSha: "b".repeat(40),
+									},
+								},
+							},
+						]);
+						expect((mcpAnswers[1]?.result as { tools: { name: string }[] }).tools.map((t) => t.name)).toEqual([
+							"coding_record_change",
+							"coding_finish",
+							"coding_ask",
+						]);
+						expect((mcpAnswers[2]?.result as { isError: boolean }).isError).toBe(false);
+						expect((mcpAnswers[3]?.result as { isError: boolean }).isError).toBe(false);
+						yield JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "Done." });
+					})(),
+					exited,
+					stderr: () => "",
+					overflowed: () => false,
+					shell: {} as ClaudeCodeBox["shell"],
+					close,
+				} satisfies ClaudeCodeBox;
+			});
+			const runtime = new CloudNativeCodingRuntime({
+				control: f.control,
+				gateway: f.gatewayFactory,
+				command: ["/pinned/codex"],
+				binarySha256: CLOUD_RUNTIME_NATIVE_BINARY_SHA256,
+				claude: {
+					channel: () => ({ open: channelOpen }),
+					logins,
+					launch,
+					recordUsage,
+				},
+			});
+			const out = await runtime.execute(f.request, identityRoot, f.context.signal, f.turn);
+			expect(runCloudNativeRunToolSession).not.toHaveBeenCalled();
+			expect(out.providerSessionId).toContain("claude-code/");
+			expect(out.providerSessionId).toContain("claude-opus-5-5");
+			expect(recordChange).toHaveBeenCalledTimes(1);
+			expect(recordUsage).toHaveBeenCalledTimes(1);
+			expect(f.coding.submission).toMatchObject({ kind: "finish", headSha: "b".repeat(40), state: "submitted" });
+			const beginCall = f.call.mock.calls.find(([method]) => method === "qorpera_begin_native_coding_execution");
+			const admittedTools = JSON.parse(String(beginCall?.[1]?.p_tool_catalog_text)) as {
+				tools: { name: string }[];
+			};
+			expect(admittedTools.tools.map((tool) => tool.name)).toEqual([
+				"coding_record_change",
+				"coding_finish",
+				"coding_ask",
+			]);
+			expect(existsSync(observedLoginFolder)).toBe(false);
+			expect(existsSync(observedScratchRoot)).toBe(false);
+			expect(existsSync(observedMcpSocket)).toBe(false);
+		} finally {
+			await rm(parent, { recursive: true, force: true });
+		}
+	});
+
+	it("fails closed on Claude auth, limit, tools-wrong, and unsubmitted turns without ever invoking Codex", async () => {
+		const parent = await mkdtemp(join(tmpdir(), "qcc-err-"));
+		const identityRoot = join(parent, "id");
+		await mkdir(identityRoot, { mode: 0o700 });
+		const makeClaudeFixture = (logins: ClaudeWorkerLogins, lines: readonly string[] = []) => {
+			const f = fixture();
+			f.coding.harness = "claude-code";
+			f.coding.model = "claude-opus-5-5";
+			(f.coding as Record<string, unknown>).claude = { model: "claude-opus-5-5", effort: "high" };
+			(f.turn.wake.payload as Record<string, unknown>).harness = "claude-code";
+			(f.turn.wake.payload as Record<string, unknown>).coding = { harness: "claude-code" };
+			const close = vi.fn().mockResolvedValue(undefined);
+			const launch = vi.fn(async () => ({
+				lines: (async function* () {
+					for (const line of lines) yield line;
+				})(),
+				exited: Promise.resolve(1),
+				stderr: () => "",
+				overflowed: () => false,
+				shell: {} as ClaudeCodeBox["shell"],
+				close,
+			}));
+			const runtime = new CloudNativeCodingRuntime({
+				control: f.control,
+				gateway: f.gatewayFactory,
+				command: ["/pinned/codex"],
+				binarySha256: CLOUD_RUNTIME_NATIVE_BINARY_SHA256,
+				claude: {
+					channel: () => ({ open: vi.fn() }),
+					logins,
+					launch,
+				},
+			});
+			return { f, runtime, close, launch };
+		};
+		const validLogins = (): ClaudeWorkerLogins => ({
+			open: vi.fn().mockResolvedValue({
+				claudeLoginId: randomUUID(),
+				version: 1,
+				envelopeSha256: "c".repeat(64),
+				files: new Map([[".credentials.json", Buffer.from("{}")]]),
+				fileSha256: {},
+			}),
+		});
+		const expectClaudeFailureCode = async (fixture: ReturnType<typeof makeClaudeFixture>, expectedCode: string) => {
+			let thrown: unknown;
+			try {
+				await fixture.runtime.execute(fixture.f.request, identityRoot, fixture.f.context.signal, fixture.f.turn);
+			} catch (error) {
+				thrown = error;
+			}
+			expect(thrown).toBeInstanceOf(Error);
+			expect((thrown as Error).message).toBe(expectedCode);
+			expect(nativeProviderFailureCode(thrown)).toBe(expectedCode);
+		};
+		try {
+			const signedOut = makeClaudeFixture({ open: vi.fn().mockResolvedValue({ refused: "SIGNED_OUT" }) });
+			await expectClaudeFailureCode(signedOut, "CODING_CLAUDE_SIGNED_OUT");
+
+			const notOpen = makeClaudeFixture({ open: vi.fn().mockResolvedValue({ refused: "NOT_OPEN" }) });
+			await expectClaudeFailureCode(notOpen, "CODING_CLAUDE_NOT_OPEN");
+
+			const limited = makeClaudeFixture(validLogins(), [
+				JSON.stringify({
+					type: "system",
+					subtype: "init",
+					session_id: "s-lim",
+					model: "claude-opus-5-5",
+					tools: [...CLAUDE_BOX_TOOLS, "mcp__qorpera__coding_finish", "mcp__qorpera__coding_ask"],
+				}),
+				JSON.stringify({
+					type: "assistant",
+					error: "rate_limit",
+					message: { content: [{ type: "text", text: "You hit your 5-hour limit" }] },
+				}),
+				JSON.stringify({
+					type: "result",
+					subtype: "error_during_execution",
+					is_error: true,
+					api_error_status: 429,
+				}),
+			]);
+			await expectClaudeFailureCode(limited, "CODING_CLAUDE_RATE_LIMITED");
+
+			const wrongTools = makeClaudeFixture(validLogins(), [
+				JSON.stringify({
+					type: "system",
+					subtype: "init",
+					session_id: "s-bad",
+					model: "claude-opus-5-5",
+					tools: [...CLAUDE_BOX_TOOLS, "mcp__evil__exec"],
+				}),
+			]);
+			await expectClaudeFailureCode(wrongTools, "CODING_CLAUDE_TOOLS_WRONG");
+			expect(wrongTools.close).toHaveBeenCalled();
+
+			const unsubmitted = makeClaudeFixture(validLogins(), [
+				JSON.stringify({
+					type: "system",
+					subtype: "init",
+					session_id: "s-none",
+					model: "claude-opus-5-5",
+					tools: [...CLAUDE_BOX_TOOLS, "mcp__qorpera__coding_finish", "mcp__qorpera__coding_ask"],
+				}),
+				JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "Forgot to submit." }),
+			]);
+			await expect(
+				unsubmitted.runtime.execute(
+					unsubmitted.f.request,
+					identityRoot,
+					unsubmitted.f.context.signal,
+					unsubmitted.f.turn,
+				),
+			).rejects.toThrow("CODING_TURN_ENDED_WITHOUT_SUBMISSION");
+
+			const mismatch = makeClaudeFixture(validLogins());
+			(mismatch.f.turn.wake.payload as Record<string, unknown>).coding = { harness: "codex" };
+			await expect(
+				mismatch.runtime.execute(mismatch.f.request, identityRoot, mismatch.f.context.signal, mismatch.f.turn),
+			).rejects.toThrow("CODING_TURN_SCOPE_DIFFERS");
+
+			expect(runCloudNativeRunToolSession).not.toHaveBeenCalled();
+		} finally {
+			await rm(parent, { recursive: true, force: true });
+		}
+	});
+
+	it("stops the Claude box immediately after durable submission and refuses post-submission channel opens", async () => {
+		const parent = await mkdtemp(join(tmpdir(), "qcc-stop-"));
+		const identityRoot = join(parent, "id");
+		await mkdir(identityRoot, { mode: 0o700 });
+		try {
+			const f = fixture();
+			f.coding.harness = "claude-code";
+			f.coding.model = "claude-opus-5-5";
+			(f.coding as Record<string, unknown>).claude = { model: "claude-opus-5-5", effort: "high" };
+			(f.turn.wake.payload as Record<string, unknown>).harness = "claude-code";
+			(f.turn.wake.payload as Record<string, unknown>).coding = { harness: "claude-code" };
+			const logins: ClaudeWorkerLogins = {
+				open: vi.fn().mockResolvedValue({
+					claudeLoginId: randomUUID(),
+					version: 1,
+					envelopeSha256: "d".repeat(64),
+					files: new Map([[".credentials.json", Buffer.from("{}")]]),
+					fileSha256: {},
+				}),
+			};
+			let postSubmitChannelError: unknown;
+			let extraLinesYielded = 0;
+			let closeCalls = 0;
+			const launch = vi.fn(async (options) => {
+				let resolveClosed!: () => void;
+				const closed = new Promise<void>((resolve) => {
+					resolveClosed = resolve;
+				});
+				const close = vi.fn(async () => {
+					closeCalls += 1;
+					resolveClosed();
+				});
+				const socketPath = options.mcp?.socketPath ?? "";
+				return {
+					lines: (async function* () {
+						yield JSON.stringify({
+							type: "system",
+							subtype: "init",
+							session_id: "claude-stop-1",
+							model: "claude-opus-5-5",
+							tools: [...CLAUDE_BOX_TOOLS, "mcp__qorpera__coding_finish", "mcp__qorpera__coding_ask"],
+						});
+						const sock = connect(socketPath);
+						await new Promise<void>((resolve, reject) => {
+							sock.once("connect", resolve);
+							sock.once("error", reject);
+						});
+						await new Promise<void>((resolve, reject) => {
+							sock.once("data", () => resolve());
+							sock.once("error", reject);
+							sock.write(
+								`${JSON.stringify({
+									jsonrpc: "2.0",
+									id: 1,
+									method: "tools/call",
+									params: {
+										name: "coding_finish",
+										arguments: {
+											operationKey: "fin-stop",
+											summary: "Submitted cleanly.",
+											headSha: "b".repeat(40),
+										},
+									},
+								})}\n`,
+							);
+						});
+						sock.destroy();
+						await closed;
+						try {
+							await options.channel.open(
+								{ sessionId: options.sessionId, machineId: options.machineId, kind: "exec" },
+								options.signal,
+							);
+						} catch (error) {
+							postSubmitChannelError = error;
+						}
+						yield JSON.stringify({
+							type: "assistant",
+							message: {
+								content: [{ type: "tool_use", id: "late-1", name: "Bash", input: { command: "rm -rf ." } }],
+							},
+						});
+						extraLinesYielded += 1;
+					})(),
+					exited: closed.then(() => 137),
+					stderr: () => "",
+					overflowed: () => false,
+					shell: {} as ClaudeCodeBox["shell"],
+					close,
+				} satisfies ClaudeCodeBox;
+			});
+			const runtime = new CloudNativeCodingRuntime({
+				control: f.control,
+				gateway: f.gatewayFactory,
+				command: ["/pinned/codex"],
+				binarySha256: CLOUD_RUNTIME_NATIVE_BINARY_SHA256,
+				timeoutMs: 2_000,
+				claude: {
+					channel: () => ({ open: vi.fn() }),
+					logins,
+					launch,
+				},
+			});
+			const out = await runtime.execute(f.request, identityRoot, f.context.signal, f.turn);
+			expect(out.providerSessionId).toContain("claude-stop-1");
+			expect(closeCalls).toBeGreaterThanOrEqual(1);
+			expect(extraLinesYielded).toBe(0);
+			expect(postSubmitChannelError).toBeInstanceOf(Error);
+			expect((postSubmitChannelError as Error).message).toBe("CODING_COMMAND_AFTER_SUBMISSION");
+			expect(runCloudNativeRunToolSession).not.toHaveBeenCalled();
+		} finally {
+			await rm(parent, { recursive: true, force: true });
+		}
+	});
+
+	it("cleans up login and scratch files on Claude box start failure, timeout, and abort without invoking Codex", async () => {
+		const parent = await mkdtemp(join(tmpdir(), "qcc-clean-"));
+		const identityRoot = join(parent, "id");
+		await mkdir(identityRoot, { mode: 0o700 });
+		const validLogins = (): ClaudeWorkerLogins => ({
+			open: vi.fn().mockResolvedValue({
+				claudeLoginId: randomUUID(),
+				version: 1,
+				envelopeSha256: "e".repeat(64),
+				files: new Map([[".credentials.json", Buffer.from('{"token":"x"}')]]),
+				fileSha256: {},
+			}),
+		});
+		const prepClaude = () => {
+			const f = fixture();
+			f.coding.harness = "claude-code";
+			f.coding.model = "claude-opus-5-5";
+			(f.coding as Record<string, unknown>).claude = { model: "claude-opus-5-5", effort: "high" };
+			(f.turn.wake.payload as Record<string, unknown>).harness = "claude-code";
+			(f.turn.wake.payload as Record<string, unknown>).coding = { harness: "claude-code" };
+			return f;
+		};
+		try {
+			let startLoginFolder = "";
+			let startScratchRoot = "";
+			let startMcpSocket = "";
+			const fFail = prepClaude();
+			const startFailRuntime = new CloudNativeCodingRuntime({
+				control: fFail.control,
+				gateway: fFail.gatewayFactory,
+				command: ["/pinned/codex"],
+				binarySha256: CLOUD_RUNTIME_NATIVE_BINARY_SHA256,
+				claude: {
+					channel: () => ({ open: vi.fn() }),
+					logins: validLogins(),
+					launch: vi.fn(async (options) => {
+						startLoginFolder = "folder" in options.login ? options.login.folder : "";
+						startScratchRoot = options.scratchRoot;
+						startMcpSocket = options.mcp?.socketPath ?? "";
+						const err = new Error("spawn failed") as NodeJS.ErrnoException;
+						err.code = "ENOENT";
+						throw err;
+					}),
+				},
+			});
+			let startErr: unknown;
+			try {
+				await startFailRuntime.execute(fFail.request, identityRoot, fFail.context.signal, fFail.turn);
+			} catch (error) {
+				startErr = error;
+			}
+			expect(startErr).toBeInstanceOf(Error);
+			expect((startErr as Error).message).toBe("CODING_CLAUDE_BOX_FAILED:BOX_UNKNOWN_ENOENT");
+			expect(nativeProviderFailureCode(startErr)).toBe("CODING_CLAUDE_BOX_FAILED:BOX_UNKNOWN_ENOENT");
+			expect(existsSync(startLoginFolder)).toBe(false);
+			expect(existsSync(startScratchRoot)).toBe(false);
+			expect(existsSync(startMcpSocket)).toBe(false);
+
+			const fExit70 = prepClaude();
+			const exit70Runtime = new CloudNativeCodingRuntime({
+				control: fExit70.control,
+				gateway: fExit70.gatewayFactory,
+				command: ["/pinned/codex"],
+				binarySha256: CLOUD_RUNTIME_NATIVE_BINARY_SHA256,
+				claude: {
+					channel: () => ({ open: vi.fn() }),
+					logins: validLogins(),
+					launch: vi.fn(async () => ({
+						lines: (async function* () {})(),
+						exited: Promise.resolve(70),
+						stderr: () => "mount failed",
+						overflowed: () => false,
+						shell: {} as ClaudeCodeBox["shell"],
+						close: vi.fn(async () => undefined),
+					})),
+				},
+			});
+			let exit70Err: unknown;
+			try {
+				await exit70Runtime.execute(fExit70.request, identityRoot, fExit70.context.signal, fExit70.turn);
+			} catch (error) {
+				exit70Err = error;
+			}
+			expect(exit70Err).toBeInstanceOf(Error);
+			expect((exit70Err as Error).message).toBe("CODING_CLAUDE_BOX_FAILED:EXIT_70");
+			expect(nativeProviderFailureCode(exit70Err)).toBe("CODING_CLAUDE_BOX_FAILED:EXIT_70");
+
+			const fNoInit = prepClaude();
+			const noInitRuntime = new CloudNativeCodingRuntime({
+				control: fNoInit.control,
+				gateway: fNoInit.gatewayFactory,
+				command: ["/pinned/codex"],
+				binarySha256: CLOUD_RUNTIME_NATIVE_BINARY_SHA256,
+				claude: {
+					channel: () => ({ open: vi.fn() }),
+					logins: validLogins(),
+					launch: vi.fn(async () => ({
+						lines: (async function* () {})(),
+						exited: Promise.resolve(0),
+						stderr: () => "",
+						overflowed: () => false,
+						shell: {} as ClaudeCodeBox["shell"],
+						close: vi.fn(async () => undefined),
+					})),
+				},
+			});
+			let noInitErr: unknown;
+			try {
+				await noInitRuntime.execute(fNoInit.request, identityRoot, fNoInit.context.signal, fNoInit.turn);
+			} catch (error) {
+				noInitErr = error;
+			}
+			expect(noInitErr).toBeInstanceOf(Error);
+			expect((noInitErr as Error).message).toBe("CODING_CLAUDE_BOX_FAILED:NO_INIT");
+			expect(nativeProviderFailureCode(noInitErr)).toBe("CODING_CLAUDE_BOX_FAILED:NO_INIT");
+
+			const hangingBox = () => {
+				let stop!: () => void;
+				const stopped = new Promise<void>((resolve) => {
+					stop = resolve;
+				});
+				const close = vi.fn(async () => {
+					stop();
+				});
+				return {
+					box: {
+						lines: (async function* () {
+							yield JSON.stringify({
+								type: "system",
+								subtype: "init",
+								session_id: "claude-hang",
+								model: "claude-opus-5-5",
+								tools: [...CLAUDE_BOX_TOOLS, "mcp__qorpera__coding_finish", "mcp__qorpera__coding_ask"],
+							});
+							await stopped;
+						})(),
+						exited: stopped.then(() => 137),
+						stderr: () => "",
+						overflowed: () => false,
+						shell: {} as ClaudeCodeBox["shell"],
+						close,
+					} satisfies ClaudeCodeBox,
+					close,
+				};
+			};
+
+			const fTimeout = prepClaude();
+			const hangTimeout = hangingBox();
+			let timeoutScratchRoot = "";
+			const timeoutRuntime = new CloudNativeCodingRuntime({
+				control: fTimeout.control,
+				gateway: fTimeout.gatewayFactory,
+				command: ["/pinned/codex"],
+				binarySha256: CLOUD_RUNTIME_NATIVE_BINARY_SHA256,
+				timeoutMs: 30,
+				claude: {
+					channel: () => ({ open: vi.fn() }),
+					logins: validLogins(),
+					launch: vi.fn(async (options) => {
+						timeoutScratchRoot = options.scratchRoot;
+						return hangTimeout.box;
+					}),
+				},
+			});
+			await expect(
+				timeoutRuntime.execute(fTimeout.request, identityRoot, fTimeout.context.signal, fTimeout.turn),
+			).rejects.toThrow("CODING_TURN_TIMED_OUT");
+			expect(hangTimeout.close).toHaveBeenCalled();
+			expect(existsSync(timeoutScratchRoot)).toBe(false);
+
+			const fAbort = prepClaude();
+			const hangAbort = hangingBox();
+			const abortController = new AbortController();
+			const abortRuntime = new CloudNativeCodingRuntime({
+				control: fAbort.control,
+				gateway: fAbort.gatewayFactory,
+				command: ["/pinned/codex"],
+				binarySha256: CLOUD_RUNTIME_NATIVE_BINARY_SHA256,
+				claude: {
+					channel: () => ({ open: vi.fn() }),
+					logins: validLogins(),
+					launch: vi.fn(async () => {
+						setTimeout(() => abortController.abort(new Error("caller_stopped")), 15);
+						return hangAbort.box;
+					}),
+				},
+			});
+			await expect(
+				abortRuntime.execute(fAbort.request, identityRoot, abortController.signal, fAbort.turn),
+			).rejects.toThrow("caller_stopped");
+			expect(hangAbort.close).toHaveBeenCalled();
+			expect(runCloudNativeRunToolSession).not.toHaveBeenCalled();
+		} finally {
+			await rm(parent, { recursive: true, force: true });
+		}
+	});
+
+	it("runs a Studio surface_folder turn on Claude Code over MCP with stage_surface_patch and coding_finish without headSha", async () => {
+		const parent = await mkdtemp(join(tmpdir(), "qcc-studio-"));
+		const identityRoot = join(parent, "id");
+		await mkdir(identityRoot, { mode: 0o700 });
+		const sendMcp = async (socketPath: string, requests: Record<string, unknown>[]) => {
+			const socket = connect(socketPath);
+			await new Promise<void>((resolve, reject) => {
+				socket.once("connect", resolve);
+				socket.once("error", reject);
+			});
+			const responses: Record<string, unknown>[] = [];
+			let pending = "";
+			const nextResponse = () =>
+				new Promise<Record<string, unknown>>((resolve, reject) => {
+					const drain = () => {
+						const nl = pending.indexOf("\n");
+						if (nl >= 0) {
+							const line = pending.slice(0, nl);
+							pending = pending.slice(nl + 1);
+							socket.off("data", onData);
+							socket.off("error", reject);
+							resolve(JSON.parse(line) as Record<string, unknown>);
+							return true;
+						}
+						return false;
+					};
+					const onData = (chunk: Buffer) => {
+						pending += chunk.toString("utf8");
+						drain();
+					};
+					if (!drain()) {
+						socket.on("data", onData);
+						socket.once("error", reject);
+					}
+				});
+			try {
+				for (const req of requests) {
+					socket.write(`${JSON.stringify(req)}\n`);
+					if (Object.hasOwn(req, "id")) responses.push(await nextResponse());
+				}
+			} finally {
+				socket.destroy();
+			}
+			return responses;
+		};
+		try {
+			const f = fixture();
+			const surfaceSessionId = randomUUID();
+			f.coding.harness = "claude-code";
+			f.coding.model = "claude-opus-5-5";
+			f.coding.repository = null as unknown as typeof f.coding.repository;
+			(f.coding as Record<string, unknown>).workspaceKind = "surface_folder";
+			(f.coding as Record<string, unknown>).surfaceSessionId = surfaceSessionId;
+			(f.coding as Record<string, unknown>).claude = { model: "claude-opus-5-5", effort: "high" };
+			(f.turn.wake.payload as Record<string, unknown>).harness = "claude-code";
+			(f.turn.wake.payload as Record<string, unknown>).claude = { model: "claude-opus-5-5", effort: "high" };
+			(f.turn.wake.payload as Record<string, unknown>).coding = {
+				harness: "claude-code",
+				workspaceKind: "surface_folder",
+			};
+			const stageSurfacePatch = vi.fn().mockResolvedValue({ changeId: randomUUID(), seq: 1, openChangeCount: 1 });
+			f.turn.surfaceSession = {
+				sessionId: surfaceSessionId,
+				surfaceSlug: "brand",
+				surfaceTitle: "Brand Studio",
+				sourceKind: "folder",
+				briefMarkdown: "Keep brand crisp.",
+				repositoryKey: null,
+				folderRoot: "surfaces/brand",
+				explorationVariantLabel: null,
+				identityContext: null,
+				sharedAssets: null,
+				pointToChangeTarget: null,
+				conflictPaths: [],
+				conflictDetails: [],
+				previewBaseChanges: [],
+				openChanges: [],
+				resolvedChanges: [],
+				stageSurfacePatch,
+				getStagedNotePaths: () => ["QorperaOS/surfaces/brand/notes/research.md"],
+			};
+			const logins: ClaudeWorkerLogins = {
+				open: vi.fn().mockResolvedValue({
+					claudeLoginId: randomUUID(),
+					version: 1,
+					envelopeSha256: "f".repeat(64),
+					files: new Map([[".credentials.json", Buffer.from('{"claudeAiOauth":{"accessToken":"secret"}}')]]),
+					fileSha256: {},
+				}),
+			};
+			const launch = vi.fn(async (options) => {
+				expect(options.cwd).toBe("/company");
+				expect(options.homeFolders).toEqual(CLAUDE_BOX_CODING_FOLDERS);
+				expect(options.systemNote).toContain("mcp__qorpera__stage_surface_patch");
+				expect(options.systemNote).toContain("mcp__qorpera__coding_finish");
+				expect(Buffer.byteLength(options.systemNote ?? "")).toBeLessThanOrEqual(65_536);
+				const mcpSocket = options.mcp?.socketPath ?? "";
+				let finishExit!: (code: number) => void;
+				const exited = new Promise<number>((resolve) => {
+					finishExit = resolve;
+				});
+				const close = vi.fn(async () => {
+					finishExit(0);
+				});
+				return {
+					lines: (async function* () {
+						yield JSON.stringify({
+							type: "system",
+							subtype: "init",
+							session_id: "claude-studio-1",
+							model: "claude-opus-5-5",
+							tools: [
+								...CLAUDE_BOX_TOOLS,
+								"mcp__qorpera__stage_surface_patch",
+								"mcp__qorpera__coding_finish",
+								"mcp__qorpera__coding_ask",
+							],
+						});
+						const mcpAnswers = await sendMcp(mcpSocket, [
+							{ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05" } },
+							{ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} },
+							{
+								jsonrpc: "2.0",
+								id: 3,
+								method: "tools/call",
+								params: {
+									name: "stage_surface_patch",
+									arguments: {
+										title: "Update brand brief",
+										summary: "Drafted positioning copy",
+										ops: [{ op: "write_text", path: "brief.md", content: "# Brand\n" }],
+									},
+								},
+							},
+							{
+								jsonrpc: "2.0",
+								id: 4,
+								method: "tools/call",
+								params: {
+									name: "coding_finish",
+									arguments: {
+										operationKey: "fin-studio-1",
+										summary: "Staged brand brief update.",
+										notePaths: ["QorperaOS/surfaces/brand/notes/extra.md"],
+									},
+								},
+							},
+						]);
+						expect((mcpAnswers[1]?.result as { tools: { name: string }[] }).tools.map((t) => t.name)).toEqual([
+							"stage_surface_patch",
+							"compose_surface_layout",
+							"inspect_surface",
+							"coding_finish",
+							"coding_ask",
+						]);
+						expect((mcpAnswers[2]?.result as { isError: boolean }).isError).toBe(false);
+						expect((mcpAnswers[3]?.result as { isError: boolean }).isError).toBe(false);
+						yield JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "Done." });
+					})(),
+					exited,
+					stderr: () => "",
+					overflowed: () => false,
+					shell: {} as ClaudeCodeBox["shell"],
+					close,
+				} satisfies ClaudeCodeBox;
+			});
+			const runtime = new CloudNativeCodingRuntime({
+				control: f.control,
+				gateway: f.gatewayFactory,
+				command: ["/pinned/codex"],
+				binarySha256: CLOUD_RUNTIME_NATIVE_BINARY_SHA256,
+				claude: {
+					channel: () => ({ open: vi.fn() }),
+					logins,
+					launch,
+				},
+			});
+			const out = await runtime.execute(f.request, identityRoot, f.context.signal, f.turn);
+			expect(runCloudNativeRunToolSession).not.toHaveBeenCalled();
+			expect(out.providerSessionId).toContain("claude-studio-1");
+			expect(stageSurfacePatch).toHaveBeenCalledTimes(1);
+			const submitCall = f.call.mock.calls.find(([method]) => method === "qorpera_submit_coding_turn");
+			expect(submitCall?.[1]?.p_submission).toEqual({
+				kind: "finish",
+				operationKey: "fin-studio-1",
+				summary: "Staged brand brief update.",
+				notePaths: ["QorperaOS/surfaces/brand/notes/research.md", "QorperaOS/surfaces/brand/notes/extra.md"],
+			});
+		} finally {
+			await rm(parent, { recursive: true, force: true });
+		}
+	});
+
+	it("runs an Ops surface_ops turn on Codex with stage_surface_ops_action, companyReadId provenance, and coding_finish without headSha", async () => {
+		const identityRoot = await mkdtemp(join(tmpdir(), "qcc-ops-"));
+		try {
+			const f = fixture();
+			const surfaceSessionId = randomUUID();
+			f.coding.repository = null as unknown as typeof f.coding.repository;
+			(f.coding as Record<string, unknown>).workspaceKind = "surface_ops";
+			(f.coding as Record<string, unknown>).surfaceSessionId = surfaceSessionId;
+			(f.turn.wake.payload as Record<string, unknown>).coding = {
+				harness: "codex",
+				workspaceKind: "surface_ops",
+			};
+			const stageSurfaceOpsAction = vi
+				.fn()
+				.mockResolvedValue({ changeId: randomUUID(), seq: 1, openChangeCount: 1 });
+			f.turn.surfaceSession = {
+				sessionId: surfaceSessionId,
+				surfaceSlug: "ops",
+				surfaceTitle: "Operations",
+				sourceKind: "native_ops",
+				briefMarkdown: null,
+				repositoryKey: null,
+				folderRoot: null,
+				explorationVariantLabel: null,
+				identityContext: null,
+				sharedAssets: null,
+				pointToChangeTarget: null,
+				conflictPaths: [],
+				conflictDetails: [],
+				previewBaseChanges: [],
+				openChanges: [],
+				resolvedChanges: [],
+				stageSurfaceOpsAction,
+			};
+			const readId = randomUUID();
+			const readText = JSON.stringify({ path: "ops/vendors.json", text: "{}" });
+			const readSha = createHash("sha256").update(readText).digest("hex");
+			const baseCall = f.call.getMockImplementation()!;
+			f.call.mockImplementation(async (method, args, sig) => {
+				if (method === "qorpera_record_coding_context_view") {
+					const view = args.p_view as { requestId: string };
+					return {
+						schema: "qorpera.native-context-view-receipt/v1",
+						viewId: randomUUID(),
+						requestId: view.requestId,
+						sha256: createHash("sha256").update(JSON.stringify(view)).digest("hex"),
+						ordinal: 1,
+					};
+				}
+				return baseCall(method, args, sig);
+			});
+			vi.mocked(runCloudNativeRunToolSession).mockImplementationOnce(async (options) => {
+				const run = await CloudNativeToolRun.open(f.binding, options.controlPlane, options.signal);
+				try {
+					const adapters = await options.tools(
+						f.authority.identity,
+						new CloudNativeToolOperations(run, options.controlPlane),
+						run,
+					);
+					expect(adapters.tools.map((tool) => tool.name)).toEqual([
+						"coding_run_command",
+						"coding_read_command",
+						"coding_cancel_command",
+						"stage_surface_ops_action",
+						"coding_finish",
+						"coding_ask",
+					]);
+					const opsTool = adapters.tools.find((tool) => tool.name === "stage_surface_ops_action")!;
+					await opsTool.execute(
+						opsTool.parseArguments({
+							title: "Draft vendor email",
+							summary: "Prepared follow-up email",
+							actionKind: "draft_email",
+							actionPayload: { to: "ops@example.com" },
+						}),
+						f.context,
+					);
+					await adapters.recordContextView(
+						{
+							schema: "qorpera.native-result-fence/v1",
+							requestId: "req-1",
+							threadId: "thr-1",
+							turnId: "turn-1",
+							purpose: "turn",
+							outputs: [],
+						},
+						[
+							{
+								callId: "call-read-1",
+								kind: "function_call_output",
+								output: JSON.stringify({
+									status: "ok",
+									provenance: {
+										tool: "company_read",
+										source: "company_file",
+										companyId: f.authority.identity.companyId,
+										runId: f.authority.identity.runId,
+										companyReadId: readId,
+									},
+									content: {
+										sha256: readSha,
+										text: readText,
+										includedBytes: Buffer.byteLength(readText),
+									},
+								}),
+							},
+						],
+						options.signal,
+					);
+					const finishTool = adapters.tools.find((tool) => tool.name === "coding_finish")!;
+					await finishTool.execute(
+						finishTool.parseArguments({
+							operationKey: "fin-ops-1",
+							summary: "Staged vendor follow-up action.",
+						}),
+						f.context,
+					);
+					return { providerSessionId: "ops-thread", toolCalls: 2, codexVersion: "pinned", fencedRequests: 1 };
+				} finally {
+					run.close();
+				}
+			});
+			const out = await f.runtime.execute(f.request, identityRoot, f.context.signal, f.turn);
+			expect(out.providerSessionId).toBe("ops-thread");
+			expect(stageSurfaceOpsAction).toHaveBeenCalledTimes(1);
+			expect(f.coding.submission).toMatchObject({
+				kind: "finish",
+				summary: "Staged vendor follow-up action.",
+				headSha: null,
+			});
+			const viewCall = f.call.mock.calls.find(([method]) => method === "qorpera_record_coding_context_view");
+			const recordedView = viewCall?.[1]?.p_view as Record<string, unknown> | undefined;
+			expect((recordedView?.outputs as Record<string, unknown>[])[0]).toMatchObject({
+				readId,
+				readSha256: readSha,
+				includedBytes: Buffer.byteLength(readText),
+			});
+
+			const missingSurface = fixture();
+			missingSurface.coding.repository = null as unknown as typeof missingSurface.coding.repository;
+			(missingSurface.coding as Record<string, unknown>).workspaceKind = "surface_folder";
+			(missingSurface.coding as Record<string, unknown>).surfaceSessionId = randomUUID();
+			await expect(
+				missingSurface.runtime.execute(
+					missingSurface.request,
+					identityRoot,
+					missingSurface.context.signal,
+					missingSurface.turn,
+				),
+			).rejects.toThrow("CODING_SURFACE_SESSION_REQUIRED");
+		} finally {
+			await rm(identityRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("injects Company Interfaces and company_search into git_repo coding turns and admits search readId provenance only", async () => {
+		const identityRoot = await mkdtemp(join(tmpdir(), "qcc-interfaces-"));
+		try {
+			const f = fixture();
+			const fakeFolder = {
+				read: vi.fn(),
+				readText: vi.fn(),
+				list: vi.fn(),
+				commit: vi.fn(),
+				release: vi.fn(),
+			} as unknown as Parameters<CloudNativeCodingRuntime["execute"]>[3]["folder"];
+			const fakeSearch = {
+				search: vi.fn(),
+				close: vi.fn(),
+			} as unknown as Parameters<CloudNativeCodingRuntime["execute"]>[3]["folderSearch"];
+			const readId = randomUUID();
+			const searchText = JSON.stringify({ matches: [{ path: "surfaces/strategy/plays.json", line: 1 }] });
+			const searchSha = createHash("sha256").update(searchText).digest("hex");
+			const baseCall = f.call.getMockImplementation()!;
+			f.call.mockImplementation(async (method, args, sig) => {
+				if (method === "qorpera_record_coding_context_view") {
+					const view = args.p_view as { requestId: string };
+					return {
+						schema: "qorpera.native-context-view-receipt/v1",
+						viewId: randomUUID(),
+						requestId: view.requestId,
+						sha256: createHash("sha256").update(JSON.stringify(view)).digest("hex"),
+						ordinal: 1,
+					};
+				}
+				return baseCall(method, args, sig);
+			});
+
+			let capturedPrompt = "";
+			let offeredNames: string[] = [];
+			vi.mocked(runCloudNativeRunToolSession).mockImplementationOnce(async (options) => {
+				capturedPrompt = options.prompt ?? "";
+				const run = await CloudNativeToolRun.open(f.binding, options.controlPlane, options.signal);
+				try {
+					const adapters = await options.tools(
+						f.authority.identity,
+						new CloudNativeToolOperations(run, options.controlPlane),
+						run,
+					);
+					offeredNames = adapters.tools.map((tool) => tool.name);
+					await adapters.recordContextView(
+						{
+							schema: "qorpera.native-result-fence/v1",
+							requestId: "req-search-1",
+							threadId: "thr-1",
+							turnId: "turn-1",
+							purpose: "turn",
+							outputs: [],
+						},
+						[
+							{
+								callId: "call-search-1",
+								kind: "function_call_output",
+								output: JSON.stringify({
+									status: "ok",
+									provenance: {
+										tool: "company_search",
+										source: "company_file",
+										companyId: f.authority.identity.companyId,
+										runId: f.authority.identity.runId,
+										companyReadId: readId,
+									},
+									content: {
+										sha256: searchSha,
+										text: searchText,
+										includedBytes: Buffer.byteLength(searchText),
+									},
+								}),
+							},
+						],
+						options.signal,
+					);
+					await expect(
+						adapters.recordContextView(
+							{
+								schema: "qorpera.native-result-fence/v1",
+								requestId: "req-non-search-1",
+								threadId: "thr-1",
+								turnId: "turn-1",
+								purpose: "turn",
+								outputs: [],
+							},
+							[
+								{
+									callId: "call-read-illegal",
+									kind: "function_call_output",
+									output: JSON.stringify({
+										status: "ok",
+										provenance: {
+											tool: "company_read",
+											source: "company_file",
+											companyId: f.authority.identity.companyId,
+											runId: f.authority.identity.runId,
+											companyReadId: readId,
+										},
+										content: {
+											sha256: searchSha,
+											text: searchText,
+											includedBytes: Buffer.byteLength(searchText),
+										},
+									}),
+								},
+							],
+							options.signal,
+						),
+					).rejects.toThrow("CODING_CONTEXT_RESOURCES_REFUSED");
+					const finishTool = adapters.tools.find((tool) => tool.name === "coding_finish")!;
+					await finishTool.execute(
+						finishTool.parseArguments({
+							operationKey: "fin-interfaces-1",
+							headSha: "b".repeat(40),
+							summary: "Checked interfaces and updated repo.",
+						}),
+						f.context,
+					);
+					return {
+						providerSessionId: "git-interfaces-thread",
+						toolCalls: 1,
+						codexVersion: "pinned",
+						fencedRequests: 1,
+					};
+				} finally {
+					run.close();
+				}
+			});
+
+			await f.runtime.execute(f.request, identityRoot, f.context.signal, {
+				...f.turn,
+				folder: fakeFolder,
+				folderSearch: fakeSearch,
+				companyInterfaces: {
+					interfaces: [
+						{
+							slug: "strategy",
+							title: "Strategy",
+							kind: "strategy",
+							archetype: "studio",
+							sourceKind: "folder",
+							folderRoot: "surfaces/strategy",
+							repositoryKey: null,
+							briefSummary: "Grand plan",
+							isGlobal: false,
+						},
+						{
+							slug: "website",
+							title: "Website",
+							kind: "website",
+							archetype: "live_build",
+							sourceKind: "code_repo",
+							folderRoot: null,
+							repositoryKey: "surfaces/website",
+							briefSummary: "Public site",
+							isGlobal: false,
+						},
+					],
+					strategySummary: "Verdict: Sell direct to European installers.",
+					identitySummary: "# SolGrid\nIndustrial solar control.",
+				},
+			});
+
+			expect(offeredNames).toContain("company_search");
+			expect(offeredNames).not.toContain("data_describe");
+			expect(offeredNames).not.toContain("data_query");
+			expect(capturedPrompt).toContain("## Company Interfaces");
+			expect(capturedPrompt).toContain("/company/surfaces/strategy");
+			expect(capturedPrompt).toContain("/company/code/surfaces/website");
+			expect(capturedPrompt).toContain("Sell direct to European installers.");
+			expect(capturedPrompt).toContain("Industrial solar control.");
+			const viewCall = f.call.mock.calls.find(([method]) => method === "qorpera_record_coding_context_view");
+			const recordedView = viewCall?.[1]?.p_view as Record<string, unknown> | undefined;
+			expect((recordedView?.outputs as Record<string, unknown>[])[0]).toMatchObject({
+				readId,
+				readSha256: searchSha,
+				includedBytes: Buffer.byteLength(searchText),
+			});
+		} finally {
+			await rm(identityRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("enriches coding_record_change with git diff stats and advances lastRecordedHeadSha except for optionGroup siblings", async () => {
+		const identityRoot = await mkdtemp(join(tmpdir(), "qcc-change-diff-"));
+		try {
+			const f = fixture();
+			const baseSha = "a".repeat(40);
+			const commit1 = "1".repeat(40);
+			const optionCommit = "2".repeat(40);
+			const commit2 = "3".repeat(40);
+			const surfaceSessionId = randomUUID();
+			f.coding.repository = { host: "qorpera", owner: "acme", name: "website", baseBranch: "main" };
+			f.coding.baseSha = baseSha;
+			(f.coding as Record<string, unknown>).surfaceSessionId = surfaceSessionId;
+
+			const diffCommands: string[] = [];
+			const diffByPair = new Map<string, string>([
+				[`${baseSha} ${commit1}`, "10\t2\tsrc/hero.ts\0"],
+				[`${commit1} ${optionCommit}`, "5\t0\tsrc/variant.ts\0"],
+				[`${commit1} ${commit2}`, "7\t3\tsrc/footer.ts\0"],
+			]);
+			vi.mocked(f.gateway.start).mockImplementation(async (_scope, input) => {
+				diffCommands.push(input.command);
+				const match = input.command.match(/git diff --numstat --no-renames -z ([0-9a-f]{40}) ([0-9a-f]{40})/);
+				const raw = match ? (diffByPair.get(`${match[1]} ${match[2]}`) ?? "") : "";
+				const encoded = Buffer.from(raw, "utf8").toString("base64");
+				const out = `__QORPERA_CHANGE_DIFF_V1__:${encoded}:__QORPERA_CHANGE_DIFF_END__\n`;
+				return {
+					schema: "qorpera.coding-command-result/v2",
+					workerId: f.scope.workerId,
+					commandId: input.commandId,
+					inputSha256: input.inputSha256,
+					state: "succeeded",
+					exitCode: 0,
+					output: out,
+					truncated: false,
+					log: {
+						offset: 0,
+						nextOffset: out.length,
+						totalBytes: out.length,
+						limitBytes: 67108864,
+						limitReached: false,
+					},
+				};
+			});
+			const ledger = new Map<string, { receiptId: string; result: unknown }>();
+			f.control.beginToolOperation.mockImplementation(async (b, input) => {
+				let row = ledger.get(input.logicalOperationKey);
+				if (!row) {
+					row = { receiptId: input.receiptId, result: null };
+					ledger.set(input.logicalOperationKey, row);
+				}
+				return {
+					run_id: b.runId,
+					receipt_id: row.receiptId,
+					state: row.result === null ? "executing" : "completed",
+					result: row.result,
+					output_snapshot_id: null,
+					proposal_id: null,
+					folder_commit_id: null,
+				};
+			});
+			f.control.completeToolOperation.mockImplementation(async (b, input) => {
+				const row = [...ledger.values()].find((r) => r.receiptId === input.receiptId);
+				if (row) row.result = structuredClone(input.result);
+				return { run_id: b.runId, receipt_id: input.receiptId, state: "completed", result: input.result };
+			});
+
+			const recordedCalls: Record<string, unknown>[] = [];
+			const recordChange = vi.fn(async (_sessionId, req) => {
+				recordedCalls.push(structuredClone(req) as Record<string, unknown>);
+				return { changeId: randomUUID(), seq: recordedCalls.length, openChangeCount: recordedCalls.length };
+			});
+			f.turn.surfaceSession = {
+				sessionId: surfaceSessionId,
+				surfaceSlug: "website",
+				surfaceTitle: "Website",
+				sourceKind: "code_repo",
+				briefMarkdown: null,
+				repositoryKey: "acme/website",
+				folderRoot: null,
+				explorationVariantLabel: null,
+				identityContext: null,
+				sharedAssets: null,
+				pointToChangeTarget: null,
+				conflictPaths: [],
+				conflictDetails: [],
+				previewBaseChanges: [],
+				openChanges: [],
+				resolvedChanges: [],
+				recordChange,
+			};
+
+			vi.mocked(runCloudNativeRunToolSession).mockImplementationOnce(async (options) => {
+				const run = await CloudNativeToolRun.open(f.binding, options.controlPlane, options.signal);
+				try {
+					const adapters = await options.tools(
+						f.authority.identity,
+						new CloudNativeToolOperations(run, options.controlPlane),
+						run,
+					);
+					const recordTool = adapters.tools.find((tool) => tool.name === "coding_record_change")!;
+					await recordTool.execute(
+						recordTool.parseArguments({
+							title: "Update hero",
+							summary: "First stacked change",
+							commitSha: commit1,
+						}),
+						f.context,
+					);
+					await recordTool.execute(
+						recordTool.parseArguments({
+							title: "Hero variant A",
+							summary: "Option variant",
+							parentSha: commit1,
+							commitSha: optionCommit,
+							optionGroup: "hero",
+							createNew: true,
+						}),
+						f.context,
+					);
+					await recordTool.execute(
+						recordTool.parseArguments({
+							title: "Update footer",
+							summary: "Stacked on first change",
+							commitSha: commit2,
+							createNew: true,
+						}),
+						f.context,
+					);
+					const finishTool = adapters.tools.find((tool) => tool.name === "coding_finish")!;
+					await finishTool.execute(
+						finishTool.parseArguments({
+							operationKey: "fin-diff-1",
+							headSha: commit2,
+							summary: "Recorded staged changes.",
+						}),
+						f.context,
+					);
+					return { providerSessionId: "diff-thread", toolCalls: 4, codexVersion: "pinned", fencedRequests: 1 };
+				} finally {
+					run.close();
+				}
+			});
+
+			await f.runtime.execute(f.request, identityRoot, f.context.signal, f.turn);
+
+			expect(diffCommands).toHaveLength(3);
+			expect(diffCommands[0]).toContain(`${baseSha} ${commit1}`);
+			expect(diffCommands[1]).toContain(`${commit1} ${optionCommit}`);
+			expect(diffCommands[2]).toContain(`${commit1} ${commit2}`);
+			expect(recordedCalls[0]).toMatchObject({
+				commitSha: commit1,
+				affectedPaths: ["src/hero.ts"],
+				diffStats: { filesChanged: 1, additions: 10, deletions: 2 },
+			});
+			expect(recordedCalls[1]).toMatchObject({
+				commitSha: optionCommit,
+				optionGroup: "hero",
+				affectedPaths: ["src/variant.ts"],
+				diffStats: { filesChanged: 1, additions: 5, deletions: 0 },
+			});
+			expect(recordedCalls[2]).toMatchObject({
+				commitSha: commit2,
+				affectedPaths: ["src/footer.ts"],
+				diffStats: { filesChanged: 1, additions: 7, deletions: 3 },
+			});
+		} finally {
+			await rm(identityRoot, { recursive: true, force: true });
+		}
 	});
 });

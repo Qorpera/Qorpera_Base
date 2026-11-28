@@ -1,3 +1,4 @@
+import { POSTGRES_UUID_PATTERN as UUID } from "@qorpera/contracts";
 import { CLOUD_MEMBER_DATA_DATABASE, CLOUD_MEMBER_DATA_QUESTION } from "./cloud-member-data.ts";
 import { AGENT_COLOURS, type AgentColour, companyPathKey } from "./company-state-shared.ts";
 import { INTERFACE_EMBLEMS, type InterfaceEmblem, isInterfaceName } from "./interfaces.ts";
@@ -18,7 +19,6 @@ export const APP_ABOUT_MAX_CHARS = 200;
 export const APP_DEFAULT_ENTRY = "index.html";
 export const APP_DEFAULT_EMBLEM: InterfaceEmblem = "page";
 export const OWED_APPS = Object.freeze(["products", "money", "ads"] as const);
-export type OwedApp = (typeof OWED_APPS)[number];
 /** The live sources a manifest may ask for (§5). `questions`: the agents' open question cards that point at the app;
  * `data`: the company's databases, asked by their questions; `reading`: the company's reading of itself
  * (QorperaOS/vision/reading.md), its agents and whether it can run, as plain names (the `map` kit's first layer). */
@@ -42,7 +42,7 @@ export const APP_NUMBERS_DATABASE = "qorpera";
  * a name that is neither, which is no question there. */
 export function appNumbersRead(question: string): "money" | "site" | null {
 	if (/^money-[a-z0-9]/.test(question)) return "money";
-	if (question === "sites" || /^site-[a-z0-9]/.test(question)) return "site";
+	if (question === "sites" || /^site-[a-z0-9]/.test(question) || /^app-[a-z0-9]/.test(question)) return "site";
 	return null;
 }
 /** The folders at the top of the Company File that the platform writes or keeps (the agents' prompt: "the platform
@@ -269,7 +269,6 @@ const KEYS = [
 ];
 /** The kinds a cover may be. */
 export const APP_COVER_KINDS: ReadonlySet<string> = new Set(["png", "jpg", "jpeg", "webp"]);
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 /** A file's kind: its extension, lowercase, or "" for none. */
 export function appFileKind(path: string): string {

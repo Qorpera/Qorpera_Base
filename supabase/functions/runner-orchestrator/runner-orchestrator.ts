@@ -189,6 +189,11 @@ export type RunnerOrchestratorRequest =
 			lane?: "all" | "sessions" | "folder" | "code_repo";
 	  }
 	| {
+			action: "surface_shared_product_folder_roots";
+			orchestratorId: string;
+			profileId: string;
+	  }
+	| {
 			action: "surface_enqueue_session_run";
 			orchestratorId: string;
 			sessionId: string;
@@ -265,6 +270,14 @@ export type RunnerOrchestratorRequest =
 			status: "published" | "failed";
 			publishedHeadSha?: string;
 			errorDetail?: string;
+			leaseToken?: string;
+	  }
+	| {
+			action: "surface_execute_ops_action";
+			orchestratorId: string;
+			profileId: string;
+			jobId: string;
+			changeId: string;
 			leaseToken?: string;
 	  };
 
@@ -601,6 +614,12 @@ export function parseRunnerOrchestratorRequest(value: unknown): RunnerOrchestrat
 				...(lane !== undefined ? { lane } : {}),
 			};
 		}
+		case "surface_shared_product_folder_roots":
+			return {
+				action: input.action,
+				orchestratorId,
+				profileId: uuid(input.profileId, "surface profile id"),
+			};
 		case "surface_enqueue_session_run":
 			return {
 				action: input.action,
@@ -775,6 +794,18 @@ export function parseRunnerOrchestratorRequest(value: unknown): RunnerOrchestrat
 				...(input.errorDetail === null || input.errorDetail === undefined
 					? {}
 					: { errorDetail: errorDetail(input.errorDetail, "publish error detail") }),
+				...(input.leaseToken === null || input.leaseToken === undefined
+					? {}
+					: { leaseToken: uuid(input.leaseToken, "surface lease token") }),
+			};
+		}
+		case "surface_execute_ops_action": {
+			return {
+				action: input.action,
+				orchestratorId,
+				profileId: uuid(input.profileId, "surface ops profile id"),
+				jobId: uuid(input.jobId, "surface ops job id"),
+				changeId: uuid(input.changeId, "surface ops change id"),
 				...(input.leaseToken === null || input.leaseToken === undefined
 					? {}
 					: { leaseToken: uuid(input.leaseToken, "surface lease token") }),

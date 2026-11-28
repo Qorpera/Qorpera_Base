@@ -1,34 +1,9 @@
 import { readBoundedCloudResponse, withCloudDeadline } from "@qorpera/cloud-client/cloud-request";
+import { isRecord } from "@qorpera/contracts";
 import { type Cloud, CloudRpcError } from "./client.ts";
 import { UUID_PATTERN } from "./parse.ts";
 
-/**
- * Member surface for Runtime Step 7 connectors (Gmail, Google Drive, GitHub).
- *
- * Company first: a connection belongs to the company. An owner or admin
- * connects it (the kernel refuses anyone else a company-owned ticket), every
- * agent of the company may use it, and the member who connected it is shown
- * for attribution only.
- *
- * Connecting an account is two hops: the cloud issues a one-time capture
- * ticket (RPC), and the member's browser takes that ticket to the company's
- * secret broker, which sends the member to the provider and seals what comes
- * back. Nothing secret passes through this module or Supabase: the browser
- * only ever sees the ticket, the broker origin and a provider consent page.
- * Several companies' brokers share one origin; `?company=<profileId>` (not a
- * secret) lets its router reach this company's broker, as for secret cards.
- * Contract §11.5; RPCs listed in supabase/CLIENT-CONTRACT.md §2.
- *
- * The company's bank (`bank`) signs in the same way, from the Bank page: the
- * start names the bank the member picked, the bank's own sign-in (MitID) sends
- * the member back, and the broker seals the session. No agent tool uses it.
- *
- * The Gmail, Google Drive and GitHub sign-ins were started from Settings → Company connections, which is gone
- * (Jonas, 10 Nov 2026: companies are fully Qorpera-hosted); the bank is the only sign-in the web starts now.
- */
-
 export type HostedConnectorId = "gmail" | "google_drive" | "github";
-/** Every connector a sign-in can be finished for. */
 export type SignInConnectorId = HostedConnectorId | "bank";
 
 /** The bank a member picked for the company's bank connection, as Enable Banking names it, and whether the account
@@ -43,11 +18,17 @@ export const HOSTED_CONNECTORS: ReadonlyArray<{
 	id: HostedConnectorId;
 	label: string;
 	logo: string;
+	token?: true;
 }> = [
 	{ id: "gmail", label: "Gmail", logo: "provider-gmail.svg" },
 	{ id: "google_drive", label: "Google Drive", logo: "provider-drive.svg" },
-	{ id: "github", label: "GitHub", logo: "provider-github.svg" },
+	{ id: "github", label: "GitHub", logo: "provider-github.svg", token: true },
 ];
+
+export function connectorTokenLooksValid(token: string): boolean {
+	const trimmed = token.trim();
+	return trimmed.length > 0 && trimmed.length <= 4096 && !/\s/.test(trimmed);
+}
 
 export interface HostedConnectorConnection {
 	secretId: string;
@@ -84,6 +65,7 @@ export interface HostedConnectorSignIn {
 	serviceOrigin: string;
 	browserProof: string;
 	startedAt: number;
+	target?: "mailbox";
 }
 
 export interface HostedConnectorReturn {
@@ -113,7 +95,8 @@ function readSignIn(): HostedConnectorSignIn | undefined {
 			typeof value.serviceOrigin !== "string" ||
 			typeof value.browserProof !== "string" ||
 			!/^[A-Za-z0-9_-]{43}$/.test(value.browserProof) ||
-			typeof value.startedAt !== "number"
+			typeof value.startedAt !== "number" ||
+			(value.target !== undefined && value.target !== "mailbox")
 		)
 			return undefined;
 		const origin = new URL(value.serviceOrigin);
@@ -145,9 +128,9 @@ async function sha256Hex(text: string): Promise<string> {
 
 const CONNECTOR_IDS = new Set<string>([...HOSTED_CONNECTORS.map((connector) => connector.id), "bank"]);
 
-function record(value: unknown, label: string): Record<string, unknown> {
-	if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`Invalid ${label}.`);
-	return value as Record<string, unknown>;
+function connectorRecord(value: unknown, label: string): Record<string, unknown> {
+	if (!isRecord(value)) throw new Error(`Invalid ${label}.`);
+	return value;
 }
 
 function text(value: unknown, label: string): string {
@@ -158,7 +141,7 @@ function text(value: unknown, label: string): string {
 export function parseConnectorConnections(value: unknown): HostedConnectorConnection[] {
 	if (!Array.isArray(value)) throw new Error("Invalid connections.");
 	return value.map((item) => {
-		const input = record(item, "connection");
+		const input = connectorRecord(item, "connection");
 		if (input.schema !== "qorpera.cloud-secret-descriptor/v1") throw new Error("Invalid connection.");
 		const status = input.status === "revoked" ? "revoked" : "active";
 		return {
@@ -184,7 +167,7 @@ export function parseConnectorConnections(value: unknown): HostedConnectorConnec
 }
 
 function parseTicket(value: unknown): HostedConnectorCaptureTicket {
-	const input = record(value, "capture ticket");
+	const input = connectorRecord(value, "capture ticket");
 	if (input.schema !== "qorpera.cloud-secret-capture/v1") throw new Error("Invalid capture ticket.");
 	const origin = new URL(text(input.serviceOrigin, "broker origin"));
 	if (origin.protocol !== "https:" || origin.origin !== origin.href.replace(/\/$/, ""))
@@ -411,9 +394,16 @@ export interface WebConnectors {
 		/** The bank the member picked: required for the bank, and only for it. */
 		bank?: WebBankChoice,
 	): Promise<string>;
+	beginMailboxSignIn(signal?: AbortSignal, mailboxId?: string): Promise<string>;
 	/** Finishes a sign-in this tab started: the broker seals the account only
 	 * for the browser that holds the proof. Resolves to the account label. */
 	finishSignIn(outcome: HostedConnectorReturn, signal?: AbortSignal): Promise<string | null>;
+	captureToken(
+		connectorId: HostedConnectorId,
+		token: string,
+		existingSecretId: string | undefined,
+		signal?: AbortSignal,
+	): Promise<void>;
 	/** Grants every operation of the connection to all active agents, including
 	 * future hires. A company connection is always shared; there is no unshare. */
 	grantAllAgents(secretId: string, signal?: AbortSignal): Promise<void>;
@@ -442,6 +432,53 @@ export function createWebConnectors(
 			existingSecretId,
 		});
 	}
+	async function start(
+		connectorId: SignInConnectorId,
+		issued: HostedConnectorCaptureTicket,
+		returnTo: string,
+		signal: AbortSignal | undefined,
+		bank?: WebBankChoice,
+		target?: "mailbox",
+	): Promise<string> {
+		const browserProof = base64Url(crypto.getRandomValues(new Uint8Array(32)));
+		const answer = await capture.call(
+			`${issued.serviceOrigin}/v1/oauth/${issued.ticketId}/start?company=${company}`,
+			{
+				schema: "qorpera.cloud-connector-oauth-start/v2",
+				captureCapability: issued.captureCapability,
+				returnTo,
+				browserProofSha256: await sha256Hex(browserProof),
+				...(bank ? { bank: { name: bank.name, country: bank.country, psuType: bank.psuType } } : {}),
+			},
+			signal,
+		);
+		if (answer.status !== 200) {
+			const failed = isRecord(answer.value) ? answer.value : undefined;
+			const reason =
+				failed?.schema === "qorpera.cloud-connector-oauth-failed/v1" && typeof failed.reason === "string"
+					? failed.reason
+					: undefined;
+			throw Object.assign(new Error("The connection could not be started. Try again."), reason ? { reason } : {});
+		}
+		const started = connectorRecord(answer.value, "sign-in start");
+		const url = new URL(text(started.authorizationUrl, "sign-in URL"));
+		if (url.protocol !== "https:") throw new Error("Invalid sign-in URL.");
+		const signIn: HostedConnectorSignIn = {
+			ticketId: issued.ticketId,
+			connectorId,
+			companyId: company,
+			serviceOrigin: issued.serviceOrigin,
+			browserProof,
+			startedAt: Date.now(),
+			...(target ? { target } : {}),
+		};
+		try {
+			sessionStorage.setItem(SIGN_IN_KEY, JSON.stringify(signIn));
+		} catch {
+			throw new Error("This browser does not allow the sign-in to be finished here.");
+		}
+		return url.href;
+	}
 	return {
 		async list(signal) {
 			signal?.throwIfAborted();
@@ -454,43 +491,23 @@ export function createWebConnectors(
 		},
 		async beginSignIn(connectorId, existingSecretId, signal, bank) {
 			if ((connectorId === "bank") !== (bank !== undefined)) throw new Error("Invalid bank sign-in.");
-			// The page the sign-in was started on, read now: the member may move on while the ticket is issued.
 			const returnTo = `${location.origin}/${location.hash}`;
-			const issued = await ticket(connectorId, existingSecretId);
-			// This tab's proof: only its hash goes to the broker now; the proof
-			// itself only with the confirmation after the provider sends us back.
-			const browserProof = base64Url(crypto.getRandomValues(new Uint8Array(32)));
-			const started = record(
-				await capture.post(
-					`${issued.serviceOrigin}/v1/oauth/${issued.ticketId}/start?company=${company}`,
-					{
-						schema: "qorpera.cloud-connector-oauth-start/v2",
-						captureCapability: issued.captureCapability,
-						// The broker returns only to the app's root page; the route is in the hash.
-						returnTo,
-						browserProofSha256: await sha256Hex(browserProof),
-						...(bank ? { bank: { name: bank.name, country: bank.country, psuType: bank.psuType } } : {}),
-					},
-					signal,
-				),
-				"sign-in start",
-			);
-			const url = new URL(text(started.authorizationUrl, "sign-in URL"));
-			if (url.protocol !== "https:") throw new Error("Invalid sign-in URL.");
-			const signIn: HostedConnectorSignIn = {
-				ticketId: issued.ticketId,
-				connectorId,
-				companyId: company,
-				serviceOrigin: issued.serviceOrigin,
-				browserProof,
-				startedAt: Date.now(),
+			return start(connectorId, await ticket(connectorId, existingSecretId), returnTo, signal, bank);
+		},
+		async beginMailboxSignIn(signal, mailboxId) {
+			signal?.throwIfAborted();
+			if (mailboxId !== undefined && !UUID_PATTERN.test(mailboxId)) throw new Error("Invalid mailbox.");
+			const returnTo = `${location.origin}/${location.hash}`;
+			const args = {
+				p_environment_id: profile.environmentId,
+				...(mailboxId === undefined ? {} : { p_mailbox_id: mailboxId }),
 			};
-			try {
-				sessionStorage.setItem(SIGN_IN_KEY, JSON.stringify(signIn));
-			} catch {
-				throw new Error("This browser does not allow the sign-in to be finished here.");
-			}
-			return url.href;
+			const issued = parseTicket(
+				await (signal
+					? cloud.rpc("qorpera_begin_google_mailbox", args, signal)
+					: cloud.rpc("qorpera_begin_google_mailbox", args)),
+			);
+			return start("gmail", issued, returnTo, signal, undefined, "mailbox");
 		},
 		async finishSignIn(outcome, signal) {
 			const signIn = outcome.signIn;
@@ -514,9 +531,18 @@ export function createWebConnectors(
 				answer.value && typeof answer.value === "object" ? (answer.value as Record<string, unknown>) : {};
 			if (answer.status !== 200 || value.schema !== "qorpera.cloud-connector-oauth-confirmed/v1") {
 				const reason = typeof value.reason === "string" ? value.reason : "provider_error";
-				throw Object.assign(new Error("The sign-in could not be finished."), { reason });
+				const address = typeof value.address === "string" && value.address ? { address: value.address } : {};
+				throw Object.assign(new Error("The sign-in could not be finished."), { reason, ...address });
 			}
 			return typeof value.accountLabel === "string" ? value.accountLabel : null;
+		},
+		async captureToken(connectorId, token, existingSecretId, signal) {
+			if (!connectorTokenLooksValid(token)) throw new Error("That does not look like a token.");
+			const trimmed = token.trim();
+			const connector = HOSTED_CONNECTORS.find((item) => item.id === connectorId);
+			if (!connector?.token) throw new Error("This service only connects by signing in.");
+			const issued = await ticket(connectorId, existingSecretId);
+			await capture.send(issued, { access_token: trimmed }, signal);
 		},
 		async grantAllAgents(secretId, signal) {
 			signal?.throwIfAborted();

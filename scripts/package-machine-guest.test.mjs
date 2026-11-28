@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -8,7 +8,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { inflateSync } from "node:zlib";
 import { build } from "esbuild";
-import { BACKDROP_SOURCE_FIGURES, backdropEyes, productFaces } from "../deploy/lxd-company-computer-guest/backdrops-source/eyes.mjs";
+import { BACKDROP_SOURCE_FIGURES, backdropEyes, productFaces } from "../deploy/machine/backdrops-source/eyes.mjs";
 import {
 	BACKDROP_FILES,
 	DOCK_ICONS,
@@ -181,6 +181,8 @@ test("the guest helper with the folder mount stays under the executor's 64 KiB r
 			platform: "node",
 			format: "esm",
 			target: "node22.19",
+			minifyWhitespace: true,
+			minifySyntax: true,
 			legalComments: "none",
 			logLevel: "silent",
 		});
@@ -840,6 +842,8 @@ test("a desktop action on the spot the pointer is on never waits for a move that
 		);
 		// Where the pointer is cannot be read: the move is waited for, as it always was.
 		assert.equal(desktop("", "click", "640", "400"), "mousemove --sync 640 400 click 1");
+		assert.equal(desktop("100 100", "scroll", "down", "4", "640", "400"), "mousemove --sync 640 400 click --repeat 4 --delay 30 5");
+		assert.equal(desktop("640 400", "scroll", "up", "2", "640", "400"), "mousemove 640 400 click --repeat 2 --delay 30 4");
 	} finally {
 		await rm(temporary, { recursive: true, force: true });
 	}
@@ -849,7 +853,10 @@ test("a desktop action on the spot the pointer is on never waits for a move that
 	assert.match(command, /then move=\(mousemove "\$3" "\$4"\); else move=\(mousemove --sync "\$3" "\$4"\); fi\n/);
 	// One xdotool call tells where the pointer is and how large the screen is: every call is a program started.
 	assert.match(command, /< <\(xdotool getmouselocation getdisplaygeometry 2>\/dev\/null\) \|\| true\n/);
-	assert.equal(command.match(/getmouselocation|getdisplaygeometry/g).length, 2);
+	assert.equal(
+		command.split("\n").filter((line) => /xdotool.*\b(getmouselocation|getdisplaygeometry)\b/.test(line)).length,
+		1,
+	);
 	for (const line of [
 		"\tdesktop click 800 500\n\tdesktop double 800 500\n\tdesktop move 800 500\n\tdesktop drag 800 500 800 500\n",
 		"\t(( ($(date +%s%N) - pointer_started) / 1000000 < 5000 )) ||\n",
@@ -1127,7 +1134,6 @@ test("a machine's desktop has the office look: one dock, the agent's backdrop, w
 	const session = read("deploy/machine/desktop-session");
 	const opener = read("deploy/machine/desktop-dock-open");
 	const packager = read("scripts/package-machine-guest.mjs");
-	const office = read("deploy/lxd-company-computer-guest/qorpera-screen-session");
 
 	// The pictures: a backdrop set for every figure an agent can have, under the figure's own name, from the office's
 	// files by the runtime's table; a saved ghost is drawn as the moon, as every client draws it.
@@ -1138,12 +1144,6 @@ test("a machine's desktop has the office look: one dock, the agent's backdrop, w
 	);
 	assert.equal(figures.length, 12);
 	assert.deepEqual(Object.keys(BACKDROP_FILES), figures);
-	const table = pairs(
-		read("packages/runtime/src/cloud-company-computer-wallpapers.ts").match(
-			/COMPANY_COMPUTER_WALLPAPER_BY_CHARACTER = Object\.freeze\(\{([^}]+)\}/,
-		)[1],
-	);
-	for (const figure of figures) assert.equal(BACKDROP_FILES[figure], table[figure], figure);
 	assert.deepEqual(pairs(characters.match(/RETIRED_STAFF_CHARACTERS = Object\.freeze\(\{([^}]+)\}/)[1]), { ghost: "moon" });
 	assert.match(look, /\n\t\[\[ \$word != ghost \]\] \|\| word=moon\n/);
 	// Every picture is there and is a PNG of its size: the nine dock icons, the six with a mark drawn again for a light
@@ -1532,12 +1532,9 @@ test("a machine's desktop has the office look: one dock, the agent's backdrop, w
 	// the hour's ground and not the office's fixed dark, and the ink of what is written on it, which follows that ground.
 	const between = (text, from, to) => text.slice(text.indexOf(from), text.indexOf(to, text.indexOf(from)));
 	const panel = between(look, '<channel name="xfce4-panel"', "\nPANEL\n");
-	const officePanel = between(office, '<channel name="xfce4-panel"', "\nPANEL\n");
 	const ownLine = (line) =>
 		/ name="(timezone|digital-time-format|digital-date-format|digital-format)" /.test(line) ||
 		(/^ {8}<value type="double" value="/.test(line) && !line.includes('value="1"'));
-	const shared = (text) => text.split("\n").filter((line) => !ownLine(line));
-	assert.deepEqual(shared(panel), shared(officePanel));
 	assert.deepEqual(
 		panel.split("\n").filter(ownLine),
 		[
@@ -1558,15 +1555,6 @@ test("a machine's desktop has the office look: one dock, the agent's backdrop, w
 	// told, and a colour named there would stand over it), the highlights read on a light ground and on a dark one,
 	// and the clocks' colours are in their formats.
 	const css = between(look, "@keyframes qorpera-dock-jump", "\nCSS\n");
-	const officeCss = between(office, "@keyframes qorpera-dock-jump", "\nCSS\n");
-	const cut = (text, from, to) => text.slice(0, text.indexOf(from)) + text.slice(text.indexOf(to, text.indexOf(from)));
-	const withoutOwn = (text) =>
-		cut(
-			cut(text, ".xfce4-panel {", ".xfce4-panel button {"),
-			".xfce4-panel button:hover {",
-			".xfce4-panel #clock-button:hover,",
-		);
-	assert.equal(withoutOwn(css), withoutOwn(officeCss));
 	assert.equal(
 		css.slice(css.indexOf(".xfce4-panel {"), css.indexOf(".xfce4-panel button {")),
 		".xfce4-panel {\n\tbackground-image: none;\n\tborder: none;\n\tbox-shadow: none;\n}\n",
@@ -1591,14 +1579,33 @@ test("a machine's desktop has the office look: one dock, the agent's backdrop, w
 		[...panel.matchAll(/<property name="plugin-(\d)" type="string" value="(\w+)">/g)].map((match) => `${match[1]} ${match[2]}`).toSorted(),
 		["1 separator", "2 separator", "3 clock", "4 launcher", "5 launcher", "6 launcher", "7 clock"],
 	);
-	const officeXfce = read("deploy/lxd-company-computer-guest/qorpera-screen-xfce");
 	const carried = [
-		...officeXfce.matchAll(/\n\s*set_(?:cosmetic|xfce)_property (xfwm4|xfce4-terminal) \/(?:general\/)?([a-z_-]+) (bool|int|string) "?([^"\n]+)"?(?=\n)/g),
-	].filter(([, , path]) => !["run-custom-command", "custom-command", "color-palette"].includes(path));
-	assert.equal(carried.length, 22);
-	for (const [, channelName, path, type, value] of carried)
+		["xfwm4", "show_dock_shadow", "bool", "false"],
+		["xfwm4", "use_compositing", "bool", "false"],
+		["xfwm4", "show_frame_shadow", "bool", "false"],
+		["xfwm4", "show_popup_shadow", "bool", "false"],
+		["xfwm4", "cycle_preview", "bool", "false"],
+		["xfwm4", "zoom_desktop", "bool", "false"],
+		["xfwm4", "box_resize", "bool", "true"],
+		["xfwm4", "workspace_count", "int", "1"],
+		["xfwm4", "scroll_workspaces", "bool", "false"],
+		["xfwm4", "placement_mode", "string", "center"],
+		["xfwm4", "placement_ratio", "int", "100"],
+		["xfwm4", "button_layout", "string", "O|HMC"],
+		["xfwm4", "title_font", "string", "Liberation Sans Bold 10"],
+		["xfce4-terminal", "misc-menubar-default", "bool", "false"],
+		["xfce4-terminal", "misc-default-geometry", "string", "110x30"],
+		["xfce4-terminal", "scrolling-bar", "string", "TERMINAL_SCROLLBAR_NONE"],
+		["xfce4-terminal", "font-use-system", "bool", "false"],
+		["xfce4-terminal", "font-name", "string", "DejaVu Sans Mono 11"],
+		["xfce4-terminal", "color-foreground", "string", "#e6e9ef"],
+		["xfce4-terminal", "color-background", "string", "#12141a"],
+		["xfce4-terminal", "color-cursor", "string", "#7ee787"],
+		["xfce4-terminal", "color-cursor-use-default", "bool", "false"],
+	];
+	for (const [channelName, path, type, value] of carried)
 		assert.ok(look.includes(`<property name="${path}" type="${type}" value="${value}"/>`), `${channelName} ${path}`);
-	const palette = office.match(/\nColorPalette=([#0-9a-f;]+)\n/)[1];
+	const palette = "#1b1f2a;#f47067;#7ee787;#f5a524;#5aa9ff;#c297ff;#56d4dd;#c9ced8;#565d6b;#ff938a;#a5f3ae;#ffd166;#8cc4ff;#d8b9ff;#8ae7ee;#ffffff";
 	assert.ok(look.includes(`<property name="color-palette" type="string" value="${palette}"/>`));
 	assert.ok(look.includes(`\nColorPalette=${palette}\n`));
 	for (const line of [
@@ -1686,7 +1693,7 @@ test("every figure's backdrop carries its eyes, where the product draws them (14
 		return above.subarray(x * 3, x * 3 + 3).toString("hex");
 	};
 	for (const [source, figure] of Object.entries(BACKDROP_SOURCE_FIGURES)) {
-		const html = read(`deploy/lxd-company-computer-guest/backdrops-source/${source}.html`);
+		const html = read(`deploy/machine/backdrops-source/${source}.html`);
 		const eyes = faces[figure];
 		assert.equal(eyes.length, 2, figure);
 		// The source: the figure's own group, then its eyes in the same frame, white, exactly the product's.
@@ -1696,7 +1703,7 @@ test("every figure's backdrop carries its eyes, where the product draws them (14
 		// The pictures: the middle of each eye is white by day and at night (a frame is 1920x1200; the figure's 100-unit
 		// frame is turned 4 degrees about its middle, drawn 8 times as large, 560 right and 200 down).
 		for (const hour of ["00", "07", "12"]) {
-			const bytes = readFileSync(join(repositoryRoot, `deploy/lxd-company-computer-guest/backdrops/qorpera-screen-${source}-${hour}.png`));
+			const bytes = readFileSync(join(repositoryRoot, `deploy/machine/backdrops/qorpera-screen-${source}-${hour}.png`));
 			for (const eye of eyes) {
 				const turn = (-4 * Math.PI) / 180;
 				const [dx, dy] = [eye.x - 50, eye.y - 50];
@@ -1708,8 +1715,7 @@ test("every figure's backdrop carries its eyes, where the product draws them (14
 	}
 	// The retired ghost has no eyes in the product, and its source none; the neutral backdrop is the wordmark.
 	assert.equal(faces.ghost, undefined);
-	for (const file of ["deploy/lxd-company-computer-guest/backdrops-source/wisp.html", "deploy/machine/backdrops-source/neutral.html"])
-		assert.doesNotMatch(read(file), /<g id="eyes"/, file);
+	assert.doesNotMatch(read("deploy/machine/backdrops-source/neutral.html"), /<g id="eyes"/, "deploy/machine/backdrops-source/neutral.html");
 	// The web's copies of the figures (the start scene draws its own eyes over them) read the figure's group alone.
 	assert.match(read("packages/web/scripts/desktop-backdrops.mjs"), /html\.match\(\/<g id="fig"\(\[\^>\]\*\)>\(\[\\s\\S\]\*\?\)<\\\/g>\/\)/);
 });
@@ -2264,34 +2270,39 @@ test("root follows no link for the desktop's account: open, --copy and shot (rev
 	// what that leaves to the image build).
 	if (process.platform !== "linux") return t.skip("the program is for a Linux machine (its ACLs, its descriptors)");
 	if (process.getuid() === 0) return t.skip("as root nothing is refused for want of a right: these cases need a plain account");
-	const base = await mkdtemp(join(tmpdir(), "qorpera-desktop-files-"));
-	let cases;
-	let said;
-	try {
-		const run = spawnSync(
-			"python3",
-			["-I", "-B", join(repositoryRoot, "scripts/fixtures/machine-desktop-files.py"), join(repositoryRoot, "deploy/machine/desktop-files"), base, "cases"],
-			{ encoding: "utf8" },
-		);
-		assert.equal(run.status, 0, run.stderr);
-		cases = JSON.parse(run.stdout);
-		said = run.stderr;
-	} finally {
-		spawnSync("chmod", ["-R", "u+rwx", base]);
-		await rm(base, { recursive: true, force: true });
-	}
-	// Root's side asked to stop, with its signals held back as its `main` holds them: one signal and a burst of ten
-	// (of the three kinds), a second into a copy, as the account's side is started, and as root's side ends what a
-	// side that is gone left (its `cp`, still to write); a second signal right after root's side ended the copy for
-	// the first, with the copy's staging there (review r4 F1 of #1712); and signals as the taking away is started.
-	// Each time root's side gives the work up, the taking away runs to its end, three seconds later the desk holds
-	// nothing, and only then does root's side end, BY the signal (the lowest that waits). The account's side and its
-	// child hold no signal back.
-	// Last: root's side started with SIGHUP ignored, as under nohup (review r5 F1 of #1712). It holds back and reads
-	// the other two only. A copy under a burst of ten SIGHUP runs to its end and nothing waits; a second copy in the
-	// same run is stopped by a SIGTERM as any is, after the cleanup. The account's side ignores SIGHUP too, as any
-	// program started under nohup does, and is ended all the same (the group's end is SIGKILL).
-	for (const [when, signalled, gaveUp, waits] of [
+	const runAsync = (command, args) =>
+		new Promise((resolveRun, rejectRun) => {
+			const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"] });
+			let stdout = "";
+			let stderr = "";
+			child.stdout.setEncoding("utf8").on("data", (chunk) => {
+				stdout += chunk;
+			});
+			child.stderr.setEncoding("utf8").on("data", (chunk) => {
+				stderr += chunk;
+			});
+			child.on("error", rejectRun);
+			child.on("close", (status, signal) => resolveRun({ status, signal, stdout, stderr }));
+		});
+	const casesPromise = (async () => {
+		const base = await mkdtemp(join(tmpdir(), "qorpera-desktop-files-"));
+		try {
+			const run = await runAsync("python3", [
+				"-I",
+				"-B",
+				join(repositoryRoot, "scripts/fixtures/machine-desktop-files.py"),
+				join(repositoryRoot, "deploy/machine/desktop-files"),
+				base,
+				"cases",
+			]);
+			assert.equal(run.status, 0, run.stderr);
+			return { cases: JSON.parse(run.stdout), said: run.stderr };
+		} finally {
+			spawnSync("chmod", ["-R", "u+rwx", base]);
+			await rm(base, { recursive: true, force: true });
+		}
+	})();
+	const stoppedSpecs = [
 		["copying", "SIGTERM", "stopped", [15]],
 		["copying:10", "SIGHUP", "stopped", [1, 2, 15]],
 		["spawn", "SIGTERM", "stopped", [15]],
@@ -2302,42 +2313,54 @@ test("root follows no link for the desktop's account: open, --copy and shot (rev
 		["tidy", "SIGTERM", "the desktop's user could not put /everyone/large on the desktop", [15]],
 		["tidy:10", "SIGHUP", "the desktop's user could not put /everyone/large on the desktop", [1, 2, 15]],
 		["ignored", "SIGTERM", "stopped", [15]],
-	]) {
-		const second = await mkdtemp(join(tmpdir(), "qorpera-desktop-files-"));
-		try {
-			const words = ["-I", "-B", join(repositoryRoot, "scripts/fixtures/machine-desktop-files.py"), join(repositoryRoot, "deploy/machine/desktop-files"), second, `stopped:${when}`];
-			const ignored = when === "ignored";
-			const run = ignored
-				? spawnSync("sh", ["-c", 'trap "" HUP; exec python3 "$@"', "sh", ...words], { encoding: "utf8" })
-				: spawnSync("python3", words, { encoding: "utf8" });
-			assert.deepEqual([run.status, run.signal], [null, signalled], `${when}: ${run.stderr}`);
-			const { "its child": child, "under SIGHUP": underHangups, ...told } = JSON.parse(run.stdout);
-			const copied = { large: "folder 755", "large/a.bin": "file 644" };
-			assert.deepEqual(
-				told,
-				{
-					"gave up": gaveUp,
-					calls: ["copy", "tidy"],
-					desk: ignored ? copied : {},
-					waits,
-					"held back": ignored ? [2, 15] : [1, 2, 15],
-					"the account's side": { "held back": [], "ignores SIGHUP": ignored },
-				},
-				when,
-			);
-			assert.deepEqual(
-				underHangups,
-				ignored ? { answer: ["folder", `${second}/desk/large`, "large"], calls: ["copy"], waits: [], "on the desk": Object.keys(copied) } : undefined,
-				when,
-			);
-			// (The child's note is there when it was not ended before it could write it.)
-			if (child) assert.equal(child, "SigBlk:\t0000000000000000", when);
-			if (when === "copying") assert.equal(child, "SigBlk:\t0000000000000000");
-		} finally {
-			spawnSync("chmod", ["-R", "u+rwx", second]);
-			await rm(second, { recursive: true, force: true });
-		}
-	}
+	];
+	const [{ cases, said }] = await Promise.all([
+		casesPromise,
+		Promise.all(
+			stoppedSpecs.map(async ([when, signalled, gaveUp, waits]) => {
+				const second = await mkdtemp(join(tmpdir(), "qorpera-desktop-files-"));
+				try {
+					const words = [
+						"-I",
+						"-B",
+						join(repositoryRoot, "scripts/fixtures/machine-desktop-files.py"),
+						join(repositoryRoot, "deploy/machine/desktop-files"),
+						second,
+						`stopped:${when}`,
+					];
+					const ignored = when === "ignored";
+					const run = ignored
+						? await runAsync("sh", ["-c", 'trap "" HUP; exec python3 "$@"', "sh", ...words])
+						: await runAsync("python3", words);
+					assert.deepEqual([run.status, run.signal], [null, signalled], `${when}: ${run.stderr}`);
+					const { "its child": child, "under SIGHUP": underHangups, ...told } = JSON.parse(run.stdout);
+					const copied = { large: "folder 755", "large/a.bin": "file 644" };
+					assert.deepEqual(
+						told,
+						{
+							"gave up": gaveUp,
+							calls: ["copy", "tidy"],
+							desk: ignored ? copied : {},
+							waits,
+							"held back": ignored ? [2, 15] : [1, 2, 15],
+							"the account's side": { "held back": [], "ignores SIGHUP": ignored },
+						},
+						when,
+					);
+					assert.deepEqual(
+						underHangups,
+						ignored ? { answer: ["folder", `${second}/desk/large`, "large"], calls: ["copy"], waits: [], "on the desk": Object.keys(copied) } : undefined,
+						when,
+					);
+					if (child) assert.equal(child, "SigBlk:\t0000000000000000", when);
+					if (when === "copying") assert.equal(child, "SigBlk:\t0000000000000000");
+				} finally {
+					spawnSync("chmod", ["-R", "u+rwx", second]);
+					await rm(second, { recursive: true, force: true });
+				}
+			}),
+		),
+	]);
 	const { top, desk } = cases;
 	const answer = (result) => {
 		assert.ok("answer" in result, JSON.stringify(result));

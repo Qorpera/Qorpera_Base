@@ -1,6 +1,6 @@
 import { CloudMemberFolderAccessDenied, type CloudMemberFolderClient } from "@qorpera/cloud-client/cloud-member-folder";
 import { isCloudSkillName, parseCloudSkillFile } from "@qorpera/cloud-client/cloud-skill-file";
-import { COMPANY_STATE_FILE_MAX_BYTES, osPath } from "@qorpera/cloud-client/company-state-files";
+import { COMPANY_STATE_FILE_MAX_BYTES, osPath } from "@qorpera/cloud-client/company-state-shared";
 import { parentPath } from "./company-folder-writes.ts";
 
 /** A skill the composer can offer after "/" (contract 15.2): the company library
@@ -60,7 +60,7 @@ async function describe(folder: SkillFolder, path: string, signal: AbortSignal):
 	const read = await folder.read(path, signal);
 	if (!read.entry?.file) return undefined;
 	if (read.entry.file.bytes > DESCRIBED_BYTES) return null;
-	const bytes = await folder.readFile(read.entry.file, signal, DESCRIBED_BYTES);
+	const bytes = await folder.readFile(read.entry.file, signal, DESCRIBED_BYTES, { cached: true });
 	return parseCloudSkillFile(new TextDecoder("utf-8", { fatal: true }).decode(bytes)).description;
 }
 

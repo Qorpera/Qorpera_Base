@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
+import { UUID_ANY_CASE_PATTERN as UUID } from "@qorpera/contracts";
 
 export const CLOUD_RUNTIME_OBSERVATION_SCHEMA = "qorpera.runtime-observation/v1";
 /** Runtime-owned tools observed under their own registered name. Connector tools
@@ -63,6 +64,7 @@ export const CLOUD_RUNTIME_TOOL_OPERATIONS = [
 	// Company mail (M2b): an email from a mailbox; finding received mail; saving a received attachment (M2c-1).
 	"send_mail",
 	"find_mail",
+	"manage_mail",
 	"save_attachment",
 	// The node's folder search (F3, "Light threads").
 	"company_search",
@@ -87,8 +89,8 @@ export const CLOUD_RUNTIME_TOOL_OPERATIONS = [
 	// Company sites (20260930550000): a static website at a private, password-protected link, and taking one offline.
 	"publish_site",
 	"unpublish_site",
-	// Private app links (v195, 20260930562000): one port of an always-on machine at a password-protected link.
 	"share_app",
+	"manage_site",
 	// Interface apps (5 November 2026): making or changing one, and posting it for every member.
 	"save_app",
 	"post_app",
@@ -119,10 +121,17 @@ export const CLOUD_RUNTIME_TOOL_OPERATIONS = [
 	"end_role",
 	"hire_team",
 	"narrate_app",
+	"narrate_explainer",
+	"inspect_surface",
+	"stage_surface_artifact",
+	"compose_surface_layout",
 	"coding_record_change",
+	"coding_publish_artifact",
+	"coding_report_progress",
 	"coding_view_attachment",
 	"propose_surface",
 	"start_surface_session",
+	"steer_surface_session",
 	"stage_surface_patch",
 	"stage_surface_ops_action",
 	"manage_surface_automation",
@@ -198,7 +207,6 @@ export function cloudRuntimeErrorCategory(error: unknown, signal?: AbortSignal):
 		return signal.reason instanceof Error && signal.reason.name === "TimeoutError" ? "timeout" : "cancelled";
 	return error instanceof CloudRuntimeDiagnosticError ? error.category : "unknown";
 }
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const SHA = /^[0-9a-f]{64}$/;
 const COUNTERS = [
 	"inputBytes",

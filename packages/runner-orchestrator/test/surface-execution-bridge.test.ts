@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -16,16 +16,45 @@ import {
 import { cherryPickChangeUnits } from "../src/code-host-surfaces.ts";
 import { SupabaseCloudRunnerOrchestratorControlPlane } from "../src/orchestrator.ts";
 import {
+	applyStudioFolderPatches,
 	assertSurfaceFolderPatchPath,
 	collectSharedCompanyAssets,
 	createSurfaceExecutionHandlers,
-	InMemorySurfaceFolderSnapshotStore,
 	parseSurfaceRepositoryKey,
+	type SurfaceCompanyFolderCommitOperation,
 	type SurfaceCompanyFolderPort,
+	type SurfaceCompanyFolderStoredFile,
+	type SurfaceCompanyFolderVersionedFile,
+	type SurfaceFolderSnapshotPort,
+	type SurfaceFolderUndoSnapshot,
 	undoSurfaceCodeRepoChange,
 } from "../src/surface-execution-bridge.ts";
 import { SurfaceWorkerLoop } from "../src/surface-worker-loop.ts";
 import { localShell } from "./helpers/code-host-shell.ts";
+
+class InMemorySurfaceFolderSnapshotStore implements SurfaceFolderSnapshotPort {
+	readonly #byKey = new Map<string, SurfaceFolderUndoSnapshot>();
+	async saveSnapshot(snapshot: SurfaceFolderUndoSnapshot): Promise<void> {
+		const copy = structuredClone(snapshot);
+		this.#byKey.set(`${snapshot.profileId}:${snapshot.surfaceId}:sha:${snapshot.snapshotId}`, copy);
+		for (const changeId of snapshot.changeIds) {
+			this.#byKey.set(`${snapshot.profileId}:${snapshot.surfaceId}:change:${changeId}`, copy);
+		}
+	}
+	async loadSnapshot(input: {
+		readonly profileId: string;
+		readonly surfaceId: string;
+		readonly changeId: string;
+		readonly snapshotId?: string | null;
+	}): Promise<SurfaceFolderUndoSnapshot | null> {
+		if (input.snapshotId) {
+			const bySha = this.#byKey.get(`${input.profileId}:${input.surfaceId}:sha:${input.snapshotId}`);
+			if (bySha) return structuredClone(bySha);
+		}
+		const byChange = this.#byKey.get(`${input.profileId}:${input.surfaceId}:change:${input.changeId}`);
+		return byChange ? structuredClone(byChange) : null;
+	}
+}
 
 const exec = promisify(execFile);
 const GIT = "/usr/bin/git";
@@ -110,18 +139,22 @@ async function createGitSurfaceFixture() {
 
 function createInMemoryCompanyFolder(initial: Record<string, string> = {}) {
 	const files = new Map<string, string>(Object.entries(initial));
+	const storedFiles = new Map<string, SurfaceCompanyFolderStoredFile>();
+	const storage = new Map<string, SurfaceCompanyFolderStoredFile>();
 	const versions = new Map<string, number>();
 	for (const key of files.keys()) versions.set(key, 1);
 	let seq = 1;
 	const writeCalls: { path: string; content: string }[] = [];
+	const storedWriteCalls: { path: string; manifestSha256: string }[] = [];
 	const deleteCalls: string[] = [];
-	const commitCalls: readonly { path: string; expectedVersion: string | null; content: string | null }[][] = [];
+	const commitCalls: SurfaceCompanyFolderCommitOperation[][] = [];
 	const versionOf = (path: string): string | null => {
 		const ver = versions.get(path);
 		return ver === undefined ? null : `v${ver}`;
 	};
 	const mutateExternal = (path: string, content: string | null): void => {
 		seq += 1;
+		storedFiles.delete(path);
 		if (content === null) {
 			files.delete(path);
 			versions.delete(path);
@@ -129,6 +162,25 @@ function createInMemoryCompanyFolder(initial: Record<string, string> = {}) {
 			files.set(path, content);
 			versions.set(path, seq);
 		}
+	};
+	const storeFile = (seed: string, mediaType: string): SurfaceCompanyFolderStoredFile => {
+		const file: SurfaceCompanyFolderStoredFile = {
+			manifestSha256: createHash("sha256").update(`manifest:${seed}`).digest("hex"),
+			fileSha256: createHash("sha256").update(`file:${seed}`).digest("hex"),
+			bytes: 4096 + seed.length,
+			mediaType,
+			executable: false,
+		};
+		storage.set(file.manifestSha256, file);
+		return file;
+	};
+	const putStoredFile = (path: string, seed: string, mediaType: string): SurfaceCompanyFolderStoredFile => {
+		const file = storeFile(seed, mediaType);
+		seq += 1;
+		files.delete(path);
+		storedFiles.set(path, file);
+		versions.set(path, seq);
+		return file;
 	};
 	const folder: SurfaceCompanyFolderPort = {
 		async readFiles({ paths }) {
@@ -139,11 +191,13 @@ function createInMemoryCompanyFolder(initial: Record<string, string> = {}) {
 			return out;
 		},
 		async readFilesWithVersions({ paths }) {
-			const out: Record<string, { readonly content: string | null; readonly version: string | null }> = {};
+			const out: Record<string, SurfaceCompanyFolderVersionedFile> = {};
 			for (const path of paths) {
+				const stored = storedFiles.get(path);
 				out[path] = {
 					content: files.has(path) ? (files.get(path) as string) : null,
 					version: versionOf(path),
+					...(stored ? { file: stored } : {}),
 				};
 			}
 			return out;
@@ -158,20 +212,43 @@ function createInMemoryCompanyFolder(initial: Record<string, string> = {}) {
 			if (conflictPaths.length > 0) {
 				return { status: "conflict", conflictPaths };
 			}
-			(commitCalls as { path: string; expectedVersion: string | null; content: string | null }[][]).push(
-				operations.map((op) => ({ ...op })),
-			);
+			const missingPaths: string[] = [];
+			const mismatchedPaths: string[] = [];
+			for (const op of operations) {
+				if (!("file" in op)) continue;
+				const stored = storage.get(op.file.manifestSha256);
+				if (!stored) missingPaths.push(op.path);
+				else if (
+					stored.fileSha256 !== op.file.fileSha256 ||
+					stored.bytes !== op.file.bytes ||
+					stored.mediaType !== op.file.mediaType ||
+					stored.executable !== op.file.executable
+				)
+					mismatchedPaths.push(op.path);
+			}
+			if (missingPaths.length > 0 || mismatchedPaths.length > 0) {
+				return { status: "unverified_files", missingPaths, mismatchedPaths };
+			}
+			commitCalls.push(operations.map((op) => ({ ...op })));
 			seq += 1;
 			const versionsAfter: Record<string, string | null> = {};
 			for (const op of operations) {
-				if (op.content === null) {
+				if ("file" in op) {
+					storedWriteCalls.push({ path: op.path, manifestSha256: op.file.manifestSha256 });
+					files.delete(op.path);
+					storedFiles.set(op.path, op.file);
+					versions.set(op.path, seq);
+					versionsAfter[op.path] = `v${seq}`;
+				} else if (op.content === null) {
 					deleteCalls.push(op.path);
 					files.delete(op.path);
+					storedFiles.delete(op.path);
 					versions.delete(op.path);
 					versionsAfter[op.path] = null;
 				} else {
 					writeCalls.push({ path: op.path, content: op.content });
 					files.set(op.path, op.content);
+					storedFiles.delete(op.path);
 					versions.set(op.path, seq);
 					versionsAfter[op.path] = `v${seq}`;
 				}
@@ -179,7 +256,18 @@ function createInMemoryCompanyFolder(initial: Record<string, string> = {}) {
 			return { status: "saved", versionsAfter };
 		},
 	};
-	return { files, writeCalls, deleteCalls, commitCalls, mutateExternal, folder };
+	return {
+		files,
+		storedFiles,
+		writeCalls,
+		storedWriteCalls,
+		deleteCalls,
+		commitCalls,
+		mutateExternal,
+		storeFile,
+		putStoredFile,
+		folder,
+	};
 }
 
 describe("surface execution bridge helpers", () => {
@@ -787,6 +875,323 @@ describe("surface execution bridge Company Folder studio patches and publishing"
 		expect(mem.files.get("identity/deprecated.md")).toBe("Legacy copy\n");
 	});
 
+	describe("write_file", () => {
+		type Folder = ReturnType<typeof createInMemoryCompanyFolder>;
+		type MergeReport = {
+			readonly status: string;
+			readonly mainBefore?: string;
+			readonly mainAfter?: string;
+			readonly conflictPaths?: readonly string[];
+			readonly errorDetail?: string;
+		};
+
+		const setup = (initial: Record<string, string> = {}) => {
+			const mem = createInMemoryCompanyFolder(initial);
+			const completeSurfaceMerge = vi.fn().mockResolvedValue(undefined);
+			const handlers = createSurfaceExecutionHandlers({
+				controlPlane: {
+					completeSurfacePreview: vi.fn(),
+					completeSurfaceMerge,
+					completeSurfacePublish: vi.fn(),
+				},
+				folder: mem.folder,
+				folderSnapshots: new InMemorySurfaceFolderSnapshotStore(),
+			});
+			const profileId = randomUUID();
+			const surfaceId = randomUUID();
+			const lastReport = (): MergeReport => completeSurfaceMerge.mock.calls.at(-1)?.[0] as MergeReport;
+			const land = async (changeId: string, patchManifest: unknown[]): Promise<MergeReport> => {
+				await handlers.runMergeJob(
+					{
+						jobId: randomUUID(),
+						kind: "land_change",
+						surfaceId,
+						sessionId: randomUUID(),
+						profileId,
+						sourceKind: "folder",
+						repositoryKey: null,
+						folderRoot: "product",
+						payload: { changeIds: [changeId] },
+						approvedChanges: [
+							{
+								changeId,
+								kind: "folder_patch",
+								parentSha: null,
+								headSha: null,
+								title: "Stage files",
+								summary: "",
+								patchManifest,
+								affectedPaths: [],
+							},
+						],
+					},
+					new AbortController().signal,
+				);
+				return lastReport();
+			};
+			const undo = async (changeId: string, landed: MergeReport): Promise<MergeReport> => {
+				await handlers.runMergeJob(
+					{
+						jobId: randomUUID(),
+						kind: "undo_change",
+						surfaceId,
+						sessionId: randomUUID(),
+						profileId,
+						sourceKind: "folder",
+						repositoryKey: null,
+						folderRoot: "product",
+						payload: { changeId, landedMainBefore: landed.mainBefore, landedMainAfter: landed.mainAfter },
+					},
+					new AbortController().signal,
+				);
+				return lastReport();
+			};
+			return { mem, handlers, profileId, surfaceId, land, undo, completeSurfaceMerge };
+		};
+
+		const manifestAt = (mem: Folder, path: string): string | null =>
+			mem.storedFiles.get(path)?.manifestSha256 ?? null;
+
+		it("lands a stored file beside text ops by reference, and undo removes it", async () => {
+			const t = setup({ "product/spec.md": "Spec.\n" });
+			const model = t.mem.storeFile("model", "model/gltf-binary");
+			const changeId = randomUUID();
+			const landed = await t.land(changeId, [
+				{ op: "write_text", path: "product/spec.md", content: "New spec.\n" },
+				{
+					op: "write_file",
+					path: "product/models/chair.glb",
+					file: {
+						manifestSha256: model.manifestSha256,
+						fileSha256: model.fileSha256,
+						bytes: model.bytes,
+						mediaType: model.mediaType,
+					},
+				},
+				{ op: "merge_json", path: "product/meta.json", patch: { model: "models/chair.glb" } },
+			]);
+
+			expect(landed.status).toBe("landed");
+			expect(t.mem.storedFiles.get("product/models/chair.glb")).toEqual(model);
+			expect(t.mem.files.get("product/spec.md")).toBe("New spec.\n");
+			expect(JSON.parse(t.mem.files.get("product/meta.json") ?? "{}")).toEqual({ model: "models/chair.glb" });
+			expect(t.mem.commitCalls).toHaveLength(1);
+
+			const undone = await t.undo(changeId, landed);
+			expect(undone.status).toBe("landed");
+			expect(t.mem.storedFiles.has("product/models/chair.glb")).toBe(false);
+			expect(t.mem.files.has("product/meta.json")).toBe(false);
+			expect(t.mem.files.get("product/spec.md")).toBe("Spec.\n");
+		});
+
+		it("lands over text and over stored files, records each before-state by reference, and undo restores them exactly", async () => {
+			const t = setup({ "product/cover.webp": "placeholder" });
+			const oldModel = t.mem.putStoredFile("product/model.glb", "old-model", "model/gltf-binary");
+			const oldPoster = t.mem.putStoredFile("product/poster.png", "old-poster", "image/png");
+			const oldPhoto = t.mem.putStoredFile("product/photo.jpg", "old-photo", "image/jpeg");
+			const cover = t.mem.storeFile("cover", "image/webp");
+			const model = t.mem.storeFile("new-model", "model/gltf-binary");
+			const ref = (file: SurfaceCompanyFolderStoredFile) => ({
+				manifestSha256: file.manifestSha256,
+				fileSha256: file.fileSha256,
+				bytes: file.bytes,
+				mediaType: file.mediaType,
+			});
+			const changeId = randomUUID();
+			const landed = await t.land(changeId, [
+				{ op: "write_file", path: "product/cover.webp", file: ref(cover) },
+				{ op: "write_file", path: "product/model.glb", file: ref(model) },
+				{ op: "write_text", path: "product/poster.png", content: "No poster yet.\n" },
+				{ op: "delete", path: "product/photo.jpg" },
+			]);
+
+			expect(landed.status).toBe("landed");
+			expect(manifestAt(t.mem, "product/cover.webp")).toBe(cover.manifestSha256);
+			expect(manifestAt(t.mem, "product/model.glb")).toBe(model.manifestSha256);
+			expect(t.mem.files.get("product/poster.png")).toBe("No poster yet.\n");
+			expect(t.mem.storedFiles.has("product/poster.png")).toBe(false);
+			expect(t.mem.storedFiles.has("product/photo.jpg")).toBe(false);
+
+			const undone = await t.undo(changeId, landed);
+			expect(undone.status).toBe("landed");
+			expect(t.mem.files.get("product/cover.webp")).toBe("placeholder");
+			expect(t.mem.storedFiles.has("product/cover.webp")).toBe(false);
+			expect(t.mem.storedFiles.get("product/model.glb")).toEqual(oldModel);
+			expect(t.mem.storedFiles.get("product/poster.png")).toEqual(oldPoster);
+			expect(t.mem.files.has("product/poster.png")).toBe(false);
+			expect(t.mem.storedFiles.get("product/photo.jpg")).toEqual(oldPhoto);
+		});
+
+		it("follows the ops in order as composeStudioPreview does: a later delete or write_text wins", async () => {
+			const t = setup();
+			const a = t.mem.storeFile("a", "image/png");
+			const b = t.mem.storeFile("b", "image/png");
+			const c = t.mem.storeFile("c", "image/webp");
+			const ref = (file: SurfaceCompanyFolderStoredFile) => ({
+				manifestSha256: file.manifestSha256,
+				fileSha256: file.fileSha256,
+				bytes: file.bytes,
+				mediaType: file.mediaType,
+			});
+			const changeId = randomUUID();
+			const landed = await t.land(changeId, [
+				{ op: "write_file", path: "product/a.png", file: ref(a) },
+				{ op: "delete", path: "product/a.png" },
+				{ op: "write_file", path: "product/b.png", file: ref(b) },
+				{ op: "write_text", path: "product/b.png", content: "text now\n" },
+				{ op: "write_text", path: "product/c.webp", content: "text first\n" },
+				{ op: "write_file", path: "product/c.webp", file: ref(c) },
+			]);
+
+			expect(landed.status).toBe("landed");
+			expect(t.mem.files.has("product/a.png")).toBe(false);
+			expect(t.mem.storedFiles.has("product/a.png")).toBe(false);
+			expect(t.mem.files.get("product/b.png")).toBe("text now\n");
+			expect(t.mem.storedFiles.has("product/b.png")).toBe(false);
+			expect(t.mem.storedFiles.get("product/c.webp")).toEqual(c);
+			expect(t.mem.files.has("product/c.webp")).toBe(false);
+
+			const undone = await t.undo(changeId, landed);
+			expect(undone.status).toBe("landed");
+			expect(t.mem.files.has("product/b.png")).toBe(false);
+			expect(t.mem.storedFiles.has("product/c.webp")).toBe(false);
+		});
+
+		it("refuses merge_json on a path that is or becomes a stored file as a conflict and commits nothing", async () => {
+			const t = setup({ "product/spec.md": "Spec.\n" });
+			t.mem.putStoredFile("product/model.glb", "model", "model/gltf-binary");
+			const swatch = t.mem.storeFile("swatch", "image/png");
+			const landed = await t.land(randomUUID(), [
+				{ op: "write_text", path: "product/spec.md", content: "New spec.\n" },
+				{
+					op: "write_file",
+					path: "product/swatch.json",
+					file: {
+						manifestSha256: swatch.manifestSha256,
+						fileSha256: swatch.fileSha256,
+						bytes: swatch.bytes,
+						mediaType: swatch.mediaType,
+					},
+				},
+				{ op: "merge_json", path: "product/swatch.json", patch: { color: "#c84b31" } },
+				{ op: "merge_json", path: "product/model.glb", patch: { scale: 2 } },
+			]);
+
+			expect(landed).toMatchObject({
+				status: "conflicted",
+				conflictPaths: ["product/swatch.json", "product/model.glb"],
+				errorDetail: "merge_json cannot change a stored file: product/swatch.json, product/model.glb",
+			});
+			expect(t.mem.commitCalls).toHaveLength(0);
+			expect(t.mem.files.get("product/spec.md")).toBe("Spec.\n");
+			expect(t.mem.storedFiles.has("product/swatch.json")).toBe(false);
+		});
+
+		it("fails a change naming a file the folder does not hold, naming its path, and commits nothing", async () => {
+			const t = setup({ "product/spec.md": "Spec.\n" });
+			const landed = await t.land(randomUUID(), [
+				{ op: "write_text", path: "product/spec.md", content: "New spec.\n" },
+				{
+					op: "write_file",
+					path: "product/model.glb",
+					file: {
+						manifestSha256: "a".repeat(64),
+						fileSha256: "b".repeat(64),
+						bytes: 2048,
+						mediaType: "model/gltf-binary",
+					},
+				},
+			]);
+
+			expect(landed).toMatchObject({
+				status: "failed",
+				errorDetail: "Stored file not found in the company folder: product/model.glb",
+			});
+			expect(t.mem.commitCalls).toHaveLength(0);
+			expect(t.mem.files.get("product/spec.md")).toBe("Spec.\n");
+			expect(t.mem.storedFiles.has("product/model.glb")).toBe(false);
+		});
+
+		it("fails a reference that does not match its stored file, naming the path, and commits nothing", async () => {
+			const t = setup({ "product/spec.md": "Spec.\n" });
+			const model = t.mem.storeFile("model", "model/gltf-binary");
+			const ref = {
+				manifestSha256: model.manifestSha256,
+				fileSha256: model.fileSha256,
+				bytes: model.bytes,
+				mediaType: model.mediaType,
+			};
+			const landed = await t.land(randomUUID(), [
+				{ op: "write_text", path: "product/spec.md", content: "New spec.\n" },
+				{ op: "write_file", path: "product/wrong-hash.glb", file: { ...ref, fileSha256: "c".repeat(64) } },
+				{ op: "write_file", path: "product/wrong-type.png", file: { ...ref, mediaType: "image/png" } },
+				{
+					op: "write_file",
+					path: "product/missing.glb",
+					file: { ...ref, manifestSha256: "d".repeat(64) },
+				},
+			]);
+
+			expect(landed).toMatchObject({
+				status: "failed",
+				errorDetail:
+					"Stored file not found in the company folder: product/missing.glb. Stored file does not match its reference: product/wrong-hash.glb, product/wrong-type.png",
+			});
+			expect(t.mem.commitCalls).toHaveLength(0);
+			expect(t.mem.files.get("product/spec.md")).toBe("Spec.\n");
+		});
+
+		it("refuses a reference that fails the contract's parse before reading the folder", async () => {
+			const t = setup({ "product/spec.md": "Spec.\n" });
+			const landed = await t.land(randomUUID(), [
+				{
+					op: "write_file",
+					path: "product/model.glb",
+					file: {
+						manifestSha256: "a".repeat(64),
+						fileSha256: "b".repeat(64),
+						bytes: 2048,
+						mediaType: "text/html",
+					},
+				},
+			]);
+
+			expect(landed.status).toBe("failed");
+			expect(landed.errorDetail).toContain("file.mediaType");
+			expect(t.mem.commitCalls).toHaveLength(0);
+		});
+
+		it("still undoes an old text-only snapshot", async () => {
+			const t = setup({ "product/spec.md": "Edited.\n", "product/notes.md": "Added.\n" });
+			const changeId = randomUUID();
+			await t.handlers.runMergeJob(
+				{
+					jobId: randomUUID(),
+					kind: "undo_change",
+					surfaceId: t.surfaceId,
+					sessionId: randomUUID(),
+					profileId: t.profileId,
+					sourceKind: "folder",
+					repositoryKey: null,
+					folderRoot: "product",
+					payload: { changeId, landedMainBefore: "a".repeat(64), landedMainAfter: "b".repeat(64) },
+					preMergeSnapshot: {
+						snapshotId: "a".repeat(64),
+						folderRoot: "product",
+						changeIds: [changeId],
+						filesBefore: { "product/spec.md": "Spec.\n", "product/notes.md": null },
+						versionsAfter: { "product/spec.md": "v1", "product/notes.md": "v1" },
+					},
+				},
+				new AbortController().signal,
+			);
+
+			expect(t.completeSurfaceMerge.mock.calls.at(-1)?.[0]).toMatchObject({ status: "landed" });
+			expect(t.mem.files.get("product/spec.md")).toBe("Spec.\n");
+			expect(t.mem.files.has("product/notes.md")).toBe(false);
+		});
+	});
+
 	it("recompiles existing identity/tokens.css on tokens.json folder_patch and restores prior CSS on undo_change", async () => {
 		const profileId = randomUUID();
 		const surfaceId = randomUUID();
@@ -1186,6 +1591,60 @@ describe("surface execution bridge Company Folder studio patches and publishing"
 			}),
 			expect.any(AbortSignal),
 		);
+
+		const isolatedSpecs = `${JSON.stringify({ name: "Thetabands Gen 1", priceDkk: 1995 })}\n`;
+		const isolatedCatalog = `${JSON.stringify({ skus: ["TB-1"] })}\n`;
+		const isolatedMem = createInMemoryCompanyFolder({
+			"identity/tokens.json": tokensJson,
+			"product/specs.json": '{"legacy":true}\n',
+			"surfaces/thetabands/specs.json": isolatedSpecs,
+			"surfaces/thetabands/catalog.json": isolatedCatalog,
+		});
+		const isolatedCollected = await collectSharedCompanyAssets(
+			isolatedMem.folder,
+			profileId,
+			new AbortController().signal,
+			["surfaces/thetabands"],
+		);
+		expect(isolatedCollected["public/qorpera-shared/product/specs.json"]).toBe(isolatedSpecs);
+		expect(isolatedCollected["public/qorpera-shared/product/catalog.json"]).toBe(isolatedCatalog);
+
+		const isolatedHandlers = createSurfaceExecutionHandlers({
+			controlPlane: {
+				completeSurfacePreview: vi.fn().mockResolvedValue(undefined),
+				completeSurfaceMerge: vi.fn().mockResolvedValue(undefined),
+				completeSurfacePublish: vi.fn().mockResolvedValue(undefined),
+			},
+			resolveCodeHostJob: () => f.job,
+			resolveProductFolderRoots: vi.fn().mockResolvedValue(["surfaces/thetabands"]),
+			folder: isolatedMem.folder,
+			buildAndUploadPreview,
+			publishSurface,
+		});
+		buildAndUploadPreview.mockClear();
+		await isolatedHandlers.runPreviewJob(
+			{
+				previewId: randomUUID(),
+				surfaceId,
+				profileId,
+				shortHostId: "deadbeef",
+				baseSha: base.mainAfter,
+				selectedChangeIds: [],
+				repositoryKey: "thetaband/website",
+				exploration: null,
+				changes: [],
+			},
+			new AbortController().signal,
+		);
+		expect(buildAndUploadPreview).toHaveBeenCalledWith(
+			expect.objectContaining({
+				sharedAssets: expect.objectContaining({
+					"public/qorpera-shared/product/specs.json": isolatedSpecs,
+					"public/qorpera-shared/product/catalog.json": isolatedCatalog,
+				}),
+			}),
+			expect.any(AbortSignal),
+		);
 	}, 20_000);
 
 	it("publishes site versions and reports both publish success and failure", async () => {
@@ -1257,6 +1716,39 @@ describe("surface execution bridge Company Folder studio patches and publishing"
 				jobId: failJobId,
 				status: "failed",
 				errorDetail: "Static site bundle upload failed",
+			},
+			expect.any(AbortSignal),
+		);
+
+		completeSurfacePublish.mockClear();
+		publishSurface.mockReset();
+		const freshSha = "d".repeat(40);
+		publishSurface.mockResolvedValueOnce({ publishedHeadSha: freshSha });
+		const freshJobId = randomUUID();
+		await handlers.runPublishJob(
+			{
+				jobId: freshJobId,
+				surfaceId,
+				profileId,
+				repositoryKey: "thetaband/website",
+				siteId,
+				liveHeadSha: freshSha,
+				payload: { liveHeadSha: sha, repositoryKey: "thetaband/website" },
+			},
+			new AbortController().signal,
+		);
+		expect(publishSurface).toHaveBeenCalledWith(
+			expect.objectContaining({
+				jobId: freshJobId,
+				liveHeadSha: freshSha,
+			}),
+			expect.any(AbortSignal),
+		);
+		expect(completeSurfacePublish).toHaveBeenCalledWith(
+			{
+				jobId: freshJobId,
+				status: "published",
+				publishedHeadSha: freshSha,
 			},
 			expect.any(AbortSignal),
 		);
@@ -1987,4 +2479,284 @@ describe("surface execution bridge Company Folder studio patches and publishing"
 			expect.any(AbortSignal),
 		);
 	});
+
+	it("3-way merges disjoint write_text ops in applyStudioFolderPatches and lands reconciledPatchManifest in runMergeJob", async () => {
+		const baseText = "a\nb\nc\nd\ne\n";
+		const merged = applyStudioFolderPatches(
+			{ "identity/guide.md": baseText },
+			[
+				{
+					changeId: randomUUID(),
+					ops: [{ op: "write_text", path: "identity/guide.md", content: "A\nb\nc\nd\ne\n" }],
+					baseFiles: { "identity/guide.md": baseText },
+				},
+				{
+					changeId: randomUUID(),
+					ops: [{ op: "write_text", path: "identity/guide.md", content: "a\nb\nc\nd\nE\n" }],
+					baseFiles: { "identity/guide.md": baseText },
+				},
+			],
+			"identity",
+		);
+		expect(merged.status).toBe("ready");
+		if (merged.status === "ready") {
+			expect(merged.files["identity/guide.md"]).toBe("A\nb\nc\nd\nE\n");
+		}
+
+		const profileId = randomUUID();
+		const surfaceId = randomUUID();
+		const sessionId = randomUUID();
+		const changeA = randomUUID();
+		const changeB = randomUUID();
+		const mem = createInMemoryCompanyFolder({ "identity/guide.md": baseText });
+		const completeSurfaceMerge = vi.fn().mockResolvedValue(undefined);
+		const handlers = createSurfaceExecutionHandlers({
+			controlPlane: {
+				completeSurfacePreview: vi.fn(),
+				completeSurfaceMerge,
+				completeSurfacePublish: vi.fn(),
+			},
+			folder: mem.folder,
+		});
+		await handlers.runMergeJob(
+			{
+				jobId: randomUUID(),
+				kind: "land_change",
+				surfaceId,
+				sessionId,
+				profileId,
+				sourceKind: "folder",
+				repositoryKey: null,
+				folderRoot: "identity",
+				payload: { changeIds: [changeA, changeB] },
+				reconciledPatchManifest: [{ op: "write_text", path: "identity/guide.md", content: "combined\n" }],
+				approvedChanges: [
+					{
+						changeId: changeA,
+						kind: "folder_patch",
+						parentSha: null,
+						headSha: null,
+						title: "A",
+						summary: "",
+						patchManifest: [{ op: "write_text", path: "identity/guide.md", content: "A\n" }],
+						affectedPaths: ["identity/guide.md"],
+					},
+					{
+						changeId: changeB,
+						kind: "folder_patch",
+						parentSha: null,
+						headSha: null,
+						title: "B",
+						summary: "",
+						patchManifest: [{ op: "write_text", path: "identity/guide.md", content: "B\n" }],
+						affectedPaths: ["identity/guide.md"],
+					},
+				],
+			},
+			new AbortController().signal,
+		);
+		expect(completeSurfaceMerge).toHaveBeenCalledWith(
+			expect.objectContaining({
+				status: "landed",
+				preMergeSnapshot: expect.objectContaining({ changeIds: [changeA, changeB] }),
+			}),
+			expect.any(AbortSignal),
+		);
+		expect(mem.files.get("identity/guide.md")).toBe("combined\n");
+
+		const memPreserved = createInMemoryCompanyFolder({ "identity/report.md": "base\n" });
+		const completePreserved = vi.fn().mockResolvedValue(undefined);
+		const preservedHandlers = createSurfaceExecutionHandlers({
+			controlPlane: {
+				completeSurfacePreview: vi.fn(),
+				completeSurfaceMerge: completePreserved,
+				completeSurfacePublish: vi.fn(),
+			},
+			folder: memPreserved.folder,
+		});
+		await preservedHandlers.runMergeJob(
+			{
+				jobId: randomUUID(),
+				kind: "land_change",
+				surfaceId,
+				sessionId,
+				profileId,
+				sourceKind: "folder",
+				repositoryKey: null,
+				folderRoot: "identity",
+				payload: { changeIds: [changeA, changeB] },
+				reconciledConflictPaths: ["identity/report.md"],
+				reconciledPatchManifest: [{ op: "write_text", path: "identity/report.md", content: "merged report\n" }],
+				approvedChanges: [
+					{
+						changeId: changeA,
+						kind: "folder_patch",
+						parentSha: null,
+						headSha: null,
+						title: "A",
+						summary: "",
+						patchManifest: [
+							{ op: "write_text", path: "identity/report.md", content: "A\n" },
+							{ op: "write_text", path: "identity/diagram.svg", content: "<svg>ok</svg>" },
+						],
+						affectedPaths: ["identity/report.md", "identity/diagram.svg"],
+					},
+					{
+						changeId: changeB,
+						kind: "folder_patch",
+						parentSha: null,
+						headSha: null,
+						title: "B",
+						summary: "",
+						patchManifest: [{ op: "write_text", path: "identity/report.md", content: "B\n" }],
+						affectedPaths: ["identity/report.md"],
+					},
+				],
+			},
+			new AbortController().signal,
+		);
+		expect(completePreserved).toHaveBeenCalledWith(
+			expect.objectContaining({ status: "landed" }),
+			expect.any(AbortSignal),
+		);
+		expect(memPreserved.files.get("identity/report.md")).toBe("merged report\n");
+		expect(memPreserved.files.get("identity/diagram.svg")).toBe("<svg>ok</svg>");
+
+		const memIncomplete = createInMemoryCompanyFolder({ "identity/report.md": "base\n" });
+		const completeIncomplete = vi.fn().mockResolvedValue(undefined);
+		const incompleteHandlers = createSurfaceExecutionHandlers({
+			controlPlane: {
+				completeSurfacePreview: vi.fn(),
+				completeSurfaceMerge: completeIncomplete,
+				completeSurfacePublish: vi.fn(),
+			},
+			folder: memIncomplete.folder,
+		});
+		await incompleteHandlers.runMergeJob(
+			{
+				jobId: randomUUID(),
+				kind: "land_change",
+				surfaceId,
+				sessionId,
+				profileId,
+				sourceKind: "folder",
+				repositoryKey: null,
+				folderRoot: "identity",
+				payload: { changeIds: [changeA, changeB] },
+				reconciledConflictPaths: ["identity/report.md"],
+				reconciledPatchManifest: [{ op: "write_text", path: "identity/other.md", content: "partial\n" }],
+				approvedChanges: [
+					{
+						changeId: changeA,
+						kind: "folder_patch",
+						parentSha: null,
+						headSha: null,
+						title: "A",
+						summary: "",
+						patchManifest: [{ op: "write_text", path: "identity/report.md", content: "A\n" }],
+						affectedPaths: ["identity/report.md"],
+					},
+					{
+						changeId: changeB,
+						kind: "folder_patch",
+						parentSha: null,
+						headSha: null,
+						title: "B",
+						summary: "",
+						patchManifest: [{ op: "write_text", path: "identity/report.md", content: "B\n" }],
+						affectedPaths: ["identity/report.md"],
+					},
+				],
+			},
+			new AbortController().signal,
+		);
+		expect(completeIncomplete).toHaveBeenCalledWith(
+			expect.objectContaining({
+				status: "failed",
+				errorDetail: expect.stringContaining("SURFACE_RECONCILIATION_INCOMPLETE"),
+			}),
+			expect.any(AbortSignal),
+		);
+		expect(memIncomplete.commitCalls).toHaveLength(0);
+	});
+
+	it("completes surface merge before scheduling or running peer session rebases", async () => {
+		const f = await createGitSurfaceFixture();
+		const s1 = await f.startSession(f.baseSha);
+		const s2 = await f.startSession(f.baseSha);
+		const change1 = randomUUID();
+		const change2 = randomUUID();
+		const sha1 = await s1.commit({ "hero.html": "<h1>One</h1>\n" }, "Hero");
+		const sha2 = await s2.commit({ "footer.html": "<footer>Two</footer>\n" }, "Footer");
+		const profileId = randomUUID();
+		const surfaceId = randomUUID();
+		const session1 = randomUUID();
+		const session2 = randomUUID();
+
+		const events: string[] = [];
+		const scheduled: unknown[] = [];
+		const rebasedEvents: unknown[] = [];
+		const handlers = createSurfaceExecutionHandlers({
+			controlPlane: {
+				completeSurfacePreview: vi.fn(),
+				completeSurfaceMerge: vi.fn().mockImplementation(async () => {
+					events.push("completeMerge");
+				}),
+				completeSurfacePublish: vi.fn(),
+			},
+			resolveCodeHostJob: async () => f.job,
+			onSessionChangesRebased: async (ev) => {
+				events.push("onSessionChangesRebased");
+				rebasedEvents.push(ev);
+			},
+			schedulePeerSessionSync: (req) => {
+				events.push("schedulePeerSessionSync");
+				scheduled.push(req);
+			},
+		});
+
+		await handlers.runMergeJob(
+			{
+				jobId: randomUUID(),
+				kind: "land_change",
+				surfaceId,
+				sessionId: session1,
+				profileId,
+				sourceKind: "code_repo",
+				repositoryKey: "thetaband/website",
+				folderRoot: null,
+				expectMainSha: f.baseSha,
+				sessionWorkerId: s1.workerId,
+				sessionState: "ready",
+				sessionHasActiveChat: false,
+				payload: { changeIds: [change1] },
+				approvedChanges: [
+					{
+						changeId: change1,
+						kind: "git_range",
+						parentSha: f.baseSha,
+						headSha: sha1,
+						title: "Hero",
+						summary: "",
+						patchManifest: null,
+						affectedPaths: ["hero.html"],
+					},
+				],
+				siblingRemainingChanges: [],
+				peerSessions: [
+					{
+						sessionId: session2,
+						workerId: s2.workerId,
+						remainingChanges: [{ changeId: change2, parentSha: f.baseSha, headSha: sha2, title: "Footer" }],
+					},
+				],
+			},
+			new AbortController().signal,
+		);
+
+		expect(events).toEqual(["completeMerge", "onSessionChangesRebased", "schedulePeerSessionSync"]);
+		expect(scheduled).toHaveLength(1);
+		expect(rebasedEvents).toHaveLength(1);
+		expect(rebasedEvents[0]).toMatchObject({ peerSync: [] });
+	}, 20_000);
 });

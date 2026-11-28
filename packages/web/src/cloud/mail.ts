@@ -1,5 +1,15 @@
 import type { Cloud } from "./client.ts";
-import { array, boundedInteger, CloudShapeError, nonEmptyString, oneOf, record, timestamp, uuid } from "./parse.ts";
+import type { HostedConnectorConnection } from "./connectors.ts";
+import {
+	array,
+	boundedInteger,
+	CloudShapeError,
+	cloudRecord,
+	cloudUuid,
+	nonEmptyString,
+	oneOf,
+	timestamp,
+} from "./parse.ts";
 
 /* Members read the company's mail (step I5a: migrations 20260928439980_runtime_company_mail_member_read and
  * 20260930002660, the `sessionId` of a waiting send; supabase/CLIENT-CONTRACT.md "Members read mail"). Five calls, each
@@ -16,6 +26,10 @@ import { array, boundedInteger, CloudShapeError, nonEmptyString, oneOf, record, 
 export const MAIL_THREAD_ID = /^[A-Za-z0-9_-]{43}$/;
 export const MAIL_PAGE_SIZE = 50;
 export const MAIL_DIRECTIONS = ["received", "sent"] as const;
+export const MAIL_THREAD_VIEWS = ["inbox", "starred", "trash", "archived", "sent", "all"] as const;
+export type MailThreadView = (typeof MAIL_THREAD_VIEWS)[number];
+export const MAIL_THREAD_ACTIONS = ["star", "unstar", "trash", "restore", "archive", "unarchive"] as const;
+export type MailThreadAction = (typeof MAIL_THREAD_ACTIONS)[number];
 export type MailThreadState = "new" | "handled" | "waiting";
 const MAIL_THREAD_STATES = ["new", "handled", "waiting"] as const;
 
@@ -41,12 +55,58 @@ export type MailAccount =
 			readonly lastUsedAt?: string;
 	  };
 
+export const GOOGLE_MAIL_STATES = ["bringing_in", "live", "sign_in_again", "paused"] as const;
+export type GoogleMailState = (typeof GOOGLE_MAIL_STATES)[number];
+export const GOOGLE_FIRST_IMPORT_LIMIT = 50_000;
+
+export interface GoogleMail {
+	readonly state: GoogleMailState;
+	readonly broughtIn: number;
+	readonly total: number | null;
+	readonly lastWeek: number;
+	readonly capped: boolean;
+}
+
+export interface ExistingGoogleAccount {
+	readonly secretId: string;
+	readonly address: string;
+}
+
+export interface ConnectedGoogleMailbox {
+	readonly outcome: "linked" | "relinked";
+	readonly mailboxId: string;
+	readonly hookId: string;
+	readonly address: string;
+	readonly secretId: string;
+}
+
+export function reusableGoogleMailAccounts(
+	connections: readonly Pick<
+		HostedConnectorConnection,
+		"secretId" | "ownerKind" | "connectorId" | "status" | "secretName" | "accountLabel"
+	>[],
+): ExistingGoogleAccount[] {
+	return connections
+		.filter(
+			(item) =>
+				item.ownerKind === "company" &&
+				item.connectorId === "gmail" &&
+				item.status === "active" &&
+				!item.secretName.startsWith("mailbox-") &&
+				item.accountLabel !== null &&
+				item.accountLabel.includes("@"),
+		)
+		.map((item) => ({ secretId: item.secretId, address: item.accountLabel as string }));
+}
+
 export interface MailAddress {
 	readonly address: string;
+	readonly hookId?: string;
 	readonly status?: string;
 	readonly handledBy: readonly MailAgent[];
 	readonly routines: readonly { readonly routineId: string; readonly title: string; readonly staffAgentId?: string }[];
 	readonly last7Days: number;
+	readonly google?: GoogleMail;
 }
 
 export interface MailCursor {
@@ -68,6 +128,7 @@ export interface MailThreadRequest {
 	readonly state?: MailThreadState;
 	/** Only the threads whose newest message went this way: the `direction` each one shows. */
 	readonly direction?: MailDirection;
+	readonly view?: MailThreadView;
 	readonly before?: MailCursor;
 	readonly limit?: number;
 }
@@ -87,10 +148,43 @@ export interface MailThreadSummary {
 	readonly sentBy?: MailMember;
 	readonly unread: boolean;
 	readonly messages: number;
+	readonly starred?: boolean;
+	readonly archivedAt?: string;
+	readonly trashedAt?: string;
+	readonly canUnsubscribe?: boolean;
 	readonly account?: MailAccount;
 	/** The start of the newest message's text on one line (at most 200 characters), while its text is kept; never for
 	 * account mail. Absent before migration 20260930522000. */
 	readonly snippet?: string;
+}
+
+export interface MailThreadUnsubscribe {
+	readonly deliveryId?: string;
+	readonly oneClick: boolean;
+	readonly mailto?: string;
+	readonly webUrl?: string;
+	readonly urls: readonly string[];
+	readonly status?: "queued" | "succeeded" | "failed" | "browser_required";
+	readonly method?: "one_click" | "mailto" | "browser";
+	readonly requestedAt?: string;
+	readonly lastError?: string;
+}
+
+export interface MailUnsubscribeOutcome {
+	readonly unsubscribeId?: string;
+	readonly thread: string;
+	readonly method: "one_click" | "mailto" | "browser";
+	readonly status: "queued" | "succeeded" | "failed" | "browser_required";
+	readonly url?: string;
+	readonly to?: string;
+	readonly urls?: readonly string[];
+}
+
+export interface MailBlockedSender {
+	readonly id: string;
+	readonly sender: string;
+	readonly matchKind: "address" | "domain";
+	readonly createdAt: string;
 }
 
 export interface MailThreadPage {
@@ -125,6 +219,8 @@ export type MailMessage =
 			 * message is still kept. None before migration 20260930740000. */
 			readonly replyTo: readonly string[];
 			readonly textTruncated: boolean;
+			readonly html?: string;
+			readonly htmlTruncated: boolean;
 			readonly automated: boolean;
 			readonly handledBy?: MailAgent;
 			readonly account?: MailAccount;
@@ -183,6 +279,11 @@ export interface MailThread {
 	/** Absent while the company's mail is off. */
 	readonly thread?: string;
 	readonly address?: string;
+	readonly starred?: boolean;
+	readonly archivedAt?: string;
+	readonly trashedAt?: string;
+	readonly senderBlocked?: boolean;
+	readonly unsubscribe?: MailThreadUnsubscribe;
 	/** Oldest first: the newest 50, or the 50 before a cursor. */
 	readonly messages: readonly MailMessage[];
 	/** The thread has older messages than these. */
@@ -233,27 +334,27 @@ function flag(value: unknown, label: string): boolean {
 
 function agent(value: unknown, label: string): MailAgent | undefined {
 	if (absent(value)) return undefined;
-	const item = record(value, label);
+	const item = cloudRecord(value, label);
 	const name = shownText(item.name, 512);
-	return { staffAgentId: uuid(item.staffAgentId, label), ...(name ? { name } : {}) };
+	return { staffAgentId: cloudUuid(item.staffAgentId, label), ...(name ? { name } : {}) };
 }
 
 function member(value: unknown, label: string): MailMember | undefined {
 	if (absent(value)) return undefined;
-	const item = record(value, label);
+	const item = cloudRecord(value, label);
 	const name = shownText(item.name, 512);
-	return { userId: uuid(item.userId, label), ...(name ? { name } : {}) };
+	return { userId: cloudUuid(item.userId, label), ...(name ? { name } : {}) };
 }
 
 function account(value: unknown): MailAccount | undefined {
 	if (absent(value)) return undefined;
-	const item = record(value, "mail account");
+	const item = cloudRecord(value, "mail account");
 	if (item.unknown === true) return { unknown: true };
 	const site = shownText(item.site, 2048);
 	return {
 		unknown: false,
 		...(site ? { site } : {}),
-		...(absent(item.lastUsedBy) ? {} : { lastUsedBy: uuid(item.lastUsedBy, "mail account user") }),
+		...(absent(item.lastUsedBy) ? {} : { lastUsedBy: cloudUuid(item.lastUsedBy, "mail account user") }),
 		...(absent(item.lastUsedAt) ? {} : { lastUsedAt: timestamp(item.lastUsedAt, "mail account time") }),
 	};
 }
@@ -286,46 +387,121 @@ function optional<K extends string, T>(key: K, value: T | undefined): { [P in K]
 	return value === undefined ? {} : ({ [key]: value } as { [P in K]?: T });
 }
 
+const count = (value: unknown, label: string) => boundedInteger(value, label, 0, Number.MAX_SAFE_INTEGER);
+
+function parseGoogleMail(value: unknown): GoogleMail {
+	const item = cloudRecord(value, "google mail");
+	return {
+		state: oneOf(item.state, GOOGLE_MAIL_STATES, "google mail state"),
+		broughtIn: absent(item.broughtIn) ? 0 : count(item.broughtIn, "google mail count"),
+		total: absent(item.total) ? null : count(item.total, "google mail total"),
+		lastWeek: absent(item.lastWeek) ? 0 : count(item.lastWeek, "google mail week"),
+		capped: flag(item.capped, "google mail capped"),
+	};
+}
+
 function parseAddress(value: unknown): MailAddress {
-	const item = record(value, "mail address");
+	const item = cloudRecord(value, "mail address");
 	return {
 		address: nonEmptyString(item.address, "mail address", 320),
+		...(absent(item.hookId) ? {} : { hookId: cloudUuid(item.hookId, "mail address hook") }),
 		...optional("status", shownText(item.status, 64)),
 		handledBy: array(item.handledBy ?? [], "mail address agents").flatMap((entry) => {
 			const found = agent(entry, "mail address agent");
 			return found ? [found] : [];
 		}),
 		routines: array(item.routines ?? [], "mail address routines").map((entry) => {
-			const routine = record(entry, "mail address routine");
+			const routine = cloudRecord(entry, "mail address routine");
 			return {
-				routineId: uuid(routine.routineId, "mail routine"),
+				routineId: cloudUuid(routine.routineId, "mail routine"),
 				title: shownText(routine.title, 512) ?? "",
-				...(absent(routine.staffAgentId) ? {} : { staffAgentId: uuid(routine.staffAgentId, "mail routine agent") }),
+				...(absent(routine.staffAgentId)
+					? {}
+					: { staffAgentId: cloudUuid(routine.staffAgentId, "mail routine agent") }),
 			};
 		}),
-		last7Days: absent(item.last7Days) ? 0 : boundedInteger(item.last7Days, "mail count", 0, Number.MAX_SAFE_INTEGER),
+		last7Days: absent(item.last7Days) ? 0 : count(item.last7Days, "mail count"),
+		...(item.kind === "google" ? { google: parseGoogleMail(item.google) } : {}),
 	};
 }
 
 function parseCursor(value: unknown): MailCursor {
-	const item = record(value, "mail page");
+	const item = cloudRecord(value, "mail page");
 	return { lastAt: timestamp(item.lastAt, "mail page time"), thread: threadId(item.thread, "mail page thread") };
 }
 
 function parseMessageCursor(value: unknown): MailMessageCursor {
-	const item = record(value, "mail thread page");
+	const item = cloudRecord(value, "mail thread page");
 	return {
 		at: timestamp(item.at, "mail thread page time"),
 		kind: oneOf(item.kind, MAIL_DIRECTIONS, "mail thread page kind"),
-		id: uuid(item.id, "mail thread page message"),
+		id: cloudUuid(item.id, "mail thread page message"),
+	};
+}
+
+function safeWebUrl(value: unknown): string | undefined {
+	if (typeof value !== "string" || !value.trim() || value.length > 2048) return undefined;
+	try {
+		const parsed = new URL(value.trim());
+		if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return undefined;
+		return parsed.href;
+	} catch {
+		return undefined;
+	}
+}
+
+function parseThreadUnsubscribe(value: unknown): MailThreadUnsubscribe | undefined {
+	if (absent(value) || typeof value !== "object" || Array.isArray(value)) return undefined;
+	const item = value as Record<string, unknown>;
+	const urls = Array.isArray(item.urls)
+		? item.urls.flatMap((entry) => {
+				const safe = safeWebUrl(entry);
+				return safe ? [safe] : [];
+			})
+		: [];
+	const webUrl = safeWebUrl(item.webUrl) ?? urls[0];
+	const mailto = shownText(item.mailto, 320);
+	const oneClick = item.oneClick === true;
+	if (!oneClick && !mailto && !webUrl) return undefined;
+	const status: MailThreadUnsubscribe["status"] =
+		item.status === "queued" ||
+		item.status === "succeeded" ||
+		item.status === "failed" ||
+		item.status === "browser_required"
+			? item.status
+			: undefined;
+	const method: MailThreadUnsubscribe["method"] =
+		item.method === "one_click" || item.method === "mailto" || item.method === "browser" ? item.method : undefined;
+	return {
+		...optional("deliveryId", shownText(item.deliveryId, 128)),
+		oneClick,
+		...optional("mailto", mailto),
+		...optional("webUrl", webUrl),
+		urls,
+		...optional("status", status),
+		...optional("method", method),
+		...optional("requestedAt", shownText(item.requestedAt, 64)),
+		...optional("lastError", shownText(item.lastError, 500)),
+	};
+}
+
+function parseBlockedSender(value: unknown): MailBlockedSender {
+	const item = cloudRecord(value, "mail blocked sender");
+	return {
+		id: cloudUuid(item.id, "mail blocked sender id"),
+		sender: nonEmptyString(item.sender, "mail blocked sender", 320),
+		matchKind: oneOf(item.matchKind, ["address", "domain"] as const, "mail blocked sender kind"),
+		createdAt: timestamp(item.createdAt, "mail blocked sender time"),
 	};
 }
 
 function parseSummary(value: unknown): MailThreadSummary {
-	const item = record(value, "mail thread");
+	const item = cloudRecord(value, "mail thread");
 	const found = account(item.account);
 	const handledBy = agent(item.handledBy, "mail thread agent");
 	const sentBy = member(item.sentBy, "mail thread member");
+	const archivedAt = absent(item.archivedAt) ? undefined : timestamp(item.archivedAt, "mail thread archived");
+	const trashedAt = absent(item.trashedAt) ? undefined : timestamp(item.trashedAt, "mail thread trashed");
 	return {
 		thread: threadId(item.thread, "mail thread"),
 		address: nonEmptyString(item.address, "mail thread address", 320),
@@ -340,12 +516,16 @@ function parseSummary(value: unknown): MailThreadSummary {
 		...(sentBy ? { sentBy } : {}),
 		unread: flag(item.unread, "mail thread unread"),
 		messages: absent(item.messages) ? 0 : boundedInteger(item.messages, "mail count", 0, Number.MAX_SAFE_INTEGER),
+		...(item.starred === true ? { starred: true } : {}),
+		...(archivedAt ? { archivedAt } : {}),
+		...(trashedAt ? { trashedAt } : {}),
+		...(!found && item.canUnsubscribe === true ? { canUnsubscribe: true } : {}),
 		...(found ? { account: found } : optional("snippet", shownText(item.snippet, 200))),
 	};
 }
 
 function parseMessage(value: unknown): MailMessage {
-	const item = record(value, "mail message");
+	const item = cloudRecord(value, "mail message");
 	const kind = oneOf(item.kind, ["received", "sent"] as const, "mail message kind");
 	const found = kind === "received" ? account(item.account) : undefined;
 	const base = {
@@ -367,6 +547,8 @@ function parseMessage(value: unknown): MailMessage {
 			...base,
 			replyTo: found ? [] : recipients(item.replyTo),
 			textTruncated: !found && flag(item.textTruncated, "mail text truncated"),
+			...(found ? {} : optional("html", shownText(item.html, 262_144))),
+			htmlTruncated: !found && flag(item.htmlTruncated, "mail html truncated"),
 			automated: flag(item.automated, "mail automated"),
 			at: timestamp(item.receivedAt, "mail message time"),
 			...(handledBy ? { handledBy } : {}),
@@ -387,11 +569,11 @@ function parseMessage(value: unknown): MailMessage {
 }
 
 function parseWaitingSend(value: unknown): MailWaitingSend {
-	const item = record(value, "mail waiting send");
+	const item = cloudRecord(value, "mail waiting send");
 	const staffAgent = agent(item.staffAgent, "mail agent");
 	return {
-		reviewId: uuid(item.reviewId, "mail waiting review"),
-		...(absent(item.sessionId) ? {} : { sessionId: uuid(item.sessionId, "mail waiting conversation") }),
+		reviewId: cloudUuid(item.reviewId, "mail waiting review"),
+		...(absent(item.sessionId) ? {} : { sessionId: cloudUuid(item.sessionId, "mail waiting conversation") }),
 		...(staffAgent ? { staffAgent } : {}),
 		to: recipients(item.to),
 		cc: recipients(item.cc),
@@ -403,12 +585,12 @@ function parseWaitingSend(value: unknown): MailWaitingSend {
 }
 
 function parseWaitingItem(value: unknown): MailWaitingItem {
-	const item = record(value, "mail waiting send");
+	const item = cloudRecord(value, "mail waiting send");
 	const staffAgent = agent(item.staffAgent, "mail agent");
 	return {
-		reviewId: uuid(item.reviewId, "mail waiting review"),
+		reviewId: cloudUuid(item.reviewId, "mail waiting review"),
 		...(absent(item.thread) ? {} : { thread: threadId(item.thread, "mail waiting thread") }),
-		...(absent(item.sessionId) ? {} : { sessionId: uuid(item.sessionId, "mail waiting conversation") }),
+		...(absent(item.sessionId) ? {} : { sessionId: cloudUuid(item.sessionId, "mail waiting conversation") }),
 		...optional("address", shownText(item.address, 320)),
 		...(staffAgent ? { staffAgent } : {}),
 		to: recipients(item.to),
@@ -432,6 +614,48 @@ export async function readMailAddresses(
 	return array(answer, "mail addresses").map(parseAddress);
 }
 
+export async function pauseGoogleMailbox(
+	cloud: Cloud,
+	mailboxId: string,
+	paused: boolean,
+	signal?: AbortSignal,
+): Promise<void> {
+	signal?.throwIfAborted();
+	const args = { p_mailbox_id: mailboxId, p_paused: paused };
+	await (signal
+		? cloud.rpc("qorpera_pause_google_mailbox", args, signal)
+		: cloud.rpc("qorpera_pause_google_mailbox", args));
+}
+
+export async function connectExistingGoogleMailbox(
+	cloud: Cloud,
+	environmentId: string,
+	secretId: string,
+	signal?: AbortSignal,
+): Promise<ConnectedGoogleMailbox> {
+	signal?.throwIfAborted();
+	const args = { p_environment_id: environmentId, p_secret_id: secretId };
+	const answer = cloudRecord(
+		await (signal
+			? cloud.rpc("qorpera_connect_existing_google_mailbox", args, signal)
+			: cloud.rpc("qorpera_connect_existing_google_mailbox", args)),
+		"google mailbox connection",
+	);
+	if (answer.schema === "qorpera.google-mailbox-refused/v1") {
+		const reason = typeof answer.reason === "string" ? answer.reason : "provider_error";
+		const address = typeof answer.address === "string" && answer.address ? { address: answer.address } : {};
+		throw Object.assign(new Error("Google mail could not be brought in."), { reason, ...address });
+	}
+	if (answer.schema !== "qorpera.google-mailbox-connected/v1") throw new CloudShapeError("google mailbox connection");
+	return {
+		outcome: oneOf(answer.outcome, ["linked", "relinked"] as const, "google mailbox outcome"),
+		mailboxId: cloudUuid(answer.mailboxId, "google mailbox"),
+		hookId: cloudUuid(answer.hookId, "google mailbox hook"),
+		address: nonEmptyString(answer.address, "google mailbox address", 320),
+		secretId: cloudUuid(answer.secretId, "google mailbox secret"),
+	};
+}
+
 /** A page of threads, newest first. */
 export async function readMailThreads(
 	cloud: Cloud,
@@ -445,11 +669,12 @@ export async function readMailThreads(
 			...(request.address === undefined ? {} : { address: request.address }),
 			...(request.state === undefined ? {} : { state: request.state }),
 			...(request.direction === undefined ? {} : { direction: request.direction }),
+			...(request.view === undefined ? {} : { view: request.view }),
 			...(request.before === undefined ? {} : { before: request.before }),
 			limit: request.limit ?? MAIL_PAGE_SIZE,
 		},
 	};
-	const answer = record(
+	const answer = cloudRecord(
 		await (signal
 			? cloud.rpc("qorpera_member_mail_threads", args, signal)
 			: cloud.rpc("qorpera_member_mail_threads", args)),
@@ -475,16 +700,24 @@ export async function readMailThread(
 		p_thread: thread,
 		...(before === undefined ? {} : { p_before: before }),
 	};
-	const answer = record(
+	const answer = cloudRecord(
 		await (signal
 			? cloud.rpc("qorpera_member_mail_thread", args, signal)
 			: cloud.rpc("qorpera_member_mail_thread", args)),
 		"mail thread",
 	);
 	const more = flag(answer.more, "mail thread more");
+	const archivedAt = absent(answer.archivedAt) ? undefined : timestamp(answer.archivedAt, "mail thread archived");
+	const trashedAt = absent(answer.trashedAt) ? undefined : timestamp(answer.trashedAt, "mail thread trashed");
+	const unsubscribe = parseThreadUnsubscribe(answer.unsubscribe);
 	return {
 		...(absent(answer.thread) ? {} : { thread: threadId(answer.thread, "mail thread") }),
 		...optional("address", shownText(answer.address, 320)),
+		...(answer.starred === true ? { starred: true } : {}),
+		...(archivedAt ? { archivedAt } : {}),
+		...(trashedAt ? { trashedAt } : {}),
+		...(answer.senderBlocked === true ? { senderBlocked: true } : {}),
+		...(unsubscribe ? { unsubscribe } : {}),
 		messages: array(answer.messages, "mail messages").map(parseMessage),
 		more,
 		...(more && !absent(answer.nextBefore) ? { nextBefore: parseMessageCursor(answer.nextBefore) } : {}),
@@ -545,15 +778,151 @@ export async function sendMemberMail(
 			...(request.replyTo ? { replyTo: { kind: request.replyTo.kind, id: request.replyTo.id } } : {}),
 		},
 	};
-	const answer = record(
+	const answer = cloudRecord(
 		await (signal
 			? cloud.rpc("qorpera_send_member_mail", args, signal)
 			: cloud.rpc("qorpera_send_member_mail", args)),
 		"mail send",
 	);
 	return {
-		mailId: uuid(answer.mailId, "mail send"),
+		mailId: cloudUuid(answer.mailId, "mail send"),
 		thread: threadId(answer.thread, "mail send thread"),
 		status: shownText(answer.status, 64) ?? "queued",
+	};
+}
+
+export async function updateMailThreads(
+	cloud: Cloud,
+	environmentId: string,
+	threads: readonly string[],
+	action: MailThreadAction,
+	signal?: AbortSignal,
+): Promise<{ readonly updated: number }> {
+	const args = {
+		p_environment_id: environmentId,
+		p_threads: [...threads],
+		p_action: action,
+	};
+	const answer = cloudRecord(
+		await (signal
+			? cloud.rpc("qorpera_member_mail_update_threads", args, signal)
+			: cloud.rpc("qorpera_member_mail_update_threads", args)),
+		"mail thread update",
+	);
+	return { updated: absent(answer.updatedCount) ? 0 : count(answer.updatedCount, "mail thread update count") };
+}
+
+export async function unsubscribeMailThread(
+	cloud: Cloud,
+	environmentId: string,
+	thread: string,
+	deliveryId?: string,
+	signal?: AbortSignal,
+): Promise<MailUnsubscribeOutcome> {
+	const args = {
+		p_environment_id: environmentId,
+		p_thread: thread,
+		...(deliveryId ? { p_delivery_id: deliveryId } : {}),
+	};
+	const answer = cloudRecord(
+		await (signal
+			? cloud.rpc("qorpera_member_mail_unsubscribe", args, signal)
+			: cloud.rpc("qorpera_member_mail_unsubscribe", args)),
+		"mail unsubscribe",
+	);
+	const urls = Array.isArray(answer.urls)
+		? answer.urls.flatMap((entry) => {
+				const safe = safeWebUrl(entry);
+				return safe ? [safe] : [];
+			})
+		: undefined;
+	return {
+		...(absent(answer.unsubscribeId)
+			? {}
+			: { unsubscribeId: cloudUuid(answer.unsubscribeId, "mail unsubscribe id") }),
+		thread: threadId(answer.thread, "mail unsubscribe thread"),
+		method: oneOf(answer.method, ["one_click", "mailto", "browser"] as const, "mail unsubscribe method"),
+		status: oneOf(
+			answer.status,
+			["queued", "succeeded", "failed", "browser_required"] as const,
+			"mail unsubscribe status",
+		),
+		...optional("url", safeWebUrl(answer.url)),
+		...optional("to", shownText(answer.to, 320)),
+		...(urls?.length ? { urls } : {}),
+	};
+}
+
+export async function readMailBlockedSenders(
+	cloud: Cloud,
+	environmentId: string,
+	signal?: AbortSignal,
+): Promise<MailBlockedSender[]> {
+	const args = { p_environment_id: environmentId };
+	const answer = cloudRecord(
+		await (signal
+			? cloud.rpc("qorpera_member_mail_blocked_senders", args, signal)
+			: cloud.rpc("qorpera_member_mail_blocked_senders", args)),
+		"mail blocked senders",
+	);
+	return array(answer.senders, "mail blocked senders").map(parseBlockedSender);
+}
+
+export async function blockMailSender(
+	cloud: Cloud,
+	environmentId: string,
+	sender: string,
+	trashExisting = true,
+	signal?: AbortSignal,
+): Promise<{
+	readonly sender: string;
+	readonly trashedCount: number;
+	readonly trashedThreads: readonly string[];
+	readonly trashedArchivedThreads: readonly string[];
+}> {
+	const args = {
+		p_environment_id: environmentId,
+		p_sender: sender,
+		p_trash_existing: trashExisting,
+	};
+	const answer = cloudRecord(
+		await (signal
+			? cloud.rpc("qorpera_member_mail_block_sender", args, signal)
+			: cloud.rpc("qorpera_member_mail_block_sender", args)),
+		"mail block sender",
+	);
+	const trashedThreads = Array.isArray(answer.trashedThreads)
+		? answer.trashedThreads.map((entry) => threadId(entry, "mail blocked trashed thread"))
+		: [];
+	const trashedArchivedThreads = Array.isArray(answer.trashedArchivedThreads)
+		? answer.trashedArchivedThreads.map((entry) => threadId(entry, "mail blocked archived thread"))
+		: [];
+	return {
+		sender: nonEmptyString(answer.sender, "mail blocked sender", 320),
+		trashedCount: absent(answer.trashedCount) ? 0 : count(answer.trashedCount, "mail blocked trashed"),
+		trashedThreads,
+		trashedArchivedThreads,
+	};
+}
+
+export async function unblockMailSender(
+	cloud: Cloud,
+	environmentId: string,
+	sender: string,
+	signal?: AbortSignal,
+): Promise<{ readonly sender: string; readonly removed: boolean }> {
+	const args = {
+		p_environment_id: environmentId,
+		p_sender: sender,
+	};
+	const answer = cloudRecord(
+		await (signal
+			? cloud.rpc("qorpera_member_mail_unblock_sender", args, signal)
+			: cloud.rpc("qorpera_member_mail_unblock_sender", args)),
+		"mail unblock sender",
+	);
+	return {
+		sender: nonEmptyString(answer.sender, "mail unblocked sender", 320),
+		removed: answer.removed === true,
 	};
 }

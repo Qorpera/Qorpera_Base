@@ -229,10 +229,6 @@ export function growToText(field: HTMLTextAreaElement): void {
 	for (const [at, top] of scrolled) at.scrollTop = top;
 }
 
-export function shortId(id: string): string {
-	return id.slice(0, 8);
-}
-
 export type Tone = "neutral" | "ok" | "warn" | "danger" | "accent";
 
 export function badge(label: string, tone: Tone = "neutral", title?: string): HTMLElement {
@@ -281,6 +277,7 @@ const ICON_GRIDS: Readonly<Record<string, { readonly size: number; readonly stro
 const ICON_PATHS: Record<string, string[]> = {
 	// Lucide list / table-2, matching the existing ISC-licensed icon set.
 	list: ["M3 5h.01", "M3 12h.01", "M3 19h.01", "M8 5h13", "M8 12h13", "M8 19h13"],
+	filter: ["M4 7h16", "M7 12h10", "M10 17h4"],
 	table: ["M3 9h18", "M9 3v18"],
 	// The sidebar, on a grid of its own (ICON_GRIDS): its outline is a rectangle (icon), this is its divider.
 	navigation: ["M7.75 3.75v12.5"],
@@ -296,6 +293,7 @@ const ICON_PATHS: Record<string, string[]> = {
 	],
 	bell: ["M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"],
 	plus: ["M12 5v14M5 12h14"],
+	minus: ["M5 12h14"],
 	arrow_up: ["M12 19V5", "M5.5 11.5 12 5l6.5 6.5"],
 	globe: [
 		"M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z",
@@ -333,6 +331,8 @@ const ICON_PATHS: Record<string, string[]> = {
 	send: ["M12 19V5m-6 6 6-6 6 6"],
 	// Lucide mic.
 	mic: ["M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z", "M19 10v2a7 7 0 0 1-14 0v-2", "M12 19v3"],
+	volume: ["M11 5 6 9H2v6h4l5 4V5Z", "M15.54 8.46a5 5 0 0 1 0 7.07", "M19.07 4.93a10 10 0 0 1 0 14.14"],
+	stop: ["M8 6h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2Z"],
 	edit: ["m4 16 11-11a2 2 0 0 1 4 4L8 20H4v-4Z", "m13 7 4 4"],
 	file: ["M14 2H5v20h14V7l-5-5ZM14 2v6h5", "M8 12h8M8 16h6"],
 	link: ["M9 17H7A5 5 0 0 1 7 7h2", "M15 7h2a5 5 0 1 1 0 10h-2", "M8 12h8"],
@@ -454,6 +454,16 @@ const ICON_PATHS: Record<string, string[]> = {
 		"M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6",
 		"M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2",
 		"M10 11v6M14 11v6",
+	],
+	star: ["M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2Z"],
+	ban: ["M12 2a10 10 0 1 0 0 20 10 10 0 1 0 0-20Z", "m4.93 4.93 14.14 14.14"],
+	archive: ["M3 4h18v4H3Z", "M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8", "M10 12h4"],
+	restore: ["M3 7v6h6", "M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"],
+	unsubscribe: [
+		"M22 10.5V6a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v12c0 1.1.9 2 2 2h12.5",
+		"m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7",
+		"m17 17 5 5",
+		"m22 17-5 5",
 	],
 };
 
@@ -615,7 +625,7 @@ export function confirmDialog(
 			{ class: "modal-backdrop", onclick: (event: MouseEvent) => event.target === dialog && close(false) },
 			h(
 				"div",
-				{ class: "modal", role: "alertdialog", "aria-modal": "true" },
+				{ class: "modal confirm-dialog", role: "alertdialog", "aria-modal": "true" },
 				h("p", null, message),
 				details?.length ? h("ul", { class: "modal-list" }, ...details.map((line) => h("li", null, line))) : null,
 				input ?? null,

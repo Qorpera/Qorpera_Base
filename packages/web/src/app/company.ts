@@ -59,7 +59,9 @@ import {
 	SectionsChangeRefusal,
 	sectionsChange,
 } from "../cloud/sidebar-sections-file.ts";
+import type { CompanySiteHostingState, WebSiteHosting } from "../cloud/site-hosting.ts";
 import type { CompanySite } from "../cloud/sites.ts";
+import type { SurfaceRailLayout, SurfaceRailLayoutRead } from "../cloud/surface-rail-layout.ts";
 import { isErased, projectTranscript, type TranscriptProjection } from "../cloud/transcript.ts";
 import type {
 	HostedProfile,
@@ -89,6 +91,7 @@ import type { CompanyApp, CompanyAppIcon } from "./interface-apps.ts";
 import type { InterfaceFolderState } from "./interface-folder.ts";
 import type { InterfacePagesState } from "./interface-pages.ts";
 import { MemberChats } from "./member-chats.ts";
+import { type ActivitySource, type ActivityWatch, watchActivity } from "./online-mark.ts";
 import { parsePresenceValue, presenceValue, sessionPlace } from "./presence-place.ts";
 import {
 	appendQuoted,
@@ -209,7 +212,9 @@ export interface CompanyState {
 	profile: HostedProfile;
 	team?: HostedProfileTeam;
 	staff: HostedStaffAgent[];
+	staffLoaded?: boolean;
 	sessions: HostedSession[];
+	sessionsLoaded?: boolean;
 	sessionsError?: string;
 	connectionLost?: boolean;
 	groups?: Record<string, GroupChatDetails>;
@@ -292,18 +297,20 @@ export interface CompanyState {
 	appLayout?: MemberAppLayoutRead;
 	/** The cloud keeps no apps layout per member yet: the drawer draws the company's groups and changes none. */
 	appLayoutUnavailable?: boolean;
+	surfaceRail?: SurfaceRailLayoutRead;
+	surfaceRailUnavailable?: boolean;
 	/** Each app's own icons (`apps/<name>/icons/`, app/interface-apps.ts), by the app's name, for the apps whose icons
 	 * were asked for: the member opened its Icon and colour panel, or picked one of them. Newest first. */
 	appIcons?: Readonly<Record<string, readonly CompanyAppIcon[]>>;
 	/** The apps whose agent was asked to draw new icons, by name: since when, and the icons it had then. The drawer shows
 	 * the app drawing until a new one is read, or for ten minutes. */
 	appIconsDrawing?: Readonly<Record<string, { readonly since: number; readonly known: readonly string[] }>>;
-	/** How many websites the company's agents published, as last read: the apps drawer shows Sites while there are any.
-	 * Unset until read, and on a cloud that can't say. */
 	siteCount?: number;
 	/** The company's sites as last read, with `siteCount`: each live website is an owed view, first in the apps drawer,
 	 * opening the site with its numbers (company views step 4; views/shell.ts owedViews). */
 	siteList?: readonly CompanySite[];
+	siteListUnread?: boolean;
+	sitesPublic?: ReadonlyMap<string, boolean>;
 	/** The company's sites Qorpera's operators took down, by id, as the access read last said
 	 * (`qorpera_company_site_access`): the owed row leaves them out. Unset until read, and on a cloud without it. */
 	sitesTakenDown?: ReadonlySet<string>;
@@ -311,9 +318,6 @@ export interface CompanyState {
 	 * changes are ready to go live that this member did not answer Not yet to. The apps drawer shows What's new while it
 	 * is set. Unset until read, and on a cloud without it. */
 	whatsNew?: { readonly ready: number };
-	/** The version What's new has live of each site made from a project's code, by the site's name in its link: the
-	 * Sites page names it on the site's row. Read with What's new. */
-	siteVersions?: Readonly<Record<string, number>>;
 	/** What the rail says of each agent between runs: its next planned run (app/agent-notes.ts). Unset until the first
 	 * read lands; an agent with nothing has no entry. */
 	agentNotes?: AgentNotesState;
@@ -327,6 +331,149 @@ export interface CompanyState {
 	loading: boolean;
 	error?: string;
 	accessLost?: boolean;
+}
+
+export function siteServed(
+	state: Pick<CompanyState, "siteList" | "siteListUnread">,
+	surface: { readonly archetype: string; readonly siteSlug?: string | null },
+): boolean | undefined {
+	if (surface.archetype !== "live_build" || !surface.siteSlug) return false;
+	if (state.siteList === undefined || state.siteListUnread) return undefined;
+	return servedSite(state.siteList, surface.siteSlug) !== undefined;
+}
+
+function servedSite(list: readonly CompanySite[], slug: string): CompanySite | undefined {
+	return list.find((site) => site.slug === slug && site.kind === "files" && site.state === "live");
+}
+
+export type SiteAnswer = "live" | "private" | "unknown";
+
+export function siteAnswer(
+	state: Pick<CompanyState, "siteList" | "siteListUnread" | "sitesPublic" | "sitesTakenDown">,
+	surface: { readonly archetype: string; readonly siteSlug?: string | null },
+): SiteAnswer {
+	const served = siteServed(state, surface);
+	if (served === undefined) return "unknown";
+	if (!served || !state.siteList || !surface.siteSlug) return "private";
+	const site = servedSite(state.siteList, surface.siteSlug);
+	return site ? sitePublicAnswer(state, site.id) : "unknown";
+}
+
+export function sitePublicAnswer(
+	state: Pick<CompanyState, "sitesPublic" | "sitesTakenDown">,
+	siteId: string,
+): SiteAnswer {
+	if (state.sitesTakenDown?.has(siteId)) return "private";
+	const isPublic = state.sitesPublic?.get(siteId);
+	return isPublic === undefined ? "unknown" : isPublic ? "live" : "private";
+}
+
+interface PublishedSurface {
+	readonly status: string;
+	readonly archetype: string;
+	readonly siteSlug: string | null;
+	readonly publishStatus?: string;
+	readonly liveHeadSha?: string | null;
+}
+
+export function sitesAwaited(state: Pick<CompanyState, "siteList">, surfaces: readonly PublishedSurface[]): string {
+	const list = state.siteList;
+	if (!list) return "";
+	const awaited = surfaces.filter(
+		(surface) =>
+			surface.status === "active" &&
+			surface.archetype === "live_build" &&
+			surface.siteSlug &&
+			surface.publishStatus !== "publishing" &&
+			surface.publishStatus !== "failed" &&
+			!servedSite(list, surface.siteSlug),
+	);
+	return awaited.length
+		? JSON.stringify(awaited.map((surface) => [surface.siteSlug, surface.liveHeadSha ?? null]))
+		: "";
+}
+
+export function readSitesOncePublished(
+	read: () => void,
+): (state: Pick<CompanyState, "siteList">, surfaces: readonly PublishedSurface[]) => void {
+	let asked = "";
+	return (state, surfaces) => {
+		const awaited = sitesAwaited(state, surfaces);
+		if (awaited === asked) return;
+		asked = awaited;
+		if (awaited) read();
+	};
+}
+
+interface PublicWrites {
+	finished: number;
+	running: number;
+}
+
+const publicWrites = new WeakMap<Store<CompanyState>, PublicWrites>();
+
+function publicWritesOf(store: Store<CompanyState>): PublicWrites {
+	let writes = publicWrites.get(store);
+	if (!writes) {
+		writes = { finished: 0, running: 0 };
+		publicWrites.set(store, writes);
+	}
+	return writes;
+}
+
+export function startPublicRead(store: Store<CompanyState>): (hosting: CompanySiteHostingState | undefined) => void {
+	const writes = publicWritesOf(store);
+	const finished = writes.finished;
+	return (hosting) => {
+		if (writes.running > 0 || writes.finished !== finished) return;
+		const next = hosting
+			? new Map([...hosting.sites.values()].map((entry) => [entry.siteId, entry.isPublic] as const))
+			: undefined;
+		const known = store.get().sitesPublic;
+		if (next === undefined ? known === undefined : sameAnswers(known, next)) return;
+		store.set({ sitesPublic: next });
+	};
+}
+
+function sameAnswers(known: ReadonlyMap<string, boolean> | undefined, next: ReadonlyMap<string, boolean>): boolean {
+	return known?.size === next.size && [...next].every(([siteId, isPublic]) => known.get(siteId) === isPublic);
+}
+
+export function hostingNotingPublic(store: Store<CompanyState>, hosting: WebSiteHosting): WebSiteHosting {
+	const writes = publicWritesOf(store);
+	return {
+		...hosting,
+		read: async (signal) => {
+			const note = startPublicRead(store);
+			const state = await hosting.read(signal);
+			note(state);
+			return state;
+		},
+		setPublic: async (siteId, isPublic, signal) => {
+			writes.running += 1;
+			try {
+				const now = await hosting.setPublic(siteId, isPublic, signal);
+				const known = store.get().sitesPublic;
+				if (known?.get(siteId) !== now) store.set({ sitesPublic: new Map(known ?? []).set(siteId, now) });
+				return now;
+			} finally {
+				writes.running -= 1;
+				writes.finished += 1;
+			}
+		},
+		setSlug: async (siteId, slug, signal) => {
+			const updated = await hosting.setSlug(siteId, slug, signal);
+			const list = store.get().siteList;
+			if (list?.some((item) => item.id === siteId && (item.slug !== updated.slug || item.url !== updated.url))) {
+				store.set({
+					siteList: list.map((item) =>
+						item.id === siteId ? { ...item, slug: updated.slug, url: updated.url } : item,
+					),
+				});
+			}
+			return updated;
+		},
+	};
 }
 
 export interface ConversationState {
@@ -417,6 +564,39 @@ const newestActivityByAgent = new WeakMap<
 	readonly HostedStaffExecutionActivity[],
 	Map<string, HostedStaffExecutionActivity>
 >();
+const sessionIndexByList = new WeakMap<readonly HostedSession[], Map<string, HostedSession>>();
+const staffIndexByList = new WeakMap<readonly HostedStaffAgent[], Map<string, HostedStaffAgent>>();
+const memberNameByTeam = new WeakMap<HostedProfileTeam["members"], Map<string, string>>();
+
+function sessionById(sessions: readonly HostedSession[], sessionId: string): HostedSession | undefined {
+	let index = sessionIndexByList.get(sessions);
+	if (!index) {
+		index = new Map<string, HostedSession>();
+		for (const item of sessions) index.set(item.sessionId, item);
+		sessionIndexByList.set(sessions, index);
+	}
+	return index.get(sessionId);
+}
+
+function staffIndex(staff: readonly HostedStaffAgent[]): Map<string, HostedStaffAgent> {
+	let index = staffIndexByList.get(staff);
+	if (!index) {
+		index = new Map<string, HostedStaffAgent>();
+		for (const item of staff) index.set(item.id, item);
+		staffIndexByList.set(staff, index);
+	}
+	return index;
+}
+
+function teamMemberNames(members: HostedProfileTeam["members"]): Map<string, string> {
+	let index = memberNameByTeam.get(members);
+	if (!index) {
+		index = new Map<string, string>();
+		for (const member of members) index.set(member.userId, member.displayName);
+		memberNameByTeam.set(members, index);
+	}
+	return index;
+}
 
 /** Drop optimistic card answers once the projection carries them, or once their
  * input failed: that answer never reached the agent, so the card is open again. */
@@ -473,10 +653,13 @@ const NO_ID = "00000000-0000-0000-0000-000000000000";
 /** A hint on the open conversation reads its new events at once, and its waiting inputs and coding
  * sessions again at most this often (a send, and the clock, read them anyway). */
 const OPEN_FULL_MS = 10_000;
+const OPEN_PARALLEL_COOLDOWN_MS = 400;
+const ACTIVITY_HINT_COALESCE_MS = 250;
 /** The work watch skips a read of the open conversation a hint made this recently. */
 const WATCH_SKIP_MS = 1_500;
 /** The company's clock: its heartbeat with live hints, its recovery path without them. */
 const HEARTBEAT_MS = 30_000;
+const HIDDEN_PRESENCE_LEAVE_MS = 60_000;
 
 /** What a live hint reads: at once and then at most once an interval for someone looking, so a message shows as soon as
  * it is saved. A hidden tab keeps the wait, which also merges a burst of hints: nobody pays for reads nobody sees. */
@@ -640,6 +823,10 @@ export class CompanyController {
 	#resetting = 0;
 	#appLayoutStale = false;
 	#appLayoutWrites: Promise<string | null | undefined> = Promise.resolve(undefined);
+	#surfaceRailReads = 0;
+	#surfaceRailPending = 0;
+	#surfaceRailStale = false;
+	#surfaceRailWrites: Promise<string | null | undefined> = Promise.resolve(undefined);
 	#poll: ReturnType<typeof setInterval> | undefined;
 	/** The clock came due while the tab was hidden: its first moment back reads (#restsWhileHidden). */
 	#skippedWhileHidden = false;
@@ -647,13 +834,17 @@ export class CompanyController {
 	#hiddenAt: number | undefined;
 	#openSessionId: string | undefined;
 	#stopped = false;
+	#suspended = false;
 	#connectionFailures = 0;
 	readonly #abort = new AbortController();
+	#visitAbort = new AbortController();
 	readonly #reconnect = new Reconnect(() => this.#tryAgain(), this.#abort.signal);
 	readonly #versions = { team: 0, staff: 0, sessions: 0, groups: 0, organization: 0, activity: 0, sidebar: 0 };
 	#polling = false;
+	#connectedHeartbeatTick = 0;
 	readonly #invalidations = new Set<(resource: RealtimeResource) => void>();
 	readonly #conversationLoads = new Map<string, { promise: Promise<void>; repeat: boolean; full: boolean }>();
+	readonly #staleConversations = new Set<string>();
 	/** The newest conversation read (updated_at, id): a sessions hint reads only what changed since. */
 	#sessionsCursor: PageCursor | undefined;
 	/** When the conversations were last read whole (Date.now()), and that read while on its way. */
@@ -696,14 +887,26 @@ export class CompanyController {
 	#hoursWaitReads = 0;
 	/** This tab on the company's presence channel, once another member could be here. */
 	#presence: CloudPresenceHandle | undefined;
+	#presenceWatching = false;
+	#present = false;
+	#hiddenPresenceTimer: ReturnType<typeof setTimeout> | undefined;
+	#activity: ActivitySource | undefined;
+	#ownedActivity: ActivityWatch | undefined;
+	readonly #seenLiveAt = new Map<string, number>();
 	/** What this tab says it shows (app/presence-place.ts): the open conversation and its place while the tab is visible. */
 	#tracked: string | null = null;
-	/** Where this tab is outside a conversation: an interface's page, an app, Concepts, Sites or an agent's card. */
 	#openPlace: string | undefined;
 
-	constructor(api: CloudApi, profile: HostedProfile, userId: string, writeInput?: SessionInputWriter) {
+	constructor(
+		api: CloudApi,
+		profile: HostedProfile,
+		userId: string,
+		writeInput?: SessionInputWriter,
+		activity?: ActivitySource,
+	) {
 		this.#api = api;
 		this.#userId = userId;
+		this.#activity = activity;
 		// A note from an app that waits in a thread (app/tell-agent.ts) answers its app's line, which the composer shows
 		// above the field and never in it (`answering`). Wherever the draft is saved and shared, the line is its text's
 		// first line (cloud/wall-reply.ts `appNoteLead`), so a reload, another tab and another member's client have it
@@ -778,8 +981,12 @@ export class CompanyController {
 			},
 			visible: () => typeof document === "undefined" || document.visibilityState !== "hidden",
 			summaries: () => this.store.get().memberChats,
-			setSummaries: (memberChats, placing) =>
-				this.store.set(placing === undefined ? { memberChats } : { memberChats, memberContactPlacing: placing }),
+			setSummaries: (memberChats, placing) => {
+				const merged = this.#mergeSeenLive(memberChats);
+				this.store.set(
+					placing === undefined ? { memberChats: merged } : { memberChats: merged, memberContactPlacing: placing },
+				);
+			},
 			setUnavailable: () => this.store.set({ memberChatsUnavailable: true, memberChats: undefined }),
 			placeFailed: () => this.reportRailError(t("The sidebar could not be changed. Try again.")),
 			// Reset sidebar counts placed contacts among the member's changes (20260930727000).
@@ -814,15 +1021,23 @@ export class CompanyController {
 		return this.#abort.signal;
 	}
 
-	async start(): Promise<void> {
-		if (this.#stopped || this.#realtime) return;
+	get readSignal(): AbortSignal {
+		return this.#visitAbort.signal;
+	}
+
+	get suspended(): boolean {
+		return this.#suspended;
+	}
+
+	#subscribeRealtime(): void {
+		if (this.#stopped || this.#suspended || this.#realtime) return;
 		this.#realtime = subscribeCompanyRealtime(
 			this.#api.cloud,
 			this.profile.profileId,
 			this.#userId,
 			(resource) => this.#onHint(resource),
 			(phase, error, recovered) => {
-				if (this.#stopped) return;
+				if (this.#stopped || this.#suspended) return;
 				// Back after a failure, also one the badge never showed (a hidden tab's, inside the grace): read again
 				// what the hints may have missed.
 				const back =
@@ -834,14 +1049,20 @@ export class CompanyController {
 				if (back) this.#catchUp();
 			},
 		);
+	}
+
+	async start(): Promise<void> {
+		if (this.#stopped || this.#realtime) return;
+		this.#subscribeRealtime();
 		await this.refreshAll();
-		if (!this.#stopped && this.store.get().team?.capabilities.read) this.#atComputers.read();
-		if (!this.#stopped) this.#poll = setInterval(() => void this.#tick(), HEARTBEAT_MS);
+		if (!this.#stopped && !this.#suspended && this.store.get().team?.capabilities.read) this.#atComputers.read();
+		if (!this.#stopped && !this.#suspended) this.#poll = setInterval(() => void this.#tick(), HEARTBEAT_MS);
 		if (!this.#stopped && typeof document !== "undefined") {
 			if (document.visibilityState === "hidden") this.#hiddenAt = Date.now();
 			document.addEventListener(
 				"visibilitychange",
 				() => {
+					if (this.#stopped || this.#suspended) return;
 					this.#seeMentions();
 					this.memberChats.seen();
 					if (document.visibilityState === "hidden") {
@@ -854,11 +1075,73 @@ export class CompanyController {
 					this.#hiddenAt = undefined;
 					if (!away && !this.#skippedWhileHidden) return;
 					this.#skippedWhileHidden = false;
-					void this.#tick();
+					void this.#tick(true);
 				},
 				{ signal: this.signal },
 			);
 		}
+	}
+
+	// WHY: Park inactive companies in the warm LRU by pausing Realtime, presence, and timers without discarding warm state.
+	suspend(): void {
+		if (this.#stopped || this.#suspended) return;
+		this.#suspended = true;
+		this.#visitAbort.abort();
+		this.#realtime?.stop();
+		this.#realtime = undefined;
+		this.#sidebarRealtime?.stop();
+		this.#sidebarRealtime = undefined;
+		clearTimeout(this.#hiddenPresenceTimer);
+		this.#hiddenPresenceTimer = undefined;
+		void this.#presence?.stop().catch(() => {});
+		this.#presence = undefined;
+		this.#tracked = null;
+		this.#present = false;
+		clearInterval(this.#iconWatch);
+		this.#iconWatch = undefined;
+		if (this.#poll) {
+			clearInterval(this.#poll);
+			this.#poll = undefined;
+		}
+		clearTimeout(this.#watching);
+		this.#watching = undefined;
+		this.#watchUntil = 0;
+		this.#watchSince = 0;
+		clearTimeout(this.#openFullTimer);
+		this.#openFullTimer = undefined;
+		this.#reconnect.pause();
+		this.#atComputers.pause();
+		this.memberChats.pause();
+		this.roomDrafts.pause();
+		for (const id of this.conversations.keys()) this.#staleConversations.add(id);
+		this.setOpenSession(undefined);
+		this.#openPlace = undefined;
+	}
+
+	resume(): void {
+		if (this.#stopped || !this.#suspended) return;
+		this.#suspended = false;
+		this.#visitAbort = new AbortController();
+		this.#subscribeRealtime();
+		if (this.store.get().sidebar?.own) {
+			this.#sidebarRealtime ??= this.#realtime?.followSidebar(() => this.#onHint("sidebar"));
+		}
+		if (!this.#poll) this.#poll = setInterval(() => void this.#tick(), HEARTBEAT_MS);
+		this.#reconnect.resume();
+		this.memberChats.resume();
+		this.roomDrafts.resume();
+		if (this.store.get().team?.capabilities.read) this.#atComputers.resume();
+		if (this.#presenceWatching) this.#syncPresence();
+		if (Object.keys(this.store.get().appIconsDrawing ?? {}).length > 0) this.#watchIcons();
+		// WHY: Quietly revalidate state in the background after instant restore without flashing loading skeletons.
+		void this.refreshTeam();
+		void this.#sessionsChanged();
+		void this.refreshStaff();
+		void this.refreshActivity();
+		void this.refreshSidebar();
+		void this.refreshMentions();
+		void this.refreshHoursWait();
+		void this.memberChats.refresh();
 	}
 
 	/** A hidden tab with live hints reads on no clock: nobody is looking, the hints still land and read what they name, and
@@ -879,6 +1162,7 @@ export class CompanyController {
 	stop(): void {
 		if (this.#stopped) return;
 		this.#stopped = true;
+		this.#visitAbort.abort();
 		this.#abort.abort();
 		this.#atComputers.dispose();
 		this.#emailDraftEditors.clear();
@@ -894,13 +1178,20 @@ export class CompanyController {
 		clearInterval(this.#iconWatch);
 		this.#realtime?.stop();
 		this.#sidebarRealtime?.stop();
+		clearTimeout(this.#hiddenPresenceTimer);
+		this.#hiddenPresenceTimer = undefined;
 		void this.#presence?.stop().catch(() => {});
 		this.#presence = undefined;
+		this.#present = false;
+		this.#ownedActivity?.stop();
+		this.#ownedActivity = undefined;
+		this.#seenLiveAt.clear();
 		this.memberChats.stop();
 		if (this.#poll) clearInterval(this.#poll);
 		clearTimeout(this.#watching);
 		clearTimeout(this.#openFullTimer);
 		this.#invalidations.clear();
+		this.#staleConversations.clear();
 		// Deliver a final access-loss update before dropping observers.
 		queueMicrotask(() => {
 			this.store.dispose();
@@ -914,33 +1205,46 @@ export class CompanyController {
 	}
 
 	async refreshAll(): Promise<void> {
-		if (this.#stopped) return;
+		if (this.#stopped || this.#suspended) return;
 		this.store.set({ loading: true, error: undefined });
+		const teamPromise = this.refreshTeam();
+		const sessionsPromise = this.refreshSessions();
+		const groupsPromise = Promise.all([teamPromise, sessionsPromise]).then(() => this.refreshGroups());
+		const afterTeam = teamPromise.then(() => {
+			if (this.#stopped || this.#suspended) return;
+			void this.refreshMentions();
+			void this.refreshHoursWait();
+			void this.memberChats.refresh();
+		});
 		await Promise.all([
-			this.refreshTeam(),
+			teamPromise,
 			this.refreshStaff(),
-			this.refreshSessions(),
+			sessionsPromise,
 			this.refreshOrganization(),
 			this.refreshActivity(),
 			this.refreshSidebar(),
+			groupsPromise,
+			afterTeam,
 		]);
-		await this.refreshGroups();
-		this.store.set({ loading: false });
-		void this.refreshMentions();
-		void this.refreshHoursWait();
-		void this.memberChats.refresh();
+		if (!this.#stopped && !this.#suspended) this.store.set({ loading: false });
 	}
 
 	/** Re-read whether the company waits for computer hours. */
 	async refreshHoursWait(): Promise<void> {
-		if (this.#stopped || this.store.get().hoursWaitUnavailable || !this.store.get().team?.capabilities.read) return;
+		if (
+			this.#stopped ||
+			this.#suspended ||
+			this.store.get().hoursWaitUnavailable ||
+			!this.store.get().team?.capabilities.read
+		)
+			return;
 		const version = ++this.#hoursWaitReads;
 		try {
 			const waiting = await this.#api.companyWaitingForHours(this.profile.profileId);
-			if (this.#stopped || version !== this.#hoursWaitReads) return;
+			if (this.#stopped || this.#suspended || version !== this.#hoursWaitReads) return;
 			if (waiting !== (this.store.get().waitingForHours === true)) this.store.set({ waitingForHours: waiting });
 		} catch (error) {
-			if (this.#stopped || version !== this.#hoursWaitReads) return;
+			if (this.#stopped || this.#suspended || version !== this.#hoursWaitReads) return;
 			if (error instanceof CloudRpcError && error.missing)
 				this.store.set({ hoursWaitUnavailable: true, waitingForHours: false });
 		}
@@ -948,13 +1252,14 @@ export class CompanyController {
 
 	/** Re-read where this member was mentioned and has not looked yet. */
 	async refreshMentions(): Promise<void> {
+		if (this.#stopped || this.#suspended) return;
 		// A card waiting for this member changes where a mention does (an agent's thread), so both are read together.
 		void this.refreshApprovals();
-		if (this.#stopped || this.store.get().mentionsUnavailable || !this.store.get().team?.capabilities.read) return;
+		if (this.store.get().mentionsUnavailable || !this.store.get().team?.capabilities.read) return;
 		const version = ++this.#mentionReads;
 		try {
 			const sessions = await this.#api.listMemberMentions(this.profile.profileId);
-			if (this.#stopped || version !== this.#mentionReads) return;
+			if (this.#stopped || this.#suspended || version !== this.#mentionReads) return;
 			const mentions = Object.fromEntries(sessions.map((item) => [item.sessionId, item.count]));
 			const current = this.store.get();
 			if (!current.mentionsReady || !sameJson(current.mentions, mentions)) {
@@ -962,7 +1267,7 @@ export class CompanyController {
 			}
 			this.#seeMentions();
 		} catch (error) {
-			if (this.#stopped || version !== this.#mentionReads) return;
+			if (this.#stopped || this.#suspended || version !== this.#mentionReads) return;
 			if (error instanceof CloudRpcError && error.missing)
 				this.store.set({ mentionsUnavailable: true, mentions: {} });
 		}
@@ -971,12 +1276,12 @@ export class CompanyController {
 	/** Re-read what each agent's work waits on this member for: its open cards for them and the approval cards they
 	 * answer (20260930723000), in one read. A cloud before that reads the approval cards alone, as before. */
 	async refreshApprovals(): Promise<void> {
-		if (this.#stopped || !this.store.get().team?.capabilities.read) return;
+		if (this.#stopped || this.#suspended || !this.store.get().team?.capabilities.read) return;
 		if (!this.store.get().waitingWorkUnavailable) {
 			const version = ++this.#approvalReads;
 			try {
 				const work = await this.#api.listWaitingWork(this.profile.profileId);
-				if (this.#stopped || version !== this.#approvalReads) return;
+				if (this.#stopped || this.#suspended || version !== this.#approvalReads) return;
 				const waitingOnMe: Record<string, WaitingWork> = {};
 				const approvals: Record<string, number> = {};
 				for (const item of work) {
@@ -989,7 +1294,7 @@ export class CompanyController {
 				}
 				return;
 			} catch (error) {
-				if (this.#stopped || version !== this.#approvalReads) return;
+				if (this.#stopped || this.#suspended || version !== this.#approvalReads) return;
 				if (!(error instanceof CloudRpcError && error.missing)) return;
 				this.store.set({ waitingWorkUnavailable: true, waitingOnMe: undefined });
 			}
@@ -998,12 +1303,12 @@ export class CompanyController {
 		const version = ++this.#approvalReads;
 		try {
 			const waiting = await this.#api.listWaitingApprovals(this.profile.profileId);
-			if (this.#stopped || version !== this.#approvalReads) return;
+			if (this.#stopped || this.#suspended || version !== this.#approvalReads) return;
 			const approvals: Record<string, number> = {};
 			for (const item of waiting) approvals[item.staffAgentId] = (approvals[item.staffAgentId] ?? 0) + item.count;
 			if (!sameJson(this.store.get().approvals, approvals)) this.store.set({ approvals });
 		} catch (error) {
-			if (this.#stopped || version !== this.#approvalReads) return;
+			if (this.#stopped || this.#suspended || version !== this.#approvalReads) return;
 			if (error instanceof CloudRpcError && error.missing)
 				this.store.set({ approvalsUnavailable: true, approvals: {} });
 		}
@@ -1057,7 +1362,7 @@ export class CompanyController {
 	 * group chat, its agents (only those named then answer). None where the cloud reads no mentions. */
 	mentionTargets(sessionId: string): MentionTarget[] {
 		const state = this.store.get();
-		const session = state.sessions.find((item) => item.sessionId === sessionId);
+		const session = sessionById(state.sessions, sessionId);
 		const roomId = session?.executionScope?.roomId;
 		if (this.#stopped || !state.mentionsReady || !session || typeof roomId !== "string" || !state.team) return [];
 		const name = (userId: string) => state.team?.members.find((member) => member.userId === userId)?.displayName;
@@ -1081,11 +1386,12 @@ export class CompanyController {
 	}
 
 	async refreshTeam(): Promise<void> {
-		if (this.#stopped) return;
+		if (this.#stopped || this.#suspended) return;
 		const version = ++this.#versions.team;
+		const signal = this.#visitAbort.signal;
 		try {
-			const team = await this.#api.getTeam(this.profile.profileId, this.signal);
-			if (this.#stopped || version !== this.#versions.team) return;
+			const team = await this.#api.getTeam(this.profile.profileId, signal);
+			if (this.#stopped || signal.aborted || version !== this.#versions.team) return;
 			const before = this.store
 				.get()
 				.team?.members.map((member) => member.userId)
@@ -1098,7 +1404,7 @@ export class CompanyController {
 			if (before !== undefined && before !== team.members.map((member) => member.userId).join(" "))
 				void this.memberChats.refresh();
 		} catch (error) {
-			if (this.#stopped || version !== this.#versions.team) return;
+			if (this.#stopped || signal.aborted || version !== this.#versions.team) return;
 			if (error instanceof CloudRpcError && error.denied) {
 				this.store.set({
 					accessLost: true,
@@ -1169,35 +1475,44 @@ export class CompanyController {
 	}
 
 	async refreshStaff(): Promise<void> {
-		if (this.#stopped) return;
+		if (this.#stopped || this.#suspended) return;
 		const version = ++this.#versions.staff;
+		const signal = this.#visitAbort.signal;
 		try {
-			const staff = await this.#api.listStaff(this.profile.profileId, this.signal);
-			if (this.#stopped || version !== this.#versions.staff) return;
-			this.store.set((state) => ({ staff, hierarchy: buildCompanyHierarchy(state.organization, staff) }));
+			const staff = await this.#api.listStaff(this.profile.profileId, signal);
+			if (this.#stopped || signal.aborted || version !== this.#versions.staff) return;
+			this.store.set((state) => ({
+				staff,
+				staffLoaded: true,
+				hierarchy: buildCompanyHierarchy(state.organization, staff),
+			}));
 		} catch (error) {
-			if (this.#stopped || version !== this.#versions.staff) return;
-			if (!this.#lost(error)) this.store.set({ error: describeError(error) });
+			if (this.#stopped || signal.aborted || version !== this.#versions.staff) return;
+			if (!this.#lost(error)) this.store.set({ staffLoaded: true, error: describeError(error) });
 		}
 	}
 
 	/** Reads every conversation the member may read. */
 	async refreshSessions(): Promise<void> {
-		if (this.#stopped) return;
+		if (this.#stopped || this.#suspended) return;
 		const version = ++this.#versions.sessions;
+		const signal = this.#visitAbort.signal;
 		const started = Date.now();
 		const read = (async () => {
 			try {
-				const sessions = await this.#api.listSessions(this.profile.environmentId, this.signal);
-				if (this.#stopped || version !== this.#versions.sessions) return;
+				const sessions = await this.#api.listSessions(this.profile.environmentId, signal);
+				if (this.#stopped || signal.aborted || version !== this.#versions.sessions) return;
 				this.#sessionsCursor = newestSession(sessions);
 				this.#sessionsReadAt = started;
 				this.#sessionsWholeReads += 1;
-				this.store.set({ sessions, sessionsError: undefined });
+				this.store.set({ sessions, sessionsLoaded: true, sessionsError: undefined });
 				if (!this.store.get().loading) await this.refreshGroups();
 			} catch (error) {
-				if (this.#stopped || version !== this.#versions.sessions) return;
-				this.store.set({ sessionsError: this.#lost(error) ? undefined : describeError(error) });
+				if (this.#stopped || signal.aborted || version !== this.#versions.sessions) return;
+				this.store.set({
+					sessionsLoaded: true,
+					sessionsError: this.#lost(error) ? undefined : describeError(error),
+				});
 			}
 		})();
 		this.#sessionsFullRead = read;
@@ -1208,8 +1523,21 @@ export class CompanyController {
 	/** A sessions hint: reads what changed, then reads again only what it touched. The open
 	 * conversation is read again when it changed, the mentions when a room changed; a whole read
 	 * (no cursor yet, or an old one) counts as everything changed, as every hint did before. */
+	#lastParallelOpenRead: { sessionId: string; at: number } | undefined;
+
+	#isOpenSessionActive(sessionId: string): boolean {
+		if (this.#watchUntil > Date.now()) return true;
+		const openSession = this.store.get().sessions.find((item) => item.sessionId === sessionId);
+		if (openSession?.staffAgentId) {
+			const state = this.agentState(openSession.staffAgentId);
+			if (state === "working" || state === "writing" || state === "computer") return true;
+		}
+		const conversation = this.conversations.get(sessionId)?.get();
+		return Boolean(conversation && (conversation.sending || conversation.pending.length > 0));
+	}
+
 	async #sessionsChanged(): Promise<void> {
-		if (this.#stopped) return;
+		if (this.#stopped || this.#suspended) return;
 		if (this.#changedRead) {
 			this.#changedAgain = true;
 			return this.#changedRead;
@@ -1217,14 +1545,31 @@ export class CompanyController {
 		const read = (async () => {
 			do {
 				this.#changedAgain = false;
-				const changed = await this.#readChangedSessions();
-				if (this.#stopped) return;
 				const open = this.#openSessionId;
-				if (open && (!changed || changed.some((session) => session.sessionId === open)))
+				const lastParallel =
+					open !== undefined && this.#lastParallelOpenRead?.sessionId === open ? this.#lastParallelOpenRead.at : 0;
+				const parallelOpen =
+					open !== undefined &&
+					(typeof document === "undefined" || document.visibilityState !== "hidden") &&
+					this.#isOpenSessionActive(open) &&
+					Date.now() - lastParallel >= OPEN_PARALLEL_COOLDOWN_MS;
+				// WHY: Overlap readSessionEvents with listSessions on active visible threads so agent replies paint in one RTT.
+				if (parallelOpen) {
+					this.#lastParallelOpenRead = { sessionId: open, at: Date.now() };
+					this.#triggerOpenConversationRead(open);
+				}
+				const changed = await this.#readChangedSessions();
+				if (this.#stopped || this.#suspended) return;
+				const currentOpen = this.#openSessionId;
+				if (
+					currentOpen &&
+					(!changed || changed.some((session) => session.sessionId === currentOpen)) &&
+					!(parallelOpen && currentOpen === open)
+				)
 					this.#refreshOpenConversation();
 				if (!changed || changed.some((session) => typeof session.executionScope?.roomId === "string"))
 					this.#refreshMentionsSoon();
-			} while (this.#changedAgain && !this.#stopped);
+			} while (this.#changedAgain && !this.#stopped && !this.#suspended);
 		})();
 		this.#changedRead = read;
 		try {
@@ -1239,6 +1584,7 @@ export class CompanyController {
 	 * whole read is old (undefined: all may have changed). A read on its way is waited for first. */
 	async #readChangedSessions(): Promise<HostedSession[] | undefined> {
 		if (this.#sessionsFullRead) await this.#sessionsFullRead;
+		if (this.#stopped || this.#suspended) return [];
 		const cursor = this.#sessionsCursor;
 		if (!cursor || Date.now() - this.#sessionsReadAt > SESSIONS_FULL_MS) {
 			await this.refreshSessions();
@@ -1246,13 +1592,14 @@ export class CompanyController {
 		}
 		const since = Date.parse(cursor.time) - SESSIONS_OVERLAP_MS;
 		const wholeReads = this.#sessionsWholeReads;
+		const signal = this.#visitAbort.signal;
 		try {
 			const read = await this.#api.listSessions(
 				this.profile.environmentId,
-				this.signal,
+				signal,
 				Number.isFinite(since) ? { time: new Date(since).toISOString(), id: NO_ID } : undefined,
 			);
-			if (this.#stopped) return [];
+			if (this.#stopped || signal.aborted) return [];
 			// A whole read on its way, or one that landed meanwhile, is newer than this one's copies.
 			if (this.#sessionsFullRead || wholeReads !== this.#sessionsWholeReads) return undefined;
 			const known = new Map(this.store.get().sessions.map((session) => [session.sessionId, session]));
@@ -1269,7 +1616,8 @@ export class CompanyController {
 				await this.refreshGroups();
 			return changed;
 		} catch (error) {
-			if (!this.#stopped) this.store.set({ sessionsError: this.#lost(error) ? undefined : describeError(error) });
+			if (this.#stopped || signal.aborted) return [];
+			this.store.set({ sessionsError: this.#lost(error) ? undefined : describeError(error) });
 			// Unknown, not unchanged: what the hint would have read is read anyway.
 			return undefined;
 		}
@@ -1295,11 +1643,12 @@ export class CompanyController {
 	}
 
 	async refreshOrganization(): Promise<void> {
-		if (this.#stopped) return;
+		if (this.#stopped || this.#suspended) return;
 		const version = ++this.#versions.organization;
+		const signal = this.#visitAbort.signal;
 		try {
-			const organization = await this.#api.getOrganization(this.profile.profileId, this.signal);
-			if (this.#stopped || version !== this.#versions.organization) return;
+			const organization = await this.#api.getOrganization(this.profile.profileId, signal);
+			if (this.#stopped || signal.aborted || version !== this.#versions.organization) return;
 			this.store.set((state) => ({
 				organization,
 				organizationState: organization ? "ready" : "not-seeded",
@@ -1307,7 +1656,7 @@ export class CompanyController {
 				hierarchy: buildCompanyHierarchy(organization, state.staff),
 			}));
 		} catch (error) {
-			if (this.#stopped || version !== this.#versions.organization) return;
+			if (this.#stopped || signal.aborted || version !== this.#versions.organization) return;
 			if (error instanceof CloudRpcError && error.missing) {
 				this.store.set((state) => ({
 					organizationState: "not-deployed",
@@ -1320,20 +1669,24 @@ export class CompanyController {
 	}
 
 	async refreshSidebar(): Promise<void> {
-		if (this.#stopped || this.store.get().sidebarUnavailable) return;
+		if (this.#stopped || this.#suspended || this.store.get().sidebarUnavailable) return;
 		const version = ++this.#versions.sidebar;
+		const signal = this.#visitAbort.signal;
 		try {
-			const sidebar = await this.#api.readCompanySidebar(this.profile.profileId, this.signal);
+			const sidebar = await this.#api.readCompanySidebar(this.profile.profileId, signal);
 			// A change in flight answers with a newer sidebar than this read.
-			if (this.#stopped || version !== this.#versions.sidebar || this.#sidebarPending) return;
+			if (this.#stopped || signal.aborted || version !== this.#versions.sidebar || this.#sidebarPending) return;
 			if (!sameJson(this.store.get().sidebar, sidebar)) this.store.set({ sidebar });
 			// The member's apps layout is part of their own sidebar: a hint for one is a hint for the other.
-			if (sidebar.own) void this.refreshAppLayout();
+			if (sidebar.own) {
+				void this.refreshAppLayout();
+				void this.refreshSurfaceRail();
+			}
 			// Hints from now on: on the company's topic, or by postgres_changes on a channel of their own, so a cloud without
 			// the sidebar tables must not degrade the company's hints.
 			this.#sidebarRealtime ??= this.#realtime?.followSidebar(() => this.#onHint("sidebar"));
 		} catch (error) {
-			if (this.#stopped || version !== this.#versions.sidebar) return;
+			if (this.#stopped || signal.aborted || version !== this.#versions.sidebar) return;
 			if (error instanceof CloudRpcError && error.missing)
 				this.store.set({ sidebarUnavailable: true, sidebar: undefined });
 			// Otherwise the rail keeps what it showed: the sidebar arranges agents, it holds no content.
@@ -1432,9 +1785,13 @@ export class CompanyController {
 		// One after the other with the apps layout's writes: a move on its way lands first. Until the reset and the apps
 		// layout's read after it are done, the drawer makes no move, so none is built on what the reset took away.
 		this.#resetting++;
-		const reset = this.#appLayoutWrites
+		const reset = Promise.all([this.#appLayoutWrites, this.#surfaceRailWrites])
 			.then(() => this.changeSidebar({ action: undo ? "undo_reset" : "reset" }))
 			.then(async (done) => {
+				if (done && !this.store.get().surfaceRailUnavailable) {
+					this.#surfaceRailStale = true;
+					void this.refreshSurfaceRail(true);
+				}
 				// A cloud without each member's apps layout (before 20260930728000) has none to read again.
 				if (!done || this.store.get().appLayoutUnavailable) return done;
 				// The layout as the reset left it, read here and taken whatever other read is on its way; until one is
@@ -1463,6 +1820,7 @@ export class CompanyController {
 			() => undefined,
 			() => undefined,
 		);
+		this.#surfaceRailWrites = this.#appLayoutWrites;
 		const done = await reset;
 		if (done) void this.memberChats.refresh();
 		return done;
@@ -1610,6 +1968,7 @@ export class CompanyController {
 				this.#iconWatch = undefined;
 				return;
 			}
+			if (document.hidden) return;
 			const now = Date.now();
 			const stale = names.filter((name) => now - drawing[name]!.since > APP_ICONS_DRAWING_MS);
 			if (stale.length)
@@ -1627,16 +1986,85 @@ export class CompanyController {
 
 	/** Reads the member's own arrangement of the apps drawer. A cloud without it (before 20260930728000) says so once. */
 	async refreshAppLayout(): Promise<void> {
-		if (this.#stopped || this.store.get().appLayoutUnavailable) return;
+		if (this.#stopped || this.#suspended || this.store.get().appLayoutUnavailable) return;
 		const version = ++this.#appLayoutReads;
+		const signal = this.#visitAbort.signal;
 		try {
-			const read = await this.#api.readMemberAppLayout(this.profile.profileId, this.signal);
-			if (this.#stopped || version !== this.#appLayoutReads || this.#appLayoutPending) return;
+			const read = await this.#api.readMemberAppLayout(this.profile.profileId, signal);
+			if (this.#stopped || signal.aborted || version !== this.#appLayoutReads || this.#appLayoutPending) return;
 			this.#appLayoutStale = false;
 			this.store.set({ appLayout: read });
 		} catch (error) {
-			if (this.#stopped) return;
+			if (this.#stopped || signal.aborted) return;
 			if (error instanceof CloudRpcError && error.missing) this.store.set({ appLayoutUnavailable: true });
+		}
+	}
+
+	async refreshSurfaceRail(force = false): Promise<void> {
+		if (this.#stopped || this.#suspended || this.store.get().surfaceRailUnavailable) return;
+		const version = ++this.#surfaceRailReads;
+		const signal = this.#visitAbort.signal;
+		try {
+			const read = await this.#api.readMemberSurfaceRail(this.profile.profileId, signal);
+			if (
+				this.#stopped ||
+				signal.aborted ||
+				version !== this.#surfaceRailReads ||
+				(this.#surfaceRailPending && !force)
+			)
+				return;
+			this.#surfaceRailStale = false;
+			if (!sameJson(this.store.get().surfaceRail, read)) this.store.set({ surfaceRail: read });
+		} catch (error) {
+			if (this.#stopped || signal.aborted) return;
+			if (error instanceof CloudRpcError && error.missing) {
+				this.#surfaceRailStale = false;
+				this.store.set({ surfaceRailUnavailable: true });
+			}
+		}
+	}
+
+	canArrangeSurfaces(): boolean {
+		const state = this.store.get();
+		return Boolean(state.surfaceRail && !state.surfaceRailUnavailable && !this.#resetting && !this.#surfaceRailStale);
+	}
+
+	async changeSurfaceRail(next: SurfaceRailLayout): Promise<boolean> {
+		const current = this.store.get().surfaceRail;
+		if (this.#stopped || !current || !this.canArrangeSurfaces()) return false;
+		this.store.set({ surfaceRail: { ...current, layout: next }, railError: undefined, sidebarReset: undefined });
+		const behind = this.#surfaceRailPending > 0;
+		this.#surfaceRailPending++;
+		const write = this.#surfaceRailWrites.then((last) =>
+			this.#api.setMemberSurfaceRail(
+				this.profile.profileId,
+				next,
+				behind && last !== undefined ? last : current.updatedAt,
+			),
+		);
+		this.#surfaceRailWrites = write.then(
+			(read) => read.updatedAt,
+			() => undefined,
+		);
+		try {
+			const read = await write;
+			this.#surfaceRailPending--;
+			if (this.#stopped) return false;
+			++this.#surfaceRailReads;
+			if (!this.#surfaceRailPending) this.store.set({ surfaceRail: read });
+			void this.refreshSidebar();
+			return true;
+		} catch (error) {
+			this.#surfaceRailPending--;
+			if (this.#stopped) return false;
+			this.store.set({
+				railError:
+					error instanceof CloudRpcError && error.code === "QSR01"
+						? t("Your interfaces changed in another tab. Try again.")
+						: t("The interfaces could not be arranged. Try again."),
+			});
+			if (!this.#surfaceRailPending) await this.refreshSurfaceRail();
+			return false;
 		}
 	}
 
@@ -1791,11 +2219,12 @@ export class CompanyController {
 	}
 
 	async refreshActivity(): Promise<void> {
-		if (this.#stopped) return;
+		if (this.#stopped || this.#suspended) return;
 		const version = ++this.#versions.activity;
+		const signal = this.#visitAbort.signal;
 		try {
-			const activity = await this.#api.listStaffActivity(this.profile.environmentId, this.signal);
-			if (this.#stopped || version !== this.#versions.activity) return;
+			const activity = await this.#api.listStaffActivity(this.profile.environmentId, signal);
+			if (this.#stopped || signal.aborted || version !== this.#versions.activity) return;
 			const current = this.store.get();
 			const recoveries = stillFailed(current.recoveries, activity);
 			if (!sameJson(current.activity, activity) || recoveries !== current.recoveries) {
@@ -1887,7 +2316,7 @@ export class CompanyController {
 			const current = () => {
 				signal.throwIfAborted();
 				const state = this.store.get();
-				const session = state.sessions.find((item) => item.sessionId === sessionId);
+				const session = sessionById(state.sessions, sessionId);
 				if (
 					state.accessLost ||
 					!state.team?.capabilities.read ||
@@ -1927,6 +2356,7 @@ export class CompanyController {
 			const current = this.store.get();
 			return (
 				!this.#stopped &&
+				!this.#suspended &&
 				!current.accessLost &&
 				Boolean(current.team?.capabilities.read) &&
 				current.team?.profileId === profile.profileId &&
@@ -1936,6 +2366,7 @@ export class CompanyController {
 		};
 		if (!canRead()) return;
 		const version = ++this.#versions.groups;
+		const signal = this.#visitAbort.signal;
 		const sessions = state.sessions.filter(
 			(session) =>
 				!session.staffAgentId &&
@@ -1950,12 +2381,12 @@ export class CompanyController {
 			return;
 		}
 		try {
-			const rooms = await listGroupChatDetails(this.#api.cloud, profile.profileId, this.signal);
-			if (!canRead() || version !== this.#versions.groups) return;
+			const rooms = await listGroupChatDetails(this.#api.cloud, profile.profileId, signal);
+			if (!canRead() || signal.aborted || version !== this.#versions.groups) return;
 			const current = this.store.get();
 			const groups: Record<string, GroupChatDetails> = {};
 			for (const room of rooms) {
-				const session = current.sessions.find((item) => item.sessionId === room.sessionId);
+				const session = sessionById(current.sessions, room.sessionId);
 				if (
 					!session ||
 					session.staffAgentId ||
@@ -1979,7 +2410,7 @@ export class CompanyController {
 				this.store.set({ groups, groupsError: undefined });
 			}
 		} catch (error) {
-			if (canRead() && version === this.#versions.groups) {
+			if (canRead() && !signal.aborted && version === this.#versions.groups) {
 				const groupsError = describeError(error);
 				if (this.store.get().groupsError !== groupsError) this.store.set({ groupsError });
 			}
@@ -1995,7 +2426,7 @@ export class CompanyController {
 			state.team.profileId !== this.profile.profileId
 		)
 			return [];
-		const session = state.sessions.find((item) => item.sessionId === sessionId);
+		const session = sessionById(state.sessions, sessionId);
 		const roomId = session?.executionScope?.roomId;
 		if (
 			!session ||
@@ -2032,13 +2463,14 @@ export class CompanyController {
 	}
 
 	staffById(id: string | undefined): HostedStaffAgent | undefined {
-		return id ? this.store.get().staff.find((agent) => agent.id === id) : undefined;
+		return id ? staffIndex(this.store.get().staff).get(id) : undefined;
 	}
 
 	memberName(userId: string | undefined): string {
 		if (!userId) return t("Member");
 		if (userId === this.#userId) return t("You");
-		return this.store.get().team?.members.find((member) => member.userId === userId)?.displayName ?? t("Member");
+		const members = this.store.get().team?.members;
+		return (members ? teamMemberNames(members).get(userId) : undefined) ?? t("Member");
 	}
 
 	/** The agent's newest run as the server reports it, settled or not. A failure from before the agent's newer work
@@ -2279,7 +2711,7 @@ export class CompanyController {
 	/** A new message supersedes the agent's last failure: dismiss it on the member's behalf. */
 	#dismissFailureFor(sessionId: string): void {
 		const state = this.store.get();
-		const session = state.sessions.find((item) => item.sessionId === sessionId);
+		const session = sessionById(state.sessions, sessionId);
 		const current = this.#newestActivity(session?.staffAgentId);
 		// The last failure is the agent's earlier one once it has newer work (20260930542000).
 		const row = current && isFailedRun(current) ? current : this.#earlierFailure(session?.staffAgentId);
@@ -2357,6 +2789,16 @@ export class CompanyController {
 		if (store) {
 			this.conversations.delete(sessionId);
 			this.conversations.set(sessionId, store);
+			if (load && !this.#stopped && !this.#suspended) {
+				const state = store.get();
+				const stale = this.#staleConversations.delete(sessionId);
+				if (
+					stale ||
+					(!this.#conversationLoads.has(sessionId) && state.loading && !state.complete && !state.error)
+				) {
+					void this.loadConversation(sessionId);
+				}
+			}
 		} else {
 			store = new Store<ConversationState>({
 				sessionId,
@@ -2370,7 +2812,7 @@ export class CompanyController {
 			});
 			this.conversations.set(sessionId, store);
 			this.#pruneConversations(sessionId);
-			if (load) void this.loadConversation(sessionId);
+			if (load && !this.#suspended) void this.loadConversation(sessionId);
 		}
 		return store;
 	}
@@ -2382,6 +2824,18 @@ export class CompanyController {
 			if (existing) {
 				this.conversations.delete(sessionId);
 				this.conversations.set(sessionId, existing);
+				if (!this.#stopped && !this.#suspended) {
+					const stale = this.#staleConversations.delete(sessionId);
+					const state = existing.get();
+					if (
+						stale ||
+						(!this.#conversationLoads.has(sessionId) &&
+							!state.complete &&
+							(state.loading || state.error !== undefined))
+					) {
+						void this.loadConversation(sessionId);
+					}
+				}
 			}
 		}
 		this.#pruneConversations(sessionId);
@@ -2419,6 +2873,7 @@ export class CompanyController {
 				continue;
 			store.dispose();
 			this.conversations.delete(id);
+			this.#staleConversations.delete(id);
 			this.#conversationReadAt.delete(id);
 			this.#readBackFor.delete(id);
 		}
@@ -2468,42 +2923,129 @@ export class CompanyController {
 		return [...seen.values()];
 	}
 
+	#mergeSeenLive(summaries: Readonly<Record<string, MemberChatSummary>>): Readonly<Record<string, MemberChatSummary>> {
+		if (this.#seenLiveAt.size === 0) return summaries;
+		let changed = false;
+		const next: Record<string, MemberChatSummary> = { ...summaries };
+		for (const [userId, chat] of Object.entries(summaries)) {
+			const liveAt = this.#seenLiveAt.get(userId);
+			if (liveAt === undefined) continue;
+			const parsed = chat.lastSeenAt ? Date.parse(chat.lastSeenAt) : Number.NaN;
+			if (Number.isFinite(parsed) && parsed >= liveAt) {
+				this.#seenLiveAt.delete(userId);
+				continue;
+			}
+			next[userId] = { ...chat, lastSeenAt: new Date(liveAt).toISOString() };
+			changed = true;
+		}
+		return changed ? next : summaries;
+	}
+
+	#onPresenceMembers(members: PresenceMember[]): void {
+		if (this.#stopped) return;
+		const others = members.filter((member) => member.userId !== this.#userId);
+		const previousActive = new Set(
+			(this.store.get().here ?? []).filter((member) => member.staffAgentId !== null).map((member) => member.userId),
+		);
+		const nextActive = new Set(
+			others.filter((member) => member.staffAgentId !== null).map((member) => member.userId),
+		);
+		const now = Date.now();
+		let leftActive = false;
+		for (const userId of nextActive) this.#seenLiveAt.set(userId, now);
+		for (const userId of previousActive) {
+			if (nextActive.has(userId)) continue;
+			this.#seenLiveAt.set(userId, now);
+			leftActive = true;
+		}
+		const summaries = this.store.get().memberChats;
+		const merged = leftActive && summaries ? this.#mergeSeenLive(summaries) : undefined;
+		this.store.set(merged ? { here: others, memberChats: merged } : { here: others });
+		if (leftActive && (typeof document === "undefined" || document.visibilityState !== "hidden"))
+			void this.memberChats.refresh();
+	}
+
 	/** Join the presence channel once the company has another member: alone, nobody could be here. */
 	#joinPresence(): void {
 		const team = this.store.get().team;
-		if (this.#stopped || this.#presence || !team?.members.some((member) => member.userId !== this.#userId)) return;
-		try {
-			this.#presence = this.#api.joinPresence(
-				this.profile.profileId,
-				(members) => {
-					if (!this.#stopped) this.store.set({ here: members.filter((member) => member.userId !== this.#userId) });
-				},
-				() => {},
-			);
-		} catch {
+		if (this.#stopped || !team?.members.some((member) => member.userId !== this.#userId)) return;
+		if (!this.#presenceWatching) {
+			this.#presenceWatching = true;
+			if (!this.#activity) {
+				this.#ownedActivity = watchActivity();
+				this.#activity = this.#ownedActivity;
+			}
+			if (typeof document !== "undefined")
+				document.addEventListener("visibilitychange", () => this.#syncPresence(), { signal: this.signal });
+			const stopActivity = this.#activity.subscribe(() => this.#syncPresence());
+			this.signal.addEventListener("abort", stopActivity, { once: true });
+			const stopStore = this.store.subscribe(() => this.#trackOpen());
+			this.signal.addEventListener("abort", stopStore, { once: true });
+		}
+		this.#syncPresence();
+	}
+
+	#syncPresence(): void {
+		if (this.#stopped || this.#suspended || !this.#presenceWatching) return;
+		const visible = typeof document === "undefined" || document.visibilityState !== "hidden";
+		if (!visible) {
+			this.#trackOpen();
+			if (this.#presence && this.#hiddenPresenceTimer === undefined) {
+				this.#hiddenPresenceTimer = setTimeout(() => {
+					this.#hiddenPresenceTimer = undefined;
+					if (this.#stopped || (typeof document !== "undefined" && document.visibilityState !== "hidden")) return;
+					const presence = this.#presence;
+					this.#presence = undefined;
+					this.#tracked = null;
+					this.#present = false;
+					void presence?.stop().catch(() => {});
+					this.store.set({ here: [] });
+				}, HIDDEN_PRESENCE_LEAVE_MS);
+			}
 			return;
 		}
-		this.#tracked = null;
-		if (typeof document !== "undefined")
-			document.addEventListener("visibilitychange", () => this.#trackOpen(), { signal: this.signal });
-		// The open conversation's place is known once its session is: track again when the sessions arrive.
-		const stop = this.store.subscribe(() => this.#trackOpen());
-		this.signal.addEventListener("abort", stop, { once: true });
+		if (this.#hiddenPresenceTimer !== undefined) {
+			clearTimeout(this.#hiddenPresenceTimer);
+			this.#hiddenPresenceTimer = undefined;
+		}
+		if (!this.#presence) {
+			try {
+				this.#presence = this.#api.joinPresence(
+					this.profile.profileId,
+					(members) => this.#onPresenceMembers(members),
+					() => {},
+				);
+			} catch {
+				return;
+			}
+			this.#tracked = null;
+			this.#present = false;
+		}
 		this.#trackOpen();
 	}
 
 	/** Say which conversation this tab shows, and where it is in the rail: nothing while the tab is hidden. */
 	#trackOpen(): void {
-		if (!this.#presence || this.#stopped) return;
+		if (!this.#presence || this.#stopped || this.#suspended) return;
 		const visible = typeof document === "undefined" || document.visibilityState !== "hidden";
+		const active = visible && this.#activity?.active === true;
 		const sessionId = this.#openSessionId;
 		const place = sessionId
 			? sessionPlace(this.store.get().sessions.find((session) => session.sessionId === sessionId))
 			: this.#openPlace;
 		const open = visible ? presenceValue(sessionId, place) : null;
-		if (open === this.#tracked) return;
-		this.#tracked = open;
-		this.#presence.setOpenThread(open);
+		if (!active && this.#present) {
+			this.#present = false;
+			this.#presence.setPresent?.(false);
+		}
+		if (open !== this.#tracked) {
+			this.#tracked = open;
+			this.#presence.setOpenThread(open);
+		}
+		if (active && !this.#present) {
+			this.#present = true;
+			this.#presence.setPresent?.(true);
+		}
 	}
 
 	/** Reads a conversation's new events, its waiting inputs and its coding sessions; with
@@ -2512,7 +3054,7 @@ export class CompanyController {
 	 * events keeps that window and only "Show earlier" reads further back, so hints, the trailing
 	 * full read, the watch and a catch-up after Realtime returns never read from the start. */
 	loadConversation(sessionId: string, options: { eventsOnly?: boolean } = {}): Promise<void> {
-		if (this.#stopped) return Promise.resolve();
+		if (this.#stopped || this.#suspended) return Promise.resolve();
 		const full = !options.eventsOnly;
 		const existing = this.#conversationLoads.get(sessionId);
 		if (existing) {
@@ -2532,6 +3074,8 @@ export class CompanyController {
 		const store = this.conversations.get(sessionId);
 		if (!store) return;
 		do {
+			const signal = this.#visitAbort.signal;
+			if (this.#stopped || signal.aborted) return;
 			request.repeat = false;
 			const known = store.get();
 			// A conversation read for the first time is read in full.
@@ -2570,12 +3114,12 @@ export class CompanyController {
 			let hasEarlier: boolean | undefined;
 			// A failed read ends the others at their next page.
 			let failed = false;
-			const live = () => !this.#stopped && !failed;
+			const live = () => !this.#stopped && !signal.aborted && !failed;
 			// The history after `from`, page by page, oldest first.
 			const readForward = async (from: number): Promise<boolean> => {
 				let after = from;
 				for (;;) {
-					const page = await this.#api.readSessionEvents(sessionId, after, EVENT_PAGE, this.signal);
+					const page = await this.#api.readSessionEvents(sessionId, after, EVENT_PAGE, signal);
 					if (!live()) return false;
 					add(page);
 					if (page.length < EVENT_PAGE) return true;
@@ -2588,7 +3132,7 @@ export class CompanyController {
 				// A thread opens at its newest events; "Show earlier" reads further back (loadEarlier).
 				if (!known.events.length && !this.#tailMissing) {
 					try {
-						const read = await this.#readTail(sessionId, [], undefined, live);
+						const read = await this.#readTail(sessionId, [], undefined, live, signal);
 						if (!read) return false;
 						add(read.events);
 						hasEarlier = read.hasEarlier;
@@ -2607,7 +3151,7 @@ export class CompanyController {
 				const pending: PendingSessionInput[] = [];
 				let position = 0;
 				for (;;) {
-					const page = await this.#api.listSessionInputs(sessionId, position, 100, this.signal);
+					const page = await this.#api.listSessionInputs(sessionId, position, 100, signal);
 					if (!live()) return undefined;
 					pending.push(...page.items);
 					if (!page.hasMore) return pending;
@@ -2632,27 +3176,26 @@ export class CompanyController {
 					// The listing is optional: a cloud without Order 9 answers with a missing
 					// RPC, and a refused or failed listing keeps what the thread already shows.
 					full
-						? this.#api.listCodingSessions(sessionId, this.signal).catch(() => undefined)
+						? this.#api.listCodingSessions(sessionId, signal).catch(() => undefined)
 						: Promise.resolve(undefined),
 					// So are the proposals: a company not on folder-v2 refuses, a cloud before P40c has no RPC.
 					full && agent?.staffAgentId
-						? this.#api
-								.listAgentProposals(agent.environmentId, agent.staffAgentId, this.signal)
-								.catch(() => undefined)
+						? this.#api.listAgentProposals(agent.environmentId, agent.staffAgentId, signal).catch(() => undefined)
 						: Promise.resolve(undefined),
 					// An erase rewrites an event the thread may have read already. A failed read keeps the generation the
 					// events reflect, and the next full read asks again.
 					full
-						? this.#api.readSessionMemoryGeneration(sessionId, this.signal).catch(() => undefined)
+						? this.#api.readSessionMemoryGeneration(sessionId, signal).catch(() => undefined)
 						: Promise.resolve(undefined),
 				]);
 				const pending = full ? read : store.get().pending;
-				if (this.#stopped || !complete || !pending) return;
-				// Another generation than the events reflect (or, first found, above 0, which may have come after a read
-				// that ran beside it): the events read so far are read again, and each erased copy replaces its event.
+				if (this.#stopped || signal.aborted || !complete || !pending) return;
 				const reflected = store.get().memoryGeneration;
+				// WHY: Cold open just fetched the current transcript; only re-read when previously cached events may predate an erase.
+				const hadEvents = known.events.length > 0;
 				const reread =
-					generation !== undefined && (reflected === undefined ? generation > 0 : generation !== reflected)
+					generation !== undefined &&
+					(reflected === undefined ? hadEvents && generation > 0 : generation !== reflected)
 						? current()[0]?.sequence
 						: undefined;
 				if (reread !== undefined && !(await readForward(reread - 1))) return;
@@ -2666,7 +3209,13 @@ export class CompanyController {
 					const seen = readBack ?? new Set<string>();
 					if (!readBack) this.#readBackFor.set(sessionId, seen);
 					for (const input of taken) seen.add(input.inputId);
-					const read = await this.#readTail(sessionId, merged, taken, () => !this.#stopped);
+					const read = await this.#readTail(
+						sessionId,
+						merged,
+						taken,
+						() => !this.#stopped && !signal.aborted,
+						signal,
+					);
 					if (!read) return;
 					// "Show earlier" may have landed meanwhile, and reached further back.
 					merged = mergeEvents(store.get().events, read.events);
@@ -2679,7 +3228,7 @@ export class CompanyController {
 				const nextPending = pendingChanged ? pending : latest.pending;
 				const projection =
 					!eventsUnchanged || pendingChanged || !latest.complete
-						? projectTranscript(merged, nextPending)
+						? projectTranscript(merged, nextPending, latest.projection)
 						: latest.projection;
 				const optimistic =
 					!eventsUnchanged || pendingChanged || latest.optimistic.length > 0
@@ -2701,6 +3250,7 @@ export class CompanyController {
 					any: now,
 					full: full ? now : (this.#conversationReadAt.get(sessionId)?.full ?? 0),
 				});
+				if (!this.#suspended) this.#staleConversations.delete(sessionId);
 				// A "Show earlier" that landed meanwhile may hold copies from before an erase: unless it reached no
 				// further back than the events read again, and left the generation as this read found it, the generation
 				// stays unknown and the next full read reads the events again.
@@ -2740,7 +3290,7 @@ export class CompanyController {
 				}
 			} catch (error) {
 				failed = true;
-				if (this.#stopped) return;
+				if (this.#stopped || signal.aborted) return;
 				// The history read before the failure stays, so the next read resumes after it, and so do erased copies.
 				// The generation the events reflect stays as it was: a failed read of them again is repeated.
 				const merged = current();
@@ -2761,7 +3311,7 @@ export class CompanyController {
 				store.set({ ...read, loading: false, complete: false, error: describeError(error) });
 				return;
 			}
-		} while (request.repeat && !this.#stopped);
+		} while (request.repeat && !this.#stopped && !this.#suspended);
 	}
 
 	/** Reads a transcript back from the oldest event in `loaded` (from its end when empty), a page
@@ -2772,6 +3322,7 @@ export class CompanyController {
 		loaded: readonly HostedSessionEvent[],
 		pending: readonly PendingSessionInput[] | undefined,
 		live: () => boolean,
+		signal: AbortSignal = this.#visitAbort.signal,
 	): Promise<{ events: HostedSessionEvent[]; hasEarlier: boolean } | undefined> {
 		let older: HostedSessionEvent[] = [];
 		const loadedInputIds = pending
@@ -2781,7 +3332,7 @@ export class CompanyController {
 		let hasEarlier = true;
 		for (let page = 0; page < TAIL_PAGES && hasEarlier; page++) {
 			const before = older[0]?.sequence ?? loaded[0]?.sequence;
-			const read = await this.#api.readSessionEventsTail(sessionId, before, TAIL_PAGE, this.signal);
+			const read = await this.#api.readSessionEventsTail(sessionId, before, TAIL_PAGE, signal);
 			if (!live()) return undefined;
 			if (read.length)
 				older = older.length ? mergeEvents(read, older) : [...read].sort((a, b) => a.sequence - b.sequence);
@@ -2802,10 +3353,17 @@ export class CompanyController {
 	async loadEarlier(sessionId: string): Promise<void> {
 		const store = this.conversations.get(sessionId);
 		const state = store?.get();
-		if (!store || !state?.hasEarlier || state.earlierLoading || this.#stopped) return;
+		if (!store || !state?.hasEarlier || state.earlierLoading || this.#stopped || this.#suspended) return;
+		const signal = this.#visitAbort.signal;
 		store.set({ earlierLoading: true, earlierError: undefined });
 		try {
-			const read = await this.#readTail(sessionId, state.events, undefined, () => !this.#stopped);
+			const read = await this.#readTail(
+				sessionId,
+				state.events,
+				undefined,
+				() => !this.#stopped && !signal.aborted,
+				signal,
+			);
 			if (!read) return;
 			// A read of new events that landed meanwhile keeps them; a read-back that went further
 			// back meanwhile keeps its start.
@@ -2824,7 +3382,12 @@ export class CompanyController {
 				...(current.memoryGeneration === state.memoryGeneration ? {} : { memoryGeneration: undefined }),
 			});
 		} catch (error) {
-			if (!this.#stopped) store.set({ earlierLoading: false, earlierError: describeError(error) });
+			if (this.#stopped) return;
+			if (signal.aborted) {
+				store.set({ earlierLoading: false });
+				return;
+			}
+			store.set({ earlierLoading: false, earlierError: describeError(error) });
 		}
 	}
 
@@ -2838,9 +3401,11 @@ export class CompanyController {
 	/** The thread's sessions read again, for the header's figures while one is still going. */
 	async refreshCodingSessions(sessionId: string): Promise<void> {
 		const store = this.conversations.get(sessionId);
-		if (!store || this.#stopped) return;
-		const listed = await this.#api.listCodingSessions(sessionId, this.signal);
-		if (!this.#stopped) store.set({ codingSessions: newerCodingSessions(listed, store.get().codingSessions) });
+		if (!store || this.#stopped || this.#suspended) return;
+		const signal = this.#visitAbort.signal;
+		const listed = await this.#api.listCodingSessions(sessionId, signal);
+		if (!this.#stopped && !signal.aborted)
+			store.set({ codingSessions: newerCodingSessions(listed, store.get().codingSessions) });
 	}
 
 	async answerCodingSession(
@@ -2886,7 +3451,7 @@ export class CompanyController {
 
 	assertCanSend(sessionId: string): void {
 		const state = this.store.get();
-		const session = state.sessions.find((item) => item.sessionId === sessionId);
+		const session = sessionById(state.sessions, sessionId);
 		if (
 			this.#stopped ||
 			state.accessLost ||
@@ -2928,7 +3493,7 @@ export class CompanyController {
 	#sharedDraftRoom(sessionId: string): string | undefined {
 		const state = this.store.get();
 		if (this.#stopped || state.accessLost || !state.team?.capabilities.write) return undefined;
-		const session = state.sessions.find((item) => item.sessionId === sessionId);
+		const session = sessionById(state.sessions, sessionId);
 		if (session?.status !== "open") return undefined;
 		let roomId: string | undefined;
 		try {
@@ -2971,7 +3536,6 @@ export class CompanyController {
 		return editor;
 	}
 
-	/** Who each agent works for, and the asks that move one (cloud/works-for.ts; the Members page). */
 	worksFor(): WorksForCalls {
 		this.#worksFor ??= worksForCalls(this.#api.cloud, this.profile.profileId);
 		return this.#worksFor;
@@ -3289,11 +3853,11 @@ export class CompanyController {
 		};
 	}
 
-	async chooseMailAddress(sessionId: string, interactionId: string, handle: string): Promise<void> {
+	async chooseMailAddress(sessionId: string, interactionId: string, handle: string): Promise<string> {
 		this.assertCanSend(sessionId);
 		this.conversation(sessionId).set({ interactionError: undefined });
 		const hooks = createWebEventHooks(this.#api.cloud, this.profile);
-		const localPart = `hello.${handle}`;
+		const localPart = handle;
 		let address: string | undefined;
 		try {
 			this.#answerSponsor(sessionId);
@@ -3307,6 +3871,7 @@ export class CompanyController {
 		}
 		if (!address) throw new Error(t("The address could not be made. Try again."));
 		await this.answerInteraction(sessionId, interactionId, "answered", { values: [address] });
+		return address;
 	}
 
 	/** The quotes of outside content in a conversation's draft: its records' words wherever they stand in «» marks. */
@@ -3514,7 +4079,8 @@ export class CompanyController {
 			});
 			this.roomDrafts.settle(sessionId);
 			this.#dismissFailureFor(sessionId);
-			await this.loadConversation(sessionId);
+			// WHY: Reconcile transcript in the background so the composer unlocks immediately once the post succeeds.
+			void this.loadConversation(sessionId);
 			void this.refreshActivity();
 			// The run is admitted a moment after the message; watch for it to appear.
 			this.#watchWork(20_000);
@@ -3572,14 +4138,14 @@ export class CompanyController {
 	#watchUntil = 0;
 	#watchSince = 0;
 	#watchWork(forMs: number): void {
-		if (this.#stopped) return;
+		if (this.#stopped || this.#suspended) return;
 		this.#watchUntil = Math.max(this.#watchUntil, Date.now() + forMs);
 		if (this.#watching) return;
 		if (!this.#watchSince) this.#watchSince = Date.now();
 		const wait = Date.now() - this.#watchSince < 120_000 ? 2_000 : 5_000;
 		this.#watching = setTimeout(() => {
 			this.#watching = undefined;
-			if (this.#stopped) return;
+			if (this.#stopped || this.#suspended) return;
 			if (Date.now() >= this.#watchUntil) {
 				this.#watchSince = 0;
 				return;
@@ -3605,32 +4171,39 @@ export class CompanyController {
 	}
 
 	/** Hints about one change arrive together (a move, then another member's echo). */
-	readonly #refreshSidebarSoon = debounce(() => void this.refreshSidebar(), 250);
+	readonly #refreshSidebarSoon = debounce(() => {
+		if (!this.#suspended) void this.refreshSidebar();
+	}, 250);
 
 	/** A room's new messages may name the member: the badges are read again, at most every few
 	 * seconds while a room is busy. */
-	readonly #refreshMentionsSoon = throttle(() => void this.refreshMentions(), 5_000);
+	readonly #refreshMentionsSoon = throttle(() => {
+		if (!this.#suspended) void this.refreshMentions();
+	}, 5_000);
 
 	/** A change to the open conversation is read as a hint says (readOnHint). */
-	readonly #refreshOpenConversation = readOnHint(() => {
-		const open = this.#openSessionId;
-		if (!open) return;
+	#triggerOpenConversationRead(open: string): void {
+		if (this.#suspended) return;
 		const due = (this.#conversationReadAt.get(open)?.full ?? 0) + OPEN_FULL_MS - Date.now();
 		void this.loadConversation(open, { eventsOnly: due > 0 });
-		// Its waiting inputs and coding sessions are read within OPEN_FULL_MS of the hint, also
-		// when no later hint comes; a full read meanwhile (a send, the clock) makes this one moot.
 		if (due > 0 && !this.#openFullTimer)
 			this.#openFullTimer = setTimeout(() => {
 				this.#openFullTimer = undefined;
-				if (this.#stopped || this.#openSessionId !== open) return;
+				if (this.#stopped || this.#suspended || this.#openSessionId !== open) return;
 				if (Date.now() - (this.#conversationReadAt.get(open)?.full ?? 0) >= OPEN_FULL_MS)
 					void this.loadConversation(open);
 			}, due);
+	}
+
+	readonly #refreshOpenConversation = readOnHint(() => {
+		const open = this.#openSessionId;
+		if (!open || this.#suspended) return;
+		this.#triggerOpenConversationRead(open);
 	}, 400);
 
 	/** Realtime is back after an error: what changed while hints could not arrive is read once. */
 	#catchUp(): void {
-		if (this.#stopped || this.store.get().loading) return;
+		if (this.#stopped || this.#suspended || this.store.get().loading) return;
 		void this.#sessionsChanged();
 		void this.refreshActivity();
 		void this.refreshMentions();
@@ -3642,21 +4215,29 @@ export class CompanyController {
 
 	/** A burst of transcript events is at most one read an interval, plus the first at once where someone is looking
 	 * (readOnHint). */
-	readonly #sessionsChangedSoon = readOnHint(() => void this.#sessionsChanged(), 250);
+	readonly #sessionsChangedSoon = readOnHint(() => {
+		if (!this.#suspended) void this.#sessionsChanged();
+	}, 250);
 
 	/** The agents' activity moves with their events: read at most every few seconds while they write. */
-	readonly #refreshActivitySoon = throttle(() => void this.refreshActivity(), 3_000);
+	readonly #refreshActivitySoon = throttle(() => {
+		if (!this.#suspended) void this.refreshActivity();
+	}, 3_000);
+	// WHY: Dedicated activity hint cadence prevents a user's own sessions hint from starving real Working/Writing transitions for 3 s.
+	readonly #refreshActivityOnHint = readOnHint(() => {
+		if (!this.#suspended) void this.refreshActivity();
+	}, ACTIVITY_HINT_COALESCE_MS);
 	readonly #refreshStaffSoon = readOnHint(() => {
-		if (this.#stopped) return;
+		if (this.#stopped || this.#suspended) return;
 		void this.refreshStaff();
 		void this.refreshOrganization();
 	}, 250);
 	readonly #refreshTeamSoon = readOnHint(() => {
-		if (this.#stopped) return;
+		if (this.#stopped || this.#suspended) return;
 		void this.refreshTeam();
 	}, 250);
 	readonly #refreshCompanyFileSoon = readOnHint(() => {
-		if (this.#stopped) return;
+		if (this.#stopped || this.#suspended) return;
 		void this.refreshGroups();
 		const waiting = Object.values(this.store.get().recoveries).filter((recovery) => recovery.proposalId);
 		for (const recovery of waiting) this.#recheckRecovery(recovery.runId);
@@ -3664,7 +4245,7 @@ export class CompanyController {
 	}, 250);
 
 	#onHint(resource: RealtimeResource): void {
-		if (this.#stopped) return;
+		if (this.#stopped || this.#suspended) return;
 		for (const listener of this.#invalidations) listener(resource);
 		if (resource === "sessions") {
 			// Every transcript event touches its conversation: read what changed, and the agents'
@@ -3684,16 +4265,20 @@ export class CompanyController {
 			this.#atComputers.hinted();
 		} else if (resource === "company-file") {
 			this.#refreshCompanyFileSoon();
+		} else if (resource === "activity") {
+			this.#refreshActivityOnHint();
 		}
 	}
 
-	async #tick(): Promise<void> {
-		if (this.#stopped || this.#polling || this.#restsWhileHidden()) return;
+	async #tick(forceFull = false): Promise<void> {
+		if (this.#stopped || this.#suspended || this.#polling || this.#restsWhileHidden()) return;
 		this.#polling = true;
 		try {
+			const connected = this.store.get().realtime === "connected";
 			// Polling is the recovery path when Realtime is degraded; a light
 			// heartbeat otherwise keeps activity and the open transcript honest.
-			if (this.store.get().realtime !== "connected") {
+			if (!connected) {
+				this.#connectedHeartbeatTick = 0;
 				await this.refreshTeam();
 				await Promise.all([this.refreshSessions(), this.refreshStaff(), this.refreshOrganization()]);
 				if (!this.#stopped)
@@ -3704,18 +4289,24 @@ export class CompanyController {
 				if (!this.#stopped && this.store.get().team?.capabilities.read) this.#atComputers.read();
 			} else if (Date.now() - this.#sessionsReadAt > SESSIONS_FULL_MS)
 				await (this.#sessionsFullRead ?? this.refreshSessions());
-			// Proposal comments/rejections do not all touch the Company File head.
-			// Refresh this surface even with a healthy Realtime channel.
-			if (!this.#stopped) for (const listener of this.#invalidations) listener("company-file");
-			if (this.#openSessionId) await this.loadConversation(this.#openSessionId);
-			await Promise.all([
-				this.refreshActivity(),
-				this.refreshSidebar(),
-				this.refreshMentions(),
-				this.refreshHoursWait(),
-				// The member chats and the open one, whole: what a missed hint would have brought.
-				this.memberChats.poll(),
-			]);
+			// WHY: While Realtime is healthy, spread redundant fallback polls across every 4th heartbeat (2m) while keeping activity/hours at 30s.
+			const runFallback = !connected || forceFull || ++this.#connectedHeartbeatTick % 4 === 0;
+			if (runFallback) {
+				// Proposal comments/rejections do not all touch the Company File head.
+				// Refresh this surface even with a healthy Realtime channel.
+				if (!this.#stopped) for (const listener of this.#invalidations) listener("company-file");
+				if (this.#openSessionId) await this.loadConversation(this.#openSessionId);
+				await Promise.all([
+					this.refreshActivity(),
+					this.refreshSidebar(),
+					this.refreshMentions(),
+					this.refreshHoursWait(),
+					// The member chats and the open one, whole: what a missed hint would have brought.
+					this.memberChats.poll(),
+				]);
+			} else {
+				await Promise.all([this.refreshActivity(), this.refreshHoursWait()]);
+			}
 		} finally {
 			this.#polling = false;
 		}

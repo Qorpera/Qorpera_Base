@@ -3,7 +3,7 @@ import {
 	type CloudMemberFolderClient,
 	type CloudMemberFolderFeedPosition,
 } from "@qorpera/cloud-client/cloud-member-folder";
-import { companyPathKey, osPath } from "@qorpera/cloud-client/company-state-files";
+import { companyPathKey, osPath } from "@qorpera/cloud-client/company-state-shared";
 import {
 	decodeInterfaceFile,
 	type InterfaceFile,
@@ -251,7 +251,7 @@ export class CompanyInterfaceFolder {
 				return;
 			}
 			if (this.#reads.get(key)?.version === read.entry.version) return;
-			const bytes = await this.#client!.readFile(file, this.#signal(), max);
+			const bytes = await this.#client!.readFile(file, this.#signal(), max, { cached: true });
 			this.#live();
 			const text = decode(bytes);
 			this.#reads.set(key, text === null ? null : { version: read.entry.version, text });

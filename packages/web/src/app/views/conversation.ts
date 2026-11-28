@@ -1,12 +1,7 @@
-import { companyPathKey } from "@qorpera/cloud-client/company-state-files";
-import { type CodingSession, codingSessionGoing } from "../../cloud/coding-session.ts";
+import { companyPathKey } from "@qorpera/cloud-client/company-state-shared";
 import type { EmailDraftAction, EmailDraftContent } from "../../cloud/email-drafts.ts";
 import { isGmailDraft, questionInput } from "../../cloud/interactions.ts";
-import {
-	type InterfaceChange,
-	type InterfaceChangeSubject,
-	interfaceChangeUndoable,
-} from "../../cloud/interface-changes.ts";
+import type { InterfaceChangeSubject } from "../../cloud/interface-changes.ts";
 import { type MessageErase, MessageEraseError } from "../../cloud/message-erases.ts";
 import { planLogin } from "../../cloud/native-subscription.ts";
 import { type MessageQuote, QUOTES_MAX } from "../../cloud/quotes.ts";
@@ -46,8 +41,6 @@ import {
 	renderAuthorizationCard,
 } from "../../ui/authorization-card.ts";
 import { agentFigure } from "../../ui/avatar.ts";
-import { CodingPill, codingSessionLine, harnessMark } from "../../ui/coding-session.ts";
-import { CodingSessionThreadView } from "../../ui/coding-session-thread.ts";
 import { menuPoint, openContextMenu } from "../../ui/context-menu.ts";
 import {
 	conversationTimestampLabel,
@@ -59,11 +52,7 @@ import { Dictation } from "../../ui/dictation.ts";
 import { confirmDialog, fmtTime, h, icon, notice, personAvatar, replace } from "../../ui/dom.ts";
 import { groupChatAvatar, isGroupChat } from "../../ui/group-chat.ts";
 import { renderInteractionCard } from "../../ui/interaction-card.ts";
-import {
-	type InterfaceUndoState,
-	interfaceChangeText,
-	renderInterfaceChangeLine,
-} from "../../ui/interface-change-line.ts";
+import { interfaceChangeText, renderInterfaceChangeLine } from "../../ui/interface-change-line.ts";
 import { interfaceEmblem } from "../../ui/interface-emblem.ts";
 import { matchesKey } from "../../ui/keys.ts";
 import { appCard, type LinkedSite, markdown, markdownBubbles } from "../../ui/markdown.ts";
@@ -93,10 +82,11 @@ import {
 	answersInteraction,
 	type CompanyController,
 	type ConversationState,
+	sitePublicAnswer,
 } from "../company.ts";
 import { type QuotePiece, quotePieces } from "../quotes.ts";
 import type { WorkspaceActions } from "../workspace-actions.ts";
-import { AgentDetails } from "./agent-details.ts";
+import type { AgentDetails } from "./agent-details.ts";
 import { ComposerLogins } from "./composer-logins.ts";
 import { ComposerModels } from "./composer-models.ts";
 import {
@@ -110,9 +100,10 @@ import {
 	watchEdits,
 	watchHistory,
 } from "./composer-quotes.ts";
-import { type ComputerPanel, ComputerPanels } from "./computer.ts";
+import type { ComputerPanel } from "./computer.ts";
+import { type ComputerPanelsLike, LazyComputerPanels } from "./computer-lazy.ts";
 import { DecisionDock } from "./decision-dock.ts";
-import { GroupDetails } from "./group-details.ts";
+import type { GroupDetails } from "./group-details.ts";
 import { pageNoteApp, pageNoteCard } from "./page-note.ts";
 import { PairTranscriptView } from "./pair-transcript.ts";
 import { SessionExecutionView } from "./session-execution.ts";
@@ -121,6 +112,17 @@ import { SharedDrafts } from "./shared-drafts.ts";
 import { type AppLook, appLook } from "./shell.ts";
 import { ThreadReady } from "./thread-ready.ts";
 import { ThreadSites } from "./thread-sites.ts";
+
+let preloadedAgentDetails: typeof import("./agent-details.ts").AgentDetails | undefined;
+let preloadedGroupDetails: typeof import("./group-details.ts").GroupDetails | undefined;
+
+export function registerLazyConversationModules(modules: {
+	readonly AgentDetails?: typeof import("./agent-details.ts").AgentDetails;
+	readonly GroupDetails?: typeof import("./group-details.ts").GroupDetails;
+}): void {
+	if (modules.AgentDetails) preloadedAgentDetails = modules.AgentDetails;
+	if (modules.GroupDetails) preloadedGroupDetails = modules.GroupDetails;
+}
 
 const transcriptItemJsonCache = new WeakMap<TranscriptItem, string>();
 function cachedTranscriptItemJson(item: TranscriptItem): string {
@@ -134,9 +136,6 @@ function cachedTranscriptItemJson(item: TranscriptItem): string {
 
 /* How often the thread re-reads its coding sessions while one is still going: the
  * pill's figures follow them. Nothing is read once they all settled. */
-const CODING_POLL_WORKING_MS = 2_500;
-const CODING_POLL_WAITING_MS = 6_000;
-const CODING_POLL_HIDDEN_MS = 20_000;
 const FIRST_WORDS_WAIT_MS = 5_000;
 
 // Popup dismissal lasts for this company controller, including conversation navigation.
@@ -357,7 +356,14 @@ export class ConversationView {
 	/** Enter pressed a moment before Send opens (the draft or the account check on its way): sent when it does, if the
 	 * message is still the same: its text, the question it answers and its files. */
 	#sendSoon:
-		| { text: string; answering?: string; files: readonly File[]; until: number; login?: ContinueLogin }
+		| {
+				text: string;
+				answering?: string;
+				files: readonly File[];
+				retry?: ConversationState["retrySend"];
+				until: number;
+				login?: ContinueLogin;
+		  }
 		| undefined;
 	/** Other members' unsent messages above the composer, and who writes in this member's own. */
 	readonly #sharedDrafts: SharedDrafts;
@@ -390,26 +396,14 @@ export class ConversationView {
 	readonly #attachNote: HTMLElement;
 	readonly #identity: HTMLButtonElement;
 	readonly #lifetime = new AbortController();
-	/** The coding sessions still going, as a pill above the composer. */
-	readonly #coding = new CodingPill(
-		(workerId, opener) => this.#openCodingSession(workerId, opener),
-		this.#lifetime.signal,
-	);
 	/** The other members who have this conversation open right now. */
 	readonly #here = h("div", { class: "thread-presence", role: "group", hidden: true });
 	#hereKey = "";
-	#codingPoll: ReturnType<typeof setTimeout> | undefined;
-	/** A read is on its way; the next one is scheduled when it lands, never beside it. */
-	#codingReading = false;
-	/** Reads that failed in a row; each one doubles the wait, up to eight times. */
-	#codingFailures = 0;
 	readonly #navigation: HTMLButtonElement;
 	readonly #body: HTMLElement;
 	readonly #conversationPane: HTMLElement;
 	readonly #notificationSignal: AbortSignal;
 	readonly #actions: WorkspaceActions;
-	/** Undo of an agent's interface change, by its commit, while the member is in this thread. */
-	readonly #undos = new Map<string, InterfaceUndoState>();
 	/** Each message drawn in the thread: what it is and who wrote it, for its right-click menu. */
 	readonly #messageItems = new WeakMap<Element, { item: TranscriptMessage; author: string; mine: boolean }>();
 	/** What opens the next message menu: "key" after Shift+F10 or the menu key in the thread, else the type of the
@@ -424,7 +418,7 @@ export class ConversationView {
 	readonly #execution: SessionExecutionView | undefined;
 	#details: AgentDetails | GroupDetails | undefined;
 	/** The company's open computers; this thread shows its agent's while the member is here. */
-	readonly #panels: ComputerPanels;
+	readonly #panels: ComputerPanelsLike;
 	readonly #ownPanels: boolean;
 	#panel: ComputerPanel | undefined;
 	/** The transcript of this agent and a coworker, laid over the thread from a chip. */
@@ -439,7 +433,6 @@ export class ConversationView {
 		| {
 				readonly projection: ConversationState["projection"];
 				readonly optimistic: ConversationState["optimistic"];
-				readonly codingSessions: ConversationState["codingSessions"];
 				readonly proposals: ConversationState["proposals"];
 				readonly discardingProposals: ConversationState["discardingProposals"];
 				readonly interactionAnswers: ConversationState["interactionAnswers"];
@@ -491,6 +484,15 @@ export class ConversationView {
 	readonly #foot = h("div", { class: "thread-foot" });
 	readonly #unsubscribe: (() => void)[] = [];
 	#disposed = false;
+	#autosizeFrame: number | undefined;
+	#autosizeUiSize = "";
+	#autosizeMetrics:
+		| {
+				compact?: { minHeight: number; tallest: number; frame: number };
+				expanded?: { minHeight: number; tallest: number; frame: number };
+		  }
+		| undefined;
+	#autosizeLast: { overflowY: string; shellHeight: string } | undefined;
 	#statusKey = "";
 	/** A failed run, shown as one line right above the composer, in the same band as the company notices. */
 	readonly #runNotification = h("div", { class: "thread-run-failure", hidden: true });
@@ -542,9 +544,6 @@ export class ConversationView {
 	/** "Show earlier" was reading at the last render, and the sequence of the oldest item then. */
 	#earlierWasLoading = false;
 	#oldestSequence: number | undefined;
-	/** A coding session opened as its own thread over this one, from its line or its
-	 * figure in the header; focus returns to the opener when it closes. */
-	#codingThread: { workerId: string; view: CodingSessionThreadView } | undefined;
 	readonly #timestampTimer: number;
 	#timestampRows: TimestampRow[] = [];
 	/** The clock (#clock) the day separators were last labelled with. */
@@ -576,7 +575,7 @@ export class ConversationView {
 		this.#sessionId = sessionId;
 		this.#actions = actions;
 		this.#ownPanels = !actions.computerPanels;
-		this.#panels = actions.computerPanels ?? new ComputerPanels(actions.computer, company.signal);
+		this.#panels = actions.computerPanels ?? new LazyComputerPanels(actions.computer, company.signal);
 		this.#run = actions.runControl
 			? new SessionRunView(
 					actions.runControl,
@@ -970,7 +969,6 @@ export class ConversationView {
 			this.#status,
 			...(actions.notificationHost ? [actions.notificationHost] : []),
 			this.#runNotification,
-			this.#coding.el,
 			this.#composerWrap,
 		);
 		this.#body = h("div", { class: "thread-body" }, this.#conversationPane);
@@ -979,25 +977,30 @@ export class ConversationView {
 			once: true,
 			signal: this.#lifetime.signal,
 		});
-		window.addEventListener("resize", () => this.#autosize(), { signal: this.#lifetime.signal });
-		window.addEventListener("qorpera-rail-resize", () => this.#autosize(), { signal: this.#lifetime.signal });
-		const refreshTimestamps = () => this.#refreshTimestamps();
+		window.addEventListener(
+			"resize",
+			() => {
+				this.#autosizeMetrics = undefined;
+				this.#autosize();
+			},
+			{ signal: this.#lifetime.signal },
+		);
+		window.addEventListener(
+			"qorpera-rail-resize",
+			() => {
+				this.#autosizeMetrics = undefined;
+				this.#autosize();
+			},
+			{ signal: this.#lifetime.signal },
+		);
+		const refreshTimestamps = () => {
+			if (!document.hidden) this.#refreshTimestamps();
+		};
 		this.#timestampTimer = window.setInterval(refreshTimestamps, 60_000);
 		window.addEventListener("focus", refreshTimestamps, { signal: this.#lifetime.signal });
 		window.addEventListener("qorpera-language-change", refreshTimestamps, { signal: this.#lifetime.signal });
 		window.addEventListener("qorpera-time-zone-change", refreshTimestamps, { signal: this.#lifetime.signal });
 		document.addEventListener("visibilitychange", refreshTimestamps, { signal: this.#lifetime.signal });
-		// Back on the tab: the next read of the header's coding figures comes at the visible pace, not the hidden tab's.
-		document.addEventListener(
-			"visibilitychange",
-			() => {
-				if (document.hidden || this.#codingPoll === undefined) return;
-				clearTimeout(this.#codingPoll);
-				this.#codingPoll = undefined;
-				this.#watchCodingSessions();
-			},
-			{ signal: this.#lifetime.signal },
-		);
 		document.addEventListener(
 			"click",
 			(event) => {
@@ -1024,6 +1027,10 @@ export class ConversationView {
 	dispose(): void {
 		if (this.#disposed) return;
 		this.#disposed = true;
+		if (this.#autosizeFrame !== undefined && typeof cancelAnimationFrame === "function") {
+			cancelAnimationFrame(this.#autosizeFrame);
+			this.#autosizeFrame = undefined;
+		}
 		this.#lifetime.abort();
 		this.#decisions?.dispose();
 		window.clearInterval(this.#timestampTimer);
@@ -1047,8 +1054,6 @@ export class ConversationView {
 		this.#messagesSnap = undefined;
 		this.#skillsCheckedProjection = undefined;
 		this.#skillsCheckedOptimistic = undefined;
-		this.#closeCodingSession();
-		clearTimeout(this.#codingPoll);
 		clearTimeout(this.#firstWordsTimer);
 		for (const unsubscribe of this.#unsubscribe) unsubscribe();
 		this.#company.setOpenSession(undefined);
@@ -1089,28 +1094,93 @@ export class ConversationView {
 	}
 
 	#autosize(): void {
-		// Start with compact geometry: collapsing after measuring an expanded
-		// field changes its padding and can clip a two-line draft.
-		const taller = this.#attachments.count > 0 || this.#answerShown !== undefined;
-		this.#composerShell.classList.toggle("is-expanded", taller);
-		this.#composer.style.height = "auto";
-		// The sizes come from the stylesheet, so they follow the app's scale: one line is the field's
-		// min-height, the tallest draft its max-height. scrollHeight is a whole number, so one line
-		// at 42 × 1.3 = 54.6 reads 55; round the line up before comparing.
+		if (this.#disposed) return;
+		// WHY: Keep skill mention highlighting/loading synchronous while deferring DOM layout measurement to one frame.
+		this.#skills.sync();
+		if (typeof requestAnimationFrame !== "function") {
+			this.#measureAutosize();
+			return;
+		}
+		if (this.#autosizeFrame !== undefined) return;
+		// WHY: Coalesce input, store-update, and resize autosize calls into one animation frame to prevent reflow storms.
+		this.#autosizeFrame = requestAnimationFrame(() => {
+			this.#autosizeFrame = undefined;
+			if (!this.#disposed) this.#measureAutosize();
+		});
+	}
+
+	#readAutosizeMetrics(mode: "compact" | "expanded"): { minHeight: number; tallest: number; frame: number } {
+		const cached = this.#autosizeMetrics?.[mode];
+		if (cached) return cached;
 		const field = getComputedStyle(this.#composer);
-		const oneLine = Math.ceil(Number.parseFloat(field.minHeight) || 0);
+		const minHeight = Number.parseFloat(field.minHeight) || 0;
 		const tallest = Number.parseFloat(field.maxHeight) || Number.POSITIVE_INFINITY;
-		this.#composerShell.classList.toggle("is-expanded", this.#composer.scrollHeight > oneLine || taller);
-		this.#composer.style.height = `${Math.min(this.#composer.scrollHeight, tallest)}px`;
-		this.#composer.style.overflowY = this.#composer.scrollHeight > tallest ? "auto" : "hidden";
-		// The shell is border-box: its height is the field's, the attachments' and its own padding and borders.
 		const shell = getComputedStyle(this.#composerShell);
 		const frame = [shell.paddingTop, shell.paddingBottom, shell.borderTopWidth, shell.borderBottomWidth].reduce(
 			(sum, value) => sum + (Number.parseFloat(value) || 0),
 			0,
 		);
-		this.#composerShell.style.height = `${this.#composer.getBoundingClientRect().height + frame + this.#attachments.el.getBoundingClientRect().height + this.#answerStrip.getBoundingClientRect().height}px`;
-		// A new size can show or hide the field's scrollbar, which moves where its lines wrap.
+		const measured = { minHeight, tallest, frame };
+		if (minHeight > 0 || frame > 0 || this.#composer.isConnected) {
+			this.#autosizeMetrics ??= {};
+			this.#autosizeMetrics[mode] = measured;
+		}
+		return measured;
+	}
+
+	#measureAutosize(): void {
+		const uiSize = document.documentElement.dataset.uiSize ?? "";
+		if (uiSize !== this.#autosizeUiSize) {
+			this.#autosizeUiSize = uiSize;
+			this.#autosizeMetrics = undefined;
+		}
+		const taller = this.#attachments.count > 0 || this.#answerShown !== undefined;
+		const wasExpanded = this.#composerShell.classList.contains("is-expanded");
+		let expanded: boolean;
+		let contentHeight: number;
+		let metrics: { minHeight: number; tallest: number; frame: number };
+		if (wasExpanded && !taller && this.#autosizeMetrics?.compact) {
+			// WHY: Stay in expanded layout during multi-line typing instead of toggling compact on every keystroke.
+			this.#composer.style.height = "auto";
+			contentHeight = this.#composer.scrollHeight;
+			const compactOneLine = Math.ceil(this.#autosizeMetrics.compact.minHeight);
+			if (contentHeight > compactOneLine) {
+				expanded = true;
+				metrics = this.#readAutosizeMetrics("expanded");
+			} else {
+				this.#composerShell.classList.toggle("is-expanded", false);
+				metrics = this.#readAutosizeMetrics("compact");
+				contentHeight = this.#composer.scrollHeight;
+				expanded = contentHeight > Math.ceil(metrics.minHeight);
+				if (expanded) {
+					this.#composerShell.classList.toggle("is-expanded", true);
+					contentHeight = this.#composer.scrollHeight;
+					metrics = this.#readAutosizeMetrics("expanded");
+				}
+			}
+		} else {
+			this.#composerShell.classList.toggle("is-expanded", taller);
+			this.#composer.style.height = "auto";
+			metrics = this.#readAutosizeMetrics(taller ? "expanded" : "compact");
+			const oneLine = Math.ceil(metrics.minHeight);
+			contentHeight = this.#composer.scrollHeight;
+			expanded = contentHeight > oneLine || taller;
+			if (expanded !== taller) {
+				this.#composerShell.classList.toggle("is-expanded", expanded);
+				contentHeight = this.#composer.scrollHeight;
+				metrics = this.#readAutosizeMetrics(expanded ? "expanded" : "compact");
+			}
+		}
+		const targetHeight = Math.min(contentHeight, metrics.tallest);
+		const composerHeight = Math.max(metrics.minHeight, targetHeight);
+		const attachmentsHeight = this.#attachments.count > 0 ? this.#attachments.el.getBoundingClientRect().height : 0;
+		const answerHeight = this.#answerShown !== undefined ? this.#answerStrip.getBoundingClientRect().height : 0;
+		const overflowY = contentHeight > metrics.tallest ? "auto" : "hidden";
+		const shellHeight = `${composerHeight + metrics.frame + attachmentsHeight + answerHeight}px`;
+		this.#composer.style.height = `${targetHeight}px`;
+		if (this.#autosizeLast?.overflowY !== overflowY) this.#composer.style.overflowY = overflowY;
+		if (this.#autosizeLast?.shellHeight !== shellHeight) this.#composerShell.style.height = shellHeight;
+		this.#autosizeLast = { overflowY, shellHeight };
 		this.#skills.sync();
 	}
 
@@ -1231,20 +1301,47 @@ export class ConversationView {
 			this.#details = undefined;
 			this.#identity.setAttribute("aria-expanded", "false");
 		};
-		this.#details = agent
-			? new AgentDetails(this.#company, agent, this.#actions, closed, this.#identity, this.#lifetime.signal, {
-					computer: () => this.show(agent.id, "computer", true),
-					conversationId: this.#sessionId,
-				})
-			: new GroupDetails(
-					this.#company,
-					this.#sessionId,
-					closed,
-					this.#identity,
-					this.#lifetime.signal,
-					this.#actions,
-					{ conversationId: this.#sessionId },
-				);
+		const openDetails = (
+			LoadedAgent?: typeof import("./agent-details.ts").AgentDetails,
+			LoadedGroup?: typeof import("./group-details.ts").GroupDetails,
+		) => {
+			if (this.#disposed || this.#lifetime.signal.aborted || this.#details) return;
+			this.#details =
+				agent && LoadedAgent
+					? new LoadedAgent(this.#company, agent, this.#actions, closed, this.#identity, this.#lifetime.signal, {
+							computer: () => this.show(agent.id, "computer", true),
+							conversationId: this.#sessionId,
+						})
+					: LoadedGroup
+						? new LoadedGroup(
+								this.#company,
+								this.#sessionId,
+								closed,
+								this.#identity,
+								this.#lifetime.signal,
+								this.#actions,
+								{ conversationId: this.#sessionId },
+							)
+						: undefined;
+			if (!this.#details) this.#identity.setAttribute("aria-expanded", "false");
+		};
+		if (agent) {
+			const cached = preloadedAgentDetails;
+			if (cached) openDetails(cached, undefined);
+			else
+				void import("./lazy-ops.ts").then(({ agentDetails: { AgentDetails: Loaded } }) => {
+					preloadedAgentDetails = Loaded;
+					openDetails(Loaded, undefined);
+				});
+		} else {
+			const cached = preloadedGroupDetails;
+			if (cached) openDetails(undefined, cached);
+			else
+				void import("./lazy-quick.ts").then(({ groupDetails: { GroupDetails: Loaded } }) => {
+					preloadedGroupDetails = Loaded;
+					openDetails(undefined, Loaded);
+				});
+		}
 	}
 
 	/** Opens this agent's computer here, as its card asks. False while the thread is not that agent's, or does not know
@@ -1258,12 +1355,16 @@ export class ConversationView {
 		if (this.#disposed || !agent || agent.id !== agentId) return false;
 		// The computer sits under the pages laid over the thread: they close for it.
 		this.#closePair(false);
-		this.#closeCodingSession();
 		if (page === "computer") {
 			const shown = this.#panel;
-			// Already here: the click still asks for the computer (a sleeping one wakes).
 			if (shown && asked) this.#panels.open(agent, { asked });
-			(shown ?? this.#showPanel(agent, asked))?.focus();
+			const opened =
+				shown ??
+				this.#showPanel(agent, asked, (panel) => {
+					panel.focus();
+					this.#revealComputer();
+				});
+			opened?.focus();
 			this.#revealComputer();
 		}
 		return true;
@@ -1399,25 +1500,6 @@ export class ConversationView {
 		} catch {
 			// The controller keeps the reason in the conversation state.
 		}
-	}
-
-	/** Undo an agent's interface change as the member; its line says how it went. One at a time per change. */
-	async #undoInterfaceChange(change: InterfaceChange): Promise<void> {
-		const undo = this.#actions.undoInterfaceChange;
-		if (!undo || this.#undos.get(change.commitId)?.state === "sending") return;
-		this.#undos.set(change.commitId, { state: "sending" });
-		this.#messagesSnap = undefined;
-		this.update();
-		let state: InterfaceUndoState;
-		try {
-			state = { state: "answered", answer: await undo(change, this.#lifetime.signal) };
-		} catch {
-			state = { state: "failed" };
-		}
-		if (this.#lifetime.signal.aborted) return;
-		this.#undos.set(change.commitId, state);
-		this.#messagesSnap = undefined;
-		this.update();
 	}
 
 	/** A message's menu, for an owner or admin, the roles the erase route takes (M3c): Erase, or for a message already
@@ -1709,7 +1791,13 @@ export class ConversationView {
 	 * large view once a picture shows, where the member uses it as it is shared. */
 	#openComputer(agent: HostedStaffAgent): void {
 		if (this.#panel) this.#panels.open(agent, { asked: true });
-		const panel = this.#panel ?? this.#showPanel(agent, true);
+		const panel =
+			this.#panel ??
+			this.#showPanel(agent, true, (opened) => {
+				opened.focus();
+				this.#revealComputer();
+				opened.enterWhenShown();
+			});
 		panel?.focus();
 		this.#revealComputer();
 		panel?.enterWhenShown();
@@ -1756,16 +1844,26 @@ export class ConversationView {
 		const rules = this.#panels.byItself;
 		const since = this.#agentState === "computer" ? this.#company.atComputer(agent.id)?.since : undefined;
 		if (since === undefined || !rules.wanted(agent.id, since, this.#panel !== undefined, this.#panels.busy())) return;
-		// Not the member's ask (`asked: false`): a window that shows by itself never wakes or starts a computer (the agent's
-		// machine runs while it uses it); a sleeping one shows the asleep scene with Wake it, for the member to press.
-		const panel = this.#showPanel(agent, false);
+		const panel = this.#showPanel(agent, false, () => rules.opened(agent.id, since));
 		if (panel) rules.opened(agent.id, since);
 	}
 
-	/** Show the agent's computer here: the one already open, or one started now. `asked`: the member's own click. */
-	#showPanel(agent: HostedStaffAgent, asked = false): ComputerPanel | undefined {
+	#showPanel(
+		agent: HostedStaffAgent,
+		asked = false,
+		onReady?: (panel: ComputerPanel) => void,
+	): ComputerPanel | undefined {
 		const panel = this.#panels.open(agent, { asked });
-		if (!panel) return undefined;
+		if (!panel) {
+			if (this.#panels.isLoaded?.() === false && this.#panels.ensureLoaded) {
+				void this.#panels.ensureLoaded().then(() => {
+					if (this.#disposed || this.#company.signal.aborted || this.#panel) return;
+					const loaded = this.#showPanel(agent, asked);
+					if (loaded) onReady?.(loaded);
+				});
+			}
+			return undefined;
+		}
 		// A window that comes into the thread stands at its end; one already here stays where it is.
 		if (!this.#computerSlot.contains(panel.el)) this.#computerAfter = undefined;
 		this.#panel = panel;
@@ -2193,8 +2291,12 @@ export class ConversationView {
 		this.#ready?.update();
 		const sites = this.#actions.companySites;
 		if (!this.#siteCards && sites && (company.siteCount ?? 0) > 0)
-			this.#siteCards = new ThreadSites(sites.client, sites.canManage, this.#company.profile.profileId, signal, () =>
-				this.#redrawItems(),
+			this.#siteCards = new ThreadSites(
+				sites.client,
+				sites.canManage,
+				signal,
+				() => this.#redrawItems(),
+				(siteId) => sitePublicAnswer(this.#company.store.get(), siteId),
 			);
 		this.#siteCards?.update();
 	}
@@ -2282,11 +2384,12 @@ export class ConversationView {
 		const text = this.#composer.value;
 		this.#sendSoon = undefined;
 		if (text.trim() && this.#send.disabled && !this.#submitting && this.#actions.sendMessage) {
-			const { answering, attachments } = this.#company.conversation(this.#sessionId).get();
+			const { answering, attachments, retrySend } = this.#company.conversation(this.#sessionId).get();
 			this.#sendSoon = {
 				text,
 				...(answering ? { answering } : {}),
 				files: [...(attachments ?? [])],
+				retry: retrySend,
 				until: Date.now() + 2000,
 				...(login ? { login } : {}),
 			};
@@ -2307,11 +2410,12 @@ export class ConversationView {
 		this.#syncSend();
 		void (async () => {
 			try {
-				// Reconcile a runtime account handoff before new input. An uncertain
-				// retry retains its exact original request and account authority.
-				if (this.#execution && !retry) await this.#execution.refresh();
-				if (this.#disposed || this.#notificationSignal.aborted) return;
-				this.update();
+				// WHY: Paint optimistic send at 0 ms using the verified cached sponsor; only block before send for explicit login switches or unready state.
+				if (this.#execution && !retry && (login || !this.#execution.canSend)) {
+					await this.#execution.refresh();
+					if (this.#disposed || this.#notificationSignal.aborted) return;
+					this.update();
+				}
 				const current = this.#company.conversation(this.#sessionId).get();
 				const currentFiles = current.attachments ?? [];
 				// Editing during the account check cancels this submission; no draft
@@ -2338,7 +2442,10 @@ export class ConversationView {
 				const sent = await this.#actions.sendMessage!(this.#sessionId, text, this.#lifetime.signal);
 				if (sent && !this.#disposed) {
 					if (!this.#isRoom) this.#run?.messageSent();
-					void this.#execution?.refresh();
+					void this.#execution?.refresh({ background: true });
+				} else if (!sent && !this.#disposed && !this.#notificationSignal.aborted) {
+					// WHY: Surface stale-sponsor or revoked-account changes immediately when a send fails.
+					void this.#execution?.refresh({ background: true });
 				}
 			} catch {
 				if (!this.#disposed && !this.#notificationSignal.aborted)
@@ -2421,7 +2528,6 @@ export class ConversationView {
 		this.#threadPieces(room, Boolean(session));
 		if (!room) this.#computerByItself(agent);
 		this.#renderHere();
-		this.#renderCodingSlots(conversation.codingSessions ?? [], agent);
 		this.#renderMessages(
 			conversation,
 			room ? t("Agent reply") : (agent?.displayName ?? session?.title ?? t("Agent")),
@@ -2450,6 +2556,7 @@ export class ConversationView {
 			if (
 				soon.text === this.#composer.value &&
 				soon.answering === conversation.answering &&
+				soon.retry === conversation.retrySend &&
 				soon.files.length === files.length &&
 				soon.files.every((file, index) => file === files[index]) &&
 				Date.now() <= soon.until
@@ -2677,7 +2784,6 @@ export class ConversationView {
 			nowMs < prevSnap.nextExpiryAt &&
 			prevSnap.projection === conversation.projection &&
 			prevSnap.optimistic === conversation.optimistic &&
-			prevSnap.codingSessions === conversation.codingSessions &&
 			prevSnap.proposals === conversation.proposals &&
 			prevSnap.discardingProposals === conversation.discardingProposals &&
 			prevSnap.interactionAnswers === conversation.interactionAnswers &&
@@ -2742,14 +2848,6 @@ export class ConversationView {
 		const answerable = items.flatMap((item) =>
 			item.kind === "interaction" || item.kind === "authorization_request" ? [canAnswer(item.actorUserId)] : [],
 		);
-		// While older history is unread, a coding session started before the oldest item read belongs
-		// to it: it shows once "Show earlier" reaches its place.
-		const start = conversation.hasEarlier
-			? conversation.projection.items.find((item) => !(item.kind === "member" && item.pending))?.createdAt
-			: undefined;
-		const codingSessions = [...(conversation.codingSessions ?? [])]
-			.filter((coding) => start === undefined || coding.createdAt.localeCompare(start) >= 0)
-			.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
 		// The member's open proposals of the agent (P40c) wait below the thread, oldest first.
 		const proposals = conversation.proposals?.proposals ?? [];
 		const moreProposals = conversation.proposals?.moreProposals ?? 0;
@@ -2776,7 +2874,6 @@ export class ConversationView {
 				item.kind === "interface_change" ? [[item.id, interfaceChangeText(item.change, titleOf)] as const] : [],
 			),
 		);
-		const undoes = Boolean(this.#actions.undoInterfaceChange) && companyState.team?.capabilities.write;
 		const acknowledgements = runAcknowledgements(items, !conversation.hasEarlier, room);
 		const heldWords = this.#holdFirstWords(items, acknowledgements, runAtWork, room || conversation.loading === true);
 		// Approval cards of agents' actions (auto-review, v130) show their own outcome.
@@ -2811,11 +2908,8 @@ export class ConversationView {
 		const foldOf = new Map<string, string>();
 		for (const [first, group] of folds) for (const id of group.items) foldOf.set(id, first);
 		for (const first of this.#openFolds) if (!folds.has(first)) this.#openFolds.delete(first);
-		const key = JSON.stringify([
-			items.map(cachedTranscriptItemJson),
+		const key = `${items.map(cachedTranscriptItemJson).join("\0")}\x01${JSON.stringify([
 			mentionTargets,
-			// Only what the line shows: the header's poll changes the rest every few seconds.
-			codingSessions.map((coding) => [coding.workerId, coding.harness, coding.title, coding.createdAt]),
 			proposals,
 			moreProposals,
 			discarding,
@@ -2850,17 +2944,14 @@ export class ConversationView {
 			skillNames,
 			items.flatMap((item) => (item.kind === "peer_link" ? [coworker(item.counterpartStaffId)] : [])),
 			[...changeLines.values()],
-			undoes,
-			[...this.#undos],
 			// A sent message learns its input id: the element passes on by it (see `handedOver`).
 			conversation.optimistic.map((item) => item.inputId ?? null),
 			this.#ready?.shown,
 			this.#siteCards?.key,
-		]);
+		])}`;
 		this.#messagesSnap = {
 			projection: conversation.projection,
 			optimistic: conversation.optimistic,
-			codingSessions: conversation.codingSessions,
 			proposals: conversation.proposals,
 			discardingProposals: conversation.discardingProposals,
 			interactionAnswers: conversation.interactionAnswers,
@@ -3073,27 +3164,6 @@ export class ConversationView {
 			if (last) row.last = last;
 			this.#timestampRows.push(row);
 		};
-		// A coding session stands where the agent started it, before the first
-		// message written after it: one line, like a message to a coworker.
-		let nextSession = 0;
-		const placeSessions = (before: string | undefined) => {
-			while (nextSession < codingSessions.length) {
-				const candidate = codingSessions[nextSession]!;
-				if (before !== undefined && candidate.createdAt.localeCompare(before) > 0) break;
-				nextSession += 1;
-				const { before: lead, name, after } = codingSessionLine(candidate.harness);
-				// Kept while its words are the same, so a keyboard user on it keeps focus.
-				const line = keep(
-					`coding ${candidate.workerId}`,
-					JSON.stringify([lead, name, after, candidate.title, locale]),
-					`${zone} ${when(candidate.createdAt)}`,
-					() => this.#drawCodingLine(candidate),
-				);
-				nodes.push(line);
-				const date = parseConversationTimestamp(candidate.createdAt);
-				if (date) markTime(date, line);
-			}
-		};
 		// Items the thread showed first, and all that come after, stand in the live log; older ones
 		// "Show earlier" reads stand above it, outside the log, which announces only what is new.
 		// A waiting message has no place in the transcript yet (it stands by its send time), so it
@@ -3107,7 +3177,6 @@ export class ConversationView {
 			const item = items[index]!;
 			if (liveStart === undefined && (liveFrom === undefined || (!waiting(item) && item.sequence >= liveFrom)))
 				liveStart = nodes.length;
-			placeSessions(item.createdAt);
 			const acknowledgement = acknowledgements.get(item.id);
 			if (acknowledgement?.followed || heldWords.includes(item.id)) continue;
 			if (acknowledgement && acknowledgement.runId === runAtWork) {
@@ -3177,12 +3246,10 @@ export class ConversationView {
 					const next = items[index + run.length];
 					if (next?.kind !== "peer_link") break;
 					const at = parseConversationTimestamp(next.createdAt);
-					const session = codingSessions[nextSession];
 					if (
 						!at ||
 						!last ||
 						needsConversationTimestamp(at, last) ||
-						(session !== undefined && session.createdAt.localeCompare(next.createdAt) <= 0) ||
 						(liveStart === undefined && (liveFrom === undefined || next.sequence >= liveFrom))
 					)
 						break;
@@ -3262,17 +3329,10 @@ export class ConversationView {
 					),
 				);
 			} else if (item.kind === "interface_change") {
-				// An agent's change to the interfaces or tables, saved without review: one line, with Undo when the
-				// member can write and Undo can take it back.
 				const text = changeLines.get(item.id) ?? "";
-				const state = this.#undos.get(item.change.commitId);
-				const offered = undoes && interfaceChangeUndoable(item.change);
 				nodes.push(
-					keep(item.id, JSON.stringify([item.change, text, state, offered]), "", () =>
-						renderInterfaceChangeLine(item.change, text, {
-							...(state ? { state } : {}),
-							...(offered ? { undo: () => void this.#undoInterfaceChange(item.change) } : {}),
-						}),
+					keep(item.id, JSON.stringify([item.change, text]), "", () =>
+						renderInterfaceChangeLine(item.change, text),
 					),
 				);
 			} else if (item.kind === "authorization_request" && reviews.has(item.id.toLowerCase())) {
@@ -3485,7 +3545,6 @@ export class ConversationView {
 			if (date && node && item.id !== folded) markTime(date, node);
 		}
 		liveStart ??= nodes.length;
-		placeSessions(undefined);
 		// Kept while the card reads the same, so a keyboard user on it keeps focus. No time: each waits until it is
 		// applied, declined or discarded.
 		for (const proposal of proposals) {
@@ -3548,7 +3607,6 @@ export class ConversationView {
 		if (
 			!conversation.loading &&
 			!items.length &&
-			!codingSessions.length &&
 			!proposals.length &&
 			!this.#ready?.shown &&
 			!conversation.error &&
@@ -3912,7 +3970,7 @@ export class ConversationView {
 				item.erased
 					? [h("div", { class: "text" }, t("(erased)"))]
 					: item.kind === "agent"
-						? markdownBubbles(item.text, (href) => this.#linkedSite(href))
+						? markdownBubbles(item.text, (href) => this.#linkedSite(href), { stripGroundingCitations: true })
 						: item.text || !item.attachmentCount
 							? this.#memberParts(item.text, item.quotes)
 							: []
@@ -4027,34 +4085,6 @@ export class ConversationView {
 		if (refocus) this.#status.querySelector<HTMLElement>(`[data-action="${refocus}"]`)?.focus();
 	}
 
-	/** A coding session in the thread: "Started a coding session in (mark) Codex",
-	 * one centered line that opens the session as its own thread. */
-	#drawCodingLine(session: CodingSession): HTMLElement {
-		const { before, name, after } = codingSessionLine(session.harness);
-		const label = `${before}${name}${after}`;
-		const time = fmtTime(session.createdAt);
-		return h(
-			"div",
-			{ class: "peer-link coding-line", dataset: { workerId: session.workerId } },
-			h(
-				"button",
-				{
-					type: "button",
-					class: "peer-chip",
-					title: `${session.title} · ${time}`,
-					// The title tells two sessions in one thread apart for a screen reader too.
-					"aria-label": t("{label}. Open the session", { label: `${label} · ${session.title}` }),
-					onclick: (event: MouseEvent) =>
-						this.#openCodingSession(session.workerId, event.currentTarget as HTMLElement),
-				},
-				before.trim() ? h("span", null, before.trim()) : null,
-				harnessMark(session.harness, 14),
-				h("span", null, name),
-				after.trim() ? h("span", null, after.trim()) : null,
-			),
-		);
-	}
-
 	/** Messages with coworkers in a row: "Messaged (figure) Nova and (figure) Ada · 3 messages", one
 	 * centered line with a chip for each coworker that opens the two agents' transcript. From three
 	 * coworkers on, a chip is the figure alone, with the name in its label. */
@@ -4127,136 +4157,6 @@ export class ConversationView {
 			words(after),
 			count ? h("span", { class: "peer-count" }, `· ${count}`) : null,
 		);
-	}
-
-	/** The sessions still going sit in the pill above the composer, each a figure that
-	 * works while its session works; the figures are kept across renders so their motion runs on. */
-	#renderCodingSlots(sessions: readonly CodingSession[], agent: HostedStaffAgent | undefined): void {
-		// The session open as its own thread takes the fresh listing too.
-		const open = this.#codingThread && sessions.find((session) => session.workerId === this.#codingThread?.workerId);
-		if (open) this.#codingThread?.view.update(open);
-		const going = [...sessions].filter(codingSessionGoing).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-		this.#coding.update(
-			going,
-			(session) => this.#company.staffById(session.agentId) ?? agent,
-			this.#codingNames(agent?.displayName ?? t("Agent")),
-		);
-		this.#watchCodingSessions();
-	}
-
-	/** Re-reads the thread's coding sessions on a clock while one is still going, so
-	 * the pill's figures follow them; stops once they all settled. A new session or
-	 * a follow-up starts it again from the next render. */
-	#watchCodingSessions(): void {
-		if (this.#codingPoll !== undefined || this.#codingReading || this.#disposed) return;
-		const going = (this.#company.conversation(this.#sessionId).get().codingSessions ?? []).filter(codingSessionGoing);
-		if (!going.length) return;
-		const pace = document.hidden
-			? CODING_POLL_HIDDEN_MS
-			: going.some((session) => session.phase !== "awaiting_input" && session.phase !== "queued")
-				? CODING_POLL_WORKING_MS
-				: CODING_POLL_WAITING_MS;
-		this.#codingPoll = setTimeout(
-			() => {
-				this.#codingPoll = undefined;
-				this.#codingReading = true;
-				void this.#company
-					.refreshCodingSessions(this.#sessionId)
-					.then(
-						() => {
-							this.#codingFailures = 0;
-						},
-						() => {
-							this.#codingFailures += 1;
-						},
-					)
-					.finally(() => {
-						this.#codingReading = false;
-						this.#watchCodingSessions();
-					});
-			},
-			pace * 2 ** Math.min(this.#codingFailures, 3),
-		);
-	}
-
-	/** The names a session's captions are written with; the owner is "you" for the owner. */
-	#codingNames(agentName: string) {
-		const company = this.#company;
-		return (current: CodingSession) => {
-			const ownerIsViewer = current.ownerUserId === company.userId;
-			return {
-				agent: company.staffById(current.agentId)?.displayName ?? agentName,
-				owner: ownerIsViewer ? t("you") : company.memberName(current.ownerUserId),
-				ownerIsViewer,
-			};
-		};
-	}
-
-	/** What the session's own thread needs to render and act. */
-	#codingOptions(agent: HostedStaffAgent | undefined, agentName: string) {
-		const sessionId = this.#sessionId;
-		const company = this.#company;
-		return {
-			agent,
-			names: this.#codingNames(agentName),
-			viewerOwns: (current: CodingSession) => current.ownerUserId === company.userId,
-			api: {
-				read: (workerId: string, afterEvent: number, signal?: AbortSignal) =>
-					company.readCodingSession(workerId, afterEvent, signal),
-				answer: (workerId: string, text: string, clientRequestId: string) =>
-					company.answerCodingSession(sessionId, workerId, text, clientRequestId),
-				delegate: (workerId: string, clientRequestId: string) =>
-					company.delegateCodingSession(sessionId, workerId, clientRequestId),
-				archive: (workerId: string, clientRequestId: string) =>
-					company.archiveCodingSession(sessionId, workerId, clientRequestId),
-				logins: (workerId: string) => company.listCodingSessionLogins(workerId),
-				chooseLogin: (workerId: string, connectionId: string) =>
-					company.chooseCodingSessionLogin(sessionId, workerId, connectionId),
-			},
-			signal: this.#notificationSignal,
-			askAgent: this.#actions.sendMessage
-				? (text: string) => {
-						this.#closeCodingSession();
-						this.#edits.declare(0, this.#composer.value.length);
-						this.#composer.value = text;
-						this.#composer.dispatchEvent(new Event("input", { bubbles: true }));
-						this.#composer.focus();
-					}
-				: undefined,
-		};
-	}
-
-	/** Open a coding session as its own thread over this one, as a message to a
-	 * coworker opens; the line stays in the conversation. */
-	#openCodingSession(workerId: string, opener?: HTMLElement): void {
-		if (this.#codingThread?.workerId === workerId) return;
-		this.#closeCodingSession();
-		const conversation = this.#company.conversation(this.#sessionId).get();
-		const session = conversation.codingSessions?.find((item) => item.workerId === workerId);
-		if (!session) return;
-		const company = this.#company.store.get();
-		const thread = company.sessions.find((item) => item.sessionId === this.#sessionId);
-		const agent = this.#company.staffById(thread?.staffAgentId);
-		const view = new CodingSessionThreadView(session, {
-			...this.#codingOptions(agent, agent?.displayName ?? t("Agent")),
-			close: () => {
-				if (this.#codingThread?.view === view) this.#codingThread = undefined;
-				// Back where the member opened it; the thread's line if the pill's line went away meanwhile.
-				(opener?.isConnected
-					? opener
-					: this.#messages.querySelector<HTMLElement>(`.coding-line[data-worker-id="${workerId}"] .peer-chip`)
-				)?.focus();
-			},
-		});
-		this.#codingThread = { workerId, view };
-		view.attach(this.#body);
-	}
-
-	#closeCodingSession(): void {
-		const open = this.#codingThread;
-		if (!open) return;
-		this.#codingThread = undefined;
-		open.view.dispose();
 	}
 
 	#renderRunNotification(session: HostedSession | undefined): void {
@@ -4394,7 +4294,7 @@ export class ConversationView {
 			// If nothing reached the cloud, the card comes back so it can be dismissed again.
 			void this.#company.dismissFailedRun(runId).catch(() => {
 				dismissed.delete(runId);
-				if (!this.#company.signal.aborted) this.#company.store.set({});
+				if (!this.#company.signal.aborted) this.#company.store.notify();
 			});
 		};
 		const profileId = this.#company.profile.profileId;

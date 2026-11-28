@@ -1,9 +1,17 @@
-import { SURFACE_KINDS, type SurfaceKind, type SurfaceSummary } from "@qorpera/contracts";
+import {
+	SURFACE_KINDS as STORED_KINDS,
+	type SurfaceLookKind,
+	type SurfaceSummary,
+	surfaceLookKind,
+} from "@qorpera/contracts";
 import type { Emblem } from "../ui/interface-emblem.ts";
 import { phrase, t } from "../ui/preferences.ts";
 import { type SurfaceFigureId, surfaceFigureFromIcon } from "../ui/surface-figure.ts";
 
-export { SURFACE_KINDS, type SurfaceKind };
+export type SurfaceKind = SurfaceLookKind;
+export const SURFACE_KINDS: readonly SurfaceKind[] = STORED_KINDS.filter(
+	(kind): kind is SurfaceKind => kind !== "members",
+);
 
 export interface SurfaceLook {
 	readonly kind: SurfaceKind;
@@ -24,6 +32,12 @@ const KIND_SPECS: Readonly<Record<SurfaceKind, KindSpec>> = {
 		tint: "#d76f45",
 		subtitle: phrase("Brand, voice, design & philosophy"),
 	},
+	strategy: {
+		emblem: "map",
+		figure: "lighthouse",
+		tint: "#0f766e",
+		subtitle: phrase("Grand plan, bets, economics & hypotheses"),
+	},
 	website: { emblem: "globe", figure: "browser", tint: "#2a9ae0", subtitle: phrase("Marketing site") },
 	web_app: { emblem: "spark", figure: "pointer", tint: "#5a5fe0", subtitle: phrase("Interactive web app") },
 	mobile_app: { emblem: "phone", figure: "phone", tint: "#8b5cf6", subtitle: phrase("iOS & Android app") },
@@ -36,7 +50,6 @@ const KIND_SPECS: Readonly<Record<SurfaceKind, KindSpec>> = {
 	custom: { emblem: "star", figure: "gem", tint: "#6c839b", subtitle: phrase("Custom surface") },
 	inbox: { emblem: "mail", figure: "envelope", tint: "#2f63d8", subtitle: phrase("Mail & follow-ups") },
 	money: { emblem: "bank", figure: "money", tint: "#0fa958", subtitle: phrase("Balances & invoices") },
-	members: { emblem: "members", figure: "people", tint: "#a145f7", subtitle: phrase("Team & roles") },
 	data: { emblem: "database", figure: "can", tint: "#0e9c93", subtitle: phrase("Tables & queries") },
 	files: { emblem: "drawers", figure: "folder", tint: "#d4950f", subtitle: phrase("Company files") },
 };
@@ -68,51 +81,16 @@ const EMBLEM_FIGURES: Readonly<Record<string, SurfaceFigureId>> = {
 	calendar: "book",
 };
 
-export function inferSurfaceKind(surface: Pick<SurfaceSummary, "slug" | "icon" | "archetype">): SurfaceKind {
-	const { slug, icon } = surface;
-	if (surface.archetype === "ops") {
-		if (slug === "inbox" || slug === "mail" || icon === "mail") return "inbox";
-		if (slug === "money" || slug === "bank" || icon === "coin" || icon === "bank") return "money";
-		if (slug === "members" || slug === "team" || icon === "members") return "members";
-		if (slug === "data" || slug === "databases" || icon === "database") return "data";
-		if (slug === "files" || icon === "drawers") return "files";
-		return "custom";
-	}
-	if (surface.archetype === "studio") {
-		if (/identity|manifesto/.test(slug)) return "identity";
-		if (icon === "book" || /report|journal|essay|analysis|blog|research|philosophy/.test(slug)) return "report";
-		if (icon === "database" || /(^|-)(data|database|tables|crm)(-|$)/.test(slug)) return "database";
-		if (icon === "box" || icon === "board" || /product|hardware|spec|headband/.test(slug)) return "product";
-		if (icon === "spark" || /brand/.test(slug)) return "brand";
-		return "custom";
-	}
-	if (icon === "phone" || /mobile|ios|android/.test(slug)) return "mobile_app";
-	if (icon === "window" || /desktop/.test(slug)) return "desktop_app";
-	if (icon === "chart" || /dashboard|finance|kpi|metrics/.test(slug)) return "dashboard";
-	if (icon === "spark" || /(^|-)(app|portal)(-|$)/.test(slug)) return "web_app";
-	if (!icon || icon === "globe" || icon === "page") return "website";
-	return "custom";
-}
-
 export function surfaceLookOf(
 	surface: Pick<SurfaceSummary, "id" | "slug" | "icon" | "archetype" | "kind" | "accentHex">,
 	looks: Readonly<Record<string, SurfaceLook>> = {},
 ): SurfaceLook {
 	const local = looks[surface.id];
 	if (local) return local;
-	const kind = surface.kind && surface.kind !== "custom" ? surface.kind : inferSurfaceKind(surface);
 	return {
-		kind,
+		kind: surfaceLookKind(surface),
 		...(surface.accentHex ? { accent: surface.accentHex } : {}),
 	};
-}
-
-export function surfaceKindEmblem(kind: SurfaceKind): Emblem {
-	return KIND_SPECS[kind].emblem;
-}
-
-export function surfaceKindTint(kind: SurfaceKind): string {
-	return KIND_SPECS[kind].tint;
 }
 
 export function surfaceTint(look: SurfaceLook): string {
@@ -134,8 +112,24 @@ export function surfaceKindSubtitle(kind: SurfaceKind): string {
 	return t(KIND_SPECS[kind].subtitle);
 }
 
+export function surfaceSubtitleOf(surface: Pick<SurfaceSummary, "archetype">, look: Pick<SurfaceLook, "kind">): string {
+	if (look.kind === "dashboard" && surface.archetype === "studio") return t("Sales, money & visitors");
+	return surfaceKindSubtitle(look.kind);
+}
+
 export function isOpsKind(kind: SurfaceKind): boolean {
-	return kind === "inbox" || kind === "money" || kind === "members" || kind === "data" || kind === "files";
+	return kind === "inbox" || kind === "money" || kind === "data" || kind === "files";
+}
+
+export function isAppWorkbenchSurface(
+	surface: Pick<SurfaceSummary, "id" | "sourceKind">,
+	look: Pick<SurfaceLook, "kind">,
+): boolean {
+	return (
+		!surface.id.startsWith("local-") &&
+		surface.sourceKind === "code_repo" &&
+		(look.kind === "web_app" || look.kind === "mobile_app" || look.kind === "desktop_app")
+	);
 }
 
 export function supportsViewportSplit(
@@ -156,9 +150,26 @@ export function opsComposerPlaceholder(kind: SurfaceKind): string {
 			return t("Ask an agent to query, add rows, or update tables…");
 		case "files":
 			return t("Ask an agent to organize, summarize, or create files…");
-		case "members":
-			return t("Ask an agent to invite, update roles, or onboard people…");
 		default:
 			return t("Ask an agent to handle a task here…");
 	}
+}
+
+export function isThetabandCompany(companyName: string): boolean {
+	return /\bthetaband\b/i.test(companyName);
+}
+
+export function slugifySurfaceTitle(title: string, taken: ReadonlySet<string>): string {
+	const raw = title
+		.toLowerCase()
+		.normalize("NFKD")
+		.replace(/[\u0300-\u036f]/g, "")
+		.replace(/[^a-z0-9]+/g, "-")
+		.replace(/^-+|-+$/g, "")
+		.slice(0, 34);
+	const base = raw && /^[a-z0-9]/.test(raw) ? raw : "surface";
+	if (!taken.has(base)) return base;
+	let index = 2;
+	while (taken.has(`${base}-${index}`)) index += 1;
+	return `${base}-${index}`;
 }

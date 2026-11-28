@@ -8,6 +8,7 @@ import {
 	type CloudCodingStorageBinding,
 	cloudCodingSessionLayout,
 	createCloudCodingStorageBinding,
+	UUID_PATTERN,
 } from "@qorpera/contracts";
 import { withTimeoutScope } from "./abort-scope.ts";
 import {
@@ -29,7 +30,6 @@ import {
 } from "./lxd-client.ts";
 import { checkDirectory, code, publish, readRecord, syncDirectory } from "./lxd-office-journal-files.ts";
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const SHA = /^[0-9a-f]{64}$/;
 const NAME = /^[a-z][a-z0-9-]{0,62}$/;
 const MAX_EVENTS = 384;
@@ -90,13 +90,19 @@ const MACHINE_KEYS = [
 ] as const;
 
 export function lxdCodingMachineName(machineId: string): string {
-	if (!UUID.test(machineId)) throw new Error("INVALID_CODING_MACHINE_BINDING");
+	if (!UUID_PATTERN.test(machineId)) throw new Error("INVALID_CODING_MACHINE_BINDING");
 	return `qorpera-coding-machine-${machineId.replaceAll("-", "")}`;
 }
 
 /** The binding in its one canonical key order: `text` is what SQL hashes into
  * the machine's instance digest on its first run authority, so it is the same
  * text every time. */
+export const CODING_MACHINE_BASE_CONFIG: Readonly<Record<string, string>> = Object.freeze({
+	"boot.mode": "uefi-secureboot",
+	"boot.autostart": "false",
+	"security.devlxd": "false",
+});
+
 export function lxdCodingMachinePlan(value: LxdCodingMachineBinding): {
 	binding: Readonly<LxdCodingMachineBinding>;
 	text: string;
@@ -110,7 +116,7 @@ export function lxdCodingMachinePlan(value: LxdCodingMachineBinding): {
 		Object.keys(value).sort().join() !== [...MACHINE_KEYS].sort().join() ||
 		value.schema !== "qorpera.lxd-coding-machine/v1" ||
 		![value.machineId, value.companyId, value.environmentId, value.memberUserId].every(
-			(id) => typeof id === "string" && UUID.test(id),
+			(id) => typeof id === "string" && UUID_PATTERN.test(id),
 		) ||
 		typeof value.providerId !== "string" ||
 		!/^[a-z][a-z0-9_-]{0,63}$/.test(value.providerId) ||
@@ -141,9 +147,7 @@ export function lxdCodingMachinePlan(value: LxdCodingMachineBinding): {
 			profiles: [],
 			source: { type: "image", fingerprint: binding.imageFingerprint },
 			config: {
-				"boot.mode": "uefi-secureboot",
-				"boot.autostart": "false",
-				"security.devlxd": "false",
+				...CODING_MACHINE_BASE_CONFIG,
 				"limits.cpu": String(binding.cpus),
 				"limits.memory": String(binding.memoryBytes),
 				"user.qorpera.schema": binding.schema,
@@ -245,7 +249,7 @@ export function assertLxdCodingMachineInstance(
 		}
 		const match = SESSION_DEVICE.exec(name);
 		const workerId = match ? workerOf(match[2]) : "";
-		if (!UUID.test(workerId)) throw new Error("CODING_MACHINE_DRIFTED");
+		if (!UUID_PATTERN.test(workerId)) throw new Error("CODING_MACHINE_DRIFTED");
 		sessions.add(workerId);
 	}
 	for (const name of Object.keys(request.devices))
@@ -291,7 +295,7 @@ export function checkCodingMachineReceipt(
 		receipt.instanceSha256 !== expected.instanceSha256 ||
 		receipt.intent !== expected.intent ||
 		(expected.workerId !== undefined && receipt.workerId !== expected.workerId) ||
-		(receipt.workerId !== null && (typeof receipt.workerId !== "string" || !UUID.test(receipt.workerId))) ||
+		(receipt.workerId !== null && (typeof receipt.workerId !== "string" || !UUID_PATTERN.test(receipt.workerId))) ||
 		(receipt.guestUid !== null &&
 			(!Number.isSafeInteger(receipt.guestUid) ||
 				Number(receipt.guestUid) < 1000 ||
@@ -300,7 +304,7 @@ export function checkCodingMachineReceipt(
 		Number(receipt.validForMs) < 1 ||
 		Number(receipt.validForMs) > 5000 ||
 		typeof receipt.nodeId !== "string" ||
-		!UUID.test(receipt.nodeId) ||
+		!UUID_PATTERN.test(receipt.nodeId) ||
 		!Number.isSafeInteger(receipt.nodeVersion) ||
 		Number(receipt.nodeVersion) < 1
 	)
@@ -388,6 +392,9 @@ interface Event {
 type Client = Pick<LxdTrackedClient, "getInstance" | "submitInstanceOperation" | "inspectInstanceOperation"> &
 	Partial<LxdImageClient>;
 export type CodingMachineDesiredState = "running" | "stopped" | "deleted";
+export interface CodingMachineStandbyClaim {
+	readonly operationId: string;
+}
 export interface CodingMachineReconcileOptions {
 	plan: CodingMachineJournalPlan;
 	/** Existing persistent service-owned physical 0700 root, outside the VM. */
@@ -397,8 +404,14 @@ export interface CodingMachineReconcileOptions {
 	/** Fresh SQL authority for this effect's intent (run, stop or delete; rebuild for a run's rebuild). */
 	authorize(intent: CodingMachineIntent, signal: AbortSignal): Promise<unknown>;
 	signal: AbortSignal;
+	cancel?: AbortSignal;
 	/** The node's agent plug (default: its plug tool), for a plan with an agent card. */
 	plug?: AgentPlug;
+	claimStandby?: (
+		project: string,
+		request: LxdCreateInstanceRequest,
+		signal: AbortSignal,
+	) => Promise<CodingMachineStandbyClaim | null>;
 	/** A member's machine that LXD shows stopped after its settled start: called
 	 * once that stop is written down and before anything else is done to the
 	 * machine (a start, a delete, or waiting for an operator), each time it is
@@ -435,9 +448,32 @@ export interface CodingMachineReconcileResult {
 	machineId: string;
 	instanceName: string;
 	instanceSha256: string;
+	pendingOperationId?: string;
 	/** recovery-required after an effect LXD refused at its submission: LXD's HTTP status. LXD's whole answer is written
 	 * down next to the journal (recordDispatchError). */
 	lxdStatus?: number;
+}
+
+export async function waitPendingLxdOperation(
+	client: Pick<LxdTrackedClient, "inspectInstanceOperation" | "waitForInstanceOperation">,
+	reference: { readonly project: string; readonly instanceName: string; readonly operationId?: string },
+	signal: AbortSignal,
+	waitSeconds = 15,
+): Promise<boolean> {
+	if (!reference.operationId || !client.waitForInstanceOperation) return false;
+	const started = performance.now();
+	try {
+		const state = await client.waitForInstanceOperation(
+			{ project: reference.project, instanceName: reference.instanceName, operationId: reference.operationId },
+			waitSeconds,
+			signal,
+		);
+		if (state !== "pending") return true;
+		return performance.now() - started >= 250;
+	} catch (error) {
+		if (signal.aborted) throw error;
+		return error instanceof Error && error.message === "LXD_OPERATION_UNKNOWN";
+	}
 }
 
 /** An error's fixed code (`CODE`, an abort by its name), else UNCLASSIFIED: never its free text. */
@@ -668,7 +704,7 @@ async function readEvents(
 				!(selfStops && prior.action === "start" && prior.state === "succeeded")) ||
 			prior.kind !== "settled" ||
 			(prior.state !== "succeeded" && prior.state !== "failed") ||
-			!UUID.test(prior.operationId ?? "")
+			!UUID_PATTERN.test(prior.operationId ?? "")
 		)
 			throw new Error("CODING_MACHINE_CHECKPOINT_INVALID");
 		activeRoot = nextRoot;
@@ -701,7 +737,7 @@ async function readEvents(
 			event.kind !== ["dispatch", "accepted", "settled"][phase] ||
 			(phase === 0
 				? event.operationId !== null
-				: typeof event.operationId !== "string" || !UUID.test(event.operationId)) ||
+				: typeof event.operationId !== "string" || !UUID_PATTERN.test(event.operationId)) ||
 			(phase !== 2 ? event.state !== null : !["succeeded", "failed"].includes(event.state as string)) ||
 			(phase === 2 && event.operationId !== previous?.operationId)
 		)
@@ -758,7 +794,7 @@ export async function codingMachineLastStart(
 		if (!event || sha(record.bytes) !== after.previousSha256 || event.sequence !== after.sequence - 1)
 			throw new Error("CODING_MACHINE_JOURNAL_INVALID");
 		if (started(event)) {
-			if (!UUID.test(event.operationId ?? "")) throw new Error("CODING_MACHINE_JOURNAL_INVALID");
+			if (!UUID_PATTERN.test(event.operationId ?? "")) throw new Error("CODING_MACHINE_JOURNAL_INVALID");
 			return event.operationId as string;
 		}
 		after = event;
@@ -769,7 +805,7 @@ export async function codingMachineLastStart(
 
 const DROPPED_START_SCHEMA = "qorpera.coding-machine-dropped-start/v1";
 const droppedStart = (startOperationId: string) => {
-	if (!UUID.test(startOperationId)) throw new Error("CODING_MACHINE_JOURNAL_INVALID");
+	if (!UUID_PATTERN.test(startOperationId)) throw new Error("CODING_MACHINE_JOURNAL_INVALID");
 	return `dropped-start-${startOperationId}.json`;
 };
 
@@ -833,7 +869,7 @@ export async function recordCodingMachineDisk(
 	plan: CodingMachineJournalPlan,
 	operationId: string,
 ): Promise<void> {
-	if (!UUID.test(operationId)) throw new Error("CODING_MACHINE_JOURNAL_INVALID");
+	if (!UUID_PATTERN.test(operationId)) throw new Error("CODING_MACHINE_JOURNAL_INVALID");
 	const root = join(journalRoot, plan.journalName);
 	await checkDirectory(root);
 	const temporary = join(root, `.write-${randomUUID()}`);
@@ -873,7 +909,7 @@ export async function codingMachineDisk(journalRoot: string, plan: CodingMachine
 	const operationId = (value as { operationId?: unknown } | null)?.operationId;
 	if (
 		typeof operationId !== "string" ||
-		!UUID.test(operationId) ||
+		!UUID_PATTERN.test(operationId) ||
 		!isDeepStrictEqual(value, { schema: DISK_SCHEMA, operationId })
 	)
 		throw new Error("CODING_MACHINE_JOURNAL_INVALID");
@@ -985,7 +1021,7 @@ export async function reconcileCodingMachine(
 			state = seen;
 		}
 		signal.throwIfAborted();
-		if (state === "pending") return result("pending");
+		if (state === "pending") return { ...result("pending"), pendingOperationId: tail.operationId as string };
 		if (state !== "succeeded" && state !== "failed") return result("recovery-required");
 		await append({ action: tail.action, kind: "settled", operationId: tail.operationId, state });
 		current = await readEvents(root, plan.binding, plan.disposable === true, plan.selfStops === true);
@@ -1137,6 +1173,7 @@ export async function reconcileCodingMachine(
 		return result("pending");
 	}
 	if (current.events.length > MAX_RETAINED_EVENTS - 3) throw new Error("CODING_MACHINE_JOURNAL_FULL");
+	options.cancel?.throwIfAborted();
 	// An agent road machine is plugged in right before each create (the old instance, if any, is gone): the plug
 	// gives the MAC its card carries. Before the fresh authority, so the plug's time costs none of it. A plug that
 	// is never followed by a create (another process won the dispatch) is the same entry again for that winner.
@@ -1174,6 +1211,7 @@ export async function reconcileCodingMachine(
 			throw new Error("CODING_MACHINE_IMAGE_GONE");
 		options.signal.throwIfAborted();
 	}
+	options.cancel?.throwIfAborted();
 	// Fresh authority immediately before irreversible dispatch; journal CAS
 	// chooses one winner across processes. A crash after claiming is unknown.
 	signal = await authorize(action === "rebuild" ? "rebuild" : intent);
@@ -1182,11 +1220,28 @@ export async function reconcileCodingMachine(
 	let operationId: string;
 	try {
 		signal.throwIfAborted();
+		if (action === "create" && options.claimStandby && request) {
+			const claimed = await options.claimStandby(plan.project, request, signal);
+			if (claimed) {
+				if (!UUID_PATTERN.test(claimed.operationId)) throw new Error("CODING_MACHINE_OPERATION_UNBOUND");
+				current = await readEvents(root, plan.binding, plan.disposable === true, plan.selfStops === true);
+				tail = current.events.at(-1);
+				if (tail?.kind !== "dispatch" || tail.action !== "create")
+					throw new Error("CODING_MACHINE_JOURNAL_CONFLICT");
+				await append({ action: "create", kind: "accepted", operationId: claimed.operationId, state: null });
+				current = await readEvents(root, plan.binding, plan.disposable === true, plan.selfStops === true);
+				await append({
+					action: "create",
+					kind: "settled",
+					operationId: claimed.operationId,
+					state: "succeeded",
+				});
+				options.signal.throwIfAborted();
+				return result("pending");
+			}
+		}
 		const reference = await options.client.submitInstanceOperation(
 			plan.project,
-			// The machine holds no state of its own (every session's work is on the
-			// NAS): power it off; a guest that ignores the shutdown request would
-			// otherwise keep its place on the node until an operator stepped in.
 			action === "create"
 				? { action, request: request as LxdCreateInstanceRequest }
 				: action === "stop"
@@ -1199,7 +1254,7 @@ export async function reconcileCodingMachine(
 		if (
 			reference.project !== plan.project ||
 			reference.instanceName !== plan.name ||
-			!UUID.test(reference.operationId)
+			!UUID_PATTERN.test(reference.operationId)
 		)
 			throw new Error("CODING_MACHINE_OPERATION_UNBOUND");
 		operationId = reference.operationId;
@@ -1218,5 +1273,59 @@ export async function reconcileCodingMachine(
 	if (tail?.kind !== "dispatch" || tail.action !== action) throw new Error("CODING_MACHINE_JOURNAL_CONFLICT");
 	await append({ action, kind: "accepted", operationId, state: null });
 	options.signal.throwIfAborted();
-	return result("pending");
+	return { ...result("pending"), pendingOperationId: operationId };
+}
+
+export async function settleAcceptedCodingMachine(options: {
+	plan: CodingMachineJournalPlan;
+	journalRoot: string;
+	client: Pick<LxdTrackedClient, "inspectInstanceOperation">;
+	signal: AbortSignal;
+}): Promise<"settled" | "pending" | "none" | "unsettled"> {
+	options.signal.throwIfAborted();
+	if (resolve(options.journalRoot) !== options.journalRoot) throw new Error("CODING_MACHINE_JOURNAL_UNSAFE");
+	await checkDirectory(options.journalRoot);
+	const root = join(options.journalRoot, options.plan.journalName);
+	let current: Awaited<ReturnType<typeof readEvents>>;
+	try {
+		await checkDirectory(root);
+		current = await readEvents(
+			root,
+			options.plan.binding,
+			options.plan.disposable === true,
+			options.plan.selfStops === true,
+		);
+	} catch (error) {
+		if (code(error, "ENOENT")) return "none";
+		throw error;
+	}
+	const tail = current.events.at(-1) ?? current.prior;
+	if (tail?.kind !== "accepted") return "none";
+	let state: "pending" | "succeeded" | "failed";
+	try {
+		state = await options.client.inspectInstanceOperation(
+			{ project: options.plan.project, instanceName: options.plan.name, operationId: tail.operationId as string },
+			options.signal,
+		);
+	} catch (error) {
+		if (options.signal.aborted) throw error;
+		return "unsettled";
+	}
+	options.signal.throwIfAborted();
+	if (state === "pending") return "pending";
+	if (state !== "succeeded" && state !== "failed") return "unsettled";
+	if (current.events.length >= MAX_RETAINED_EVENTS) return "unsettled";
+	await publish(
+		current.root,
+		`${String(current.events.length).padStart(6, "0")}.json`,
+		encode({
+			sequence: current.events.length,
+			previousSha256: current.previousSha256,
+			action: tail.action,
+			kind: "settled",
+			operationId: tail.operationId,
+			state,
+		}),
+	);
+	return "settled";
 }

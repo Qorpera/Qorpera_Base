@@ -2670,6 +2670,57 @@ used-up login until its reset, with nothing in the thread to say so. Now:
 - This replaces the 2026-11-05 amendment's "one already waiting stays on its
   login" for the member's own posts.
 
+2026-11-23 amendment: notes between members in a surface session (founder, 23
+November 2026: "yes to all five, build it"; migration 20260930866000). Members
+who share a session can now write to each other there without waking its agent:
+
+- A note (`qorpera_surface_session_note`) is a session message of the kind
+  `note`, from its member to one to sixteen named members of the same company,
+  never the author. It never changes the session: no queue, no wake, no lease,
+  no turn requester, so no login pays for it.
+- A note is never part of a turn's input. Every reader of member messages for a
+  turn (the coding follow-up, the images of a turn) reads the kind `member` only,
+  and the conversation `qorpera_native_surface_read_session_turn` gives a folder
+  turn (20260930872000) reads the kinds `member` and `session` only.
+- Each member named has it unseen until they open that session
+  (`qorpera_surface_unseen_notes`, `qorpera_surface_notes_seen`); only the
+  member's own notes are listed or marked.
+- Session reads show whose turn the session is on (`turnRequestedByUserId`, the
+  turn requester of the amendment below) and each note's recipients (`noteTo`).
+
+2026-11-23 amendment: a member's reply in a surface session is their own turn
+(founder, 23 November 2026: "it runs on each members login"; migration
+20260930862000). Any member may reply in any surface session, and until now every
+turn was requested by and paid with the session's starter. Now:
+
+- A reply records its member as the session's turn requester
+  (`turn_requested_by_user_id`). The next turn, and the follow-up work it starts,
+  is requested by that member and paid by their own login, as for posts in an
+  agent's thread above. A session nobody has replied to keeps its starter.
+- A member with no login that can pay (in a coding-backed session: none for the
+  session's coding harness) is refused at the reply ("Connect a model
+  account in Settings → AI subscriptions to reply"); the reply is not kept and
+  nobody else's login is used.
+- In a coding-backed session where coding is not available (no enabled
+  executor, or the executor no longer offers the session's harness), the reply
+  is not refused here: what follows is as before this amendment, and no
+  coding turn starts, so no login pays.
+- A reply makes the turn a member turn even in a session an agent started, so it
+  runs without unattended permission, like the member's own posts.
+- A coding-backed session's worker follows the replier: its owner, requester and
+  sponsor move to the replier from that reply's turn until the next reply. A
+  worker that is running is cancelled by the reply first (20260930860000), so no
+  running work changes payer. This supersedes, for surface sessions only, "nobody
+  but its owner moves it" (2026-11-03): a teammate's reply moves the worker to
+  that teammate.
+- A surface-session wake's run reads its member-turn authority from the wake
+  itself (`memberInitiated` and its requester, fixed when the wake was made),
+  never from the session's latest reply. A coding worker-dispatch run still reads
+  the session's current turn requester; a reply cancels that worker first, so no
+  running coding work changes authority.
+- An agent-started session with no reply still falls back to the Co-Founder's
+  creator, then the owner. That is unchanged and open.
+
 2026-11-18 amendment: a full reading holds an account by itself (founder, 18
 November 2026: "Yes, build it"; migration 20260930807000). On 18 Nov a member
 deleted a company, and with it the only usage-limit signals of their account
@@ -2788,6 +2839,34 @@ Routines follow the same rule (migration 20260930095000):
 
 Still open: a coding worker's payer still chooses among the member's logins
 (until coding runs on folder-v2, C3, the 2026-10-01 coding rule above holds).
+
+2026-11-23 amendment: a surface automation is paid by its owner (founder, 23
+November 2026, multiplayer in place: "yes to all five, build it"; migration
+20260930868000). Until now an automation's run had no requester and fell to the
+Co-Founder's creator, then the company's oldest owner. Now:
+
+- Each surface automation is owned by one member who is not a viewer, or by
+  nobody. A member's new automation is theirs; one an agent or the platform
+  makes is the member's who started the company, who paid for it before.
+- A run it starts (its surface session) is requested by its owner and paid by
+  the owner's login, the one the first-choice order picks for new work of
+  theirs. That session keeps that requester until it ends: a later hand-over
+  does not move it, and when its member leaves or becomes a viewer before it is
+  queued to run, it does not run on anyone else's login.
+- An automation nobody owns, or whose owner has no login that can pay, does not
+  run: its time passes, it shows that it needs attention, and no other login
+  is used.
+- Its owner, or an owner or admin, hands it over by an offer the teammate
+  answers; one open offer at a time, which its owner or the offerer can take
+  back. Yes moves it; no leaves it. Anyone who is not a viewer takes an
+  automation nobody owns at once. A member who leaves or becomes a viewer
+  leaves their automations with nobody, and the open offers that name them are
+  void.
+- An automation aimed at a coding-backed surface pays with its owner's coding
+  login that may work while they are away; with none, it does not run either.
+- A member's reply in an automation's session follows the surface-session
+  rule for replies (20260930862000): it is requested by and paid with the
+  replier's own login. Legacy routines keep their payer as above.
 
 ## 18. Short constitution
 
@@ -4862,7 +4941,13 @@ complete section 16.3's listener triggers and section 11.5's broker. Design:
    platform creates `hooks/` with the first saved event, as it creates `code/`
    when coding starts (5.6), and only the platform adds or changes files
    under it; agents and members read them, and owners and admins may delete
-   them. Otherwise they stay until the company is deleted.
+   them. Otherwise they stay until the company is deleted. Amended 17
+   November 2026 (founder: "we need to build support for users to bring in
+   their emails", "Yes, build it"; item 9's Google mailboxes): the deliveries
+   of a company's Google mailbox, with their body and headers, and its
+   threads are kept as long as the company keeps that mailbox's record, also
+   after Remove, until the company is deleted; they are the mail the member
+   brought in, which Gmail itself keeps.
 7. **Today's routines take the trigger too.** Event wakes are added to the
    routine rows of `snapshot-v1` companies before the clean reset, and hooks
    exist for those companies (item 2), although new company state otherwise
@@ -4925,6 +5010,43 @@ complete section 16.3's listener triggers and section 11.5's broker. Design:
    answers an email that was sent automatically, since a person replying
    starts no mail loop, and it never says it is an automatic response.
    Mail for one of the company's accounts on a site is not answered.
+
+   A member's Google mail is a company mailbox too (founder, 17 November
+   2026: "we need to build support for users to bring in their emails", and
+   to the drawn design, "Yes, build it"; migration `20260930927000`). It
+   amends this item where it says a mailbox is an address on the platform's
+   mail domain, that only the platform's mail door fills it, and that only
+   the platform's sender sends. An owner or admin connects the Google
+   account once (or links a company Gmail connection already stored in
+   Settings → Company connections); the mailbox's address is the one Google
+   names, one live Google mailbox per address across the platform. Who fills
+   it: the company's own vault (the secret broker), which alone holds the
+   Google sign-in, reads Gmail with it and hands each message to the same
+   mail door, keyed by the Gmail message so it is stored once; no one else
+   reaches that mailbox through the door, and outside mail to its inner
+   name on the platform's domain is unknown. Mail from before the
+   connection (the first import, at most 50,000 messages) is stored but
+   wakes no routine and is not counted against the company's hourly intake;
+   mail that arrives after it is a received email like any other, with two
+   quiet exceptions that are stored the same way as the first import and
+   wake nothing: mail recovered when Gmail no longer keeps the change list
+   since the vault's last mark (the newest messages, read again from the
+   top), and mail that arrived while the address was removed, brought in
+   when the same company connects it again (newest first, until mail that is
+   already here; an import that Remove interrupted then goes on where it
+   stopped, quietly too, under its own 50,000). After such a reconnect only
+   mail newer than the moment its gap walk began arrives as new mail. Who
+   sends: email from a Google address, an agent's or a member's, leaves
+   through Gmail from the vault, from that address, in the thread it
+   answers; nothing else sends it. Everything else of this item holds for a
+   Google address: the sending switch (switched off, nothing leaves through
+   Gmail either), never to the company's own mailboxes (its Google
+   addresses included), never as if from Qorpera, the AI line and the
+   automatic review for an agent's email, and the company's limits counted
+   together with all its other email. It carries no attached files. Remove
+   ends a mailbox-owned Google sign-in while leaving a linked Settings
+   company Gmail connection active; the mail brought in stays with the
+   company.
 
 Section 21, item 33, is the event-wake acceptance item.
 
@@ -6242,7 +6364,9 @@ the proofs and the list of documents, is
      they may already read. The first scope is exactly two pages:
      - **Mailbox:** the company's chosen mail source, its threads and messages, and the mail actions and protections
        that already exist. In this rebuild the source is the company's own mail addresses; a connected outside
-       mailbox as a source is deferred;
+       mailbox as a source is deferred. Amended 17 November 2026 (founder: "we need to build support for users to
+       bring in their emails", "Yes, build it"): a member's Google mail is such a source, as a company mailbox the
+       vault fills and sends from (section 17, item 9);
      - **Member-to-agent ownership:** who owns or supervises which agent, with the consent, transfer and departure
        handling that keep it right.
    - The member sets only the page's allowed activation and source fields. It is not a general data binding editor.
@@ -7409,6 +7533,20 @@ the founder there was no way forward but Qorpera's support.
    and the worker's run carries that message on as its request. Its
    sentence that a card's answer never lets the agent repeat the action goes: the denial's last sentence already says
    so. Not retrying, rewording or reaching it another way stands.
+
+### 2026-11-23 amendment: asking a teammate to publish
+
+> The founder, 23 November 2026, on the multiplayer-in-place design ("Ask Sofie" before publishing): "yes to all five,
+> build it". It goes live with migration `20260930867000`; no runtime bundle.
+
+1. **An ask grants nothing.** A member who may publish a surface (not a viewer) may ask one other member who may
+   publish it. The ask is a request on the surface, not authority: the asked member's yes is her own publish, checked
+   as her own Publish is, and never runs as the asker.
+2. **One at a time.** A surface holds one ask; a new one replaces it. The asked member's no keeps it, marked, for the
+   asker to read until the asker clears it or asks again.
+3. **It closes by itself.** Anyone's publish closes it when it starts, and so does a surface with nothing left to
+   publish, and so does the asked member leaving the company or becoming a viewer. With Auto-publish on there is
+   nothing to ask. While an ask waits, nobody else asks over it from the publish window.
 
 ## 20. Enforcement matrix
 

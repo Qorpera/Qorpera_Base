@@ -6,7 +6,7 @@ minimum_password_length = 8
 [auth.email]
 enable_confirmations = true
 max_frequency = "1m0s"
-otp_length = 6
+otp_length = 8
 
 [auth.email.notification.password_changed]
 enabled = true
@@ -18,10 +18,6 @@ enroll_enabled = true
 verify_enabled = true
 
 [functions.profile-invitation-email]
-verify_jwt = false
-
-# Called by pg_cron with a Supabase secret key, which it checks itself (like the invitation worker).
-[functions.computer-hour-notices]
 verify_jwt = false
 
 # The cleanup worker accepts a modern non-JWT Supabase secret key through its

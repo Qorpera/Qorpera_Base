@@ -267,6 +267,173 @@ const GITHUB: CloudConnectorDefinition = {
 			},
 			recipe: "GET /user (when owner is given); POST /user/repos or POST /orgs/{owner}/repos",
 		},
+		{
+			id: "list_pull_requests",
+			version: 1,
+			toolName: "github_list_pull_requests",
+			effect: "read",
+			description:
+				"List pull requests in a repository, optionally filtered by state (open, closed, all), head branch, or base branch.",
+			inputSchema: {
+				type: "object",
+				properties: {
+					owner,
+					repository,
+					state: {
+						type: "string",
+						description: "Filter by pull request state (default open).",
+						enum: ["open", "closed", "all"],
+					},
+					head: {
+						type: "string",
+						description: "Optional head branch filter in 'owner:branch' or branch form.",
+						minLength: 1,
+						maxLength: 256,
+					},
+					base: {
+						type: "string",
+						description: "Optional base branch name filter.",
+						minLength: 1,
+						maxLength: 200,
+					},
+					limit: {
+						type: "integer",
+						description: "Maximum pull requests to return (default 20).",
+						minimum: 1,
+						maximum: 50,
+					},
+				},
+				required: ["owner", "repository"],
+				additionalProperties: false,
+			},
+			recipe: "GET /repos/{owner}/{repo}/pulls?state=<state>&head=<head>&base=<base>&per_page=<limit>",
+		},
+		{
+			id: "create_pull_request",
+			version: 1,
+			toolName: "github_create_pull_request",
+			effect: "write",
+			description:
+				"Open a new pull request in a repository from head branch into base branch. Visible to everyone with access to the repository.",
+			inputSchema: {
+				type: "object",
+				properties: {
+					owner,
+					repository,
+					title: { type: "string", description: "Pull request title.", minLength: 1, maxLength: 256 },
+					head: { type: "string", description: "Branch containing the changes.", minLength: 1, maxLength: 256 },
+					base: { type: "string", description: "Target branch to merge into.", minLength: 1, maxLength: 200 },
+					body: { type: "string", description: "Pull request description in Markdown.", maxLength: 20_000 },
+					draft: { type: "boolean", description: "Open as a draft pull request when true." },
+				},
+				required: ["owner", "repository", "title", "head", "base"],
+				additionalProperties: false,
+			},
+			recipe: "POST /repos/{owner}/{repo}/pulls",
+		},
+		{
+			id: "update_pull_request",
+			version: 1,
+			toolName: "github_update_pull_request",
+			effect: "write",
+			description:
+				"Update an existing pull request's title, body, base branch, or state (open or closed). Does not merge pull requests.",
+			inputSchema: {
+				type: "object",
+				properties: {
+					owner,
+					repository,
+					number: issueNumber,
+					title: { type: "string", description: "Updated pull request title.", minLength: 1, maxLength: 256 },
+					body: {
+						type: "string",
+						description: "Updated pull request description in Markdown.",
+						maxLength: 20_000,
+					},
+					state: {
+						type: "string",
+						description: "Set pull request state to open or closed.",
+						enum: ["open", "closed"],
+					},
+					base: { type: "string", description: "Updated target base branch.", minLength: 1, maxLength: 200 },
+				},
+				required: ["owner", "repository", "number"],
+				additionalProperties: false,
+			},
+			recipe: "PATCH /repos/{owner}/{repo}/pulls/{number}",
+		},
+		{
+			id: "list_pull_request_reviews",
+			version: 1,
+			toolName: "github_list_pull_request_reviews",
+			effect: "read",
+			description: "List reviews submitted on a pull request: reviewer, state, commit SHA, timestamp, and summary.",
+			inputSchema: {
+				type: "object",
+				properties: {
+					owner,
+					repository,
+					number: issueNumber,
+					limit: {
+						type: "integer",
+						description: "Maximum reviews to return (default 20).",
+						minimum: 1,
+						maximum: 50,
+					},
+				},
+				required: ["owner", "repository", "number"],
+				additionalProperties: false,
+			},
+			recipe: "GET /repos/{owner}/{repo}/pulls/{number}/reviews?per_page=<limit>",
+		},
+		{
+			id: "list_check_runs",
+			version: 1,
+			toolName: "github_list_check_runs",
+			effect: "read",
+			description:
+				"List CI check runs for a branch, tag, or commit SHA in a repository: name, status, conclusion, and details link.",
+			inputSchema: {
+				type: "object",
+				properties: {
+					owner,
+					repository,
+					ref: { type: "string", description: "Commit SHA, branch name, or tag.", minLength: 1, maxLength: 256 },
+					limit: {
+						type: "integer",
+						description: "Maximum check runs to return (default 30).",
+						minimum: 1,
+						maximum: 100,
+					},
+				},
+				required: ["owner", "repository", "ref"],
+				additionalProperties: false,
+			},
+			recipe: "GET /repos/{owner}/{repo}/commits/{ref}/check-runs?per_page=<limit>",
+		},
+		{
+			id: "list_branches",
+			version: 1,
+			toolName: "github_list_branches",
+			effect: "read",
+			description: "List branches in a repository with each branch's head commit SHA and protection status.",
+			inputSchema: {
+				type: "object",
+				properties: {
+					owner,
+					repository,
+					limit: {
+						type: "integer",
+						description: "Maximum branches to return (default 30).",
+						minimum: 1,
+						maximum: 100,
+					},
+				},
+				required: ["owner", "repository"],
+				additionalProperties: false,
+			},
+			recipe: "GET /repos/{owner}/{repo}/branches?per_page=<limit>",
+		},
 	],
 };
 
@@ -310,6 +477,8 @@ const GMAIL: CloudConnectorDefinition = {
 		provider: "google",
 		scopes: [
 			"https://www.googleapis.com/auth/gmail.readonly",
+			"https://www.googleapis.com/auth/gmail.modify",
+			"https://www.googleapis.com/auth/gmail.settings.basic",
 			"https://www.googleapis.com/auth/gmail.send",
 			"https://www.googleapis.com/auth/gmail.compose",
 			GOOGLE_EMAIL_SCOPE,
@@ -501,6 +670,121 @@ const GMAIL: CloudConnectorDefinition = {
 			},
 			recipe:
 				"GET /gmail/v1/users/me/messages/{reply_to_message_id}?format=metadata (when replying); POST /gmail/v1/users/me/messages/send",
+		},
+		{
+			id: "list_messages",
+			version: 1,
+			toolName: "gmail_list_messages",
+			effect: "read",
+			description:
+				"List or search Gmail messages with pagination and optional label filters (such as INBOX, STARRED, TRASH, SPAM, or UNREAD). Returns sender, recipients, subject, date, labels, is_starred, parsed unsubscribe options, snippet, and next_page_token.",
+			inputSchema: {
+				type: "object",
+				properties: {
+					query: {
+						type: "string",
+						description: "Optional Gmail search query.",
+						maxLength: 512,
+					},
+					label_ids: {
+						type: "array",
+						description: "Optional Gmail label ids to require, such as ['INBOX'], ['STARRED'], or ['TRASH'].",
+						items: { type: "string", minLength: 1, maxLength: 64 },
+						maxItems: 10,
+					},
+					include_spam_trash: {
+						type: "boolean",
+						description: "Include messages in Spam and Trash (default false).",
+					},
+					page_token: {
+						type: "string",
+						description: "next_page_token from an earlier gmail_list_messages call.",
+						minLength: 1,
+						maxLength: 256,
+					},
+					limit: {
+						type: "integer",
+						description: "Maximum messages to return per page (default 25, max 50).",
+						minimum: 1,
+						maximum: 50,
+					},
+				},
+				additionalProperties: false,
+			},
+			recipe:
+				"GET /gmail/v1/users/me/messages?q=<query>&labelIds=<label_ids>&includeSpamTrash=<bool>&pageToken=<page_token>&maxResults=<limit>; GET /gmail/v1/users/me/messages/{id}?format=metadata",
+		},
+		{
+			id: "update_messages",
+			version: 1,
+			toolName: "gmail_update_messages",
+			effect: "write",
+			description:
+				"Perform reversible inbox actions on up to 50 Gmail messages at once: trash, untrash, archive (remove from Inbox), move_to_inbox, star, unstar, mark_read, mark_unread, or spam. Messages moved to Trash stay recoverable in Gmail Trash for 30 days (permanent deletion is not offered). Requires reconnecting older Gmail connections to grant modify access.",
+			inputSchema: {
+				type: "object",
+				properties: {
+					message_ids: {
+						type: "array",
+						description: "Gmail message ids to update (1 to 50).",
+						items: { type: "string", minLength: 1, maxLength: 64 },
+						minItems: 1,
+						maxItems: 50,
+					},
+					action: {
+						type: "string",
+						description: "Reversible action to apply to all listed messages.",
+						enum: [
+							"trash",
+							"untrash",
+							"archive",
+							"move_to_inbox",
+							"star",
+							"unstar",
+							"mark_read",
+							"mark_unread",
+							"spam",
+						],
+					},
+				},
+				required: ["message_ids", "action"],
+				additionalProperties: false,
+			},
+			recipe:
+				"POST /gmail/v1/users/me/messages/{id}/trash or /untrash (for trash/untrash); POST /gmail/v1/users/me/messages/batchModify (for archive/move_to_inbox/star/unstar/mark_read/mark_unread/spam)",
+		},
+		{
+			id: "block_sender",
+			version: 1,
+			toolName: "gmail_block_sender",
+			effect: "write",
+			description:
+				"Block or unblock an email sender (exact email address or @domain) in Gmail by creating or removing a filter that automatically sends future messages from that sender to Trash and removes them from Inbox. Optionally moves up to 50 existing messages from that sender to Trash (default true). Requires reconnecting older Gmail connections to grant Gmail settings and modify access.",
+			inputSchema: {
+				type: "object",
+				properties: {
+					sender: {
+						type: "string",
+						description: "Email address (news@example.com) or domain (@example.com) to block or unblock.",
+						minLength: 3,
+						maxLength: 254,
+					},
+					unblock: {
+						type: "boolean",
+						description:
+							"When true, removes matching Gmail block filters for this sender instead of blocking (default false).",
+					},
+					trash_existing: {
+						type: "boolean",
+						description:
+							"When blocking, also move up to 50 existing non-trashed messages from this sender to Trash (default true).",
+					},
+				},
+				required: ["sender"],
+				additionalProperties: false,
+			},
+			recipe:
+				"GET /gmail/v1/users/me/settings/filters; POST or DELETE /gmail/v1/users/me/settings/filters; GET /gmail/v1/users/me/messages?q=from:<sender> and POST /gmail/v1/users/me/messages/{id}/trash (when trash_existing is not false)",
 		},
 	],
 };

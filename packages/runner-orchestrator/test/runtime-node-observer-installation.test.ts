@@ -1,15 +1,15 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { officeDigest } from "../src/lxd-office-image-provenance.ts";
-import { officeInstallHash } from "../src/lxd-office-installation.ts";
 import {
 	NODE_OBSERVER_INSTALL_ARTIFACTS,
+	officeInstallHash,
 	parseNodeObserverInstallationManifest,
 	parseNodeObserverInstallationSpec,
 	validateNodeObserverInstallationDocuments,
 } from "../src/runtime-node-observer-installation.ts";
 
-const ca = readFileSync(new URL("../../../deploy/cloud-secret-broker/supabase-prod-ca-2021.crt", import.meta.url));
+const ca = readFileSync(new URL("../../runtime/test/fixtures/test-ca.crt", import.meta.url));
 function fixture() {
 	const policy = {
 		schema: "qorpera.runtime-node-inventory-policy/v1",

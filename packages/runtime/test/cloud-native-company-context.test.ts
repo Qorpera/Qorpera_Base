@@ -13,7 +13,6 @@ import {
 	CLOUD_WAKE_TOOLS,
 	type CloudCompanyContextSource,
 	type CloudNativeCompanyContext,
-	type CloudNativeConversationTree,
 	cloudAgentFolderPlace,
 	cloudClaudeChoiceInstructions,
 	cloudCompanyContextTool,
@@ -616,57 +615,15 @@ it("shows the changes waiting for review just before the skills, only when the r
 		composeCloudNativeCompanyPrompt(context, null, undefined, undefined, undefined, undefined, proposals),
 	);
 	expect(prompt.proposals).toEqual(proposals);
-	expect(Object.keys(prompt).slice(-4)).toEqual(["proposals", "skills", "memory", "hireOverlay"]);
+	const proposalKeys = Object.keys(prompt);
+	expect(proposalKeys.indexOf("proposals")).toBeGreaterThan(proposalKeys.indexOf("hireOverlay"));
+	expect(proposalKeys.indexOf("observedAt")).toBeGreaterThan(proposalKeys.indexOf("proposals"));
 	expect(JSON.parse(composeCloudNativeCompanyPrompt(context))).not.toHaveProperty("proposals");
 	const instructions = compileCloudNativeCompanyInstructions(context);
 	expect(instructions).toContain(
 		"\n# Changes waiting for review\nproposals lists changes you saved from a machine or coding session",
 	);
 	expect(instructions).toContain("never present a waiting proposal as done.");
-});
-
-it("keeps only the history after a primary view, and puts the branches after the current inputs (§5.3)", () => {
-	const f = nativeCompanyContextFixture();
-	f.context.history = [3, 5, 8].map((sequence) => ({
-		...f.source("history", randomUUID(), `message ${sequence}`),
-		sequence,
-	}));
-	f.context.historyTruncated = true;
-	const context = parseCloudNativeCompanyContext(f.context, f.binding);
-	// No notebook, skills, proposals or head: only the view.
-	const none = [undefined, undefined, undefined, undefined, undefined, undefined] as const;
-	const compose = (tree?: CloudNativeConversationTree) =>
-		composeCloudNativeCompanyPrompt(context, null, ...none, tree);
-	const texts = (prompt: { history: { content: { text: string } }[] }) =>
-		prompt.history.map((item) => item.content.text);
-	const branches = [{ ref: "thread:ida", name: "Ida (thread)", messages: 4, lines: ["0+4|what Ida did"] }];
-	const viewed = JSON.parse(compose({ conversationMessages: 9, lastSequence: 5, branches }));
-	expect(texts(viewed)).toEqual(["message 8"]);
-	// What the view leaves out was not cut for the bound: the history after it is whole.
-	expect(viewed.historyTruncated).toBe(false);
-	expect(viewed.conversationMessages).toBe(9);
-	expect(viewed.branches).toEqual(branches);
-	const keys = Object.keys(viewed);
-	expect(keys.slice(keys.indexOf("conversationMessages"), keys.indexOf("history") + 1)).toEqual([
-		"conversationMessages",
-		"currentInputs",
-		"branches",
-		"history",
-	]);
-	const past = JSON.parse(compose({ conversationMessages: 9, lastSequence: 8, branches: [] }));
-	expect(texts(past)).toEqual([]);
-	expect(past.historyTruncated).toBe(false);
-	// A view of no message keeps the whole history, and whether it was cut.
-	const empty = JSON.parse(compose({ conversationMessages: 0, lastSequence: null, branches: [] }));
-	expect(texts(empty)).toEqual(["message 3", "message 5", "message 8"]);
-	expect(empty.historyTruncated).toBe(true);
-	expect(empty.branches).toEqual([]);
-	// Without one, the context is as it was.
-	expect(compose()).toBe(composeCloudNativeCompanyPrompt(context));
-	const plain = JSON.parse(compose());
-	expect(plain).not.toHaveProperty("conversationMessages");
-	expect(plain).not.toHaveProperty("branches");
-	expect(texts(plain)).toEqual(["message 3", "message 5", "message 8"]);
 });
 
 it("compiles the instructions an agent's runs share, up to the head and views, before the wake's", () => {
@@ -722,10 +679,12 @@ const STAFF_TOOLS = [
 	"read_event",
 	"send_mail",
 	"find_mail",
+	"manage_mail",
 	"manage_hook",
 	"publish_site",
 	"unpublish_site",
 	"share_app",
+	"manage_site",
 	"machine_start",
 	"machine_run",
 	"machine_read",
@@ -1013,11 +972,15 @@ it.each(["cofounder", "employee"] as const)(
 			expect(encoded).toContain(id);
 		}
 		const prompt = JSON.parse(encoded);
-		expect(Object.keys(prompt).at(-1)).toBe("hireOverlay");
-		// Contract 15.1: the agent's notebook is composed before the hire overlay, unavailable when not supplied.
-		expect(Object.keys(prompt).at(-2)).toBe("memory");
-		// Contract 15.2: the skill catalog comes just before the notebook, unavailable when not supplied.
-		expect(Object.keys(prompt).at(-3)).toBe("skills");
+		const keys = Object.keys(prompt);
+		expect(keys.slice(keys.indexOf("skills"), keys.indexOf("skills") + 3)).toEqual([
+			"skills",
+			"memory",
+			"hireOverlay",
+		]);
+		expect(keys.indexOf("observedAt")).toBeGreaterThan(keys.indexOf("hireOverlay"));
+		expect(keys.indexOf("wake")).toBeGreaterThan(keys.indexOf("hireOverlay"));
+		expect(keys.indexOf("currentInputs")).toBeGreaterThan(keys.indexOf("hireOverlay"));
 		expect(prompt.skills).toMatchObject({
 			schema: "qorpera.agent-skills/v1",
 			trust: "guidance_not_authority",
@@ -1823,7 +1786,7 @@ it("tells every agent where a change's record is, what its checks mean, and to u
 		"or click Go back in What's new",
 		"For git history, run git log, show, and diff in /company/code/<owner>/<name>/main on a machine",
 		"to hand over a whole repository as one file, write a git archive or git bundle into /company.",
-		"keep pull requests, branches, commits, change numbers, tool names, ids, error codes, formulas, and made-up scores",
+		"keep pull requests, branches, commits, change numbers, repository names, file paths written out in the text, server and IP addresses, machine sizes, tool names, ids, error codes, formulas, and made-up scores",
 	])
 		expect(instructions).toContain(rule);
 	const worker = cloudCompanyRuntimeInstructions(
@@ -2943,4 +2906,63 @@ it("puts the senses next to open work when the run has them, null when their rea
 	expect(prompt(null)).toHaveProperty("senses", null);
 	expect(prompt()).not.toHaveProperty("senses");
 	expect(JSON.parse(composeCloudNativeCompanyPrompt(context, null))).not.toHaveProperty("senses");
+});
+
+it("explains read-only coding_finish handoffs and archiving unneeded blocked coding sessions", () => {
+	const f = nativeCompanyContextFixture();
+	const staff = compileCloudNativeCompanyInstructions(parseCloudNativeCompanyContext(f.context, f.binding));
+	expect(staff).toContain(
+		"On a read-only or inspection session where HEAD still equals the session's baseSha (no commits beyond the session base, and on GitHub with no open pull request), coding_finish completes cleanly as a report-only handoff without running checks, landing on main, or opening a pull request; commits from earlier turns beyond baseSha that have not landed are handed in as usual.",
+	);
+	const completion = cloudCompanyRuntimeInstructions(
+		{
+			kind: "agent",
+			source: { kind: "worker-completion", id: randomUUID(), occurrenceKey: "worker-completion" },
+		} as never,
+		false,
+	);
+	expect(completion).toContain(
+		"Members never see coding-session prompts directly: when a coding session reports blocked, answer it yourself from company context with manage_worker followup, archive it with manage_worker action archive if it is no longer needed, or ask the member cleanly in your own voice in this thread (without raw session IDs or internal jargon) and relay their answer with followup.",
+	);
+	const escalation = cloudCompanyRuntimeInstructions(
+		{
+			kind: "agent",
+			source: { kind: "surface-escalation", id: randomUUID(), occurrenceKey: "surface-escalation:test" },
+		} as never,
+		false,
+	);
+	expect(escalation).toContain("# This run: a Surface session escalated to you");
+	expect(escalation).toContain("steer_surface_session");
+});
+
+it("parses optional imageModel preference on company context and rejects unknown values", () => {
+	const f = nativeCompanyContextFixture();
+	expect(parseCloudNativeCompanyContext(f.context, f.binding).imageModel).toBeUndefined();
+	expect(
+		parseCloudNativeCompanyContext({ ...f.context, imageModel: "gemini-3-pro-image" }, f.binding).imageModel,
+	).toBe("gemini-3-pro-image");
+	expect(parseCloudNativeCompanyContext({ ...f.context, imageModel: "chatgpt-image" }, f.binding).imageModel).toBe(
+		"chatgpt-image",
+	);
+	expect(() => parseCloudNativeCompanyContext({ ...f.context, imageModel: "dall-e-2" }, f.binding)).toThrow(
+		"Invalid cloud company context",
+	);
+});
+
+it("keeps stable company/agent/skills/memory prefix identical across runs with different observedAt and wake occurrenceId", () => {
+	const f = nativeCompanyContextFixture();
+	const c1 = parseCloudNativeCompanyContext(f.context, f.binding);
+	const c2 = parseCloudNativeCompanyContext(
+		{ ...structuredClone(f.context), observedAt: "2026-11-25T12:34:56.789Z" },
+		f.binding,
+	);
+	const p1 = composeCloudNativeCompanyPrompt(c1);
+	const p2 = composeCloudNativeCompanyPrompt(c2);
+	const marker = '"hireOverlay":';
+	const endOfStable1 = p1.indexOf('"observedAt":');
+	const endOfStable2 = p2.indexOf('"observedAt":');
+	expect(p1.indexOf(marker)).toBeGreaterThan(0);
+	expect(endOfStable1).toBeGreaterThan(p1.indexOf(marker));
+	expect(endOfStable1).toBe(endOfStable2);
+	expect(p1.slice(0, endOfStable1)).toBe(p2.slice(0, endOfStable2));
 });

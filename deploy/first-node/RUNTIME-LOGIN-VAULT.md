@@ -369,8 +369,8 @@ never see the vault's members' sign-ins, nor it theirs. Every new company shares
 takes `signInLimit` (default 6) and `signInCompanyLimit` (default 2, at most the total), each 1–64. Raise
 them only with the helper unit's memory, task and CPU limits, once a real sign-in is measured.
 
-Prerequisites on each host: the broker build and the CA file
-(`/etc/qorpera-secret-broker/supabase-prod-ca-2021.crt`); the `qorpera-shared-vault` user and group
+Prerequisites on each host: the broker build and the pinned database CA files
+(`/etc/qorpera-secret-broker/database-own-ca.crt` and `/etc/qorpera-secret-broker/database-own-ca.sha256`); the `qorpera-shared-vault` user and group
 (`useradd --system --no-create-home --shell /usr/sbin/nologin qorpera-shared-vault`); the login helper
 reinstalled from this build **first** (an older helper refuses a config with the new limit keys and a
 vault token, and stops for every broker on the host); a host without a helper installs it as in
@@ -469,8 +469,8 @@ command runs as a plain argv (no shell needed):
 8. The broker package from the release: `install -d -o root -g root -m 0755 /opt/qorpera-secret-broker`
    and `install -d -o root -g root -m 0755 /etc/qorpera-secret-broker`, then
    `qorpera-cloud-secret-broker-service.mjs` to `/opt/qorpera-secret-broker/` (root, 0444),
-   `shared-vault-secrets.py` beside it (root, 0500), and the CA to
-   `/etc/qorpera-secret-broker/supabase-prod-ca-2021.crt` (root, 0444).
+   `shared-vault-secrets.py` beside it (root, 0500), and the pinned database CA files to
+   `/etc/qorpera-secret-broker/database-own-ca.crt` and `/etc/qorpera-secret-broker/database-own-ca.sha256` (root, 0444).
 
 Node 2 (warm standby), between node 1's steps 6 and 8:
 
@@ -596,7 +596,7 @@ https://claude.ai/artifact/UWehPVysVzAmWcwvkuU6on.
 - **Configuration (after approval only).** Qorpera's client registration is the private credential
   `qorpera-cloud-secret-chatgpt-plan`:
   `{"schema":"qorpera.chatgpt-plan-client/v1","clientId":"oaiapp_…","clientSecret":"…" or null,
-  "redirectUri":"https://<project>.supabase.co/functions/v1/chatgpt-plan-callback"}`. The secret is
+  "redirectUri":"https://api.qorpera.com/functions/v1/chatgpt-plan-callback"}`. The secret is
   sent only in the token request's Basic header (client id and secret form-encoded, RFC 6749 2.3.1).
   - Who installs it: the founder, who holds OpenAI's partner console, writes the file on each vault
     host directly (node 1 and node 2: node 2's copy renews too), for example by pasting it over SSH into
@@ -625,7 +625,7 @@ https://claude.ai/artifact/UWehPVysVzAmWcwvkuU6on.
   document: without it, plan sign-ins and renewals stop (retried as `transient`), not only revocation.
 - **Callback Edge Function (slice 3).** `supabase functions deploy chatgpt-plan-callback`
   (`verify_jwt = false`: OpenAI sends the browser without a JWT). The address OpenAI registers is
-  `https://<project>.supabase.co/functions/v1/chatgpt-plan-callback`, the same as the credential's
+  `https://api.qorpera.com/functions/v1/chatgpt-plan-callback`, the same as the credential's
   `redirectUri`. It asks `qorpera_chatgpt_plan_callback_target(state)` with the service role, forwards
   `{state, code, error, clientId}` to the company's vault, and returns the browser with
   `#?chatgpt_plan=confirm&confirmation=…` or `#?chatgpt_plan=failed&reason=…` after the return page.
@@ -637,7 +637,7 @@ https://claude.ai/artifact/UWehPVysVzAmWcwvkuU6on.
   `native-provider-login` at `…/chatgpt-plan-confirm`, which the login chooser routes to the same vault
   and which waits 40 s for it (see the confirmation time budget above; redeploy that function too).
   Smoke check after deploy, which must show a 303 back to the return page with `reason=state_unknown`:
-  `curl -s -o /dev/null -D - 'https://<project>.supabase.co/functions/v1/chatgpt-plan-callback?state=x' | grep -i '^location'`
+  `curl -s -o /dev/null -D - 'https://api.qorpera.com/functions/v1/chatgpt-plan-callback?state=x' | grep -i '^location'`
   (a GET: the function answers anything else with 405).
 - **Switches.** `update public.qorpera_chatgpt_plan_settings set enabled = true;` (platform) and
   `select public.qorpera_set_chatgpt_plan_company('<company>', true);` (service role; only for a company
@@ -916,7 +916,10 @@ refused it goes on with the token it holds; it reads a replaced `.credentials.js
   (`/v1/claude-logins/open` with `knownVersion`; the vault answers `current`, or the newer files) and replaces the
   run's `.credentials.json` with a newer one. Nothing is read back from the run.
 - **The vault renews, by the official Claude Code.** At a run's open (when the login was last checked more than 30 s
-  ago) and at a run's poll (more than 90 s ago), while a live lease holds that login, and in the upkeep pass for any
+  ago) and at a run's poll (more than 90 s ago), while a live lease holds that login; before a Settings read or reset
+  of the login (purpose `read`, more than 30 s ago, while the login's owner has a pending account refresh request for
+  it that reads usage or resets or uses a reset, `20260930871000`; the read waits up to 5 s for the check, bounded by
+  the route, and reads the renewed version or else the one it had); and in the upkeep pass for any
   active login not checked for 20 hours (In use or not), the shared vault takes the login's renewal lock
   (`qorpera_take_claude_login_renewal` / `qorpera_take_idle_claude_login_renewal`, its principal's own calls; one vault
   host at a time, 2 minutes; another host's poll waits up to 8 s for it and opens again, a run's first open up to 15 s,
@@ -957,14 +960,32 @@ refused it goes on with the token it holds; it reads a replaced `.credentials.js
   Never 3 before 2: runs that cannot renew with nothing renewing for them end at their token's end.
 - **Rollback:** `update public.qorpera_claude_parallel_runs set cap = 1;` (one run per member again). The renewer
   stays right for one run as for four. A later cleanup drops the seal-back route and functions.
+- **A Settings read renews first (23 November 2026, `20260930871000`):** apply the migration and deploy the
+  `qorpera-shared-vault` build that asks for the `read` purpose, in either order. A vault without it never asks; a
+  vault that asks before the migration is refused (22023), its check answers `keep`, and the read runs as before.
+  No helper or web change.
 
 ## Gemini 4 Neon member API keys in the vault (20260930823000)
 
 A member saves their own Gemini API key directly from the web client to the shared vault (two-hop save: the web client
 calls `qorpera_begin_gemini_key_save` for a short-lived ticket, then posts the key directly to the vault so it never
 passes through Supabase). The vault verifies the key against Google via `x-goog-api-key`, seals it under the member's
-vault key (`qorpera_gemini_keys`), and opens it only for an active attended run whose lease is pinned to that key
-(`qorpera_open_gemini_key_for_run`).
+vault key (`qorpera_gemini_keys`), and opens it (`qorpera_open_gemini_key_for_run`) only for an active run whose requester
+owns the key (`owner_user_id = coalesce(requested_by_user_id, created_by_user_id)`), under two mutually exclusive gates:
+- **Gemini-pinned runs (`gemini_key_id` pinned on the run):** attended runs (`session_turn`, `room_delivery`), and —
+  since `20260930877000` — return-trip mediation `wake` runs of kinds `worker-completion`, `machine-event`,
+  `machine-checkin`, and `office-activation` chained via `origin_run_id` from that member's Gemini-pinned run in the
+  same company, environment, and staff agent (excluding `worker-dispatch` and all other pinned wake kinds; unattended
+  wakes of those four kinds, including repeated machine check-ins, spend the member's own API key under their monthly
+  spend cap).
+- **Studio voice narration (`20260930887000`):** member-initiated folder `surface-session` wakes
+  (`qorpera_surface_turn_member_initiated(sess)` and `qorpera_surface_turn_requester(sess) = owner_user_id`). Unlike the
+  pinned path above, `qorpera_run_voice_gemini_key` resolves the member's active key live from their explicit Voice
+  preference (`voice_model in ('gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts')` in `qorpera_member_default_models`;
+  `null` defaults to `'chatgpt-voice'` and never opens a Gemini key) and enforces the key's active status and monthly
+  spend cap (recorded via `qorpera_record_gemini_voice_usage`). Agent-originated and scheduled (`cofounder`,
+  `automation`) folder surface sessions without a member reply are excluded and cannot open or spend a member's Gemini
+  key. All other wake kinds remain excluded.
 
 - **nginx (`:10000` server block on node 1):** callers send `?company=<profileId>` (browser save and key check at
   `packages/web/src/cloud/gemini-key.ts` and runner open at `packages/runtime/src/cloud-secret-broker-http.ts`), so

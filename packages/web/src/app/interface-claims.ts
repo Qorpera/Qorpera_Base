@@ -1,4 +1,4 @@
-import { osPath } from "@qorpera/cloud-client/company-state-files";
+import { osPath } from "@qorpera/cloud-client/company-state-shared";
 import { parseTableFile, splitCsv, type TableFile } from "@qorpera/cloud-client/interfaces";
 import { invalid, readStateFile, type WebMemberFolder } from "../cloud/company-folder-writes.ts";
 import type { WebConnectors } from "../cloud/connectors.ts";
@@ -11,10 +11,13 @@ export interface InterfaceWrites {
 	readonly mailManage?: () => MailboxManage;
 	/** The company's connections, for the Bank page's Connect the bank: its sign-in and whether it is connected. */
 	readonly bankConnection?: () => Pick<WebConnectors, "list" | "beginSignIn" | "finishSignIn">;
-	/** Opens Settings at a tab, for the Members page's Connect ChatGPT and Sign in again. */
-	readonly openSettings?: (tab: "ai-subscriptions") => void;
 	readonly data?: () => CompanyDatabases | undefined;
 	readonly dataAsk?: DataAskSend;
+}
+
+export function writesUnderSurfaceBar(writes: InterfaceWrites): InterfaceWrites {
+	const { dataAsk: _asksOnTheBar, ...rest } = writes;
+	return rest;
 }
 
 /** A rewrite's `locate` for `QorperaOS/tables/<table>/rows.csv`. The definition is read again on every try and handed

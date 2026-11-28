@@ -1,7 +1,7 @@
 @import "./settings-window.css";
 @import "./company-storage.css";
 
-.settings-overlay { position: fixed; z-index: 400; inset: 0; display: grid; place-items: center; padding: 36px; background: rgb(20 20 19 / 48%); backdrop-filter: blur(1.5px); font-family: var(--font-sans); font-optical-sizing: auto; font-synthesis: none; text-rendering: geometricPrecision; }
+.settings-overlay { position: fixed; z-index: 400; inset: 0; display: grid; place-items: center; padding: 36px; background: rgb(20 20 19 / 48%); font-family: var(--font-sans); font-optical-sizing: auto; font-synthesis: none; text-rendering: geometricPrecision; }
 .settings-dialog { position: relative; display: grid; grid-template-columns: 358px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); width: min(1200px, calc(100vw - 72px)); height: min(816px, calc(100dvh - 72px)); overflow: hidden; border: 1px solid #d9d9d6; border-radius: 16px; background: var(--overlay); color: #1d1d1b; box-shadow: 0 24px 80px rgb(0 0 0 / 24%); }
 /* The rail's font size sets the whole rail: search, tabs, count and the way
    back to the companies are sized in em from it. 20px is half again the old 13px; windows
@@ -200,8 +200,6 @@
 @keyframes good-will-in { from { opacity: 0; transform: translateY(8px); } }
 @media (prefers-reduced-motion: reduce) { .good-will-months > li, .good-will-companies > li { animation: none; } }
 .settings-content .settings-staff-group h2 { font-size: 10px; text-transform: uppercase; letter-spacing: .09em; margin-bottom: 12px; text-align: center; }
-.settings-link { color: inherit; text-decoration: none; margin-top: 12px; }
-.settings-link:hover { background: #e8e8e5; }
 .company-people { display: grid; gap: 6px; }
 /* Member rows run 25% larger than other people rows (70px rows, 52px
    avatars, 16/14px text); the invite row that ends the list matches them. */
@@ -274,9 +272,9 @@
 .connection-usage-meter > span { display: block; height: 100%; background: #608878; }
 .connection-usage-meter.is-low > span { background: #ff6b21; }
 .connection-usage-meter.is-stale > span { opacity: .55; }
-.connection-usage-meter.refilling > span { width: 0; animation: connection-refill 1.6s cubic-bezier(.34, 1.56, .64, 1) infinite; }
-@keyframes connection-refill { 0% { width: 0; } 70% { width: 100%; } 100% { width: 100%; } }
-@media (prefers-reduced-motion: reduce) { .connection-usage-meter.refilling > span { animation: none; width: 60%; } }
+.connection-usage-meter.refilling > span { width: 100%; transform-origin: left center; animation: connection-refill 1.6s cubic-bezier(.34, 1.56, .64, 1) infinite; }
+@keyframes connection-refill { 0% { transform: scaleX(0); } 70% { transform: scaleX(1); } 100% { transform: scaleX(1); } }
+@media (prefers-reduced-motion: reduce) { .connection-usage-meter.refilling > span { animation: none; transform: scaleX(0.6); } }
 .connection-resets { grid-column: 2 / -1; display: flex; align-items: center; justify-content: space-between; gap: 10px 16px; flex-wrap: wrap; min-width: 0; padding-top: 12px; border-top: 1px solid #dededb; font-size: 11.5px; }
 .connection-resets .settings-copy { min-width: 0; }
 .connection-resets .settings-copy strong { font-size: 12px; }
@@ -293,8 +291,6 @@
 .connection-sign-in p { margin: 0; }
 .connection-sign-in code { font-size: 17px; letter-spacing: .08em; font-weight: 600; user-select: all; }
 .connection-sign-in small { color: #73736f; }
-.connection-accounts { grid-column: 2 / -1; display: grid; gap: 10px; }
-.connection-account { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding-top: 10px; border-top: 1px solid #dededb; }
 .settings-dialog :focus-visible:not(:where(input, textarea)) { outline: 2px solid #5b84c4; outline-offset: 2px; }
 .settings-dialog [hidden] { display: none; }
 @media (hover: none) { .company-person .person-actions { opacity: 1; } }
@@ -334,12 +330,12 @@
  .company-person { grid-template-columns: 52px minmax(0, 1fr); gap: 15px; }
  .company-person .person-actions { grid-column: 2; justify-content: start; }
  .connection-card { grid-template-columns: 42px minmax(0, 1fr); }
+ .services .service-card { grid-template-columns: 42px minmax(0, 1fr); }
  .connection-card > .btn { grid-column: 2; justify-self: start; }
  .connection-actions { grid-column: 2; justify-content: start; }
  .connection-usage { grid-column: 1 / -1; }
  .connection-resets { grid-column: 1 / -1; }
  .connection-away { grid-column: 1 / -1; }
- .connection-account { flex-wrap: wrap; }
  .person-meta { display: none; }
  /* Rules: each row stacks, the sentence over its behaviour and scope, the icons beside. */
  /* Headers stay for screen readers (as .visually-hidden), and the table keeps its roles. */
@@ -365,6 +361,7 @@
 .service-outcome { grid-column: 2 / -1; margin: 0; font-size: 12px; }
 .service-outcome.is-ok { color: #3d6b5c; }
 .service-outcome.is-error { color: #af4b16; }
+.service-alternative { grid-column: 2 / -1; }
 .service-token-form { grid-column: 2 / -1; display: grid; gap: 8px; }
 .service-token-form small { color: #73736f; }
 .service-token-row { display: flex; gap: 8px; }
@@ -473,12 +470,15 @@
 .default-model-controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; flex: none; }
 .default-model-select, .default-effort-select { height: 32px; padding: 0 10px; border: 1px solid #d7d7d3; border-radius: 9px; background: #e7e7e4; color: inherit; font: inherit; font-size: 12.5px; cursor: default; }
 .default-model-select:disabled, .default-effort-select:disabled { opacity: .6; cursor: default; }
+.settings-content .default-voice-test { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-width: 72px; height: 32px; padding: 0 11px; }
+.settings-content .default-voice-test .icon { width: 14px; height: 14px; flex: none; }
+.settings-content .default-voice-test.is-playing { border-color: #1d1d1b; background: #1d1d1b; color: #fff; }
+.settings-content .default-voice-test.is-playing:hover:not(:disabled) { background: #3a3a37; }
 .gemini-key-section > .notice { margin-bottom: 10px; }
 .gemini-key-form { padding-top: 12px; border-top: 1px solid #dededb; }
 .gemini-cap-field { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 12.5px; font-weight: 500; }
 .gemini-cap-input { width: 120px; height: 32px; padding: 0 10px; border: 1px solid #d7d7d3; border-radius: 9px; background: #fff; color: inherit; font: inherit; font-size: 12.5px; }
 .gemini-cap-controls { display: flex; align-items: center; gap: 8px; flex: none; }
-.gemini-default-option { display: flex; align-items: center; gap: 8px; font-size: 12.5px; cursor: default; }
 .gemini-credits-note { color: #797975; font-size: 11.5px; line-height: 1.4; }
 .gemini-credits-note small { font-size: inherit; color: inherit; }
 .gemini-billing-link { color: var(--blue); text-decoration: none; white-space: nowrap; }

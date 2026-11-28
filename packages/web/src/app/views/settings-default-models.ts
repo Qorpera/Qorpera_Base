@@ -2,12 +2,72 @@ import {
 	DefaultModelsStaleError,
 	DefaultModelsUnavailableError,
 	defaultModelEfforts,
+	defaultVoiceProfiles,
+	imageModelName,
 	type MemberDefaultModels,
+	voiceModelName,
 	type WebDefaultModels,
 } from "../../cloud/default-models.ts";
-import { modelName, type SessionEffort } from "../../cloud/session-model.ts";
-import { button, h, notice, replace } from "../../ui/dom.ts";
-import { t } from "../../ui/preferences.ts";
+import { modelName, modelProvider, type SessionEffort } from "../../cloud/session-model.ts";
+import { button, h, icon, notice, replace } from "../../ui/dom.ts";
+import { phrase, presentationLocale, t } from "../../ui/preferences.ts";
+import {
+	hasVoiceModelPreview,
+	type VoiceAudioFactory,
+	VoicePreviewPlayer,
+	voiceSampleUrl,
+} from "../../ui/voice-preview.ts";
+
+const GEMINI_VOICE_TONES: Readonly<Record<string, string>> = {
+	Charon: phrase("Informative"),
+	Kore: phrase("Firm"),
+	Puck: phrase("Upbeat"),
+	Zephyr: phrase("Bright"),
+	Aoede: phrase("Breezy"),
+	Fenrir: phrase("Excitable"),
+	Leda: phrase("Youthful"),
+	Orus: phrase("Firm"),
+	Callirrhoe: phrase("Easy-going"),
+	Autonoe: phrase("Bright"),
+	Enceladus: phrase("Breathy"),
+	Iapetus: phrase("Clear"),
+	Umbriel: phrase("Easy-going"),
+	Algieba: phrase("Smooth"),
+	Despina: phrase("Smooth"),
+	Erinome: phrase("Clear"),
+	Algenib: phrase("Gravelly"),
+	Rasalgethi: phrase("Informative"),
+	Laomedeia: phrase("Upbeat"),
+	Achernar: phrase("Soft"),
+	Alnilam: phrase("Firm"),
+	Schedar: phrase("Even"),
+	Gacrux: phrase("Mature"),
+	Pulcherrima: phrase("Direct"),
+	Achird: phrase("Friendly"),
+	Zubenelgenubi: phrase("Casual"),
+	Vindemiatrix: phrase("Gentle"),
+	Sadachbia: phrase("Lively"),
+	Sadaltager: phrase("Knowledgeable"),
+	Sulafat: phrase("Warm"),
+};
+
+const CHATGPT_VOICE_LABELS: Readonly<Record<string, string>> = {
+	cove: "Cove",
+	juniper: "Juniper",
+	maple: "Maple",
+	spruce: "Spruce",
+	ember: "Ember",
+	vale: "Vale",
+	breeze: "Breeze",
+	arbor: "Arbor",
+	sol: "Sol",
+};
+
+function voiceProfileLabel(voiceName: string): string {
+	const tone = GEMINI_VOICE_TONES[voiceName];
+	if (tone) return `${voiceName} — ${t(tone)}`;
+	return CHATGPT_VOICE_LABELS[voiceName] ?? voiceName;
+}
 
 function effortLabel(effort: SessionEffort): string {
 	switch (effort) {
@@ -30,10 +90,16 @@ function clampEffort(effort: SessionEffort, allowed: readonly SessionEffort[]): 
 	return allowed[allowed.length - 1] ?? "high";
 }
 
+function clampVoice(voice: string | null, allowed: readonly string[]): string {
+	if (voice && allowed.includes(voice)) return voice;
+	return allowed[0] ?? voice ?? "";
+}
+
 export class DefaultModelsView {
 	readonly el = h("section", { class: "settings-group default-models-section" });
 	readonly #client: WebDefaultModels;
 	readonly #lifetime = new AbortController();
+	readonly #voicePreview: VoicePreviewPlayer;
 	#state: MemberDefaultModels | undefined;
 	#loading = true;
 	#loadError = false;
@@ -41,10 +107,22 @@ export class DefaultModelsView {
 	#error: string | undefined;
 	#status: string | undefined;
 
-	constructor(client: WebDefaultModels, signal: AbortSignal) {
+	constructor(client: WebDefaultModels, signal: AbortSignal, createAudio?: VoiceAudioFactory) {
 		this.#client = client;
+		this.#voicePreview = new VoicePreviewPlayer(
+			() => {
+				if (!this.#lifetime.signal.aborted) this.#draw();
+			},
+			() => {
+				if (this.#lifetime.signal.aborted) return;
+				this.#error = t("Voice sample could not be played. Try again.");
+				this.#draw();
+			},
+			createAudio,
+		);
 		if (signal.aborted) {
 			this.#lifetime.abort();
+			this.#voicePreview.dispose();
 			return;
 		}
 		signal.addEventListener("abort", () => this.dispose(), { once: true, signal: this.#lifetime.signal });
@@ -54,6 +132,7 @@ export class DefaultModelsView {
 
 	dispose(): void {
 		this.#lifetime.abort();
+		this.#voicePreview.dispose();
 		this.el.replaceChildren();
 		this.el.remove();
 	}
@@ -64,8 +143,18 @@ export class DefaultModelsView {
 		this.#loadError = false;
 		if (!this.#state) this.#draw();
 		try {
+			const previous = this.#state;
 			const next = await this.#client.read(this.#lifetime.signal);
 			if (this.#lifetime.signal.aborted) return;
+			if (
+				previous &&
+				(previous.voiceModel !== next.voiceModel ||
+					previous.voiceName !== next.voiceName ||
+					previous.storedVoiceModel !== next.storedVoiceModel ||
+					previous.storedVoiceName !== next.storedVoiceName)
+			) {
+				this.#voicePreview.stop();
+			}
 			this.#state = next;
 			this.#loadError = false;
 		} catch {
@@ -79,11 +168,20 @@ export class DefaultModelsView {
 		}
 	}
 
+	async #testVoice(url: string, key: string): Promise<void> {
+		if (this.#saving || this.#lifetime.signal.aborted) return;
+		this.#error = undefined;
+		await this.#voicePreview.play(url, key);
+	}
+
 	async #save(patch: {
 		conversationModel?: string;
 		conversationEffort?: SessionEffort;
 		codingModel?: string;
 		codingEffort?: SessionEffort;
+		voiceModel?: string;
+		voiceName?: string;
+		imageModel?: string;
 	}): Promise<void> {
 		const current = this.#state;
 		if (!current || this.#saving || this.#lifetime.signal.aborted) return;
@@ -131,14 +229,15 @@ export class DefaultModelsView {
 		options: readonly { value: string; label: string; disabled?: boolean }[],
 		selected: string,
 		onChange: (value: string) => void,
+		disabled = false,
 	): HTMLSelectElement {
 		const select = h(
 			"select",
 			{
-				class: role.endsWith("-effort") ? "default-effort-select" : "default-model-select",
+				class: role.endsWith("-effort") || role === "voice-name" ? "default-effort-select" : "default-model-select",
 				"aria-label": ariaLabel,
 				dataset: { role },
-				disabled: this.#saving,
+				disabled: this.#saving || disabled,
 				onchange: (event: Event) => {
 					onChange((event.currentTarget as HTMLSelectElement).value);
 				},
@@ -185,14 +284,23 @@ export class DefaultModelsView {
 		const state = this.#state;
 		if (!state) return;
 
+		const convModels = state.conversationModels.filter((id) => modelProvider(id) !== "anthropic");
 		const convUnavailable =
-			state.storedConversationModel !== null && !state.conversationModels.includes(state.storedConversationModel);
+			state.storedConversationModel !== null && !convModels.includes(state.storedConversationModel);
 		const codingUnavailable =
 			state.storedCodingModel !== null && !state.codingModels.includes(state.storedCodingModel);
-		const shownConvModel = convUnavailable ? state.storedConversationModel! : state.conversationModel;
+		const shownConvModel = convUnavailable
+			? state.storedConversationModel!
+			: modelProvider(state.conversationModel) === "anthropic"
+				? (convModels[0] ?? "gpt-6.2-sol")
+				: state.conversationModel;
 		const shownCodingModel = codingUnavailable ? state.storedCodingModel! : state.codingModel;
 
-		const convEfforts = defaultModelEfforts(state, "conversation", shownConvModel);
+		const convEfforts = defaultModelEfforts(
+			state,
+			"conversation",
+			modelProvider(shownConvModel) === "anthropic" ? (convModels[0] ?? "gpt-6.2-sol") : shownConvModel,
+		);
 		const codingEfforts = defaultModelEfforts(state, "coding", shownCodingModel);
 
 		const convModelOptions: { value: string; label: string; disabled?: boolean }[] = [
@@ -205,7 +313,7 @@ export class DefaultModelsView {
 						},
 					]
 				: []),
-			...state.conversationModels.map((id) => ({ value: id, label: modelName(id) })),
+			...convModels.map((id) => ({ value: id, label: modelName(id) })),
 		];
 		const codingModelOptions: { value: string; label: string; disabled?: boolean }[] = [
 			...(codingUnavailable
@@ -241,12 +349,7 @@ export class DefaultModelsView {
 			convEfforts.map((effort) => ({ value: effort, label: effortLabel(effort) })),
 			clampEffort(state.conversationEffort, convEfforts),
 			(value) => {
-				const effort = value as SessionEffort;
-				void this.#save(
-					effort === "max" && state.storedConversationModel === null
-						? { conversationModel: state.conversationModel, conversationEffort: effort }
-						: { conversationEffort: effort },
-				);
+				void this.#save({ conversationEffort: value as SessionEffort });
 			},
 		);
 		const codingModelSelect = this.#select(
@@ -277,8 +380,156 @@ export class DefaultModelsView {
 			},
 		);
 
+		const previewableVoiceModels = state.voiceModels.filter(hasVoiceModelPreview);
+		const availableVoiceModels = previewableVoiceModels.length > 0 ? previewableVoiceModels : ["chatgpt-voice"];
+		const voiceUnavailable = state.storedVoiceModel !== null && !state.voiceModels.includes(state.storedVoiceModel);
+		const voiceWithoutPreview =
+			state.storedVoiceModel !== null && !voiceUnavailable && !availableVoiceModels.includes(state.storedVoiceModel);
+		const voiceUnselectable = voiceUnavailable || voiceWithoutPreview;
+		const shownVoiceModel = voiceUnselectable
+			? state.storedVoiceModel!
+			: availableVoiceModels.includes(state.voiceModel)
+				? state.voiceModel
+				: availableVoiceModels[0]!;
+		const voiceProfiles = defaultVoiceProfiles(state, shownVoiceModel);
+		const currentVoice =
+			voiceUnselectable && state.storedVoiceName !== null
+				? clampVoice(state.storedVoiceName, voiceProfiles)
+				: clampVoice(state.voiceName, voiceProfiles);
+		const voiceModelOptions: { value: string; label: string; disabled?: boolean }[] = [
+			...(voiceUnselectable
+				? [
+						{
+							value: state.storedVoiceModel!,
+							label: voiceUnavailable
+								? t("{model} (unavailable here)", { model: voiceModelName(state.storedVoiceModel!) })
+								: t("{model} (no preview)", { model: voiceModelName(state.storedVoiceModel!) }),
+							disabled: true,
+						},
+					]
+				: []),
+			...availableVoiceModels.map((id) => ({ value: id, label: voiceModelName(id) })),
+		];
+		const voiceProfileOptions = voiceProfiles.map((profile) => ({
+			value: profile,
+			label: voiceProfileLabel(profile),
+		}));
+		const voiceModelSelect = this.#select(
+			"voice-model",
+			t("Voice model"),
+			voiceModelOptions,
+			shownVoiceModel,
+			(value) => {
+				this.#voicePreview.stop();
+				const allowed = defaultVoiceProfiles(state, value);
+				const nextVoice = clampVoice(currentVoice, allowed);
+				void this.#save(
+					nextVoice && nextVoice !== currentVoice
+						? { voiceModel: value, voiceName: nextVoice }
+						: { voiceModel: value },
+				);
+			},
+		);
+		const voiceNameSelect = this.#select(
+			"voice-name",
+			t("Voice profile"),
+			voiceProfileOptions,
+			currentVoice,
+			(value) => {
+				this.#voicePreview.stop();
+				void this.#save(
+					state.storedVoiceModel !== shownVoiceModel
+						? { voiceModel: shownVoiceModel, voiceName: value }
+						: { voiceName: value },
+				);
+			},
+			voiceUnselectable,
+		);
+		const voiceLocale = presentationLocale();
+		const sampleUrl = voiceSampleUrl(shownVoiceModel, currentVoice, voiceLocale);
+		const previewKey = `${shownVoiceModel}:${currentVoice}:${voiceLocale}`;
+		const isTestingVoice = this.#voicePreview.isPlaying(previewKey);
+		const voiceTestButton = h(
+			"button",
+			{
+				type: "button",
+				class: isTestingVoice ? "btn default-voice-test is-playing" : "btn default-voice-test",
+				dataset: { role: "voice-test" },
+				"aria-pressed": isTestingVoice ? "true" : "false",
+				"aria-label": isTestingVoice
+					? t("Stop voice sample")
+					: t("Test {voice} voice", { voice: voiceProfileLabel(currentVoice) }),
+				disabled: !isTestingVoice && (this.#saving || sampleUrl === null),
+				onclick: () => {
+					if (isTestingVoice) {
+						this.#voicePreview.stop();
+						return;
+					}
+					if (sampleUrl) void this.#testVoice(sampleUrl, previewKey);
+				},
+			},
+			icon(isTestingVoice ? "stop" : "volume"),
+			isTestingVoice ? t("Stop") : t("Test"),
+		);
+		const voiceRow = h(
+			"div",
+			{ class: "settings-preference-row default-model-row" },
+			h(
+				"div",
+				{ class: "settings-copy" },
+				h("strong", null, t("Voice")),
+				h("small", null, t("Default model and voice profile for narrated Studio breakdowns.")),
+			),
+			h("div", { class: "default-model-controls" }, voiceModelSelect, voiceNameSelect, voiceTestButton),
+		);
+
+		const showImageRow = state.imageModelSupported !== false;
+		const imageUnavailable = state.storedImageModel !== null && !state.imageModels.includes(state.storedImageModel);
+		const shownImageModel = imageUnavailable ? state.storedImageModel! : state.imageModel;
+		const imageModelOptions: { value: string; label: string; disabled?: boolean }[] = [
+			...(imageUnavailable
+				? [
+						{
+							value: state.storedImageModel!,
+							label: t("{model} (unavailable here)", { model: imageModelName(state.storedImageModel!) }),
+							disabled: true,
+						},
+					]
+				: []),
+			...state.imageModels.map((id) => ({ value: id, label: imageModelName(id) })),
+		];
+		const imageModelSelect = this.#select(
+			"image-model",
+			t("Image generation model"),
+			imageModelOptions,
+			shownImageModel,
+			(value) => {
+				void this.#save({ imageModel: value });
+			},
+		);
+		const imageRow = showImageRow
+			? h(
+					"div",
+					{ class: "settings-preference-row default-model-row" },
+					h(
+						"div",
+						{ class: "settings-copy" },
+						h("strong", null, t("Image generation")),
+						h("small", null, t("Default model for generated images across chats, coding, workers, and Studio.")),
+					),
+					h("div", { class: "default-model-controls" }, imageModelSelect),
+				)
+			: null;
+
 		const missingExtraProviders =
-			!state.conversationModels.includes("gemini-4-neon") || !state.codingModels.includes("claude-opus-5-5");
+			!convModels.includes("gemini-4-neon") ||
+			(showImageRow && !state.imageModels.includes("gemini-3-pro-image")) ||
+			!state.codingModels.includes("claude-opus-5-5");
+
+		const refocusRole =
+			document.activeElement instanceof HTMLElement && this.el.contains(document.activeElement)
+				? document.activeElement.dataset.role
+				: undefined;
 
 		replace(
 			this.el,
@@ -308,11 +559,15 @@ export class DefaultModelsView {
 						h(
 							"small",
 							null,
-							t("Default for background workers and coding sessions. Routines keep using your ChatGPT login."),
+							t(
+								"Default for background workers, coding sessions, Studio, and Ops. Routines keep using your ChatGPT login.",
+							),
 						),
 					),
 					h("div", { class: "default-model-controls" }, codingModelSelect, codingEffortSelect),
 				),
+				voiceRow,
+				imageRow,
 			),
 			missingExtraProviders
 				? h(
@@ -322,5 +577,9 @@ export class DefaultModelsView {
 					)
 				: null,
 		);
+
+		if (refocusRole === "voice-test") {
+			this.el.querySelector<HTMLButtonElement>('[data-role="voice-test"]')?.focus({ preventScroll: true });
+		}
 	}
 }

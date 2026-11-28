@@ -2,10 +2,10 @@ import type { SurfaceExplorationSet, SurfaceSession } from "@qorpera/contracts";
 import { AGENT_COLOUR_HEX } from "../../cloud/agent-colours.ts";
 import { AGENT_LOOK, stateLine } from "../../ui/agent-activity.ts";
 import { FIGURE_IDS, type FigureId, figureElement } from "../../ui/avatar.ts";
-import { h, icon } from "../../ui/dom.ts";
+import { h, icon, personAvatar } from "../../ui/dom.ts";
 import type { Activity, Ask } from "../../ui/figure-motion.ts";
 import { t } from "../../ui/preferences.ts";
-import { hasConflictedChange, isRunningSession, sessionHeld } from "../surfaces-store.ts";
+import { isRunningSession, type SurfaceTeammate, sessionHeld } from "../surfaces-store.ts";
 
 // WHY: The Crown is the Co-Founder's alone, so sessions draw only from the staff crew.
 const CREW: readonly FigureId[] = FIGURE_IDS.filter((figure) => figure !== "crown");
@@ -37,28 +37,33 @@ export function sessionCrew(sessionId: string): { readonly figure: FigureId; rea
 }
 
 export function crewLook(session: SurfaceSession): CrewLook {
-	if (session.state === "needs_input")
-		return { tone: "waiting", activity: "Waiting", ask: "question", alive: true, label: t("Needs you") };
+	if (session.state === "needs_input") return { tone: "waiting", activity: "Idle", alive: true, label: t("Paused") };
 	if (isRunningSession(session)) return { tone: "working", activity: "Working", alive: true, label: t("Working") };
-	if (session.state === "failed")
-		return { tone: "attention", activity: "Idle", ask: "bang", alive: true, label: t("Failed") };
-	if (hasConflictedChange(session))
-		return { tone: "attention", activity: "Idle", ask: "bang", alive: true, label: t("Conflict") };
+	if (session.state === "failed") return { tone: "attention", activity: "Idle", alive: true, label: t("Failed") };
 	if (sessionHeld(session) || session.state === "completed")
 		return { tone: "merged", activity: "Idle", alive: false, label: t("Merged") };
 	return { tone: "ready", activity: "Idle", alive: true, label: t("Ready") };
 }
 
 export function explorationCrewLook(variants: readonly SurfaceSession[]): CrewLook {
-	if (variants.some((variant) => variant.state === "needs_input"))
-		return { tone: "waiting", activity: "Waiting", ask: "question", alive: true, label: t("Needs you") };
-	if (variants.some(isRunningSession))
+	if (variants.some((variant) => isRunningSession(variant) && variant.state !== "needs_input"))
 		return { tone: "working", activity: "Working", alive: true, label: t("Working") };
+	if (variants.some((variant) => variant.state === "needs_input"))
+		return { tone: "waiting", activity: "Idle", alive: true, label: t("Paused") };
 	if (variants.some((variant) => variant.state === "failed"))
-		return { tone: "attention", activity: "Idle", ask: "bang", alive: true, label: t("Failed") };
-	if (variants.some(hasConflictedChange))
-		return { tone: "attention", activity: "Idle", ask: "bang", alive: true, label: t("Conflict") };
+		return { tone: "attention", activity: "Idle", alive: true, label: t("Failed") };
 	return { tone: "ready", activity: "Idle", alive: true, label: t("Ready") };
+}
+
+function turnFace(turn: SurfaceTeammate): HTMLElement {
+	const face = personAvatar(turn.name, turn.userId);
+	face.classList.add("surface-crew-turn");
+	face.title = turnLabel(turn);
+	return face;
+}
+
+function turnLabel(turn: SurfaceTeammate): string {
+	return t("{name}'s turn", { name: turn.name.split(/\s+/)[0] || turn.name });
 }
 
 export function crewWave(): HTMLElement | string {
@@ -71,11 +76,21 @@ export class CrewFigures {
 	#kept = new Map<string, HTMLElement>();
 	#used = new Map<string, HTMLElement>();
 
-	take(session: SurfaceSession, size: number, className = ""): HTMLElement {
+	take(session: SurfaceSession, size: number, className = "", turn?: SurfaceTeammate): HTMLElement {
 		const look = crewLook(session);
 		const crew = sessionCrew(session.id);
-		const key = JSON.stringify([session.id, size, look.tone, look.activity, look.ask ?? "", className]);
+		const key = JSON.stringify([
+			session.id,
+			size,
+			look.tone,
+			look.activity,
+			look.ask ?? "",
+			className,
+			turn?.userId ?? "",
+			turn?.name ?? "",
+		]);
 		let stand = this.#used.get(key) ?? this.#kept.get(key);
+		if (stand?.querySelector("[data-figure-disposed], [data-motion-unavailable]")) stand = undefined;
 		if (!stand) {
 			const figure = figureElement(crew.figure, crew.color, {
 				size,
@@ -89,13 +104,15 @@ export class CrewFigures {
 				{
 					class: ["surface-crew", `is-${look.tone}`, className].filter(Boolean).join(" "),
 					role: "img",
-					"aria-label": look.label,
+					"aria-label": turn ? `${look.label} · ${turnLabel(turn)}` : look.label,
 					"data-figure": crew.figure,
 				},
 				figure,
 				look.tone === "merged"
 					? h("span", { class: "surface-crew-pip", "aria-hidden": "true" }, icon("check"))
-					: null,
+					: turn
+						? turnFace(turn)
+						: null,
 			);
 			stand.style.setProperty("--crew-colour", crew.color);
 			stand.style.setProperty("--crew-size", `${size}px`);
@@ -122,6 +139,7 @@ export class CrewFigures {
 			className,
 		]);
 		let stand = this.#used.get(key) ?? this.#kept.get(key);
+		if (stand?.querySelector("[data-figure-disposed], [data-motion-unavailable]")) stand = undefined;
 		if (!stand) {
 			const figure = figureElement(crew.figure, crew.color, {
 				size,
@@ -151,6 +169,7 @@ export class CrewFigures {
 		const crew = sessionCrew(id);
 		const key = JSON.stringify(["scheduled", id, enabled, size]);
 		let stand = this.#used.get(key) ?? this.#kept.get(key);
+		if (stand?.querySelector("[data-figure-disposed], [data-motion-unavailable]")) stand = undefined;
 		if (!stand) {
 			const figure = figureElement(crew.figure, crew.color, {
 				size,

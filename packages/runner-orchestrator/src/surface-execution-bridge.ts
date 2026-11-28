@@ -2,18 +2,23 @@ import { createHash } from "node:crypto";
 import {
 	type CloudCodingRepository,
 	compileIdentityTokensCss,
+	composeReconciledFolderChanges,
+	IDENTITY_SHARED_ASSET_PATHS,
 	IDENTITY_TOKENS_CSS_PATH,
 	IDENTITY_TOKENS_JSON_PATH,
 	isUuid,
+	mergeStudioTextContent,
+	PRODUCT_CATALOG_PATH,
+	PRODUCT_SPECS_PATH,
 	parseCloudCodingRepository,
 	parseStudioPatchOps,
-	SHARED_COMPANY_ASSET_PATHS,
 	type StudioPatchOp,
 	SURFACE_IDENTITY_CSS_MOUNT_PATH,
 	SURFACE_SHARED_DIR,
 	type SurfaceSessionState,
+	sharedProductAssetCandidates,
 } from "@qorpera/contracts";
-import { type CodeHostJob, CodeHostRefusal, undoCodeChange } from "./code-host-jobs.ts";
+import { type CodeHostJob, CodeHostJobFailure, CodeHostRefusal, undoCodeChange } from "./code-host-jobs.ts";
 import {
 	type CodeHostChangeRange,
 	type EnsureSurfaceStarterRepositoryResult,
@@ -25,7 +30,11 @@ import type {
 	CompleteSurfacePreviewInput,
 	CompleteSurfacePublishInput,
 } from "./orchestrator.ts";
-import { approveAndSyncSurfaceChanges } from "./surface-change-dispatcher.ts";
+import {
+	approveAndSyncSurfaceChanges,
+	type PeerOpenSessionInput,
+	syncPeerSurfaceSessions,
+} from "./surface-change-dispatcher.ts";
 import { buildCompositeSurfacePreview } from "./surface-preview-runner.ts";
 import type {
 	ClaimedSurfaceMergeJob,
@@ -38,6 +47,7 @@ const ZERO_SHA = "0".repeat(40);
 const DISALLOWED_JSON_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 export const SURFACE_PRE_MERGE_SNAPSHOT_MAX_BYTES = 96 * 1024;
 const MAX_SNAPSHOT_VERSION_CHARS = 128;
+const SHA256_HEX = /^[0-9a-f]{64}$/;
 const DEFAULT_COMPLETION_RETRY_DELAYS_MS: readonly number[] = [
 	250, 1_000, 2_500, 5_000, 15_000, 30_000, 60_000, 60_000, 60_000,
 ];
@@ -48,20 +58,34 @@ export interface SurfaceExecutionControlPlane {
 	completeSurfacePublish(input: CompleteSurfacePublishInput, signal?: AbortSignal): Promise<unknown>;
 }
 
+export interface SurfaceCompanyFolderStoredFile {
+	readonly manifestSha256: string;
+	readonly fileSha256: string;
+	readonly bytes: number;
+	readonly mediaType: string;
+	readonly executable: boolean;
+}
+
+export type SurfaceFolderFileValue = string | null | { readonly file: SurfaceCompanyFolderStoredFile };
+
 export interface SurfaceCompanyFolderVersionedFile {
 	readonly content: string | null;
 	readonly version: string | null;
+	readonly file?: SurfaceCompanyFolderStoredFile | null;
 }
 
-export interface SurfaceCompanyFolderCommitOperation {
-	readonly path: string;
-	readonly expectedVersion: string | null;
-	readonly content: string | null;
-}
+export type SurfaceCompanyFolderCommitOperation =
+	| { readonly path: string; readonly expectedVersion: string | null; readonly content: string | null }
+	| { readonly path: string; readonly expectedVersion: string | null; readonly file: SurfaceCompanyFolderStoredFile };
 
 export type SurfaceCompanyFolderCommitResult =
 	| { readonly status: "saved"; readonly versionsAfter?: Readonly<Record<string, string | null>> }
-	| { readonly status: "conflict"; readonly conflictPaths: readonly string[] };
+	| { readonly status: "conflict"; readonly conflictPaths: readonly string[] }
+	| {
+			readonly status: "unverified_files";
+			readonly missingPaths: readonly string[];
+			readonly mismatchedPaths: readonly string[];
+	  };
 
 export interface SurfaceCompanyFolderPort {
 	readFiles(
@@ -93,7 +117,7 @@ export interface SurfaceFolderUndoSnapshot {
 	readonly profileId: string;
 	readonly folderRoot: string;
 	readonly changeIds: readonly string[];
-	readonly filesBefore: Readonly<Record<string, string | null>>;
+	readonly filesBefore: Readonly<Record<string, SurfaceFolderFileValue>>;
 	readonly versionsAfter?: Readonly<Record<string, string | null>>;
 	readonly afterContentSha256?: Readonly<Record<string, string | null>>;
 }
@@ -126,6 +150,7 @@ export interface SurfaceExecutionBridgePorts {
 		input: { readonly profileId: string; readonly surfaceId: string; readonly repository: CloudCodingRepository },
 		signal: AbortSignal,
 	) => Promise<CodeHostJob> | CodeHostJob;
+	readonly resolveProductFolderRoots?: (profileId: string, signal: AbortSignal) => Promise<readonly string[]>;
 	readonly buildAndUploadPreview?: (
 		input: {
 			readonly previewId: string;
@@ -153,6 +178,16 @@ export interface SurfaceExecutionBridgePorts {
 		},
 		signal: AbortSignal,
 	) => Promise<void> | void;
+	readonly schedulePeerSessionSync?: (input: {
+		readonly jobId: string;
+		readonly surfaceId: string;
+		readonly profileId: string;
+		readonly environmentId: string | null;
+		readonly repository: CloudCodingRepository;
+		readonly mainBefore: string;
+		readonly mainAfter: string;
+		readonly peerSessions: readonly PeerOpenSessionInput[];
+	}) => void;
 	readonly undoCodeRepoChange?: (
 		input: {
 			readonly jobId: string;
@@ -168,6 +203,7 @@ export interface SurfaceExecutionBridgePorts {
 	readonly folder?: SurfaceCompanyFolderPort;
 	readonly folderSnapshots?: SurfaceFolderSnapshotPort;
 	readonly completionRetryDelaysMs?: readonly number[];
+	readonly rethrowOnCodeHostFailure?: boolean;
 	readonly runOpsActionJob?: (
 		job: ClaimedSurfaceMergeJob,
 		signal: AbortSignal,
@@ -198,7 +234,7 @@ export type SurfaceExecutionHandlers = Required<
 export type ApplyStudioFolderPatchesResult =
 	| {
 			readonly status: "ready";
-			readonly files: Readonly<Record<string, string | null>>;
+			readonly files: Readonly<Record<string, SurfaceFolderFileValue>>;
 			readonly modifiedPaths: readonly string[];
 			readonly mainBefore: string;
 			readonly mainAfter: string;
@@ -207,7 +243,8 @@ export type ApplyStudioFolderPatchesResult =
 			readonly status: "conflicted";
 			readonly conflictChangeId: string;
 			readonly conflictPaths: readonly string[];
-			readonly files: Readonly<Record<string, string | null>>;
+			readonly files: Readonly<Record<string, SurfaceFolderFileValue>>;
+			readonly errorDetail?: string;
 	  };
 
 function formatErrorDetail(error: unknown, fallback: string): string {
@@ -227,16 +264,79 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 	return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
-function hashFolderFiles(files: Readonly<Record<string, string | null>>): string {
+function hashFolderFiles(files: Readonly<Record<string, SurfaceFolderFileValue>>): string {
 	const sortedEntries = Object.keys(files)
 		.sort()
 		.map((path) => [path, files[path] ?? null] as const);
 	return createHash("sha256").update(JSON.stringify(sortedEntries)).digest("hex");
 }
 
-function hashNullableText(value: string | null): string | null {
+function folderValueDigest(value: SurfaceFolderFileValue): string | null {
 	if (value === null) return null;
-	return createHash("sha256").update(value, "utf-8").digest("hex");
+	if (typeof value === "string") return createHash("sha256").update(value, "utf-8").digest("hex");
+	return `file:${value.file.manifestSha256}`;
+}
+
+function storedFileValue(file: SurfaceCompanyFolderStoredFile): { readonly file: SurfaceCompanyFolderStoredFile } {
+	return {
+		file: {
+			manifestSha256: file.manifestSha256,
+			fileSha256: file.fileSha256,
+			bytes: file.bytes,
+			mediaType: file.mediaType,
+			executable: file.executable,
+		},
+	};
+}
+
+function versionedFileValue(entry: SurfaceCompanyFolderVersionedFile | undefined): SurfaceFolderFileValue {
+	if (!entry) return null;
+	if (entry.file) return storedFileValue(entry.file);
+	return typeof entry.content === "string" ? entry.content : null;
+}
+
+function parseStoredFileValue(value: unknown): { readonly file: SurfaceCompanyFolderStoredFile } | null {
+	if (!isPlainObject(value) || !isPlainObject(value.file)) return null;
+	const file = value.file;
+	if (
+		typeof file.manifestSha256 !== "string" ||
+		!SHA256_HEX.test(file.manifestSha256) ||
+		typeof file.fileSha256 !== "string" ||
+		!SHA256_HEX.test(file.fileSha256) ||
+		typeof file.bytes !== "number" ||
+		!Number.isSafeInteger(file.bytes) ||
+		file.bytes < 0 ||
+		typeof file.mediaType !== "string" ||
+		typeof file.executable !== "boolean"
+	) {
+		return null;
+	}
+	return storedFileValue({
+		manifestSha256: file.manifestSha256,
+		fileSha256: file.fileSha256,
+		bytes: file.bytes,
+		mediaType: file.mediaType,
+		executable: file.executable,
+	});
+}
+
+function unverifiedFilesDetail(missingPaths: readonly string[], mismatchedPaths: readonly string[]): string {
+	const problems = [
+		...(missingPaths.length > 0 ? [`Stored file not found in the company folder: ${missingPaths.join(", ")}`] : []),
+		...(mismatchedPaths.length > 0
+			? [`Stored file does not match its reference: ${mismatchedPaths.join(", ")}`]
+			: []),
+	];
+	return formatErrorDetail(problems.join(". "), "Stored file not found in the company folder");
+}
+
+function commitOperation(
+	path: string,
+	expectedVersion: string | null,
+	value: SurfaceFolderFileValue,
+): SurfaceCompanyFolderCommitOperation {
+	if (value !== null && typeof value === "object") return { path, expectedVersion, file: value.file };
+	return { path, expectedVersion, content: value };
 }
 
 function delayWithAbort(ms: number, signal: AbortSignal): Promise<void> {
@@ -357,45 +457,125 @@ function mergeJsonPatch(
 	return { merged, conflicts };
 }
 
+function lookupChangeBaseFile(
+	baseFiles: Readonly<Record<string, string | null>> | null | undefined,
+	rawPath: string,
+	safePath: string,
+): { readonly hasBase: boolean; readonly content: string | null } {
+	if (!baseFiles) return { hasBase: false, content: null };
+	if (Object.hasOwn(baseFiles, rawPath)) return { hasBase: true, content: baseFiles[rawPath] ?? null };
+	if (Object.hasOwn(baseFiles, safePath)) return { hasBase: true, content: baseFiles[safePath] ?? null };
+	return { hasBase: false, content: null };
+}
+
 export function applyStudioFolderPatches(
-	baseFiles: Readonly<Record<string, string | null>>,
-	changes: readonly { readonly changeId: string; readonly ops: readonly StudioPatchOp[] }[],
+	baseFiles: Readonly<Record<string, SurfaceFolderFileValue>>,
+	changes: readonly {
+		readonly changeId: string;
+		readonly ops: readonly StudioPatchOp[];
+		readonly baseFiles?: Readonly<Record<string, string | null>> | null;
+	}[],
 	folderRoot: string,
 ): ApplyStudioFolderPatchesResult {
 	const normalizedRoot = normalizeSurfaceFolderRoot(folderRoot);
 	if (!normalizedRoot) {
 		throw new Error("Surface folderRoot is required for folder_patch landing");
 	}
-	const working: Record<string, string | null> = { ...baseFiles };
+	const working: Record<string, SurfaceFolderFileValue> = { ...baseFiles };
 	const touchedWholeFiles = new Map<string, string>();
 	const touchedJsonKeys = new Map<string, Map<string, string>>();
 	const modifiedPaths = new Set<string>();
 
 	for (const change of changes) {
-		const snapshot: Record<string, string | null> = { ...working };
+		const snapshot: Record<string, SurfaceFolderFileValue> = { ...working };
 		const nextWholeFiles = new Map(touchedWholeFiles);
 		const nextJsonKeys = new Map<string, Map<string, string>>();
 		for (const [filePath, keys] of touchedJsonKeys) {
 			nextJsonKeys.set(filePath, new Map(keys));
 		}
 		const conflictPaths: string[] = [];
+		const storedMergePaths: string[] = [];
 		const changeModifiedPaths = new Set<string>();
 
 		for (const op of change.ops) {
 			const safePath = assertSurfaceFolderPatchPath(op.path, normalizedRoot);
-			if (op.op === "write_text" || op.op === "delete") {
+			if (op.op === "write_text" || op.op === "delete" || op.op === "write_file") {
 				const priorOwner = nextWholeFiles.get(safePath);
-				if (priorOwner && priorOwner !== change.changeId) {
-					conflictPaths.push(safePath);
+				const jsonOwners = nextJsonKeys.get(safePath);
+				const hasPriorWholeOther = Boolean(priorOwner && priorOwner !== change.changeId);
+				const hasPriorJsonOther = Boolean(
+					jsonOwners && [...jsonOwners.values()].some((owner) => owner !== change.changeId),
+				);
+				const changeBase = lookupChangeBaseFile(change.baseFiles, op.path, safePath);
+				const existingVal = working[safePath] ?? null;
+
+				if (op.op === "write_file") {
+					if (hasPriorWholeOther || hasPriorJsonOther) {
+						conflictPaths.push(safePath);
+						continue;
+					}
+					nextWholeFiles.set(safePath, change.changeId);
+					working[safePath] = storedFileValue({ ...op.file, executable: false });
+					changeModifiedPaths.add(safePath);
 					continue;
 				}
-				const jsonOwners = nextJsonKeys.get(safePath);
-				if (jsonOwners && [...jsonOwners.values()].some((owner) => owner !== change.changeId)) {
+
+				if (op.op === "delete") {
+					if (hasPriorWholeOther || hasPriorJsonOther) {
+						if (existingVal !== null) {
+							conflictPaths.push(safePath);
+							continue;
+						}
+					} else if (changeBase.hasBase && existingVal !== null && existingVal !== changeBase.content) {
+						conflictPaths.push(safePath);
+						continue;
+					}
+					nextWholeFiles.set(safePath, change.changeId);
+					working[safePath] = null;
+					changeModifiedPaths.add(safePath);
+					continue;
+				}
+
+				const initialLiveVal = baseFiles[safePath] ?? null;
+				const effectiveBase: { readonly hasBase: boolean; readonly content: string | null } = changeBase.hasBase
+					? changeBase
+					: hasPriorWholeOther || hasPriorJsonOther
+						? {
+								hasBase: typeof initialLiveVal === "string" || initialLiveVal === null,
+								content: typeof initialLiveVal === "string" ? initialLiveVal : null,
+							}
+						: { hasBase: false, content: null };
+
+				if (effectiveBase.hasBase && (existingVal === null || typeof existingVal === "string")) {
+					if (existingVal === effectiveBase.content) {
+						working[safePath] = op.content;
+					} else if (effectiveBase.content === null) {
+						if (existingVal !== op.content) {
+							conflictPaths.push(safePath);
+							continue;
+						}
+					} else if (existingVal === null) {
+						conflictPaths.push(safePath);
+						continue;
+					} else {
+						const merged = mergeStudioTextContent(safePath, effectiveBase.content, existingVal, op.content);
+						if (!merged.ok) {
+							conflictPaths.push(safePath);
+							continue;
+						}
+						working[safePath] = merged.content;
+					}
+					nextWholeFiles.set(safePath, change.changeId);
+					changeModifiedPaths.add(safePath);
+					continue;
+				}
+
+				if (hasPriorWholeOther || hasPriorJsonOther) {
 					conflictPaths.push(safePath);
 					continue;
 				}
 				nextWholeFiles.set(safePath, change.changeId);
-				working[safePath] = op.op === "delete" ? null : op.content;
+				working[safePath] = op.content;
 				changeModifiedPaths.add(safePath);
 				continue;
 			}
@@ -407,6 +587,11 @@ export function applyStudioFolderPatches(
 			}
 			let currentObj: Record<string, unknown> = {};
 			const existing = working[safePath];
+			if (existing !== null && typeof existing === "object") {
+				conflictPaths.push(safePath);
+				storedMergePaths.push(safePath);
+				continue;
+			}
 			if (typeof existing === "string") {
 				try {
 					const parsed: unknown = JSON.parse(existing);
@@ -437,6 +622,9 @@ export function applyStudioFolderPatches(
 				conflictChangeId: change.changeId,
 				conflictPaths: [...new Set(conflictPaths)],
 				files: snapshot,
+				...(storedMergePaths.length > 0
+					? { errorDetail: `merge_json cannot change a stored file: ${[...new Set(storedMergePaths)].join(", ")}` }
+					: {}),
 			};
 		}
 
@@ -456,32 +644,6 @@ export function applyStudioFolderPatches(
 	};
 }
 
-export class InMemorySurfaceFolderSnapshotStore implements SurfaceFolderSnapshotPort {
-	readonly #byKey = new Map<string, SurfaceFolderUndoSnapshot>();
-
-	async saveSnapshot(snapshot: SurfaceFolderUndoSnapshot): Promise<void> {
-		const copy = structuredClone(snapshot);
-		this.#byKey.set(`${snapshot.profileId}:${snapshot.surfaceId}:sha:${snapshot.snapshotId}`, copy);
-		for (const changeId of snapshot.changeIds) {
-			this.#byKey.set(`${snapshot.profileId}:${snapshot.surfaceId}:change:${changeId}`, copy);
-		}
-	}
-
-	async loadSnapshot(input: {
-		readonly profileId: string;
-		readonly surfaceId: string;
-		readonly changeId: string;
-		readonly snapshotId?: string | null;
-	}): Promise<SurfaceFolderUndoSnapshot | null> {
-		if (input.snapshotId) {
-			const bySha = this.#byKey.get(`${input.profileId}:${input.surfaceId}:sha:${input.snapshotId}`);
-			if (bySha) return structuredClone(bySha);
-		}
-		const byChange = this.#byKey.get(`${input.profileId}:${input.surfaceId}:change:${input.changeId}`);
-		return byChange ? structuredClone(byChange) : null;
-	}
-}
-
 export async function undoSurfaceCodeRepoChange(
 	codeHostJob: CodeHostJob,
 	input: {
@@ -493,53 +655,77 @@ export async function undoSurfaceCodeRepoChange(
 		readonly andLater?: boolean;
 	},
 ): Promise<SurfaceCodeRepoUndoOutcome> {
-	try {
-		const undone = await undoCodeChange(codeHostJob, {
-			repository: input.repository,
-			requestId: input.jobId,
-			change: {
-				n: 1,
-				mainBefore: input.landedMainBefore,
-				mainAfter: input.landedMainAfter,
-			},
-			andLater: input.andLater ?? false,
-			message: `Undo surface change ${input.changeId}`,
-		});
-		if (undone.state === "nothing") {
-			return { status: "landed", mainBefore: undone.mainSha, mainAfter: undone.mainSha };
-		}
-		return { status: "landed", mainBefore: undone.mainBefore, mainAfter: undone.mainAfter };
-	} catch (error) {
-		if (error instanceof CodeHostRefusal && error.code === "CODE_HOST_UNDO_CONFLICT") {
+	for (let attempt = 0; attempt < 2; attempt += 1) {
+		try {
+			await prepareSurfaceRepository(codeHostJob, { repository: input.repository, slug: input.repository.name });
+			const undone = await undoCodeChange(codeHostJob, {
+				repository: input.repository,
+				requestId: input.jobId,
+				change: {
+					n: 1,
+					mainBefore: input.landedMainBefore,
+					mainAfter: input.landedMainAfter,
+				},
+				andLater: input.andLater ?? false,
+				message: `Undo surface change ${input.changeId}`,
+			});
+			if (undone.state === "nothing") {
+				return { status: "landed", mainBefore: undone.mainSha, mainAfter: undone.mainSha };
+			}
+			return { status: "landed", mainBefore: undone.mainBefore, mainAfter: undone.mainAfter };
+		} catch (error) {
+			if (attempt === 0 && error instanceof CodeHostJobFailure && error.code === "CODE_HOST_BASE_MOVED") {
+				continue;
+			}
+			if (error instanceof CodeHostRefusal && error.code === "CODE_HOST_UNDO_CONFLICT") {
+				return {
+					status: "conflicted",
+					conflictPaths: error.paths,
+					errorDetail: formatConflictDetail(error.paths),
+				};
+			}
 			return {
-				status: "conflicted",
-				conflictPaths: error.paths,
-				errorDetail: formatConflictDetail(error.paths),
+				status: "failed",
+				errorDetail: formatErrorDetail(error, "Code-repository undo failed"),
 			};
 		}
-		return {
-			status: "failed",
-			errorDetail: formatErrorDetail(error, "Code-repository undo failed"),
-		};
 	}
+	return { status: "failed", errorDetail: "Code-repository undo failed after concurrent branch update" };
 }
 
 export async function collectSharedCompanyAssets(
 	folder: Pick<SurfaceCompanyFolderPort, "readFiles">,
 	profileId: string,
 	signal: AbortSignal,
+	productFolderRoots?: readonly string[] | null,
 ): Promise<Readonly<Record<string, string>>> {
+	const { specsPaths, catalogPaths } = sharedProductAssetCandidates(productFolderRoots);
+	const requestPaths = [...new Set([...IDENTITY_SHARED_ASSET_PATHS, ...specsPaths, ...catalogPaths])];
 	let raw: Readonly<Record<string, string | null>>;
 	try {
-		raw = await folder.readFiles({ profileId, folderRoot: "", paths: [...SHARED_COMPANY_ASSET_PATHS] }, signal);
+		raw = await folder.readFiles({ profileId, folderRoot: "", paths: requestPaths }, signal);
 	} catch {
 		return {};
 	}
 	const mounted: Record<string, string> = {};
-	for (const assetPath of SHARED_COMPANY_ASSET_PATHS) {
+	for (const assetPath of IDENTITY_SHARED_ASSET_PATHS) {
 		const content = raw[assetPath];
 		if (typeof content !== "string") continue;
 		mounted[`${SURFACE_SHARED_DIR}/${assetPath}`] = content;
+	}
+	for (const specsPath of specsPaths) {
+		const content = raw[specsPath];
+		if (typeof content === "string") {
+			mounted[`${SURFACE_SHARED_DIR}/${PRODUCT_SPECS_PATH}`] = content;
+			break;
+		}
+	}
+	for (const catalogPath of catalogPaths) {
+		const content = raw[catalogPath];
+		if (typeof content === "string") {
+			mounted[`${SURFACE_SHARED_DIR}/${PRODUCT_CATALOG_PATH}`] = content;
+			break;
+		}
 	}
 	const existingCss = raw[IDENTITY_TOKENS_CSS_PATH];
 	const tokensJson = raw[IDENTITY_TOKENS_JSON_PATH];
@@ -594,10 +780,15 @@ function parseDurableFolderSnapshot(
 	if (!folderRoot) return null;
 	const filesRaw = raw.filesBefore;
 	if (!filesRaw || typeof filesRaw !== "object" || Array.isArray(filesRaw)) return null;
-	const filesBefore: Record<string, string | null> = {};
+	const filesBefore: Record<string, SurfaceFolderFileValue> = {};
 	for (const [path, value] of Object.entries(filesRaw as Record<string, unknown>)) {
-		if (value !== null && typeof value !== "string") return null;
-		filesBefore[path] = value;
+		if (value === null || typeof value === "string") {
+			filesBefore[path] = value;
+			continue;
+		}
+		const stored = parseStoredFileValue(value);
+		if (!stored) return null;
+		filesBefore[path] = stored;
 	}
 	const changeIds = Array.isArray(raw.changeIds)
 		? raw.changeIds.filter((item): item is string => typeof item === "string")
@@ -654,6 +845,9 @@ export function createSurfaceExecutionHandlers(ports: SurfaceExecutionBridgePort
 			);
 			await prepareSurfaceRepository(codeHostJob, { repository, slug: repository.name });
 		} catch (error) {
+			if ((error instanceof CodeHostJobFailure && error.code === "CODE_HOST_JOB_YIELDED") || signal.aborted) {
+				throw error;
+			}
 			await ports.controlPlane.completeSurfacePreview(
 				{
 					previewId: job.previewId,
@@ -667,8 +861,12 @@ export function createSurfaceExecutionHandlers(ports: SurfaceExecutionBridgePort
 		}
 
 		const buildAndUploadPreview = ports.buildAndUploadPreview;
+		const productFolderRoots =
+			ports.folder && ports.resolveProductFolderRoots
+				? await ports.resolveProductFolderRoots(job.profileId, signal).catch(() => undefined)
+				: undefined;
 		const sharedAssets = ports.folder
-			? await collectSharedCompanyAssets(ports.folder, job.profileId, signal)
+			? await collectSharedCompanyAssets(ports.folder, job.profileId, signal, productFolderRoots)
 			: undefined;
 		// WHY: qorpera_surface_upsert_preview uses all-zero SHA when live_head_sha is unset; omit so git resolves main.
 		const baseSha = job.baseSha && job.baseSha !== ZERO_SHA ? job.baseSha : undefined;
@@ -680,6 +878,7 @@ export function createSurfaceExecutionHandlers(ports: SurfaceExecutionBridgePort
 				shortHostId: job.shortHostId,
 				repository,
 				...(baseSha ? { baseSha } : {}),
+				...(job.reconciledCommitSha ? { reconciledCommitSha: job.reconciledCommitSha } : {}),
 				...(job.exploration ? { exploration: job.exploration } : {}),
 				changes: (job.changes ?? []).map((change) => ({
 					changeId: change.changeId,
@@ -750,12 +949,18 @@ export function createSurfaceExecutionHandlers(ports: SurfaceExecutionBridgePort
 			signal,
 		);
 		await prepareSurfaceRepository(codeHostJob, { repository, slug: repository.name });
+		// WHY: Defer peer session rebases off the Approve critical path so landing main and completing the merge never block on K peer worktrees.
 		const outcome = await approveAndSyncSurfaceChanges(codeHostJob, {
 			surfaceId: job.surfaceId,
 			sessionId: job.sessionId ?? job.jobId,
 			workerId: job.sessionWorkerId ?? job.sessionId ?? job.jobId,
+			...(job.sessionWorkerId && job.sessionBranchHeadSha ? { sessionBranchHeadSha: job.sessionBranchHeadSha } : {}),
+			...(job.sessionWorkerId && job.sessionRecordedChangeHeadShas
+				? { recordedChangeHeadShas: job.sessionRecordedChangeHeadShas }
+				: {}),
 			repository,
 			...(job.expectMainSha ? { expectMainSha: job.expectMainSha } : {}),
+			...(job.reconciledCommitSha ? { reconciledCommitSha: job.reconciledCommitSha } : {}),
 			autoPublish: job.autoPublish ?? Boolean(job.payload.autoPublish),
 			sessionState: job.sessionState ?? "ready",
 			sessionHasActiveChat: job.sessionHasActiveChat ?? false,
@@ -764,7 +969,7 @@ export function createSurfaceExecutionHandlers(ports: SurfaceExecutionBridgePort
 				approvedChanges.map((change) => ({ changeId: change.changeId, status: "merging" as const })),
 			approvedChanges,
 			siblingRemainingChanges,
-			peerSessions: job.peerSessions ?? [],
+			peerSessions: [],
 		});
 
 		if (outcome.status === "conflicted") {
@@ -791,6 +996,43 @@ export function createSurfaceExecutionHandlers(ports: SurfaceExecutionBridgePort
 			},
 			signal,
 		);
+		const activePeerSessions = (job.peerSessions ?? []).filter((peer) => peer.remainingChanges.length > 0);
+		if (ports.schedulePeerSessionSync) {
+			await ports.onSessionChangesRebased?.(
+				{
+					jobId: job.jobId,
+					surfaceId: job.surfaceId,
+					sessionId: job.sessionId,
+					mainBefore: outcome.mainBefore,
+					mainAfter: outcome.mainAfter,
+					nextSessionState: outcome.nextSessionState,
+					siblingRebase: outcome.siblingRebase,
+					peerSync: [],
+				},
+				signal,
+			);
+			if (activePeerSessions.length > 0) {
+				ports.schedulePeerSessionSync({
+					jobId: job.jobId,
+					surfaceId: job.surfaceId,
+					profileId: job.profileId,
+					environmentId: job.environmentId ?? null,
+					repository,
+					mainBefore: outcome.mainBefore,
+					mainAfter: outcome.mainAfter,
+					peerSessions: activePeerSessions,
+				});
+			}
+			return;
+		}
+		const peerSync =
+			activePeerSessions.length > 0
+				? await syncPeerSurfaceSessions(codeHostJob, {
+						repository,
+						ontoSha: outcome.mainAfter,
+						peerSessions: activePeerSessions,
+					})
+				: [];
 		await ports.onSessionChangesRebased?.(
 			{
 				jobId: job.jobId,
@@ -800,7 +1042,7 @@ export function createSurfaceExecutionHandlers(ports: SurfaceExecutionBridgePort
 				mainAfter: outcome.mainAfter,
 				nextSessionState: outcome.nextSessionState,
 				siblingRebase: outcome.siblingRebase,
-				peerSync: outcome.peerSync,
+				peerSync,
 			},
 			signal,
 		);
@@ -828,8 +1070,11 @@ export function createSurfaceExecutionHandlers(ports: SurfaceExecutionBridgePort
 			throw new Error("No approved folder patches were provided to land");
 		}
 
-		const parsedChanges: { readonly changeId: string; readonly ops: readonly StudioPatchOp[] }[] = [];
-		const targetPaths = new Set<string>();
+		const originalChanges: {
+			readonly changeId: string;
+			readonly ops: readonly StudioPatchOp[];
+			readonly baseFiles?: Readonly<Record<string, string | null>> | null;
+		}[] = [];
 		for (const change of approvedRaw) {
 			if (change.patchManifest === null || change.patchManifest === undefined) {
 				throw new Error(`Approved folder change ${change.changeId} has no patchManifest`);
@@ -838,10 +1083,64 @@ export function createSurfaceExecutionHandlers(ports: SurfaceExecutionBridgePort
 			if (ops.length === 0) {
 				throw new Error(`Approved folder change ${change.changeId} has an empty patchManifest`);
 			}
-			for (const op of ops) {
+			originalChanges.push({ changeId: change.changeId, ops, baseFiles: change.baseFiles ?? null });
+		}
+
+		const parsedChanges: {
+			readonly changeId: string;
+			readonly ops: readonly StudioPatchOp[];
+			readonly baseFiles?: Readonly<Record<string, string | null>> | null;
+		}[] = [];
+		const targetPaths = new Set<string>();
+		if (job.reconciledPatchManifest !== undefined && job.reconciledPatchManifest !== null) {
+			let reconciledOps: StudioPatchOp[] | null = null;
+			try {
+				const parsed = parseStudioPatchOps(job.reconciledPatchManifest, "reconciledPatchManifest");
+				if (parsed.length > 0) reconciledOps = parsed;
+			} catch {}
+			if (!reconciledOps) {
+				await completeMerge(
+					{
+						jobId: job.jobId,
+						status: "failed",
+						errorDetail: "SURFACE_RECONCILIATION_INCOMPLETE: reconciled patch manifest is empty or invalid",
+					},
+					signal,
+				);
+				return;
+			}
+			const composed = composeReconciledFolderChanges(originalChanges, reconciledOps, {
+				folderRoot: normalizedRoot,
+				conflictPaths: job.reconciledConflictPaths,
+			});
+			if (!composed.ok) {
+				await completeMerge(
+					{
+						jobId: job.jobId,
+						status: "failed",
+						errorDetail: `SURFACE_RECONCILIATION_INCOMPLETE: missing required paths: ${composed.missingPaths.join(", ")}`,
+					},
+					signal,
+				);
+				return;
+			}
+			for (const preserved of composed.preservedChanges) {
+				for (const op of preserved.ops) {
+					targetPaths.add(assertSurfaceFolderPatchPath(op.path, normalizedRoot));
+				}
+				parsedChanges.push(preserved);
+			}
+			for (const op of composed.reconciledOps) {
 				targetPaths.add(assertSurfaceFolderPatchPath(op.path, normalizedRoot));
 			}
-			parsedChanges.push({ changeId: change.changeId, ops });
+			parsedChanges.push({ changeId: approvedRaw[0]!.changeId, ops: composed.reconciledOps });
+		} else {
+			for (const change of originalChanges) {
+				for (const op of change.ops) {
+					targetPaths.add(assertSurfaceFolderPatchPath(op.path, normalizedRoot));
+				}
+				parsedChanges.push(change);
+			}
 		}
 
 		const shouldCompileIdentityCss =
@@ -854,11 +1153,11 @@ export function createSurfaceExecutionHandlers(ports: SurfaceExecutionBridgePort
 			{ profileId: job.profileId, folderRoot: normalizedRoot, paths: orderedPaths },
 			signal,
 		);
-		const filesBefore: Record<string, string | null> = {};
+		const filesBefore: Record<string, SurfaceFolderFileValue> = {};
 		const versionsBefore: Record<string, string | null> = {};
 		for (const path of orderedPaths) {
 			const entry = versionedMap[path];
-			filesBefore[path] = entry && typeof entry.content === "string" ? entry.content : null;
+			filesBefore[path] = versionedFileValue(entry);
 			versionsBefore[path] = entry && typeof entry.version === "string" ? entry.version : null;
 		}
 
@@ -868,7 +1167,7 @@ export function createSurfaceExecutionHandlers(ports: SurfaceExecutionBridgePort
 				{
 					profileId: job.profileId,
 					surfaceId: job.surfaceId,
-					changeId: parsedChanges[0]!.changeId,
+					changeId: approvedRaw[0]!.changeId,
 				},
 				signal,
 			);
@@ -876,10 +1175,10 @@ export function createSurfaceExecutionHandlers(ports: SurfaceExecutionBridgePort
 				existingSnapshot?.afterContentSha256 &&
 				orderedPaths.every(
 					(path) =>
-						hashNullableText(filesBefore[path] ?? null) === (existingSnapshot.afterContentSha256![path] ?? null),
+						folderValueDigest(filesBefore[path] ?? null) === (existingSnapshot.afterContentSha256![path] ?? null),
 				)
 			) {
-				const changeIds = parsedChanges.map((change) => change.changeId);
+				const changeIds = approvedRaw.map((change) => change.changeId);
 				const versionsFitInline = Object.values(versionsBefore).every(
 					(value) => value === null || value.length <= MAX_SNAPSHOT_VERSION_CHARS,
 				);
@@ -918,14 +1217,14 @@ export function createSurfaceExecutionHandlers(ports: SurfaceExecutionBridgePort
 					status: "conflicted",
 					conflictChangeId: applied.conflictChangeId,
 					conflictPaths: applied.conflictPaths,
-					errorDetail: formatConflictDetail(applied.conflictPaths),
+					errorDetail: applied.errorDetail ?? formatConflictDetail(applied.conflictPaths),
 				},
 				signal,
 			);
 			return;
 		}
 
-		const finalFiles: Record<string, string | null> = { ...applied.files };
+		const finalFiles: Record<string, SurfaceFolderFileValue> = { ...applied.files };
 		const pathsToWrite = new Set<string>(applied.modifiedPaths);
 		let mainAfter = applied.mainAfter;
 		if (shouldCompileIdentityCss) {
@@ -937,11 +1236,11 @@ export function createSurfaceExecutionHandlers(ports: SurfaceExecutionBridgePort
 			}
 		}
 
-		const changeIds = parsedChanges.map((change) => change.changeId);
+		const changeIds = approvedRaw.map((change) => change.changeId);
 		const afterContentSha256: Record<string, string | null> = {};
 		const placeholderVersionsAfter: Record<string, string> = {};
 		for (const path of orderedPaths) {
-			afterContentSha256[path] = hashNullableText(finalFiles[path] ?? null);
+			afterContentSha256[path] = folderValueDigest(finalFiles[path] ?? null);
 			placeholderVersionsAfter[path] = "v".repeat(MAX_SNAPSHOT_VERSION_CHARS);
 		}
 
@@ -985,16 +1284,25 @@ export function createSurfaceExecutionHandlers(ports: SurfaceExecutionBridgePort
 			await ports.folderSnapshots.saveSnapshot(baseSnapshot, signal);
 		}
 
-		const operations: SurfaceCompanyFolderCommitOperation[] = [...pathsToWrite].sort().map((path) => ({
-			path,
-			expectedVersion: versionsBefore[path] ?? null,
-			content: finalFiles[path] ?? null,
-		}));
+		const operations: SurfaceCompanyFolderCommitOperation[] = [...pathsToWrite]
+			.sort()
+			.map((path) => commitOperation(path, versionsBefore[path] ?? null, finalFiles[path] ?? null));
 
 		const commitResult = await ports.folder.commitFiles(
 			{ profileId: job.profileId, folderRoot: normalizedRoot, operations },
 			signal,
 		);
+		if (commitResult.status === "unverified_files") {
+			await completeMerge(
+				{
+					jobId: job.jobId,
+					status: "failed",
+					errorDetail: unverifiedFilesDetail(commitResult.missingPaths, commitResult.mismatchedPaths),
+				},
+				signal,
+			);
+			return;
+		}
 		if (commitResult.status === "conflict") {
 			await completeMerge(
 				{
@@ -1190,9 +1498,9 @@ export function createSurfaceExecutionHandlers(ports: SurfaceExecutionBridgePort
 			throw new Error("Folder undo job has an invalid folderRoot");
 		}
 		const restoreEntries = Object.entries(snapshot.filesBefore)
-			.map(([path, content]) => ({
+			.map(([path, value]) => ({
 				path: assertSurfaceFolderPatchPath(path, normalizedRoot),
-				content,
+				value,
 			}))
 			.sort((left, right) => left.path.localeCompare(right.path));
 		const currentVersioned = await ports.folder.readFilesWithVersions(
@@ -1205,11 +1513,10 @@ export function createSurfaceExecutionHandlers(ports: SurfaceExecutionBridgePort
 		);
 
 		// WHY: If a prior undo attempt already restored filesBefore and crashed before reporting completion, report landed idempotently instead of conflicting.
-		const alreadyReverted = restoreEntries.every((entry) => {
-			const current = currentVersioned[entry.path];
-			const currentContent = current && typeof current.content === "string" ? current.content : null;
-			return hashNullableText(currentContent) === hashNullableText(entry.content);
-		});
+		const alreadyReverted = restoreEntries.every(
+			(entry) =>
+				folderValueDigest(versionedFileValue(currentVersioned[entry.path])) === folderValueDigest(entry.value),
+		);
 		if (alreadyReverted) {
 			markCommitted();
 			await completeCommittedMerge(
@@ -1228,14 +1535,13 @@ export function createSurfaceExecutionHandlers(ports: SurfaceExecutionBridgePort
 		for (const entry of restoreEntries) {
 			const current = currentVersioned[entry.path];
 			const currentVersion = current?.version ?? null;
-			const currentContent = current && typeof current.content === "string" ? current.content : null;
 			if (snapshot.versionsAfter && (snapshot.versionsAfter[entry.path] ?? null) !== currentVersion) {
 				conflictPaths.push(entry.path);
 				continue;
 			}
 			if (
 				snapshot.afterContentSha256 &&
-				(snapshot.afterContentSha256[entry.path] ?? null) !== hashNullableText(currentContent)
+				(snapshot.afterContentSha256[entry.path] ?? null) !== folderValueDigest(versionedFileValue(current))
 			) {
 				conflictPaths.push(entry.path);
 			}
@@ -1255,17 +1561,30 @@ export function createSurfaceExecutionHandlers(ports: SurfaceExecutionBridgePort
 		}
 
 		// WHY: Pin expectedVersion to post-landing versionsAfter so concurrent edits after landing never get overwritten.
-		const operations: SurfaceCompanyFolderCommitOperation[] = restoreEntries.map((entry) => ({
-			path: entry.path,
-			expectedVersion: snapshot.versionsAfter
-				? (snapshot.versionsAfter[entry.path] ?? null)
-				: (currentVersioned[entry.path]?.version ?? null),
-			content: entry.content,
-		}));
+		const operations: SurfaceCompanyFolderCommitOperation[] = restoreEntries.map((entry) =>
+			commitOperation(
+				entry.path,
+				snapshot.versionsAfter
+					? (snapshot.versionsAfter[entry.path] ?? null)
+					: (currentVersioned[entry.path]?.version ?? null),
+				entry.value,
+			),
+		);
 		const commitResult = await ports.folder.commitFiles(
 			{ profileId: job.profileId, folderRoot: normalizedRoot, operations },
 			signal,
 		);
+		if (commitResult.status === "unverified_files") {
+			await completeMerge(
+				{
+					jobId: job.jobId,
+					status: "failed",
+					errorDetail: unverifiedFilesDetail(commitResult.missingPaths, commitResult.mismatchedPaths),
+				},
+				signal,
+			);
+			return;
+		}
 		if (commitResult.status === "conflict") {
 			await completeMerge(
 				{
@@ -1366,6 +1685,9 @@ export function createSurfaceExecutionHandlers(ports: SurfaceExecutionBridgePort
 				);
 			}
 		} catch (error) {
+			if (ports.rethrowOnCodeHostFailure && sourceKind === "code_repo" && !reported && !committed) {
+				throw error;
+			}
 			if (!reported && !committed) {
 				await ports.controlPlane.completeSurfaceMerge(
 					{
@@ -1391,9 +1713,18 @@ export function createSurfaceExecutionHandlers(ports: SurfaceExecutionBridgePort
 			if (!ports.publishSurface) {
 				throw new Error("Surface publish handler is not configured");
 			}
-			const liveHeadSha = typeof job.payload.liveHeadSha === "string" ? job.payload.liveHeadSha : null;
+			const liveHeadSha =
+				typeof job.liveHeadSha === "string"
+					? job.liveHeadSha
+					: typeof job.payload.liveHeadSha === "string"
+						? job.payload.liveHeadSha
+						: null;
+			const productFolderRoots =
+				ports.folder && ports.resolveProductFolderRoots
+					? await ports.resolveProductFolderRoots(job.profileId, signal).catch(() => undefined)
+					: undefined;
 			const sharedAssets = ports.folder
-				? await collectSharedCompanyAssets(ports.folder, job.profileId, signal)
+				? await collectSharedCompanyAssets(ports.folder, job.profileId, signal, productFolderRoots)
 				: undefined;
 			const result = await ports.publishSurface(
 				{
@@ -1419,6 +1750,9 @@ export function createSurfaceExecutionHandlers(ports: SurfaceExecutionBridgePort
 				signal,
 			);
 		} catch (error) {
+			if ((error instanceof CodeHostJobFailure && error.code === "CODE_HOST_JOB_YIELDED") || signal.aborted) {
+				throw error;
+			}
 			await ports.controlPlane.completeSurfacePublish(
 				{
 					jobId: job.jobId,

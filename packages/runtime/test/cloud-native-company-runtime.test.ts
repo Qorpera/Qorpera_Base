@@ -3,8 +3,8 @@ import { lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { CompanyComputerScreenLease } from "@qorpera/cloud-client/cloud-company-computer-contract";
 import { writeRoutineFile } from "@qorpera/cloud-client/company-state-files";
+import { UUID_PATTERN } from "@qorpera/contracts";
 import { CLOUD_AGENT_HEAD_BYTES, CLOUD_AGENT_HEAD_SCHEMA } from "@qorpera/runtime/cloud-agent-head";
 import {
 	CLOUD_AGENT_NO_FINAL_SEND_CODE,
@@ -12,18 +12,12 @@ import {
 	type CloudAgentSendReceipt,
 } from "@qorpera/runtime/cloud-agent-mouth";
 import { CLAUDE_WORKER_CATALOG } from "@qorpera/runtime/cloud-claude-worker";
-import {
-	type CloudCompanyComputerSessionFactory,
-	createCloudCompanyComputerSession,
-} from "@qorpera/runtime/cloud-company-computer-control";
-import type { CompanyComputerCloudEndpoint } from "@qorpera/runtime/cloud-company-computer-tools";
 import { HttpCloudCompanyPathControl } from "@qorpera/runtime/cloud-company-path-control";
 import type { CloudCompanyPathControl, CloudCompanyPathRpc } from "@qorpera/runtime/cloud-company-path-gateway";
 import type {
 	CloudCompanyPathPresence,
 	CloudCompanyPathPresenceFactory,
 } from "@qorpera/runtime/cloud-company-path-presence";
-import { CloudCompanyFolderRpcError } from "@qorpera/runtime/cloud-company-path-refusal";
 import { CloudControlRpcEnded, CloudControlRpcRefused } from "@qorpera/runtime/cloud-control-errors";
 import { GeminiCapReachedError, GeminiKeyRevokedError } from "@qorpera/runtime/cloud-gemini-tool-session";
 import { CLOUD_LIGHT_ASK_NAME_APP_GROUP, composeCloudLightAsk } from "@qorpera/runtime/cloud-light-ask";
@@ -66,13 +60,7 @@ import {
 	CLOUD_ASK_MEMBER_PAYLOAD_SCHEMA,
 	cloudAskMemberInstructions,
 } from "@qorpera/runtime/cloud-thread-interactions";
-import { MEMORY_BRANCHES_SCHEMA } from "@qorpera/runtime/memory-tree/branches";
 import { COMPACT_EFFORT, COMPACT_MODEL } from "@qorpera/runtime/memory-tree/compact";
-import { MEMORY_VIEW_RECORD_SCHEMA, MEMORY_VIEW_SCHEMA } from "@qorpera/runtime/memory-tree/compose";
-import { MEMORY_COMPACTION_RECORD_SCHEMA } from "@qorpera/runtime/memory-tree/conversation-lines";
-import { memoryBlockPath } from "@qorpera/runtime/memory-tree/tree";
-import { memoryPromptCacheKey } from "@qorpera/runtime/memory-tree/view";
-import { MEMORY_RELEASE_SCHEMA } from "@qorpera/runtime/memory-tree/zoom";
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "vitest";
 import { nativeCompanyContextFixture } from "./fixtures/native-company-context-fixture.ts";
 
@@ -137,7 +125,13 @@ async function fixture(
 	const f = nativeCompanyContextFixture();
 	// A light ask's run (the fake Codex's compactor modes: only side threads answer there) has no conversation either.
 	const light = mode.startsWith("compact");
-	if (mode === "company-silent" || mode === "company-worker" || mode === "company-claude-worker" || light) {
+	if (
+		mode === "company-silent" ||
+		mode === "company-worker" ||
+		mode === "company-claude-worker" ||
+		mode === "company-surface-narrate" ||
+		light
+	) {
 		f.context = { ...f.context, identity: { ...f.context.identity, sessionId: null } };
 		f.authority = { ...f.authority, identity: { ...f.authority.identity, sessionId: null } };
 	}
@@ -599,7 +593,7 @@ async function fixture(
 	const control = {
 		describeToolAuthority: vi.fn(async () => structuredClone(f.authority)),
 		beginToolOperation: vi.fn<CloudNativeToolOperationControlPlane["beginToolOperation"]>(async (_binding, input) => {
-			if (mode !== "company-secret" && mode !== "company-office") throw new Error("No generic effects expected");
+			if (mode !== "company-secret") throw new Error("No generic effects expected");
 			return {
 				run_id: f.binding.runId,
 				receipt_id: input.receiptId,
@@ -611,7 +605,7 @@ async function fixture(
 		}),
 		completeToolOperation: vi.fn<CloudNativeToolOperationControlPlane["completeToolOperation"]>(
 			async (_binding, input) => {
-				if (mode !== "company-secret" && mode !== "company-office") throw new Error("No generic effects expected");
+				if (mode !== "company-secret") throw new Error("No generic effects expected");
 				return {
 					run_id: f.binding.runId,
 					receipt_id: input.receiptId,
@@ -670,67 +664,6 @@ async function fixture(
 				}
 			: undefined;
 	const evidence = join(root, "evidence.json");
-	const officeScope = {
-		companyId: f.authority.identity.companyId,
-		environmentId: f.authority.identity.environmentId,
-		companyComputerId: randomUUID(),
-		logicalComputerId: randomUUID(),
-	};
-	const officeLease: CompanyComputerScreenLease = {
-		binding: {
-			...officeScope,
-			computerGeneration: 1,
-			screenId: randomUUID(),
-			screenOrdinal: 1,
-			screenGeneration: 1,
-			staffAgentId: f.authority.identity.staffAgentId,
-		},
-		leaseId: randomUUID(),
-		epoch: 1,
-		validForMs: 30_000,
-		driver: { kind: "agent", runId: f.binding.runId, staffAgentId: f.authority.identity.staffAgentId },
-	};
-	const officeCall = vi.fn(async (_method: string, args: Record<string, unknown>, signal: AbortSignal) => {
-		expect(args.p_binding).toEqual(f.binding);
-		expect(args.p_scope).toEqual(officeScope);
-		signal.throwIfAborted();
-		return args.p_action === "release"
-			? { state: "released" }
-			: { state: "admitted", lease: structuredClone(officeLease) };
-	});
-	const officeEndpoint: CompanyComputerCloudEndpoint = {
-		capabilities: ["shell"],
-		resourceTarget: { grantId: randomUUID(), version: 1 },
-		authorize: vi.fn(async () => {}),
-		perform: vi.fn<CompanyComputerCloudEndpoint["perform"]>(async (operation, lease, effect) => {
-			expect(operation).toMatchObject({
-				tool: "computer_shell",
-				arguments: { command: "printf office" },
-				target: { binding: officeLease.binding, resources: officeEndpoint.resourceTarget },
-			});
-			expect(lease).toEqual(officeLease);
-			expect(effect.identity).toEqual(f.authority.identity);
-			expect(effect.receiptId).toEqual(expect.any(String));
-			return { kind: "text", value: "SYNTHETIC_OFFICE_RESULT" };
-		}),
-	};
-	const officeClose = vi.fn<() => Promise<void>>();
-	const officeSession = vi.fn<CloudCompanyComputerSessionFactory>(async (run, operations) => {
-		expect(run.binding).toEqual(f.binding);
-		expect(run.signal.aborted).toBe(false);
-		const session = createCloudCompanyComputerSession({
-			run,
-			operations,
-			scope: officeScope,
-			control: { call: officeCall },
-			endpoint: officeEndpoint,
-		});
-		officeClose.mockImplementation(async () => {
-			expect(run.signal.aborted).toBe(true);
-			await session.close();
-		});
-		return { tools: session.tools, close: officeClose };
-	});
 	// The native host's dispatch with the job begun, as the provider service begins it; below its fetch, the entry point
 	// as SQL answers it: the call it names, with its arguments, or a test's own answer for one call.
 	const entryCalls: { entry: string; name: string; args: Record<string, unknown>; apikey: string | null }[] = [];
@@ -792,7 +725,6 @@ async function fixture(
 				throw new Error("No company account expected");
 			},
 		},
-		...(mode === "company-office" ? { computerSession: officeSession } : {}),
 		...extra,
 		// A relay socket only offers the search here; this suite never searches.
 		...(folderSearch ? { folderSearch: { socketPath: "/run/qorpera-folder-relay/0.sock" } } : {}),
@@ -810,11 +742,11 @@ async function fixture(
 		folderBytes: () => ({
 			put: async (bytes: Uint8Array, mediaType: string) => {
 				if (!savedBytes) throw new Error("No folder bytes in this suite");
-				const text = new TextDecoder().decode(bytes);
-				savedBytes.set(folderSha(text), text);
+				const fileSha256 = createHash("sha256").update(bytes).digest("hex");
+				savedBytes.set(fileSha256, new TextDecoder().decode(bytes));
 				return {
-					manifestSha256: folderSha(`manifest:${text}`),
-					fileSha256: folderSha(text),
+					manifestSha256: folderSha(`manifest:${fileSha256}`),
+					fileSha256,
 					bytes: bytes.byteLength,
 					mediaType,
 				};
@@ -926,10 +858,6 @@ async function fixture(
 		connectorGrantId,
 		moreConnectors,
 		observations,
-		officeCall,
-		officeSession,
-		officeClose,
-		officeEndpoint,
 	};
 }
 
@@ -1103,93 +1031,10 @@ it("starts a run whose continuation printed a webhook signing secret without the
 	expect(start.p_context_sha256).toBe(createHash("sha256").update(composed).digest("hex"));
 });
 
-it("composes office tools with the actual admitted native run and existing effect ledger, then releases occupancy", async () => {
-	const f = await fixture("company-office");
-	const result = await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal);
-	// The office command is an acting call: it passed the review step (approved in this fixture).
-	expect(f.reviewedTools).toEqual(["computer_shell"]);
-	expect(result.delivery.messageCount).toBe(2);
-	expect(f.officeSession).toHaveBeenCalledTimes(1);
-	// The run's offline commands (F3 4d), which its computer tools add to and its review reads: none here.
-	expect(f.officeSession.mock.calls[0][2]).toEqual({ offlineShells: new Set() });
-	expect(f.officeEndpoint.perform).toHaveBeenCalledTimes(1);
-	expect(f.control.beginToolOperation).toHaveBeenCalledTimes(1);
-	expect(f.control.completeToolOperation).toHaveBeenCalledTimes(1);
-	expect(f.officeClose).toHaveBeenCalledTimes(1);
-	expect(f.officeCall.mock.calls.filter(([, args]) => args.p_action === "release")).toHaveLength(1);
-	// What the machine saved under QorperaOS/interfaces/ or QorperaOS/tables/ is noted in the run's conversation once,
-	// after it closed (Interfaces I10).
-	const notes = f.pathCall.mock.calls.flatMap(([method], index) =>
-		method === "qorpera_folder_note_interface_changes" ? [f.pathCall.mock.invocationCallOrder[index]] : [],
-	);
-	expect(notes).toHaveLength(1);
-	expect(notes[0]).toBeGreaterThan(f.officeClose.mock.invocationCallOrder[0]);
-	const evidence = JSON.parse(await readFile(f.evidence, "utf8"));
-	const names = evidence.threadParameters.dynamicTools[0].tools.map((tool: { name: string }) => tool.name);
-	expect(names).toContain("computer_shell");
-	expect(names).toContain("computer_screen");
-	expect(names).not.toContain("computer_browser");
-	expect(names).not.toContain("computer_screenshot");
-	expect(JSON.parse(evidence.fenced.outputs[1].output)).toMatchObject({ trust: "untrusted_data" });
-	expect(JSON.stringify(evidence.fenced.outputs)).toContain("SYNTHETIC_OFFICE_RESULT");
-	expect(await readFile(join(f.companyRoot, "private-sentinel"), "utf8")).toBe("UNCHANGED_COMPANY_BYTES");
-});
-
-it("fails the native result when office cleanup is unconfirmed, without repeating the effect", async () => {
-	const f = await fixture("company-office");
-	const original = f.officeCall.getMockImplementation()!;
-	f.officeCall.mockImplementation(async (method, args, signal) => {
-		if (args.p_action === "release") throw new Error("OFFICE_RELEASE_UNAVAILABLE");
-		return original(method, args, signal);
-	});
-	await expect(f.runtime.execute(f.request, f.identityRoot, new AbortController().signal)).rejects.toThrow("cleanup");
-	expect(f.officeEndpoint.perform).toHaveBeenCalledTimes(1);
-	expect(f.officeClose).toHaveBeenCalledTimes(1);
-	// A failed run's machine changes are noted too.
-	const methods = f.pathCall.mock.calls.map(([method]) => method);
-	expect(methods.filter((method) => method === "qorpera_folder_note_interface_changes")).toHaveLength(1);
-});
-
-it("keeps the run's outcome when its machine's changes could not be noted, and logs the category only", async () => {
-	const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
-	try {
-		const f = await fixture("company-office");
-		const original = f.pathCall.getMockImplementation()!;
-		f.pathCall.mockImplementation(async (method, args, signal) => {
-			if (method === "qorpera_folder_note_interface_changes")
-				throw new CloudCompanyFolderRpcError("55000", "PRIVATE_NOTE_ERROR");
-			return original(method, args, signal);
-		});
-		const result = await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal);
-		expect(result.delivery.messageCount).toBe(2);
-		expect(f.officeClose).toHaveBeenCalledTimes(1);
-		expect(logged.mock.calls.filter(([line]) => String(line).startsWith("The run's interface changes"))).toEqual([
-			["The run's interface changes were not noted (authority_unavailable)"],
-		]);
-	} finally {
-		logged.mockRestore();
-	}
-});
-
 it("asks for no interface change notes after a run with no machine: its tools note their own", async () => {
 	const f = await fixture("company-runtime");
 	await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal);
 	expect(f.pathCall.mock.calls.map(([method]) => method)).not.toContain("qorpera_folder_note_interface_changes");
-});
-
-it("closes an initialized office session when native execution admission fails", async () => {
-	const f = await fixture("company-office");
-	const original = f.pathCall.getMockImplementation()!;
-	f.pathCall.mockImplementation(async (method, args, signal) => {
-		if (method === "qorpera_begin_native_company_execution_v3") throw new Error("START_REVOKED");
-		return original(method, args, signal);
-	});
-	await expect(f.runtime.execute(f.request, f.identityRoot, new AbortController().signal)).rejects.toThrow(
-		"START_REVOKED",
-	);
-	expect(f.officeClose).toHaveBeenCalledTimes(1);
-	expect(f.officeEndpoint.perform).not.toHaveBeenCalled();
-	expect(f.control.sendMessage).not.toHaveBeenCalled();
 });
 
 it("waits for the run's admission and context bind as long as the database may run them, and sends each once", async () => {
@@ -1325,10 +1170,12 @@ it.each([
 				"read_event",
 				"send_mail",
 				"find_mail",
+				"manage_mail",
 				"manage_hook",
 				"publish_site",
 				"unpublish_site",
 				"share_app",
+				"manage_site",
 				"read_context",
 				"read_skill",
 				"recall_memory",
@@ -1388,7 +1235,14 @@ it.each([
 			role: f.context.agent.role,
 			startupAssignment: [],
 		});
-		expect(Object.keys(prompt).at(-1)).toBe("hireOverlay");
+		const promptKeys = Object.keys(prompt);
+		expect(promptKeys.slice(promptKeys.indexOf("skills"), promptKeys.indexOf("skills") + 3)).toEqual([
+			"skills",
+			"memory",
+			"hireOverlay",
+		]);
+		expect(promptKeys.indexOf("observedAt")).toBeGreaterThan(promptKeys.indexOf("hireOverlay"));
+		expect(promptKeys.indexOf("wake")).toBeGreaterThan(promptKeys.indexOf("hireOverlay"));
 		// Open work is counted, not listed: the list stays behind manage_todo and manage_worker.
 		expect(prompt.openWork).toEqual({ todos: { open: 40, blocked: 2 }, workers: { active: 5, blocked: 1 } });
 		// The Co-Founder's company runs read the company's senses beside it; no other run asks for them.
@@ -1406,8 +1260,11 @@ it.each([
 			expect(prompt).not.toHaveProperty("senses");
 			expect(asked).not.toContain("qorpera_describe_company_senses");
 		}
-		// Contract 15.2: the skill catalog sits before the notebook and the job; both libraries are empty here.
-		expect(Object.keys(prompt).slice(-3)).toEqual(["skills", "memory", "hireOverlay"]);
+		expect(promptKeys.slice(promptKeys.indexOf("skills"), promptKeys.indexOf("skills") + 3)).toEqual([
+			"skills",
+			"memory",
+			"hireOverlay",
+		]);
 		expect(prompt.skills).toMatchObject({
 			schema: "qorpera.agent-skills/v1",
 			trust: "guidance_not_authority",
@@ -2498,7 +2355,7 @@ it("raises one typed card for the member, appended before the final sentence, an
 	const [request, card] = f.control.appendInteractionRequest.mock.calls[0]!;
 	expect(request.authority.runId).toBe(f.binding.runId);
 	expect(card).toEqual({
-		eventId: expect.stringMatching(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-a[0-9a-f]{3}-[0-9a-f]{12}$/),
+		eventId: expect.stringMatching(UUID_PATTERN),
 		data: {
 			schema: "qorpera.interaction/v1",
 			surface: "question",
@@ -2511,6 +2368,8 @@ it("raises one typed card for the member, appended before the final sentence, an
 			},
 		},
 	});
+	expect(card.eventId[14]).toBe("4");
+	expect(card.eventId[19]).toBe("a");
 	// The retry reuses the same event id, so the kernel sees one card.
 	expect(f.control.appendInteractionRequest.mock.calls[1]![1].eventId).toBe(card.eventId);
 	const sends = f.control.sendMessage.mock.calls.map(([, input]) => input);
@@ -2676,363 +2535,6 @@ it("offers no card in a group chat, where the kernel lets the agent stay silent"
 	expect(names).toContain("send_message");
 	expect(names).not.toContain("ask_member");
 	expect(f.control.appendInteractionRequest).not.toHaveBeenCalled();
-});
-
-/** What the summary tree's lines say, so a test finds them in the developer instructions. */
-const MEMORY_LINE = "MEMORY_LINE_CANARY";
-/** What the line of Nora's thread says, as a group chat's run shows it in its branch. */
-const BRANCH_LINE = "BRANCH_LINE_CANARY";
-
-/**
- * A folder-v2 run of Nora's, a post in the agent's own thread unless `final` says otherwise, whose host answers the
- * summary tree's calls (RUNTIME-AGENT-MEMORY-TREE.md §5.3, §5.4, M1b-4a, M4c, M1b-4b-3): qorpera_memory_view answers
- * the run's conversation with the tree of its first two messages (or `view`; `later` for the reads after the writer's
- * first), and the release and the record accept unless they are given an error to throw. A `bare` tree has no lines
- * yet, and its events are not read: settle builds nothing and records the batch. A post in a group chat (final
- * optional) is in the group chat "Launch", whose run has Nora's thread as its one branch, one message long; her own
- * thread's run has none. The fixture composes the run's model request and keeps the reply.
- */
-async function memoryTreeFixture(
-	options: {
-		mode?: string;
-		final?: "required" | "optional" | null;
-		view?: null | Error;
-		later?: null | Error;
-		bare?: boolean;
-		release?: Error;
-		record?: Error;
-		/** Text added to the first line, as a member's pasted words could be in a summary. */
-		lineExtra?: string;
-	} = {},
-) {
-	const f = await fixture(options.mode ?? "company-context");
-	if (options.final !== null) roomWake(f, options.final ?? "required");
-	f.folderFiles.set("note.md", "The company note.\n");
-	const sessionId = f.context.identity.sessionId as string;
-	const group = options.final === "optional";
-	// A line for each of the two messages, and one for both.
-	const root = group ? "agents/groups/launch/memory" : "agents/nora/memory/thread";
-	const blocks: { path: string; version: string }[] = [];
-	const lines: { l: number; k: number; text: string; block: number }[] = [];
-	for (let l = 0; l < 2 && !options.bare; l += 1)
-		for (let k = 0; k < 2 - l; k += 1) {
-			const path = `${root}/${memoryBlockPath(l, k)}`;
-			let block = blocks.findIndex((item) => item.path === path);
-			if (block < 0) block = blocks.push({ path, version: randomUUID() }) - 1;
-			lines.push({ l, k, text: `${MEMORY_LINE} ${l}.${k}${l + k === 0 ? (options.lineExtra ?? "") : ""}`, block });
-		}
-	let views = 0;
-	const thread = {
-		sessionId: randomUUID(),
-		generation: 1,
-		messages: 1,
-		root: "agents/nora/memory/thread",
-		nodeBytes: 512,
-		blocks: [{ path: `agents/nora/memory/thread/${memoryBlockPath(0, 0)}`, version: randomUUID() }],
-		lines: [{ l: 0, k: 0, text: BRANCH_LINE, block: 0 }],
-	};
-	const branches = group
-		? [{ ref: "thread:nora", kind: "thread", name: "Nora", sessionId: thread.sessionId, messages: 1 }]
-		: [];
-	const original = f.pathCall.getMockImplementation()!;
-	f.pathCall.mockImplementation(async (method, args, signal) => {
-		if (
-			!method.startsWith("qorpera_memory_") ||
-			method === "qorpera_memory_run_log_place" ||
-			method === "qorpera_memory_run_resume_receipts"
-		)
-			return original(method, args, signal);
-		expect(args.p_binding).toEqual(f.binding);
-		const request = (args.p_request ?? {}) as Record<string, unknown>;
-		if (method === "qorpera_memory_view") {
-			const view = views++ > 0 && options.later !== undefined ? options.later : options.view;
-			if (view !== undefined) {
-				if (view) throw view;
-				return null;
-			}
-			return {
-				schema: MEMORY_VIEW_SCHEMA,
-				conversation: { sessionId, kind: group ? "group" : "thread", name: group ? "Launch" : null },
-				messages: 2,
-				lastSequence: 2,
-				tree: { sessionId, generation: 3, messages: 2, root, nodeBytes: 512, blocks, lines },
-			};
-		}
-		if (method === "qorpera_memory_branches") {
-			const trees = (request.sessions as string[]).includes(thread.sessionId) ? [thread] : [];
-			return { schema: MEMORY_BRANCHES_SCHEMA, branches, trees };
-		}
-		if (method === "qorpera_memory_events_run" && options.bare) throw new Error("PRIVATE_EVENTS_ERROR");
-		if (method === "qorpera_memory_compaction_record")
-			return { schema: MEMORY_COMPACTION_RECORD_SCHEMA, batch: request.batch, payerConnectionId: null };
-		if (method === "qorpera_memory_release") {
-			if (options.release) throw options.release;
-			return {
-				schema: MEMORY_RELEASE_SCHEMA,
-				releaseId: request.releaseId,
-				reads: (request.blocks as unknown[]).length,
-				replay: false,
-			};
-		}
-		if (method !== "qorpera_memory_view_record") throw new Error(`Unexpected memory call ${method}`);
-		if (options.record) throw options.record;
-		return { schema: MEMORY_VIEW_RECORD_SCHEMA, step: request.step, asOfSeq: 7 };
-	});
-	return f;
-}
-
-/** The summary tree's calls a run made, in order (not its work log's place or its receipts, which every run asks for). */
-function memoryTreeCalls(f: Awaited<ReturnType<typeof fixture>>) {
-	return f.pathCall.mock.calls
-		.map(([method]) => method)
-		.filter(
-			(method) =>
-				method.startsWith("qorpera_memory_") &&
-				method !== "qorpera_memory_run_log_place" &&
-				method !== "qorpera_memory_run_resume_receipts",
-		);
-}
-
-it("shows an own-thread run its summary tree, released and recorded before the model starts", async () => {
-	const f = await memoryTreeFixture();
-	await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal);
-	// The writer reads the tree before the catalog is admitted; the opening composes from a read after settle, and
-	// closing reads it again after the agent's turn.
-	expect(memoryTreeCalls(f)).toEqual([
-		"qorpera_memory_view",
-		"qorpera_memory_view",
-		"qorpera_memory_branches",
-		"qorpera_memory_release",
-		"qorpera_memory_view_record",
-		"qorpera_memory_view",
-	]);
-	const calls = f.pathCall.mock.calls;
-	const methods = calls.map(([method]) => method);
-	const at = (name: CloudCompanyPathRpc) => methods.indexOf(name);
-	const views = methods.flatMap((method, index) => (method === "qorpera_memory_view" ? [index] : []));
-	const admitted = at("qorpera_begin_native_company_execution_v3");
-	const start = at("qorpera_bind_native_company_context");
-	expect(views[0]).toBeLessThan(admitted);
-	expect(admitted).toBeLessThan(views[1]!);
-	expect(at("qorpera_memory_view_record")).toBeLessThan(start);
-	expect(methods.lastIndexOf("qorpera_memory_view")).toBeGreaterThan(start);
-	const request = (name: CloudCompanyPathRpc) =>
-		(calls[at(name)]![1] as { p_request: Record<string, unknown> }).p_request;
-	// The lines it shows are released under exactly the context the run starts with; its first request is recorded,
-	// with settle's wait: nothing was missing.
-	expect(request("qorpera_memory_release").outputSha256).toBe(
-		(calls[start]![1] as { p_context_sha256: string }).p_context_sha256,
-	);
-	expect(request("qorpera_memory_view_record")).toMatchObject({
-		step: 0,
-		messages: 2,
-		placeholders: 0,
-		waitedLines: 0,
-	});
-	expect(request("qorpera_memory_view_record").waitMs).toEqual(expect.any(Number));
-	const evidence = JSON.parse(await readFile(f.evidence, "utf8"));
-	expect(evidence.threadParameters.developerInstructions).toContain(MEMORY_LINE);
-	// The context message counts the messages the view covers and lists the branches.
-	expect(JSON.parse(evidence.turnParameters.input[0].text)).toMatchObject({ conversationMessages: 2, branches: [] });
-	const names = evidence.threadParameters.dynamicTools[0].tools.map((tool: { name: string }) => tool.name);
-	expect(names).toContain("zoom");
-	// Its model requests carry the conversation's prompt cache key (§6.2).
-	expect(evidence.context.agent.promptCacheKey).toBe(
-		memoryPromptCacheKey({
-			payerLoginConnectionId: f.context.identity.providerConnectionId,
-			agentId: f.context.identity.staffAgentId,
-			conversationId: f.context.identity.sessionId as string,
-		}),
-	);
-});
-
-it("cuts a webhook signing secret out of the conversation view before it is released, recorded and sent", async () => {
-	// Made up for this test: never a real secret.
-	const fake = `whsec_${"T7fakeNotASecret".repeat(2)}0000`;
-	const f = await memoryTreeFixture({ lineExtra: ` (pasted: ${fake})` });
-	await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal);
-	const raw = await readFile(f.evidence, "utf8");
-	expect(raw).not.toContain(fake);
-	const evidence = JSON.parse(raw);
-	const instructions: string = evidence.threadParameters.developerInstructions;
-	expect(instructions).toContain(MEMORY_LINE);
-	expect(instructions).toContain("(pasted: whsec_[REDACTED])");
-	// The lines are released under the context the run starts with, and what is recorded holds no secret either.
-	const calls = f.pathCall.mock.calls;
-	const methods = calls.map(([method]) => method);
-	const start = calls[methods.indexOf("qorpera_bind_native_company_context")]![1] as { p_context_sha256: string };
-	const release = (calls[methods.indexOf("qorpera_memory_release")]![1] as { p_request: { outputSha256: string } })
-		.p_request;
-	expect(release.outputSha256).toBe(start.p_context_sha256);
-	const viewRecord = (
-		calls[methods.indexOf("qorpera_memory_view_record")]![1] as { p_request: Record<string, unknown> }
-	).p_request;
-	expect(JSON.stringify(viewRecord)).not.toContain(fake);
-});
-
-it("shows a group-chat run the chat's summary tree, with the agent's own thread as a branch", async () => {
-	const f = await memoryTreeFixture({ final: "optional" });
-	await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal);
-	// The writer reads the chat's tree too, as in a thread (M1b-4b-3): before the catalog is admitted, and again at
-	// closing. Between them the opening's read, the list of branches, then the tree of the one there is.
-	expect(memoryTreeCalls(f)).toEqual([
-		"qorpera_memory_view",
-		"qorpera_memory_view",
-		"qorpera_memory_branches",
-		"qorpera_memory_branches",
-		"qorpera_memory_release",
-		"qorpera_memory_view_record",
-		"qorpera_memory_view",
-	]);
-	const calls = f.pathCall.mock.calls;
-	const requests = (name: string) =>
-		calls
-			.filter(([method]) => method === name)
-			.map(([, args]) => (args as { p_request: Record<string, unknown> }).p_request);
-	const [list, read] = requests("qorpera_memory_branches");
-	expect(list).toEqual({ sessions: [] });
-	expect(read?.sessions).toHaveLength(1);
-	// The lines of the chat and of the thread are released together, before the model starts.
-	const [release] = requests("qorpera_memory_release");
-	const released = (release?.blocks as { path: string }[]).map((block) => block.path);
-	expect(released.filter((path) => path.startsWith("agents/groups/launch/memory/"))).not.toHaveLength(0);
-	expect(released).toContain(`agents/nora/memory/thread/${memoryBlockPath(0, 0)}`);
-	expect(requests("qorpera_memory_view_record")).toEqual([expect.objectContaining({ step: 0, messages: 2 })]);
-	const evidence = JSON.parse(await readFile(f.evidence, "utf8"));
-	const instructions: string = evidence.threadParameters.developerInstructions;
-	expect(instructions).toContain(`<conversation ref="." name="Launch (group chat)">`);
-	expect(instructions).toContain(MEMORY_LINE);
-	const context = JSON.parse(evidence.turnParameters.input[0].text);
-	expect(context).toMatchObject({
-		conversationMessages: 2,
-		branches: [{ ref: "thread:nora", name: "Nora (thread)", messages: 1 }],
-	});
-	expect(context.branches[0].lines.join("\n")).toContain(BRANCH_LINE);
-	const names = evidence.threadParameters.dynamicTools[0].tools.map((tool: { name: string }) => tool.name);
-	expect(names).toContain("zoom");
-	// The chat's own cache key: its session, for this agent and payer (§6.2).
-	expect(evidence.context.agent.promptCacheKey).toBe(
-		memoryPromptCacheKey({
-			payerLoginConnectionId: f.context.identity.providerConnectionId,
-			agentId: f.context.identity.staffAgentId,
-			conversationId: f.context.identity.sessionId as string,
-		}),
-	);
-});
-
-it.each([
-	{ run: "a routine's run", mode: "company-dynamic", final: null },
-	{ run: "a background worker", mode: "company-worker", final: null },
-] as const)("asks no summary tree for $run, and gives it no zoom", async ({ mode, final }) => {
-	const f = await memoryTreeFixture({ mode, final });
-	await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal);
-	expect(memoryTreeCalls(f)).toEqual([]);
-	const evidence = JSON.parse(await readFile(f.evidence, "utf8"));
-	const names = evidence.threadParameters.dynamicTools[0].tools.map((tool: { name: string }) => tool.name);
-	expect(names).not.toContain("zoom");
-});
-
-it.each([
-	{ answer: "null", view: null },
-	{ answer: "a failure", view: new Error("PRIVATE_VIEW_ERROR") },
-])("keeps the history when the view answers $answer: no release, record, zoom or cache key", async ({ view }) => {
-	const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
-	try {
-		const f = await memoryTreeFixture({ view });
-		await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal);
-		// Nor settle or closing: the writer read no tree.
-		expect(memoryTreeCalls(f)).toEqual(["qorpera_memory_view"]);
-		const evidence = JSON.parse(await readFile(f.evidence, "utf8"));
-		expect(evidence.threadParameters.developerInstructions).not.toContain(MEMORY_LINE);
-		expect(JSON.parse(evidence.turnParameters.input[0].text)).not.toHaveProperty("conversationMessages");
-		const names = evidence.threadParameters.dynamicTools[0].tools.map((tool: { name: string }) => tool.name);
-		expect(names).not.toContain("zoom");
-		expect(evidence.context.agent).not.toHaveProperty("promptCacheKey");
-		// A failure is logged by its category only.
-		expect(logged.mock.calls.filter(([line]) => String(line).startsWith("Memory"))).toEqual(
-			view ? [["Memory tree was not read (unknown)"]] : [],
-		);
-	} finally {
-		logged.mockRestore();
-	}
-});
-
-it("keeps zoom for a run whose view failed after the catalog was admitted with it, and shows the history", async () => {
-	const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
-	try {
-		const f = await memoryTreeFixture({ later: new Error("PRIVATE_VIEW_ERROR") });
-		await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal);
-		// Closing's read fails too, and builds nothing.
-		expect(memoryTreeCalls(f)).toEqual(["qorpera_memory_view", "qorpera_memory_view", "qorpera_memory_view"]);
-		const evidence = JSON.parse(await readFile(f.evidence, "utf8"));
-		expect(evidence.threadParameters.developerInstructions).not.toContain(MEMORY_LINE);
-		expect(JSON.parse(evidence.turnParameters.input[0].text)).not.toHaveProperty("conversationMessages");
-		const names = evidence.threadParameters.dynamicTools[0].tools.map((tool: { name: string }) => tool.name);
-		expect(names).toContain("zoom");
-		expect(evidence.context.agent).not.toHaveProperty("promptCacheKey");
-		expect(logged.mock.calls.filter(([line]) => String(line).startsWith("Memory"))).toEqual([
-			["Memory view was not composed (unknown)"],
-			["Memory tree lines were not closed (unknown)"],
-		]);
-	} finally {
-		logged.mockRestore();
-	}
-});
-
-it("settles an own-thread run's tree at the opening, after the admission, and records its wait", async () => {
-	const f = await memoryTreeFixture({ bare: true });
-	await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal);
-	// Settle reads the events [0, T) misses lines for: none read, so it tried no line and has no batch to record. The
-	// view shows a placeholder for each message, and no block is released.
-	expect(memoryTreeCalls(f)).toEqual([
-		"qorpera_memory_view",
-		"qorpera_memory_events_run",
-		"qorpera_memory_view",
-		"qorpera_memory_branches",
-		"qorpera_memory_view_record",
-		"qorpera_memory_view",
-	]);
-	const calls = f.pathCall.mock.calls;
-	const methods = calls.map(([method]) => method);
-	expect(methods.indexOf("qorpera_begin_native_company_execution_v3")).toBeLessThan(
-		methods.indexOf("qorpera_memory_events_run"),
-	);
-	const request = (name: CloudCompanyPathRpc) =>
-		(calls[methods.indexOf(name)]![1] as { p_request: Record<string, unknown> }).p_request;
-	expect(request("qorpera_memory_events_run")).toEqual({ session: f.context.identity.sessionId, start: 0, count: 2 });
-	expect(request("qorpera_memory_view_record")).toMatchObject({ placeholders: 2, waitedLines: 0 });
-	expect(request("qorpera_memory_view_record").waitMs).toEqual(expect.any(Number));
-});
-
-it("starts a run whose first request was not recorded, with its view, zoom and cache key", async () => {
-	const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
-	try {
-		const f = await memoryTreeFixture({ record: new Error("PRIVATE_RECORD_ERROR") });
-		const result = await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal);
-		expect(result.delivery).toEqual({ messageCount: 2, finalMessageId: f.deliveries.get("final")?.messageId });
-		const evidence = JSON.parse(await readFile(f.evidence, "utf8"));
-		expect(evidence.threadParameters.developerInstructions).toContain(MEMORY_LINE);
-		const names = evidence.threadParameters.dynamicTools[0].tools.map((tool: { name: string }) => tool.name);
-		expect(names).toContain("zoom");
-		expect(evidence.context.agent).toHaveProperty("promptCacheKey");
-		expect(logged).toHaveBeenCalledWith("Memory view was not recorded (unknown)");
-	} finally {
-		logged.mockRestore();
-	}
-});
-
-it("fails a run whose view's lines were not released, before the record and the model start", async () => {
-	const f = await memoryTreeFixture({ release: new Error("PRIVATE_RELEASE_ERROR") });
-	await expect(f.runtime.execute(f.request, f.identityRoot, new AbortController().signal)).rejects.toThrow();
-	// Nor is the context bound, or the tree closed.
-	expect(memoryTreeCalls(f)).toEqual([
-		"qorpera_memory_view",
-		"qorpera_memory_view",
-		"qorpera_memory_branches",
-		"qorpera_memory_release",
-	]);
-	expect(f.pathCall.mock.calls.map(([method]) => method)).not.toContain("qorpera_bind_native_company_context");
-	await expect(readFile(f.evidence)).rejects.toMatchObject({ code: "ENOENT" });
 });
 
 it("runs a background worker blank: reading tools and its report, no mouth, no coworkers, no delegation", async () => {
@@ -3959,14 +3461,16 @@ it("reaches the first model request of a simple turn in a pinned number of seria
 	// tools are built, and before and after the execution's start) asked for the run's admission and then
 	// its read set, one after the other, not together: 12 before that. Since 20260930618000 each of the three is one
 	// call again, with both reads in it (qorpera_check_native_run): 15 before that.
-	expect(wave("qorpera_memory_run_log_place")).toBe(6);
-	expect(wave("qorpera_memory_run_resume_receipts")).toBe(6);
+	// WHY: Authority open overlaps Wave 4 reads, run-log open follows in Wave 5, and beforeModelStart skips redundant check_native_run calls around begin_v3.
+	expect(wave("describeToolAuthority")).toBe(4);
+	expect(wave("qorpera_memory_run_log_place")).toBe(5);
+	expect(wave("qorpera_memory_run_resume_receipts")).toBe(5);
 	expect(wave("qorpera_bind_native_company_context")).toBeGreaterThan(
 		wave("qorpera_begin_native_company_execution_v3"),
 	);
 	expect(wave("qorpera_fence_native_context")).toBeGreaterThan(wave("qorpera_bind_native_company_context"));
 	expect(wave("qorpera_fence_native_context")).toBe(wave("qorpera_record_native_context_view"));
-	expect(wave("qorpera_record_native_context_view")).toBe(12);
+	expect(wave("qorpera_record_native_context_view")).toBe(9);
 });
 
 it("lists a company run's tool catalog, and the tools more_tools opens, in their order", async () => {
@@ -4022,10 +3526,12 @@ it("lists a company run's tool catalog, and the tools more_tools opens, in their
 		"read_event",
 		"send_mail",
 		"find_mail",
+		"manage_mail",
 		"manage_hook",
 		"publish_site",
 		"unpublish_site",
 		"share_app",
+		"manage_site",
 		"search_skills",
 		"update_skill",
 		"create_group_chat",
@@ -4034,14 +3540,13 @@ it("lists a company run's tool catalog, and the tools more_tools opens, in their
 	]);
 });
 
-it("offers make_picture to a run on a Codex login, and never to one on a member's ChatGPT plan (20260930746000)", async () => {
+it("offers make_picture to both Codex login and ChatGPT plan runs with a token", async () => {
 	const codex = await fixture("company-runtime");
 	await codex.runtime.execute(codex.request, codex.identityRoot, new AbortController().signal);
 	const offered = offeredNames(JSON.parse(await readFile(codex.evidence, "utf8")));
 	expect(offered).toContain("make_picture");
 	await rm(codex.identityRoot, { recursive: true, force: true });
 	await rm(codex.companyRoot, { recursive: true, force: true });
-	// A plan run's identity root holds the plan's token and an empty Codex home.
 	const plan = await fixture("company-runtime");
 	await rm(join(plan.identityRoot, "codex", "auth.json"));
 	await mkdir(join(plan.identityRoot, "chatgpt-plan"), { mode: 0o700 });
@@ -4049,7 +3554,7 @@ it("offers make_picture to a run on a Codex login, and never to one on a member'
 	await plan.runtime.execute(plan.request, plan.identityRoot, new AbortController().signal);
 	const names = offeredNames(JSON.parse(await readFile(plan.evidence, "utf8")));
 	expect(names).toContain("save_app");
-	expect(names).not.toContain("make_picture");
+	expect(names).toContain("make_picture");
 });
 
 it("offers narrate_app to a Codex login's run with machines, on demand, and to no run without a voice lane", async () => {
@@ -4509,14 +4014,456 @@ describe("Gemini 4 Neon conversation runs", () => {
 		expect(result.providerSessionId).toMatch(/^gemini:gemini-4-neon:/);
 		expect(result.delivery.messageCount).toBe(1);
 		expect(seenBodies).toHaveLength(2);
-		const tools = seenBodies[0]?.tools as Array<{ functionDeclarations?: Array<{ name: string }> }>;
-		const offered = (tools[0]?.functionDeclarations ?? []).map((decl) => decl.name);
+		const tools = seenBodies[0]?.tools as Array<{
+			functionDeclarations?: Array<{ name: string; description?: string }>;
+		}>;
+		const decls = tools[0]?.functionDeclarations ?? [];
+		const more = decls.find((decl) => decl.name === "more_tools");
+		const listed = more
+			? [...(more.description ?? "").matchAll(/^- ([a-z][a-z0-9_]*)(?::|$)/gm)].map((match) => match[1])
+			: [];
+		const offered = [...decls.map((decl) => decl.name), ...listed];
 		expect(offered).toContain("send_message");
-		expect(offered).not.toContain("make_picture");
+		expect(offered).toContain("make_picture");
 		expect(offered).not.toContain("narrate_app");
 		expect(offered).not.toContain("home");
 		expect(rpcCalls(f, "qorpera_record_gemini_run_usage")).toHaveLength(2);
 		expect(rpcCalls(f, "qorpera_record_provider_usage_signal")).toHaveLength(0);
 		await expect(readFile(f.evidence, "utf8")).rejects.toThrow();
+	});
+
+	async function runNarrationCase(options: {
+		readonly vaultAnswer: Record<string, unknown>;
+		readonly ttsFetch: typeof fetch;
+		readonly usageCapOnCall?: number;
+		readonly onRecordVoiceUsage?: (signal: AbortSignal, callNumber: number) => Promise<void>;
+	}) {
+		const vaultFetch = vi.fn(async () => Response.json(options.vaultAnswer));
+		const f = await fixture(
+			"company-surface-narrate",
+			false,
+			undefined,
+			false,
+			false,
+			15_000,
+			false,
+			{},
+			{
+				surfaceFirst: true,
+				geminiKeys: {
+					origin: "https://vault.example",
+					runtimeToken: VAULT_TOKEN,
+					companyId: "22222222-2222-4222-8222-222222222222",
+					holder: () => "H".repeat(43),
+					fetch: vaultFetch,
+				},
+				geminiFetch: options.ttsFetch,
+			},
+		);
+		f.stagedBytes();
+		f.context.agentKind = "cofounder";
+		const surfaceId = randomUUID();
+		const sessionId = randomUUID();
+		const leaseToken = randomUUID();
+		let changeSeq = 0;
+		let usageCalls = 0;
+		const original = f.pathCall.getMockImplementation()!;
+		f.pathCall.mockImplementation(async (method, args, signal) => {
+			if (method === "qorpera_read_native_wake") {
+				return {
+					schema: "qorpera.wake-envelope/v1",
+					id: randomUUID(),
+					runId: f.context.identity.runId,
+					kind: "agent",
+					companyId: f.context.identity.companyId,
+					environmentId: f.context.identity.environmentId,
+					staffAgentId: f.context.identity.staffAgentId,
+					requesterUserId: f.context.identity.requesterUserId,
+					actorStaffId: null,
+					actorUserId: null,
+					audience: {
+						kind: f.context.identity.audienceKind,
+						userId: f.context.identity.audienceUserId,
+						sessionId: null,
+					},
+					source: {
+						kind: "surface-session",
+						id: sessionId,
+						occurrenceKey: `surface-session:${sessionId}:${leaseToken}`,
+					},
+					policy: {
+						schema: "qorpera.wake-policy/v1",
+						kind: "agent",
+						initial: "forbidden",
+						final: "forbidden",
+						silenceAllowed: true,
+						maxPublicSends: 0,
+					},
+					time: {
+						utc: "2026-09-02T08:00:00.000000Z",
+						local: "2026-09-02T10:00:00.000000",
+						timeZone: "Europe/Copenhagen",
+					},
+					pins: {
+						companySnapshotId: null,
+						companySeq: 1,
+						staffVersion: f.context.identity.staffVersion,
+						wakeSchema: "qorpera.wake-envelope/v1",
+						runtimeBundleVersion: null,
+					},
+					routine: null,
+					payload: {
+						schema: "qorpera.surface-session-wake/v1",
+						surfaceSessionId: sessionId,
+						surfaceId,
+						profileId: f.context.identity.companyId,
+						surfaceSlug: "identity",
+						sourceKind: "folder",
+						originKind: "member",
+						memberInitiated: true,
+						leaseToken,
+					},
+					parentRunId: null,
+					causal: { rootId: randomUUID(), agentIds: [f.context.identity.staffAgentId] },
+				};
+			}
+			if (method === "qorpera_native_surface_read_session_turn") {
+				return {
+					sessionId,
+					surfaceId,
+					surfaceSlug: "identity",
+					surfaceTitle: "Identity",
+					sourceKind: "folder",
+					prompt: "Create a narrated UX breakdown.",
+					state: "queued",
+					repositoryKey: null,
+					folderRoot: "identity",
+					briefSummary: "Global visual identity",
+					voiceModel: "gemini-3.8-flash-tts",
+					voiceName: "Kore",
+					openScenesOps: [],
+					explorationVariantLabel: null,
+					originKind: "member",
+					originRef: null,
+					baseSha: null,
+					branchHeadSha: null,
+					conflictPaths: [],
+				};
+			}
+			if (method === "qorpera_native_surface_session_images") {
+				return {
+					schema: "qorpera.native-surface-session-images/v1",
+					sessionId,
+					latestMemberMessageId: null,
+					messages: [],
+				};
+			}
+			if (method === "qorpera_native_surface_record_change") {
+				changeSeq += 1;
+				return { changeId: randomUUID(), seq: changeSeq, session: { openChangeCount: changeSeq } };
+			}
+			if (method === "qorpera_native_surface_complete_turn") {
+				return { id: sessionId, state: args.p_state };
+			}
+			if (method === "qorpera_native_surface_renew_lease") {
+				return { renewed: true };
+			}
+			if (method === "qorpera_record_gemini_voice_usage") {
+				usageCalls += 1;
+				await options.onRecordVoiceUsage?.(signal, usageCalls);
+				const capReached = options.usageCapOnCall !== undefined && usageCalls >= options.usageCapOnCall;
+				return {
+					schema: "qorpera.gemini-voice-usage/v1",
+					spendMonth: "2026-11",
+					monthSpendMicrodollars: usageCalls * 1000,
+					monthlyCapCents: 100,
+					capReached,
+				};
+			}
+			return original(method, args, signal);
+		});
+
+		await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal);
+		const evidence = JSON.parse(await readFile(f.evidence, "utf8")) as {
+			outputs: { callId: string; output: string }[];
+		};
+		return {
+			f,
+			vaultFetch,
+			outputs: evidence.outputs.map((item) => {
+				const envelope = JSON.parse(item.output) as {
+					readonly status: string;
+					readonly content: { readonly text: string };
+				};
+				expect(envelope.status).toBe("ok");
+				return JSON.parse(envelope.content.text) as Record<string, unknown>;
+			}),
+		};
+	}
+
+	it("wires Studio narrate_explainer through injected geminiFetch, caches vault opens, records voice usage, and latches capReached", async () => {
+		const pcm = new Uint8Array(24_000 * 2);
+		const pcmBase64 = Buffer.from(pcm).toString("base64");
+		const geminiCalls: { url: string; apiKey: string | null }[] = [];
+		const geminiFetch = vi.fn<typeof fetch>(async (input, init) => {
+			const headers = new Headers(init?.headers);
+			geminiCalls.push({ url: String(input), apiKey: headers.get("x-goog-api-key") });
+			return Response.json({
+				candidates: [
+					{
+						content: {
+							parts: [{ inlineData: { mimeType: "audio/L16;codec=pcm;rate=24000", data: pcmBase64 } }],
+						},
+					},
+				],
+				usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 90 },
+			});
+		});
+
+		const latched = await runNarrationCase({
+			vaultAnswer: {
+				schema: "qorpera.gemini-key-for-run/v1",
+				state: "open",
+				geminiKeyId: GEMINI_KEY_ID,
+				apiKey: GEMINI_API_KEY,
+				spendMonth: "2026-11",
+				monthSpendMicrodollars: 0,
+				monthlyCapCents: 100,
+			},
+			ttsFetch: geminiFetch,
+			usageCapOnCall: 2,
+		});
+		expect(latched.vaultFetch).toHaveBeenCalledTimes(1);
+		expect(geminiCalls).toHaveLength(2);
+		expect(geminiCalls[0]).toEqual({
+			url: "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash-tts:generateContent",
+			apiKey: GEMINI_API_KEY,
+		});
+		expect(rpcCalls(latched.f, "qorpera_record_gemini_voice_usage")).toHaveLength(2);
+		expect(latched.outputs[1]).toMatchObject({ ok: true, state: "spoken", spokenNow: 2, reused: 0, left: 0 });
+		expect(latched.outputs[3]).toMatchObject({ ok: false, state: "cap_reached", spokenNow: 0, reused: 2, left: 1 });
+	});
+
+	it("wires Studio narrate_explainer vault CAP_REACHED refusal into calm cap_reached without calling Gemini TTS", async () => {
+		const capRefusedFetch = vi.fn<typeof fetch>();
+		const capRefused = await runNarrationCase({
+			vaultAnswer: {
+				schema: "qorpera.gemini-key-for-run/v1",
+				state: "refused",
+				reason: "CAP_REACHED",
+				spendMonth: "2026-11",
+				monthSpendMicrodollars: 1_000_000,
+				monthlyCapCents: 100,
+			},
+			ttsFetch: capRefusedFetch,
+		});
+		expect(capRefusedFetch).not.toHaveBeenCalled();
+		expect(rpcCalls(capRefused.f, "qorpera_record_gemini_voice_usage")).toHaveLength(0);
+		expect(capRefused.outputs[1]).toMatchObject({ ok: false, state: "cap_reached" });
+	});
+
+	it("wires Studio narrate_explainer key_rejected HTTP errors into calm revoked without failing the turn", async () => {
+		const rejectedFetch = vi.fn<typeof fetch>(
+			async () =>
+				new Response(
+					JSON.stringify({
+						error: {
+							code: 400,
+							status: "INVALID_ARGUMENT",
+							message: "API key not valid.",
+							details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "API_KEY_INVALID" }],
+						},
+					}),
+					{ status: 400, headers: { "content-type": "application/json" } },
+				),
+		);
+		const rejected = await runNarrationCase({
+			vaultAnswer: {
+				schema: "qorpera.gemini-key-for-run/v1",
+				state: "open",
+				geminiKeyId: GEMINI_KEY_ID,
+				apiKey: GEMINI_API_KEY,
+				spendMonth: "2026-11",
+				monthSpendMicrodollars: 0,
+				monthlyCapCents: 100,
+			},
+			ttsFetch: rejectedFetch,
+		});
+		expect(rejectedFetch).toHaveBeenCalled();
+		expect(rpcCalls(rejected.f, "qorpera_record_gemini_voice_usage")).toHaveLength(0);
+		expect(rejected.outputs[1]).toMatchObject({ ok: false, state: "revoked" });
+	});
+
+	it("wires Studio narrate_explainer usage metering onto the outer turn signal so sibling batch aborts still record spend and stage billed clips", async () => {
+		const pcm = new Uint8Array(24_000 * 2);
+		const pcmBase64 = Buffer.from(pcm).toString("base64");
+		let markUsagePending!: () => void;
+		const usagePending = new Promise<void>((resolve) => {
+			markUsagePending = resolve;
+		});
+		let siblingErrored!: () => void;
+		const siblingDone = new Promise<void>((resolve) => {
+			siblingErrored = resolve;
+		});
+		let usageAbortedDuringSiblingAbort = false;
+		let usageCompleted = false;
+		let firstBatchErrored = false;
+
+		const mixedFetch = vi.fn<typeof fetch>(async (_input, init) => {
+			const payload = JSON.parse(String(init?.body ?? "{}")) as {
+				contents?: Array<{ parts?: Array<{ text?: string }> }>;
+			};
+			const text = payload.contents?.[0]?.parts?.[0]?.text ?? "";
+			if (text !== "Second caption." || firstBatchErrored) {
+				return Response.json({
+					candidates: [
+						{
+							content: {
+								parts: [{ inlineData: { mimeType: "audio/L16;codec=pcm;rate=24000", data: pcmBase64 } }],
+							},
+						},
+					],
+					usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 90 },
+				});
+			}
+			firstBatchErrored = true;
+			await usagePending;
+			queueMicrotask(siblingErrored);
+			return new Response(
+				JSON.stringify({
+					error: {
+						code: 429,
+						status: "RESOURCE_EXHAUSTED",
+						message: "Daily quota exhausted",
+						details: [
+							{
+								"@type": "type.googleapis.com/google.rpc.QuotaFailure",
+								violations: [{ quotaId: "GenerateRequestsPerDayPerProjectPerModel" }],
+							},
+						],
+					},
+				}),
+				{ status: 429, headers: { "content-type": "application/json" } },
+			);
+		});
+
+		const result = await runNarrationCase({
+			vaultAnswer: {
+				schema: "qorpera.gemini-key-for-run/v1",
+				state: "open",
+				geminiKeyId: GEMINI_KEY_ID,
+				apiKey: GEMINI_API_KEY,
+				spendMonth: "2026-11",
+				monthSpendMicrodollars: 0,
+				monthlyCapCents: 100,
+			},
+			ttsFetch: mixedFetch,
+			onRecordVoiceUsage: async (usageSignal, callNumber) => {
+				if (callNumber !== 1) return;
+				markUsagePending();
+				await siblingDone;
+				await new Promise((resolve) => setTimeout(resolve, 15));
+				usageAbortedDuringSiblingAbort = usageSignal.aborted;
+				usageCompleted = true;
+			},
+		});
+
+		expect(usageAbortedDuringSiblingAbort).toBe(false);
+		expect(usageCompleted).toBe(true);
+		expect(rpcCalls(result.f, "qorpera_record_gemini_voice_usage").length).toBeGreaterThanOrEqual(1);
+		expect(result.outputs[1]).toMatchObject({ ok: true, state: "partly_spoken", spokenNow: 1, left: 1 });
+		expect(result.outputs[3]).toMatchObject({ ok: true, state: "spoken", spokenNow: 2, reused: 1, left: 0 });
+	});
+
+	it("overlaps openGeminiKeyForRun with Wave 2 context reads", async () => {
+		let releaseVault!: () => void;
+		const vaultGate = new Promise<void>((resolve) => {
+			releaseVault = resolve;
+		});
+		let vaultStarted = false;
+		let overlapped = false;
+		let geminiCalls = 0;
+		const geminiFetch = vi.fn<typeof fetch>(async () => {
+			geminiCalls += 1;
+			if (geminiCalls === 1) {
+				return Response.json({
+					candidates: [
+						{
+							content: {
+								role: "model",
+								parts: [
+									{
+										functionCall: {
+											id: "send_1",
+											name: "send_message",
+											args: { idempotencyKey: "overlap-final", text: "Done.", phase: "final" },
+										},
+									},
+								],
+							},
+						},
+					],
+					usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 10 },
+				});
+			}
+			return Response.json({
+				candidates: [{ content: { role: "model", parts: [{ text: "Done." }] } }],
+				usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 10 },
+			});
+		});
+		const vaultFetch = vi.fn<typeof fetch>(async () => {
+			vaultStarted = true;
+			await vaultGate;
+			return Response.json({
+				schema: "qorpera.gemini-key-for-run/v1",
+				state: "open",
+				geminiKeyId: GEMINI_KEY_ID,
+				apiKey: GEMINI_API_KEY,
+				spendMonth: "2026-11",
+				monthSpendMicrodollars: 0,
+				monthlyCapCents: 10_000,
+			});
+		});
+		const f = await fixture(
+			"company-runtime",
+			false,
+			undefined,
+			false,
+			false,
+			15_000,
+			false,
+			{},
+			{
+				geminiKeys: {
+					origin: "https://vault.example",
+					runtimeToken: VAULT_TOKEN,
+					companyId: "22222222-2222-4222-8222-222222222222",
+					holder: () => "H".repeat(43),
+					fetch: vaultFetch,
+				},
+				geminiFetch,
+			},
+		);
+		f.context.gemini = { model: "gemini-4-neon", effort: "low", keyId: GEMINI_KEY_ID };
+		const original = f.pathCall.getMockImplementation()!;
+		f.pathCall.mockImplementation(async (method, args, signal) => {
+			if (method === "qorpera_folder_read" && vaultStarted && !overlapped) {
+				overlapped = true;
+				releaseVault();
+			}
+			if (method === "qorpera_record_gemini_run_usage") {
+				return {
+					schema: "qorpera.gemini-run-usage/v1",
+					spendMonth: "2026-11",
+					monthSpendMicrodollars: 1_000,
+					monthlyCapCents: 10_000,
+					capReached: false,
+				};
+			}
+			return original(method, args, signal);
+		});
+		await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal);
+		expect(vaultFetch).toHaveBeenCalledTimes(1);
+		expect(overlapped).toBe(true);
 	});
 });

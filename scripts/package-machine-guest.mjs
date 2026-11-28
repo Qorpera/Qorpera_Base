@@ -103,6 +103,8 @@ await build({
 	platform: "node",
 	format: "esm",
 	target: "node22.19",
+	minifyWhitespace: true,
+	minifySyntax: true,
 	legalComments: "none",
 	logLevel: "silent",
 });
@@ -127,6 +129,8 @@ await build({
 	platform: "node",
 	format: "esm",
 	target: "node22.19",
+	minifyWhitespace: true,
+	minifySyntax: true,
 	legalComments: "none",
 	logLevel: "silent",
 });
@@ -149,6 +153,8 @@ await build({
 	platform: "node",
 	format: "esm",
 	target: "node22.19",
+	minifyWhitespace: true,
+	minifySyntax: true,
 	legalComments: "none",
 	logLevel: "silent",
 });
@@ -169,6 +175,8 @@ await build({
 	platform: "node",
 	format: "esm",
 	target: "node22.19",
+	minifyWhitespace: true,
+	minifySyntax: true,
 	legalComments: "none",
 	logLevel: "silent",
 });
@@ -211,7 +219,7 @@ for (const { file, installedPath, mode } of files) {
 await writeFile(resolve(output, "desktop-art.tar"), art, { mode: 0o644 });
 artifacts.push({
 	file: "desktop-art.tar",
-	source: "deploy/lxd-company-computer-guest/design/icons, deploy/lxd-company-computer-guest/backdrops, deploy/machine/backdrops",
+	source: "deploy/machine/dock, deploy/machine/backdrops",
 	installedPath: "/usr/share/qorpera-desktop",
 	owner: "root:root",
 	mode: "0644",
@@ -238,6 +246,8 @@ await build({
 	platform: "node",
 	format: "esm",
 	target: "node22.19",
+	minifyWhitespace: true,
+	minifySyntax: true,
 	legalComments: "none",
 	logLevel: "silent",
 });

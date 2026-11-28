@@ -2,11 +2,19 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { promisify } from "node:util";
 import { isUuid } from "@qorpera/contracts";
+import { withTimeoutScope } from "./abort-scope.ts";
 import type { CodeChangeRecordsOptions } from "./code-change-records.ts";
 import { CODE_SITE_MAX_BYTES, CODE_SITE_MAX_FILES } from "./code-site.ts";
 import type { CodeSiteTarget, CodeSiteUploadFile } from "./code-site-uploads.ts";
-import type { CodingSecretMask } from "./coding-secret-mask.ts";
-import { type CompanyMachineSecretsManager, maskAppLogText } from "./company-machine-secrets.ts";
+import { buildAppSecretMask } from "./coding-command-secrets.ts";
+import { CodingSecretMask } from "./coding-secret-mask.ts";
+import {
+	appSecretEnvNameAllowed,
+	type CompanyMachineSecretsManager,
+	fetchHostedAppSecrets,
+	type HostedAppTargetEnv,
+	maskAppLogText,
+} from "./company-machine-secrets.ts";
 import {
 	type BlobUploadFetch,
 	NATIVE_SITE_MAX_BYTES,
@@ -72,12 +80,20 @@ export interface AppHostFetchResponse {
 export type AppHostFetch = (
 	url: string,
 	init: {
-		method: "GET" | "POST";
+		method: "GET" | "POST" | "DELETE";
 		headers: Record<string, string>;
 		body?: string;
 		signal?: AbortSignal;
 	},
 ) => Promise<AppHostFetchResponse>;
+
+export interface NativeEdgeBrokerConfig {
+	readonly origin: string;
+	readonly executorToken: string;
+	readonly executorOwner: string;
+	readonly machineIdSha256: string;
+	readonly fetchImpl?: typeof fetch;
+}
 
 export interface NativeEdgeHostingConfig {
 	readonly routerInternalUrl: string;
@@ -87,10 +103,14 @@ export interface NativeEdgeHostingConfig {
 	readonly builderScriptPath?: string;
 	readonly registryPrefix?: string;
 	readonly companyDataUrl?: string;
+	readonly companyDataDirectLoginToken?: string;
+	readonly companyDataPublicUrl?: string;
 	readonly objectStorageUrl?: string;
+	readonly broker?: NativeEdgeBrokerConfig;
 	readonly buildAppImage?: BuildAppImageFn;
 	readonly fetchImpl?: BlobUploadFetch;
 	readonly appHostFetchImpl?: AppHostFetch;
+	readonly companyDataFetchImpl?: AppHostFetch;
 }
 
 export interface NativeDeploymentRegistered {
@@ -237,20 +257,270 @@ export function parseNativeCodeSiteSpec(raw: unknown): NativeCodeSiteSpec | null
 	};
 }
 
+const RUNTIME_ENV_CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+const RUNTIME_ENV_PLATFORM_KEYS = new Set(["PORT", "NODE_ENV", "DATABASE_URL"]);
+const LINKED_DATABASE_NAME_PATTERN = /^[a-z][a-z0-9_]{0,39}$/;
+
 export function buildNativeAppEnvSpec(options: {
 	readonly port: number;
 	readonly repositoryOwner: string;
 	readonly repositoryName: string;
 	readonly companyDataUrl?: string;
+	readonly companyDataPublicUrl?: string;
 	readonly objectStorageUrl?: string;
+	readonly runtimeEnvConfig?: Readonly<Record<string, string>>;
 }): Record<string, string> {
+	const merged: Record<string, string> = {};
+	if (options.runtimeEnvConfig) {
+		for (const key of Object.keys(options.runtimeEnvConfig).sort()) {
+			const value = options.runtimeEnvConfig[key];
+			if (
+				typeof value !== "string" ||
+				!appSecretEnvNameAllowed(key) ||
+				RUNTIME_ENV_PLATFORM_KEYS.has(key) ||
+				value.length > 4096 ||
+				RUNTIME_ENV_CONTROL_CHARS.test(value)
+			) {
+				continue;
+			}
+			merged[key] = value;
+		}
+	}
+	merged.PORT = String(options.port);
+	merged.NODE_ENV = "production";
+	merged.QORPERA_REPOSITORY = `${options.repositoryOwner}/${options.repositoryName}`;
+	if (options.companyDataUrl) merged.QORPERA_COMPANY_DATA_URL = options.companyDataUrl;
+	if (options.companyDataPublicUrl) merged.QORPERA_COMPANY_DATA_PUBLIC_URL = options.companyDataPublicUrl;
+	if (options.objectStorageUrl) merged.QORPERA_OBJECT_STORAGE_URL = options.objectStorageUrl;
+	return merged;
+}
+
+const DIRECT_LOGIN_PRINCIPAL_PATTERN = /^[A-Za-z0-9:._-]{1,128}$/;
+
+export async function provisionCompanyDataDirectLogin(options: {
+	readonly companyDataUrl: string;
+	readonly directLoginToken: string;
+	readonly environmentId: string;
+	readonly database: string;
+	readonly principal?: string;
+	readonly generation?: string;
+	readonly access?: "read-write" | "read-only";
+	readonly connectionLimit?: number;
+	readonly fetchImpl?: AppHostFetch;
+	readonly signal?: AbortSignal;
+}): Promise<{
+	readonly connectionString: string;
+	readonly host: string;
+	readonly port: number;
+	readonly database: string;
+	readonly schema: string;
+	readonly user: string;
+}> {
+	if (!isUuid(options.environmentId)) {
+		throw new Error("COMPANY_DATA_DIRECT_LOGIN_ENV_INVALID");
+	}
+	if (
+		!LINKED_DATABASE_NAME_PATTERN.test(options.database) ||
+		options.database === "qorpera" ||
+		options.database.startsWith("pg_") ||
+		options.database.startsWith("qorpera_")
+	) {
+		throw new Error("COMPANY_DATA_DIRECT_LOGIN_DATABASE_INVALID");
+	}
+	if (options.principal !== undefined && !DIRECT_LOGIN_PRINCIPAL_PATTERN.test(options.principal)) {
+		throw new Error("COMPANY_DATA_DIRECT_LOGIN_PRINCIPAL_INVALID");
+	}
+	if (options.generation !== undefined) {
+		if (options.principal === undefined || !DIRECT_LOGIN_PRINCIPAL_PATTERN.test(options.generation)) {
+			throw new Error("COMPANY_DATA_DIRECT_LOGIN_GENERATION_INVALID");
+		}
+	}
+	const base = options.companyDataUrl.replace(/\/+$/, "");
+	const fetchImpl = options.fetchImpl ?? defaultAppHostFetch;
+	const res = await fetchImpl(
+		`${base}/v1/admin/company-data/${encodeURIComponent(options.environmentId)}/direct-login`,
+		{
+			method: "POST",
+			headers: {
+				authorization: `Bearer ${options.directLoginToken}`,
+				"content-type": "application/json",
+			},
+			body: JSON.stringify({
+				database: options.database,
+				access: options.access ?? "read-write",
+				connectionLimit: options.connectionLimit ?? 4,
+				...(options.principal !== undefined ? { principal: options.principal } : {}),
+				...(options.generation !== undefined ? { generation: options.generation } : {}),
+			}),
+			signal: options.signal,
+		},
+	);
+	if (res.status !== 200) {
+		throw new Error(`COMPANY_DATA_DIRECT_LOGIN_FAILED_${res.status}`);
+	}
+	const parsed = JSON.parse(res.body) as unknown;
+	if (
+		!isRecord(parsed) ||
+		typeof parsed.connectionString !== "string" ||
+		!/^postgres(?:ql)?:\/\//.test(parsed.connectionString) ||
+		typeof parsed.host !== "string" ||
+		typeof parsed.port !== "number" ||
+		typeof parsed.database !== "string" ||
+		typeof parsed.schema !== "string" ||
+		typeof parsed.user !== "string"
+	) {
+		throw new Error("COMPANY_DATA_DIRECT_LOGIN_INVALID_RESPONSE");
+	}
 	return {
-		PORT: String(options.port),
-		NODE_ENV: "production",
-		QORPERA_REPOSITORY: `${options.repositoryOwner}/${options.repositoryName}`,
-		...(options.companyDataUrl ? { QORPERA_COMPANY_DATA_URL: options.companyDataUrl } : {}),
-		...(options.objectStorageUrl ? { QORPERA_OBJECT_STORAGE_URL: options.objectStorageUrl } : {}),
+		connectionString: parsed.connectionString,
+		host: parsed.host,
+		port: parsed.port,
+		database: parsed.database,
+		schema: parsed.schema,
+		user: parsed.user,
 	};
+}
+
+export async function revokeCompanyDataDirectLogin(options: {
+	readonly companyDataUrl: string;
+	readonly directLoginToken: string;
+	readonly environmentId: string;
+	readonly database?: string | null;
+	readonly principal?: string;
+	readonly generation?: string;
+	readonly fetchImpl?: AppHostFetch;
+	readonly signal?: AbortSignal;
+}): Promise<boolean> {
+	if (!isUuid(options.environmentId)) {
+		return false;
+	}
+	const hasDb = options.database !== undefined && options.database !== null;
+	if (hasDb) {
+		if (
+			!LINKED_DATABASE_NAME_PATTERN.test(options.database!) ||
+			options.database === "qorpera" ||
+			options.database!.startsWith("pg_") ||
+			options.database!.startsWith("qorpera_")
+		) {
+			return false;
+		}
+	} else if (options.principal === undefined) {
+		return false;
+	}
+	if (options.principal !== undefined && !DIRECT_LOGIN_PRINCIPAL_PATTERN.test(options.principal)) {
+		return false;
+	}
+	if (options.generation !== undefined) {
+		if (options.principal === undefined || !DIRECT_LOGIN_PRINCIPAL_PATTERN.test(options.generation)) {
+			return false;
+		}
+	}
+	const base = options.companyDataUrl.replace(/\/+$/, "");
+	const params = new URLSearchParams();
+	if (options.principal !== undefined) params.set("principal", options.principal);
+	if (options.generation !== undefined) params.set("generation", options.generation);
+	const qs = params.toString();
+	const query = qs ? `?${qs}` : "";
+	const dbSegment = hasDb ? `/${encodeURIComponent(options.database!)}` : "";
+	const fetchImpl = options.fetchImpl ?? defaultAppHostFetch;
+	const res = await fetchImpl(
+		`${base}/v1/admin/company-data/${encodeURIComponent(options.environmentId)}/direct-login${dbSegment}${query}`,
+		{
+			method: "DELETE",
+			headers: {
+				authorization: `Bearer ${options.directLoginToken}`,
+			},
+			signal: options.signal,
+		},
+	);
+	return res.status === 200;
+}
+
+export async function resolveAppRuntimeEnv(options: {
+	readonly baseEnvSpec: Readonly<Record<string, string>>;
+	readonly siteId: string;
+	readonly environmentId: string;
+	readonly deploymentId: string;
+	readonly directLoginGeneration?: string;
+	readonly targetEnv: HostedAppTargetEnv;
+	readonly hasRuntimeSecrets: boolean;
+	readonly linkedDatabaseName: string | null;
+	readonly nativeEdge: NativeEdgeHostingConfig;
+	readonly signal?: AbortSignal;
+}): Promise<{
+	readonly runtimeEnv: Record<string, string>;
+	readonly mask: CodingSecretMask;
+	readonly secretNames: readonly string[];
+}> {
+	const runtimeEnv: Record<string, string> = { ...options.baseEnvSpec };
+	const sensitive: Record<string, string> = {};
+	const signal = options.signal ?? new AbortController().signal;
+
+	if (options.hasRuntimeSecrets) {
+		const broker = options.nativeEdge.broker;
+		if (!broker) {
+			throw new Error("APP_SECRETS_BROKER_UNAVAILABLE");
+		}
+		const bundle = await fetchHostedAppSecrets({
+			brokerOrigin: broker.origin,
+			executorToken: broker.executorToken,
+			executorOwner: broker.executorOwner,
+			machineIdSha256: broker.machineIdSha256,
+			siteId: options.siteId,
+			scope: "runtime",
+			targetEnv: options.targetEnv,
+			deploymentId: options.deploymentId,
+			...(broker.fetchImpl ? { fetchImpl: broker.fetchImpl } : {}),
+			signal,
+		});
+		for (const [name, value] of Object.entries(bundle.secrets)) {
+			if (!appSecretEnvNameAllowed(name) || name === "PORT" || name === "NODE_ENV") {
+				continue;
+			}
+			runtimeEnv[name] = value;
+			sensitive[name] = value;
+		}
+	}
+
+	if (options.linkedDatabaseName) {
+		const companyDataUrl = options.nativeEdge.companyDataUrl;
+		const directLoginToken = options.nativeEdge.companyDataDirectLoginToken;
+		if (!companyDataUrl || !directLoginToken) {
+			throw new Error("COMPANY_DATA_DIRECT_LOGIN_UNAVAILABLE");
+		}
+		const isProd = options.targetEnv === "prod";
+		const direct = await provisionCompanyDataDirectLogin({
+			companyDataUrl,
+			directLoginToken,
+			environmentId: options.environmentId,
+			database: options.linkedDatabaseName,
+			principal: options.deploymentId,
+			...(options.directLoginGeneration !== undefined ? { generation: options.directLoginGeneration } : {}),
+			access: isProd ? "read-write" : "read-only",
+			connectionLimit: isProd ? 4 : 2,
+			...(options.nativeEdge.companyDataFetchImpl ? { fetchImpl: options.nativeEdge.companyDataFetchImpl } : {}),
+			signal,
+		});
+		runtimeEnv.DATABASE_URL = direct.connectionString;
+		sensitive.DATABASE_URL = direct.connectionString;
+	}
+
+	for (const key of [
+		"PORT",
+		"NODE_ENV",
+		"QORPERA_REPOSITORY",
+		"QORPERA_COMPANY_DATA_URL",
+		"QORPERA_COMPANY_DATA_PUBLIC_URL",
+		"QORPERA_OBJECT_STORAGE_URL",
+	] as const) {
+		if (options.baseEnvSpec[key] !== undefined) {
+			runtimeEnv[key] = options.baseEnvSpec[key]!;
+		}
+	}
+
+	const secretNames = Object.freeze(Object.keys(sensitive).sort());
+	const mask = secretNames.length > 0 ? buildAppSecretMask(sensitive) : new CodingSecretMask();
+	return { runtimeEnv, mask, secretNames };
 }
 
 export async function buildAppImageWithScript(
@@ -266,15 +536,17 @@ export async function buildAppImageWithScript(
 		.slice(0, 60);
 	const imageTag = `${input.registryPrefix.replace(/\/+$/, "")}/${safeRepo}:c${input.change}-${input.tree.slice(0, 12)}`;
 	const args = [input.sourceDir, imageTag];
-	const { stdout } = await execFileAsync(scriptPath, args, {
-		signal,
-		maxBuffer: 4 * 1024 * 1024,
-		env: {
-			PATH: process.env.PATH ?? "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-			...(input.dockerfile ? { QORPERA_DOCKERFILE: input.dockerfile } : {}),
-			QORPERA_APP_PORT: String(input.port),
-		},
-	});
+	const { stdout } = await withTimeoutScope(signal, 10 * 60_000, (bounded) =>
+		execFileAsync(scriptPath, args, {
+			signal: bounded,
+			maxBuffer: 4 * 1024 * 1024,
+			env: {
+				PATH: process.env.PATH ?? "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+				...(input.dockerfile ? { QORPERA_DOCKERFILE: input.dockerfile } : {}),
+				QORPERA_APP_PORT: String(input.port),
+			},
+		}),
+	);
 	const lines = stdout
 		.split(/\r?\n/)
 		.map((line) => line.trim())
@@ -287,15 +559,16 @@ export async function buildAppImageWithScript(
 	};
 }
 
-const defaultAppHostFetch: AppHostFetch = async (url, init) => {
-	const res = await fetch(url, {
-		method: init.method,
-		headers: init.headers,
-		body: init.body,
-		signal: init.signal,
+const defaultAppHostFetch: AppHostFetch = async (url, init) =>
+	withTimeoutScope(init.signal, 30_000, async (bounded) => {
+		const res = await fetch(url, {
+			method: init.method,
+			headers: init.headers,
+			body: init.body,
+			signal: bounded,
+		});
+		return { status: res.status, body: await res.text() };
 	});
-	return { status: res.status, body: await res.text() };
-};
 
 export async function emitHostedAppUnhealthy(
 	control: CodeChangeRecordsOptions["control"],
@@ -328,6 +601,10 @@ export async function emitHostedAppUnhealthy(
 	}
 }
 
+export function isDefiniteAppHostDeployRefusal(error: unknown): boolean {
+	return error instanceof Error && /^APP_HOST_DEPLOY_FAILED_(?:4\d\d|5(?:0[0-3]|[1-9]\d))$/.test(error.message);
+}
+
 export async function triggerBlueGreenAppDeploy(options: {
 	readonly appHostInternalUrl: string;
 	readonly controlToken: string;
@@ -342,6 +619,7 @@ export async function triggerBlueGreenAppDeploy(options: {
 	readonly memoryMb: number;
 	readonly vcpuLimit: number;
 	readonly env: Record<string, string>;
+	readonly isPreview?: boolean;
 	readonly fetchImpl?: AppHostFetch;
 	readonly signal?: AbortSignal;
 }): Promise<{ upstreamAddr: string }> {
@@ -363,6 +641,7 @@ export async function triggerBlueGreenAppDeploy(options: {
 				memory_mb: options.memoryMb,
 				vcpu_limit: options.vcpuLimit,
 				env: options.env,
+				...(options.isPreview ? { is_preview: true } : {}),
 			}),
 			signal: options.signal,
 		});
@@ -391,6 +670,38 @@ export async function triggerBlueGreenAppDeploy(options: {
 		}
 		throw error;
 	}
+}
+
+export async function stopHostedAppDeployment(options: {
+	readonly appHostInternalUrl: string;
+	readonly controlToken: string;
+	readonly deploymentId: string;
+	readonly expectedUpstreamAddr?: string | null;
+	readonly fetchImpl?: AppHostFetch;
+	readonly signal?: AbortSignal;
+}): Promise<{ readonly stopped: boolean }> {
+	const base = options.appHostInternalUrl.replace(/\/+$/, "");
+	const fetchImpl = options.fetchImpl ?? defaultAppHostFetch;
+	const expectedUpstream =
+		typeof options.expectedUpstreamAddr === "string" && options.expectedUpstreamAddr.trim().length > 0
+			? options.expectedUpstreamAddr.trim()
+			: null;
+	const res = await fetchImpl(`${base}/_internal/apps/${encodeURIComponent(options.deploymentId)}/stop`, {
+		method: "POST",
+		headers: {
+			authorization: `Bearer ${options.controlToken}`,
+			...(expectedUpstream ? { "content-type": "application/json" } : {}),
+		},
+		...(expectedUpstream ? { body: JSON.stringify({ expected_upstream_addr: expectedUpstream }) } : {}),
+		signal: options.signal,
+	});
+	if (res.status === 409) {
+		return { stopped: false };
+	}
+	if (res.status !== 200 && res.status !== 404) {
+		throw new Error(`APP_HOST_STOP_FAILED_${res.status}`);
+	}
+	return { stopped: true };
 }
 
 export async function fetchAppLogs(options: {
@@ -518,6 +829,7 @@ export async function deployCodeSiteToNativeEdge(options: {
 			repositoryOwner: target.owner,
 			repositoryName: target.name,
 			companyDataUrl: edge.companyDataUrl,
+			companyDataPublicUrl: edge.companyDataPublicUrl,
 			objectStorageUrl: edge.objectStorageUrl,
 		});
 	}

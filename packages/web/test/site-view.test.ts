@@ -563,6 +563,17 @@ describe("the site's view", () => {
 	});
 });
 
+describe("the site as its interface's page", () => {
+	it("draws the site alone: no address bar, no tools, no numbers", () => {
+		open({}, { siteAlone: true });
+		expect(document.querySelector(".site-view")?.classList.contains("is-alone")).toBe(true);
+		expect(document.querySelector(".site-window iframe.site-frame")).not.toBeNull();
+		expect(document.querySelector(".site-bar")).toBeNull();
+		expect(document.querySelector(".site-tools")).toBeNull();
+		expect(document.querySelector(".site-side")).toBeNull();
+	});
+});
+
 describe("reading the site's numbers", () => {
 	it("reads only the site's own rows, and refuses an answer of another shape", () => {
 		const both = answer(
@@ -750,6 +761,21 @@ describe("the site door", () => {
 		expect(submitted).toEqual([{ action: pass().action, target: "qorpera-site", fields: { pass: pass().pass } }]);
 	});
 
+	it("accepts reusable preview slot hosts (--p0..--p7) on qorpera.site and qorpera.com", () => {
+		for (const [slot, domain] of [
+			[0, "qorpera.site"],
+			[3, "qorpera.site"],
+			[7, "qorpera.com"],
+		] as const) {
+			const slotDoor = runDoor();
+			const slotAction = `https://wristband-shop--p${slot}.${domain}/__qorpera/member`;
+			slotDoor.say({ type: SITE_DOOR_PASS, action: slotAction, pass: pass().pass, path: "/" });
+			expect(slotDoor.submitted).toEqual([
+				{ action: slotAction, target: "qorpera-site", fields: { pass: pass().pass, path: "/" } },
+			]);
+		}
+	});
+
 	it("accepts isolated preview hosts (--p<8>) and relays Point-to-Change messages only after a pass", () => {
 		const { parent, say, submitted, site } = runDoor();
 		const previewOrigin = "https://wristband-shop--p12ab34cd.qorpera.com";
@@ -759,6 +785,9 @@ describe("the site door", () => {
 
 		for (const badAction of [
 			"https://wristband-shop--next.qorpera.com/__qorpera/member",
+			"https://wristband-shop--p8.qorpera.site/__qorpera/member",
+			"https://wristband-shop--p9.qorpera.com/__qorpera/member",
+			"https://wristband-shop--p00.qorpera.site/__qorpera/member",
 			"https://wristband-shop--p1234567.qorpera.com/__qorpera/member",
 			"https://wristband-shop--p123456789.qorpera.com/__qorpera/member",
 			"https://wristband-shop--P12ab34cd.qorpera.com/__qorpera/member",
@@ -844,5 +873,95 @@ describe("the site door", () => {
 		const action = "https://nordic-shop.qorpera.site/__qorpera/member";
 		say({ type: SITE_DOOR_PASS, action, pass: pass().pass, path: "/" });
 		expect(submitted).toEqual([{ action, target: "qorpera-site", fields: { pass: pass().pass, path: "/" } }]);
+	});
+
+	it("forwards trusted qorpera-preview-ready and load in either order across navigations", () => {
+		const { parent, say, site } = runDoor();
+		const previewOrigin = "https://nordic-shop--p0.qorpera.site";
+		const action = `${previewOrigin}/__qorpera/member`;
+		const siteWindow = { postMessage: vi.fn() };
+		Object.defineProperty(site, "contentWindow", { configurable: true, get: () => siteWindow });
+		Object.defineProperty(site, "contentDocument", { configurable: true, get: () => null });
+
+		say({ type: "qorpera-preview-ready" }, siteWindow, previewOrigin);
+		expect(parent.postMessage).toHaveBeenCalledTimes(1);
+
+		say({ type: SITE_DOOR_PASS, action, pass: pass().pass, path: "/" });
+		say({ type: "qorpera-preview-ready" }, {}, previewOrigin);
+		say({ type: "qorpera-preview-ready" }, siteWindow, "https://other--p0.qorpera.site");
+		expect(parent.postMessage).toHaveBeenCalledTimes(1);
+
+		say({ type: "qorpera-preview-ready" }, siteWindow, previewOrigin);
+		expect(parent.postMessage).toHaveBeenCalledTimes(2);
+		expect(parent.postMessage).toHaveBeenLastCalledWith({ type: SITE_DOOR_SHOWN }, "https://app.qorpera.com");
+
+		site.dispatchEvent(new Event("load"));
+		expect(parent.postMessage).toHaveBeenCalledTimes(3);
+
+		site.dispatchEvent(new Event("load"));
+		expect(parent.postMessage).toHaveBeenCalledTimes(4);
+
+		say({ type: "qorpera-preview-ready" }, siteWindow, previewOrigin);
+		expect(parent.postMessage).toHaveBeenCalledTimes(5);
+
+		site.dispatchEvent(new Event("load"));
+		expect(parent.postMessage).toHaveBeenCalledTimes(6);
+	});
+});
+
+describe("site view parking and reload recovery", () => {
+	it("aborts in-flight open on park, reloads with a fresh pass on activate, and recovers from a reloaded door frame", async () => {
+		const { view, host } = open();
+		await settle();
+		door();
+		shown();
+		const glass = document.querySelector(".site-glass")!;
+		expect(glass.classList.contains("is-shown")).toBe(true);
+
+		view.park();
+		expect(glass.classList.contains("is-shown")).toBe(false);
+		expect(glass.classList.contains("is-opening")).toBe(false);
+		expect(frame().getAttribute("src")).toBeNull();
+
+		view.activate();
+		expect(glass.classList.contains("is-opening")).toBe(true);
+		await settle();
+		expect(host.pass).toHaveBeenCalledTimes(2);
+		expect(frame().getAttribute("src")).toBe(SITE_DOOR_URL);
+		door();
+		shown();
+		expect(glass.classList.contains("is-shown")).toBe(true);
+
+		const reloadedWindow = { postMessage: vi.fn() } as unknown as Window;
+		Object.defineProperty(frame(), "contentWindow", { configurable: true, get: () => reloadedWindow });
+		const readyEvent = new MessageEvent("message", { data: { type: SITE_DOOR_READY }, origin: location.origin });
+		Object.defineProperty(readyEvent, "source", { value: reloadedWindow });
+		window.dispatchEvent(readyEvent);
+		expect(glass.classList.contains("is-shown")).toBe(false);
+		expect(glass.classList.contains("is-opening")).toBe(true);
+		await settle();
+		expect(host.pass).toHaveBeenCalledTimes(3);
+	});
+
+	it("aborts an in-flight pass request when parked before pass resolution", async () => {
+		const pending = deferred<SiteMemberPass>();
+		let aborted = false;
+		const { view } = open(
+			{},
+			{
+				pass: vi.fn((_site, signal) => {
+					signal.addEventListener("abort", () => {
+						aborted = true;
+					});
+					return pending.promise;
+				}),
+			},
+		);
+		view.park();
+		expect(aborted).toBe(true);
+		pending.resolve(pass(0));
+		await settle();
+		expect(frame().getAttribute("src")).toBeNull();
+		expect(posted).toEqual([]);
 	});
 });

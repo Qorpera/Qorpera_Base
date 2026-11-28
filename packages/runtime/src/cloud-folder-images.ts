@@ -135,26 +135,145 @@ export async function oneImageAtATime<T>(signal: AbortSignal, task: () => Promis
 	}
 }
 
+export interface FolderImageViewOptions {
+	readonly fastPathValidPng?: boolean;
+	readonly maxWidth?: number;
+	readonly maxHeight?: number;
+	readonly maxBytes?: number;
+}
+
+const MAX_FAST_PNG_CHUNKS = 64;
+const FAST_PNG_SAFE_ANCILLARY: Readonly<Record<string, number>> = Object.freeze({
+	sRGB: 1,
+	gAMA: 4,
+	cHRM: 32,
+	pHYs: 9,
+});
+
+// WHY: Clean opaque 8-bit RGB PNGs (like scrot output) already satisfy fence bounds and can skip pure-JS filter+deflate re-encoding after full chunk, CRC, and zlib verification.
+export function tryFastPathValidPng(bytes: Uint8Array): FolderImageView | null {
+	if (folderImageFormat(bytes) !== "png") return null;
+	if (bytes.byteLength < 8 + 12 + 13 + 12 || bytes.byteLength > SHOWN_MAX_BYTES) return null;
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+	let at = 8;
+	let width = 0;
+	let height = 0;
+	let seenIhdr = false;
+	let seenIdat = false;
+	let idatEnded = false;
+	let seenIend = false;
+	let chunks = 0;
+	let idatBytes = 0;
+	const idats: Uint8Array[] = [];
+	while (at < bytes.byteLength) {
+		if (++chunks > MAX_FAST_PNG_CHUNKS || at + 12 > bytes.byteLength) return null;
+		const length = view.getUint32(at, false);
+		if (length > bytes.byteLength - at - 12) return null;
+		const dataOff = at + 8;
+		const crcOff = dataOff + length;
+		if (crc32(bytes.subarray(at + 4, crcOff)) >>> 0 !== view.getUint32(crcOff, false)) return null;
+		const type = String.fromCharCode(bytes[at + 4]!, bytes[at + 5]!, bytes[at + 6]!, bytes[at + 7]!);
+		at = crcOff + 4;
+		if (!seenIhdr) {
+			if (type !== "IHDR" || length !== 13) return null;
+			width = view.getUint32(dataOff, false);
+			height = view.getUint32(dataOff + 4, false);
+			const bitDepth = bytes[dataOff + 8];
+			const colorType = bytes[dataOff + 9];
+			const compression = bytes[dataOff + 10];
+			const filter = bytes[dataOff + 11];
+			const interlace = bytes[dataOff + 12];
+			if (
+				width < 1 ||
+				width > SHOWN_MAX_WIDTH ||
+				height < 1 ||
+				height > SHOWN_MAX_HEIGHT ||
+				bitDepth !== 8 ||
+				colorType !== 2 ||
+				compression !== 0 ||
+				filter !== 0 ||
+				interlace !== 0
+			)
+				return null;
+			seenIhdr = true;
+			continue;
+		}
+		if (type === "IDAT") {
+			if (idatEnded) return null;
+			seenIdat = true;
+			if (length > 0) {
+				idats.push(bytes.subarray(dataOff, crcOff));
+				idatBytes += length;
+			}
+			continue;
+		}
+		if (type === "IEND") {
+			if (length !== 0 || !seenIdat || idatBytes === 0 || at !== bytes.byteLength) return null;
+			seenIend = true;
+			break;
+		}
+		if (seenIdat) idatEnded = true;
+		const expectedLen = FAST_PNG_SAFE_ANCILLARY[type];
+		if (expectedLen === undefined || length !== expectedLen || seenIdat) return null;
+	}
+	if (!seenIend || idatBytes === 0) return null;
+	const stride = width * 3 + 1;
+	const expectedRaw = stride * height;
+	const idat = idats.length === 1 ? (idats[0] as Uint8Array) : Buffer.concat(idats, idatBytes);
+	let raw: Buffer;
+	try {
+		raw = inflateSync(idat, { maxOutputLength: expectedRaw });
+	} catch {
+		return null;
+	}
+	if (raw.byteLength !== expectedRaw) return null;
+	for (let y = 0; y < height; y++) {
+		if ((raw[y * stride] as number) > 4) return null;
+	}
+	const png = Buffer.from(bytes);
+	return {
+		format: "png",
+		width,
+		height,
+		shownWidth: width,
+		shownHeight: height,
+		png,
+		sha256: createHash("sha256").update(png).digest("hex"),
+	};
+}
+
 /** The PNG the model sees of an image file. Throws FolderImageRefusal for anything it does not show. */
-export function folderImageView(bytes: Uint8Array): FolderImageView {
+export function folderImageView(bytes: Uint8Array, options?: FolderImageViewOptions): FolderImageView {
 	const format = folderImageFormat(bytes);
 	if (format === undefined)
 		throw new FolderImageRefusal("unreadable", "the file is not a PNG, JPEG, GIF or WebP image");
 	if (bytes.byteLength > MAX_FOLDER_IMAGE_BYTES)
 		throw new FolderImageRefusal("too_large", `the file is larger than ${MAX_FOLDER_IMAGE_BYTES / 1024 / 1024} MiB`);
+	const maxWidth = Math.max(1, Math.min(SHOWN_MAX_WIDTH, options?.maxWidth ?? SHOWN_MAX_WIDTH));
+	const maxHeight = Math.max(1, Math.min(SHOWN_MAX_HEIGHT, options?.maxHeight ?? SHOWN_MAX_HEIGHT));
+	const maxBytes = Math.max(4096, Math.min(SHOWN_MAX_BYTES, options?.maxBytes ?? SHOWN_MAX_BYTES));
+	if (
+		options?.fastPathValidPng === true &&
+		format === "png" &&
+		maxWidth === SHOWN_MAX_WIDTH &&
+		maxHeight === SHOWN_MAX_HEIGHT &&
+		maxBytes === SHOWN_MAX_BYTES
+	) {
+		const fast = tryFastPathValidPng(bytes);
+		if (fast !== null) return fast;
+	}
 	try {
 		const raster = RASTERS[format](bytes);
-		const scale = Math.min(1, SHOWN_MAX_WIDTH / raster.width, SHOWN_MAX_HEIGHT / raster.height);
-		const fitWidth = Math.min(SHOWN_MAX_WIDTH, Math.max(1, Math.round(raster.width * scale)));
-		const fitHeight = Math.min(SHOWN_MAX_HEIGHT, Math.max(1, Math.round(raster.height * scale)));
+		const scale = Math.min(1, maxWidth / raster.width, maxHeight / raster.height);
+		const fitWidth = Math.min(maxWidth, Math.max(1, Math.round(raster.width * scale)));
+		const fitHeight = Math.min(maxHeight, Math.max(1, Math.round(raster.height * scale)));
 		const fitted = resample(raster, fitWidth, fitHeight);
-		// Fitted to the byte budget from the fitted pixels: each try shrinks by what the last one overshot.
 		let shownWidth = fitWidth;
 		let shownHeight = fitHeight;
 		let png = encodePng(fitted, shownWidth, shownHeight);
-		for (let tries = 0; png.byteLength > SHOWN_MAX_BYTES; tries++) {
+		for (let tries = 0; png.byteLength > maxBytes; tries++) {
 			if (tries === 16) throw new Error("The image does not fit the byte budget");
-			const factor = Math.sqrt(SHOWN_MAX_BYTES / png.byteLength) * 0.9;
+			const factor = Math.sqrt(maxBytes / png.byteLength) * 0.9;
 			shownWidth = Math.max(1, Math.floor(shownWidth * factor));
 			shownHeight = Math.max(1, Math.floor(shownHeight * factor));
 			const smaller = resample(bufferRaster(fitted, fitWidth, fitHeight), shownWidth, shownHeight);
@@ -169,6 +288,27 @@ export function folderImageView(bytes: Uint8Array): FolderImageView {
 			png,
 			sha256: createHash("sha256").update(png).digest("hex"),
 		};
+	} catch (error) {
+		if (error instanceof FolderImageRefusal) throw error;
+		throw new FolderImageRefusal("unreadable", `the ${format.toUpperCase()} image could not be read here`);
+	}
+}
+
+export function convertImageBytesToPng(bytes: Uint8Array): Buffer {
+	const format = folderImageFormat(bytes);
+	if (format === undefined) {
+		throw new FolderImageRefusal("unreadable", "the file is not a PNG, JPEG, GIF or WebP image");
+	}
+	if (bytes.byteLength > MAX_FOLDER_IMAGE_BYTES) {
+		throw new FolderImageRefusal("too_large", `the file is larger than ${MAX_FOLDER_IMAGE_BYTES / 1024 / 1024} MiB`);
+	}
+	try {
+		const raster = RASTERS[format](bytes);
+		if (format === "png") {
+			return Buffer.from(bytes);
+		}
+		const rgba = resample(raster, raster.width, raster.height);
+		return encodePng(rgba, raster.width, raster.height);
 	} catch (error) {
 		if (error instanceof FolderImageRefusal) throw error;
 		throw new FolderImageRefusal("unreadable", `the ${format.toUpperCase()} image could not be read here`);
@@ -510,8 +650,7 @@ function pngRaster(bytes: Uint8Array): Raster {
 	};
 	let image: PngImage | undefined;
 	let idatBytes = 0;
-	let idatChunks = 0;
-	let firstIdat: Uint8Array | undefined;
+	const idatParts: Uint8Array[] = [];
 	chunks((type, data) => {
 		if (image === undefined) {
 			if (type !== IHDR || data.byteLength !== 13) unreadable("the PNG does not start with its header");
@@ -539,9 +678,8 @@ function pngRaster(bytes: Uint8Array): Raster {
 		if (type === IHDR) unreadable("the PNG has two headers");
 		if (type === IDAT) {
 			idatBytes += data.byteLength;
-			idatChunks++;
-			firstIdat ??= data;
-		} else if (idatChunks > 0) {
+			idatParts.push(data);
+		} else if (idatParts.length > 0) {
 			if ((type & ANCILLARY) === 0) unreadable("the PNG has a critical chunk after its image data");
 		} else if (type === PLTE) {
 			if (image.palette || data.byteLength === 0 || data.byteLength % 3 !== 0 || data.byteLength > 768)
@@ -551,17 +689,16 @@ function pngRaster(bytes: Uint8Array): Raster {
 		else if ((type & ANCILLARY) === 0) unreadable("the PNG has a critical chunk this reader does not know");
 	});
 	const png = image;
-	if (png === undefined || firstIdat === undefined) unreadable("the PNG has no image data");
+	if (png === undefined || idatParts.length === 0) unreadable("the PNG has no image data");
 	if (png.colour === 3 && png.palette === undefined) unreadable("the PNG has no palette");
-	let compressed = firstIdat;
-	if (idatChunks > 1) {
+	let compressed = idatParts[0]!;
+	if (idatParts.length > 1) {
 		const whole = Buffer.allocUnsafe(idatBytes);
 		let at = 0;
-		chunks((type, data) => {
-			if (type !== IDAT) return;
-			whole.set(data, at);
-			at += data.byteLength;
-		});
+		for (const part of idatParts) {
+			whole.set(part, at);
+			at += part.byteLength;
+		}
 		compressed = whole;
 	}
 	const bitsPerPixel = png.channels * png.depth;

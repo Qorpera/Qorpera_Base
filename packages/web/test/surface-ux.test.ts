@@ -1,8 +1,19 @@
 // @vitest-environment jsdom
+import { inferSurfaceKind, type SurfaceSession, type SurfaceSummary } from "@qorpera/contracts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AuthController } from "../src/app/auth.ts";
-import { CompanyController } from "../src/app/company.ts";
-import { inferSurfaceKind, opsComposerPlaceholder } from "../src/app/surface-kinds.ts";
+import {
+	CompanyController,
+	type CompanyState,
+	hostingNotingPublic,
+	readSitesOncePublished,
+	siteAnswer,
+	siteServed,
+	sitesAwaited,
+	startPublicRead,
+} from "../src/app/company.ts";
+import { Store } from "../src/app/state.ts";
+import { opsComposerPlaceholder } from "../src/app/surface-kinds.ts";
 import { recipientOf, renderLocalSitePreviewHtml } from "../src/app/surface-local-sandbox.ts";
 import {
 	activeTaskSessions,
@@ -16,28 +27,41 @@ import { renderRail } from "../src/app/views/shell.ts";
 import { SITE_DOOR_READY, SITE_DOOR_SHOWN } from "../src/app/views/site-view.ts";
 import { CrewFigures, crewLook, sessionCrew } from "../src/app/views/surface-crew.ts";
 import { IDENTITY_TOKENS_CSS_MESSAGE, SurfaceDoorStage } from "../src/app/views/surface-door.ts";
-import { openCreateSurfaceSheet, openScheduleAgentSheet } from "../src/app/views/surface-migration-sheet.ts";
-import { openPublishPatchnotesSheet } from "../src/app/views/surface-publish-sheet.ts";
+import {
+	openCreateSurfaceSheet,
+	openScheduleAgentSheet,
+	openSurfaceCodeSourceSheet,
+} from "../src/app/views/surface-migration-sheet.ts";
+import { openPublishSheet } from "../src/app/views/surface-publish-sheet.ts";
 import { SurfaceRail } from "../src/app/views/surface-rail.ts";
-import { SurfaceView } from "../src/app/views/surface-view.ts";
+import { GO_LIVE_PUBLISH_WAIT_MS, SurfaceView } from "../src/app/views/surface-view.ts";
+import type { CompanySite } from "../src/cloud/sites.ts";
+import { openMenu } from "../src/ui/context-menu.ts";
 import { linkHref } from "../src/ui/dom.ts";
+import { setLanguagePreference } from "../src/ui/preferences.ts";
 import { RailLayout } from "../src/ui/rail-layout.ts";
+import { uiScale } from "../src/ui/scale.ts";
 import { fixture, id, profileA, staff, stubFigureMotion, userA } from "./fixtures.ts";
 import {
 	CHANGES,
 	COMPANY,
 	change,
 	fakeClient,
+	fakeSiteHosting,
+	HOSTED_SITE,
+	type HostingWorld,
 	MESSAGE_IDS,
 	previewFrame,
 	SESSION,
 	SURFACE,
 	session,
 	sessionMessage,
+	siteDomain,
 	storeWith,
 	summary,
 	workspace,
 } from "./surface-fixtures.ts";
+import "./register-lazy.ts";
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 
@@ -65,7 +89,7 @@ describe("surface kinds", () => {
 	it("tells every surface's kind from its slug, icon and archetype", () => {
 		expect(inferSurfaceKind(inbox)).toBe("inbox");
 		expect(inferSurfaceKind({ slug: "money", icon: "coin", archetype: "ops" })).toBe("money");
-		expect(inferSurfaceKind({ slug: "members", icon: "members", archetype: "ops" })).toBe("members");
+		expect(inferSurfaceKind({ slug: "members", icon: "members", archetype: "ops" })).toBe("custom");
 		expect(inferSurfaceKind({ slug: "data", icon: "database", archetype: "ops" })).toBe("data");
 		expect(inferSurfaceKind({ slug: "files", icon: "drawers", archetype: "ops" })).toBe("files");
 		expect(inferSurfaceKind({ slug: "thetaband", icon: "globe", archetype: "live_build" })).toBe("website");
@@ -75,17 +99,18 @@ describe("surface kinds", () => {
 		expect(inferSurfaceKind({ slug: "brand", icon: "spark", archetype: "studio" })).toBe("brand");
 		expect(inferSurfaceKind({ slug: "headband", icon: "box", archetype: "studio" })).toBe("product");
 		expect(inferSurfaceKind({ slug: "database", icon: "database", archetype: "studio" })).toBe("database");
+		expect(inferSurfaceKind({ slug: "strategy", icon: "figure:lighthouse", archetype: "studio" })).toBe("strategy");
 		expect(opsComposerPlaceholder("inbox")).toBe("Ask an agent to draft, follow up, or summarize mail…");
 		expect(opsComposerPlaceholder("files")).toBe("Ask an agent to organize, summarize, or create files…");
 	});
 
-	it("brings Members and Databases into Running when the company has those pages", () => {
+	it("brings Databases into Running when the company has that page, and never the retired Members page", () => {
 		const surfaces = synthesizeSurfaces({
 			companyId: COMPANY,
 			sites: [],
 			pages: ["mailbox", "bank", "members", "data"],
 		});
-		expect(surfaces.map((item) => item.slug)).toEqual(["inbox", "money", "members", "data", "files"]);
+		expect(surfaces.map((item) => item.slug)).toEqual(["inbox", "money", "data", "files"]);
 		expect(surfaces.every((item) => item.group === "operations")).toBe(true);
 	});
 });
@@ -101,8 +126,11 @@ describe("session crew", () => {
 		expect(new Set(figures).size).toBeGreaterThan(4);
 		expect(sessionCrew(ids[3]!)).toEqual(sessionCrew(ids[3]!));
 		expect(crewLook(session([], { state: "running" }))).toMatchObject({ tone: "working", activity: "Working" });
-		expect(crewLook(session([], { state: "needs_input" }))).toMatchObject({ activity: "Waiting", ask: "question" });
-		expect(crewLook(session(["conflicted"]))).toMatchObject({ tone: "attention", ask: "bang" });
+		expect(crewLook(session([], { state: "needs_input" }))).toMatchObject({ activity: "Idle", label: "Paused" });
+		expect(crewLook(session([], { state: "needs_input" })).ask).toBeUndefined();
+		expect(crewLook(session([], { state: "failed" }))).toMatchObject({ tone: "attention" });
+		expect(crewLook(session([], { state: "failed" })).ask).toBeUndefined();
+		expect(crewLook(session(["conflicted"]))).toMatchObject({ tone: "ready", activity: "Idle", alive: true });
 		expect(crewLook(session(["staged"]))).toMatchObject({ tone: "ready", activity: "Idle", alive: true });
 		expect(crewLook(session(["merged"]))).toMatchObject({ tone: "merged" });
 	});
@@ -223,6 +251,10 @@ describe("operational surfaces", () => {
 		const confirmSend = drawer.querySelector<HTMLButtonElement>('.surface-action-card [data-act="approve"]')!;
 		expect(confirmSend.classList.contains("is-confirming")).toBe(true);
 		expect(confirmSend.textContent).toBe("Confirm");
+		const sendGhost = confirmSend.querySelector(".surface-approve-face.is-ghost")!;
+		expect(sendGhost.getAttribute("data-text")).toBe("Send");
+		expect(sendGhost.querySelector(".icon")).not.toBeNull();
+		expect(confirmSend.querySelector(".surface-approve-face:not(.is-ghost) .icon")).toBeNull();
 		confirmSend.click();
 		await flush();
 		await flush();
@@ -243,6 +275,8 @@ describe("operational surfaces", () => {
 		store.openDrawer(SURFACE, SESSION);
 		view.update();
 		const drawer = view.el.querySelector(".surface-drawer")!;
+		expect(drawer.querySelectorAll(".surface-switch")).toHaveLength(0);
+		drawer.querySelector<HTMLButtonElement>(".surface-changes-toggle")!.click();
 		expect(drawer.querySelectorAll(".surface-switch")).toHaveLength(3);
 		expect(drawer.querySelector(".surface-action-card")).toBeNull();
 		expect(view.el.querySelector<HTMLTextAreaElement>(".surface-input")?.placeholder).toBe(
@@ -254,7 +288,7 @@ describe("operational surfaces", () => {
 });
 
 describe("creating surfaces", () => {
-	it("offers nine kinds, a figure for each, a custom surface with a brief, and opens a Mobile App in the phone frame", async () => {
+	it("offers twelve kinds, a figure for each, a custom studio surface with a brief, and opens a Mobile App in the phone frame", async () => {
 		const navigated: string[] = [];
 		const store = storeWith(undefined, {
 			companyName: "Brooks",
@@ -269,41 +303,66 @@ describe("creating surfaces", () => {
 		dialog.close ??= function (this: HTMLDialogElement) {
 			this.open = false;
 		};
-		openCreateSurfaceSheet(store, COMPANY);
+		openCreateSurfaceSheet(store);
 		const sheet = document.querySelector(".surface-create-sheet")!;
-		const presets = [...sheet.querySelectorAll<HTMLElement>(".surface-create-card")].map(
-			(card) => card.dataset.preset,
-		);
+		const presets = [...sheet.querySelectorAll<HTMLElement>(".surface-create-kind")].map((row) => row.dataset.preset);
 		expect(presets).toEqual([
+			"custom",
+			"strategy",
 			"identity",
 			"website",
 			"web_app",
 			"mobile_app",
 			"desktop_app",
 			"database",
+			"analytics",
 			"dashboard",
 			"product",
 			"report",
-			"custom",
 		]);
 		const custom = sheet.querySelector<HTMLElement>(".surface-create-custom")!;
-		expect(custom.hidden).toBe(true);
-		sheet.querySelector<HTMLElement>('[data-preset="custom"]')!.click();
 		expect(custom.hidden).toBe(false);
+		expect(sheet.querySelector('[data-preset="custom"]')?.getAttribute("aria-pressed")).toBe("true");
+		expect(sheet.querySelector<HTMLInputElement>(".surface-create-name")?.value).toBe("");
+		expect(sheet.querySelector(".surface-sheet-link")).toBeNull();
 		expect(sheet.querySelector(".surface-create-swatch")).toBeNull();
+		expect([...custom.children].map((child) => child.tagName)).toEqual(["TEXTAREA"]);
 		const picked = () =>
 			sheet.querySelector<HTMLElement>('.surface-figure-choice[aria-checked="true"]')?.dataset.figure;
 		expect(sheet.querySelectorAll(".surface-figure-choice")).toHaveLength(26);
 		expect(picked()).toBe("gem");
+		const hero = () => sheet.querySelector<HTMLElement>(".surface-create-stage .surface-figure")?.dataset.figure;
+		const line = () => sheet.querySelector(".surface-create-line")?.textContent;
+		expect(hero()).toBe("gem");
 
 		sheet.querySelector<HTMLElement>('[data-preset="mobile_app"]')!.click();
 		expect(custom.hidden).toBe(true);
 		expect(picked()).toBe("phone");
+		expect(hero()).toBe("phone");
+		expect(line()).toBe("iOS & Android app");
+		expect(sheet.querySelector('[data-preset="mobile_app"]')?.getAttribute("aria-pressed")).toBe("true");
+		const avatar = sheet.querySelector<HTMLButtonElement>(".surface-create-avatar")!;
+		const figures = sheet.querySelector<HTMLElement>(".surface-create-figures")!;
+		expect(sheet.querySelector(".surface-create-swap")).toBeNull();
+		expect(figures.hidden).toBe(true);
+		avatar.click();
+		expect(figures.hidden).toBe(false);
+		expect(avatar.getAttribute("aria-expanded")).toBe("true");
+		sheet
+			.querySelector<HTMLElement>('.surface-figure-choice[data-figure="jar"]')!
+			.dispatchEvent(new MouseEvent("pointerenter"));
+		expect(hero()).toBe("jar");
+		expect(picked()).toBe("phone");
+		sheet.querySelector<HTMLElement>(".surface-figure-choices")!.dispatchEvent(new MouseEvent("pointerleave"));
+		expect(hero()).toBe("phone");
 		sheet.querySelector<HTMLElement>('.surface-figure-choice[data-figure="piggy"]')!.click();
+		expect(figures.hidden).toBe(true);
+		expect(hero()).toBe("piggy");
 		sheet.querySelector<HTMLElement>('[data-preset="website"]')!.click();
 		expect(picked()).toBe("piggy");
+		expect(hero()).toBe("piggy");
 		sheet.querySelector<HTMLElement>('[data-preset="mobile_app"]')!.click();
-		expect(sheet.querySelector<HTMLInputElement>(".surface-create-input")?.value).toBe("Mobile App");
+		expect(sheet.querySelector<HTMLInputElement>(".surface-create-name")?.value).toBe("Mobile App");
 		sheet
 			.querySelector<HTMLFormElement>(".surface-create-form")!
 			.dispatchEvent(new Event("submit", { cancelable: true }));
@@ -322,8 +381,9 @@ describe("creating surfaces", () => {
 			description: "Data room for the seed round.",
 		});
 		expect(store.lookOf(investor!)).toEqual({ kind: "custom" });
+		expect(investor!.folderRoot).toBe("surfaces/investor-room");
 		expect(store.workspace(investor!.id)?.briefSummary).toBe("Data room for the seed round.");
-		expect(store.state.localStudioBase[investor!.id]?.["investor-room/brief.md"]).toContain(
+		expect(store.state.localStudioBase[investor!.id]?.["surfaces/investor-room/brief.md"]).toContain(
 			"Data room for the seed round.",
 		);
 		const database = await store.createSurface({
@@ -332,7 +392,221 @@ describe("creating surfaces", () => {
 			archetype: "studio",
 			kind: "database",
 		});
-		expect(store.state.localStudioBase[database!.id]?.["database/tables.json"]).toContain("customers");
+		expect(database!.folderRoot).toBe("surfaces/database");
+		expect(store.state.localStudioBase[database!.id]?.["surfaces/database/tables.json"]).toContain("customers");
+
+		openCreateSurfaceSheet(store);
+		const productSheet = document.querySelector(".surface-create-sheet")!;
+		productSheet.querySelector<HTMLElement>('[data-preset="product"]')!.click();
+		const nameField = productSheet.querySelector<HTMLInputElement>(".surface-create-name")!;
+		nameField.value = "Thetabands";
+		nameField.dispatchEvent(new Event("input", { bubbles: true }));
+		productSheet
+			.querySelector<HTMLFormElement>(".surface-create-form")!
+			.dispatchEvent(new Event("submit", { cancelable: true }));
+		await flush();
+		const thetabands = store.state.surfaces.find((item) => item.slug === "thetabands")!;
+		expect(thetabands).toBeDefined();
+		expect(thetabands.folderRoot).toBe("surfaces/thetabands");
+		expect(store.lookOf(thetabands).kind).toBe("product");
+
+		openCreateSurfaceSheet(store);
+		const customSheet = document.querySelector(".surface-create-sheet")!;
+		const customName = customSheet.querySelector<HTMLInputElement>(".surface-create-name")!;
+		customName.value = "Support Desk";
+		customName.dispatchEvent(new Event("input", { bubbles: true }));
+		const brief = customSheet.querySelector<HTMLTextAreaElement>(".surface-create-custom textarea")!;
+		brief.value = "Answers for customers.";
+		customSheet
+			.querySelector<HTMLFormElement>(".surface-create-form")!
+			.dispatchEvent(new Event("submit", { cancelable: true }));
+		await flush();
+		const desk = store.state.surfaces.find((item) => item.slug === "support-desk")!;
+		expect(desk.archetype).toBe("studio");
+		expect(desk.folderRoot).toBe("surfaces/support-desk");
+		expect(store.lookOf(desk)).toEqual({ kind: "custom" });
+		expect(store.workspace(desk.id)?.briefSummary).toBe("Answers for customers.");
+
+		openCreateSurfaceSheet(store);
+		const strategySheet = document.querySelector(".surface-create-sheet")!;
+		strategySheet.querySelector<HTMLElement>('[data-preset="strategy"]')!.click();
+		const strategyName = strategySheet.querySelector<HTMLInputElement>(".surface-create-name")!;
+		strategyName.value = "EU Expansion";
+		strategyName.dispatchEvent(new Event("input", { bubbles: true }));
+		strategySheet
+			.querySelector<HTMLFormElement>(".surface-create-form")!
+			.dispatchEvent(new Event("submit", { cancelable: true }));
+		await flush();
+		const euStrategy = store.state.surfaces.find((item) => item.slug === "eu-expansion")!;
+		expect(euStrategy).toBeDefined();
+		expect(euStrategy.archetype).toBe("studio");
+		expect(euStrategy.folderRoot).toBe("surfaces/eu-expansion");
+		expect(euStrategy.folderRoot).not.toBe("surfaces/strategy");
+
+		openCreateSurfaceSheet(store);
+		const analyticsSheet = document.querySelector(".surface-create-sheet")!;
+		analyticsSheet.querySelector<HTMLElement>('[data-preset="analytics"]')!.click();
+		expect(analyticsSheet.querySelector(".surface-create-line")?.textContent).toBe(
+			"Sales, money and visitors as they happen",
+		);
+		expect(analyticsSheet.querySelector<HTMLInputElement>(".surface-create-name")?.value).toBe("Analytics");
+		analyticsSheet
+			.querySelector<HTMLFormElement>(".surface-create-form")!
+			.dispatchEvent(new Event("submit", { cancelable: true }));
+		await flush();
+		const analytics = store.state.surfaces.find((item) => item.slug === "analytics")!;
+		expect(analytics.archetype).toBe("studio");
+		expect(analytics.folderRoot).toBe("surfaces/analytics");
+		expect(store.lookOf(analytics).kind).toBe("dashboard");
+		store.dispose();
+	});
+
+	it("moves the kind with the arrow keys and folds the figure picker without closing the window", async () => {
+		const store = storeWith(undefined, { companyName: "Brooks", localInteractive: true });
+		await store.load();
+		const dialog = HTMLDialogElement.prototype;
+		dialog.showModal ??= function (this: HTMLDialogElement) {
+			this.open = true;
+		};
+		dialog.close ??= function (this: HTMLDialogElement) {
+			this.open = false;
+		};
+		openCreateSurfaceSheet(store);
+		const sheet = document.querySelector<HTMLDialogElement>(".surface-create-sheet")!;
+		const row = (id: string) => sheet.querySelector<HTMLElement>(`[data-preset="${id}"]`)!;
+		const press = (target: HTMLElement, key: string) =>
+			target.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+
+		row("report").focus();
+		press(row("report"), "ArrowDown");
+		expect(document.activeElement).toBe(row("custom"));
+		expect(row("custom").getAttribute("aria-pressed")).toBe("true");
+		expect(sheet.querySelector<HTMLElement>(".surface-create-custom")!.hidden).toBe(false);
+		press(row("custom"), "ArrowRight");
+		expect(document.activeElement).toBe(row("strategy"));
+		expect(row("strategy").getAttribute("aria-pressed")).toBe("true");
+		press(row("strategy"), "ArrowLeft");
+		expect(document.activeElement).toBe(row("custom"));
+
+		const avatar = sheet.querySelector<HTMLButtonElement>(".surface-create-avatar")!;
+		const figures = sheet.querySelector<HTMLElement>(".surface-create-figures")!;
+		avatar.click();
+		avatar.focus();
+		press(avatar, "Escape");
+		expect(figures.hidden).toBe(true);
+		expect(sheet.open).toBe(true);
+		expect(sheet.isConnected).toBe(true);
+
+		avatar.click();
+		expect(figures.hidden).toBe(false);
+		const name = sheet.querySelector<HTMLElement>(".surface-create-name")!;
+		name.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+		expect(figures.hidden).toBe(true);
+		store.dispose();
+	});
+
+	it("connects a new live_build surface to an existing repository, subfolder, and branch and supports rebinding", async () => {
+		const client = fakeClient();
+		const createCalls: unknown[] = [];
+		const bindCalls: unknown[] = [];
+		client.listCompanyCodeRepositories = vi.fn().mockResolvedValue([
+			{
+				repositoryKey: "qorpera/qorpera_base",
+				owner: "qorpera",
+				name: "qorpera_base",
+				mainSha: "a".repeat(40),
+				sourceBranch: "master",
+				sourceUrl: "https://github.com/Qorpera/Qorpera_Base",
+				boundSurfaceSlugs: [],
+				createdAt: "2026-11-27T00:00:00.000Z",
+				updatedAt: "2026-11-27T00:00:00.000Z",
+			},
+		]);
+		client.createSurface = vi.fn().mockImplementation(async (_companyId, input) => {
+			createCalls.push(input);
+			return summary({
+				id: "00000000-0000-4000-8000-000000000934",
+				slug: "web-app",
+				title: input.title,
+				archetype: "live_build",
+				kind: "web_app",
+				sourceKind: "code_repo",
+				repositoryKey: input.repositoryKey ?? "surfaces/web-app",
+				repositorySubpath: input.repositorySubpath ?? null,
+				defaultBranch: input.defaultBranch ?? "main",
+			});
+		});
+		client.bindSurfaceRepository = vi.fn().mockImplementation(async (surfaceId, input) => {
+			bindCalls.push({ surfaceId, input });
+			return summary({
+				id: surfaceId,
+				slug: "web-app",
+				title: "Web App",
+				archetype: "live_build",
+				kind: "web_app",
+				sourceKind: "code_repo",
+				repositoryKey: input.repositoryKey,
+				repositorySubpath: input.repositorySubpath ?? null,
+				defaultBranch: input.defaultBranch ?? "main",
+			});
+		});
+		const store = storeWith(client, { companyName: "Qorpera" });
+		await store.load();
+		const dialog = HTMLDialogElement.prototype;
+		dialog.showModal ??= function (this: HTMLDialogElement) {
+			this.open = true;
+		};
+		dialog.close ??= function (this: HTMLDialogElement) {
+			this.open = false;
+		};
+		openCreateSurfaceSheet(store);
+		const sheet = document.querySelector<HTMLDialogElement>(".surface-create-sheet")!;
+		sheet.querySelector<HTMLButtonElement>('[data-preset="web_app"]')!.click();
+		sheet.querySelector<HTMLButtonElement>('[data-source-mode="existing"]')!.click();
+		await flush();
+
+		const subpath = sheet.querySelector<HTMLInputElement>('input[aria-label="Subfolder (optional)"]')!;
+		const branch = sheet.querySelector<HTMLInputElement>('input[aria-label="Upstream branch"]')!;
+		expect(branch.value).toBe("master");
+		subpath.value = "packages/web";
+		sheet
+			.querySelector<HTMLFormElement>(".surface-create-form")!
+			.dispatchEvent(new Event("submit", { cancelable: true }));
+		await flush();
+
+		expect(createCalls).toHaveLength(1);
+		expect(createCalls[0]).toMatchObject({
+			title: "Web App",
+			archetype: "live_build",
+			repositoryKey: "qorpera/qorpera_base",
+			repositorySubpath: "packages/web",
+			defaultBranch: "master",
+		});
+
+		const created = store.state.surfaces.find((item) => item.id === "00000000-0000-4000-8000-000000000934")!;
+		openSurfaceCodeSourceSheet(store, created);
+		await flush();
+		const sourceSheet = document.querySelector<HTMLDialogElement>(".surface-source-sheet")!;
+		const rebindSubpath = sourceSheet.querySelector<HTMLInputElement>('input[aria-label="Subfolder (optional)"]')!;
+		const rebindBranch = sourceSheet.querySelector<HTMLInputElement>('input[aria-label="Upstream branch"]')!;
+		rebindSubpath.value = "packages/admin";
+		rebindBranch.value = "release/v2";
+		sourceSheet.querySelector<HTMLFormElement>("form")!.dispatchEvent(new Event("submit", { cancelable: true }));
+		await flush();
+
+		expect(bindCalls).toEqual([
+			{
+				surfaceId: "00000000-0000-4000-8000-000000000934",
+				input: {
+					repositoryKey: "qorpera/qorpera_base",
+					repositorySubpath: "packages/admin",
+					defaultBranch: "release/v2",
+				},
+			},
+		]);
+		const updated = store.state.surfaces.find((item) => item.id === "00000000-0000-4000-8000-000000000934")!;
+		expect(updated.repositorySubpath).toBe("packages/admin");
+		expect(updated.defaultBranch).toBe("release/v2");
 		store.dispose();
 	});
 
@@ -356,28 +630,26 @@ describe("creating surfaces", () => {
 	});
 });
 
-describe("unified agents, nested members, and Thetaband orchestration", () => {
-	it("nests human member threads directly under the Members surface with teammate count", async () => {
-		const store = storeWith(undefined, {
-			companyName: "Brooks",
-			localInteractive: true,
-			synthesize: () => ({ companyId: COMPANY, sites: [], pages: ["mailbox", "members"] }),
+describe("unified agents, the retired Members surface, and Thetaband orchestration", () => {
+	it("leaves the retired Members surface out while the cloud still lists it", async () => {
+		const members = summary({
+			id: "55555555-5555-4555-8555-555555555509",
+			slug: "members",
+			title: "Members",
+			group: "operations",
+			archetype: "ops",
+			kind: "members",
+			icon: "members",
+			siteSlug: null,
+			liveUrl: null,
 		});
+		const store = storeWith(fakeClient({ listSurfaces: vi.fn(async () => [inbox, members]) }));
 		await store.load();
-		await store.openSurface("members");
+		expect(store.state.surfaces.map((surface) => surface.slug)).toEqual(["inbox"]);
 		const rail = new SurfaceRail(store, COMPANY, new AbortController().signal);
-		document.body.append(rail.el);
-		const marie = document.createElement("a");
-		marie.className = "rail-row";
-		marie.dataset.memberId = "user-marie";
-		marie.textContent = "Marie Malling";
-		rail.update("members", false, { rows: [marie], unread: 0, active: false });
-
-		const membersRow = rail.el.querySelector('.rail-surface[data-surface-slug="members"]')!;
-		expect(membersRow.querySelector(".rail-surface-sub")?.textContent).toBe("1 teammate");
-		const tree = membersRow.nextElementSibling!;
-		expect(tree.querySelector('.rail-members [data-member-id="user-marie"]')).toBe(marie);
-		expect(rail.el.querySelector('[aria-label="Building"]')).toBeNull();
+		rail.update(undefined);
+		expect(rail.el.querySelector('[data-surface-slug="members"]')).toBeNull();
+		expect(rail.el.querySelectorAll(".rail-surface-title")).toHaveLength(0);
 		store.dispose();
 	});
 
@@ -466,17 +738,13 @@ describe("unified agents, nested members, and Thetaband orchestration", () => {
 		view.update();
 
 		expect(view.el.querySelector(".surface-bar-lead")).toBeNull();
-		expect(view.el.querySelector(".surface-pill.is-spacious")).not.toBeNull();
-		const modeLabels = [...view.el.querySelectorAll(".surface-pill-modes button")].map((btn) => btn.textContent);
+		const modeLabels = [...view.el.querySelectorAll('.surface-pill [data-toggle="mode"] button')].map(
+			(btn) => btn.textContent,
+		);
 		expect(modeLabels).toEqual(["Live", "Preview"]);
-		expect(view.el.querySelector(".surface-pill-device")).not.toBeNull();
-
-		const headerAgents = [...view.el.querySelectorAll<HTMLButtonElement>(".surface-pill .surface-bar-agent")];
-		expect(headerAgents).toHaveLength(2);
-		expect(headerAgents[0]?.querySelector(".surface-crew .figure")).not.toBeNull();
-		expect(headerAgents[0]?.querySelector(".surface-bar-agent-count")?.textContent).toBe("3");
-		expect(headerAgents[1]?.querySelector(".surface-crew .figure")).not.toBeNull();
-		expect(headerAgents[1]?.querySelector(".surface-bar-agent-count")?.textContent).toBe("2");
+		expect(view.el.querySelector('.surface-pill [data-toggle="device"]')).not.toBeNull();
+		expect(view.el.querySelector(".surface-pill-address")).toBeNull();
+		expect(view.el.querySelector(".surface-bar .surface-crew")).toBeNull();
 
 		const stage = view.el.querySelector(".surface-stage")!;
 		expect(stage.children[0]?.classList.contains("surface-canvas")).toBe(true);
@@ -509,31 +777,76 @@ describe("unified agents, nested members, and Thetaband orchestration", () => {
 		const switchedFrame = view.el.querySelector<HTMLIFrameElement>(".surface-mount iframe.surface-local-frame")!;
 		expect(switchedFrame.srcdoc).toContain("Portræt og telefon");
 
+		const ask = view.el.querySelector<HTMLTextAreaElement>(".surface-composer .surface-input")!;
+		const foot = explorationCard.ownerDocument.querySelector(".surface-overview-card.is-exploration .is-options")!;
+		expect([...foot.querySelectorAll("button")].map((button) => button.textContent)).toEqual([
+			"Use this one",
+			"None of these",
+		]);
+		foot.querySelector<HTMLButtonElement>('[data-act="instead-of"]')!.click();
+		view.update();
+		expect(ask.placeholder).toBe("What should it be instead?");
+		expect(document.activeElement).toBe(ask);
+		ask.blur();
+		view.update();
+		expect(ask.placeholder).toBe("Describe a change — it runs as its own session");
+		expect(store.workspace(website.id)?.explorations[0]?.status).toBe("open");
+
 		drawer.querySelector<HTMLButtonElement>('[data-act="focus-exploration"]')!.click();
 		view.update();
 		expect(drawer.classList.contains("is-overview")).toBe(false);
 		expect(drawer.querySelector(".surface-drawer-head h2")?.textContent).toBe("Forsidens udtryk");
-		expect(drawer.querySelector(".surface-drawer-body > .surface-agent-note")).not.toBeNull();
+		expect(drawer.querySelector(".surface-drawer-pinned > .surface-agent-note")).not.toBeNull();
 		expect(drawer.querySelectorAll(".surface-drawer-option-row")).toHaveLength(3);
 
-		drawer.querySelector<HTMLButtonElement>('[data-act="choose-variant"]')!.click();
-		const confirmVariant = drawer.querySelector<HTMLButtonElement>('[data-act="choose-variant"]')!;
-		expect(confirmVariant.classList.contains("is-confirming")).toBe(true);
-		expect(confirmVariant.textContent).toBe("Confirm");
-		expect(store.workspace(website.id)?.explorations[0]?.status).toBe("open");
-		confirmVariant.click();
+		const useVariant = drawer.querySelector<HTMLButtonElement>('[data-act="choose-variant"]')!;
+		expect(useVariant.textContent).toBe("Use this one");
+		const pickedId = useVariant.dataset.session!;
+		const waiting = store.session(pickedId)!.changes.map((change) => change.status);
+		useVariant.click();
 		await flush();
 		view.update();
-		expect(store.workspace(website.id)?.explorations[0]?.status).toBe("chosen");
+		const chosen = store.workspace(website.id)!;
+		expect(chosen.explorations[0]).toMatchObject({ status: "chosen", chosenSessionId: pickedId });
+		expect(
+			chosen.activeSessions.filter((session) => session.explorationId === chosen.explorations[0]!.id),
+		).toHaveLength(1);
+		expect(store.session(pickedId)!.changes.map((change) => change.status)).toEqual(waiting);
+		expect(store.state.drawer).toEqual({ surfaceId: website.id, sessionId: pickedId });
+		expect(store.state.undo).toBeUndefined();
+		expect(drawer.querySelector('[data-act="choose-variant"]')).toBeNull();
+		expect(store.state.surfaces.find((surface) => surface.id === website.id)?.unpublishedChangeCount).toBe(0);
+		expect(drawer.classList.contains("is-overview")).toBe(false);
+		const foldToggle = drawer.querySelector<HTMLButtonElement>(".surface-drawer-pinned .surface-changes-toggle")!;
+		expect(foldToggle.getAttribute("aria-expanded")).toBe("false");
+		expect(drawer.querySelectorAll(".surface-drawer-change:not(.is-option)")).toHaveLength(0);
+		foldToggle.click();
+		expect(drawer.querySelector(".surface-changes-toggle")?.getAttribute("aria-expanded")).toBe("true");
+		expect(drawer.querySelectorAll(".surface-drawer-change:not(.is-option)").length).toBe(waiting.length);
+		expect(drawer.querySelectorAll(".surface-drawer-pinned .surface-drawer-change:not(.is-option)").length).toBe(
+			waiting.length,
+		);
+		expect(drawer.querySelector(".surface-drawer-body .surface-drawer-change")).toBeNull();
+		drawer.querySelector<HTMLButtonElement>('[data-act="back-overview"]')!.click();
+		view.update();
+		expect(drawer.classList.contains("is-overview")).toBe(true);
+		expect(drawer.querySelector<HTMLElement>(".surface-drawer-pinned")?.hidden).toBe(true);
+		expect(drawer.querySelector(".surface-overview-card.is-exploration")).toBeNull();
+		const keptCard = drawer
+			.querySelector(`.surface-overview-card.is-agent [data-session="${pickedId}"]`)!
+			.closest(".surface-overview-card")!;
+		expect(keptCard.querySelector(".surface-agent-note")?.textContent).toContain(
+			"How Thetaband Presents Itself at First Visit",
+		);
+		expect(await store.approveAll(pickedId)).toBe(true);
+		view.update();
 		expect(store.state.surfaces.find((surface) => surface.id === website.id)?.unpublishedChangeCount).toBe(1);
 
-		view.el.querySelector<HTMLButtonElement>('[data-act="collapse-pill"]')!.click();
-		expect(view.el.querySelector(".surface-pill")).toBeNull();
-		const notch = view.el.querySelector<HTMLButtonElement>(".surface-notch")!;
-		expect(notch).not.toBeNull();
-		notch.click();
-		expect(view.el.querySelector(".surface-pill")).not.toBeNull();
-		expect(view.el.querySelector(".surface-notch")).toBeNull();
+		expect(view.el.querySelector('[data-act="collapse-pill"]')).toBeNull();
+		const notch = view.el.querySelector<HTMLElement>(".surface-notch")!;
+		expect(notch.classList.contains("is-open")).toBe(false);
+		view.el.querySelector<HTMLButtonElement>(".surface-notch-pill")!.click();
+		expect(notch.classList.contains("is-open")).toBe(true);
 
 		const dialog = HTMLDialogElement.prototype;
 		dialog.showModal ??= function (this: HTMLDialogElement) {
@@ -543,19 +856,34 @@ describe("unified agents, nested members, and Thetaband orchestration", () => {
 			this.open = false;
 		};
 
-		drawer.querySelector<HTMLButtonElement>('[data-act="focus-session"]')!.click();
+		[
+			...drawer.querySelectorAll<HTMLElement>(
+				".surface-overview-card.is-agent:not(.is-exploration) .surface-overview-change-title",
+			),
+		]
+			.find((title) => title.textContent === "Tydelig pris: 1.995 kr. inkl. fragt")!
+			.click();
 		view.update();
 		expect(drawer.classList.contains("is-overview")).toBe(false);
 		expect(drawer.querySelector(".surface-message.is-session")).not.toBeNull();
 		expect(drawer.querySelector<HTMLFormElement>(".surface-drawer-foot")?.hidden).toBe(false);
-		const firstChange = drawer.querySelector<HTMLElement>(".surface-drawer-change")!;
-		expect(firstChange.querySelector(".surface-drawer-change-title")?.textContent).toBe(
+		const unfold = drawer.querySelector<HTMLButtonElement>('.surface-changes-toggle[aria-expanded="false"]');
+		unfold?.click();
+		const firstRow = drawer.querySelector<HTMLElement>(".surface-drawer-change")!;
+		expect(firstRow.querySelector(".surface-drawer-change-title")?.textContent).toBe(
 			"Tydelig pris: 1.995 kr. inkl. fragt",
 		);
+		expect(firstRow.querySelector(".surface-drawer-change-acts")).toBeNull();
+		expect(firstRow.querySelector('.surface-drawer-change-top [role="switch"]')).not.toBeNull();
+		firstRow.querySelector<HTMLButtonElement>('[data-act="open-change"]')!.click();
+		const firstChange = drawer.querySelector<HTMLElement>(".surface-drawer-change.is-expanded")!;
+		expect(firstChange.dataset.change).toBe(firstRow.dataset.change);
 		const rowActions = [...firstChange.querySelectorAll<HTMLButtonElement>(".surface-drawer-change-acts button")].map(
 			(btn) => btn.textContent,
 		);
 		expect(rowActions).toEqual(["Approve", "Change", "Discard"]);
+		expect(drawer.querySelector(".surface-drawer-title p")).toBeNull();
+		expect(drawer.textContent).not.toContain("toggle to preview");
 
 		firstChange.querySelector<HTMLButtonElement>('[data-act="approve"]')!.click();
 		const confirmFirst = drawer.querySelector<HTMLButtonElement>('.surface-drawer-change [data-act="approve"]')!;
@@ -568,16 +896,20 @@ describe("unified agents, nested members, and Thetaband orchestration", () => {
 		view.el.querySelector<HTMLButtonElement>('[data-act="publish"]')!.click();
 		const patchSheet = document.querySelector(".surface-publish-sheet")!;
 		expect(patchSheet).not.toBeNull();
-		expect(patchSheet.querySelectorAll(".surface-patchnote-item")).toHaveLength(2);
+		expect(patchSheet.querySelectorAll(".surface-publish-change")).toHaveLength(2);
 		patchSheet.querySelector<HTMLButtonElement>('[data-act="rollback"]')!.click();
 		await flush();
-		expect(patchSheet.querySelectorAll(".surface-patchnote-item")).toHaveLength(1);
+		expect(patchSheet.querySelectorAll(".surface-publish-change")).toHaveLength(1);
 		patchSheet.querySelector<HTMLButtonElement>('[data-act="confirm-publish"]')!.click();
 		await flush();
 		expect(document.querySelector(".surface-publish-sheet")).toBeNull();
 		expect(store.state.surfaces.find((surface) => surface.id === website.id)?.unpublishedChangeCount).toBe(0);
 
-		const remainingChange = drawer.querySelector<HTMLElement>(".surface-drawer-change:not(.is-closed)")!;
+		drawer
+			.querySelector<HTMLElement>(".surface-drawer-change:not(.is-closed)")!
+			.querySelector<HTMLButtonElement>('[data-act="open-change"]')!
+			.click();
+		const remainingChange = drawer.querySelector<HTMLElement>(".surface-drawer-change.is-expanded:not(.is-closed)")!;
 		remainingChange.querySelector<HTMLButtonElement>('[data-act="quote-change"]')!.click();
 		const replyStrip = drawer.querySelector<HTMLElement>(".surface-drawer-reply")!;
 		expect(replyStrip.hidden).toBe(false);
@@ -615,6 +947,138 @@ describe("unified agents, nested members, and Thetaband orchestration", () => {
 		store.dispose();
 	});
 
+	it("hides both side panels from the notch and folds the composer into the way back", async () => {
+		const store = storeWith(undefined, {
+			companyName: "Thetaband",
+			localInteractive: true,
+			synthesize: () => ({ companyId: COMPANY, sites: [], pages: ["mailbox", "bank", "members"] }),
+		});
+		await store.load();
+		const view = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, "website");
+		document.body.append(view.el);
+		await flush();
+		view.update();
+		const notch = view.el.querySelector<HTMLElement>(".surface-notch")!;
+		const bar = notch.querySelector<HTMLElement>(".surface-pill")!;
+		const composer = view.el.querySelector<HTMLFormElement>(".surface-composer")!;
+		const show = composer.querySelector<HTMLButtonElement>('[data-act="show-panels"]')!;
+		const pencil = composer.querySelector<HTMLButtonElement>('[data-act="open-composer"]')!;
+		const input = composer.querySelector<HTMLTextAreaElement>(".surface-input")!;
+		expect(notch.querySelector('[data-act="show-panels"]')).toBeNull();
+		expect(show.hidden).toBe(true);
+		expect(pencil.hidden).toBe(true);
+		expect(bar.lastElementChild?.getAttribute("data-act")).toBe("hide-panels");
+
+		bar.querySelector<HTMLButtonElement>('[data-act="hide-panels"]')!.click();
+		expect(view.el.classList.contains("is-panels-hidden")).toBe(true);
+		expect(notch.classList.contains("is-open")).toBe(false);
+		expect(bar.hidden).toBe(true);
+		expect(notch.hidden).toBe(true);
+		expect(show.hidden).toBe(false);
+		expect(pencil.hidden).toBe(false);
+		expect(document.activeElement).toBe(show);
+		expect(composer.classList.contains("is-held")).toBe(false);
+		expect(pencil.getAttribute("aria-label")).toBe(input.getAttribute("aria-label"));
+
+		pencil.getClientRects = () => ({ length: 1 }) as DOMRectList;
+		show.dispatchEvent(new Event("pointerover", { bubbles: true }));
+		expect(composer.classList.contains("is-peek")).toBe(false);
+		composer.querySelector(".surface-composer-shell")!.dispatchEvent(new Event("pointerover", { bubbles: true }));
+		expect(composer.classList.contains("is-peek")).toBe(false);
+		vi.useFakeTimers();
+		pencil.dispatchEvent(new Event("pointerover", { bubbles: true }));
+		show.dispatchEvent(new Event("pointerover", { bubbles: true }));
+		vi.advanceTimersByTime(200);
+		expect(composer.classList.contains("is-peek")).toBe(false);
+		pencil.dispatchEvent(new Event("pointerover", { bubbles: true }));
+		expect(composer.classList.contains("is-peek")).toBe(false);
+		vi.advanceTimersByTime(200);
+		vi.useRealTimers();
+		expect(composer.classList.contains("is-peek")).toBe(true);
+		show.dispatchEvent(new Event("pointerover", { bubbles: true }));
+		expect(composer.classList.contains("is-peek")).toBe(true);
+		composer.dispatchEvent(new Event("pointerleave"));
+		expect(composer.classList.contains("is-peek")).toBe(false);
+
+		pencil.click();
+		expect(document.activeElement).toBe(input);
+		input.value = "Bigger headline";
+		input.dispatchEvent(new Event("input"));
+		expect(composer.classList.contains("is-held")).toBe(true);
+		input.value = "";
+		input.dispatchEvent(new Event("input"));
+		expect(composer.classList.contains("is-held")).toBe(false);
+
+		view.update();
+		expect(view.el.classList.contains("is-panels-hidden")).toBe(true);
+		expect(show.hidden).toBe(false);
+
+		show.click();
+		expect(view.el.classList.contains("is-panels-hidden")).toBe(false);
+		expect(show.hidden).toBe(true);
+		expect(pencil.hidden).toBe(true);
+		expect(notch.hidden).toBe(false);
+		expect(bar.hidden).toBe(false);
+		expect(notch.querySelector<HTMLElement>(".surface-notch-pill")!.hidden).toBe(false);
+
+		bar.querySelector<HTMLButtonElement>('[data-act="hide-panels"]')!.click();
+		const dialog = document.createElement("dialog");
+		dialog.setAttribute("open", "");
+		document.body.append(dialog);
+		document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+		expect(view.el.classList.contains("is-panels-hidden")).toBe(true);
+		dialog.remove();
+		document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+		expect(view.el.classList.contains("is-panels-hidden")).toBe(false);
+
+		bar.querySelector<HTMLButtonElement>('[data-act="hide-panels"]')!.click();
+		expect(view.el.classList.contains("is-panels-hidden")).toBe(true);
+		Object.defineProperty(view, "slug", { value: "no-such-surface" });
+		view.update();
+		expect(view.el.classList.contains("is-panels-hidden")).toBe(false);
+		view.dispose();
+		store.dispose();
+	});
+
+	it("drops a session's options when the member says what it should be instead", async () => {
+		const store = storeWith(undefined, {
+			companyName: "Thetaband",
+			localInteractive: true,
+			synthesize: () => ({ companyId: COMPANY, sites: [], pages: ["mailbox", "bank", "members"] }),
+		});
+		await store.load();
+		const website = store.state.surfaces.find((surface) => surface.slug === "website")!;
+		const view = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, "website");
+		document.body.append(view.el);
+		await flush();
+		view.update();
+		const options = store.workspace(website.id)!.explorations[0]!;
+		expect(options.status).toBe("open");
+
+		view.el.querySelector<HTMLButtonElement>('.surface-drawer [data-act="instead-of"]')!.click();
+		view.update();
+		const ask = view.el.querySelector<HTMLTextAreaElement>(".surface-composer .surface-input")!;
+		expect(ask.placeholder).toBe("What should it be instead?");
+		ask.value = "En rolig forside med ét stort billede";
+		view.el
+			.querySelector<HTMLFormElement>(".surface-composer")!
+			.dispatchEvent(new Event("submit", { cancelable: true }));
+		await flush();
+		view.update();
+
+		const after = store.workspace(website.id)!;
+		expect(after.explorations.find((item) => item.id === options.id)?.status).toBe("discarded");
+		expect(after.activeSessions.some((session) => options.variantSessionIds.includes(session.id))).toBe(false);
+		expect(after.activeSessions.some((session) => session.prompt === "En rolig forside med ét stort billede")).toBe(
+			true,
+		);
+		expect(store.state.insteadOf).toBeUndefined();
+		expect(ask.placeholder).toBe("Describe a change — it runs as its own session");
+		expect(view.el.querySelector(".surface-overview-card.is-exploration")).toBeNull();
+		view.el.remove();
+		store.dispose();
+	});
+
 	it("renders Phone App without a desktop/mobile toggle and opens Design Notes from the owning agent", async () => {
 		const store = storeWith(undefined, {
 			companyName: "Thetaband",
@@ -627,7 +1091,12 @@ describe("unified agents, nested members, and Thetaband orchestration", () => {
 		await flush();
 		view.update();
 
-		expect(view.el.querySelector(".surface-pill-device")).toBeNull();
+		expect(view.el.querySelector('[data-toggle="device"]')).toBeNull();
+		expect(view.el.querySelector<HTMLElement>(".surface-bar")?.hidden).toBe(false);
+		expect(view.el.querySelector<HTMLElement>(".surface-notch")?.hidden).toBe(true);
+		expect(view.el.querySelector(".surface-pill")?.childElementCount).toBe(0);
+		expect(view.el.querySelector(".surface-phone-pick")?.textContent).toBe("iPhone 16");
+		expect(view.el.querySelector('[data-act="zoom-menu"][data-zoom-target="phone"]')?.textContent).toBe("100%");
 		expect(view.el.querySelector<HTMLElement>(".surface-viewport")?.dataset.device).toBe("mobile");
 		expect(view.el.querySelector(".surface-mount iframe.surface-local-frame")?.getAttribute("srcdoc")).toContain(
 			"Thetaband",
@@ -645,6 +1114,7 @@ describe("unified agents, nested members, and Thetaband orchestration", () => {
 		expect(view.el.querySelector(".report-quote")).not.toBeNull();
 		expect(view.el.querySelector(".report-figure-panels")).not.toBeNull();
 		expect(view.el.querySelector<HTMLElement>(".surface-viewport")?.dataset.device).toBe("desktop");
+		expect(view.el.querySelector<HTMLElement>(".surface-bar")?.hidden).toBe(true);
 		view.dispose();
 		store.dispose();
 	});
@@ -661,27 +1131,24 @@ describe("unified agents, nested members, and Thetaband orchestration", () => {
 		await flush();
 		view.update();
 
-		expect(view.el.querySelector(".studio-3d-canvas")).not.toBeNull();
+		expect(view.el.querySelector(".studio-stage .studio-model")).not.toBeNull();
+		expect(view.el.querySelector(".studio-3d-canvas")).toBeNull();
+		expect(view.el.querySelector<HTMLElement>(".studio-model .studio-3d-view")?.hidden).toBe(true);
 		expect(view.el.querySelectorAll(".studio-vendor-card")).toHaveLength(0);
+		expect(view.el.querySelector(".studio-diff-prev")).toBeNull();
+		expect(view.el.querySelector(".studio-fact.is-changed")).not.toBeNull();
+
+		const tabLabels = () =>
+			[...view.el.querySelectorAll<HTMLButtonElement>(".studio-tab")].map((tab) => tab.textContent);
+		expect(tabLabels()).toEqual(["Overview", "Specs", "Vendors", "Reports", "Breakdowns"]);
+
+		view.el.querySelector<HTMLButtonElement>('[data-act="studio-tab"][data-tab="specs"]')!.click();
 		expect(view.el.querySelector(".studio-diff-prev")?.textContent).toBe("Prototype v2 (BrainBit evaluering)");
 		expect(view.el.querySelector(".studio-diff-next")?.textContent).toBe("Klar til Batch 1 (BrainBit låst)");
 
-		const explodeBtn = view.el.querySelector<HTMLButtonElement>('[data-act="3d-explode"]')!;
-		explodeBtn.click();
-		expect(view.el.querySelector<HTMLElement>(".studio-3d-callouts")?.hidden).toBe(false);
-
-		const tabs = [...view.el.querySelectorAll<HTMLButtonElement>(".studio-tab")];
-		expect(tabs.map((tab) => tab.textContent)).toEqual([
-			"Overview",
-			"Specs & BOM",
-			"Production & Vendors",
-			"Analysis",
-			"Brief & Files",
-		]);
-
-		tabs[2]!.click();
+		view.el.querySelector<HTMLButtonElement>('[data-act="studio-tab"][data-tab="vendors"]')!.click();
 		expect(view.el.querySelectorAll(".studio-vendor-card")).toHaveLength(4);
-		view.el.querySelector<HTMLButtonElement>('[data-act="studio-tab"][data-tab="analysis"]')!.click();
+		view.el.querySelector<HTMLButtonElement>('[data-act="studio-tab"][data-tab="reports"]')!.click();
 		expect(view.el.querySelector(".report-headline")?.textContent).toBe("Why BrainBit OEM for Batch 1");
 		expect(view.el.querySelectorAll(".report-bar-row")).toHaveLength(3);
 		expect(view.el.querySelector(".report-table")).not.toBeNull();
@@ -695,7 +1162,7 @@ describe("unified agents, nested members, and Thetaband orchestration", () => {
 		store.dispose();
 	});
 
-	it("unifies sidebar Agents into Working, Scheduled, and Ready with no Move button, no Other agents drawer, and no duplicate agents", async () => {
+	it("unifies sidebar Agents into working rows with no title, Scheduled, and Ready with no Move button, no Other agents drawer, and no duplicate agents", async () => {
 		stubFigureMotion();
 		vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
 		const f = fixture();
@@ -755,8 +1222,10 @@ describe("unified agents, nested members, and Thetaband orchestration", () => {
 		expect(hub?.querySelector(".rail-agents-legacy")).toBeNull();
 		expect(hub?.textContent).not.toContain("Other agents");
 
-		const subheads = [...hub!.querySelectorAll<HTMLElement>(".rail-agents-subhead")].map((el) => el.textContent);
-		expect(subheads).toEqual(["Working", "Scheduled", "Ready"]);
+		const groups = [...hub!.querySelectorAll<HTMLElement>(".rail-agents-sub")].map(
+			(el) => el.querySelector(".rail-agents-subhead")?.textContent ?? null,
+		);
+		expect(groups).toEqual([null, "Scheduled", "Ready"]);
 
 		const staffHrefs = [...hub!.querySelectorAll<HTMLAnchorElement>("a.rail-agent-hub-row")]
 			.map((a) => linkHref(a))
@@ -773,7 +1242,7 @@ describe("unified agents, nested members, and Thetaband orchestration", () => {
 		const body = hub!.querySelector<HTMLElement>(".rail-agents-body")!;
 		const count = hub!.querySelector<HTMLElement>(".rail-agents-count")!;
 		expect(toggle.getAttribute("aria-expanded")).toBe("false");
-		expect(body.hidden).toBe(true);
+		expect(body.hasAttribute("inert")).toBe(true);
 		expect(count.hidden).toBe(false);
 		const rows = hub!.querySelectorAll(".rail-agent-hub-row").length;
 		expect(Number(count.textContent)).toBe(rows);
@@ -781,26 +1250,26 @@ describe("unified agents, nested members, and Thetaband orchestration", () => {
 		expect(toggle.getAttribute("aria-label")).toBe(`Agents: ${rows}`);
 		toggle.click();
 		expect(toggle.getAttribute("aria-expanded")).toBe("true");
-		expect(body.hidden).toBe(false);
+		expect(body.hasAttribute("inert")).toBe(false);
 		expect(count.hidden).toBe(true);
 		expect(localStorage.getItem("qorpera.web.rail-agents-open")).toBe("1");
 		expect(toggle.getAttribute("aria-label")).toBe("Agents");
 		toggle.click();
-		expect(body.hidden).toBe(true);
+		expect(body.hasAttribute("inert")).toBe(true);
 
 		draw("staff", idle.id);
-		expect(body.hidden).toBe(false);
+		expect(body.hasAttribute("inert")).toBe(false);
 		expect(hub!.querySelector(`a[data-agent-id="${idle.id}"]`)?.classList.contains("active")).toBe(true);
 		expect(localStorage.getItem("qorpera.web.rail-agents-open")).toBe("0");
 		toggle.click();
-		expect(body.hidden).toBe(true);
+		expect(body.hasAttribute("inert")).toBe(true);
 		draw("staff", idle.id);
-		expect(body.hidden).toBe(true);
+		expect(body.hasAttribute("inert")).toBe(true);
 		draw("surface", "website");
 		draw("staff", scheduled.id);
-		expect(body.hidden).toBe(false);
+		expect(body.hasAttribute("inert")).toBe(false);
 		draw("surface", "website");
-		expect(body.hidden).toBe(true);
+		expect(body.hasAttribute("inert")).toBe(true);
 		localStorage.removeItem("qorpera.web.rail-agents-open");
 
 		const dialog = HTMLDialogElement.prototype;
@@ -821,7 +1290,155 @@ describe("unified agents, nested members, and Thetaband orchestration", () => {
 		vi.unstubAllGlobals();
 	});
 
-	it("keeps the header pill balanced into three flex groups with collapse nested in the right tools", async () => {
+	it("shows a website's address in the bar only while its site is live", async () => {
+		stubFigureMotion();
+		const store = storeWith(undefined, {
+			companyName: "Thetaband",
+			localInteractive: true,
+			synthesize: () => ({ companyId: COMPANY, sites: [], pages: ["mailbox"] }),
+		});
+		await store.load();
+		let live = true;
+		const view = new SurfaceView(
+			{ store, mount: () => undefined, openMigration: () => undefined, isSiteLive: () => live },
+			"website",
+		);
+		document.body.append(view.el);
+		await flush();
+		view.update();
+
+		const address = view.el.querySelector<HTMLButtonElement>(".surface-pill > button.surface-pill-address");
+		expect(address?.textContent).toBe("thetaband.dk");
+		expect(address?.getAttribute("aria-expanded")).toBe("false");
+		expect(address?.closest('[role="group"]')).toBeNull();
+		address!.click();
+		const sheet = view.el.querySelector<HTMLElement>(".surface-address-sheet")!;
+		expect(sheet.hidden).toBe(false);
+		expect(sheet.querySelector(".surface-address-name")?.textContent).toBe("thetaband.dk");
+		expect(sheet.querySelector(".surface-address-row")).toBeNull();
+		expect(view.el.querySelector(".surface-pill-address")?.getAttribute("aria-expanded")).toBe("true");
+		view.el.querySelector<HTMLButtonElement>(".surface-pill-address")!.click();
+		expect(sheet.hidden).toBe(true);
+		const modes = view.el.querySelector('.surface-toggle[data-toggle="mode"][role="group"]');
+		expect([...(modes?.querySelectorAll("button") ?? [])].map((button) => button.textContent)).toEqual([
+			"Live",
+			"Preview",
+		]);
+
+		live = false;
+		view.update();
+		expect(view.el.querySelector(".surface-pill-address")).toBeNull();
+		expect(view.el.querySelector('[data-toggle="mode"] button')).toBeNull();
+		expect(view.el.querySelector('[data-toggle="device"]')).not.toBeNull();
+
+		view.dispose();
+		store.dispose();
+	});
+
+	it("draws the address as a button that marks where the site lives and opens its sheet", async () => {
+		stubFigureMotion();
+		const store = storeWith(undefined, {
+			companyName: "Thetaband",
+			localInteractive: true,
+			synthesize: () => ({ companyId: COMPANY, sites: [], pages: ["mailbox"] }),
+		});
+		await store.load();
+		const hosting = fakeSiteHosting();
+		let site: { siteId: string; client: typeof hosting.client } | undefined;
+		let live = true;
+		const view = new SurfaceView(
+			{
+				store,
+				mount: () => undefined,
+				openMigration: () => undefined,
+				isSiteLive: () => live,
+				siteHosting: () => site,
+				managesSites: () => true,
+			},
+			"website",
+		);
+		document.body.append(view.el);
+		await flush();
+		view.update();
+		const address = () => view.el.querySelector<HTMLButtonElement>(".surface-pill-address");
+
+		expect(address()?.className).toBe("surface-pill-address is-unknown");
+		expect(address()?.title).toBe(address()?.querySelector(".surface-address-host")?.textContent);
+		expect(address()?.title).not.toBe("");
+		expect(address()?.querySelector(".surface-address-dot")).not.toBeNull();
+		expect(address()?.dataset.act).toBe("address");
+		expect(hosting.client.read).not.toHaveBeenCalled();
+
+		site = { siteId: HOSTED_SITE, client: hosting.client };
+		view.update();
+		await flush();
+		expect(hosting.client.read).toHaveBeenCalledTimes(1);
+		expect(address()?.className).toBe("surface-pill-address is-private");
+		expect(address()?.title).toBe("Not live yet");
+		expect(address()?.querySelector(".surface-address-dot > svg.icon")).not.toBeNull();
+		expect(address()?.textContent).toBe("thetaband.dk");
+
+		address()!.click();
+		await flush();
+		const sheet = view.el.querySelector<HTMLElement>(".surface-canvas > .surface-address-sheet")!;
+		expect(sheet.hidden).toBe(false);
+		sheet.querySelector<HTMLButtonElement>(".surface-address-go")!.click();
+		expect(address()?.className).toBe("surface-pill-address is-private");
+		expect(sheet.querySelector(".surface-address-go")?.textContent).toBe("Confirm");
+		sheet.querySelector<HTMLButtonElement>(".surface-address-go")!.click();
+		expect(address()?.className).toBe("surface-pill-address is-private");
+		expect(sheet.querySelector(".surface-address-go")?.textContent).toBe("Going live…");
+		await flush();
+		expect(address()?.className).toBe("surface-pill-address is-live");
+		expect(address()?.title).toBe("Live");
+		expect(address()?.querySelector(".surface-address-dot")).not.toBeNull();
+		expect(address()?.querySelector(".surface-address-dot > svg")).toBeNull();
+		await flush();
+
+		hosting.world.entry!.domains = [siteDomain("www.thetaband.dk")];
+		address()!.click();
+		address()!.click();
+		await flush();
+		expect(address()?.className).toBe("surface-pill-address is-live");
+		expect(address()?.title).toBe("Live");
+		expect(address()?.textContent).toBe("thetaband.dk");
+
+		hosting.world.entry!.domains = [siteDomain("www.thetaband.dk", "tls_active", { isPrimary: true })];
+		address()!.click();
+		address()!.click();
+		await flush();
+		expect(address()?.className).toBe("surface-pill-address is-live");
+		expect(address()?.textContent).toBe("www.thetaband.dk");
+
+		address()!.click();
+		await flush();
+		address()!.focus();
+		address()!.click();
+		expect(sheet.hidden).toBe(false);
+		expect(document.activeElement).toBe(sheet);
+		await flush();
+		expect(document.activeElement).toBe(sheet);
+		document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+		expect(sheet.hidden).toBe(true);
+		expect(document.activeElement).toBe(address());
+
+		const composer = view.el.querySelector<HTMLTextAreaElement>(".surface-input")!;
+		composer.focus();
+		address()!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 }));
+		expect(sheet.hidden).toBe(false);
+		expect(document.activeElement).toBe(composer);
+		address()!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 }));
+
+		live = false;
+		view.update();
+		expect(address()).toBeNull();
+		expect(sheet.hidden).toBe(true);
+
+		view.dispose();
+		store.dispose();
+	});
+
+	it("rests the bar closed as a small pill that opens into one bar of toggles, with no agents in it", async () => {
 		stubFigureMotion();
 		const store = storeWith(undefined, {
 			companyName: "Thetaband",
@@ -834,20 +1451,162 @@ describe("unified agents, nested members, and Thetaband orchestration", () => {
 		await flush();
 		view.update();
 
-		const pill = view.el.querySelector<HTMLElement>(".surface-pill");
-		expect(pill?.classList.contains("is-spacious")).toBe(true);
-		expect([...(pill?.children ?? [])].map((child) => child.className)).toEqual([
-			"surface-pill-modes",
-			"surface-bar-crew",
-			"surface-pill-right",
-		]);
-		expect(pill?.querySelector(".surface-pill-right .surface-pill-collapse")).not.toBeNull();
+		const notch = view.el.querySelector<HTMLElement>(".surface-bar > .surface-notch")!;
+		const pill = notch.querySelector<HTMLButtonElement>(":scope > .surface-notch-pill")!;
+		const bar = notch.querySelector<HTMLElement>(":scope > .surface-pill")!;
+		expect(notch.classList.contains("is-open")).toBe(false);
+		expect(pill.getAttribute("aria-expanded")).toBe("false");
+		expect(pill.querySelector(".surface-notch-label")?.textContent).toBe("Preview");
+		expect(pill.querySelector(".surface-notch-count")).not.toBeNull();
+		expect(pill.querySelector(".icon, .surface-notch-grip")).toBeNull();
+		expect(bar.inert).toBe(true);
+		const parts = [...bar.children];
+		expect(parts[0]?.getAttribute("data-toggle")).toBe("mode");
+		expect(parts[2]?.getAttribute("data-toggle")).toBe("device");
+		expect(
+			parts.filter((_, index) => index % 2 === 1).every((part) => part.className === "surface-pill-divider"),
+		).toBe(true);
+		expect(bar.querySelector(".surface-crew, [data-act='bar-agent'], [data-act='collapse-pill']")).toBeNull();
+		expect(bar.querySelector('[data-toggle="mode"] > .surface-toggle-thumb')).not.toBeNull();
+
+		pill.click();
+		expect(notch.classList.contains("is-open")).toBe(true);
+		expect(pill.getAttribute("aria-expanded")).toBe("true");
+		expect(pill.inert).toBe(true);
+		expect(bar.inert).toBe(false);
+
+		bar.querySelector<HTMLButtonElement>('[data-act="mode"]')!.dispatchEvent(
+			new Event("pointerdown", { bubbles: true }),
+		);
+		expect(notch.classList.contains("is-open")).toBe(true);
+		document.body.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+		expect(notch.classList.contains("is-open")).toBe(false);
+		expect(bar.inert).toBe(true);
+
+		pill.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 0 }));
+		expect(notch.classList.contains("is-open")).toBe(true);
+		expect(document.activeElement).toBe(bar.querySelector('[data-toggle="mode"] > button.is-on'));
+		document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+		expect(notch.classList.contains("is-open")).toBe(false);
+		expect(document.activeElement).toBe(pill);
+
+		pill.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 0 }));
+		view.el.querySelector<HTMLTextAreaElement>(".surface-input")!.focus();
+		expect(notch.classList.contains("is-open")).toBe(false);
+
+		const surfaceId = view.surface!.id;
+		const shown = store.visiblePreviewChangeIds(surfaceId);
+		expect(shown.length).toBeGreaterThan(0);
+		expect(pill.querySelector(".surface-notch-count")?.textContent).toBe(String(shown.length));
+
+		await store.toggleChange(surfaceId, shown[0]!);
+		view.update();
+		const left = shown.length - 1;
+		expect(pill.querySelector(".surface-notch-count")?.textContent ?? "0").toBe(String(left));
+		for (const id of shown.slice(1)) await store.toggleChange(surfaceId, id);
+		view.update();
+		expect(pill.querySelector(".surface-notch-count")).toBeNull();
+
+		await store.toggleChange(surfaceId, shown[0]!);
+		store.setMode("live");
+		view.update();
+		store.setMode("preview");
+		view.update();
+		expect(pill.querySelector(".surface-notch-count")?.textContent).toBe("1");
 
 		view.dispose();
 		store.dispose();
 	});
 
-	it("renders the foundational Identity interface with global reach chips, Design System, Philosophy, and Voice & Files", async () => {
+	it("slides the toggle's thumb under the segment that is on", async () => {
+		stubFigureMotion();
+		vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(60);
+		vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(40);
+		vi.spyOn(HTMLElement.prototype, "offsetLeft", "get").mockImplementation(function (this: HTMLElement) {
+			return this.parentElement ? [...this.parentElement.children].indexOf(this) * 60 : 0;
+		});
+		const store = storeWith(undefined, {
+			companyName: "Thetaband",
+			localInteractive: true,
+			synthesize: () => ({ companyId: COMPANY, sites: [], pages: ["mailbox"] }),
+		});
+		await store.load();
+		const view = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, "website");
+		document.body.append(view.el);
+		await flush();
+		store.setMode("preview");
+		view.update();
+		const thumb = () => view.el.querySelector<HTMLElement>('[data-toggle="mode"] > .surface-toggle-thumb')!;
+		expect([thumb().style.left, thumb().style.width]).toEqual(["120px", "60px"]);
+		expect(view.el.querySelector<HTMLElement>(".surface-notch")?.style.width).toBe("60px");
+
+		view.el.querySelector<HTMLButtonElement>(".surface-notch-pill")!.click();
+		view.el.querySelector<HTMLButtonElement>('[data-act="mode"][data-mode="live"]')!.click();
+		view.update();
+		expect(view.el.querySelector('[data-toggle="mode"] > button.is-on')?.textContent).toBe("Live");
+		expect([thumb().style.left, thumb().style.width]).toEqual(["60px", "60px"]);
+		expect(view.el.querySelector(".surface-notch-pill .surface-notch-label")?.textContent).toBe("Live");
+
+		view.dispose();
+		store.dispose();
+	});
+
+	it("keeps the bar open while the website is private, and while the address sheet is open", async () => {
+		stubFigureMotion();
+		const store = storeWith(undefined, {
+			companyName: "Thetaband",
+			localInteractive: true,
+			synthesize: () => ({ companyId: COMPANY, sites: [], pages: ["mailbox"] }),
+		});
+		await store.load();
+		const hosting = fakeSiteHosting();
+		const view = new SurfaceView(
+			{
+				store,
+				mount: () => undefined,
+				openMigration: () => undefined,
+				isSiteLive: () => true,
+				siteHosting: () => ({ siteId: HOSTED_SITE, client: hosting.client }),
+				managesSites: () => true,
+			},
+			"website",
+		);
+		document.body.append(view.el);
+		await flush();
+		view.update();
+		await flush();
+		const notch = view.el.querySelector<HTMLElement>(".surface-notch")!;
+		const pill = notch.querySelector<HTMLButtonElement>(".surface-notch-pill")!;
+		const address = () => view.el.querySelector<HTMLButtonElement>(".surface-pill > .surface-pill-address")!;
+		const outside = () => document.body.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+		expect(address().className).toBe("surface-pill-address is-private");
+		expect(notch.classList.contains("is-open")).toBe(true);
+		expect(pill.hidden).toBe(true);
+		outside();
+		document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+		expect(notch.classList.contains("is-open")).toBe(true);
+
+		hosting.world.entry!.isPublic = true;
+		address().click();
+		address().click();
+		await flush();
+		expect(address().className).toBe("surface-pill-address is-live");
+		expect(pill.hidden).toBe(false);
+		expect(notch.classList.contains("is-open")).toBe(true);
+
+		address().click();
+		await flush();
+		outside();
+		expect(view.el.querySelector<HTMLElement>(".surface-address-sheet")?.hidden).toBe(true);
+		expect(notch.classList.contains("is-open")).toBe(true);
+		outside();
+		expect(notch.classList.contains("is-open")).toBe(false);
+
+		view.dispose();
+		store.dispose();
+	});
+
+	it("renders the foundational Identity interface from its starter layout without link indicators, with Philosophy and Voice", async () => {
 		stubFigureMotion();
 		const store = storeWith(undefined, {
 			companyName: "Thetaband",
@@ -861,18 +1620,16 @@ describe("unified agents, nested members, and Thetaband orchestration", () => {
 		view.update();
 
 		const tabs = [...view.el.querySelectorAll<HTMLButtonElement>(".studio-tab")].map((tab) => tab.textContent);
-		expect(tabs).toEqual(["Overview", "Design System", "Philosophy", "Voice & Files"]);
+		expect(tabs).toEqual(["Overview", "Strategy", "Philosophy", "Voice", "Design system", "Breakdowns"]);
 
-		const reachChips = [...view.el.querySelectorAll<HTMLButtonElement>(".studio-reach-chip")].map(
-			(chip) => chip.dataset.slug,
-		);
-		expect(reachChips).toEqual(["website", "phone-app", "product", "financials"]);
+		expect(view.el.querySelector(".studio-reach")).toBeNull();
+		expect(view.el.querySelector("[data-link-dir]")).toBeNull();
 		expect(view.el.querySelector('[data-token="colors.Aften Lavendel"] code')?.textContent).toBe("#6f61cf");
 
-		view.el.querySelector<HTMLButtonElement>('[data-act="studio-tab"][data-tab="analysis"]')!.click();
+		view.el.querySelector<HTMLButtonElement>('[data-act="studio-tab"][data-tab="philosophy"]')!.click();
 		expect(view.el.querySelector(".report-headline")?.textContent).toBe("Calm Technology You Actually Put On");
 
-		view.el.querySelector<HTMLButtonElement>('[data-act="studio-tab"][data-tab="files"]')!.click();
+		view.el.querySelector<HTMLButtonElement>('[data-act="studio-tab"][data-tab="voice"]')!.click();
 		expect(view.el.querySelector('[data-file="identity/voice.md"]')?.textContent).toContain(
 			"Vi siger / Vi siger aldrig",
 		);
@@ -889,6 +1646,7 @@ describe("unified agents, nested members, and Thetaband orchestration", () => {
 
 	it("lets mobile previews switch between exact phone models and updates logical viewport dimensions", async () => {
 		stubFigureMotion();
+		localStorage.clear();
 		const store = storeWith(undefined, {
 			companyName: "Thetaband",
 			localInteractive: true,
@@ -905,22 +1663,413 @@ describe("unified agents, nested members, and Thetaband orchestration", () => {
 		expect(viewport.style.getPropertyValue("--phone-w")).toBe("393px");
 		expect(viewport.style.getPropertyValue("--phone-h")).toBe("852px");
 		expect(viewport.dataset.phoneCutout).toBe("island");
+		expect(viewport.style.getPropertyValue("--phone-status")).toBe("54px");
 
-		view.el.querySelector<HTMLButtonElement>('[data-phone-model="iphone-se"]')!.click();
+		const openPicker = () => {
+			view.el.querySelector<HTMLButtonElement>('[data-act="phone-models"]')!.click();
+			return document.querySelector<HTMLElement>(".context-menu:not(.context-submenu)")!;
+		};
+		const rowText = (menu: HTMLElement) =>
+			[...menu.querySelectorAll<HTMLElement>(":scope > [role^=menuitem]")].map((row) => row.textContent);
+		const pickPhone = (label: string, group?: string) => {
+			const menu = openPicker();
+			expect(rowText(menu)).toEqual([
+				"iPhone 18",
+				"iPhone 17",
+				"iPhone 16",
+				"iPhone 15",
+				"iPhone 14",
+				"iPhone 13",
+				"iPhone 12",
+				"iPhone SE375 × 667",
+				"Pixel 9412 × 915",
+			]);
+			let rows = [...menu.querySelectorAll<HTMLButtonElement>(':scope > [role="menuitemradio"]')];
+			if (group) {
+				[...menu.querySelectorAll<HTMLButtonElement>('[aria-haspopup="menu"]')]
+					.find((row) => row.textContent === group)!
+					.click();
+				rows = [...document.querySelectorAll<HTMLButtonElement>('.context-submenu [role="menuitemradio"]')];
+			}
+			rows
+				.find(
+					(row) =>
+						/^\d+ × \d+$/.test(row.textContent?.slice(label.length) ?? "") && row.textContent?.startsWith(label),
+				)!
+				.click();
+		};
+		expect(view.el.querySelector(".surface-bar .surface-phone-pick")?.textContent).toBe("iPhone 16");
+
+		openPicker();
+		const current = document.querySelector<HTMLButtonElement>('.context-menu [aria-haspopup="menu"]:nth-child(3)')!;
+		expect(current.getAttribute("aria-label")).toBe("iPhone 16, current: iPhone 16");
+		expect(document.querySelectorAll('.context-menu [aria-haspopup="menu"][aria-label]')).toHaveLength(1);
+		current.click();
+		expect(rowText(document.querySelector<HTMLElement>(".context-submenu")!)).toEqual([
+			"iPhone 16393 × 852",
+			"iPhone 16 Plus430 × 932",
+			"iPhone 16 Pro402 × 874",
+			"iPhone 16 Pro Max440 × 956",
+			"iPhone 16e390 × 844",
+		]);
+		openMenu()?.close();
+
+		pickPhone("iPhone 12 mini", "iPhone 12");
+		expect(viewport.style.getPropertyValue("--phone-w")).toBe("375px");
+		expect(viewport.style.getPropertyValue("--phone-h")).toBe("812px");
+		expect(viewport.dataset.phoneCutout).toBe("notch");
+		expect(viewport.style.getPropertyValue("--phone-notch")).toBe("200px");
+		expect(localStorage.getItem("qorpera.web.surface-phone-model.v1")).toBe("iphone-12-mini");
+
+		pickPhone("iPhone SE");
 		expect(viewport.style.getPropertyValue("--phone-w")).toBe("375px");
 		expect(viewport.style.getPropertyValue("--phone-h")).toBe("667px");
 		expect(viewport.dataset.phoneCutout).toBe("none");
+		expect(viewport.style.getPropertyValue("--phone-notch")).toBe("");
+		expect(viewport.style.getPropertyValue("--phone-status")).toBe("20px");
+		expect(view.el.querySelector(".surface-phone-pick")?.textContent).toBe("iPhone SE");
+		expect(localStorage.getItem("qorpera.web.surface-phone-model.v1")).toBe("iphone-se");
 
-		view.el.querySelector<HTMLButtonElement>('[data-phone-model="pixel-9"]')!.click();
+		pickPhone("Pixel 9");
 		expect(viewport.style.getPropertyValue("--phone-w")).toBe("412px");
 		expect(viewport.style.getPropertyValue("--phone-h")).toBe("915px");
 		expect(viewport.dataset.phoneCutout).toBe("punch");
+		expect(view.el.querySelector(".surface-phone-glass .surface-phone-clock")?.textContent).toBe("9:41");
+		localStorage.clear();
 
 		view.dispose();
 		store.dispose();
 	});
 
-	it("renders multiplayer surface presence in the header pill and teammate attribution in drawer chat and patch notes", async () => {
+	it("zooms websites in the notch pill without affecting phone zoom or persisting across reloads", async () => {
+		stubFigureMotion();
+		localStorage.clear();
+		const store = storeWith(undefined, {
+			companyName: "Thetaband",
+			localInteractive: true,
+			synthesize: () => ({ companyId: COMPANY, sites: [], pages: ["mailbox"] }),
+		});
+		await store.load();
+		const view = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, "website");
+		document.body.append(view.el);
+		await flush();
+		view.update();
+
+		const viewport = view.el.querySelector<HTMLElement>(".surface-viewport")!;
+		const zoomValue = () =>
+			view.el.querySelector<HTMLButtonElement>('[data-act="zoom-menu"][data-zoom-target="website"]');
+		const zoomIn = () => view.el.querySelector<HTMLButtonElement>('[data-act="zoom-in"][data-zoom-target="website"]');
+		const zoomOut = () =>
+			view.el.querySelector<HTMLButtonElement>('[data-act="zoom-out"][data-zoom-target="website"]');
+
+		expect(viewport.dataset.device).toBe("desktop");
+		expect(viewport.dataset.siteZoomed).toBeUndefined();
+		expect(viewport.style.getPropertyValue("--site-zoom")).toBe("");
+		expect(zoomValue()?.textContent).toBe("100%");
+		expect(view.el.querySelector(".surface-notch-zoom")).toBeNull();
+
+		view.el.querySelector<HTMLButtonElement>(".surface-notch-pill")!.click();
+		zoomIn()!.click();
+		view.update();
+		expect(store.state.websiteZoom).toBe(1.25);
+		expect(store.state.phoneZoom).toBe(1);
+		expect(viewport.dataset.siteZoomed).toBe("true");
+		expect(viewport.style.getPropertyValue("--site-zoom")).toBe("1.25");
+		expect(zoomValue()?.textContent).toBe("125%");
+		expect(view.el.querySelector(".surface-notch-zoom")?.textContent).toBe("125%");
+
+		zoomValue()!.click();
+		const menuItems = [...document.querySelectorAll<HTMLButtonElement>('.context-menu [role="menuitemradio"]')];
+		expect(menuItems.map((item) => item.textContent)).toEqual(["50%", "75%", "100%", "125%", "150%", "175%", "200%"]);
+		menuItems.find((item) => item.textContent === "200%")!.click();
+		view.update();
+		expect(viewport.style.getPropertyValue("--site-zoom")).toBe("2");
+		expect(zoomIn()!.disabled).toBe(true);
+		expect(zoomOut()!.disabled).toBe(false);
+
+		zoomValue()!.click();
+		[...document.querySelectorAll<HTMLButtonElement>('.context-menu [role="menuitemradio"]')]
+			.find((item) => item.textContent === "50%")!
+			.click();
+		view.update();
+		expect(viewport.style.getPropertyValue("--site-zoom")).toBe("0.5");
+		expect(zoomOut()!.disabled).toBe(true);
+		expect(zoomIn()!.disabled).toBe(false);
+
+		store.setDevice("mobile");
+		view.update();
+		expect(viewport.dataset.device).toBe("mobile");
+		expect(viewport.dataset.siteZoomed).toBeUndefined();
+		expect(viewport.style.getPropertyValue("--site-zoom")).toBe("");
+		expect(zoomValue()).toBeNull();
+		expect(view.el.querySelector('[data-act="zoom-menu"][data-zoom-target="phone"]')?.textContent).toBe("100%");
+
+		store.setDevice("desktop");
+		view.update();
+		expect(viewport.style.getPropertyValue("--site-zoom")).toBe("0.5");
+		expect(localStorage.length).toBe(0);
+
+		view.dispose();
+		store.dispose();
+	});
+
+	it("zooms the phone frame from its auto-fit baseline while keeping its device viewport dimensions fixed", async () => {
+		stubFigureMotion();
+		localStorage.clear();
+		const store = storeWith(undefined, {
+			companyName: "Thetaband",
+			localInteractive: true,
+			synthesize: () => ({ companyId: COMPANY, sites: [], pages: ["mailbox"] }),
+		});
+		await store.load();
+		const view = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, "phone-app");
+		document.body.append(view.el);
+		await flush();
+		const viewport = view.el.querySelector<HTMLElement>(".surface-viewport")!;
+		vi.spyOn(viewport, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 1200, 900));
+		view.update();
+
+		expect(viewport.dataset.device).toBe("mobile");
+		expect(viewport.dataset.siteZoomed).toBeUndefined();
+		expect(viewport.style.getPropertyValue("--site-zoom")).toBe("");
+		expect(viewport.style.getPropertyValue("--phone-w")).toBe("393px");
+		expect(viewport.style.getPropertyValue("--phone-h")).toBe("852px");
+		expect(view.el.querySelector(".surface-phone-pick")?.getAttribute("title")).toBe("iPhone 16 (393 × 852)");
+		expect(view.el.querySelector('[data-act="zoom-menu"][data-zoom-target="website"]')).toBeNull();
+
+		const baseScale = Number.parseFloat(viewport.style.getPropertyValue("--phone-scale"));
+		expect(baseScale).toBeGreaterThan(0);
+		expect(baseScale).toBeLessThan(1);
+
+		const phoneZoomValue = () =>
+			view.el.querySelector<HTMLButtonElement>('[data-act="zoom-menu"][data-zoom-target="phone"]');
+		const phoneZoomIn = () =>
+			view.el.querySelector<HTMLButtonElement>('[data-act="zoom-in"][data-zoom-target="phone"]');
+
+		expect(phoneZoomValue()?.textContent).toBe("100%");
+		phoneZoomIn()!.click();
+		view.update();
+		phoneZoomIn()!.click();
+		view.update();
+
+		expect(store.state.phoneZoom).toBe(1.5);
+		expect(phoneZoomValue()?.textContent).toBe("150%");
+		expect(viewport.dataset.phoneZoomed).toBe("true");
+		expect(viewport.dataset.siteZoomed).toBeUndefined();
+		expect(viewport.style.getPropertyValue("--phone-w")).toBe("393px");
+		expect(viewport.style.getPropertyValue("--phone-h")).toBe("852px");
+		expect(Number.parseFloat(viewport.style.getPropertyValue("--phone-scale"))).toBeCloseTo(baseScale * 1.5, 3);
+
+		phoneZoomValue()!.click();
+		[...document.querySelectorAll<HTMLButtonElement>('.context-menu [role="menuitemradio"]')]
+			.find((item) => item.textContent === "100%")!
+			.click();
+		view.update();
+		expect(store.state.phoneZoom).toBe(1);
+		expect(viewport.dataset.phoneZoomed).toBeUndefined();
+		expect(Number.parseFloat(viewport.style.getPropertyValue("--phone-scale"))).toBeCloseTo(baseScale, 3);
+		expect(localStorage.length).toBe(0);
+
+		view.dispose();
+		store.dispose();
+	});
+
+	it("rests the phone at 110 % of its real size when there is room and fits it below that when there is not", async () => {
+		stubFigureMotion();
+		localStorage.clear();
+		const store = storeWith(undefined, {
+			companyName: "Thetaband",
+			localInteractive: true,
+			synthesize: () => ({ companyId: COMPANY, sites: [], pages: ["mailbox"] }),
+		});
+		await store.load();
+		const view = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, "phone-app");
+		document.body.append(view.el);
+		await flush();
+		const viewport = view.el.querySelector<HTMLElement>(".surface-viewport")!;
+		const rect = vi.spyOn(viewport, "getBoundingClientRect");
+		const scaleAt = (width: number, height: number) => {
+			rect.mockReturnValue(new DOMRect(0, 0, width, height));
+			view.update();
+			return Number.parseFloat(viewport.style.getPropertyValue("--phone-scale"));
+		};
+
+		const ui = uiScale();
+		expect(scaleAt(1440, 1300 * ui)).toBeCloseTo(1.1, 3);
+		expect(scaleAt(1440, 1000 * ui)).toBeCloseTo((1000 * ui - Math.ceil(188 * ui)) / (852 + 32), 3);
+
+		view.dispose();
+		store.dispose();
+	});
+
+	it("moves the phone controls below a wide address and fits the phone to the smaller room", async () => {
+		stubFigureMotion();
+		localStorage.clear();
+		const store = storeWith(undefined, {
+			companyName: "Thetaband",
+			localInteractive: true,
+			synthesize: () => ({ companyId: COMPANY, sites: [], pages: ["mailbox"] }),
+		});
+		await store.load();
+		store.setDevice("mobile");
+		const view = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, "website");
+		document.body.append(view.el);
+		await flush();
+		const viewport = view.el.querySelector<HTMLElement>(".surface-viewport")!;
+		vi.spyOn(viewport, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 1200, 900));
+		const width = (el: Element, key: "offsetWidth" | "clientWidth", value: () => number) =>
+			Object.defineProperty(el, key, { configurable: true, get: value });
+		const bar = view.el.querySelector<HTMLElement>(".surface-bar")!;
+		let pill = 300;
+		width(bar, "clientWidth", () => 700);
+		width(view.el.querySelector(".surface-notch-pill")!, "offsetWidth", () => pill);
+		for (const corner of view.el.querySelectorAll(".surface-phone-corner")) width(corner, "offsetWidth", () => 120);
+		view.update();
+
+		expect(bar.classList.contains("has-phone-corners")).toBe(true);
+		expect(bar.classList.contains("is-phone-stacked")).toBe(false);
+		expect(viewport.dataset.phoneStacked).toBeUndefined();
+		const roomy = Number.parseFloat(viewport.style.getPropertyValue("--phone-scale"));
+
+		pill = 500;
+		view.el.querySelector<HTMLButtonElement>('[data-act="expand-pill"]')!.click();
+		expect(bar.classList.contains("is-phone-stacked")).toBe(true);
+		expect(viewport.dataset.phoneStacked).toBe("true");
+		expect(Number.parseFloat(viewport.style.getPropertyValue("--phone-scale"))).toBeLessThan(roomy);
+
+		view.dispose();
+		store.dispose();
+	});
+
+	it("removes the center notch on mobile_app interfaces while keeping phone controls, narrow layout, and public-site auto-publish rules", async () => {
+		stubFigureMotion();
+		localStorage.clear();
+		const runMobileApp = async (isPublic: boolean) => {
+			let current = summary({
+				slug: "mobile-app",
+				title: "Meditation App",
+				icon: "phone",
+				kind: "mobile_app",
+				siteSlug: "thetaband-meditation-app",
+				liveUrl: "https://thetaband-meditation-app.qorpera.site/",
+				autoPublish: false,
+				unpublishedChangeCount: 2,
+				hasUnpublishedChanges: true,
+				publishAsk: {
+					askedByUserId: "99999999-9999-4999-8999-999999999999",
+					askedUserId: userA.id,
+					askedAt: "2026-11-26T10:00:00Z",
+					changeCount: 2,
+					status: "open",
+					answeredAt: null,
+				},
+			});
+			const client = fakeClient({
+				listSurfaces: vi.fn(async () => [current]),
+				getSurfaceWorkspace: vi.fn(async () => workspace([], { surface: current })),
+				setSurfaceAutoPublish: vi.fn(async (_id: string, enabled: boolean) => {
+					current = { ...current, autoPublish: enabled };
+					return current;
+				}),
+				publishSurface: vi.fn(async () => {
+					current = { ...current, unpublishedChangeCount: 0, hasUnpublishedChanges: false };
+					return current;
+				}),
+			});
+			const hosting = fakeSiteHosting({ entry: { isPublic, domains: [] } });
+			const store = storeWith(client, {
+				peopleAtSurface: () => [{ userId: "99999999-9999-4999-8999-999999999999", name: "Mads" }],
+			});
+			await store.load();
+			store.setMode("live");
+			const view = new SurfaceView(
+				{
+					store,
+					mount: () => undefined,
+					openMigration: () => undefined,
+					isSiteLive: () => true,
+					siteHosting: () => ({ siteId: HOSTED_SITE, client: hosting.client }),
+					managesSites: () => true,
+					canWrite: () => true,
+				},
+				"mobile-app",
+			);
+			document.body.append(view.el);
+			for (let turn = 0; turn < 2; turn++) {
+				await flush();
+				view.update();
+			}
+			expect(view.el.classList.contains("is-workbench")).toBe(true);
+			view.el.querySelector<HTMLButtonElement>('[data-act="full-preview"]')!.click();
+			const viewport = view.el.querySelector<HTMLElement>(".surface-viewport")!;
+			vi.spyOn(viewport, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 1200, 900));
+			const bar = view.el.querySelector<HTMLElement>(".surface-bar")!;
+			let barWidth = 700;
+			Object.defineProperty(bar, "clientWidth", { configurable: true, get: () => barWidth });
+			for (const corner of view.el.querySelectorAll(".surface-phone-corner"))
+				Object.defineProperty(corner, "offsetWidth", { configurable: true, get: () => 120 });
+			for (let turn = 0; turn < 4; turn++) {
+				await flush();
+				view.update();
+			}
+			return {
+				store,
+				view,
+				viewport,
+				bar,
+				client,
+				hosting,
+				setBarWidth: (next: number) => {
+					barWidth = next;
+				},
+				dispose: () => {
+					view.dispose();
+					store.dispose();
+				},
+			};
+		};
+
+		const publicApp = await runMobileApp(true);
+		expect(publicApp.bar.hidden).toBe(false);
+		expect(publicApp.bar.classList.contains("has-phone-corners")).toBe(true);
+		expect(publicApp.bar.classList.contains("is-phone-stacked")).toBe(false);
+		expect(publicApp.bar.classList.contains("is-phone-tight")).toBe(false);
+		expect(publicApp.bar.classList.contains("is-phone-covered")).toBe(false);
+		expect(publicApp.view.el.querySelector<HTMLElement>(".surface-notch")?.hidden).toBe(true);
+		expect(publicApp.view.el.querySelector<HTMLElement>(".surface-notch-pill")?.hidden).toBe(true);
+		expect(publicApp.view.el.querySelector<HTMLElement>(".surface-pill")?.hidden).toBe(true);
+		expect(publicApp.view.el.querySelector(".surface-pill")?.childElementCount).toBe(0);
+		expect(publicApp.view.el.querySelector(".surface-phone-pick")?.textContent).toBe("iPhone 16");
+		expect(publicApp.view.el.querySelector('[data-act="zoom-menu"][data-zoom-target="phone"]')?.textContent).toBe(
+			"100%",
+		);
+		expect(publicApp.hosting.client.read).toHaveBeenCalledTimes(1);
+		expect(publicApp.store.state.mode).toBe("preview");
+		expect(publicApp.client.setSurfaceAutoPublish).not.toHaveBeenCalled();
+		expect(publicApp.client.publishSurface).not.toHaveBeenCalled();
+
+		const roomy = Number.parseFloat(publicApp.viewport.style.getPropertyValue("--phone-scale"));
+		publicApp.setBarWidth(220);
+		publicApp.view.update();
+		expect(publicApp.bar.classList.contains("is-phone-stacked")).toBe(false);
+		expect(publicApp.bar.classList.contains("is-phone-tight")).toBe(true);
+		expect(publicApp.bar.classList.contains("is-phone-covered")).toBe(false);
+		expect(publicApp.viewport.dataset.phoneStacked).toBe("true");
+		expect(Number.parseFloat(publicApp.viewport.style.getPropertyValue("--phone-scale"))).toBeLessThan(roomy);
+		publicApp.dispose();
+
+		const privateApp = await runMobileApp(false);
+		expect(privateApp.bar.hidden).toBe(false);
+		expect(privateApp.view.el.querySelector<HTMLElement>(".surface-notch")?.hidden).toBe(true);
+		expect(privateApp.view.el.querySelector(".surface-pill")?.childElementCount).toBe(0);
+		expect(privateApp.hosting.client.read).toHaveBeenCalledTimes(1);
+		expect(privateApp.store.state.mode).toBe("preview");
+		expect(privateApp.client.setSurfaceAutoPublish).toHaveBeenCalledWith(SURFACE, true);
+		expect(privateApp.client.publishSurface).toHaveBeenCalledWith(SURFACE);
+		privateApp.dispose();
+	});
+
+	it("renders multiplayer surface presence in the header pill and teammate attribution in drawer chat and the publish window", async () => {
 		stubFigureMotion();
 		const madsId = "99999999-9999-4999-8999-999999999999";
 		const site = summary({
@@ -972,14 +2121,66 @@ describe("unified agents, nested members, and Thetaband orchestration", () => {
 		expect(view.el.querySelector(".surface-message-author")?.textContent).toBe("Mads");
 
 		view.el.querySelector<HTMLButtonElement>('[data-act="publish"]')!.click();
-		expect(document.querySelector(".surface-patchnote-approver")?.textContent).toBe("Approved by Mads");
-		document.querySelector<HTMLButtonElement>('.surface-publish-sheet [data-act="cancel"]')?.click();
+		expect(document.querySelector(".surface-publish-change-by")?.textContent).toBe("Approved by Mads");
+		document.querySelector<HTMLButtonElement>(".surface-publish-sheet .surface-close")?.click();
 
 		view.dispose();
 		store.dispose();
 	});
 
-	it("renders affected file chips and omits the folder source footer in the Changes drawer", async () => {
+	it("approves every turned-on change from the Changes header and drops changes that are merging", async () => {
+		stubFigureMotion();
+		const OTHER = "33333333-3333-4333-8333-333333333334";
+		const first = session(["staged", "staged"], { title: "Header split" });
+		const second = session([], {
+			id: OTHER,
+			title: "Footer copy",
+			changes: [change(CHANGES[2], 1, "staged", { sessionId: OTHER, title: "Footer text" })],
+		});
+		const approveSurfaceChange = vi.fn(async () => session(["merging", "staged"], { title: "Header split" }));
+		const approveSessionAll = vi.fn(async () => ({
+			...second,
+			changes: [change(CHANGES[2], 1, "merging", { sessionId: OTHER, title: "Footer text" })],
+			openChangeCount: 0,
+		}));
+		const client = fakeClient({
+			listSurfaces: vi.fn(async () => [summary()]),
+			getSurfaceWorkspace: vi.fn(async () => workspace([first, second])),
+			approveSurfaceChange,
+			approveSessionAll,
+		});
+		const store = storeWith(client);
+		await store.load();
+		store.store.set({ hiddenChanges: { [CHANGES[1]]: true } });
+		const view = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, "website");
+		document.body.append(view.el);
+		await flush();
+		view.update();
+
+		const all = () => view.el.querySelector<HTMLButtonElement>('.surface-drawer-head [data-act="approve-shown"]');
+		expect(all()?.textContent).toContain("Approve all 2");
+		expect(all()?.getAttribute("aria-label")).toBe("Approve all 2");
+		all()!.click();
+		expect(approveSurfaceChange).not.toHaveBeenCalled();
+		expect(all()?.getAttribute("aria-label")).toBe("Confirm");
+		all()!.click();
+		await flush();
+		view.update();
+
+		expect(approveSurfaceChange).toHaveBeenCalledWith(CHANGES[0]);
+		expect(approveSessionAll).toHaveBeenCalledWith(OTHER);
+		const titles = [...view.el.querySelectorAll(".surface-overview-change-title")].map((el) => el.textContent);
+		expect(titles).toEqual(["Change 2"]);
+		expect(view.el.querySelectorAll(".surface-overview-card.is-agent")).toHaveLength(1);
+		expect(store.state.undo).toMatchObject({ pending: true, changeIds: [CHANGES[0], CHANGES[2]] });
+		expect(view.el.querySelector(".surface-toast.is-pending")?.textContent).toContain("2 changes");
+		expect(all()).toBeNull();
+
+		view.dispose();
+		store.dispose();
+	});
+
+	it("shows no file links and no folder source footer in the Changes drawer", async () => {
 		stubFigureMotion();
 		const navigated: string[] = [];
 		const site = summary({
@@ -1034,21 +2235,22 @@ describe("unified agents, nested members, and Thetaband orchestration", () => {
 		await flush();
 		view.update();
 
-		const chips = [...view.el.querySelectorAll<HTMLAnchorElement>(".surface-overview-change .surface-file-chip")];
-		expect(chips.map((chip) => chip.textContent)).toEqual([
-			"identity/tokens.json",
-			"src/Hero.tsx",
-			"src/Footer.tsx",
-			"+1",
-		]);
-		expect(linkHref(chips[0]!)).toBe(`#/c/${COMPANY}/s/files`);
-		chips[0]!.click();
-		expect(navigated).toEqual(["files"]);
-		expect(location.hash).toBe(`#/c/${COMPANY}/s/files`);
+		expect(view.el.querySelector(".surface-overview-change-title")?.textContent).toBe("Refine hero & tokens");
+		expect(view.el.querySelector(".surface-overview-change")?.textContent).not.toContain("src/Hero.tsx");
+		expect(view.el.querySelector(".surface-overview-change a")).toBeNull();
+		expect(navigated).toEqual([]);
 
 		expect(view.el.querySelector(".surface-drawer.is-open.is-overview")).not.toBeNull();
 		expect(view.el.querySelector(".surface-drawer-source")).toBeNull();
 		expect(view.el.querySelector(".surface-source-pill")).toBeNull();
+
+		store.openDrawer(site.id, SESSION);
+		view.update();
+		view.el.querySelector<HTMLButtonElement>(".surface-changes-toggle")!.click();
+		const drawerChange = view.el.querySelector<HTMLElement>(".surface-drawer-change.is-expanded");
+		expect(drawerChange?.querySelector(".surface-drawer-change-title")?.textContent).toBe("Refine hero & tokens");
+		expect(drawerChange?.textContent).not.toContain("src/Hero.tsx");
+		expect(drawerChange?.querySelector("a")).toBeNull();
 
 		view.dispose();
 
@@ -1068,12 +2270,7 @@ describe("unified agents, nested members, and Thetaband orchestration", () => {
 		store.dispose();
 	});
 
-	it("renders Share live link bar inside Patch notes sheet, copies link and optional password", async () => {
-		const writeText = vi.fn().mockResolvedValue(undefined);
-		Object.defineProperty(navigator, "clipboard", {
-			configurable: true,
-			value: { writeText },
-		});
+	it("asks one question in the publish sheet, lists what goes live, and shares no link there", async () => {
 		HTMLDialogElement.prototype.showModal = function () {
 			this.open = true;
 		};
@@ -1086,48 +2283,62 @@ describe("unified agents, nested members, and Thetaband orchestration", () => {
 			slug: "website",
 			title: "Website",
 			liveUrl: "https://thetaband.qorpera.com",
-			unpublishedChangeCount: 1,
+			unpublishedChangeCount: 2,
 			hasUnpublishedChanges: true,
+		});
+		const landed = session([], {
+			state: "completed",
+			changes: [
+				change(CHANGES[0], 1, "merged", { title: "Price on the front page", summary: "Shows 1.995 kr." }),
+				change(CHANGES[1], 2, "merged", { title: "Questions", undoBatchSize: 3 }),
+			],
 		});
 		const client = fakeClient({
 			listSurfaces: vi.fn().mockResolvedValue([site]),
-			getSurfaceWorkspace: vi.fn().mockResolvedValue(workspace([], { surface: site })),
+			getSurfaceWorkspace: vi.fn().mockResolvedValue(workspace([], { surface: site, recentHistory: [landed] })),
 		});
 		const store = storeWith(client);
 		await store.load();
+		await store.openSurface("website");
 
-		const loadSitePassword = vi.fn().mockResolvedValue("nordic-pass-42");
-		const dialog = openPublishPatchnotesSheet(store, site, { loadSitePassword });
-		await flush();
-
-		const shareBar = document.querySelector<HTMLElement>(".surface-share-bar")!;
-		expect(shareBar).not.toBeNull();
-		expect(shareBar.querySelector(".surface-share-url")?.textContent).toBe("https://thetaband.qorpera.com");
-		const openLink = shareBar.querySelector<HTMLAnchorElement>(".surface-share-btn.is-open")!;
-		expect(openLink.getAttribute("href")).toBe("https://thetaband.qorpera.com");
-		expect(openLink.target).toBe("_blank");
-		expect(openLink.rel).toContain("noopener");
-
-		const copyLinkBtn = shareBar.querySelector<HTMLButtonElement>('[data-act="copy-link"]')!;
-		copyLinkBtn.click();
-		await flush();
-		expect(writeText).toHaveBeenCalledWith("https://thetaband.qorpera.com");
-		expect(document.querySelector('[data-act="copy-link"]')?.textContent).toBe("Copied");
-
-		const copyPassBtn = document.querySelector<HTMLButtonElement>('[data-act="copy-password"]')!;
-		expect(copyPassBtn).not.toBeNull();
-		copyPassBtn.click();
-		await flush();
-		expect(writeText).toHaveBeenCalledWith("nordic-pass-42");
-		expect(document.querySelector('[data-act="copy-password"]')?.textContent).toBe("Copied");
+		const dialog = openPublishSheet(store, site);
+		const sheet = dialog.el;
+		expect(sheet.getAttribute("aria-label")).toBe("Publish");
+		expect(sheet.querySelector(".surface-publish-heading h2")?.textContent).toBe("Publish 2 changes?");
+		expect(sheet.querySelector(".surface-publish-heading p")?.textContent).toBe("Website · thetaband.qorpera.com");
+		expect([...sheet.querySelectorAll(".surface-publish-change")].map((item) => item.textContent)).toEqual([
+			"Price on the front pageUndoShows 1.995 kr.",
+			"QuestionsUndo with 2 others",
+		]);
+		expect(sheet.querySelector('[data-act="rollback"][title]')?.getAttribute("title")).toBe(
+			"They were approved together, so they are undone together.",
+		);
+		expect(
+			[...sheet.querySelectorAll<HTMLButtonElement>(".surface-sheet-actions button")].map(
+				(item) => item.textContent,
+			),
+		).toEqual(["Publish"]);
+		expect(sheet.querySelector("a[href]")).toBeNull();
+		expect(sheet.textContent).not.toContain("Copy");
 		dialog.close();
 
-		const dialogWithoutPass = openPublishPatchnotesSheet(store, site);
-		await flush();
-		expect(document.querySelector(".surface-share-bar")).not.toBeNull();
-		expect(document.querySelector('[data-act="copy-password"]')).toBeNull();
-		dialogWithoutPass.close();
+		const quiet = { ...site, unpublishedChangeCount: 0, hasUnpublishedChanges: false };
+		const empty = storeWith(
+			fakeClient({
+				listSurfaces: vi.fn().mockResolvedValue([quiet]),
+				getSurfaceWorkspace: vi.fn().mockResolvedValue(workspace([], { surface: quiet })),
+			}),
+		);
+		await empty.load();
+		const nothing = openPublishSheet(empty, quiet);
+		expect(nothing.el.querySelector(".surface-publish-heading h2")?.textContent).toBe("Nothing to publish");
+		expect(nothing.el.querySelector('[data-act="confirm-publish"]')).toBeNull();
+		const done = nothing.el.querySelector<HTMLButtonElement>('[data-act="cancel"]')!;
+		expect(done.textContent).toBe("Done");
+		done.click();
+		expect(nothing.el.open).toBe(false);
 		store.dispose();
+		empty.dispose();
 	});
 
 	it("folds optional starting surfaces and reference URL into NewCompanyView submissions without affecting blank ones", () => {
@@ -1171,13 +2382,11 @@ describe("unified agents, nested members, and Thetaband orchestration", () => {
 		hub.dispose();
 	});
 
-	it("renders the Used by line on Identity, the Live-linked strip on Product, and applies live Identity CSS vars to Product", async () => {
+	it("omits link indicators on Identity and Product while still applying live Identity CSS vars to Product", async () => {
 		stubFigureMotion();
-		const navigated: string[] = [];
 		const store = storeWith(undefined, {
 			companyName: "Thetaband",
 			localInteractive: true,
-			onNavigateSurface: (slug) => navigated.push(slug),
 			synthesize: () => ({ companyId: COMPANY, sites: [], pages: ["mailbox"] }),
 		});
 		await store.load();
@@ -1192,13 +2401,8 @@ describe("unified agents, nested members, and Thetaband orchestration", () => {
 		await flush();
 		identityView.update();
 
-		const identityReach = identityView.el.querySelector<HTMLElement>(
-			'[data-identity-reach="true"][data-live-linked="true"]',
-		)!;
-		expect(identityReach).not.toBeNull();
-		expect(identityReach.textContent).toContain("Used by");
-		expect(identityReach.textContent).not.toContain("identity/tokens.json");
-		expect(identityReach.querySelector(".studio-live-dot")).toBeNull();
+		expect(identityView.el.querySelector(".studio-reach")).toBeNull();
+		expect(identityView.el.querySelector("[data-link-dir]")).toBeNull();
 		identityView.dispose();
 
 		const productView = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, "product");
@@ -1210,20 +2414,9 @@ describe("unified agents, nested members, and Thetaband orchestration", () => {
 		expect(productStudio.classList.contains("has-identity-tokens")).toBe(true);
 		expect(productStudio.style.getPropertyValue("--q-color-accent")).toBe("#6f61cf");
 
-		const sharedStrip = productView.el.querySelector<HTMLElement>('.studio-shared-links[data-live-linked="true"]')!;
-		expect(sharedStrip).not.toBeNull();
-		expect(sharedStrip.textContent).toContain("Live-linked via Company Files");
-		expect(sharedStrip.querySelector('[data-link-dir="in"]')?.textContent).toContain("identity/tokens.css");
-		expect(sharedStrip.querySelector('[data-link-dir="out"]')?.textContent).toContain("product/specs.json");
-
-		const outSlugs = [
-			...sharedStrip.querySelectorAll<HTMLButtonElement>('[data-link-dir="out"] .studio-reach-chip'),
-		].map((chip) => chip.dataset.slug);
-		expect(outSlugs).toContain("website");
-		expect(outSlugs).toContain("phone-app");
-
-		sharedStrip.querySelector<HTMLButtonElement>('[data-link-dir="in"] [data-slug="identity"]')!.click();
-		expect(navigated).toEqual(["identity"]);
+		expect(productView.el.querySelector(".studio-reach")).toBeNull();
+		expect(productView.el.querySelector(".studio-shared-links")).toBeNull();
+		expect(productView.el.querySelector("[data-link-dir]")).toBeNull();
 
 		const identityTokenChange = store.workspace(identitySurface.id)!.activeSessions[0]!.changes[0]!;
 		await store.toggleChange(identitySurface.id, identityTokenChange.id);
@@ -1318,5 +2511,1796 @@ describe("unified agents, nested members, and Thetaband orchestration", () => {
 
 		controller.abort();
 		store.dispose();
+	});
+});
+
+describe("a website that is not live", () => {
+	interface Setup {
+		readonly shown?: Partial<SurfaceSummary>;
+		readonly world?: Partial<HostingWorld>;
+		readonly served?: boolean | "unknown";
+		readonly sites?: Pick<CompanyState, "siteList" | "siteListUnread">;
+		readonly canWrite?: boolean;
+		readonly unread?: boolean;
+		readonly readFails?: boolean;
+		readonly publishFails?: number;
+		readonly publishAnswer?: Partial<SurfaceSummary>;
+		readonly autoFails?: boolean;
+		readonly holdAutoOn?: boolean;
+	}
+
+	async function website(setup: Setup = {}) {
+		let current = summary({ unpublishedChangeCount: 0, ...setup.shown });
+		const answer = (next: Partial<SurfaceSummary>) => {
+			current = { ...current, ...next };
+			return current;
+		};
+		const order: string[] = [];
+		const control = { autoFails: setup.autoFails ?? false, release: (): void => undefined };
+		let publishFails = setup.publishFails ?? 0;
+		const client = fakeClient({
+			listSurfaces: vi.fn(async () => [current]),
+			getSurfaceWorkspace: vi.fn(async () => workspace([], { surface: current })),
+			publishSurface: vi.fn(async () => {
+				order.push("publish");
+				if (publishFails-- > 0) throw new Error("refused");
+				return answer(setup.publishAnswer ?? { unpublishedChangeCount: 0, hasUnpublishedChanges: false });
+			}),
+			setSurfaceAutoPublish: vi.fn(async (_id: string, enabled: boolean) => {
+				order.push(`auto:${enabled}`);
+				if (setup.holdAutoOn && enabled)
+					await new Promise<void>((resolve) => {
+						control.release = () => resolve();
+					});
+				if (control.autoFails) throw new Error("refused");
+				return answer({ autoPublish: enabled });
+			}),
+		});
+		const store = storeWith(client);
+		await store.load();
+		const hosting = fakeSiteHosting(setup.world);
+		if (setup.unread) hosting.client.read.mockImplementation(() => new Promise(() => undefined));
+		if (setup.readFails) hosting.client.read.mockRejectedValue(new Error("offline"));
+		hosting.client.setPublic.mockImplementation(async (_siteId: string, isPublic: boolean) => {
+			order.push(`public:${isPublic}`);
+			if (hosting.world.entry) hosting.world.entry.isPublic = isPublic;
+			return isPublic;
+		});
+		const view = new SurfaceView(
+			{
+				store,
+				mount: () => undefined,
+				openMigration: () => undefined,
+				isSiteLive: (surface) =>
+					setup.sites
+						? siteServed(setup.sites, surface)
+						: setup.served === "unknown"
+							? undefined
+							: (setup.served ?? true),
+				siteHosting: () => ({ siteId: HOSTED_SITE, client: hosting.client }),
+				managesSites: () => true,
+				canWrite: () => setup.canWrite ?? true,
+			},
+			"website",
+		);
+		document.body.append(view.el);
+		const settle = async () => {
+			for (let turn = 0; turn < 4; turn++) {
+				await flush();
+				view.update();
+			}
+		};
+		await settle();
+		const raise = async (next: Partial<SurfaceSummary>) => {
+			answer(next);
+			store.store.set((state) => ({
+				surfaces: state.surfaces.map((item) => (item.id === SURFACE ? { ...item, ...next } : item)),
+			}));
+			await settle();
+		};
+		const done = () => {
+			view.dispose();
+			store.dispose();
+		};
+		return { store, view, client, hosting, order, settle, raise, done, control };
+	}
+
+	const parts = (view: SurfaceView) =>
+		[
+			...view.el.querySelectorAll<HTMLElement>(
+				".surface-pill > :not(.surface-pill-divider, .surface-hide-panels, .surface-zoom)",
+			),
+		].map((part) => part.dataset.toggle ?? part.className);
+	const card = (view: SurfaceView) => view.el.querySelector<HTMLElement>(".surface-address-sheet")!;
+	const openCard = async (view: SurfaceView, settle: () => Promise<void>) => {
+		view.el.querySelector<HTMLButtonElement>(".surface-pill-address")!.click();
+		await settle();
+	};
+	const pressGoLive = async (view: SurfaceView, settle: () => Promise<void>) => {
+		await openCard(view, settle);
+		card(view).querySelector<HTMLButtonElement>(".surface-address-go")!.click();
+		card(view).querySelector<HTMLButtonElement>(".surface-address-go")!.click();
+		await settle();
+	};
+	const noProblem = (store: { readonly state: { readonly error?: string } }, view: SurfaceView) => {
+		expect(store.state.error).toBeUndefined();
+		expect(view.el.querySelector(".surface-banner.is-error, .surface-toast")).toBeNull();
+		expect(document.querySelector("dialog[open]")).toBeNull();
+	};
+
+	it("draws the address and the desktop / phone switch only: no Live / Preview, no Publish", async () => {
+		const { view, done } = await website({ canWrite: false, shown: { unpublishedChangeCount: 2 } });
+		expect(parts(view)).toEqual(["surface-pill-address is-private", "device"]);
+		expect(view.el.querySelector('[data-act="mode"], .surface-publish, [data-act="publish-menu"]')).toBeNull();
+		expect(view.el.querySelector<HTMLElement>(".surface-bar")?.hidden).toBe(false);
+		expect(view.el.querySelector(".surface-notch-pill .surface-notch-label")?.textContent).toBe("Preview");
+		expect(view.el.querySelector(".surface-notch-pill .surface-notch-count")).toBeNull();
+		done();
+	});
+
+	it("draws the same bar, without an address, for a website with no served site yet", async () => {
+		const { view, hosting, done } = await website({ served: false, canWrite: false });
+		expect(parts(view)).toEqual(["device"]);
+		expect(view.el.querySelector('[data-act="mode"], .surface-publish, .surface-pill-address')).toBeNull();
+		expect(hosting.client.read).not.toHaveBeenCalled();
+		done();
+	});
+
+	it("turns a stored Live view into Preview", async () => {
+		const { store, settle, done } = await website({ canWrite: false });
+		store.setMode("live");
+		await settle();
+		expect(store.state.mode).toBe("preview");
+		done();
+	});
+
+	it("draws neither the view switch nor Publish, and calls nothing, while it is not known whether the site is public", async () => {
+		const { store, view, client, done } = await website({
+			unread: true,
+			world: { entry: { isPublic: true, domains: [] } },
+			shown: { unpublishedChangeCount: 2 },
+		});
+		expect(parts(view)).toEqual(["surface-pill-address is-unknown", "device"]);
+		expect(view.el.querySelector('[data-act="mode"], .surface-publish')).toBeNull();
+		store.setMode("live");
+		view.update();
+		expect(view.el.querySelector('[data-act="mode"]')).toBeNull();
+		expect(client.setSurfaceAutoPublish).not.toHaveBeenCalled();
+		expect(client.publishSurface).not.toHaveBeenCalled();
+		done();
+	});
+
+	it("keeps the view switch and Publish when whether the site is public could not be read", async () => {
+		const { view, client, done } = await website({
+			readFails: true,
+			world: { entry: { isPublic: true, domains: [] } },
+			shown: { unpublishedChangeCount: 2 },
+		});
+		expect(view.el.querySelectorAll('.surface-pill [data-act="mode"]')).toHaveLength(2);
+		expect(view.el.querySelector(".surface-pill .surface-publish")).not.toBeNull();
+		expect(client.setSurfaceAutoPublish).not.toHaveBeenCalled();
+		expect(client.publishSurface).not.toHaveBeenCalled();
+		done();
+	});
+
+	it("switches auto-publish on once and silently, and never for a read-only member", async () => {
+		const writer = await website();
+		expect(writer.client.setSurfaceAutoPublish).toHaveBeenCalledTimes(1);
+		expect(writer.client.setSurfaceAutoPublish).toHaveBeenCalledWith(SURFACE, true);
+		expect(writer.store.state.surfaces.find((item) => item.id === SURFACE)?.autoPublish).toBe(true);
+		await writer.raise({ title: "Thetaband" });
+		expect(writer.client.setSurfaceAutoPublish).toHaveBeenCalledTimes(1);
+		noProblem(writer.store, writer.view);
+		writer.done();
+
+		const reader = await website({ canWrite: false, shown: { unpublishedChangeCount: 2 } });
+		expect(reader.client.setSurfaceAutoPublish).not.toHaveBeenCalled();
+		expect(reader.client.publishSurface).not.toHaveBeenCalled();
+		reader.done();
+	});
+
+	it("does not retry a failed switch on every redraw, and shows nothing for it", async () => {
+		const { store, view, client, raise, settle, done } = await website({ autoFails: true });
+		expect(client.setSurfaceAutoPublish).toHaveBeenCalledTimes(1);
+		for (let turn = 0; turn < 5; turn++) view.update();
+		await settle();
+		await raise({ title: "Thetaband" });
+		expect(client.setSurfaceAutoPublish).toHaveBeenCalledTimes(1);
+		noProblem(store, view);
+		done();
+	});
+
+	it("publishes approved changes once per count, silently, never while a publish runs, and not again after a failure", async () => {
+		const { store, view, client, raise, settle, done } = await website({
+			shown: { autoPublish: true, unpublishedChangeCount: 2 },
+			publishFails: 1,
+		});
+		expect(client.publishSurface).toHaveBeenCalledTimes(1);
+		for (let turn = 0; turn < 5; turn++) view.update();
+		await settle();
+		expect(client.publishSurface).toHaveBeenCalledTimes(1);
+		noProblem(store, view);
+
+		await raise({ unpublishedChangeCount: 3, publishStatus: "publishing" });
+		expect(client.publishSurface).toHaveBeenCalledTimes(1);
+		await raise({ publishStatus: "idle" });
+		expect(client.publishSurface).toHaveBeenCalledTimes(2);
+		expect(store.state.surfaces.find((item) => item.id === SURFACE)?.unpublishedChangeCount).toBe(0);
+		expect(client.setSurfaceAutoPublish).not.toHaveBeenCalled();
+		done();
+	});
+
+	it("publishes a website whose Base was never published, once per Base, silently, and never for a read-only member", async () => {
+		const base = "a".repeat(40);
+		const { store, view, client, raise, settle, done } = await website({
+			served: false,
+			shown: { autoPublish: true, unpublishedChangeCount: 0, hasUnpublishedChanges: true, liveHeadSha: base },
+			publishAnswer: { hasUnpublishedChanges: false },
+		});
+		expect(client.publishSurface).toHaveBeenCalledTimes(1);
+		for (let turn = 0; turn < 5; turn++) view.update();
+		await settle();
+		expect(client.publishSurface).toHaveBeenCalledTimes(1);
+		noProblem(store, view);
+
+		await raise({ liveHeadSha: "b".repeat(40), hasUnpublishedChanges: true });
+		expect(client.publishSurface).toHaveBeenCalledTimes(2);
+		done();
+
+		const reader = await website({
+			served: false,
+			canWrite: false,
+			shown: { autoPublish: true, unpublishedChangeCount: 0, hasUnpublishedChanges: true, liveHeadSha: base },
+		});
+		expect(reader.client.publishSurface).not.toHaveBeenCalled();
+		reader.done();
+	});
+
+	it("publishes nothing when Base has nothing a publish would add", async () => {
+		const { client, done } = await website({
+			served: false,
+			shown: {
+				autoPublish: true,
+				unpublishedChangeCount: 0,
+				hasUnpublishedChanges: false,
+				liveHeadSha: "a".repeat(40),
+			},
+		});
+		expect(client.publishSurface).not.toHaveBeenCalled();
+		done();
+	});
+
+	it("goes live by publishing a Base that moved since its last publish first", async () => {
+		const { store, view, order, settle, done } = await website({
+			shown: {
+				autoPublish: true,
+				unpublishedChangeCount: 0,
+				hasUnpublishedChanges: true,
+				liveHeadSha: "b".repeat(40),
+			},
+			publishFails: 1,
+			publishAnswer: { hasUnpublishedChanges: false },
+		});
+		expect(order).toEqual(["publish"]);
+		await pressGoLive(view, settle);
+		expect(order).toEqual(["publish", "publish", "public:true", "auto:false"]);
+		expect(view.el.querySelector(".surface-pill-address")?.className).toBe("surface-pill-address is-live");
+		noProblem(store, view);
+		done();
+	});
+
+	it("goes live by publishing what is approved first, then making the site public, then switching auto-publish off", async () => {
+		const { store, view, order, settle, done } = await website({
+			shown: { autoPublish: true, unpublishedChangeCount: 1 },
+			publishFails: 1,
+		});
+		expect(order).toEqual(["publish"]);
+		await pressGoLive(view, settle);
+		expect(order).toEqual(["publish", "publish", "public:true", "auto:false"]);
+		expect(view.el.querySelector(".surface-pill-address")?.className).toBe("surface-pill-address is-live");
+		expect(store.state.surfaces.find((item) => item.id === SURFACE)?.autoPublish).toBe(false);
+		expect(parts(view)).toEqual(["surface-pill-address is-live", "mode", "device"]);
+		expect(card(view).querySelector(".surface-address-problem")).toBeNull();
+		noProblem(store, view);
+		done();
+	});
+
+	it("stays not live and says so in the card when publishing before Go live fails", async () => {
+		const { store, view, order, hosting, settle, done } = await website({
+			shown: { autoPublish: true, unpublishedChangeCount: 1 },
+			publishFails: Number.POSITIVE_INFINITY,
+		});
+		await pressGoLive(view, settle);
+		expect(order).toEqual(["publish", "publish"]);
+		expect(hosting.client.setPublic).not.toHaveBeenCalled();
+		expect(view.el.querySelector(".surface-pill-address")?.className).toBe("surface-pill-address is-private");
+		expect(card(view).querySelector(".surface-address-problem")?.textContent).toBe(
+			"The site did not go live. Try again.",
+		);
+		expect(view.el.querySelector('[data-act="mode"], .surface-publish')).toBeNull();
+		await settle();
+		expect(order).toEqual(["publish", "publish"]);
+		expect(store.state.error).toBeUndefined();
+		done();
+	});
+
+	it("switches auto-publish back on when it is made not live", async () => {
+		const { view, client, order, settle, done } = await website({
+			world: { entry: { isPublic: true, domains: [] } },
+		});
+		expect(order).toEqual([]);
+		await openCard(view, settle);
+		card(view).querySelector<HTMLButtonElement>('[data-key="not-live"]')!.click();
+		await settle();
+		expect(order).toEqual(["public:false", "auto:true"]);
+		expect(client.setSurfaceAutoPublish).toHaveBeenCalledTimes(1);
+		expect(view.el.querySelector(".surface-pill-address")?.className).toBe("surface-pill-address is-private");
+		done();
+	});
+
+	it("leaves a public website's bar as it was: the switch, Publish and its menu", async () => {
+		const { store, view, order, settle, done } = await website({
+			world: { entry: { isPublic: true, domains: [] } },
+			shown: { unpublishedChangeCount: 2 },
+		});
+		expect(parts(view)).toEqual(["surface-pill-address is-live", "mode", "device", "surface-publish has-changes"]);
+		expect(view.el.querySelector('[data-act="publish-menu"]')).not.toBeNull();
+		store.setMode("live");
+		await settle();
+		expect(store.state.mode).toBe("live");
+		expect(order).toEqual([]);
+		done();
+	});
+
+	it("calls nothing and draws neither the switch nor Publish while the app does not know whether the site is served", async () => {
+		const { store, view, client, raise, done } = await website({
+			served: "unknown",
+			world: { entry: { isPublic: true, domains: [] } },
+			shown: { unpublishedChangeCount: 2 },
+		});
+		expect(view.el.querySelector('[data-act="mode"], .surface-publish')).toBeNull();
+		store.setMode("live");
+		await raise({ unpublishedChangeCount: 3 });
+		expect(store.state.mode).toBe("live");
+		expect(client.setSurfaceAutoPublish).not.toHaveBeenCalled();
+		expect(client.publishSurface).not.toHaveBeenCalled();
+		done();
+	});
+
+	it("calls nothing after the company's site list could not be read, and shows the public bar once it is read", async () => {
+		const sites: { siteList?: readonly CompanySite[]; siteListUnread?: boolean } = {
+			siteList: [],
+			siteListUnread: true,
+		};
+		const { view, client, raise, done } = await website({
+			sites,
+			world: { entry: { isPublic: true, domains: [] } },
+			shown: { unpublishedChangeCount: 2 },
+		});
+		expect(view.el.querySelector('[data-act="mode"], .surface-publish, .surface-pill-address')).toBeNull();
+		await raise({ unpublishedChangeCount: 3 });
+		expect(client.setSurfaceAutoPublish).not.toHaveBeenCalled();
+		expect(client.publishSurface).not.toHaveBeenCalled();
+
+		sites.siteList = [{ slug: "thetaband", kind: "files", state: "live" } as CompanySite];
+		sites.siteListUnread = false;
+		await raise({ title: "Thetaband" });
+		expect(parts(view)).toEqual(["surface-pill-address is-live", "mode", "device", "surface-publish has-changes"]);
+		expect(client.setSurfaceAutoPublish).not.toHaveBeenCalled();
+		expect(client.publishSurface).not.toHaveBeenCalled();
+		done();
+	});
+
+	it("knows a site is served only from a site list that was read", () => {
+		const site = { archetype: "live_build", siteSlug: "thetaband" };
+		const listed = [{ slug: "thetaband", kind: "files", state: "live" } as CompanySite];
+		expect(siteServed({}, site)).toBeUndefined();
+		expect(siteServed({ siteList: [], siteListUnread: true }, site)).toBeUndefined();
+		expect(siteServed({ siteList: listed, siteListUnread: true }, site)).toBeUndefined();
+		expect(siteServed({ siteList: listed, siteListUnread: false }, site)).toBe(true);
+		expect(siteServed({ siteList: [] }, site)).toBe(false);
+		expect(siteServed({ siteList: [{ ...listed[0]!, state: "publishing" }] }, site)).toBe(false);
+		expect(siteServed({}, { archetype: "live_build", siteSlug: null })).toBe(false);
+	});
+
+	it("waits for a queued publish to finish before Go live makes the site public", async () => {
+		const { store, view, order, hosting, raise, settle, done } = await website({
+			canWrite: false,
+			shown: { autoPublish: true, unpublishedChangeCount: 1 },
+			publishAnswer: { publishStatus: "publishing" },
+		});
+		await pressGoLive(view, settle);
+		expect(order).toEqual(["publish"]);
+		expect(hosting.client.setPublic).not.toHaveBeenCalled();
+		const going = card(view).querySelector<HTMLButtonElement>(".surface-address-go")!;
+		expect(going.textContent).toBe("Going live…");
+		expect(going.disabled).toBe(true);
+		expect(parts(view)).toEqual(["surface-pill-address is-private", "device"]);
+
+		await raise({ unpublishedChangeCount: 0 });
+		expect(hosting.client.setPublic).not.toHaveBeenCalled();
+		await raise({ publishStatus: "idle" });
+		expect(order).toEqual(["publish", "public:true", "auto:false"]);
+		expect(view.el.querySelector(".surface-pill-address")?.className).toBe("surface-pill-address is-live");
+		noProblem(store, view);
+		done();
+	});
+
+	it("stays not live with the card's problem line when the queued publish fails", async () => {
+		const { store, view, order, hosting, raise, settle, done } = await website({
+			canWrite: false,
+			shown: { autoPublish: true, unpublishedChangeCount: 1 },
+			publishAnswer: { publishStatus: "publishing" },
+		});
+		await pressGoLive(view, settle);
+		await raise({ publishStatus: "failed" });
+		expect(order).toEqual(["publish"]);
+		expect(hosting.client.setPublic).not.toHaveBeenCalled();
+		expect(card(view).querySelector(".surface-address-problem")?.textContent).toBe(
+			"The site did not go live. Try again.",
+		);
+		expect(card(view).querySelector(".surface-address-go")?.textContent).toBe("Go live");
+		expect(view.el.querySelector(".surface-pill-address")?.className).toBe("surface-pill-address is-private");
+		expect(store.state.error).toBeUndefined();
+		done();
+	});
+
+	it("waits for a publish already running when Go live is pressed, and never starts a second", async () => {
+		const { view, order, hosting, raise, settle, done } = await website({
+			shown: { autoPublish: true, unpublishedChangeCount: 1, publishStatus: "publishing" },
+		});
+		await pressGoLive(view, settle);
+		expect(order).toEqual([]);
+		expect(hosting.client.setPublic).not.toHaveBeenCalled();
+		await raise({ publishStatus: "idle", unpublishedChangeCount: 0 });
+		expect(order).toEqual(["public:true", "auto:false"]);
+		done();
+	});
+
+	it("gives up going live after five minutes of waiting for the publish", async () => {
+		const { view, order, hosting, settle, done } = await website({
+			canWrite: false,
+			shown: { autoPublish: true, unpublishedChangeCount: 1 },
+			publishAnswer: { publishStatus: "publishing" },
+		});
+		await openCard(view, settle);
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		card(view).querySelector<HTMLButtonElement>(".surface-address-go")!.click();
+		card(view).querySelector<HTMLButtonElement>(".surface-address-go")!.click();
+		await vi.advanceTimersByTimeAsync(GO_LIVE_PUBLISH_WAIT_MS - 1);
+		expect(order).toEqual(["publish"]);
+		expect(card(view).querySelector(".surface-address-go")?.textContent).toBe("Going live…");
+		await vi.advanceTimersByTimeAsync(1);
+		vi.useRealTimers();
+		await settle();
+		expect(hosting.client.setPublic).not.toHaveBeenCalled();
+		expect(card(view).querySelector(".surface-address-problem")?.textContent).toBe(
+			"The site did not go live. Try again.",
+		);
+		done();
+	});
+
+	it("retries switching auto-publish off after Go live on the next summary change, until it reads off", async () => {
+		const { view, order, control, raise, settle, done } = await website({
+			canWrite: false,
+			shown: { autoPublish: true },
+			autoFails: true,
+		});
+		await pressGoLive(view, settle);
+		expect(order).toEqual(["public:true", "auto:false"]);
+		await settle();
+		expect(order).toEqual(["public:true", "auto:false"]);
+		await raise({ title: "Thetaband" });
+		expect(order).toEqual(["public:true", "auto:false", "auto:false"]);
+		control.autoFails = false;
+		await raise({ title: "Thetaband 2" });
+		expect(order).toEqual(["public:true", "auto:false", "auto:false", "auto:false"]);
+		await raise({ title: "Thetaband 3" });
+		expect(order).toHaveLength(4);
+		done();
+	});
+
+	it("makes the fourth failed switch-off a normal call that shows its error, then stops", async () => {
+		const { store, view, order, raise, settle, done } = await website({
+			canWrite: false,
+			shown: { autoPublish: true },
+			autoFails: true,
+		});
+		await pressGoLive(view, settle);
+		for (const title of ["A", "B", "C"]) {
+			expect(store.state.error).toBeUndefined();
+			await raise({ title });
+		}
+		expect(order.filter((step) => step === "auto:false")).toHaveLength(4);
+		expect(store.state.error).not.toBeUndefined();
+		await raise({ title: "D" });
+		expect(order.filter((step) => step === "auto:false")).toHaveLength(4);
+		done();
+	});
+
+	it("corrects an auto-publish switch-on that lands after Go live", async () => {
+		const { store, view, order, control, settle, done } = await website({ holdAutoOn: true });
+		expect(order).toEqual(["auto:true"]);
+		await pressGoLive(view, settle);
+		expect(order).toEqual(["auto:true", "public:true"]);
+		control.release();
+		await settle();
+		expect(order).toEqual(["auto:true", "public:true", "auto:false"]);
+		expect(store.state.surfaces.find((item) => item.id === SURFACE)?.autoPublish).toBe(false);
+		done();
+	});
+
+	it("leaves auto-publish alone on a public website this view did not take live", async () => {
+		const { order, raise, done } = await website({
+			world: { entry: { isPublic: true, domains: [] } },
+			shown: { autoPublish: true, unpublishedChangeCount: 1 },
+		});
+		await raise({ title: "Thetaband" });
+		expect(order).toEqual([]);
+		done();
+	});
+});
+
+describe("a new website's first publish", () => {
+	const ADDRESS = "https://thetaband-go-live-test.qorpera.site";
+	const listedLive = { id: HOSTED_SITE, slug: "thetaband", kind: "files", state: "live" } as CompanySite;
+
+	it("shows the site, its address and Go live once the first approved change is published, without a reload", async () => {
+		let current = summary({
+			siteSlug: null,
+			liveUrl: null,
+			autoPublish: false,
+			unpublishedChangeCount: 0,
+			activeSessionCount: 1,
+			runningSessionCount: 1,
+			pendingChangeCount: 0,
+		});
+		const client = fakeClient({
+			listSurfaces: vi.fn(async () => [current]),
+			getSurfaceWorkspace: vi.fn(async () => workspace([], { surface: current })),
+			setSurfaceAutoPublish: vi.fn(async (_id: string, enabled: boolean) => {
+				current = { ...current, autoPublish: enabled };
+				return current;
+			}),
+			publishSurface: vi.fn(async () => current),
+		});
+		const store = storeWith(client);
+		await store.load();
+		const company: Pick<CompanyState, "siteList" | "siteListUnread" | "sitesPublic"> = {
+			siteList: [],
+			siteListUnread: false,
+		};
+		let served: readonly CompanySite[] = [];
+		const readSites = vi.fn(() => {
+			void Promise.resolve().then(() => {
+				company.siteList = served;
+			});
+		});
+		const hosting = fakeSiteHosting({ entry: { isPublic: false, domains: [] } });
+		const view = new SurfaceView(
+			{
+				store,
+				mount: (surface) => {
+					if (!company.siteList?.some((site) => site.slug === surface.siteSlug && site.state === "live"))
+						return undefined;
+					const el = document.createElement("div");
+					el.className = "surface-site";
+					return { el, update: () => undefined, dispose: () => undefined };
+				},
+				openMigration: () => undefined,
+				isSiteLive: (surface) => siteServed(company, surface),
+				siteHosting: () => ({ siteId: HOSTED_SITE, client: hosting.client }),
+				managesSites: () => true,
+				canWrite: () => true,
+			},
+			"website",
+		);
+		const oncePublished = readSitesOncePublished(readSites);
+		const stop = store.store.subscribe(() => oncePublished(company, store.state.surfaces));
+		oncePublished(company, store.state.surfaces);
+		document.body.append(view.el);
+		const settle = async () => {
+			for (let turn = 0; turn < 4; turn++) {
+				await flush();
+				view.update();
+			}
+		};
+		const raise = async (next: Partial<SurfaceSummary>) => {
+			current = { ...current, ...next };
+			store.store.set((state) => ({
+				surfaces: state.surfaces.map((item) => (item.id === SURFACE ? { ...item, ...next } : item)),
+			}));
+			await settle();
+		};
+		await settle();
+		const empty = () => view.el.querySelector(".surface-empty")?.textContent ?? "";
+		expect(empty()).toContain("Nothing is live yet. Describe what to build below.");
+
+		await raise({
+			siteSlug: "thetaband",
+			liveUrl: ADDRESS,
+			publishStatus: "publishing",
+			activeSessionCount: 0,
+			runningSessionCount: 0,
+		});
+		expect(empty()).toContain("Nothing is live yet.");
+		expect(readSites).not.toHaveBeenCalled();
+
+		served = [listedLive];
+		await raise({ publishStatus: "idle", liveHeadSha: "a1b2c3" });
+		expect(readSites).toHaveBeenCalledTimes(1);
+		expect(view.el.querySelector(".surface-empty")).toBeNull();
+		expect(view.el.querySelector(".surface-mount .surface-site")).not.toBeNull();
+		expect(view.el.querySelector(".surface-pill-address")?.className).toBe("surface-pill-address is-private");
+		view.el.querySelector<HTMLButtonElement>(".surface-pill-address")!.click();
+		await settle();
+		expect(view.el.querySelector(".surface-address-sheet .surface-address-go")?.textContent).toContain("Go live");
+
+		for (let turn = 0; turn < 5; turn++) view.update();
+		await raise({ title: "Go live test" });
+		expect(readSites).toHaveBeenCalledTimes(1);
+		expect(client.publishSurface).not.toHaveBeenCalled();
+		stop();
+		view.dispose();
+		store.dispose();
+	});
+
+	it("reads the site list once per published state whose site it does not list, never while it is unread or a publish runs", () => {
+		const read = vi.fn();
+		const once = readSitesOncePublished(read);
+		const site = summary({ publishStatus: "idle", liveHeadSha: "a1" });
+		once({}, [site]);
+		expect(sitesAwaited({}, [site])).toBe("");
+		once({ siteList: [] }, [{ ...site, publishStatus: "publishing" }]);
+		once({ siteList: [] }, [{ ...site, publishStatus: "failed" }]);
+		once({ siteList: [] }, [{ ...site, siteSlug: null }]);
+		once({ siteList: [] }, [{ ...site, archetype: "studio" }]);
+		expect(read).not.toHaveBeenCalled();
+		once({ siteList: [] }, [site]);
+		once({ siteList: [] }, [site]);
+		once({ siteList: [{ ...listedLive, state: "publishing" }] }, [site]);
+		expect(read).toHaveBeenCalledTimes(1);
+		once({ siteList: [] }, [{ ...site, liveHeadSha: "a2" }]);
+		expect(read).toHaveBeenCalledTimes(2);
+		once({ siteList: [listedLive] }, [{ ...site, liveHeadSha: "a2" }]);
+		once({ siteList: [listedLive] }, [{ ...site, liveHeadSha: "a3" }]);
+		expect(read).toHaveBeenCalledTimes(2);
+	});
+
+	it("keeps the company's answer of which sites are public in step with every hosting read and Go live", async () => {
+		const company = new Store<CompanyState>({ loading: false } as CompanyState);
+		const hosting = fakeSiteHosting({ entry: { isPublic: false, domains: [] } });
+		hosting.client.setPublic.mockImplementation(async (_siteId: string, isPublic: boolean) => isPublic);
+		const noted = hostingNotingPublic(company, hosting.client);
+		await noted.read();
+		expect(company.get().sitesPublic?.get(HOSTED_SITE)).toBe(false);
+		await noted.setPublic(HOSTED_SITE, true);
+		expect(company.get().sitesPublic?.get(HOSTED_SITE)).toBe(true);
+		startPublicRead(company)(undefined);
+		expect(company.get().sitesPublic).toBeUndefined();
+	});
+
+	it("drops a hosting read that started before a Go live finished, or that lands while one runs", async () => {
+		const company = new Store<CompanyState>({ loading: false } as CompanyState);
+		const hosting = fakeSiteHosting({ entry: { isPublic: false, domains: [] } });
+		let answerPublic: () => void = () => undefined;
+		hosting.client.setPublic.mockImplementation(
+			(_siteId: string, isPublic: boolean) =>
+				new Promise<boolean>((resolve) => {
+					answerPublic = () => resolve(isPublic);
+				}),
+		);
+		const noted = hostingNotingPublic(company, hosting.client);
+		const older = startPublicRead(company);
+		const going = noted.setPublic(HOSTED_SITE, true);
+		await noted.read();
+		expect(company.get().sitesPublic).toBeUndefined();
+		answerPublic();
+		await going;
+		expect(company.get().sitesPublic?.get(HOSTED_SITE)).toBe(true);
+		older(await hosting.client.read());
+		expect(company.get().sitesPublic?.get(HOSTED_SITE)).toBe(true);
+		await noted.read();
+		expect(company.get().sitesPublic?.get(HOSTED_SITE)).toBe(false);
+	});
+
+	it("keeps company siteList and SurfacesStore in step when a website subdomain changes", async () => {
+		const listed = [
+			{
+				id: HOSTED_SITE,
+				slug: "thetaband",
+				kind: "files",
+				state: "live",
+				url: "https://thetaband.qorpera.site/",
+			} as CompanySite,
+		];
+		const company = new Store<CompanyState>({ loading: false } as CompanyState);
+		company.set({ siteList: listed });
+		const hosting = fakeSiteHosting({
+			entry: { slug: "thetaband", isPublic: true, domains: [] },
+			hostsDomain: "qorpera.site",
+		});
+		const noted = hostingNotingPublic(company, hosting.client);
+		const updated = await noted.setSlug(HOSTED_SITE, "new-thetaband");
+		expect(updated).toEqual({
+			siteId: HOSTED_SITE,
+			slug: "new-thetaband",
+			url: "https://new-thetaband.qorpera.site/",
+		});
+		expect(company.get().siteList?.[0]?.slug).toBe("new-thetaband");
+		expect(company.get().siteList?.[0]?.url).toBe("https://new-thetaband.qorpera.site/");
+
+		const store = storeWith(
+			fakeClient({
+				listSurfaces: vi.fn(async () => [
+					summary({ siteSlug: "thetaband", liveUrl: "https://thetaband.qorpera.site/" }),
+				]),
+				getSurfaceWorkspace: vi.fn(async () =>
+					workspace([], {
+						surface: summary({ siteSlug: "thetaband", liveUrl: "https://thetaband.qorpera.site/" }),
+					}),
+				),
+			}),
+		);
+		await store.load();
+		store.noteSiteSlug(SURFACE, updated.slug, updated.url);
+		expect(store.state.surfaces[0]?.siteSlug).toBe("new-thetaband");
+		expect(store.state.surfaces[0]?.liveUrl).toBe("https://new-thetaband.qorpera.site/");
+	});
+});
+
+describe("a website's rail row", () => {
+	afterEach(() => {
+		setLanguagePreference("system");
+	});
+
+	it("says Live only for a site everyone can open, Not live yet for one that is not or was taken down, and the host alone while unknown", async () => {
+		const store = storeWith(
+			fakeClient({
+				listSurfaces: vi.fn(async () => [
+					summary({ activeSessionCount: 0, liveUrl: "https://thetaband-go-live-test.qorpera.site" }),
+				]),
+				getSurfaceWorkspace: vi.fn(async () => workspace([])),
+			}),
+		);
+		await store.load();
+		let company: Pick<CompanyState, "siteList" | "siteListUnread" | "sitesPublic" | "sitesTakenDown"> = {};
+		const rail = new SurfaceRail(store, COMPANY, new AbortController().signal, undefined, undefined, (surface) =>
+			siteAnswer(company, surface),
+		);
+		document.body.append(rail.el);
+		const line = (state: typeof company) => {
+			company = state;
+			rail.update(undefined);
+			return rail.el.querySelector('.rail-surface[data-surface-slug="website"] .rail-surface-sub')?.textContent;
+		};
+		const listed = [{ id: HOSTED_SITE, slug: "thetaband", kind: "files", state: "live" } as CompanySite];
+		const host = "thetaband-go-live-test.qorpera.site";
+		const everyone = { siteList: listed, sitesPublic: new Map([[HOSTED_SITE, true]]) };
+		const nobody = { siteList: listed, sitesPublic: new Map([[HOSTED_SITE, false]]) };
+
+		expect(line(everyone)).toBe(`Live · ${host}`);
+		expect(line(nobody)).toBe("Not live yet");
+		expect(line({ siteList: [] })).toBe("Not live yet");
+		expect(line({ siteList: [{ ...listed[0]!, state: "publishing" }] })).toBe("Not live yet");
+		expect(line({ ...everyone, sitesTakenDown: new Set([HOSTED_SITE]) })).toBe("Not live yet");
+		expect(line({})).toBe(host);
+		expect(line({ siteList: listed, siteListUnread: true, sitesPublic: everyone.sitesPublic })).toBe(host);
+		expect(line({ siteList: listed })).toBe(host);
+
+		expect(setLanguagePreference("da")).toBe(true);
+		expect(line(everyone)).toBe(`Live · ${host}`);
+		expect(line(nobody)).toBe("Ikke live endnu");
+		expect(line({})).toBe(host);
+		store.dispose();
+	});
+
+	it("names an Analytics studio by what it shows, and keeps the Financial Dashboard's line", async () => {
+		const store = storeWith(
+			fakeClient({
+				listSurfaces: vi.fn(async () => [
+					summary({
+						id: "22222222-2222-4222-8222-222222222261",
+						slug: "analytics",
+						title: "Analytics",
+						archetype: "studio",
+						kind: "dashboard",
+						icon: "chart",
+						activeSessionCount: 0,
+						liveUrl: null,
+					}),
+					summary({
+						id: "22222222-2222-4222-8222-222222222262",
+						slug: "dashboard",
+						title: "Financial Dashboard",
+						kind: "dashboard",
+						icon: "chart",
+						activeSessionCount: 0,
+						liveUrl: null,
+					}),
+				]),
+				getSurfaceWorkspace: vi.fn(async () => workspace([])),
+			}),
+		);
+		await store.load();
+		const rail = new SurfaceRail(store, COMPANY, new AbortController().signal);
+		document.body.append(rail.el);
+		rail.update(undefined);
+		const line = (slug: string) =>
+			rail.el.querySelector(`.rail-surface[data-surface-slug="${slug}"] .rail-surface-sub`)?.textContent;
+		expect(line("analytics")).toBe("Sales, money & visitors");
+		expect(line("dashboard")).toBe("KPIs & cashflow");
+		expect(setLanguagePreference("da")).toBe(true);
+		rail.update(undefined);
+		expect(line("analytics")).toBe("Salg, penge og besøgende");
+		store.dispose();
+	});
+});
+
+describe("single-session change option groups", () => {
+	it("renders a mutually exclusive option list in Changes, allows unselecting all, and graduates the chosen option to Tier 2", async () => {
+		const opt1 = change(CHANGES[0], 1, "staged", {
+			title: "Broker",
+			summary: "Editorial layout",
+			optionGroupKey: "concept",
+			optionGroupTitle: "Homepage concept",
+		});
+		const opt2 = change(CHANGES[1], 2, "staged", {
+			title: "Showcase",
+			summary: "Product-led direction",
+			optionGroupKey: "concept",
+			optionGroupTitle: "Homepage concept",
+		});
+		const opt3 = change(CHANGES[2], 3, "staged", {
+			title: "Trading desk",
+			summary: "Compact market table",
+			optionGroupKey: "concept",
+			optionGroupTitle: "Homepage concept",
+		});
+		const initialSession = session([], {
+			title: "Homepage directions",
+			changes: [opt1, opt2, opt3],
+			openChangeCount: 3,
+		});
+		const graduatedSession = session([], {
+			title: "Homepage directions",
+			changes: [
+				{ ...opt1, status: "discarded" },
+				{ ...opt2, optionGroupKey: null, optionGroupTitle: null },
+				{ ...opt3, status: "discarded" },
+			],
+			openChangeCount: 1,
+		});
+		let currentSession = initialSession;
+		const setPreviewSelection = vi.fn(async (_surfaceId: string, selection: { toggledChangeIds: string[] }) => ({
+			surfaceId: SURFACE,
+			mode: "single" as const,
+			primary: previewFrame({
+				status: selection.toggledChangeIds.length > 0 ? "ready" : "live_baseline",
+				toggledChangeIds: selection.toggledChangeIds,
+			}),
+			compareFrames: [],
+		}));
+		const chooseSurfaceChangeOption = vi.fn(async () => {
+			currentSession = graduatedSession;
+			return graduatedSession;
+		});
+		const discardSurfaceOptionGroup = vi.fn(async () => {
+			currentSession = session([], {
+				title: "Homepage directions",
+				state: "discarded",
+				changes: initialSession.changes.map((item) => ({ ...item, status: "discarded" as const })),
+				openChangeCount: 0,
+			});
+			return currentSession;
+		});
+		const store = storeWith(
+			fakeClient({
+				getSurfaceWorkspace: vi.fn(async () => workspace([currentSession])),
+				setPreviewSelection,
+				chooseSurfaceChangeOption,
+				discardSurfaceOptionGroup,
+			}),
+		);
+		await store.load();
+		const view = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, "website");
+		document.body.append(view.el);
+		await flush();
+		view.update();
+
+		const drawer = view.el.querySelector<HTMLElement>(".surface-drawer")!;
+		const optionButtons = () => [...drawer.querySelectorAll<HTMLButtonElement>('[data-act="pick-option"]')];
+		expect(optionButtons()).toHaveLength(3);
+		expect(optionButtons().map((btn) => btn.getAttribute("aria-pressed"))).toEqual(["true", "false", "false"]);
+		expect(drawer.querySelector('[data-act="approve"]')).toBeNull();
+		expect(drawer.querySelector('[data-act="approve-shown"]')).toBeNull();
+		expect(drawer.querySelector<HTMLButtonElement>('[data-act="choose-option"]')?.disabled).toBe(false);
+
+		optionButtons()[1]!.click();
+		await flush();
+		view.update();
+		expect(optionButtons().map((btn) => btn.getAttribute("aria-pressed"))).toEqual(["false", "true", "false"]);
+		expect(setPreviewSelection).toHaveBeenLastCalledWith(SURFACE, {
+			toggledChangeIds: [opt2.id],
+			explorationSessionId: null,
+		});
+
+		optionButtons()[1]!.click();
+		await flush();
+		view.update();
+		expect(optionButtons().map((btn) => btn.getAttribute("aria-pressed"))).toEqual(["false", "false", "false"]);
+		expect(drawer.querySelector<HTMLButtonElement>('[data-act="choose-option"]')?.disabled).toBe(true);
+		expect(setPreviewSelection).toHaveBeenLastCalledWith(SURFACE, {
+			toggledChangeIds: [],
+			explorationSessionId: null,
+		});
+
+		optionButtons()[1]!.click();
+		await flush();
+		view.update();
+		drawer.querySelector<HTMLButtonElement>('[data-act="choose-option"]')!.click();
+		await flush();
+		view.update();
+
+		expect(chooseSurfaceChangeOption).toHaveBeenCalledWith(opt2.id);
+		expect(drawer.querySelectorAll('[data-act="pick-option"]')).toHaveLength(0);
+		const toggleSwitch = drawer.querySelector<HTMLButtonElement>('[data-act="toggle"]');
+		expect(toggleSwitch?.getAttribute("aria-checked")).toBe("true");
+		expect(drawer.querySelector('[data-act="approve"]')?.textContent).toBe("Approve");
+		expect(drawer.querySelector('[data-act="approve-shown"]')?.textContent).toContain("Approve all 1");
+
+		view.dispose();
+		store.dispose();
+
+		currentSession = initialSession;
+		const focusedStore = storeWith(
+			fakeClient({
+				getSurfaceWorkspace: vi.fn(async () => workspace([currentSession])),
+				setPreviewSelection,
+				chooseSurfaceChangeOption,
+				discardSurfaceOptionGroup,
+			}),
+		);
+		await focusedStore.load();
+		const focusedView = new SurfaceView(
+			{ store: focusedStore, mount: () => undefined, openMigration: () => undefined },
+			"website",
+		);
+		document.body.append(focusedView.el);
+		await flush();
+		focusedStore.openDrawer(SURFACE, SESSION);
+		focusedView.update();
+
+		const focusedDrawer = focusedView.el.querySelector<HTMLElement>(".surface-drawer")!;
+		expect(focusedDrawer.querySelector('[data-act="approve-all"]')).toBeNull();
+		expect(focusedDrawer.querySelectorAll('[data-act="pick-option"]')).toHaveLength(3);
+		const focusedDiscard = focusedDrawer.querySelector<HTMLButtonElement>('[data-act="discard-option-group-armed"]')!;
+		expect(focusedDiscard.textContent).toBe("Discard");
+		focusedDiscard.click();
+		await flush();
+		expect(discardSurfaceOptionGroup).not.toHaveBeenCalled();
+		const armedFocusedDiscard = focusedDrawer.querySelector<HTMLButtonElement>(
+			'[data-act="discard-option-group-armed"]',
+		)!;
+		expect(armedFocusedDiscard.textContent).toBe("Confirm");
+		expect(armedFocusedDiscard.dataset.armed).toBe("true");
+		armedFocusedDiscard.click();
+		await flush();
+		expect(discardSurfaceOptionGroup).toHaveBeenCalledWith(SESSION, "concept");
+		focusedView.dispose();
+		focusedStore.dispose();
+	});
+
+	it("keeps multiple option groups and standalone changes independent in one session until every group is resolved", async () => {
+		const s1 = change("44444444-4444-4444-8444-444444444450", 1, "staged", { title: "Fix favicon" });
+		const a1 = change("44444444-4444-4444-8444-444444444451", 2, "staged", {
+			title: "Hero A",
+			optionGroupKey: "hero",
+			optionGroupTitle: "Hero layout",
+		});
+		const a2 = change("44444444-4444-4444-8444-444444444452", 3, "staged", {
+			title: "Hero B",
+			optionGroupKey: "hero",
+			optionGroupTitle: "Hero layout",
+		});
+		const b1 = change("44444444-4444-4444-8444-444444444453", 4, "staged", {
+			title: "Pricing A",
+			optionGroupKey: "pricing",
+			optionGroupTitle: "Pricing table",
+		});
+		const b2 = change("44444444-4444-4444-8444-444444444454", 5, "staged", {
+			title: "Pricing B",
+			optionGroupKey: "pricing",
+			optionGroupTitle: "Pricing table",
+		});
+		let current = session([], { title: "Full redesign", changes: [s1, a1, a2, b1, b2], openChangeCount: 5 });
+		const setPreviewSelection = vi.fn(async (_surfaceId: string, selection: { toggledChangeIds: string[] }) => ({
+			surfaceId: SURFACE,
+			mode: "single" as const,
+			primary: previewFrame({
+				status: selection.toggledChangeIds.length > 0 ? "ready" : "live_baseline",
+				toggledChangeIds: selection.toggledChangeIds,
+			}),
+			compareFrames: [],
+		}));
+		const chooseSurfaceChangeOption = vi.fn(async (changeId: string) => {
+			const picked = current.changes.find((c) => c.id === changeId)!;
+			const nextChanges = current.changes.map((c) => {
+				if (c.id === changeId) return { ...c, optionGroupKey: null, optionGroupTitle: null };
+				if (c.optionGroupKey === picked.optionGroupKey) return { ...c, status: "discarded" as const };
+				return c;
+			});
+			current = {
+				...current,
+				changes: nextChanges,
+				openChangeCount: nextChanges.filter((c) => c.status === "staged").length,
+			};
+			return current;
+		});
+		const store = storeWith(
+			fakeClient({
+				getSurfaceWorkspace: vi.fn(async () => workspace([current])),
+				setPreviewSelection,
+				chooseSurfaceChangeOption,
+			}),
+		);
+		await store.load();
+		const view = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, "website");
+		document.body.append(view.el);
+		await flush();
+		store.openDrawer(SURFACE, SESSION);
+		view.update();
+
+		const drawer = view.el.querySelector<HTMLElement>(".surface-drawer")!;
+		expect(drawer.querySelectorAll('[data-option-group="hero"] [data-act="pick-option"]')).toHaveLength(2);
+		expect(drawer.querySelectorAll('[data-option-group="pricing"] [data-act="pick-option"]')).toHaveLength(2);
+		expect(drawer.querySelector('[data-act="approve-all"]')).toBeNull();
+		expect(store.previewSelection(SURFACE).toggledChangeIds).toEqual([s1.id, a1.id, b1.id]);
+
+		drawer.querySelector<HTMLButtonElement>(`[data-act="pick-option"][data-change="${a1.id}"]`)!.click();
+		await flush();
+		view.update();
+		expect(store.previewSelection(SURFACE).toggledChangeIds).toEqual([s1.id, b1.id]);
+
+		drawer.querySelector<HTMLButtonElement>(`[data-act="pick-option"][data-change="${a2.id}"]`)!.click();
+		await flush();
+		view.update();
+		drawer.querySelector<HTMLButtonElement>(`[data-act="choose-option"][data-change="${a2.id}"]`)!.click();
+		await flush();
+		view.update();
+		drawer.querySelector<HTMLButtonElement>(".surface-changes-toggle")!.click();
+		expect(drawer.querySelector('[data-act="approve-all"]')).toBeNull();
+		expect(store.previewSelection(SURFACE).toggledChangeIds).toEqual([s1.id, a2.id, b1.id]);
+
+		drawer.querySelector<HTMLButtonElement>(`[data-act="choose-option"][data-change="${b1.id}"]`)!.click();
+		await flush();
+		view.update();
+		expect(drawer.querySelector('[data-act="approve-all"]')?.textContent).toBe("Approve all");
+		expect(drawer.querySelector('[data-act="approve-all"]')?.getAttribute("aria-label")).toBe("Approve all");
+		expect(store.previewSelection(SURFACE).toggledChangeIds).toEqual([s1.id, a2.id, b1.id]);
+		view.dispose();
+		store.dispose();
+	});
+});
+
+describe("the rail's empty-space menu with interfaces (20260930892000)", () => {
+	it("offers the interfaces' New section in the list, never in the Agents and Members dock", async () => {
+		stubFigureMotion();
+		vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
+		const f = fixture();
+		const cofounder = { ...staff, id: id(10), displayName: "Co-Founder", templateId: "co-founder" };
+		const company = new CompanyController(f.api, profileA, userA.id);
+		company.store.set({
+			loading: false,
+			staff: [cofounder, { ...staff, id: id(11), displayName: "Strategi", role: "Strategy" }],
+			surfaceRail: {
+				layout: { schema: "qorpera.member-surface-rail/v1", order: [], sections: [] },
+				updatedAt: null,
+			},
+		});
+		const store = storeWith(undefined, {
+			companyName: "Thetaband",
+			localInteractive: true,
+			synthesize: () => ({ companyId: profileA.profileId, sites: [], pages: ["mailbox"] }),
+		});
+		await store.load();
+		attachSurfaces(company, store);
+		const container = document.createElement("aside");
+		const frame = document.createElement("div");
+		frame.className = "frame";
+		frame.append(container);
+		document.body.append(frame);
+		renderRail(container, company, {
+			profiles: [profileA],
+			user: userA,
+			route: { name: "company", profileId: profileA.profileId, section: "surface", id: "inbox" },
+			auth: new AuthController(f.cloud),
+			invitations: 0,
+			openSettings: () => {},
+			openFeedback: () => {},
+			openFriends: () => {},
+			agentActions: {},
+		});
+		const labels = () =>
+			[...document.querySelectorAll<HTMLElement>(".context-menu-item")].map((item) => item.textContent?.trim());
+		const rightClick = (target: Element) =>
+			target.dispatchEvent(
+				new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 20, clientY: 20 }),
+			);
+
+		rightClick(container.querySelector(".rail-surfaces")!);
+		expect(labels()).toContain("New section");
+		openMenu()?.close();
+		await flush();
+
+		rightClick(container.querySelector(".rail-dock")!);
+		expect(labels()).not.toContain("New section");
+		openMenu()?.close();
+		await flush();
+		company.stop();
+		store.dispose();
+	});
+});
+
+describe("seeded ops surface sidepanel", () => {
+	const FILES_ID = "22222222-2222-4222-8222-222222222261";
+	const INBOX_ID = "22222222-2222-4222-8222-222222222262";
+	const INBOX_SESSION = "33333333-3333-4333-8333-333333333361";
+	const HISTORY_SESSION = "33333333-3333-4333-8333-333333333362";
+
+	it("never jumps out on seeded ops surfaces when another surface opened the panel, and always lets an open panel toggle off", async () => {
+		stubFigureMotion();
+		const website = summary();
+		const files = summary({
+			id: FILES_ID,
+			slug: "files",
+			title: "Files",
+			group: "operations",
+			archetype: "ops",
+			kind: "files",
+			icon: "drawers",
+			sourceKind: "native_ops",
+			previewMode: "none",
+			siteSlug: null,
+			liveUrl: null,
+		});
+		const inbox = summary({
+			id: INBOX_ID,
+			slug: "inbox",
+			title: "Inbox",
+			group: "operations",
+			archetype: "ops",
+			kind: "inbox",
+			icon: "mail",
+			sourceKind: "native_ops",
+			previewMode: "none",
+			siteSlug: null,
+			liveUrl: null,
+			activeSessionCount: 1,
+			pendingChangeCount: 1,
+		});
+		const websiteSession = session(["staged"], { id: SESSION, surfaceId: website.id });
+		const inboxChange = change(CHANGES[1], 1, "staged", { kind: "ops_action", title: "Send follow-up" });
+		const inboxSession = session(["staged"], {
+			id: INBOX_SESSION,
+			surfaceId: inbox.id,
+			title: "Draft follow-up",
+			changes: [inboxChange],
+		});
+		const filesHistory = session([], {
+			id: HISTORY_SESSION,
+			surfaceId: files.id,
+			state: "completed",
+			title: "Sorted Q3 folder",
+			changes: [],
+		});
+		let inboxActive: SurfaceSession[] = [inboxSession];
+		const client = fakeClient({
+			listSurfaces: vi.fn(async () => [website, inbox, files]),
+			getSurfaceWorkspace: vi.fn(async (surfaceId: string) => {
+				if (surfaceId === files.id) return workspace([], { surface: files, recentHistory: [filesHistory] });
+				if (surfaceId === inbox.id) return workspace(inboxActive, { surface: inbox });
+				return workspace([websiteSession], { surface: website });
+			}),
+			discardSurfaceChange: vi.fn(async () => {
+				inboxActive = [];
+				const discarded: SurfaceSession = {
+					...inboxSession,
+					state: "discarded",
+					changes: [{ ...inboxChange, status: "discarded" }],
+					openChangeCount: 0,
+					closedAt: "2026-11-25T01:00:00Z",
+				};
+				return discarded;
+			}),
+		});
+		const store = storeWith(client);
+		await store.load();
+
+		const websiteView = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, "website");
+		document.body.append(websiteView.el);
+		await flush();
+		websiteView.update();
+
+		store.openDrawer(website.id, websiteSession.id);
+		websiteView.update();
+		websiteView.el.querySelector<HTMLButtonElement>('.surface-drawer [data-act="back-overview"]')!.click();
+		websiteView.update();
+		expect(store.state.previewPanel).toBe("auto");
+		expect(websiteView.el.querySelector(".surface-drawer.is-open.is-overview")).not.toBeNull();
+
+		websiteView.el.querySelector<HTMLButtonElement>('[data-act="toggle-panel"]')!.click();
+		websiteView.update();
+		websiteView.el.querySelector<HTMLButtonElement>('[data-act="toggle-panel"]')!.click();
+		websiteView.update();
+		expect(store.state.previewPanel).toBe("open");
+		websiteView.dispose();
+
+		const filesView = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, "files");
+		document.body.append(filesView.el);
+		await flush();
+		filesView.update();
+		const filesToggle = filesView.el.querySelector<HTMLButtonElement>('[data-act="toggle-panel"]')!;
+		expect(filesView.el.classList.contains("has-drawer")).toBe(false);
+		expect(filesView.el.querySelector(".surface-drawer.is-open")).toBeNull();
+		expect(filesToggle.hidden).toBe(true);
+
+		store.openDrawer(files.id, filesHistory.id);
+		filesView.update();
+		expect(filesView.el.classList.contains("has-drawer")).toBe(true);
+		expect(filesView.el.querySelector(".surface-drawer.is-open")).not.toBeNull();
+		expect(filesToggle.hidden).toBe(false);
+
+		filesToggle.click();
+		filesView.update();
+		expect(filesView.el.classList.contains("has-drawer")).toBe(false);
+		expect(filesView.el.querySelector(".surface-drawer.is-open")).toBeNull();
+		expect(filesToggle.hidden).toBe(true);
+		expect(store.state.previewPanel).toBe("open");
+		filesView.dispose();
+
+		const inboxView = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, "inbox");
+		document.body.append(inboxView.el);
+		await flush();
+		inboxView.update();
+		const inboxToggle = inboxView.el.querySelector<HTMLButtonElement>('[data-act="toggle-panel"]')!;
+		expect(inboxView.el.classList.contains("has-drawer")).toBe(false);
+		expect(inboxView.el.querySelector(".surface-drawer.is-open")).toBeNull();
+		expect(inboxToggle.hidden).toBe(false);
+
+		inboxToggle.click();
+		inboxView.update();
+		expect(inboxView.el.classList.contains("has-drawer")).toBe(true);
+		expect(inboxView.el.querySelector(".surface-drawer.is-open.is-overview")).not.toBeNull();
+		expect(inboxToggle.hidden).toBe(false);
+
+		inboxToggle.click();
+		inboxView.update();
+		expect(inboxView.el.classList.contains("has-drawer")).toBe(false);
+		expect(inboxView.el.querySelector(".surface-drawer.is-open")).toBeNull();
+		expect(store.state.previewPanel).toBe("open");
+
+		inboxToggle.click();
+		inboxView.update();
+		expect(inboxView.el.querySelector(".surface-drawer.is-open.is-overview")).not.toBeNull();
+		await store.discardChange(inboxSession.id, inboxChange.id);
+		await flush();
+		inboxView.update();
+		expect(inboxView.el.classList.contains("has-drawer")).toBe(false);
+		expect(inboxView.el.querySelector(".surface-drawer.is-open")).toBeNull();
+		expect(store.state.opsPanelSurfaceId).toBeUndefined();
+		expect(inboxToggle.hidden).toBe(true);
+
+		inboxView.dispose();
+		store.dispose();
+	});
+
+	it("handles back-to-overview and leaving on an ops surface without sticking an empty panel open", async () => {
+		stubFigureMotion();
+		const inbox = summary({
+			id: INBOX_ID,
+			slug: "inbox",
+			title: "Inbox",
+			group: "operations",
+			archetype: "ops",
+			kind: "inbox",
+			icon: "mail",
+			sourceKind: "native_ops",
+			previewMode: "none",
+			siteSlug: null,
+			liveUrl: null,
+			activeSessionCount: 1,
+		});
+		const heldSession = session([], {
+			id: INBOX_SESSION,
+			surfaceId: inbox.id,
+			state: "ready",
+			hasActiveChat: true,
+			title: "Held follow-up",
+			changes: [change(CHANGES[1], 1, "merged", { kind: "ops_action", title: "Sent follow-up" })],
+		});
+		const secondSession = session(["staged"], {
+			id: HISTORY_SESSION,
+			surfaceId: inbox.id,
+			title: "Second follow-up",
+			changes: [change(CHANGES[2], 1, "staged", { kind: "ops_action", title: "Draft reply" })],
+		});
+		let active: SurfaceSession[] = [heldSession, secondSession];
+		const store = storeWith(
+			fakeClient({
+				listSurfaces: vi.fn(async () => [inbox]),
+				getSurfaceWorkspace: vi.fn(async () => workspace(active, { surface: inbox })),
+				setSessionChatOpen: vi.fn(async (_id: string, open: boolean) => ({ ...heldSession, hasActiveChat: open })),
+			}),
+		);
+		await store.load();
+
+		const view = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, "inbox");
+		document.body.append(view.el);
+		await flush();
+		view.update();
+
+		store.openDrawer(inbox.id, heldSession.id);
+		view.update();
+		view.el.querySelector<HTMLButtonElement>('.surface-drawer [data-act="back-overview"]')!.click();
+		view.update();
+		expect(view.el.querySelector(".surface-drawer.is-open.is-overview")).not.toBeNull();
+		expect(store.state.previewPanel).toBe("auto");
+		expect(store.state.opsPanelSurfaceId).toBe(inbox.id);
+
+		view.deactivate();
+		expect(store.state.opsPanelSurfaceId).toBeUndefined();
+		view.dispose();
+
+		active = [heldSession];
+		const secondView = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, "inbox");
+		document.body.append(secondView.el);
+		await flush();
+		secondView.update();
+		expect(secondView.el.querySelector(".surface-drawer.is-open")).toBeNull();
+
+		store.openDrawer(inbox.id, heldSession.id);
+		secondView.update();
+		expect(secondView.el.querySelector(".surface-drawer.is-open")).not.toBeNull();
+		secondView.el.querySelector<HTMLButtonElement>('.surface-drawer [data-act="back-overview"]')!.click();
+		secondView.update();
+		expect(secondView.el.querySelector(".surface-drawer.is-open")).toBeNull();
+		expect(secondView.el.querySelector<HTMLButtonElement>('[data-act="toggle-panel"]')!.hidden).toBe(true);
+
+		secondView.dispose();
+		store.dispose();
+	});
+});
+
+describe("scheduled agent and working hub right-click menus", () => {
+	const PULSE_ID = "88888888-8888-4888-8888-888888888811";
+	const LEGACY_ID = "88888888-8888-4888-8888-888888888812";
+	const LEGACY_KEY = "88888888-8888-4888-8888-888888888813";
+	const TEAMMATE_ID = "99999999-9999-4999-8999-999999999902";
+	const EXPLORATION_ID = "88888888-8888-4888-8888-888888888814";
+	const VARIANT_ID = "33333333-3333-4333-8333-333333333315";
+
+	const pulse = {
+		id: PULSE_ID,
+		key: "cofounder-pulse",
+		title: "Co-Founder Pulse",
+		prompt: "Morning review",
+		scheduleSummary: "Every morning · 09:00",
+		targetSurfaceSlug: null,
+		outputMode: "decision_card" as const,
+		enabled: true,
+		status: "idle" as const,
+		lastRunAt: null,
+		lastOutcomeSummary: null,
+		nextRunAt: null,
+		ownable: true,
+		ownerUserId: userA.id,
+		offer: null,
+	};
+	const legacy = {
+		id: LEGACY_ID,
+		key: LEGACY_KEY,
+		title: "Daglig plan for Brooks",
+		prompt: "Plan",
+		scheduleSummary: "schedule",
+		targetSurfaceSlug: null,
+		outputMode: "surface_session" as const,
+		enabled: false,
+		status: "paused" as const,
+		lastRunAt: null,
+		lastOutcomeSummary: null,
+		nextRunAt: null,
+		ownable: false,
+		ownerUserId: null,
+		offer: null,
+	};
+
+	const menuLabels = () =>
+		[...document.querySelectorAll<HTMLElement>(".context-menu-item .context-menu-label")].map((item) =>
+			item.textContent?.trim(),
+		);
+	const menuItem = (label: string) =>
+		[...document.querySelectorAll<HTMLElement>(".context-menu-item")].find(
+			(item) => item.querySelector(".context-menu-label")?.textContent?.trim() === label,
+		);
+	const rightClick = (target: Element) => {
+		const event = new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 20, clientY: 20 });
+		target.dispatchEvent(event);
+		return event;
+	};
+
+	async function setupRail(
+		options: {
+			role?: "owner" | "admin" | "contributor" | "viewer";
+			teammates?: boolean;
+			failLegacyRename?: boolean;
+			failLegacyDelete?: boolean;
+			withWorking?: boolean;
+		} = {},
+	) {
+		stubFigureMotion();
+		vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
+		const dialogProto = HTMLDialogElement.prototype;
+		dialogProto.showModal ??= function (this: HTMLDialogElement) {
+			this.open = true;
+		};
+		dialogProto.close ??= function (this: HTMLDialogElement) {
+			this.open = false;
+		};
+		const role = options.role ?? "owner";
+		const f = fixture();
+		const cofounder = { ...staff, id: id(10), displayName: "Co-Founder", templateId: "co-founder" };
+		const company = new CompanyController(f.api, profileA, userA.id);
+		const members = [
+			{
+				userId: userA.id,
+				email: userA.email!,
+				displayName: "Jonas Krüger",
+				role,
+				joinedAt: "2026-09-01T00:00:00.000Z",
+				lastSeenAt: null,
+			},
+			...(options.teammates
+				? [
+						{
+							userId: TEAMMATE_ID,
+							email: "anna@example.invalid",
+							displayName: "Anna Lind",
+							role: "admin" as const,
+							joinedAt: "2026-09-01T00:00:00.000Z",
+							lastSeenAt: null,
+						},
+					]
+				: []),
+		];
+		company.store.set({
+			loading: false,
+			staff: [cofounder],
+			team: {
+				profileId: profileA.profileId,
+				role,
+				capabilities: {
+					read: true,
+					write: role !== "viewer",
+					authorize: role === "owner" || role === "admin",
+					manageMembers: role === "owner",
+				},
+				members,
+				invitations: [],
+			},
+		});
+		const website = summary();
+		const runningSession = session(["staged"], {
+			id: SESSION,
+			surfaceId: website.id,
+			title: "Hero refresh",
+			state: "running",
+		});
+		const variantSession = session(["staged"], {
+			id: VARIANT_ID,
+			surfaceId: website.id,
+			title: "Option A",
+			explorationId: EXPLORATION_ID,
+			state: "ready",
+		});
+		const exploration = {
+			id: EXPLORATION_ID,
+			surfaceId: website.id,
+			title: "Pricing directions",
+			status: "open" as const,
+			chosenSessionId: null,
+			variantSessionIds: [VARIANT_ID],
+			createdAt: "2026-11-26T00:00:00Z",
+			resolvedAt: null,
+		};
+		const updateAutomation = vi.fn(async (autoId: string, patch: { title?: string }) => ({
+			...pulse,
+			id: autoId,
+			title: patch.title ?? pulse.title,
+		}));
+		const deleteAutomation = vi.fn(async () => true);
+		const renameLegacyRoutine = vi.fn(async () => {
+			if (options.failLegacyRename) throw new Error("boom");
+		});
+		const deleteLegacyRoutine = vi.fn(async () => {
+			if (options.failLegacyDelete) throw new Error("boom");
+		});
+		const discardSurfaceSession = vi.fn(async (sessionId: string) => ({
+			...runningSession,
+			id: sessionId,
+			state: "discarded" as const,
+		}));
+		const discardExploration = vi.fn(async () => undefined);
+		const store = storeWith(
+			fakeClient({
+				listSurfaces: vi.fn(async () => [website]),
+				listAutomations: vi.fn(async () => [pulse, legacy]),
+				getSurfaceWorkspace: vi.fn(async () =>
+					workspace(options.withWorking ? [runningSession, variantSession] : [], {
+						surface: website,
+						explorations: options.withWorking ? [exploration] : [],
+					}),
+				),
+				updateAutomation,
+				deleteAutomation,
+				discardSurfaceSession,
+				discardExploration,
+			}),
+			{ renameLegacyRoutine, deleteLegacyRoutine },
+		);
+		await store.load();
+		if (options.withWorking) await store.openSurface(website.slug);
+		attachSurfaces(company, store);
+		const container = document.createElement("aside");
+		const frame = document.createElement("div");
+		frame.className = "frame";
+		frame.append(container);
+		document.body.append(frame);
+		const render = () =>
+			renderRail(container, company, {
+				profiles: [profileA],
+				user: userA,
+				route: { name: "company", profileId: profileA.profileId, section: "surface", id: website.slug },
+				auth: new AuthController(f.cloud),
+				invitations: 0,
+				openSettings: () => {},
+				openFeedback: () => {},
+				openFriends: () => {},
+				agentActions: {},
+			});
+		render();
+		store.store.subscribe(render);
+		company.store.subscribe(render);
+		return {
+			company,
+			store,
+			container,
+			updateAutomation,
+			deleteAutomation,
+			renameLegacyRoutine,
+			deleteLegacyRoutine,
+			discardSurfaceSession,
+			discardExploration,
+			dispose() {
+				openMenu()?.close();
+				company.stop();
+				store.dispose();
+				frame.remove();
+			},
+		};
+	}
+
+	it("opens Rename, Copy ID, and Delete on both surface automations and legacy routines in a one-member company", async () => {
+		const writeText = vi.fn(async () => undefined);
+		Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+		const ctx = await setupRail();
+		try {
+			const pulseRow = ctx.container.querySelector<HTMLElement>(`[data-scheduled-agent="${PULSE_ID}"]`)!;
+			const pulseButton = pulseRow.querySelector<HTMLElement>(".rail-agent-hub-row")!;
+			const pulseEvent = rightClick(pulseButton);
+			expect(pulseEvent.defaultPrevented).toBe(true);
+			expect(pulseButton.classList.contains("menu-open")).toBe(true);
+			expect(menuLabels()).toEqual(["Rename", "Copy ID", "Delete"]);
+
+			menuItem("Copy ID")!.click();
+			await flush();
+			expect(writeText).toHaveBeenCalledWith(PULSE_ID);
+
+			rightClick(pulseButton);
+			menuItem("Rename")!.click();
+			await flush();
+			const input = document.querySelector<HTMLInputElement>(".name-dialog-input")!;
+			expect(input.value).toBe("Co-Founder Pulse");
+			input.value = "Daily Pulse";
+			input.dispatchEvent(new Event("input", { bubbles: true }));
+			document
+				.querySelector<HTMLFormElement>(".name-dialog")!
+				.dispatchEvent(new Event("submit", { cancelable: true }));
+			await flush();
+			expect(ctx.updateAutomation).toHaveBeenCalledWith(PULSE_ID, { title: "Daily Pulse" });
+			expect(ctx.container.querySelector(`[data-scheduled-agent="${PULSE_ID}"] strong`)?.textContent).toBe(
+				"Daily Pulse",
+			);
+
+			const legacyRow = ctx.container.querySelector<HTMLElement>(`[data-scheduled-agent="${LEGACY_ID}"]`)!;
+			const legacyEvent = rightClick(legacyRow);
+			expect(legacyEvent.defaultPrevented).toBe(true);
+			expect(menuLabels()).toEqual(["Rename", "Copy ID", "Delete"]);
+
+			menuItem("Rename")!.click();
+			await flush();
+			const legacyInput = document.querySelector<HTMLInputElement>(".name-dialog-input")!;
+			legacyInput.value = "Ny plan for Brooks";
+			legacyInput.dispatchEvent(new Event("input", { bubbles: true }));
+			document
+				.querySelector<HTMLFormElement>(".name-dialog")!
+				.dispatchEvent(new Event("submit", { cancelable: true }));
+			await flush();
+			expect(ctx.renameLegacyRoutine).toHaveBeenCalledWith(
+				LEGACY_ID,
+				LEGACY_KEY,
+				"Ny plan for Brooks",
+				expect.any(AbortSignal),
+			);
+			expect(ctx.container.querySelector(`[data-scheduled-agent="${LEGACY_ID}"] strong`)?.textContent).toBe(
+				"Ny plan for Brooks",
+			);
+
+			rightClick(ctx.container.querySelector(`[data-scheduled-agent="${LEGACY_ID}"]`)!);
+			menuItem("Delete")!.click();
+			await flush();
+			const dialog = document.querySelector<HTMLElement>('[role="alertdialog"]')!;
+			expect(dialog.querySelector("p")?.textContent).toBe(
+				"Delete Ny plan for Brooks? It is removed for everyone in the company.",
+			);
+			[...dialog.querySelectorAll<HTMLButtonElement>("button")].find((btn) => btn.textContent === "Cancel")!.click();
+			await flush();
+			expect(ctx.deleteLegacyRoutine).not.toHaveBeenCalled();
+
+			rightClick(ctx.container.querySelector(`[data-scheduled-agent="${LEGACY_ID}"]`)!);
+			menuItem("Delete")!.click();
+			await flush();
+			const confirmDelete = [...document.querySelectorAll<HTMLButtonElement>('[role="alertdialog"] button')].find(
+				(btn) => btn.textContent === "Delete",
+			)!;
+			confirmDelete.click();
+			await flush();
+			expect(ctx.deleteLegacyRoutine).toHaveBeenCalledWith(LEGACY_ID, LEGACY_KEY, expect.any(AbortSignal));
+			expect(ctx.container.querySelector(`[data-scheduled-agent="${LEGACY_ID}"]`)).toBeNull();
+		} finally {
+			ctx.dispose();
+		}
+	});
+
+	it("preserves ownership transfer above Rename/Copy ID/Delete, respects member roles, reports errors, and supports sheet Delete", async () => {
+		const multi = await setupRail({ teammates: true });
+		try {
+			rightClick(multi.container.querySelector(`[data-scheduled-agent="${PULSE_ID}"]`)!);
+			expect(menuLabels()).toEqual(["Hand to Anna", "Rename", "Copy ID", "Delete"]);
+			openMenu()?.close();
+			await flush();
+
+			multi.container
+				.querySelector<HTMLButtonElement>(`[data-scheduled-agent="${PULSE_ID}"] .rail-agent-hub-row`)!
+				.click();
+			await vi.waitFor(() => expect(document.querySelector(".surface-schedule-sheet")).not.toBeNull());
+			const sheetDelete = [...document.querySelectorAll<HTMLButtonElement>(".surface-schedule-sheet button")].find(
+				(btn) => btn.textContent === "Delete",
+			)!;
+			sheetDelete.click();
+			await flush();
+			expect(document.querySelector(".surface-schedule-sheet")).toBeNull();
+			expect(document.querySelector('[role="alertdialog"]')).not.toBeNull();
+			[...document.querySelectorAll<HTMLButtonElement>('[role="alertdialog"] button')]
+				.find((btn) => btn.textContent === "Delete")!
+				.click();
+			await flush();
+			expect(multi.deleteAutomation).toHaveBeenCalledWith(PULSE_ID);
+		} finally {
+			multi.dispose();
+		}
+
+		const contributor = await setupRail({ role: "contributor" });
+		try {
+			rightClick(contributor.container.querySelector(`[data-scheduled-agent="${PULSE_ID}"]`)!);
+			expect(menuLabels()).toEqual(["Rename", "Copy ID", "Delete"]);
+			openMenu()?.close();
+			await flush();
+
+			rightClick(contributor.container.querySelector(`[data-scheduled-agent="${LEGACY_ID}"]`)!);
+			expect(menuLabels()).toEqual(["Copy ID"]);
+		} finally {
+			contributor.dispose();
+		}
+
+		const viewer = await setupRail({ role: "viewer" });
+		try {
+			rightClick(viewer.container.querySelector(`[data-scheduled-agent="${PULSE_ID}"]`)!);
+			expect(menuLabels()).toEqual(["Copy ID"]);
+		} finally {
+			viewer.dispose();
+		}
+
+		Object.defineProperty(navigator, "clipboard", {
+			value: { writeText: vi.fn(async () => Promise.reject(new Error("denied"))) },
+			configurable: true,
+		});
+		const failing = await setupRail({ failLegacyRename: true, failLegacyDelete: true });
+		try {
+			rightClick(failing.container.querySelector(`[data-scheduled-agent="${LEGACY_ID}"]`)!);
+			menuItem("Copy ID")!.click();
+			await flush();
+			expect(failing.company.store.get().railError).toBe("The ID could not be copied.");
+
+			rightClick(failing.container.querySelector(`[data-scheduled-agent="${LEGACY_ID}"]`)!);
+			menuItem("Rename")!.click();
+			await flush();
+			const input = document.querySelector<HTMLInputElement>(".name-dialog-input")!;
+			input.value = "Will Fail";
+			input.dispatchEvent(new Event("input", { bubbles: true }));
+			document
+				.querySelector<HTMLFormElement>(".name-dialog")!
+				.dispatchEvent(new Event("submit", { cancelable: true }));
+			await flush();
+			expect(failing.company.store.get().railError).toBe("Daglig plan for Brooks could not be renamed.");
+
+			rightClick(failing.container.querySelector(`[data-scheduled-agent="${LEGACY_ID}"]`)!);
+			menuItem("Delete")!.click();
+			await flush();
+			[...document.querySelectorAll<HTMLButtonElement>('[role="alertdialog"] button')]
+				.find((btn) => btn.textContent === "Delete")!
+				.click();
+			await flush();
+			expect(failing.company.store.get().railError).toBe("Daglig plan for Brooks could not be deleted.");
+		} finally {
+			failing.dispose();
+		}
+	});
+
+	it("opens Copy ID and Remove on working sessions and explorations in the Agents hub", async () => {
+		const writeText = vi.fn(async () => undefined);
+		Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+		const ctx = await setupRail({ withWorking: true });
+		try {
+			const sessionRow = ctx.container.querySelector<HTMLElement>(`[data-hub-session="${SESSION}"]`)!;
+			expect(rightClick(sessionRow).defaultPrevented).toBe(true);
+			expect(menuLabels()).toEqual(["Copy ID", "Remove"]);
+			menuItem("Copy ID")!.click();
+			await flush();
+			expect(writeText).toHaveBeenCalledWith(SESSION);
+
+			rightClick(sessionRow);
+			menuItem("Remove")!.click();
+			await flush();
+			expect(document.querySelector('[role="alertdialog"] p')?.textContent).toBe(
+				"Remove Hero refresh? The agent stops and its unapproved changes are dropped.",
+			);
+			[...document.querySelectorAll<HTMLButtonElement>('[role="alertdialog"] button')]
+				.find((btn) => btn.textContent === "Remove")!
+				.click();
+			await flush();
+			expect(ctx.discardSurfaceSession).toHaveBeenCalledWith(SESSION);
+
+			const explorationRow = ctx.container.querySelector<HTMLElement>(`[data-hub-exploration="${EXPLORATION_ID}"]`)!;
+			expect(rightClick(explorationRow).defaultPrevented).toBe(true);
+			expect(menuLabels()).toEqual(["Copy ID", "Remove"]);
+			menuItem("Copy ID")!.click();
+			await flush();
+			expect(writeText).toHaveBeenCalledWith(EXPLORATION_ID);
+
+			rightClick(explorationRow);
+			menuItem("Remove")!.click();
+			await flush();
+			expect(document.querySelector('[role="alertdialog"] p')?.textContent).toBe(
+				"Remove Pricing directions? Its unapproved changes are dropped.",
+			);
+			[...document.querySelectorAll<HTMLButtonElement>('[role="alertdialog"] button')]
+				.find((btn) => btn.textContent === "Remove")!
+				.click();
+			await flush();
+			expect(ctx.discardExploration).toHaveBeenCalledWith(EXPLORATION_ID);
+		} finally {
+			ctx.dispose();
+		}
 	});
 });

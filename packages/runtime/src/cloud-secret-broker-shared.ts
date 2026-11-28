@@ -1,3 +1,4 @@
+import { parseRecord, UUID_PATTERN as UUID } from "@qorpera/contracts";
 import { withAbortScope, withAbortScopes } from "./abort-scope.ts";
 import { CloudBankSyncs, logBankSyncPass } from "./cloud-bank-sync.ts";
 import type { ChatGptPlanOAuth } from "./cloud-chatgpt-plan.ts";
@@ -19,6 +20,7 @@ import {
 import { CloudDigitalPostSyncs, logDigitalPostSyncPass } from "./cloud-digital-post-sync.ts";
 import { CloudEventVerifications, logEventVerificationPass } from "./cloud-event-verification.ts";
 import { CloudGeminiKeyVault } from "./cloud-gemini-key-vault.ts";
+import { CloudGmailMailboxes, type GmailMailboxClient, logGmailMailboxPass } from "./cloud-gmail-mailbox.ts";
 import type { ModelLoginSignInHelper } from "./cloud-model-login-sign-in.ts";
 import { CloudModelLoginUpkeep } from "./cloud-model-login-upkeep.ts";
 import {
@@ -57,7 +59,6 @@ import type { DigitalPostPdfTextReader } from "./digital-post-pdf-text.ts";
  * accounts and switches off the older logins they replaced, whatever the number of companies.
  */
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const KEY_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 /** A company the list does not know yet is looked up again at most this often. */
 const MISSING_LOOKUP_MS = 2000;
@@ -94,11 +95,7 @@ interface Served {
 	readonly verifications: CloudEventVerifications;
 	readonly bankSyncs: CloudBankSyncs | undefined;
 	readonly digitalPostSyncs: CloudDigitalPostSyncs | undefined;
-}
-
-function record(value: unknown, label: string): Record<string, unknown> {
-	if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`${label} is invalid`);
-	return value as Record<string, unknown>;
+	readonly gmailMailboxes: CloudGmailMailboxes | undefined;
 }
 
 function company(value: unknown): string {
@@ -107,7 +104,7 @@ function company(value: unknown): string {
 }
 
 function servedEntry(value: unknown): { companyId: string; authorityId: string; keyId: string } {
-	const input = record(value, "Shared vault company");
+	const input = parseRecord(value, "Shared vault company");
 	if (typeof input.keyId !== "string" || !KEY_ID.test(input.keyId)) throw new Error("Shared vault company is invalid");
 	return { companyId: company(input.companyId), authorityId: company(input.authorityId), keyId: input.keyId };
 }
@@ -130,6 +127,7 @@ type SharedVaultPrincipal = Pick<
 	PostgresCloudSecretBrokerPrincipal,
 	"companies" | "register" | "authority" | "eventVerificationsDue" | "bankSyncsDue" | "digitalPostSyncsDue"
 > &
+	Partial<Pick<PostgresCloudSecretBrokerPrincipal, "googleMailboxesDue">> &
 	Partial<AccountModelLoginAuthority> &
 	Partial<ClaudeLoginRenewalAuthority>;
 
@@ -200,6 +198,7 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 	readonly #bank: Pick<EnableBankingClient, "balances" | "transactions"> | undefined;
 	readonly #digitalPost: Pick<DigitalPostClient, "available" | "letter" | "receipt"> | undefined;
 	readonly #digitalPostPdfText: DigitalPostPdfTextReader | undefined;
+	readonly #gmailMailbox: Pick<GmailMailboxClient, "api"> | undefined;
 	readonly #refreshEveryMs: number;
 	readonly #collectEveryMs: number;
 	readonly #sweepEveryMs: number;
@@ -208,6 +207,7 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 	readonly #verifyEveryMs: number;
 	readonly #bankEveryMs: number;
 	readonly #digitalPostEveryMs: number;
+	readonly #gmailEveryMs: number;
 	readonly #now: () => number;
 	readonly #served = new Map<string, Served>();
 	readonly #signingIn = new Map<string, number>();
@@ -226,6 +226,10 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 	readonly #timers = new Set<ReturnType<typeof setTimeout>>();
 	#running = new Set<Promise<void>>();
 	readonly #closing = new AbortController();
+	readonly #wake: { subscribe(listener: () => void): () => void } | undefined;
+	#unsubscribeWake: (() => void) | undefined;
+	#wokenRefresh = false;
+	#wakeAgain = false;
 	#started = false;
 	#closed = false;
 
@@ -246,6 +250,7 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 		digitalPost?: Pick<DigitalPostClient, "available" | "letter" | "receipt">;
 		/** Reads PDF-only letters' text; absent, they are kept without it. */
 		digitalPostPdfText?: DigitalPostPdfTextReader;
+		gmailMailbox?: Pick<GmailMailboxClient, "api">;
 		refreshEveryMs?: number;
 		collectEveryMs?: number;
 		sweepEveryMs?: number;
@@ -254,6 +259,8 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 		verifyEveryMs?: number;
 		bankEveryMs?: number;
 		digitalPostEveryMs?: number;
+		gmailEveryMs?: number;
+		wake?: { subscribe(listener: () => void): () => void };
 		now?: () => number;
 	}) {
 		this.#principal = options.principal;
@@ -266,6 +273,7 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 		this.#bank = options.bank;
 		this.#digitalPost = options.digitalPost;
 		this.#digitalPostPdfText = options.digitalPostPdfText;
+		this.#gmailMailbox = options.gmailMailbox;
 		this.#refreshEveryMs = options.refreshEveryMs ?? 10_000;
 		this.#collectEveryMs = options.collectEveryMs ?? 2000;
 		this.#sweepEveryMs = options.sweepEveryMs ?? 30_000;
@@ -274,6 +282,8 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 		this.#verifyEveryMs = options.verifyEveryMs ?? 5000;
 		this.#bankEveryMs = options.bankEveryMs ?? 60_000;
 		this.#digitalPostEveryMs = options.digitalPostEveryMs ?? 60_000;
+		this.#gmailEveryMs = options.gmailEveryMs ?? 60_000;
+		this.#wake = options.wake;
 		this.#now = options.now ?? Date.now;
 		const account = this.#account;
 		const helper = this.#helper;
@@ -403,7 +413,7 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 	}
 
 	async #refresh(signal: AbortSignal, generation: number): Promise<void> {
-		const answer = record(await this.#principal.companies(signal), "Shared vault companies");
+		const answer = parseRecord(await this.#principal.companies(signal), "Shared vault companies");
 		if (
 			answer.schema !== "qorpera.broker-principal-companies/v1" ||
 			!Array.isArray(answer.registered) ||
@@ -422,7 +432,7 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 				// Out of time: the next refresh registers the rest.
 				if (signal.aborted || generation !== this.#refreshGeneration) break;
 				try {
-					const done = record(
+					const done = parseRecord(
 						await this.#principal.register(company(waiting), signal),
 						"Shared vault registration",
 					);
@@ -473,6 +483,7 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 			...(helper ? { renewer: helper } : {}),
 			...(plan ? { chatGptPlan: plan } : {}),
 		});
+		const renewer = this.#claudeRenewer;
 		const usage = new CloudModelLoginUsage({
 			authority,
 			keyring: this.#keyring,
@@ -484,6 +495,7 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 						},
 					}
 				: {}),
+			...(renewer ? { renewClaude: (claudeLoginId: string) => renewer.checkForRun(claudeLoginId, "read") } : {}),
 		});
 		return {
 			authorityId: entry.authorityId,
@@ -530,7 +542,24 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 						...(this.#digitalPostPdfText ? { pdfText: this.#digitalPostPdfText } : {}),
 					})
 				: undefined,
+			gmailMailboxes: this.#gmailMailbox
+				? new CloudGmailMailboxes({ authority, keyring: this.#keyring, gmail: this.#gmailMailbox })
+				: undefined,
 		};
+	}
+
+	async #forEachBounded<T>(items: readonly T[], run: (item: T) => Promise<void>, limit = 4): Promise<void> {
+		if (items.length === 0 || this.#closed) return;
+		let index = 0;
+		const workers = Math.min(limit, items.length);
+		await Promise.all(
+			Array.from({ length: workers }, async () => {
+				while (!this.#closed && index < items.length) {
+					const item = items[index++]!;
+					await run(item);
+				}
+			}),
+		);
 	}
 
 	/** Finished sign-ins: every pass for a company whose member is signing in, every sweep for all. */
@@ -539,11 +568,12 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 		const sweep = now - this.#lastSweep >= this.#sweepEveryMs;
 		if (sweep) this.#lastSweep = now;
 		for (const [companyId, until] of this.#signingIn) if (until <= now) this.#signingIn.delete(companyId);
-		for (const served of this.#served.values()) {
-			if (this.#closed) return;
-			const signIns = served.scope.modelLoginSignIns;
-			if (signIns && (sweep || this.#signingIn.has(served.scope.companyId))) await signIns.collect();
-		}
+		const due = [...this.#served.values()].filter(
+			(served) => served.scope.modelLoginSignIns && (sweep || this.#signingIn.has(served.scope.companyId)),
+		);
+		await this.#forEachBounded(due, async (served) => {
+			if (this.#served.get(served.scope.companyId) === served) await served.scope.modelLoginSignIns?.collect();
+		});
 	}
 
 	/** The account pass, then each company's upkeep pass in turn (accounts, switch-off, idle renewals). */
@@ -555,11 +585,10 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 					`Claude login upkeep: the idle pass stopped on an error (class: ${cloudVaultFailureClass(error)}); the next pass tries again.`,
 				);
 			});
-		for (const served of [...this.#served.values()]) {
-			if (this.#closed) return;
+		await this.#forEachBounded([...this.#served.values()], async (served) => {
 			// A company dropped since the pass began is not worked on.
 			if (this.#served.get(served.scope.companyId) === served) await served.upkeep.pass();
-		}
+		});
 	}
 
 	/** Each company's queued connector tokens in turn. */
@@ -579,7 +608,7 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 		// Under a scope of its own: the vault's closing signal lasts as long as the process (abort-scope.ts).
 		return withAbortScope(this.#closing.signal, async (signal) => {
 			if (this.#closed) return;
-			const answer = record(
+			const answer = parseRecord(
 				await withAbortScopes(
 					[signal],
 					(dueSignal) => this.#principal.eventVerificationsDue(dueSignal),
@@ -593,11 +622,10 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 				answer.companyIds.length > 1000
 			)
 				throw new Error("Shared vault event verifications are invalid");
-			for (const companyId of new Set(answer.companyIds.map(company))) {
-				if (this.#closed) return;
+			await this.#forEachBounded([...new Set(answer.companyIds.map(company))], async (companyId) => {
 				const served = this.#served.get(companyId);
 				if (served) await logEventVerificationPass(served.verifications, signal);
-			}
+			});
 		});
 	}
 
@@ -606,7 +634,7 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 		// Under a scope of its own: the vault's closing signal lasts as long as the process (abort-scope.ts).
 		return withAbortScope(this.#closing.signal, async (signal) => {
 			if (this.#closed || !this.#bank) return;
-			const answer = record(
+			const answer = parseRecord(
 				await withAbortScopes([signal], (dueSignal) => this.#principal.bankSyncsDue(dueSignal), DEADLINE_MS),
 				"Shared vault bank syncs",
 			);
@@ -616,11 +644,10 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 				answer.companyIds.length > 1000
 			)
 				throw new Error("Shared vault bank syncs are invalid");
-			for (const companyId of new Set(answer.companyIds.map(company))) {
-				if (this.#closed) return;
+			await this.#forEachBounded([...new Set(answer.companyIds.map(company))], async (companyId) => {
 				const syncs = this.#served.get(companyId)?.bankSyncs;
 				if (syncs) await logBankSyncPass(syncs, signal);
-			}
+			});
 		});
 	}
 
@@ -629,7 +656,7 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 		// Under a scope of its own: the vault's closing signal lasts as long as the process (abort-scope.ts).
 		return withAbortScope(this.#closing.signal, async (signal) => {
 			if (this.#closed || !this.#digitalPost) return;
-			const answer = record(
+			const answer = parseRecord(
 				await withAbortScopes([signal], (dueSignal) => this.#principal.digitalPostSyncsDue(dueSignal), DEADLINE_MS),
 				"Shared vault Digital Post syncs",
 			);
@@ -639,17 +666,70 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 				answer.companyIds.length > 1000
 			)
 				throw new Error("Shared vault Digital Post syncs are invalid");
-			for (const companyId of new Set(answer.companyIds.map(company))) {
-				if (this.#closed) return;
+			await this.#forEachBounded([...new Set(answer.companyIds.map(company))], async (companyId) => {
 				const syncs = this.#served.get(companyId)?.digitalPostSyncs;
 				if (syncs) await logDigitalPostSyncPass(syncs, signal);
-			}
+			});
 		});
+	}
+
+	syncGoogleMail(): Promise<void> {
+		return withAbortScope(this.#closing.signal, async (signal) => {
+			const due = this.#principal.googleMailboxesDue;
+			if (this.#closed || !this.#gmailMailbox || !due) return;
+			const answer = parseRecord(
+				await withAbortScopes([signal], (dueSignal) => due.call(this.#principal, dueSignal), DEADLINE_MS),
+				"Shared vault Google mailboxes",
+			);
+			if (
+				answer.schema !== "qorpera.broker-principal-google-mailboxes/v1" ||
+				!Array.isArray(answer.companyIds) ||
+				answer.companyIds.length > 1000
+			)
+				throw new Error("Shared vault Google mailboxes are invalid");
+			await this.#forEachBounded([...new Set(answer.companyIds.map(company))], async (companyId) => {
+				const mailboxes = this.#served.get(companyId)?.gmailMailboxes;
+				if (mailboxes) await logGmailMailboxPass(mailboxes, signal);
+			});
+		});
+	}
+
+	// WHY: Trigger an immediate company-registration refresh when notified of a new company so account-login linking beats the founding page's grace timer.
+	wake(): void {
+		if (this.#closed || !this.#started) return;
+		if (this.#wokenRefresh) {
+			this.#wakeAgain = true;
+			return;
+		}
+		this.#wokenRefresh = true;
+		const run = (async (): Promise<void> => {
+			try {
+				do {
+					this.#wakeAgain = false;
+					if (this.#closed) return;
+					try {
+						await withAbortScopes([this.#closing.signal], (signal) => this.refresh(signal), DEADLINE_MS);
+					} catch (error: unknown) {
+						if (!this.#closed) {
+							console.error(
+								`Shared vault: a woken refresh failed (class: ${cloudVaultFailureClass(error)}); the next one tries again.`,
+							);
+						}
+					}
+				} while (this.#wakeAgain && !this.#closed);
+			} finally {
+				this.#wokenRefresh = false;
+			}
+		})().finally(() => {
+			this.#running.delete(run);
+		});
+		this.#running.add(run);
 	}
 
 	start(): void {
 		if (this.#started || this.#closed) return;
 		this.#started = true;
+		this.#unsubscribeWake = this.#wake?.subscribe(() => this.wake());
 		this.#loop(
 			() => withAbortScopes([this.#closing.signal], (signal) => this.refresh(signal), DEADLINE_MS),
 			this.#refreshEveryMs,
@@ -675,6 +755,12 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 				() => this.syncDigitalPost(),
 				this.#digitalPostEveryMs,
 				20_000 + Math.floor(Math.random() * this.#digitalPostEveryMs),
+			);
+		if (this.#gmailMailbox)
+			this.#loop(
+				() => this.syncGoogleMail(),
+				this.#gmailEveryMs,
+				15_000 + Math.floor(Math.random() * this.#gmailEveryMs),
 			);
 	}
 
@@ -705,6 +791,8 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 	 * which the unit's stop timeout waits for. */
 	async close(): Promise<void> {
 		this.#closed = true;
+		this.#unsubscribeWake?.();
+		this.#unsubscribeWake = undefined;
 		this.#closing.abort();
 		for (const timer of this.#timers) clearTimeout(timer);
 		this.#timers.clear();

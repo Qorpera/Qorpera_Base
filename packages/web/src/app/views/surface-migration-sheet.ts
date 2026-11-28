@@ -1,8 +1,16 @@
 import type { ApplySurfaceMigrationInput } from "@qorpera/cloud-client/surfaces";
-import type { SurfaceAutomationSummary, SurfaceMigrationChecklist } from "@qorpera/contracts";
+import {
+	type CompanyCodeRepositorySummary,
+	isSurfaceDefaultBranch,
+	isSurfaceRepositoryKey,
+	isSurfaceRepositorySubpath,
+	normalizeSurfaceRepositorySubpath,
+	type SurfaceAutomationSummary,
+	type SurfaceMigrationChecklist,
+	type SurfaceSummary,
+} from "@qorpera/contracts";
 import { SurfaceDialog } from "../../ui/dialog.ts";
-import { fmtTime, h, icon } from "../../ui/dom.ts";
-import { interfaceEmblem } from "../../ui/interface-emblem.ts";
+import { h, icon } from "../../ui/dom.ts";
 import { phrase, t } from "../../ui/preferences.ts";
 import {
 	markSurfaceFigure,
@@ -11,7 +19,7 @@ import {
 	surfaceFigureChoices,
 	surfaceFigureIcon,
 } from "../../ui/surface-figure.ts";
-import { type SurfaceKind, surfaceKindFigure } from "../surface-kinds.ts";
+import { type SurfaceKind, surfaceKindFigure, surfaceKindSubtitle } from "../surface-kinds.ts";
 import { migrationPending, type SurfacesStore } from "../surfaces-store.ts";
 
 type AgentAction = ApplySurfaceMigrationInput["agentDecisions"][number]["action"];
@@ -171,126 +179,38 @@ export function openMigrationSheet(store: SurfacesStore): void {
 	dialog.open();
 }
 
-function automationLine(automation: SurfaceAutomationSummary): string {
-	const parts = [automation.scheduleSummary];
-	if (automation.lastRunAt) parts.push(t("Last run {time}", { time: fmtTime(automation.lastRunAt) }));
-	if (automation.lastOutcomeSummary) parts.push(automation.lastOutcomeSummary);
-	return parts.join(" · ");
-}
-
-export function openAutomationsSheet(store: SurfacesStore): void {
-	const list = h("ul", { class: "surface-automations" });
-	const status = h("p", { class: "surface-sheet-status", role: "status" });
-	const toggling = new Set<string>();
-	let closed = false;
-	const draw = () => {
-		if (closed) return;
-		const state = store.state;
-		const rows = state.automations.map((automation) => {
-			const toggle = h("button", {
-				type: "button",
-				class: "surface-switch is-large",
-				role: "switch",
-				"aria-checked": String(automation.enabled),
-				"aria-label": t("Turn {name} on or off", { name: automation.title }),
-				disabled: toggling.has(automation.id) || Boolean(state.busy[`automation:${automation.id}`]),
-			});
-			toggle.addEventListener("click", async () => {
-				if (toggling.has(automation.id)) return;
-				toggling.add(automation.id);
-				toggle.disabled = true;
-				try {
-					await store.toggleAutomation(automation.id, !automation.enabled);
-				} finally {
-					toggling.delete(automation.id);
-				}
-				if (closed) return;
-				status.textContent = store.state.error ?? "";
-				draw();
-			});
-			return h(
-				"li",
-				{ class: automation.enabled ? "" : "is-paused" },
-				h("span", { class: "surface-automation-mark" }, interfaceEmblem("pulse", 18)),
-				h("div", null, h("strong", null, automation.title), h("small", null, automationLine(automation))),
-				toggle,
-			);
-		});
-		list.replaceChildren(
-			...(rows.length
-				? rows
-				: [
-						h(
-							"li",
-							{ class: "surface-automations-empty" },
-							t("No automations yet. Background routines appear here once they move out of agents."),
-						),
-					]),
-		);
-	};
-	const dialog = new SurfaceDialog(t("Automations"), "surface-sheet", () => {
-		closed = true;
-	});
-	const sections: HTMLElement[] = [
-		h("h2", null, t("Automations")),
-		h(
-			"p",
-			{ class: "surface-sheet-lead" },
-			t("Background routines work quietly and surface results as sessions or decisions."),
-		),
-		list,
-		status,
-	];
-	if (store.isLocalInteractive)
-		sections.push(
-			h(
-				"p",
-				{ class: "surface-local-note" },
-				t("Local preview — changes stay in this browser until Surfaces migrations are deployed."),
-			),
-		);
-	if (migrationPending(store.state.migration))
-		sections.push(
-			h(
-				"div",
-				{ class: "surface-sheet-actions" },
-				h(
-					"button",
-					{
-						type: "button",
-						class: "btn",
-						onclick: () => {
-							dialog.close(false);
-							openMigrationSheet(store);
-						},
-					},
-					icon("reset"),
-					t("Review the move to Surfaces"),
-				),
-			),
-		);
-	dialog.content.append(...sections);
-	draw();
-	dialog.open();
-}
-
 interface SurfacePreset {
 	readonly id: string;
 	readonly slug: string | null;
 	readonly kind: SurfaceKind;
 	readonly title: string;
-	readonly description: string;
+	readonly line?: string;
 	readonly archetype: "live_build" | "studio";
 	readonly folderRoot?: string;
 }
 
 const SURFACE_PRESETS: readonly SurfacePreset[] = [
 	{
+		id: "custom",
+		slug: null,
+		kind: "custom",
+		title: phrase("Custom Surface"),
+		line: phrase("A custom planning room, pricing lab, tracker, or sketching space…"),
+		archetype: "studio",
+	},
+	{
+		id: "strategy",
+		slug: "strategy",
+		kind: "strategy",
+		title: phrase("Strategy & Planning"),
+		line: phrase("Grand plan, competing bets, unit economics & hypotheses"),
+		archetype: "studio",
+	},
+	{
 		id: "identity",
 		slug: "identity",
 		kind: "identity",
 		title: phrase("Identity"),
-		description: phrase("Global branding, voice, design tokens, and philosophy shared across every product."),
 		archetype: "studio",
 		folderRoot: "identity",
 	},
@@ -299,7 +219,6 @@ const SURFACE_PRESETS: readonly SurfacePreset[] = [
 		slug: "website",
 		kind: "website",
 		title: phrase("Website"),
-		description: phrase("Marketing site or storefront with live preview and publish."),
 		archetype: "live_build",
 	},
 	{
@@ -307,7 +226,6 @@ const SURFACE_PRESETS: readonly SurfacePreset[] = [
 		slug: "app",
 		kind: "web_app",
 		title: phrase("Web App"),
-		description: phrase("Interactive product or customer portal built in parallel sessions."),
 		archetype: "live_build",
 	},
 	{
@@ -315,7 +233,6 @@ const SURFACE_PRESETS: readonly SurfacePreset[] = [
 		slug: "mobile",
 		kind: "mobile_app",
 		title: phrase("Mobile App"),
-		description: phrase("iOS and Android app, previewed in a real phone frame."),
 		archetype: "live_build",
 	},
 	{
@@ -323,7 +240,6 @@ const SURFACE_PRESETS: readonly SurfacePreset[] = [
 		slug: "desktop",
 		kind: "desktop_app",
 		title: phrase("Desktop App"),
-		description: phrase("macOS and Windows app in a native window."),
 		archetype: "live_build",
 	},
 	{
@@ -331,16 +247,21 @@ const SURFACE_PRESETS: readonly SurfacePreset[] = [
 		slug: "database",
 		kind: "database",
 		title: phrase("Database"),
-		description: phrase("Tables, schemas, records, and queries."),
 		archetype: "studio",
-		folderRoot: "database",
+	},
+	{
+		id: "analytics",
+		slug: "analytics",
+		kind: "dashboard",
+		title: phrase("Analytics"),
+		line: phrase("Sales, money and visitors as they happen"),
+		archetype: "studio",
 	},
 	{
 		id: "dashboard",
 		slug: "dashboard",
 		kind: "dashboard",
 		title: phrase("Financial Dashboard"),
-		description: phrase("MRR, runway, cashflow, P&L, and KPIs at a glance."),
 		archetype: "live_build",
 	},
 	{
@@ -348,170 +269,490 @@ const SURFACE_PRESETS: readonly SurfacePreset[] = [
 		slug: "product",
 		kind: "product",
 		title: phrase("Product Studio"),
-		description: phrase("Product specs, colorways, BOM, and design briefs in one place."),
 		archetype: "studio",
-		folderRoot: "product",
 	},
 	{
 		id: "report",
 		slug: "reports",
 		kind: "report",
 		title: phrase("Report & Analysis"),
-		description: phrase("Long-form essays, vendor analyses, and design notes with inline charts and tables."),
 		archetype: "studio",
-		folderRoot: "reports",
-	},
-	{
-		id: "custom",
-		slug: null,
-		kind: "custom",
-		title: phrase("Custom Surface"),
-		description: phrase("Anything else: an inventory tracker, investor room, support desk…"),
-		archetype: "live_build",
 	},
 ];
 
-function figureTile(figure: SurfaceFigureId): HTMLElement {
-	return h("span", { class: "surface-tile is-sheet", "aria-hidden": "true" }, surfaceFigure(figure));
+const KIND_STEPS: Readonly<Record<string, number>> = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 };
+
+function kindLine(preset: SurfacePreset): string {
+	return preset.line ? t(preset.line) : surfaceKindSubtitle(preset.kind);
 }
 
-export function openCreateSurfaceSheet(store: SurfacesStore, profileId: string): void {
-	let selected: SurfacePreset = SURFACE_PRESETS[0]!;
-	let customArchetype: "live_build" | "studio" = "live_build";
-	let figure: SurfaceFigureId = surfaceKindFigure(selected.kind);
-	let figureChosen = false;
-	const dialog = new SurfaceDialog(t("New surface"), "surface-sheet surface-create-sheet", () => undefined);
-	const nameInput = h("input", {
+const CUSTOM_REPO_VALUE = "__custom__";
+
+interface CodeSourceFields {
+	readonly el: HTMLElement;
+	readonly loadRepositories: () => void;
+	readonly read: () =>
+		| {
+				readonly ok: true;
+				readonly repositoryKey: string;
+				readonly repositorySubpath: string | null;
+				readonly defaultBranch: string;
+		  }
+		| { readonly ok: false; readonly message: string; readonly focusEl: HTMLElement };
+}
+
+function createCodeSourceFields(
+	store: SurfacesStore,
+	initial?: {
+		readonly repositoryKey?: string | null;
+		readonly repositorySubpath?: string | null;
+		readonly defaultBranch?: string | null;
+	},
+	signal?: AbortSignal,
+): CodeSourceFields {
+	const initialRepo = initial?.repositoryKey?.trim() ?? "";
+	let repos: readonly CompanyCodeRepositorySummary[] = [];
+	let loaded = false;
+	let loading = false;
+	let branchEdited = Boolean(initial?.defaultBranch && initial.defaultBranch !== "main");
+	const repoSelect = h("select", {
+		class: "surface-sheet-select surface-source-select",
+		"aria-label": t("Repository"),
+	});
+	const repoInput = h("input", {
 		type: "text",
 		class: "surface-create-input",
-		value: t(selected.title),
+		value: initialRepo,
+		placeholder: t("owner/repository"),
+		"aria-label": t("Repository key"),
+		autocomplete: "off",
+		autocapitalize: "none",
+		spellcheck: "false",
+	});
+	const subpathInput = h("input", {
+		type: "text",
+		class: "surface-create-input",
+		value: initial?.repositorySubpath ?? "",
+		placeholder: t("e.g. packages/web"),
+		"aria-label": t("Subfolder (optional)"),
+		autocomplete: "off",
+		autocapitalize: "none",
+		spellcheck: "false",
+	});
+	const branchInput = h("input", {
+		type: "text",
+		class: "surface-create-input",
+		value: initial?.defaultBranch?.trim() || "main",
+		placeholder: t("e.g. main"),
+		"aria-label": t("Upstream branch"),
+		autocomplete: "off",
+		autocapitalize: "none",
+		spellcheck: "false",
+	});
+	branchInput.addEventListener("input", () => {
+		branchEdited = true;
+	});
+	const customRow = h(
+		"label",
+		{ class: "surface-create-field surface-source-custom" },
+		h("span", null, t("Repository key")),
+		repoInput,
+	);
+	const selectRow = h(
+		"label",
+		{ class: "surface-create-field", hidden: true },
+		h("span", null, t("Repository")),
+		repoSelect,
+	);
+	const syncSelectVisibility = () => {
+		const hasRepos = repos.length > 0;
+		selectRow.hidden = !hasRepos;
+		customRow.hidden = hasRepos && repoSelect.value !== CUSTOM_REPO_VALUE;
+	};
+	const populateRepos = (list: readonly CompanyCodeRepositorySummary[]) => {
+		repos = list;
+		if (list.length === 0) {
+			syncSelectVisibility();
+			return;
+		}
+		const currentKey = repoInput.value.trim().toLowerCase();
+		const matched = list.find((item) => item.repositoryKey.toLowerCase() === currentKey);
+		const options = [
+			...list.map((item) => {
+				const label =
+					item.sourceBranch && item.sourceBranch !== "main"
+						? `${item.repositoryKey} (${item.sourceBranch})`
+						: item.repositoryKey;
+				return h("option", { value: item.repositoryKey }, label);
+			}),
+			h("option", { value: CUSTOM_REPO_VALUE }, t("Other repository…")),
+		];
+		repoSelect.replaceChildren(...options);
+		if (matched) {
+			repoSelect.value = matched.repositoryKey;
+		} else if (currentKey) {
+			repoSelect.value = CUSTOM_REPO_VALUE;
+		} else {
+			repoSelect.value = list[0]!.repositoryKey;
+			if (!branchEdited && list[0]!.sourceBranch) branchInput.value = list[0]!.sourceBranch;
+		}
+		syncSelectVisibility();
+	};
+	repoSelect.addEventListener("change", () => {
+		syncSelectVisibility();
+		if (repoSelect.value === CUSTOM_REPO_VALUE) {
+			repoInput.focus();
+			return;
+		}
+		const picked = repos.find((item) => item.repositoryKey === repoSelect.value);
+		if (picked && !branchEdited && picked.sourceBranch) {
+			branchInput.value = picked.sourceBranch;
+		}
+	});
+	const loadRepositories = () => {
+		if (loaded || loading) return;
+		loading = true;
+		void store
+			.listCodeRepositories(signal)
+			.then((list) => {
+				loaded = true;
+				populateRepos(list);
+			})
+			.catch(() => {
+				loaded = true;
+				syncSelectVisibility();
+			})
+			.finally(() => {
+				loading = false;
+			});
+	};
+	syncSelectVisibility();
+	const el = h(
+		"div",
+		{ class: "surface-source-fields" },
+		selectRow,
+		customRow,
+		h(
+			"div",
+			{ class: "surface-source-row" },
+			h("label", { class: "surface-create-field" }, h("span", null, t("Subfolder (optional)")), subpathInput),
+			h("label", { class: "surface-create-field" }, h("span", null, t("Upstream branch")), branchInput),
+		),
+	);
+	return {
+		el,
+		loadRepositories,
+		read: () => {
+			const rawRepo =
+				repos.length > 0 && repoSelect.value !== CUSTOM_REPO_VALUE ? repoSelect.value : repoInput.value.trim();
+			const repoKey = rawRepo.toLowerCase();
+			if (!isSurfaceRepositoryKey(repoKey)) {
+				return {
+					ok: false,
+					message: t("Enter a repository like owner/name."),
+					focusEl: customRow.hidden ? repoSelect : repoInput,
+				};
+			}
+			const rawSubpath = subpathInput.value.trim();
+			const normalizedSubpath = normalizeSurfaceRepositorySubpath(rawSubpath);
+			if (rawSubpath && normalizedSubpath !== null && !isSurfaceRepositorySubpath(normalizedSubpath)) {
+				return {
+					ok: false,
+					message: t("Use a relative subfolder like packages/web."),
+					focusEl: subpathInput,
+				};
+			}
+			const branch = branchInput.value.trim() || "main";
+			if (!isSurfaceDefaultBranch(branch)) {
+				return {
+					ok: false,
+					message: t("Enter a valid branch name."),
+					focusEl: branchInput,
+				};
+			}
+			return {
+				ok: true,
+				repositoryKey: repoKey,
+				repositorySubpath: normalizedSubpath,
+				defaultBranch: branch,
+			};
+		},
+	};
+}
+
+export function openSurfaceCodeSourceSheet(store: SurfacesStore, surface: SurfaceSummary): void {
+	if (surface.sourceKind !== "code_repo") return;
+	const abort = new AbortController();
+	const dialog = new SurfaceDialog(t("Code source"), "surface-sheet surface-source-sheet", () => abort.abort());
+	const fields = createCodeSourceFields(
+		store,
+		{
+			repositoryKey: surface.repositoryKey,
+			repositorySubpath: surface.repositorySubpath ?? null,
+			defaultBranch: surface.defaultBranch ?? "main",
+		},
+		abort.signal,
+	);
+	fields.loadRepositories();
+	const status = h("p", { class: "surface-sheet-status", role: "status" });
+	const submit = h("button", { type: "submit", class: "btn btn-primary" }, t("Save"));
+	const form = h(
+		"form",
+		{ class: "surface-create-form" },
+		h("h2", null, t("Code source")),
+		h(
+			"p",
+			{ class: "surface-sheet-lead" },
+			t("Connect this surface to an existing repository, subfolder, and upstream branch."),
+		),
+		fields.el,
+		h("div", { class: "surface-sheet-actions" }, status, submit),
+	);
+	form.addEventListener("submit", async (event) => {
+		event.preventDefault();
+		const parsed = fields.read();
+		if (!parsed.ok) {
+			status.textContent = parsed.message;
+			parsed.focusEl.focus();
+			return;
+		}
+		submit.disabled = true;
+		status.textContent = "";
+		const saved = await store.bindSurfaceRepository(surface.id, {
+			repositoryKey: parsed.repositoryKey,
+			repositorySubpath: parsed.repositorySubpath,
+			defaultBranch: parsed.defaultBranch,
+		});
+		if (saved) {
+			dialog.close(false);
+		} else {
+			submit.disabled = false;
+			status.textContent = store.state.error ?? t("That didn't work. Try again.");
+		}
+	});
+	dialog.content.append(form);
+	dialog.open();
+}
+
+export function openCreateSurfaceSheet(
+	store: SurfacesStore,
+	options?: { readonly canConnectExistingRepo?: boolean },
+): void {
+	const canConnectExistingRepo = options?.canConnectExistingRepo !== false;
+	let selected: SurfacePreset = SURFACE_PRESETS[0]!;
+	let figure: SurfaceFigureId = surfaceKindFigure(selected.kind);
+	let figureChosen = false;
+	let customName = false;
+	let sourceMode: "fresh" | "existing" = "fresh";
+	const abort = new AbortController();
+	const dialog = new SurfaceDialog(t("New surface"), "surface-sheet surface-create-sheet", () => abort.abort());
+	const nameInput = h("input", {
+		type: "text",
+		class: "surface-create-name",
+		value: selected.kind === "custom" ? "" : t(selected.title),
 		placeholder: t("Surface name"),
+		"aria-label": t("Name"),
 		autocomplete: "off",
 	});
-	let customName = false;
 	nameInput.addEventListener("input", () => {
 		customName = nameInput.value.trim().length > 0;
 	});
+	const line = h("p", { class: "surface-create-line" }, kindLine(selected));
 	const promptInput = h("textarea", {
 		class: "surface-create-prompt",
-		rows: 2,
+		rows: 3,
+		"aria-label": t("First session (optional)"),
 		placeholder: t("Optional: describe the first change to start right away…"),
 	});
 	const descriptionInput = h("textarea", {
 		class: "surface-create-prompt",
 		rows: 2,
+		"aria-label": t("Brief"),
 		placeholder: t("What is this surface for? An agent shapes it from this brief."),
 	});
 	const status = h("p", { class: "surface-sheet-status", role: "status" });
-	const segment = (value: "live_build" | "studio", label: string, hint: string) => {
-		const button = h(
-			"button",
-			{
-				type: "button",
-				class: value === customArchetype ? "is-on" : "",
-				"aria-pressed": String(value === customArchetype),
-				title: hint,
-			},
-			label,
-		);
-		button.addEventListener("click", () => {
-			customArchetype = value;
-			for (const other of archetypeRow.querySelectorAll("button")) {
-				const on = other === button;
-				other.classList.toggle("is-on", on);
-				other.setAttribute("aria-pressed", String(on));
-			}
-		});
-		return button;
-	};
-	const archetypeRow: HTMLElement = h("div", { class: "surface-seg surface-create-seg", role: "group" });
-	archetypeRow.append(
-		segment("live_build", t("Live preview"), t("Built and previewed live, like a website or app.")),
-		segment("studio", t("Studio files"), t("Documents, tables, and specs that sessions edit.")),
-	);
-	archetypeRow.setAttribute("aria-label", t("How it is built"));
-	const figures = surfaceFigureChoices(figure, (id) => {
-		figure = id;
-		figureChosen = true;
-	});
 	const customPanel = h(
 		"div",
-		{ class: "surface-create-custom", hidden: true },
-		h("div", { class: "surface-create-field" }, h("span", null, t("How it is built")), archetypeRow),
-		h("label", { class: "surface-create-field" }, h("span", null, t("Brief")), descriptionInput),
+		{ class: "surface-create-custom", hidden: selected.kind !== "custom" },
+		descriptionInput,
 	);
-	const cards = SURFACE_PRESETS.map((preset) => {
-		const card = h(
+	const sourceFields = createCodeSourceFields(store, undefined, abort.signal);
+	sourceFields.el.hidden = true;
+	const freshBtn = h(
+		"button",
+		{ type: "button", class: "surface-create-source-tab is-on", "aria-pressed": "true", "data-source-mode": "fresh" },
+		t("Start fresh"),
+	);
+	const existingBtn = h(
+		"button",
+		{
+			type: "button",
+			class: "surface-create-source-tab",
+			"aria-pressed": "false",
+			"data-source-mode": "existing",
+		},
+		t("Connect existing repository"),
+	);
+	const setSourceMode = (mode: "fresh" | "existing") => {
+		sourceMode = mode;
+		freshBtn.classList.toggle("is-on", mode === "fresh");
+		freshBtn.setAttribute("aria-pressed", String(mode === "fresh"));
+		existingBtn.classList.toggle("is-on", mode === "existing");
+		existingBtn.setAttribute("aria-pressed", String(mode === "existing"));
+		sourceFields.el.hidden = mode !== "existing";
+		if (mode === "existing") sourceFields.loadRepositories();
+	};
+	freshBtn.addEventListener("click", () => setSourceMode("fresh"));
+	existingBtn.addEventListener("click", () => setSourceMode("existing"));
+	const sourcePanel = h(
+		"div",
+		{ class: "surface-create-source", hidden: !canConnectExistingRepo || selected.archetype !== "live_build" },
+		h(
+			"div",
+			{ class: "surface-create-source-tabs", role: "group", "aria-label": t("Code source") },
+			freshBtn,
+			existingBtn,
+		),
+		sourceFields.el,
+	);
+
+	const heroTile = h("span", { class: "surface-tile is-stage", "aria-hidden": "true" }, surfaceFigure(figure));
+	let heroFigure = figure;
+	const showFigure = (shown: SurfaceFigureId) => {
+		if (shown === heroFigure) return;
+		heroFigure = shown;
+		heroTile.replaceChildren(surfaceFigure(shown, "rest", "now"));
+	};
+	const avatar = h(
+		"button",
+		{
+			type: "button",
+			class: "surface-create-avatar",
+			"aria-label": t("Change figure"),
+			"aria-expanded": "false",
+			title: t("Change figure"),
+		},
+		heroTile,
+		h("span", { class: "surface-create-avatar-edit", "aria-hidden": "true" }, icon("edit")),
+	);
+	const figures = surfaceFigureChoices(
+		figure,
+		(id) => {
+			figure = id;
+			figureChosen = true;
+			setPicker(false);
+			avatar.focus({ preventScroll: true });
+		},
+		(id) => showFigure(id ?? figure),
+	);
+	const picker = h("div", { class: "surface-create-figures", hidden: true }, figures);
+	const setPicker = (open: boolean) => {
+		picker.hidden = !open;
+		avatar.setAttribute("aria-expanded", String(open));
+		if (!open) showFigure(figure);
+		if (open) figures.querySelector<HTMLElement>('[aria-checked="true"]')?.focus({ preventScroll: true });
+	};
+	avatar.addEventListener("click", () => setPicker(picker.hidden));
+	const stage = h("div", { class: "surface-create-stage" }, avatar, picker);
+	stage.addEventListener("keydown", (event) => {
+		if (event.key !== "Escape" || picker.hidden) return;
+		event.preventDefault();
+		event.stopPropagation();
+		setPicker(false);
+		avatar.focus({ preventScroll: true });
+	});
+
+	const choose = (preset: SurfacePreset) => {
+		selected = preset;
+		for (const row of rows) {
+			const on = row.dataset.preset === preset.id;
+			row.classList.toggle("is-selected", on);
+			row.setAttribute("aria-pressed", String(on));
+		}
+		line.textContent = kindLine(preset);
+		customPanel.hidden = preset.kind !== "custom";
+		sourcePanel.hidden = !canConnectExistingRepo || preset.archetype !== "live_build";
+		if (!canConnectExistingRepo || preset.archetype !== "live_build") setSourceMode("fresh");
+		if (!figureChosen) {
+			figure = surfaceKindFigure(preset.kind);
+			markSurfaceFigure(figures, figure);
+			showFigure(figure);
+		}
+		if (!customName) nameInput.value = preset.kind === "custom" ? "" : t(preset.title);
+	};
+	const rows = SURFACE_PRESETS.map((preset) => {
+		const row = h(
 			"button",
 			{
 				type: "button",
-				class: `surface-create-card${preset.id === selected.id ? " is-selected" : ""}`,
+				class: `surface-create-kind${preset.id === selected.id ? " is-selected" : ""}`,
 				"aria-pressed": String(preset.id === selected.id),
 				"data-preset": preset.id,
 			},
-			figureTile(surfaceKindFigure(preset.kind)),
 			h(
 				"span",
-				{ class: "surface-create-card-copy" },
-				h("strong", null, t(preset.title)),
-				h("small", null, t(preset.description)),
+				{ class: "surface-tile is-kind", "aria-hidden": "true" },
+				surfaceFigure(surfaceKindFigure(preset.kind)),
 			),
+			h("span", { class: "surface-create-kind-name" }, t(preset.title)),
 		);
-		card.addEventListener("click", () => {
-			selected = preset;
-			for (const other of cards) {
-				const on = other === card;
-				other.classList.toggle("is-selected", on);
-				other.setAttribute("aria-pressed", String(on));
-			}
-			customPanel.hidden = preset.kind !== "custom";
-			if (!figureChosen) {
-				figure = surfaceKindFigure(preset.kind);
-				markSurfaceFigure(figures, figure);
-			}
-			if (!customName) nameInput.value = preset.kind === "custom" ? "" : t(preset.title);
+		row.addEventListener("click", () => {
+			choose(preset);
 			if (preset.kind === "custom") nameInput.focus({ preventScroll: true });
 		});
-		return card;
+		return row;
 	});
+	const kinds = h("div", { class: "surface-create-kinds", role: "group", "aria-label": t("Surface type") }, rows);
+	kinds.addEventListener("keydown", (event) => {
+		const step = KIND_STEPS[event.key];
+		if (!step) return;
+		const at = rows.indexOf(document.activeElement as HTMLButtonElement);
+		if (at < 0) return;
+		event.preventDefault();
+		const index = (at + step + rows.length) % rows.length;
+		choose(SURFACE_PRESETS[index]!);
+		rows[index]!.focus();
+	});
+
 	const submit = h("button", { type: "submit", class: "btn btn-primary" }, t("Create surface"));
 	const form = h(
 		"form",
 		{ class: "surface-create-form" },
-		h("h2", null, t("New surface")),
-		h(
-			"p",
-			{ class: "surface-sheet-lead" },
-			t("Each surface is a shared place your sessions build and update together."),
-		),
-		h("div", { class: "surface-create-grid", role: "group", "aria-label": t("Surface type") }, cards),
-		customPanel,
-		h("div", { class: "surface-create-field" }, h("span", null, t("Figure")), figures),
-		h("label", { class: "surface-create-field" }, h("span", null, t("Name")), nameInput),
-		h("label", { class: "surface-create-field" }, h("span", null, t("First session (optional)")), promptInput),
-		store.isLocalInteractive
-			? h(
-					"p",
-					{ class: "surface-local-note" },
-					t("Local preview — changes stay in this browser until Surfaces migrations are deployed."),
-				)
-			: null,
 		h(
 			"div",
-			{ class: "surface-sheet-actions" },
+			{ class: "surface-create-side" },
+			h("h2", null, t("New surface")),
+			h("p", { class: "surface-create-lead" }, t("What should your sessions build?")),
+			kinds,
+		),
+		h(
+			"div",
+			{ class: "surface-create-main" },
+			stage,
 			h(
-				"a",
-				{
-					class: "surface-sheet-link",
-					href: `#/c/${profileId}/new-program`,
-					onclick: () => dialog.close(false),
-				},
-				t("Import a program instead"),
+				"div",
+				{ class: "surface-create-body" },
+				nameInput,
+				line,
+				customPanel,
+				sourcePanel,
+				promptInput,
+				store.isLocalInteractive
+					? h(
+							"p",
+							{ class: "surface-local-note" },
+							t("Local preview — changes stay in this browser until Surfaces migrations are deployed."),
+						)
+					: null,
 			),
-			status,
-			submit,
+			h("div", { class: "surface-sheet-actions" }, status, submit),
 		),
 	);
+	form.addEventListener("pointerdown", (event) => {
+		if (picker.hidden || !(event.target instanceof Node)) return;
+		if (picker.contains(event.target) || avatar.contains(event.target)) return;
+		setPicker(false);
+	});
 	form.addEventListener("submit", async (event) => {
 		event.preventDefault();
 		const title = nameInput.value.trim();
@@ -519,18 +760,42 @@ export function openCreateSurfaceSheet(store: SurfacesStore, profileId: string):
 			nameInput.focus();
 			return;
 		}
+		let sourceBinding:
+			| { readonly repositoryKey: string; readonly repositorySubpath: string | null; readonly defaultBranch: string }
+			| undefined;
+		if (selected.archetype === "live_build" && sourceMode === "existing") {
+			const parsed = sourceFields.read();
+			if (!parsed.ok) {
+				status.textContent = parsed.message;
+				parsed.focusEl.focus();
+				return;
+			}
+			sourceBinding = {
+				repositoryKey: parsed.repositoryKey,
+				repositorySubpath: parsed.repositorySubpath,
+				defaultBranch: parsed.defaultBranch,
+			};
+		}
 		submit.disabled = true;
-		const custom = selected.kind === "custom";
-		const archetype = custom ? customArchetype : selected.archetype;
+		status.textContent = "";
+		const matchesPresetTitle = title.toLowerCase() === t(selected.title).trim().toLowerCase();
+		const usePresetSlug = selected.kind === "identity" || (!customName && matchesPresetTitle);
 		const created = await store.createSurface({
 			title,
-			...(selected.slug ? { slug: selected.slug } : {}),
-			archetype,
+			...(usePresetSlug && selected.slug ? { slug: selected.slug } : {}),
+			archetype: selected.archetype,
 			icon: surfaceFigureIcon(figure),
 			kind: selected.kind,
-			folderRoot: custom && archetype === "studio" ? undefined : selected.folderRoot,
-			description: custom ? descriptionInput.value.trim() || undefined : undefined,
+			folderRoot: selected.kind === "identity" ? selected.folderRoot : undefined,
+			description: selected.kind === "custom" ? descriptionInput.value.trim() || undefined : undefined,
 			initialPrompt: promptInput.value.trim() || undefined,
+			...(sourceBinding
+				? {
+						repositoryKey: sourceBinding.repositoryKey,
+						repositorySubpath: sourceBinding.repositorySubpath,
+						defaultBranch: sourceBinding.defaultBranch,
+					}
+				: {}),
 		});
 		if (created) dialog.close(false);
 		else {
@@ -551,7 +816,11 @@ const SCHEDULE_PRESETS: readonly string[] = [
 	phrase("Every hour"),
 ];
 
-export function openScheduleAgentSheet(store: SurfacesStore, existing?: SurfaceAutomationSummary): void {
+export function openScheduleAgentSheet(
+	store: SurfacesStore,
+	existing?: SurfaceAutomationSummary,
+	options?: { readonly onDelete?: () => void },
+): void {
 	const editing = Boolean(existing);
 	const titleText = editing ? t("Scheduled agent") : t("New scheduled agent");
 	const dialog = new SurfaceDialog(titleText, "surface-sheet surface-schedule-sheet", () => undefined);
@@ -615,11 +884,16 @@ export function openScheduleAgentSheet(store: SurfacesStore, existing?: SurfaceA
 		editing ? t("Save") : t("Create scheduled agent"),
 	);
 	const remove =
-		editing && existing && store.isLocalInteractive && existing.id.startsWith("local-")
+		editing && existing && (options?.onDelete || (store.isLocalInteractive && existing.id.startsWith("local-")))
 			? (() => {
 					const button = h("button", { type: "button", class: "btn" }, t("Delete"));
 					button.addEventListener("click", async () => {
 						if (button.disabled) return;
+						if (options?.onDelete) {
+							dialog.close(false);
+							options.onDelete();
+							return;
+						}
 						button.disabled = true;
 						submit.disabled = true;
 						const deleted = await store.deleteScheduledAgent(existing.id);

@@ -3,7 +3,7 @@ use arc_swap::{ArcSwap, Guard};
 use http::HeaderValue;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
@@ -136,6 +136,8 @@ pub struct DeploymentRecord {
     pub vcpu_limit: f32,
     #[serde(default, deserialize_with = "null_as_default")]
     pub env_spec: HashMap<String, String>,
+    #[serde(default)]
+    pub has_credential_inputs: bool,
 }
 
 fn default_health_path() -> String {
@@ -182,6 +184,66 @@ pub struct SiteRecord {
     pub preview_deployments: HashMap<String, DeploymentRecord>,
     #[serde(default)]
     pub primary_custom_domain: Option<String>,
+    #[serde(default)]
+    pub db_live: Option<DeploymentRecord>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub db_previews: HashMap<String, DeploymentRecord>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ChosenDeployment<'a> {
+    pub deployment: &'a DeploymentRecord,
+    pub db_version_id: Option<&'a str>,
+}
+
+impl SiteRecord {
+    pub fn deployment_for(&self, scope: HostScope, preview_version_id: Option<&str>) -> Option<ChosenDeployment<'_>> {
+        let live = || {
+            self.live_deployment
+                .as_ref()
+                .map(deployed)
+                .or_else(|| self.db_live.as_ref().and_then(database_stored))
+        };
+        match scope {
+            HostScope::NextHost => {
+                if let Some(version_id) = preview_version_id {
+                    if let Some(deployment) = self.preview_deployments.get(version_id) {
+                        return Some(deployed(deployment));
+                    }
+                    if let Some(chosen) = self.db_previews.get(version_id).and_then(database_stored) {
+                        return Some(chosen);
+                    }
+                }
+                self.preview_deployments.values().next().map(deployed).or_else(live)
+            }
+            HostScope::PreviewSlot(_) => {
+                let version_id = preview_version_id?;
+                if let Some(deployment) = self.preview_deployments.get(version_id) {
+                    return Some(deployed(deployment));
+                }
+                self.db_previews.get(version_id).and_then(database_stored)
+            }
+            HostScope::OwnHost | HostScope::CustomDomain => live(),
+        }
+    }
+}
+
+fn deployed(deployment: &DeploymentRecord) -> ChosenDeployment<'_> {
+    ChosenDeployment {
+        deployment,
+        db_version_id: None,
+    }
+}
+
+fn database_stored(deployment: &DeploymentRecord) -> Option<ChosenDeployment<'_>> {
+    if deployment.kind != DeploymentKind::Static {
+        return None;
+    }
+    let version_id = deployment.id.strip_prefix("db:").filter(|id| !id.is_empty())?;
+    Some(ChosenDeployment {
+        deployment,
+        db_version_id: Some(version_id),
+    })
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -216,6 +278,7 @@ fn default_hosts_domain() -> String {
 pub enum HostScope {
     OwnHost,
     NextHost,
+    PreviewSlot(u8),
     CustomDomain,
 }
 
@@ -229,6 +292,7 @@ pub enum ResolvedHost {
     UnknownOwnHost {
         scope: HostScope,
     },
+    AlmostReady,
 }
 
 #[derive(Debug, Clone)]
@@ -259,10 +323,10 @@ pub struct RouteTable {
     sites_by_slug: Arc<HashMap<String, Arc<SiteRecord>>>,
     sites_by_id: Arc<HashMap<String, Arc<SiteRecord>>>,
     domains_by_host: Arc<HashMap<String, CustomDomainRecord>>,
+    routing_ok_domain_ids: Arc<HashSet<String>>,
     deployment_snapshot_upstreams: Arc<HashMap<String, Option<String>>>,
     upstream_overrides: HashMap<String, UpstreamOverride>,
     content_type_headers: Arc<HashMap<String, HeaderValue>>,
-    etag_headers: Arc<HashMap<String, HeaderValue>>,
 }
 
 pub struct SharedRoutes {
@@ -298,15 +362,17 @@ impl RouteTable {
         let mut sites_by_id = HashMap::with_capacity(snapshot.sites.len());
         let mut deployment_snapshot_upstreams = HashMap::with_capacity(snapshot.sites.len());
         let mut content_type_headers = HashMap::new();
-        let mut etag_headers = HashMap::new();
         for site in snapshot.sites {
             if let Some(ref dep) = site.live_deployment {
-                collect_precomputed_headers(&dep.manifest, &mut content_type_headers, &mut etag_headers);
+                collect_precomputed_headers(&dep.manifest, &mut content_type_headers);
                 deployment_snapshot_upstreams.insert(dep.id.clone(), dep.upstream_addr.clone());
             }
             for dep in site.preview_deployments.values() {
-                collect_precomputed_headers(&dep.manifest, &mut content_type_headers, &mut etag_headers);
+                collect_precomputed_headers(&dep.manifest, &mut content_type_headers);
                 deployment_snapshot_upstreams.insert(dep.id.clone(), dep.upstream_addr.clone());
+            }
+            for dep in site.db_live.iter().chain(site.db_previews.values()) {
+                collect_precomputed_headers(&dep.manifest, &mut content_type_headers);
             }
             let arc = Arc::new(site);
             sites_by_slug.insert(arc.slug.clone(), Arc::clone(&arc));
@@ -334,10 +400,10 @@ impl RouteTable {
             sites_by_slug: Arc::new(sites_by_slug),
             sites_by_id: Arc::new(sites_by_id),
             domains_by_host: Arc::new(domains_by_host),
+            routing_ok_domain_ids: Arc::new(HashSet::new()),
             deployment_snapshot_upstreams: Arc::new(deployment_snapshot_upstreams),
             upstream_overrides: HashMap::new(),
             content_type_headers: Arc::new(content_type_headers),
-            etag_headers: Arc::new(etag_headers),
         }
     }
 
@@ -352,15 +418,33 @@ impl RouteTable {
 
     #[inline]
     pub fn etag_header(&self, sha256: &str) -> Option<HeaderValue> {
-        if let Some(val) = self.etag_headers.get(sha256) {
-            return Some(val.clone());
+        // WHY: Format 64-byte SHA-256 ETags on the stack instead of duplicating every manifest digest into a RouteTable HashMap.
+        let bytes = sha256.as_bytes();
+        if bytes.len() == 64 {
+            let mut buf = [0u8; 66];
+            buf[0] = b'"';
+            buf[1..65].copy_from_slice(bytes);
+            buf[65] = b'"';
+            return HeaderValue::from_bytes(&buf).ok();
         }
         HeaderValue::from_str(&format!("\"{sha256}\"")).ok()
     }
 
     pub fn apply_snapshot(&mut self, snapshot: EdgeSnapshot) {
+        self.apply_prebuilt(Self::from_snapshot(snapshot));
+    }
+
+    pub fn apply_prebuilt(&mut self, mut next: RouteTable) {
+        if !self.routing_ok_domain_ids.is_empty() {
+            next.routing_ok_domain_ids = Arc::new(
+                next.domains_by_host
+                    .values()
+                    .filter(|domain| self.routing_ok_domain_ids.contains(&domain.id))
+                    .map(|domain| domain.id.clone())
+                    .collect(),
+            );
+        }
         let old_overrides = std::mem::take(&mut self.upstream_overrides);
-        let mut next = Self::from_snapshot(snapshot);
         if !old_overrides.is_empty() {
             let mut active_upstreams: HashMap<&str, Option<&str>> = HashMap::new();
             for site in next.sites_by_id.values() {
@@ -505,6 +589,26 @@ impl RouteTable {
         updated
     }
 
+    pub fn domain_routing_differs(&self, results: &[(String, bool)]) -> bool {
+        results
+            .iter()
+            .any(|(id, routing_ok)| self.routing_ok_domain_ids.contains(id) != *routing_ok)
+    }
+
+    pub fn set_domain_routing(&mut self, results: &[(String, bool)]) {
+        if !self.domain_routing_differs(results) {
+            return;
+        }
+        let ids = Arc::make_mut(&mut self.routing_ok_domain_ids);
+        for (id, routing_ok) in results {
+            if *routing_ok {
+                ids.insert(id.clone());
+            } else {
+                ids.remove(id);
+            }
+        }
+    }
+
     pub fn upstream_for(&self, deployment: &DeploymentRecord) -> Option<String> {
         match self.upstream_overrides.get(&deployment.id) {
             Some(UpstreamOverride::Set(addr)) => Some(addr.clone()),
@@ -521,7 +625,7 @@ impl RouteTable {
             if !self.domains_enabled {
                 return false;
             }
-            if !matches!(domain.status, DomainStatus::DnsVerified | DomainStatus::TlsActive) {
+            if !is_verified(domain.status) && !self.routing_ok_domain_ids.contains(&domain.id) {
                 return false;
             }
             return self
@@ -547,10 +651,10 @@ impl RouteTable {
             if !self.domains_enabled {
                 return None;
             }
-            if !matches!(domain.status, DomainStatus::DnsVerified | DomainStatus::TlsActive) {
-                return None;
-            }
             let site = self.sites_by_id.get(&domain.site_id)?.clone();
+            if !is_verified(domain.status) {
+                return (!site.taken_down).then_some(ResolvedHost::AlmostReady);
+            }
             let redirect = match &site.primary_custom_domain {
                 Some(primary) if !domain.is_primary && primary.as_str() != host.as_ref() && !site.taken_down => {
                     Some(primary.clone())
@@ -573,9 +677,10 @@ impl RouteTable {
                         .as_ref()
                         .filter(|primary| {
                             self.domains_enabled
-                                && self.domains_by_host.get(*primary).map_or(false, |d| {
-                                    matches!(d.status, DomainStatus::DnsVerified | DomainStatus::TlsActive)
-                                })
+                                && self
+                                    .domains_by_host
+                                    .get(*primary)
+                                    .map_or(false, |d| is_verified(d.status))
                         })
                         .cloned()
                 } else {
@@ -611,6 +716,15 @@ impl RouteTable {
                     }
                     return None;
                 }
+                if let Some((slug, slot_str)) = label.rsplit_once("--p") {
+                    if slot_str.len() == 1 {
+                        let b = slot_str.as_bytes()[0];
+                        if (b'0'..=b'7').contains(&b) && is_valid_slug(slug) {
+                            return Some((slug, HostScope::PreviewSlot(b - b'0')));
+                        }
+                    }
+                    return None;
+                }
                 if is_valid_slug(label) {
                     return Some((label, HostScope::OwnHost));
                 }
@@ -621,21 +735,19 @@ impl RouteTable {
     }
 }
 
+fn is_verified(status: DomainStatus) -> bool {
+    matches!(status, DomainStatus::DnsVerified | DomainStatus::TlsActive)
+}
+
 fn collect_precomputed_headers(
     manifest: &SiteManifest,
     content_types: &mut HashMap<String, HeaderValue>,
-    etags: &mut HashMap<String, HeaderValue>,
 ) {
     for file in manifest.files.values() {
         if !content_types.contains_key(&file.content_type) {
             let hv = HeaderValue::from_str(&file.content_type)
                 .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
             content_types.insert(file.content_type.clone(), hv);
-        }
-        if !etags.contains_key(&file.sha256) {
-            if let Ok(ev) = HeaderValue::from_str(&format!("\"{}\"", file.sha256)) {
-                etags.insert(file.sha256.clone(), ev);
-            }
         }
     }
 }
@@ -1009,9 +1121,12 @@ mod tests {
                     memory_mb: 512,
                     vcpu_limit: 1.0,
                     env_spec: HashMap::new(),
+                    has_credential_inputs: false,
                 }),
                 preview_deployments: HashMap::new(),
                 primary_custom_domain: Some("nordicbakery.dk".to_string()),
+                db_live: None,
+                db_previews: HashMap::new(),
             }],
             custom_domains: vec![
                 CustomDomainRecord {
@@ -1059,9 +1174,63 @@ mod tests {
         assert!(table.is_tls_allowed("www.nordicbakery.dk"));
         assert!(table.is_tls_allowed("nordic-bakery.qorpera.site"));
         assert!(table.is_tls_allowed("nordic-bakery--next.qorpera.site"));
+        assert!(table.is_tls_allowed("nordic-bakery--p0.qorpera.site"));
+        assert!(table.is_tls_allowed("nordic-bakery--p7.qorpera.site"));
+        assert!(!table.is_tls_allowed("nordic-bakery--p8.qorpera.site"));
+        assert!(!table.is_tls_allowed("nordic-bakery--pab12cd34.qorpera.site"));
         assert!(!table.is_tls_allowed("unverified.dk"));
         assert!(!table.is_tls_allowed("random-attacker.com"));
         assert!(!table.is_tls_allowed("nonexistent.qorpera.site"));
+        assert!(!table.is_tls_allowed("nonexistent--p0.qorpera.site"));
+        assert!(matches!(
+            table.resolve_host("nordic-bakery--p2.qorpera.site"),
+            Some(ResolvedHost::Site { scope: HostScope::PreviewSlot(2), canonical_redirect: None, .. })
+        ));
+    }
+
+    #[test]
+    fn tls_allowed_once_routing_points_here_before_the_txt_is_found() {
+        let mut table = RouteTable::from_snapshot(sample_snapshot());
+        assert!(!table.is_tls_allowed("unverified.dk"));
+        assert!(matches!(table.resolve_host("unverified.dk"), Some(ResolvedHost::AlmostReady)));
+        assert!(table.resolve_host("random-attacker.com").is_none());
+
+        let routing = vec![("dom-3".to_string(), true), ("dom-unknown".to_string(), true)];
+        assert!(table.domain_routing_differs(&routing));
+        table.set_domain_routing(&routing);
+        assert!(!table.domain_routing_differs(&routing));
+        assert!(table.is_tls_allowed("unverified.dk"));
+        assert!(!table.is_tls_allowed("random-attacker.com"));
+        assert!(matches!(table.resolve_host("unverified.dk"), Some(ResolvedHost::AlmostReady)));
+
+        table.apply_snapshot(sample_snapshot());
+        assert!(table.is_tls_allowed("unverified.dk"));
+
+        let mut disabled = sample_snapshot();
+        disabled.domains_enabled = false;
+        let mut off = table.clone();
+        off.apply_snapshot(disabled);
+        assert!(!off.is_tls_allowed("unverified.dk"));
+        assert!(off.resolve_host("unverified.dk").is_none());
+
+        let mut taken_down = sample_snapshot();
+        taken_down.sites[0].taken_down = true;
+        let mut down = table.clone();
+        down.apply_snapshot(taken_down);
+        assert!(!down.is_tls_allowed("unverified.dk"));
+        assert!(down.resolve_host("unverified.dk").is_none());
+
+        let mut removed = sample_snapshot();
+        removed.custom_domains.retain(|d| d.id != "dom-3");
+        table.apply_snapshot(removed);
+        assert!(!table.is_tls_allowed("unverified.dk"));
+        table.apply_snapshot(sample_snapshot());
+        assert!(!table.is_tls_allowed("unverified.dk"));
+
+        table.set_domain_routing(&[("dom-3".to_string(), true)]);
+        assert!(table.is_tls_allowed("unverified.dk"));
+        table.set_domain_routing(&[("dom-3".to_string(), false)]);
+        assert!(!table.is_tls_allowed("unverified.dk"));
     }
 
     #[test]
@@ -1174,5 +1343,74 @@ mod tests {
         assert_eq!(dep.health_path, "/");
         assert_eq!(dep.idle_timeout_sec, 900);
         assert_eq!(dep.memory_mb, 512);
+    }
+
+    #[test]
+    fn snapshot_before_and_after_database_stored_sites() {
+        let before = r#"{"hosts_enabled": true, "public_enabled": true, "sites": [{
+            "id": "s1", "slug": "old-shape", "is_public": false, "taken_down": false,
+            "password_sha256": "aa", "password_version": 2, "live_deployment": null,
+            "preview_deployments": {}, "primary_custom_domain": null
+        }]}"#;
+        let parsed: EdgeSnapshot = serde_json::from_str(before).unwrap();
+        let site = &parsed.sites[0];
+        assert!(site.db_live.is_none() && site.db_previews.is_empty());
+        assert!(site.deployment_for(HostScope::OwnHost, None).is_none());
+        assert!(site.deployment_for(HostScope::NextHost, Some("v-2")).is_none());
+
+        let sha = "b".repeat(64);
+        let after = format!(
+            r#"{{"hosts_enabled": true, "public_enabled": true, "sites": [{{
+            "id": "s1", "slug": "new-shape", "is_public": false, "taken_down": false,
+            "password_sha256": null, "password_version": 3, "live_deployment": null,
+            "preview_deployments": {{}}, "primary_custom_domain": null,
+            "db_live": {{"id": "db:v-1", "kind": "static", "manifest": {{"files": {{
+                "index.html": {{"sha256": "{sha}", "bytes": 12, "content_type": "text/html; charset=utf-8"}}}}}}}},
+            "db_previews": {{
+                "v-2": {{"id": "db:v-2", "kind": "static", "manifest": {{"files": {{}}}}}},
+                "v-3": {{"id": "db:v-3", "kind": "server", "oci_image_ref": "x", "manifest": {{}}}},
+                "v-4": {{"id": "dep-4", "kind": "static", "manifest": {{}}}}
+            }},
+            "a_key_from_a_later_snapshot": {{"anything": [1, 2]}}
+        }}], "another_later_key": true}}"#
+        );
+        let parsed: EdgeSnapshot = serde_json::from_str(&after).unwrap();
+        let site = &parsed.sites[0];
+        let live = site.deployment_for(HostScope::OwnHost, None).unwrap();
+        assert_eq!(live.deployment.id, "db:v-1");
+        assert_eq!(live.db_version_id, Some("v-1"));
+        assert_eq!(live.deployment.manifest.files["index.html"].sha256, sha);
+        let custom = site.deployment_for(HostScope::CustomDomain, None).unwrap();
+        assert_eq!(custom.db_version_id, Some("v-1"));
+        let next = site.deployment_for(HostScope::NextHost, Some("v-2")).unwrap();
+        assert_eq!(next.db_version_id, Some("v-2"));
+        let not_static = site.deployment_for(HostScope::NextHost, Some("v-3")).unwrap();
+        assert_eq!(not_static.db_version_id, Some("v-1"));
+        let not_db = site.deployment_for(HostScope::NextHost, Some("v-4")).unwrap();
+        assert_eq!(not_db.db_version_id, Some("v-1"));
+        let unknown = site.deployment_for(HostScope::NextHost, Some("v-9")).unwrap();
+        assert_eq!(unknown.db_version_id, Some("v-1"));
+
+        let table = RouteTable::from_snapshot(parsed);
+        assert_eq!(
+            table.etag_header(&sha).unwrap(),
+            HeaderValue::from_str(&format!("\"{sha}\"")).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_deployment_wins_over_database_stored_versions() {
+        let mut snap = sample_snapshot();
+        let mut db = snap.sites[0].live_deployment.clone().unwrap();
+        db.id = "db:v-1".to_string();
+        snap.sites[0].db_live = Some(db.clone());
+        snap.sites[0].db_previews.insert("v-1".to_string(), db);
+        let site = &snap.sites[0];
+        let live = site.deployment_for(HostScope::OwnHost, None).unwrap();
+        assert_eq!(live.deployment.id, "dep-1");
+        assert!(live.db_version_id.is_none());
+        let next = site.deployment_for(HostScope::NextHost, None).unwrap();
+        assert_eq!(next.deployment.id, "dep-1");
+        assert!(next.db_version_id.is_none());
     }
 }

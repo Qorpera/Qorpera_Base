@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import { UUID_PATTERN as UUID } from "@qorpera/contracts";
 import { parseCompanyComputerScreenshotAsset } from "./cloud-company-computer-screenshots.ts";
 import { CloudCompanyPathRpcMissing, CloudCompanyPathRpcRefusal } from "./cloud-company-path-refusal.ts";
 import type { CloudNativeFenceRequest } from "./cloud-native-result-fence.ts";
@@ -12,7 +13,6 @@ import {
 } from "./cloud-native-tool-authority.ts";
 import type { CloudNativeFencedResult } from "./cloud-native-tool-boundary.ts";
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const SHA = /^[0-9a-f]{64}$/;
 
 export type CloudCompanyPathRpc =
@@ -34,6 +34,8 @@ export type CloudCompanyPathRpc =
 	| "qorpera_claude_worker_fall_back"
 	| "qorpera_record_claude_run_usage"
 	| "qorpera_record_gemini_run_usage"
+	| "qorpera_record_gemini_voice_usage"
+	| "qorpera_record_gemini_image_usage"
 	| "qorpera_record_gemini_cap_reached"
 	| "qorpera_record_gemini_key_error"
 	| "qorpera_describe_company_run_context"
@@ -79,6 +81,7 @@ export type CloudCompanyPathRpc =
 	| "qorpera_folder_read"
 	| "qorpera_folder_list"
 	| "qorpera_folder_commit"
+	| "qorpera_folder_follow_up_run_commit"
 	| "qorpera_folder_memory_commit"
 	| "qorpera_memory_run_log_place"
 	| "qorpera_memory_run_resume"
@@ -92,6 +95,7 @@ export type CloudCompanyPathRpc =
 	// a member's yes to a step that destroys data (slice 7, 20260930764000).
 	| "qorpera_run_data_pass"
 	| "qorpera_run_data_pass_approved"
+	| "qorpera_run_company_numbers"
 	// Staging a folder-v2 file's bytes (core C1d).
 	| "qorpera_folder_open_upload"
 	| "qorpera_folder_seal_upload"
@@ -116,7 +120,15 @@ export type CloudCompanyPathRpc =
 	// The company's code kept in Qorpera (20260930720000): an agent's undo of a change, how that request stands, and
 	// what a customer will notice of a change, with a picture of it.
 	| "qorpera_folder_request_code_undo"
+	| "qorpera_folder_request_code_undo_v2"
 	| "qorpera_folder_code_request"
+	| "qorpera_folder_code_request_v2"
+	| "qorpera_folder_code_status"
+	| "qorpera_folder_code_claim_overlaps"
+	| "qorpera_folder_code_history"
+	| "qorpera_folder_code_query"
+	| "qorpera_folder_code_lifecycle"
+	| "qorpera_folder_code_github_sync"
 	| "qorpera_folder_describe_code_change"
 	// Existing code brought in as a repository kept in Qorpera (20260930736000): an agent's ask, and how it stands.
 	| "qorpera_folder_request_code_import"
@@ -132,6 +144,7 @@ export type CloudCompanyPathRpc =
 	// Company mail (M2b): an agent's email from a mailbox, queued for the platform's sender; finding received mail.
 	| "qorpera_send_agent_mail"
 	| "qorpera_find_agent_mail"
+	| "qorpera_manage_agent_mail"
 	// Company accounts (A1-4): the company's accounts and mailboxes, and the id of the agent's todo by key.
 	| "qorpera_find_company_accounts"
 	// Summary trees (M1b-3): zoom, and the platform read of the tree blocks a zoom result or a view showed. The primary
@@ -153,13 +166,19 @@ export type CloudCompanyPathRpc =
 	// Private app links (v195, 20260930562000): the check before the review, and the share with its one-time claim.
 	| "qorpera_site_share_check"
 	| "qorpera_site_share_app"
+	| "qorpera_site_agent_list_versions"
+	| "qorpera_site_agent_activate_version"
 	| "qorpera_native_surface_describe_senses"
 	| "qorpera_native_surface_propose"
 	| "qorpera_native_surface_start_session"
+	| "qorpera_native_surface_steer_session"
 	| "qorpera_native_surface_manage_automation"
 	| "qorpera_native_surface_record_change"
+	| "qorpera_native_surface_upsert_artifact"
+	| "qorpera_native_surface_report_progress"
 	| "qorpera_native_surface_read_session_turn"
 	| "qorpera_native_surface_session_images"
+	| "qorpera_native_list_company_interfaces"
 	| "qorpera_native_surface_complete_turn"
 	| "qorpera_native_surface_renew_lease";
 
@@ -259,6 +278,15 @@ export class CloudCompanyPathGateway {
 	/** The one-call run check: the database lacks it (a runtime ahead of 20260930618000), or it has answered this run. */
 	#checkUnavailable = false;
 	#checkAnswered = false;
+	readonly #contextOutputCache = new Map<
+		string,
+		{
+			readonly raw: string;
+			readonly kind: CloudNativeFencedResult["kind"];
+			readonly imageSha256: string | undefined;
+			readonly entry: Record<string, unknown>;
+		}
+	>();
 
 	constructor(options: {
 		binding: CloudNativeToolBinding;
@@ -403,6 +431,16 @@ export class CloudCompanyPathGateway {
 			turnId: frame.turnId || null,
 			purpose: frame.purpose,
 			outputs: outputs.map((output) => {
+				if (output.capture === undefined) {
+					const cached = this.#contextOutputCache.get(output.callId);
+					if (
+						cached &&
+						cached.raw === output.output &&
+						cached.kind === output.kind &&
+						cached.imageSha256 === output.imageSha256
+					)
+						return cached.entry;
+				}
 				const envelope = JSON.parse(output.output) as {
 					status?: string;
 					provenance?: {
@@ -460,7 +498,7 @@ export class CloudCompanyPathGateway {
 						envelope.content.includedBytes !== Buffer.byteLength(envelope.content.text))
 				)
 					throw new Error("Company File output provenance changed");
-				return {
+				const entry: Record<string, unknown> = {
 					...(capture ? { capture } : {}),
 					callId: output.callId,
 					kind: output.kind,
@@ -471,6 +509,19 @@ export class CloudCompanyPathGateway {
 					includedBytes: readId ? envelope.content!.includedBytes! : null,
 					includedSha256: readId ? createHash("sha256").update(envelope.content!.text!).digest("hex") : null,
 				};
+				if (output.capture === undefined) {
+					this.#contextOutputCache.set(output.callId, {
+						raw: output.output,
+						kind: output.kind,
+						imageSha256: output.imageSha256,
+						entry,
+					});
+					if (this.#contextOutputCache.size > 8_192) {
+						const oldest = this.#contextOutputCache.keys().next().value;
+						if (oldest !== undefined) this.#contextOutputCache.delete(oldest);
+					}
+				}
+				return entry;
 			}),
 		};
 	}

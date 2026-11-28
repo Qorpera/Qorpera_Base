@@ -3,7 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "vitest";
 import { CompanyController } from "../src/app/company.ts";
 import { CompanyMail } from "../src/app/company-mail.ts";
-import { type MailboxManage, renderMailbox } from "../src/app/views/mailbox.ts";
+import { disposeMailbox, isMailDraftEmpty, type MailboxManage, renderMailbox } from "../src/app/views/mailbox.ts";
 import type { EventHook } from "../src/cloud/event-hooks.ts";
 import {
 	type WebRoutine,
@@ -15,6 +15,7 @@ import {
 import type { HostedProfileRole } from "../src/cloud/types.ts";
 import { openMenu } from "../src/ui/context-menu.ts";
 import { formatPresentationDate, h } from "../src/ui/dom.ts";
+import { MAIL_INIT, MAIL_OPEN, MAIL_READY } from "../src/ui/mail-frame.ts";
 import { setLanguagePreference, setTimeZonePreference } from "../src/ui/preferences.ts";
 import { fixture, id, profileA, scrolledTo, session, stubFigureMotion, team, timestamp, userA } from "./fixtures.ts";
 import { type FolderFake, folderFake } from "./folder-fake.ts";
@@ -3549,5 +3550,718 @@ describe("Digital Post", () => {
 		expect(pendingSignals.every((s) => !s.aborted)).toBe(true);
 		reader.dispose();
 		expect(pendingSignals.every((s) => s.aborted)).toBe(true);
+	});
+
+	it("supports starring, trashing with undo, archiving, unsubscribing, and blocking senders", async () => {
+		const { main, fake } = await mailbox((mail) => {
+			mail.threads = [
+				summary(1, { fromAddress: "news@promo.example", subject: "Weekly digest" }),
+				summary(2, { fromAddress: "web@promo.example", subject: "Web-only newsletter" }),
+			];
+			mail.reads[thread(1)] = {
+				thread: thread(1),
+				address: ADDRESS.address,
+				messages: [received(1, { fromAddress: "news@promo.example", subject: "Weekly digest" })],
+				more: false,
+				waiting: [],
+				unsubscribe: {
+					deliveryId: id(910),
+					oneClick: true,
+					webUrl: "https://promo.example/unsub",
+					urls: ["https://promo.example/unsub"],
+				},
+			};
+			mail.reads[thread(2)] = {
+				thread: thread(2),
+				address: ADDRESS.address,
+				messages: [received(2, { fromAddress: "web@promo.example", subject: "Web-only newsletter" })],
+				more: false,
+				waiting: [],
+				unsubscribe: {
+					deliveryId: id(911),
+					oneClick: false,
+					webUrl: "https://promo.example/manage",
+					urls: ["https://promo.example/manage"],
+				},
+			};
+		});
+
+		await vi.waitFor(() => expect(lines(main)).toHaveLength(2));
+		lines(main)[0]!.querySelector<HTMLButtonElement>(".mailbox-star")!.click();
+		await vi.waitFor(() =>
+			expect(calls(fake, "qorpera_member_mail_update_threads").at(-1)).toMatchObject({
+				p_threads: [thread(1)],
+				p_action: "star",
+			}),
+		);
+		tab(main, "Starred");
+		await vi.waitFor(() => expect(lines(main)).toHaveLength(1));
+		expect(lines(main)[0]!.querySelector(".mailbox-subject")?.textContent).toBe("Weekly digest");
+
+		tab(main, "Inbox");
+		await vi.waitFor(() => expect(lines(main)).toHaveLength(2));
+		lines(main)[0]!.querySelector<HTMLButtonElement>(".mailbox-open")!.click();
+		await vi.waitFor(() => expect(button(main, "Unsubscribe")).toBeDefined());
+		button(main, "Unsubscribe")!.click();
+		await vi.waitFor(() =>
+			expect(calls(fake, "qorpera_member_mail_unsubscribe").at(-1)).toMatchObject({
+				p_thread: thread(1),
+				p_delivery_id: id(910),
+			}),
+		);
+		await vi.waitFor(() =>
+			expect(main.querySelector(".mailbox-unsubscribe-status")?.textContent).toBe("Unsubscribed"),
+		);
+
+		button(main, "Move to Trash")!.click();
+		await vi.waitFor(() =>
+			expect(calls(fake, "qorpera_member_mail_update_threads").at(-1)).toMatchObject({
+				p_threads: [thread(1)],
+				p_action: "trash",
+			}),
+		);
+		await vi.waitFor(() => expect(button(main, "Undo")).toBeDefined());
+		button(main, "Undo")!.click();
+		await vi.waitFor(() =>
+			expect(calls(fake, "qorpera_member_mail_update_threads").at(-1)).toMatchObject({
+				p_threads: [thread(1)],
+				p_action: "restore",
+			}),
+		);
+		await vi.waitFor(() => expect(lines(main)).toHaveLength(2));
+
+		lines(main)[1]!.querySelector<HTMLButtonElement>(".mailbox-open")!.click();
+		await vi.waitFor(() => expect(main.querySelector('a[href="https://promo.example/manage"]')).not.toBeNull());
+		expect(main.querySelector('a[href="https://promo.example/manage"]')?.getAttribute("rel")).toBe(
+			"noopener noreferrer",
+		);
+
+		button(main, "Block sender")!.click();
+		await vi.waitFor(() => expect(document.querySelector(".confirm-dialog")).not.toBeNull());
+		button(document.querySelector(".confirm-dialog")!, "Cancel")!.click();
+		expect(calls(fake, "qorpera_member_mail_block_sender")).toHaveLength(0);
+
+		button(main, "Block sender")!.click();
+		await vi.waitFor(() => expect(document.querySelector(".confirm-dialog")).not.toBeNull());
+		button(document.querySelector(".confirm-dialog")!, "Block sender")!.click();
+		await vi.waitFor(() =>
+			expect(calls(fake, "qorpera_member_mail_block_sender").at(-1)).toMatchObject({
+				p_sender: "web@promo.example",
+				p_trash_existing: true,
+			}),
+		);
+
+		tab(main, "Trash");
+		await vi.waitFor(() => expect(lines(main)).toHaveLength(1));
+		expect(lines(main)[0]!.querySelector(".mailbox-subject")?.textContent).toBe("Web-only newsletter");
+		button(lines(main)[0]!, "Restore to Inbox")!.click();
+		await vi.waitFor(() =>
+			expect(calls(fake, "qorpera_member_mail_update_threads").at(-1)).toMatchObject({
+				p_threads: [thread(2)],
+				p_action: "restore",
+			}),
+		);
+		await vi.waitFor(() => expect(lines(main)).toHaveLength(0));
+
+		tab(main, "Inbox");
+		await vi.waitFor(() => expect(lines(main)).toHaveLength(2));
+		lines(main)[0]!.querySelector<HTMLButtonElement>(".mailbox-open")!.click();
+		await vi.waitFor(() => expect(button(main, "Archive")).toBeDefined());
+		button(main, "Archive")!.click();
+		await vi.waitFor(() =>
+			expect(calls(fake, "qorpera_member_mail_update_threads").at(-1)).toMatchObject({
+				p_threads: [thread(1)],
+				p_action: "archive",
+			}),
+		);
+		await vi.waitFor(() => expect(lines(main)).toHaveLength(1));
+		tab(main, "Archived");
+		await vi.waitFor(() => expect(lines(main)).toHaveLength(1));
+		expect(lines(main)[0]!.querySelector(".mailbox-subject")?.textContent).toBe("Weekly digest");
+		button(lines(main)[0]!, "Move back to Inbox")!.click();
+		await vi.waitFor(() =>
+			expect(calls(fake, "qorpera_member_mail_update_threads").at(-1)).toMatchObject({
+				p_threads: [thread(1)],
+				p_action: "unarchive",
+			}),
+		);
+		await vi.waitFor(() => expect(lines(main)).toHaveLength(0));
+
+		tab(main, "Addresses");
+		await vi.waitFor(() =>
+			expect(main.querySelector(".mailbox-blocked-sender")?.textContent).toBe("web@promo.example"),
+		);
+		button(main, "Unblock")!.click();
+		await vi.waitFor(() =>
+			expect(calls(fake, "qorpera_member_mail_unblock_sender").at(-1)).toMatchObject({
+				p_sender: "web@promo.example",
+			}),
+		);
+		await vi.waitFor(() => expect(main.querySelector(".mailbox-blocked")).toBeNull());
+	});
+
+	it("rolls back only the failed thread action without clobbering concurrent mutations and shows inline browser_required links", async () => {
+		const { f, main, fake } = await mailbox((mail) => {
+			mail.threads = [
+				summary(1, { fromAddress: "a@outside.example", subject: "Alpha" }),
+				summary(2, { fromAddress: "b@outside.example", subject: "Beta" }),
+			];
+			mail.reads[thread(1)] = {
+				thread: thread(1),
+				address: ADDRESS.address,
+				messages: [received(1, { fromAddress: "a@outside.example", subject: "Alpha" })],
+				more: false,
+				waiting: [],
+				unsubscribe: {
+					deliveryId: id(915),
+					oneClick: true,
+					webUrl: "https://outside.example/unsub-portal",
+					urls: ["https://outside.example/unsub-portal"],
+				},
+			};
+		});
+		await vi.waitFor(() => expect(lines(main)).toHaveLength(2));
+
+		let rejectStar!: (err: Error) => void;
+		const starPending = new Promise<never>((_resolve, reject) => {
+			rejectStar = reject;
+		});
+		const baseRpc = (f.cloud.rpc as unknown as Mock).getMockImplementation()!;
+		(f.cloud.rpc as unknown as Mock).mockImplementation(async (fn: string, args: Record<string, unknown>) => {
+			if (fn === "qorpera_member_mail_update_threads" && args.p_action === "star") {
+				return starPending;
+			}
+			if (fn === "qorpera_member_mail_unsubscribe") {
+				const targetThread = String(args.p_thread);
+				const read = fake.reads[targetThread];
+				if (read?.unsubscribe) {
+					read.unsubscribe = {
+						...(read.unsubscribe as Record<string, unknown>),
+						status: "browser_required",
+						method: "browser",
+					};
+				}
+				return {
+					unsubscribeId: id(981),
+					thread: targetThread,
+					method: "browser",
+					status: "browser_required",
+					urls: ["https://outside.example/unsub-portal"],
+				};
+			}
+			return baseRpc(fn, args);
+		});
+
+		lines(main)[0]!.querySelector<HTMLButtonElement>(".mailbox-star")!.click();
+		await vi.waitFor(() =>
+			expect(lines(main)[0]!.querySelector(".mailbox-star")?.classList.contains("is-starred")).toBe(true),
+		);
+		button(lines(main)[1]!, "Move to Trash")!.click();
+		await vi.waitFor(() => expect(lines(main)).toHaveLength(1));
+
+		rejectStar(new Error("transient network error"));
+		await vi.waitFor(() =>
+			expect(lines(main)[0]!.querySelector(".mailbox-star")?.classList.contains("is-starred")).toBe(false),
+		);
+		expect(lines(main)).toHaveLength(1);
+		expect(lines(main)[0]!.querySelector(".mailbox-subject")?.textContent).toBe("Alpha");
+
+		const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
+		lines(main)[0]!.querySelector<HTMLButtonElement>(".mailbox-open")!.click();
+		await vi.waitFor(() => expect(button(main, "Unsubscribe")).toBeDefined());
+		button(main, "Unsubscribe")!.click();
+		await vi.waitFor(() =>
+			expect(main.querySelector('a[href="https://outside.example/unsub-portal"]')?.textContent).toContain(
+				"Open unsubscribe page",
+			),
+		);
+		expect(openSpy).not.toHaveBeenCalled();
+	});
+
+	it("hides star, trash, unsubscribe, and block controls for viewers and handles denied blocked-senders reads", async () => {
+		const { f, main, fake } = await mailbox((mail) => {
+			mail.threads = [summary(1, { starred: true })];
+			mail.reads[thread(1)] = {
+				thread: thread(1),
+				address: ADDRESS.address,
+				starred: true,
+				messages: [received(1)],
+				more: false,
+				waiting: [],
+				unsubscribe: {
+					deliveryId: id(912),
+					oneClick: true,
+					urls: ["https://promo.example/unsub"],
+				},
+			};
+		}, "viewer");
+
+		const baseRpc = (f.cloud.rpc as unknown as Mock).getMockImplementation()!;
+		(f.cloud.rpc as unknown as Mock).mockImplementation(async (fn: string, args: Record<string, unknown>) => {
+			if (fn === "qorpera_member_mail_blocked_senders") {
+				fake.calls.push({ fn, args });
+				throw Object.assign(new Error("permission denied"), { code: "42501", denied: true });
+			}
+			return baseRpc(fn, args);
+		});
+
+		await vi.waitFor(() => expect(lines(main)).toHaveLength(1));
+		expect(main.querySelector(".mailbox-star")).toBeNull();
+		expect(main.querySelector(".mailbox-row-tools")).toBeNull();
+		lines(main)[0]!.querySelector<HTMLButtonElement>(".mailbox-open")!.click();
+		await vi.waitFor(() => expect(main.querySelector(".mailbox-message")).not.toBeNull());
+		expect(main.querySelector(".mailbox-toolbar-actions")).toBeNull();
+		expect(button(main, "Move to Trash")).toBeUndefined();
+		expect(button(main, "Unsubscribe")).toBeUndefined();
+		expect(button(main, "Block sender")).toBeUndefined();
+
+		button(main, "Back to Inbox")!.click();
+		tab(main, "Addresses");
+		await vi.waitFor(() => expect(calls(fake, "qorpera_member_mail_blocked_senders")).toHaveLength(1));
+		expect(main.querySelector(".mailbox-blocked")).toBeNull();
+	});
+
+	it("supports archived toolbar unarchive, trash row restore, block confirm + exact multi-thread Undo, rerun after in-flight list read, and blocked-senders retry", async () => {
+		const { f, main, fake } = await mailbox((mail) => {
+			mail.threads = [
+				summary(1, { fromAddress: "bulk@sender.example", subject: "Inbox one" }),
+				summary(2, { fromAddress: "bulk@sender.example", subject: "Inbox two" }),
+				summary(3, { fromAddress: "bulk@sender.example", subject: "Archived three", archivedAt: at(10) }),
+				summary(4, { fromAddress: "bulk@sender.example", subject: "Already trashed four", trashedAt: at(20) }),
+				summary(5, { fromAddress: "keep@other.example", subject: "Keep five" }),
+			];
+			mail.reads[thread(1)] = {
+				thread: thread(1),
+				address: ADDRESS.address,
+				messages: [received(1, { fromAddress: "bulk@sender.example", subject: "Inbox one" })],
+				more: false,
+				waiting: [],
+			};
+			mail.reads[thread(3)] = {
+				thread: thread(3),
+				address: ADDRESS.address,
+				archivedAt: at(10),
+				messages: [received(3, { fromAddress: "bulk@sender.example", subject: "Archived three" })],
+				more: false,
+				waiting: [],
+			};
+		});
+		await vi.waitFor(() => expect(lines(main)).toHaveLength(3));
+
+		tab(main, "Trash");
+		await vi.waitFor(() => expect(lines(main)).toHaveLength(1));
+		expect(lines(main)[0]!.querySelector(".mailbox-subject")?.textContent).toBe("Already trashed four");
+		button(lines(main)[0]!, "Restore to Inbox")!.click();
+		await vi.waitFor(() =>
+			expect(calls(fake, "qorpera_member_mail_update_threads").at(-1)).toMatchObject({
+				p_threads: [thread(4)],
+				p_action: "restore",
+			}),
+		);
+		await vi.waitFor(() => expect(lines(main)).toHaveLength(0));
+
+		tab(main, "Inbox");
+		await vi.waitFor(() => expect(lines(main)).toHaveLength(4));
+		const restoredFour = lines(main).find(
+			(row) => row.querySelector(".mailbox-subject")?.textContent === "Already trashed four",
+		)!;
+		button(restoredFour, "Move to Trash")!.click();
+		await vi.waitFor(() => expect(lines(main)).toHaveLength(3));
+
+		tab(main, "Archived");
+		await vi.waitFor(() => expect(lines(main)).toHaveLength(1));
+		lines(main)[0]!.querySelector<HTMLButtonElement>(".mailbox-open")!.click();
+		await vi.waitFor(() => expect(button(main, "Move back to Inbox")).toBeDefined());
+		button(main, "Move back to Inbox")!.click();
+		await vi.waitFor(() =>
+			expect(calls(fake, "qorpera_member_mail_update_threads").at(-1)).toMatchObject({
+				p_threads: [thread(3)],
+				p_action: "unarchive",
+			}),
+		);
+		await vi.waitFor(() => expect(lines(main)).toHaveLength(0));
+
+		tab(main, "Inbox");
+		await vi.waitFor(() => expect(lines(main)).toHaveLength(4));
+		lines(main)
+			.find((row) => row.querySelector(".mailbox-subject")?.textContent === "Archived three")!
+			.querySelector<HTMLButtonElement>(".mailbox-open")!
+			.click();
+		await vi.waitFor(() => expect(button(main, "Archive")).toBeDefined());
+		button(main, "Archive")!.click();
+		await vi.waitFor(() =>
+			expect(calls(fake, "qorpera_member_mail_update_threads").at(-1)).toMatchObject({
+				p_threads: [thread(3)],
+				p_action: "archive",
+			}),
+		);
+		await vi.waitFor(() => expect(lines(main)).toHaveLength(3));
+		lines(main)[0]!.querySelector<HTMLButtonElement>(".mailbox-open")!.click();
+		await vi.waitFor(() => expect(button(main, "Block sender")).toBeDefined());
+		button(main, "Block sender")!.click();
+		await vi.waitFor(() => expect(document.querySelector(".confirm-dialog")).not.toBeNull());
+		button(document.querySelector<HTMLElement>(".confirm-dialog")!, "Cancel")!.click();
+		await vi.waitFor(() => expect(document.querySelector(".confirm-dialog")).toBeNull());
+		expect(calls(fake, "qorpera_member_mail_block_sender")).toHaveLength(0);
+
+		button(main, "Block sender")!.click();
+		await vi.waitFor(() => expect(document.querySelector(".confirm-dialog")).not.toBeNull());
+		button(document.querySelector<HTMLElement>(".confirm-dialog")!, "Block sender")!.click();
+		await vi.waitFor(() => expect(calls(fake, "qorpera_member_mail_block_sender")).toHaveLength(1));
+		await vi.waitFor(() => expect(lines(main)).toHaveLength(1));
+
+		const undo = button(main, "Undo");
+		expect(undo).toBeDefined();
+		undo!.click();
+		await vi.waitFor(() => expect(calls(fake, "qorpera_member_mail_unblock_sender")).toHaveLength(1));
+		await vi.waitFor(() =>
+			expect(
+				calls(fake, "qorpera_member_mail_update_threads").some(
+					(call) =>
+						call.p_action === "restore" &&
+						Array.isArray(call.p_threads) &&
+						call.p_threads.length === 3 &&
+						call.p_threads.includes(thread(1)) &&
+						call.p_threads.includes(thread(2)) &&
+						call.p_threads.includes(thread(3)) &&
+						!call.p_threads.includes(thread(4)),
+				),
+			).toBe(true),
+		);
+		await vi.waitFor(() =>
+			expect(
+				calls(fake, "qorpera_member_mail_update_threads").some(
+					(call) =>
+						call.p_action === "archive" &&
+						Array.isArray(call.p_threads) &&
+						call.p_threads.length === 1 &&
+						call.p_threads[0] === thread(3),
+				),
+			).toBe(true),
+		);
+
+		let releaseInflight!: () => void;
+		const inflightGate = new Promise<void>((resolve) => {
+			releaseInflight = resolve;
+		});
+		let delayedOnce = false;
+		const baseRpc = (f.cloud.rpc as unknown as Mock).getMockImplementation()!;
+		(f.cloud.rpc as unknown as Mock).mockImplementation(async (fn: string, args: Record<string, unknown>) => {
+			if (fn === "qorpera_member_mail_threads" && !delayedOnce) {
+				delayedOnce = true;
+				const answer = await baseRpc(fn, args);
+				await inflightGate;
+				return answer;
+			}
+			return baseRpc(fn, args);
+		});
+
+		const threadsCallsBefore = calls(fake, "qorpera_member_mail_threads").length;
+		lines(main)[0]!.querySelector<HTMLButtonElement>(".mailbox-star")!.click();
+		await vi.waitFor(() => expect(calls(fake, "qorpera_member_mail_threads").length).toBe(threadsCallsBefore + 1));
+		lines(main)[1]!.querySelector<HTMLButtonElement>(".mailbox-star")!.click();
+		await vi.waitFor(() =>
+			expect(calls(fake, "qorpera_member_mail_update_threads").at(-1)).toMatchObject({
+				p_threads: [thread(2)],
+				p_action: "star",
+			}),
+		);
+		releaseInflight();
+		await vi.waitFor(() => expect(calls(fake, "qorpera_member_mail_threads").length).toBe(threadsCallsBefore + 2));
+	});
+
+	it("shows a retryable error in Addresses when loading blocked senders fails transiently", async () => {
+		const { f, main, fake } = await mailbox((mail) => {
+			mail.threads = [summary(1)];
+			mail.blockedSenders = [
+				{ id: id(975), sender: "retry@blocked.example", matchKind: "address", createdAt: at(0) },
+			];
+		});
+		let failBlockedOnce = true;
+		const baseRpc = (f.cloud.rpc as unknown as Mock).getMockImplementation()!;
+		(f.cloud.rpc as unknown as Mock).mockImplementation(async (fn: string, args: Record<string, unknown>) => {
+			if (fn === "qorpera_member_mail_blocked_senders" && failBlockedOnce) {
+				failBlockedOnce = false;
+				fake.calls.push({ fn, args });
+				throw new Error("temporary failure");
+			}
+			return baseRpc(fn, args);
+		});
+
+		await vi.waitFor(() => expect(lines(main)).toHaveLength(1));
+		tab(main, "Addresses");
+		await vi.waitFor(() => expect(main.textContent).toContain("Could not load blocked senders."));
+		expect(calls(fake, "qorpera_member_mail_blocked_senders")).toHaveLength(1);
+		button(main, "Try again")!.click();
+		await vi.waitFor(() =>
+			expect(main.querySelector(".mailbox-blocked-sender")?.textContent).toBe("retry@blocked.example"),
+		);
+		expect(calls(fake, "qorpera_member_mail_blocked_senders")).toHaveLength(2);
+	});
+});
+
+function handshakeMailFrame(frame: HTMLIFrameElement): {
+	readonly init: Record<string, unknown>;
+	readonly port: MessagePort;
+	readonly messages: unknown[];
+} {
+	const post = vi.spyOn(frame.contentWindow!, "postMessage");
+	const event = new MessageEvent("message", { data: { type: MAIL_READY } });
+	Object.defineProperty(event, "source", { value: frame.contentWindow });
+	window.dispatchEvent(event);
+	expect(post).toHaveBeenCalledTimes(1);
+	const [init, , transfer] = (post.mock.calls as unknown[][])[0]!;
+	const port = (transfer as MessagePort[])[0]!;
+	const messages: unknown[] = [];
+	port.addEventListener("message", (msg) => messages.push(msg.data));
+	port.start();
+	return { init: init as Record<string, unknown>, port, messages };
+}
+
+describe("HTML email", () => {
+	it("renders an HTML-only received email in a sandboxed iframe and falls back when HTML has no content", async () => {
+		const { main } = await mailbox((mail) => {
+			mail.threads = [summary(1, { subject: "[Qorpera] Secret exposed", messages: 2 })];
+			mail.reads[thread(1)] = {
+				thread: thread(1),
+				address: ADDRESS.address,
+				messages: [
+					received(1, {
+						text: "Plain fallback body.",
+						html: "<style>.empty { color: red; }</style>   ",
+					}),
+					received(2, {
+						text: undefined,
+						html: '<!doctype html><html><body><h1>Secret detected</h1><p>Check <a href="https://gitguardian.example/i/1">incident</a></p></body></html>',
+					}),
+				],
+				more: false,
+				waiting: [],
+			};
+		});
+		await openFirst(main);
+		const messages = [...main.querySelectorAll<HTMLElement>(".mailbox-message")];
+		expect(messages).toHaveLength(2);
+
+		const htmlBody = messages[1]!.querySelector<HTMLElement>(".mailbox-html-body");
+		expect(htmlBody).not.toBeNull();
+		expect(htmlBody!.getAttribute("title")).toBe("From outside the company");
+		const frame = htmlBody!.querySelector<HTMLIFrameElement>("iframe.mailbox-html-frame")!;
+		expect(frame).not.toBeNull();
+		expect(frame.getAttribute("sandbox")).toBe("allow-scripts");
+		const { init } = handshakeMailFrame(frame);
+		expect(init).toMatchObject({ type: MAIL_INIT });
+		expect(String(init.bodyHtml)).toContain("<h1>Secret detected</h1>");
+
+		messages[0]!.querySelector<HTMLButtonElement>(".mailbox-fold")!.click();
+		const openedFirst = main.querySelectorAll<HTMLElement>(".mailbox-message")[0]!;
+		expect(openedFirst.querySelector(".mailbox-html-body")).toBeNull();
+		expect(openedFirst.querySelector(".mailbox-text-body")?.textContent).toBe("Plain fallback body.");
+	});
+
+	it("shows remote images at once, with no bar to press first", async () => {
+		const { main } = await mailbox((mail) => {
+			mail.threads = [summary(1)];
+			mail.reads[thread(1)] = {
+				thread: thread(1),
+				address: ADDRESS.address,
+				messages: [
+					received(1, {
+						text: undefined,
+						html: '<div><p>Newsletter</p><img src="https://cdn.example/banner.png" alt="Banner"><img src="https://track.example/open.gif" width="1" height="1" alt=""></div>',
+						htmlTruncated: true,
+					}),
+				],
+				more: false,
+				waiting: [],
+			};
+		});
+		await openFirst(main);
+		expect(main.querySelector(".mailbox-note")?.textContent).toBe("This email is longer; only its start is shown.");
+		expect(main.querySelector(".mailbox-html-bar")).toBeNull();
+		expect(button(main, "Show images")).toBeUndefined();
+		const { init } = handshakeMailFrame(main.querySelector<HTMLIFrameElement>("iframe.mailbox-html-frame")!);
+		expect(String(init.bodyHtml)).toContain("https://cdn.example/banner.png");
+		expect(String(init.bodyHtml)).not.toContain("https://track.example/open.gif");
+	});
+
+	it("opens clicked links in a new tab, shows Open link when popup is blocked, and prefills Write for mailto", async () => {
+		const { main } = await mailbox((mail) => {
+			mail.threads = [summary(1)];
+			mail.reads[thread(1)] = {
+				thread: thread(1),
+				address: ADDRESS.address,
+				messages: [
+					received(1, {
+						text: undefined,
+						html: '<p><a href="https://gitguardian.example/inc/7">View</a></p>',
+					}),
+				],
+				more: false,
+				waiting: [],
+			};
+		});
+		await openFirst(main);
+		const frame = main.querySelector<HTMLIFrameElement>("iframe.mailbox-html-frame")!;
+		const { port } = handshakeMailFrame(frame);
+
+		const fakeTab = { opener: window as unknown };
+		const openSpy = vi.spyOn(window, "open").mockReturnValueOnce(fakeTab as unknown as Window);
+		port.postMessage({ type: MAIL_OPEN, href: "https://gitguardian.example/inc/7" });
+		await vi.waitFor(() => expect(openSpy).toHaveBeenCalledWith("https://gitguardian.example/inc/7", "_blank"));
+		expect(fakeTab.opener).toBeNull();
+		expect(main.querySelector(".mailbox-html-bar")).toBeNull();
+
+		openSpy.mockReturnValueOnce(null);
+		port.postMessage({ type: MAIL_OPEN, href: "https://gitguardian.example/inc/8" });
+		await vi.waitFor(() => expect(main.querySelector(".mailbox-html-bar a")?.textContent).toBe("Open link"));
+		const fallbackLink = main.querySelector<HTMLAnchorElement>(".mailbox-html-bar a")!;
+		expect(fallbackLink.getAttribute("href")).toBe("https://gitguardian.example/inc/8");
+		expect(fallbackLink.getAttribute("target")).toBe("_blank");
+		expect(fallbackLink.getAttribute("rel")).toBe("noopener noreferrer");
+		expect(main.querySelector("iframe.mailbox-html-frame")).toBe(frame);
+
+		port.postMessage({ type: MAIL_OPEN, href: "mailto:security@outside.example?subject=Report&body=Details" });
+		await vi.waitFor(() => expect(main.querySelector(".mailbox-write-panel")).not.toBeNull());
+		expect(main.querySelector("iframe.mailbox-html-frame")).toBe(frame);
+		expect(texts(main.querySelector(".mailbox-write-panel")!, ".mailbox-chip-text")).toEqual([
+			"security@outside.example",
+		]);
+		expect(main.querySelector<HTMLInputElement>("[data-focus-key='write-subject']")?.value).toBe("Report");
+		expect(main.querySelector<HTMLTextAreaElement>("[data-focus-key='write-text']")?.value).toBe("Details");
+
+		port.postMessage({ type: MAIL_OPEN, href: "mailto:other@outside.example?subject=Overwrite&body=Lost" });
+		await vi.waitFor(() =>
+			expect(main.querySelector<HTMLAnchorElement>(".mailbox-html-bar a")?.getAttribute("href")).toBe(
+				"mailto:other@outside.example?subject=Overwrite&body=Lost",
+			),
+		);
+		expect(texts(main.querySelector(".mailbox-write-panel")!, ".mailbox-chip-text")).toEqual([
+			"security@outside.example",
+		]);
+		expect(main.querySelector<HTMLInputElement>("[data-focus-key='write-subject']")?.value).toBe("Report");
+		expect(main.querySelector<HTMLTextAreaElement>("[data-focus-key='write-text']")?.value).toBe("Details");
+
+		expect(
+			isMailDraftEmpty({
+				to: { chips: [], typed: "" },
+				cc: { chips: [], typed: "" },
+				subject: "",
+				text: "",
+			}),
+		).toBe(true);
+		expect(
+			isMailDraftEmpty({
+				to: { chips: [], typed: "" },
+				cc: { chips: ["cc@outside.example"], typed: "" },
+				subject: "",
+				text: "",
+			}),
+		).toBe(false);
+		expect(
+			isMailDraftEmpty({
+				to: { chips: [], typed: "" },
+				cc: { chips: [], typed: "cc@outside.example" },
+				subject: "",
+				text: "",
+			}),
+		).toBe(false);
+	});
+
+	it("keeps mounted HTML iframes in place without reloading when toggling other messages or opening Reply", async () => {
+		const { main } = await mailbox((mail) => {
+			mail.threads = [summary(1, { messages: 2 })];
+			mail.reads[thread(1)] = {
+				thread: thread(1),
+				address: ADDRESS.address,
+				messages: [
+					received(1, { text: "Older plain message." }),
+					received(2, { text: undefined, html: "<p>Newest HTML body.</p>" }),
+				],
+				more: false,
+				waiting: [],
+			};
+		});
+		await openFirst(main);
+		const frame = main.querySelector<HTMLIFrameElement>("iframe.mailbox-html-frame")!;
+		const post = vi.spyOn(frame.contentWindow!, "postMessage");
+		const ready = new MessageEvent("message", { data: { type: MAIL_READY } });
+		Object.defineProperty(ready, "source", { value: frame.contentWindow });
+		window.dispatchEvent(ready);
+		expect(post).toHaveBeenCalledTimes(1);
+
+		const removeSpy = vi.spyOn(Node.prototype, "removeChild");
+		main.querySelector<HTMLButtonElement>(".mailbox-fold")!.click();
+		expect(main.querySelectorAll(".mailbox-message")[0]!.querySelector(".mailbox-text-body")?.textContent).toBe(
+			"Older plain message.",
+		);
+		expect(main.querySelector("iframe.mailbox-html-frame")).toBe(frame);
+		expect(removeSpy.mock.calls.some((call) => call[0] === frame || (call[0] as Node).contains?.(frame))).toBe(false);
+
+		button(main, "Reply")!.click();
+		expect(main.querySelector(".mailbox-reply-box")).not.toBeNull();
+		expect(main.querySelector("iframe.mailbox-html-frame")).toBe(frame);
+		expect(removeSpy.mock.calls.some((call) => call[0] === frame || (call[0] as Node).contains?.(frame))).toBe(false);
+	});
+
+	it("extracts folded snippet and forwarded text from HTML-only messages, hides account HTML, and disposes on leave", async () => {
+		const { main } = await mailbox((mail) => {
+			mail.threads = [
+				summary(1, { messages: 2 }),
+				summary(2, { subject: undefined, account: { site: "wolt.example" }, state: "handled" }),
+			];
+			mail.reads[thread(1)] = {
+				thread: thread(1),
+				address: ADDRESS.address,
+				messages: [
+					received(1, {
+						text: undefined,
+						html: "<style>.x{}</style><p>Earlier <strong>HTML</strong> notice.</p>",
+					}),
+					received(2, {
+						text: undefined,
+						html: "<div><h1>Alert</h1><p>Rotate your key immediately.</p></div>",
+					}),
+				],
+				more: false,
+				waiting: [],
+			};
+			mail.reads[thread(2)] = {
+				thread: thread(2),
+				address: ADDRESS.address,
+				messages: [
+					received(3, {
+						subject: undefined,
+						text: undefined,
+						html: "<p>Secret OTP 123456</p>",
+						account: { site: "wolt.example", lastUsedBy: ada.id, lastUsedAt: at(5) },
+					}),
+				],
+				more: false,
+				waiting: [],
+			};
+		});
+		await openFirst(main);
+		const first = main.querySelector<HTMLElement>(".mailbox-message")!;
+		expect(first.classList.contains("is-folded")).toBe(true);
+		expect(first.querySelector(".mailbox-snippet")?.textContent).toBe("Earlier HTML notice.");
+
+		const frame = main.querySelector<HTMLIFrameElement>("iframe.mailbox-html-frame")!;
+		button(main, "Forward")!.click();
+		const textarea = reply(main).querySelector("textarea")!;
+		expect(textarea.value).toContain("Alert");
+		expect(textarea.value).toContain("Rotate your key immediately.");
+
+		const post = vi.spyOn(frame.contentWindow!, "postMessage");
+		button(main, "Back to Inbox")!.click();
+		const lateReady = new MessageEvent("message", { data: { type: MAIL_READY } });
+		Object.defineProperty(lateReady, "source", { value: frame.contentWindow });
+		window.dispatchEvent(lateReady);
+		expect(post).not.toHaveBeenCalled();
+
+		lines(main)[1]!.querySelector<HTMLButtonElement>(".mailbox-open")!.click();
+		await vi.waitFor(() => expect(main.querySelector(".mailbox-message.is-account")).not.toBeNull());
+		expect(main.querySelector(".mailbox-html-body")).toBeNull();
+		disposeMailbox(main);
 	});
 });

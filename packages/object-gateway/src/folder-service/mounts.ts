@@ -59,6 +59,7 @@ export interface ViewIdentity {
 	readonly machineId: string | null;
 	readonly companyId: string;
 	readonly codingMachineId: string | null;
+	readonly workerId?: string | null;
 }
 
 /** The core's view passes: 32 random bytes, base64url without padding (C1b-3a `qorpera_folder_view_new_pass`). */
@@ -213,7 +214,8 @@ export class MountGrants {
 			const project = `qorpera-codehost-${identity.companyId.replaceAll("-", "")}`;
 			const admits = (bridge: BridgeInfo): boolean =>
 				bridge.lookup === "found" && bridge.machine !== undefined && bridge.machine.project === project;
-			return { write: true, quietMs: DESKTOP_QUIET_MS, admits };
+			// WHY: Code host views publish explicitly at end of job (or via git ref leases) so partial mid-job or yielded writes never leak into the live folder.
+			return { write: true, admits };
 		}
 		return undefined;
 	}

@@ -1,8 +1,7 @@
-import type { JsonValue } from "@qorpera/contracts";
+import { isRecord, isUuidAnyCase, type JsonValue } from "@qorpera/contracts";
 
 const randomUUID = (): string => globalThis.crypto.randomUUID();
 
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const PROVIDER_PATTERN = /^[a-z][a-z0-9_-]{0,63}$/;
 
 export type NativeProviderHarness = "codex-cli" | "claude-code";
@@ -106,34 +105,6 @@ export interface SessionTurnRequestResult {
 	sponsorMode: SessionTurnSponsorMode;
 }
 
-export interface SessionTurnProvenance {
-	turnRequestId: string;
-	inputId: string;
-	requestedByUserId: string;
-	requestedByName?: string;
-	sponsorMode: SessionTurnSponsorMode;
-	sponsoredByUserId?: string;
-	sponsoredByName?: string;
-	requestedSponsorUserId?: string;
-	provider?: string;
-	providerConnectionId?: string;
-	providerConnectionVersion?: number;
-	nativeHarness?: string;
-	authenticationMode?: string;
-	computeIdentityId?: string;
-	computeIdentityOwnershipKind?: ComputeIdentityOwnershipKind;
-	computeIdentityOwnerUserId?: string;
-	computeIdentityOwnerScopeKey?: string;
-	workerClass: CloudWorkerClass;
-	status: SessionTurnRequestResult["status"];
-	runId?: string;
-	runStatus?: "queued" | "leased" | "completed" | "failed" | "cancelled";
-	failureReason?: string;
-	createdAt: string;
-	sponsoredAt?: string;
-	materializedAt?: string;
-}
-
 export interface CreateMemberComputeIdentityInput {
 	profileId: string;
 	clientIdentityId?: string;
@@ -192,42 +163,21 @@ type NativeControlRpc =
 	| "qorpera_create_member_execution_sponsor"
 	| "qorpera_request_session_turn_v2"
 	| "qorpera_list_member_native_execution_connections"
-	| "qorpera_list_session_turn_requests"
 	| "qorpera_revoke_native_provider_connection";
 
 export interface NativeSubscriptionControlTransport {
 	rpc(name: NativeControlRpc, args: Readonly<Record<string, JsonValue>>): Promise<unknown>;
 }
 
-export type NativeSubscriptionRpcCaller = (
-	name: NativeControlRpc,
-	args: Readonly<Record<string, JsonValue>>,
-) => Promise<{ data: unknown; error: { message: string; code?: string } | null }>;
-
-/** Thin production adapter around an authenticated Supabase RPC caller. */
-export class SupabaseNativeSubscriptionControlTransport implements NativeSubscriptionControlTransport {
-	readonly #call: NativeSubscriptionRpcCaller;
-
-	constructor(call: NativeSubscriptionRpcCaller) {
-		this.#call = call;
-	}
-
-	async rpc(name: NativeControlRpc, args: Readonly<Record<string, JsonValue>>): Promise<unknown> {
-		const { data, error } = await this.#call(name, args);
-		if (error) throw new Error(error.code ? `${error.message} (${error.code})` : error.message);
-		return data;
-	}
-}
-
-function record(value: unknown, label: string): Record<string, unknown> {
-	if (!value || typeof value !== "object" || Array.isArray(value)) {
+function controlRecord(value: unknown, label: string): Record<string, unknown> {
+	if (!isRecord(value)) {
 		throw new Error(`Native subscription control returned invalid ${label}`);
 	}
-	return value as Record<string, unknown>;
+	return value;
 }
 
-function uuid(value: unknown, label: string): string {
-	if (typeof value !== "string" || !UUID_PATTERN.test(value)) {
+function controlUuid(value: unknown, label: string): string {
+	if (!isUuidAnyCase(value)) {
 		throw new Error(`Native subscription control returned invalid ${label}`);
 	}
 	return value;
@@ -255,7 +205,7 @@ function timestamp(value: unknown, label: string): string {
 }
 
 function optionalUuid(value: unknown, label: string): string | undefined {
-	return value === null || value === undefined ? undefined : uuid(value, label);
+	return value === null || value === undefined ? undefined : controlUuid(value, label);
 }
 
 function optionalText(value: unknown, label: string, maximum = 512): string | undefined {
@@ -289,11 +239,11 @@ function parseAccountCredits(value: unknown): NativeProviderAccountCredits | und
 function parseAccountUsage(value: unknown): NativeProviderAccountUsage | undefined {
 	if (value === null || value === undefined) return undefined;
 	try {
-		const usage = record(value, "account usage");
+		const usage = controlRecord(value, "account usage");
 		if (!Array.isArray(usage.windows) || usage.windows.length < 1 || usage.windows.length > 2) return undefined;
 		const ids = new Set<string>();
 		const windows = usage.windows.map((entry) => {
-			const window = record(entry, "usage window");
+			const window = controlRecord(entry, "usage window");
 			if (
 				(window.id !== "primary" && window.id !== "secondary") ||
 				ids.has(window.id) ||
@@ -323,13 +273,6 @@ function parseAccountUsage(value: unknown): NativeProviderAccountUsage | undefin
 	} catch {
 		return undefined;
 	}
-}
-
-function parseWorkerClass(value: unknown): CloudWorkerClass {
-	if (value !== "managed_sandbox" && value !== "company_computer") {
-		throw new Error("Native subscription control returned invalid worker class");
-	}
-	return value;
 }
 
 function parseSponsorMode(value: unknown): SessionTurnSponsorMode {
@@ -367,7 +310,7 @@ function parseOwnershipKind(value: unknown): ComputeIdentityOwnershipKind {
 }
 
 function parseComputeIdentity(value: unknown): NativeComputeIdentity {
-	const identity = record(value, "compute identity");
+	const identity = controlRecord(value, "compute identity");
 	if (!Array.isArray(identity.capabilities)) {
 		throw new Error("Native subscription control returned invalid compute capabilities");
 	}
@@ -385,7 +328,7 @@ function parseComputeIdentity(value: unknown): NativeComputeIdentity {
 		throw new Error("Native subscription control returned inconsistent compute identity ownership");
 	}
 	return {
-		computeIdentityId: uuid(identity.compute_identity_id, "compute identity id"),
+		computeIdentityId: controlUuid(identity.compute_identity_id, "compute identity id"),
 		ownershipKind,
 		...(ownerUserId ? { ownerUserId } : {}),
 		...(ownerScopeKey ? { ownerScopeKey } : {}),
@@ -436,7 +379,7 @@ export class NativeSubscriptionControlPlane {
 	}
 
 	async createMemberComputeIdentity(input: CreateMemberComputeIdentityInput): Promise<NativeMemberComputeIdentity> {
-		const value = record(
+		const value = controlRecord(
 			await this.#transport.rpc("qorpera_upsert_member_compute_identity", {
 				p_profile_id: input.profileId,
 				p_client_identity_id: input.clientIdentityId ?? randomUUID(),
@@ -463,7 +406,7 @@ export class NativeSubscriptionControlPlane {
 		const capabilitySha256 = Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
 		const clientLoginId = input.clientLoginId ?? randomUUID();
 		const clientConnectionId = input.clientConnectionId ?? randomUUID();
-		const value = record(
+		const value = controlRecord(
 			await this.#transport.rpc("qorpera_begin_native_provider_login", {
 				p_profile_id: input.profileId,
 				p_client_login_id: clientLoginId,
@@ -487,10 +430,10 @@ export class NativeSubscriptionControlPlane {
 			throw new Error("Native subscription control returned inconsistent native login ownership");
 		}
 		return {
-			loginId: uuid(value.login_id, "native login id"),
+			loginId: controlUuid(value.login_id, "native login id"),
 			clientLoginId,
 			clientConnectionId,
-			computeIdentityId: uuid(value.compute_identity_id, "native login compute identity id"),
+			computeIdentityId: controlUuid(value.compute_identity_id, "native login compute identity id"),
 			computeIdentityOwnershipKind: ownershipKind,
 			...(ownerUserId ? { computeIdentityOwnerUserId: ownerUserId } : {}),
 			...(ownerScopeKey ? { computeIdentityOwnerScopeKey: ownerScopeKey } : {}),
@@ -502,7 +445,7 @@ export class NativeSubscriptionControlPlane {
 	}
 
 	async createMemberSponsor(input: CreateMemberSponsorInput): Promise<{ bindingId: string; version: number }> {
-		const value = record(
+		const value = controlRecord(
 			await this.#transport.rpc("qorpera_create_member_execution_sponsor", {
 				p_profile_id: input.profileId,
 				p_client_binding_id: input.clientBindingId ?? randomUUID(),
@@ -513,7 +456,7 @@ export class NativeSubscriptionControlPlane {
 			"member sponsor",
 		);
 		return {
-			bindingId: uuid(value.binding_id, "member sponsor binding id"),
+			bindingId: controlUuid(value.binding_id, "member sponsor binding id"),
 			version: integer(value.version, "member sponsor version"),
 		};
 	}
@@ -521,7 +464,7 @@ export class NativeSubscriptionControlPlane {
 	async revokeConnection(
 		input: RevokeNativeProviderConnectionInput,
 	): Promise<{ connectionId: string; status: "revoked" }> {
-		const value = record(
+		const value = controlRecord(
 			await this.#transport.rpc("qorpera_revoke_native_provider_connection", {
 				p_profile_id: input.profileId,
 				p_connection_id: input.providerConnectionId,
@@ -532,7 +475,7 @@ export class NativeSubscriptionControlPlane {
 			throw new Error("Native subscription control returned invalid revocation status");
 		}
 		return {
-			connectionId: uuid(value.connection_id, "revoked connection id"),
+			connectionId: controlUuid(value.connection_id, "revoked connection id"),
 			status: "revoked",
 		};
 	}
@@ -541,7 +484,7 @@ export class NativeSubscriptionControlPlane {
 		// A member's login pays only for that member's own work (2026-09-28): nobody is asked to pay.
 		if (input.sponsorMode === "sponsorship_request")
 			throw new Error("A turn is paid by the member who sends it or by a company account");
-		const value = record(
+		const value = controlRecord(
 			await this.#transport.rpc("qorpera_request_session_turn_v2", {
 				p_session_id: input.sessionId,
 				p_client_input_id: input.clientInputId ?? randomUUID(),
@@ -563,15 +506,15 @@ export class NativeSubscriptionControlPlane {
 			"session turn request",
 		);
 		return {
-			turnRequestId: uuid(value.turn_request_id, "turn request id"),
-			inputId: uuid(value.input_id, "turn input id"),
+			turnRequestId: controlUuid(value.turn_request_id, "turn request id"),
+			inputId: controlUuid(value.input_id, "turn input id"),
 			status: parseTurnStatus(value.status),
 			sponsorMode: parseSponsorMode(value.sponsor_mode),
 		};
 	}
 
 	async listConnections(profileId: string): Promise<NativeExecutionConnections> {
-		const value = record(
+		const value = controlRecord(
 			await this.#transport.rpc("qorpera_list_member_native_execution_connections", {
 				p_profile_id: profileId,
 			}),
@@ -586,8 +529,8 @@ export class NativeSubscriptionControlPlane {
 		return {
 			...(computeIdentity ? { computeIdentity } : {}),
 			connections: value.connections.map((entry) => {
-				const connection = record(entry, "native connection");
-				const policy = record(connection.policy, "native provider policy");
+				const connection = controlRecord(entry, "native connection");
+				const policy = controlRecord(connection.policy, "native provider policy");
 				const usage = parseAccountUsage(connection.provider_account_usage);
 				if (
 					(connection.authorization_state !== "active" &&
@@ -604,8 +547,8 @@ export class NativeSubscriptionControlPlane {
 					throw new Error("Native subscription control returned invalid connection authority");
 				}
 				return {
-					connectionId: uuid(connection.connection_id, "native connection id"),
-					clientConnectionId: uuid(connection.client_connection_id, "native client connection id"),
+					connectionId: controlUuid(connection.connection_id, "native connection id"),
+					clientConnectionId: controlUuid(connection.client_connection_id, "native client connection id"),
 					connectionVersion: integer(connection.connection_version, "native connection version"),
 					provider: text(connection.provider, "native connection provider", 64),
 					nativeHarness: parseHarness(connection.native_harness),
@@ -637,7 +580,7 @@ export class NativeSubscriptionControlPlane {
 					consentedAt: timestamp(connection.consented_at, "native consent time"),
 					connectionStatus: connection.connection_status,
 					...(optionalUuid(connection.sponsor_binding_id, "member sponsor binding id")
-						? { sponsorBindingId: uuid(connection.sponsor_binding_id, "member sponsor binding id") }
+						? { sponsorBindingId: controlUuid(connection.sponsor_binding_id, "member sponsor binding id") }
 						: {}),
 					...(connection.sponsor_version === null || connection.sponsor_version === undefined
 						? {}
@@ -653,108 +596,5 @@ export class NativeSubscriptionControlPlane {
 				} satisfies NativeMemberConnection;
 			}),
 		};
-	}
-
-	async listSessionTurnProvenance(sessionId: string, limit = 100): Promise<readonly SessionTurnProvenance[]> {
-		const value = await this.#transport.rpc("qorpera_list_session_turn_requests", {
-			p_session_id: sessionId,
-			p_limit: limit,
-		});
-		if (!Array.isArray(value)) throw new Error("Native subscription control returned invalid turn provenance");
-		return value.map((entry) => {
-			const item = record(entry, "turn provenance");
-			const runStatus = item.run_status;
-			const computeIdentityId = optionalUuid(item.compute_identity_id, "turn compute identity id");
-			const computeIdentityOwnershipKind =
-				item.compute_identity_ownership_kind === null || item.compute_identity_ownership_kind === undefined
-					? undefined
-					: parseOwnershipKind(item.compute_identity_ownership_kind);
-			const computeIdentityOwnerUserId = optionalUuid(
-				item.compute_identity_owner_user_id,
-				"turn compute identity owner user id",
-			);
-			const computeIdentityOwnerScopeKey = optionalText(
-				item.compute_identity_owner_scope_key,
-				"turn compute identity owner scope",
-				160,
-			);
-			if (
-				(computeIdentityId === undefined &&
-					(computeIdentityOwnershipKind !== undefined ||
-						computeIdentityOwnerUserId !== undefined ||
-						computeIdentityOwnerScopeKey !== undefined)) ||
-				(computeIdentityOwnershipKind === "member" &&
-					(!computeIdentityOwnerUserId || computeIdentityOwnerScopeKey)) ||
-				(computeIdentityOwnershipKind === "company" &&
-					(computeIdentityOwnerUserId || computeIdentityOwnerScopeKey)) ||
-				((computeIdentityOwnershipKind === "department" || computeIdentityOwnershipKind === "security_boundary") &&
-					(computeIdentityOwnerUserId || !computeIdentityOwnerScopeKey)) ||
-				(computeIdentityId !== undefined && computeIdentityOwnershipKind === undefined)
-			) {
-				throw new Error("Native subscription control returned inconsistent turn compute ownership");
-			}
-			if (
-				runStatus !== null &&
-				runStatus !== undefined &&
-				runStatus !== "queued" &&
-				runStatus !== "leased" &&
-				runStatus !== "completed" &&
-				runStatus !== "failed" &&
-				runStatus !== "cancelled"
-			) {
-				throw new Error("Native subscription control returned invalid runner status");
-			}
-			return {
-				turnRequestId: uuid(item.turn_request_id, "turn request id"),
-				inputId: uuid(item.input_id, "turn input id"),
-				requestedByUserId: uuid(item.requested_by_user_id, "turn requester id"),
-				...(optionalText(item.requested_by_name, "turn requester name", 256)
-					? { requestedByName: optionalText(item.requested_by_name, "turn requester name", 256) }
-					: {}),
-				sponsorMode: parseSponsorMode(item.sponsor_mode),
-				...(optionalUuid(item.sponsored_by_user_id, "turn sponsor user id")
-					? { sponsoredByUserId: uuid(item.sponsored_by_user_id, "turn sponsor user id") }
-					: {}),
-				...(optionalText(item.sponsored_by_name, "turn sponsor name", 256)
-					? { sponsoredByName: optionalText(item.sponsored_by_name, "turn sponsor name", 256) }
-					: {}),
-				...(optionalUuid(item.requested_sponsor_user_id, "requested sponsor user id")
-					? { requestedSponsorUserId: uuid(item.requested_sponsor_user_id, "requested sponsor user id") }
-					: {}),
-				...(optionalText(item.provider, "turn provider", 64)
-					? { provider: text(item.provider, "turn provider", 64) }
-					: {}),
-				...(optionalUuid(item.provider_connection_id, "turn provider connection id")
-					? { providerConnectionId: uuid(item.provider_connection_id, "turn provider connection id") }
-					: {}),
-				...(item.provider_connection_version === null || item.provider_connection_version === undefined
-					? {}
-					: { providerConnectionVersion: integer(item.provider_connection_version, "turn provider version") }),
-				...(optionalText(item.native_harness, "turn native harness", 120)
-					? { nativeHarness: text(item.native_harness, "turn native harness", 120) }
-					: {}),
-				...(optionalText(item.authentication_mode, "turn authentication mode", 64)
-					? { authenticationMode: text(item.authentication_mode, "turn authentication mode", 64) }
-					: {}),
-				...(computeIdentityId ? { computeIdentityId } : {}),
-				...(computeIdentityOwnershipKind ? { computeIdentityOwnershipKind } : {}),
-				...(computeIdentityOwnerUserId ? { computeIdentityOwnerUserId } : {}),
-				...(computeIdentityOwnerScopeKey ? { computeIdentityOwnerScopeKey } : {}),
-				workerClass: parseWorkerClass(item.worker_class),
-				status: parseTurnStatus(item.status),
-				...(optionalUuid(item.run_id, "turn run id") ? { runId: uuid(item.run_id, "turn run id") } : {}),
-				...(typeof runStatus === "string" ? { runStatus } : {}),
-				...(optionalText(item.failure_reason, "turn failure", 1000)
-					? { failureReason: optionalText(item.failure_reason, "turn failure", 1000) }
-					: {}),
-				createdAt: timestamp(item.created_at, "turn request time"),
-				...(item.sponsored_at === null || item.sponsored_at === undefined
-					? {}
-					: { sponsoredAt: timestamp(item.sponsored_at, "turn sponsorship time") }),
-				...(item.materialized_at === null || item.materialized_at === undefined
-					? {}
-					: { materializedAt: timestamp(item.materialized_at, "turn materialization time") }),
-			} satisfies SessionTurnProvenance;
-		});
 	}
 }

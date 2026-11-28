@@ -1,25 +1,27 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi } from "vitest";
-import { SitesView } from "../src/app/views/settings-sites.ts";
 import type { Cloud } from "../src/cloud/client.ts";
 import { parseSitePreviewAnswer } from "../src/cloud/releases.ts";
 import {
+	cleanSiteSlugInput,
 	createWebSiteHosting,
+	dnsRecordFound,
+	dnsShop,
 	isApexHostname,
 	NATIVE_SITE_HOST,
 	parseAddedSiteDomain,
 	parseCompanySiteHostingState,
+	parseDomainCheck,
+	parseSiteSlugAvailability,
+	parseUpdatedSiteSlug,
+	registrableDomain,
+	type SiteDnsSetup,
+	shopHostname,
+	siteDnsRecords,
 	validateCustomDomainInput,
-	type WebSiteHosting,
+	validateSiteSlugInput,
 } from "../src/cloud/site-hosting.ts";
-import {
-	type CompanySite,
-	createWebSites,
-	parseCompanySite,
-	parseSiteMemberPass,
-	siteOfLink,
-} from "../src/cloud/sites.ts";
-import { settle } from "./fixtures.ts";
+import { createWebSites, parseCompanySite, parseSiteMemberPass, siteOfLink } from "../src/cloud/sites.ts";
 
 const COMPANY_ID = "11111111-1111-4111-8111-111111111111";
 const SITE_ID = "22222222-2222-4222-8222-222222222222";
@@ -94,6 +96,113 @@ describe("site-hosting", () => {
 		expect(isApexHostname("www.minbutik.dk")).toBe(false);
 	});
 
+	it("writes each line's hostname the way a shop's form wants it, relative to the bought domain", () => {
+		const dns = (hostname: string, recordType: "A" | "CNAME"): SiteDnsSetup => ({
+			recordType,
+			ipv4: "93.164.62.162",
+			ipv6: null,
+			cnameTarget: "edge.qorpera.site",
+			txtHost: `_qorpera.${hostname}`,
+			txtValue: "qorpera-verify=abc",
+		});
+		expect(siteDnsRecords("namah.dk", dns("namah.dk", "A"))).toEqual([
+			{ type: "A", host: "", value: "93.164.62.162" },
+			{ type: "TXT", host: "_qorpera", value: "qorpera-verify=abc" },
+		]);
+		expect(siteDnsRecords("www.namah.dk", dns("www.namah.dk", "CNAME"))).toEqual([
+			{ type: "CNAME", host: "www", value: "edge.qorpera.site" },
+			{ type: "TXT", host: "_qorpera.www", value: "qorpera-verify=abc" },
+		]);
+		expect(siteDnsRecords("shop.eu.namah.dk", dns("shop.eu.namah.dk", "CNAME")).map((record) => record.host)).toEqual(
+			["shop.eu", "_qorpera.shop.eu"],
+		);
+		expect(registrableDomain(" WWW.Namah.DK. ")).toBe("namah.dk");
+		expect(registrableDomain("www.shop.co.uk")).toBe("shop.co.uk");
+		expect(registrableDomain("shop.com.au")).toBe("shop.com.au");
+		expect(registrableDomain("co.uk")).toBe("co.uk");
+		expect(isApexHostname("shop.co.uk")).toBe(true);
+		expect(isApexHostname("www.shop.co.uk")).toBe(false);
+		expect(siteDnsRecords("www.shop.co.uk", dns("www.shop.co.uk", "CNAME")).map((record) => record.host)).toEqual([
+			"www",
+			"_qorpera.www",
+		]);
+		expect(siteDnsRecords("shop.co.uk", dns("shop.co.uk", "A")).map((record) => record.host)).toEqual([
+			"",
+			"_qorpera",
+		]);
+		expect(shopHostname("_qorpera.namah.dk.", "namah.dk")).toBe("_qorpera");
+		expect(shopHostname("other.example", "namah.dk")).toBe("other.example");
+	});
+
+	it("reads the router's last check in today's one-word form, the full form, and junk", () => {
+		expect(parseDomainCheck(null)).toEqual({ reason: null, txtOnWrongName: false, nameServers: [] });
+		expect(parseDomainCheck("txt_verification_missing")).toEqual({
+			reason: "txt_verification_missing",
+			txtOnWrongName: false,
+			nameServers: [],
+		});
+		expect(
+			parseDomainCheck(" dns_routing_and_txt_missing  txt_on_wrong_name ns=NS01.one.com.,ns02.one.com later_token "),
+		).toEqual({
+			reason: "dns_routing_and_txt_missing",
+			txtOnWrongName: true,
+			nameServers: ["ns01.one.com", "ns02.one.com"],
+		});
+		expect(parseDomainCheck("domain_not_found ns=")).toEqual({
+			reason: "domain_not_found",
+			txtOnWrongName: false,
+			nameServers: [],
+		});
+		expect(parseDomainCheck("txt_on_wrong_name apex_a_record_mismatch")).toEqual({
+			reason: null,
+			txtOnWrongName: false,
+			nameServers: [],
+		});
+		expect(parseDomainCheck("ok ns=bad..host,<script>,ns1.simply.com").nameServers).toEqual(["ns1.simply.com"]);
+		expect(parseDomainCheck("").reason).toBeNull();
+	});
+
+	it("names the shop from its name servers, and no shop when none matches", () => {
+		expect(dnsShop(["ns01.one.com", "ns02.one.com"])).toBe("one.com");
+		expect(dnsShop(["ns1.simply.com"])).toBe("Simply.com");
+		expect(dnsShop(["ns41.domaincontrol.com"])).toBe("GoDaddy");
+		expect(dnsShop(["ada.ns.cloudflare.com"])).toBe("Cloudflare");
+		expect(dnsShop(["dns1.registrar-servers.com"])).toBe("Namecheap");
+		expect(dnsShop(["ns-1.gandi.net"])).toBe("Gandi");
+		expect(dnsShop(["ns1.dns-parking.com"])).toBe("Hostinger");
+		expect(dnsShop(["ns1.dandomain.dk"])).toBe("DanDomain");
+		expect(dnsShop(["ns1045.ui-dns.de"])).toBe("IONOS");
+		expect(dnsShop(["ns-cloud-a1.googledomains.com"])).toBe("Squarespace");
+		expect(dnsShop(["ns1.notone.com", "ns.example.net"])).toBeNull();
+		expect(dnsShop(["ns.example.net", "ns2.one.com"])).toBe("one.com");
+		expect(dnsShop([])).toBeNull();
+	});
+
+	it("counts a line as found only from the reason that says so", () => {
+		const a = { type: "A", host: "", value: "x" } as const;
+		const txt = { type: "TXT", host: "_qorpera", value: "y" } as const;
+		expect([a, txt].map((record) => dnsRecordFound(record, "txt_verification_missing"))).toEqual([true, false]);
+		expect([a, txt].map((record) => dnsRecordFound(record, "apex_a_record_mismatch"))).toEqual([false, true]);
+		expect([a, txt].map((record) => dnsRecordFound(record, "cname_record_mismatch"))).toEqual([false, false]);
+		expect([a, txt].map((record) => dnsRecordFound(record, "dns_routing_and_txt_missing"))).toEqual([false, false]);
+		expect([a, txt].map((record) => dnsRecordFound(record, null))).toEqual([false, false]);
+	});
+
+	it("validates site subdomain inputs against the kernel slug rules", () => {
+		expect(cleanSiteSlugInput("  My-Shop  ")).toBe("my-shop");
+		expect(validateSiteSlugInput("my-shop")).toBeUndefined();
+		expect(validateSiteSlugInput("a1b")).toBeUndefined();
+		expect(validateSiteSlugInput("ab")).toBe("too_short");
+		expect(validateSiteSlugInput("bad--slug")).toBe("invalid");
+		expect(validateSiteSlugInput("-leading")).toBe("invalid");
+		expect(validateSiteSlugInput("trailing-")).toBe("invalid");
+		expect(validateSiteSlugInput("bad_slug")).toBe("invalid");
+		expect(validateSiteSlugInput("a".repeat(49))).toBe("invalid");
+		expect(validateSiteSlugInput("shop")).toBe("reserved");
+		expect(validateSiteSlugInput("my-preview")).toBe("reserved");
+		expect(validateSiteSlugInput("qorpera-fans")).toBe("reserved");
+	});
+
 	it("parses hosting state and performs visibility and domain RPCs", async () => {
 		const rpc = vi.fn(async (name: string) => {
 			if (name === "qorpera_company_site_hosting") {
@@ -134,6 +243,23 @@ describe("site-hosting", () => {
 			}
 			if (name === "qorpera_set_company_site_public") {
 				return { schema: "qorpera.company-site-visibility/v1", siteId: SITE_ID, isPublic: true };
+			}
+			if (name === "qorpera_check_company_site_slug") {
+				return {
+					schema: "qorpera.company-site-slug-check/v1",
+					siteId: SITE_ID,
+					slug: "fresh-shop",
+					available: true,
+					reason: "available",
+				};
+			}
+			if (name === "qorpera_set_company_site_slug") {
+				return {
+					schema: "qorpera.company-site-slug/v1",
+					siteId: SITE_ID,
+					slug: "fresh-shop",
+					url: "https://fresh-shop.qorpera.site/",
+				};
 			}
 			if (name === "qorpera_add_company_site_domain") {
 				return {
@@ -181,6 +307,17 @@ describe("site-hosting", () => {
 		expect(state.sites.get(SITE_ID)?.domains[0]?.hostname).toBe("minbutik.dk");
 
 		expect(await client.setPublic(SITE_ID, true)).toBe(true);
+		expect(await client.checkSlug(SITE_ID, "  Fresh-Shop  ")).toEqual({
+			siteId: SITE_ID,
+			slug: "fresh-shop",
+			available: true,
+			reason: "available",
+		});
+		expect(await client.setSlug(SITE_ID, "  Fresh-Shop  ")).toEqual({
+			siteId: SITE_ID,
+			slug: "fresh-shop",
+			url: "https://fresh-shop.qorpera.site/",
+		});
 		const added = await client.addDomain(SITE_ID, "MinButik.dk.", true);
 		expect(added.hostname).toBe("minbutik.dk");
 		expect(added.dns.recordType).toBe("A");
@@ -191,155 +328,19 @@ describe("site-hosting", () => {
 
 		expect(() => parseCompanySiteHostingState({ schema: "wrong" })).toThrow();
 		expect(() => parseAddedSiteDomain({ schema: "wrong" })).toThrow();
-	});
-
-	it("renders public badge, custom domains, visibility toggle, and apex DNS guide in SitesView", async () => {
-		const site: CompanySite = {
-			id: SITE_ID,
-			slug: "nordic-shop",
-			title: "Nordic Shop",
-			kind: "files",
-			url: "https://nordic-shop.qorpera.com/",
-			state: "live",
-			source: "code/company/nordic-shop",
-			files: 12,
-			bytes: 4096,
-			publishedAt: "2026-11-21T19:00:00Z",
-			publishedBy: null,
-			createdAt: "2026-11-21T18:00:00Z",
-			passwordChangedAt: "2026-11-21T18:00:00Z",
-			machine: null,
-			port: null,
-		};
-		const setPublic = vi.fn(async () => false);
-		const addDomain = vi.fn(async () => ({
-			id: DOMAIN_ID,
-			siteId: SITE_ID,
-			hostname: "nybutik.dk",
-			isApex: true,
-			isPrimary: false,
-			status: "pending_dns" as const,
-			verificationToken: "c".repeat(32),
-			dns: {
-				recordType: "A" as const,
-				ipv4: "93.164.62.162",
-				ipv6: null,
-				cnameTarget: "sites.qorpera.site",
-				txtHost: "_qorpera.nybutik.dk",
-				txtValue: `qorpera-verify=${"c".repeat(32)}`,
-			},
-		}));
-		const setPrimaryDomain = vi.fn(async () => "www.minbutik.dk");
-		const removeDomain = vi.fn(async () => true);
-		const recheckDomain = vi.fn(async () => "pending_dns" as const);
-		const PENDING_DOMAIN_ID = "55555555-5555-4555-8555-555555555555";
-		const hosting: WebSiteHosting = {
-			read: vi.fn(async () => ({
-				hostsDomain: "qorpera.site",
-				hostsEnabled: true,
-				publicEnabled: true,
-				domainsEnabled: true,
-				edgeIpv4: "93.164.62.162",
-				edgeIpv6: null,
-				edgeCnameTarget: "sites.qorpera.site",
-				sites: new Map([
-					[
-						SITE_ID,
-						{
-							siteId: SITE_ID,
-							slug: "nordic-shop",
-							isPublic: true,
-							deploymentKind: "hybrid" as const,
-							storageMode: "blob" as const,
-							liveDeploymentId: DEPLOYMENT_ID,
-							domains: [
-								{
-									id: DOMAIN_ID,
-									hostname: "www.minbutik.dk",
-									isApex: false,
-									isPrimary: false,
-									status: "dns_verified" as const,
-									verificationToken: "a".repeat(32),
-									lastCheckedAt: null,
-									verifiedAt: "2026-11-21T19:00:00Z",
-									tlsActiveAt: null,
-									lastError: null,
-								},
-								{
-									id: PENDING_DOMAIN_ID,
-									hostname: "ny.minbutik.dk",
-									isApex: false,
-									isPrimary: false,
-									status: "pending_dns" as const,
-									verificationToken: "d".repeat(32),
-									lastCheckedAt: null,
-									verifiedAt: null,
-									tlsActiveAt: null,
-									lastError: null,
-								},
-							],
-						},
-					],
-				]),
-			})),
-			setPublic,
-			addDomain,
-			removeDomain,
-			setPrimaryDomain,
-			recheckDomain,
-		};
-
-		const ac = new AbortController();
-		const view = new SitesView(
-			{
-				list: async () => [site],
-				password: async () => ({ siteId: SITE_ID, password: "pw", changedAt: site.passwordChangedAt }),
-				setPassword: async () => ({ siteId: SITE_ID, password: "pw", changedAt: site.passwordChangedAt }),
-				unpublish: async () => true,
-			},
-			ac.signal,
-			{ hosting },
-		);
-		document.body.append(view.el);
-		await settle();
-
-		expect(view.el.querySelector(`[data-site-public="${SITE_ID}"]`)?.textContent).toBe("Public");
-		expect(view.el.querySelector('[data-site-kind="hybrid"]')?.textContent).toBe("Hybrid");
-		const chip = view.el.querySelector('[data-domain="www.minbutik.dk"]');
-		expect(chip?.textContent).toContain("DNS verified");
-		expect(chip?.querySelector<HTMLAnchorElement>("a.site-domain-link")?.href).toBe("https://www.minbutik.dk/");
-
-		const pendingChip = view.el.querySelector('[data-domain="ny.minbutik.dk"]');
-		const pendingButtons = [...(pendingChip?.querySelectorAll("button") ?? [])];
-		pendingButtons.find((b) => b.textContent === "Check DNS")?.click();
-		await settle();
-		expect(recheckDomain).toHaveBeenCalledWith(PENDING_DOMAIN_ID, expect.any(AbortSignal));
-
-		const buttons = [...(view.el.querySelector('[data-domain="www.minbutik.dk"]')?.querySelectorAll("button") ?? [])];
-		buttons.find((b) => b.textContent === "Set as primary")?.click();
-		await settle();
-		expect(setPrimaryDomain).toHaveBeenCalledWith(DOMAIN_ID, expect.any(AbortSignal));
-
-		const more = view.el.querySelector<HTMLButtonElement>(`[data-focus-key="site-more:${SITE_ID}"]`);
-		more?.click();
-		await settle();
-		const menuItems = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')];
-		menuItems.find((b) => b.textContent?.includes("Custom domain"))?.click();
-		await settle();
-
-		const input = document.querySelector<HTMLInputElement>(".sites-question-input");
-		expect(input).not.toBeNull();
-		if (input) input.value = "nybutik.dk";
-		const form = document.querySelector<HTMLFormElement>("form.sites-question");
-		form?.dispatchEvent(new Event("submit", { cancelable: true }));
-		await settle();
-
-		expect(addDomain).toHaveBeenCalledWith(SITE_ID, "nybutik.dk", true, expect.any(AbortSignal));
-		expect(document.querySelector(".site-dns-guide")?.textContent).toContain("93.164.62.162");
-		expect(document.querySelector(".site-dns-guide")?.textContent).toContain("_qorpera.nybutik.dk");
-
-		ac.abort();
-		document.body.innerHTML = "";
+		expect(() => parseSiteSlugAvailability({ schema: "wrong" }, SITE_ID)).toThrow();
+		expect(() => parseUpdatedSiteSlug({ schema: "wrong" }, SITE_ID)).toThrow();
+		expect(() =>
+			parseUpdatedSiteSlug(
+				{
+					schema: "qorpera.company-site-slug/v1",
+					siteId: SITE_ID,
+					slug: "fresh-shop",
+					url: "http://evil.example/",
+				},
+				SITE_ID,
+			),
+		).toThrow();
 	});
 
 	it("forwards AbortSignal to site hosting and company site RPCs", async () => {
@@ -361,6 +362,23 @@ describe("site-hosting", () => {
 			}
 			if (name === "qorpera_set_company_site_public") {
 				return { schema: "qorpera.company-site-visibility/v1", siteId: SITE_ID, isPublic: true };
+			}
+			if (name === "qorpera_check_company_site_slug") {
+				return {
+					schema: "qorpera.company-site-slug-check/v1",
+					siteId: SITE_ID,
+					slug: "fresh-shop",
+					available: true,
+					reason: "available",
+				};
+			}
+			if (name === "qorpera_set_company_site_slug") {
+				return {
+					schema: "qorpera.company-site-slug/v1",
+					siteId: SITE_ID,
+					slug: "fresh-shop",
+					url: "https://fresh-shop.qorpera.site/",
+				};
 			}
 			if (name === "qorpera_add_company_site_domain") {
 				return {
@@ -412,16 +430,13 @@ describe("site-hosting", () => {
 					action: "https://nordic-shop.qorpera.site/__qorpera/member",
 				};
 			}
-			if (name === "qorpera_company_site_password" || name === "qorpera_set_company_site_password") {
+			if (name === "qorpera_company_site_password") {
 				return {
 					schema: "qorpera.company-site-password/v1",
 					siteId: SITE_ID,
 					password: "secret",
 					changedAt: "2026-11-21T20:00:00Z",
 				};
-			}
-			if (name === "qorpera_unpublish_company_site") {
-				return { schema: "qorpera.company-site-unpublish/v1", siteId: SITE_ID, removed: true };
 			}
 			return {
 				schema: "qorpera.company-site-access/v1",
@@ -433,6 +448,8 @@ describe("site-hosting", () => {
 		const sites = createWebSites({ rpc } as unknown as Cloud, { profileId: COMPANY_ID });
 		await hosting.read(ac.signal);
 		await hosting.setPublic(SITE_ID, true, ac.signal);
+		await hosting.checkSlug(SITE_ID, "fresh-shop", ac.signal);
+		await hosting.setSlug(SITE_ID, "fresh-shop", ac.signal);
 		await hosting.addDomain(SITE_ID, "minbutik.dk", false, ac.signal);
 		await hosting.recheckDomain(DOMAIN_ID, ac.signal);
 		await hosting.setPrimaryDomain(DOMAIN_ID, ac.signal);
@@ -440,8 +457,6 @@ describe("site-hosting", () => {
 		await sites.list(ac.signal);
 		await sites.memberPass({ id: SITE_ID, slug: "nordic-shop" }, ac.signal);
 		await sites.password(SITE_ID, ac.signal);
-		await sites.setPassword(SITE_ID, "secret", ac.signal);
-		await sites.unpublish(SITE_ID, ac.signal);
 		await sites.access(ac.signal);
 
 		expect(seenSignals).toHaveLength(12);

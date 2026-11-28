@@ -1,5 +1,6 @@
 import { readBoundedCloudResponse, supabaseServiceHeaders } from "../../packages/cloud-client/src/cloud-request.ts";
 import { CODE_CHANGE_RPCS } from "../../packages/runner-orchestrator/src/code-change-records.ts";
+import { CODE_GIT_HTTP_RPCS } from "../../packages/runner-orchestrator/src/code-git-http.ts";
 import { CODE_HOST_DELETION_RPCS } from "../../packages/runner-orchestrator/src/code-host.ts";
 import { CODE_CARE_RPCS } from "../../packages/runner-orchestrator/src/code-host-care.ts";
 import { CODE_REQUEST_RPCS } from "../../packages/runner-orchestrator/src/code-host-requests.ts";
@@ -15,11 +16,11 @@ import { withTimeoutSignal } from "./timeout-signal.ts";
 
 /** The executor's closed RPC set (exported for the tests, which run the routes and the host against it: F33 of #1661). */
 export const CODING_CONTROL_METHODS: ReadonlySet<string> = new Set<string>([...CODING_EXECUTOR_RPCS, ...CODING_HOST_RPCS, ...CODING_SNAPSHOT_RPCS, ...COMPANY_MACHINE_HOST_RPCS, ...CODE_HOST_RPCS,
-	...CODE_HOST_DELETION_RPCS, ...CODE_CARE_RPCS, ...CODE_CHANGE_RPCS, ...CODE_REQUEST_RPCS, ...CODE_SITE_RPCS,
+	...CODE_HOST_DELETION_RPCS, ...CODE_CARE_RPCS, ...CODE_CHANGE_RPCS, ...CODE_GIT_HTTP_RPCS, ...CODE_REQUEST_RPCS, ...CODE_SITE_RPCS,
 	...NATIVE_WEB_HOSTING_RPCS, ...SURFACE_CODE_HOST_RPCS,
-	"qorpera_authorize_coding_command", "qorpera_route_coding_command",
+	"qorpera_authorize_coding_command", "qorpera_authorize_coding_command_v2", "qorpera_route_coding_command",
 	"qorpera_authorize_machine_command", "qorpera_authorize_machine_coding_value", "qorpera_authorize_machine_account_fill",
-	"qorpera_authorize_machine_screen",
+	"qorpera_authorize_machine_screen", "qorpera_authorize_machine_app_op",
 	"qorpera_member_machine_screen_authority", "qorpera_member_machine_desktop_act_authority",
 	// A member's start of a desktop (20260930714000; it was missing, as F33 of #1661 found for take-over's record).
 	"qorpera_member_machine_desktop_start_authority", "qorpera_native_binding_proven",
@@ -28,7 +29,7 @@ export const CODING_CONTROL_METHODS: ReadonlySet<string> = new Set<string>([...C
 	// A member's pointer pass, read once per pass (20260930744000).
 	"qorpera_member_machine_desktop_pointer_authority",
 	// A run's channel to its home, before a byte reaches the machine (20260930752000).
-	"qorpera_authorize_home_session"]);
+	"qorpera_authorize_home_session", "qorpera_authorize_coding_channel"]);
 
 /** Calls whose refusal (SQLSTATE 42501) the caller acts on: a test machine's folder view open, which the executor
  * answers with a boot without /company, or with a move to a new disk when the open refused its disk (F3 6d), and a
@@ -40,7 +41,7 @@ export const CODING_CONTROL_METHODS: ReadonlySet<string> = new Set<string>([...C
 const REFUSABLE = new Set<string>(["qorpera_folder_view_open", "qorpera_folder_test_machine_inherit_reads",
 	"qorpera_folder_member_machine_reads", "qorpera_member_machine_desktop_pointer_authority",
 	// A member's live picture's release cycle (20260930745000): its read check's refusal ends that member's stream alone.
-	"qorpera_member_machine_stream_release"]);
+	"qorpera_member_machine_stream_release", "qorpera_verify_code_git_token"]);
 const DETAIL = /^qorpera\.[a-z0-9./-]{1,120}$/;
 
 /** A turn's lease renewal and describe (R2, 31 Oct 2026): the kernel's refusal says the lease is gone, and the executor
@@ -110,7 +111,12 @@ export class CodingExecutorHttpControl {
 	async call(method: string, args: Record<string, unknown>, signal: AbortSignal): Promise<unknown> {
 		if (!CODING_CONTROL_METHODS.has(method)) throw new Error("CODING_CONTROL_METHOD_INVALID");
 		const body = JSON.stringify(args);
-		const maxRequestBytes = method === "qorpera_web_code_deployment_register" ? 4 * 1024 * 1024 : 128 * 1024;
+		const maxRequestBytes =
+			method === "qorpera_web_code_deployment_register"
+				? 4 * 1024 * 1024
+				: method === "qorpera_code_request_finish"
+					? 512 * 1024
+					: 128 * 1024;
 		if (Buffer.byteLength(body) > maxRequestBytes) throw new Error("CODING_CONTROL_REQUEST_TOO_LARGE");
 		const refusals = VIEW_REFUSALS.get(method);
 		let failure: Error = unconfirmed(method, "no answer");

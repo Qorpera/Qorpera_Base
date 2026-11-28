@@ -146,7 +146,7 @@ function lookWords(
 		return {
 			at: "actions",
 			tone: "error",
-			text: t("Qorpera took this site down, so it can't be opened. See why in Sites."),
+			text: t("Qorpera took this site down, so it can't be opened."),
 		};
 	if (failure instanceof CloudRpcError && failure.code === "42501")
 		return {
@@ -774,4 +774,14 @@ export class ReleaseDesk {
 		this.#imageCallbacks.delete(box);
 		this.#imageObserver?.unobserve(box);
 	}
+}
+
+export function whatsNewEntry(company: CompanyController, releases: CodeReleases): { ready: number } | undefined {
+	if (!releases.sites.length) return undefined;
+	if (!releases.canRelease) return { ready: 0 };
+	const silent = quieted(company);
+	let ready = 0;
+	for (const { ready: point } of releases.sites)
+		if (point && !silent.has(point.token)) ready += point.changes.length + point.quiet;
+	return { ready };
 }

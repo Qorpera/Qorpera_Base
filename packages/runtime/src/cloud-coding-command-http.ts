@@ -8,8 +8,10 @@ import {
 	type CloudCodingCommandRead,
 	type CloudCodingCommandReceipt,
 	type CloudCodingCommandScope,
+	isRecord,
 	parseCloudCodingCommandRead,
 	parseCloudCodingCommandReceipt,
+	UUID_PATTERN as UUID,
 } from "@qorpera/contracts";
 import type { CloudCodingCommandGateway } from "./cloud-coding-command-tools.ts";
 import { CLOUD_COMMAND_PAGE_HEADER, CloudCommandPages } from "./cloud-command-pages.ts";
@@ -19,6 +21,10 @@ import {
 	CLOUD_HOME_CHANNEL_PATH,
 	CLOUD_HOME_CHANNEL_PROTOCOL,
 	CLOUD_HOME_CHANNEL_REASON,
+	type CloudCodingChannelAnswer,
+	type CloudCodingChannelAuthorized,
+	type CloudCodingChannelRequest,
+	type CloudHomeChannelKind,
 	CloudHomeChannelRefused,
 	type CloudHomeChannelRequest,
 	type CloudHomeChannelSide,
@@ -27,12 +33,20 @@ import {
 	cloudHomeChannelKeepAlive,
 	cloudHomeChannelLines,
 	cloudHomeChannelWithoutKeepAlive,
+	parseCloudCodingChannelHandshake,
 	parseCloudHomeChannelHandshake,
 } from "./cloud-home-channel.ts";
+import {
+	isValidBase64UrlToken,
+	parseTrustedOrigin,
+	readBoundedJsonBody,
+	writeJsonResponse,
+} from "./cloud-http-server-kit.ts";
 import {
 	CLOUD_MACHINE_SCREEN_RESPONSE_LIMIT,
 	CLOUD_MACHINE_WAKE_SCHEMA,
 	CloudMachineAccountFillRefusal,
+	CloudMachineAppRefusal,
 	CloudMachineCodingValueRefusal,
 	CloudMachineCommandRefusal,
 	type CloudMachineCommandServiceOptions,
@@ -49,6 +63,8 @@ import {
 	cloudMemberMachineStreamFrameHead,
 	parseCloudMachineAccountFillAnswer,
 	parseCloudMachineAccountFillHttpRequest,
+	parseCloudMachineAppAnswer,
+	parseCloudMachineAppHttpRequest,
 	parseCloudMachineCodingValueAnswer,
 	parseCloudMachineCodingValueHttpRequest,
 	parseCloudMachineScreenAnswer,
@@ -68,9 +84,7 @@ import {
 	parseCloudNativeToolBinding,
 } from "./cloud-native-tool-authority.ts";
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const HASH = /^[0-9a-f]{64}$/;
-const TOKEN = /^[A-Za-z0-9_-]{43}$/;
 const REQUEST_LIMIT = 128 * 1024;
 const UTF8 = new TextDecoder("utf-8", { fatal: true });
 const RESULT_LIMIT = 128 * 1024;
@@ -88,18 +102,12 @@ export type CloudCodingCommandHttpRequest = Readonly<
 	)
 >;
 
-function record(value: unknown, keys: readonly string[]): Record<string, unknown> {
-	if (
-		!value ||
-		typeof value !== "object" ||
-		Array.isArray(value) ||
-		Object.keys(value).sort().join() !== [...keys].sort().join()
-	)
-		throw new Error(ERROR);
-	return value as Record<string, unknown>;
+function closedObject(value: unknown, keys: readonly string[]): Record<string, unknown> {
+	if (!isRecord(value) || Object.keys(value).sort().join() !== [...keys].sort().join()) throw new Error(ERROR);
+	return value;
 }
 function scope(value: unknown): CloudCodingCommandScope {
-	const input = record(value, ["workerId", "vmId", "requestId", "turn"]);
+	const input = closedObject(value, ["workerId", "vmId", "requestId", "turn"]);
 	if (
 		![input.workerId, input.vmId, input.requestId].every((id) => typeof id === "string" && UUID.test(id)) ||
 		!Number.isSafeInteger(input.turn) ||
@@ -109,7 +117,7 @@ function scope(value: unknown): CloudCodingCommandScope {
 	return Object.freeze({ ...input }) as unknown as CloudCodingCommandScope;
 }
 function parseRequest(value: unknown, action: string): CloudCodingCommandHttpRequest {
-	const valueRecord = record(value, ["schema", "binding", "scope", "action", "input"]);
+	const valueRecord = closedObject(value, ["schema", "binding", "scope", "action", "input"]);
 	if (
 		valueRecord.schema !== "qorpera.coding-command-http/v1" ||
 		valueRecord.action !== action ||
@@ -119,7 +127,7 @@ function parseRequest(value: unknown, action: string): CloudCodingCommandHttpReq
 	const input =
 		action === "read"
 			? { ...parseCloudCodingCommandRead(valueRecord.input) }
-			: record(
+			: closedObject(
 					valueRecord.input,
 					action === "start" ? ["commandId", "inputSha256", "command", "timeoutMs"] : ["commandId"],
 				);
@@ -146,25 +154,10 @@ function parseRequest(value: unknown, action: string): CloudCodingCommandHttpReq
 	}) as CloudCodingCommandHttpRequest;
 }
 export function parseCloudCodingCommandUrl(value: string, allowLoopback = false): string {
-	const url = new URL(value);
-	if (
-		(url.protocol !== "https:" &&
-			!(allowLoopback && url.protocol === "http:" && ["127.0.0.1", "[::1]"].includes(url.hostname))) ||
-		url.username ||
-		url.password ||
-		url.search ||
-		url.hash ||
-		url.pathname !== "/"
-	)
-		throw new Error(ERROR);
-	return url.origin;
+	return parseTrustedOrigin(value, allowLoopback, ERROR);
 }
 function validToken(value: string): boolean {
-	return (
-		TOKEN.test(value) &&
-		Buffer.from(value, "base64url").length === 32 &&
-		Buffer.from(value, "base64url").toString("base64url") === value
-	);
+	return isValidBase64UrlToken(value);
 }
 
 /** The receipt with nothing of its command (F3 5g-5): none of its output, nor how much it printed or lost, nor whether
@@ -317,6 +310,24 @@ export interface CloudCodingCommandExecution {
 	hidden(signal: AbortSignal): Promise<CloudCodingCommandHidden | undefined>;
 }
 
+export interface CloudCodingCommandRoute {
+	readonly schema: "qorpera.coding-command-route/v1";
+	readonly executorOwner: string;
+	readonly providerId: string;
+	readonly machineId: string;
+}
+
+export interface CloudCodingCommandAuthority {
+	readonly inputSha256: string;
+	readonly route?: CloudCodingCommandRoute;
+	readonly runAuthority?: unknown;
+	readonly rebuildDue?: boolean;
+	readonly diskEpoch?: string | null;
+	readonly vaultEnvVersion?: string;
+	readonly startedAt?: number;
+	postAuthority?: CloudCodingCommandAuthority;
+}
+
 export interface CloudCodingCommandServiceOptions {
 	token: string;
 	/** G2-6b: whether the request's holder credential (x-qorpera-identity) holds its binding's run lease
@@ -327,10 +338,19 @@ export interface CloudCodingCommandServiceOptions {
 	/** Recheck the current native binding, request lease, worker/VM/turn and
 	 * original command receipt. For start also compare command+timeout against
 	 * its canonical admitted arguments. Return the original command input hash. */
-	authorize(request: CloudCodingCommandHttpRequest, signal: AbortSignal): Promise<{ inputSha256: string }>;
+	authorize(
+		request: CloudCodingCommandHttpRequest,
+		signal: AbortSignal,
+		holder?: string | null,
+	): Promise<CloudCodingCommandAuthority>;
 	/** Trusted host composition constructs the fixed LXD guest transport after
 	 * SQL authority checks; never execute a shell on the host. */
-	execute(request: CloudCodingCommandHttpRequest, signal: AbortSignal): Promise<CloudCodingCommandExecution>;
+	execute(
+		request: CloudCodingCommandHttpRequest,
+		signal: AbortSignal,
+		authority?: CloudCodingCommandAuthority,
+	): Promise<CloudCodingCommandExecution>;
+	consolidatedCodingAuth?: boolean;
 	/** Company machines' commands on the same ingress (/v1/machine-commands/*),
 	 * when this executor routes them. */
 	machines?: CloudMachineCommandServiceOptions;
@@ -353,6 +373,17 @@ export interface CloudCodingCommandServiceOptions {
 			signal: AbortSignal,
 		): Promise<CloudHomeChannelSide>;
 	};
+	codingChannel?: {
+		authorize(
+			request: { binding: CloudNativeToolBinding; scope: CloudCodingCommandScope; kind: CloudHomeChannelKind },
+			signal: AbortSignal,
+		): Promise<CloudCodingChannelAnswer>;
+		open(
+			authority: CloudCodingChannelAuthorized,
+			request: CloudCodingChannelRequest,
+			signal: AbortSignal,
+		): Promise<CloudHomeChannelSide>;
+	};
 	host?: "127.0.0.1" | "::1";
 	port?: number;
 	/** How often an open home channel says it is still there (CLOUD_HOME_CHANNEL_KEEPALIVE): the tests' own shorter one. */
@@ -360,40 +391,21 @@ export interface CloudCodingCommandServiceOptions {
 }
 
 async function readRequest(request: IncomingMessage, signal: AbortSignal): Promise<unknown> {
-	const declared = request.headers["content-length"];
-	if (declared !== undefined && (!/^\d+$/.test(declared) || Number(declared) > REQUEST_LIMIT)) throw new Error(ERROR);
-	const chunks: Buffer[] = [];
-	let count = 0;
-	const abort = (): void => {
-		request.destroy();
-	};
-	signal.addEventListener("abort", abort, { once: true });
-	try {
-		for await (const value of request) {
-			signal.throwIfAborted();
-			const bytes = Buffer.from(value);
-			count += bytes.length;
-			if (count > REQUEST_LIMIT) throw new Error(ERROR);
-			chunks.push(bytes);
-		}
-		return JSON.parse(UTF8.decode(Buffer.concat(chunks, count)));
-	} finally {
-		signal.removeEventListener("abort", abort);
-	}
+	return readBoundedJsonBody(request, {
+		maxBytes: REQUEST_LIMIT,
+		signal,
+		checkContentLength: true,
+		tooLargeError: ERROR,
+	});
 }
 /** One JSON answer, within its bound: a receipt's (128 KiB), or a screen's with its picture (machine_screen). Each says
  * what a page of a command's log may ask this executor for (keyholes S1). */
 function replyJson(reply: ServerResponse, status: number, value: unknown, limit = RESULT_LIMIT): void {
-	const body = JSON.stringify(value);
-	if (Buffer.byteLength(body) > limit) throw new Error(ERROR);
-	reply.writeHead(status, {
-		"content-type": "application/json",
-		"content-length": Buffer.byteLength(body),
-		"cache-control": "no-store",
-		"x-content-type-options": "nosniff",
-		[CLOUD_COMMAND_PAGE_HEADER]: String(CLOUD_CODING_COMMAND_PAGE_BYTES),
+	writeJsonResponse(reply, status, value, {
+		maxBytes: limit,
+		maxBytesError: ERROR,
+		headers: { [CLOUD_COMMAND_PAGE_HEADER]: String(CLOUD_CODING_COMMAND_PAGE_BYTES) },
 	});
-	reply.end(body);
 }
 /** Loopback-only backend for a separately configured TLS proxy; the bearer
  * credential comes from private systemd credential provisioning. */
@@ -450,6 +462,7 @@ export class HttpCloudCodingCommandService {
 	 */
 	async #home(request: IncomingMessage, socket: Socket, head: Buffer): Promise<void> {
 		const home = this.#options.home;
+		const codingChannel = this.#options.codingChannel;
 		const prove = this.#options.proveBinding;
 		const controller = new AbortController();
 		this.#controllers.add(controller);
@@ -461,11 +474,8 @@ export class HttpCloudCodingCommandService {
 		controller.signal.addEventListener("abort", onAbort, { once: true });
 		const bearer = Buffer.from(String(request.headers.authorization ?? ""));
 		const header = request.headers["x-qorpera-identity"];
-		// The run's ingress proves the run's holder; a peer listener takes none, as for a machine command: only
-		// executors hold its token, and the forwarding one proved the holder at its own ingress.
 		const holder = typeof header === "string" && isNativeJobHolder(header) ? header : undefined;
 		socket.on("error", () => undefined);
-		// Bytes that came in behind the request's own head belong to the channel.
 		if (head.byteLength > 0) socket.unshift(head);
 		let endedGracefully = false;
 		const endGracefully = (payload: string): void => {
@@ -473,7 +483,6 @@ export class HttpCloudCodingCommandService {
 			socket.end(payload);
 		};
 		const refuse = (reason: string): void => {
-			// Before the upgrade is completed there is no channel to answer on, so the socket simply ends.
 			endGracefully(
 				`HTTP/1.1 403 Forbidden\r\nconnection: close\r\ncontent-length: 0\r\nx-qorpera-home: ${reason}\r\n\r\n`,
 			);
@@ -482,7 +491,7 @@ export class HttpCloudCodingCommandService {
 		let stopKeepAlive = (): void => undefined;
 		try {
 			if (
-				!home ||
+				(!home && !codingChannel) ||
 				request.method !== "GET" ||
 				request.url !== CLOUD_HOME_CHANNEL_PATH ||
 				String(request.headers.upgrade ?? "").toLowerCase() !== CLOUD_HOME_CHANNEL_PROTOCOL ||
@@ -510,8 +519,10 @@ export class HttpCloudCodingCommandService {
 			} finally {
 				clearTimeout(handshakeTimer);
 			}
-			const handshake = first.done ? undefined : parseCloudHomeChannelHandshake(first.value);
-			if (!handshake) {
+			const homeHandshake = !first.done && home ? parseCloudHomeChannelHandshake(first.value) : undefined;
+			const codingHandshake =
+				!first.done && !homeHandshake && codingChannel ? parseCloudCodingChannelHandshake(first.value) : undefined;
+			if (!homeHandshake && !codingHandshake) {
 				endGracefully(`${JSON.stringify({ ok: false, reason: "unavailable" })}\n`);
 				return;
 			}
@@ -523,19 +534,53 @@ export class HttpCloudCodingCommandService {
 				},
 				() => controller.abort(),
 			);
-			const binding = parseCloudNativeToolBinding(handshake.binding);
-			if (prove && holder !== undefined) await prove(binding, holder, controller.signal);
-			const authority = await home.authorize(
-				{ binding, machineId: handshake.machineId, sessionId: handshake.sessionId },
-				controller.signal,
-			);
-			if (authority.state !== "authorized") {
-				endGracefully(`${JSON.stringify({ ok: false, reason: authority.reason })}\n`);
+			if (homeHandshake && home) {
+				const binding = parseCloudNativeToolBinding(homeHandshake.binding);
+				if (prove) {
+					if (holder === undefined) throw new Error("HOME_CHANNEL_UNPROVEN");
+					await prove(binding, holder, controller.signal);
+				}
+				const authority = await home.authorize(
+					{ binding, machineId: homeHandshake.machineId, sessionId: homeHandshake.sessionId },
+					controller.signal,
+				);
+				if (authority.state !== "authorized") {
+					endGracefully(`${JSON.stringify({ ok: false, reason: authority.reason })}\n`);
+					return;
+				}
+				side = await home.open(
+					authority,
+					{ binding, holder, kind: homeHandshake.kind ?? "exec" },
+					controller.signal,
+				);
+				socket.write(
+					`${JSON.stringify({ ok: true, sessionId: authority.sessionId, machine: authority.machine })}\n`,
+				);
+			} else if (codingHandshake && codingChannel) {
+				const binding = parseCloudNativeToolBinding(codingHandshake.binding);
+				if (prove) {
+					if (holder === undefined) throw new Error("CODING_CHANNEL_UNPROVEN");
+					await prove(binding, holder, controller.signal);
+				}
+				const kind = codingHandshake.kind ?? "exec";
+				const authority = await codingChannel.authorize(
+					{ binding, scope: codingHandshake.scope, kind },
+					controller.signal,
+				);
+				if (authority.state !== "authorized") {
+					endGracefully(`${JSON.stringify({ ok: false, reason: authority.reason })}\n`);
+					return;
+				}
+				side = await codingChannel.open(
+					authority,
+					{ binding, scope: codingHandshake.scope, holder, kind },
+					controller.signal,
+				);
+				socket.write(`${JSON.stringify({ ok: true, workerId: authority.workerId, vmId: authority.vmId })}\n`);
+			} else {
+				endGracefully(`${JSON.stringify({ ok: false, reason: "unavailable" })}\n`);
 				return;
 			}
-			// One session's authority for every kind of channel (slice C1): the kind only says what runs on the machine.
-			side = await home.open(authority, { binding, holder, kind: handshake.kind ?? "exec" }, controller.signal);
-			socket.write(`${JSON.stringify({ ok: true, sessionId: authority.sessionId, machine: authority.machine })}\n`);
 			// A front ends an upgraded connection that is quiet for its read timeout: while the channel is open this end
 			// says it is there, and the run's own such lines go no further than here.
 			stopKeepAlive = cloudHomeChannelKeepAlive(
@@ -600,7 +645,7 @@ export class HttpCloudCodingCommandService {
 		});
 		// The home's channel (slice 1). An upgraded socket leaves the per-request bounds below behind, which a channel
 		// that lives as long as a model's turn cannot keep; every other route stays exactly as it is.
-		if (this.#options.home)
+		if (this.#options.home || this.#options.codingChannel)
 			server.on("upgrade", (request, socket, head) => void this.#home(request, socket as Socket, head));
 		this.#server = server;
 		server.requestTimeout = 15000;
@@ -668,6 +713,7 @@ export class HttpCloudCodingCommandService {
 				this.#options.machines?.accountFill && request.url === "/v1/machine-commands/account-fill";
 			// machine_screen (20260930708000): the machine's screen helper, for a look or one executing receipt.
 			const screenRoute = this.#options.machines?.screen && request.url === "/v1/machine-commands/screen";
+			const appRoute = this.#options.machines?.app && request.url === "/v1/machine-commands/app";
 			// A member's look (20260930712000): on the peer listener only (no run's lease to prove), from another executor.
 			const memberScreenRoute =
 				this.#options.proveBinding === null &&
@@ -702,6 +748,7 @@ export class HttpCloudCodingCommandService {
 					!codingValueRoute &&
 					!accountFillRoute &&
 					!screenRoute &&
+					!appRoute &&
 					!memberScreenRoute &&
 					!memberActRoute &&
 					!memberStartRoute &&
@@ -716,7 +763,7 @@ export class HttpCloudCodingCommandService {
 			const body = await readRequest(request, controller.signal);
 			// G2-6b: the run's own lease proves the binding before either route asks anything about it (a machine
 			// start's authorization already records the command).
-			if (this.#options.proveBinding !== null)
+			if (this.#options.proveBinding !== null && !(route && this.#options.consolidatedCodingAuth))
 				await this.#options.proveBinding(
 					parseCloudNativeToolBinding((body as { binding?: unknown } | null)?.binding),
 					holder as string,
@@ -782,6 +829,21 @@ export class HttpCloudCodingCommandService {
 				} catch (error) {
 					// Only a refusal the agent can act on is told apart, by its fixed code.
 					if (!(error instanceof CloudMachineScreenRefusal)) throw error;
+					replyJson(reply, 409, { code: error.code });
+				}
+				return;
+			}
+			if (appRoute && this.#options.machines?.app) {
+				const admitted = parseCloudMachineAppHttpRequest(body);
+				try {
+					replyJson(
+						reply,
+						200,
+						parseCloudMachineAppAnswer(admitted, await this.#options.machines.app(admitted, controller.signal)),
+						131072,
+					);
+				} catch (error) {
+					if (!(error instanceof CloudMachineAppRefusal)) throw error;
 					replyJson(reply, 409, { code: error.code });
 				}
 				return;
@@ -925,18 +987,21 @@ export class HttpCloudCodingCommandService {
 			}
 			if (!route) throw new Error(ERROR);
 			const admitted = parseRequest(body, route[1]);
-			const authority = await this.#options.authorize(admitted, controller.signal);
+			const authHolder = this.#options.proveBinding !== null ? (holder as string) : null;
+			const authority = await this.#options.authorize(admitted, controller.signal, authHolder);
 			if (
 				!HASH.test(authority.inputSha256) ||
 				(admitted.action === "start" && authority.inputSha256 !== admitted.input.inputSha256)
 			)
 				throw new Error(ERROR);
 			controller.signal.throwIfAborted();
-			const executed = await this.#options.execute(admitted, controller.signal);
+			const executed = await this.#options.execute(admitted, controller.signal, authority);
 			const receipt = parseCloudCodingCommandReceipt(executed.receipt);
-			const after = await this.#options.authorize(admitted, controller.signal);
+			const after =
+				authority.postAuthority ?? (await this.#options.authorize(admitted, controller.signal, authHolder));
 			controller.signal.throwIfAborted();
 			if (
+				!HASH.test(after.inputSha256) ||
 				after.inputSha256 !== authority.inputSha256 ||
 				receipt.inputSha256 !== authority.inputSha256 ||
 				receipt.workerId !== admitted.scope.workerId ||

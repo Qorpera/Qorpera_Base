@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { chmod, chown, mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
+import { parseRecord, UUID_ANY_CASE_PATTERN } from "@qorpera/contracts";
 import type { ServiceHttpFetch } from "./http-transport.ts";
 import type { LxdNativeCompanyRuntimeConfig } from "./lxd-company-runtime.ts";
 import { validateLxdNativeCompanyRuntime } from "./lxd-company-runtime.ts";
@@ -15,9 +16,8 @@ import {
 	ProviderAdmissionRefused,
 	ProviderRpcFailed,
 	providerRpcErrorCode,
-	record,
 	runAttemptAcquisitionId,
-	sha256,
+	sha256Hex,
 	token,
 	workSha256,
 } from "./provider-shared.ts";
@@ -51,7 +51,6 @@ import {
  * the control plane keeps the job queued and lets the right provider claim it. */
 
 const JOURNAL_SCHEMA = "qorpera.shared-execution-journal/v1";
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const ADAPTER_PATTERN = /^[a-z][a-z0-9_-]{0,63}$/;
 const IMAGE_PATTERN = /^[a-z0-9][a-z0-9._:/-]*@sha256:[0-9a-f]{64}$/;
 const UNIT_PREFIX_PATTERN = /^[a-z][a-z0-9-]{0,48}@$/;
@@ -80,7 +79,7 @@ const REFUSAL_RETIRING = "SANDBOX_RETIRING";
 const REFUSAL_IDENTITY_ABSENT = "NODE_IDENTITY_ELSEWHERE";
 /** Stands in a warm record's key digest for a host that holds no key: its identity's login is
  * kept by the vault. */
-const VAULT_LOGIN_MARKER = sha256("qorpera.model-login-vault/v1");
+const VAULT_LOGIN_MARKER = sha256Hex("qorpera.model-login-vault/v1");
 /** How long a run attempt waits for its identity volume before that becomes a counted
  * failure: the deferral has no bound of its own (the run deadline is a century). */
 const IDENTITY_WAIT_MS = 120_000;
@@ -187,7 +186,7 @@ function timedSignal(ms: number, parent?: AbortSignal): { signal: AbortSignal; c
  */
 function warmConversationKey(work: CloudRunnerWork): string | undefined {
 	if (!work.sessionId || (work.sourceKind !== "session_turn" && work.sourceKind !== "room_delivery")) return undefined;
-	return sha256(
+	return sha256Hex(
 		JSON.stringify([
 			work.computeIdentityId ?? null,
 			work.profileId,
@@ -529,6 +528,8 @@ export class SharedExecutionProviderBackend implements CloudRunnerProviderServic
 	readonly #identityWaits = new Map<string, number>();
 	/** Set after the first reconcile has swept untracked slots of this service process. */
 	#swept = false;
+	#rootsEnsured = false;
+	#owedPending: Set<string> | undefined;
 	/** Acquisitions whose retirement is in flight; a second retire of the same one is a no-op. */
 	readonly #retiring = new Set<string>();
 	readonly #claimingSlots = new Set<number>();
@@ -567,6 +568,20 @@ export class SharedExecutionProviderBackend implements CloudRunnerProviderServic
 		return this.#config.slotCount;
 	}
 
+	async #runBounded<T>(items: readonly T[], limit: number, run: (item: T) => Promise<void>): Promise<void> {
+		if (items.length === 0) return;
+		let index = 0;
+		const workers = Math.min(limit, items.length);
+		await Promise.all(
+			Array.from({ length: workers }, async () => {
+				while (index < items.length) {
+					const item = items[index++]!;
+					await run(item);
+				}
+			}),
+		);
+	}
+
 	// WHY: #serial is not held while stopping units so other slots stay responsive; per-slot #slotLocks serializes each slot's own stop/wipe.
 	async reconcile(signal?: AbortSignal): Promise<void> {
 		await this.#exclusive(() => this.#ensureRoots());
@@ -576,21 +591,22 @@ export class SharedExecutionProviderBackend implements CloudRunnerProviderServic
 		for (const journal of journals.filter((journal) => terminal(journal.physicalState)))
 			await this.#exclusive(() => this.#archive(journal));
 		const live = journals.filter((journal) => !terminal(journal.physicalState));
-		const active = await this.#units.activeSet(
-			live.flatMap((journal) => [this.#unit("host", journal.slot), this.#unit("runner", journal.slot)]),
-			signal,
-		);
+		const allHosts = Array.from({ length: this.#config.slotCount }, (_, slot) => this.#unit("host", slot));
+		const liveRunners = live.map((journal) => this.#unit("runner", journal.slot));
+		const active = await this.#units.activeSet([...allHosts, ...liveRunners], signal);
 		const failures: unknown[] = [];
-		for (const journal of live) {
+		await this.#runBounded(live, 8, async (journal) => {
+			if (signal?.aborted) return;
 			try {
 				await this.#reconcileJournal(journal, active, signal);
 			} catch (error) {
 				if (signal?.aborted) throw error;
 				failures.push(error);
 			}
-		}
+		});
+		if (signal?.aborted) throw signal.reason;
 		try {
-			await this.#expireWarmSlots(signal);
+			await this.#expireWarmSlots(signal, active);
 		} catch (error) {
 			if (signal?.aborted) throw error;
 			failures.push(error);
@@ -622,6 +638,7 @@ export class SharedExecutionProviderBackend implements CloudRunnerProviderServic
 		if (acquisitionKey !== work.runId) throw new Error("Provider acquisition must use the immutable run id");
 		const acquisitionId = runAttemptAcquisitionId(work.runId, work.attempt);
 		const digest = workSha256(work);
+		const custody: { loginInVault?: boolean } = {};
 		const journal = await this.#withRunLock(work.runId, async (): Promise<SharedExecutionJournal> => {
 			const existing = await this.#exclusive(async (): Promise<SharedExecutionJournal | undefined> => {
 				await this.#ensureRoots();
@@ -663,21 +680,24 @@ export class SharedExecutionProviderBackend implements CloudRunnerProviderServic
 				!mountInfoHasMountPoint(
 					await readFile(this.#mountInfoPath, "utf-8"),
 					join(this.#config.identityRoot, work.computeIdentityId),
-				) &&
-				!(await this.#loginCustody(work.computeIdentityId, signal, work.runId))
+				)
 			) {
-				const firstSeen = this.#identityWaits.get(acquisitionId) ?? this.#now();
-				this.#identityWaits.delete(acquisitionId);
-				if (this.#now() - firstSeen >= IDENTITY_WAIT_MS)
-					throw new Error("The run's Compute Identity volume was not attached to this execution host in time");
-				this.#identityWaits.set(acquisitionId, firstSeen);
-				if (this.#identityWaits.size > TRACKED_IDENTITY_WAITS)
-					this.#identityWaits.delete(this.#identityWaits.keys().next().value as string);
-				throw new ProviderAdmissionRefused(
-					"deferred",
-					REFUSAL_IDENTITY_ABSENT,
-					"The run's Compute Identity volume is not attached to this execution host",
-				);
+				// WHY: reuse the custody RPC result later in #validateWarmSlot/#writeMaterial instead of calling it twice per acquire().
+				custody.loginInVault = await this.#loginCustody(work.computeIdentityId, signal, work.runId);
+				if (!custody.loginInVault) {
+					const firstSeen = this.#identityWaits.get(acquisitionId) ?? this.#now();
+					this.#identityWaits.delete(acquisitionId);
+					if (this.#now() - firstSeen >= IDENTITY_WAIT_MS)
+						throw new Error("The run's Compute Identity volume was not attached to this execution host in time");
+					this.#identityWaits.set(acquisitionId, firstSeen);
+					if (this.#identityWaits.size > TRACKED_IDENTITY_WAITS)
+						this.#identityWaits.delete(this.#identityWaits.keys().next().value as string);
+					throw new ProviderAdmissionRefused(
+						"deferred",
+						REFUSAL_IDENTITY_ABSENT,
+						"The run's Compute Identity volume is not attached to this execution host",
+					);
+				}
 			}
 			this.#identityWaits.delete(acquisitionId);
 			const warmKey = this.#config.warmIdleMs === undefined ? undefined : warmConversationKey(work);
@@ -744,13 +764,13 @@ export class SharedExecutionProviderBackend implements CloudRunnerProviderServic
 					if (failed) throw failed.reason;
 				}
 				if (claimed.warmCandidate) {
-					warm = await this.#validateWarmSlot(claimed.warmCandidate, work, signal);
+					warm = await this.#validateWarmSlot(claimed.warmCandidate, work, signal, custody);
 				} else if (claimed.evictSelected) {
 					await this.#evict(slot, signal);
 				}
 				// A warm slot keeps the native bridge its running host was started with.
 				const credentials = await this.#slotCredentials(slot, true, warm !== undefined);
-				if (warm && sha256(credentials.nativeBridgeToken) !== warm.nativeBridgeSha256) {
+				if (warm && sha256Hex(credentials.nativeBridgeToken) !== warm.nativeBridgeSha256) {
 					await this.#evict(warm.slot, signal);
 					throw new Error("Warm slot bridge credential differs from its record");
 				}
@@ -769,7 +789,7 @@ export class SharedExecutionProviderBackend implements CloudRunnerProviderServic
 							p_run_id: work.runId,
 							p_client_runner_id: acquisitionId,
 							p_provider_adapter: this.adapterId,
-							p_activation_token_sha256: sha256(credentials.activationToken),
+							p_activation_token_sha256: sha256Hex(credentials.activationToken),
 						},
 						signal,
 					);
@@ -778,7 +798,7 @@ export class SharedExecutionProviderBackend implements CloudRunnerProviderServic
 						cause: error,
 					});
 				}
-				if (record(provisioned, "Provisioned runner").status === "active")
+				if (parseRecord(provisioned, "Provisioned runner").status === "active")
 					throw new Error(
 						"Shared execution acquisition cannot be replayed after its sandbox retired: runner already active",
 					);
@@ -798,7 +818,7 @@ export class SharedExecutionProviderBackend implements CloudRunnerProviderServic
 					inboxPort: this.#config.portBase + slot * 2 + 1,
 					// The machine key names the attempt: the key of a released allocation stays taken, so a later
 					// attempt of the same run on the same slot needs its own.
-					instanceSha256: sha256(
+					instanceSha256: sha256Hex(
 						JSON.stringify(
 							canonical({
 								host: this.#config.hostId,
@@ -806,7 +826,7 @@ export class SharedExecutionProviderBackend implements CloudRunnerProviderServic
 								acquisition: acquisitionId,
 								slot,
 								work: digest,
-								runtime: sha256(JSON.stringify(canonical(this.#config.nativeCompanyRuntime))),
+								runtime: sha256Hex(JSON.stringify(canonical(this.#config.nativeCompanyRuntime))),
 							}),
 						),
 					),
@@ -819,10 +839,10 @@ export class SharedExecutionProviderBackend implements CloudRunnerProviderServic
 						? { reusedHost: true, hostIdentity: { epoch: warm.epoch, masterKeySha256: warm.masterKeySha256 } }
 						: {}),
 					credentials: {
-						activationSha256: sha256(credentials.activationToken),
-						assignmentSha256: sha256(credentials.assignmentToken),
-						nativeBridgeSha256: sha256(credentials.nativeBridgeToken),
-						nativeIdentitySha256: sha256(credentials.nativeIdentityToken),
+						activationSha256: sha256Hex(credentials.activationToken),
+						assignmentSha256: sha256Hex(credentials.assignmentToken),
+						nativeBridgeSha256: sha256Hex(credentials.nativeBridgeToken),
+						nativeIdentitySha256: sha256Hex(credentials.nativeIdentityToken),
 					},
 					createdAt: now,
 					updatedAt: now,
@@ -838,7 +858,7 @@ export class SharedExecutionProviderBackend implements CloudRunnerProviderServic
 				for (const ownedSlot of owned) this.#claimingSlots.delete(ownedSlot);
 			}
 		});
-		return this.#ensureReady(journal, work, signal);
+		return this.#ensureReady(journal, work, signal, custody);
 	}
 
 	async deliver(
@@ -863,7 +883,7 @@ export class SharedExecutionProviderBackend implements CloudRunnerProviderServic
 			return journal;
 		});
 		const credentials = await this.#slotCredentials(current.slot, false);
-		if (sha256(credentials.assignmentToken) !== current.credentials.assignmentSha256)
+		if (sha256Hex(credentials.assignmentToken) !== current.credentials.assignmentSha256)
 			throw new Error("Shared execution slot credentials differ from the sandbox journal");
 		const deliverTimeout = timedSignal(10_000, signal);
 		let status: number;
@@ -912,6 +932,7 @@ export class SharedExecutionProviderBackend implements CloudRunnerProviderServic
 		journal: SharedExecutionJournal,
 		work: CloudRunnerWork,
 		signal: AbortSignal,
+		custody?: { loginInVault?: boolean },
 	): Promise<CloudRunnerInstance> {
 		if (journal.physicalState === "registered" || journal.physicalState === "assigned") return journal.runner;
 		const readyTimeout = timedSignal(this.#config.startTimeoutMs ?? 30_000, signal);
@@ -928,7 +949,7 @@ export class SharedExecutionProviderBackend implements CloudRunnerProviderServic
 				if (reserved.physicalState === "reserving") {
 					if (!reserved.reusedHost && (await this.#units.active(this.#unit("host", reserved.slot), timeout)))
 						await this.#units.kill(this.#unit("host", reserved.slot), timeout);
-					const hostIdentity = await this.#writeMaterial(reserved, work, timeout);
+					const hostIdentity = await this.#writeMaterial(reserved, work, timeout, custody);
 					current = await this.#exclusive(async () => {
 						const latest = await this.#readJournal(current.acquisitionId);
 						if (!latest || latest.physicalState !== "reserving")
@@ -1027,7 +1048,7 @@ export class SharedExecutionProviderBackend implements CloudRunnerProviderServic
 			});
 			if (alreadyAdvanced) return;
 		}
-		const result = record(
+		const result = parseRecord(
 			await this.#rpc(
 				"qorpera_reserve_runtime_machine",
 				{
@@ -1082,7 +1103,8 @@ export class SharedExecutionProviderBackend implements CloudRunnerProviderServic
 				await this.#exclusive(async () => {
 					const archive = join(this.#config.stateRoot, "journals", "archive");
 					await mkdir(archive, { recursive: true, mode: 0o700 });
-					const target = join(archive, `${committed.acquisitionId}.${this.#now()}.lost.json`);
+					const fileName = `${committed.acquisitionId}.${this.#now()}.lost.json`;
+					const target = join(archive, fileName);
 					const temporary = `${target}.${process.pid}.tmp`;
 					try {
 						await writeFile(
@@ -1101,6 +1123,7 @@ export class SharedExecutionProviderBackend implements CloudRunnerProviderServic
 							{ encoding: "utf-8", mode: 0o600, flag: "w" },
 						);
 						await rename(temporary, target);
+						this.#owedPending?.add(fileName);
 					} catch (writeError) {
 						await rm(temporary, { force: true }).catch(() => undefined);
 						throw writeError;
@@ -1134,7 +1157,7 @@ export class SharedExecutionProviderBackend implements CloudRunnerProviderServic
 		if (current.capacityReleased || (!current.capacityRequested && !current.capacityRegistered)) return;
 		let result: Record<string, unknown>;
 		try {
-			result = record(
+			result = parseRecord(
 				await this.#rpc(
 					"qorpera_release_runtime_machine",
 					{
@@ -1365,6 +1388,7 @@ export class SharedExecutionProviderBackend implements CloudRunnerProviderServic
 	/** The slot accounts traverse the state root to reach their own scratch
 	 * (0711); journals and the tmpfs material stay root-only (0700). */
 	async #ensureRoots(): Promise<void> {
+		if (this.#rootsEnsured) return;
 		for (const [path, mode] of [
 			[this.#config.stateRoot, 0o711],
 			[join(this.#config.stateRoot, "journals"), 0o700],
@@ -1376,6 +1400,7 @@ export class SharedExecutionProviderBackend implements CloudRunnerProviderServic
 			await mkdir(path, { recursive: true, mode });
 			await chmod(path, mode);
 		}
+		this.#rootsEnsured = true;
 	}
 
 	/** Slot credentials live on the tmpfs run root for the sandbox's lifetime.
@@ -1414,14 +1439,15 @@ export class SharedExecutionProviderBackend implements CloudRunnerProviderServic
 		current: SharedExecutionJournal,
 		work: CloudRunnerWork,
 		signal: AbortSignal,
+		custody?: { loginInVault?: boolean },
 	): Promise<{ epoch: number; masterKeySha256: string } | undefined> {
 		const runtime = this.#config.nativeCompanyRuntime;
 		const credentials = await this.#slotCredentials(current.slot, false);
 		if (
-			sha256(credentials.activationToken) !== current.credentials.activationSha256 ||
-			sha256(credentials.assignmentToken) !== current.credentials.assignmentSha256 ||
-			sha256(credentials.nativeBridgeToken) !== current.credentials.nativeBridgeSha256 ||
-			sha256(credentials.nativeIdentityToken) !== current.credentials.nativeIdentitySha256
+			sha256Hex(credentials.activationToken) !== current.credentials.activationSha256 ||
+			sha256Hex(credentials.assignmentToken) !== current.credentials.assignmentSha256 ||
+			sha256Hex(credentials.nativeBridgeToken) !== current.credentials.nativeBridgeSha256 ||
+			sha256Hex(credentials.nativeIdentityToken) !== current.credentials.nativeIdentitySha256
 		)
 			throw new Error("Shared execution slot credentials differ from the sandbox journal");
 		const office = runtime.offices?.find(
@@ -1450,7 +1476,10 @@ export class SharedExecutionProviderBackend implements CloudRunnerProviderServic
 		// login kept by the vault has no volume: its host gets empty key and epoch files and asks
 		// the vault for the run's login.
 		const vaultLogin =
-			!current.reusedHost && (await this.#loginCustody(current.computeIdentityId, signal, current.runId));
+			!current.reusedHost &&
+			(custody?.loginInVault !== undefined
+				? custody.loginInVault
+				: await this.#loginCustody(current.computeIdentityId, signal, current.runId));
 		const vaultState = vaultLogin
 			? await this.#identityAuthority(current.computeIdentityId, signal, current.runId)
 			: undefined;
@@ -1591,7 +1620,7 @@ export class SharedExecutionProviderBackend implements CloudRunnerProviderServic
 			[join(credentialDirectory, "qorpera-native-identity-epoch"), identity ? identity.epochCredential : ""],
 		];
 		await settleAll([...baseWrites, ...files.map(([path, content]) => replacePrivate(path, content))]);
-		if (identity) return { epoch: identity.epoch, masterKeySha256: sha256(identity.masterKey) };
+		if (identity) return { epoch: identity.epoch, masterKeySha256: sha256Hex(identity.masterKey) };
 		return { epoch: (vaultState as SharedExecutionIdentityState).epoch, masterKeySha256: VAULT_LOGIN_MARKER };
 	}
 
@@ -1682,6 +1711,7 @@ export class SharedExecutionProviderBackend implements CloudRunnerProviderServic
 		warm: SharedExecutionWarmSlot,
 		work: CloudRunnerWork & { computeIdentityId: string },
 		signal: AbortSignal,
+		custody?: { loginInVault?: boolean },
 	): Promise<SharedExecutionWarmSlot | undefined> {
 		try {
 			if (
@@ -1692,13 +1722,16 @@ export class SharedExecutionProviderBackend implements CloudRunnerProviderServic
 				throw new Error("Warm slot expired");
 			if (warm.masterKeySha256 === VAULT_LOGIN_MARKER) {
 				// A host that holds no key: the identity must still be at that epoch and in the vault.
-				const state = await this.#identityAuthority(work.computeIdentityId, signal, work.runId);
-				if (
-					state.blocked ||
-					state.epoch !== warm.epoch ||
-					!(await this.#loginCustody(work.computeIdentityId, signal, work.runId))
-				)
-					throw new Error("Warm slot identity changed");
+				const [state, inVault] = await Promise.all([
+					this.#identityAuthority(work.computeIdentityId, signal, work.runId),
+					custody?.loginInVault !== undefined
+						? Promise.resolve(custody.loginInVault)
+						: this.#loginCustody(work.computeIdentityId, signal, work.runId).then((value) => {
+								if (custody) custody.loginInVault = value;
+								return value;
+							}),
+				]);
+				if (state.blocked || state.epoch !== warm.epoch || !inVault) throw new Error("Warm slot identity changed");
 			} else {
 				const identity = await readSharedExecutionIdentity({
 					identityRoot: this.#config.identityRoot,
@@ -1710,7 +1743,7 @@ export class SharedExecutionProviderBackend implements CloudRunnerProviderServic
 					mountInfoPath: this.#mountInfoPath,
 					...(this.#identityOwnerUid === undefined ? {} : { expectedUid: this.#identityOwnerUid }),
 				});
-				if (identity.epoch !== warm.epoch || sha256(identity.masterKey) !== warm.masterKeySha256)
+				if (identity.epoch !== warm.epoch || sha256Hex(identity.masterKey) !== warm.masterKeySha256)
 					throw new Error("Warm slot identity changed");
 			}
 		} catch {
@@ -1727,7 +1760,7 @@ export class SharedExecutionProviderBackend implements CloudRunnerProviderServic
 	 * stops; once per service process, the scratch of every such slot is wiped, so a kept
 	 * capsule root never outlives a host restart.
 	 */
-	async #expireWarmSlots(signal?: AbortSignal): Promise<void> {
+	async #expireWarmSlots(signal?: AbortSignal, knownActive?: ReadonlySet<string>): Promise<void> {
 		const [warmSlots, live, claiming] = await this.#exclusive(async () => [
 			await this.#warmSlots(),
 			(await this.#journals()).filter((journal) => !terminal(journal.physicalState)),
@@ -1739,9 +1772,14 @@ export class SharedExecutionProviderBackend implements CloudRunnerProviderServic
 			...claiming,
 		]);
 		const hosts = Array.from({ length: this.#config.slotCount }, (_, slot) => this.#unit("host", slot));
-		const active = await this.#units.activeSet(hosts, signal);
+		const active = knownActive ?? (await this.#units.activeSet(hosts, signal));
+		const orphanSlots: number[] = [];
 		for (let slot = 0; slot < this.#config.slotCount; slot++) {
 			if (tracked.has(slot) || (this.#swept && !active.has(this.#unit("host", slot)))) continue;
+			orphanSlots.push(slot);
+		}
+		await this.#runBounded(orphanSlots, 8, async (slot) => {
+			if (signal?.aborted) return;
 			const claimedOrphan = await this.#exclusive(async () => {
 				const held =
 					this.#claimingSlots.has(slot) ||
@@ -1758,12 +1796,15 @@ export class SharedExecutionProviderBackend implements CloudRunnerProviderServic
 					this.#claimingSlots.delete(slot);
 				}
 			}
-		}
+		});
 		this.#swept = true;
-		for (const warm of warmSlots) {
-			if (claiming.has(warm.slot)) continue;
+		const expiredWarm = warmSlots.filter((warm) => {
+			if (claiming.has(warm.slot)) return false;
 			const taken = live.some((journal) => journal.slot === warm.slot);
-			if (!taken && Date.parse(warm.warmUntil) > this.#now() && active.has(this.#unit("host", warm.slot))) continue;
+			return taken || Date.parse(warm.warmUntil) <= this.#now() || !active.has(this.#unit("host", warm.slot));
+		});
+		await this.#runBounded(expiredWarm, 8, async (warm) => {
+			if (signal?.aborted) return;
 			const candidate = await this.#exclusive(async () => {
 				if (this.#claimingSlots.has(warm.slot)) return undefined;
 				const current = (await this.#warmSlots()).find((entry) => entry.slot === warm.slot);
@@ -1786,13 +1827,13 @@ export class SharedExecutionProviderBackend implements CloudRunnerProviderServic
 						Date.parse(candidate.warmUntil) > this.#now() &&
 						(await this.#units.active(this.#unit("host", candidate.slot), signal))
 					)
-						continue;
+						return;
 					await this.#evict(candidate.slot, signal);
 				} finally {
 					this.#claimingSlots.delete(candidate.slot);
 				}
 			}
-		}
+		});
 	}
 
 	/** Live journals only: terminal ones move to `journals/archive/`. */
@@ -1815,7 +1856,7 @@ export class SharedExecutionProviderBackend implements CloudRunnerProviderServic
 	}
 
 	async #readJournal(acquisitionId: string): Promise<SharedExecutionJournal | undefined> {
-		if (!UUID_PATTERN.test(acquisitionId)) return undefined;
+		if (!UUID_ANY_CASE_PATTERN.test(acquisitionId)) return undefined;
 		const path = this.#journalPath(acquisitionId);
 		let encoded: string;
 		try {
@@ -1850,41 +1891,57 @@ export class SharedExecutionProviderBackend implements CloudRunnerProviderServic
 		await this.#writeJournal(journal);
 		const archive = join(this.#config.stateRoot, "journals", "archive");
 		await mkdir(archive, { recursive: true, mode: 0o700 });
-		await rename(
-			this.#journalPath(journal.acquisitionId),
-			join(archive, `${journal.acquisitionId}.${this.#now()}.${journal.physicalState}.json`),
-		);
+		const fileName = `${journal.acquisitionId}.${this.#now()}.${journal.physicalState}.json`;
+		await rename(this.#journalPath(journal.acquisitionId), join(archive, fileName));
+		if (journal.physicalState === "lost") this.#owedPending?.add(fileName);
 	}
 
 	/** A `lost` sandbox may still owe its company allocation: keep releasing it
 	 * from the archive until the control plane confirms, a few per pass. */
 	async #releaseOwed(signal?: AbortSignal): Promise<void> {
 		const archive = join(this.#config.stateRoot, "journals", "archive");
-		let names: string[];
-		try {
-			names = (await readdir(archive)).filter((name) => name.endsWith(".lost.json"));
-		} catch (error) {
-			if ((error as { code?: string }).code === "ENOENT") return;
-			throw error;
+		if (this.#owedPending === undefined) {
+			try {
+				this.#owedPending = new Set((await readdir(archive)).filter((name) => name.endsWith(".lost.json")));
+			} catch (error) {
+				if ((error as { code?: string }).code === "ENOENT") {
+					this.#owedPending = new Set();
+					return;
+				}
+				throw error;
+			}
 		}
+		if (this.#owedPending.size === 0) return;
 		let budget = 4;
-		for (const name of names) {
+		for (const name of [...this.#owedPending]) {
 			if (budget === 0) return;
 			const path = join(archive, name);
 			let owed: SharedExecutionJournal;
 			try {
 				owed = JSON.parse(await readFile(path, "utf8")) as SharedExecutionJournal;
-			} catch {
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code === "ENOENT") this.#owedPending.delete(name);
 				continue;
 			}
-			if (owed.capacityReleased || (!owed.capacityRequested && !owed.capacityRegistered)) continue;
+			const releasedPath = join(archive, `${name.slice(0, -".lost.json".length)}.lost.released.json`);
+			if (owed.capacityReleased || (!owed.capacityRequested && !owed.capacityRegistered)) {
+				await rename(path, releasedPath).catch(() => undefined);
+				this.#owedPending.delete(name);
+				continue;
+			}
 			budget -= 1;
 			try {
 				await this.#releaseMachine(owed, signal);
 			} catch {
 				continue;
 			}
-			await writeFile(path, `${JSON.stringify({ ...owed, capacityReleased: true }, null, 2)}\n`, { mode: 0o600 });
+			const temporary = `${releasedPath}.${process.pid}.tmp`;
+			await writeFile(temporary, `${JSON.stringify({ ...owed, capacityReleased: true }, null, 2)}\n`, {
+				mode: 0o600,
+			});
+			await rename(temporary, releasedPath);
+			await rm(path, { force: true });
+			this.#owedPending.delete(name);
 		}
 	}
 
@@ -1936,16 +1993,18 @@ export class SharedExecutionProviderBackend implements CloudRunnerProviderServic
 		}
 		if (!Array.isArray(answer) || answer.some((id) => typeof id !== "string" || !runnerIds.includes(id)))
 			throw new Error("Ended runners answer is invalid");
+		const ended = waiting.filter((journal) => answer.includes(journal.runner.runnerId));
 		const failures: unknown[] = [];
-		for (const journal of waiting) {
-			if (!answer.includes(journal.runner.runnerId)) continue;
+		await this.#runBounded(ended, 8, async (journal) => {
+			if (signal?.aborted) return;
 			try {
 				await this.#retire(journal.acquisitionId, "revoked", signal);
 			} catch (error) {
 				if (signal?.aborted) throw error;
 				failures.push(error);
 			}
-		}
+		});
+		if (signal?.aborted) throw signal.reason;
 		if (failures.length === 1) throw failures[0];
 		if (failures.length > 1) throw new AggregateError(failures, "Retiring several ended runners failed");
 	}

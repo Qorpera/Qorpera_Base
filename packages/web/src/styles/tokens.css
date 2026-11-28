@@ -76,6 +76,7 @@
 
 	/* status */
 	--danger: #f26b5e;
+	--danger-solid: #d43d31;
 	--danger-soft: rgba(242, 107, 94, 0.14);
 	--danger-muted: color-mix(in srgb, var(--danger) 65%, #ffffff);
 	--warning: #fbbf24;
@@ -102,6 +103,7 @@
 	   (ui/scale.ts). */
 	--ui-scale: 1.3;
 	--px: calc(var(--ui-scale) * 1px);
+	font-size: calc(10 * var(--px));
 
 	/* geometry */
 	--radius-sm: 6px;

@@ -35,6 +35,7 @@ function signed(event: "typing" | "open_thread", sequence: number, staff = "lega
 }
 class Channel {
 	readonly tracked: Array<Record<string, unknown>> = [];
+	untracked = 0;
 	readonly sent: Array<Record<string, unknown>> = [];
 	state: Record<string, Array<Record<string, unknown>>> = {};
 	status: (value: "SUBSCRIBED" | "CLOSED") => void = () => {};
@@ -52,6 +53,10 @@ class Channel {
 	}
 	track(value: Record<string, unknown>) {
 		this.tracked.push(value);
+		return Promise.resolve("ok");
+	}
+	untrack() {
+		this.untracked += 1;
 		return Promise.resolve("ok");
 	}
 	send(value: Record<string, unknown>) {
@@ -90,7 +95,15 @@ function fixture() {
 		unregisterPresenceDevice: unregister,
 	} as unknown as PresenceDevices;
 	const client = { channel, removeChannel: remove } as unknown as SupabaseClient;
-	const join = () => new SupabaseCloudPresenceTransport(client, primary).join(profileId, members, typing, () => {});
+	const join = (options?: { present?: boolean }) =>
+		new SupabaseCloudPresenceTransport(client, primary).join(
+			profileId,
+			members,
+			typing,
+			() => {},
+			undefined,
+			options,
+		);
 	return { channels, channel, remove, register, list, unregister, members, typing, join };
 }
 afterEach(() => {
@@ -487,5 +500,119 @@ describe("shared browser presence", () => {
 		} finally {
 			await handle.stop();
 		}
+	});
+	it("observes remote members without registering or tracking when started inactive", async () => {
+		vi.useFakeTimers();
+		const f = fixture();
+		const handle = f.join({ present: false });
+		try {
+			await vi.waitFor(() => expect(f.channels).toHaveLength(1));
+			const c = f.channels[0];
+			c.status("SUBSCRIBED");
+			handle.setOpenThread("legal-agent");
+			await vi.advanceTimersByTimeAsync(180_000);
+			expect(f.register).not.toHaveBeenCalled();
+			expect(c.tracked).toEqual([]);
+			c.state = { [remoteId]: [signed("open_thread", 1)] };
+			c.sync();
+			await vi.waitFor(() => expect(f.members).toHaveBeenCalledOnce());
+			expect(f.members.mock.calls[0]?.[0]).toEqual([
+				{ clientId: remoteId, userId: identity.userId, name: identity.name, staffAgentId: "legal-agent" },
+			]);
+		} finally {
+			await handle.stop();
+		}
+		expect(f.unregister).not.toHaveBeenCalled();
+	});
+	it("registers before tracking when becoming active and untracks without heartbeats when inactive", async () => {
+		vi.useFakeTimers();
+		const f = fixture();
+		const handle = f.join({ present: false });
+		try {
+			await vi.waitFor(() => expect(f.channels).toHaveLength(1));
+			const c = f.channels[0];
+			c.status("SUBSCRIBED");
+			handle.setOpenThread("legal-agent");
+			handle.setPresent?.(true);
+			await vi.waitFor(() => expect(c.tracked).toHaveLength(1));
+			expect(f.register).toHaveBeenCalledTimes(1);
+			expect(c.tracked[0]).toMatchObject({ staff_agent_id: "legal-agent" });
+			await vi.advanceTimersByTimeAsync(60_000);
+			expect(f.register).toHaveBeenCalledTimes(2);
+			handle.setPresent?.(false);
+			await vi.waitFor(() => expect(c.untracked).toBe(1));
+			handle.setOpenThread("sales-agent");
+			await vi.advanceTimersByTimeAsync(180_000);
+			expect(f.register).toHaveBeenCalledTimes(2);
+			expect(c.tracked).toHaveLength(1);
+			handle.setPresent?.(true);
+			await vi.waitFor(() => expect(c.tracked).toHaveLength(2));
+			expect(f.register).toHaveBeenCalledTimes(3);
+			expect(c.tracked[1]).toMatchObject({ staff_agent_id: "sales-agent" });
+		} finally {
+			await handle.stop();
+		}
+		expect(f.unregister).toHaveBeenCalledTimes(1);
+	});
+
+	it("waits for an in-flight stop() channel removal before opening a replacement channel on the same profile", async () => {
+		const f = fixture();
+		const pendingRemoval = deferred<string>();
+		const order: string[] = [];
+		f.channel.mockImplementation(() => {
+			const value = new Channel();
+			f.channels.push(value);
+			order.push(`channel-${f.channels.length}`);
+			return value as unknown as RealtimeChannel;
+		});
+		f.remove.mockImplementationOnce(() => {
+			order.push("remove-start");
+			return pendingRemoval.promise.then((status) => {
+				order.push("remove-done");
+				return status;
+			});
+		});
+
+		const first = f.join();
+		await vi.waitFor(() => expect(f.channels).toHaveLength(1));
+		const stopping = first.stop();
+		await vi.waitFor(() => expect(order).toContain("remove-start"));
+
+		const second = f.join();
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		expect(f.channels).toHaveLength(1);
+
+		pendingRemoval.resolve("ok");
+		await stopping;
+		await vi.waitFor(() => expect(f.channels).toHaveLength(2));
+		expect(order.indexOf("remove-done")).toBeGreaterThan(-1);
+		expect(order.indexOf("channel-2")).toBeGreaterThan(order.indexOf("remove-done"));
+		await second.stop();
+	});
+
+	it("leaves another live handle's channel alone while retrying abandoned removals on join", async () => {
+		const f = fixture();
+		const first = f.join();
+		await vi.waitFor(() => expect(f.channels).toHaveLength(1));
+		const firstChannel = f.channels[0];
+
+		const concurrent = f.join();
+		await vi.waitFor(() => expect(f.channels).toHaveLength(2));
+		expect(f.remove).not.toHaveBeenCalled();
+
+		await concurrent.stop();
+		expect(f.remove).toHaveBeenCalledTimes(1);
+		expect(f.remove).toHaveBeenCalledWith(f.channels[1]);
+
+		f.remove.mockResolvedValueOnce("timed out");
+		await first.stop();
+		expect(f.remove).toHaveBeenCalledTimes(2);
+		expect(f.remove).toHaveBeenLastCalledWith(firstChannel);
+
+		const afterAbandoned = f.join();
+		await vi.waitFor(() => expect(f.channels).toHaveLength(3));
+		expect(f.remove).toHaveBeenCalledTimes(3);
+		expect(f.remove).toHaveBeenLastCalledWith(firstChannel);
+		await afterAbandoned.stop();
 	});
 });

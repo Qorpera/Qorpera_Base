@@ -4,18 +4,69 @@ import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { CLOUD_RUNTIME_MODEL_POLICY } from "../packages/runtime/src/cloud-runtime-policy.ts";
+import { runtimeEmbeddedAssetPaths } from "./runtime-assets-plugin.mjs";
 
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const generatedSource = "packages/runtime/src/cloud-runtime-bundle.generated.ts";
-const activation = "supabase/migrations/20260929027699_runtime_bundle_activation_v276.sql";
-const activationVersion = 276;
-const previousActivationVersion = 275;
-const previousActivationSha256 = "7587f80b896c520e234d93404bfbc9ba09f932f26055de194b52907ec8a025c1";
+const activation = "supabase/migrations/20260929029599_runtime_bundle_activation_v295.sql";
+const activationVersion = 295;
+const previousActivationVersion = 294;
+const previousActivationSha256 = "5483d84fcdfa723e6fbdb0f0b7568b586568fcc7722fbca77b29dc5cb5846b13";
 const activationRequires = Object.freeze([
 	[
-		"20260930865000_surface_message_images",
-		"#2214 (images on interface session messages): bundle 276 reads a surface session's images through qorpera_native_surface_session_images",
-		"to_regprocedure('public.qorpera_native_surface_session_images(uuid,uuid,uuid)') is not null and to_regclass('public.qorpera_surface_message_images') is not null",
+		"20260930926000_company_mail_bare_handle",
+		"#2467 (bare-handle company email addresses): bundle 295 pairs with the bare-handle branch of qorpera_mail_admit_local_part",
+		"strpos(coalesce(pg_get_functiondef(to_regprocedure('public.qorpera_mail_admit_local_part(uuid,text,uuid)')), ''), 'v_box := null;') > 0",
+	],
+	[
+		"20260930927000_google_mailboxes",
+		"#2472 (Google mail in the Mailbox): bundle 295 pairs with qorpera_google_mailboxes",
+		"to_regclass('public.qorpera_google_mailboxes') is not null",
+	],
+	[
+		"20260930931000_mailbox_email_actions",
+		"#2483 (mailbox and Gmail email actions): bundle 295 pairs with qorpera_manage_agent_mail",
+		"to_regprocedure('public.qorpera_manage_agent_mail(jsonb,text,jsonb)') is not null",
+	],
+	[
+		"20260930933000_surface_worker_guard_and_reconcile_hygiene",
+		"#2488 (surface worker guard and supersedeKey): bundle 295 pairs with supersede_key on qorpera_surface_changes",
+		"exists (select 1 from information_schema.columns where table_schema = 'public' and table_name = 'qorpera_surface_changes' and column_name = 'supersede_key')",
+	],
+	[
+		"20260930934000_surface_repo_subpath_and_branch",
+		"#2490 (surface repository subpath and branch): bundle 295 pairs with qorpera_surface_repository_subpath_valid",
+		"to_regprocedure('public.qorpera_surface_repository_subpath_valid(text)') is not null",
+	],
+	[
+		"20260930935000_surface_app_host_server_hosting",
+		"#2492 (surface server and hybrid hosting): bundle 295 pairs with qorpera_surface_site_deployment_set_upstream",
+		"to_regprocedure('public.qorpera_surface_site_deployment_set_upstream(uuid,text)') is not null",
+	],
+	[
+		"20260930936000_surface_app_secrets_and_auth_unblock",
+		"#2493 (app secrets, linked database, and auth unblock): bundle 295 pairs with qorpera_get_surface_app_runtime_config",
+		"to_regprocedure('public.qorpera_get_surface_app_runtime_config(uuid)') is not null",
+	],
+	[
+		"20260930937000_app_workbench_tracks_backend",
+		"#2494 (app workbench tracks, artifacts, and live progress): bundle 295 pairs with qorpera_surface_session_artifacts",
+		"to_regclass('public.qorpera_surface_session_artifacts') is not null",
+	],
+	[
+		"20260930938000_github_track_pr_sync_and_webhooks",
+		"#2497 (GitHub track PR sync and webhooks): bundle 295 pairs with qorpera_surface_github_webhook_receipts",
+		"to_regclass('public.qorpera_surface_github_webhook_receipts') is not null",
+	],
+	[
+		"20260930939000_surface_inspect_receipt_and_activity_hygiene",
+		"#2500 (studio-inspect receipt hygiene): bundle 295 pairs with 20260930939000 exemption in qorpera_folder_complete_run_job",
+		"strpos(coalesce(pg_get_functiondef(to_regprocedure('public.qorpera_folder_complete_run_job(uuid,text,uuid,text,uuid,uuid,uuid,jsonb)')), ''), '20260930939000') > 0",
+	],
+	[
+		"20260930940000_git_http_remote_and_ops_telemetry",
+		"#2503 (scoped Git HTTPS remote, ops executor, and app telemetry): bundle 295 pairs with qorpera_code_git_tokens and qorpera_app_telemetry_hourly",
+		"to_regclass('public.qorpera_code_git_tokens') is not null and to_regclass('public.qorpera_app_telemetry_hourly') is not null",
 	],
 ]);
 const activationRequiresSql = activationRequires
@@ -98,24 +149,6 @@ export async function cloudRuntimeBundle(root = repository) {
 	for (const name of (await readdir(join(root, "packages/runner-orchestrator/src"))).filter((name) => /^coding-.*\.ts$/.test(name)).sort()) await include(`packages/runner-orchestrator/src/${name}`);
 	for (const name of (await readdir(join(root, "deploy/coding-worker"))).filter((name) => /\.(service|timer|slice|json|ts)$/.test(name)).sort()) await include(`deploy/coding-worker/${name}`);
 	for (const name of (await readdir(join(root, "scripts"))).filter((name) => /^package-coding-.*\.mjs$/.test(name)).sort()) await include(`scripts/${name}`);
-	// Office adapters are injected at composition boundaries. Pin their sources
-	// even before a deployed service entrypoint selects the concrete guest.
-	for (const name of (await readdir(join(root, "packages/runtime/src"))).filter((name) => /^cloud-company-computer-.*\.ts$/.test(name)).sort()) {
-		await include(`packages/runtime/src/${name}`);
-	}
-	for (const name of ["qorpera-screen-session", "qorpera-screen-xfce", "qorpera-browser-policy.json", "qorpera-office-browser-bwrap.apparmor", "qorpera-company-computer.service", "qorpera-company-computer-preparation.service", "qorpera-office-preparation.conf", "qorpera-office-runtime.conf", "qorpera-office-private.mount.in"]) await include(`deploy/lxd-company-computer-guest/${name}`);
-	await include("packages/runner-orchestrator/src/lxd-office-image-installation-cli.ts");
-	await include("packages/runner-orchestrator/src/lxd-office-fleet-cli.ts");
-	await include("packages/runner-orchestrator/src/lxd-office-fleet-installation-cli.ts");
-	await include("packages/runner-orchestrator/src/lxd-office-node-base-cli.ts");
-	await include("scripts/package-lxd-office-fleet.mjs");
-	for (const name of ["office-code-package-control.ts", "office-code-package-measure.ts"]) await include(`deploy/lxd-company-computer-guest/${name}`);
-	await include("packages/runner-orchestrator/src/lxd-office-code-package-loader.ts");
-	await include("deploy/lxd-company-computer-guest/qorpera-screen-browser");
-	for (const name of (await readdir(join(root, "deploy/lxd-company-computer-guest/backdrops"))).sort()) {
-		if (!/^qorpera-screen-[a-z]+(?:-(?:[01][0-9]|2[0-3]))?\.png$/.test(name)) throw new Error("Invalid office wallpaper artifact");
-		await include(`deploy/lxd-company-computer-guest/backdrops/${name}`);
-	}
 	for (const name of (await readdir(join(root, "supabase/migrations"))).filter((name) => name.endsWith(".sql")).sort()) {
 		await include(`supabase/migrations/${name}`);
 	}
@@ -128,10 +161,10 @@ export async function cloudRuntimeBundle(root = repository) {
 		"deploy/first-node/native-claude/linux-x64-artifact.json", "deploy/claude-box/qorpera-claude-box-stage.sh",
 		"deploy/claude-box/qorpera-claude-box-ns.apparmor",
 		"deploy/ephemeral-runner/image/run-job", "deploy/lxd-runner-guest/harness/package.json", "deploy/lxd-runner-guest/harness/package-lock.json",
-		"scripts/native-company-artifact.mjs", "scripts/package-ephemeral-runner.mjs", "scripts/generate-cloud-runtime-bundle.mjs",
-		"scripts/package-lxd-runner-guest.mjs", "scripts/package-company-computer.mjs",
-		"scripts/package-office-code-package-control.mjs",
+		"scripts/native-company-artifact.mjs", "scripts/package-ephemeral-runner.mjs", "scripts/package-service.mjs", "scripts/runtime-assets-plugin.mjs", "scripts/generate-cloud-runtime-bundle.mjs",
+		"scripts/package-lxd-runner-guest.mjs",
 		"package-lock.json", "packages/runtime/package.json", "packages/cloud-client/package.json",
+		...(await runtimeEmbeddedAssetPaths(root)),
 	]) await include(path);
 	// The accepted native input is independent of the later compiled guest
 	// package, whose host embeds this bundle. Reading that output here creates
@@ -155,6 +188,9 @@ export async function cloudRuntimeBundle(root = repository) {
 		return sha(runtimeManifestText(selected));
 	};
 	const runtime = (names) => names.map((name) => `packages/runtime/src/${name}.ts`);
+	const authorization = component([...files.keys()].filter((path) => path.startsWith("supabase/migrations/")));
+	const implementation = [...files].filter(([path]) => !path.startsWith("supabase/migrations/"));
+	implementation.push(["supabase/migrations", authorization]);
 	const manifest = {
 		schema: "qorpera.runtime-bundle/v2",
 		modelPolicy,
@@ -166,18 +202,24 @@ export async function cloudRuntimeBundle(root = repository) {
 			wakeAndSilence: component(runtime(["cloud-native-company-runtime", "cloud-agent-mouth", "cloud-wake-bus"])),
 			contextComposer: component(runtime(["cloud-native-company-context", "cloud-runtime-hire-overlays", "cloud-company-path-gateway"])),
 			providerBootstrap: component(runtime(["cloud-codex-tool-session", "cloud-native-company-context", "cloud-runtime-constitution", "cloud-runtime-hire-overlays", "cloud-native-provider-host", "lxd-runner-bootstrap-main"])),
-			authorization: component([...files.keys()].filter((path) => path.startsWith("supabase/migrations/"))),
+			authorization,
 			inboundSafety: component(runtime(["cloud-native-result-fence", "cloud-native-context-composition", "cloud-native-tool-boundary"])),
 			outboundSafety: component(runtime(["cloud-native-tool-operations", "cloud-secret-tools", "cloud-company-path-gateway"])),
 			interactionSurfaces: component(runtime(["cloud-agent-mouth", "cloud-native-company-runtime"])),
 			workerLifecycle: component([...runtime(["cloud-runner-worker", "cloud-native-provider-host", "cloud-worker-tools"]), ...[...files.keys()].filter((path) => path.startsWith("packages/runtime/src/cloud-coding-") || path.startsWith("packages/runner-orchestrator/src/coding-") || path.startsWith("packages/contracts/src/cloud-coding"))]),
 			memoryAndSkills: component([...runtime(["cloud-codex-tool-session", "cloud-native-company-context", "cloud-memory-tools", "cloud-skill-tools", "cloud-company-path-gateway"]), "packages/cloud-client/src/cloud-skill-file.ts", "packages/cloud-client/src/cloud-agent-folder.ts"]),
 		},
-		implementation: Object.fromEntries([...files].sort(([a], [b]) => a.localeCompare(b, "en"))),
+		implementation: Object.fromEntries(implementation.sort(([a], [b]) => a.localeCompare(b, "en"))),
 	};
 	const text = runtimeManifestText(manifest);
 	if (Buffer.byteLength(text) > 512 * 1024) throw new Error("Runtime manifest exceeds its SQL bound (20260929023450)");
-	return { manifest, text, sha256: sha(text), modelPolicySha256: sha(runtimeManifestText(modelPolicy)) };
+	return {
+		manifest,
+		text,
+		sha256: sha(text),
+		modelPolicySha256: sha(runtimeManifestText(modelPolicy)),
+		sourceFiles: [...files.keys()].sort((a, b) => a.localeCompare(b, "en")),
+	};
 }
 
 export async function generateCloudRuntimeBundle(check = false, root = repository) {

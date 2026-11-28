@@ -1,14 +1,15 @@
 import { isAbsolute, resolve } from "node:path";
+import { UUID_ANY_CASE_PATTERN } from "@qorpera/contracts";
 import { FileRunnerOrchestratorControlTokenStore } from "./control-token-store.ts";
 import type { ServiceHttpFetch } from "./http-transport.ts";
 import { nodeHttpFetch } from "./node-http-fetch.ts";
+import { createOpsActionExecutor } from "./ops-action-executor.ts";
 import { CloudRunnerOrchestrator, SupabaseCloudRunnerOrchestratorControlPlane } from "./orchestrator.ts";
 import { RealtimeOrchestratorWake, type RealtimeOrchestratorWakeState } from "./orchestrator-wake.ts";
 import { CloudRunnerProviderRequestError, HttpCloudRunnerProviderAdapter } from "./provider-http.ts";
 import { createSurfaceExecutionHandlers, type SurfaceExecutionBridgePorts } from "./surface-execution-bridge.ts";
 import { type SurfaceClaimLane, SurfaceWorkerLoop, type SurfaceWorkerLoopPorts } from "./surface-worker-loop.ts";
 
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 const ADAPTER_PATTERN = /^[a-z][a-z0-9_-]{0,63}$/;
 
@@ -86,27 +87,10 @@ export function createDefaultSurfaceWorkerConfig(
 				}),
 			);
 		});
-	const defaultRunOpsActionJob: NonNullable<SurfaceExecutionBridgePorts["runOpsActionJob"]> = async (job) => {
-		const changes = job.approvedChanges ?? [];
-		for (const change of changes) {
-			const manifest =
-				change.patchManifest && typeof change.patchManifest === "object" && !Array.isArray(change.patchManifest)
-					? (change.patchManifest as Record<string, unknown>)
-					: null;
-			const actionKind = typeof manifest?.actionKind === "string" ? manifest.actionKind.trim() : "";
-			if (!actionKind) {
-				return { status: "failed", errorDetail: `Missing actionKind on ops change ${change.changeId}` };
-			}
-			if (actionKind === "noop") {
-				continue;
-			}
-			return {
-				status: "failed",
-				errorDetail: `Ops action kind "${actionKind}" is not enabled on this orchestrator`,
-			};
-		}
-		return { status: "landed" };
-	};
+	const defaultRunOpsActionJob = createOpsActionExecutor({
+		controlPlane: context.controlPlane,
+		...(overrides.folder ? { folder: overrides.folder } : {}),
+	});
 	const handlers = createSurfaceExecutionHandlers({
 		controlPlane: context.controlPlane,
 		...(overrides.resolveRepository ? { resolveRepository: overrides.resolveRepository } : {}),
@@ -116,6 +100,20 @@ export function createDefaultSurfaceWorkerConfig(
 		...(overrides.undoCodeRepoChange ? { undoCodeRepoChange: overrides.undoCodeRepoChange } : {}),
 		...(overrides.folder ? { folder: overrides.folder } : {}),
 		...(overrides.folderSnapshots ? { folderSnapshots: overrides.folderSnapshots } : {}),
+		...(overrides.resolveProductFolderRoots
+			? { resolveProductFolderRoots: overrides.resolveProductFolderRoots }
+			: typeof context.controlPlane.resolveSharedProductFolderRoots === "function"
+				? {
+						resolveProductFolderRoots: async (profileId: string, signal?: AbortSignal) => {
+							try {
+								return await context.controlPlane.resolveSharedProductFolderRoots!(profileId, signal);
+							} catch (error) {
+								if (signal?.aborted) throw error;
+								return [];
+							}
+						},
+					}
+				: {}),
 		runOpsActionJob: overrides.runOpsActionJob ?? defaultRunOpsActionJob,
 		...(overrides.publishSurface ? { publishSurface: overrides.publishSurface } : {}),
 	});
@@ -163,8 +161,25 @@ export function createDefaultSurfaceWorkerConfig(
 					throw new Error(`Surface session could not start (${enqueued.reason})`);
 				}
 				if (typeof context.providerAdapter.deliverSurfaceSession === "function") {
+					let deliveryJob = job;
+					if (
+						deliveryJob.productFolderRoots === undefined &&
+						typeof context.controlPlane.resolveSharedProductFolderRoots === "function"
+					) {
+						try {
+							const productFolderRoots = await context.controlPlane.resolveSharedProductFolderRoots(
+								deliveryJob.profileId,
+								signal,
+							);
+							if (productFolderRoots.length > 0) {
+								deliveryJob = { ...deliveryJob, productFolderRoots };
+							}
+						} catch (error) {
+							if (signal?.aborted) throw error;
+						}
+					}
 					try {
-						await context.providerAdapter.deliverSurfaceSession(job, machineId, signal);
+						await context.providerAdapter.deliverSurfaceSession(deliveryJob, machineId, signal);
 						return;
 					} catch (error) {
 						if (error instanceof CloudRunnerProviderRequestError && error.status === 501) {
@@ -321,7 +336,7 @@ export function cloudRunnerOrchestratorServiceConfigFromEnvironment(
 	const pollIntervalMs = Number(pollValue);
 	const reconcileIntervalMs = Number(environment.QORPERA_RUNNER_ORCHESTRATOR_RECONCILE_MS?.trim() || "2000");
 	const dispatchConcurrency = Number(environment.QORPERA_RUNNER_ORCHESTRATOR_CONCURRENCY?.trim() || "8");
-	if (!UUID_PATTERN.test(orchestratorId)) throw new Error("QORPERA_RUNNER_ORCHESTRATOR_ID is invalid");
+	if (!UUID_ANY_CASE_PATTERN.test(orchestratorId)) throw new Error("QORPERA_RUNNER_ORCHESTRATOR_ID is invalid");
 	if (!TOKEN_PATTERN.test(orchestratorControlToken)) {
 		throw new Error("QORPERA_RUNNER_ORCHESTRATOR_CONTROL_TOKEN is invalid");
 	}
@@ -441,7 +456,7 @@ export async function runCloudRunnerOrchestratorService(options: CloudRunnerOrch
 		? createSurfaceWorkerLoop(controlPlane, {
 				...surfaceWorkerConfig,
 				...(surfaceWorkerConfig.pollIntervalMs === undefined && options.config.wake
-					? { pollIntervalMs: options.config.wake.backstopMs }
+					? { backstopPollIntervalMs: options.config.wake.backstopMs }
 					: {}),
 				...(!surfaceWorkerConfig.onEvent && options.onError
 					? {

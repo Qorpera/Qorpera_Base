@@ -1,13 +1,19 @@
+import { EventEmitter } from "node:events";
 import { readFileSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { CLOUD_ACTION_REVIEW_INSTRUCTIONS } from "@qorpera/runtime/cloud-action-review";
 import {
 	CLAUDE_ACTION_REVIEW_ANSWER,
 	CLAUDE_ACTION_REVIEW_MODEL,
+	CLAUDE_BOX_CODING_FOLDERS,
 	CLAUDE_BOX_CONFIGURATION,
 	CLAUDE_BOX_DENY,
 	CLAUDE_BOX_HOME_FOLDERS,
 	CLAUDE_BOX_PATHS,
+	CLAUDE_BOX_SYSTEM_NOTE_MAX_BYTES,
 	CLAUDE_BOX_TOOLS,
 	CLAUDE_BOX_TOOLS_KEPT_OUT,
 	CLAUDE_CODE_MINIMUM_VERSION,
@@ -18,10 +24,15 @@ import {
 	claudeBoxInvocation,
 	claudeBoxMountOptions,
 	claudeBoxSettings,
+	claudeBoxStartStage,
 	claudeBoxStdoutLines,
 	claudeReviewerArguments,
 	claudeReviewerInvocation,
 	claudeReviewerVerdict,
+	claudeWarmReviewerArguments,
+	claudeWarmReviewerInvocation,
+	startClaudeCodeBox,
+	WarmClaudeReviewer,
 } from "@qorpera/runtime/cloud-claude-box";
 import { expect, it, vi } from "vitest";
 
@@ -439,4 +450,352 @@ it("splits stdout chunks linearly, notifies on trailing unterminated lines, and 
 	}
 	expect(beforeOverflow).toEqual(["ok"]);
 	expect(overflowed).toBe(1);
+});
+
+it("keeps a warm stream-json reviewer alive across allow verdicts, recycles on deny/ask or config change, and falls back once on early exit", async () => {
+	const warmArgs = claudeWarmReviewerArguments("haiku");
+	expect(warmArgs).toEqual([
+		"-p",
+		"--input-format",
+		"stream-json",
+		"--output-format",
+		"stream-json",
+		"--verbose",
+		"--tools",
+		"",
+		"--settings",
+		"/opt/qorpera/settings.json",
+		"--setting-sources",
+		"user",
+		"--strict-mcp-config",
+		"--system-prompt-file",
+		"/opt/qorpera/system-note.md",
+		"--model",
+		"haiku",
+	]);
+	expect(warmArgs).not.toContain("--max-turns");
+	expect(() => claudeWarmReviewerArguments("haiku --tools Bash")).toThrow("Invalid Claude model");
+	const inv = claudeWarmReviewerInvocation({
+		configuration: CLAUDE_BOX_CONFIGURATION,
+		root: `${scratch}/rw1`,
+		relayPath: `${scratch}/egress.sock`,
+		login: { folder: "/var/lib/qorpera-claude-logins/m1" },
+		model: "haiku",
+	});
+	expect(inv.slice(inv.indexOf("--") + 1)).toEqual([
+		"/usr/bin/node",
+		"/opt/qorpera/native-entry.mjs",
+		`${scratch}/egress.sock`,
+		"/opt/claude/claude",
+		...warmArgs,
+	]);
+
+	const temp = await mkdtemp(join(tmpdir(), "qorpera-warm-claude-reviewer-"));
+	try {
+		const spawnedArgs: string[][] = [];
+		let failFirstWarm = false;
+		const spawnBox = vi.fn((_cmd: string, args: readonly string[]) => {
+			spawnedArgs.push([...args]);
+			const child = new EventEmitter() as EventEmitter & {
+				pid: number;
+				exitCode: number | null;
+				signalCode: NodeJS.Signals | null;
+				stdio: [PassThrough, PassThrough, PassThrough, PassThrough | null];
+				kill: (sig?: NodeJS.Signals) => boolean;
+			};
+			const stdin = new PassThrough();
+			const stdout = new PassThrough();
+			const stderr = new PassThrough();
+			const fd3 = new PassThrough();
+			child.pid = 999_999;
+			child.exitCode = null;
+			child.signalCode = null;
+			child.stdio = [stdin, stdout, stderr, fd3];
+			child.kill = () => {
+				if (child.exitCode === null) {
+					child.exitCode = 137;
+					stdout.end();
+					child.emit("close", 137, "SIGKILL");
+				}
+				return true;
+			};
+			const isWarm = args.includes("--input-format");
+			let buffer = "";
+			stdin.setEncoding("utf8");
+			stdin.on("data", (chunk: string) => {
+				buffer += chunk;
+				if (!isWarm) return;
+				while (buffer.includes("\n")) {
+					const idx = buffer.indexOf("\n");
+					const line = buffer.slice(0, idx);
+					buffer = buffer.slice(idx + 1);
+					if (failFirstWarm) {
+						failFirstWarm = false;
+						child.exitCode = 1;
+						stdout.end();
+						child.emit("close", 1, null);
+						return;
+					}
+					const msg = JSON.parse(line) as { message: { content: string } };
+					const decision = msg.message.content.includes("DENY")
+						? "deny"
+						: msg.message.content.includes("ASK")
+							? "ask"
+							: "allow";
+					stdout.write(`${JSON.stringify({ type: "assistant", message: {} })}\n`);
+					stdout.write(
+						`${JSON.stringify({
+							type: "result",
+							is_error: false,
+							result: JSON.stringify({
+								decision,
+								ruleIds: [],
+								builtIn: "none",
+								reason: decision,
+								proposedRule: "",
+							}),
+						})}\n`,
+					);
+				}
+			});
+			stdin.on("end", () => {
+				if (isWarm) return;
+				stdout.end(
+					`${JSON.stringify({
+						type: "result",
+						is_error: false,
+						result: JSON.stringify({
+							decision: "allow",
+							ruleIds: [],
+							builtIn: "none",
+							reason: "cold-fallback",
+							proposedRule: "",
+						}),
+					})}\n`,
+				);
+				child.exitCode = 0;
+				child.emit("close", 0, null);
+			});
+			return child as never;
+		});
+
+		const warm = new WarmClaudeReviewer({
+			configuration: CLAUDE_BOX_CONFIGURATION,
+			scratchRoot: temp,
+			relayPath: join(temp, "egress.sock"),
+			login: { folder: temp },
+			spawnBox: spawnBox as never,
+		});
+		const signal = new AbortController().signal;
+		const baseInput = { instructions: "rule-set-1", model: "haiku", effort: "low" as const };
+		// WHY: Two consecutive allow verdicts reuse a single warm process.
+		expect(await warm.review({ ...baseInput, prompt: "allow-1" }, signal)).toMatchObject({ decision: "allow" });
+		expect(await warm.review({ ...baseInput, prompt: "allow-2" }, signal)).toMatchObject({ decision: "allow" });
+		expect(spawnBox).toHaveBeenCalledTimes(1);
+		// WHY: Deny verdict recycles the process immediately so refusal context never leaks into the next review.
+		expect(await warm.review({ ...baseInput, prompt: "DENY-3" }, signal)).toMatchObject({ decision: "deny" });
+		expect(spawnBox).toHaveBeenCalledTimes(1);
+		expect(await warm.review({ ...baseInput, prompt: "allow-4" }, signal)).toMatchObject({ decision: "allow" });
+		expect(spawnBox).toHaveBeenCalledTimes(2);
+		// WHY: Changing instructions recycles the warm process.
+		expect(await warm.review({ ...baseInput, instructions: "rule-set-2", prompt: "allow-5" }, signal)).toMatchObject({
+			decision: "allow",
+		});
+		expect(spawnBox).toHaveBeenCalledTimes(3);
+		// WHY: If a warm process exits before emitting a result, it falls back once to single-shot cold review.
+		await warm.close();
+		const warmFallback = new WarmClaudeReviewer({
+			configuration: CLAUDE_BOX_CONFIGURATION,
+			scratchRoot: temp,
+			relayPath: join(temp, "egress.sock"),
+			login: { folder: temp },
+			spawnBox: spawnBox as never,
+		});
+		failFirstWarm = true;
+		expect(await warmFallback.review({ ...baseInput, prompt: "fallback-6" }, signal)).toMatchObject({
+			decision: "allow",
+			reason: "cold-fallback",
+		});
+		expect(spawnBox).toHaveBeenCalledTimes(5);
+		expect(spawnedArgs.at(-2)).toContain("--input-format");
+		expect(spawnedArgs.at(-1)).toContain("--max-turns");
+		await warmFallback.close();
+	} finally {
+		await rm(temp, { recursive: true, force: true });
+	}
+});
+
+it("supports custom homeFolders, cwd, and local MCP bridge config for coding sessions", () => {
+	expect(CLAUDE_BOX_CODING_FOLDERS).toEqual(["/company", "/tmp"]);
+	expect(CLAUDE_BOX_SYSTEM_NOTE_MAX_BYTES).toBe(65_536);
+	const argsWithMcp = claudeBoxArguments({ mcpConfig: true });
+	expect(argsWithMcp).toContain("--strict-mcp-config");
+	expect(argsWithMcp.slice(argsWithMcp.indexOf("--mcp-config"), argsWithMcp.indexOf("--mcp-config") + 2)).toEqual([
+		"--mcp-config",
+		CLAUDE_BOX_PATHS.mcpConfig,
+	]);
+	const invocation = claudeBoxInvocation({
+		...base,
+		login: { folder: "/var/lib/qorpera-native-provider/login" },
+		homeFolders: CLAUDE_BOX_CODING_FOLDERS,
+		cwd: "/company/code/app/web/worktrees/w1",
+		mcp: { socketPath: `${scratch}/mcp.sock`, serverName: "qorpera" },
+		model: "claude-opus-5-5",
+		effort: "high",
+		systemNote: true,
+	});
+	const split = invocation.args.indexOf("/usr/bin/bwrap");
+	const box = invocation.args.slice(split + 1);
+	const binds = pairs(box, "--bind");
+	expect(binds).toEqual([
+		["/var/lib/qorpera-native-provider/login", "/slot/config"],
+		[`${scratch}/slot-home`, "/slot/home"],
+		[`${scratch}/mnt/company`, "/company"],
+		[`${scratch}/mnt/tmp`, "/tmp"],
+	]);
+	const roBinds = pairs(box, "--ro-bind");
+	expect(roBinds).toContainEqual([`${scratch}/mcp.sock`, CLAUDE_BOX_PATHS.mcpSocket]);
+	expect(roBinds).toContainEqual([`${scratch}/mcp-client`, CLAUDE_BOX_PATHS.mcpClient]);
+	expect(roBinds).toContainEqual([`${scratch}/mcp-config.json`, CLAUDE_BOX_PATHS.mcpConfig]);
+	expect(box.slice(box.indexOf("--chdir"), box.indexOf("--chdir") + 2)).toEqual([
+		"--chdir",
+		"/company/code/app/web/worktrees/w1",
+	]);
+	expect(box).toContain("--mcp-config");
+	expect(box).toContain(CLAUDE_BOX_PATHS.mcpConfig);
+	expect(Object.fromEntries(pairs(box, "--setenv")).ENABLE_TOOL_SEARCH).toBe("false");
+	expect(claudeBoxEnvironment({ login: "folder" }).ENABLE_TOOL_SEARCH).toBeUndefined();
+	expect(claudeBoxEnvironment({ login: "folder", mcp: true }).ENABLE_TOOL_SEARCH).toBe("false");
+	expect(() => claudeBoxInvocation({ ...base, login: "token", homeFolders: [] })).toThrow(
+		"Invalid Claude box home folders",
+	);
+	expect(() => claudeBoxInvocation({ ...base, login: "token", homeFolders: ["/company", "/company"] })).toThrow(
+		"Invalid Claude box home folders",
+	);
+	expect(() => claudeBoxInvocation({ ...base, login: "token", homeFolders: ["/company/../etc"] })).toThrow(
+		"Invalid Claude box home folders",
+	);
+	expect(() =>
+		claudeBoxInvocation({
+			...base,
+			login: "token",
+			homeFolders: CLAUDE_BOX_CODING_FOLDERS,
+			cwd: "/var/lib/qorpera-agent",
+		}),
+	).toThrow("Invalid Claude box working directory");
+	expect(() => claudeBoxInvocation({ ...base, login: "token", mcp: { socketPath: "relative.sock" } })).toThrow(
+		"Invalid Claude MCP socket",
+	);
+	expect(() =>
+		claudeBoxInvocation({
+			...base,
+			login: "token",
+			mcp: { socketPath: `${scratch}/mcp.sock`, serverName: "Bad Name" },
+		}),
+	).toThrow("Invalid Claude MCP server name");
+});
+
+it.skipIf(process.platform !== "linux")(
+	"accepts 16-64 KiB systemNote past the arguments stage and rejects notes above CLAUDE_BOX_SYSTEM_NOTE_MAX_BYTES",
+	async () => {
+		const dummyChannel = { open: vi.fn() };
+		const baseStart = {
+			configuration: CLAUDE_BOX_CONFIGURATION,
+			scratchRoot: "/nonexistent-qorpera-claude-box-scratch",
+			login: { token: "tok-123" },
+			channel: dummyChannel,
+			sessionId: "00000000-0000-4000-8000-000000000001",
+			machineId: "00000000-0000-4000-8000-000000000002",
+			prompt: "hi",
+			signal: new AbortController().signal,
+		};
+		let acceptedErr: unknown;
+		try {
+			await startClaudeCodeBox({ ...baseStart, systemNote: "x".repeat(20_000) }, vi.fn() as never);
+		} catch (error) {
+			acceptedErr = error;
+		}
+		expect(claudeBoxStartStage(acceptedErr)).toBe("scratch");
+
+		for (const badNote of ["", "x".repeat(CLAUDE_BOX_SYSTEM_NOTE_MAX_BYTES + 1)]) {
+			let rejectedErr: unknown;
+			try {
+				await startClaudeCodeBox({ ...baseStart, systemNote: badNote }, vi.fn() as never);
+			} catch (error) {
+				rejectedErr = error;
+			}
+			expect(rejectedErr).toBeInstanceOf(Error);
+			expect((rejectedErr as Error).message).toBe("Invalid Claude system note");
+			expect(claudeBoxStartStage(rejectedErr)).toBe("arguments");
+		}
+		let reviewTmpErr: unknown;
+		try {
+			await startClaudeCodeBox(
+				{
+					...baseStart,
+					tmpDir: "/tmp/qc-0123456789ab",
+					review: {
+						machine: { id: baseStart.machineId, name: "home" },
+						gate: { check: vi.fn() },
+						attach: vi.fn(),
+					},
+				},
+				vi.fn() as never,
+			);
+		} catch (error) {
+			reviewTmpErr = error;
+		}
+		expect(reviewTmpErr).toBeInstanceOf(Error);
+		expect((reviewTmpErr as Error).message).toBe("Invalid Claude tmpDir");
+		expect(claudeBoxStartStage(reviewTmpErr)).toBe("arguments");
+	},
+);
+
+it("sets CLAUDE_CODE_TMPDIR when tmpDir is provided and rejects unsafe tmpDir paths", () => {
+	expect(claudeBoxEnvironment({ login: "folder" }).CLAUDE_CODE_TMPDIR).toBeUndefined();
+	expect(claudeBoxEnvironment({ login: "folder", tmpDir: "/tmp/qc-0123456789ab" }).CLAUDE_CODE_TMPDIR).toBe(
+		"/tmp/qc-0123456789ab",
+	);
+	const inv = claudeBoxInvocation({
+		...base,
+		login: { folder: `${scratch}/login` },
+		tmpDir: "/tmp/qc-0123456789ab",
+	});
+	expect(pairs(inv.args, "--setenv")).toContainEqual(["CLAUDE_CODE_TMPDIR", "/tmp/qc-0123456789ab"]);
+	for (const bad of [
+		"",
+		"/tmp",
+		"/tmp/",
+		"/tmp/.",
+		"/tmp/..",
+		"/tmp/a/b",
+		"/var/tmp/qc-1",
+		`/tmp/${"a".repeat(65)}`,
+	]) {
+		expect(() => claudeBoxEnvironment({ login: "folder", tmpDir: bad })).toThrow("Invalid Claude tmpDir");
+		expect(() =>
+			claudeBoxInvocation({
+				...base,
+				login: { folder: `${scratch}/login` },
+				tmpDir: bad,
+			}),
+		).toThrow("Invalid Claude tmpDir");
+	}
+	expect(() =>
+		claudeBoxInvocation({
+			...base,
+			login: { folder: `${scratch}/login` },
+			homeFolders: ["/company"],
+			cwd: "/company",
+			tmpDir: "/tmp/qc-0123456789ab",
+		}),
+	).toThrow("Invalid Claude tmpDir");
+	expect(() =>
+		claudeBoxInvocation({
+			...base,
+			login: { folder: `${scratch}/login` },
+			reviewHook: true,
+			tmpDir: "/tmp/qc-0123456789ab",
+		}),
+	).toThrow("Invalid Claude tmpDir");
 });

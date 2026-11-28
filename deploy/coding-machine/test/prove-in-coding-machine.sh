@@ -36,6 +36,8 @@ TYPESCRIPT_VERSION=${QORPERA_PROOF_TYPESCRIPT:?the pinned TypeScript version}
 TSX_VERSION=${QORPERA_PROOF_TSX:?the pinned tsx version}
 UV_VERSION=${QORPERA_PROOF_UV:?the pinned uv version}
 MISE_VERSION=${QORPERA_PROOF_MISE:?the pinned mise version}
+BLENDER_VERSION=${QORPERA_PROOF_BLENDER:?the pinned Blender version}
+CODEX_SHA256=${QORPERA_PROOF_CODEX_SHA256:?the pinned Codex sha-256}
 # What mise installs in the proof: a Node.js other than the image's, from nodejs.org (checked against its SHASUMS256).
 MISE_NODE=22.20.0
 # The test machine's proxy (test/proof-proxy.py): its bridge forwards nothing, so this machine's downloads, the
@@ -109,6 +111,9 @@ pass "apt's self-update units masked, no snapd"
 	fail "tsc or tsx is not the pinned one: $(tsc --version), $(first tsx --version)"
 [[ $(uv --version) == "uv $UV_VERSION"* ]] || fail "uv is not $UV_VERSION: $(uv --version)"
 [[ $(mise --version 2>/dev/null) == "$MISE_VERSION"* ]] || fail "mise is not $MISE_VERSION: $(mise --version 2>&1)"
+[[ $(HOME=/tmp/blender-proof-home blender --version | head -1) == "Blender $BLENDER_VERSION" ]] ||
+	fail "blender is not $BLENDER_VERSION"
+rm -rf /tmp/blender-proof-home
 echo "$(python3 --version), $(go version), $(rustc --version), $(first java -version), $(tmux -V)"
 echo "$(first gcc --version), $(first clang --version), $(ruby --version), $(first soffice --version)"
 echo "$(docker --version), $(docker compose version), $(first docker buildx version)"
@@ -167,6 +172,15 @@ pass "session user $NAME in qorpera-coding, its user manager with /company and t
 	fail "a session command does not run as $SESSION_UID with /company"
 [[ $(as_session sudo -n id -u) == 0 ]] || fail "NOPASSWD sudo does not work"
 pass "a command runs as uid $SESSION_UID with /company, and sudo -n gives root without a password"
+[[ $(stat -c '%U:%G %a' /opt/qorpera-coding/codex) == "root:root 555" &&
+	$(sha256sum </opt/qorpera-coding/codex | cut -d' ' -f1) == "$CODEX_SHA256" ]] ||
+	fail "/opt/qorpera-coding/codex is missing or does not match $CODEX_SHA256"
+as_session /opt/qorpera-coding/codex --version >/dev/null || fail "/opt/qorpera-coding/codex does not run as the session"
+{ printf '\000\000\000\005\001\000\000\000\003'; sleep 1; } | as_session /usr/lib/openssh/sftp-server >/tmp/sftp-session.out
+[[ $(head -c 9 /tmp/sftp-session.out | od -An -tx1 | tr -d ' \n') == ????????0200000003 ]] ||
+	fail "sftp-server failed SFTP v3 handshake as the session"
+rm -f /tmp/sftp-session.out
+pass "pinned Codex and sftp-server run as the session"
 
 user_state() { as_session systemctl --user is-active "$1" || true; }
 [[ $(user_state qorpera-docker.socket) == active && $(user_state qorpera-dockerd.service) == inactive ]] ||
@@ -305,6 +319,9 @@ PDF=$(as_session bash -c 'cd ~/languages && timeout 300 soffice --headless --con
 	head -c 5 note.pdf') || fail "LibreOffice did not convert"
 [[ $PDF == %PDF- ]] || fail "LibreOffice gave '$PDF'"
 pass "LibreOffice converts a document to PDF as the session"
+GLB_HEAD=$(as_session bash -c 'cd ~/languages && timeout 120 blender -b --factory-startup --python-exit-code 1 --python-expr "import bpy; bpy.ops.export_scene.gltf(filepath=\"cube.glb\", export_format=\"GLB\")" >/dev/null && head -c 4 cube.glb') || fail "Blender did not export GLB"
+[[ $GLB_HEAD == glTF ]] || fail "Blender gave '$GLB_HEAD'"
+pass "Blender $BLENDER_VERSION exports a GLB headlessly as the session"
 TOOLS=$(as_session bash -c 'cd ~/languages && sqlite3 :memory: "select 40 + 2" && zip -q note.zip note.txt && unzip -p note.zip note.txt &&
 	rg -c Qorpera note.txt && fd --type f --glob note.txt && jq -n "1 + 1"') || fail "the command-line tools failed: $TOOLS"
 [[ $TOOLS == $'42\nQorpera proof\n1\nnote.txt\n2' ]] || fail "the command-line tools gave '$TOOLS'"
@@ -318,7 +335,8 @@ pass "sqlite3, zip, unzip, ripgrep, fd and jq work as the session"
 # git objects into the storage, which the drop takes away again. Only the image's bash, git and python3 do the work
 # (its coreutils are uutils).
 install -d -m 0755 /run/qorpera-proof-scripts
-install -m 0644 "$SCRIPTS/copy.sh" "$SCRIPTS/collect.sh" "$SCRIPTS/drop.sh" /run/qorpera-proof-scripts/
+install -m 0644 "$SCRIPTS/copy.sh" "$SCRIPTS/diff.sh" "$SCRIPTS/cache-tracked.sh" "$SCRIPTS/cache-save.sh" \
+	"$SCRIPTS/persist.sh" "$SCRIPTS/persist-drop.sh" "$SCRIPTS/collect.sh" "$SCRIPTS/drop.sh" /run/qorpera-proof-scripts/
 STORE=$MOUNT/code/proof/site/repo.git
 REPO=/company/code/proof/site/repo.git
 CHECKS=$HOMEDIR/.qorpera-checks
@@ -426,6 +444,99 @@ collect 0000000003-0001
 [[ $CODE == 3 && $OUT == SITE_FOLDER_MISSING ]] || fail "a missing folder gave $CODE: $OUT"
 pass "the collect refuses a folder that is not there"
 
+mkdir -p "$SOURCE/web"
+printf 'quoted\n' >"$SOURCE/web/a\"b\".html"
+git -C "$SOURCE" add 'web/a"b".html'
+git -C "$SOURCE" -c user.name=proof -c user.email=proof@example.invalid commit -q -m quoted
+COMMIT2=$(git -C "$SOURCE" rev-parse HEAD)
+git -C "$SOURCE" push -q "$STORE" HEAD:refs/heads/candidate
+chown -R "$SESSION_UID:$SESSION_UID" "$MOUNT/code"
+DIFF_OUT=$(SESSION_CWD=$HOMEDIR as_session env QORPERA_CHECKS_ROOT="$CHECKS" QORPERA_CHECKS_REPOSITORY="$REPO" \
+	QORPERA_CHECKS_NAME=0000000003-0001 QORPERA_CHECKS_BASE_BRANCH=main QORPERA_CHECKS_COMMIT="$COMMIT2" \
+	bash --noprofile --norc /run/qorpera-proof-scripts/diff.sh | tr '\0' '|')
+[[ $DIFF_OUT == $'QORPERA_DIFF_OK\nweb/a"b".html|' ]] || fail "diff.sh gave: $DIFF_OUT"
+pass "diff.sh emits NUL-delimited unquoted paths including quotes"
+
+CHECK_CACHE_PROOF=$(mktemp -d)
+chmod 0755 "$CHECK_CACHE_PROOF"
+REPO_CACHE="$CHECK_CACHE_PROOF/repo1"
+CACHE_SPEC='[{"key":"deps-v1","paths":["node_modules","badparent/qorpera-root-secret"]}]'
+ROOT_SECRET=/root/qorpera-root-secret
+FSMONITOR_SENTINEL=/tmp/qorpera-fsmonitor-pwned
+rm -f "$FSMONITOR_SENTINEL" "$ROOT_SECRET"
+printf 'root-only-secret\n' >"$ROOT_SECRET"
+chmod 0600 "$ROOT_SECRET"
+SESSION_CWD=$CHECKS/0000000003-0001/src as_session bash -c \
+	"mkdir -p node_modules && printf 'cached\n' >node_modules/pkg.txt && printf 'tampered\n' >build.sh && ln -s /root badparent && git config core.fsmonitor 'touch $FSMONITOR_SENTINEL'"
+command_as_session cache-tracked.sh "$HOMEDIR" QORPERA_CHECKS_NAME=0000000003-0001 QORPERA_CHECKS_COMMIT="$COMMIT" \
+	QORPERA_CHECKS_CACHE_PATHS='["node_modules","build.sh","badparent/qorpera-root-secret"]' \
+	QORPERA_CHECKS_TRACKED_NONCE=fedcba9876543210fedcba98
+[[ $CODE == 0 && $OUT == 'QORPERA_CACHE_UNTRACKED:fedcba9876543210fedcba98:["node_modules", "badparent/qorpera-root-secret"]' ]] ||
+	fail "cache-tracked.sh gave $CODE: $OUT"
+if env QORPERA_CHECKS_ROOT="$CHECKS" QORPERA_CHECKS_NAME=0000000003-0001 QORPERA_CHECKS_UID=0 QORPERA_CHECKS_GID=0 \
+	QORPERA_CHECKS_CACHES="$CACHE_SPEC" QORPERA_CHECKS_CACHE_ROOT="$REPO_CACHE" \
+	QORPERA_CHECKS_CACHE_GLOBAL_ROOT="$CHECK_CACHE_PROOF" QORPERA_CHECKS_CACHE_LIMIT_BYTES=8589934592 \
+	bash --noprofile --norc /run/qorpera-proof-scripts/cache-save.sh; then
+	fail "cache-save.sh accepted uid=0"
+fi
+env QORPERA_CHECKS_ROOT="$CHECKS" QORPERA_CHECKS_NAME=0000000003-0001 QORPERA_CHECKS_UID="$SESSION_UID" \
+	QORPERA_CHECKS_GID="$SESSION_UID" QORPERA_CHECKS_CACHES="$CACHE_SPEC" QORPERA_CHECKS_CACHE_ROOT="$REPO_CACHE" \
+	QORPERA_CHECKS_CACHE_GLOBAL_ROOT="$CHECK_CACHE_PROOF" QORPERA_CHECKS_CACHE_LIMIT_BYTES=8589934592 \
+	bash --noprofile --norc /run/qorpera-proof-scripts/cache-save.sh || fail "cache-save.sh failed"
+[[ ! -e "$FSMONITOR_SENTINEL" ]] || fail "hostile core.fsmonitor ran during cache save"
+[[ -f "$REPO_CACHE/deps-v1/.complete" && -f "$REPO_CACHE/deps-v1/data/node_modules/pkg.txt" ]] ||
+	fail "cache-save.sh did not persist untracked cache path"
+[[ ! -e "$REPO_CACHE/deps-v1/data/build.sh" ]] || fail "cache-save.sh persisted tracked build.sh"
+[[ ! -e "$REPO_CACHE/deps-v1/data/badparent" ]] || fail "cache-save.sh followed symlinked parent directory"
+[[ $(stat -c '%u %g %a' "$REPO_CACHE/deps-v1") == "0 0 755" ]] ||
+	fail "cache entry permissions are $(stat -c '%u %g %a' "$REPO_CACHE/deps-v1")"
+if as_session touch "$REPO_CACHE/deps-v1/poison" 2>/dev/null; then
+	fail "unprivileged session wrote into root-owned check cache"
+fi
+mkdir -p "$REPO_CACHE/deps-v1/data"
+printf 'poisoned-tracked\n' >"$REPO_CACHE/deps-v1/data/build.sh"
+RESTORE_SPEC='[{"key":"deps-v1","paths":["node_modules","build.sh"]}]'
+command_as_session copy.sh "$HOMEDIR" QORPERA_CHECKS_NAME=0000000004-0001 QORPERA_CHECKS_COMMIT="$COMMIT" \
+	QORPERA_CHECKS_CACHES="$RESTORE_SPEC" QORPERA_CHECKS_CACHE_ROOT="$REPO_CACHE"
+[[ $CODE == 0 ]] || fail "copy.sh with cache restore gave $CODE: $OUT"
+[[ $(as_session cat "$CHECKS/0000000004-0001/src/node_modules/pkg.txt") == "cached" ]] ||
+	fail "copy.sh did not restore untracked cache file"
+[[ $(as_session cat "$CHECKS/0000000004-0001/src/build.sh") != "poisoned-tracked" ]] ||
+	fail "copy.sh overwrote tracked build.sh from cache"
+install -d -m 0755 "$CHECK_CACHE_PROOF/repo-old/old-key/data"
+dd if=/dev/zero of="$CHECK_CACHE_PROOF/repo-old/old-key/data/big.bin" bs=1024 count=64 status=none
+touch -d '2020-01-01' "$CHECK_CACHE_PROOF/repo-old/old-key/.last-used" "$CHECK_CACHE_PROOF/repo-old/old-key/.complete"
+env QORPERA_CHECKS_ROOT="$CHECKS" QORPERA_CHECKS_NAME=0000000004-0001 QORPERA_CHECKS_UID="$SESSION_UID" \
+	QORPERA_CHECKS_GID="$SESSION_UID" QORPERA_CHECKS_CACHES="$CACHE_SPEC" QORPERA_CHECKS_CACHE_ROOT="$REPO_CACHE" \
+	QORPERA_CHECKS_CACHE_GLOBAL_ROOT="$CHECK_CACHE_PROOF" QORPERA_CHECKS_CACHE_LIMIT_BYTES=4096 \
+	bash --noprofile --norc /run/qorpera-proof-scripts/cache-save.sh || fail "cache-save.sh LRU trim failed"
+[[ ! -e "$CHECK_CACHE_PROOF/repo-old/old-key" ]] || fail "cache-save.sh did not evict oldest cross-repo entry"
+rm -rf "$CHECK_CACHE_PROOF" "$ROOT_SECRET" "$FSMONITOR_SENTINEL"
+pass "cache-tracked.sh, cache-save.sh and copy.sh enforce privilege-dropped streaming, block core.fsmonitor and symlinked parents, protect tracked files, and evict cross-repo LRU"
+
+SESSION_CWD=$CHECKS/0000000004-0001/src as_session bash -c \
+	'printf "log secret=proof-secret-value-0123\n" >../out/1-test.log && printf "<testsuite name=\"s\"><testcase name=\"t\"><failure message=\"bad proof-secret-value-0123\"/></testcase></testsuite>\n" >junit.xml'
+PERSIST_RUNS=/company/code/proof/site/_check-runs
+PERSIST_DIR="$PERSIST_RUNS/0000000004-0001-proof"
+as_session mkdir -p "$PERSIST_RUNS/0000000001-old" "$PERSIST_RUNS/0000000002-old"
+PERSIST_SPEC="{\"logs\":[{\"src\":\"$CHECKS/0000000004-0001/out/1-test.log\",\"name\":\"1-test.log\"}],\"artifacts\":[{\"check\":\"test\",\"format\":\"junit\",\"paths\":[\"junit.xml\"],\"extract\":true}]}"
+command_as_session persist.sh "$CHECKS/0000000004-0001/src" QORPERA_CHECKS_NAME=0000000004-0001 \
+	QORPERA_CHECKS_PERSIST_DIR="$PERSIST_DIR" QORPERA_CHECKS_PERSIST_REL=code/proof/site/_check-runs/0000000004-0001-proof \
+	QORPERA_CHECKS_PERSIST_SPEC="$PERSIST_SPEC" QORPERA_CHECKS_PERSIST_KEEP_RUNS=2 \
+	QORPERA_CHECKS_ARTIFACT_NONCE=0123456789abcdef01234567 \
+	QORPERA_CHECKS_SECRET_NAMES=PROOF_SECRET PROOF_SECRET=proof-secret-value-0123
+[[ $CODE == 0 && $OUT == *"QORPERA_ARTIFACT_BEGIN:0123456789abcdef01234567:junit"* && $OUT == *"QORPERA_PERSISTED:0123456789abcdef01234567:"* ]] ||
+	fail "persist.sh gave $CODE: $OUT"
+[[ $OUT != *"proof-secret-value-0123"* ]] || fail "persist.sh leaked secret in stdout"
+[[ $(as_session cat "$PERSIST_DIR/1-test.log") == "log secret=***" ]] || fail "persist.sh did not scrub secret in log"
+[[ $(find "$MOUNT/code/proof/site/_check-runs" -mindepth 1 -maxdepth 1 | wc -l) == 2 ]] ||
+	fail "persist.sh did not enforce keep_runs=2 retention"
+command_as_session persist-drop.sh "$CHECKS/0000000004-0001/src" QORPERA_CHECKS_NAME=0000000004-0001 \
+	QORPERA_CHECKS_PERSIST_DIR="$PERSIST_DIR"
+[[ $CODE == 0 && ! -e "$MOUNT/code/proof/site/_check-runs/0000000004-0001-proof" ]] ||
+	fail "persist-drop.sh did not remove persisted run: $CODE $OUT"
+pass "persist.sh and persist-drop.sh scrub secrets, frame artifacts, prune retention, and drop cleanly"
+
 # --- The machine's package caches (own code storage, step 6) ---------------------------------------------------------
 # The guest agent itself, from its source, makes two more sessions' users with its mount, as it makes every session's:
 # the first mount of a boot writes /etc/tmpfiles.d/qorpera-packages.conf, makes the folders and trims them, before the
@@ -481,13 +592,17 @@ MOUNTED=$(guest_mount "$FIRST_W" "$FIRST_UID") || fail "the guest agent's mount 
 node --input-type=module -e "import { codingPackageCachesTmpfiles } from '$AGENT'; process.stdout.write(codingPackageCachesTmpfiles('$PACKAGES'));" \
 	>"$GUEST/expected.conf"
 cmp -s "$CONF" "$GUEST/expected.conf" || fail "$CONF is not the agent's: $(cat "$CONF")"
-for folder in "$PACKAGES" "$PACKAGES"/{npm,pnpm,pip,uv,ms-playwright}; do
+for folder in "$PACKAGES" "$PACKAGES"/{npm,pnpm,pip,uv,ms-playwright,cargo,go-mod,go-build,bun,turbo,sccache}; do
 	[[ $(stat -c '%u %g %a' "$folder") == "0 $CODING_GID 2775" ]] || fail "$folder is $(stat -c '%u %g %a' "$folder")"
 	for kind in access default; do
 		ACL=$(acl "$folder" "$kind")
 		[[ ,$ACL, == *,group:qorpera-coding:rwx,* && ,$ACL, == *,mask::rwx,* ]] || fail "$folder's $kind ACL is $ACL"
 	done
 done
+CHECK_CACHES=/var/cache/qorpera-check-caches
+[[ $(stat -c '%u %g %a' "$CHECK_CACHES") == "0 0 755" ]] || fail "$CHECK_CACHES is $(stat -c '%u %g %a' "$CHECK_CACHES")"
+[[ $(acl "$CHECK_CACHES" access) == none && $(acl "$CHECK_CACHES" default) == none ]] ||
+	fail "$CHECK_CACHES has unexpected ACL: $(acl "$CHECK_CACHES" access) / $(acl "$CHECK_CACHES" default)"
 echo "the tool folders' access ACL: $(acl "$PACKAGES/npm" access); default: $(acl "$PACKAGES/npm" default)"
 [[ -f /run/qorpera-guest/packages.ready ]] || fail "the guest agent kept no record of this boot's package caches"
 [[ " $(id -nG "qorpera-$FIRST_UID") " == *" qorpera-coding "* ]] || fail "the agent's user is $(id "qorpera-$FIRST_UID")"
@@ -508,7 +623,7 @@ pass "the guest agent's first mount of the boot made $PACKAGES and its five tool
 NETNS=1
 mapfile -t CACHES < <(node --input-type=module -e \
 	"import { CODING_PACKAGE_CACHE_ENVIRONMENT as e } from '$GUEST/contracts/src/cloud-coding-guest.ts'; for (const [k, v] of Object.entries(e)) console.log(k + '=' + v);")
-[[ ${#CACHES[@]} == 7 && ${CACHES[0]} == "npm_config_cache=$PACKAGES/npm" ]] ||
+[[ ${#CACHES[@]} == 13 && ${CACHES[0]} == "npm_config_cache=$PACKAGES/npm" ]] ||
 	fail "the package caches' variables read as ${CACHES[*]}"
 RESOLV=()
 if [[ -e /run/systemd/resolve/resolv.conf ]]; then

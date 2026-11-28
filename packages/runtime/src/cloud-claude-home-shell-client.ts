@@ -19,7 +19,13 @@ import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const SOCKET = "/run/qorpera-home/shell.sock";
+const MCP_SOCKET = "/run/qorpera-home/mcp.sock";
 export const CLAUDE_HOME_REVIEW_HOOK = "/opt/qorpera/review-hook";
+export const CLAUDE_HOME_MCP_CLIENT = "/opt/qorpera/mcp-client";
+
+export function isCloudClaudeMcpClientArg(arg: string | undefined): boolean {
+	return arg === "--mcp" || arg === CLAUDE_HOME_MCP_CLIENT;
+}
 const REQUEST_BYTES = 4 * 1024 * 1024 - 64 * 1024;
 const FORWARDED = [
 	"CLAUDECODE",
@@ -122,7 +128,28 @@ export function cloudClaudeShellRequestLine(request: {
 	return `${JSON.stringify({ ...request, hook: "" })}\n`;
 }
 
+function runMcpBridge(): void {
+	const socket = connect(MCP_SOCKET);
+	const exit = (code: number): void => {
+		socket.destroy();
+		process.exit(code);
+	};
+	for (const signal of ["SIGTERM", "SIGINT", "SIGHUP", "SIGPIPE"] as const)
+		process.on(signal, () => exit(128 + constants.signals[signal]));
+	socket.on("error", () => exit(1));
+	socket.on("close", () => process.exit(0));
+	process.stdin.on("error", () => exit(0));
+	process.stdout.on("error", () => exit(0));
+	process.stdin.pipe(socket);
+	socket.pipe(process.stdout);
+}
+
 function main(): void {
+	// WHY: Claude Code invokes stdio MCP servers through CLAUDE_CODE_SHELL_PREFIX, passing /opt/qorpera/mcp-client as argv[2].
+	if (isCloudClaudeMcpClientArg(process.argv[2])) {
+		runMcpBridge();
+		return;
+	}
 	const hook = process.argv[2] === "--hook" || process.argv[2] === CLAUDE_HOME_REVIEW_HOOK;
 	const cmd = hook
 		? CLAUDE_HOME_REVIEW_HOOK
@@ -145,7 +172,9 @@ function main(): void {
 	for (const signal of ["SIGTERM", "SIGINT", "SIGHUP", "SIGPIPE"] as const)
 		process.on(signal, () => process.exit(128 + constants.signals[signal]));
 	const socket = connect(SOCKET);
-	let rest = "";
+	const maxLineChars = 16 * 1024 * 1024;
+	let parts: string[] = [];
+	let partLen = 0;
 	let code = 255;
 	socket.on("error", () => {
 		write(2, Buffer.from("HOME_UNAVAILABLE: this agent's machine could not be reached.\n"));
@@ -164,12 +193,19 @@ function main(): void {
 	);
 	socket.setEncoding("utf8");
 	socket.on("data", (chunk: string) => {
-		rest += chunk;
-		let end = rest.indexOf("\n");
+		let start = 0;
+		let end = chunk.indexOf("\n", start);
 		while (end >= 0) {
-			const line = rest.slice(0, end);
-			rest = rest.slice(end + 1);
-			end = rest.indexOf("\n");
+			const tail = chunk.slice(start, end);
+			if (partLen + tail.length > maxLineChars) {
+				socket.destroy();
+				process.exit(255);
+			}
+			const line = parts.length === 0 ? tail : `${parts.join("")}${tail}`;
+			parts = [];
+			partLen = 0;
+			start = end + 1;
+			end = chunk.indexOf("\n", start);
 			let message: { o?: string; e?: string; x?: number };
 			try {
 				message = JSON.parse(line) as typeof message;
@@ -182,6 +218,15 @@ function main(): void {
 				code = Number.isInteger(message.x) && message.x >= 0 && message.x < 256 ? message.x : 255;
 				process.exit(code);
 			}
+		}
+		if (start < chunk.length) {
+			const tail = start === 0 ? chunk : chunk.slice(start);
+			partLen += tail.length;
+			if (partLen > maxLineChars) {
+				socket.destroy();
+				process.exit(255);
+			}
+			parts.push(tail);
 		}
 	});
 	socket.on("close", () => process.exit(code));

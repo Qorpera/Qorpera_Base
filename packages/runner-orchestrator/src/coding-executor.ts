@@ -2,15 +2,22 @@ import { setTimeout } from "node:timers/promises";
 import {
 	type CloudCodingPullRequest,
 	type CloudCodingRepository,
+	isRecord,
 	parseCloudCodingPullRequest,
 	parseCloudCodingRepository,
+	UUID_PATTERN,
 } from "@qorpera/contracts";
 import { withAbortScope, withAbortScopes, withTimeoutScope } from "./abort-scope.ts";
 import { type AppAutoRedeployHooks, parseAppDeployConfig, runPostLandAppAutoRedeploy } from "./app-auto-redeploy.ts";
 import type { CompanyMachineSecretsManager } from "./company-machine-secrets.ts";
+import type {
+	SurfacePreviewBuildOutcome,
+	SurfacePreviewBuiltManifest,
+	SurfacePreviewRecipe,
+} from "./surface-preview-runner.ts";
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const SHA40 = /^[0-9a-f]{40}$/;
+const PREVIEW_BUILDER_KIND = "surface-preview-build";
 /** Failure-path cleanup: the custody lookups (normally well under a second)
  * plus stopping the session's commands in the guest and unplugging its
  * folders. The executor unit's TimeoutStopSec must stay well above it. */
@@ -36,6 +43,9 @@ export const CODING_EXECUTOR_RPCS = [
 	"qorpera_defer_coding_session",
 	"qorpera_emit_code_change_routine_wakes",
 	"qorpera_emit_app_unhealthy_routine_wakes",
+	"qorpera_check_surface_preview_build",
+	"qorpera_begin_surface_preview_build",
+	"qorpera_complete_surface_preview_build",
 ] as const;
 /** The turn cannot have its member's machine yet (a full node, a machine being
  * removed, the session still on another machine): it waits in the queue. */
@@ -54,10 +64,12 @@ export class CodingMachineUnavailable extends Error {
  * merges the default branch itself (own code storage, slice 1). */
 export class CodingLandConflict extends Error {
 	readonly paths: readonly string[];
-	constructor(paths: readonly string[]) {
+	readonly messages: readonly string[];
+	constructor(paths: readonly string[], messages: readonly string[] = []) {
 		super("CODING_LAND_CONFLICT");
 		this.name = "CodingLandConflict";
 		this.paths = Object.freeze([...paths]);
+		this.messages = Object.freeze([...messages]);
 	}
 }
 /** A landing the code host refused by rule, for another reason than a conflict (file names main cannot hold, a file too
@@ -201,9 +213,10 @@ function namedPaths(paths: readonly (string | null)[]): string {
 	return `${shown.join(", ")}${more ? ` and ${more} more` : ""}`;
 }
 /** A landing that conflicts with the default branch of a repository kept in Qorpera: what to do, and where. */
-export function landConflict(baseBranch: string, paths: readonly string[]): string {
+export function landConflict(baseBranch: string, paths: readonly string[], messages: readonly string[] = []): string {
 	const named = namedPaths(paths);
-	return `The change was not landed: it conflicts with what ${baseBranch} got since this session began${named ? `, in ${named}` : ""}. Nothing changed on ${baseBranch}. Run git merge ${baseBranch} on the session's branch, resolve the conflicts, run the checks, commit and finish again.`;
+	const details = messages.length > 0 ? ` Conflict details: ${withinBytes(messages.join("; "), 1200)}.` : "";
+	return `The change was not landed: it conflicts with what ${baseBranch} got since this session began${named ? `, in ${named}` : ""}.${details} Nothing changed on ${baseBranch}. Run git merge ${baseBranch} on the session's branch, resolve the conflicts, run the checks, commit and finish again.`;
 }
 /** Whether a failure says the session's machine needs recovery before anything else runs on it, with or without a
  * detail after the code (`CODING_HOST_VM_RECOVERY_REQUIRED:LXD_REFUSED_403`). */
@@ -233,9 +246,16 @@ const CODING_LAND_FILE_TOO_LARGE = "CODING_LAND_FILE_TOO_LARGE";
 /** What to change after a landing the code host refused by rule (its code, and the paths it named, a null for one not
  * to be named), or whose refs it could not read, or undefined for a code this does not know. Never a plain "finish
  * again" for work that would be refused the same way. A refusal for the files' names or size ends with its code. */
-export function landRefusal(baseBranch: string, code: string, paths: readonly (string | null)[]): string | undefined {
+export function landRefusal(
+	baseBranch: string,
+	code: string,
+	paths: readonly (string | null)[],
+	options?: { readonly staged?: boolean },
+): string | undefined {
 	const named = paths.length ? `: ${namedPaths(paths)}` : "";
-	const not = `The change was not landed, and nothing changed on ${baseBranch}`;
+	const not = options?.staged
+		? "The change was not staged for preview"
+		: `The change was not landed, and nothing changed on ${baseBranch}`;
 	switch (code) {
 		case "CODE_HOST_FILE_TOO_LARGE":
 			return `${not}: it holds files larger than 256 MiB, which a repository kept in Qorpera does not take${named}. Take them out, commit and finish again. [code=${CODING_LAND_FILE_TOO_LARGE}]`;
@@ -247,10 +267,12 @@ export function landRefusal(baseBranch: string, code: string, paths: readonly (s
 		case "CODE_HOST_NAMES_FOLDER_REFUSES":
 			// git takes such names; the company folder, which holds the repository's files, does not. The landing asks its
 			// rule where any session's worktree would hold a path (CODE_FOLDER_ANY_SESSION), 42 bytes deeper than main/.
-			return `${not}: it holds file or folder names the company folder does not take (one that ends in a dot or a space, holds a backslash or a control character, or is longer than 255 bytes, or a path longer than 4,096 bytes where a session's workspace holds it)${named}. Rename them, commit and finish again. [code=${CODING_LAND_NAMES_REFUSED}]`;
+			return `${not}: it holds file or folder names the company folder does not take (one that ends in a dot or a space, holds a backslash or a control character, or is longer than 255 bytes, or a path longer than 2,600 bytes where a session's workspace holds it)${named}. Rename them, commit and finish again. [code=${CODING_LAND_NAMES_REFUSED}]`;
 		case "CODE_HOST_EXPORT_MOVED":
 		case "CODE_HOST_EXPORT_NO_BRANCH":
 			return `${not}: the commit handed in is not on this session's own branch. Commit the work on the branch the session's workspace has checked out, and finish with that commit.`;
+		case "CODE_HOST_BASE_UNKNOWN":
+			return `${not}: the session's base commit is no longer present in the repository. Start a fresh session from ${baseBranch}.`;
 		case "CODE_HOST_REF_UNREADABLE":
 			// git could not read the repository's refs: once is a hiccup, twice is a file that is not git's any more.
 			return `${not}: the repository's own record of its branches could not be read. Finish again once; if that fails the same way, nothing can go into ${baseBranch} until Qorpera has repaired the repository, so say so in your report. The work is kept on the session's branch.`;
@@ -272,11 +294,15 @@ export function landRefusal(baseBranch: string, code: string, paths: readonly (s
 /** A publication that failed for another reason than a refusal (the step's own code is in the executor's log). */
 export const PUBLICATION_UNFINISHED =
 	"Handing in the work did not finish, so it may not have reached the repository yet. The work is kept on the session's branch; finishing again hands it in. [code=CODING_PUBLICATION_UNFINISHED]";
+export const PUBLICATION_FOLDER_REFUSED =
+	"Handing in the work was refused by the company folder because the session has an unsaved change to a protected path outside its writable workspace. Revert or remove that change, or start a fresh session; finishing again without clearing it will fail the same way. [code=CODING_FOLDER_BOUNDARY_REFUSED]";
 /** The turn's step while the work of a session on a repository kept in Qorpera lands: its checks run, then it goes
  * into the default branch (own code storage, step 3). Set before the executor knows whether the repository has checks.
  * The web shows the founder's card line for checks by these exact words. */
 const CODING_LANDING_STEP = "Checking and saving the change";
 const CODING_STAGING_STEP = "Staging changes for preview";
+const CODING_NO_CHANGE_STEP = "Finishing without changes";
+const CODING_PREVIEW_BUILD_STEP = "Building the interface preview";
 /** One housekeeping step on one machine, for the executor's log. */
 export interface CodingHousekeepingOutcome {
 	/** Null for archive: the quiet sessions of this executor's environments. */
@@ -306,6 +332,8 @@ export interface CodingExecutorControl {
 	): Promise<unknown>;
 }
 
+export type CodingWorkspaceKind = "git_repo" | "surface_folder" | "surface_ops";
+
 export interface CodingSurfaceSessionClaim {
 	readonly sessionId: string;
 	readonly surfaceId: string;
@@ -325,9 +353,11 @@ export interface CodingSessionClaim {
 	ownerUserId: string;
 	harness: "codex" | "claude-code";
 	model: string | null;
-	repository: CloudCodingRepository;
+	workspaceKind?: CodingWorkspaceKind;
+	repository: CloudCodingRepository | null;
 	branch: string;
 	baseSha: string | null;
+	worktreeCreatedAt?: string | null;
 	harnessSessionRef: string | null;
 	pullRequest: CloudCodingPullRequest | null;
 	title: string;
@@ -336,13 +366,73 @@ export interface CodingSessionClaim {
 	context: string;
 	followUp: string | null;
 	surfaceSession?: CodingSurfaceSessionClaim;
+	previewBuilder?: true;
+}
+
+export interface CodingPreviewBuild {
+	readonly buildId: string;
+	readonly commitSha: string;
+	readonly treeSha: string;
+	readonly recipe: SurfacePreviewRecipe;
+	readonly attempt: number;
+	readonly surfaceTitle?: string | null;
+	readonly productFolderRoots?: readonly string[];
+}
+
+export function parseCodingPreviewBuild(value: unknown): CodingPreviewBuild {
+	const item = codingRecord(value, "Invalid preview build");
+	const recipe = codingRecord(item.recipe, "Invalid preview build");
+	if (
+		typeof item.buildId !== "string" ||
+		!UUID_PATTERN.test(item.buildId) ||
+		typeof item.commitSha !== "string" ||
+		!SHA40.test(item.commitSha) ||
+		typeof item.treeSha !== "string" ||
+		!SHA40.test(item.treeSha) ||
+		!Number.isSafeInteger(item.attempt) ||
+		Number(item.attempt) < 1 ||
+		Number(item.attempt) > 9_999 ||
+		typeof recipe.run !== "string" ||
+		!recipe.run.trim() ||
+		typeof recipe.cwd !== "string" ||
+		typeof recipe.folder !== "string" ||
+		!Number.isSafeInteger(recipe.timeoutSeconds) ||
+		Number(recipe.timeoutSeconds) < 10 ||
+		Number(recipe.timeoutSeconds) > 600
+	)
+		throw new Error("Invalid preview build");
+	const surfaceTitle =
+		typeof item.surfaceTitle === "string" && Buffer.byteLength(item.surfaceTitle) <= 400
+			? item.surfaceTitle
+			: item.surfaceTitle === null
+				? null
+				: undefined;
+	const productFolderRoots = Array.isArray(item.productFolderRoots)
+		? item.productFolderRoots
+				.filter((root): root is string => typeof root === "string" && root.trim().length > 0)
+				.slice(0, 32)
+		: undefined;
+	return {
+		buildId: item.buildId,
+		commitSha: item.commitSha,
+		treeSha: item.treeSha,
+		recipe: {
+			run: recipe.run,
+			cwd: recipe.cwd,
+			folder: recipe.folder,
+			timeoutSeconds: Number(recipe.timeoutSeconds),
+		},
+		attempt: Number(item.attempt),
+		...(surfaceTitle !== undefined ? { surfaceTitle } : {}),
+		...(productFolderRoots !== undefined ? { productFolderRoots } : {}),
+	};
 }
 
 /** What the harness left behind at the end of its turn (qorpera_submit_coding_turn). `picture`: the screenshot the
  * session committed to show its change, by its path in the repository (own code storage, step 2b). The sentence on
  * what a customer will notice stays in the kernel: the executor never needs it. */
 export type CodingSubmission =
-	| { kind: "finish"; summary: string; headSha: string; operationKey: string; picture?: string }
+	| { kind: "finish"; summary: string; headSha: string | null; operationKey: string; picture?: string }
 	| { kind: "ask"; summary: string; question: string; options: string[]; operationKey: string };
 
 /** The turn as qorpera_describe_coding_turn reports it. */
@@ -366,7 +456,7 @@ export interface CodingTurnState {
 
 export interface CodingWorkspace {
 	vmId: string;
-	baseSha: string;
+	baseSha: string | null;
 }
 export interface CodingExecutorPublication {
 	readonly pullRequest: CloudCodingPullRequest | null;
@@ -388,12 +478,20 @@ export interface CodingExecutorPublication {
 		readonly baseSha: string;
 		readonly headSha: string;
 		readonly filesChanged: number;
+		readonly affectedPaths?: readonly string[];
+		readonly diffStats?: {
+			readonly filesChanged: number;
+			readonly additions: number;
+			readonly deletions: number;
+		} | null;
 	};
 }
 export interface CodingAutoRedeployContext {
 	readonly rawConfig: string;
 	readonly siteId: string;
 	readonly paths?: readonly string[];
+	readonly allowRuntimeSecretInjection?: boolean;
+	readonly allowDatabaseUrlInjection?: boolean;
 	readonly secretsManager?: CompanyMachineSecretsManager;
 	readonly hooks: AppAutoRedeployHooks;
 }
@@ -427,6 +525,11 @@ export interface CodingExecutorHost {
 	 * kept per-session VMs and close released ones; every failure is recorded
 	 * and returned. */
 	housekeep(signal: AbortSignal): Promise<CodingHousekeepingOutcome[]>;
+	buildPreview(
+		claim: CodingSessionClaim,
+		build: CodingPreviewBuild,
+		signal: AbortSignal,
+	): Promise<SurfacePreviewBuildOutcome>;
 	autoRedeploy?(
 		claim: CodingSessionClaim,
 		landed: NonNullable<CodingExecutorPublication["landed"]>,
@@ -434,9 +537,9 @@ export interface CodingExecutorHost {
 	): Promise<CodingAutoRedeployContext | null>;
 }
 
-function record(value: unknown, label: string): Record<string, unknown> {
-	if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(label);
-	return value as Record<string, unknown>;
+function codingRecord(value: unknown, label: string): Record<string, unknown> {
+	if (!isRecord(value)) throw new Error(label);
+	return value;
 }
 function text(value: unknown, maximum = 8192): string {
 	if (typeof value !== "string" || Buffer.byteLength(value) > maximum) throw new Error("Invalid coding claim");
@@ -447,12 +550,12 @@ function optionalText(value: unknown, maximum = 8192): string | null {
 }
 
 export function parseCodingSessionClaim(value: unknown): CodingSessionClaim {
-	const item = record(value, "Invalid coding claim");
-	const dispatch = record(item.dispatch, "Invalid coding claim");
+	const item = codingRecord(value, "Invalid coding claim");
+	const dispatch = codingRecord(item.dispatch, "Invalid coding claim");
 	if (
 		item.schema !== "qorpera.coding-session-claim/v1" ||
 		![item.workerId, item.leaseToken, item.profileId, item.environmentId, item.agentId, item.ownerUserId].every(
-			(id) => typeof id === "string" && UUID.test(id),
+			(id) => typeof id === "string" && UUID_PATTERN.test(id),
 		) ||
 		typeof item.leaseUntil !== "string" ||
 		!Number.isFinite(Date.parse(item.leaseUntil)) ||
@@ -467,14 +570,24 @@ export function parseCodingSessionClaim(value: unknown): CodingSessionClaim {
 		!dispatch.goal.trim()
 	)
 		throw new Error("Invalid coding claim");
+	const workspaceKind: CodingWorkspaceKind =
+		item.workspaceKind === undefined
+			? "git_repo"
+			: item.workspaceKind === "git_repo" ||
+					item.workspaceKind === "surface_folder" ||
+					item.workspaceKind === "surface_ops"
+				? item.workspaceKind
+				: (() => {
+						throw new Error("Invalid coding claim");
+					})();
 	let surfaceSession: CodingSurfaceSessionClaim | undefined;
 	if (item.surfaceSession !== undefined && item.surfaceSession !== null) {
-		const rawSurface = record(item.surfaceSession, "Invalid coding claim");
+		const rawSurface = codingRecord(item.surfaceSession, "Invalid coding claim");
 		if (
 			typeof rawSurface.sessionId !== "string" ||
-			!UUID.test(rawSurface.sessionId) ||
+			!UUID_PATTERN.test(rawSurface.sessionId) ||
 			typeof rawSurface.surfaceId !== "string" ||
-			!UUID.test(rawSurface.surfaceId) ||
+			!UUID_PATTERN.test(rawSurface.surfaceId) ||
 			typeof rawSurface.slug !== "string" ||
 			!/^[a-z0-9][a-z0-9-]{0,63}$/.test(rawSurface.slug) ||
 			typeof rawSurface.title !== "string" ||
@@ -489,6 +602,9 @@ export function parseCodingSessionClaim(value: unknown): CodingSessionClaim {
 			title: rawSurface.title.trim(),
 		};
 	}
+	if (workspaceKind !== "git_repo" && (item.repository !== null || !surfaceSession || item.pullRequest != null))
+		throw new Error("Invalid coding claim");
+	const repository = workspaceKind === "git_repo" ? parseCloudCodingRepository(item.repository) : null;
 	return {
 		workerId: String(item.workerId),
 		leaseToken: String(item.leaseToken),
@@ -500,20 +616,23 @@ export function parseCodingSessionClaim(value: unknown): CodingSessionClaim {
 		ownerUserId: String(item.ownerUserId),
 		harness: item.harness,
 		model: optionalText(item.model, 96),
-		repository: parseCloudCodingRepository(item.repository),
+		...(workspaceKind !== "git_repo" ? { workspaceKind } : {}),
+		repository,
 		branch: item.branch,
 		baseSha: item.baseSha === undefined ? null : (item.baseSha as string | null),
+		...(item.worktreeCreatedAt === undefined ? {} : { worktreeCreatedAt: optionalText(item.worktreeCreatedAt, 64) }),
 		harnessSessionRef: optionalText(item.harnessSessionRef, 512),
 		pullRequest:
 			item.pullRequest === null || item.pullRequest === undefined
 				? null
-				: parseCloudCodingPullRequest(item.pullRequest, parseCloudCodingRepository(item.repository)),
+				: parseCloudCodingPullRequest(item.pullRequest, repository!),
 		title: text(item.title, 400),
 		goal: text(dispatch.goal),
 		definitionOfDone: text(dispatch.definitionOfDone ?? "", 4000),
 		context: text(dispatch.context ?? "", 16384),
 		followUp: optionalText(item.followUp, 8192),
 		...(surfaceSession ? { surfaceSession } : {}),
+		...(dispatch.kind === PREVIEW_BUILDER_KIND ? { previewBuilder: true as const } : {}),
 	};
 }
 
@@ -522,9 +641,12 @@ export function parseCodingSessionClaim(value: unknown): CodingSessionClaim {
 const PICTURE_PATH =
 	/^[A-Za-z0-9._-][A-Za-z0-9._ -]*(?:\/[A-Za-z0-9._-][A-Za-z0-9._ -]*)*\.(?:png|jpg|jpeg|webp|PNG|JPG|JPEG|WEBP)$/;
 
-export function parseCodingSubmission(value: unknown): CodingSubmission | null {
+export function parseCodingSubmission(
+	value: unknown,
+	workspaceKind: CodingWorkspaceKind = "git_repo",
+): CodingSubmission | null {
 	if (value === null || value === undefined) return null;
-	const item = record(value, "Invalid coding submission");
+	const item = codingRecord(value, "Invalid coding submission");
 	if (
 		item.schema !== "qorpera.coding-submission/v1" ||
 		item.state !== "submitted" ||
@@ -533,9 +655,15 @@ export function parseCodingSubmission(value: unknown): CodingSubmission | null {
 	)
 		throw new Error("Invalid coding submission");
 	if (item.kind === "finish") {
-		if (typeof item.headSha !== "string" || !SHA40.test(item.headSha)) throw new Error("Invalid coding submission");
+		if (workspaceKind === "git_repo") {
+			if (typeof item.headSha !== "string" || !SHA40.test(item.headSha))
+				throw new Error("Invalid coding submission");
+		} else if (item.headSha !== null && item.headSha !== undefined) {
+			throw new Error("Invalid coding submission");
+		}
 		// A picture that is not a path the kernel takes is dropped: the work is handed in without one.
 		const picture =
+			workspaceKind === "git_repo" &&
 			typeof item.picture === "string" &&
 			Buffer.byteLength(item.picture) <= 300 &&
 			PICTURE_PATH.test(item.picture) &&
@@ -545,7 +673,7 @@ export function parseCodingSubmission(value: unknown): CodingSubmission | null {
 		return {
 			kind: "finish",
 			summary: item.summary,
-			headSha: item.headSha,
+			headSha: workspaceKind === "git_repo" ? (item.headSha as string) : null,
 			operationKey: item.operationKey,
 			...picture,
 		};
@@ -560,11 +688,11 @@ export function parseCodingSubmission(value: unknown): CodingSubmission | null {
 
 export function parseCodingTurnState(
 	value: unknown,
-	claim: Pick<CodingSessionClaim, "workerId" | "sequence" | "repository">,
+	claim: Pick<CodingSessionClaim, "workerId" | "sequence" | "repository" | "workspaceKind">,
 ): CodingTurnState {
-	const item = record(value, "Invalid coding turn state");
+	const item = codingRecord(value, "Invalid coding turn state");
 	const optionalUuid = (v: unknown) =>
-		v === null || v === undefined ? null : UUID.test(String(v)) ? String(v) : undefined;
+		v === null || v === undefined ? null : UUID_PATTERN.test(String(v)) ? String(v) : undefined;
 	const vmAllocationId = optionalUuid(item.vmAllocationId);
 	const storageVolumeId = optionalUuid(item.storageVolumeId);
 	const occurrenceId = optionalUuid(item.occurrenceId);
@@ -574,11 +702,12 @@ export function parseCodingTurnState(
 		item.workerId !== claim.workerId ||
 		item.sequence !== claim.sequence ||
 		typeof item.turnId !== "string" ||
-		!UUID.test(item.turnId) ||
+		!UUID_PATTERN.test(item.turnId) ||
 		typeof item.phase !== "string" ||
 		typeof item.workerState !== "string" ||
 		[vmAllocationId, storageVolumeId, occurrenceId, runId].includes(undefined) ||
-		(item.baseSha !== null && item.baseSha !== undefined && !SHA40.test(String(item.baseSha)))
+		(item.baseSha !== null && item.baseSha !== undefined && !SHA40.test(String(item.baseSha))) ||
+		(item.pullRequest !== null && item.pullRequest !== undefined && claim.repository === null)
 	)
 		throw new Error("Invalid coding turn state");
 	return {
@@ -595,11 +724,11 @@ export function parseCodingTurnState(
 		runId: runId ?? null,
 		jobStatus: optionalText(item.jobStatus, 64),
 		jobError: optionalText(item.jobError, 4000),
-		submission: parseCodingSubmission(item.submission),
+		submission: parseCodingSubmission(item.submission, claim.workspaceKind ?? "git_repo"),
 		pullRequest:
 			item.pullRequest === null || item.pullRequest === undefined
 				? null
-				: parseCloudCodingPullRequest(item.pullRequest, claim.repository),
+				: parseCloudCodingPullRequest(item.pullRequest, claim.repository!),
 	};
 }
 
@@ -645,6 +774,7 @@ export class CloudCodingExecutor {
 	readonly #host: CodingExecutorHost;
 	readonly #owner: string;
 	readonly #turnPollMs: number;
+	readonly #wake: { subscribe(listener: () => void): () => void } | undefined;
 	readonly #report: ((stage: CodingReportStage, error: unknown) => void) | undefined;
 	readonly #turns = new Set<Promise<CodingTurnOutcome>>();
 	constructor(options: {
@@ -652,6 +782,7 @@ export class CloudCodingExecutor {
 		host: CodingExecutorHost;
 		owner: string;
 		turnPollMs?: number;
+		wake?: { subscribe(listener: () => void): () => void };
 		/** Observability only: which stage failed and with what error, before
 		 * recovery. Never decides anything; the kernel receipts do. */
 		report?: (stage: CodingReportStage, error: unknown) => void;
@@ -661,6 +792,7 @@ export class CloudCodingExecutor {
 		this.#host = options.host;
 		this.#owner = options.owner;
 		this.#turnPollMs = options.turnPollMs ?? 2000;
+		this.#wake = options.wake;
 		this.#report = options.report;
 	}
 	/** Observability must never change the outcome: a throwing reporter is ignored. */
@@ -881,7 +1013,7 @@ export class CloudCodingExecutor {
 							}
 							continue;
 						}
-						const view = record(answer, "Coding completion unconfirmed");
+						const view = codingRecord(answer, "Coding completion unconfirmed");
 						if (view.workerId !== claimed.workerId) throw new Error("Coding completion unconfirmed");
 						return;
 					}
@@ -893,6 +1025,52 @@ export class CloudCodingExecutor {
 				// 1. The workspace: the member's machine, the session's NAS folders, pinned base, seeded checkout.
 				let turn = await describe();
 				if (turn.phase !== "preparing") throw new Error("Coding turn is not preparing");
+				const finishBuild = async (
+					buildId: string | null,
+					outcome: "built" | "failed" | "none",
+					extra: {
+						builtTreeSha?: string | null;
+						native?: SurfacePreviewBuiltManifest;
+						errorDetail?: string;
+					} = {},
+				) => {
+					await again("qorpera_complete_surface_preview_build", {
+						...args,
+						p_build_id: buildId,
+						p_outcome: outcome,
+						p_built_tree_sha: extra.builtTreeSha ?? null,
+						p_error_detail: extra.errorDetail ?? null,
+						...(extra.native
+							? {
+									p_manifest_sha256: extra.native.manifestSha256,
+									p_manifest_json: extra.native.manifest,
+									p_file_count: extra.native.fileCount,
+									p_total_bytes: extra.native.totalBytes,
+									p_has_credential_inputs: extra.native.hasCredentialInputs,
+								}
+							: {}),
+					});
+				};
+				const checkBuild = async () =>
+					codingRecord(await again("qorpera_check_surface_preview_build", args), "Preview build check unconfirmed")
+						.state;
+				if (claimed.previewBuilder) {
+					const held = await checkBuild();
+					if (held === "wait") {
+						try {
+							await call("qorpera_defer_coding_session", { ...args, p_reason: "PREVIEW_BUILDS_BUSY" });
+						} catch (deferError) {
+							this.#reported("defer", deferError);
+							return "recovery-required";
+						}
+						return "deferred";
+					}
+					if (held !== "go") {
+						end();
+						await finishBuild(null, "none");
+						return "completed";
+					}
+				}
 				let workspace: CodingWorkspace;
 				try {
 					workspace = await this.#host.prepareWorkspace(claimed, turn, active);
@@ -933,6 +1111,14 @@ export class CloudCodingExecutor {
 					} catch (detachError) {
 						this.#reported("stop", detachError);
 					}
+					if (
+						claimed.previewBuilder &&
+						error.reason === "COMPUTER_HOURS_EXHAUSTED" &&
+						(await checkBuild()) === "none"
+					) {
+						await finishBuild(null, "none");
+						return "completed";
+					}
 					try {
 						await call("qorpera_defer_coding_session", { ...args, p_reason: error.reason });
 					} catch (deferError) {
@@ -941,6 +1127,45 @@ export class CloudCodingExecutor {
 						return "recovery-required";
 					}
 					return "deferred";
+				}
+				if (claimed.previewBuilder) {
+					const begun = codingRecord(
+						await again("qorpera_begin_surface_preview_build", args),
+						"Preview build begin unconfirmed",
+					);
+					if (begun.state === "wait") {
+						end();
+						try {
+							await this.#host.detachSession(claimed, active);
+						} catch (detachError) {
+							this.#reported("stop", detachError);
+						}
+						try {
+							await call("qorpera_defer_coding_session", { ...args, p_reason: "PREVIEW_BUILDS_BUSY" });
+						} catch (deferError) {
+							this.#reported("defer", deferError);
+							return "recovery-required";
+						}
+						return "deferred";
+					}
+					if (begun.state !== "build") {
+						end();
+						await finishBuild(null, "none");
+						return "completed";
+					}
+					const build = parseCodingPreviewBuild(begun.build);
+					await progress({ p_phase: "publishing", p_last_step: CODING_PREVIEW_BUILD_STEP });
+					const result = await this.#host.buildPreview(claimed, build, active);
+					end();
+					if (result.outcome === "built") {
+						await finishBuild(build.buildId, "built", {
+							builtTreeSha: result.builtTreeSha,
+							...(result.native ? { native: result.native } : {}),
+						});
+						return "completed";
+					}
+					await finishBuild(build.buildId, "failed", { errorDetail: result.errorDetail });
+					return "failed";
 				}
 				// 2. The model turn: admitted through the wake bus under the owner's sponsor.
 				// Wake admission never waits for its company's row, and every agent tool
@@ -964,15 +1189,21 @@ export class CloudCodingExecutor {
 							{
 								kind: "step",
 								actor: "executor",
-								body: { text: `Prepared the repository at ${workspace.baseSha.slice(0, 7)}` },
+								body: {
+									text: workspace.baseSha
+										? `Prepared the repository at ${workspace.baseSha.slice(0, 7)}`
+										: "Prepared the surface workspace",
+								},
 							},
 						],
 					});
-					begun = record(
+					begun = codingRecord(
 						await again("qorpera_begin_coding_turn", admission, admitBy),
 						"Coding turn admission unconfirmed",
 					);
-					hours = begun.state === "refused" && begun.reason === "COMPUTER_HOURS_EXHAUSTED";
+					hours =
+						begun.state === "refused" &&
+						(begun.reason === "COMPUTER_HOURS_EXHAUSTED" || begun.reason === "CLAUDE_PARALLEL_LIMIT_REACHED");
 					if (!hours && (begun.workerId !== claimed.workerId || begun.sequence !== claimed.sequence))
 						throw new Error("Coding turn admission unconfirmed");
 				} catch (error) {
@@ -1001,31 +1232,79 @@ export class CloudCodingExecutor {
 				// The turn runs whether or not the executor can read it: a describe that stays lost past its budget is asked
 				// again at the next poll for as long as the lease is renewed, and said once (10 Nov 2026). A lease that can
 				// no longer be renewed ends the turn, as before; so does a refusal, which is the kernel's answer.
-				for (let unread = false; ; ) {
-					await setTimeout(this.#turnPollMs, undefined, { signal: active });
-					try {
-						turn = await describe();
-					} catch (error) {
-						if (active.aborted || error instanceof CodingControlRefused) throw error;
-						if (!unread) this.#reported("watch", error);
-						unread = true;
-						continue;
+				// WHY: Interrupt turn polling immediately when a Realtime wake reports job completion, keeping #turnPollMs as a durable backstop.
+				let wakePending = false;
+				let wakeWaiter: AbortController | undefined;
+				const unsubscribeTurnWake = this.#wake?.subscribe(() => {
+					if (wakeWaiter) {
+						wakeWaiter.abort("wake");
+					} else {
+						wakePending = true;
 					}
-					unread = false;
-					if (turnEnded(turn)) break;
+				});
+				try {
+					for (let unread = false; ; ) {
+						if (wakePending) {
+							wakePending = false;
+							await setTimeout(Math.min(50, this.#turnPollMs), undefined, { signal: active });
+						} else if (this.#wake) {
+							const pause = new AbortController();
+							wakeWaiter = pause;
+							const onActiveAbort = () => pause.abort(active.reason);
+							if (active.aborted) pause.abort(active.reason);
+							else active.addEventListener("abort", onActiveAbort, { once: true });
+							try {
+								await setTimeout(this.#turnPollMs, undefined, { signal: pause.signal });
+							} catch (pauseError) {
+								if (active.aborted) throw pauseError;
+							} finally {
+								wakeWaiter = undefined;
+								active.removeEventListener("abort", onActiveAbort);
+							}
+						} else {
+							await setTimeout(this.#turnPollMs, undefined, { signal: active });
+						}
+						try {
+							turn = await describe();
+						} catch (error) {
+							if (active.aborted || error instanceof CodingControlRefused) throw error;
+							if (!unread) this.#reported("watch", error);
+							unread = true;
+							continue;
+						}
+						unread = false;
+						if (turnEnded(turn)) break;
+					}
+				} finally {
+					unsubscribeTurnWake?.();
 				}
 				// 3. What the harness left behind decides the outcome; prose never does.
 				const submission = turn.submission;
 				if (submission?.kind === "finish" && turn.jobStatus === "completed") {
+					const isSurfaceWorkspace =
+						claimed.workspaceKind === "surface_folder" || claimed.workspaceKind === "surface_ops";
+					if (isSurfaceWorkspace) {
+						end();
+						await complete("succeeded", submission.summary, {
+							p_harness_session_ref: claimed.harnessSessionRef,
+						});
+						return "completed";
+					}
+					const repository = claimed.repository;
+					if (!repository) throw new Error("Coding repository missing");
+					const noChanges =
+						submission.headSha === workspace.baseSha && !claimed.pullRequest && !claimed.surfaceSession;
 					await progress({
 						p_phase: "publishing",
 						// A repository kept in Qorpera has no pull request: its work lands (own code storage), once its checks
 						// passed (step 3). The founder's card reads exactly these words (CODING_LANDING_STEP).
 						p_last_step: claimed.surfaceSession
 							? CODING_STAGING_STEP
-							: claimed.repository.host === "qorpera"
-								? CODING_LANDING_STEP
-								: "Publishing the draft pull request",
+							: noChanges
+								? CODING_NO_CHANGE_STEP
+								: repository.host === "qorpera"
+									? CODING_LANDING_STEP
+									: "Publishing the draft pull request",
 					});
 					const emitCodeChange = async (
 						kind: "landed" | "checks_failed" | "conflict",
@@ -1036,8 +1315,8 @@ export class CloudCodingExecutor {
 								"qorpera_emit_code_change_routine_wakes",
 								{
 									p_environment_id: claimed.environmentId,
-									p_owner: claimed.repository.owner,
-									p_name: claimed.repository.name,
+									p_owner: repository.owner,
+									p_name: repository.name,
 									p_kind: kind,
 									p_event: event,
 								},
@@ -1055,8 +1334,7 @@ export class CloudCodingExecutor {
 						if (active.aborted) throw error;
 						end();
 						if (error instanceof CodingLandConflict) {
-							// Nothing landed: the session merges the default branch itself and finishes again.
-							await complete("failed", landConflict(claimed.repository.baseBranch, error.paths));
+							await complete("failed", landConflict(repository.baseBranch, error.paths, error.messages));
 							await emitCodeChange("conflict", {
 								workerId: claimed.workerId,
 								...(turn.runId ? { parentRunId: turn.runId } : {}),
@@ -1095,6 +1373,14 @@ export class CloudCodingExecutor {
 						// as "the executor stopped responding". The work stays on the session's branch, and every publication
 						// step checks what an earlier one did, so a later finish hands the same commit in again.
 						this.#reported("publish", error);
+						if (
+							error instanceof Error &&
+							(error.message === "CODING_FOLDER_BOUNDARY_HELD:UNSAVED_REFUSED" ||
+								error.message === "CODING_FOLDER_BOUNDARY_HELD:UNSAVED_DENIED")
+						) {
+							await complete("failed", PUBLICATION_FOLDER_REFUSED);
+							return "failed";
+						}
 						await complete("failed", PUBLICATION_UNFINISHED);
 						return "failed";
 					}
@@ -1130,6 +1416,10 @@ export class CloudCodingExecutor {
 											branch: staged.branch,
 											baseSha: staged.baseSha,
 											headSha: staged.headSha,
+											...(staged.affectedPaths && staged.affectedPaths.length > 0
+												? { affectedPaths: [...staged.affectedPaths] }
+												: {}),
+											...(staged.diffStats ? { diffStats: staged.diffStats } : {}),
 										},
 									],
 									p_files_changed: filesChanged,
@@ -1140,7 +1430,7 @@ export class CloudCodingExecutor {
 											{
 												kind: "landed",
 												state: landed.state,
-												branch: claimed.repository.baseBranch,
+												branch: repository.baseBranch,
 												headSha: submission.headSha,
 												mainSha: landed.mainSha,
 											},
@@ -1162,12 +1452,15 @@ export class CloudCodingExecutor {
 							try {
 								const redeploy = await this.#host.autoRedeploy(claimed, landed, signal);
 								if (redeploy) {
-									const config = parseAppDeployConfig(JSON.parse(redeploy.rawConfig));
+									const config = parseAppDeployConfig(JSON.parse(redeploy.rawConfig), {
+										allowRuntimeSecretInjection: redeploy.allowRuntimeSecretInjection === true,
+										allowDatabaseUrlInjection: redeploy.allowDatabaseUrlInjection === true,
+									});
 									await runPostLandAppAutoRedeploy({
 										config,
 										event: {
 											kind: "landed",
-											repo: `${claimed.repository.owner}/${claimed.repository.name}`,
+											repo: `${repository.owner}/${repository.name}`,
 											change: landed.change !== null ? String(landed.change) : landed.mainSha,
 											mainBefore: landed.mainBefore ?? null,
 											mainAfter: landed.mainSha,

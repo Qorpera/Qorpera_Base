@@ -7,7 +7,7 @@ Self-hosted static sites, full-stack/SSR apps, and custom domains (both apex `ex
 | Component | Binary / Config | Role |
 | :--- | :--- | :--- |
 | **Caddy** | `Caddyfile` + `qorpera-web-caddy.service` | Public ports `80`/`443`, HTTP/3 QUIC, On-Demand ACME TLS (Let's Encrypt + ZeroSSL fallback), trusted `X-Qorpera-Client-IP`. |
-| **`qorpera-web-router`** | `crates/qorpera-web-router` + `qorpera-web-router.service` | Content-addressed NVMe/NAS static blob store (`512 MiB` / `10,000` files), zero-DB in-memory routing synced via Postgres `LISTEN qorpera_web_route_changes`, Caddy `ask` gate (`/_internal/tls/allow`), L7 rate limits, private password gate, instant `<50 ms` takedown, hybrid static fast-path, single-flight scale-to-zero wake-on-request, and bounded bidirectional WebSockets (`2048` global, `128` per deployment, `64` per client IP; `300 s` idle cutoff requiring app-level ping/pong for quiet long-lived sockets). |
+| **`qorpera-web-router`** | `crates/qorpera-web-router` + `qorpera-web-router.service` | Content-addressed NVMe/NAS static blob store (`512 MiB` / `10,000` files), zero-DB in-memory routing synced via Postgres `LISTEN qorpera_web_route_changes`, Caddy `ask` gate (`/_internal/tls/allow`), L7 rate limits, a "Not live yet" page (401, no form) for a website that is not public and a password gate only for a site whose snapshot row still has a hash (an app link), read-through of a website's database-stored files (`qorpera_web_edge_site_file`, at most `10 MiB` a file and `4` at once, single-flight, SHA-256 checked before a byte is served or kept), instant `<50 ms` takedown, hybrid static fast-path, single-flight scale-to-zero wake-on-request, and bounded bidirectional WebSockets (`2048` global, `128` per deployment, `64` per client IP; `300 s` idle cutoff requiring app-level ping/pong for quiet long-lived sockets). |
 | **`qorpera-app-host`** | `crates/qorpera-app-host` + `qorpera-app-host.service` + `qorpera-oci-init` | Dedicated unprivileged LXD `qorpera-web-apps` production app slice with native OCI→LXD import, static `qorpera-oci-init` PID-1 (DHCPv4/DNS/signals/USER), zero-downtime blue/green deploys, scale-to-zero cgroup freeze/wake, and ring-buffer log capture. |
 | **Loopback OCI Registry & Builder** | `qorpera-web-registry.service` + `builder-railpack.sh` | Daemonless `buildah` + `crun` OCI builder (Dockerfile or zero-Dockerfile Node/Python) pushing to loopback-only `127.0.0.1:5000` backed by shared Synology NAS `/var/lib/qorpera-web-registry`. |
 | **Kernel Shield** | `nftables-edge.nft` | `SYNPROXY` on ports `80`/`443` plus `qorpera_web_apps_egress` blocking customer app containers from RFC1918 LAN, node hosts, LXD sockets, and sibling tenants. |
@@ -35,6 +35,7 @@ Self-hosted static sites, full-stack/SSR apps, and custom domains (both apex `ex
      "routerInternalUrl": "http://127.0.0.1:8094",
      "controlTokenCredential": "qorpera-web-control-token",
      "appHostInternalUrl": "http://127.0.0.1:8096",
+     "appHostControlTokenCredential": "qorpera-web-control-token",
      "builderScriptPath": "/usr/local/libexec/qorpera-web-hosting/builder-railpack.sh",
      "registryPrefix": "127.0.0.1:5000/qorpera-apps"
    }

@@ -8,10 +8,13 @@ import {
 	type CloudCodingCommandRead,
 	type CloudMachineCommandReceipt,
 	isCloudMachineFolderLost,
+	isRecord,
 	parseCloudCodingCommandRead,
 	parseCloudMachineCommandReceipt,
+	UUID_PATTERN as UUID,
 } from "@qorpera/contracts";
 import { CloudCommandPages } from "./cloud-command-pages.ts";
+import { isValidBase64UrlToken, parseTrustedOrigin } from "./cloud-http-server-kit.ts";
 import { MACHINE_ACCOUNT_FILL_REFUSALS } from "./cloud-machine-account-fill.ts";
 import { MACHINE_CODING_VALUE_REFUSALS } from "./cloud-machine-coding-value.ts";
 import {
@@ -43,9 +46,7 @@ import { type CloudNativeToolBinding, parseCloudNativeToolBinding } from "./clou
 
 /** The machine tools' operation version: receipts and the executor's check both use it. */
 export const CLOUD_MACHINE_TOOL_VERSION = "qorpera.machine-tools/v1";
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const HASH = /^[0-9a-f]{64}$/;
-const TOKEN = /^[A-Za-z0-9_-]{43}$/;
 const REQUEST_LIMIT = 128 * 1024;
 const RESULT_LIMIT = 128 * 1024;
 const ERROR = "Machine command gateway unavailable";
@@ -223,7 +224,7 @@ export function isCloudMemberMachineScreenRefusal(code: unknown): code is CloudM
 	return (CLOUD_MEMBER_MACHINE_SCREEN_REFUSALS as readonly unknown[]).includes(code);
 }
 export function parseCloudMemberMachineScreenPeerRequest(value: unknown): CloudMemberMachineScreenPeerRequest {
-	const input = record(value, ["schema", "useId", "etag"]);
+	const input = closedObject(value, ["schema", "useId", "etag"]);
 	if (
 		input.schema !== CLOUD_MEMBER_MACHINE_SCREEN_HTTP_SCHEMA ||
 		typeof input.useId !== "string" ||
@@ -255,7 +256,7 @@ export function parseCloudMemberMachineScreenAnswer(
 	request: CloudMemberMachineScreenPeerRequest,
 	value: unknown,
 ): CloudMemberMachineScreen {
-	const answer = record(value, ["schema", "useId", "etag", "png"]);
+	const answer = closedObject(value, ["schema", "useId", "etag", "png"]);
 	if (
 		answer.schema !== CLOUD_MEMBER_MACHINE_SCREEN_SCHEMA ||
 		answer.useId !== request.useId ||
@@ -345,7 +346,7 @@ export function cloudMemberMachineActRecord(action: MachineScreenAction): Record
 	return { type: "type", length: [...action.text].length };
 }
 export function parseCloudMemberMachineActPeerRequest(value: unknown): CloudMemberMachineActPeerRequest {
-	const input = record(value, ["schema", "actionId", "action"]);
+	const input = closedObject(value, ["schema", "actionId", "action"]);
 	if (
 		input.schema !== CLOUD_MEMBER_MACHINE_ACT_HTTP_SCHEMA ||
 		typeof input.actionId !== "string" ||
@@ -371,7 +372,7 @@ export function parseCloudMemberMachineActAnswer(
 	request: CloudMemberMachineActPeerRequest,
 	value: unknown,
 ): CloudMemberMachineAct {
-	const answer = record(value, ["schema", "actionId", "exitCode"]);
+	const answer = closedObject(value, ["schema", "actionId", "exitCode"]);
 	if (
 		answer.schema !== CLOUD_MEMBER_MACHINE_ACT_SCHEMA ||
 		answer.actionId !== request.actionId ||
@@ -437,7 +438,7 @@ export function isCloudMemberMachineStartRefusal(code: unknown): code is CloudMe
 	return (CLOUD_MEMBER_MACHINE_START_REFUSALS as readonly unknown[]).includes(code);
 }
 export function parseCloudMemberMachineStartPeerRequest(value: unknown): CloudMemberMachineStartPeerRequest {
-	const input = record(value, ["schema", "startId"]);
+	const input = closedObject(value, ["schema", "startId"]);
 	if (
 		input.schema !== CLOUD_MEMBER_MACHINE_START_HTTP_SCHEMA ||
 		typeof input.startId !== "string" ||
@@ -457,7 +458,7 @@ export function parseCloudMemberMachineStartAnswer(
 	request: CloudMemberMachineStartPeerRequest,
 	value: unknown,
 ): CloudMemberMachineStart {
-	const answer = record(value, ["schema", "startId", "outcome"]);
+	const answer = closedObject(value, ["schema", "startId", "outcome"]);
 	if (
 		answer.schema !== CLOUD_MEMBER_MACHINE_START_SCHEMA ||
 		answer.startId !== request.startId ||
@@ -530,7 +531,7 @@ export function isCloudMemberMachinePointerPosition(x: unknown, y: unknown): boo
 	);
 }
 export function parseCloudMemberMachinePointerPeerRequest(value: unknown): CloudMemberMachinePointerPeerRequest {
-	const input = record(value, ["schema", "passId", "x", "y"]);
+	const input = closedObject(value, ["schema", "passId", "x", "y"]);
 	if (
 		input.schema !== CLOUD_MEMBER_MACHINE_POINTER_HTTP_SCHEMA ||
 		typeof input.passId !== "string" ||
@@ -556,7 +557,7 @@ export function parseCloudMemberMachinePointerAnswer(
 	request: CloudMemberMachinePointerPeerRequest,
 	value: unknown,
 ): CloudMemberMachinePointerMove {
-	const answer = record(value, ["schema", "passId", "moved"]);
+	const answer = closedObject(value, ["schema", "passId", "moved"]);
 	if (
 		answer.schema !== CLOUD_MEMBER_MACHINE_POINTER_SCHEMA ||
 		answer.passId !== request.passId ||
@@ -579,7 +580,7 @@ export interface CloudMemberMachineStreamPeerRequest {
 	readonly epoch: number | null;
 }
 export function parseCloudMemberMachineStreamPeerRequest(value: unknown): CloudMemberMachineStreamPeerRequest {
-	const input = record(value, ["schema", "passId", "epoch"]);
+	const input = closedObject(value, ["schema", "passId", "epoch"]);
 	if (
 		input.schema !== CLOUD_MEMBER_MACHINE_STREAM_HTTP_SCHEMA ||
 		typeof input.passId !== "string" ||
@@ -693,7 +694,137 @@ export function cloudMachineVaultWords(value: unknown): string | undefined {
 		: undefined;
 }
 
-/** Host-side: the fixed gateway to the executor of the machine's node. */
+export const CLOUD_MACHINE_APP_REFUSALS = [
+	"MACHINE_NOT_RUNNING",
+	"MACHINE_NEEDS_COMPANY_VIEW",
+	"COMPANY_MACHINE_FOLDER_HELD",
+	"MACHINE_APP_TARGET_UNHEALTHY",
+	"MACHINE_APP_SPEC_INVALID",
+	"MACHINE_GUEST_LEASE_UNAVAILABLE",
+] as const;
+export type CloudMachineAppRefusalCode = (typeof CLOUD_MACHINE_APP_REFUSALS)[number];
+export class CloudMachineAppRefusal extends Error {
+	readonly code: CloudMachineAppRefusalCode;
+	constructor(code: CloudMachineAppRefusalCode) {
+		super(code);
+		this.code = code;
+	}
+}
+export function isCloudMachineAppRefusal(value: unknown): value is CloudMachineAppRefusalCode {
+	return typeof value === "string" && (CLOUD_MACHINE_APP_REFUSALS as readonly string[]).includes(value);
+}
+
+export interface CloudMachineAppStartInput {
+	readonly receiptId: string;
+	readonly envelope: string;
+	readonly slug: string;
+	readonly command: string;
+	readonly port: number;
+	readonly healthPath?: string;
+	readonly cwd?: string;
+}
+
+export interface CloudMachineAppStartAnswer {
+	readonly schema: "qorpera.machine-app-started/v1";
+	readonly machineId: string;
+	readonly slug: string;
+	readonly unit: string;
+	readonly port: number;
+}
+
+export interface CloudMachineAppStopInput {
+	readonly receiptId: string;
+	readonly envelope: string;
+	readonly slug: string;
+}
+
+export interface CloudMachineAppStopAnswer {
+	readonly schema: "qorpera.machine-app-stopped/v1";
+	readonly slug: string;
+	readonly unit: string;
+}
+
+export interface CloudMachineAppHealthInput {
+	readonly slug: string;
+}
+
+export interface CloudMachineAppHealthAnswer {
+	readonly schema: "qorpera.machine-app-health/v1";
+	readonly slug: string;
+	readonly unit: string;
+	readonly activeState: string;
+	readonly subState: string;
+	readonly restarts: number;
+	readonly port: number | null;
+	readonly healthy: boolean;
+	readonly lastStatus: number | null;
+	readonly lastLatencyMs: number | null;
+	readonly crashSummary: Record<string, unknown> | null;
+}
+
+export interface CloudMachineAppReloadInput {
+	readonly receiptId: string;
+	readonly envelope: string;
+	readonly slug: string;
+	readonly port?: number;
+	readonly healthPath?: string;
+}
+
+export interface CloudMachineAppReloadAnswer {
+	readonly schema: "qorpera.machine-app-reload/v1";
+	readonly slug: string;
+	readonly previousPort: number | null;
+	readonly activePort: number;
+	readonly healthy: boolean;
+	readonly restarted: boolean;
+}
+
+export interface CloudMachineAppLogsInput {
+	readonly slug: string;
+	readonly grep?: string;
+	readonly tail?: number;
+	readonly stream?: "stdout" | "stderr" | "all";
+	readonly since?: string;
+}
+
+export interface CloudMachineAppLogEntry {
+	readonly ts: string;
+	readonly seq: number;
+	readonly stream: "stdout" | "stderr";
+	readonly line: string;
+}
+
+export interface CloudMachineAppLogsAnswer {
+	readonly schema: "qorpera.machine-app-logs/v1";
+	readonly slug: string;
+	readonly lines: readonly CloudMachineAppLogEntry[];
+	readonly totalMatched: number;
+	readonly truncated: boolean;
+	readonly crashSummary: Record<string, unknown> | null;
+}
+
+export type CloudMachineAppOpInput =
+	| Readonly<{ op: "start" } & CloudMachineAppStartInput>
+	| Readonly<{ op: "stop" } & CloudMachineAppStopInput>
+	| Readonly<{ op: "logs" } & CloudMachineAppLogsInput>
+	| Readonly<{ op: "health" } & CloudMachineAppHealthInput>
+	| Readonly<{ op: "reload" } & CloudMachineAppReloadInput>;
+
+export type CloudMachineAppAnswer =
+	| CloudMachineAppStartAnswer
+	| CloudMachineAppStopAnswer
+	| CloudMachineAppLogsAnswer
+	| CloudMachineAppHealthAnswer
+	| CloudMachineAppReloadAnswer;
+
+export type CloudMachineAppHttpRequest = Readonly<{
+	schema: "qorpera.machine-command-http/v1";
+	binding: CloudNativeToolBinding;
+	scope: CloudMachineCommandScope;
+	action: "app";
+	input: CloudMachineAppOpInput;
+}>;
+
 export interface CloudMachineCommandGateway {
 	start(
 		scope: CloudMachineCommandScope,
@@ -729,6 +860,31 @@ export interface CloudMachineCommandGateway {
 		input: CloudMachineScreenInput,
 		signal: AbortSignal,
 	): Promise<CloudMachineScreenAnswer>;
+	appStart?(
+		scope: CloudMachineCommandScope,
+		input: CloudMachineAppStartInput,
+		signal: AbortSignal,
+	): Promise<CloudMachineAppStartAnswer>;
+	appStop?(
+		scope: CloudMachineCommandScope,
+		input: CloudMachineAppStopInput,
+		signal: AbortSignal,
+	): Promise<CloudMachineAppStopAnswer>;
+	appLogs?(
+		scope: CloudMachineCommandScope,
+		input: CloudMachineAppLogsInput,
+		signal: AbortSignal,
+	): Promise<CloudMachineAppLogsAnswer>;
+	appHealth?(
+		scope: CloudMachineCommandScope,
+		input: CloudMachineAppHealthInput,
+		signal: AbortSignal,
+	): Promise<CloudMachineAppHealthAnswer>;
+	appReload?(
+		scope: CloudMachineCommandScope,
+		input: CloudMachineAppReloadInput,
+		signal: AbortSignal,
+	): Promise<CloudMachineAppReloadAnswer>;
 }
 
 /** How long a wake with `wait` stays open at the executor, well inside the gateway's and the client's bounds. */
@@ -744,15 +900,9 @@ export type CloudMachineWakeHttpRequest = Readonly<{
 	input: { wait: boolean };
 }>;
 
-function record(value: unknown, keys: readonly string[]): Record<string, unknown> {
-	if (
-		!value ||
-		typeof value !== "object" ||
-		Array.isArray(value) ||
-		Object.keys(value).sort().join() !== [...keys].sort().join()
-	)
-		throw new Error(ERROR);
-	return value as Record<string, unknown>;
+function closedObject(value: unknown, keys: readonly string[]): Record<string, unknown> {
+	if (!isRecord(value) || Object.keys(value).sort().join() !== [...keys].sort().join()) throw new Error(ERROR);
+	return value;
 }
 /** The first line of a command, for people and notifications (300 characters at most). */
 export function cloudMachineCommandHead(command: string): string {
@@ -760,19 +910,19 @@ export function cloudMachineCommandHead(command: string): string {
 	return head.length > 300 ? `${head.slice(0, 297)}...` : head;
 }
 export function parseCloudMachineCommandHttpRequest(value: unknown, action: string): CloudMachineCommandHttpRequest {
-	const input = record(value, ["schema", "binding", "scope", "action", "input"]);
+	const input = closedObject(value, ["schema", "binding", "scope", "action", "input"]);
 	if (
 		input.schema !== "qorpera.machine-command-http/v1" ||
 		input.action !== action ||
 		!["start", "read", "cancel"].includes(action)
 	)
 		throw new Error(ERROR);
-	const scope = record(input.scope, ["machineId"]);
+	const scope = closedObject(input.scope, ["machineId"]);
 	if (typeof scope.machineId !== "string" || !UUID.test(scope.machineId)) throw new Error(ERROR);
 	const body =
 		action === "read"
 			? { ...parseCloudCodingCommandRead(input.input) }
-			: record(
+			: closedObject(
 					input.input,
 					action === "start" ? ["commandId", "inputSha256", "command", "timeoutMs", "notify"] : ["commandId"],
 				);
@@ -800,9 +950,9 @@ export function parseCloudMachineCommandHttpRequest(value: unknown, action: stri
 	}) as CloudMachineCommandHttpRequest;
 }
 export function parseCloudMachineWakeHttpRequest(value: unknown): CloudMachineWakeHttpRequest {
-	const input = record(value, ["schema", "binding", "scope", "action", "input"]);
-	const scope = record(input.scope, ["machineId"]);
-	const body = record(input.input, ["wait"]);
+	const input = closedObject(value, ["schema", "binding", "scope", "action", "input"]);
+	const scope = closedObject(input.scope, ["machineId"]);
+	const body = closedObject(input.input, ["wait"]);
 	if (
 		input.schema !== "qorpera.machine-command-http/v1" ||
 		input.action !== "wake" ||
@@ -820,9 +970,9 @@ export function parseCloudMachineWakeHttpRequest(value: unknown): CloudMachineWa
 	});
 }
 export function parseCloudMachineCodingValueHttpRequest(value: unknown): CloudMachineCodingValueHttpRequest {
-	const input = record(value, ["schema", "binding", "scope", "action", "input"]);
-	const scope = record(input.scope, ["machineId"]);
-	const body = record(input.input, ["commandId", "envelope"]);
+	const input = closedObject(value, ["schema", "binding", "scope", "action", "input"]);
+	const scope = closedObject(input.scope, ["machineId"]);
+	const body = closedObject(input.input, ["commandId", "envelope"]);
 	if (
 		input.schema !== "qorpera.machine-command-http/v1" ||
 		input.action !== "coding_value" ||
@@ -843,10 +993,245 @@ export function parseCloudMachineCodingValueHttpRequest(value: unknown): CloudMa
 		input: Object.freeze({ commandId: body.commandId, envelope: body.envelope }),
 	});
 }
+const APP_SLUG = /^[a-z0-9][a-z0-9-]{1,46}[a-z0-9]$/;
+const APP_RESPONSE_LIMIT = 131072;
+
+function validAppHealthPath(value: unknown): value is string {
+	return (
+		typeof value === "string" &&
+		(value === "" || (value.startsWith("/") && value.length <= 256 && !/[\x00-\x1f\x7f\s]/.test(value)))
+	);
+}
+
+export function parseCloudMachineAppHttpRequest(value: unknown): CloudMachineAppHttpRequest {
+	const req = closedObject(value, ["schema", "binding", "scope", "action", "input"]);
+	const scope = closedObject(req.scope, ["machineId"]);
+	if (
+		req.schema !== "qorpera.machine-command-http/v1" ||
+		req.action !== "app" ||
+		typeof scope.machineId !== "string" ||
+		!UUID.test(scope.machineId) ||
+		!req.input ||
+		typeof req.input !== "object" ||
+		Array.isArray(req.input)
+	)
+		throw new Error(ERROR);
+	const raw = req.input as Record<string, unknown>;
+	const op = raw.op;
+	const slug = raw.slug;
+	if (typeof slug !== "string" || !APP_SLUG.test(slug)) throw new Error(ERROR);
+	const validReceipt = (rawReceiptId: unknown, rawEnvelope: unknown): { receiptId: string; envelope: string } => {
+		if (
+			typeof rawReceiptId !== "string" ||
+			!UUID.test(rawReceiptId) ||
+			typeof rawEnvelope !== "string" ||
+			!rawEnvelope ||
+			Buffer.byteLength(rawEnvelope) > 65536
+		)
+			throw new Error(ERROR);
+		return { receiptId: rawReceiptId, envelope: rawEnvelope };
+	};
+	let input: CloudMachineAppOpInput;
+	if (op === "start") {
+		const allowed = new Set(["op", "receiptId", "envelope", "slug", "command", "port", "healthPath", "cwd"]);
+		if (Object.keys(raw).some((k) => !allowed.has(k))) throw new Error(ERROR);
+		const receipt = validReceipt(raw.receiptId, raw.envelope);
+		if (
+			typeof raw.command !== "string" ||
+			!raw.command.trim() ||
+			raw.command.includes("\0") ||
+			Buffer.byteLength(raw.command) > 16384 ||
+			Buffer.byteLength(JSON.stringify(raw.command)) > 32768 ||
+			!Number.isInteger(raw.port) ||
+			Number(raw.port) < 1 ||
+			Number(raw.port) > 65535 ||
+			(raw.healthPath !== undefined && !validAppHealthPath(raw.healthPath)) ||
+			(raw.cwd !== undefined &&
+				(typeof raw.cwd !== "string" ||
+					!raw.cwd.startsWith("/") ||
+					raw.cwd.length > 512 ||
+					/[\0\r\n]/.test(raw.cwd)))
+		)
+			throw new Error(ERROR);
+		input = Object.freeze({
+			op: "start",
+			...receipt,
+			slug,
+			command: raw.command,
+			port: Number(raw.port),
+			...(raw.healthPath !== undefined ? { healthPath: raw.healthPath } : {}),
+			...(raw.cwd !== undefined ? { cwd: raw.cwd } : {}),
+		});
+	} else if (op === "stop") {
+		closedObject(raw, ["op", "receiptId", "envelope", "slug"]);
+		input = Object.freeze({ op: "stop", ...validReceipt(raw.receiptId, raw.envelope), slug });
+	} else if (op === "health") {
+		closedObject(raw, ["op", "slug"]);
+		input = Object.freeze({ op: "health", slug });
+	} else if (op === "reload") {
+		const allowed = new Set(["op", "receiptId", "envelope", "slug", "port", "healthPath"]);
+		if (Object.keys(raw).some((k) => !allowed.has(k))) throw new Error(ERROR);
+		const receipt = validReceipt(raw.receiptId, raw.envelope);
+		if (
+			(raw.port !== undefined &&
+				(!Number.isInteger(raw.port) || Number(raw.port) < 1 || Number(raw.port) > 65535)) ||
+			(raw.healthPath !== undefined && !validAppHealthPath(raw.healthPath))
+		)
+			throw new Error(ERROR);
+		input = Object.freeze({
+			op: "reload",
+			...receipt,
+			slug,
+			...(raw.port !== undefined ? { port: Number(raw.port) } : {}),
+			...(raw.healthPath !== undefined ? { healthPath: raw.healthPath } : {}),
+		});
+	} else if (op === "logs") {
+		const allowed = new Set(["op", "slug", "grep", "tail", "stream", "since"]);
+		if (Object.keys(raw).some((k) => !allowed.has(k))) throw new Error(ERROR);
+		if (
+			(raw.grep !== undefined && (typeof raw.grep !== "string" || raw.grep.length > 256)) ||
+			(raw.tail !== undefined && (!Number.isInteger(raw.tail) || Number(raw.tail) < 1 || Number(raw.tail) > 500)) ||
+			(raw.stream !== undefined && raw.stream !== "stdout" && raw.stream !== "stderr" && raw.stream !== "all") ||
+			(raw.since !== undefined &&
+				(typeof raw.since !== "string" || raw.since.length > 64 || Number.isNaN(Date.parse(raw.since))))
+		)
+			throw new Error(ERROR);
+		input = Object.freeze({
+			op: "logs",
+			slug,
+			...(raw.grep !== undefined ? { grep: raw.grep } : {}),
+			...(raw.tail !== undefined ? { tail: Number(raw.tail) } : {}),
+			...(raw.stream !== undefined ? { stream: raw.stream } : {}),
+			...(raw.since !== undefined ? { since: raw.since } : {}),
+		});
+	} else {
+		throw new Error(ERROR);
+	}
+	return Object.freeze({
+		schema: "qorpera.machine-command-http/v1",
+		binding: parseCloudNativeToolBinding(req.binding),
+		scope: Object.freeze({ machineId: scope.machineId }),
+		action: "app",
+		input,
+	});
+}
+
+export function parseCloudMachineAppAnswer(request: CloudMachineAppHttpRequest, value: unknown): CloudMachineAppAnswer {
+	if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(ERROR);
+	const raw = value as Record<string, unknown>;
+	if (raw.slug !== request.input.slug) throw new Error(ERROR);
+	if (request.input.op === "start") {
+		if (
+			raw.schema !== "qorpera.machine-app-started/v1" ||
+			typeof raw.machineId !== "string" ||
+			typeof raw.unit !== "string" ||
+			!Number.isInteger(raw.port)
+		)
+			throw new Error(ERROR);
+		return Object.freeze({
+			schema: "qorpera.machine-app-started/v1",
+			machineId: raw.machineId,
+			slug: request.input.slug,
+			unit: raw.unit,
+			port: Number(raw.port),
+		});
+	}
+	if (request.input.op === "stop") {
+		if (raw.schema !== "qorpera.machine-app-stopped/v1" || typeof raw.unit !== "string") throw new Error(ERROR);
+		return Object.freeze({
+			schema: "qorpera.machine-app-stopped/v1",
+			slug: request.input.slug,
+			unit: raw.unit,
+		});
+	}
+	if (request.input.op === "health") {
+		if (
+			raw.schema !== "qorpera.machine-app-health/v1" ||
+			typeof raw.unit !== "string" ||
+			typeof raw.activeState !== "string" ||
+			typeof raw.subState !== "string" ||
+			!Number.isSafeInteger(raw.restarts) ||
+			(raw.port !== null && !Number.isInteger(raw.port)) ||
+			typeof raw.healthy !== "boolean" ||
+			(raw.lastStatus !== null && !Number.isInteger(raw.lastStatus)) ||
+			(raw.lastLatencyMs !== null && typeof raw.lastLatencyMs !== "number") ||
+			(raw.crashSummary !== null && (typeof raw.crashSummary !== "object" || Array.isArray(raw.crashSummary)))
+		)
+			throw new Error(ERROR);
+		return Object.freeze({
+			schema: "qorpera.machine-app-health/v1",
+			slug: request.input.slug,
+			unit: raw.unit,
+			activeState: raw.activeState,
+			subState: raw.subState,
+			restarts: Number(raw.restarts),
+			port: raw.port === null ? null : Number(raw.port),
+			healthy: raw.healthy,
+			lastStatus: raw.lastStatus === null ? null : Number(raw.lastStatus),
+			lastLatencyMs: raw.lastLatencyMs === null ? null : Number(raw.lastLatencyMs),
+			crashSummary: (raw.crashSummary as Record<string, unknown> | null) ?? null,
+		});
+	}
+	if (request.input.op === "reload") {
+		if (
+			raw.schema !== "qorpera.machine-app-reload/v1" ||
+			(raw.previousPort !== null && !Number.isInteger(raw.previousPort)) ||
+			!Number.isInteger(raw.activePort) ||
+			typeof raw.healthy !== "boolean" ||
+			typeof raw.restarted !== "boolean"
+		)
+			throw new Error(ERROR);
+		return Object.freeze({
+			schema: "qorpera.machine-app-reload/v1",
+			slug: request.input.slug,
+			previousPort: raw.previousPort === null ? null : Number(raw.previousPort),
+			activePort: Number(raw.activePort),
+			healthy: raw.healthy,
+			restarted: raw.restarted,
+		});
+	}
+	if (
+		raw.schema !== "qorpera.machine-app-logs/v1" ||
+		!Array.isArray(raw.lines) ||
+		!Number.isSafeInteger(raw.totalMatched) ||
+		typeof raw.truncated !== "boolean" ||
+		(raw.crashSummary !== null && (typeof raw.crashSummary !== "object" || Array.isArray(raw.crashSummary)))
+	)
+		throw new Error(ERROR);
+	const lines: CloudMachineAppLogEntry[] = [];
+	for (const item of raw.lines) {
+		if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error(ERROR);
+		const entry = item as Record<string, unknown>;
+		if (
+			typeof entry.ts !== "string" ||
+			!Number.isSafeInteger(entry.seq) ||
+			(entry.stream !== "stdout" && entry.stream !== "stderr") ||
+			typeof entry.line !== "string"
+		)
+			throw new Error(ERROR);
+		lines.push(
+			Object.freeze({
+				ts: entry.ts,
+				seq: Number(entry.seq),
+				stream: entry.stream,
+				line: entry.line,
+			}),
+		);
+	}
+	return Object.freeze({
+		schema: "qorpera.machine-app-logs/v1",
+		slug: request.input.slug,
+		lines: Object.freeze(lines),
+		totalMatched: Number(raw.totalMatched),
+		truncated: raw.truncated,
+		crashSummary: (raw.crashSummary as Record<string, unknown> | null) ?? null,
+	});
+}
+
 export function parseCloudMachineAccountFillHttpRequest(value: unknown): CloudMachineAccountFillHttpRequest {
-	const input = record(value, ["schema", "binding", "scope", "action", "input"]);
-	const scope = record(input.scope, ["machineId"]);
-	const body = record(input.input, ["commandId", "envelope", "idempotencyKey"]);
+	const input = closedObject(value, ["schema", "binding", "scope", "action", "input"]);
+	const scope = closedObject(input.scope, ["machineId"]);
+	const body = closedObject(input.input, ["commandId", "envelope", "idempotencyKey"]);
 	if (
 		input.schema !== "qorpera.machine-command-http/v1" ||
 		input.action !== "account_fill" ||
@@ -874,7 +1259,7 @@ export function parseCloudMachineAccountFillAnswer(
 	request: CloudMachineAccountFillHttpRequest,
 	value: unknown,
 ): CloudMachineAccountFillAnswer {
-	const answer = record(value, ["schema", "commandId", "filled"]);
+	const answer = closedObject(value, ["schema", "commandId", "filled"]);
 	if (
 		answer.schema !== CLOUD_MACHINE_ACCOUNT_FILL_SCHEMA ||
 		answer.commandId !== request.input.commandId ||
@@ -892,8 +1277,8 @@ export function parseCloudMachineCodingValueAnswer(
 	request: CloudMachineCodingValueHttpRequest,
 	value: unknown,
 ): CloudMachineCodingValueAnswer {
-	const answer = record(value, ["schema", "commandId", "box"]);
-	const box = record(answer.box, ["schema", "ephemeralPublicKey", "iv", "tag", "ciphertext"]);
+	const answer = closedObject(value, ["schema", "commandId", "box"]);
+	const box = closedObject(answer.box, ["schema", "ephemeralPublicKey", "iv", "tag", "ciphertext"]);
 	if (
 		answer.schema !== CLOUD_MACHINE_CODING_VALUE_SCHEMA ||
 		answer.commandId !== request.input.commandId ||
@@ -907,9 +1292,9 @@ export function parseCloudMachineCodingValueAnswer(
 	});
 }
 export function parseCloudMachineScreenHttpRequest(value: unknown): CloudMachineScreenHttpRequest {
-	const input = record(value, ["schema", "binding", "scope", "action", "input"]);
-	const scope = record(input.scope, ["machineId"]);
-	const body = record(input.input, ["commandId", "envelope", "settleMs", "look"]);
+	const input = closedObject(value, ["schema", "binding", "scope", "action", "input"]);
+	const scope = closedObject(input.scope, ["machineId"]);
+	const body = closedObject(input.input, ["commandId", "envelope", "settleMs", "look"]);
 	if (
 		input.schema !== "qorpera.machine-command-http/v1" ||
 		input.action !== "screen" ||
@@ -947,7 +1332,7 @@ export function parseCloudMachineScreenAnswer(
 	if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(ERROR);
 	const held = "heldBack" in value;
 	const touched = "memberTouched" in value;
-	const answer = record(value, [
+	const answer = closedObject(value, [
 		"schema",
 		"commandId",
 		"header",
@@ -1012,25 +1397,10 @@ export function parseCloudMachineScreenAnswer(
 	});
 }
 function validToken(value: string): boolean {
-	return (
-		TOKEN.test(value) &&
-		Buffer.from(value, "base64url").length === 32 &&
-		Buffer.from(value, "base64url").toString("base64url") === value
-	);
+	return isValidBase64UrlToken(value);
 }
 function origin(value: string, allowLoopback: boolean): string {
-	const url = new URL(value);
-	if (
-		(url.protocol !== "https:" &&
-			!(allowLoopback && url.protocol === "http:" && ["127.0.0.1", "[::1]"].includes(url.hostname))) ||
-		url.username ||
-		url.password ||
-		url.search ||
-		url.hash ||
-		url.pathname !== "/"
-	)
-		throw new Error(ERROR);
-	return url.origin;
+	return parseTrustedOrigin(value, allowLoopback, ERROR);
 }
 /** The receipt answers exactly the request: its machine, its command and, for
  * a start, the command's input digest; a read page stays within its limit. */
@@ -1210,7 +1580,7 @@ export function createHttpCloudMachineCommandGateway(options: {
 							void response.body?.cancel().catch(() => undefined);
 							throw new Error(ERROR);
 						}
-						const answer = record(
+						const answer = closedObject(
 							JSON.parse(
 								new TextDecoder("utf8", { fatal: true }).decode(
 									await readBoundedCloudResponse(response, 4096, requestSignal),
@@ -1416,7 +1786,84 @@ export function createHttpCloudMachineCommandGateway(options: {
 				throw new Error(ERROR);
 			}
 		},
+		appStart: async (scope, input, signal) =>
+			(await postApp(scope, { op: "start", ...input }, signal)) as CloudMachineAppStartAnswer,
+		appStop: async (scope, input, signal) =>
+			(await postApp(scope, { op: "stop", ...input }, signal)) as CloudMachineAppStopAnswer,
+		appLogs: async (scope, input, signal) =>
+			(await postApp(scope, { op: "logs", ...input }, signal)) as CloudMachineAppLogsAnswer,
+		appHealth: async (scope, input, signal) =>
+			(await postApp(scope, { op: "health", ...input }, signal)) as CloudMachineAppHealthAnswer,
+		appReload: async (scope, input, signal) =>
+			(await postApp(scope, { op: "reload", ...input }, signal)) as CloudMachineAppReloadAnswer,
 	});
+
+	async function postApp(
+		scope: CloudMachineCommandScope,
+		input: CloudMachineAppOpInput,
+		signal: AbortSignal,
+	): Promise<CloudMachineAppAnswer> {
+		try {
+			const admitted = parseCloudMachineAppHttpRequest({
+				schema: "qorpera.machine-command-http/v1",
+				binding,
+				scope,
+				action: "app",
+				input,
+			});
+			const body = JSON.stringify(admitted);
+			if (Buffer.byteLength(body) > REQUEST_LIMIT) throw new Error(ERROR);
+			return await withCloudDeadline(
+				async (requestSignal) => {
+					const response = await transport(`${base}/v1/machine-commands/app`, {
+						method: "POST",
+						redirect: "error",
+						signal: requestSignal,
+						headers: {
+							authorization: `Bearer ${options.token}`,
+							"content-type": "application/json",
+							...(options.holder ? { "x-qorpera-identity": options.holder() } : {}),
+						},
+						body,
+					}).catch(() => {
+						throw new CloudMachineCommandUnanswered();
+					});
+					if (response.status >= 500) {
+						void response.body?.cancel().catch(() => undefined);
+						throw new CloudMachineCommandUnanswered();
+					}
+					if (response.status === 409) {
+						const { code } = JSON.parse(
+							new TextDecoder("utf8", { fatal: true }).decode(
+								await readBoundedCloudResponse(response, 4096, requestSignal),
+							),
+						) as { code?: unknown };
+						if (isCloudMachineAppRefusal(code)) throw new CloudMachineAppRefusal(code);
+						throw new Error(ERROR);
+					}
+					if (response.status !== 200) {
+						void response.body?.cancel().catch(() => undefined);
+						throw new Error(ERROR);
+					}
+					return parseCloudMachineAppAnswer(
+						admitted,
+						JSON.parse(
+							new TextDecoder("utf8", { fatal: true }).decode(
+								await readBoundedCloudResponse(response, APP_RESPONSE_LIMIT, requestSignal),
+							),
+						),
+					);
+				},
+				30000,
+				signal,
+			);
+		} catch (error) {
+			if (error instanceof CloudMachineCommandUnanswered || error instanceof CloudRequestTimeoutError)
+				throw new CloudMachineCommandUnanswered();
+			if (error instanceof CloudMachineAppRefusal) throw error;
+			throw new Error(ERROR);
+		}
+	}
 }
 
 /** Sends one of a desktop's messages to a member's sink and gives up the moment `signal` aborts: a browser that stops
@@ -1828,6 +2275,7 @@ export interface CloudMachineCommandServiceOptions {
 	/** machine_screen (20260930708000): authorized in SQL and run on the machine's node, or forwarded there; a refusal
 	 * is a CloudMachineScreenRefusal. */
 	screen?(request: CloudMachineScreenHttpRequest, signal: AbortSignal): Promise<CloudMachineScreenAnswer>;
+	app?(request: CloudMachineAppHttpRequest, signal: AbortSignal): Promise<CloudMachineAppAnswer>;
 	/** A member's look (20260930712000), on the peer listener only: authorized in SQL and looked at on this node; a
 	 * refusal is a CloudMemberMachineScreenRefusal. */
 	memberScreen?(request: CloudMemberMachineScreenPeerRequest, signal: AbortSignal): Promise<CloudMemberMachineScreen>;

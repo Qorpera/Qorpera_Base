@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { SURFACE_KINDS, surfaceFigureOf, surfaceKindFigure } from "../src/app/surface-kinds.ts";
 import { SurfaceRail } from "../src/app/views/surface-rail.ts";
 import { SurfaceView } from "../src/app/views/surface-view.ts";
+import { openMenu } from "../src/ui/context-menu.ts";
 import { DANISH } from "../src/ui/danish/index.ts";
 import {
 	SURFACE_FIGURE_IDS,
@@ -17,6 +18,7 @@ import {
 import {
 	COMPANY,
 	fakeClient,
+	folderContents,
 	PREVIEW_IDS,
 	previewFrame,
 	SESSION,
@@ -68,20 +70,46 @@ describe("surface figures", () => {
 	});
 });
 
+function openFigures(rail: SurfaceRail): HTMLElement {
+	rail.el
+		.querySelector<HTMLElement>('.rail-surface[data-surface-slug="website"]')!
+		.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 20, clientY: 20 }));
+	[...document.querySelectorAll<HTMLElement>(".context-menu-item")]
+		.find((item) => item.textContent?.includes("Figure"))!
+		.click();
+	return document.querySelector<HTMLElement>(".surface-figure-choices")!;
+}
+
 describe("a surface's figure in the rail", () => {
 	afterEach(() => {
 		document.body.replaceChildren();
 		vi.useRealTimers();
 	});
 
-	it("rests or works without error or question animations even when attention is needed, keeping screen-reader words", async () => {
+	it("rests or works without agent attention badges, keeping teammate publish-ask screen-reader words", async () => {
 		const surfaces = [
 			summary(),
 			summary({ id: "s-busy", slug: "shop", title: "Shop", runningSessionCount: 2 }),
 			summary({ id: "s-asks", slug: "mail", title: "Mail", runningSessionCount: 1, needsAttentionCount: 1 }),
-			summary({ id: "s-idle-asks", slug: "inbox", title: "Inbox", runningSessionCount: 0, needsAttentionCount: 1 }),
+			summary({
+				id: "s-idle-asks",
+				slug: "inbox",
+				title: "Inbox",
+				runningSessionCount: 0,
+				needsAttentionCount: 0,
+				publishAsk: {
+					askedByUserId: "99999999-9999-4999-8999-999999999999",
+					askedUserId: "11111111-1111-4111-8111-111111111111",
+					askedAt: "2026-11-26T10:00:00Z",
+					changeCount: 1,
+					status: "open",
+					answeredAt: null,
+				},
+			}),
 		];
-		const store = storeWith(fakeClient({ listSurfaces: vi.fn(async () => surfaces) }));
+		const store = storeWith(fakeClient({ listSurfaces: vi.fn(async () => surfaces) }), {
+			userId: "11111111-1111-4111-8111-111111111111",
+		});
 		await store.load();
 		const rail = new SurfaceRail(store, COMPANY, new AbortController().signal);
 		document.body.append(rail.el);
@@ -97,7 +125,7 @@ describe("a surface's figure in the rail", () => {
 		expect(state("mail")).toContain("is-working");
 		expect(state("mail")).not.toContain("is-attention");
 		expect(row("mail").querySelector(".surface-figure-ask")).toBeNull();
-		expect(said("mail")).toBe("Needs your attention");
+		expect(said("mail")).toBe("Working");
 		expect(state("inbox")).toContain("is-rest");
 		expect(state("inbox")).not.toContain("is-attention");
 		expect(row("inbox").querySelector(".surface-figure-ask")).toBeNull();
@@ -129,6 +157,105 @@ describe("a surface's figure in the rail", () => {
 		expect(store.state.surfaces[0]?.icon).toBe("figure:shop");
 		rail.update("website");
 		expect(rail.el.querySelector(".rail-surface .surface-figure")?.getAttribute("data-figure")).toBe("shop");
+		store.dispose();
+	});
+
+	it("shows a hovered figure on the row at once and puts the saved one back when the pointer leaves", async () => {
+		const setSurfaceFigure = vi.fn(async (_id: string, figure: string) => summary({ icon: `figure:${figure}` }));
+		const store = storeWith(fakeClient({ setSurfaceFigure }));
+		await store.load();
+		const rail = new SurfaceRail(store, COMPANY, new AbortController().signal);
+		document.body.append(rail.el);
+		rail.update("website");
+		const art = () =>
+			rail.el.querySelector<HTMLElement>('.rail-surface[data-surface-slug="website"] .surface-figure')!;
+		const choices = openFigures(rail);
+		const hover = (figure: string) =>
+			choices.querySelector(`[data-figure="${figure}"]`)!.dispatchEvent(new MouseEvent("pointerenter"));
+
+		hover("shop");
+		expect(art().dataset.figure).toBe("shop");
+		expect(art().querySelector("img")?.getAttribute("loading")).toBe("eager");
+		expect(art().querySelector("img")?.getAttribute("decoding")).toBe("sync");
+		hover("jar");
+		expect(art().dataset.figure).toBe("jar");
+		rail.update("website");
+		expect(art().dataset.figure).toBe("jar");
+		choices.dispatchEvent(new MouseEvent("pointerleave"));
+		expect(art().dataset.figure).toBe("browser");
+
+		hover("shop");
+		openMenu()?.close();
+		expect(art().dataset.figure).toBe("browser");
+		expect(setSurfaceFigure).not.toHaveBeenCalled();
+		expect(store.state.surfaces[0]?.icon).toBe(summary().icon);
+		store.dispose();
+	});
+
+	it("keeps a picked figure on the row while it saves and puts the old one back when the save fails", async () => {
+		let fail!: (reason: Error) => void;
+		const answer = new Promise<never>((_resolve, reject) => {
+			fail = reject;
+		});
+		const setSurfaceFigure = vi.fn(() => answer);
+		const store = storeWith(fakeClient({ setSurfaceFigure }));
+		await store.load();
+		const rail = new SurfaceRail(store, COMPANY, new AbortController().signal);
+		document.body.append(rail.el);
+		rail.update("website");
+		const shown = () =>
+			rail.el.querySelector<HTMLElement>('.rail-surface[data-surface-slug="website"] .surface-figure')?.dataset
+				.figure;
+
+		openFigures(rail).querySelector<HTMLElement>('[data-figure="shop"]')!.click();
+		expect(openMenu()).toBeUndefined();
+		expect(shown()).toBe("shop");
+		rail.update("website");
+		expect(shown()).toBe("shop");
+
+		fail(new Error("offline"));
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(shown()).toBe("browser");
+		store.dispose();
+	});
+
+	it("saves the last figure picked when a second pick lands while the first is saving", async () => {
+		const answers: ((surface: ReturnType<typeof summary>) => void)[] = [];
+		const setSurfaceFigure = vi.fn(
+			(_id: string, _figure: string) =>
+				new Promise<ReturnType<typeof summary>>((resolve) => {
+					answers.push(resolve);
+				}),
+		);
+		const store = storeWith(fakeClient({ setSurfaceFigure }));
+		await store.load();
+		const rail = new SurfaceRail(store, COMPANY, new AbortController().signal);
+		document.body.append(rail.el);
+		rail.update("website");
+		const shown = () =>
+			rail.el.querySelector<HTMLElement>('.rail-surface[data-surface-slug="website"] .surface-figure')?.dataset
+				.figure;
+		const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+		openFigures(rail).querySelector<HTMLElement>('[data-figure="shop"]')!.click();
+		const again = openFigures(rail);
+		expect(again.querySelector('[aria-checked="true"]')?.getAttribute("data-figure")).toBe("shop");
+		again.querySelector<HTMLElement>('[data-figure="jar"]')!.click();
+		expect(shown()).toBe("jar");
+		expect(setSurfaceFigure).toHaveBeenCalledTimes(1);
+
+		answers[0]!(summary({ icon: "figure:shop" }));
+		await settle();
+		rail.update("website");
+		expect(shown()).toBe("jar");
+		expect(setSurfaceFigure).toHaveBeenLastCalledWith(SURFACE, "jar");
+
+		answers[1]!(summary({ icon: "figure:jar" }));
+		await settle();
+		rail.update("website");
+		expect(shown()).toBe("jar");
+		expect(store.state.surfaces[0]?.icon).toBe("figure:jar");
+		expect(setSurfaceFigure).toHaveBeenCalledTimes(2);
 		store.dispose();
 	});
 
@@ -237,7 +364,7 @@ describe("a surface's figure in the rail", () => {
 		const site = summary({ activeSessionCount: 1 });
 		const mintPreviewPass = vi.fn();
 		const setPreviewSelection = vi.fn();
-		const loadCloudFiles = vi.fn(async () => ({}));
+		const loadCloudFiles = vi.fn(async () => folderContents({}));
 		const getSurfaceWorkspace = vi.fn(async (id: string) =>
 			id === site.id
 				? workspace([session(["staged"])], {
@@ -270,7 +397,7 @@ describe("a surface's figure in the rail", () => {
 
 		const website = () => rail.el.querySelector<HTMLElement>('.rail-surface[data-surface-slug="website"]')!;
 		expect(getSurfaceWorkspace).toHaveBeenCalledTimes(1);
-		expect(getSurfaceWorkspace).toHaveBeenCalledWith(site.id);
+		expect(getSurfaceWorkspace).toHaveBeenCalledWith(site.id, expect.any(AbortSignal));
 		expect(mintPreviewPass).not.toHaveBeenCalled();
 		expect(setPreviewSelection).not.toHaveBeenCalled();
 		expect(loadCloudFiles).not.toHaveBeenCalled();
@@ -302,7 +429,7 @@ describe("a surface's figure in the rail", () => {
 		);
 		await store.load();
 		await store.openSurface("mail");
-		const rail = new SurfaceRail(store, COMPANY, new AbortController().signal);
+		const rail = new SurfaceRail(store, COMPANY, new AbortController().signal, undefined, undefined, () => "live");
 		document.body.append(rail.el);
 		rail.update("mail");
 		await vi.advanceTimersByTimeAsync(0);
@@ -392,9 +519,8 @@ describe("a surface's figure in the rail", () => {
 		const view = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, "website");
 		document.body.append(view.el);
 		view.update();
-		const agent = view.el.querySelector<HTMLButtonElement>(`.surface-bar-agent[data-session="${SESSION}"]`)!;
-		expect(agent.classList.contains("is-highlighted")).toBe(true);
-		agent.click();
+		expect(view.el.querySelector(".surface-bar .surface-crew")).toBeNull();
+		view.el.querySelector<HTMLButtonElement>(`[data-act="focus-session"][data-session="${SESSION}"]`)!.click();
 		expect(store.state.highlight).toBeUndefined();
 		expect(store.state.drawer?.sessionId).toBe(SESSION);
 		rail.update("website");

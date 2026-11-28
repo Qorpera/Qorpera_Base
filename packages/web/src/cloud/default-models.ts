@@ -1,8 +1,14 @@
 import { readBoundedCloudResponse } from "@qorpera/cloud-client/cloud-request";
 import { withScopedCloudDeadline } from "./abort-scope.ts";
 import { type Cloud, CloudRpcError } from "./client.ts";
-import { boundedInteger, CloudShapeError, nonEmptyString, record, UUID_PATTERN } from "./parse.ts";
-import { EFFORTS_BEFORE_LIST, modelProvider, PROVIDER_EFFORTS, type SessionEffort } from "./session-model.ts";
+import { boundedInteger, CloudShapeError, cloudRecord, nonEmptyString, UUID_PATTERN } from "./parse.ts";
+import {
+	EFFORTS_BEFORE_LIST,
+	modelProvider,
+	PROVIDER_EFFORTS,
+	type SessionEffort,
+	type SessionProvider,
+} from "./session-model.ts";
 
 export class DefaultModelsStaleError extends Error {
 	constructor(message = "Default model settings changed elsewhere.") {
@@ -18,17 +24,91 @@ export class DefaultModelsUnavailableError extends Error {
 	}
 }
 
+export const VOICE_MODELS = [
+	{ id: "gemini-3.8-flash-tts", name: "Gemini 3.8 Flash TTS", provider: "google" },
+	{ id: "gemini-3.8-flash-lite-tts", name: "Gemini 3.8 Flash-Lite TTS", provider: "google" },
+	{ id: "chatgpt-voice", name: "ChatGPT Voice", provider: "openai" },
+] as const satisfies ReadonlyArray<{ id: string; name: string; provider: SessionProvider }>;
+
+export const GEMINI_VOICE_PROFILES = [
+	"Charon",
+	"Kore",
+	"Puck",
+	"Zephyr",
+	"Aoede",
+	"Fenrir",
+	"Leda",
+	"Orus",
+	"Callirrhoe",
+	"Autonoe",
+	"Enceladus",
+	"Iapetus",
+	"Umbriel",
+	"Algieba",
+	"Despina",
+	"Erinome",
+	"Algenib",
+	"Rasalgethi",
+	"Laomedeia",
+	"Achernar",
+	"Alnilam",
+	"Schedar",
+	"Gacrux",
+	"Pulcherrima",
+	"Achird",
+	"Zubenelgenubi",
+	"Vindemiatrix",
+	"Sadachbia",
+	"Sadaltager",
+	"Sulafat",
+] as const;
+
+export const CHATGPT_VOICE_PROFILES = [
+	"cove",
+	"juniper",
+	"maple",
+	"spruce",
+	"ember",
+	"vale",
+	"breeze",
+	"arbor",
+	"sol",
+] as const;
+
+export function voiceModelName(modelId: string): string {
+	return VOICE_MODELS.find((model) => model.id === modelId)?.name ?? modelId;
+}
+
+export const IMAGE_MODELS = [
+	{ id: "gemini-3-pro-image", name: "Gemini 3 Pro Image", provider: "google" },
+	{ id: "chatgpt-image", name: "ChatGPT Image", provider: "openai" },
+] as const satisfies ReadonlyArray<{ id: string; name: string; provider: SessionProvider }>;
+
+export function imageModelName(modelId: string): string {
+	return IMAGE_MODELS.find((model) => model.id === modelId)?.name ?? modelId;
+}
+
 export interface MemberDefaultModels {
 	conversationModel: string;
 	conversationEffort: SessionEffort;
 	codingModel: string;
 	codingEffort: SessionEffort;
+	voiceModel: string;
+	voiceName: string;
+	imageModel: string;
 	storedConversationModel: string | null;
 	storedCodingModel: string | null;
+	storedVoiceModel: string | null;
+	storedVoiceName: string | null;
+	storedImageModel: string | null;
 	conversationModels: readonly string[];
 	codingModels: readonly string[];
+	voiceModels: readonly string[];
+	imageModels: readonly string[];
+	imageModelSupported?: boolean;
 	conversationEfforts: Readonly<Record<string, readonly SessionEffort[]>>;
 	codingEfforts: Readonly<Record<string, readonly SessionEffort[]>>;
+	voiceProfiles: Readonly<Record<string, readonly string[]>>;
 	version: number;
 }
 
@@ -37,6 +117,9 @@ export interface MemberDefaultModelsUpdate {
 	conversationEffort?: SessionEffort;
 	codingModel?: string;
 	codingEffort?: SessionEffort;
+	voiceModel?: string;
+	voiceName?: string;
+	imageModel?: string;
 	expectedVersion: number;
 }
 
@@ -83,7 +166,7 @@ function parseModelList(value: unknown, label: string): readonly string[] {
 }
 
 function parseEffortMap(value: unknown, label: string): Readonly<Record<string, readonly SessionEffort[]>> {
-	const input = record(value, label);
+	const input = cloudRecord(value, label);
 	const entries = Object.entries(input);
 	if (entries.length > 32) throw new CloudShapeError(label);
 	const out: Record<string, readonly SessionEffort[]> = {};
@@ -98,6 +181,26 @@ function parseEffortMap(value: unknown, label: string): Readonly<Record<string, 
 			if (!efforts.includes(effort)) efforts.push(effort);
 		}
 		out[modelId] = efforts;
+	}
+	return out;
+}
+
+function parseVoiceProfileMap(value: unknown, label: string): Readonly<Record<string, readonly string[]>> {
+	const input = cloudRecord(value, label);
+	const entries = Object.entries(input);
+	if (entries.length > 32) throw new CloudShapeError(label);
+	const out: Record<string, readonly string[]> = {};
+	for (const [modelId, list] of entries) {
+		nonEmptyString(modelId, label, 128);
+		if (!Array.isArray(list) || list.length === 0 || list.length > 64) {
+			throw new CloudShapeError(label);
+		}
+		const voices: string[] = [];
+		for (const item of list) {
+			const voice = nonEmptyString(item, label, 128);
+			if (!voices.includes(voice)) voices.push(voice);
+		}
+		out[modelId] = voices;
 	}
 	return out;
 }
@@ -126,22 +229,42 @@ export function defaultModelEfforts(
 	return kind === "coding" ? CODING_EFFORTS_BEFORE_LIST[provider] : EFFORTS_BEFORE_LIST[provider];
 }
 
+export function defaultVoiceProfiles(state: MemberDefaultModels | undefined, modelId: string): readonly string[] {
+	const listed = state?.voiceProfiles[modelId];
+	if (listed && listed.length > 0) return listed;
+	if (modelId === "gemini-3.8-flash-tts" || modelId === "gemini-3.8-flash-lite-tts") return GEMINI_VOICE_PROFILES;
+	if (modelId === "chatgpt-voice") return CHATGPT_VOICE_PROFILES;
+	return [];
+}
+
 export function parseMemberDefaultModels(value: unknown): MemberDefaultModels {
-	const input = record(value, "default models");
+	const input = cloudRecord(value, "default models");
 	if (input.schema !== "qorpera.member-default-models/v1") {
 		throw new CloudShapeError("default models");
 	}
+	const hasImageFields =
+		input.imageModel !== undefined || input.storedImageModel !== undefined || input.imageModels !== undefined;
 	return {
 		conversationModel: nonEmptyString(input.conversationModel, "conversation default model", 128),
 		conversationEffort: parseEffort(input.conversationEffort, "conversation default effort"),
 		codingModel: nonEmptyString(input.codingModel, "coding default model", 128),
 		codingEffort: parseEffort(input.codingEffort, "coding default effort"),
+		voiceModel: nonEmptyString(input.voiceModel, "voice default model", 128),
+		voiceName: nonEmptyString(input.voiceName, "voice default profile", 128),
+		imageModel: hasImageFields ? nonEmptyString(input.imageModel, "image default model", 128) : "chatgpt-image",
 		storedConversationModel: parseOptionalModel(input.storedConversationModel, "stored conversation model"),
 		storedCodingModel: parseOptionalModel(input.storedCodingModel, "stored coding model"),
+		storedVoiceModel: parseOptionalModel(input.storedVoiceModel, "stored voice model"),
+		storedVoiceName: parseOptionalModel(input.storedVoiceName, "stored voice profile"),
+		storedImageModel: hasImageFields ? parseOptionalModel(input.storedImageModel, "stored image model") : null,
 		conversationModels: parseModelList(input.conversationModels, "conversation models"),
 		codingModels: parseModelList(input.codingModels, "coding models"),
+		voiceModels: parseModelList(input.voiceModels, "voice models"),
+		imageModels: hasImageFields ? parseModelList(input.imageModels, "image models") : ["chatgpt-image"],
+		imageModelSupported: hasImageFields,
 		conversationEfforts: parseEffortMap(input.conversationEfforts, "conversation model efforts"),
 		codingEfforts: parseEffortMap(input.codingEfforts, "coding model efforts"),
+		voiceProfiles: parseVoiceProfileMap(input.voiceProfiles, "voice model profiles"),
 		version: boundedInteger(input.version, "default models version", 0, Number.MAX_SAFE_INTEGER),
 	};
 }
@@ -249,6 +372,8 @@ export function createWebDefaultModels(
 			if (!Number.isSafeInteger(update.expectedVersion) || update.expectedVersion < 0) {
 				throw new Error("Invalid default models version.");
 			}
+			const hasVoicePatch = update.voiceModel !== undefined || update.voiceName !== undefined;
+			const hasImagePatch = update.imageModel !== undefined;
 			const raw = await rpc(
 				"qorpera_set_member_default_models",
 				{
@@ -258,6 +383,13 @@ export function createWebDefaultModels(
 					p_coding_model: update.codingModel ?? null,
 					p_coding_effort: update.codingEffort ?? null,
 					p_expected_version: update.expectedVersion,
+					...(hasVoicePatch
+						? {
+								p_voice_model: update.voiceModel ?? null,
+								p_voice_name: update.voiceName ?? null,
+							}
+						: {}),
+					...(hasImagePatch ? { p_image_model: update.imageModel ?? null } : {}),
 				},
 				signal,
 			);

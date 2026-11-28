@@ -4,7 +4,7 @@ import { cloudFileBytesSha256 } from "@qorpera/cloud-client/cloud-file-bytes";
 import { writeRoutineFile } from "@qorpera/cloud-client/company-state-files";
 import { CloudSurfacesClient } from "@qorpera/cloud-client/surfaces";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mountApplication } from "../src/app/application.ts";
+import { linkedCompanyDatabaseNames, mountApplication } from "../src/app/application.ts";
 import { AuthController } from "../src/app/auth.ts";
 import { CompanyController } from "../src/app/company.ts";
 import { takeWantedDataList } from "../src/app/data-page.ts";
@@ -12,6 +12,7 @@ import { tellAgent } from "../src/app/tell-agent.ts";
 import { HubController, renderHub } from "../src/app/views/hub.ts";
 import { pageNoteCard } from "../src/app/views/page-note.ts";
 import { renderRail } from "../src/app/views/shell.ts";
+import { SITE_DOOR_PASS, SITE_DOOR_READY, SITE_DOOR_SHOWN } from "../src/app/views/site-view.ts";
 import { CloudRpcError, describeError } from "../src/cloud/client.ts";
 import { WebCompanyFiles } from "../src/cloud/company-files.ts";
 import type { HostedCompanyOrganization } from "../src/cloud/organization.ts";
@@ -24,6 +25,7 @@ import { PAGE_READY } from "../src/ui/page-frame.ts";
 import { setLanguagePreference } from "../src/ui/preferences.ts";
 import {
 	deferred,
+	event,
 	fixture,
 	id,
 	placeholderLabel,
@@ -32,12 +34,22 @@ import {
 	session,
 	settle,
 	staff,
+	stubFigureMotion,
 	team,
 	userA,
 	userB,
 	visibleText,
 } from "./fixtures.ts";
 import { folderFake } from "./folder-fake.ts";
+import {
+	PREVIEW_IDS,
+	previewFrame,
+	session as surfaceSession,
+	summary as surfaceSummary,
+	workspace as surfaceWorkspace,
+	VALID_PASS,
+} from "./surface-fixtures.ts";
+import "./register-lazy.ts";
 
 let dispose: (() => void) | undefined;
 beforeEach(() => {
@@ -120,7 +132,7 @@ function withInterfacesTab(f: ReturnType<typeof mounted>): void {
 		if (name !== "qorpera_member_interface_pages") throw new Error("Unexpected RPC");
 		const pages = [
 			{ page: "mailbox", on: false },
-			{ page: "members", on: true },
+			{ page: "bank", on: true },
 		];
 		return { schema: "qorpera.member-interface-pages/v1", pages, mayChange: true };
 	});
@@ -232,49 +244,26 @@ describe("account and route ownership", () => {
 		expect(f.root.querySelector("textarea")!.value).toBe("");
 		expect(f.root.textContent).toContain("First message");
 	});
-	it("keeps a new compose send authorized when an older compose finishes loading its transcript", async () => {
+	it("navigates from new compose immediately once the post succeeds without waiting for transcript reload", async () => {
 		const f = mounted(`#/c/${profileA.profileId}/new`);
 		vi.mocked(f.api.listSessions).mockResolvedValue([{ ...session, staffAgentId: staff.id }]);
 		const send = executionTransport();
 		const events = deferred<Awaited<ReturnType<typeof f.api.readSessionEvents>>>();
 		vi.mocked(f.api.readSessionEvents).mockReturnValueOnce(events.promise);
 		await draw();
-		const submit = (text: string) => {
-			f.root.querySelector<HTMLElement>(`[data-choice="${staff.id}"]`)!.click();
-			const input = f.root.querySelector("textarea")!;
-			input.value = text;
-			input.dispatchEvent(new Event("input"));
-			f.root.querySelector<HTMLButtonElement>('[aria-label="Send message"]')!.click();
-		};
-		submit("First accepted message");
+		f.root.querySelector<HTMLElement>(`[data-choice="${staff.id}"]`)!.click();
+		const input = f.root.querySelector("textarea")!;
+		input.value = "First accepted message";
+		input.dispatchEvent(new Event("input"));
+		f.root.querySelector<HTMLButtonElement>('[aria-label="Send message"]')!.click();
 		await draw();
 		await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
 		await draw();
-		expect(f.api.readSessionEvents).toHaveBeenCalledTimes(1);
-		expect(location.hash).toBe(`#/c/${profileA.profileId}/new`);
-
-		// Leave the accepted send waiting for its transcript and start another
-		// compose for the same session, so session identity cannot distinguish them.
-		location.hash = `#/c/${profileA.profileId}/file`;
-		await draw();
-		location.hash = `#/c/${profileA.profileId}/new`;
-		await draw();
-		const original = await f.cloud.supabase.auth.getSession();
-		const token = deferred<typeof original>();
-		vi.mocked(f.cloud.supabase.auth.getSession).mockResolvedValueOnce(original).mockReturnValueOnce(token.promise);
-		submit("Second message");
-		await draw();
-		expect(send).toHaveBeenCalledTimes(1);
+		expect(location.hash).toBe(`#/c/${profileA.profileId}/chat/${session.sessionId}`);
+		expect(f.root.textContent).toContain("First accepted message");
 		events.resolve([]);
 		await draw();
-		expect(location.hash).toBe(`#/c/${profileA.profileId}/new`);
-		token.resolve(original);
-		await draw();
-		await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(2));
-		await draw();
-		expect(location.hash).toBe(`#/c/${profileA.profileId}/chat/${session.sessionId}`);
 		expect(f.root.querySelector("textarea")!.value).toBe("");
-		expect(f.root.textContent).toContain("Second message");
 		expect(f.root.textContent).not.toContain("Cloud execution could not be confirmed");
 	});
 	it("retries an uncertain product send with the same input identity and preserves its draft", async () => {
@@ -311,15 +300,9 @@ describe("account and route ownership", () => {
 		const send = executionTransport();
 		await draw();
 		const { button } = await drafted(f.root, "Private draft");
-		// A click first checks the account again, then writes. Token reads are
-		// held back only once that check has read the accounts, so it is the
-		// write that waits on the token when the change happens. The usage
-		// refresh also reads the accounts; it is over before the click.
 		const calls = (method: string) =>
 			vi.mocked(fetch).mock.calls.filter(([input]) => String(input).endsWith(`/${method}`)).length;
-		const accountReads = () => calls("qorpera_list_member_native_execution_connections");
 		const selections = calls("qorpera_select_member_session_account");
-		const checked = accountReads() + 1;
 		const getSession = vi.mocked(f.cloud.supabase.auth.getSession);
 		const current = getSession.getMockImplementation()!;
 		const original = await getSession();
@@ -327,14 +310,14 @@ describe("account and route ownership", () => {
 		let holding = true;
 		let held = 0;
 		getSession.mockImplementation(() => {
-			if (!holding || accountReads() < checked) return current();
+			if (!holding) return current();
 			held++;
 			return token.promise;
 		});
 		button.click();
 		for (let turn = 0; turn < 10 && !held; turn++) await settle();
 		expect(held).toBe(1);
-		expect(calls("qorpera_select_member_session_account")).toBe(selections + 1);
+		expect(calls("qorpera_select_member_session_account")).toBe(selections);
 		expect(send).not.toHaveBeenCalled();
 		holding = false;
 		if (change === "route") history.replaceState(null, "", "/#/account");
@@ -2128,9 +2111,17 @@ describe("a ChatGPT plan's first-routine card in the app", () => {
 		return { ...f, calls, commits };
 	}
 	const card = () => document.querySelector(".company-notices .company-notice p")?.textContent;
+	const openAccountSettings = () => {
+		document.querySelector<HTMLButtonElement>(".account-trigger")!.click();
+		expect(document.querySelector('[data-account-action="settings"] .account-count')?.textContent).toBe("1");
+		document.querySelector<HTMLButtonElement>('[data-account-action="settings"]')!.click();
+	};
 
-	it("asks the signed-in member about their own routine, and an owner's Turn on starts it", async () => {
+	it("asks the signed-in member about their own routine in Settings, and an owner's Turn on starts it", async () => {
 		const f = planApp();
+		await vi.waitFor(() => expect(document.querySelector(".account-health-dot")).not.toBeNull(), { timeout: 3000 });
+		expect(card()).toBeUndefined();
+		openAccountSettings();
 		await vi.waitFor(() => expect(card()).toContain("Morning brief can run while you're away."), { timeout: 3000 });
 		expect(f.calls).toContain("qorpera_record_chatgpt_plan_routine_offer");
 		document.querySelector<HTMLButtonElement>('[data-action="turn-on-plan"]')!.click();
@@ -2153,6 +2144,9 @@ describe("a ChatGPT plan's first-routine card in the app", () => {
 
 	it("turns the plan on for a member who does not save routines, and says to ask the agent", async () => {
 		const f = planApp({ ...team.capabilities, authorize: false });
+		await vi.waitFor(() => expect(document.querySelector(".account-health-dot")).not.toBeNull(), { timeout: 3000 });
+		expect(card()).toBeUndefined();
+		openAccountSettings();
 		await vi.waitFor(() => expect(card()).toContain("Morning brief can run while you're away."), { timeout: 3000 });
 		document.querySelector<HTMLButtonElement>('[data-action="turn-on-plan"]')!.click();
 		await vi.waitFor(
@@ -2315,5 +2309,936 @@ describe("the rail's line under an idle agent's name in the app", () => {
 		expect(seen?.aborted).toBe(false);
 		stop();
 		expect(seen?.aborted).toBe(true);
+	});
+});
+
+describe("a new website's first publish in the app", () => {
+	const SITE_ID = id(91);
+	const ADDRESS_HOST = "thetaband-go-live-test.qorpera.site";
+	const siteRow = {
+		schema: "qorpera.company-site/v1",
+		id: SITE_ID,
+		slug: "thetaband",
+		title: "Go live test",
+		kind: "files",
+		url: "https://sites.qorpera.com/thetaband/",
+		state: "live",
+		source: "code/thetaband",
+		files: 1,
+		bytes: 10,
+		publishedAt: null,
+		publishedBy: null,
+		createdAt: "2026-11-24T00:00:00Z",
+		passwordChangedAt: "2026-11-24T00:00:00Z",
+		machine: null,
+		port: null,
+	};
+
+	async function firstPublish() {
+		const hosting = { fails: false };
+		surfacesOn();
+		let current = surfaceSummary({
+			title: "Go live test",
+			siteSlug: "thetaband",
+			liveUrl: `https://${ADDRESS_HOST}`,
+			publishStatus: "publishing",
+			activeSessionCount: 1,
+			runningSessionCount: 0,
+			pendingChangeCount: 0,
+		});
+		vi.spyOn(CloudSurfacesClient.prototype, "listSurfaces").mockImplementation(async () => [current]);
+		vi.spyOn(CloudSurfacesClient.prototype, "getSurfaceWorkspace").mockImplementation(async () =>
+			surfaceWorkspace([], { surface: current }),
+		);
+		let listed: unknown[] = [];
+		const f = mounted(`#/c/${profileA.profileId}`);
+		vi.mocked(f.cloud.rpc).mockImplementation(async (name: string) => {
+			if (name === "qorpera_list_company_sites") return listed;
+			if (name === "qorpera_company_site_access") return { schema: "qorpera.company-site-access/v1", sites: [] };
+			if (name === "qorpera_company_site_hosting") {
+				if (hosting.fails) throw new Error("offline");
+				return {
+					schema: "qorpera.company-site-hosting/v1",
+					hostsDomain: "qorpera.com",
+					hostsEnabled: true,
+					publicEnabled: true,
+					domainsEnabled: true,
+					sites: [
+						{
+							siteId: SITE_ID,
+							slug: "thetaband",
+							isPublic: false,
+							deploymentKind: "static",
+							storageMode: "db",
+							domains: [],
+						},
+					],
+				};
+			}
+			throw new Error("Unexpected RPC");
+		});
+		const count = (name: string) => vi.mocked(f.cloud.rpc).mock.calls.filter(([method]) => method === name).length;
+		const line = () =>
+			f.root.querySelector('.rail-surface[data-surface-slug="website"] .rail-surface-sub')?.textContent ?? null;
+		await draw();
+		await draw();
+		await draw();
+		await vi.advanceTimersByTimeAsync(2_000);
+		await draw();
+		expect(count("qorpera_list_company_sites")).toBe(1);
+		expect(count("qorpera_company_site_hosting")).toBe(0);
+
+		listed = [siteRow];
+		current = { ...current, publishStatus: "idle", liveHeadSha: "a1b2c3", activeSessionCount: 0 };
+		await vi.advanceTimersByTimeAsync(2_000);
+		await draw();
+		await draw();
+		await vi.advanceTimersByTimeAsync(5_000);
+		await draw();
+		return { count, line, hosting };
+	}
+
+	it("reads the site list and whether the site is public once more when the first publish ends, and the rail says Not live yet", async () => {
+		const { count, line } = await firstPublish();
+		expect(count("qorpera_list_company_sites")).toBe(2);
+		expect(count("qorpera_company_site_hosting")).toBe(1);
+		expect(line()).toBe("Not live yet");
+	});
+
+	it("forgets whether the site is public when that read fails, and shows the host alone on the rail", async () => {
+		const { count, line, hosting } = await firstPublish();
+		expect(line()).toBe("Not live yet");
+		hosting.fails = true;
+		window.dispatchEvent(new Event("focus"));
+		await draw();
+		await draw();
+		expect(count("qorpera_list_company_sites")).toBe(3);
+		expect(count("qorpera_company_site_hosting")).toBe(2);
+		expect(line()).toBe(ADDRESS_HOST);
+	});
+});
+
+describe("cold-boot waterfall optimizations", () => {
+	it("boots a company route as soon as listProfiles resolves while invitations and founding are still pending", async () => {
+		history.replaceState(null, "", `/#/c/${profileA.profileId}/chat/${session.sessionId}`);
+		const f = fixture();
+		f.cloud.config.publishableKey = "sb_publishable_fixturekey";
+		f.cloud.config.objectGatewayUrl = "https://objects.fixture.invalid";
+		f.cloud.config.nativeProviderLoginUrl = "https://login.fixture.invalid/";
+		const pendingInvites = deferred<Awaited<ReturnType<typeof f.api.listIncomingInvitations>>>();
+		const pendingFoundings = deferred<Awaited<ReturnType<typeof f.api.listCompanyFoundings>>>();
+		vi.mocked(f.api.listIncomingInvitations).mockReturnValue(pendingInvites.promise);
+		vi.mocked(f.api.listCompanyFoundings).mockReturnValue(pendingFoundings.promise);
+		const root = document.createElement("div");
+		document.body.append(root);
+		dispose = mountApplication(root, f.cloud, f.api);
+		await draw();
+		expect(f.api.getTeam).toHaveBeenCalledWith(profileA.profileId, expect.any(AbortSignal));
+		expect(f.api.readSessionEvents).toHaveBeenCalled();
+		pendingInvites.resolve([]);
+		pendingFoundings.resolve([]);
+		await draw();
+	});
+
+	it("resolves Co-Founder home as soon as org, team, staff, and sessions load without waiting on sidebar or activity", async () => {
+		history.replaceState(null, "", `/#/c/${profileA.profileId}`);
+		const f = fixture();
+		f.cloud.config.publishableKey = "sb_publishable_fixturekey";
+		f.cloud.config.objectGatewayUrl = "https://objects.fixture.invalid";
+		f.cloud.config.nativeProviderLoginUrl = "https://login.fixture.invalid/";
+		const pendingSidebar = deferred<Awaited<ReturnType<typeof f.api.readCompanySidebar>>>();
+		const pendingActivity = deferred<Awaited<ReturnType<typeof f.api.listStaffActivity>>>();
+		vi.mocked(f.api.readCompanySidebar).mockReturnValue(pendingSidebar.promise);
+		vi.mocked(f.api.listStaffActivity).mockReturnValue(pendingActivity.promise);
+		vi.mocked(f.api.getOrganization).mockResolvedValue({
+			schema: "qorpera.company-organization/v1",
+			profileId: profileA.profileId,
+			cofounder: {
+				staffAgentId: staff.id,
+				formationId: id(199),
+				memberSessionId: session.sessionId,
+			},
+			formation: {
+				formationId: id(199),
+				state: "operating",
+				status: "active",
+				revision: 1,
+				projectionStatus: "ready",
+				sourcePath: "QorperaOS/company/formation.md",
+			},
+			responsibilities: [],
+			projects: [],
+		});
+		const root = document.createElement("div");
+		document.body.append(root);
+		dispose = mountApplication(root, f.cloud, f.api);
+		await draw();
+		expect(location.hash).toBe(`#/c/${profileA.profileId}/chat/${session.sessionId}`);
+		pendingSidebar.resolve({ sections: [], placements: {}, pinned: [], hidden: [] });
+		pendingActivity.resolve([]);
+		await draw();
+	});
+
+	it("overlaps auth.start() with localeReady while holding the boot skeleton until locale resolves", async () => {
+		history.replaceState(null, "", "/#/");
+		const f = fixture();
+		const locale = deferred<void>();
+		const root = document.createElement("div");
+		document.body.append(root);
+		dispose = mountApplication(root, f.cloud, f.api, {}, { localeReady: locale.promise });
+		await draw();
+		expect(f.cloud.supabase.auth.getSession).toHaveBeenCalled();
+		expect(f.api.listProfiles).toHaveBeenCalled();
+		expect(root.querySelector(".frame")).toBeNull();
+		locale.resolve();
+		await draw();
+		expect(root.querySelector(".frame")).not.toBeNull();
+	});
+
+	it("keeps recently visited companies warm across A -> B -> A switches, suspends parked Realtime, and disposes on sign-out", async () => {
+		const startSpy = vi.spyOn(CompanyController.prototype, "start");
+		const suspendSpy = vi.spyOn(CompanyController.prototype, "suspend");
+		const resumeSpy = vi.spyOn(CompanyController.prototype, "resume");
+		const stopSpy = vi.spyOn(CompanyController.prototype, "stop");
+		const f = mounted(`#/c/${profileA.profileId}/chat/${session.sessionId}`);
+		vi.mocked(f.api.listProfiles).mockResolvedValue([profileA, profileB]);
+		await draw();
+		await draw();
+		expect(startSpy).toHaveBeenCalledTimes(1);
+		expect(f.root.querySelector(".rail-company-name")?.textContent).toBe(profileA.profileName);
+
+		location.hash = `#/c/${profileB.profileId}/team`;
+		await draw();
+		await draw();
+		expect(suspendSpy).toHaveBeenCalledTimes(1);
+		expect(startSpy).toHaveBeenCalledTimes(2);
+		expect(f.root.querySelector(".rail-company-name")?.textContent).toBe(profileB.profileName);
+
+		location.hash = `#/c/${profileA.profileId}/chat/${session.sessionId}`;
+		await draw();
+		expect(f.root.querySelector(".thread-skeleton")).toBeNull();
+		expect(resumeSpy).toHaveBeenCalledTimes(1);
+		expect(startSpy).toHaveBeenCalledTimes(2);
+		expect(f.root.querySelector(".rail-company-name")?.textContent).toBe(profileA.profileName);
+
+		const stopsBeforeSignOut = stopSpy.mock.calls.length;
+		f.auth(null);
+		await draw();
+		expect(stopSpy.mock.calls.length - stopsBeforeSignOut).toBeGreaterThanOrEqual(2);
+	});
+
+	it("keeps the app-card MutationObserver disconnected when a company has no legacy apps", async () => {
+		const observeSpy = vi.spyOn(MutationObserver.prototype, "observe");
+		const f = mounted(`#/c/${profileA.profileId}/chat/${session.sessionId}`);
+		await draw();
+		await draw();
+		const mainEl = f.root.querySelector<HTMLElement>("main")!;
+		const mainObserved = observeSpy.mock.calls.some(([target]) => target === mainEl);
+		expect(mainObserved).toBe(false);
+	});
+
+	it("revives Co-Founder rail figures and refreshes conversation messages after an A -> B -> A warm switch", async () => {
+		const disposeFigure = vi.fn();
+		const mountFigure = stubFigureMotion(disposeFigure);
+		try {
+			const cofounder: HostedStaffAgent = { ...staff, templateId: "co-founder", displayName: "Co-Founder" };
+			const f = mounted(`#/c/${profileA.profileId}/chat/${session.sessionId}`);
+			vi.mocked(f.api.listProfiles).mockResolvedValue([profileA, profileB]);
+			vi.mocked(f.api.listStaff).mockResolvedValue([cofounder]);
+			vi.mocked(f.api.readSessionEventsTail).mockResolvedValue([event(1, "First message")]);
+			let extraMessage = false;
+			vi.mocked(f.api.readSessionEvents).mockImplementation(async () =>
+				extraMessage ? [event(2, "Message while away")] : [],
+			);
+			await draw();
+			await draw();
+			const cofounderFigure = f.root.querySelector<HTMLElement>(".cofounder-home .figure");
+			expect(cofounderFigure).not.toBeNull();
+			expect(cofounderFigure?.dataset.figureDisposed).toBeUndefined();
+			expect(f.root.textContent).toContain("First message");
+			const mountsAfterFirst = mountFigure.mock.calls.length;
+
+			location.hash = `#/c/${profileB.profileId}/team`;
+			await draw();
+			await draw();
+			expect(cofounderFigure?.dataset.figureDisposed).toBe("true");
+			expect(disposeFigure).toHaveBeenCalled();
+
+			extraMessage = true;
+			location.hash = `#/c/${profileA.profileId}/chat/${session.sessionId}`;
+			await draw();
+			await draw();
+			const restoredFigure = f.root.querySelector<HTMLElement>(".cofounder-home .figure");
+			expect(restoredFigure).toBe(cofounderFigure);
+			expect(restoredFigure?.dataset.figureDisposed).toBeUndefined();
+			expect(mountFigure.mock.calls.length).toBeGreaterThan(mountsAfterFirst);
+			expect(f.root.textContent).toContain("Message while away");
+		} finally {
+			vi.unstubAllGlobals();
+		}
+	});
+
+	it("recovers thread and surface loading after an A -> B -> A warm switch interrupts an in-flight thread load", async () => {
+		const site = surfaceSummary({
+			id: id(801),
+			slug: "website",
+			title: "Website",
+			archetype: "live_build",
+			siteSlug: null,
+			liveUrl: null,
+		});
+		vi.spyOn(CloudSurfacesClient.prototype, "isSurfacesEnabled").mockResolvedValue(true);
+		vi.spyOn(CloudSurfacesClient.prototype, "listSurfaces").mockResolvedValue([site]);
+		vi.spyOn(CloudSurfacesClient.prototype, "getSurfaceWorkspace").mockResolvedValue(
+			surfaceWorkspace([], { surface: site }),
+		);
+		vi.spyOn(CloudSurfacesClient.prototype, "listAutomations").mockResolvedValue([]);
+		vi.spyOn(CloudSurfacesClient.prototype, "getMigrationChecklist").mockRejectedValue(
+			new CloudRpcError("qorpera_surface_migration_checklist", { code: "PGRST202", message: "missing" }, 404),
+		);
+		vi.spyOn(CloudSurfacesClient.prototype, "unseenSurfaceNotes").mockResolvedValue([]);
+
+		const f = mounted(`#/c/${profileA.profileId}/chat/${session.sessionId}`);
+		vi.mocked(f.api.listProfiles).mockResolvedValue([profileA, profileB]);
+		let tailAttempt = 0;
+		vi.mocked(f.api.readSessionEventsTail).mockImplementation((_id, _before, _limit, signal) => {
+			tailAttempt += 1;
+			if (tailAttempt === 1) {
+				return new Promise((_resolve, reject) => {
+					signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), {
+						once: true,
+					});
+				});
+			}
+			return Promise.resolve([event(1, "Recovered after warm switch")]);
+		});
+
+		await draw();
+		await draw();
+		expect(tailAttempt).toBe(1);
+		expect(f.root.querySelector(".skeleton-messages")).not.toBeNull();
+
+		location.hash = `#/c/${profileB.profileId}/team`;
+		await draw();
+		await draw();
+		expect(f.root.querySelector(".rail-company-name")?.textContent).toBe(profileB.profileName);
+
+		location.hash = `#/c/${profileA.profileId}/chat/${session.sessionId}`;
+		await draw();
+		await draw();
+		expect(f.root.querySelector(".skeleton-messages")).toBeNull();
+		expect(f.root.textContent).toContain("Recovered after warm switch");
+
+		location.hash = `#/c/${profileA.profileId}/s/website`;
+		await draw();
+		await draw();
+		expect(f.root.querySelector(".surface-page")).not.toBeNull();
+	});
+
+	it("replaces stale thread DOM with a page skeleton when navigating to a surface while SurfacesStore is loading", async () => {
+		const enabled = deferred<boolean>();
+		const site = surfaceSummary({
+			id: id(802),
+			slug: "website",
+			title: "Website",
+			archetype: "live_build",
+			siteSlug: null,
+			liveUrl: null,
+		});
+		vi.spyOn(CloudSurfacesClient.prototype, "isSurfacesEnabled").mockReturnValue(enabled.promise);
+		vi.spyOn(CloudSurfacesClient.prototype, "listSurfaces").mockResolvedValue([site]);
+		vi.spyOn(CloudSurfacesClient.prototype, "getSurfaceWorkspace").mockResolvedValue(
+			surfaceWorkspace([], { surface: site }),
+		);
+		vi.spyOn(CloudSurfacesClient.prototype, "listAutomations").mockResolvedValue([]);
+		vi.spyOn(CloudSurfacesClient.prototype, "getMigrationChecklist").mockRejectedValue(
+			new CloudRpcError("qorpera_surface_migration_checklist", { code: "PGRST202", message: "missing" }, 404),
+		);
+		vi.spyOn(CloudSurfacesClient.prototype, "unseenSurfaceNotes").mockResolvedValue([]);
+
+		const f = mounted(`#/c/${profileA.profileId}/chat/${session.sessionId}`);
+		await draw();
+		await draw();
+		expect(f.root.querySelector("main .thread")).not.toBeNull();
+
+		location.hash = `#/c/${profileA.profileId}/s/website`;
+		await draw();
+		expect(f.root.querySelector("main .thread")).toBeNull();
+		expect(f.root.querySelector("main .skeleton-page")).not.toBeNull();
+
+		enabled.resolve(true);
+		await draw();
+		await draw();
+		expect(f.root.querySelector("main .surface-page")).not.toBeNull();
+	});
+
+	it("transitions main to a warm surface when switching from another company thread even if reviving one rail figure throws, and skips detached legacy rows", async () => {
+		const disposeFigure = vi.fn();
+		const mountFigure = stubFigureMotion(disposeFigure);
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+		try {
+			const webApp = surfaceSummary({
+				id: id(821),
+				slug: "web-app",
+				title: "Web App",
+				archetype: "live_build",
+				siteSlug: null,
+				liveUrl: null,
+				activeSessionCount: 2,
+			});
+			const website = surfaceSummary({
+				id: id(822),
+				slug: "website",
+				title: "Website",
+				archetype: "live_build",
+				siteSlug: null,
+				liveUrl: null,
+				activeSessionCount: 1,
+			});
+			const webAppSessions = [
+				surfaceSession(["staged"], { id: id(831), surfaceId: webApp.id, title: "Fix nav" }),
+				surfaceSession(["staged"], { id: id(832), surfaceId: webApp.id, title: "Polish hero" }),
+			];
+			const websiteSessions = [
+				surfaceSession(["staged"], { id: id(833), surfaceId: website.id, title: "Update footer" }),
+			];
+			vi.spyOn(CloudSurfacesClient.prototype, "isSurfacesEnabled").mockResolvedValue(true);
+			vi.spyOn(CloudSurfacesClient.prototype, "listSurfaces").mockResolvedValue([webApp, website]);
+			vi.spyOn(CloudSurfacesClient.prototype, "getSurfaceWorkspace").mockImplementation(async (surfaceId: string) =>
+				surfaceId === webApp.id
+					? surfaceWorkspace(webAppSessions, { surface: webApp })
+					: surfaceWorkspace(websiteSessions, { surface: website }),
+			);
+			vi.spyOn(CloudSurfacesClient.prototype, "listAutomations").mockResolvedValue([]);
+			vi.spyOn(CloudSurfacesClient.prototype, "getMigrationChecklist").mockRejectedValue(
+				new CloudRpcError("qorpera_surface_migration_checklist", { code: "PGRST202", message: "missing" }, 404),
+			);
+			vi.spyOn(CloudSurfacesClient.prototype, "unseenSurfaceNotes").mockResolvedValue([]);
+
+			const cofounderA: HostedStaffAgent = {
+				...staff,
+				id: id(841),
+				templateId: "co-founder",
+				displayName: "Co-Founder",
+			};
+			const workerA: HostedStaffAgent = { ...staff, id: id(842), displayName: "Designer", role: "Design" };
+			const sessionB = {
+				...session,
+				sessionId: id(851),
+				profileId: profileB.profileId,
+				environmentId: profileB.environmentId,
+			};
+			const f = mounted(`#/c/${profileA.profileId}/s/web-app`);
+			vi.mocked(f.api.listProfiles).mockResolvedValue([profileA, profileB]);
+			vi.mocked(f.api.listStaff).mockImplementation(async (envId) =>
+				envId === profileA.environmentId ? [cofounderA, workerA] : [{ ...staff, templateId: "co-founder" }],
+			);
+			vi.mocked(f.api.listSessions).mockImplementation(async (envId) =>
+				envId === profileB.environmentId ? [sessionB] : [session],
+			);
+			vi.mocked(f.api.readSessionEventsTail).mockResolvedValue([event(1, "Brooks thread message")]);
+
+			await draw();
+			await draw();
+			expect(f.root.querySelector("main .surface-page")).not.toBeNull();
+			expect(f.root.querySelector('.rail-surface[data-surface-slug="web-app"]')?.classList.contains("active")).toBe(
+				true,
+			);
+			expect(f.root.querySelectorAll(".rail .rail-row-agent")).toHaveLength(0);
+			const railCrewBefore = [...f.root.querySelectorAll<HTMLElement>(".rail-surface .figure")];
+			expect(railCrewBefore.length).toBeGreaterThanOrEqual(3);
+
+			location.hash = `#/c/${profileB.profileId}/chat/${sessionB.sessionId}`;
+			await draw();
+			await draw();
+			expect(f.root.querySelector("main .thread")).not.toBeNull();
+			expect(f.root.textContent).toContain("Brooks thread message");
+			expect(railCrewBefore.every((el) => el.dataset.figureDisposed === "true")).toBe(true);
+
+			let injectedFailure = false;
+			mountFigure.mockImplementation((_host, _figureId, _color, _artworkArg, options) => {
+				if (!injectedFailure && options?.identity === `surface-session:${webAppSessions[0]!.id}`) {
+					injectedFailure = true;
+					throw new DOMException(
+						"The image argument is a canvas element with a width or height of 0.",
+						"InvalidStateError",
+					);
+				}
+				return { dispose: disposeFigure, play: () => {} };
+			});
+
+			location.hash = `#/c/${profileA.profileId}/s/web-app`;
+			await draw();
+			await draw();
+			expect(injectedFailure).toBe(true);
+			expect(errorSpy).toHaveBeenCalledWith("figure revive failed:", expect.any(DOMException));
+			expect(f.root.querySelector("main .thread")).toBeNull();
+			expect(f.root.querySelector("main .surface-page")).not.toBeNull();
+			expect(f.root.querySelectorAll(".rail [data-figure-disposed]")).toHaveLength(0);
+		} finally {
+			vi.unstubAllGlobals();
+		}
+	});
+
+	it("keeps Website and Web App loading cleanly when switching back and forth rapidly between warm previews", async () => {
+		const website = surfaceSummary({
+			id: id(811),
+			slug: "website",
+			title: "Website",
+			archetype: "live_build",
+			siteSlug: "stifteren",
+			liveUrl: "https://stifteren.qorpera.site",
+			pendingChangeCount: 1,
+		});
+		const webApp = surfaceSummary({
+			id: id(812),
+			slug: "web-app",
+			title: "Web App",
+			archetype: "live_build",
+			siteSlug: "stifteren-web-app",
+			liveUrl: "https://stifteren-web-app.qorpera.site",
+			pendingChangeCount: 1,
+		});
+		let mintCount = 0;
+		const mintPreviewPass = vi.fn(async (previewId: string) => {
+			mintCount += 1;
+			const slug = previewId === PREVIEW_IDS[0] ? "stifteren" : "stifteren-web-app";
+			return {
+				previewId,
+				doorActionUrl: `https://${slug}--p0.qorpera.site/__qorpera/member`,
+				memberPass: `${VALID_PASS.slice(0, -1)}${mintCount}`,
+			};
+		});
+		const wsFor = (surface: typeof website, previewId: string) =>
+			surfaceWorkspace([surfaceSession(["staged"], { surfaceId: surface.id })], {
+				surface,
+				previewState: {
+					surfaceId: surface.id,
+					mode: "single",
+					primary: previewFrame({
+						previewId,
+						doorActionUrl: `https://${surface.siteSlug}--p0.qorpera.site/__qorpera/member`,
+						memberPass: null,
+					}),
+					compareFrames: [],
+				},
+			});
+		vi.spyOn(CloudSurfacesClient.prototype, "isSurfacesEnabled").mockResolvedValue(true);
+		vi.spyOn(CloudSurfacesClient.prototype, "listSurfaces").mockResolvedValue([website, webApp]);
+		vi.spyOn(CloudSurfacesClient.prototype, "getSurfaceWorkspace").mockImplementation(async (surfaceId: string) =>
+			surfaceId === webApp.id ? wsFor(webApp, PREVIEW_IDS[1]) : wsFor(website, PREVIEW_IDS[0]),
+		);
+		vi.spyOn(CloudSurfacesClient.prototype, "mintPreviewPass").mockImplementation(mintPreviewPass);
+		vi.spyOn(CloudSurfacesClient.prototype, "listAutomations").mockResolvedValue([]);
+		vi.spyOn(CloudSurfacesClient.prototype, "getMigrationChecklist").mockRejectedValue(
+			new CloudRpcError("qorpera_surface_migration_checklist", { code: "PGRST202", message: "missing" }, 404),
+		);
+		vi.spyOn(CloudSurfacesClient.prototype, "unseenSurfaceNotes").mockResolvedValue([]);
+
+		const f = mounted(`#/c/${profileA.profileId}/s/web-app`);
+		vi.mocked(f.cloud.rpc).mockImplementation(async (name: string) => {
+			if (name === "qorpera_list_company_sites") return [];
+			if (name === "qorpera_company_site_access") return { schema: "qorpera.company-site-access/v1", sites: [] };
+			throw new Error(`Unexpected RPC: ${name}`);
+		});
+		const completeDoor = (iframe: HTMLIFrameElement) => {
+			const posted: unknown[] = [];
+			vi.spyOn(iframe.contentWindow!, "postMessage").mockImplementation(((message: unknown) => {
+				posted.push(message);
+			}) as never);
+			const ready = new MessageEvent("message", { data: { type: SITE_DOOR_READY }, origin: location.origin });
+			Object.defineProperty(ready, "source", { value: iframe.contentWindow });
+			window.dispatchEvent(ready);
+			const shown = new MessageEvent("message", { data: { type: SITE_DOOR_SHOWN }, origin: location.origin });
+			Object.defineProperty(shown, "source", { value: iframe.contentWindow });
+			window.dispatchEvent(shown);
+			return posted;
+		};
+
+		await draw();
+		await draw();
+		await draw();
+		const firstAppFrame = f.root.querySelector<HTMLIFrameElement>("main iframe.surface-frame.is-staging")!;
+		expect(firstAppFrame).not.toBeNull();
+		expect(completeDoor(firstAppFrame)[0]).toMatchObject({ type: SITE_DOOR_PASS });
+		expect(f.root.querySelector("main iframe.surface-frame.is-shown")).toBe(firstAppFrame);
+
+		location.hash = `#/c/${profileA.profileId}/s/website`;
+		await draw();
+		await draw();
+		const firstSiteFrame = f.root.querySelector<HTMLIFrameElement>("main iframe.surface-frame.is-staging")!;
+		expect(firstSiteFrame).not.toBeNull();
+		expect(firstSiteFrame.title).toBe("Preview of Website");
+		const ready = new MessageEvent("message", { data: { type: SITE_DOOR_READY }, origin: location.origin });
+		Object.defineProperty(ready, "source", { value: firstSiteFrame.contentWindow });
+		vi.spyOn(firstSiteFrame.contentWindow!, "postMessage").mockImplementation(() => {});
+		window.dispatchEvent(ready);
+
+		location.hash = `#/c/${profileA.profileId}/s/web-app`;
+		await draw();
+		location.hash = `#/c/${profileA.profileId}/s/website`;
+		await draw();
+		location.hash = `#/c/${profileA.profileId}/s/web-app`;
+		await draw();
+		await draw();
+		await draw();
+
+		expect(f.root.querySelector("main iframe.surface-frame.is-shown")).toBeNull();
+		const recoveredAppFrame = f.root.querySelector<HTMLIFrameElement>("main iframe.surface-frame.is-staging")!;
+		expect(recoveredAppFrame).not.toBeNull();
+		expect(recoveredAppFrame).not.toBe(firstAppFrame);
+		expect(completeDoor(recoveredAppFrame)[0]).toMatchObject({ type: SITE_DOOR_PASS });
+		expect(f.root.querySelector("main iframe.surface-frame.is-shown")).toBe(recoveredAppFrame);
+
+		location.hash = `#/c/${profileA.profileId}/s/website`;
+		await draw();
+		await draw();
+		await draw();
+		expect(f.root.querySelector("main iframe.surface-frame.is-shown")).toBeNull();
+		const recoveredSiteFrame = f.root.querySelector<HTMLIFrameElement>("main iframe.surface-frame.is-staging")!;
+		expect(recoveredSiteFrame).not.toBeNull();
+		expect(recoveredSiteFrame).not.toBe(firstSiteFrame);
+		expect(completeDoor(recoveredSiteFrame)[0]).toMatchObject({ type: SITE_DOOR_PASS });
+		expect(f.root.querySelector("main iframe.surface-frame.is-shown")).toBe(recoveredSiteFrame);
+	});
+
+	it("reloads live SiteView surfaces cleanly when switching back and forth rapidly between warm live_build surfaces", async () => {
+		const website = surfaceSummary({
+			id: id(821),
+			slug: "website",
+			title: "Website",
+			archetype: "live_build",
+			siteSlug: "stifteren",
+			liveUrl: "https://stifteren.qorpera.site",
+			activeSessionCount: 0,
+			pendingChangeCount: 0,
+		});
+		const webApp = surfaceSummary({
+			id: id(822),
+			slug: "web-app",
+			title: "Web App",
+			archetype: "live_build",
+			siteSlug: "stifteren-web-app",
+			liveUrl: "https://stifteren-web-app.qorpera.site",
+			activeSessionCount: 0,
+			pendingChangeCount: 0,
+		});
+		const siteRow = (siteId: string, slug: string, title: string) => ({
+			schema: "qorpera.company-site/v1",
+			id: siteId,
+			slug,
+			title,
+			kind: "files",
+			url: `https://${slug}.qorpera.site/`,
+			state: "live",
+			source: `product/${slug}`,
+			files: 4,
+			bytes: 512,
+			publishedAt: "2026-11-26T10:00:00Z",
+			publishedBy: null,
+			createdAt: "2026-11-26T09:00:00Z",
+			passwordChangedAt: "2026-11-26T09:00:00Z",
+			machine: null,
+			port: null,
+		});
+		const websiteSiteId = id(831);
+		const webAppSiteId = id(832);
+		vi.spyOn(CloudSurfacesClient.prototype, "isSurfacesEnabled").mockResolvedValue(true);
+		vi.spyOn(CloudSurfacesClient.prototype, "listSurfaces").mockResolvedValue([website, webApp]);
+		vi.spyOn(CloudSurfacesClient.prototype, "getSurfaceWorkspace").mockImplementation(async (surfaceId: string) =>
+			surfaceWorkspace([], { surface: surfaceId === webApp.id ? webApp : website }),
+		);
+		vi.spyOn(CloudSurfacesClient.prototype, "listAutomations").mockResolvedValue([]);
+		vi.spyOn(CloudSurfacesClient.prototype, "getMigrationChecklist").mockRejectedValue(
+			new CloudRpcError("qorpera_surface_migration_checklist", { code: "PGRST202", message: "missing" }, 404),
+		);
+		vi.spyOn(CloudSurfacesClient.prototype, "unseenSurfaceNotes").mockResolvedValue([]);
+
+		let passSeq = 0;
+		const f = mounted(`#/c/${profileA.profileId}/s/web-app`);
+		vi.mocked(f.cloud.rpc).mockImplementation(async (name: string, args?: Record<string, unknown>) => {
+			if (name === "qorpera_list_company_sites") {
+				return [
+					siteRow(websiteSiteId, "stifteren", "Website"),
+					siteRow(webAppSiteId, "stifteren-web-app", "Web App"),
+				];
+			}
+			if (name === "qorpera_company_site_access") return { schema: "qorpera.company-site-access/v1", sites: [] };
+			if (name === "qorpera_company_site_hosting") {
+				return {
+					schema: "qorpera.company-site-hosting/v1",
+					hostsDomain: "qorpera.site",
+					hostsEnabled: true,
+					publicEnabled: true,
+					domainsEnabled: true,
+					sites: [],
+				};
+			}
+			if (name === "qorpera_site_member_pass") {
+				passSeq += 1;
+				const slug = args?.p_site === webAppSiteId ? "stifteren-web-app" : "stifteren";
+				return {
+					schema: "qorpera.site-member-pass/v1",
+					state: "open",
+					host: `${slug}.qorpera.site`,
+					pass: `${VALID_PASS.slice(0, -1)}${passSeq}`,
+					expiresAt: "2026-11-27T10:01:00Z",
+					action: `https://${slug}.qorpera.site/__qorpera/member`,
+				};
+			}
+			throw new Error(`Unexpected RPC: ${name}`);
+		});
+		const completeSiteDoor = () => {
+			const iframe = f.root.querySelector<HTMLIFrameElement>("main iframe.site-frame")!;
+			expect(iframe).not.toBeNull();
+			const posted: unknown[] = [];
+			vi.spyOn(iframe.contentWindow!, "postMessage").mockImplementation(((message: unknown) => {
+				posted.push(message);
+			}) as never);
+			const ready = new MessageEvent("message", { data: { type: SITE_DOOR_READY }, origin: location.origin });
+			Object.defineProperty(ready, "source", { value: iframe.contentWindow });
+			window.dispatchEvent(ready);
+			const shown = new MessageEvent("message", { data: { type: SITE_DOOR_SHOWN }, origin: location.origin });
+			Object.defineProperty(shown, "source", { value: iframe.contentWindow });
+			window.dispatchEvent(shown);
+			return posted;
+		};
+
+		await draw();
+		await draw();
+		await draw();
+		expect(completeSiteDoor()[0]).toMatchObject({ type: SITE_DOOR_PASS });
+		expect(f.root.querySelector("main .site-glass")?.classList.contains("is-shown")).toBe(true);
+
+		location.hash = `#/c/${profileA.profileId}/s/website`;
+		await draw();
+		location.hash = `#/c/${profileA.profileId}/s/web-app`;
+		await draw();
+		location.hash = `#/c/${profileA.profileId}/s/website`;
+		await draw();
+		await draw();
+		await draw();
+
+		expect(f.root.querySelector("main .site-glass")?.classList.contains("is-shown")).toBe(false);
+		expect(completeSiteDoor()[0]).toMatchObject({ type: SITE_DOOR_PASS });
+		expect(f.root.querySelector("main .site-glass")?.classList.contains("is-shown")).toBe(true);
+
+		location.hash = `#/c/${profileA.profileId}/s/web-app`;
+		await draw();
+		await draw();
+		await draw();
+
+		expect(f.root.querySelector("main .site-glass")?.classList.contains("is-shown")).toBe(false);
+		expect(completeSiteDoor()[0]).toMatchObject({ type: SITE_DOOR_PASS });
+		expect(f.root.querySelector("main .site-glass")?.classList.contains("is-shown")).toBe(true);
+	});
+
+	it("keeps the target company alive when switching back to the oldest warm company across 4 companies and leaves the company selector working", async () => {
+		const profileC: HostedProfile = {
+			...profileA,
+			profileId: id(901),
+			environmentId: id(902),
+			profileName: "Company C",
+		};
+		const profileD: HostedProfile = {
+			...profileA,
+			profileId: id(903),
+			environmentId: id(904),
+			profileName: "Dekura",
+		};
+		const siteA = surfaceSummary({
+			id: id(911),
+			slug: "website",
+			title: "Company A Website",
+			archetype: "live_build",
+			siteSlug: "company-a",
+			liveUrl: null,
+			activeSessionCount: 1,
+		});
+		const moneyA = surfaceSummary({
+			id: id(912),
+			slug: "money",
+			title: "Company A Money",
+			archetype: "live_build",
+			siteSlug: "company-a-money",
+			liveUrl: null,
+			activeSessionCount: 1,
+		});
+		const siteB = surfaceSummary({
+			id: id(913),
+			slug: "website",
+			title: "Company B Website",
+			archetype: "live_build",
+			siteSlug: "company-b",
+			liveUrl: null,
+		});
+		const siteC = surfaceSummary({
+			id: id(914),
+			slug: "website",
+			title: "Company C Website",
+			archetype: "live_build",
+			siteSlug: "company-c",
+			liveUrl: null,
+		});
+		const siteD = surfaceSummary({
+			id: id(915),
+			slug: "website",
+			title: "Dekura Website",
+			archetype: "live_build",
+			siteSlug: "dekura",
+			liveUrl: null,
+			activeSessionCount: 1,
+		});
+		const dekuraSession = surfaceSession(["staged"], {
+			id: id(921),
+			surfaceId: siteD.id,
+			title: "Dekura Website Directions",
+		});
+		const moneyASession = surfaceSession(["staged"], {
+			id: id(922),
+			surfaceId: moneyA.id,
+			title: "Company A Money Review",
+		});
+		const siteASession = surfaceSession(["staged"], {
+			id: id(923),
+			surfaceId: siteA.id,
+			title: "Company A Site Update",
+		});
+
+		vi.spyOn(CloudSurfacesClient.prototype, "isSurfacesEnabled").mockResolvedValue(true);
+		vi.spyOn(CloudSurfacesClient.prototype, "listSurfaces").mockImplementation(async (companyId: string) => {
+			if (companyId === profileA.profileId) return [siteA, moneyA];
+			if (companyId === profileB.profileId) return [siteB];
+			if (companyId === profileC.profileId) return [siteC];
+			if (companyId === profileD.profileId) return [siteD];
+			return [];
+		});
+		vi.spyOn(CloudSurfacesClient.prototype, "getSurfaceWorkspace").mockImplementation(async (surfaceId: string) => {
+			if (surfaceId === siteA.id) return surfaceWorkspace([siteASession], { surface: siteA });
+			if (surfaceId === moneyA.id) return surfaceWorkspace([moneyASession], { surface: moneyA });
+			if (surfaceId === siteD.id) return surfaceWorkspace([dekuraSession], { surface: siteD });
+			if (surfaceId === siteB.id) return surfaceWorkspace([], { surface: siteB });
+			return surfaceWorkspace([], { surface: siteC });
+		});
+		vi.spyOn(CloudSurfacesClient.prototype, "listAutomations").mockResolvedValue([]);
+		vi.spyOn(CloudSurfacesClient.prototype, "getMigrationChecklist").mockRejectedValue(
+			new CloudRpcError("qorpera_surface_migration_checklist", { code: "PGRST202", message: "missing" }, 404),
+		);
+		vi.spyOn(CloudSurfacesClient.prototype, "unseenSurfaceNotes").mockResolvedValue([]);
+
+		const f = mounted(`#/c/${profileA.profileId}/s/website`);
+		vi.mocked(f.api.listProfiles).mockResolvedValue([profileA, profileB, profileC, profileD]);
+		vi.mocked(f.cloud.rpc).mockImplementation(async (name: string) => {
+			if (name === "qorpera_list_company_sites") return [];
+			if (name === "qorpera_company_site_access") return { schema: "qorpera.company-site-access/v1", sites: [] };
+			throw new Error(`Unexpected RPC: ${name}`);
+		});
+
+		for (const nextHash of [
+			undefined,
+			`#/c/${profileB.profileId}/s/website`,
+			`#/c/${profileC.profileId}/s/website`,
+			`#/c/${profileD.profileId}/s/website`,
+		]) {
+			if (nextHash) location.hash = nextHash;
+			await draw();
+			await draw();
+			await draw();
+		}
+		expect(f.root.querySelector(".rail-company-name")?.textContent).toBe("Dekura");
+		expect(f.root.querySelector("main")?.textContent).toContain("Dekura Website Directions");
+
+		location.hash = `#/c/${profileA.profileId}/s/website`;
+		await draw();
+		await draw();
+		await draw();
+
+		expect(f.root.querySelector(".rail-company-name")?.textContent).toBe(profileA.profileName);
+		expect(f.root.querySelector("main")?.textContent).toContain("Company A Site Update");
+		expect(f.root.querySelector("main")?.textContent).not.toContain("Dekura Website Directions");
+
+		const moneyLink = f.root.querySelector<HTMLAnchorElement>('.rail-surface[data-surface-slug="money"]')!;
+		expect(moneyLink).not.toBeNull();
+		moneyLink.click();
+		await draw();
+		await draw();
+		await draw();
+
+		expect(location.hash).toBe(`#/c/${profileA.profileId}/s/money`);
+		expect(f.root.querySelector('.rail-surface[data-surface-slug="money"]')?.classList.contains("active")).toBe(true);
+		expect(f.root.querySelector("main")?.textContent).toContain("Company A Money Review");
+		expect(f.root.querySelector("main")?.textContent).not.toContain("Dekura Website Directions");
+
+		const companyButton = f.root.querySelector<HTMLButtonElement>(".rail-company")!;
+		companyButton.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true }));
+		companyButton.click();
+		const menu = document.querySelector<HTMLElement>('.context-menu[role="menu"]');
+		expect(menu).not.toBeNull();
+		expect(menu?.textContent).toContain("Dekura");
+		expect(menu?.textContent).toContain("Company B");
+		expect(menu?.textContent).toContain("Company C");
+	});
+
+	it("restarts an in-flight SurfacesStore load when rapidly switching away from and back to a warm company", async () => {
+		const firstEnabled = deferred<boolean>();
+		let enabledAttempt = 0;
+		const siteA = surfaceSummary({
+			id: id(931),
+			slug: "website",
+			title: "Website",
+			archetype: "live_build",
+			siteSlug: null,
+			liveUrl: null,
+		});
+		vi.spyOn(CloudSurfacesClient.prototype, "isSurfacesEnabled").mockImplementation(() => {
+			enabledAttempt += 1;
+			if (enabledAttempt === 1) return firstEnabled.promise;
+			return Promise.resolve(true);
+		});
+		vi.spyOn(CloudSurfacesClient.prototype, "listSurfaces").mockResolvedValue([siteA]);
+		vi.spyOn(CloudSurfacesClient.prototype, "getSurfaceWorkspace").mockResolvedValue(
+			surfaceWorkspace([], { surface: siteA }),
+		);
+		vi.spyOn(CloudSurfacesClient.prototype, "listAutomations").mockResolvedValue([]);
+		vi.spyOn(CloudSurfacesClient.prototype, "getMigrationChecklist").mockRejectedValue(
+			new CloudRpcError("qorpera_surface_migration_checklist", { code: "PGRST202", message: "missing" }, 404),
+		);
+		vi.spyOn(CloudSurfacesClient.prototype, "unseenSurfaceNotes").mockResolvedValue([]);
+
+		const f = mounted(`#/c/${profileA.profileId}/s/website`);
+		vi.mocked(f.api.listProfiles).mockResolvedValue([profileA, profileB]);
+		await draw();
+		await draw();
+		expect(enabledAttempt).toBe(1);
+
+		location.hash = `#/c/${profileB.profileId}/team`;
+		await draw();
+		await draw();
+
+		location.hash = `#/c/${profileA.profileId}/s/website`;
+		await draw();
+		firstEnabled.reject(new DOMException("Aborted", "AbortError"));
+		await draw();
+		await draw();
+
+		expect(enabledAttempt).toBeGreaterThanOrEqual(2);
+		expect(f.root.querySelector("main .surface-page")).not.toBeNull();
+		expect(f.root.querySelector('.rail-surface[data-surface-slug="website"]')).not.toBeNull();
+	});
+
+	it("filters company database names for app linking", () => {
+		expect(linkedCompanyDatabaseNames(undefined)).toBeUndefined();
+		expect(linkedCompanyDatabaseNames(null)).toBeUndefined();
+		expect(
+			linkedCompanyDatabaseNames({
+				databases: [
+					{ database: "studio" },
+					{ database: "qorpera" },
+					{ database: "pg_catalog" },
+					{ database: "qorpera_internal" },
+					{ database: "orders_v2" },
+				],
+			}),
+		).toEqual(["studio", "orders_v2"]);
 	});
 });

@@ -904,7 +904,7 @@ the field when an agent saves the program: the version then reads by its day, no
 dashed tile "New program", only for a member who may write (and only while the drawer itself shows), opens
 `#/c/<profileId>/new-program`: the big line "New program" in a muted tone, one dashed drop area ("Drop a program here",
 under it "or choose a file", a real file chooser; on a phone the area reads "Choose a program"), and the Co-Founder's
-figure (`agentFigure`, as the Sites page draws it) beside the chat's own bubble: "Made something yourself? Drop it here
+figure (`agentFigure`) beside the chat's own bubble: "Made something yourself? Drop it here
 and everyone in <company> can get it." A file's kind comes from its name (`.apk` Android; `.ipa` iPhone; `.exe`, `.msi`
 Windows; `.dmg`, `.pkg` Mac; `.AppImage`, `.deb`, `.rpm`, `.flatpak`, `.tar.gz`, `.tar.xz`, `.tgz` Linux); any other
 asks "What is it for?" over the five kinds, and a click answers. Two files of one kind, more than five, an empty file,
@@ -1112,7 +1112,9 @@ Rules:
   plain cloud call
   (`qorpera_member_company_numbers`, supabase/CLIENT-CONTRACT.md "The company's numbers"), so they work without a
   member gateway too, and the cloud answers only a member who may read `bank/summary.json` (money). The answer has the
-  databases' shape, `{columns, rows, more, asOf}`. A watch is not held by any gateway: the web asks a watched
+  databases' shape, `{columns, rows, more, asOf}`. A question whose source the company has not connected (no bank, no
+  published website, no Stripe hook and no order) is refused with words that start `Not connected:` (55000,
+  migration `20260930929000`), never zero rows. A watch is not held by any gateway: the web asks a watched
   question again on its own clock while the tab is shown (`site-now` every 15 s, other site questions every minute,
   money every 5 minutes; a question whose time passed while the tab was hidden at once when it is shown), and sends
   the page an answer only when its etag changed (`CompanyNumbers`). A watch costs one call when it starts, as for the

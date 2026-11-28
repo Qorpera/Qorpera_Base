@@ -291,12 +291,33 @@ export class ClaudeWorkerStream {
 		return [];
 	}
 
-	/** Whether the init line names exactly the box's tools (C2: `--tools` is the exclusive list). */
-	toolsAsAllowed(): boolean {
+	toolsAsAllowed(allowedMcpTools?: readonly string[]): boolean {
 		const tools = this.init?.tools ?? [];
+		const allBuiltins = [...(CLAUDE_BOX_TOOLS as readonly string[])].sort().join();
+		if (!allowedMcpTools || allowedMcpTools.length === 0) {
+			return tools.length === CLAUDE_BOX_TOOLS.length && [...tools].sort().join() === allBuiltins;
+		}
+		const mcpSet = new Set(allowedMcpTools);
+		const seenMcp = new Set<string>();
+		const builtin: string[] = [];
+		for (const tool of tools) {
+			if (tool.startsWith("mcp__")) {
+				if (!mcpSet.has(tool) || seenMcp.has(tool)) return false;
+				seenMcp.add(tool);
+			} else {
+				builtin.push(tool);
+			}
+		}
+		if (seenMcp.size === 0) return false;
+		const sortedBuiltin = [...builtin].sort().join();
+		// WHY: ENABLE_TOOL_SEARCH=false removes ToolSearch from Claude Code's init.tools list in MCP-backed sessions.
+		const builtinsWithoutToolSearch = (CLAUDE_BOX_TOOLS as readonly string[])
+			.filter((tool) => tool !== "ToolSearch")
+			.sort()
+			.join();
 		return (
-			tools.length === CLAUDE_BOX_TOOLS.length &&
-			[...tools].sort().join() === [...(CLAUDE_BOX_TOOLS as readonly string[])].sort().join()
+			(builtin.length === CLAUDE_BOX_TOOLS.length && sortedBuiltin === allBuiltins) ||
+			(builtin.length === CLAUDE_BOX_TOOLS.length - 1 && sortedBuiltin === builtinsWithoutToolSearch)
 		);
 	}
 }
@@ -353,10 +374,10 @@ export { wipeClaudeLoginFolder };
 const BUSY_RETRY_MS = 5_000;
 const BUSY_RETRIES = 6;
 
-async function openWhenRenewed(
+export async function openClaudeLoginWhenRenewed(
 	logins: ClaudeWorkerLogins,
 	signal: AbortSignal,
-	retryMs: number,
+	retryMs = BUSY_RETRY_MS,
 ): Promise<Awaited<ReturnType<ClaudeWorkerLogins["open"]>>> {
 	for (let attempt = 0; ; attempt += 1) {
 		try {
@@ -368,7 +389,7 @@ async function openWhenRenewed(
 	}
 }
 
-class ClaudeWorkerLoginRefresher {
+export class ClaudeWorkerLoginRefresher {
 	readonly #logins: ClaudeWorkerLogins;
 	readonly #folder: string;
 	readonly #loginId: string;
@@ -498,7 +519,7 @@ export async function runClaudeWorker(options: ClaudeWorkerRunOptions): Promise<
 	signal.throwIfAborted();
 	let opened: Awaited<ReturnType<ClaudeWorkerLogins["open"]>>;
 	try {
-		opened = await openWhenRenewed(options.logins, signal, options.busyRetryMs ?? BUSY_RETRY_MS);
+		opened = await openClaudeLoginWhenRenewed(options.logins, signal, options.busyRetryMs ?? BUSY_RETRY_MS);
 	} catch {
 		// The vault unreachable, or an answer out of shape: nothing of Claude Code ran. Only a stop throws.
 		signal.throwIfAborted();
@@ -709,10 +730,20 @@ export function claudeWorkerReportedOutputs(paths: unknown, resultsFile: string)
 export async function claudeWorkerSettledOutputs(
 	read: (signal: AbortSignal) => Promise<readonly string[]>,
 	signal: AbortSignal,
-	options: { firstMs?: number; stepMs?: number; untilMs?: number; sleep?: (ms: number) => Promise<void> } = {},
+	options: {
+		firstMs?: number;
+		stepMs?: number;
+		maxStepMs?: number;
+		untilMs?: number;
+		sleep?: (ms: number) => Promise<void>;
+	} = {},
 ): Promise<readonly string[]> {
 	const sleep = options.sleep ?? ((ms: number) => delay(ms, undefined, { signal, ref: false }));
-	const step = options.stepMs ?? 2_000;
+	// WHY: Fast adaptive polling settles already-flushed worker outputs in 500 ms instead of sleeping >= 4 s unconditionally while preserving the 12 s bound for late flushes.
+	const fixedStep = options.stepMs !== undefined;
+	const first = options.firstMs ?? 250;
+	let step = options.stepMs ?? 250;
+	const maxStep = options.maxStepMs ?? 1_000;
 	const until = options.untilMs ?? 12_000;
 	// A read that fails answers nothing: it neither agrees with the read before it nor replaces it.
 	const attempt = async (): Promise<readonly string[] | undefined> => {
@@ -723,16 +754,22 @@ export async function claudeWorkerSettledOutputs(
 			return undefined;
 		}
 	};
-	await sleep(options.firstMs ?? 2_000);
+	await sleep(first);
 	signal.throwIfAborted();
 	let last = await attempt();
-	for (let waited = 0; waited < until; waited += step) {
-		await sleep(step);
+	for (let waited = 0; waited < until; ) {
+		const wait = Math.min(step, until - waited);
+		await sleep(wait);
+		waited += wait;
 		signal.throwIfAborted();
 		const next = await attempt();
-		if (next === undefined) continue;
+		if (next === undefined) {
+			if (!fixedStep) step = Math.min(step * 2, maxStep);
+			continue;
+		}
 		if (last && next.join("\n") === last.join("\n")) return next;
 		last = next;
+		if (!fixedStep) step = Math.min(step * 2, maxStep);
 	}
 	return last ?? [];
 }

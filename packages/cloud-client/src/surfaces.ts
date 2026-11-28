@@ -1,417 +1,43 @@
 import {
+	type CompanyCodeRepositorySummary,
 	type CrossSurfaceHandoffRequest,
-	isSurfaceSlug,
 	type PointToChangeTarget,
+	parseCompanyCodeRepositorySummary,
 	parsePointToChangeTarget,
+	parseSurfaceAppRuntimeConfig,
 	parseSurfaceAutomationSummary,
+	parseSurfaceCombineTracksResult,
 	parseSurfaceMigrationChecklist,
 	parseSurfacePreviewCompositionState,
+	parseSurfaceReconciliation,
 	parseSurfaceSession,
+	parseSurfaceSessionArtifact,
 	parseSurfaceSessionImages,
 	parseSurfaceSummary,
+	parseSurfaceUnseenNotes,
 	parseSurfaceWorkspace,
-	SURFACE_ARCHETYPES,
-	SURFACE_GROUPS,
-	SURFACE_HEX_COLOR_PATTERN,
-	SURFACE_KINDS,
-	SURFACE_MAX_TITLE_CHARS,
-	SURFACE_PREVIEW_MODES,
-	SURFACE_SCHEMA_VERSION,
-	SURFACE_SOURCE_KINDS,
-	SURFACE_STATUSES,
+	type SurfaceAppRuntimeConfig,
+	type SurfaceAppSecretScope,
+	type SurfaceAppTargetEnv,
 	type SurfaceArchetype,
 	type SurfaceAutomationSummary,
 	type SurfaceChangeUnit,
-	type SurfaceGroup,
+	type SurfaceCombineTracksResult,
 	type SurfaceImageRef,
 	type SurfaceKind,
 	type SurfaceMigrationChecklist,
 	type SurfacePreviewCompositionState,
-	type SurfacePreviewMode,
+	type SurfaceReconciliation,
 	type SurfaceSession,
+	type SurfaceSessionArtifact,
+	type SurfaceSessionExternalPr,
 	type SurfaceSessionImages,
 	type SurfaceSessionMessage,
-	type SurfaceSourceKind,
-	type SurfaceStatus,
 	type SurfaceSummary,
+	type SurfaceUnseenNote,
 	type SurfaceWorkspace,
 } from "@qorpera/contracts";
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { osPath, osRelative } from "./company-state-shared.ts";
-import { parseTomlSubset, TomlSubsetError } from "./toml-subset.ts";
-
-export const SURFACE_ORDER_PATH = osPath("surfaces/order.md");
-export const SURFACE_MANIFEST_MAX_BYTES = 16 * 1024;
-export const SURFACE_ORDER_MAX_BYTES = 16 * 1024;
-
-export function surfaceManifestPath(slug: string): string {
-	return osPath(`surfaces/${slug}/surface.toml`);
-}
-
-export function surfaceBriefPath(slug: string): string {
-	return osPath(`surfaces/${slug}/brief.md`);
-}
-
-export interface SurfaceManifestFile {
-	readonly schema: typeof SURFACE_SCHEMA_VERSION;
-	readonly slug: string;
-	readonly title: string;
-	readonly group: SurfaceGroup;
-	readonly archetype: SurfaceArchetype;
-	readonly kind?: SurfaceKind;
-	readonly accentHex?: string | null;
-	readonly isGlobal?: boolean;
-	readonly icon: string;
-	readonly status: SurfaceStatus;
-	readonly autoPublish: boolean;
-	readonly source: {
-		readonly kind: SurfaceSourceKind;
-		readonly repository: string | null;
-		readonly baseBranch: string | null;
-		readonly siteSlug: string | null;
-		readonly folderRoot: string | null;
-	};
-	readonly preview: {
-		readonly mode: SurfacePreviewMode;
-		readonly defaultRoute: string;
-		readonly allowCompare: boolean;
-		readonly allowPointToChange: boolean;
-	};
-}
-
-export interface SurfaceManifestProblem {
-	readonly line: number | null;
-	readonly key: string | null;
-	readonly message: string;
-}
-
-export type SurfaceManifestParseResult =
-	| { readonly ok: true; readonly file: SurfaceManifestFile }
-	| { readonly ok: false; readonly problems: readonly SurfaceManifestProblem[] };
-
-const TOP_KEYS = new Set([
-	"schema",
-	"slug",
-	"title",
-	"group",
-	"archetype",
-	"kind",
-	"accent",
-	"global",
-	"icon",
-	"status",
-	"auto_publish",
-	"source",
-	"preview",
-]);
-const SOURCE_KEYS = new Set(["kind", "repository", "base_branch", "site_slug", "folder_root"]);
-const PREVIEW_KEYS = new Set(["mode", "default_route", "allow_compare", "allow_point_to_change"]);
-const SURFACE_PATH_PATTERN = /^surfaces\/([a-z0-9]+(?:-[a-z0-9]+)*)\/surface\.toml$/;
-const TEXT_ENCODER = new TextEncoder();
-
-function escapeTomlString(value: string): string {
-	return `"${value.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n").replace(/\r/g, "\\r")}"`;
-}
-
-function readOneOf<T extends string>(
-	table: Record<string, unknown>,
-	key: string,
-	allowed: readonly T[],
-	lines: ReadonlyMap<string, number>,
-	pathPrefix: string,
-	problems: SurfaceManifestProblem[],
-): T | null {
-	const fullKey = pathPrefix ? `${pathPrefix}.${key}` : key;
-	const value = table[key];
-	if (typeof value !== "string" || !allowed.includes(value as T)) {
-		problems.push({
-			line: lines.get(fullKey) ?? null,
-			key: fullKey,
-			message: `${fullKey} must be one of: ${allowed.join(", ")}`,
-		});
-		return null;
-	}
-	return value as T;
-}
-
-function readOptionalString(
-	table: Record<string, unknown>,
-	key: string,
-	maxLength: number,
-	lines: ReadonlyMap<string, number>,
-	pathPrefix: string,
-	problems: SurfaceManifestProblem[],
-): string | null {
-	if (!Object.hasOwn(table, key)) return null;
-	const fullKey = pathPrefix ? `${pathPrefix}.${key}` : key;
-	const value = table[key];
-	if (typeof value !== "string" || value.trim().length === 0 || value.length > maxLength) {
-		problems.push({
-			line: lines.get(fullKey) ?? null,
-			key: fullKey,
-			message: `${fullKey} must be a non-empty string up to ${maxLength} characters`,
-		});
-		return null;
-	}
-	return value;
-}
-
-function readOptionalBool(
-	table: Record<string, unknown>,
-	key: string,
-	fallback: boolean,
-	lines: ReadonlyMap<string, number>,
-	pathPrefix: string,
-	problems: SurfaceManifestProblem[],
-): boolean {
-	if (!Object.hasOwn(table, key)) return fallback;
-	const fullKey = pathPrefix ? `${pathPrefix}.${key}` : key;
-	const value = table[key];
-	if (typeof value !== "boolean") {
-		problems.push({
-			line: lines.get(fullKey) ?? null,
-			key: fullKey,
-			message: `${fullKey} must be true or false`,
-		});
-		return fallback;
-	}
-	return value;
-}
-
-export function parseSurfaceManifestToml(path: string, text: string): SurfaceManifestParseResult {
-	const relative = osRelative(path);
-	const match = relative ? SURFACE_PATH_PATTERN.exec(relative) : null;
-	if (!match) {
-		return {
-			ok: false,
-			problems: [{ line: null, key: null, message: "Path must be QorperaOS/surfaces/<slug>/surface.toml" }],
-		};
-	}
-	const pathSlug = match[1] as string;
-	if (TEXT_ENCODER.encode(text).byteLength > SURFACE_MANIFEST_MAX_BYTES) {
-		return {
-			ok: false,
-			problems: [{ line: null, key: null, message: "surface.toml exceeds 16 KiB limit" }],
-		};
-	}
-	let doc: ReturnType<typeof parseTomlSubset>;
-	try {
-		doc = parseTomlSubset(text);
-	} catch (error) {
-		const line = error instanceof TomlSubsetError ? error.line : null;
-		const message = error instanceof Error ? error.message : "Invalid TOML syntax";
-		return { ok: false, problems: [{ line, key: null, message }] };
-	}
-
-	const problems: SurfaceManifestProblem[] = [];
-	const root = doc.value;
-	const lines = doc.lines;
-
-	for (const key of Object.keys(root)) {
-		if (!TOP_KEYS.has(key)) {
-			problems.push({ line: lines.get(key) ?? null, key, message: `Unknown key "${key}"` });
-		}
-	}
-
-	if (root.schema !== SURFACE_SCHEMA_VERSION) {
-		problems.push({
-			line: lines.get("schema") ?? null,
-			key: "schema",
-			message: `schema must be "${SURFACE_SCHEMA_VERSION}"`,
-		});
-	}
-
-	const slug = typeof root.slug === "string" && isSurfaceSlug(root.slug) ? root.slug : null;
-	if (!slug || slug !== pathSlug) {
-		problems.push({
-			line: lines.get("slug") ?? null,
-			key: "slug",
-			message: `slug must match folder slug "${pathSlug}"`,
-		});
-	}
-
-	const title =
-		typeof root.title === "string" && root.title.trim().length > 0 && root.title.length <= SURFACE_MAX_TITLE_CHARS
-			? root.title.trim()
-			: null;
-	if (!title) {
-		problems.push({
-			line: lines.get("title") ?? null,
-			key: "title",
-			message: `title must be 1..${SURFACE_MAX_TITLE_CHARS} characters`,
-		});
-	}
-
-	const group = readOneOf(root, "group", SURFACE_GROUPS, lines, "", problems);
-	const archetype = readOneOf(root, "archetype", SURFACE_ARCHETYPES, lines, "", problems);
-	const kind = Object.hasOwn(root, "kind") ? readOneOf(root, "kind", SURFACE_KINDS, lines, "", problems) : null;
-	const accentHex = readOptionalString(root, "accent", 16, lines, "", problems);
-	if (accentHex !== null && !SURFACE_HEX_COLOR_PATTERN.test(accentHex)) {
-		problems.push({
-			line: lines.get("accent") ?? null,
-			key: "accent",
-			message: "accent must be a 6-digit hex color like #2a9ae0",
-		});
-	}
-	const isGlobal = Object.hasOwn(root, "global") ? readOptionalBool(root, "global", false, lines, "", problems) : null;
-	const status = readOneOf(root, "status", SURFACE_STATUSES, lines, "", problems);
-	const icon = readOptionalString(root, "icon", 40, lines, "", problems) ?? "page";
-	const autoPublish = readOptionalBool(root, "auto_publish", false, lines, "", problems);
-
-	const sourceRaw = root.source;
-	if (!sourceRaw || typeof sourceRaw !== "object" || Array.isArray(sourceRaw)) {
-		problems.push({ line: lines.get("source") ?? null, key: "source", message: "[source] table is required" });
-	}
-	const sourceObj =
-		sourceRaw && typeof sourceRaw === "object" && !Array.isArray(sourceRaw)
-			? (sourceRaw as Record<string, unknown>)
-			: {};
-	for (const key of Object.keys(sourceObj)) {
-		if (!SOURCE_KEYS.has(key)) {
-			problems.push({
-				line: lines.get(`source.${key}`) ?? null,
-				key: `source.${key}`,
-				message: `Unknown key "source.${key}"`,
-			});
-		}
-	}
-	const sourceKind = readOneOf(sourceObj, "kind", SURFACE_SOURCE_KINDS, lines, "source", problems);
-	const repository = readOptionalString(sourceObj, "repository", 200, lines, "source", problems);
-	const baseBranch = readOptionalString(sourceObj, "base_branch", 120, lines, "source", problems);
-	const siteSlug = readOptionalString(sourceObj, "site_slug", 64, lines, "source", problems);
-	const folderRoot = readOptionalString(sourceObj, "folder_root", 256, lines, "source", problems);
-
-	const previewRaw = root.preview;
-	const previewObj =
-		previewRaw && typeof previewRaw === "object" && !Array.isArray(previewRaw)
-			? (previewRaw as Record<string, unknown>)
-			: {};
-	if (
-		previewRaw !== undefined &&
-		(typeof previewRaw !== "object" || previewRaw === null || Array.isArray(previewRaw))
-	) {
-		problems.push({ line: lines.get("preview") ?? null, key: "preview", message: "[preview] must be a table" });
-	}
-	for (const key of Object.keys(previewObj)) {
-		if (!PREVIEW_KEYS.has(key)) {
-			problems.push({
-				line: lines.get(`preview.${key}`) ?? null,
-				key: `preview.${key}`,
-				message: `Unknown key "preview.${key}"`,
-			});
-		}
-	}
-	const previewMode = Object.hasOwn(previewObj, "mode")
-		? readOneOf(previewObj, "mode", SURFACE_PREVIEW_MODES, lines, "preview", problems)
-		: "none";
-	const defaultRoute = readOptionalString(previewObj, "default_route", 512, lines, "preview", problems) ?? "/";
-	const allowCompare = readOptionalBool(previewObj, "allow_compare", false, lines, "preview", problems);
-	const allowPointToChange = readOptionalBool(previewObj, "allow_point_to_change", false, lines, "preview", problems);
-
-	if (problems.length > 0 || !slug || !title || !group || !archetype || !status || !sourceKind || !previewMode) {
-		return { ok: false, problems };
-	}
-
-	return {
-		ok: true,
-		file: {
-			schema: SURFACE_SCHEMA_VERSION,
-			slug,
-			title,
-			group,
-			archetype,
-			...(kind ? { kind } : {}),
-			...(accentHex !== null ? { accentHex } : {}),
-			...(isGlobal !== null ? { isGlobal } : {}),
-			icon,
-			status,
-			autoPublish,
-			source: {
-				kind: sourceKind,
-				repository,
-				baseBranch,
-				siteSlug,
-				folderRoot,
-			},
-			preview: {
-				mode: previewMode,
-				defaultRoute,
-				allowCompare,
-				allowPointToChange,
-			},
-		},
-	};
-}
-
-export function renderSurfaceManifestToml(file: SurfaceManifestFile): string {
-	const lines: string[] = [
-		`schema = ${escapeTomlString(file.schema)}`,
-		`slug = ${escapeTomlString(file.slug)}`,
-		`title = ${escapeTomlString(file.title)}`,
-		`group = ${escapeTomlString(file.group)}`,
-		`archetype = ${escapeTomlString(file.archetype)}`,
-		...(file.kind ? [`kind = ${escapeTomlString(file.kind)}`] : []),
-		...(file.accentHex ? [`accent = ${escapeTomlString(file.accentHex)}`] : []),
-		...(file.isGlobal ? ["global = true"] : []),
-		`icon = ${escapeTomlString(file.icon)}`,
-		`status = ${escapeTomlString(file.status)}`,
-		`auto_publish = ${file.autoPublish ? "true" : "false"}`,
-		"",
-		"[source]",
-		`kind = ${escapeTomlString(file.source.kind)}`,
-	];
-	if (file.source.repository) lines.push(`repository = ${escapeTomlString(file.source.repository)}`);
-	if (file.source.baseBranch) lines.push(`base_branch = ${escapeTomlString(file.source.baseBranch)}`);
-	if (file.source.siteSlug) lines.push(`site_slug = ${escapeTomlString(file.source.siteSlug)}`);
-	if (file.source.folderRoot) lines.push(`folder_root = ${escapeTomlString(file.source.folderRoot)}`);
-	lines.push(
-		"",
-		"[preview]",
-		`mode = ${escapeTomlString(file.preview.mode)}`,
-		`default_route = ${escapeTomlString(file.preview.defaultRoute)}`,
-		`allow_compare = ${file.preview.allowCompare ? "true" : "false"}`,
-		`allow_point_to_change = ${file.preview.allowPointToChange ? "true" : "false"}`,
-		"",
-	);
-	return lines.join("\n");
-}
-
-export interface SurfaceOrderFile {
-	readonly products: readonly string[];
-	readonly operations: readonly string[];
-}
-
-export function parseSurfaceOrderFile(text: string): SurfaceOrderFile {
-	const products: string[] = [];
-	const operations: string[] = [];
-	const seen = new Set<string>();
-	let current: "products" | "operations" = "products";
-	for (const rawLine of text.split(/\r?\n/)) {
-		const line = rawLine.trim();
-		if (!line || line.startsWith("# ")) continue;
-		const heading = /^##\s+(products|operations|building|running)\s*$/i.exec(line);
-		if (heading) {
-			const label = heading[1]?.toLowerCase();
-			current = label === "operations" || label === "running" ? "operations" : "products";
-			continue;
-		}
-		const item = /^[-*]\s+([a-z0-9]+(?:-[a-z0-9]+)*)(?:\s|$)/.exec(line);
-		if (item?.[1] && isSurfaceSlug(item[1]) && !seen.has(item[1])) {
-			seen.add(item[1]);
-			(current === "products" ? products : operations).push(item[1]);
-		}
-	}
-	return { products, operations };
-}
-
-export function renderSurfaceOrderFile(order: SurfaceOrderFile): string {
-	const lines: string[] = ["## Products"];
-	for (const slug of order.products) lines.push(`- ${slug}`);
-	lines.push("", "## Operations");
-	for (const slug of order.operations) lines.push(`- ${slug}`);
-	lines.push("");
-	return lines.join("\n");
-}
 
 export interface StartSurfaceSessionOptions {
 	readonly title?: string;
@@ -423,6 +49,7 @@ export interface StartSurfaceSessionOptions {
 	readonly originLabel?: string;
 	readonly clientInputId?: string;
 	readonly images?: readonly SurfaceImageRef[];
+	readonly previewBaseChangeIds?: readonly string[];
 }
 
 export interface CreateSurfaceRpcInput {
@@ -435,6 +62,27 @@ export interface CreateSurfaceRpcInput {
 	readonly folderRoot?: string | null;
 	readonly briefSummary?: string | null;
 	readonly isGlobal?: boolean;
+	readonly repositoryKey?: string | null;
+	readonly repositorySubpath?: string | null;
+	readonly defaultBranch?: string | null;
+}
+
+export interface BindSurfaceRepositoryInput {
+	readonly repositoryKey: string;
+	readonly repositorySubpath?: string | null;
+	readonly defaultBranch?: string | null;
+}
+
+export interface SetSurfaceAppRuntimeConfigInput {
+	readonly runtimeEnvConfig: Readonly<Record<string, string>>;
+	readonly linkedDatabaseName: string | null;
+}
+
+export interface GrantSurfaceAppSecretInput {
+	readonly secretId: string;
+	readonly siteId: string;
+	readonly scope: SurfaceAppSecretScope;
+	readonly targetEnv: SurfaceAppTargetEnv;
 }
 
 export interface CreateSurfaceAutomationInput {
@@ -507,6 +155,40 @@ function surfaceImageRows(
 	return images.map((image) => ({ objectSha256: image.sha256, bytes: image.bytes, mediaType: image.mediaType }));
 }
 
+function automationOf(data: unknown, name: string): SurfaceAutomationSummary {
+	if (!data || typeof data !== "object" || Array.isArray(data))
+		throw new CloudSurfacesError(`Invalid ${name} payload`);
+	return parseSurfaceAutomationSummary((data as Record<string, unknown>).automation, "automation");
+}
+
+function abortReason(signal: AbortSignal): unknown {
+	return signal.reason !== undefined ? signal.reason : new DOMException("The operation was aborted.", "AbortError");
+}
+
+function raceAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+	if (signal.aborted) {
+		void promise.catch(() => undefined);
+		return Promise.reject(abortReason(signal));
+	}
+	return new Promise<T>((resolve, reject) => {
+		const onAbort = (): void => {
+			void promise.catch(() => undefined);
+			reject(abortReason(signal));
+		};
+		signal.addEventListener("abort", onAbort, { once: true });
+		promise.then(
+			(value) => {
+				signal.removeEventListener("abort", onAbort);
+				resolve(value);
+			},
+			(error: unknown) => {
+				signal.removeEventListener("abort", onAbort);
+				reject(error);
+			},
+		);
+	});
+}
+
 export class CloudSurfacesClient {
 	readonly #supabase: SupabaseClient;
 
@@ -514,16 +196,23 @@ export class CloudSurfacesClient {
 		this.#supabase = supabase;
 	}
 
-	async #rpc(name: string, args: Record<string, unknown>): Promise<unknown> {
-		const { data, error } = await this.#supabase.rpc(name, args);
+	async #rpc(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
+		if (signal?.aborted) throw abortReason(signal);
+		const call = this.#supabase.rpc(name, args);
+		const target =
+			signal && call && typeof (call as { abortSignal?: unknown }).abortSignal === "function"
+				? call.abortSignal(signal)
+				: call;
+		const pending = Promise.resolve(target);
+		const { data, error } = signal ? await raceAbort(pending, signal) : await pending;
 		if (error) {
 			throw new CloudSurfacesError(error.message || `${name} failed`, error.code ?? null);
 		}
 		return data;
 	}
 
-	async isSurfacesEnabled(): Promise<boolean> {
-		const data = await this.#rpc("qorpera_surfaces_enabled", {});
+	async isSurfacesEnabled(signal?: AbortSignal): Promise<boolean> {
+		const data = await this.#rpc("qorpera_surfaces_enabled", {}, signal);
 		return data === true;
 	}
 
@@ -550,8 +239,8 @@ export class CloudSurfacesClient {
 		};
 	}
 
-	async listSurfaces(companyId: string): Promise<SurfaceSummary[]> {
-		const data = await this.#rpc("qorpera_list_surfaces", { p_company_id: companyId });
+	async listSurfaces(companyId: string, signal?: AbortSignal): Promise<SurfaceSummary[]> {
+		const data = await this.#rpc("qorpera_list_surfaces", { p_company_id: companyId }, signal);
 		if (!Array.isArray(data)) throw new CloudSurfacesError("Invalid qorpera_list_surfaces payload");
 		return data.map((item, index) => parseSurfaceSummary(item, `surfaces[${index}]`));
 	}
@@ -568,18 +257,37 @@ export class CloudSurfacesClient {
 			p_folder_root: input.folderRoot ?? null,
 			p_brief_summary: input.briefSummary ?? null,
 			p_is_global: input.isGlobal ?? input.kind === "identity",
+			...(input.repositoryKey !== undefined ? { p_repository_key: input.repositoryKey } : {}),
+			...(input.repositorySubpath !== undefined ? { p_repository_subpath: input.repositorySubpath } : {}),
+			...(input.defaultBranch !== undefined ? { p_default_branch: input.defaultBranch } : {}),
 		});
 		return parseSurfaceSummary(data, "surface");
 	}
 
-	async bootstrapCompanySurfaces(companyId: string): Promise<SurfaceSummary[]> {
-		const data = await this.#rpc("qorpera_bootstrap_company_surfaces", { p_company_id: companyId });
+	async listCompanyCodeRepositories(companyId: string, signal?: AbortSignal): Promise<CompanyCodeRepositorySummary[]> {
+		const data = await this.#rpc("qorpera_list_company_code_repositories", { p_company_id: companyId }, signal);
+		if (!Array.isArray(data)) throw new CloudSurfacesError("Invalid qorpera_list_company_code_repositories payload");
+		return data.map((item, index) => parseCompanyCodeRepositorySummary(item, `codeRepositories[${index}]`));
+	}
+
+	async bindSurfaceRepository(surfaceId: string, input: BindSurfaceRepositoryInput): Promise<SurfaceSummary> {
+		const data = await this.#rpc("qorpera_bind_surface_repository", {
+			p_surface_id: surfaceId,
+			p_repository_key: input.repositoryKey,
+			p_repository_subpath: input.repositorySubpath ?? null,
+			p_default_branch: input.defaultBranch ?? "main",
+		});
+		return parseSurfaceSummary(data, "surface");
+	}
+
+	async bootstrapCompanySurfaces(companyId: string, signal?: AbortSignal): Promise<SurfaceSummary[]> {
+		const data = await this.#rpc("qorpera_bootstrap_company_surfaces", { p_company_id: companyId }, signal);
 		if (!Array.isArray(data)) throw new CloudSurfacesError("Invalid qorpera_bootstrap_company_surfaces payload");
 		return data.map((item, index) => parseSurfaceSummary(item, `surfaces[${index}]`));
 	}
 
-	async getSurfaceWorkspace(surfaceId: string): Promise<SurfaceWorkspace> {
-		const data = await this.#rpc("qorpera_get_surface_workspace", { p_surface_id: surfaceId });
+	async getSurfaceWorkspace(surfaceId: string, signal?: AbortSignal): Promise<SurfaceWorkspace> {
+		const data = await this.#rpc("qorpera_get_surface_workspace", { p_surface_id: surfaceId }, signal);
 		return parseSurfaceWorkspace(data, "workspace");
 	}
 
@@ -615,13 +323,22 @@ export class CloudSurfacesClient {
 		const images = options.images ?? [];
 		if (images.length > 0 && !options.clientInputId)
 			throw new CloudSurfacesError("Surface session images need a client input id");
+		const previewBaseChangeIds = [
+			...new Set((options.previewBaseChangeIds ?? []).map((id) => id.trim()).filter((id) => id.length > 0)),
+		].slice(0, 64);
+		const originRef =
+			previewBaseChangeIds.length > 0
+				? target
+					? { ...target, previewBaseChangeIds }
+					: { previewBaseChangeIds }
+				: target;
 		const args = {
 			p_surface_id: surfaceId,
 			p_prompt: prompt,
 			p_title: options.title ?? null,
 			p_origin_kind: options.originKind ?? (target ? "point_to_change" : "member"),
 			p_origin_label: options.originLabel ?? null,
-			p_origin_ref: target,
+			p_origin_ref: originRef,
 			p_exploration_count: options.explorationCount ?? null,
 			p_exploration_title: options.explorationTitle ?? null,
 			...(options.variantLabels ? { p_variant_labels: [...options.variantLabels] } : {}),
@@ -642,17 +359,46 @@ export class CloudSurfacesClient {
 		message: string,
 		keepOpen = true,
 		attach?: { clientInputId: string; images: readonly SurfaceImageRef[] },
+		changeId?: string | null,
 	): Promise<SurfaceSession> {
-		const args = { p_session_id: sessionId, p_message: message, p_keep_open: keepOpen };
-		const data =
+		const normalizedChangeId = changeId?.trim() || null;
+		const baseArgs = { p_session_id: sessionId, p_message: message, p_keep_open: keepOpen };
+		const rpcName =
 			attach && attach.images.length > 0
-				? await this.#rpc("qorpera_reply_surface_session_with_images", {
-						...args,
+				? "qorpera_reply_surface_session_with_images"
+				: "qorpera_reply_surface_session";
+		const args =
+			attach && attach.images.length > 0
+				? {
+						...baseArgs,
 						p_client_input_id: attach.clientInputId,
 						p_images: surfaceImageRows(attach.images),
-					})
-				: await this.#rpc("qorpera_reply_surface_session", args);
+						...(normalizedChangeId ? { p_change_id: normalizedChangeId } : {}),
+					}
+				: {
+						...baseArgs,
+						...(normalizedChangeId ? { p_change_id: normalizedChangeId } : {}),
+					};
+		const data = await this.#rpc(rpcName, args);
 		return parseSurfaceSession(data, "session");
+	}
+
+	async noteSurfaceSession(sessionId: string, message: string, to: readonly string[]): Promise<SurfaceSession> {
+		const data = await this.#rpc("qorpera_surface_session_note", {
+			p_session_id: sessionId,
+			p_message: message,
+			p_to: [...to],
+		});
+		return parseSurfaceSession(data, "session");
+	}
+
+	async unseenSurfaceNotes(companyId: string, signal?: AbortSignal): Promise<SurfaceUnseenNote[]> {
+		const data = await this.#rpc("qorpera_surface_unseen_notes", { p_profile_id: companyId }, signal);
+		return parseSurfaceUnseenNotes(data);
+	}
+
+	async markSurfaceNotesSeen(sessionId: string): Promise<void> {
+		await this.#rpc("qorpera_surface_notes_seen", { p_session_id: sessionId });
 	}
 
 	async surfaceSessionImages(sessionId: string): Promise<SurfaceSessionImages> {
@@ -686,6 +432,24 @@ export class CloudSurfacesClient {
 		return parseSurfaceSession(data, "session");
 	}
 
+	async chooseSurfaceChangeOption(changeId: string): Promise<SurfaceSession> {
+		const data = await this.#rpc("qorpera_choose_surface_change_option", { p_change_id: changeId });
+		return parseSurfaceSession(data, "session");
+	}
+
+	async discardSurfaceOptionGroup(sessionId: string, optionGroupKey: string): Promise<SurfaceSession> {
+		const data = await this.#rpc("qorpera_discard_surface_option_group", {
+			p_session_id: sessionId,
+			p_option_group_key: optionGroupKey,
+		});
+		return parseSurfaceSession(data, "session");
+	}
+
+	async discardSurfaceSession(sessionId: string): Promise<SurfaceSession> {
+		const data = await this.#rpc("qorpera_discard_surface_session", { p_session_id: sessionId });
+		return parseSurfaceSession(data, "session");
+	}
+
 	async undoSurfaceChange(changeId: string): Promise<SurfaceSession> {
 		const data = await this.#rpc("qorpera_undo_surface_change", { p_change_id: changeId });
 		return parseSurfaceSession(data, "session");
@@ -709,6 +473,21 @@ export class CloudSurfacesClient {
 			p_change_ids: [...changeIds],
 		});
 		return parseSurfaceSession(data, "session");
+	}
+
+	async ensureSurfaceReconciliation(
+		surfaceId: string,
+		changeIds: readonly string[],
+		conflictPaths: readonly string[] = [],
+		retry = false,
+	): Promise<SurfaceReconciliation> {
+		const data = await this.#rpc("qorpera_ensure_surface_reconciliation", {
+			p_surface_id: surfaceId,
+			p_change_ids: [...changeIds],
+			p_conflict_paths: [...conflictPaths],
+			p_retry: retry,
+		});
+		return parseSurfaceReconciliation(data, "reconciliation");
 	}
 
 	async spawnCrossSurfaceSession(request: CrossSurfaceHandoffRequest): Promise<SurfaceSession> {
@@ -736,13 +515,125 @@ export class CloudSurfacesClient {
 		return parseSurfacePreviewCompositionState(data, "previewState");
 	}
 
+	async selectSurfaceTrackPreview(
+		surfaceId: string,
+		options: {
+			readonly sessionId?: string | null;
+			readonly combineSessionIds?: readonly string[] | null;
+			readonly activeRoute?: string;
+		} = {},
+	): Promise<SurfacePreviewCompositionState> {
+		const data = await this.#rpc("qorpera_select_surface_track_preview", {
+			p_surface_id: surfaceId,
+			p_session_id: options.sessionId ?? null,
+			p_combine_session_ids: options.combineSessionIds ? [...options.combineSessionIds] : null,
+			p_active_route: options.activeRoute ?? "/",
+		});
+		return parseSurfacePreviewCompositionState(data, "previewState");
+	}
+
+	async shipSurfaceTrack(sessionId: string, publish = false): Promise<SurfaceSession> {
+		const data = await this.#rpc("qorpera_ship_surface_track", {
+			p_session_id: sessionId,
+			p_publish: publish,
+		});
+		return parseSurfaceSession(data, "session");
+	}
+
+	async combineSurfaceTracks(
+		surfaceId: string,
+		sessionIds: readonly string[],
+		land = false,
+	): Promise<SurfaceCombineTracksResult> {
+		const data = await this.#rpc("qorpera_combine_surface_tracks", {
+			p_surface_id: surfaceId,
+			p_session_ids: [...sessionIds],
+			p_land: land,
+		});
+		return parseSurfaceCombineTracksResult(data, "combineTracks");
+	}
+
+	async cancelSurfaceSessionTurn(sessionId: string): Promise<SurfaceSession> {
+		const data = await this.#rpc("qorpera_cancel_surface_session_turn", {
+			p_session_id: sessionId,
+		});
+		return parseSurfaceSession(data, "session");
+	}
+
+	async getSurfaceSessionArtifact(artifactId: string, signal?: AbortSignal): Promise<SurfaceSessionArtifact> {
+		const data = await this.#rpc("qorpera_get_surface_session_artifact", { p_artifact_id: artifactId }, signal);
+		return parseSurfaceSessionArtifact(data, "artifact");
+	}
+
+	async linkSurfaceTrackPr(
+		sessionId: string,
+		externalPr: SurfaceSessionExternalPr | null,
+		trackBranch?: string | null,
+	): Promise<SurfaceSession> {
+		const data = await this.#rpc("qorpera_link_surface_track_pr", {
+			p_session_id: sessionId,
+			p_external_pr: externalPr,
+			...(trackBranch !== undefined ? { p_track_branch: trackBranch } : {}),
+		});
+		return parseSurfaceSession(data, "session");
+	}
+
 	async publishSurface(surfaceId: string): Promise<SurfaceSummary> {
 		const data = await this.#rpc("qorpera_publish_surface", { p_surface_id: surfaceId });
 		return parseSurfaceSummary(data, "surface");
 	}
 
-	async listAutomations(companyId: string): Promise<SurfaceAutomationSummary[]> {
-		const data = await this.#rpc("qorpera_list_automations", { p_company_id: companyId });
+	async askSurfacePublish(surfaceId: string, userId: string): Promise<SurfaceSummary> {
+		const data = await this.#rpc("qorpera_ask_surface_publish", { p_surface_id: surfaceId, p_user_id: userId });
+		return parseSurfaceSummary(data, "surface");
+	}
+
+	async declineSurfacePublishAsk(surfaceId: string): Promise<SurfaceSummary> {
+		const data = await this.#rpc("qorpera_decline_surface_publish_ask", { p_surface_id: surfaceId });
+		return parseSurfaceSummary(data, "surface");
+	}
+
+	async withdrawSurfacePublishAsk(surfaceId: string): Promise<SurfaceSummary> {
+		const data = await this.#rpc("qorpera_withdraw_surface_publish_ask", { p_surface_id: surfaceId });
+		return parseSurfaceSummary(data, "surface");
+	}
+
+	async getSurfaceAppRuntimeConfig(surfaceId: string, signal?: AbortSignal): Promise<SurfaceAppRuntimeConfig> {
+		const data = await this.#rpc("qorpera_get_surface_app_runtime_config", { p_surface_id: surfaceId }, signal);
+		return parseSurfaceAppRuntimeConfig(data, "runtimeConfig");
+	}
+
+	async setSurfaceAppRuntimeConfig(
+		surfaceId: string,
+		input: SetSurfaceAppRuntimeConfigInput,
+	): Promise<SurfaceAppRuntimeConfig> {
+		const data = await this.#rpc("qorpera_set_surface_app_runtime_config", {
+			p_surface_id: surfaceId,
+			p_runtime_env_config: input.runtimeEnvConfig,
+			p_linked_database_name: input.linkedDatabaseName,
+		});
+		return parseSurfaceAppRuntimeConfig(data, "runtimeConfig");
+	}
+
+	async grantAppSecret(companyId: string, input: GrantSurfaceAppSecretInput): Promise<void> {
+		await this.#rpc("qorpera_grant_app_secret", {
+			p_profile_id: companyId,
+			p_secret_id: input.secretId,
+			p_site_id: input.siteId,
+			p_scope: input.scope,
+			p_target_env: input.targetEnv,
+		});
+	}
+
+	async revokeAppSecretGrant(companyId: string, grantId: string): Promise<void> {
+		await this.#rpc("qorpera_revoke_app_secret_grant", {
+			p_profile_id: companyId,
+			p_grant_id: grantId,
+		});
+	}
+
+	async listAutomations(companyId: string, signal?: AbortSignal): Promise<SurfaceAutomationSummary[]> {
+		const data = await this.#rpc("qorpera_list_automations", { p_company_id: companyId }, signal);
 		if (!Array.isArray(data)) throw new CloudSurfacesError("Invalid qorpera_list_automations payload");
 		return data.map((item, index) => parseSurfaceAutomationSummary(item, `automations[${index}]`));
 	}
@@ -781,13 +672,26 @@ export class CloudSurfacesClient {
 		return parseSurfaceAutomationSummary(data, "automation");
 	}
 
+	async offerAutomation(automationId: string, toUserId: string): Promise<SurfaceAutomationSummary> {
+		const data = await this.#rpc("qorpera_offer_surface_automation", {
+			p_automation_id: automationId,
+			p_to_user_id: toUserId,
+		});
+		return automationOf(data, "qorpera_offer_surface_automation");
+	}
+
+	async answerAutomationOffer(offerId: string, yes: boolean): Promise<SurfaceAutomationSummary> {
+		const data = await this.#rpc("qorpera_answer_surface_automation_offer", { p_offer_id: offerId, p_yes: yes });
+		return automationOf(data, "qorpera_answer_surface_automation_offer");
+	}
+
 	async deleteAutomation(automationId: string): Promise<boolean> {
 		const data = await this.#rpc("qorpera_delete_surface_automation", { p_automation_id: automationId });
 		return data === true;
 	}
 
-	async getMigrationChecklist(companyId: string): Promise<SurfaceMigrationChecklist> {
-		const data = await this.#rpc("qorpera_surface_migration_checklist", { p_company_id: companyId });
+	async getMigrationChecklist(companyId: string, signal?: AbortSignal): Promise<SurfaceMigrationChecklist> {
+		const data = await this.#rpc("qorpera_surface_migration_checklist", { p_company_id: companyId }, signal);
 		return parseSurfaceMigrationChecklist(data, "migrationChecklist");
 	}
 
@@ -804,12 +708,20 @@ export class CloudSurfacesClient {
 }
 
 export type {
+	CompanyCodeRepositorySummary,
 	PointToChangeTarget,
+	SurfaceAppRuntimeConfig,
+	SurfaceAppSecretScope,
+	SurfaceAppTargetEnv,
 	SurfaceAutomationSummary,
 	SurfaceChangeUnit,
+	SurfaceCombineTracksResult,
 	SurfaceMigrationChecklist,
 	SurfacePreviewCompositionState,
+	SurfaceReconciliation,
 	SurfaceSession,
+	SurfaceSessionArtifact,
+	SurfaceSessionExternalPr,
 	SurfaceSessionMessage,
 	SurfaceSummary,
 	SurfaceWorkspace,

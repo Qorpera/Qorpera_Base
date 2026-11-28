@@ -346,7 +346,8 @@ The raw object reads and uploads by hash and the read lease went with legacy swe
   the web never writes; an empty layout leaves no row). The layout is
   `qorpera.member-app-layout/v1` `{places, groups, colours?}` (packages/web/src/cloud/app-groups.ts).
   A place's key is `page:mailbox|members|bank`, `app:<name>`, `concepts`, `sites`,
-  `whats-new` (the What's new page, since `20260930729000`) or `group:<id>`.
+  `whats-new` (the What's new page, since `20260930729000`) or `group:<id>`. The Sites page is gone (24 Nov 2026):
+  `sites` is still a valid key, and the web draws no tile for it.
   `colours` (since `20260930731000`) maps such a key to one of the agents' palette
   colours (`charcoal`, `brown`, `coral`, `orange`, `gold`, `green`, `teal`, `blue`,
   `purple`, `pink`, `gray`), at most 300; a layout with colours alone is kept.
@@ -355,6 +356,18 @@ The raw object reads and uploads by hash and the read lease went with legacy swe
   icons (`apps/<name>/icons/<id>.svg`, `@qorpera/cloud-client/app-icons`), at most 300.
   Any member. Reset takes it away and Undo puts it back; `own.apps` counts it,
   each colour and each icon as one.
+- Each member's own order and sections of the rail's interfaces (`20260930892000`):
+  the company seeds no sections. `qorpera_member_surface_rail(p_profile_id)` →
+  `qorpera.member-surface-rail-read/v1` `{layout, updatedAt}` and
+  `qorpera_set_member_surface_rail(p_profile_id, p_layout, p_expected)` (whole
+  document, QSR01 when `p_expected` is not the last `updatedAt`, 22023 for a shape
+  the web never writes; an empty layout leaves no row). The layout is
+  `qorpera.member-surface-rail/v1` `{order, sections}`: `order` the surface ids in no
+  section, top to bottom; `sections` `[{id, name, surfaces}]`, top to bottom (an id
+  1-40 of `a-z0-9-`, a name 1-40 characters on one line); each surface id at most once,
+  at most 500 ids and 50 sections (packages/web/src/cloud/surface-rail-layout.ts). Any
+  member. Reset takes it away and Undo puts it back; `own.surfaces` counts the
+  order as one and each section as one.
 - Light asks (`20260930761000`, deploy/first-node/RUNTIME-LIGHT-ASK.md): one small
   question a member's own action raises, answered by one call to the small model
   with no tools, with nothing shown in a conversation.
@@ -955,18 +968,21 @@ Contract: the 2026-10-02 amendment "quoted outside content in a member's message
   the platform (23505 when taken). The domain is one platform setting: a mailbox keeps only its local part, so
   `email` always shows the current domain. Owners and admins only (42501); 54000 past 20 mailboxes or 50 hooks;
   0A000 before the mail domain is set.
-- Company mail handles (20260930796000): a new mailbox's local part is `<box>.<handle>` (one dot), where the box
-  is 1–39 lowercase letters, digits, hyphens and underscores (letter or digit at both ends) and the handle is the
-  company's part of the address, 2–24 lowercase letters, digits and inner hyphens. Anything else is refused (22023
-  "A new address is a name, a dot and the company's handle, like hello.acme"); the reserved names and names that read
-  as Qorpera are refused for the box and the handle each (22023, the messages above). A handle belongs to one company
-  across the platform and stays its own while the company exists, also when its mailboxes are removed. An owner's or
-  admin's `qorpera_create_company_mailbox` with a free handle claims it for the company, up to 3 handles a company
-  (54000 "A company has at most 3 email handles"; removing mailboxes frees none); a handle another company
-  owns, or that another company's live mailbox ends in or equals, is 23505 "This address is taken". An agent's
-  `manage_hook` mailbox uses only a handle the company already owns (42501 "Only a member can choose the company's
-  email handle"). Mailboxes made before this (no dot, such as `brooks`) keep working; each such address that is a
-  valid handle became its company's handle.
+- Company mail handles (20260930796000, bare handles 20260930926000): a member's new mailbox local part is either
+  the bare company handle `<handle>` (2–24 lowercase letters, digits and inner hyphens, e.g. `acme`) or `<box>.<handle>`
+  (one dot), where the box is 1–39 lowercase letters, digits, hyphens and underscores (letter or digit at both ends);
+  anything else is refused (22023 "A new address is the company's handle or a name, a dot and the handle, like acme or
+  sales.acme"). An agent's `manage_hook` mailbox requires `<box>.<handle>` (22023 "A new address is a name, a dot and
+  the company's handle, like hello.acme") under a handle the company already owns (42501 "Only a member can choose the
+  company's email handle"). The reserved RFC 2142 operations names and names that read as Qorpera are refused for both
+  the box and the handle, and generic platform/business names (`support`, `help`, `billing`, `info`, `team`, `contact`,
+  `hello`, `sales`, etc.) are reserved for handles so no company can claim them as bare addresses on the shared domain
+  while still allowing them as `<box>.<handle>` prefixes (22023, the messages above). A handle belongs to one company across the platform and stays its own while the
+  company exists, also when its mailboxes are removed. An owner's or admin's `qorpera_create_company_mailbox` with a
+  free handle claims it for the company, up to 3 handles a company (54000 "A company has at most 3 email handles";
+  removing mailboxes frees none); a handle another company owns, or that another company's live mailbox ends in or
+  equals, is 23505 "This address is taken". Mailboxes made before handles (no dot, such as `brooks`) keep working; each
+  such address that is a valid handle became its company's handle.
 - `qorpera_company_mail_handle_status(p_profile_id, p_handle)` → `ours` (the company owns it), `free`, `taken` or
   `invalid` (not a handle, reserved, or reads as Qorpera); read-only, for a live check while a member types.
   `qorpera_company_mail_handles(p_profile_id)` → `{domain, handles}`: the mail domain (null before it is set) and the
@@ -1016,7 +1032,10 @@ Contract: the 2026-10-02 amendment "quoted outside content in a member's message
   message's text on one line (at most 200 characters; never for account mail; absent once the text is no longer kept),
   and each send of `qorpera_member_mail_waiting` may carry `snippet`, the start of the text the agent wants to send,
   and `cc`, its cc recipients as the agent gave them.
-  Both are outside words to show as text only; a client must also work without them.
+  Since 20260930930000 a received message of `qorpera_member_mail_thread` may also carry `html` (at most 262,144
+  characters while its stored message is kept; never for account mail) and `htmlTruncated`, and
+  `qorpera_mail_thread_snippet` falls back to stripped text from `html` when `text` is absent or blank.
+  Both are outside words to show safely; a client must also work without them.
 - Members send mail (20260930716000_member_mail_send, step M2e; founder decision, 10 November 2026): a member who
   may write in the company (owner, admin or contributor) calls
   `qorpera_send_member_mail(p_environment_id, p_request)` with `{sendId, from, to, cc?, subject, text}` →
@@ -1044,6 +1063,49 @@ Contract: the 2026-10-02 amendment "quoted outside content in a member's message
   message a member sent themself carries `member` (`{userId, name?}`; the name is theirs in the company now, absent
   once they have left) and no `staffAgent`; in `qorpera_member_mail_threads` a thread whose newest message is such
   an email carries `sentBy`, the same shape.
+- Google mail in the Mailbox (20260930927000_google_mailboxes): an owner or admin calls
+  `qorpera_begin_google_mailbox(p_environment_id, p_mailbox_id?)`, which answers the same ticket as
+  `qorpera_begin_cloud_secret_capture` for connector `gmail`, marked for the Mailbox; the web starts and confirms it on
+  the broker as any connector sign-in. Owners and admins can also call
+  `qorpera_connect_existing_google_mailbox(p_environment_id, p_secret_id)` to link an already-active company Gmail
+  connection from Settings → Company connections directly without a second Google OAuth redirect, returning either
+  `qorpera.google-mailbox-connected/v1` (`outcome: "linked" | "relinked"`, `mailboxId`, `hookId`, `address`, `secretId`)
+  or `qorpera.google-mailbox-refused/v1` (`reason: "address_taken"`). On OAuth confirm the broker reads the Google
+  account's address and creates the Google mailbox, or re-links the one with that address (sign in again;
+  `p_mailbox_id`, the mailbox's `hookId`, names it). A refused confirm answers 403
+  `qorpera.cloud-connector-oauth-failed/v1` with `reason` `address_taken` (another company brings the address in) or
+  `wrong_account` (with `address`, the one to sign in with, and `message`), and the usual `declined`, `expired`,
+  `browser_mismatch`, `state_unknown`. A confirmed one answers `mailbox: {mailboxId, address, outcome}` beside
+  `accountLabel`. In `qorpera_member_mail_addresses` every entry carries `kind` (`qorpera` or `google`); a Google entry
+  also carries `google: {state, broughtIn, total, capped, lastWeek}`, `state` one of `bringing_in`, `live`,
+  `sign_in_again`, `paused`; `total` is the number of messages Gmail holds for the account (sent mail and drafts
+  included, never below `broughtIn`). `capped` is true when the first import stopped at its 50,000 limit with more mail
+  at Google; a reconnect's import of the mail from while the address was removed keeps it, since the older mail is still
+  missing. Show "The newest 50,000 messages are here." when `state` is `live` and `capped`.
+  `qorpera_pause_google_mailbox(p_mailbox_id, p_paused)` takes the entry's `hookId` and stops or restarts bringing mail
+  in. Remove is `qorpera_set_event_hook_status(hookId, 'removed')`: a mailbox-owned Google sign-in ends while a linked
+  Settings company Gmail connection stays active, and the mail brought in stays;
+  when the same company connects the same address again, the same mailbox comes back (confirm `outcome: "relinked"`,
+  same `hookId`) and brings in the mail of the time it was removed, then finishes any import Remove interrupted (`state`
+  stays `bringing_in` until both are done). Sending from a Google address leaves through Gmail; while the state is
+  `sign_in_again` a send answers 0A000 "Google asked you to sign in again."; a Google address carries no attachments.
+  All three member RPCs answer 42501 to a member who is not an owner or admin (`not_allowed`).
+- Mailbox email actions (20260930931000_mailbox_email_actions): `qorpera_member_mail_threads(p_environment_id, p_request)`
+  adds `view` (`inbox` default when `direction` is omitted, `starred`, `archived`, `sent`, `trash`, `all`) and returns
+  `starred`, `trashedAt`, `archivedAt`, `canUnsubscribe` on each thread; `all` excludes trashed threads (whereas agent
+  `find_mail`'s `all` includes them). `qorpera_member_mail_thread` returns `starred`, `trashedAt`, `archivedAt`,
+  `senderBlocked`, `unsubscribe` on the thread and `unsubscribe` on each received message (absent for account mail).
+  Members who can write (owners, admins, contributors; viewers get 42501) call:
+  - `qorpera_member_mail_update_threads(p_environment_id, p_threads, p_action)` (`trash`, `restore`, `archive`,
+    `unarchive`, `star`, `unstar`, 1..50 thread ids; syncs to linked Gmail mailboxes via `qorpera_google_mail_actions`).
+  - `qorpera_member_mail_unsubscribe(p_environment_id, p_thread, p_delivery_id?)` → `{unsubscribeId, thread, method,
+    status, ...}` (`one_click` queued for `mail-outbox` HTTPS POST, same-domain `mailto` queued in outbox with fixed
+    unsubscribe body and sanitized subject, or `browser_required` with `urls[]`).
+  - `qorpera_member_mail_block_sender(p_environment_id, p_sender, p_trash_existing?)` → `{id, sender, matchKind,
+    blocked, trashedCount, trashedThreads, trashedArchivedThreads, createdAt}` and
+    `qorpera_member_mail_unblock_sender(p_environment_id, p_sender)` (exact email or `@domain`; auto-trashes future
+    mail, suppresses routine wakes, and syncs reversible Gmail `TRASH` filter).
+  Any member (including viewers) may read blocked senders via `qorpera_member_mail_blocked_senders(p_environment_id)`.
 
 
 ### Digital Post (20260930529000_digital_post_sync)
@@ -1384,6 +1446,28 @@ Each call answers 42501 for a caller who is not a member of the company.
   members, the agents with whom they work for and the open asks; `qorpera_offer_agents_to_member(binding, {member,
   agents, why})` asks one member (an id, email, full name or a first name only they have) to take 1 to 20 agents (ids or
   names). The member answers on the Members page as above.
+
+### Who owns an automation (20260930868000_surface_automation_owner)
+
+Multiplayer in place (Jonas, 23 Nov 2026). Each surface automation is owned by one member who is not a viewer, or by
+nobody: a member's new automation is theirs; one an agent or the platform makes is the member's who started the
+company. Its owner's login pays for each run it starts; a run already started keeps its login. An automation nobody
+owns, or whose owner has no login that pays, does not run: its next time comes, and its `status` is
+`needs_attention`. A member who leaves or becomes a viewer leaves their automations with nobody, and every open offer
+that names them is void.
+
+- `qorpera_list_automations(company)` and the summaries `qorpera_create_surface_automation`,
+  `qorpera_update_surface_automation` and `qorpera_toggle_automation` answer carry `ownable` (false for a legacy
+  routine, which keeps its own payer), `ownerUserId` (null: nobody) and `offer`: the open offer, or one turned down in
+  the last day, `{id, fromUserId, toUserId, offeredByUserId, status: "open" | "no", answeredAt}`, else null.
+- `qorpera_offer_surface_automation(automation, to_user)`: `{moved, automation}`. Its owner, or an owner or admin,
+  offers it to a member who is not a viewer (an open offer, `moved` false); offering it to its owner moves nothing
+  (`moved` true). Anyone who is not a viewer takes one nobody owns at once (to = the caller, `moved` true). A viewer
+  cannot offer (42501) or receive (22023); anyone else is 42501; one open offer per automation (55P03).
+- `qorpera_answer_surface_automation_offer(offer, yes)`: `{status, moved, automation}`. The member offered says yes
+  (`yes`, they own it) or no (`no`); its owner or the member who offered may take it back (`yes` false, `withdrawn`).
+  A yes after its owner changed, or to a member who is now a viewer, is `void`. An offer already answered answers its
+  status. Anyone else is 42501.
 
 ### Member chats (20260930715000_member_messages)
 
@@ -1820,6 +1904,87 @@ only live ones. A day after an input's last upload `qorpera_surface_image_orphan
 `qorpera-surface-image-sweep`, every minute, one folder commit a call) deletes the folder of an input no message holds,
 or the images a held input does not list, then the row.
 
+### Interface session turns and notes (20260930866000_surface_session_notes)
+
+A session's JSON carries `turnRequestedByUserId`: the member whose turn it is on (the last member to reply, else the
+starter; null for an agent-started session nobody replied to). Its messages may have `authorKind: "note"` with
+`noteTo`, the user ids the note names (null on every other message).
+
+- `qorpera_surface_session_note(p_session_id, p_message, p_to uuid[])` (a member who is not a viewer) keeps a note from
+  the caller to the members named and answers the session. It never queues or wakes the session and its agent never
+  reads it. Refuses an empty message, no one named, more than 16 or the caller named (22023), a non-member caller or a
+  name outside the company (42501) and a missing session (P0002).
+- `qorpera_surface_unseen_notes(p_profile_id)` (any member) answers the caller's own unseen notes,
+  `[{surfaceId, sessionId, count}]`.
+- `qorpera_surface_notes_seen(p_session_id)` (any member) marks the caller's own notes in that session seen and
+  answers how many.
+
+### Asking a teammate to publish (20260930867000_surface_publish_ask)
+
+A surface's summary (`qorpera_list_surfaces`, the workspace's `surface` and every call that answers a summary) carries
+`publishAsk`: null, or `{askedByUserId, askedUserId, askedAt, changeCount, status: "open" | "declined", answeredAt}`.
+A surface holds at most one ask. Each call answers the surface's summary.
+
+- `qorpera_ask_surface_publish(p_surface_id, p_user_id)`: a member who may publish (not a viewer) asks another member
+  who may publish; a new ask replaces the surface's ask. `changeCount` is what waited to publish then. Refuses 22023
+  for oneself or nobody, 42501 when the caller or the asked member may not publish, 55000 "This surface publishes on
+  Approve" (Auto-publish on), "A publish is already running" and "Nothing to publish".
+- `qorpera_decline_surface_publish_ask(p_surface_id)`: the asked member says no; the ask stays as `declined`, with
+  `answeredAt`, for the asker to read. P0002 when no open ask names the caller.
+- `qorpera_withdraw_surface_publish_ask(p_surface_id)`: the asker takes the ask back, open or declined. P0002 when the
+  caller asked nothing there.
+
+Yes is the asked member's own `qorpera_publish_surface`, with their own authority. An ask goes when anyone's publish
+starts (a job's publish when it starts), when nothing is left to publish, and when the asked member leaves the
+company or becomes a viewer (the asker leaving closes it too). Each change sends the `surfaces` hint.
+
+### A website interface's address and preview hosts (20260930878000_surface_site_address_and_preview_hosts; updated by 20260930916000)
+
+A surface's summary `liveUrl` is its site's link as the site list gives it (`qorpera_site_url`): while hosts are on
+`https://<slug>.<hosts_domain>/`, while they are off `https://sites.qorpera.com/<slug>/`; null for a surface with no
+site. Before `20260930916000`, preview frames stayed on `https://<slug>--p<8chars>.qorpera.com/__qorpera/member` served
+by `site-serve` with 60-second passes; see `20260930916000_surface_native_edge_previews` below for the current preview
+host and pass contract.
+
+### A failed build goes back to its session (20260930889000_surface_preview_build_failure_to_session)
+
+The main preview frame (`previewState.primary` of `qorpera_get_surface_workspace` and `qorpera_set_preview_selection`;
+not compare frames) carries two more fields:
+
+- `kept`: null, or `{previewId, doorActionUrl, memberPass}`, the caller's newest unexpired `ready` preview of the same
+  surface, given only while the frame's `status` is `failed`. It is null when the caller has no earlier ready preview
+  or the surface has no site. `memberPass` is always null: the client mints one for `kept.previewId` with
+  `qorpera_mint_surface_preview_pass`, as for a ready frame without a pass.
+- `fixing`: true while the frame is `failed` and a session whose change is in this composition has a fix turn waiting
+  or running for a failed build; false otherwise.
+
+A surface's summary carries `publishBeingFixed`: true while `publishStatus` is `failed` and the session whose change
+landed last has a fix turn waiting or running for the failed publish build; false otherwise. A server without this
+migration sends none of the three fields; a client treats a missing field as null or false. The rows behind
+them change with the `surfaces` hint.
+
+### Native edge surface previews and slot hosts (20260930916000_surface_native_edge_previews)
+
+Surface previews are served directly by `qorpera-web-router` from content-addressed blobs on bounded reusable slot hosts
+instead of per-preview `--p<8chars>` hosts on `site-serve`:
+
+- `qorpera_site_preview_domain()` follows `qorpera_site_settings.hosts_domain` (default `qorpera.site`).
+- `doorActionUrl` in `qorpera_get_surface_workspace`, `qorpera_set_preview_selection`, and
+  `qorpera_mint_surface_preview_pass` targets `https://<slug>--p<slot>.<hosts_domain>/__qorpera/member` with `<slot>`
+  in `0..7`. Primary frames use slot `0` (`--p0`); compare frames use slots `1..3` (`--p1..--p3`) derived from the
+  session's 1-based position in `qorpera_member_surface_state.compare_session_ids`.
+- Preview member passes live for 120 seconds (single-use) and bind `(site_id, host, version_id)`. Redeeming a preview
+  pass at `POST /__qorpera/member` sets an HttpOnly, Secure, SameSite=None, Partitioned `__Host-qorpera_site` cookie
+  signed with `preview:<slot>` scope and pinned to that exact `version_id` for 12 hours; preview hosts never fall back
+  to the live deployment.
+- Version isolation is enforced per slot per browser (`--p0` vs `--p1..--p3` in Compare mode). Because `--p0` is reused
+  across primary previews of a site, opening two separate browser tabs on different primary previews of the same surface
+  shares `--p0`'s partitioned cookie by design in exchange for bounded reusable TLS slots and instant preview switching.
+- `qorpera-web-router` injects and serves `/__qorpera/inspector.js` on preview slot hosts after authorization, enforces
+  `Content-Security-Policy: frame-ancestors 'self' <web_origins>`, blocks service-worker script registration with 404,
+  and sends `private, max-age=31536000, immutable` only on non-HTML assets whose basename carries a mixed alphanumeric
+  content hash (unhashed assets such as `assets/hero.png` receive `private, no-cache, no-transform` with `ETag`).
+
 ### Coding environment secrets (20260928549440_coding_environment_secrets)
 
 The environment variables of a coding session's commands (an npm token, a Sentry DSN). Each is a vault secret captured
@@ -1922,7 +2087,9 @@ ends a sign-in; a member's own end when they leave, as their other secrets do. R
 
 Websites the company's agents publish from the company folder (`publish_site`), each at a private link
 `https://sites.qorpera.com/<slug>/` that visitors open with the site's password (`supabase/functions/site-serve`).
-Settings → Sites. Built switched off (`qorpera_site_settings.enabled`) until the sites host is routed.
+No page in the app lists them (the Sites page is gone, 24 Nov 2026): a website is managed on its own interface, and an
+app link shows as its card under a message that links it, where owners and admins copy its password. Built switched
+off (`qorpera_site_settings.enabled`) until the sites host is routed.
 
 - `qorpera_list_company_sites(profile)`: `[{schema: "qorpera.company-site/v1", id, slug, title, url, state, source,
   files, bytes, publishedAt, publishedBy, createdAt, passwordChangedAt}]`, newest published first, for any member of
@@ -1975,15 +2142,15 @@ host form, the app relay's cross-origin refusal and the front's `site-hosts` rou
 - `qorpera_company_site_access(profile)`: `{schema: "qorpera.company-site-access/v1", hosts, sites: [{siteId, slug,
   title, kind, source, takenDown}]}` for any member (viewers too; 42501 "Only the company's members see its sites"
   otherwise). `hosts` says whether sites have hosts of their own; `takenDown` is `{at, reason}` for a site Qorpera's
-  operators took down (Sites says why: "Qorpera took this site down: <reason>"), else null. Every site of the company,
-  by slug, also a project's site that never went live, which `qorpera_list_company_sites` leaves out: Sites draws the
-  row of such a site taken down from its `slug`, `title` (or null), `kind` and `source`. Read leniently: later steps add
-  keys (public sites, own addresses).
+  operators took down, else null (the site's card under a message says "Taken down", with the reason as its line).
+  Every site of the company, by slug, also a project's site that never went live, which `qorpera_list_company_sites`
+  leaves out: the web draws such a site taken down from its `slug`, `title` (or null), `kind` and `source`. Read
+  leniently: later steps add keys (public sites, own addresses).
 - A site taken down answers 410 on every host of it (an app link answers as off), nothing goes live on it (What's
   new's writes answer `refused`, `SITE_TAKEN_DOWN`), and Look first does not open. Nothing is deleted, and a takedown
   sticks until the operator restores it: `qorpera_unpublish_company_site` refuses such a site (55000 "Qorpera took this
   site down, so it stays as it is until Qorpera restores it. If you think this is wrong, tell us with Feedback in your
-  menu.", nothing written; Sites offers no menu for its row), `qorpera_delete_hosted_profile` refuses while any site
+  menu.", nothing written; the web no longer calls it), `qorpera_delete_hosted_profile` refuses while any site
   of the company is down (55000 "Qorpera took one of this company's sites down, so the company can't be deleted until
   Qorpera restores the site. If you think this is wrong, tell us with Feedback in your menu."), a deletion asked before
   waits, and its name is never free to another company. Only the operator takes a site down or restores it.
@@ -2038,14 +2205,76 @@ The web shows a files site in a frame on its own host (company views step 4, V1)
     frame may navigate to a site's host; only the door frames one. Not taken: adding `frame-src https://*.qorpera.com`
     to the app's own CSP, or moving the whole app to `strict-origin-when-cross-origin` with `https://*.qorpera.com` in
     its `form-action`.
+  - `/pdf-preview/` (`packages/web/public/pdf-preview/`) follows the same door pattern for inline PDF previews in
+    Studio `artifacts` blocks and Report view (`packages/web/src/app/views/surface-blocks/pdf.ts`), so the app's own `/*` CSP
+    stays free of `frame-src` and `blob:` framing. Its `_headers` entry removes the inherited `Content-Security-Policy`,
+    `X-Frame-Options` and `Permissions-Policy`, then sets `Permissions-Policy: camera=(), microphone=(), geolocation=(),
+    payment=(), usb=()`, `X-Frame-Options: SAMEORIGIN`, and `Content-Security-Policy: default-src 'none'; script-src
+    'self'; frame-src blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'`. The
+    parent viewer and `preview.js` check `event.source` and `event.origin === location.origin` both ways; `preview.js`
+    accepts one `Uint8Array`/`ArrayBuffer` payload, pins the Blob MIME type to `application/pdf`, frames the resulting
+    `blob:` URL, and revokes it on `pagehide`. `scripts/test-web-pdf-preview-browser.mjs` proves in Chromium under
+    `public/_headers` that valid PDFs render in Chromium's PDF viewer with `object-src 'none'`, `Open PDF` opens in a
+    new tab, and HTML bytes disguised as a PDF never execute script.
 - The frame: own-host answers may be framed by the web's origins (`frame-ancestors 'self' <origins>`, no
   `X-Frame-Options`); a next host's may not. Views of a member's session are not counted (`site-*` questions).
+
+#### A website on the web router: not live yet, and stored in the database (20260930881000_web_edge_db_sites_and_not_live)
+
+The native web router (`crates/qorpera-web-router`) serves `https://<slug>.<hosts_domain>/` from the snapshot
+`qorpera_web_edge_snapshot()` (service role and `qorpera_web_router` only, unchanged).
+
+- Every website (kind `files`) has `password_sha256: null`: no password opens one on the router. For a website that
+  is not public (public is `is_public` and `public_enabled` both on) the router answers its own "Not live yet" page
+  (401, no form, English or Danish by `Accept-Language`); `POST /.qorpera/unlock` answers that page too, and so does
+  any website's next host without Look first. A public website is open to everyone. App links (kind `app`) keep
+  their hash and their password page. Members' passes (`/__qorpera/member`) and Look first (`/.qorpera/enter` on the
+  next host) open it as before.
+- Each site gains `db_live` and `db_previews`, set only for a website with no live deployment, not taken down, of a
+  company not being deleted, for a version in `ready`, `live` or `kept` that has no deployment and all its bytes:
+  `db_live` (the current version, or null) is `{"id":"db:<version id>","kind":"static","manifest":{"files":{"<path>":
+  {"sha256":"<64 hex>","bytes":<n>,"content_type":"<type>"}}}}`; `db_previews` is `{"<version id>": <the same shape>}`
+  (`{}` when none). A content type outside `type/subtype` with an optional `; charset=utf-8` is
+  `application/octet-stream`. A router from before this ignores both keys.
+- `qorpera_web_edge_site_file(site uuid, version uuid, path text) returns bytea`: the router's read of one file's
+  bytes, with the edge RPCs' guard and grants (service role and `qorpera_web_router`; 42501 for any other caller).
+  Null for anything the snapshot would not list: another site's version, a version uploading or with a deployment, a
+  site with a live deployment, taken down or of a company being deleted, an app link, a path the version does not
+  have. The router checks the bytes' SHA-256 against the snapshot before it serves or keeps them.
+- A statement that inserts, updates or deletes `qorpera_company_site_versions` notifies `qorpera_web_route_changes`
+  (trigger `qorpera_web_notify_site_versions`), so the router learns of a finished or pruned version at once and not
+  at its next reconcile.
+- The migration raised `password_version` once for every website: every visitor's and member's session from before
+  ends (the app asks a new member's pass on the next open).
+
+#### Deleting an interface closes its website (20260930885000_surface_delete_closes_site)
+
+`qorpera_archive_surface(surface)` (the rail's Delete; who may delete and everything else it does are unchanged) also
+makes the interface's website not public in the same transaction, when the website is public, is a website (kind
+`files`) and no other interface of the company that is not deleted (`active` or `proposed`) points at it:
+
+- It writes what `qorpera_set_company_site_public(site, false)` ("Make it not live") writes, `is_public = false` and
+  `updated_at`, and raises `password_version` once, so every visitor's and member's session from before ends. The
+  statement fires `qorpera_web_notify_sites`: the router reads the website as not public at once, on its address and
+  on its custom domains ("Not live yet" on the router; members' passes still open it).
+- A website that is not public, or that another interface still points at, is not written (no notification). The
+  site, its versions, files, domains and name stay; `qorpera_set_company_site_public` is unchanged.
+- An app link (kind `app`) is left as it is: its auth mode decides who reaches it.
+- The migration settled once every public website whose interfaces are all deleted, the same way.
+
+#### Changing a website's own subdomain (20260930914000_company_site_slug_edit)
+
+Owners and admins of a website (kind `files`) may check and change its `.qorpera.site` / `.qorpera.com` subdomain (slug) while keeping the base domain locked:
+
+- `qorpera_check_company_site_slug(p_site_id uuid, p_slug text)`: authenticated owners and admins only (42501 otherwise or on `SITE_TAKEN_DOWN`; 22023 `SITE_KIND_UNSUPPORTED` for app links). Trims and lower-cases `p_slug`, returning `{schema: "qorpera.company-site-slug-check/v1", siteId, slug, available, reason}` where `reason` is `"current"`, `"available"`, `"taken"`, `"reserved"`, or `"invalid"`. Abandoned sites (`qorpera_site_abandoned`) do not block availability; no holder identity is ever returned.
+- `qorpera_set_company_site_slug(p_site_id uuid, p_slug text)`: authenticated owners and admins only (42501 otherwise or on `SITE_TAKEN_DOWN`; 22023 on `SITE_SLUG_INVALID` or `SITE_KIND_UNSUPPORTED`; 23505 on `SITE_SLUG_TAKEN`). Locks linked `qorpera_code_repositories` before `qorpera_company_sites`, reclaims an abandoned holder if needed, updates `slug` and `updated_at`, clears stale `qorpera_company_site_member_passes`, `qorpera_company_site_tickets` and `qorpera_company_site_sessions`, bumps `index_version` on linked code repositories, and returns `{schema: "qorpera.company-site-slug/v1", siteId, slug, url}`. Existing `qorpera_web_notify_sites` immediately notifies `qorpera-web-router`, and the deferred constraint trigger `qorpera_live_hint_site_slug` broadcasts a `surfaces` live hint whenever `slug` changes.
 
 ### What's new: a repository's site, put live by a member (20260930729000_code_releases)
 
 A repository kept in Qorpera whose checks file has a `site` key: the checks of each change that goes in build its
 website, Qorpera keeps it as a version of the repository's own site (at `https://sites.qorpera.com/<slug>/`, or at
-`https://<slug>.qorpera.com/` once hosts are on, behind its password, which is in Sites), and only an owner or admin puts a version live, or goes back to the one before, on
+`https://<slug>.qorpera.com/` once hosts are on; since `20260930881000` a website has no password, and until an owner or
+admin makes it public with Go live, everyone outside the company sees "Not live yet"), and only an owner or admin puts a version live, or goes back to the one before, on
 the What's new page. Nothing goes live by itself.
 
 - `qorpera_list_code_releases(profile)`: `{schema: "qorpera.code-releases/v1", canRelease, sites: [{owner, name, site,
@@ -2179,8 +2408,7 @@ text, an account number, a single payment or the summary's items. Design: the co
   company's today or tomorrow (a month that leads, in a zone behind UTC; either month may be named as `month`, and the
   company's own then has no rows). A summary of an earlier month is never this month's: the company's month has no
   rows until the vault fetches again.
-  - `money-now`: one row always: `state` (`none` no bank or disconnected, `waiting` no summary yet, `current`,
-    `paused` the bank stopped sharing), `bank`, `balance`, `available`, `reserved`, `as_of` (the summary's time),
+  - `money-now`: one row: `state` (`waiting` no summary yet, `current`, `paused` the bank stopped sharing), `bank`, `balance`, `available`, `reserved`, `as_of` (the summary's time),
     `paused_since`; the numbers are null without a summary.
   - `money-balance` (`from`, `to`; default the 90 days to today, at most 366 days): `day`, `balance` (end of day).
   - `money-expected`: `day`, `balance`, the summary's forecast (an estimate).
@@ -2214,6 +2442,18 @@ text, an account number, a single payment or the summary's items. Design: the co
   - `site-pages` (`site`, `from`, `to` as `site-days`, `limit` 1 to 50, default 10): `site`, `path` (the file's path in
     the site, `index.html`, `about/index.html`), `views`, `visits` (the visits that began there); the most viewed paths
     a site.
+- The `app-*` questions (20260930940000_git_http_remote_and_ops_telemetry, door `site`) report live hourly HTTP
+  telemetry flushed by `qorpera-web-router` (`qorpera_app_telemetry_hourly`) for the company's deployed `server` and
+  `hybrid` apps (`site` slug optional; every deployed server/hybrid app when omitted).
+  - `app-health` (`site`): `site`, `deployment_kind`, `deployment_state`, `requests_24h`, `error_rate_24h_pct`,
+    `latency_avg_24h_ms`, `latency_p95_24h_ms`, `status_5xx_24h`, `status_4xx_24h`, `last_request_at` (ISO, UTC, or
+    null); one row per deployed server or hybrid app.
+  - `app-latency` (`site`, `from`, `to`; default the 48 hours to this one, at most 7 days): `site`, `hour` (ISO, UTC),
+    `hour_local` (`YYYY-MM-DDTHH:MI`, the company's), `requests`, `avg_ms`, `p50_ms`, `p95_ms`, `max_ms`; every hour,
+    zeros included.
+  - `app-errors` (`site`, `from`, `to` as `app-latency`; default the 48 hours to this one, at most 7 days): `site`,
+    `hour` (ISO, UTC), `hour_local`, `requests`, `status_2xx`, `status_4xx`, `status_5xx`, `error_rate_pct`; every
+    hour, zeros included.
 - The `orders-*` questions (20260930776000_company_numbers_orders, door `orders`) answer any member of the company
   (viewers too) and any run of it (the founder, 15 Nov 2026: everyone in the company, as site visits; the rule lives in
   one SQL function, `qorpera_company_numbers_orders_readable`). They count the company's orders from its Stripe hooks:
@@ -2230,8 +2470,8 @@ text, an account number, a single payment or the summary's items. Design: the co
     currencies (JPY, KRW, ...) whole, its three-decimal ones (KWD, BHD, ...) three. An order is a paid one: a session
     still unpaid or whose payment failed is not counted (except in `orders-states`' `failed`). Only counts and sums,
     never one order. Days and months are the company's, by the zone rule above; refunds count on the order's day.
-  - `orders-now` (`currency`, `test`): one row always: `stripe` (`none` no Stripe hook, `waiting` none has verified a
-    delivery yet, `live`), `orders_today`, `sales_today`, `to_pack` (paid, not refunded in full, a free one too, no state of the
+  - `orders-now` (`currency`, `test`): one row: `stripe` (`none` no Stripe hook (its orders stay: a removed hook's, or
+    those added by hand), `waiting` none has verified a delivery yet, `live`), `orders_today`, `sales_today`, `to_pack` (paid, not refunded in full, a free one too, no state of the
     company's yet, and, for Stripe's orders, made no earlier than the first Stripe order of the same mode, live or test,
     that the company ever gave a state of its own, so a shop that starts marking on day 40 sees only orders from then
     on; an added order never moves that start and, paid with no state of the company's, is to pack whenever it was
@@ -2259,6 +2499,19 @@ text, an account number, a single payment or the summary's items. Design: the co
     the zone the company had then.
 - A name of another shape, a parameter the question does not take or a value out of its bounds: 22023 in plain words
   (`The question takes no :x`, `:from is a day as YYYY-MM-DD`, `From :from to :to is at most 366 days`, ...).
+- Not connected (20260930929000_company_numbers_not_connected): a question whose source the company has not connected
+  answers 55000 with words that start `Not connected:` and say what would connect it, never zero-filled rows. The
+  `orders-*` questions while the company environment has no Stripe hook (one not removed) and no order of any kind
+  (Stripe's or added by hand, live or test): `Not connected: orders count once card payments are connected or an order
+  is added by hand`. `site-now`, `site-hours`, `site-days` and `site-pages` while the company has no files site with a
+  live version or a live deployment (one taken down later still counts): `Not connected: visits count once the company
+  publishes a website`; `sites` lists the company's sites either way. `app-health`, `app-latency` and `app-errors`
+  while the company has no deployed `server` or `hybrid` app (`live_deployment_id is not null`): `Not connected: app
+  server metrics appear once the company deploys a server or hybrid app`. The `money-*` questions with no bank or a
+  disconnected one: `Not connected: the bank's numbers come once the company connects its bank` (a bank waiting for
+  its first summary, or paused, answers). A connected source with no activity answers its zeros. Every other refusal
+  comes first: 22023 (a name of another shape, then the question's parameters), P0002 (no such question, or one the
+  caller may not read) and the doors' 42501.
 - A run asks the same with `qorpera_run_company_numbers(environment, actor, question, params)` through the native
   host's call (scope folder), with its own path authority.
 
@@ -2828,7 +3081,7 @@ above.
    `http://127.0.0.1:5180/` and `http://localhost:5180/` in the project's
    redirect allow-list for OAuth PKCE and magic links (decided 2026-09-02:
    the web app stays in the monorepo and is served from `app.qorpera.com`),
-   and confirm the email template includes the six-digit `{{ .Token }}` so
+   and confirm the email template includes the eight-digit `{{ .Token }}` so
    code entry works without a redirect.
 6. **Deployment status of Order 0 on the target project.** On
    `wovsmjvghnbcbfazdtvr.supabase.co` (the project the desktop is compiled
@@ -2861,7 +3114,7 @@ above.
    (`https://app.qorpera.com/**`, `http://localhost:5180/**`,
    `http://127.0.0.1:5180/**`; the Site URL stays `https://qorpera.com`).
    The "Magic link or OTP" and "Confirm sign up" templates now carry the
-   six-digit `{{ .Token }}` with Qorpera copy (sources in
+   eight-digit `{{ .Token }}` with Qorpera copy (sources in
    `packages/web/auth-email/`), subject "Your Qorpera sign-in code". Custom
    SMTP through Resend (`smtp.resend.com:465`, sender
    `Qorpera <no-reply@mail.qorpera.com>`) was prepared; the founder holds the
@@ -3087,3 +3340,8 @@ above.
   (owner or admin) does nothing while the founding table is open, and after Start invites each as a viewer through
   `qorpera_invite_profile_member`, an email the company already has or has invited counting as done, and takes each
   off the list. It answers the emails it invited. Any other refusal rolls the whole call back and keeps the list.
+
+#### The code site refusal and the Go live test site (20260930891000_site_texts_and_go_live_test_cleanup)
+
+- `qorpera_site_unpublish` refuses a site made from code with `SITE_FROM_CODE: this site is made from code kept in Qorpera; unpublish_site cannot take it offline` (it named the deleted Sites page).
+- The migration removes one throwaway site, `thetaband-go-live-test` (the 24 Nov 2026 Go live test, its interface already deleted), and only while it is not public, not taken down, has no custom domain and no interface that is not deleted points at it.

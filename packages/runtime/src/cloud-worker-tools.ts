@@ -1,4 +1,4 @@
-import { parseCloudCodingRepository } from "@qorpera/contracts";
+import { POSTGRES_UUID_PATTERN, parseCloudCodingRepository } from "@qorpera/contracts";
 import type { CloudCompanyPathControl } from "./cloud-company-path-gateway.ts";
 import type { CloudFolderTodoChange, CloudFolderTodoListing, CloudFolderTodos } from "./cloud-folder-todos.ts";
 import type {
@@ -32,7 +32,7 @@ const OUTCOMES = ["succeeded", "blocked", "failed"] as const;
 const TODO_STATES = ["open", "blocked", "done", "cancelled"] as const;
 const WORKER_STATES = ["active", "blocked", "succeeded", "failed", "cancelled"] as const;
 /** A listing cursor: the id of the last item shown before (keyset on creation order). */
-export const CURSOR = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+export const CURSOR = POSTGRES_UUID_PATTERN;
 
 function object(value: unknown, allowed: readonly string[], required: readonly string[]): Record<string, unknown> {
 	if (!value || typeof value !== "object" || Array.isArray(value))
@@ -156,7 +156,7 @@ export const CLOUD_WORKER_TOOL_DESCRIPTION = [
 	"- decide: accept or reject a finished result (decision, note). Accept only after checking it against its definition of done.",
 	"- archive: close a coding session you no longer need. Its programs stop and it leaves its machine; its files are kept, and a later followup reopens it.",
 	"Results: a blocked worker wakes you at once. Reports come back four per continuation, one continuation at a time, so a report waits while a continuation of yours runs; stillActive counts those still to come. When a person stops a continuation, the workers still running for that work stop and their reports are held: read them with status.",
-	"Coding sessions (species coding, with harness and repository; access stays read): a session runs for the member who asked, on their own account, on an isolated machine, and ends each turn with a landed change or a question for that member. Between turns it stands by on its machine with what it left running; the machine sleeps after a quiet period, which stops those programs and keeps the files, and only a busy program keeps it awake (a session busy for hours after a turn brings you check-ins). Only that member talks to it directly; you steer it with followup, from work that member started.",
+	"Coding sessions (species coding, with harness and repository; access stays read): a session runs for the member who asked, on their own account, on an isolated machine, and ends each turn with a landed change, a report-only finish (when HEAD still equals the session's baseSha with no open pull request, such as a read-only inspection), or a blocker question back to you. Between turns it stands by on its machine with what it left running; the machine sleeps after a quiet period, which stops those programs and keeps the files, and only a busy program keeps it awake (a session busy for hours after a turn brings you check-ins). Members never interact with coding sessions directly; you own every coding session, steer or unblock it with followup, archive it when done, and only ask the member in your own thread when their decision is genuinely required.",
 ].join("\n");
 
 /** Without company machines (no node serves them yet), the description names none. */
@@ -290,6 +290,8 @@ export function cloudWorkerTools(
 	const todo: CloudNativeTool = {
 		name: "manage_todo" satisfies CloudRuntimeToolOperation,
 		source: "runtime",
+		parallelRead: (value) =>
+			value !== null && typeof value === "object" && !Array.isArray(value) && value.action === "list",
 		description: CLOUD_TODO_TOOL_DESCRIPTION,
 		inputSchema: {
 			type: "object",
@@ -378,6 +380,8 @@ export function cloudWorkerTools(
 	const worker: CloudNativeTool = {
 		name: "manage_worker" satisfies CloudRuntimeToolOperation,
 		source: "runtime",
+		parallelRead: (value) =>
+			value !== null && typeof value === "object" && !Array.isArray(value) && value.action === "status",
 		description: options.machines ? CLOUD_WORKER_TOOL_DESCRIPTION : CLOUD_WORKER_TOOL_DESCRIPTION_WITHOUT_MACHINES,
 		inputSchema: {
 			type: "object",
@@ -453,7 +457,8 @@ export function cloudWorkerTools(
 							type: "string",
 							minLength: 1,
 							maxLength: 39,
-							description: "On qorpera, a short lowercase area of the company's code, such as company.",
+							description:
+								"On qorpera, a short lowercase area such as company. Never surfaces or a repo bound whole to an Interface (use start_surface_session; monorepo subfolders leave other folders open).",
 						},
 						name: {
 							type: "string",
@@ -468,6 +473,14 @@ export function cloudWorkerTools(
 							description: "On qorpera, always main.",
 						},
 					},
+				},
+				claimedPaths: {
+					type: "array",
+					maxItems: 32,
+					uniqueItems: true,
+					items: { type: "string", minLength: 1, maxLength: 256 },
+					description:
+						"With species coding: up to 32 relative file paths or globs this session owns, to warn on overlap.",
 				},
 				text: {
 					type: "string",
@@ -522,6 +535,7 @@ export function cloudWorkerTools(
 							"species",
 							"harness",
 							"repository",
+							"claimedPaths",
 						]
 					: action === "followup"
 						? [...base, "text"]
@@ -592,8 +606,7 @@ export function cloudWorkerTools(
 						throw new CloudToolArgumentRefusal(
 							"a coding session needs repository with exactly host (qorpera or github.com), owner, name and baseBranch, each text",
 						);
-					// A repository kept in Qorpera names a folder, code/<owner>/<name>/: lower case only, said plainly.
-					if (repository.host === "qorpera")
+					if (repository.host === "qorpera") {
 						try {
 							parseCloudCodingRepository(repository);
 						} catch {
@@ -601,6 +614,44 @@ export function cloudWorkerTools(
 								"A repository kept in Qorpera has a lowercase owner (letters, digits, hyphens), a lowercase name (letters, digits, hyphens, dots, underscores; not ending with a dot) and baseBranch main, such as owner company and name shop",
 							);
 						}
+						if (repository.owner.toLowerCase() === "surfaces") {
+							throw new CloudToolArgumentRefusal(
+								"Repositories under surfaces/<slug> (and repositories bound whole to a company Interface) belong to that Interface and must be changed through start_surface_session or steer_surface_session, not manage_worker.",
+							);
+						}
+					}
+					let claimedPaths: string[] | undefined;
+					if (a.claimedPaths !== undefined) {
+						if (!Array.isArray(a.claimedPaths) || a.claimedPaths.length > 32)
+							throw new CloudToolArgumentRefusal(
+								"claimedPaths must be a list of up to 32 relative file paths or globs of at most 256 bytes each",
+							);
+						const normalized = a.claimedPaths.map((entry) => {
+							if (
+								typeof entry !== "string" ||
+								!entry.trim() ||
+								entry.includes("\\") ||
+								/[\u0000-\u001f\u007f]/.test(entry)
+							)
+								throw new CloudToolArgumentRefusal(
+									"claimedPaths must be a list of up to 32 relative file paths or globs of at most 256 bytes each",
+								);
+							const cleaned = entry.trim().replace(/\/+$/, "");
+							if (
+								!cleaned ||
+								Buffer.byteLength(cleaned, "utf8") > 256 ||
+								cleaned.startsWith("/") ||
+								cleaned.split("/").some((part) => !part || part === "." || part === "..")
+							)
+								throw new CloudToolArgumentRefusal(
+									"claimedPaths must be a list of up to 32 relative file paths or globs of at most 256 bytes each",
+								);
+							return cleaned;
+						});
+						if (new Set(normalized).size !== normalized.length)
+							throw new CloudToolArgumentRefusal("claimedPaths must not contain duplicate patterns");
+						claimedPaths = normalized;
+					}
 					Object.assign(request, {
 						species: "coding",
 						harness: a.harness,
@@ -610,9 +661,12 @@ export function cloudWorkerTools(
 							name: text("repository.name", repository.name, 100, true),
 							baseBranch: text("repository.baseBranch", repository.baseBranch, 200, true),
 						},
+						...(claimedPaths && claimedPaths.length > 0 ? { claimedPaths } : {}),
 					});
 				} else if (a.repository !== undefined)
 					throw new CloudToolArgumentRefusal("repository is given only with species coding");
+				else if (a.claimedPaths !== undefined)
+					throw new CloudToolArgumentRefusal("claimedPaths is given only with species coding");
 				else if (a.harness === "claude-code" || a.harness === "codex") request.harness = a.harness;
 				else if (a.harness !== undefined)
 					throw new CloudToolArgumentRefusal("harness must be codex or claude-code");

@@ -30,7 +30,7 @@ const TOML_PATH = /^data\/([a-z][a-z0-9_]{0,39})\/database\.toml$/;
 const FOLDER_LOGIN = /^c_[0-9a-f]{32}_([owr])[0-9]+$/;
 const TEST_ROLE_LOGIN = /^c_[0-9a-f]{32}_t([owr])_[0-9a-f]{16}$/;
 /** Connections each login may hold: a folder's role holds as many as its CONNECTION LIMIT allows. */
-export const POOL_SIZE = Object.freeze({ o: 1, w: 8, r: 12, to: 1, tw: 4, tr: 4, qorpera_data_keeper: 4, qorpera_data_admin: 1, qorpera_data_watch: 1, record: 1 });
+export const POOL_SIZE = Object.freeze({ o: 1, w: 8, r: 12, to: 1, tw: 4, tr: 4, qorpera_data_keeper: 4, qorpera_data_admin: 1, qorpera_data_watch: 2, record: 1 });
 const STORED_DDL_MAX_BYTES = 64 * 1024;
 const TRIGGER_MAX_TOTAL = 1_000;
 const TRIGGER_MAX_PER_COMPANY = 256;
@@ -153,8 +153,10 @@ export const LIMITS = Object.freeze({
 	/** A watch call: how long it is held, and how often its questions are asked again. */
 	watchMs: 20_000,
 	watchAgainMs: 500,
-	/** How long a member's folder read is kept. */
-	proofMs: 10_000,
+	listenIdleMs: 45_000,
+	readPoolIdleMs: 45_000,
+	// WHY: Keep member folder read proofs longer than watchMs (20 s) so /watch reconnect cycles hit the cache.
+	proofMs: 25_000,
 	/** A request's body. */
 	bodyBytes: 1024 * 1024,
 	parameterBytes: 64 * 1024,
@@ -250,6 +252,13 @@ const SCHEMA_VIEWER_OBJECTS =
 	"where c.relrowsecurity or c.relkind in ('v', 'm') " +
 	"union " +
 	"select p.proname as name from pg_catalog.pg_proc p join pg_catalog.pg_namespace n on n.oid = p.pronamespace and n.nspname = $1";
+const FIND_MAX = 200;
+const AT_LIST_MAX = 200;
+const AT_NO_EQUALS = new Set(["xml", "point", "polygon"]);
+const AT_NO_OPERATOR = "at names a column whose values cannot be compared";
+const atHasNoOperator = (ready, error) => (ready.at ?? null) !== null && (error?.code === "42883" || error?.code === "42804");
+const AT_SHAPE = `at names 1 to 32 columns, each with a text, a number, true, false, null or a list of 1 to ${AT_LIST_MAX} of the first three`;
+const ROWS_CAN = Object.freeze(["at", "find"]);
 const CONSTRAINT_TYPES = Object.freeze({ p: "primary_key", f: "foreign_key", u: "unique", c: "check" });
 const FK_DELETE_ACTION = Object.freeze({ a: "no_action", r: "restrict", c: "cascade", n: "set_null", d: "set_default" });
 const STORED_DDL_QUERY =
@@ -330,6 +339,7 @@ const STORED_DDL_QUERY =
 const escapeRegExp = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 const TOML_KEY = `(?:[A-Za-z0-9_-]+|"[^"\\\\\\n]*"|'[^'\\n]*')`;
+const TOML_KEY_GLOBAL = new RegExp(TOML_KEY, "g");
 const TOML_KEYS = `${TOML_KEY}(?:\\s*\\.\\s*${TOML_KEY})*`;
 const TOML_STRING = /"(?:[^"\\\n]|\\.)*"|'[^'\n]*'/g;
 const TOML_HEADER = new RegExp(`^\\s*\\[\\s*(${TOML_KEYS})\\s*\\]\\s*(?:#.*)?$`);
@@ -338,9 +348,10 @@ const TOML_HEAD = /^(?:[^"'#]|"(?:[^"\\\n]|\\.)*"|'[^'\n]*')*/;
 const TOML_SCALAR = /^(?:"(?:[^"\\]|\\.)*"|'[^']*'|[-+0-9A-Za-z_.:]+)$/;
 const LIST_VALUE = /^(?:"(readers|writers)"|'(readers|writers)')$/;
 const LIST_INLINE = /^\{\s*(?:members|"members"|'members')\s*=\s*("[^"\\]*"|'[^']*')\s*\}$/;
+const VIEWER_PARAM = new RegExp(`(?<![:A-Za-z0-9_]):${VIEWER}(?![A-Za-z0-9_])`);
 
 function tomlParts(text) {
-	return [...text.matchAll(new RegExp(TOML_KEY, "g"))].map((part) => (/^["']/.test(part[0]) ? part[0].slice(1, -1) : part[0]));
+	return [...text.matchAll(TOML_KEY_GLOBAL)].map((part) => (/^["']/.test(part[0]) ? part[0].slice(1, -1) : part[0]));
 }
 
 function tomlValue(text) {
@@ -386,7 +397,7 @@ function listLine(toml) {
 function namesViewer(text) {
 	if (text === null) return true;
 	const statement = readStatement(text);
-	return statement.ok ? statement.parameters.includes(VIEWER) : new RegExp(`(?<![:A-Za-z0-9_]):${VIEWER}(?![A-Za-z0-9_])`).test(text);
+	return statement.ok ? statement.parameters.includes(VIEWER) : VIEWER_PARAM.test(text);
 }
 
 export function listMembers(toml, questions, cut = false) {
@@ -542,6 +553,15 @@ export class DataChangeNotifier {
 		this.#enqueue(trigger, tableName, performance.now());
 	}
 
+	notifyTriggerNotice(id, notice) {
+		if (notice?.ddl) return;
+		const trigger = this.#triggers.get(id);
+		if (!trigger) return;
+		if (notice !== null && notice.schema !== trigger.database) return;
+		if (notice !== null && notice.table !== null && trigger.tables && !trigger.tables.has(notice.table.toLowerCase())) return;
+		this.#enqueue(trigger, notice?.table ?? "*", performance.now());
+	}
+
 	#enqueue(trigger, tableName, now) {
 		let batch = this.#pending.get(trigger.id);
 		if (!batch) {
@@ -615,12 +635,12 @@ function tomlWord(toml, key) {
 	}
 }
 
-function namedFiles(files) {
-	return files.map(({ name, text }) => {
-		const statement = text === null ? null : readStatement(text);
+function namedFiles(files, parseStatement = null) {
+	return files.map(({ name, text, sha256: hash }) => {
+		const statement = text === null ? null : parseStatement && hash ? parseStatement(hash, text) : readStatement(text);
 		return {
 			name,
-			words: text === null ? null : leadingWords(text).join(" "),
+			words: text === null ? null : (statement?.wordsText ?? leadingWords(text).join(" ")),
 			parameters: statement?.ok ? statement.parameters : null,
 			...(statement && !statement.ok ? { problem: statement.problem } : {}),
 		};
@@ -742,6 +762,7 @@ export class Platform {
 					method: "POST",
 					headers: { apikey: this.#key, authorization: `Bearer ${token}`, "content-type": "application/json" },
 					body: JSON.stringify(args),
+					redirect: "error",
 					signal,
 				});
 			} catch {
@@ -759,7 +780,11 @@ export class Platform {
 				void response.body?.cancel().catch(() => undefined);
 				refuse(response.status === 403 || response.status === 404 ? 403 : 503, "The company folder refused the read");
 			}
-			return response.json().catch(() => refuse(503, "The company folder returned an unreadable answer"));
+			try {
+				return JSON.parse(await readBoundedResponseText(response, 4 * 1024 * 1024));
+			} catch {
+				refuse(503, "The company folder returned an unreadable answer");
+			}
 		});
 	}
 	async memberFolders(token, environmentId, parent, limit) {
@@ -820,6 +845,7 @@ export class Platform {
 					method: "POST",
 					headers,
 					body: JSON.stringify({ p_pass: pass }),
+					redirect: "error",
 					signal,
 				});
 			} catch {
@@ -829,7 +855,11 @@ export class Platform {
 				void response.body?.cancel().catch(() => undefined);
 				refuse(503, "The platform refused the pass");
 			}
-			return response.json().catch(() => refuse(503, "The platform's answer is not a pass"));
+			try {
+				return JSON.parse(await readBoundedResponseText(response, 4 * 1024 * 1024));
+			} catch {
+				refuse(503, "The platform's answer is not a pass");
+			}
 		});
 		if (answer === null) return null;
 		const files = Array.isArray(answer?.files) ? answer.files : null;
@@ -889,8 +919,10 @@ function validateHttpUrl(raw, label) {
 
 async function readBoundedResponseText(response, maxBytes) {
 	if (!response.body || typeof response.body.getReader !== "function") {
-		const text = await response.text();
-		if (Buffer.byteLength(text, "utf8") > maxBytes) refuse(503, "Public data reader answer is too large");
+		const text =
+			typeof response.text === "function" ? await response.text() : JSON.stringify(await response.json());
+		if (typeof text !== "string" || Buffer.byteLength(text, "utf8") > maxBytes)
+			refuse(503, "Public data reader answer is too large");
 		return text;
 	}
 	const reader = response.body.getReader();
@@ -1261,12 +1293,14 @@ export class Gateway {
 	#tagSalt = randomBytes(16);
 	#schemaEpoch = new Map();
 	#schemaEpochSeq = 0;
+	#storedCache = new Map();
 	#relations = new Map();
 	#prepared = new WeakMap();
 	#askPlans = new Map();
 	#tokens = new Map();
 	#provenInFlight = new Map();
 	#mayWriteInFlight = new Map();
+	#mayListInFlight = new Map();
 	#folderInFlight = new Map();
 	/** Company databases the watcher last found at their size limit. */
 	#full = new Set();
@@ -1521,19 +1555,23 @@ export class Gateway {
 						: door === "qorpera_data_admin"
 							? { query_timeout: ADMIN_QUERY_TIMEOUT_MS, statement_timeout: ADMIN_QUERY_TIMEOUT_MS }
 							: {}),
-					idleTimeoutMillis: kind === "o" || kind === "to" ? 1_000 : testKind ? 2_000 : 5_000,
+					// WHY: Keep steady-state read pools warm for readPoolIdleMs so prepared statements stay cached while write pools drain in 5s.
+					idleTimeoutMillis:
+						kind === "o" || kind === "to" ? 1_000 : testKind ? 2_000 : kind === "r" ? this.#limits.readPoolIdleMs : 5_000,
 					connectionTimeoutMillis: CONNECT_MS,
 					application_name: `qorpera-data-gateway ${kind ?? user.slice("qorpera_data_".length)}`,
 				});
 				pool.on("error", () => undefined);
 				entry = { pool, active: 0 };
-				// WHY: Remove empty idle pools once pg-pool evicts their last client so churned tenants and test schemas do not leak entries.
-				pool.on("remove", () => {
+				const maybeEvict = () => {
 					if (this.#pools.get(key) === entry && entry.active === 0 && pool.totalCount === 0 && pool.waitingCount === 0) {
 						this.#pools.delete(key);
 						pool.end().catch(() => undefined);
 					}
-				});
+				};
+				entry.maybeEvict = maybeEvict;
+				// WHY: Remove empty idle pools once pg-pool evicts their last client so churned tenants and test schemas do not leak entries.
+				pool.on("remove", maybeEvict);
 				this.#pools.set(key, entry);
 			}
 			return entry;
@@ -1552,6 +1590,7 @@ export class Gateway {
 					error = caught;
 				} finally {
 					entry.active--;
+					entry.maybeEvict?.();
 				}
 				const remaining = retryUntil - Date.now();
 				if (this.#closed || error?.code !== "53300" || remaining <= 0) throw error;
@@ -1614,6 +1653,15 @@ export class Gateway {
 	}
 
 	async #makeRoomLocal(database, asking, { fallback = true } = {}) {
+		const reclaimIdleListeners = (matchDb) => {
+			const ending = [];
+			for (const [db, listener] of [...this.#listeners.entries()]) {
+				if (listener.heard.size > 0 || !matchDb(db)) continue;
+				const clientToEnd = this.#teardownListener(db, listener);
+				if (clientToEnd) ending.push(clientToEnd.end().catch(() => undefined));
+			}
+			return ending;
+		};
 		const reclaim = (filter) => {
 			const ending = [];
 			for (const [key, entry] of this.#pools) {
@@ -1622,7 +1670,6 @@ export class Gateway {
 					key === asking ||
 					!filter(key) ||
 					entry.active > 0 ||
-					pool.totalCount === 0 ||
 					pool.idleCount < pool.totalCount ||
 					pool.waitingCount > 0
 				)
@@ -1632,8 +1679,8 @@ export class Gateway {
 			}
 			return ending;
 		};
-		let ending = reclaim((key) => key.endsWith(`@${database}`));
-		if (ending.length === 0 && fallback) ending = reclaim(() => true);
+		let ending = [...reclaimIdleListeners((db) => db === database), ...reclaim((key) => key.endsWith(`@${database}`))];
+		if (ending.length === 0 && fallback) ending = [...reclaimIdleListeners(() => true), ...reclaim(() => true)];
 		await raceTimeout(Promise.all(ending), POOL_END_TIMEOUT_MS);
 	}
 
@@ -1645,6 +1692,7 @@ export class Gateway {
 		const key = `${database}/${schema}`;
 		// WHY: Use a monotonic counter with bounded storage so evicted schema keys can never reuse an older epoch value.
 		this.#rememberMap(this.#schemaEpoch, key, ++this.#schemaEpochSeq);
+		this.#storedCache.delete(key);
 		const prefix = `${key}/`;
 		for (const relKey of this.#relations.keys()) if (relKey.startsWith(prefix)) this.#relations.delete(relKey);
 	}
@@ -1951,7 +1999,7 @@ export class Gateway {
 	#statement(hash, text) {
 		const kept = this.#statements.get(hash);
 		if (kept !== undefined) return kept;
-		const parsed = readStatement(text);
+		const parsed = { ...readStatement(text), wordsText: leadingWords(text).join(" ") };
 		if (this.#statements.size >= 5_000) this.#statements.delete(this.#statements.keys().next().value);
 		this.#statements.set(hash, parsed);
 		return parsed;
@@ -2365,19 +2413,37 @@ export class Gateway {
 			values.push(text);
 			return `$${values.length}::${column.type}`;
 		};
-		let where = "";
+		const conditions = [];
 		if (ready.after !== null) {
 			const after = ready.after;
 			if (after.length !== placed.length || !after.every((one, index) => (index === 0 && by ? one === null : false) || typeof one === "string"))
 				refuse(400, "after is the next a page gave, for the same order");
 			const keyAfter = key.length === 0 ? "" : `(${key.map(ref).join(", ")}) ${by || !ready.desc ? ">" : "<"} (${key.map((column, index) => value(column, after[placed.length - key.length + index])).join(", ")})`;
-			if (!by) where = `where ${keyAfter}`;
-			else if (after[0] === null) where = `where ${ref(by)} is null and ${keyAfter}`;
+			if (!by) conditions.push(keyAfter);
+			else if (after[0] === null) conditions.push(`${ref(by)} is null and ${keyAfter}`);
 			else {
 				const from = value(by, after[0]);
-				where = `where (${ref(by)} ${ready.desc ? "<" : ">"} ${from} or (${ref(by)} = ${from} and ${keyAfter}) or ${ref(by)} is null)`;
+				conditions.push(`(${ref(by)} ${ready.desc ? "<" : ">"} ${from} or (${ref(by)} = ${from} and ${keyAfter}) or ${ref(by)} is null)`);
 			}
 		}
+		if ((ready.find ?? null) !== null) {
+			values.push(ready.find);
+			const sought = `pg_catalog.lower($${values.length}::text)`;
+			conditions.push(`(${columns.map((column) => `pg_catalog.strpos(pg_catalog.lower(${ref(column)}::text), ${sought}) > 0`).join(" or ")})`);
+		}
+		for (const [name, given] of Object.entries(ready.at ?? {})) {
+			const column = columns.find((one) => one.name === name);
+			if (!column) refuse(400, `No column ${name} in ${ready.table}`);
+			if (given === null) {
+				conditions.push(`${ref(column)} is null`);
+				continue;
+			}
+			if (column.json === "t" || column.base.endsWith("[]") || AT_NO_EQUALS.has(column.base)) refuse(400, `${name} holds values at cannot compare`);
+			values.push(Array.isArray(given) ? `{${given.map((one) => `"${String(one).replace(/[\\"]/g, "\\$&")}"`).join(",")}}` : String(given));
+			const whole = column.base === "character" ? "bpchar" : column.base === "bit" ? "bit varying" : column.base;
+			conditions.push(`${ref(column)} = ${Array.isArray(given) ? `any($${values.length}::${whole}[])` : `$${values.length}::${whole}`}`);
+		}
+		const where = conditions.length === 0 ? "" : `where ${conditions.length === 1 ? conditions[0] : conditions.map((one) => `(${one})`).join(" and ")}`;
 		const order = [
 			...(by ? [`${ref(by)} ${ready.desc ? "desc" : "asc"} nulls last`] : []),
 			...key.map((column) => `${ref(column)} ${!by && ready.desc ? "desc" : "asc"}`),
@@ -2474,7 +2540,8 @@ export class Gateway {
 				this.#bumpSchemaEpoch(ready.database, schema);
 			} catch (error) {
 				if (error instanceof Refusal) throw error;
-				if (
+				if (atHasNoOperator(ready, error)) this.#relations.delete(relKey);
+				else if (
 					error?.code === "42P01" ||
 					error?.code === "42703" ||
 					error?.code === "0A000" ||
@@ -2495,14 +2562,19 @@ export class Gateway {
 			options.onShape?.({ kind: shape.rows[0].kind, rls: shape.rows[0].rls === "t" });
 			const built = this.#buildPageQuery(ready, shape.rows, maxBytes);
 			const prepName = this.#preparedName(client, ready.database, schema, built.text);
-			const result = await client.query({
-				...(prepName ? { name: prepName } : {}),
-				text: built.text,
-				values: built.values,
-				rowMode: "array",
-				queryMode: "extended",
-				types: TEXT_TYPES,
-			});
+			const result = await client
+				.query({
+					...(prepName ? { name: prepName } : {}),
+					text: built.text,
+					values: built.values,
+					rowMode: "array",
+					queryMode: "extended",
+					types: TEXT_TYPES,
+				})
+				.catch((error) => {
+					if (atHasNoOperator(ready, error)) refuse(400, AT_NO_OPERATOR);
+					throw error;
+				});
 			return this.#formatPageResult(ready, built, result, maxBytes, options.raw !== false);
 		});
 	}
@@ -2551,8 +2623,16 @@ export class Gateway {
 		};
 		const found = {
 			toml: read(`${root}/database.toml`, toml),
-			questions: queryFiles.map((file) => ({ name: file.name.slice(0, -4), text: read(`${root}/queries/${file.name}`, file) })),
-			changes: actionFiles.map((file) => ({ name: file.name.slice(0, -4), text: read(`${root}/actions/${file.name}`, file) })),
+			questions: queryFiles.map((file) => ({
+				name: file.name.slice(0, -4),
+				text: read(`${root}/queries/${file.name}`, file),
+				sha256: file.sha256,
+			})),
+			changes: actionFiles.map((file) => ({
+				name: file.name.slice(0, -4),
+				text: read(`${root}/actions/${file.name}`, file),
+				sha256: file.sha256,
+			})),
 			cut: questions.more,
 		};
 		return need.length > 0 ? { need } : found;
@@ -2562,24 +2642,36 @@ export class Gateway {
 		const key = `${caller.key}|${environmentId}|list:${name}`;
 		const kept = this.#proofs.get(key);
 		if (kept && Date.now() - kept.at < this.#limits.proofMs) return kept.value;
-		const path = `data/${name}/database.toml`;
-		const toml = (await this.#proven(caller, environmentId, [path])).get(path);
-		if (!toml) refuse(404, `No database ${name} that you may read`);
-		const found = await this.#folderFiles(caller, environmentId, name, texts, companyDatabase(environmentId), toml, { changes: false });
-		if (found.need) return found;
-		const members = listMembers(
-			found.toml,
-			found.questions.map((question) => question.text),
-			found.cut,
-		);
-		const value = { list: members === "readers" || (await this.#mayWrite(caller, environmentId, name)) };
-		this.#proofs.set(key, { at: Date.now(), value });
-		return value;
+		const run = async () => {
+			const path = `data/${name}/database.toml`;
+			const toml = (await this.#proven(caller, environmentId, [path])).get(path);
+			if (!toml) refuse(404, `No database ${name} that you may read`);
+			const found = await this.#folderFiles(caller, environmentId, name, texts, companyDatabase(environmentId), toml, { changes: false });
+			if (found.need) return found;
+			const members = listMembers(
+				found.toml,
+				found.questions.map((question) => question.text),
+				found.cut,
+			);
+			const value = { list: members === "readers" || (await this.#mayWrite(caller, environmentId, name)) };
+			this.#proofs.set(key, { at: Date.now(), value });
+			return value;
+		};
+		if (texts) return run();
+		let pending = this.#mayListInFlight.get(key);
+		if (!pending) {
+			pending = run().finally(() => {
+				if (this.#mayListInFlight.get(key) === pending) this.#mayListInFlight.delete(key);
+			});
+			pending.catch(() => undefined);
+			this.#mayListInFlight.set(key, pending);
+		}
+		return pending;
 	}
 
 	async #table(caller, environmentId, asked, texts, { first = false, testSchemaName = null } = {}) {
 		if (!asked || typeof asked !== "object" || Array.isArray(asked)) refuse(400, "Name a table");
-		const { database: name, table, order = null, desc = false, limit = this.#limits.pageRowsUsual, after = null } = asked;
+		const { database: name, table, order = null, desc = false, limit = this.#limits.pageRowsUsual, after = null, find = null, at = null } = asked;
 		if (typeof name !== "string" || !DATABASE_NAME.test(name)) refuse(400, "Name a database");
 		if (typeof table !== "string" || table === "" || Buffer.byteLength(table) > 63 || table.includes("\0")) refuse(400, "Name a table");
 		if (order !== null && (typeof order !== "string" || order === "" || Buffer.byteLength(order) > 63 || order.includes("\0")))
@@ -2587,6 +2679,14 @@ export class Gateway {
 		if (typeof desc !== "boolean") refuse(400, "desc is true or false");
 		if (!Number.isSafeInteger(limit) || limit < 1 || limit > this.#limits.pageRows) refuse(400, `A page holds 1 to ${this.#limits.pageRows} rows`);
 		if (after !== null && (first || !Array.isArray(after) || after.length > 33)) refuse(400, first ? "A watched table is its first page" : "after is the next a page gave");
+		if (find !== null && (typeof find !== "string" || find.trim() === "" || find.length > FIND_MAX || find.includes("\0"))) refuse(400, `find is 1 to ${FIND_MAX} characters`);
+		if (at !== null) {
+			if (first || after !== null) refuse(400, first ? "A watched table is its first page" : "at reads rows by their values: it takes no after");
+			const named = at && typeof at === "object" && !Array.isArray(at) ? Object.entries(at) : [];
+			const plain = (value) => (typeof value === "string" && !value.includes("\0")) || typeof value === "boolean" || (typeof value === "number" && Number.isFinite(value));
+			const given = (value) => value === null || plain(value) || (Array.isArray(value) && value.length >= 1 && value.length <= AT_LIST_MAX && value.every(plain));
+			if (named.length < 1 || named.length > 32 || named.some(([column, value]) => column === "" || Buffer.byteLength(column) > 63 || column.includes("\0") || !given(value))) refuse(400, AT_SHAPE);
+		}
 		const right = await this.#mayList(caller, environmentId, name, texts);
 		if (right.need) return right;
 		if (!right.list) refuse(403, `The tables of ${name} are shown to those who may change it`);
@@ -2605,6 +2705,8 @@ export class Gateway {
 			desc,
 			limit,
 			after,
+			find,
+			at,
 			viewer: caller.userId,
 		};
 	}
@@ -3062,10 +3164,13 @@ export class Gateway {
 			refuse(400, `A ${op} names the row's whole key and the seen it was read with`);
 		if (op === "remove" && Object.keys(values).length > 0) refuse(400, "A remove sets no values");
 		if (op === "change" && Object.keys(values).length === 0) refuse(400, "A change sets at least one column");
-		const right = await this.#mayList(caller, environmentId, name, body.texts);
-		if (right.need) return { need: right.need };
-		if (!right.list || !(await this.#mayWrite(caller, environmentId, name)))
-			refuse(403, `The rows of ${name} are changed by those who may change its folder`);
+		const tomlPath = `data/${name}/database.toml`;
+		const [proven, canWrite] = await Promise.all([
+			this.#proven(caller, environmentId, [tomlPath]),
+			this.#mayWrite(caller, environmentId, name),
+		]);
+		if (!proven.get(tomlPath)) refuse(404, `No database ${name} that you may read`);
+		if (!canWrite) refuse(403, `The rows of ${name} are changed by those who may change its folder`);
 		const database = companyDatabase(environmentId);
 		const resolvedTest = testSchema !== null ? await this.#resolveTestSchema(environmentId, name, testSchema) : null;
 		const n = resolvedTest ? null : await this.#folder(database, name);
@@ -3163,8 +3268,27 @@ export class Gateway {
 		return { columns: columns.map((column) => column.name), key: keyed.map((column) => column.name), row: op === "remove" ? null : asRow(result) };
 	}
 
+	#teardownListener(database, listener) {
+		if (listener.idleTimer) {
+			clearTimeout(listener.idleTimer);
+			listener.idleTimer = null;
+		}
+		listener.stopped = true;
+		listener.wakeStop?.();
+		if (this.#listeners.get(database) === listener) this.#listeners.delete(database);
+		this.#clearListenerCache(listener);
+		listener.viewerScoped.clear();
+		const clientToEnd = listener.client;
+		listener.client = null;
+		return clientToEnd;
+	}
+
 	#listen(database, heard) {
 		let listener = this.#listeners.get(database);
+		if (listener?.idleTimer) {
+			clearTimeout(listener.idleTimer);
+			listener.idleTimer = null;
+		}
 		if (!listener) {
 			listener = {
 				client: null,
@@ -3182,10 +3306,15 @@ export class Gateway {
 				cache: new Map(),
 				viewerScoped: new Map(),
 				wakeStop: null,
+				idleTimer: null,
 			};
 			const lost = () => {
 				if (listener.dropped) return;
 				listener.dropped = true;
+				if (listener.idleTimer) {
+					clearTimeout(listener.idleTimer);
+					listener.idleTimer = null;
+				}
 				if (this.#listeners.get(database) === listener) this.#listeners.delete(database);
 				this.#clearListenerCache(listener);
 				listener.viewerScoped.clear();
@@ -3289,14 +3418,22 @@ export class Gateway {
 			stop: () => {
 				listener.heard.delete(heard);
 				if (listener.heard.size === 0 && this.#listeners.get(database) === listener) {
-					listener.stopped = true;
-					listener.wakeStop?.();
-					this.#listeners.delete(database);
-					this.#clearListenerCache(listener);
-					listener.viewerScoped.clear();
-					const clientToEnd = listener.client;
-					listener.client = null;
-					clientToEnd?.end().catch(() => undefined);
+					// WHY: Hold LISTEN client and watch caches across 20s browser /watch polls instead of tearing down on every gap.
+					const listenIdleMs =
+						typeof this.#limits.listenIdleMs === "number" && Number.isFinite(this.#limits.listenIdleMs) && this.#limits.listenIdleMs > 0
+							? this.#limits.listenIdleMs
+							: 0;
+					if (this.#closed || listenIdleMs <= 0) {
+						this.#teardownListener(database, listener)?.end().catch(() => undefined);
+					} else if (!listener.idleTimer) {
+						listener.idleTimer = setTimeout(() => {
+							listener.idleTimer = null;
+							if (listener.heard.size === 0 && this.#listeners.get(database) === listener) {
+								this.#teardownListener(database, listener)?.end().catch(() => undefined);
+							}
+						}, listenIdleMs);
+						listener.idleTimer.unref?.();
+					}
 				}
 			},
 		};
@@ -3417,10 +3554,34 @@ export class Gateway {
 	async #watching(caller, environmentId, body, stop, deadline, holdUntil, found) {
 		const watches = body.watches;
 		const paths = watches
-			.filter((watched) => watched && typeof watched === "object" && typeof watched.database === "string" && typeof watched.question === "string" && watched.table === undefined)
-			.map((watched) => `data/${watched.database}/queries/${watched.question}.sql`)
-			.filter((path) => /^data\/[a-z][a-z0-9_]{0,39}\/queries\/[a-z0-9-]{1,60}\.sql$/.test(path));
+			.filter((watched) => watched && typeof watched === "object" && typeof watched.database === "string")
+			.flatMap((watched) => {
+				if (watched.table !== undefined && watched.question === undefined && DATABASE_NAME.test(watched.database)) {
+					return [`data/${watched.database}/database.toml`];
+				}
+				if (typeof watched.question === "string" && watched.table === undefined) {
+					const path = `data/${watched.database}/queries/${watched.question}.sql`;
+					return /^data\/[a-z][a-z0-9_]{0,39}\/queries\/[a-z0-9-]{1,60}\.sql$/.test(path) ? [path] : [];
+				}
+				return [];
+			});
 		const proofs = await this.#proven(caller, environmentId, [...new Set(paths)]);
+		const watchDatabase = companyDatabase(environmentId);
+		const questionHashes = [];
+		for (const watched of watches) {
+			if (watched && typeof watched === "object" && watched.table === undefined && typeof watched.database === "string" && typeof watched.question === "string") {
+				const proof = proofs.get(`data/${watched.database}/queries/${watched.question}.sql`);
+				if (proof && proof.bytes <= this.#limits.questionTextBytes) questionHashes.push(proof.sha256);
+			}
+		}
+		let watchTexts = body.texts;
+		if (questionHashes.length > 1) {
+			const resolved = await this.#textsFor(watchDatabase, questionHashes, body.texts, this.#limits.questionTextBytes);
+			if (resolved.size > 0) {
+				watchTexts = { ...(body.texts ?? {}) };
+				for (const [hash, text] of resolved) if (!Object.hasOwn(watchTexts, hash)) watchTexts[hash] = text;
+			}
+		}
 		const ready = [];
 		const need = [];
 		for (const watched of watches) {
@@ -3428,13 +3589,13 @@ export class Gateway {
 			if (watched?.table !== undefined && watched.question !== undefined) refuse(400, "A watch names a question or a table");
 			const one =
 				watched?.table !== undefined
-					? await this.#table(caller, environmentId, watched, body.texts, { first: true })
-					: await this.#named("question", caller, environmentId, watched, body.texts, proofs);
+					? await this.#table(caller, environmentId, watched, watchTexts, { first: true })
+					: await this.#named("question", caller, environmentId, watched, watchTexts, proofs);
 			if (one.need) need.push(...[one.need].flat());
 			ready.push(one);
 		}
 		if (need.length > 0) return { need };
-		const place = sha256(JSON.stringify([caller.userId, environmentId, watches.map((watched) => [watched.database, watched.question ?? null, watched.table ?? null, watched.params ?? {}, watched.order ?? null, watched.desc ?? false, watched.limit ?? null])]));
+		const place = sha256(JSON.stringify([caller.userId, environmentId, watches.map((watched) => [watched.database, watched.question ?? null, watched.table ?? null, watched.params ?? {}, watched.order ?? null, watched.desc ?? false, watched.limit ?? null, watched.find ?? null])]));
 		if (this.#resume.size > 1_000) {
 			const now = Date.now();
 			for (const [key, kept] of this.#resume) if (now - kept.at > 300_000) this.#resume.delete(key);
@@ -3502,7 +3663,7 @@ export class Gateway {
 									(schemaObjs.regex !== null && schemaObjs.regex.test(item.sql));
 						const scope = itemViewerScoped ? caller.userId : "*";
 						const baseKey = isTable
-							? `t|${database}|${item.name}|${scope}|${item.table}|${item.order ?? ""}|${item.desc ? 1 : 0}|${item.limit}|${this.#limits.questionBytes}`
+							? `t|${database}|${item.name}|${scope}|${item.table}|${item.order ?? ""}|${item.desc ? 1 : 0}|${item.limit}|${this.#limits.questionBytes}|${JSON.stringify(item.find ?? null)}`
 							: `q|${database}|${item.name}|${scope}|${item.sha256}|${JSON.stringify(item.values)}|${this.#limits.questionRows}|${this.#limits.questionBytes}`;
 						const itemGen = isTable
 							? Math.max(listener.wildcardGen, listener.schemaDdlGen.get(item.name) ?? 0, listener.tableGen.get(`${item.name}.${item.table}`) ?? 0)
@@ -4111,13 +4272,13 @@ export class Gateway {
 								...(stored.ddlTruncated ? { ddlTruncated: true } : {}),
 							}
 						: {}),
-					questions: namedFiles(files.questions),
-					changes: namedFiles(files.changes),
+					questions: namedFiles(files.questions, (hash, text) => this.#statement(hash, text)),
+					changes: namedFiles(files.changes, (hash, text) => this.#statement(hash, text)),
 				};
 			}),
 			exists ? this.#ownBytes(database) : 0,
 		]);
-		return { databases, companyBytes, limitBytes: this.#limits.companyBytes };
+		return { databases, companyBytes, limitBytes: this.#limits.companyBytes, can: ROWS_CAN };
 	}
 
 	async #ownBytes(database) {
@@ -4164,15 +4325,28 @@ export class Gateway {
 		};
 		let steps;
 		let ddl;
-		try {
-			({ steps, ddl } = await runDdl(false));
-		} catch (error) {
-			if (error?.code === "55P03") {
-				({ steps, ddl } = await runDdl(true).catch((retryError) => {
-					throw storeProblem(retryError);
-				}));
-			} else {
-				throw storeProblem(error);
+		const cacheKey = `${database}/${schema}`;
+		const liveListener = this.#listeners.get(database);
+		const liveListenerEpoch =
+			liveListener?.client && !liveListener.dropped && !liveListener.stopped ? liveListener.epoch : null;
+		const epoch = this.#schemaEpoch.get(cacheKey) ?? 0;
+		const cached = appliedSteps === null && liveListenerEpoch !== null ? this.#storedCache.get(cacheKey) : undefined;
+		if (cached && cached.name === name && cached.epoch === epoch && cached.listenerEpoch === liveListenerEpoch) {
+			({ steps, ddl } = cached);
+		} else {
+			try {
+				({ steps, ddl } = await runDdl(false));
+				if (appliedSteps === null && liveListenerEpoch !== null && (this.#schemaEpoch.get(cacheKey) ?? 0) === epoch) {
+					this.#rememberMap(this.#storedCache, cacheKey, { name, epoch, listenerEpoch: liveListenerEpoch, steps, ddl });
+				}
+			} catch (error) {
+				if (error?.code === "55P03") {
+					({ steps, ddl } = await runDdl(true).catch((retryError) => {
+						throw storeProblem(retryError);
+					}));
+				} else {
+					throw storeProblem(error);
+				}
 			}
 		}
 		const ddlRow = ddl.rows[0] ?? {};
@@ -4569,12 +4743,12 @@ export class Gateway {
 					[...caller.files]
 						// The files directly in the folder, as their texts were asked for: one in a folder below is no question.
 						.filter(([path]) => path.startsWith(`${root}/${folder}/`) && /^[^/]+\.sql$/.test(path.slice(`${root}/${folder}/`.length)))
-						.map(([path]) => {
+						.map(([path, file]) => {
 							const text = texts.get(path);
-							const statement = text === undefined ? null : readStatement(text);
+							const statement = text === undefined ? null : this.#statement(file.sha256, text);
 							return {
 								name: path.slice(`${root}/${folder}/`.length, -4),
-								words: text === undefined ? null : leadingWords(text).join(" "),
+								words: text === undefined ? null : statement.wordsText,
 								parameters: statement?.ok ? statement.parameters : null,
 								...(statement && !statement.ok ? { problem: statement.problem } : {}),
 							};
@@ -4632,8 +4806,8 @@ export class Gateway {
 					case when s.statement = any($5::text[]) then pg_catalog.pg_terminate_backend(a.pid) else pg_catalog.pg_cancel_backend(a.pid) end as ended
 				from pg_catalog.pg_stat_activity a
 				cross join lateral (select a.pid::text || '@' || a.query_start::text as statement) s
-				where a.datname ~ '^c_[0-9a-f]{32}$' and a.state = 'active' and a.usename ~ '^c_[0-9a-f]{32}_([owrs][0-9]+|t[owr]_[0-9a-f]{16})$'
-				and clock_timestamp() - a.query_start > make_interval(secs => (case coalesce(substring(a.usename from '_([owrs])[0-9]+$'), substring(a.usename from '_t([owr])_[0-9a-f]{16}$'))
+				where a.datname ~ '^c_[0-9a-f]{32}$' and a.state = 'active' and a.usename ~ '^c_[0-9a-f]{32}_([owrs][0-9]+|s[0-9]+_d[0-9a-f]{16}|t[owr]_[0-9a-f]{16})$'
+				and clock_timestamp() - a.query_start > make_interval(secs => (case coalesce(substring(a.usename from '_([owrs])[0-9]+(?:_d[0-9a-f]{16})?$'), substring(a.usename from '_t([owr])_[0-9a-f]{16}$'))
 					when 'r' then case when a.pid = any($6::int[]) then $7::float8 else $1::float8 end
 					when 'w' then $2::float8 when 's' then $2::float8 when 'o' then $3::float8
 				end + $4::float8) / 1000)`,
@@ -4839,7 +5013,7 @@ export class Gateway {
 					}
 					return;
 				}
-				this.#notifier.notify(environmentId, notice);
+				this.#notifier.notifyTriggerNotice(id, notice);
 			});
 			listening = sub;
 			return sub;
@@ -4900,7 +5074,35 @@ export class Gateway {
 		return true;
 	}
 
-	async provisionDirectLogin(environmentId, name, { access = "read-write", connectionLimit = 4 } = {}) {
+	#directLoginPrincipalPrefix(principal) {
+		if (typeof principal !== "string" || !/^[A-Za-z0-9:._-]{1,128}$/.test(principal)) {
+			refuse(400, "principal is invalid");
+		}
+		return sha256(principal).slice(0, 12);
+	}
+
+	#directLoginGenerationSuffix(generation) {
+		if (generation === null || generation === undefined) return "0000";
+		if (typeof generation !== "string" || !/^[A-Za-z0-9:._-]{1,128}$/.test(generation)) {
+			refuse(400, "generation is invalid");
+		}
+		const raw = sha256(generation).slice(0, 4);
+		return raw === "0000" ? "0001" : raw;
+	}
+
+	#directLoginRoleName(database, n, principal = null, generation = null) {
+		if (principal === null || principal === undefined) {
+			if (generation !== null && generation !== undefined) refuse(400, "generation requires principal");
+			return `${database}_s${n}`;
+		}
+		return `${database}_s${n}_d${this.#directLoginPrincipalPrefix(principal)}${this.#directLoginGenerationSuffix(generation)}`;
+	}
+
+	async provisionDirectLogin(
+		environmentId,
+		name,
+		{ access = "read-write", connectionLimit = 4, principal = null, generation = null } = {},
+	) {
 		if (typeof name !== "string" || !DATABASE_NAME.test(name) || name === "qorpera" || /^(pg_|qorpera_)/.test(name))
 			refuse(400, "Name a database");
 		if (access !== "read-only" && access !== "read-write") refuse(400, "access is read-only or read-write");
@@ -4909,7 +5111,7 @@ export class Gateway {
 		const database = companyDatabase(environmentId);
 		const n = await this.#folder(database, name);
 		if (n === null) refuse(409, `The database ${name} has no applied step yet`);
-		const roleName = `${database}_s${n}`;
+		const roleName = this.#directLoginRoleName(database, n, principal, generation);
 		const ownerRole = quoted(`${database}_o${n}`);
 		const role = quoted(roleName);
 		const schema = quoted(name);
@@ -4928,22 +5130,24 @@ export class Gateway {
 			const has = await client.query("select 1 from pg_catalog.pg_roles where rolname = $1", [roleName]);
 			const options = `login noinherit connection limit ${connectionLimit} password '${password}'`;
 			await client.query(has.rowCount === 0 ? `create role ${role} ${options}` : `alter role ${role} ${options}`);
-			await client.query(`alter role ${role} set search_path = ${schema}, qorpera_ext`);
-			await client.query(`alter role ${role} set statement_timeout = ${this.#limits.changeMs}`);
-			await client.query(`grant connect on database ${quoted(database)} to ${role}`);
-			await client.query(`grant usage on schema ${schema}, qorpera_ext to ${role}`);
-			await client.query(`revoke all on all tables in schema ${schema} from ${role}`);
-			await client.query(`revoke all on all sequences in schema ${schema} from ${role}`);
-			await client.query(`grant select on all tables in schema ${schema} to ${role}`);
-			await client.query(`alter default privileges for role ${ownerRole} in schema ${schema} revoke all on tables from ${role}`);
-			await client.query(`alter default privileges for role ${ownerRole} in schema ${schema} revoke all on sequences from ${role}`);
-			await client.query(`alter default privileges for role ${ownerRole} in schema ${schema} grant select on tables to ${role}`);
-			if (access === "read-write") {
-				await client.query(`grant insert, update, delete on all tables in schema ${schema} to ${role}`);
-				await client.query(`grant usage, select on all sequences in schema ${schema} to ${role}`);
-				await client.query(`alter default privileges for role ${ownerRole} in schema ${schema} grant insert, update, delete on tables to ${role}`);
-				await client.query(`alter default privileges for role ${ownerRole} in schema ${schema} grant usage, select on sequences to ${role}`);
-			}
+			await client.query(
+				`alter role ${role} set search_path = ${schema}, qorpera_ext; ` +
+					`alter role ${role} set statement_timeout = ${this.#limits.changeMs}; ` +
+					`grant connect on database ${quoted(database)} to ${role}; ` +
+					`grant usage on schema ${schema}, qorpera_ext to ${role}; ` +
+					`revoke all on all tables in schema ${schema} from ${role}; ` +
+					`revoke all on all sequences in schema ${schema} from ${role}; ` +
+					`grant select on all tables in schema ${schema} to ${role}; ` +
+					`alter default privileges for role ${ownerRole} in schema ${schema} revoke all on tables from ${role}; ` +
+					`alter default privileges for role ${ownerRole} in schema ${schema} revoke all on sequences from ${role}; ` +
+					`alter default privileges for role ${ownerRole} in schema ${schema} grant select on tables to ${role}` +
+					(access === "read-write"
+						? `; grant insert, update, delete on all tables in schema ${schema} to ${role}; ` +
+							`grant usage, select on all sequences in schema ${schema} to ${role}; ` +
+							`alter default privileges for role ${ownerRole} in schema ${schema} grant insert, update, delete on tables to ${role}; ` +
+							`alter default privileges for role ${ownerRole} in schema ${schema} grant usage, select on sequences to ${role}`
+						: ""),
+			);
 			await client.query("commit");
 			const host = this.#directHost ?? this.#store.host;
 			const port = this.#directPort ?? this.#store.port;
@@ -4970,20 +5174,43 @@ export class Gateway {
 		}
 	}
 
-	async revokeDirectLogin(environmentId, name) {
-		if (typeof name !== "string" || !DATABASE_NAME.test(name)) refuse(400, "Name a database");
+	async revokeDirectLogin(environmentId, name = null, { principal = null, generation = null } = {}) {
+		const hasName = name !== null && name !== undefined;
+		if (hasName) {
+			if (typeof name !== "string" || !DATABASE_NAME.test(name)) refuse(400, "Name a database");
+		} else if (principal === null || principal === undefined) {
+			refuse(400, "Name a database");
+		}
+		let principalPrefix = null;
+		let generationSuffix = null;
+		if (principal !== null && principal !== undefined) {
+			principalPrefix = this.#directLoginPrincipalPrefix(principal);
+			if (generation !== null && generation !== undefined) {
+				generationSuffix = this.#directLoginGenerationSuffix(generation);
+			}
+		} else if (generation !== null && generation !== undefined) {
+			refuse(400, "generation requires principal");
+		}
 		const database = companyDatabase(environmentId);
 		if (!(await this.#companyExists(database))) return { revoked: false, user: null };
-		let n;
-		try {
-			n = await this.#folder(database, name);
-		} catch (error) {
-			if (error instanceof Refusal && error.status === 404) return { revoked: false, user: null };
-			throw error;
+		let n = null;
+		if (hasName) {
+			try {
+				n = await this.#folder(database, name);
+			} catch (error) {
+				if (error instanceof Refusal && error.status === 404) return { revoked: false, user: null };
+				throw error;
+			}
+			if (n === null) return { revoked: false, user: null };
 		}
-		if (n === null) return { revoked: false, user: null };
-		const roleName = `${database}_s${n}`;
-		const role = quoted(roleName);
+		const targetRole =
+			n !== null && principalPrefix !== null && generationSuffix !== null
+				? `${database}_s${n}_d${principalPrefix}${generationSuffix}`
+				: null;
+		const pattern =
+			principalPrefix !== null
+				? `^${database}_s${n !== null ? n : "[0-9]+"}_d${principalPrefix}${generationSuffix ?? "[0-9a-f]{4}"}$`
+				: `^${database}_s${n}(_d[0-9a-f]{16})?$`;
 		let client;
 		try {
 			client = await this.#pool(database, "qorpera_data_admin").connect();
@@ -4998,21 +5225,46 @@ export class Gateway {
 		client.on("error", onClientError);
 		try {
 			await client.query("begin; set local lock_timeout = 5000");
-			await client.query("select pg_catalog.pg_advisory_xact_lock(hashtext('qorpera_data.direct'), hashtext($1))", [roleName]);
-			const has = await client.query("select 1 from pg_catalog.pg_roles where rolname = $1", [roleName]);
-			if (has.rowCount === 0) {
+			let matched;
+			if (targetRole !== null) {
+				await client.query("select pg_catalog.pg_advisory_xact_lock(hashtext('qorpera_data.direct'), hashtext($1))", [targetRole]);
+				matched = (await client.query("select rolname::text as name from pg_catalog.pg_roles where rolname = $1", [targetRole])).rows.map(
+					(row) => row.name,
+				);
+			} else {
+				const candidates = (
+					await client.query("select rolname::text as name from pg_catalog.pg_roles where rolname ~ $1 order by rolname", [pattern])
+				).rows.map((row) => row.name);
+				for (const r of candidates) {
+					await client.query("select pg_catalog.pg_advisory_xact_lock(hashtext('qorpera_data.direct'), hashtext($1))", [r]);
+				}
+				matched =
+					candidates.length === 0
+						? []
+						: (
+								await client.query(
+									"select rolname::text as name from pg_catalog.pg_roles where rolname = any($1::text[]) order by rolname",
+									[candidates],
+								)
+							).rows.map((row) => row.name);
+			}
+			if (matched.length === 0) {
 				await client.query("rollback");
 				return { revoked: false, user: null };
 			}
-			await client.query(`alter role ${role} nologin`);
-			await client.query(`revoke all on database ${quoted(database)} from ${role}`);
+			const roleList = matched.map(quoted).join(", ");
+			for (const r of matched) await client.query(`alter role ${quoted(r)} nologin`);
+			await client.query(`revoke all on database ${quoted(database)} from ${roleList}`);
 			await this.#pool("postgres", "qorpera_data_watch")
-				.query("select pg_catalog.pg_terminate_backend(pid) from pg_catalog.pg_stat_activity where datname = $1 and usename = $2", [database, roleName])
+				.query("select pg_catalog.pg_terminate_backend(pid) from pg_catalog.pg_stat_activity where datname = $1 and usename = any($2::text[])", [
+					database,
+					matched,
+				])
 				.catch(() => undefined);
-			await client.query(`drop owned by ${role}`);
-			await client.query(`drop role if exists ${role}`);
+			await client.query(`drop owned by ${roleList}`);
+			for (const r of matched) await client.query(`drop role if exists ${quoted(r)}`);
 			await client.query("commit");
-			return { revoked: true, user: roleName };
+			return { revoked: true, user: targetRole ?? (n !== null && principalPrefix === null ? `${database}_s${n}` : matched[0]), revokedUsers: matched };
 		} catch (error) {
 			await client.query("rollback").catch((rbError) => {
 				lost ??= rbError;
@@ -5693,19 +5945,18 @@ export class Gateway {
 					await admin.query(`create role ${quoted(roleName)} ${options}`);
 				}
 				const [ownerQ, writeQ, readQ, schemaQ] = [ownerRole, writeRole, readRole, testSchema].map(quoted);
-				await admin.query(`grant connect on database ${quoted(database)} to ${ownerQ}, ${writeQ}, ${readQ}`);
-				await admin.query(`create schema ${schemaQ} authorization ${ownerQ}`);
-				await admin.query(`grant usage on schema ${schemaQ} to ${writeQ}, ${readQ}`);
 				await admin.query(
-					`alter default privileges for role ${ownerQ} in schema ${schemaQ} grant select on tables to ${writeQ}, ${readQ}; ` +
+					`grant connect on database ${quoted(database)} to ${ownerQ}, ${writeQ}, ${readQ}; ` +
+						`create schema ${schemaQ} authorization ${ownerQ}; ` +
+						`grant usage on schema ${schemaQ} to ${writeQ}, ${readQ}; ` +
+						`alter default privileges for role ${ownerQ} in schema ${schemaQ} grant select on tables to ${writeQ}, ${readQ}; ` +
 						`alter default privileges for role ${ownerQ} in schema ${schemaQ} grant insert, update, delete on tables to ${writeQ}; ` +
-						`alter default privileges for role ${ownerQ} in schema ${schemaQ} grant usage, select on sequences to ${writeQ}`,
+						`alter default privileges for role ${ownerQ} in schema ${schemaQ} grant usage, select on sequences to ${writeQ}` +
+						(readLive && liveN !== null
+							? `; grant usage on schema ${quoted(name)} to ${writeQ}, ${readQ}; ` +
+								`grant select on all tables in schema ${quoted(name)} to ${writeQ}, ${readQ}`
+							: ""),
 				);
-				if (readLive && liveN !== null) {
-					const liveQ = quoted(name);
-					await admin.query(`grant usage on schema ${liveQ} to ${writeQ}, ${readQ}`);
-					await admin.query(`grant select on all tables in schema ${liveQ} to ${writeQ}, ${readQ}`);
-				}
 				await this.#persistTestSchemaComment(entry, admin);
 				await admin.query("commit");
 				schemaCreated = true;
@@ -6058,6 +6309,10 @@ export class Gateway {
 		this.#scheduleTestReaper();
 		const listener = this.#listeners.get(database);
 		if (listener) {
+			if (listener.idleTimer) {
+				clearTimeout(listener.idleTimer);
+				listener.idleTimer = null;
+			}
 			listener.stopped = true;
 			listener.wakeStop?.();
 			this.#listeners.delete(database);
@@ -6074,6 +6329,8 @@ export class Gateway {
 			listener.client = null;
 			await lateClient?.end().catch(() => undefined);
 		}
+		const storedPrefix = `${database}/`;
+		for (const key of this.#storedCache.keys()) if (key.startsWith(storedPrefix)) this.#storedCache.delete(key);
 		for (const [key, entry] of this.#watchInFlight) {
 			if (key.includes(`|${database}|`)) {
 				entry.controller.abort();
@@ -6145,7 +6402,10 @@ export class Gateway {
 			n = found.rows[0].n;
 			const roles = ["o", "w", "r", "s"].map((kind) => `${database}_${kind}${n}`);
 			const existing = (
-				await client.query("select rolname::text as name from pg_catalog.pg_roles where rolname = any($1::text[]) order by rolname", [roles])
+				await client.query(
+					"select rolname::text as name from pg_catalog.pg_roles where rolname = any($1::text[]) or rolname ~ $2 order by rolname",
+					[roles, `^${database}_s${n}_d[0-9a-f]{16}$`],
+				)
 			).rows.map((row) => row.name);
 			if (existing.length > 0) {
 				const roleList = existing.map(quoted).join(", ");
@@ -6236,7 +6496,7 @@ export class Gateway {
 				}
 				const roles = (
 					await admin.query("select rolname::text as name from pg_catalog.pg_roles where rolname ~ $1 order by rolname", [
-						`^${database}_([owrs][0-9]+|t[owr]_[0-9a-f]{16})$`,
+						`^${database}_([owrs][0-9]+|s[0-9]+_d[0-9a-f]{16}|t[owr]_[0-9a-f]{16})$`,
 					])
 				).rows.map((row) => row.name);
 				const rolesDropped = [];
@@ -6382,24 +6642,42 @@ export class Gateway {
 				if (pathDb !== null) refuse(404, "Not a call the data gateway answers");
 				const body = await this.#readJsonBody(read);
 				for (const key of Object.keys(body)) {
-					if (!["database", "access", "connectionLimit"].includes(key)) refuse(400, `Unknown argument: ${key}`);
+					if (!["database", "access", "connectionLimit", "principal", "generation"].includes(key))
+						refuse(400, `Unknown argument: ${key}`);
 				}
 				return this.provisionDirectLogin(environmentId, body.database, {
 					...(body.access !== undefined ? { access: body.access } : {}),
 					...(body.connectionLimit !== undefined ? { connectionLimit: body.connectionLimit } : {}),
+					...(body.principal !== undefined ? { principal: body.principal } : {}),
+					...(body.generation !== undefined ? { generation: body.generation } : {}),
 				});
 			}
 			if (method === "DELETE") {
 				const body = await this.#readOptionalJsonBody(headers, read);
 				for (const key of Object.keys(body)) {
-					if (key !== "database") refuse(400, `Unknown argument: ${key}`);
+					if (!["database", "principal", "generation"].includes(key)) refuse(400, `Unknown argument: ${key}`);
 				}
 				const queryDb = searchParams.has("database") ? searchParams.get("database") : null;
 				const bodyDb = body.database ?? null;
 				const given = [pathDb, queryDb, bodyDb].filter((value) => value !== null);
-				if (given.length === 0) refuse(400, "Name a database");
 				if (new Set(given).size > 1) refuse(400, "Conflicting database parameters");
-				return this.revokeDirectLogin(environmentId, given[0]);
+				const queryPrincipal = searchParams.has("principal") ? searchParams.get("principal") : null;
+				const bodyPrincipal = body.principal ?? null;
+				if (queryPrincipal !== null && bodyPrincipal !== null && queryPrincipal !== bodyPrincipal) {
+					refuse(400, "Conflicting principal parameters");
+				}
+				const principal = queryPrincipal ?? bodyPrincipal;
+				const queryGeneration = searchParams.has("generation") ? searchParams.get("generation") : null;
+				const bodyGeneration = body.generation ?? null;
+				if (queryGeneration !== null && bodyGeneration !== null && queryGeneration !== bodyGeneration) {
+					refuse(400, "Conflicting generation parameters");
+				}
+				const generation = queryGeneration ?? bodyGeneration;
+				if (given.length === 0 && principal === null) refuse(400, "Name a database");
+				return this.revokeDirectLogin(environmentId, given[0] ?? null, {
+					...(principal !== null ? { principal } : {}),
+					...(generation !== null ? { generation } : {}),
+				});
 			}
 			refuse(405, "Use POST or DELETE");
 		}
@@ -6631,6 +6909,10 @@ export class Gateway {
 		for (const entry of this.#watchInFlight.values()) entry.controller.abort();
 		this.#watchInFlight.clear();
 		for (const listener of this.#listeners.values()) {
+			if (listener.idleTimer) {
+				clearTimeout(listener.idleTimer);
+				listener.idleTimer = null;
+			}
 			listener.stopped = true;
 			listener.wakeStop?.();
 			this.#clearListenerCache(listener);
@@ -6645,6 +6927,7 @@ export class Gateway {
 			await lateClient?.end().catch(() => undefined);
 		}
 		this.#listeners.clear();
+		this.#storedCache.clear();
 		this.#watchCacheOrder.clear();
 		this.#watchCacheBytes = 0;
 		this.#texts.clear();
@@ -6655,6 +6938,7 @@ export class Gateway {
 		this.#tokens.clear();
 		this.#provenInFlight.clear();
 		this.#mayWriteInFlight.clear();
+		this.#mayListInFlight.clear();
 		this.#folderInFlight.clear();
 		const poolsToEnd = [...this.#pools.values()];
 		this.#pools.clear();

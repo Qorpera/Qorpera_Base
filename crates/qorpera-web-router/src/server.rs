@@ -1,5 +1,6 @@
 use crate::blob_store::{
-    stream_file_body, AcceptedEncodings, BlobError, BlobRangeRead, BlobRead, BlobStore, PutOutcome,
+    compress_bytes_for_encoding, is_valid_sha256, stream_file_body, AcceptedEncodings, BlobError,
+    BlobRangeRead, BlobRead, BlobStore, ContentEncoding, PutOutcome,
 };
 use crate::dns_verify::{default_dns_servers, verify_domains_once};
 use crate::postgres_sync::connect_postgres_client;
@@ -12,15 +13,19 @@ use crate::proxy::{
 use crate::ratelimit::RateLimiter;
 use crate::routes::{
     matching_custom_headers, normalize_host_cow, resolve_static_path, DeploymentKind, EdgeSnapshot,
-    HostScope, ResolvedHost, RouteTable, SharedRoutes, StaticResolution,
+    HostScope, ManifestFile, ResolvedHost, RouteTable, SharedRoutes, SiteRecord, StaticResolution,
 };
 use crate::security::{
-    check_cross_site_write, constant_time_eq, extract_client_ip_cow, inject_preview_banner,
-    parse_cookie, render_app_unavailable_page, render_not_found_page, render_password_page,
-    render_takedown_page, sanitize_next_path, sanitize_redirect_location, sign_preview_cookie,
-    sign_session_cookie, verify_preview_cookie, verify_session_cookie, HSTS_HEADER,
-    SITE_SESSION_COOKIE,
+    check_cross_site_write, constant_time_eq, extract_client_ip_cow, frame_ancestors_csp,
+    inject_preview_banner, inject_preview_inspector_with_tag, is_content_hashed_preview_asset,
+    parse_cookie, prefers_danish, render_almost_ready_page, render_app_unavailable_page,
+    render_not_found_page, render_not_live_page, render_password_page,
+    render_preview_inspector_script, render_takedown_page, sanitize_next_path,
+    sanitize_redirect_location, sign_preview_cookie, sign_session_cookie,
+    sign_surface_preview_cookie, verify_preview_cookie, verify_session_cookie,
+    verify_surface_preview_cookie, HSTS_HEADER, INSPECTOR_PATH, SITE_SESSION_COOKIE,
 };
+use crate::telemetry::AppTelemetryTracker;
 use bytes::Bytes;
 use http::{HeaderName, HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Limited};
@@ -29,11 +34,11 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
@@ -41,6 +46,13 @@ use tokio::sync::{watch, Semaphore};
 
 const MAX_FORM_BODY_BYTES: usize = 16 * 1024;
 const MAX_CONTROL_JSON_BYTES: usize = 64 * 1024;
+const MAX_BLOB_EXISTS_BODY_BYTES: usize = 256 * 1024;
+const MAX_BLOB_EXISTS_BATCH: usize = 1024;
+const MAX_BLOB_BATCH_BODY_BYTES: usize = 48 * 1024 * 1024;
+const MAX_BLOB_BATCH_FILES: usize = 1024;
+const BLOB_BATCH_CONTENT_TYPE: &str = "application/vnd.qorpera.blob-batch+v1";
+const PREVIEW_HTML_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+const PREVIEW_HTML_CACHE_ENTRY_MAX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SNAPSHOT_BODY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PUBLIC_CONNS: usize = 4096;
 const MAX_INTERNAL_CONNS: usize = 256;
@@ -48,6 +60,9 @@ const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const AUTH_DB_TIMEOUT: Duration = Duration::from_secs(5);
 const DB_RECONNECT_BACKOFF: Duration = Duration::from_secs(2);
+const DB_FILE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_DB_FILE_BYTES: usize = 10 * 1024 * 1024;
+const MAX_CONCURRENT_DB_FILE_FETCHES: usize = 4;
 
 #[derive(Debug, Clone)]
 pub struct RedeemedTicket {
@@ -60,6 +75,7 @@ pub struct RedeemedTicket {
 #[derive(Debug, Clone)]
 pub struct RedeemedMemberPass {
     pub site_id: String,
+    pub version_id: Option<String>,
     pub password_version: i32,
     pub max_age: u64,
 }
@@ -76,6 +92,15 @@ pub trait EdgeAuthBackend: Send + Sync {
         host: String,
         pass: String,
     ) -> Pin<Box<dyn Future<Output = Option<RedeemedMemberPass>> + Send>>;
+
+    fn fetch_site_file(
+        &self,
+        _site_id: String,
+        _version_id: String,
+        _path: String,
+    ) -> Pin<Box<dyn Future<Output = Option<Bytes>> + Send>> {
+        Box::pin(async { None })
+    }
 }
 
 struct DbClientState<T> {
@@ -158,6 +183,7 @@ impl<T> DbClientSlot<T> {
 pub struct PostgresAuthBackend {
     database_url: String,
     client: Arc<DbClientSlot<tokio_postgres::Client>>,
+    files_client: Arc<DbClientSlot<tokio_postgres::Client>>,
 }
 
 impl PostgresAuthBackend {
@@ -165,6 +191,7 @@ impl PostgresAuthBackend {
         Self {
             database_url,
             client: Arc::new(DbClientSlot::new(DB_RECONNECT_BACKOFF)),
+            files_client: Arc::new(DbClientSlot::new(DB_RECONNECT_BACKOFF)),
         }
     }
 
@@ -261,9 +288,51 @@ impl EdgeAuthBackend for PostgresAuthBackend {
             }
             Some(RedeemedMemberPass {
                 site_id: val.get("site_id")?.as_str()?.to_string(),
+                version_id: val
+                    .get("version_id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
                 password_version: val.get("password_version")?.as_i64()? as i32,
                 max_age: val.get("max_age")?.as_u64().unwrap_or(43200),
             })
+        })
+    }
+
+    fn fetch_site_file(
+        &self,
+        site_id: String,
+        version_id: String,
+        path: String,
+    ) -> Pin<Box<dyn Future<Output = Option<Bytes>> + Send>> {
+        let db_url = self.database_url.clone();
+        let slot = Arc::clone(&self.files_client);
+        Box::pin(async move {
+            for attempt in 0..2 {
+                let client = Self::get_client(&db_url, &slot).await?;
+                let params: [&(dyn tokio_postgres::types::ToSql + Sync); 3] = [&site_id, &version_id, &path];
+                let query = client.query_one(
+                    "SELECT public.qorpera_web_edge_site_file($1::text::uuid, $2::text::uuid, $3::text)",
+                    &params,
+                );
+                match tokio::time::timeout(DB_FILE_TIMEOUT, query).await {
+                    Ok(Ok(row)) => {
+                        return row
+                            .try_get::<_, Option<Vec<u8>>>(0)
+                            .ok()
+                            .flatten()
+                            .map(Bytes::from);
+                    }
+                    Ok(Err(_)) if !client.is_closed() => return None,
+                    _ => {
+                        Self::clear_client_if_same(&slot, &client).await;
+                        if attempt == 1 {
+                            return None;
+                        }
+                    }
+                }
+            }
+            None
         })
     }
 }
@@ -272,6 +341,9 @@ impl EdgeAuthBackend for PostgresAuthBackend {
 pub struct MemoryAuthBackend {
     tickets: Mutex<HashMap<(String, String), RedeemedTicket>>,
     passes: Mutex<HashMap<(String, String), RedeemedMemberPass>>,
+    files: Mutex<HashMap<(String, String, String), Bytes>>,
+    file_fetches: AtomicUsize,
+    file_delay: Mutex<Duration>,
 }
 
 impl MemoryAuthBackend {
@@ -285,6 +357,22 @@ impl MemoryAuthBackend {
         if let Ok(mut map) = self.passes.lock() {
             map.insert((host.to_ascii_lowercase(), pass.to_string()), value);
         }
+    }
+
+    pub fn insert_site_file(&self, site_id: &str, version_id: &str, path: &str, bytes: Bytes) {
+        if let Ok(mut map) = self.files.lock() {
+            map.insert((site_id.to_string(), version_id.to_string(), path.to_string()), bytes);
+        }
+    }
+
+    pub fn set_file_delay(&self, delay: Duration) {
+        if let Ok(mut slot) = self.file_delay.lock() {
+            *slot = delay;
+        }
+    }
+
+    pub fn file_fetches(&self) -> usize {
+        self.file_fetches.load(Ordering::SeqCst)
     }
 }
 
@@ -314,6 +402,27 @@ impl EdgeAuthBackend for MemoryAuthBackend {
             .and_then(|mut map| map.remove(&(host.to_ascii_lowercase(), pass)));
         Box::pin(async move { result })
     }
+
+    fn fetch_site_file(
+        &self,
+        site_id: String,
+        version_id: String,
+        path: String,
+    ) -> Pin<Box<dyn Future<Output = Option<Bytes>> + Send>> {
+        self.file_fetches.fetch_add(1, Ordering::SeqCst);
+        let result = self
+            .files
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&(site_id, version_id, path)).cloned());
+        let delay = self.file_delay.lock().map_or(Duration::ZERO, |d| *d);
+        Box::pin(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            result
+        })
+    }
 }
 
 pub struct RouterConfig {
@@ -333,17 +442,184 @@ pub struct RouterConfig {
     pub auth_backend: Option<Arc<dyn EdgeAuthBackend>>,
 }
 
+struct InspectorAsset {
+    version: String,
+    etag: HeaderValue,
+    inject_tag: Bytes,
+    preload_header: HeaderValue,
+    raw: Bytes,
+    brotli: Option<Bytes>,
+    zstd: Option<Bytes>,
+    gzip: Option<Bytes>,
+}
+
+impl InspectorAsset {
+    fn build(origins: &[String]) -> Self {
+        let raw = Bytes::from(render_preview_inspector_script(origins));
+        let digest = hex::encode(Sha256::digest(&raw));
+        let version = digest[..12].to_string();
+        let etag = HeaderValue::from_str(&format!("\"insp-{version}\""))
+            .unwrap_or_else(|_| HeaderValue::from_static("\"insp\""));
+        let inject_tag = Bytes::from(format!(
+            "\n<script src=\"{INSPECTOR_PATH}?v={version}\" defer></script>\n"
+        ));
+        let preload_header = HeaderValue::from_str(&format!(
+            "<{INSPECTOR_PATH}?v={version}>; rel=preload; as=script"
+        ))
+        .unwrap_or_else(|_| HeaderValue::from_static("</__qorpera/inspector.js>; rel=preload; as=script"));
+        let brotli = compress_bytes_for_encoding(&raw, ContentEncoding::Brotli);
+        let zstd = compress_bytes_for_encoding(&raw, ContentEncoding::Zstd);
+        let gzip = compress_bytes_for_encoding(&raw, ContentEncoding::Gzip);
+        Self {
+            version,
+            etag,
+            inject_tag,
+            preload_header,
+            raw,
+            brotli,
+            zstd,
+            gzip,
+        }
+    }
+
+    fn select(&self, accepted: AcceptedEncodings) -> (Bytes, Option<&'static str>) {
+        for (enc, _) in accepted.ranked_sidecars().into_iter().flatten() {
+            let candidate = match enc {
+                ContentEncoding::Brotli => self.brotli.as_ref(),
+                ContentEncoding::Zstd => self.zstd.as_ref(),
+                ContentEncoding::Gzip => self.gzip.as_ref(),
+                ContentEncoding::Identity => None,
+            };
+            if let Some(bytes) = candidate {
+                return (bytes.clone(), enc.header_value());
+            }
+        }
+        (self.raw.clone(), None)
+    }
+}
+
+#[derive(Default)]
+struct CachedPreviewHtml {
+    raw: Option<Bytes>,
+    brotli: Option<Bytes>,
+    zstd: Option<Bytes>,
+    gzip: Option<Bytes>,
+    accounted_bytes: usize,
+}
+
+impl CachedPreviewHtml {
+    fn recalc(&mut self) {
+        self.accounted_bytes = 128
+            + self.raw.as_ref().map_or(0, Bytes::len)
+            + self.brotli.as_ref().map_or(0, Bytes::len)
+            + self.zstd.as_ref().map_or(0, Bytes::len)
+            + self.gzip.as_ref().map_or(0, Bytes::len);
+    }
+
+    fn get(&self, enc: ContentEncoding) -> Option<Bytes> {
+        match enc {
+            ContentEncoding::Identity => self.raw.clone(),
+            ContentEncoding::Brotli => self.brotli.clone(),
+            ContentEncoding::Zstd => self.zstd.clone(),
+            ContentEncoding::Gzip => self.gzip.clone(),
+        }
+    }
+
+    fn set(&mut self, enc: ContentEncoding, bytes: Bytes) {
+        match enc {
+            ContentEncoding::Identity => self.raw = Some(bytes),
+            ContentEncoding::Brotli => self.brotli = Some(bytes),
+            ContentEncoding::Zstd => self.zstd = Some(bytes),
+            ContentEncoding::Gzip => self.gzip = Some(bytes),
+        }
+        self.recalc();
+    }
+}
+
+struct PreviewHtmlCacheInner {
+    map: HashMap<String, CachedPreviewHtml>,
+    order: VecDeque<String>,
+    total_bytes: usize,
+}
+
+struct PreviewHtmlCache {
+    inner: Mutex<PreviewHtmlCacheInner>,
+    max_bytes: usize,
+}
+
+impl PreviewHtmlCache {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            inner: Mutex::new(PreviewHtmlCacheInner {
+                map: HashMap::new(),
+                order: VecDeque::new(),
+                total_bytes: 0,
+            }),
+            max_bytes,
+        }
+    }
+
+    fn clear(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.map.clear();
+            g.order.clear();
+            g.total_bytes = 0;
+        }
+    }
+
+    fn get(&self, sha256: &str, enc: ContentEncoding) -> Option<Bytes> {
+        self.inner
+            .lock()
+            .ok()?
+            .map
+            .get(sha256)
+            .and_then(|e| e.get(enc))
+    }
+
+    fn put(&self, sha256: &str, enc: ContentEncoding, bytes: Bytes) {
+        if bytes.len() > PREVIEW_HTML_CACHE_ENTRY_MAX_BYTES {
+            return;
+        }
+        let Ok(mut g) = self.inner.lock() else {
+            return;
+        };
+        let prev_size = g.map.get(sha256).map_or(0, |e| e.accounted_bytes);
+        let is_new = !g.map.contains_key(sha256);
+        let entry = g.map.entry(sha256.to_string()).or_default();
+        entry.set(enc, bytes);
+        let next_size = entry.accounted_bytes;
+        g.total_bytes = g.total_bytes.saturating_sub(prev_size) + next_size;
+        if is_new {
+            g.order.push_back(sha256.to_string());
+        }
+        while g.total_bytes > self.max_bytes {
+            let Some(oldest) = g.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = g.map.remove(&oldest) {
+                g.total_bytes = g.total_bytes.saturating_sub(removed.accounted_bytes);
+            }
+        }
+    }
+}
+
 pub struct RouterState {
     pub blobs: Arc<BlobStore>,
     pub routes: Arc<SharedRoutes>,
     pub limiter: Arc<RateLimiter>,
     pub unlock_limiter: Arc<RateLimiter>,
+    pub member_limiter: Arc<RateLimiter>,
     pub activity: Arc<ActivityTracker>,
+    pub telemetry: Arc<AppTelemetryTracker>,
     pub waker: Arc<WakeCoordinator>,
     pub proxy_client: PooledProxyClient,
     pub control_token: String,
     pub cookie_secret: Vec<u8>,
     pub trusted_proxies: Vec<IpAddr>,
+    pub web_origins: Vec<String>,
+    frame_ancestors_header: HeaderValue,
+    inspector_asset: Arc<InspectorAsset>,
+    preview_html_cache: Arc<PreviewHtmlCache>,
     pub dns_servers: Vec<SocketAddr>,
     pub database_url: Option<String>,
     pub auth_backend: Option<Arc<dyn EdgeAuthBackend>>,
@@ -353,6 +629,8 @@ pub struct RouterState {
     ws_idle_timeout: Duration,
     body_read_timeout: Duration,
     db_slot: Arc<DbClientSlot<tokio_postgres::Client>>,
+    db_file_fetches: Arc<Semaphore>,
+    db_file_inflight: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl RouterState {
@@ -369,6 +647,10 @@ impl RouterState {
         });
         let ready = Arc::new(AtomicBool::new(cfg.database_url.is_none()));
         let proxy_client = PooledProxyClient::new();
+        let web_origins = vec!["https://app.qorpera.com".to_string()];
+        let frame_ancestors_header = HeaderValue::from_str(&frame_ancestors_csp(&web_origins))
+            .unwrap_or_else(|_| HeaderValue::from_static("frame-ancestors 'self'"));
+        let inspector_asset = Arc::new(InspectorAsset::build(&web_origins));
         Self {
             blobs,
             routes: Arc::new(SharedRoutes::new(RouteTable::from_snapshot(initial))),
@@ -378,7 +660,9 @@ impl RouterState {
                 cfg.unlock_limit_burst,
                 32_768,
             )),
+            member_limiter: Arc::new(RateLimiter::new(10.0, 40.0, 32_768)),
             activity: Arc::new(ActivityTracker::new()),
+            telemetry: Arc::new(AppTelemetryTracker::new()),
             waker: Arc::new(WakeCoordinator::with_client(
                 cfg.app_host_url.clone(),
                 cfg.control_token.clone(),
@@ -389,6 +673,10 @@ impl RouterState {
             control_token: cfg.control_token.clone(),
             cookie_secret: cfg.cookie_secret.clone(),
             trusted_proxies: cfg.trusted_proxies.clone(),
+            web_origins,
+            frame_ancestors_header,
+            inspector_asset,
+            preview_html_cache: Arc::new(PreviewHtmlCache::new(PREVIEW_HTML_CACHE_MAX_BYTES)),
             dns_servers,
             database_url: cfg.database_url.clone(),
             auth_backend,
@@ -402,6 +690,8 @@ impl RouterState {
             ws_idle_timeout: DEFAULT_WS_IDLE_TIMEOUT,
             body_read_timeout: BODY_READ_TIMEOUT,
             db_slot: Arc::new(DbClientSlot::new(DB_RECONNECT_BACKOFF)),
+            db_file_fetches: Arc::new(Semaphore::new(MAX_CONCURRENT_DB_FILE_FETCHES)),
+            db_file_inflight: Mutex::new(HashMap::new()),
         }
     }
 
@@ -426,6 +716,17 @@ impl RouterState {
 
     pub fn with_ws_idle_timeout(mut self, timeout: Duration) -> Self {
         self.ws_idle_timeout = timeout;
+        self
+    }
+
+    pub fn with_web_origins(mut self, origins: Vec<String>) -> Self {
+        if !origins.is_empty() {
+            self.frame_ancestors_header = HeaderValue::from_str(&frame_ancestors_csp(&origins))
+                .unwrap_or_else(|_| HeaderValue::from_static("frame-ancestors 'self'"));
+            self.inspector_asset = Arc::new(InspectorAsset::build(&origins));
+            self.preview_html_cache.clear();
+            self.web_origins = origins;
+        }
         self
     }
 
@@ -747,6 +1048,45 @@ fn html_response(status: StatusCode, html: impl Into<Bytes>, noindex: bool) -> R
     builder.body(full_body(html)).unwrap()
 }
 
+fn accept_language(req: &Request<Incoming>) -> Option<String> {
+    req.headers()
+        .get("accept-language")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+}
+
+fn not_live_response(status: StatusCode, accept_language: Option<&str>) -> Response<BoxBody> {
+    let mut res = html_response(status, render_not_live_page(prefers_danish(accept_language)), true);
+    res.headers_mut()
+        .insert(HeaderName::from_static("vary"), HeaderValue::from_static("Accept-Language"));
+    res
+}
+
+fn almost_ready_response(hostname: &str, accept_language: Option<&str>) -> Response<BoxBody> {
+    let mut res = html_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        render_almost_ready_page(hostname, prefers_danish(accept_language)),
+        true,
+    );
+    let headers = res.headers_mut();
+    headers.insert(HeaderName::from_static("retry-after"), HeaderValue::from_static("60"));
+    headers.insert(HeaderName::from_static("vary"), HeaderValue::from_static("Accept-Language"));
+    res
+}
+
+fn refusal_response(
+    site: &SiteRecord,
+    status: StatusCode,
+    accept_language: Option<&str>,
+    next_path: &str,
+    wrong_password: bool,
+) -> Response<BoxBody> {
+    if site.password_sha256.is_none() {
+        return not_live_response(status, accept_language);
+    }
+    html_response(status, render_password_page(next_path, wrong_password), true)
+}
+
 fn safe_redirect_response(
     status: StatusCode,
     location: &str,
@@ -847,6 +1187,10 @@ async fn handle_internal(state: Arc<RouterState>, req: Request<Incoming>) -> Res
         return json_response(StatusCode::OK, state.activity.snapshot());
     }
 
+    if method == Method::GET && path == "/_internal/metrics/app-telemetry" {
+        return json_response(StatusCode::OK, state.telemetry.snapshot());
+    }
+
     if method == Method::POST && path == "/_internal/domains/verify" {
         let outcomes = verify_domains_once(
             &state.routes,
@@ -877,11 +1221,24 @@ async fn handle_internal(state: Arc<RouterState>, req: Request<Incoming>) -> Res
                 return text_response(StatusCode::BAD_REQUEST, "invalid body");
             }
         };
-        let snapshot: EdgeSnapshot = match serde_json::from_slice(&bytes) {
-            Ok(s) => s,
-            Err(_) => return text_response(StatusCode::BAD_REQUEST, "invalid snapshot json"),
+        let prebuilt = if bytes.len() >= 64 * 1024 {
+            match tokio::task::spawn_blocking(move || {
+                serde_json::from_slice::<EdgeSnapshot>(&bytes).map(RouteTable::from_snapshot)
+            })
+            .await
+            {
+                Ok(Ok(table)) => table,
+                Ok(Err(_)) => return text_response(StatusCode::BAD_REQUEST, "invalid snapshot json"),
+                Err(_) => return text_response(StatusCode::INTERNAL_SERVER_ERROR, "snapshot task failed"),
+            }
+        } else {
+            let snapshot: EdgeSnapshot = match serde_json::from_slice(&bytes) {
+                Ok(s) => s,
+                Err(_) => return text_response(StatusCode::BAD_REQUEST, "invalid snapshot json"),
+            };
+            RouteTable::from_snapshot(snapshot)
         };
-        state.routes.update(|table| table.apply_snapshot(snapshot));
+        state.routes.update(|table| table.apply_prebuilt(prebuilt));
         state.ready.store(true, Ordering::Release);
         return json_response(StatusCode::OK, HealthBody { ok: true });
     }
@@ -922,6 +1279,95 @@ async fn handle_internal(state: Arc<RouterState>, req: Request<Incoming>) -> Res
                 }
             }
         }
+    }
+
+    // WHY: Let site blob uploaders check up to 1024 digests per HTTP call instead of N serial HEADs while keeping strict bearer auth and size bounds.
+    if method == Method::POST && path == "/_internal/blobs/exists" {
+        let bytes = match read_limited_body(
+            req.into_body(),
+            MAX_BLOB_EXISTS_BODY_BYTES,
+            state.body_read_timeout,
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(BodyReadError::TooLarge) => {
+                return text_response(StatusCode::PAYLOAD_TOO_LARGE, "payload too large");
+            }
+            Err(BodyReadError::Timeout) => {
+                return text_response(StatusCode::REQUEST_TIMEOUT, "body timeout");
+            }
+            Err(BodyReadError::Failed) => {
+                return text_response(StatusCode::BAD_REQUEST, "invalid body");
+            }
+        };
+        #[derive(Deserialize)]
+        struct BlobExistsBody {
+            hashes: Vec<String>,
+        }
+        #[derive(Serialize)]
+        struct BlobExistsResponse {
+            existing: Vec<String>,
+        }
+        let parsed: BlobExistsBody = match serde_json::from_slice(&bytes) {
+            Ok(v) => v,
+            Err(_) => return text_response(StatusCode::BAD_REQUEST, "invalid json"),
+        };
+        if parsed.hashes.len() > MAX_BLOB_EXISTS_BATCH {
+            return text_response(StatusCode::BAD_REQUEST, "too many hashes");
+        }
+        return match state.blobs.exists_batch(&parsed.hashes).await {
+            Ok(existing) => json_response(StatusCode::OK, BlobExistsResponse { existing }),
+            Err(BlobError::InvalidHash) => text_response(StatusCode::BAD_REQUEST, "invalid sha256"),
+            Err(_) => text_response(StatusCode::INTERNAL_SERVER_ERROR, "storage error"),
+        };
+    }
+
+    if method == Method::POST && path == "/_internal/blobs/batch" {
+        let content_type = req
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .unwrap_or("");
+        if !content_type.eq_ignore_ascii_case(BLOB_BATCH_CONTENT_TYPE) {
+            return text_response(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported batch content type");
+        }
+        let bytes = match read_limited_body(
+            req.into_body(),
+            MAX_BLOB_BATCH_BODY_BYTES,
+            state.body_read_timeout,
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(BodyReadError::TooLarge) => {
+                return text_response(StatusCode::PAYLOAD_TOO_LARGE, "batch too large");
+            }
+            Err(BodyReadError::Timeout) => {
+                return text_response(StatusCode::REQUEST_TIMEOUT, "body timeout");
+            }
+            Err(BodyReadError::Failed) => {
+                return text_response(StatusCode::BAD_REQUEST, "invalid body");
+            }
+        };
+        let items = match parse_blob_batch_frames(bytes, state.blobs.max_blob_bytes()) {
+            Ok(parsed) => parsed,
+            Err(BlobError::TooLarge) => return text_response(StatusCode::PAYLOAD_TOO_LARGE, "blob too large"),
+            Err(_) => return text_response(StatusCode::BAD_REQUEST, "invalid blob batch frame"),
+        };
+        #[derive(Serialize)]
+        struct BlobBatchResponse {
+            stored: usize,
+            exists: usize,
+        }
+        return match state.blobs.put_batch(items, true).await {
+            Ok((stored, exists)) => json_response(StatusCode::OK, BlobBatchResponse { stored, exists }),
+            Err(BlobError::InvalidHash) => text_response(StatusCode::BAD_REQUEST, "invalid sha256"),
+            Err(BlobError::HashMismatch) => text_response(StatusCode::BAD_REQUEST, "sha256 mismatch"),
+            Err(BlobError::TooLarge) => text_response(StatusCode::PAYLOAD_TOO_LARGE, "blob too large"),
+            Err(_) => text_response(StatusCode::INTERNAL_SERVER_ERROR, "storage error"),
+        };
     }
 
     if let Some(sha) = path.strip_prefix("/_internal/blobs/") {
@@ -1029,9 +1475,8 @@ async fn handle_public(
     };
 
     let (site, scope, canonical_redirect) = match resolved_host {
-        ResolvedHost::UnknownOwnHost { scope } => {
-            let path = req.uri().path();
-            if path == "/robots.txt" {
+        ResolvedHost::UnknownOwnHost { .. } => {
+            if req.uri().path() == "/robots.txt" {
                 return Response::builder()
                     .status(StatusCode::OK)
                     .header("content-type", "text/plain; charset=utf-8")
@@ -1039,12 +1484,10 @@ async fn handle_public(
                     .body(full_body("User-agent: *\nDisallow: /\n"))
                     .unwrap();
             }
-            let body = if scope == HostScope::NextHost {
-                render_password_page("/", false)
-            } else {
-                render_password_page(path, false)
-            };
-            return html_response(StatusCode::UNAUTHORIZED, body, true);
+            return not_live_response(StatusCode::UNAUTHORIZED, accept_language(&req).as_deref());
+        }
+        ResolvedHost::AlmostReady => {
+            return almost_ready_response(host, accept_language(&req).as_deref());
         }
         ResolvedHost::Site {
             site,
@@ -1057,19 +1500,40 @@ async fn handle_public(
         return html_response(StatusCode::GONE, render_takedown_page(), true);
     }
 
+    if matches!(scope, HostScope::NextHost | HostScope::PreviewSlot(_))
+        && (req.headers().contains_key("service-worker")
+            || req
+                .headers()
+                .get("sec-fetch-dest")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.eq_ignore_ascii_case("serviceworker")))
+    {
+        return html_response(StatusCode::NOT_FOUND, render_not_found_page(), true);
+    }
+
     if scope == HostScope::NextHost && req.method() == Method::GET && req.uri().path() == "/.qorpera/enter" {
         let host_s = host.to_string();
         drop(route_table);
         return handle_preview_enter(state, &site, &host_s, req).await;
     }
 
-    if scope == HostScope::OwnHost && is_member_pass_post {
+    if matches!(scope, HostScope::OwnHost | HostScope::PreviewSlot(_)) && is_member_pass_post {
         let host_s = host.to_string();
+        let client_ip_s = client_ip.to_string();
         drop(route_table);
-        return handle_member_pass(state, &site, &host_s, req).await;
+        return handle_member_pass(state, &site, scope, &host_s, &client_ip_s, req).await;
     }
 
-    let is_public = global_public_enabled && site.is_public && scope != HostScope::NextHost;
+    let static_credential_on_platform_host = scope == HostScope::OwnHost
+        && canonical_redirect.is_none()
+        && site
+            .live_deployment
+            .as_ref()
+            .is_some_and(|dep| dep.kind == DeploymentKind::Static && dep.has_credential_inputs);
+    let is_public = global_public_enabled
+        && site.is_public
+        && !matches!(scope, HostScope::NextHost | HostScope::PreviewSlot(_))
+        && !static_credential_on_platform_host;
     let now_unix = if canonical_redirect.is_some() || !is_public {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1119,7 +1583,7 @@ async fn handle_public(
     }
 
     if !is_public
-        && scope != HostScope::NextHost
+        && !matches!(scope, HostScope::NextHost | HostScope::PreviewSlot(_))
         && req.uri().path() == "/.qorpera/unlock"
         && req.method() == Method::POST
     {
@@ -1153,6 +1617,21 @@ async fn handle_public(
                     )
                 }
             }),
+            HostScope::PreviewSlot(slot) => parse_cookie(req.headers(), SITE_SESSION_COOKIE).map_or(false, |cookie| {
+                if let Some(ver_id) = verify_surface_preview_cookie(
+                    &cookie,
+                    &state.cookie_secret,
+                    &site.id,
+                    slot,
+                    site.password_version,
+                    now_unix,
+                ) {
+                    preview_version_id = Some(ver_id);
+                    true
+                } else {
+                    false
+                }
+            }),
             HostScope::OwnHost | HostScope::CustomDomain => {
                 parse_cookie(req.headers(), SITE_SESSION_COOKIE).map_or(false, |cookie| {
                     verify_session_cookie(
@@ -1167,26 +1646,44 @@ async fn handle_public(
             }
         };
         if !authorized {
-            return html_response(
+            if matches!(scope, HostScope::NextHost | HostScope::PreviewSlot(_)) {
+                return not_live_response(StatusCode::UNAUTHORIZED, accept_language(&req).as_deref());
+            }
+            return refusal_response(
+                &site,
                 StatusCode::UNAUTHORIZED,
-                render_password_page(req.uri().path(), false),
-                true,
+                accept_language(&req).as_deref(),
+                req.uri().path(),
+                false,
             );
         }
     }
 
-    let deployment = match scope {
-        HostScope::NextHost => preview_version_id
-            .as_deref()
-            .and_then(|ver_id| site.preview_deployments.get(ver_id))
-            .or_else(|| site.preview_deployments.values().next())
-            .or(site.live_deployment.as_ref()),
-        HostScope::OwnHost | HostScope::CustomDomain => site.live_deployment.as_ref(),
+    if matches!(scope, HostScope::PreviewSlot(_)) && req.uri().path() == INSPECTOR_PATH {
+        drop(route_table);
+        return preview_inspector_response(&state, &req);
+    }
+
+    let preview_mode = match scope {
+        HostScope::NextHost => PreviewMode::NextBanner,
+        HostScope::PreviewSlot(_) => PreviewMode::SurfaceInspector,
+        HostScope::OwnHost | HostScope::CustomDomain => PreviewMode::None,
+    };
+    let frame_ancestors = if preview_mode == PreviewMode::SurfaceInspector {
+        Some(&state.frame_ancestors_header)
+    } else {
+        None
     };
 
-    let Some(deployment) = deployment else {
-        return html_response(StatusCode::NOT_FOUND, render_not_found_page(), true);
+    let Some(chosen) = site.deployment_for(scope, preview_version_id.as_deref()) else {
+        let mut res = html_response(StatusCode::NOT_FOUND, render_not_found_page(), true);
+        if let Some(csp) = frame_ancestors {
+            res.headers_mut()
+                .insert(HeaderName::from_static("content-security-policy"), csp.clone());
+        }
+        return res;
     };
+    let deployment = chosen.deployment;
 
     if matches!(deployment.kind, DeploymentKind::Static | DeploymentKind::Hybrid) {
         let resolution = resolve_static_path(&deployment.manifest, req.uri().path());
@@ -1207,8 +1704,17 @@ async fn handle_public(
                     let ct_hdr = route_table.content_type_header(&file.content_type);
                     let etag_hdr = route_table.etag_header(&file.sha256);
                     drop(route_table);
+                    if let Some(version_id) = chosen.db_version_id {
+                        if matches!(*req.method(), Method::GET | Method::HEAD)
+                            && !ensure_db_blob(&state, &site.id, version_id, resolved_path.as_ref(), file).await
+                        {
+                            return text_response(StatusCode::SERVICE_UNAVAILABLE, "blob unavailable");
+                        }
+                    }
                     return serve_static_file(
                         &state.blobs,
+                        &state.inspector_asset,
+                        &state.preview_html_cache,
                         &deployment.manifest,
                         resolved_path.as_ref(),
                         file,
@@ -1216,7 +1722,8 @@ async fn handle_public(
                         etag_hdr,
                         status,
                         is_public,
-                        scope == HostScope::NextHost,
+                        preview_mode,
+                        frame_ancestors,
                         &site.slug,
                         &req,
                     )
@@ -1225,7 +1732,12 @@ async fn handle_public(
             }
             StaticResolution::NotFound => {
                 if deployment.kind == DeploymentKind::Static {
-                    return html_response(StatusCode::NOT_FOUND, render_not_found_page(), !is_public);
+                    let mut res = html_response(StatusCode::NOT_FOUND, render_not_found_page(), !is_public);
+                    if let Some(csp) = frame_ancestors {
+                        res.headers_mut()
+                            .insert(HeaderName::from_static("content-security-policy"), csp.clone());
+                    }
+                    return res;
                 }
             }
         }
@@ -1235,6 +1747,16 @@ async fn handle_public(
     drop(route_table);
 
     state.activity.record(&deployment.id);
+    let telemetry_started = Instant::now();
+    let record_telemetry = |status: StatusCode| {
+        let elapsed_ms = telemetry_started
+            .elapsed()
+            .as_millis()
+            .min(u128::from(u32::MAX)) as u32;
+        state
+            .telemetry
+            .record(&site.id, &deployment.id, status.as_u16(), elapsed_ms);
+    };
 
     let wake_deployment = || WakeRequest {
         deployment_id: deployment.id.clone(),
@@ -1252,11 +1774,17 @@ async fn handle_public(
         None => match wake_and_record(&state, wake_deployment()).await {
             Ok(addr) => (addr, false),
             Err(_) => {
-                return html_response(
+                record_telemetry(StatusCode::SERVICE_UNAVAILABLE);
+                let mut res = html_response(
                     StatusCode::SERVICE_UNAVAILABLE,
                     render_app_unavailable_page(),
                     true,
                 );
+                if let Some(csp) = frame_ancestors {
+                    res.headers_mut()
+                        .insert(HeaderName::from_static("content-security-policy"), csp.clone());
+                }
+                return res;
             }
         },
     };
@@ -1286,6 +1814,7 @@ async fn handle_public(
         &host_s,
         &ip_s,
         !is_public,
+        frame_ancestors,
         &state.ws_limiter,
         &state.activity,
         &deployment.id,
@@ -1294,11 +1823,17 @@ async fn handle_public(
     )
     .await
     {
-        Ok(res) => res,
-        Err(ProxyError::Overloaded) => text_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "too many websocket connections",
-        ),
+        Ok(res) => {
+            record_telemetry(res.status());
+            res
+        }
+        Err(ProxyError::Overloaded) => {
+            record_telemetry(StatusCode::SERVICE_UNAVAILABLE);
+            text_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "too many websocket connections",
+            )
+        }
         Err(ProxyError::ConnectFailed(_)) => {
             let existing_replacement = state.routes.update(|table| {
                 if table.clear_upstream_if_matches(&deployment.id, &upstream) {
@@ -1324,24 +1859,40 @@ async fn handle_public(
                         &host_s,
                         &ip_s,
                         !is_public,
+                        frame_ancestors,
                     )
                     .await
                     {
+                        record_telemetry(res.status());
                         return res;
                     }
                 }
             }
-            html_response(
+            record_telemetry(StatusCode::BAD_GATEWAY);
+            let mut res = html_response(
                 StatusCode::BAD_GATEWAY,
                 render_app_unavailable_page(),
                 true,
-            )
+            );
+            if let Some(csp) = frame_ancestors {
+                res.headers_mut()
+                    .insert(HeaderName::from_static("content-security-policy"), csp.clone());
+            }
+            res
         }
-        Err(ProxyError::UpstreamFailed(_)) => html_response(
-            StatusCode::BAD_GATEWAY,
-            render_app_unavailable_page(),
-            true,
-        ),
+        Err(ProxyError::UpstreamFailed(_)) => {
+            record_telemetry(StatusCode::BAD_GATEWAY);
+            let mut res = html_response(
+                StatusCode::BAD_GATEWAY,
+                render_app_unavailable_page(),
+                true,
+            );
+            if let Some(csp) = frame_ancestors {
+                res.headers_mut()
+                    .insert(HeaderName::from_static("content-security-policy"), csp.clone());
+            }
+            res
+        }
     }
 }
 
@@ -1368,8 +1919,10 @@ async fn handle_preview_enter(
     host: &str,
     req: Request<Incoming>,
 ) -> Response<BoxBody> {
+    let language = accept_language(&req);
+    let refused = || refusal_response(site, StatusCode::UNAUTHORIZED, language.as_deref(), "/", false);
     let Some(backend) = state.auth_backend.as_ref() else {
-        return html_response(StatusCode::UNAUTHORIZED, render_password_page("/", false), true);
+        return refused();
     };
     let ticket = req
         .uri()
@@ -1377,13 +1930,13 @@ async fn handle_preview_enter(
         .and_then(|q| query_param(q, "t"))
         .unwrap_or_default();
     if ticket.is_empty() {
-        return html_response(StatusCode::UNAUTHORIZED, render_password_page("/", false), true);
+        return refused();
     }
     let Some(redeemed) = backend.redeem_preview_ticket(host.to_string(), ticket).await else {
-        return html_response(StatusCode::UNAUTHORIZED, render_password_page("/", false), true);
+        return refused();
     };
     if redeemed.site_id != site.id {
-        return html_response(StatusCode::UNAUTHORIZED, render_password_page("/", false), true);
+        return refused();
     }
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1402,14 +1955,199 @@ async fn handle_preview_enter(
     safe_redirect_response(StatusCode::SEE_OTHER, "/", Some(&set_cookie))
 }
 
+pub fn parse_web_origins(raw: Option<&str>) -> Vec<String> {
+    let default = || vec!["https://app.qorpera.com".to_string()];
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return default();
+    };
+    let candidates: Vec<String> = if text.starts_with('[') {
+        match serde_json::from_str::<Vec<String>>(text) {
+            Ok(list) => list,
+            Err(_) => return default(),
+        }
+    } else {
+        text.split(',').map(|s| s.trim().to_string()).collect()
+    };
+    let mut out = Vec::new();
+    for item in candidates {
+        let trimmed = item.trim();
+        let valid = trimmed.starts_with("https://")
+            && trimmed.len() > 8
+            && !trimmed[8..].contains('/')
+            && !trimmed.contains(' ')
+            && !trimmed.contains('*');
+        if valid && !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(trimmed)) {
+            out.push(trimmed.to_string());
+            if out.len() >= 8 {
+                break;
+            }
+        }
+    }
+    if out.is_empty() { default() } else { out }
+}
+
+fn parse_blob_batch_frames(raw: Bytes, max_blob_bytes: usize) -> Result<Vec<(String, Bytes)>, BlobError> {
+    let slice = raw.as_ref();
+    let mut offset = 0usize;
+    let mut items = Vec::new();
+    while offset < slice.len() {
+        if items.len() >= MAX_BLOB_BATCH_FILES {
+            return Err(BlobError::TooLarge);
+        }
+        let Some(rel_nl) = slice[offset..].iter().position(|&b| b == b'\n') else {
+            return Err(BlobError::BodyRead);
+        };
+        let nl = offset + rel_nl;
+        let header = std::str::from_utf8(&slice[offset..nl]).map_err(|_| BlobError::BodyRead)?;
+        let Some((sha, len_str)) = header.split_once(' ') else {
+            return Err(BlobError::BodyRead);
+        };
+        if !is_valid_sha256(sha) {
+            return Err(BlobError::InvalidHash);
+        }
+        let len: usize = len_str.parse().map_err(|_| BlobError::BodyRead)?;
+        if len > max_blob_bytes {
+            return Err(BlobError::TooLarge);
+        }
+        let body_start = nl + 1;
+        let Some(body_end) = body_start.checked_add(len) else {
+            return Err(BlobError::BodyRead);
+        };
+        if body_end > slice.len() {
+            return Err(BlobError::BodyRead);
+        }
+        items.push((sha.to_string(), raw.slice(body_start..body_end)));
+        offset = body_end;
+    }
+    Ok(items)
+}
+
+fn preview_inspector_response(state: &RouterState, req: &Request<Incoming>) -> Response<BoxBody> {
+    let method = req.method();
+    if !matches!(*method, Method::GET | Method::HEAD) {
+        return Response::builder()
+            .status(StatusCode::METHOD_NOT_ALLOWED)
+            .header("allow", "GET, HEAD")
+            .header("cache-control", "no-store, no-transform")
+            .body(full_body(Bytes::new()))
+            .unwrap();
+    }
+    let asset = &state.inspector_asset;
+    let version_matched = req
+        .uri()
+        .query()
+        .and_then(|q| query_param(q, "v"))
+        .is_some_and(|v| v == asset.version);
+    let cache_control = if version_matched {
+        "private, max-age=31536000, immutable"
+    } else {
+        "private, max-age=300, must-revalidate"
+    };
+    if let Some(inm) = req.headers().get("if-none-match").and_then(|v| v.to_str().ok()) {
+        if let Ok(etag_str) = asset.etag.to_str() {
+            if etag_matches(inm, etag_str) {
+                let mut res = Response::builder()
+                    .status(StatusCode::NOT_MODIFIED)
+                    .header("cache-control", cache_control)
+                    .header("vary", "Accept-Encoding")
+                    .header("strict-transport-security", HSTS_HEADER)
+                    .header("x-content-type-options", "nosniff")
+                    .header("x-robots-tag", "noindex, nofollow, noarchive")
+                    .header("cross-origin-resource-policy", "same-origin")
+                    .body(full_body(Bytes::new()))
+                    .unwrap();
+                res.headers_mut().insert(HeaderName::from_static("etag"), asset.etag.clone());
+                res.headers_mut().insert(
+                    HeaderName::from_static("content-security-policy"),
+                    state.frame_ancestors_header.clone(),
+                );
+                return res;
+            }
+        }
+    }
+    let accepted = req
+        .headers()
+        .get("accept-encoding")
+        .and_then(|v| v.to_str().ok())
+        .map_or(AcceptedEncodings::IDENTITY, AcceptedEncodings::from_header);
+    let (payload, encoding) = asset.select(accepted);
+    let len = payload.len();
+    let body = if *method == Method::HEAD {
+        full_body(Bytes::new())
+    } else {
+        full_body(payload)
+    };
+    let mut res = Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "text/javascript; charset=utf-8")
+        .header("content-length", len.to_string())
+        .header("cache-control", cache_control)
+        .header("vary", "Accept-Encoding")
+        .header("strict-transport-security", HSTS_HEADER)
+        .header("x-content-type-options", "nosniff")
+        .header("x-robots-tag", "noindex, nofollow, noarchive")
+        .header("cross-origin-resource-policy", "same-origin")
+        .body(body)
+        .unwrap();
+    res.headers_mut().insert(HeaderName::from_static("etag"), asset.etag.clone());
+    if let Some(enc) = encoding {
+        res.headers_mut().insert(
+            HeaderName::from_static("content-encoding"),
+            HeaderValue::from_static(enc),
+        );
+    }
+    res.headers_mut().insert(
+        HeaderName::from_static("content-security-policy"),
+        state.frame_ancestors_header.clone(),
+    );
+    res
+}
+
 async fn handle_member_pass(
     state: Arc<RouterState>,
     site: &crate::routes::SiteRecord,
+    scope: HostScope,
     host: &str,
+    client_ip: &str,
     req: Request<Incoming>,
 ) -> Response<BoxBody> {
+    let origin = req
+        .headers()
+        .get("origin")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim);
+    let origin_allowed = origin.is_some_and(|sent| {
+        state
+            .web_origins
+            .iter()
+            .any(|allowed| sent.eq_ignore_ascii_case(allowed))
+    });
+    if !origin_allowed {
+        return text_response(StatusCode::FORBIDDEN, "cross-origin member pass refused");
+    }
+
+    let limit_key = format!("member|{}|{client_ip}", site.id);
+    let decision = state.member_limiter.check(&limit_key);
+    if !decision.allowed {
+        return Response::builder()
+            .status(StatusCode::TOO_MANY_REQUESTS)
+            .header("retry-after", decision.retry_after_secs.to_string())
+            .header("cache-control", "no-store, no-transform")
+            .body(full_body("Too many attempts"))
+            .unwrap();
+    }
+
+    let language = accept_language(&req);
+    let is_preview_slot = matches!(scope, HostScope::PreviewSlot(_));
+    let refused_with_path = |path: &str| {
+        if is_preview_slot {
+            not_live_response(StatusCode::UNAUTHORIZED, language.as_deref())
+        } else {
+            refusal_response(site, StatusCode::UNAUTHORIZED, language.as_deref(), path, true)
+        }
+    };
     let Some(backend) = state.auth_backend.as_ref() else {
-        return html_response(StatusCode::UNAUTHORIZED, render_password_page("/", true), true);
+        return refused_with_path("/");
     };
     let body_bytes = match read_limited_body(
         req.into_body(),
@@ -1426,36 +2164,102 @@ async fn handle_member_pass(
             return text_response(StatusCode::REQUEST_TIMEOUT, "body timeout");
         }
         Err(BodyReadError::Failed) => {
-            return html_response(StatusCode::BAD_REQUEST, render_password_page("/", true), true);
+            return refusal_response(site, StatusCode::BAD_REQUEST, language.as_deref(), "/", true);
         }
     };
     let form = String::from_utf8_lossy(&body_bytes);
     let pass = query_param(&form, "pass").unwrap_or_default();
     let next_path = sanitize_next_path(&query_param(&form, "path").unwrap_or_else(|| "/".to_string()));
     if pass.is_empty() {
-        return html_response(StatusCode::UNAUTHORIZED, render_password_page(&next_path, true), true);
+        return refused_with_path(&next_path);
     }
     let Some(redeemed) = backend.redeem_member_pass(host.to_string(), pass).await else {
-        return html_response(StatusCode::UNAUTHORIZED, render_password_page(&next_path, true), true);
+        return refused_with_path(&next_path);
     };
     if redeemed.site_id != site.id {
-        return html_response(StatusCode::UNAUTHORIZED, render_password_page(&next_path, true), true);
+        return refused_with_path(&next_path);
     }
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let token = sign_session_cookie(
-        &state.cookie_secret,
-        &redeemed.site_id,
-        "site",
-        redeemed.password_version,
-        now_unix + redeemed.max_age,
-    );
+    let token = match scope {
+        HostScope::PreviewSlot(slot) => {
+            let Some(version_id) = redeemed.version_id.as_deref().filter(|v| !v.is_empty()) else {
+                return refused_with_path(&next_path);
+            };
+            sign_surface_preview_cookie(
+                &state.cookie_secret,
+                &redeemed.site_id,
+                slot,
+                version_id,
+                redeemed.password_version,
+                now_unix + redeemed.max_age,
+            )
+        }
+        _ => sign_session_cookie(
+            &state.cookie_secret,
+            &redeemed.site_id,
+            "site",
+            redeemed.password_version,
+            now_unix + redeemed.max_age,
+        ),
+    };
     let set_cookie = format!(
         "{SITE_SESSION_COOKIE}={token}; Path=/; Max-Age={}; HttpOnly; Secure; SameSite=None; Partitioned",
         redeemed.max_age
     );
-    safe_redirect_response(StatusCode::SEE_OTHER, &next_path, Some(&set_cookie))
+    if is_preview_slot {
+        if let Some(version_id) = redeemed.version_id.as_deref() {
+            if let Some(chosen) = site.deployment_for(scope, Some(version_id)) {
+                if chosen.deployment.kind == DeploymentKind::Static {
+                    if let StaticResolution::File { file, .. } =
+                        resolve_static_path(&chosen.deployment.manifest, &next_path)
+                    {
+                        if file.content_type.starts_with("text/html")
+                            && file.bytes <= PREVIEW_HTML_CACHE_ENTRY_MAX_BYTES
+                            && state
+                                .preview_html_cache
+                                .get(&file.sha256, ContentEncoding::Brotli)
+                                .is_none()
+                        {
+                            let blobs = Arc::clone(&state.blobs);
+                            let cache = Arc::clone(&state.preview_html_cache);
+                            let inject_tag = state.inspector_asset.inject_tag.clone();
+                            let sha256 = file.sha256.clone();
+                            tokio::spawn(async move {
+                                let Ok(payload) = blobs.get_encoded(&sha256, AcceptedEncodings::IDENTITY).await else {
+                                    return;
+                                };
+                                let transformed = Bytes::from(inject_preview_inspector_with_tag(
+                                    &payload.bytes,
+                                    &inject_tag,
+                                ));
+                                cache.put(&sha256, ContentEncoding::Identity, transformed.clone());
+                                let raw_for_comp = transformed;
+                                let compressed = tokio::task::spawn_blocking(move || {
+                                    compress_bytes_for_encoding(&raw_for_comp, ContentEncoding::Brotli)
+                                })
+                                .await
+                                .ok()
+                                .flatten();
+                                if let Some(comp) = compressed {
+                                    cache.put(&sha256, ContentEncoding::Brotli, comp);
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut res = safe_redirect_response(StatusCode::SEE_OTHER, &next_path, Some(&set_cookie));
+    if is_preview_slot {
+        res.headers_mut().insert(
+            HeaderName::from_static("content-security-policy"),
+            state.frame_ancestors_header.clone(),
+        );
+    }
+    res
 }
 
 async fn handle_unlock(
@@ -1476,6 +2280,7 @@ async fn handle_unlock(
             .unwrap();
     }
 
+    let language = accept_language(&req);
     let body_bytes = match read_limited_body(
         req.into_body(),
         MAX_FORM_BODY_BYTES,
@@ -1491,7 +2296,7 @@ async fn handle_unlock(
             return text_response(StatusCode::REQUEST_TIMEOUT, "body timeout");
         }
         Err(BodyReadError::Failed) => {
-            return html_response(StatusCode::BAD_REQUEST, render_password_page("/", true), true);
+            return refusal_response(site, StatusCode::BAD_REQUEST, language.as_deref(), "/", true);
         }
     };
     let form = String::from_utf8_lossy(&body_bytes);
@@ -1508,11 +2313,7 @@ async fn handle_unlock(
         .map_or(false, |expected| constant_time_eq(candidate.as_bytes(), expected.as_bytes()));
 
     if !matches {
-        return html_response(
-            StatusCode::UNAUTHORIZED,
-            render_password_page(&next_path, true),
-            true,
-        );
+        return refusal_response(site, StatusCode::UNAUTHORIZED, language.as_deref(), &next_path, true);
     }
 
     let now_unix = SystemTime::now()
@@ -1532,9 +2333,83 @@ async fn handle_unlock(
     safe_redirect_response(StatusCode::SEE_OTHER, &next_path, Some(&set_cookie))
 }
 
+struct DbInflightGuard<'a> {
+    map: &'a Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    key: String,
+    gate: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Drop for DbInflightGuard<'_> {
+    fn drop(&mut self) {
+        let mut inflight = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if inflight
+            .get(&self.key)
+            .is_some_and(|held| Arc::ptr_eq(held, &self.gate) && Arc::strong_count(held) == 2)
+        {
+            inflight.remove(&self.key);
+        }
+    }
+}
+
+async fn ensure_db_blob(
+    state: &RouterState,
+    site_id: &str,
+    version_id: &str,
+    path: &str,
+    file: &ManifestFile,
+) -> bool {
+    if file.bytes > MAX_DB_FILE_BYTES || file.bytes > state.blobs.max_blob_bytes() {
+        return false;
+    }
+    match state.blobs.exists(&file.sha256).await {
+        Ok(true) => return true,
+        Ok(false) => {}
+        Err(_) => return false,
+    }
+    let Some(backend) = state.auth_backend.as_ref() else {
+        return false;
+    };
+    let gate = {
+        let mut inflight = state.db_file_inflight.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(inflight.entry(file.sha256.clone()).or_default())
+    };
+    let inflight_guard = DbInflightGuard {
+        map: &state.db_file_inflight,
+        key: file.sha256.clone(),
+        gate,
+    };
+    tokio::time::timeout(DB_FILE_TIMEOUT, async {
+        let _turn = inflight_guard.gate.lock().await;
+        if state.blobs.exists(&file.sha256).await.unwrap_or(false) {
+            return true;
+        }
+        let Ok(_permit) = state.db_file_fetches.acquire().await else {
+            return false;
+        };
+        let Some(bytes) = backend
+            .fetch_site_file(site_id.to_string(), version_id.to_string(), path.to_string())
+            .await
+        else {
+            return false;
+        };
+        bytes.len() == file.bytes && state.blobs.put(&file.sha256, bytes, true).await.is_ok()
+    })
+    .await
+    .unwrap_or(false)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreviewMode {
+    None,
+    NextBanner,
+    SurfaceInspector,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn serve_static_file(
     blobs: &BlobStore,
+    inspector_asset: &InspectorAsset,
+    preview_html_cache: &PreviewHtmlCache,
     manifest: &crate::routes::SiteManifest,
     resolved_path: &str,
     file: &crate::routes::ManifestFile,
@@ -1542,7 +2417,8 @@ async fn serve_static_file(
     etag_hdr: Option<HeaderValue>,
     status: u16,
     is_public: bool,
-    is_preview: bool,
+    preview_mode: PreviewMode,
+    frame_ancestors: Option<&HeaderValue>,
     slug: &str,
     req: &Request<Incoming>,
 ) -> Response<BoxBody> {
@@ -1555,9 +2431,22 @@ async fn serve_static_file(
             .unwrap();
     }
 
-    if status == 200 && !is_preview {
+    let is_html = file.content_type.starts_with("text/html");
+    let transforms_html = is_html && preview_mode != PreviewMode::None;
+    let is_surface_inspector_html = is_html && preview_mode == PreviewMode::SurfaceInspector;
+    let effective_etag = if is_surface_inspector_html {
+        HeaderValue::from_str(&format!("\"{}-si-{}\"", file.sha256, inspector_asset.version)).ok()
+    } else if transforms_html {
+        None
+    } else {
+        etag_hdr
+    };
+    let allow_conditional = is_surface_inspector_html || (!transforms_html && preview_mode != PreviewMode::NextBanner);
+    let allow_range = !transforms_html && preview_mode != PreviewMode::NextBanner;
+
+    if status == 200 && allow_conditional {
         if let Some(inm) = req.headers().get("if-none-match").and_then(|v| v.to_str().ok()) {
-            let etag_str = etag_hdr.as_ref().and_then(|v| v.to_str().ok()).unwrap_or("");
+            let etag_str = effective_etag.as_ref().and_then(|v| v.to_str().ok()).unwrap_or("");
             if !etag_str.is_empty() && etag_matches(inm, etag_str) {
                 return build_static_response(
                     StatusCode::NOT_MODIFIED,
@@ -1567,8 +2456,11 @@ async fn serve_static_file(
                     resolved_path,
                     file,
                     content_type_hdr,
-                    etag_hdr,
+                    effective_etag,
                     is_public,
+                    preview_mode,
+                    is_html,
+                    frame_ancestors,
                     None,
                     full_body(Bytes::new()),
                 );
@@ -1576,9 +2468,8 @@ async fn serve_static_file(
         }
     }
 
-    let is_html = file.content_type.starts_with("text/html");
     if let Some(range_hdr) = req.headers().get("range").and_then(|v| v.to_str().ok()) {
-        if status == 200 && !is_preview {
+        if status == 200 && allow_range {
             if let Some(range) = parse_single_range(range_hdr, file.bytes) {
                 match range {
                     RangeSpec::Valid(start, end) => {
@@ -1625,8 +2516,11 @@ async fn serve_static_file(
                             resolved_path,
                             file,
                             content_type_hdr,
-                            etag_hdr,
+                            effective_etag,
                             is_public,
+                            preview_mode,
+                            is_html,
+                            frame_ancestors,
                             None,
                             body,
                         );
@@ -1644,22 +2538,126 @@ async fn serve_static_file(
         }
     }
 
-    let accepted = if is_preview {
-        AcceptedEncodings::IDENTITY
-    } else {
+    let accepted = if allow_conditional {
         req.headers()
             .get("accept-encoding")
             .and_then(|v| v.to_str().ok())
             .map_or(AcceptedEncodings::IDENTITY, AcceptedEncodings::from_header)
+    } else {
+        AcceptedEncodings::IDENTITY
     };
 
     let status_code = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
-    if is_preview && is_html {
+    if is_surface_inspector_html {
+        let preferred_enc = accepted
+            .ranked_sidecars()
+            .into_iter()
+            .flatten()
+            .next()
+            .map_or(ContentEncoding::Identity, |(enc, _)| enc);
+        if let Some(hit) = preview_html_cache.get(&file.sha256, preferred_enc) {
+            let len = hit.len();
+            let body = if *req.method() == Method::HEAD {
+                full_body(Bytes::new())
+            } else {
+                full_body(hit)
+            };
+            let mut res = build_static_response(
+                status_code,
+                Some(len),
+                None,
+                manifest,
+                resolved_path,
+                file,
+                content_type_hdr,
+                effective_etag,
+                is_public,
+                preview_mode,
+                is_html,
+                frame_ancestors,
+                preferred_enc.header_value(),
+                body,
+            );
+            if status_code == StatusCode::OK {
+                res.headers_mut()
+                    .append(HeaderName::from_static("link"), inspector_asset.preload_header.clone());
+            }
+            return res;
+        }
+        let raw_transformed = if let Some(cached_raw) = preview_html_cache.get(&file.sha256, ContentEncoding::Identity) {
+            cached_raw
+        } else {
+            let payload = match blobs.get_encoded(&file.sha256, AcceptedEncodings::IDENTITY).await {
+                Ok(p) => p,
+                Err(_) => return text_response(StatusCode::SERVICE_UNAVAILABLE, "blob unavailable"),
+            };
+            let transformed = Bytes::from(inject_preview_inspector_with_tag(
+                &payload.bytes,
+                &inspector_asset.inject_tag,
+            ));
+            preview_html_cache.put(&file.sha256, ContentEncoding::Identity, transformed.clone());
+            transformed
+        };
+        let (final_bytes, encoding) = if preferred_enc != ContentEncoding::Identity {
+            let raw_for_comp = raw_transformed.clone();
+            let compressed = if raw_for_comp.len() >= 16 * 1024 {
+                tokio::task::spawn_blocking(move || compress_bytes_for_encoding(&raw_for_comp, preferred_enc))
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                compress_bytes_for_encoding(&raw_for_comp, preferred_enc)
+            };
+            if let Some(comp) = compressed {
+                preview_html_cache.put(&file.sha256, preferred_enc, comp.clone());
+                (comp, preferred_enc.header_value())
+            } else {
+                (raw_transformed, None)
+            }
+        } else {
+            (raw_transformed, None)
+        };
+        let len = final_bytes.len();
+        let body = if *req.method() == Method::HEAD {
+            full_body(Bytes::new())
+        } else {
+            full_body(final_bytes)
+        };
+        let mut res = build_static_response(
+            status_code,
+            Some(len),
+            None,
+            manifest,
+            resolved_path,
+            file,
+            content_type_hdr,
+            effective_etag,
+            is_public,
+            preview_mode,
+            is_html,
+            frame_ancestors,
+            encoding,
+            body,
+        );
+        if status_code == StatusCode::OK {
+            res.headers_mut()
+                .append(HeaderName::from_static("link"), inspector_asset.preload_header.clone());
+        }
+        return res;
+    }
+
+    if transforms_html {
         let payload = match blobs.get_encoded(&file.sha256, AcceptedEncodings::IDENTITY).await {
             Ok(p) => p,
             Err(_) => return text_response(StatusCode::SERVICE_UNAVAILABLE, "blob unavailable"),
         };
-        let final_bytes = Bytes::from(inject_preview_banner(&payload.bytes, slug));
+        let final_bytes = match preview_mode {
+            PreviewMode::NextBanner => Bytes::from(inject_preview_banner(&payload.bytes, slug)),
+            PreviewMode::SurfaceInspector => {
+                Bytes::from(inject_preview_inspector_with_tag(&payload.bytes, &inspector_asset.inject_tag))
+            }
+            PreviewMode::None => payload.bytes,
+        };
         let len = final_bytes.len();
         let body = if *req.method() == Method::HEAD {
             full_body(Bytes::new())
@@ -1674,8 +2672,11 @@ async fn serve_static_file(
             resolved_path,
             file,
             content_type_hdr,
-            etag_hdr,
+            None,
             is_public,
+            preview_mode,
+            is_html,
+            frame_ancestors,
             None,
             body,
         );
@@ -1721,8 +2722,11 @@ async fn serve_static_file(
         resolved_path,
         file,
         content_type_hdr,
-        etag_hdr,
+        effective_etag,
         is_public,
+        preview_mode,
+        is_html,
+        frame_ancestors,
         encoding,
         body,
     )
@@ -1739,11 +2743,22 @@ fn build_static_response(
     content_type_hdr: HeaderValue,
     etag_hdr: Option<HeaderValue>,
     is_public: bool,
+    preview_mode: PreviewMode,
+    is_html: bool,
+    frame_ancestors: Option<&HeaderValue>,
     encoding: Option<&'static str>,
     body: BoxBody,
 ) -> Response<BoxBody> {
     let cache_control = if !is_public {
-        "private, no-cache, no-transform"
+        if preview_mode == PreviewMode::SurfaceInspector
+            && !is_html
+            && file.immutable
+            && is_content_hashed_preview_asset(resolved_path)
+        {
+            "private, max-age=31536000, immutable"
+        } else {
+            "private, no-cache, no-transform"
+        }
     } else if file.immutable {
         "public, max-age=31536000, immutable"
     } else {
@@ -1752,7 +2767,7 @@ fn build_static_response(
     let mut res = Response::new(body);
     *res.status_mut() = status;
     let headers = res.headers_mut();
-    headers.reserve(12);
+    headers.reserve(13);
 
     headers.insert(HeaderName::from_static("content-type"), content_type_hdr);
     if let Some(etag_val) = etag_hdr {
@@ -1813,6 +2828,10 @@ fn build_static_response(
                 headers.insert(name, val);
             }
         }
+    }
+    if let Some(csp) = frame_ancestors {
+        headers.remove(HeaderName::from_static("x-frame-options"));
+        headers.insert(HeaderName::from_static("content-security-policy"), csp.clone());
     }
     res
 }

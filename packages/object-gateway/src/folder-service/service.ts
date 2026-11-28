@@ -2,6 +2,7 @@ import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { companyStatePath } from "@qorpera/cloud-client/company-state-files";
 import { withAbortScopes } from "../abort-scope.ts";
 import { memberFolderStructured } from "../member-folder-commits.ts";
+import type { FolderHintSource } from "../realtime-wake.ts";
 import {
 	COMMAND_ENDED,
 	type CommitActor,
@@ -96,7 +97,7 @@ import { linearRegexAvailable, SearchPatternError } from "./regex.ts";
 import { type SearchAnswer, searchView } from "./search.ts";
 import { NativeSearchWorker, searchViewNative } from "./search-native.ts";
 import { CARRIES, SecretRefusal, type SecretSet, UNCHECKED } from "./secret-scan.ts";
-import { type FolderStaging, mediaTypeOf, type Upload } from "./staging.ts";
+import { type FolderStaging, manifestText, mediaTypeOf, type Upload } from "./staging.ts";
 import { nameOf, type TreeEntry, ViewTree } from "./view-tree.ts";
 import {
 	type Before,
@@ -154,6 +155,7 @@ export interface FolderServiceOptions {
 	readonly dataCallMs?: number;
 	readonly dataApplyMs?: number;
 	readonly maxBoundaryBatches?: number;
+	readonly hints?: FolderHintSource;
 }
 
 /** More changed paths than this in one push, or a message too large for one frame: the machine is told to drop
@@ -237,14 +239,13 @@ export type { Report, ReportEntry };
 /** A coding machine's boundary (F3 5c, the plan's "Boundaries"), as the executor asks it over the control socket. */
 export interface MachineBoundary {
 	readonly machine: string;
-	/** What came of releasing every read the machine was served before the answer: `released`, so its output may reach
-	 * a model; `unanswered`, none yet; the core's refusal (the plan's rule 4: `unreadable` moves the machine); or
-	 * `unproven`, a read it was served went unreleased (by a run before this one too, unless it vouched for the machine),
-	 * so the executor restarts it (and says so, `restarted`), or it restarted while the boundary was out. Only `released`
-	 * lets output go. */
 	readonly reads: Released | "unproven";
-	/** Each open view of the machine's boundary, or why it had none. */
 	readonly views: readonly MachineViewReport[];
+}
+
+export interface MachineReadsRelease {
+	readonly machine: string;
+	readonly reads: Released | "unproven";
 }
 
 export interface MachineViewReport {
@@ -268,7 +269,12 @@ interface ChunkUpload {
 interface HeldIntent {
 	renewed: number;
 	readonly node: PendingFile;
-	readonly chunk?: { readonly sha256: string; readonly bytes: number };
+	readonly chunk?: {
+		readonly sha256: string;
+		readonly bytes: number;
+		readonly manifestSha256?: string;
+		readonly manifestPresent?: boolean;
+	};
 	readonly staged?: FileRef;
 }
 
@@ -854,7 +860,14 @@ export class FolderService {
 	readonly #dataCallMs: number;
 	readonly #dataApplyMs: number;
 	readonly #maxBoundaryBatches: number;
+	readonly #hints: FolderHintSource | undefined;
+	readonly #hintUnsubs = new Map<string, () => void>();
 	readonly #dataCalls = new Map<string, { running: number; began: number[] }>();
+	readonly #boundaryFlights = new Map<
+		string,
+		{ restarts: number; pendingSig: string; running: Promise<MachineBoundary>; next?: Promise<MachineBoundary> }
+	>();
+	readonly #releaseReadsFlights = new Map<string, { restarts: number; promise: Promise<MachineReadsRelease> }>();
 
 	constructor(options: FolderServiceOptions) {
 		this.#core = options.core;
@@ -891,6 +904,7 @@ export class FolderService {
 		this.#dataCallMs = options.dataCallMs ?? DATA_CALL_MS;
 		this.#dataApplyMs = options.dataApplyMs ?? DATA_APPLY_MS;
 		this.#maxBoundaryBatches = Math.max(1, options.maxBoundaryBatches ?? MAX_BOUNDARY_BATCHES);
+		this.#hints = options.hints;
 	}
 
 	get currentPollMs(): number {
@@ -952,8 +966,46 @@ export class FolderService {
 	}
 
 	#closeTransports(): void {
+		for (const unsubscribe of this.#hintUnsubs.values()) unsubscribe();
+		this.#hintUnsubs.clear();
+		this.#hints?.close?.();
 		this.#core.close?.();
 		this.#staging?.close();
+	}
+
+	// WHY: Advance mounted views for an environment immediately when a qorpera_folder_hint_internal Realtime broadcast reports a higher clock seq.
+	notifyEnvironment(environmentId: string, seq: number | null = null): void {
+		if (this.#stopping) return;
+		let advanced = false;
+		for (const view of this.#views.values()) {
+			if (view.environmentId !== environmentId || !view.tree || view.closed || view.moving) continue;
+			if (seq !== null && view.seq >= seq) continue;
+			advanced = true;
+			this.#queue(view, () => this.#advance(view));
+		}
+		if (advanced) this.#noteActivity();
+	}
+
+	#syncEnvironmentHints(): void {
+		if (!this.#hints || this.#stopping) return;
+		const active = new Set<string>();
+		for (const view of this.#views.values()) {
+			if (!view.closed) active.add(view.environmentId);
+		}
+		for (const environmentId of active) {
+			if (!this.#hintUnsubs.has(environmentId)) {
+				this.#hintUnsubs.set(
+					environmentId,
+					this.#hints.watch(environmentId, (seq) => this.notifyEnvironment(environmentId, seq)),
+				);
+			}
+		}
+		for (const [environmentId, unsubscribe] of [...this.#hintUnsubs]) {
+			if (!active.has(environmentId)) {
+				this.#hintUnsubs.delete(environmentId);
+				unsubscribe();
+			}
+		}
 	}
 
 	/** A boundary of a coding machine, which the executor asks over the control socket (F3 5c, the plan's "Boundaries"):
@@ -966,7 +1018,76 @@ export class FolderService {
 	async boundary(machine: string, final: readonly string[] = []): Promise<MachineBoundary> {
 		if (this.#stopping) throw new ProtocolError(ErrorCode.unavailable, STOPPING);
 		this.#noteActivity();
-		return this.#machineBoundary(machine, final);
+		if (final.length > 0) return this.#machineBoundary(machine, final);
+		const restarts = this.#restarts.get(machine) ?? 0;
+		const pendingSig = this.#pendingSignature(machine);
+		const active = this.#boundaryFlights.get(machine);
+		if (active && active.restarts === restarts) {
+			if (active.pendingSig === pendingSig && active.next === undefined) return active.running;
+			if (active.next !== undefined) return active.next;
+			const next = active.running
+				.catch(() => undefined)
+				.then(() => {
+					if (this.#stopping) throw new ProtocolError(ErrorCode.unavailable, STOPPING);
+					return this.#startBoundaryFlight(machine);
+				});
+			active.next = next;
+			return next;
+		}
+		return this.#startBoundaryFlight(machine);
+	}
+
+	async releaseReads(machine: string): Promise<MachineReadsRelease> {
+		if (this.#stopping) throw new ProtocolError(ErrorCode.unavailable, STOPPING);
+		this.#noteActivity();
+		const restarts = this.#restarts.get(machine) ?? 0;
+		const active = this.#releaseReadsFlights.get(machine);
+		if (active && active.restarts === restarts) return active.promise;
+		const promise = this.#releaseMachineReads(machine).finally(() => {
+			if (this.#releaseReadsFlights.get(machine)?.promise === promise) this.#releaseReadsFlights.delete(machine);
+		});
+		this.#releaseReadsFlights.set(machine, { restarts, promise });
+		return promise;
+	}
+
+	#startBoundaryFlight(machine: string): Promise<MachineBoundary> {
+		const restarts = this.#restarts.get(machine) ?? 0;
+		const pendingSig = this.#pendingSignature(machine);
+		const running = this.#machineBoundary(machine, []).finally(() => {
+			const current = this.#boundaryFlights.get(machine);
+			if (current?.running === running && current.next === undefined) this.#boundaryFlights.delete(machine);
+		});
+		this.#boundaryFlights.set(machine, { restarts, pendingSig, running });
+		return running;
+	}
+
+	#pendingSignature(machine: string): string {
+		const parts: string[] = [];
+		for (const view of this.#machineViews(machine)) {
+			const nodes = view.pending?.nodes();
+			if (!nodes || nodes.size === 0) {
+				parts.push(`${view.key}:0`);
+				continue;
+			}
+			const entries: string[] = [];
+			for (const [path, node] of nodes) {
+				const ver = node.kind === "gone" ? "gone" : `${node.kind}:${node.version}`;
+				entries.push(`${path}=${ver}`);
+			}
+			entries.sort();
+			parts.push(`${view.key}:${entries.join(",")}`);
+		}
+		parts.sort();
+		return parts.join("|");
+	}
+
+	async #releaseMachineReads(machine: string): Promise<MachineReadsRelease> {
+		const restarts = this.#restarts.get(machine);
+		let reads = await this.#releaseMachine(machine);
+		for (let round = 1; reads === "released" && this.#machineViews(machine).some((view) => view.unreleased); round++)
+			reads = round < MACHINE_RELEASE_ROUNDS ? await this.#releaseMachine(machine) : "unanswered";
+		const unproven = this.#machineLost(machine) || this.#restarts.get(machine) !== restarts;
+		return { machine, reads: unproven ? "unproven" : reads };
 	}
 
 	/** The executor stopped the coding machine and starts it again (F3 5c, the plan's rule 4), which it says over the
@@ -1262,6 +1383,7 @@ export class FolderService {
 			machineId: renewal.machineId,
 			companyId: renewal.companyId,
 			codingMachineId: renewal.codingMachineId,
+			...(renewal.workerId !== undefined ? { workerId: renewal.workerId } : {}),
 		};
 		if (!view.identity) {
 			view.identity = identity;
@@ -1277,7 +1399,8 @@ export class FolderService {
 			view.identity.kind !== identity.kind ||
 			view.identity.machineId !== identity.machineId ||
 			view.identity.companyId !== identity.companyId ||
-			view.identity.codingMachineId !== identity.codingMachineId
+			view.identity.codingMachineId !== identity.codingMachineId ||
+			view.identity.workerId !== identity.workerId
 		)
 			return this.#close(view, "The view's kind or machine changed");
 		// The core's clock says until when; never trust it for longer than one lease from now.
@@ -1497,6 +1620,7 @@ export class FolderService {
 		if (!view || (view.closed && !asksFinal)) {
 			view = new View(grant);
 			this.#views.set(grant.key, view);
+			this.#syncEnvironmentHints();
 		}
 		view.connections++;
 		view.idleSince = undefined;
@@ -1702,7 +1826,9 @@ export class FolderService {
 				const path = node.open === 0 ? this.#pathOfNode(view, node) : undefined;
 				const secrets = this.#secretsOf(view);
 				const file =
-					path === undefined || unpublished(path, view.pending?.codeHost ?? false) ? undefined : { path, node };
+					path === undefined || unpublished(path, view.pending?.codeHost ?? false, view.pending?.workerId)
+						? undefined
+						: { path, node };
 				if (file && secrets !== null)
 					await this.#stageAll(view, secrets, secrets ? { file, waitMs: this.#checkWaitMs } : { file });
 				return { version: node.version };
@@ -1989,9 +2115,11 @@ export class FolderService {
 					if (now - view.closedAt >= CLOSED_GRACE_MS) {
 						this.#discard(view);
 						this.#views.delete(key);
+						this.#syncEnvironmentHints();
 					}
 				} else if (view.idleSince !== undefined && now - view.idleSince >= this.#idleMs) {
 					this.#views.delete(key);
+					this.#syncEnvironmentHints();
 					this.#forgetReads(view);
 				}
 			}
@@ -2114,7 +2242,10 @@ export class FolderService {
 		if (this.#retained(view)) return;
 		if (view.finalOut) {
 			if (view.connections === 0) view.idleSince ??= this.#now();
-		} else if (this.#views.get(view.key) === view) this.#views.delete(view.key);
+		} else if (this.#views.get(view.key) === view) {
+			this.#views.delete(view.key);
+			this.#syncEnvironmentHints();
+		}
 	}
 
 	/** A final that did not close its view, which closed otherwise (a renewal heard why): the view goes now, as any
@@ -2144,7 +2275,10 @@ export class FolderService {
 	/** Forgets a core view no machine holds, with its pass and anything its last boundary kept pending. */
 	#drop(view: View): void {
 		if (view.closed || view.moving) return;
-		if (this.#views.get(view.key) === view) this.#views.delete(view.key);
+		if (this.#views.get(view.key) === view) {
+			this.#views.delete(view.key);
+			this.#syncEnvironmentHints();
+		}
 		view.lease = undefined;
 		view.closed = "No machine holds the view";
 		view.tree = undefined;
@@ -2201,6 +2335,10 @@ export class FolderService {
 					() => view.seq,
 					this.#now,
 					view.identity?.kind === "code_host",
+					view.identity?.workerId ??
+						(view.identity && view.identity.kind !== "coding_session" && view.identity.kind !== "code_host"
+							? null
+							: undefined),
 				);
 			this.#log(`folder-service: ${view.key} listed: ${tree.size} paths at change ${seq}`);
 		} catch (error) {
@@ -2838,9 +2976,33 @@ export class FolderService {
 			files.push({ path: reflog, at: reflog, node: log, expectedVersion: lock.versions.reflog });
 		const units: GitUnit[] = [];
 		const made: { path: string; at: string; version: string }[] = [];
-		for (const file of files) {
-			const version = file.node.version;
-			const staged = await this.#gitStage(view, file.node, file.path);
+		// WHY: Stage independent pending git objects concurrently while preserving exact unit ordering and earliest refusal semantics.
+		const stagedByIndex = new Array<
+			{ readonly version: string; readonly staged: FileRef | undefined; readonly error?: unknown } | undefined
+		>(files.length);
+		let nextIndex = 0;
+		const stageConcurrency = Math.min(4, files.length);
+		await Promise.all(
+			Array.from({ length: stageConcurrency }, async () => {
+				for (;;) {
+					const i = nextIndex++;
+					if (i >= files.length) return;
+					const file = files[i]!;
+					const version = file.node.version;
+					try {
+						const staged = await this.#gitStage(view, file.node, file.path);
+						stagedByIndex[i] = { version, staged };
+					} catch (error) {
+						stagedByIndex[i] = { version, staged: undefined, error };
+					}
+				}
+			}),
+		);
+		for (let i = 0; i < files.length; i++) {
+			const file = files[i]!;
+			const result = stagedByIndex[i]!;
+			if ("error" in result) throw result.error;
+			const staged = result.staged;
 			if (!staged) {
 				if (file.expectedVersion === undefined) continue;
 				throw new ProtocolError(ErrorCode.unavailable, "The git change could not be staged now");
@@ -2850,7 +3012,7 @@ export class FolderService {
 					? { op: "write", path: file.path, file: staged }
 					: { op: "write", path: file.path, file: staged, expectedVersion: file.expectedVersion },
 			);
-			made.push({ path: file.path, at: file.at, version });
+			made.push({ path: file.path, at: file.at, version: result.version });
 		}
 		this.#gitHold(view, pending, target);
 		await this.#gitReadGate(view);
@@ -2911,6 +3073,7 @@ export class FolderService {
 		if (answer.seq !== null) {
 			view.gitUnsettled.push({ seq: answer.seq, made: settled });
 			await this.#gitCatchUpTo(view, answer.seq);
+			this.#nudgeSiblings(view, answer.seq);
 		}
 		return answer;
 	}
@@ -3273,12 +3436,30 @@ export class FolderService {
 			if (origin) await this.#beginFromOrigin(view, part.handle, origin);
 			let started: ChunkUpload | undefined;
 			try {
-				const intent = await staging.openChunk(view.environmentId, view.actor, part.sha256, part.bytes);
-				// The chunk counts as needed (its intent renewed) from here until it is set in the file or its put fails.
+				const node = pending.file(part.handle);
+				const expectedPath =
+					part.index === 0 ? (pending.pathOf(node) ?? pending.draftPath(part.handle)) : undefined;
+				const mediaType =
+					expectedPath !== undefined ? this.#mediaType(view, node, expectedPath) : "application/octet-stream";
+				const executable = part.index === 0 ? node.executable : false;
+				const intent = await staging.openChunk(
+					view.environmentId,
+					view.actor,
+					part.sha256,
+					part.bytes,
+					mediaType,
+					executable,
+				);
 				view.intents.set(intent.intentId, {
 					renewed: this.#now(),
-					node: pending.file(part.handle),
-					chunk: { sha256: part.sha256, bytes: part.bytes },
+					node,
+					chunk: {
+						sha256: part.sha256,
+						bytes: part.bytes,
+						...(part.index === 0
+							? { manifestSha256: intent.manifestSha256, manifestPresent: intent.manifestPresent }
+							: {}),
+					},
 				});
 				started = {
 					sha256: part.sha256,
@@ -3449,6 +3630,36 @@ export class FolderService {
 		if (!bytes) return undefined;
 		const knownSha = check ? knownFileSha256(bytes.content, node) : undefined;
 		const toCheck = check && knownSha !== undefined ? this.#cleanChecks.unchecked(knownSha, form, check) : check;
+		let reusable:
+			| { readonly intentId: string; readonly manifestSha256: string; readonly manifestPresent: boolean }
+			| undefined;
+		if (bytes.content.chunks.length === 1 && bytes.content.chunks[0]!.bytes === bytes.content.size) {
+			const single = bytes.content.chunks[0]!;
+			const expectedManifest = manifestText({
+				fileSha256: single.sha256,
+				bytes: bytes.content.size,
+				mediaType,
+				executable: node.executable,
+				chunks: bytes.content.chunks,
+			});
+			const expectedManifestSha256 = createHash("sha256").update(expectedManifest).digest("hex");
+			for (const [id, held] of view.intents) {
+				if (
+					held.node === node &&
+					!held.staged &&
+					held.chunk?.manifestSha256 === expectedManifestSha256 &&
+					held.chunk.sha256 === single.sha256 &&
+					held.chunk.bytes === single.bytes
+				) {
+					reusable = {
+						intentId: id,
+						manifestSha256: expectedManifestSha256,
+						manifestPresent: held.chunk.manifestPresent === true,
+					};
+					break;
+				}
+			}
+		}
 		let staged: { readonly file: FileRef; readonly intentId: string };
 		try {
 			staged = await staging.stageFile(
@@ -3460,6 +3671,7 @@ export class FolderService {
 				node.executable,
 				toCheck,
 				form,
+				reusable,
 			);
 		} catch (error) {
 			if (!(error instanceof SecretRefusal) || !check) throw error;
@@ -3473,7 +3685,13 @@ export class FolderService {
 		}
 		if (node.version === version) {
 			node.staged = { version, file: staged.file };
-			view.intents.set(staged.intentId, { renewed: this.#now(), node, staged: staged.file });
+			const existing = view.intents.get(staged.intentId);
+			view.intents.set(staged.intentId, {
+				renewed: existing?.renewed ?? this.#now(),
+				node,
+				...(existing?.chunk ? { chunk: existing.chunk } : {}),
+				staged: staged.file,
+			});
 		}
 		return staged.file;
 	}
@@ -3677,9 +3895,10 @@ export class FolderService {
 		const place = gitPlace(target);
 		if (!secrets || place.kind !== "git") return unchecked;
 		const codeHost = view.pending?.codeHost ?? false;
+		const workerId = view.pending?.workerId;
 		for (const [path, node] of view.pending?.nodes() ?? []) {
 			if (node.kind !== "file" || node.open > 0 || !path.startsWith(`${place.area}/repo.git/`)) continue;
-			if (unpublished(path, codeHost)) continue;
+			if (unpublished(path, codeHost, workerId)) continue;
 			if (this.#runningFor(node, path, secrets)) {
 				unchecked.set(node, undefined);
 				continue;
@@ -4514,10 +4733,11 @@ export class FolderService {
 			? new Map([[only.file.path, only.file.node]])
 			: (view.pending?.nodes() ?? new Map());
 		const codeHost = view.pending?.codeHost ?? false;
+		const workerId = view.pending?.workerId;
 		for (const [path, node] of files) {
 			if (node.kind !== "file" || node.open > 0) continue;
 			if (only.under !== undefined && !path.startsWith(only.under)) continue;
-			if (unpublished(path, codeHost)) continue;
+			if (unpublished(path, codeHost, workerId)) continue;
 			const running = this.#runningFor(node, path, secrets);
 			if (running) {
 				ends.push(running.done);
@@ -4800,7 +5020,26 @@ export class FolderService {
 				);
 				return;
 			}
-		if (view.unsettled === settlement) this.#finishSettle(view, settlement, written, moved);
+		if (view.unsettled === settlement) {
+			this.#finishSettle(view, settlement, written, moved);
+			this.#nudgeSiblings(view, seq);
+		}
+	}
+
+	// WHY: Advance sibling views of the same environment on this node immediately after a commit settles so coding VMs see new commits over FUSE without waiting for the poll timer.
+	#nudgeSiblings(source: View, seq: number): void {
+		for (const sibling of this.#views.values()) {
+			if (
+				sibling === source ||
+				sibling.environmentId !== source.environmentId ||
+				!sibling.tree ||
+				sibling.closed ||
+				sibling.moving ||
+				sibling.seq >= seq
+			)
+				continue;
+			this.#queue(sibling, () => this.#advance(sibling));
+		}
 	}
 
 	async #changeSets(
@@ -4973,9 +5212,9 @@ export class FolderService {
 		const { chunks, files } = this.#neededBytes(view, pending);
 		const due: [string, HeldIntent][] = [];
 		for (const [id, held] of [...view.intents]) {
-			const needed = held.chunk
-				? chunks.has(held.chunk.sha256)
-				: held.staged !== undefined && files.has(held.staged.manifestSha256);
+			const needed =
+				(held.chunk !== undefined && chunks.has(held.chunk.sha256)) ||
+				(held.staged !== undefined && files.has(held.staged.manifestSha256));
 			if (!needed) {
 				view.intents.delete(id);
 				continue;
@@ -5004,7 +5243,7 @@ export class FolderService {
 					if (held.staged)
 						for (const node of [held.node, ...pending.nodes().values()])
 							if (node.kind === "file" && node.staged?.file === held.staged) node.staged = undefined;
-					if (held.chunk) await this.#holdAgain(view, id, held);
+					if (held.chunk && chunks.has(held.chunk.sha256)) await this.#holdAgain(view, id, held);
 				}
 			}
 		};
@@ -5040,14 +5279,37 @@ export class FolderService {
 		const chunk = held.chunk;
 		if (!staging || !chunk) return;
 		try {
-			const id = await staging.holdChunk(
+			const expectedPath = view.pending?.pathOf(held.node);
+			const singleChunk =
+				held.node.content !== undefined &&
+				held.node.content.chunks.length === 1 &&
+				held.node.content.chunks[0]?.sha256 === chunk.sha256 &&
+				held.node.content.size === chunk.bytes;
+			const mediaType =
+				singleChunk && expectedPath !== undefined
+					? this.#mediaType(view, held.node, expectedPath)
+					: "application/octet-stream";
+			const executable = singleChunk ? held.node.executable : false;
+			const replacement = await staging.holdChunk(
 				view.environmentId,
 				view.actor,
 				await this.#uploadProfile(view),
 				chunk.sha256,
 				chunk.bytes,
+				mediaType,
+				executable,
 			);
-			view.intents.set(id, { renewed: this.#now(), node: held.node, chunk });
+			view.intents.set(replacement.intentId, {
+				renewed: this.#now(),
+				node: held.node,
+				chunk: {
+					sha256: chunk.sha256,
+					bytes: chunk.bytes,
+					...(singleChunk
+						? { manifestSha256: replacement.manifestSha256, manifestPresent: replacement.manifestPresent }
+						: {}),
+				},
+			});
 		} catch (error) {
 			this.#log(
 				`folder-service: ${view.key}: a pending chunk could not be held again now: ${(error as Error).message}`,

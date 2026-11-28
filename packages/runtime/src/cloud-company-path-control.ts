@@ -25,6 +25,7 @@ const FOLDER_RPCS: ReadonlySet<CloudCompanyPathRpc> = new Set([
 	"qorpera_folder_read",
 	"qorpera_folder_list",
 	"qorpera_folder_commit",
+	"qorpera_folder_follow_up_run_commit",
 	"qorpera_folder_memory_commit",
 	"qorpera_folder_record_release",
 	"qorpera_folder_run_view_open",
@@ -46,12 +47,21 @@ const FOLDER_RPCS: ReadonlySet<CloudCompanyPathRpc> = new Set([
 	"qorpera_folder_note_interface_changes",
 	"qorpera_folder_emit_data_change_wakes",
 	"qorpera_folder_request_code_undo",
+	"qorpera_folder_request_code_undo_v2",
 	"qorpera_folder_code_request",
+	"qorpera_folder_code_request_v2",
+	"qorpera_folder_code_status",
+	"qorpera_folder_code_claim_overlaps",
+	"qorpera_folder_code_history",
+	"qorpera_folder_code_query",
+	"qorpera_folder_code_lifecycle",
+	"qorpera_folder_code_github_sync",
 	"qorpera_folder_describe_code_change",
 	"qorpera_folder_request_code_import",
 	"qorpera_folder_code_import",
 	"qorpera_run_data_pass",
 	"qorpera_run_data_pass_approved",
+	"qorpera_run_company_numbers",
 ]);
 
 const UTF8_FATAL = new TextDecoder("utf-8", { fatal: true });
@@ -67,6 +77,8 @@ const PERMITTED_RPCS: ReadonlySet<CloudCompanyPathRpc> = new Set([
 	"qorpera_claude_worker_fall_back",
 	"qorpera_record_claude_run_usage",
 	"qorpera_record_gemini_run_usage",
+	"qorpera_record_gemini_voice_usage",
+	"qorpera_record_gemini_image_usage",
 	"qorpera_record_gemini_cap_reached",
 	"qorpera_record_gemini_key_error",
 	"qorpera_describe_company_run_context",
@@ -105,6 +117,7 @@ const PERMITTED_RPCS: ReadonlySet<CloudCompanyPathRpc> = new Set([
 	"qorpera_folder_read",
 	"qorpera_folder_list",
 	"qorpera_folder_commit",
+	"qorpera_folder_follow_up_run_commit",
 	"qorpera_folder_memory_commit",
 	"qorpera_memory_run_log_place",
 	"qorpera_memory_run_resume",
@@ -129,12 +142,21 @@ const PERMITTED_RPCS: ReadonlySet<CloudCompanyPathRpc> = new Set([
 	"qorpera_folder_close_proposal",
 	"qorpera_folder_archive_coding_worker",
 	"qorpera_folder_request_code_undo",
+	"qorpera_folder_request_code_undo_v2",
 	"qorpera_folder_code_request",
+	"qorpera_folder_code_request_v2",
+	"qorpera_folder_code_status",
+	"qorpera_folder_code_claim_overlaps",
+	"qorpera_folder_code_history",
+	"qorpera_folder_code_query",
+	"qorpera_folder_code_lifecycle",
+	"qorpera_folder_code_github_sync",
 	"qorpera_folder_describe_code_change",
 	"qorpera_folder_request_code_import",
 	"qorpera_folder_code_import",
 	"qorpera_run_data_pass",
 	"qorpera_run_data_pass_approved",
+	"qorpera_run_company_numbers",
 	"qorpera_folder_note_interface_changes",
 	"qorpera_folder_emit_data_change_wakes",
 	"qorpera_list_agent_event_hooks",
@@ -142,6 +164,7 @@ const PERMITTED_RPCS: ReadonlySet<CloudCompanyPathRpc> = new Set([
 	"qorpera_folder_manage_hook",
 	"qorpera_send_agent_mail",
 	"qorpera_find_agent_mail",
+	"qorpera_manage_agent_mail",
 	"qorpera_find_company_accounts",
 	"qorpera_memory_zoom",
 	"qorpera_memory_release",
@@ -157,13 +180,19 @@ const PERMITTED_RPCS: ReadonlySet<CloudCompanyPathRpc> = new Set([
 	"qorpera_site_unpublish",
 	"qorpera_site_share_check",
 	"qorpera_site_share_app",
+	"qorpera_site_agent_list_versions",
+	"qorpera_site_agent_activate_version",
 	"qorpera_native_surface_describe_senses",
 	"qorpera_native_surface_propose",
 	"qorpera_native_surface_start_session",
+	"qorpera_native_surface_steer_session",
 	"qorpera_native_surface_manage_automation",
 	"qorpera_native_surface_record_change",
+	"qorpera_native_surface_upsert_artifact",
+	"qorpera_native_surface_report_progress",
 	"qorpera_native_surface_read_session_turn",
 	"qorpera_native_surface_session_images",
+	"qorpera_native_list_company_interfaces",
 	"qorpera_native_surface_complete_turn",
 	"qorpera_native_surface_renew_lease",
 ]);
@@ -261,7 +290,11 @@ export class HttpCloudCompanyPathControl implements CloudCompanyPathControl {
 								: // One routine whole (32 KiB of instructions, each character escaped at worst), or a
 									// page of 32 with theirs cut; a page of 16 workers with their outputs' paths.
 									response.ok &&
-										(method === "qorpera_folder_agent_routines" || method === "qorpera_folder_agent_workers")
+										(method === "qorpera_folder_agent_routines" ||
+											method === "qorpera_folder_agent_workers" ||
+											method === "qorpera_folder_code_request_v2" ||
+											method === "qorpera_folder_code_history" ||
+											method === "qorpera_folder_code_status")
 									? 1024 * 1024
 									: response.ok
 										? 256 * 1024

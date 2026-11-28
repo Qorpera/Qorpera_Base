@@ -1,19 +1,24 @@
 import type { NativeExecutionConnections } from "@qorpera/cloud-client/cloud-native-subscription-control";
 import { cloudRoutineTriggerOfFile } from "@qorpera/cloud-client/cloud-routine-file";
-import { describeError } from "../../cloud/client.ts";
+import { CloudRpcError, describeError } from "../../cloud/client.ts";
 import { WebCompanyFolderRejectedError, withProblems } from "../../cloud/company-folder-writes.ts";
+import type { HostedConnectorReturn } from "../../cloud/connectors.ts";
 import type { DigitalPostLetter } from "../../cloud/digital-post.ts";
 import type { EventHook } from "../../cloud/event-hooks.ts";
-import type {
-	MailAccount,
-	MailAddress,
-	MailAgent,
-	MailMember,
-	MailMessage,
-	MailMessageRef,
-	MailThreadSummary,
-	MailWaitingItem,
-	MailWaitingSend,
+import {
+	type ExistingGoogleAccount,
+	GOOGLE_FIRST_IMPORT_LIMIT,
+	type GoogleMail,
+	type MailAccount,
+	type MailAddress,
+	type MailAgent,
+	type MailMember,
+	type MailMessage,
+	type MailMessageRef,
+	type MailThreadAction,
+	type MailThreadSummary,
+	type MailWaitingItem,
+	type MailWaitingSend,
 } from "../../cloud/mail.ts";
 import {
 	canPayForRoutine,
@@ -28,7 +33,18 @@ import type { HostedStaffAgent } from "../../cloud/types.ts";
 import { agentFigure } from "../../ui/avatar.ts";
 import { isUnnamed } from "../../ui/company-name.ts";
 import { type MenuEntry, openContextMenu } from "../../ui/context-menu.ts";
-import { fmtTime, formatPresentationDate, h, icon, notice, personAvatar, replace, spinner } from "../../ui/dom.ts";
+import {
+	confirmDialog,
+	fmtTime,
+	formatPresentationDate,
+	h,
+	icon,
+	notice,
+	personAvatar,
+	replace,
+	spinner,
+} from "../../ui/dom.ts";
+import { MailFrame, mailHtmlToText, type SanitizedMailHtml, sanitizeMailHtml } from "../../ui/mail-frame.ts";
 import { presentationDay, presentationLocale, presentationTimeZone, t, timeZoneOption } from "../../ui/preferences.ts";
 import { uiScale } from "../../ui/scale.ts";
 import type { CompanyController } from "../company.ts";
@@ -42,9 +58,9 @@ import {
 } from "../company-mail.ts";
 import { mailList, mailRow, mailSummary } from "../interface-mail.ts";
 import type { QuotedText } from "../quotes.ts";
-import { messageText, show, shownKey } from "./interface.ts";
+import { isShown, messageText, show, shownKey } from "./interface.ts";
 import { type DigitalPostClient, DigitalPostView } from "./settings-digital-post.ts";
-import { type HooksClient, HooksView } from "./settings-hooks.ts";
+import { type HookAction, type HooksClient, HooksView } from "./settings-hooks.ts";
 
 /* The Mailbox page, drawn as a mail app (Jonas, 10 Nov 2026: "more like just using Gmail inside of qorpera"): Write
  * and the folders Inbox, Sent and Addresses at the side, a search field across the top, and one dense line per thread.
@@ -88,11 +104,29 @@ import { type HooksClient, HooksView } from "./settings-hooks.ts";
  * carries the title that says so. Account mail shows only that it is account mail, for which site, who used the
  * account and when. */
 
-type Tab = "inbox" | "sent" | "addresses";
+type Tab = "inbox" | "starred" | "archived" | "sent" | "trash" | "addresses";
 
 const INBOX: MailListRequest = {};
+const STARRED: MailListRequest = { view: "starred" };
+const ARCHIVED: MailListRequest = { view: "archived" };
 const SENT: MailListRequest = { direction: "sent" };
+const TRASH: MailListRequest = { view: "trash" };
 const TOAST_MS = 4000;
+
+function tabRequest(tab: Tab): MailListRequest {
+	if (tab === "sent") return SENT;
+	if (tab === "starred") return STARRED;
+	if (tab === "archived") return ARCHIVED;
+	if (tab === "trash") return TRASH;
+	return INBOX;
+}
+
+interface MailboxToast {
+	readonly text: string;
+	readonly agent: string | null;
+	readonly id: number;
+	readonly action?: { readonly label: string; readonly run: () => void };
+}
 
 interface MailboxUi {
 	readonly profileId: string;
@@ -105,6 +139,7 @@ interface MailboxUi {
 	search: string;
 	/** Messages opened or folded by the member, by `thread:kind:id`; the rest follow the default (the newest open). */
 	expanded: Record<string, boolean>;
+	blockedLink: { readonly message: string; readonly href: string } | null;
 	writing: boolean;
 	/** The Write window's new email. */
 	write: Draft;
@@ -127,12 +162,17 @@ interface MailboxUi {
 	pendingHow: Record<string, string>;
 	/** Whether Digital Post's card is open under its pill. */
 	postOpen: boolean;
+	google: "closed" | "open" | "starting";
+	googleLinking: string | null;
+	googleError: string | null;
 	/** Words on how an agent answers that were typed and not yet saved or let go, by `hookId:agent` (`add` for the Add
 	 * form's): a menu that closes without Save keeps them, and the panel opens on them again. */
 	howDrafts: Record<string, HowDraft>;
+	unsubscribeLinks: Record<string, string>;
+	acting: string | null;
 	busy: boolean;
 	error: string | null;
-	toast: { readonly text: string; readonly agent: string | null; readonly id: number } | null;
+	toast: MailboxToast | null;
 	pendingFocus: { readonly target: string; readonly carried: Element | null } | null;
 }
 
@@ -171,6 +211,17 @@ interface Reply extends Draft {
 	readonly message: MailMessageRef;
 }
 
+export function isMailDraftEmpty(draft: Pick<Draft, "to" | "cc" | "subject" | "text">): boolean {
+	return (
+		!draft.to.typed.trim() &&
+		!draft.to.chips.length &&
+		!draft.cc.typed.trim() &&
+		!draft.cc.chips.length &&
+		!draft.subject.trim() &&
+		!draft.text.trim()
+	);
+}
+
 const newDraft = (): Draft => ({
 	writer: null,
 	to: { chips: [], typed: "" },
@@ -182,7 +233,65 @@ const newDraft = (): Draft => ({
 	error: null,
 });
 
+interface MailFrameEntry {
+	readonly html: string;
+	readonly sanitized: SanitizedMailHtml;
+	readonly frame: MailFrame;
+	page: Page;
+}
+
 const uis = new WeakMap<HTMLElement, MailboxUi>();
+const mailFrames = new WeakMap<MailboxUi, Map<string, MailFrameEntry>>();
+const htmlTextCache = new WeakMap<MailboxUi, Map<string, { readonly html: string; readonly text: string }>>();
+const frameSignals = new WeakMap<MailboxUi, AbortSignal>();
+
+function disposeFrames(ui: MailboxUi): void {
+	const frames = mailFrames.get(ui);
+	if (frames) {
+		for (const entry of frames.values()) entry.frame.dispose();
+		frames.clear();
+	}
+	htmlTextCache.get(ui)?.clear();
+}
+
+function cachedHtmlText(ui: MailboxUi, key: string, html: string, usedTexts?: Set<string>): string {
+	let cache = htmlTextCache.get(ui);
+	if (!cache) {
+		cache = new Map();
+		htmlTextCache.set(ui, cache);
+	}
+	const existing = cache.get(key);
+	if (existing && existing.html === html) {
+		usedTexts?.add(key);
+		return existing.text;
+	}
+	const text = mailHtmlToText(html);
+	cache.set(key, { html, text });
+	usedTexts?.add(key);
+	return text;
+}
+
+function pruneMailCaches(ui: MailboxUi, usedFrames: Set<string>, usedTexts: Set<string>): void {
+	const frames = mailFrames.get(ui);
+	if (frames) {
+		for (const [frameKey, entry] of frames) {
+			if (usedFrames.has(frameKey)) continue;
+			entry.frame.dispose();
+			frames.delete(frameKey);
+		}
+	}
+	const texts = htmlTextCache.get(ui);
+	if (texts) {
+		for (const textKey of texts.keys()) {
+			if (!usedTexts.has(textKey)) texts.delete(textKey);
+		}
+	}
+}
+
+export function disposeMailbox(container: HTMLElement): void {
+	const ui = uis.get(container);
+	if (ui) disposeFrames(ui);
+}
 const jsonCache = new WeakMap<object, string>();
 const staffJsonCache = new WeakMap<readonly HostedStaffAgent[], string>();
 const routinesJsonCache = new WeakMap<readonly WebRoutine[], string>();
@@ -257,8 +366,19 @@ interface ManageViews {
 	/** The company's routines as the cards read them last, for how each agent answers an address: none before the first
 	 * read, and when it began (`at`). `reading` numbers the reads: one begun later wins over an older one. */
 	routines: { list: readonly WebRoutine[] | null; at: number; reading: number };
+	existingGoogle: { list: readonly ExistingGoogleAccount[] | null; at: number; reading: number };
 }
 const manageViews = new WeakMap<MailboxUi, ManageViews>();
+const refusedExistingGoogle = new WeakMap<CompanyController, Set<string>>();
+
+function refusedGoogleSet(company: CompanyController): Set<string> {
+	let refused = refusedExistingGoogle.get(company);
+	if (!refused) {
+		refused = new Set<string>();
+		refusedExistingGoogle.set(company, refused);
+	}
+	return refused;
+}
 /** How long a read of the routines stands before the Addresses read them again, as they are drawn. */
 const ROUTINES_FRESH_MS = 30_000;
 /** A page's addresses being given to agents, one after another: the last of them. */
@@ -428,10 +548,22 @@ function pastedRecipients(text: string): string[] {
 	return found;
 }
 
+export type { ExistingGoogleAccount };
+
+export interface GoogleMailboxCalls {
+	readonly begin: (signal: AbortSignal, mailboxId?: string) => Promise<string>;
+	readonly finish: (outcome: HostedConnectorReturn, signal: AbortSignal) => Promise<unknown>;
+	readonly pause: (mailboxId: string, paused: boolean, signal?: AbortSignal) => Promise<void>;
+	readonly existing?: (signal: AbortSignal) => Promise<readonly ExistingGoogleAccount[]>;
+	readonly connectExisting?: (secretId: string, signal: AbortSignal) => Promise<unknown>;
+	readonly go: (url: string) => void;
+}
+
 /** The calls behind the company's mail addresses and its Digital Post key. */
 export interface MailboxManage {
 	readonly hooks: HooksClient;
 	readonly digitalPost: DigitalPostClient;
+	readonly google?: GoogleMailboxCalls;
 	/** The routines behind "who answers an address": an agent answers one through a routine that starts on its mail.
 	 * Without them, and the member's accounts, who answers an address is only shown. */
 	readonly routines?: Pick<WebRoutines, "list" | "open" | "payer" | "save" | "setEnabled">;
@@ -456,6 +588,7 @@ export function renderMailbox(
 	const profileId = company.profile.profileId;
 	let ui = uis.get(container);
 	if (!ui || ui.profileId !== profileId) {
+		if (ui) disposeFrames(ui);
 		ui = {
 			profileId,
 			tab: "inbox",
@@ -464,6 +597,7 @@ export function renderMailbox(
 			letterAgent: null,
 			search: "",
 			expanded: {},
+			blockedLink: null,
 			writing: false,
 			write: newDraft(),
 			replies: {},
@@ -475,13 +609,24 @@ export function renderMailbox(
 			addHow: "",
 			pendingHow: {},
 			postOpen: false,
+			google: "closed",
+			googleLinking: null,
+			googleError: null,
 			howDrafts: {},
+			unsubscribeLinks: {},
+			acting: null,
 			busy: false,
 			error: null,
 			toast: null,
 			pendingFocus: null,
 		};
 		uis.set(container, ui);
+	}
+	if (frameSignals.get(ui) !== company.signal) {
+		if (frameSignals.has(ui)) disposeFrames(ui);
+		frameSignals.set(ui, company.signal);
+		if (company.signal.aborted) disposeFrames(ui);
+		else company.signal.addEventListener("abort", () => disposeFrames(ui), { once: true });
 	}
 	const state = company.store.get();
 	const mail = state.mail;
@@ -492,7 +637,7 @@ export function renderMailbox(
 	const redraw = (focus?: string) => {
 		if (stillShown()) renderMailbox(container, company, name, options, focus);
 	};
-	const request = ui.tab === "sent" ? SENT : INBOX;
+	const request = tabRequest(ui.tab);
 	const lists = ui.tab === "addresses" ? [] : [request];
 	const threads = ui.open ? [ui.open] : [];
 	const letters = ui.letter ? [ui.letter] : [];
@@ -518,6 +663,7 @@ export function renderMailbox(
 			]),
 			// How each agent answers an address, as its routine says.
 			cachedRoutinesJson(manageViews.get(ui)?.routines.list),
+			cachedJson(manageViews.get(ui)?.existingGoogle.list ?? null),
 			latestState.team?.capabilities.write === true,
 			latestState.team?.capabilities.authorize === true,
 			cachedTeamMembersJson(latestState.team?.members),
@@ -528,6 +674,8 @@ export function renderMailbox(
 						cachedJson(latestMail.addresses),
 						cachedJson(latestMail.waiting),
 						cachedJson(latestMail.answers),
+						cachedJson(latestMail.blockedSenders ?? null),
+						latestMail.blockedSendersFailed === true,
 						lists.map((each) => cachedJson(latestMail.lists[mailListKey(each)] ?? null)),
 						threads.map((thread) => [
 							cachedJson(latestMail.threads[thread] ?? null),
@@ -562,12 +710,20 @@ export function renderMailbox(
 			shownKey(container, computeKey());
 			return true;
 		},
+		syncKey: () => {
+			if (!stillShown() || company.store.get() !== state) return false;
+			shownKey(container, computeKey());
+			return true;
+		},
 	};
 	if (moveFocus === undefined && ui.pendingFocus !== null && document.activeElement !== ui.pendingFocus.carried) {
 		ui.pendingFocus = null;
 	}
 	const targetFocus = moveFocus ?? ui.pendingFocus?.target;
-	show(container, key, () => settle(container.firstElementChild, drawPage(page)), targetFocus);
+	if (googleReturn?.signIn.companyId === profileId.toLowerCase()) void finishGoogle(page);
+	if (!isShown(container, key) && !patchOpenThread(container, page, key, targetFocus)) {
+		show(container, key, () => settle(container.firstElementChild, drawPage(page)), targetFocus);
+	}
 	if (targetFocus !== undefined) {
 		const waitingForThread = ui.open !== null && mail?.threads[ui.open] === undefined;
 		const drawn = [...container.querySelectorAll<HTMLElement>("[data-focus-key]")].some(
@@ -576,6 +732,9 @@ export function renderMailbox(
 		ui.pendingFocus = waitingForThread && !drawn ? { target: targetFocus, carried: document.activeElement } : null;
 	}
 	CompanyMail.of(company)?.watch(lists, threads, stillShown, letters);
+	if (ui.tab === "addresses" && mail && mail.blockedSenders === undefined && !mail.blockedSendersFailed) {
+		void CompanyMail.of(company)?.readBlockedSenders();
+	}
 }
 
 /** Marks what `drawn` shows that `before` showed too, so only what is new on screen moves in: a letter typed in the
@@ -602,6 +761,7 @@ interface Page {
 	readonly profileId: string;
 	readonly redraw: (moveFocus?: string) => void;
 	readonly updateSearch?: () => boolean;
+	readonly syncKey?: () => boolean;
 	readonly options: MailboxOptions;
 }
 
@@ -669,15 +829,26 @@ function when(at: string): string {
 }
 
 /** Says what just happened at the foot of the page; `moveFocus` names the control that then has the focus. */
-function say(page: Page, text: string, agent: string | null, moveFocus?: string): void {
+function say(
+	page: Page,
+	text: string,
+	agent: string | null,
+	moveFocus?: string,
+	action?: { readonly label: string; readonly run: () => void },
+): void {
 	const id = ++toastIds;
-	page.ui.toast = { text, agent, id };
+	page.ui.toast = { text, agent, id, ...(action ? { action } : {}) };
 	page.redraw(moveFocus);
-	setTimeout(() => {
+	const { signal } = page.company;
+	if (signal.aborted) return;
+	const timer = setTimeout(() => {
+		signal.removeEventListener("abort", stop);
 		if (page.ui.toast?.id !== id) return;
 		page.ui.toast = null;
 		page.redraw();
 	}, TOAST_MS);
+	const stop = () => clearTimeout(timer);
+	signal.addEventListener("abort", stop, { once: true });
 }
 
 // The page --------------------------------------------------------------------------------------------------------
@@ -686,6 +857,8 @@ function drawPage(page: Page): HTMLElement {
 	const { ui, company } = page;
 	const mail = company.store.get().mail;
 	const off = mail !== undefined && !mailShown(mail);
+	const usedFrames = new Set<string>();
+	const usedTexts = new Set<string>();
 	const body = !mail
 		? spinner(t("Reading the mail"))
 		: off
@@ -693,10 +866,11 @@ function drawPage(page: Page): HTMLElement {
 			: ui.letter
 				? letterView(page, ui.letter)
 				: ui.open
-					? threadView(page, ui.open)
+					? threadView(page, ui.open, usedFrames, usedTexts)
 					: ui.tab === "addresses"
 						? addressesView(page)
 						: listView(page);
+	pruneMailCaches(ui, usedFrames, usedTexts);
 	const reading = mail !== undefined && !off && (ui.letter !== null || ui.open !== null);
 	const writing = ui.writing && canWrite(page) && mail !== undefined && !off;
 	return h(
@@ -727,7 +901,7 @@ function drawPage(page: Page): HTMLElement {
 			),
 		),
 		writing ? writePanel(page) : null,
-		ui.toast ? toast(page, ui.toast.text, ui.toast.agent) : null,
+		ui.toast ? toast(page, ui.toast) : null,
 	);
 }
 
@@ -737,8 +911,11 @@ function side(page: Page): HTMLElement {
 	const waiting = waitingItems(page).length;
 	const tabs: readonly [Tab, string, string][] = [
 		["inbox", t("Inbox"), "inbox"],
+		["starred", t("Starred"), "star"],
+		["archived", t("Archived"), "archive"],
 		// The paper plane is drawn once, under the name the approval settings gave it.
 		["sent", t("Sent"), "external_communication"],
+		["trash", t("Trash"), "trash"],
 		["addresses", t("Addresses"), "at"],
 	];
 	return h(
@@ -781,6 +958,7 @@ function side(page: Page): HTMLElement {
 							ui.open = null;
 							ui.letter = null;
 							ui.changing = null;
+							ui.blockedLink = null;
 							page.redraw(`tab:${tab}`);
 						},
 					},
@@ -823,6 +1001,7 @@ function bar(page: Page): HTMLElement {
 							ui.search = field.value;
 							ui.open = null;
 							ui.letter = null;
+							ui.blockedLink = null;
 							if (!wasReading && page.updateSearch?.()) return;
 							// What the new words find is read from its top, not from where the old list was left.
 							const list = field.closest(".mailbox")?.querySelector(".mailbox-scroll");
@@ -834,12 +1013,28 @@ function bar(page: Page): HTMLElement {
 	);
 }
 
-function toast(page: Page, text: string, agent: string | null): HTMLElement {
+function toast(page: Page, item: MailboxToast): HTMLElement {
 	return h(
 		"div",
 		{ class: "mailbox-toast", role: "status" },
-		agent ? figure(page, agent, undefined, 28) : null,
-		h("span", null, text),
+		item.agent ? figure(page, item.agent, undefined, 28) : null,
+		h("span", null, item.text),
+		item.action
+			? h(
+					"button",
+					{
+						type: "button",
+						class: "mailbox-toast-action",
+						onclick: () => {
+							const run = item.action?.run;
+							page.ui.toast = null;
+							page.redraw();
+							run?.();
+						},
+					},
+					item.action.label,
+				)
+			: null,
 	);
 }
 
@@ -853,7 +1048,7 @@ function noAddress(page: Page): HTMLElement {
 		h("p", null, t("Make one, and pick the agent who answers what comes in.")),
 		h("p", null, t("Letters from public authorities come here too, once Digital Post is connected.")),
 		views
-			? h("div", { class: "mailbox-manage" }, views.hooks.el)
+			? h("div", { class: "mailbox-manage" }, views.hooks.el, googleList(page))
 			: h("p", { class: "mailbox-muted" }, t("An owner or admin makes the company's addresses.")),
 	);
 }
@@ -894,6 +1089,7 @@ function manageOf(page: Page): ManageViews | null {
 			shown: "",
 			post: undefined,
 			routines: { list: null, at: 0, reading: 0 },
+			existingGoogle: { list: null, at: 0, reading: 0 },
 			hooks: new HooksView(calls.hooks, company.signal, {
 				access,
 				kinds: ["mailbox"],
@@ -901,8 +1097,20 @@ function manageOf(page: Page): ManageViews | null {
 				changed,
 				card: (hook) => answerer(drawn(), calls, hook),
 				form: () => newAnswerer(drawn(), calls),
-				// An address's line says no more than who answers it: a paused one says so.
-				state: (hook) => (hook.status === "paused" ? t("Paused") : null),
+				state: (hook) => {
+					const google = googleOf(drawn(), hook);
+					return hook.status === "paused" ? t("Paused") : google ? googleState(google) : null;
+				},
+				mark: (hook) => (googleOf(drawn(), hook) ? googleMark() : null),
+				note: (hook) =>
+					googleOf(drawn(), hook)?.state === "sign_in_again" ? t("Google asked you to sign in again") : null,
+				action: (hook) => googleAction(drawn(), calls, hook),
+				removal: (hook) =>
+					googleOf(drawn(), hook)
+						? t("Remove {name}? Mail stops coming in from Google. The mail already brought in stays.", {
+								name: hook.email ?? hook.name,
+							})
+						: null,
 				// Adding an address comes first, with Digital Post beside it: its card opens under them.
 				top: { beside: () => postPill(drawn()), below: () => postCard(drawn()) },
 				// The new address goes to the agent its form named, with the words on how it answers.
@@ -925,6 +1133,8 @@ function manageOf(page: Page): ManageViews | null {
 		views.post ??= new DigitalPostView(views.calls.digitalPost, company.signal, { access, changed });
 	// How each agent answers is in its routine: read once the member may change it, and again when that read is old.
 	if (assigns(page, views.calls) && Date.now() - views.routines.at > ROUTINES_FRESH_MS) void readRoutines(page);
+	if (access.canManage() && views.calls.google?.existing && Date.now() - views.existingGoogle.at > ROUTINES_FRESH_MS)
+		void readExistingGoogle(page);
 	views.hooks.update();
 	// Who answers an address is the mail's to say: its lines are drawn again when that, or what the member is doing
 	// about it, changed. A form being filled is otherwise left alone.
@@ -970,7 +1180,7 @@ function matches(search: string, ...words: (string | undefined)[]): boolean {
 function listView(page: Page): HTMLElement {
 	const { ui, company } = page;
 	const mail = company.store.get().mail;
-	const request = ui.tab === "sent" ? SENT : INBOX;
+	const request = tabRequest(ui.tab);
 	const list = mailList(company, request);
 	if (!list) return spinner(t("Reading the mail"));
 	// An answered send keeps its line until the waiting list is read again, while it slides away (`is-leaving`).
@@ -1004,14 +1214,30 @@ function listView(page: Page): HTMLElement {
 	]
 		.sort((a, b) => b.at - a.at)
 		.map((entry) => entry.row);
+	const google = ui.tab === "inbox" ? googleLine(page) : null;
 	if (list.status === "ready" && !rows.length && !waitingRows.length && !list.next) {
 		if (ui.search.trim()) return h("p", { class: "mailbox-none" }, t("No mail matches."));
 		if (ui.tab === "sent") return h("p", { class: "mailbox-none" }, t("Nothing has been sent yet."));
-		return fresh(page, mail?.addresses ?? []);
+		if (ui.tab === "starred") return h("p", { class: "mailbox-none" }, t("No starred emails."));
+		if (ui.tab === "archived") return h("p", { class: "mailbox-none" }, t("No archived emails."));
+		if (ui.tab === "trash") return h("p", { class: "mailbox-none" }, t("Trash is empty."));
+		const empty = fresh(page, mail?.addresses ?? []);
+		return google ? h("div", { class: "mailbox-list" }, google, empty) : empty;
 	}
+	const sectionLabel =
+		ui.tab === "sent"
+			? t("Sent")
+			: ui.tab === "starred"
+				? t("Starred")
+				: ui.tab === "archived"
+					? t("Archived")
+					: ui.tab === "trash"
+						? t("Trash")
+						: t("Everything else");
 	return h(
 		"div",
 		{ class: "mailbox-list" },
+		google,
 		waitingRows.length
 			? h(
 					"section",
@@ -1022,7 +1248,7 @@ function listView(page: Page): HTMLElement {
 			: null,
 		h(
 			"section",
-			{ "aria-label": ui.tab === "sent" ? t("Sent") : t("Everything else") },
+			{ "aria-label": sectionLabel },
 			waitingRows.length && rows.length ? h("h2", { class: "mailbox-section" }, t("Everything else")) : null,
 			list.status === "error" && !list.threads.length
 				? notice(
@@ -1112,6 +1338,7 @@ function accountUse(page: Page, account: MailAccount): string {
 function openThread(page: Page, thread: string): void {
 	page.ui.open = thread;
 	page.ui.note = "";
+	page.ui.blockedLink = null;
 	page.redraw("back");
 }
 
@@ -1126,8 +1353,130 @@ function wholeLine(open: () => void): (event: MouseEvent) => void {
  * its own without it. */
 const dash = () => h("span", { class: "mailbox-dash" }, " — ");
 
+async function runThreadAction(
+	page: Page,
+	thread: string,
+	action: MailThreadAction,
+	options: { readonly closeAfter?: boolean } = {},
+): Promise<void> {
+	const reader = CompanyMail.of(page.company);
+	if (!reader) return;
+	page.ui.error = null;
+	if (options.closeAfter && page.ui.open === thread) {
+		page.ui.open = null;
+		page.redraw();
+	}
+	try {
+		await reader.updateThreads([thread], action);
+		if (action === "trash") {
+			say(page, t("Moved to Trash"), null, undefined, {
+				label: t("Undo"),
+				run: () => void runThreadAction(page, thread, "restore"),
+			});
+		} else if (action === "restore" || action === "unarchive") {
+			say(page, t("Moved back to Inbox"), null);
+		} else if (action === "archive") {
+			say(page, t("Archived"), null, undefined, {
+				label: t("Undo"),
+				run: () => void runThreadAction(page, thread, "unarchive"),
+			});
+		}
+	} catch (error) {
+		page.ui.error = describeError(error);
+		page.redraw();
+	}
+}
+
+async function runUnsubscribe(page: Page, thread: string, deliveryId?: string): Promise<void> {
+	const reader = CompanyMail.of(page.company);
+	if (!reader || page.ui.acting) return;
+	page.ui.acting = `unsub:${thread}`;
+	page.ui.error = null;
+	page.redraw();
+	try {
+		const outcome = await reader.unsubscribe(thread, deliveryId);
+		page.ui.acting = null;
+		if (outcome.status === "browser_required") {
+			const link = outcome.urls?.[0] ?? outcome.url;
+			if (link) page.ui.unsubscribeLinks = { ...page.ui.unsubscribeLinks, [thread]: link };
+			say(page, t("Open the sender's page to finish unsubscribing"), null);
+			return;
+		}
+		say(page, t("Unsubscribe requested"), null);
+	} catch (error) {
+		page.ui.acting = null;
+		page.ui.error = describeError(error);
+		page.redraw();
+	}
+}
+
+async function runBlockSender(page: Page, sender: string, block: boolean, closeThread?: string): Promise<void> {
+	const reader = CompanyMail.of(page.company);
+	if (!reader || page.ui.acting) return;
+	if (block) {
+		const confirmed = await confirmDialog(
+			t("Block {sender}? Future emails from this sender go to Trash, and existing conversations move to Trash.", {
+				sender,
+			}),
+			t("Block sender"),
+			true,
+			undefined,
+			page.company.signal,
+		);
+		if (!confirmed || page.company.signal.aborted) return;
+	}
+	page.ui.acting = `block:${sender}`;
+	page.ui.error = null;
+	page.redraw();
+	try {
+		if (block) {
+			const outcome = await reader.blockSender(sender, true);
+			page.ui.acting = null;
+			if (closeThread && page.ui.open === closeThread) page.ui.open = null;
+			const exactUndo = outcome.trashedThreads.length === outcome.trashedCount;
+			say(page, t("Blocked {sender}", { sender }), null, undefined, {
+				label: exactUndo ? t("Undo") : t("Unblock"),
+				run: () => {
+					void (async () => {
+						try {
+							await reader.unblockSender(sender);
+							if (exactUndo) {
+								for (let offset = 0; offset < outcome.trashedThreads.length; offset += 50) {
+									await reader.updateThreads(outcome.trashedThreads.slice(offset, offset + 50), "restore");
+								}
+								for (let offset = 0; offset < outcome.trashedArchivedThreads.length; offset += 50) {
+									await reader.updateThreads(
+										outcome.trashedArchivedThreads.slice(offset, offset + 50),
+										"archive",
+									);
+								}
+							}
+							say(page, t("Unblocked {sender}", { sender }), null);
+						} catch (error) {
+							page.ui.error = describeError(error);
+							page.redraw();
+						}
+					})();
+				},
+			});
+		} else {
+			await reader.unblockSender(sender);
+			page.ui.acting = null;
+			say(page, t("Unblocked {sender}", { sender }), null);
+		}
+	} catch (error) {
+		page.ui.acting = null;
+		page.ui.error = describeError(error);
+		page.redraw();
+	}
+}
+
 function threadLine(page: Page, summary: MailThreadSummary): HTMLElement {
 	const sent = page.ui.tab === "sent";
+	const inTrash = page.ui.tab === "trash" || Boolean(summary.trashedAt);
+	const inArchived = !inTrash && (page.ui.tab === "archived" || Boolean(summary.archivedAt));
+	const writable = canWrite(page);
+	const starred = summary.starred === true;
 	const agentId = summary.handledBy?.staffAgentId;
 	const agent = agentName(page, agentId, summary.handledBy?.name);
 	// A newest message that a member sent themself is theirs: their name and their picture, not an agent's.
@@ -1168,9 +1517,26 @@ function threadLine(page: Page, summary: MailThreadSummary): HTMLElement {
 	return h(
 		"li",
 		{
-			class: `mailbox-row${unread ? " is-unread" : ""}`,
+			class: `mailbox-row${unread ? " is-unread" : ""}${writable ? " has-tools" : ""}`,
 			onclick: wholeLine(() => openThread(page, summary.thread)),
 		},
+		writable
+			? h(
+					"button",
+					{
+						type: "button",
+						class: `mailbox-star${starred ? " is-starred" : ""}`,
+						"aria-label": starred ? t("Remove star") : t("Star"),
+						"aria-pressed": String(starred),
+						title: starred ? t("Remove star") : t("Star"),
+						onclick: (event: MouseEvent) => {
+							event.stopPropagation();
+							void runThreadAction(page, summary.thread, starred ? "unstar" : "star");
+						},
+					},
+					icon("star"),
+				)
+			: null,
 		h(
 			"button",
 			{
@@ -1184,6 +1550,42 @@ function threadLine(page: Page, summary: MailThreadSummary): HTMLElement {
 			who,
 			line,
 		),
+		writable
+			? h(
+					"span",
+					{ class: "mailbox-row-tools" },
+					inArchived
+						? h(
+								"button",
+								{
+									type: "button",
+									class: "mailbox-icon",
+									"aria-label": t("Move back to Inbox"),
+									title: t("Move back to Inbox"),
+									onclick: (event: MouseEvent) => {
+										event.stopPropagation();
+										void runThreadAction(page, summary.thread, "unarchive");
+									},
+								},
+								icon("restore"),
+							)
+						: null,
+					h(
+						"button",
+						{
+							type: "button",
+							class: "mailbox-icon",
+							"aria-label": inTrash ? t("Restore to Inbox") : t("Move to Trash"),
+							title: inTrash ? t("Restore to Inbox") : t("Move to Trash"),
+							onclick: (event: MouseEvent) => {
+								event.stopPropagation();
+								void runThreadAction(page, summary.thread, inTrash ? "restore" : "trash");
+							},
+						},
+						icon(inTrash ? "restore" : "trash"),
+					),
+				)
+			: null,
 		h("span", { class: "mailbox-actions" }),
 		member
 			? h(
@@ -1360,34 +1762,183 @@ function initials(name: string): string {
 		.toLocaleUpperCase(presentationLocale());
 }
 
-function threadView(page: Page, thread: string): HTMLElement {
-	const { company, ui } = page;
-	const read = company.store.get().mail?.threads[thread];
-	const summary = mailSummary(company, thread);
+function threadEnvKey(page: Page): string {
+	return JSON.stringify([
+		page.profileId,
+		controllerKey(page.company),
+		page.company.userId,
+		presentationLocale(),
+		presentationTimeZone(),
+		new Date().toDateString(),
+		page.ui.tab,
+		page.ui.open,
+		canWrite(page),
+	]);
+}
+
+function threadChrome(page: Page, thread: string, summary: MailThreadSummary | undefined): [HTMLElement, HTMLElement] {
+	const { ui } = page;
 	const handler = summary?.handledBy?.staffAgentId;
 	const account = summary?.account;
 	const title = account
 		? h("h1", null, `${t("Account mail")} · ${accountSite(account)}`)
 		: outside(summary?.subject || t("(no subject)"), "h1");
+	const backLabel =
+		ui.tab === "sent"
+			? t("Back to Sent")
+			: ui.tab === "starred"
+				? t("Back to Starred")
+				: ui.tab === "archived"
+					? t("Back to Archived")
+					: ui.tab === "trash"
+						? t("Back to Trash")
+						: t("Back to Inbox");
 	const back = h(
 		"button",
 		{
 			type: "button",
 			class: "mailbox-icon",
-			"aria-label": ui.tab === "sent" ? t("Back to Sent") : t("Back to Inbox"),
+			"aria-label": backLabel,
 			"data-focus-key": "back",
 			onclick: () => {
 				ui.open = null;
+				ui.blockedLink = null;
 				page.redraw(`row:${thread}`);
 			},
 		},
 		icon("back"),
 	);
-	const parts: (HTMLElement | null)[] = [
+	const read = page.company.store.get().mail?.threads[thread];
+	const readyThread = read?.status === "ready" ? read.thread : undefined;
+	const starred = readyThread?.starred ?? summary?.starred ?? false;
+	const trashed = Boolean(readyThread?.trashedAt ?? summary?.trashedAt);
+	const archived = Boolean(readyThread?.archivedAt ?? summary?.archivedAt);
+	const senderBlocked = readyThread?.senderBlocked === true;
+	const unsubscribe = !account ? readyThread?.unsubscribe : undefined;
+	const browserUnsubscribeUrl =
+		ui.unsubscribeLinks[thread] ?? (unsubscribe?.status === "browser_required" ? unsubscribe.webUrl : undefined);
+	const receivedFromAddress = [...(readyThread?.messages ?? [])]
+		.reverse()
+		.find((message) => message.kind === "received" && message.fromAddress)?.fromAddress;
+	const senderAddress = !account
+		? (receivedFromAddress ?? (summary?.direction === "received" ? summary.fromAddress : undefined))
+		: undefined;
+	const actingHere = ui.acting !== null;
+	const toolbarActions =
+		canWrite(page) && (readyThread || summary)
+			? h(
+					"div",
+					{ class: "mailbox-toolbar-actions" },
+					h(
+						"button",
+						{
+							type: "button",
+							class: `mailbox-icon mailbox-star${starred ? " is-starred" : ""}`,
+							"aria-label": starred ? t("Remove star") : t("Star"),
+							"aria-pressed": String(starred),
+							title: starred ? t("Remove star") : t("Star"),
+							onclick: () => void runThreadAction(page, thread, starred ? "unstar" : "star"),
+						},
+						icon("star"),
+					),
+					!trashed
+						? h(
+								"button",
+								{
+									type: "button",
+									class: "mailbox-icon",
+									"aria-label": archived ? t("Move back to Inbox") : t("Archive"),
+									title: archived ? t("Move back to Inbox") : t("Archive"),
+									onclick: () =>
+										void runThreadAction(page, thread, archived ? "unarchive" : "archive", {
+											closeAfter: !archived,
+										}),
+								},
+								icon(archived ? "restore" : "archive"),
+							)
+						: null,
+					h(
+						"button",
+						{
+							type: "button",
+							class: "mailbox-icon",
+							"aria-label": trashed ? t("Restore to Inbox") : t("Move to Trash"),
+							title: trashed ? t("Restore to Inbox") : t("Move to Trash"),
+							onclick: () =>
+								void runThreadAction(page, thread, trashed ? "restore" : "trash", { closeAfter: !trashed }),
+						},
+						icon(trashed ? "restore" : "trash"),
+					),
+					browserUnsubscribeUrl
+						? h(
+								"a",
+								{
+									href: browserUnsubscribeUrl,
+									target: "_blank",
+									rel: "noopener noreferrer",
+									class: "mailbox-text",
+									title: t("Opens the sender's unsubscribe page"),
+								},
+								icon("external"),
+								t("Open unsubscribe page"),
+							)
+						: unsubscribe
+							? unsubscribe.status === "queued" || unsubscribe.status === "succeeded"
+								? h("span", { class: "mailbox-unsubscribe-status" }, t("Unsubscribed"))
+								: unsubscribe.oneClick || unsubscribe.mailto
+									? h(
+											"button",
+											{
+												type: "button",
+												class: "mailbox-text",
+												disabled: actingHere,
+												onclick: () => void runUnsubscribe(page, thread, unsubscribe.deliveryId),
+											},
+											icon("unsubscribe"),
+											ui.acting === `unsub:${thread}` ? t("Unsubscribing…") : t("Unsubscribe"),
+										)
+									: unsubscribe.webUrl
+										? h(
+												"a",
+												{
+													href: unsubscribe.webUrl,
+													target: "_blank",
+													rel: "noopener noreferrer",
+													class: "mailbox-text",
+													title: t("Opens the sender's unsubscribe page"),
+												},
+												icon("unsubscribe"),
+												t("Unsubscribe"),
+											)
+										: null
+							: null,
+					senderAddress
+						? h(
+								"button",
+								{
+									type: "button",
+									class: "mailbox-text is-quiet",
+									disabled: actingHere,
+									title: senderBlocked ? t("Unblock sender") : t("Block {sender}", { sender: senderAddress }),
+									onclick: () =>
+										void runBlockSender(
+											page,
+											senderAddress,
+											!senderBlocked,
+											senderBlocked ? undefined : thread,
+										),
+								},
+								icon("ban"),
+								senderBlocked ? t("Unblock sender") : t("Block sender"),
+							)
+						: null,
+				)
+			: null;
+	return [
 		h(
 			"div",
 			{ class: "mailbox-toolbar" },
-			back,
+			h("div", { class: "mailbox-toolbar-group" }, back, toolbarActions),
 			handler
 				? h(
 						"span",
@@ -1404,6 +1955,34 @@ function threadView(page: Page, thread: string): HTMLElement {
 			summary ? h("span", { class: "mailbox-label" }, summary.address) : null,
 		),
 	];
+}
+
+function olderMessagesBar(page: Page, thread: string, older: "idle" | "loading" | "error"): HTMLElement {
+	const loading = older === "loading";
+	return h(
+		"div",
+		{ class: "mailbox-older" },
+		older === "error" ? h("p", { role: "alert" }, t("Older messages can't be read.")) : null,
+		h(
+			"button",
+			{
+				type: "button",
+				class: "mailbox-text",
+				disabled: loading,
+				"aria-busy": loading ? "true" : null,
+				"data-focus-key": "older-messages",
+				onclick: () => CompanyMail.of(page.company)?.olderMessages(thread),
+			},
+			loading ? t("Reading older messages") : t("Show older messages"),
+		),
+	);
+}
+
+function threadView(page: Page, thread: string, usedFrames: Set<string>, usedTexts: Set<string>): HTMLElement {
+	const { company } = page;
+	const read = company.store.get().mail?.threads[thread];
+	const summary = mailSummary(company, thread);
+	const parts: (HTMLElement | null)[] = [...threadChrome(page, thread, summary)];
 	if (read === undefined) parts.push(spinner(t("Reading the email")));
 	else if (read.status === "gone")
 		parts.push(h("p", { class: "mailbox-none" }, t("This email thread is no longer here.")));
@@ -1421,39 +2000,361 @@ function threadView(page: Page, thread: string): HTMLElement {
 		);
 	else {
 		const shown = read.thread;
-		const loading = read.older === "loading";
-		if (shown.more)
-			parts.push(
-				h(
-					"div",
-					{ class: "mailbox-older" },
-					read.older === "error" ? h("p", { role: "alert" }, t("Older messages can't be read.")) : null,
-					h(
-						"button",
-						{
-							type: "button",
-							class: "mailbox-text",
-							disabled: loading,
-							"aria-busy": loading ? "true" : null,
-							"data-focus-key": "older-messages",
-							onclick: () => CompanyMail.of(company)?.olderMessages(thread),
-						},
-						loading ? t("Reading older messages") : t("Show older messages"),
-					),
-				),
-			);
+		if (shown.more) parts.push(olderMessagesBar(page, thread, read.older));
 		const last = shown.messages.at(-1);
 		parts.push(
 			h(
 				"ol",
 				{ class: "mailbox-messages" },
-				...shown.messages.map((message) => messageItem(page, thread, message, message === last, summary)),
+				...shown.messages.map((message) =>
+					messageItem(page, thread, message, message === last, summary, usedFrames, usedTexts),
+				),
 			),
 			...shown.waiting.map((send) => draftItem(page, thread, send)),
 			replyArea(page, thread, summary, last),
 		);
 	}
-	return h("div", { class: "mailbox-thread" }, ...parts);
+	return h("div", { class: "mailbox-thread", "data-thread": thread, "data-patch-env": threadEnvKey(page) }, ...parts);
+}
+
+function messageSigs(
+	page: Page,
+	thread: string,
+	message: MailMessage,
+	newest: boolean,
+	summary: MailThreadSummary | undefined,
+): {
+	readonly key: string;
+	readonly open: boolean;
+	readonly sig: string;
+	readonly htmlFrameSig: string | null;
+} {
+	const { ui, company } = page;
+	const key = messageKey(thread, message);
+	const open = ui.expanded[key] ?? newest;
+	const blockedHref = ui.blockedLink?.message === key ? ui.blockedLink.href : null;
+	const state = company.store.get();
+	const base = [
+		key,
+		open,
+		cachedJson(message),
+		summary?.address ?? null,
+		cachedStaffJson(state.staff),
+		cachedTeamMembersJson(state.team?.members),
+	];
+	const sig = JSON.stringify([...base, blockedHref]);
+	const htmlFrameSig =
+		open && message.kind === "received" && !message.account && message.html ? JSON.stringify(base) : null;
+	return { key, open, sig, htmlFrameSig };
+}
+
+function htmlBars(page: Page, key: string): HTMLElement[] {
+	const { ui } = page;
+	const blocked = ui.blockedLink?.message === key ? ui.blockedLink : null;
+	if (!blocked) return [];
+	return [
+		h(
+			"div",
+			{ class: "mailbox-html-bar" },
+			h(
+				"a",
+				{
+					class: "mailbox-text",
+					href: blocked.href,
+					target: "_blank",
+					rel: "noopener noreferrer",
+					onclick: () => {
+						ui.blockedLink = null;
+						page.redraw();
+					},
+				},
+				t("Open link"),
+			),
+			h("span", { class: "mailbox-muted mailbox-link-url" }, blocked.href),
+		),
+	];
+}
+
+function patchOpenThread(container: HTMLElement, page: Page, key: string, targetFocus: string | undefined): boolean {
+	const root = container.firstElementChild;
+	if (!(root instanceof HTMLElement) || !root.matches(".mailbox")) return false;
+	if (root.dataset.interface !== page.name || root.dataset.profile !== page.profileId) return false;
+	const { ui, company } = page;
+	if (ui.open === null || ui.letter !== null) return false;
+	const mail = company.store.get().mail;
+	if (!mail || !mailShown(mail)) return false;
+	const read = mail.threads[ui.open];
+	if (!read || read.status !== "ready") return false;
+	const threadEl = root.querySelector<HTMLElement>(".mailbox-thread");
+	if (!threadEl || threadEl.dataset.thread !== ui.open || threadEl.dataset.patchEnv !== threadEnvKey(page))
+		return false;
+	const listEl = threadEl.querySelector<HTMLOListElement>(".mailbox-messages");
+	if (!listEl) return false;
+	const existingFrames = mailFrames.get(ui);
+	if (
+		!existingFrames ||
+		![...existingFrames.values()].some((entry) => entry.frame.frame.isConnected && listEl.contains(entry.frame.frame))
+	)
+		return false;
+
+	const active = document.activeElement;
+	const focused = active instanceof HTMLElement && container.contains(active) ? active : null;
+	const focusKey = focused?.dataset.focusKey;
+	const caret =
+		active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement
+			? ([active.selectionStart, active.selectionEnd] as const)
+			: undefined;
+	const savedScrolls = new Map(
+		[...root.querySelectorAll<HTMLElement>("[data-scroll-key]")].map((each) => [
+			each.dataset.scrollKey,
+			each.scrollTop,
+		]),
+	);
+
+	root.classList.add("is-settled");
+	const writing = ui.writing && canWrite(page);
+	root.classList.toggle("is-writing", writing);
+
+	const oldSide = root.querySelector(":scope > .mailbox-frame > .mailbox-side");
+	oldSide?.replaceWith(side(page));
+
+	const mainEl = root.querySelector<HTMLElement>(":scope > .mailbox-frame > .mailbox-main");
+	const scrollEl = mainEl?.querySelector<HTMLElement>(":scope > .mailbox-scroll");
+	if (mainEl && scrollEl) {
+		const oldNotice = mainEl.querySelector(":scope > .notice");
+		if (ui.error) {
+			const nextNotice = notice("danger", ui.error);
+			if (oldNotice) oldNotice.replaceWith(nextNotice);
+			else scrollEl.before(nextNotice);
+		} else {
+			oldNotice?.remove();
+		}
+	}
+
+	const summary = mailSummary(company, ui.open);
+	const [nextToolbar, nextHead] = threadChrome(page, ui.open, summary);
+	threadEl.querySelector(":scope > .mailbox-toolbar")?.replaceWith(nextToolbar);
+	threadEl.querySelector(":scope > .mailbox-thread-head")?.replaceWith(nextHead);
+
+	const oldOlder = threadEl.querySelector(":scope > .mailbox-older");
+	if (read.thread.more) {
+		const nextOlder = olderMessagesBar(page, ui.open, read.older);
+		if (oldOlder) oldOlder.replaceWith(nextOlder);
+		else listEl.before(nextOlder);
+	} else {
+		oldOlder?.remove();
+	}
+
+	const existingByKey = new Map<string, HTMLLIElement>();
+	for (const child of [...listEl.children]) {
+		if (child instanceof HTMLLIElement && child.dataset.messageKey) {
+			existingByKey.set(child.dataset.messageKey, child);
+		}
+	}
+	const usedFrames = new Set<string>();
+	const usedTexts = new Set<string>();
+	const last = read.thread.messages.at(-1);
+	const desired: HTMLLIElement[] = [];
+	for (const message of read.thread.messages) {
+		const newest = message === last;
+		const { key: msgKey, open, sig, htmlFrameSig } = messageSigs(page, ui.open, message, newest, summary);
+		const existing = existingByKey.get(msgKey);
+		if (existing && existing.dataset.messageSig === sig) {
+			if (open && message.kind === "received" && message.html) {
+				const frameEntry = existingFrames.get(msgKey);
+				if (frameEntry && frameEntry.html === message.html) {
+					frameEntry.page = page;
+					usedFrames.add(msgKey);
+				}
+			}
+			if (!open && message.kind === "received" && message.html && !message.text?.trim()) {
+				usedTexts.add(msgKey);
+			}
+			desired.push(existing);
+			continue;
+		}
+		if (
+			existing &&
+			htmlFrameSig &&
+			existing.dataset.htmlFrameSig === htmlFrameSig &&
+			message.kind === "received" &&
+			message.html
+		) {
+			const frameEntry = mailFrameFor(page, msgKey, message.html, usedFrames);
+			const barsHost = existing.querySelector<HTMLElement>(".mailbox-html-bars");
+			if (frameEntry && barsHost && existing.contains(frameEntry.frame.frame)) {
+				replace(barsHost, ...htmlBars(page, msgKey));
+				existing.dataset.messageSig = sig;
+				desired.push(existing);
+				continue;
+			}
+		}
+		desired.push(messageItem(page, ui.open, message, newest, summary, usedFrames, usedTexts) as HTMLLIElement);
+	}
+	const desiredSet = new Set<Element>(desired);
+	for (const child of [...listEl.children]) {
+		if (!desiredSet.has(child)) child.remove();
+	}
+	let nextSibling: HTMLLIElement | null = null;
+	for (let index = desired.length - 1; index >= 0; index -= 1) {
+		const node = desired[index]!;
+		if (node.parentElement !== listEl || node.nextElementSibling !== nextSibling) {
+			if (nextSibling) nextSibling.before(node);
+			else listEl.append(node);
+		}
+		nextSibling = node;
+	}
+
+	const hadReply = threadEl.querySelector(":scope > .mailbox-reply") !== null;
+	while (listEl.nextElementSibling) listEl.nextElementSibling.remove();
+	for (const send of read.thread.waiting) threadEl.append(draftItem(page, ui.open, send));
+	const nextReply = replyArea(page, ui.open, summary, last);
+	if (nextReply) {
+		if (hadReply && nextReply.matches(".mailbox-reply")) nextReply.classList.add("is-settled");
+		threadEl.append(nextReply);
+	}
+
+	const oldWrite = root.querySelector(":scope > .mailbox-write-panel");
+	if (writing) {
+		const nextWrite = writePanel(page);
+		if (oldWrite) {
+			nextWrite.classList.add("is-settled");
+			oldWrite.replaceWith(nextWrite);
+		} else {
+			const oldToastNode = root.querySelector(":scope > .mailbox-toast");
+			if (oldToastNode) oldToastNode.before(nextWrite);
+			else root.append(nextWrite);
+		}
+	} else {
+		oldWrite?.remove();
+	}
+
+	const oldToast = root.querySelector(":scope > .mailbox-toast");
+	if (ui.toast) {
+		const nextToast = toast(page, ui.toast);
+		if (oldToast?.textContent === nextToast.textContent) nextToast.classList.add("is-settled");
+		if (oldToast) oldToast.replaceWith(nextToast);
+		else root.append(nextToast);
+	} else {
+		oldToast?.remove();
+	}
+
+	pruneMailCaches(ui, usedFrames, usedTexts);
+	shownKey(container, key);
+
+	const findControl = (named: string | undefined) =>
+		named === undefined
+			? undefined
+			: [...container.querySelectorAll<HTMLElement>("[data-focus-key]")].find(
+					(each) => each.dataset.focusKey === named,
+				);
+	const again = findControl(targetFocus) ?? (focused && !focused.isConnected ? findControl(focusKey) : undefined);
+	if (again) {
+		again.focus({ preventScroll: true });
+		const field = again instanceof HTMLInputElement || again instanceof HTMLTextAreaElement ? again : undefined;
+		if (field && again.dataset.focusKey === focusKey && caret && field === document.activeElement) {
+			field.setSelectionRange(caret[0], caret[1]);
+		}
+	}
+	for (const each of root.querySelectorAll<HTMLElement>("[data-scroll-key]")) {
+		const top = savedScrolls.get(each.dataset.scrollKey);
+		if (top !== undefined) each.scrollTop = top;
+	}
+	return true;
+}
+
+function openMailLink(page: Page, key: string, href: string): void {
+	const { ui } = page;
+	let parsed: URL;
+	try {
+		parsed = new URL(href);
+	} catch {
+		return;
+	}
+	if (parsed.protocol === "mailto:") {
+		if (!canWrite(page) || (page.company.store.get().mail?.addresses.length ?? 0) === 0) return;
+		let decoded: string;
+		try {
+			decoded = decodeURIComponent(parsed.pathname);
+		} catch {
+			return;
+		}
+		const addresses = decoded
+			.split(",")
+			.map((part) => part.trim())
+			.filter(isAddress);
+		if (!addresses.length) return;
+		const subject =
+			parsed.searchParams
+				.get("subject")
+				?.replace(/[\p{Cc}\s]+/gu, " ")
+				.trim()
+				.slice(0, 200) ?? "";
+		const body = parsed.searchParams.get("body")?.slice(0, 20_000) ?? "";
+		const emptyDraft = !ui.busy && isMailDraftEmpty(ui.write);
+		if (emptyDraft) {
+			ui.write = {
+				...newDraft(),
+				to: { chips: [...new Set(addresses)].slice(0, MOST_RECIPIENTS), typed: "" },
+				subject,
+				text: body,
+			};
+			ui.writing = true;
+			ui.blockedLink = null;
+			page.redraw(subject ? "write-text" : "write-subject");
+			return;
+		}
+		ui.writing = true;
+		ui.blockedLink = { message: key, href: parsed.href };
+		page.redraw("write-to");
+		return;
+	}
+	if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return;
+	const tab = window.open(parsed.href, "_blank");
+	if (tab) {
+		tab.opener = null;
+		if (ui.blockedLink?.message === key) {
+			ui.blockedLink = null;
+			page.redraw();
+		}
+		return;
+	}
+	ui.blockedLink = { message: key, href: parsed.href };
+	page.redraw();
+}
+
+function mailFrameFor(page: Page, key: string, html: string, usedFrames: Set<string>): MailFrameEntry | null {
+	const { ui } = page;
+	let frames = mailFrames.get(ui);
+	if (!frames) {
+		frames = new Map();
+		mailFrames.set(ui, frames);
+	}
+	const existing = frames.get(key);
+	if (existing && existing.html === html) {
+		existing.page = page;
+		if (!existing.sanitized.hasContent) return null;
+		usedFrames.add(key);
+		return existing;
+	}
+	existing?.frame.dispose();
+	frames.delete(key);
+	const sanitized = sanitizeMailHtml(html, { allowRemoteImages: true });
+	if (!sanitized.hasContent) return null;
+	let entry: MailFrameEntry;
+	const frame = new MailFrame(sanitized, t("From outside the company"), {
+		onOpen: (href) => openMailLink(entry.page, key, href),
+		onEscape: () => {
+			if (entry.page.ui.writing) {
+				entry.page.ui.writing = false;
+				entry.page.redraw("write");
+			}
+		},
+	});
+	entry = { html, sanitized, frame, page };
+	frames.set(key, entry);
+	usedFrames.add(key);
+	return entry;
 }
 
 function senderOf(message: MailMessage): string {
@@ -1468,15 +2369,18 @@ function messageItem(
 	message: MailMessage,
 	newest: boolean,
 	summary: MailThreadSummary | undefined,
+	usedFrames: Set<string>,
+	usedTexts: Set<string>,
 ): HTMLElement {
 	const { ui } = page;
+	const { key, open, sig, htmlFrameSig } = messageSigs(page, thread, message, newest, summary);
 	const received = message.kind === "received";
 	if (received && message.account) {
 		const account = message.account;
 		const used = account.unknown ? undefined : account.lastUsedBy;
 		return h(
 			"li",
-			{ class: "mailbox-message is-account" },
+			{ class: "mailbox-message is-account", "data-message-key": key, "data-message-sig": sig },
 			h("span", { class: "mailbox-lock", "aria-hidden": "true" }, icon("lock")),
 			h(
 				"span",
@@ -1490,13 +2394,10 @@ function messageItem(
 			h("time", { class: "mailbox-time", datetime: message.at }, when(message.at)),
 		);
 	}
-	const key = messageKey(thread, message);
-	const open = ui.expanded[key] ?? newest;
 	const toggle = () => {
 		ui.expanded = { ...ui.expanded, [key]: !open };
 		page.redraw(`message:${key}`);
 	};
-	// An email a member sent themself is theirs: no agent wrote it.
 	const member = received ? undefined : message.member;
 	const agentId = received ? undefined : message.staffAgent?.staffAgentId;
 	const agent = received ? "" : agentName(page, agentId, message.staffAgent?.name);
@@ -1512,11 +2413,13 @@ function messageItem(
 			? memberFace(page, member)
 			: figure(page, agentId, message.staffAgent?.name, 40);
 	const text = message.text ?? "";
-	const flat = text.replace(/\s+/g, " ").trim();
-	if (!open)
+	const html = received ? (message.html ?? "") : "";
+	if (!open) {
+		const flatSource = text.trim() ? text : html ? cachedHtmlText(ui, key, html, usedTexts) : "";
+		const flat = flatSource.replace(/\s+/g, " ").trim();
 		return h(
 			"li",
-			{ class: "mailbox-message is-folded" },
+			{ class: "mailbox-message is-folded", "data-message-key": key, "data-message-sig": sig },
 			h(
 				"button",
 				{
@@ -1532,6 +2435,7 @@ function messageItem(
 				h("time", { class: "mailbox-time", datetime: message.at }, when(message.at)),
 			),
 		);
+	}
 	const status = received
 		? null
 		: message.status === "sent"
@@ -1541,16 +2445,24 @@ function messageItem(
 				: message.status === "cancelled"
 					? h("span", { class: "mailbox-status is-failed" }, t("Cancelled"))
 					: h("span", { class: "mailbox-status" }, t("Sending"));
+	const htmlEntry = received && html ? mailFrameFor(page, key, html, usedFrames) : null;
+	const showHtml = htmlEntry !== null;
+	const truncated = showHtml ? received && message.htmlTruncated : received && message.textTruncated;
 	const notes = [
 		received && message.automated ? t("Automated email") : null,
-		received && message.textTruncated ? t("This email is longer; only its start is shown.") : null,
+		truncated ? t("This email is longer; only its start is shown.") : null,
 		message.textCleared ? t("This email's text is no longer kept.") : null,
 	].filter((note): note is string => note !== null);
 	const files = message.attachments.map((attachment) => attachment.filename).join(", ");
 	const to = received ? summary?.address : message.to.join(", ");
 	return h(
 		"li",
-		{ class: "mailbox-message" },
+		{
+			class: "mailbox-message",
+			"data-message-key": key,
+			"data-message-sig": sig,
+			...(showHtml && htmlFrameSig ? { "data-html-frame-sig": htmlFrameSig } : {}),
+		},
 		avatar,
 		h(
 			"div",
@@ -1579,11 +2491,14 @@ function messageItem(
 				h("span", { class: "mailbox-when" }, status, h("time", { datetime: message.at }, fmtTime(message.at))),
 			),
 			notes.length ? h("p", { class: "mailbox-note" }, notes.join(" ")) : null,
-			text
-				? received
-					? outside(text, "p", "mailbox-text-body")
-					: h("p", { class: "mailbox-text-body" }, text)
-				: null,
+			showHtml ? h("div", { class: "mailbox-html-bars" }, ...htmlBars(page, key)) : null,
+			showHtml
+				? h("div", { class: "mailbox-html-body", title: t("From outside the company") }, htmlEntry.frame.frame)
+				: text
+					? received
+						? outside(text, "p", "mailbox-text-body")
+						: h("p", { class: "mailbox-text-body" }, text)
+					: null,
 			files
 				? h("p", { class: "mailbox-files" }, icon("attach"), received ? outside(files) : h("span", null, files))
 				: null,
@@ -1662,6 +2577,7 @@ function openLetter(page: Page, folder: string): void {
 	page.ui.letter = folder;
 	page.ui.open = null;
 	page.ui.note = "";
+	page.ui.blockedLink = null;
 	page.redraw("back");
 }
 
@@ -1976,15 +2892,470 @@ function digitalPostAddress(page: Page, agents: readonly HostedStaffAgent[]): HT
 	);
 }
 
+const googleMark = () =>
+	h("img", { class: "mailbox-google-mark", src: "./assets/provider-gmail.svg", alt: "", width: 16, height: 16 });
+
+const count = (value: number) => new Intl.NumberFormat(presentationLocale()).format(value);
+
+let googleReturn: HostedConnectorReturn | undefined;
+export function noteGoogleMailReturn(outcome: HostedConnectorReturn | undefined): void {
+	googleReturn =
+		outcome?.connector === "gmail" && (outcome.signIn.target === undefined || outcome.signIn.target === "mailbox")
+			? outcome
+			: undefined;
+}
+
+const GOOGLE_REFUSALS = [
+	"address_taken",
+	"wrong_account",
+	"declined",
+	"expired",
+	"not_allowed",
+	"browser_mismatch",
+	"state_unknown",
+] as const;
+const OWNERS_ONLY = "Only founders and admins can add, pause or remove them.";
+
+function refusalOf(error: unknown): string | undefined {
+	const reason = (error as { reason?: unknown } | undefined)?.reason;
+	if (typeof reason === "string") return reason;
+	if (!(error instanceof CloudRpcError)) return undefined;
+	const said = [error.message, error.details, error.hint].join(" ");
+	const matched = GOOGLE_REFUSALS.find((code) => said.includes(code));
+	if (matched) return matched;
+	if (error.code === "42501") return "not_allowed";
+	if (error.code === "54000") return "limit_reached";
+	if (error.code === "0A000") return "mail_unavailable";
+	return undefined;
+}
+
+function refusedAddress(error: unknown): string | undefined {
+	const address = (error as { address?: unknown } | undefined)?.address;
+	return typeof address === "string" && address ? address : undefined;
+}
+
+function googleRefusal(reason: unknown, expected?: string): string {
+	switch (reason) {
+		case "wrong_account":
+			return expected
+				? t("Sign in with {address}.", { address: expected })
+				: t("Sign in with the Google account this address belongs to.");
+		case "not_allowed":
+			return t(OWNERS_ONLY);
+		case "declined":
+			return t("Google was not given access. Nothing was brought in.");
+		case "expired":
+			return t("The sign-in took too long. Try again.");
+		case "browser_mismatch":
+			return t("The sign-in was finished in another browser. Start it again here.");
+		case "state_unknown":
+			return t("This sign-in link is no longer valid. Try again.");
+		case "address_taken":
+			return t("This address is already brought in by another company.");
+		case "limit_reached":
+			return t("This company has reached its address limit. Remove an address first.");
+		case "connection_unavailable":
+			return t("This Google connection can no longer be used here. Sign in with Google instead.");
+		case "mail_unavailable":
+			return t("Company mail is not set up yet.");
+		default:
+			return t("Google mail could not be brought in. Try again.");
+	}
+}
+
+async function readExistingGoogle(page: Page): Promise<void> {
+	const views = manageViews.get(page.ui);
+	const existing = views?.calls.google?.existing;
+	if (!views || !existing) return;
+	const kept = views.existingGoogle;
+	const reading = ++kept.reading;
+	kept.at = Date.now();
+	try {
+		const list = await existing(page.company.signal);
+		if (kept.reading !== reading || page.company.signal.aborted) return;
+		const refused = refusedExistingGoogle.get(page.company);
+		kept.list = refused ? list.filter((account) => !refused.has(account.secretId)) : list;
+	} catch {
+		return;
+	}
+	page.redraw();
+}
+
+async function finishGoogle(page: Page): Promise<void> {
+	const outcome = googleReturn;
+	const views = page.options.manage ? manageOf(page) : null;
+	const google = views?.calls.google;
+	if (!outcome || !google) return;
+	googleReturn = undefined;
+	const { company, ui } = page;
+	ui.open = null;
+	ui.letter = null;
+	try {
+		if (outcome.connection === "failed") throw Object.assign(new Error("refused"), { reason: outcome.reason });
+		await google.finish(outcome, company.signal);
+		if (company.signal.aborted) return;
+		ui.tab = "inbox";
+		ui.google = "closed";
+		ui.googleError = null;
+	} catch (error) {
+		if (company.signal.aborted) return;
+		ui.tab = "addresses";
+		ui.google = "open";
+		ui.googleError = googleRefusal(refusalOf(error), refusedAddress(error));
+	}
+	page.redraw();
+	views.hooks.refresh();
+	void readExistingGoogle(page);
+	await CompanyMail.of(company)?.reread();
+}
+
+async function startGoogle(page: Page, google: GoogleMailboxCalls): Promise<void> {
+	const { company, ui } = page;
+	ui.google = "starting";
+	ui.googleError = null;
+	page.redraw("google-sign-in");
+	try {
+		const url = await google.begin(company.signal);
+		if (company.signal.aborted) return;
+		google.go(url);
+	} catch (error) {
+		if (company.signal.aborted) return;
+		ui.google = "open";
+		ui.googleError = startRefusal(error);
+		page.redraw("google-sign-in");
+	}
+}
+
+async function connectExistingGoogle(page: Page, google: GoogleMailboxCalls, secretId: string): Promise<void> {
+	if (!google.connectExisting) return;
+	const { company, ui } = page;
+	ui.googleLinking = secretId;
+	ui.googleError = null;
+	page.redraw(`google-existing:${secretId}`);
+	try {
+		await google.connectExisting(secretId, company.signal);
+		if (company.signal.aborted) return;
+		ui.googleLinking = null;
+		ui.google = "closed";
+		ui.googleError = null;
+		ui.tab = "inbox";
+		ui.open = null;
+		ui.letter = null;
+		page.redraw();
+		manageViews.get(ui)?.hooks.refresh();
+		void readExistingGoogle(page);
+		await CompanyMail.of(company)?.reread();
+	} catch (error) {
+		if (company.signal.aborted) return;
+		ui.googleLinking = null;
+		const reason =
+			refusalOf(error) ??
+			(error instanceof CloudRpcError && error.code === "22023" ? "connection_unavailable" : undefined);
+		ui.googleError = googleRefusal(reason, refusedAddress(error));
+		if (reason === "connection_unavailable") {
+			refusedGoogleSet(company).add(secretId);
+			const kept = manageViews.get(ui)?.existingGoogle;
+			if (kept?.list) kept.list = kept.list.filter((account) => account.secretId !== secretId);
+			ui.google = "open";
+			page.redraw("google-sign-in");
+			return;
+		}
+		page.redraw(`google-existing:${secretId}`);
+	}
+}
+
+function startRefusal(error: unknown): string {
+	const reason = refusalOf(error);
+	if (reason === "not_allowed" || reason === "limit_reached" || reason === "mail_unavailable") {
+		return googleRefusal(reason);
+	}
+	return t("The sign-in at Google could not be started. Try again.");
+}
+
+function addressOf(page: Page, hook: EventHook): MailAddress | undefined {
+	const email = hook.email?.toLowerCase();
+	if (!email) return undefined;
+	return page.company.store.get().mail?.addresses.find((address) => address.address.toLowerCase() === email);
+}
+
+function googleOf(page: Page, hook: EventHook): GoogleMail | undefined {
+	return addressOf(page, hook)?.google;
+}
+
+function googleState(google: GoogleMail): string | null {
+	if (google.state === "paused") return t("Paused");
+	if (google.state === "live" && google.capped)
+		return t("The newest {count} messages are here.", { count: count(GOOGLE_FIRST_IMPORT_LIMIT) });
+	return null;
+}
+
+function googleAction(page: Page, calls: MailboxManage, hook: EventHook): HookAction | null {
+	const google = googleOf(page, hook);
+	const client = calls.google;
+	if (!google || !client) return null;
+	if (google.state === "sign_in_again")
+		return {
+			label: t("Sign in"),
+			pill: true,
+			failed: startRefusal,
+			run: async (signal) => {
+				const url = await client.begin(signal, addressOf(page, hook)?.hookId ?? hook.id);
+				if (!signal.aborted) client.go(url);
+			},
+		};
+	if (hook.status === "paused") return null;
+	const paused = google.state === "paused";
+	return {
+		label: paused ? t("Resume") : t("Pause"),
+		failed: (error) =>
+			refusalOf(error) === "not_allowed" ? t(OWNERS_ONLY) : t("It could not be changed. Try again."),
+		run: (signal) => client.pause(addressOf(page, hook)?.hookId ?? hook.id, !paused, signal),
+	};
+}
+
+function googleRow(page: Page): HTMLElement | null {
+	const { company, ui } = page;
+	const state = company.store.get();
+	const views = manageViews.get(ui);
+	const google = views?.calls.google;
+	if (state.team?.capabilities.authorize !== true || !google) return null;
+	const open = ui.google !== "closed";
+	const busy = ui.google === "starting" || ui.googleLinking !== null;
+	const listed = new Set((state.mail?.addresses ?? []).map((address) => address.address.toLowerCase()));
+	const refused = refusedExistingGoogle.get(company);
+	const seen = new Set<string>();
+	const existing = google.connectExisting
+		? (views?.existingGoogle.list ?? []).filter((account) => {
+				if (refused?.has(account.secretId)) return false;
+				const lower = account.address.toLowerCase();
+				if (listed.has(lower) || seen.has(lower)) return false;
+				seen.add(lower);
+				return true;
+			})
+		: [];
+	return h(
+		"li",
+		{ class: "mailbox-address is-google" },
+		h(
+			"div",
+			{ class: "mailbox-address-row" },
+			h(
+				"span",
+				{ class: "mailbox-address-name" },
+				h("strong", null, googleMark(), t("Mail at Google")),
+				h("span", { class: "mailbox-muted" }, t("Bring your mail in. It stays at Google too.")),
+			),
+			open
+				? h(
+						"button",
+						{
+							type: "button",
+							class: "mailbox-text is-quiet",
+							"aria-expanded": "true",
+							"aria-controls": "mailbox-google-open",
+							disabled: busy,
+							"data-focus-key": "google",
+							onclick: () => {
+								ui.google = "closed";
+								ui.googleError = null;
+								page.redraw("google");
+							},
+						},
+						t("Cancel"),
+					)
+				: h(
+						"button",
+						{
+							type: "button",
+							class: "mailbox-answer",
+							"aria-expanded": "false",
+							disabled: busy,
+							"data-focus-key": "google",
+							onclick: () => {
+								ui.google = "open";
+								page.redraw("google-sign-in");
+							},
+						},
+						t("Connect Google"),
+					),
+		),
+		existing.length
+			? h(
+					"div",
+					{ class: "mailbox-google-existing" },
+					...existing.map((account) =>
+						h(
+							"div",
+							{ class: "mailbox-google-existing-item" },
+							h(
+								"p",
+								null,
+								t(
+									"{address} is connected in Company connections. Everyone in the company and your agents can read this mail.",
+									{ address: account.address },
+								),
+							),
+							h(
+								"button",
+								{
+									type: "button",
+									class: "mailbox-primary",
+									disabled: busy,
+									"data-focus-key": `google-existing:${account.secretId}`,
+									onclick: () => void connectExistingGoogle(page, google, account.secretId),
+								},
+								ui.googleLinking === account.secretId
+									? t("Bringing in…")
+									: t("Bring in {address}", { address: account.address }),
+							),
+						),
+					),
+					!open && ui.googleError ? h("p", { class: "mailbox-error", role: "alert" }, ui.googleError) : null,
+				)
+			: null,
+		open
+			? h(
+					"div",
+					{ class: "mailbox-google-open", id: "mailbox-google-open" },
+					h(
+						"p",
+						null,
+						t("You sign in at Google once. Everyone in the company and your agents can read this mail."),
+					),
+					h(
+						"button",
+						{
+							type: "button",
+							class: "mailbox-primary",
+							disabled: busy,
+							"data-focus-key": "google-sign-in",
+							onclick: () => void startGoogle(page, google),
+						},
+						t("Sign in at Google"),
+					),
+					ui.googleError ? h("p", { class: "mailbox-error", role: "alert" }, ui.googleError) : null,
+				)
+			: null,
+	);
+}
+
+function googleList(page: Page): HTMLElement | null {
+	const row = googleRow(page);
+	return row ? h("ul", { class: "mailbox-address-list" }, row) : null;
+}
+
+function googleLine(page: Page): HTMLElement | null {
+	const google = (page.company.store.get().mail?.addresses ?? []).flatMap((address) =>
+		address.google ? [address.google] : [],
+	);
+	if (google.some((each) => each.state === "sign_in_again"))
+		return h(
+			"p",
+			{ class: "mailbox-google-line is-waiting", role: "status" },
+			googleMark(),
+			h("span", null, t("Mail from Google is paused until you sign in again.")),
+		);
+	const coming = (page.company.store.get().mail?.addresses ?? []).flatMap((address) =>
+		address.google?.state === "bringing_in" && address.status !== "paused" ? [address.google] : [],
+	);
+	if (!coming.length) return null;
+	const broughtIn = coming.reduce((sum, each) => sum + each.broughtIn, 0);
+	const totals = coming.flatMap((each) => {
+		const capped = each.total === null ? null : Math.min(each.total, GOOGLE_FIRST_IMPORT_LIMIT);
+		return capped === null || capped < each.broughtIn ? [] : [capped];
+	});
+	const total = totals.length === coming.length ? totals.reduce((sum, each) => sum + each, 0) : null;
+	return h(
+		"p",
+		{ class: "mailbox-google-line", role: "status" },
+		googleMark(),
+		h(
+			"span",
+			null,
+			`${t("Bringing in your mail from Google")} · `,
+			h("strong", { class: "mailbox-google-count" }, count(broughtIn)),
+			total === null ? null : ` ${t("of {total}", { total: count(total) })}`,
+		),
+	);
+}
+
 // Addresses ---------------------------------------------------------------------------------------------------------
+
+function blockedSendersSection(page: Page): HTMLElement | null {
+	const mail = page.company.store.get().mail;
+	const failed = mail?.blockedSendersFailed === true;
+	const blocked = mail?.blockedSenders ?? [];
+	if (!failed && !blocked.length) return null;
+	const writable = canWrite(page);
+	return h(
+		"section",
+		{ class: "mailbox-blocked", "aria-labelledby": "mailbox-blocked-heading" },
+		h("h2", { id: "mailbox-blocked-heading", class: "mailbox-blocked-heading" }, t("Blocked senders")),
+		failed
+			? notice(
+					"danger",
+					h("p", null, t("Could not load blocked senders.")),
+					h(
+						"button",
+						{
+							type: "button",
+							class: "mailbox-text",
+							onclick: () => void CompanyMail.of(page.company)?.readBlockedSenders(true),
+						},
+						t("Try again"),
+					),
+				)
+			: null,
+		blocked.length
+			? h(
+					"p",
+					{ class: "mailbox-muted mailbox-blocked-note" },
+					t("Future emails from these senders go straight to Trash."),
+				)
+			: null,
+		blocked.length
+			? h(
+					"ul",
+					{ class: "mailbox-address-list" },
+					...blocked.map((entry) =>
+						h(
+							"li",
+							{ class: "mailbox-blocked-row" },
+							h("span", { class: "mailbox-blocked-sender" }, entry.sender),
+							writable
+								? h(
+										"button",
+										{
+											type: "button",
+											class: "mailbox-text is-quiet",
+											disabled: page.ui.acting === `block:${entry.sender}`,
+											onclick: () => void runBlockSender(page, entry.sender, false),
+										},
+										t("Unblock"),
+									)
+								: null,
+						),
+					),
+				)
+			: null,
+	);
+}
 
 function addressesView(page: Page): HTMLElement {
 	const { company } = page;
 	const views = manageOf(page);
 	const post = digitalPostAddress(page, agentsAtWork(page));
-	const postList = post ? h("ul", { class: "mailbox-address-list" }, post) : null;
+	const row = views ? googleRow(page) : null;
+	const postList = post || row ? h("ul", { class: "mailbox-address-list" }, row, post) : null;
+	const blocked = blockedSendersSection(page);
+	const refused = page.ui.googleError && !row ? notice("danger", h("p", null, page.ui.googleError)) : null;
 	if (views)
-		return h("div", { class: "mailbox-addresses" }, h("div", { class: "mailbox-manage" }, views.hooks.el, postList));
+		return h(
+			"div",
+			{ class: "mailbox-addresses" },
+			h("div", { class: "mailbox-manage" }, refused, views.hooks.el, postList),
+			blocked,
+		);
 	// A page without the calls behind the addresses reads them from the mail: each one and who answers it.
 	const rows = (company.store.get().mail?.addresses ?? []).map((address) => {
 		const [handler] = address.handledBy;
@@ -2006,7 +3377,13 @@ function addressesView(page: Page): HTMLElement {
 			),
 		);
 	});
-	return h("div", { class: "mailbox-addresses" }, h("ul", { class: "mailbox-address-list" }, ...rows), postList);
+	return h(
+		"div",
+		{ class: "mailbox-addresses" },
+		h("ul", { class: "mailbox-address-list" }, ...rows),
+		postList,
+		blocked,
+	);
 }
 
 /** Whether this member gives addresses to agents here: an owner or admin, on a page that has the calls for it. */
@@ -2070,6 +3447,16 @@ function answerer(page: Page, calls: MailboxManage, hook: EventHook): HTMLElemen
 			: more.length
 				? t("{name} and {count} more", { name: nameOf(first), count: more.length + 1 })
 				: t("{first} and {second}", { first: nameOf(first), second: nameOf(second) });
+	const google = googleOf(page, hook);
+	const week =
+		google && google.state !== "sign_in_again"
+			? h(
+					"span",
+					{ class: "mailbox-muted mailbox-google-week" },
+					h("strong", { class: "mailbox-week" }, count(google.lastWeek)),
+					` ${t("in the last 7 days")}`,
+				)
+			: null;
 	if (!assigns(page, calls))
 		return h(
 			"div",
@@ -2080,6 +3467,7 @@ function answerer(page: Page, calls: MailboxManage, hook: EventHook): HTMLElemen
 				first ? figure(page, first, undefined, 24) : null,
 				names ? t("{name} answers it", { name: names }) : t("No agent answers it yet"),
 			),
+			week,
 		);
 	const said = ui.answerErrors[email];
 	const target = { address: email, hookId: hook.id };
@@ -2131,6 +3519,7 @@ function answerer(page: Page, calls: MailboxManage, hook: EventHook): HTMLElemen
 				setting !== null,
 			),
 		),
+		week,
 		said ? h("p", { class: "mailbox-error", role: "alert" }, said) : null,
 	);
 }
@@ -2979,9 +4368,8 @@ function menuOn(page: Page, chip: HTMLElement, name: string, label: string, item
 		chipMenus.set(ui, name);
 		chip.setAttribute("aria-expanded", "true");
 	};
-	// A press on the chip while its menu is open only shuts the menu: the menu says which press shut it, and the click
-	// that press ends in opens nothing (as an agent's menu on the Members page). A click from the keyboard has no
-	// press before it.
+	// WHY: A press on the chip while its menu is open only shuts it; the menu names that press, so its click opens
+	// nothing. A click from the keyboard has no press before it.
 	let shuts = false;
 	chip.addEventListener("pointerdown", (event) => {
 		const shut = chipPresses.get(ui);
@@ -3409,6 +4797,11 @@ function forwarded(message: MailMessage, summary: MailThreadSummary): string {
 		timeStyle: "short",
 		timeZone: presentationTimeZone(),
 	});
+	const bodyText = message.text?.trim()
+		? message.text
+		: message.kind === "received" && message.html
+			? mailHtmlToText(message.html)
+			: "";
 	const lines = [
 		`---------- ${t("Forwarded message")} ----------`,
 		`${t("From")}: ${senderOf(message)}`,
@@ -3417,7 +4810,7 @@ function forwarded(message: MailMessage, summary: MailThreadSummary): string {
 		`${t("To")}: ${to.join(", ")}`,
 		...(message.cc.length ? [`${t("Cc")}: ${message.cc.join(", ")}`] : []),
 		"",
-		message.text ?? "",
+		bodyText,
 	];
 	return [...`\n\n${lines.join("\n")}`].slice(0, 20_000).join("");
 }

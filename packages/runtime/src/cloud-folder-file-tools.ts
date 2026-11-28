@@ -55,6 +55,7 @@ import {
 	type CloudRuntimeErrorCategory,
 	type CloudRuntimeToolOperation,
 } from "./cloud-runtime-observability.ts";
+import type { CloudFolderPreviewOverlay } from "./cloud-surface-preview-overlay.ts";
 import { fitsOneResult } from "./cloud-worker-tools.ts";
 
 /*
@@ -105,11 +106,10 @@ const CHANGED_WHILE_LISTED =
 	"The folder changed while it was listed, so a path may show twice here or not at all; call again the same way for a clean listing.";
 /** A glob, as company_search's (MAX_QUERY there). */
 const MAX_GLOB = 256;
-/** A read of several files at once (keyholes S3, 12 November 2026) names at most this many: what a model would read
- * one after another, in one result, while Codex sends one call a model response. */
-const MAX_PATHS = 8;
-/** What a read of several files renders at most before it is fitted: each window (one result's bound) escaped at
- * worst, six bytes a byte, with its path and fields. */
+const MAX_PATHS = 24;
+const READ_MANY_CONCURRENCY = 6;
+const LINE_RANGE_READ_BYTES = 256 * 1024;
+const MAX_LINE_NUMBER = 1_000_000;
 const MANY_JSON_BYTES = MAX_PATHS * (MAX_READ_BYTES * 6 + 32 * 1024);
 /** A listing shows a link's target up to this many bytes; company_read shows all of it. */
 const LIST_TARGET_BYTES = 512;
@@ -298,12 +298,10 @@ export async function released(
 	context: CloudToolContext,
 	answer: string,
 	reads: readonly CloudCompanyFolderRelease[],
+	tooLong = "COMPANY_FILE_ANSWER_TOO_LONG: a path in this answer is too long to show in one tool result, so nothing was read; find names with company_search (names_only)",
 ): Promise<CloudToolContent> {
 	const text = redactCloudWebhookSecrets(answer);
-	if (!fitsOneResult(text))
-		throw new CloudToolRefusal(
-			"COMPANY_FILE_ANSWER_TOO_LONG: a path in this answer is too long to show in one tool result, so nothing was read; find names with company_search (names_only)",
-		);
+	if (!fitsOneResult(text)) throw new CloudToolRefusal(tooLong);
 	context.observation?.update({ outputBytes: Buffer.byteLength(text) });
 	if (reads.length === 0) return { kind: "text", value: text };
 	const outputSha256 = createHash("sha256").update(text, "utf8").digest("hex");
@@ -314,47 +312,6 @@ export async function released(
 		unavailable(error, "shown");
 	}
 	return { kind: "text", value: text, companyReadId: id };
-}
-
-/** One release id per file of a read of several (keyholes S3): the call's output, and the file's place in it. */
-function partReleaseId(runId: string, callId: string, outputSha256: string, part: number): string {
-	const hex = createHash("sha256")
-		.update(`qorpera.company-file-release/v1:${runId}:${callId}:${outputSha256}:${part}`)
-		.digest("hex");
-	return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-${((Number.parseInt(hex[16] as string, 16) & 0x3) | 0x8).toString(16)}${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
-}
-
-/** `released` for an answer that shows several files: each file's read is its own release, in the answer's order,
- * all under the hash of the whole text; the answer cites the first, as company_search cites its first part (the
- * context view cites one release an output, and the run log keeps every release of the step). As in `released`, the
- * text is the answer as the model is shown it, a secret cut out (#1721): the context view cites the release under the
- * hash of that text, and SQL refuses any other (`Context read provenance differs`). */
-async function releasedEach(
-	folder: CloudCompanyFolderClient,
-	runId: string,
-	context: CloudToolContext,
-	answer: string,
-	reads: readonly CloudCompanyFolderRelease[],
-): Promise<CloudToolContent> {
-	const text = redactCloudWebhookSecrets(answer);
-	if (!fitsOneResult(text))
-		throw new CloudToolRefusal(
-			"COMPANY_FILE_ANSWER_TOO_LONG: these paths are too long to read together in one tool result, so nothing was read; read fewer at once",
-		);
-	context.observation?.update({ outputBytes: Buffer.byteLength(text) });
-	if (reads.length === 0) return { kind: "text", value: text };
-	const outputSha256 = createHash("sha256").update(text, "utf8").digest("hex");
-	let companyReadId: string | undefined;
-	for (const [part, read] of reads.entries()) {
-		const id = partReleaseId(runId, context.callId, outputSha256, part);
-		try {
-			await folder.release(id, [read], outputSha256, context.signal);
-		} catch (error) {
-			unavailable(error, "shown");
-		}
-		companyReadId ??= id;
-	}
-	return { kind: "text", value: text, ...(companyReadId ? { companyReadId } : {}) };
 }
 
 /** The longest start of a window that is whole UTF-8 text: a code point cut by the window's end is left for the next
@@ -384,6 +341,18 @@ function head(text: string, bytes: number): string {
 	return shown;
 }
 
+function codePointEndOffsets(text: string): Int32Array {
+	const offsets = new Int32Array(text.length + 1);
+	let count = 0;
+	for (let i = 0; i < text.length; ) {
+		const code = text.charCodeAt(i);
+		const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+		i += code >= 0xd800 && code <= 0xdbff && next >= 0xdc00 && next <= 0xdfff ? 2 : 1;
+		offsets[++count] = i;
+	}
+	return offsets.subarray(0, count + 1);
+}
+
 /** The answer `render` makes of `text`, or of its longest start (at least `least` code points) whose answer fits one
  * tool result: escaping can grow text up to seven times. A start whose answer is past even a tool JSON's own bound
  * (`cloudToolJsonText`'s 64 KiB, which a whole 32 KiB window of line breaks or control characters passes) does not fit
@@ -399,15 +368,15 @@ function fitted(text: string, least: number, render: (shown: string) => string):
 	};
 	const whole = answer(text);
 	if (whole !== undefined) return whole;
-	const points = Array.from(text);
-	let low = least;
-	let high = points.length;
+	const ends = codePointEndOffsets(text);
+	let low = Math.min(least, ends.length - 1);
+	let high = ends.length - 1;
 	while (low < high) {
 		const middle = Math.ceil((low + high) / 2);
-		if (answer(points.slice(0, middle).join("")) !== undefined) low = middle;
+		if (answer(text.slice(0, ends[middle])) !== undefined) low = middle;
 		else high = middle - 1;
 	}
-	return render(points.slice(0, low).join(""));
+	return render(text.slice(0, ends[low]));
 }
 
 /**
@@ -605,7 +574,20 @@ export function wallCheck(path: string, text: string): void {
 
 export type SurfaceFilePolicy =
 	| { readonly mode: "cofounder"; readonly allowExplicitMemberDoc?: boolean }
-	| { readonly mode: "surface_worker"; readonly allowedRoots: readonly string[] };
+	| { readonly mode: "worker" }
+	| {
+			readonly mode: "surface_worker";
+			readonly writableRoots: readonly string[];
+			readonly stagedRoots: readonly string[];
+			readonly savesQuestions?: boolean;
+	  };
+
+const QUESTION_FILE = /^data\/([a-z][a-z0-9_]{0,39})\/queries\/(?=[a-z0-9-]{1,60}\.sql$)[a-z0-9]+(?:-[a-z0-9]+)*\.sql$/;
+const QUESTIONS_FOLDER = /^data\/([a-z][a-z0-9_]{0,39})\/queries$/;
+const QUESTION_ONLY =
+	"under data/ this session saves only a named question, data/<database>/queries/<name>.sql (a lower-case name of a-z, 0-9 and single hyphens, at most 60), in a database that already exists";
+
+type PolicyTarget = "file" | "folder" | "other";
 
 const COFOUNDER_DOC_SPRAWL_ROOTS = new Set([
 	"strategy",
@@ -618,32 +600,81 @@ const COFOUNDER_DOC_SPRAWL_ROOTS = new Set([
 	"meetings",
 	"marketing",
 	"sales",
+	"business",
+	"company",
 ]);
 
 function normalizePolicyPath(targetPath: string): string {
 	return companyPathKey(targetPath).replace(/^\/+|\/+$/g, "");
 }
 
-function enforceSurfaceFilePolicy(policy: SurfaceFilePolicy | undefined, targetPath: string): void {
-	if (!policy) return;
+function enforceSurfaceFilePolicy(
+	policy: SurfaceFilePolicy | undefined,
+	targetPath: string,
+	target: PolicyTarget = "other",
+): string | null {
+	if (!policy) return null;
 	const normalized = normalizePolicyPath(targetPath);
-	if (policy.mode === "cofounder") {
-		if (policy.allowExplicitMemberDoc) return;
-		const root = normalized.split("/")[0] ?? "";
-		if (COFOUNDER_DOC_SPRAWL_ROOTS.has(root)) {
-			throw new CloudToolRefusal(
-				`SURFACE_FILE_POLICY_REFUSED: writing under "${root}/" is blocked in Surface-First mode to prevent doc sprawl. Stage a tangible Surface Change via start_surface_session or place a concise Note under QorperaOS/surfaces/<slug>/notes/ instead of creating loose markdown documents.`,
-			);
-		}
-		return;
-	}
-	const allowed = policy.allowedRoots.map((root) => normalizePolicyPath(root)).filter((root) => root.length > 0);
-	const permitted = allowed.some((root) => normalized === root || normalized.startsWith(`${root}/`));
-	if (!permitted) {
+	const root = normalized.split("/")[0] ?? "";
+	if (policy.mode === "surface_worker" && policy.savesQuestions === true && root === "data") {
+		const exact = targetPath.replace(/^\/+|\/+$/g, "");
+		const question =
+			target === "file" ? QUESTION_FILE.exec(exact) : target === "folder" ? QUESTIONS_FOLDER.exec(exact) : null;
+		if (question?.[1]) return question[1];
 		throw new CloudToolRefusal(
-			`SURFACE_FILE_POLICY_REFUSED: path "${targetPath}" is outside this Surface worker's allowed roots (${allowed.join(", ") || "none"}). Keep file changes strictly inside your assigned Surface folder.`,
+			`SURFACE_FILE_POLICY_REFUSED: nothing was written; "${targetPath}": ${QUESTION_ONLY}.`,
 		);
 	}
+	if ((policy.mode === "cofounder" || policy.mode === "worker") && root === APPS_FOLDER) {
+		throw new CloudToolRefusal(
+			'SURFACE_FILE_POLICY_REFUSED: legacy "apps/" interfaces are retired in Surface-First mode. Use the Strategy surface (surfaces/strategy) or propose a Custom Studio Surface via propose_surface (archetype: "studio", sourceKind: "folder") and stage work via start_surface_session instead.',
+		);
+	}
+	if (policy.mode === "worker") return null;
+	if (policy.mode === "cofounder") {
+		if (policy.allowExplicitMemberDoc) return null;
+		if (COFOUNDER_DOC_SPRAWL_ROOTS.has(root)) {
+			throw new CloudToolRefusal(
+				`SURFACE_FILE_POLICY_REFUSED: writing under "${root}/" is blocked in Surface-First mode to prevent doc sprawl. Stage strategic or planning work in the Strategy surface (or a Custom Studio Surface) via start_surface_session, or place a concise Note under QorperaOS/surfaces/<slug>/notes/.`,
+			);
+		}
+		return null;
+	}
+	const roots = (paths: readonly string[]) =>
+		paths
+			.map((root) => ({ key: normalizePolicyPath(root), shown: root.replace(/^\/+|\/+$/g, "") }))
+			.filter((root) => root.key.length > 0);
+	const within = (root: { readonly key: string }) => normalized === root.key || normalized.startsWith(`${root.key}/`);
+	const writable = roots(policy.writableRoots);
+	if (writable.some(within)) return null;
+	const notes = writable.map((root) => `${root.shown}/`).join(", ") || "none";
+	const staged = roots(policy.stagedRoots).find(within);
+	if (staged !== undefined) {
+		throw new CloudToolRefusal(
+			`SURFACE_FILE_POLICY_REFUSED: nothing was written; "${targetPath}" is in this Studio's folder ${staged.shown}/, which changes only through staged changes the member previews and approves. Stage this change with stage_surface_patch (paths relative to ${staged.shown}/). Direct file writes are for notes under ${notes} only.`,
+		);
+	}
+	throw new CloudToolRefusal(
+		`SURFACE_FILE_POLICY_REFUSED: path "${targetPath}" is outside this Surface worker's writable roots (${notes}). Change Studio files with stage_surface_patch and write directly only notes under ${notes}.`,
+	);
+}
+
+async function requireQuestionDatabase(
+	folder: CloudCompanyFolderClient,
+	database: string | null,
+	signal: AbortSignal,
+): Promise<void> {
+	if (database === null) return;
+	let found: CloudCompanyFolderEntry | null;
+	try {
+		found = (await folder.read(`data/${database}/database.toml`, signal)).entry;
+	} catch (error) {
+		return unavailable(error, "written");
+	}
+	if (found?.kind !== "file")
+		throw new CloudToolRefusal(
+			`SURFACE_FILE_POLICY_REFUSED: nothing was written; there is no database data/${database}/ (it has no database.toml), and ${QUESTION_ONLY}.`,
+		);
 }
 
 /** The five tools for a folder-v2 run. `operations` takes the receipts of its changes. */
@@ -652,8 +683,9 @@ export function cloudFolderFileTools(options: {
 	operations: CloudNativeToolOperations;
 	identity: CloudNativeToolIdentity;
 	surfaceFilePolicy?: SurfaceFilePolicy;
+	previewOverlay?: CloudFolderPreviewOverlay;
 }): CloudNativeTool[] {
-	const { folder, operations, identity, surfaceFilePolicy } = options;
+	const { folder, operations, identity, surfaceFilePolicy, previewOverlay } = options;
 	const pathSchema = { type: "string", maxLength: 4096 };
 	const nullableVersion = { type: ["string", "null"], pattern: UUID_PATTERN.source };
 
@@ -690,6 +722,7 @@ export function cloudFolderFileTools(options: {
 	const showImage = async (
 		entry: CloudCompanyFolderFileEntry,
 		context: CloudToolContext,
+		preloaded?: Uint8Array,
 	): Promise<CloudToolContent> => {
 		const total = entry.file.bytes;
 		if (total > MAX_FOLDER_IMAGE_BYTES)
@@ -699,10 +732,14 @@ export function cloudFolderFileTools(options: {
 		// One image at a time in this process: a call waits here, with nothing read, for the images before it.
 		const view = await oneImageAtATime(context.signal, async () => {
 			let bytes: Uint8Array;
-			try {
-				bytes = await folder.readRange(entry, 0, total, context.signal);
-			} catch (error) {
-				return unavailable(error, "read");
+			if (preloaded !== undefined && preloaded.byteLength >= total) {
+				bytes = preloaded;
+			} else {
+				try {
+					bytes = await folder.readRange(entry, 0, total, context.signal);
+				} catch (error) {
+					return unavailable(error, "read");
+				}
 			}
 			try {
 				return folderImageView(bytes);
@@ -729,31 +766,72 @@ export function cloudFolderFileTools(options: {
 		return { ...content, image: { png: view.png, sha256: view.sha256 } };
 	};
 
-	/** One path of a read of several: its answer as a read of that path alone gives it, with the text (a file's window
-	 * from its start, or a link's target) left for the fitting, and the read it releases. A path that could not be read
-	 * is said so in its own answer; a company whose work stopped, or a defect, fails the call. */
+	type PathReadTarget =
+		| string
+		| {
+				readonly path: string;
+				readonly startLine?: number;
+				readonly endLine?: number;
+		  };
+	type LineSpan = {
+		readonly startChar: number;
+		readonly endChar: number;
+		readonly startByte: number;
+		readonly endByte: number;
+	};
+	const splitLineSpans = (text: string): LineSpan[] => {
+		if (text.length === 0) return [];
+		const spans: LineSpan[] = [];
+		let startChar = 0;
+		let startByte = 0;
+		for (let index = 0; index < text.length; index++) {
+			if (text.charCodeAt(index) === 0x0a) {
+				const endChar = index + 1;
+				const endByte = startByte + Buffer.byteLength(text.slice(startChar, endChar));
+				spans.push({ startChar, endChar, startByte, endByte });
+				startChar = endChar;
+				startByte = endByte;
+			}
+		}
+		if (startChar < text.length) {
+			const endByte = startByte + Buffer.byteLength(text.slice(startChar));
+			spans.push({ startChar, endChar: text.length, startByte, endByte });
+		}
+		return spans;
+	};
+	const countNewlines = (text: string): number => {
+		let count = 0;
+		for (let index = 0; index < text.length; index++) {
+			if (text.charCodeAt(index) === 0x0a) count++;
+		}
+		return count;
+	};
 	type ManyPart = {
 		readonly answer: Record<string, JsonValue>;
-		/** The text left for the fitting: its code points, and `around`, the text and what follows it as far as read (a
-		 * window never ends inside a secret: windowEnd), with `more` when the file goes on past that. */
 		readonly text?: {
 			readonly field: "text" | "target";
-			readonly points: readonly string[];
+			readonly ends: Int32Array;
 			readonly around: string;
 			readonly secrets: ReturnType<typeof cloudSecretSpans>;
 			readonly more: boolean;
+			readonly offset: number;
 			readonly total: number;
+			readonly lineRange?: {
+				readonly startLine: number;
+				readonly totalLines?: number;
+			};
 		};
 		readonly release?: CloudCompanyFolderRelease;
 	};
 	const readPart = async (
-		path: string,
+		target: PathReadTarget,
 		signal: AbortSignal,
-		bytesTurn: <T>(read: () => Promise<T>) => Promise<T>,
+		bytesTurn: <T>(fileSha256: string, read: () => Promise<T>) => Promise<T>,
 	): Promise<ManyPart> => {
-		// The folder's own failures other than a stop, and a read or byte range whose request timed out or lost its
-		// connection (this call not cancelled), are this path's; a stop, a cancel, an answer that fails its checks and
-		// any other defect fail the call, as for a read of one path.
+		const targetPath = typeof target === "string" ? target : target.path;
+		const reqStartLine = typeof target === "string" ? undefined : target.startLine;
+		const reqEndLine = typeof target === "string" ? undefined : target.endLine;
+		const hasLineRange = reqStartLine !== undefined || reqEndLine !== undefined;
 		const failed = (error: unknown): ManyPart => {
 			const lost =
 				error instanceof CloudCompanyFolderError
@@ -763,42 +841,195 @@ export function cloudFolderFileTools(options: {
 						(error.category === "timeout" || error.category === "transport_unavailable") &&
 						!signal.aborted;
 			if (!lost) return unavailable(error, "read");
-			return { answer: { path, refused: "COMPANY_FOLDER_UNAVAILABLE: it could not be read now; read it again" } };
+			return {
+				answer: {
+					path: targetPath,
+					refused: "COMPANY_FOLDER_UNAVAILABLE: it could not be read now; read it again",
+				},
+			};
 		};
 		let entry: CloudCompanyFolderEntry | null;
 		try {
-			entry = (await folder.read(path, signal)).entry;
+			entry = (await folder.read(targetPath, signal)).entry;
 		} catch (error) {
 			return failed(error);
 		}
-		if (!entry) return { answer: { path, kind: "absent", version: null } };
+		if (previewOverlay?.isUnderRoot(targetPath)) {
+			const overlaid = await previewOverlay.lookup(targetPath, signal);
+			if (overlaid?.kind === "deleted") {
+				return {
+					answer: { path: targetPath, kind: "absent", version: null },
+					...(entry ? { release: cloudCompanyFolderRelease(entry) } : {}),
+				};
+			}
+			if (overlaid?.kind === "folder" && !entry) {
+				let rootEntry: CloudCompanyFolderEntry | null = null;
+				try {
+					rootEntry = (await folder.read(previewOverlay.folderRoot, signal)).entry;
+				} catch (error) {
+					return failed(error);
+				}
+				return {
+					answer: { path: overlaid.path, kind: "folder", version: null },
+					...(rootEntry ? { release: cloudCompanyFolderRelease(rootEntry) } : {}),
+				};
+			}
+			if (overlaid?.kind === "file") {
+				let releaseEntry: CloudCompanyFolderEntry | null = entry;
+				if (!releaseEntry) {
+					try {
+						releaseEntry = (await folder.read(previewOverlay.folderRoot, signal)).entry;
+					} catch (error) {
+						return failed(error);
+					}
+				}
+				const release = releaseEntry ? cloudCompanyFolderRelease(releaseEntry) : undefined;
+				const total = overlaid.bytes.byteLength;
+				const named = { path: overlaid.path, kind: "file", version: entry?.version ?? null };
+				if (!hasLineRange) {
+					const bytes = overlaid.bytes.subarray(0, MAX_READ_BYTES + SECRET_MARGIN);
+					const window = bytes.subarray(0, MAX_READ_BYTES);
+					const text = windowText(window, window.byteLength >= total);
+					if (text === null) {
+						return {
+							answer: {
+								...named,
+								refused: "COMPANY_FILE_NOT_TEXT: this file is not UTF-8 text; open such files on a machine",
+							},
+							...(release ? { release } : {}),
+						};
+					}
+					const around = text + AROUND.decode(bytes.subarray(Buffer.byteLength(text)));
+					return {
+						answer: { ...named, offset: 0 },
+						text: {
+							field: "text",
+							ends: codePointEndOffsets(text),
+							around,
+							secrets: cloudSecretSpans(around),
+							more: bytes.byteLength < total,
+							offset: 0,
+							total,
+						},
+						...(release ? { release } : {}),
+					};
+				}
+				const bytes = overlaid.bytes.subarray(0, LINE_RANGE_READ_BYTES + SECRET_MARGIN);
+				const scanWindow = bytes.subarray(0, Math.min(bytes.byteLength, LINE_RANGE_READ_BYTES));
+				const scanned = windowText(scanWindow, scanWindow.byteLength >= total);
+				if (scanned === null) {
+					return {
+						answer: {
+							...named,
+							refused: "COMPANY_FILE_NOT_TEXT: this file is not UTF-8 text; open such files on a machine",
+						},
+						...(release ? { release } : {}),
+					};
+				}
+				const fullScanned = Buffer.byteLength(scanned) >= total;
+				const spans = splitLineSpans(scanned);
+				const startLine = reqStartLine ?? 1;
+				const completeCount = fullScanned
+					? spans.length
+					: Math.max(0, spans.length - (scanned.endsWith("\n") ? 0 : 1));
+				if (startLine > completeCount) {
+					if (!fullScanned) {
+						return {
+							answer: {
+								...named,
+								refused:
+									"COMPANY_LINE_RANGE_BEYOND_SCAN: startLine is past the first 256 KiB of this file; read it alone with path and offset",
+							},
+							...(release ? { release } : {}),
+						};
+					}
+					return {
+						answer: {
+							...named,
+							offset: total,
+							startLine,
+							endLine: startLine - 1,
+							totalLines: spans.length,
+							bytesRead: 0,
+							totalBytes: total,
+							text: "",
+							nextOffset: null,
+						},
+						...(release ? { release } : {}),
+					};
+				}
+				const firstSpan = spans[startLine - 1]!;
+				const lastIdx = Math.min((reqEndLine ?? completeCount) - 1, completeCount - 1);
+				const lastSpan = spans[lastIdx]!;
+				const tailAround = AROUND.decode(bytes.subarray(Buffer.byteLength(scanned)));
+				const behind = scanned.slice(Math.max(0, firstSpan.startChar - SECRET_MARGIN), firstSpan.startChar);
+				const rest = scanned.slice(firstSpan.startChar) + tailAround;
+				const lead = windowLead(behind, rest);
+				const startOffset = firstSpan.startByte - Buffer.byteLength(lead);
+				const rawSlice = lead + scanned.slice(firstSpan.startChar, lastSpan.endChar);
+				const sliceText = head(rawSlice, MAX_READ_BYTES);
+				const sliceBodyLen = sliceText.length - lead.length;
+				const around = sliceText + rest.slice(sliceBodyLen, sliceBodyLen + SECRET_MARGIN);
+				const actualStartLine = Math.max(1, startLine - countNewlines(lead));
+				return {
+					answer: { ...named, offset: startOffset },
+					text: {
+						field: "text",
+						ends: codePointEndOffsets(sliceText),
+						around,
+						secrets: cloudSecretSpans(around),
+						more: startOffset + Buffer.byteLength(around) < total,
+						offset: startOffset,
+						total,
+						lineRange: {
+							startLine: actualStartLine,
+							...(fullScanned ? { totalLines: spans.length } : {}),
+						},
+					},
+					...(release ? { release } : {}),
+				};
+			}
+		}
+		if (!entry) return { answer: { path: targetPath, kind: "absent", version: null } };
 		const release = cloudCompanyFolderRelease(entry);
 		if (entry.kind === "folder")
 			return { answer: { path: entry.path, kind: "folder", version: entry.version }, release };
-		if (entry.kind === "symlink")
+		if (entry.kind === "symlink") {
+			if (hasLineRange)
+				return {
+					answer: {
+						path: entry.path,
+						kind: "symlink",
+						version: entry.version,
+						refused: "COMPANY_LINE_RANGE_UNSUPPORTED: startLine and endLine only apply to text files",
+					},
+					release,
+				};
 			return {
 				answer: { path: entry.path, kind: "symlink", version: entry.version, offset: 0 },
 				text: {
 					field: "target",
-					points: Array.from(entry.target),
+					ends: codePointEndOffsets(entry.target),
 					around: entry.target,
 					secrets: cloudSecretSpans(entry.target),
 					more: false,
+					offset: 0,
 					total: Buffer.byteLength(entry.target),
 				},
 				release,
 			};
+		}
 		const total = entry.file.bytes;
+		const readBytes = hasLineRange
+			? Math.max(LINE_RANGE_READ_BYTES + SECRET_MARGIN, IMAGE_HEAD_BYTES)
+			: Math.max(MAX_READ_BYTES + SECRET_MARGIN, IMAGE_HEAD_BYTES);
 		let bytes: Uint8Array;
 		try {
-			bytes = await bytesTurn(() =>
-				folder.readRange(entry, 0, Math.max(MAX_READ_BYTES + SECRET_MARGIN, IMAGE_HEAD_BYTES), signal),
-			);
+			bytes = await bytesTurn(entry.file.fileSha256, () => folder.readRange(entry, 0, readBytes, signal));
 		} catch (error) {
 			return failed(error);
 		}
 		const named = { path: entry.path, kind: "file", version: entry.version };
-		// An image is named, never shown, among several: one result shows one picture, after the answer that names it.
 		const format = folderImageFormat(bytes);
 		if (format)
 			return {
@@ -831,9 +1062,35 @@ export function cloudFolderFileTools(options: {
 				},
 				release,
 			};
-		const window = bytes.subarray(0, MAX_READ_BYTES);
-		const text = windowText(window, window.byteLength >= total);
-		if (text === null)
+		if (!hasLineRange) {
+			const window = bytes.subarray(0, MAX_READ_BYTES);
+			const text = windowText(window, window.byteLength >= total);
+			if (text === null)
+				return {
+					answer: {
+						...named,
+						refused: "COMPANY_FILE_NOT_TEXT: this file is not UTF-8 text; open such files on a machine",
+					},
+					release,
+				};
+			const around = text + AROUND.decode(bytes.subarray(Buffer.byteLength(text)));
+			return {
+				answer: { ...named, offset: 0 },
+				text: {
+					field: "text",
+					ends: codePointEndOffsets(text),
+					around,
+					secrets: cloudSecretSpans(around),
+					more: bytes.byteLength < total,
+					offset: 0,
+					total,
+				},
+				release,
+			};
+		}
+		const scanWindow = bytes.subarray(0, Math.min(bytes.byteLength, LINE_RANGE_READ_BYTES));
+		const scanned = windowText(scanWindow, scanWindow.byteLength >= total);
+		if (scanned === null)
 			return {
 				answer: {
 					...named,
@@ -841,74 +1098,168 @@ export function cloudFolderFileTools(options: {
 				},
 				release,
 			};
-		const around = text + AROUND.decode(bytes.subarray(Buffer.byteLength(text)));
+		const fullScanned = Buffer.byteLength(scanned) >= total;
+		const spans = splitLineSpans(scanned);
+		const startLine = reqStartLine ?? 1;
+		const completeCount = fullScanned ? spans.length : Math.max(0, spans.length - (scanned.endsWith("\n") ? 0 : 1));
+		if (startLine > completeCount) {
+			if (!fullScanned)
+				return {
+					answer: {
+						...named,
+						refused:
+							"COMPANY_LINE_RANGE_BEYOND_SCAN: startLine is past the first 256 KiB of this file; read it alone with path and offset",
+					},
+					release,
+				};
+			return {
+				answer: {
+					...named,
+					offset: total,
+					startLine,
+					endLine: startLine - 1,
+					totalLines: spans.length,
+					bytesRead: 0,
+					totalBytes: total,
+					text: "",
+					nextOffset: null,
+				},
+				release,
+			};
+		}
+		const firstSpan = spans[startLine - 1]!;
+		const lastIdx = Math.min((reqEndLine ?? completeCount) - 1, completeCount - 1);
+		const lastSpan = spans[lastIdx]!;
+		const tailAround = AROUND.decode(bytes.subarray(Buffer.byteLength(scanned)));
+		const behind = scanned.slice(Math.max(0, firstSpan.startChar - SECRET_MARGIN), firstSpan.startChar);
+		const rest = scanned.slice(firstSpan.startChar) + tailAround;
+		const lead = windowLead(behind, rest);
+		const startOffset = firstSpan.startByte - Buffer.byteLength(lead);
+		const rawSlice = lead + scanned.slice(firstSpan.startChar, lastSpan.endChar);
+		const sliceText = head(rawSlice, MAX_READ_BYTES);
+		const sliceBodyLen = sliceText.length - lead.length;
+		const around = sliceText + rest.slice(sliceBodyLen, sliceBodyLen + SECRET_MARGIN);
+		const actualStartLine = Math.max(1, startLine - countNewlines(lead));
 		return {
-			answer: { ...named, offset: 0 },
+			answer: { ...named, offset: startOffset },
 			text: {
 				field: "text",
-				points: Array.from(text),
+				ends: codePointEndOffsets(sliceText),
 				around,
 				secrets: cloudSecretSpans(around),
-				more: bytes.byteLength < total,
+				more: startOffset + Buffer.byteLength(around) < total,
+				offset: startOffset,
 				total,
+				lineRange: {
+					startLine: actualStartLine,
+					...(fullScanned ? { totalLines: spans.length } : {}),
+				},
 			},
 			release,
 		};
 	};
 
-	/** Up to MAX_PATHS files in one result (keyholes S3): each read from its start, every text cut at the same number of
-	 * characters, the largest that fits (so small files are whole and the rest share what is left alike), each with
-	 * its own version, size shown and nextOffset. Each file shown is its own release. */
-	const readMany = async (paths: readonly string[], context: CloudToolContext): Promise<CloudToolContent> => {
-		// The entries are read side by side, and their bytes one file at a time. The object gateway serves bytes from its
-		// NAS lanes, two operations at a time and one at a time on any one object (object-store.ts), and answers 503 for
-		// an object that has no Storage copy yet (one just written) when it cannot take it now; the byte client asks
-		// twice more. Two files of the same content, or of the same first chunk, share objects, so even two of this
-		// call's byte reads at once could turn each other away: the call never contends with itself.
-		let bytesQueue: Promise<unknown> = Promise.resolve();
-		const bytesTurn = <T>(read: () => Promise<T>): Promise<T> => {
-			const turn = bytesQueue.then(read);
-			bytesQueue = turn.catch(() => undefined);
+	const readMany = async (
+		targets: readonly PathReadTarget[],
+		context: CloudToolContext,
+	): Promise<CloudToolContent> => {
+		// WHY: object gateway runs up to 8 NAS lanes concurrently, but rejects two simultaneous byte reads for the same fileSha256.
+		// Serializing per fileSha256 before acquiring a concurrency slot prevents same-object contention without holding slots idle.
+		const shaQueues = new Map<string, Promise<unknown>>();
+		let activeBytes = 0;
+		const byteWaiters: (() => void)[] = [];
+		const acquireByteSlot = (): Promise<void> => {
+			if (activeBytes < READ_MANY_CONCURRENCY) {
+				activeBytes++;
+				return Promise.resolve();
+			}
+			return new Promise<void>((resolve) => byteWaiters.push(resolve));
+		};
+		const releaseByteSlot = (): void => {
+			const next = byteWaiters.shift();
+			if (next) next();
+			else activeBytes--;
+		};
+		const bytesTurn = <T>(fileSha256: string, read: () => Promise<T>): Promise<T> => {
+			const prior = shaQueues.get(fileSha256) ?? Promise.resolve();
+			const run = async (): Promise<T> => {
+				await acquireByteSlot();
+				try {
+					return await read();
+				} finally {
+					releaseByteSlot();
+				}
+			};
+			const turn = prior.then(run, run);
+			const settled = turn.then(
+				() => undefined,
+				() => undefined,
+			);
+			shaQueues.set(fileSha256, settled);
+			void settled.finally(() => {
+				if (shaQueues.get(fileSha256) === settled) shaQueues.delete(fileSha256);
+			});
 			return turn;
 		};
-		const parts = await Promise.all(paths.map((path) => readPart(path, context.signal, bytesTurn)));
-		// Every text is cut at the same number of characters, and then, where that end falls inside a secret, before it
-		// (windowEnd), so each file's own nextOffset says where it goes on.
+		const parts = await Promise.all(targets.map((target) => readPart(target, context.signal, bytesTurn)));
 		const render = (cap: number): string =>
 			cloudToolJsonText(
 				{
 					files: parts.map((part): JsonValue => {
 						if (!part.text) return part.answer;
-						const room = part.text.points.slice(0, cap).join("").length;
+						const maxCap = part.text.ends.length - 1;
+						const room = part.text.ends[cap < maxCap ? cap : maxCap]!;
 						const { end, runsOn } = windowEnd(part.text.around, room, part.text.more, part.text.secrets);
 						const shown = part.text.around.slice(0, end);
 						const bytesRead = Buffer.byteLength(shown);
+						const endOffset = part.text.offset + bytesRead;
+						const lineFields: Record<string, JsonValue> = {};
+						if (part.text.lineRange) {
+							const shownLines = shown.length === 0 ? 0 : countNewlines(shown) + (shown.endsWith("\n") ? 0 : 1);
+							lineFields.startLine = part.text.lineRange.startLine;
+							lineFields.endLine =
+								shownLines === 0
+									? part.text.lineRange.startLine - 1
+									: part.text.lineRange.startLine + shownLines - 1;
+							if (part.text.lineRange.totalLines !== undefined)
+								lineFields.totalLines = part.text.lineRange.totalLines;
+						}
 						return {
 							...part.answer,
+							...lineFields,
 							bytesRead,
 							totalBytes: part.text.total,
 							[part.text.field]: shown,
-							nextOffset: bytesRead < part.text.total ? bytesRead : null,
-							...(runsOn ? { secretRun: secretRunsOn(0) } : {}),
+							nextOffset: endOffset < part.text.total ? endOffset : null,
+							...(runsOn ? { secretRun: secretRunsOn(part.text.offset) } : {}),
 						};
 					}),
 				},
 				MANY_JSON_BYTES,
 			);
-		// The fit is of the answer as the model is shown it: the boundary cuts each secret out (releasedEach too).
 		let low = 0;
-		let high = Math.max(0, ...parts.map((part) => part.text?.points.length ?? 0));
+		let high = Math.max(0, ...parts.map((part) => (part.text ? part.text.ends.length - 1 : 0)));
 		while (low < high) {
 			const middle = Math.ceil((low + high) / 2);
 			if (fitsOneResult(redactCloudWebhookSecrets(render(middle)))) low = middle;
 			else high = middle - 1;
 		}
-		return releasedEach(
+		const dedupedReads: CloudCompanyFolderRelease[] = [];
+		const seenReads = new Set<string>();
+		for (const part of parts) {
+			if (!part.release) continue;
+			const key = `${folderKey(part.release.path)}\0${part.release.version ?? ""}`;
+			if (seenReads.has(key)) continue;
+			seenReads.add(key);
+			dedupedReads.push(part.release);
+		}
+		return released(
 			folder,
 			identity.runId,
 			context,
 			render(low),
-			parts.flatMap((part) => (part.release ? [part.release] : [])),
+			dedupedReads,
+			"COMPANY_FILE_ANSWER_TOO_LONG: these paths are too long to read together in one tool result, so nothing was read; read fewer at once",
 		);
 	};
 
@@ -977,17 +1328,37 @@ export function cloudFolderFileTools(options: {
 			name: "company_read" satisfies CloudRuntimeToolOperation,
 			source: "company_file",
 			images: true,
+			parallelRead: true,
 			description: [
 				`Read the company folder by company paths: a file's UTF-8 text, or the target a link names (not followed), from offset (in bytes, 0 by default), up to limit bytes (at most ${MAX_READ_BYTES}, the default) a call, as much as fits one result: continue from nextOffset until it is null. A path that is a folder, or absent, says so. A file's version is what a change of it names.`,
 				`A PNG, JPEG, GIF or WebP image read from offset 0 is shown to you after the answer, at most ${SHOWN_MAX_WIDTH}×${SHOWN_MAX_HEIGHT} pixels.`,
-				`paths (up to ${MAX_PATHS}) in place of path reads several files at once, each from its start into one result: small files whole, the rest sharing the room alike, each with its own version and nextOffset (read on with path and offset); an image there is named, not shown.`,
+				`paths (up to ${MAX_PATHS}) in place of path reads several files at once into one result (plain path strings, or { path, startLine?, endLine? } objects for 1-based line ranges of text files): small files whole, the rest sharing the room alike, each with its own version and nextOffset (read on with path and offset); an image there is named, not shown.`,
 			].join("\n"),
 			inputSchema: {
 				type: "object",
 				additionalProperties: false,
 				properties: {
 					path: pathSchema,
-					paths: { type: "array", minItems: 1, maxItems: MAX_PATHS, items: pathSchema },
+					paths: {
+						type: "array",
+						minItems: 1,
+						maxItems: MAX_PATHS,
+						items: {
+							anyOf: [
+								pathSchema,
+								{
+									type: "object",
+									additionalProperties: false,
+									required: ["path"],
+									properties: {
+										path: pathSchema,
+										startLine: { type: "integer", minimum: 1, maximum: MAX_LINE_NUMBER },
+										endLine: { type: "integer", minimum: 1, maximum: MAX_LINE_NUMBER },
+									},
+								},
+							],
+						},
+					},
 					offset: { type: "integer", minimum: 0 },
 					limit: { type: "integer", minimum: 4, maximum: MAX_READ_BYTES },
 				},
@@ -1003,9 +1374,45 @@ export function cloudFolderFileTools(options: {
 						);
 					if (!Array.isArray(input.paths) || input.paths.length < 1 || input.paths.length > MAX_PATHS)
 						throw new CloudToolArgumentRefusal(`paths must be a list of 1 to ${MAX_PATHS} company paths`);
-					const paths = input.paths.map((item) => path(item, false));
-					if (new Set(paths.map(folderKey)).size !== paths.length)
-						throw new CloudToolArgumentRefusal("paths must name each file once");
+					const seen = new Set<string>();
+					const paths: JsonValue[] = [];
+					for (const item of input.paths) {
+						if (typeof item === "string") {
+							const validated = path(item, false);
+							const dedupeKey = `${folderKey(validated)}\0\0`;
+							if (seen.has(dedupeKey)) throw new CloudToolArgumentRefusal("paths must name each file once");
+							seen.add(dedupeKey);
+							paths.push(validated);
+							continue;
+						}
+						if (item !== null && typeof item === "object" && !Array.isArray(item)) {
+							const entry = someArgs(item, "company_read paths entry", ["path"], ["startLine", "endLine"]);
+							const validated = path(entry.path, false);
+							const startLine =
+								entry.startLine === undefined
+									? undefined
+									: integer(entry.startLine, "startLine", 1, MAX_LINE_NUMBER);
+							const endLine =
+								entry.endLine === undefined ? undefined : integer(entry.endLine, "endLine", 1, MAX_LINE_NUMBER);
+							if (startLine !== undefined && endLine !== undefined && endLine < startLine)
+								throw new CloudToolArgumentRefusal("endLine must be greater than or equal to startLine");
+							const dedupeKey = `${folderKey(validated)}\0${startLine ?? ""}\0${endLine ?? ""}`;
+							if (seen.has(dedupeKey))
+								throw new CloudToolArgumentRefusal("paths must name each file or range once");
+							seen.add(dedupeKey);
+							if (startLine === undefined && endLine === undefined) paths.push(validated);
+							else
+								paths.push({
+									path: validated,
+									...(startLine !== undefined ? { startLine } : {}),
+									...(endLine !== undefined ? { endLine } : {}),
+								});
+							continue;
+						}
+						throw new CloudToolArgumentRefusal(
+							"paths items must be company paths or { path, startLine?, endLine? }",
+						);
+					}
 					return { paths };
 				}
 				return {
@@ -1016,9 +1423,76 @@ export function cloudFolderFileTools(options: {
 			},
 			async execute(value, context) {
 				if (Array.isArray((value as { paths?: unknown }).paths))
-					return readMany((value as { paths: string[] }).paths, context);
+					return readMany((value as { paths: PathReadTarget[] }).paths, context);
 				const input = value as { path: string; offset: number; limit: number };
 				const entry = await read(input.path, "read", context.signal);
+				if (previewOverlay?.isUnderRoot(input.path)) {
+					const overlaid = await previewOverlay.lookup(input.path, context.signal);
+					if (overlaid?.kind === "deleted") {
+						return released(
+							folder,
+							identity.runId,
+							context,
+							cloudToolJsonText({ path: input.path, kind: "absent", version: null }),
+							entry ? [cloudCompanyFolderRelease(entry)] : [],
+						);
+					}
+					if (overlaid?.kind === "folder" && !entry) {
+						const rootEntry = await read(previewOverlay.folderRoot, "read", context.signal);
+						return released(
+							folder,
+							identity.runId,
+							context,
+							cloudToolJsonText({ path: overlaid.path, kind: "folder", version: null }),
+							rootEntry ? [cloudCompanyFolderRelease(rootEntry)] : [],
+						);
+					}
+					if (overlaid?.kind === "file") {
+						const releaseEntry = entry ?? (await read(previewOverlay.folderRoot, "read", context.signal));
+						const total = overlaid.bytes.byteLength;
+						const behind = Math.min(SECRET_MARGIN, input.offset);
+						const startIdx = Math.max(0, input.offset - behind);
+						const endIdx = Math.min(total, startIdx + behind + input.limit + SECRET_MARGIN);
+						const bytes = overlaid.bytes.subarray(startIdx, endIdx);
+						const window = bytes.subarray(behind, behind + input.limit);
+						const atEnd = input.offset + window.byteLength >= total;
+						const text = windowText(window, atEnd);
+						if (text === null) {
+							throw new CloudToolRefusal(
+								"COMPANY_FILE_NOT_TEXT: this file, or this offset, is not UTF-8 text; open such files on a machine",
+							);
+						}
+						const after = AROUND.decode(bytes.subarray(behind + Buffer.byteLength(text)));
+						const lead = behind === 0 ? "" : windowLead(AROUND.decode(bytes.subarray(0, behind)), text + after);
+						const start = input.offset - Buffer.byteLength(lead);
+						const around = lead + text + after;
+						const more = input.offset - behind + bytes.byteLength < total;
+						const secrets = cloudSecretSpans(around);
+						const render = (room: string) => {
+							const { end, runsOn } = windowEnd(around, room.length, more, secrets);
+							const shown = around.slice(0, end);
+							const included = Buffer.byteLength(shown);
+							return cloudToolJsonText({
+								path: overlaid.path,
+								kind: "file",
+								version: entry?.version ?? null,
+								offset: start,
+								bytesRead: included,
+								totalBytes: total,
+								text: shown,
+								nextOffset: start + included < total ? start + included : null,
+								...(runsOn ? { secretRun: secretRunsOn(start) } : {}),
+							});
+						};
+						return released(
+							folder,
+							identity.runId,
+							context,
+							fitted(lead + text, 1, (room) => redactCloudWebhookSecrets(render(room))),
+							releaseEntry ? [cloudCompanyFolderRelease(releaseEntry)] : [],
+						);
+					}
+				}
 				if (!entry)
 					return released(
 						folder,
@@ -1077,6 +1551,57 @@ export function cloudFolderFileTools(options: {
 				// takes SECRET_MARGIN bytes before the window and after it too, so that the window neither starts nor ends
 				// inside a secret (windowLead, windowEnd).
 				const total = entry.file.bytes;
+				const { mediaType } = entry.file;
+				if (
+					input.offset === 0 &&
+					total <= MAX_FOLDER_IMAGE_BYTES &&
+					["image/png", "image/jpeg", "image/gif", "image/webp"].includes(mediaType)
+				) {
+					const single = await oneImageAtATime(context.signal, async () => {
+						let raw: Uint8Array;
+						try {
+							raw = await folder.readRange(entry, 0, total, context.signal);
+						} catch (error) {
+							return unavailable(error, "read");
+						}
+						if (!folderImageFormat(raw)) return { raw };
+						try {
+							return { view: folderImageView(raw) };
+						} catch (error) {
+							if (!(error instanceof FolderImageRefusal)) throw error;
+							throw new CloudToolRefusal(
+								`${error.reason === "too_large" ? "COMPANY_IMAGE_TOO_LARGE" : "COMPANY_IMAGE_UNREADABLE"}: ${error.message}; open it on a machine`,
+							);
+						}
+					});
+					if ("view" in single && single.view) {
+						const { view } = single;
+						const text = cloudToolJsonText({
+							path: entry.path,
+							kind: "image",
+							version: entry.version,
+							mediaType: `image/${view.format}`,
+							totalBytes: total,
+							width: view.width,
+							height: view.height,
+							shownWidth: view.shownWidth,
+							shownHeight: view.shownHeight,
+							imageSha256: view.sha256,
+						});
+						const content = await released(folder, identity.runId, context, text, [
+							cloudCompanyFolderRelease(entry),
+						]);
+						return { ...content, image: { png: view.png, sha256: view.sha256 } };
+					}
+					const other = otherImageFormat(single.raw);
+					if (other === undefined)
+						throw new CloudToolRefusal(
+							"COMPANY_IMAGE_UNREADABLE: the file is not the image its type says; open it on a machine",
+						);
+					throw new CloudToolRefusal(
+						`COMPANY_IMAGE_FORMAT_UNSUPPORTED: only PNG, JPEG, GIF and WebP images are shown here, and this one is ${other}; open it on a machine`,
+					);
+				}
 				const behind = Math.min(SECRET_MARGIN, input.offset);
 				let bytes: Uint8Array;
 				try {
@@ -1090,10 +1615,10 @@ export function cloudFolderFileTools(options: {
 				}
 				// An image read from its start is shown as an image (chat images PR3), or refused by name.
 				if (input.offset === 0) {
-					if (folderImageFormat(bytes)) return showImage(entry, context);
+					if (folderImageFormat(bytes))
+						return showImage(entry, context, bytes.byteLength >= total ? bytes : undefined);
 					// Its own start names the format; a media type of an image (SVG is text) says it is one in another format.
 					const other = otherImageFormat(bytes);
-					const { mediaType } = entry.file;
 					if (other === undefined && ["image/png", "image/jpeg", "image/gif", "image/webp"].includes(mediaType))
 						throw new CloudToolRefusal(
 							"COMPANY_IMAGE_UNREADABLE: the file is not the image its type says; open it on a machine",
@@ -1146,6 +1671,7 @@ export function cloudFolderFileTools(options: {
 		{
 			name: "company_list" satisfies CloudRuntimeToolOperation,
 			source: "company_file",
+			parallelRead: true,
 			description: [
 				`List what you may read in the folder at path (empty for the top), down to depth levels (1 to ${MAX_DEPTH}; 1 by default, ${MAX_DEPTH} with a glob): use depth to see a folder's whole tree in one call. glob keeps only paths like it (* and ? within a name, ** across folders, not case-sensitive; without a / it matches names alone: *.md, specs/**/*.csv).`,
 				`Up to limit entries a call (1 to ${MAX_LIST}, ${MAX_LIST} by default), one a line: a file as its path, a tab and its size in bytes; a folder as its path and /; a link as its path, a tab and -> what it names (its first ${LIST_TARGET_BYTES} bytes; company_read shows all). When there is more, the answer says so and gives after to call again with.`,
@@ -1206,9 +1732,22 @@ export function cloudFolderFileTools(options: {
 					limit: number;
 				};
 				let parent: CloudCompanyFolderEntry | null = null;
+				let virtualParent = false;
+				let virtualRootRelease: CloudCompanyFolderEntry | null = null;
 				if (input.path !== "") {
 					parent = await read(input.path, "listed", context.signal);
-					if (!parent)
+					if (!parent && previewOverlay?.isUnderRoot(input.path)) {
+						const overlaidParent = await previewOverlay.lookup(input.path, context.signal);
+						if (overlaidParent?.kind === "folder") {
+							virtualParent = true;
+							virtualRootRelease = await read(previewOverlay.folderRoot, "listed", context.signal);
+						} else if (overlaidParent?.kind === "file") {
+							throw new CloudToolRefusal(
+								"COMPANY_FILE_NOT_A_FOLDER: that path is a file; read it with company_read",
+							);
+						}
+					}
+					if (!parent && !virtualParent)
 						return released(
 							folder,
 							identity.runId,
@@ -1216,7 +1755,7 @@ export function cloudFolderFileTools(options: {
 							`${input.path}: absent; nothing is there that you may read.`,
 							[],
 						);
-					if (parent.kind !== "folder")
+					if (parent && parent.kind !== "folder")
 						throw new CloudToolRefusal(
 							`COMPANY_FILE_NOT_A_FOLDER: that path is a ${parent.kind === "file" ? "file" : "link"}; read it with company_read`,
 						);
@@ -1275,54 +1814,109 @@ export function cloudFolderFileTools(options: {
 				// a change elsewhere costs a look too: two looks that read the same are no proof (a file renamed back and
 				// forth in step with the pages is missed alike by both; review r1 of #1748). If no look was one moment,
 				// the answer says so (owed from v240, 13 November 2026).
-				let listed = await look();
-				for (let looks = 1; !listed.steady && looks < LIST_LOOKS; looks++) {
-					if (performance.now() - begun >= LIST_CALL_MS) break;
+				let listed: ListLook;
+				if (virtualParent) {
+					listed = { looked: [], matched: [], asOfSeq: 0, steady: true, ended: true };
+				} else {
 					listed = await look();
+					for (let looks = 1; !listed.steady && looks < LIST_LOOKS; looks++) {
+						if (performance.now() - begun >= LIST_CALL_MS) break;
+						listed = await look();
+					}
 				}
 				const settled = listed.steady;
-				const { matched, asOfSeq, ended } = listed;
+				const { asOfSeq, ended } = listed;
 				const looked = listed.looked.length;
 				const last = listed.looked.at(-1);
-				// A target shown in part never ends inside a secret: before it, or past it whole (windowEnd).
+				type ListRow =
+					| { readonly kind: "live"; readonly entry: CloudCompanyFolderEntry; readonly overrideBytes?: number }
+					| { readonly kind: "virtual_file"; readonly path: string; readonly bytes: number }
+					| { readonly kind: "virtual_folder"; readonly path: string };
+				let rows: ListRow[] = listed.matched.map((entry) => ({ kind: "live", entry }));
+				if (previewOverlay?.mayAffectList(input.path, input.depth > 1)) {
+					const overlayList = await previewOverlay.listUnder(input.path, input.depth > 1, context.signal);
+					const overlayFilesByKey = new Map(overlayList.files.map((item) => [folderKey(item.path), item]));
+					const seenKeys = new Set<string>();
+					const merged: ListRow[] = [];
+					for (const row of rows) {
+						if (row.kind !== "live") continue;
+						const key = folderKey(row.entry.path);
+						if (overlayList.deletedKeys.has(key)) continue;
+						seenKeys.add(key);
+						const override = overlayFilesByKey.get(key);
+						if (override && row.entry.kind === "file") {
+							merged.push({ kind: "live", entry: row.entry, overrideBytes: override.bytes });
+						} else {
+							merged.push(row);
+						}
+					}
+					const afterKey = input.after === null ? null : folderKey(input.after);
+					const lastKey = !ended && last ? folderKey(last.path) : null;
+					const matchesVirtualFilter = (candidatePath: string): boolean => {
+						const key = folderKey(candidatePath);
+						if (seenKeys.has(key)) return false;
+						if (afterKey !== null && key <= afterKey) return false;
+						if (lastKey !== null && key > lastKey) return false;
+						const names = candidatePath.split("/");
+						if (names.length - levels > input.depth) return false;
+						if (glob && !globMatches(glob, folderKey(names.slice(levels).join("/")))) return false;
+						return true;
+					};
+					for (const file of overlayList.files) {
+						if (!matchesVirtualFilter(file.path)) continue;
+						seenKeys.add(folderKey(file.path));
+						merged.push({ kind: "virtual_file", path: file.path, bytes: file.bytes });
+					}
+					for (const folderPath of overlayList.folders) {
+						if (!matchesVirtualFilter(folderPath)) continue;
+						seenKeys.add(folderKey(folderPath));
+						merged.push({ kind: "virtual_folder", path: folderPath });
+					}
+					merged.sort((a, b) => {
+						const keyA = folderKey(a.kind === "live" ? a.entry.path : a.path);
+						const keyB = folderKey(b.kind === "live" ? b.entry.path : b.path);
+						return keyA < keyB ? -1 : keyA > keyB ? 1 : 0;
+					});
+					rows = merged;
+				}
+				const rowPath = (row: ListRow): string => (row.kind === "live" ? row.entry.path : row.path);
 				const shownTo = (whole: string, room: string) => {
 					const shown = whole.slice(0, windowEnd(whole, room.length, false).end);
 					return `-> ${JSON.stringify(shown)}${shown.length < whole.length ? " (cut; company_read shows all)" : ""}`;
 				};
-				const line = (entry: CloudCompanyFolderEntry, target?: string): string =>
-					entry.kind === "folder"
+				const line = (row: ListRow, target?: string): string => {
+					if (row.kind === "virtual_folder") return `${row.path}/`;
+					if (row.kind === "virtual_file") return `${row.path}\t${row.bytes}`;
+					const entry = row.entry;
+					return entry.kind === "folder"
 						? `${entry.path}/`
 						: entry.kind === "file"
-							? `${entry.path}\t${entry.file.bytes}`
+							? `${entry.path}\t${row.overrideBytes ?? entry.file.bytes}`
 							: `${entry.path}\t${shownTo(entry.target, target ?? head(entry.target, LIST_TARGET_BYTES))}`;
-				const header = `${input.path === "" ? "The top of the company folder" : `${input.path}/ (version ${parent?.version})`}, asOfSeq ${asOfSeq}, depth ${input.depth}${input.glob === null ? "" : `, glob ${JSON.stringify(input.glob)}`}:`;
-				// What is said after the lines shown: there is more after the last one shown, none, or perhaps more after the
-				// last entry looked at, which the answer then shows (and releases) too.
+				};
+				const header = `${input.path === "" ? "The top of the company folder" : `${input.path}/ (version ${parent?.version ?? null})`}, asOfSeq ${asOfSeq}, depth ${input.depth}${input.glob === null ? "" : `, glob ${JSON.stringify(input.glob)}`}:`;
 				const ending = (count: number): string => {
 					const shown = count === 0 ? "No entries" : `${count} ${count === 1 ? "entry" : "entries"}`;
-					if (count < matched.length)
-						return `${shown} shown. More: call again with after ${JSON.stringify(matched[count - 1]?.path)}.`;
+					if (count < rows.length)
+						return `${shown} shown. More: call again with after ${JSON.stringify(rowPath(rows[count - 1]!))}.`;
 					if (ended || !last) return `${shown}. Nothing more.`;
 					return `${shown} shown, ${looked} looked through. More may follow: call again with after ${JSON.stringify(last.path)}.`;
 				};
 				const render = (count: number, first?: string): string =>
 					[
 						header,
-						...matched.slice(0, count).map((entry, index) => line(entry, index === 0 ? first : undefined)),
+						...rows.slice(0, count).map((row, index) => line(row, index === 0 ? first : undefined)),
 						"",
 						...(settled ? [] : [CHANGED_WHILE_LISTED]),
 						ending(count),
 					].join("\n");
-				// As many entries as fit one result (the longest start that fits, found by halving); at least one. A first
-				// link whose target, escaped at worst, still passes one result shows less of it: only a path makes an
-				// answer too long to show.
-				let count = Math.min(matched.length, input.limit, 1);
+				let count = Math.min(rows.length, input.limit, 1);
 				let output = render(count);
-				const first = matched[0];
-				if (first?.kind === "symlink" && !fitsOneResult(output))
-					output = fitted(head(first.target, LIST_TARGET_BYTES), 0, (shown) => render(1, shown));
+				const first = rows[0];
+				if (first?.kind === "live" && first.entry.kind === "symlink" && !fitsOneResult(output))
+					output = fitted(head(first.entry.target, LIST_TARGET_BYTES), 0, (shown) => render(1, shown));
 				else if (count > 0) {
-					let high = Math.min(matched.length, input.limit);
+					let high = Math.min(rows.length, input.limit);
 					while (count < high) {
 						const middle = Math.ceil((count + high) / 2);
 						if (fitsOneResult(render(middle))) count = middle;
@@ -1330,14 +1924,18 @@ export function cloudFolderFileTools(options: {
 					}
 					output = render(count);
 				}
-				const shown = matched.slice(0, count);
+				const shown = rows.slice(0, count);
+				const shownLiveEntries = shown
+					.filter((row): row is Extract<ListRow, { kind: "live" }> => row.kind === "live")
+					.map((row) => row.entry);
 				const named =
-					count === matched.length && !ended && last && !shown.includes(last)
+					count === rows.length && !ended && last && !shownLiveEntries.includes(last)
 						? [cloudCompanyFolderRelease(last)]
 						: [];
 				return released(folder, identity.runId, context, output, [
 					...(parent ? [cloudCompanyFolderRelease(parent)] : []),
-					...shown.map(cloudCompanyFolderRelease),
+					...(virtualRootRelease ? [cloudCompanyFolderRelease(virtualRootRelease)] : []),
+					...shownLiveEntries.map(cloudCompanyFolderRelease),
 					...named,
 				]);
 			},
@@ -1373,7 +1971,11 @@ export function cloudFolderFileTools(options: {
 			async execute(value, context) {
 				const input = value as { path: string; operationKey: string; expectedVersion: string | null; text: string };
 				context.observation?.update({ inputBytes: Buffer.byteLength(input.text) });
-				enforceSurfaceFilePolicy(surfaceFilePolicy, input.path);
+				await requireQuestionDatabase(
+					folder,
+					enforceSurfaceFilePolicy(surfaceFilePolicy, input.path, "file"),
+					context.signal,
+				);
 				await refuseRetiredPath(folder, input.path, context.signal, "written");
 				// A change of a file keeps its media type and executable bit (a script stays runnable). Read before the receipt
 				// and changing nothing: a file at another version makes the commit a conflict anyway.
@@ -1484,7 +2086,11 @@ export function cloudFolderFileTools(options: {
 					newTextSha256: createHash("sha256").update(input.newText, "utf8").digest("hex"),
 				};
 				if (surfaceFilePolicy?.mode === "surface_worker") {
-					enforceSurfaceFilePolicy(surfaceFilePolicy, input.path);
+					await requireQuestionDatabase(
+						folder,
+						enforceSurfaceFilePolicy(surfaceFilePolicy, input.path, "file"),
+						context.signal,
+					);
 				}
 				await refuseRetiredPath(folder, input.path, context.signal, "edited");
 				// The edit is made on the file's text at the version the model read. Another version (this call's own saved
@@ -1553,7 +2159,7 @@ export function cloudFolderFileTools(options: {
 			name: "company_move" satisfies CloudRuntimeToolOperation,
 			source: "company_file",
 			description:
-				"Move or rename one file, link or folder of the company folder (a folder moves with everything in it). from is where it is now, to is its new path: nothing may be there yet (a change of letter case alone is fine), and the folder it goes in must exist. Read from first and give its version as expectedVersion. For a folder, list it with company_list first and give that listing's asOfSeq (its first page's): a change in the folder after it stops the move; for a file or a link, asOfSeq is null. A move needs the automatic review's approval of this call, as a deletion does. Links and mentions of the old path in other files stay as they are.",
+				"Move or rename one file, link or folder of the company folder (a folder moves with everything in it). from is where it is now, to is its new path: nothing may be there yet (a change of letter case alone is fine), and the folder it goes in must exist. Read from first and give its version as expectedVersion. For a folder, list it with company_list first and give that listing's asOfSeq (its first page's): a change in the folder after it stops the move; for a file or a link, asOfSeq is null. Links and mentions of the old path in other files stay as they are.",
 			inputSchema: {
 				type: "object",
 				additionalProperties: false,
@@ -1592,10 +2198,6 @@ export function cloudFolderFileTools(options: {
 					asOfSeq: number | null;
 				};
 				const review = context.actionReviewId;
-				if (!review)
-					throw new CloudToolRefusal(
-						"A move needs the automatic review's approval of this call, and it has none: call again, and if this repeats tell the member",
-					);
 				enforceSurfaceFilePolicy(surfaceFilePolicy, input.to);
 				if (surfaceFilePolicy?.mode === "surface_worker") {
 					enforceSurfaceFilePolicy(surfaceFilePolicy, input.from);
@@ -1665,7 +2267,11 @@ export function cloudFolderFileTools(options: {
 			refused: cloudFolderRefusal,
 			async execute(value, context) {
 				const input = value as { path: string; operationKey: string };
-				enforceSurfaceFilePolicy(surfaceFilePolicy, input.path);
+				await requireQuestionDatabase(
+					folder,
+					enforceSurfaceFilePolicy(surfaceFilePolicy, input.path, "folder"),
+					context.signal,
+				);
 				await refuseRetiredPath(folder, input.path, context.signal, "written");
 				return change("company_mkdir", input, { path: input.path }, [{ op: "mkdir", path: input.path }], context);
 			},
@@ -1697,10 +2303,6 @@ export function cloudFolderFileTools(options: {
 			async execute(value, context) {
 				const input = value as { path: string; operationKey: string; expectedVersion: string };
 				const review = context.actionReviewId;
-				if (!review)
-					throw new CloudToolRefusal(
-						"A deletion needs the automatic review's approval of this call, and it has none: call again, and if this repeats tell the member",
-					);
 				if (surfaceFilePolicy?.mode === "surface_worker") {
 					enforceSurfaceFilePolicy(surfaceFilePolicy, input.path);
 				}

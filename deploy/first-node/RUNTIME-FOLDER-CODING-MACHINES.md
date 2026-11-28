@@ -170,7 +170,12 @@ own repository's machine. Jonas's "one machine per member" (24 September 2026) s
 member who uses one coding agent on one repository has one machine. The machine's row keeps today's shape
 (`qorpera_coding_machines`, kind `member`); 5a adds `staff_agent_id`, `repository` (the code area's `<owner>/<name>`),
 `setup_digest` and `number` to it and widens the unique index `qorpera_coding_machines_current` from `(profile_id,
-environment_id, member_user_id)` to those seven columns (still where `kind = 'member' and removed_at is null`). `number`
+environment_id, member_user_id)` to those seven columns (still where `kind = 'member' and removed_at is null`).
+Non-git Studio (`surface_folder`) and Ops (`surface_ops`) surface coding sessions (migration `20260930910000`) store
+`repository = null` on `qorpera_coding_sessions` and map to the reserved machine repository key
+`qorpera/surface-workspace` (refused for real git repositories by `qorpera_coding_repository_valid`, so no git
+repository can share that machine), attaching at `/company` with direct `/company` commits and company-data passes
+refused so changes flow through surface staging. `number`
 is the machine's place when one is full (5k). The LXD name stays `qorpera-coding-machine-<machine_id hex>`
 (`lxdCodingMachineName`, `coding-machine.ts:78`).
 
@@ -355,8 +360,9 @@ The core enforces the rules (5b, §7 item 9 as amended here):
 - leases on the shared files in `repo.git` (`refs/`, `packed-refs`, `shallow`), with the version check at the rename
   as the correctness rule: `X` and its reflog `logs/X` land together or not at all. A lease lives as long as its view.
   Objects take no lease: a session writes them freely and never removes them;
-- the per-worker rule: only a worker's session and the platform write under `worktrees/<workerId>/` and
-  `repo.git/worktrees/<workerId>/`, and no session takes a lease on another worker's branch
+- the per-worker rule: only a worker's session view and the platform write under `repo.git/worktrees/<workerId>/`, and
+  only that worker's session view, its live coding turn run (for workspace assets such as `make_picture`), and the
+  platform write under `worktrees/<workerId>/`; no session takes a lease on another worker's branch
   `refs/heads/qorpera/coding/<other>`;
 - `refs/stash` refused (it is shared between all worktrees);
 - no session deletes a published path under `repo.git/objects` (EPERM), and `objects/pack/*.keep` is never published;
@@ -541,10 +547,13 @@ A boundary's answer carries step 4's reasons per view (4c), so the turn's report
 
 ## Setup file and snapshots
 
-> **Scope reset, 2026-10-17.** This section is deferred with the rest of 5h, the Cursor and devcontainer
-> mappings included (the note at the top). The merged setup parser and snapshot records (#1100 and #1131) stay,
-> unused, with their tables and migrations. A coding machine with no setup is the accepted core baseline. The
-> section stays as the record.
+> **Implemented (`20260930854000`, step 5h).** Setup discovery (`.qorpera/environment.json`, `.cursor/environment.json`,
+> `.devcontainer/devcontainer.json`), canonical `setup_digest` propagation into `qorpera_plan_coding_machine`, background
+> scrubbed LXD snapshot builds on the agent plug (`CodingSnapshotBuilder`), per-attach worktree `install`/`start`/tracked
+> `terminals` lifecycle hooks (`CodingSetupLifecycle`), optional stopped pre-unpacked standby VMs (`CodingStandbyPool`),
+> and `codingAuxiliary` node inventory headroom accounting are now wired behind opt-in executor config (`snapshots`,
+> `standbyPoolSize`). Stateful VM memory suspend/resume remains deferred pending live LXD 6.9 proof; a coding machine with
+> no setup file continues on the core baseline unchanged.
 
 **Which file.** The first that exists at the root of the default branch: ours (`.qorpera/environment.json`, with
 Cursor's keys), then `.cursor/environment.json`, then `.devcontainer/devcontainer.json`. The code host reads it with
@@ -713,13 +722,17 @@ The limits:
 - a file too big to check (over 1 GiB inflated, or alone in a pack over 512 MiB) can't be saved in git on a machine with
   values: the way out drops it only from a refused commit, and a commit that carries it again is refused again.
 
-Since 5j-4, the executor asks the company's secret broker for the session's environment once for each command it
-starts, and masks that command's output, `output.log` and receipts with those values and the values of every other
-session on the machine. A session's values stay in the masks until the machine's last session is released, or until the
-machine stops, restarts for the folder, gets a new disk, sleeps or is removed (in each case SQL has already ended every
-attachment, so this behaves like an executor restart and the next attach asks the vault again). When the
-executor does not know the values a command runs with (it restarted after the start, or the guest did not confirm that
-it took this start's environment), none of that command's output is kept: the bytes are counted lost.
+Since 5j-4, the executor asks the company's secret broker for the session's environment on attach and on command start
+whenever the session's `vaultEnvVersion` from `qorpera_authorize_coding_command_v2` changes (or on every command start
+when no `vaultEnvVersion` is supplied). While an attachment stays on the same machine with an unchanged
+`vaultEnvVersion`, the executor reuses the session's cached answer in memory, so `environment_secret_used` audit rows
+are recorded once per session, `vaultEnvVersion`, and machine rather than once per command start. The executor masks
+each command's output, `output.log` and receipts with those values and the values of every other session on the machine.
+A session's values stay in the masks until the machine's last session is released, or until the machine stops, restarts
+for the folder, gets a new disk, sleeps or is removed (in each case SQL has already ended every attachment, so this
+behaves like an executor restart and the next attach asks the vault again). When the executor does not know the values a
+command runs with (it restarted after the start, or the guest did not confirm that it took this start's environment),
+none of that command's output is kept: the bytes are counted lost.
 
 An older value, such as a secret's value before it was changed, can still be on the machine (in a process started
 before, a container or a file). So each answer also brings the older values used on this machine by this member

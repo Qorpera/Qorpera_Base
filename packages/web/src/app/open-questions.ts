@@ -16,6 +16,7 @@ import type { OpenQuestion } from "../cloud/open-questions.ts";
 import type { ActionReviewAnswer } from "../cloud/review-rules.ts";
 import { selectSessionExecutionSponsor } from "../cloud/session-input.ts";
 import type { JsonValue } from "../cloud/types.ts";
+import type { MailAddressCalls } from "../ui/mail-address.ts";
 import type { CompanyController, ConversationState } from "./company.ts";
 import { Store, throttle } from "./state.ts";
 
@@ -61,6 +62,7 @@ export interface OpenQuestionsState {
 	/** The cloud has no such read yet (before 20260930706000): nothing is asked again. */
 	readonly unavailable: boolean;
 	readonly hasLogin?: boolean;
+	readonly canChooseMailAddress?: boolean;
 }
 
 function unsettled(editor: EmailDraftEditor): boolean {
@@ -85,12 +87,13 @@ const LOGIN_AGAIN_MS = 300_000;
 export const ANSWERED_HOLD_MS = 2_200;
 
 export class OpenQuestions {
-	readonly store = new Store<OpenQuestionsState>({ questions: [], decisions: [], read: false, unavailable: false });
+	readonly store: Store<OpenQuestionsState>;
 	readonly #company: CompanyController;
 	readonly #accounts: QuestionAccounts;
 	/** Cards answered from here: a read on its way when the answer went keeps them off the list. */
 	readonly #answered = new Set<string>();
 	#watchers = 0;
+	#paused = false;
 	#stopWatching: (() => void) | undefined;
 	#reads = 0;
 	#source: "company" | "member" | "questions" = "company";
@@ -107,18 +110,37 @@ export class OpenQuestions {
 	#again = false;
 	/** A hint's read, at most once an interval; one still queued when the last watcher left is not made. */
 	readonly #readSoon = throttle(() => {
-		if (this.#watchers > 0) void this.refresh();
+		if (this.#watchers > 0 && !this.#paused) void this.refresh();
 	}, HINT_MS);
 
 	constructor(company: CompanyController, accounts: QuestionAccounts) {
 		this.#company = company;
 		this.#accounts = accounts;
+		this.store = new Store<OpenQuestionsState>({
+			questions: [],
+			decisions: [],
+			read: false,
+			unavailable: false,
+			canChooseMailAddress: company.canChooseMailAddress(),
+		});
 	}
 
-	/** Reads while someone looks: the first watcher starts the reads, the last one's stop ends them. */
+	pause(): void {
+		if (this.#paused) return;
+		this.#paused = true;
+		this.#stopWatching?.();
+		this.#stopWatching = undefined;
+	}
+
+	resume(): void {
+		if (!this.#paused) return;
+		this.#paused = false;
+		if (this.#watchers > 0 && !this.#stopWatching) this.#start();
+	}
+
 	watch(): () => void {
 		this.#watchers++;
-		if (this.#watchers === 1) this.#start();
+		if (this.#watchers === 1 && !this.#paused) this.#start();
 		let stopped = false;
 		return () => {
 			if (stopped) return;
@@ -130,9 +152,8 @@ export class OpenQuestions {
 		};
 	}
 
-	/** Reads the list again: one read at a time, and one more after it when asked meanwhile. */
 	refresh(): Promise<void> {
-		if (this.store.get().unavailable || this.#company.signal.aborted) return Promise.resolve();
+		if (this.store.get().unavailable || this.#company.signal.aborted || this.#paused) return Promise.resolve();
 		if (this.#reading) {
 			this.#again = true;
 			return this.#reading;
@@ -176,7 +197,7 @@ export class OpenQuestions {
 			)
 			.finally(() => {
 				this.#reading = undefined;
-				if (this.#again && this.#watchers > 0) {
+				if (this.#again && this.#watchers > 0 && !this.#paused) {
 					this.#again = false;
 					void this.refresh();
 				}
@@ -196,6 +217,23 @@ export class OpenQuestions {
 		await this.#chooseAccount(approval.sessionId);
 		await this.#company.answerActionReview(approval.sessionId, approval.interactionId, answer, ruleText);
 		this.#answered.add(approval.interactionId);
+	}
+
+	canChooseMailAddress(): boolean {
+		return this.#company.canChooseMailAddress();
+	}
+
+	mailAddressCalls(question: OpenQuestion): MailAddressCalls {
+		const calls = this.#company.mailAddressCalls(question.sessionId, question.interactionId);
+		return {
+			...calls,
+			choose: async (handle) => {
+				await this.#chooseAccount(question.sessionId);
+				const address = await calls.choose(handle);
+				this.#answered.add(question.interactionId);
+				return address;
+			},
+		};
 	}
 
 	draftEditor(draft: OpenDraft): EmailDraftEditor {
@@ -385,15 +423,31 @@ export class OpenQuestions {
 		const stopHints = this.#company.onInvalidate((resource) => {
 			if (resource === "sessions") this.#readSoon();
 		});
+		let connectedTick = 0;
 		const clock = setInterval(() => {
-			if (typeof document === "undefined" || document.visibilityState !== "hidden") void this.refresh();
+			if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+			// WHY: Sessions Realtime hints drive live updates; back off connected fallback polls from 30s to 2m.
+			if (this.#company.store.get().realtime === "connected") {
+				if (++connectedTick % 4 !== 0) return;
+			} else {
+				connectedTick = 0;
+			}
+			void this.refresh();
 		}, HEARTBEAT_MS);
 		const mayWrite = () => {
 			const capabilities = this.#company.store.get().team?.capabilities;
 			return `${capabilities?.read === true} ${capabilities?.write === true}`;
 		};
 		let could = mayWrite();
+		let canChooseMail = this.#company.canChooseMailAddress();
+		if (this.store.get().canChooseMailAddress !== canChooseMail)
+			this.store.set({ canChooseMailAddress: canChooseMail });
 		const stopTeam = this.#company.store.subscribe(() => {
+			const nextMail = this.#company.canChooseMailAddress();
+			if (nextMail !== canChooseMail) {
+				canChooseMail = nextMail;
+				this.store.set({ canChooseMailAddress: nextMail });
+			}
 			const can = mayWrite();
 			if (can === could) return;
 			could = can;

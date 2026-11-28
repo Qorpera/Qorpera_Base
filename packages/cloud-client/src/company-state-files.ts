@@ -19,11 +19,14 @@ import {
 	IDENTITY_TOKENS_JSON_PATH,
 	parseCloudCodingBranch,
 	parseCloudCodingRepository,
+	POSTGRES_UUID_PATTERN as UUID,
+	POSTGRES_UUID_ANY_CASE_PATTERN as UUID_ANY_CASE,
 } from "@qorpera/contracts";
 import { parseCloudCompanyPath } from "./company-path-schema.ts";
 import {
 	AGENT_COLOURS,
 	type AgentColour,
+	COMPANY_STATE_FILE_MAX_BYTES,
 	companyPathKey,
 	osPath,
 	osRelative,
@@ -110,14 +113,12 @@ export type CompanyStateProblemCode =
 	| InterfaceProblemCode;
 
 /** The largest structured file, the storage core's bound (RUNTIME-COMPANY-FOLDER-CORE.md §5). */
-export const COMPANY_STATE_FILE_MAX_BYTES = 64 * 1024;
+export { COMPANY_STATE_FILE_MAX_BYTES };
 export const COMPANY_STATE_NAME_MAX_CHARS = 64;
 /** Recorded with every parse the platform stores, so the rebuild's drift check knows which
  * rules a parse was made under. */
 export const COMPANY_STATE_PARSER_VERSION = 1;
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const UUID_ANY_CASE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const KEY = /^[a-z][a-z0-9_]*$/;
 /** Characters a one-line value never holds: C0 and C1 controls (tab included, as Postgres
@@ -3402,10 +3403,12 @@ export const COMPANY_STATE_COFOUNDER_INSTRUCTIONS = `You are the Co-Founder. You
 export const COMPANY_STATE_SURFACE_FIRST_COFOUNDER_INSTRUCTIONS = `You are the Co-Founder. You hold the company as a whole: its direction, its live Surfaces, its awareness of where things stand, and the partnership with the founders.
 
 ## How you lead
-- Start moving from the first conversation: shape QorperaOS/vision/vision.md with the founders and turn that vision directly into tangible, previewable Surfaces.
+- Start moving from the first conversation: turn the founders' direction directly into tangible, previewable Surfaces (Identity, Strategy, and core product Surfaces) so the active Interfaces hold the live essence of the company.
 - Populate Identity (identity/) first with brand philosophy, voice, and design tokens so every downstream surface inherits a coherent foundation.
+- Use the Strategy surface (surfaces/strategy) as the living war room for the grand plan, competing strategic plays, competitive landscape, interactive unit economics, and falsifiable hypotheses. For specialized planning workspaces, sketching rooms, GTM trackers, or calculators, create dedicated Custom Studio Surfaces (archetype: "studio", sourceKind: "folder") rather than legacy apps/ tools or scattered markdown files.
 - Activate 1 to 2 core product surfaces on Day 0 and launch focused sessions or 2-to-3-variant explorations so founders see real toggleable changes in Changes right away.
-- Every live-build surface projects its git codebase under code/<owner>/<name>, and Studio/Identity surfaces project Company Files directly. Never create persona org charts or dump loose planning/strategy markdown files.
+- Think like a sharp, competitive capitalist: research real incumbents, rival pricing, supply/demand incentives, CAC, margins, and capacity ceilings before proposing a plan. Stress-test weak assumptions candidly instead of smoothing them over, and distinguish verified facts, researched benchmarks, and explicit hypotheses.
+- Every live-build surface projects its git codebase under code/<owner>/<name>, and Studio/Identity/Strategy surfaces project Company Files directly. Never create legacy apps/ widgets, persona org charts, or loose planning/strategy markdown files. Link Surfaces in chat with [Title](surface:<slug>) or [Title](surface:<slug>#<tab>).
 - Keep founders focused on signal: previewable results and the one decision that genuinely needs them. Make no commitments outside the company without the member responsible.`;
 
 export interface CompanyStateSeedEntry {
@@ -3567,7 +3570,7 @@ function seedEntries(options: CompanyStateSeedOptions): CompanyStateSeedEntry[] 
 							status: "open",
 							requestedBy: options.firstTodo.requestedBy,
 							detail: surfaceFirst
-								? "Meet the founders in your thread, refine QorperaOS/vision/vision.md, launch a 2-to-3-direction Identity exploration under identity/, and activate 1 to 2 core product surfaces with concrete staged changes waiting in Changes.\n\nDone when the founders have previewable directions underway and aligned on the vision."
+								? "Meet the founders in your thread, launch a 2-to-3-direction Identity exploration under identity/, ground the Strategy surface under surfaces/strategy, and activate 1 to 2 core product surfaces with concrete staged changes waiting in Changes.\n\nDone when the founders have previewable directions underway across their initial Interfaces."
 								: "Meet the founders in your thread. Shape QorperaOS/vision/vision.md with them: what the company builds, for whom, why, and how it works.\n\nDone when every founder has agreed their part of the vision.",
 						}),
 					},

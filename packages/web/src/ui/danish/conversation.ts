@@ -150,10 +150,7 @@ export const CONVERSATION: Record<string, string> = {
 	"{name} is working": "{name} arbejder",
 	"{name} is writing": "{name} skriver",
 	"{name} is using its computer": "{name} bruger sin computer",
-	// A run with no progress for 15 minutes (conversation.ts, interfaces.ts, views/execution-notices.ts)
-	"{agent} has made no progress for {minutes} minutes.": "{agent} har ikke haft fremgang i {minutes} minutter.",
 	"An agent": "En agent",
-	"The work could not be stopped. Try again.": "Arbejdet kunne ikke stoppes. Prøv igen.",
 	// A routine moved off the member's login by someone else (views/execution-notices.ts)
 	"{agent}'s routine no longer runs on your login. {member} moved it to their login.":
 		"{agent}s rutine kører ikke længere på dit login. {member} flyttede den til sit eget login.",
@@ -268,6 +265,8 @@ export const CONVERSATION: Record<string, string> = {
 		"Kørslen startede, men et af dens trin blev afvist. Fejlen ligger hos Qorpera.",
 	"The agent finished without sending its answer. The problem is on Qorpera's side.":
 		"Agenten blev færdig uden at sende sit svar. Fejlen ligger hos Qorpera.",
+	"The coding session ended without finishing its work. The problem is on Qorpera's side.":
+		"Kodningssessionen sluttede uden at gøre sit arbejde færdigt. Fejlen ligger hos Qorpera.",
 	"The run was stopped before it finished.": "Kørslen blev stoppet, før den var færdig.",
 	"The run stopped because of an internal error.": "Kørslen stoppede på grund af en intern fejl.",
 	"The company is out of computer hours. New work starts again once hours are added.":
@@ -502,21 +501,10 @@ export const CONVERSATION: Record<string, string> = {
 	"This conversation's model account can't be used right now. Check it in Settings → AI subscriptions.":
 		"Samtalens modelkonto kan ikke bruges lige nu. Se den under Indstillinger → AI-abonnementer.",
 	"Choose a login to continue.": "Vælg et login for at fortsætte.",
-	"Your login {account} reached its usage limit. Work will go on by itself when it resets (about {time}).":
-		"Dit login {account} har nået sin forbrugsgrænse. Arbejdet fortsætter af sig selv, når grænsen nulstilles (om cirka {time}).",
-	"Your login reached its usage limit. Work will go on by itself when it resets (about {time}).":
-		"Dit login har nået sin forbrugsgrænse. Arbejdet fortsætter af sig selv, når grænsen nulstilles (om cirka {time}).",
-	"Your login {account} reached its usage limit. Work will go on by itself once it has room again; it is checked at least once a day.":
-		"Dit login {account} har nået sin forbrugsgrænse. Arbejdet fortsætter af sig selv, når der er plads igen; det tjekkes mindst én gang om dagen.",
 	"Your login {account} reached its usage limit, and the work it paid for stopped. It does not go on by itself.":
 		"Dit login {account} har nået sin forbrugsgrænse, og det arbejde, det betalte for, er stoppet. Det fortsætter ikke af sig selv.",
 	"Your login reached its usage limit, and the work it paid for stopped. It does not go on by itself.":
 		"Dit login har nået sin forbrugsgrænse, og det arbejde, det betalte for, er stoppet. Det fortsætter ikke af sig selv.",
-	"Your login reached its usage limit. Work will go on by itself once it has room again; it is checked at least once a day.":
-		"Dit login har nået sin forbrugsgrænse. Arbejdet fortsætter af sig selv, når der er plads igen; det tjekkes mindst én gang om dagen.",
-	"{count} min": "{count} min.",
-	"{count} h": "{count} t.",
-	"{count} days": "{count} dage",
 	"Use {account}": "Brug {account}",
 	"Use {account} for all {count} chats waiting on this login":
 		"Brug {account} til alle {count} chats, der venter på dette login",
@@ -573,8 +561,6 @@ export const CONVERSATION: Record<string, string> = {
 	"Not now": "Ikke nu",
 	"“Work while you're away” could not be turned on. Try again.":
 		"“Arbejd, mens du er væk” kunne ikke slås til. Prøv igen.",
-	"All {count} company computers are in use. Close one to open another.":
-		"Alle {count} virksomhedscomputere er i brug. Luk én for at åbne en ny.",
 	"Your monthly Gemini API spend cap of {cap} was reached ({spent} used in {month}). Raise the cap in Settings or switch models to continue.":
 		"Din månedlige forbrugsgrænse for Gemini-API'et på {cap} er nået ({spent} brugt i {month}). Hæv grænsen i Indstillinger, eller skift model for at fortsætte.",
 
@@ -780,21 +766,6 @@ export const CONVERSATION: Record<string, string> = {
 	"1 other change": "1 anden ændring",
 	"{count} other changes": "{count} andre ændringer",
 	Undo: "Fortryd",
-	"Undoing…": "Fortryder…",
-	"Undo: {change}": "Fortryd: {change}",
-	"Undone.": "Fortrudt.",
-	"Not undone: it changed again since.": "Ikke fortrudt: det er ændret igen siden.",
-	"This change is too large to undo here. Ask the agent to change it back.":
-		"Ændringen er for stor til at fortryde her. Bed agenten om at ændre det tilbage.",
-	"This change can't be undone here. Ask the agent to change it back.":
-		"Ændringen kan ikke fortrydes her. Bed agenten om at ændre det tilbage.",
-	"You don't have access to change this.": "Du har ikke adgang til at ændre dette.",
-	"The Company File refused it.": "Virksomhedsfilen afviste det.",
-	"It changed again since.": "Det er ændret igen siden.",
-	"It wasn't saved.": "Det blev ikke gemt.",
-	"Undone in part. {reason}": "Delvist fortrudt. {reason}",
-	"Not undone. {reason}": "Ikke fortrudt. {reason}",
-	"Could not undo. Try again.": "Kunne ikke fortryde. Prøv igen.",
 	// A card's long body (ui/interaction-card.ts).
 	"Show more": "Vis mere",
 	"Show less": "Vis mindre",

@@ -3,11 +3,13 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { JsonValue } from "@qorpera/contracts";
+import { describeSurfaceBlocks, type JsonValue, starterSurfaceLayout } from "@qorpera/contracts";
 import { describe, expect, it, vi } from "vitest";
 import { cloudActionEffect, cloudActionReviewMandate } from "../src/cloud-action-review.ts";
 import type { CloudAgentSendReceipt } from "../src/cloud-agent-mouth.ts";
+import { decodeChangeDiffOutput, parseGitNumstatZ } from "../src/cloud-coding-preflight-land.ts";
 import type { CloudCompanyPathControl } from "../src/cloud-company-path-gateway.ts";
+import { CloudControlRpcRefused } from "../src/cloud-control-errors.ts";
 import { cloudFolderFileTools } from "../src/cloud-folder-file-tools.ts";
 import {
 	cloudCompanyRuntimeInstructions,
@@ -19,6 +21,7 @@ import type { NativeCompanyExecutionRequest, NativeProviderControlPlane } from "
 import { type CloudNativeTool, type CloudToolContext, CloudToolRefusal } from "../src/cloud-native-tool-boundary.ts";
 import type { CloudNativeToolOperationControlPlane } from "../src/cloud-native-tool-operations.ts";
 import { cloudToolsOnDemand } from "../src/cloud-native-tools-on-demand.ts";
+import { CLOUD_PLATFORM_SKILLS } from "../src/cloud-platform-skills.ts";
 import { CLOUD_RUNTIME_NATIVE_BINARY_SHA256 } from "../src/cloud-runtime-bundle.generated.ts";
 import * as runtimeBundle from "../src/cloud-runtime-bundle.ts";
 import {
@@ -28,14 +31,23 @@ import {
 	cloudRuntimeHireBehavior,
 } from "../src/cloud-runtime-hire-overlays.ts";
 import {
+	createCodingPublishArtifactTool,
 	createCodingRecordChangeTool,
+	createCodingReportProgressTool,
 	createManageSurfaceAutomationTool,
 	createProposeSurfaceTool,
 	createStageSurfaceOpsActionTool,
 	createStageSurfacePatchTool,
 	createStartSurfaceSessionTool,
+	createSteerSurfaceSessionTool,
 } from "../src/cloud-surface-tools.ts";
-import { buildSurfaceTurnBrief, SURFACE_STAGED_CODING_INSTRUCTIONS } from "../src/cloud-surface-turn-context.ts";
+import {
+	buildCompanyInterfacesSection,
+	buildSurfaceTurnBrief,
+	parseSurfaceTurnOpenChanges,
+	parseSurfaceTurnResolvedChanges,
+	SURFACE_STAGED_CODING_INSTRUCTIONS,
+} from "../src/cloud-surface-turn-context.ts";
 import { folderWriterFixture } from "./fixtures/folder-writer-fixture.ts";
 import { nativeCompanyContextFixture } from "./fixtures/native-company-context-fixture.ts";
 
@@ -108,12 +120,46 @@ describe("cloud surface runtime tools", () => {
 			slug: "headband",
 			status: "proposed",
 		});
+
+		const isolated = tool.parseArguments({
+			slug: "thetabands",
+			title: "Thetabands",
+			group: "products",
+			archetype: "studio",
+			kind: "product",
+			sourceKind: "folder",
+		}) as Record<string, unknown>;
+		expect(isolated.folderRoot).toBe("surfaces/thetabands");
+
+		const identity = tool.parseArguments({
+			slug: "identity",
+			title: "Identity",
+			group: "products",
+			archetype: "studio",
+			kind: "identity",
+			isGlobal: true,
+			sourceKind: "folder",
+		}) as Record<string, unknown>;
+		expect(identity.folderRoot).toBe("identity");
+
+		const globalReport = tool.parseArguments({
+			slug: "company-research",
+			title: "Company Research",
+			group: "products",
+			archetype: "studio",
+			kind: "report",
+			isGlobal: true,
+			sourceKind: "folder",
+		}) as Record<string, unknown>;
+		expect(globalReport.folderRoot).toBe("surfaces/company-research");
 	});
 
 	it("accepts kind, figure, isGlobal, and activateImmediately on propose_surface and rejects colours and unknown figures", async () => {
 		const surfaceId = randomUUID();
 		const proposeSurface = vi.fn().mockResolvedValue({ id: surfaceId, slug: "website", status: "active" as const });
 		const tool = createProposeSurfaceTool({ proposeSurface });
+		expect(tool.description).toContain('Analytics (live business numbers, kind "dashboard")');
+		expect(JSON.stringify(tool.inputSchema)).toContain("Analytics: studio, kind dashboard.");
 
 		const parsed = tool.parseArguments({
 			slug: "website",
@@ -260,6 +306,24 @@ describe("cloud surface runtime tools", () => {
 				ops: [{ op: "rename", path: "a.md" }],
 			}),
 		).toThrow();
+		expect(() =>
+			tool.parseArguments({
+				title: "Binary",
+				summary: "None",
+				ops: [
+					{
+						op: "write_file",
+						path: "model.glb",
+						file: {
+							manifestSha256: "a".repeat(64),
+							fileSha256: "b".repeat(64),
+							bytes: 1024,
+							mediaType: "model/gltf-binary",
+						},
+					},
+				],
+			}),
+		).toThrow("ops[0].op write_file is not available in stage_surface_patch");
 		expect(() =>
 			tool.parseArguments({
 				title: "Missing content",
@@ -414,10 +478,151 @@ describe("cloud surface runtime tools", () => {
 		expect(text).toContain("section.pricing > button.cta");
 		expect(text).toContain("PreorderCta");
 		expect(text).toContain("src/pages/preorder.astro");
+		expect(text).toContain("git merge main");
+		expect(text).toContain("git cherry-pick");
+		expect(text).toContain("coding_record_change");
 		expect(SURFACE_STAGED_CODING_INSTRUCTIONS).toContain("coding_record_change");
 		expect(SURFACE_STAGED_CODING_INSTRUCTIONS).toContain("direct live projection");
 		expect(SURFACE_STAGED_CODING_INSTRUCTIONS).toContain("toggled on or off simultaneously in Preview");
 		expect(SURFACE_STAGED_CODING_INSTRUCTIONS).toContain("atomic, self-contained, and conflict-minimizing");
+		expect(SURFACE_STAGED_CODING_INSTRUCTIONS).toContain("surfaceGate");
+		expect(SURFACE_STAGED_CODING_INSTRUCTIONS).toContain("apps/<repo>*/index.html");
+		expect(SURFACE_STAGED_CODING_INSTRUCTIONS).toContain("scrolled viewport-sized slices");
+		expect(SURFACE_STAGED_CODING_INSTRUCTIONS).toContain("structural skeleton");
+		expect(SURFACE_STAGED_CODING_INSTRUCTIONS).toContain("qorpera-identity.css");
+		expect(SURFACE_STAGED_CODING_INSTRUCTIONS).toContain('"kind": "server" | "hybrid"');
+		expect(SURFACE_STAGED_CODING_INSTRUCTIONS).toContain("healthPath");
+		expect(SURFACE_STAGED_CODING_INSTRUCTIONS).toContain("read-only in Preview and read-write once published");
+		expect(text).toContain("surfaceGate");
+		expect(text).toContain("runChecks: true");
+		expect(text).toContain('"kind": "server" | "hybrid"');
+		expect(text).toContain("DATABASE_URL");
+		expect(text).toContain("read-only in Preview and read-write once published");
+		expect(text.trimEnd().endsWith(`Session ID: ${sessionId}`)).toBe(true);
+		const secondSessionId = randomUUID();
+		const secondText = buildSurfaceTurnBrief({
+			sessionId: secondSessionId,
+			surfaceSlug: "website",
+			surfaceTitle: "Website",
+			briefMarkdown: "Warm Danish editorial tone. Terracotta accent #d76f45.",
+			recordChange: vi.fn(),
+		});
+		const marker = "## Surface Brief (QorperaOS/surfaces/website/brief.md)";
+		const prefixEnd = text.indexOf(marker) + marker.length;
+		expect(prefixEnd).toBeGreaterThan(marker.length);
+		expect(secondText.slice(0, prefixEnd)).toBe(text.slice(0, prefixEnd));
+		expect(secondText.trimEnd().endsWith(`Session ID: ${secondSessionId}`)).toBe(true);
+	});
+
+	it("formats structured conflictDetails and mainSha in buildSurfaceTurnBrief", () => {
+		const sessionId = randomUUID();
+		const brief = buildSurfaceTurnBrief({
+			sessionId,
+			surfaceSlug: "website",
+			surfaceTitle: "Website",
+			briefMarkdown: "Landing page",
+			mainSha: "1".repeat(40),
+			conflictPaths: ["src/pricing.tsx", "src/badges.css"],
+			conflictDetails: [
+				{
+					changeId: randomUUID(),
+					title: "Pricing tiers",
+					branch: "qorpera/coding/worker-a",
+					parentSha: "1".repeat(40),
+					headSha: "a".repeat(40),
+					conflictPaths: ["src/pricing.tsx"],
+				},
+				{
+					changeId: randomUUID(),
+					title: "Pricing badges",
+					branch: "qorpera/coding/worker-b",
+					parentSha: "1".repeat(40),
+					headSha: "b".repeat(40),
+					conflictPaths: ["src/pricing.tsx", "src/badges.css"],
+				},
+			],
+		});
+
+		expect(brief).toContain("## Conflict Reconciliation");
+		expect(brief).toContain(`Target main SHA: \`${"1".repeat(40)}\``);
+		expect(brief).toContain("Pricing tiers");
+		expect(brief).toContain("qorpera/coding/worker-a");
+		expect(brief).toContain(`${"1".repeat(40)}..${"a".repeat(40)}`);
+		expect(brief).toContain("Pricing badges");
+		expect(brief).toContain("src/badges.css");
+		expect(brief).toContain("git merge main");
+		expect(brief).toContain("git cherry-pick <parentSha>..<headSha>");
+	});
+
+	it("renders folder reconciliation patches without git instructions in buildSurfaceTurnBrief and sends baseFiles envelope", async () => {
+		const sessionId = randomUUID();
+		const brief = buildSurfaceTurnBrief({
+			sessionId,
+			surfaceSlug: "identity",
+			surfaceTitle: "Identity",
+			sourceKind: "folder",
+			isInternalReconciliation: true,
+			folderRoot: "identity",
+			briefMarkdown: "Brand guide",
+			conflictPaths: ["identity/guide.md"],
+			conflictDetails: [
+				{
+					changeId: randomUUID(),
+					title: "Buyer journey",
+					kind: "folder_patch",
+					prompt: "Add buyer journey diagram",
+					summary: "Adds buyer journey section",
+					affectedPaths: ["identity/guide.md", "identity/journey.svg"],
+					patchManifest: [
+						{ op: "write_text", path: "identity/guide.md", content: "# Brand\nJourney" },
+						{ op: "write_text", path: "identity/journey.svg", content: "<svg />" },
+					],
+				},
+				{
+					changeId: randomUUID(),
+					title: "Lighter blue",
+					kind: "folder_patch",
+					prompt: "Use lighter blue on dark backgrounds",
+					summary: "Lighter blue token and copy",
+					affectedPaths: ["identity/guide.md"],
+					patchManifest: [{ op: "write_text", path: "identity/guide.md", content: "# Brand\nLighter blue" }],
+				},
+			],
+		});
+
+		expect(brief).toContain("## Conflict Reconciliation");
+		expect(brief).toContain("Target Studio folder: `identity/`");
+		expect(brief).toContain("Add buyer journey diagram");
+		expect(brief).toContain("identity/journey.svg");
+		expect(brief).toContain("stage_surface_patch");
+		expect(brief).toContain("Never ask the founder questions.");
+		expect(brief).not.toContain("git cherry-pick");
+		expect(brief).not.toContain("git merge main");
+
+		const calls: { method: string; args: Record<string, unknown> }[] = [];
+		const port = createControlPlaneSurfaceToolsPort({
+			async call(method, args) {
+				calls.push({ method, args });
+				return { changeId: randomUUID(), seq: 1, openChangeCount: 1 };
+			},
+		});
+		await port.stageSurfacePatch!(
+			sessionId,
+			{
+				title: "Update guide",
+				summary: "Adds section",
+				ops: [{ op: "write_text", path: "identity/guide.md", content: "# Brand\nNew" }],
+				baseFiles: { "identity/guide.md": "# Brand\nOld" },
+				notePaths: [],
+				finishSession: true,
+			},
+			toolContext(),
+		);
+		expect(calls[0]?.method).toBe("qorpera_native_surface_record_change");
+		expect(calls[0]?.args.p_patch_manifest).toEqual({
+			ops: [{ op: "write_text", path: "identity/guide.md", content: "# Brand\nNew" }],
+			baseFiles: { "identity/guide.md": "# Brand\nOld" },
+		});
 	});
 
 	it("injects Global Company Identity into buildSurfaceTurnBrief when identityContext has content", () => {
@@ -486,10 +691,8 @@ describe("cloud surface runtime tools", () => {
 		});
 		expect(identitySelf).toContain("## Live Shared Company Files");
 		expect(identitySelf).toContain("automatically recompile `identity/tokens.css`");
-		expect(identitySelf).toContain("`identity/voice.md` and `identity/brief.md`");
-		expect(identitySelf).toContain(
-			"do not hand-edit `identity/tokens.css` or create standalone HTML/CSS showcase pages",
-		);
+		expect(identitySelf).not.toContain("Identity Studio Projection");
+		expect(identitySelf).not.toContain("Palette, Typography, Design System");
 	});
 
 	it("bridges Surface tools to control-plane RPCs via createControlPlaneSurfaceToolsPort", async () => {
@@ -965,6 +1168,17 @@ describe("cloud surface runtime tools", () => {
 		expect(combined).toContain("stay silent");
 		expect(combined).toContain("senses.surfaces");
 		expect(combined).toContain("QorperaOS/surfaces/<slug>/notes/");
+		expect(combined).toContain("static mock");
+		expect(combined).toContain("Settings → Company connections");
+		expect(combined).not.toContain('Connections (including "connect GitHub") are retired');
+		expect(combined).not.toContain("vision/vision.md");
+		const surfaceEmployee = cloudRuntimeHireBehavior("employee", {
+			has: surfaceHas,
+			visionAgreed: true,
+			surfaceFirst: true,
+		});
+		expect(surfaceEmployee).toContain("real application rather than hand-rolling a standalone static mock");
+		expect(surfaceEmployee).toContain("Settings → Company connections");
 
 		for (const legacyTerm of [
 			"hire_team",
@@ -1007,9 +1221,12 @@ describe("cloud surface runtime tools", () => {
 		expect(surfaceInstructions).toContain("senses.surfaces");
 		expect(surfaceInstructions).toContain("senses.automations");
 		expect(surfaceInstructions).toContain("manage_surface_automation");
+		expect(surfaceInstructions).toContain("no standing role silos");
 		expect(surfaceInstructions).not.toContain("hire_team");
 		expect(surfaceInstructions).not.toContain("vision-draft.md");
 		expect(surfaceInstructions).not.toContain("company-plan.md");
+		expect(surfaceInstructions).not.toContain("each area owner drives their area");
+		expect(surfaceInstructions).not.toContain("reading.md");
 	});
 
 	it("selects Surface-First Co-Founder mandate in cloudActionReviewMandate when surfaceFirst is true and preserves legacy default", () => {
@@ -1024,7 +1241,8 @@ describe("cloud surface runtime tools", () => {
 		expect(surfaceMandate).toContain("propose_surface");
 		expect(surfaceMandate).toContain("start_surface_session");
 		expect(surfaceMandate).toContain("manage_surface_automation");
-		expect(surfaceMandate).toContain("vision.md and reading.md");
+		expect(surfaceMandate).toContain("active Interfaces (Identity, Strategy, and product/custom Surfaces)");
+		expect(surfaceMandate).not.toContain("vision.md and reading.md");
 		expect(surfaceMandate).toContain("without member approval is not");
 		expect(surfaceMandate).not.toContain("hires the team");
 		expect(surfaceMandate).not.toContain("weekday planning routine");
@@ -1050,12 +1268,15 @@ describe("cloud surface runtime tools", () => {
 				"QorperaOS/surfaces",
 				"QorperaOS/surfaces/website",
 				"QorperaOS/surfaces/website/notes",
+				"QorperaOS/surfaces/identity",
+				"QorperaOS/surfaces/identity/notes",
 				"strategy",
 				"reports",
 			],
 			files: {
 				"identity/tokens.json": '{"accent":"#d76f45"}',
 				"QorperaOS/surfaces/website/notes/existing.md": "# Existing note\n",
+				"QorperaOS/surfaces/identity/notes/existing.md": "# Identity note\n",
 				"strategy/existing.md": "# Legacy strategy\n",
 			},
 		});
@@ -1068,8 +1289,8 @@ describe("cloud surface runtime tools", () => {
 					...(policy ? { surfaceFilePolicy: policy } : {}),
 				});
 				const getTool = (name: string) => tools.find((candidate) => candidate.name === name) as CloudNativeTool;
-				return (name: string, args: JsonValue) =>
-					getTool(name).execute(getTool(name).parseArguments(args), f.context);
+				return (name: string, args: JsonValue, context = f.context) =>
+					getTool(name).execute(getTool(name).parseArguments(args), context);
 			};
 
 			const cofounderBlocked = makeCaller({ mode: "cofounder", allowExplicitMemberDoc: false });
@@ -1144,15 +1365,155 @@ describe("cloud surface runtime tools", () => {
 
 			const workerCaller = makeCaller({
 				mode: "surface_worker",
-				allowedRoots: ["identity", "QorperaOS/surfaces/identity"],
+				writableRoots: ["QorperaOS/surfaces/identity/notes"],
+				stagedRoots: ["identity"],
 			});
-			const workerOk = await workerCaller("company_write", {
-				path: "identity/palette.json",
-				operationKey: "worker-write-ok",
+			const stagedOnly = (error: unknown) =>
+				error instanceof CloudToolRefusal &&
+				error.message.includes("SURFACE_FILE_POLICY_REFUSED: nothing was written;") &&
+				error.message.includes("is in this Studio's folder identity/") &&
+				error.message.includes("Stage this change with stage_surface_patch") &&
+				error.message.includes("notes under QorperaOS/surfaces/identity/notes/ only");
+			await expect(
+				workerCaller("company_write", {
+					path: "identity/palette.json",
+					operationKey: "worker-write-studio",
+					expectedVersion: null,
+					text: '{"paper":"#f7f5f2"}',
+				}),
+			).rejects.toSatisfy(stagedOnly);
+			await expect(
+				workerCaller("company_mkdir", {
+					path: "identity/drafts",
+					operationKey: "worker-mkdir-studio",
+					expectedVersion: null,
+				}),
+			).rejects.toSatisfy(stagedOnly);
+			await expect(
+				workerCaller("company_mkdir", {
+					path: "identity",
+					operationKey: "worker-mkdir-studio-root",
+					expectedVersion: null,
+				}),
+			).rejects.toSatisfy(stagedOnly);
+			expect(await f.folder.read("identity/palette.json", new AbortController().signal)).toMatchObject({
+				entry: null,
+			});
+
+			const tokensBefore = await f.folder.read("identity/tokens.json", new AbortController().signal);
+			expect(tokensBefore.entry).not.toBeNull();
+			await expect(
+				workerCaller("company_edit", {
+					path: "identity/tokens.json",
+					operationKey: "worker-edit-studio",
+					expectedVersion: tokensBefore.entry!.version,
+					oldText: "#d76f45",
+					newText: "#c85a32",
+				}),
+			).rejects.toSatisfy(stagedOnly);
+			const tokensRead = await workerCaller("company_read", { path: "identity/tokens.json" });
+			expect(String(tokensRead.value)).toContain("#d76f45");
+			expect(String(tokensRead.value)).not.toContain("#c85a32");
+
+			const noteOk = await workerCaller("company_write", {
+				path: "QorperaOS/surfaces/identity/notes/palette.md",
+				operationKey: "worker-write-note",
 				expectedVersion: null,
-				text: '{"paper":"#f7f5f2"}',
+				text: "# Palette rationale",
 			});
-			expect(JSON.parse(String(workerOk.value)).state).toBe("applied");
+			expect(JSON.parse(String(noteOk.value)).state).toBe("applied");
+			const noteFolderOk = await workerCaller("company_mkdir", {
+				path: "QorperaOS/surfaces/identity/notes/drafts",
+				operationKey: "worker-mkdir-note",
+				expectedVersion: null,
+			});
+			expect(JSON.parse(String(noteFolderOk.value)).state).toBe("applied");
+			const existingNote = await f.folder.read(
+				"QorperaOS/surfaces/identity/notes/existing.md",
+				new AbortController().signal,
+			);
+			const noteEditOk = await workerCaller("company_edit", {
+				path: "QorperaOS/surfaces/identity/notes/existing.md",
+				operationKey: "worker-edit-note",
+				expectedVersion: existingNote.entry!.version,
+				oldText: "# Identity note",
+				newText: "# Identity note, revised",
+			});
+			expect(JSON.parse(String(noteEditOk.value)).state).toBe("applied");
+
+			await expect(
+				workerCaller("company_delete", {
+					path: "identity/tokens.json",
+					operationKey: "worker-delete-studio",
+					expectedVersion: tokensBefore.entry!.version,
+				}),
+			).rejects.toSatisfy(stagedOnly);
+			await expect(
+				workerCaller("company_move", {
+					from: "identity/tokens.json",
+					to: "QorperaOS/surfaces/identity/notes/tokens.json",
+					operationKey: "worker-move-out-of-studio",
+					expectedVersion: tokensBefore.entry!.version,
+					asOfSeq: null,
+				}),
+			).rejects.toSatisfy(stagedOnly);
+			const paletteNote = await f.folder.read(
+				"QorperaOS/surfaces/identity/notes/palette.md",
+				new AbortController().signal,
+			);
+			await expect(
+				workerCaller("company_move", {
+					from: "QorperaOS/surfaces/identity/notes/palette.md",
+					to: "identity/palette.md",
+					operationKey: "worker-move-into-studio",
+					expectedVersion: paletteNote.entry!.version,
+					asOfSeq: null,
+				}),
+			).rejects.toSatisfy(stagedOnly);
+			expect((await f.folder.read("identity/tokens.json", new AbortController().signal)).entry).not.toBeNull();
+			expect((await f.folder.read("identity/palette.md", new AbortController().signal)).entry).toBeNull();
+			const noteMoved = await workerCaller(
+				"company_move",
+				{
+					from: "QorperaOS/surfaces/identity/notes/palette.md",
+					to: "QorperaOS/surfaces/identity/notes/drafts/palette.md",
+					operationKey: "worker-move-note",
+					expectedVersion: paletteNote.entry!.version,
+					asOfSeq: null,
+				},
+				{ ...f.context, callId: "worker-move-note", actionReviewId: randomUUID() },
+			);
+			expect(JSON.parse(String(noteMoved.value)).state).toBe("applied");
+			expect(
+				(await f.folder.read("QorperaOS/surfaces/identity/notes/drafts/palette.md", new AbortController().signal))
+					.entry,
+			).not.toBeNull();
+
+			const nestedCaller = makeCaller({
+				mode: "surface_worker",
+				writableRoots: ["QorperaOS/surfaces/website/notes"],
+				stagedRoots: ["QorperaOS/surfaces/website"],
+			});
+			const nestedNote = await nestedCaller("company_write", {
+				path: "QorperaOS/surfaces/website/notes/hero.md",
+				operationKey: "nested-write-note",
+				expectedVersion: null,
+				text: "# Hero",
+			});
+			expect(JSON.parse(String(nestedNote.value)).state).toBe("applied");
+			await expect(
+				nestedCaller("company_write", {
+					path: "QorperaOS/surfaces/website/hero.json",
+					operationKey: "nested-write-studio",
+					expectedVersion: null,
+					text: "{}",
+				}),
+			).rejects.toSatisfy(
+				(error: unknown) =>
+					error instanceof CloudToolRefusal &&
+					error.message.includes("is in this Studio's folder QorperaOS/surfaces/website/") &&
+					error.message.includes("stage_surface_patch"),
+			);
 
 			await expect(
 				workerCaller("company_write", {
@@ -1161,7 +1522,13 @@ describe("cloud surface runtime tools", () => {
 					expectedVersion: null,
 					text: "<h1>Nope</h1>",
 				}),
-			).rejects.toThrow(CloudToolRefusal);
+			).rejects.toSatisfy(
+				(error: unknown) =>
+					error instanceof CloudToolRefusal &&
+					error.message.includes(
+						"outside this Surface worker's writable roots (QorperaOS/surfaces/identity/notes/)",
+					),
+			);
 			await expect(
 				workerCaller("company_write", {
 					path: "identity-extra/escape.txt",
@@ -1177,17 +1544,6 @@ describe("cloud surface runtime tools", () => {
 					expectedVersion: null,
 				}),
 			).rejects.toThrow(CloudToolRefusal);
-
-			const existingIdentity = await f.folder.read("identity/tokens.json", new AbortController().signal);
-			expect(existingIdentity.entry).not.toBeNull();
-			const workerEditOk = await workerCaller("company_edit", {
-				path: "identity/tokens.json",
-				operationKey: "worker-edit-ok",
-				expectedVersion: existingIdentity.entry!.version,
-				oldText: "#d76f45",
-				newText: "#c85a32",
-			});
-			expect(JSON.parse(String(workerEditOk.value)).state).toBe("applied");
 
 			const existingStrategy = await f.folder.read("strategy/existing.md", new AbortController().signal);
 			expect(existingStrategy.entry).not.toBeNull();
@@ -1209,6 +1565,98 @@ describe("cloud surface runtime tools", () => {
 				text: "# Legacy report",
 			});
 			expect(JSON.parse(String(legacyWrite.value)).state).toBe("applied");
+		} finally {
+			f.run.close();
+		}
+	});
+
+	it("lets an Analytics session save a named question directly in an existing database, and nothing else under data/", async () => {
+		const f = await folderWriterFixture({
+			folders: ["data", "data/shop", "data/shop/queries", "data/crm", "surfaces", "surfaces/numbers"],
+			files: {
+				"data/shop/database.toml": 'format = "qorpera.database/v1"\n',
+				"data/shop/tables/001-orders.sql": "create table orders (id int);\n",
+				"data/crm/database.toml": 'format = "qorpera.database/v1"\n',
+			},
+		});
+		try {
+			const callerFor = (savesQuestions: boolean) => {
+				const tools = cloudFolderFileTools({
+					folder: f.folder,
+					operations: f.operations(),
+					identity: f.identity,
+					surfaceFilePolicy: {
+						mode: "surface_worker",
+						writableRoots: ["QorperaOS/surfaces/numbers/notes"],
+						stagedRoots: ["surfaces/numbers"],
+						savesQuestions,
+					},
+				});
+				const getTool = (name: string) => tools.find((candidate) => candidate.name === name) as CloudNativeTool;
+				return (name: string, args: JsonValue) =>
+					getTool(name).execute(getTool(name).parseArguments(args), f.context);
+			};
+			const analytics = callerFor(true);
+			const question =
+				"-- Bookings each week.\nselect date_trunc('week', at) as week, count(*) as bookings from bookings group by 1;\n";
+			const saved = await analytics("company_write", {
+				path: "data/shop/queries/bookings-weeks.sql",
+				operationKey: "save-question",
+				expectedVersion: null,
+				text: question,
+			});
+			expect(JSON.parse(String(saved.value)).state).toBe("applied");
+			const folderMade = await analytics("company_mkdir", {
+				path: "data/crm/queries",
+				operationKey: "make-queries",
+				expectedVersion: null,
+			});
+			expect(JSON.parse(String(folderMade.value)).state).toBe("applied");
+			const refusedUnderData = (error: unknown) =>
+				error instanceof CloudToolRefusal &&
+				error.message.includes("SURFACE_FILE_POLICY_REFUSED: nothing was written;") &&
+				error.message.includes("saves only a named question, data/<database>/queries/<name>.sql");
+			for (const [path, key] of [
+				["data/shop/tables/002-bookings.sql", "step"],
+				["data/shop/actions/add.sql", "action"],
+				["data/shop/queries/Bookings.sql", "capital"],
+				["data/shop/queries/bookings_weeks.sql", "underscore"],
+				["data/shop/queries/notes.md", "not-sql"],
+				["data/shop/queries/deep/one.sql", "nested"],
+				["data/shop/database.toml", "toml"],
+			]) {
+				await expect(
+					analytics("company_write", { path, operationKey: `refuse-${key}`, expectedVersion: null, text: "x" }),
+				).rejects.toSatisfy(refusedUnderData);
+			}
+			await expect(
+				analytics("company_write", {
+					path: "data/nowhere/queries/count.sql",
+					operationKey: "refuse-missing-db",
+					expectedVersion: null,
+					text: question,
+				}),
+			).rejects.toSatisfy(
+				(error: unknown) =>
+					error instanceof CloudToolRefusal && error.message.includes("there is no database data/nowhere/"),
+			);
+			expect(await f.folder.read("data/nowhere/queries/count.sql", new AbortController().signal)).toMatchObject({
+				entry: null,
+			});
+
+			const other = callerFor(false);
+			await expect(
+				other("company_write", {
+					path: "data/shop/queries/other.sql",
+					operationKey: "other-session",
+					expectedVersion: null,
+					text: question,
+				}),
+			).rejects.toSatisfy(
+				(error: unknown) =>
+					error instanceof CloudToolRefusal &&
+					error.message.includes("is outside this Surface worker's writable roots"),
+			);
 		} finally {
 			f.run.close();
 		}
@@ -1356,7 +1804,12 @@ describe("cloud surface runtime tools", () => {
 					return { schema: "qorpera.folder-read/v1", asOfSeq: 1, found: entry !== null, entry };
 				}
 				if (method === "qorpera_folder_list") {
-					return { schema: "qorpera.folder-list/v1", asOfSeq: 1, entries: [], next: null };
+					const parent = `${args.p_parent as string}/`;
+					const entries = [...folderFiles.keys()]
+						.filter((path) => path.startsWith(parent) && !path.slice(parent.length).includes("/"))
+						.sort()
+						.map((path) => folderEntry(path));
+					return { schema: "qorpera.folder-list/v1", asOfSeq: 1, entries, next: null };
 				}
 				if (method === "qorpera_folder_record_release") {
 					return {
@@ -1564,6 +2017,7 @@ describe("cloud surface runtime tools", () => {
 				"organize_sidebar",
 				"offer_agents_to_member",
 				"crew_and_members",
+				"update_reading",
 			]) {
 				expect(allOffered.has(stripped)).toBe(false);
 			}
@@ -1571,8 +2025,10 @@ describe("cloud surface runtime tools", () => {
 			const instructions = evidence.threadParameters.developerInstructions;
 			expect(instructions).toContain("# Surfaces & Identity");
 			expect(instructions).toContain("Each Surface is a direct live projection");
+			expect(instructions).toContain("first line of QorperaOS/vision/vision.md");
 			expect(instructions).toContain("senses.surfaces");
 			expect(instructions).not.toContain("hire_team");
+			expect(instructions).not.toContain("reading.md");
 			expect(instructions).not.toContain("vision-draft.md");
 			expect(instructions).not.toContain("company-plan.md");
 			expect(instructions).not.toContain("Customer Researcher");
@@ -1692,7 +2148,12 @@ describe("cloud surface runtime tools", () => {
 				causal: { rootId: randomUUID(), agentIds: [f.context.identity.staffAgentId] },
 			};
 
-			const folderFiles = new Map<string, string>([["identity/tokens.json", '{"accent":"#1f2937"}']]);
+			const companySkill =
+				"---\nname: identity-studio\ndescription: How this company keeps its identity.\n---\n\nKeep every mark in ink on paper.\n";
+			const folderFiles = new Map<string, string>([
+				["identity/tokens.json", '{"accent":"#1f2937"}'],
+				["QorperaOS/skills/identity-studio/SKILL.md", companySkill],
+			]);
 			const folderSha = (text: string) => createHash("sha256").update(text).digest("hex");
 			const folderVersion = (path: string, text: string) => {
 				const hex = createHash("sha256").update(`${path}\n${text}`).digest("hex");
@@ -1933,10 +2394,24 @@ describe("cloud surface runtime tools", () => {
 
 			const evidence = JSON.parse(await readFile(evidencePath, "utf8")) as {
 				threadParameters: {
+					developerInstructions?: string;
 					dynamicTools: { tools: { name: string }[] }[];
 				};
+				outputs: { output: string }[];
 			};
 			const offeredNames = evidence.threadParameters.dynamicTools[0].tools.map((tool) => tool.name);
+			expect(offeredNames).toContain("read_skill");
+			expect(offeredNames).toContain("search_skills");
+			expect(offeredNames).not.toContain("update_skill");
+			const instructions = evidence.threadParameters.developerInstructions ?? "";
+			expect(instructions).toContain(
+				"## Skill: identity-studio\nThe company's own identity-studio skill (QorperaOS/skills/identity-studio/SKILL.md), used in place of the platform's: how this page is worked on and what good looks like. The rules above still hold.\n\nKeep every mark in ink on paper.",
+			);
+			expect(instructions).not.toContain(CLOUD_PLATFORM_SKILLS.get("identity-studio")!.body.trim());
+			const [read, refused] = evidence.outputs.map((output) => output.output);
+			expect(read).toContain("Keep every mark in ink on paper.");
+			expect(read).toContain("QorperaOS/skills/identity-studio/SKILL.md");
+			expect(refused).toContain("INVALID_ARGUMENTS: Invalid skill scope");
 			expect(JSON.stringify(evidence)).toContain(
 				"Images the member attached (open each with company_read on its path)",
 			);
@@ -1992,6 +2467,336 @@ describe("cloud surface runtime tools", () => {
 					},
 				},
 			]);
+		} finally {
+			bundleSpy.mockRestore();
+			await rm(tempRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("threads the interface kind, icon and folder from qorpera_native_surface_read_session_turn into the page contract and shared specs", async () => {
+		const tempRoot = await mkdtemp(join(tmpdir(), "qorpera-product-surface-session-test-"));
+		const rpcFixture = fileURLToPath(new URL("./fixtures/codex-boundary-rpc-fixture.cjs", import.meta.url));
+		const binarySha256 = createHash("sha256")
+			.update(await readFile(process.execPath))
+			.digest("hex");
+		const assertBundle = runtimeBundle.assertCloudRuntimeBundle;
+		const bundleSpy = vi
+			.spyOn(runtimeBundle, "assertCloudRuntimeBundle")
+			.mockImplementation((identity) => assertBundle(identity, CLOUD_RUNTIME_NATIVE_BINARY_SHA256));
+
+		try {
+			const f = nativeCompanyContextFixture();
+			f.context = {
+				...f.context,
+				agentKind: "cofounder",
+				identity: { ...f.context.identity, sessionId: null },
+			};
+			f.authority = {
+				...f.authority,
+				identity: { ...f.authority.identity, sessionId: null },
+			};
+			const surfaceId = randomUUID();
+			const sessionId = randomUUID();
+			const leaseToken = randomUUID();
+			const changeId = randomUUID();
+			const wake = {
+				schema: "qorpera.wake-envelope/v1",
+				id: randomUUID(),
+				runId: f.context.identity.runId,
+				kind: "agent",
+				companyId: f.context.identity.companyId,
+				environmentId: f.context.identity.environmentId,
+				staffAgentId: f.context.identity.staffAgentId,
+				requesterUserId: f.context.identity.requesterUserId,
+				actorStaffId: null,
+				actorUserId: null,
+				audience: {
+					kind: f.context.identity.audienceKind,
+					userId: f.context.identity.audienceUserId,
+					sessionId: null,
+				},
+				source: {
+					kind: "surface-session",
+					id: sessionId,
+					occurrenceKey: `surface-session:${sessionId}:${leaseToken}`,
+				},
+				policy: {
+					schema: "qorpera.wake-policy/v1",
+					kind: "agent",
+					initial: "forbidden",
+					final: "forbidden",
+					silenceAllowed: true,
+					maxPublicSends: 0,
+				},
+				time: {
+					utc: "2026-09-02T08:00:00.000000Z",
+					local: "2026-09-02T10:00:00.000000",
+					timeZone: "Europe/Copenhagen",
+				},
+				pins: {
+					companySnapshotId: null,
+					companySeq: 1,
+					staffVersion: f.context.identity.staffVersion,
+					wakeSchema: "qorpera.wake-envelope/v1",
+					runtimeBundleVersion: null,
+				},
+				routine: null,
+				payload: {
+					schema: "qorpera.surface-session-wake/v1",
+					surfaceSessionId: sessionId,
+					surfaceId,
+					profileId: f.context.identity.companyId,
+					surfaceSlug: "thetabands",
+					sourceKind: "folder",
+					originKind: "member",
+					memberInitiated: true,
+					leaseToken,
+				},
+				parentRunId: null,
+				causal: { rootId: randomUUID(), agentIds: [f.context.identity.staffAgentId] },
+			};
+
+			const folderFiles = new Map<string, string>([
+				["identity/tokens.json", '{"accent":"#7c6fd6"}'],
+				["surfaces/thetabands/specs.json", '{"overview":{"product":"Thetabands Gen 1","weight":"44 g"}}'],
+			]);
+			const folderSha = (text: string) => createHash("sha256").update(text).digest("hex");
+			const folderVersion = (path: string, text: string) => {
+				const hex = createHash("sha256").update(`${path}\n${text}`).digest("hex");
+				return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+			};
+			const folderEntry = (path: string) => {
+				const text = folderFiles.get(path);
+				if (text === undefined) return null;
+				return {
+					path,
+					kind: "file",
+					version: folderVersion(path, text),
+					seq: 1,
+					updatedAt: "2026-10-01T00:00:00+00:00",
+					manifestSha256: folderSha(`manifest:${text}`),
+					fileSha256: folderSha(text),
+					bytes: Buffer.byteLength(text),
+					mediaType: "application/json",
+					executable: false,
+					authority: { resourceId: randomUUID(), resourceRevision: 1, grantId: randomUUID(), grantRevision: 1 },
+				};
+			};
+
+			let nativeAdmission: Record<string, unknown> | undefined;
+			const control = {
+				describeToolAuthority: vi.fn(async () => structuredClone(f.authority)),
+				beginToolOperation: vi.fn<CloudNativeToolOperationControlPlane["beginToolOperation"]>(async () => {
+					throw new Error("No generic effects expected");
+				}),
+				completeToolOperation: vi.fn<CloudNativeToolOperationControlPlane["completeToolOperation"]>(async () => {
+					throw new Error("No generic effects expected");
+				}),
+				completeFolderToolOperation: vi.fn<
+					NonNullable<CloudNativeToolOperationControlPlane["completeFolderToolOperation"]>
+				>(async () => {
+					throw new Error("No folder writes expected");
+				}),
+				sendMessage: vi.fn<NativeProviderControlPlane["sendMessage"]>(async () => {
+					throw new Error("No public chat messages expected");
+				}),
+				appendInteractionRequest: vi.fn<NonNullable<NativeProviderControlPlane["appendInteractionRequest"]>>(
+					async () => {
+						throw new Error("No cards expected");
+					},
+				),
+			};
+
+			const pathCall: CloudCompanyPathControl["call"] = async (method, args, signal) => {
+				if (method === "qorpera_company_machines_available") return false;
+				if (method === "qorpera_company_home_available")
+					return { schema: "qorpera.company-home/v1", available: false };
+				if (method === "qorpera_record_runtime_observation_batch") {
+					const batch = args.p_observations as { attemptId: string; phase: string }[];
+					return {
+						schema: "qorpera.runtime-observation-batch-receipt/v1",
+						runId: f.binding.runId,
+						receipts: batch.map((observation) => ({
+							schema: "qorpera.runtime-observation-receipt/v1",
+							runId: f.binding.runId,
+							attemptId: observation.attemptId,
+							phase: observation.phase,
+							ingestedAt: new Date().toISOString(),
+							replayed: false,
+						})),
+					};
+				}
+				if (method === "qorpera_folder_read") {
+					const entry = folderEntry(args.p_path as string);
+					return { schema: "qorpera.folder-read/v1", asOfSeq: 1, found: entry !== null, entry };
+				}
+				if (method === "qorpera_folder_list") {
+					return { schema: "qorpera.folder-list/v1", asOfSeq: 1, entries: [], next: null };
+				}
+				if (method === "qorpera_folder_record_release") {
+					return {
+						schema: "qorpera.folder-release/v1",
+						releaseId: args.p_release_id,
+						reads: (args.p_reads as unknown[]).length,
+						replay: false,
+					};
+				}
+				if (method === "qorpera_begin_native_company_execution_v3") {
+					nativeAdmission = {
+						runId: f.binding.runId,
+						jobId: f.binding.jobId,
+						leaseId: f.binding.leaseId,
+						binarySha256: args.p_binary_sha256,
+						runtimeBundleSha256: args.p_runtime_bundle_sha256,
+						reasoningPolicySha256: args.p_reasoning_policy_sha256,
+						reasoningEffort: "low",
+						toolCatalogSha256: createHash("sha256")
+							.update(args.p_tool_catalog_text as string)
+							.digest("hex"),
+					};
+					return { schema: "qorpera.native-company-execution-admission/v1", ...nativeAdmission };
+				}
+				if (method === "qorpera_bind_native_company_context") {
+					const admission = nativeAdmission!;
+					return {
+						schema: "qorpera.native-company-execution-start/v1",
+						...admission,
+						contextSha256: args.p_context_sha256,
+						contextBytes: args.p_context_bytes,
+					};
+				}
+				if (method === "qorpera_describe_company_run_context") return structuredClone(f.context);
+				if (method === "qorpera_read_native_wake") return structuredClone(wake);
+				if (method === "qorpera_assert_company_path_reads") return null;
+				if (method === "qorpera_check_native_run") return await control.describeToolAuthority();
+				if (method === "qorpera_fence_native_context") {
+					const authority = await control.describeToolAuthority();
+					const receipt = await pathCall(
+						"qorpera_record_native_context_view",
+						{ p_environment_id: args.p_environment_id, p_binding: args.p_binding, p_view: args.p_view },
+						signal,
+					);
+					return { schema: "qorpera.native-context-fence/v1", authority, receipt, kept: args.p_paths };
+				}
+				if (method === "qorpera_record_native_context_view") {
+					return {
+						schema: "qorpera.native-context-view-receipt/v1",
+						viewId: randomUUID(),
+						requestId: (args.p_view as Record<string, unknown>).requestId,
+						sha256: "b".repeat(64),
+						ordinal: 1,
+					};
+				}
+				if (method === "qorpera_native_surface_read_session_turn") {
+					return {
+						sessionId,
+						surfaceId,
+						surfaceSlug: "thetabands",
+						surfaceTitle: "Thetabands",
+						surfaceKind: "custom",
+						surfaceIcon: "box",
+						surfaceIsGlobal: false,
+						surfaceArchetype: "studio",
+						sourceKind: "folder",
+						prompt: "Design headband variants and audit suppliers.",
+						state: "queued",
+						repositoryKey: null,
+						folderRoot: "surfaces/thetabands",
+						productFolderRoots: ["surfaces/thetabands"],
+						briefSummary: "Physical EEG headband product studio",
+						explorationVariantLabel: null,
+						originKind: "member",
+						originRef: null,
+						baseSha: null,
+						branchHeadSha: null,
+						conflictPaths: [],
+					};
+				}
+				if (method === "qorpera_native_surface_session_images") {
+					return {
+						schema: "qorpera.native-surface-session-images/v1",
+						sessionId,
+						latestMemberMessageId: null,
+						messages: [],
+					};
+				}
+				if (method === "qorpera_native_surface_record_change") {
+					return { changeId, seq: 1, session: { openChangeCount: 1 } };
+				}
+				if (method === "qorpera_native_surface_complete_turn") {
+					return { id: sessionId, state: args.p_state };
+				}
+				if (method === "qorpera_native_surface_renew_lease") {
+					return { renewed: true };
+				}
+				throw new Error(`Unexpected RPC: ${method}`);
+			};
+
+			const evidencePath = join(tempRoot, "evidence.json");
+			const identityRoot = join(tempRoot, "identity");
+			await mkdir(join(identityRoot, "codex"), { recursive: true, mode: 0o700 });
+			await writeFile(join(identityRoot, "codex", "auth.json"), '{"tokens":{"access_token":"SYNTHETIC_SECRET"}}', {
+				mode: 0o600,
+			});
+
+			const runtime = new CloudNativeCompanyRuntime({
+				controlPlane: control,
+				pathControl: { call: pathCall },
+				command: [process.execPath, rpcFixture, "company-surface-session", evidencePath],
+				binarySha256,
+				timeoutMs: 10_000,
+				surfaceFirst: true,
+				folderBytes: () => ({
+					put: async () => {
+						throw new Error("No folder writes expected");
+					},
+					get: async (file: { fileSha256: string }) => {
+						const text = [...folderFiles.values()].find((value) => folderSha(value) === file.fileSha256);
+						if (text === undefined) throw new Error("No such file bytes");
+						return new TextEncoder().encode(text);
+					},
+					range: async (file: { fileSha256: string }, offset: number, length: number) => {
+						const text = [...folderFiles.values()].find((value) => folderSha(value) === file.fileSha256);
+						if (text === undefined) throw new Error("No such file bytes");
+						return new TextEncoder().encode(text).subarray(offset, offset + length);
+					},
+				}),
+			});
+
+			const request: NativeCompanyExecutionRequest = {
+				runtime: "company-path-v1",
+				authority: {
+					...f.binding,
+					encryptedCapsuleReference: `native-capsule/${f.binding.credentialCapsuleId}`,
+					attestationPolicySha256: "a".repeat(64),
+					expiresAt: "2099-08-28T12:00:00Z",
+				},
+				job: {
+					jobId: f.binding.jobId,
+					jobType: "agent_turn",
+					requiredCapability: "agent_turn",
+					attemptCount: 1,
+					payload: {},
+				},
+			};
+
+			await runtime.execute(request, identityRoot, new AbortController().signal);
+			const evidence = JSON.parse(await readFile(evidencePath, "utf8")) as {
+				threadParameters: { developerInstructions?: string };
+				turnParameters: unknown;
+			};
+			const instructions = evidence.threadParameters.developerInstructions ?? "";
+			expect(instructions).toContain(describeSurfaceBlocks());
+			expect(instructions).toContain(
+				`No surfaces/thetabands/layout.json yet, so the page shows the product starter:\n${JSON.stringify(starterSurfaceLayout("product"))}`,
+			);
+			expect(instructions).toContain('A report file (*.report.json) is {"category"');
+			expect(instructions).toContain(
+				`## Skill: product-studio\nThe platform's product-studio skill: how this page is worked on and what good looks like. The rules above still hold.\n\n${CLOUD_PLATFORM_SKILLS.get("product-studio")!.body.trim()}`,
+			);
+			expect(instructions).not.toContain("Product Studio file layout");
+			expect(instructions).not.toContain("When this surface represents a physical product");
+			expect(JSON.stringify(evidence.turnParameters)).toContain("Thetabands Gen 1");
 		} finally {
 			bundleSpy.mockRestore();
 			await rm(tempRoot, { recursive: true, force: true });
@@ -2634,6 +3439,11 @@ describe("cloud surface runtime tools", () => {
 			);
 
 			expect(codingExecute).toHaveBeenCalledTimes(1);
+			for (const identityPath of ["identity/brief.md", "identity/voice.md", "identity/tokens.json"]) {
+				expect(
+					recordedRpcs.filter((rpc) => rpc.method === "qorpera_folder_read" && rpc.args.p_path === identityPath),
+				).toHaveLength(1);
+			}
 			expect(recordedRpcs).toContainEqual({
 				method: "qorpera_native_surface_record_change",
 				args: expect.objectContaining({
@@ -2698,5 +3508,1347 @@ describe("cloud surface runtime tools", () => {
 			bundleSpy.mockRestore();
 			await rm(tempRoot, { recursive: true, force: true });
 		}
+	});
+
+	it("updates existing open changes in place across coding, folder_patch, and ops_action tools with follow-up targeting guards", async () => {
+		const sessionId = randomUUID();
+		const c1 = randomUUID();
+		const c2 = randomUUID();
+		const unknownId = randomUUID();
+		const baseSha = "a".repeat(40);
+		const head1 = "b".repeat(40);
+		const head2 = "c".repeat(40);
+		const head3 = "d".repeat(40);
+
+		const rpcCalls: Array<{ method: string; args: Record<string, unknown> }> = [];
+		const port = createControlPlaneSurfaceToolsPort({
+			async call(method, args) {
+				rpcCalls.push({ method, args });
+				return {
+					changeId: (args.p_change_id as string | undefined) ?? c2,
+					seq: 1,
+					openChangeCount: 1,
+					updated: Boolean(args.p_change_id),
+				};
+			},
+		});
+		const ctx = toolContext();
+		const recUpdate = await port.recordChange(
+			sessionId,
+			{
+				title: "Revised hero",
+				summary: "Updated.",
+				commitSha: head2,
+				parentSha: baseSha,
+				changeId: c1,
+			},
+			ctx,
+		);
+		expect(recUpdate).toEqual({ changeId: c1, seq: 1, openChangeCount: 1, updated: true });
+		expect(rpcCalls[0]?.args).toMatchObject({
+			p_change_id: c1,
+			p_parent_sha: baseSha,
+			p_head_sha: head2,
+			p_depends_on_change_ids: null,
+		});
+
+		const recRebase = await port.recordChange(
+			sessionId,
+			{
+				title: "Rebased pricing",
+				summary: "Shifted onto revised hero.",
+				commitSha: head3,
+				parentSha: head2,
+				dependsOnChangeIds: [],
+				changeId: c2,
+				rebase: true,
+			},
+			ctx,
+		);
+		expect(recRebase.updated).toBe(true);
+		expect(rpcCalls[1]?.args).toMatchObject({
+			p_change_id: c2,
+			p_parent_sha: head2,
+			p_head_sha: head3,
+			p_depends_on_change_ids: [],
+			p_patch_manifest: { rebase: true },
+		});
+
+		const patchUpdate = await port.stageSurfacePatch(
+			sessionId,
+			{
+				title: "Full redo",
+				summary: "Replaced manifest.",
+				ops: [{ op: "write_text", path: "brief.md", content: "New" }],
+				notePaths: [],
+				finishSession: false,
+				changeId: c1,
+				replaceAll: true,
+			},
+			ctx,
+		);
+		expect(patchUpdate.updated).toBe(true);
+		expect(rpcCalls[2]?.args).toMatchObject({
+			p_change_id: c1,
+			p_patch_manifest: { ops: [{ op: "write_text", path: "brief.md", content: "New" }], replaceAll: true },
+		});
+
+		const opsUpdate = await port.stageSurfaceOpsAction(
+			sessionId,
+			{
+				title: "Updated email",
+				summary: "Shorter copy.",
+				actionKind: "inbox.draft_email",
+				actionPayload: { body: "Updated" },
+				finishSession: false,
+				changeId: c1,
+			},
+			ctx,
+		);
+		expect(opsUpdate.updated).toBe(true);
+		expect(rpcCalls[3]?.args).toMatchObject({ p_change_id: c1, p_depends_on_change_ids: null });
+
+		await port.recordChange(
+			sessionId,
+			{
+				title: "Fresh insert with null deps",
+				summary: "Normalizes null deps on insert.",
+				commitSha: head2,
+				parentSha: baseSha,
+				dependsOnChangeIds: null,
+			},
+			ctx,
+		);
+		expect(rpcCalls[4]?.args).toMatchObject({ p_depends_on_change_ids: [] });
+
+		const recordedCoding: unknown[] = [];
+		const singleCodingTool = createCodingRecordChangeTool(
+			sessionId,
+			{
+				recordChange: vi.fn(async (_sid, req) => {
+					recordedCoding.push(req);
+					return {
+						changeId: req.changeId ?? c2,
+						seq: req.changeId ? 1 : 2,
+						openChangeCount: req.changeId ? 1 : 2,
+						updated: Boolean(req.changeId),
+					};
+				}),
+			},
+			{
+				openChanges: [
+					{
+						changeId: c1,
+						seq: 1,
+						title: "Gør heroen roligere",
+						summary: "Initial sketch.",
+						kind: "git_range",
+						status: "staged",
+						parentSha: baseSha,
+						headSha: head1,
+						affectedPaths: ["index.html"],
+						previewBaseChangeIds: [],
+						actionKind: null,
+						patchManifest: null,
+						baseFiles: null,
+					},
+				],
+			},
+		);
+		const autoTargeted = singleCodingTool.parseArguments({
+			title: "Superpower-style hero",
+			summary: "Revised direction.",
+			parentSha: head1,
+			commitSha: head2,
+		});
+		expect(autoTargeted).not.toHaveProperty("dependsOnChangeIds");
+		const autoResult = await singleCodingTool.execute(autoTargeted, ctx);
+		expect(recordedCoding[0]).toMatchObject({ changeId: c1, parentSha: baseSha, commitSha: head2 });
+		expect(JSON.parse(autoResult.kind === "text" ? autoResult.value : "{}")).toMatchObject({
+			changeId: c1,
+			updated: true,
+		});
+		const clearDepsUpdate = singleCodingTool.parseArguments({
+			title: "Superpower-style hero",
+			summary: "Clear deps explicitly.",
+			commitSha: head2,
+			changeId: c1,
+			dependsOnChangeIds: [],
+		});
+		expect(clearDepsUpdate).toMatchObject({ changeId: c1, dependsOnChangeIds: [] });
+
+		let secondError = "";
+		try {
+			singleCodingTool.parseArguments({ title: "Another pass", summary: "Ambiguous.", commitSha: head3 });
+		} catch (error) {
+			secondError = error instanceof Error ? error.message : String(error);
+		}
+		expect(secondError).toContain(c1);
+		expect(secondError).toContain("createNew: true");
+		expect(/^[\u0020-\u007e]+$/.test(secondError)).toBe(true);
+
+		const createdSecond = singleCodingTool.parseArguments({
+			title: "Footer links",
+			summary: "Separate deliverable.",
+			parentSha: head2,
+			commitSha: head3,
+			createNew: true,
+		});
+		await singleCodingTool.execute(createdSecond, ctx);
+		expect(recordedCoding[1]).not.toHaveProperty("changeId");
+
+		const multiCodingTool = createCodingRecordChangeTool(
+			sessionId,
+			{
+				recordChange: vi.fn(async (_sid, req) => ({
+					changeId: req.changeId ?? c2,
+					seq: 2,
+					openChangeCount: 2,
+					updated: true,
+				})),
+			},
+			{
+				openChanges: [
+					{
+						changeId: c1,
+						seq: 1,
+						title: "Hero",
+						summary: "",
+						kind: "git_range",
+						status: "staged",
+						parentSha: baseSha,
+						headSha: head1,
+						affectedPaths: ["index.html"],
+						previewBaseChangeIds: [],
+						actionKind: null,
+						patchManifest: null,
+						baseFiles: null,
+					},
+					{
+						changeId: c2,
+						seq: 2,
+						title: "Pricing",
+						summary: "",
+						kind: "git_range",
+						status: "staged",
+						parentSha: head1,
+						headSha: head2,
+						affectedPaths: ["pricing.html"],
+						previewBaseChangeIds: [],
+						actionKind: null,
+						patchManifest: null,
+						baseFiles: null,
+					},
+				],
+				replyChangeId: c2,
+			},
+		);
+		expect(
+			multiCodingTool.parseArguments({ title: "Tighter pricing", summary: "Adjusted.", commitSha: head3 }),
+		).toMatchObject({ changeId: c2, parentSha: head1 });
+		expect(() =>
+			multiCodingTool.parseArguments({
+				title: "Bad",
+				summary: "Both.",
+				commitSha: head3,
+				changeId: c1,
+				createNew: true,
+			}),
+		).toThrow(/not both/);
+		expect(() =>
+			multiCodingTool.parseArguments({ title: "Bad", summary: "Unknown.", commitSha: head3, changeId: unknownId }),
+		).toThrow(/not an open change/);
+		expect(() =>
+			multiCodingTool.parseArguments({
+				title: "Tip wrong parent",
+				summary: "Needs rebase.",
+				parentSha: "9".repeat(40),
+				commitSha: head3,
+				changeId: c2,
+			}),
+		).toThrow(/rebase: true/);
+		expect(
+			multiCodingTool.parseArguments({
+				title: "Tip rebased",
+				summary: "Rebased.",
+				parentSha: "9".repeat(40),
+				commitSha: head3,
+				changeId: c2,
+				rebase: true,
+			}),
+		).toMatchObject({ changeId: c2, parentSha: "9".repeat(40), rebase: true });
+
+		const nonTipReplyCodingTool = createCodingRecordChangeTool(
+			sessionId,
+			{
+				recordChange: vi.fn(async (_sid, req) => ({
+					changeId: req.changeId ?? c1,
+					seq: 1,
+					openChangeCount: 2,
+					updated: true,
+				})),
+			},
+			{
+				openChanges: [
+					{
+						changeId: c1,
+						seq: 1,
+						title: "Hero",
+						summary: "",
+						kind: "git_range",
+						status: "staged",
+						parentSha: baseSha,
+						headSha: head1,
+						affectedPaths: ["index.html"],
+						previewBaseChangeIds: [],
+						actionKind: null,
+						patchManifest: null,
+						baseFiles: null,
+					},
+					{
+						changeId: c2,
+						seq: 2,
+						title: "Pricing",
+						summary: "",
+						kind: "git_range",
+						status: "staged",
+						parentSha: head1,
+						headSha: head2,
+						affectedPaths: ["pricing.html"],
+						previewBaseChangeIds: [],
+						actionKind: null,
+						patchManifest: null,
+						baseFiles: null,
+					},
+				],
+				replyChangeId: c1,
+			},
+		);
+		expect(() =>
+			nonTipReplyCodingTool.parseArguments({
+				title: "Make hero blue",
+				summary: "Committed on top of pricing.",
+				parentSha: head2,
+				commitSha: head3,
+			}),
+		).toThrow(/not the tip change/);
+		expect(() =>
+			nonTipReplyCodingTool.parseArguments({
+				title: "Non-tip without parent",
+				summary: "Omitted parent.",
+				commitSha: head3,
+				changeId: c1,
+			}),
+		).toThrow(/explicit parentSha/);
+		expect(() =>
+			nonTipReplyCodingTool.parseArguments({
+				title: "Non-tip with wrong parent",
+				summary: "Wrong parent.",
+				parentSha: head2,
+				commitSha: head3,
+				changeId: c1,
+			}),
+		).toThrow(/rebase: true/);
+		expect(
+			nonTipReplyCodingTool.parseArguments({
+				title: "Hero rebased cleanly",
+				summary: "Matches original base.",
+				parentSha: baseSha,
+				commitSha: head3,
+				changeId: c1,
+			}),
+		).toMatchObject({ changeId: c1, parentSha: baseSha, commitSha: head3 });
+
+		const validReportA = JSON.stringify({
+			headline: "Report A",
+			sections: [{ heading: "Overview", paragraphs: ["Body A"] }],
+		});
+		const validReportB = JSON.stringify({
+			headline: "Report B",
+			sections: [{ heading: "Overview", paragraphs: ["Body B"] }],
+		});
+		const stagedPatches: unknown[] = [];
+		const patchTool = createStageSurfacePatchTool(
+			sessionId,
+			{
+				stageSurfacePatch: vi.fn(async (_sid, req) => {
+					stagedPatches.push(req);
+					return { changeId: req.changeId ?? c2, seq: 1, openChangeCount: 1, updated: Boolean(req.changeId) };
+				}),
+			},
+			undefined,
+			{
+				openChanges: [
+					{
+						changeId: c1,
+						seq: 1,
+						title: "Report A",
+						summary: "Draft report.",
+						kind: "folder_patch",
+						status: "staged",
+						parentSha: null,
+						headSha: null,
+						affectedPaths: ["reports/a.report.json"],
+						previewBaseChangeIds: [],
+						actionKind: null,
+						patchManifest: [{ op: "write_text", path: "reports/a.report.json", content: validReportA }],
+						baseFiles: { "reports/a.report.json": null },
+					},
+				],
+			},
+		);
+		const badAddSecondReport = patchTool.parseArguments({
+			title: "Add Report B into C1",
+			summary: "Should fail single-deliverable check on merged ops.",
+			ops: [{ op: "write_text", path: "reports/b.report.json", content: validReportB }],
+		});
+		await expect(patchTool.prepare!(badAddSecondReport, ctx)).rejects.toThrow(CloudToolRefusal);
+
+		const goodReplaceReport = patchTool.parseArguments({
+			title: "Replace with Report B",
+			summary: "Replaces whole change.",
+			ops: [{ op: "write_text", path: "reports/b.report.json", content: validReportB }],
+			replaceAll: true,
+		});
+		const preparedReplace = await patchTool.prepare!(goodReplaceReport, ctx);
+		await patchTool.execute(preparedReplace, ctx);
+		expect(stagedPatches[0]).toMatchObject({ changeId: c1, replaceAll: true });
+
+		expect(() =>
+			patchTool.parseArguments({
+				title: "Invalid",
+				summary: "replaceAll with createNew",
+				ops: [{ op: "write_text", path: "notes.md", content: "x" }],
+				createNew: true,
+				replaceAll: true,
+			}),
+		).toThrow(/replaceAll/);
+
+		const opsTool = createStageSurfaceOpsActionTool(
+			sessionId,
+			{
+				stageSurfaceOpsAction: vi.fn(async (_sid, req) => ({
+					changeId: req.changeId ?? c2,
+					seq: 1,
+					openChangeCount: 2,
+					updated: Boolean(req.changeId),
+				})),
+			},
+			{
+				openChanges: [
+					{
+						changeId: c1,
+						seq: 1,
+						title: "Email Ada",
+						summary: "",
+						kind: "ops_action",
+						status: "staged",
+						parentSha: null,
+						headSha: null,
+						affectedPaths: [],
+						previewBaseChangeIds: [],
+						actionKind: "inbox.draft_email",
+						patchManifest: null,
+						baseFiles: null,
+					},
+					{
+						changeId: c2,
+						seq: 2,
+						title: "Email Bo",
+						summary: "",
+						kind: "ops_action",
+						status: "staged",
+						parentSha: null,
+						headSha: null,
+						affectedPaths: [],
+						previewBaseChangeIds: [],
+						actionKind: "inbox.draft_email",
+						patchManifest: null,
+						baseFiles: null,
+					},
+				],
+				replyChangeId: c1,
+			},
+		);
+		expect(
+			opsTool.parseArguments({
+				title: "Email Ada (short)",
+				summary: "Tighter note.",
+				actionKind: "inbox.draft_email",
+				actionPayload: { body: "Hi Ada" },
+			}),
+		).toMatchObject({ changeId: c1 });
+
+		const opt1 = randomUUID();
+		const opt2 = randomUUID();
+		const optionGroupCodingTool = createCodingRecordChangeTool(
+			sessionId,
+			{
+				recordChange: vi.fn(async (_sid, req) => ({
+					changeId: req.changeId ?? randomUUID(),
+					seq: 1,
+					openChangeCount: 2,
+					updated: Boolean(req.changeId),
+				})),
+			},
+			{
+				openChanges: [
+					{
+						changeId: opt1,
+						seq: 1,
+						title: "Calm studio",
+						summary: "",
+						kind: "git_range",
+						status: "staged",
+						parentSha: baseSha,
+						headSha: head1,
+						optionGroupKey: "homepage-direction",
+						optionGroupTitle: "Homepage direction",
+						affectedPaths: ["index.html"],
+						previewBaseChangeIds: [],
+						actionKind: null,
+						patchManifest: null,
+						baseFiles: null,
+					},
+					{
+						changeId: opt2,
+						seq: 2,
+						title: "Bold editorial",
+						summary: "",
+						kind: "git_range",
+						status: "staged",
+						parentSha: baseSha,
+						headSha: head2,
+						optionGroupKey: "homepage-direction",
+						optionGroupTitle: "Homepage direction",
+						affectedPaths: ["index.html"],
+						previewBaseChangeIds: [],
+						actionKind: null,
+						patchManifest: null,
+						baseFiles: null,
+					},
+				],
+				replyChangeId: opt1,
+			},
+		);
+		expect(
+			optionGroupCodingTool.parseArguments({
+				title: "Calm studio v2",
+				summary: "Darker header.",
+				parentSha: baseSha,
+				commitSha: head3,
+			}),
+		).toMatchObject({ changeId: opt1, parentSha: baseSha, commitSha: head3 });
+		expect(
+			optionGroupCodingTool.parseArguments({
+				title: "Minimalist third option",
+				summary: "New option in group.",
+				parentSha: baseSha,
+				commitSha: head3,
+				optionGroup: "homepage-direction",
+			}),
+		).not.toHaveProperty("changeId");
+		expect(() =>
+			optionGroupCodingTool.parseArguments({
+				title: "Wrong group",
+				summary: "Cannot switch group.",
+				parentSha: baseSha,
+				commitSha: head3,
+				changeId: opt1,
+				optionGroup: "other-group",
+			}),
+		).toThrow(/Cannot change optionGroup/);
+	});
+
+	it("validates and forwards optionGroup and optionGroupTitle on coding_record_change and stage_surface_patch", async () => {
+		const sessionId = randomUUID();
+		const changeId = randomUUID();
+		const recordChange = vi.fn().mockResolvedValue({ changeId, seq: 1, openChangeCount: 1 });
+		const codingTool = createCodingRecordChangeTool(sessionId, { recordChange });
+
+		expect(() =>
+			codingTool.parseArguments({
+				title: "Option A",
+				summary: "Direction A",
+				commitSha: "1".repeat(40),
+				optionGroup: "Not Valid",
+			}),
+		).toThrow();
+		expect(() =>
+			codingTool.parseArguments({
+				title: "Option A",
+				summary: "Direction A",
+				commitSha: "1".repeat(40),
+				optionGroupTitle: "Missing key",
+			}),
+		).toThrow();
+
+		const parsedCoding = codingTool.parseArguments({
+			title: "Broker direction",
+			summary: "Editorial homepage concept.",
+			commitSha: "2".repeat(40),
+			optionGroup: "homepage-direction",
+			optionGroupTitle: "Homepage direction",
+		});
+		await codingTool.execute(parsedCoding, toolContext());
+		expect(recordChange).toHaveBeenCalledWith(
+			sessionId,
+			expect.objectContaining({
+				optionGroup: "homepage-direction",
+				optionGroupTitle: "Homepage direction",
+			}),
+			expect.anything(),
+		);
+
+		const stageSurfacePatch = vi.fn().mockResolvedValue({ changeId, seq: 1, openChangeCount: 1 });
+		const patchTool = createStageSurfacePatchTool(sessionId, { stageSurfacePatch });
+		expect(() =>
+			patchTool.parseArguments({
+				title: "Palette A",
+				summary: "Warm palette",
+				ops: [{ op: "merge_json", path: "tokens.json", patch: { accent: "#d76f45" } }],
+				optionGroupTitle: "Missing key",
+			}),
+		).toThrow();
+
+		const parsedPatch = patchTool.parseArguments({
+			title: "Warm palette",
+			summary: "Warm linen tones.",
+			ops: [{ op: "merge_json", path: "tokens.json", patch: { accent: "#d76f45" } }],
+			optionGroup: "palette",
+			optionGroupTitle: "Brand palette",
+		});
+		await patchTool.execute(parsedPatch, toolContext());
+		expect(stageSurfacePatch).toHaveBeenCalledWith(
+			sessionId,
+			expect.objectContaining({
+				optionGroup: "palette",
+				optionGroupTitle: "Brand palette",
+			}),
+			expect.anything(),
+		);
+
+		const calls: { method: string; args: Record<string, unknown> }[] = [];
+		const port = createControlPlaneSurfaceToolsPort({
+			async call(method, args) {
+				calls.push({ method, args });
+				return { changeId, seq: 1, session: { openChangeCount: 1 } };
+			},
+		});
+		const ctx = toolContext();
+		await port.recordChange(
+			sessionId,
+			{
+				title: "Option 1",
+				summary: "Standalone page 1",
+				commitSha: "3".repeat(40),
+				dependsOnChangeIds: [],
+				optionGroup: "homepage-direction",
+				optionGroupTitle: "Homepage direction",
+			},
+			ctx,
+		);
+		await port.stageSurfacePatch(
+			sessionId,
+			{
+				title: "Option 2",
+				summary: "Standalone patch 2",
+				ops: [{ op: "merge_json", path: "tokens.json", patch: { accent: "#111111" } }],
+				notePaths: [],
+				optionGroup: "palette",
+				optionGroupTitle: "Brand palette",
+				finishSession: true,
+			},
+			ctx,
+		);
+		expect(calls[0]).toMatchObject({
+			method: "qorpera_native_surface_record_change",
+			args: {
+				p_option_group_key: "homepage-direction",
+				p_option_group_title: "Homepage direction",
+			},
+		});
+		expect(calls[1]).toMatchObject({
+			method: "qorpera_native_surface_record_change",
+			args: {
+				p_option_group_key: "palette",
+				p_option_group_title: "Brand palette",
+			},
+		});
+	});
+
+	it("forbids in-page concept switchers and emits chosen-option reset hints in buildSurfaceTurnBrief", () => {
+		expect(SURFACE_STAGED_CODING_INSTRUCTIONS).toContain("NEVER embed a concept switcher");
+		expect(SURFACE_STAGED_CODING_INSTRUCTIONS).toContain("optionGroup");
+		expect(SURFACE_STAGED_CODING_INSTRUCTIONS).toContain("git read-tree --reset -u $BASE");
+
+		const chosenHead = "2".repeat(40);
+		const branchTip = "3".repeat(40);
+		const brief = buildSurfaceTurnBrief({
+			sessionId: randomUUID(),
+			surfaceSlug: "website",
+			surfaceTitle: "Website",
+			repositoryKey: "brooks/website",
+			briefMarkdown: "Broker homepage.",
+			branchHeadSha: branchTip,
+			openChanges: [
+				{
+					id: randomUUID(),
+					title: "Option 2: Showcase",
+					parentSha: "1".repeat(40),
+					headSha: chosenHead,
+					optionGroupKey: null,
+					optionGroupTitle: null,
+				},
+			],
+		});
+		expect(brief).toContain("## Active Staged Changes on This Session");
+		expect(brief).toContain(`git read-tree --reset -u ${chosenHead}`);
+		expect(brief).toContain("Option 2: Showcase");
+
+		const mainSha = "4".repeat(40);
+		const emptyOpenBrief = buildSurfaceTurnBrief({
+			sessionId: randomUUID(),
+			surfaceSlug: "website",
+			surfaceTitle: "Website",
+			repositoryKey: "brooks/website",
+			briefMarkdown: "Broker homepage.",
+			mainSha,
+			branchHeadSha: branchTip,
+			openChanges: [],
+		});
+		expect(emptyOpenBrief).toContain("## Session Branch Sync");
+		expect(emptyOpenBrief).toContain(`git log ${mainSha}..HEAD`);
+		expect(emptyOpenBrief).toContain(`git reset --hard ${mainSha}`);
+		expect(emptyOpenBrief).not.toContain(`git read-tree --reset -u ${mainSha}`);
+		expect(emptyOpenBrief).toContain(`parentSha: "${mainSha}"`);
+
+		const syncedBrief = buildSurfaceTurnBrief({
+			sessionId: randomUUID(),
+			surfaceSlug: "website",
+			surfaceTitle: "Website",
+			repositoryKey: "brooks/website",
+			briefMarkdown: "Broker homepage.",
+			mainSha,
+			branchHeadSha: mainSha,
+			openChanges: [],
+		});
+		expect(syncedBrief).not.toContain("## Session Branch Sync");
+	});
+
+	it("surfaces discarded changes across code_repo and folder turns and relays discarded-parent refusals", async () => {
+		const mainSha = "1".repeat(40);
+		const c1Head = "2".repeat(40);
+		const c2Head = "3".repeat(40);
+		const c1Id = randomUUID();
+		const c2Id = randomUUID();
+
+		const parsedOpen = parseSurfaceTurnOpenChanges([
+			{
+				id: c1Id,
+				seq: 1,
+				title: "Tre retninger for Thetabands hjemmeside",
+				summary: "Three calm homepage directions.",
+				status: "staged",
+				parentSha: mainSha,
+				headSha: c1Head,
+				affectedPaths: ["index.html", "styles.css"],
+				optionGroupKey: null,
+				optionGroupTitle: null,
+			},
+		]);
+		const parsedResolved = parseSurfaceTurnResolvedChanges([
+			{
+				id: c2Id,
+				seq: 2,
+				title: "Superpower-inspired sketches",
+				summary: "Three bold dark-hero variations.",
+				status: "discarded",
+				parentSha: c1Head,
+				headSha: c2Head,
+				affectedPaths: ["index.html", "hero.css"],
+				optionGroupKey: null,
+				optionGroupTitle: null,
+				discardedByExploration: false,
+				resolvedAt: "2026-11-25T03:30:00Z",
+			},
+			{
+				id: randomUUID(),
+				title: "Ignored status",
+				status: "staged",
+				parentSha: null,
+				headSha: null,
+				optionGroupKey: null,
+				optionGroupTitle: null,
+			},
+		]);
+		expect(parsedOpen).toHaveLength(1);
+		expect(parsedOpen[0]?.seq).toBe(1);
+		expect(parsedOpen[0]?.affectedPaths).toEqual(["index.html", "styles.css"]);
+		expect(parsedResolved).toHaveLength(1);
+		expect(parsedResolved[0]?.status).toBe("discarded");
+
+		const briefAfterTipDiscard = buildSurfaceTurnBrief({
+			sessionId: randomUUID(),
+			surfaceSlug: "website",
+			surfaceTitle: "Hjemmeside",
+			repositoryKey: "thetaband/website",
+			briefMarkdown: "Danish presale site.",
+			mainSha,
+			branchHeadSha: c2Head,
+			openChanges: parsedOpen,
+			resolvedChanges: parsedResolved,
+		});
+		expect(briefAfterTipDiscard).toContain("## Active Staged Changes on This Session");
+		expect(briefAfterTipDiscard).toContain(`#1 \`${c1Id}\` — Tre retninger for Thetabands hjemmeside`);
+		expect(briefAfterTipDiscard).toContain("IMPORTANT — Worktree Out of Sync");
+		expect(briefAfterTipDiscard).toContain('"Superpower-inspired sketches"');
+		expect(briefAfterTipDiscard).toContain(`git read-tree --reset -u ${c1Head}`);
+		expect(briefAfterTipDiscard).toContain("(or its `changeId` to update it in place)");
+		expect(briefAfterTipDiscard).toContain("## Resolved Changes on This Session");
+		expect(briefAfterTipDiscard).toContain("#2 Superpower-inspired sketches — discarded by member");
+		expect(briefAfterTipDiscard).toContain("removed by the member and are no longer staged or shown in Preview");
+
+		const briefAfterOptionDiscard = buildSurfaceTurnBrief({
+			sessionId: randomUUID(),
+			surfaceSlug: "website",
+			surfaceTitle: "Hjemmeside",
+			repositoryKey: "thetaband/website",
+			briefMarkdown: "Danish presale site.",
+			mainSha,
+			branchHeadSha: c2Head,
+			openChanges: [
+				{
+					id: c1Id,
+					seq: 1,
+					title: "Editorial direction",
+					parentSha: mainSha,
+					headSha: c1Head,
+					optionGroupKey: "homepage-direction",
+					optionGroupTitle: "Homepage direction",
+				},
+			],
+			resolvedChanges: [
+				{
+					id: c2Id,
+					seq: 2,
+					title: "Bold direction",
+					status: "discarded",
+					parentSha: mainSha,
+					headSha: c2Head,
+					optionGroupKey: "homepage-direction",
+					optionGroupTitle: "Homepage direction",
+					discardedByExploration: false,
+				},
+			],
+		});
+		expect(briefAfterOptionDiscard).toContain("IMPORTANT — Worktree Out of Sync");
+		expect(briefAfterOptionDiscard).toContain(`git read-tree --reset -u ${mainSha}`);
+		expect(briefAfterOptionDiscard).toContain(`optionGroup: "homepage-direction"`);
+		expect(briefAfterOptionDiscard).toContain(`parentSha: "${mainSha}"`);
+		expect(briefAfterOptionDiscard).not.toContain(`git read-tree --reset -u ${c1Head}`);
+
+		const briefAfterBaseDiscard = buildSurfaceTurnBrief({
+			sessionId: randomUUID(),
+			surfaceSlug: "website",
+			surfaceTitle: "Hjemmeside",
+			repositoryKey: "thetaband/website",
+			briefMarkdown: "Danish presale site.",
+			mainSha,
+			branchHeadSha: c2Head,
+			openChanges: [
+				{
+					id: c2Id,
+					seq: 2,
+					title: "Superpower-inspired sketches",
+					parentSha: c1Head,
+					headSha: c2Head,
+					optionGroupKey: null,
+					optionGroupTitle: null,
+				},
+			],
+			resolvedChanges: [
+				{
+					id: c1Id,
+					seq: 1,
+					title: "Tre retninger for Thetabands hjemmeside",
+					status: "discarded",
+					parentSha: mainSha,
+					headSha: c1Head,
+					optionGroupKey: null,
+					optionGroupTitle: null,
+					discardedByExploration: false,
+				},
+			],
+		});
+		expect(briefAfterBaseDiscard).toContain("was originally branched from discarded change");
+		expect(briefAfterBaseDiscard).toContain("Tre retninger for Thetabands hjemmeside");
+
+		const briefAllDiscarded = buildSurfaceTurnBrief({
+			sessionId: randomUUID(),
+			surfaceSlug: "website",
+			surfaceTitle: "Hjemmeside",
+			repositoryKey: "thetaband/website",
+			briefMarkdown: "Danish presale site.",
+			mainSha,
+			branchHeadSha: c2Head,
+			openChanges: [],
+			resolvedChanges: parsedResolved,
+		});
+		expect(briefAllDiscarded).toContain("## Resolved Changes on This Session");
+		expect(briefAllDiscarded).toContain("## Session Branch Sync");
+		expect(briefAllDiscarded).toContain("prior changes on this session were discarded by the member");
+		expect(briefAllDiscarded).toContain(`git reset --hard ${mainSha}`);
+
+		const folderBrief = buildSurfaceTurnBrief({
+			sessionId: randomUUID(),
+			surfaceSlug: "identity",
+			surfaceTitle: "Identity",
+			sourceKind: "folder",
+			folderRoot: "identity",
+			briefMarkdown: "Brand identity.",
+			openChanges: [
+				{
+					id: c1Id,
+					seq: 1,
+					title: "Updated brief",
+					summary: "Sharper positioning.",
+					parentSha: null,
+					headSha: null,
+					affectedPaths: ["brief.md"],
+					optionGroupKey: null,
+					optionGroupTitle: null,
+				},
+			],
+			resolvedChanges: [
+				{
+					id: c2Id,
+					seq: 2,
+					title: "Experimental voice",
+					summary: "Playful draft.",
+					status: "discarded",
+					parentSha: null,
+					headSha: null,
+					affectedPaths: ["voice.md"],
+					optionGroupKey: null,
+					optionGroupTitle: null,
+					discardedByExploration: false,
+				},
+			],
+		});
+		expect(folderBrief).toContain("## Active Staged Changes on This Session");
+		expect(folderBrief).toContain(`#1 \`${c1Id}\` — Updated brief`);
+		expect(folderBrief).toContain("## Resolved Changes on This Session");
+		expect(folderBrief).toContain("#2 Experimental voice — discarded by member");
+		expect(folderBrief).not.toContain("git read-tree");
+
+		const refusalTool = createCodingRecordChangeTool(randomUUID(), {
+			recordChange: async () => {
+				throw new CloudControlRpcRefused(
+					"22023",
+					`parentSha ${c2Head} belongs to discarded change "Superpower-inspired sketches".`,
+				);
+			},
+		});
+		await expect(
+			refusalTool.execute(
+				refusalTool.parseArguments({
+					title: "Hero tweak",
+					summary: "Adjusted spacing.",
+					parentSha: c2Head,
+					commitSha: "4".repeat(40),
+				}),
+				toolContext(),
+			),
+		).rejects.toThrow(CloudToolRefusal);
+	});
+
+	it("steers an existing Surface session via steer_surface_session with optional changeId", async () => {
+		const sessionId = randomUUID();
+		const changeId = randomUUID();
+		const steerSurfaceSession = vi.fn().mockResolvedValue({
+			sessionId,
+			state: "queued",
+		});
+		const tool = createSteerSurfaceSessionTool({ steerSurfaceSession });
+
+		const parsed = tool.parseArguments({
+			sessionId,
+			message: "Feature the annual plan first and drop the footnote.",
+			changeId,
+		});
+		const result = await tool.execute(parsed, toolContext());
+		expect(steerSurfaceSession).toHaveBeenCalledWith(
+			{
+				sessionId,
+				message: "Feature the annual plan first and drop the footnote.",
+				changeId,
+			},
+			expect.any(Object),
+		);
+		expect(JSON.parse(result.value as string)).toMatchObject({
+			schema: "qorpera.surface-session-steered/v1",
+			sessionId,
+			state: "queued",
+		});
+
+		const withoutChange = tool.parseArguments({ sessionId, message: "Keep going." });
+		expect(withoutChange).toEqual({ sessionId, message: "Keep going.", changeId: null });
+
+		expect(() => tool.parseArguments({ sessionId: "not-a-uuid", message: "Hi" })).toThrow();
+		expect(() => tool.parseArguments({ sessionId, message: "   " })).toThrow();
+		expect(() => tool.parseArguments({ sessionId, message: "Hi", changeId: "bad" })).toThrow();
+	});
+
+	it("threads repositorySubpath and defaultBranch through propose_surface, turn briefs, and Company Interfaces", async () => {
+		const proposeSurface = vi.fn().mockResolvedValue({
+			id: randomUUID(),
+			slug: "web-app",
+			title: "Web App",
+			status: "active",
+			archetype: "live_build",
+			sourceKind: "code_repo",
+		});
+		const tool = createProposeSurfaceTool({ proposeSurface });
+		const parsed = tool.parseArguments({
+			slug: "web-app",
+			title: "Web App",
+			group: "products",
+			archetype: "live_build",
+			sourceKind: "code_repo",
+			kind: "web_app",
+			repositoryKey: "qorpera/qorpera_base",
+			repositorySubpath: "/packages/web/",
+			defaultBranch: "master",
+		});
+		await tool.execute(parsed, toolContext());
+		expect(proposeSurface).toHaveBeenCalledWith(
+			expect.any(String),
+			expect.objectContaining({
+				repositoryKey: "qorpera/qorpera_base",
+				repositorySubpath: "packages/web",
+				defaultBranch: "master",
+			}),
+			expect.any(Object),
+		);
+		expect(() =>
+			tool.parseArguments({
+				slug: "bad-sub",
+				title: "Bad Sub",
+				group: "products",
+				archetype: "live_build",
+				sourceKind: "code_repo",
+				repositorySubpath: "../escape",
+			}),
+		).toThrow();
+		expect(() =>
+			tool.parseArguments({
+				slug: "bad-branch",
+				title: "Bad Branch",
+				group: "products",
+				archetype: "live_build",
+				sourceKind: "code_repo",
+				defaultBranch: "bad..branch",
+			}),
+		).toThrow();
+		expect(() =>
+			tool.parseArguments({
+				slug: "reserved-branch",
+				title: "Reserved Branch",
+				group: "products",
+				archetype: "live_build",
+				sourceKind: "code_repo",
+				defaultBranch: "qorpera/coding/abc",
+			}),
+		).toThrow();
+
+		const brief = buildSurfaceTurnBrief({
+			sessionId: randomUUID(),
+			briefMarkdown: null,
+			surfaceSlug: "web-app",
+			surfaceTitle: "Web App",
+			sourceKind: "code_repo",
+			repositoryKey: "qorpera/qorpera_base",
+			repositorySubpath: "packages/web",
+			defaultBranch: "master",
+		});
+		expect(brief).toContain("qorpera/qorpera_base");
+		expect(brief).toContain("packages/web");
+		expect(brief).toContain("Upstream branch: master (local changes land on main)");
+
+		const section = buildCompanyInterfacesSection({
+			interfaces: [
+				{
+					slug: "web-app",
+					title: "Web App",
+					kind: "web_app",
+					archetype: "live_build",
+					sourceKind: "code_repo",
+					repositoryKey: "qorpera/qorpera_base",
+					repositorySubpath: "packages/web",
+					defaultBranch: "master",
+					folderRoot: null,
+					briefSummary: "Main web application",
+					isGlobal: false,
+				},
+			],
+		});
+		expect(section).toContain("qorpera/qorpera_base");
+		expect(section).toContain("packages/web");
+		expect(section).toContain("master");
+	});
+
+	it("forwards supersedeKey, affectedPaths, and diffStats across Surface tools and parses git numstat output", async () => {
+		const surfaceId = randomUUID();
+		const sessionId = randomUUID();
+		const changeId = randomUUID();
+		const calls: Array<{ method: string; args: Record<string, unknown> }> = [];
+		const port = createControlPlaneSurfaceToolsPort({
+			async call(method, args) {
+				calls.push({ method, args });
+				if (method === "qorpera_native_surface_start_session") {
+					return { sessionId, explorationId: null };
+				}
+				return { changeId, seq: 1, openChangeCount: 1 };
+			},
+		});
+
+		const startTool = createStartSurfaceSessionTool(port);
+		const startParsed = startTool.parseArguments({
+			surfaceId,
+			prompt: "Refresh from upstream main",
+			title: "Sync upstream",
+			supersedeKey: "GitHub-Sync",
+		});
+		await startTool.execute(startParsed, toolContext());
+		expect(calls[0]).toMatchObject({
+			method: "qorpera_native_surface_start_session",
+			args: { p_supersede_key: "github-sync" },
+		});
+		expect(() => startTool.parseArguments({ surfaceId, prompt: "Bad key", supersedeKey: "bad key!" })).toThrow();
+
+		await port.recordChange(
+			sessionId,
+			{
+				title: "Sync commit",
+				summary: "Updated app source.",
+				parentSha: "1".repeat(40),
+				commitSha: "2".repeat(40),
+				affectedPaths: ["src/app.tsx", "src/nav.tsx"],
+				diffStats: { filesChanged: 2, additions: 14, deletions: 3 },
+				supersedeKey: "github-sync",
+			},
+			toolContext(),
+		);
+		expect(calls[1]).toMatchObject({
+			method: "qorpera_native_surface_record_change",
+			args: {
+				p_affected_paths: ["src/app.tsx", "src/nav.tsx"],
+				p_diff_stats: { filesChanged: 2, additions: 14, deletions: 3 },
+				p_supersede_key: "github-sync",
+			},
+		});
+
+		const patchTool = createStageSurfacePatchTool(sessionId, port);
+		const patchParsed = patchTool.parseArguments({
+			title: "Refresh metrics",
+			summary: "Updated KPIs.",
+			ops: [{ op: "write_text", path: "metrics.json", content: "{}" }],
+			supersedeKey: "daily-metrics",
+		});
+		await patchTool.execute(patchParsed, toolContext());
+		expect(calls[2]).toMatchObject({
+			method: "qorpera_native_surface_record_change",
+			args: { p_supersede_key: "daily-metrics" },
+		});
+
+		const rawNumstat = "12\t3\tsrc/app.tsx\x00-\t-\tassets/logo.png\x004\t1\tdir/file\twith\ttab.ts\x00";
+		expect(parseGitNumstatZ(rawNumstat)).toEqual({
+			affectedPaths: ["src/app.tsx", "assets/logo.png", "dir/file\twith\ttab.ts"],
+			diffStats: { filesChanged: 3, additions: 16, deletions: 4 },
+		});
+		expect(parseGitNumstatZ("")).toEqual({
+			affectedPaths: [],
+			diffStats: { filesChanged: 0, additions: 0, deletions: 0 },
+		});
+		const overCap = Array.from({ length: 505 }, (_, i) => `1\t0\tf-${i}.ts`).join("\0");
+		const capped = parseGitNumstatZ(overCap);
+		expect(capped?.affectedPaths).toHaveLength(500);
+		expect(capped?.diffStats).toEqual({ filesChanged: 505, additions: 505, deletions: 0 });
+
+		const encoded = Buffer.from(rawNumstat, "utf8").toString("base64");
+		expect(decodeChangeDiffOutput(`__QORPERA_CHANGE_DIFF_V1__:${encoded}:__QORPERA_CHANGE_DIFF_END__\n`)).toEqual({
+			affectedPaths: ["src/app.tsx", "assets/logo.png", "dir/file\twith\ttab.ts"],
+			diffStats: { filesChanged: 3, additions: 16, deletions: 4 },
+		});
+		expect(decodeChangeDiffOutput("__QORPERA_CHANGE_DIFF_V1__::__QORPERA_CHANGE_DIFF_END__\n")).toEqual({
+			affectedPaths: [],
+			diffStats: { filesChanged: 0, additions: 0, deletions: 0 },
+		});
+		expect(decodeChangeDiffOutput(`__QORPERA_CHANGE_DIFF_V1__:${encoded.slice(0, 12)}`)).toBeNull();
+		expect(decodeChangeDiffOutput("__QORPERA_CHANGE_DIFF_V1__:not*base64:__QORPERA_CHANGE_DIFF_END__\n")).toBeNull();
+	});
+
+	it("publishes session artifacts and reports live progress via workbench tools and control-plane RPCs", async () => {
+		const surfaceId = randomUUID();
+		const sessionId = randomUUID();
+		const artifactId = randomUUID();
+		const leaseToken = randomUUID();
+		const now = "2026-11-27T15:00:00Z";
+		const calls: Array<{ method: string; args: Record<string, unknown> }> = [];
+		const port = createControlPlaneSurfaceToolsPort(
+			{
+				async call(method, args) {
+					calls.push({ method, args });
+					if (method === "qorpera_native_surface_upsert_artifact") {
+						return {
+							id: artifactId,
+							sessionId,
+							surfaceId,
+							kind: args.p_kind,
+							artifactKey: args.p_artifact_key,
+							title: args.p_title,
+							summary: args.p_summary,
+							contentFormat: args.p_content_format,
+							contentText: args.p_content_text,
+							imageRef: args.p_image_ref,
+							changeId: args.p_change_id,
+							revision: 1,
+							createdByKind: "agent",
+							createdByUserId: null,
+							createdAt: now,
+							updatedAt: now,
+						};
+					}
+					if (method === "qorpera_native_surface_report_progress") {
+						return {
+							sessionId,
+							currentActivity: args.p_current_activity === "" ? null : args.p_current_activity,
+							progressSteps: args.p_progress_steps ?? [],
+							checksSummary: args.p_checks_summary ?? null,
+							updatedAt: now,
+						};
+					}
+					return {};
+				},
+			},
+			{ leaseToken },
+		);
+
+		const artifactTool = createCodingPublishArtifactTool(sessionId, { publishArtifact: port.publishArtifact! });
+		const parsedArtifact = artifactTool.parseArguments({
+			kind: "mockup",
+			artifactKey: "Checkout-Mockup",
+			title: "Checkout flow mockup",
+			summary: "Interactive HTML mockup",
+			contentFormat: "html",
+			contentText: "<main><h1>Checkout</h1></main>",
+		});
+		const artifactOut = await artifactTool.execute(parsedArtifact, toolContext());
+		expect(JSON.parse(artifactOut.value as string)).toMatchObject({
+			schema: "qorpera.surface-artifact-published/v1",
+			sessionId,
+			artifactId,
+			artifactKey: "checkout-mockup",
+			kind: "mockup",
+			revision: 1,
+		});
+		expect(calls[0]).toMatchObject({
+			method: "qorpera_native_surface_upsert_artifact",
+			args: {
+				p_session_id: sessionId,
+				p_lease_token: leaseToken,
+				p_artifact_key: "checkout-mockup",
+				p_content_format: "html",
+			},
+		});
+
+		expect(() =>
+			artifactTool.parseArguments({
+				kind: "mockup",
+				artifactKey: "bad key!",
+				title: "Bad",
+				contentFormat: "markdown",
+				contentText: "hi",
+			}),
+		).toThrow();
+		expect(() =>
+			artifactTool.parseArguments({
+				kind: "mockup",
+				artifactKey: "img",
+				title: "Img",
+				contentFormat: "image_ref",
+				contentText: "forbidden",
+				imageRef: { sha256: "a".repeat(64), bytes: 100, mediaType: "image/png" },
+			}),
+		).toThrow();
+
+		const progressTool = createCodingReportProgressTool(sessionId, { reportProgress: port.reportProgress! });
+		const parsedProgress = progressTool.parseArguments({
+			currentActivity: "Running checkout tests",
+			progressSteps: [
+				{ id: "s1", label: "Build mockup", status: "done" },
+				{ id: "s2", label: "Run tests", status: "in_progress", detail: "Vitest" },
+			],
+			checksSummary: {
+				status: "passed",
+				summary: "8 passed",
+				commands: [{ name: "vitest", status: "passed", durationMs: 420 }],
+			},
+		});
+		const progressOut = await progressTool.execute(parsedProgress, toolContext());
+		expect(JSON.parse(progressOut.value as string)).toMatchObject({
+			schema: "qorpera.surface-progress-reported/v1",
+			sessionId,
+			currentActivity: "Running checkout tests",
+			stepCount: 2,
+			checksStatus: "passed",
+		});
+		expect(calls[1]).toMatchObject({
+			method: "qorpera_native_surface_report_progress",
+			args: {
+				p_session_id: sessionId,
+				p_lease_token: leaseToken,
+				p_current_activity: "Running checkout tests",
+			},
+		});
+
+		const clearActivityParsed = progressTool.parseArguments({ currentActivity: null });
+		await progressTool.execute(clearActivityParsed, toolContext());
+		expect(calls[2]?.args.p_current_activity).toBe("");
+
+		expect(() => progressTool.parseArguments({})).toThrow();
+		expect(() =>
+			progressTool.parseArguments({
+				progressSteps: [{ id: "s1", label: "Bad", status: "invalid" }],
+			}),
+		).toThrow();
+
+		expect(cloudActionEffect(artifactTool, {})).toBe("internal");
+		expect(cloudActionEffect(progressTool, {})).toBe("internal");
+
+		const appBrief = buildSurfaceTurnBrief({
+			sessionId,
+			surfaceSlug: "web-app",
+			surfaceTitle: "Web App",
+			sourceKind: "code_repo",
+			surfaceKind: "web_app",
+			repositoryKey: "qorpera/qorpera_base",
+			briefMarkdown: null,
+		});
+		expect(appBrief).toContain("## App Workbench Collaboration");
+		expect(appBrief).toContain("coding_publish_artifact");
+		expect(appBrief).toContain("coding_report_progress");
+
+		const siteBrief = buildSurfaceTurnBrief({
+			sessionId,
+			surfaceSlug: "website",
+			surfaceTitle: "Website",
+			sourceKind: "code_repo",
+			surfaceKind: "website",
+			repositoryKey: "qorpera/site",
+			briefMarkdown: null,
+		});
+		expect(siteBrief).not.toContain("## App Workbench Collaboration");
 	});
 });

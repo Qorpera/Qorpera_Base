@@ -1,7 +1,15 @@
 import { readBoundedCloudResponse } from "@qorpera/cloud-client/cloud-request";
 import { withScopedCloudDeadline } from "./abort-scope.ts";
 import { type Cloud, CloudRpcError } from "./client.ts";
-import { boundedInteger, CloudShapeError, nonEmptyString, record, timestamp, UUID_PATTERN, uuid } from "./parse.ts";
+import {
+	boundedInteger,
+	CloudShapeError,
+	cloudRecord,
+	cloudUuid,
+	nonEmptyString,
+	timestamp,
+	UUID_PATTERN,
+} from "./parse.ts";
 
 export const GEMINI_MIN_CAP_CENTS = 100;
 export const GEMINI_MAX_CAP_CENTS = 10_000_000;
@@ -36,6 +44,25 @@ export const GEMINI_KEY_ERROR_CODES = [
 
 export type GeminiKeyErrorCode = (typeof GEMINI_KEY_ERROR_CODES)[number];
 
+export const GEMINI_KEY_ERROR_DETAILS = [
+	"api_key_invalid",
+	"api_key_expired",
+	"api_key_blocked",
+	"service_disabled",
+	"billing_disabled",
+	"prepay_balance_empty",
+	"free_tier_limit_zero",
+	"quota_limit_zero",
+	"rate_limited",
+	"daily_quota_exhausted",
+	"spend_limit_reached",
+	"region_unsupported",
+	"model_not_found",
+	"overloaded",
+] as const;
+
+export type GeminiKeyErrorDetail = (typeof GEMINI_KEY_ERROR_DETAILS)[number];
+
 export interface GeminiKeyInfo {
 	id: string;
 	keyHint: string;
@@ -58,6 +85,7 @@ export interface GeminiKeyInfo {
 export interface GeminiKeyCheckResult {
 	ok: boolean;
 	errorCode: GeminiKeyErrorCode | null;
+	errorDetail?: GeminiKeyErrorDetail | null;
 	checkedAt: string;
 	state: GeminiKeyState;
 }
@@ -126,14 +154,14 @@ function parseHttpsOrigin(value: unknown, label: string): string {
 }
 
 export function parseGeminiKeyState(value: unknown): GeminiKeyState {
-	const input = record(value, "gemini key state");
+	const input = cloudRecord(value, "gemini key state");
 	if (input.schema !== "qorpera.gemini-key/v1" || typeof input.vaultAvailable !== "boolean") {
 		throw new CloudShapeError("gemini key state");
 	}
 	if (input.key === null) {
 		return { vaultAvailable: input.vaultAvailable, key: null };
 	}
-	const key = record(input.key, "gemini key");
+	const key = cloudRecord(input.key, "gemini key");
 	if (
 		typeof key.defaultForChats !== "boolean" ||
 		typeof key.capReached !== "boolean" ||
@@ -167,7 +195,7 @@ export function parseGeminiKeyState(value: unknown): GeminiKeyState {
 	return {
 		vaultAvailable: input.vaultAvailable,
 		key: {
-			id: uuid(key.id, "gemini key id"),
+			id: cloudUuid(key.id, "gemini key id"),
 			keyHint: nonEmptyString(key.keyHint, "gemini key hint", 16),
 			defaultForChats: key.defaultForChats,
 			monthlyCapCents,
@@ -200,7 +228,7 @@ interface GeminiKeyTicket {
 }
 
 function parseGeminiKeyTicket(value: unknown, expectedProfileId: string): GeminiKeyTicket {
-	const input = record(value, "gemini key ticket");
+	const input = cloudRecord(value, "gemini key ticket");
 	if (
 		input.schema !== "qorpera.gemini-key-ticket/v1" ||
 		typeof input.capability !== "string" ||
@@ -208,12 +236,12 @@ function parseGeminiKeyTicket(value: unknown, expectedProfileId: string): Gemini
 	) {
 		throw new CloudShapeError("gemini key ticket");
 	}
-	const profileId = uuid(input.profileId, "gemini key ticket profile");
+	const profileId = cloudUuid(input.profileId, "gemini key ticket profile");
 	if (profileId !== expectedProfileId.toLowerCase()) {
 		throw new CloudShapeError("gemini key ticket profile");
 	}
 	return {
-		ticketId: uuid(input.ticketId, "gemini key ticket id"),
+		ticketId: cloudUuid(input.ticketId, "gemini key ticket id"),
 		capability: input.capability,
 		serviceOrigin: parseHttpsOrigin(input.serviceOrigin, "gemini key broker origin"),
 		profileId,
@@ -437,7 +465,7 @@ export function createWebGeminiKey(
 						if (response.status !== 200) {
 							throw new Error("The Gemini API key could not be checked.");
 						}
-						const parsed = record(
+						const parsed = cloudRecord(
 							JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as unknown,
 							"gemini key check",
 						);
@@ -454,9 +482,15 @@ export function createWebGeminiKey(
 							}
 							errorCode = parsed.errorCode as GeminiKeyErrorCode;
 						}
+						const errorDetail: GeminiKeyErrorDetail | null =
+							typeof parsed.errorDetail === "string" &&
+							(GEMINI_KEY_ERROR_DETAILS as readonly string[]).includes(parsed.errorDetail)
+								? (parsed.errorDetail as GeminiKeyErrorDetail)
+								: null;
 						return {
 							ok: parsed.ok,
 							errorCode,
+							errorDetail,
 							checkedAt: timestamp(parsed.checkedAt, "gemini key checked at"),
 						};
 					} finally {

@@ -7,6 +7,7 @@ import type {
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CompanyController } from "../src/app/company.ts";
 import { OpenQuestions } from "../src/app/open-questions.ts";
+import { Reconnect } from "../src/app/reconnect.ts";
 import { ConversationView } from "../src/app/views/conversation.ts";
 import { DecisionDock } from "../src/app/views/decision-dock.ts";
 import { QuestionDock, type QuestionDockHost } from "../src/app/views/question-dock.ts";
@@ -692,17 +693,19 @@ describe("answering a card", () => {
 			return { hooks, named };
 		}
 
-		it("makes hello.<handle> as the member, then answers the card with its address", async () => {
+		it("makes bare <handle> as the member, then answers the card with its address", async () => {
 			const f = company();
 			f.controller.store.set({ sessions: [thread] });
 			const { named } = mail(f);
 			const answer = vi.spyOn(f.api, "answerInteraction").mockResolvedValue(answered);
-			await f.controller.chooseMailAddress(thread.sessionId, id(593), "lerhave");
+			expect(await f.controller.chooseMailAddress(thread.sessionId, id(593), "lerhave")).toBe(
+				"lerhave@inbox.qorpera.com",
+			);
 			expect(named("qorpera_create_company_mailbox")).toEqual([
 				{
 					p_profile_id: profileA.profileId,
 					p_environment_id: profileA.environmentId,
-					p_local_part: "hello.lerhave",
+					p_local_part: "lerhave",
 					p_purpose: "The company's main email",
 				},
 			]);
@@ -710,14 +713,14 @@ describe("answering a card", () => {
 			expect(answer.mock.calls[0]!.slice(2, 5)).toEqual([
 				id(593),
 				"answered",
-				{ values: ["hello.lerhave@inbox.qorpera.com"] },
+				{ values: ["lerhave@inbox.qorpera.com"] },
 			]);
 		});
 
 		it("uses an address the company has already, resuming it when it is paused, and makes none twice", async () => {
 			const f = company();
 			f.controller.store.set({ sessions: [thread] });
-			const { named } = mail(f, [mailbox("hello.lerhave", "paused")]);
+			const { named } = mail(f, [mailbox("lerhave", "paused")]);
 			const answer = vi
 				.spyOn(f.api, "answerInteraction")
 				.mockRejectedValueOnce(new Error("Network unavailable"))
@@ -726,11 +729,13 @@ describe("answering a card", () => {
 				"Network unavailable",
 			);
 			expect(named("qorpera_set_event_hook_status")).toEqual([{ p_hook_id: id(700), p_status: "active" }]);
-			await f.controller.chooseMailAddress(thread.sessionId, id(593), "lerhave");
+			expect(await f.controller.chooseMailAddress(thread.sessionId, id(593), "lerhave")).toBe(
+				"lerhave@inbox.qorpera.com",
+			);
 			expect(named("qorpera_create_company_mailbox")).toEqual([]);
 			expect(named("qorpera_set_event_hook_status")).toHaveLength(1);
 			expect(answer).toHaveBeenCalledTimes(2);
-			expect(answer.mock.calls[1]![4]).toEqual({ values: ["hello.lerhave@inbox.qorpera.com"] });
+			expect(answer.mock.calls[1]![4]).toEqual({ values: ["lerhave@inbox.qorpera.com"] });
 		});
 
 		it("answers once when the address is made but the answer fails, and the retry makes no second one", async () => {
@@ -1004,6 +1009,10 @@ describe("conversation lifecycle regressions", () => {
 		});
 
 		await controller.sendPrompt(session.sessionId, "One message");
+		const immediate = controller.conversation(session.sessionId).get();
+		expect(immediate.sending).toBe(false);
+		expect(immediate.draft).toBe("");
+		await settle();
 		const state = controller.conversation(session.sessionId).get();
 		expect(state.optimistic).toEqual([]);
 		expect(state.projection.items).toHaveLength(1);
@@ -1024,7 +1033,7 @@ describe("conversation lifecycle regressions", () => {
 		expect(api.readSessionEvents).toHaveBeenCalledTimes(1);
 		first.resolve([event(1)]);
 		await settle();
-		expect(api.readSessionEvents).toHaveBeenNthCalledWith(2, session.sessionId, 1, 500, controller.signal);
+		expect(api.readSessionEvents).toHaveBeenNthCalledWith(2, session.sessionId, 1, 500, controller.readSignal);
 		second.resolve([event(2)]);
 		await Promise.all([load, reload]);
 		expect(controller.conversation(session.sessionId).get().projection.lastSequence).toBe(2);
@@ -1044,7 +1053,7 @@ describe("conversation lifecycle regressions", () => {
 		expect(state.pending).toHaveLength(101);
 		expect(state.projection.items).toHaveLength(101);
 		expect(state.complete).toBe(true);
-		expect(api.listSessionInputs).toHaveBeenNthCalledWith(2, session.sessionId, 100, 100, controller.signal);
+		expect(api.listSessionInputs).toHaveBeenNthCalledWith(2, session.sessionId, 100, 100, controller.readSignal);
 	});
 
 	it("reads the history, the waiting inputs and the coding sessions side by side and draws once", async () => {
@@ -1072,7 +1081,7 @@ describe("conversation lifecycle regressions", () => {
 		firstPage.resolve(history.slice(0, 500));
 		await settle();
 		// The next page follows the first; nothing is drawn halfway through the history.
-		expect(api.readSessionEvents).toHaveBeenNthCalledWith(2, session.sessionId, 500, 500, controller.signal);
+		expect(api.readSessionEvents).toHaveBeenNthCalledWith(2, session.sessionId, 500, 500, controller.readSignal);
 		expect(drawn).toEqual([]);
 		lastPage.resolve(history.slice(500));
 		await load;
@@ -1095,7 +1104,7 @@ describe("conversation lifecycle regressions", () => {
 		expect(store.get().events).toHaveLength(500);
 		expect(store.get().projection.lastSequence).toBe(500);
 		await controller.loadConversation(session.sessionId);
-		expect(api.readSessionEvents).toHaveBeenLastCalledWith(session.sessionId, 500, 500, controller.signal);
+		expect(api.readSessionEvents).toHaveBeenLastCalledWith(session.sessionId, 500, 500, controller.readSignal);
 		expect(store.get()).toMatchObject({ complete: true, error: undefined });
 		expect(store.get().events).toHaveLength(501);
 	});
@@ -1128,15 +1137,19 @@ describe("conversation lifecycle regressions", () => {
 	it("discards outstanding reads after membership is revoked", async () => {
 		const { api, controller } = company();
 		const read = deferred<HostedSessionEvent[]>();
+		const inputs = deferred<Awaited<ReturnType<typeof api.listSessionInputs>>>();
 		vi.mocked(api.readSessionEvents).mockReturnValueOnce(read.promise);
+		vi.mocked(api.listSessionInputs).mockReturnValueOnce(inputs.promise);
 		const store = controller.conversation(session.sessionId);
 		vi.mocked(api.getTeam).mockRejectedValue(new CloudRpcError("team", { code: "42501", message: "revoked" }, 403));
 		await controller.refreshTeam();
 		read.resolve([event(1, "Private data")]);
+		inputs.resolve({ items: [pending(1, "Private input")], hasMore: true, nextAfterPosition: 1 });
 		await settle();
 		expect(controller.store.get().accessLost).toBe(true);
 		expect(store.get().events).toEqual([]);
-		expect(api.listSessionInputs).not.toHaveBeenCalled();
+		expect(store.get().pending).toEqual([]);
+		expect(api.listSessionInputs).toHaveBeenCalledTimes(1);
 	});
 });
 
@@ -1905,7 +1918,7 @@ describe("agent execution state", () => {
 
 		expect(signals).toHaveLength(14);
 		for (const signal of signals) {
-			expect(signal).toBe(controller.signal);
+			expect(signal).toBeInstanceOf(AbortSignal);
 			expect(signal?.aborted).toBe(false);
 		}
 		controller.stop();
@@ -1915,6 +1928,112 @@ describe("agent execution state", () => {
 		expect(controller.conversation(session.sessionId, false).get().error).toBeUndefined();
 	});
 
+	it("aborts in-flight conversation and refresh reads on suspend() without error, then reloads cleanly on resume()", async () => {
+		const { api, controller } = company();
+		controller.store.set({
+			team,
+			staff: [staff],
+			sessions: [{ ...session, staffAgentId: staff.id }],
+			loading: false,
+		});
+		let capturedSignal: AbortSignal | undefined;
+		vi.mocked(api.readSessionEventsTail).mockImplementationOnce((_id, _before, _limit, signal) => {
+			capturedSignal = signal;
+			return new Promise((_resolve, reject) => {
+				signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+			});
+		});
+		const store = controller.conversation(session.sessionId, false);
+		const firstLoad = controller.loadConversation(session.sessionId);
+		await settle();
+		expect(capturedSignal?.aborted).toBe(false);
+		const firstSignal = controller.readSignal;
+
+		controller.suspend();
+		await firstLoad;
+		expect(capturedSignal?.aborted).toBe(true);
+		expect(firstSignal.aborted).toBe(true);
+		expect(controller.signal.aborted).toBe(false);
+		expect(store.get().error).toBeUndefined();
+		expect(controller.store.get().connectionLost).toBeUndefined();
+
+		vi.mocked(api.readSessionEventsTail).mockResolvedValueOnce([event(1, "Loaded after resume")]);
+		controller.resume();
+		expect(controller.readSignal.aborted).toBe(false);
+		expect(controller.readSignal).not.toBe(firstSignal);
+		controller.setOpenSession(session.sessionId);
+		await vi.waitFor(() => {
+			expect(store.get().complete).toBe(true);
+			expect(store.get().events).toHaveLength(1);
+		});
+	});
+
+	it("pauses lingering shared-draft subscriptions on suspend() and resumes watched rooms on resume()", async () => {
+		const { api, controller } = company();
+		const roomId = id(910);
+		const sharedSession = {
+			...session,
+			staffAgentId: staff.id,
+			executionScope: { roomId, agentThread: true },
+		};
+		controller.store.set({
+			team: {
+				...team,
+				members: [
+					...team.members,
+					{
+						userId: id(911),
+						email: "teammate@example.invalid",
+						displayName: "Teammate",
+						role: "admin",
+						joinedAt: "2026-09-01T00:00:00Z",
+					},
+				],
+			},
+			staff: [staff],
+			sessions: [sharedSession],
+			loading: false,
+		});
+		const stopDraftSub = vi.fn(async () => {});
+		vi.spyOn(api, "listRoomDrafts").mockResolvedValue([]);
+		const subscribeDrafts = vi.spyOn(api, "subscribeRoomDrafts").mockImplementation((_room, _onDraft, onPhase) => {
+			onPhase("connected");
+			return { stop: stopDraftSub };
+		});
+		const release = controller.roomDrafts.watch(sharedSession.sessionId, {
+			caret: () => 0,
+			busy: () => false,
+		});
+		await settle();
+		expect(subscribeDrafts).toHaveBeenCalledTimes(1);
+		expect(stopDraftSub).toHaveBeenCalledTimes(0);
+
+		controller.suspend();
+		await settle();
+		expect(stopDraftSub).toHaveBeenCalledTimes(1);
+
+		controller.resume();
+		await settle();
+		expect(subscribeDrafts).toHaveBeenCalledTimes(2);
+		release?.();
+	});
+
+	it("records Reconnect.lost() while paused and schedules recovery upon resume()", async () => {
+		vi.useFakeTimers();
+		const stop = new AbortController();
+		const attempt = vi.fn(async () => true);
+		const reconnect = new Reconnect(attempt, stop.signal);
+		reconnect.pause();
+		reconnect.lost();
+		await vi.advanceTimersByTimeAsync(10_000);
+		expect(attempt).not.toHaveBeenCalled();
+
+		reconnect.resume();
+		await vi.advanceTimersByTimeAsync(1_000);
+		expect(attempt).toHaveBeenCalledTimes(1);
+		stop.abort();
+	});
+
 	it("forwards controller.signal on sidebar reset app-layout reload and group-chat image capability check", async () => {
 		const { api, controller } = company();
 		const ownSidebar = {
@@ -1922,7 +2041,17 @@ describe("agent execution state", () => {
 			placements: {},
 			pinned: [],
 			hidden: [],
-			own: { changes: 1, moved: [], sections: [], pinned: 0, hidden: 0, contacts: 0, pages: 0, apps: 0 },
+			own: {
+				changes: 1,
+				moved: [],
+				sections: [],
+				pinned: 0,
+				hidden: 0,
+				contacts: 0,
+				pages: 0,
+				apps: 0,
+				surfaces: 0,
+			},
 			groupChats: true,
 		};
 		controller.store.set({
@@ -1959,5 +2088,170 @@ describe("agent execution state", () => {
 		controller.store.set({ sidebar: ownSidebar });
 		await controller.resetSidebar();
 		expect(layoutSignals).toContain(controller.signal);
+	});
+});
+
+describe("the member's own interfaces layout (20260930892000)", () => {
+	const layout = (order: string[]) => ({ schema: "qorpera.member-surface-rail/v1" as const, order, sections: [] });
+	const read = (order: string[], updatedAt: string | null) => ({ layout: layout(order), updatedAt });
+
+	it("arranges nothing on a cloud before the migration", async () => {
+		const { api, controller } = company();
+		vi.spyOn(api, "readMemberSurfaceRail").mockRejectedValue(
+			new CloudRpcError("qorpera_member_surface_rail", { code: "PGRST202", message: "Could not find" }, 404),
+		);
+		await controller.refreshSurfaceRail();
+		expect(controller.store.get().surfaceRailUnavailable).toBe(true);
+		expect(controller.canArrangeSurfaces()).toBe(false);
+		expect(await controller.changeSurfaceRail(layout([id(1)]))).toBe(false);
+	});
+
+	it("writes each move on the time the one before it answered with", async () => {
+		const { api, controller } = company();
+		vi.spyOn(api, "readMemberSurfaceRail").mockResolvedValue(read([], null));
+		vi.spyOn(api, "readCompanySidebar").mockReturnValue(new Promise(() => {}));
+		const set = vi
+			.spyOn(api, "setMemberSurfaceRail")
+			.mockResolvedValueOnce(read([id(1)], "2026-11-24T10:00:01.000Z"))
+			.mockResolvedValueOnce(read([id(2), id(1)], "2026-11-24T10:00:02.000Z"));
+		await controller.refreshSurfaceRail();
+		expect(controller.canArrangeSurfaces()).toBe(true);
+		const first = controller.changeSurfaceRail(layout([id(1)]));
+		const second = controller.changeSurfaceRail(layout([id(2), id(1)]));
+		expect(controller.store.get().surfaceRail?.layout.order).toEqual([id(2), id(1)]);
+		expect(await first).toBe(true);
+		expect(await second).toBe(true);
+		expect(set.mock.calls.map((call) => call[2])).toEqual([null, "2026-11-24T10:00:01.000Z"]);
+		expect(controller.store.get().surfaceRail?.updatedAt).toBe("2026-11-24T10:00:02.000Z");
+	});
+
+	it("moves nothing during Reset sidebar until the layout is read again", async () => {
+		const { api, controller } = company();
+		const ownSidebar = {
+			sections: [],
+			placements: {},
+			pinned: [],
+			hidden: [],
+			own: {
+				changes: 1,
+				moved: [],
+				sections: [],
+				pinned: 0,
+				hidden: 0,
+				contacts: 0,
+				pages: 0,
+				apps: 0,
+				surfaces: 1,
+			},
+			groupChats: true,
+		};
+		vi.spyOn(api, "readCompanySidebar").mockResolvedValue(ownSidebar);
+		vi.spyOn(api, "readMemberAppLayout").mockResolvedValue({
+			layout: { schema: "qorpera.member-app-layout/v1" as const, places: {}, groups: {} },
+			updatedAt: null,
+		});
+		let answerReset!: (value: typeof ownSidebar) => void;
+		vi.spyOn(api, "manageCompanySidebar").mockReturnValue(
+			new Promise((resolve) => {
+				answerReset = resolve;
+			}),
+		);
+		let answerRead!: (value: ReturnType<typeof read>) => void;
+		vi.spyOn(api, "readMemberSurfaceRail")
+			.mockResolvedValueOnce(read([id(1)], "2026-11-24T10:00:01.000Z"))
+			.mockReturnValueOnce(
+				new Promise((resolve) => {
+					answerRead = resolve;
+				}),
+			);
+		await controller.refreshSurfaceRail();
+		controller.store.set({ sidebar: ownSidebar });
+		expect(controller.canArrangeSurfaces()).toBe(true);
+
+		const reset = controller.resetSidebar();
+		expect(controller.canArrangeSurfaces()).toBe(false);
+		answerReset({ ...ownSidebar, own: { ...ownSidebar.own, changes: 0, surfaces: 0 } });
+		await reset;
+		expect(controller.canArrangeSurfaces()).toBe(false);
+		expect(await controller.changeSurfaceRail(layout([id(2)]))).toBe(false);
+		answerRead(read([], null));
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(controller.canArrangeSurfaces()).toBe(true);
+		expect(controller.store.get().surfaceRail?.layout.order).toEqual([]);
+	});
+
+	it("says another tab changed it and reads it again on QSR01", async () => {
+		const { api, controller } = company();
+		const readRail = vi
+			.spyOn(api, "readMemberSurfaceRail")
+			.mockResolvedValueOnce(read([], null))
+			.mockResolvedValueOnce(read([id(3)], "2026-11-24T10:00:03.000Z"));
+		vi.spyOn(api, "setMemberSurfaceRail").mockRejectedValue(
+			new CloudRpcError("qorpera_set_member_surface_rail", { code: "QSR01", message: "changed" }, 400),
+		);
+		await controller.refreshSurfaceRail();
+		expect(await controller.changeSurfaceRail(layout([id(1)]))).toBe(false);
+		expect(controller.store.get().railError).toBe("Your interfaces changed in another tab. Try again.");
+		expect(readRail).toHaveBeenCalledTimes(2);
+		expect(controller.store.get().surfaceRail?.layout.order).toEqual([id(3)]);
+	});
+});
+
+describe("warm company suspend/resume and deferred conversation loading", () => {
+	it("loads a conversation when opened after conversation(id, false) pre-created its store", async () => {
+		const f = company();
+		vi.spyOn(f.api, "readSessionEventsTail").mockResolvedValue([event(1, "Hello from Co-Founder")]);
+		const pre = f.controller.conversation(session.sessionId, false);
+		expect(pre.get().loading).toBe(true);
+		expect(f.api.readSessionEventsTail).not.toHaveBeenCalled();
+
+		f.controller.conversation(session.sessionId);
+		await vi.waitFor(() => {
+			expect(pre.get().loading).toBe(false);
+			expect(pre.get().complete).toBe(true);
+		});
+		expect(pre.get().events).toHaveLength(1);
+		expect(f.api.readSessionEventsTail).toHaveBeenCalledTimes(1);
+	});
+
+	it("revalidates cached conversations on reopen after suspend/resume and retries failed loads once", async () => {
+		const f = company();
+		vi.spyOn(f.api, "readSessionEventsTail").mockResolvedValue([event(1, "Initial message")]);
+		vi.spyOn(f.api, "readSessionEvents").mockResolvedValue([event(2, "Arrived while parked")]);
+
+		const store = f.controller.conversation(session.sessionId);
+		f.controller.setOpenSession(session.sessionId);
+		await vi.waitFor(() => expect(store.get().complete).toBe(true));
+		expect(store.get().events.map((item) => item.sequence)).toEqual([1]);
+
+		f.controller.suspend();
+		f.controller.resume();
+		f.controller.setOpenSession(session.sessionId);
+		await vi.waitFor(() => expect(store.get().events.map((item) => item.sequence)).toEqual([1, 2]));
+	});
+
+	it("pauses OpenQuestions polling while suspended and refreshes on resume", async () => {
+		vi.useFakeTimers();
+		const f = company();
+		const listDecisions = vi.spyOn(f.api, "listCompanyOpenDecisions").mockResolvedValue([]);
+		const questions = new OpenQuestions(f.controller, {
+			listConnections: vi.fn(async () => connections),
+		});
+		const stop = questions.watch();
+		cleanup.push(() => {
+			stop();
+			questions.dispose();
+		});
+		await vi.advanceTimersByTimeAsync(0);
+		const beforePause = listDecisions.mock.calls.length;
+		expect(beforePause).toBeGreaterThanOrEqual(1);
+
+		questions.pause();
+		await vi.advanceTimersByTimeAsync(150_000);
+		expect(listDecisions.mock.calls.length).toBe(beforePause);
+
+		questions.resume();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(listDecisions.mock.calls.length).toBeGreaterThan(beforePause);
 	});
 });

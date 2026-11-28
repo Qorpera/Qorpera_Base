@@ -1,4 +1,5 @@
 import { withCloudDeadline } from "@qorpera/cloud-client/cloud-request";
+import { CODE_SITE_RESERVED_NAMES } from "@qorpera/contracts";
 import type { Cloud } from "./client.ts";
 import { UUID_PATTERN } from "./parse.ts";
 
@@ -50,19 +51,58 @@ export interface AddedSiteDomain {
 	readonly isPrimary: boolean;
 	readonly status: CustomDomainStatus;
 	readonly verificationToken: string;
-	readonly dns: {
-		readonly recordType: "A" | "CNAME";
-		readonly ipv4: string | null;
-		readonly ipv6: string | null;
-		readonly cnameTarget: string | null;
-		readonly txtHost: string;
-		readonly txtValue: string;
-	};
+	readonly dns: SiteDnsSetup;
+}
+
+export interface SiteDnsSetup {
+	readonly recordType: "A" | "CNAME";
+	readonly ipv4: string | null;
+	readonly ipv6: string | null;
+	readonly cnameTarget: string | null;
+	readonly txtHost: string;
+	readonly txtValue: string;
+}
+
+export interface SiteDnsRecord {
+	readonly type: "A" | "AAAA" | "CNAME" | "TXT";
+	readonly host: string;
+	readonly value: string;
+}
+
+export type DomainCheckReason =
+	| "dns_routing_and_txt_missing"
+	| "apex_a_record_mismatch"
+	| "cname_record_mismatch"
+	| "txt_verification_missing"
+	| "domain_not_found";
+
+export interface DomainCheck {
+	readonly reason: DomainCheckReason | null;
+	readonly txtOnWrongName: boolean;
+	readonly nameServers: readonly string[];
+}
+
+export type SiteSlugAvailabilityReason = "available" | "current" | "taken" | "reserved" | "invalid";
+export type SiteSlugValidationProblem = "too_short" | "invalid" | "reserved";
+
+export interface SiteSlugAvailability {
+	readonly siteId: string;
+	readonly slug: string;
+	readonly available: boolean;
+	readonly reason: SiteSlugAvailabilityReason;
+}
+
+export interface UpdatedSiteSlug {
+	readonly siteId: string;
+	readonly slug: string;
+	readonly url: string;
 }
 
 export interface WebSiteHosting {
 	read(signal?: AbortSignal): Promise<CompanySiteHostingState>;
 	setPublic(siteId: string, isPublic: boolean, signal?: AbortSignal): Promise<boolean>;
+	checkSlug(siteId: string, slug: string, signal?: AbortSignal): Promise<SiteSlugAvailability>;
+	setSlug(siteId: string, slug: string, signal?: AbortSignal): Promise<UpdatedSiteSlug>;
 	addDomain(siteId: string, hostname: string, isApex: boolean, signal?: AbortSignal): Promise<AddedSiteDomain>;
 	removeDomain(domainId: string, signal?: AbortSignal): Promise<boolean>;
 	setPrimaryDomain(domainId: string, signal?: AbortSignal): Promise<string>;
@@ -71,9 +111,45 @@ export interface WebSiteHosting {
 
 const HOSTING_TIMEOUT_MS = 10_000;
 const DOMAIN_STATUSES = new Set<CustomDomainStatus>(["pending_dns", "dns_verified", "tls_active", "moved", "failed"]);
+const SLUG_AVAILABILITY_REASONS = new Set<SiteSlugAvailabilityReason>([
+	"available",
+	"current",
+	"taken",
+	"reserved",
+	"invalid",
+]);
+const DOMAIN_CHECK_REASONS = new Set<DomainCheckReason>([
+	"dns_routing_and_txt_missing",
+	"apex_a_record_mismatch",
+	"cname_record_mismatch",
+	"txt_verification_missing",
+	"domain_not_found",
+]);
+const SECOND_LEVEL_LABELS = new Set(["ac", "co", "com", "edu", "gov", "ltd", "net", "nom", "org", "plc", "sch"]);
+const DNS_SHOPS: readonly (readonly [suffix: string, shop: string])[] = [
+	["one.com", "one.com"],
+	["simply.com", "Simply.com"],
+	["unoeuro.com", "Simply.com"],
+	["domaincontrol.com", "GoDaddy"],
+	["cloudflare.com", "Cloudflare"],
+	["registrar-servers.com", "Namecheap"],
+	["gandi.net", "Gandi"],
+	["dns-parking.com", "Hostinger"],
+	["hostinger.com", "Hostinger"],
+	["dandomain.dk", "DanDomain"],
+	["dandomain.com", "DanDomain"],
+	["ui-dns.com", "IONOS"],
+	["ui-dns.de", "IONOS"],
+	["ui-dns.org", "IONOS"],
+	["ui-dns.biz", "IONOS"],
+	["googledomains.com", "Squarespace"],
+	["squarespacedns.com", "Squarespace"],
+];
 const DEPLOYMENT_KINDS = new Set<SiteDeploymentKind>(["static", "server", "hybrid"]);
 const STORAGE_MODES = new Set<SiteStorageMode>(["db", "blob"]);
 const FQDN_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+const SITE_SLUG_SHAPE = /^[a-z0-9][a-z0-9-]{1,46}[a-z0-9]$/;
+const SITE_SLUG_RESERVED = new Set(CODE_SITE_RESERVED_NAMES.split(" "));
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
 	return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
@@ -112,9 +188,100 @@ function parseCustomDomain(value: unknown): SiteCustomDomain | undefined {
 	};
 }
 
+export function registrableDomain(hostname: string): string {
+	const labels = cleanHostname(hostname).split(".");
+	const tld = labels.at(-1) ?? "";
+	const second = labels.at(-2) ?? "";
+	const size = labels.length > 2 && tld.length === 2 && SECOND_LEVEL_LABELS.has(second) ? 3 : 2;
+	return labels.slice(-size).join(".");
+}
+
+export function shopHostname(name: string, hostname: string): string {
+	const base = registrableDomain(hostname);
+	const cleaned = cleanHostname(name);
+	if (cleaned === base) return "";
+	return cleaned.endsWith(`.${base}`) ? cleaned.slice(0, -base.length - 1) : cleaned;
+}
+
+export function siteDnsRecords(hostname: string, dns: SiteDnsSetup): SiteDnsRecord[] {
+	const records: SiteDnsRecord[] = [];
+	const host = shopHostname(hostname, hostname);
+	if (dns.recordType === "A" && dns.ipv4) {
+		records.push({ type: "A", host, value: dns.ipv4 });
+		if (dns.ipv6) records.push({ type: "AAAA", host, value: dns.ipv6 });
+	} else if (dns.cnameTarget) {
+		records.push({ type: "CNAME", host, value: dns.cnameTarget });
+	}
+	records.push({ type: "TXT", host: shopHostname(dns.txtHost, hostname), value: dns.txtValue });
+	return records;
+}
+
+export function parseDomainCheck(lastError: string | null): DomainCheck {
+	const tokens = (lastError ?? "").trim().split(/\s+/).filter(Boolean);
+	const first = tokens[0] ?? "";
+	const reason = DOMAIN_CHECK_REASONS.has(first as DomainCheckReason) ? (first as DomainCheckReason) : null;
+	let txtOnWrongName = false;
+	const nameServers: string[] = [];
+	for (const token of tokens.slice(1)) {
+		if (token === "txt_on_wrong_name") txtOnWrongName = true;
+		else if (token.startsWith("ns="))
+			for (const part of token.slice(3).split(",")) {
+				const host = cleanHostname(part);
+				if (FQDN_PATTERN.test(host)) nameServers.push(host);
+			}
+	}
+	return { reason, txtOnWrongName, nameServers };
+}
+
+export function dnsShop(nameServers: readonly string[]): string | null {
+	for (const server of nameServers) {
+		const host = cleanHostname(server);
+		const shop = DNS_SHOPS.find(([suffix]) => host === suffix || host.endsWith(`.${suffix}`));
+		if (shop) return shop[1];
+	}
+	return null;
+}
+
+export function dnsRecordFound(record: SiteDnsRecord, reason: DomainCheckReason | null): boolean {
+	if (record.type === "TXT") return reason === "apex_a_record_mismatch";
+	return reason === "txt_verification_missing";
+}
+
+export function domainDnsSetup(state: CompanySiteHostingState, domain: SiteCustomDomain): SiteDnsSetup {
+	return {
+		recordType: domain.isApex ? "A" : "CNAME",
+		ipv4: state.edgeIpv4,
+		ipv6: state.edgeIpv6,
+		cnameTarget: state.edgeCnameTarget,
+		txtHost: `_qorpera.${domain.hostname}`,
+		txtValue: `qorpera-verify=${domain.verificationToken}`,
+	};
+}
+
+function cleanHostname(hostname: string): string {
+	return hostname.trim().toLowerCase().replace(/\.$/, "");
+}
+
 export function isApexHostname(hostname: string): boolean {
-	const cleaned = hostname.trim().toLowerCase().replace(/\.$/, "");
-	return cleaned.split(".").length === 2;
+	const cleaned = cleanHostname(hostname);
+	return cleaned === registrableDomain(cleaned);
+}
+
+export function cleanSiteSlugInput(slug: string): string {
+	return slug.trim().toLowerCase();
+}
+
+export function validateSiteSlugInput(slug: string): SiteSlugValidationProblem | undefined {
+	const cleaned = cleanSiteSlugInput(slug);
+	if (/[^a-z0-9-]/.test(cleaned) || cleaned.includes("--") || cleaned.startsWith("-") || cleaned.endsWith("-")) {
+		return "invalid";
+	}
+	if (cleaned.length < 3) return "too_short";
+	if (cleaned.length > 48 || !SITE_SLUG_SHAPE.test(cleaned)) return "invalid";
+	if (cleaned.endsWith("-preview") || cleaned.includes("qorpera") || SITE_SLUG_RESERVED.has(cleaned)) {
+		return "reserved";
+	}
+	return undefined;
 }
 
 export function validateCustomDomainInput(hostname: string): string | undefined {
@@ -226,6 +393,61 @@ export function parseAddedSiteDomain(value: unknown): AddedSiteDomain {
 	};
 }
 
+export function parseSiteSlugAvailability(value: unknown, siteId: string): SiteSlugAvailability {
+	const input = asRecord(value);
+	if (
+		!input ||
+		input.schema !== "qorpera.company-site-slug-check/v1" ||
+		input.siteId !== siteId ||
+		typeof input.slug !== "string" ||
+		typeof input.available !== "boolean" ||
+		typeof input.reason !== "string" ||
+		!SLUG_AVAILABILITY_REASONS.has(input.reason as SiteSlugAvailabilityReason)
+	) {
+		throw new Error("Invalid site address check response.");
+	}
+	return {
+		siteId: input.siteId,
+		slug: input.slug,
+		available: input.available,
+		reason: input.reason as SiteSlugAvailabilityReason,
+	};
+}
+
+export function parseUpdatedSiteSlug(value: unknown, siteId: string): UpdatedSiteSlug {
+	const input = asRecord(value);
+	if (
+		!input ||
+		input.schema !== "qorpera.company-site-slug/v1" ||
+		input.siteId !== siteId ||
+		typeof input.slug !== "string" ||
+		validateSiteSlugInput(input.slug) !== undefined ||
+		typeof input.url !== "string"
+	) {
+		throw new Error("Invalid site address response.");
+	}
+	let parsedUrl: URL;
+	try {
+		parsedUrl = new URL(input.url);
+	} catch {
+		throw new Error("Invalid site address response.");
+	}
+	if (
+		parsedUrl.protocol !== "https:" ||
+		parsedUrl.username ||
+		parsedUrl.password ||
+		parsedUrl.search ||
+		parsedUrl.hash
+	) {
+		throw new Error("Invalid site address response.");
+	}
+	return {
+		siteId: input.siteId,
+		slug: input.slug,
+		url: input.url,
+	};
+}
+
 export function createWebSiteHosting(cloud: Cloud, company: { profileId: string }): WebSiteHosting {
 	if (!UUID_PATTERN.test(company.profileId)) throw new Error("Invalid company for site hosting.");
 	return {
@@ -257,6 +479,30 @@ export function createWebSiteHosting(cloud: Cloud, company: { profileId: string 
 				throw new Error("Invalid visibility response.");
 			}
 			return raw.isPublic;
+		},
+		async checkSlug(siteId, slug, signal) {
+			signal?.throwIfAborted();
+			if (!UUID_PATTERN.test(siteId)) throw new Error("Invalid site.");
+			const cleaned = cleanSiteSlugInput(slug);
+			const raw = await withCloudDeadline(
+				(deadline) =>
+					cloud.rpc("qorpera_check_company_site_slug", { p_site_id: siteId, p_slug: cleaned }, deadline),
+				HOSTING_TIMEOUT_MS,
+				signal,
+			);
+			return parseSiteSlugAvailability(raw, siteId);
+		},
+		async setSlug(siteId, slug, signal) {
+			signal?.throwIfAborted();
+			if (!UUID_PATTERN.test(siteId)) throw new Error("Invalid site.");
+			const cleaned = cleanSiteSlugInput(slug);
+			if (validateSiteSlugInput(cleaned) !== undefined) throw new Error("Invalid site address.");
+			const raw = await withCloudDeadline(
+				(deadline) => cloud.rpc("qorpera_set_company_site_slug", { p_site_id: siteId, p_slug: cleaned }, deadline),
+				HOSTING_TIMEOUT_MS,
+				signal,
+			);
+			return parseUpdatedSiteSlug(raw, siteId);
 		},
 		async addDomain(siteId, hostname, isApex, signal) {
 			signal?.throwIfAborted();

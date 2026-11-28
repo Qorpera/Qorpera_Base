@@ -69,7 +69,7 @@ test("SQL-only plus web-only diff produces sql-only mode with zero image rebuild
 test("web-only, docs-only, test-only, and empty diffs classify as no-release instead of full-image", () => {
 	for (const files of [
 		[],
-		["packages/web/src/app/views/thread.ts", "packages/member-web/ui/card.ts"],
+		["packages/web/src/app/views/thread.ts"],
 		["README.md", "docs-audit/notes.md"],
 		["packages/runtime/test/cloud-native-company-context.test.ts", "scripts/prove-first-requests.mjs"],
 	]) {
@@ -159,6 +159,21 @@ test("claude-box, claude-worker, or codex-home diffs re-enable C4c and targeted 
 	assert.equal(guestPlan.mode, "full-image");
 	assert.equal(guestPlan.needsBaseImageRebuild, true);
 	assert.equal(guestPlan.runC4c, true);
+});
+
+test("folder-service and runner-orchestrator code/surface changes trigger node release instead of no-release", () => {
+	for (const file of [
+		"packages/object-gateway/src/folder-service/mounts.ts",
+		"packages/runner-orchestrator/src/surface-code-host-worker.ts",
+		"packages/runner-orchestrator/src/code-host-views.ts",
+		"packages/runner-orchestrator/src/coding-executor.ts",
+	]) {
+		const classification = classifyReleaseDiff([file]);
+		assert.equal(classification.noRelease, false, file);
+		assert.equal(classification.sqlOnly, false, file);
+		const plan = buildReleasePrepPlan(classification, { thinRuntimeEnabled: true });
+		assert.equal(plan.needsNodeRelease, true, file);
+	}
 });
 
 test("parseCliArgs rejects missing values, flag-like values, and unknown flags", () => {

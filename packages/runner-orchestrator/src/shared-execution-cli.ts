@@ -3,6 +3,7 @@ import { constants, realpathSync } from "node:fs";
 import { lstat, open } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { withAbortScope } from "./abort-scope.ts";
 import { lxdNativeCompanyRuntimeFromEnvironment } from "./lxd-company-runtime.ts";
 import { nodeHttpFetch } from "./node-http-fetch.ts";
 import { ProviderNodeObservability } from "./node-observability.ts";
@@ -21,6 +22,20 @@ const MAX_CREDENTIAL_BYTES = 8192;
 function required(name: string, environment: NodeJS.ProcessEnv = process.env): string {
 	const value = environment[name];
 	if (!value || value !== value.trim() || /[\0\r\n]/.test(value)) throw new Error(`${name} is required`);
+	return value;
+}
+
+const DEFAULT_WARM_IDLE_MS = 300_000;
+const MAX_WARM_IDLE_MS = 5 * 60_000;
+
+// WHY: Warm conversation slots default to 5 minutes in production while supporting explicit 0 or "off" opt-out.
+export function warmIdleMs(environment: NodeJS.ProcessEnv = process.env): number | undefined {
+	const raw = environment.QORPERA_SHARED_EXECUTION_WARM_IDLE_MS?.trim();
+	if (raw === undefined || raw === "") return DEFAULT_WARM_IDLE_MS;
+	if (raw === "0" || raw === "off") return undefined;
+	const value = Number(raw);
+	if (!Number.isSafeInteger(value) || value < 1 || value > MAX_WARM_IDLE_MS)
+		throw new Error("QORPERA_SHARED_EXECUTION_WARM_IDLE_MS is invalid");
 	return value;
 }
 
@@ -139,10 +154,8 @@ export async function sharedExecutionConfigFromEnvironment(): Promise<{
 		claudePath: process.env.QORPERA_CLAUDE_PATH ?? "/usr/local/bin/claude",
 		nativeCompanyRuntime,
 		startTimeoutMs: integer("QORPERA_SHARED_EXECUTION_START_TIMEOUT_MS", 30_000, 1000, 600_000),
-		// Warm conversations (2026-09-27): off unless set.
-		...(process.env.QORPERA_SHARED_EXECUTION_WARM_IDLE_MS
-			? { warmIdleMs: integer("QORPERA_SHARED_EXECUTION_WARM_IDLE_MS", 300_000, 1, 5 * 60_000) }
-			: {}),
+		// WHY: Default warm conversation slots to 300000 ms unless explicitly set to 0 or off.
+		...(warmIdleMs() !== undefined ? { warmIdleMs: warmIdleMs() } : {}),
 		// The node's folder search (F3): on unless an operator set it off.
 		...(folderSearch() ? { folderSearch: true } : {}),
 	};
@@ -167,9 +180,10 @@ async function main(): Promise<void> {
 	// run's slot and its company-ceiling reservation are released within a few
 	// seconds either way. Failures are counted, never printed with their text.
 	let reconcileFailures = 0;
+	let timer: ReturnType<typeof setTimeout> | undefined;
 	const reconcile = async (): Promise<void> => {
 		try {
-			await backend.reconcile(shutdown.signal);
+			await withAbortScope(shutdown.signal, (scoped) => backend.reconcile(scoped));
 			reconcileFailures = 0;
 		} catch {
 			if (++reconcileFailures === 1 || reconcileFailures % 60 === 0)
@@ -178,14 +192,21 @@ async function main(): Promise<void> {
 				);
 		}
 	};
-	const timer = setInterval(() => void reconcile(), 5000);
+	const schedule = (): void => {
+		if (shutdown.signal.aborted) return;
+		timer = setTimeout(() => {
+			void reconcile().finally(schedule);
+		}, 5000);
+		timer.unref();
+	};
+	schedule();
 	try {
 		await service.start();
 		await new Promise<void>((resolveWait) =>
 			shutdown.signal.addEventListener("abort", () => resolveWait(), { once: true }),
 		);
 	} finally {
-		clearInterval(timer);
+		if (timer) clearTimeout(timer);
 		process.removeListener("SIGINT", stop);
 		process.removeListener("SIGTERM", stop);
 		await service.close();

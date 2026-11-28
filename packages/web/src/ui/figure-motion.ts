@@ -1,5 +1,5 @@
-import type { Activity as MotionActivity, MotionPose } from "../../public/assets/avatars/status-2d-v1/motion.mjs";
 import { type AtComputerFrame, atComputerFrame, atComputerLight } from "./at-computer-motion.ts";
+import type { Activity as MotionActivity, MotionPose } from "./avatars/status-2d-v1/motion.mjs";
 import {
 	type Act,
 	type Ask,
@@ -107,8 +107,59 @@ export function loadFigureMotion(): Promise<typeof MotionData> {
 	return motionLoading;
 }
 
+const MAX_SURFACES = 48;
+const MAX_SCRATCH_POOL = 6;
 const prepared = new Map<string, Promise<void>>();
-const surfaces = new Map<string, { body: HTMLCanvasElement; source: CanvasImageSource }>();
+const surfaces = new Map<string, HTMLCanvasElement>();
+
+function touchSurface(key: string): HTMLCanvasElement | undefined {
+	const hit = surfaces.get(key);
+	if (!hit) return undefined;
+	surfaces.delete(key);
+	surfaces.set(key, hit);
+	return hit;
+}
+
+function storeSurface(key: string, body: HTMLCanvasElement): void {
+	if (surfaces.size >= MAX_SURFACES) {
+		const inUse = new Set<string>();
+		for (const item of live) inUse.add(item.id + item.shown);
+		for (const oldest of surfaces.keys()) {
+			if (surfaces.size < MAX_SURFACES) break;
+			if (inUse.has(oldest)) continue;
+			const evicted = surfaces.get(oldest);
+			surfaces.delete(oldest);
+			if (evicted) evicted.width = evicted.height = 0;
+		}
+	}
+	surfaces.set(key, body);
+}
+
+function pooledCanvas(pool: Map<number, HTMLCanvasElement>, side: number): HTMLCanvasElement {
+	const hit = pool.get(side);
+	if (hit) {
+		pool.delete(side);
+		pool.set(side, hit);
+		return hit;
+	}
+	if (pool.size >= MAX_SCRATCH_POOL) {
+		const oldest = pool.keys().next().value;
+		if (oldest !== undefined) {
+			const evicted = pool.get(oldest);
+			pool.delete(oldest);
+			if (evicted) evicted.width = evicted.height = 0;
+		}
+	}
+	const created = document.createElement("canvas");
+	created.width = created.height = side;
+	pool.set(side, created);
+	return created;
+}
+
+function clearCanvasPool(pool: Map<number, HTMLCanvasElement>): void {
+	for (const canvas of pool.values()) canvas.width = canvas.height = 0;
+	pool.clear();
+}
 /** One clock per agent and activity, shared by every view of that agent. */
 interface Clock {
 	elapsed: number;
@@ -248,8 +299,11 @@ async function prepare(entry: LiveMotion): Promise<void> {
 		pc.drawImage(plate, 0, 0, 512, 512);
 		pc.globalCompositeOperation = "destination-in";
 		pc.drawImage(source, 0, 0, 512, 512);
+		ctx.globalCompositeOperation = "source-atop";
 		ctx.drawImage(patch, 0, 0);
-		surfaces.set(key, { body, source });
+		ctx.globalCompositeOperation = "source-over";
+		patch.width = patch.height = 0;
+		storeSurface(key, body);
 	}
 }
 
@@ -506,14 +560,14 @@ function shapeFor(entry: LiveMotion): Shape {
 	let shape = shapes.get(entry.id);
 	if (!shape) {
 		const surface = surfaces.get(entry.id + entry.shown);
-		shape = shapeOf(surface?.body ?? entry.fallback, entry.artwork.faces[entry.id] ?? []);
+		shape = shapeOf(surface ?? entry.fallback, entry.artwork.faces[entry.id] ?? []);
 		if (surface) shapes.set(entry.id, shape);
 	}
 	return shape;
 }
 
 const AIR_SPAN = 100 + 2 * AIR_MARGIN;
-let overCanvas: HTMLCanvasElement | undefined;
+const overPool = new Map<number, HTMLCanvasElement>();
 function air(entry: LiveMotion, body: Act["body"]): void {
 	const work = entry.work;
 	if (!work) {
@@ -531,10 +585,10 @@ function air(entry: LiveMotion, body: Act["body"]): void {
 		return canvas;
 	};
 	entry.air ??= { behind: made("figure-air is-behind"), front: made("figure-air"), drawn: false };
-	const side = Math.max(1, Math.round(((entry.side * AIR_SPAN) / 100) * Math.min(window.devicePixelRatio || 1, 3)));
+	const side = Math.max(1, Math.round(((entry.side * AIR_SPAN) / 100) * Math.min(window.devicePixelRatio || 1, 2)));
 	const k = side / AIR_SPAN,
 		margin = AIR_MARGIN * k;
-	const surface = surfaces.get(entry.id + entry.shown);
+	const surface = touchSurface(entry.id + entry.shown);
 	const layered = (canvas: HTMLCanvasElement) => {
 		if (canvas.width !== side) canvas.width = canvas.height = side;
 		const ctx = canvas.getContext("2d")!;
@@ -546,8 +600,7 @@ function air(entry: LiveMotion, body: Act["body"]): void {
 	paintLayers(layered(entry.air.behind), work.behind, k);
 	const front = layered(entry.air.front);
 	if (work.over.length && surface) {
-		overCanvas ??= document.createElement("canvas");
-		if (overCanvas.width !== side) overCanvas.width = overCanvas.height = side;
+		const overCanvas = pooledCanvas(overPool, side);
 		const oc = overCanvas.getContext("2d")!;
 		oc.setTransform(1, 0, 0, 1, 0, 0);
 		oc.globalCompositeOperation = "source-over";
@@ -556,7 +609,7 @@ function air(entry: LiveMotion, body: Act["body"]): void {
 		paintLayers(oc, work.over, k);
 		oc.globalCompositeOperation = "destination-in";
 		applyBody(oc, body);
-		oc.drawImage(surface.body, 0, 0, 100, 100);
+		oc.drawImage(surface, 0, 0, 100, 100);
 		oc.globalCompositeOperation = "source-over";
 		front.setTransform(1, 0, 0, 1, 0, 0);
 		front.drawImage(overCanvas, 0, 0);
@@ -728,42 +781,117 @@ function burst(entry: LiveMotion, effect: Effect): void {
  * only when their drawn eyes do. */
 const SYMBOLIC: readonly MotionActivity[] = ["Blocked", "Thinking", "Done"];
 
+function stillPose(activity: MotionActivity): MotionPose {
+	const face = [
+		{ x: 0, y: 0, width: 1, height: 1, rotation: 0, alpha: 1 },
+		{ x: 0, y: 0, width: 1, height: 1, rotation: 0, alpha: 1 },
+	];
+	if (activity === "Blocked") {
+		return {
+			scaleX: 1,
+			scaleY: 1,
+			turn: 0,
+			x: 0,
+			y: 0,
+			body: 0,
+			open: 1,
+			eyes: 0,
+			face,
+			dots: [
+				{ x: 50, y: 50, r: 0, alpha: 1 },
+				{ x: 50, y: 50, r: 0, alpha: 1 },
+				{ x: 50, y: 50, r: 0, alpha: 1 },
+			],
+			stemTop: 29,
+			stemBottom: 60,
+			stemWidth: 7.5,
+			alertDotY: 71,
+			alertDotR: 4.4,
+			strokes: [],
+		};
+	}
+	if (activity === "Thinking") {
+		return {
+			scaleX: 1,
+			scaleY: 1,
+			turn: 0,
+			x: 0,
+			y: 0,
+			body: 0,
+			open: 1,
+			eyes: 0,
+			face,
+			dots: [0, 1, 2].map((i) => ({ x: 50 + (i - 1) * 21.5, y: 50, r: 7.15, alpha: i === 1 ? 1 : 0.46 })),
+			stemTop: 50,
+			stemBottom: 50,
+			stemWidth: 0,
+			alertDotY: 50,
+			alertDotR: 0,
+			strokes: [],
+		};
+	}
+	return {
+		scaleX: 1,
+		scaleY: 1,
+		turn: 0,
+		x: 0,
+		y: 0,
+		body: 1,
+		open: 1,
+		eyes: 1,
+		face,
+		dots: [
+			{ x: 50, y: 50, r: 0, alpha: 1 },
+			{ x: 50, y: 50, r: 0, alpha: 1 },
+			{ x: 50, y: 50, r: 0, alpha: 1 },
+		],
+		stemTop: 50,
+		stemBottom: 50,
+		stemWidth: 0,
+		alertDotY: 50,
+		alertDotR: 0,
+		strokes: [],
+	};
+}
+
 // The studio's 100-unit compositor. Bodies keep their original shading and silhouette; every eye is drawn.
 function paint(entry: LiveMotion): void {
 	const { canvas, artwork } = entry;
 	const activity = studio(entry.activity);
-	const { localTime, pose, timelines } = motion!;
 	const reduced = Boolean(media?.matches) || entry.still;
-	const duration = timelines[activity].end - timelines[activity].start;
+	const loaded = motion;
+	const duration = loaded ? loaded.timelines[activity].end - loaded.timelines[activity].start : 0;
 	// Using its computer: its own frame (the light, the eyes, the lean) over Idle's settled stand.
 	const desk =
 		entry.activity === "AtComputer" ? atComputerFrame(entry.clock.elapsed, entry.clock.seed, reduced) : undefined;
 	// A member who wants no motion sees each state's still: its end, or (working, which has none) one second in.
 	const elapsed = desk || reduced ? (activity === "Working" ? 1 : duration) : entry.clock.elapsed;
-	const sample = Math.min(Math.round(duration * 60) - 1, Math.floor(localTime(activity, elapsed) * 60 + 1e-6));
+	const sample = loaded
+		? Math.min(Math.round(duration * 60) - 1, Math.floor(loaded.localTime(activity, elapsed) * 60 + 1e-6))
+		: 0;
 	// Using its computer acts on its own clock (its frame, and the ask's turns), over Idle's settled stand.
 	const act = acting(entry, desk && !reduced ? entry.clock.elapsed : elapsed, reduced);
 	place(entry, act);
-	const p = pose(activity, elapsed, { reduced });
+	const p = loaded ? loaded.pose(activity, elapsed, { reduced }) : stillPose(activity);
 	const { symbol } = act;
 	const drawn: EyePose[] = act.eyes ?? p.face.map((face) => ({ ...face, smile: 0 }));
 	const side = Math.max(1, Math.round(entry.side * Math.min(window.devicePixelRatio || 1, 3)));
 	const look = symbol ?? signature(drawn);
 	const key = `${side}:${SYMBOLIC.includes(activity) ? sample : ""}:${reduced}:${look}${desk ? `:${desk.key}` : ""}`;
-	canvas.dataset.frame = String(sample);
+	const frameStr = String(sample);
+	if (canvas.dataset.frame !== frameStr) canvas.dataset.frame = frameStr;
 	if (entry.painted === key) return;
+	const body = touchSurface(entry.id + entry.shown);
+	if (!body || body.width === 0 || body.height === 0) return;
 	entry.painted = key;
 	const ctx = canvas.getContext("2d")!;
 	if (canvas.width !== side) {
 		canvas.width = canvas.height = side;
-		// The 512px body is drawn several times smaller; ask for the resampler
-		// that averages, so silhouettes stay as soft as an image element's.
 		ctx.imageSmoothingQuality = "high";
 	}
 	ctx.setTransform(1, 0, 0, 1, 0, 0);
 	ctx.clearRect(0, 0, side, side);
 	ctx.scale(side / 100, side / 100);
-	const asset = surfaces.get(entry.id + entry.shown)!;
 	strokes(ctx, p.strokes, false, entry.side);
 	// A figure that has become a symbol is drawn as the symbol, in its own colour.
 	if (symbol) drawSymbol(ctx, symbol, entry.shown);
@@ -817,6 +945,7 @@ function paint(entry: LiveMotion): void {
 			size = [width, tall];
 		}
 		const k = scale / 512;
+		const bodyLevel = level(`${surface}:body`, body, bucket);
 		if (layer) {
 			const lc = layer.getContext("2d")!;
 			lc.save();
@@ -827,17 +956,7 @@ function paint(entry: LiveMotion): void {
 			lc.rect(0, 0, size[0], size[1]);
 			lc.clip();
 			lc.globalCompositeOperation = "destination-in";
-			lc.drawImage(
-				level(`${surface}:source`, asset.source, bucket),
-				at[0] * k,
-				at[1] * k,
-				size[0],
-				size[1],
-				0,
-				0,
-				size[0],
-				size[1],
-			);
+			lc.drawImage(bodyLevel, at[0] * k, at[1] * k, size[0], size[1], 0, 0, size[0], size[1]);
 			lc.restore();
 		}
 		ctx.save();
@@ -847,7 +966,7 @@ function paint(entry: LiveMotion): void {
 		ctx.translate(-50, -50);
 		// No feather: the edge comes from the artwork's own (tightened)
 		// coverage, smoothed by the halving (Jonas, 20 Oct).
-		ctx.drawImage(level(`${surface}:body`, asset.body, bucket), 0, 0, 100, 100);
+		ctx.drawImage(bodyLevel, 0, 0, 100, 100);
 		ctx.globalAlpha = p.eyes;
 		if (layer)
 			ctx.drawImage(
@@ -909,7 +1028,7 @@ function paint(entry: LiveMotion): void {
 
 /** The screen's light (20260930742000): a glow from below and in front, laid over the figure as light (screen blend,
  * on the figure only), and a soft pool of it under the figure. */
-let lightCanvas: HTMLCanvasElement | undefined;
+const lightPool = new Map<number, HTMLCanvasElement>();
 function deskLight(
 	ctx: CanvasRenderingContext2D,
 	canvas: HTMLCanvasElement,
@@ -919,8 +1038,7 @@ function deskLight(
 	const [r, g, b] = atComputerLight(desk);
 	const dark = document.documentElement.dataset.theme === "dark";
 	const s = desk.strength;
-	lightCanvas ??= document.createElement("canvas");
-	if (lightCanvas.width !== side) lightCanvas.width = lightCanvas.height = side;
+	const lightCanvas = pooledCanvas(lightPool, side);
 	const lc = lightCanvas.getContext("2d")!;
 	lc.setTransform(1, 0, 0, 1, 0, 0);
 	lc.globalCompositeOperation = "source-over";
@@ -959,14 +1077,17 @@ function deskLight(
 function recolor(entry: LiveMotion): void {
 	if (!entry.ready || shownColor(entry) === entry.shown) return;
 	entry.ready = false;
-	void prepare(entry).then(() => {
-		if (!live.has(entry)) return;
-		entry.ready = true;
-		entry.painted = "";
-		if (entry.visible) paint(entry);
-		schedule();
-		recolor(entry);
-	});
+	void prepare(entry)
+		.then(() => {
+			if (!live.has(entry)) return;
+			entry.ready = true;
+			entry.painted = "";
+			paint(entry);
+			if (!entry.visible) entry.painted = "";
+			schedule();
+			recolor(entry);
+		})
+		.catch(() => undefined);
 }
 
 function moving(entry: LiveMotion, now = performance.now()): boolean {
@@ -1063,18 +1184,21 @@ function tick(now: number): void {
 			(entry.moment?.kind === "cheer" || entry.moment?.kind === "hooray")
 		)
 			advanced.add(entry.clock);
+	const stepped = new Set<LiveMotion["clock"]>();
 	for (const entry of live) {
 		if (!shown(entry)) continue;
-		if (moving(entry, now) && !advanced.has(entry.clock)) {
+		const active = moving(entry, now);
+		if (active && !advanced.has(entry.clock)) {
 			advance(entry.clock, entry.activity, elapsed, now);
 			advanced.add(entry.clock);
+			stepped.add(entry.clock);
 		}
 		const playing = entry.moment;
 		if (playing) {
 			playing.t += elapsed;
 			if (playing.t >= MOMENT_LENGTH[playing.kind]) entry.moment = undefined;
 		}
-		paint(entry);
+		if (active || stepped.has(entry.clock) || playing || !entry.painted) paint(entry);
 	}
 	let more = false;
 	for (const entry of live) {
@@ -1111,7 +1235,7 @@ export function mountFigureMotion(
 	fallback.className = "figure-fallback";
 	fallback.alt = "";
 	fallback.hidden = true;
-	fallback.src = new URL(`${id}.webp`, base()).href;
+	fallback.decoding = "async";
 	host.append(fallback, canvas);
 	host.dataset.activity = options.activity ?? "Idle";
 	const activity = options.activity ?? "Idle";
@@ -1206,7 +1330,7 @@ export function mountFigureMotion(
 		sizes = new ResizeObserver((records) => {
 			for (const record of records) {
 				const item = byHost.get(record.target);
-				if (!item) continue;
+				if (!item || record.contentRect.width <= 0) continue;
 				item.side = record.contentRect.width * 1.12;
 				// Also before the first visibility report: a figure drawn at once is redrawn at its own size
 				// before the browser shows it (this observer reports before the paint, that one after).
@@ -1228,21 +1352,35 @@ export function mountFigureMotion(
 			};
 		}
 		entry.ready = true;
-		if (entry.visible) paint(entry);
+		paint(entry);
+		if (!entry.visible) entry.painted = "";
 		schedule();
 		// The theme may have changed while the artwork loaded.
 		recolor(entry);
 	};
+	const showFallback = () => {
+		if (!live.has(entry)) return;
+		if (!fallback.src) fallback.src = new URL(`${id}.webp`, base()).href;
+		fallback.hidden = false;
+		if (!motionFailed) host.dataset.motionUnavailable = "true";
+	};
 	const shown = shownColor(entry);
-	if (motion && surfaces.has(id + shown)) {
+	// WHY: Still avatars (other than Waiting) use deterministic static poses and never need the 118 KB motion chunk.
+	const needsMotion = !(entry.still && studio(activity) !== "Waiting");
+	if ((!needsMotion || motion) && surfaces.has(id + shown)) {
 		// Its artwork in this colour and the motion are here already (a row built anew, another view of the agent):
 		// its first frame is drawn now, before the view is shown, so its place is never empty for a frame. It moves
 		// only once the observer says it is in view.
 		entry.shown = shown;
-		begin();
-		paint(entry);
-		// Drawn again in full once in view, as every figure is.
-		entry.painted = "";
+		try {
+			begin();
+		} catch {
+			entry.ready = false;
+			entry.painted = "";
+			canvas.hidden = true;
+			canvas.width = canvas.height = 0;
+			showFallback();
+		}
 	} else {
 		// Until the motion's code and the artwork in this colour are both here the figure's place stays empty, and
 		// the figure then fades in.
@@ -1257,19 +1395,11 @@ export function mountFigureMotion(
 		};
 		canvas.addEventListener("animationend", arrived);
 		canvas.addEventListener("animationcancel", arrived);
-		void Promise.all([prepare(entry), loadFigureMotion()])
+		void (needsMotion ? Promise.all([prepare(entry), loadFigureMotion()]) : prepare(entry))
 			.then(() => {
 				if (live.has(entry)) begin();
 			})
-			.catch(() => {
-				if (!live.has(entry)) return;
-				// The still artwork in its old colour is better than no figure.
-				fallback.hidden = false;
-				// Artwork that failed is fetched again by a figure built anew (the rail
-				// rebuilds these). The motion sampler cannot come back in this page, so
-				// without it the figure keeps its still artwork and asks for no rebuild.
-				if (!motionFailed) host.dataset.motionUnavailable = "true";
-			});
+			.catch(showFallback);
 	}
 	return {
 		dispose() {
@@ -1277,6 +1407,13 @@ export function mountFigureMotion(
 			byHost.delete(host);
 			visibility?.unobserve(host);
 			sizes?.unobserve(host);
+			entry.canvas.width = entry.canvas.height = 0;
+			if (entry.air) {
+				entry.air.behind.width = entry.air.behind.height = 0;
+				entry.air.front.width = entry.air.front.height = 0;
+			}
+			for (const box of entry.boxes.values()) box.width = box.height = 0;
+			entry.boxes.clear();
 			if (--clock.users === 0) clocks.delete(clockKey);
 			if (!live.size) {
 				if (frame) cancelAnimationFrame(frame);
@@ -1287,6 +1424,8 @@ export function mountFigureMotion(
 				sizes?.disconnect();
 				lifetime?.abort();
 				lifetime = undefined;
+				clearCanvasPool(overPool);
+				clearCanvasPool(lightPool);
 			}
 		},
 		play(kind) {

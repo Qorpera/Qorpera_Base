@@ -187,7 +187,10 @@ begin
 	set local role authenticated;
 	v_list := public.qorpera_bootstrap_company_surfaces(v_profile);
 	reset role;
-	perform pg_temp.sf_assert(jsonb_array_length(v_list) = 5, 'bootstrap without databases creates identity + 4 ops surfaces');
+	perform pg_temp.sf_assert(
+		jsonb_array_length(v_list) = 5,
+		'bootstrap without databases creates identity + strategy + 3 ops surfaces'
+	);
 	perform pg_temp.sf_assert(
 		not exists (select 1 from public.qorpera_surfaces where profile_id = v_profile and slug = 'data'),
 		'bootstrap without databases skips data ops surface'
@@ -592,13 +595,24 @@ begin
 	reset role;
 
 	perform pg_temp.sf_assert(
-		(select status from public.qorpera_surface_changes where id = v_exp_w_c1) = 'merged'
-		and (select status from public.qorpera_surface_changes where id = v_exp_w_c2) = 'merged'
+		(select status from public.qorpera_surface_changes where id = v_exp_w_c1) = 'staged'
+		and (select status from public.qorpera_surface_changes where id = v_exp_w_c2) = 'staged'
 		and (select status from public.qorpera_surface_changes where id = v_exp_w_c3) = 'merging'
 		and (select status from public.qorpera_surface_changes where id = v_exp_w_manual_disc) = 'discarded'
 		and (select discarded_by_exploration from public.qorpera_surface_changes where id = v_exp_l_c1) is true
 		and (select discarded_by_exploration from public.qorpera_surface_changes where id = v_exp_l_manual_disc) is false,
-		'choose_exploration merges winner open changes and tags only exploration-discarded loser rows'
+		'choose_exploration keeps winner open changes staged and tags only exploration-discarded loser rows'
+	);
+
+	perform pg_temp.sf_as(v_owner);
+	set local role authenticated;
+	perform public.qorpera_approve_session_all(v_exp_winner_id);
+	reset role;
+	perform pg_temp.sf_assert(
+		(select status from public.qorpera_surface_changes where id = v_exp_w_c1) = 'merged'
+		and (select status from public.qorpera_surface_changes where id = v_exp_w_c2) = 'merged'
+		and (select status from public.qorpera_surface_changes where id = v_exp_w_c3) = 'merging',
+		'the chosen variant''s staged changes merge only when the member approves them'
 	);
 
 	v_errcode := null;
@@ -639,11 +653,12 @@ begin
 	perform public.qorpera_undo_surface_change(v_exp_w_c2);
 	reset role;
 	perform pg_temp.sf_assert(
-		(select status from public.qorpera_surface_explorations where id = v_exploration_id) = 'open'
-		and (select chosen_session_id from public.qorpera_surface_explorations where id = v_exploration_id) is null
-		and (select status from public.qorpera_surface_changes where id = v_exp_l_c1) = 'staged'
+		(select status from public.qorpera_surface_explorations where id = v_exploration_id) = 'chosen'
+		and (select chosen_session_id from public.qorpera_surface_explorations where id = v_exploration_id) = v_exp_winner_id
+		and (select status from public.qorpera_surface_changes where id = v_exp_w_c2) = 'staged'
+		and (select status from public.qorpera_surface_changes where id = v_exp_l_c1) = 'discarded'
 		and (select status from public.qorpera_surface_changes where id = v_exp_l_manual_disc) = 'discarded',
-		'after all winner changes are undone, exploration reopens and only exploration-discarded sibling changes restore'
+		'after all winner changes are undone, the exploration stays chosen and the other options stay discarded'
 	);
 
 	update public.qorpera_surface_automations
@@ -671,10 +686,10 @@ begin
 
 	update public.qorpera_site_settings set enabled = true, hosts_domain = 'qorpera.com';
 	update public.qorpera_site_settings set hosts_enabled = true;
-	v_host := public.qorpera_site_host('look-shop--pab12cd34.qorpera.com');
+	v_host := public.qorpera_site_host('look-shop--p0.qorpera.com');
 	perform pg_temp.sf_assert(
-		v_host = jsonb_build_object('slug', 'look-shop', 'scope', 'preview', 'previewId', 'ab12cd34'),
-		'qorpera_site_host parses isolated preview host'
+		v_host = jsonb_build_object('slug', 'look-shop', 'scope', 'preview', 'previewSlot', 0),
+		'qorpera_site_host parses isolated preview slot host'
 	);
 
 	insert into public.qorpera_company_sites(id, profile_id, environment_id, slug, title, source_path, created_by_staff_agent_id)
@@ -774,7 +789,7 @@ begin
 	v_preview_state := public.qorpera_mint_surface_preview_pass(v_preview_id);
 	reset role;
 	v_preview_pass := v_preview_state ->> 'memberPass';
-	v_preview_host := v_site_slug || '--p' || (select short_host_id from public.qorpera_surface_previews where id = v_preview_id) || '.qorpera.com';
+	v_preview_host := v_site_slug || '--p0.qorpera.com';
 	perform pg_temp.sf_assert(
 		v_preview_pass is not null and v_preview_state ->> 'doorActionUrl' = 'https://' || v_preview_host || '/__qorpera/member',
 		'viewer mints one-use memberPass for ready preview via qorpera_mint_surface_preview_pass'
@@ -782,26 +797,22 @@ begin
 
 	perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
 	set local role service_role;
-	v_served := public.qorpera_site_serve_host(v_preview_host, '/', null, null, null, null);
-	perform pg_temp.sf_assert(v_served ->> 'state' = 'locked' and v_served ->> 'scope' = 'preview', 'preview host is locked without member token');
-
-	v_redeemed := public.qorpera_site_member_pass_redeem(v_preview_host, v_preview_pass);
-	perform pg_temp.sf_assert(v_redeemed ->> 'state' = 'open' and v_redeemed ->> 'token' is not null, 'qorpera_site_member_pass_redeem opens session on --p preview host');
+	v_redeemed := public.qorpera_web_edge_redeem_member_pass(v_preview_host, v_preview_pass);
 	perform pg_temp.sf_assert(
-		(public.qorpera_site_member_pass_redeem(v_preview_host, v_preview_pass) ->> 'state') = 'refused',
+		v_redeemed ->> 'state' = 'open'
+		and (v_redeemed ->> 'version_id')::uuid = v_preview_version_id,
+		'qorpera_web_edge_redeem_member_pass opens preview version on --p0 preview host'
+	);
+	perform pg_temp.sf_assert(
+		(public.qorpera_web_edge_redeem_member_pass(v_preview_host, v_preview_pass) ->> 'state') = 'refused',
 		'preview member pass is single-use'
 	);
-
-	v_served := public.qorpera_site_serve_host(v_preview_host, '/', v_redeemed ->> 'token', null, null, null);
-	perform pg_temp.sf_assert(v_served ->> 'state' = 'file' and v_served ->> 'path' = 'index.html', 'qorpera_site_serve_host serves preview file with redeemed member token');
-
-	v_served := public.qorpera_site_serve_host(v_site_slug || '--p00000000.qorpera.com', '/', v_redeemed ->> 'token', null, null, null);
-	perform pg_temp.sf_assert(v_served ->> 'state' = 'locked', 'preview session token is bound strictly to its --p host');
 	perform pg_temp.sf_assert(
 		(public.qorpera_web_edge_tls_allow(v_site_slug || '.qorpera.com') ->> 'allowed')::boolean = true
-		and (public.qorpera_web_edge_tls_allow(v_preview_host) ->> 'allowed')::boolean = false
+		and (public.qorpera_web_edge_tls_allow(v_preview_host) ->> 'allowed')::boolean = true
+		and (public.qorpera_web_edge_tls_allow(v_site_slug || '--p8.qorpera.com') ->> 'allowed')::boolean = false
 		and strpos(pg_get_functiondef('public.qorpera_web_edge_tls_allow(text)'::regprocedure), '''qorpera_web_router''') > 0,
-		'qorpera_web_edge_tls_allow allows own host, denies --p preview host, and preserves qorpera_web_router role guard'
+		'qorpera_web_edge_tls_allow allows own host and --p0..--p7 preview slots, denies --p8, and preserves qorpera_web_router role guard'
 	);
 	reset role;
 
@@ -895,6 +906,12 @@ begin
 		v_undo_job -> 'preMergeSnapshot' ->> 'snapshotId' = repeat('1', 64),
 		'undo_change claim includes durable preMergeSnapshot from database'
 	);
+	perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
+	set local role service_role;
+	perform public.qorpera_surface_complete_merge(
+		(v_undo_job ->> 'jobId')::uuid, 'landed', null, null, null, null, null, null, (v_undo_job ->> 'leaseToken')::uuid
+	);
+	reset role;
 
 	perform pg_temp.sf_as(v_owner);
 	set local role authenticated;
@@ -952,7 +969,7 @@ begin
 	set local role service_role;
 	v_senses := public.qorpera_surface_describe_company_senses(v_profile);
 	reset role;
-	perform pg_temp.sf_assert(jsonb_array_length(v_senses -> 'surfaces') >= 6, 'describe_company_senses lists seeded and created surfaces');
+	perform pg_temp.sf_assert(jsonb_array_length(v_senses -> 'surfaces') >= 5, 'describe_company_senses lists seeded and created surfaces');
 
 	select coalesce(unpublished_change_count, 0) into v_batch_unpub_before
 	from public.qorpera_surfaces where id = v_folder_surface_id;

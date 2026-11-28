@@ -1,9 +1,9 @@
+import { UUID_ANY_CASE_PATTERN as UUID_PATTERN } from "@qorpera/contracts";
 import { REALTIME_SUBSCRIBE_STATES, type RealtimeChannel, type SupabaseClient } from "@supabase/supabase-js";
 import { withCloudDeadline } from "./cloud-request.ts";
 import type { HostedPresenceIdentity } from "./hosted-primary.ts";
 import { PresenceSignatures } from "./presence-signatures.ts";
 
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 /** A tab's identity is looked up again after this long: a member who left the company
  * stops resolving within it, and routine syncs (every agent's file presence re-tracks
  * every 10 s on this topic) cost no lookup. */
@@ -18,6 +18,7 @@ const SYNC_RETRY_MS = 3_000;
 const SYNC_RETRY_MAX_MS = 30_000;
 const MAX_TRACKED_CLIENTS = 4_096;
 const SEQUENCE_RETENTION_MS = 6 * 60_000;
+const DEVICE_REFRESH_MS = 45_000;
 const TEXT_ENCODER = new TextEncoder();
 
 function jitteredDelay(ceilingMs: number): number {
@@ -86,9 +87,14 @@ export interface PresenceHealth {
 	error?: string;
 }
 
+export interface CloudPresenceOptions {
+	present?: boolean;
+}
+
 export interface CloudPresenceHandle {
 	/** Publish which staff thread this member has on screen (null = none). */
 	setOpenThread(staffAgentId: string | null): void;
+	setPresent?(present: boolean): void;
 	/** Announce a keystroke burst in a staff thread. Callers throttle. */
 	sendTyping(staffAgentId: string): void;
 	/** Announce the attached agent's live phase. Durable history uses trail sync. */
@@ -108,6 +114,56 @@ type PresenceSupabaseClient = Pick<SupabaseClient, "channel" | "removeChannel"> 
 	readonly realtime?: Partial<Pick<SupabaseClient["realtime"], "setAuth">>;
 };
 
+const pendingPresenceRemovals = new WeakMap<object, Map<string, Promise<unknown>>>();
+const abandonedPresenceChannels = new WeakMap<object, Map<string, Set<RealtimeChannel>>>();
+
+function markAbandonedPresenceChannel(client: PresenceSupabaseClient, topic: string, channel: RealtimeChannel): void {
+	let byTopic = abandonedPresenceChannels.get(client);
+	if (!byTopic) {
+		byTopic = new Map();
+		abandonedPresenceChannels.set(client, byTopic);
+	}
+	let channels = byTopic.get(topic);
+	if (!channels) {
+		channels = new Set();
+		byTopic.set(topic, channels);
+	}
+	channels.add(channel);
+}
+
+function clearAbandonedPresenceChannel(client: PresenceSupabaseClient, topic: string, channel: RealtimeChannel): void {
+	const byTopic = abandonedPresenceChannels.get(client);
+	const channels = byTopic?.get(topic);
+	if (!channels) return;
+	channels.delete(channel);
+	if (channels.size === 0) byTopic?.delete(topic);
+}
+
+function removePresenceChannel(
+	client: PresenceSupabaseClient,
+	topic: string,
+	channel: RealtimeChannel,
+): Promise<unknown> {
+	let byTopic = pendingPresenceRemovals.get(client);
+	if (!byTopic) {
+		byTopic = new Map();
+		pendingPresenceRemovals.set(client, byTopic);
+	}
+	const previous = byTopic.get(topic);
+	const current = withCloudDeadline(() => client.removeChannel(channel), REMOVE_CHANNEL_TIMEOUT_MS)
+		.catch(() => "error")
+		.then((status) => {
+			if (status === "ok") clearAbandonedPresenceChannel(client, topic, channel);
+			else markAbandonedPresenceChannel(client, topic, channel);
+			return status;
+		});
+	const tracked = (previous ? Promise.allSettled([previous, current]) : current).finally(() => {
+		if (byTopic.get(topic) === tracked) byTopic.delete(topic);
+	});
+	byTopic.set(topic, tracked);
+	return tracked;
+}
+
 export class SupabaseCloudPresenceTransport {
 	readonly #client: PresenceSupabaseClient;
 	readonly #primary: PresenceDevices;
@@ -123,12 +179,15 @@ export class SupabaseCloudPresenceTransport {
 		onTyping: (event: PresenceTypingEvent) => void,
 		onActivity: (event: PresenceAgentActivityEvent) => void,
 		onHealth?: (health: PresenceHealth) => void,
+		options?: CloudPresenceOptions,
 	): CloudPresenceHandle {
 		if (!UUID_PATTERN.test(profileId)) throw new Error("Invalid presence profile");
+		const topic = `qorpera-presence-${profileId}`;
 		// Private channel: Realtime authorizes the join against the presence
 		// policies on realtime.messages (migration 20260819011000) with the
 		// signed-in user's JWT, which supabase-js forwards automatically.
 		let openThread: string | null = null;
+		let present = options?.present ?? true;
 		let subscribed = false;
 		let stopped = false;
 		let channel: RealtimeChannel | undefined;
@@ -136,6 +195,8 @@ export class SupabaseCloudPresenceTransport {
 		let syncRetryTimer: ReturnType<typeof setTimeout> | undefined;
 		let syncFailures = 0;
 		let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
+		let registeredAt = 0;
+		let registrationAttempted = false;
 		const identities = new Map<string, { identity: HostedPresenceIdentity; at: number }>();
 		// Members are reported the first time, then only when who is where changed.
 		let reported: string | undefined;
@@ -154,6 +215,28 @@ export class SupabaseCloudPresenceTransport {
 		const signatures = new PresenceSignatures();
 		const publicKey = signatures.publicKey();
 		let registration: Promise<HostedPresenceIdentity> | undefined;
+		const register = (): Promise<HostedPresenceIdentity> => {
+			if (!registration) {
+				registrationAttempted = true;
+				registration = publicKey
+					.then((key) => this.#primary.registerPresenceDevice(profileId, clientId, key))
+					.then((identity) => {
+						registeredAt = Date.now();
+						return identity;
+					});
+				void registration
+					.finally(() => {
+						registration = undefined;
+					})
+					.catch(() => undefined);
+			}
+			return registration;
+		};
+		const ensureRegistered = (): Promise<HostedPresenceIdentity | undefined> => {
+			if (stopped) return Promise.resolve(undefined);
+			if (registeredAt > 0 && Date.now() - registeredAt < DEVICE_REFRESH_MS) return Promise.resolve(undefined);
+			return register();
+		};
 		let outbound = Promise.resolve();
 		let pendingOutbound = 0;
 		let broadcastSequence = 0;
@@ -173,6 +256,7 @@ export class SupabaseCloudPresenceTransport {
 			activity?: PresenceAgentActivityEvent["activity"],
 		): void => {
 			if (stopped || !subscribed || !channel) return;
+			if (event === "open_thread" && !present) return;
 			if (event !== "open_thread" && pendingOutbound >= MAX_PENDING_OUTBOUND) return;
 			const target = channel;
 			const sequence = ++broadcastSequence;
@@ -180,10 +264,24 @@ export class SupabaseCloudPresenceTransport {
 			outbound = outbound
 				.then(async () => {
 					if (stopped || target !== channel || !subscribed) return;
+					if (event === "open_thread" && !present) return;
+					try {
+						await ensureRegistered();
+					} catch (error: unknown) {
+						if (!stopped && target === channel && present)
+							scheduleReconnect(
+								target,
+								error instanceof Error ? error.message : "Presence identity registration failed",
+							);
+						return;
+					}
+					if (stopped || target !== channel || !subscribed) return;
+					if (event === "open_thread" && !present) return;
 					const signature = await signatures.sign(
 						broadcastBytes(profileId, clientId, sequence, event, staffAgentId, activity),
 					);
 					if (stopped || target !== channel || !subscribed) return;
+					if (event === "open_thread" && !present) return;
 					// WHY: Bound track/send calls so a dying WebSocket cannot stall outbound presence indefinitely.
 					if (event === "open_thread")
 						await withCloudDeadline(
@@ -213,7 +311,19 @@ export class SupabaseCloudPresenceTransport {
 				});
 		};
 		const track = () => {
+			if (!present) return;
 			publish("open_thread", openThread ?? "");
+		};
+		const untrack = (): void => {
+			if (stopped || !subscribed || !channel) return;
+			const target = channel;
+			outbound = outbound
+				.then(async () => {
+					if (stopped || target !== channel || !subscribed || present) return;
+					if (typeof target.untrack !== "function") return;
+					await withCloudDeadline(() => target.untrack(), OUTBOUND_CALL_TIMEOUT_MS);
+				})
+				.catch(() => undefined);
 		};
 		const unknownIdentities = new Map<string, number>();
 		const identitiesInFlight = new Map<string, Promise<HostedPresenceIdentity | undefined>>();
@@ -347,9 +457,25 @@ export class SupabaseCloudPresenceTransport {
 				.catch(() => undefined);
 		};
 		let removing: Promise<unknown> = Promise.resolve();
+		const stopHeartbeat = (): void => {
+			if (heartbeatTimer) clearInterval(heartbeatTimer);
+			heartbeatTimer = undefined;
+		};
+		const startHeartbeat = (): void => {
+			if (stopped || !present || heartbeatTimer) return;
+			heartbeatTimer = setInterval(() => {
+				if (stopped || !present) return;
+				void register().catch((error: unknown) => {
+					if (channel && present)
+						scheduleReconnect(channel, error instanceof Error ? error.message : "Presence heartbeat failed");
+				});
+			}, 60_000);
+			if (typeof heartbeatTimer === "object") heartbeatTimer.unref?.();
+		};
 		const scheduleReconnect = (failed: RealtimeChannel, detail: string): void => {
 			if (stopped || failed !== channel || reconnectTimer) return;
 			subscribed = false;
+			stopHeartbeat();
 			report([]);
 			onHealth?.({ phase: "degraded", error: detail });
 			console.error(`presence channel degraded: ${detail}`);
@@ -357,9 +483,7 @@ export class SupabaseCloudPresenceTransport {
 			// WHY: Reset outbound chain and bound removeChannel so a stalled old socket cannot deadlock publishing or reconnect.
 			outbound = Promise.resolve();
 			pendingOutbound = 0;
-			removing = withCloudDeadline(() => this.#client.removeChannel(failed), REMOVE_CHANNEL_TIMEOUT_MS).catch(
-				() => undefined,
-			);
+			removing = removePresenceChannel(this.#client, topic, failed);
 			const delay = jitteredDelay(Math.min(30_000, 1_000 * 2 ** Math.min(reconnectAttempts, 5)));
 			reconnectAttempts++;
 			reconnectTimer = setTimeout(() => {
@@ -368,25 +492,28 @@ export class SupabaseCloudPresenceTransport {
 			}, delay);
 			if (typeof reconnectTimer === "object") reconnectTimer.unref?.();
 		};
-		const register = (): Promise<HostedPresenceIdentity> => {
-			if (!registration) {
-				registration = publicKey.then((key) => this.#primary.registerPresenceDevice(profileId, clientId, key));
-				void registration
-					.finally(() => {
-						registration = undefined;
-					})
-					.catch(() => undefined);
-			}
-			return registration;
-		};
 		const connect = (): void => {
 			if (stopped) return;
-			void register()
+			void (present ? register() : Promise.resolve(undefined))
 				.then(async () => {
 					await removing;
+					while (!stopped) {
+						const pending = pendingPresenceRemovals.get(this.#client)?.get(topic);
+						if (!pending) break;
+						await pending;
+					}
+					if (stopped) return;
+					const abandonedByTopic = abandonedPresenceChannels.get(this.#client);
+					const abandoned = abandonedByTopic?.get(topic);
+					if (abandoned && abandoned.size > 0) {
+						const stale = [...abandoned];
+						abandoned.clear();
+						abandonedByTopic?.delete(topic);
+						await Promise.all(stale.map((each) => removePresenceChannel(this.#client, topic, each)));
+					}
 					await this.#client.realtime?.setAuth?.().catch(() => undefined);
 					if (stopped) return;
-					const next = this.#client.channel(`qorpera-presence-${profileId}`, {
+					const next = this.#client.channel(topic, {
 						config: { private: true, presence: { key: clientId }, broadcast: { self: false } },
 					});
 					channel = next;
@@ -528,7 +655,10 @@ export class SupabaseCloudPresenceTransport {
 							subscribed = true;
 							reconnectAttempts = 0;
 							onHealth?.({ phase: "connected" });
-							track();
+							if (present) {
+								startHeartbeat();
+								track();
+							}
 							return;
 						}
 						if (
@@ -556,18 +686,22 @@ export class SupabaseCloudPresenceTransport {
 				});
 		};
 		connect();
-		heartbeatTimer = setInterval(() => {
-			if (stopped) return;
-			void register().catch((error: unknown) => {
-				if (channel)
-					scheduleReconnect(channel, error instanceof Error ? error.message : "Presence heartbeat failed");
-			});
-		}, 60_000);
-		if (typeof heartbeatTimer === "object") heartbeatTimer.unref?.();
+		startHeartbeat();
 		return {
 			setOpenThread: (staffAgentId) => {
 				openThread = staffAgentId;
 				track();
+			},
+			setPresent: (nextPresent) => {
+				if (stopped || nextPresent === present) return;
+				present = nextPresent;
+				if (present) {
+					startHeartbeat();
+					track();
+				} else {
+					stopHeartbeat();
+					untrack();
+				}
 			},
 			sendTyping: (staffAgentId) => publish("typing", staffAgentId),
 			sendActivity: (staffAgentId, activity) => publish("agent_activity", staffAgentId, activity),
@@ -578,8 +712,7 @@ export class SupabaseCloudPresenceTransport {
 				reconnectTimer = undefined;
 				clearTimeout(syncRetryTimer);
 				syncRetryTimer = undefined;
-				if (heartbeatTimer) clearInterval(heartbeatTimer);
-				heartbeatTimer = undefined;
+				stopHeartbeat();
 				const active = channel;
 				channel = undefined;
 				outbound = Promise.resolve();
@@ -591,12 +724,11 @@ export class SupabaseCloudPresenceTransport {
 				lastPresenceSequence.clear();
 				// Leave first: others stop seeing this tab at once, and the topic is free again.
 				if (active) {
-					await withCloudDeadline(() => this.#client.removeChannel(active), REMOVE_CHANNEL_TIMEOUT_MS).catch(
-						() => undefined,
-					);
+					await removePresenceChannel(this.#client, topic, active);
 				}
 				await registration?.catch(() => undefined);
-				await this.#primary.unregisterPresenceDevice(profileId, clientId).catch(() => undefined);
+				if (registrationAttempted)
+					await this.#primary.unregisterPresenceDevice(profileId, clientId).catch(() => undefined);
 				report([]);
 				onHealth?.({ phase: "stopped" });
 			},

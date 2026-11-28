@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isRecord } from "@qorpera/contracts";
 import { ObjectDependencyError } from "./dependency.ts";
 import type { MemberCompanyAuthority, MemberCompanyPublisherRpc } from "./member-company-authority.ts";
 import { UUID } from "./native-objects.ts";
@@ -151,6 +152,14 @@ export interface PlatformFileReference {
 	readonly executable: boolean;
 }
 
+export interface PlatformFileManifest {
+	readonly fileSha256: string;
+	readonly bytes: number;
+	readonly mediaType: string;
+	readonly executable: boolean;
+	readonly chunks: readonly { readonly sha256: string; readonly bytes: number }[];
+}
+
 export type PlatformFolderRpc = Extract<
 	MemberCompanyPublisherRpc,
 	| "qorpera_folder_authorize_object_download"
@@ -164,16 +173,30 @@ export type PlatformFolderRpc = Extract<
 /** The hex SHA-256 of content the writer stages or reads. */
 export const contentHash = (bytes: Uint8Array | string): string => createHash("sha256").update(bytes).digest("hex");
 
-/**
- * An answer with exactly these keys, or the problem `code`. The gateway has no `@qorpera/contracts` dependency (its
- * `parseClosedRecord`), so the platform's workers share this one copy.
- */
-export function record(value: unknown, keys: readonly string[], code: string): Record<string, unknown> {
-	if (!value || typeof value !== "object" || Array.isArray(value)) return platformFolderProblem(code);
-	const input = value as Record<string, unknown>;
-	if (Object.keys(input).some((key) => !keys.includes(key)) || keys.some((key) => !Object.hasOwn(input, key)))
+function canonicalSingleChunkManifestSha256(file: {
+	readonly fileSha256: string;
+	readonly bytes: number;
+	readonly mediaType?: string;
+	readonly executable?: boolean;
+}): string | null {
+	if (!Number.isSafeInteger(file.bytes) || file.bytes < 1 || file.bytes > CHUNK_BYTES) return null;
+	if (!SHA256.test(file.fileSha256) || typeof file.mediaType !== "string") return null;
+	const manifestText = JSON.stringify({
+		schema: "qorpera.cloud-file-manifest/v2",
+		fileSha256: file.fileSha256,
+		bytes: file.bytes,
+		mediaType: file.mediaType,
+		executable: file.executable ?? false,
+		chunks: [{ sha256: file.fileSha256, bytes: file.bytes }],
+	});
+	return contentHash(manifestText);
+}
+
+export function closedFolderRecord(value: unknown, keys: readonly string[], code: string): Record<string, unknown> {
+	if (!isRecord(value)) return platformFolderProblem(code);
+	if (Object.keys(value).some((key) => !keys.includes(key)) || keys.some((key) => !Object.hasOwn(value, key)))
 		platformFolderProblem(code);
-	return input;
+	return value;
 }
 
 /** A one-unit commit's outcome (`qorpera.folder-commit/v1`): `saved`, or the outcome and its reason. */
@@ -191,7 +214,11 @@ export function commitUnitOutcome(value: unknown): { readonly outcome: string; r
 }
 
 function sealedFile(value: unknown): PlatformFileReference {
-	const file = record(value, ["manifestSha256", "fileSha256", "bytes", "mediaType", "executable"], "stage_invalid");
+	const file = closedFolderRecord(
+		value,
+		["manifestSha256", "fileSha256", "bytes", "mediaType", "executable"],
+		"stage_invalid",
+	);
 	if (
 		typeof file.manifestSha256 !== "string" ||
 		typeof file.fileSha256 !== "string" ||
@@ -301,6 +328,7 @@ export class PlatformFolderWriter {
 			const list = [...new Set(hashes)];
 			if (list.length === 0) return;
 			for (const hash of list) if (!objects.has(hash)) platformFolderProblem("stage_invalid");
+			let preAuthorizedHash: string | undefined;
 			if (!knownProfileId) {
 				const first = list[0] as string;
 				const firstObject = objects.get(first) as VerifiedObjectBytes;
@@ -311,6 +339,7 @@ export class PlatformFolderWriter {
 					firstObject.bytes.byteLength,
 					signal,
 				);
+				preAuthorizedHash = first;
 			}
 			const profileId = knownProfileId;
 			const objectConcurrency =
@@ -324,7 +353,7 @@ export class PlatformFolderWriter {
 					const object = objects.get(hash) as VerifiedObjectBytes;
 					const authorize = () =>
 						this.#uploadProfile(environmentId, intentId, hash, object.bytes.byteLength, stepSignal);
-					// WHY: uploadWithAuthority re-runs authorize() inside the exclusive journal lane and fails closed on profile mismatch.
+					// WHY: skip duplicate authorize RPC for the discovery hash when uncontended; uploadWithAuthority still re-runs on contention or flush.
 					await this.#options.replication.uploadWithAuthority(
 						profileId,
 						hash,
@@ -336,6 +365,7 @@ export class PlatformFolderWriter {
 							confirm: () => this.#confirm(environmentId, intentId, hash, object.bytes.byteLength, stepSignal),
 						},
 						object,
+						hash === preAuthorizedHash ? { preAuthorized: true } : undefined,
 					);
 				},
 				signal,
@@ -366,11 +396,24 @@ export class PlatformFolderWriter {
 	 * file's bytes. */
 	async read(
 		environmentId: string,
-		file: { readonly manifestSha256: string; readonly fileSha256: string; readonly bytes: number },
+		file: {
+			readonly manifestSha256: string;
+			readonly fileSha256: string;
+			readonly bytes: number;
+			readonly mediaType?: string;
+			readonly executable?: boolean;
+		},
 		maxBytes: number,
 		signal: AbortSignal,
 	): Promise<Uint8Array> {
 		if (file.bytes > maxBytes) platformFolderProblem("file_too_large");
+		// WHY: canonical manifest hash proves chunks === [{ sha256: fileSha256, bytes }] without a manifest download round trip.
+		if (canonicalSingleChunkManifestSha256(file) === file.manifestSha256) {
+			const bytes = await this.#object(environmentId, file.fileSha256, file.bytes, signal);
+			if (bytes.byteLength !== file.bytes || contentHash(bytes) !== file.fileSha256)
+				platformFolderProblem("file_unreadable");
+			return bytes;
+		}
 		const manifestBytes = await this.#object(environmentId, file.manifestSha256, MAX_MANIFEST_BYTES, signal);
 		let manifest: { schema?: unknown; fileSha256?: unknown; bytes?: unknown; chunks?: unknown };
 		try {
@@ -411,6 +454,53 @@ export class PlatformFolderWriter {
 		if (bytes.byteLength !== file.bytes || contentHash(bytes) !== file.fileSha256)
 			platformFolderProblem("file_unreadable");
 		return bytes;
+	}
+
+	async manifest(environmentId: string, manifestSha256: string, signal: AbortSignal): Promise<PlatformFileManifest> {
+		const manifestBytes = await this.#object(environmentId, manifestSha256, MAX_MANIFEST_BYTES, signal);
+		let manifest: {
+			schema?: unknown;
+			fileSha256?: unknown;
+			bytes?: unknown;
+			mediaType?: unknown;
+			executable?: unknown;
+			chunks?: unknown;
+		} | null;
+		try {
+			manifest = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(manifestBytes));
+		} catch {
+			return platformFolderProblem("file_unreadable");
+		}
+		if (!manifest || typeof manifest !== "object") return platformFolderProblem("file_unreadable");
+		const { fileSha256, bytes, mediaType, executable, chunks } = manifest;
+		if (
+			manifest.schema !== "qorpera.cloud-file-manifest/v2" ||
+			typeof fileSha256 !== "string" ||
+			!SHA256.test(fileSha256) ||
+			typeof bytes !== "number" ||
+			!Number.isSafeInteger(bytes) ||
+			bytes < 0 ||
+			typeof mediaType !== "string" ||
+			typeof executable !== "boolean" ||
+			!Array.isArray(chunks) ||
+			chunks.length > MAX_CHUNKS
+		)
+			return platformFolderProblem("file_unreadable");
+		const parts: { sha256: string; bytes: number }[] = [];
+		for (const chunk of chunks as { sha256?: unknown; bytes?: unknown }[]) {
+			if (
+				typeof chunk?.sha256 !== "string" ||
+				!SHA256.test(chunk.sha256) ||
+				typeof chunk.bytes !== "number" ||
+				!Number.isSafeInteger(chunk.bytes) ||
+				chunk.bytes < 1 ||
+				chunk.bytes > CHUNK_BYTES
+			)
+				return platformFolderProblem("file_unreadable");
+			parts.push({ sha256: chunk.sha256, bytes: chunk.bytes });
+		}
+		if (parts.reduce((sum, part) => sum + part.bytes, 0) !== bytes) platformFolderProblem("file_unreadable");
+		return { fileSha256, bytes, mediaType, executable, chunks: parts };
 	}
 
 	/** Commits `units` as the writer's actor under `operationKey`; the answer is the commit's (`qorpera.folder-commit/v1`). */

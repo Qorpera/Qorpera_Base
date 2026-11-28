@@ -1,8 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstat } from "node:fs/promises";
-import { join } from "node:path";
 import { cloudAgentFolder } from "@qorpera/cloud-client/cloud-agent-folder";
-import type { JsonValue, SurfaceSessionQuestion, SurfaceSourceKind } from "@qorpera/contracts";
+import type { JsonValue, StudioPatchOp, SurfaceSessionQuestion, SurfaceSourceKind } from "@qorpera/contracts";
 import { withAbortScopes } from "./abort-scope.ts";
 import {
 	CLOUD_ACTION_REVIEW_HOLD_MS,
@@ -21,6 +19,7 @@ import {
 } from "./cloud-agent-head.ts";
 import { CLOUD_AGENT_SEND_INSTRUCTIONS, CloudAgentMouth, parseCloudAgentSendInput } from "./cloud-agent-mouth.ts";
 import { cloudNarrateAppTool } from "./cloud-app-narrate-tool.ts";
+import { hasChatGptPlanDirectory, hasChatGptPlanToken } from "./cloud-chatgpt-plan-image.ts";
 import {
 	CLAUDE_ACTION_REVIEW_MODEL,
 	CLAUDE_CODE_PIN,
@@ -71,7 +70,6 @@ import {
 	prepareCloudCodexSpare,
 } from "./cloud-codex-tool-session.ts";
 import { type CloudCompanyAccountClient, cloudCompanyAccountTool } from "./cloud-company-account-tools.ts";
-import type { CloudCompanyComputerSessionFactory } from "./cloud-company-computer-control.ts";
 import {
 	type CloudCompanyFolderBytes,
 	CloudCompanyFolderClient,
@@ -117,10 +115,12 @@ import {
 	GEMINI_ACTION_REVIEW_MODEL,
 	GeminiCapReachedError,
 	GeminiKeyRevokedError,
+	GeminiProviderError,
 	type GeminiProviderErrorCode,
 	type GeminiUsageReceipt,
 	geminiProviderErrorCode,
 } from "./cloud-gemini-tool-session.ts";
+import { synthesizeGeminiSpeech } from "./cloud-gemini-tts.ts";
 import { cloudGoodWillTools } from "./cloud-good-will-tools.ts";
 import { cloudHiringTools } from "./cloud-hiring-tools.ts";
 import { composeCloudLightAsk } from "./cloud-light-ask.ts";
@@ -134,7 +134,6 @@ import {
 	type CloudNativeCompanyContext,
 	cloudAgentFolderPlace,
 	cloudCompanyContextTool,
-	cloudNativeStableInstructions,
 	cloudNativeTurnCorrection,
 	compileCloudNativeCompanyInstructions,
 	composeCloudContinuation,
@@ -142,9 +141,13 @@ import {
 	composeCloudRoomRequest,
 	parseCloudNativeCompanyContext,
 } from "./cloud-native-company-context.ts";
-import { cloudNativeContextIdentity } from "./cloud-native-context-composition.ts";
+import {
+	cloudNativeContextIdentity,
+	cloudNativeContextWithPromptCacheKey,
+	cloudNativePromptCacheKey,
+} from "./cloud-native-context-composition.ts";
 import { type NativeRuntimeFailureStage, tagNativeRuntimeFailure } from "./cloud-native-failure.ts";
-import { CHATGPT_PLAN_DIRECTORY, type NativeIsolationConfiguration } from "./cloud-native-isolation.ts";
+import type { NativeIsolationConfiguration } from "./cloud-native-isolation.ts";
 import {
 	type NativeCloudExecutionDriver,
 	type NativeCompanyExecutionRequest,
@@ -170,6 +173,7 @@ import {
 	type CloudNativeTool,
 	CloudToolArgumentRefusal,
 	cloudToolJsonText,
+	isCloudParallelReadCall,
 	redactCloudWebhookSecrets,
 } from "./cloud-native-tool-boundary.ts";
 import {
@@ -177,7 +181,6 @@ import {
 	CloudNativeToolOperations,
 } from "./cloud-native-tool-operations.ts";
 import { cloudToolsOnDemand } from "./cloud-native-tools-on-demand.ts";
-import { CloudPictureChannel } from "./cloud-picture-channel.ts";
 import { cloudRecordReflectionTool, readCloudPlatformUpdates } from "./cloud-platform-updates.ts";
 import { cloudReviewRuleTools } from "./cloud-review-rule-tools.ts";
 import { cloudRoutineDecisionTool, cloudRoutineTools } from "./cloud-routine-tools.ts";
@@ -185,6 +188,12 @@ import { type CloudRunLog, CloudRunLogGone } from "./cloud-run-log.ts";
 import { CloudRunLogCompanyFolder } from "./cloud-run-log-folder.ts";
 import { openCloudRunLog } from "./cloud-run-log-open.ts";
 import { CloudRunLogRpcProtection } from "./cloud-run-log-protection.ts";
+import {
+	createChatGptPlanImageLane,
+	createGeminiImageLane,
+	type ResolvedRunPictureLane,
+	resolveRunPictureLane,
+} from "./cloud-run-picture-lane.ts";
 import { CloudRunResumeRpc } from "./cloud-run-resume.ts";
 import { NATIVE_AUTHORITY_LEASE_SECONDS } from "./cloud-runner-broker.ts";
 import { assertCloudRuntimeBundle } from "./cloud-runtime-bundle.ts";
@@ -195,15 +204,23 @@ import {
 	cloudRuntimeErrorCategory,
 } from "./cloud-runtime-observability.ts";
 import {
+	type CloudRuntimeImageModel,
 	type CloudRuntimeReasoningEffort,
 	type CloudRuntimeServiceTier,
+	isCloudRuntimeImageModel,
 	isCloudRuntimeServiceTier,
 } from "./cloud-runtime-policy.ts";
 import { type ClaudeLoginRunClient, type GeminiKeyRunClient, openGeminiKeyForRun } from "./cloud-secret-broker-http.ts";
 import { type CloudSecretOperationClient, cloudSecretTools, describeCloudSecretTools } from "./cloud-secret-tools.ts";
 import { cloudSidebarTools } from "./cloud-sidebar-tools.ts";
 import { cloudSiteTools } from "./cloud-site-tools.ts";
-import { cloudSkillTools, composeCloudAgentSkills, unavailableCloudAgentSkills } from "./cloud-skill-tools.ts";
+import {
+	cloudReadOnlySkillTools,
+	cloudSkillTools,
+	composeCloudAgentSkills,
+	unavailableCloudAgentSkills,
+} from "./cloud-skill-tools.ts";
+import { buildInboxOpsMailTools, type SurfaceInboxMailToolsPort } from "./cloud-surface-coding-tools.ts";
 import {
 	parseNativeSurfaceSessionImages,
 	readSurfaceMemberImage,
@@ -211,14 +228,21 @@ import {
 	surfaceMemberImagesSection,
 } from "./cloud-surface-images.ts";
 import {
+	parseSurfaceOmittedBaseChanges,
+	parseSurfacePreviewContext,
+	parseSurfaceSessionOpenChanges,
+} from "./cloud-surface-preview-overlay.ts";
+import {
+	cloudStudioFileReader,
 	createControlPlaneSessionCompletionPort,
 	createControlPlaneSessionLeaseRenewalPort,
 	extractPointToChangeTarget,
-	loadSurfaceIdentityContext,
 	loadSurfaceSharedAssets,
+	openSurfaceLayoutOps,
 	runSurfaceSessionTurn,
 	type SurfaceSessionTurnExecutionOutcome,
 	type SurfaceSessionTurnInput,
+	surfaceArchetypeOf,
 } from "./cloud-surface-session-runner.ts";
 import {
 	type CloudSurfaceToolsPort,
@@ -227,10 +251,18 @@ import {
 	createManageSurfaceAutomationTool,
 	createProposeSurfaceTool,
 	createStartSurfaceSessionTool,
+	createSteerSurfaceSessionTool,
 	type SurfaceCompanySenses,
 	type SurfaceToolsRpcClient,
 } from "./cloud-surface-tools.ts";
-import type { SurfaceCodingTurnBinding } from "./cloud-surface-turn-context.ts";
+import {
+	type CompanyInterfacesContext,
+	loadCompanyInterfacesContext,
+	parseSurfaceConflictDetails,
+	parseSurfaceTurnOpenChanges,
+	parseSurfaceTurnResolvedChanges,
+	type SurfaceCodingTurnBinding,
+} from "./cloud-surface-turn-context.ts";
 import {
 	CLOUD_ASK_MEMBER_INPUT_SCHEMA,
 	cloudAskMemberFinalKey,
@@ -243,16 +275,11 @@ import {
 	type CloudWakeControl,
 	type CloudWakeEnvelope,
 	cloudCoworkerMessageTool,
-	cloudWakeIsConversationPost,
 	cloudWakeIsOwnThread,
 	parseCloudWakeEnvelope,
 } from "./cloud-wake-bus.ts";
 import { cloudWorkerToolFilter, cloudWorkerTools, describeCloudAgentOpenWork } from "./cloud-worker-tools.ts";
 import { MemoryCompactChannel, MemoryCompactLane, MemoryCompactStop } from "./memory-tree/compact.ts";
-import { memoryCacheKeyComposer, memoryCommitView, memoryComposeView } from "./memory-tree/compose.ts";
-import { CloudConversationLines, memoryCompactionRecorder } from "./memory-tree/conversation-lines.ts";
-import { memoryPromptCacheKey } from "./memory-tree/view.ts";
-import { memoryZoomTool } from "./memory-tree/zoom.ts";
 
 const CLOUD_CLAUDE_USAGE_MS = 10_000;
 const CLOUD_CLAUDE_USAGE_EVERY_MS = 60_000;
@@ -293,21 +320,10 @@ function confirmNativeAdmission(answer: unknown, expected: Readonly<Record<strin
 		throw new Error("Native execution admission was not confirmed");
 }
 
-/** Whether an identity root is a ChatGPT plan run's: its host wrote the plan's token directory there. Anything but a
- * clear absence counts as one, so a run is never offered pictures it cannot make. */
-async function chatGptPlanRun(identityRoot: string): Promise<boolean> {
-	try {
-		await lstat(join(identityRoot, CHATGPT_PLAN_DIRECTORY));
-		return true;
-	} catch (error) {
-		return (error as NodeJS.ErrnoException).code !== "ENOENT";
-	}
-}
-
 export { type ControlPlaneSurfaceToolsPortOptions, createControlPlaneSurfaceToolsPort, type SurfaceToolsRpcClient };
 
 type CloudRuntimeSurfaceToolsPort = Pick<CloudSurfaceToolsPort, "proposeSurface" | "startSurfaceSession"> &
-	Partial<Pick<CloudSurfaceToolsPort, "listSurfaceSenses" | "manageAutomation">>;
+	Partial<Pick<CloudSurfaceToolsPort, "listSurfaceSenses" | "manageAutomation" | "steerSurfaceSession">>;
 
 const EXPLICIT_MEMBER_DOC_PATTERN =
 	/\b(?:write|create|draft|save|export|generate|make|put|prepare)\s+(?:a|an|me|us|the)?\s*(?:markdown|md|doc|document|memo|report|plan|brief|pdf|csv|spreadsheet|file)\b|\b(?:as\s+a\s+(?:markdown|md|doc|document|file|pdf|csv|memo|report))\b|\.(?:md|pdf|csv|docx|xlsx)\b/i;
@@ -358,8 +374,6 @@ export interface CloudNativeCompanyRuntimeOptions {
 	companyAccounts?: CloudCompanyAccountClient;
 	/** The vault's event hooks route (E3b-2): without it a run's GitHub or HMAC hook is refused as unavailable. */
 	eventHooks?: CloudCompanyFolderSignedHooks;
-	/** Explicit cloud-office adapter; no local execution or inferred resource grant. */
-	computerSession?: CloudCompanyComputerSessionFactory;
 	/** The coding composition (Order 9): only a node with the coding command
 	 * gateway installed carries it. A coding wake on a node without it fails visibly. */
 	coding?: CloudNativeCodingDriver;
@@ -379,6 +393,9 @@ export interface CloudNativeCompanyRuntimeOptions {
 	geminiApiBaseUrl?: string;
 	geminiAllowLoopback?: boolean;
 	geminiFetch?: typeof fetch;
+	chatGptPlanApiBaseUrl?: string;
+	chatGptPlanAllowLoopback?: boolean;
+	chatGptPlanFetch?: typeof fetch;
 	/** The vault's coding value route (20260930705000): with machines, a company agent's own run is offered
 	 * save_coding_value. */
 	codingValues?: CloudMachineCodingValues;
@@ -411,7 +428,6 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 	readonly #secretBroker: CloudSecretOperationClient | undefined;
 	readonly #companyAccounts: CloudCompanyAccountClient | undefined;
 	readonly #eventHooks: CloudCompanyFolderSignedHooks | undefined;
-	readonly #computerSession: CloudCompanyComputerSessionFactory | undefined;
 	readonly #coding: CloudNativeCodingDriver | undefined;
 	readonly #machines: ((binding: CloudNativeToolBinding) => CloudMachineCommandGateway) | undefined;
 	readonly #homeChannel: ((binding: CloudNativeToolBinding) => CloudCodexHomeChannel) | undefined;
@@ -420,6 +436,9 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 	readonly #geminiApiBaseUrl: string | undefined;
 	readonly #geminiAllowLoopback: boolean | undefined;
 	readonly #geminiFetch: typeof fetch | undefined;
+	readonly #chatGptPlanApiBaseUrl: string | undefined;
+	readonly #chatGptPlanAllowLoopback: boolean | undefined;
+	readonly #chatGptPlanFetch: typeof fetch | undefined;
 	readonly #codingValues: CloudMachineCodingValues | undefined;
 	readonly #folderSearch: { readonly socketPath: string } | undefined;
 	readonly #companyData: CloudCompanyDataDoor | undefined;
@@ -444,13 +463,15 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 		this.#secretBroker = options.secretBroker;
 		this.#companyAccounts = options.companyAccounts;
 		this.#eventHooks = options.eventHooks;
-		this.#computerSession = options.computerSession;
 		this.#homeChannel = options.homeChannel;
 		this.#claudeWorker = options.claudeWorker;
 		this.#geminiKeys = options.geminiKeys;
 		this.#geminiApiBaseUrl = options.geminiApiBaseUrl;
 		this.#geminiAllowLoopback = options.geminiAllowLoopback;
 		this.#geminiFetch = options.geminiFetch;
+		this.#chatGptPlanApiBaseUrl = options.chatGptPlanApiBaseUrl;
+		this.#chatGptPlanAllowLoopback = options.chatGptPlanAllowLoopback;
+		this.#chatGptPlanFetch = options.chatGptPlanFetch;
 		this.#coding = options.coding;
 		this.#machines = options.machines;
 		this.#codingValues = options.codingValues;
@@ -465,12 +486,12 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 	/** The effort and tier of the last successful run per identity root: a spare starts with them. */
 	readonly #spareEfforts = new Map<
 		string,
-		{ reasoningEffort: CloudRuntimeReasoningEffort; serviceTier: CloudRuntimeServiceTier }
+		{ reasoningEffort: CloudRuntimeReasoningEffort; serviceTier: CloudRuntimeServiceTier; home: boolean }
 	>();
 
 	#rememberSpareEffort(
 		identityRoot: string,
-		settings: { reasoningEffort: CloudRuntimeReasoningEffort; serviceTier: CloudRuntimeServiceTier },
+		settings: { reasoningEffort: CloudRuntimeReasoningEffort; serviceTier: CloudRuntimeServiceTier; home: boolean },
 	): void {
 		this.#spareEfforts.delete(identityRoot);
 		this.#spareEfforts.set(identityRoot, settings);
@@ -491,6 +512,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 				reasoningEffort: settings.reasoningEffort,
 				serviceTier: settings.serviceTier,
 				identityRoot,
+				...(settings.home ? { home: true } : {}),
 				...(this.#isolation ? { isolation: this.#isolation } : {}),
 				...(this.#chatGptPlanAuth ? { chatGptPlanAuth: this.#chatGptPlanAuth } : {}),
 			},
@@ -536,6 +558,9 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 		let stage: NativeRuntimeFailureStage = "company-context";
 		let presence: CloudCompanyPathPresence | undefined;
 		let isGeminiRun = false;
+		let prefetchAbort: AbortController | undefined;
+		let prefetchedRunHandle: CloudNativeToolRun | undefined;
+		let prefetchedRunAdopted = false;
 		try {
 			// Both reads need only the binding: ask for them together and check them in
 			// the original order, so a failure still names its stage. Since 20260930499000 only the
@@ -622,20 +647,101 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 				if (!this.#coding)
 					throw new Error("Coding sessions run in the coding composition, which this node does not carry");
 				stage = "coding-session";
-				const surfaceSession = await this.#loadSurfaceCodingBinding(
-					binding,
-					context.identity,
-					wake.payload,
-					signal,
-				);
+				let folder: CloudCompanyFolderClient | undefined;
+				const getFolder = (): CloudCompanyFolderClient => {
+					folder ??= new CloudCompanyFolderClient({
+						binding,
+						identity: context.identity,
+						control: this.#paths,
+						bytes: this.#folderBytes(binding, context.identity),
+						...(this.#eventHooks ? { signedHooks: this.#eventHooks } : {}),
+					});
+					return folder;
+				};
+				const usesPrimaryCodexCoding = !isGeminiRun && wake.payload.harness !== "claude-code";
+				const codingStudioVoice =
+					usesPrimaryCodexCoding && !(await hasChatGptPlanDirectory(identityRoot))
+						? new CloudVoiceChannel()
+						: undefined;
+				const [companyInterfaces, rawSurfaceSession] = await Promise.all([
+					this.#loadCompanyInterfacesContext(binding, getFolder, signal),
+					this.#loadSurfaceCodingBinding(binding, context, wake.payload, getFolder, signal, codingStudioVoice),
+				]);
+				const surfaceSession = rawSurfaceSession
+					? {
+							...rawSurfaceSession,
+							...(companyInterfaces ? { companyInterfaces } : {}),
+						}
+					: undefined;
+				let inboxMail: SurfaceInboxMailToolsPort | undefined;
+				if (surfaceSession?.surfaceSlug === "inbox") {
+					const gmailDescriptors = this.#secretBroker
+						? await describeCloudSecretTools(this.#paths, binding, signal)
+								.then((list) => list.filter((descriptor) => descriptor.connectorId === "gmail"))
+								.catch(() => [])
+						: [];
+					inboxMail = {
+						binding,
+						control: this.#paths,
+						...(this.#secretBroker ? { secretBroker: this.#secretBroker, gmailDescriptors } : {}),
+					};
+				}
+				if (this.#coding.supportsFolderWrites) getFolder();
+				const codingFolderSearch = this.#folderSearch
+					? new CloudFolderSearch({
+							socketPath: this.#folderSearch.socketPath,
+							folder: getFolder(),
+							environmentId: context.identity.environmentId,
+						})
+					: undefined;
+				const wantsCodingPictures =
+					(this.#coding.supportsFolderWrites || surfaceSession?.sourceKind === "folder") &&
+					!surfaceSession?.isInternalReconciliation &&
+					surfaceSession?.sourceKind !== "native_ops";
+				const preferredCodingImageModel: CloudRuntimeImageModel | undefined = isCloudRuntimeImageModel(
+					surfaceSession?.imageModel,
+				)
+					? surfaceSession.imageModel
+					: context.imageModel;
+				const codingPictureLane = wantsCodingPictures
+					? await this.#pictureLane({
+							binding,
+							identity: context.identity,
+							identityRoot,
+							preferredModel: preferredCodingImageModel,
+							usesPrimaryCodexSession: usesPrimaryCodexCoding,
+							signal,
+						})
+					: undefined;
+				const attachCodingVoice =
+					codingStudioVoice && surfaceSession?.sourceKind === "folder" && !surfaceSession.isInternalReconciliation
+						? codingStudioVoice
+						: undefined;
 				composition.finish("succeeded", { outputBytes: 0 });
-				return await this.#coding.execute(request, identityRoot, signal, {
-					binding,
-					identity: context.identity,
-					wake,
-					observability,
-					...(surfaceSession ? { surfaceSession } : {}),
-				});
+				try {
+					return await this.#coding.execute(request, identityRoot, signal, {
+						binding,
+						identity: context.identity,
+						wake,
+						observability,
+						...(folder ? { folder } : {}),
+						...(companyInterfaces ? { companyInterfaces } : {}),
+						...(codingFolderSearch ? { folderSearch: codingFolderSearch } : {}),
+						...(this.#companyData ? { companyData: this.#companyData } : {}),
+						...(inboxMail ? { inboxMail } : {}),
+						...(surfaceSession ? { surfaceSession } : {}),
+						...(attachCodingVoice ? { voice: attachCodingVoice } : {}),
+						...(codingPictureLane?.channel
+							? {
+									pictures: codingPictureLane.channel,
+									attachPicturesToCodex: codingPictureLane.attachToCodex,
+								}
+							: {}),
+					});
+				} finally {
+					codingFolderSearch?.close();
+					await codingPictureLane?.close();
+				}
 			}
 			// A plain worker Claude Code does (20260930770000) is never a Codex turn: its run is the Claude Code worker's own
 			// composition (slice C4c), in its own stage. A node without it refuses the run, and nothing runs on Codex.
@@ -737,35 +843,28 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 				runId: binding.runId,
 				agentFolder: cloudAgentFolder(context.identity.companyId, context.identity.staffAgentId, agentFolders),
 			});
-			// Summary trees (RUNTIME-AGENT-MEMORY-TREE.md §5.3, M1b-4a, M4c): an agent's run on a post in a conversation,
-			// its own thread or a group chat it is in, may see the primary view of that conversation, with the branches
-			// (§5.5, its other conversations), instead of the history before it. The host call answers whether it does
-			// (only a run recorded in the Shared context beta has one, 20260930508000); a run that has the view has zoom
-			// and the conversation's prompt cache key (§6.2). A worker is not one; it gets its parent's view (W4).
-			const memoryTree =
-				!isGeminiRun &&
-				context.identity.audienceKind === "company" &&
-				context.identity.sessionId !== null &&
-				cloudWakeIsConversationPost(wake) &&
-				!cloudWorkerToolFilter(wake).isWorker;
-			// Such a run writes its conversation's tree too (§5.4, §7.1, M1b-4b-3), through the compactor its Codex session
-			// answers: the writer reads the conversation and its tree now, alongside the reads below, so the catalog offers
-			// zoom to a run that has the view; it settles the tree at the opening and closes it after the agent's turn.
-			// The tree shares the run's compactor lane with the run's log (below).
 			const compactor = new MemoryCompactChannel();
 			const lane = new MemoryCompactLane();
-			const lines = memoryTree
-				? new CloudConversationLines({
-						control: this.#paths,
-						binding,
-						folder: folder.client,
-						call: compactor.call,
-						lane,
-						record: memoryCompactionRecorder(this.#paths, binding),
-					})
-				: undefined;
-			const viewedRequest = lines ? lines.open(signal) : Promise.resolve(false);
-			viewedRequest.catch(() => undefined);
+			let connectorEffects: ReturnType<typeof cloudConnectorEffects> = new Map();
+			const offlineShells = new Set<string>();
+			// WHY: Overlap vault key fetch with Wave 2 folder/context reads.
+			const geminiKeyRequest =
+				context.gemini && this.#geminiKeys
+					? openGeminiKeyForRun(
+							this.#geminiKeys,
+							{
+								leaseId: binding.leaseId,
+								runId: binding.runId,
+								jobId: binding.jobId,
+								runnerId: binding.runnerId,
+								assignmentId: binding.assignmentId,
+								credentialCapsuleId: binding.credentialCapsuleId,
+								computeIdentityId: binding.computeIdentityId,
+							},
+							signal,
+						)
+					: undefined;
+			geminiKeyRequest?.catch(() => undefined);
 			const composeContext = async () => {
 				presence = this.#presenceFactory?.(binding, context.identity, signal);
 				// Only a typed, cloud-authorized file event selects an initial path.
@@ -776,10 +875,12 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 				const firstChange = Array.isArray(changes)
 					? (changes[0] as Record<string, unknown> | undefined)
 					: undefined;
-				const initialPresence =
+				// WHY: Presence observation does not gate Wave 2 reads; run it concurrently and collect with the rest.
+				const initialPresenceRequest =
 					typeof firstChange?.path === "string"
-						? await observeCloudCompanyPathPresence(presence, firstChange.path, "object", "reading", signal)
-						: undefined;
+						? observeCloudCompanyPathPresence(presence, firstChange.path, "object", "reading", signal)
+						: Promise.resolve(undefined);
+				initialPresenceRequest.catch(() => undefined);
 				const gateway = new CloudCompanyPathGateway({
 					binding,
 					identity: context.identity,
@@ -866,10 +967,10 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 						return unavailableCloudAgentSkills(cloudRuntimeErrorCategory(error, signal));
 					}),
 					readCloudAgentHeadVision(notebooks.composition, signal),
-					readCloudAgentHeadReading(notebooks.composition, signal),
+					this.#surfaceFirst ? Promise.resolve(null) : readCloudAgentHeadReading(notebooks.composition, signal),
 				]);
 				return {
-					initialPresence,
+					initialPresence: await initialPresenceRequest,
 					gateway,
 					memory,
 					skills,
@@ -883,6 +984,56 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			};
 			const contextPromise = composeContext();
 			contextPromise.catch(() => undefined);
+			// WHY: Overlap tool-authority open and run-log open with Wave 2 folder/context reads.
+			prefetchAbort = new AbortController();
+			const runSignal = AbortSignal.any([signal, prefetchAbort.signal]);
+			const prefetchedRun = CloudNativeToolRun.open(
+				binding,
+				this.#control,
+				runSignal,
+				NATIVE_AUTHORITY_LEASE_SECONDS * 1000,
+			);
+			prefetchedRun.then(
+				(openedRun) => {
+					if (prefetchAbort?.signal.aborted) openedRun.close();
+					else prefetchedRunHandle = openedRun;
+				},
+				() => undefined,
+			);
+			const prefetchedLog = prefetchedRun.then((openedRun) => {
+				if (
+					Object.entries(context.identity).some(
+						([key, value]) => openedRun.identity[key as keyof typeof openedRun.identity] !== value,
+					)
+				)
+					throw new Error("Cloud context identity changed before execution");
+				return openCloudRunLog({
+					resume: new CloudRunResumeRpc({ run: openedRun, control: this.#paths }),
+					folder: new CloudRunLogCompanyFolder({
+						environmentId: openedRun.identity.environmentId,
+						runId: binding.runId,
+						folder: folder.client,
+						control: this.#paths,
+					}),
+					log: {
+						runId: binding.runId,
+						protection: new CloudRunLogRpcProtection({
+							environmentId: openedRun.identity.environmentId,
+							jobId: binding.jobId,
+							runId: binding.runId,
+							call: (method, argumentsValue, requestSignal) =>
+								this.#paths.call(method, argumentsValue, requestSignal),
+						}),
+						signal: openedRun.signal,
+						// WHY: Strictly read-only parallelRead actions never mutate state and skip run-log precommit barriers.
+						effectful: (tool, parsed) =>
+							!isCloudParallelReadCall(tool, parsed) &&
+							cloudActionEffect(tool, parsed, connectorEffects, offlineShells) !== "read",
+					},
+					lines: { call: compactor.call, lane },
+				});
+			});
+			prefetchedLog.catch(() => undefined);
 			const machinesAvailable = await machinesRequest;
 			stage = "codex-home";
 			const home = await homeRequest;
@@ -903,16 +1054,30 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 				throw error;
 			});
 			const connectorDescriptors = await connectorTools();
-			const viewed = await viewedRequest;
 			signal.throwIfAborted();
 			// The run's work log (RUNTIME-AGENT-MEMORY-TREE.md §4.5, W1c-3), opened with its tools: its step lines build
 			// in the run's compactor lane, on threads this run's Codex session answers (§7.1), and its work composer
 			// serves the agent's requests from then on (§5.7). A run without a log sends each request as Codex built it,
 			// with only its receipts' work message added on a resumed attempt (20260930539000).
+			const promptCacheRole = cloudWorkerToolFilter(wake).isWorker ? "worker" : context.agentKind;
+			const promptCacheKeyFor = (model: string): string =>
+				cloudNativePromptCacheKey(
+					"company",
+					context.identity.companyId,
+					context.identity.staffAgentId,
+					context.identity.audienceKind,
+					context.identity.audienceUserId ?? "",
+					promptCacheRole,
+					model,
+				);
 			let runWork: CloudCodexContextComposer | undefined;
-			const composeRun: CloudCodexContextComposer = (request, composeSignal) =>
-				runWork ? runWork(request, composeSignal) : cloudNativeContextIdentity(request);
-			const connectorEffects = cloudConnectorEffects(connectorDescriptors);
+			const composeRun: CloudCodexContextComposer = async (request, composeSignal) => {
+				const composed = runWork ? await runWork(request, composeSignal) : cloudNativeContextIdentity(request);
+				return composed.promptCacheKey === undefined
+					? { ...composed, promptCacheKey: promptCacheKeyFor(request.model) }
+					: composed;
+			};
+			connectorEffects = cloudConnectorEffects(connectorDescriptors);
 			// The run's admission (contract §6, M1b-4b-3), before any provider work: its binary, bundle, reasoning policy
 			// and exact tool catalog. The opening binds its context to it once composed.
 			let admitted: Record<string, unknown> | undefined;
@@ -925,17 +1090,6 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 				stage = "prompt-composition";
 				let composed: CloudCodexOpening & { contextSha256: string; contextBytes: number };
 				try {
-					const wait = lines && viewed ? await lines.settle(openingSignal) : { waitMs: 0, waitedLines: 0 };
-					// A failed view keeps the history. Zoom stays: the catalog was admitted with it.
-					const view = viewed
-						? await memoryComposeView(this.#paths, binding, openingSignal).catch((error) => {
-								if (!openingSignal.aborted)
-									console.error(
-										`Memory view was not composed (${cloudRuntimeErrorCategory(error, openingSignal)})`,
-									);
-								return null;
-							})
-						: null;
 					openingSignal.throwIfAborted();
 					// The head (vision, job description, notebook facts) and the views hold text members and agents wrote: a
 					// webhook signing secret is cut out of them before they are hashed, recorded or shown, as the tool boundary
@@ -948,8 +1102,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 					requestSources = request.flatMap((entry) => [entry.input, ...(entry.question ? [entry.question] : [])]);
 					// The same source, shown further: read_context admits it by its id and hash, as before.
 					const continuation = await continuationShown;
-					// The primary view (§5.3) goes after the head; the context message keeps the history after it.
-					const views = redactCloudWebhookSecrets(view?.views ?? "");
+					const views = "";
 					// What the instructions are composed for: the run's tools and whether the vision is agreed (T3-2).
 					if (!offeredTools) throw new Error("The run's tools were not made before its opening");
 					const parts = {
@@ -969,7 +1122,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 						skills,
 						proposals?.context,
 						head,
-						view?.tree,
+						undefined,
 						request,
 						updates,
 						senses,
@@ -980,58 +1133,16 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 					const contextBytes = Buffer.byteLength(text);
 					composition.finish("succeeded", { outputBytes: contextBytes });
 					const contextSha256 = createHash("sha256").update(text).digest("hex");
-					// What composition read from the folder is released under the composed context before any model request,
-					// with the paths of the proposals it shows (P40b).
-					// So are the summary lines the view and the branches show, and the run's first request is recorded with
-					// the settle's wait (§13). A failed release fails the run. A failed record leaves it without the answer,
-					// the view reference (W4a-1), which is for the workers the run dispatches (W4b).
-					await Promise.all([
-						notebooks.releaseComposition(contextSha256, openingSignal, [
-							...(proposals?.reads ?? []),
-							...(updates ? (platformUpdates?.reads ?? []) : []),
-						]),
-						...(view
-							? [
-									memoryCommitView(
-										this.#paths,
-										binding,
-										view,
-										{
-											contextSha256,
-											headBytes: Buffer.byteLength(head.text),
-											stablePrefixSha256: createHash("sha256")
-												.update(
-													cloudNativeStableInstructions(
-														context,
-														parts,
-														cloudWorkerToolFilter(wake).isWorker,
-													),
-												)
-												.digest("hex"),
-										},
-										wait,
-										openingSignal,
-									),
-								]
-							: []),
+					await notebooks.releaseComposition(contextSha256, openingSignal, [
+						...(proposals?.reads ?? []),
+						...(updates ? (platformUpdates?.reads ?? []) : []),
 					]);
 					composed = {
 						prompt,
 						runtimeInstructions: compileCloudNativeCompanyInstructions(context, wake, parts),
 						// The tool-result rules stand inside them, after the company's files (track 3, T3-3).
 						resultRulesInside: true,
-						// Every request of a run with the view shares its conversation's cache key (§6.2).
-						composeContext:
-							view && context.identity.sessionId !== null
-								? memoryCacheKeyComposer(
-										memoryPromptCacheKey({
-											payerLoginConnectionId: context.identity.providerConnectionId,
-											agentId: context.identity.staffAgentId,
-											conversationId: context.identity.sessionId,
-										}),
-										composeRun,
-									)
-								: composeRun,
+						composeContext: composeRun,
 						contextSha256,
 						contextBytes,
 					};
@@ -1198,21 +1309,11 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 					return { kind: "text", value: text, completesTurn: true };
 				},
 			};
+			let pictureLane: ResolvedRunPictureLane | undefined;
 			try {
 				stage = "native-tools";
-				// Whether the run had a machine, whose changes are noted after it (Interfaces I10, below).
-				let machine = false;
-				// The run's own offline commands (F3 4d): its computer tools add each one it starts, and its action review
-				// lets input to them through as it lets their start through.
-				const offlineShells = new Set<string>();
 				// A worker's report, once the folder saved it: its run's closing act (turnCorrection, below).
 				let workerReported = false;
-				// Pictures are made on the run's own Codex sign-in (cloud-picture-channel.ts), which a run on a member's
-				// ChatGPT plan has not: it gets no picture lane and is not offered make_picture. Its identity root says so, as
-				// the session reads it.
-				const pictures =
-					isGeminiRun || (await chatGptPlanRun(identityRoot)) ? undefined : new CloudPictureChannel();
-				const voice = pictures ? new CloudVoiceChannel() : undefined;
 				let geminiSession:
 					| {
 							readonly model: NonNullable<CloudNativeCompanyContext["gemini"]>["model"];
@@ -1234,23 +1335,11 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 					  }
 					| undefined;
 				if (context.gemini) {
-					if (!this.#geminiKeys)
+					if (!geminiKeyRequest)
 						throw new Error(
 							"Gemini 4 Neon conversations require the company vault, which this host does not carry; nothing ran on Codex",
 						);
-					const openedKey = await openGeminiKeyForRun(
-						this.#geminiKeys,
-						{
-							leaseId: binding.leaseId,
-							runId: binding.runId,
-							jobId: binding.jobId,
-							runnerId: binding.runnerId,
-							assignmentId: binding.assignmentId,
-							credentialCapsuleId: binding.credentialCapsuleId,
-							computeIdentityId: binding.computeIdentityId,
-						},
-						signal,
-					);
+					const openedKey = await geminiKeyRequest;
 					if (openedKey.state === "refused") {
 						if (openedKey.reason === "CAP_REACHED") {
 							throw tagNativeRuntimeFailure(
@@ -1295,11 +1384,26 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 						},
 					};
 				}
+				pictureLane = await this.#pictureLane({
+					binding,
+					identity: context.identity,
+					identityRoot,
+					preferredModel: context.imageModel,
+					usesPrimaryCodexSession: !isGeminiRun,
+					...(geminiSession ? { existingGeminiApiKey: geminiSession.apiKey } : {}),
+					geminiFallbackAllowed: isGeminiRun,
+					signal,
+				});
+				const pictures = pictureLane.channel;
+				const voice =
+					!isGeminiRun && !(await hasChatGptPlanDirectory(identityRoot)) ? new CloudVoiceChannel() : undefined;
+				prefetchedRunAdopted = true;
 				const result = await runCloudNativeRunToolSession({
 					observability,
 					binding,
 					serviceTier,
 					controlPlane: this.#control,
+					prefetchedRun,
 					...(geminiSession ? { gemini: geminiSession } : {}),
 					beginExecution: async (specification, requestSignal) => {
 						const toolCatalogText = cloudToolJsonText(specification, CLOUD_NATIVE_TOOL_CATALOG_BYTES);
@@ -1335,9 +1439,8 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 					opening,
 					// The compactor serves the run's log too; the conversation's lines close after the agent's turn.
 					compactor,
-					...(pictures ? { pictures } : {}),
+					...(pictures && pictureLane.attachToCodex ? { pictures } : {}),
 					...(voice ? { voice } : {}),
-					...(lines && viewed ? { closing: (closingSignal) => lines.close(closingSignal) } : {}),
 					// The turn completed: when it left the run's closing act undone (its final send, a worker's report, a
 					// dynamic routine's decision), the model is told so in one more turn, once. What that turn leaves undone
 					// fails the run as before (mouth.finish below; the kernel, for a report or a decision).
@@ -1445,36 +1548,12 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 						// Before any provider request: a resumed attempt reads its earlier work first (W5b-2), or, in Agent
 						// notebooks, the run's receipts (20260930539000). The log steps a call as auto-review classifies
 						// it. A log made once and no longer there ends the run, as it does mid-run.
-						const opened = await openCloudRunLog({
-							resume: new CloudRunResumeRpc({ run, control: this.#paths }),
-							folder: new CloudRunLogCompanyFolder({
-								environmentId: identity.environmentId,
-								runId: binding.runId,
-								folder: folder.client,
-								control: this.#paths,
-							}),
-							log: {
-								runId: binding.runId,
-								protection: new CloudRunLogRpcProtection({
-									environmentId: identity.environmentId,
-									jobId: binding.jobId,
-									runId: binding.runId,
-									call: (method, argumentsValue, requestSignal) =>
-										this.#paths.call(method, argumentsValue, requestSignal),
-								}),
-								signal: run.signal,
-								effectful: (tool, parsed) =>
-									cloudActionEffect(tool, parsed, connectorEffects, offlineShells) !== "read",
-							},
-							lines: { call: compactor.call, lane },
-						}).catch((error: unknown) => {
+						const opened = await prefetchedLog.catch((error: unknown) => {
 							throw error instanceof CloudRunLogGone
 								? tagNativeRuntimeFailure(error, "native-tools", "authority_unavailable")
 								: error;
 						});
 						runWork = opened?.composeContext;
-						const computer = await this.#computerSession?.(run, operations, { offlineShells });
-						if (computer) machine = true;
 						// The node's folder search (F3, "Light threads"): a run on a host that has it. A worker gets it
 						// too: it only reads.
 						const folderSearch = this.#folderSearch
@@ -1496,14 +1575,15 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 								? this.#machines(binding)
 								: undefined;
 						const surfaceFilePolicy: SurfaceFilePolicy | undefined =
-							this.#surfaceFirst && !work.isWorker && identity.audienceKind === "company"
-								? {
-										mode: "cofounder",
-										allowExplicitMemberDoc: memberExplicitlyRequestedDocument(context, wake),
-									}
+							this.#surfaceFirst && identity.audienceKind === "company"
+								? work.isWorker
+									? { mode: "worker" }
+									: {
+											mode: "cofounder",
+											allowExplicitMemberDoc: memberExplicitlyRequestedDocument(context, wake),
+										}
 								: undefined;
 						const runTools: CloudNativeTool[] = [
-							...(computer?.tools ?? []),
 							// A run's file tools act through the folder core with its own authority (P19), and so do the
 							// tools that read and write its interfaces and tables (Interfaces I8a, I8b).
 							...[
@@ -1572,7 +1652,6 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 									})
 								: []),
 							cloudCompanyContextTool(context, binding, this.#paths, () => requestSources),
-							...(viewed ? [memoryZoomTool(binding, identity, this.#paths)] : []),
 							// A worker has no outbound effects: no mouth, no connectors.
 							...(this.#secretBroker && !work.isWorker
 								? cloudSecretTools({
@@ -1675,8 +1754,9 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 										...(context.agentKind === "cofounder" && identity.audienceKind === "company"
 											? [cloudRecordReflectionTool({ folder: folder.client, operations, identity })]
 											: []),
-										// The company's reading of itself (20260930766000): the Co-Founder keeps it, in its company runs.
-										...(context.agentKind === "cofounder" && identity.audienceKind === "company"
+										...(context.agentKind === "cofounder" &&
+										identity.audienceKind === "company" &&
+										!this.#surfaceFirst
 											? [
 													cloudReadingTool(
 														identity,
@@ -1805,6 +1885,24 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 																toolContext,
 															),
 													}),
+													...(this.#surfaceTools.steerSurfaceSession
+														? [
+																createSteerSurfaceSessionTool({
+																	steerSurfaceSession: (steerRequest, toolContext) =>
+																		this.#surfaceTools!.steerSurfaceSession!(
+																			{
+																				...steerRequest,
+																				originLabel:
+																					steerRequest.originLabel ??
+																					(context.agentKind === "cofounder"
+																						? "Co-Founder"
+																						: context.agent.name),
+																			},
+																			toolContext,
+																		),
+																}),
+															]
+														: []),
 													...(this.#surfaceTools.manageAutomation
 														? [
 																createManageSurfaceAutomationTool(identity.companyId, {
@@ -1842,8 +1940,6 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 						// on demand, and more_tools, which tells it where those are.
 						offeredTools = new Set(offered.tools.map((tool) => tool.name));
 						return {
-							captures: computer?.captures,
-							folderReports: computer?.folderReports,
 							tools: offered.tools,
 							deferred: offered.deferred,
 							assertContext: (requestSignal, timeoutMs) =>
@@ -1853,28 +1949,16 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 								gateway.recordContextView(frame, outputs, requestSignal),
 							fenceContextView: (frame, outputs, requestSignal) =>
 								gateway.fenceContextView(frame, outputs, requestSignal),
-							...(computer || folderSearch
+							...(folderSearch
 								? {
 										close: async () => {
-											folderSearch?.close();
-											await computer?.close();
+											folderSearch.close();
 										},
 									}
 								: {}),
 							...(opened?.log ? { runLog: { log: opened.log, lines: opened.lines } } : {}),
 						};
 					},
-				}).finally(async () => {
-					// What the run's machine saved under QorperaOS/interfaces/ or QorperaOS/tables/ (its shell, its screen)
-					// shows in its conversation with Undo, as a tool's change does (Interfaces I10): SQL notes each of the run's
-					// commits there once, now that the machine is closed. A note that fails leaves the change without its line;
-					// the run's outcome stands.
-					if (machine && context.identity.sessionId !== null)
-						await folder.client.noteInterfaceChanges(signal).catch((error: unknown) => {
-							console.error(
-								`The run's interface changes were not noted (${cloudRuntimeErrorCategory(error, signal)})`,
-							);
-						});
 				});
 				// The provider failed the turn after the run's answer: the run is delivered, and what it met is still the
 				// login's to know, as for a failed run (contract 17; the 2026-11-13 amendment). Recorded first, so nothing
@@ -1886,9 +1970,11 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 					this.#rememberSpareEffort(identityRoot, {
 						reasoningEffort: context.identity.reasoningEffort,
 						serviceTier,
+						home: Boolean(home && this.#homeChannel),
 					});
 				return { providerSessionId: result.providerSessionId, delivery };
 			} finally {
+				await pictureLane?.close();
 				await mouth.close();
 			}
 		} catch (error) {
@@ -1905,6 +1991,10 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			}
 			throw tagNativeRuntimeFailure(error, stage, cloudRuntimeErrorCategory(error, signal));
 		} finally {
+			if (!prefetchedRunAdopted) {
+				prefetchAbort?.abort();
+				prefetchedRunHandle?.close();
+			}
 			await presence?.close().catch(() => undefined);
 			await observability.close();
 		}
@@ -2045,16 +2135,167 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			timeoutMs: this.#timeoutMs,
 		});
 		if (usageSignal) await this.#recordUsageSignalKind(binding, usageSignal);
-		this.#rememberSpareEffort(identityRoot, { reasoningEffort: identity.reasoningEffort, serviceTier });
+		this.#rememberSpareEffort(identityRoot, {
+			reasoningEffort: identity.reasoningEffort,
+			serviceTier,
+			home: false,
+		});
 		return { providerSessionId: result.providerSessionId, delivery: { messageCount: 0, finalMessageId: null } };
+	}
+
+	#studioNarratePort(
+		binding: CloudNativeToolBinding,
+		folderClient: CloudCompanyFolderClient,
+		signal: AbortSignal,
+		existingGeminiApiKey?: string,
+		studioVoice?: CloudVoiceChannel,
+	) {
+		let cachedVoiceKey: Promise<string> | null = null;
+		let voiceCapReached: { readonly monthlyCapCents: number | null; readonly monthSpendMicrodollars: number } | null =
+			null;
+		const openVoiceApiKey = async (): Promise<string> => {
+			if (voiceCapReached) {
+				throw new GeminiCapReachedError(
+					voiceCapReached.monthlyCapCents ?? 0,
+					voiceCapReached.monthSpendMicrodollars,
+				);
+			}
+			if (existingGeminiApiKey) return existingGeminiApiKey;
+			if (!cachedVoiceKey) {
+				const geminiKeys = this.#geminiKeys;
+				if (!geminiKeys) throw new GeminiKeyRevokedError();
+				cachedVoiceKey = openGeminiKeyForRun(
+					geminiKeys,
+					{
+						leaseId: binding.leaseId,
+						runId: binding.runId,
+						jobId: binding.jobId,
+						runnerId: binding.runnerId,
+						assignmentId: binding.assignmentId,
+						credentialCapsuleId: binding.credentialCapsuleId,
+						computeIdentityId: binding.computeIdentityId,
+					},
+					signal,
+				).then(
+					(opened) => {
+						if (opened.state === "refused") {
+							cachedVoiceKey = null;
+							if (opened.reason === "CAP_REACHED") {
+								voiceCapReached = {
+									monthlyCapCents: opened.monthlyCapCents,
+									monthSpendMicrodollars: opened.monthSpendMicrodollars,
+								};
+								throw new GeminiCapReachedError(opened.monthlyCapCents, opened.monthSpendMicrodollars);
+							}
+							throw new GeminiKeyRevokedError();
+						}
+						return opened.apiKey;
+					},
+					(error) => {
+						cachedVoiceKey = null;
+						if (signal.aborted) throw error;
+						if (error instanceof Error && /refused the Gemini key/i.test(error.message)) {
+							throw new GeminiKeyRevokedError();
+						}
+						throw error;
+					},
+				);
+			}
+			return cachedVoiceKey;
+		};
+		return {
+			stageBytes: async (bytes: Uint8Array, mediaType: string, reqSignal: AbortSignal) => {
+				const ref = await folderClient.stageBytes(bytes, mediaType, reqSignal);
+				return {
+					manifestSha256: ref.manifestSha256,
+					fileSha256: ref.fileSha256,
+					bytes: ref.bytes,
+					mediaType: ref.mediaType,
+				};
+			},
+			synthesizeGemini: async ({
+				model,
+				voiceName: ttsVoice,
+				text,
+				signal: reqSignal,
+			}: {
+				readonly model: Parameters<typeof synthesizeGeminiSpeech>[0]["model"];
+				readonly voiceName: Parameters<typeof synthesizeGeminiSpeech>[0]["voiceName"];
+				readonly text: string;
+				readonly signal: AbortSignal;
+			}) => {
+				if (voiceCapReached) {
+					throw new GeminiCapReachedError(
+						voiceCapReached.monthlyCapCents ?? 0,
+						voiceCapReached.monthSpendMicrodollars,
+					);
+				}
+				const apiKey = await openVoiceApiKey();
+				reqSignal.throwIfAborted();
+				let speech: Awaited<ReturnType<typeof synthesizeGeminiSpeech>>;
+				try {
+					speech = await synthesizeGeminiSpeech({
+						apiKey,
+						model,
+						voiceName: ttsVoice,
+						text,
+						...(this.#geminiApiBaseUrl ? { apiBaseUrl: this.#geminiApiBaseUrl } : {}),
+						...(this.#geminiAllowLoopback ? { allowLoopback: true } : {}),
+						...(this.#geminiFetch ? { fetcher: this.#geminiFetch } : {}),
+						signal: reqSignal,
+					});
+				} catch (error) {
+					if (error instanceof GeminiProviderError && error.code === "key_rejected") {
+						throw new GeminiKeyRevokedError();
+					}
+					throw error;
+				}
+				const recorded = (await this.#paths.call(
+					"qorpera_record_gemini_voice_usage",
+					{ p_binding: binding, p_model: model, p_usage: speech.usage },
+					signal,
+				)) as {
+					monthSpendMicrodollars?: unknown;
+					monthlyCapCents?: unknown;
+					capReached?: unknown;
+				} | null;
+				if (recorded?.capReached === true) {
+					voiceCapReached = {
+						monthlyCapCents: typeof recorded.monthlyCapCents === "number" ? recorded.monthlyCapCents : null,
+						monthSpendMicrodollars:
+							typeof recorded.monthSpendMicrodollars === "number" ? recorded.monthSpendMicrodollars : 0,
+					};
+				}
+				return speech;
+			},
+			...(studioVoice ? { voiceChannel: studioVoice } : {}),
+		};
+	}
+
+	async #loadCompanyInterfacesContext(
+		binding: CloudNativeToolBinding,
+		getFolder: () => CloudCompanyFolderClient,
+		signal: AbortSignal,
+	): Promise<CompanyInterfacesContext | null> {
+		let raw: unknown;
+		try {
+			raw = await this.#paths.call("qorpera_native_list_company_interfaces", { p_binding: binding }, signal);
+		} catch (error) {
+			if (signal.aborted) throw error;
+			return null;
+		}
+		return loadCompanyInterfacesContext(raw, getFolder, signal);
 	}
 
 	async #loadSurfaceCodingBinding(
 		binding: CloudNativeToolBinding,
-		identity: CloudNativeToolIdentity,
+		context: CloudNativeCompanyContext,
 		payload: Record<string, unknown>,
+		getFolder: () => CloudCompanyFolderClient,
 		signal: AbortSignal,
+		studioVoice?: CloudVoiceChannel,
 	): Promise<SurfaceCodingTurnBinding | undefined> {
+		const identity = context.identity;
 		const rawSurface = payload.surfaceSession;
 		if (!rawSurface || typeof rawSurface !== "object" || Array.isArray(rawSurface)) return undefined;
 		const surfaceRef = rawSurface as Record<string, unknown>;
@@ -2077,19 +2318,70 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			typeof sessionTurnRaw.surfaceTitle === "string" && sessionTurnRaw.surfaceTitle.trim()
 				? sessionTurnRaw.surfaceTitle.trim()
 				: surfaceSlug;
+		const rawSourceKind = sessionTurnRaw.sourceKind ?? surfaceRef.sourceKind;
+		const sourceKind: SurfaceSourceKind =
+			rawSourceKind === "folder" || rawSourceKind === "native_ops" || rawSourceKind === "code_repo"
+				? rawSourceKind
+				: typeof sessionTurnRaw.repositoryKey === "string" && sessionTurnRaw.repositoryKey.trim()
+					? "code_repo"
+					: sessionTurnRaw.surfaceArchetype === "ops"
+						? "native_ops"
+						: "folder";
 		const conflictPaths = Array.isArray(sessionTurnRaw.conflictPaths)
 			? sessionTurnRaw.conflictPaths.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
 			: [];
-		const folderClient = new CloudCompanyFolderClient({
-			binding,
-			identity,
-			control: this.#paths,
-			bytes: this.#folderBytes(binding, identity),
-			...(this.#eventHooks ? { signedHooks: this.#eventHooks } : {}),
-		});
-		const readBrief = async (): Promise<string | null> => {
+		const productFolderRoots = Array.isArray(sessionTurnRaw.productFolderRoots)
+			? sessionTurnRaw.productFolderRoots.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+			: [];
+		const conflictDetails = parseSurfaceConflictDetails(sessionTurnRaw.conflictDetails);
+		const openChanges = parseSurfaceTurnOpenChanges(sessionTurnRaw.openChanges);
+		const resolvedChanges = parseSurfaceTurnResolvedChanges(sessionTurnRaw.resolvedChanges);
+		const previewContext = parseSurfacePreviewContext(sessionTurnRaw.previewContext);
+		const sessionOpenChanges = parseSurfaceSessionOpenChanges(sessionTurnRaw.sessionOpenChanges);
+		const replyChangeId =
+			typeof sessionTurnRaw.replyChangeId === "string" && sessionTurnRaw.replyChangeId.trim()
+				? sessionTurnRaw.replyChangeId.trim()
+				: null;
+		const originRefRec =
+			sessionTurnRaw.originRef &&
+			typeof sessionTurnRaw.originRef === "object" &&
+			!Array.isArray(sessionTurnRaw.originRef)
+				? (sessionTurnRaw.originRef as Record<string, unknown>)
+				: null;
+		const chainMode = originRefRec?.chainMode === true;
+		const omittedBaseChanges = parseSurfaceOmittedBaseChanges(originRefRec?.omittedBaseChanges);
+		const surfaceArchetype = surfaceArchetypeOf(sessionTurnRaw.surfaceArchetype);
+		const openLayoutOps = openSurfaceLayoutOps(sessionTurnRaw.openLayoutOps);
+		const mainSha = typeof sessionTurnRaw.mainSha === "string" ? sessionTurnRaw.mainSha : null;
+		const branchHeadSha = typeof sessionTurnRaw.branchHeadSha === "string" ? sessionTurnRaw.branchHeadSha : null;
+		const voiceModel =
+			typeof sessionTurnRaw.voiceModel === "string" && sessionTurnRaw.voiceModel.trim()
+				? sessionTurnRaw.voiceModel.trim()
+				: null;
+		const voiceName =
+			typeof sessionTurnRaw.voiceName === "string" && sessionTurnRaw.voiceName.trim()
+				? sessionTurnRaw.voiceName.trim()
+				: null;
+		const imageModel =
+			typeof sessionTurnRaw.imageModel === "string" && sessionTurnRaw.imageModel.trim()
+				? sessionTurnRaw.imageModel.trim()
+				: null;
+		const openScenesOps: StudioPatchOp[] = [];
+		if (Array.isArray(sessionTurnRaw.openScenesOps)) {
+			for (const entry of sessionTurnRaw.openScenesOps) {
+				if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+				const rec = entry as Record<string, unknown>;
+				if (rec.op === "write_text" && typeof rec.path === "string" && typeof rec.content === "string") {
+					openScenesOps.push({ op: "write_text", path: rec.path, content: rec.content });
+				} else if (rec.op === "delete" && typeof rec.path === "string") {
+					openScenesOps.push({ op: "delete", path: rec.path });
+				}
+			}
+		}
+		const folderClient = getFolder();
+		const readOptionalText = async (path: string): Promise<string | null> => {
 			try {
-				const found = await folderClient.readText(`QorperaOS/surfaces/${surfaceSlug}/brief.md`, 16_384, signal);
+				const found = await folderClient.readText(path, 16_384, signal);
 				const text = found?.text.trim();
 				return text ? text : null;
 			} catch (error) {
@@ -2097,31 +2389,69 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 				return null;
 			}
 		};
-		const [briefMarkdown, identityContext, sharedSnapshot, memberImages] = await Promise.all([
-			readBrief(),
-			loadSurfaceIdentityContext(folderClient, signal).catch((error) => {
-				if (signal.aborted) throw error;
-				return null;
-			}),
-			loadSurfaceSharedAssets(folderClient, signal).catch((error) => {
+		// WHY: loadSurfaceSharedAssets already reads brief.md, voice.md, and tokens.json; derive identityContext instead of reading them twice.
+		const [briefMarkdown, sharedSnapshot, memberImages] = await Promise.all([
+			readOptionalText(`QorperaOS/surfaces/${surfaceSlug}/brief.md`),
+			loadSurfaceSharedAssets(folderClient, signal, productFolderRoots).catch((error) => {
 				if (signal.aborted) throw error;
 				return null;
 			}),
 			this.#surfaceMemberImages(identity.companyId, sessionId, leaseToken, signal),
 		]);
+		const identityContext =
+			surfaceSlug !== "identity" &&
+			sharedSnapshot &&
+			(sharedSnapshot.briefMarkdown || sharedSnapshot.voiceSummary || sharedSnapshot.tokensJson)
+				? {
+						briefMarkdown: sharedSnapshot.briefMarkdown,
+						voiceSummary: sharedSnapshot.voiceSummary,
+						tokensJson: sharedSnapshot.tokensJson,
+					}
+				: null;
+		const stagedNotePaths = new Set<string>();
 		const surfaceTools = createControlPlaneSurfaceToolsPort(this.#paths, {
 			leaseToken,
 			deferSessionCompletion: true,
+			onNotePaths: (paths) => {
+				for (const path of paths) stagedNotePaths.add(path);
+			},
 		});
 		const pointToChangeTarget = extractPointToChangeTarget(sessionTurnRaw.originRef ?? null);
+		const agentFolders = cloudAgentFolderPlace(context);
+		const notebooks = new CloudFolderNotebooks({
+			folder: folderClient,
+			runId: binding.runId,
+			agentFolder: cloudAgentFolder(identity.companyId, identity.staffAgentId, agentFolders),
+		});
+		const narratePort =
+			sourceKind === "folder"
+				? this.#studioNarratePort(binding, folderClient, signal, undefined, studioVoice)
+				: undefined;
 		return {
 			sessionId,
 			surfaceSlug,
 			surfaceTitle,
+			sourceKind,
+			...(typeof sessionTurnRaw.surfaceKind === "string" ? { surfaceKind: sessionTurnRaw.surfaceKind } : {}),
+			...(typeof sessionTurnRaw.surfaceIcon === "string" ? { surfaceIcon: sessionTurnRaw.surfaceIcon } : {}),
+			...(typeof sessionTurnRaw.surfaceIsGlobal === "boolean"
+				? { surfaceIsGlobal: sessionTurnRaw.surfaceIsGlobal }
+				: {}),
+			...(surfaceArchetype ? { surfaceArchetype } : {}),
+			...(openLayoutOps ? { openLayoutOps } : {}),
+			...(openScenesOps.length > 0 ? { openScenesOps } : {}),
+			...(previewContext.previewReconciliations.length > 0
+				? { previewReconciliations: previewContext.previewReconciliations }
+				: {}),
+			isInternalReconciliation: sessionTurnRaw.isInternal === true && sessionTurnRaw.state === "reconciling",
 			briefMarkdown:
 				briefMarkdown ?? (typeof sessionTurnRaw.briefSummary === "string" ? sessionTurnRaw.briefSummary : null),
 			fullPrompt: sessionTurnRaw.prompt,
 			repositoryKey: typeof sessionTurnRaw.repositoryKey === "string" ? sessionTurnRaw.repositoryKey : null,
+			...(typeof sessionTurnRaw.repositorySubpath === "string"
+				? { repositorySubpath: sessionTurnRaw.repositorySubpath }
+				: {}),
+			...(typeof sessionTurnRaw.defaultBranch === "string" ? { defaultBranch: sessionTurnRaw.defaultBranch } : {}),
 			folderRoot: typeof sessionTurnRaw.folderRoot === "string" ? sessionTurnRaw.folderRoot : null,
 			explorationVariantLabel:
 				typeof sessionTurnRaw.explorationVariantLabel === "string" ? sessionTurnRaw.explorationVariantLabel : null,
@@ -2129,7 +2459,32 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			sharedAssets: sharedSnapshot,
 			pointToChangeTarget,
 			conflictPaths,
+			conflictDetails,
+			previewBaseChanges: previewContext.previewBaseChanges,
+			...(sessionOpenChanges.length > 0 ? { sessionOpenChanges } : {}),
+			...(replyChangeId ? { replyChangeId } : {}),
+			chainMode,
+			omittedBaseChanges,
+			mainSha,
+			branchHeadSha,
+			openChanges,
+			resolvedChanges,
+			...(voiceModel ? { voiceModel } : {}),
+			...(voiceName ? { voiceName } : {}),
+			...(imageModel ? { imageModel } : {}),
 			recordChange: surfaceTools.recordChange,
+			publishArtifact: surfaceTools.publishArtifact,
+			reportProgress: surfaceTools.reportProgress,
+			stageSurfacePatch: surfaceTools.stageSurfacePatch,
+			stageSurfaceOpsAction: surfaceTools.stageSurfaceOpsAction,
+			...(narratePort ? { narrateExplainer: narratePort, stageBytes: narratePort.stageBytes } : {}),
+			...(sourceKind === "folder"
+				? {
+						readSkillTools: (operations: CloudNativeToolOperations, runIdentity: CloudNativeToolIdentity) =>
+							notebooks.tools((files) => cloudReadOnlySkillTools(files, runIdentity, agentFolders), operations),
+						getStagedNotePaths: () => [...stagedNotePaths],
+					}
+				: {}),
 			memberImages,
 			viewAttachment: (image, readSignal) => readSurfaceMemberImage(folderClient, image, readSignal),
 		};
@@ -2171,6 +2526,26 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 		const sourceKind = payload.sourceKind as SurfaceSourceKind;
 		const leaseToken = String(payload.leaseToken);
 		// WHY: Read the full prompt, briefSummary, originRef, and conflictPaths via native host call so wake payloads remain well under Postgres's 8192-byte check.
+		// WHY: Start member-images and vault Gemini key fetches concurrently since both depend only on wake/binding fields.
+		const memberImagesRequest = this.#surfaceMemberImages(identity.companyId, sessionId, leaseToken, signal);
+		memberImagesRequest.catch(() => undefined);
+		const geminiKeyRequest =
+			context.gemini && this.#geminiKeys
+				? openGeminiKeyForRun(
+						this.#geminiKeys,
+						{
+							leaseId: binding.leaseId,
+							runId: binding.runId,
+							jobId: binding.jobId,
+							runnerId: binding.runnerId,
+							assignmentId: binding.assignmentId,
+							credentialCapsuleId: binding.credentialCapsuleId,
+							computeIdentityId: binding.computeIdentityId,
+						},
+						signal,
+					)
+				: undefined;
+		geminiKeyRequest?.catch(() => undefined);
 		const sessionTurnRaw = (await this.#paths.call(
 			"qorpera_native_surface_read_session_turn",
 			{
@@ -2190,28 +2565,107 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 		const conflictPaths = Array.isArray(sessionTurnRaw.conflictPaths)
 			? sessionTurnRaw.conflictPaths.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
 			: [];
-		const memberImagesSection = surfaceMemberImagesSection(
-			await this.#surfaceMemberImages(identity.companyId, sessionId, leaseToken, signal),
-			"company_read",
-		);
+		const productFolderRoots = Array.isArray(sessionTurnRaw.productFolderRoots)
+			? sessionTurnRaw.productFolderRoots.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+			: [];
+		const conflictDetails = parseSurfaceConflictDetails(sessionTurnRaw.conflictDetails);
+		const openChanges = parseSurfaceTurnOpenChanges(sessionTurnRaw.openChanges);
+		const resolvedChanges = parseSurfaceTurnResolvedChanges(sessionTurnRaw.resolvedChanges);
+		const previewContext = parseSurfacePreviewContext(sessionTurnRaw.previewContext);
+		const sessionOpenChanges = parseSurfaceSessionOpenChanges(sessionTurnRaw.sessionOpenChanges);
+		const replyChangeId =
+			typeof sessionTurnRaw.replyChangeId === "string" && sessionTurnRaw.replyChangeId.trim()
+				? sessionTurnRaw.replyChangeId.trim()
+				: null;
+		const originRefRec =
+			sessionTurnRaw.originRef &&
+			typeof sessionTurnRaw.originRef === "object" &&
+			!Array.isArray(sessionTurnRaw.originRef)
+				? (sessionTurnRaw.originRef as Record<string, unknown>)
+				: null;
+		const chainMode = originRefRec?.chainMode === true;
+		const omittedBaseChanges = parseSurfaceOmittedBaseChanges(originRefRec?.omittedBaseChanges);
+		const surfaceArchetype = surfaceArchetypeOf(sessionTurnRaw.surfaceArchetype);
+		const openLayoutOps = openSurfaceLayoutOps(sessionTurnRaw.openLayoutOps);
+		const mainSha = typeof sessionTurnRaw.mainSha === "string" ? sessionTurnRaw.mainSha : null;
+		const branchHeadSha = typeof sessionTurnRaw.branchHeadSha === "string" ? sessionTurnRaw.branchHeadSha : null;
+		const voiceModel =
+			typeof sessionTurnRaw.voiceModel === "string" && sessionTurnRaw.voiceModel.trim()
+				? sessionTurnRaw.voiceModel.trim()
+				: null;
+		const voiceName =
+			typeof sessionTurnRaw.voiceName === "string" && sessionTurnRaw.voiceName.trim()
+				? sessionTurnRaw.voiceName.trim()
+				: null;
+		const imageModel: CloudRuntimeImageModel | undefined = isCloudRuntimeImageModel(sessionTurnRaw.imageModel)
+			? sessionTurnRaw.imageModel
+			: context.imageModel;
+		const openScenesOps: StudioPatchOp[] = [];
+		if (Array.isArray(sessionTurnRaw.openScenesOps)) {
+			for (const entry of sessionTurnRaw.openScenesOps) {
+				if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+				const rec = entry as Record<string, unknown>;
+				if (rec.op === "write_text" && typeof rec.path === "string" && typeof rec.content === "string") {
+					openScenesOps.push({ op: "write_text", path: rec.path, content: rec.content });
+				} else if (rec.op === "delete" && typeof rec.path === "string") {
+					openScenesOps.push({ op: "delete", path: rec.path });
+				}
+			}
+		}
+		const memberImagesSection = surfaceMemberImagesSection(await memberImagesRequest, "company_read");
 		const turnInput: SurfaceSessionTurnInput = {
 			sessionId,
 			surfaceId,
 			companyId: identity.companyId,
 			surfaceSlug,
 			surfaceTitle,
+			...(typeof sessionTurnRaw.surfaceKind === "string" ? { surfaceKind: sessionTurnRaw.surfaceKind } : {}),
+			...(typeof sessionTurnRaw.surfaceIcon === "string" ? { surfaceIcon: sessionTurnRaw.surfaceIcon } : {}),
+			...(typeof sessionTurnRaw.surfaceIsGlobal === "boolean"
+				? { surfaceIsGlobal: sessionTurnRaw.surfaceIsGlobal }
+				: {}),
+			...(surfaceArchetype ? { surfaceArchetype } : {}),
+			...(openLayoutOps ? { openLayoutOps } : {}),
 			sourceKind,
 			prompt: sessionTurnRaw.prompt,
 			state: sessionTurnRaw.state === "reconciling" ? "reconciling" : "queued",
+			...(sessionTurnRaw.isInternal === true ? { isInternal: true } : {}),
 			repositoryKey: typeof sessionTurnRaw.repositoryKey === "string" ? sessionTurnRaw.repositoryKey : null,
+			...(typeof sessionTurnRaw.repositorySubpath === "string"
+				? { repositorySubpath: sessionTurnRaw.repositorySubpath }
+				: {}),
+			...(typeof sessionTurnRaw.defaultBranch === "string" ? { defaultBranch: sessionTurnRaw.defaultBranch } : {}),
 			folderRoot: typeof sessionTurnRaw.folderRoot === "string" ? sessionTurnRaw.folderRoot : null,
+			...(productFolderRoots.length > 0 ? { productFolderRoots } : {}),
 			briefSummary: typeof sessionTurnRaw.briefSummary === "string" ? sessionTurnRaw.briefSummary : null,
 			explorationVariantLabel:
 				typeof sessionTurnRaw.explorationVariantLabel === "string" ? sessionTurnRaw.explorationVariantLabel : null,
 			originKind:
 				typeof sessionTurnRaw.originKind === "string" ? sessionTurnRaw.originKind : String(payload.originKind),
+			...(typeof sessionTurnRaw.memberInitiated === "boolean"
+				? { memberInitiated: sessionTurnRaw.memberInitiated }
+				: {}),
 			originRef: sessionTurnRaw.originRef ?? null,
 			...(conflictPaths.length > 0 ? { conflictPaths } : {}),
+			...(conflictDetails.length > 0 ? { conflictDetails } : {}),
+			...(previewContext.previewBaseChanges.length > 0
+				? { previewBaseChanges: previewContext.previewBaseChanges }
+				: {}),
+			...(previewContext.previewReconciliations.length > 0
+				? { previewReconciliations: previewContext.previewReconciliations }
+				: {}),
+			...(sessionOpenChanges.length > 0 ? { sessionOpenChanges } : {}),
+			...(replyChangeId ? { replyChangeId } : {}),
+			...(chainMode ? { chainMode: true } : {}),
+			...(omittedBaseChanges.length > 0 ? { omittedBaseChanges } : {}),
+			...(mainSha ? { mainSha } : {}),
+			...(branchHeadSha ? { branchHeadSha } : {}),
+			...(openChanges.length > 0 ? { openChanges } : {}),
+			...(resolvedChanges.length > 0 ? { resolvedChanges } : {}),
+			...(voiceModel ? { voiceModel } : {}),
+			...(voiceName ? { voiceName } : {}),
+			...(imageModel ? { imageModel } : {}),
+			...(openScenesOps.length > 0 ? { openScenesOps } : {}),
 			leaseToken,
 		};
 
@@ -2222,6 +2676,8 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			bytes: this.#folderBytes(binding, identity),
 			...(this.#eventHooks ? { signedHooks: this.#eventHooks } : {}),
 		});
+		const companyInterfacesRequest = this.#loadCompanyInterfacesContext(binding, () => folderClient, signal);
+		companyInterfacesRequest.catch(() => undefined);
 		const stagedNotePaths = new Set<string>();
 		const surfaceTools = createControlPlaneSurfaceToolsPort(this.#paths, {
 			leaseToken,
@@ -2233,6 +2689,12 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 		const completionPort = createControlPlaneSessionCompletionPort(this.#paths, identity.companyId);
 		const leaseRenewalPort = createControlPlaneSessionLeaseRenewalPort(this.#paths, identity.companyId);
 		const gateway = new CloudCompanyPathGateway({ binding, identity, control: this.#paths });
+		const agentFolders = cloudAgentFolderPlace(context);
+		const notebooks = new CloudFolderNotebooks({
+			folder: folderClient,
+			runId: binding.runId,
+			agentFolder: cloudAgentFolder(identity.companyId, identity.staffAgentId, agentFolders),
+		});
 		const isGeminiRun = context.gemini !== undefined;
 		let geminiSession:
 			| {
@@ -2255,24 +2717,12 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			  }
 			| undefined;
 		if (context.gemini) {
-			if (!this.#geminiKeys) {
+			if (!geminiKeyRequest) {
 				throw new Error(
 					"Gemini 4 Neon conversations require the company vault, which this host does not carry; nothing ran on Codex",
 				);
 			}
-			const openedKey = await openGeminiKeyForRun(
-				this.#geminiKeys,
-				{
-					leaseId: binding.leaseId,
-					runId: binding.runId,
-					jobId: binding.jobId,
-					runnerId: binding.runnerId,
-					assignmentId: binding.assignmentId,
-					credentialCapsuleId: binding.credentialCapsuleId,
-					computeIdentityId: binding.computeIdentityId,
-				},
-				signal,
-			);
+			const openedKey = await geminiKeyRequest;
 			if (openedKey.state === "refused") {
 				if (openedKey.reason === "CAP_REACHED") {
 					throw tagNativeRuntimeFailure(
@@ -2319,11 +2769,28 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			};
 		}
 
+		const studioVoice =
+			!isGeminiRun && !(await hasChatGptPlanDirectory(identityRoot)) ? new CloudVoiceChannel() : undefined;
+		const studioPictureLane =
+			sourceKind === "folder" && !(turnInput.isInternal === true && turnInput.state === "reconciling")
+				? await this.#pictureLane({
+						binding,
+						identity,
+						identityRoot,
+						preferredModel: imageModel,
+						usesPrimaryCodexSession: !isGeminiRun,
+						...(geminiSession ? { existingGeminiApiKey: geminiSession.apiKey } : {}),
+						geminiFallbackAllowed: isGeminiRun,
+						signal,
+					})
+				: undefined;
 		let lastProviderSessionId = `surface-session:${sessionId}`;
 		const runModelTurn = async (spec: {
 			instructions: string;
 			turnBrief: string;
 			prompt: string;
+			isInternal?: boolean;
+			memberInitiated?: boolean;
 			buildTools: (runIdentity: CloudNativeToolIdentity, operations: CloudNativeToolOperations) => CloudNativeTool[];
 			turnSignal: AbortSignal;
 		}): Promise<SurfaceSessionTurnExecutionOutcome> => {
@@ -2396,7 +2863,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 				name: "surface_ask",
 				source: "runtime",
 				description:
-					"Pause this Surface session turn and ask the founder one concrete clarifying question before staging changes.",
+					"Pause this Surface session turn ONLY on a genuine hard blocker you cannot resolve or stage as a visual Preview variant. Escalates to the Co-Founder (members are not badged directly on the Surface rail).",
 				inputSchema: {
 					type: "object",
 					additionalProperties: false,
@@ -2469,8 +2936,16 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 				},
 			};
 
-			const runtimeInstructions = `${spec.instructions}\n\nWhen finished staging changes or inspecting the surface, call surface_reply with a concise founder-facing summary. If a concrete founder decision is required first, call surface_ask.`;
-			const fullPrompt = `${spec.turnBrief}${memberImagesSection ? `\n\n${memberImagesSection}` : ""}\n\nFounder request:\n${spec.prompt}`;
+			const isInternalTurn = spec.isInternal === true;
+			const runtimeInstructions = isInternalTurn
+				? `${spec.instructions}\n\nWhen finished staging the combined resolution via stage_surface_patch, call surface_reply with a concise summary. Do not ask questions.`
+				: `${spec.instructions}\n\nWhen finished staging changes or inspecting the surface, call surface_reply with a concise founder-facing summary. Never pause for taste or layout preferences — stage a clean Preview instead. Call surface_ask strictly on a genuine hard blocker (it escalates to the Co-Founder).`;
+			const promptHeading = isInternalTurn
+				? "Task"
+				: spec.memberInitiated === false
+					? "Agent direction"
+					: "Founder request";
+			const fullPrompt = `${spec.turnBrief}${memberImagesSection ? `\n\n${memberImagesSection}` : ""}\n\n${promptHeading}:\n${spec.prompt}`;
 			const contextText = `${runtimeInstructions}\n${fullPrompt}`;
 			const contextSha256 = createHash("sha256").update(contextText).digest("hex");
 			const contextBytes = Buffer.byteLength(contextText);
@@ -2482,6 +2957,10 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 				serviceTier,
 				controlPlane: this.#control,
 				...(geminiSession ? { gemini: geminiSession } : {}),
+				...(studioVoice ? { voice: studioVoice } : {}),
+				...(studioPictureLane?.channel && studioPictureLane.attachToCodex
+					? { pictures: studioPictureLane.channel }
+					: {}),
 				beginExecution: async (specification, requestSignal) => {
 					const toolCatalogText = cloudToolJsonText(specification, CLOUD_NATIVE_TOOL_CATALOG_BYTES);
 					const answer = await this.#paths.call(
@@ -2535,15 +3014,31 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 					return {
 						prompt: fullPrompt,
 						runtimeInstructions,
-						composeContext: cloudNativeContextIdentity,
+						composeContext: (request) =>
+							cloudNativeContextWithPromptCacheKey(
+								cloudNativeContextIdentity(request),
+								cloudNativePromptCacheKey(
+									"surface",
+									identity.companyId,
+									identity.staffAgentId,
+									surfaceSlug,
+									sourceKind,
+									isInternalTurn ? "internal" : "turn",
+									request.model,
+								),
+							),
 					};
 				},
 				turnCorrection: async () =>
 					captured
 						? undefined
-						: "Your turn ended without calling surface_reply or surface_ask. Call surface_reply now with a brief summary of what you staged, or call surface_ask if founder input is needed.",
+						: isInternalTurn
+							? "Your turn ended without calling surface_reply. Make sure you called stage_surface_patch with the combined resolution, then call surface_reply now."
+							: "Your turn ended without calling surface_reply or surface_ask. Call surface_reply now with a brief summary of what you staged, or call surface_ask strictly if hard-blocked (it escalates to the Co-Founder).",
 				tools: (runIdentity, operations) => ({
-					tools: [...spec.buildTools(runIdentity, operations), surfaceReplyTool, surfaceAskTool],
+					tools: isInternalTurn
+						? [...spec.buildTools(runIdentity, operations), surfaceReplyTool]
+						: [...spec.buildTools(runIdentity, operations), surfaceReplyTool, surfaceAskTool],
 					assertContext: (requestSignal, timeoutMs) => gateway.assertReadableContext(requestSignal, timeoutMs),
 					checkRun: (requestSignal, timeoutMs) => gateway.checkRun(requestSignal, timeoutMs),
 					recordContextView: (frame, outputs, requestSignal) =>
@@ -2566,7 +3061,11 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 				await this.#recordUsageSignalKind(binding, sessionResult.usageSignal);
 			}
 			if (!isGeminiRun) {
-				this.#spareEfforts.set(identityRoot, { reasoningEffort: identity.reasoningEffort, serviceTier });
+				this.#rememberSpareEffort(identityRoot, {
+					reasoningEffort: identity.reasoningEffort,
+					serviceTier,
+					home: false,
+				});
 			}
 			const outcome = captured as SurfaceSessionTurnExecutionOutcome | null;
 			const mergedNotes = [...new Set([...stagedNotePaths, ...(outcome?.notePaths ?? [])])];
@@ -2584,40 +3083,127 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 		};
 
 		const readOnlyNames = new Set(["company_read", "company_list"]);
+		const readOnlyDataNames = new Set(["data_describe", "data_query"]);
+		const surfaceFolderSearch = this.#folderSearch
+			? new CloudFolderSearch({
+					socketPath: this.#folderSearch.socketPath,
+					folder: folderClient,
+					environmentId: identity.environmentId,
+				})
+			: undefined;
+		const narratePort = this.#studioNarratePort(binding, folderClient, signal, geminiSession?.apiKey, studioVoice);
+		const companyInterfaces = await companyInterfacesRequest;
+		let surfaceInboxMail: SurfaceInboxMailToolsPort | undefined;
+		if (surfaceSlug === "inbox") {
+			const gmailDescriptors = this.#secretBroker
+				? await describeCloudSecretTools(this.#paths, binding, signal)
+						.then((list) => list.filter((descriptor) => descriptor.connectorId === "gmail"))
+						.catch(() => [])
+				: [];
+			surfaceInboxMail = {
+				binding,
+				control: this.#paths,
+				...(this.#secretBroker ? { secretBroker: this.#secretBroker, gmailDescriptors } : {}),
+			};
+		}
 
-		const turnResult = await runSurfaceSessionTurn(turnInput, {
-			folder: folderClient,
-			surfaceTools,
-			executeTurn: async (turnReq) =>
-				runModelTurn({
-					instructions: turnReq.instructions,
-					turnBrief: turnReq.turnBrief,
-					prompt: turnReq.input.prompt,
-					turnSignal: turnReq.signal,
-					buildTools: (runIdentity, operations) => {
-						const folderTools =
-							turnReq.mode === "folder"
-								? cloudFolderFileTools({
-										folder: folderClient,
-										operations,
-										identity: runIdentity,
-										surfaceFilePolicy: { mode: "surface_worker", allowedRoots: turnReq.allowedRoots },
-									})
-								: cloudFolderFileTools({
-										folder: folderClient,
-										operations,
-										identity: runIdentity,
-									}).filter((tool) => readOnlyNames.has(tool.name));
-						return [...turnReq.tools, ...folderTools];
+		let turnResult: Awaited<ReturnType<typeof runSurfaceSessionTurn>>;
+		try {
+			turnResult = await runSurfaceSessionTurn(
+				{
+					...turnInput,
+					...(companyInterfaces ? { companyInterfaces } : {}),
+				},
+				{
+					folder: folderClient,
+					readStudioFiles: cloudStudioFileReader(folderClient),
+					surfaceTools,
+					narrateExplainer: narratePort,
+					...(studioPictureLane?.channel
+						? {
+								makePicture: {
+									stageBytes: async (bytes, mediaType, reqSignal) => {
+										const ref = await folderClient.stageBytes(bytes, mediaType, reqSignal);
+										return {
+											manifestSha256: ref.manifestSha256,
+											fileSha256: ref.fileSha256,
+											bytes: ref.bytes,
+											mediaType: ref.mediaType,
+										};
+									},
+									pictures: studioPictureLane.channel,
+								},
+							}
+						: {}),
+					executeTurn: async (turnReq) =>
+						runModelTurn({
+							instructions: turnReq.instructions,
+							turnBrief: turnReq.turnBrief,
+							prompt: turnReq.input.prompt,
+							isInternal: turnReq.input.isInternal === true,
+							...(typeof turnReq.input.memberInitiated === "boolean"
+								? { memberInitiated: turnReq.input.memberInitiated }
+								: {}),
+							turnSignal: turnReq.signal,
+							buildTools: (runIdentity, operations) => {
+								const folderTools =
+									turnReq.mode === "folder"
+										? [
+												...cloudFolderFileTools({
+													folder: folderClient,
+													operations,
+													identity: runIdentity,
+													surfaceFilePolicy: {
+														mode: "surface_worker",
+														writableRoots: turnReq.writableRoots,
+														stagedRoots: turnReq.stagedRoots,
+														savesQuestions: turnReq.savesQuestions === true,
+													},
+												}),
+												...notebooks.tools(
+													(files) => cloudReadOnlySkillTools(files, runIdentity, agentFolders),
+													operations,
+												),
+											]
+										: cloudFolderFileTools({
+												folder: folderClient,
+												operations,
+												identity: runIdentity,
+											}).filter((tool) => readOnlyNames.has(tool.name));
+								const searchTools = surfaceFolderSearch
+									? [
+											cloudFolderSearchTool({
+												search: surfaceFolderSearch,
+												folder: folderClient,
+												runId: runIdentity.runId,
+											}),
+										]
+									: [];
+								const dataTools = cloudDataTools({
+									folder: folderClient,
+									door: this.#companyData,
+									apply: false,
+								}).filter((tool) => readOnlyDataNames.has(tool.name));
+								const inboxTools = surfaceInboxMail
+									? buildInboxOpsMailTools({ inboxMail: surfaceInboxMail, identity: runIdentity, operations })
+									: [];
+								return [...turnReq.tools, ...inboxTools, ...folderTools, ...searchTools, ...dataTools];
+							},
+						}),
+					executeCodeRepoTurn: async () => {
+						throw new Error(
+							"Code repository surface sessions run through the coding executor; retry this session.",
+						);
 					},
-				}),
-			executeCodeRepoTurn: async () => {
-				throw new Error("Code repository surface sessions run through the coding executor; retry this session.");
-			},
-			completeSessionTurn: completionPort.completeSessionTurn,
-			renewSessionLease: leaseRenewalPort.renewSessionLease,
-			signal,
-		});
+					completeSessionTurn: completionPort.completeSessionTurn,
+					renewSessionLease: leaseRenewalPort.renewSessionLease,
+					signal,
+				},
+			);
+		} finally {
+			surfaceFolderSearch?.close();
+			await studioPictureLane?.close();
+		}
 
 		if (turnResult.cause !== undefined) {
 			throw turnResult.cause;
@@ -2776,10 +3362,32 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 						timeZone: wake.time.timeZone,
 					},
 				});
+				const geminiWorkerLane = createGeminiImageLane({
+					binding,
+					paths: this.#paths,
+					...(this.#geminiKeys ? { geminiKeys: this.#geminiKeys } : {}),
+					...(this.#geminiApiBaseUrl ? { apiBaseUrl: this.#geminiApiBaseUrl } : {}),
+					...(this.#geminiAllowLoopback ? { allowLoopback: true } : {}),
+					...(this.#geminiFetch ? { fetcher: this.#geminiFetch } : {}),
+					signal: runSignal,
+				});
+				const chatGptPlanWorkerLane =
+					home !== undefined && (await hasChatGptPlanToken(identityRoot))
+						? createChatGptPlanImageLane({
+								identityRoot,
+								model: binding.model,
+								...(this.#chatGptPlanApiBaseUrl ? { apiBaseUrl: this.#chatGptPlanApiBaseUrl } : {}),
+								...(this.#chatGptPlanAllowLoopback ? { allowLoopback: true } : {}),
+								...(this.#chatGptPlanFetch ? { fetcher: this.#chatGptPlanFetch } : {}),
+							})
+						: undefined;
 				const chosen = await claudeWorkerPictures({
 					facts,
 					home: home !== undefined,
+					...(input.context.imageModel ? { preferredModel: input.context.imageModel } : {}),
 					...(host.pictures ? { given: host.pictures(identityRoot) } : {}),
+					...(geminiWorkerLane ? { gemini: geminiWorkerLane } : {}),
+					...(chatGptPlanWorkerLane ? { chatGptPlan: chatGptPlanWorkerLane } : {}),
 					lane: () => this.#claudePictureLane(identityRoot, binding, identity, runSignal),
 					foreignOwner: (path, ownerSignal) =>
 						cloudPictureForeignOwner(folder, path, identity.staffAgentId, ownerSignal),
@@ -2965,6 +3573,45 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 				run.close();
 			}
 		}
+	}
+
+	#pictureLane(options: {
+		readonly binding: CloudNativeToolBinding;
+		readonly identity: CloudNativeToolIdentity;
+		readonly identityRoot: string;
+		readonly preferredModel?: CloudRuntimeImageModel;
+		readonly usesPrimaryCodexSession: boolean;
+		readonly allowChatGptSubscription?: boolean;
+		readonly existingGeminiApiKey?: string;
+		readonly geminiFallbackAllowed?: boolean;
+		readonly signal: AbortSignal;
+	}): Promise<ResolvedRunPictureLane> {
+		const geminiLane = createGeminiImageLane({
+			binding: options.binding,
+			paths: this.#paths,
+			...(this.#geminiKeys ? { geminiKeys: this.#geminiKeys } : {}),
+			...(options.existingGeminiApiKey ? { existingApiKey: options.existingGeminiApiKey } : {}),
+			...(this.#geminiApiBaseUrl ? { apiBaseUrl: this.#geminiApiBaseUrl } : {}),
+			...(this.#geminiAllowLoopback ? { allowLoopback: true } : {}),
+			...(this.#geminiFetch ? { fetcher: this.#geminiFetch } : {}),
+			signal: options.signal,
+		});
+		return resolveRunPictureLane({
+			...(options.preferredModel ? { preferredModel: options.preferredModel } : {}),
+			identityRoot: options.identityRoot,
+			usesPrimaryCodexSession: options.usesPrimaryCodexSession,
+			...(options.allowChatGptSubscription === undefined
+				? {}
+				: { allowChatGptSubscription: options.allowChatGptSubscription }),
+			...(geminiLane ? { geminiLane } : {}),
+			...(options.geminiFallbackAllowed ? { geminiFallbackAllowed: true } : {}),
+			startCodexSideLane: () =>
+				this.#claudePictureLane(options.identityRoot, options.binding, options.identity, options.signal),
+			chatGptPlanModel: options.binding.model,
+			...(this.#chatGptPlanApiBaseUrl ? { chatGptPlanApiBaseUrl: this.#chatGptPlanApiBaseUrl } : {}),
+			...(this.#chatGptPlanAllowLoopback ? { chatGptPlanAllowLoopback: true } : {}),
+			...(this.#chatGptPlanFetch ? { chatGptPlanFetch: this.#chatGptPlanFetch } : {}),
+		});
 	}
 
 	#claudePictureLane(

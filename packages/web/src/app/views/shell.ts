@@ -1,5 +1,6 @@
 import type { CloudMemberFolderClient } from "@qorpera/cloud-client/cloud-member-folder";
 import { type AppManifest, OWED_APPS } from "@qorpera/cloud-client/interface-apps";
+import type { SurfaceAutomationSummary, SurfaceSession } from "@qorpera/contracts";
 import type { User } from "@supabase/supabase-js";
 import {
 	APP_GROUP_NAME_LIMIT,
@@ -43,11 +44,13 @@ import type { HostedProfile, HostedSession, HostedStaffAgent } from "../../cloud
 import { AGENT_LOOK, type AgentLook, stateLine } from "../../ui/agent-activity.ts";
 import { AppGridDrag, orderApps } from "../../ui/app-grid-drag.ts";
 import { appLookPanel } from "../../ui/app-look-picker.ts";
-import { agentColor, agentFigure, colourNameHex, figureFor, playFigure } from "../../ui/avatar.ts";
-import { companyDisplayName, companyInSentence, showCompanyName } from "../../ui/company-name.ts";
+import { agentColor, agentFigure, colourNameHex, figureFor, playFigure, reviveFigures } from "../../ui/avatar.ts";
+import { companyDisplayName, companyInSentence } from "../../ui/company-name.ts";
 import { type MenuEntry, menuPoint, openContextMenu, openMenu, pressToOpenMenu } from "../../ui/context-menu.ts";
+import { waitForDeferredStyles } from "../../ui/deferred-styles.ts";
 import { badge, button, confirmDialog, h, icon, initials, notice, personAvatar, replace } from "../../ui/dom.ts";
 import { friendsCount } from "../../ui/friends-count.ts";
+import { reviveGroupAvatars } from "../../ui/group-avatar.ts";
 import { groupChatAvatar, isGroupChat } from "../../ui/group-chat.ts";
 import { appIconEmblem, type Emblem, interfaceEmblem } from "../../ui/interface-emblem.ts";
 import { matchesKey } from "../../ui/keys.ts";
@@ -64,36 +67,48 @@ import { railListSkeleton } from "../../ui/skeleton.ts";
 import { type IdleLine, idleLine } from "../agent-line.ts";
 import { type AuthController, displayName } from "../auth.ts";
 import {
+	type AutomationPerson,
+	automationChoices,
+	automationOwnerView,
+	firstName,
+	offerWaitsOn,
+} from "../automation-owner.ts";
+import {
 	type AgentState,
 	agentWorks,
 	type CompanyController,
 	isAgentPairSession,
 	isAgentThreadSession,
 	isPrimaryStaffSession,
+	siteAnswer,
 } from "../company.ts";
+import { CompanyWordmarkSlot } from "../company-wordmark.ts";
 import { type CompanyApp, companyConcepts } from "../interface-apps.ts";
 import { interfaceBadge } from "../interface-badge.ts";
 import { type CompanyInterface, companyInterfaces, hiddenInterfaces } from "../interfaces.ts";
+import { type PersonWhere, personWhere } from "../person-place.ts";
 import { contactPlaces, MEMBERS_ZONE, type RailContact, railContacts, weave } from "../rail-contacts.ts";
 import { appHash, conceptsHash, type Route, siteHash, surfaceHash } from "../router.ts";
-import { surfaceKindSubtitle, surfaceLookOf } from "../surface-kinds.ts";
+import { surfaceLookOf, surfaceSubtitleOf } from "../surface-kinds.ts";
 import {
 	activeTaskSessions,
-	hasConflictedChange,
 	isOpenChange,
 	isRunningSession,
 	openExplorations,
+	type SurfacesStore,
+	surfacesDisabledOf,
 	surfacesOf,
 } from "../surfaces-store.ts";
 import type { WorkspaceActions } from "../workspace-actions.ts";
 import type { AgentCardActions } from "./agent-details.ts";
 import type { CardFootActions } from "./card-foot.ts";
-import { personFace } from "./friends.ts";
-import { memberPresence } from "./member-chat.ts";
-import { type SearchHit, type SearchSources, SearchWindow } from "./search-window.ts";
-import { markSettingsPlace, type SettingsTab, settingsPlaces } from "./settings.ts";
+import { type InviteCalls, openInviteSheet } from "./invite-sheet.ts";
+import { memberPresence, personFace } from "./person-face.ts";
+import { type FoundFile, fileHit, isPlumbing, oneCopyEach, settledPath } from "./search-files.ts";
+import type { SearchHit, SearchMark, SearchSources, SearchWindow } from "./search-window.ts";
+import { markSettingsPlace, type SettingsTab, settingsPlaces } from "./settings-places.ts";
 import { CrewFigures, crewWave } from "./surface-crew.ts";
-import { openCreateSurfaceSheet, openScheduleAgentSheet } from "./surface-migration-sheet.ts";
+import type * as SurfaceMigrationSheetMod from "./surface-migration-sheet.ts";
 import { isActionChange, SurfaceRail, surfaceTile } from "./surface-rail.ts";
 
 /* The company shell: a rail with conversations and the account menu, and the
@@ -106,6 +121,7 @@ export interface ShellContext {
 	auth: AuthController;
 	/** Company invitations waiting for this account, for the menu's count. */
 	invitations: number;
+	accountAlerts?: number;
 	openSettings: (tab?: SettingsTab) => void;
 	openFeedback: () => void;
 	/** Friends, a window of its own beside the account (friends-window.ts). */
@@ -136,6 +152,8 @@ export interface ShellContext {
 	searchFolder?: () => Pick<CloudMemberFolderClient, "search" | "history">;
 	searchBlocked?: () => boolean;
 	openInFiles?: (path: string) => void;
+	invites?: InviteCalls;
+	prefetchCompanyWordmarks?: (profiles: readonly HostedProfile[]) => void;
 }
 
 /* The account menu is one long-lived element: the shell re-renders on every
@@ -237,11 +255,13 @@ function accountMenuElement(context: ShellContext, company?: CompanyController):
 	accountMenu.classList.toggle("account-menu-rail", Boolean(company));
 	accountContext = context;
 	const name = displayName(context.user);
+	const accountAlerts = context.accountAlerts ?? 0;
 	const shown = JSON.stringify([
 		name,
 		context.user?.id,
 		personPicturesEpoch(),
 		context.invitations,
+		accountAlerts,
 		Boolean(company),
 		presentationLocale(),
 	]);
@@ -279,12 +299,13 @@ function accountMenuElement(context: ShellContext, company?: CompanyController):
 		accountTrigger!,
 		chip,
 		h("span", { class: "account-trigger-name" }, name),
+		accountAlerts > 0 ? h("span", { class: "account-health-dot", "aria-hidden": "true" }) : null,
 		company ? null : h("span", { class: "account-chevron", "aria-hidden": "true" }),
 	);
 	replace(
 		accountPopover!,
 		h("div", { class: "account-identity" }, h("strong", null, name)),
-		settingsItem("general", "settings", phrase("Account and settings")),
+		settingsItem("general", "settings", phrase("Account and settings"), accountAlerts),
 		h(
 			"button",
 			{
@@ -337,11 +358,26 @@ function accountMenuElement(context: ShellContext, company?: CompanyController):
 	return accountMenu;
 }
 
+const topbarState = new WeakMap<HTMLElement, { key: string; toggle?: () => void; menu?: HTMLElement }>();
+
 export function renderTopbar(
 	container: HTMLElement,
 	context: ShellContext,
 	company: CompanyController | undefined,
 ): void {
+	const menu = company ? undefined : accountMenuElement(context);
+	const key = `${Boolean(company)}:${context.route.name === "hub"}:${Boolean(context.navigation)}:${Boolean(context.navigation?.open)}:${presentationLocale()}`;
+	const prev = topbarState.get(container);
+	const unchanged =
+		prev !== undefined &&
+		prev.key === key &&
+		prev.toggle === context.navigation?.toggle &&
+		(company
+			? context.navigation
+				? container.childElementCount > 0
+				: container.childElementCount === 0
+			: menu !== undefined && prev.menu === menu && container.contains(menu));
+	if (unchanged) return;
 	const restoreFocus = preserveAccountFocus();
 	// Company pages put the account in the rail. Only the mobile navigation
 	// button needs a toolbar; pages without a rail keep the account here.
@@ -367,8 +403,9 @@ export function renderTopbar(
 			: null,
 		lead,
 		company ? null : h("span", { class: "spacer" }),
-		company ? null : accountMenuElement(context),
+		menu ?? null,
 	);
+	topbarState.set(container, { key, toggle: context.navigation?.toggle, menu });
 	if (!company) restoreFocus();
 }
 
@@ -393,7 +430,7 @@ export function renderTopbar(
 interface RailParts {
 	/** The company's name at the start of the top row; it opens the menu of the member's companies (Jonas, 5 Nov 2026). */
 	readonly company: HTMLButtonElement;
-	readonly companyName: HTMLElement;
+	readonly companyWordmark: CompanyWordmarkSlot;
 	/** The four-windows button: it opens the company's interfaces as icons under the top row, and stays open until
 	 * pressed again (Jonas, 5 Nov 2026; it replaced the Agents | Interfaces tabs). */
 	readonly apps: HTMLButtonElement;
@@ -443,6 +480,10 @@ interface RailParts {
 	/** The company's other members, each a contact (this member's chat with them): those the member has not put
 	 * elsewhere in the rail, after everything the company arranges. */
 	readonly members: SectionParts;
+	readonly membersFold: MembersFold;
+	readonly invite: HTMLButtonElement;
+	readonly dock: HTMLElement;
+	readonly dockHover: RailHover;
 	/** Grok Bot's "Hidden Bots": this member's hidden agents and contacts, folded at the foot of the list. */
 	readonly hiddenGroup: HiddenParts;
 	/** The list's placeholder, built when first shown so it breathes with the page's. */
@@ -474,6 +515,15 @@ interface RailParts {
 	readonly drag: RailDrag;
 	redraw: () => void;
 }
+interface MembersFold {
+	readonly label: HTMLElement;
+	readonly count: HTMLElement;
+	readonly body: HTMLElement;
+	open: boolean;
+	holding: readonly string[];
+	released: Set<string>;
+	rowCount: number;
+}
 interface HiddenParts {
 	readonly el: HTMLElement;
 	readonly toggle: HTMLButtonElement;
@@ -487,6 +537,7 @@ interface HiddenParts {
 }
 const HIDDEN_OPEN_KEY = "qorpera.web.rail-hidden-open";
 const AGENTS_OPEN_KEY = "qorpera.web.rail-agents-open";
+const MEMBERS_OPEN_KEY = "qorpera.web.rail-members-open";
 const APPS_OPEN_KEY = "qorpera.web.rail-apps-open";
 /** The drawer's order is kept per company on this device, as whether it is open is (Jonas, 9 Nov 2026). */
 const APPS_ORDER_KEY = "qorpera.web.rail-apps-order";
@@ -596,6 +647,70 @@ function sectionParts(zone: string, sectionId?: string): SectionParts {
 		list,
 	};
 }
+function membersSection(): { section: SectionParts; fold: MembersFold } {
+	const titleId = `rail-section-title-${++sectionTitles}`;
+	const label = h("span", { class: "rail-agents-label" });
+	const count = h("span", { class: "rail-agents-count" });
+	const title = h(
+		"button",
+		{
+			type: "button",
+			class: "rail-section-title rail-agents-head",
+			id: titleId,
+			"aria-controls": "rail-members-body",
+		},
+		label,
+		count,
+		h("span", { class: "rail-agents-chevron", "aria-hidden": "true" }, icon("chevron-down")),
+	);
+	const list = h("div", { class: "rail-section-list" });
+	const body = h(
+		"div",
+		{ class: "rail-agents-body", id: "rail-members-body" },
+		h("div", { class: "rail-agents-inner" }, list),
+	);
+	let open = false;
+	try {
+		open = localStorage.getItem(MEMBERS_OPEN_KEY) === "1";
+	} catch {
+		// WHY: storage can be blocked; the section then starts folded.
+	}
+	return {
+		section: {
+			el: h(
+				"div",
+				{
+					class: "rail-section rail-members",
+					role: "group",
+					"aria-labelledby": titleId,
+					"data-zone": MEMBERS_ZONE,
+				},
+				title,
+				body,
+			),
+			title,
+			list,
+		},
+		fold: { label, count, body, open, holding: [], released: new Set(), rowCount: 0 },
+	};
+}
+
+const membersHeld = (fold: MembersFold) => fold.holding.some((userId) => !fold.released.has(userId));
+
+function paintMembersFold(parts: RailParts): void {
+	const fold = parts.membersFold;
+	const shown = fold.open || membersHeld(fold) || parts.collapsed;
+	parts.members.el.classList.toggle("is-open", shown);
+	parts.members.title.setAttribute("aria-expanded", String(shown));
+	fold.body.toggleAttribute("inert", !shown);
+	fold.count.textContent = String(fold.rowCount);
+	fold.count.hidden = shown || fold.rowCount === 0;
+	parts.members.title.setAttribute(
+		"aria-label",
+		shown || fold.rowCount === 0 ? t("Members") : t("Members: {count}", { count: fold.rowCount }),
+	);
+}
+
 const railParts = new WeakMap<CompanyController, RailParts>();
 
 /** The rail collapsed to its figure column (RailLayout, desktop only), where the search field is hidden. */
@@ -668,12 +783,27 @@ function partsFor(company: CompanyController, redraw: () => void): RailParts {
 		const add = h("a", { class: "rail-add icon-button", href: `#/c/${company.profile.profileId}/new` }, icon("plus"));
 		const connection = h("div", { class: "rail-connection", role: "status", hidden: true });
 		const list = h("div", { class: "rail-scroll", id: "rail-list-agents" });
+		const dock = h("div", { class: "rail-dock" });
 		const companyName = h("span", { class: "rail-company-name" });
+		const companyWordmarkImage = h("img", {
+			class: "rail-company-wordmark",
+			alt: "",
+			draggable: "false",
+			hidden: true,
+		});
 		const companyButton = h(
 			"button",
 			{ type: "button", class: "rail-company", "aria-haspopup": "menu", "aria-expanded": "false" },
+			companyWordmarkImage,
 			companyName,
 			h("span", { class: "rail-company-chevron", "aria-hidden": "true" }, icon("chevron-down")),
+		);
+		const companyWordmark = new CompanyWordmarkSlot(
+			company.profile.profileId,
+			companyButton,
+			companyName,
+			companyWordmarkImage,
+			company.signal,
 		);
 		const apps = h(
 			"button",
@@ -693,9 +823,10 @@ function partsFor(company: CompanyController, redraw: () => void): RailParts {
 			{ class: "rail-apps-drawer", id: "rail-apps-drawer", role: "group" },
 			h("div", null, appsOwed, appsGrid),
 		);
+		const members = membersSection();
 		const created: RailParts = {
 			company: companyButton,
-			companyName,
+			companyWordmark,
 			apps,
 			appsDrawer,
 			appsOwed,
@@ -731,7 +862,18 @@ function partsFor(company: CompanyController, redraw: () => void): RailParts {
 			),
 			sections: new Map(),
 			unassigned: sectionParts("unassigned"),
-			members: sectionParts(MEMBERS_ZONE),
+			members: members.section,
+			membersFold: members.fold,
+			invite: h(
+				"button",
+				{ type: "button", class: "rail-row rail-row-invite" },
+				h(
+					"span",
+					{ class: "rail-row-stand" },
+					h("span", { class: "person-avatar invite-plus", "aria-hidden": "true" }, "+"),
+				),
+				h("span", { class: "rail-row-copy" }, h("strong")),
+			),
 			hiddenGroup: hiddenParts(() => created.redraw()),
 			loading: undefined,
 			empty: h("p", { class: "rail-empty" }),
@@ -744,13 +886,37 @@ function partsFor(company: CompanyController, redraw: () => void): RailParts {
 			presenceElements: new Set(),
 			selection: new RailSelection(),
 			hover: new RailHover(list, company.signal),
+			dock,
+			dockHover: new RailHover(dock, company.signal, list),
 			known: new Set(),
 			settled: false,
 			mentionsRead: false,
 			drag: undefined as unknown as RailDrag,
 			redraw,
 		};
-		created.members.el.classList.add("rail-members");
+		created.members.title.addEventListener(
+			"click",
+			() => {
+				const fold = created.membersFold;
+				fold.open = !(fold.open || membersHeld(fold));
+				fold.released = new Set(fold.holding);
+				try {
+					localStorage.setItem(MEMBERS_OPEN_KEY, fold.open ? "1" : "0");
+				} catch {
+					// WHY: storage can be blocked; the choice then lasts this visit.
+				}
+				paintMembersFold(created);
+			},
+			{ signal: company.signal },
+		);
+		created.invite.addEventListener(
+			"click",
+			() => {
+				const invites = created.context?.invites;
+				if (invites) openInviteSheet(company, invites, created.invite);
+			},
+			{ signal: company.signal },
+		);
 		(created as { drag: RailDrag }).drag = new RailDrag(list, () => dragHooks(company, created), company.signal);
 		// The drawer's icons reorder by dragging (or Alt with an arrow); the order is the member's own, on this device.
 		(created as { appsDrag: AppGridDrag }).appsDrag = new AppGridDrag(
@@ -809,12 +975,22 @@ function partsFor(company: CompanyController, redraw: () => void): RailParts {
 		document.addEventListener(
 			"pointerdown",
 			(event) => {
+				if (!created.toolbar.isConnected) return;
 				pressClosesMenu =
+					Boolean(openMenu()?.el.isConnected) &&
 					companyButton.getAttribute("aria-expanded") === "true" &&
 					event.target instanceof Node &&
 					companyButton.contains(event.target);
 			},
 			{ capture: true, signal: company.signal },
+		);
+		companyButton.addEventListener(
+			"pointerenter",
+			() => {
+				const profiles = created.context?.profiles;
+				if (profiles && profiles.length > 1) created.context?.prefetchCompanyWordmarks?.(profiles);
+			},
+			{ signal: company.signal },
 		);
 		companyButton.addEventListener(
 			"click",
@@ -826,6 +1002,7 @@ function partsFor(company: CompanyController, redraw: () => void): RailParts {
 				if (openMenu()?.el.isConnected && companyButton.getAttribute("aria-expanded") === "true") return;
 				const box = companyButton.getBoundingClientRect();
 				const profiles = created.context?.profiles ?? [company.profile];
+				if (profiles.length > 1) created.context?.prefetchCompanyWordmarks?.(profiles);
 				companyButton.setAttribute("aria-expanded", "true");
 				openContextMenu({
 					label: t("Your companies"),
@@ -845,6 +1022,18 @@ function partsFor(company: CompanyController, redraw: () => void): RailParts {
 							}),
 						),
 						{ kind: "separator" },
+						...(created.context?.invites && company.store.get().team?.capabilities.manageMembers
+							? [
+									{
+										label: t("Invite people"),
+										icon: "friends",
+										select: () => {
+											const invites = created.context?.invites;
+											if (invites) openInviteSheet(company, invites, companyButton);
+										},
+									},
+								]
+							: []),
 						{
 							label: t("New company"),
 							icon: "plus",
@@ -863,7 +1052,11 @@ function partsFor(company: CompanyController, redraw: () => void): RailParts {
 				const store = surfacesOf(company);
 				if (!store) return;
 				event.preventDefault();
-				openCreateSurfaceSheet(store, company.profile.profileId);
+				const role = company.store.get().team?.role;
+				const canBindRepo = role === undefined || role === "owner" || role === "admin";
+				withSurfaceMigrationSheet((mod) =>
+					mod.openCreateSurfaceSheet(store, { canConnectExistingRepo: canBindRepo }),
+				);
 			},
 			{ signal: company.signal },
 		);
@@ -896,6 +1089,7 @@ function partsFor(company: CompanyController, redraw: () => void): RailParts {
 		window.addEventListener(
 			"qorpera-rail-resize",
 			() => {
+				if (!created.toolbar.isConnected) return;
 				const rail = created.toolbar.parentElement;
 				if (!rail || rail.hidden || isCollapsed(rail) === created.collapsed) return;
 				created.redraw();
@@ -917,7 +1111,8 @@ function partsFor(company: CompanyController, redraw: () => void): RailParts {
 		parts.appsDrawer.setAttribute("aria-label", t("Apps"));
 		parts.interfaceRows = new Map();
 		parts.pinnedGroup.setAttribute("aria-label", t("Pinned"));
-		parts.members.title.textContent = t("Members");
+		parts.membersFold.label.textContent = t("Members");
+		parts.invite.querySelector("strong")!.textContent = t("Invite");
 		const slot = parts.pinnedGroup.querySelector<HTMLElement>(".rail-drop-slot");
 		if (slot) slot.textContent = t("Drop here to pin");
 		parts.unassigned.title.textContent = t("Unassigned");
@@ -1136,13 +1331,14 @@ interface MemberModel {
 	unread: number;
 	/** Something waits: the count pops when it arrives, as a mention's badge does. */
 	mentioned: boolean;
+	go?: string;
 }
 function memberRow(model: MemberModel, href: string): HTMLElement {
 	return h(
 		"a",
 		{
 			class: "rail-row rail-row-member",
-			href,
+			href: model.go ?? href,
 			draggable: "false",
 			"data-member-id": model.userId,
 			"aria-label": memberLabel(model),
@@ -1172,7 +1368,7 @@ function memberCard(model: MemberModel, href: string): HTMLElement {
 		"a",
 		{
 			class: "rail-pin rail-pin-member",
-			href,
+			href: model.go ?? href,
 			draggable: "false",
 			"data-member-id": model.userId,
 			"aria-label": memberLabel(model),
@@ -1256,13 +1452,10 @@ export function renderRail(container: HTMLElement, company: CompanyController, c
 			!owedAppsSet.has(app),
 	);
 	const concepts = companyConcepts(state.apps ?? []).length;
-	// The websites the company's agents published: one Sites entry while there are any (Jonas, 9 Nov 2026).
-	const sites = state.siteCount ?? 0;
 	const hasApps =
 		interfacesShown.length > 0 ||
 		postedApps.length > 0 ||
 		concepts > 0 ||
-		sites > 0 ||
 		state.whatsNew !== undefined ||
 		owed.websites.length > 0 ||
 		owed.apps.length > 0;
@@ -1273,7 +1466,6 @@ export function renderRail(container: HTMLElement, company: CompanyController, c
 		if (
 			(section === "interface" ||
 				section === "app" ||
-				section === "sites" ||
 				section === "whats-new" ||
 				section === "site" ||
 				section === "new-program") &&
@@ -1291,13 +1483,15 @@ export function renderRail(container: HTMLElement, company: CompanyController, c
 	parts.appsDrawer.inert = !appsOpen;
 	// WHY: Surfaces lists Inbox, Money, Members and Databases in the rail itself; the old icon drawer above the
 	// Co-Founder duplicated them, so a surface-first rail folds it (and its grid button) away visually.
-	container.classList.toggle("has-surface-rail", surfacesOf(company) !== undefined);
-	showCompanyName(parts.companyName, company.profile.profileName);
+	const surfaces = surfacesOf(company);
+	container.classList.toggle("has-surface-rail", surfaces !== undefined);
+	parts.companyWordmark.update(company.profile.profileName, surfaces, surfacesDisabledOf(company));
 	const searchLabel = `${t("Search")} (${shortcutLabel()})`;
 	parts.searchToggle.setAttribute("aria-label", t("Search"));
 	parts.searchToggle.setAttribute("aria-keyshortcuts", SEARCH_SHORTCUT);
 	parts.searchToggle.title = searchLabel;
 	searchTarget = { company, parts };
+	const reattachedRail = parts.list.parentElement !== container;
 	reconcile(container, [parts.toolbar, parts.appsDrawer, parts.list, parts.foot]);
 	parts.collapsed = isCollapsed(container);
 	parts.close.hidden = !context.navigation;
@@ -1309,7 +1503,7 @@ export function renderRail(container: HTMLElement, company: CompanyController, c
 	if (section === "new") parts.add.setAttribute("aria-current", "page");
 	else parts.add.removeAttribute("aria-current");
 
-	drawInterfaces(parts, company, interfacesShown, postedApps, concepts, sites, route);
+	drawInterfaces(parts, company, interfacesShown, postedApps, concepts, route);
 	drawOwed(parts, company, owed, route);
 	parts.context = context;
 	const active = state.staff.filter((agent) => agent.employmentStatus === "active");
@@ -1428,13 +1622,15 @@ export function renderRail(container: HTMLElement, company: CompanyController, c
 		const presence = memberPresence(state, userId);
 		const href = `#/c/${profileId}/member/${userId}`;
 		const waiting = chat.unread > 0 && chat.last?.authorUserId === userId ? chat.last.text : undefined;
+		const where = waiting || !presence?.online ? undefined : personWhereIn(company, userId);
 		const model: MemberModel = {
 			userId,
 			name: member.displayName,
 			online: presence?.online === true,
-			line: waiting ?? presence?.text ?? "",
+			line: waiting ?? where?.label ?? presence?.text ?? "",
 			unread: chat.unread,
 			mentioned: chat.unread > 0,
+			...(where ? { go: where.href } : {}),
 		};
 		return row(`${keyPrefix}${href}`, href, model, activeMemberId === userId, build);
 	};
@@ -1478,23 +1674,25 @@ export function renderRail(container: HTMLElement, company: CompanyController, c
 		return row(`${keyPrefix}${href}`, href, roomModel(session, roomId), activeSessionId === session.sessionId, build);
 	};
 	// The member's pinned contacts stand among the pinned agents and group chats, each after the one it was put after.
-	const pinnedElements = weave(pinned, contactsIn("pinned")).flatMap((itemId) => {
-		const contact = contactOf.get(itemId);
-		if (contact) return contactShown(contact) ? [memberElement(itemId, "pin:", memberCard)] : [];
-		if (placedRooms.has(itemId)) return roomShown(itemId) ? [roomElement(itemId, "pin:", groupPinCard)] : [];
-		const agent = company.staffById(itemId);
-		return shown(agent)
-			? [
-					row(
-						`pin:#/c/${profileId}/staff/${agent.id}`,
-						`#/c/${profileId}/staff/${agent.id}`,
-						agentModel(agent),
-						isActive(agent.id),
-						pinCard,
-					),
-				]
-			: [];
-	});
+	const pinnedElements = surfaceRail
+		? []
+		: weave(pinned, contactsIn("pinned")).flatMap((itemId) => {
+				const contact = contactOf.get(itemId);
+				if (contact) return contactShown(contact) ? [memberElement(itemId, "pin:", memberCard)] : [];
+				if (placedRooms.has(itemId)) return roomShown(itemId) ? [roomElement(itemId, "pin:", groupPinCard)] : [];
+				const agent = company.staffById(itemId);
+				return shown(agent)
+					? [
+							row(
+								`pin:#/c/${profileId}/staff/${agent.id}`,
+								`#/c/${profileId}/staff/${agent.id}`,
+								agentModel(agent),
+								isActive(agent.id),
+								pinCard,
+							),
+						]
+					: [];
+			});
 	// A container's rows: the company's order of its agents and group chats, with the member's contacts woven in
 	// before the pinned and hidden ones are left out, so a contact keeps its place beside one that is pinned or hidden.
 	const inContainer = (sectionId: string | undefined) =>
@@ -1511,17 +1709,18 @@ export function renderRail(container: HTMLElement, company: CompanyController, c
 				return shown(agent) ? [agentElement(agent)] : [];
 			});
 	// The Members group: the contacts their member has put nowhere else, the dragged ones first, then as they joined.
-	const memberRows = weave([], contactsIn(MEMBERS_ZONE)).flatMap((userId) =>
-		contactShown(contactOf.get(userId)!) ? [memberElement(userId)] : [],
-	);
-	const sectionGroups = (sidebar?.sections ?? []).map((item) => {
-		let group = parts.sections.get(item.sectionId);
-		if (!group) {
-			group = sectionParts(`section:${item.sectionId}`, item.sectionId);
-			parts.sections.set(item.sectionId, group);
-		}
-		return { group, name: item.name, rows: inContainer(item.sectionId) };
-	});
+	const memberIds = weave([], contactsIn(MEMBERS_ZONE)).filter((userId) => contactShown(contactOf.get(userId)!));
+	const memberRows = memberIds.map((userId) => memberElement(userId));
+	const sectionGroups = surfaceRail
+		? []
+		: (sidebar?.sections ?? []).map((item) => {
+				let group = parts.sections.get(item.sectionId);
+				if (!group) {
+					group = sectionParts(`section:${item.sectionId}`, item.sectionId);
+					parts.sections.set(item.sectionId, group);
+				}
+				return { group, name: item.name, rows: inContainer(item.sectionId) };
+			});
 	for (const [sectionId] of parts.sections) if (!sectionIdSet.has(sectionId)) parts.sections.delete(sectionId);
 	const hiddenItems = roster.filter((itemId) => hidden.has(itemId));
 	// With them, the pages an owner or admin hid, for owners and admins: from here they show them again.
@@ -1562,46 +1761,47 @@ export function renderRail(container: HTMLElement, company: CompanyController, c
 			]
 		: [];
 	const activeStaffIds = new Set(active.map((agent) => agent.id));
-	const unassignedRows = [
-		...inContainer(undefined),
-		// Conversations that are not one agent's own thread and that the sidebar does not
-		// place: group chats on a cloud that places agents only, and group work.
-		...state.sessions
-			.filter(
-				(session) =>
-					session.status === "open" &&
-					// A pair transcript is reached from the chips in the agents' threads, never from the rail.
-					!isAgentPairSession(session) &&
-					!placedRooms.has(String(session.executionScope?.roomId).toLowerCase()) &&
-					(!session.staffAgentId ||
-						!activeStaffIds.has(session.staffAgentId) ||
-						(session.executionScope &&
-							("group" in session.executionScope ||
-								("roomId" in session.executionScope && session.executionScope.agentThread !== true)))),
-			)
-			.map((session) => {
-				const roomId = isGroupChat(session) ? String(session.executionScope?.roomId).toLowerCase() : undefined;
-				const href = `#/c/${profileId}/chat/${session.sessionId}`;
-				return row(
-					href,
-					href,
-					roomId && UUID_PATTERN.test(roomId)
-						? roomModel(session, roomId)
-						: {
-								title: session.title,
-								subtitle: isGroupChat(session)
-									? (state.groups?.[String(session.executionScope?.roomId)]?.subtitle ?? t("Group chat"))
-									: t("company"),
-								kind: isGroupChat(session) ? ("Group chat" as const) : ("company" as const),
-								agents: company.groupAgents(session.sessionId),
-								selected: activeSessionId === session.sessionId,
-								mentioned: mentionedIn(session.sessionId),
-							},
-					activeSessionId === session.sessionId,
-					sessionRow,
-				);
-			}),
-	];
+	const unassignedRows = surfaceRail
+		? []
+		: [
+				...inContainer(undefined),
+				...state.sessions
+					.filter(
+						(session) =>
+							session.status === "open" &&
+							!isAgentPairSession(session) &&
+							!placedRooms.has(String(session.executionScope?.roomId).toLowerCase()) &&
+							(!session.staffAgentId ||
+								!activeStaffIds.has(session.staffAgentId) ||
+								(session.executionScope &&
+									("group" in session.executionScope ||
+										("roomId" in session.executionScope && session.executionScope.agentThread !== true)))),
+					)
+					.map((session) => {
+						const roomId = isGroupChat(session)
+							? String(session.executionScope?.roomId).toLowerCase()
+							: undefined;
+						const href = `#/c/${profileId}/chat/${session.sessionId}`;
+						return row(
+							href,
+							href,
+							roomId && UUID_PATTERN.test(roomId)
+								? roomModel(session, roomId)
+								: {
+										title: session.title,
+										subtitle: isGroupChat(session)
+											? (state.groups?.[String(session.executionScope?.roomId)]?.subtitle ?? t("Group chat"))
+											: t("company"),
+										kind: isGroupChat(session) ? ("Group chat" as const) : ("company" as const),
+										agents: company.groupAgents(session.sessionId),
+										selected: activeSessionId === session.sessionId,
+										mentioned: mentionedIn(session.sessionId),
+									},
+							activeSessionId === session.sessionId,
+							sessionRow,
+						);
+					}),
+			];
 	// An error notice is built again only when its text changes, so it is not announced again.
 	const notices = new Map<string, { text: string; element: HTMLElement }>();
 	const errorNotice = (about: string, text: string | undefined, retry: () => HTMLElement) => {
@@ -1688,6 +1888,7 @@ export function renderRail(container: HTMLElement, company: CompanyController, c
 		placing,
 		unassignedRows.map(rowKeyOf),
 		memberRows.map(rowKeyOf),
+		Boolean(context.invites && state.team?.capabilities.manageMembers),
 		hiddenGroup.open,
 		hiddenCount,
 		hiddenUnread,
@@ -1768,44 +1969,19 @@ export function renderRail(container: HTMLElement, company: CompanyController, c
 		parts.unassigned.el.removeAttribute("aria-labelledby");
 	}
 	reconcile(parts.unassigned.list, unassignedRows);
-	// The Members group is a zone only contacts land in, where the cloud keeps their places. Its title parts it from
-	// the sections above it, as Unassigned's does. With nobody in it, it shows only while a contact is dragged, so one
-	// can be dropped back there (styles/app.css).
-	const hasMembersSurface = Boolean(
-		surfaceRail &&
-			surfacesStore?.state.surfaces.some((surface) => surface.status === "active" && surface.slug === "members"),
+	const canInvite = Boolean(context.invites && state.team?.capabilities.manageMembers);
+	const people = memberRows.length + Number(canInvite);
+	zone(parts.members.el, placing);
+	parts.members.el.classList.toggle("is-empty", !people);
+	reconcile(parts.members.list, canInvite ? [...memberRows, parts.invite] : memberRows);
+	const membersFold = parts.membersFold;
+	membersFold.rowCount = memberRows.length;
+	membersFold.holding = memberIds.filter(
+		(userId) => userId === activeMemberId || (memberChats?.[userId]?.unread ?? 0) > 0,
 	);
-	const memberUnread = contacts.reduce(
-		(sum, contact) =>
-			sum + (contact.zone === MEMBERS_ZONE && !contact.hidden ? (memberChats?.[contact.userId]?.unread ?? 0) : 0),
-		0,
-	);
-	zone(parts.members.el, placing && !hasMembersSurface);
-	parts.members.title.hidden = !sectioned;
-	parts.members.el.classList.toggle("is-empty", !memberRows.length);
-	reconcile(parts.members.list, hasMembersSurface ? [] : memberRows);
-	surfaceRail?.update(
-		activeSurfaceSlug,
-		false,
-		hasMembersSurface ? { rows: memberRows, unread: memberUnread, active: Boolean(activeMemberId) } : undefined,
-	);
-	// Collapsed, where section titles hide, a short line parts each group of agents from the
-	// group above it: never under the Co-Founder, never around a section with no one in it.
-	let above = pinnedElements.length > 0;
-	for (const [element, count] of [
-		...sectionGroups.map(({ group, rows: sectionRows }) => [group.el, sectionRows.length] as const),
-		[parts.unassigned.el, unassignedRows.length] as const,
-		[parts.members.el, hasMembersSurface ? 0 : memberRows.length] as const,
-	]) {
-		element.classList.toggle("rail-divided", above && count > 0);
-		above ||= count > 0;
-	}
-	reconcile(parts.cofounderGroup, cofounderElement ? [cofounderElement] : []);
-	const legacyNodes = [
-		sidebar || pinnedElements.length ? parts.pinnedGroup : null,
-		...sectionGroups.map(({ group }) => group.el),
-		unassignedRows.length || sectioned ? parts.unassigned.el : null,
-	].filter((element) => element !== null);
+	membersFold.released = new Set(membersFold.holding.filter((userId) => membersFold.released.has(userId)));
+	paintMembersFold(parts);
+	surfaceRail?.update(activeSurfaceSlug);
 	const companyAgents = active.filter(
 		(agent) => agent.id !== cofounderId && !foldedAgents[agent.id] && !hidden.has(agent.id),
 	);
@@ -1817,7 +1993,11 @@ export function renderRail(container: HTMLElement, company: CompanyController, c
 		(agent) => !agentWorks(company.agentState(agent.id)) && !state.agentNotes?.[agent.id]?.next,
 	);
 	const activeAgentId =
-		context.route.name === "company" && context.route.section === "staff" ? context.route.id : undefined;
+		context.route.name === "company" && context.route.section === "staff"
+			? context.route.id
+			: activeSessionId
+				? (state.sessions.find((session) => session.sessionId === activeSessionId)?.staffAgentId ?? undefined)
+				: undefined;
 	const agentsHub = surfaceRail
 		? syncAgentsHub(company, {
 				profileId,
@@ -1827,6 +2007,25 @@ export function renderRail(container: HTMLElement, company: CompanyController, c
 				idleStaff,
 			})
 		: null;
+	// Collapsed, where section titles hide, a short line parts each group of agents from the
+	// group above it: never under the Co-Founder, never around a section with no one in it.
+	let above = surfaceRail ? agentsHub !== null : pinnedElements.length > 0;
+	for (const [element, count] of [
+		...sectionGroups.map(({ group, rows: sectionRows }) => [group.el, sectionRows.length] as const),
+		[parts.unassigned.el, unassignedRows.length] as const,
+		[parts.members.el, people] as const,
+	]) {
+		element.classList.toggle("rail-divided", above && count > 0);
+		above ||= count > 0;
+	}
+	reconcile(parts.cofounderGroup, cofounderElement ? [cofounderElement] : []);
+	const legacyNodes = [
+		sidebar || pinnedElements.length ? parts.pinnedGroup : null,
+		...sectionGroups.map(({ group }) => group.el),
+		unassignedRows.length || sectioned ? parts.unassigned.el : null,
+	].filter((element) => element !== null);
+	const reattachedSurfaceRail = surfaceRail !== undefined && surfaceRail.el.parentElement !== parts.list;
+	const reattachedAgentsHub = agentsHub !== null && agentsHub.parentElement !== parts.dock;
 	reconcile(
 		parts.list,
 		[
@@ -1834,16 +2033,23 @@ export function renderRail(container: HTMLElement, company: CompanyController, c
 			cofounderElement ? parts.cofounderGroup : null,
 			surfaceRail ? surfaceRail.el : null,
 			parts.loading ?? null,
-			...(agentsHub ? [agentsHub] : surfaceRail ? [] : legacyNodes),
-			!hasMembersSurface && (memberRows.length || placing) ? parts.members.el : null,
+			...(agentsHub || surfaceRail ? [] : legacyNodes),
 			hiddenCount ? hiddenGroup.el : null,
 			empty && !surfaceRail ? parts.empty : null,
+			agentsHub || people || placing ? parts.dock : null,
 			parts.hover.attached ?? null,
 			parts.selection.moving ?? null,
 		].filter((element) => element !== null),
 	);
+	reconcile(
+		parts.dock,
+		[agentsHub, people || placing ? parts.members.el : null, parts.dockHover.attached ?? null].filter(
+			(element) => element !== null,
+		),
+	);
 	if (shouldMeasure) parts.selection.move(parts.list);
 	parts.hover.settle();
+	parts.dockHover.settle();
 	if (shouldMeasure) glideRows(parts.list, places);
 	parts.layoutKey = layoutKey;
 	parts.rows = rows;
@@ -1884,6 +2090,10 @@ export function renderRail(container: HTMLElement, company: CompanyController, c
 	const menu = accountMenuElement(context, company);
 	if (menu.parentElement !== parts.foot) parts.foot.append(menu);
 	paintPresence(container, parts, company);
+	if (reattachedRail || reattachedSurfaceRail || reattachedAgentsHub) {
+		reviveFigures(container);
+		reviveGroupAvatars(container);
+	}
 	restoreFocus();
 }
 
@@ -1897,9 +2107,10 @@ interface AgentsHubParts {
 	held: boolean;
 	activeAgentId: string | undefined;
 	releasedFor: string | undefined;
+	offersKey: string;
+	releasedOffers: string | undefined;
 	rowCount: number;
 	readonly workingWrap: HTMLElement;
-	readonly workingTitle: HTMLElement;
 	readonly workingList: HTMLElement;
 	readonly scheduledWrap: HTMLElement;
 	readonly scheduledTitle: HTMLElement;
@@ -1957,9 +2168,8 @@ function syncAgentsHub(company: CompanyController, input: AgentsHubInput): HTMLE
 			count,
 			h("span", { class: "rail-agents-chevron", "aria-hidden": "true" }, icon("chevron-down")),
 		);
-		const workingTitle = h("div", { class: "rail-agents-subhead" }, t("Working"));
 		const workingList = h("div", { class: "rail-agents-list" });
-		const workingWrap = h("div", { class: "rail-agents-sub", hidden: true }, workingTitle, workingList);
+		const workingWrap = h("div", { class: "rail-agents-sub", hidden: true }, workingList);
 		const scheduledTitle = h("div", { class: "rail-agents-subhead" }, t("Scheduled"));
 		const scheduledList = h("div", { class: "rail-agents-list" });
 		const scheduledWrap = h("div", { class: "rail-agents-sub", hidden: true }, scheduledTitle, scheduledList);
@@ -1969,9 +2179,7 @@ function syncAgentsHub(company: CompanyController, input: AgentsHubInput): HTMLE
 		const body = h(
 			"div",
 			{ class: "rail-agents-body", id: "rail-agents-body" },
-			workingWrap,
-			scheduledWrap,
-			idleWrap,
+			h("div", { class: "rail-agents-inner" }, workingWrap, scheduledWrap, idleWrap),
 		);
 		const el = h("div", { class: "rail-agents-hub", role: "group", "aria-label": t("Agents") }, toggle, body);
 		let open = false;
@@ -1990,9 +2198,10 @@ function syncAgentsHub(company: CompanyController, input: AgentsHubInput): HTMLE
 			held: false,
 			activeAgentId: undefined,
 			releasedFor: undefined,
+			offersKey: "",
+			releasedOffers: undefined,
 			rowCount: 0,
 			workingWrap,
-			workingTitle,
 			workingList,
 			scheduledWrap,
 			scheduledTitle,
@@ -2010,6 +2219,7 @@ function syncAgentsHub(company: CompanyController, input: AgentsHubInput): HTMLE
 			made.open = !(made.open || made.held);
 			made.held = false;
 			made.releasedFor = made.activeAgentId;
+			made.releasedOffers = made.offersKey;
 			try {
 				localStorage.setItem(AGENTS_OPEN_KEY, made.open ? "1" : "0");
 			} catch {
@@ -2025,11 +2235,9 @@ function syncAgentsHub(company: CompanyController, input: AgentsHubInput): HTMLE
 	hub.title.textContent = t("Agents");
 	hub.el.setAttribute("aria-label", t("Agents"));
 
-	hub.workingTitle.textContent = t("Working");
 	hub.workingWrap.hidden = !hasWorking;
 	const workingKey = JSON.stringify([
 		locale,
-		input.activeAgentId,
 		input.workingStaff.map((agent) => [agent.id, agent.displayName, company.agentState(agent.id)]),
 		explorations.map(({ surface, exploration, variants }) => [
 			surface.slug,
@@ -2047,20 +2255,20 @@ function syncAgentsHub(company: CompanyController, input: AgentsHubInput): HTMLE
 			session.state,
 			running,
 			session.openChangeCount,
-			hasConflictedChange(session),
+			store.turnHolder(session)?.userId ?? "",
 		]),
 	]);
-	if (workingKey !== hub.workingKey) {
-		hub.workingKey = workingKey;
+	if (workingKey !== hub.workingKey || hub.workingList.querySelector("[data-motion-unavailable]")) {
 		const workingRows: HTMLElement[] = [
 			...input.workingStaff.map((agent) => {
 				const look = AGENT_LOOK[company.agentState(agent.id)];
 				return h(
 					"a",
 					{
-						class: `rail-agent-hub-row is-working${input.activeAgentId === agent.id ? " active" : ""}`,
+						class: "rail-agent-hub-row is-working",
 						href: `#/c/${input.profileId}/staff/${agent.id}`,
 						draggable: "false",
+						"data-agent-id": agent.id,
 					},
 					h(
 						"span",
@@ -2108,18 +2316,16 @@ function syncAgentsHub(company: CompanyController, input: AgentsHubInput): HTMLE
 				const status: HTMLElement | string = running
 					? crewWave()
 					: session.state === "needs_input"
-						? t("Needs you")
-						: hasConflictedChange(session)
-							? t("Conflict")
-							: actions
-								? open > 1
-									? t("{count} actions ready", { count: open })
-									: t("Action ready")
-								: open === 1
-									? t("1 change ready")
-									: open > 1
-										? t("{count} changes ready", { count: open })
-										: t("Ready");
+						? t("Paused")
+						: actions
+							? open > 1
+								? t("{count} actions ready", { count: open })
+								: t("Action ready")
+							: open === 1
+								? t("1 change ready")
+								: open > 1
+									? t("{count} changes ready", { count: open })
+									: t("Ready");
 				return h(
 					"button",
 					{
@@ -2131,7 +2337,7 @@ function syncAgentsHub(company: CompanyController, input: AgentsHubInput): HTMLE
 							store.openDrawer(surface.id, session.id);
 						},
 					},
-					hub!.workingCrew.take(session, 32),
+					hub!.workingCrew.take(session, 32, "", store.turnHolder(session)),
 					h("span", { class: "rail-agent-hub-copy" }, h("strong", null, session.title), h("small", null, status)),
 					h("span", { class: "rail-agent-surface-tag" }, surface.title),
 				);
@@ -2139,39 +2345,93 @@ function syncAgentsHub(company: CompanyController, input: AgentsHubInput): HTMLE
 		];
 		hub.workingList.replaceChildren(...workingRows);
 		hub.workingCrew.settle();
+		hub.workingKey = workingKey;
 	}
 
 	hub.scheduledTitle.textContent = t("Scheduled");
 	hub.scheduledWrap.hidden = !hasScheduled;
 	const companyState = company.store.get();
+	const viewer = company.userId;
+	const role = companyState.team?.role;
+	const members = companyState.team?.members ?? [];
 	const surfaceTitleBySlug = new Map(state.surfaces.map((surface) => [surface.slug, surface.title]));
 	const scheduledKey = JSON.stringify([
 		locale,
-		input.activeAgentId,
+		viewer,
+		role,
+		members.map((member) => [member.userId, member.displayName, member.role]),
 		automations.map((item) => [
 			item.id,
 			item.title,
 			item.scheduleSummary,
 			item.enabled,
 			item.targetSurfaceSlug,
-			Boolean(state.busy[`automation:${item.id}`]),
+			item.status,
+			item.ownerUserId,
+			item.offer,
+			Boolean(state.busy[`automation:${item.id}`] || state.busy[`automation:delete:${item.id}`]),
 		]),
 		input.scheduledStaff.map((agent) => [agent.id, agent.displayName, companyState.agentNotes?.[agent.id]?.next]),
 	]);
-	if (scheduledKey !== hub.scheduledKey) {
-		hub.scheduledKey = scheduledKey;
+	if (scheduledKey !== hub.scheduledKey || hub.scheduledList.querySelector("[data-motion-unavailable]")) {
 		const scheduledRows: HTMLElement[] = [
 			...automations.map((automation) => {
 				const targetTitle = automation.targetSurfaceSlug
 					? surfaceTitleBySlug.get(automation.targetSurfaceSlug)
 					: undefined;
+				const busy = Boolean(
+					state.busy[`automation:${automation.id}`] || state.busy[`automation:delete:${automation.id}`],
+				);
+				const owned = automationOwnerView(automation, viewer, role, members);
+				const when = targetTitle ? `${targetTitle} · ${automation.scheduleSummary}` : automation.scheduleSummary;
+				const line = owned.note ? `${owned.note} · ${when}` : when;
+				const stand = hub!.scheduledCrew.takeScheduled(automation.id, automation.enabled, 32, automation.title);
+				const offered = owned.offeredToYou;
+				const answer = offered
+					? h(
+							"span",
+							{ class: "rail-automation-answer" },
+							...([true, false] as const).map((yes) =>
+								h(
+									"button",
+									{
+										type: "button",
+										class: yes ? "is-yes" : "",
+										disabled: busy,
+										"aria-label": yes
+											? t("Yes, take {title} from {name}", {
+													title: automation.title,
+													name: firstName(offered.from.name),
+												})
+											: t("No, leave {title} with {name}", {
+													title: automation.title,
+													name: firstName(offered.from.name),
+												}),
+										onclick: () => void store.answerAutomationOffer(automation.id, offered.offerId, yes),
+									},
+									icon(yes ? "check" : "close"),
+								),
+							),
+						)
+					: owned.mayTake
+						? h(
+								"button",
+								{
+									type: "button",
+									class: "rail-automation-take",
+									disabled: busy,
+									onclick: () => void store.offerAutomation(automation.id, viewer),
+								},
+								t("Take it"),
+							)
+						: null;
 				const toggle = h("button", {
 					type: "button",
 					class: "surface-switch",
 					role: "switch",
 					"aria-checked": String(automation.enabled),
 					"aria-label": t("Turn {name} on or off", { name: automation.title }),
-					disabled: Boolean(state.busy[`automation:${automation.id}`]),
+					disabled: busy,
 					onclick: (event: MouseEvent) => {
 						event.stopPropagation();
 						void store.toggleAutomation(automation.id, !automation.enabled);
@@ -2180,7 +2440,7 @@ function syncAgentsHub(company: CompanyController, input: AgentsHubInput): HTMLE
 				return h(
 					"div",
 					{
-						class: `rail-agent-sched${automation.enabled ? "" : " is-paused"}`,
+						class: `rail-agent-sched${automation.enabled ? "" : " is-paused"}${offered ? " is-offered" : ""}`,
 						"data-scheduled-agent": automation.id,
 					},
 					h(
@@ -2188,20 +2448,24 @@ function syncAgentsHub(company: CompanyController, input: AgentsHubInput): HTMLE
 						{
 							type: "button",
 							class: "rail-agent-hub-row",
-							onclick: () => openScheduleAgentSheet(store, automation),
+							onclick: () => {
+								const onDelete = canDeleteAutomation(company, store, automation)
+									? () => void deleteAutomation(company, automation.id)
+									: undefined;
+								withSurfaceMigrationSheet((mod) =>
+									mod.openScheduleAgentSheet(store, automation, onDelete ? { onDelete } : undefined),
+								);
+							},
 						},
-						hub!.scheduledCrew.takeScheduled(automation.id, automation.enabled, 32, automation.title),
+						owned.face ? h("span", { class: "rail-automation-fig" }, stand, automationFace(owned.face)) : stand,
 						h(
 							"span",
 							{ class: "rail-agent-hub-copy" },
 							h("strong", null, automation.title),
-							h(
-								"small",
-								{ title: automation.scheduleSummary },
-								targetTitle ? `${targetTitle} · ${automation.scheduleSummary}` : automation.scheduleSummary,
-							),
+							h("small", { title: line }, line),
 						),
 					),
+					answer,
 					toggle,
 				);
 			}),
@@ -2214,7 +2478,7 @@ function syncAgentsHub(company: CompanyController, input: AgentsHubInput): HTMLE
 				return h(
 					"a",
 					{
-						class: `rail-agent-hub-row${input.activeAgentId === agent.id ? " active" : ""}`,
+						class: "rail-agent-hub-row",
 						href: `#/c/${input.profileId}/staff/${agent.id}`,
 						draggable: "false",
 						"data-agent-id": agent.id,
@@ -2235,22 +2499,18 @@ function syncAgentsHub(company: CompanyController, input: AgentsHubInput): HTMLE
 		];
 		hub.scheduledList.replaceChildren(...scheduledRows);
 		hub.scheduledCrew.settle();
+		hub.scheduledKey = scheduledKey;
 	}
 
 	hub.idleTitle.textContent = t("Ready");
 	hub.idleWrap.hidden = !hasIdle;
-	const idleKey = JSON.stringify([
-		locale,
-		input.activeAgentId,
-		input.idleStaff.map((agent) => [agent.id, agent.displayName, agent.role]),
-	]);
-	if (idleKey !== hub.idleKey) {
-		hub.idleKey = idleKey;
+	const idleKey = JSON.stringify([locale, input.idleStaff.map((agent) => [agent.id, agent.displayName, agent.role])]);
+	if (idleKey !== hub.idleKey || hub.idleList.querySelector("[data-motion-unavailable]")) {
 		const idleRows = input.idleStaff.map((agent) =>
 			h(
 				"a",
 				{
-					class: `rail-agent-hub-row${input.activeAgentId === agent.id ? " active" : ""}`,
+					class: "rail-agent-hub-row",
 					href: `#/c/${input.profileId}/staff/${agent.id}`,
 					draggable: "false",
 					"data-agent-id": agent.id,
@@ -2269,6 +2529,11 @@ function syncAgentsHub(company: CompanyController, input: AgentsHubInput): HTMLE
 			),
 		);
 		hub.idleList.replaceChildren(...idleRows);
+		hub.idleKey = idleKey;
+	}
+
+	for (const row of hub.body.querySelectorAll<HTMLElement>("[data-agent-id]")) {
+		row.classList.toggle("active", row.dataset.agentId === input.activeAgentId);
 	}
 
 	hub.rowCount =
@@ -2280,16 +2545,276 @@ function syncAgentsHub(company: CompanyController, input: AgentsHubInput): HTMLE
 		);
 	if (input.activeAgentId !== hub.activeAgentId) hub.releasedFor = undefined;
 	hub.activeAgentId = input.activeAgentId;
-	hub.held = activeInside && hub.releasedFor !== input.activeAgentId;
+	hub.offersKey = automations
+		.flatMap((automation) => (offerWaitsOn(automation, viewer) && automation.offer ? [automation.offer.id] : []))
+		.join(",");
+	hub.held =
+		(activeInside && hub.releasedFor !== input.activeAgentId) ||
+		(hub.offersKey !== "" && hub.releasedOffers !== hub.offersKey);
 	paintAgentsFold(hub);
 	return hub.el;
+}
+
+function automationFace(face: AutomationPerson | "nobody"): HTMLElement {
+	if (face === "nobody") return h("span", { class: "rail-automation-face is-nobody", title: t("Nobody") }, "?");
+	const avatar = personAvatar(face.name, face.userId);
+	avatar.classList.add("rail-automation-face");
+	avatar.title = face.name;
+	return avatar;
+}
+
+const renamingAutomations = new WeakMap<CompanyController, Set<string>>();
+const deletingAutomations = new WeakMap<CompanyController, Set<string>>();
+const removingHubItems = new WeakMap<CompanyController, Set<string>>();
+
+function actionGuard(map: WeakMap<CompanyController, Set<string>>, company: CompanyController): Set<string> {
+	let pending = map.get(company);
+	if (!pending) {
+		pending = new Set();
+		map.set(company, pending);
+	}
+	return pending;
+}
+
+function canManageAutomation(
+	company: CompanyController,
+	store: SurfacesStore,
+	automation: SurfaceAutomationSummary,
+): boolean {
+	if (automation.id.startsWith("local-")) return store.isLocalInteractive;
+	const capabilities = company.store.get().team?.capabilities;
+	return automation.ownable ? capabilities?.write === true : capabilities?.authorize === true;
+}
+
+function canRenameAutomation(
+	company: CompanyController,
+	store: SurfacesStore,
+	automation: SurfaceAutomationSummary,
+): boolean {
+	return (
+		canManageAutomation(company, store, automation) &&
+		(automation.id.startsWith("local-") || automation.ownable || store.canRenameLegacyRoutine)
+	);
+}
+
+function canDeleteAutomation(
+	company: CompanyController,
+	store: SurfacesStore,
+	automation: SurfaceAutomationSummary,
+): boolean {
+	return (
+		canManageAutomation(company, store, automation) &&
+		(automation.id.startsWith("local-") || automation.ownable || store.canDeleteLegacyRoutine)
+	);
+}
+
+async function copyRailId(company: CompanyController, id: string): Promise<void> {
+	try {
+		if (!navigator.clipboard) throw new Error("No clipboard");
+		await navigator.clipboard.writeText(id);
+	} catch {
+		if (!company.signal.aborted) company.reportRailError(t("The ID could not be copied."));
+	}
+}
+
+async function renameAutomation(company: CompanyController, automationId: string): Promise<void> {
+	const pending = actionGuard(renamingAutomations, company);
+	if (pending.has(automationId)) return;
+	pending.add(automationId);
+	try {
+		const store = surfacesOf(company);
+		const current = store?.state.automations.find((item) => item.id === automationId);
+		if (!store || !current) return;
+		const title = await nameDialog({
+			title: t("Rename"),
+			label: t("Name"),
+			value: current.title,
+			confirm: t("Rename"),
+			maxLength: current.ownable ? 120 : 160,
+			signal: company.signal,
+		});
+		if (!title) return;
+		company.reportRailError(undefined);
+		const updated = await store.updateScheduledAgent(automationId, { title });
+		if (!updated && !company.signal.aborted)
+			company.reportRailError(t("{name} could not be renamed.", { name: current.title }));
+	} finally {
+		pending.delete(automationId);
+	}
+}
+
+async function deleteAutomation(company: CompanyController, automationId: string): Promise<void> {
+	const pending = actionGuard(deletingAutomations, company);
+	if (pending.has(automationId)) return;
+	pending.add(automationId);
+	try {
+		const store = surfacesOf(company);
+		const current = store?.state.automations.find((item) => item.id === automationId);
+		if (!store || !current) return;
+		const confirmed = await confirmDialog(
+			t("Delete {name}? It is removed for everyone in the company.", { name: current.title }),
+			t("Delete"),
+			true,
+			undefined,
+			company.signal,
+		);
+		if (!confirmed) return;
+		company.reportRailError(undefined);
+		if (!(await store.deleteScheduledAgent(automationId)) && !company.signal.aborted)
+			company.reportRailError(t("{name} could not be deleted.", { name: current.title }));
+	} finally {
+		pending.delete(automationId);
+	}
+}
+
+function automationMenu(company: CompanyController, automationId: string): MenuEntry[] {
+	const store = surfacesOf(company);
+	const automation = store?.state.automations.find((item) => item.id === automationId);
+	if (!store || !automation) return [];
+	const team = company.store.get().team;
+	const ownership = automationChoices(automation, company.userId, team?.role, team?.members ?? []).map(
+		(choice): MenuEntry => {
+			if (choice.kind === "hand")
+				return {
+					label: t("Hand to {name}", { name: firstName(choice.to.name) }),
+					lead: personAvatar(choice.to.name, choice.to.userId),
+					select: () => void store.offerAutomation(automationId, choice.to.userId),
+				};
+			if (choice.kind === "take")
+				return { label: t("Take it"), select: () => void store.offerAutomation(automationId, company.userId) };
+			return {
+				label: t("Take the offer back"),
+				select: () => void store.answerAutomationOffer(automationId, choice.offerId, false),
+			};
+		},
+	);
+	const items: MenuEntry[] = [...ownership];
+	if (ownership.length) items.push({ kind: "separator" });
+	if (canRenameAutomation(company, store, automation))
+		items.push({ label: t("Rename"), icon: "edit", select: () => void renameAutomation(company, automationId) });
+	items.push({ label: t("Copy ID"), icon: "copy", select: () => void copyRailId(company, automation.id) });
+	if (canDeleteAutomation(company, store, automation))
+		items.push(
+			{ kind: "separator" },
+			{
+				label: t("Delete"),
+				icon: "trash",
+				danger: true,
+				select: () => void deleteAutomation(company, automationId),
+			},
+		);
+	return items;
+}
+
+function hubSessionMenu(company: CompanyController, sessionId: string): MenuEntry[] {
+	const store = surfacesOf(company);
+	const session = store?.session(sessionId);
+	if (!store || !session) return [];
+	const canRemove = store.isLocalInteractive || company.store.get().team?.capabilities.write === true;
+	return [
+		{ label: t("Copy ID"), icon: "copy", select: () => void copyRailId(company, session.id) },
+		...(canRemove
+			? [
+					{ kind: "separator" as const },
+					{
+						label: t("Remove"),
+						icon: "trash",
+						danger: true,
+						select: () => void removeHubSession(company, sessionId),
+					},
+				]
+			: []),
+	];
+}
+
+async function removeHubSession(company: CompanyController, sessionId: string): Promise<void> {
+	const pending = actionGuard(removingHubItems, company);
+	if (pending.has(sessionId)) return;
+	pending.add(sessionId);
+	try {
+		const store = surfacesOf(company);
+		const session = store?.session(sessionId);
+		if (!store || !session) return;
+		const running = isRunningSession(session);
+		const open = session.changes.some(isOpenChange);
+		if (running || open) {
+			const question = running
+				? t("Remove {title}? The agent stops and its unapproved changes are dropped.", { title: session.title })
+				: t("Remove {title}? Its unapproved changes are dropped.", { title: session.title });
+			if (!(await confirmDialog(question, t("Remove"), true, undefined, company.signal))) return;
+		}
+		company.reportRailError(undefined);
+		if (!(await store.discardSession(sessionId)) && !company.signal.aborted)
+			company.reportRailError(t("{name} could not be deleted.", { name: session.title }));
+	} finally {
+		pending.delete(sessionId);
+	}
+}
+
+function findHubExploration(store: SurfacesStore, explorationId: string) {
+	for (const workspace of Object.values(store.state.workspaces)) {
+		const exploration = workspace.explorations.find((item) => item.id === explorationId);
+		if (!exploration) continue;
+		const variants = exploration.variantSessionIds
+			.map((id) => workspace.activeSessions.find((session) => session.id === id))
+			.filter((session): session is SurfaceSession => Boolean(session));
+		return { exploration, variants };
+	}
+	return undefined;
+}
+
+function hubExplorationMenu(company: CompanyController, explorationId: string): MenuEntry[] {
+	const store = surfacesOf(company);
+	const found = store ? findHubExploration(store, explorationId) : undefined;
+	if (!store || !found) return [];
+	const canRemove = store.isLocalInteractive || company.store.get().team?.capabilities.write === true;
+	return [
+		{ label: t("Copy ID"), icon: "copy", select: () => void copyRailId(company, found.exploration.id) },
+		...(canRemove
+			? [
+					{ kind: "separator" as const },
+					{
+						label: t("Remove"),
+						icon: "trash",
+						danger: true,
+						select: () => void removeHubExploration(company, explorationId),
+					},
+				]
+			: []),
+	];
+}
+
+async function removeHubExploration(company: CompanyController, explorationId: string): Promise<void> {
+	const pending = actionGuard(removingHubItems, company);
+	if (pending.has(explorationId)) return;
+	pending.add(explorationId);
+	try {
+		const store = surfacesOf(company);
+		const found = store ? findHubExploration(store, explorationId) : undefined;
+		if (!store || !found) return;
+		const running = found.variants.some(isRunningSession);
+		const open = found.variants.some((variant) => variant.changes.some(isOpenChange));
+		if (running || open) {
+			const question = running
+				? t("Remove {title}? The agent stops and its unapproved changes are dropped.", {
+						title: found.exploration.title,
+					})
+				: t("Remove {title}? Its unapproved changes are dropped.", { title: found.exploration.title });
+			if (!(await confirmDialog(question, t("Remove"), true, undefined, company.signal))) return;
+		}
+		company.reportRailError(undefined);
+		if (!(await store.discardExploration(found.exploration)) && !company.signal.aborted)
+			company.reportRailError(t("{name} could not be deleted.", { name: found.exploration.title }));
+	} finally {
+		pending.delete(explorationId);
+	}
 }
 
 function paintAgentsFold(hub: AgentsHubParts): void {
 	const shown = hub.open || hub.held;
 	hub.el.classList.toggle("is-open", shown);
 	hub.toggle.setAttribute("aria-expanded", String(shown));
-	hub.body.hidden = !shown;
+	hub.body.toggleAttribute("inert", !shown);
 	hub.count.textContent = String(hub.rowCount);
 	hub.count.hidden = shown;
 	hub.toggle.setAttribute("aria-label", shown ? t("Agents") : t("Agents: {count}", { count: hub.rowCount }));
@@ -2301,8 +2826,25 @@ function surfaceRailFor(company: CompanyController): SurfaceRail | undefined {
 	if (!store) return undefined;
 	let rail = surfaceRails.get(company);
 	if (!rail) {
-		rail = new SurfaceRail(store, company.profile.profileId, company.signal, () =>
-			openCreateSurfaceSheet(store, company.profile.profileId),
+		rail = new SurfaceRail(
+			store,
+			company.profile.profileId,
+			company.signal,
+			{
+				layout: () => company.store.get().surfaceRail?.layout,
+				canArrange: () => company.canArrangeSurfaces(),
+				change: (next) => void company.changeSurfaceRail(next),
+				refuse: (message) => company.reportRailError(message),
+			},
+			(text) => company.reportRailError(text),
+			(surface) => siteAnswer(company.store.get(), surface),
+			{
+				canManage: () => {
+					const role = company.store.get().team?.role;
+					return role === "owner" || role === "admin";
+				},
+				open: (surface) => withSurfaceMigrationSheet((mod) => mod.openSurfaceCodeSourceSheet(store, surface)),
+			},
 		);
 		surfaceRails.set(company, rail);
 	}
@@ -2318,9 +2860,7 @@ function placeOf(element: HTMLElement): string | undefined {
 	if (roomId) return `room:${roomId.toLowerCase()}`;
 	if (owedPlace) return owedPlace;
 	if (!appKey) return undefined;
-	return appKey.startsWith("app:") || appKey === "concepts" || appKey === "sites" || appKey === "whats-new"
-		? appKey
-		: `page:${appKey}`;
+	return appKey.startsWith("app:") || appKey === "concepts" || appKey === "whats-new" ? appKey : `page:${appKey}`;
 }
 
 function paintPresence(container: HTMLElement, parts: RailParts, company: CompanyController): void {
@@ -2484,7 +3024,6 @@ function drawInterfaces(
 	shown: readonly CompanyInterface[],
 	apps: readonly CompanyApp[],
 	concepts: number,
-	sites: number,
 	route: Route,
 ): void {
 	const profileId = company.profile.profileId;
@@ -2566,24 +3105,6 @@ function drawInterfaces(
 		element.dataset.appKey = key;
 		element.dataset.ownEmblem = "board";
 		const open = route.name === "company" && route.section === "concepts";
-		element.classList.toggle("active", open);
-		if (open) element.setAttribute("aria-current", "page");
-		else element.removeAttribute("aria-current");
-		elements.push(element);
-	}
-	// The company's websites: one entry for the Sites page, which lists them all.
-	if (sites > 0) {
-		const key = "sites";
-		colours.set(key, "blue");
-		const choice = emblemChoice(key);
-		const model = JSON.stringify([key, t("Sites"), sites, choice.model]);
-		const kept = parts.interfaceRows.get(key);
-		const element = kept?.shown === model ? kept.element : withEmblem(sitesIcon(`#/c/${profileId}/sites`), choice);
-		rows.set(key, { shown: model, element });
-		// Its key, as every drawer entry has: the member's drag and Alt-arrow order it, and the order is kept.
-		element.dataset.appKey = key;
-		element.dataset.ownEmblem = "globe";
-		const open = route.name === "company" && route.section === "sites";
 		element.classList.toggle("active", open);
 		if (open) element.setAttribute("aria-current", "page");
 		else element.removeAttribute("aria-current");
@@ -2812,25 +3333,36 @@ function placeTiles(parts: RailParts, drawn: readonly HTMLElement[]): void {
 	if (!before || !box) return;
 	const groupTile = folding ? drawn.find((element) => element.dataset.appKey === folding) : undefined;
 	const target = groupTile?.querySelector(".rail-app-stand")?.getBoundingClientRect();
-	let entering = 0;
+	const enteringTiles: HTMLElement[] = [];
+	const moves: { element: HTMLElement; dx: number; dy: number }[] = [];
 	for (const element of drawn) {
 		const was = before.get(element);
 		if (!was || element.classList.contains("is-leaving")) {
-			element.style.setProperty("--enter-i", String(entering++));
-			element.classList.remove("is-entering");
-			void element.offsetWidth;
-			element.classList.add("is-entering");
-			element.addEventListener("animationend", () => element.classList.remove("is-entering"), { once: true });
+			enteringTiles.push(element);
 			continue;
 		}
 		const now = element.getBoundingClientRect();
 		const dx = was.left - now.left;
 		const dy = was.top - now.top;
-		if (Math.abs(dx) >= 1 || Math.abs(dy) >= 1)
-			element.animate([{ translate: `${dx}px ${dy}px` }, { translate: "0 0" }], {
-				duration: 400,
-				easing: easing("--ease-out"),
-			});
+		if (Math.abs(dx) >= 1 || Math.abs(dy) >= 1) moves.push({ element, dx, dy });
+	}
+	if (enteringTiles.length > 0) {
+		for (let i = 0; i < enteringTiles.length; i++) {
+			const element = enteringTiles[i]!;
+			element.style.setProperty("--enter-i", String(i));
+			element.classList.remove("is-entering");
+		}
+		void grid.offsetWidth;
+		for (const element of enteringTiles) {
+			element.classList.add("is-entering");
+			element.addEventListener("animationend", () => element.classList.remove("is-entering"), { once: true });
+		}
+	}
+	for (const { element, dx, dy } of moves) {
+		element.animate([{ translate: `${dx}px ${dy}px` }, { translate: "0 0" }], {
+			duration: 400,
+			easing: easing("--ease-out"),
+		});
 	}
 	const centre = (rect: DOMRect) => ({ x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 });
 	const leaving = [...before].filter(([element]) => !kept.has(element) && !leavingTiles.has(element));
@@ -3012,21 +3544,6 @@ function conceptsIcon(href: string): HTMLElement {
 	);
 }
 
-/** The Sites entry in the drawer: a globe with "Sites" under it, a link to the Sites page. */
-function sitesIcon(href: string): HTMLElement {
-	return h(
-		"a",
-		{
-			class: "rail-app rail-sites",
-			href,
-			draggable: "false",
-		},
-		h("span", { class: "rail-app-stand" }, interfaceEmblem("globe", 34)),
-		h("span", { class: "rail-app-name" }, t("Sites")),
-	);
-}
-
-/** A website in the owed row: the Sites globe with the site's title under it, a link to the site's own view. */
 function websiteIcon(name: string, href: string): HTMLElement {
 	return h(
 		"a",
@@ -3148,15 +3665,55 @@ function placeContacts(company: CompanyController, changes: readonly MemberConta
 	company.memberChats.place(changes);
 }
 
-/** A contact's menu: Pin or Unpin where the rail has a pinned row, and Hide from sidebar (Show in sidebar, for a
- * hidden one). It is the member's own rail, so any member may. Moving is a drag, or Alt with an arrow. Nothing to
- * offer on a cloud that keeps no places. */
+function personWhereIn(company: CompanyController, userId: string): PersonWhere | undefined {
+	const state = company.store.get();
+	const surfaces = surfacesOf(company)?.state.surfaces ?? [];
+	const cofounderId = company.cofounderId();
+	return personWhere(company.profile.profileId, state.here, userId, {
+		surface: (slug) => surfaces.find((surface) => surface.status === "active" && surface.slug.toLowerCase() === slug),
+		agent: (id) => {
+			const agent = state.staff.find((item) => item.id.toLowerCase() === id && item.employmentStatus === "active");
+			return agent ? { id: agent.id, name: agent.displayName, home: agent.id === cofounderId } : undefined;
+		},
+		room: (id) => {
+			const session = state.sessions.find(
+				(item) => isGroupChat(item) && String(item.executionScope?.roomId).toLowerCase() === id,
+			);
+			return session ? { sessionId: session.sessionId, title: session.title } : undefined;
+		},
+		page: (name) => companyInterfaces(company).find((entry) => entry.name === name)?.file.name,
+	});
+}
+
 function contactMenu(company: CompanyController, userId: string): MenuEntry[] {
+	const name = company.memberName(userId);
+	const where = personWhereIn(company, userId);
+	const chat = `#/c/${company.profile.profileId}/member/${userId}`;
+	const items: MenuEntry[] = [
+		...(where
+			? [
+					{
+						label: t("Go to {name}", { name: name.trim().split(/\s+/)[0] || name }),
+						lead: personAvatar(name, userId),
+						select: () => {
+							location.hash = where.href;
+						},
+					},
+				]
+			: []),
+		{
+			label: t("Message"),
+			icon: "feedback",
+			select: () => {
+				location.hash = chat;
+			},
+		},
+	];
 	const contact = companyContacts(company).contacts.find((item) => item.userId === userId);
-	if (!contact || !placedChats(company)) return [];
+	if (!contact || !placedChats(company)) return items;
+	items.push({ kind: "separator" });
 	const state = company.store.get();
 	const sidebar = state.sidebarUnavailable ? undefined : state.sidebar;
-	const items: MenuEntry[] = [];
 	if (sidebar && !contact.hidden && contact.zone === "pinned")
 		items.push({
 			label: t("Unpin"),
@@ -3311,6 +3868,7 @@ function ownChangeLines(company: CompanyController, own: SidebarOwnChanges): str
 		lines.push(
 			own.apps === 1 ? t("1 app or group arranged") : t("{count} apps or groups arranged", { count: own.apps }),
 		);
+	if (own.surfaces) lines.push(t("The order and sections of your interfaces"));
 	if (storedAppsOrder(company.profile.profileId).length) lines.push(t("The order of your apps"));
 	return lines;
 }
@@ -3562,6 +4120,7 @@ function openRailMenu(company: CompanyController, parts: RailParts, event: Mouse
 		event.preventDefault();
 		return;
 	}
+	if (event.defaultPrevented) return;
 	// Shift with a mouse right-click keeps the browser's own menu (Open in new tab, Copy link).
 	// A menu opened from the keyboard carries no pointer position.
 	if (event.shiftKey && (event.clientX || event.clientY)) return;
@@ -3570,16 +4129,50 @@ function openRailMenu(company: CompanyController, parts: RailParts, event: Mouse
 	const titleElement = target.closest<HTMLElement>(".rail-section-title[data-section-id]");
 	const pageElement = target.closest<HTMLElement>("[data-interface-page]");
 	const memberElement = target.closest<HTMLElement>("[data-member-id]");
+	const scheduledElement = target.closest<HTMLElement>("[data-scheduled-agent]");
+	const hubSessionElement = target.closest<HTMLElement>("[data-hub-session]");
+	const hubExplorationElement = target.closest<HTMLElement>("[data-hub-exploration]");
 	let items: MenuEntry[] = [];
 	let label = t("Sidebar");
 	let opener: HTMLElement = parts.list;
 	let findOpener: (() => HTMLElement | null) | undefined;
-	if (memberElement?.dataset.memberId) {
+	if (scheduledElement?.dataset.scheduledAgent) {
+		const automationId = scheduledElement.dataset.scheduledAgent;
+		items = automationMenu(company, automationId);
+		label = t("{name} actions", { name: scheduledElement.querySelector("strong")?.textContent ?? t("Scheduled") });
+		opener = scheduledElement.querySelector<HTMLElement>(".rail-agent-hub-row") ?? scheduledElement;
+		findOpener = () => {
+			const row = [...parts.list.querySelectorAll<HTMLElement>("[data-scheduled-agent]")].find(
+				(item) => item.dataset.scheduledAgent === automationId,
+			);
+			return row?.querySelector<HTMLElement>(".rail-agent-hub-row") ?? row ?? null;
+		};
+	} else if (hubSessionElement?.dataset.hubSession) {
+		const sessionId = hubSessionElement.dataset.hubSession;
+		items = hubSessionMenu(company, sessionId);
+		label = t("{name} actions", { name: hubSessionElement.querySelector("strong")?.textContent ?? t("Working") });
+		opener = hubSessionElement;
+		findOpener = () =>
+			[...parts.list.querySelectorAll<HTMLElement>("[data-hub-session]")].find(
+				(item) => item.dataset.hubSession === sessionId,
+			) ?? null;
+	} else if (hubExplorationElement?.dataset.hubExploration) {
+		const explorationId = hubExplorationElement.dataset.hubExploration;
+		items = hubExplorationMenu(company, explorationId);
+		label = t("{name} actions", {
+			name: hubExplorationElement.querySelector("strong")?.textContent ?? t("Working"),
+		});
+		opener = hubExplorationElement;
+		findOpener = () =>
+			[...parts.list.querySelectorAll<HTMLElement>("[data-hub-exploration]")].find(
+				(item) => item.dataset.hubExploration === explorationId,
+			) ?? null;
+	} else if (memberElement?.dataset.memberId) {
 		const userId = memberElement.dataset.memberId;
 		// The row is rebuilt when a message arrives; focus goes back to the new one, in the zone it was opened from.
 		const prefix = memberElement.closest(".rail-hidden") ? ".rail-hidden " : "";
 		items = contactMenu(company, userId);
-		label = t("{name} actions", { name: memberElement.querySelector("strong")?.textContent ?? t("Members") });
+		label = t("{name} actions", { name: memberElement.querySelector("strong")?.textContent ?? t("People") });
 		opener = memberElement;
 		findOpener = () => parts.list.querySelector<HTMLElement>(`${prefix}[data-member-id="${userId}"]`);
 	} else if (agentElement) {
@@ -3617,6 +4210,15 @@ function openRailMenu(company: CompanyController, parts: RailParts, event: Mouse
 		label = t("{name} actions", { name: titleElement.textContent ?? t("Section") });
 		opener = titleElement;
 		findOpener = () => parts.list.querySelector<HTMLElement>(`.rail-section-title[data-section-id="${sectionId}"]`);
+	} else if (!target.closest("a[href], a[data-href], button, input") && surfacesOf(company)) {
+		const surfaces = surfaceRailFor(company);
+		items = [
+			...(surfaces?.canArrange() && !target.closest(".rail-dock")
+				? [{ label: t("New section"), icon: "section_plus", select: () => void surfaces.askNewSection() }]
+				: []),
+			...resetEntries(company, parts),
+		];
+		if (items[0]?.kind === "separator") items.shift();
 	} else if (!target.closest("a[href], a[data-href], button, input") && canOrganize(company)) {
 		items = [
 			{ label: t("New section"), icon: "section_plus", select: () => void askSectionName(company) },
@@ -3909,10 +4511,13 @@ function dragHooks(company: CompanyController, parts: RailParts) {
 		const state = company.store.get();
 		return state.sidebarUnavailable ? undefined : state.sidebar;
 	};
+	const surfaces = surfaceRailFor(company);
 	return {
 		canDrag: (itemId: string) =>
-			placedChats(company)?.[itemId] ? true : Boolean(sidebarOf()) && company.sidebarRoster().includes(itemId),
+			surfaces?.canDrag(itemId) ||
+			(placedChats(company)?.[itemId] ? true : Boolean(sidebarOf()) && company.sidebarRoster().includes(itemId)),
 		accepts: (zone: string, itemId: string) => {
+			if (surfaces?.isOwnZone(zone) || surfaces?.canDrag(itemId)) return Boolean(surfaces?.accepts(zone, itemId));
 			// The pinned row holds so many cards, whatever is dragged: one that is in it already moves within it.
 			const pinnable = () => keptOrder(company, "pinned").includes(itemId) || !pinnedRowFull(company);
 			// A contact lands in any zone: where it stands is its member's own.
@@ -3924,6 +4529,10 @@ function dragHooks(company: CompanyController, parts: RailParts) {
 			return canOrganize(company);
 		},
 		drop: ({ itemId, kind, zone, order }: RailDrop) => {
+			if (kind === "surface") {
+				surfaces?.drop(itemId, zone, order);
+				return;
+			}
 			// A contact: only where it stands changes. Dragged out of Hidden, it shows again where it lands.
 			if (kind === "member") {
 				settleContacts(company, zone, dropInto(heldOrder(company, zone), itemId, order), itemId);
@@ -4080,9 +4689,8 @@ function nudgeItem(company: CompanyController, element: HTMLElement, item: RailI
 }
 
 const SEARCH_SHORTCUT = "Meta+K Control+K";
-const IMAGE_FILE = /\.(?:png|jpe?g|gif|webp|svg|avif|heic)$/i;
-const CODE_FILE = /\.(?:[cm]?[jt]sx?|py|rs|go|rb|java|kt|swift|c|h|cpp|cs|php|sh|sql|css|scss|html?|json|ya?ml|toml)$/i;
-const RECENT_FILES = 4;
+const RECENT_FILES = 20;
+const FILE_SEARCH_MOST = 50;
 
 let searchWindow: SearchWindow | undefined;
 let searchTarget: { company: CompanyController; parts: RailParts } | undefined;
@@ -4092,26 +4700,19 @@ function shortcutLabel(): string {
 	return /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘K" : "Ctrl+K";
 }
 
-function fileHit(context: ShellContext, path: string, kind: string): SearchHit {
-	const slash = path.lastIndexOf("/");
-	const name = path.slice(slash + 1);
-	const folder = slash < 0 ? t("Company File") : path.slice(0, slash).split("/").join(" / ");
-	const glyph =
-		kind === "folder" ? "folder" : IMAGE_FILE.test(name) ? "image" : CODE_FILE.test(name) ? "code" : "file";
-	return {
-		key: `file:${kind}:${path}`,
-		kind: "files",
-		title: name,
-		detail: kind === "folder" ? `${t("Folder")} · ${folder}` : folder,
-		lead: () => icon(glyph),
-		open: () => context.openInFiles?.(path),
-	};
-}
-
 function searchSources(company: CompanyController, context: ShellContext): SearchSources {
 	const profileId = company.profile.profileId;
 	const go = (href: string) => () => {
 		location.hash = href;
+	};
+	const surfaceTitle = (slug: string) =>
+		surfacesOf(company)?.state.surfaces.find((surface) => surface.slug === slug)?.title;
+	const openFile = (path: string) => context.openInFiles?.(path);
+	const marks = (needsYou: boolean, working: boolean): { marks?: SearchMark[] } => {
+		const held: SearchMark[] = [];
+		if (needsYou) held.push("needs-you");
+		if (working) held.push("working");
+		return held.length ? { marks: held } : {};
 	};
 	const hits = (): SearchHit[] => {
 		const state = company.store.get();
@@ -4120,36 +4721,55 @@ function searchSources(company: CompanyController, context: ShellContext): Searc
 		const sidebar = state.sidebarUnavailable ? undefined : state.sidebar;
 		const sectionName = new Map(sidebar?.sections.map((section) => [section.sectionId, section.name]));
 		const placedIn = (itemId: string) => sectionName.get(sidebar?.placements[itemId]?.sectionId ?? "") ?? "";
+		const lastTalk = new Map<string, string>();
+		for (const session of state.sessions) {
+			const staffId = session.staffAgentId;
+			if (staffId && session.updatedAt > (lastTalk.get(staffId) ?? "")) lastTalk.set(staffId, session.updatedAt);
+		}
 		for (const agent of state.staff) {
 			if (agent.employmentStatus !== "active") continue;
 			const href = agent.id === cofounderId ? `#/c/${profileId}` : `#/c/${profileId}/staff/${agent.id}`;
+			const activity = company.agentState(agent.id);
+			const at = lastTalk.get(agent.id);
 			found.push({
 				key: `agent:${agent.id}`,
 				kind: "people",
 				title: agent.displayName,
 				detail: agent.role || t("Agent"),
 				words: `${t("Agent")} ${placedIn(agent.id)}`,
-				lead: () => agentFigure(agent, agent.displayName, { size: 30 }),
+				...(at ? { at } : {}),
+				...marks(
+					activity === "decision",
+					activity === "working" || activity === "writing" || activity === "computer",
+				),
+				lead: () => agentFigure(agent, agent.displayName, { size: 28 }),
 				open: go(href),
 			});
 		}
 		const { others } = companyContacts(company);
-		for (const [userId, member] of others)
+		const memberChats = state.memberChatsUnavailable ? undefined : state.memberChats;
+		for (const [userId, member] of others) {
+			const chat = memberChats?.[userId];
 			found.push({
 				key: `member:${userId}`,
 				kind: "people",
 				title: member.displayName,
 				detail: t("Member"),
+				...(chat?.last ? { at: chat.last.createdAt } : {}),
+				...marks((chat?.unread ?? 0) > 0, false),
 				lead: () => personAvatar(member.displayName, userId),
 				open: go(`#/c/${profileId}/member/${userId}`),
 			});
+		}
 		for (const session of company.groupChatRooms().values())
 			found.push({
 				key: `chat:${session.sessionId}`,
 				kind: "people",
 				title: session.title,
 				detail: t("Group chat"),
-				lead: () => groupChatAvatar(company.groupAgents(session.sessionId), { width: 30, height: 28 }),
+				at: session.updatedAt,
+				...marks(Boolean(state.mentions?.[session.sessionId]), false),
+				lead: () => groupChatAvatar(company.groupAgents(session.sessionId), { width: 28, height: 26 }),
 				open: go(`#/c/${profileId}/chat/${session.sessionId}`),
 			});
 		const store = surfacesOf(company);
@@ -4160,7 +4780,7 @@ function searchSources(company: CompanyController, context: ShellContext): Searc
 				key: `surface:${surface.id}`,
 				kind: "apps",
 				title: surface.title,
-				detail: surfaceKindSubtitle(look.kind),
+				detail: surfaceSubtitleOf(surface, look),
 				lead: () => surfaceTile(surface, look, "is-small"),
 				open: go(surfaceHash(profileId, surface.slug)),
 			});
@@ -4192,9 +4812,9 @@ function searchSources(company: CompanyController, context: ShellContext): Searc
 				key: `setting:${place.tab}:${place.label}`,
 				kind: "settings",
 				title: place.label,
-				detail: `${t("Settings")} · ${place.area}`,
-				words: place.words,
-				lead: () => icon("settings"),
+				detail: place.area,
+				words: `${t("Settings")} ${place.words}`,
+				lead: () => icon(place.icon),
 				open: () => {
 					context.openSettings(place.tab);
 					if (place.mark) markSettingsPlace(place.mark);
@@ -4210,32 +4830,37 @@ function searchSources(company: CompanyController, context: ShellContext): Searc
 		revive: (key) => {
 			const [, kind, path] = /^file:(file|folder|symlink):(.+)$/.exec(key) ?? [];
 			const readable = company.store.get().team?.capabilities.read === true;
-			return kind && path && readable && context.openInFiles ? fileHit(context, path, kind) : undefined;
+			return kind && path && readable && context.openInFiles
+				? fileHit({ path, kind }, openFile, surfaceTitle)
+				: undefined;
 		},
 		...(folder && company.store.get().team?.capabilities.read
 			? {
 					files: {
 						search: async (query, limit, signal) => {
-							const answer = await folder().search(query, limit, signal);
+							const answer = await folder().search(query, Math.min(FILE_SEARCH_MOST, limit * 3), signal);
+							const files = oneCopyEach(
+								answer.entries.map((entry) => ({ path: entry.path, kind: entry.kind, at: entry.updatedAt })),
+							);
 							return {
-								hits: answer.entries.map((entry) => fileHit(context, entry.path, entry.kind)),
-								more: answer.more,
+								hits: files.slice(0, limit).map((file) => fileHit(file, openFile, surfaceTitle)),
+								more: answer.more || files.length > limit,
 							};
 						},
 						recent: async (signal) => {
 							const page = await folder().history(null, 20, signal);
 							const decided = new Set<string>();
-							const recent: SearchHit[] = [];
+							const recent: FoundFile[] = [];
 							for (const item of page.items)
 								for (const change of item.paths) {
-									if (decided.has(change.path)) continue;
-									decided.add(change.path);
+									const settled = settledPath(change.path);
+									if (decided.has(settled)) continue;
+									decided.add(settled);
 									if (change.op === "delete" || change.op === "move_out" || change.kind !== "file") continue;
-									if (change.path.split("/", 1)[0] === "QorperaOS") continue;
-									recent.push(fileHit(context, change.path, change.kind));
-									if (recent.length === RECENT_FILES) return recent;
+									if (change.path.split("/", 1)[0] === "QorperaOS" || isPlumbing(change.path)) continue;
+									recent.push({ path: change.path, kind: change.kind, at: item.at });
 								}
-							return recent;
+							return recent.slice(0, RECENT_FILES).map((file) => fileHit(file, openFile, surfaceTitle));
 						},
 					},
 				}
@@ -4243,10 +4868,47 @@ function searchSources(company: CompanyController, context: ShellContext): Searc
 	};
 }
 
+let preloadedSearchWindow: typeof SearchWindow | undefined;
+let preloadedSurfaceMigrationSheet: typeof SurfaceMigrationSheetMod | undefined;
+
+export function registerLazyShellModules(modules: {
+	readonly SearchWindow?: typeof SearchWindow;
+	readonly surfaceMigrationSheet?: typeof SurfaceMigrationSheetMod;
+}): void {
+	if (modules.SearchWindow) preloadedSearchWindow = modules.SearchWindow;
+	if (modules.surfaceMigrationSheet) preloadedSurfaceMigrationSheet = modules.surfaceMigrationSheet;
+}
+
+function withSurfaceMigrationSheet(run: (mod: typeof SurfaceMigrationSheetMod) => void): void {
+	if (preloadedSurfaceMigrationSheet) {
+		run(preloadedSurfaceMigrationSheet);
+		return;
+	}
+	void Promise.all([import("./lazy-quick.ts"), waitForDeferredStyles()]).then(([{ surfaceMigrationSheet: mod }]) => {
+		preloadedSurfaceMigrationSheet = mod;
+		run(mod);
+	});
+}
+
 function openSearchWindow(company: CompanyController, context: ShellContext | undefined, opener: HTMLElement): void {
 	if (!context) return;
-	searchWindow ??= new SearchWindow();
-	searchWindow.open(searchSources(company, context), opener);
+	const mount = (Loaded: typeof SearchWindow) => {
+		if (company.signal.aborted) return;
+		searchWindow ??= new Loaded();
+		searchWindow.open(searchSources(company, context), opener);
+	};
+	if (preloadedSearchWindow) mount(preloadedSearchWindow);
+	else
+		void Promise.all([import("./lazy-quick.ts"), waitForDeferredStyles()]).then(
+			([
+				{
+					searchWindow: { SearchWindow: Loaded },
+				},
+			]) => {
+				preloadedSearchWindow = Loaded;
+				mount(Loaded);
+			},
+		);
 }
 
 function anotherModalOpen(): boolean {
@@ -4256,6 +4918,29 @@ function anotherModalOpen(): boolean {
 			!element.closest(".is-leaving") &&
 			(!(element instanceof HTMLDialogElement) || element.open),
 	);
+}
+
+export function invalidateShellSearchFiles(profileId: string): void {
+	searchWindow?.invalidateFiles(profileId);
+}
+
+export function clearShellCompanyState(company?: CompanyController): void {
+	if (company) {
+		const parts = railParts.get(company);
+		if (parts) {
+			parts.redraw = () => {};
+			parts.drag.cancel();
+			parts.appsDrag.cancel();
+		}
+	}
+	if (!company || searchTarget?.company === company) {
+		searchTarget = undefined;
+		searchWindow?.reset();
+	}
+	if (!company) {
+		accountContext = undefined;
+		setAccountMenuOpen(false);
+	}
 }
 
 export function installSearchShortcut(): void {

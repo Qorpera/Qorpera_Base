@@ -6,15 +6,20 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::net::UdpSocket;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{mpsc, Semaphore};
 use tokio::task::JoinSet;
 use tracing::{info, warn};
 
 pub const DNS_TYPE_A: u16 = 1;
+pub const DNS_TYPE_NS: u16 = 2;
 pub const DNS_TYPE_CNAME: u16 = 5;
 pub const DNS_TYPE_TXT: u16 = 16;
 pub const DNS_TYPE_AAAA: u16 = 28;
+pub const DNS_RCODE_NXDOMAIN: u8 = 3;
+const MAX_NS_HOSTS: usize = 4;
+const MAX_REASON_CHARS: usize = 300;
 const MAX_PARALLEL_DOMAIN_CHECKS: usize = 16;
 const DB_OP_TIMEOUT: Duration = Duration::from_secs(5);
 const UNCHANGED_DB_HEARTBEAT: Duration = Duration::from_secs(10 * 60);
@@ -72,6 +77,12 @@ pub struct DnsAnswers {
     pub aaaa_records: Vec<String>,
     pub cname_records: Vec<String>,
     pub txt_records: Vec<String>,
+    #[serde(default)]
+    pub hostname_txt_records: Vec<String>,
+    #[serde(default)]
+    pub registrable_domain_ns: Vec<String>,
+    #[serde(default)]
+    pub registrable_domain_not_found: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,6 +100,121 @@ pub struct DomainCheckOutcome {
     pub previous_status: DomainStatus,
     pub next_status: DomainStatus,
     pub reason: String,
+    pub routing_ok: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DnsReply {
+    pub rcode: u8,
+    pub records: Vec<(u16, String)>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MergedDnsReply {
+    pub records: Vec<(u16, String)>,
+    pub answered: usize,
+    pub nxdomain: usize,
+}
+
+impl MergedDnsReply {
+    pub fn merge(replies: impl IntoIterator<Item = DnsReply>) -> Self {
+        let mut merged = Self::default();
+        for reply in replies {
+            merged.answered += 1;
+            if reply.rcode == DNS_RCODE_NXDOMAIN {
+                merged.nxdomain += 1;
+            }
+            for record in reply.records {
+                if !merged.records.contains(&record) {
+                    merged.records.push(record);
+                }
+            }
+        }
+        merged
+    }
+
+    pub fn not_found_everywhere(&self) -> bool {
+        self.answered > 0 && self.nxdomain == self.answered
+    }
+
+    fn values_of(&self, record_type: u16) -> Vec<String> {
+        self.records
+            .iter()
+            .filter(|(rt, _)| *rt == record_type)
+            .map(|(_, value)| value.clone())
+            .collect()
+    }
+}
+
+pub fn registrable_domain(hostname: &str) -> &str {
+    let trimmed = hostname.trim_end_matches('.');
+    match trimmed.rmatch_indices('.').nth(1) {
+        Some((dot, _)) => &trimmed[dot + 1..],
+        None => trimmed,
+    }
+}
+
+fn txt_matches(raw: &str, expected: &str) -> bool {
+    raw.trim_matches('"').trim() == expected
+}
+
+fn clean_ns_hosts(raw_hosts: &[String]) -> Vec<String> {
+    let mut hosts: Vec<String> = raw_hosts
+        .iter()
+        .map(|raw| raw.trim().trim_end_matches('.').to_ascii_lowercase())
+        .filter(|host| {
+            !host.is_empty()
+                && host.len() <= 253
+                && !host.starts_with('.')
+                && !host.contains("..")
+                && host
+                    .bytes()
+                    .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_'))
+        })
+        .collect();
+    hosts.sort();
+    hosts.dedup();
+    hosts.truncate(MAX_NS_HOSTS);
+    hosts
+}
+
+fn failure_reason(
+    expectation: &DnsExpectation,
+    answers: &DnsAnswers,
+    routing_ok: bool,
+    txt_ok: bool,
+    expected_txt: &str,
+) -> String {
+    let base = if !routing_ok && answers.registrable_domain_not_found {
+        "domain_not_found"
+    } else if !routing_ok && !txt_ok {
+        "dns_routing_and_txt_missing"
+    } else if !routing_ok {
+        if expectation.is_apex {
+            "apex_a_record_mismatch"
+        } else {
+            "cname_record_mismatch"
+        }
+    } else {
+        "txt_verification_missing"
+    };
+    let mut reason = base.to_string();
+    if !txt_ok
+        && answers
+            .hostname_txt_records
+            .iter()
+            .any(|raw| txt_matches(raw, expected_txt))
+    {
+        reason.push_str(" txt_on_wrong_name");
+    }
+    let ns_hosts = clean_ns_hosts(&answers.registrable_domain_ns);
+    for count in (1..=ns_hosts.len()).rev() {
+        let with_ns = format!("{reason} ns={}", ns_hosts[..count].join(","));
+        if with_ns.len() <= MAX_REASON_CHARS {
+            return with_ns;
+        }
+    }
+    reason
 }
 
 pub fn evaluate_dns(expectation: &DnsExpectation, answers: &DnsAnswers) -> DnsVerificationResult {
@@ -97,7 +223,7 @@ pub fn evaluate_dns(expectation: &DnsExpectation, answers: &DnsAnswers) -> DnsVe
         || answers
             .txt_records
             .iter()
-            .any(|raw| raw.trim_matches('"').trim() == expected_txt);
+            .any(|raw| txt_matches(raw, &expected_txt));
 
     let routing_ok = if expectation.is_apex {
         let v4_match = expectation
@@ -139,16 +265,8 @@ pub fn evaluate_dns(expectation: &DnsExpectation, answers: &DnsAnswers) -> DnsVe
     let verified = routing_ok && txt_ok;
     let reason = if verified {
         "ok".to_string()
-    } else if !routing_ok && !txt_ok {
-        "dns_routing_and_txt_missing".to_string()
-    } else if !routing_ok {
-        if expectation.is_apex {
-            "apex_a_record_mismatch".to_string()
-        } else {
-            "cname_record_mismatch".to_string()
-        }
     } else {
-        "txt_verification_missing".to_string()
+        failure_reason(expectation, answers, routing_ok, txt_ok, &expected_txt)
     };
 
     DnsVerificationResult {
@@ -212,7 +330,7 @@ pub fn build_dns_query(tx_id: u16, qname: &str, qtype: u16) -> Result<Vec<u8>, S
     pkt.extend_from_slice(&1u16.to_be_bytes());
     pkt.extend_from_slice(&0u16.to_be_bytes());
     pkt.extend_from_slice(&0u16.to_be_bytes());
-    pkt.extend_from_slice(&0u16.to_be_bytes());
+    pkt.extend_from_slice(&1u16.to_be_bytes());
     for label in qname.trim_end_matches('.').split('.') {
         if label.is_empty() || label.len() > 63 {
             return Err("invalid_dns_label".to_string());
@@ -223,6 +341,12 @@ pub fn build_dns_query(tx_id: u16, qname: &str, qtype: u16) -> Result<Vec<u8>, S
     pkt.push(0);
     pkt.extend_from_slice(&qtype.to_be_bytes());
     pkt.extend_from_slice(&1u16.to_be_bytes());
+    // WHY: Advertise RFC 6891 EDNS0 (1232 B UDP payload) so multi-record TXT verification responses do not truncate at 512 B.
+    pkt.push(0);
+    pkt.extend_from_slice(&41u16.to_be_bytes());
+    pkt.extend_from_slice(&1232u16.to_be_bytes());
+    pkt.extend_from_slice(&0u32.to_be_bytes());
+    pkt.extend_from_slice(&0u16.to_be_bytes());
     Ok(pkt)
 }
 
@@ -275,7 +399,7 @@ fn read_dns_name(packet: &[u8], mut offset: usize) -> Result<(String, usize), St
     Ok((labels.join("."), end_offset))
 }
 
-pub fn parse_dns_response(packet: &[u8], expected_tx_id: u16) -> Result<Vec<(u16, String)>, String> {
+pub fn parse_dns_response(packet: &[u8], expected_tx_id: u16) -> Result<DnsReply, String> {
     if packet.len() < 12 {
         return Err("dns_short_header".to_string());
     }
@@ -287,9 +411,12 @@ pub fn parse_dns_response(packet: &[u8], expected_tx_id: u16) -> Result<Vec<(u16
     if (flags & 0x8000) == 0 {
         return Err("dns_not_response".to_string());
     }
-    let rcode = flags & 0x000F;
-    if rcode == 3 {
-        return Ok(Vec::new());
+    let rcode = (flags & 0x000F) as u8;
+    if rcode == DNS_RCODE_NXDOMAIN {
+        return Ok(DnsReply {
+            rcode,
+            records: Vec::new(),
+        });
     }
     if rcode != 0 {
         return Err(format!("dns_rcode_{rcode}"));
@@ -335,7 +462,7 @@ pub fn parse_dns_response(packet: &[u8], expected_tx_id: u16) -> Result<Vec<(u16
                 let ip = Ipv6Addr::from(octets);
                 out.push((rtype, ip.to_string()));
             }
-            DNS_TYPE_CNAME => {
+            DNS_TYPE_CNAME | DNS_TYPE_NS => {
                 if let Ok((target, _)) = read_dns_name(packet, rdata_start) {
                     out.push((rtype, target));
                 }
@@ -361,7 +488,43 @@ pub fn parse_dns_response(packet: &[u8], expected_tx_id: u16) -> Result<Vec<(u16
         offset = rdata_end;
     }
 
-    Ok(out)
+    Ok(DnsReply { rcode, records: out })
+}
+
+fn is_dns_truncated(packet: &[u8]) -> bool {
+    packet.len() >= 4 && (u16::from_be_bytes([packet[2], packet[3]]) & 0x0200) != 0
+}
+
+async fn query_dns_tcp(
+    server: SocketAddr,
+    query: &[u8],
+    tx_id: u16,
+    timeout: Duration,
+) -> Result<DnsReply, String> {
+    let len = u16::try_from(query.len()).map_err(|_| "dns_query_too_large".to_string())?;
+    let mut stream = tokio::time::timeout(timeout, TcpStream::connect(server))
+        .await
+        .map_err(|_| "dns_tcp_connect_timeout".to_string())?
+        .map_err(|e| format!("dns_tcp_connect: {e}"))?;
+    let mut framed = Vec::with_capacity(2 + query.len());
+    framed.extend_from_slice(&len.to_be_bytes());
+    framed.extend_from_slice(query);
+    tokio::time::timeout(timeout, stream.write_all(&framed))
+        .await
+        .map_err(|_| "dns_tcp_send_timeout".to_string())?
+        .map_err(|e| format!("dns_tcp_send: {e}"))?;
+    let mut len_buf = [0u8; 2];
+    tokio::time::timeout(timeout, stream.read_exact(&mut len_buf))
+        .await
+        .map_err(|_| "dns_tcp_recv_timeout".to_string())?
+        .map_err(|e| format!("dns_tcp_recv: {e}"))?;
+    let resp_len = u16::from_be_bytes(len_buf) as usize;
+    let mut resp = vec![0u8; resp_len];
+    tokio::time::timeout(timeout, stream.read_exact(&mut resp))
+        .await
+        .map_err(|_| "dns_tcp_recv_timeout".to_string())?
+        .map_err(|e| format!("dns_tcp_recv: {e}"))?;
+    parse_dns_response(&resp, tx_id)
 }
 
 pub async fn query_dns_udp(
@@ -369,7 +532,7 @@ pub async fn query_dns_udp(
     qname: &str,
     qtype: u16,
     timeout: Duration,
-) -> Result<Vec<(u16, String)>, String> {
+) -> Result<DnsReply, String> {
     let bind_addr: SocketAddr = if server.is_ipv6() {
         "[::]:0".parse().unwrap()
     } else {
@@ -386,26 +549,44 @@ pub async fn query_dns_udp(
     sock.send(&query)
         .await
         .map_err(|e| format!("dns_send: {e}"))?;
-    let mut buf = [0u8; 2048];
+    let mut buf = [0u8; 4096];
     let n = tokio::time::timeout(timeout, sock.recv(&mut buf))
         .await
         .map_err(|_| "dns_timeout".to_string())?
         .map_err(|e| format!("dns_recv: {e}"))?;
+    if is_dns_truncated(&buf[..n]) {
+        if let Ok(records) = query_dns_tcp(server, &query, tx_id, timeout).await {
+            return Ok(records);
+        }
+    }
     parse_dns_response(&buf[..n], tx_id)
 }
 
-async fn query_with_fallback(
+pub async fn query_all_servers(
     servers: &[SocketAddr],
     qname: &str,
     qtype: u16,
     timeout: Duration,
-) -> Vec<(u16, String)> {
-    for server in servers {
-        if let Ok(records) = query_dns_udp(*server, qname, qtype, timeout).await {
-            return records;
+) -> MergedDnsReply {
+    let mut set = JoinSet::new();
+    for (index, server) in servers.iter().copied().enumerate() {
+        let qname = qname.to_string();
+        set.spawn(async move {
+            let reply = tokio::time::timeout(
+                timeout.saturating_mul(2),
+                query_dns_udp(server, &qname, qtype, timeout),
+            )
+            .await;
+            (index, reply.ok().and_then(Result::ok))
+        });
+    }
+    let mut replies: Vec<Option<DnsReply>> = vec![None; servers.len()];
+    while let Some(joined) = set.join_next().await {
+        if let Ok((index, reply)) = joined {
+            replies[index] = reply;
         }
     }
-    Vec::new()
+    MergedDnsReply::merge(replies.into_iter().flatten())
 }
 
 pub async fn resolve_domain_dns(
@@ -415,17 +596,18 @@ pub async fn resolve_domain_dns(
 ) -> DnsAnswers {
     let txt_host = format!("_qorpera.{hostname}");
     let (a_res, aaaa_res, cname_res, txt_res) = tokio::join!(
-        query_with_fallback(servers, hostname, DNS_TYPE_A, timeout),
-        query_with_fallback(servers, hostname, DNS_TYPE_AAAA, timeout),
-        query_with_fallback(servers, hostname, DNS_TYPE_CNAME, timeout),
-        query_with_fallback(servers, &txt_host, DNS_TYPE_TXT, timeout),
+        query_all_servers(servers, hostname, DNS_TYPE_A, timeout),
+        query_all_servers(servers, hostname, DNS_TYPE_AAAA, timeout),
+        query_all_servers(servers, hostname, DNS_TYPE_CNAME, timeout),
+        query_all_servers(servers, &txt_host, DNS_TYPE_TXT, timeout),
     );
     let mut answers = DnsAnswers::default();
     for (rt, val) in a_res
+        .records
         .into_iter()
-        .chain(aaaa_res)
-        .chain(cname_res)
-        .chain(txt_res)
+        .chain(aaaa_res.records)
+        .chain(cname_res.records)
+        .chain(txt_res.records)
     {
         match rt {
             DNS_TYPE_A => answers.a_records.push(val),
@@ -438,6 +620,29 @@ pub async fn resolve_domain_dns(
     answers
 }
 
+pub async fn add_domain_diagnostics(
+    answers: &mut DnsAnswers,
+    servers: &[SocketAddr],
+    hostname: &str,
+    check_hostname_txt: bool,
+    timeout: Duration,
+) {
+    let hostname_txt = async {
+        if check_hostname_txt {
+            query_all_servers(servers, hostname, DNS_TYPE_TXT, timeout).await
+        } else {
+            MergedDnsReply::default()
+        }
+    };
+    let (ns, txt) = tokio::join!(
+        query_all_servers(servers, registrable_domain(hostname), DNS_TYPE_NS, timeout),
+        hostname_txt,
+    );
+    answers.registrable_domain_not_found = ns.not_found_everywhere();
+    answers.registrable_domain_ns = ns.values_of(DNS_TYPE_NS);
+    answers.hostname_txt_records = txt.values_of(DNS_TYPE_TXT);
+}
+
 fn status_sql_str(status: DomainStatus) -> &'static str {
     match status {
         DomainStatus::PendingDns => "pending_dns",
@@ -448,19 +653,62 @@ fn status_sql_str(status: DomainStatus) -> &'static str {
     }
 }
 
+struct DbClientSlot {
+    url: String,
+    client: tokio::sync::Mutex<Option<Arc<tokio_postgres::Client>>>,
+}
+
+impl DbClientSlot {
+    fn new(url: String) -> Self {
+        Self {
+            url,
+            client: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    async fn get(&self) -> Option<Arc<tokio_postgres::Client>> {
+        let mut guard = self.client.lock().await;
+        if let Some(ref client) = *guard {
+            if !client.is_closed() {
+                return Some(Arc::clone(client));
+            }
+            *guard = None;
+        }
+        match connect_postgres_client(&self.url, DB_OP_TIMEOUT).await {
+            Ok(client) => {
+                let arc = Arc::new(client);
+                *guard = Some(Arc::clone(&arc));
+                Some(arc)
+            }
+            Err(err) => {
+                warn!(error = %err, "dns verifier postgres connect failed");
+                None
+            }
+        }
+    }
+
+    async fn clear_if_same(&self, failed: &Arc<tokio_postgres::Client>) {
+        let mut guard = self.client.lock().await;
+        if guard.as_ref().is_some_and(|held| Arc::ptr_eq(held, failed)) {
+            *guard = None;
+        }
+    }
+}
+
 pub async fn verify_domains_once(
     routes: &Arc<SharedRoutes>,
     dns_servers: &[SocketAddr],
     database_url: Option<&str>,
     query_timeout: Duration,
 ) -> Vec<DomainCheckOutcome> {
-    verify_domains_once_with_tracker(routes, dns_servers, database_url, query_timeout, None, true).await
+    let db_slot = database_url.map(|url| Arc::new(DbClientSlot::new(url.to_string())));
+    verify_domains_once_with_tracker(routes, dns_servers, db_slot.as_ref(), query_timeout, None, true).await
 }
 
 async fn verify_domains_once_with_tracker(
     routes: &Arc<SharedRoutes>,
     dns_servers: &[SocketAddr],
-    database_url: Option<&str>,
+    db_slot: Option<&Arc<DbClientSlot>>,
     query_timeout: Duration,
     persist_tracker: Option<&Arc<DomainPersistTracker>>,
     force_all_persist: bool,
@@ -485,18 +733,6 @@ async fn verify_domains_once_with_tracker(
         let active_ids: HashSet<String> = domains.iter().map(|d| d.id.clone()).collect();
         tracker.prune_missing(&active_ids);
     }
-
-    let db_client = if let Some(url) = database_url {
-        match connect_postgres_client(url, DB_OP_TIMEOUT).await {
-            Ok(client) => Some(Arc::new(client)),
-            Err(err) => {
-                warn!(error = %err, "dns verifier postgres connect failed");
-                None
-            }
-        }
-    } else {
-        None
-    };
 
     struct SweepTargets {
         servers: Vec<SocketAddr>,
@@ -529,12 +765,12 @@ async fn verify_domains_once_with_tracker(
             }
         }
         let targets_ref = Arc::clone(&targets);
-        let db_ref = db_client.clone();
+        let db_slot_ref = db_slot.map(Arc::clone);
         let tracker_ref = persist_tracker.map(Arc::clone);
 
         set.spawn(async move {
             let _permit = permit;
-            let answers = resolve_domain_dns(&targets_ref.servers, &domain.hostname, query_timeout).await;
+            let mut answers = resolve_domain_dns(&targets_ref.servers, &domain.hostname, query_timeout).await;
             let require_txt = domain.is_apex
                 && matches!(
                     domain.status,
@@ -549,7 +785,18 @@ async fn verify_domains_once_with_tracker(
                 verification_token: domain.verification_token.clone(),
                 require_txt,
             };
-            let eval = evaluate_dns(&expectation, &answers);
+            let mut eval = evaluate_dns(&expectation, &answers);
+            if !eval.verified {
+                add_domain_diagnostics(
+                    &mut answers,
+                    &targets_ref.servers,
+                    &domain.hostname,
+                    !eval.txt_ok,
+                    query_timeout,
+                )
+                .await;
+                eval = evaluate_dns(&expectation, &answers);
+            }
             let next_status = if eval.verified {
                 if domain.status == DomainStatus::TlsActive {
                     DomainStatus::TlsActive
@@ -584,25 +831,31 @@ async fn verify_domains_once_with_tracker(
                 t.should_persist(&domain.id, force_persist, UNCHANGED_DB_HEARTBEAT)
             });
             if should_write_db {
-                if let Some(ref client) = db_ref {
-                    let res = tokio::time::timeout(
-                        DB_OP_TIMEOUT,
-                        client.execute(
-                            "SELECT public.qorpera_web_domain_mark_checked($1::text::uuid, $2::text, $3::text)",
-                            &[&domain.id, &status_sql_str(next_status), &err_text],
-                        ),
-                    )
-                    .await;
-                    match res {
-                        Ok(Err(err)) => {
-                            warn!(domain = %domain.hostname, error = %err, "failed persisting domain check");
-                        }
-                        Err(_) => {
-                            warn!(domain = %domain.hostname, "timed out persisting domain check");
-                        }
-                        Ok(Ok(_)) => {
-                            if let Some(ref tracker) = tracker_ref {
-                                tracker.mark_persisted(&domain.id);
+                if let Some(ref slot) = db_slot_ref {
+                    if let Some(client) = slot.get().await {
+                        let res = tokio::time::timeout(
+                            DB_OP_TIMEOUT,
+                            client.execute(
+                                "SELECT public.qorpera_web_domain_mark_checked($1::text::uuid, $2::text, $3::text)",
+                                &[&domain.id, &status_sql_str(next_status), &err_text],
+                            ),
+                        )
+                        .await;
+                        match res {
+                            Ok(Err(err)) => {
+                                warn!(domain = %domain.hostname, error = %err, "failed persisting domain check");
+                                if client.is_closed() {
+                                    slot.clear_if_same(&client).await;
+                                }
+                            }
+                            Err(_) => {
+                                warn!(domain = %domain.hostname, "timed out persisting domain check");
+                                slot.clear_if_same(&client).await;
+                            }
+                            Ok(Ok(_)) => {
+                                if let Some(ref tracker) = tracker_ref {
+                                    tracker.mark_persisted(&domain.id);
+                                }
                             }
                         }
                     }
@@ -625,6 +878,7 @@ async fn verify_domains_once_with_tracker(
                     previous_status: domain.status,
                     next_status,
                     reason: eval.reason,
+                    routing_ok: eval.routing_ok,
                 },
                 eval.verified,
                 changed_in_memory,
@@ -640,9 +894,14 @@ async fn verify_domains_once_with_tracker(
             outcomes.push(outcome);
         }
     }
-    if !changed_batch.is_empty() {
+    let routing: Vec<(String, bool)> = outcomes
+        .iter()
+        .map(|outcome| (outcome.id.clone(), outcome.routing_ok))
+        .collect();
+    if !changed_batch.is_empty() || routes.load().domain_routing_differs(&routing) {
         routes.update(|table| {
             table.update_domain_checks(&changed_batch);
+            table.set_domain_routing(&routing);
         });
     }
     outcomes
@@ -656,6 +915,7 @@ pub fn spawn_dns_verifier(
     mut trigger_rx: mpsc::Receiver<()>,
 ) {
     let persist_tracker = Arc::new(DomainPersistTracker::new());
+    let db_slot = database_url.map(|url| Arc::new(DbClientSlot::new(url)));
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -668,7 +928,7 @@ pub fn spawn_dns_verifier(
                     let _ = verify_domains_once_with_tracker(
                         &routes,
                         &dns_servers,
-                        database_url.as_deref(),
+                        db_slot.as_ref(),
                         Duration::from_secs(3),
                         Some(&persist_tracker),
                         false,
@@ -688,7 +948,7 @@ pub fn spawn_dns_verifier(
                     let _ = verify_domains_once_with_tracker(
                         &routes,
                         &dns_servers,
-                        database_url.as_deref(),
+                        db_slot.as_ref(),
                         Duration::from_secs(3),
                         Some(&persist_tracker),
                         true,
@@ -844,6 +1104,267 @@ mod tests {
         assert_eq!(sub.cname_records, vec!["sites.qorpera.site".to_string()]);
     }
 
+    type MockAnswer = (u8, Vec<(u16, Vec<u8>)>);
+
+    fn txt_rdata(text: &str) -> Vec<u8> {
+        let mut v = vec![text.len() as u8];
+        v.extend_from_slice(text.as_bytes());
+        v
+    }
+
+    async fn spawn_mock_dns(answer: impl Fn(&str, u16) -> MockAnswer + Send + 'static) -> SocketAddr {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            loop {
+                let Ok((n, peer)) = server.recv_from(&mut buf).await else {
+                    break;
+                };
+                if n < 12 {
+                    continue;
+                }
+                let (qname, after_name) = read_dns_name(&buf[..n], 12).unwrap();
+                let qtype = u16::from_be_bytes([buf[after_name], buf[after_name + 1]]);
+                let (rcode, records) = answer(&qname, qtype);
+                let mut resp = Vec::new();
+                resp.extend_from_slice(&buf[0..2]);
+                resp.extend_from_slice(&(0x8180u16 | rcode as u16).to_be_bytes());
+                resp.extend_from_slice(&1u16.to_be_bytes());
+                resp.extend_from_slice(&(records.len() as u16).to_be_bytes());
+                resp.extend_from_slice(&0u16.to_be_bytes());
+                resp.extend_from_slice(&0u16.to_be_bytes());
+                resp.extend_from_slice(&buf[12..after_name + 4]);
+                for (rt, data) in records {
+                    resp.extend_from_slice(&[0xC0, 0x0C]);
+                    resp.extend_from_slice(&rt.to_be_bytes());
+                    resp.extend_from_slice(&1u16.to_be_bytes());
+                    resp.extend_from_slice(&60u32.to_be_bytes());
+                    resp.extend_from_slice(&(data.len() as u16).to_be_bytes());
+                    resp.extend_from_slice(&data);
+                }
+                let _ = server.send_to(&resp, peer).await;
+            }
+        });
+        addr
+    }
+
+    fn namah_live(qname: &str, qtype: u16) -> MockAnswer {
+        match (qname, qtype) {
+            ("namah.dk", DNS_TYPE_A) => (0, vec![(DNS_TYPE_A, vec![93, 164, 62, 162])]),
+            ("_qorpera.namah.dk", DNS_TYPE_TXT) => (0, vec![(DNS_TYPE_TXT, txt_rdata("qorpera-verify=tok"))]),
+            ("namah.dk", DNS_TYPE_NS) => (
+                0,
+                vec![
+                    (DNS_TYPE_NS, encode_dns_name("ns02.one.com")),
+                    (DNS_TYPE_NS, encode_dns_name("ns01.one.com")),
+                ],
+            ),
+            _ => (0, Vec::new()),
+        }
+    }
+
+    fn namah_expectation() -> DnsExpectation {
+        DnsExpectation {
+            hostname: "namah.dk".to_string(),
+            is_apex: true,
+            expected_ipv4: Some("93.164.62.162".to_string()),
+            expected_ipv6: None,
+            expected_cname_target: Some("sites.qorpera.site".to_string()),
+            verification_token: "tok".to_string(),
+            require_txt: true,
+        }
+    }
+
+    #[test]
+    fn parses_nxdomain_rcode_and_ns_records() {
+        let query = build_dns_query(7, "namah.dk", DNS_TYPE_NS).unwrap();
+        let mut nx = query[..12].to_vec();
+        nx[2] = 0x81;
+        nx[3] = 0x83;
+        let reply = parse_dns_response(&nx, 7).unwrap();
+        assert_eq!(reply, DnsReply { rcode: DNS_RCODE_NXDOMAIN, records: Vec::new() });
+
+        let mut servfail = nx.clone();
+        servfail[3] = 0x82;
+        assert!(parse_dns_response(&servfail, 7).is_err());
+    }
+
+    #[test]
+    fn reason_tokens_name_the_wrong_txt_name_the_shop_and_a_missing_domain() {
+        let expectation = namah_expectation();
+        let pointed = DnsAnswers {
+            a_records: vec!["93.164.62.162".to_string()],
+            hostname_txt_records: vec!["\"qorpera-verify=tok\"".to_string()],
+            registrable_domain_ns: vec!["NS02.one.com.".to_string(), "ns01.one.com".to_string(), "ns01.one.com.".to_string()],
+            ..Default::default()
+        };
+        let eval = evaluate_dns(&expectation, &pointed);
+        assert!(!eval.verified && eval.routing_ok && !eval.txt_ok);
+        assert_eq!(eval.reason, "txt_verification_missing txt_on_wrong_name ns=ns01.one.com,ns02.one.com");
+
+        let other_txt = DnsAnswers {
+            hostname_txt_records: vec!["v=spf1 -all".to_string(), "qorpera-verify=other".to_string()],
+            ..pointed.clone()
+        };
+        assert_eq!(
+            evaluate_dns(&expectation, &other_txt).reason,
+            "txt_verification_missing ns=ns01.one.com,ns02.one.com"
+        );
+
+        let nothing = DnsAnswers::default();
+        assert_eq!(evaluate_dns(&expectation, &nothing).reason, "dns_routing_and_txt_missing");
+
+        let missing = DnsAnswers {
+            registrable_domain_not_found: true,
+            ..Default::default()
+        };
+        assert_eq!(evaluate_dns(&expectation, &missing).reason, "domain_not_found");
+
+        let sub = DnsExpectation {
+            hostname: "shop.namah.dk".to_string(),
+            is_apex: false,
+            require_txt: false,
+            ..namah_expectation()
+        };
+        let sub_eval = evaluate_dns(
+            &sub,
+            &DnsAnswers {
+                registrable_domain_ns: vec!["ns1.simply.com".to_string()],
+                ..Default::default()
+            },
+        );
+        assert_eq!(sub_eval.reason, "cname_record_mismatch ns=ns1.simply.com");
+
+        let verified = DnsAnswers {
+            txt_records: vec!["qorpera-verify=tok".to_string()],
+            ..pointed
+        };
+        let ok = evaluate_dns(&expectation, &verified);
+        assert!(ok.verified);
+        assert_eq!(ok.reason, "ok");
+    }
+
+    #[test]
+    fn ns_token_keeps_at_most_four_hosts_and_drops_trailing_hosts_to_fit() {
+        let expectation = namah_expectation();
+        let many = DnsAnswers {
+            a_records: vec!["93.164.62.162".to_string()],
+            registrable_domain_ns: ["e", "d", "c", "b", "a", "bad host", "", "x\u{7}y"]
+                .iter()
+                .map(|h| format!("{h}.example.net"))
+                .chain(["".to_string(), "bad,host.net".to_string()])
+                .collect(),
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_dns(&expectation, &many).reason,
+            "txt_verification_missing ns=a.example.net,b.example.net,c.example.net,d.example.net"
+        );
+
+        let long_label = "a".repeat(63);
+        let long_host = |c: char| format!("{c}{}.{long_label}.{long_label}.example", &long_label[1..]);
+        let long = DnsAnswers {
+            a_records: vec!["93.164.62.162".to_string()],
+            hostname_txt_records: vec!["qorpera-verify=tok".to_string()],
+            registrable_domain_ns: vec![long_host('a'), long_host('b'), long_host('c')],
+            ..Default::default()
+        };
+        let reason = evaluate_dns(&expectation, &long).reason;
+        assert!(reason.len() <= 300);
+        assert_eq!(reason, format!("txt_verification_missing txt_on_wrong_name ns={}", long_host('a')));
+        assert!(reason.split(' ').all(|token| !token.is_empty()));
+
+        let longest_host = format!("{long_label}.{long_label}.{long_label}.{}", &long_label[..61]);
+        assert_eq!(longest_host.len(), 253);
+        let huge = DnsAnswers {
+            hostname_txt_records: vec!["qorpera-verify=tok".to_string()],
+            registrable_domain_ns: vec![longest_host],
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_dns(&expectation, &huge).reason,
+            "dns_routing_and_txt_missing txt_on_wrong_name"
+        );
+    }
+
+    #[tokio::test]
+    async fn any_server_may_confirm_when_another_serves_a_stale_nxdomain() {
+        let stale = spawn_mock_dns(|_, _| (DNS_RCODE_NXDOMAIN, Vec::new())).await;
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let silent_addr = silent.local_addr().unwrap();
+        let live = spawn_mock_dns(namah_live).await;
+
+        let started = tokio::time::Instant::now();
+        let answers = resolve_domain_dns(
+            &[stale, silent_addr, live],
+            "namah.dk",
+            Duration::from_millis(400),
+        )
+        .await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(answers.a_records, vec!["93.164.62.162".to_string()]);
+        assert_eq!(answers.txt_records, vec!["qorpera-verify=tok".to_string()]);
+        assert!(evaluate_dns(&namah_expectation(), &answers).verified);
+
+        let merged = query_all_servers(&[stale, live, live], "namah.dk", DNS_TYPE_A, Duration::from_secs(1)).await;
+        assert_eq!(merged.records, vec![(DNS_TYPE_A, "93.164.62.162".to_string())]);
+        assert_eq!((merged.answered, merged.nxdomain), (3, 1));
+        assert!(!merged.not_found_everywhere());
+        drop(silent);
+    }
+
+    #[tokio::test]
+    async fn diagnostics_find_a_missing_domain_the_shop_and_a_txt_on_the_wrong_name() {
+        let nx_a = spawn_mock_dns(|_, _| (DNS_RCODE_NXDOMAIN, Vec::new())).await;
+        let nx_b = spawn_mock_dns(|_, _| (DNS_RCODE_NXDOMAIN, Vec::new())).await;
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let silent_addr = silent.local_addr().unwrap();
+        let servers = [nx_a, nx_b, silent_addr];
+        let timeout = Duration::from_millis(300);
+        let mut answers = resolve_domain_dns(&servers, "namah.dk", timeout).await;
+        add_domain_diagnostics(&mut answers, &servers, "namah.dk", true, timeout).await;
+        assert!(answers.registrable_domain_not_found);
+        assert_eq!(evaluate_dns(&namah_expectation(), &answers).reason, "domain_not_found");
+
+        let wrong_name = spawn_mock_dns(|qname, qtype| match (qname, qtype) {
+            ("namah.dk", DNS_TYPE_A) => (0, vec![(DNS_TYPE_A, vec![93, 164, 62, 162])]),
+            ("namah.dk", DNS_TYPE_TXT) => (0, vec![(DNS_TYPE_TXT, txt_rdata("qorpera-verify=tok"))]),
+            ("_qorpera.namah.dk", _) => (DNS_RCODE_NXDOMAIN, Vec::new()),
+            ("namah.dk", DNS_TYPE_NS) => (0, vec![(DNS_TYPE_NS, encode_dns_name("ns01.one.com"))]),
+            _ => (0, Vec::new()),
+        })
+        .await;
+        let servers = [nx_a, wrong_name];
+        let mut answers = resolve_domain_dns(&servers, "namah.dk", timeout).await;
+        add_domain_diagnostics(&mut answers, &servers, "namah.dk", true, timeout).await;
+        assert!(!answers.registrable_domain_not_found);
+        assert_eq!(
+            evaluate_dns(&namah_expectation(), &answers).reason,
+            "txt_verification_missing txt_on_wrong_name ns=ns01.one.com"
+        );
+
+        let record_missing = spawn_mock_dns(|qname, qtype| match (qname, qtype) {
+            ("shop.namah.dk", _) => (DNS_RCODE_NXDOMAIN, Vec::new()),
+            ("namah.dk", DNS_TYPE_NS) => (0, vec![(DNS_TYPE_NS, encode_dns_name("ns01.one.com."))]),
+            _ => (0, Vec::new()),
+        })
+        .await;
+        let mut answers = resolve_domain_dns(&[record_missing], "shop.namah.dk", timeout).await;
+        add_domain_diagnostics(&mut answers, &[record_missing], "shop.namah.dk", false, timeout).await;
+        assert!(!answers.registrable_domain_not_found);
+        let sub = DnsExpectation {
+            hostname: "shop.namah.dk".to_string(),
+            is_apex: false,
+            require_txt: false,
+            ..namah_expectation()
+        };
+        assert_eq!(evaluate_dns(&sub, &answers).reason, "cname_record_mismatch ns=ns01.one.com");
+        assert_eq!(registrable_domain("shop.namah.dk."), "namah.dk");
+        assert_eq!(registrable_domain("namah.dk"), "namah.dk");
+        drop(silent);
+    }
+
     #[tokio::test]
     async fn persist_tracker_skips_unchanged_inside_heartbeat_and_prunes_removed() {
         let tracker = DomainPersistTracker::new();
@@ -859,5 +1380,74 @@ mod tests {
 
         tracker.prune_missing(&HashSet::from(["dom-2".to_string()]));
         assert!(tracker.should_persist("dom-1", false, hb));
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_tcp_when_udp_response_sets_tc_bit() {
+        let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp_listener.local_addr().unwrap();
+        let udp_server = UdpSocket::bind(addr).await.unwrap();
+
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let Ok((n, peer)) = udp_server.recv_from(&mut buf).await else {
+                return;
+            };
+            if n < 12 {
+                return;
+            }
+            let (_, after_name) = read_dns_name(&buf[..n], 12).unwrap();
+            let mut resp = Vec::new();
+            resp.extend_from_slice(&buf[0..2]);
+            resp.extend_from_slice(&0x8380u16.to_be_bytes());
+            resp.extend_from_slice(&1u16.to_be_bytes());
+            resp.extend_from_slice(&0u16.to_be_bytes());
+            resp.extend_from_slice(&0u16.to_be_bytes());
+            resp.extend_from_slice(&0u16.to_be_bytes());
+            resp.extend_from_slice(&buf[12..after_name + 4]);
+            let _ = udp_server.send_to(&resp, peer).await;
+        });
+
+        tokio::spawn(async move {
+            let Ok((mut stream, _)) = tcp_listener.accept().await else {
+                return;
+            };
+            let mut len_buf = [0u8; 2];
+            if stream.read_exact(&mut len_buf).await.is_err() {
+                return;
+            }
+            let qlen = u16::from_be_bytes(len_buf) as usize;
+            let mut qbuf = vec![0u8; qlen];
+            if stream.read_exact(&mut qbuf).await.is_err() {
+                return;
+            }
+            let (_, after_name) = read_dns_name(&qbuf, 12).unwrap();
+            let txt = b"qorpera-verify=tcp-fallback-token";
+            let mut rdata = vec![txt.len() as u8];
+            rdata.extend_from_slice(txt);
+            let mut resp = Vec::new();
+            resp.extend_from_slice(&qbuf[0..2]);
+            resp.extend_from_slice(&0x8180u16.to_be_bytes());
+            resp.extend_from_slice(&1u16.to_be_bytes());
+            resp.extend_from_slice(&1u16.to_be_bytes());
+            resp.extend_from_slice(&0u16.to_be_bytes());
+            resp.extend_from_slice(&0u16.to_be_bytes());
+            resp.extend_from_slice(&qbuf[12..after_name + 4]);
+            resp.extend_from_slice(&[0xC0, 0x0C]);
+            resp.extend_from_slice(&DNS_TYPE_TXT.to_be_bytes());
+            resp.extend_from_slice(&1u16.to_be_bytes());
+            resp.extend_from_slice(&60u32.to_be_bytes());
+            resp.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+            resp.extend_from_slice(&rdata);
+            let mut framed = Vec::with_capacity(2 + resp.len());
+            framed.extend_from_slice(&(resp.len() as u16).to_be_bytes());
+            framed.extend_from_slice(&resp);
+            let _ = stream.write_all(&framed).await;
+        });
+
+        let records = query_dns_udp(addr, "_qorpera.big-txt.example", DNS_TYPE_TXT, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(records.records, vec![(DNS_TYPE_TXT, "qorpera-verify=tcp-fallback-token".to_string())]);
     }
 }

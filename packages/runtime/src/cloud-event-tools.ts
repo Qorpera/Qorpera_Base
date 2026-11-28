@@ -1,7 +1,9 @@
 import { parseCloudCompanyPath } from "@qorpera/cloud-client/company-path-schema";
-import type { JsonValue } from "@qorpera/contracts";
+import { type JsonValue, UUID_ANY_CASE_PATTERN as UUID } from "@qorpera/contracts";
 import type { CloudCompanyFolderClient, CloudCompanyFolderHookRequest } from "./cloud-company-folder-client.ts";
 import type { CloudCompanyPathControl } from "./cloud-company-path-gateway.ts";
+import { CloudCompanyPathRpcRefusal } from "./cloud-company-path-refusal.ts";
+import { CloudControlRpcRefused } from "./cloud-control-errors.ts";
 import {
 	type CloudNativeToolBinding,
 	type CloudNativeToolIdentity,
@@ -19,7 +21,6 @@ import {
 } from "./cloud-native-tool-boundary.ts";
 import type { CloudRuntimeToolOperation } from "./cloud-runtime-observability.ts";
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 /** A plain address, lowercase, as the database checks it: no display name, a domain name with a top-level domain. */
 const ADDRESS = /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
 const MAIL_KEYS = new Set(["from", "to", "cc", "subject", "text", "inReplyTo", "attachments"]);
@@ -28,7 +29,72 @@ const MAIL_ATTACHMENTS = 10;
 const MAIL_RECIPIENTS = 10;
 const MAIL_SUBJECT_CHARACTERS = 200;
 const MAIL_TEXT_CHARACTERS = 20_000;
-const FIND_KEYS = new Set(["mailbox", "to", "from", "subject", "since", "before", "waitSeconds"]);
+const FIND_KEYS = new Set(["mailbox", "to", "from", "subject", "since", "before", "view", "limit", "waitSeconds"]);
+const FIND_VIEWS = new Set(["inbox", "starred", "trash", "archived", "all"]);
+const THREAD_ID = /^[A-Za-z0-9_-]{43}$/;
+const MANAGE_MAIL_ACTIONS = new Set([
+	"trash",
+	"restore",
+	"archive",
+	"unarchive",
+	"star",
+	"unstar",
+	"unsubscribe",
+	"block_sender",
+	"unblock_sender",
+	"list_blocked",
+]);
+const THREAD_BULK_ACTIONS = new Set(["trash", "restore", "archive", "unarchive", "star", "unstar"]);
+const MANAGE_MAIL_REFUSALS: ReadonlyMap<string, string> = new Map(
+	(
+		[
+			[
+				"42501",
+				"Mailto unsubscribe target does not match the sender domain",
+				"Mailto unsubscribe target does not match the sender domain; use the web link or block the sender instead",
+			],
+			[
+				"42501",
+				"Account verification mail cannot be unsubscribed",
+				"Account verification mail cannot be unsubscribed",
+			],
+			["42501", "Unsubscribe target cannot be a company mailbox", "Unsubscribe target cannot be a company mailbox"],
+			["42501", "The mailbox is no longer active", "The mailbox is no longer active"],
+			["22023", "No mail thread of this company has that id", "No mail thread of this company has that id"],
+			[
+				"22023",
+				"No received email of this company has that delivery id",
+				"No received email of this company has that delivery id",
+			],
+			["22023", "This message has no unsubscribe information", "This message has no unsubscribe information"],
+			[
+				"22023",
+				"This conversation has no unsubscribe information",
+				"This conversation has no unsubscribe information",
+			],
+			["22023", "Sender must be a valid email address or domain", "Sender must be a valid email address or domain"],
+			["0A000", "Sending company mail is switched off", "Sending company mail is switched off"],
+			[
+				"0A000",
+				"The mailbox is paused; resume it to unsubscribe by email",
+				"The mailbox is paused; resume it to unsubscribe by email",
+			],
+			[
+				"P0001",
+				"The company has reached its email sending limit",
+				"The company has reached its email sending limit",
+			],
+		] as const
+	).map(([code, detail, text]) => [`${code} ${detail}`, text] as const),
+);
+
+function rethrowManageMailRefusal(error: unknown): never {
+	if (error instanceof CloudControlRpcRefused || error instanceof CloudCompanyPathRpcRefusal) {
+		const refusal = MANAGE_MAIL_REFUSALS.get(`${error.code} ${error.detail}`);
+		if (refusal) throw new CloudToolRefusal(refusal);
+	}
+	throw error;
+}
 /** An instant with its offset, as the database reads it. */
 const INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,6})?)?(Z|[+-]\d{2}:?\d{2})$/;
 const FIND_WAIT_SECONDS = 120;
@@ -134,7 +200,7 @@ function pause(ms: number, signal: AbortSignal): Promise<void> {
 
 export const CLOUD_LIST_HOOKS_TOOL_DESCRIPTION = [
 	"List your company's hooks and mailboxes: where other services send events (a website form, a payment provider, a monitoring alert) and where email arrives. Each has its id, name, what it is for, its proof, its status and when it last received something.",
-	"proof: address, anyone with the address may post; stripe, github or hmac-sha256, the sender signs; mail, a mailbox, which receives email at its address and at that address with a +tag (hello.acme+stripe@… reaches hello.acme@…), and sends with send_mail.",
+	"proof: address, anyone with the address may post; stripe, github or hmac-sha256, the sender signs; mail, a mailbox, which receives email at its address and at that address with a +tag (acme+stripe@… reaches acme@…), and sends with send_mail.",
 	"A signed hook's signingSecret says whether the vault holds its secret (ready). A Stripe hook's also has the version the vault read off Stripe's page, when (capturedAt), and the last event refused under it (lastRefusal: when and why); events refused after a capture usually mean the endpoint's secret changed at Stripe.",
 	"When an owner or admin started this run, each hook also has its address and path, and url, the full address a sending service posts to, once the platform has one; an address is never shared outside the company.",
 	"A routine wakes on a hook's events with manage_routine, trigger kind event and the hook's id.",
@@ -155,16 +221,24 @@ export const CLOUD_SEND_MAIL_TOOL_DESCRIPTION = [
 ].join("\n");
 
 export const CLOUD_FIND_MAIL_TOOL_DESCRIPTION = [
-	"Find email that arrived at your company's mailboxes in the last days, such as the confirmation a website sends when you sign the company up.",
-	"Filters: mailbox (its address as list_hooks shows it); to, the address it was delivered to (a +tag address such as hello.acme+stripe@… reaches hello.acme@… and is found by its full address); from and subject, parts of them in any case; since, an instant with its offset (the last 24 hours by default, never more than 7 days back); before, an instant with its offset, to page back.",
+	"Find email that arrived at your company's mailboxes (both Qorpera addresses and brought-in Google mail), such as verification messages or newsletters to clean up.",
+	"Filters: mailbox (its address as list_hooks shows it); to, the address it was delivered to (including +tag addresses); from and subject, case-insensitive substrings; view ('inbox', 'starred', 'trash', 'archived', or 'all'; omitting view excludes Trash); limit (1 to 50, default 10, or 25 when view is set); since, an instant with its offset (last 24 hours by default, or last 365 days when view is set, up to 10 years back); before, an instant with its offset, to page back.",
 	`waitSeconds (up to ${FIND_WAIT_SECONDS}) waits for a matching email to arrive before answering: give since as the moment you acted, so earlier mail does not count.`,
-	"The answer lists up to 10 emails, newest first, each with its deliveryId, mailbox, deliveredTo, from, subject, the sender's authentication (spf, dkim and dmarc verdicts) and receivedAt. more says there may be others: pass nextBefore as before for the next older ones. Read one whole with read_event.",
+	"The answer lists matching emails, newest first, each with deliveryId, threadId, mailbox, deliveredTo, from, subject, authentication, receivedAt, and when present starred, archived, trashed, and parsed unsubscribe info (oneClickUrl, mailto, webUrls). more says there may be others: pass nextBefore as before for the next older page. Read one whole with read_event and act on it with manage_mail.",
+].join("\n");
+
+export const CLOUD_MANAGE_MAIL_TOOL_DESCRIPTION = [
+	"Manage email in your company's Mailbox (including brought-in Google mail, syncing changes back to Gmail automatically): move conversations to Trash or restore them, archive or move back to Inbox, star (favorite) or unstar, unsubscribe from newsletters, and block or unblock senders.",
+	"- trash, restore, archive, unarchive, star, unstar: pass threadIds (from find_mail) and/or deliveryIds (up to 50 at once). Moving mail to Trash is reversible; permanent deletion is not offered.",
+	"- unsubscribe: pass threadId or deliveryId of a newsletter/mailing-list email. Uses RFC 8058 one-click POST or same-domain mailto with fixed unsubscribe text automatically when the email's List-Unsubscribe header supports it. If it returns status 'browser_required' with urls, open the unsubscribe page in a browser on your company/coding machine to complete unsubscribing (report any CAPTCHA or login gate to the member).",
+	"- block_sender / unblock_sender: pass sender (an exact email address like news@example.com or a domain like @example.com). Blocking auto-trashes future mail from that sender, suppresses routine wakes, creates a Gmail Trash filter on brought-in Google mailboxes, and optionally trashes existing matching threads (trashExisting defaults to true).",
+	"- list_blocked: list currently blocked sender addresses and domains.",
 ].join("\n");
 
 export const CLOUD_MANAGE_HOOK_TOOL_DESCRIPTION = [
 	"Open a hook or a mailbox for your company, or pause, resume or remove one by its name (hook, as list_hooks shows it). Only a run that one of the company's owners or admins started changes hooks. Opening one is reviewed before it happens, like any action outside the company; a company has at most 50 hooks, mailboxes included, and at most 20 mailboxes.",
 	"- create, kind hook: an address where another service posts events, such as a website form, a monitoring alert or a no-code automation. Anyone with the address may post to it: the answer has its address and path, and url, the full address the sending service posts to, once the platform has one. Give it only to that service; list_hooks shows it again.",
-	"- create, kind mailbox: another address under a handle the company already owns, localPart <box>.<handle> such as sales.acme where the company's addresses end .acme@ (list_hooks shows them); a founder chooses the first address and its handle, never you. Email arrives at localPart@ the company's mail domain; its hook's name starts mail-. find_mail and read_event read what arrives, and send_mail sends from it.",
+	"- create, kind mailbox: another address under a handle the company already owns, localPart <box>.<handle> such as sales.acme when the company's handle is acme (list_hooks shows its addresses); a founder chooses the first address and its handle, never you. Email arrives at localPart@ the company's mail domain; its hook's name starts mail-. find_mail and read_event read what arrives, and send_mail sends from it.",
 	"- pause: the hook refuses what is sent to it until resume. remove: it ends for good and frees a mailbox's address for any company to take, so a removal is reviewed first too.",
 	"Signed hooks (proof github, hmac-sha256 or stripe) take only events signed with their secret. The vault makes the secret (Stripe makes a Stripe hook's) and keeps it: you never see it, and nobody can show it to you. No tool can type the secret into the sender's settings now, so a github or hmac-sha256 hook checks no event yet. A Stripe hook is opened per Stripe endpoint, test mode apart from live mode: add the endpoint at Stripe with the hook's url; the vault must then read its signing secret off the endpoint's page on dashboard.stripe.com, which no tool can do now, and until it has, the hook checks no event.",
 	"The same call again with the same operationKey gives the same answer. A routine wakes on a hook's events with manage_routine, trigger kind event and the hook's id.",
@@ -292,6 +366,7 @@ export function cloudEventTools(
 	const listHooks: CloudNativeTool = {
 		name: "list_hooks" satisfies CloudRuntimeToolOperation,
 		source: "runtime",
+		parallelRead: true,
 		description: CLOUD_LIST_HOOKS_TOOL_DESCRIPTION,
 		inputSchema: { type: "object", additionalProperties: false, properties: {} },
 		parseArguments(value) {
@@ -320,6 +395,7 @@ export function cloudEventTools(
 	const readEvent: CloudNativeTool = {
 		name: "read_event" satisfies CloudRuntimeToolOperation,
 		source: "runtime",
+		parallelRead: true,
 		description: CLOUD_READ_EVENT_TOOL_DESCRIPTION,
 		inputSchema: {
 			type: "object",
@@ -490,6 +566,7 @@ export function cloudEventTools(
 	const findMail: CloudNativeTool = {
 		name: "find_mail" satisfies CloudRuntimeToolOperation,
 		source: "runtime",
+		parallelRead: true,
 		description: CLOUD_FIND_MAIL_TOOL_DESCRIPTION,
 		inputSchema: {
 			type: "object",
@@ -499,6 +576,8 @@ export function cloudEventTools(
 				to: { type: "string", minLength: 3, maxLength: 320 },
 				from: { type: "string", minLength: 1, maxLength: 320 },
 				subject: { type: "string", minLength: 1, maxLength: MAIL_SUBJECT_CHARACTERS },
+				view: { type: "string", enum: ["inbox", "starred", "trash", "archived", "all"] },
+				limit: { type: "integer", minimum: 1, maximum: 50 },
 				since: { type: "string", format: "date-time" },
 				before: { type: "string", format: "date-time" },
 				waitSeconds: { type: "integer", minimum: 0, maximum: FIND_WAIT_SECONDS },
@@ -516,7 +595,7 @@ export function cloudEventTools(
 				return trimmed;
 			};
 			if (Object.keys(a).some((key) => !FIND_KEYS.has(key))) throw new Error("Invalid mail search");
-			const request: Record<string, string> = {};
+			const request: Record<string, string | number> = {};
 			for (const [key, least, most] of [
 				["mailbox", 3, 320],
 				["to", 3, 320],
@@ -525,6 +604,15 @@ export function cloudEventTools(
 			] as const) {
 				const field = text(key, least, most);
 				if (field !== undefined) request[key] = field;
+			}
+			if (a.view !== undefined) {
+				if (typeof a.view !== "string" || !FIND_VIEWS.has(a.view)) throw new Error("Invalid mail search");
+				request.view = a.view;
+			}
+			if (a.limit !== undefined) {
+				if (!Number.isSafeInteger(a.limit) || (a.limit as number) < 1 || (a.limit as number) > 50)
+					throw new Error("Invalid mail search");
+				request.limit = a.limit as number;
 			}
 			for (const key of ["since", "before"] as const) {
 				const instant = a[key];
@@ -544,7 +632,7 @@ export function cloudEventTools(
 		},
 		async execute(value, context) {
 			assertContext(context);
-			const { request, waitSeconds } = value as { request: Record<string, string>; waitSeconds: number };
+			const { request, waitSeconds } = value as { request: Record<string, string | number>; waitSeconds: number };
 			// With waitSeconds, look again every few seconds until a match arrives or the time is up.
 			const deadline = Date.now() + waitSeconds * 1000;
 			for (;;) {
@@ -560,7 +648,7 @@ export function cloudEventTools(
 					r.schema !== "qorpera.agent-mail-search/v1" ||
 					r.runId !== admitted.runId ||
 					!Array.isArray(r.mails) ||
-					r.mails.length > 10 ||
+					r.mails.length > 50 ||
 					typeof r.more !== "boolean"
 				)
 					throw new Error("Mail search differs");
@@ -636,5 +724,196 @@ export function cloudEventTools(
 			};
 		},
 	};
-	return [listHooks, readEvent, sendMail, findMail, ...(manageHook ? [manageHook] : [])];
+	const manageMail: CloudNativeTool = {
+		name: "manage_mail" satisfies CloudRuntimeToolOperation,
+		source: "runtime",
+		description: CLOUD_MANAGE_MAIL_TOOL_DESCRIPTION,
+		inputSchema: {
+			type: "object",
+			additionalProperties: false,
+			required: ["action"],
+			properties: {
+				action: {
+					type: "string",
+					enum: [
+						"trash",
+						"restore",
+						"archive",
+						"unarchive",
+						"star",
+						"unstar",
+						"unsubscribe",
+						"block_sender",
+						"unblock_sender",
+						"list_blocked",
+					],
+				},
+				threadIds: {
+					type: "array",
+					items: { type: "string", pattern: THREAD_ID.source },
+					minItems: 1,
+					maxItems: 50,
+				},
+				deliveryIds: {
+					type: "array",
+					items: { type: "string", pattern: UUID.source },
+					minItems: 1,
+					maxItems: 50,
+				},
+				threadId: { type: "string", pattern: THREAD_ID.source },
+				deliveryId: { type: "string", pattern: UUID.source },
+				sender: { type: "string", minLength: 3, maxLength: 320 },
+				trashExisting: { type: "boolean" },
+			},
+		},
+		parseArguments(value) {
+			if (!value || typeof value !== "object" || Array.isArray(value))
+				throw new CloudToolArgumentRefusal("manage_mail takes an object with action");
+			const a = value as Record<string, unknown>;
+			if (typeof a.action !== "string" || !MANAGE_MAIL_ACTIONS.has(a.action))
+				throw new CloudToolArgumentRefusal("action is not a valid manage_mail action");
+			const action = a.action;
+			if (THREAD_BULK_ACTIONS.has(action)) {
+				if (Object.keys(a).some((k) => k !== "action" && k !== "threadIds" && k !== "deliveryIds"))
+					throw new CloudToolArgumentRefusal(`${action} accepts only threadIds and deliveryIds`);
+				const request: Record<string, JsonValue> = { action };
+				let count = 0;
+				if (a.threadIds !== undefined) {
+					if (
+						!Array.isArray(a.threadIds) ||
+						a.threadIds.length === 0 ||
+						a.threadIds.length > 50 ||
+						a.threadIds.some((id) => typeof id !== "string" || !THREAD_ID.test(id))
+					)
+						throw new CloudToolArgumentRefusal("threadIds must be 1 to 50 valid thread ids");
+					request.threadIds = [...new Set(a.threadIds as string[])];
+					count += (request.threadIds as string[]).length;
+				}
+				if (a.deliveryIds !== undefined) {
+					if (
+						!Array.isArray(a.deliveryIds) ||
+						a.deliveryIds.length === 0 ||
+						a.deliveryIds.length > 50 ||
+						a.deliveryIds.some((id) => typeof id !== "string" || !UUID.test(id))
+					)
+						throw new CloudToolArgumentRefusal("deliveryIds must be 1 to 50 valid delivery ids");
+					request.deliveryIds = [...new Set((a.deliveryIds as string[]).map((id) => id.toLowerCase()))];
+					count += (request.deliveryIds as string[]).length;
+				}
+				if (count === 0 || count > 50)
+					throw new CloudToolArgumentRefusal("Provide between 1 and 50 threadIds or deliveryIds");
+				return request;
+			}
+			if (action === "unsubscribe") {
+				if (Object.keys(a).some((k) => k !== "action" && k !== "threadId" && k !== "deliveryId"))
+					throw new CloudToolArgumentRefusal("unsubscribe accepts only threadId and deliveryId");
+				const request: Record<string, JsonValue> = { action };
+				if (a.threadId !== undefined) {
+					if (typeof a.threadId !== "string" || !THREAD_ID.test(a.threadId))
+						throw new CloudToolArgumentRefusal("threadId is invalid");
+					request.threadId = a.threadId;
+				}
+				if (a.deliveryId !== undefined) {
+					if (typeof a.deliveryId !== "string" || !UUID.test(a.deliveryId))
+						throw new CloudToolArgumentRefusal("deliveryId is invalid");
+					request.deliveryId = a.deliveryId.toLowerCase();
+				}
+				if (request.threadId === undefined && request.deliveryId === undefined)
+					throw new CloudToolArgumentRefusal("unsubscribe requires threadId or deliveryId");
+				return request;
+			}
+			if (action === "block_sender" || action === "unblock_sender") {
+				const allowed = action === "block_sender" ? ["action", "sender", "trashExisting"] : ["action", "sender"];
+				if (Object.keys(a).some((k) => !allowed.includes(k)))
+					throw new CloudToolArgumentRefusal(`${action} accepts only ${allowed.join(", ")}`);
+				if (
+					typeof a.sender !== "string" ||
+					a.sender.trim().length < 3 ||
+					a.sender.trim().length > 320 ||
+					/\p{Cc}/u.test(a.sender)
+				)
+					throw new CloudToolArgumentRefusal("sender must be a valid email address or @domain");
+				if (action === "block_sender" && a.trashExisting !== undefined && typeof a.trashExisting !== "boolean")
+					throw new CloudToolArgumentRefusal("trashExisting must be a boolean");
+				const result: Record<string, JsonValue> = {
+					action,
+					sender: a.sender.trim(),
+				};
+				if (action === "block_sender" && typeof a.trashExisting === "boolean") {
+					result.trashExisting = a.trashExisting;
+				}
+				return result;
+			}
+			if (Object.keys(a).some((k) => k !== "action"))
+				throw new CloudToolArgumentRefusal("list_blocked takes no additional parameters");
+			return { action };
+		},
+		async prepare(value, context) {
+			assertContext(context);
+			const req = value as Record<string, JsonValue>;
+			if (req.action !== "unsubscribe") return value;
+			let result: unknown;
+			try {
+				result = await cloudToolRequest(
+					(requestSignal) =>
+						control.call(
+							"qorpera_manage_agent_mail",
+							{ p_binding: admitted, p_call_id: context.callId, p_request: { ...req, preview: true } },
+							requestSignal,
+						),
+					context.signal,
+				);
+			} catch (error) {
+				rethrowManageMailRefusal(error);
+			}
+			const r = result as Record<string, unknown> | null;
+			if (
+				!r ||
+				typeof r !== "object" ||
+				r.schema !== "qorpera.agent-mail-action/v1" ||
+				r.runId !== admitted.runId ||
+				r.preview !== true
+			)
+				throw new Error("Mail unsubscribe preview differs");
+			const prepared: Record<string, JsonValue> = { ...req };
+			if (typeof r.deliveryId === "string" && UUID.test(r.deliveryId)) prepared.resolvedDeliveryId = r.deliveryId;
+			if (typeof r.method === "string") prepared.resolvedMethod = r.method;
+			if (typeof r.fromAddress === "string") prepared.resolvedFrom = r.fromAddress;
+			if (typeof r.to === "string") prepared.resolvedTo = r.to;
+			if (typeof r.url === "string") prepared.resolvedUrl = r.url;
+			if (typeof r.subject === "string") prepared.resolvedSubject = r.subject;
+			if (typeof r.body === "string") prepared.resolvedBody = r.body;
+			return prepared;
+		},
+		async execute(value, context) {
+			assertContext(context);
+			const raw = value as Record<string, JsonValue>;
+			const request: Record<string, JsonValue> = {};
+			for (const [key, entry] of Object.entries(raw)) {
+				if (!key.startsWith("resolved")) request[key] = entry;
+			}
+			if (request.action === "unsubscribe" && typeof raw.resolvedDeliveryId === "string" && !request.deliveryId) {
+				request.deliveryId = raw.resolvedDeliveryId;
+			}
+			let result: unknown;
+			try {
+				result = await cloudToolRequest(
+					(requestSignal) =>
+						control.call(
+							"qorpera_manage_agent_mail",
+							{ p_binding: admitted, p_call_id: context.callId, p_request: request },
+							requestSignal,
+						),
+					context.signal,
+				);
+			} catch (error) {
+				rethrowManageMailRefusal(error);
+			}
+			const r = result as Record<string, unknown> | null;
+			if (!r || typeof r !== "object" || r.schema !== "qorpera.agent-mail-action/v1" || r.runId !== admitted.runId)
+				throw new Error("Mail action receipt differs");
+			return { kind: "text", value: cloudToolJsonText(r) };
+		},
+	};
+	return [listHooks, readEvent, sendMail, findMail, manageMail, ...(manageHook ? [manageHook] : [])];
 }

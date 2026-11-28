@@ -19,8 +19,7 @@ import { companyInterface, interfaceViews, QUOTE_RECORD_COLUMNS, viewBlocks } fr
 import type { QuotedText } from "../quotes.ts";
 import { renderBank } from "./bank.ts";
 import { disposeData, renderData } from "./data.ts";
-import { renderMailbox } from "./mailbox.ts";
-import { renderMembers } from "./members.ts";
+import { disposeMailbox, renderMailbox } from "./mailbox.ts";
 
 /** What each container last showed, and the element that shows it. The page area is shared with every other
  * page, so a redraw is skipped only while that element is still the one on screen. */
@@ -29,6 +28,11 @@ const shownIn = new WeakMap<HTMLElement, { key: string; element: Element }>();
 export function shownKey(container: HTMLElement, key: string): void {
 	const shown = shownIn.get(container);
 	if (shown && container.firstElementChild === shown.element) shown.key = key;
+}
+
+export function isShown(container: HTMLElement, key: string): boolean {
+	const shown = shownIn.get(container);
+	return shown?.key === key && container.firstElementChild === shown.element && shown.element.isConnected;
 }
 
 /** A block's title (`blockFrame`). It takes the focus from a control that went when the page has none left (`show`),
@@ -88,9 +92,12 @@ export function show(container: HTMLElement, key: string, build: () => HTMLEleme
 	const field = again instanceof HTMLInputElement || again instanceof HTMLTextAreaElement ? again : undefined;
 	if (field && same && caret && field === document.activeElement) field.setSelectionRange(caret[0], caret[1]);
 	// Last, so that the focus and the caret move nothing after it.
-	for (const each of drawn) {
-		const was = scrolled.find(([named]) => named === each.dataset.scrollKey);
-		if (was) each.scrollTop = was[1];
+	if (scrolled.length > 0) {
+		const scrolledByKey = new Map(scrolled);
+		for (const each of drawn) {
+			const top = scrolledByKey.get(each.dataset.scrollKey);
+			if (top !== undefined) each.scrollTop = top;
+		}
 	}
 }
 
@@ -101,6 +108,7 @@ function domId(...parts: string[]): string {
 
 export function disposeInterface(container: HTMLElement): void {
 	disposeData(container);
+	disposeMailbox(container);
 }
 
 export function renderInterface(
@@ -141,6 +149,7 @@ export function renderInterface(
 	const entry = companyInterface(company, name);
 	if (!entry) {
 		disposeData(container);
+		disposeMailbox(container);
 		show(container, JSON.stringify(["missing", profileId, locale, name]), () =>
 			h(
 				"section",
@@ -152,14 +161,10 @@ export function renderInterface(
 		return;
 	}
 	if (entry.name !== DATA_PAGE) disposeData(container);
+	if (entry.name !== "mailbox") disposeMailbox(container);
 	// The Mailbox draws itself from the company's mail as a mail app does (views/mailbox.ts).
 	if (entry.name === "mailbox") {
 		renderMailbox(container, company, name, writes?.mailManage ? { manage: writes.mailManage } : {});
-		return;
-	}
-	// The Members page draws who each agent works for (views/members.ts; Jonas, 9 November 2026).
-	if (entry.name === "members") {
-		renderMembers(container, company, writes?.openSettings ? { openSettings: writes.openSettings } : {});
 		return;
 	}
 	// The Bank page draws itself from the company's bank summary (views/bank.ts).

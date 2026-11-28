@@ -10,6 +10,7 @@ use qorpera_web_router::routes::{
     CustomDomainRecord, DeploymentKind, DeploymentRecord, DomainStatus, EdgeSnapshot, HeaderRule,
     ManifestFile, RedirectRule, SiteManifest, SiteRecord,
 };
+use qorpera_web_router::security::{sign_session_cookie, SITE_SESSION_COOKIE};
 use qorpera_web_router::server::{
     BoundServers, EdgeAuthBackend, MemoryAuthBackend, RedeemedMemberPass, RedeemedTicket,
     RouterConfig, RouterState,
@@ -201,9 +202,12 @@ async fn static_sites_custom_domains_tls_ask_privacy_and_takedown() {
                     memory_mb: 512,
                     vcpu_limit: 1.0,
                     env_spec: HashMap::new(),
+            has_credential_inputs: false,
                 }),
                 preview_deployments: HashMap::new(),
                 primary_custom_domain: Some("minbutik.dk".to_string()),
+                db_live: None,
+                db_previews: HashMap::new(),
             },
             SiteRecord {
                 id: "site-private".to_string(),
@@ -227,9 +231,12 @@ async fn static_sites_custom_domains_tls_ask_privacy_and_takedown() {
                     memory_mb: 512,
                     vcpu_limit: 1.0,
                     env_spec: HashMap::new(),
+            has_credential_inputs: false,
                 }),
                 preview_deployments: HashMap::new(),
                 primary_custom_domain: None,
+                db_live: None,
+                db_previews: HashMap::new(),
             },
         ],
         custom_domains: vec![
@@ -618,9 +625,12 @@ async fn hybrid_static_fast_path_singleflight_wake_and_websocket_upgrade() {
                 memory_mb: 512,
                 vcpu_limit: 1.0,
                 env_spec: HashMap::new(),
+            has_credential_inputs: false,
             }),
             preview_deployments: HashMap::new(),
             primary_custom_domain: None,
+            db_live: None,
+            db_previews: HashMap::new(),
         }],
         ..Default::default()
     };
@@ -801,6 +811,7 @@ async fn preview_ticket_member_pass_and_live_dns_domain_verification() {
             memory_mb: 512,
             vcpu_limit: 1.0,
             env_spec: HashMap::new(),
+            has_credential_inputs: false,
         },
     );
 
@@ -835,9 +846,12 @@ async fn preview_ticket_member_pass_and_live_dns_domain_verification() {
                 memory_mb: 512,
                 vcpu_limit: 1.0,
                 env_spec: HashMap::new(),
+            has_credential_inputs: false,
             }),
             preview_deployments: previews,
             primary_custom_domain: None,
+            db_live: None,
+            db_previews: HashMap::new(),
         }],
         custom_domains: vec![CustomDomainRecord {
             id: "dom-new".to_string(),
@@ -868,6 +882,7 @@ async fn preview_ticket_member_pass_and_live_dns_domain_verification() {
         "member-pass-123",
         RedeemedMemberPass {
             site_id: "site-1".to_string(),
+            version_id: None,
             password_version: 3,
             max_age: 43200,
         },
@@ -931,6 +946,32 @@ async fn preview_ticket_member_pass_and_live_dns_domain_verification() {
     let html = String::from_utf8(body.to_vec()).unwrap();
     assert!(html.contains("preview-v2"));
     assert!(html.contains("data-qorpera-preview=\"1\""));
+
+    let (st, _, _) = http_call(
+        pub_addr,
+        Request::builder()
+            .method("POST")
+            .uri("/__qorpera/member")
+            .header("host", "kaffe-shop.qorpera.site")
+            .header("origin", "https://evil.example")
+            .header("sec-fetch-site", "cross-site")
+            .body(Full::new(Bytes::from("pass=member-pass-123&path=/")))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _, _) = http_call(
+        pub_addr,
+        Request::builder()
+            .method("POST")
+            .uri("/__qorpera/member")
+            .header("host", "kaffe-shop.qorpera.site")
+            .body(Full::new(Bytes::from("pass=member-pass-123&path=/")))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
 
     let (st, hdrs, _) = http_call(
         pub_addr,
@@ -1159,9 +1200,12 @@ async fn hardening_security_utf8_limits_cookie_strip_stale_pool_and_readiness() 
                 memory_mb: 512,
                 vcpu_limit: 1.0,
                 env_spec: HashMap::new(),
+            has_credential_inputs: false,
             }),
             preview_deployments: HashMap::new(),
             primary_custom_domain: None,
+            db_live: None,
+            db_previews: HashMap::new(),
         }],
         ..Default::default()
     };
@@ -1433,9 +1477,12 @@ async fn websocket_concurrency_cap_activity_heartbeat_streaming_blobs_timeouts_a
                 memory_mb: 512,
                 vcpu_limit: 1.0,
                 env_spec: HashMap::new(),
+            has_credential_inputs: false,
             }),
             preview_deployments: HashMap::new(),
             primary_custom_domain: None,
+            db_live: None,
+            db_previews: HashMap::new(),
         }],
         ..Default::default()
     };
@@ -1712,9 +1759,12 @@ async fn websocket_per_deployment_isolation_idle_cutoff_and_streamed_sidecar_int
             memory_mb: 512,
             vcpu_limit: 1.0,
             env_spec: HashMap::new(),
+            has_credential_inputs: false,
         }),
         preview_deployments: HashMap::new(),
         primary_custom_domain: None,
+        db_live: None,
+        db_previews: HashMap::new(),
     };
 
     let snapshot = EdgeSnapshot {
@@ -1857,4 +1907,1297 @@ async fn websocket_per_deployment_isolation_idle_cutoff_and_streamed_sidecar_int
     })
     .await;
     backend_task.abort();
+}
+
+fn get(host: &str, path: &str, headers: &[(&str, &str)]) -> Request<Full<Bytes>> {
+    let mut builder = Request::builder().method("GET").uri(path).header("host", host);
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    builder.body(Full::new(Bytes::new())).unwrap()
+}
+
+fn first_cookie(headers: &http::HeaderMap) -> String {
+    headers
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string()
+}
+
+fn html_file(sha256: String, bytes: usize) -> ManifestFile {
+    ManifestFile {
+        sha256,
+        bytes,
+        content_type: "text/html; charset=utf-8".to_string(),
+        immutable: false,
+    }
+}
+
+fn static_deployment(id: &str, files: HashMap<String, ManifestFile>) -> DeploymentRecord {
+    DeploymentRecord {
+        id: id.to_string(),
+        kind: DeploymentKind::Static,
+        manifest: SiteManifest {
+            files,
+            ..Default::default()
+        },
+        upstream_addr: None,
+        oci_image_ref: None,
+        app_port: None,
+        health_path: "/".to_string(),
+        idle_timeout_sec: 900,
+        memory_mb: 512,
+        vcpu_limit: 1.0,
+        env_spec: HashMap::new(),
+        has_credential_inputs: false,
+    }
+}
+
+fn site_record(id: &str, slug: &str, is_public: bool, password_sha256: Option<String>) -> SiteRecord {
+    SiteRecord {
+        id: id.to_string(),
+        slug: slug.to_string(),
+        is_public,
+        taken_down: false,
+        password_sha256,
+        password_version: 4,
+        live_deployment: None,
+        preview_deployments: HashMap::new(),
+        primary_custom_domain: None,
+        db_live: None,
+        db_previews: HashMap::new(),
+    }
+}
+
+#[tokio::test]
+async fn websites_not_live_yet_and_served_from_database_versions() {
+    let dir = tempdir().unwrap();
+    let blobs = Arc::new(BlobStore::new(dir.path().to_path_buf(), 8 * 1024 * 1024, 8 * 1024 * 1024));
+
+    let live_html = Bytes::from("<html><body>stored-live</body></html>");
+    let next_html = Bytes::from("<html><body>stored-next</body></html>");
+    let missing_html = Bytes::from("<h1>stored 404</h1>");
+    let open_html = Bytes::from("<html><body>open-site</body></html>");
+    let style_css = Bytes::from("body { color: #123456 }".repeat(40));
+    let bad_real = Bytes::from("<p>what the manifest names</p>");
+    let bad_served = Bytes::from("<p>WHAT THE MANIFEST NAMES</p>");
+    assert_eq!(bad_real.len(), bad_served.len());
+    let short_html = Bytes::from("<p>short</p>");
+
+    let mut closed_files = HashMap::new();
+    closed_files.insert("index.html".to_string(), html_file(sha256_hex(&live_html), live_html.len()));
+    closed_files.insert("404.html".to_string(), html_file(sha256_hex(&missing_html), missing_html.len()));
+    closed_files.insert("bad.html".to_string(), html_file(sha256_hex(&bad_real), bad_real.len()));
+    closed_files.insert("short.html".to_string(), html_file(sha256_hex(&short_html), short_html.len() + 5));
+    closed_files.insert("gone.html".to_string(), html_file("e".repeat(64), 10));
+    let mut next_files = HashMap::new();
+    next_files.insert("index.html".to_string(), html_file(sha256_hex(&next_html), next_html.len()));
+    let mut open_files = HashMap::new();
+    open_files.insert("index.html".to_string(), html_file(sha256_hex(&open_html), open_html.len()));
+    open_files.insert(
+        "style.css".to_string(),
+        ManifestFile {
+            sha256: sha256_hex(&style_css),
+            bytes: style_css.len(),
+            content_type: "text/css; charset=utf-8".to_string(),
+            immutable: false,
+        },
+    );
+    open_files.insert("huge.bin".to_string(), html_file("f".repeat(64), 11 * 1024 * 1024));
+
+    let mut closed = site_record("site-closed", "stille-side", false, None);
+    closed.db_live = Some(static_deployment("db:ver-live", closed_files));
+    closed
+        .db_previews
+        .insert("ver-next".to_string(), static_deployment("db:ver-next", next_files));
+    let mut open = site_record("site-open", "aaben-side", true, Some(sha256_hex(b"open-pass")));
+    open.db_live = Some(static_deployment("db:ver-open", open_files));
+    let app_link = site_record("site-app", "lenke-app", false, Some(sha256_hex(b"app-link-pass")));
+    let mut down = site_record("site-down", "nede-side", false, None);
+    down.taken_down = true;
+    down.db_live = Some(static_deployment("db:ver-down", HashMap::new()));
+
+    let snapshot = EdgeSnapshot {
+        hosts_domain: "qorpera.site".to_string(),
+        hosts_enabled: true,
+        public_enabled: true,
+        domains_enabled: true,
+        sites: vec![closed, open, app_link, down],
+        ..Default::default()
+    };
+
+    let auth = Arc::new(MemoryAuthBackend::default());
+    auth.insert_site_file("site-closed", "ver-live", "index.html", live_html.clone());
+    auth.insert_site_file("site-closed", "ver-live", "404.html", missing_html.clone());
+    auth.insert_site_file("site-closed", "ver-live", "bad.html", bad_served.clone());
+    auth.insert_site_file("site-closed", "ver-live", "short.html", short_html.clone());
+    auth.insert_site_file("site-closed", "ver-next", "index.html", next_html.clone());
+    auth.insert_site_file("site-open", "ver-open", "index.html", open_html.clone());
+    auth.insert_site_file("site-open", "ver-open", "style.css", style_css.clone());
+    auth.insert_member_pass(
+        "stille-side.qorpera.site",
+        "member-pass-1",
+        RedeemedMemberPass {
+            site_id: "site-closed".to_string(),
+            version_id: None,
+            password_version: 4,
+            max_age: 43200,
+        },
+    );
+    auth.insert_ticket(
+        "stille-side--next.qorpera.site",
+        "ticket-1",
+        RedeemedTicket {
+            site_id: "site-closed".to_string(),
+            version_id: "ver-next".to_string(),
+            password_version: 4,
+            max_age: 43200,
+        },
+    );
+
+    let mut cfg = test_config(None);
+    cfg.auth_backend = Some(Arc::clone(&auth) as Arc<dyn EdgeAuthBackend>);
+    let state = Arc::new(RouterState::new(Arc::clone(&blobs), snapshot, &cfg));
+    let bound = BoundServers::bind(&cfg, state).await.unwrap();
+    let pub_addr = bound.public_addr;
+    let (_p, _i) = bound.spawn();
+
+    let (st, hdrs, body) = http_call(pub_addr, get("stille-side.qorpera.site", "/", &[])).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let page = String::from_utf8(body.to_vec()).unwrap();
+    assert!(page.contains("<h1>Not live yet</h1>"));
+    assert!(!page.contains("<form") && !page.contains("password"));
+    assert_eq!(hdrs.get("x-robots-tag").unwrap(), "noindex, nofollow, noarchive");
+    assert_eq!(hdrs.get("cache-control").unwrap(), "no-store, no-transform");
+    assert_eq!(hdrs.get("vary").unwrap(), "Accept-Language");
+    let english_page = body.clone();
+
+    let (st, _, body) = http_call(
+        pub_addr,
+        get("stille-side.qorpera.site", "/about", &[("accept-language", "da-DK,da;q=0.9,en;q=0.8")]),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let page = String::from_utf8(body.to_vec()).unwrap();
+    assert!(page.contains("<h1>Ikke live endnu</h1>") && page.contains("lang=\"da\""));
+    let (_, _, body) = http_call(
+        pub_addr,
+        get("stille-side.qorpera.site", "/", &[("accept-language", "en;q=0.9, da;q=0.5")]),
+    )
+    .await;
+    assert_eq!(body, english_page);
+
+    let (st, _, body) = http_call(pub_addr, get("ingen-side.qorpera.site", "/", &[])).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(body, english_page);
+    let (st, _, body) = http_call(pub_addr, get("ingen-side--next.qorpera.site", "/", &[])).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(body, english_page);
+
+    let (st, _, body) = http_call(
+        pub_addr,
+        Request::builder()
+            .method("POST")
+            .uri("/.qorpera/unlock")
+            .header("host", "stille-side.qorpera.site")
+            .header("sec-fetch-site", "same-origin")
+            .header("origin", "https://stille-side.qorpera.site")
+            .body(Full::new(Bytes::from("password=anything-at-all&next=/")))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(body, english_page);
+
+    let (st, _, body) = http_call(pub_addr, get("stille-side.qorpera.site", "/robots.txt", &[])).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body, Bytes::from_static(b"User-agent: *\nDisallow: /\n"));
+
+    let member_post = |pass: &str| {
+        Request::builder()
+            .method("POST")
+            .uri("/__qorpera/member")
+            .header("host", "stille-side.qorpera.site")
+            .header("origin", "https://app.qorpera.com")
+            .header("sec-fetch-site", "cross-site")
+            .body(Full::new(Bytes::from(format!("pass={pass}&path=/"))))
+            .unwrap()
+    };
+    let (st, _, body) = http_call(pub_addr, member_post("not-a-pass")).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(body, english_page);
+    let (st, hdrs, _) = http_call(pub_addr, member_post("member-pass-1")).await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    let member_cookie = first_cookie(&hdrs);
+
+    assert_eq!(auth.file_fetches(), 0);
+    let (st, hdrs, body) = http_call(
+        pub_addr,
+        get("stille-side.qorpera.site", "/", &[("cookie", member_cookie.as_str())]),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body, live_html);
+    assert_eq!(hdrs.get("content-type").unwrap(), "text/html; charset=utf-8");
+    assert_eq!(hdrs.get("cache-control").unwrap(), "private, no-cache, no-transform");
+    assert_eq!(auth.file_fetches(), 1);
+    assert!(blobs.exists(&sha256_hex(&live_html)).await.unwrap());
+    let (st, _, body) = http_call(
+        pub_addr,
+        get("stille-side.qorpera.site", "/index.html", &[("cookie", member_cookie.as_str())]),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body, live_html);
+    assert_eq!(auth.file_fetches(), 1);
+
+    let (st, _, body) = http_call(
+        pub_addr,
+        get("stille-side.qorpera.site", "/no-such-page", &[("cookie", member_cookie.as_str())]),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_eq!(body, missing_html);
+
+    for path in ["/bad.html", "/short.html", "/gone.html"] {
+        let (st, _, body) = http_call(
+            pub_addr,
+            get("stille-side.qorpera.site", path, &[("cookie", member_cookie.as_str())]),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        assert_eq!(body, Bytes::from_static(b"blob unavailable"), "{path}");
+    }
+    assert!(!blobs.exists(&sha256_hex(&bad_real)).await.unwrap());
+    assert!(!blobs.exists(&sha256_hex(&bad_served)).await.unwrap());
+    assert!(!blobs.exists(&sha256_hex(&short_html)).await.unwrap());
+
+    let before_bump = format!(
+        "{SITE_SESSION_COOKIE}={}",
+        sign_session_cookie(b"secret-cookie-key-32-bytes-minimum!", "site-closed", "site", 3, u64::MAX / 2)
+    );
+    let (st, _, body) = http_call(
+        pub_addr,
+        get("stille-side.qorpera.site", "/", &[("cookie", before_bump.as_str())]),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(body, english_page);
+
+    let (st, _, body) = http_call(pub_addr, get("stille-side--next.qorpera.site", "/", &[])).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(body, english_page);
+    let (st, _, body) = http_call(
+        pub_addr,
+        get("stille-side--next.qorpera.site", "/.qorpera/enter?t=wrong-ticket", &[]),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(body, english_page);
+    let (st, hdrs, _) = http_call(
+        pub_addr,
+        get("stille-side--next.qorpera.site", "/.qorpera/enter?t=ticket-1", &[]),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    let preview_cookie = first_cookie(&hdrs);
+    let (st, _, body) = http_call(
+        pub_addr,
+        get("stille-side--next.qorpera.site", "/", &[("cookie", preview_cookie.as_str())]),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let html = String::from_utf8(body.to_vec()).unwrap();
+    assert!(html.starts_with("<html><body>stored-next</body></html>"));
+    assert!(html.contains("data-qorpera-preview=\"1\""));
+
+    let (st, hdrs, body) = http_call(pub_addr, get("aaben-side.qorpera.site", "/", &[])).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body, open_html);
+    assert_eq!(hdrs.get("cache-control").unwrap(), "public, max-age=0, must-revalidate");
+    assert!(hdrs.get("x-robots-tag").is_none());
+
+    auth.set_file_delay(Duration::from_millis(150));
+    let fetches_before = auth.file_fetches();
+    let mut readers = Vec::new();
+    for _ in 0..8 {
+        readers.push(tokio::spawn(async move {
+            http_call(pub_addr, get("aaben-side.qorpera.site", "/style.css", &[])).await
+        }));
+    }
+    for reader in readers {
+        let (st, _, body) = reader.await.unwrap();
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body, style_css);
+    }
+    assert_eq!(auth.file_fetches(), fetches_before + 1);
+    auth.set_file_delay(Duration::ZERO);
+
+    let (st, _, _) = http_call(pub_addr, get("aaben-side.qorpera.site", "/huge.bin", &[])).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(auth.file_fetches(), fetches_before + 1);
+
+    let (st, _, body) = http_call(pub_addr, get("lenke-app.qorpera.site", "/", &[])).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let page = String::from_utf8(body.to_vec()).unwrap();
+    assert!(page.contains("Password required") && page.contains("<form"));
+    let (st, _, body) = http_call(
+        pub_addr,
+        Request::builder()
+            .method("POST")
+            .uri("/.qorpera/unlock")
+            .header("host", "lenke-app.qorpera.site")
+            .header("sec-fetch-site", "same-origin")
+            .header("origin", "https://lenke-app.qorpera.site")
+            .body(Full::new(Bytes::from("password=wrong&next=/")))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert!(String::from_utf8(body.to_vec()).unwrap().contains("Incorrect password."));
+    let (st, hdrs, _) = http_call(
+        pub_addr,
+        Request::builder()
+            .method("POST")
+            .uri("/.qorpera/unlock")
+            .header("host", "lenke-app.qorpera.site")
+            .header("sec-fetch-site", "same-origin")
+            .header("origin", "https://lenke-app.qorpera.site")
+            .body(Full::new(Bytes::from("password=app-link-pass&next=/")))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    let app_cookie = first_cookie(&hdrs);
+    let (st, _, _) = http_call(
+        pub_addr,
+        get("lenke-app.qorpera.site", "/", &[("cookie", app_cookie.as_str())]),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    let (st, _, _) = http_call(pub_addr, get("nede-side.qorpera.site", "/", &[])).await;
+    assert_eq!(st, StatusCode::GONE);
+}
+
+#[tokio::test]
+async fn a_snapshot_from_before_database_sites_keeps_the_password_gate() {
+    let dir = tempdir().unwrap();
+    let blobs = Arc::new(BlobStore::new(dir.path().to_path_buf(), 8 * 1024 * 1024, 8 * 1024 * 1024));
+    let html = Bytes::from("<html><body>deployed</body></html>");
+    let sha = sha256_hex(&html);
+    blobs.put(&sha, html.clone(), false).await.unwrap();
+    let cfg = test_config(None);
+    let state = Arc::new(RouterState::new(blobs, EdgeSnapshot::default(), &cfg));
+    let bound = BoundServers::bind(&cfg, state).await.unwrap();
+    let pub_addr = bound.public_addr;
+    let int_addr = bound.internal_addr;
+    let (_p, _i) = bound.spawn();
+
+    let old_shape = format!(
+        r#"{{"hosts_domain":"qorpera.site","hosts_enabled":true,"public_enabled":true,"domains_enabled":true,
+        "sites":[{{"id":"site-old","slug":"gammel-side","is_public":false,"taken_down":false,
+        "password_sha256":"{}","password_version":1,
+        "live_deployment":{{"id":"dep-old","kind":"static","manifest":{{"files":{{"index.html":
+            {{"sha256":"{sha}","bytes":{},"content_type":"text/html; charset=utf-8"}}}}}}}},
+        "preview_deployments":{{}},"primary_custom_domain":null}}],"custom_domains":[]}}"#,
+        sha256_hex(b"old-pass"),
+        html.len()
+    );
+    let (st, _, _) = http_call(
+        int_addr,
+        Request::builder()
+            .method("POST")
+            .uri("/_internal/routes/snapshot")
+            .header("authorization", "Bearer secret-control-token")
+            .body(Full::new(Bytes::from(old_shape)))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _, body) = http_call(pub_addr, get("gammel-side.qorpera.site", "/", &[])).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert!(String::from_utf8(body.to_vec()).unwrap().contains("Password required"));
+    let (st, hdrs, _) = http_call(
+        pub_addr,
+        Request::builder()
+            .method("POST")
+            .uri("/.qorpera/unlock")
+            .header("host", "gammel-side.qorpera.site")
+            .header("sec-fetch-site", "same-origin")
+            .header("origin", "https://gammel-side.qorpera.site")
+            .body(Full::new(Bytes::from("password=old-pass&next=/")))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    let cookie = first_cookie(&hdrs);
+    let (st, _, body) = http_call(pub_addr, get("gammel-side.qorpera.site", "/", &[("cookie", cookie.as_str())])).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body, html);
+}
+
+#[tokio::test]
+async fn internal_blobs_exists_batches_and_validates_hashes() {
+    let dir = tempdir().unwrap();
+    let blobs = Arc::new(BlobStore::new(dir.path().to_path_buf(), 8 * 1024 * 1024, 8 * 1024 * 1024));
+    let present_a = Bytes::from("hello-batch-a");
+    let sha_a = sha256_hex(&present_a);
+    let present_b = Bytes::from("hello-batch-b");
+    let sha_b = sha256_hex(&present_b);
+    let missing_c = sha256_hex(b"missing-batch-c");
+    blobs.put(&sha_a, present_a, false).await.unwrap();
+    blobs.put(&sha_b, present_b, false).await.unwrap();
+
+    let cfg = test_config(None);
+    let state = Arc::new(RouterState::new(blobs, EdgeSnapshot::default(), &cfg));
+    let bound = BoundServers::bind(&cfg, state).await.unwrap();
+    let int_addr = bound.internal_addr;
+    let (_p, _i) = bound.spawn();
+
+    let (st, _, _) = http_call(
+        int_addr,
+        Request::builder()
+            .method("POST")
+            .uri("/_internal/blobs/exists")
+            .body(Full::new(Bytes::from(r#"{"hashes":[]}"#)))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let req_body = serde_json::json!({
+        "hashes": [sha_a, missing_c, sha_b, sha_a]
+    });
+    let (st, _, body) = http_call(
+        int_addr,
+        Request::builder()
+            .method("POST")
+            .uri("/_internal/blobs/exists")
+            .header("authorization", "Bearer secret-control-token")
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(serde_json::to_vec(&req_body).unwrap())))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let mut existing: Vec<String> = parsed["existing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    existing.sort();
+    let mut expected = vec![sha_a.clone(), sha_b.clone()];
+    expected.sort();
+    assert_eq!(existing, expected);
+
+    let (st, _, body) = http_call(
+        int_addr,
+        Request::builder()
+            .method("POST")
+            .uri("/_internal/blobs/exists")
+            .header("authorization", "Bearer secret-control-token")
+            .body(Full::new(Bytes::from(r#"{"hashes":[]}"#)))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(parsed["existing"].as_array().unwrap().len(), 0);
+
+    let (st, _, _) = http_call(
+        int_addr,
+        Request::builder()
+            .method("POST")
+            .uri("/_internal/blobs/exists")
+            .header("authorization", "Bearer secret-control-token")
+            .body(Full::new(Bytes::from(r#"{"hashes":["not-a-sha256"]}"#)))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let too_many: Vec<String> = (0..1025).map(|_| sha_a.clone()).collect();
+    let (st, _, _) = http_call(
+        int_addr,
+        Request::builder()
+            .method("POST")
+            .uri("/_internal/blobs/exists")
+            .header("authorization", "Bearer secret-control-token")
+            .body(Full::new(Bytes::from(
+                serde_json::to_vec(&serde_json::json!({ "hashes": too_many })).unwrap(),
+            )))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _, _) = http_call(
+        int_addr,
+        Request::builder()
+            .method("POST")
+            .uri("/_internal/blobs/exists")
+            .header("authorization", "Bearer secret-control-token")
+            .body(Full::new(Bytes::from(vec![b' '; 260 * 1024])))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn a_pointed_domain_gets_a_certificate_and_an_almost_ready_page_until_verified() {
+    let dns_server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let dns_addr = dns_server.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        loop {
+            let Ok((n, peer)) = dns_server.recv_from(&mut buf).await else {
+                break;
+            };
+            if n < 12 {
+                continue;
+            }
+            let mut offset = 12usize;
+            let mut labels = Vec::new();
+            while offset < n && buf[offset] != 0 {
+                let len = buf[offset] as usize;
+                offset += 1;
+                labels.push(String::from_utf8_lossy(&buf[offset..offset + len]).into_owned());
+                offset += len;
+            }
+            let qname = labels.join(".");
+            let after_name = offset + 1;
+            let qtype = u16::from_be_bytes([buf[after_name], buf[after_name + 1]]);
+            let rdata: Option<(u16, Vec<u8>)> = match (qname.as_str(), qtype) {
+                ("namah.dk", DNS_TYPE_A) => Some((DNS_TYPE_A, vec![93, 164, 62, 162])),
+                ("namah.dk", DNS_TYPE_TXT) => {
+                    let txt = b"qorpera-verify=tok-namah";
+                    let mut v = vec![txt.len() as u8];
+                    v.extend_from_slice(txt);
+                    Some((DNS_TYPE_TXT, v))
+                }
+                _ => None,
+            };
+            let mut resp = Vec::new();
+            resp.extend_from_slice(&buf[0..2]);
+            resp.extend_from_slice(&0x8180u16.to_be_bytes());
+            resp.extend_from_slice(&1u16.to_be_bytes());
+            resp.extend_from_slice(&(if rdata.is_some() { 1u16 } else { 0u16 }).to_be_bytes());
+            resp.extend_from_slice(&0u16.to_be_bytes());
+            resp.extend_from_slice(&0u16.to_be_bytes());
+            resp.extend_from_slice(&buf[12..after_name + 4]);
+            if let Some((rt, data)) = rdata {
+                resp.extend_from_slice(&[0xC0, 0x0C]);
+                resp.extend_from_slice(&rt.to_be_bytes());
+                resp.extend_from_slice(&1u16.to_be_bytes());
+                resp.extend_from_slice(&60u32.to_be_bytes());
+                resp.extend_from_slice(&(data.len() as u16).to_be_bytes());
+                resp.extend_from_slice(&data);
+            }
+            let _ = dns_server.send_to(&resp, peer).await;
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let blobs = Arc::new(BlobStore::new(dir.path().to_path_buf(), 8 * 1024 * 1024, 8 * 1024 * 1024));
+    let live_html = Bytes::from("<html><body>namah-live</body></html>");
+    let live_sha = sha256_hex(&live_html);
+    blobs.put(&live_sha, live_html.clone(), false).await.unwrap();
+    let mut files = HashMap::new();
+    files.insert("index.html".to_string(), html_file(live_sha, live_html.len()));
+    let mut site = site_record("site-namah", "namah", true, None);
+    site.live_deployment = Some(static_deployment("dep-namah", files));
+    let domain = |id: &str, hostname: &str, token: &str| CustomDomainRecord {
+        id: id.to_string(),
+        site_id: "site-namah".to_string(),
+        hostname: hostname.to_string(),
+        is_apex: true,
+        is_primary: false,
+        status: DomainStatus::PendingDns,
+        verification_token: token.to_string(),
+        last_checked_at: None,
+        consecutive_misses: 0,
+    };
+    let snapshot = EdgeSnapshot {
+        hosts_domain: "qorpera.site".to_string(),
+        hosts_enabled: true,
+        public_enabled: true,
+        domains_enabled: true,
+        edge_ipv4: Some("93.164.62.162".to_string()),
+        sites: vec![site],
+        custom_domains: vec![
+            domain("dom-namah", "namah.dk", "tok-namah"),
+            domain("dom-elsewhere", "elsewhere.dk", "tok-elsewhere"),
+        ],
+        ..Default::default()
+    };
+
+    let mut cfg = test_config(None);
+    cfg.dns_servers = vec![dns_addr];
+    let state = Arc::new(RouterState::new(blobs, snapshot, &cfg));
+    let bound = BoundServers::bind(&cfg, state).await.unwrap();
+    let pub_addr = bound.public_addr;
+    let int_addr = bound.internal_addr;
+    let (_p, _i) = bound.spawn();
+
+    let tls_allow = |domain: &str| {
+        Request::builder()
+            .method("GET")
+            .uri(format!("/_internal/tls/allow?domain={domain}"))
+            .body(Full::new(Bytes::new()))
+            .unwrap()
+    };
+    assert_eq!(http_call(int_addr, tls_allow("namah.dk")).await.0, StatusCode::FORBIDDEN);
+
+    let (st, _, body) = http_call(
+        int_addr,
+        Request::builder()
+            .method("POST")
+            .uri("/_internal/domains/verify")
+            .header("authorization", "Bearer secret-control-token")
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let checked: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let reasons: HashMap<String, (String, bool)> = checked["checked"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| {
+            (
+                o["hostname"].as_str().unwrap().to_string(),
+                (o["reason"].as_str().unwrap().to_string(), o["routing_ok"].as_bool().unwrap()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        reasons["namah.dk"],
+        ("txt_verification_missing txt_on_wrong_name".to_string(), true)
+    );
+    assert_eq!(reasons["elsewhere.dk"], ("dns_routing_and_txt_missing".to_string(), false));
+
+    assert_eq!(http_call(int_addr, tls_allow("namah.dk")).await.0, StatusCode::OK);
+    assert_eq!(http_call(int_addr, tls_allow("elsewhere.dk")).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(http_call(int_addr, tls_allow("stranger.dk")).await.0, StatusCode::FORBIDDEN);
+
+    let (st, hdrs, body) = http_call(pub_addr, get("namah.dk", "/", &[])).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(hdrs.get("retry-after").unwrap(), "60");
+    assert_eq!(hdrs.get("cache-control").unwrap(), "no-store, no-transform");
+    assert_eq!(hdrs.get("vary").unwrap(), "Accept-Language");
+    assert_eq!(hdrs.get("x-content-type-options").unwrap(), "nosniff");
+    assert_eq!(hdrs.get("x-robots-tag").unwrap(), "noindex, nofollow, noarchive");
+    let page = String::from_utf8(body.to_vec()).unwrap();
+    assert!(page.contains("<h1>namah.dk is almost ready</h1>"));
+    assert!(page.contains("Made with Qorpera"));
+    assert!(!page.contains("namah-live"));
+
+    let (st, _, body) = http_call(
+        pub_addr,
+        get("namah.dk", "/index.html", &[("accept-language", "da-DK,da;q=0.9,en;q=0.8")]),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    let page = String::from_utf8(body.to_vec()).unwrap();
+    assert!(page.contains("<h1>namah.dk er næsten klar</h1>") && page.contains("lang=\"da\""));
+    assert!(page.contains("Lavet med Qorpera") && !page.contains("namah-live"));
+
+    let (st, _, body) = http_call(pub_addr, get("elsewhere.dk", "/", &[])).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(String::from_utf8(body.to_vec()).unwrap().contains("elsewhere.dk is almost ready"));
+
+    let (st, hdrs, body) = http_call(pub_addr, get("stranger.dk", "/", &[])).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert!(hdrs.get("retry-after").is_none());
+    assert!(!String::from_utf8(body.to_vec()).unwrap().contains("almost ready"));
+}
+
+#[tokio::test]
+async fn surface_preview_slots_enforce_version_isolation_inspector_caching_and_sw_block() {
+    let dir = tempdir().unwrap();
+    let blobs = Arc::new(BlobStore::new(dir.path().to_path_buf(), 8 * 1024 * 1024, 8 * 1024 * 1024));
+
+    let v1_html = Bytes::from("<!doctype html><html><body><h1>Preview V1</h1></body></html>");
+    let v2_html = Bytes::from("<!doctype html><html><body><h1>Preview V2</h1></body></html>");
+    let chunk_js = Bytes::from("export const chunk = 'cached-surface-preview-asset';\n".repeat(40));
+    let v1_hero = Bytes::from_static(b"PNG-V1-HERO-IMAGE-BYTES");
+    let v2_hero = Bytes::from_static(b"PNG-V2-HERO-IMAGE-BYTES-UPDATED");
+    let v1_date_photo = Bytes::from_static(b"JPG-DATE-V1");
+    let v1_sha = sha256_hex(&v1_html);
+    let v2_sha = sha256_hex(&v2_html);
+    let chunk_sha = sha256_hex(&chunk_js);
+    let v1_hero_sha = sha256_hex(&v1_hero);
+    let v2_hero_sha = sha256_hex(&v2_hero);
+    let v1_date_photo_sha = sha256_hex(&v1_date_photo);
+    blobs.put(&v1_sha, v1_html.clone(), true).await.unwrap();
+    blobs.put(&v2_sha, v2_html.clone(), true).await.unwrap();
+    blobs.put(&chunk_sha, chunk_js.clone(), true).await.unwrap();
+    blobs.put(&v1_hero_sha, v1_hero.clone(), false).await.unwrap();
+    blobs.put(&v2_hero_sha, v2_hero.clone(), false).await.unwrap();
+    blobs.put(&v1_date_photo_sha, v1_date_photo.clone(), false).await.unwrap();
+
+    let mut v1_files = HashMap::new();
+    v1_files.insert("index.html".to_string(), html_file(v1_sha.clone(), v1_html.len()));
+    v1_files.insert(
+        "assets/app-a1b2c3d4.js".to_string(),
+        ManifestFile {
+            sha256: chunk_sha.clone(),
+            bytes: chunk_js.len(),
+            content_type: "application/javascript; charset=utf-8".to_string(),
+            immutable: true,
+        },
+    );
+    v1_files.insert(
+        "assets/hero.png".to_string(),
+        ManifestFile {
+            sha256: v1_hero_sha.clone(),
+            bytes: v1_hero.len(),
+            content_type: "image/png".to_string(),
+            immutable: true,
+        },
+    );
+    v1_files.insert(
+        "photo-20240115.jpg".to_string(),
+        ManifestFile {
+            sha256: v1_date_photo_sha.clone(),
+            bytes: v1_date_photo.len(),
+            content_type: "image/jpeg".to_string(),
+            immutable: true,
+        },
+    );
+    let mut v2_files = HashMap::new();
+    v2_files.insert("index.html".to_string(), html_file(v2_sha.clone(), v2_html.len()));
+    v2_files.insert(
+        "assets/app-a1b2c3d4.js".to_string(),
+        ManifestFile {
+            sha256: chunk_sha.clone(),
+            bytes: chunk_js.len(),
+            content_type: "application/javascript; charset=utf-8".to_string(),
+            immutable: true,
+        },
+    );
+    v2_files.insert(
+        "assets/hero.png".to_string(),
+        ManifestFile {
+            sha256: v2_hero_sha.clone(),
+            bytes: v2_hero.len(),
+            content_type: "image/png".to_string(),
+            immutable: true,
+        },
+    );
+
+    let mut v1_dep = static_deployment("dep-v1", v1_files);
+    v1_dep.manifest.headers.push(HeaderRule {
+        path_prefix: "/".to_string(),
+        headers: HashMap::from([
+            ("x-frame-options".to_string(), "DENY".to_string()),
+            ("content-security-policy".to_string(), "frame-ancestors 'none'".to_string()),
+        ]),
+    });
+    let v2_dep = static_deployment("dep-v2", v2_files);
+
+    let mut site = site_record("site-surf", "atelier-nord", true, Some(sha256_hex(b"pw")));
+    site.preview_deployments.insert("ver-1".to_string(), v1_dep);
+    site.preview_deployments.insert("ver-2".to_string(), v2_dep);
+
+    let snapshot = EdgeSnapshot {
+        hosts_domain: "qorpera.site".to_string(),
+        hosts_enabled: true,
+        public_enabled: true,
+        domains_enabled: true,
+        sites: vec![site],
+        ..Default::default()
+    };
+
+    let auth = Arc::new(MemoryAuthBackend::default());
+    auth.insert_member_pass(
+        "atelier-nord--p0.qorpera.site",
+        "pass-v1",
+        RedeemedMemberPass {
+            site_id: "site-surf".to_string(),
+            version_id: Some("ver-1".to_string()),
+            password_version: 4,
+            max_age: 43200,
+        },
+    );
+    auth.insert_member_pass(
+        "atelier-nord--p1.qorpera.site",
+        "pass-v2",
+        RedeemedMemberPass {
+            site_id: "site-surf".to_string(),
+            version_id: Some("ver-2".to_string()),
+            password_version: 4,
+            max_age: 43200,
+        },
+    );
+    auth.insert_member_pass(
+        "atelier-nord--p0.qorpera.site",
+        "pass-v2-p0",
+        RedeemedMemberPass {
+            site_id: "site-surf".to_string(),
+            version_id: Some("ver-2".to_string()),
+            password_version: 4,
+            max_age: 43200,
+        },
+    );
+    auth.insert_member_pass(
+        "atelier-nord--p0.qorpera.site",
+        "pass-missing-version",
+        RedeemedMemberPass {
+            site_id: "site-surf".to_string(),
+            version_id: None,
+            password_version: 4,
+            max_age: 43200,
+        },
+    );
+
+    let mut cfg = test_config(None);
+    cfg.auth_backend = Some(Arc::clone(&auth) as Arc<dyn EdgeAuthBackend>);
+    let state = Arc::new(RouterState::new(Arc::clone(&blobs), snapshot, &cfg));
+    let bound = BoundServers::bind(&cfg, state).await.unwrap();
+    let pub_addr = bound.public_addr;
+    let int_addr = bound.internal_addr;
+    let (_p, _i) = bound.spawn();
+
+    let tls_allow = |domain: &str| {
+        Request::builder()
+            .method("GET")
+            .uri(format!("/_internal/tls/allow?domain={domain}"))
+            .body(Full::new(Bytes::new()))
+            .unwrap()
+    };
+    assert_eq!(http_call(int_addr, tls_allow("atelier-nord--p0.qorpera.site")).await.0, StatusCode::OK);
+    assert_eq!(http_call(int_addr, tls_allow("atelier-nord--p7.qorpera.site")).await.0, StatusCode::OK);
+    assert_eq!(http_call(int_addr, tls_allow("atelier-nord--p8.qorpera.site")).await.0, StatusCode::FORBIDDEN);
+
+    let (st, _, body) = http_call(pub_addr, get("atelier-nord--p0.qorpera.site", "/", &[])).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let unauth = String::from_utf8(body.to_vec()).unwrap();
+    assert!(unauth.contains("Not live yet") && !unauth.contains("<form"));
+
+    let (st, _, _) = http_call(pub_addr, get("atelier-nord--p0.qorpera.site", "/__qorpera/inspector.js", &[])).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let post_pass = |host: &str, pass: &str| {
+        Request::builder()
+            .method("POST")
+            .uri("/__qorpera/member")
+            .header("host", host)
+            .header("origin", "https://app.qorpera.com")
+            .header("sec-fetch-site", "cross-site")
+            .body(Full::new(Bytes::from(format!("pass={pass}&path=/"))))
+            .unwrap()
+    };
+
+    assert_eq!(
+        http_call(pub_addr, post_pass("atelier-nord--p0.qorpera.site", "pass-missing-version")).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    let (st, hdrs, _) = http_call(pub_addr, post_pass("atelier-nord--p0.qorpera.site", "pass-v1")).await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    let set_cookie = hdrs.get("set-cookie").unwrap().to_str().unwrap();
+    assert!(set_cookie.contains("SameSite=None") && set_cookie.contains("Partitioned"));
+    assert_eq!(
+        hdrs.get("content-security-policy").unwrap(),
+        "frame-ancestors 'self' https://app.qorpera.com"
+    );
+    let cookie_p0 = first_cookie(&hdrs);
+
+    let (st, hdrs, _) = http_call(pub_addr, post_pass("atelier-nord--p1.qorpera.site", "pass-v2")).await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    let cookie_p1 = first_cookie(&hdrs);
+
+    let (st, _, _) = http_call(
+        pub_addr,
+        get("atelier-nord--p1.qorpera.site", "/", &[("cookie", cookie_p0.as_str())]),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let (st, hdrs, body) = http_call(
+        pub_addr,
+        get("atelier-nord--p0.qorpera.site", "/", &[("cookie", cookie_p0.as_str())]),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let html_v1 = String::from_utf8(body.to_vec()).unwrap();
+    assert!(html_v1.contains("Preview V1"));
+    assert!(html_v1.contains("<script src=\"/__qorpera/inspector.js?v=") && html_v1.contains("\" defer></script>"));
+    assert_eq!(hdrs.get("cache-control").unwrap(), "private, no-cache, no-transform");
+    assert_eq!(hdrs.get("x-robots-tag").unwrap(), "noindex, nofollow, noarchive");
+    assert!(hdrs.get("x-frame-options").is_none());
+    assert_eq!(
+        hdrs.get("content-security-policy").unwrap(),
+        "frame-ancestors 'self' https://app.qorpera.com"
+    );
+
+    let (st, _, body) = http_call(
+        pub_addr,
+        get("atelier-nord--p1.qorpera.site", "/", &[("cookie", cookie_p1.as_str())]),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8(body.to_vec()).unwrap().contains("Preview V2"));
+
+    let (st, hdrs, body) = http_call(
+        pub_addr,
+        get(
+            "atelier-nord--p0.qorpera.site",
+            "/__qorpera/inspector.js",
+            &[("cookie", cookie_p0.as_str())],
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(hdrs.get("content-type").unwrap(), "text/javascript; charset=utf-8");
+    let script = String::from_utf8(body.to_vec()).unwrap();
+    assert!(script.contains("qorpera-inspector-pick") && script.contains("https://app.qorpera.com"));
+
+    let (st, hdrs, br_body) = http_call(
+        pub_addr,
+        get(
+            "atelier-nord--p0.qorpera.site",
+            "/assets/app-a1b2c3d4.js",
+            &[("cookie", cookie_p0.as_str()), ("accept-encoding", "br, gzip")],
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(hdrs.get("cache-control").unwrap(), "private, max-age=31536000, immutable");
+    assert_eq!(hdrs.get("content-encoding").unwrap(), "br");
+    assert!(br_body.len() < chunk_js.len());
+
+    let (st, _, _) = http_call(
+        pub_addr,
+        get(
+            "atelier-nord--p0.qorpera.site",
+            "/assets/app-a1b2c3d4.js",
+            &[("cookie", cookie_p0.as_str()), ("if-none-match", &format!("\"{chunk_sha}\""))],
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_MODIFIED);
+
+    let (st, _, _) = http_call(
+        pub_addr,
+        get(
+            "atelier-nord--p0.qorpera.site",
+            "/sw.js",
+            &[("cookie", cookie_p0.as_str()), ("service-worker", "script")],
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    let (st, hdrs, body) = http_call(
+        pub_addr,
+        get(
+            "atelier-nord--p0.qorpera.site",
+            "/assets/hero.png",
+            &[("cookie", cookie_p0.as_str())],
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body, v1_hero);
+    assert_eq!(hdrs.get("cache-control").unwrap(), "private, no-cache, no-transform");
+    assert_eq!(hdrs.get("etag").unwrap(), &format!("\"{v1_hero_sha}\""));
+
+    let (st, hdrs, _) = http_call(
+        pub_addr,
+        get(
+            "atelier-nord--p0.qorpera.site",
+            "/photo-20240115.jpg",
+            &[("cookie", cookie_p0.as_str())],
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(hdrs.get("cache-control").unwrap(), "private, no-cache, no-transform");
+
+    let (st, hdrs, _) = http_call(pub_addr, post_pass("atelier-nord--p0.qorpera.site", "pass-v2-p0")).await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    let cookie_p0_v2 = first_cookie(&hdrs);
+
+    let (st, hdrs, body) = http_call(
+        pub_addr,
+        get(
+            "atelier-nord--p0.qorpera.site",
+            "/assets/hero.png",
+            &[
+                ("cookie", cookie_p0_v2.as_str()),
+                ("if-none-match", &format!("\"{v1_hero_sha}\"")),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body, v2_hero);
+    assert_eq!(hdrs.get("cache-control").unwrap(), "private, no-cache, no-transform");
+    assert_eq!(hdrs.get("etag").unwrap(), &format!("\"{v2_hero_sha}\""));
+
+    let (st, html_br_hdrs, html_br_body) = http_call(
+        pub_addr,
+        get(
+            "atelier-nord--p0.qorpera.site",
+            "/",
+            &[("cookie", cookie_p0.as_str()), ("accept-encoding", "br, gzip")],
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let html_etag = html_br_hdrs.get("etag").unwrap().to_str().unwrap().to_string();
+    assert!(html_etag.contains("-si-"));
+    let link_hdr = html_br_hdrs.get("link").unwrap().to_str().unwrap().to_string();
+    assert!(link_hdr.starts_with("</__qorpera/inspector.js?v=") && link_hdr.ends_with(">; rel=preload; as=script"));
+    let versioned_inspector_path = link_hdr
+        .strip_prefix('<')
+        .and_then(|s| s.split('>').next())
+        .unwrap()
+        .to_string();
+    let _ = html_br_body;
+
+    let (st, _, _) = http_call(
+        pub_addr,
+        get(
+            "atelier-nord--p0.qorpera.site",
+            "/",
+            &[("cookie", cookie_p0.as_str()), ("if-none-match", html_etag.as_str())],
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_MODIFIED);
+
+    let (st, insp_hdrs, insp_br) = http_call(
+        pub_addr,
+        get(
+            "atelier-nord--p0.qorpera.site",
+            &versioned_inspector_path,
+            &[("cookie", cookie_p0.as_str()), ("accept-encoding", "br, gzip")],
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(insp_hdrs.get("content-encoding").unwrap(), "br");
+    assert_eq!(insp_hdrs.get("cache-control").unwrap(), "private, max-age=31536000, immutable");
+    assert!(insp_br.len() < script.len());
+    assert!(script.contains("qorpera-preview-ready"));
+    let insp_etag = insp_hdrs.get("etag").unwrap().to_str().unwrap().to_string();
+
+    let (st, _, _) = http_call(
+        pub_addr,
+        get(
+            "atelier-nord--p0.qorpera.site",
+            &versioned_inspector_path,
+            &[("cookie", cookie_p0.as_str()), ("if-none-match", insp_etag.as_str())],
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_MODIFIED);
+
+    let batch_a = Bytes::from("export const alpha = 'batch-blob-payload-alpha';\n".repeat(40));
+    let batch_b = Bytes::from("export const beta = 'batch-blob-payload-beta';\n".repeat(40));
+    let sha_a = sha256_hex(&batch_a);
+    let sha_b = sha256_hex(&batch_b);
+    let mut framed = Vec::new();
+    framed.extend_from_slice(format!("{sha_a} {}\n", batch_a.len()).as_bytes());
+    framed.extend_from_slice(&batch_a);
+    framed.extend_from_slice(format!("{sha_b} {}\n", batch_b.len()).as_bytes());
+    framed.extend_from_slice(&batch_b);
+
+    let post_batch = |body: Bytes, ct: &str| {
+        Request::builder()
+            .method("POST")
+            .uri("/_internal/blobs/batch")
+            .header("authorization", "Bearer secret-control-token")
+            .header("content-type", ct)
+            .body(Full::new(body))
+            .unwrap()
+    };
+    assert_eq!(
+        http_call(
+            int_addr,
+            Request::builder()
+                .method("POST")
+                .uri("/_internal/blobs/batch")
+                .header("content-type", "application/vnd.qorpera.blob-batch+v1")
+                .body(Full::new(Bytes::from(framed.clone())))
+                .unwrap()
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        http_call(int_addr, post_batch(Bytes::from(framed.clone()), "application/octet-stream")).await.0,
+        StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
+    let (st, _, body) = http_call(
+        int_addr,
+        post_batch(Bytes::from(framed.clone()), "application/vnd.qorpera.blob-batch+v1"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(parsed["stored"], 2);
+    assert_eq!(parsed["exists"], 0);
+
+    let (st, _, body) = http_call(
+        int_addr,
+        post_batch(Bytes::from(framed), "application/vnd.qorpera.blob-batch+v1"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(parsed["stored"], 0);
+    assert_eq!(parsed["exists"], 2);
+
+    let mut bad_frame = Vec::new();
+    bad_frame.extend_from_slice(format!("{sha_a} 5\nhello").as_bytes());
+    assert_eq!(
+        http_call(
+            int_addr,
+            post_batch(Bytes::from(bad_frame), "application/vnd.qorpera.blob-batch+v1")
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+
+    let compressed_a = blobs
+        .get_encoded(&sha_a, qorpera_web_router::blob_store::AcceptedEncodings::from_header("br, gzip"))
+        .await
+        .unwrap();
+    assert_eq!(compressed_a.encoding, qorpera_web_router::blob_store::ContentEncoding::Brotli);
+    assert!(compressed_a.bytes.len() < batch_a.len());
+}
+
+#[tokio::test]
+async fn static_credential_site_blocked_on_platform_host_without_verified_primary_domain() {
+    let dir = tempdir().unwrap();
+    let blobs = Arc::new(BlobStore::new(dir.path().to_path_buf(), 8 * 1024 * 1024, 8 * 1024 * 1024));
+    let cfg = test_config(None);
+    let state = Arc::new(RouterState::new(blobs, EdgeSnapshot::default(), &cfg));
+    let bound = BoundServers::bind(&cfg, state).await.unwrap();
+    let pub_addr = bound.public_addr;
+    let int_addr = bound.internal_addr;
+    let (_pub_h, _int_h) = bound.spawn();
+
+    let login_html = Bytes::from("<html><body><form><input type=\"password\" name=\"pw\"></form></body></html>");
+    let login_sha = sha256_hex(&login_html);
+    let (st, _, _) = http_call(
+        int_addr,
+        Request::builder()
+            .method("PUT")
+            .uri(format!("/_internal/blobs/{login_sha}"))
+            .header("authorization", "Bearer secret-control-token")
+            .body(Full::new(login_html.clone()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let mut files = HashMap::new();
+    files.insert(
+        "index.html".to_string(),
+        ManifestFile {
+            sha256: login_sha,
+            bytes: login_html.len(),
+            content_type: "text/html; charset=utf-8".to_string(),
+            immutable: false,
+        },
+    );
+
+    let push_snapshot = |primary_domain: Option<&str>, domain_status: DomainStatus, is_primary: bool, kind: DeploymentKind| {
+        let mut dep = static_deployment("dep-cred-1", files.clone());
+        dep.kind = kind;
+        dep.has_credential_inputs = true;
+        let snapshot = EdgeSnapshot {
+            hosts_domain: "qorpera.site".to_string(),
+            legacy_hosts_domains: vec!["qorpera.com".to_string()],
+            hosts_enabled: true,
+            public_enabled: true,
+            domains_enabled: true,
+            edge_ipv4: Some("93.164.62.162".to_string()),
+            edge_ipv6: None,
+            edge_cname_target: Some("sites.qorpera.site".to_string()),
+            sites: vec![SiteRecord {
+                id: "site-cred-1".to_string(),
+                slug: "cred-app".to_string(),
+                is_public: true,
+                taken_down: false,
+                password_sha256: None,
+                password_version: 1,
+                primary_custom_domain: primary_domain.map(str::to_string),
+                live_deployment: Some(dep),
+                preview_deployments: HashMap::new(),
+                db_live: None,
+                db_previews: HashMap::new(),
+            }],
+            custom_domains: vec![CustomDomainRecord {
+                id: "dom-cred-1".to_string(),
+                site_id: "site-cred-1".to_string(),
+                hostname: "login.example.dk".to_string(),
+                is_apex: false,
+                is_primary,
+                status: domain_status,
+                verification_token: "tok123456789".to_string(),
+                last_checked_at: None,
+                consecutive_misses: 0,
+            }],
+        };
+        let body = serde_json::to_vec(&snapshot).unwrap();
+        async move {
+            let (st, _, _) = http_call(
+                int_addr,
+                Request::builder()
+                    .method("POST")
+                    .uri("/_internal/routes/snapshot")
+                    .header("authorization", "Bearer secret-control-token")
+                    .header("content-type", "application/json")
+                    .body(Full::new(Bytes::from(body)))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+        }
+    };
+
+    let get_host = |host: &str| {
+        Request::builder()
+            .method("GET")
+            .uri("/")
+            .header("host", host)
+            .body(Full::new(Bytes::new()))
+            .unwrap()
+    };
+
+    push_snapshot(None, DomainStatus::TlsActive, false, DeploymentKind::Static).await;
+    assert_eq!(http_call(pub_addr, get_host("cred-app.qorpera.site")).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(http_call(pub_addr, get_host("login.example.dk")).await.0, StatusCode::OK);
+
+    push_snapshot(Some("login.example.dk"), DomainStatus::TlsActive, true, DeploymentKind::Static).await;
+    let (st, hdrs, _) = http_call(pub_addr, get_host("cred-app.qorpera.site")).await;
+    assert_eq!(st, StatusCode::PERMANENT_REDIRECT);
+    assert_eq!(hdrs.get("location").unwrap(), "https://login.example.dk/");
+    assert_eq!(http_call(pub_addr, get_host("login.example.dk")).await.0, StatusCode::OK);
+
+    push_snapshot(Some("login.example.dk"), DomainStatus::Failed, true, DeploymentKind::Static).await;
+    assert_eq!(http_call(pub_addr, get_host("cred-app.qorpera.site")).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(http_call(pub_addr, get_host("login.example.dk")).await.0, StatusCode::SERVICE_UNAVAILABLE);
+
+    push_snapshot(None, DomainStatus::Failed, false, DeploymentKind::Hybrid).await;
+    assert_eq!(http_call(pub_addr, get_host("cred-app.qorpera.site")).await.0, StatusCode::OK);
 }

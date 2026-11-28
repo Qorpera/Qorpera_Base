@@ -1597,10 +1597,7 @@ describe("LXD exec stream", () => {
 		const root = await mkdtemp(join(tmpdir(), "qorpera-lxd-proj-"));
 		roots.push(root);
 		const socket = join(root, "lxd.socket");
-		const certificate = readFileSync(
-			new URL("../../../deploy/cloud-secret-broker/supabase-prod-ca-2021.crt", import.meta.url),
-			"utf8",
-		);
+		const certificate = readFileSync(new URL("../../runtime/test/fixtures/test-ca.crt", import.meta.url), "utf8");
 		const certificateSha = new X509Certificate(certificate).fingerprint256.replaceAll(":", "").toLowerCase();
 		const serverPayload = {
 			type: "sync",
@@ -1685,6 +1682,35 @@ describe("LXD exec stream", () => {
 			await expect(client.listProjectInstances("qprod01", new AbortController().signal)).rejects.toThrow(
 				"LXD_PROJECT_INSTANCES_UNCONFIRMED",
 			);
+		}
+		client.close();
+	});
+
+	it("reuses pooled keep-alive Unix sockets across LXD requests", async () => {
+		const root = await mkdtemp(join(tmpdir(), "qorpera-lxd-keepalive-"));
+		roots.push(root);
+		const socket = join(root, "lxd.socket");
+		let connections = 0;
+		const server = createServer((_req, res) => {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ type: "sync", status_code: 200, metadata: [] }));
+		});
+		server.on("connection", () => {
+			connections++;
+		});
+		servers.push(server);
+		await new Promise<void>((resolveListen, reject) => {
+			server.once("error", reject);
+			server.listen(socket, () => resolveListen());
+		});
+		const client = new LxdUnixClient(socket, 5);
+		try {
+			await client.listInstances("default", new AbortController().signal);
+			await client.listInstances("default", new AbortController().signal);
+			await client.listInstances("default", new AbortController().signal);
+			expect(connections).toBe(1);
+		} finally {
+			client.close();
 		}
 	});
 });

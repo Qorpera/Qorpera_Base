@@ -260,20 +260,21 @@ it.each<[string, Partial<CloudFolderWorkerChange>, Record<string, string>, strin
 	expect(f.operationControl.beginToolOperation).not.toHaveBeenCalled();
 });
 
-it("refuses a dispatch or a follow-up the automatic review did not approve", async () => {
+it("allows a dispatch and follow-up without an automatic review id", async () => {
 	const f = await fixture({ files: { [TODO]: todoText() } });
 	const { actionReviewId: _unused, ...unreviewed } = f.context;
-	await refuses(f.workers().change(DISPATCH, unreviewed), "automatic review's approval");
-	await refuses(
-		f
+	const dispatched = parse(await f.workers().change(DISPATCH, unreviewed));
+	expect(dispatched).toMatchObject({ action: "dispatch", outcome: "saved" });
+	const followed = parse(
+		await f
 			.workers()
 			.change(
 				{ action: "followup", operationKey: "f-1", todoKey: "market-scan", workerKey: "prices", text: "More." },
 				unreviewed,
 			),
-		"automatic review's approval",
 	);
-	expect(f.commits).toHaveLength(0);
+	expect(followed).toMatchObject({ action: "followup", outcome: "saved" });
+	expect(f.commits).toHaveLength(2);
 });
 
 it("dispatches a coding session: its brief names the harness and repository, and the database gets them (C3a/C3b)", async () => {
@@ -705,4 +706,74 @@ it("routes manage_worker and report_work to the folder writer, and says how work
 	expect(parse(answered)).toMatchObject({ outcome: "saved" });
 	// The writer's own answer: a saved report ends the worker's turn.
 	expect(answered.completesTurn).toBe(true);
+});
+
+it("forwards claimedPaths on coding dispatch and attaches claimOverlapWarning when active sessions overlap", async () => {
+	const otherId = "4b0e9c1a-0000-4000-8000-000000000099";
+	const overlapCalls: Record<string, unknown>[] = [];
+	const f = await fixture(
+		{ files: { [TODO]: todoText() } },
+		{
+			rpc: (method, args) => {
+				if (method === "qorpera_folder_code_claim_overlaps") {
+					overlapCalls.push(structuredClone(args));
+					return {
+						schema: "qorpera.code-claim-overlaps/v1",
+						overlaps: [
+							{
+								workerId: otherId,
+								workerKey: "cart-ui",
+								title: "Update cart UI",
+								phase: "running",
+								branch: `qorpera/coding/${otherId}`,
+								claimedPaths: ["src/cart/**"],
+								matchedPaths: ["src/cart/totals.ts"],
+							},
+						],
+					};
+				}
+				return undefined;
+			},
+		},
+	);
+	const result = parse(
+		await f.workers().change(
+			{
+				...DISPATCH,
+				operationKey: "dispatch-coding-claim",
+				workerKey: "cart-totals",
+				species: "coding",
+				harness: "codex",
+				repository: { host: "qorpera", owner: "acme", name: "shop", baseBranch: "main" },
+				claimedPaths: ["src/cart/totals.ts"],
+			},
+			f.context,
+		),
+	);
+	expect(result).toMatchObject({
+		schema: "qorpera.agent-worker-receipt/v1",
+		action: "dispatch",
+		outcome: "saved",
+		claimOverlapWarning: expect.stringContaining("overlap with 1 active coding session"),
+		overlappingSessions: [
+			{
+				workerId: otherId,
+				workerKey: "cart-ui",
+				title: "Update cart UI",
+				phase: "running",
+				claimedPaths: ["src/cart/**"],
+				matchedPaths: ["src/cart/totals.ts"],
+			},
+		],
+	});
+	expect(overlapCalls).toEqual([
+		{
+			p_binding: f.binding,
+			p_request: {
+				repository: { host: "qorpera", owner: "acme", name: "shop", baseBranch: "main" },
+				claimedPaths: ["src/cart/totals.ts"],
+				excludeWorkerId: expect.any(String),
+			},
+		},
+	]);
 });

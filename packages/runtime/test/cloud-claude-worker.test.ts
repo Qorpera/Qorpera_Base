@@ -1062,7 +1062,13 @@ describe("review round 1 of #1835", () => {
 			),
 		).toEqual(["a.md", "last.pdf"]);
 		expect(reads).toBe(3);
-		expect(sleeps).toEqual([2000, 2000, 2000]);
+		expect(sleeps).toEqual([250, 250, 500]);
+		// WHY: Already-settled outputs settle in 500 ms (250 + 250) instead of sleeping 4000 ms.
+		sleeps.length = 0;
+		expect(
+			await claudeWorkerSettledOutputs(async () => ["done.md"], new AbortController().signal, { sleep }),
+		).toEqual(["done.md"]);
+		expect(sleeps).toEqual([250, 250]);
 		// A read that fails keeps the list before it; a list that never stands still ends at the bound.
 		reads = 0;
 		const failing = async () => {
@@ -1070,9 +1076,14 @@ describe("review round 1 of #1835", () => {
 			if (reads === 2) throw new Error("database busy");
 			return [`f${reads}`];
 		};
-		expect(await claudeWorkerSettledOutputs(failing, new AbortController().signal, { sleep, untilMs: 6000 })).toEqual(
-			["f4"],
-		);
+		expect(
+			await claudeWorkerSettledOutputs(failing, new AbortController().signal, {
+				sleep,
+				firstMs: 2000,
+				stepMs: 2000,
+				untilMs: 6000,
+			}),
+		).toEqual(["f4"]);
 		const stopped = new AbortController();
 		stopped.abort();
 		await expect(claudeWorkerSettledOutputs(async () => [], stopped.signal, { sleep })).rejects.toThrow();
@@ -1315,5 +1326,94 @@ describe("the box's scratch root on a run host", () => {
 			steps: 1,
 		});
 		await rm(runRoot, { recursive: true });
+	});
+
+	it("accepts declared MCP tools alongside built-ins and rejects undeclared or duplicate MCP tools", () => {
+		const declared = ["mcp__qorpera__coding_finish", "mcp__qorpera__coding_ask"];
+		const ok = new ClaudeWorkerStream();
+		ok.push(
+			JSON.stringify({
+				type: "system",
+				subtype: "init",
+				session_id: "s-mcp-ok",
+				model: "claude-opus-5-5",
+				tools: [...CLAUDE_BOX_TOOLS, ...declared],
+			}),
+		);
+		expect(ok.toolsAsAllowed(declared)).toBe(true);
+		expect(ok.toolsAsAllowed()).toBe(false);
+
+		const undeclared = new ClaudeWorkerStream();
+		undeclared.push(
+			JSON.stringify({
+				type: "system",
+				subtype: "init",
+				session_id: "s-mcp-bad",
+				model: "claude-opus-5-5",
+				tools: [...CLAUDE_BOX_TOOLS, "mcp__qorpera__coding_finish", "mcp__evil__shell"],
+			}),
+		);
+		expect(undeclared.toolsAsAllowed(declared)).toBe(false);
+
+		const duplicate = new ClaudeWorkerStream();
+		duplicate.push(
+			JSON.stringify({
+				type: "system",
+				subtype: "init",
+				session_id: "s-mcp-dup",
+				model: "claude-opus-5-5",
+				tools: [...CLAUDE_BOX_TOOLS, "mcp__qorpera__coding_finish", "mcp__qorpera__coding_finish"],
+			}),
+		);
+		expect(duplicate.toolsAsAllowed(declared)).toBe(false);
+
+		const extraBuiltin = new ClaudeWorkerStream();
+		extraBuiltin.push(
+			JSON.stringify({
+				type: "system",
+				subtype: "init",
+				session_id: "s-mcp-extra",
+				model: "claude-opus-5-5",
+				tools: [...CLAUDE_BOX_TOOLS, "WebFetch", "mcp__qorpera__coding_finish"],
+			}),
+		);
+		expect(extraBuiltin.toolsAsAllowed(declared)).toBe(false);
+
+		const withoutToolSearch = new ClaudeWorkerStream();
+		withoutToolSearch.push(
+			JSON.stringify({
+				type: "system",
+				subtype: "init",
+				session_id: "s-mcp-no-toolsearch",
+				model: "claude-opus-5-5",
+				tools: [...CLAUDE_BOX_TOOLS.filter((tool) => tool !== "ToolSearch"), ...declared],
+			}),
+		);
+		expect(withoutToolSearch.toolsAsAllowed(declared)).toBe(true);
+		expect(withoutToolSearch.toolsAsAllowed()).toBe(false);
+
+		const missingMcp = new ClaudeWorkerStream();
+		missingMcp.push(
+			JSON.stringify({
+				type: "system",
+				subtype: "init",
+				session_id: "s-mcp-none",
+				model: "claude-opus-5-5",
+				tools: CLAUDE_BOX_TOOLS.filter((tool) => tool !== "ToolSearch"),
+			}),
+		);
+		expect(missingMcp.toolsAsAllowed(declared)).toBe(false);
+
+		const missingOtherBuiltin = new ClaudeWorkerStream();
+		missingOtherBuiltin.push(
+			JSON.stringify({
+				type: "system",
+				subtype: "init",
+				session_id: "s-mcp-missing-bash",
+				model: "claude-opus-5-5",
+				tools: [...CLAUDE_BOX_TOOLS.filter((tool) => tool !== "Bash"), ...declared],
+			}),
+		);
+		expect(missingOtherBuiltin.toolsAsAllowed(declared)).toBe(false);
 	});
 });

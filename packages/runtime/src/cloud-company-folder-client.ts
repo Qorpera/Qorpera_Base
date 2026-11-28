@@ -7,7 +7,7 @@ import {
 	parseCompanyStateFile,
 } from "@qorpera/cloud-client/company-state-files";
 import type { CloudFileReference } from "@qorpera/cloud-client/node/cloud-object-store";
-import type { CloudCodingRepository } from "@qorpera/contracts";
+import { type CloudCodingRepository, isRecord, POSTGRES_UUID_PATTERN as UUID } from "@qorpera/contracts";
 import { withAbortScopes } from "./abort-scope.ts";
 import {
 	type CloudCompanyPathControl,
@@ -37,7 +37,6 @@ import { CloudRuntimeDiagnosticError } from "./cloud-runtime-observability.ts";
  * company row); until then the object store refuses a folder-v2 run's uploads and downloads (C1c-1).
  */
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const SHA = /^[0-9a-f]{64}$/;
 /** The commit's rule for an operation key (C1B §4: unique within the run). */
 const OPERATION_KEY = /^[A-Za-z0-9._:-]{8,200}$/;
@@ -46,6 +45,7 @@ const MEDIA_TYPE = /^[a-z0-9!#$&^_.+-]{1,127}\/[a-z0-9!#$&^_.+-]{1,127}$/;
 /** The commit's bound on units in one change set. */
 const MAX_UNITS = 1000;
 const STAGE_CONCURRENCY = 4;
+const UTF8_TEXT = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 /** One listing page. SQL accepts up to 1000. An entry with its receipt is about 550 bytes plus its path (at most
  * 4096, twice that escaped) and a link's target (at most 4095, six times that escaped): about 33 KB, so 200 fit the
  * control's 8 MiB bound for listings. */
@@ -74,17 +74,22 @@ const RUN_EFFECTS: ReadonlySet<CloudCompanyPathRpc> = new Set([
 	"qorpera_folder_archive_coding_worker",
 	"qorpera_folder_note_interface_changes",
 	"qorpera_folder_request_code_undo",
+	"qorpera_folder_request_code_undo_v2",
 	"qorpera_folder_code_request",
+	"qorpera_folder_code_request_v2",
+	"qorpera_folder_code_status",
+	"qorpera_folder_code_claim_overlaps",
+	"qorpera_folder_code_history",
+	"qorpera_folder_code_query",
+	"qorpera_folder_code_lifecycle",
+	"qorpera_folder_code_github_sync",
 	"qorpera_folder_describe_code_change",
 	"qorpera_folder_request_code_import",
 	"qorpera_folder_code_import",
 ]);
-/** What SQL raises instead of taking an undo or a description of a change (20260930720000), by SQLSTATE and SQL's
- * message: no such repository or number, a request it does not take, an operation key that names an earlier, different
- * request, a run that is not an agent's own, and the wake's refusals of work. Each is raised before the call's
- * transaction wrote anything, so that call changed nothing. */
 const CODE_REFUSALS: ReadonlyMap<string, CloudCompanyCodeRefusal> = new Map([
 	["P0002 No such change", "no_change"],
+	["P0002 No such repository", "no_repository"],
 	["22023 Code request is invalid", "invalid"],
 	["23505 logical operation key is already bound to other work", "key_reused"],
 	["42501 Code authority is unavailable", "authority"],
@@ -92,9 +97,36 @@ const CODE_REFUSALS: ReadonlyMap<string, CloudCompanyCodeRefusal> = new Map([
 	["55000 Wake public output is already final", "final"],
 	["55000 Company execution is paused", "paused"],
 ]);
-const CODE_UNDO_REASONS = ["never_landed", "lost", "restore", "wall", "too_many", "busy", "no_executor"] as const;
+const CODE_UNDO_REASONS = [
+	"never_landed",
+	"lost",
+	"restore",
+	"wall",
+	"too_many",
+	"busy",
+	"no_executor",
+	"archived",
+] as const;
+const CODE_LIFECYCLE_REASONS = [
+	"deleting",
+	"github_conflict",
+	"import_in_progress",
+	"archived",
+	"no_executor",
+	"sessions_active",
+	"surface_backed",
+] as const;
+const CODE_GITHUB_SYNC_REASONS = [
+	"archived",
+	"no_session",
+	"no_github_connection",
+	"no_github_write_grant",
+	"repo_not_authorized",
+	"busy",
+	"no_executor",
+] as const;
 const CODE_PICTURE_REASONS = ["missing", "not_a_file", "too_large", "not_a_picture", "not_shared"] as const;
-const CODE_REQUEST_KINDS = ["undo", "download", "restore"] as const;
+const CODE_REQUEST_KINDS_V2 = ["undo", "download", "restore", "query", "lifecycle", "github_sync"] as const;
 const CODE_REQUEST_STATES = ["queued", "running", "done", "refused", "failed"] as const;
 /** Why no import was asked for (20260930736000): a repository kept at the place, the same code kept elsewhere, an import
  * open in the company, GitHub sessions still on that code, no code service, no file at the path, a company going. */
@@ -419,6 +451,7 @@ export interface CloudCompanyFolderSignedHooks {
 /** Why SQL raised instead of taking an undo or a description of a change: that call changed nothing. */
 export type CloudCompanyCodeRefusal =
 	| "no_change"
+	| "no_repository"
 	| "invalid"
 	| "key_reused"
 	| "authority"
@@ -426,24 +459,151 @@ export type CloudCompanyCodeRefusal =
 	| "final"
 	| "paused";
 
-/** What became of an agent's ask to take a change out of a repository's main code (`qorpera_folder_request_code_undo`):
- * a request the coding executor serves, the change that already took it out, or why nothing was asked. */
 export type CloudCompanyCodeUndo =
 	| { readonly state: "queued"; readonly requestId: string }
 	| { readonly state: "already"; readonly undoneBy: number }
 	| { readonly state: "refused"; readonly reason: (typeof CODE_UNDO_REASONS)[number] | CloudCompanyCodeRefusal };
 
-/** How a request of the company's stands (`qorpera_folder_code_request`): once it ended, its result, the number of the
- * change it wrote, its code, and the files a refused undo named. */
-export interface CloudCompanyCodeRequest {
+export interface CloudCompanyCodeRequestV2 {
 	readonly requestId: string;
-	readonly kind: (typeof CODE_REQUEST_KINDS)[number];
+	readonly kind: (typeof CODE_REQUEST_KINDS_V2)[number];
 	readonly state: (typeof CODE_REQUEST_STATES)[number];
 	readonly result: string | null;
 	readonly change: number | null;
 	readonly code: string | null;
 	readonly paths: readonly string[] | null;
+	readonly messages: readonly string[] | null;
+	readonly data: Readonly<Record<string, unknown>> | null;
 }
+
+export interface CloudCompanyCodeClaimOverlap {
+	readonly workerId: string;
+	readonly workerKey: string;
+	readonly title: string;
+	readonly phase: string;
+	readonly branch: string;
+	readonly claimedPaths: readonly string[];
+	readonly matchedPaths: readonly string[];
+}
+
+export interface CloudCompanyCodeRepositoryStatus {
+	readonly registered: boolean;
+	readonly repository: {
+		readonly owner: string;
+		readonly name: string;
+		readonly path: string;
+		readonly registered: boolean;
+		readonly archived: boolean;
+		readonly archivedAt: string | null;
+		readonly mainSha: string | null;
+		readonly lastChange: number;
+		readonly checksEnabled: boolean;
+		readonly siteEnabled: boolean;
+		readonly restoredAt: string | null;
+		readonly importedAt: string | null;
+	};
+	readonly sessions: readonly {
+		readonly workerId: string;
+		readonly workerKey: string;
+		readonly agent: string;
+		readonly todoKey: string | null;
+		readonly title: string;
+		readonly state: string;
+		readonly phase: string;
+		readonly harness: string;
+		readonly branch: string;
+		readonly worktree: string;
+		readonly baseSha: string | null;
+		readonly claimedPaths: readonly string[];
+		readonly sequence: number;
+		readonly archived: boolean;
+		readonly needs: string | null;
+		readonly path: string;
+		readonly createdAt: string;
+		readonly updatedAt: string;
+	}[];
+	readonly sessionsTotal: number;
+	readonly changesCount: number;
+	readonly recentChanges: readonly {
+		readonly n: number;
+		readonly kind: string;
+		readonly state: string;
+		readonly how: string | null;
+		readonly title: string | null;
+		readonly notice: string | null;
+		readonly workerId: string | null;
+		readonly checksState: string | null;
+		readonly siteState: string | null;
+		readonly filesChanged: number | null;
+		readonly mainBefore: string | null;
+		readonly mainAfter: string | null;
+		readonly undoes: readonly number[] | null;
+		readonly revertedBy: number | null;
+		readonly createdAt: string;
+	}[];
+	readonly site: Readonly<Record<string, unknown>> | null;
+	readonly queue: {
+		readonly landing: number;
+		readonly running: number;
+		readonly queued: number;
+		readonly restoring: boolean;
+		readonly openRequests: readonly {
+			readonly requestId: string;
+			readonly kind: string;
+			readonly state: string;
+			readonly createdAt: string;
+		}[];
+	};
+}
+
+export interface CloudCompanyCodeHistoryPage {
+	readonly owner: string;
+	readonly name: string;
+	readonly total: number;
+	readonly changes: readonly {
+		readonly n: number;
+		readonly kind: string;
+		readonly state: string;
+		readonly title: string | null;
+		readonly summary: string | null;
+		readonly notice: string | null;
+		readonly workerId: string | null;
+		readonly filesChanged: number | null;
+		readonly paths: readonly unknown[];
+		readonly pathsMore: number;
+		readonly checksState: string | null;
+		readonly siteState: string | null;
+		readonly mainBefore: string | null;
+		readonly mainAfter: string | null;
+		readonly undoes: readonly number[] | null;
+		readonly undoneBy: readonly number[] | null;
+		readonly createdAt: string;
+	}[];
+	readonly nextCursor: number | null;
+}
+
+export type CloudCompanyCodeQueryAsked =
+	| { readonly state: "queued"; readonly requestId: string }
+	| { readonly state: "refused"; readonly reason: "no_executor" | "restoring" | CloudCompanyCodeRefusal };
+
+export type CloudCompanyCodeLifecycleAnswer =
+	| { readonly state: "queued"; readonly requestId: string }
+	| {
+			readonly state: "done";
+			readonly result: "archived" | "unarchived";
+			readonly owner: string;
+			readonly name: string;
+			readonly archivedAt: string | null;
+	  }
+	| { readonly state: "already"; readonly owner: string; readonly name: string; readonly archivedAt?: string | null }
+	| { readonly state: "refused"; readonly reason: (typeof CODE_LIFECYCLE_REASONS)[number] | CloudCompanyCodeRefusal };
+
+export type CloudCompanyCodeGitHubSyncAsked =
+	| { readonly state: "queued"; readonly requestId: string }
+	| {
+			readonly state: "refused";
+			readonly reason: (typeof CODE_GITHUB_SYNC_REASONS)[number] | CloudCompanyCodeRefusal;
+	  };
 
 /** Where an import takes the code from: a GitHub project as `Owner/Name`, or a git bundle in the company folder
  * (code/_incoming/<folder>/<name>.bundle) with, when its main branch is not clear, the branch to take. */
@@ -552,6 +712,18 @@ export type CloudCompanyDataPass =
 	| { readonly state: "pass"; readonly pass: string; readonly files: number }
 	| { readonly state: "no_database" | "too_many_files" | "too_many_folders" | "not_approved" };
 
+export type CloudCompanyNumbersParam = string | number | boolean | null;
+
+export type CloudCompanyNumbersAnswer =
+	| {
+			readonly state: "answer";
+			readonly columns: readonly string[];
+			readonly rows: readonly (readonly unknown[])[];
+			readonly more: boolean;
+			readonly asOf: string;
+	  }
+	| { readonly state: "refused" | "invalid" | "not_counted" | "not_connected"; readonly words: string };
+
 export interface CloudCompanyFolderReadResult {
 	/** The folder's clock when the read was answered. */
 	readonly asOfSeq: number;
@@ -571,6 +743,7 @@ export interface CloudCompanyFolderPage {
  * `get` returns against the entry. `put` must return the same reference for the same bytes and media type: a retried
  * commit sends the same units, and SQL refuses an operation key reused for a different change set (22023). */
 export interface CloudCompanyFolderBytes {
+	readonly verifiesBytes?: true;
 	/** Stages one file; its version-2 manifest carries the media type and the executable bit (C1D §2). */
 	put(bytes: Uint8Array, mediaType: string, executable: boolean, signal: AbortSignal): Promise<CloudFileReference>;
 	get(file: CloudCompanyFolderFile, signal: AbortSignal): Promise<Uint8Array>;
@@ -680,6 +853,7 @@ export type CloudCompanyFolderWorkerRequest =
 			readonly harness?: string;
 			readonly repository?: CloudCodingRepository;
 			readonly owner?: string;
+			readonly claimedPaths?: readonly string[];
 	  }
 	/** `resultsVersion`: the results the follow-up removes, as read (null: none); other results now make it a conflict. */
 	| {
@@ -814,7 +988,7 @@ const nullableString = (value: unknown): value is string | null => value === nul
 
 /** One worker of the worker index (`qorpera_worker_view` with its folder), checked key by key. */
 function folderWorker(value: unknown): CloudCompanyFolderWorker {
-	const worker = record(
+	const worker = folderRecord(
 		value,
 		[
 			"workerKey",
@@ -841,7 +1015,7 @@ function folderWorker(value: unknown): CloudCompanyFolderWorker {
 					: null,
 			)
 		: null;
-	const decision = worker.decision === null ? null : record(worker.decision, ["decision", "note", "at"]);
+	const decision = worker.decision === null ? null : folderRecord(worker.decision, ["decision", "note", "at"]);
 	if (
 		typeof worker.workerKey !== "string" ||
 		typeof worker.title !== "string" ||
@@ -883,16 +1057,18 @@ function folderWorker(value: unknown): CloudCompanyFolderWorker {
 	};
 }
 
-function record(value: unknown, keys: readonly string[], optional: readonly string[] = []): Record<string, unknown> {
+function folderRecord(
+	value: unknown,
+	keys: readonly string[],
+	optional: readonly string[] = [],
+): Record<string, unknown> {
 	if (
-		!value ||
-		typeof value !== "object" ||
-		Array.isArray(value) ||
+		!isRecord(value) ||
 		keys.some((key) => !Object.hasOwn(value, key)) ||
 		Object.keys(value).some((key) => !keys.includes(key) && !optional.includes(key))
 	)
 		invalid();
-	return value as Record<string, unknown>;
+	return value;
 }
 
 function counter(value: unknown): number {
@@ -900,7 +1076,7 @@ function counter(value: unknown): number {
 	return value as number;
 }
 
-function uuid(value: unknown): string {
+function folderUuid(value: unknown): string {
 	if (typeof value !== "string" || !UUID.test(value)) invalid();
 	return value;
 }
@@ -919,7 +1095,7 @@ function lookTime(value: unknown): string | null {
  * when there is one, at most 10 shown and never more than there are, each with at least one change main lacks and no
  * more than all of them. */
 function importLines(value: unknown, kept: number): NonNullable<CloudCompanyCodeImportLook["lines"]> {
-	const lines = record(value, ["count", "changes", "shown"]);
+	const lines = folderRecord(value, ["count", "changes", "shown"]);
 	const count = counter(lines.count);
 	const changes = counter(lines.changes);
 	if (
@@ -930,7 +1106,7 @@ function importLines(value: unknown, kept: number): NonNullable<CloudCompanyCode
 	)
 		invalid();
 	const shown = lines.shown.map((item) => {
-		const line = record(item, ["name", "ahead", "behind", "lastAt", "fits"]);
+		const line = folderRecord(item, ["name", "ahead", "behind", "lastAt", "fits"]);
 		const ahead = counter(line.ahead);
 		if (
 			!nullableString(line.name) ||
@@ -954,7 +1130,7 @@ function importLines(value: unknown, kept: number): NonNullable<CloudCompanyCode
  * reads it: at most 10 refused paths and 30 key-like strings, each path a string or null, and `fits` exactly when
  * nothing stops it. `lines` is optional: a look from before 20260930741000 has none. */
 function importLook(value: unknown): CloudCompanyCodeImportLook {
-	const look = record(
+	const look = folderRecord(
 		value,
 		[
 			"schema",
@@ -981,15 +1157,15 @@ function importLook(value: unknown): CloudCompanyCodeImportLook {
 		["lines"],
 	);
 	const pair = (part: unknown) => {
-		const counts = record(part, ["seen", "kept"]);
+		const counts = folderRecord(part, ["seen", "kept"]);
 		return { seen: counter(counts.seen), kept: counter(counts.kept) };
 	};
 	const branches = pair(look.branches);
 	const lines = Object.hasOwn(look, "lines") ? importLines(look.lines, branches.kept) : undefined;
-	const biggest = record(look.biggest, ["path", "bytes"]);
-	const refused = record(look.refused, ["code", "paths", "more"]);
-	const secrets = record(look.secrets, ["found", "shown", "scan"]);
-	const scan = record(secrets.scan, ["blobs", "bytes", "all"]);
+	const biggest = folderRecord(look.biggest, ["path", "bytes"]);
+	const refused = folderRecord(look.refused, ["code", "paths", "more"]);
+	const secrets = folderRecord(look.secrets, ["found", "shown", "scan"]);
+	const scan = folderRecord(secrets.scan, ["blobs", "bytes", "all"]);
 	if (
 		look.schema !== "qorpera.code-import-look/v1" ||
 		!nullableString(look.defaultBranch) ||
@@ -1009,12 +1185,12 @@ function importLook(value: unknown): CloudCompanyCodeImportLook {
 	)
 		invalid();
 	const shown = secrets.shown.map((hit) => {
-		const found = record(hit, ["kind", "path", "inMain"]);
+		const found = folderRecord(hit, ["kind", "path", "inMain"]);
 		const kind = CODE_IMPORT_KEY_KINDS.find((known) => known === found.kind);
 		if (kind === undefined || !nullableString(found.path) || typeof found.inMain !== "boolean") invalid();
 		return { kind, path: found.path, inMain: found.inMain };
 	});
-	const lfs = record(look.lfs, ["pointers"]);
+	const lfs = folderRecord(look.lfs, ["pointers"]);
 	return {
 		bytes: counter(look.bytes),
 		defaultBranch: look.defaultBranch,
@@ -1048,17 +1224,17 @@ function importLook(value: unknown): CloudCompanyCodeImportLook {
 }
 
 /** A byte string's SHA-256, as lower-case hex. */
-export function sha256(bytes: Uint8Array): string {
+export function sha256Hex(bytes: Uint8Array): string {
 	return createHash("sha256").update(bytes).digest("hex");
 }
 
 function authority(value: unknown): CloudCompanyFolderAuthority {
-	const input = record(value, ["resourceId", "resourceRevision", "grantId", "grantRevision"]);
+	const input = folderRecord(value, ["resourceId", "resourceRevision", "grantId", "grantRevision"]);
 	if ((input.grantId === null) !== (input.grantRevision === null)) invalid();
 	return {
-		resourceId: uuid(input.resourceId),
+		resourceId: folderUuid(input.resourceId),
 		resourceRevision: counter(input.resourceRevision),
-		grantId: input.grantId === null ? null : uuid(input.grantId),
+		grantId: input.grantId === null ? null : folderUuid(input.grantId),
 		grantRevision: input.grantRevision === null ? null : counter(input.grantRevision),
 	};
 }
@@ -1073,14 +1249,14 @@ function linkTarget(value: unknown): value is string {
 
 function entry(value: unknown): CloudCompanyFolderEntry {
 	const kind = (value as { kind?: unknown } | null)?.kind;
-	const input = record(
+	const input = folderRecord(
 		value,
 		kind === "file" ? [...ENTRY_KEYS, ...FILE_KEYS] : kind === "symlink" ? [...ENTRY_KEYS, "target"] : ENTRY_KEYS,
 	);
 	if (typeof input.path !== "string" || !input.path || typeof input.updatedAt !== "string") invalid();
 	const base = {
 		path: input.path,
-		version: uuid(input.version),
+		version: folderUuid(input.version),
 		seq: counter(input.seq),
 		updatedAt: input.updatedAt,
 		authority: authority(input.authority),
@@ -1120,7 +1296,7 @@ function problems(value: unknown): CompanyStateProblem[] {
 	// The commit strips nulls from each outcome, nested ones included: a problem without a line or key comes back
 	// without those keys.
 	return value.map((item) => {
-		const problem = record(item, ["code", "message"], ["line", "key"]);
+		const problem = folderRecord(item, ["code", "message"], ["line", "key"]);
 		const line = problem.line ?? null;
 		const key = problem.key ?? null;
 		if (
@@ -1140,7 +1316,7 @@ const OPS: readonly CloudCompanyFolderOp[] = ["write", "mkdir", "new_folder", "d
 
 /** A commit's answer for one unit, whose op is the one sent (undefined: a proposal's unit past its list, any op). */
 function unitResult(value: unknown, index: number, op: CloudCompanyFolderOp | undefined): CloudCompanyFolderUnitResult {
-	const input = record(value, ["unit", "op", "path", "outcome"], ["to", "version", "reason", "problems"]);
+	const input = folderRecord(value, ["unit", "op", "path", "outcome"], ["to", "version", "reason", "problems"]);
 	if (
 		input.unit !== index + 1 ||
 		!OPS.includes(input.op as CloudCompanyFolderOp) ||
@@ -1157,7 +1333,7 @@ function unitResult(value: unknown, index: number, op: CloudCompanyFolderOp | un
 		op: input.op as CloudCompanyFolderOp,
 		path: input.path,
 		to: (input.to as string | undefined) ?? null,
-		version: input.version === undefined ? null : uuid(input.version),
+		version: input.version === undefined ? null : folderUuid(input.version),
 		outcome: input.outcome as CloudCompanyFolderOutcome,
 		reason: (input.reason as string | undefined) ?? null,
 		problems: problems(input.problems),
@@ -1421,12 +1597,10 @@ export class CloudCompanyFolderClient {
 
 	/** The entry at a path, as SQL found it by the path's key (its stored spelling may differ), or none. */
 	async read(path: string, signal: AbortSignal): Promise<CloudCompanyFolderReadResult> {
-		const input = record(await this.#once("qorpera_folder_read", { p_path: parseCloudCompanyPath(path) }, signal), [
-			"schema",
-			"asOfSeq",
-			"found",
-			"entry",
-		]);
+		const input = folderRecord(
+			await this.#once("qorpera_folder_read", { p_path: parseCloudCompanyPath(path) }, signal),
+			["schema", "asOfSeq", "found", "entry"],
+		);
 		if (input.schema !== "qorpera.folder-read/v1" || typeof input.found !== "boolean") invalid();
 		if (!input.found) {
 			if (input.entry !== null) invalid();
@@ -1439,7 +1613,7 @@ export class CloudCompanyFolderClient {
 	 * search: the folder service serves and renews it by its pass, and the run's end closes it. Opening again in the
 	 * same job closes the earlier one. */
 	async openRunView(signal: AbortSignal): Promise<CloudCompanyFolderRunView> {
-		const input = record(await this.#once("qorpera_folder_run_view_open", {}, signal), [
+		const input = folderRecord(await this.#once("qorpera_folder_run_view_open", {}, signal), [
 			"schema",
 			"viewId",
 			"pass",
@@ -1504,7 +1678,7 @@ export class CloudCompanyFolderClient {
 			}
 			throw error;
 		}
-		const input = record(value, ["schema", "pass", "expiresAt", "files"]);
+		const input = folderRecord(value, ["schema", "pass", "expiresAt", "files"]);
 		if (
 			input.schema !== "qorpera.data-pass/v1" ||
 			typeof input.pass !== "string" ||
@@ -1514,6 +1688,45 @@ export class CloudCompanyFolderClient {
 		)
 			invalid();
 		return { state: "pass", pass: input.pass, files: input.files as number };
+	}
+
+	async companyNumbers(
+		question: string,
+		params: Readonly<Record<string, CloudCompanyNumbersParam>>,
+		signal: AbortSignal,
+	): Promise<CloudCompanyNumbersAnswer> {
+		if (!/^(?=.{1,60}$)[a-z0-9]+(?:-[a-z0-9]+)*$/.test(question)) throw new Error("Invalid company numbers question");
+		let value: unknown;
+		try {
+			value = await this.#call("qorpera_run_company_numbers", { p_question: question, p_params: params }, signal);
+		} catch (error) {
+			if (error instanceof CloudCompanyFolderRpcError) {
+				const words = error.detail.slice(0, 300);
+				if (error.code === "P0002") return { state: "refused", words };
+				if (error.code === "22023") return { state: "invalid", words };
+				if (error.code === "0A000") return { state: "not_counted", words };
+				// WHY: 55000 is otherwise "company work is stopped"; a source the company has not connected is not that.
+				if (error.code === "55000" && words.startsWith("Not connected:")) return { state: "not_connected", words };
+			}
+			throw cloudCompanyFolderFailure(error);
+		}
+		const input = folderRecord(value, ["columns", "rows", "more", "asOf"], ["etag"]);
+		if (
+			!Array.isArray(input.columns) ||
+			!input.columns.every((column) => typeof column === "string") ||
+			!Array.isArray(input.rows) ||
+			!input.rows.every((row) => Array.isArray(row) && row.length === (input.columns as unknown[]).length) ||
+			typeof input.more !== "boolean" ||
+			typeof input.asOf !== "string"
+		)
+			invalid();
+		return {
+			state: "answer",
+			columns: input.columns as string[],
+			rows: input.rows as unknown[][],
+			more: input.more as boolean,
+			asOf: input.asOf as string,
+		};
 	}
 
 	/** Whether this run has a receipt under the operations layer's logical key (`<tool>:<key>`), read only
@@ -1535,7 +1748,7 @@ export class CloudCompanyFolderClient {
 		request: { includeClosed?: boolean; state?: string; search?: string; cursor?: string },
 		signal: AbortSignal,
 	): Promise<CloudCompanyFolderTodoPage> {
-		const input = record(await this.#once("qorpera_folder_agent_todos", { p_request: request }, signal), [
+		const input = folderRecord(await this.#once("qorpera_folder_agent_todos", { p_request: request }, signal), [
 			"schema",
 			"todos",
 			"moreTodos",
@@ -1544,7 +1757,7 @@ export class CloudCompanyFolderClient {
 		if (input.schema !== "qorpera.folder-agent-todos/v1" || !Array.isArray(input.todos) || input.todos.length > 32)
 			invalid();
 		const todos = input.todos.map((value) => {
-			const todo = record(
+			const todo = folderRecord(
 				value,
 				["todoKey", "title", "state", "detail", "path", "version", "updatedAt", "cursor"],
 				["detailTruncated"],
@@ -1566,13 +1779,13 @@ export class CloudCompanyFolderClient {
 				detail: todo.detail,
 				...(todo.detailTruncated ? { detailTruncated: true as const } : {}),
 				path: todo.path,
-				version: uuid(todo.version),
+				version: folderUuid(todo.version),
 				updatedAt: todo.updatedAt,
-				cursor: uuid(todo.cursor),
+				cursor: folderUuid(todo.cursor),
 			};
 		});
 		const moreTodos = counter(input.moreTodos);
-		const nextCursor = input.nextCursor === null ? null : uuid(input.nextCursor);
+		const nextCursor = input.nextCursor === null ? null : folderUuid(input.nextCursor);
 		if (moreTodos > 0 !== (nextCursor !== null) || (nextCursor !== null && nextCursor !== todos.at(-1)?.cursor))
 			invalid();
 		return { todos, moreTodos, nextCursor };
@@ -1591,7 +1804,7 @@ export class CloudCompanyFolderClient {
 		},
 		signal: AbortSignal,
 	): Promise<CloudCompanyFolderWorkerPage> {
-		const input = record(await this.#once("qorpera_folder_agent_workers", { p_request: request }, signal), [
+		const input = folderRecord(await this.#once("qorpera_folder_agent_workers", { p_request: request }, signal), [
 			"schema",
 			"todoKey",
 			"workers",
@@ -1607,10 +1820,10 @@ export class CloudCompanyFolderClient {
 			invalid();
 		const workers = input.workers.map((value) => {
 			const worker = folderWorker(value);
-			return { ...worker, cursor: uuid((value as { cursor?: unknown }).cursor) };
+			return { ...worker, cursor: folderUuid((value as { cursor?: unknown }).cursor) };
 		});
 		const moreWorkers = counter(input.moreWorkers);
-		const nextCursor = input.nextCursor === null ? null : uuid(input.nextCursor);
+		const nextCursor = input.nextCursor === null ? null : folderUuid(input.nextCursor);
 		if (moreWorkers > 0 !== (nextCursor !== null) || (nextCursor !== null && nextCursor !== workers.at(-1)?.cursor))
 			invalid();
 		return { workers, moreWorkers, nextCursor };
@@ -1624,7 +1837,7 @@ export class CloudCompanyFolderClient {
 		request: { readonly folder: string; readonly operationKey: string },
 		signal: AbortSignal,
 	): Promise<{ readonly receiptId: string; readonly worker: CloudCompanyFolderWorker }> {
-		const input = record(
+		const input = folderRecord(
 			await this.#retried(
 				"qorpera_folder_cancel_agent_worker",
 				{ p_binding: this.#binding, p_request: { folder: request.folder, operationKey: request.operationKey } },
@@ -1642,7 +1855,7 @@ export class CloudCompanyFolderClient {
 		)
 			invalid();
 		return {
-			receiptId: uuid(input.receiptId),
+			receiptId: folderUuid(input.receiptId),
 			worker: folderWorker({ ...(input.worker as Record<string, unknown>), folder: request.folder }),
 		};
 	}
@@ -1668,7 +1881,7 @@ export class CloudCompanyFolderClient {
 		// Without the company's secret broker a signed hook cannot be opened: nothing is sent.
 		if (signed && !this.#signedHooks) throw new CloudCompanyFolderError("unavailable");
 		try {
-			const input = record(
+			const input = folderRecord(
 				await (signed
 					? this.#resent((trySignal) => this.#signedHook(signed, trySignal), RELEASE_RETRY, signal, kept)
 					: this.#retried(
@@ -1681,7 +1894,7 @@ export class CloudCompanyFolderClient {
 				["schema", "runId", "receiptId", "action", "hook"],
 				signed ? ["secretSite"] : [],
 			);
-			const hook = record(input.hook, HOOK_KEYS, HOOK_OPTIONAL);
+			const hook = folderRecord(input.hook, HOOK_KEYS, HOOK_OPTIONAL);
 			const { address, path, url, signingSecret } = hook;
 			if (
 				input.schema !== "qorpera.agent-hook-receipt/v1" ||
@@ -1725,9 +1938,9 @@ export class CloudCompanyFolderClient {
 							(typeof url !== "string" || !url.endsWith(`/functions/v1/event-intake/${address}`))))
 			)
 				invalid();
-			uuid(hook.id);
+			folderUuid(hook.id);
 			return {
-				receiptId: uuid(input.receiptId),
+				receiptId: folderUuid(input.receiptId),
 				action: request.action,
 				hook,
 				...(signed ? { secretSite: signed.site } : {}),
@@ -1753,7 +1966,7 @@ export class CloudCompanyFolderClient {
 		readonly phase: string;
 		readonly worker: CloudCompanyFolderWorker;
 	}> {
-		const input = record(
+		const input = folderRecord(
 			await this.#retried(
 				"qorpera_folder_archive_coding_worker",
 				{ p_binding: this.#binding, p_request: { folder: request.folder, operationKey: request.operationKey } },
@@ -1773,7 +1986,7 @@ export class CloudCompanyFolderClient {
 		)
 			invalid();
 		return {
-			receiptId: uuid(input.receiptId),
+			receiptId: folderUuid(input.receiptId),
 			archived: input.archived,
 			phase: input.phase,
 			worker: folderWorker({ ...(input.worker as Record<string, unknown>), folder: request.folder }),
@@ -1788,6 +2001,9 @@ export class CloudCompanyFolderClient {
 	async #codeEffect<T>(
 		method:
 			| "qorpera_folder_request_code_undo"
+			| "qorpera_folder_request_code_undo_v2"
+			| "qorpera_folder_code_lifecycle"
+			| "qorpera_folder_code_github_sync"
 			| "qorpera_folder_describe_code_change"
 			| "qorpera_folder_request_code_import",
 		request: { readonly operationKey: string } & Readonly<Record<string, unknown>>,
@@ -1815,37 +2031,43 @@ export class CloudCompanyFolderClient {
 		}
 	}
 
-	/** Asks for a change of a repository kept in Qorpera to be taken out of its main code
-	 * (`qorpera_folder_request_code_undo`, 20260930720000): that change alone, or with `andLater` that change and every
-	 * later one. The coding executor serves the request; `codeRequest` says how it stands. An open undo of the same
-	 * change is answered instead of a second one. */
-	async requestCodeUndo(
+	async requestCodeUndoV2(
 		request: {
 			readonly operationKey: string;
 			readonly owner: string;
 			readonly name: string;
-			readonly change: number;
-			readonly andLater: boolean;
+			readonly change?: number;
+			readonly toChange?: number;
+			readonly changes?: readonly number[];
+			readonly andLater?: boolean;
+			readonly dryRun?: boolean;
+			readonly runChecks?: boolean;
+			readonly force?: boolean;
 			readonly reason: string;
 			readonly notice?: string;
 		},
 		signal: AbortSignal,
 	): Promise<CloudCompanyCodeUndo> {
 		return this.#codeEffect(
-			"qorpera_folder_request_code_undo",
+			"qorpera_folder_request_code_undo_v2",
 			{
 				operationKey: request.operationKey,
 				owner: request.owner,
 				name: request.name,
-				change: request.change,
-				andLater: request.andLater,
+				...(request.change === undefined ? {} : { change: request.change }),
+				...(request.toChange === undefined ? {} : { toChange: request.toChange }),
+				...(request.changes === undefined ? {} : { changes: [...request.changes] }),
+				...(request.andLater === undefined ? {} : { andLater: request.andLater }),
+				...(request.dryRun === undefined ? {} : { dryRun: request.dryRun }),
+				...(request.runChecks === undefined ? {} : { runChecks: request.runChecks }),
+				...(request.force === undefined ? {} : { force: request.force }),
 				reason: request.reason,
 				...(request.notice === undefined ? {} : { notice: request.notice }),
 			},
 			signal,
 			(answer): CloudCompanyCodeUndo => {
 				const state = (answer as { state?: unknown } | null)?.state;
-				const input = record(
+				const input = folderRecord(
 					answer,
 					state === "queued"
 						? ["schema", "state", "requestId"]
@@ -1854,9 +2076,9 @@ export class CloudCompanyFolderClient {
 							: ["schema", "state", "reason"],
 				);
 				if (input.schema !== "qorpera.code-request/v1") invalid();
-				if (state === "queued") return { state, requestId: uuid(input.requestId) };
+				if (state === "queued") return { state, requestId: folderUuid(input.requestId) };
 				if (state === "already") {
-					if (input.change !== request.change || counter(input.undoneBy) < 1) invalid();
+					if (counter(input.undoneBy) < 1) invalid();
 					return { state, undoneBy: input.undoneBy as number };
 				}
 				const reason = CODE_UNDO_REASONS.find((known) => known === input.reason);
@@ -1866,21 +2088,19 @@ export class CloudCompanyFolderClient {
 		);
 	}
 
-	/** How a request of the run's company stands (`qorpera_folder_code_request`, 20260930720000): a read, with no
-	 * receipt. A request that is not this company's is SQL's P0002. */
-	async codeRequest(requestId: string, signal: AbortSignal): Promise<CloudCompanyCodeRequest> {
-		const input = record(
+	async codeRequestV2(requestId: string, signal: AbortSignal): Promise<CloudCompanyCodeRequestV2> {
+		const input = folderRecord(
 			await this.#once(
-				"qorpera_folder_code_request",
-				{ p_binding: this.#binding, p_request_id: uuid(requestId) },
+				"qorpera_folder_code_request_v2",
+				{ p_binding: this.#binding, p_request_id: folderUuid(requestId) },
 				signal,
 			),
-			["schema", "requestId", "kind", "state", "result", "change", "code", "paths"],
+			["schema", "requestId", "kind", "state", "result", "change", "code", "paths", "messages", "data"],
 		);
-		const kind = CODE_REQUEST_KINDS.find((known) => known === input.kind);
+		const kind = CODE_REQUEST_KINDS_V2.find((known) => known === input.kind);
 		const state = CODE_REQUEST_STATES.find((known) => known === input.state);
 		if (
-			input.schema !== "qorpera.code-request/v1" ||
+			input.schema !== "qorpera.code-request/v2" ||
 			input.requestId !== requestId ||
 			kind === undefined ||
 			state === undefined ||
@@ -1890,7 +2110,12 @@ export class CloudCompanyFolderClient {
 			(input.paths !== null &&
 				(!Array.isArray(input.paths) ||
 					input.paths.length > 100 ||
-					input.paths.some((path) => typeof path !== "string")))
+					input.paths.some((path) => typeof path !== "string"))) ||
+			(input.messages !== null &&
+				(!Array.isArray(input.messages) ||
+					input.messages.length > 30 ||
+					input.messages.some((msg) => typeof msg !== "string"))) ||
+			(input.data !== null && (typeof input.data !== "object" || Array.isArray(input.data)))
 		)
 			invalid();
 		return {
@@ -1901,7 +2126,280 @@ export class CloudCompanyFolderClient {
 			change: input.change as number | null,
 			code: input.code,
 			paths: input.paths as string[] | null,
+			messages: input.messages as string[] | null,
+			data: input.data as Readonly<Record<string, unknown>> | null,
 		};
+	}
+
+	async codeRepositoryStatus(
+		owner: string,
+		name: string,
+		signal: AbortSignal,
+	): Promise<CloudCompanyCodeRepositoryStatus> {
+		const input = folderRecord(
+			await this.#once(
+				"qorpera_folder_code_status",
+				{ p_binding: this.#binding, p_owner: owner, p_name: name },
+				signal,
+			),
+			[
+				"schema",
+				"registered",
+				"repository",
+				"sessions",
+				"sessionsTotal",
+				"changesCount",
+				"recentChanges",
+				"site",
+				"queue",
+			],
+		);
+		if (
+			input.schema !== "qorpera.code-repository-status/v1" ||
+			typeof input.registered !== "boolean" ||
+			!Array.isArray(input.sessions) ||
+			!Array.isArray(input.recentChanges) ||
+			!input.repository ||
+			typeof input.repository !== "object" ||
+			Array.isArray(input.repository) ||
+			(input.site !== null && (typeof input.site !== "object" || Array.isArray(input.site))) ||
+			!input.queue ||
+			typeof input.queue !== "object" ||
+			Array.isArray(input.queue)
+		)
+			invalid();
+		const repo = input.repository as Record<string, unknown>;
+		const queue = input.queue as Record<string, unknown>;
+		if (
+			typeof repo.owner !== "string" ||
+			typeof repo.name !== "string" ||
+			typeof repo.path !== "string" ||
+			typeof repo.registered !== "boolean" ||
+			typeof repo.archived !== "boolean" ||
+			!nullableString(repo.archivedAt) ||
+			!nullableString(repo.mainSha) ||
+			typeof repo.checksEnabled !== "boolean" ||
+			typeof repo.siteEnabled !== "boolean" ||
+			!nullableString(repo.restoredAt) ||
+			!nullableString(repo.importedAt) ||
+			typeof queue.restoring !== "boolean" ||
+			!Array.isArray(queue.openRequests)
+		)
+			invalid();
+		counter(repo.lastChange);
+		counter(queue.landing);
+		counter(queue.running);
+		counter(queue.queued);
+		return {
+			registered: input.registered,
+			repository: input.repository as CloudCompanyCodeRepositoryStatus["repository"],
+			sessions: input.sessions as CloudCompanyCodeRepositoryStatus["sessions"],
+			sessionsTotal: counter(input.sessionsTotal),
+			changesCount: counter(input.changesCount),
+			recentChanges: input.recentChanges as CloudCompanyCodeRepositoryStatus["recentChanges"],
+			site: input.site as CloudCompanyCodeRepositoryStatus["site"],
+			queue: input.queue as CloudCompanyCodeRepositoryStatus["queue"],
+		};
+	}
+
+	async codeClaimOverlaps(
+		request: {
+			readonly repository: CloudCodingRepository;
+			readonly claimedPaths: readonly string[];
+			readonly excludeWorkerId?: string;
+		},
+		signal: AbortSignal,
+	): Promise<readonly CloudCompanyCodeClaimOverlap[]> {
+		const input = folderRecord(
+			await this.#once(
+				"qorpera_folder_code_claim_overlaps",
+				{
+					p_binding: this.#binding,
+					p_request: {
+						repository: request.repository,
+						claimedPaths: [...request.claimedPaths],
+						...(request.excludeWorkerId === undefined ? {} : { excludeWorkerId: request.excludeWorkerId }),
+					},
+				},
+				signal,
+			),
+			["schema", "overlaps"],
+		);
+		if (input.schema !== "qorpera.code-claim-overlaps/v1" || !Array.isArray(input.overlaps)) invalid();
+		for (const item of input.overlaps) {
+			const row = folderRecord(item, [
+				"workerId",
+				"workerKey",
+				"title",
+				"phase",
+				"branch",
+				"claimedPaths",
+				"matchedPaths",
+			]);
+			folderUuid(row.workerId);
+			if (
+				typeof row.workerKey !== "string" ||
+				typeof row.title !== "string" ||
+				typeof row.phase !== "string" ||
+				typeof row.branch !== "string" ||
+				!Array.isArray(row.claimedPaths) ||
+				!row.claimedPaths.every((p) => typeof p === "string") ||
+				!Array.isArray(row.matchedPaths) ||
+				!row.matchedPaths.every((p) => typeof p === "string")
+			)
+				invalid();
+		}
+		return input.overlaps as CloudCompanyCodeClaimOverlap[];
+	}
+
+	async codeHistory(
+		request: {
+			readonly owner: string;
+			readonly name: string;
+			readonly state?: string;
+			readonly workerId?: string;
+			readonly path?: string;
+			readonly cursor?: number;
+			readonly limit?: number;
+		},
+		signal: AbortSignal,
+	): Promise<CloudCompanyCodeHistoryPage> {
+		const input = folderRecord(
+			await this.#once(
+				"qorpera_folder_code_history",
+				{
+					p_binding: this.#binding,
+					p_request: {
+						owner: request.owner,
+						name: request.name,
+						...(request.state === undefined ? {} : { state: request.state }),
+						...(request.workerId === undefined ? {} : { workerId: request.workerId }),
+						...(request.path === undefined ? {} : { path: request.path }),
+						...(request.cursor === undefined ? {} : { cursor: request.cursor }),
+						...(request.limit === undefined ? {} : { limit: request.limit }),
+					},
+				},
+				signal,
+			),
+			["schema", "owner", "name", "total", "changes", "nextCursor"],
+		);
+		if (
+			input.schema !== "qorpera.code-history/v1" ||
+			typeof input.owner !== "string" ||
+			typeof input.name !== "string" ||
+			!Array.isArray(input.changes) ||
+			(input.nextCursor !== null && counter(input.nextCursor) < 1)
+		)
+			invalid();
+		return {
+			owner: input.owner,
+			name: input.name,
+			total: counter(input.total),
+			changes: input.changes as CloudCompanyCodeHistoryPage["changes"],
+			nextCursor: input.nextCursor as number | null,
+		};
+	}
+
+	async codeQuery(request: Record<string, unknown>, signal: AbortSignal): Promise<CloudCompanyCodeQueryAsked> {
+		const refusal = (error: unknown): CloudCompanyCodeRefusal | undefined =>
+			error instanceof CloudCompanyFolderRpcError ? CODE_REFUSALS.get(`${error.code} ${error.detail}`) : undefined;
+		try {
+			const raw = await this.#once(
+				"qorpera_folder_code_query",
+				{ p_binding: this.#binding, p_request: request },
+				signal,
+			);
+			const state = (raw as { state?: unknown } | null)?.state;
+			const input = folderRecord(
+				raw,
+				state === "queued" ? ["schema", "state", "requestId"] : ["schema", "state", "reason"],
+			);
+			if (input.schema !== "qorpera.code-query/v1") invalid();
+			if (state === "queued") return { state, requestId: folderUuid(input.requestId) };
+			if (state === "refused" && (input.reason === "no_executor" || input.reason === "restoring"))
+				return { state: "refused", reason: input.reason };
+			invalid();
+		} catch (error) {
+			const reason = refusal(error);
+			if (reason !== undefined) return { state: "refused", reason };
+			throw error;
+		}
+	}
+
+	async codeLifecycle(
+		request: Record<string, unknown> & { readonly operationKey: string },
+		signal: AbortSignal,
+	): Promise<CloudCompanyCodeLifecycleAnswer> {
+		return this.#codeEffect(
+			"qorpera_folder_code_lifecycle",
+			request,
+			signal,
+			(answer): CloudCompanyCodeLifecycleAnswer => {
+				const state = (answer as { state?: unknown } | null)?.state;
+				const input = folderRecord(
+					answer,
+					state === "queued"
+						? ["schema", "state", "requestId"]
+						: state === "done"
+							? ["schema", "state", "result", "owner", "name", "archivedAt"]
+							: state === "already"
+								? ["schema", "state", "owner", "name"]
+								: ["schema", "state", "reason"],
+					state === "already" ? ["archivedAt"] : [],
+				);
+				if (input.schema !== "qorpera.code-lifecycle/v1") invalid();
+				if (state === "queued") return { state, requestId: folderUuid(input.requestId) };
+				if (
+					state === "done" &&
+					(input.result === "archived" || input.result === "unarchived") &&
+					typeof input.owner === "string" &&
+					typeof input.name === "string" &&
+					nullableString(input.archivedAt)
+				)
+					return {
+						state,
+						result: input.result,
+						owner: input.owner,
+						name: input.name,
+						archivedAt: input.archivedAt as string | null,
+					};
+				if (state === "already" && typeof input.owner === "string" && typeof input.name === "string")
+					return {
+						state,
+						owner: input.owner,
+						name: input.name,
+						...(input.archivedAt === undefined || !nullableString(input.archivedAt)
+							? {}
+							: { archivedAt: input.archivedAt as string | null }),
+					};
+				const reason = CODE_LIFECYCLE_REASONS.find((known) => known === input.reason);
+				if (state !== "refused" || reason === undefined) invalid();
+				return { state: "refused", reason };
+			},
+		);
+	}
+
+	async codeGitHubSync(
+		request: Record<string, unknown> & { readonly operationKey: string },
+		signal: AbortSignal,
+	): Promise<CloudCompanyCodeGitHubSyncAsked> {
+		return this.#codeEffect(
+			"qorpera_folder_code_github_sync",
+			request,
+			signal,
+			(answer): CloudCompanyCodeGitHubSyncAsked => {
+				const state = (answer as { state?: unknown } | null)?.state;
+				const input = folderRecord(
+					answer,
+					state === "queued" ? ["schema", "state", "requestId"] : ["schema", "state", "reason"],
+				);
+				if (input.schema !== "qorpera.code-github-sync/v1") invalid();
+				if (state === "queued") return { state, requestId: folderUuid(input.requestId) };
+				const reason = CODE_GITHUB_SYNC_REASONS.find((known) => known === input.reason);
+				if (state !== "refused" || reason === undefined) invalid();
+				return { state: "refused", reason };
+			},
+		);
 	}
 
 	/** Says what a customer will notice of a change, or gives a picture of it (`qorpera_folder_describe_code_change`,
@@ -1932,7 +2430,7 @@ export class CloudCompanyFolderClient {
 			signal,
 			(answer): CloudCompanyCodeDescribed => {
 				const saved = (answer as { state?: unknown } | null)?.state === "saved";
-				const input = record(
+				const input = folderRecord(
 					answer,
 					saved ? ["schema", "state", "change", "notice", "picture"] : ["schema", "state", "reason"],
 				);
@@ -1983,12 +2481,12 @@ export class CloudCompanyFolderClient {
 			signal,
 			(answer): CloudCompanyCodeImportAsked => {
 				const state = (answer as { state?: unknown } | null)?.state;
-				const input = record(
+				const input = folderRecord(
 					answer,
 					state === "queued" ? ["schema", "state", "requestId"] : ["schema", "state", "reason"],
 				);
 				if (input.schema !== "qorpera.code-import/v1") invalid();
-				if (state === "queued") return { state, requestId: uuid(input.requestId) };
+				if (state === "queued") return { state, requestId: folderUuid(input.requestId) };
 				const reason = CODE_IMPORT_REASONS.find((known) => known === input.reason);
 				if (state !== "refused" || reason === undefined) invalid();
 				return { state: "refused", reason };
@@ -2000,10 +2498,10 @@ export class CloudCompanyFolderClient {
 	 * receipt. A request that is not this company's import is SQL's P0002. A result comes only with `done`. The twelfth
 	 * key, `file` (20260930741000), is optional: SQL from before it answers eleven. */
 	async codeImport(requestId: string, signal: AbortSignal): Promise<CloudCompanyCodeImport> {
-		const input = record(
+		const input = folderRecord(
 			await this.#once(
 				"qorpera_folder_code_import",
-				{ p_binding: this.#binding, p_request_id: uuid(requestId) },
+				{ p_binding: this.#binding, p_request_id: folderUuid(requestId) },
 				signal,
 			),
 			["schema", "requestId", "owner", "name", "state", "step", "waiting", "look", "result", "change", "code"],
@@ -2012,7 +2510,7 @@ export class CloudCompanyFolderClient {
 		let file: CloudCompanyCodeImport["file"];
 		if (input.file === null) file = null;
 		else if (Object.hasOwn(input, "file")) {
-			const bundle = record(input.file, ["path", "version"]);
+			const bundle = folderRecord(input.file, ["path", "version"]);
 			if (
 				typeof bundle.path !== "string" ||
 				bundle.path === "" ||
@@ -2060,7 +2558,7 @@ export class CloudCompanyFolderClient {
 		request: { routineKey?: string; cursor?: string },
 		signal: AbortSignal,
 	): Promise<CloudCompanyFolderRoutinePage> {
-		const input = record(await this.#once("qorpera_folder_agent_routines", { p_request: request }, signal), [
+		const input = folderRecord(await this.#once("qorpera_folder_agent_routines", { p_request: request }, signal), [
 			"schema",
 			"routines",
 			"moreRoutines",
@@ -2074,7 +2572,7 @@ export class CloudCompanyFolderClient {
 		)
 			invalid();
 		const routines = input.routines.map((value) => {
-			const routine = record(value, ROUTINE_KEYS, ["instructionsTruncated"]);
+			const routine = folderRecord(value, ROUTINE_KEYS, ["instructionsTruncated"]);
 			if (
 				typeof routine.routineKey !== "string" ||
 				(request.routineKey !== undefined && routine.routineKey !== request.routineKey) ||
@@ -2090,20 +2588,20 @@ export class CloudCompanyFolderClient {
 				invalid();
 			return {
 				routineKey: routine.routineKey,
-				routineId: uuid(routine.routineId),
+				routineId: folderUuid(routine.routineId),
 				status: routine.status as CloudCompanyFolderRoutine["status"],
 				pauseReason: routine.pauseReason as string | null,
 				nextRunAt: routine.nextRunAt as string | null,
 				occurrences: counter(routine.occurrences),
 				path: routine.path,
-				folderVersion: uuid(routine.folderVersion),
+				folderVersion: folderUuid(routine.folderVersion),
 				file: routine.file as Readonly<Record<string, unknown>> | null,
 				...(routine.instructionsTruncated ? { instructionsTruncated: true as const } : {}),
-				cursor: uuid(routine.cursor),
+				cursor: folderUuid(routine.cursor),
 			};
 		});
 		const moreRoutines = counter(input.moreRoutines);
-		const nextCursor = input.nextCursor === null ? null : uuid(input.nextCursor);
+		const nextCursor = input.nextCursor === null ? null : folderUuid(input.nextCursor);
 		if (moreRoutines > 0 !== (nextCursor !== null) || (nextCursor !== null && nextCursor !== routines.at(-1)?.cursor))
 			invalid();
 		return { routines, moreRoutines, nextCursor };
@@ -2128,18 +2626,18 @@ export class CloudCompanyFolderClient {
 			if (refused) return { refused };
 			throw error;
 		}
-		const input = record(value, ["schema", "runId", "login"]);
+		const input = folderRecord(value, ["schema", "runId", "login"]);
 		if (input.schema !== "qorpera.routine-login/v1" || input.runId !== this.#binding.runId) invalid();
 		if (input.login === null) return { login: null };
-		const login = record(input.login, ["bindingId", "version"]);
-		return { login: { bindingId: uuid(login.bindingId), version: counter(login.version) } };
+		const login = folderRecord(input.login, ["bindingId", "version"]);
+		return { login: { bindingId: folderUuid(login.bindingId), version: counter(login.version) } };
 	}
 
 	/** A page of the open proposals of the run's agent for the run's member (P40a, `qorpera_folder_agent_proposals`):
 	 * oldest first, 4 at most, each with its first 50 units. SQL lists them only to a run that can raise a card, and
 	 * only while the run may read every path one names. */
 	async agentProposals(request: { cursor?: string }, signal: AbortSignal): Promise<CloudCompanyFolderProposalPage> {
-		const input = record(await this.#once("qorpera_folder_agent_proposals", { p_request: request }, signal), [
+		const input = folderRecord(await this.#once("qorpera_folder_agent_proposals", { p_request: request }, signal), [
 			"schema",
 			"proposals",
 			"moreProposals",
@@ -2152,7 +2650,7 @@ export class CloudCompanyFolderClient {
 		)
 			invalid();
 		const proposals = input.proposals.map((value): CloudCompanyFolderProposal => {
-			const proposal = record(value, [
+			const proposal = folderRecord(value, [
 				"proposalId",
 				"createdAt",
 				"viewKind",
@@ -2176,7 +2674,7 @@ export class CloudCompanyFolderClient {
 			)
 				invalid();
 			const units = proposal.units.map((item, index): CloudCompanyFolderProposalUnit => {
-				const unit = record(item, ["unit", "op", "path"], ["to", "items", "contains", "structured"]);
+				const unit = folderRecord(item, ["unit", "op", "path"], ["to", "items", "contains", "structured"]);
 				if (
 					unit.unit !== index + 1 ||
 					!OPS.includes(unit.op as CloudCompanyFolderOp) ||
@@ -2193,7 +2691,7 @@ export class CloudCompanyFolderClient {
 					to: (unit.to as string | undefined) ?? null,
 					items: unit.items === undefined ? null : counter(unit.items),
 					contains: ((unit.contains as unknown[] | undefined) ?? []).map((entry) => {
-						const contained = record(entry, ["path", "kind"], ["target"]);
+						const contained = folderRecord(entry, ["path", "kind"], ["target"]);
 						if (
 							typeof contained.path !== "string" ||
 							!contained.path ||
@@ -2207,7 +2705,7 @@ export class CloudCompanyFolderClient {
 							: { path: contained.path, kind: contained.kind };
 					}),
 					structured: ((unit.structured as unknown[] | undefined) ?? []).map((file) => {
-						const entry = record(file, ["path", "kind", "parse"]);
+						const entry = folderRecord(file, ["path", "kind", "parse"]);
 						if (
 							typeof entry.path !== "string" ||
 							typeof entry.kind !== "string" ||
@@ -2229,12 +2727,12 @@ export class CloudCompanyFolderClient {
 			if (unitCount !== units.length + moreUnits) invalid();
 			// Each path it names, with the authority the list was decided on: no file was read, so no version.
 			const reads = (proposal.reads as unknown[]).map((item): CloudCompanyFolderRelease => {
-				const read = record(item, ["path", "authority"]);
+				const read = folderRecord(item, ["path", "authority"]);
 				if (typeof read.path !== "string" || !read.path) invalid();
 				return { path: read.path, version: null, authority: authority(read.authority) };
 			});
 			return {
-				proposalId: uuid(proposal.proposalId),
+				proposalId: folderUuid(proposal.proposalId),
 				createdAt: proposal.createdAt,
 				viewKind: proposal.viewKind,
 				effect: proposal.effect,
@@ -2246,7 +2744,7 @@ export class CloudCompanyFolderClient {
 			};
 		});
 		const moreProposals = counter(input.moreProposals);
-		const nextCursor = input.nextCursor === null ? null : uuid(input.nextCursor);
+		const nextCursor = input.nextCursor === null ? null : folderUuid(input.nextCursor);
 		if (
 			moreProposals > 0 !== (nextCursor !== null) ||
 			(nextCursor !== null && nextCursor !== proposals.at(-1)?.proposalId)
@@ -2289,14 +2787,14 @@ export class CloudCompanyFolderClient {
 			if (notOpen(error)) return null;
 			throw error;
 		}
-		const input = record(value, ["schema", "reviewId", "approvedBy", "units"]);
+		const input = folderRecord(value, ["schema", "reviewId", "approvedBy", "units"]);
 		if (
 			input.schema !== "qorpera.folder-review/v1" ||
 			input.units !== proposal.unitCount ||
 			(input.approvedBy !== null && (typeof input.approvedBy !== "string" || !UUID.test(input.approvedBy)))
 		)
 			invalid();
-		return uuid(input.reviewId);
+		return folderUuid(input.reviewId);
 	}
 
 	/** Applies an open proposal's units as the run, with the review `recordProposalReview` made of them (P40a,
@@ -2326,7 +2824,7 @@ export class CloudCompanyFolderClient {
 			signal,
 		);
 		if ((answer as { schema?: unknown } | null)?.schema === "qorpera.folder-proposal-unapplied/v1") {
-			const unapplied = record(answer, ["schema", "proposalId", "status", "receiptId"]);
+			const unapplied = folderRecord(answer, ["schema", "proposalId", "status", "receiptId"]);
 			const status = unapplied.status as CloudCompanyFolderProposalUnapplied["unapplied"];
 			if (
 				unapplied.proposalId !== proposal.proposalId ||
@@ -2336,7 +2834,7 @@ export class CloudCompanyFolderClient {
 				invalid();
 			return { unapplied: status };
 		}
-		const input = record(answer, ["schema", "commitId", "seq", "replay", "units"]);
+		const input = folderRecord(answer, ["schema", "commitId", "seq", "replay", "units"]);
 		if (
 			input.schema !== "qorpera.folder-commit/v1" ||
 			typeof input.replay !== "boolean" ||
@@ -2347,7 +2845,7 @@ export class CloudCompanyFolderClient {
 		const results = input.units.map((value, index) => unitResult(value, index, proposal.units[index]?.op));
 		const seq = input.seq === null ? null : counter(input.seq);
 		if ((seq === null) !== results.every((unit) => unit.outcome !== "saved")) invalid();
-		return { commitId: uuid(input.commitId), seq, replay: input.replay, units: results };
+		return { commitId: folderUuid(input.commitId), seq, replay: input.replay, units: results };
 	}
 
 	/** Closes an open proposal of the run's agent for its member (P40a, `qorpera_folder_close_proposal`, a run effect):
@@ -2377,7 +2875,7 @@ export class CloudCompanyFolderClient {
 			if (unavailable(error)) return null;
 			throw error;
 		}
-		const input = record(value, ["schema", "proposalId", "status"]);
+		const input = folderRecord(value, ["schema", "proposalId", "status"]);
 		if (
 			input.schema !== "qorpera.folder-proposal/v1" ||
 			input.proposalId !== proposalId ||
@@ -2398,7 +2896,7 @@ export class CloudCompanyFolderClient {
 			RECORD_RETRY,
 			signal,
 		);
-		const input = record(value, ["schema", "noted"]);
+		const input = folderRecord(value, ["schema", "noted"]);
 		if (
 			input.schema !== "qorpera.interface-change-notes/v1" ||
 			!Number.isSafeInteger(input.noted) ||
@@ -2423,11 +2921,15 @@ export class CloudCompanyFolderClient {
 		if (found.file.bytes > maxBytes)
 			throw new CloudCompanyPathNotText("Company folder file is larger than text here");
 		const bytes = await this.#bytes.get(found.file, signal);
-		if (bytes.byteLength !== found.file.bytes || sha256(bytes) !== found.file.fileSha256)
+		// WHY: HttpCloudCompanyFolderBytes.get already verified sha256Hex(bytes) === found.file.fileSha256; skip rehashing.
+		if (
+			bytes.byteLength !== found.file.bytes ||
+			(!this.#bytes.verifiesBytes && sha256Hex(bytes) !== found.file.fileSha256)
+		)
 			throw new CloudRuntimeDiagnosticError("invalid_response", "Company folder bytes do not match their entry");
 		let text: string;
 		try {
-			text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+			text = UTF8_TEXT.decode(bytes);
 		} catch {
 			throw new CloudCompanyPathNotText("Company folder file is not UTF-8 text");
 		}
@@ -2460,7 +2962,7 @@ export class CloudCompanyFolderClient {
 		const limit = options.limit ?? LIST_PAGE;
 		if (!Number.isSafeInteger(limit) || limit < 1 || limit > LIST_PAGE)
 			throw new Error("Invalid Company folder page");
-		const input = record(
+		const input = folderRecord(
 			await this.#once(
 				"qorpera_folder_list",
 				{
@@ -2511,6 +3013,12 @@ export class CloudCompanyFolderClient {
 			if (page.next === null) return { asOfSeq, entries };
 			after = page.next;
 		}
+	}
+
+	async stageBytes(bytes: Uint8Array, mediaType: string, signal: AbortSignal): Promise<CloudFileReference> {
+		if (!bytes.byteLength) throw new Error("Cannot stage empty binary file");
+		const hash = sha256Hex(bytes);
+		return this.#stageUnique({ path: "staged-binary", bytes, mediaType, executable: false }, hash, signal);
 	}
 
 	async #stageUnique(file: PlannedFile, hash: string, signal: AbortSignal): Promise<CloudFileReference> {
@@ -2682,7 +3190,7 @@ export class CloudCompanyFolderClient {
 	): Promise<CloudCompanyFolderCommitResult> {
 		checkCommit(operationKey, options);
 		const { units, sent } = this.#staged(changeSet);
-		const input = record(
+		const input = folderRecord(
 			await this.#retried(
 				method,
 				{
@@ -2707,7 +3215,46 @@ export class CloudCompanyFolderClient {
 		const results = input.units.map((value, index) => unitResult(value, index, units[index]!.op));
 		const seq = input.seq === null ? null : counter(input.seq);
 		if ((seq === null) !== results.every((unit) => unit.outcome !== "saved")) invalid();
-		return { commitId: uuid(input.commitId), seq, replay: input.replay, units: results };
+		const commitId = folderUuid(input.commitId);
+		if (
+			method === "qorpera_folder_commit" &&
+			seq !== null &&
+			!input.replay &&
+			results.some((unit, index) => unit.outcome === "saved" && unitNeedsFollowUp(units[index]!))
+		) {
+			await this.#kickFollowUps(commitId, signal);
+		}
+		return { commitId, seq, replay: input.replay, units: results };
+	}
+
+	// WHY: Converge runtime hire/archive/vision follow-up marks immediately after commit instead of waiting for the 10s cron backstop.
+	async #kickFollowUps(commitId: string, signal: AbortSignal): Promise<void> {
+		const deadline = Date.now() + 3_000;
+		for (let attempt = 0; attempt < 4; attempt++) {
+			const remaining = deadline - Date.now();
+			if (signal.aborted || remaining <= 100) return;
+			try {
+				const answer = await this.#control.call(
+					"qorpera_folder_follow_up_run_commit",
+					{
+						p_environment_id: this.#identity.environmentId,
+						p_actor: this.#actor,
+						p_commit_id: commitId,
+					},
+					signal,
+					Math.min(remaining, 3_000),
+				);
+				if (
+					!answer ||
+					typeof answer !== "object" ||
+					Array.isArray(answer) ||
+					(answer as Record<string, unknown>).more !== true
+				)
+					return;
+			} catch {
+				return;
+			}
+		}
 	}
 
 	/** Stages a change set's bytes for one commit (core §3): every unit is checked before any bytes are staged, each
@@ -2726,7 +3273,7 @@ export class CloudCompanyFolderClient {
 		const seen = new Set<string>();
 		const fileKeys = new Map<PlannedFile, string>();
 		const track = (file: PlannedFile): void => {
-			const hash = sha256(file.bytes);
+			const hash = sha256Hex(file.bytes);
 			const key = `${hash}:${file.mediaType}:${file.executable}`;
 			fileKeys.set(file, key);
 			if (!seen.has(key)) {
@@ -2812,7 +3359,7 @@ export class CloudCompanyFolderClient {
 		)
 			throw new Error("Invalid action review");
 		const { sent } = this.#staged(changeSet);
-		const input = record(
+		const input = folderRecord(
 			await this.#retried(
 				"qorpera_folder_record_review",
 				{
@@ -2835,7 +3382,7 @@ export class CloudCompanyFolderClient {
 			(input.approvedBy !== null && (typeof input.approvedBy !== "string" || !UUID.test(input.approvedBy)))
 		)
 			invalid();
-		return uuid(input.reviewId);
+		return folderUuid(input.reviewId);
 	}
 
 	/** Records the reads a tool result shows the model, before the result leaves the tool (C1B §C1b-2 3; one release
@@ -2874,7 +3421,7 @@ export class CloudCompanyFolderClient {
 				...(read.fileSha256 === undefined ? {} : { fileSha256: read.fileSha256 }),
 			};
 		});
-		const input = record(
+		const input = folderRecord(
 			await this.#retried(
 				"qorpera_folder_record_release",
 				{ p_release_id: releaseId, p_reads: sent, p_output_sha256: outputSha256 },
@@ -2916,4 +3463,16 @@ function structured(path: string, bytes: Uint8Array): Record<string, unknown> | 
 	return parsed.ok
 		? { path, kind: where.kind, text, parse: parsed.file, parserVersion: COMPANY_STATE_PARSER_VERSION }
 		: { path, kind: where.kind, problems: parsed.problems };
+}
+
+// WHY: Only commits touching agent roster folders/files or vision.md emit folder follow-up marks that need immediate convergence.
+function unitNeedsFollowUp(unit: CloudCompanyFolderUnit): boolean {
+	if (unit.op === "move" || unit.op === "copy") return false;
+	const path = unit.path.toLowerCase();
+	if (path === "qorperaos/vision/vision.md") return unit.op === "write";
+	if (!path.startsWith("qorperaos/agents/")) return false;
+	const rest = path.slice("qorperaos/agents/".length);
+	if (!rest || rest === "sections.md" || rest === "groups" || rest.startsWith("groups/")) return false;
+	if (!rest.includes("/")) return unit.op === "new_folder" || unit.op === "delete";
+	return rest.endsWith("/agent.md") && rest.indexOf("/") === rest.length - "/agent.md".length;
 }

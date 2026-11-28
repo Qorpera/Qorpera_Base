@@ -16,7 +16,7 @@ import {
 } from "../interface-apps.ts";
 import { AppAskBar } from "./app-ask-bar.ts";
 import type { ProgramAddHost } from "./program-add.ts";
-import { ProgramPage, readProgram } from "./program-page.ts";
+import type { ProgramPage } from "./program-page.ts";
 import { QuestionDock, type QuestionDockHost } from "./question-dock.ts";
 
 /* An agent's interface app (deploy/first-node/RUNTIME-INTERFACE-APPS.md §4) or an HTML page of the Company File, live
@@ -566,7 +566,7 @@ export class AppPanel {
 				let html: string;
 				try {
 					html = new TextDecoder("utf-8", { fatal: true }).decode(
-						await folder.readFile(entry.file, signal, 1024 * 1024),
+						await folder.readFile(entry.file, signal, 1024 * 1024, { cached: true }),
 					);
 				} catch {
 					return this.#status(t("This page can't be shown here."));
@@ -621,6 +621,10 @@ export class AppPanel {
 		signal: AbortSignal,
 	): Promise<void> {
 		if (this.#program?.busy) return;
+		const {
+			programPage: { ProgramPage, readProgram },
+		} = await import("./lazy-ops.ts");
+		if (signal.aborted) return;
 		const read = await readProgram(this.#host.folder(), app.path, signal);
 		if (signal.aborted) return;
 		if (!read.ok) return this.#status(read.message);

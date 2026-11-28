@@ -1,5 +1,5 @@
-import { createClient } from "npm:@supabase/supabase-js@2.112.3";
-import { configuredSecretKeys, createTimedFetch, preferredServiceKey } from "../_shared/http-guards.ts";
+import { configuredSecretKeys, preferredServiceKey } from "../_shared/http-guards.ts";
+import { createPostgrestClient, type PostgrestClient } from "../_shared/postgrest-rpc.ts";
 import {
 	handleMailOutbox,
 	type MailOutboxStore,
@@ -15,21 +15,15 @@ function required(name: string): string {
 }
 
 const supabaseUrl = required("SUPABASE_URL");
-const RPC_FETCH = createTimedFetch({ timeoutMs: 15_000 });
-let cachedClient:
-	| { readonly key: string; readonly client: ReturnType<typeof createClient> }
-	| undefined;
+let cachedClient: { readonly key: string; readonly client: PostgrestClient } | undefined;
 
-function serviceClient(fallbackKey: string): ReturnType<typeof createClient> {
+function serviceClient(fallbackKey: string): PostgrestClient {
 	// WHY: Prefer locally verified SUPABASE_SERVICE_ROLE_KEY over KMS sb_secret keys and reuse the timed client across cron calls.
 	const key = preferredServiceKey((name) => Deno.env.get(name)) ?? fallbackKey;
 	if (!cachedClient || cachedClient.key !== key) {
 		cachedClient = {
 			key,
-			client: createClient(supabaseUrl, key, {
-				auth: { persistSession: false, autoRefreshToken: false },
-				global: { fetch: RPC_FETCH },
-			}),
+			client: createPostgrestClient(supabaseUrl, key, { timeoutMs: 15_000 }),
 		};
 	}
 	return cachedClient.client;
@@ -37,8 +31,8 @@ function serviceClient(fallbackKey: string): ReturnType<typeof createClient> {
 
 const objectGatewayUrl = Deno.env.get("QORPERA_OBJECT_GATEWAY_URL")?.trim() || undefined;
 const objectGatewayInternalToken = Deno.env.get("QORPERA_OBJECT_GATEWAY_INTERNAL_TOKEN")?.trim() || undefined;
-if (Boolean(objectGatewayUrl) !== Boolean(objectGatewayInternalToken)) {
-	throw new Error("QORPERA_OBJECT_GATEWAY_URL and QORPERA_OBJECT_GATEWAY_INTERNAL_TOKEN must be set together");
+if (objectGatewayInternalToken && !objectGatewayUrl) {
+	throw new Error("QORPERA_OBJECT_GATEWAY_URL is required when QORPERA_OBJECT_GATEWAY_INTERNAL_TOKEN is set");
 }
 const gatewayObjects =
 	objectGatewayUrl && objectGatewayInternalToken
@@ -84,6 +78,37 @@ function store(secretKey: string): MailOutboxStore {
 				p_message_id: messageId,
 			});
 			if (error) throw new Error("The mail message id could not be recorded");
+		},
+		async claimUnsubscribes(limit, leaseId) {
+			const { data, error } = await client.rpc("qorpera_claim_mail_unsubscribes", {
+				p_limit: limit,
+				p_lease_id: leaseId,
+			});
+			if (error) return [];
+			return data;
+		},
+		async completeUnsubscribe(unsubscribeId, leaseId) {
+			const { data, error } = await client.rpc("qorpera_complete_mail_unsubscribe", {
+				p_unsubscribe_id: unsubscribeId,
+				p_lease_id: leaseId,
+			});
+			if (error || data !== true) throw new Error("The unsubscribe completion could not be recorded");
+		},
+		async failUnsubscribe(unsubscribeId, leaseId, message, retryable) {
+			const { data, error } = await client.rpc("qorpera_fail_mail_unsubscribe", {
+				p_unsubscribe_id: unsubscribeId,
+				p_lease_id: leaseId,
+				p_error: message,
+				p_retryable: retryable,
+			});
+			if (error || data !== true) throw new Error("The unsubscribe failure could not be recorded");
+		},
+		async releaseUnsubscribe(unsubscribeId, leaseId) {
+			const { error } = await client.rpc("qorpera_release_mail_unsubscribe", {
+				p_unsubscribe_id: unsubscribeId,
+				p_lease_id: leaseId,
+			});
+			if (error) throw new Error("The unsubscribe lease could not be released");
 		},
 	};
 }

@@ -8,12 +8,13 @@
 	const READY = "qorpera-site-door-ready";
 	const PASS = "qorpera-site-door";
 	const SHOWN = "qorpera-site-door-shown";
+	const PREVIEW_READY = "qorpera-preview-ready";
 	const INSPECTOR_MODE = "qorpera-inspector-mode";
 	const INSPECTOR_PICK = "qorpera-inspector-pick";
 	const IDENTITY_TOKENS_CSS = "qorpera:identity-tokens-css";
 	const TARGET = "qorpera-site";
 	// A site's own host or an isolated preview host (never a next host), the one path that takes a pass, a pass of base64url, a path of the site.
-	const ACTION = /^https:\/\/[a-z0-9]+(?:-[a-z0-9]+)*(?:--p[a-z0-9]{8})?\.qorpera\.(?:com|site)\/__qorpera\/member$/;
+	const ACTION = /^https:\/\/[a-z0-9]+(?:-[a-z0-9]+)*(?:--p(?:[0-7]|[a-z0-9]{8}))?\.qorpera\.(?:com|site)\/__qorpera\/member$/;
 	const PASS_TEXT = /^[A-Za-z0-9_-]{43}$/;
 	const PATH = /^\/[A-Za-z0-9._~!$&'()*+,;=:@%/-]{0,511}$/;
 	let used = false;
@@ -39,6 +40,10 @@
 						data.vars && typeof data.vars === "object" && !Array.isArray(data.vars) ? data.vars : {};
 					frame.contentWindow.postMessage({ type: IDENTITY_TOKENS_CSS, css: data.css, vars }, targetOrigin);
 				}
+				return;
+			}
+			if (event.source === frame.contentWindow && event.origin === targetOrigin && data.type === PREVIEW_READY) {
+				app.postMessage({ type: SHOWN }, location.origin);
 				return;
 			}
 			if (event.source === frame.contentWindow && event.origin === targetOrigin && data.type === INSPECTOR_PICK) {

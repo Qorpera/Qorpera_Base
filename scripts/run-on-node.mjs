@@ -128,6 +128,7 @@ export const DISK_TIDY_EVERY_MINUTES = 60;
 export const TREE_KEEP_COUNT = 12;
 export const LOW_DISK_MIB = 15 * 1024;
 export const TIDY_DISK_MIB = 25 * 1024;
+export const AUTO_PARTS_MIN_WORK = 250;
 export const WAKE_PROJECT = "testmachines";
 const WAKE_POLL_MS = 3_000;
 const WAKE_TIMEOUT_MS = 90_000;
@@ -147,9 +148,6 @@ export const PROBE_TIMEOUT_MS = 12_000;
 /** Before a run moves to another machine or starts its suite, the event loop gets this long to act on a signal
  * that arrived during a synchronous copy: an interrupted run must stop, not start a suite somewhere. */
 const SIGNAL_TURN_MS = 100;
-/** Runner users on the test machine (guest-setup.sh creates them). Each run takes one for its whole
- * duration, so per-user kernel limits count that run alone: the coding Git sandbox caps RLIMIT_NPROC
- * at 512 tasks, which every concurrent run under one shared user exhausted together. */
 export const RUNNERS = Array.from({ length: 16 }, (_, i) => `ci${String(i + 1).padStart(2, "0")}`);
 /** The CPU lane's slots (past them only EXTRA_SLOTS, while the machine has room), each run with (vCPUs / CPU_SLOTS) vitest
  * workers, so the slots together use the machine's vCPUs: 2 each on 10 or 12 vCPUs. Measured 2026-09-29: a full npm test
@@ -471,6 +469,7 @@ export function pruneScript() {
 
 export function diskTidyLine({
 	trees = `${HOME}/trees`,
+	runs = `${HOME}/runs`,
 	keepTrees = TREE_KEEP_COUNT,
 	lowDiskMiB = TIDY_DISK_MIB,
 	sudo = "sudo -n ",
@@ -478,8 +477,10 @@ export function diskTidyLine({
 	everyMinutes = DISK_TIDY_EVERY_MINUTES,
 } = {}) {
 	const everySeconds = everyMinutes * 60;
-	const capTrees = `avail=$(df -Pm / | awk 'NR==2 {print $4}'); if [ -n "$avail" ] && [ "$avail" -lt ${lowDiskMiB} ]; then ls -t ${trees}/*.lock 2>/dev/null | tail -n +${keepTrees + 1} | while read -r l; do flock -n "$l" ${sudo}rm -rf -- "\${l%.lock}" && rm -f -- "$l"; done; fi`;
-	return `if [ ! -e ${stamp} ] || [ $(( $(date +%s) - $(stat -c %Y ${stamp} 2>/dev/null || echo 0) )) -ge ${everySeconds} ]; then touch ${stamp}; docker volume prune -f >/dev/null 2>&1 || true; ${capTrees}; fi`;
+	const reapRuns = (age) =>
+		`dead_cut=$(date -u -d '-${age}' +%Y%m%dT%H%M%S); live=$(ps -eww -o args= 2>/dev/null || true); for d in ${runs}/*/; do n=$(basename "$d"); if [[ "$n" =~ ^[0-9]{8}T[0-9]{6}- && "\${n%%-*}" < "$dead_cut" ]] && ! grep -qF "$n" <<<"$live"; then ${sudo}rm -rf -- "$d"; fi; done`;
+	const capTrees = `avail=$(df -Pm / | awk 'NR==2 {print $4}'); if [ -n "$avail" ] && [ "$avail" -lt ${lowDiskMiB} ]; then ${reapRuns("30 minutes")}; docker builder prune -f --filter until=1h >/dev/null 2>&1 || true; ls -t ${trees}/*.lock 2>/dev/null | tail -n +${keepTrees + 1} | while read -r l; do flock -n "$l" ${sudo}rm -rf -- "\${l%.lock}" && rm -f -- "$l"; done; fi`;
+	return `if [ ! -e ${stamp} ] || [ $(( $(date +%s) - $(stat -c %Y ${stamp} 2>/dev/null || echo 0) )) -ge ${everySeconds} ]; then touch ${stamp}; docker volume prune -f >/dev/null 2>&1 || true; ${reapRuns("2 hours")}; ${capTrees}; fi`;
 }
 
 export function laneTidyLine({
@@ -875,7 +876,7 @@ export function growScript({ locks = LOCKS, allStarted, meminfo = "/proc/meminfo
  * more, `$cores_file` goes back up, a generation further. On 13 Nov (node01, 11:04Z) two runs of 30-43 s waited 412-438 s behind a run that held
  * three slots, though it kept one of slots 1-4 free. It says why it takes no more once per reason, again only after it
  * has taken or given back a slot, and keeps the slots it still holds until its stdin ends. */
-export function freeGrowScript({ locks = LOCKS, allStarted, sideBySide, using, meminfo = "/proc/meminfo", arriving = ARRIVING }) {
+export function freeGrowScript({ locks = LOCKS, allStarted, sideBySide, using, meminfo = "/proc/meminfo", arriving = ARRIVING, tickSeconds = 2 }) {
 	const queues = [LANES.cpu.queue, LANES.quick.queue].map((queue) => `${shellQuote(`${locks}/${queue}`)}/*`).join(" ");
 	const slots = CPU_SLOTS - KEPT_SLOTS;
 	return [
@@ -935,7 +936,7 @@ export function freeGrowScript({ locks = LOCKS, allStarted, sideBySide, using, m
 		"\t\t\tfi",
 		"\t\tfi",
 		// A turn ends early when stdin does (read's status 1, a timeout's is over 128): the session is over.
-		"\t\tread -r -t 2 _; [ $? -gt 128 ] || return 0",
+		`\t\tread -r -t ${tickSeconds} _; [ $? -gt 128 ] || return 0`,
 		"\tdone",
 		"}",
 	].join("\n");
@@ -1044,6 +1045,18 @@ export function rankMachines(probes, pinned, quick, front = false) {
 export function runOrder(probes, pinned, quick, front = false) {
 	const answered = rankMachines(probes, pinned, quick, front).map((probe) => probe.name);
 	return answered.length ? answered : probes.filter((probe) => probe.unreachable !== undefined).map((probe) => probe.name);
+}
+
+export function effectiveParts({ requestedParts, explicitMachine = false, front = false, plan, probes, ranked }) {
+	if (!plan || ranked.length <= 1) return 1;
+	if (requestedParts !== null) return Math.min(requestedParts, ranked.length);
+	if (explicitMachine) return 1;
+	const ready = probes.filter((probe) => open(probe) && !lowDisk(probe) && free(probe, false, front) > 0);
+	if (ready.length < 2) return 1;
+	const parallelSteps = plan.steps.filter((step) => step.commands.length > 0);
+	const totalWork = parallelSteps.reduce((sum, step) => sum + (step.seconds ?? 0) * (step.cores ?? 1), 0);
+	if (parallelSteps.length < 2 || totalWork < AUTO_PARTS_MIN_WORK) return 1;
+	return Math.min(ready.length, ranked.length);
 }
 
 /** Asks every machine at once with `ask(machine, signal)`, which settles when asked to stop. Once one machine has
@@ -1626,7 +1639,15 @@ async function main() {
 	// changed --parts: the plan's steps split by their CPU work, each part a run of its own (RUN-p1, RUN-p2) with a plan
 	// of its own, the most work first. Each waits on every machine and runs on the first with a slot for it (claimParts);
 	// its order, from its own machine on (part 1 the best-ranked one, part 2 the next), is the order of its copies.
-	const split = plan && options.parts > 1 && ranked.length > 1 ? splitPlan(plan.steps, Math.min(options.parts, ranked.length)) : [];
+	const chosenParts = effectiveParts({
+		requestedParts: options.parts,
+		explicitMachine,
+		front: options.front,
+		plan,
+		probes,
+		ranked,
+	});
+	const split = plan && chosenParts > 1 ? splitPlan(plan.steps, chosenParts) : [];
 	const parts = (
 		split.length > 1
 			? split.map((group, k) => ({
