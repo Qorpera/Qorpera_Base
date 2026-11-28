@@ -1651,9 +1651,7 @@ describe("AppWorkbenchView", () => {
 			id: SESSION_2,
 			surfaceId: webApp.id,
 			title: "Track B",
-			changes: [
-				change(CHANGES[1], 1, "staged", { sessionId: SESSION_2, surfaceId: webApp.id, title: "Stage B" }),
-			],
+			changes: [change(CHANGES[1], 1, "staged", { sessionId: SESSION_2, surfaceId: webApp.id, title: "Stage B" })],
 		});
 		let activeSessions: SurfaceSession[] = [trackA, trackB];
 		let currentPreview: SurfacePreviewCompositionState = {
