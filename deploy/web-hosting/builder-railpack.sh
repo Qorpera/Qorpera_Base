@@ -205,7 +205,6 @@ if command -v buildah >/dev/null 2>&1 && [ "$USE_RAILPACK" = "0" ]; then
 		STORAGE_ROOT="${HOME}/.local/share/containers/storage"
 	fi
 	mkdir -p "$STORAGE_ROOT" "${HOME}/.config/containers" "${WORK_DIR}/run"
-	touch "${STORAGE_ROOT}/.last-used" 2>/dev/null || true
 
 	BUILDAH_ARGS=(
 		--root "$STORAGE_ROOT"
@@ -213,7 +212,13 @@ if command -v buildah >/dev/null 2>&1 && [ "$USE_RAILPACK" = "0" ]; then
 		--storage-driver overlay
 		--storage-opt overlay.ignore_chown_errors=true
 	)
-	BUILDAH_LAYERS="${QORPERA_BUILDAH_LAYERS:-1}"
+	if [ -n "${QORPERA_BUILDAH_LAYERS+x}" ]; then
+		BUILDAH_LAYERS="$QORPERA_BUILDAH_LAYERS"
+	elif [ -n "$CACHE_SCOPE" ] && [ -z "${QORPERA_BUILDAH_ROOT:-}" ]; then
+		BUILDAH_LAYERS="1"
+	else
+		BUILDAH_LAYERS="0"
+	fi
 	BUILDAH_BUD_ARGS=(
 		--isolation=oci
 		"--network=${BUILDAH_NET}"
@@ -229,7 +234,11 @@ if command -v buildah >/dev/null 2>&1 && [ "$USE_RAILPACK" = "0" ]; then
 		HAVE_FLOCK="1"
 		exec 9>"$LOCK_FILE"
 		flock -s 9
+		if [ ! -d "$STORAGE_ROOT" ]; then
+			mkdir -p "$STORAGE_ROOT"
+		fi
 	fi
+	touch "${STORAGE_ROOT}/.last-used" 2>/dev/null || true
 
 	timeout --kill-after=30s "$BUILD_TIMEOUT_SEC" buildah "${BUILDAH_ARGS[@]}" bud \
 		"${BUILDAH_BUD_ARGS[@]}" \
@@ -277,9 +286,10 @@ if command -v buildah >/dev/null 2>&1 && [ "$USE_RAILPACK" = "0" ]; then
 			fi
 			exec 9>&-
 		fi
-		if [ -n "$STORAGE_SCOPES_DIR" ]; then
+		if [ -n "$STORAGE_SCOPES_DIR" ] && command -v flock >/dev/null 2>&1; then
 			MAX_SCOPES="${QORPERA_BUILDAH_MAX_SCOPES:-24}"
-			if [[ "$MAX_SCOPES" =~ ^[1-9][0-9]*$ ]]; then
+			SCOPE_MIN_AGE_SEC="${QORPERA_BUILDAH_SCOPE_MIN_AGE_SEC:-3600}"
+			if [[ "$MAX_SCOPES" =~ ^[1-9][0-9]*$ ]] && [[ "$SCOPE_MIN_AGE_SEC" =~ ^[0-9]+$ ]]; then
 				NOW_EPOCH="$(date +%s)"
 				mapfile -t STALE_SCOPES < <(
 					for scope_dir in "${STORAGE_SCOPES_DIR}"/*; do
@@ -291,7 +301,7 @@ if command -v buildah >/dev/null 2>&1 && [ "$USE_RAILPACK" = "0" ]; then
 						else
 							mtime="$(stat -c %Y "$scope_dir" 2>/dev/null || echo 0)"
 						fi
-						if [ $((NOW_EPOCH - mtime)) -lt 3600 ]; then
+						if [ $((NOW_EPOCH - mtime)) -lt "$SCOPE_MIN_AGE_SEC" ]; then
 							continue
 						fi
 						printf '%s\t%s\n' "$mtime" "$scope_dir"
@@ -299,11 +309,25 @@ if command -v buildah >/dev/null 2>&1 && [ "$USE_RAILPACK" = "0" ]; then
 				)
 				for stale_dir in "${STALE_SCOPES[@]}"; do
 					[ -d "$stale_dir" ] || continue
-					if command -v flock >/dev/null 2>&1; then
-						if flock -n -x "${stale_dir}/.buildah.lock" rm -rf "$stale_dir" 2>/dev/null; then
-							:
+					PRUNE_RUN="${WORK_DIR}/prune-run"
+					mkdir -p "$PRUNE_RUN"
+					(
+						exec 8>"${stale_dir}/.buildah.lock"
+						if flock -n -x 8; then
+							marker="${stale_dir}/.last-used"
+							if [ -e "$marker" ]; then
+								cur_mtime="$(stat -c %Y "$marker" 2>/dev/null || echo 0)"
+							else
+								cur_mtime="$(stat -c %Y "$stale_dir" 2>/dev/null || echo 0)"
+							fi
+							cur_now="$(date +%s)"
+							if [ $((cur_now - cur_mtime)) -ge "$SCOPE_MIN_AGE_SEC" ]; then
+								buildah --root "$stale_dir" --runroot "$PRUNE_RUN" --storage-driver overlay --storage-opt overlay.ignore_chown_errors=true rmi --all --force >/dev/null 2>&1 || true
+								buildah unshare rm -rf "$stale_dir" >/dev/null 2>&1 || rm -rf "$stale_dir" >/dev/null 2>&1 || true
+							fi
 						fi
-					fi
+					) || true
+					rm -rf "$PRUNE_RUN"
 				done
 			fi
 		fi

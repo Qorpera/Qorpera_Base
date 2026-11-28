@@ -2,7 +2,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createSocket } from "node:dgram";
 import { existsSync, readFileSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -1272,8 +1272,19 @@ describe("hosted app runtime env, broker secret resolution, direct-login DB prov
 					"#!/usr/bin/env bash",
 					"set -euo pipefail",
 					`printf '%s\\n' "$*" >> "${logFile}"`,
+					`if [ "\${1:-}" = "unshare" ]; then`,
+					"  shift",
+					'  "$@"',
+					"  exit $?",
+					"fi",
 					"for ((i=1; i<=$#; i++)); do",
 					`  arg="\${!i}"`,
+					'  if [ "$arg" = "images" ]; then',
+					'    printf "2026-11-28 20:00:00 +0000 UTC\\t127.0.0.1:5000/qorpera-apps/newest:build-cache\\n"',
+					'    printf "2026-11-28 19:00:00 +0000 UTC\\t127.0.0.1:5000/qorpera-apps/middle:build-cache\\n"',
+					'    printf "2026-11-28 18:00:00 +0000 UTC\\t127.0.0.1:5000/qorpera-apps/oldest:build-cache\\n"',
+					"    exit 0",
+					"  fi",
 					'  if [ "$arg" = "--digestfile" ]; then',
 					"    next=$((i + 1))",
 					`    printf '%s\\n' "${fakeDigest}" > "\${!next}"`,
@@ -1285,10 +1296,35 @@ describe("hosted app runtime env, broker secret resolution, direct-login DB prov
 			await chmod(join(binDir, "buildah"), 0o755);
 
 			const scriptPath = join(REPO_ROOT, "deploy/web-hosting/builder-railpack.sh");
-			const env = {
+			const baseEnv = {
 				PATH: `${binDir}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`,
 				HOME: homeDir,
+			};
+
+			execFileSync(scriptPath, [srcDir, "127.0.0.1:5000/qorpera-apps/unscoped:c0-abcdef123456"], {
+				env: baseEnv,
+				encoding: "utf8",
+			});
+			const unscopedBud = readFileSync(logFile, "utf8")
+				.trim()
+				.split("\n")
+				.find((line) => line.includes(" bud "));
+			expect(unscopedBud).toBeTruthy();
+			expect(unscopedBud).not.toContain("--layers");
+			await writeFile(logFile, "");
+
+			const staleScopeDir = join(homeDir, ".local/share/containers/storage-scopes/stale-company-old");
+			await mkdir(staleScopeDir, { recursive: true });
+			const staleMarker = join(staleScopeDir, ".last-used");
+			await writeFile(staleMarker, "");
+			const twoHoursAgo = new Date(Date.now() - 2 * 3600 * 1000);
+			await utimes(staleMarker, twoHoursAgo, twoHoursAgo);
+
+			const env = {
+				...baseEnv,
 				QORPERA_BUILDAH_CACHE_SCOPE: COMPANY,
+				QORPERA_BUILDAH_CACHE_MAX_REPOS: "2",
+				QORPERA_BUILDAH_MAX_SCOPES: "1",
 			};
 			const out = execFileSync(scriptPath, [srcDir, "127.0.0.1:5000/qorpera-apps/demo:c1-abcdef123456"], {
 				env,
@@ -1311,7 +1347,15 @@ describe("hosted app runtime env, broker secret resolution, direct-login DB prov
 			expect(
 				invocations.some((line) => line.includes(" rmi 127.0.0.1:5000/qorpera-apps/demo:c1-abcdef123456")),
 			).toBe(true);
+			expect(
+				invocations.some((line) => line.includes(" rmi 127.0.0.1:5000/qorpera-apps/oldest:build-cache")),
+			).toBe(true);
+			expect(
+				invocations.some((line) => line.includes(" rmi 127.0.0.1:5000/qorpera-apps/newest:build-cache")),
+			).toBe(false);
 			expect(invocations.some((line) => line.includes(" rmi --prune"))).toBe(true);
+			expect(invocations.some((line) => line.includes("rmi --all --force"))).toBe(true);
+			expect(existsSync(staleScopeDir)).toBe(false);
 
 			expect(() =>
 				execFileSync(scriptPath, [srcDir, "127.0.0.1:5000/qorpera-apps/demo:c2-abcdef123456"], {

@@ -11,7 +11,7 @@ use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpStream;
@@ -167,6 +167,7 @@ pub struct AppLifecycleManager {
     reserved_ports: Arc<Mutex<HashSet<u16>>>,
     state_store: Option<Arc<AppHostStateStore>>,
     state_seq: Arc<AtomicU64>,
+    persist_enabled: Arc<AtomicBool>,
 }
 
 impl AppLifecycleManager {
@@ -191,43 +192,81 @@ impl AppLifecycleManager {
             reserved_ports: Arc::new(Mutex::new(HashSet::new())),
             state_store: None,
             state_seq: Arc::new(AtomicU64::new(1)),
+            persist_enabled: Arc::new(AtomicBool::new(true)),
         }
     }
 
     pub fn with_state_file(mut self, path: PathBuf) -> Self {
         self.state_store = Some(Arc::new(AppHostStateStore::new(path)));
+        self.persist_enabled.store(true, Ordering::SeqCst);
+        self
+    }
+
+    pub fn with_state_file_requiring_adoption(mut self, path: PathBuf) -> Self {
+        self.state_store = Some(Arc::new(AppHostStateStore::new(path)));
+        self.persist_enabled.store(false, Ordering::SeqCst);
         self
     }
 
     pub fn flush_state(&self) {
-        self.persist_state();
+        if let Some(store) = &self.state_store {
+            if self.persist_enabled.load(Ordering::SeqCst) {
+                persist_state_from_maps_sync(
+                    store,
+                    &self.state_seq,
+                    &self.deployments,
+                    &self.live_by_site,
+                );
+            }
+        }
     }
 
     fn persist_state(&self) {
         if let Some(store) = &self.state_store {
-            persist_state_from_maps(
-                store,
-                &self.state_seq,
-                &self.deployments,
-                &self.live_by_site,
-            );
+            if self.persist_enabled.load(Ordering::SeqCst) {
+                persist_state_from_maps(
+                    Arc::clone(store),
+                    &self.state_seq,
+                    &self.deployments,
+                    &self.live_by_site,
+                );
+            }
         }
     }
 
     pub async fn adopt_existing(&self) -> Result<AdoptionSummary, String> {
+        let observed = self.driver.list_managed_instances().await?;
+
         let persisted = match &self.state_store {
             Some(store) => match store.load() {
                 Ok(Some(state)) => state,
                 Ok(None) => PersistedAppHostState::default(),
                 Err(err) => {
-                    warn!(error = %err, path = %store.path().display(), "ignoring unreadable app-host state file");
+                    match store.quarantine_corrupt() {
+                        Ok(Some(dest)) => warn!(
+                            error = %err,
+                            path = %store.path().display(),
+                            quarantined = %dest.display(),
+                            "quarantined unreadable app-host state file"
+                        ),
+                        Ok(None) => warn!(
+                            error = %err,
+                            path = %store.path().display(),
+                            "ignoring missing unreadable app-host state file"
+                        ),
+                        Err(q_err) => warn!(
+                            error = %err,
+                            quarantine_error = %q_err,
+                            path = %store.path().display(),
+                            "failed quarantining unreadable app-host state file"
+                        ),
+                    }
                     PersistedAppHostState::default()
                 }
             },
             None => PersistedAppHostState::default(),
         };
 
-        let observed = self.driver.list_managed_instances().await?;
         let mut by_container_name: HashMap<String, &PersistedDeployment> = HashMap::new();
         let mut by_deployment_id: HashMap<String, &PersistedDeployment> = HashMap::new();
         for dep in &persisted.deployments {
@@ -236,6 +275,19 @@ impl AppLifecycleManager {
         }
         let live_deployment_ids: HashSet<&str> =
             persisted.live_by_site.values().map(String::as_str).collect();
+        let observed_deployment_ids: HashSet<String> = observed
+            .iter()
+            .filter(|obs| obs.status != ObservedInstanceStatus::Stopped || obs.bound_port.is_some())
+            .map(|obs| {
+                by_container_name
+                    .get(&obs.runtime_id)
+                    .copied()
+                    .or_else(|| by_deployment_id.get(&obs.deployment_id_hint).copied())
+                    .or_else(|| by_deployment_id.get(&obs.runtime_id).copied())
+                    .map(|p| p.deployment_id.clone())
+                    .unwrap_or_else(|| obs.deployment_id_hint.clone())
+            })
+            .collect();
 
         let now_ms = unix_ms();
         let mut summary = AdoptionSummary::default();
@@ -252,6 +304,17 @@ impl AppLifecycleManager {
             let deployment_id = matched
                 .map(|p| p.deployment_id.clone())
                 .unwrap_or_else(|| obs.deployment_id_hint.clone());
+            let superseded_by_live = matched.is_some_and(|p| {
+                !p.is_preview
+                    && !p.site_id.is_empty()
+                    && persisted.live_by_site.get(&p.site_id).is_some_and(|live_id| {
+                        live_id != &deployment_id && observed_deployment_ids.contains(live_id)
+                    })
+            });
+            if superseded_by_live {
+                orphans.push(obs.runtime_id);
+                continue;
+            }
             let is_live = matched.is_some_and(|p| {
                 !p.is_preview
                     && !p.site_id.is_empty()
@@ -407,7 +470,8 @@ impl AppLifecycleManager {
             }
         }
 
-        self.persist_state();
+        self.persist_enabled.store(true, Ordering::SeqCst);
+        self.flush_state();
         Ok(summary)
     }
 
@@ -638,6 +702,7 @@ impl AppLifecycleManager {
                 let reserved_ports = Arc::clone(&self.reserved_ports);
                 let state_store = self.state_store.clone();
                 let state_seq = Arc::clone(&self.state_seq);
+                let persist_enabled = Arc::clone(&self.persist_enabled);
                 let prev_lock = self.deployment_lock(&prev_id)?;
                 let delay = self.drain_delay;
                 tokio::spawn(async move {
@@ -668,7 +733,14 @@ impl AppLifecycleManager {
                         }
                     }
                     if let Some(store) = &state_store {
-                        persist_state_from_maps(store, &state_seq, &deployments, &live_by_site);
+                        if persist_enabled.load(Ordering::SeqCst) {
+                            persist_state_from_maps(
+                                Arc::clone(store),
+                                &state_seq,
+                                &deployments,
+                                &live_by_site,
+                            );
+                        }
                     }
                     for id in evicted {
                         logs.remove(&id);
@@ -1394,59 +1466,87 @@ impl AppLifecycleManager {
     }
 }
 
-fn persist_state_from_maps(
+fn build_state_snapshot(
+    state_seq: &AtomicU64,
+    deployments: &Mutex<HashMap<String, ManagedDeployment>>,
+    live_by_site: &Mutex<HashMap<String, String>>,
+) -> Option<(u64, PersistedAppHostState)> {
+    let Ok(map) = deployments.lock() else {
+        return None;
+    };
+    let Ok(live_map) = live_by_site.lock() else {
+        return None;
+    };
+    let seq = state_seq.fetch_add(1, Ordering::SeqCst);
+    let mut active_deps: Vec<PersistedDeployment> = map
+        .values()
+        .filter(|dep| dep.state != InstanceState::Stopped)
+        .map(|dep| PersistedDeployment {
+            deployment_id: dep.spec.deployment_id.clone(),
+            site_id: dep.spec.site_id.clone(),
+            oci_image_ref: dep.spec.oci_image_ref.clone(),
+            health_path: dep.spec.health_path.clone(),
+            idle_timeout_sec: dep.spec.idle_timeout_sec,
+            memory_mb: dep.spec.memory_mb,
+            vcpu_limit: dep.spec.vcpu_limit,
+            pids_limit: dep.spec.pids_limit,
+            is_preview: dep.spec.is_preview,
+            last_port: dep.last_port,
+            started_at_ms: dep.started_at_ms,
+            frozen_at_ms: dep.frozen_at_ms,
+        })
+        .collect();
+    active_deps.sort_by(|a, b| a.deployment_id.cmp(&b.deployment_id));
+    let active_ids: HashSet<&str> = active_deps
+        .iter()
+        .filter(|d| !d.is_preview)
+        .map(|d| d.deployment_id.as_str())
+        .collect();
+    let filtered_live: HashMap<String, String> = live_map
+        .iter()
+        .filter(|(_, dep_id)| active_ids.contains(dep_id.as_str()))
+        .map(|(site, dep_id)| (site.clone(), dep_id.clone()))
+        .collect();
+    Some((
+        seq,
+        PersistedAppHostState {
+            version: STATE_SCHEMA_VERSION,
+            deployments: active_deps,
+            live_by_site: filtered_live,
+        },
+    ))
+}
+
+fn persist_state_from_maps_sync(
     store: &AppHostStateStore,
     state_seq: &AtomicU64,
     deployments: &Mutex<HashMap<String, ManagedDeployment>>,
     live_by_site: &Mutex<HashMap<String, String>>,
 ) {
-    let (seq, snapshot) = {
-        let Ok(map) = deployments.lock() else {
-            return;
-        };
-        let Ok(live_map) = live_by_site.lock() else {
-            return;
-        };
-        let seq = state_seq.fetch_add(1, Ordering::SeqCst);
-        let mut active_deps: Vec<PersistedDeployment> = map
-            .values()
-            .filter(|dep| dep.state != InstanceState::Stopped)
-            .map(|dep| PersistedDeployment {
-                deployment_id: dep.spec.deployment_id.clone(),
-                site_id: dep.spec.site_id.clone(),
-                oci_image_ref: dep.spec.oci_image_ref.clone(),
-                health_path: dep.spec.health_path.clone(),
-                idle_timeout_sec: dep.spec.idle_timeout_sec,
-                memory_mb: dep.spec.memory_mb,
-                vcpu_limit: dep.spec.vcpu_limit,
-                pids_limit: dep.spec.pids_limit,
-                is_preview: dep.spec.is_preview,
-                last_port: dep.last_port,
-                started_at_ms: dep.started_at_ms,
-                frozen_at_ms: dep.frozen_at_ms,
-            })
-            .collect();
-        active_deps.sort_by(|a, b| a.deployment_id.cmp(&b.deployment_id));
-        let active_ids: HashSet<&str> = active_deps
-            .iter()
-            .filter(|d| !d.is_preview)
-            .map(|d| d.deployment_id.as_str())
-            .collect();
-        let filtered_live: HashMap<String, String> = live_map
-            .iter()
-            .filter(|(_, dep_id)| active_ids.contains(dep_id.as_str()))
-            .map(|(site, dep_id)| (site.clone(), dep_id.clone()))
-            .collect();
-        (
-            seq,
-            PersistedAppHostState {
-                version: STATE_SCHEMA_VERSION,
-                deployments: active_deps,
-                live_by_site: filtered_live,
-            },
-        )
+    let Some((seq, snapshot)) = build_state_snapshot(state_seq, deployments, live_by_site) else {
+        return;
     };
     if let Err(err) = store.save(seq, &snapshot) {
+        warn!(error = %err, path = %store.path().display(), "failed persisting app-host state");
+    }
+}
+
+fn persist_state_from_maps(
+    store: Arc<AppHostStateStore>,
+    state_seq: &AtomicU64,
+    deployments: &Mutex<HashMap<String, ManagedDeployment>>,
+    live_by_site: &Mutex<HashMap<String, String>>,
+) {
+    let Some((seq, snapshot)) = build_state_snapshot(state_seq, deployments, live_by_site) else {
+        return;
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(move || {
+            if let Err(err) = store.save(seq, &snapshot) {
+                warn!(error = %err, path = %store.path().display(), "failed persisting app-host state");
+            }
+        });
+    } else if let Err(err) = store.save(seq, &snapshot) {
         warn!(error = %err, path = %store.path().display(), "failed persisting app-host state");
     }
 }

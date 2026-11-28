@@ -3027,3 +3027,214 @@ async fn persists_non_secret_state_adopts_running_frozen_and_cleans_orphans_acro
     }
     let _ = std::fs::remove_dir_all(&state_dir);
 }
+
+#[tokio::test]
+async fn adoption_handles_failure_corrupt_state_hibernated_live_and_superseded_blue_green() {
+    struct EdgeMockDriver {
+        fail_list: AtomicBool,
+        instances: Arc<Mutex<Vec<ObservedManagedInstance>>>,
+        deleted: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl AppRuntimeDriver for EdgeMockDriver {
+        fn allocate_port(&self) -> Result<u16, String> {
+            qorpera_app_host::driver::allocate_ephemeral_loopback_port()
+        }
+
+        fn start(
+            &self,
+            _spec: AppLaunchSpec,
+            _logs: Arc<LogRingBuffer>,
+        ) -> BoxFuture<'_, Result<AppInstanceHandle, String>> {
+            Box::pin(async { Err("unused".to_string()) })
+        }
+
+        fn stop(&self, _deployment_id: &str) -> BoxFuture<'_, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn delete_runtime_instance(&self, runtime_id: &str) -> BoxFuture<'_, Result<(), String>> {
+            let deleted = Arc::clone(&self.deleted);
+            let rid = runtime_id.to_string();
+            Box::pin(async move {
+                deleted.lock().unwrap().push(rid);
+                Ok(())
+            })
+        }
+
+        fn list_managed_instances(&self) -> BoxFuture<'_, Result<Vec<ObservedManagedInstance>, String>> {
+            let fail = self.fail_list.load(Ordering::SeqCst);
+            let instances = Arc::clone(&self.instances);
+            Box::pin(async move {
+                if fail {
+                    return Err("lxd_unavailable".to_string());
+                }
+                Ok(instances.lock().unwrap().clone())
+            })
+        }
+
+        fn is_running(&self, _deployment_id: &str) -> BoxFuture<'_, bool> {
+            Box::pin(async { false })
+        }
+    }
+
+    let state_dir = std::env::temp_dir().join(format!(
+        "qorpera-app-host-edge-adoption-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&state_dir);
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let state_file = state_dir.join("deployments-state.json");
+
+    let initial_state = serde_json::json!({
+        "version": 1,
+        "deployments": [
+            {
+                "deployment_id": "dep-hib",
+                "site_id": "site-hib",
+                "oci_image_ref": "127.0.0.1:5000/qorpera-apps/hib@sha256:1111",
+                "health_path": "/health",
+                "idle_timeout_sec": 900,
+                "memory_mb": 512,
+                "vcpu_limit": 1.0,
+                "pids_limit": 256,
+                "is_preview": false,
+                "last_port": 24101
+            },
+            {
+                "deployment_id": "dep-bg-old",
+                "site_id": "site-bg",
+                "oci_image_ref": "127.0.0.1:5000/qorpera-apps/bg@sha256:2222",
+                "health_path": "/health",
+                "idle_timeout_sec": 900,
+                "memory_mb": 512,
+                "vcpu_limit": 1.0,
+                "pids_limit": 256,
+                "is_preview": false,
+                "last_port": 24102
+            },
+            {
+                "deployment_id": "dep-bg-new",
+                "site_id": "site-bg",
+                "oci_image_ref": "127.0.0.1:5000/qorpera-apps/bg@sha256:3333",
+                "health_path": "/health",
+                "idle_timeout_sec": 900,
+                "memory_mb": 512,
+                "vcpu_limit": 1.0,
+                "pids_limit": 256,
+                "is_preview": false,
+                "last_port": 24103
+            }
+        ],
+        "live_by_site": {
+            "site-hib": "dep-hib",
+            "site-bg": "dep-bg-new"
+        }
+    });
+    let initial_raw = serde_json::to_string_pretty(&initial_state).unwrap();
+    std::fs::write(&state_file, &initial_raw).unwrap();
+
+    let driver = Arc::new(EdgeMockDriver {
+        fail_list: AtomicBool::new(true),
+        instances: Arc::new(Mutex::new(vec![
+            ObservedManagedInstance {
+                runtime_id: "qapp-dep-hib".to_string(),
+                deployment_id_hint: "dep-hib".to_string(),
+                status: ObservedInstanceStatus::Stopped,
+                upstream_addr: Some("127.0.0.1:24101".to_string()),
+                bound_port: Some(24101),
+                memory_mb: Some(512),
+                vcpu_limit: Some(1.0),
+                pids_limit: Some(256),
+                env: HashMap::new(),
+            },
+            ObservedManagedInstance {
+                runtime_id: "qapp-dep-bg-old".to_string(),
+                deployment_id_hint: "dep-bg-old".to_string(),
+                status: ObservedInstanceStatus::Running,
+                upstream_addr: Some("127.0.0.1:24102".to_string()),
+                bound_port: Some(24102),
+                memory_mb: Some(512),
+                vcpu_limit: Some(1.0),
+                pids_limit: Some(256),
+                env: HashMap::new(),
+            },
+            ObservedManagedInstance {
+                runtime_id: "qapp-dep-bg-new".to_string(),
+                deployment_id_hint: "dep-bg-new".to_string(),
+                status: ObservedInstanceStatus::Running,
+                upstream_addr: Some("127.0.0.1:24103".to_string()),
+                bound_port: Some(24103),
+                memory_mb: Some(512),
+                vcpu_limit: Some(1.0),
+                pids_limit: Some(256),
+                env: HashMap::new(),
+            },
+        ])),
+        deleted: Arc::new(Mutex::new(Vec::new())),
+    });
+
+    let manager = AppLifecycleManager::new(
+        Arc::clone(&driver) as Arc<dyn AppRuntimeDriver>,
+        Arc::new(LogRingBuffer::new(32, 8 * 1024)),
+        Duration::from_secs(2),
+        Duration::ZERO,
+    )
+    .with_state_file_requiring_adoption(state_file.clone());
+
+    assert!(manager.adopt_existing().await.is_err());
+    manager.flush_state();
+    assert_eq!(std::fs::read_to_string(&state_file).unwrap(), initial_raw);
+
+    driver.fail_list.store(false, Ordering::SeqCst);
+    let summary = manager.adopt_existing().await.unwrap();
+    assert_eq!(
+        summary,
+        AdoptionSummary {
+            adopted_running: 1,
+            adopted_frozen: 0,
+            adopted_hibernated: 1,
+            cleaned_orphans: 1,
+        }
+    );
+    assert_eq!(
+        manager.status("dep-hib").unwrap().state,
+        InstanceState::Hibernated
+    );
+    assert_eq!(
+        manager.active_deployment_for_site("site-hib").as_deref(),
+        Some("dep-hib")
+    );
+    assert_eq!(
+        manager.active_deployment_for_site("site-bg").as_deref(),
+        Some("dep-bg-new")
+    );
+    assert!(manager.status("dep-bg-old").is_none());
+    assert_eq!(
+        *driver.deleted.lock().unwrap(),
+        vec!["qapp-dep-bg-old".to_string()]
+    );
+
+    let corrupt_file = state_dir.join("corrupt-state.json");
+    std::fs::write(&corrupt_file, "{not valid json").unwrap();
+    std::fs::write(state_dir.join(".corrupt-state.json.tmp.999.1"), "stale").unwrap();
+    let corrupt_mgr = AppLifecycleManager::new(
+        Arc::clone(&driver) as Arc<dyn AppRuntimeDriver>,
+        Arc::new(LogRingBuffer::new(32, 8 * 1024)),
+        Duration::from_secs(2),
+        Duration::ZERO,
+    )
+    .with_state_file_requiring_adoption(corrupt_file.clone());
+    let corrupt_summary = corrupt_mgr.adopt_existing().await.unwrap();
+    assert_eq!(corrupt_summary.adopted_running, 2);
+    assert_eq!(corrupt_summary.cleaned_orphans, 1);
+    let entries: Vec<String> = std::fs::read_dir(&state_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(entries.iter().any(|n| n.starts_with("corrupt-state.json.corrupt.")));
+    assert!(!entries.iter().any(|n| n.starts_with(".corrupt-state.json.tmp.")));
+
+    let _ = std::fs::remove_dir_all(&state_dir);
+}

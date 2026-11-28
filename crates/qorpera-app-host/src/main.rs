@@ -161,20 +161,46 @@ async fn async_main() {
     )
     .with_deep_hibernate_delay(deep_hibernate_delay);
     if let Some(path) = state_file {
-        manager = manager.with_state_file(path);
+        if driver_mode == "local" {
+            manager = manager.with_state_file(path);
+        } else {
+            manager = manager.with_state_file_requiring_adoption(path);
+        }
     }
     let manager = Arc::new(manager);
 
     if driver_mode != "local" {
-        match manager.adopt_existing().await {
-            Ok(summary) => info!(
-                adopted_running = summary.adopted_running,
-                adopted_frozen = summary.adopted_frozen,
-                adopted_hibernated = summary.adopted_hibernated,
-                cleaned_orphans = summary.cleaned_orphans,
-                "adopted existing app instances"
-            ),
-            Err(err) => warn!(error = %err, "failed adopting existing app instances on startup"),
+        let mut adopted = false;
+        let retry_delays = [
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            Duration::from_secs(4),
+            Duration::from_secs(5),
+        ];
+        for attempt in 0..=retry_delays.len() {
+            match manager.adopt_existing().await {
+                Ok(summary) => {
+                    info!(
+                        adopted_running = summary.adopted_running,
+                        adopted_frozen = summary.adopted_frozen,
+                        adopted_hibernated = summary.adopted_hibernated,
+                        cleaned_orphans = summary.cleaned_orphans,
+                        "adopted existing app instances"
+                    );
+                    adopted = true;
+                    break;
+                }
+                Err(err) => {
+                    warn!(attempt = attempt + 1, error = %err, "failed adopting existing app instances on startup");
+                    if let Some(delay) = retry_delays.get(attempt) {
+                        tokio::time::sleep(*delay).await;
+                    }
+                }
+            }
+        }
+        if !adopted {
+            eprintln!("qorpera-app-host: refusing to start after repeated adoption failures");
+            std::process::exit(1);
         }
     }
 

@@ -5,6 +5,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const STATE_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_STATE_FILE_PATH: &str = "/var/lib/qorpera-app-host/deployments-state.json";
@@ -59,6 +60,7 @@ impl AppHostStateStore {
     }
 
     pub fn load(&self) -> Result<Option<PersistedAppHostState>, String> {
+        self.cleanup_stale_temp_files();
         let bytes = match fs::read(&self.path) {
             Ok(b) => b,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -70,6 +72,47 @@ impl AppHostStateStore {
             return Err(format!("state_version_unsupported: {}", state.version));
         }
         Ok(Some(state))
+    }
+
+    pub fn quarantine_corrupt(&self) -> Result<Option<PathBuf>, String> {
+        if !self.path.exists() {
+            return Ok(None);
+        }
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        let file_name = self
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("deployments-state.json");
+        let dest = self
+            .path
+            .with_file_name(format!("{file_name}.corrupt.{now_ms}"));
+        fs::rename(&self.path, &dest).map_err(|err| format!("state_quarantine_failed: {err}"))?;
+        sync_parent_dir(&self.path);
+        Ok(Some(dest))
+    }
+
+    fn cleanup_stale_temp_files(&self) {
+        let Some(parent) = self.path.parent() else {
+            return;
+        };
+        let file_name = self
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("deployments-state.json");
+        let prefix = format!(".{file_name}.tmp.");
+        let Ok(entries) = fs::read_dir(parent) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_str().is_some_and(|s| s.starts_with(&prefix)) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
     }
 
     pub fn save(&self, seq: u64, state: &PersistedAppHostState) -> Result<(), String> {
@@ -122,7 +165,25 @@ impl AppHostStateStore {
             let _ = fs::remove_file(&tmp_path);
             return Err(format!("state_write_failed: {err}"));
         }
+        sync_parent_dir(&self.path);
         *last_seq = seq;
         Ok(())
+    }
+}
+
+fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Ok(dir) = fs::File::open(parent) {
+                    let _ = dir.sync_all();
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
     }
 }
