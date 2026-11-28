@@ -778,6 +778,7 @@ export const SURFACES: Record<string, string> = {
 	"New track": "Nyt spor",
 	Combine: "Kombinér",
 	"Select 2 to 8 tracks to preview or ship together.": "Vælg 2 til 8 spor at forhåndsvise eller levere sammen.",
+	"1 track selected": "1 spor valgt",
 	"{count} tracks selected": "{count} spor valgt",
 	"Preview combined": "Forhåndsvis samlet",
 	"Ship combined": "Lever samlet",
