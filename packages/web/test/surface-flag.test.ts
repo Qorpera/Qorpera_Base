@@ -91,9 +91,9 @@ const GLAZE_POST = {
 	sections: [{ heading: "The rule", paragraphs: ["One test, for two metals. [1]"] }],
 };
 
-const holds = (n: number, day = DAY) => ({ n, day, result: "holds" });
-const CHANGED = { n: 1, day: DAY, result: "changed", was: "delivers in 6 weeks", now: "delivered in 14 weeks" };
-const MOVED = { n: 3, day: DAY, result: "moved", was: "7.4601 kr to the euro", now: "One euro is 7.4583 kr." };
+const holds = (n: number) => ({ n, result: "holds" });
+const CHANGED = { n: 1, result: "changed", was: "delivers in 6 weeks", now: "delivered in 14 weeks" };
+const MOVED = { n: 3, result: "moved", was: "7.4601 kr to the euro", now: "One euro is 7.4583 kr." };
 const FLAGGED = [CHANGED, holds(2), MOVED];
 
 const TALK_FILE = {
@@ -162,10 +162,10 @@ const LAYOUT = JSON.stringify({
 	],
 });
 
-function page(looks?: readonly unknown[]): Record<string, string> {
+function page(looks?: readonly unknown[], day = DAY): Record<string, string> {
 	const files: Record<string, unknown> = {
 		"layout.json": LAYOUT,
-		[CUPS]: looks === undefined ? CUPS_POST : { ...CUPS_POST, looks },
+		[CUPS]: looks === undefined ? CUPS_POST : { ...CUPS_POST, looks: { [day]: looks } },
 		[GLAZE]: GLAZE_POST,
 		[TALK]: TALK_FILE,
 	};
@@ -256,8 +256,8 @@ describe("a post whose sources still hold", () => {
 	});
 
 	it("is drawn as before when a look found that every source holds", async () => {
-		const drawn = async (looks?: readonly unknown[]) => {
-			const shown = await open(page(looks));
+		const drawn = async (looks?: readonly unknown[], day?: string) => {
+			const shown = await open(page(looks, day));
 			shown.tab("research");
 			const front = shown.find(".lib")?.innerHTML;
 			shown.press('[data-act="library-theme"]');
@@ -267,8 +267,7 @@ describe("a post whose sources still hold", () => {
 			return { front, theme };
 		};
 		const before = await drawn();
-		const sameDay = "2026-09-21";
-		expect(await drawn([holds(1, sameDay), holds(2, sameDay), holds(3, sameDay)])).toEqual(before);
+		expect(await drawn([holds(1), holds(2), holds(3)], "2026-09-21")).toEqual(before);
 		expect(before.front).toContain("lib-card");
 	});
 
@@ -390,7 +389,7 @@ describe("a post with a source that no longer holds", () => {
 	});
 
 	it("counts every claim that no longer holds", async () => {
-		const price = { n: 2, day: DAY, result: "changed", was: "31 kr", now: "EUR 6.10 a cup at 300 pieces." };
+		const price = { n: 2, result: "changed", was: "31 kr", now: "EUR 6.10 a cup at 300 pieces." };
 		const shown = await open(page([CHANGED, price, holds(3)]));
 		shown.post(CUPS);
 		expect(shown.text(".po-flag")).toBe("Source changed2 claims no longer hold. Sources read again Oct 27, 2026.");
@@ -412,11 +411,13 @@ describe("one claim that two changed sources back", () => {
 				"One pottery fires stoneware in series from 300 pieces and delivers in 6 weeks. [1]",
 				"A cup costs 31 kr at 300 pieces, at 7.4601 kr to the euro. [2, 3]",
 			],
-			looks: [
-				holds(1),
-				{ n: 2, day: DAY, result: "changed", was: "31 kr", now: "EUR 6.10 a cup at 300 pieces." },
-				{ n: 3, day: DAY, result: "changed", was: "7.4601 kr", now: "The page gives no rate." },
-			],
+			looks: {
+				[DAY]: [
+					holds(1),
+					{ n: 2, result: "changed", was: "31 kr", now: "EUR 6.10 a cup at 300 pieces." },
+					{ n: 3, result: "changed", was: "7.4601 kr", now: "The page gives no rate." },
+				],
+			},
 		};
 		const files = { ...page(), [`${ROOT}/${CUPS}`]: JSON.stringify(both) };
 		const shown = await open(files);
@@ -449,7 +450,7 @@ describe("a post corrected before an older look of it was approved", () => {
 						}
 					: source,
 			),
-			looks: FLAGGED,
+			looks: { [DAY]: FLAGGED },
 		};
 		const shown = await open({ ...page(), [`${ROOT}/${CUPS}`]: JSON.stringify(corrected) });
 		expect(shown.all(".studio-why-pill")).toHaveLength(2);
@@ -464,8 +465,20 @@ describe("a post corrected before an older look of it was approved", () => {
 	});
 });
 
+describe("two looks at one post, saved in either order", () => {
+	it("shows the newer look's flag also when the older look was saved after it", async () => {
+		const older = "2026-10-01";
+		const both = { ...CUPS_POST, looks: { [DAY]: FLAGGED, [older]: [holds(1), holds(2), holds(3)] } };
+		const shown = await open({ ...page(), [`${ROOT}/${CUPS}`]: JSON.stringify(both) });
+		expect(shown.all(".studio-why-pill.is-flagged")).toHaveLength(1);
+		shown.post(CUPS);
+		expect(shown.text(".po-flag")).toBe("Source changedOne claim no longer holds. Sources read again Oct 27, 2026.");
+		shown.done();
+	});
+});
+
 describe("a source that could not be read", () => {
-	const unread = (count: number) => ({ n: 3, day: DAY, result: "unread", unread: count });
+	const unread = (count: number) => ({ n: 3, result: "unread", unread: count });
 
 	it("flags nothing at the first and second look", async () => {
 		for (const count of [1, 2]) {
