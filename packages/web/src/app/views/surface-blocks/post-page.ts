@@ -1,8 +1,9 @@
-import type { SurfaceReportSource } from "@qorpera/contracts";
+import type { SurfaceReportFlag, SurfaceReportSource } from "@qorpera/contracts";
 import { formatPresentationDate, h } from "../../../ui/dom.ts";
 import { markdown } from "../../../ui/markdown.ts";
 import { t } from "../../../ui/preferences.ts";
 import { sameValue } from "./context.ts";
+import { flagCount, flagMark, flagNow } from "./flag.ts";
 import { type ReportDocument, type ReportSection, renderReportBlock } from "./report-document.ts";
 
 export type PostPageAttrs = Readonly<Record<string, string>>;
@@ -21,6 +22,7 @@ export interface PostPageInput {
 	readonly themeAttrs?: PostPageAttrs;
 	readonly basis?: string;
 	readonly related?: readonly PostPageRelated[];
+	readonly again?: HTMLElement | null;
 }
 
 export interface PostPage {
@@ -31,6 +33,7 @@ export interface PostPage {
 
 interface PostPageState {
 	readonly sources: ReadonlyMap<number, SurfaceReportSource>;
+	readonly flags: ReadonlyMap<number, SurfaceReportFlag>;
 	readonly signal: AbortSignal;
 	popover: AbortController | null;
 }
@@ -62,12 +65,17 @@ function changedPill(): HTMLElement {
 	return h("span", { class: "studio-changed-pill" }, t("Updated"));
 }
 
-function linkSourceMarks(root: HTMLElement, known: ReadonlyMap<number, SurfaceReportSource>): void {
+function linkSourceMarks(
+	root: HTMLElement,
+	known: ReadonlyMap<number, SurfaceReportSource>,
+	flags: ReadonlyMap<number, SurfaceReportFlag>,
+): void {
 	if (known.size === 0) return;
 	const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
 	const texts: Text[] = [];
 	for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-		if (!node.parentElement?.closest("a, code, pre, button, svg, .po-srcs")) texts.push(node as Text);
+		if (!node.parentElement?.closest("a, code, pre, button, svg, .po-srcs, .studio-flag-now, .studio-flag-mark"))
+			texts.push(node as Text);
 	}
 	for (const text of texts) {
 		const parts: (string | HTMLElement)[] = [];
@@ -78,15 +86,16 @@ function linkSourceMarks(root: HTMLElement, known: ReadonlyMap<number, SurfaceRe
 			const before = text.data.slice(last, match.index).replace(/[ \t]+$/, "");
 			if (before) parts.push(before);
 			for (const n of numbers) {
+				const flagged = flags.has(n);
 				parts.push(
 					h(
 						"button",
 						{
 							type: "button",
-							class: "po-src",
+							class: flagged ? "po-src is-flagged" : "po-src",
 							"data-act": "post-source",
 							"data-src": String(n),
-							"aria-label": t("Source {n}", { n }),
+							"aria-label": flagged ? t("Source {n}, changed", { n }) : t("Source {n}", { n }),
 						},
 						String(n),
 					),
@@ -156,10 +165,46 @@ function bodySection(key: string, part: ReportSection, base: ReportSection | und
 	);
 }
 
-function sourceLine(source: SurfaceReportSource): HTMLElement {
+function quoted(claim: string, words: readonly string[]): (string | HTMLElement)[] {
+	let parts: (string | HTMLElement)[] = [claim];
+	for (const was of words) {
+		const pattern = was
+			.trim()
+			.split(/\s+/)
+			.map((word) => word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+			.join("\\s+");
+		if (!pattern) continue;
+		const find = new RegExp(pattern);
+		parts = parts.flatMap((part) => {
+			const match = typeof part === "string" ? find.exec(part) : null;
+			if (typeof part !== "string" || !match) return [part];
+			return [
+				part.slice(0, match.index),
+				h("mark", { class: "po-flag-was" }, match[0]),
+				part.slice(match.index + match[0].length),
+			].filter((piece) => piece !== "");
+		});
+	}
+	return parts;
+}
+
+function claimLine(claim: string, flags: readonly SurfaceReportFlag[]): HTMLElement {
+	if (flags.length === 0) return h("li", null, claim);
 	return h(
 		"li",
-		{ "data-source": String(source.n) },
+		{ class: "is-flagged" },
+		quoted(
+			claim,
+			flags.flatMap((flag) => (flag.was ? [flag.was] : [])),
+		),
+		flags.map(flagNow),
+	);
+}
+
+function sourceLine(source: SurfaceReportSource, flag: SurfaceReportFlag | undefined): HTMLElement {
+	return h(
+		"li",
+		{ "data-source": String(source.n), ...(flag ? { class: "is-flagged" } : {}) },
 		h("span", null, String(source.n)),
 		h(
 			"div",
@@ -174,6 +219,7 @@ function sourceLine(source: SurfaceReportSource): HTMLElement {
 					: t("Opened {day}.", { day: postDay(source.opened) }),
 			),
 			h("a", { href: source.url, target: "_blank", rel: "noopener noreferrer" }, source.url),
+			flag ? h("p", { class: "po-srcs-flag" }, flagMark(), flagNow(flag)) : null,
 		),
 	);
 }
@@ -240,10 +286,12 @@ export function buildPostPage(input: PostPageInput): PostPage {
 	const evidence = doc.evidence;
 	const base = doc.base?.evidence;
 	const sources = new Map((evidence?.sources ?? []).map((source) => [source.n, source]));
+	const standing = doc.standing;
+	const flags = new Map((standing?.flags ?? []).map((flag) => [flag.n, flag]));
 	const parts: { readonly key: string; readonly title: string; readonly build: () => HTMLElement }[] = [];
 	const linked = (build: () => HTMLElement) => () => {
 		const built = build();
-		linkSourceMarks(built, sources);
+		linkSourceMarks(built, sources, flags);
 		return built;
 	};
 
@@ -262,7 +310,12 @@ export function buildPostPage(input: PostPageInput): PostPage {
 						h(
 							"ul",
 							{ class: "po-short" },
-							shortAnswer.map((claim) => h("li", null, claim)),
+							shortAnswer.map((claim, index) =>
+								claimLine(
+									claim,
+									(standing?.flags ?? []).filter((flag) => flag.claims.includes(index)),
+								),
+							),
 						),
 					],
 				),
@@ -346,7 +399,11 @@ export function buildPostPage(input: PostPageInput): PostPage {
 			title: t("Sources"),
 			build: () =>
 				section("sources", t("Sources"), Boolean(doc.base && !sameValue(base?.sources, listed)), "", [
-					h("ol", { class: "po-srcs" }, listed.map(sourceLine)),
+					h(
+						"ol",
+						{ class: "po-srcs" },
+						listed.map((source) => sourceLine(source, flags.get(source.n))),
+					),
 				]),
 		});
 	}
@@ -369,6 +426,23 @@ export function buildPostPage(input: PostPageInput): PostPage {
 	const article = h(
 		"article",
 		{ class: "po-main", "data-report-slug": doc.slug },
+		standing && flags.size > 0
+			? h(
+					"p",
+					{ class: "po-flag" },
+					flagMark(),
+					h(
+						"span",
+						null,
+						[
+							flagCount(standing.flags, standing.claims),
+							standing.read ? t("Sources read again {day}.", { day: postDay(standing.read) }) : "",
+						]
+							.filter(Boolean)
+							.join(" "),
+					),
+				)
+			: null,
 		h("div", { class: "po-kick" }, kick),
 		h("h1", { class: "po-title" }, doc.headline),
 		doc.subtitle ? h("p", { class: `po-dek${subtitleChanged ? " is-changed" : ""}` }, doc.subtitle) : null,
@@ -391,17 +465,14 @@ export function buildPostPage(input: PostPageInput): PostPage {
 			: null,
 	);
 
-	const checked = [...sources.values()].reduce(
-		(latest, source) => (source.checked > latest ? source.checked : latest),
-		"",
-	);
-	const about: (readonly [string, string])[] = [];
+	const checked = standing?.read ?? "";
+	const about: (readonly [string, string, (HTMLElement | null)?])[] = [];
 	if (doc.date) about.push([t("Published"), postDay(doc.date)]);
 	if (themeName) about.push([t("Theme"), themeName]);
 	else if (doc.author) about.push([t("Written by"), doc.author]);
 	if (sources.size > 0) about.push([t("Sources"), String(sources.size)]);
 	if (input.basis) about.push([t("Rests on"), input.basis]);
-	if (checked) about.push([t("Checked"), postDay(checked)]);
+	if (checked) about.push([t("Checked"), postDay(checked), input.again]);
 	const related = input.related ?? [];
 	const rail = h(
 		"aside",
@@ -438,7 +509,9 @@ export function buildPostPage(input: PostPageInput): PostPage {
 					h(
 						"dl",
 						{ class: "po-meta" },
-						about.map(([label, value]) => h("div", null, h("dt", null, label), h("dd", null, value))),
+						about.map(([label, value, extra]) =>
+							h("div", null, h("dt", null, label), h("dd", null, value, extra ?? null)),
+						),
 					),
 				)
 			: null,
@@ -466,7 +539,7 @@ export function buildPostPage(input: PostPageInput): PostPage {
 		input.back ? h("button", { type: "button", class: "lib-back", ...input.back.attrs }, input.back.label) : null,
 		h("div", { class: `po${hasRail ? "" : " is-plain"}` }, article, hasRail ? rail : null),
 	);
-	pages.set(root, { sources, signal: input.signal, popover: null });
+	pages.set(root, { sources, flags, signal: input.signal, popover: null });
 	if (parts.length >= 2) watchContents(root, input.signal);
 	return { root, article, sectionTasks: parts.map((part) => part.build) };
 }
@@ -484,6 +557,7 @@ function openSource(root: HTMLElement, state: PostPageState, mark: HTMLElement):
 	const source = state.sources.get(Number(mark.dataset.src));
 	if (wasOpen || !source) return;
 	mark.classList.add("is-on");
+	const flag = state.flags.get(source.n);
 	const popover = h(
 		"div",
 		{ class: "po-srcpop", role: "note" },
@@ -492,8 +566,10 @@ function openSource(root: HTMLElement, state: PostPageState, mark: HTMLElement):
 			null,
 			source.kind ? t("Source {n} · {kind}", { n: source.n, kind: source.kind }) : t("Source {n}", { n: source.n }),
 		),
+		flag ? flagMark() : null,
 		h("b", null, `${source.publisher} · ${source.title}`),
 		h("p", null, source.backs),
+		flag ? h("p", null, flagNow(flag)) : null,
 		h("p", null, t("Opened {day}", { day: postDay(source.opened) })),
 		h("a", { href: source.url, target: "_blank", rel: "noopener noreferrer" }, source.url),
 	);

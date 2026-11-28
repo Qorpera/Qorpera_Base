@@ -816,6 +816,32 @@ export const SURFACES: Record<string, string> = {
 	"What we know so far": "Det ved vi indtil nu",
 	"Post {n}": "Indlæg {n}",
 	"checked {day}": "tjekket {day}",
+	"Source changed": "Kilde ændret",
+	"read again {day}": "læst igen {day}",
+	"Read again {day}.": "Læst igen {day}.",
+	"Sources read again {day}.": "Kilderne er læst igen {day}.",
+	"One claim no longer holds.": "Én påstand holder ikke længere.",
+	"{count} claims no longer hold.": "{count} påstande holder ikke længere.",
+	"One claim rests on a source that could not be read.": "Én påstand hviler på en kilde, der ikke kunne læses.",
+	"{count} claims rest on sources that could not be read.": "{count} påstande hviler på kilder, der ikke kunne læses.",
+	"The page now says": "Siden siger nu",
+	"The source could not be read": "Kilden kunne ikke læses",
+	"at three looks in a row.": "tre gange i træk.",
+	"Open the source": "Åbn kilden",
+	"Source {n}, changed": "Kilde {n}, ændret",
+	"Check again": "Tjek igen",
+	"Check the sources again": "Tjek kilderne igen",
+	"Read the sources of the research post “{title}” again, and tell me if anything has changed.":
+		"Læs kilderne til research-indlægget “{title}” igen, og fortæl mig, om noget har ændret sig.",
+	"One claim in this post no longer holds: the source now says “{now}”, the post says “{was}”.":
+		"Én påstand i dette indlæg holder ikke længere: kilden siger nu “{now}”, indlægget siger “{was}”.",
+	"One claim in this post rests on a source that could not be read at three looks in a row.":
+		"Én påstand i dette indlæg hviler på en kilde, der ikke kunne læses tre gange i træk.",
+	"{count} claims in this post no longer hold. The post shows what each source says now.":
+		"{count} påstande i dette indlæg holder ikke længere. Indlægget viser, hvad hver kilde siger nu.",
+	"One picture rests on a claim that no longer holds.": "Ét billede hviler på en påstand, der ikke længere holder.",
+	"{count} pictures rest on claims that no longer hold.":
+		"{count} billeder hviler på påstande, der ikke længere holder.",
 	Why: "Hvorfor",
 	"From {place} · post {n}": "Fra {place} · indlæg {n}",
 	"Source {n}": "Kilde {n}",

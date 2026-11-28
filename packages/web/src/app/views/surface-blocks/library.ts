@@ -5,8 +5,10 @@ import type { SurfacesStore } from "../../surfaces-store.ts";
 import { SVG_FILE_RE, svgDataUrl } from "./artifacts.ts";
 import { type SurfacePictures, svgText } from "./brand-mark.ts";
 import { homeEmpty, type SurfaceBlockContext, type SurfaceBlockPrepared } from "./context.ts";
+import { flagMark } from "./flag.ts";
 import { buildLibraryModel, type LibraryModel, type LibraryPost, type LibraryTheme } from "./library-model.ts";
 import { buildPostPage, postDay, postPageClick, sourcesLabel } from "./post-page.ts";
+import { askButton } from "./strategy-kit.ts";
 import type { WhyPost } from "./why.ts";
 
 const REPORT_FILE_RE = /\.report\.json$/i;
@@ -159,12 +161,21 @@ class LibraryView {
 	#card(shown: LibraryShown, post: LibraryPost): HTMLElement {
 		const where = post.themeName ?? post.doc.category;
 		const meta = [post.doc.date ? postDay(post.doc.date) : "", where].filter(Boolean).join(" · ");
-		const rests = [post.sourceCount > 0 ? sourcesLabel(post.sourceCount) : "", post.basis ?? ""]
+		const flagged = post.flags.length > 0;
+		const rests = [
+			post.sourceCount > 0 ? sourcesLabel(post.sourceCount) : "",
+			flagged && post.checked ? t("read again {day}", { day: postDay(post.checked) }) : (post.basis ?? ""),
+		]
 			.filter(Boolean)
 			.join(" · ");
 		return h(
 			"button",
-			{ type: "button", class: "lib-card", "data-act": "library-post", "data-path": post.path },
+			{
+				type: "button",
+				class: `lib-card${flagged ? " is-flagged" : ""}`,
+				"data-act": "library-post",
+				"data-path": post.path,
+			},
 			h(
 				"span",
 				{ class: "lib-card-meta" },
@@ -172,7 +183,7 @@ class LibraryView {
 				meta,
 				post.doc.changed ? h("span", { class: "studio-changed-pill" }, t("Updated")) : null,
 			),
-			h("span", { class: "lib-card-art" }, this.#cover(shown, post)),
+			h("span", { class: "lib-card-art" }, this.#cover(shown, post), flagged ? flagMark() : null),
 			h("span", { class: "lib-card-title" }, post.doc.headline),
 			rests ? h("span", { class: "lib-card-src" }, rests) : null,
 		);
@@ -219,6 +230,7 @@ class LibraryView {
 					{ class: "lib-feat-meta" },
 					post.themeName ? h("span", null, post.themeName) : null,
 					post.doc.date ? h("span", null, postDay(post.doc.date)) : null,
+					post.flags.length > 0 ? flagMark() : null,
 				),
 				h("h3", null, post.doc.headline),
 				post.doc.subtitle ? h("p", null, post.doc.subtitle) : null,
@@ -344,7 +356,11 @@ class LibraryView {
 			];
 		}
 		const claims = theme.posts.flatMap((post) =>
-			(post.claims.length ? post.claims : [post.doc.headline]).map((claim) => ({ claim, post })),
+			(post.claims.length ? post.claims : [post.doc.headline]).map((claim, index) => ({
+				claim,
+				post,
+				flagged: post.claims.length > 0 && post.flaggedClaims.includes(index),
+			})),
 		);
 		return [
 			...head,
@@ -358,19 +374,29 @@ class LibraryView {
 					h(
 						"div",
 						{ class: "lib-th-know" },
-						claims.map(({ claim, post }) =>
+						claims.map(({ claim, post, flagged }) =>
 							h(
 								"button",
-								{ type: "button", class: "lib-th-claim", "data-act": "library-post", "data-path": post.path },
+								{
+									type: "button",
+									class: `lib-th-claim${flagged ? " is-flagged" : ""}`,
+									"data-act": "library-post",
+									"data-path": post.path,
+								},
 								h("strong", null, claim),
 								h(
 									"span",
 									null,
+									flagged ? flagMark() : null,
 									[
 										t("Post {n}", { n: post.number }),
 										post.sourceCount > 0 ? sourcesLabel(post.sourceCount) : "",
 										post.basis ?? "",
-										post.checked ? t("checked {day}", { day: postDay(post.checked) }) : "",
+										post.checked
+											? flagged
+												? t("read again {day}", { day: postDay(post.checked) })
+												: t("checked {day}", { day: postDay(post.checked) })
+											: "",
 									]
 										.filter(Boolean)
 										.join(" · "),
@@ -383,6 +409,20 @@ class LibraryView {
 			),
 			...this.#grid(shown, theme.posts),
 		];
+	}
+
+	#again(shown: LibraryShown, post: LibraryPost): HTMLElement | null {
+		return askButton(
+			shown.ctx,
+			t("Check again"),
+			() => ({
+				prompt: t("Read the sources of the research post “{title}” again, and tell me if anything has changed.", {
+					title: post.doc.headline,
+				}),
+				title: t("Check the sources again"),
+			}),
+			"po-again",
+		);
 	}
 
 	#postPage(shown: LibraryShown, post: LibraryPost): HTMLElement {
@@ -400,6 +440,7 @@ class LibraryView {
 				: { label: `← ${shown.kicker}`, attrs: { "data-act": "library-front" } },
 			...(themeAttrs ? { themeAttrs } : {}),
 			...(post.basis ? { basis: post.basis } : {}),
+			again: post.sourceCount > 0 ? this.#again(shown, post) : null,
 			related: post.related.flatMap((path) => {
 				const other = shown.model.posts.find((item) => item.path === path);
 				if (!other) return [];
@@ -456,10 +497,13 @@ export class SurfaceLibraries {
 		return [...model.posts.map((post) => post.path), ...model.pictures];
 	}
 
-	post(path: string, ctx: SurfaceBlockContext): { readonly number: string; readonly title: string } | undefined {
+	post(
+		path: string,
+		ctx: SurfaceBlockContext,
+	): { readonly number: string; readonly title: string; readonly flagged: boolean } | undefined {
 		for (const model of this.#models.get(ctx)?.values() ?? []) {
 			const post = model.posts.find((item) => item.path === path);
-			if (post) return { number: post.number, title: post.doc.headline };
+			if (post) return { number: post.number, title: post.doc.headline, flagged: post.flags.length > 0 };
 		}
 		return undefined;
 	}
@@ -475,6 +519,8 @@ export class SurfaceLibraries {
 				claims: post.claims,
 				sourceCount: post.sourceCount,
 				...(post.checked ? { checked: post.checked } : {}),
+				flags: post.flags,
+				flaggedClaims: post.flaggedClaims,
 				changed: post.doc.changed,
 				home: this.#kickers.get(model) ?? t("Research"),
 			};

@@ -2,6 +2,7 @@ import {
 	compareSurfaceLibraryPosts,
 	readSurfaceLibrary,
 	type SurfaceLibraryOpen,
+	type SurfaceReportFlag,
 	surfaceLibraryThemeKey,
 } from "@qorpera/contracts";
 import { parseReportJson, type ReportDocument } from "./report-document.ts";
@@ -16,6 +17,8 @@ export interface LibraryPost {
 	readonly basis?: string;
 	readonly checked?: string;
 	readonly claims: readonly string[];
+	readonly flags: readonly SurfaceReportFlag[];
+	readonly flaggedClaims: readonly number[];
 	readonly cover?: { readonly path: string; readonly alt: string };
 	readonly related: readonly string[];
 }
@@ -87,7 +90,7 @@ export function buildLibraryModel(input: LibraryInput): LibraryModel {
 		const coverPath = evidence?.cover ? input.resolve(evidence.cover.src) : undefined;
 		if (coverPath) pictures.add(coverPath);
 		const basis = mostCommon(sources.flatMap((source) => (source.kind ? [source.kind] : [])));
-		const checked = sources.reduce((latest, source) => (source.checked > latest ? source.checked : latest), "");
+		const checked = doc.standing?.read ?? "";
 		return {
 			path: doc.path,
 			doc,
@@ -99,6 +102,8 @@ export function buildLibraryModel(input: LibraryInput): LibraryModel {
 			claims: (evidence?.shortAnswer ?? []).map((claim) =>
 				sources.length ? claim.replace(SOURCE_MARKS, "").trim() : claim,
 			),
+			flags: doc.standing?.flags ?? [],
+			flaggedClaims: doc.standing?.claims ?? [],
 			...(coverPath && evidence?.cover ? { cover: { path: coverPath, alt: evidence.cover.alt } } : {}),
 			related: (evidence?.related ?? []).flatMap((path) => {
 				const resolved = input.resolve(path);

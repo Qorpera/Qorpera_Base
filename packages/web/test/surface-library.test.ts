@@ -382,7 +382,7 @@ describe("The Research tab's library", () => {
 			"Theme" + "Hardware",
 			"Sources" + "2",
 			"Rests on" + "Maker's own page",
-			"Checked" + "Jan 12, 2026",
+			"Checked" + "Jan 12, 2026" + "Check again",
 		]);
 
 		const mark = find('.po-short .po-src[data-src="2"]')!;

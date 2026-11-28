@@ -1,0 +1,60 @@
+:root { --studio-flag: #9a6300; }
+:root[data-theme="dark"] { --studio-flag: #f2c35d; }
+
+.studio-flag-mark {
+	display: inline-flex; align-items: center; gap: 6px; height: 22px; padding: 0 9px; border-radius: 999px;
+	background: color-mix(in srgb, var(--studio-flag) 12%, var(--bg)); color: var(--studio-flag);
+	font-family: var(--font-sans); font-size: 11.5px; font-style: normal; font-weight: 700; letter-spacing: 0; line-height: 1;
+	text-transform: none; white-space: nowrap; vertical-align: middle;
+}
+.studio-flag-mark::before { content: ""; flex: none; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.studio-flag-now {
+	display: block; margin-top: 12px; padding: 11px 13px; border-radius: 10px; background: var(--bg); color: var(--text-muted);
+	font-family: var(--font-sans); font-size: 13px; font-weight: 400; line-height: 1.5;
+}
+.studio-flag-now b { color: var(--text); font-weight: 650; }
+.studio-flag-now a { color: var(--lib-brand-ink, var(--text)); font-weight: 650; text-decoration: none; white-space: nowrap; }
+.studio-flag-now a:hover { text-decoration: underline; }
+.studio-flag-now a:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; border-radius: 4px; }
+
+.lib-card.is-flagged .lib-card-art { position: relative; }
+.lib-card-art > .studio-flag-mark { position: absolute; top: 8px; left: 8px; background: var(--bg); }
+.lib-feat-meta { flex-wrap: wrap; align-items: center; }
+.lib-feat-meta > .studio-flag-mark { background: var(--lib-feat-ink); color: var(--lib-feat); }
+.lib-th-claim.is-flagged > span { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+
+.po-flag { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; margin: 0 0 18px; color: var(--text-muted); font-size: 13.5px; }
+.po-flag-was {
+	background: none; color: inherit; text-decoration: underline wavy var(--studio-flag); text-decoration-thickness: 1.5px;
+	text-underline-offset: 4px;
+}
+.po-page .po-src.is-flagged { background: color-mix(in srgb, var(--studio-flag) 16%, var(--bg)); color: var(--studio-flag); }
+.po-page .po-src.is-flagged:is(:hover, .is-on) { background: var(--studio-flag); color: var(--bg); }
+.po-srcs-flag { display: grid; justify-items: start; gap: 0; margin: 8px 0 0; }
+.po-srcs-flag > .studio-flag-now { margin-top: 8px; padding: 0; background: none; }
+.po-srcs .po-srcs-flag a { display: inline; margin: 0; font-size: inherit; overflow-wrap: normal; }
+.po-srcpop > .studio-flag-mark { justify-self: start; }
+.po-srcpop .studio-flag-now { margin: 0; padding: 0; background: none; }
+.po-again {
+	display: block; height: auto; margin-top: 2px; padding: 0; border: 0; border-radius: 4px; background: none; color: var(--lib-brand-ink);
+	font: inherit; font-weight: 650; cursor: default;
+}
+.po-again .icon { display: none; }
+.po-again:hover:not(:disabled) { border: 0; background: none; text-decoration: underline; text-underline-offset: 3px; }
+.po-again:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+.po-again:disabled { opacity: 0.55; }
+
+.studio-why-pill.is-flagged { gap: 7px; }
+.studio-why-pill.is-flagged::after { content: ""; flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--studio-flag); }
+.studio-why-pill.is-flagged.is-on::after { background: color-mix(in srgb, var(--studio-flag) 70%, var(--on-primary)); }
+.studio-why-pop > .studio-flag-mark { background: var(--bg); }
+
+.tks-sub > .studio-flag-mark { margin-right: 4px; }
+.tks-from { align-items: center; }
+
+@media (forced-colors: active) {
+	.studio-flag-mark { border: 1px solid CanvasText; background: Canvas; color: CanvasText; }
+	.po-flag-was { text-decoration-color: CanvasText; }
+	.studio-why-pill.is-flagged::after { background: CanvasText; }
+	.studio-why-pill.is-flagged.is-on::after { background: HighlightText; }
+}

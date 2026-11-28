@@ -1,7 +1,8 @@
-import { surfaceWhyPost } from "@qorpera/contracts";
+import { type SurfaceReportFlag, surfaceWhyPost } from "@qorpera/contracts";
 import { h } from "../../../ui/dom.ts";
 import { t } from "../../../ui/preferences.ts";
 import type { SurfaceBlockContext } from "./context.ts";
+import { flagDoubt, flagMark } from "./flag.ts";
 import { postDay, sourcesLabel } from "./post-page.ts";
 
 export interface WhyPost {
@@ -11,6 +12,8 @@ export interface WhyPost {
 	readonly claims: readonly string[];
 	readonly sourceCount: number;
 	readonly checked?: string;
+	readonly flags: readonly SurfaceReportFlag[];
+	readonly flaggedClaims: readonly number[];
 	readonly changed: boolean;
 	readonly home: string;
 }
@@ -35,6 +38,13 @@ const REOPEN_EVERY_MS = 50;
 type WhyFocus = "pill" | "read" | null;
 
 function evidence(post: WhyPost): string {
+	if (post.flags.length > 0)
+		return [
+			flagDoubt(post.flags, post.flaggedClaims),
+			post.checked ? t("Read again {day}.", { day: postDay(post.checked) }) : "",
+		]
+			.filter(Boolean)
+			.join(" ");
 	const rests = [
 		post.sourceCount > 0 ? sourcesLabel(post.sourceCount) : "",
 		post.checked ? t("checked {day}", { day: postDay(post.checked) }) : "",
@@ -90,9 +100,16 @@ export class SurfaceWhys {
 		this.#made += 1;
 		const key = `${at}|${post.path}`;
 		const id = `studio-why-${this.#made}`;
+		const flagged = post.flags.length > 0;
 		const pill = h(
 			"button",
-			{ type: "button", class: "studio-why-pill", "aria-expanded": "false", "aria-controls": id },
+			{
+				type: "button",
+				class: flagged ? "studio-why-pill is-flagged" : "studio-why-pill",
+				"aria-expanded": "false",
+				"aria-controls": id,
+				...(flagged ? { "aria-label": `${t("Why")}: ${t("Source changed")}` } : {}),
+			},
 			t("Why"),
 		);
 		const wrap = h("span", { class: "studio-why", "data-why": post.path }, pill);
@@ -102,6 +119,7 @@ export class SurfaceWhys {
 				"span",
 				{ class: "studio-why-pop", id, role: "group", "aria-label": post.title },
 				h("small", null, t("From {place} · post {n}", { place: post.home, n: post.number })),
+				flagged ? flagMark() : null,
 				h("b", null, post.title),
 				post.changed ? h("span", { class: "studio-changed-pill" }, t("Updated")) : null,
 				h("span", { class: "studio-why-text" }, evidence(post)),

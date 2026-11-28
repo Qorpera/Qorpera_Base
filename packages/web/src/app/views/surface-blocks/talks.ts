@@ -21,6 +21,7 @@ import { captionHash, parseVoiceClips, type VoiceClipMeta, voiceClipMime } from 
 import { SVG_FILE_RE, svgDataUrl } from "./artifacts.ts";
 import { type SurfacePictures, svgText } from "./brand-mark.ts";
 import { homeEmpty, parseJsonObject, type SurfaceBlockContext, type SurfaceBlockPrepared } from "./context.ts";
+import { flagMark } from "./flag.ts";
 import { drawTalkPicture, type TalkTones, talkTones } from "./talk-pictures.ts";
 
 const GAP_SECONDS = 1.2;
@@ -59,6 +60,7 @@ const FOOTING_WORDS: Readonly<Record<SurfaceTalkFooting, string>> = {
 export interface TalkPostMark {
 	readonly number: string;
 	readonly title: string;
+	readonly flagged?: boolean;
 }
 
 export interface SurfaceTalksOptions {
@@ -347,6 +349,11 @@ class TalksView {
 		this.el.replaceChildren(...this.#shelf(shown));
 	}
 
+	#flagged(shown: TalksShown, source: SurfaceTalkSource): boolean {
+		const path = source.kind === "post" ? shown.ctx.companyPath(source.path) : undefined;
+		return path !== undefined && this.#options.post(path, shown.ctx)?.flagged === true;
+	}
+
 	#card(shown: TalksShown, item: TalkItem, at: number): HTMLElement {
 		const { talk } = item;
 		const pill = item.changed ? h("span", { class: "studio-changed-pill" }, t("Updated")) : null;
@@ -386,13 +393,34 @@ class TalksView {
 		]
 			.filter(Boolean)
 			.join(" · ");
+		const doubted = item.flat.filter((flat) =>
+			flat.picture.from.some((source) => this.#flagged(shown, source)),
+		).length;
 		return h(
 			"button",
-			{ type: "button", class: "tks-card", "data-act": "talks-open", "data-path": item.path },
+			{
+				type: "button",
+				class: doubted > 0 ? "tks-card is-flagged" : "tks-card",
+				"data-act": "talks-open",
+				"data-path": item.path,
+			},
 			h("span", { class: "tks-num" }, h("i", null, two(at + 1)), meta, pill),
 			h("span", { class: "tks-cover" }, cover ? this.#picture(shown, item, cover) : null),
 			h("span", { class: "tks-name" }, talk.title),
-			talk.sub ? h("span", { class: "tks-sub" }, talk.sub) : null,
+			doubted > 0
+				? h(
+						"span",
+						{ class: "tks-sub" },
+						flagMark(),
+						` ${countLabel(
+							doubted,
+							t("One picture rests on a claim that no longer holds."),
+							t("{count} pictures rest on claims that no longer hold."),
+						)}`,
+					)
+				: talk.sub
+					? h("span", { class: "tks-sub" }, talk.sub)
+					: null,
 			footBar(item.footing),
 		);
 	}
@@ -724,20 +752,23 @@ class TalksView {
 		];
 	}
 
-	#mark(shown: TalksShown, source: SurfaceTalkSource): HTMLElement {
-		if (source.kind === "yours") return h("span", { class: "is-plain" }, t("Your own words"));
-		if (source.kind === "plan") return h("span", { class: "is-plain" }, t("The plan"));
-		if (source.kind === "bet") return h("span", { class: "is-plain" }, t("Bet · {claim}", { claim: source.claim }));
+	#mark(shown: TalksShown, source: SurfaceTalkSource): HTMLElement[] {
+		if (source.kind === "yours") return [h("span", { class: "is-plain" }, t("Your own words"))];
+		if (source.kind === "plan") return [h("span", { class: "is-plain" }, t("The plan"))];
+		if (source.kind === "bet") return [h("span", { class: "is-plain" }, t("Bet · {claim}", { claim: source.claim }))];
 		if (source.kind === "unchecked")
-			return h("span", { class: "is-loose" }, t("{what} · no post has checked this", { what: source.what }));
+			return [h("span", { class: "is-loose" }, t("{what} · no post has checked this", { what: source.what }))];
 		const path = shown.ctx.companyPath(source.path);
 		const post = path ? this.#options.post(path, shown.ctx) : undefined;
-		if (!path || !post) return h("span", { class: "is-plain" }, t("A research post"));
-		return h(
-			"button",
-			{ type: "button", "data-act": "talks-post", "data-path": path },
-			`${t("Post {n}", { n: post.number })} · ${post.title} →`,
-		);
+		if (!path || !post) return [h("span", { class: "is-plain" }, t("A research post"))];
+		return [
+			h(
+				"button",
+				{ type: "button", "data-act": "talks-post", "data-path": path },
+				`${t("Post {n}", { n: post.number })} · ${post.title} →`,
+			),
+			...(post.flagged ? [flagMark()] : []),
+		];
 	}
 
 	#useVoice(playing: Playing): boolean {
@@ -762,7 +793,7 @@ class TalksView {
 		playing.art.classList.toggle("is-still", !move);
 		playing.art.replaceChildren(this.#picture(shown, item, flat.picture));
 		playing.caption.textContent = flat.picture.say;
-		playing.marks.replaceChildren(...flat.picture.from.map((source) => this.#mark(shown, source)));
+		playing.marks.replaceChildren(...flat.picture.from.flatMap((source) => this.#mark(shown, source)));
 		playing.progress.replaceChildren(h("i"));
 		playing.time.textContent = `${clock(before / 1000)} / ${clock(total / 1000)}`;
 		playing.segments.replaceChildren(
@@ -1098,7 +1129,7 @@ export class SurfaceTalks {
 						flat.picture.from.flatMap((source) => {
 							const path = source.kind === "post" ? ctx.companyPath(source.path) : undefined;
 							const post = path ? this.#options.post(path, ctx) : undefined;
-							return post ? [post.number, post.title] : [];
+							return post ? [post.number, post.title, String(post.flagged === true)] : [];
 						}),
 					),
 				];

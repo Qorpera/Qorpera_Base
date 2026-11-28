@@ -1,4 +1,9 @@
-import { parseSurfaceReportEvidence, type SurfaceReportEvidence } from "@qorpera/contracts";
+import {
+	parseSurfaceReportEvidence,
+	type SurfaceReportEvidence,
+	type SurfaceReportStanding,
+	surfaceReportStanding,
+} from "@qorpera/contracts";
 import { h } from "../../../ui/dom.ts";
 import { t } from "../../../ui/preferences.ts";
 
@@ -88,6 +93,7 @@ export interface ReportDocument {
 	readonly keyMetrics: readonly ReportMetric[];
 	readonly sections: readonly ReportSection[];
 	readonly evidence?: SurfaceReportEvidence;
+	readonly standing?: SurfaceReportStanding;
 	readonly changed: boolean;
 	readonly base?: ReportDocument;
 }
@@ -224,6 +230,7 @@ export function parseReportJson(path: string, content: string): Omit<ReportDocum
 		const headline = str(parsed.headline) || str(parsed.title);
 		if (!headline) return undefined;
 		const evidence = readEvidence(parsed, path);
+		const standing = evidence?.sources?.length ? surfaceReportStanding(parsed, evidence) : undefined;
 		const keyMetrics: ReportMetric[] = Array.isArray(parsed.keyMetrics)
 			? parsed.keyMetrics.filter(isRecord).map((metric) => ({
 					label: str(metric.label),
@@ -255,6 +262,7 @@ export function parseReportJson(path: string, content: string): Omit<ReportDocum
 			keyMetrics,
 			sections,
 			...(evidence ? { evidence } : {}),
+			...(standing ? { standing } : {}),
 		};
 	} catch {
 		return undefined;
