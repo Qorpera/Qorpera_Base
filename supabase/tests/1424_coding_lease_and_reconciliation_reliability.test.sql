@@ -213,6 +213,33 @@ begin
 
 	perform pg_temp.clrr_as(v_owner);
 	set local role authenticated;
+	v_sess_1 := (public.qorpera_start_surface_session(v_surface, 'Unclaimed timeout ceiling', 'Unclaimed') ->> 'id')::uuid;
+	reset role;
+
+	v_claimed := pg_temp.clrr_service($q$select public.qorpera_surface_claim_pending_jobs_for_lane(16, 'sessions')$q$);
+	select (elem ->> 'leaseToken')::uuid into strict v_lease
+	from jsonb_array_elements(v_claimed -> 'sessions') elem where (elem ->> 'sessionId')::uuid = v_sess_1;
+	v_worker_2 := (pg_temp.clrr_service(format('select public.qorpera_surface_enqueue_session_run(%L, %L)', v_sess_1, v_lease)) ->> 'workerId')::uuid;
+
+	update public.qorpera_surface_sessions
+	set retry_count = 1, lease_expires_at = clock_timestamp() - interval '5 minutes'
+	where id = v_sess_1;
+	update public.qorpera_coding_sessions
+	set phase = 'queued', lease_owner = null, lease_token = null, lease_until = null,
+		created_at = clock_timestamp() - interval '35 minutes',
+		updated_at = clock_timestamp() - interval '35 minutes'
+	where worker_id = v_worker_2;
+
+	perform public.qorpera_surface_expire_coding_sessions(clock_timestamp(), 16);
+	perform pg_temp.clrr_assert(
+		(select state = 'failed' and retry_count = 1 from public.qorpera_surface_sessions where id = v_sess_1),
+		'unclaimed queued timeout at retry_count=1 marks session failed without taking a second retry'
+	);
+
+	update public.qorpera_surface_sessions set state = 'discarded', lease_token = null, lease_expires_at = null where id = v_sess_1;
+
+	perform pg_temp.clrr_as(v_owner);
+	set local role authenticated;
 	v_sess_2 := (public.qorpera_start_surface_session(v_surface, 'Reconcile test', 'Reconcile') ->> 'id')::uuid;
 	reset role;
 	v_c1 := (public.qorpera_record_surface_change(
