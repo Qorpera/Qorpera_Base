@@ -544,6 +544,7 @@ export async function buildAppImageWithScript(
 				PATH: process.env.PATH ?? "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
 				...(input.dockerfile ? { QORPERA_DOCKERFILE: input.dockerfile } : {}),
 				QORPERA_APP_PORT: String(input.port),
+				QORPERA_BUILDAH_CACHE_SCOPE: input.target.companyId,
 			},
 		}),
 	);

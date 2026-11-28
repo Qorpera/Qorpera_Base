@@ -190,18 +190,58 @@ if command -v buildah >/dev/null 2>&1 && [ "$USE_RAILPACK" = "0" ]; then
 		exit 5
 	fi
 
-	STORAGE_ROOT="${QORPERA_BUILDAH_ROOT:-${HOME}/.local/share/containers/storage}"
+	CACHE_SCOPE="${QORPERA_BUILDAH_CACHE_SCOPE:-}"
+	if [ -n "$CACHE_SCOPE" ] && [[ ! "$CACHE_SCOPE" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]; then
+		echo "Invalid buildah cache scope: $CACHE_SCOPE" >&2
+		exit 4
+	fi
+	STORAGE_SCOPES_DIR=""
+	if [ -n "${QORPERA_BUILDAH_ROOT:-}" ]; then
+		STORAGE_ROOT="$QORPERA_BUILDAH_ROOT"
+	elif [ -n "$CACHE_SCOPE" ]; then
+		STORAGE_SCOPES_DIR="${HOME}/.local/share/containers/storage-scopes"
+		STORAGE_ROOT="${STORAGE_SCOPES_DIR}/${CACHE_SCOPE}"
+	else
+		STORAGE_ROOT="${HOME}/.local/share/containers/storage"
+	fi
 	mkdir -p "$STORAGE_ROOT" "${HOME}/.config/containers" "${WORK_DIR}/run"
+
 	BUILDAH_ARGS=(
 		--root "$STORAGE_ROOT"
 		--runroot "${WORK_DIR}/run"
 		--storage-driver overlay
 		--storage-opt overlay.ignore_chown_errors=true
 	)
+	if [ -n "${QORPERA_BUILDAH_LAYERS+x}" ]; then
+		BUILDAH_LAYERS="$QORPERA_BUILDAH_LAYERS"
+	elif [ -n "$CACHE_SCOPE" ] && [ -z "${QORPERA_BUILDAH_ROOT:-}" ]; then
+		BUILDAH_LAYERS="1"
+	else
+		BUILDAH_LAYERS="0"
+	fi
+	BUILDAH_BUD_ARGS=(
+		--isolation=oci
+		"--network=${BUILDAH_NET}"
+		--build-arg "PORT=${APP_PORT}"
+	)
+	if [ "$BUILDAH_LAYERS" != "0" ]; then
+		BUILDAH_BUD_ARGS+=(--layers)
+	fi
+
+	HAVE_FLOCK="0"
+	LOCK_FILE="${STORAGE_ROOT}/.buildah.lock"
+	if command -v flock >/dev/null 2>&1; then
+		HAVE_FLOCK="1"
+		exec 9>"$LOCK_FILE"
+		flock -s 9
+		if [ ! -d "$STORAGE_ROOT" ]; then
+			mkdir -p "$STORAGE_ROOT"
+		fi
+	fi
+	touch "${STORAGE_ROOT}/.last-used" 2>/dev/null || true
+
 	timeout --kill-after=30s "$BUILD_TIMEOUT_SEC" buildah "${BUILDAH_ARGS[@]}" bud \
-		--isolation=oci \
-		"--network=${BUILDAH_NET}" \
-		--build-arg "PORT=${APP_PORT}" \
+		"${BUILDAH_BUD_ARGS[@]}" \
 		-f "$DOCKERFILE_PATH" \
 		-t "$IMAGE_TAG" \
 		"$SOURCE_DIR" >&2
@@ -222,7 +262,81 @@ if command -v buildah >/dev/null 2>&1 && [ "$USE_RAILPACK" = "0" ]; then
 	DIGEST_FILE="${WORK_DIR}/digest"
 	timeout --kill-after=30s "$PUSH_TIMEOUT_SEC" buildah "${BUILDAH_ARGS[@]}" push "${PUSH_ARGS[@]}" --digestfile "$DIGEST_FILE" "$IMAGE_TAG" "docker://${IMAGE_TAG}" >&2
 	DIGEST="$(tr -d '[:space:]' <"$DIGEST_FILE")"
-	buildah "${BUILDAH_ARGS[@]}" rmi "$IMAGE_TAG" >/dev/null 2>&1 || true
+
+	if [ "$BUILDAH_LAYERS" != "0" ]; then
+		CACHE_TAG="${IMAGE_REPO}:build-cache"
+		buildah "${BUILDAH_ARGS[@]}" tag "$IMAGE_TAG" "$CACHE_TAG" >/dev/null 2>&1 || true
+		buildah "${BUILDAH_ARGS[@]}" rmi "$IMAGE_TAG" >/dev/null 2>&1 || true
+		if [ "$HAVE_FLOCK" = "1" ]; then
+			flock -u 9 || true
+			if flock -n -x 9; then
+				CACHE_MAX_REPOS="${QORPERA_BUILDAH_CACHE_MAX_REPOS:-8}"
+				if [[ "$CACHE_MAX_REPOS" =~ ^[1-9][0-9]*$ ]]; then
+					mapfile -t OLD_CACHE_TAGS < <(
+						buildah "${BUILDAH_ARGS[@]}" images --format '{{.CreatedAtRaw}}\t{{.Name}}:{{.Tag}}' 2>/dev/null \
+							| awk -F '\t' '$2 ~ /:build-cache$/ {print}' \
+							| sort -r \
+							| awk -F '\t' -v keep="$CACHE_MAX_REPOS" 'NR > keep {print $2}'
+					)
+					for old_tag in "${OLD_CACHE_TAGS[@]}"; do
+						[ -n "$old_tag" ] && buildah "${BUILDAH_ARGS[@]}" rmi "$old_tag" >/dev/null 2>&1 || true
+					done
+				fi
+				buildah "${BUILDAH_ARGS[@]}" rmi --prune >/dev/null 2>&1 || true
+			fi
+			exec 9>&-
+		fi
+		if [ -n "$STORAGE_SCOPES_DIR" ] && command -v flock >/dev/null 2>&1; then
+			MAX_SCOPES="${QORPERA_BUILDAH_MAX_SCOPES:-24}"
+			SCOPE_MIN_AGE_SEC="${QORPERA_BUILDAH_SCOPE_MIN_AGE_SEC:-3600}"
+			if [[ "$MAX_SCOPES" =~ ^[1-9][0-9]*$ ]] && [[ "$SCOPE_MIN_AGE_SEC" =~ ^[0-9]+$ ]]; then
+				NOW_EPOCH="$(date +%s)"
+				mapfile -t STALE_SCOPES < <(
+					for scope_dir in "${STORAGE_SCOPES_DIR}"/*; do
+						[ -d "$scope_dir" ] || continue
+						[ "$scope_dir" = "$STORAGE_ROOT" ] && continue
+						marker="${scope_dir}/.last-used"
+						if [ -e "$marker" ]; then
+							mtime="$(stat -c %Y "$marker" 2>/dev/null || echo 0)"
+						else
+							mtime="$(stat -c %Y "$scope_dir" 2>/dev/null || echo 0)"
+						fi
+						if [ $((NOW_EPOCH - mtime)) -lt "$SCOPE_MIN_AGE_SEC" ]; then
+							continue
+						fi
+						printf '%s\t%s\n' "$mtime" "$scope_dir"
+					done | sort -rn | awk -F '\t' -v keep="$((MAX_SCOPES - 1))" 'NR > keep {print $2}'
+				)
+				for stale_dir in "${STALE_SCOPES[@]}"; do
+					[ -d "$stale_dir" ] || continue
+					PRUNE_RUN="${WORK_DIR}/prune-run"
+					mkdir -p "$PRUNE_RUN"
+					(
+						exec 8>"${stale_dir}/.buildah.lock"
+						if flock -n -x 8; then
+							marker="${stale_dir}/.last-used"
+							if [ -e "$marker" ]; then
+								cur_mtime="$(stat -c %Y "$marker" 2>/dev/null || echo 0)"
+							else
+								cur_mtime="$(stat -c %Y "$stale_dir" 2>/dev/null || echo 0)"
+							fi
+							cur_now="$(date +%s)"
+							if [ $((cur_now - cur_mtime)) -ge "$SCOPE_MIN_AGE_SEC" ]; then
+								buildah --root "$stale_dir" --runroot "$PRUNE_RUN" --storage-driver overlay --storage-opt overlay.ignore_chown_errors=true rmi --all --force >/dev/null 2>&1 || true
+								buildah unshare rm -rf "$stale_dir" >/dev/null 2>&1 || rm -rf "$stale_dir" >/dev/null 2>&1 || true
+							fi
+						fi
+					) || true
+					rm -rf "$PRUNE_RUN"
+				done
+			fi
+		fi
+	else
+		buildah "${BUILDAH_ARGS[@]}" rmi "$IMAGE_TAG" >/dev/null 2>&1 || true
+		if [ "$HAVE_FLOCK" = "1" ]; then
+			exec 9>&-
+		fi
+	fi
 	DIGEST_REF="${IMAGE_REPO}@${DIGEST}"
 elif command -v docker >/dev/null 2>&1; then
 	if [ "$USE_RAILPACK" = "1" ]; then
