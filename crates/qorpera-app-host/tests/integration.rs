@@ -1512,7 +1512,7 @@ async fn lxd_driver_imports_oci_image_from_registry_and_caches_by_alias() {
     use hyper::body::Incoming;
     use hyper::service::service_fn;
     use hyper_util::rt::TokioIo;
-    use qorpera_app_host::oci::{sha256_hex, OciImportConfig};
+    use qorpera_app_host::oci::{gc_unused_oci_images, sha256_hex, OciImportConfig, OciImportLocks};
 
     let tmp_root = std::env::temp_dir().join(format!(
         "qorpera-oci-e2e-{}-{}",
@@ -1975,6 +1975,17 @@ async fn lxd_driver_imports_oci_image_from_registry_and_caches_by_alias() {
 
     driver.delete("dep-oci-1").await.unwrap();
     assert!(deleted_images.lock().unwrap().is_empty());
+
+    let pin_locks = OciImportLocks::new();
+    let pin = pin_locks.pin_fingerprint(&uploaded_fp);
+    assert_eq!(
+        gc_unused_oci_images(&sock_path, "qorpera-web-apps", &pin_locks)
+            .await
+            .unwrap(),
+        0
+    );
+    drop(pin);
+
     driver.delete("dep-oci-2").await.unwrap();
     assert_eq!(*deleted_images.lock().unwrap(), vec![uploaded_fp]);
 

@@ -55,6 +55,53 @@ install -m 0644 "$KIT_DIR/Caddyfile" /etc/qorpera-web/Caddyfile
 if [ -f "$KIT_DIR/registry-config.yml" ]; then
 	install -m 0644 "$KIT_DIR/registry-config.yml" /etc/qorpera-web/registry-config.yml
 fi
+if [ ! -f /etc/qorpera-web/registry.htpasswd ]; then
+	REG_PASS=""
+	if command -v openssl >/dev/null 2>&1; then
+		REG_PASS="$(openssl rand -hex 24)"
+	fi
+	if [ -n "$REG_PASS" ] && command -v htpasswd >/dev/null 2>&1; then
+		(
+			umask 077
+			printf '%s\n' "$REG_PASS" | htpasswd -Bci /etc/qorpera-web/registry.htpasswd qorpera-web-builder >/dev/null
+			printf 'qorpera-web-builder:%s\n' "$REG_PASS" >/etc/qorpera-web/registry-pull.auth
+			printf 'qorpera-web-builder:%s\n' "$REG_PASS" >/etc/qorpera-web/registry-push.auth
+		)
+		chown root:qorpera-web /etc/qorpera-web/registry.htpasswd
+		chmod 0640 /etc/qorpera-web/registry.htpasswd
+		chown qorpera-apphost:qorpera-apphost /etc/qorpera-web/registry-pull.auth
+		chmod 0400 /etc/qorpera-web/registry-pull.auth
+		if id -u qorpera-coding-executor >/dev/null 2>&1; then
+			chown qorpera-coding-executor:qorpera-coding-executor /etc/qorpera-web/registry-push.auth
+			chmod 0400 /etc/qorpera-web/registry-push.auth
+		fi
+	elif [ -n "$REG_PASS" ] && command -v python3 >/dev/null 2>&1 && python3 -c 'import bcrypt' >/dev/null 2>&1; then
+		(
+			umask 077
+			REG_PASS="$REG_PASS" python3 -c '
+import bcrypt, os
+pw = os.environ["REG_PASS"].encode()
+h = bcrypt.hashpw(pw, bcrypt.gensalt(rounds=10)).decode()
+with open("/etc/qorpera-web/registry.htpasswd", "w") as f:
+    f.write(f"qorpera-web-builder:{h}\n")
+with open("/etc/qorpera-web/registry-pull.auth", "w") as f:
+    f.write(f"qorpera-web-builder:{os.environ[\"REG_PASS\"]}\n")
+with open("/etc/qorpera-web/registry-push.auth", "w") as f:
+    f.write(f"qorpera-web-builder:{os.environ[\"REG_PASS\"]}\n")
+'
+		)
+		chown root:qorpera-web /etc/qorpera-web/registry.htpasswd
+		chmod 0640 /etc/qorpera-web/registry.htpasswd
+		chown qorpera-apphost:qorpera-apphost /etc/qorpera-web/registry-pull.auth
+		chmod 0400 /etc/qorpera-web/registry-pull.auth
+		if id -u qorpera-coding-executor >/dev/null 2>&1; then
+			chown qorpera-coding-executor:qorpera-coding-executor /etc/qorpera-web/registry-push.auth
+			chmod 0400 /etc/qorpera-web/registry-push.auth
+		fi
+	else
+		echo "Warning: /etc/qorpera-web/registry.htpasswd missing and neither htpasswd nor python3-bcrypt is installed." >&2
+	fi
+fi
 if ! command -v docker-registry >/dev/null 2>&1; then
 	echo "Warning: /usr/bin/docker-registry not found; install package docker-registry before starting qorpera-web-registry." >&2
 fi
@@ -97,6 +144,10 @@ install -m 0644 "$KIT_DIR/qorpera-app-host.service" /etc/systemd/system/qorpera-
 install -m 0644 "$KIT_DIR/qorpera-web-caddy.service" /etc/systemd/system/qorpera-web-caddy.service
 if [ -f "$KIT_DIR/qorpera-web-registry.service" ]; then
 	install -m 0644 "$KIT_DIR/qorpera-web-registry.service" /etc/systemd/system/qorpera-web-registry.service
+fi
+if [ -f "$KIT_DIR/qorpera-coding-executor-web-hosting.conf" ]; then
+	install -d -m 0755 /etc/systemd/system/qorpera-coding-executor.service.d
+	install -m 0644 "$KIT_DIR/qorpera-coding-executor-web-hosting.conf" /etc/systemd/system/qorpera-coding-executor.service.d/96-web-hosting-buildah.conf
 fi
 
 if [ ! -f /etc/qorpera-web/edge.env ]; then

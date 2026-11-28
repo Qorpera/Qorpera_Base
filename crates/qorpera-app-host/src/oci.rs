@@ -46,7 +46,26 @@ impl Default for OciImportConfig {
 #[derive(Default)]
 pub struct OciImportLocks {
     by_alias: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    gc_lock: Arc<tokio::sync::Mutex<()>>,
+    gc_lock: Arc<tokio::sync::RwLock<()>>,
+    pinned_fingerprints: Arc<Mutex<HashMap<String, usize>>>,
+}
+
+pub struct OciFingerprintPin {
+    fingerprint: String,
+    pinned: Arc<Mutex<HashMap<String, usize>>>,
+}
+
+impl Drop for OciFingerprintPin {
+    fn drop(&mut self) {
+        let mut guard = self.pinned.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = guard.get_mut(&self.fingerprint) {
+            if *count <= 1 {
+                guard.remove(&self.fingerprint);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
 }
 
 impl OciImportLocks {
@@ -63,6 +82,20 @@ impl OciImportLocks {
         )
     }
 
+    pub fn pin_fingerprint(&self, fingerprint: &str) -> OciFingerprintPin {
+        let mut guard = self.pinned_fingerprints.lock().unwrap_or_else(|e| e.into_inner());
+        *guard.entry(fingerprint.to_string()).or_insert(0) += 1;
+        OciFingerprintPin {
+            fingerprint: fingerprint.to_string(),
+            pinned: Arc::clone(&self.pinned_fingerprints),
+        }
+    }
+
+    fn pinned_set(&self) -> HashSet<String> {
+        let guard = self.pinned_fingerprints.lock().unwrap_or_else(|e| e.into_inner());
+        guard.keys().cloned().collect()
+    }
+
     fn active_aliases(&self) -> HashSet<String> {
         let guard = self.by_alias.lock().unwrap_or_else(|e| e.into_inner());
         guard
@@ -72,7 +105,7 @@ impl OciImportLocks {
             .collect()
     }
 
-    fn gc_mutex(&self) -> Arc<tokio::sync::Mutex<()>> {
+    fn gc_rwlock(&self) -> Arc<tokio::sync::RwLock<()>> {
         Arc::clone(&self.gc_lock)
     }
 }
@@ -752,8 +785,8 @@ pub async fn gc_unused_oci_images(
     project: &str,
     locks: &OciImportLocks,
 ) -> Result<usize, String> {
-    let gc_mutex = locks.gc_mutex();
-    let _gc_guard = gc_mutex.lock().await;
+    let gc_rwlock = locks.gc_rwlock();
+    let _gc_guard = gc_rwlock.write().await;
 
     let aliases_path = lxd_project_path_with_query("/1.0/images/aliases", project, "recursion=1");
     let (a_status, a_env) =
@@ -788,6 +821,7 @@ pub async fn gc_unused_oci_images(
     }
 
     let in_flight = locks.active_aliases();
+    let pinned = locks.pinned_set();
     let mut fp_to_aliases: HashMap<String, Vec<String>> = HashMap::new();
     for entry in alias_list {
         let Some(name) = entry.get("name").and_then(|v| v.as_str()) else {
@@ -807,7 +841,7 @@ pub async fn gc_unused_oci_images(
 
     let mut deleted = 0usize;
     for (fp, aliases) in fp_to_aliases {
-        if referenced.contains(&fp) || aliases.iter().any(|a| in_flight.contains(a)) {
+        if referenced.contains(&fp) || pinned.contains(&fp) || aliases.iter().any(|a| in_flight.contains(a)) {
             continue;
         }
         let img_del_path = lxd_project_path(&format!("/1.0/images/{fp}"), project);
@@ -1429,40 +1463,53 @@ fn apply_virtual_layer(
         if matches!(rec.entry_type, b'3' | b'4') {
             continue;
         }
+        if rec.entry_type == b'S' {
+            return Err(format!("oci_tar_unsupported_sparse: {norm}"));
+        }
+        let normalized_type = if rec.entry_type == b'7' { b'0' } else { rec.entry_type };
+        if !matches!(normalized_type, b'0' | b'1' | b'2' | b'5' | b'6') {
+            return Err(format!("oci_tar_unsupported_entry_type: {normalized_type}"));
+        }
         let resolved = resolve_virtual_path(entries, &norm, false)?;
         if resolved.is_empty() {
             continue;
         }
 
         let mut linkname = rec.linkname.clone();
-        if rec.entry_type == b'1' {
+        let mut hardlink_fallback_payload = VirtualPayload::None;
+        if normalized_type == b'1' {
             if let Some(norm_link) = normalize_tar_path(&rec.linkname)? {
                 linkname = resolve_virtual_path(entries, &norm_link, false)?;
+                if let Some(target_entry) = entries.get(&linkname) {
+                    hardlink_fallback_payload = target_entry.payload.clone();
+                }
             } else {
                 return Err(format!("oci_tar_invalid_hardlink: {}", rec.linkname));
             }
         }
 
         if let Some(existing) = entries.get(&resolved) {
-            if existing.is_dir() && rec.entry_type != b'5' {
+            if existing.is_dir() && normalized_type != b'5' {
                 remove_virtual_subtree(entries, &resolved);
             }
         }
 
         ensure_virtual_parent_dirs(entries, &resolved, rec.mtime);
-        let payload = if rec.entry_type == b'0' {
+        let payload = if normalized_type == b'0' {
             VirtualPayload::LayerFile {
                 layer_idx,
                 offset: rec.data_offset,
                 size: rec.size,
             }
+        } else if normalized_type == b'1' {
+            hardlink_fallback_payload
         } else {
             VirtualPayload::None
         };
         entries.insert(
             resolved,
             VirtualEntry {
-                entry_type: rec.entry_type,
+                entry_type: normalized_type,
                 mode: rec.mode,
                 uid: rec.uid,
                 gid: rec.gid,
@@ -1779,35 +1826,38 @@ fn assemble_lxd_tarball_with_limit(
     }
     let mut copy_buf = vec![0u8; 64 * 1024];
 
-    for (rel_path, entry) in &entries {
-        let tar_entry_path = if entry.is_dir() {
+    let mut emit_entry = |rel_path: &str,
+                          entry: &VirtualEntry,
+                          emit_type: u8,
+                          emit_linkname: &str,
+                          emit_payload: &VirtualPayload|
+     -> Result<(), String> {
+        let tar_entry_path = if emit_type == b'5' {
             format!("rootfs/{rel_path}/")
         } else {
             format!("rootfs/{rel_path}")
         };
-        let tar_linkname = if entry.entry_type == b'1' {
-            format!("rootfs/{}", entry.linkname)
-        } else {
-            entry.linkname.clone()
+        let size = match emit_payload {
+            VirtualPayload::None => 0,
+            VirtualPayload::LayerFile { size, .. } => *size,
+            VirtualPayload::Inline(b) => b.len() as u64,
         };
-        let size = entry.size();
         write_raw_tar_entry(
             &mut writer,
             &tar_entry_path,
-            entry.entry_type,
+            emit_type,
             entry.mode,
             entry.uid,
             entry.gid,
             size,
             entry.mtime,
-            &tar_linkname,
+            emit_linkname,
             &entry.uname,
             &entry.gname,
             &mut write_budget,
         )?;
-
-        match &entry.payload {
-            VirtualPayload::None => {}
+        match emit_payload {
+            VirtualPayload::None => Ok(()),
             VirtualPayload::Inline(bytes) => {
                 if (bytes.len() as u64) > write_budget {
                     return Err("oci_image_exceeds_max_uncompressed_size".to_string());
@@ -1816,7 +1866,7 @@ fn assemble_lxd_tarball_with_limit(
                 writer
                     .write_all(bytes)
                     .map_err(|e| format!("oci_tar_write_failed: {e}"))?;
-                write_tar_padding(&mut writer, bytes.len() as u64, &mut write_budget)?;
+                write_tar_padding(&mut writer, bytes.len() as u64, &mut write_budget)
             }
             VirtualPayload::LayerFile {
                 layer_idx,
@@ -1840,8 +1890,34 @@ fn assemble_lxd_tarball_with_limit(
                         .map_err(|e| format!("oci_layer_copy_write_failed: {e}"))?;
                     left -= want as u64;
                 }
-                write_tar_padding(&mut writer, *size, &mut write_budget)?;
+                write_tar_padding(&mut writer, *size, &mut write_budget)
             }
+        }
+    };
+
+    let mut emitted_non_hardlinks: HashSet<String> = HashSet::new();
+    for (rel_path, entry) in &entries {
+        if entry.entry_type == b'1' {
+            continue;
+        }
+        emit_entry(rel_path, entry, entry.entry_type, &entry.linkname, &entry.payload)?;
+        emitted_non_hardlinks.insert(rel_path.clone());
+    }
+
+    let mut emitted_hardlinks: HashSet<String> = HashSet::new();
+    for (rel_path, entry) in &entries {
+        if entry.entry_type != b'1' {
+            continue;
+        }
+        let target_emitted = emitted_non_hardlinks.contains(&entry.linkname)
+            || emitted_hardlinks.contains(&entry.linkname);
+        if target_emitted {
+            let tar_linkname = format!("rootfs/{}", entry.linkname);
+            emit_entry(rel_path, entry, b'1', &tar_linkname, &VirtualPayload::None)?;
+            emitted_hardlinks.insert(rel_path.clone());
+        } else if !matches!(entry.payload, VirtualPayload::None) {
+            emit_entry(rel_path, entry, b'0', "", &entry.payload)?;
+            emitted_non_hardlinks.insert(rel_path.clone());
         }
     }
 
@@ -1866,7 +1942,7 @@ pub async fn ensure_oci_image_imported(
     alias_ref: &str,
     config: &OciImportConfig,
     locks: &OciImportLocks,
-) -> Result<String, String> {
+) -> Result<(String, OciFingerprintPin), String> {
     let parsed = parse_oci_ref(server, alias_ref)?;
     let init_path = config.init_binary_path.clone();
     let init_bytes = tokio::task::spawn_blocking(move || fs::read(&init_path))
@@ -1883,15 +1959,24 @@ pub async fn ensure_oci_image_imported(
         fetch_resolved_manifest(&parsed.host_port, &parsed.repo, &parsed.reference, auth).await?;
     let lxd_alias = compute_oci_cache_alias(&manifest_digest_hex, &init_sha);
 
-    if let Some(fp) = lxd_lookup_alias(socket_path, project, &lxd_alias).await? {
-        return Ok(fp);
+    let gc_rwlock = locks.gc_rwlock();
+    {
+        let _gc_read = gc_rwlock.read().await;
+        if let Some(fp) = lxd_lookup_alias(socket_path, project, &lxd_alias).await? {
+            let pin = locks.pin_fingerprint(&fp);
+            return Ok((fp, pin));
+        }
     }
 
     let alias_lock = locks.lock_for(&lxd_alias);
     let _guard = alias_lock.lock().await;
 
-    if let Some(fp) = lxd_lookup_alias(socket_path, project, &lxd_alias).await? {
-        return Ok(fp);
+    {
+        let _gc_read = gc_rwlock.read().await;
+        if let Some(fp) = lxd_lookup_alias(socket_path, project, &lxd_alias).await? {
+            let pin = locks.pin_fingerprint(&fp);
+            return Ok((fp, pin));
+        }
     }
 
     let cfg_desc = manifest_doc
@@ -1952,10 +2037,15 @@ pub async fn ensure_oci_image_imported(
     .await
     .map_err(|e| format!("oci_assemble_join_failed: {e}"))??;
 
-    let fingerprint = lxd_upload_image_tar(socket_path, project, &tar_path).await?;
-    lxd_register_alias(socket_path, project, &lxd_alias, &fingerprint).await?;
+    let (fingerprint, pin) = {
+        let _gc_read = gc_rwlock.read().await;
+        let fp = lxd_upload_image_tar(socket_path, project, &tar_path).await?;
+        lxd_register_alias(socket_path, project, &lxd_alias, &fp).await?;
+        let pin = locks.pin_fingerprint(&fp);
+        (fp, pin)
+    };
     cleanup.remove_now().await;
-    Ok(fingerprint)
+    Ok((fingerprint, pin))
 }
 
 #[cfg(not(unix))]
@@ -1966,7 +2056,7 @@ pub async fn ensure_oci_image_imported(
     _alias_ref: &str,
     _config: &OciImportConfig,
     _locks: &OciImportLocks,
-) -> Result<String, String> {
+) -> Result<(String, OciFingerprintPin), String> {
     Err("oci_import_requires_unix".to_string())
 }
 
@@ -2251,5 +2341,94 @@ mod tests {
         assert!(!stale.exists());
         assert!(keep.exists());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn assemble_orders_hardlinks_after_targets_and_materializes_whited_out_targets() {
+        let work = make_temp_dir("hardlinks");
+        let l1 = work.join("l1.tar");
+        let l2 = work.join("l2.tar");
+        write_test_tar(
+            &l1,
+            &[
+                ("usr/lib/z-target.txt", b'0', 0o644, 1000, 1000, "", b"target-body"),
+                ("usr/lib-x/a-link.txt", b'1', 0o644, 1000, 1000, "usr/lib/z-target.txt", b""),
+                ("usr/bin/perl5.36.0", b'0', 0o755, 0, 0, "", b"perl-bin"),
+                ("usr/bin/perl", b'1', 0o755, 0, 0, "usr/bin/perl5.36.0", b""),
+            ],
+        );
+        write_test_tar(&l2, &[("usr/bin/.wh.perl5.36.0", b'0', 0o644, 0, 0, "", b"")]);
+
+        let out_tar = assemble_lxd_tarball_with_limit(
+            &work,
+            &[l1, l2],
+            &OciImageConfigSection::default(),
+            b"INIT",
+            MAX_UNCOMPRESSED_IMAGE_BYTES,
+        )
+        .unwrap();
+        let records = read_tar_records(&out_tar).unwrap();
+        let target_idx = records
+            .iter()
+            .position(|r| r.path == "rootfs/usr/lib/z-target.txt")
+            .unwrap();
+        let link_idx = records
+            .iter()
+            .position(|r| r.path == "rootfs/usr/lib-x/a-link.txt")
+            .unwrap();
+        assert!(target_idx < link_idx, "target must be emitted before hardlink");
+        assert_eq!(records[link_idx].entry_type, b'1');
+        assert_eq!(records[link_idx].linkname, "rootfs/usr/lib/z-target.txt");
+
+        assert!(!records.iter().any(|r| r.path == "rootfs/usr/bin/perl5.36.0"));
+        let perl = records
+            .iter()
+            .find(|r| r.path == "rootfs/usr/bin/perl")
+            .unwrap();
+        assert_eq!(perl.entry_type, b'0');
+        assert_eq!(perl.size, 8);
+        let mut f = File::open(&out_tar).unwrap();
+        f.seek(SeekFrom::Start(perl.data_offset)).unwrap();
+        let mut buf = vec![0u8; perl.size as usize];
+        f.read_exact(&mut buf).unwrap();
+        assert_eq!(buf, b"perl-bin");
+
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn assemble_handles_contiguous_files_and_rejects_sparse_records() {
+        let work = make_temp_dir("types");
+        let l1 = work.join("l1.tar");
+        write_test_tar(&l1, &[("app/contig.bin", b'7', 0o644, 0, 0, "", b"contiguous")]);
+        let out_tar = assemble_lxd_tarball_with_limit(
+            &work,
+            &[l1],
+            &OciImageConfigSection::default(),
+            b"INIT",
+            MAX_UNCOMPRESSED_IMAGE_BYTES,
+        )
+        .unwrap();
+        let records = read_tar_records(&out_tar).unwrap();
+        let contig = records
+            .iter()
+            .find(|r| r.path == "rootfs/app/contig.bin")
+            .unwrap();
+        assert_eq!(contig.entry_type, b'0');
+        assert_eq!(contig.size, 10);
+
+        let l2 = work.join("l2.tar");
+        write_test_tar(&l2, &[("app/sparse.bin", b'S', 0o644, 0, 0, "", b"")]);
+        let err = assemble_lxd_tarball_with_limit(
+            &work,
+            &[l2],
+            &OciImageConfigSection::default(),
+            b"INIT",
+            MAX_UNCOMPRESSED_IMAGE_BYTES,
+        )
+        .unwrap_err();
+        assert!(err.contains("oci_tar_unsupported_sparse"), "unexpected err: {err}");
+
+        let _ = fs::remove_dir_all(&work);
     }
 }

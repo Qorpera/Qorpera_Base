@@ -938,6 +938,7 @@ impl AppRuntimeDriver for LxdAppDriver {
                     );
 
                     let raw_source = parse_lxd_image_source(&image, oci_scheme.as_deref());
+                    let mut _fp_pin = None;
                     let resolved_source = if let Some(ref import_cfg) = oci_import {
                         if raw_source.get("protocol").and_then(|v| v.as_str()) == Some("oci") {
                             let server = raw_source
@@ -948,7 +949,7 @@ impl AppRuntimeDriver for LxdAppDriver {
                                 .get("alias")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or_default();
-                            let fp = ensure_oci_image_imported(
+                            let (fp, pin) = ensure_oci_image_imported(
                                 &socket_path,
                                 &project,
                                 server,
@@ -957,6 +958,7 @@ impl AppRuntimeDriver for LxdAppDriver {
                                 &oci_locks,
                             )
                             .await?;
+                            _fp_pin = Some(pin);
                             serde_json::json!({
                                 "type": "image",
                                 "fingerprint": fp,

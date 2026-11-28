@@ -161,13 +161,21 @@ mod dhcp_proto {
         let half = (lease_time_sec as u64) / 2;
         half.clamp(30, 86_400)
     }
+
+    pub fn renewal_retry_sleep_secs(failed_attempts: u32) -> u64 {
+        if failed_attempts <= 1 {
+            30
+        } else {
+            60
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
 mod linux_net {
     use super::dhcp_proto::{
-        build_dhcp_packet, parse_dhcp_reply, renewal_sleep_secs, DEFAULT_LEASE_TIME_SEC, DHCP_ACK,
-        DHCP_DISCOVER, DHCP_OFFER, DHCP_REQUEST,
+        build_dhcp_packet, parse_dhcp_reply, renewal_retry_sleep_secs, renewal_sleep_secs,
+        DEFAULT_LEASE_TIME_SEC, DHCP_ACK, DHCP_DISCOVER, DHCP_OFFER, DHCP_REQUEST,
     };
     use std::fs;
     use std::mem;
@@ -536,19 +544,30 @@ mod linux_net {
     fn spawn_dhcp_renewer(mac: [u8; 6], mut lease: DhcpLease) {
         let _ = std::thread::Builder::new()
             .name("dhcp-renew".to_string())
-            .spawn(move || loop {
-                std::thread::sleep(Duration::from_secs(renewal_sleep_secs(lease.lease_time_sec)));
-                let next = renew_dhcp_lease("eth0", mac, &lease)
-                    .or_else(|| obtain_dhcp_lease("eth0", mac));
-                if let Some(renewed) = next {
-                    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
-                    if fd >= 0 {
-                        apply_lease(fd, "eth0", &renewed);
-                        unsafe {
-                            libc::close(fd);
+            .spawn(move || {
+                let mut failed_attempts: u32 = 0;
+                loop {
+                    let sleep_secs = if failed_attempts == 0 {
+                        renewal_sleep_secs(lease.lease_time_sec)
+                    } else {
+                        renewal_retry_sleep_secs(failed_attempts)
+                    };
+                    std::thread::sleep(Duration::from_secs(sleep_secs));
+                    let next = renew_dhcp_lease("eth0", mac, &lease)
+                        .or_else(|| obtain_dhcp_lease("eth0", mac));
+                    if let Some(renewed) = next {
+                        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+                        if fd >= 0 {
+                            apply_lease(fd, "eth0", &renewed);
+                            unsafe {
+                                libc::close(fd);
+                            }
                         }
+                        lease = renewed;
+                        failed_attempts = 0;
+                    } else {
+                        failed_attempts = failed_attempts.saturating_add(1);
                     }
-                    lease = renewed;
                 }
             });
     }
@@ -895,6 +914,8 @@ mod tests {
         assert_eq!(parsed.lease_time_sec, Some(3600));
         assert_eq!(renewal_sleep_secs(3600), 1800);
         assert_eq!(renewal_sleep_secs(10), 30);
+        assert_eq!(renewal_retry_sleep_secs(1), 30);
+        assert_eq!(renewal_retry_sleep_secs(2), 60);
         assert!(parse_dhcp_reply(&reply, xid ^ 1).is_none());
     }
 

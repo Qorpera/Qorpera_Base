@@ -154,7 +154,15 @@ if command -v buildah >/dev/null 2>&1 && [ "$USE_RAILPACK" = "0" ]; then
 	BUILDAH_NET="${QORPERA_BUILDAH_NETWORK:-}"
 	if [ -z "$BUILDAH_NET" ]; then
 		if command -v pasta >/dev/null 2>&1; then
-			BUILDAH_NET="pasta:--no-map-gw,-T,none,-U,none"
+			DEFAULT_IF4=""
+			if command -v ip >/dev/null 2>&1; then
+				DEFAULT_IF4="$(ip -4 route show default 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i=="dev" && i<NF) {print $(i+1); exit}}' || true)"
+			fi
+			if [ -n "$DEFAULT_IF4" ] && [[ "$DEFAULT_IF4" =~ ^[A-Za-z0-9._-]+$ ]]; then
+				BUILDAH_NET="pasta:--no-map-gw,-T,none,-U,none,--outbound-if4,${DEFAULT_IF4}"
+			else
+				BUILDAH_NET="pasta:--no-map-gw,-T,none,-U,none"
+			fi
 		elif command -v slirp4netns >/dev/null 2>&1; then
 			BUILDAH_NET="slirp4netns:allow_host_loopback=false"
 		else
@@ -191,9 +199,15 @@ if command -v buildah >/dev/null 2>&1 && [ "$USE_RAILPACK" = "0" ]; then
 	esac
 	AUTH_FILE="$(resolve_registry_auth_file || true)"
 	if [ -n "$AUTH_FILE" ]; then
-		REGISTRY_CREDS="$(tr -d '\r\n' <"$AUTH_FILE")"
-		if [ -n "$REGISTRY_CREDS" ]; then
-			PUSH_ARGS+=(--creds "$REGISTRY_CREDS")
+		REGISTRY_HOST="${IMAGE_TAG%%/*}"
+		AUTH_JSON="${WORK_DIR}/registry-auth.json"
+		AUTH_B64="$(tr -d '\r\n' <"$AUTH_FILE" | base64 | tr -d '\r\n')"
+		if [ -n "$AUTH_B64" ]; then
+			(
+				umask 077
+				printf '{"auths":{"%s":{"auth":"%s"}}}\n' "$REGISTRY_HOST" "$AUTH_B64" >"$AUTH_JSON"
+			)
+			PUSH_ARGS+=(--authfile "$AUTH_JSON")
 		fi
 	fi
 	DIGEST_FILE="${WORK_DIR}/digest"

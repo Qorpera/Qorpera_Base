@@ -10,3 +10,7 @@ http:
   addr: 127.0.0.1:5000
   headers:
     X-Content-Type-Options: [nosniff]
+auth:
+  htpasswd:
+    realm: qorpera-web-registry
+    path: /etc/qorpera-web/registry.htpasswd
