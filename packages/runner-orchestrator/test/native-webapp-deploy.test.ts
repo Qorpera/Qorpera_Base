@@ -1347,12 +1347,12 @@ describe("hosted app runtime env, broker secret resolution, direct-login DB prov
 			expect(
 				invocations.some((line) => line.includes(" rmi 127.0.0.1:5000/qorpera-apps/demo:c1-abcdef123456")),
 			).toBe(true);
-			expect(
-				invocations.some((line) => line.includes(" rmi 127.0.0.1:5000/qorpera-apps/oldest:build-cache")),
-			).toBe(true);
-			expect(
-				invocations.some((line) => line.includes(" rmi 127.0.0.1:5000/qorpera-apps/newest:build-cache")),
-			).toBe(false);
+			expect(invocations.some((line) => line.includes(" rmi 127.0.0.1:5000/qorpera-apps/oldest:build-cache"))).toBe(
+				true,
+			);
+			expect(invocations.some((line) => line.includes(" rmi 127.0.0.1:5000/qorpera-apps/newest:build-cache"))).toBe(
+				false,
+			);
 			expect(invocations.some((line) => line.includes(" rmi --prune"))).toBe(true);
 			expect(invocations.some((line) => line.includes("rmi --all --force"))).toBe(true);
 			expect(existsSync(staleScopeDir)).toBe(false);

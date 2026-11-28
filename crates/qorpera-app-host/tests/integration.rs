@@ -2906,6 +2906,7 @@ async fn persists_non_secret_state_adopts_running_frozen_and_cleans_orphans_acro
         .await
         .unwrap();
     manager1.freeze_deployment("dep-frz-1").await.unwrap();
+    manager1.flush_state();
 
     let raw_state = std::fs::read_to_string(&state_file).unwrap();
     assert!(!raw_state.contains("secret-pass"));
