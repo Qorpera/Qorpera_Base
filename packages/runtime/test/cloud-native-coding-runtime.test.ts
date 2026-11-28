@@ -3266,10 +3266,62 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 			expect(mcpSockets[1]).toBe(mcpSockets[0]);
 			expect(closeCounts[0]).toBeGreaterThanOrEqual(1);
 			expect(prompts[1]).toContain("coding_finish");
+			expect(prompts[1]).toContain("Do not repeat completed work.");
+			expect(prompts[1]).not.toContain("This is the last turn of this run");
 			expect(out.providerSessionId).toContain("claude-rec-1");
 			expect(f.coding.submission).toMatchObject({ kind: "finish", headSha: "c".repeat(40), state: "submitted" });
 			expect(existsSync(loginFolders[0]!)).toBe(false);
 			expect(existsSync(mcpSockets[0]!)).toBe(false);
+
+			const fFail = fixture();
+			fFail.coding.harness = "claude-code";
+			fFail.coding.model = "claude-opus-5-5";
+			(fFail.coding as Record<string, unknown>).claude = { model: "claude-opus-5-5", effort: "high" };
+			(fFail.turn.wake.payload as Record<string, unknown>).harness = "claude-code";
+			(fFail.turn.wake.payload as Record<string, unknown>).coding = { harness: "claude-code" };
+			let failAttempt = 0;
+			const failingLaunch = vi.fn(async () => {
+				failAttempt += 1;
+				if (failAttempt === 2) throw new Error("EEXIST: scratch busy");
+				return {
+					lines: (async function* () {
+						yield JSON.stringify({
+							type: "system",
+							subtype: "init",
+							session_id: "claude-rec-fail",
+							model: "claude-opus-5-5",
+							tools: [...CLAUDE_BOX_TOOLS, "mcp__qorpera__coding_finish", "mcp__qorpera__coding_ask"],
+						});
+						yield JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "No submit." });
+					})(),
+					exited: Promise.resolve(0),
+					stderr: () => "",
+					overflowed: () => false,
+					shell: {} as ClaudeCodeBox["shell"],
+					close: vi.fn().mockResolvedValue(undefined),
+				} satisfies ClaudeCodeBox;
+			});
+			const failingRuntime = new CloudNativeCodingRuntime({
+				control: fFail.control,
+				gateway: fFail.gatewayFactory,
+				command: ["/pinned/codex"],
+				binarySha256: CLOUD_RUNTIME_NATIVE_BINARY_SHA256,
+				claude: {
+					channel: () => ({ open: vi.fn() }),
+					logins,
+					launch: failingLaunch,
+				},
+			});
+			let caught: unknown;
+			try {
+				await failingRuntime.execute(fFail.request, identityRoot, fFail.context.signal, fFail.turn);
+			} catch (error) {
+				caught = error;
+			}
+			expect(caught).toBeInstanceOf(Error);
+			expect((caught as Error).message).toBe("CODING_TURN_ENDED_WITHOUT_SUBMISSION");
+			expect((caught as Error).cause).toBeInstanceOf(Error);
+			expect(((caught as Error).cause as Error).message).toContain("CODING_CLAUDE_BOX_FAILED:");
 		} finally {
 			await rm(parent, { recursive: true, force: true });
 		}

@@ -1494,6 +1494,22 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 			read: (...input) => gateway.read(...input),
 			cancel: (...input) => gateway.cancel(...input),
 		});
+		const buildTurnCorrection = (isFinalAttempt: boolean): string => {
+			if (preparedSurface) {
+				if (isFinalAttempt) return preparedSurface.turnCorrection;
+				return preparedSurface.turnCorrection.replace(
+					/\s*This is the last turn of this run\.?$/,
+					" Do not repeat completed work.",
+				);
+			}
+			if (surfaceSession?.isInternalReconciliation) {
+				return `Your automatic reconciliation turn ended without coding_finish. Commit the clean combined resolution on this branch, call coding_record_change with the resolved range, and call coding_finish with the final headSha and a brief summary.${isFinalAttempt ? " This is the last turn of this run." : " Do not repeat completed work."}`;
+			}
+			if (surfaceSession) {
+				return `Your turn ended without coding_finish or coding_ask, so nothing of it is staged yet. For a read-only or no-change task where HEAD still equals the session's baseSha, call coding_finish with that headSha (git rev-parse HEAD) and your factual summary — no change is staged. If your deliverable is committed on the session branch, call coding_record_change for each deliverable (passing its existing changeId if revising an open change in place, if not already updated) and call coding_finish with the final headSha and a factual summary. Otherwise, only if genuinely hard-blocked, call coding_ask with what blocks you (it escalates to the Co-Founder; write in plain words, without internal harness jargon).${isFinalAttempt ? " This is the last turn of this run: if it ends without coding_finish or coding_ask, the turn fails." : " Do not repeat completed work."}`;
+			}
+			return `Your turn ended without coding_finish or coding_ask, so nothing of it is handed in. End it now, by your instructions' rules for handing in. For a read-only or no-change task where HEAD still equals the session's baseSha (no commits beyond the session base, and on GitHub with no open pull request), call coding_finish with that headSha (git rev-parse HEAD) and your factual summary — nothing will be landed or pushed. When you have a commit beyond baseSha to hand in (including an unlanded commit from an earlier turn), call coding_finish with its SHA and a factual summary that names what is left; in a repository kept in Qorpera that is only work that is whole and passes its checks, since it lands at once. Otherwise call coding_ask with what is unfinished or blocks you for the dispatching agent (in plain words, without internal harness jargon).${isFinalAttempt ? " This is the last turn of this run: if it ends without one of them, the turn fails." : " Do not repeat completed work."}`;
+		};
 		if (isClaudeTurn) {
 			const claudeHost = this.#claude as CloudCodingClaudeHost;
 			const claudeChoice = isCloudRuntimeClaudeChoice(initial.coding.claude)
@@ -1592,14 +1608,6 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 							usageMark.owed = null;
 							await flushUsage(finalUsage);
 						};
-						const claudeCorrectionPrompt = (isFinalAttempt: boolean): string =>
-							preparedSurface
-								? preparedSurface.turnCorrection
-								: surfaceSession?.isInternalReconciliation
-									? `Your automatic reconciliation turn ended without coding_finish. Commit the clean combined resolution on this branch (or if the live branch already matches the selected changes identically with nothing to change, pass the current HEAD as both parentSha and headSha), call coding_record_change with the resolved range, and call coding_finish with the final headSha and a brief summary.${isFinalAttempt ? " This is the last turn of this run." : " Do not repeat completed work."}`
-									: surfaceSession
-										? `Your turn ended without coding_finish or coding_ask, so nothing of it is staged yet. For a read-only or no-change task where HEAD still equals the session's baseSha, call coding_finish with that headSha (git rev-parse HEAD) and your factual summary — no change is staged. If your deliverable is committed on the session branch, call coding_record_change for each deliverable (passing its existing changeId if revising an open change in place, if not already updated) and call coding_finish with the final headSha and a factual summary. Otherwise, only if genuinely hard-blocked, call coding_ask with what blocks you (it escalates to the Co-Founder; write in plain words, without internal harness jargon).${isFinalAttempt ? " This is the last turn of this run: if it ends without coding_finish or coding_ask, the turn fails." : " Do not repeat completed work."}`
-										: `Your turn ended without coding_finish or coding_ask, so nothing of it is handed in. End it now, by your instructions' rules for handing in. For a read-only or no-change task where HEAD still equals the session's baseSha (no commits beyond the session base, and on GitHub with no open pull request), call coding_finish with that headSha (git rev-parse HEAD) and your factual summary — nothing will be landed or pushed. When you have a commit beyond baseSha to hand in (including an unlanded commit from an earlier turn), call coding_finish with its SHA and a factual summary that names what is left; in a repository kept in Qorpera that is only work that is whole and passes its checks, since it lands at once. Otherwise call coding_ask with what is unfinished or blocks you for the dispatching agent (in plain words, without internal harness jargon).${isFinalAttempt ? " This is the last turn of this run: if it ends without one of them, the turn fails." : " Do not repeat completed work."}`;
 						const watching = new AbortController();
 						let watch: Promise<void> | undefined;
 						try {
@@ -1665,10 +1673,11 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 							const maxRecoveryAttempts = 2;
 							let resumeSessionId: string | undefined;
 							let latestInit: ClaudeWorkerStream["init"] = null;
+							let lastRecoveryError: Error | undefined;
 							for (let attempt = 0; attempt <= maxRecoveryAttempts; attempt += 1) {
 								const isRecoveryAttempt = attempt > 0;
 								const attemptPrompt = isRecoveryAttempt
-									? claudeCorrectionPrompt(attempt === maxRecoveryAttempts)
+									? buildTurnCorrection(attempt === maxRecoveryAttempts)
 									: effectivePrompt;
 								submittedClosed = false;
 								try {
@@ -1698,8 +1707,12 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 									if (timeoutController?.signal.aborted && !signal.aborted && !run.signal.aborted)
 										throw new Error("CODING_TURN_TIMED_OUT");
 									turnSignal.throwIfAborted();
-									if (isRecoveryAttempt) break;
-									throw new Error(codingClaudeBoxFailureCode(error), { cause: error });
+									const launchErr = new Error(codingClaudeBoxFailureCode(error), { cause: error });
+									if (isRecoveryAttempt) {
+										lastRecoveryError = launchErr;
+										break;
+									}
+									throw launchErr;
 								}
 								const activeBox = box;
 								const closeOnAbort = (): void => {
@@ -1779,19 +1792,26 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 								if (stream.signedOut) throw new Error("CODING_CLAUDE_SIGNED_OUT");
 								if (stream.limit) throw new Error("CODING_CLAUDE_RATE_LIMITED");
 								if (stream.init === null) {
-									if (isRecoveryAttempt) break;
-									throw new Error(
+									const boxErr = new Error(
 										exitCode !== undefined && Number.isInteger(exitCode) && exitCode > 0 && exitCode < 256
 											? `CODING_CLAUDE_BOX_FAILED:EXIT_${exitCode}`
 											: "CODING_CLAUDE_BOX_FAILED:NO_INIT",
 									);
+									if (isRecoveryAttempt) {
+										lastRecoveryError = boxErr;
+										break;
+									}
+									throw boxErr;
 								}
 								if (stream.init.sessionId && CLAUDE_BOX_RESUME_SESSION_ID.test(stream.init.sessionId)) {
 									resumeSessionId = stream.init.sessionId;
 								}
 								if (!resumeSessionId) break;
 							}
-							throw new Error("CODING_TURN_ENDED_WITHOUT_SUBMISSION");
+							throw new Error(
+								"CODING_TURN_ENDED_WITHOUT_SUBMISSION",
+								lastRecoveryError ? { cause: lastRecoveryError } : undefined,
+							);
 						} finally {
 							watching.abort();
 							await box?.close().catch(() => undefined);
@@ -1844,16 +1864,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 			// same thread, once. A turn that still hands nothing in fails as before, below (reliability audit, 10
 			// November 2026, D8). It asks for no hand-in the instructions would not: a commit in a repository kept in
 			// Qorpera lands at once, so unfinished work there ends with coding_ask.
-			turnCorrection: async () =>
-				submitted
-					? undefined
-					: preparedSurface
-						? preparedSurface.turnCorrection
-						: surfaceSession?.isInternalReconciliation
-							? "Your automatic reconciliation turn ended without coding_finish. Commit the clean combined resolution on this branch, call coding_record_change with the resolved range, and call coding_finish with the final headSha and a brief summary. This is the last turn of this run."
-							: surfaceSession
-								? "Your turn ended without coding_finish or coding_ask, so nothing of it is staged yet. For a read-only or no-change task where HEAD still equals the session's baseSha, call coding_finish with that headSha (git rev-parse HEAD) and your factual summary — no change is staged. If your deliverable is committed on the session branch, call coding_record_change for each deliverable (passing its existing changeId if revising an open change in place, if not already updated) and call coding_finish with the final headSha and a factual summary. Otherwise, only if genuinely hard-blocked, call coding_ask with what blocks you (it escalates to the Co-Founder; write in plain words, without internal harness jargon). This is the last turn of this run: if it ends without coding_finish or coding_ask, the turn fails."
-								: "Your turn ended without coding_finish or coding_ask, so nothing of it is handed in. End it now, by your instructions' rules for handing in. For a read-only or no-change task where HEAD still equals the session's baseSha (no commits beyond the session base, and on GitHub with no open pull request), call coding_finish with that headSha (git rev-parse HEAD) and your factual summary — nothing will be landed or pushed. When you have a commit beyond baseSha to hand in (including an unlanded commit from an earlier turn), call coding_finish with its SHA and a factual summary that names what is left; in a repository kept in Qorpera that is only work that is whole and passes its checks, since it lands at once. Otherwise call coding_ask with what is unfinished or blocks you for the dispatching agent (in plain words, without internal harness jargon). This is the last turn of this run: if it ends without one of them, the turn fails.",
+			turnCorrection: async () => (submitted ? undefined : buildTurnCorrection(true)),
 			beginExecution,
 			tools: (identity, operations) => {
 				const guarded = makeGuardedGateway();

@@ -213,10 +213,10 @@ export const CLAUDE_BOX_TOOLS_KEPT_OUT = Object.freeze({
 });
 export type ClaudeBoxTool = (typeof CLAUDE_BOX_TOOLS)[number];
 
-/** Claude Code's arguments: print mode, its prompt on stdin, its stream as JSON lines, settings from the box only, and
- * the tools named, no others. */
 export const CLAUDE_BOX_RESUME_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
+/** Claude Code's arguments: print mode, its prompt on stdin, its stream as JSON lines, settings from the box only, and
+ * the tools named, no others. */
 export function claudeBoxArguments(
 	options: {
 		model?: string;
