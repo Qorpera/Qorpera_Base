@@ -17,6 +17,7 @@ import { withAbortScopes } from "./abort-scope.ts";
 import { hasChatGptPlanDirectory, hasChatGptPlanToken } from "./cloud-chatgpt-plan-image.ts";
 import {
 	CLAUDE_BOX_CODING_FOLDERS,
+	CLAUDE_BOX_RESUME_SESSION_ID,
 	CLAUDE_BOX_SYSTEM_NOTE_MAX_BYTES,
 	type ClaudeBoxConfiguration,
 	type ClaudeCodeBox,
@@ -1493,6 +1494,22 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 			read: (...input) => gateway.read(...input),
 			cancel: (...input) => gateway.cancel(...input),
 		});
+		const buildTurnCorrection = (isFinalAttempt: boolean): string => {
+			if (preparedSurface) {
+				if (isFinalAttempt) return preparedSurface.turnCorrection;
+				return preparedSurface.turnCorrection.replace(
+					/\s*This is the last turn of this run\.?$/,
+					" Do not repeat completed work.",
+				);
+			}
+			if (surfaceSession?.isInternalReconciliation) {
+				return `Your automatic reconciliation turn ended without coding_finish. Commit the clean combined resolution on this branch, call coding_record_change with the resolved range, and call coding_finish with the final headSha and a brief summary.${isFinalAttempt ? " This is the last turn of this run." : " Do not repeat completed work."}`;
+			}
+			if (surfaceSession) {
+				return `Your turn ended without coding_finish or coding_ask, so nothing of it is staged yet. For a read-only or no-change task where HEAD still equals the session's baseSha, call coding_finish with that headSha (git rev-parse HEAD) and your factual summary — no change is staged. If your deliverable is committed on the session branch, call coding_record_change for each deliverable (passing its existing changeId if revising an open change in place, if not already updated) and call coding_finish with the final headSha and a factual summary. Otherwise, only if genuinely hard-blocked, call coding_ask with what blocks you (it escalates to the Co-Founder; write in plain words, without internal harness jargon).${isFinalAttempt ? " This is the last turn of this run: if it ends without coding_finish or coding_ask, the turn fails." : " Do not repeat completed work."}`;
+			}
+			return `Your turn ended without coding_finish or coding_ask, so nothing of it is handed in. End it now, by your instructions' rules for handing in. For a read-only or no-change task where HEAD still equals the session's baseSha (no commits beyond the session base, and on GitHub with no open pull request), call coding_finish with that headSha (git rev-parse HEAD) and your factual summary — nothing will be landed or pushed. When you have a commit beyond baseSha to hand in (including an unlanded commit from an earlier turn), call coding_finish with its SHA and a factual summary that names what is left; in a repository kept in Qorpera that is only work that is whole and passes its checks, since it lands at once. Otherwise call coding_ask with what is unfinished or blocks you for the dispatching agent (in plain words, without internal harness jargon).${isFinalAttempt ? " This is the last turn of this run: if it ends without one of them, the turn fails." : " Do not repeat completed work."}`;
+		};
 		if (isClaudeTurn) {
 			const claudeHost = this.#claude as CloudCodingClaudeHost;
 			const claudeChoice = isCloudRuntimeClaudeChoice(initial.coding.claude)
@@ -1576,7 +1593,6 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 						let scratchRoot: string | undefined;
 						let mcpBridge: CloudClaudeMcpBridge | undefined;
 						let box: ClaudeCodeBox | undefined;
-						const stream = new ClaudeWorkerStream();
 						const usageMark: { at: number; owed: ClaudeLoginUsage | null } = { at: 0, owed: null };
 						const flushUsage = (usage: ClaudeLoginUsage): Promise<void> =>
 							claudeHost.recordUsage
@@ -1586,6 +1602,14 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 										CLOUD_CLAUDE_USAGE_MS,
 									).catch(() => undefined)
 								: Promise.resolve();
+						const flushOwedUsage = async (): Promise<void> => {
+							if (!usageMark.owed) return;
+							const finalUsage = usageMark.owed;
+							usageMark.owed = null;
+							await flushUsage(finalUsage);
+						};
+						const watching = new AbortController();
+						let watch: Promise<void> | undefined;
 						try {
 							try {
 								await mkdir(loginFolder, { mode: 0o700 });
@@ -1632,39 +1656,8 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 									].join("\n");
 							const systemNote = boundClaudeSystemNote(rawSystemNote, CLAUDE_BOX_SYSTEM_NOTE_MAX_BYTES);
 							const launcher = claudeHost.launch ?? launchClaudeCodeBox;
-							try {
-								box = await launcher({
-									scratchRoot,
-									login: { folder: loginFolder },
-									channel: boxChannel,
-									sessionId: scope.requestId,
-									machineId: scope.vmId,
-									homeFolders: CLAUDE_BOX_CODING_FOLDERS,
-									cwd: isSurfaceWorkspace
-										? "/company"
-										: `/company/${repositoryArea!}/worktrees/${scope.workerId}`,
-									shellBaseEnv: CODING_CLAUDE_SHELL_BASE_ENV,
-									mcp: { socketPath: mcpBridge.socketPath, serverName: CLOUD_CLAUDE_MCP_SERVER_NAME },
-									// WHY: Shared coding VMs run each session under its own Linux user; isolating CLAUDE_CODE_TMPDIR prevents /tmp/claude-<slotUid> EACCES collisions.
-									tmpDir: `/tmp/qc-${scope.workerId.replaceAll("-", "").slice(0, 12)}`,
-									prompt: effectivePrompt,
-									systemNote,
-									signal: turnSignal,
-									...(claudeChoice ? { model: claudeChoice.model, effort: claudeChoice.effort } : {}),
-									...(claudeHost.configuration ? { configuration: claudeHost.configuration } : {}),
-									...(claudeHost.proof ? { proof: claudeHost.proof } : {}),
-								});
-							} catch (error) {
-								turnSignal.throwIfAborted();
-								throw new Error(codingClaudeBoxFailureCode(error), { cause: error });
-							}
-							const closeOnAbort = (): void => {
-								void box?.close().catch(() => undefined);
-							};
-							if (turnSignal.aborted) closeOnAbort();
-							else turnSignal.addEventListener("abort", closeOnAbort, { once: true });
-							const watching = new AbortController();
-							const watch = (async () => {
+							const declaredMcpTools = mcpBridge.declaredMcpToolNames;
+							watch = (async () => {
 								const every = claudeHost.refreshMs ?? 60_000;
 								while (!watching.signal.aborted && !refresher.ended) {
 									await delay(every, undefined, { signal: watching.signal, ref: false }).catch(
@@ -1676,90 +1669,154 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 									).catch(() => undefined);
 								}
 							})();
-							let toolsWrong = false;
-							let overflowed = false;
-							let completed = false;
-							let exitCode: number | undefined;
-							const declaredMcpTools = mcpBridge.declaredMcpToolNames;
-							try {
-								for await (const line of box.lines) {
-									const hadInit = stream.init !== null;
-									const previousUsage = stream.usage;
-									stream.push(line);
-									if (stream.usage && stream.usage !== previousUsage) {
-										usageMark.owed = stream.usage;
-										if (Date.now() - usageMark.at >= CLOUD_CLAUDE_USAGE_EVERY_MS) {
-											usageMark.at = Date.now();
-											const toSend = usageMark.owed;
-											usageMark.owed = null;
-											void flushUsage(toSend);
+
+							const maxRecoveryAttempts = 2;
+							let resumeSessionId: string | undefined;
+							let latestInit: ClaudeWorkerStream["init"] = null;
+							let lastRecoveryError: Error | undefined;
+							for (let attempt = 0; attempt <= maxRecoveryAttempts; attempt += 1) {
+								const isRecoveryAttempt = attempt > 0;
+								const attemptPrompt = isRecoveryAttempt
+									? buildTurnCorrection(attempt === maxRecoveryAttempts)
+									: effectivePrompt;
+								submittedClosed = false;
+								try {
+									box = await launcher({
+										scratchRoot,
+										login: { folder: loginFolder },
+										channel: boxChannel,
+										sessionId: scope.requestId,
+										machineId: scope.vmId,
+										homeFolders: CLAUDE_BOX_CODING_FOLDERS,
+										cwd: isSurfaceWorkspace
+											? "/company"
+											: `/company/${repositoryArea!}/worktrees/${scope.workerId}`,
+										shellBaseEnv: CODING_CLAUDE_SHELL_BASE_ENV,
+										mcp: { socketPath: mcpBridge.socketPath, serverName: CLOUD_CLAUDE_MCP_SERVER_NAME },
+										// WHY: Shared coding VMs run each session under its own Linux user; isolating CLAUDE_CODE_TMPDIR prevents /tmp/claude-<slotUid> EACCES collisions.
+										tmpDir: `/tmp/qc-${scope.workerId.replaceAll("-", "").slice(0, 12)}`,
+										prompt: attemptPrompt,
+										systemNote,
+										signal: turnSignal,
+										...(resumeSessionId ? { resumeSessionId } : {}),
+										...(claudeChoice ? { model: claudeChoice.model, effort: claudeChoice.effort } : {}),
+										...(claudeHost.configuration ? { configuration: claudeHost.configuration } : {}),
+										...(claudeHost.proof ? { proof: claudeHost.proof } : {}),
+									});
+								} catch (error) {
+									if (timeoutController?.signal.aborted && !signal.aborted && !run.signal.aborted)
+										throw new Error("CODING_TURN_TIMED_OUT");
+									turnSignal.throwIfAborted();
+									const launchErr = new Error(codingClaudeBoxFailureCode(error), { cause: error });
+									if (isRecoveryAttempt) {
+										lastRecoveryError = launchErr;
+										break;
+									}
+									throw launchErr;
+								}
+								const activeBox = box;
+								const closeOnAbort = (): void => {
+									void activeBox.close().catch(() => undefined);
+								};
+								if (turnSignal.aborted) closeOnAbort();
+								else turnSignal.addEventListener("abort", closeOnAbort, { once: true });
+								const stream = new ClaudeWorkerStream();
+								let toolsWrong = false;
+								let overflowed = false;
+								let completed = false;
+								let exitCode: number | undefined;
+								try {
+									for await (const line of activeBox.lines) {
+										const hadInit = stream.init !== null;
+										const previousUsage = stream.usage;
+										stream.push(line);
+										if (stream.usage && stream.usage !== previousUsage) {
+											usageMark.owed = stream.usage;
+											if (Date.now() - usageMark.at >= CLOUD_CLAUDE_USAGE_EVERY_MS) {
+												usageMark.at = Date.now();
+												const toSend = usageMark.owed;
+												usageMark.owed = null;
+												void flushUsage(toSend);
+											}
+										}
+										if (stream.beforeInit) {
+											toolsWrong = true;
+											break;
+										}
+										if (!hadInit && stream.init && !stream.toolsAsAllowed(declaredMcpTools)) {
+											toolsWrong = true;
+											break;
+										}
+										if (submitted) {
+											stopAfterSubmit();
+											break;
 										}
 									}
-									if (stream.beforeInit) {
-										toolsWrong = true;
-										break;
+									overflowed = activeBox.overflowed?.() === true;
+									if (!toolsWrong && !overflowed && !submittedClosed) completed = true;
+								} finally {
+									turnSignal.removeEventListener("abort", closeOnAbort);
+									if (toolsWrong || submittedClosed || !completed) {
+										await activeBox.close().catch(() => undefined);
+										let exitTimer: ReturnType<typeof setTimeout> | undefined;
+										exitCode = await Promise.race([
+											activeBox.exited,
+											new Promise<undefined>((resolve) => {
+												exitTimer = setTimeout(() => resolve(undefined), 5_000);
+												exitTimer.unref();
+											}),
+										]);
+										clearTimeout(exitTimer);
+									} else {
+										exitCode = await activeBox.exited;
+										await activeBox.close().catch(() => undefined);
 									}
-									if (!hadInit && stream.init && !stream.toolsAsAllowed(declaredMcpTools)) {
-										toolsWrong = true;
-										break;
-									}
-									if (submitted) {
-										stopAfterSubmit();
-										break;
-									}
+									if (box === activeBox) box = undefined;
 								}
-								overflowed = box.overflowed?.() === true;
-								if (!toolsWrong && !overflowed && !submittedClosed) completed = true;
-							} finally {
-								turnSignal.removeEventListener("abort", closeOnAbort);
-								watching.abort();
-								if (toolsWrong || submittedClosed || !completed) {
-									await box.close().catch(() => undefined);
-									let exitTimer: ReturnType<typeof setTimeout> | undefined;
-									exitCode = await Promise.race([
-										box.exited,
-										new Promise<undefined>((resolve) => {
-											exitTimer = setTimeout(() => resolve(undefined), 5_000);
-											exitTimer.unref();
+								if (stream.init) latestInit = stream.init;
+								if (toolsWrong) throw new Error("CODING_CLAUDE_TOOLS_WRONG");
+								if (submitted) {
+									await flushOwedUsage();
+									return {
+										providerSessionId: claudeWorkerSessionId({
+											model: latestInit?.model,
+											sessionId: latestInit?.sessionId,
 										}),
-									]);
-									clearTimeout(exitTimer);
-								} else {
-									exitCode = await box.exited;
+										delivery: { messageCount: 0, finalMessageId: null },
+									};
 								}
-								await watch;
-								if (usageMark.owed) {
-									const finalUsage = usageMark.owed;
-									usageMark.owed = null;
-									await flushUsage(finalUsage);
+								if (timeoutController?.signal.aborted && !signal.aborted && !run.signal.aborted)
+									throw new Error("CODING_TURN_TIMED_OUT");
+								turnSignal.throwIfAborted();
+								if (overflowed) throw new Error("CODING_CLAUDE_OUTPUT_LIMIT");
+								if (stream.signedOut) throw new Error("CODING_CLAUDE_SIGNED_OUT");
+								if (stream.limit) throw new Error("CODING_CLAUDE_RATE_LIMITED");
+								if (stream.init === null) {
+									const boxErr = new Error(
+										exitCode !== undefined && Number.isInteger(exitCode) && exitCode > 0 && exitCode < 256
+											? `CODING_CLAUDE_BOX_FAILED:EXIT_${exitCode}`
+											: "CODING_CLAUDE_BOX_FAILED:NO_INIT",
+									);
+									if (isRecoveryAttempt) {
+										lastRecoveryError = boxErr;
+										break;
+									}
+									throw boxErr;
 								}
+								if (stream.init.sessionId && CLAUDE_BOX_RESUME_SESSION_ID.test(stream.init.sessionId)) {
+									resumeSessionId = stream.init.sessionId;
+								}
+								if (!resumeSessionId) break;
 							}
-							if (toolsWrong) throw new Error("CODING_CLAUDE_TOOLS_WRONG");
-							if (submitted) {
-								return {
-									providerSessionId: claudeWorkerSessionId({
-										model: stream.init?.model,
-										sessionId: stream.init?.sessionId,
-									}),
-									delivery: { messageCount: 0, finalMessageId: null },
-								};
-							}
-							if (timeoutController?.signal.aborted && !signal.aborted && !run.signal.aborted)
-								throw new Error("CODING_TURN_TIMED_OUT");
-							turnSignal.throwIfAborted();
-							if (overflowed) throw new Error("CODING_CLAUDE_OUTPUT_LIMIT");
-							if (stream.signedOut) throw new Error("CODING_CLAUDE_SIGNED_OUT");
-							if (stream.limit) throw new Error("CODING_CLAUDE_RATE_LIMITED");
-							if (stream.init === null) {
-								throw new Error(
-									exitCode !== undefined && Number.isInteger(exitCode) && exitCode > 0 && exitCode < 256
-										? `CODING_CLAUDE_BOX_FAILED:EXIT_${exitCode}`
-										: "CODING_CLAUDE_BOX_FAILED:NO_INIT",
-								);
-							}
-							throw new Error("CODING_TURN_ENDED_WITHOUT_SUBMISSION");
+							throw new Error(
+								"CODING_TURN_ENDED_WITHOUT_SUBMISSION",
+								lastRecoveryError ? { cause: lastRecoveryError } : undefined,
+							);
 						} finally {
+							watching.abort();
 							await box?.close().catch(() => undefined);
+							await watch;
+							await flushOwedUsage();
 							await mcpBridge?.close().catch(() => undefined);
 							await wipeClaudeLoginFolder(loginFolder).catch(() => undefined);
 							if (scratchRoot)
@@ -1807,16 +1864,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 			// same thread, once. A turn that still hands nothing in fails as before, below (reliability audit, 10
 			// November 2026, D8). It asks for no hand-in the instructions would not: a commit in a repository kept in
 			// Qorpera lands at once, so unfinished work there ends with coding_ask.
-			turnCorrection: async () =>
-				submitted
-					? undefined
-					: preparedSurface
-						? preparedSurface.turnCorrection
-						: surfaceSession?.isInternalReconciliation
-							? "Your automatic reconciliation turn ended without coding_finish. Commit the clean combined resolution on this branch, call coding_record_change with the resolved range, and call coding_finish with the final headSha and a brief summary. This is the last turn of this run."
-							: surfaceSession
-								? "Your turn ended without coding_finish or coding_ask, so nothing of it is staged yet. For a read-only or no-change task where HEAD still equals the session's baseSha, call coding_finish with that headSha (git rev-parse HEAD) and your factual summary — no change is staged. If your deliverable is committed on the session branch, call coding_record_change for each deliverable (passing its existing changeId if revising an open change in place, if not already updated) and call coding_finish with the final headSha and a factual summary. Otherwise, only if genuinely hard-blocked, call coding_ask with what blocks you (it escalates to the Co-Founder; write in plain words, without internal harness jargon). This is the last turn of this run: if it ends without coding_finish or coding_ask, the turn fails."
-								: "Your turn ended without coding_finish or coding_ask, so nothing of it is handed in. End it now, by your instructions' rules for handing in. For a read-only or no-change task where HEAD still equals the session's baseSha (no commits beyond the session base, and on GitHub with no open pull request), call coding_finish with that headSha (git rev-parse HEAD) and your factual summary — nothing will be landed or pushed. When you have a commit beyond baseSha to hand in (including an unlanded commit from an earlier turn), call coding_finish with its SHA and a factual summary that names what is left; in a repository kept in Qorpera that is only work that is whole and passes its checks, since it lands at once. Otherwise call coding_ask with what is unfinished or blocks you for the dispatching agent (in plain words, without internal harness jargon). This is the last turn of this run: if it ends without one of them, the turn fails.",
+			turnCorrection: async () => (submitted ? undefined : buildTurnCorrection(true)),
 			beginExecution,
 			tools: (identity, operations) => {
 				const guarded = makeGuardedGateway();

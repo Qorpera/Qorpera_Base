@@ -315,4 +315,53 @@ describe.skipIf(process.platform !== "linux")("the box's start", () => {
 			}
 		}
 	});
+
+	it("starts a second Claude box with --resume in the same scratchRoot and login folder after close", async () => {
+		const root = await scratch();
+		const loginFolder = join(root, "..", "claude-login");
+		await mkdir(loginFolder, { mode: 0o700 });
+		const { channel, opened, closed } = home();
+		const spawnedArgs: string[][] = [];
+		const capturingStandIn: typeof spawn = ((_command: string, args: readonly string[], options: object) => {
+			spawnedArgs.push([...args]);
+			return spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], options);
+		}) as unknown as typeof spawn;
+
+		const first = await startClaudeCodeBox(
+			{
+				configuration: CLAUDE_BOX_CONFIGURATION,
+				scratchRoot: root,
+				login: { folder: loginFolder },
+				channel,
+				sessionId: SESSION,
+				machineId: MACHINE,
+				prompt: "first attempt",
+				signal: new AbortController().signal,
+			},
+			capturingStandIn,
+		);
+		await first.close();
+
+		const second = await startClaudeCodeBox(
+			{
+				configuration: CLAUDE_BOX_CONFIGURATION,
+				scratchRoot: root,
+				login: { folder: loginFolder },
+				channel,
+				sessionId: SESSION,
+				machineId: MACHINE,
+				prompt: "second attempt",
+				resumeSessionId: "sess-relaunch-1",
+				signal: new AbortController().signal,
+			},
+			capturingStandIn,
+		);
+		await second.close();
+
+		expect(spawnedArgs).toHaveLength(2);
+		expect(spawnedArgs[0]).not.toContain("--resume");
+		expect(spawnedArgs[1]?.slice(-2)).toEqual(["--resume", "sess-relaunch-1"]);
+		expect(opened).toEqual(["sftp", "sftp"]);
+		expect(closed).toEqual(["sftp", "sftp"]);
+	});
 });
