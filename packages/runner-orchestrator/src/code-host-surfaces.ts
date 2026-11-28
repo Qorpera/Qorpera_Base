@@ -409,11 +409,6 @@ export async function cherryPickChangeUnits(
 					"CODE_HOST_CHERRY_PICK_FAILED",
 				);
 				if (!applied.ok) {
-					const headTree = await treeOfCommit(run, change.headSha, "CODE_HOST_CHERRY_PICK_FAILED");
-					if (headTree === cursorTree) {
-						landedCommits.push({ changeId: change.changeId, commitSha: cursor });
-						continue;
-					}
 					throw new CodeHostChangeConflict("CODE_HOST_CHERRY_PICK_CONFLICT", change.changeId, applied.paths);
 				}
 				if (applied.treeSha === cursorTree) {
@@ -623,11 +618,6 @@ export async function rebaseSessionChanges(
 			}
 			const applied = await applyRange(run, baseCommit, change.parentSha, change.headSha, "CODE_HOST_REBASE_FAILED");
 			if (!applied.ok) {
-				const headTree = await treeOfCommit(run, change.headSha, "CODE_HOST_REBASE_FAILED");
-				if (headTree === baseTree) {
-					rebased.push({ changeId: change.changeId, parentSha: baseCommit, headSha: baseCommit });
-					continue;
-				}
 				return {
 					status: "conflicted" as const,
 					ontoSha,
@@ -803,21 +793,19 @@ export async function composePreviewTree(
 				"CODE_HOST_PREVIEW_FAILED",
 			);
 			if (!applied.ok) {
-				const headTree = await treeOfCommit(run, input.exploration.headSha, "CODE_HOST_PREVIEW_FAILED");
-				if (headTree !== cursorTree) {
-					return {
-						status: "conflicted" as const,
-						baseSha,
-						lastCleanCommitSha: cursorCommit,
-						lastCleanTreeSha: cursorTree,
-						appliedChangeIds,
-						conflictingChangeId: input.exploration.sessionId,
-						explorationConflicted: true,
-						conflictPaths: applied.paths,
-						restored: run.restored,
-					};
-				}
-			} else if (applied.treeSha !== cursorTree) {
+				return {
+					status: "conflicted" as const,
+					baseSha,
+					lastCleanCommitSha: cursorCommit,
+					lastCleanTreeSha: cursorTree,
+					appliedChangeIds,
+					conflictingChangeId: input.exploration.sessionId,
+					explorationConflicted: true,
+					conflictPaths: applied.paths,
+					restored: run.restored,
+				};
+			}
+			if (applied.treeSha !== cursorTree) {
 				cursorTree = applied.treeSha;
 				cursorCommit = await commitTree(
 					run,
@@ -843,11 +831,6 @@ export async function composePreviewTree(
 				"CODE_HOST_PREVIEW_FAILED",
 			);
 			if (!applied.ok) {
-				const headTree = await treeOfCommit(run, change.headSha, "CODE_HOST_PREVIEW_FAILED");
-				if (headTree === cursorTree) {
-					appliedChangeIds.push(change.changeId);
-					continue;
-				}
 				return {
 					status: "conflicted" as const,
 					baseSha,

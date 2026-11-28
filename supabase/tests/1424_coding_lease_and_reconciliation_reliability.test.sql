@@ -190,6 +190,25 @@ begin
 		'second transient lease expiry automatically retries up to retry_count=2'
 	);
 
+	v_claimed := pg_temp.clrr_service($q$select public.qorpera_surface_claim_pending_jobs_for_lane(16, 'sessions')$q$);
+	select (elem ->> 'leaseToken')::uuid into strict v_lease
+	from jsonb_array_elements(v_claimed -> 'sessions') elem where (elem ->> 'sessionId')::uuid = v_sess_1;
+	v_worker_2 := (pg_temp.clrr_service(format('select public.qorpera_surface_enqueue_session_run(%L, %L)', v_sess_1, v_lease)) ->> 'workerId')::uuid;
+
+	update public.qorpera_surface_sessions
+	set lease_expires_at = clock_timestamp() - interval '5 minutes'
+	where id = v_sess_1;
+	update public.qorpera_coding_sessions
+	set phase = 'running', lease_owner = 'exec-1424', lease_token = extensions.gen_random_uuid(),
+		lease_until = clock_timestamp() - interval '5 minutes'
+	where worker_id = v_worker_2;
+
+	perform public.qorpera_surface_expire_coding_sessions(clock_timestamp(), 16);
+	perform pg_temp.clrr_assert(
+		(select state = 'failed' and retry_count = 2 from public.qorpera_surface_sessions where id = v_sess_1),
+		'third lease expiry past retry_count=2 marks session failed and stops retrying'
+	);
+
 	update public.qorpera_surface_sessions set state = 'discarded', lease_token = null, lease_expires_at = null where id = v_sess_1;
 
 	perform pg_temp.clrr_as(v_owner);
@@ -289,6 +308,9 @@ begin
 		'preview entering reconciling refreshes expires_at so it does not expire before completion'
 	);
 
+	update public.qorpera_surface_previews
+	set status = 'reconciling', updated_at = clock_timestamp()
+	where id = v_p1;
 	update public.qorpera_surface_reconciliations
 	set status = 'running', updated_at = clock_timestamp()
 	where id = v_rec_2.id;
@@ -315,13 +337,29 @@ begin
 	perform pg_temp.clrr_assert(
 		(select status = 'failed' and expires_at <= clock_timestamp()
 			from public.qorpera_surface_reconciliations where id = v_rec_2.id)
-		and (select state = 'discarded' from public.qorpera_surface_sessions where id = v_rec_2.session_id),
-		'landing a change supersedes and discards in-flight silent reconciliations for that change'
+		and (select state = 'discarded' from public.qorpera_surface_sessions where id = v_rec_2.session_id)
+		and (select status = 'failed' from public.qorpera_surface_previews where id = v_p1),
+		'landing a change supersedes in-flight silent reconciliations and settles matching reconciling previews'
 	);
 
 	v_rec := public.qorpera_surface_enqueue_silent_reconciliation(v_surface, array[v_c2], array['app.js'], v_owner, false, false);
 	update public.qorpera_surface_reconciliations set status = 'running' where id = v_rec.id;
 	update public.qorpera_surface_sessions set state = 'reconciling_running', lease_token = null where id = v_rec.session_id;
+	update public.qorpera_surface_previews set status = 'reconciling', updated_at = clock_timestamp() where id = v_p2;
+	update public.qorpera_surface_changes set status = 'merging' where id = v_c2;
+
+	perform pg_temp.clrr_service(format(
+		'select public.qorpera_surface_complete_session_turn(%L, %L, %L, null, null, %L, null)',
+		v_rec.session_id, 'ready', 'Turn ended while change is still merging.', repeat('2', 40)
+	));
+
+	perform pg_temp.clrr_assert(
+		(select status = 'queued' from public.qorpera_surface_reconciliations where id = v_rec.id)
+		and (select state = 'reconciling' and retry_count = 1 from public.qorpera_surface_sessions where id = v_rec.session_id),
+		'reconciliation for a change still in merging status is not treated as already resolved'
+	);
+
+	update public.qorpera_surface_sessions set state = 'reconciling_running', retry_count = 0, lease_token = null where id = v_rec.session_id;
 	update public.qorpera_surface_changes set status = 'discarded', resolved_at = clock_timestamp() where id = v_c2;
 
 	perform pg_temp.clrr_service(format(
@@ -332,8 +370,9 @@ begin
 	perform pg_temp.clrr_assert(
 		(select state = 'completed' and retry_count = 0 from public.qorpera_surface_sessions where id = v_rec.session_id)
 		and (select status = 'failed' and expires_at <= clock_timestamp()
-			from public.qorpera_surface_reconciliations where id = v_rec.id),
-		'reconciliation turn whose selected changes are already resolved completes cleanly without retrying or poisoning'
+			from public.qorpera_surface_reconciliations where id = v_rec.id)
+		and (select status = 'failed' from public.qorpera_surface_previews where id = v_p2),
+		'reconciliation turn whose selected changes are already resolved completes cleanly and settles matching reconciling previews'
 	);
 end $$;
 

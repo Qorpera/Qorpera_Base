@@ -166,7 +166,7 @@ $new$			v_wk := null;
 				end if;
 			end if;$new$,
 $old$			if v_ss.retry_count < 1 then$old$,
-$new$			if v_ss.retry_count < 2 then$new$
+$new$			if v_ss.retry_count < 1 or (v_ss.retry_count < 2 and v_cs.phase in ('preparing', 'running', 'publishing')) then$new$
 	]
 );
 
@@ -359,17 +359,39 @@ $new$			where id = any(v_change_ids)
 							and r.selected_change_ids && v_change_ids
 					);
 
-				update public.qorpera_surface_reconciliations r
+				with superseded as (
+					update public.qorpera_surface_reconciliations r
+					set
+						status = 'failed',
+						error_detail = 'Superseded: selected changes merged',
+						auto_approve_after = false,
+						auto_publish_after = false,
+						expires_at = clock_timestamp(),
+						updated_at = clock_timestamp()
+					where r.surface_id = v_job.surface_id
+						and r.status in ('queued', 'running')
+						and r.selected_change_ids && v_change_ids
+					returning r.selected_change_ids
+				)
+				update public.qorpera_surface_previews p
 				set
 					status = 'failed',
+					conflict_report = null,
 					error_detail = 'Superseded: selected changes merged',
-					auto_approve_after = false,
-					auto_publish_after = false,
-					expires_at = clock_timestamp(),
+					lease_expires_at = null,
+					lease_token = null,
 					updated_at = clock_timestamp()
-				where r.surface_id = v_job.surface_id
-					and r.status in ('queued', 'running')
-					and r.selected_change_ids && v_change_ids;
+				where p.surface_id = v_job.surface_id
+					and p.status = 'reconciling'
+					and exists (
+						select 1
+						from superseded s
+						where (
+							select array_agg(x order by x) from unnest(p.selected_change_ids) as x
+						) = (
+							select array_agg(y order by y) from unnest(s.selected_change_ids) as y
+						)
+					);
 			end if;$new$
 	]
 );
@@ -387,19 +409,38 @@ $new$	if v_rec_id is not null then
 				on ch.surface_id = r.surface_id
 				and ch.id = any(r.selected_change_ids)
 			where r.id = v_rec_id
-				and ch.status in ('staged', 'conflicted')
+				and ch.status in ('staged', 'conflicted', 'merging')
 		) then
-			update public.qorpera_surface_reconciliations
+			with superseded as (
+				update public.qorpera_surface_reconciliations
+				set
+					status = 'failed',
+					error_detail = 'Superseded: selected changes already resolved',
+					auto_approve_after = false,
+					auto_publish_after = false,
+					expires_at = clock_timestamp(),
+					updated_at = clock_timestamp()
+				where id = v_rec_id
+					and session_id = p_session_id
+					and status in ('queued', 'running')
+				returning surface_id, selected_change_ids
+			)
+			update public.qorpera_surface_previews p
 			set
 				status = 'failed',
+				conflict_report = null,
 				error_detail = 'Superseded: selected changes already resolved',
-				auto_approve_after = false,
-				auto_publish_after = false,
-				expires_at = clock_timestamp(),
+				lease_expires_at = null,
+				lease_token = null,
 				updated_at = clock_timestamp()
-			where id = v_rec_id
-				and session_id = p_session_id
-				and status in ('queued', 'running');
+			from superseded s
+			where p.surface_id = s.surface_id
+				and p.status = 'reconciling'
+				and (
+					select array_agg(x order by x) from unnest(p.selected_change_ids) as x
+				) = (
+					select array_agg(y order by y) from unnest(s.selected_change_ids) as y
+				);
 			v_rec_owned := false;
 		end if;
 		if v_rec_ready or not v_rec_owned then$new$
@@ -430,7 +471,7 @@ begin
 		if v_owner in ('anon', 'authenticated', 'service_role', 'qorpera_secret_broker') then
 			raise exception '20260930942000 function has an API owner: %', v_owner;
 		end if;
-		execute format('grant select, update on public.qorpera_surface_reconciliations, public.qorpera_surface_sessions to %I', v_owner);
+		execute format('grant select, update on public.qorpera_surface_reconciliations, public.qorpera_surface_sessions, public.qorpera_surface_previews to %I', v_owner);
 	end loop;
 
 	for v_owner in
@@ -442,7 +483,7 @@ begin
 			raise exception '20260930942000 function has an API owner: %', v_owner;
 		end if;
 		execute format('grant select on public.qorpera_surface_changes to %I', v_owner);
-		execute format('grant select, update on public.qorpera_surface_reconciliations to %I', v_owner);
+		execute format('grant select, update on public.qorpera_surface_reconciliations, public.qorpera_surface_previews to %I', v_owner);
 	end loop;
 
 	select string_agg(p.oid::regprocedure::text, ', ')
