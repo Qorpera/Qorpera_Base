@@ -9,6 +9,7 @@ import { cloudCodingSessionLayout } from "../../packages/contracts/src/cloud-cod
 import { parseCloudCodingNasPolicy } from "../../packages/contracts/src/cloud-coding-storage.ts";
 import { CloudCodingExecutor } from "../../packages/runner-orchestrator/src/coding-executor.ts";
 import { createNativeEdgeAutoRedeploy } from "../../packages/runner-orchestrator/src/app-auto-redeploy.ts";
+import { createRepoBuildSerializer } from "../../packages/runner-orchestrator/src/native-webapp-deploy.ts";
 import { type CodeHostEvent, type CodeHostPolicy, controlCodeHostDeletions, LxdCodeHosts, parseCodeHostPolicy } from "../../packages/runner-orchestrator/src/code-host.ts";
 import { CODE_BUNDLE_FOLDER, type CodeBundleStore, createCodeBundleStore } from "../../packages/runner-orchestrator/src/code-bundle-store.ts";
 import { CodeChangeRecords } from "../../packages/runner-orchestrator/src/code-change-records.ts";
@@ -652,16 +653,7 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 					: {}),
 			}
 		: undefined;
-	const repoBuildTails = new Map<string, Promise<unknown>>();
-	const serializeRepoBuild = <T>(repoKey: string, fn: () => Promise<T>): Promise<T> => {
-		const prev = repoBuildTails.get(repoKey) ?? Promise.resolve();
-		const next = prev.catch(() => undefined).then(fn);
-		const tail = next.finally(() => {
-			if (repoBuildTails.get(repoKey) === tail) repoBuildTails.delete(repoKey);
-		});
-		repoBuildTails.set(repoKey, tail);
-		return next;
-	};
+	const serializeRepoBuild = createRepoBuildSerializer();
 	const registeredAutoRedeploys = new Set<string>();
 	const recordAutoRedeploy = (changeKey: string) => {
 		if (registeredAutoRedeploys.size >= 200) registeredAutoRedeploys.clear();

@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { chmod, lstat, mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type CloudCodingRepository, isSurfaceRepositorySubpath } from "@qorpera/contracts";
@@ -881,6 +881,22 @@ export async function pinCodeSiteTree(
 const MAX_APP_SOURCE_TAR_BYTES = 128 * 1024 * 1024;
 const EXPORT_FAILED = "CODE_HOST_SITE_EXPORT_FAILED";
 
+async function normalizeExtractedPermissions(dir: string): Promise<void> {
+	const entries = await readdir(dir, { withFileTypes: true });
+	for (const entry of entries) {
+		const fullPath = join(dir, entry.name);
+		const info = await lstat(fullPath);
+		if (info.isSymbolicLink()) continue;
+		if (info.isDirectory()) {
+			await chmod(fullPath, (info.mode & 0o777) | 0o755);
+			await normalizeExtractedPermissions(fullPath);
+		} else if (info.isFile()) {
+			const execBits = (info.mode & 0o100) !== 0 ? 0o111 : 0;
+			await chmod(fullPath, (info.mode & 0o777) | 0o644 | execBits);
+		}
+	}
+}
+
 async function extractTarBuffer(tarBytes: Buffer, targetDir: string): Promise<void> {
 	await new Promise<void>((resolve, reject) => {
 		const child = spawn("tar", ["-xf", "-", "-C", targetDir], { stdio: ["pipe", "ignore", "pipe"] });
@@ -896,6 +912,7 @@ async function extractTarBuffer(tarBytes: Buffer, targetDir: string): Promise<vo
 		child.stdin?.on("error", () => undefined);
 		child.stdin?.end(tarBytes);
 	});
+	await normalizeExtractedPermissions(targetDir);
 }
 
 export async function exportCodeSiteSource(

@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { chmod, mkdir, mkdtemp, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
@@ -12,7 +12,7 @@ import {
 	type CodeHostJob,
 	startCodeArea,
 } from "../src/code-host-jobs.ts";
-import { CodeSiteTreeInvalid, readCodeSiteTree } from "../src/code-host-sites.ts";
+import { CodeSiteTreeInvalid, exportCodeSiteSource, readCodeSiteTree } from "../src/code-host-sites.ts";
 import { localShell } from "./helpers/code-host-shell.ts";
 
 const exec = promisify(execFile),
@@ -419,4 +419,37 @@ describe("code host: a repository's site tree (own code storage, step 4, part B)
 		const large = { code: "SITE_FILE_TOO_LARGE", path: "a.mp4" };
 		await over({ files: { "index.html": "x", "a.mp4": fill(0x61, 10 * MiB + 1) } }, large);
 	}, 120_000);
+
+	it("exports app source with world-readable file and directory modes even under umask 0077", async () => {
+		const p = await place();
+		const tree = await p.site({
+			files: {
+				"server/index.mjs": "export default 1;\n",
+				"scripts/run.sh": "#!/bin/sh\necho ok\n",
+			},
+			executable: ["scripts/run.sh"],
+		});
+		const previousUmask = process.umask(0o077);
+		let exported: { sourceDir: string; cleanup: () => Promise<void> } | undefined;
+		try {
+			exported = await exportCodeSiteSource(p.job, {
+				repository: kept,
+				tree,
+				kind: "hybrid",
+				useTreeDirectly: true,
+			});
+			const rootMode = (await lstat(exported.sourceDir)).mode & 0o777;
+			const dirMode = (await lstat(join(exported.sourceDir, "server"))).mode & 0o777;
+			const fileMode = (await lstat(join(exported.sourceDir, "server/index.mjs"))).mode & 0o777;
+			const scriptMode = (await lstat(join(exported.sourceDir, "scripts/run.sh"))).mode & 0o777;
+			expect(rootMode).toBe(0o700);
+			expect(dirMode & 0o755).toBe(0o755);
+			expect(fileMode & 0o644).toBe(0o644);
+			expect(fileMode & 0o111).toBe(0);
+			expect(scriptMode & 0o755).toBe(0o755);
+		} finally {
+			process.umask(previousUmask);
+			await exported?.cleanup();
+		}
+	});
 });
