@@ -51,9 +51,9 @@ describe("surface notch track spacing", () => {
 		expect(declarations(".surface-pill:where(:has(> .surface-publish)) > .surface-pill-address", medium)).toContain(
 			"max-width: 112px",
 		);
-		expect(declarations(":where(.surface-pill:has(> .surface-publish)) > .surface-toggle > button", medium)).toContain(
-			"padding: 0 9px",
-		);
+		expect(
+			declarations(":where(.surface-pill:has(> .surface-publish)) > .surface-toggle > button", medium),
+		).toContain("padding: 0 9px");
 		expect(declarations(".surface-pill:where(:has(> .surface-publish)) .surface-publish-main", medium)).toContain(
 			"padding: 0 7px",
 		);
