@@ -46,6 +46,26 @@ pub struct AppInstanceHandle {
     pub runtime_id: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObservedInstanceStatus {
+    Running,
+    Frozen,
+    Stopped,
+}
+
+#[derive(Debug, Clone)]
+pub struct ObservedManagedInstance {
+    pub runtime_id: String,
+    pub deployment_id_hint: String,
+    pub status: ObservedInstanceStatus,
+    pub upstream_addr: Option<String>,
+    pub bound_port: Option<u16>,
+    pub memory_mb: Option<u32>,
+    pub vcpu_limit: Option<f32>,
+    pub pids_limit: Option<u32>,
+    pub env: HashMap<String, String>,
+}
+
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub trait AppRuntimeDriver: Send + Sync {
@@ -58,6 +78,12 @@ pub trait AppRuntimeDriver: Send + Sync {
     fn stop(&self, deployment_id: &str) -> BoxFuture<'_, Result<(), String>>;
     fn delete(&self, deployment_id: &str) -> BoxFuture<'_, Result<(), String>> {
         self.stop(deployment_id)
+    }
+    fn delete_runtime_instance(&self, runtime_id: &str) -> BoxFuture<'_, Result<(), String>> {
+        self.delete(runtime_id)
+    }
+    fn list_managed_instances(&self) -> BoxFuture<'_, Result<Vec<ObservedManagedInstance>, String>> {
+        Box::pin(async { Ok(Vec::new()) })
     }
     fn is_running(&self, deployment_id: &str) -> BoxFuture<'_, bool>;
     fn freeze(&self, _deployment_id: &str) -> BoxFuture<'_, Result<(), String>> {
@@ -1232,13 +1258,21 @@ impl AppRuntimeDriver for LxdAppDriver {
     }
 
     fn delete(&self, deployment_id: &str) -> BoxFuture<'_, Result<(), String>> {
+        let cname = Self::container_name(deployment_id);
+        self.delete_runtime_instance(&cname)
+    }
+
+    fn delete_runtime_instance(&self, runtime_id: &str) -> BoxFuture<'_, Result<(), String>> {
         let project = self.project.clone();
         let socket_path = self.socket_path.clone();
         let client = LxdUnixClient::new(socket_path.clone());
-        let cname = Self::container_name(deployment_id);
+        let cname = runtime_id.to_string();
         let run_oci_gc = self.oci_import.is_some();
         let oci_locks = Arc::clone(&self.oci_locks);
         Box::pin(async move {
+            if !cname.starts_with("qapp-") {
+                return Err(format!("refusing_non_app_instance_delete: {cname}"));
+            }
             client
                 .set_instance_state(&project, &cname, "stop", true, LXD_FREEZE_WAIT_SECS)
                 .await?;
@@ -1249,6 +1283,63 @@ impl AppRuntimeDriver for LxdAppDriver {
                 let _ = gc_unused_oci_images(&socket_path, &project, &oci_locks).await;
             }
             Ok(())
+        })
+    }
+
+    fn list_managed_instances(&self) -> BoxFuture<'_, Result<Vec<ObservedManagedInstance>, String>> {
+        let project = self.project.clone();
+        let bind_ip = self.bind_ip.clone();
+        let client = LxdUnixClient::new(self.socket_path.clone());
+        Box::pin(async move {
+            let instances = client.list_instances(&project).await?;
+            let mut observed = Vec::new();
+            for inst in instances {
+                let Some(deployment_id_hint) = inst.name.strip_prefix("qapp-") else {
+                    continue;
+                };
+                if deployment_id_hint.is_empty() {
+                    continue;
+                }
+                let status = if inst.status.eq_ignore_ascii_case("running") {
+                    ObservedInstanceStatus::Running
+                } else if inst.status.eq_ignore_ascii_case("frozen") {
+                    ObservedInstanceStatus::Frozen
+                } else {
+                    ObservedInstanceStatus::Stopped
+                };
+                let bound_port = extract_bound_port(&inst, &bind_ip);
+                let upstream_addr = bound_port.map(|p| format!("{bind_ip}:{p}"));
+                let memory_mb = parse_instance_memory_bytes(&inst)
+                    .ok()
+                    .map(|b| (b / (1024 * 1024)).clamp(1, u32::MAX as u64) as u32);
+                let vcpu_limit = parse_instance_cpu_millis(&inst)
+                    .ok()
+                    .map(|m| (m as f32) / 1000.0);
+                let pids_limit = inst
+                    .config
+                    .get("limits.processes")
+                    .and_then(|v| v.parse::<u32>().ok());
+                let mut env = HashMap::new();
+                for (k, v) in &inst.config {
+                    if let Some(env_key) = k.strip_prefix("environment.") {
+                        if env_key != "PORT" && is_safe_env_key(env_key) {
+                            env.insert(env_key.to_string(), v.clone());
+                        }
+                    }
+                }
+                observed.push(ObservedManagedInstance {
+                    runtime_id: inst.name,
+                    deployment_id_hint: deployment_id_hint.to_string(),
+                    status,
+                    upstream_addr,
+                    bound_port,
+                    memory_mb,
+                    vcpu_limit,
+                    pids_limit,
+                    env,
+                });
+            }
+            Ok(observed)
         })
     }
 

@@ -2,7 +2,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createSocket } from "node:dgram";
 import { existsSync, readFileSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -1249,5 +1249,76 @@ describe("hosted app runtime env, broker secret resolution, direct-login DB prov
 		expect(blockIdx).toBeGreaterThan(allowIdx);
 
 		execFileSync("bash", ["-n", join(REPO_ROOT, "deploy/web-hosting/install-web-hosting.sh")], { stdio: "pipe" });
+		execFileSync("bash", ["-n", join(REPO_ROOT, "deploy/web-hosting/builder-railpack.sh")], { stdio: "pipe" });
+	});
+
+	it("scopes Buildah layer cache per company and keeps build-cache tag while rejecting unsafe cache scopes", async () => {
+		const dir = await mkdtemp(join(tmpdir(), "qorpera-builder-cache-"));
+		try {
+			const srcDir = join(dir, "src");
+			const binDir = join(dir, "bin");
+			const homeDir = join(dir, "home");
+			const logFile = join(dir, "buildah.log");
+			await mkdir(srcDir, { recursive: true });
+			await mkdir(binDir, { recursive: true });
+			await mkdir(homeDir, { recursive: true });
+			await writeFile(join(srcDir, "Dockerfile"), "FROM scratch\n");
+			await writeFile(join(binDir, "pasta"), "#!/usr/bin/env bash\nexit 0\n");
+			await chmod(join(binDir, "pasta"), 0o755);
+			const fakeDigest = `sha256:${"e".repeat(64)}`;
+			await writeFile(
+				join(binDir, "buildah"),
+				[
+					"#!/usr/bin/env bash",
+					"set -euo pipefail",
+					`printf '%s\\n' "$*" >> "${logFile}"`,
+					'for ((i=1; i<=$#; i++)); do',
+					'  arg="${!i}"',
+					'  if [ "$arg" = "--digestfile" ]; then',
+					'    next=$((i + 1))',
+					`    printf '%s\\n' "${fakeDigest}" > "\${!next}"`,
+					"  fi",
+					"done",
+					"exit 0",
+				].join("\n"),
+			);
+			await chmod(join(binDir, "buildah"), 0o755);
+
+			const scriptPath = join(REPO_ROOT, "deploy/web-hosting/builder-railpack.sh");
+			const env = {
+				PATH: `${binDir}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`,
+				HOME: homeDir,
+				QORPERA_BUILDAH_CACHE_SCOPE: COMPANY,
+			};
+			const out = execFileSync(scriptPath, [srcDir, "127.0.0.1:5000/qorpera-apps/demo:c1-abcdef123456"], {
+				env,
+				encoding: "utf8",
+			}).trim();
+			expect(out).toBe(`127.0.0.1:5000/qorpera-apps/demo@${fakeDigest}`);
+
+			const invocations = readFileSync(logFile, "utf8").trim().split("\n");
+			const budLine = invocations.find((line) => line.includes(" bud "));
+			expect(budLine).toBeTruthy();
+			expect(budLine).toContain("--layers");
+			expect(budLine).toContain(`storage-scopes/${COMPANY}`);
+			expect(
+				invocations.some((line) =>
+					line.includes(" tag 127.0.0.1:5000/qorpera-apps/demo:c1-abcdef123456 127.0.0.1:5000/qorpera-apps/demo:build-cache"),
+				),
+			).toBe(true);
+			expect(invocations.some((line) => line.includes(" rmi 127.0.0.1:5000/qorpera-apps/demo:c1-abcdef123456"))).toBe(
+				true,
+			);
+			expect(invocations.some((line) => line.includes(" rmi --prune"))).toBe(true);
+
+			expect(() =>
+				execFileSync(scriptPath, [srcDir, "127.0.0.1:5000/qorpera-apps/demo:c2-abcdef123456"], {
+					env: { ...env, QORPERA_BUILDAH_CACHE_SCOPE: "../escape" },
+					stdio: "pipe",
+				}),
+			).toThrow();
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+		}
 	});
 });
