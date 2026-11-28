@@ -2513,8 +2513,8 @@ describe("unified agents, the retired Members surface, and Thetaband orchestrati
 		store.dispose();
 	});
 
-	it("keeps the drawer side-by-side at ~900px without overlapping the canvas and switches to overlay only below 580 design px", async () => {
-		localStorage.setItem("qorpera.web.surface-drawer-width.v1", "540");
+	it("keeps the drawer side-by-side when the stage fits 580+ design px, caps width to leave 320 design px for the canvas, and toggles overlay below 580 design px", async () => {
+		localStorage.setItem("qorpera.web.surface-drawer-width.v1", "560");
 		const surface = summary({ kind: "website", icon: "globe" });
 		const pending = session([], { surfaceId: surface.id, title: "Landing refresh" });
 		const store = storeWith(
@@ -2527,35 +2527,44 @@ describe("unified agents, the retired Members surface, and Thetaband orchestrati
 		await store.openSurface(surface.slug);
 		const view = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, surface.slug);
 		document.body.append(view.el);
-		await flush();
+		try {
+			await flush();
 
-		const stage = view.el.querySelector<HTMLElement>(".surface-stage")!;
-		const drawer = view.el.querySelector<HTMLElement>(".surface-drawer")!;
-		const resizer = drawer.querySelector<HTMLElement>(".surface-drawer-resizer")!;
-		let stageWidth = 897;
-		Object.defineProperty(stage, "clientWidth", { configurable: true, get: () => stageWidth });
+			const stage = view.el.querySelector<HTMLElement>(".surface-stage")!;
+			const drawer = view.el.querySelector<HTMLElement>(".surface-drawer")!;
+			const resizer = drawer.querySelector<HTMLElement>(".surface-drawer-resizer")!;
+			let stageWidth = 700;
+			Object.defineProperty(stage, "clientWidth", { configurable: true, get: () => stageWidth });
 
-		store.openDrawer(surface.id, pending.id);
-		view.update();
-		expect(drawer.classList.contains("is-open")).toBe(true);
-		expect(drawer.classList.contains("is-overlay")).toBe(false);
-		const widePx = Number.parseFloat(drawer.style.getPropertyValue("--drawer-width"));
-		const wideVal = Number(resizer.getAttribute("aria-valuenow"));
-		const scale = widePx / wideVal;
-		expect(stageWidth - widePx).toBeGreaterThanOrEqual(Math.floor(320 * scale));
-		expect(Number(resizer.getAttribute("aria-valuemax"))).toBeLessThanOrEqual(Math.floor(stageWidth / scale) - 320);
+			store.openDrawer(surface.id, pending.id);
+			view.update();
+			expect(drawer.classList.contains("is-open")).toBe(true);
+			expect(drawer.classList.contains("is-overlay")).toBe(false);
+			const drawerPx = Number.parseFloat(drawer.style.getPropertyValue("--drawer-width"));
+			const drawerVal = Number(resizer.getAttribute("aria-valuenow"));
+			const scale = drawerPx / drawerVal;
+			const expectedCap700 = Math.max(
+				260,
+				Math.min(560, Math.floor((stageWidth / scale) * 0.56), Math.floor(stageWidth / scale) - 320),
+			);
+			expect(drawerVal).toBe(expectedCap700);
+			expect(resizer.getAttribute("aria-valuemax")).toBe(String(expectedCap700));
+			expect(stageWidth - drawerPx).toBeGreaterThanOrEqual(Math.floor(320 * scale));
 
-		stageWidth = 520;
-		window.dispatchEvent(new Event("qorpera-rail-resize"));
-		expect(drawer.classList.contains("is-overlay")).toBe(true);
+			stageWidth = 520;
+			window.dispatchEvent(new Event("qorpera-rail-resize"));
+			expect(drawer.classList.contains("is-overlay")).toBe(true);
 
-		stageWidth = 897;
-		window.dispatchEvent(new Event("resize"));
-		expect(drawer.classList.contains("is-overlay")).toBe(false);
-
-		localStorage.removeItem("qorpera.web.surface-drawer-width.v1");
-		view.dispose();
-		store.dispose();
+			stageWidth = 897;
+			window.dispatchEvent(new Event("resize"));
+			expect(drawer.classList.contains("is-overlay")).toBe(false);
+			const widePx = Number.parseFloat(drawer.style.getPropertyValue("--drawer-width"));
+			expect(stageWidth - widePx).toBeGreaterThanOrEqual(Math.floor(320 * scale));
+		} finally {
+			localStorage.removeItem("qorpera.web.surface-drawer-width.v1");
+			view.dispose();
+			store.dispose();
+		}
 	});
 });
 
