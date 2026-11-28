@@ -1643,4 +1643,175 @@ describe("AppWorkbenchView", () => {
 		view.dispose();
 		store.dispose();
 	});
+
+	it("resyncs isolated preview when active tracks drop below two during combine and guards against late combine responses", async () => {
+		const webApp = appSummary();
+		const trackA = session(["staged"], { id: SESSION, surfaceId: webApp.id, title: "Track A" });
+		const trackB = session(["staged"], {
+			id: SESSION_2,
+			surfaceId: webApp.id,
+			title: "Track B",
+			changes: [
+				change(CHANGES[1], 1, "staged", { sessionId: SESSION_2, surfaceId: webApp.id, title: "Stage B" }),
+			],
+		});
+		let activeSessions: SurfaceSession[] = [trackA, trackB];
+		let currentPreview: SurfacePreviewCompositionState = {
+			surfaceId: webApp.id,
+			mode: "single",
+			selectedSessionId: SESSION_2,
+			previewScope: "track",
+			primary: {
+				previewId: PREVIEW_IDS[0],
+				status: "ready",
+				doorActionUrl: "https://stifteren-web-app--p0.qorpera.site/__qorpera/member",
+				memberPass: VALID_PASS,
+				activeRoute: "/",
+				toggledChangeIds: [CHANGES[1]],
+				conflictReport: null,
+				errorDetail: null,
+			},
+			compareFrames: [],
+		};
+		const selectSurfaceTrackPreview = vi.fn(
+			async (_surfaceId: string, opts?: { sessionId?: string | null; activeRoute?: string }) => {
+				const sid = opts?.sessionId ?? null;
+				currentPreview = {
+					surfaceId: webApp.id,
+					mode: "single",
+					selectedSessionId: sid,
+					previewScope: "track",
+					primary: {
+						previewId: PREVIEW_IDS[0],
+						status: sid ? "ready" : "live_baseline",
+						doorActionUrl: sid ? "https://stifteren-web-app--p0.qorpera.site/__qorpera/member" : null,
+						memberPass: sid ? VALID_PASS : null,
+						activeRoute: opts?.activeRoute ?? "/",
+						toggledChangeIds: sid === SESSION ? [CHANGES[0]] : sid === SESSION_2 ? [CHANGES[1]] : [],
+						conflictReport: null,
+						errorDetail: null,
+					},
+					compareFrames: [],
+				};
+				return currentPreview;
+			},
+		);
+		let releaseCombine: ((value: SurfaceCombineTracksResult) => void) | undefined;
+		const combineSurfaceTracks = vi.fn(
+			(_surfaceId: string, sessionIds: readonly string[]): Promise<SurfaceCombineTracksResult> =>
+				new Promise((resolve) => {
+					releaseCombine = resolve;
+					if (!holdCombine) {
+						currentPreview = {
+							surfaceId: webApp.id,
+							mode: "single",
+							selectedSessionId: null,
+							previewScope: "explicit",
+							primary: {
+								previewId: PREVIEW_IDS[1],
+								status: "ready",
+								doorActionUrl: "https://stifteren-web-app--p0.qorpera.site/__qorpera/member",
+								memberPass: VALID_PASS,
+								activeRoute: "/",
+								toggledChangeIds: [CHANGES[0], CHANGES[1]],
+								conflictReport: null,
+								errorDetail: null,
+							},
+							compareFrames: [],
+						};
+						resolve({ mode: "preview", sessionIds, previewState: currentPreview });
+					}
+				}),
+		);
+		let holdCombine = true;
+		const client = fakeClient({
+			listSurfaces: vi.fn(async () => [webApp]),
+			getSurfaceWorkspace: vi.fn(async () =>
+				workspace(activeSessions, { surface: webApp, previewState: currentPreview }),
+			),
+			selectSurfaceTrackPreview,
+			combineSurfaceTracks,
+		});
+		const store = storeWith(client);
+		await store.load();
+		store.selectTrack(SURFACE, SESSION_2);
+		const view = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, "web-app");
+		document.body.append(view.el);
+		const unsub = store.store.subscribe(() => view.update());
+		for (let i = 0; i < 3; i++) {
+			await flush();
+			view.update();
+		}
+
+		view.el.querySelector<HTMLButtonElement>('[data-act="toggle-combine"]')!.click();
+		view.update();
+		view.el.querySelector<HTMLButtonElement>(`[data-act="toggle-combine-item"][data-session="${SESSION}"]`)!.click();
+		view.el
+			.querySelector<HTMLButtonElement>(`[data-act="toggle-combine-item"][data-session="${SESSION_2}"]`)!
+			.click();
+		view.update();
+		view.el.querySelector<HTMLButtonElement>('[data-act="combine-preview"]')!.click();
+		await flush();
+		view.update();
+		expect(view.el.querySelector<HTMLButtonElement>('[data-act="toggle-combine"]')?.disabled).toBe(true);
+
+		view.el.querySelector<HTMLButtonElement>('[data-act="new-track"]')!.click();
+		await flush();
+		view.update();
+		const callsBeforeLateCombine = selectSurfaceTrackPreview.mock.calls.length;
+		const lateExplicit: SurfacePreviewCompositionState = {
+			surfaceId: webApp.id,
+			mode: "single",
+			selectedSessionId: null,
+			previewScope: "explicit",
+			primary: {
+				previewId: PREVIEW_IDS[1],
+				status: "ready",
+				doorActionUrl: "https://stifteren-web-app--p0.qorpera.site/__qorpera/member",
+				memberPass: VALID_PASS,
+				activeRoute: "/",
+				toggledChangeIds: [CHANGES[0], CHANGES[1]],
+				conflictReport: null,
+				errorDetail: null,
+			},
+			compareFrames: [],
+		};
+		currentPreview = lateExplicit;
+		releaseCombine?.({ mode: "preview", sessionIds: [SESSION, SESSION_2], previewState: lateExplicit });
+		await flush();
+		await flush();
+		view.update();
+		expect(selectSurfaceTrackPreview).toHaveBeenCalledTimes(callsBeforeLateCombine + 1);
+		expect(selectSurfaceTrackPreview).toHaveBeenLastCalledWith(SURFACE, { sessionId: null, activeRoute: "/" });
+
+		holdCombine = false;
+		view.el.querySelector<HTMLButtonElement>(`[data-act="select-track"][data-session="${SESSION_2}"]`)!.click();
+		await flush();
+		view.update();
+		view.el.querySelector<HTMLButtonElement>('[data-act="toggle-combine"]')!.click();
+		view.update();
+		view.el.querySelector<HTMLButtonElement>(`[data-act="toggle-combine-item"][data-session="${SESSION}"]`)!.click();
+		view.el
+			.querySelector<HTMLButtonElement>(`[data-act="toggle-combine-item"][data-session="${SESSION_2}"]`)!
+			.click();
+		view.update();
+		view.el.querySelector<HTMLButtonElement>('[data-act="combine-preview"]')!.click();
+		await flush();
+		view.update();
+		expect(view.el.querySelector(".workbench-preview-scope")?.textContent).toBe("Combined (2 tracks)");
+
+		const callsBeforeDrop = selectSurfaceTrackPreview.mock.calls.length;
+		activeSessions = [trackB];
+		await store.refreshWorkspace(SURFACE);
+		await flush();
+		await flush();
+		view.update();
+		expect(selectSurfaceTrackPreview).toHaveBeenCalledTimes(callsBeforeDrop + 1);
+		expect(selectSurfaceTrackPreview).toHaveBeenLastCalledWith(SURFACE, { sessionId: SESSION_2, activeRoute: "/" });
+		expect(view.el.querySelector(".workbench-preview-scope")?.textContent).toBe("Isolated track preview");
+
+		unsub();
+		view.dispose();
+		store.dispose();
+	});
 });

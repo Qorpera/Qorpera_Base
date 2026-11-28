@@ -324,6 +324,7 @@ export class AppWorkbenchView {
 	#selectedPlanId: string | null = null;
 	#combining = false;
 	#explicitCombineActive = false;
+	#needsTrackPreviewResync = false;
 	#searchQuery = "";
 	#armedKey: string | null = null;
 	#armTimer: ReturnType<typeof setTimeout> | undefined;
@@ -587,6 +588,7 @@ export class AppWorkbenchView {
 		if (switchingSurface) {
 			this.#combining = false;
 			this.#explicitCombineActive = false;
+			this.#needsTrackPreviewResync = false;
 			this.#lastTrackAutoSyncKey = "";
 			this.#lastInitialTrackSyncKey = "";
 			this.#combineSelected.clear();
@@ -626,6 +628,10 @@ export class AppWorkbenchView {
 		this.#drawTracks(surface, workspace, selected?.id ?? null);
 		this.#drawThread(surface, workspace, selected);
 		this.#drawPanel(surface, workspace, selected);
+		if (this.#needsTrackPreviewResync) {
+			this.#needsTrackPreviewResync = false;
+			this.#syncPreviewToSelection(surface, selected?.id ?? null);
+		}
 		if (this.#panelOpen && this.#panelTab === "preview" && workspace && selected) {
 			const preview = workspace.previewState;
 			const expectedIds = expectedTrackPreviewChangeIds(selected);
@@ -1179,9 +1185,15 @@ export class AppWorkbenchView {
 			if (!activeIds.has(id)) this.#combineSelected.delete(id);
 		}
 		if (active.length < 2 && (this.#combining || this.#explicitCombineActive)) {
+			const wasExplicit = this.#explicitCombineActive;
 			this.#combining = false;
 			this.#explicitCombineActive = false;
 			this.#combineSelected.clear();
+			if (wasExplicit) {
+				this.#lastTrackAutoSyncKey = "";
+				this.#lastInitialTrackSyncKey = "";
+				this.#needsTrackPreviewResync = true;
+			}
 		}
 		const combineBusy = Boolean(this.#host.store.state.busy[`combine-tracks:${surface.id}`]);
 		const selectedInHistory = Boolean(selectedId && history.some((item) => item.id === selectedId));
@@ -1237,6 +1249,7 @@ export class AppWorkbenchView {
 								type: "button",
 								class: `btn btn-small workbench-combine-toggle${this.#combining ? " is-active" : ""}`,
 								"aria-pressed": String(this.#combining),
+								disabled: combineBusy,
 								"data-act": "toggle-combine",
 							},
 							icon("filter"),
@@ -3037,6 +3050,7 @@ export class AppWorkbenchView {
 				return;
 			}
 			case "toggle-combine": {
+				if (store.state.busy[`combine-tracks:${surface.id}`]) return;
 				const wasExplicit = this.#explicitCombineActive;
 				this.#combining = !this.#combining;
 				this.#combineSelected.clear();
@@ -3068,7 +3082,13 @@ export class AppWorkbenchView {
 					this.#tracksOpen = false;
 					this.#tracksUserPinned = false;
 				}
-				await store.combineTracks(surface.id, ids, false);
+				const result = await store.combineTracks(surface.id, ids, false);
+				if (this.#surface?.id !== surface.id || this.#parked || this.#deactivated || this.#disposed) return;
+				if (result && !this.#explicitCombineActive) {
+					this.#lastTrackAutoSyncKey = "";
+					this.#lastInitialTrackSyncKey = "";
+					this.#syncPreviewToSelection(surface, store.selectedTrackOf(surface.id));
+				}
 				this.update(surface);
 				return;
 			}
