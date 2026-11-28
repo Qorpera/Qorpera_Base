@@ -1620,14 +1620,16 @@ class DataListView {
 			table?.rows === undefined || read.find !== undefined
 				? undefined
 				: Math.max(0, table.rows + (this.#counted.get(`${read.database}/${read.tab.name}`) ?? 0));
+		const rowCountLabel = (n: number): string =>
+			n === 1 ? t("1 row") : t("{count} rows", { count: countFormat(presentationLocale()).format(n) });
 		const count =
 			counted !== undefined
-				? t("{count} rows", { count: countFormat(presentationLocale()).format(counted) })
+				? rowCountLabel(counted)
 				: table?.rowsAbout !== undefined && read.find === undefined
 					? t("About {count} rows", { count: countFormat(presentationLocale()).format(table.rowsAbout) })
 					: read.more
 						? t("The first {count} rows", { count: read.rows.length })
-						: t("{count} rows", { count: read.rows.length });
+						: rowCountLabel(read.rows.length);
 		const keyless = table?.kind === "table" && table.key.length === 0;
 		const only =
 			read.tab.kind === "question"

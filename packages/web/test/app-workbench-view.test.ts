@@ -1375,4 +1375,70 @@ describe("AppWorkbenchView", () => {
 		view.dispose();
 		store.dispose();
 	});
+
+	it("formats singular and plural diff stats and plain-English app-host deploy failure banners", async () => {
+		let failedSurface: SurfaceSummary = {
+			...appSurface(),
+			publishStatus: "failed",
+			lastPublishError: "APP_HOST_DEPLOY_FAILED_422",
+			publishBeingFixed: false,
+		};
+		const track = session(
+			[
+				change(CHANGE_A, {
+					title: "Single-file config fix",
+					diffStats: { filesChanged: 1, additions: 2, deletions: 9 },
+				}),
+				change(CHANGE_B, {
+					title: "Multi-file feature",
+					diffStats: { filesChanged: 2, additions: 14, deletions: 3 },
+				}),
+			],
+			{
+				id: SESSION,
+				surfaceId: failedSurface.id,
+				title: "Hybrid config",
+				state: "ready",
+				openChangeCount: 2,
+			},
+		);
+		const client = fakeClient({
+			listSurfaces: vi.fn(async () => [failedSurface]),
+			getSurfaceWorkspace: vi.fn(async () => workspace([track], { surface: failedSurface })),
+			surfaceSessionImages: vi.fn(async () => ({ sessionId: SESSION, messages: [] })),
+		});
+		const store = storeWith(client);
+		await store.load();
+		const view = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, "web-app");
+		document.body.append(view.el);
+		for (let i = 0; i < 3; i++) {
+			await flush();
+			view.update();
+		}
+
+		expect(view.el.textContent).toContain("1 file · +2 / -9");
+		expect(view.el.textContent).not.toContain("1 files · +2 / -9");
+		expect(view.el.textContent).toContain("2 files · +14 / -3");
+
+		const warnBanner = view.el.querySelector(".workbench-banner.is-warn")!;
+		expect(warnBanner.textContent).toContain("The app server could not start cleanly, so nothing was published.");
+		expect(warnBanner.querySelector(".workbench-banner-detail-text")?.textContent).toBe("APP_HOST_DEPLOY_FAILED_422");
+
+		failedSurface = {
+			...failedSurface,
+			lastPublishError: "The operation was aborted due to timeout",
+		};
+		await store.refreshSurfaces();
+		view.update();
+		const timeoutBanner = view.el.querySelector(".workbench-banner.is-warn")!;
+		expect(timeoutBanner.textContent).toContain(
+			"Publishing timed out while starting the app, so nothing was published. Try again.",
+		);
+		expect(timeoutBanner.querySelector(".workbench-banner-detail-text")?.textContent).toBe(
+			"The operation was aborted due to timeout",
+		);
+
+		view.dispose();
+		store.dispose();
+	});
 });

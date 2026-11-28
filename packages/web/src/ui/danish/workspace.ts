@@ -1021,6 +1021,7 @@ export const WORKSPACE: Record<string, string> = {
 	"This table is gone.": "Tabellen findes ikke længere.",
 	"When an agent makes a database, its tables show here.": "Når en agent laver en database, vises dens tabeller her.",
 	"You can't change this table.": "Du kan ikke ændre denne tabel.",
+	"1 row": "1 række",
 	"{count} rows": "{count} rækker",
 	"{used} of {limit}": "{used} af {limit}",
 	Ask: "Spørg",
