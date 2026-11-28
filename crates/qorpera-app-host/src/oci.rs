@@ -4,12 +4,12 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Body, Frame};
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -18,18 +18,19 @@ use tokio::sync::mpsc;
 
 const MAX_JSON_BYTES: usize = 8 * 1024 * 1024;
 const MAX_TOTAL_LAYER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_UNCOMPRESSED_IMAGE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_SYMLINK_HOPS: usize = 16;
 const REGISTRY_TIMEOUT: Duration = Duration::from_secs(30);
 const LAYER_TIMEOUT: Duration = Duration::from_secs(180);
 const LXD_IMAGE_UPLOAD_TIMEOUT: Duration = Duration::from_secs(180);
 const LXD_CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
 const MANIFEST_ACCEPT: &str = "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json";
 
-static IMPORT_SEQ: AtomicU64 = AtomicU64::new(1);
-
 #[derive(Debug, Clone)]
 pub struct OciImportConfig {
     pub staging_dir: PathBuf,
     pub init_binary_path: PathBuf,
+    pub registry_auth_header: Option<String>,
 }
 
 impl Default for OciImportConfig {
@@ -37,6 +38,7 @@ impl Default for OciImportConfig {
         Self {
             staging_dir: PathBuf::from("/var/lib/qorpera-app-host/oci-staging"),
             init_binary_path: PathBuf::from("/usr/local/libexec/qorpera-web-hosting/qorpera-oci-init"),
+            registry_auth_header: None,
         }
     }
 }
@@ -44,6 +46,7 @@ impl Default for OciImportConfig {
 #[derive(Default)]
 pub struct OciImportLocks {
     by_alias: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    gc_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl OciImportLocks {
@@ -58,6 +61,57 @@ impl OciImportLocks {
                 .entry(alias.to_string())
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
         )
+    }
+
+    fn active_aliases(&self) -> HashSet<String> {
+        let guard = self.by_alias.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .iter()
+            .filter(|(_, m)| m.try_lock().is_err())
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
+    fn gc_mutex(&self) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(&self.gc_lock)
+    }
+}
+
+pub fn encode_basic_auth_header(user_pass: &str) -> Option<String> {
+    let trimmed = user_pass.trim();
+    if trimmed.is_empty() || !trimmed.contains(':') {
+        return None;
+    }
+    Some(format!("Basic {}", base64_encode(trimmed.as_bytes())))
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+pub fn cleanup_stale_staging_dirs(staging_dir: &Path) {
+    let Ok(entries) = fs::read_dir(staging_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+            if name.starts_with("import-") {
+                let _ = fs::remove_dir_all(&path);
+            }
+        }
     }
 }
 
@@ -184,21 +238,44 @@ struct LxdGenericEnvelope {
     metadata: serde_json::Value,
 }
 
-struct TempDirGuard(PathBuf);
+struct AsyncDirCleanup(Option<PathBuf>);
 
-impl Drop for TempDirGuard {
+impl AsyncDirCleanup {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    async fn remove_now(mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = fs::remove_dir_all(&path);
+            })
+            .await;
+        }
+    }
+}
+
+impl Drop for AsyncDirCleanup {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if let Some(path) = self.0.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    let _ = fs::remove_dir_all(&path);
+                });
+            } else {
+                let _ = fs::remove_dir_all(&path);
+            }
+        }
     }
 }
 
 struct ChannelBody {
-    rx: mpsc::Receiver<Result<Frame<Bytes>, std::io::Error>>,
+    rx: mpsc::Receiver<Result<Frame<Bytes>, io::Error>>,
 }
 
 impl Body for ChannelBody {
     type Data = Bytes;
-    type Error = std::io::Error;
+    type Error = io::Error;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
@@ -230,6 +307,36 @@ fn validate_digest(digest: &str) -> Result<&str, String> {
         return Err(format!("oci_invalid_digest: {digest}"));
     }
     Ok(hex)
+}
+
+fn random_hex_16() -> String {
+    let mut buf = [0u8; 16];
+    let filled = File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut buf))
+        .is_ok();
+    if !filled {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let pid = std::process::id() as u128;
+        let mixed = nanos ^ (pid << 64);
+        buf.copy_from_slice(&mixed.to_be_bytes());
+    }
+    let mut out = String::with_capacity(32);
+    for b in buf {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+pub fn compute_oci_cache_alias(manifest_digest_hex: &str, init_sha256_hex: &str) -> String {
+    format!(
+        "qoci-v2-{}-{}",
+        &manifest_digest_hex[..24.min(manifest_digest_hex.len())],
+        &init_sha256_hex[..12.min(init_sha256_hex.len())]
+    )
 }
 
 pub fn sha256_hex(data: &[u8]) -> String {
@@ -318,6 +425,7 @@ async fn registry_get_bytes(
     host_port: &str,
     path: &str,
     accept: Option<&str>,
+    auth_header: Option<&str>,
 ) -> Result<(StatusCode, Option<String>, Bytes), String> {
     let stream = tokio::time::timeout(REGISTRY_TIMEOUT, tokio::net::TcpStream::connect(host_port))
         .await
@@ -338,6 +446,9 @@ async fn registry_get_bytes(
         .header("host", host_port);
     if let Some(a) = accept {
         req_builder = req_builder.header("accept", a);
+    }
+    if let Some(auth) = auth_header {
+        req_builder = req_builder.header("authorization", auth);
     }
     let req = req_builder
         .body(Full::new(Bytes::new()))
@@ -369,6 +480,7 @@ async fn registry_download_blob(
     path: &str,
     dest: &Path,
     remaining_budget: &mut u64,
+    auth_header: Option<&str>,
 ) -> Result<(), String> {
     let stream = tokio::time::timeout(REGISTRY_TIMEOUT, tokio::net::TcpStream::connect(host_port))
         .await
@@ -383,10 +495,14 @@ async fn registry_download_blob(
         let _ = conn.await;
     });
 
-    let req = Request::builder()
+    let mut req_builder = Request::builder()
         .method(Method::GET)
         .uri(path)
-        .header("host", host_port)
+        .header("host", host_port);
+    if let Some(auth) = auth_header {
+        req_builder = req_builder.header("authorization", auth);
+    }
+    let req = req_builder
         .body(Full::new(Bytes::new()))
         .map_err(|e| format!("oci_blob_request_build_failed: {e}"))?;
 
@@ -488,7 +604,7 @@ async fn lxd_upload_image_tar(
         .await
         .map_err(|e| format!("oci_tar_open_failed: {e}"))?;
 
-    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(4);
+    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, io::Error>>(4);
     tokio::spawn(async move {
         let mut buf = vec![0u8; 64 * 1024];
         loop {
@@ -630,6 +746,100 @@ async fn lxd_register_alias(
     Ok(())
 }
 
+#[cfg(unix)]
+pub async fn gc_unused_oci_images(
+    socket_path: &Path,
+    project: &str,
+    locks: &OciImportLocks,
+) -> Result<usize, String> {
+    let gc_mutex = locks.gc_mutex();
+    let _gc_guard = gc_mutex.lock().await;
+
+    let aliases_path = lxd_project_path_with_query("/1.0/images/aliases", project, "recursion=1");
+    let (a_status, a_env) =
+        lxd_json_request(socket_path, Method::GET, &aliases_path, None, LXD_CONTROL_TIMEOUT).await?;
+    if a_status.as_u16() >= 400 || a_env.kind == "error" {
+        return Err(format!("lxd_gc_aliases_error: {}", a_env.error));
+    }
+    let Some(alias_list) = a_env.metadata.as_array() else {
+        return Ok(0);
+    };
+
+    let inst_path = lxd_project_path_with_query("/1.0/instances", project, "recursion=1");
+    let (i_status, i_env) =
+        lxd_json_request(socket_path, Method::GET, &inst_path, None, LXD_CONTROL_TIMEOUT).await?;
+    if i_status.as_u16() >= 400 || i_env.kind == "error" {
+        return Err(format!("lxd_gc_instances_error: {}", i_env.error));
+    }
+
+    let mut referenced: HashSet<String> = HashSet::new();
+    if let Some(instances) = i_env.metadata.as_array() {
+        for inst in instances {
+            if let Some(fp) = inst
+                .get("config")
+                .and_then(|c| c.get("volatile.base_image"))
+                .and_then(|v| v.as_str())
+            {
+                if !fp.is_empty() {
+                    referenced.insert(fp.to_string());
+                }
+            }
+        }
+    }
+
+    let in_flight = locks.active_aliases();
+    let mut fp_to_aliases: HashMap<String, Vec<String>> = HashMap::new();
+    for entry in alias_list {
+        let Some(name) = entry.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(target) = entry.get("target").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if !name.starts_with("qoci-") || target.is_empty() {
+            continue;
+        }
+        fp_to_aliases
+            .entry(target.to_string())
+            .or_default()
+            .push(name.to_string());
+    }
+
+    let mut deleted = 0usize;
+    for (fp, aliases) in fp_to_aliases {
+        if referenced.contains(&fp) || aliases.iter().any(|a| in_flight.contains(a)) {
+            continue;
+        }
+        let img_del_path = lxd_project_path(&format!("/1.0/images/{fp}"), project);
+        let Ok((d_status, d_env)) =
+            lxd_json_request(socket_path, Method::DELETE, &img_del_path, None, LXD_CONTROL_TIMEOUT).await
+        else {
+            continue;
+        };
+        if d_status.as_u16() < 400 && d_env.kind != "error" {
+            if d_env.kind == "async" && !d_env.operation.is_empty() {
+                let wait_path = match d_env.operation.split_once('?') {
+                    Some((base, q)) if !q.is_empty() => format!("{}/wait?{q}&timeout=30", base.trim_end_matches('/')),
+                    Some((base, _)) => format!("{}/wait?timeout=30", base.trim_end_matches('/')),
+                    None => format!("{}/wait?timeout=30", d_env.operation.trim_end_matches('/')),
+                };
+                let _ = lxd_json_request(socket_path, Method::GET, &wait_path, None, LXD_CONTROL_TIMEOUT).await;
+            }
+            deleted += 1;
+        }
+    }
+    Ok(deleted)
+}
+
+#[cfg(not(unix))]
+pub async fn gc_unused_oci_images(
+    _socket_path: &Path,
+    _project: &str,
+    _locks: &OciImportLocks,
+) -> Result<usize, String> {
+    Ok(0)
+}
+
 fn lxd_project_path(base: &str, project: &str) -> String {
     if project.is_empty() || project == "default" {
         base.to_string()
@@ -638,234 +848,829 @@ fn lxd_project_path(base: &str, project: &str) -> String {
     }
 }
 
-fn safe_join_inside(root: &Path, rel: &Path) -> Result<PathBuf, String> {
-    let mut cur = root.to_path_buf();
-    for comp in rel.components() {
-        match comp {
-            Component::CurDir | Component::RootDir | Component::Prefix(_) => continue,
-            Component::ParentDir => return Err(format!("oci_tar_path_traversal: {}", rel.display())),
-            Component::Normal(part) => {
-                if fs::symlink_metadata(&cur)
-                    .map(|m| m.file_type().is_symlink())
-                    .unwrap_or(false)
-                {
-                    return Err(format!("oci_whiteout_symlink_blocked: {}", cur.display()));
-                }
-                cur.push(part);
-            }
-        }
-    }
-    Ok(cur)
-}
-
-fn remove_path_no_follow(path: &Path) -> Result<(), String> {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return Ok(());
-    };
-    if meta.file_type().is_dir() {
-        ensure_dirs_writable(path);
-        fs::remove_dir_all(path).map_err(|e| format!("oci_whiteout_rmdir_failed: {e}"))
+fn lxd_project_path_with_query(base: &str, project: &str, query: &str) -> String {
+    if project.is_empty() || project == "default" {
+        format!("{base}?{query}")
     } else {
-        fs::remove_file(path).map_err(|e| format!("oci_whiteout_rm_failed: {e}"))
+        format!("{base}?{query}&project={project}")
     }
 }
 
-#[cfg(unix)]
-fn ensure_dirs_writable(dir: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let Ok(meta) = fs::symlink_metadata(dir) else {
-        return;
-    };
-    if !meta.file_type().is_dir() {
-        return;
+#[derive(Debug, Clone)]
+enum VirtualPayload {
+    None,
+    LayerFile { layer_idx: usize, offset: u64, size: u64 },
+    Inline(Vec<u8>),
+}
+
+#[derive(Debug, Clone)]
+struct VirtualEntry {
+    entry_type: u8,
+    mode: u32,
+    uid: u64,
+    gid: u64,
+    mtime: u64,
+    linkname: String,
+    uname: String,
+    gname: String,
+    payload: VirtualPayload,
+}
+
+impl VirtualEntry {
+    fn is_dir(&self) -> bool {
+        self.entry_type == b'5'
     }
-    let mode = meta.permissions().mode();
-    if (mode & 0o700) != 0o700 {
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(mode | 0o700));
+
+    fn is_symlink(&self) -> bool {
+        self.entry_type == b'2'
     }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if let Ok(em) = fs::symlink_metadata(&p) {
-            if em.file_type().is_dir() {
-                ensure_dirs_writable(&p);
-            }
+
+    fn size(&self) -> u64 {
+        match &self.payload {
+            VirtualPayload::None => 0,
+            VirtualPayload::LayerFile { size, .. } => *size,
+            VirtualPayload::Inline(b) => b.len() as u64,
         }
     }
 }
 
-#[cfg(not(unix))]
-fn ensure_dirs_writable(_dir: &Path) {}
-
-fn apply_layer_tar(rootfs: &Path, layer_path: &Path) -> Result<(), String> {
-    let list_out = Command::new("tar")
-        .arg("-tf")
-        .arg(layer_path)
-        .output()
-        .map_err(|e| format!("oci_tar_list_spawn_failed: {e}"))?;
-    if !list_out.status.success() {
-        return Err(format!(
-            "oci_tar_list_failed: {}",
-            String::from_utf8_lossy(&list_out.stderr).trim()
-        ));
+fn default_dir_entry(mode: u32, mtime: u64) -> VirtualEntry {
+    VirtualEntry {
+        entry_type: b'5',
+        mode,
+        uid: 0,
+        gid: 0,
+        mtime,
+        linkname: String::new(),
+        uname: "root".to_string(),
+        gname: "root".to_string(),
+        payload: VirtualPayload::None,
     }
+}
 
-    let mut opaque_dirs: Vec<PathBuf> = Vec::new();
-    let mut whiteouts: Vec<PathBuf> = Vec::new();
-    for line in String::from_utf8_lossy(&list_out.stdout).lines() {
-        let trimmed = line.trim().trim_start_matches("./").trim_start_matches('/');
-        if trimmed.is_empty() {
+fn parse_tar_number(field: &[u8]) -> Result<u64, String> {
+    if !field.is_empty() && (field[0] & 0x80) != 0 {
+        let mut val: u64 = 0;
+        let start = if field.len() > 8 { field.len() - 8 } else { 1 };
+        for &b in &field[1..start] {
+            if b != 0 {
+                return Err("oci_tar_number_overflow".to_string());
+            }
+        }
+        for (idx, &b) in field[start..].iter().enumerate() {
+            let masked = if start == 1 && idx == 0 { b & 0x7f } else { b };
+            val = (val << 8) | (masked as u64);
+        }
+        return Ok(val);
+    }
+    let trimmed = field
+        .split(|&b| b == 0)
+        .next()
+        .unwrap_or(&[])
+        .iter()
+        .copied()
+        .skip_while(|&b| b == b' ')
+        .take_while(|&b| b != b' ' && b != 0)
+        .collect::<Vec<u8>>();
+    if trimmed.is_empty() {
+        return Ok(0);
+    }
+    let s = std::str::from_utf8(&trimmed).map_err(|_| "oci_tar_invalid_octal".to_string())?;
+    u64::from_str_radix(s, 8).map_err(|_| format!("oci_tar_invalid_octal: {s}"))
+}
+
+fn parse_tar_string(field: &[u8]) -> String {
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    String::from_utf8_lossy(&field[..end]).into_owned()
+}
+
+fn parse_pax_records(data: &[u8]) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let Some(sp_rel) = data[pos..].iter().position(|&b| b == b' ') else {
+            break;
+        };
+        let Ok(len_str) = std::str::from_utf8(&data[pos..pos + sp_rel]) else {
+            break;
+        };
+        let Ok(rec_len) = len_str.parse::<usize>() else {
+            break;
+        };
+        if rec_len == 0 || pos + rec_len > data.len() {
+            break;
+        }
+        let body = &data[pos + sp_rel + 1..pos + rec_len];
+        let trimmed = body.strip_suffix(b"\n").unwrap_or(body);
+        if let Some(eq) = trimmed.iter().position(|&b| b == b'=') {
+            let k = String::from_utf8_lossy(&trimmed[..eq]).into_owned();
+            let v = String::from_utf8_lossy(&trimmed[eq + 1..]).into_owned();
+            map.insert(k, v);
+        }
+        pos += rec_len;
+    }
+    map
+}
+
+#[derive(Debug, Clone)]
+struct ParsedTarRecord {
+    path: String,
+    entry_type: u8,
+    mode: u32,
+    uid: u64,
+    gid: u64,
+    size: u64,
+    mtime: u64,
+    linkname: String,
+    uname: String,
+    gname: String,
+    data_offset: u64,
+}
+
+fn verify_tar_checksum(block: &[u8; 512]) -> bool {
+    let Ok(expected) = parse_tar_number(&block[148..156]) else {
+        return false;
+    };
+    let mut unsigned_sum: u64 = 0;
+    let mut signed_sum: i64 = 0;
+    for (i, &b) in block.iter().enumerate() {
+        let v = if (148..156).contains(&i) { b' ' } else { b };
+        unsigned_sum += v as u64;
+        signed_sum += (v as i8) as i64;
+    }
+    expected == unsigned_sum || (signed_sum >= 0 && expected == signed_sum as u64)
+}
+
+fn read_tar_records(tar_path: &Path) -> Result<Vec<ParsedTarRecord>, String> {
+    let mut file = File::open(tar_path).map_err(|e| format!("oci_tar_open_failed: {e}"))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("oci_tar_stat_failed: {e}"))?
+        .len();
+    let mut records = Vec::new();
+    let mut global_pax: HashMap<String, String> = HashMap::new();
+    let mut next_pax: HashMap<String, String> = HashMap::new();
+    let mut gnu_long_name: Option<String> = None;
+    let mut gnu_long_link: Option<String> = None;
+    let mut offset: u64 = 0;
+    let mut block = [0u8; 512];
+
+    while offset + 512 <= file_len {
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|e| format!("oci_tar_seek_failed: {e}"))?;
+        file.read_exact(&mut block)
+            .map_err(|e| format!("oci_tar_read_failed: {e}"))?;
+        offset += 512;
+
+        if block.iter().all(|&b| b == 0) {
+            break;
+        }
+        if !verify_tar_checksum(&block) {
+            return Err("oci_tar_checksum_invalid".to_string());
+        }
+
+        let mut typeflag = block[156];
+        if typeflag == 0 {
+            typeflag = b'0';
+        }
+        let header_size = parse_tar_number(&block[124..136])?;
+        let data_offset = offset;
+
+        if matches!(typeflag, b'x' | b'g' | b'L' | b'K') {
+            if header_size > MAX_JSON_BYTES as u64 {
+                return Err("oci_tar_metadata_too_large".to_string());
+            }
+            let mut meta = vec![0u8; header_size as usize];
+            file.read_exact(&mut meta)
+                .map_err(|e| format!("oci_tar_meta_read_failed: {e}"))?;
+            let padded = header_size.div_ceil(512) * 512;
+            offset = offset.checked_add(padded).ok_or_else(|| "oci_tar_offset_overflow".to_string())?;
+            match typeflag {
+                b'x' => {
+                    next_pax.extend(parse_pax_records(&meta));
+                }
+                b'g' => {
+                    global_pax.extend(parse_pax_records(&meta));
+                }
+                b'L' => {
+                    let s = parse_tar_string(&meta);
+                    gnu_long_name = Some(s);
+                }
+                b'K' => {
+                    let s = parse_tar_string(&meta);
+                    gnu_long_link = Some(s);
+                }
+                _ => {}
+            }
             continue;
         }
-        let rel = Path::new(trimmed);
-        for comp in rel.components() {
-            if matches!(comp, Component::ParentDir) {
-                return Err(format!("oci_tar_path_traversal: {trimmed}"));
-            }
+
+        let name_part = parse_tar_string(&block[0..100]);
+        let prefix_part = parse_tar_string(&block[345..500]);
+        let ustar_path = if !prefix_part.is_empty() {
+            format!("{prefix_part}/{name_part}")
+        } else {
+            name_part
+        };
+
+        let pax_get = |k: &str| -> Option<&String> { next_pax.get(k).or_else(|| global_pax.get(k)) };
+        let path = pax_get("path")
+            .cloned()
+            .or_else(|| gnu_long_name.take())
+            .unwrap_or(ustar_path);
+        let linkname = pax_get("linkpath")
+            .cloned()
+            .or_else(|| gnu_long_link.take())
+            .unwrap_or_else(|| parse_tar_string(&block[157..257]));
+        let size = pax_get("size")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(header_size);
+        let uid = pax_get("uid")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(parse_tar_number(&block[108..116])?);
+        let gid = pax_get("gid")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(parse_tar_number(&block[116..124])?);
+        let mtime = pax_get("mtime")
+            .and_then(|s| s.split('.').next()?.parse::<u64>().ok())
+            .unwrap_or(parse_tar_number(&block[136..148])?);
+        let mode = (parse_tar_number(&block[100..108])? & 0o7777) as u32;
+        let uname = pax_get("uname")
+            .cloned()
+            .unwrap_or_else(|| parse_tar_string(&block[265..297]));
+        let gname = pax_get("gname")
+            .cloned()
+            .unwrap_or_else(|| parse_tar_string(&block[297..329]));
+        next_pax.clear();
+
+        let padded = size.div_ceil(512) * 512;
+        let next_off = offset.checked_add(padded).ok_or_else(|| "oci_tar_offset_overflow".to_string())?;
+        if next_off > file_len {
+            return Err("oci_tar_truncated".to_string());
         }
-        if let Some(name) = rel.file_name().and_then(|s| s.to_str()) {
-            let parent = rel.parent().unwrap_or_else(|| Path::new(""));
-            if name == ".wh..wh..opq" {
-                opaque_dirs.push(parent.to_path_buf());
-            } else if let Some(target_name) = name.strip_prefix(".wh.") {
-                if !target_name.is_empty() && target_name != "." && target_name != ".." {
-                    whiteouts.push(parent.join(target_name));
-                }
+        offset = next_off;
+
+        records.push(ParsedTarRecord {
+            path,
+            entry_type: typeflag,
+            mode,
+            uid,
+            gid,
+            size,
+            mtime,
+            linkname,
+            uname,
+            gname,
+            data_offset,
+        });
+    }
+
+    Ok(records)
+}
+
+fn decompress_layer_capped(
+    src: &Path,
+    dst: &Path,
+    remaining_budget: &mut u64,
+) -> Result<(), String> {
+    let mut magic = [0u8; 4];
+    let read_magic = {
+        let mut f = File::open(src).map_err(|e| format!("oci_layer_open_failed: {e}"))?;
+        f.read(&mut magic).unwrap_or(0)
+    };
+
+    let decompressor: Option<(&str, &[&str])> = if read_magic >= 2 && magic[0] == 0x1f && magic[1] == 0x8b {
+        Some(("gzip", &["-dc"]))
+    } else if read_magic >= 4 && magic == [0x28, 0xb5, 0x2f, 0xfd] {
+        Some(("zstd", &["-dc"]))
+    } else {
+        None
+    };
+
+    let mut out = File::create(dst).map_err(|e| format!("oci_layer_dst_create_failed: {e}"))?;
+    let mut buf = vec![0u8; 64 * 1024];
+
+    if let Some((prog, args)) = decompressor {
+        let src_file = File::open(src).map_err(|e| format!("oci_layer_open_failed: {e}"))?;
+        let mut child = Command::new(prog)
+            .args(args)
+            .stdin(Stdio::from(src_file))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("oci_decompress_spawn_failed ({prog}): {e}"))?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "oci_decompress_stdout_missing".to_string())?;
+        loop {
+            let n = stdout
+                .read(&mut buf)
+                .map_err(|e| format!("oci_decompress_read_failed: {e}"))?;
+            if n == 0 {
+                break;
             }
+            let len = n as u64;
+            if len > *remaining_budget {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("oci_image_exceeds_max_uncompressed_size".to_string());
+            }
+            *remaining_budget -= len;
+            out.write_all(&buf[..n])
+                .map_err(|e| format!("oci_layer_write_failed: {e}"))?;
+        }
+        let status = child
+            .wait()
+            .map_err(|e| format!("oci_decompress_wait_failed: {e}"))?;
+        if !status.success() {
+            let mut err_text = String::new();
+            if let Some(mut se) = child.stderr.take() {
+                let _ = se.read_to_string(&mut err_text);
+            }
+            return Err(format!("oci_decompress_failed ({prog}): {}", err_text.trim()));
+        }
+    } else {
+        let mut inp = File::open(src).map_err(|e| format!("oci_layer_open_failed: {e}"))?;
+        loop {
+            let n = inp
+                .read(&mut buf)
+                .map_err(|e| format!("oci_layer_read_failed: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            let len = n as u64;
+            if len > *remaining_budget {
+                return Err("oci_image_exceeds_max_uncompressed_size".to_string());
+            }
+            *remaining_budget -= len;
+            out.write_all(&buf[..n])
+                .map_err(|e| format!("oci_layer_write_failed: {e}"))?;
         }
     }
-
-    ensure_dirs_writable(rootfs);
-
-    for rel_dir in opaque_dirs {
-        let dir_path = safe_join_inside(rootfs, &rel_dir)?;
-        if let Ok(meta) = fs::symlink_metadata(&dir_path) {
-            if meta.file_type().is_dir() {
-                if let Ok(entries) = fs::read_dir(&dir_path) {
-                    for entry in entries.flatten() {
-                        remove_path_no_follow(&entry.path())?;
-                    }
-                }
-            }
-        }
-    }
-
-    for rel_target in whiteouts {
-        let target_path = safe_join_inside(rootfs, &rel_target)?;
-        remove_path_no_follow(&target_path)?;
-    }
-
-    let mut cmd = Command::new("tar");
-    cmd.arg("-xf")
-        .arg(layer_path)
-        .arg("-C")
-        .arg(rootfs)
-        .arg("--no-same-owner")
-        .arg("--exclude=.wh.*")
-        .arg("--exclude=*/.wh.*");
-    #[cfg(target_os = "linux")]
-    cmd.arg("--delay-directory-restore");
-
-    let ext_out = cmd
-        .output()
-        .map_err(|e| format!("oci_tar_extract_spawn_failed: {e}"))?;
-    if !ext_out.status.success() {
-        return Err(format!(
-            "oci_tar_extract_failed: {}",
-            String::from_utf8_lossy(&ext_out.stderr).trim()
-        ));
-    }
+    out.flush()
+        .map_err(|e| format!("oci_layer_flush_failed: {e}"))?;
     Ok(())
 }
 
-fn resolve_rootfs_dir_following_internal_symlink(rootfs: &Path, sub: &str) -> Result<PathBuf, String> {
-    let direct = rootfs.join(sub);
-    if let Ok(meta) = fs::symlink_metadata(&direct) {
-        if meta.file_type().is_symlink() {
-            let target = fs::read_link(&direct)
-                .map_err(|e| format!("oci_readlink_failed ({sub}): {e}"))?;
-            let stripped = target
-                .to_str()
-                .ok_or_else(|| format!("oci_non_utf8_symlink: {sub}"))?
-                .trim_start_matches('/');
-            let resolved = safe_join_inside(rootfs, Path::new(stripped))?;
-            fs::create_dir_all(&resolved).map_err(|e| format!("oci_mkdir_failed: {e}"))?;
-            return Ok(resolved);
-        }
+fn normalize_tar_path(raw: &str) -> Result<Option<String>, String> {
+    if raw.contains('\0') {
+        return Err("oci_tar_nul_path".to_string());
     }
-    fs::create_dir_all(&direct).map_err(|e| format!("oci_mkdir_failed ({sub}): {e}"))?;
-    Ok(direct)
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(format!("oci_tar_path_traversal: {raw}"));
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(parts.join("/")))
+    }
 }
 
-fn sh_single_quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('\'');
-    for ch in s.chars() {
-        if ch == '\'' {
-            out.push_str("'\"'\"'");
+fn join_virtual_symlink_target(parent: &[String], target: &str) -> Result<Vec<String>, String> {
+    if target.contains('\0') {
+        return Err("oci_symlink_nul_target".to_string());
+    }
+    let mut out: Vec<String> = if target.starts_with('/') {
+        Vec::new()
+    } else {
+        parent.to_vec()
+    };
+    for seg in target.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if out.pop().is_none() {
+                return Err(format!("oci_symlink_escape: {target}"));
+            }
         } else {
-            out.push(ch);
+            out.push(seg.to_string());
         }
     }
-    out.push('\'');
-    out
+    Ok(out)
 }
 
-fn build_fallback_sh_init(spec: &OciInitSpecFile) -> String {
-    let mut lines = vec![
-        "#!/bin/sh".to_string(),
-        "set -e".to_string(),
-        "ip link set lo up 2>/dev/null || true".to_string(),
-    ];
-    for kv in &spec.env {
-        if let Some((k, v)) = kv.split_once('=') {
-            if !k.is_empty() && k.bytes().all(|b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_')) {
-                lines.push(format!(
-                    "if [ -z \"${{{k}+x}}\" ]; then export {k}={}; fi",
-                    sh_single_quote(v)
-                ));
+fn resolve_virtual_path(
+    entries: &BTreeMap<String, VirtualEntry>,
+    raw_rel: &str,
+    follow_last: bool,
+) -> Result<String, String> {
+    let mut remaining: Vec<String> = raw_rel
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .map(|s| s.to_string())
+        .collect();
+    remaining.reverse();
+    let mut resolved: Vec<String> = Vec::new();
+    let mut hops = 0usize;
+
+    while let Some(part) = remaining.pop() {
+        if part == ".." {
+            return Err(format!("oci_tar_path_traversal: {raw_rel}"));
+        }
+        let is_last = remaining.is_empty();
+        resolved.push(part);
+        let cur_key = resolved.join("/");
+        if (!is_last || follow_last)
+            && entries.get(&cur_key).map(|e| e.is_symlink()).unwrap_or(false)
+        {
+            hops += 1;
+            if hops > MAX_SYMLINK_HOPS {
+                return Err(format!("oci_symlink_loop: {raw_rel}"));
+            }
+            let target = entries[&cur_key].linkname.clone();
+            if target.starts_with('/') && !is_safe_internal_abs_symlink(entries, &target) {
+                return Err(format!("oci_symlink_escape: {cur_key} -> {target}"));
+            }
+            resolved.pop();
+            let expanded = join_virtual_symlink_target(&resolved, &target)?;
+            resolved.clear();
+            for seg in expanded.into_iter().rev() {
+                remaining.push(seg);
             }
         }
     }
-    let wd = if spec.workdir.is_empty() { "/" } else { spec.workdir.as_str() };
-    lines.push(format!("cd {}", sh_single_quote(wd)));
-    let mut argv = Vec::with_capacity(spec.entrypoint.len() + spec.cmd.len());
-    argv.extend(spec.entrypoint.iter().cloned());
-    argv.extend(spec.cmd.iter().cloned());
-    let cmd_str = argv.iter().map(|a| sh_single_quote(a)).collect::<Vec<_>>().join(" ");
-    lines.push(format!("exec {cmd_str}"));
-    lines.join("\n") + "\n"
+
+    Ok(resolved.join("/"))
 }
 
-fn assemble_lxd_tarball(
-    work_dir: &Path,
-    layers: &[PathBuf],
-    img_cfg: &OciImageConfigSection,
-    init_binary_path: &Path,
-) -> Result<PathBuf, String> {
-    let rootfs = work_dir.join("rootfs");
-    fs::create_dir_all(&rootfs).map_err(|e| format!("oci_rootfs_mkdir_failed: {e}"))?;
-
-    for layer in layers {
-        apply_layer_tar(&rootfs, layer)?;
-    }
-
-    let sbin_dir = resolve_rootfs_dir_following_internal_symlink(&rootfs, "sbin")?;
-    let etc_dir = resolve_rootfs_dir_following_internal_symlink(&rootfs, "etc")?;
-    let tmp_dir = resolve_rootfs_dir_following_internal_symlink(&rootfs, "tmp")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp_dir, fs::Permissions::from_mode(0o1777));
-    }
-
-    let resolv_path = etc_dir.join("resolv.conf");
-    if let Ok(meta) = fs::symlink_metadata(&resolv_path) {
-        if meta.file_type().is_symlink() {
-            let _ = fs::remove_file(&resolv_path);
+fn is_safe_internal_abs_symlink(entries: &BTreeMap<String, VirtualEntry>, target: &str) -> bool {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in target.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
         }
+        if seg == ".." {
+            if parts.pop().is_none() {
+                return false;
+            }
+        } else {
+            parts.push(seg);
+        }
+    }
+    if parts.is_empty() {
+        return true;
+    }
+    let key = parts.join("/");
+    if entries.contains_key(&key) {
+        return true;
+    }
+    let prefix = format!("{key}/");
+    entries.keys().any(|k| k.starts_with(&prefix))
+}
+
+fn remove_virtual_subtree(entries: &mut BTreeMap<String, VirtualEntry>, target: &str) {
+    if target.is_empty() {
+        entries.clear();
+        return;
+    }
+    entries.remove(target);
+    let prefix = format!("{target}/");
+    let to_remove: Vec<String> = entries
+        .range(prefix.clone()..)
+        .take_while(|(k, _)| k.starts_with(&prefix))
+        .map(|(k, _)| k.clone())
+        .collect();
+    for k in to_remove {
+        entries.remove(&k);
+    }
+}
+
+fn remove_virtual_children(entries: &mut BTreeMap<String, VirtualEntry>, dir: &str) {
+    if dir.is_empty() {
+        entries.clear();
+        return;
+    }
+    let prefix = format!("{dir}/");
+    let to_remove: Vec<String> = entries
+        .range(prefix.clone()..)
+        .take_while(|(k, _)| k.starts_with(&prefix))
+        .map(|(k, _)| k.clone())
+        .collect();
+    for k in to_remove {
+        entries.remove(&k);
+    }
+}
+
+fn ensure_virtual_parent_dirs(
+    entries: &mut BTreeMap<String, VirtualEntry>,
+    path: &str,
+    mtime: u64,
+) {
+    let parts: Vec<&str> = path.split('/').collect();
+    if parts.len() <= 1 {
+        return;
+    }
+    let mut cur = String::new();
+    for part in &parts[..parts.len() - 1] {
+        if !cur.is_empty() {
+            cur.push('/');
+        }
+        cur.push_str(part);
+        if !entries.contains_key(&cur) {
+            entries.insert(cur.clone(), default_dir_entry(0o755, mtime));
+        }
+    }
+}
+
+fn apply_virtual_layer(
+    entries: &mut BTreeMap<String, VirtualEntry>,
+    layer_idx: usize,
+    records: &[ParsedTarRecord],
+) -> Result<(), String> {
+    for rec in records {
+        let Some(norm) = normalize_tar_path(&rec.path)? else {
+            continue;
+        };
+        let (parent, name) = match norm.rsplit_once('/') {
+            Some((p, n)) => (p, n),
+            None => ("", norm.as_str()),
+        };
+        if name == ".wh..wh..opq" {
+            let resolved_parent = if parent.is_empty() {
+                String::new()
+            } else {
+                resolve_virtual_path(entries, parent, true)?
+            };
+            remove_virtual_children(entries, &resolved_parent);
+        } else if let Some(target_name) = name.strip_prefix(".wh.") {
+            if !target_name.is_empty() && target_name != "." && target_name != ".." {
+                let resolved_parent = if parent.is_empty() {
+                    String::new()
+                } else {
+                    resolve_virtual_path(entries, parent, true)?
+                };
+                let full_target = if resolved_parent.is_empty() {
+                    target_name.to_string()
+                } else {
+                    format!("{resolved_parent}/{target_name}")
+                };
+                remove_virtual_subtree(entries, &full_target);
+            }
+        }
+    }
+
+    for rec in records {
+        let Some(norm) = normalize_tar_path(&rec.path)? else {
+            continue;
+        };
+        let name = norm.rsplit('/').next().unwrap_or("");
+        if name.starts_with(".wh.") {
+            continue;
+        }
+        if matches!(rec.entry_type, b'3' | b'4') {
+            continue;
+        }
+        let resolved = resolve_virtual_path(entries, &norm, false)?;
+        if resolved.is_empty() {
+            continue;
+        }
+
+        let mut linkname = rec.linkname.clone();
+        if rec.entry_type == b'1' {
+            if let Some(norm_link) = normalize_tar_path(&rec.linkname)? {
+                linkname = resolve_virtual_path(entries, &norm_link, false)?;
+            } else {
+                return Err(format!("oci_tar_invalid_hardlink: {}", rec.linkname));
+            }
+        }
+
+        if let Some(existing) = entries.get(&resolved) {
+            if existing.is_dir() && rec.entry_type != b'5' {
+                remove_virtual_subtree(entries, &resolved);
+            }
+        }
+
+        ensure_virtual_parent_dirs(entries, &resolved, rec.mtime);
+        let payload = if rec.entry_type == b'0' {
+            VirtualPayload::LayerFile {
+                layer_idx,
+                offset: rec.data_offset,
+                size: rec.size,
+            }
+        } else {
+            VirtualPayload::None
+        };
+        entries.insert(
+            resolved,
+            VirtualEntry {
+                entry_type: rec.entry_type,
+                mode: rec.mode,
+                uid: rec.uid,
+                gid: rec.gid,
+                mtime: rec.mtime,
+                linkname,
+                uname: rec.uname.clone(),
+                gname: rec.gname.clone(),
+                payload,
+            },
+        );
+    }
+
+    Ok(())
+}
+
+fn format_octal_field(dest: &mut [u8], value: u64) {
+    let digits = dest.len().saturating_sub(1);
+    let formatted = format!("{value:0width$o}", width = digits);
+    let bytes = formatted.as_bytes();
+    let slice = if bytes.len() > digits {
+        &bytes[bytes.len() - digits..]
+    } else {
+        bytes
+    };
+    dest[..slice.len()].copy_from_slice(slice);
+    dest[digits] = 0;
+}
+
+fn write_tar_string(dest: &mut [u8], s: &str) {
+    let bytes = s.as_bytes();
+    let len = bytes.len().min(dest.len());
+    dest[..len].copy_from_slice(&bytes[..len]);
+}
+
+fn finalize_tar_header(hdr: &mut [u8; 512]) {
+    hdr[257..263].copy_from_slice(b"ustar\0");
+    hdr[263..265].copy_from_slice(b"00");
+    hdr[148..156].fill(b' ');
+    let sum: u64 = hdr.iter().map(|&b| b as u64).sum();
+    let chk = format!("{sum:06o}\0 ");
+    hdr[148..156].copy_from_slice(chk.as_bytes());
+}
+
+fn build_pax_payload(fields: &[(&str, String)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (k, v) in fields {
+        let base = format!(" {k}={v}\n");
+        let mut total = base.len() + 1;
+        loop {
+            let digits = total.to_string().len();
+            if digits + base.len() == total {
+                break;
+            }
+            total = digits + base.len();
+        }
+        out.extend_from_slice(format!("{total}{base}").as_bytes());
+    }
+    out
+}
+
+fn write_raw_tar_entry<W: Write>(
+    writer: &mut W,
+    path: &str,
+    entry_type: u8,
+    mode: u32,
+    uid: u64,
+    gid: u64,
+    size: u64,
+    mtime: u64,
+    linkname: &str,
+    uname: &str,
+    gname: &str,
+    written_budget: &mut u64,
+) -> Result<(), String> {
+    let mut pax_fields: Vec<(&str, String)> = Vec::new();
+    if path.len() > 100 {
+        pax_fields.push(("path", path.to_string()));
+    }
+    if linkname.len() > 100 {
+        pax_fields.push(("linkpath", linkname.to_string()));
+    }
+    if size > 0o77_777_777_777 {
+        pax_fields.push(("size", size.to_string()));
+    }
+    if uid > 0o7_777_777 {
+        pax_fields.push(("uid", uid.to_string()));
+    }
+    if gid > 0o7_777_777 {
+        pax_fields.push(("gid", gid.to_string()));
+    }
+
+    if !pax_fields.is_empty() {
+        let pax_data = build_pax_payload(&pax_fields);
+        let mut pax_hdr = [0u8; 512];
+        let pax_name = format!("PaxHeaders.0/{}", &path[..path.len().min(80)]);
+        write_tar_string(&mut pax_hdr[0..100], &pax_name);
+        format_octal_field(&mut pax_hdr[100..108], 0o644);
+        format_octal_field(&mut pax_hdr[108..116], 0);
+        format_octal_field(&mut pax_hdr[116..124], 0);
+        format_octal_field(&mut pax_hdr[124..136], pax_data.len() as u64);
+        format_octal_field(&mut pax_hdr[136..148], mtime);
+        pax_hdr[156] = b'x';
+        finalize_tar_header(&mut pax_hdr);
+        let pax_padded = pax_data.len().div_ceil(512) * 512;
+        let need = 512 + pax_padded as u64;
+        if need > *written_budget {
+            return Err("oci_image_exceeds_max_uncompressed_size".to_string());
+        }
+        *written_budget -= need;
+        writer.write_all(&pax_hdr).map_err(|e| format!("oci_tar_write_failed: {e}"))?;
+        writer.write_all(&pax_data).map_err(|e| format!("oci_tar_write_failed: {e}"))?;
+        let pad = pax_padded - pax_data.len();
+        if pad > 0 {
+            writer
+                .write_all(&vec![0u8; pad])
+                .map_err(|e| format!("oci_tar_write_failed: {e}"))?;
+        }
+    }
+
+    let mut hdr = [0u8; 512];
+    write_tar_string(&mut hdr[0..100], path);
+    format_octal_field(&mut hdr[100..108], (mode & 0o7777) as u64);
+    format_octal_field(&mut hdr[108..116], uid.min(0o7_777_777));
+    format_octal_field(&mut hdr[116..124], gid.min(0o7_777_777));
+    format_octal_field(&mut hdr[124..136], size.min(0o77_777_777_777));
+    format_octal_field(&mut hdr[136..148], mtime);
+    hdr[156] = entry_type;
+    write_tar_string(&mut hdr[157..257], linkname);
+    write_tar_string(&mut hdr[265..297], uname);
+    write_tar_string(&mut hdr[297..329], gname);
+    finalize_tar_header(&mut hdr);
+
+    if 512 > *written_budget {
+        return Err("oci_image_exceeds_max_uncompressed_size".to_string());
+    }
+    *written_budget -= 512;
+    writer.write_all(&hdr).map_err(|e| format!("oci_tar_write_failed: {e}"))
+}
+
+fn write_tar_padding<W: Write>(writer: &mut W, size: u64, written_budget: &mut u64) -> Result<(), String> {
+    let rem = (size % 512) as usize;
+    if rem == 0 {
+        return Ok(());
+    }
+    let pad = 512 - rem;
+    if (pad as u64) > *written_budget {
+        return Err("oci_image_exceeds_max_uncompressed_size".to_string());
+    }
+    *written_budget -= pad as u64;
+    writer
+        .write_all(&vec![0u8; pad])
+        .map_err(|e| format!("oci_tar_pad_failed: {e}"))
+}
+
+fn assemble_lxd_tarball_with_limit(
+    work_dir: &Path,
+    layer_blobs: &[PathBuf],
+    img_cfg: &OciImageConfigSection,
+    init_bytes: &[u8],
+    max_uncompressed_bytes: u64,
+) -> Result<PathBuf, String> {
+    let mut decompress_budget = max_uncompressed_bytes;
+    let mut unpacked_paths = Vec::with_capacity(layer_blobs.len());
+    for (idx, blob) in layer_blobs.iter().enumerate() {
+        let unpacked = work_dir.join(format!("unpacked-{idx}.tar"));
+        decompress_layer_capped(blob, &unpacked, &mut decompress_budget)?;
+        let _ = fs::remove_file(blob);
+        unpacked_paths.push(unpacked);
+    }
+
+    let mut entries: BTreeMap<String, VirtualEntry> = BTreeMap::new();
+    for (idx, tar_path) in unpacked_paths.iter().enumerate() {
+        let records = read_tar_records(tar_path)?;
+        apply_virtual_layer(&mut entries, idx, &records)?;
+    }
+
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let sbin_dir = resolve_virtual_path(&entries, "sbin", true)?;
+    let etc_dir = resolve_virtual_path(&entries, "etc", true)?;
+    let tmp_dir = resolve_virtual_path(&entries, "tmp", true)?;
+
+    for (dir, mode) in [(&sbin_dir, 0o755u32), (&etc_dir, 0o755u32), (&tmp_dir, 0o1777u32)] {
+        if !dir.is_empty() {
+            ensure_virtual_parent_dirs(&mut entries, dir, now_secs);
+            if let Some(existing) = entries.get_mut(dir) {
+                if !existing.is_dir() {
+                    remove_virtual_subtree(&mut entries, dir);
+                    entries.insert(dir.clone(), default_dir_entry(mode, now_secs));
+                } else if mode == 0o1777 {
+                    existing.mode = 0o1777;
+                }
+            } else {
+                entries.insert(dir.clone(), default_dir_entry(mode, now_secs));
+            }
+        }
+    }
+
+    let resolv_key = if etc_dir.is_empty() {
+        "resolv.conf".to_string()
+    } else {
+        format!("{etc_dir}/resolv.conf")
+    };
+    if entries.get(&resolv_key).map(|e| e.is_symlink()).unwrap_or(false) {
+        entries.remove(&resolv_key);
     }
 
     let spec = OciInitSpecFile {
@@ -876,54 +1681,179 @@ fn assemble_lxd_tarball(
         user: img_cfg.user.clone().unwrap_or_default(),
     };
     let spec_bytes = serde_json::to_vec_pretty(&spec).map_err(|e| e.to_string())?;
-    fs::write(etc_dir.join("qorpera-oci-init.json"), spec_bytes)
-        .map_err(|e| format!("oci_write_init_spec_failed: {e}"))?;
-
-    let init_path = sbin_dir.join("init");
-    if fs::symlink_metadata(&init_path).is_ok() {
-        // WHY: Alpine and Debian images symlink /sbin/init; unlink first so writing init never overwrites symlink targets.
-        fs::remove_file(&init_path).map_err(|e| format!("oci_unlink_existing_init_failed: {e}"))?;
-    }
-    if init_binary_path.is_file() {
-        fs::copy(init_binary_path, &init_path)
-            .map_err(|e| format!("oci_copy_init_binary_failed: {e}"))?;
+    let spec_key = if etc_dir.is_empty() {
+        "qorpera-oci-init.json".to_string()
     } else {
-        fs::write(&init_path, build_fallback_sh_init(&spec))
-            .map_err(|e| format!("oci_write_fallback_init_failed: {e}"))?;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&init_path, fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("oci_chmod_init_failed: {e}"))?;
-    }
+        format!("{etc_dir}/qorpera-oci-init.json")
+    };
+    entries.insert(
+        spec_key,
+        VirtualEntry {
+            entry_type: b'0',
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            mtime: now_secs,
+            linkname: String::new(),
+            uname: "root".to_string(),
+            gname: "root".to_string(),
+            payload: VirtualPayload::Inline(spec_bytes),
+        },
+    );
 
-    let now_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let init_key = if sbin_dir.is_empty() {
+        "init".to_string()
+    } else {
+        format!("{sbin_dir}/init")
+    };
+    if entries.get(&init_key).map(|e| e.is_dir()).unwrap_or(false) {
+        remove_virtual_subtree(&mut entries, &init_key);
+    }
+    entries.insert(
+        init_key,
+        VirtualEntry {
+            entry_type: b'0',
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            mtime: now_secs,
+            linkname: String::new(),
+            uname: "root".to_string(),
+            gname: "root".to_string(),
+            payload: VirtualPayload::Inline(init_bytes.to_vec()),
+        },
+    );
+
     let metadata_yaml = format!(
         "architecture: {}\ncreation_date: {now_secs}\nproperties:\n  description: qorpera-oci\n",
         host_lxd_arch()
     );
-    fs::write(work_dir.join("metadata.yaml"), metadata_yaml)
-        .map_err(|e| format!("oci_write_metadata_failed: {e}"))?;
+    let metadata_bytes = metadata_yaml.as_bytes();
 
     let tar_path = work_dir.join("lxd-image.tar");
-    let pack = Command::new("tar")
-        .arg("-cf")
-        .arg(&tar_path)
-        .arg("-C")
-        .arg(work_dir)
-        .arg("metadata.yaml")
-        .arg("rootfs")
-        .output()
-        .map_err(|e| format!("oci_tar_pack_spawn_failed: {e}"))?;
-    if !pack.status.success() {
-        return Err(format!(
-            "oci_tar_pack_failed: {}",
-            String::from_utf8_lossy(&pack.stderr).trim()
-        ));
+    let out_file = File::create(&tar_path).map_err(|e| format!("oci_tar_create_failed: {e}"))?;
+    let mut writer = io::BufWriter::with_capacity(64 * 1024, out_file);
+    let mut write_budget = max_uncompressed_bytes;
+
+    write_raw_tar_entry(
+        &mut writer,
+        "metadata.yaml",
+        b'0',
+        0o644,
+        0,
+        0,
+        metadata_bytes.len() as u64,
+        now_secs,
+        "",
+        "root",
+        "root",
+        &mut write_budget,
+    )?;
+    if (metadata_bytes.len() as u64) > write_budget {
+        return Err("oci_image_exceeds_max_uncompressed_size".to_string());
+    }
+    write_budget -= metadata_bytes.len() as u64;
+    writer
+        .write_all(metadata_bytes)
+        .map_err(|e| format!("oci_tar_write_failed: {e}"))?;
+    write_tar_padding(&mut writer, metadata_bytes.len() as u64, &mut write_budget)?;
+
+    write_raw_tar_entry(
+        &mut writer,
+        "rootfs/",
+        b'5',
+        0o755,
+        0,
+        0,
+        0,
+        now_secs,
+        "",
+        "root",
+        "root",
+        &mut write_budget,
+    )?;
+
+    let mut layer_files: Vec<File> = Vec::with_capacity(unpacked_paths.len());
+    for path in &unpacked_paths {
+        layer_files.push(File::open(path).map_err(|e| format!("oci_layer_reopen_failed: {e}"))?);
+    }
+    let mut copy_buf = vec![0u8; 64 * 1024];
+
+    for (rel_path, entry) in &entries {
+        let tar_entry_path = if entry.is_dir() {
+            format!("rootfs/{rel_path}/")
+        } else {
+            format!("rootfs/{rel_path}")
+        };
+        let tar_linkname = if entry.entry_type == b'1' {
+            format!("rootfs/{}", entry.linkname)
+        } else {
+            entry.linkname.clone()
+        };
+        let size = entry.size();
+        write_raw_tar_entry(
+            &mut writer,
+            &tar_entry_path,
+            entry.entry_type,
+            entry.mode,
+            entry.uid,
+            entry.gid,
+            size,
+            entry.mtime,
+            &tar_linkname,
+            &entry.uname,
+            &entry.gname,
+            &mut write_budget,
+        )?;
+
+        match &entry.payload {
+            VirtualPayload::None => {}
+            VirtualPayload::Inline(bytes) => {
+                if (bytes.len() as u64) > write_budget {
+                    return Err("oci_image_exceeds_max_uncompressed_size".to_string());
+                }
+                write_budget -= bytes.len() as u64;
+                writer
+                    .write_all(bytes)
+                    .map_err(|e| format!("oci_tar_write_failed: {e}"))?;
+                write_tar_padding(&mut writer, bytes.len() as u64, &mut write_budget)?;
+            }
+            VirtualPayload::LayerFile {
+                layer_idx,
+                offset,
+                size,
+            } => {
+                if *size > write_budget {
+                    return Err("oci_image_exceeds_max_uncompressed_size".to_string());
+                }
+                write_budget -= *size;
+                let src = &mut layer_files[*layer_idx];
+                src.seek(SeekFrom::Start(*offset))
+                    .map_err(|e| format!("oci_layer_seek_failed: {e}"))?;
+                let mut left = *size;
+                while left > 0 {
+                    let want = (left as usize).min(copy_buf.len());
+                    src.read_exact(&mut copy_buf[..want])
+                        .map_err(|e| format!("oci_layer_copy_read_failed: {e}"))?;
+                    writer
+                        .write_all(&copy_buf[..want])
+                        .map_err(|e| format!("oci_layer_copy_write_failed: {e}"))?;
+                    left -= want as u64;
+                }
+                write_tar_padding(&mut writer, *size, &mut write_budget)?;
+            }
+        }
+    }
+
+    writer
+        .write_all(&[0u8; 1024])
+        .map_err(|e| format!("oci_tar_trailer_failed: {e}"))?;
+    writer
+        .flush()
+        .map_err(|e| format!("oci_tar_flush_failed: {e}"))?;
+    drop(layer_files);
+    for path in unpacked_paths {
+        let _ = fs::remove_file(path);
     }
     Ok(tar_path)
 }
@@ -938,10 +1868,20 @@ pub async fn ensure_oci_image_imported(
     locks: &OciImportLocks,
 ) -> Result<String, String> {
     let parsed = parse_oci_ref(server, alias_ref)?;
+    let init_path = config.init_binary_path.clone();
+    let init_bytes = tokio::task::spawn_blocking(move || fs::read(&init_path))
+        .await
+        .map_err(|e| format!("oci_init_read_join_failed: {e}"))?
+        .map_err(|_| "oci_init_binary_missing".to_string())?;
+    if init_bytes.is_empty() {
+        return Err("oci_init_binary_missing".to_string());
+    }
+    let init_sha = sha256_hex(&init_bytes);
+    let auth = config.registry_auth_header.as_deref();
 
     let (manifest_digest_hex, manifest_doc) =
-        fetch_resolved_manifest(&parsed.host_port, &parsed.repo, &parsed.reference).await?;
-    let lxd_alias = format!("qoci-v1-{}", &manifest_digest_hex[..32]);
+        fetch_resolved_manifest(&parsed.host_port, &parsed.repo, &parsed.reference, auth).await?;
+    let lxd_alias = compute_oci_cache_alias(&manifest_digest_hex, &init_sha);
 
     if let Some(fp) = lxd_lookup_alias(socket_path, project, &lxd_alias).await? {
         return Ok(fp);
@@ -966,44 +1906,55 @@ pub async fn ensure_oci_image_imported(
     }
 
     let cfg_path = format!("/v2/{}/blobs/{}", parsed.repo, cfg_desc.digest);
-    let (cfg_status, _, cfg_bytes) = registry_get_bytes(&parsed.host_port, &cfg_path, None).await?;
+    let (cfg_status, _, cfg_bytes) = registry_get_bytes(&parsed.host_port, &cfg_path, None, auth).await?;
     if !cfg_status.is_success() {
         return Err(format!("oci_config_http_{}", cfg_status.as_u16()));
     }
     let cfg_doc: OciImageConfigDoc = serde_json::from_slice(&cfg_bytes)
         .map_err(|e| format!("oci_config_invalid_json: {e}"))?;
 
-    let seq = IMPORT_SEQ.fetch_add(1, Ordering::Relaxed);
-    let staging_base = if fs::create_dir_all(&config.staging_dir).is_ok() {
-        config.staging_dir.clone()
-    } else {
-        let fallback = std::env::temp_dir().join("qorpera-oci-staging");
-        fs::create_dir_all(&fallback).map_err(|e| format!("oci_staging_mkdir_failed: {e}"))?;
-        fallback
-    };
-    let work_dir = staging_base.join(format!("import-{}-{seq}", std::process::id()));
-    fs::create_dir_all(&work_dir).map_err(|e| format!("oci_workdir_mkdir_failed: {e}"))?;
-    let _cleanup = TempDirGuard(work_dir.clone());
+    let staging_dir = config.staging_dir.clone();
+    let work_dir = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
+        let base = if fs::create_dir_all(&staging_dir).is_ok() {
+            staging_dir
+        } else {
+            let fallback = std::env::temp_dir().join("qorpera-oci-staging");
+            fs::create_dir_all(&fallback).map_err(|e| format!("oci_staging_mkdir_failed: {e}"))?;
+            fallback
+        };
+        let dir = base.join(format!("import-{}", random_hex_16()));
+        fs::create_dir_all(&dir).map_err(|e| format!("oci_workdir_mkdir_failed: {e}"))?;
+        Ok(dir)
+    })
+    .await
+    .map_err(|e| format!("oci_workdir_join_failed: {e}"))??;
+    let cleanup = AsyncDirCleanup::new(work_dir.clone());
 
     let mut remaining_budget = MAX_TOTAL_LAYER_BYTES;
     let mut layer_paths = Vec::with_capacity(manifest_doc.layers.len());
     for (idx, layer) in manifest_doc.layers.iter().enumerate() {
         let blob_path = format!("/v2/{}/blobs/{}", parsed.repo, layer.digest);
-        let dest = work_dir.join(format!("layer-{idx}.tar"));
-        registry_download_blob(&parsed.host_port, &blob_path, &dest, &mut remaining_budget).await?;
+        let dest = work_dir.join(format!("layer-{idx}.blob"));
+        registry_download_blob(&parsed.host_port, &blob_path, &dest, &mut remaining_budget, auth).await?;
         layer_paths.push(dest);
     }
 
     let work_clone = work_dir.clone();
-    let init_bin = config.init_binary_path.clone();
     let tar_path = tokio::task::spawn_blocking(move || {
-        assemble_lxd_tarball(&work_clone, &layer_paths, &cfg_doc.config, &init_bin)
+        assemble_lxd_tarball_with_limit(
+            &work_clone,
+            &layer_paths,
+            &cfg_doc.config,
+            &init_bytes,
+            MAX_UNCOMPRESSED_IMAGE_BYTES,
+        )
     })
     .await
     .map_err(|e| format!("oci_assemble_join_failed: {e}"))??;
 
     let fingerprint = lxd_upload_image_tar(socket_path, project, &tar_path).await?;
     lxd_register_alias(socket_path, project, &lxd_alias, &fingerprint).await?;
+    cleanup.remove_now().await;
     Ok(fingerprint)
 }
 
@@ -1023,10 +1974,11 @@ async fn fetch_resolved_manifest(
     host_port: &str,
     repo: &str,
     reference: &str,
+    auth_header: Option<&str>,
 ) -> Result<(String, OciManifestOrIndex), String> {
     let path = format!("/v2/{repo}/manifests/{reference}");
     let (status, header_digest, bytes) =
-        registry_get_bytes(host_port, &path, Some(MANIFEST_ACCEPT)).await?;
+        registry_get_bytes(host_port, &path, Some(MANIFEST_ACCEPT), auth_header).await?;
     if !status.is_success() {
         return Err(format!("oci_manifest_http_{}: {path}", status.as_u16()));
     }
@@ -1057,7 +2009,7 @@ async fn fetch_resolved_manifest(
         validate_digest(&chosen.digest)?;
         let child_path = format!("/v2/{repo}/manifests/{}", chosen.digest);
         let (c_status, c_header, c_bytes) =
-            registry_get_bytes(host_port, &child_path, Some(MANIFEST_ACCEPT)).await?;
+            registry_get_bytes(host_port, &child_path, Some(MANIFEST_ACCEPT), auth_header).await?;
         if !c_status.is_success() {
             return Err(format!("oci_child_manifest_http_{}: {child_path}", c_status.as_u16()));
         }
@@ -1084,6 +2036,39 @@ async fn fetch_resolved_manifest(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write_test_tar(path: &Path, items: &[(&str, u8, u32, u64, u64, &str, &[u8])]) {
+        let mut f = File::create(path).unwrap();
+        let mut budget = 64 * 1024 * 1024u64;
+        for &(name, kind, mode, uid, gid, link, data) in items {
+            write_raw_tar_entry(
+                &mut f,
+                name,
+                kind,
+                mode,
+                uid,
+                gid,
+                data.len() as u64,
+                1_700_000_000,
+                link,
+                "user",
+                "group",
+                &mut budget,
+            )
+            .unwrap();
+            if !data.is_empty() {
+                f.write_all(data).unwrap();
+                write_tar_padding(&mut f, data.len() as u64, &mut budget).unwrap();
+            }
+        }
+        f.write_all(&[0u8; 1024]).unwrap();
+    }
+
+    fn make_temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("qorpera-oci-{tag}-{}", random_hex_16()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     #[test]
     fn sha256_matches_standard_vectors() {
@@ -1117,61 +2102,154 @@ mod tests {
     }
 
     #[test]
-    fn assemble_handles_whiteouts_and_unlinks_init_symlink() {
-        let work = std::env::temp_dir().join(format!(
-            "qorpera-oci-unit-{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _guard = TempDirGuard(work.clone());
-        fs::create_dir_all(&work).unwrap();
+    fn cache_alias_changes_when_init_binary_hash_changes() {
+        let manifest = "a".repeat(64);
+        let a1 = compute_oci_cache_alias(&manifest, &"1".repeat(64));
+        let a2 = compute_oci_cache_alias(&manifest, &"2".repeat(64));
+        assert_ne!(a1, a2);
+        assert!(a1.starts_with("qoci-v2-"));
+    }
 
-        let l1_src = work.join("l1");
-        fs::create_dir_all(l1_src.join("sbin")).unwrap();
-        fs::create_dir_all(l1_src.join("app")).unwrap();
-        fs::write(l1_src.join("app/keep.txt"), "keep").unwrap();
-        fs::write(l1_src.join("app/delete-me.txt"), "gone").unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink("/bin/busybox", l1_src.join("sbin/init")).unwrap();
-        let l1_tar = work.join("l1.tar");
-        assert!(Command::new("tar")
-            .args(["-cf", l1_tar.to_str().unwrap(), "-C", l1_src.to_str().unwrap(), "."])
-            .status()
-            .unwrap()
-            .success());
+    #[test]
+    fn assemble_preserves_uid_gid_handles_opaque_and_file_whiteouts_and_replaces_init_symlink() {
+        let work = make_temp_dir("merge");
+        let l1 = work.join("l1.tar");
+        let l2 = work.join("l2.tar");
+        write_test_tar(
+            &l1,
+            &[
+                ("sbin/", b'5', 0o755, 0, 0, "", b""),
+                ("sbin/init", b'2', 0o777, 0, 0, "/bin/busybox", b""),
+                ("app/", b'5', 0o755, 1001, 1001, "", b""),
+                ("app/keep.txt", b'0', 0o640, 1001, 1001, "", b"keep"),
+                ("app/delete-me.txt", b'0', 0o644, 0, 0, "", b"gone"),
+                ("cache/", b'5', 0o755, 1001, 1001, "", b""),
+                ("cache/stale.txt", b'0', 0o644, 1001, 1001, "", b"old"),
+            ],
+        );
+        write_test_tar(
+            &l2,
+            &[
+                ("app/.wh.delete-me.txt", b'0', 0o644, 0, 0, "", b""),
+                ("cache/.wh..wh..opq", b'0', 0o644, 0, 0, "", b""),
+                ("cache/fresh.txt", b'0', 0o600, 1001, 1001, "", b"new"),
+            ],
+        );
 
-        let l2_src = work.join("l2");
-        fs::create_dir_all(l2_src.join("app")).unwrap();
-        fs::write(l2_src.join("app/.wh.delete-me.txt"), "").unwrap();
-        let l2_tar = work.join("l2.tar");
-        assert!(Command::new("tar")
-            .args(["-cf", l2_tar.to_str().unwrap(), "-C", l2_src.to_str().unwrap(), "."])
-            .status()
-            .unwrap()
-            .success());
-
-        let assemble_dir = work.join("assemble");
-        fs::create_dir_all(&assemble_dir).unwrap();
         let cfg = OciImageConfigSection {
             entrypoint: Some(vec!["/bin/sh".to_string()]),
             cmd: Some(vec!["-c".to_string(), "echo hi".to_string()]),
             working_dir: Some("/app".to_string()),
             env: Some(vec!["PORT=3000".to_string()]),
-            user: None,
+            user: Some("1001:1001".to_string()),
         };
-        let fake_init = work.join("nonexistent-init-binary");
-        let out_tar = assemble_lxd_tarball(&assemble_dir, &[l1_tar, l2_tar], &cfg, &fake_init).unwrap();
-        assert!(out_tar.is_file());
-        assert!(assemble_dir.join("rootfs/app/keep.txt").is_file());
-        assert!(!assemble_dir.join("rootfs/app/delete-me.txt").exists());
-        let init_meta = fs::symlink_metadata(assemble_dir.join("rootfs/sbin/init")).unwrap();
-        assert!(!init_meta.file_type().is_symlink());
-        let spec_json: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(assemble_dir.join("rootfs/etc/qorpera-oci-init.json")).unwrap())
-                .unwrap();
-        assert_eq!(spec_json["workdir"], "/app");
-        assert_eq!(spec_json["cmd"][1], "echo hi");
+        let out_tar = assemble_lxd_tarball_with_limit(
+            &work,
+            &[l1, l2],
+            &cfg,
+            b"ELF-INIT-BIN",
+            MAX_UNCOMPRESSED_IMAGE_BYTES,
+        )
+        .unwrap();
+        assert!(!work.join("rootfs").exists());
+
+        let records = read_tar_records(&out_tar).unwrap();
+        let by_path: HashMap<String, ParsedTarRecord> = records
+            .into_iter()
+            .map(|r| (r.path.trim_end_matches('/').to_string(), r))
+            .collect();
+        let keep = by_path.get("rootfs/app/keep.txt").unwrap();
+        assert_eq!(keep.uid, 1001);
+        assert_eq!(keep.gid, 1001);
+        assert_eq!(keep.mode, 0o640);
+        assert!(!by_path.contains_key("rootfs/app/delete-me.txt"));
+        assert!(!by_path.contains_key("rootfs/cache/stale.txt"));
+        let fresh = by_path.get("rootfs/cache/fresh.txt").unwrap();
+        assert_eq!(fresh.uid, 1001);
+        assert_eq!(fresh.mode, 0o600);
+        let init = by_path.get("rootfs/sbin/init").unwrap();
+        assert_eq!(init.entry_type, b'0');
+        assert_eq!(init.mode, 0o755);
+        assert_eq!(init.size, 12);
+        let tmp = by_path.get("rootfs/tmp").unwrap();
+        assert_eq!(tmp.mode, 0o1777);
+        assert!(by_path.contains_key("rootfs/etc/qorpera-oci-init.json"));
+
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn assemble_blocks_two_layer_and_chained_symlink_escapes_without_touching_host() {
+        let work = make_temp_dir("symlink-escape");
+        let victim = make_temp_dir("host-victim");
+        let victim_str = victim.to_str().unwrap();
+
+        let l1 = work.join("l1.tar");
+        let l2 = work.join("l2.tar");
+        write_test_tar(&l1, &[("x", b'2', 0o777, 0, 0, victim_str, b"")]);
+        write_test_tar(&l2, &[("x/pwn.txt", b'0', 0o644, 0, 0, "", b"owned")]);
+        let err = assemble_lxd_tarball_with_limit(
+            &work,
+            &[l1, l2],
+            &OciImageConfigSection::default(),
+            b"INIT",
+            MAX_UNCOMPRESSED_IMAGE_BYTES,
+        )
+        .unwrap_err();
+        assert!(err.contains("oci_symlink_escape"), "unexpected err: {err}");
+        assert!(!victim.join("pwn.txt").exists());
+
+        let l3 = work.join("l3.tar");
+        write_test_tar(
+            &l3,
+            &[
+                ("etc", b'2', 0o777, 0, 0, "etc2", b""),
+                ("etc2", b'2', 0o777, 0, 0, victim_str, b""),
+            ],
+        );
+        let err2 = assemble_lxd_tarball_with_limit(
+            &work,
+            &[l3],
+            &OciImageConfigSection::default(),
+            b"INIT",
+            MAX_UNCOMPRESSED_IMAGE_BYTES,
+        )
+        .unwrap_err();
+        assert!(err2.contains("oci_symlink_escape"), "unexpected err2: {err2}");
+        assert!(!victim.join("qorpera-oci-init.json").exists());
+
+        let _ = fs::remove_dir_all(&work);
+        let _ = fs::remove_dir_all(&victim);
+    }
+
+    #[test]
+    fn assemble_enforces_uncompressed_size_limit() {
+        let work = make_temp_dir("cap");
+        let l1 = work.join("l1.tar");
+        let payload = vec![b'z'; 64 * 1024];
+        write_test_tar(&l1, &[("big.bin", b'0', 0o644, 0, 0, "", &payload)]);
+        let err = assemble_lxd_tarball_with_limit(
+            &work,
+            &[l1],
+            &OciImageConfigSection::default(),
+            b"INIT",
+            16 * 1024,
+        )
+        .unwrap_err();
+        assert_eq!(err, "oci_image_exceeds_max_uncompressed_size");
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn cleanup_stale_staging_dirs_sweeps_only_import_prefixed_dirs() {
+        let root = make_temp_dir("sweep");
+        let stale = root.join("import-deadbeef");
+        let keep = root.join("keep-dir");
+        fs::create_dir_all(&stale).unwrap();
+        fs::create_dir_all(&keep).unwrap();
+        cleanup_stale_staging_dirs(&root);
+        assert!(!stale.exists());
+        assert!(keep.exists());
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -20,24 +20,168 @@ struct OciInitSpec {
     user: String,
 }
 
+mod dhcp_proto {
+    use std::net::Ipv4Addr;
+
+    pub const DHCP_MAGIC: [u8; 4] = [99, 130, 83, 99];
+    pub const DHCP_DISCOVER: u8 = 1;
+    pub const DHCP_OFFER: u8 = 2;
+    pub const DHCP_REQUEST: u8 = 3;
+    pub const DHCP_ACK: u8 = 5;
+    pub const DEFAULT_LEASE_TIME_SEC: u32 = 3600;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ParsedDhcp {
+        pub msg_type: u8,
+        pub yiaddr: Ipv4Addr,
+        pub server_id: Option<Ipv4Addr>,
+        pub mask: Option<Ipv4Addr>,
+        pub router: Option<Ipv4Addr>,
+        pub dns: Vec<Ipv4Addr>,
+        pub lease_time_sec: Option<u32>,
+    }
+
+    pub fn build_dhcp_packet(
+        xid: u32,
+        mac: [u8; 6],
+        msg_type: u8,
+        requested_ip: Option<Ipv4Addr>,
+        server_id: Option<Ipv4Addr>,
+        ciaddr: Option<Ipv4Addr>,
+    ) -> [u8; 300] {
+        let mut pkt = [0u8; 300];
+        pkt[0] = 1;
+        pkt[1] = 1;
+        pkt[2] = 6;
+        pkt[4..8].copy_from_slice(&xid.to_be_bytes());
+        // WHY: Broadcast flag lets dnsmasq answer on 255.255.255.255:68 before eth0 has an IPv4 address.
+        pkt[10] = 0x80;
+        if let Some(ip) = ciaddr {
+            pkt[12..16].copy_from_slice(&ip.octets());
+        }
+        pkt[28..34].copy_from_slice(&mac);
+        pkt[236..240].copy_from_slice(&DHCP_MAGIC);
+
+        let mut i = 240;
+        pkt[i] = 53;
+        pkt[i + 1] = 1;
+        pkt[i + 2] = msg_type;
+        i += 3;
+
+        if let Some(ip) = requested_ip {
+            pkt[i] = 50;
+            pkt[i + 1] = 4;
+            pkt[i + 2..i + 6].copy_from_slice(&ip.octets());
+            i += 6;
+        }
+        if let Some(sid) = server_id {
+            pkt[i] = 54;
+            pkt[i + 1] = 4;
+            pkt[i + 2..i + 6].copy_from_slice(&sid.octets());
+            i += 6;
+        }
+        pkt[i] = 55;
+        pkt[i + 1] = 4;
+        pkt[i + 2] = 1;
+        pkt[i + 3] = 3;
+        pkt[i + 4] = 6;
+        pkt[i + 5] = 51;
+        i += 6;
+
+        pkt[i] = 255;
+        pkt
+    }
+
+    pub fn parse_dhcp_reply(buf: &[u8], expected_xid: u32) -> Option<ParsedDhcp> {
+        if buf.len() < 244 || buf[0] != 2 || buf[4..8] != expected_xid.to_be_bytes() {
+            return None;
+        }
+        if buf[236..240] != DHCP_MAGIC {
+            return None;
+        }
+        let yiaddr = Ipv4Addr::new(buf[16], buf[17], buf[18], buf[19]);
+        let mut msg_type = 0u8;
+        let mut server_id = None;
+        let mut mask = None;
+        let mut router = None;
+        let mut dns = Vec::new();
+        let mut lease_time_sec = None;
+
+        let mut i = 240;
+        while i < buf.len() {
+            let opt = buf[i];
+            if opt == 255 {
+                break;
+            }
+            if opt == 0 {
+                i += 1;
+                continue;
+            }
+            if i + 1 >= buf.len() {
+                break;
+            }
+            let len = buf[i + 1] as usize;
+            if i + 2 + len > buf.len() {
+                break;
+            }
+            let val = &buf[i + 2..i + 2 + len];
+            match opt {
+                53 if len >= 1 => msg_type = val[0],
+                54 if len == 4 => server_id = Some(Ipv4Addr::new(val[0], val[1], val[2], val[3])),
+                51 if len == 4 => lease_time_sec = Some(u32::from_be_bytes([val[0], val[1], val[2], val[3]])),
+                1 if len == 4 => mask = Some(Ipv4Addr::new(val[0], val[1], val[2], val[3])),
+                3 if len >= 4 => router = Some(Ipv4Addr::new(val[0], val[1], val[2], val[3])),
+                6 => {
+                    for chunk in val.chunks_exact(4) {
+                        dns.push(Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]));
+                    }
+                }
+                _ => {}
+            }
+            i += 2 + len;
+        }
+        if msg_type == 0 {
+            return None;
+        }
+        if server_id.is_none() && (buf[20] | buf[21] | buf[22] | buf[23]) != 0 {
+            server_id = Some(Ipv4Addr::new(buf[20], buf[21], buf[22], buf[23]));
+        }
+        Some(ParsedDhcp {
+            msg_type,
+            yiaddr,
+            server_id,
+            mask,
+            router,
+            dns,
+            lease_time_sec,
+        })
+    }
+
+    pub fn renewal_sleep_secs(lease_time_sec: u32) -> u64 {
+        let half = (lease_time_sec as u64) / 2;
+        half.clamp(30, 86_400)
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux_net {
+    use super::dhcp_proto::{
+        build_dhcp_packet, parse_dhcp_reply, renewal_sleep_secs, DEFAULT_LEASE_TIME_SEC, DHCP_ACK,
+        DHCP_DISCOVER, DHCP_OFFER, DHCP_REQUEST,
+    };
     use std::fs;
     use std::mem;
     use std::net::Ipv4Addr;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    const DHCP_MAGIC: [u8; 4] = [99, 130, 83, 99];
-    const DHCP_DISCOVER: u8 = 1;
-    const DHCP_OFFER: u8 = 2;
-    const DHCP_REQUEST: u8 = 3;
-    const DHCP_ACK: u8 = 5;
-
+    #[derive(Clone)]
     struct DhcpLease {
         ip: Ipv4Addr,
         mask: Ipv4Addr,
         router: Option<Ipv4Addr>,
+        server_id: Option<Ipv4Addr>,
         dns: Vec<Ipv4Addr>,
+        lease_time_sec: u32,
     }
 
     fn make_ifreq(ifname: &str) -> libc::ifreq {
@@ -84,123 +228,6 @@ mod linux_net {
         Some(mac)
     }
 
-    fn build_dhcp_packet(
-        xid: u32,
-        mac: [u8; 6],
-        msg_type: u8,
-        requested_ip: Option<Ipv4Addr>,
-        server_id: Option<Ipv4Addr>,
-    ) -> [u8; 300] {
-        let mut pkt = [0u8; 300];
-        pkt[0] = 1;
-        pkt[1] = 1;
-        pkt[2] = 6;
-        pkt[4..8].copy_from_slice(&xid.to_be_bytes());
-        // WHY: Broadcast flag lets dnsmasq answer on 255.255.255.255:68 before eth0 has an IPv4 address.
-        pkt[10] = 0x80;
-        pkt[28..34].copy_from_slice(&mac);
-        pkt[236..240].copy_from_slice(&DHCP_MAGIC);
-
-        let mut i = 240;
-        pkt[i] = 53;
-        pkt[i + 1] = 1;
-        pkt[i + 2] = msg_type;
-        i += 3;
-
-        if let Some(ip) = requested_ip {
-            pkt[i] = 50;
-            pkt[i + 1] = 4;
-            pkt[i + 2..i + 6].copy_from_slice(&ip.octets());
-            i += 6;
-        }
-        if let Some(sid) = server_id {
-            pkt[i] = 54;
-            pkt[i + 1] = 4;
-            pkt[i + 2..i + 6].copy_from_slice(&sid.octets());
-            i += 6;
-        }
-        pkt[i] = 55;
-        pkt[i + 1] = 3;
-        pkt[i + 2] = 1;
-        pkt[i + 3] = 3;
-        pkt[i + 4] = 6;
-        i += 5;
-
-        pkt[i] = 255;
-        pkt
-    }
-
-    struct ParsedDhcp {
-        msg_type: u8,
-        yiaddr: Ipv4Addr,
-        server_id: Option<Ipv4Addr>,
-        mask: Option<Ipv4Addr>,
-        router: Option<Ipv4Addr>,
-        dns: Vec<Ipv4Addr>,
-    }
-
-    fn parse_dhcp_reply(buf: &[u8], expected_xid: u32) -> Option<ParsedDhcp> {
-        if buf.len() < 244 || buf[0] != 2 || buf[4..8] != expected_xid.to_be_bytes() {
-            return None;
-        }
-        if buf[236..240] != DHCP_MAGIC {
-            return None;
-        }
-        let yiaddr = Ipv4Addr::new(buf[16], buf[17], buf[18], buf[19]);
-        let mut msg_type = 0u8;
-        let mut server_id = None;
-        let mut mask = None;
-        let mut router = None;
-        let mut dns = Vec::new();
-
-        let mut i = 240;
-        while i < buf.len() {
-            let opt = buf[i];
-            if opt == 255 {
-                break;
-            }
-            if opt == 0 {
-                i += 1;
-                continue;
-            }
-            if i + 1 >= buf.len() {
-                break;
-            }
-            let len = buf[i + 1] as usize;
-            if i + 2 + len > buf.len() {
-                break;
-            }
-            let val = &buf[i + 2..i + 2 + len];
-            match opt {
-                53 if len >= 1 => msg_type = val[0],
-                54 if len == 4 => server_id = Some(Ipv4Addr::new(val[0], val[1], val[2], val[3])),
-                1 if len == 4 => mask = Some(Ipv4Addr::new(val[0], val[1], val[2], val[3])),
-                3 if len >= 4 => router = Some(Ipv4Addr::new(val[0], val[1], val[2], val[3])),
-                6 => {
-                    for chunk in val.chunks_exact(4) {
-                        dns.push(Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]));
-                    }
-                }
-                _ => {}
-            }
-            i += 2 + len;
-        }
-        if msg_type == 0 {
-            return None;
-        }
-        if server_id.is_none() && (buf[20] | buf[21] | buf[22] | buf[23]) != 0 {
-            server_id = Some(Ipv4Addr::new(buf[20], buf[21], buf[22], buf[23]));
-        }
-        Some(ParsedDhcp {
-            msg_type,
-            yiaddr,
-            server_id,
-            mask,
-            router,
-            dns,
-        })
-    }
-
     fn ipv4_header_checksum(hdr: &[u8]) -> u16 {
         let mut sum: u32 = 0;
         let mut i = 0;
@@ -214,13 +241,14 @@ mod linux_net {
         !(sum as u16)
     }
 
-    fn wrap_ip_udp_dhcp(dhcp: &[u8; 300]) -> [u8; 328] {
+    fn wrap_ip_udp_dhcp(dhcp: &[u8; 300], src_ip: Ipv4Addr) -> [u8; 328] {
         let mut pkt = [0u8; 328];
         let total_len: u16 = 328;
         pkt[0] = 0x45;
         pkt[2..4].copy_from_slice(&total_len.to_be_bytes());
         pkt[8] = 64;
         pkt[9] = 17;
+        pkt[12..16].copy_from_slice(&src_ip.octets());
         pkt[16..20].copy_from_slice(&[255, 255, 255, 255]);
         let csum = ipv4_header_checksum(&pkt[0..20]);
         pkt[10..12].copy_from_slice(&csum.to_be_bytes());
@@ -248,19 +276,17 @@ mod linux_net {
         Some(&ip_pkt[ihl + 8..])
     }
 
-    fn obtain_dhcp_lease(ifname: &str, mac: [u8; 6]) -> Option<DhcpLease> {
+    fn open_dhcp_packet_socket(ifname: &str) -> Option<(libc::c_int, u32)> {
         let if_c = format!("{ifname}\0");
         let ifindex = unsafe { libc::if_nametoindex(if_c.as_ptr() as *const libc::c_char) };
         if ifindex == 0 {
             return None;
         }
-
         let eth_p_ip_be = (libc::ETH_P_IP as u16).to_be() as libc::c_int;
         let fd = unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_DGRAM, eth_p_ip_be) };
         if fd < 0 {
             return None;
         }
-
         let tv = libc::timeval {
             tv_sec: 0,
             tv_usec: 600_000,
@@ -274,7 +300,6 @@ mod linux_net {
                 mem::size_of::<libc::timeval>() as libc::socklen_t,
             );
         }
-
         let mut bind_addr: libc::sockaddr_ll = unsafe { mem::zeroed() };
         bind_addr.sll_family = libc::AF_PACKET as u16;
         bind_addr.sll_protocol = (libc::ETH_P_IP as u16).to_be();
@@ -292,39 +317,111 @@ mod linux_net {
             }
             return None;
         }
+        Some((fd, ifindex))
+    }
 
+    fn make_xid(mac: [u8; 6]) -> u32 {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(1);
+        nanos ^ u32::from_be_bytes([mac[2], mac[3], mac[4], mac[5]]) ^ std::process::id()
+    }
+
+    fn send_broadcast_dhcp(fd: libc::c_int, ifindex: u32, raw: &[u8]) -> bool {
         let mut dst_addr: libc::sockaddr_ll = unsafe { mem::zeroed() };
         dst_addr.sll_family = libc::AF_PACKET as u16;
         dst_addr.sll_protocol = (libc::ETH_P_IP as u16).to_be();
         dst_addr.sll_ifindex = ifindex as libc::c_int;
         dst_addr.sll_halen = 6;
         dst_addr.sll_addr[0..6].copy_from_slice(&[0xff; 6]);
-
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.subsec_nanos())
-            .unwrap_or(1);
-        let xid = nanos ^ u32::from_be_bytes([mac[2], mac[3], mac[4], mac[5]]) ^ std::process::id();
-        let mut buf = [0u8; 1600];
-
-        let send_pkt = |raw: &[u8]| -> bool {
-            let n = unsafe {
-                libc::sendto(
-                    fd,
-                    raw.as_ptr() as *const libc::c_void,
-                    raw.len(),
-                    0,
-                    &dst_addr as *const libc::sockaddr_ll as *const libc::sockaddr,
-                    mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t,
-                )
-            };
-            n == raw.len() as isize
+        let n = unsafe {
+            libc::sendto(
+                fd,
+                raw.as_ptr() as *const libc::c_void,
+                raw.len(),
+                0,
+                &dst_addr as *const libc::sockaddr_ll as *const libc::sockaddr,
+                mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t,
+            )
         };
+        n == raw.len() as isize
+    }
+
+    fn renew_dhcp_lease(ifname: &str, mac: [u8; 6], current: &DhcpLease) -> Option<DhcpLease> {
+        let (fd, ifindex) = open_dhcp_packet_socket(ifname)?;
+        let xid = make_xid(mac);
+        let mut buf = [0u8; 1600];
+        let mut result = None;
+        for _ in 0..2 {
+            let req = wrap_ip_udp_dhcp(
+                &build_dhcp_packet(
+                    xid,
+                    mac,
+                    DHCP_REQUEST,
+                    Some(current.ip),
+                    current.server_id,
+                    Some(current.ip),
+                ),
+                current.ip,
+            );
+            if !send_broadcast_dhcp(fd, ifindex, &req) {
+                continue;
+            }
+            let ack = loop {
+                let n = unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
+                if n <= 0 {
+                    break None;
+                }
+                if let Some(payload) = extract_udp_dhcp_payload(&buf[..n as usize]) {
+                    if let Some(parsed) = parse_dhcp_reply(payload, xid) {
+                        if parsed.msg_type == DHCP_ACK && !parsed.yiaddr.is_unspecified() {
+                            break Some(parsed);
+                        }
+                    }
+                }
+            };
+            if let Some(ack) = ack {
+                let router = ack.router.or(current.router);
+                let mut dns = if !ack.dns.is_empty() {
+                    ack.dns
+                } else {
+                    current.dns.clone()
+                };
+                if dns.is_empty() {
+                    if let Some(gw) = router {
+                        dns.push(gw);
+                    }
+                }
+                result = Some(DhcpLease {
+                    ip: ack.yiaddr,
+                    mask: ack.mask.unwrap_or(current.mask),
+                    router,
+                    server_id: ack.server_id.or(current.server_id),
+                    dns,
+                    lease_time_sec: ack.lease_time_sec.unwrap_or(current.lease_time_sec),
+                });
+                break;
+            }
+        }
+        unsafe {
+            libc::close(fd);
+        }
+        result
+    }
+
+    fn obtain_dhcp_lease(ifname: &str, mac: [u8; 6]) -> Option<DhcpLease> {
+        let (fd, ifindex) = open_dhcp_packet_socket(ifname)?;
+        let xid = make_xid(mac);
+        let mut buf = [0u8; 1600];
 
         let mut result = None;
         for _ in 0..3 {
-            let discover = wrap_ip_udp_dhcp(&build_dhcp_packet(xid, mac, DHCP_DISCOVER, None, None));
-            if !send_pkt(&discover) {
+            let discover = wrap_ip_udp_dhcp(
+                &build_dhcp_packet(xid, mac, DHCP_DISCOVER, None, None, None),
+                Ipv4Addr::UNSPECIFIED,
+            );
+            if !send_broadcast_dhcp(fd, ifindex, &discover) {
                 continue;
             }
             let offer = loop {
@@ -344,14 +441,18 @@ mod linux_net {
                 continue;
             };
 
-            let request = wrap_ip_udp_dhcp(&build_dhcp_packet(
-                xid,
-                mac,
-                DHCP_REQUEST,
-                Some(offer.yiaddr),
-                offer.server_id,
-            ));
-            if !send_pkt(&request) {
+            let request = wrap_ip_udp_dhcp(
+                &build_dhcp_packet(
+                    xid,
+                    mac,
+                    DHCP_REQUEST,
+                    Some(offer.yiaddr),
+                    offer.server_id,
+                    None,
+                ),
+                Ipv4Addr::UNSPECIFIED,
+            );
+            if !send_broadcast_dhcp(fd, ifindex, &request) {
                 continue;
             }
             let ack = loop {
@@ -379,7 +480,12 @@ mod linux_net {
                     ip: ack.yiaddr,
                     mask: ack.mask.or(offer.mask).unwrap_or(Ipv4Addr::new(255, 255, 255, 0)),
                     router,
+                    server_id: ack.server_id.or(offer.server_id),
                     dns,
+                    lease_time_sec: ack
+                        .lease_time_sec
+                        .or(offer.lease_time_sec)
+                        .unwrap_or(DEFAULT_LEASE_TIME_SEC),
                 });
                 break;
             }
@@ -427,6 +533,26 @@ mod linux_net {
         }
     }
 
+    fn spawn_dhcp_renewer(mac: [u8; 6], mut lease: DhcpLease) {
+        let _ = std::thread::Builder::new()
+            .name("dhcp-renew".to_string())
+            .spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(renewal_sleep_secs(lease.lease_time_sec)));
+                let next = renew_dhcp_lease("eth0", mac, &lease)
+                    .or_else(|| obtain_dhcp_lease("eth0", mac));
+                if let Some(renewed) = next {
+                    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+                    if fd >= 0 {
+                        apply_lease(fd, "eth0", &renewed);
+                        unsafe {
+                            libc::close(fd);
+                        }
+                    }
+                    lease = renewed;
+                }
+            });
+    }
+
     pub fn configure_network() {
         let _ = fs::create_dir_all("/etc");
         if !std::path::Path::new("/etc/hosts").exists() {
@@ -442,6 +568,7 @@ mod linux_net {
             if let Some(mac) = get_mac(sock_fd, "eth0") {
                 if let Some(lease) = obtain_dhcp_lease("eth0", mac) {
                     apply_lease(sock_fd, "eth0", &lease);
+                    spawn_dhcp_renewer(mac, lease);
                 } else {
                     eprintln!("qorpera-oci-init: dhcp lease on eth0 timed out; continuing");
                 }
@@ -458,32 +585,13 @@ mod linux_net {
     pub fn configure_network() {}
 }
 
-#[cfg(unix)]
-mod unix_exec {
-    use super::OciInitSpec;
-    use std::ffi::OsStr;
-    use std::fs;
-    use std::os::unix::process::CommandExt;
-    use std::process::{self, Command};
-    use std::sync::atomic::{AtomicI32, Ordering};
-
-    static CHILD_PID: AtomicI32 = AtomicI32::new(0);
-    static PENDING_SIGNAL: AtomicI32 = AtomicI32::new(0);
-
-    extern "C" fn handle_signal(sig: libc::c_int) {
-        PENDING_SIGNAL.store(sig, Ordering::SeqCst);
-        let pid = CHILD_PID.load(Ordering::SeqCst);
-        if pid > 0 {
-            unsafe {
-                libc::kill(pid, sig);
-            }
-        }
-    }
-
-    fn lookup_passwd_user(name_or_uid: &str) -> Option<(u32, u32, Option<String>)> {
+mod user_spec {
+    pub fn lookup_passwd_user(
+        name_or_uid: &str,
+        passwd_text: Option<&str>,
+    ) -> Option<(u32, u32, Option<String>)> {
         let numeric = name_or_uid.parse::<u32>().ok();
-        let content = fs::read_to_string("/etc/passwd").ok();
-        if let Some(text) = content {
+        if let Some(text) = passwd_text {
             for line in text.lines() {
                 let parts: Vec<&str> = line.split(':').collect();
                 if parts.len() < 6 {
@@ -512,11 +620,11 @@ mod unix_exec {
         numeric.map(|uid| (uid, uid, None))
     }
 
-    fn lookup_group(name_or_gid: &str) -> Option<u32> {
+    pub fn lookup_group(name_or_gid: &str, group_text: Option<&str>) -> Option<u32> {
         if let Ok(gid) = name_or_gid.parse::<u32>() {
             return Some(gid);
         }
-        let content = fs::read_to_string("/etc/group").ok()?;
+        let content = group_text?;
         for line in content.lines() {
             let parts: Vec<&str> = line.split(':').collect();
             if parts.len() >= 3 && parts[0] == name_or_gid {
@@ -526,29 +634,72 @@ mod unix_exec {
         None
     }
 
-    fn resolve_user_spec(spec: &str) -> Option<(u32, u32, Option<String>)> {
+    pub fn resolve_user_spec_from(
+        spec: &str,
+        passwd_text: Option<&str>,
+        group_text: Option<&str>,
+    ) -> Result<Option<(u32, u32, Option<String>)>, String> {
         let trimmed = spec.trim();
         if trimmed.is_empty() || trimmed == "0" || trimmed == "root" || trimmed == "0:0" {
-            return None;
+            return Ok(None);
         }
         let (user_part, group_part) = match trimmed.split_once(':') {
             Some((u, g)) => (u.trim(), Some(g.trim()).filter(|s| !s.is_empty())),
             None => (trimmed, None),
         };
-        let (uid, mut gid, home) = lookup_passwd_user(user_part)?;
+        if user_part.is_empty() {
+            return Err(format!("invalid USER spec: {spec}"));
+        }
+        let (uid, mut gid, home) = lookup_passwd_user(user_part, passwd_text)
+            .ok_or_else(|| format!("unresolvable USER account: {user_part}"))?;
         if let Some(gp) = group_part {
-            if let Some(resolved_gid) = lookup_group(gp) {
-                gid = resolved_gid;
-            }
+            gid = lookup_group(gp, group_text)
+                .ok_or_else(|| format!("unresolvable USER group: {gp}"))?;
         }
         if uid == 0 && gid == 0 {
-            return None;
+            return Ok(None);
         }
-        Some((uid, gid, home))
+        Ok(Some((uid, gid, home)))
+    }
+}
+
+#[cfg(unix)]
+mod unix_exec {
+    use super::user_spec::resolve_user_spec_from;
+    use super::OciInitSpec;
+    use std::ffi::OsStr;
+    use std::fs;
+    use std::os::unix::process::CommandExt;
+    use std::process::{self, Command};
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    static CHILD_PID: AtomicI32 = AtomicI32::new(0);
+    static PENDING_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+    extern "C" fn handle_signal(sig: libc::c_int) {
+        PENDING_SIGNAL.store(sig, Ordering::SeqCst);
+        let pid = CHILD_PID.load(Ordering::SeqCst);
+        if pid > 0 {
+            unsafe {
+                libc::kill(pid, sig);
+            }
+        }
     }
 
     pub fn run_child(spec: &OciInitSpec, argv: &[String], workdir: &str) -> ! {
-        let creds = resolve_user_spec(&spec.user);
+        let passwd_text = fs::read_to_string("/etc/passwd").ok();
+        let group_text = fs::read_to_string("/etc/group").ok();
+        let creds = match resolve_user_spec_from(
+            &spec.user,
+            passwd_text.as_deref(),
+            group_text.as_deref(),
+        ) {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!("qorpera-oci-init: {err}");
+                process::exit(126);
+            }
+        };
         if let Some((_, _, Some(ref home))) = creds {
             if std::env::var_os("HOME").is_none() {
                 std::env::set_var("HOME", home);
@@ -692,5 +843,82 @@ fn main() {
             .map(|s| s.code().unwrap_or(1))
             .unwrap_or(127);
         process::exit(status);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dhcp_proto::*;
+    use super::user_spec::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn dhcp_packet_build_and_parse_handles_option_51_lease_time() {
+        let mac = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee];
+        let xid = 0x1234_5678;
+        let req = build_dhcp_packet(
+            xid,
+            mac,
+            DHCP_REQUEST,
+            Some(Ipv4Addr::new(10, 209, 0, 42)),
+            Some(Ipv4Addr::new(10, 209, 0, 1)),
+            Some(Ipv4Addr::new(10, 209, 0, 42)),
+        );
+        assert_eq!(req[0], 1);
+        assert_eq!(&req[4..8], &xid.to_be_bytes());
+        assert_eq!(&req[12..16], &[10, 209, 0, 42]);
+        assert_eq!(&req[236..240], &DHCP_MAGIC);
+
+        let mut reply = [0u8; 300];
+        reply[0] = 2;
+        reply[4..8].copy_from_slice(&xid.to_be_bytes());
+        reply[16..20].copy_from_slice(&[10, 209, 0, 42]);
+        reply[236..240].copy_from_slice(&DHCP_MAGIC);
+        let opts: &[u8] = &[
+            53, 1, DHCP_ACK,
+            54, 4, 10, 209, 0, 1,
+            1, 4, 255, 255, 255, 0,
+            3, 4, 10, 209, 0, 1,
+            6, 4, 10, 209, 0, 1,
+            51, 4, 0, 0, 0x0e, 0x10,
+            255,
+        ];
+        reply[240..240 + opts.len()].copy_from_slice(opts);
+
+        let parsed = parse_dhcp_reply(&reply, xid).unwrap();
+        assert_eq!(parsed.msg_type, DHCP_ACK);
+        assert_eq!(parsed.yiaddr, Ipv4Addr::new(10, 209, 0, 42));
+        assert_eq!(parsed.server_id, Some(Ipv4Addr::new(10, 209, 0, 1)));
+        assert_eq!(parsed.mask, Some(Ipv4Addr::new(255, 255, 255, 0)));
+        assert_eq!(parsed.router, Some(Ipv4Addr::new(10, 209, 0, 1)));
+        assert_eq!(parsed.dns, vec![Ipv4Addr::new(10, 209, 0, 1)]);
+        assert_eq!(parsed.lease_time_sec, Some(3600));
+        assert_eq!(renewal_sleep_secs(3600), 1800);
+        assert_eq!(renewal_sleep_secs(10), 30);
+        assert!(parse_dhcp_reply(&reply, xid ^ 1).is_none());
+    }
+
+    #[test]
+    fn resolve_user_spec_fails_closed_on_missing_account_or_group() {
+        let passwd = "root:x:0:0:root:/root:/bin/sh\nnode:x:1000:1000:node:/home/node:/bin/sh\n";
+        let group = "root:x:0:\nnode:x:1000:\napp:x:1001:\n";
+
+        assert_eq!(resolve_user_spec_from("", Some(passwd), Some(group)).unwrap(), None);
+        assert_eq!(resolve_user_spec_from("root", Some(passwd), Some(group)).unwrap(), None);
+        assert_eq!(resolve_user_spec_from("0:0", Some(passwd), Some(group)).unwrap(), None);
+        assert_eq!(
+            resolve_user_spec_from("node", Some(passwd), Some(group)).unwrap(),
+            Some((1000, 1000, Some("/home/node".to_string())))
+        );
+        assert_eq!(
+            resolve_user_spec_from("node:app", Some(passwd), Some(group)).unwrap(),
+            Some((1000, 1001, Some("/home/node".to_string())))
+        );
+        assert_eq!(
+            resolve_user_spec_from("1001:1002", Some(passwd), Some(group)).unwrap(),
+            Some((1001, 1002, None))
+        );
+        assert!(resolve_user_spec_from("ghost", Some(passwd), Some(group)).is_err());
+        assert!(resolve_user_spec_from("node:missinggrp", Some(passwd), Some(group)).is_err());
     }
 }

@@ -3,7 +3,7 @@ use qorpera_app_host::driver::{
 };
 use qorpera_app_host::lifecycle::AppLifecycleManager;
 use qorpera_app_host::logs::LogRingBuffer;
-use qorpera_app_host::oci::OciImportConfig;
+use qorpera_app_host::oci::{cleanup_stale_staging_dirs, encode_basic_auth_header, OciImportConfig};
 use qorpera_app_host::reaper::spawn_idle_reaper;
 use qorpera_app_host::server::AppHostServer;
 use std::env;
@@ -83,9 +83,18 @@ async fn async_main() {
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
                 .unwrap_or(defaults.init_binary_path);
+            let registry_auth_header = env::var("QORPERA_APP_HOST_REGISTRY_AUTH_FILE")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .and_then(|path| std::fs::read_to_string(path).ok())
+                .and_then(|raw| encode_basic_auth_header(&raw));
+            let sweep_dir = staging_dir.clone();
+            let _ = tokio::task::spawn_blocking(move || cleanup_stale_staging_dirs(&sweep_dir)).await;
             lxd = lxd.with_oci_import(OciImportConfig {
                 staging_dir,
                 init_binary_path,
+                registry_auth_header,
             });
         }
         Arc::new(lxd)

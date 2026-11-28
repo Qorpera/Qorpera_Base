@@ -1,5 +1,5 @@
 use crate::logs::LogRingBuffer;
-use crate::oci::{ensure_oci_image_imported, OciImportConfig, OciImportLocks};
+use crate::oci::{ensure_oci_image_imported, gc_unused_oci_images, OciImportConfig, OciImportLocks};
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full, Limited};
@@ -1093,15 +1093,22 @@ impl AppRuntimeDriver for LxdAppDriver {
 
     fn delete(&self, deployment_id: &str) -> BoxFuture<'_, Result<(), String>> {
         let project = self.project.clone();
-        let client = LxdUnixClient::new(self.socket_path.clone());
+        let socket_path = self.socket_path.clone();
+        let client = LxdUnixClient::new(socket_path.clone());
         let cname = Self::container_name(deployment_id);
+        let run_oci_gc = self.oci_import.is_some();
+        let oci_locks = Arc::clone(&self.oci_locks);
         Box::pin(async move {
             client
                 .set_instance_state(&project, &cname, "stop", true, LXD_FREEZE_WAIT_SECS)
                 .await?;
             client
                 .delete_instance(&project, &cname, LXD_STATE_WAIT_SECS)
-                .await
+                .await?;
+            if run_oci_gc {
+                let _ = gc_unused_oci_images(&socket_path, &project, &oci_locks).await;
+            }
+            Ok(())
         })
     }
 

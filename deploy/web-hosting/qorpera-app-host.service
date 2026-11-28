@@ -8,6 +8,7 @@ Type=simple
 User=qorpera-apphost
 Group=lxd
 StateDirectory=qorpera-app-host
+EnvironmentFile=-/etc/qorpera-web/app-host.env
 LoadCredentialEncrypted=control_token:/etc/credstore.encrypted/qorpera-web-control-token
 Environment=QORPERA_APP_HOST_BIND=127.0.0.1:8096
 Environment=QORPERA_APP_HOST_CONTROL_TOKEN_FILE=%d/control_token
@@ -23,13 +24,18 @@ Environment=QORPERA_APP_HOST_OCI_INIT_PATH=/usr/local/libexec/qorpera-web-hostin
 ExecStart=/usr/local/bin/qorpera-app-host
 Restart=always
 RestartSec=2
+TimeoutStopSec=30
+LimitCORE=0
 NoNewPrivileges=yes
 ProtectSystem=strict
 ReadWritePaths=-/var/snap/lxd/common/lxd -/var/lib/lxd
 ProtectHome=yes
 PrivateTmp=yes
+LockPersonality=yes
+RestrictSUIDSGID=yes
 LimitNOFILE=65536
 MemoryMax=1G
+MemorySwapMax=0
 TasksMax=512
 
 [Install]

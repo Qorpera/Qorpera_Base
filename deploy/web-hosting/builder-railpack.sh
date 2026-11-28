@@ -10,6 +10,8 @@ SOURCE_DIR="$1"
 IMAGE_TAG="$2"
 DOCKERFILE_REL="${QORPERA_DOCKERFILE:-}"
 APP_PORT="${QORPERA_APP_PORT:-3000}"
+BUILD_TIMEOUT_SEC="${QORPERA_BUILD_TIMEOUT_SEC:-600}"
+PUSH_TIMEOUT_SEC="${QORPERA_PUSH_TIMEOUT_SEC:-300}"
 
 if [ ! -d "$SOURCE_DIR" ]; then
 	echo "Source directory not found: $SOURCE_DIR" >&2
@@ -107,6 +109,16 @@ generate_python_dockerfile() {
 	} >"$out_file"
 }
 
+resolve_registry_auth_file() {
+	if [ -n "${QORPERA_REGISTRY_AUTH_FILE:-}" ] && [ -r "${QORPERA_REGISTRY_AUTH_FILE}" ]; then
+		printf '%s' "${QORPERA_REGISTRY_AUTH_FILE}"
+	elif [ -n "${CREDENTIALS_DIRECTORY:-}" ] && [ -r "${CREDENTIALS_DIRECTORY}/qorpera-web-registry-auth" ]; then
+		printf '%s' "${CREDENTIALS_DIRECTORY}/qorpera-web-registry-auth"
+	elif [ -r "/etc/qorpera-web/registry-push.auth" ]; then
+		printf '%s' "/etc/qorpera-web/registry-push.auth"
+	fi
+}
+
 DOCKERFILE_PATH=""
 USE_RAILPACK="0"
 if [ -n "$DOCKERFILE_REL" ]; then
@@ -139,6 +151,22 @@ fi
 IMAGE_REPO="${IMAGE_TAG%:*}"
 
 if command -v buildah >/dev/null 2>&1 && [ "$USE_RAILPACK" = "0" ]; then
+	BUILDAH_NET="${QORPERA_BUILDAH_NETWORK:-}"
+	if [ -z "$BUILDAH_NET" ]; then
+		if command -v pasta >/dev/null 2>&1; then
+			BUILDAH_NET="pasta:--no-map-gw,-T,none,-U,none"
+		elif command -v slirp4netns >/dev/null 2>&1; then
+			BUILDAH_NET="slirp4netns:allow_host_loopback=false"
+		else
+			echo "Neither pasta nor slirp4netns is installed for isolated build networking" >&2
+			exit 5
+		fi
+	fi
+	if [ "$BUILDAH_NET" = "host" ]; then
+		echo "Host network mode is forbidden for tenant image builds" >&2
+		exit 5
+	fi
+
 	STORAGE_ROOT="${QORPERA_BUILDAH_ROOT:-${HOME}/.local/share/containers/storage}"
 	mkdir -p "$STORAGE_ROOT" "${HOME}/.config/containers" "${WORK_DIR}/run"
 	BUILDAH_ARGS=(
@@ -147,9 +175,9 @@ if command -v buildah >/dev/null 2>&1 && [ "$USE_RAILPACK" = "0" ]; then
 		--storage-driver overlay
 		--storage-opt overlay.ignore_chown_errors=true
 	)
-	buildah "${BUILDAH_ARGS[@]}" bud \
+	timeout --kill-after=30s "$BUILD_TIMEOUT_SEC" buildah "${BUILDAH_ARGS[@]}" bud \
 		--isolation=oci \
-		--network=host \
+		"--network=${BUILDAH_NET}" \
 		--build-arg "PORT=${APP_PORT}" \
 		-f "$DOCKERFILE_PATH" \
 		-t "$IMAGE_TAG" \
@@ -161,18 +189,25 @@ if command -v buildah >/dev/null 2>&1 && [ "$USE_RAILPACK" = "0" ]; then
 			PUSH_ARGS+=(--tls-verify=false)
 			;;
 	esac
+	AUTH_FILE="$(resolve_registry_auth_file || true)"
+	if [ -n "$AUTH_FILE" ]; then
+		REGISTRY_CREDS="$(tr -d '\r\n' <"$AUTH_FILE")"
+		if [ -n "$REGISTRY_CREDS" ]; then
+			PUSH_ARGS+=(--creds "$REGISTRY_CREDS")
+		fi
+	fi
 	DIGEST_FILE="${WORK_DIR}/digest"
-	buildah "${BUILDAH_ARGS[@]}" push "${PUSH_ARGS[@]}" --digestfile "$DIGEST_FILE" "$IMAGE_TAG" "docker://${IMAGE_TAG}" >&2
+	timeout --kill-after=30s "$PUSH_TIMEOUT_SEC" buildah "${BUILDAH_ARGS[@]}" push "${PUSH_ARGS[@]}" --digestfile "$DIGEST_FILE" "$IMAGE_TAG" "docker://${IMAGE_TAG}" >&2
 	DIGEST="$(tr -d '[:space:]' <"$DIGEST_FILE")"
 	buildah "${BUILDAH_ARGS[@]}" rmi "$IMAGE_TAG" >/dev/null 2>&1 || true
 	DIGEST_REF="${IMAGE_REPO}@${DIGEST}"
 elif command -v docker >/dev/null 2>&1; then
 	if [ "$USE_RAILPACK" = "1" ]; then
-		railpack build "$SOURCE_DIR" --name "$IMAGE_TAG" --env "PORT=${APP_PORT}" >&2
+		timeout --kill-after=30s "$BUILD_TIMEOUT_SEC" railpack build "$SOURCE_DIR" --name "$IMAGE_TAG" --env "PORT=${APP_PORT}" >&2
 	else
-		docker build --build-arg "PORT=${APP_PORT}" -f "$DOCKERFILE_PATH" -t "$IMAGE_TAG" "$SOURCE_DIR" >&2
+		timeout --kill-after=30s "$BUILD_TIMEOUT_SEC" docker build --pull=false --build-arg "PORT=${APP_PORT}" -f "$DOCKERFILE_PATH" -t "$IMAGE_TAG" "$SOURCE_DIR" >&2
 	fi
-	docker push "$IMAGE_TAG" >&2
+	timeout --kill-after=30s "$PUSH_TIMEOUT_SEC" docker push "$IMAGE_TAG" >&2
 	DIGEST_REF="$(docker inspect --format='{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE_TAG" 2>/dev/null | grep -F "${IMAGE_REPO}@sha256:" | head -n 1 || true)"
 	if [ -z "$DIGEST_REF" ]; then
 		DIGEST_REF="$(docker inspect --format='{{index .RepoDigests 0}}' "$IMAGE_TAG" 2>/dev/null || true)"

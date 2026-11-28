@@ -30,6 +30,10 @@ if ! id -u caddy >/dev/null 2>&1; then
 	useradd --system --uid 20050 --gid caddy --no-create-home --shell /usr/sbin/nologin caddy 2>/dev/null \
 		|| useradd --system --gid caddy --no-create-home --shell /usr/sbin/nologin caddy
 fi
+CADDY_UID="$(id -u caddy 2>/dev/null || true)"
+if [ -n "$CADDY_UID" ] && [ "$CADDY_UID" != "20050" ]; then
+	echo "Warning: existing caddy user has UID ${CADDY_UID} (expected 20050 for shared NAS certs)." >&2
+fi
 usermod -aG qorpera-web caddy
 
 install -d -m 0755 /etc/qorpera-web
@@ -48,6 +52,12 @@ if [ -x "$BIN_DIR/caddy" ]; then
 fi
 install -m 0755 "$KIT_DIR/builder-railpack.sh" /usr/local/libexec/qorpera-web-hosting/builder-railpack.sh
 install -m 0644 "$KIT_DIR/Caddyfile" /etc/qorpera-web/Caddyfile
+if [ -f "$KIT_DIR/registry-config.yml" ]; then
+	install -m 0644 "$KIT_DIR/registry-config.yml" /etc/qorpera-web/registry-config.yml
+fi
+if ! command -v docker-registry >/dev/null 2>&1; then
+	echo "Warning: /usr/bin/docker-registry not found; install package docker-registry before starting qorpera-web-registry." >&2
+fi
 install -m 0644 "$KIT_DIR/nftables-edge.nft" /etc/qorpera-web/nftables-edge.nft
 if [ -f /etc/qorpera-web/company-data-egress.conf ]; then
 	DATA_ENDPOINTS=""
@@ -158,5 +168,5 @@ Next steps:
      - qorpera-web-database-url
   2. Apply firewall rules: nft -f /etc/qorpera-web/nftables-edge.nft
   3. Enable and start services:
-     systemctl enable --now qorpera-web-router qorpera-app-host qorpera-web-caddy
+     systemctl enable --now qorpera-web-registry qorpera-web-router qorpera-app-host qorpera-web-caddy
 EOF

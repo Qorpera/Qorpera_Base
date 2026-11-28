@@ -1513,7 +1513,6 @@ async fn lxd_driver_imports_oci_image_from_registry_and_caches_by_alias() {
     use hyper::service::service_fn;
     use hyper_util::rt::TokioIo;
     use qorpera_app_host::oci::{sha256_hex, OciImportConfig};
-    use std::process::Command;
 
     let tmp_root = std::env::temp_dir().join(format!(
         "qorpera-oci-e2e-{}-{}",
@@ -1522,15 +1521,31 @@ async fn lxd_driver_imports_oci_image_from_registry_and_caches_by_alias() {
     ));
     std::fs::create_dir_all(&tmp_root).unwrap();
 
-    let layer_src = tmp_root.join("layer-src");
-    std::fs::create_dir_all(layer_src.join("app")).unwrap();
-    std::fs::write(layer_src.join("app/hello.txt"), "hello-oci").unwrap();
     let layer_tar = tmp_root.join("layer.tar");
-    assert!(Command::new("tar")
-        .args(["-cf", layer_tar.to_str().unwrap(), "-C", layer_src.to_str().unwrap(), "."])
-        .status()
-        .unwrap()
-        .success());
+    {
+        let mut hdr = [0u8; 512];
+        let name = b"app/hello.txt";
+        hdr[..name.len()].copy_from_slice(name);
+        hdr[100..108].copy_from_slice(b"0000750\0");
+        hdr[108..116].copy_from_slice(b"0001751\0");
+        hdr[116..124].copy_from_slice(b"0001751\0");
+        let payload = b"hello-oci";
+        let size_s = format!("{:011o}\0", payload.len());
+        hdr[124..136].copy_from_slice(size_s.as_bytes());
+        hdr[136..148].copy_from_slice(b"14521000000\0");
+        hdr[148..156].fill(b' ');
+        hdr[156] = b'0';
+        hdr[257..263].copy_from_slice(b"ustar\0");
+        hdr[263..265].copy_from_slice(b"00");
+        let sum: u64 = hdr.iter().map(|&b| b as u64).sum();
+        hdr[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        let mut tar_buf = Vec::with_capacity(2048);
+        tar_buf.extend_from_slice(&hdr);
+        tar_buf.extend_from_slice(payload);
+        tar_buf.resize(1024, 0);
+        tar_buf.extend_from_slice(&[0u8; 1024]);
+        std::fs::write(&layer_tar, tar_buf).unwrap();
+    }
     let layer_bytes = std::fs::read(&layer_tar).unwrap();
     let layer_digest = format!("sha256:{}", sha256_hex(&layer_bytes));
 
@@ -1634,12 +1649,16 @@ async fn lxd_driver_imports_oci_image_from_registry_and_caches_by_alias() {
     let aliases: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
     let instances: Arc<Mutex<HashMap<String, serde_json::Value>>> = Arc::new(Mutex::new(HashMap::new()));
     let upload_count = Arc::new(AtomicUsize::new(0));
+    let deleted_images: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let uploaded_tar_bytes: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
     let last_create_source: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));
     let uploaded_fp = "b".repeat(64);
     {
         let aliases = Arc::clone(&aliases);
         let instances = Arc::clone(&instances);
         let upload_count = Arc::clone(&upload_count);
+        let deleted_images = Arc::clone(&deleted_images);
+        let uploaded_tar_bytes = Arc::clone(&uploaded_tar_bytes);
         let last_create_source = Arc::clone(&last_create_source);
         let uploaded_fp = uploaded_fp.clone();
         tokio::spawn(async move {
@@ -1648,6 +1667,8 @@ async fn lxd_driver_imports_oci_image_from_registry_and_caches_by_alias() {
                 let aliases = Arc::clone(&aliases);
                 let instances = Arc::clone(&instances);
                 let upload_count = Arc::clone(&upload_count);
+                let deleted_images = Arc::clone(&deleted_images);
+                let uploaded_tar_bytes = Arc::clone(&uploaded_tar_bytes);
                 let last_create_source = Arc::clone(&last_create_source);
                 let uploaded_fp = uploaded_fp.clone();
                 tokio::spawn(async move {
@@ -1657,6 +1678,8 @@ async fn lxd_driver_imports_oci_image_from_registry_and_caches_by_alias() {
                         let aliases = Arc::clone(&aliases);
                         let instances = Arc::clone(&instances);
                         let upload_count = Arc::clone(&upload_count);
+                        let deleted_images = Arc::clone(&deleted_images);
+                        let uploaded_tar_bytes = Arc::clone(&uploaded_tar_bytes);
                         let last_create_source = Arc::clone(&last_create_source);
                         let uploaded_fp = uploaded_fp.clone();
                         async move {
@@ -1676,6 +1699,22 @@ async fn lxd_driver_imports_oci_image_from_registry_and_caches_by_alias() {
                                 )
                             };
 
+                            if method == Method::GET && path == "/1.0/images/aliases" {
+                                let list: Vec<serde_json::Value> = aliases
+                                    .lock()
+                                    .unwrap()
+                                    .iter()
+                                    .map(|(name, target)| serde_json::json!({ "name": name, "target": target }))
+                                    .collect();
+                                return reply(
+                                    StatusCode::OK,
+                                    serde_json::json!({
+                                        "type": "sync",
+                                        "status_code": 200,
+                                        "metadata": list
+                                    }),
+                                );
+                            }
                             if method == Method::GET && path.starts_with("/1.0/images/aliases/") {
                                 let name = path.trim_start_matches("/1.0/images/aliases/");
                                 if let Some(target) = aliases.lock().unwrap().get(name).cloned() {
@@ -1693,8 +1732,18 @@ async fn lxd_driver_imports_oci_image_from_registry_and_caches_by_alias() {
                                     serde_json::json!({ "type": "error", "status_code": 404, "error": "not found" }),
                                 );
                             }
+                            if method == Method::DELETE && path.starts_with("/1.0/images/") {
+                                let fp = path.trim_start_matches("/1.0/images/").to_string();
+                                deleted_images.lock().unwrap().push(fp.clone());
+                                aliases.lock().unwrap().retain(|_, target| target != &fp);
+                                return reply(
+                                    StatusCode::OK,
+                                    serde_json::json!({ "type": "sync", "status_code": 200, "metadata": {} }),
+                                );
+                            }
                             if method == Method::POST && path == "/1.0/images" {
                                 assert!(body_bytes.len() > 512, "uploaded LXD tarball must be non-empty");
+                                *uploaded_tar_bytes.lock().unwrap() = Some(body_bytes.to_vec());
                                 upload_count.fetch_add(1, Ordering::SeqCst);
                                 return reply(
                                     StatusCode::ACCEPTED,
@@ -1730,6 +1779,17 @@ async fn lxd_driver_imports_oci_image_from_registry_and_caches_by_alias() {
                                     serde_json::json!({ "type": "sync", "status_code": 200, "metadata": {} }),
                                 );
                             }
+                            if method == Method::GET && path == "/1.0/instances" {
+                                let list: Vec<serde_json::Value> = instances.lock().unwrap().values().cloned().collect();
+                                return reply(
+                                    StatusCode::OK,
+                                    serde_json::json!({
+                                        "type": "sync",
+                                        "status_code": 200,
+                                        "metadata": list
+                                    }),
+                                );
+                            }
                             if method == Method::GET && path.starts_with("/1.0/instances/") && !path.ends_with("/state") {
                                 let name = path.trim_start_matches("/1.0/instances/");
                                 if let Some(inst) = instances.lock().unwrap().get(name).cloned() {
@@ -1743,15 +1803,27 @@ async fn lxd_driver_imports_oci_image_from_registry_and_caches_by_alias() {
                                     serde_json::json!({ "type": "error", "status_code": 404, "error": "not found" }),
                                 );
                             }
+                            if method == Method::DELETE && path.starts_with("/1.0/instances/") {
+                                let name = path.trim_start_matches("/1.0/instances/");
+                                instances.lock().unwrap().remove(name);
+                                return reply(
+                                    StatusCode::OK,
+                                    serde_json::json!({ "type": "sync", "status_code": 200, "metadata": {} }),
+                                );
+                            }
                             if method == Method::POST && path == "/1.0/instances" {
                                 let v: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
                                 *last_create_source.lock().unwrap() = Some(v["source"].clone());
                                 let name = v["name"].as_str().unwrap().to_string();
+                                let mut cfg_obj = v["config"].clone();
+                                if let Some(fp) = v["source"]["fingerprint"].as_str() {
+                                    cfg_obj["volatile.base_image"] = serde_json::json!(fp);
+                                }
                                 instances.lock().unwrap().insert(
                                     name,
                                     serde_json::json!({
                                         "status": "Stopped",
-                                        "config": v["config"],
+                                        "config": cfg_obj,
                                         "devices": v["devices"],
                                     }),
                                 );
@@ -1780,6 +1852,41 @@ async fn lxd_driver_imports_oci_image_from_registry_and_caches_by_alias() {
         });
     }
 
+    let missing_init_driver = LxdAppDriver::with_socket_path(
+        "qorpera-web-apps".to_string(),
+        "qorpera-web-apps-egress".to_string(),
+        "127.0.0.1".to_string(),
+        sock_path.clone(),
+    )
+    .with_oci_import(OciImportConfig {
+        staging_dir: tmp_root.join("staging"),
+        init_binary_path: tmp_root.join("missing-init-binary"),
+        registry_auth_header: None,
+    });
+    let logs = Arc::new(LogRingBuffer::new(32, 8 * 1024));
+    let image_ref = format!("{reg_addr}/qorpera-apps/demo@{manifest_digest}");
+    let missing_err = missing_init_driver
+        .start(
+            AppLaunchSpec {
+                deployment_id: "dep-oci-missing-init".to_string(),
+                site_id: "site-oci".to_string(),
+                oci_image_ref: Some(image_ref.clone()),
+                command: None,
+                port: 19000,
+                health_path: "/".to_string(),
+                memory_mb: 256,
+                vcpu_limit: 1.0,
+                pids_limit: 128,
+                env: HashMap::new(),
+            },
+            Arc::clone(&logs),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(missing_err, "oci_init_binary_missing");
+
+    let init_bin = tmp_root.join("qorpera-oci-init");
+    std::fs::write(&init_bin, b"FAKE-STATIC-OCI-INIT").unwrap();
     let driver = LxdAppDriver::with_socket_path(
         "qorpera-web-apps".to_string(),
         "qorpera-web-apps-egress".to_string(),
@@ -1788,10 +1895,9 @@ async fn lxd_driver_imports_oci_image_from_registry_and_caches_by_alias() {
     )
     .with_oci_import(OciImportConfig {
         staging_dir: tmp_root.join("staging"),
-        init_binary_path: tmp_root.join("missing-init-uses-fallback"),
+        init_binary_path: init_bin,
+        registry_auth_header: None,
     });
-    let logs = Arc::new(LogRingBuffer::new(32, 8 * 1024));
-    let image_ref = format!("{reg_addr}/qorpera-apps/demo@{manifest_digest}");
 
     let handle1 = driver
         .start(
@@ -1818,6 +1924,33 @@ async fn lxd_driver_imports_oci_image_from_registry_and_caches_by_alias() {
     assert_eq!(src1["type"], "image");
     assert_eq!(src1["fingerprint"], uploaded_fp);
 
+    let uploaded_tar = uploaded_tar_bytes.lock().unwrap().clone().unwrap();
+    let mut found_hello = false;
+    let mut off = 0usize;
+    while off + 512 <= uploaded_tar.len() {
+        let blk = &uploaded_tar[off..off + 512];
+        if blk.iter().all(|&b| b == 0) {
+            break;
+        }
+        let end = blk[..100].iter().position(|&b| b == 0).unwrap_or(100);
+        let name = std::str::from_utf8(&blk[..end]).unwrap_or("");
+        let size_s = std::str::from_utf8(&blk[124..136])
+            .unwrap_or("0")
+            .trim_matches(|c| c == '\0' || c == ' ');
+        let size = usize::from_str_radix(size_s, 8).unwrap_or(0);
+        if name == "rootfs/app/hello.txt" {
+            let mode_s = std::str::from_utf8(&blk[100..108]).unwrap().trim_matches(|c| c == '\0' || c == ' ');
+            let uid_s = std::str::from_utf8(&blk[108..116]).unwrap().trim_matches(|c| c == '\0' || c == ' ');
+            let gid_s = std::str::from_utf8(&blk[116..124]).unwrap().trim_matches(|c| c == '\0' || c == ' ');
+            assert_eq!(u32::from_str_radix(mode_s, 8).unwrap(), 0o750);
+            assert_eq!(u64::from_str_radix(uid_s, 8).unwrap(), 1001);
+            assert_eq!(u64::from_str_radix(gid_s, 8).unwrap(), 1001);
+            found_hello = true;
+        }
+        off += 512 + size.div_ceil(512) * 512;
+    }
+    assert!(found_hello, "uploaded tarball must preserve rootfs/app/hello.txt with original owner");
+
     let handle2 = driver
         .start(
             AppLaunchSpec {
@@ -1839,6 +1972,11 @@ async fn lxd_driver_imports_oci_image_from_registry_and_caches_by_alias() {
     assert_eq!(handle2.upstream_addr, "127.0.0.1:19002");
     assert_eq!(upload_count.load(Ordering::SeqCst), 1);
     assert_eq!(reg_blob_hits.load(Ordering::SeqCst), 2);
+
+    driver.delete("dep-oci-1").await.unwrap();
+    assert!(deleted_images.lock().unwrap().is_empty());
+    driver.delete("dep-oci-2").await.unwrap();
+    assert_eq!(*deleted_images.lock().unwrap(), vec![uploaded_fp]);
 
     let _ = std::fs::remove_dir_all(&tmp_root);
 }
