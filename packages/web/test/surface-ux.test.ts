@@ -2587,12 +2587,14 @@ describe("unified agents, the retired Members surface, and Thetaband orchestrati
 		document.body.append(view.el);
 		try {
 			await flush();
-			store.setPreviewPanelOpen(surface.id, true);
+			store.openPreviewPanel(surface.id);
 			view.update();
 			const row = view.el.querySelector<HTMLElement>(".surface-overview-change")!;
 			const titleRow = row.querySelector<HTMLElement>(".surface-overview-change-row")!;
 			const actsRow = row.querySelector<HTMLElement>(".surface-overview-change-acts")!;
-			expect(titleRow.querySelector(".surface-overview-change-title")?.textContent).toBe("Temporary seasonal banner");
+			expect(titleRow.querySelector(".surface-overview-change-title")?.textContent).toBe(
+				"Temporary seasonal banner",
+			);
 			expect(titleRow.querySelector('[data-act="approve"]')).toBeNull();
 			expect(titleRow.querySelector('[data-act="discard-change-armed"]')).toBeNull();
 			expect(actsRow.querySelector('[data-act="discard-change-armed"]')).not.toBeNull();
