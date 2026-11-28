@@ -215,6 +215,8 @@ export type ClaudeBoxTool = (typeof CLAUDE_BOX_TOOLS)[number];
 
 /** Claude Code's arguments: print mode, its prompt on stdin, its stream as JSON lines, settings from the box only, and
  * the tools named, no others. */
+export const CLAUDE_BOX_RESUME_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
 export function claudeBoxArguments(
 	options: {
 		model?: string;
@@ -222,12 +224,15 @@ export function claudeBoxArguments(
 		tools?: readonly ClaudeBoxTool[];
 		systemNote?: boolean;
 		mcpConfig?: boolean;
+		resumeSessionId?: string;
 	} = {},
 ): string[] {
 	if (options.model !== undefined && !/^[A-Za-z0-9._:[\]-]{1,128}$/.test(options.model))
 		throw new Error("Invalid Claude model");
 	if (options.effort !== undefined && !(CLOUD_RUNTIME_CLAUDE_EFFORTS as readonly string[]).includes(options.effort))
 		throw new Error("Invalid Claude effort");
+	if (options.resumeSessionId !== undefined && !CLAUDE_BOX_RESUME_SESSION_ID.test(options.resumeSessionId))
+		throw new Error("Invalid Claude resume session");
 	const tools = options.tools ?? CLAUDE_BOX_TOOLS;
 	if (
 		tools.length === 0 ||
@@ -253,6 +258,7 @@ export function claudeBoxArguments(
 		...(options.systemNote ? ["--append-system-prompt-file", CLAUDE_BOX_PATHS.systemNote] : []),
 		...(options.model ? ["--model", options.model] : []),
 		...(options.effort ? ["--effort", options.effort] : []),
+		...(options.resumeSessionId ? ["--resume", options.resumeSessionId] : []),
 	];
 }
 
@@ -451,6 +457,7 @@ export function claudeBoxInvocation(options: {
 	cwd?: string;
 	mcp?: { readonly socketPath: string; readonly serverName?: string };
 	tmpDir?: string;
+	resumeSessionId?: string;
 }): { command: string; args: string[] } {
 	const c = options.configuration;
 	const s = scratchPaths(options.scratchRoot);
@@ -542,6 +549,7 @@ export function claudeBoxInvocation(options: {
 			tools: options.tools,
 			systemNote: options.systemNote,
 			mcpConfig: options.mcp !== undefined,
+			...(options.resumeSessionId !== undefined ? { resumeSessionId: options.resumeSessionId } : {}),
 		}),
 	);
 	return {
@@ -1302,6 +1310,7 @@ export interface ClaudeCodeBoxOptions {
 	shellBaseEnv?: Readonly<Record<string, string>>;
 	mcp?: { readonly socketPath: string; readonly serverName?: string };
 	tmpDir?: string;
+	resumeSessionId?: string;
 	signal: AbortSignal;
 	review?: {
 		readonly gate: CloudCodexHomeReview;
@@ -1391,6 +1400,7 @@ async function startBox(
 		effort: options.effort,
 		tools: options.tools,
 		mcpConfig: options.mcp !== undefined,
+		...(options.resumeSessionId !== undefined ? { resumeSessionId: options.resumeSessionId } : {}),
 	});
 	const { folders } = resolveBoxFoldersAndCwd(options.homeFolders, options.cwd);
 	if (options.mcp) {
@@ -1606,6 +1616,7 @@ async function startBox(
 			...(options.cwd ? { cwd: options.cwd } : {}),
 			...(options.mcp ? { mcp: options.mcp } : {}),
 			...(options.tmpDir !== undefined ? { tmpDir: options.tmpDir } : {}),
+			...(options.resumeSessionId !== undefined ? { resumeSessionId: options.resumeSessionId } : {}),
 		});
 		const child = spawnBox(invocation.command, invocation.args, {
 			cwd: options.scratchRoot,
