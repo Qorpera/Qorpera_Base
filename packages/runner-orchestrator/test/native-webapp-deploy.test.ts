@@ -565,12 +565,10 @@ describe("CodeSiteUploads with nativeEdge for static and full-stack webapps", ()
 		process.on("unhandledRejection", onUnhandled);
 		try {
 			const order: string[] = [];
-			let releaseFirst!: () => void;
+			const gate = Promise.withResolvers<void>();
 			const first = serialize("env:owner/repo", async () => {
 				order.push("first-start");
-				await new Promise<void>((resolve) => {
-					releaseFirst = resolve;
-				});
+				await gate.promise;
 				order.push("first-fail");
 				throw new Error("DEPLOY_TIMED_OUT");
 			});
@@ -578,7 +576,8 @@ describe("CodeSiteUploads with nativeEdge for static and full-stack webapps", ()
 				order.push("second-run");
 				return "ok";
 			});
-			releaseFirst();
+			await vi.waitFor(() => expect(order).toEqual(["first-start"]));
+			gate.resolve();
 			await expect(first).rejects.toThrow("DEPLOY_TIMED_OUT");
 			await expect(second).resolves.toBe("ok");
 			await new Promise((resolve) => setTimeout(resolve, 10));
