@@ -431,6 +431,39 @@ describe("one claim that two changed sources back", () => {
 	});
 });
 
+describe("a post corrected before an older look of it was approved", () => {
+	it("is still drawn as a research post, with no mark for the corrected claim", async () => {
+		const corrected = {
+			...CUPS_POST,
+			shortAnswer: [
+				"One pottery fires stoneware in series from 300 pieces and delivers in 14 weeks. [1]",
+				...CUPS_POST.shortAnswer.slice(1),
+			],
+			sources: SOURCES.map((source) =>
+				source.n === 1
+					? {
+							...source,
+							backs: "Stoneware in series from 300 pieces, delivered in 14 weeks.",
+							opened: DAY,
+							checked: DAY,
+						}
+					: source,
+			),
+			looks: FLAGGED,
+		};
+		const shown = await open({ ...page(), [`${ROOT}/${CUPS}`]: JSON.stringify(corrected) });
+		expect(shown.all(".studio-why-pill")).toHaveLength(2);
+		expect(shown.all(".studio-why-pill.is-flagged")).toEqual([]);
+		shown.post(CUPS);
+		expect(shown.marks()).toBe(0);
+		expect(shown.all(".po-short li").map((claim) => shown.words(claim))[0]).toBe(
+			"One pottery fires stoneware in series from 300 pieces and delivers in 14 weeks.1",
+		);
+		expect(shown.all(".po-srcs li")).toHaveLength(3);
+		shown.done();
+	});
+});
+
 describe("a source that could not be read", () => {
 	const unread = (count: number) => ({ n: 3, day: DAY, result: "unread", unread: count });
 
