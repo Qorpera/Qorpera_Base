@@ -13,7 +13,10 @@ import { codeSiteCollectAnswer, codeSiteReported } from "../src/code-site.ts";
 import { type CodeSiteUploadFile, CodeSiteUploads } from "../src/code-site-uploads.ts";
 import { CompanyMachineSecretsManager, maskAppLogText } from "../src/company-machine-secrets.ts";
 import {
+	APP_HOST_CONTROL_TIMEOUT_MS,
+	APP_HOST_DEPLOY_TIMEOUT_MS,
 	buildNativeAppEnvSpec,
+	createRepoBuildSerializer,
 	deployCodeSiteToNativeEdge,
 	fetchAppLogs,
 	NATIVE_WEB_HOSTING_RPCS,
@@ -501,6 +504,88 @@ describe("CodeSiteUploads with nativeEdge for static and full-stack webapps", ()
 			});
 		} finally {
 			await rm(rootDir, { recursive: true, force: true });
+		}
+	});
+
+	it("allows blue-green app deploys longer than the 30s control timeout", async () => {
+		expect(APP_HOST_DEPLOY_TIMEOUT_MS).toBeGreaterThanOrEqual(180_000);
+		expect(APP_HOST_DEPLOY_TIMEOUT_MS).toBeGreaterThan(APP_HOST_CONTROL_TIMEOUT_MS);
+		vi.useFakeTimers();
+		const originalFetch = globalThis.fetch;
+		try {
+			globalThis.fetch = vi.fn((_input: string | URL | Request, init?: RequestInit) => {
+				const signal = init?.signal;
+				return new Promise<Response>((resolve, reject) => {
+					const timer = setTimeout(() => {
+						resolve(
+							new Response(JSON.stringify({ upstream_addr: "127.0.0.1:41234" }), {
+								status: 200,
+								headers: { "content-type": "application/json" },
+							}),
+						);
+					}, APP_HOST_CONTROL_TIMEOUT_MS + 15_000);
+					signal?.addEventListener(
+						"abort",
+						() => {
+							clearTimeout(timer);
+							reject(signal.reason);
+						},
+						{ once: true },
+					);
+				});
+			}) as typeof fetch;
+
+			const pending = triggerBlueGreenAppDeploy({
+				appHostInternalUrl: "http://127.0.0.1:8096",
+				controlToken: "app-token",
+				deploymentId: DEPLOYMENT_ID,
+				siteId: SITE_ID,
+				ociImageRef: IMAGE_REF,
+				healthPath: "/health",
+				idleTimeoutSec: 600,
+				memoryMb: 512,
+				vcpuLimit: 1,
+				env: { PORT: "3000" },
+			});
+
+			await vi.advanceTimersByTimeAsync(APP_HOST_CONTROL_TIMEOUT_MS + 15_000);
+			await expect(pending).resolves.toEqual({ upstreamAddr: "127.0.0.1:41234" });
+		} finally {
+			globalThis.fetch = originalFetch;
+			vi.useRealTimers();
+		}
+	});
+
+	it("serializes repo builds without unhandled rejections when a build fails", async () => {
+		const serialize = createRepoBuildSerializer();
+		const unhandled: unknown[] = [];
+		const onUnhandled = (reason: unknown) => {
+			unhandled.push(reason);
+		};
+		process.on("unhandledRejection", onUnhandled);
+		try {
+			const order: string[] = [];
+			let releaseFirst!: () => void;
+			const first = serialize("env:owner/repo", async () => {
+				order.push("first-start");
+				await new Promise<void>((resolve) => {
+					releaseFirst = resolve;
+				});
+				order.push("first-fail");
+				throw new Error("DEPLOY_TIMED_OUT");
+			});
+			const second = serialize("env:owner/repo", async () => {
+				order.push("second-run");
+				return "ok";
+			});
+			releaseFirst();
+			await expect(first).rejects.toThrow("DEPLOY_TIMED_OUT");
+			await expect(second).resolves.toBe("ok");
+			await new Promise((resolve) => setTimeout(resolve, 10));
+			expect(order).toEqual(["first-start", "first-fail", "second-run"]);
+			expect(unhandled).toEqual([]);
+		} finally {
+			process.off("unhandledRejection", onUnhandled);
 		}
 	});
 });
