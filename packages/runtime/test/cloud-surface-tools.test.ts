@@ -490,8 +490,12 @@ describe("cloud surface runtime tools", () => {
 		expect(SURFACE_STAGED_CODING_INSTRUCTIONS).toContain("scrolled viewport-sized slices");
 		expect(SURFACE_STAGED_CODING_INSTRUCTIONS).toContain("structural skeleton");
 		expect(SURFACE_STAGED_CODING_INSTRUCTIONS).toContain("qorpera-identity.css");
+		expect(SURFACE_STAGED_CODING_INSTRUCTIONS).toContain('"kind": "server" | "hybrid"');
+		expect(SURFACE_STAGED_CODING_INSTRUCTIONS).toContain("healthPath");
 		expect(text).toContain("surfaceGate");
 		expect(text).toContain("runChecks: true");
+		expect(text).toContain('"kind": "server" | "hybrid"');
+		expect(text).toContain("DATABASE_URL");
 		expect(text.trimEnd().endsWith(`Session ID: ${sessionId}`)).toBe(true);
 		const secondSessionId = randomUUID();
 		const secondText = buildSurfaceTurnBrief({
