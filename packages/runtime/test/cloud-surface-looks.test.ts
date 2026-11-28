@@ -229,21 +229,89 @@ describe("staging a later look at a post's sources", () => {
 		).resolves.toBeUndefined();
 	});
 
-	it("refuses a second look of a day one already waits for, unless it updates that change", async () => {
+	it("refuses a second look of a day one already waits for, unless it updates that very change", async () => {
 		const waiting = {
 			...page({ [POST_PATH]: post(ALL) }),
 			readSaved: vi.fn(async () => post()),
 		};
 		const second = [look([CHANGED, holds(2), holds(3)])];
 		await expect(checkStagedSurfaceLooks(second, waiting, signal)).rejects.toThrow(
-			`a look of ${DAY} at this post already waits for the founder's approval: update that change in place (pass its changeId) instead of staging a second look of the same day beside it`,
+			`a look of ${DAY} at this post already waits for the founder's approval: when that change is one of this session's, update it in place (pass its changeId); otherwise leave this post out of this look until it is approved`,
 		);
-		await expect(checkStagedSurfaceLooks(second, waiting, signal, { updating: true })).resolves.toBeUndefined();
+		await expect(checkStagedSurfaceLooks(second, waiting, signal, { updated: [look(ALL)] })).resolves.toBeUndefined();
+		const elsewhere = [look(ALL, { path: OTHER_PATH }), write("economics.json", "{}"), look(ALL, { day: LATER })];
+		await expect(checkStagedSurfaceLooks(second, waiting, signal, { updated: elsewhere })).rejects.toThrow(
+			`a look of ${DAY} at this post already waits`,
+		);
 		await expect(
 			checkStagedSurfaceLooks([look([CHANGED, holds(2), holds(3)], { day: LATER })], waiting, signal),
 		).resolves.toBeUndefined();
 		const approved = { ...page({ [POST_PATH]: post(ALL) }), readSaved: vi.fn(async () => post(ALL)) };
 		await expect(checkStagedSurfaceLooks(second, approved, signal)).resolves.toBeUndefined();
+	});
+
+	it("sees a look of an approved day that waits again, by its list", async () => {
+		const relooked = {
+			...page({ [POST_PATH]: post([CHANGED, holds(2), holds(3)]) }),
+			readSaved: vi.fn(async () => post(ALL)),
+		};
+		await expect(checkStagedSurfaceLooks([look(ALL)], relooked, signal)).rejects.toThrow(
+			`a look of ${DAY} at this post already waits`,
+		);
+	});
+
+	it("lets the staging tool update the change that holds the waiting look, and refuses a second one beside it", async () => {
+		const context: CloudToolContext = {
+			callId: "call-1",
+			companyId: "11111111-1111-4111-8111-111111111111",
+			runId: "22222222-2222-4222-8222-222222222222",
+			argumentSha256: "0".repeat(64),
+			signal,
+		};
+		const open = (changeId: string, seq: number, patchManifest: readonly StudioPatchOp[]) => ({
+			changeId,
+			seq,
+			title: "A waiting change",
+			summary: "",
+			kind: "folder_patch",
+			status: "staged",
+			actionKind: null,
+			parentSha: null,
+			headSha: null,
+			affectedPaths: patchManifest.map((op) => op.path),
+			previewBaseChangeIds: [],
+			patchManifest,
+			baseFiles: null,
+		});
+		const LOOK = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+		const FIGURE = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+		const tool = (replyChangeId: string | null) =>
+			createStageSurfacePatchTool(
+				"44444444-4444-4444-8444-444444444444",
+				{ stageSurfacePatch: vi.fn(async () => ({ changeId: LOOK, seq: 3, openChangeCount: 2 })) },
+				{ ...page({ [POST_PATH]: post(ALL) }), readSaved: vi.fn(async () => post()) },
+				{
+					openChanges: [open(LOOK, 1, [look(ALL)]), open(FIGURE, 2, [write("notes.json", "{}")])],
+					replyChangeId,
+				},
+			);
+		const args = (extra: Record<string, unknown>) => ({
+			title: "Sources read again",
+			summary: "The sources of one post were read again.",
+			ops: [{ op: "merge_json", path: POST_PATH, patch: { looks: { [DAY]: [CHANGED, holds(2), holds(3)] } } }],
+			...extra,
+		});
+		const prepared = (replyChangeId: string | null, extra: Record<string, unknown>) => {
+			const made = tool(replyChangeId);
+			return Promise.resolve(made.parseArguments(args(extra) as never)).then((parsed) =>
+				made.prepare?.(parsed, context),
+			);
+		};
+		await expect(prepared(null, { changeId: LOOK })).resolves.toBeDefined();
+		await expect(prepared(LOOK, {})).resolves.toBeDefined();
+		await expect(prepared(null, { changeId: FIGURE })).rejects.toThrow(`a look of ${DAY} at this post already waits`);
+		await expect(prepared(FIGURE, {})).rejects.toThrow(`a look of ${DAY} at this post already waits`);
+		await expect(prepared(null, { createNew: true })).rejects.toThrow(`a look of ${DAY} at this post already waits`);
 	});
 
 	it("says which day to clear when a waiting look is updated in place with a later day", () => {

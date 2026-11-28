@@ -2041,11 +2041,22 @@ function savedLooks(text: string | null | undefined, path: string) {
 	return { latest, days: surfaceReportLookDays(post) };
 }
 
+function lookList(text: string | null | undefined, day: string): string | undefined {
+	let post: unknown;
+	try {
+		post = text ? JSON.parse(text) : undefined;
+	} catch {
+		post = undefined;
+	}
+	const looks = isPlainRecord(post) && isPlainRecord(post.looks) ? post.looks[day] : undefined;
+	return Array.isArray(looks) ? JSON.stringify(looks) : undefined;
+}
+
 export async function checkStagedSurfaceLooks(
 	ops: readonly StudioPatchOp[],
 	staging: SurfaceLayoutStaging,
 	signal: AbortSignal,
-	options: { readonly updating?: boolean } = {},
+	options: { readonly updated?: readonly StudioPatchOp[] } = {},
 ): Promise<void> {
 	const read = staging.readText;
 	if (!read) return;
@@ -2150,17 +2161,19 @@ export async function checkStagedSurfaceLooks(
 				);
 		}
 		const day = looks[0]?.day;
-		if (patch !== undefined && day !== undefined && !sameChange && !options.updating && staging.readSaved) {
-			let seen: unknown;
-			try {
-				seen = before ? JSON.parse(before) : undefined;
-			} catch {
-				seen = undefined;
-			}
-			if (surfaceReportLookDays(seen).includes(day) && !saved.days.includes(day))
+		const own = (options.updated ?? []).some(
+			(held) =>
+				held.op === "merge_json" &&
+				relative(held.path) === key &&
+				isPlainRecord(held.patch.looks) &&
+				Array.isArray(held.patch.looks[day ?? ""]),
+		);
+		if (patch !== undefined && day !== undefined && !sameChange && !own && staging.readSaved) {
+			const seen = lookList(before, day);
+			if (seen !== undefined && seen !== lookList(approved, day))
 				throw lookRefusal(
 					op.path,
-					`a look of ${day} at this post already waits for the founder's approval: update that change in place (pass its changeId) instead of staging a second look of the same day beside it`,
+					`a look of ${day} at this post already waits for the founder's approval: when that change is one of this session's, update it in place (pass its changeId); otherwise leave this post out of this look until it is approved`,
 				);
 		}
 		if (patch !== undefined && day !== undefined) {
@@ -2628,7 +2641,11 @@ export function createStageSurfacePatchTool(
 			if (!layout) return parsed;
 			await checkStagedSurfaceTalks(deliverableOps, layout, context.signal);
 			await checkStagedSurfaceWhys(deliverableOps, layout, context.signal);
-			await checkStagedSurfaceLooks(deliverableOps, layout, context.signal, { updating: targetId !== null });
+			await checkStagedSurfaceLooks(deliverableOps, layout, context.signal, {
+				updated: targetId
+					? (currentOpsByChangeId.get(targetId) ?? openById.get(targetId)?.patchManifest ?? [])
+					: [],
+			});
 			let waitingOps: readonly StudioPatchOp[] | null;
 			if (targetId && req.replaceAll) {
 				const allOtherKnown = openChanges.every(
