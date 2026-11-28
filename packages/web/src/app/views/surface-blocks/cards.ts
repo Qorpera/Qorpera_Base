@@ -97,7 +97,7 @@ function prepareNamedCards(block: SurfaceCardsItemsBlock, ctx: SurfaceBlockConte
 													{ class: "studio-card-lines is-empty", "aria-hidden": "true" },
 													EMPTY_LINES.map(() => h("span", { class: "studio-pale-bar" })),
 												),
-									empty ? null : (ctx.why?.(card.why, `cards:${block.id ?? ""}:${card.title}`) ?? null),
+									empty ? null : (ctx.why?.(card.why, card.title) ?? null),
 								);
 							}),
 						),
@@ -171,7 +171,7 @@ function prepareListCards(block: SurfaceCardsFromBlock, ctx: SurfaceBlockContext
 														rest.map((line) => h("span", null, lineText(line.key, line.value))),
 													)
 												: null,
-											ctx.why?.(card.why, `cards:${block.id ?? ""}:${card.title}`) ?? null,
+											ctx.why?.(card.why, card.title) ?? null,
 										);
 									})
 								: [0, 1].map(() =>

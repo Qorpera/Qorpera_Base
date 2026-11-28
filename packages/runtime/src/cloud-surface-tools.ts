@@ -2013,17 +2013,12 @@ export async function checkStagedSurfaceWhys(
 		const clean = path.trim().replace(/^\/+|\/+$/g, "");
 		return clean.startsWith(`${staging.folderRoot}/`) ? clean.slice(staging.folderRoot.length + 1) : clean;
 	};
-	const written = new Map<string, string | undefined>();
-	const deleted = new Set<string>();
+	const staged = new Map<string, string | null>();
 	for (const op of ops) {
 		const key = relative(op.path);
-		if (op.op === "delete") {
-			written.delete(key);
-			deleted.add(key);
-		} else {
-			deleted.delete(key);
-			written.set(key, op.op === "write_text" ? op.content : undefined);
-		}
+		if (op.op === "delete") staged.set(key, null);
+		else if (op.op === "write_text") staged.set(key, op.content);
+		else if (op.op === "write_file" || staged.get(key) === null) staged.set(key, "");
 	}
 	const problems = new Map<string, string | undefined>();
 	for (const op of ops) {
@@ -2047,10 +2042,10 @@ export async function checkStagedSurfaceWhys(
 		for (const pointer of pointers) {
 			const key = pointer.post;
 			if (!problems.has(key)) {
-				const staged = written.get(key);
+				const content = staged.get(key);
 				let problem: string | undefined;
-				if (deleted.has(key)) problem = "this same change deletes";
-				else if (staged !== undefined) problem = whyPostProblem(staged);
+				if (content === null) problem = "this same change deletes";
+				else if (content !== undefined) problem = whyPostProblem(content);
 				else if (read) problem = whyPostProblem(await read(key, signal));
 				problems.set(key, problem);
 			}

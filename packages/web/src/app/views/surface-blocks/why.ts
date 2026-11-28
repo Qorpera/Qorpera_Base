@@ -31,7 +31,6 @@ const CLAIMS_SHOWN = 2;
 const EDGE = 8;
 const REOPEN_TRIES = 40;
 const REOPEN_EVERY_MS = 50;
-const KEPT_PLANS = 4;
 
 type WhyFocus = "pill" | "read" | null;
 
@@ -47,9 +46,8 @@ export class SurfaceWhys {
 	readonly #options: SurfaceWhysOptions;
 	#open: OpenWhy | null = null;
 	#kept: string | null = null;
-	#keptPlans = 0;
 	#keptFocus: WhyFocus = null;
-	#reopening: string | null = null;
+	#reopening: { readonly key: string; readonly focus: WhyFocus } | null = null;
 	#place = "";
 	#made = 0;
 
@@ -60,26 +58,27 @@ export class SurfaceWhys {
 
 	begin(place: string): void {
 		const open = this.#open;
-		const fresh = this.#place === place ? (open?.key ?? this.#reopening) : null;
-		if (fresh) {
-			const active = document.activeElement;
-			if (open) {
-				this.#keptFocus = !open.wrap.contains(active)
-					? null
-					: active?.classList.contains("studio-why-read")
-						? "read"
-						: "pill";
-			}
-			this.#kept = fresh;
-			this.#keptPlans = KEPT_PLANS;
-		} else if (this.#place !== place || this.#keptPlans <= 1) {
+		const active = document.activeElement;
+		if (this.#place !== place) {
 			this.#forget();
-		} else {
-			this.#keptPlans -= 1;
+		} else if (open) {
+			this.#kept = open.key;
+			this.#keptFocus = !open.wrap.contains(active)
+				? null
+				: active?.classList.contains("studio-why-read")
+					? "read"
+					: "pill";
+		} else if (this.#reopening) {
+			this.#kept = this.#reopening.key;
+			this.#keptFocus = this.#reopening.focus;
 		}
 		this.#close(false);
 		this.#reopening = null;
 		this.#place = place;
+	}
+
+	built(): void {
+		this.#forget();
 	}
 
 	pill(why: string | undefined, at: string, ctx: SurfaceBlockContext): HTMLElement | null {
@@ -157,10 +156,10 @@ export class SurfaceWhys {
 			else show();
 		});
 		if (this.#kept === key) {
-			this.#kept = null;
-			this.#keptPlans = 0;
-			this.#reopening = key;
-			queueMicrotask(() => this.#reopen(key, wrap, show, REOPEN_TRIES));
+			const pending = { key, focus: this.#keptFocus };
+			this.#forget();
+			this.#reopening = pending;
+			queueMicrotask(() => this.#reopen(pending, wrap, show, REOPEN_TRIES));
 		}
 		return wrap;
 	}
@@ -173,22 +172,26 @@ export class SurfaceWhys {
 
 	#forget(): void {
 		this.#kept = null;
-		this.#keptPlans = 0;
 		this.#keptFocus = null;
 	}
 
-	#reopen(key: string, wrap: HTMLElement, show: () => void, triesLeft: number): void {
-		if (this.#reopening !== key || this.#options.signal.aborted) return;
+	#reopen(
+		pending: { readonly key: string; readonly focus: WhyFocus },
+		wrap: HTMLElement,
+		show: () => void,
+		triesLeft: number,
+	): void {
+		if (this.#reopening !== pending || this.#options.signal.aborted) return;
 		if (wrap.isConnected) {
 			this.#reopening = null;
-			const focus = this.#keptFocus;
-			this.#keptFocus = null;
 			if (this.#open) return;
 			show();
-			if (focus)
-				wrap.querySelector<HTMLElement>(focus === "read" ? ".studio-why-read" : ".studio-why-pill")?.focus();
+			if (pending.focus)
+				wrap
+					.querySelector<HTMLElement>(pending.focus === "read" ? ".studio-why-read" : ".studio-why-pill")
+					?.focus();
 		} else if (triesLeft > 0) {
-			setTimeout(() => this.#reopen(key, wrap, show, triesLeft - 1), REOPEN_EVERY_MS);
+			setTimeout(() => this.#reopen(pending, wrap, show, triesLeft - 1), REOPEN_EVERY_MS);
 		} else {
 			this.#reopening = null;
 		}

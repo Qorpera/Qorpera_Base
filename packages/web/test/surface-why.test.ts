@@ -287,6 +287,49 @@ describe("a number that points to its post", () => {
 		shown.done();
 	});
 
+	it("reopens on the right one of two blocks that carry no id and the same figure", async () => {
+		const price = { type: "facts", items: [{ label: "Price", from: { value: "199 kr" }, why: CASTING }] };
+		const shown = await open(page([price, price]), [{ op: "write_text", path: "notes/casting.md", content: "one" }]);
+		expect(shown.pills()).toHaveLength(2);
+		shown.pill(1).click();
+		const before = shown.pill(1);
+		shown.store.setStudioPatch(CHANGES[0], [{ op: "write_text", path: "notes/casting.md", content: "two" }]);
+		shown.view.update();
+		await until(() => !before.isConnected && shown.all(".studio-why-pop").length === 1);
+		expect(shown.all(".studio-facts").map((facts) => facts.querySelectorAll(".studio-why-pop").length)).toEqual([
+			0, 1,
+		]);
+		shown.done();
+	});
+
+	it("does not open by itself later, on a figure that was not drawn again by the redraw", async () => {
+		const rivals = [
+			{ id: "ding", name: "Ding & Co", why: MARGIN },
+			{ id: "hoot", name: "Hoot", why: CASTING },
+		];
+		const shown = await open(
+			page([{ type: "landscape", id: "rivals", from: "landscape.json" }], { "landscape.json": rivals }),
+			[{ op: "write_text", path: "notes/casting.md", content: "one" }],
+		);
+		const pick = (id: string) => shown.find<HTMLElement>(`.studio-land-chip[data-player="${id}"]`)?.click();
+		pick("hoot");
+		shown.pill().click();
+		expect(shown.text(".studio-why-pop b")).toBe("No foundry quotes a price for 200 bells");
+		const before = shown.pill();
+		shown.store.setStudioPatch(CHANGES[0], [{ op: "write_text", path: "notes/casting.md", content: "two" }]);
+		shown.view.update();
+		await until(() => !before.isConnected && shown.pills().length === 1);
+		await tick();
+		expect(shown.all(".studio-why-pop")).toHaveLength(0);
+		pick("hoot");
+		await tick();
+		expect(shown.pills()).toHaveLength(1);
+		expect(shown.all(".studio-why-pop")).toHaveLength(0);
+		shown.pill().click();
+		expect(shown.all(".studio-why-pop")).toHaveLength(1);
+		shown.done();
+	});
+
 	it("says so in the panel when the post has a change waiting", async () => {
 		const shown = await open(page([FACTS]), [
 			{ op: "merge_json", path: "posts/bell-casting.report.json", patch: { subtitle: "A newer line." } },

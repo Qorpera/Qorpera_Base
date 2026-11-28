@@ -195,6 +195,25 @@ describe("staging a number that points to its post", () => {
 		).rejects.toThrow(`names ${POST_PATH}, which is not in this folder`);
 	});
 
+	it("follows a post through the ops of one change, in order", async () => {
+		const merged: StudioPatchOp = { op: "merge_json", path: POST_PATH, patch: { subtitle: "A newer line." } };
+		const gone: StudioPatchOp = { op: "delete", path: POST_PATH };
+		const empty = page({});
+		await expect(
+			checkStagedSurfaceWhys([write(POST_PATH, post), merged, write("layout.json", layout)], empty, signal),
+		).resolves.toBeUndefined();
+		expect(empty.readText).not.toHaveBeenCalled();
+		await expect(
+			checkStagedSurfaceWhys([write("layout.json", layout), gone, write(POST_PATH, post)], empty, signal),
+		).resolves.toBeUndefined();
+		await expect(
+			checkStagedSurfaceWhys([write("layout.json", layout), gone, merged], page({ [POST_PATH]: post }), signal),
+		).rejects.toThrow(`names ${POST_PATH}, which names no question`);
+		await expect(
+			checkStagedSurfaceWhys([write(POST_PATH, plainReport), merged, write("layout.json", layout)], empty, signal),
+		).rejects.toThrow(`names ${POST_PATH}, which names no question`);
+	});
+
 	it("reads a pointer in a merge, and in any staged data file", async () => {
 		const merge: StudioPatchOp = {
 			op: "merge_json",

@@ -335,7 +335,7 @@ export class SurfaceLayoutView {
 		const layout: SurfaceLayoutRead = own ?? starterSurfaceLayout(input.starter);
 		const asked = new Set<string>();
 		this.#whys.begin(input.tab);
-		const ctx: SurfaceBlockContext = createBlockContext({
+		const ctx = createBlockContext({
 			surface: input.surface,
 			files: input.files,
 			baseFiles: input.baseFiles,
@@ -354,7 +354,6 @@ export class SurfaceLayoutView {
 				return handle;
 			},
 			askAfter: (source: SurfaceAskSource, parent: string) => this.#asks.handle(source, parent),
-			why: (pointer, at) => this.#whys.pill(pointer, at, ctx),
 		});
 		this.#swatches = new Map();
 		const stageKeys = new Set<string>();
@@ -434,7 +433,19 @@ export class SurfaceLayoutView {
 						),
 					)
 				: null;
-		return { tab: current.tab.id, tabBar, tasks: this.#tasks(current.nodes) };
+		const tasks = this.#tasks(current.nodes);
+		const last = tasks.at(-1);
+		if (last)
+			tasks[tasks.length - 1] = {
+				...last,
+				build: () => {
+					const el = last.build();
+					this.#whys.built();
+					return el;
+				},
+			};
+		else this.#whys.built();
+		return { tab: current.tab.id, tabBar, tasks };
 	}
 
 	#prepareTab(
@@ -515,6 +526,10 @@ export class SurfaceLayoutView {
 
 	#prepareBlockInner(block: SurfaceReadBlock, key: string, scope: TabScope, alone: boolean): SurfaceBlockPrepared {
 		const { ctx } = scope;
+		const figures: SurfaceBlockContext = {
+			...ctx,
+			why: (pointer, at) => this.#whys.pill(pointer, `${key}:${at}`, ctx),
+		};
 		switch (block.type) {
 			case "stage_3d": {
 				const rowKey = block.id ? scope.tinting.get(block.id) : undefined;
@@ -542,13 +557,13 @@ export class SurfaceLayoutView {
 			case "type_specimen":
 				return prepareTypeSpecimen(block, ctx);
 			case "facts":
-				return prepareFacts(block, ctx);
+				return prepareFacts(block, figures);
 			case "spec_list":
-				return prepareSpecList(block, ctx);
+				return prepareSpecList(block, figures);
 			case "table":
-				return prepareTable(block, ctx, this.#fullscreen);
+				return prepareTable(block, figures, this.#fullscreen);
 			case "cards":
-				return prepareCards(block, ctx);
+				return prepareCards(block, figures);
 			case "report":
 				return this.#reports.prepare(block, ctx, this.#apart, alone);
 			case "library":
@@ -570,18 +585,18 @@ export class SurfaceLayoutView {
 			case "module":
 				return prepareModule(block, ctx, scope.input.htmlPages, this.#fullscreen, { alone });
 			case "plays":
-				return preparePlays(block, ctx);
+				return preparePlays(block, figures);
 			case "economics":
-				return prepareEconomics(block, ctx, {
+				return prepareEconomics(block, figures, {
 					get: () => this.#economics.get(key),
 					set: (pick) => this.#economics.set(key, pick),
 				});
 			case "hypotheses":
-				return prepareHypotheses(block, ctx);
+				return prepareHypotheses(block, figures);
 			case "landscape":
-				return prepareLandscape(block, ctx);
+				return prepareLandscape(block, figures);
 			case "chart":
-				return prepareChart(block, ctx, this.#fullscreen);
+				return prepareChart(block, figures, this.#fullscreen);
 			default:
 				return prepareUnknown();
 		}

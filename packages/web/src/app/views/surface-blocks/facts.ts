@@ -266,7 +266,7 @@ export function prepareFacts(block: SurfaceFactsBlock, ctx: SurfaceBlockContext)
 										? h("dd", { title: fact.value }, fact.value)
 										: h("dd", null, emptyMark);
 							}
-							const why = ctx.why?.(fact.why, `facts:${block.id ?? ""}:${fact.label}`);
+							const why = ctx.why?.(fact.why, fact.label);
 							return h(
 								"div",
 								{ class: `studio-fact${fact.changed ? " is-changed" : ""}` },
