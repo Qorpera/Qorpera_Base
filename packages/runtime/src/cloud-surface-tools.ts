@@ -2045,6 +2045,7 @@ export async function checkStagedSurfaceLooks(
 	ops: readonly StudioPatchOp[],
 	staging: SurfaceLayoutStaging,
 	signal: AbortSignal,
+	options: { readonly updating?: boolean } = {},
 ): Promise<void> {
 	const read = staging.readText;
 	if (!read) return;
@@ -2063,7 +2064,8 @@ export async function checkStagedSurfaceLooks(
 		if (op.op !== "write_text" && op.op !== "merge_json") continue;
 		const patch = op.op === "merge_json" && isPlainRecord(op.patch.looks) ? op.patch.looks : undefined;
 		if (op.op === "merge_json" && patch === undefined) continue;
-		const before = staged.has(key) ? staged.get(key) : await read(key, signal);
+		const sameChange = staged.has(key);
+		const before = sameChange ? staged.get(key) : await read(key, signal);
 		let post: unknown;
 		if (op.op === "write_text") {
 			staged.set(key, op.content);
@@ -2148,6 +2150,19 @@ export async function checkStagedSurfaceLooks(
 				);
 		}
 		const day = looks[0]?.day;
+		if (patch !== undefined && day !== undefined && !sameChange && !options.updating && staging.readSaved) {
+			let seen: unknown;
+			try {
+				seen = before ? JSON.parse(before) : undefined;
+			} catch {
+				seen = undefined;
+			}
+			if (surfaceReportLookDays(seen).includes(day) && !saved.days.includes(day))
+				throw lookRefusal(
+					op.path,
+					`a look of ${day} at this post already waits for the founder's approval: update that change in place (pass its changeId) instead of staging a second look of the same day beside it`,
+				);
+		}
 		if (patch !== undefined && day !== undefined) {
 			const kept = saved.days.filter((old) => old < day && patch[old] !== null);
 			if (kept.length > 0)
@@ -2613,7 +2628,7 @@ export function createStageSurfacePatchTool(
 			if (!layout) return parsed;
 			await checkStagedSurfaceTalks(deliverableOps, layout, context.signal);
 			await checkStagedSurfaceWhys(deliverableOps, layout, context.signal);
-			await checkStagedSurfaceLooks(deliverableOps, layout, context.signal);
+			await checkStagedSurfaceLooks(deliverableOps, layout, context.signal, { updating: targetId !== null });
 			let waitingOps: readonly StudioPatchOp[] | null;
 			if (targetId && req.replaceAll) {
 				const allOtherKnown = openChanges.every(

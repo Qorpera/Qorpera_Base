@@ -229,6 +229,37 @@ describe("staging a later look at a post's sources", () => {
 		).resolves.toBeUndefined();
 	});
 
+	it("refuses a second look of a day one already waits for, unless it updates that change", async () => {
+		const waiting = {
+			...page({ [POST_PATH]: post(ALL) }),
+			readSaved: vi.fn(async () => post()),
+		};
+		const second = [look([CHANGED, holds(2), holds(3)])];
+		await expect(checkStagedSurfaceLooks(second, waiting, signal)).rejects.toThrow(
+			`a look of ${DAY} at this post already waits for the founder's approval: update that change in place (pass its changeId) instead of staging a second look of the same day beside it`,
+		);
+		await expect(checkStagedSurfaceLooks(second, waiting, signal, { updating: true })).resolves.toBeUndefined();
+		await expect(
+			checkStagedSurfaceLooks([look([CHANGED, holds(2), holds(3)], { day: LATER })], waiting, signal),
+		).resolves.toBeUndefined();
+		const approved = { ...page({ [POST_PATH]: post(ALL) }), readSaved: vi.fn(async () => post(ALL)) };
+		await expect(checkStagedSurfaceLooks(second, approved, signal)).resolves.toBeUndefined();
+	});
+
+	it("says which day to clear when a waiting look is updated in place with a later day", () => {
+		const combined: StudioPatchOp = {
+			op: "merge_json",
+			path: POST_PATH,
+			patch: { looks: { "2026-10-01": null, [DAY]: ALL, [LATER]: ALL } },
+		};
+		expect(() => checkStagedSurfaceDeliverables([combined])).toThrow(
+			`looks holds the looks of ${DAY} and ${LATER}: a look saves one day, so set ${DAY} to null in this merge and keep ${LATER}`,
+		);
+		expect(() =>
+			checkStagedSurfaceDeliverables([look(ALL, { day: LATER, clear: ["2026-10-01", DAY] })]),
+		).not.toThrow();
+	});
+
 	it("refuses a look dated before the look already saved", async () => {
 		await expect(staged([look(ALL)], { [POST_PATH]: post(ALL, LATER) })).rejects.toThrow(
 			`the look at source 1 is dated ${DAY}, before the look already saved (${LATER})`,
@@ -432,7 +463,8 @@ describe("what the skills and the Co-Founder are told about a source that change
 	it("says when sources are read again, and that a post nothing rests on is left alone", () => {
 		expect(upkeep).toContain("when a source of it was last read more than 30 days ago");
 		expect(upkeep).toContain("It never takes the monthly key: that would throw away the other posts' results.");
-		expect(upkeep).toContain("so two looks that wait may be approved in any order");
+		expect(upkeep).toContain("so looks of different days may be approved in any order");
+		expect(upkeep).toContain("A second look at a post on a day one already waits updates that change in place");
 		expect(upkeep).toContain("today with its list, and null for each older day the post still holds");
 		expect(upkeep).toContain("Until then it does not count toward three.");
 		expect(upkeep).toContain("Once a month, for posts that figures or talks already rest on.");
