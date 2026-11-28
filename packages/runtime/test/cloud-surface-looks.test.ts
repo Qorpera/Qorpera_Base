@@ -334,7 +334,10 @@ describe("what the skills and the Co-Founder are told about a source that change
 		expect(reader).toContain(
 			"A page that shows this visitor another currency, language or layout has not changed: convert, then compare the claim.",
 		);
-		expect(reader).toContain("Do the post's sums again with it. If no sentence of the post changes, it is moved");
+		expect(reader).toContain(
+			"Do the post's sums again with the new one. If everything the post concludes still stands, each comparison and each yes or no, it is moved",
+		);
+		expect(reader).toContain("ask whether something the post concludes falls, not whether a digit differs");
 		expect(reader).toContain("unread: the page would not open, or sits behind a wall. That is never a change.");
 		expect(reader).toContain("Nothing is checked from memory.");
 		expect(reader).toContain("You rewrite nothing and decide nothing");
