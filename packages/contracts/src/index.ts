@@ -23,5 +23,6 @@ export * from "./surface-shared-assets.ts";
 export * from "./surface-strategy.ts";
 export * from "./surface-talk.ts";
 export * from "./surface-tour.ts";
+export * from "./surface-why.ts";
 export * from "./surfaces.ts";
 export * from "./wire-values.ts";

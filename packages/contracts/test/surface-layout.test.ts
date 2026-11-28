@@ -886,9 +886,9 @@ describe("the block registry", () => {
 		}
 	});
 
-	it("describes every type for the prompt, within 3.75 KB", () => {
+	it("describes every type for the prompt, within 3904 bytes", () => {
 		const text = describeSurfaceBlocks();
-		expect(new TextEncoder().encode(text).byteLength).toBeLessThanOrEqual(3840);
+		expect(new TextEncoder().encode(text).byteLength).toBeLessThanOrEqual(3904);
 		expect(text).toContain(SURFACE_LAYOUT_PATH);
 		expect(text).toContain(SURFACE_LAYOUT_SCHEMA);
 		for (const block of SURFACE_BLOCKS) {
@@ -904,7 +904,7 @@ describe("the block registry", () => {
 		expect(text).toContain(
 			"- artifacts: rendered artifacts (vector art, pictures, docs, pages, PDFs, .json) no other block shows, expandable fullscreen; add to any tab.",
 		);
-		expect(text).toContain("items? [{title, from}] 1-6");
+		expect(text).toContain("items? [{title, from, why?}] 1-6");
 		expect(text).toContain("facts and cards take items or from, not both; cards with from needs title");
 	});
 });

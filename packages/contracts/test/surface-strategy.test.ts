@@ -20,6 +20,7 @@ import {
 	SURFACE_LIBRARY_FORMAT,
 	SURFACE_PLAYS_FORMAT,
 	SURFACE_REPORT_FORMAT,
+	SURFACE_WHY_FORMAT,
 	starterSurfaceLayout,
 	studioTourCaptionTexts,
 	surfaceLinkTarget,
@@ -54,6 +55,7 @@ describe("strategy starter and surface link parsing", () => {
 			SURFACE_LANDSCAPE_FORMAT,
 			SURFACE_REPORT_FORMAT,
 			SURFACE_LIBRARY_FORMAT,
+			SURFACE_WHY_FORMAT,
 			SURFACE_ASK_FORMAT,
 			SURFACE_COLORS_FORMAT,
 		]);

@@ -5,6 +5,7 @@ import {
 } from "./surface-library.ts";
 import { SURFACE_REPORT_FORMAT } from "./surface-report.ts";
 import { SURFACE_TALK_FORMAT, SURFACE_TALKS_DEFAULT_MATCH } from "./surface-talk.ts";
+import { parseSurfaceWhy, SURFACE_WHY_FORMAT } from "./surface-why.ts";
 import { WireValueError } from "./wire-values.ts";
 
 export const SURFACE_LAYOUT_PATH = "layout.json";
@@ -197,6 +198,7 @@ export interface SurfaceTypeSpecimenBlock extends SurfaceBlockBase {
 export interface SurfaceFactItem {
 	readonly label: string;
 	readonly from: SurfaceLiveSource;
+	readonly why?: string;
 }
 
 export interface SurfaceFactsItemsBlock extends SurfaceBlockBase {
@@ -220,6 +222,7 @@ export interface SurfaceSpecListBlock extends SurfaceBlockBase {
 	readonly from: SurfaceSource;
 	readonly skip?: readonly string[];
 	readonly heading?: string;
+	readonly why?: string;
 }
 
 export interface SurfaceTableColumn {
@@ -233,6 +236,7 @@ export interface SurfaceTableBlock extends SurfaceBlockBase {
 	readonly columns?: readonly SurfaceTableColumn[];
 	readonly heading?: string;
 	readonly caption?: string;
+	readonly why?: string;
 }
 
 export interface SurfaceCardsFromBlock extends SurfaceBlockBase {
@@ -247,6 +251,7 @@ export interface SurfaceCardsFromBlock extends SurfaceBlockBase {
 export interface SurfaceCardItem {
 	readonly title: string;
 	readonly from: SurfaceSource;
+	readonly why?: string;
 }
 
 export interface SurfaceCardsItemsBlock extends SurfaceBlockBase {
@@ -288,6 +293,7 @@ export interface SurfaceChartBlock extends SurfaceBlockBase {
 	readonly caption?: string;
 	readonly height?: "auto" | number;
 	readonly colors?: SurfaceChartColors;
+	readonly why?: string;
 }
 
 export interface SurfaceReportFileBlock extends SurfaceBlockBase {
@@ -420,6 +426,7 @@ export type SurfaceBlockFieldKind =
 	| "cards"
 	| "columns"
 	| "colors"
+	| "why"
 	| "blocks";
 
 export interface SurfaceBlockField {
@@ -443,6 +450,13 @@ const HEADING_FIELD: SurfaceBlockField = {
 	kind: "heading",
 	required: false,
 	note: "a heading above it",
+};
+
+const WHY_FIELD: SurfaceBlockField = {
+	name: "why",
+	kind: "why",
+	required: false,
+	note: "the research post behind all it shows",
 };
 
 export const SURFACE_BLOCKS: readonly SurfaceBlockDefinition[] = [
@@ -528,6 +542,7 @@ export const SURFACE_BLOCKS: readonly SurfaceBlockDefinition[] = [
 			{ name: "from", kind: "source", required: true, note: "an object" },
 			{ name: "skip", kind: "keys", required: false, note: "keys to leave out" },
 			HEADING_FIELD,
+			WHY_FIELD,
 		],
 	},
 	{
@@ -539,6 +554,7 @@ export const SURFACE_BLOCKS: readonly SurfaceBlockDefinition[] = [
 			{ name: "columns", kind: "columns", required: false, note: "default every key" },
 			HEADING_FIELD,
 			{ name: "caption", kind: "caption", required: false, note: "a line under it" },
+			WHY_FIELD,
 		],
 	},
 	{
@@ -588,6 +604,7 @@ export const SURFACE_BLOCKS: readonly SurfaceBlockDefinition[] = [
 			{ name: "caption", kind: "caption", required: false, note: "under it" },
 			{ name: "height", kind: "height", required: false, note: "auto" },
 			{ name: "colors", kind: "colors", required: false, note: "series name to job or colour" },
+			WHY_FIELD,
 		],
 	},
 	{
@@ -681,14 +698,15 @@ const FIELD_KIND_WORDS: Readonly<Record<SurfaceBlockFieldKind, string>> = {
 	grounds: '["light","dark"]',
 	take: `1-${SURFACE_FACTS_MAX}`,
 	height: `"auto"|${SURFACE_MODULE_MIN_HEIGHT}-${SURFACE_MODULE_MAX_HEIGHT}`,
-	items: `[{label, from}] 1-${SURFACE_FACTS_MAX}`,
-	cards: `[{title, from}] 1-${SURFACE_CARDS_MAX}`,
+	items: `[{label, from, why?}] 1-${SURFACE_FACTS_MAX}`,
+	cards: `[{title, from, why?}] 1-${SURFACE_CARDS_MAX}`,
 	columns: "[{key, label}]",
 	colors: "{}",
+	why: "post",
 	blocks: `${SURFACE_ROW_MIN_BLOCKS}-${SURFACE_ROW_MAX_BLOCKS} blocks`,
 };
 
-const FIELD_KINDS_NAMED_ONLY: readonly SurfaceBlockFieldKind[] = ["heading", "colors"];
+const FIELD_KINDS_NAMED_ONLY: readonly SurfaceBlockFieldKind[] = ["heading", "colors", "why"];
 
 export function describeSurfaceBlocks(): string {
 	const lines = [
@@ -1227,18 +1245,20 @@ function parseFieldValue(field: SurfaceBlockField, value: unknown, label: string
 			return value;
 		case "items":
 			return parseList(value, label, 1, SURFACE_FACTS_MAX, (item, at) => {
-				const raw = parseClosed(item, at, "a fact", ["label", "from"], ["label", "from"]);
+				const raw = parseClosed(item, at, "a fact", ["label", "from", "why"], ["label", "from"]);
 				return {
 					label: parseText(raw.label, `${at}.label`, SURFACE_LAYOUT_LABEL_CHARS, "a label"),
 					from: parseLiveSource(raw.from, `${at}.from`, field.ask),
+					...(raw.why === undefined ? {} : { why: parseSurfaceWhy(raw.why, `${at}.why`) }),
 				};
 			});
 		case "cards":
 			return parseList(value, label, 1, SURFACE_CARDS_MAX, (item, at) => {
-				const raw = parseClosed(item, at, "a card", ["title", "from"], ["title", "from"]);
+				const raw = parseClosed(item, at, "a card", ["title", "from", "why"], ["title", "from"]);
 				return {
 					title: parseText(raw.title, `${at}.title`, SURFACE_LAYOUT_LABEL_CHARS, "a title"),
 					from: parseSource(raw.from, `${at}.from`),
+					...(raw.why === undefined ? {} : { why: parseSurfaceWhy(raw.why, `${at}.why`) }),
 				};
 			});
 		case "columns":
@@ -1251,6 +1271,8 @@ function parseFieldValue(field: SurfaceBlockField, value: unknown, label: string
 			});
 		case "colors":
 			return parseChartColors(value, label);
+		case "why":
+			return parseSurfaceWhy(value, label);
 		case "blocks":
 			return fail(label, "belongs to a row only");
 	}
@@ -2069,7 +2091,7 @@ const SURFACE_BLOCK_FORMATS: Readonly<Partial<Record<SurfaceBlockType, string | 
 	landscape: SURFACE_LANDSCAPE_FORMAT,
 	chart: SURFACE_CHART_FORMAT,
 	report: SURFACE_REPORT_FORMAT,
-	library: [SURFACE_REPORT_FORMAT, SURFACE_LIBRARY_FORMAT],
+	library: [SURFACE_REPORT_FORMAT, SURFACE_LIBRARY_FORMAT, SURFACE_WHY_FORMAT],
 	talks: SURFACE_TALK_FORMAT,
 	module: SURFACE_TOKENS_FORMAT,
 };
