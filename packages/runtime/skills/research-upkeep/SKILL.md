@@ -19,7 +19,7 @@ The second reader, never the one who wrote or corrected the post. Its brief is t
 
 ## Saving the look
 - Save the results as they came, under the day of the look, one entry for every source, as the post's `looks`, in a merge that holds nothing else: today with its list, and null for each older day the post still holds. The post's text is not touched.
-- The page reads each source's latest look, so two looks that wait may be approved in any order.
+- The page reads each source's look of the latest day, so looks of different days may be approved in any order. A second look at a post on a day one already waits updates that change in place; it is never staged beside it.
 - The monthly look is one change for all its posts, titled "Sources read again", with a supersedeKey of its own, so the next monthly look replaces one the founder has not approved yet.
 - A look at one post, asked for or before something leans on it, is a change of its own, with a supersedeKey that names that post. It never takes the monthly key: that would throw away the other posts' results.
 - unread counts up: 1 the first time, one more for each look in a row that could not read the page. It is never a change; after three in a row the source counts as gone.

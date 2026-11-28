@@ -131,7 +131,8 @@ describe("a later look at a post's sources", () => {
 		for (const word of ['"looks"', '"result"', '"was"', '"now"', '"unread"', ...SURFACE_REPORT_LOOK_RESULTS])
 			expect(SURFACE_REPORT_FORMAT, word).toContain(word);
 		expect(SURFACE_REPORT_FORMAT).toContain('"looks":{"YYYY-MM-DD":[');
-		expect(SURFACE_REPORT_FORMAT).toContain("so looks may be approved in any order");
+		expect(SURFACE_REPORT_FORMAT).toContain("so looks of different days may be approved in any order");
+		expect(SURFACE_REPORT_FORMAT).toContain("a second look of a day that already waits updates that change in place");
 		expect(SURFACE_REPORT_FORMAT).toContain("read_skill research-upkeep");
 	});
 
@@ -280,7 +281,7 @@ describe("what a staged look must say", () => {
 
 	it("saves one day, and lets a merge clear only the days before it", () => {
 		expect(read({ ...POST, looks: { "2026-12-01": [holds(1)], [DAY]: [holds(1)] } })).toThrow(
-			`looks holds the looks of 2026-12-01 and ${DAY}: a look saves one day, and a post written whole keeps only its latest`,
+			`looks holds the looks of 2026-12-01 and ${DAY}: a post written whole keeps only its latest look`,
 		);
 		expect(read({ ...POST, looks: {} })).toThrow("looks holds no look: give the day of the look its list of results");
 		expect(read({ ...POST, looks: { "2026-12-01": null, [DAY]: [holds(1)] } })).toThrow(
@@ -294,6 +295,10 @@ describe("what a staged look must say", () => {
 		expect(patch({ [DAY]: [holds(1)], "2027-01-10": null })).toThrow(
 			`looks.2027-01-10 is cleared by the look of ${DAY}, which is older: a look clears only days before its own`,
 		);
+		expect(patch({ "2026-12-01": null, "2026-12-10": [holds(1)], [DAY]: [holds(1)] })).toThrow(
+			`looks holds the looks of 2026-12-10 and ${DAY}: a look saves one day, so set 2026-12-10 to null in this merge and keep ${DAY}`,
+		);
+		expect(patch({ "2026-12-01": null, "2026-12-10": null, [DAY]: [holds(1)] })).not.toThrow();
 		expect(patch({ [DAY]: [{ n: 1, result: "gone" }] })).toThrow(`looks.${DAY}[0].result must be one of`);
 		expect(
 			surfaceReportMarkedKey({ looks: { [DAY]: [{ ...CHANGED, now: "See note [7] on the page." }] } }),
