@@ -91,6 +91,9 @@ long runs.
 Of the CPU lane's 5 slots, other runs take 4: the fifth is kept for --front runs. A --front run takes the machine
 with the fewest runs ahead of it: those in its slots and other --front runs.
 
+A step of changed / release-check that runs past its time limit (15 minutes; 30 for hosted-db and each half of
+runner-orchestrator) is stopped, its processes ended, and fails; the other steps run on and the run ends as failed.
+
 A named suite run on a clean, pushed commit posts its result as the commit status qorpera-ci/<suite>
 (pending while it runs), so the PR shows it as a check. Uncommitted changes or ad-hoc commands post none.
 

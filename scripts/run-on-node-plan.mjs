@@ -46,6 +46,8 @@ export const RUST_IMAGE =
 /** Node for the folder program's run against the folder service: the same Debian release as RUST_IMAGE, so the
  * program built there runs here. The full image, not slim: its git and python3 use the mounted folder's links. */
 export const NODE_IMAGE = "node:24.21.0-bookworm@sha256:3d27e5c11e5786e309ec3e03f93ae536eb36e6e5eb3714d5eb3300a36157add0";
+export const STEP_LIMIT_SECONDS = 15 * 60;
+export const LONG_STEP_LIMIT_SECONDS = 30 * 60;
 const vitest = (workspace, args = "") => `(cd packages/${workspace} && node ../../node_modules/vitest/dist/cli.js --run${args})`;
 const regex = (path) => new RegExp(`^${path.replaceAll(".", "\\.")}$`);
 
@@ -251,6 +253,7 @@ export const STEPS = [
 		name: `runner-orchestrator-${half}`,
 		why: `packages/runner-orchestrator (half ${half} of its test files) and what its tests read: deploy files, runtime and cloud-client sources, runtime fixtures (step2-lxd.yml); the files that mostly wait run beside the rest`,
 		seconds: 52,
+		limitSeconds: LONG_STEP_LIMIT_SECONDS,
 		build: true,
 		paths: [
 			/^packages\/runner-orchestrator\//,
@@ -330,6 +333,7 @@ export const STEPS = [
 		name: "hosted-db",
 		why: "migrations, SQL tests and the PostgreSQL scripts with their inputs (hosted-db.yml)",
 		seconds: 85,
+		limitSeconds: LONG_STEP_LIMIT_SECONDS,
 		paths: [
 			/^supabase\/(?!functions\/)/,
 			/^scripts\/test-hosted-db/,
@@ -486,6 +490,7 @@ export function planReleaseCheck(changedFromMaster, releaseDiffFiles = null, opt
 			alone: [],
 			cores: 2,
 			seconds: 35,
+			limitSeconds: STEP_LIMIT_SECONDS,
 			workers: null,
 			width: 2,
 			build: false,
@@ -503,6 +508,7 @@ export function planReleaseCheck(changedFromMaster, releaseDiffFiles = null, opt
 			alone: [],
 			cores: 1,
 			seconds: 30,
+			limitSeconds: STEP_LIMIT_SECONDS,
 			workers: null,
 			width: 1,
 			build: true,
@@ -529,6 +535,7 @@ function planned(step) {
 		parallelAlone: step.parallelAlone ?? false,
 		cores: step.cores ?? 1,
 		seconds: step.seconds ?? 0,
+		limitSeconds: step.limitSeconds ?? STEP_LIMIT_SECONDS,
 		workers: step.workers ?? null,
 		width: step.width ?? null,
 		build: step.build ?? false,
@@ -618,7 +625,41 @@ const DESCENDANTS =
  * folder-program's and the agent-exit proof's bind a path in the run's directory (`here`, `real` without symlinks),
  * which no other run uses (run-on-node.mjs: runs/RUN). */
 const OWNED =
-	'BEGIN { n = split(tree, t, " "); for (k = 1; k <= n; k++) mine[t[k]] = 1 } { name = substr($2, 2); split(name, p, "-"); hit = index(name, "qorpera-hosted-db-") == 1 && (p[4] in mine); for (k = 3; k <= NF; k++) if ($k == here || $k == real || index($k, here "/") == 1 || index($k, real "/") == 1) hit = 1; if (hit) print $1 }';
+	'BEGIN { n = split(tree, t, " "); for (k = 1; k <= n; k++) mine[t[k]] = 1 } { name = substr($2, 2); split(name, p, "-"); hit = index(name, "qorpera-hosted-db-") == 1 && (p[4] in mine); for (k = 3; binds == "run" && k <= NF; k++) if ($k == here || $k == real || index($k, here "/") == 1 || index($k, real "/") == 1) hit = 1; if (hit) print $1 }';
+
+const UNSWEPT = "unswept";
+
+const ENDS_TREES = [
+	// A worker is alive while /proc shows it running (not a zombie) as this shell's child, so its pid handed out
+	// again to another process does not count.
+	'alive() { local _pid _comm state parent; { read -r _pid _comm state parent _ <"/proc/$1/stat"; } 2>/dev/null && [ "$state" != Z ] && [ "$parent" = "$BASHPID" ]; }',
+	// Docker runs a step's containers outside its process tree: a killed docker client leaves its container
+	// running, and a shell as a container's PID 1 ignores the TERM the client passes on.
+	`drop_containers() { docker ps -aq 2>/dev/null | xargs -r docker inspect --format '{{.Id}} {{.Name}}{{range .Mounts}} {{.Source}}{{end}}' 2>/dev/null | awk -v tree="$1" -v binds="$2" -v here="$PWD" -v real="$(pwd -P)" '${OWNED}' | xargs -r docker rm -f -v >/dev/null 2>&1; }`,
+	"end_trees() {",
+	'\tlocal binds=$1 tree more; shift; tree="$*"',
+	`\t[ "$binds" = run ] || : >"$out/${UNSWEPT}"`,
+	"\tfor _ in 1 2 3 4 5 6 7 8; do",
+	"\t\tkill -STOP $tree 2>/dev/null",
+	`\t\tmore=$(ps -e -o pid= -o ppid= | awk -v tree="$tree" '${DESCENDANTS}')`,
+	'\t\t[ "$(wc -w <<<"$more")" = "$(wc -w <<<"$tree")" ] && break; tree=$more',
+	"\tdone",
+	"\tkill -TERM $tree 2>/dev/null; kill -CONT $tree 2>/dev/null",
+	'\tdrop_containers "$tree" "$binds"',
+	`\tfor _ in $(seq 20); do ps -o stat= -p "$(echo $tree | tr ' ' ,)" | grep -qv '^Z' || break; sleep 0.5; done`,
+	'\tkill -KILL $tree 2>/dev/null; wait "$@" 2>/dev/null',
+	'\tdrop_containers "$tree" "$binds"',
+	"}",
+	"within() {",
+	'\tlocal from=$SECONDS nap=0.05; late=""',
+	'\twhile alive "$1"; do',
+	'\t\t[ $(( SECONDS - from )) -le "$2" ] || { late=$(( SECONDS - from )); end_trees "$3" "$1"; return 1; }',
+	'\t\tsleep "$nap"; nap=0.2',
+	"\tdone",
+	'\twait "$1"',
+	"}",
+	'slow() { echo "== changed: $1: stopped after $2 s for taking too long (its limit is $3 s)"; }',
+];
 
 /** Every step runs, even after another failed; the exit code is 1 if any failed. Without `cores`, one step at a time in
  * plan order, each running its `alone` commands after its others.
@@ -656,18 +697,19 @@ export function planScript(steps, { cores = null, stepWorkers = true, failFast =
 			];
 	// A failure shows soonest with the shortest steps first (a stable sort: plan order among equals).
 	const order = failFast ? [...steps].sort((a, b) => (a.seconds ?? 0) - (b.seconds ?? 0)) : steps;
+	const limitOf = (step) => step.limitSeconds ?? STEP_LIMIT_SECONDS;
 	if (!cores)
 		return [
 			"set -u",
 			"failed=''",
 			...(failFast ? ["stopped=''"] : []),
+			...ENDS_TREES,
 			...order.flatMap((step) => {
 				const alonePart = step.alone?.length ? (step.parallelAlone ? [parallelCommands(step.alone)] : step.alone) : [];
 				const run = [
 					`echo "== changed: ${step.name}"`,
 					"started=$(date +%s)",
-					// && and not set -e: errexit is ignored inside an if condition, so a failed first command would pass.
-					`if ( ${[...step.commands, ...alonePart].join(" && ")} ); then echo "== changed: ${step.name} passed in $(( $(date +%s) - started )) s"; else echo "== changed: ${step.name} FAILED after $(( $(date +%s) - started )) s"; failed="$failed ${step.name}"; fi`,
+					`( ${[...step.commands, ...alonePart].join(" && ")} ) & if within $! ${limitOf(step)} run; then echo "== changed: ${step.name} passed in $(( $(date +%s) - started )) s"; else [ -z "$late" ] || slow ${step.name} "$late" ${limitOf(step)}; echo "== changed: ${step.name} FAILED after $(( $(date +%s) - started )) s"; failed="$failed ${step.name}"; fi`,
 				];
 				return failFast ? [`if ${halted}; then stopped="$stopped ${step.name}"; else`, ...run, "fi"] : run;
 			}),
@@ -693,6 +735,7 @@ export function planScript(steps, { cores = null, stepWorkers = true, failFast =
 		`names=(${steps.map((step) => step.name).join(" ")})`,
 		// Hundredths of a core; each step's exit code and seconds so far.
 		`need=(${steps.map((step) => Math.round((step.cores ?? 1) * 100)).join(" ")})`,
+		`limits=(${steps.map(limitOf).join(" ")})`,
 		`code=(${steps.map(() => 0).join(" ")})`,
 		`seconds=(${steps.map(() => 0).join(" ")})`,
 		// Each part is a subshell, so a command's own exit ends only its part. A rest fans out within its step's cores.
@@ -701,14 +744,16 @@ export function planScript(steps, { cores = null, stepWorkers = true, failFast =
 			...(step.commands.length ? [`rest_${i}() ( ${narrow(step, stepWorkers)}; ${step.commands.join(" && ")} )`] : []),
 		]),
 		'report() { echo "== changed: ${names[$1]}"; cat "$out/$1.log"; if [ "${code[$1]}" = 0 ]; then echo "== changed: ${names[$1]} passed in ${seconds[$1]} s"; else echo "== changed: ${names[$1]} FAILED after ${seconds[$1]} s"; failed="$failed ${names[$1]}"; fi; }',
+		...ENDS_TREES,
+		'run_alone() { local from; from=$(date +%s); "alone_$1" >"$out/$1.log" 2>&1 & within $! "${limits[$1]}" "$2"; code[$1]=$?; [ -z "$late" ] || slow "${names[$1]}" "$late" "${limits[$1]}" >>"$out/$1.log"; seconds[$1]=$(( $(date +%s) - from )); }',
 		...concurrentReadOnly.map(
-			({ i }) => `( s=$(date +%s); alone_${i} >"$out/${i}.log" 2>&1; c=$?; echo "$c $(( $(date +%s) - s ))" >"$out/${i}.end" ) & ro_pid_${i}=$!`,
+			({ i }) => `( run_alone ${i} ""; echo "\${code[${i}]} \${seconds[${i}]}" >"$out/${i}.end" ) & ro_pid_${i}=$!`,
 		),
 		...concurrentReadOnly.map(
 			({ i }) => `wait "$ro_pid_${i}"; read -r code[${i}] seconds[${i}] <"$out/${i}.end"; report ${i}`,
 		),
 		...serialAloneEntries.map(({ step, i }) => {
-			const run = `started=$(date +%s); alone_${i} >"$out/${i}.log" 2>&1; code[${i}]=$?; seconds[${i}]=$(( $(date +%s) - started ))`;
+			const run = `run_alone ${i} run`;
 			if (!failFast) return `${run}${step.commands.length ? "" : `; report ${i}`}`;
 			// A failed alone part fails its step at once. A step with a rest whose alone part did not run is stopped
 			// with the steps not started (stop).
@@ -718,33 +763,18 @@ export function planScript(steps, { cores = null, stepWorkers = true, failFast =
 		}),
 		// The rest's end (exit code, seconds) appears in one rename, so the loop never reads half of it.
 		'start() { ( s=$(date +%s); "rest_$1" >>"$out/$1.log" 2>&1; c=$?; echo "$c $(( $(date +%s) - s ))" >"$out/$1.end.tmp" && mv "$out/$1.end.tmp" "$out/$1.end" ) & pid[$1]=$!; began[$1]=$(date +%s); }',
-		// A worker is alive while /proc shows it running (not a zombie) as this shell's child, so its pid handed out
-		// again to another process does not count.
-		'alive() { local _pid _comm state parent; { read -r _pid _comm state parent _ <"/proc/$1/stat"; } 2>/dev/null && [ "$state" != Z ] && [ "$parent" = "$BASHPID" ]; }',
 		...(failFast
 			? [
-					// Docker runs a step's containers outside its process tree: a killed docker client leaves its container
-					// running, and a shell as a container's PID 1 ignores the TERM the client passes on.
-					`drop_containers() { docker ps -aq 2>/dev/null | xargs -r docker inspect --format '{{.Id}} {{.Name}}{{range .Mounts}} {{.Source}}{{end}}' 2>/dev/null | awk -v tree="$1" -v here="$PWD" -v real="$(pwd -P)" '${OWNED}' | xargs -r docker rm -f -v >/dev/null 2>&1; }`,
 					// Ends the running steps: their process trees, frozen (SIGSTOP) a pass at a time until a pass finds no new
 					// process, as a frozen one starts none; then TERM, and KILL after 10 s. The containers they made (OWNED)
 					// are removed right after the TERM, so their clients end with them, and again once the trees are gone, for
 					// one whose start was under way. The steps not started are stopped too.
 					"stop() {",
-					'\tlocal i tree="" more',
+					'\tlocal i tree=""',
 					'\tfor i in $running; do tree="$tree ${pid[i]}"; done',
 					'\tif [ -n "${tree// }" ]; then',
-					"\t\tfor _ in 1 2 3 4 5 6 7 8; do",
-					"\t\t\tkill -STOP $tree 2>/dev/null",
-					`\t\t\tmore=$(ps -e -o pid= -o ppid= | awk -v tree="$tree" '${DESCENDANTS}')`,
-					'\t\t\t[ "$(wc -w <<<"$more")" = "$(wc -w <<<"$tree")" ] && break; tree=$more',
-					"\t\tdone",
-					"\t\tkill -TERM $tree 2>/dev/null; kill -CONT $tree 2>/dev/null",
-					'\t\tdrop_containers "$tree"',
-					`\t\tfor _ in $(seq 20); do ps -o stat= -p "$(echo $tree | tr ' ' ,)" | grep -qv '^Z' || break; sleep 0.5; done`,
-					"\t\tkill -KILL $tree 2>/dev/null",
-					'\t\tfor i in $running; do wait "${pid[i]}" 2>/dev/null; echo "== changed: ${names[i]} stopped after $(( seconds[i] + $(date +%s) - began[i] )) s (--fail-fast)"; stopped="$stopped ${names[i]}"; done',
-					'\t\tdrop_containers "$tree"',
+					"\t\tend_trees run $tree",
+					'\t\tfor i in $running; do echo "== changed: ${names[i]} stopped after $(( seconds[i] + $(date +%s) - began[i] )) s (--fail-fast)"; stopped="$stopped ${names[i]}"; done',
 					"\tfi",
 					'\tfor i in $pending; do [ "${code[i]}" = 0 ] && stopped="$stopped ${names[i]}"; done',
 					'\trunning=""; pending=""',
@@ -769,7 +799,7 @@ export function planScript(steps, { cores = null, stepWorkers = true, failFast =
 		'\t\tn=$(ps -L -u "$(id -u)" --no-headers 2>/dev/null | wc -l); [ "$n" -gt "$tasks" ] && tasks=$n',
 		"\t\tm=$(awk '/^MemAvailable:/ { print int($2 / 1024) }' /proc/meminfo); [ -z \"$least\" ] || [ \"$m\" -lt \"$least\" ] && least=$m",
 		"\tfi",
-		'\tstill=""',
+		'\tstill=""; clock=$(date +%s)',
 		"\tfor i in $running; do",
 		// A worker with a result ends right after its rename, so wait returns at once; reaped, it has written all it ever
 		// will. One killed, or one that could not write its result, fails its step with its exit code and frees its cores.
@@ -778,11 +808,15 @@ export function planScript(steps, { cores = null, stepWorkers = true, failFast =
 		'\t\t\tif [[ $c =~ ^[0-9]+$ && $s =~ ^[0-9]+$ ]]; then seconds[i]=$(( seconds[i] + s )); [ "${code[i]}" = 0 ] && code[i]=$c;',
 		'\t\t\telse echo "== changed: ${names[i]}: its worker ended (exit $w) without a result" >>"$out/$i.log"; seconds[i]=$(( seconds[i] + $(date +%s) - began[i] )); code[i]=1; fi',
 		'\t\t\treport "$i"; used=$(( used - need[i] ))',
+		'\t\telif [ $(( seconds[i] + clock - began[i] )) -gt "${limits[i]}" ]; then',
+		'\t\t\tseconds[i]=$(( seconds[i] + clock - began[i] )); code[i]=1; end_trees "" "${pid[i]}"',
+		'\t\t\tslow "${names[i]}" "${seconds[i]}" "${limits[i]}" >>"$out/$i.log"; report "$i"; used=$(( used - need[i] ))',
 		'\t\telse still="$still $i"; fi',
 		"\tdone",
 		"\trunning=$still; tell",
 		"done",
 		"wait",
+		`[ ! -e "$out/${UNSWEPT}" ] || drop_containers "" run`,
 		`echo "== changed: side by side within ${cores} cores\${QORPERA_RUN_CORES_FILE:+ (at most $(( top / 100 )) from its slots)}: at most $tasks tasks of the runner user, at least \${least:-?} MiB available"`,
 		'[ -n "${QORPERA_RUN_CORES_FILE:-}" ] && echo "slot_cores=$most" >>.run-on-node-status',
 		...fail,
