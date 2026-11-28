@@ -1270,12 +1270,16 @@ impl AppRuntimeDriver for LxdAppDriver {
         let budget = self.budget;
         let budget_lock = Arc::clone(&self.budget_lock);
         Box::pin(async move {
-            let _budget_guard = if let Some(b) = budget {
-                let guard = budget_lock.lock().await;
-                let info = client
-                    .get_instance(&project, &cname)
-                    .await?
-                    .ok_or_else(|| format!("lxd_instance_not_found: {cname}"))?;
+            let _budget_guard = if budget.is_some() {
+                Some(budget_lock.lock().await)
+            } else {
+                None
+            };
+            let info = client
+                .get_instance(&project, &cname)
+                .await?
+                .ok_or_else(|| format!("lxd_instance_not_found: {cname}"))?;
+            if let Some(b) = budget {
                 let target_cpu_millis = parse_instance_cpu_millis(&info)?;
                 let target_memory_bytes = parse_instance_memory_bytes(&info)?;
                 check_web_app_budget(
@@ -1287,10 +1291,14 @@ impl AppRuntimeDriver for LxdAppDriver {
                     target_memory_bytes,
                 )
                 .await?;
-                Some(guard)
-            } else {
-                None
-            };
+            }
+            if info
+                .config
+                .get("limits.memory")
+                .is_some_and(|v| v.ends_with("MB"))
+            {
+                return Err("lxd_legacy_memory_limit_requires_cold_start".to_string());
+            }
             client
                 .set_instance_state(&project, &cname, "unfreeze", false, LXD_FREEZE_WAIT_SECS)
                 .await

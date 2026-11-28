@@ -8,7 +8,6 @@ Type=simple
 User=qorpera-apphost
 Group=lxd
 StateDirectory=qorpera-app-host
-EnvironmentFile=-/etc/qorpera-web/app-host.env
 LoadCredentialEncrypted=control_token:/etc/credstore.encrypted/qorpera-web-control-token
 Environment=QORPERA_APP_HOST_BIND=127.0.0.1:8096
 Environment=QORPERA_APP_HOST_CONTROL_TOKEN_FILE=%d/control_token
@@ -25,6 +24,7 @@ Environment=QORPERA_APP_HOST_DEEP_HIBERNATE_SEC=3600
 Environment=QORPERA_APP_HOST_STAGING_DIR=/var/lib/qorpera-app-host/oci-staging
 Environment=QORPERA_APP_HOST_OCI_INIT_PATH=/usr/local/libexec/qorpera-web-hosting/qorpera-oci-init
 Environment=QORPERA_APP_HOST_REGISTRY_AUTH_FILE=/etc/qorpera-web/registry-pull.auth
+EnvironmentFile=-/etc/qorpera-web/app-host.env
 ExecStart=/usr/local/bin/qorpera-app-host
 Restart=always
 RestartSec=2

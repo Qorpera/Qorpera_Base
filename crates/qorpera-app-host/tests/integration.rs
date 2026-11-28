@@ -2408,6 +2408,273 @@ async fn lxd_driver_enforces_web_app_budget_and_patches_legacy_mb_limits() {
         );
     }
 
+    driver.freeze("dep-b").await.unwrap();
+    {
+        let mut guard = state.lock().unwrap();
+        guard
+            .containers
+            .get_mut("qapp-dep-b")
+            .unwrap()
+            .config
+            .insert("limits.memory".to_string(), "512MB".to_string());
+    }
+    let err_legacy = driver.unfreeze("dep-b").await.unwrap_err();
+    assert_eq!(err_legacy, "lxd_legacy_memory_limit_requires_cold_start");
+
+    srv_task.abort();
+    let _ = std::fs::remove_file(&sock_path);
+}
+
+#[tokio::test]
+async fn wake_refused_by_budget_keeps_container_frozen_and_port_reserved() {
+    use http::Response;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use qorpera_app_host::driver::WebAppBudget;
+
+    struct MockInst {
+        status: String,
+        config: HashMap<String, String>,
+        devices: HashMap<String, HashMap<String, String>>,
+        server_handle: Option<tokio::task::JoinHandle<()>>,
+    }
+    struct MockState {
+        containers: HashMap<String, MockInst>,
+        stop_calls: AtomicUsize,
+    }
+
+    fn spawn_health_http(port: u16) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let Ok(listener) = TcpListener::bind(("127.0.0.1", port)).await else {
+                return;
+            };
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                        .await;
+                });
+            }
+        })
+    }
+
+    let state = Arc::new(Mutex::new(MockState {
+        containers: HashMap::new(),
+        stop_calls: AtomicUsize::new(0),
+    }));
+    let sock_path = PathBuf::from(format!("/tmp/qlxd-wake-budget-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&sock_path);
+    let unix_listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+    let state_srv = Arc::clone(&state);
+    let srv_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = unix_listener.accept().await else {
+                break;
+            };
+            let st = Arc::clone(&state_srv);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let st_req = Arc::clone(&st);
+                    async move {
+                        let method = req.method().clone();
+                        let path = req.uri().path().to_string();
+                        let body_bytes = req.into_body().collect().await.unwrap().to_bytes();
+                        let json_reply = |code: StatusCode, v: serde_json::Value| {
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(code)
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::from(v.to_string())))
+                                    .unwrap(),
+                            )
+                        };
+                        if method == Method::GET && path == "/1.0/instances" {
+                            let guard = st_req.lock().unwrap();
+                            let list: Vec<serde_json::Value> = guard
+                                .containers
+                                .iter()
+                                .map(|(name, c)| {
+                                    serde_json::json!({
+                                        "name": name,
+                                        "status": c.status,
+                                        "config": c.config,
+                                        "expanded_config": c.config,
+                                        "devices": c.devices,
+                                    })
+                                })
+                                .collect();
+                            return json_reply(
+                                StatusCode::OK,
+                                serde_json::json!({ "type": "sync", "status_code": 200, "metadata": list }),
+                            );
+                        }
+                        if method == Method::POST && path == "/1.0/instances" {
+                            let val: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+                            let name = val["name"].as_str().unwrap().to_string();
+                            let config: HashMap<String, String> =
+                                serde_json::from_value(val["config"].clone()).unwrap();
+                            let devices: HashMap<String, HashMap<String, String>> =
+                                serde_json::from_value(val["devices"].clone()).unwrap();
+                            st_req.lock().unwrap().containers.insert(
+                                name,
+                                MockInst {
+                                    status: "Stopped".to_string(),
+                                    config,
+                                    devices,
+                                    server_handle: None,
+                                },
+                            );
+                            return json_reply(
+                                StatusCode::OK,
+                                serde_json::json!({ "type": "sync", "status_code": 200, "metadata": {} }),
+                            );
+                        }
+                        if let Some(rest) = path.strip_prefix("/1.0/instances/") {
+                            if let Some(name) = rest.strip_suffix("/state") {
+                                if method == Method::PUT {
+                                    let val: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+                                    let action = val["action"].as_str().unwrap();
+                                    let mut guard = st_req.lock().unwrap();
+                                    let Some(c) = guard.containers.get_mut(name) else {
+                                        return json_reply(
+                                            StatusCode::NOT_FOUND,
+                                            serde_json::json!({ "type": "error", "status_code": 404, "error": "not found" }),
+                                        );
+                                    };
+                                    match action {
+                                        "start" => {
+                                            let port: u16 = c.config["environment.PORT"].parse().unwrap();
+                                            c.server_handle = Some(spawn_health_http(port));
+                                            c.status = "Running".to_string();
+                                        }
+                                        "freeze" => c.status = "Frozen".to_string(),
+                                        "unfreeze" => c.status = "Running".to_string(),
+                                        "stop" => {
+                                            guard.stop_calls.fetch_add(1, Ordering::SeqCst);
+                                            if let Some(h) = c.server_handle.take() {
+                                                h.abort();
+                                            }
+                                            c.status = "Stopped".to_string();
+                                        }
+                                        _ => {}
+                                    }
+                                    return json_reply(
+                                        StatusCode::OK,
+                                        serde_json::json!({ "type": "sync", "status_code": 200, "metadata": {} }),
+                                    );
+                                }
+                            } else if method == Method::GET {
+                                let guard = st_req.lock().unwrap();
+                                return match guard.containers.get(rest) {
+                                    Some(c) => json_reply(
+                                        StatusCode::OK,
+                                        serde_json::json!({
+                                            "type": "sync",
+                                            "status_code": 200,
+                                            "metadata": {
+                                                "name": rest,
+                                                "status": c.status,
+                                                "config": c.config,
+                                                "expanded_config": c.config,
+                                                "devices": c.devices,
+                                            }
+                                        }),
+                                    ),
+                                    None => json_reply(
+                                        StatusCode::NOT_FOUND,
+                                        serde_json::json!({ "type": "error", "status_code": 404, "error": "not found" }),
+                                    ),
+                                };
+                            } else if method == Method::DELETE {
+                                if let Some(mut c) = st_req.lock().unwrap().containers.remove(rest) {
+                                    if let Some(h) = c.server_handle.take() {
+                                        h.abort();
+                                    }
+                                }
+                                return json_reply(
+                                    StatusCode::OK,
+                                    serde_json::json!({ "type": "sync", "status_code": 200, "metadata": {} }),
+                                );
+                            }
+                        }
+                        json_reply(
+                            StatusCode::NOT_FOUND,
+                            serde_json::json!({ "type": "error", "status_code": 404, "error": "not found" }),
+                        )
+                    }
+                });
+                let _ = http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+
+    let driver = Arc::new(
+        LxdAppDriver::with_socket_path(
+            "qorpera-web-apps".to_string(),
+            "qorpera-web-apps-egress".to_string(),
+            "127.0.0.1".to_string(),
+            sock_path.clone(),
+        )
+        .with_budget(WebAppBudget {
+            max_containers: 2,
+            max_memory_bytes: 1024 * 1024 * 1024,
+            max_running_cpu_millis: 1000,
+        }),
+    );
+    let logs = Arc::new(LogRingBuffer::new(64, 16 * 1024));
+    let manager = Arc::new(AppLifecycleManager::new(
+        Arc::clone(&driver) as Arc<dyn AppRuntimeDriver>,
+        logs,
+        Duration::from_secs(3),
+        Duration::from_millis(10),
+    ));
+
+    let make_deploy = |dep: &str, site: &str| DeployRequest {
+        deployment_id: dep.to_string(),
+        site_id: site.to_string(),
+        oci_image_ref: Some("a".repeat(64)),
+        command: None,
+        health_path: "/health".to_string(),
+        idle_timeout_sec: 60,
+        memory_mb: 512,
+        vcpu_limit: 1.0,
+        pids_limit: 256,
+        env: HashMap::new(),
+        is_preview: false,
+    };
+
+    let dep_a = manager.deploy_blue_green(make_deploy("dep-w-a", "site-a")).await.unwrap();
+    let original_addr = dep_a.upstream_addr.clone().unwrap();
+    manager.freeze_deployment("dep-w-a").await.unwrap();
+    assert_eq!(manager.status("dep-w-a").unwrap().state, InstanceState::Frozen);
+
+    manager.deploy_blue_green(make_deploy("dep-w-b", "site-b")).await.unwrap();
+
+    let err = manager.wake_deployment("dep-w-a").await.unwrap_err();
+    assert!(err.starts_with("web_app_budget_exceeded"), "got {err}");
+    assert_eq!(manager.status("dep-w-a").unwrap().state, InstanceState::Frozen);
+    assert_eq!(
+        manager.status("dep-w-a").unwrap().upstream_addr.as_deref(),
+        Some(original_addr.as_str())
+    );
+    assert_eq!(state.lock().unwrap().stop_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        state.lock().unwrap().containers.get("qapp-dep-w-a").unwrap().status,
+        "Frozen"
+    );
+
+    manager.freeze_deployment("dep-w-b").await.unwrap();
+    let woke = manager.wake_deployment("dep-w-a").await.unwrap();
+    assert_eq!(woke.mode, WakeMode::Unfrozen);
+    assert_eq!(woke.upstream_addr, original_addr);
+
+    manager.shutdown_all().await;
     srv_task.abort();
     let _ = std::fs::remove_file(&sock_path);
 }

@@ -60,7 +60,7 @@ Runtime nodes run `qorpera-node-observer` against every LXD project on the host,
 - Set `storagePool` to the pool `install-web-hosting.sh` bound to `qorpera-web-apps-egress` (`lxc --project qorpera-web-apps profile device show qorpera-web-apps-egress`).
 - Keep `QORPERA_APP_HOST_CONTAINER_BIND_IP=127.0.0.1`. The observer requires `http-ingress` to bind `tcp:127.0.0.1:<port>` with `listen === connect`; any other bind IP marks the container `INSTANCE_AUTHORITY_DIFFERS`.
 - Keep `QORPERA_APP_HOST_MAX_CONTAINERS`, `QORPERA_APP_HOST_MAX_MEMORY_MIB`, and `QORPERA_APP_HOST_MAX_RUNNING_CPU_MILLIS` (in `qorpera-app-host.service` or `/etc/qorpera-web/app-host.env`) at or below `webApps.maxContainers`, `webApps.memoryBytes`, and `webApps.cpuMillis` so `qorpera-app-host` refuses over-budget deploys instead of tripping `WEB_APP_SPACE_EXCEEDED` on the node.
-- Before enrolling `webApps` on a node that already created containers with decimal `MB` limits, convert existing containers to binary `MiB` (`lxc --project qorpera-web-apps config set <name> limits.memory <N>MiB`) or recreate them; reusing a stopped container also patches `limits.memory` to `MiB`.
+- Before enrolling `webApps` on a node that already created containers with decimal `MB` limits, convert existing containers to binary `MiB` (`lxc --project qorpera-web-apps config set <name> limits.memory <N>MiB`) or recreate them; waking or reusing a container with a legacy `MB` limit also patches `limits.memory` to `MiB`.
 
 ## Network Cutover Order
 

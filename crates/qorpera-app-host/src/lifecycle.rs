@@ -606,6 +606,16 @@ impl AppLifecycleManager {
                         );
                     }
                     Err(err) => {
+                        if err.starts_with("web_app_budget_exceeded")
+                            || err.starts_with("web_app_budget_unreadable_instance")
+                        {
+                            self.logs.push(
+                                deployment_id,
+                                "system",
+                                format!("unfreeze refused by capacity budget: {err}"),
+                            );
+                            return Err(err);
+                        }
                         self.logs.push(
                             deployment_id,
                             "system",
