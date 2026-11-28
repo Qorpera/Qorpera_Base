@@ -48,6 +48,22 @@ describe("surface notch track spacing", () => {
 		expect(declarations(".surface-pill > .surface-pill-address", medium)).toContain("max-width: 150px");
 		expect(declarations(".surface-pill-divider", medium)).toContain("margin: 0 8px");
 		expect(declarations(".surface-toggle > button", medium)).toContain("padding: 0 11px");
+		expect(declarations(".surface-pill:where(:has(> .surface-publish)) > .surface-pill-address", medium)).toContain(
+			"max-width: 112px",
+		);
+		expect(
+			declarations(":where(.surface-pill:has(> .surface-publish)) > .surface-toggle > button", medium),
+		).toContain("padding: 0 9px");
+		expect(declarations(".surface-pill:where(:has(> .surface-publish)) .surface-publish-main", medium)).toContain(
+			"padding: 0 7px",
+		);
+		const narrow = containerBlock("max-width: 40em");
+		expect(declarations(".surface-pill:where(:has(> .surface-publish)) > .surface-pill-address", narrow)).toContain(
+			"max-width: 112px",
+		);
+		expect(
+			declarations(":where(.surface-pill:has(> .surface-publish)) > .surface-toggle > button", narrow),
+		).toContain("padding: 0 9px");
 		expect(surfacesCss.indexOf("@container (max-width: 56em)")).toBeLessThan(
 			surfacesCss.indexOf("@container (max-width: 40em)"),
 		);
