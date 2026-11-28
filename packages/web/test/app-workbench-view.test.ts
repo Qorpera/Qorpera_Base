@@ -1253,10 +1253,21 @@ describe("AppWorkbenchView", () => {
 			state: "running",
 			openChangeCount: 0,
 		});
+		const startSurfaceSession = vi.fn(async (_surfaceId: string, prompt: string) =>
+			session([], {
+				id: SESSION_2,
+				surfaceId: failedSurface.id,
+				title: prompt.slice(0, 80),
+				prompt,
+				state: "running",
+				openChangeCount: 0,
+			}),
+		);
 		const client = fakeClient({
 			listSurfaces: vi.fn(async () => [failedSurface]),
 			getSurfaceWorkspace: vi.fn(async () => workspace([runningTrack], { surface: failedSurface })),
 			surfaceSessionImages: vi.fn(async () => ({ sessionId: SESSION, messages: [] })),
+			startSurfaceSession,
 		});
 		const store = storeWith(client, {
 			uploadImage: vi.fn(async () => ({
@@ -1277,6 +1288,22 @@ describe("AppWorkbenchView", () => {
 		expect(warnBanner.textContent).toContain("The site could not be built, so nothing was published.");
 		expect(warnBanner.textContent).not.toContain("PREVIEW_BUILD_FAILED");
 		expect(warnBanner.querySelector('[data-act="open-publish"]')?.textContent).toBe("Retry");
+		const details = warnBanner.querySelector<HTMLDetailsElement>(".workbench-banner-details")!;
+		expect(details.querySelector(".workbench-banner-detail-text")?.textContent).toBe("exit code 1");
+		details.open = true;
+		view.update();
+		expect(view.el.querySelector<HTMLDetailsElement>(".workbench-banner-details")?.open).toBe(true);
+
+		warnBanner.querySelector<HTMLButtonElement>('[data-act="open-publish"]')!.click();
+		await flush();
+		expect(document.querySelector(".surface-sheet-error-pre")?.textContent).toBe("exit code 1");
+		document.querySelector<HTMLButtonElement>('[data-act="cancel"]')?.click();
+		await flush();
+
+		warnBanner.querySelector<HTMLButtonElement>('[data-act="fix-publish"]')!.click();
+		await flush();
+		expect(startSurfaceSession).toHaveBeenCalledTimes(1);
+		expect(startSurfaceSession.mock.calls[0]?.[1]).toContain("exit code 1");
 
 		failedSurface = { ...failedSurface, publishBeingFixed: true };
 		await store.refreshSurfaces();
@@ -1284,6 +1311,7 @@ describe("AppWorkbenchView", () => {
 		expect(view.el.querySelector(".workbench-banner.is-warn .workbench-banner-status")?.textContent).toBe(
 			"Being fixed",
 		);
+		expect(view.el.querySelector('[data-act="fix-publish"]')).toBeNull();
 
 		const input = view.el.querySelector<HTMLTextAreaElement>(".workbench-composer-input")!;
 		const attachBtn = view.el.querySelector<HTMLButtonElement>(".workbench-composer .surface-attach")!;
@@ -1305,7 +1333,7 @@ describe("AppWorkbenchView", () => {
 		view.update();
 		expect(input.disabled).toBe(false);
 		expect(attachBtn.disabled).toBe(false);
-		expect(input.placeholder).toBe("Plan, design, or describe a change…");
+		expect(input.placeholder).toBe("Describe a change…");
 		input.value = "Two\nlines";
 		input.style.height = "60px";
 		input.value = "";

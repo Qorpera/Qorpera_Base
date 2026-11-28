@@ -757,7 +757,7 @@ export const SURFACES: Record<string, string> = {
 	"{files} files · +{added} / -{removed}": "{files} filer · +{added} / -{removed}",
 	"Filter tracks…": "Filtrér spor…",
 	"Filter tracks": "Filtrér spor",
-	"Plan, design, or describe a change…": "Planlæg, design eller beskriv en ændring…",
+	"Describe a change…": "Beskriv en ændring…",
 	"Resize side panel": "Skift bredde på sidepanel",
 	"Preview path": "Forhåndsvisningssti",
 	"Publish ({count})": "Udgiv ({count})",
@@ -839,4 +839,6 @@ export const SURFACES: Record<string, string> = {
 	"Available company databases": "Tilgængelige virksomhedsdatabaser",
 	"No company databases exist yet. Ask your Co-Founder to create one before linking it here.":
 		"Der findes ingen virksomhedsdatabaser endnu. Bed din medstifter om at oprette en, før du forbinder den her.",
+	"Fix with assistant": "Ret med assistent",
+	"Starting fix…": "Starter rettelse…",
 };

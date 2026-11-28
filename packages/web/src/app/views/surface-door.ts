@@ -156,6 +156,18 @@ export function publishFailureText(detail: string | null | undefined): string | 
 	}
 }
 
+export function publishFailureDetail(detail: string | null | undefined): string | null {
+	if (!detail || !buildFailureCode(detail)) return null;
+	const newline = detail.indexOf("\n");
+	if (newline < 0) return null;
+	const rest = detail
+		.slice(newline + 1)
+		.trim()
+		.replace(/\n{3,}/g, "\n\n");
+	if (!rest) return null;
+	return rest.length > 600 ? `${rest.slice(0, 599).trimEnd()}…` : rest;
+}
+
 export function previewStatusText(frame: SurfacePreviewFrameState): string {
 	switch (frame.status) {
 		case "composing":

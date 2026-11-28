@@ -30,7 +30,7 @@ import {
 } from "../surfaces-store.ts";
 import { SurfaceAddress } from "./surface-address-sheet.ts";
 import { SurfaceComposerImages } from "./surface-composer-images.ts";
-import { publishFailureText, SurfaceDoorStage } from "./surface-door.ts";
+import { publishFailureDetail, publishFailureText, SurfaceDoorStage } from "./surface-door.ts";
 import { openPublishSheet } from "./surface-publish-sheet.ts";
 import { APPROVE_ARM_MS, approveLabel } from "./surface-session-drawer.ts";
 import type { SurfaceMount, SurfaceViewHost } from "./surface-view.ts";
@@ -256,7 +256,7 @@ export class AppWorkbenchView {
 	readonly #composerInput = h("textarea", {
 		class: "workbench-composer-input",
 		rows: 1,
-		placeholder: t("Plan, design, or describe a change…"),
+		placeholder: t("Describe a change…"),
 		"aria-label": t("Message"),
 	}) as HTMLTextAreaElement;
 	readonly #composerAction = h("div", { class: "workbench-composer-actions" });
@@ -326,6 +326,8 @@ export class AppWorkbenchView {
 	#deactivated = false;
 	#disposed = false;
 	#barKey = "";
+	#bannerKey = "";
+	#fixingPublish = false;
 	#tracksKey = "";
 	#headKey = "";
 	#progressKey = "";
@@ -589,6 +591,8 @@ export class AppWorkbenchView {
 			this.#searchQuery = "";
 			this.#searchInput.value = "";
 			this.#barKey = "";
+			this.#bannerKey = "";
+			this.#fixingPublish = false;
 			this.#tracksKey = "";
 			this.#headKey = "";
 			this.#progressKey = "";
@@ -1040,14 +1044,19 @@ export class AppWorkbenchView {
 	}
 
 	#drawBanner(surface: SurfaceSummary): void {
-		const error = this.#host.store.state.error;
+		const error = this.#host.store.state.error ?? "";
 		const publishError =
 			surface.publishStatus === "failed"
 				? publishFailureText(surface.lastPublishError) ||
 					surface.lastPublishError?.trim() ||
 					t("The last publish failed. Try again.")
-				: null;
+				: "";
+		const publishDetail = surface.publishStatus === "failed" ? publishFailureDetail(surface.lastPublishError) : null;
 		const beingFixed = Boolean(publishError) && surface.publishBeingFixed === true;
+		const canWrite = this.#host.canWrite?.() !== false;
+		const key = JSON.stringify([error, publishError, publishDetail ?? "", beingFixed, canWrite, this.#fixingPublish]);
+		if (key === this.#bannerKey) return;
+		this.#bannerKey = key;
 		if (!error && !publishError) {
 			this.#banner.hidden = true;
 			this.#banner.replaceChildren();
@@ -1077,18 +1086,48 @@ export class AppWorkbenchView {
 				? h(
 						"div",
 						{ class: "workbench-banner is-warn", role: "status" },
-						h("span", null, publishError),
-						beingFixed
-							? h("span", { class: "workbench-banner-status" }, t("Being fixed"))
-							: h(
-									"button",
-									{
-										type: "button",
-										class: "btn btn-small",
-										"data-act": "open-publish",
-									},
-									t("Retry"),
-								),
+						h(
+							"div",
+							{ class: "workbench-banner-row" },
+							h("span", null, publishError),
+							h(
+								"div",
+								{ class: "workbench-banner-actions" },
+								beingFixed
+									? h("span", { class: "workbench-banner-status" }, t("Being fixed"))
+									: canWrite
+										? h(
+												"button",
+												{
+													type: "button",
+													class: "btn btn-small btn-primary",
+													disabled: this.#fixingPublish,
+													"data-act": "fix-publish",
+												},
+												this.#fixingPublish ? t("Starting fix…") : t("Fix with assistant"),
+											)
+										: null,
+								!beingFixed
+									? h(
+											"button",
+											{
+												type: "button",
+												class: "btn btn-small",
+												"data-act": "open-publish",
+											},
+											t("Retry"),
+										)
+									: null,
+							),
+						),
+						publishDetail
+							? h(
+									"details",
+									{ class: "workbench-banner-details" },
+									h("summary", null, t("Details")),
+									h("pre", { class: "workbench-banner-detail-text" }, publishDetail),
+								)
+							: null,
 					)
 				: null,
 		);
@@ -2724,7 +2763,7 @@ export class AppWorkbenchView {
 		this.#composerInput.disabled = !canWrite || running || Boolean(discarded);
 		this.#images.setDisabled(this.#composerInput.disabled);
 		this.#composerInput.placeholder = !resolved
-			? t("Plan, design, or describe a change…")
+			? t("Describe a change…")
 			: running
 				? t("Working…")
 				: discarded
@@ -2851,6 +2890,22 @@ export class AppWorkbenchView {
 			case "open-publish":
 				openPublishSheet(store, surface);
 				return;
+			case "fix-publish": {
+				if (this.#fixingPublish || this.#host.canWrite?.() === false) return;
+				this.#fixingPublish = true;
+				this.#drawBanner(surface);
+				const detail = publishFailureDetail(surface.lastPublishError) ?? surface.lastPublishError?.trim() ?? "";
+				const prompt = detail
+					? `Fix the publish build error so this app builds and publishes cleanly:\n\n${detail}`
+					: "Investigate and fix the last publish build failure so this app builds and publishes cleanly.";
+				try {
+					await store.startSession(surface.id, prompt, { previewBaseChangeIds: [] });
+				} finally {
+					this.#fixingPublish = false;
+					if (this.#surface) this.#drawBanner(this.#surface);
+				}
+				return;
+			}
 			case "full-preview":
 				this.#options.onFullPreview?.();
 				return;
