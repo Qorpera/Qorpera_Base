@@ -122,6 +122,39 @@ export function codingAuxiliaryReservation(policy: CodingAuxiliaryPolicy | undef
 		? { cpuMillis: policy.maxBuilders * policy.cpus * 1000, memoryBytes: policy.maxBuilders * policy.memoryBytes }
 		: { cpuMillis: 0, memoryBytes: 0 };
 }
+export interface RuntimeNodeWebAppsPolicy {
+	project: string;
+	profile: string;
+	network: string;
+	storagePool: string;
+	cpuMillis: number;
+	memoryBytes: number;
+	maxContainers: number;
+}
+const WEB_APPS_KEYS = [
+	"project",
+	"profile",
+	"network",
+	"storagePool",
+	"cpuMillis",
+	"memoryBytes",
+	"maxContainers",
+] as const;
+const MAX_WEB_APP_CONTAINERS = 256;
+export function parseWebAppsPolicy(value: unknown): Readonly<RuntimeNodeWebAppsPolicy> {
+	const input = officeFields(value, WEB_APPS_KEYS.join(","));
+	const project = text(input.project, NAME);
+	if (CODE_HOST_PROJECT.test(project)) throw new Error("INVALID_NODE_INVENTORY_POLICY");
+	return Object.freeze({
+		project,
+		profile: text(input.profile, NAME),
+		network: text(input.network, NAME),
+		storagePool: text(input.storagePool, NAME),
+		cpuMillis: integer(input.cpuMillis, MAX_CPU),
+		memoryBytes: integer(input.memoryBytes, MAX_MEMORY),
+		maxContainers: integer(input.maxContainers, MAX_WEB_APP_CONTAINERS),
+	});
+}
 export interface RuntimeNodeInventoryPolicy {
 	schema: "qorpera.runtime-node-inventory-policy/v1";
 	nodeId: string;
@@ -143,6 +176,7 @@ export interface RuntimeNodeInventoryPolicy {
 	 * is accepted only exactly as the executor makes it. Without it, anything in such a project is unregistered. */
 	codeHosts?: CodeHostPolicy;
 	codingAuxiliary?: CodingAuxiliaryPolicy;
+	webApps?: RuntimeNodeWebAppsPolicy;
 }
 /** What the policy holds back from the node's headroom whether anything runs or not. */
 export function runtimeNodeReserved(p: RuntimeNodeInventoryPolicy): { cpuMillis: number; memoryBytes: number } {
@@ -154,22 +188,25 @@ export function runtimeNodeReserved(p: RuntimeNodeInventoryPolicy): { cpuMillis:
 			p.infrastructure.reduce((sum, i) => sum + i.cpuMillis, 0) +
 			(p.buildSpace?.cpuMillis ?? 0) +
 			hosts.cpuMillis +
-			aux.cpuMillis,
+			aux.cpuMillis +
+			(p.webApps?.cpuMillis ?? 0),
 		memoryBytes:
 			p.operatingMemoryBytes +
 			p.infrastructure.reduce((sum, i) => sum + i.memoryBytes, 0) +
 			(p.buildSpace?.memoryBytes ?? 0) +
 			hosts.memoryBytes +
-			aux.memoryBytes,
+			aux.memoryBytes +
+			(p.webApps?.memoryBytes ?? 0),
 	};
 }
 export function parseRuntimeNodeInventoryPolicy(value: unknown): RuntimeNodeInventoryPolicy {
 	const building = !!value && typeof value === "object" && Object.hasOwn(value, "buildSpace");
 	const coding = !!value && typeof value === "object" && Object.hasOwn(value, "codeHosts");
 	const auxiliary = !!value && typeof value === "object" && Object.hasOwn(value, "codingAuxiliary");
+	const hostingWebApps = !!value && typeof value === "object" && Object.hasOwn(value, "webApps");
 	const p = officeFields(
 		value,
-		`schema,nodeId,host,operatingCpuMillis,operatingMemoryBytes,infrastructure${building ? ",buildSpace" : ""}${coding ? ",codeHosts" : ""}${auxiliary ? ",codingAuxiliary" : ""}`,
+		`schema,nodeId,host,operatingCpuMillis,operatingMemoryBytes,infrastructure${building ? ",buildSpace" : ""}${coding ? ",codeHosts" : ""}${auxiliary ? ",codingAuxiliary" : ""}${hostingWebApps ? ",webApps" : ""}`,
 	);
 	const h = officeFields(
 		p.host,
@@ -231,11 +268,16 @@ export function parseRuntimeNodeInventoryPolicy(value: unknown): RuntimeNodeInve
 	}
 	let codingAuxiliary: CodingAuxiliaryPolicy | undefined;
 	if (auxiliary) codingAuxiliary = parseCodingAuxiliaryPolicy(p.codingAuxiliary);
+	let webApps: RuntimeNodeWebAppsPolicy | undefined;
+	if (hostingWebApps) webApps = parseWebAppsPolicy(p.webApps);
 	if (
 		new Set(infrastructure.map((i) => JSON.stringify([i.project, i.name]))).size !== infrastructure.length ||
 		new Set(infrastructure.map((i) => i.physicalId)).size !== infrastructure.length ||
 		(buildSpace && infrastructure.some((i) => i.project === buildSpace.project)) ||
 		(buildSpace && codingAuxiliary && buildSpace.project === codingAuxiliary.project) ||
+		(webApps && infrastructure.some((i) => i.project === webApps.project)) ||
+		(webApps && buildSpace && webApps.project === buildSpace.project) ||
+		(webApps && codingAuxiliary && webApps.project === codingAuxiliary.project) ||
 		// A code host project holds its code host and nothing else.
 		infrastructure.some((i) => CODE_HOST_PROJECT.test(i.project)) ||
 		(buildSpace && CODE_HOST_PROJECT.test(buildSpace.project))
@@ -259,6 +301,7 @@ export function parseRuntimeNodeInventoryPolicy(value: unknown): RuntimeNodeInve
 		...(buildSpace ? { buildSpace } : {}),
 		...(codeHosts ? { codeHosts } : {}),
 		...(codingAuxiliary ? { codingAuxiliary } : {}),
+		...(webApps ? { webApps } : {}),
 	};
 }
 export interface RuntimeNodeInventoryAllocation {
@@ -354,6 +397,7 @@ export interface RuntimeNodeInventoryEntry {
 		| "code-host"
 		| "coding-snapshot-builder"
 		| "coding-standby"
+		| "web-app"
 		| "unmanaged";
 	reason:
 		| "UNREGISTERED_INSTANCE"
@@ -364,6 +408,7 @@ export interface RuntimeNodeInventoryEntry {
 		| "CODE_HOST_SPACE_EXCEEDED"
 		| "CODING_SNAPSHOT_BUILDER_SPACE_EXCEEDED"
 		| "CODING_STANDBY_SPACE_EXCEEDED"
+		| "WEB_APP_SPACE_EXCEEDED"
 		| null;
 	/** Only on an infrastructure entry whose policy declares identityVolumes:
 	 * the identities of its identity devices, sorted. */
@@ -702,6 +747,90 @@ export function codingStandbyInstanceMatches(policy: CodingAuxiliaryPolicy, i: L
 	return isDeepStrictEqual(i.devices, i.expandedDevices);
 }
 
+const WEB_APP_CONTAINER_NAME = /^qapp-[a-z0-9][a-z0-9-]{0,47}$/;
+const WEB_APP_ENV_KEY = /^environment\.[A-Za-z0-9_]{1,128}$/;
+const WEB_APP_PROXY_ENDPOINT = /^tcp:127\.0\.0\.1:([1-9][0-9]{0,4})$/;
+const WEB_APP_CONFIG_KEYS = new Set([
+	"boot.autostart",
+	"security.nesting",
+	"security.privileged",
+	"limits.cpu",
+	"limits.memory",
+	"limits.processes",
+]);
+const WEB_APP_NIC_KEYS = new Set([
+	"type",
+	"name",
+	"network",
+	"hwaddr",
+	"security.ipv4_filtering",
+	"security.ipv6_filtering",
+	"security.mac_filtering",
+	"security.port_isolation",
+]);
+const WEB_APP_ROOT_KEYS = new Set(["type", "path", "pool", "size", "size.state"]);
+
+export function webAppContainerMatches(space: RuntimeNodeWebAppsPolicy, i: LxdHostInventoryInstance): boolean {
+	if (
+		i.type !== "container" ||
+		!WEB_APP_CONTAINER_NAME.test(i.name) ||
+		!isDeepStrictEqual(i.profiles, [space.profile])
+	)
+		return false;
+	for (const config of [i.config, i.expandedConfig]) {
+		if (
+			config["boot.autostart"] !== "false" ||
+			config["security.nesting"] !== "false" ||
+			config["security.privileged"] !== "false" ||
+			!/^[1-9][0-9]{0,5}$/.test(config["limits.processes"] ?? "")
+		)
+			return false;
+		for (const key of Object.keys(config)) {
+			if (key.startsWith("volatile.") || key.startsWith("image.")) continue;
+			if (!WEB_APP_CONFIG_KEYS.has(key) && !WEB_APP_ENV_KEY.test(key)) return false;
+			if (i.config[key] !== i.expandedConfig[key]) return false;
+		}
+	}
+	const localKeys = Object.keys(i.devices);
+	if (localKeys.length !== 1 || localKeys[0] !== "http-ingress") return false;
+	const proxy = i.devices["http-ingress"];
+	if (!proxy || Object.keys(proxy).sort().join() !== "connect,listen,type" || proxy.type !== "proxy") return false;
+	const listenMatch = WEB_APP_PROXY_ENDPOINT.exec(proxy.listen ?? "");
+	if (!listenMatch) return false;
+	const port = Number(listenMatch[1]);
+	if (
+		!Number.isSafeInteger(port) ||
+		port < 1 ||
+		port > 65535 ||
+		proxy.connect !== proxy.listen ||
+		i.config["environment.PORT"] !== String(port)
+	)
+		return false;
+	const expandedKeys = Object.keys(i.expandedDevices).sort();
+	if (expandedKeys.join() !== "eth0,http-ingress,root") return false;
+	if (!isDeepStrictEqual(i.expandedDevices["http-ingress"], proxy)) return false;
+	const nic = i.expandedDevices.eth0;
+	if (
+		!nic ||
+		nic.type !== "nic" ||
+		nic.name !== "eth0" ||
+		nic.network !== space.network ||
+		Object.keys(nic).some((k) => !WEB_APP_NIC_KEYS.has(k))
+	)
+		return false;
+	const root = i.expandedDevices.root;
+	if (
+		!root ||
+		root.type !== "disk" ||
+		root.path !== "/" ||
+		root.pool !== space.storagePool ||
+		Object.keys(root).some((k) => !WEB_APP_ROOT_KEYS.has(k)) ||
+		(root.size !== undefined && !/^[1-9][0-9]*(\.[0-9]+)?[A-Za-z]{0,3}$/.test(root.size))
+	)
+		return false;
+	return true;
+}
+
 /** `releasedImages`: the runner images the node's signed releases pin
  * (readNodeReleaseImages). Only entries listed by role consult it. */
 export function reconcileRuntimeNodeInventory(
@@ -740,9 +869,12 @@ export function reconcileRuntimeNodeInventory(
 		// The policy keeps code host projects apart from the build space and infrastructure.
 		const host = CODE_HOST_PROJECT.test(i.project),
 			build = p.buildSpace?.project === i.project,
-			a = build || host ? null : allocation(i, c),
+			webApp = p.webApps?.project === i.project,
+			a = build || host || webApp ? null : allocation(i, c),
 			infra =
-				a || build || host ? undefined : p.infrastructure.find((v) => v.project === i.project && v.name === i.name),
+				a || build || host || webApp
+					? undefined
+					: p.infrastructure.find((v) => v.project === i.project && v.name === i.name),
 			{ configurationSha256, identities } = runtimeNodeInstanceConfiguration(i, infra?.identityVolumes, infra?.role),
 			resources = cost(i),
 			s = state(i);
@@ -757,6 +889,16 @@ export function reconcileRuntimeNodeInventory(
 				resources.memoryBytes !== null &&
 				p.buildSpace &&
 				buildMachine(i, p.buildSpace)
+					? null
+					: "INSTANCE_AUTHORITY_DIFFERS";
+		} else if (webApp) {
+			category = "web-app";
+			reason =
+				physicalId &&
+				resources.cpuMillis !== null &&
+				resources.memoryBytes !== null &&
+				p.webApps &&
+				webAppContainerMatches(p.webApps, i)
 					? null
 					: "INSTANCE_AUTHORITY_DIFFERS";
 		} else if (host) {
@@ -863,6 +1005,19 @@ export function reconcileRuntimeNodeInventory(
 	const standbys = entries.filter((e) => e.category === "coding-standby");
 	if (p.codingAuxiliary && standbys.length > p.codingAuxiliary.maxStandby)
 		for (const e of standbys) if (e.reason === null) e.reason = "CODING_STANDBY_SPACE_EXCEEDED";
+	const webApps = entries.filter((e) => e.category === "web-app");
+	const webAppPolicy = p.webApps;
+	if (
+		webAppPolicy &&
+		(webApps.length > webAppPolicy.maxContainers ||
+			webApps.some(
+				(e) => (e.cpuMillis ?? 0) > webAppPolicy.cpuMillis || (e.memoryBytes ?? 0) > webAppPolicy.memoryBytes,
+			) ||
+			webApps.filter((e) => e.state !== "suspended").reduce((sum, e) => sum + (e.cpuMillis ?? 0), 0) >
+				webAppPolicy.cpuMillis ||
+			webApps.reduce((sum, e) => sum + (e.memoryBytes ?? 0), 0) > webAppPolicy.memoryBytes)
+	)
+		for (const e of webApps) if (e.reason === null) e.reason = "WEB_APP_SPACE_EXCEEDED";
 	const reserved = runtimeNodeReserved(p);
 	const headroomValid = reserved.cpuMillis <= c.headroomCpuMillis && reserved.memoryBytes <= c.headroomMemoryBytes;
 	return {

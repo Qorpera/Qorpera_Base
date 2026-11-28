@@ -940,6 +940,7 @@ async fn lxd_unix_socket_atomic_create_freeze_unfreeze_port_reuse_and_fallback()
         assert_eq!(payload["config"]["security.nesting"], "false");
         assert_eq!(payload["config"]["security.privileged"], "false");
         assert_eq!(payload["config"]["limits.cpu"], "2");
+        assert_eq!(payload["config"]["limits.memory"], "512MiB");
         assert_eq!(payload["config"]["environment.PORT"], initial_port);
         assert_eq!(payload["source"]["protocol"], "oci");
         assert_eq!(payload["source"]["server"], "http://127.0.0.1:5000");

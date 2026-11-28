@@ -920,7 +920,7 @@ impl AppRuntimeDriver for LxdAppDriver {
                     config.insert("security.privileged".to_string(), serde_json::json!("false"));
                     config.insert(
                         "limits.memory".to_string(),
-                        serde_json::json!(format!("{}MB", spec.memory_mb)),
+                        serde_json::json!(format!("{}MiB", spec.memory_mb)),
                     );
                     config.insert(
                         "limits.cpu".to_string(),
