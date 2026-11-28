@@ -119,6 +119,21 @@ resolve_registry_auth_file() {
 	fi
 }
 
+write_registry_auth_json() {
+	local auth_file="$1"
+	local out_json="$2"
+	local registry_host="${IMAGE_TAG%%/*}"
+	local auth_b64
+	auth_b64="$(tr -d '\r\n' <"$auth_file" | base64 | tr -d '\r\n')"
+	if [ -z "$auth_b64" ]; then
+		return 1
+	fi
+	(
+		umask 077
+		printf '{"auths":{"%s":{"auth":"%s"}}}\n' "$registry_host" "$auth_b64" >"$out_json"
+	)
+}
+
 DOCKERFILE_PATH=""
 USE_RAILPACK="0"
 if [ -n "$DOCKERFILE_REL" ]; then
@@ -199,14 +214,8 @@ if command -v buildah >/dev/null 2>&1 && [ "$USE_RAILPACK" = "0" ]; then
 	esac
 	AUTH_FILE="$(resolve_registry_auth_file || true)"
 	if [ -n "$AUTH_FILE" ]; then
-		REGISTRY_HOST="${IMAGE_TAG%%/*}"
 		AUTH_JSON="${WORK_DIR}/registry-auth.json"
-		AUTH_B64="$(tr -d '\r\n' <"$AUTH_FILE" | base64 | tr -d '\r\n')"
-		if [ -n "$AUTH_B64" ]; then
-			(
-				umask 077
-				printf '{"auths":{"%s":{"auth":"%s"}}}\n' "$REGISTRY_HOST" "$AUTH_B64" >"$AUTH_JSON"
-			)
+		if write_registry_auth_json "$AUTH_FILE" "$AUTH_JSON"; then
 			PUSH_ARGS+=(--authfile "$AUTH_JSON")
 		fi
 	fi
@@ -221,7 +230,21 @@ elif command -v docker >/dev/null 2>&1; then
 	else
 		timeout --kill-after=30s "$BUILD_TIMEOUT_SEC" docker build --pull=false --build-arg "PORT=${APP_PORT}" -f "$DOCKERFILE_PATH" -t "$IMAGE_TAG" "$SOURCE_DIR" >&2
 	fi
-	timeout --kill-after=30s "$PUSH_TIMEOUT_SEC" docker push "$IMAGE_TAG" >&2
+	AUTH_FILE="$(resolve_registry_auth_file || true)"
+	if [ -n "$AUTH_FILE" ]; then
+		DOCKER_CFG_DIR="${WORK_DIR}/docker-config"
+		(
+			umask 077
+			mkdir -p "$DOCKER_CFG_DIR"
+		)
+		if write_registry_auth_json "$AUTH_FILE" "${DOCKER_CFG_DIR}/config.json"; then
+			DOCKER_CONFIG="$DOCKER_CFG_DIR" timeout --kill-after=30s "$PUSH_TIMEOUT_SEC" docker push "$IMAGE_TAG" >&2
+		else
+			timeout --kill-after=30s "$PUSH_TIMEOUT_SEC" docker push "$IMAGE_TAG" >&2
+		fi
+	else
+		timeout --kill-after=30s "$PUSH_TIMEOUT_SEC" docker push "$IMAGE_TAG" >&2
+	fi
 	DIGEST_REF="$(docker inspect --format='{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE_TAG" 2>/dev/null | grep -F "${IMAGE_REPO}@sha256:" | head -n 1 || true)"
 	if [ -z "$DIGEST_REF" ]; then
 		DIGEST_REF="$(docker inspect --format='{{index .RepoDigests 0}}' "$IMAGE_TAG" 2>/dev/null || true)"

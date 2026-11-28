@@ -871,6 +871,10 @@ impl LxdAppDriver {
         self
     }
 
+    pub fn oci_locks(&self) -> &OciImportLocks {
+        &self.oci_locks
+    }
+
     pub fn container_name(deployment_id: &str) -> String {
         let sanitized: String = deployment_id
             .chars()

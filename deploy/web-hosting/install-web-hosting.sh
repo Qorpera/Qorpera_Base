@@ -67,40 +67,37 @@ if [ ! -f /etc/qorpera-web/registry.htpasswd ]; then
 			printf 'qorpera-web-builder:%s\n' "$REG_PASS" >/etc/qorpera-web/registry-pull.auth
 			printf 'qorpera-web-builder:%s\n' "$REG_PASS" >/etc/qorpera-web/registry-push.auth
 		)
-		chown root:qorpera-web /etc/qorpera-web/registry.htpasswd
-		chmod 0640 /etc/qorpera-web/registry.htpasswd
-		chown qorpera-apphost:qorpera-apphost /etc/qorpera-web/registry-pull.auth
-		chmod 0400 /etc/qorpera-web/registry-pull.auth
-		if id -u qorpera-coding-executor >/dev/null 2>&1; then
-			chown qorpera-coding-executor:qorpera-coding-executor /etc/qorpera-web/registry-push.auth
-			chmod 0400 /etc/qorpera-web/registry-push.auth
-		fi
 	elif [ -n "$REG_PASS" ] && command -v python3 >/dev/null 2>&1 && python3 -c 'import bcrypt' >/dev/null 2>&1; then
 		(
 			umask 077
 			REG_PASS="$REG_PASS" python3 -c '
 import bcrypt, os
-pw = os.environ["REG_PASS"].encode()
-h = bcrypt.hashpw(pw, bcrypt.gensalt(rounds=10)).decode()
+pw_s = os.environ["REG_PASS"]
+h = bcrypt.hashpw(pw_s.encode(), bcrypt.gensalt(rounds=10)).decode()
 with open("/etc/qorpera-web/registry.htpasswd", "w") as f:
     f.write(f"qorpera-web-builder:{h}\n")
 with open("/etc/qorpera-web/registry-pull.auth", "w") as f:
-    f.write(f"qorpera-web-builder:{os.environ[\"REG_PASS\"]}\n")
+    f.write(f"qorpera-web-builder:{pw_s}\n")
 with open("/etc/qorpera-web/registry-push.auth", "w") as f:
-    f.write(f"qorpera-web-builder:{os.environ[\"REG_PASS\"]}\n")
+    f.write(f"qorpera-web-builder:{pw_s}\n")
 '
 		)
-		chown root:qorpera-web /etc/qorpera-web/registry.htpasswd
-		chmod 0640 /etc/qorpera-web/registry.htpasswd
-		chown qorpera-apphost:qorpera-apphost /etc/qorpera-web/registry-pull.auth
-		chmod 0400 /etc/qorpera-web/registry-pull.auth
-		if id -u qorpera-coding-executor >/dev/null 2>&1; then
-			chown qorpera-coding-executor:qorpera-coding-executor /etc/qorpera-web/registry-push.auth
-			chmod 0400 /etc/qorpera-web/registry-push.auth
-		fi
 	else
-		echo "Warning: /etc/qorpera-web/registry.htpasswd missing and neither htpasswd nor python3-bcrypt is installed." >&2
+		echo "Error: /etc/qorpera-web/registry.htpasswd missing and openssl plus htpasswd or python3-bcrypt are required." >&2
+		exit 1
 	fi
+fi
+if [ -f /etc/qorpera-web/registry.htpasswd ]; then
+	chown root:qorpera-web /etc/qorpera-web/registry.htpasswd
+	chmod 0640 /etc/qorpera-web/registry.htpasswd
+fi
+if [ -f /etc/qorpera-web/registry-pull.auth ]; then
+	chown qorpera-apphost:qorpera-apphost /etc/qorpera-web/registry-pull.auth
+	chmod 0400 /etc/qorpera-web/registry-pull.auth
+fi
+if [ -f /etc/qorpera-web/registry-push.auth ] && id -u qorpera-coding-executor >/dev/null 2>&1; then
+	chown qorpera-coding-executor:qorpera-coding-executor /etc/qorpera-web/registry-push.auth
+	chmod 0400 /etc/qorpera-web/registry-push.auth
 fi
 if ! command -v docker-registry >/dev/null 2>&1; then
 	echo "Warning: /usr/bin/docker-registry not found; install package docker-registry before starting qorpera-web-registry." >&2

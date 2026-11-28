@@ -83,12 +83,30 @@ async fn async_main() {
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
                 .unwrap_or(defaults.init_binary_path);
-            let registry_auth_header = env::var("QORPERA_APP_HOST_REGISTRY_AUTH_FILE")
+            let registry_auth_header = match env::var("QORPERA_APP_HOST_REGISTRY_AUTH_FILE")
                 .ok()
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
-                .and_then(|path| std::fs::read_to_string(path).ok())
-                .and_then(|raw| encode_basic_auth_header(&raw));
+            {
+                Some(path) => {
+                    let raw = std::fs::read_to_string(&path).unwrap_or_else(|err| {
+                        eprintln!(
+                            "qorpera-app-host: failed to read QORPERA_APP_HOST_REGISTRY_AUTH_FILE ({path}): {err}"
+                        );
+                        std::process::exit(1);
+                    });
+                    match encode_basic_auth_header(&raw) {
+                        Some(header) => Some(header),
+                        None => {
+                            eprintln!(
+                                "qorpera-app-host: invalid QORPERA_APP_HOST_REGISTRY_AUTH_FILE ({path}): expected user:password"
+                            );
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                None => None,
+            };
             let sweep_dir = staging_dir.clone();
             let _ = tokio::task::spawn_blocking(move || cleanup_stale_staging_dirs(&sweep_dir)).await;
             lxd = lxd.with_oci_import(OciImportConfig {
