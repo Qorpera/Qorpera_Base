@@ -148,6 +148,7 @@ function playCard(play: StrategyPlay, ctx: SurfaceBlockContext): HTMLElement {
 					h("span", { class: "studio-play-kill-text", title: play.killRisk }, play.killRisk),
 				)
 			: null,
+		ctx.why?.(play.why) ?? null,
 		toggle,
 		details,
 	);

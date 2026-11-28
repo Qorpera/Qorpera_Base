@@ -207,6 +207,7 @@ function filledChart(
 		chart.doc.subtitle ? h("p", { class: "studio-chart-subtitle" }, chart.doc.subtitle) : null,
 		h("figure", { class: "studio-chart-frame" }, host),
 		caption ? h("p", { class: "studio-chart-caption" }, caption) : null,
+		ctx.why?.(block.why) ?? null,
 	);
 }
 
@@ -229,6 +230,7 @@ function liveChart(
 		head,
 		body,
 		caption ? h("p", { class: "studio-chart-caption" }, caption) : null,
+		ctx.why?.(block.why) ?? null,
 	);
 	let life: AbortController | undefined;
 	let drawn: DrawnChart | undefined;

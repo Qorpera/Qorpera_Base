@@ -116,7 +116,7 @@ function beat(kind: string, label: string, body: HTMLElement | string, extra: HT
 	);
 }
 
-function inspector(player: KeyedRival): HTMLElement[] {
+function inspector(player: KeyedRival, why: HTMLElement | null): HTMLElement[] {
 	const url = safeUrl(player.url);
 	const name = url
 		? h("a", { href: url, target: "_blank", rel: "noopener noreferrer", class: "studio-land-name-link" }, player.name)
@@ -165,7 +165,7 @@ function inspector(player: KeyedRival): HTMLElement[] {
 	const edge = player.ourEdge ? beat("edge", t("Our edge"), player.ourEdge) : null;
 	const body = [where, contrast, edge].filter((part): part is HTMLElement => part !== null);
 	return [
-		h("header", { class: "studio-land-focus-head" }, name, tag, tierMark(player.tier, player.source)),
+		h("header", { class: "studio-land-focus-head" }, name, tag, tierMark(player.tier, player.source), why),
 		body.length
 			? h("div", { class: "studio-land-focus-body" }, body)
 			: h("p", { class: "studio-land-focus-empty" }, t("Nothing known about {name} yet.", { name: player.name })),
@@ -220,7 +220,7 @@ function filledLandscape(
 			card.dataset.player = active;
 			card.dataset.tourId = `rival:${active}`;
 			card.classList.toggle("is-us", player.isUs === true);
-			view.replaceChildren(...inspector(player));
+			view.replaceChildren(...inspector(player, ctx.why?.(player.why) ?? null));
 		}
 		map?.setActive(active);
 		for (const chip of chips) {

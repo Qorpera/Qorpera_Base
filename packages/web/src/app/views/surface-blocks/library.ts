@@ -7,6 +7,7 @@ import { type SurfacePictures, svgText } from "./brand-mark.ts";
 import { homeEmpty, type SurfaceBlockContext, type SurfaceBlockPrepared } from "./context.ts";
 import { buildLibraryModel, type LibraryModel, type LibraryPost, type LibraryTheme } from "./library-model.ts";
 import { buildPostPage, postDay, postPageClick, sourcesLabel } from "./post-page.ts";
+import type { WhyPost } from "./why.ts";
 
 const REPORT_FILE_RE = /\.report\.json$/i;
 
@@ -420,6 +421,7 @@ export class SurfaceLibraries {
 	readonly #options: SurfaceLibrariesOptions;
 	readonly #views = new Map<string, LibraryView>();
 	readonly #models = new WeakMap<SurfaceBlockContext, Map<string, LibraryModel>>();
+	readonly #kickers = new WeakMap<LibraryModel, string>();
 	#wanted: string | undefined;
 
 	constructor(options: SurfaceLibrariesOptions) {
@@ -462,6 +464,24 @@ export class SurfaceLibraries {
 		return undefined;
 	}
 
+	whyPost(path: string, ctx: SurfaceBlockContext): WhyPost | undefined {
+		for (const model of this.#models.get(ctx)?.values() ?? []) {
+			const post = model.posts.find((item) => item.path === path);
+			if (!post?.doc.evidence?.question) continue;
+			return {
+				path,
+				number: post.number,
+				title: post.doc.headline,
+				claims: post.claims,
+				sourceCount: post.sourceCount,
+				...(post.checked ? { checked: post.checked } : {}),
+				changed: post.doc.changed,
+				home: this.#kickers.get(model) ?? t("Research"),
+			};
+		}
+		return undefined;
+	}
+
 	holds(block: SurfaceLibraryBlock, ctx: SurfaceBlockContext, apart: readonly string[]): (path: string) => boolean {
 		const paths = new Set(this.#model(block, ctx, apart).posts.map((post) => post.path));
 		return (path) => paths.has(path);
@@ -478,6 +498,7 @@ export class SurfaceLibraries {
 		const filled = model.posts.length > 0;
 		if (!filled && model.themes.length === 0 && !alone && !block.heading) return { filled: false, pieces: [] };
 		const kicker = block.heading ? ctx.words(block.heading) : t("Research");
+		this.#kickers.set(model, kicker);
 		const signature = [
 			model.line,
 			JSON.stringify(model.themes.map((theme) => [theme.key, theme.name, theme.question, theme.lead, theme.open])),

@@ -57,6 +57,7 @@ import { SurfaceTalks } from "./surface-blocks/talks.ts";
 import { prepareTitle } from "./surface-blocks/title.ts";
 import { prepareTypeSpecimen } from "./surface-blocks/type-specimen.ts";
 import { prepareUnknown } from "./surface-blocks/unknown.ts";
+import { SurfaceWhys } from "./surface-blocks/why.ts";
 import type { StudioBinaryReader } from "./surface-studio-stage.ts";
 
 export interface SurfaceLayoutOptions {
@@ -254,6 +255,7 @@ export class SurfaceLayoutView {
 	readonly #reports: SurfaceReports;
 	readonly #libraries: SurfaceLibraries;
 	readonly #talks: SurfaceTalks;
+	readonly #whys: SurfaceWhys;
 	readonly #explainers: SurfaceExplainers;
 	readonly #pictures: SurfacePictures;
 	readonly #pdfs: SurfacePdfViewer;
@@ -295,6 +297,11 @@ export class SurfaceLayoutView {
 			post: (path, ctx) => this.#libraries.post(path, ctx),
 			openPost: (path) => options.reveal?.(path),
 		});
+		this.#whys = new SurfaceWhys({
+			post: (path, ctx) => this.#libraries.whyPost(path, ctx),
+			openPost: options.reveal,
+			signal: options.signal,
+		});
 		this.#reports = new SurfaceReports({
 			store: options.store,
 			surface: options.surface,
@@ -327,7 +334,8 @@ export class SurfaceLayoutView {
 		const own = read && "layout" in read ? read.layout : undefined;
 		const layout: SurfaceLayoutRead = own ?? starterSurfaceLayout(input.starter);
 		const asked = new Set<string>();
-		const ctx = createBlockContext({
+		this.#whys.begin(input.tab);
+		const ctx: SurfaceBlockContext = createBlockContext({
 			surface: input.surface,
 			files: input.files,
 			baseFiles: input.baseFiles,
@@ -346,6 +354,7 @@ export class SurfaceLayoutView {
 				return handle;
 			},
 			askAfter: (source: SurfaceAskSource, parent: string) => this.#asks.handle(source, parent),
+			why: (pointer) => this.#whys.pill(pointer, ctx),
 		});
 		this.#swatches = new Map();
 		const stageKeys = new Set<string>();
@@ -655,6 +664,7 @@ export class SurfaceLayoutView {
 		this.#reports.deactivate();
 		this.#libraries.deactivate();
 		this.#talks.deactivate();
+		this.#whys.deactivate();
 		this.#explainers.deactivate();
 	}
 
@@ -664,6 +674,7 @@ export class SurfaceLayoutView {
 		this.#reports.dispose();
 		this.#libraries.deactivate();
 		this.#talks.deactivate();
+		this.#whys.deactivate();
 		this.#explainers.dispose();
 		this.#pdfs.dispose();
 		this.#asks.dispose();

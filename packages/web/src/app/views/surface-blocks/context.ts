@@ -77,6 +77,7 @@ export interface SurfaceBlockContext extends SurfaceFileLayer {
 		skip?: readonly string[] | undefined,
 	) => readonly SurfaceFolderFile[];
 	readonly askSurface?: (prompt: string, title?: string) => Promise<void>;
+	readonly why?: (pointer: string | undefined) => HTMLElement | null;
 }
 
 export interface SurfaceBlockContextInput extends SurfaceFileLayer {
@@ -90,6 +91,7 @@ export interface SurfaceBlockContextInput extends SurfaceFileLayer {
 	readonly colors?: (readJson: SurfaceJsonReader) => SurfacePageColors;
 	readonly ask?: (source: SurfaceAskSource) => SurfaceAskHandle;
 	readonly askAfter?: (source: SurfaceAskSource, parent: string) => SurfaceAskHandle;
+	readonly why?: (pointer: string | undefined) => HTMLElement | null;
 }
 
 const STARTER_WORDS: ReadonlySet<string> = new Set([
@@ -380,5 +382,6 @@ export function createBlockContext(input: SurfaceBlockContextInput): SurfaceBloc
 				(file) => !skip || !finds(skip, file),
 			),
 		...(input.askSurface ? { askSurface: input.askSurface } : {}),
+		...(input.why ? { why: input.why } : {}),
 	};
 }

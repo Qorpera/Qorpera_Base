@@ -816,6 +816,8 @@ export const SURFACES: Record<string, string> = {
 	"What we know so far": "Det ved vi indtil nu",
 	"Post {n}": "Indlæg {n}",
 	"checked {day}": "tjekket {day}",
+	Why: "Hvorfor",
+	"From {place} · post {n}": "Fra {place} · indlæg {n}",
 	"Source {n}": "Kilde {n}",
 	"Source {n} · {kind}": "Kilde {n} · {kind}",
 	"The short answer": "Det korte svar",

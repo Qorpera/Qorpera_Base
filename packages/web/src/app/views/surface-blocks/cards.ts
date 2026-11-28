@@ -1,4 +1,9 @@
-import type { SurfaceCardsBlock, SurfaceCardsFromBlock, SurfaceCardsItemsBlock } from "@qorpera/contracts";
+import {
+	readSurfaceWhy,
+	type SurfaceCardsBlock,
+	type SurfaceCardsFromBlock,
+	type SurfaceCardsItemsBlock,
+} from "@qorpera/contracts";
 import { h } from "../../../ui/dom.ts";
 import {
 	formatScalar,
@@ -17,6 +22,7 @@ interface Card {
 	readonly badge?: string;
 	readonly lines: readonly { readonly key: string; readonly value: string }[];
 	readonly changed: boolean;
+	readonly why?: string | undefined;
 }
 
 const ABBREVIATION_CHARS = 3;
@@ -38,6 +44,7 @@ interface NamedCard {
 	readonly text?: string;
 	readonly lines?: readonly string[];
 	readonly changed: boolean;
+	readonly why?: string | undefined;
 }
 
 function namedCard(title: string, value: unknown, found: boolean, changed: boolean): NamedCard {
@@ -52,7 +59,7 @@ function namedCard(title: string, value: unknown, found: boolean, changed: boole
 function prepareNamedCards(block: SurfaceCardsItemsBlock, ctx: SurfaceBlockContext): SurfaceBlockPrepared {
 	const cards = block.items.map((item) => {
 		const read = ctx.read(item.from);
-		return namedCard(ctx.words(item.title), read.value, read.found, read.changed);
+		return { ...namedCard(ctx.words(item.title), read.value, read.found, read.changed), why: item.why };
 	});
 	const filled = cards.some((card) => card.text !== undefined || card.lines !== undefined);
 	const heading = block.heading ? ctx.words(block.heading) : "";
@@ -90,6 +97,7 @@ function prepareNamedCards(block: SurfaceCardsItemsBlock, ctx: SurfaceBlockConte
 													{ class: "studio-card-lines is-empty", "aria-hidden": "true" },
 													EMPTY_LINES.map(() => h("span", { class: "studio-pale-bar" })),
 												),
+									empty ? null : (ctx.why?.(card.why) ?? null),
 								);
 							}),
 						),
@@ -121,6 +129,7 @@ function prepareListCards(block: SurfaceCardsFromBlock, ctx: SurfaceBlockContext
 							return value === undefined ? [] : [{ key, value }];
 						}),
 						changed: !sameValue(baseList[index], item),
+						why: readSurfaceWhy(item.why),
 					},
 				];
 			})
@@ -162,6 +171,7 @@ function prepareListCards(block: SurfaceCardsFromBlock, ctx: SurfaceBlockContext
 														rest.map((line) => h("span", null, lineText(line.key, line.value))),
 													)
 												: null,
+											ctx.why?.(card.why) ?? null,
 										);
 									})
 								: [0, 1].map(() =>
