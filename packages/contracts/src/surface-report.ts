@@ -9,10 +9,17 @@ export const SURFACE_REPORT_CHANGES_MAX = 12;
 export const SURFACE_REPORT_METHOD_MAX = 12;
 export const SURFACE_REPORT_NOT_FOUND_MAX = 40;
 export const SURFACE_REPORT_RELATED_MAX = 8;
+export const SURFACE_REPORT_LOOK_WORDS_CHARS = 240;
+export const SURFACE_REPORT_LOOK_UNREAD_MAX = 99;
+export const SURFACE_REPORT_GONE_LOOKS = 3;
+export const SURFACE_REPORT_LOOK_AGAIN_DAYS = 30;
+export const SURFACE_REPORT_LOOK_RESULTS = ["holds", "moved", "changed", "unread"] as const;
+
+export type SurfaceReportLookResult = (typeof SURFACE_REPORT_LOOK_RESULTS)[number];
 
 export const SURFACE_REPORT_RESEARCH_KEYS = ["question", "shortAnswer", "sources", "method", "notFound"] as const;
 
-export const SURFACE_REPORT_FORMAT = `A report file (*.report.json) is {"category","headline","subtitle","author","date","readingTime","keyMetrics":[{"label","value","delta"}],"sections":[{"id","kicker","heading","paragraphs":["..."],"blocks":[...]}]}. Section blocks: bar_chart {heading, subtitle, max, items:[{label, value, display, note, highlight}]}; line_chart {heading, subtitle, xLabels, series:[{name, color, values}]}; table {heading, caption, columns, rows, highlightRow}; callout {tone:"thesis"|"decision"|"tradeoff", heading, body, bullets}; quote {text, attribution}; figure {heading, caption, panels:[{label, heading, body, accent}]}. A research post is a report file that also names the one "question" it answers; it then needs "theme", "shortAnswer", "sources", "method" and "notFound", and may carry "cover", "changes" and "related": {"question":"<one question, ending in ?>","theme":"<the theme it belongs to>","cover":{"src":"<a picture in this folder>","alt"},"shortAnswer":["<1-${SURFACE_REPORT_CLAIMS_MAX} claims, one sentence each>"],"changes":[{"page","line","now":"<what that line says now>"}],"sources":[{"n":1,"title","publisher","url","opened":"YYYY-MM-DD","backs":"<the line it backs, in the source's own figures>","kind":"<e.g. maker's own page>","checked":"YYYY-MM-DD"}],"method":["<how the answer was found>"],"notFound":[{"what","note":"<what would close it>"}],"related":["<path of another *.report.json>"]}. A source mark is [n], or [n, m], after the sentence a source backs, anywhere in the post's text; every mark needs its source. "opened" is the day the writer read the source, "checked" the day a second reader opened it again: a post is refused while a source has no "checked", and "question", "shortAnswer", "sources", "method" and "notFound" are written whole (write_text), never merged. A merge_json carries no source mark and never removes "theme".`;
+export const SURFACE_REPORT_FORMAT = `A report file (*.report.json) is {"category","headline","subtitle","author","date","readingTime","keyMetrics":[{"label","value","delta"}],"sections":[{"id","kicker","heading","paragraphs":["..."],"blocks":[...]}]}. Section blocks: bar_chart {heading, subtitle, max, items:[{label, value, display, note, highlight}]}; line_chart {heading, subtitle, xLabels, series:[{name, color, values}]}; table {heading, caption, columns, rows, highlightRow}; callout {tone:"thesis"|"decision"|"tradeoff", heading, body, bullets}; quote {text, attribution}; figure {heading, caption, panels:[{label, heading, body, accent}]}. A research post is a report file that also names the one "question" it answers; it then needs "theme", "shortAnswer", "sources", "method" and "notFound", and may carry "cover", "changes" and "related": {"question":"<one question, ending in ?>","theme":"<the theme it belongs to>","cover":{"src":"<a picture in this folder>","alt"},"shortAnswer":["<1-${SURFACE_REPORT_CLAIMS_MAX} claims, one sentence each>"],"changes":[{"page","line","now":"<what that line says now>"}],"sources":[{"n":1,"title","publisher","url","opened":"YYYY-MM-DD","backs":"<the line it backs, in the source's own figures>","kind":"<e.g. maker's own page>","checked":"YYYY-MM-DD"}],"method":["<how the answer was found>"],"notFound":[{"what","note":"<what would close it>"}],"related":["<path of another *.report.json>"]}. A source mark is [n], or [n, m], after the sentence a source backs, anywhere in the post's text; every mark needs its source. "opened" is the day the writer read the source, "checked" the day a second reader opened it again: a post is refused while a source has no "checked", and "question", "shortAnswer", "sources", "method" and "notFound" are written whole (write_text), never merged. A merge_json carries no source mark and never removes "theme". Later, when the second reader opens the sources again, the post's text stays as it is and the result is saved beside it as "looks", one entry for every source: "looks":[{"n":1,"day":"YYYY-MM-DD","result":"holds"},{"n":2,"day","result":"moved","was":"<the post's own words>","now":"<what the page says now>"},{"n":3,"day","result":"changed","was","now"},{"n":4,"day","result":"unread","unread":<looks in a row that could not read it, 1 the first time>}]. holds: the page says what the post says. moved: a figure that moves by nature moved and no claim changes. changed: the page no longer says what a sentence of the post says. unread: the page could not be read, which is never a change. "was" quotes the post exactly, from a sentence that carries that source's mark or from the source's "backs". A look is staged alone, as a merge_json that holds "looks" and nothing else; it is the one part of a research post a merge may write, and several posts' looks may share one change. The page works the rest out and stores none of it: a sentence is flagged "Source changed" when a source whose mark it carries is "changed", or "unread" ${SURFACE_REPORT_GONE_LOOKS} looks in a row; then so are the post, every figure that names it as its "why" and every talk picture that rests on it. A corrected post is written whole and leaves out the look of each source it corrected (read_skill research-upkeep).`;
 
 export interface SurfaceReportCover {
 	readonly src: string;
@@ -36,6 +43,15 @@ export interface SurfaceReportSource {
 	readonly checked: string;
 }
 
+export interface SurfaceReportLook {
+	readonly n: number;
+	readonly day: string;
+	readonly result: SurfaceReportLookResult;
+	readonly was?: string;
+	readonly now?: string;
+	readonly unread?: number;
+}
+
 export interface SurfaceReportNotFound {
 	readonly what: string;
 	readonly note?: string;
@@ -51,6 +67,24 @@ export interface SurfaceReportEvidence {
 	readonly method?: readonly string[];
 	readonly notFound?: readonly SurfaceReportNotFound[];
 	readonly related?: readonly string[];
+	readonly looks?: readonly SurfaceReportLook[];
+}
+
+export interface SurfaceReportFlag {
+	readonly n: number;
+	readonly reason: "changed" | "gone";
+	readonly day: string;
+	readonly was?: string;
+	readonly now?: string;
+	readonly url: string;
+	readonly publisher: string;
+	readonly claims: readonly number[];
+}
+
+export interface SurfaceReportStanding {
+	readonly read?: string;
+	readonly flags: readonly SurfaceReportFlag[];
+	readonly claims: readonly number[];
 }
 
 export interface SurfaceReportEvidenceOptions {
@@ -62,8 +96,9 @@ const COVER_FILE = /\.(?:png|jpe?g|webp|gif|avif|svg)$/i;
 const REPORT_FILE = /\.report\.json$/i;
 const CALENDAR_DAY = /^(\d{4})-(\d{2})-(\d{2})$/;
 const SOURCE_MARK = /\[(\d{1,3}(?:\s*,\s*\d{1,3})*)\]/g;
-const UNMARKED_KEYS: ReadonlySet<string> = new Set(["sources", "cover", "related"]);
+const UNMARKED_KEYS: ReadonlySet<string> = new Set(["sources", "cover", "related", "looks"]);
 const DAY_MS = 86_400_000;
+const MARK_DEPTH_MAX = 64;
 
 function fail(label: string, problem: string): never {
 	throw new WireValueError(label, problem);
@@ -198,6 +233,94 @@ function parseRelated(value: unknown, ownPath: string | undefined): string[] {
 	});
 }
 
+function marksIn(value: string): number[] {
+	return [...value.matchAll(SOURCE_MARK)].flatMap((mark) =>
+		(mark[1] as string).split(",").map((part) => Number(part.trim())),
+	);
+}
+
+function markedTexts(report: Readonly<Record<string, unknown>>): Map<number, string[]> {
+	const texts = new Map<number, string[]>();
+	const walk = (value: unknown, depth: number): void => {
+		if (depth > MARK_DEPTH_MAX) return;
+		if (typeof value === "string") {
+			for (const n of new Set(marksIn(value))) texts.set(n, [...(texts.get(n) ?? []), value]);
+		} else if (Array.isArray(value)) {
+			for (const entry of value) walk(entry, depth + 1);
+		} else if (isPlainObject(value)) {
+			for (const entry of Object.values(value)) walk(entry, depth + 1);
+		}
+	};
+	for (const [key, part] of Object.entries(report)) if (!UNMARKED_KEYS.has(key)) walk(part, 0);
+	return texts;
+}
+
+function oneSpaced(value: string): string {
+	return value.replace(/\s+/g, " ").trim();
+}
+
+function parseLooks(
+	value: unknown,
+	sources: readonly SurfaceReportSource[] | undefined,
+	report: Readonly<Record<string, unknown>>,
+	now: Date,
+): SurfaceReportLook[] {
+	const latest = new Date(now.getTime() + DAY_MS).toISOString().slice(0, 10);
+	const known = sources === undefined ? undefined : new Map(sources.map((source) => [source.n, source]));
+	const marked = known === undefined ? undefined : markedTexts(report);
+	const seen = new Set<number>();
+	return list(value, "looks", 0, SURFACE_REPORT_SOURCES_MAX).map((entry, index) => {
+		const label = `looks[${index}]`;
+		if (!isPlainObject(entry)) fail(label, 'must be {"n","day","result"}');
+		const n = entry.n;
+		if (typeof n !== "number" || !Number.isInteger(n) || n < 1 || n > SURFACE_REPORT_SOURCE_NUMBER_MAX)
+			fail(`${label}.n`, `must be a whole number from 1 to ${SURFACE_REPORT_SOURCE_NUMBER_MAX}`);
+		if (seen.has(n)) fail(`${label}.n`, `repeats ${n}; a source has one look, its latest`);
+		seen.add(n);
+		const source = known?.get(n);
+		if (known !== undefined && source === undefined) fail(`${label}.n`, `is ${n}, which is not in sources`);
+		const day = calendarDay(entry.day, `${label}.day`);
+		if (day > latest) fail(`${label}.day`, "is a day that has not come yet");
+		if (source !== undefined && day < source.checked)
+			fail(`${label}.day`, "is before the day the source was checked: a look comes after the first check");
+		const result = SURFACE_REPORT_LOOK_RESULTS.find((name) => name === entry.result);
+		if (result === undefined) fail(`${label}.result`, `must be one of ${SURFACE_REPORT_LOOK_RESULTS.join(", ")}`);
+		const quotes = result === "moved" || result === "changed";
+		for (const key of ["was", "now"] as const)
+			if (!quotes && entry[key] !== undefined)
+				fail(`${label}.${key}`, `belongs to a look that is moved or changed, and this one is ${result}`);
+		if (result !== "unread" && entry.unread !== undefined)
+			fail(`${label}.unread`, `counts looks that could not read the source, and this one is ${result}`);
+		if (!quotes) {
+			if (result !== "unread") return { n, day, result };
+			const unread = entry.unread;
+			if (
+				typeof unread !== "number" ||
+				!Number.isInteger(unread) ||
+				unread < 1 ||
+				unread > SURFACE_REPORT_LOOK_UNREAD_MAX
+			)
+				fail(
+					`${label}.unread`,
+					`must be how many looks in a row could not read the source, from 1 to ${SURFACE_REPORT_LOOK_UNREAD_MAX}`,
+				);
+			return { n, day, result, unread };
+		}
+		const was = text(entry.was, `${label}.was`, SURFACE_REPORT_LOOK_WORDS_CHARS);
+		const says = text(entry.now, `${label}.now`, SURFACE_REPORT_LOOK_WORDS_CHARS);
+		if (source !== undefined && marked !== undefined) {
+			const quoted = oneSpaced(was);
+			const places = [source.backs, ...(marked.get(n) ?? [])];
+			if (!places.some((place) => oneSpaced(place).includes(quoted)))
+				fail(
+					`${label}.was`,
+					`is not in the post: quote the post's own words exactly, from a sentence that carries the mark [${n}] or from that source's "backs"; a corrected post leaves this look out`,
+				);
+		}
+		return { n, day, result, was, now: says };
+	});
+}
+
 function checkSourceMarks(value: unknown, label: string, known: ReadonlySet<number>): void {
 	if (typeof value === "string") {
 		for (const mark of value.matchAll(SOURCE_MARK)) {
@@ -254,6 +377,8 @@ export function parseSurfaceReportEvidence(
 				);
 	const notFound = report.notFound === undefined ? undefined : parseNotFound(report.notFound);
 	const related = report.related === undefined ? undefined : parseRelated(report.related, options.path);
+	const looks =
+		report.looks === undefined ? undefined : parseLooks(report.looks, sources, report, options.now ?? new Date());
 
 	if (question !== undefined) {
 		for (const [key, part] of Object.entries({ theme, shortAnswer, sources, method, notFound }))
@@ -276,5 +401,52 @@ export function parseSurfaceReportEvidence(
 		...(method === undefined ? {} : { method }),
 		...(notFound === undefined ? {} : { notFound }),
 		...(related === undefined ? {} : { related }),
+		...(looks === undefined ? {} : { looks }),
 	};
+}
+
+export function surfaceReportStanding(
+	report: Readonly<Record<string, unknown>>,
+	evidence: SurfaceReportEvidence,
+): SurfaceReportStanding {
+	const sources = evidence.sources ?? [];
+	const looks = new Map((evidence.looks ?? []).map((look) => [look.n, look]));
+	let read = "";
+	for (const source of sources) {
+		const day = looks.get(source.n)?.day ?? "";
+		const latest = day > source.checked ? day : source.checked;
+		if (latest > read) read = latest;
+	}
+	const marked = looks.size === 0 ? undefined : markedTexts(report);
+	const flags: SurfaceReportFlag[] = [];
+	for (const source of sources) {
+		const look = looks.get(source.n);
+		const gone = look?.result === "unread" && (look.unread ?? 0) >= SURFACE_REPORT_GONE_LOOKS;
+		if (!look || (look.result !== "changed" && !gone) || !marked?.has(source.n)) continue;
+		flags.push({
+			n: source.n,
+			reason: gone ? "gone" : "changed",
+			day: look.day,
+			...(look.was === undefined ? {} : { was: look.was }),
+			...(look.now === undefined ? {} : { now: look.now }),
+			url: source.url,
+			publisher: source.publisher,
+			claims: (evidence.shortAnswer ?? []).flatMap((claim, index) =>
+				marksIn(claim).includes(source.n) ? [index] : [],
+			),
+		});
+	}
+	return {
+		...(read === "" ? {} : { read }),
+		flags,
+		claims: [...new Set(flags.flatMap((flag) => flag.claims))].sort((a, b) => a - b),
+	};
+}
+
+export function surfaceReportReadAgainDue(read: string | undefined, today: string): boolean {
+	const from = read === undefined ? null : CALENDAR_DAY.exec(read);
+	const to = CALENDAR_DAY.exec(today);
+	if (!from || !to) return false;
+	const days = (Date.parse(`${to[0]}T00:00:00Z`) - Date.parse(`${from[0]}T00:00:00Z`)) / DAY_MS;
+	return days > SURFACE_REPORT_LOOK_AGAIN_DAYS;
 }

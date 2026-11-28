@@ -1,6 +1,6 @@
 ---
 name: research-check
-description: The second reader's brief: open every source of a drafted research post again and check each number and name against it, before the founder sees the post. Use only on a post someone else wrote.
+description: The second reader's brief: open every source of a research post again and check each number and name against it, before the founder sees the post and again later, when its sources may have changed. Use only on a post someone else wrote.
 ---
 
 # The second reader
@@ -29,3 +29,14 @@ One line per source, by its number: holds, or fails with what the page says and 
 - What fails is cut from the post, or moved to what could not be found, with what would close it. The writer never argues a failed line back in: they find a better source, and the check runs again on it.
 - The post is staged only when every source left in it holds.
 - Then the numbers follow the post: every figure it says it changes names the post as its `why`, so the page shows a Why on that figure that opens the post. A figure whose line failed names no post, and stands as a question until a source is found.
+
+## A later look
+Later you are sent back to a post the founder already has, because pages change. You have the post and nothing else. Open every source again yourself, today, and return one result for each, by its number:
+- holds: the page says what the post says.
+- moved: a figure that moves by nature has moved, such as an exchange rate or a sale price. Do the post's sums again with it. If no sentence of the post changes, it is moved: give the post's own words and what the page says now.
+- changed: the page no longer says what a sentence carrying that source's mark says. Give the post's own words, exactly, and what the page says now.
+- unread: the page would not open, or sits behind a wall. That is never a change. Say so and nothing more.
+
+One rule decides: the flag follows the claim, not the page. A page that shows this visitor another currency, language or layout has not changed: convert, then compare the claim. A page that looks the same and now gives another number has. When in doubt between moved and changed, ask whether a sentence of the post would have to be rewritten: only then is it changed.
+
+Nothing is checked from memory. If you cannot open pages at all in this run, say so and return nothing. You rewrite nothing and decide nothing: your lines go back to whoever sent you, who saves them as they are.

@@ -643,6 +643,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		title: "A number points to its research post",
 		text: "A number on an interface page can now point to the research post behind it. Where a figure rests on a post, the page shows one quiet Why: pressing it names the post, what it found, how many sources it has and the day they were checked, and opens it on the Research tab. A figure no post backs shows nothing, and a pointer to a post that is not there is refused, so a Why never leads nowhere. Sessions set the pointer when they write such a number, and once a post has passed its second reader the figures it changes get theirs. When a founder asks where a number with no Why comes from, do not answer from memory: ask a session for a research post on it.",
 	},
+	{
+		id: "research-upkeep",
+		kind: "capability",
+		date: "2026-11-28",
+		title: "Source changed: research is read again and marked",
+		text: "A research post's sources are now read again by the second reader: before a talk or a number leans on a post last read over 30 days ago, when a founder presses Check again, and monthly for posts that talks or numbers rest on. A claim its source no longer backs, or could not be read three looks in a row, shows Source changed on the post, its numbers and its talk pictures. Nothing is rewritten by itself: the session prepares a correction to approve, or a research plan. Keep one manage_routine per interface with such posts, never one per post, that asks a session there monthly to read them again. Have one post read first and tell the founder how long it took.",
+	},
 ]);
 
 export const REFLECTION_DECISIONS = ["use", "later", "not", "reviewed"] as const;

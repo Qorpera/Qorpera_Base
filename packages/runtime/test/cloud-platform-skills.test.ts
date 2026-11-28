@@ -37,10 +37,17 @@ describe("the platform's skills", () => {
 		expect([...CLOUD_PLATFORM_SKILLS.keys()]).toEqual(names);
 	});
 
-	it("give every Studio starter its own skill, and ship four more: research's writer and second reader, a talk's writer and cold listener", () => {
+	it("give every Studio starter its own skill, and ship five more: research's writer, second reader and upkeep, a talk's writer and cold listener", () => {
 		expect(Object.keys(SURFACE_STARTER_SKILLS).sort()).toEqual([...SURFACE_STARTER_KINDS].sort());
 		expect(
-			[...Object.values(SURFACE_STARTER_SKILLS), "research-check", "research-posts", "talk-listen", "talks"].sort(),
+			[
+				...Object.values(SURFACE_STARTER_SKILLS),
+				"research-check",
+				"research-posts",
+				"research-upkeep",
+				"talk-listen",
+				"talks",
+			].sort(),
 		).toEqual([...CLOUD_PLATFORM_SKILLS.keys()]);
 	});
 

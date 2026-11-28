@@ -21,6 +21,9 @@ import {
 	readSurfaceTalk,
 	resolveSurfaceSource,
 	SURFACE_LAYOUT_PATH,
+	SURFACE_REPORT_GONE_LOOKS,
+	SURFACE_REPORT_LOOK_AGAIN_DAYS,
+	SURFACE_TALK_FILE,
 	type SurfaceAskSource,
 	type SurfaceAskUse,
 	type SurfaceChartDocument,
@@ -36,6 +39,8 @@ import {
 	surfaceGlobMatches,
 	surfaceLegacyModelKey,
 	surfaceLibraryThemeKey,
+	surfaceReportReadAgainDue,
+	surfaceReportStanding,
 	surfaceTalkSeconds,
 	surfaceWhyPointers,
 } from "@qorpera/contracts";
@@ -1912,6 +1917,75 @@ export function studioWhyWarnings(snapshot: StudioInspectSnapshot, layout: Surfa
 	return warnings;
 }
 
+const LOOK_TALK_FILE = new RegExp(`(?:^|/)${SURFACE_TALK_FILE.replace(".", "\\.")}$`, "i");
+const LOOK_WORDS_SHOWN = 4;
+
+function counted(count: number, one: string, many: string): string {
+	return count === 1 ? `1 ${one}` : `${count} ${many}`;
+}
+
+export function studioLookWarnings(snapshot: StudioInspectSnapshot, today: string): string[] {
+	const root = snapshot.folderRoot ? `${snapshot.folderRoot}/` : "";
+	const posts = new Map<string, ReturnType<typeof surfaceReportStanding>>();
+	const figures = new Map<string, number>();
+	const pictures = new Map<string, number>();
+	for (const [path, text] of Object.entries(snapshot.files)) {
+		if (!path.startsWith(root) || !WHY_JSON_FILE.test(path)) continue;
+		let value: unknown;
+		try {
+			value = JSON.parse(text);
+		} catch {
+			continue;
+		}
+		const file = path.slice(root.length);
+		if (WHY_REPORT_FILE.test(file)) {
+			if (!isPlainRecord(value) || typeof value.question !== "string") continue;
+			try {
+				posts.set(file, surfaceReportStanding(value, parseSurfaceReportEvidence(value, { path: file })));
+			} catch {}
+			continue;
+		}
+		if (LOOK_TALK_FILE.test(file)) {
+			const talk = readSurfaceTalk(value).talk;
+			for (const chapter of talk?.chapters ?? [])
+				for (const picture of chapter.pictures)
+					for (const post of new Set(
+						picture.from.flatMap((source) => (source.kind === "post" ? [source.path] : [])),
+					))
+						pictures.set(post, (pictures.get(post) ?? 0) + 1);
+			continue;
+		}
+		try {
+			for (const pointer of surfaceWhyPointers(value))
+				figures.set(pointer.post, (figures.get(pointer.post) ?? 0) + 1);
+		} catch {}
+	}
+	const warnings: string[] = [];
+	for (const [post, standing] of posts) {
+		const leaning = [
+			...(figures.has(post) ? [counted(figures.get(post) ?? 0, "figure", "figures")] : []),
+			...(pictures.has(post) ? [counted(pictures.get(post) ?? 0, "talk picture", "talk pictures")] : []),
+		].join(" and ");
+		const one = (figures.get(post) ?? 0) + (pictures.get(post) ?? 0) === 1;
+		if (standing.flags.length > 0) {
+			const said = standing.flags
+				.slice(0, LOOK_WORDS_SHOWN)
+				.map((flag) =>
+					flag.reason === "gone"
+						? `source ${flag.n} could not be read at ${SURFACE_REPORT_GONE_LOOKS} looks in a row`
+						: `source ${flag.n} no longer says "${flag.was ?? ""}", it now says "${flag.now ?? ""}"`,
+				);
+			warnings.push(
+				`${post} is flagged "Source changed": ${said.join("; ")}${standing.flags.length > said.length ? "; and more" : ""}. ${leaning ? `${leaning} ${one ? "rests on it and carries" : "rest on it and carry"} the mark. ` : ""}Nothing is rewritten by itself: prepare the fix for the founder (read_skill research-upkeep).`,
+			);
+		} else if (leaning && surfaceReportReadAgainDue(standing.read, today))
+			warnings.push(
+				`${post}: ${leaning} ${one ? "rests" : "rest"} on it, and its sources were last read on ${standing.read}, more than ${SURFACE_REPORT_LOOK_AGAIN_DAYS} days ago: have the second reader look again (read_skill research-upkeep).`,
+			);
+	}
+	return warnings;
+}
+
 export function studioPreviewAsks(snapshot: StudioInspectSnapshot, tabId?: string): SurfaceAskSource[] {
 	const found = new Map<string, SurfaceAskSource>();
 	for (const node of previewTab(snapshot, tabId).activeTab.blocks) {
@@ -1953,6 +2027,7 @@ export function renderStudioPreviewHtml(options: {
 	readonly tabId?: string;
 	readonly theme: InspectSurfaceTheme;
 	readonly assetUrls?: Readonly<Record<string, string>>;
+	readonly today?: string;
 }): RenderedStudioPreview {
 	const { snapshot, theme } = options;
 	const { read, tabs, activeTab, layout } = previewTab(snapshot, options.tabId);
@@ -1998,6 +2073,7 @@ export function renderStudioPreviewHtml(options: {
 		.join("\n");
 
 	warnings.push(...studioWhyWarnings(snapshot, layout));
+	warnings.push(...studioLookWarnings(snapshot, options.today ?? new Date().toISOString().slice(0, 10)));
 	for (const one of asks) {
 		if (one.missing)
 			warnings.push(
