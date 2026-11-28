@@ -897,4 +897,67 @@ describe("code-host surfaces multi-change engine", () => {
 		expect(verified.affectedPaths).toEqual(["src/index.ts", "src/styles.css"]);
 		expect(verified.diffStats).toEqual({ filesChanged: 2, additions: 3, deletions: 0 });
 	}, 20_000);
+
+	it("treats staged changes whose final tree already matches main as clean no-ops across preview, rebase, and land", async () => {
+		const f = await keptFixture();
+		const s1 = await f.startSession();
+		const oldBase = await s1.commit({ "index.html": "<main>v1</main>\n", "extra.txt": "old\n" }, "Seed v1");
+		const m1 = await cherryPickChangeUnits(f.job, {
+			repository: f.repository,
+			changes: [{ changeId: randomUUID(), parentSha: f.baseSha, headSha: oldBase, title: "Seed v1" }],
+		});
+
+		const branchSession = await f.startSession(m1.mainAfter);
+		const branchMid = await branchSession.commit(
+			{ "index.html": "<main>v2</main>\n", "extra.txt": "mid-a\n" },
+			"Branch mid",
+		);
+		await rm(join(branchSession.worktree, "extra.txt"));
+		await f.git(branchSession.worktree, "add", "-A");
+		await f.git(branchSession.worktree, "commit", "-m", "Branch final");
+		const branchFinal = await f.git(branchSession.worktree, "rev-parse", "HEAD");
+
+		const mainSession = await f.startSession(m1.mainAfter);
+		await mainSession.commit({ "index.html": "<main>v2</main>\n", "extra.txt": "mid-b\n" }, "Main mid");
+		await rm(join(mainSession.worktree, "extra.txt"));
+		await f.git(mainSession.worktree, "add", "-A");
+		await f.git(mainSession.worktree, "commit", "-m", "Main final");
+		const mainFinal = await f.git(mainSession.worktree, "rev-parse", "HEAD");
+		const m2 = await cherryPickChangeUnits(f.job, {
+			repository: f.repository,
+			expectMainSha: m1.mainAfter,
+			changes: [{ changeId: randomUUID(), parentSha: m1.mainAfter, headSha: mainFinal, title: "Main final" }],
+		});
+
+		const changeId = randomUUID();
+		const preview = await composePreviewTree(f.job, {
+			repository: f.repository,
+			baseSha: m2.mainAfter,
+			changes: [{ changeId, parentSha: branchMid, headSha: branchFinal }],
+		});
+		expect(preview.status).toBe("ready");
+		if (preview.status === "ready") {
+			expect(preview.appliedChangeIds).toEqual([changeId]);
+		}
+
+		const rebased = await rebaseSessionChanges(f.job, {
+			repository: f.repository,
+			workerId: branchSession.workerId,
+			ontoSha: m2.mainAfter,
+			updateBranchRef: false,
+			remainingChanges: [{ changeId, parentSha: branchMid, headSha: branchFinal, title: "Already on main" }],
+		});
+		expect(rebased.status).toBe("clean");
+		if (rebased.status === "clean") {
+			expect(rebased.rebasedChanges).toEqual([{ changeId, parentSha: m2.mainAfter, headSha: m2.mainAfter }]);
+		}
+
+		const landed = await cherryPickChangeUnits(f.job, {
+			repository: f.repository,
+			expectMainSha: m2.mainAfter,
+			changes: [{ changeId, parentSha: branchMid, headSha: branchFinal, title: "Already on main" }],
+		});
+		expect(landed.mainAfter).toBe(m2.mainAfter);
+		expect(landed.landedCommits).toEqual([{ changeId, commitSha: m2.mainAfter }]);
+	}, 20_000);
 });
