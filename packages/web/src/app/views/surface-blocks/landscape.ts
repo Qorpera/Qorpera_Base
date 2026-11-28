@@ -220,7 +220,7 @@ function filledLandscape(
 			card.dataset.player = active;
 			card.dataset.tourId = `rival:${active}`;
 			card.classList.toggle("is-us", player.isUs === true);
-			view.replaceChildren(...inspector(player, ctx.why?.(player.why) ?? null));
+			view.replaceChildren(...inspector(player, ctx.why?.(player.why, `landscape:${player.key}`) ?? null));
 		}
 		map?.setActive(active);
 		for (const chip of chips) {

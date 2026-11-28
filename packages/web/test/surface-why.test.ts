@@ -267,6 +267,26 @@ describe("a number that points to its post", () => {
 		shown.done();
 	});
 
+	it("reopens the panel on the same figure when a change moves the figures around it", async () => {
+		const both = { ...FACTS, items: [FACTS.items[0], { label: "Weight", from: { value: "90 g" }, why: CASTING }] };
+		const onlySecond = {
+			...FACTS,
+			items: [{ label: "Casting for one bell", from: { value: "40 kr" } }, both.items[1]],
+		};
+		const shown = await open(page([both]), [{ op: "write_text", path: "notes/casting.md", content: "one" }]);
+		shown.pill(1).click();
+		const before = shown.pill(1);
+		shown.store.setStudioPatch(CHANGES[0], [
+			{ op: "write_text", path: "layout.json", content: layout([onlySecond]) },
+		]);
+		shown.view.update();
+		await until(() => !before.isConnected && shown.all(".studio-why-pop").length === 1);
+		expect(shown.pills()).toHaveLength(1);
+		expect(shown.all(".studio-fact")[1]?.querySelector(".studio-why-pop")).not.toBeNull();
+		expect(shown.all(".studio-fact")[0]?.querySelector(".studio-why")).toBeNull();
+		shown.done();
+	});
+
 	it("says so in the panel when the post has a change waiting", async () => {
 		const shown = await open(page([FACTS]), [
 			{ op: "merge_json", path: "posts/bell-casting.report.json", patch: { subtitle: "A newer line." } },
@@ -316,6 +336,23 @@ describe("no Why that leads nowhere", () => {
 		expect(elsewhere.all(".studio-fact")).toHaveLength(2);
 		expect(elsewhere.all(".studio-why, .studio-fact-why")).toHaveLength(0);
 		elsewhere.done();
+	});
+
+	it("shows none on a figure that has no value yet", async () => {
+		const shown = await open(
+			page([
+				{
+					type: "facts",
+					id: "costs",
+					items: [
+						{ label: "Casting for one bell", from: "costs.json#/casting", why: CASTING },
+						{ label: "Postage", from: { value: "29 kr" }, why: MARGIN },
+					],
+				},
+			]),
+		);
+		expect(shown.all(".studio-fact").map((fact) => fact.querySelectorAll(".studio-why-pill").length)).toEqual([0, 1]);
+		shown.done();
 	});
 
 	it("shows none for a why in a data file that is not a pointer", async () => {

@@ -51,7 +51,7 @@ export class SurfaceWhys {
 	#keptFocus: WhyFocus = null;
 	#reopening: string | null = null;
 	#place = "";
-	#seq = 0;
+	#made = 0;
 
 	constructor(options: SurfaceWhysOptions) {
 		this.#options = options;
@@ -80,18 +80,17 @@ export class SurfaceWhys {
 		this.#close(false);
 		this.#reopening = null;
 		this.#place = place;
-		this.#seq = 0;
 	}
 
-	pill(why: string | undefined, ctx: SurfaceBlockContext): HTMLElement | null {
+	pill(why: string | undefined, at: string, ctx: SurfaceBlockContext): HTMLElement | null {
 		const openPost = this.#options.openPost;
 		const named = surfaceWhyPost(why);
 		const path = named === undefined ? undefined : ctx.companyPath(named);
 		const post = path === undefined ? undefined : this.#options.post(path, ctx);
 		if (!openPost || !post) return null;
-		this.#seq += 1;
-		const key = `${this.#seq}:${post.path}`;
-		const id = `studio-why-${this.#seq}`;
+		this.#made += 1;
+		const key = `${at}|${post.path}`;
+		const id = `studio-why-${this.#made}`;
 		const pill = h(
 			"button",
 			{ type: "button", class: "studio-why-pill", "aria-expanded": "false", "aria-controls": id },
@@ -153,14 +152,10 @@ export class SurfaceWhys {
 			document.addEventListener("click", outside, { capture: true, signal: life.signal });
 			window.addEventListener("resize", settle, { signal: life.signal });
 		};
-		pill.addEventListener(
-			"click",
-			() => {
-				if (this.#open?.wrap === wrap) this.#close(false);
-				else show();
-			},
-			{ signal: this.#options.signal },
-		);
+		pill.addEventListener("click", () => {
+			if (this.#open?.wrap === wrap) this.#close(false);
+			else show();
+		});
 		if (this.#kept === key) {
 			this.#kept = null;
 			this.#keptPlans = 0;

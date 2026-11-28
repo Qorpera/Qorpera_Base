@@ -1,6 +1,6 @@
 .studio-why {
 	--why-brand: var(--studio-brand-accent, var(--accent));
-	--why-ink: color-mix(in srgb, var(--why-brand) 78%, var(--text));
+	--why-ink: color-mix(in srgb, var(--why-brand) 55%, var(--text));
 	position: relative; display: inline-flex; justify-self: start; align-self: flex-start; max-width: 100%;
 }
 .studio-why-pill {

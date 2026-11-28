@@ -354,7 +354,7 @@ export class SurfaceLayoutView {
 				return handle;
 			},
 			askAfter: (source: SurfaceAskSource, parent: string) => this.#asks.handle(source, parent),
-			why: (pointer) => this.#whys.pill(pointer, ctx),
+			why: (pointer, at) => this.#whys.pill(pointer, at, ctx),
 		});
 		this.#swatches = new Map();
 		const stageKeys = new Set<string>();

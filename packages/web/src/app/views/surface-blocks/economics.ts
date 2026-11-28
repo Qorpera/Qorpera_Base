@@ -385,7 +385,7 @@ function economicsBoard(
 				? h("div", { class: "studio-econ-marks", role: "group", "aria-label": t("Market references") }, chips)
 				: null,
 			!primary && basis ? h("p", { class: "studio-econ-note" }, basis) : null,
-			ctx.why?.(input.why) ?? null,
+			ctx.why?.(input.why, `economics:${input.id}`) ?? null,
 		);
 	};
 

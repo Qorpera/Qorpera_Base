@@ -219,7 +219,7 @@ function betRow(item: StrategyHypothesis, index: number, ctx: SurfaceBlockContex
 			"div",
 			{ class: "studio-hyp-foot" },
 			h("div", { class: "studio-hyp-meta" }, meta),
-			ctx.why?.(item.why) ?? null,
+			ctx.why?.(item.why, `hypotheses:${item.id}`) ?? null,
 			ask,
 		),
 	);
