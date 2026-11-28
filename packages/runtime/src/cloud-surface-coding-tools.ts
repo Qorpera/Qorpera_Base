@@ -557,6 +557,12 @@ export async function prepareSurfaceCodingWorkspace(options: {
 						readSignal,
 					),
 				readText: readStudioText,
+				readSaved: async (relativePath, readSignal) => {
+					const rel = normalizeStudioRelativePath(relativePath, folderRoot);
+					return rel && folder
+						? readRawOptionalFolderText(folder, `${folderRoot}/${rel}`, MAX_STUDIO_TEXT_READ_BYTES, readSignal)
+						: null;
+				},
 			}
 		: undefined;
 	const hasMakePicture =
