@@ -1,5 +1,5 @@
 use qorpera_app_host::driver::{
-    AppRuntimeDriver, LocalProcessDriver, LxdAppDriver, DEFAULT_LXD_SOCKET_PATH,
+    AppRuntimeDriver, LocalProcessDriver, LxdAppDriver, WebAppBudget, DEFAULT_LXD_SOCKET_PATH,
 };
 use qorpera_app_host::lifecycle::AppLifecycleManager;
 use qorpera_app_host::logs::LogRingBuffer;
@@ -115,6 +115,9 @@ async fn async_main() {
                 registry_auth_header,
             });
         }
+        if let Some(budget) = parse_web_app_budget_from_env() {
+            lxd = lxd.with_budget(budget);
+        }
         Arc::new(lxd)
     };
 
@@ -196,6 +199,41 @@ async fn shutdown_signal() {
     {
         let _ = tokio::signal::ctrl_c().await;
     }
+}
+
+fn parse_web_app_budget_from_env() -> Option<WebAppBudget> {
+    let raw_count = env::var("QORPERA_APP_HOST_MAX_CONTAINERS").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    let raw_mem = env::var("QORPERA_APP_HOST_MAX_MEMORY_MIB").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    let raw_cpu = env::var("QORPERA_APP_HOST_MAX_RUNNING_CPU_MILLIS").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    if raw_count.is_none() && raw_mem.is_none() && raw_cpu.is_none() {
+        return None;
+    }
+    let fail = |msg: &str| -> ! {
+        eprintln!("qorpera-app-host: {msg}");
+        std::process::exit(1);
+    };
+    let max_containers = raw_count
+        .as_deref()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| (1..=256).contains(&n))
+        .unwrap_or_else(|| fail("QORPERA_APP_HOST_MAX_CONTAINERS must be 1..=256 when budget limits are configured"));
+    let max_memory_bytes = raw_mem
+        .as_deref()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&n| n >= 1)
+        .and_then(|mib| mib.checked_mul(1024 * 1024))
+        .filter(|&b| b <= 1_125_899_906_842_624)
+        .unwrap_or_else(|| fail("QORPERA_APP_HOST_MAX_MEMORY_MIB must be a positive MiB integer when budget limits are configured"));
+    let max_running_cpu_millis = raw_cpu
+        .as_deref()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&n| (1..=1_024_000).contains(&n))
+        .unwrap_or_else(|| fail("QORPERA_APP_HOST_MAX_RUNNING_CPU_MILLIS must be 1..=1024000 when budget limits are configured"));
+    Some(WebAppBudget {
+        max_containers,
+        max_memory_bytes,
+        max_running_cpu_millis,
+    })
 }
 
 fn read_secret(env_key: &str, file_key: &str) -> Result<String, String> {

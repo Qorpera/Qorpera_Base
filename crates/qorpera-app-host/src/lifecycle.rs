@@ -606,6 +606,16 @@ impl AppLifecycleManager {
                         );
                     }
                     Err(err) => {
+                        if err.starts_with("web_app_budget_exceeded")
+                            || err.starts_with("web_app_budget_unreadable_instance")
+                        {
+                            self.logs.push(
+                                deployment_id,
+                                "system",
+                                format!("unfreeze refused by capacity budget: {err}"),
+                            );
+                            return Err(err);
+                        }
                         self.logs.push(
                             deployment_id,
                             "system",
@@ -615,9 +625,23 @@ impl AppLifecycleManager {
                 }
                 let _ = self.driver.stop(deployment_id).await;
                 self.release_port(parse_port(&h.upstream_addr));
+                if let Ok(mut map) = self.deployments.lock() {
+                    if let Some(entry) = map.get_mut(deployment_id) {
+                        entry.handle = None;
+                        entry.state = InstanceState::Stopped;
+                        entry.frozen_at_ms = None;
+                    }
+                }
             }
         } else if let Some(h) = &handle {
             self.release_port(parse_port(&h.upstream_addr));
+            if let Ok(mut map) = self.deployments.lock() {
+                if let Some(entry) = map.get_mut(deployment_id) {
+                    entry.handle = None;
+                    entry.state = InstanceState::Stopped;
+                    entry.frozen_at_ms = None;
+                }
+            }
         }
 
         let port = self.reserve_port(last_port)?;
