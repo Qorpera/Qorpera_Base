@@ -2512,6 +2512,51 @@ describe("unified agents, the retired Members surface, and Thetaband orchestrati
 		controller.abort();
 		store.dispose();
 	});
+
+	it("keeps the drawer side-by-side at ~900px without overlapping the canvas and switches to overlay only below 580 design px", async () => {
+		localStorage.setItem("qorpera.web.surface-drawer-width.v1", "540");
+		const surface = summary({ kind: "website", icon: "globe" });
+		const pending = session([], { surfaceId: surface.id, title: "Landing refresh" });
+		const store = storeWith(
+			fakeClient({
+				listSurfaces: vi.fn(async () => [surface]),
+				getSurfaceWorkspace: vi.fn(async () => workspace([pending], { surface })),
+			}),
+		);
+		await store.load();
+		await store.openSurface(surface.slug);
+		const view = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, surface.slug);
+		document.body.append(view.el);
+		await flush();
+
+		const stage = view.el.querySelector<HTMLElement>(".surface-stage")!;
+		const drawer = view.el.querySelector<HTMLElement>(".surface-drawer")!;
+		const resizer = drawer.querySelector<HTMLElement>(".surface-drawer-resizer")!;
+		let stageWidth = 897;
+		Object.defineProperty(stage, "clientWidth", { configurable: true, get: () => stageWidth });
+
+		store.openDrawer(surface.id, pending.id);
+		view.update();
+		expect(drawer.classList.contains("is-open")).toBe(true);
+		expect(drawer.classList.contains("is-overlay")).toBe(false);
+		const widePx = Number.parseFloat(drawer.style.getPropertyValue("--drawer-width"));
+		const wideVal = Number(resizer.getAttribute("aria-valuenow"));
+		const scale = widePx / wideVal;
+		expect(stageWidth - widePx).toBeGreaterThanOrEqual(Math.floor(320 * scale));
+		expect(Number(resizer.getAttribute("aria-valuemax"))).toBeLessThanOrEqual(Math.floor(stageWidth / scale) - 320);
+
+		stageWidth = 520;
+		window.dispatchEvent(new Event("qorpera-rail-resize"));
+		expect(drawer.classList.contains("is-overlay")).toBe(true);
+
+		stageWidth = 897;
+		window.dispatchEvent(new Event("resize"));
+		expect(drawer.classList.contains("is-overlay")).toBe(false);
+
+		localStorage.removeItem("qorpera.web.surface-drawer-width.v1");
+		view.dispose();
+		store.dispose();
+	});
 });
 
 describe("a website that is not live", () => {

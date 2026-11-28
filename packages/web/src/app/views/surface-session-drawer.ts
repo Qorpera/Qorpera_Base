@@ -43,6 +43,7 @@ const DRAWER_DEFAULT = 296;
 const DRAWER_MIN = 260;
 const DRAWER_MAX = 560;
 const DRAWER_MAX_SHARE = 0.56;
+const DRAWER_MIN_CANVAS = 320;
 const STAGED_NOTE = "Staged change: ";
 const STAGED_OPTION_NOTE = "Staged option: ";
 const DISCARDED_CHANGE_NOTE = "Discarded change: ";
@@ -359,9 +360,17 @@ function rankSessions(sessions: readonly SurfaceSession[]): SurfaceSession[] {
 	return [...sessions].sort((a, b) => score(a) - score(b));
 }
 
-function drawerCap(): number {
+function drawerHostWidth(container?: HTMLElement | null): number {
+	const stage = container?.clientWidth ?? 0;
+	return stage > 0 ? stage : window.innerWidth;
+}
+
+function drawerCap(container?: HTMLElement | null): number {
 	const scale = uiScale();
-	return Math.max(DRAWER_MIN, Math.min(DRAWER_MAX, Math.floor((window.innerWidth * DRAWER_MAX_SHARE) / scale)));
+	const hostDesign = Math.floor(drawerHostWidth(container) / scale);
+	const byShare = Math.floor(hostDesign * DRAWER_MAX_SHARE);
+	const byCanvas = hostDesign - DRAWER_MIN_CANVAS;
+	return Math.max(DRAWER_MIN, Math.min(DRAWER_MAX, byShare, byCanvas));
 }
 
 function deliverableKindLabel(kind: SurfaceDeliverableKind): string {
@@ -448,6 +457,8 @@ export class SurfaceSessionDrawer {
 	#armTimer: ReturnType<typeof setTimeout> | undefined;
 	#mention: { options: MentionTarget[]; active: number } | undefined;
 	readonly #signal: AbortSignal;
+	#stageObserver: ResizeObserver | undefined;
+	#observedStage: HTMLElement | undefined;
 
 	constructor(store: SurfacesStore, signal: AbortSignal) {
 		this.#store = store;
@@ -794,10 +805,38 @@ export class SurfaceSessionDrawer {
 			},
 			{ signal },
 		);
+		window.addEventListener(
+			"qorpera-rail-resize",
+			() => {
+				if (this.el.isConnected) this.#applyWidth();
+			},
+			{ signal },
+		);
+		signal.addEventListener(
+			"abort",
+			() => {
+				this.#stageObserver?.disconnect();
+				this.#stageObserver = undefined;
+				this.#observedStage = undefined;
+			},
+			{ once: true },
+		);
+	}
+
+	#ensureStageObserver(): void {
+		const stage = this.el.parentElement;
+		if (!stage || this.#signal.aborted || typeof ResizeObserver !== "function") return;
+		if (this.#observedStage === stage) return;
+		this.#stageObserver?.disconnect();
+		this.#observedStage = stage;
+		this.#stageObserver = new ResizeObserver(() => {
+			if (this.el.isConnected) this.#applyWidth();
+		});
+		this.#stageObserver.observe(stage);
 	}
 
 	#setWidth(width: number, persist: boolean): void {
-		const clamped = Math.round(Math.max(DRAWER_MIN, Math.min(drawerCap(), width)));
+		const clamped = Math.round(Math.max(DRAWER_MIN, Math.min(drawerCap(this.el.parentElement), width)));
 		if (clamped === this.#width && this.#preferredWidth === clamped) return;
 		this.#preferredWidth = clamped;
 		this.#applyWidth();
@@ -814,10 +853,15 @@ export class SurfaceSessionDrawer {
 	}
 
 	#applyWidth(): void {
-		const max = drawerCap();
+		const stage = this.el.parentElement;
+		const max = drawerCap(stage);
 		const width = Math.max(DRAWER_MIN, Math.min(this.#preferredWidth ?? DRAWER_DEFAULT, max));
 		this.#width = width;
 		const scale = uiScale();
+		const hostPx = drawerHostWidth(stage);
+		const hostDesign = Math.floor(hostPx / scale);
+		const overlay = stage !== null && hostPx > 0 && hostDesign < DRAWER_MIN + DRAWER_MIN_CANVAS;
+		this.el.classList.toggle("is-overlay", overlay);
 		this.el.style.setProperty("--drawer-width", `${Math.round(width * scale)}px`);
 		this.#resizer.setAttribute("aria-valuemax", String(max));
 		this.#resizer.setAttribute("aria-valuenow", String(width));
@@ -992,6 +1036,10 @@ export class SurfaceSessionDrawer {
 		this.el.classList.toggle("is-overview", overviewOpen);
 		this.el.setAttribute("aria-hidden", String(!open));
 		this.el.inert = !open;
+		if (open) {
+			this.#ensureStageObserver();
+			this.#applyWidth();
+		}
 		if (!open) {
 			this.#shown = undefined;
 			this.#focusedHeadDeps = undefined;
