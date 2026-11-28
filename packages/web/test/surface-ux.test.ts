@@ -3595,6 +3595,90 @@ describe("a website's rail row", () => {
 			store.dispose();
 		}
 	});
+
+	it("scrolls .rail-scroll when an expanding .rail-dock covers a visible active surface and stops observing on abort", async () => {
+		const bottom = summary({ id: "surf-bottom", slug: "bottom-site", title: "Bottom Site" });
+		const top = summary({ id: "surf-top", slug: "top-site", title: "Top Site" });
+		const store = storeWith(
+			fakeClient({
+				listSurfaces: vi.fn(async () => [top, bottom]),
+				getSurfaceWorkspace: vi.fn(async () => workspace([])),
+			}),
+		);
+		await store.load();
+		const OriginalResizeObserver = globalThis.ResizeObserver;
+		let dockResizeCallback: (() => void) | undefined;
+		let disconnected = 0;
+		globalThis.ResizeObserver = class {
+			readonly #cb: () => void;
+			constructor(cb: ResizeObserverCallback) {
+				this.#cb = () => cb([], this as unknown as ResizeObserver);
+			}
+			observe(): void {
+				dockResizeCallback = this.#cb;
+			}
+			unobserve(): void {}
+			disconnect(): void {
+				disconnected += 1;
+			}
+		} as unknown as typeof ResizeObserver;
+		const scroll = document.createElement("div");
+		scroll.className = "rail-scroll";
+		Object.defineProperty(scroll, "scrollHeight", { value: 1200, configurable: true });
+		Object.defineProperty(scroll, "clientHeight", { value: 800, configurable: true });
+		scroll.scrollTop = 0;
+		const dock = document.createElement("div");
+		dock.className = "rail-dock";
+		let dockHeight = 88;
+		const rect = (topPx: number, height: number): DOMRect =>
+			({
+				top: topPx,
+				bottom: topPx + height,
+				height,
+				left: 0,
+				right: 220,
+				width: 220,
+				x: 0,
+				y: topPx,
+				toJSON: () => ({}),
+			}) as DOMRect;
+		scroll.getBoundingClientRect = () => rect(0, 800);
+		dock.getBoundingClientRect = () => rect(800 - dockHeight, dockHeight);
+		const ac = new AbortController();
+		const rail = new SurfaceRail(store, COMPANY, ac.signal);
+		scroll.append(rail.el, dock);
+		document.body.append(scroll);
+		try {
+			rail.update("bottom-site");
+			const bottomRow = rail.el.querySelector<HTMLElement>('.rail-surface[data-surface-slug="bottom-site"]')!;
+			bottomRow.getBoundingClientRect = () => rect(620 - scroll.scrollTop, 80);
+
+			rail.update("bottom-site");
+			expect(scroll.scrollTop).toBe(0);
+			expect(dockResizeCallback).toBeDefined();
+
+			dockHeight = 376;
+			dockResizeCallback!();
+			expect(scroll.scrollTop).toBe(284);
+
+			dockHeight = 88;
+			dockResizeCallback!();
+			expect(scroll.scrollTop).toBe(284);
+
+			scroll.scrollTop = 0;
+			bottomRow.getBoundingClientRect = () => rect(750, 80);
+			dockHeight = 376;
+			dockResizeCallback!();
+			expect(scroll.scrollTop).toBe(0);
+
+			ac.abort();
+			expect(disconnected).toBeGreaterThan(0);
+		} finally {
+			globalThis.ResizeObserver = OriginalResizeObserver;
+			scroll.remove();
+			store.dispose();
+		}
+	});
 });
 
 describe("single-session change option groups", () => {
