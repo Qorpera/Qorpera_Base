@@ -1294,7 +1294,7 @@ impl AppRuntimeDriver for LxdAppDriver {
             let instances = client.list_instances(&project).await?;
             let mut observed = Vec::new();
             for inst in instances {
-                let Some(deployment_id_hint) = inst.name.strip_prefix("qapp-") else {
+                let Some(deployment_id_hint) = inst.name.strip_prefix("qapp-").map(str::to_string) else {
                     continue;
                 };
                 if deployment_id_hint.is_empty() {
@@ -1329,7 +1329,7 @@ impl AppRuntimeDriver for LxdAppDriver {
                 }
                 observed.push(ObservedManagedInstance {
                     runtime_id: inst.name,
-                    deployment_id_hint: deployment_id_hint.to_string(),
+                    deployment_id_hint,
                     status,
                     upstream_addr,
                     bound_port,

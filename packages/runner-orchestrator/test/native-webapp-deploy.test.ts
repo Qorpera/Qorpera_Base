@@ -1272,10 +1272,10 @@ describe("hosted app runtime env, broker secret resolution, direct-login DB prov
 					"#!/usr/bin/env bash",
 					"set -euo pipefail",
 					`printf '%s\\n' "$*" >> "${logFile}"`,
-					'for ((i=1; i<=$#; i++)); do',
-					'  arg="${!i}"',
+					"for ((i=1; i<=$#; i++)); do",
+					`  arg="\${!i}"`,
 					'  if [ "$arg" = "--digestfile" ]; then',
-					'    next=$((i + 1))',
+					"    next=$((i + 1))",
 					`    printf '%s\\n' "${fakeDigest}" > "\${!next}"`,
 					"  fi",
 					"done",
@@ -1303,12 +1303,14 @@ describe("hosted app runtime env, broker secret resolution, direct-login DB prov
 			expect(budLine).toContain(`storage-scopes/${COMPANY}`);
 			expect(
 				invocations.some((line) =>
-					line.includes(" tag 127.0.0.1:5000/qorpera-apps/demo:c1-abcdef123456 127.0.0.1:5000/qorpera-apps/demo:build-cache"),
+					line.includes(
+						" tag 127.0.0.1:5000/qorpera-apps/demo:c1-abcdef123456 127.0.0.1:5000/qorpera-apps/demo:build-cache",
+					),
 				),
 			).toBe(true);
-			expect(invocations.some((line) => line.includes(" rmi 127.0.0.1:5000/qorpera-apps/demo:c1-abcdef123456"))).toBe(
-				true,
-			);
+			expect(
+				invocations.some((line) => line.includes(" rmi 127.0.0.1:5000/qorpera-apps/demo:c1-abcdef123456")),
+			).toBe(true);
 			expect(invocations.some((line) => line.includes(" rmi --prune"))).toBe(true);
 
 			expect(() =>
