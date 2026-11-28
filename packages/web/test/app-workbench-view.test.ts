@@ -1377,19 +1377,22 @@ describe("AppWorkbenchView", () => {
 	});
 
 	it("formats singular and plural diff stats and plain-English app-host deploy failure banners", async () => {
-		let failedSurface: SurfaceSummary = {
-			...appSurface(),
+		let failedSurface = appSummary({
 			publishStatus: "failed",
 			lastPublishError: "APP_HOST_DEPLOY_FAILED_422",
 			publishBeingFixed: false,
-		};
+		});
 		const track = session(
 			[
-				change(CHANGE_A, {
+				change(CHANGES[0], 1, "staged", {
+					sessionId: SESSION,
+					surfaceId: failedSurface.id,
 					title: "Single-file config fix",
 					diffStats: { filesChanged: 1, additions: 2, deletions: 9 },
 				}),
-				change(CHANGE_B, {
+				change(CHANGES[1], 2, "staged", {
+					sessionId: SESSION,
+					surfaceId: failedSurface.id,
 					title: "Multi-file feature",
 					diffStats: { filesChanged: 2, additions: 14, deletions: 3 },
 				}),
@@ -1432,7 +1435,7 @@ describe("AppWorkbenchView", () => {
 		view.update();
 		const timeoutBanner = view.el.querySelector(".workbench-banner.is-warn")!;
 		expect(timeoutBanner.textContent).toContain(
-			"Publishing timed out while starting the app, so nothing was published. Try again.",
+			"Publishing timed out before finishing, so nothing was published. Try again.",
 		);
 		expect(timeoutBanner.querySelector(".workbench-banner-detail-text")?.textContent).toBe(
 			"The operation was aborted due to timeout",

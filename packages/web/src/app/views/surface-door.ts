@@ -159,8 +159,8 @@ export function publishFailureText(detail: string | null | undefined): string | 
 	if (/^APP_HOST_DEPLOY_FAILED_\d+/.test(trimmed)) {
 		return t("The app server could not start cleanly, so nothing was published.");
 	}
-	if (/aborted due to timeout|timed?\s*out/i.test(trimmed)) {
-		return t("Publishing timed out while starting the app, so nothing was published. Try again.");
+	if (/^The operation was aborted due to timeout$/i.test(trimmed)) {
+		return t("Publishing timed out before finishing, so nothing was published. Try again.");
 	}
 	return null;
 }

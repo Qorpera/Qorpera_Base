@@ -1537,6 +1537,13 @@ describe("the surface page", () => {
 			"The built site does not fit within the limits of a site, so nothing was published.",
 		);
 		expect(publishFailureText("Missing index.html")).toBeNull();
+		expect(publishFailureText("ReferenceError: setTimeout is not defined")).toBeNull();
+		expect(publishFailureText("APP_HOST_DEPLOY_FAILED_422")).toBe(
+			"The app server could not start cleanly, so nothing was published.",
+		);
+		expect(publishFailureText("The operation was aborted due to timeout")).toBe(
+			"Publishing timed out before finishing, so nothing was published. Try again.",
+		);
 	});
 
 	it("keeps the last preview that built on screen with a quiet mark while a failed build is being fixed", () => {

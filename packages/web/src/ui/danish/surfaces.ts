@@ -758,8 +758,8 @@ export const SURFACES: Record<string, string> = {
 	"{files} files · +{added} / -{removed}": "{files} filer · +{added} / -{removed}",
 	"The app server could not start cleanly, so nothing was published.":
 		"App-serveren kunne ikke starte rent, så intet blev udgivet.",
-	"Publishing timed out while starting the app, so nothing was published. Try again.":
-		"Udgivelsen fik timeout under opstart af appen, så intet blev udgivet. Prøv igen.",
+	"Publishing timed out before finishing, so nothing was published. Try again.":
+		"Udgivelsen fik timeout før den blev færdig, så intet blev udgivet. Prøv igen.",
 	"Filter tracks…": "Filtrér spor…",
 	"Filter tracks": "Filtrér spor",
 	"Describe a change…": "Beskriv en ændring…",
