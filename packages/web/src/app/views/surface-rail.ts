@@ -348,6 +348,7 @@ export class SurfaceRail {
 	readonly #savingFigures = new Map<string, SurfaceFigureId>();
 	#hoveredFigure: { readonly surfaceId: string; readonly figure: SurfaceFigureId } | undefined;
 	#activeSlug: string | undefined;
+	#pendingRevealSlug: string | undefined;
 	#shown: readonly unknown[] | undefined;
 	#arranged: ArrangedRail<SurfaceSummary> = { loose: [], sections: [] };
 
@@ -725,10 +726,12 @@ export class SurfaceRail {
 			}
 			if (this.#activeSlug !== activeSlug) {
 				this.#activeSlug = activeSlug;
+				this.#pendingRevealSlug = activeSlug;
 				for (const entry of this.#rows.values()) {
 					setRowActive(entry.el, entry.el.dataset.surfaceSlug === activeSlug);
 				}
 			}
+			this.revealActive();
 			return;
 		}
 		const looks = state.surfaceLooks;
@@ -825,11 +828,41 @@ export class SurfaceRail {
 		for (const id of [...this.#groups.keys()]) if (!zones.has(id)) this.#groups.delete(id);
 		for (const id of [...this.#rows.keys()]) if (!seenActive.has(id)) this.#rows.delete(id);
 		for (const id of [...this.#proposedRows.keys()]) if (!seenProposed.has(id)) this.#proposedRows.delete(id);
+		if (activeSlug !== this.#activeSlug) this.#pendingRevealSlug = activeSlug;
 		reconcileChildren(this.el, [loose, ...sections]);
 		this.el.hidden = this.#arranged.loose.length + proposed.length + this.#arranged.sections.length === 0;
 		this.#crew.settle();
 		this.#shown = deps;
 		this.#activeSlug = activeSlug;
+		this.revealActive();
+	}
+
+	revealActive(): void {
+		if (this.#pendingRevealSlug) this.#revealActiveRow();
+	}
+
+	#revealActiveRow(): void {
+		const slug = this.#pendingRevealSlug;
+		if (!slug) return;
+		const scroll = this.el.closest<HTMLElement>(".rail-scroll");
+		const active = [...this.#rows.values()].find((entry) => entry.el.dataset.surfaceSlug === slug)?.el;
+		if (!scroll || !active) return;
+		this.#pendingRevealSlug = undefined;
+		if (scroll.scrollHeight <= scroll.clientHeight) return;
+		const scrollRect = scroll.getBoundingClientRect();
+		const rowRect = active.getBoundingClientRect();
+		const dock = scroll.querySelector<HTMLElement>(":scope > .rail-dock");
+		const dockRect = dock?.getBoundingClientRect();
+		const visibleBottom =
+			dockRect && dockRect.height > 0 ? Math.min(scrollRect.bottom, dockRect.top) : scrollRect.bottom;
+		const visibleTop = scrollRect.top + 16;
+		const margin = 8;
+		const maxScroll = scroll.scrollHeight - scroll.clientHeight;
+		if (rowRect.bottom + margin > visibleBottom) {
+			scroll.scrollTop = Math.min(maxScroll, scroll.scrollTop + rowRect.bottom + margin - visibleBottom);
+		} else if (rowRect.top - margin < visibleTop) {
+			scroll.scrollTop = Math.max(0, scroll.scrollTop - (visibleTop - (rowRect.top - margin)));
+		}
 	}
 
 	#click(event: MouseEvent): void {

@@ -2047,6 +2047,7 @@ export function renderRail(container: HTMLElement, company: CompanyController, c
 			(element) => element !== null,
 		),
 	);
+	surfaceRail?.revealActive();
 	if (shouldMeasure) parts.selection.move(parts.list);
 	parts.hover.settle();
 	parts.dockHover.settle();
