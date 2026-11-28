@@ -20,8 +20,9 @@
 .lib-card.is-flagged .lib-card-art { position: relative; }
 .lib-card-art > .studio-flag-mark { position: absolute; top: 8px; left: 8px; background: var(--bg); }
 .lib-feat-meta { flex-wrap: wrap; align-items: center; }
-.lib-feat-meta > .studio-flag-mark { background: var(--lib-feat-ink); color: var(--lib-feat); }
+.lib-feat-meta > .studio-flag-mark { --studio-flag: #f2c35d; background: color-mix(in srgb, var(--studio-flag) 16%, var(--lib-feat)); }
 .lib-th-claim.is-flagged > span { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.lib-th-claim .studio-flag-mark { color: var(--studio-flag); font-size: 11.5px; font-weight: 700; }
 
 .po-flag { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; margin: 0 0 18px; color: var(--text-muted); font-size: 13.5px; }
 .po-flag-was {
@@ -35,14 +36,14 @@
 .po-srcs .po-srcs-flag a { display: inline; margin: 0; font-size: inherit; overflow-wrap: normal; }
 .po-srcpop > .studio-flag-mark { justify-self: start; }
 .po-srcpop .studio-flag-now { margin: 0; padding: 0; background: none; }
-.po-again {
+.po-page .po-again {
 	display: block; height: auto; margin-top: 2px; padding: 0; border: 0; border-radius: 4px; background: none; color: var(--lib-brand-ink);
 	font: inherit; font-weight: 650; cursor: default;
 }
-.po-again .icon { display: none; }
-.po-again:hover:not(:disabled) { border: 0; background: none; text-decoration: underline; text-underline-offset: 3px; }
-.po-again:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
-.po-again:disabled { opacity: 0.55; }
+.po-page .po-again .icon { display: none; }
+.po-page .po-again:hover:not(:disabled) { border: 0; background: none; text-decoration: underline; text-underline-offset: 3px; }
+.po-page .po-again:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+.po-page .po-again:disabled { opacity: 0.55; }
 
 .studio-why-pill.is-flagged { gap: 7px; }
 .studio-why-pill.is-flagged::after { content: ""; flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--studio-flag); }

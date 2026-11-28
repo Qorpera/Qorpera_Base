@@ -837,6 +837,8 @@ export const SURFACES: Record<string, string> = {
 		"Én påstand i dette indlæg holder ikke længere: kilden siger nu “{now}”, indlægget siger “{was}”.",
 	"One claim in this post rests on a source that could not be read at three looks in a row.":
 		"Én påstand i dette indlæg hviler på en kilde, der ikke kunne læses tre gange i træk.",
+	"One claim in this post no longer holds. The post shows what each source says now.":
+		"Én påstand i dette indlæg holder ikke længere. Indlægget viser, hvad hver kilde siger nu.",
 	"{count} claims in this post no longer hold. The post shows what each source says now.":
 		"{count} påstande i dette indlæg holder ikke længere. Indlægget viser, hvad hver kilde siger nu.",
 	"One picture rests on a claim that no longer holds.": "Ét billede hviler på en påstand, der ikke længere holder.",

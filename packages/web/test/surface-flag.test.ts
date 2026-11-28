@@ -404,6 +404,33 @@ describe("a post with a source that no longer holds", () => {
 	});
 });
 
+describe("one claim that two changed sources back", () => {
+	it("is counted once, at the top of the post and in the Why's panel", async () => {
+		const both = {
+			...CUPS_POST,
+			shortAnswer: [
+				"One pottery fires stoneware in series from 300 pieces and delivers in 6 weeks. [1]",
+				"A cup costs 31 kr at 300 pieces, at 7.4601 kr to the euro. [2, 3]",
+			],
+			looks: [
+				holds(1),
+				{ n: 2, day: DAY, result: "changed", was: "31 kr", now: "EUR 6.10 a cup at 300 pieces." },
+				{ n: 3, day: DAY, result: "changed", was: "7.4601 kr", now: "The page gives no rate." },
+			],
+		};
+		const files = { ...page(), [`${ROOT}/${CUPS}`]: JSON.stringify(both) };
+		const shown = await open(files);
+		shown.press(".studio-why-pill.is-flagged");
+		expect(shown.text(".studio-why-text")).toBe(
+			"One claim in this post no longer holds. The post shows what each source says now. Read again Oct 27, 2026.",
+		);
+		shown.post(CUPS);
+		expect(shown.text(".po-flag")).toBe("Source changedOne claim no longer holds. Sources read again Oct 27, 2026.");
+		expect(shown.all(".po-short li.is-flagged .studio-flag-now")).toHaveLength(2);
+		shown.done();
+	});
+});
+
 describe("a source that could not be read", () => {
 	const unread = (count: number) => ({ n: 3, day: DAY, result: "unread", unread: count });
 

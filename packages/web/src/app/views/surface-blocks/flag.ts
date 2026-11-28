@@ -43,7 +43,9 @@ export function flagDoubt(flags: readonly SurfaceReportFlag[], claims: readonly 
 	const first = flags[0];
 	if (flags.length !== 1 || !first) {
 		const count = claims.length || flags.length;
-		return t("{count} claims in this post no longer hold. The post shows what each source says now.", { count });
+		return count === 1
+			? t("One claim in this post no longer holds. The post shows what each source says now.")
+			: t("{count} claims in this post no longer hold. The post shows what each source says now.", { count });
 	}
 	if (first.reason === "gone")
 		return t("One claim in this post rests on a source that could not be read at three looks in a row.");
