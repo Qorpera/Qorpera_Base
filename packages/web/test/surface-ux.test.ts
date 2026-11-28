@@ -2566,6 +2566,95 @@ describe("unified agents, the retired Members surface, and Thetaband orchestrati
 			store.dispose();
 		}
 	});
+
+	it("places overview Discard and Approve buttons in their own action row below the change title", async () => {
+		const surface = summary({ kind: "website", icon: "globe" });
+		const ready = session([], {
+			surfaceId: surface.id,
+			title: "Add seasonal banner",
+			state: "completed",
+			changes: [change(CHANGES[0], 1, "staged", { surfaceId: surface.id, title: "Temporary seasonal banner" })],
+		});
+		const store = storeWith(
+			fakeClient({
+				listSurfaces: vi.fn(async () => [surface]),
+				getSurfaceWorkspace: vi.fn(async () => workspace([ready], { surface })),
+			}),
+		);
+		await store.load();
+		await store.openSurface(surface.slug);
+		const view = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, surface.slug);
+		document.body.append(view.el);
+		try {
+			await flush();
+			store.openPreviewPanel(surface.id);
+			view.update();
+			const row = view.el.querySelector<HTMLElement>(".surface-overview-change")!;
+			const titleRow = row.querySelector<HTMLElement>(".surface-overview-change-row")!;
+			const actsRow = row.querySelector<HTMLElement>(".surface-overview-change-acts")!;
+			expect(titleRow.querySelector(".surface-overview-change-title")?.textContent).toBe(
+				"Temporary seasonal banner",
+			);
+			expect(titleRow.querySelector('[data-act="approve"]')).toBeNull();
+			expect(titleRow.querySelector('[data-act="discard-change-armed"]')).toBeNull();
+			expect(actsRow.querySelector('[data-act="discard-change-armed"]')).not.toBeNull();
+			expect(actsRow.querySelector('[data-act="approve"]')).not.toBeNull();
+		} finally {
+			view.dispose();
+			store.dispose();
+		}
+	});
+
+	it("places inbox Send and Discard buttons in the overview action row without a switch", async () => {
+		const inboxSurface = summary({
+			id: "22222222-2222-4222-8222-222222222288",
+			slug: "inbox",
+			title: "Inbox",
+			kind: "inbox",
+			icon: "envelope",
+			liveUrl: null,
+		});
+		const emailDraft = session([], {
+			surfaceId: inboxSurface.id,
+			title: "Reply to customer",
+			state: "completed",
+			changes: [
+				change(CHANGES[0], 1, "staged", {
+					surfaceId: inboxSurface.id,
+					kind: "ops_action",
+					title: "Quick follow-up quote",
+				}),
+			],
+		});
+		const store = storeWith(
+			fakeClient({
+				listSurfaces: vi.fn(async () => [inboxSurface]),
+				getSurfaceWorkspace: vi.fn(async () => workspace([emailDraft], { surface: inboxSurface })),
+			}),
+		);
+		await store.load();
+		await store.openSurface(inboxSurface.slug);
+		const view = new SurfaceView(
+			{ store, mount: () => undefined, openMigration: () => undefined },
+			inboxSurface.slug,
+		);
+		document.body.append(view.el);
+		try {
+			await flush();
+			store.openPreviewPanel(inboxSurface.id);
+			view.update();
+			const row = view.el.querySelector<HTMLElement>(".surface-overview-change")!;
+			const titleRow = row.querySelector<HTMLElement>(".surface-overview-change-row")!;
+			const actsRow = row.querySelector<HTMLElement>(".surface-overview-change-acts")!;
+			expect(titleRow.querySelector(".surface-switch")).toBeNull();
+			expect(titleRow.querySelector('[data-act="approve"]')).toBeNull();
+			expect(actsRow.querySelector('[data-act="approve"]')?.textContent).toBe("Send");
+			expect(actsRow.querySelector('[data-act="discard-change-armed"]')).not.toBeNull();
+		} finally {
+			view.dispose();
+			store.dispose();
+		}
+	});
 });
 
 describe("a website that is not live", () => {

@@ -1111,12 +1111,22 @@ a.surface-address-row:hover { text-decoration: none; }
 .surface-overview-agent-go .icon { width: 14px; height: 14px; }
 .surface-overview-changes { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; padding-top: 4px; border-top: 1px solid color-mix(in srgb, var(--text) 6%, transparent); }
 .surface-overview-change {
+	--overview-change-indent: 42px;
 	display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; min-width: 0; padding: 5px 4px;
 	border-radius: 8px; font-size: 12.5px;
 }
-.surface-overview-change-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.surface-overview-change-row { display: flex; align-items: flex-start; gap: 8px; min-width: 0; }
 .surface-overview-change.is-conflicted { background: color-mix(in srgb, var(--danger) 6%, transparent); padding-inline: 6px; }
-.surface-overview-change-title { flex: 1; min-width: 0; line-height: 16.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.surface-overview-change-title {
+	flex: 1; min-width: 0; line-height: 20px; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+	line-clamp: 2; overflow: hidden; overflow-wrap: anywhere;
+}
+.surface-overview-change-acts {
+	display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding-left: var(--overview-change-indent); min-width: 0;
+}
+.surface-overview-change:not(:has(> .surface-overview-change-row > .surface-switch)) {
+	--overview-change-indent: 0px;
+}
 .surface-overview-deliverable {
 	display: inline-flex; align-items: center; gap: 4px; flex: none; max-width: 100%; height: 22px; padding: 0 8px;
 	border: 1px solid color-mix(in srgb, var(--text) 12%, transparent); border-radius: 999px;
@@ -1135,7 +1145,7 @@ a.surface-address-row:hover { text-decoration: none; }
 	color: var(--sidebar-selection);
 }
 .surface-overview-change-deliverables {
-	display: flex; flex-wrap: wrap; gap: 4px; padding-left: 34px; min-width: 0;
+	display: flex; flex-wrap: wrap; gap: 4px; padding-left: var(--overview-change-indent); min-width: 0;
 }
 .surface-overview-act {
 	flex: none; height: 22px; padding: 0 8px; border: 1px solid color-mix(in srgb, var(--text) 14%, transparent);

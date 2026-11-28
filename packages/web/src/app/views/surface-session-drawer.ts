@@ -133,6 +133,39 @@ function overviewDiscardButton(sessionId: string, changeId: string, armed: boole
 	);
 }
 
+function overviewChangeActions(
+	sessionId: string,
+	changeId: string,
+	discardArmed: boolean,
+	approveArmed: boolean,
+	approveText: string,
+	busy: boolean,
+	canDiscard: boolean,
+	running: boolean,
+): HTMLElement | null {
+	if (!canDiscard && running) return null;
+	return h(
+		"div",
+		{ class: "surface-overview-change-acts" },
+		canDiscard ? overviewDiscardButton(sessionId, changeId, discardArmed, busy) : null,
+		!running
+			? h(
+					"button",
+					{
+						type: "button",
+						class: `surface-overview-act surface-approve-btn${approveArmed ? " is-confirming" : ""}`,
+						disabled: busy,
+						"data-act": "approve",
+						"data-session": sessionId,
+						"data-change": changeId,
+						...(approveArmed ? { "data-armed": "true" } : {}),
+					},
+					approveLabel(approveText, approveArmed),
+				)
+			: null,
+	);
+}
+
 function actionCard(
 	change: SurfaceChangeUnit,
 	look: SurfaceLook,
@@ -1386,29 +1419,16 @@ export class SurfaceSessionDrawer {
 								"div",
 								{ class: "surface-overview-change-row" },
 								h("span", { class: "surface-overview-change-title" }, change.title),
-								canDiscard
-									? overviewDiscardButton(
-											session.id,
-											change.id,
-											this.#armedApprove === `discard:${session.id}:${change.id}`,
-											busyChange,
-										)
-									: null,
-								!running
-									? h(
-											"button",
-											{
-												type: "button",
-												class: `surface-overview-act surface-approve-btn${armed ? " is-confirming" : ""}`,
-												disabled: Boolean(state.busy[`change:${change.id}`]),
-												"data-act": "approve",
-												"data-session": session.id,
-												"data-change": change.id,
-												...(armed ? { "data-armed": "true" } : {}),
-											},
-											approveLabel(inbox ? t("Send") : t("Approve"), armed),
-										)
-									: null,
+							),
+							overviewChangeActions(
+								session.id,
+								change.id,
+								this.#armedApprove === `discard:${session.id}:${change.id}`,
+								armed,
+								inbox ? t("Send") : t("Approve"),
+								busyChange,
+								canDiscard,
+								running,
 							),
 						);
 					}),
@@ -1519,29 +1539,6 @@ export class SurfaceSessionDrawer {
 								"data-change": change.id,
 							}),
 							h("span", { class: "surface-overview-change-title" }, change.title),
-							canDiscard
-								? overviewDiscardButton(
-										session.id,
-										change.id,
-										this.#armedApprove === `discard:${session.id}:${change.id}`,
-										busyChange,
-									)
-								: null,
-							!running
-								? h(
-										"button",
-										{
-											type: "button",
-											class: `surface-overview-act surface-approve-btn${armed ? " is-confirming" : ""}`,
-											disabled: Boolean(state.busy[`change:${change.id}`]),
-											"data-act": "approve",
-											"data-session": session.id,
-											"data-change": change.id,
-											...(armed ? { "data-armed": "true" } : {}),
-										},
-										approveLabel(t("Approve"), armed),
-									)
-								: null,
 						),
 						deliverables.length > 0
 							? h(
@@ -1552,6 +1549,16 @@ export class SurfaceSessionDrawer {
 									),
 								)
 							: null,
+						overviewChangeActions(
+							session.id,
+							change.id,
+							this.#armedApprove === `discard:${session.id}:${change.id}`,
+							armed,
+							t("Approve"),
+							busyChange,
+							canDiscard,
+							running,
+						),
 					),
 				);
 			}
