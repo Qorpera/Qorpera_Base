@@ -2658,7 +2658,7 @@ async fn wake_refused_by_budget_keeps_container_frozen_and_port_reserved() {
 
     manager.deploy_blue_green(make_deploy("dep-w-b", "site-b")).await.unwrap();
 
-    let err = manager.wake_detailed("dep-w-a").await.unwrap_err();
+    let err = manager.wake_detailed("dep-w-a", None).await.unwrap_err();
     assert!(err.starts_with("web_app_budget_exceeded"), "got {err}");
     assert_eq!(manager.status("dep-w-a").unwrap().state, InstanceState::Frozen);
     assert_eq!(
@@ -2672,7 +2672,7 @@ async fn wake_refused_by_budget_keeps_container_frozen_and_port_reserved() {
     );
 
     manager.freeze_deployment("dep-w-b").await.unwrap();
-    let woke = manager.wake_detailed("dep-w-a").await.unwrap();
+    let woke = manager.wake_detailed("dep-w-a", None).await.unwrap();
     assert_eq!(woke.mode, WakeMode::Unfrozen);
     assert_eq!(woke.upstream_addr, original_addr);
 
