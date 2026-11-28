@@ -348,6 +348,7 @@ export class SurfaceRail {
 	readonly #savingFigures = new Map<string, SurfaceFigureId>();
 	#hoveredFigure: { readonly surfaceId: string; readonly figure: SurfaceFigureId } | undefined;
 	#activeSlug: string | undefined;
+	#pendingRevealSlug: string | undefined;
 	#shown: readonly unknown[] | undefined;
 	#arranged: ArrangedRail<SurfaceSummary> = { loose: [], sections: [] };
 
@@ -725,11 +726,12 @@ export class SurfaceRail {
 			}
 			if (this.#activeSlug !== activeSlug) {
 				this.#activeSlug = activeSlug;
+				this.#pendingRevealSlug = activeSlug;
 				for (const entry of this.#rows.values()) {
 					setRowActive(entry.el, entry.el.dataset.surfaceSlug === activeSlug);
 				}
-				if (activeSlug) this.#revealActiveRow();
 			}
+			this.revealActive();
 			return;
 		}
 		const looks = state.surfaceLooks;
@@ -826,22 +828,27 @@ export class SurfaceRail {
 		for (const id of [...this.#groups.keys()]) if (!zones.has(id)) this.#groups.delete(id);
 		for (const id of [...this.#rows.keys()]) if (!seenActive.has(id)) this.#rows.delete(id);
 		for (const id of [...this.#proposedRows.keys()]) if (!seenProposed.has(id)) this.#proposedRows.delete(id);
-		const activeChanged = Boolean(activeSlug && activeSlug !== this.#activeSlug);
+		if (activeSlug !== this.#activeSlug) this.#pendingRevealSlug = activeSlug;
 		reconcileChildren(this.el, [loose, ...sections]);
 		this.el.hidden = this.#arranged.loose.length + proposed.length + this.#arranged.sections.length === 0;
 		this.#crew.settle();
 		this.#shown = deps;
 		this.#activeSlug = activeSlug;
-		if (activeChanged) this.#revealActiveRow();
+		this.revealActive();
+	}
+
+	revealActive(): void {
+		if (this.#pendingRevealSlug) this.#revealActiveRow();
 	}
 
 	#revealActiveRow(): void {
-		const slug = this.#activeSlug;
+		const slug = this.#pendingRevealSlug;
 		if (!slug) return;
 		const scroll = this.el.closest<HTMLElement>(".rail-scroll");
-		if (!scroll || scroll.scrollHeight <= scroll.clientHeight) return;
 		const active = [...this.#rows.values()].find((entry) => entry.el.dataset.surfaceSlug === slug)?.el;
-		if (!active) return;
+		if (!scroll || !active) return;
+		this.#pendingRevealSlug = undefined;
+		if (scroll.scrollHeight <= scroll.clientHeight) return;
 		const scrollRect = scroll.getBoundingClientRect();
 		const rowRect = active.getBoundingClientRect();
 		const dock = scroll.querySelector<HTMLElement>(":scope > .rail-dock");

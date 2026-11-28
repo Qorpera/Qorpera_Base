@@ -3534,6 +3534,67 @@ describe("a website's rail row", () => {
 			store.dispose();
 		}
 	});
+
+	it("keeps a pending reveal across detached renders and slow-path surface loads until .rail-scroll and row exist", async () => {
+		const bottom = summary({ id: "surf-bottom", slug: "bottom-site", title: "Bottom Site" });
+		const top = summary({ id: "surf-top", slug: "top-site", title: "Top Site" });
+		let listed = [top];
+		const store = storeWith(
+			fakeClient({
+				listSurfaces: vi.fn(async () => listed),
+				getSurfaceWorkspace: vi.fn(async () => workspace([])),
+			}),
+		);
+		const scroll = document.createElement("div");
+		scroll.className = "rail-scroll";
+		Object.defineProperty(scroll, "scrollHeight", { value: 600, configurable: true });
+		Object.defineProperty(scroll, "clientHeight", { value: 360, configurable: true });
+		scroll.scrollTop = 0;
+		const dock = document.createElement("div");
+		dock.className = "rail-dock";
+		const rail = new SurfaceRail(store, COMPANY, new AbortController().signal);
+		const rect = (topPx: number, height: number): DOMRect =>
+			({
+				top: topPx,
+				bottom: topPx + height,
+				height,
+				left: 0,
+				right: 220,
+				width: 220,
+				x: 0,
+				y: topPx,
+				toJSON: () => ({}),
+			}) as DOMRect;
+		scroll.getBoundingClientRect = () => rect(0, 360);
+		dock.getBoundingClientRect = () => rect(280, 80);
+		document.body.append(scroll);
+		try {
+			rail.update("bottom-site");
+			listed = [top, bottom];
+			await store.load();
+			rail.update("bottom-site");
+			const bottomRow = rail.el.querySelector<HTMLElement>('.rail-surface[data-surface-slug="bottom-site"]')!;
+			const topRow = rail.el.querySelector<HTMLElement>('.rail-surface[data-surface-slug="top-site"]')!;
+			bottomRow.getBoundingClientRect = () => rect(298 - scroll.scrollTop, 42);
+			topRow.getBoundingClientRect = () => rect(4 - scroll.scrollTop, 42);
+			scroll.append(rail.el, dock);
+
+			rail.update("bottom-site");
+			expect(scroll.scrollTop).toBe(68);
+
+			scroll.scrollTop = 90;
+			rail.update("bottom-site");
+			expect(scroll.scrollTop).toBe(90);
+
+			listed = [top, { ...bottom, title: "Bottom Site Updated" }];
+			await store.load();
+			rail.update("top-site");
+			expect(scroll.scrollTop).toBe(0);
+		} finally {
+			scroll.remove();
+			store.dispose();
+		}
+	});
 });
 
 describe("single-session change option groups", () => {
