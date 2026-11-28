@@ -14,7 +14,7 @@ installed anywhere yet.
 | `replication.yml` | the primary's machine only: the database's port on the machine's private address, for the standby |
 | `run-door.yml` | the gateway's run door for agents' tools, published on `DATA_RUN_LISTEN` only. The scripts add it by themselves when `DATA_RUN_LISTEN` is set (`lib.sh`); a machine never names it |
 | `postgres/postgresql.conf` | the whole server configuration: memory for 2 vCPU and 8 GiB (`shared_buffers` 2GB, `effective_cache_size` 5GB, `max_connections` 200), `wal_level replica`, archiving every 60 s at most, TLS, scram, and a log that never holds a parameter or a failed statement's text (an operator sees an error without its STATEMENT line) |
-| `postgres/pg_hba.conf` | the superuser over the socket only; the gateway by address (the compose network); replication over TLS from the standby's address only (`hba-standby.conf`, written by `standby.sh allow`); optional hosted-app direct-login rules scoped to company databases and direct-login roles (`hba-direct-apps.conf`) |
+| `postgres/pg_hba.conf` | the superuser over the socket only; the gateway by address (the compose network); replication over TLS from the standby's address only (`hba-standby.conf`, written by `standby.sh allow`); optional operator-written `hba-direct-apps.conf` for hosted-app direct-login roles |
 | `postgres/archive-wal.sh`, `restore-wal.sh` | each finished WAL file to `/backup/wal/<name>.gz` (gzip, flush, rename, flush the folder), and back |
 | `gateway-main.mjs` | the gateway's entry: settings from the environment, its secrets from one file each; it serves the gateway and starts its watcher (every 10 s) |
 | `lib.sh` | what the scripts share, and the list of the gateway's secrets (`GATEWAY_PASSWORDS`, `GATEWAY_KEYS`) |
@@ -51,7 +51,8 @@ does). A machine gets the kit from such an archive, never from a working tree or
 | `secrets/superuser` | the superuser's password, read by initdb only; nobody logs in with it | no |
 | `postgres/tls/` | the server's key (root, group postgres, 0640) and cert, and the CA's cert | yes (or a new one from `ca/`) |
 | `secrets/run-door/` | the run door's `token` (43 base64url characters), `door.key` and `door.crt`, the gateway's user's (folder 0500, files 0400, the cert 0444) | the token yes: both nodes hold it; the cert can be made again from `ca/` |
-| `postgres/hba-standby.conf`, `postgres/hba-direct-apps.conf`, `standby.conf`, `replication.pgpass`, `restore.conf` | written by `standby.sh`, `restore.sh`, and hosted-app direct-login setup | no |
+| `postgres/hba-standby.conf`, `standby.conf`, `replication.pgpass`, `restore.conf` | written by `standby.sh` and `restore.sh` | no |
+| `postgres/hba-direct-apps.conf` | optional operator-written per machine outside the kit (not carried by `standby.sh pack`; provision on both primary and standby before failover). Allowed line shape: `host /^c_[0-9a-f]{32}$ /^c_[0-9a-f]{32}_s[0-9]+_[0-9a-f]+$ <node-private-ip>/32 scram-sha-256` (or `hostssl` when TLS is enforced). Always check `select count(*) from pg_hba_file_rules where error is not null` is `0` before `select pg_reload_conf()`, and never widen to `all` or `0.0.0.0/0` | no |
 
 `secrets/gateway/` holds `admin`, `keeper` and `watch` (the store's three logins) and `folder-key` (32 random bytes as
 hex). The folder key derives every database folder's own login password: it must be the same on the primary's and the
