@@ -636,6 +636,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		title: "Talks: one question, told in pictures",
 		text: "A page with a Research tab can now have a Talks tab. A talk is a short narrated presentation the founders watch: pictures, each with one spoken line as its caption, answering one question. Seven suit every company: why it exists, why it can work, how it should feel, what we found, what stands in the way, what we are still guessing, what we do next. Propose a talk once its subject has enough behind it, and ask a session for it only on the founders' yes. The session shows them its questions or its points before it draws. A talk gets a voice only when a founder asks.",
 	},
+	{
+		id: "research-why",
+		kind: "capability",
+		date: "2026-11-28",
+		title: "A number points to its research post",
+		text: "A number on an interface page can now point to the research post behind it. Where a figure rests on a post, the page shows one quiet Why: pressing it names the post, what it found, how many sources it has and the day they were checked, and opens it on the Research tab. A figure no post backs shows nothing, and a pointer to a post that is not there is refused, so a Why never leads nowhere. Sessions set the pointer when they write such a number, and once a post has passed its second reader the figures it changes get theirs. When a founder asks where a number with no Why comes from, do not answer from memory: ask a session for a research post on it.",
+	},
 ]);
 
 export const REFLECTION_DECISIONS = ["use", "later", "not", "reviewed"] as const;

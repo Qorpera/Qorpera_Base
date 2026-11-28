@@ -28,3 +28,4 @@ One line per source, by its number: holds, or fails with what the page says and 
 - A source that holds gets today as its checked day, set from your line and by nobody else.
 - What fails is cut from the post, or moved to what could not be found, with what would close it. The writer never argues a failed line back in: they find a better source, and the check runs again on it.
 - The post is staged only when every source left in it holds.
+- Then the numbers follow the post: every figure it says it changes names the post as its `why`, so the page shows a Why on that figure that opens the post. A figure whose line failed names no post, and stands as a question until a source is found.

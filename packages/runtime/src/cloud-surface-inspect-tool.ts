@@ -37,6 +37,7 @@ import {
 	surfaceLegacyModelKey,
 	surfaceLibraryThemeKey,
 	surfaceTalkSeconds,
+	surfaceWhyPointers,
 } from "@qorpera/contracts";
 import { decodeInspectImageOutput } from "./cloud-coding-image-inspect.ts";
 import { cloudControlPause } from "./cloud-control-errors.ts";
@@ -1840,7 +1841,64 @@ function previewTab(snapshot: StudioInspectSnapshot, tabId: string | undefined) 
 	} else {
 		activeTab = layout.tabs[0]!;
 	}
-	return { read, tabs, activeTab };
+	return { read, tabs, activeTab, layout };
+}
+
+const WHY_REPORT_FILE = /\.report\.json$/i;
+const WHY_JSON_FILE = /\.json$/i;
+
+export function studioWhyWarnings(snapshot: StudioInspectSnapshot, layout: SurfaceLayoutRead): string[] {
+	const root = snapshot.folderRoot ? `${snapshot.folderRoot}/` : "";
+	const posts = new Map<string, { readonly research: boolean; readonly changes: number }>();
+	const named = new Map<string, string>();
+	const warnings: string[] = [];
+	for (const [path, text] of Object.entries(snapshot.files)) {
+		if (!path.startsWith(root) || !WHY_JSON_FILE.test(path)) continue;
+		let value: unknown;
+		try {
+			value = JSON.parse(text);
+		} catch {
+			continue;
+		}
+		const file = path.slice(root.length);
+		if (WHY_REPORT_FILE.test(file) && isPlainRecord(value))
+			posts.set(file, {
+				research: typeof value.question === "string" && value.question.trim() !== "",
+				changes: Array.isArray(value.changes) ? value.changes.length : 0,
+			});
+		try {
+			for (const pointer of surfaceWhyPointers(value)) if (!named.has(pointer.post)) named.set(pointer.post, file);
+		} catch (error) {
+			warnings.push(
+				`${file}: ${error instanceof Error ? error.message : "a why does not read"}; no Why shows for it.`,
+			);
+		}
+	}
+	const library = layout.tabs.some((tab) =>
+		tab.blocks.some((node) => (node.type === "row" ? node.blocks : [node]).some((block) => block.type === "library")),
+	);
+	for (const [post, file] of named) {
+		const known = posts.get(post);
+		if (!known)
+			warnings.push(
+				`A figure in ${file} names ${post} as its why, and no such post is in this folder: no Why shows.`,
+			);
+		else if (!known.research)
+			warnings.push(
+				`A figure in ${file} names ${post} as its why, and that report names no question: no Why shows.`,
+			);
+	}
+	if (named.size > 0 && !library)
+		warnings.push(
+			"Figures name posts as their why, and this page has no library block: no Why shows until one holds the posts.",
+		);
+	for (const [post, known] of posts) {
+		if (known.research && known.changes > 0 && !named.has(post))
+			warnings.push(
+				`${post} lists ${known.changes === 1 ? "1 line" : `${known.changes} lines`} under "changes", and no figure names it as its why: give each figure it changes its why.`,
+			);
+	}
+	return warnings;
 }
 
 export function studioPreviewAsks(snapshot: StudioInspectSnapshot, tabId?: string): SurfaceAskSource[] {
@@ -1886,7 +1944,7 @@ export function renderStudioPreviewHtml(options: {
 	readonly assetUrls?: Readonly<Record<string, string>>;
 }): RenderedStudioPreview {
 	const { snapshot, theme } = options;
-	const { read, tabs, activeTab } = previewTab(snapshot, options.tabId);
+	const { read, tabs, activeTab, layout } = previewTab(snapshot, options.tabId);
 
 	const dark = theme === "dark";
 	const asks: StudioInspectAskReport[] = [];
@@ -1928,6 +1986,7 @@ export function renderStudioPreviewHtml(options: {
 		})
 		.join("\n");
 
+	warnings.push(...studioWhyWarnings(snapshot, layout));
 	for (const one of asks) {
 		if (one.missing)
 			warnings.push(

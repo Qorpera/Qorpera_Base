@@ -76,6 +76,7 @@ import {
 	surfaceReportMarkedKey,
 	surfaceTalkPosts,
 	surfaceTalkStarter,
+	surfaceWhyPointers,
 	WireValueError,
 } from "@qorpera/contracts";
 import { withAbortScopes } from "./abort-scope.ts";
@@ -1680,6 +1681,7 @@ const TALK_FILE_RE = new RegExp(`(?:^|/)${SURFACE_TALK_FILE.replace(".", "\\.")}
 const LANDSCAPE_DEFAULT_FILE = "landscape.json";
 const TALK_RIVALS_MAX = 60;
 const MODULE_PATH_RE = /(?:^|\/)modules\/[^/]+\//i;
+const JSON_FILE_RE = /\.json$/i;
 const REPORT_BLOCK_KINDS = new Set(["quote", "bar_chart", "line_chart", "table", "callout", "figure"]);
 
 function layoutRefusal(problem: string): CloudToolRefusal {
@@ -1706,6 +1708,16 @@ function talkRefusal(path: string, problems: readonly string[]): CloudToolRefusa
 	const prefix = `${safePath} is not a talk the founder can be shown:`;
 	const fix = "Fix it and stage the talk whole again; nothing was staged.";
 	const plain = problems.join("; ").replace(/[^\u0020-\u007e]/g, "?");
+	const room = Math.max(80, 1000 - prefix.length - fix.length - 4);
+	return new CloudToolRefusal(`${prefix} ${plain.length > room ? `${plain.slice(0, room)}...` : plain}. ${fix}`);
+}
+
+function whyRefusal(path: string, problem: string): CloudToolRefusal {
+	const rawPath = path.replace(/[^\u0020-\u007e]/g, "?");
+	const safePath = rawPath.length > 160 ? `${rawPath.slice(0, 157)}...` : rawPath;
+	const prefix = `${safePath} points a figure to a post that would not open:`;
+	const fix = 'Give "why" a research post that is in this folder, or leave it out; nothing was staged.';
+	const plain = problem.replace(/[^\u0020-\u007e]/g, "?");
 	const room = Math.max(80, 1000 - prefix.length - fix.length - 4);
 	return new CloudToolRefusal(`${prefix} ${plain.length > room ? `${plain.slice(0, room)}...` : plain}. ${fix}`);
 }
@@ -1974,6 +1986,76 @@ export async function checkStagedSurfaceTalks(
 				throw talkRefusal(op.path, [
 					`a picture rests on ${post}, which is not in this folder: a picture rests on a post that exists, on a bet, on the plan or on the founders' own words`,
 				]);
+		}
+	}
+}
+
+function whyPostProblem(text: string | null): string | undefined {
+	if (text === null) return "is not in this folder: a figure rests on a post that exists, so stage the post first";
+	let post: unknown;
+	try {
+		post = JSON.parse(text);
+	} catch {
+		post = undefined;
+	}
+	return isPlainRecord(post) && nonEmptyString(post.question)
+		? undefined
+		: "names no question: a figure rests on a research post, one with a question, sources and a short answer";
+}
+
+export async function checkStagedSurfaceWhys(
+	ops: readonly StudioPatchOp[],
+	staging: SurfaceLayoutStaging,
+	signal: AbortSignal,
+): Promise<void> {
+	const read = staging.readText;
+	const relative = (path: string): string => {
+		const clean = path.trim().replace(/^\/+|\/+$/g, "");
+		return clean.startsWith(`${staging.folderRoot}/`) ? clean.slice(staging.folderRoot.length + 1) : clean;
+	};
+	const written = new Map<string, string | undefined>();
+	const deleted = new Set<string>();
+	for (const op of ops) {
+		const key = relative(op.path).toLowerCase();
+		if (op.op === "delete") {
+			written.delete(key);
+			deleted.add(key);
+		} else {
+			deleted.delete(key);
+			written.set(key, op.op === "write_text" ? op.content : undefined);
+		}
+	}
+	const problems = new Map<string, string | undefined>();
+	for (const op of ops) {
+		if ((op.op !== "write_text" && op.op !== "merge_json") || !JSON_FILE_RE.test(op.path)) continue;
+		let value: unknown;
+		if (op.op === "merge_json") value = op.patch;
+		else {
+			try {
+				value = JSON.parse(op.content);
+			} catch {
+				continue;
+			}
+		}
+		let pointers: ReturnType<typeof surfaceWhyPointers>;
+		try {
+			pointers = surfaceWhyPointers(value);
+		} catch (error) {
+			if (error instanceof WireValueError) throw whyRefusal(op.path, error.message);
+			throw error;
+		}
+		for (const pointer of pointers) {
+			const key = pointer.post.toLowerCase();
+			if (!problems.has(key)) {
+				const staged = written.get(key);
+				let problem: string | undefined;
+				if (deleted.has(key)) problem = "this same change deletes";
+				else if (staged !== undefined) problem = whyPostProblem(staged);
+				else if (read && !written.has(key)) problem = whyPostProblem(await read(pointer.post, signal));
+				problems.set(key, problem);
+			}
+			const problem = problems.get(key);
+			if (problem !== undefined) throw whyRefusal(op.path, `${pointer.at} names ${pointer.post}, which ${problem}`);
 		}
 	}
 }
@@ -2366,6 +2448,7 @@ export function createStageSurfacePatchTool(
 			});
 			if (!layout) return parsed;
 			await checkStagedSurfaceTalks(deliverableOps, layout, context.signal);
+			await checkStagedSurfaceWhys(deliverableOps, layout, context.signal);
 			let waitingOps: readonly StudioPatchOp[] | null;
 			if (targetId && req.replaceAll) {
 				const allOtherKnown = openChanges.every(
