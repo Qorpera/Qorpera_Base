@@ -3607,15 +3607,15 @@ describe("a website's rail row", () => {
 		);
 		await store.load();
 		const OriginalResizeObserver = globalThis.ResizeObserver;
-		let dockResizeCallback: (() => void) | undefined;
+		const resizeCallbacks = new Map<Element, () => void>();
 		let disconnected = 0;
 		globalThis.ResizeObserver = class {
 			readonly #cb: () => void;
 			constructor(cb: ResizeObserverCallback) {
 				this.#cb = () => cb([], this as unknown as ResizeObserver);
 			}
-			observe(): void {
-				dockResizeCallback = this.#cb;
+			observe(target: Element): void {
+				resizeCallbacks.set(target, this.#cb);
 			}
 			unobserve(): void {}
 			disconnect(): void {
@@ -3657,7 +3657,10 @@ describe("a website's rail row", () => {
 
 			rail.update("bottom-site");
 			expect(scroll.scrollTop).toBe(0);
+			const dockResizeCallback = resizeCallbacks.get(dock);
+			const scrollResizeCallback = resizeCallbacks.get(scroll);
 			expect(dockResizeCallback).toBeDefined();
+			expect(scrollResizeCallback).toBeDefined();
 
 			dockHeight = 376;
 			dockResizeCallback!();
@@ -3675,10 +3678,10 @@ describe("a website's rail row", () => {
 
 			scrollClientHeight = 1160;
 			dockHeight = 88;
-			dockResizeCallback!();
+			scrollResizeCallback!();
 			bottomRow.getBoundingClientRect = () => rect(700 - scroll.scrollTop, 80);
 			scrollClientHeight = 772;
-			dockResizeCallback!();
+			scrollResizeCallback!();
 			expect(scroll.scrollTop).toBe(104);
 
 			ac.abort();
