@@ -1246,12 +1246,7 @@ export async function runSurfaceSessionTurn(
 						readSaved: async (relativePath, readSignal) => {
 							const rel = normalizeStudioRelativePath(relativePath, folderRoot);
 							return rel && folderReader
-								? readRawOptionalFolderText(
-										folderReader,
-										`${folderRoot}/${rel}`,
-										MAX_STUDIO_TEXT_READ_BYTES,
-										readSignal,
-									)
+								? folderText(folderReader, `${folderRoot}/${rel}`, MAX_STUDIO_TEXT_READ_BYTES, readSignal)
 								: null;
 						},
 					}

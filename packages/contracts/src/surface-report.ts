@@ -19,7 +19,7 @@ export type SurfaceReportLookResult = (typeof SURFACE_REPORT_LOOK_RESULTS)[numbe
 
 export const SURFACE_REPORT_RESEARCH_KEYS = ["question", "shortAnswer", "sources", "method", "notFound"] as const;
 
-export const SURFACE_REPORT_FORMAT = `A report file (*.report.json) is {"category","headline","subtitle","author","date","readingTime","keyMetrics":[{"label","value","delta"}],"sections":[{"id","kicker","heading","paragraphs":["..."],"blocks":[...]}]}. Section blocks: bar_chart {heading, subtitle, max, items:[{label, value, display, note, highlight}]}; line_chart {heading, subtitle, xLabels, series:[{name, color, values}]}; table {heading, caption, columns, rows, highlightRow}; callout {tone:"thesis"|"decision"|"tradeoff", heading, body, bullets}; quote {text, attribution}; figure {heading, caption, panels:[{label, heading, body, accent}]}. A research post is a report file that also names the one "question" it answers; it then needs "theme", "shortAnswer", "sources", "method" and "notFound", and may carry "cover", "changes" and "related": {"question":"<one question, ending in ?>","theme":"<the theme it belongs to>","cover":{"src":"<a picture in this folder>","alt"},"shortAnswer":["<1-${SURFACE_REPORT_CLAIMS_MAX} claims, one sentence each>"],"changes":[{"page","line","now":"<what that line says now>"}],"sources":[{"n":1,"title","publisher","url","opened":"YYYY-MM-DD","backs":"<the line it backs, in the source's own figures>","kind":"<e.g. maker's own page>","checked":"YYYY-MM-DD"}],"method":["<how the answer was found>"],"notFound":[{"what","note":"<what would close it>"}],"related":["<path of another *.report.json>"]}. A source mark is [n], or [n, m], after the sentence a source backs, anywhere in the post's text; every mark needs its source. "opened" is the day the writer read the source, "checked" the day a second reader opened it again: a post is refused while a source has no "checked", and "question", "shortAnswer", "sources", "method" and "notFound" are written whole (write_text), never merged. A merge_json carries no source mark and never removes "theme". Later, when the second reader opens the sources again, the post's text stays as it is and the result is saved beside it as "looks", one entry for every source: "looks":[{"n":1,"day":"YYYY-MM-DD","result":"holds"},{"n":2,"day","result":"moved","was":"<the post's own words>","now":"<what the page says now>"},{"n":3,"day","result":"changed","was","now"},{"n":4,"day","result":"unread","unread":<looks in a row that could not read it, 1 the first time>}]. holds: the page says what the post says. moved: a figure that moves by nature moved and no claim changes. changed: the page no longer says what a sentence of the post says. unread: the page could not be read, which is never a change. "was" quotes the post exactly, from a sentence that carries that source's mark or from the source's "backs". A look is staged alone, as a merge_json that holds "looks" and nothing else; it is the one part of a research post a merge may write, and several posts' looks may share one change. The page works the rest out and stores none of it: a sentence is flagged "Source changed" when a source whose mark it carries is "changed", or "unread" ${SURFACE_REPORT_GONE_LOOKS} looks in a row; then so are the post, every figure that names it as its "why" and every talk picture that rests on it. A corrected post is written whole and leaves out the look of each source it corrected (read_skill research-upkeep).`;
+export const SURFACE_REPORT_FORMAT = `A report file (*.report.json) is {"category","headline","subtitle","author","date","readingTime","keyMetrics":[{"label","value","delta"}],"sections":[{"id","kicker","heading","paragraphs":["..."],"blocks":[...]}]}. Section blocks: bar_chart {heading, subtitle, max, items:[{label, value, display, note, highlight}]}; line_chart {heading, subtitle, xLabels, series:[{name, color, values}]}; table {heading, caption, columns, rows, highlightRow}; callout {tone:"thesis"|"decision"|"tradeoff", heading, body, bullets}; quote {text, attribution}; figure {heading, caption, panels:[{label, heading, body, accent}]}. A research post is a report file that also names the one "question" it answers; it then needs "theme", "shortAnswer", "sources", "method" and "notFound", and may carry "cover", "changes" and "related": {"question":"<one question, ending in ?>","theme":"<the theme it belongs to>","cover":{"src":"<a picture in this folder>","alt"},"shortAnswer":["<1-${SURFACE_REPORT_CLAIMS_MAX} claims, one sentence each>"],"changes":[{"page","line","now":"<what that line says now>"}],"sources":[{"n":1,"title","publisher","url","opened":"YYYY-MM-DD","backs":"<the line it backs, in the source's own figures>","kind":"<e.g. maker's own page>","checked":"YYYY-MM-DD"}],"method":["<how the answer was found>"],"notFound":[{"what","note":"<what would close it>"}],"related":["<path of another *.report.json>"]}. A source mark is [n], or [n, m], after the sentence a source backs, anywhere in the post's text; every mark needs its source. "opened" is the day the writer read the source, "checked" the day a second reader opened it again: a post is refused while a source has no "checked", and "question", "shortAnswer", "sources", "method" and "notFound" are written whole (write_text), never merged. A merge_json carries no source mark and never removes "theme". Later, when the second reader opens the sources again, the post's text stays as it is and the results are saved beside it under "looks", keyed by the day of the look, one entry for every source: "looks":{"YYYY-MM-DD":[{"n":1,"result":"holds"},{"n":2,"result":"moved","was":"<the post's own words>","now":"<what the page says now>"},{"n":3,"result":"changed","was","now"},{"n":4,"result":"unread","unread":<looks in a row that could not read it, 1 the first time>}]}. holds: the page says what the post says. moved: a figure that moves by nature moved and nothing the post concludes falls. changed: the page no longer says what a sentence of the post says. unread: the page could not be read, which is never a change. "was" quotes the post exactly, from a sentence that carries that source's mark or from the source's "backs". A look is staged alone, as a merge_json that holds "looks" and nothing else: the day of the look with its list, and null for each older day the post still holds. It is the one part of a research post a merge may write, and several posts' looks may share one change. The page reads each source's look of the latest day, so looks may be approved in any order. It works the rest out and stores none of it: a sentence is flagged "Source changed" when a source whose mark it carries is "changed", or "unread" ${SURFACE_REPORT_GONE_LOOKS} looks in a row; then so are the post, every figure that names it as its "why" and every talk picture that rests on it. A corrected post is written whole: it keeps only its latest look, and leaves out of it each source it corrected (read_skill research-upkeep).`;
 
 export interface SurfaceReportCover {
 	readonly src: string;
@@ -271,23 +271,20 @@ function parseLooks(
 	const latest = new Date(now.getTime() + DAY_MS).toISOString().slice(0, 10);
 	const known = sources === undefined ? undefined : new Map(sources.map((source) => [source.n, source]));
 	const marked = known === undefined ? undefined : markedTexts(report);
-	const seen = new Set<number>();
-	if (!staged && !Array.isArray(value)) return [];
-	const entries = staged ? list(value, "looks", 0, SURFACE_REPORT_SOURCES_MAX) : (value as readonly unknown[]);
-	const one = (entry: unknown, index: number): SurfaceReportLook => {
-		const label = `looks[${index}]`;
-		if (!isPlainObject(entry)) fail(label, 'must be {"n","day","result"}');
+	if (!isPlainObject(value)) {
+		if (staged) fail("looks", 'must be {"YYYY-MM-DD":[one result for every source]}, keyed by the day of the look');
+		return [];
+	}
+	const one = (entry: unknown, day: string, label: string, seen: Set<number>): SurfaceReportLook => {
+		if (!isPlainObject(entry)) fail(label, 'must be {"n","result"}');
 		const n = entry.n;
 		if (typeof n !== "number" || !Number.isInteger(n) || n < 1 || n > SURFACE_REPORT_SOURCE_NUMBER_MAX)
 			fail(`${label}.n`, `must be a whole number from 1 to ${SURFACE_REPORT_SOURCE_NUMBER_MAX}`);
-		if (seen.has(n)) fail(`${label}.n`, `repeats ${n}; a source has one look, its latest`);
-		seen.add(n);
+		if (seen.has(n)) fail(`${label}.n`, `repeats ${n}; a look has one result for a source`);
 		const source = known?.get(n);
 		if (known !== undefined && source === undefined) fail(`${label}.n`, `is ${n}, which is not in sources`);
-		const day = calendarDay(entry.day, `${label}.day`);
-		if (day > latest) fail(`${label}.day`, "is a day that has not come yet");
 		if (source !== undefined && day < source.checked)
-			fail(`${label}.day`, "is before the day the source was checked: a look comes after the first check");
+			fail(label, `is a look of ${day}, before the day source ${n} was checked: a look comes after the first check`);
 		const result = SURFACE_REPORT_LOOK_RESULTS.find((name) => name === entry.result);
 		if (result === undefined) fail(`${label}.result`, `must be one of ${SURFACE_REPORT_LOOK_RESULTS.join(", ")}`);
 		const quotes = result === "moved" || result === "changed";
@@ -297,7 +294,10 @@ function parseLooks(
 		if (result !== "unread" && entry.unread !== undefined)
 			fail(`${label}.unread`, `counts looks that could not read the source, and this one is ${result}`);
 		if (!quotes) {
-			if (result !== "unread") return { n, day, result };
+			if (result !== "unread") {
+				seen.add(n);
+				return { n, day, result };
+			}
 			const unread = entry.unread;
 			if (
 				typeof unread !== "number" ||
@@ -309,6 +309,7 @@ function parseLooks(
 					`${label}.unread`,
 					`must be how many looks in a row could not read the source, from 1 to ${SURFACE_REPORT_LOOK_UNREAD_MAX}`,
 				);
+			seen.add(n);
 			return { n, day, result, unread };
 		}
 		const was = text(entry.was, `${label}.was`, SURFACE_REPORT_LOOK_WORDS_CHARS);
@@ -322,21 +323,63 @@ function parseLooks(
 					`is not in the post: quote the post's own words exactly, from a sentence that carries the mark [${n}] or from that source's "backs"; a corrected post leaves this look out`,
 				);
 		}
+		seen.add(n);
 		return { n, day, result, was, now: says };
 	};
-	if (staged) return entries.map(one);
-	const kept: SurfaceReportLook[] = [];
-	entries.slice(0, SURFACE_REPORT_SOURCES_MAX).forEach((entry, index) => {
-		const taken = new Set(seen);
-		try {
-			kept.push(one(entry, index));
-		} catch (error) {
-			if (!(error instanceof WireValueError)) throw error;
-			seen.clear();
-			for (const n of taken) seen.add(n);
+	const days = Object.keys(value).sort();
+	const kept = new Map<number, SurfaceReportLook>();
+	if (staged) {
+		const listed = days.filter((day) => value[day] !== null);
+		for (const day of days) {
+			calendarDay(day, `looks.${day}`);
+			if (day > latest) fail(`looks.${day}`, "is a day that has not come yet");
 		}
-	});
-	return kept;
+		if (listed.length !== 1)
+			fail(
+				"looks",
+				listed.length === 0
+					? "holds no look: give the day of the look its list of results"
+					: `holds the looks of ${listed.join(" and ")}: a look saves one day, and a post written whole keeps only its latest`,
+			);
+		const day = listed[0] as string;
+		for (const cleared of days) {
+			if (cleared === day) continue;
+			if (known !== undefined) fail(`looks.${cleared}`, "is null in a post written whole: leave the day out");
+			if (cleared > day)
+				fail(
+					`looks.${cleared}`,
+					`is cleared by the look of ${day}, which is older: a look clears only days before its own`,
+				);
+		}
+		const seen = new Set<number>();
+		list(value[day], `looks.${day}`, 0, SURFACE_REPORT_SOURCES_MAX).forEach((entry, index) => {
+			const look = one(entry, day, `looks.${day}[${index}]`, seen);
+			kept.set(look.n, look);
+		});
+	} else {
+		for (const day of days) {
+			const entries = value[day];
+			if (!CALENDAR_DAY.test(day) || day > latest || !Array.isArray(entries)) continue;
+			const seen = new Set<number>();
+			entries.slice(0, SURFACE_REPORT_SOURCES_MAX).forEach((entry, index) => {
+				try {
+					const look = one(entry, day, `looks.${day}[${index}]`, seen);
+					kept.set(look.n, look);
+				} catch (error) {
+					if (!(error instanceof WireValueError)) throw error;
+				}
+			});
+		}
+	}
+	return [...kept.values()].sort((a, b) => a.n - b.n);
+}
+
+export function surfaceReportLookDays(report: unknown): string[] {
+	const looks = isPlainObject(report) ? report.looks : undefined;
+	if (!isPlainObject(looks)) return [];
+	return Object.keys(looks)
+		.filter((day) => CALENDAR_DAY.test(day) && Array.isArray(looks[day]))
+		.sort();
 }
 
 function checkSourceMarks(value: unknown, label: string, known: ReadonlySet<number>): void {
