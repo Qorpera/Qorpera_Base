@@ -2016,7 +2016,7 @@ export async function checkStagedSurfaceWhys(
 	const written = new Map<string, string | undefined>();
 	const deleted = new Set<string>();
 	for (const op of ops) {
-		const key = relative(op.path).toLowerCase();
+		const key = relative(op.path);
 		if (op.op === "delete") {
 			written.delete(key);
 			deleted.add(key);
@@ -2045,13 +2045,13 @@ export async function checkStagedSurfaceWhys(
 			throw error;
 		}
 		for (const pointer of pointers) {
-			const key = pointer.post.toLowerCase();
+			const key = pointer.post;
 			if (!problems.has(key)) {
 				const staged = written.get(key);
 				let problem: string | undefined;
 				if (deleted.has(key)) problem = "this same change deletes";
 				else if (staged !== undefined) problem = whyPostProblem(staged);
-				else if (read && !written.has(key)) problem = whyPostProblem(await read(pointer.post, signal));
+				else if (read) problem = whyPostProblem(await read(key, signal));
 				problems.set(key, problem);
 			}
 			const problem = problems.get(key);

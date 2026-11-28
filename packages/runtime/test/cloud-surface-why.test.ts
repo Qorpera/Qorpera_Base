@@ -1,8 +1,13 @@
-import { type StudioPatchOp, SURFACE_LAYOUT_SCHEMA, SURFACE_WHY_FORMAT } from "@qorpera/contracts";
+import { type JsonValue, type StudioPatchOp, SURFACE_LAYOUT_SCHEMA, SURFACE_WHY_FORMAT } from "@qorpera/contracts";
 import { describe, expect, it, vi } from "vitest";
+import type { CloudNativeToolIdentity } from "../src/cloud-native-tool-authority.ts";
+import type { CloudToolContext } from "../src/cloud-native-tool-boundary.ts";
+import type { CloudNativeToolOperations } from "../src/cloud-native-tool-operations.ts";
 import { PLATFORM_SKILL_FILES } from "../src/cloud-platform-skills.ts";
 import { PLATFORM_UPDATES } from "../src/cloud-platform-updates.ts";
+import { prepareSurfaceCodingWorkspace } from "../src/cloud-surface-coding-tools.ts";
 import { renderStudioPreviewHtml, type StudioInspectSnapshot } from "../src/cloud-surface-inspect-tool.ts";
+import { createComposeSurfaceLayoutTool } from "../src/cloud-surface-layout-tool.ts";
 import {
 	checkStagedSurfaceDeliverables,
 	checkStagedSurfaceLayout,
@@ -173,6 +178,23 @@ describe("staging a number that points to its post", () => {
 		).rejects.toThrow(`names ${POST_PATH}, which this same change deletes`);
 	});
 
+	it("reads the post in the folder when the same change only merges into it, and matches its path exactly", async () => {
+		const merged: StudioPatchOp = { op: "merge_json", path: POST_PATH, patch: { subtitle: "A newer line." } };
+		await expect(
+			checkStagedSurfaceWhys([write("layout.json", layout), merged], page({ [POST_PATH]: post }), signal),
+		).resolves.toBeUndefined();
+		await expect(checkStagedSurfaceWhys([write("layout.json", layout), merged], page({}), signal)).rejects.toThrow(
+			`names ${POST_PATH}, which is not in this folder`,
+		);
+		await expect(
+			checkStagedSurfaceWhys(
+				[write("layout.json", layout), write("Posts/Bell-Casting.report.json", post)],
+				page({}),
+				signal,
+			),
+		).rejects.toThrow(`names ${POST_PATH}, which is not in this folder`);
+	});
+
 	it("reads a pointer in a merge, and in any staged data file", async () => {
 		const merge: StudioPatchOp = {
 			op: "merge_json",
@@ -224,6 +246,146 @@ describe("staging a number that points to its post", () => {
 	});
 });
 
+describe("the layout tool and a coding machine", () => {
+	const context: CloudToolContext = {
+		callId: "call-1",
+		companyId: "11111111-1111-4111-8111-111111111111",
+		runId: "22222222-2222-4222-8222-222222222222",
+		argumentSha256: "0".repeat(64),
+		signal,
+	};
+	const pointFigure: JsonValue = {
+		operations: [
+			{ op: "add_tab", tab: { id: "money", title: "Money", blocks: [] } },
+			{
+				op: "add_block",
+				tabId: "money",
+				block: {
+					type: "facts",
+					id: "costs",
+					items: [{ label: "Casting for one bell", from: { value: "Not quoted yet" }, why: WHY }],
+				},
+			},
+		],
+	};
+
+	it("refuse a pointer the layout tool composes to a post that is not there", async () => {
+		const compose = (files: Record<string, string>) => {
+			const stageSurfacePatch = vi.fn(async () => ({ changeId: "c".repeat(8), seq: 1, openChangeCount: 1 }));
+			const tool = createComposeSurfaceLayoutTool({
+				sessionId: "44444444-4444-4444-8444-444444444444",
+				starter: "custom",
+				readCurrentLayoutText: async () => null,
+				surfacePatch: { stageSurfacePatch },
+				staging: page(files),
+			});
+			return { tool, stageSurfacePatch };
+		};
+		const missing = compose({});
+		await expect(missing.tool.execute(pointFigure, context)).rejects.toThrow(
+			`layout.json points a figure to a post that would not open: tabs[2].blocks[0].items[0].why names ${POST_PATH}, which is not in this folder`,
+		);
+		expect(missing.stageSurfacePatch).not.toHaveBeenCalled();
+		const plain = compose({ [POST_PATH]: plainReport });
+		await expect(plain.tool.execute(pointFigure, context)).rejects.toThrow("which names no question");
+		expect(plain.stageSurfacePatch).not.toHaveBeenCalled();
+		const there = compose({ [POST_PATH]: post });
+		await expect(there.tool.execute(pointFigure, context)).resolves.toMatchObject({ kind: "text" });
+		expect(there.stageSurfacePatch).toHaveBeenCalledTimes(1);
+	});
+
+	it("read the folder on a coding machine, for a staged file and for a composed layout", async () => {
+		const identity: CloudNativeToolIdentity = {
+			companyId: context.companyId,
+			environmentId: "77777777-7777-4777-8777-777777777777",
+			runId: context.runId,
+			jobId: "88888888-8888-4888-8888-888888888881",
+			runnerId: "88888888-8888-4888-8888-888888888882",
+			assignmentId: "88888888-8888-4888-8888-888888888883",
+			leaseId: "88888888-8888-4888-8888-888888888884",
+			computeIdentityId: "88888888-8888-4888-8888-888888888885",
+			staffAgentId: "66666666-6666-4666-8666-666666666666",
+			staffVersion: 1,
+			sessionId: null,
+			requesterUserId: "88888888-8888-4888-8888-888888888886",
+			sponsorUserId: null,
+			sponsorBindingId: "88888888-8888-4888-8888-888888888887",
+			sponsorVersion: 1,
+			providerConnectionId: "88888888-8888-4888-8888-888888888888",
+			providerConnectionVersion: 1,
+			audienceKind: "company",
+			audienceUserId: null,
+			runtimeBundleId: "88888888-8888-4888-8888-888888888889",
+			runtimeBundleSha256: "a".repeat(64),
+			reasoningEffort: "medium",
+			reasoningPolicySha256: "b".repeat(64),
+			provider: "openai",
+			nativeHarness: "codex-cli",
+			model: "gpt-5.4",
+		};
+		const operations = {} as unknown as CloudNativeToolOperations;
+		const tools = async (files: Record<string, string>) => {
+			const stageSurfacePatch = vi.fn(async () => ({ changeId: "c".repeat(8), seq: 1, openChangeCount: 1 }));
+			const folder = {
+				list: vi.fn(async () => ({ entries: [] })),
+				readRange: vi.fn(),
+				readText: vi.fn(async (path: string) => files[path] ?? null),
+				read: vi.fn(async () => ({ asOfSeq: 1, entry: null })),
+			} as unknown as Parameters<typeof prepareSurfaceCodingWorkspace>[0]["folder"];
+			const prepared = await prepareSurfaceCodingWorkspace({
+				workspaceKind: "surface_folder",
+				folder,
+				surfaceSession: {
+					sessionId: "44444444-4444-4444-8444-444444444444",
+					surfaceSlug: "strategy",
+					surfaceTitle: "Strategy",
+					surfaceKind: "strategy",
+					surfaceIcon: "figure:lighthouse",
+					surfaceIsGlobal: false,
+					surfaceArchetype: "studio",
+					folderRoot: "surfaces/strategy",
+					briefMarkdown: null,
+					fullPrompt: "Work on the page.",
+					stageSurfacePatch,
+				} as unknown as Parameters<typeof prepareSurfaceCodingWorkspace>[0]["surfaceSession"],
+				isClaudeTurn: false,
+				newDisk: false,
+				signal,
+			});
+			const built = prepared.buildTools(identity, operations);
+			const named = (name: string) => {
+				const tool = built.find((item) => item.name === name);
+				if (!tool) throw new Error(`no ${name} tool`);
+				return tool;
+			};
+			return { stage: named("stage_surface_patch"), compose: named("compose_surface_layout"), stageSurfacePatch };
+		};
+		const stageArgs = {
+			title: "Point the casting cost",
+			summary: "The casting cost names its post.",
+			ops: [{ op: "write_text", path: "economics.json", content: economics(WHY) }],
+		};
+		const empty = await tools({});
+		await expect(
+			Promise.resolve(empty.stage.parseArguments(stageArgs)).then((parsed) =>
+				empty.stage.prepare?.(parsed, context),
+			),
+		).rejects.toThrow(`inputs[0].why names ${POST_PATH}, which is not in this folder`);
+		await expect(empty.compose.execute(pointFigure, context)).rejects.toThrow(
+			`items[0].why names ${POST_PATH}, which is not in this folder`,
+		);
+		expect(empty.stageSurfacePatch).not.toHaveBeenCalled();
+
+		const filled = await tools({ [`surfaces/strategy/${POST_PATH}`]: post });
+		await expect(
+			Promise.resolve(filled.stage.parseArguments(stageArgs)).then((parsed) =>
+				filled.stage.prepare?.(parsed, context),
+			),
+		).resolves.toBeDefined();
+		await expect(filled.compose.execute(pointFigure, context)).resolves.toMatchObject({ kind: "text" });
+	});
+});
+
 describe("the audit's view of numbers and their posts", () => {
 	const audit = (files: Record<string, string>): readonly string[] => {
 		const snapshot: StudioInspectSnapshot = {
@@ -260,6 +422,25 @@ describe("the audit's view of numbers and their posts", () => {
 		expect(
 			audit({ "layout.json": layoutWithoutPointers, "economics.json": economics("post:economics.json") }),
 		).toEqual(["economics.json: inputs[0].why must name a *.report.json; no Why shows for it."]);
+	});
+
+	it("warns when a library is on the page and its match leaves the post out", () => {
+		const narrow = JSON.stringify({
+			schema: SURFACE_LAYOUT_SCHEMA,
+			tabs: [
+				{ id: "money", title: "Money", blocks: [{ type: "economics", id: "model", from: "economics.json" }] },
+				{
+					id: "research",
+					title: "Research",
+					blocks: [{ type: "library", id: "library", match: "notes/*.report.json" }],
+				},
+			],
+		});
+		expect(audit({ "layout.json": narrow, [POST_PATH]: post, "economics.json": economics(WHY) })).toEqual([
+			`A figure in economics.json names ${POST_PATH} as its why, and no library on this page holds that post: no Why shows.`,
+		]);
+		const wide = narrow.replace("notes/*.report.json", "posts/*.report.json");
+		expect(audit({ "layout.json": wide, [POST_PATH]: post, "economics.json": economics(WHY) })).toEqual([]);
 	});
 
 	it("warns about a post whose changes no figure points to", () => {

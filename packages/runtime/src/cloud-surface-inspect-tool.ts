@@ -1874,9 +1874,16 @@ export function studioWhyWarnings(snapshot: StudioInspectSnapshot, layout: Surfa
 			);
 		}
 	}
-	const library = layout.tabs.some((tab) =>
-		tab.blocks.some((node) => (node.type === "row" ? node.blocks : [node]).some((block) => block.type === "library")),
+	const blocks = layout.tabs.flatMap((tab) =>
+		tab.blocks.flatMap((node) => (node.type === "row" ? node.blocks : [node])),
 	);
+	const libraries = blocks.flatMap((block) => (block.type === "library" ? [block.match] : []));
+	const apart = blocks.flatMap((block) => (block.type === "module" ? [`${block.from}/`] : []));
+	const held = (post: string): boolean =>
+		!apart.some((folder) => post.startsWith(folder)) &&
+		libraries.some((match) =>
+			match.startsWith("/") ? surfaceGlobMatches(match, `/${root}${post}`) : surfaceGlobMatches(match, post),
+		);
 	for (const [post, file] of named) {
 		const known = posts.get(post);
 		if (!known)
@@ -1887,8 +1894,12 @@ export function studioWhyWarnings(snapshot: StudioInspectSnapshot, layout: Surfa
 			warnings.push(
 				`A figure in ${file} names ${post} as its why, and that report names no question: no Why shows.`,
 			);
+		else if (libraries.length > 0 && !held(post))
+			warnings.push(
+				`A figure in ${file} names ${post} as its why, and no library on this page holds that post: no Why shows.`,
+			);
 	}
-	if (named.size > 0 && !library)
+	if (named.size > 0 && libraries.length === 0)
 		warnings.push(
 			"Figures name posts as their why, and this page has no library block: no Why shows until one holds the posts.",
 		);

@@ -26,7 +26,12 @@ import {
 	relayControlRefusal,
 } from "./cloud-native-tool-boundary.ts";
 import type { CloudRuntimeToolOperation } from "./cloud-runtime-observability.ts";
-import type { SurfacePatchSessionTracker, SurfacePatchToolPort } from "./cloud-surface-tools.ts";
+import {
+	checkStagedSurfaceWhys,
+	type SurfaceLayoutStaging,
+	type SurfacePatchSessionTracker,
+	type SurfacePatchToolPort,
+} from "./cloud-surface-tools.ts";
 
 export const STUDIO_COMPOSE_LAYOUT_SCHEMA = "qorpera.studio-compose-layout/v1";
 
@@ -38,6 +43,7 @@ export interface ComposeSurfaceLayoutToolOptions {
 	readonly readCurrentLayoutText: (signal: AbortSignal) => Promise<string | null>;
 	readonly surfacePatch: SurfacePatchToolPort;
 	readonly patchTracker?: SurfacePatchSessionTracker;
+	readonly staging?: SurfaceLayoutStaging | undefined;
 }
 
 type LayoutOperation =
@@ -614,6 +620,7 @@ export function createComposeSurfaceLayoutTool(options: ComposeSurfaceLayoutTool
 			const nextLayout = applyOperations(baseLayout, args.operations);
 			const formatted = `${JSON.stringify(nextLayout, null, "\t")}\n`;
 			const ops = [{ op: "write_text" as const, path: SURFACE_LAYOUT_PATH, content: formatted }];
+			if (options.staging) await checkStagedSurfaceWhys(ops, options.staging, context.signal);
 			let staged: { readonly changeId: string; readonly seq: number; readonly updated?: boolean };
 			try {
 				staged = await options.surfacePatch.stageSurfacePatch(

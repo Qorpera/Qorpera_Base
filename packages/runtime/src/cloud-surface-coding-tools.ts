@@ -556,6 +556,7 @@ export async function prepareSurfaceCodingWorkspace(options: {
 						MAX_STAGED_LAYOUT_READ_BYTES,
 						readSignal,
 					),
+				readText: readStudioText,
 			}
 		: undefined;
 	const hasMakePicture =
@@ -712,6 +713,7 @@ export async function prepareSurfaceCodingWorkspace(options: {
 								readCurrentLayoutText: readCurrentLayoutTextStrict,
 								surfacePatch: trackedSurfacePatch,
 								patchTracker,
+								staging: layoutStaging,
 							}),
 						]
 					: [];
