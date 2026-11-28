@@ -446,6 +446,16 @@ a.surface-address-row:hover { text-decoration: none; }
 .surface-publish > .surface-publish-no:hover:not(:disabled) { color: var(--text); }
 .surface-publish > :is(.surface-publish-yes, .surface-publish-no):disabled { opacity: 0.5; }
 .surface-publish :is(.surface-publish-yes, .surface-publish-no) .icon { width: 13px; height: 13px; }
+@container (max-width: 56em) {
+	.surface-toggle > button { padding: 0 11px; }
+	.surface-toggle[data-toggle="device"] > button { padding: 0 9px; }
+	.surface-pill-divider { margin: 0 8px; }
+	.surface-pill > .surface-pill-address { max-width: 150px; padding: 0 9px; }
+	.surface-pill > :is(.surface-pill-address, .surface-publish) + .surface-pill-divider { margin-left: 4px; }
+	.surface-pill > .surface-zoom + .surface-pill-divider { margin-left: 4px; }
+	.surface-pill > .surface-pill-divider:has(+ .surface-zoom) { margin-right: 4px; }
+	.surface-pill > .surface-pill-divider:has(+ :is(.surface-publish, .surface-hide-panels)) { margin-right: 4px; }
+}
 @container (max-width: 40em) {
 	.surface-toggle > button { padding: 0 10px; font-size: 12.5px; }
 	.surface-toggle[data-toggle="device"] > button { padding: 0 7px; }

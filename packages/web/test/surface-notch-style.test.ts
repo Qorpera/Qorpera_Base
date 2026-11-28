@@ -43,6 +43,16 @@ describe("surface notch track spacing", () => {
 		).toContain("margin-left: 6px");
 	});
 
+	it("compacts pill address, toggles, and dividers at medium container widths before the 40em breakpoint", () => {
+		const medium = containerBlock("max-width: 56em");
+		expect(declarations(".surface-pill > .surface-pill-address", medium)).toContain("max-width: 150px");
+		expect(declarations(".surface-pill-divider", medium)).toContain("margin: 0 8px");
+		expect(declarations(".surface-toggle > button", medium)).toContain("padding: 0 11px");
+		expect(surfacesCss.indexOf("@container (max-width: 56em)")).toBeLessThan(
+			surfacesCss.indexOf("@container (max-width: 40em)"),
+		);
+	});
+
 	it("tightens Publish and Hide-panels divider margins at narrow container widths without overlap", () => {
 		const narrow = containerBlock("max-width: 40em");
 		expect(
