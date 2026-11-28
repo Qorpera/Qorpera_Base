@@ -3,6 +3,7 @@ use qorpera_app_host::driver::{
 };
 use qorpera_app_host::lifecycle::AppLifecycleManager;
 use qorpera_app_host::logs::LogRingBuffer;
+use qorpera_app_host::oci::{cleanup_stale_staging_dirs, encode_basic_auth_header, OciImportConfig};
 use qorpera_app_host::reaper::spawn_idle_reaper;
 use qorpera_app_host::server::AppHostServer;
 use std::env;
@@ -60,7 +61,61 @@ async fn async_main() {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(DEFAULT_LXD_SOCKET_PATH));
-        Arc::new(LxdAppDriver::with_socket_path(project, profile, bind_ip, socket_path))
+        let oci_import_enabled = !matches!(
+            env::var("QORPERA_APP_HOST_OCI_IMPORT")
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some("0" | "false" | "FALSE" | "no")
+        );
+        let mut lxd = LxdAppDriver::with_socket_path(project, profile, bind_ip, socket_path);
+        if oci_import_enabled {
+            let defaults = OciImportConfig::default();
+            let staging_dir = env::var("QORPERA_APP_HOST_STAGING_DIR")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or(defaults.staging_dir);
+            let init_binary_path = env::var("QORPERA_APP_HOST_OCI_INIT_PATH")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or(defaults.init_binary_path);
+            let registry_auth_header = match env::var("QORPERA_APP_HOST_REGISTRY_AUTH_FILE")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+            {
+                Some(path) => {
+                    let raw = std::fs::read_to_string(&path).unwrap_or_else(|err| {
+                        eprintln!(
+                            "qorpera-app-host: failed to read QORPERA_APP_HOST_REGISTRY_AUTH_FILE ({path}): {err}"
+                        );
+                        std::process::exit(1);
+                    });
+                    match encode_basic_auth_header(&raw) {
+                        Some(header) => Some(header),
+                        None => {
+                            eprintln!(
+                                "qorpera-app-host: invalid QORPERA_APP_HOST_REGISTRY_AUTH_FILE ({path}): expected user:password"
+                            );
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                None => None,
+            };
+            let sweep_dir = staging_dir.clone();
+            let _ = tokio::task::spawn_blocking(move || cleanup_stale_staging_dirs(&sweep_dir)).await;
+            lxd = lxd.with_oci_import(OciImportConfig {
+                staging_dir,
+                init_binary_path,
+                registry_auth_header,
+            });
+        }
+        Arc::new(lxd)
     };
 
     let health_timeout_ms: u64 = env::var("QORPERA_APP_HOST_HEALTH_TIMEOUT_MS")

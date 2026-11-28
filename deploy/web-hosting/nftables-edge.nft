@@ -58,6 +58,7 @@ table inet qorpera_web_apps_egress {
 	chain input {
 		type filter hook input priority filter; policy accept;
 		iifname "qweb0" ct state established,related accept
+		iifname "qweb0" ip daddr . tcp dport @company_data_endpoints accept
 		iifname "qweb0" udp dport { 53, 67 } accept
 		iifname "qweb0" tcp dport 53 accept
 		iifname "qweb0" drop

@@ -1,4 +1,5 @@
 use crate::logs::LogRingBuffer;
+use crate::oci::{ensure_oci_image_imported, gc_unused_oci_images, OciImportConfig, OciImportLocks};
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full, Limited};
@@ -834,6 +835,8 @@ pub struct LxdAppDriver {
     pub bind_ip: String,
     pub socket_path: PathBuf,
     pub oci_registry_scheme: Option<String>,
+    pub oci_import: Option<OciImportConfig>,
+    oci_locks: Arc<OciImportLocks>,
 }
 
 impl LxdAppDriver {
@@ -858,7 +861,18 @@ impl LxdAppDriver {
             bind_ip,
             socket_path,
             oci_registry_scheme: None,
+            oci_import: None,
+            oci_locks: Arc::new(OciImportLocks::new()),
         }
+    }
+
+    pub fn with_oci_import(mut self, config: OciImportConfig) -> Self {
+        self.oci_import = Some(config);
+        self
+    }
+
+    pub fn oci_locks(&self) -> &OciImportLocks {
+        &self.oci_locks
     }
 
     pub fn container_name(deployment_id: &str) -> String {
@@ -884,8 +898,11 @@ impl AppRuntimeDriver for LxdAppDriver {
         let project = self.project.clone();
         let profile = self.egress_profile.clone();
         let bind_ip = self.bind_ip.clone();
-        let client = LxdUnixClient::new(self.socket_path.clone());
+        let socket_path = self.socket_path.clone();
+        let client = LxdUnixClient::new(socket_path.clone());
         let oci_scheme = self.oci_registry_scheme.clone();
+        let oci_import = self.oci_import.clone();
+        let oci_locks = Arc::clone(&self.oci_locks);
         Box::pin(async move {
             let image = spec
                 .oci_image_ref
@@ -914,15 +931,48 @@ impl AppRuntimeDriver for LxdAppDriver {
                         serde_json::json!(spec.pids_limit.to_string()),
                     );
                     config.insert("boot.autostart".to_string(), serde_json::json!("false"));
-                    config.insert(
-                        "environment.PORT".to_string(),
-                        serde_json::json!(spec.port.to_string()),
-                    );
                     for (k, v) in &spec.env {
                         if is_safe_env_key(k) {
                             config.insert(format!("environment.{k}"), serde_json::json!(v));
                         }
                     }
+                    config.insert(
+                        "environment.PORT".to_string(),
+                        serde_json::json!(spec.port.to_string()),
+                    );
+
+                    let raw_source = parse_lxd_image_source(&image, oci_scheme.as_deref());
+                    let mut _fp_pin = None;
+                    let resolved_source = if let Some(ref import_cfg) = oci_import {
+                        if raw_source.get("protocol").and_then(|v| v.as_str()) == Some("oci") {
+                            let server = raw_source
+                                .get("server")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default();
+                            let alias = raw_source
+                                .get("alias")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default();
+                            let (fp, pin) = ensure_oci_image_imported(
+                                &socket_path,
+                                &project,
+                                server,
+                                alias,
+                                import_cfg,
+                                &oci_locks,
+                            )
+                            .await?;
+                            _fp_pin = Some(pin);
+                            serde_json::json!({
+                                "type": "image",
+                                "fingerprint": fp,
+                            })
+                        } else {
+                            raw_source
+                        }
+                    } else {
+                        raw_source
+                    };
 
                     let create_payload = serde_json::json!({
                         "name": cname,
@@ -936,7 +986,7 @@ impl AppRuntimeDriver for LxdAppDriver {
                                 "connect": format!("tcp:127.0.0.1:{}", spec.port),
                             }
                         },
-                        "source": parse_lxd_image_source(&image, oci_scheme.as_deref()),
+                        "source": resolved_source,
                     });
                     client
                         .create_instance(&project, create_payload, LXD_CREATE_WAIT_SECS)
@@ -1049,15 +1099,22 @@ impl AppRuntimeDriver for LxdAppDriver {
 
     fn delete(&self, deployment_id: &str) -> BoxFuture<'_, Result<(), String>> {
         let project = self.project.clone();
-        let client = LxdUnixClient::new(self.socket_path.clone());
+        let socket_path = self.socket_path.clone();
+        let client = LxdUnixClient::new(socket_path.clone());
         let cname = Self::container_name(deployment_id);
+        let run_oci_gc = self.oci_import.is_some();
+        let oci_locks = Arc::clone(&self.oci_locks);
         Box::pin(async move {
             client
                 .set_instance_state(&project, &cname, "stop", true, LXD_FREEZE_WAIT_SECS)
                 .await?;
             client
                 .delete_instance(&project, &cname, LXD_STATE_WAIT_SECS)
-                .await
+                .await?;
+            if run_oci_gc {
+                let _ = gc_unused_oci_images(&socket_path, &project, &oci_locks).await;
+            }
+            Ok(())
         })
     }
 
