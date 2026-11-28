@@ -745,7 +745,7 @@ export function planScript(steps, { cores = null, stepWorkers = true, failFast =
 		]),
 		'report() { echo "== changed: ${names[$1]}"; cat "$out/$1.log"; if [ "${code[$1]}" = 0 ]; then echo "== changed: ${names[$1]} passed in ${seconds[$1]} s"; else echo "== changed: ${names[$1]} FAILED after ${seconds[$1]} s"; failed="$failed ${names[$1]}"; fi; }',
 		...ENDS_TREES,
-		'run_alone() { local from; from=$(date +%s); "alone_$1" >"$out/$1.log" 2>&1 & within $! "${limits[$1]}" "$2"; code[$1]=$?; [ -z "$late" ] || slow "${names[$1]}" "$late" "${limits[$1]}" >>"$out/$1.log"; seconds[$1]=$(( $(date +%s) - from )); }',
+		'run_alone() { local from; from=$(date +%s); "alone_$1" >"$out/$1.log" 2>&1 & within $! "${limits[$1]}" "$2"; code[$1]=$?; seconds[$1]=$(( $(date +%s) - from )); [ -z "$late" ] || { slow "${names[$1]}" "$late" "${limits[$1]}" >>"$out/$1.log"; over[$1]=1; }; }',
 		...concurrentReadOnly.map(
 			({ i }) => `( run_alone ${i} ""; echo "\${code[${i}]} \${seconds[${i}]}" >"$out/${i}.end" ) & ro_pid_${i}=$!`,
 		),
@@ -754,7 +754,7 @@ export function planScript(steps, { cores = null, stepWorkers = true, failFast =
 		),
 		...serialAloneEntries.map(({ step, i }) => {
 			const run = `run_alone ${i} run`;
-			if (!failFast) return `${run}${step.commands.length ? "" : `; report ${i}`}`;
+			if (!failFast) return `${run}; ${step.commands.length ? `[ -z "\${over[${i}]-}" ] || ` : ""}report ${i}`;
 			// A failed alone part fails its step at once. A step with a rest whose alone part did not run is stopped
 			// with the steps not started (stop).
 			return step.commands.length
@@ -783,6 +783,7 @@ export function planScript(steps, { cores = null, stepWorkers = true, failFast =
 			: []),
 		// The runner user's tasks count against its 512-task limit (run-on-node.mjs RUNNERS): the run reports its peak.
 		`pending="${rest.join(" ")}"; running=""; used=0; tick=0; tasks=0; least=""`,
+		'left=""; for i in $pending; do [ -n "${over[i]-}" ] || left="$left $i"; done; pending=$left',
 		`budget=${limit}; [ -n "\${QORPERA_RUN_CORES_FILE:-}" ] && budget=100; top=0; most=0; told=""; at=0`,
 		`tell() { local steps=($running) now; now="$used \${#steps[@]} $at"; [ -n "\${QORPERA_RUN_CORES_FILE:-}" ] && [ "$now" != "$told" ] && { echo "$now" >${USING}.tmp && mv -f ${USING}.tmp ${USING}; told=$now; }; }`,
 		`[ -n "\${QORPERA_RUN_CORES_FILE:-}" ] && : >${SIDE_BY_SIDE}`,

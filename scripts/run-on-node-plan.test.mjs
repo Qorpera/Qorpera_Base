@@ -769,6 +769,27 @@ describe("a step's time limit", { concurrency: true }, () => {
 				assert.equal(readFileSync(join(cwd, ".run-on-node-status"), "utf8"), "failed_steps=lint\n");
 			}));
 
+	test("side by side: a step whose alone part was stopped past its limit is reported once and never starts its rest", () =>
+		inRunDirectory(async (cwd) => {
+			const steps = [
+				{ name: "web", commands: ["touch rest-started; echo web-rest"], alone: ["echo web-alone; sleep 600 & echo $! >child.pid; wait"], limitSeconds: 1, seconds: 100 },
+				{ name: "other", commands: ["echo other-ran"], alone: ["echo other-alone"], seconds: 50 },
+			];
+			const script = planScript(steps, { cores: 2 });
+			assert.match(script, /^pending="0 1";/m);
+			const result = await bash(script, { cwd, env: env() });
+			assert.equal(result.status, 1, `${result.stdout}\n${result.stderr}`);
+			assert.match(result.stdout, /^== changed: web\nweb-alone\n== changed: web: stopped after \d+ s for taking too long \(its limit is 1 s\)\n== changed: web FAILED after \d+ s\n/);
+			assert.equal(result.stdout.match(/stopped after/g).length, 1, result.stdout);
+			assert.equal(result.stdout.match(/^== changed: web$/gm).length, 1, result.stdout);
+			assert.doesNotMatch(result.stdout, /web-rest/);
+			assert.equal(existsSync(join(cwd, "rest-started")), false);
+			assert.ok(gone(Number(readFileSync(join(cwd, "child.pid"), "utf8"))));
+			assert.match(result.stdout, /== changed: other\nother-alone\nother-ran\n== changed: other passed in \d+ s\n/);
+			assert.match(result.stdout, /== changed: failed: web\n$/);
+			assert.equal(readFileSync(join(cwd, ".run-on-node-status"), "utf8"), "failed_steps=web\n");
+		}));
+
 	test("side by side: a step's limit covers its alone part and its rest together", () =>
 		inRunDirectory(async (cwd) => {
 			const steps = [{ name: "half", commands: ["echo half-rest; sleep 600"], alone: ["sleep 2.2"], limitSeconds: 3 }];
