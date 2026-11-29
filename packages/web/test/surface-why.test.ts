@@ -3,7 +3,7 @@ import { type StudioPatchOp, SURFACE_LAYOUT_SCHEMA, type SurfaceSummary } from "
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SurfaceStudioView } from "../src/app/views/surface-studio-view.ts";
 import { setLanguagePreference } from "../src/ui/preferences.ts";
-import { CHANGES, change, fakeClient, session, storeWith, summary, workspace } from "./surface-fixtures.ts";
+import { CHANGES, change, fakeClient, SESSION, session, storeWith, summary, workspace } from "./surface-fixtures.ts";
 
 const ROOT = "surfaces/strategy";
 const CASTING = "post:posts/bell-casting.report.json";
@@ -129,7 +129,10 @@ async function open(baseFiles: Readonly<Record<string, string>>, ops?: readonly 
 	);
 	await store.load();
 	await store.openSurface(surface.slug);
-	if (ops) store.setStudioPatch(CHANGES[0], ops);
+	if (ops) {
+		store.setStudioPatch(CHANGES[0], ops);
+		store.openDrawer(surface.id, SESSION);
+	}
 	const view = new SurfaceStudioView({
 		store,
 		surface,

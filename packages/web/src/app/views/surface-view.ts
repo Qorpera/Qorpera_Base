@@ -1421,12 +1421,10 @@ export class SurfaceView {
 			);
 		const panelOpen = store.isPreviewPanelOpen(surface.id);
 		const openWorkCount =
-			plainSessions.reduce((sum, session) => sum + session.changes.filter(isOpenChange).length, 0) +
-			explorations.length;
+			plainSessions.filter((session) => session.changes.some(isOpenChange)).length + explorations.length;
 		const hasAgents = explorations.length + plainSessions.length > 0;
 		const reportMode = state.mode === "report" && look.kind !== "report" && surfaceHasDeliverables(state, surface.id);
 		const effectiveMode: SurfacePreviewMode = state.mode === "live" ? "live" : reportMode ? "report" : "preview";
-		const shownCount = effectiveMode === "preview" ? store.shownPreviewChangeCount(surface.id) : 0;
 		const showViewportSplit = supportsViewportSplit(surface, look);
 		const live = surface.archetype === "live_build";
 		const mobileApp = look.kind === "mobile_app";
@@ -1482,7 +1480,6 @@ export class SurfaceView {
 			studioHasChanges,
 			panelOpen,
 			openWorkCount,
-			shownCount,
 			hasAgents,
 			Boolean(state.busy[`publish:${surface.id}`]),
 			surface.publishStatus ?? "idle",
@@ -1548,7 +1545,7 @@ export class SurfaceView {
 						"mode",
 						t("What the surface shows"),
 						modeSegment("live", t("Live"), t("What visitors see right now")),
-						modeSegment("preview", t("Preview"), t("Base with the changes you have turned on")),
+						modeSegment("preview", t("Preview"), t("Base with the session you have open")),
 					),
 				);
 			} else if (studioHasChanges || (surface.archetype === "studio" && state.mode === "report")) {
@@ -1557,7 +1554,7 @@ export class SurfaceView {
 						"mode",
 						t("What the surface shows"),
 						modeSegment("live", t("Base"), t("Saved studio files without open changes")),
-						modeSegment("preview", t("Preview"), t("Base with the changes you have turned on")),
+						modeSegment("preview", t("Preview"), t("Base with the session you have open")),
 					),
 				);
 			}
@@ -1761,8 +1758,7 @@ export class SurfaceView {
 				: effectiveMode === "report"
 					? t("Notes")
 					: t("Preview");
-		const notchCount =
-			effectiveMode === "preview" ? shownCount : site === "live" && count > 0 ? count : openWorkCount;
+		const notchCount = effectiveMode !== "preview" && site === "live" && count > 0 ? count : 0;
 		this.#notchPill.replaceChildren(
 			h("span", { class: "surface-notch-label" }, notchLabel),
 			...(showWebsiteZoom && websiteZoom !== DEFAULT_SURFACE_ZOOM

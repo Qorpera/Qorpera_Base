@@ -12,6 +12,7 @@ import {
 	change,
 	fakeClient,
 	folderContents,
+	SESSION,
 	session,
 	storeWith,
 	summary,
@@ -83,7 +84,10 @@ async function open(
 	);
 	await store.load();
 	await store.openSurface(surface.slug);
-	if (options.ops) store.setStudioPatch(CHANGES[0], options.ops);
+	if (options.ops) {
+		store.setStudioPatch(CHANGES[0], options.ops);
+		store.openDrawer(surface.id, SESSION);
+	}
 	const view = new SurfaceStudioView({ store, surface, signal: new AbortController().signal, baseFiles });
 	document.body.append(view.el);
 	const tab = (id: string) =>
@@ -183,7 +187,7 @@ describe("Product studio on the layout renderer", () => {
 		store.dispose();
 	});
 
-	it("marks only what a waiting change touched, block by block, and nothing once it is hidden", async () => {
+	it("marks only what a waiting change touched, block by block, and nothing once its session is closed", async () => {
 		const files = {
 			...productFiles(),
 			[`${ROOT}/specs.json`]: JSON.stringify({
@@ -191,7 +195,7 @@ describe("Product studio on the layout renderer", () => {
 				model: { kind: "device", dimensions: "20 cm", layers: [] },
 			}),
 		};
-		const { view, tab, store, surface } = await open(files, {
+		const { view, tab, store } = await open(files, {
 			ops: [
 				{
 					op: "merge_json",
@@ -256,7 +260,7 @@ describe("Product studio on the layout renderer", () => {
 		tab("reports");
 		expect(view.el.querySelector(".report-dek.is-changed")?.textContent).toContain("Warmer light.");
 
-		await store.toggleChange(surface.id, CHANGES[0]);
+		store.closeDrawer();
 		view.update();
 		expect(view.el.querySelectorAll(".is-changed")).toHaveLength(0);
 		tab("overview");
@@ -539,12 +543,12 @@ describe("A folder's own layout.json", () => {
 		store.dispose();
 	});
 
-	it("draws a waiting change to layout.json as the new shape, and the old shape once it is hidden", async () => {
-		const { view, tabs, store, surface } = await open(productFiles(), {
+	it("draws a waiting change to layout.json as the new shape, and the old shape once its session is closed", async () => {
+		const { view, tabs, store } = await open(productFiles(), {
 			ops: [{ op: "write_text", path: "layout.json", content: JSON.stringify(OWN_LAYOUT) }],
 		});
 		expect(tabs()).toHaveLength(6);
-		await store.toggleChange(surface.id, CHANGES[0]);
+		store.closeDrawer();
 		view.update();
 		expect(tabs()).toEqual(["Overview", "Specs", "Vendors", "Reports", "Breakdowns"]);
 		view.dispose();
@@ -771,8 +775,8 @@ describe("Identity on the layout renderer", () => {
 		store.dispose();
 	});
 
-	it("marks the named cards and the marks a waiting change touched, and nothing once it is hidden", async () => {
-		const { view, store, surface } = await open(fullIdentity(), {
+	it("marks the named cards and the marks a waiting change touched, and nothing once its session is closed", async () => {
+		const { view, store } = await open(fullIdentity(), {
 			surface: identityStudio(),
 			ops: [
 				{ op: "merge_json", path: "company.json", patch: { mission: "Make evening light calmer." } },
@@ -789,7 +793,7 @@ describe("Identity on the layout renderer", () => {
 			),
 		).toEqual([false, true]);
 		expect(view.el.querySelector(".studio-product-head h2.is-changed")).toBeNull();
-		await store.toggleChange(surface.id, CHANGES[0]);
+		store.closeDrawer();
 		view.update();
 		expect(view.el.querySelectorAll(".is-changed")).toHaveLength(0);
 		expect(view.el.querySelector(".studio-card-text")?.textContent).toBe("Make evening light calm.");
@@ -921,10 +925,16 @@ describe("Identity on the layout renderer", () => {
 		store.setStudioPatch(CHANGES[1], [
 			{ op: "merge_json", path: "tokens.json", patch: { colors: { accent: "#c9643b" } } },
 		]);
+		store.openDrawer(identity.id, SESSION);
 		view.update();
 		expect(swatch("colors.accent")?.querySelector("code")?.textContent).toBe("#c9643b");
 		expect(swatch("colors.accent")?.classList.contains("is-changed")).toBe(true);
 		expect(swatch("colors.primary")?.classList.contains("is-changed")).toBe(false);
+
+		store.closeDrawer();
+		view.update();
+		expect(swatch("colors.accent")?.querySelector("code")?.textContent).toBe("#2563eb");
+		expect(view.el.querySelectorAll(".is-changed")).toHaveLength(0);
 		view.dispose();
 		store.dispose();
 	});
@@ -1011,8 +1021,8 @@ describe("Custom interfaces on the layout renderer", () => {
 		store.dispose();
 	});
 
-	it("marks a JSON file's card when a waiting change touches it, and not once the change is hidden", async () => {
-		const { view, store, surface } = await open(
+	it("marks a JSON file's card when a waiting change touches it, and not once its session is closed", async () => {
+		const { view, store } = await open(
 			{ [`${ROOT}/data.json`]: JSON.stringify({ colors: { accent: "#c9643b", paper: "#ffffff" } }) },
 			{
 				surface: customStudio(),
@@ -1023,7 +1033,7 @@ describe("Custom interfaces on the layout renderer", () => {
 		expect(card().classList.contains("is-changed")).toBe(true);
 		expect(card().querySelector('[data-token="colors.accent"]')?.classList.contains("is-changed")).toBe(true);
 		expect(card().querySelector('[data-token="colors.paper"]')?.classList.contains("is-changed")).toBe(false);
-		await store.toggleChange(surface.id, CHANGES[0]);
+		store.closeDrawer();
 		view.update();
 		expect(card().classList.contains("is-changed")).toBe(false);
 		expect(card().querySelector('[data-token="colors.accent"] code')?.textContent).toBe("#c9643b");
@@ -1153,8 +1163,8 @@ describe("The module block", () => {
 		store.dispose();
 	});
 
-	it("marks the module a waiting change touched, anywhere in its folder, and nothing once it is hidden", async () => {
-		const { view, store, surface } = await open(moduleFiles(), {
+	it("marks the module a waiting change touched, anywhere in its folder, and nothing once its session is closed", async () => {
+		const { view, store } = await open(moduleFiles(), {
 			surface: customStudio(),
 			ops: [{ op: "write_text", path: "modules/countdown/app.js", content: "window.left = 11;" }],
 		});
@@ -1163,7 +1173,7 @@ describe("The module block", () => {
 		expect(countdown().querySelector(".studio-changed-pill")?.textContent).toBe("Updated");
 		expect(handedHtml(countdown().querySelector("iframe")!)).toContain("window.left = 11;");
 		expect(view.el.querySelector('[data-module="modules/price"]')?.classList.contains("is-changed")).toBe(false);
-		await store.toggleChange(surface.id, CHANGES[0]);
+		store.closeDrawer();
 		view.update();
 		expect(countdown().classList.contains("is-changed")).toBe(false);
 		expect(countdown().querySelector(".studio-changed-pill")).toBeNull();
