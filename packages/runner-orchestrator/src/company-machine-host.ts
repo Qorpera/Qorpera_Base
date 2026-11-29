@@ -866,7 +866,7 @@ const STORAGE_TASK_MS = 5000;
 const STARTING_LOOK_MS = 200;
 /** One look at a starting guest answers within this, or counts as not yet. */
 const STARTING_LOOK_LIMIT_MS = 5000;
-const BOOT_USABLE = ["/usr/bin/systemctl", "is-active", "--quiet", "basic.target"];
+const BOOT_USABLE = ["/usr/bin/systemctl", "is-active", "--quiet", "basic.target", "network-online.target"];
 /** How long a new boot waits to be usable, counted from when its agent first answered, before it is marked running all the
  * same (a boot that never gets there runs as it always did). */
 const BOOT_USABLE_GRACE_MS = 60000;
@@ -1742,8 +1742,6 @@ export class LxdCompanyMachineHost {
 	readonly #homeSftps = new Map<string, string>();
 	// WHY: Skip re-reading and rehashing the immutable 50 KiB guest helper on every 10s heartbeat while bootId is unchanged.
 	readonly #verifiedHelpers = new Map<string, { readonly bootId: string; readonly sha256: string }>();
-	readonly #freshPlacements = new Set<string>();
-	readonly #homeCodexByImage = new Map<string, string>();
 	readonly #daemon: MachineGuestDaemonPool;
 	readonly #generation = Math.floor(Date.now() / 1000);
 	constructor(options: CompanyMachineHostOptions) {
@@ -1774,7 +1772,7 @@ export class LxdCompanyMachineHost {
 		this.#daemon = new MachineGuestDaemonPool({
 			client: client as LxdInstanceExecPipeClient,
 			helperPath: PATHS.helper,
-			connectTimeoutMs: 400,
+			connectTimeoutMs: 2500,
 			onEvent: () => this.wake(),
 		});
 		this.#options = Object.freeze({ ...options });
@@ -1924,7 +1922,6 @@ export class LxdCompanyMachineHost {
 										this.#options.standbyPool!.claimStandby(project, request, claimSignal),
 								}
 							: {}),
-						...(desiredState === "stopped" && this.#options.folder !== undefined ? { statefulStop: true } : {}),
 					});
 				} catch (error) {
 					if (refused) return "not-now";
@@ -1946,7 +1943,6 @@ export class LxdCompanyMachineHost {
 				if (desiredState === "running" && result.state !== "running")
 					throw new Error("COMPANY_MACHINE_RECOVERY_REQUIRED");
 				if (desiredState === "running" && e.bootId === null) {
-					this.#freshPlacements.add(e.placementId);
 					this.#daemon.reset(plan.project, plan.name);
 				}
 				if (desiredState === "stopped" || desiredState === "deleted") {
@@ -4827,10 +4823,6 @@ export class LxdCompanyMachineHost {
 		signal: AbortSignal,
 	): Promise<string> {
 		signal.throwIfAborted();
-		const cachedImageSha = this.#freshPlacements.has(placementId)
-			? this.#homeCodexByImage.get(this.#policy.imageFingerprint)
-			: undefined;
-		if (cachedImageSha !== undefined) return cachedImageSha;
 		let entry = this.#homeCodexes.get(placementId);
 		if (!entry || entry.bootId !== bootId) {
 			const controller = new AbortController();
@@ -4862,9 +4854,6 @@ export class LxdCompanyMachineHost {
 			}).then(
 				(value) => {
 					created.settled = true;
-					if (this.#freshPlacements.has(placementId) && value !== "missing") {
-						this.#homeCodexByImage.set(this.#policy.imageFingerprint, value);
-					}
 					return value;
 				},
 				(error) => {
@@ -5078,8 +5067,6 @@ export class LxdCompanyMachineHost {
 		const nonce = randomUUID();
 		const folder = this.#options.folder;
 		let args: string[];
-		// The boot a start on a machine with a folder was let in on, which its guest checks at the start's exec.
-		let on: string | undefined;
 		if (request.action === "start") {
 			if (request.inputSha256 !== authority.inputSha256) throw new Error("COMPANY_MACHINE_COMMAND_INVALID");
 			// A machine with a folder starts a command only once its boot's folder settled, and with its window open: what
@@ -5117,28 +5104,78 @@ export class LxdCompanyMachineHost {
 				// Opened again each pass until the command ends (#reopen).
 				boot.windows.set(commandId, window);
 			}
-			fenced();
-			await this.#options.client.pushInstanceFile(
-				machine.project,
-				name,
-				`${PATHS.state}/inbox/${commandId}.json`,
-				JSON.stringify({
-					schema: "qorpera.machine-command-request/v1",
-					machineId: machine.machineId,
-					commandId,
-					inputSha256: request.inputSha256,
-					command: request.command,
-					timeoutMs: request.timeoutMs,
-				}),
-				0o400,
-				signal,
-			);
-			fenced();
-			on = boot?.bootId;
+			let startInboxPayload: string | undefined;
+			const startPayload = () => {
+				if (startInboxPayload === undefined) {
+					startInboxPayload = JSON.stringify({
+						schema: "qorpera.machine-command-request/v1",
+						machineId: machine.machineId,
+						commandId,
+						inputSha256: request.inputSha256,
+						command: request.command,
+						timeoutMs: request.timeoutMs,
+					});
+				}
+				return startInboxPayload;
+			};
+			const on = boot?.bootId;
 			args = ["start", commandId];
+			fenced();
+			let value: Record<string, unknown> | undefined;
+			if (this.#daemon.supported) {
+				try {
+					const daemonResult = await this.#daemon.request(
+						machine.project,
+						name,
+						{
+							op: "start",
+							args: [commandId],
+							stdin: startPayload(),
+							waitMs: 1500,
+							...(on ? { expectedBootId: on } : {}),
+						},
+						signal,
+					);
+					if (isRecord(daemonResult)) value = daemonResult;
+				} catch (error) {
+					if (signal.aborted) throw error;
+					this.#daemon.evict(machine.project, name);
+					if (error instanceof Error && error.message === "MACHINE_GUEST_BOOT_CHANGED") throw error;
+				}
+			}
+			if (!value) {
+				fenced();
+				await this.#options.client.pushInstanceFile(
+					machine.project,
+					name,
+					`${PATHS.state}/inbox/${commandId}.json`,
+					startPayload(),
+					0o400,
+					signal,
+				);
+				fenced();
+				const helper = ["/usr/bin/node", PATHS.helper, nonce, ...args];
+				await this.#options.client.execInstance(
+					machine.project,
+					name,
+					on ? ["/bin/sh", "-c", ON_BOOT, on, ...helper] : helper,
+					signal,
+				);
+				const file = await this.#options.client.readInstanceFile(
+					machine.project,
+					name,
+					`${PATHS.runtime}/replies/${nonce}.json`,
+					65536,
+					signal,
+				);
+				value = JSON.parse(new TextDecoder("utf8", { fatal: true }).decode(file.content)) as Record<
+					string,
+					unknown
+				>;
+			}
+			return this.#interpretCommandValue(authority, request, machine, commandId, value, folder, signal);
 		} else if (request.action === "cancel") args = ["cancel", commandId];
 		else {
-			// The guest is asked for no more than its helper said it takes; a smaller page answers the read as well.
 			const limit = String(
 				Math.min(
 					request.read.limit ?? 4096,
@@ -5153,26 +5190,10 @@ export class LxdCompanyMachineHost {
 		}
 		let value: Record<string, unknown> | undefined;
 		if (this.#daemon.supported) {
-			const daemonStdin =
-				request.action === "start"
-					? JSON.stringify({
-							schema: "qorpera.machine-command-request/v1",
-							machineId: machine.machineId,
-							commandId,
-							inputSha256: request.inputSha256,
-							command: request.command,
-							timeoutMs: request.timeoutMs,
-						})
-					: undefined;
 			try {
 				const op = request.action;
 				const opArgs = args.slice(1);
-				const daemonResult = await this.#daemon.request(
-					machine.project,
-					name,
-					{ op, args: opArgs, ...(daemonStdin ? { stdin: daemonStdin, waitMs: 1500 } : {}) },
-					signal,
-				);
+				const daemonResult = await this.#daemon.request(machine.project, name, { op, args: opArgs }, signal);
 				if (isRecord(daemonResult)) value = daemonResult;
 			} catch (error) {
 				if (signal.aborted) throw error;
@@ -5181,14 +5202,7 @@ export class LxdCompanyMachineHost {
 		}
 		if (!value) {
 			const helper = ["/usr/bin/node", PATHS.helper, nonce, ...args];
-			// A start that crosses its guest's restart (it was let in before, and reaches the next boot) fails in the guest's
-			// shell, and nothing starts (ON_BOOT).
-			await this.#options.client.execInstance(
-				machine.project,
-				name,
-				on ? ["/bin/sh", "-c", ON_BOOT, on, ...helper] : helper,
-				signal,
-			);
+			await this.#options.client.execInstance(machine.project, name, helper, signal);
 			const file = await this.#options.client.readInstanceFile(
 				machine.project,
 				name,
@@ -5198,6 +5212,17 @@ export class LxdCompanyMachineHost {
 			);
 			value = JSON.parse(new TextDecoder("utf8", { fatal: true }).decode(file.content)) as Record<string, unknown>;
 		}
+		return this.#interpretCommandValue(authority, request, machine, commandId, value, folder, signal);
+	}
+	async #interpretCommandValue(
+		authority: CompanyMachineCommandAuthority,
+		request: CompanyMachineCommand,
+		machine: { readonly machineId: string; readonly project: string },
+		commandId: string,
+		value: Record<string, unknown>,
+		folder: FolderControl | undefined,
+		signal: AbortSignal,
+	): Promise<CloudMachineCommandReceipt> {
 		if (value?.schema === "qorpera.machine-guest-refusal/v1")
 			throw new Error(
 				typeof value.code === "string" && /^[A-Z][A-Z0-9_:]{2,120}$/.test(value.code)

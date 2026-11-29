@@ -59,6 +59,10 @@ import { parseCodingGuestConfiguration } from "../../packages/runtime/src/cloud-
 import { withAbortScope } from "../../packages/runner-orchestrator/src/abort-scope.ts";
 import { desktopRelay, LxdCompanyMachineHost } from "../../packages/runner-orchestrator/src/company-machine-host.ts";
 import {
+	CompanyMachineStandbyPool,
+	MACHINE_STANDBY_MAX_POOL_SIZE,
+} from "../../packages/runner-orchestrator/src/company-machine-standby-pool.ts";
+import {
 	DESKTOP_STREAM_IDLE_GRACE_MS, DESKTOP_STREAM_ROLE, type DesktopRelaySpec, desktopStreamProgramVersion,
 	InstanceDesktop, runDesktopStreamInstance,
 } from "../../packages/runner-orchestrator/src/company-machine-stream-process.ts";
@@ -172,11 +176,12 @@ interface Config {
 		housekeepIntervalMs?: number;
 	} | null;
 	standbyPoolSize: number;
+	machineStandbyPoolSize: number;
 }
 interface PinnedFile { path: string; sha256: string }
 const RESERVED_CREDENTIALS = new Set(["qorpera-coding-executor-config", "qorpera-coding-registry", "qorpera-coding-command", "qorpera-coding-peer-command"]);
 const CONFIG_KEYS = "commandPeers,commandPort,guest,owner,peerCommandPort,repositories,schema,storagePolicy,supabaseUrl,vmPolicy";
-const OPTIONAL_CONFIG_KEYS = new Set(["broker", "codeHost", "desktopStreams", "folder", "gitHttp", "machines", "memberScreens", "memberStreams", "snapshots", "standbyPoolSize", "webHosting"]);
+const OPTIONAL_CONFIG_KEYS = new Set(["broker", "codeHost", "desktopStreams", "folder", "gitHttp", "machineStandbyPoolSize", "machines", "memberScreens", "memberStreams", "snapshots", "standbyPoolSize", "webHosting"]);
 function object(value: unknown): Record<string, unknown> {
 	if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("CODING_EXECUTOR_CONFIG_INVALID");
 	return value as Record<string, unknown>;
@@ -442,7 +447,8 @@ export function parseCodingExecutorConfiguration(value: unknown): Config {
 		desktopStreams: desktopStreamsConfig(config.desktopStreams),
 		webHosting: webHostingConfig(config.webHosting),
 		snapshots: snapshotsConfig(config.snapshots),
-		standbyPoolSize: standbyPoolSizeConfig(config.standbyPoolSize),
+		standbyPoolSize: standbyPoolSizeConfig(config.standbyPoolSize, CODING_STANDBY_MAX_POOL_SIZE),
+		machineStandbyPoolSize: standbyPoolSizeConfig(config.machineStandbyPoolSize, MACHINE_STANDBY_MAX_POOL_SIZE),
 	};
 }
 
@@ -471,9 +477,9 @@ function snapshotsConfig(value: unknown): Config["snapshots"] {
 	};
 }
 
-function standbyPoolSizeConfig(value: unknown): number {
+function standbyPoolSizeConfig(value: unknown, max: number): number {
 	if (value === undefined) return 0;
-	if (!Number.isSafeInteger(value) || Number(value) < 0 || Number(value) > CODING_STANDBY_MAX_POOL_SIZE)
+	if (!Number.isSafeInteger(value) || Number(value) < 0 || Number(value) > max)
 		throw new Error("CODING_EXECUTOR_CONFIG_INVALID");
 	return Number(value);
 }
@@ -813,12 +819,30 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 	const shutdown = () => stop.abort(new Error("CODING_EXECUTOR_SHUTDOWN"));
 	process.on("SIGTERM", shutdown);
 	process.on("SIGINT", shutdown);
+	const machineLxd = config.machines ? new LxdUnixClient() : undefined;
+	const machineStandbyPool =
+		config.machines && config.machineStandbyPoolSize > 0
+			? new CompanyMachineStandbyPool({
+					lxd: machineLxd!,
+					policy: {
+						project: config.machines.policy.project,
+						imageFingerprint: config.machines.policy.imageFingerprint,
+						storagePool: config.machines.policy.storagePool,
+						cpus: config.vmPolicy.cpus,
+						memoryBytes: config.vmPolicy.memoryBytes,
+						rootDiskBytes: config.vmPolicy.rootDiskBytes,
+					},
+					standbyPoolSize: config.machineStandbyPoolSize,
+					report: (event) => console.log(JSON.stringify(event)),
+				})
+			: undefined;
 	const machineHost = config.machines ? new LxdCompanyMachineHost({
 		control, owner: config.owner, machineIdSha256: createHash("sha256").update(machine).digest("hex"),
-		policy: config.machines.policy, client: new LxdUnixClient(), journalRoot, storagePolicy: config.storagePolicy,
+		policy: config.machines.policy, client: machineLxd!, journalRoot, storagePolicy: config.storagePolicy,
 		helperSha256: config.machines.helperSha256, previousHelperSha256s: config.machines.previousHelperSha256s,
 		...(config.machines.folderHelperSha256s ? { folderHelperSha256s: config.machines.folderHelperSha256s } : {}),
 		...(config.machines.folder ? { folder: new UnixFolderControl() } : {}),
+		...(machineStandbyPool ? { standbyPool: machineStandbyPool } : {}),
 		// Every watched desktop in a process of its own that systemd starts for each connection to the socket, in its own
 		// cgroup: it opens the relay itself, and no byte of the guest's is read in this process. Without the socket in
 		// the configuration, members' live pictures are refused here.
@@ -1012,6 +1036,13 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 					console.error(JSON.stringify({ event: "coding-standby-sweep-error", ...loggedError(error) }));
 			});
 			standbyPool.start();
+		}
+		if (machineStandbyPool) {
+			await machineStandbyPool.sweepOrphans(stop.signal).catch((error) => {
+				if (!stop.signal.aborted)
+					console.error(JSON.stringify({ event: "machine-standby-sweep-error", ...loggedError(error) }));
+			});
+			machineStandbyPool.start();
 		}
 		const running = new CloudCodingExecutor({
 			control,
@@ -1267,9 +1298,11 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 		await closeStep("host-settled", async () => {
 			for (const outcome of await host.settled())
 				console.log(JSON.stringify({ event: outcome.state === "failed" ? "coding-session-error" : "coding-session", ...outcome }));
+			host.close();
 		});
 		await closeStep("snapshot-builder", () => snapshotBuilder?.close());
 		await closeStep("standby-pool", () => standbyPool?.close());
+		await closeStep("machine-standby-pool", () => machineStandbyPool?.close());
 		await closeStep("code-host-jobs", () => codeHostJobs?.close());
 		await closeStep("code-hosts", () => codeHosts?.close());
 		await closeStep("commands", () => commands.close());

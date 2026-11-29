@@ -20,6 +20,7 @@ import {
 import { constants as osConstants, totalmem } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { Readable, Writable } from "node:stream";
+import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import {
@@ -2479,6 +2480,7 @@ export async function runCodingGuestDaemon(
 		if (!output.destroyed && !output.writableEnded) output.write(`${JSON.stringify(frame)}\n`);
 	};
 	writeFrame({ schema: CODING_GUEST_DAEMON_SCHEMA, type: "ready" });
+	const decoder = new StringDecoder("utf8");
 	let buffer = "";
 	const inflight = new Set<Promise<void>>();
 	await new Promise<void>((done) => {
@@ -2521,7 +2523,7 @@ export async function runCodingGuestDaemon(
 			work.finally(() => inflight.delete(work));
 		};
 		input.on("data", (chunk: Buffer | string) => {
-			buffer += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+			buffer += typeof chunk === "string" ? chunk : decoder.write(chunk);
 			let nl = buffer.indexOf("\n");
 			while (nl >= 0) {
 				const line = buffer.slice(0, nl).trim();
@@ -2531,6 +2533,7 @@ export async function runCodingGuestDaemon(
 			}
 		});
 		const finish = () => {
+			buffer += decoder.end();
 			if (buffer.trim()) {
 				handleLine(buffer.trim());
 				buffer = "";

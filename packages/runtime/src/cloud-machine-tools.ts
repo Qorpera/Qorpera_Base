@@ -1163,12 +1163,10 @@ export function cloudMachineTools(options: {
 		async execute(value, context) {
 			check(context);
 			const { scripts: _scripts, ...input } = value as Record<string, JsonValue>;
-			const cached = runningMachines.get(String(input.machine));
-			const found = cached ? undefined : await find(String(input.machine), context.signal);
-			const machine = cached ?? found;
+			const machine = await find(String(input.machine), context.signal);
 			if (!machine) return refused("MACHINE_NOT_FOUND", `no machine is named ${String(input.machine)}`);
-			if (!cached && found && found.state !== "running")
-				return refused("MACHINE_NOT_RUNNING", `${found.name} is ${found.state}`, { state: found.state });
+			if (machine.state !== "running")
+				return refused("MACHINE_NOT_RUNNING", `${machine.name} is ${machine.state}`, { state: machine.state });
 			const scope = { machineId: machine.machineId };
 			const started = await options.operations.execute({
 				operation: {

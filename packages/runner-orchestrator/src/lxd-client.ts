@@ -204,7 +204,7 @@ export type LxdTrackedInstanceAction =
 	/** `force` powers the VM off instead of asking the guest to shut down. Only
 	 * for machines whose state lives outside the VM (coding VMs keep all work on
 	 * the NAS); offices and login machines keep the graceful stop. */
-	| { action: "stop"; name: string; force?: true; stateful?: boolean }
+	| { action: "stop"; name: string; force?: true }
 	/** Gives a stopped VM a new root disk from a local image. The instance keeps
 	 * its name, configuration and devices (F3 5g-5: a coding machine's new disk). */
 	| { action: "rebuild"; name: string; fingerprint: string };
@@ -1526,31 +1526,17 @@ export class LxdUnixClient
 						checked,
 					);
 				} else if (action.action === "start" || action.action === "stop") {
-					const tryStateful = action.action === "stop" && action.stateful === true;
 					response = await this.#request(
 						"PUT",
 						projectPath(`/1.0/instances/${name}/state`, project),
 						{
 							action: action.action,
 							timeout: this.#operationTimeoutSeconds,
-							force: !tryStateful && action.action === "stop" && action.force === true,
-							stateful: tryStateful,
+							force: action.action === "stop" && action.force === true,
+							stateful: false,
 						},
 						checked,
 					);
-					if (tryStateful && response.status >= 400) {
-						response = await this.#request(
-							"PUT",
-							projectPath(`/1.0/instances/${name}/state`, project),
-							{
-								action: "stop",
-								timeout: this.#operationTimeoutSeconds,
-								force: action.force === true,
-								stateful: false,
-							},
-							checked,
-						);
-					}
 				} else if (action.action === "rebuild") {
 					if (!/^[0-9a-f]{64}$/.test(action.fingerprint)) throw new Error("invalid image");
 					response = await this.#request(
@@ -1674,40 +1660,19 @@ export class LxdUnixClient
 		action: LxdInstancePowerAction,
 		signal?: AbortSignal,
 		dispatchSignal?: AbortSignal,
-		stateful = false,
 	): Promise<void> {
 		const path = projectPath(`/1.0/instances/${encodeURIComponent(name)}/state`, project);
-		const sendPower = async (useStateful: boolean): Promise<HttpResult> => {
-			const body = {
-				action,
-				timeout: this.#operationTimeoutSeconds,
-				force: !useStateful && action === "stop",
-				stateful: useStateful && action === "stop",
-			};
-			return dispatchSignal
-				? await withAbortScopes([dispatchSignal, signal], (dispatch) => {
-						dispatch.throwIfAborted();
-						return this.#request("PUT", path, body, dispatch);
-					})
-				: await (async () => {
-						signal?.throwIfAborted();
-						return this.#request("PUT", path, body, signal);
-					})();
-		};
-		let result = await sendPower(stateful);
-		if (stateful && action === "stop" && result.status >= 400) {
-			result = await sendPower(false);
-		}
-		try {
-			await this.#waitForOperation(result, signal);
-		} catch (error) {
-			if (stateful && action === "stop") {
-				result = await sendPower(false);
-				await this.#waitForOperation(result, signal);
-				return;
-			}
-			throw error;
-		}
+		const body = { action, timeout: this.#operationTimeoutSeconds, force: action === "stop", stateful: false };
+		const result = dispatchSignal
+			? await withAbortScopes([dispatchSignal, signal], (dispatch) => {
+					dispatch.throwIfAborted();
+					return this.#request("PUT", path, body, dispatch);
+				})
+			: await (async () => {
+					signal?.throwIfAborted();
+					return this.#request("PUT", path, body, signal);
+				})();
+		await this.#waitForOperation(result, signal);
 	}
 
 	async pushInstanceFile(

@@ -2010,6 +2010,7 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 	readonly #checksUncertain = new Map<string, Set<string>>();
 	readonly #setupLifecycle: CodingSetupLifecycle;
 	readonly #sessionSetups = new Map<string, { env: Readonly<Record<string, string>>; digest: string }>();
+	readonly #guestClients = new Map<string, { bootId: string | undefined; readonly client: LxdCodingGuestClient }>();
 	#archiveScanAt = Number.NEGATIVE_INFINITY;
 	constructor(options: LxdCodingExecutorHostOptions) {
 		if (
@@ -2265,7 +2266,6 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 		extra?: {
 			claimStandby?: CodingMachineReconcileOptions["claimStandby"];
 			cancel?: AbortSignal;
-			statefulStop?: boolean;
 		},
 	): Promise<"running" | "stopped" | "absent" | "deleted"> {
 		const checked = AbortSignal.any([
@@ -2297,7 +2297,6 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 					starting,
 					claimStandby: extra?.claimStandby,
 					projectAllowsAgentCard: (project, read) => this.#options.client.allowsAgentCard(project, read),
-					...(extra?.statefulStop ? { statefulStop: true } : {}),
 				});
 			} catch (error) {
 				if (sawPending && error instanceof CodingMachineUnavailable && !checked.aborted) {
@@ -5648,7 +5647,7 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 				// running has nothing of it left to stop, only its view to end.
 				if (instance) assertLxdCodingMachineInstance(machine, this.#placement, instance);
 				const awake = instance?.status === "Running" && instance.statusCode === 103;
-				const guest = new LxdCodingGuestClient({ machine, client: folder.client });
+				const guest = this.#guestClient(machine, folder.client);
 				const request = { schema: "qorpera.coding-guest-session/v1", workerId: session.workerId } as const;
 				if (awake) {
 					await this.#cancelCommands(machine, session.workerId, running, signal);
@@ -5741,7 +5740,7 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 		const quiet = AbortSignal.any([signal, AbortSignal.timeout(CODING_SESSION_QUIESCE_MS)]);
 		const folder = this.#options.folder;
 		// On the folder model the guest agent cancels it and records it so.
-		const guest = folder && new LxdCodingGuestClient({ machine, client: folder.client });
+		const guest = folder && this.#guestClient(machine, folder.client);
 		for (const commandId of commandIds) {
 			if (quiet.aborted) break;
 			try {
@@ -6770,7 +6769,7 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 		const bootId = boot.content.toString("utf8").trim();
 		if (boot.uid !== 0 || boot.gid !== 0 || !isUuid(bootId)) throw new Error("CODING_HOST_BOOT_UNCONFIRMED");
 		if (workerIds.length === 0) return { bootId, sessions: new Map() };
-		const guest = new LxdCodingGuestClient({ machine, client: folder.client });
+		const guest = this.#guestClient(machine, folder.client, bootId);
 		let batched: Awaited<ReturnType<LxdCodingGuestClient["statusAll"]>> | undefined;
 		if (typeof guest.statusAll === "function") {
 			try {
@@ -7281,7 +7280,7 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 			},
 			custody: ready.storage.custodySource,
 			limitBytes: this.#options.guest.resourceProfile.maxLogBytes,
-			guest: new LxdCodingGuestClient({ machine: ready.machine, client: folder.client }),
+			guest: this.#guestClient(ready.machine, folder.client, ready.bootId),
 			control: this.#folderBoundary(folder, ready.machine, () => {
 				unreadableSeen = true;
 			}),
@@ -7540,13 +7539,14 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 			if (folder) {
 				// Each session's commands and user manager, all at once: the slice stop below stops only the commands.
 				const settle = AbortSignal.any([budget, AbortSignal.timeout(CODING_SESSION_QUIESCE_MS)]);
-				const guest = new LxdCodingGuestClient({ machine: member, client: folder.client });
+				const guest = this.#guestClient(member, folder.client);
 				for (const quiesced of await Promise.allSettled(
 					entry.attached.map(({ workerId }) =>
 						guest.quiesce({ schema: "qorpera.coding-guest-session/v1", workerId }, settle),
 					),
 				))
 					if (quiesced.status === "rejected") failure ??= quiesced.reason;
+				this.#closeGuestClient(entry.machineId);
 			}
 		}
 		if (instance && instance.status === "Running" && instance.statusCode === 103) {
@@ -7576,8 +7576,6 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 			async (_intent, checked) => this.#custody(journal, text, "stop", checked),
 			budget,
 			member ? (start, checked) => this.#recordMachineStopped(member, start, checked) : undefined,
-			undefined,
-			folder ? { statefulStop: true } : undefined,
 		);
 		if (state === "stopped" && member) {
 			// Stopped, it needs no lease; one left behind lapses all the same.
@@ -7691,7 +7689,36 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 		this.#cpuHighSamples.delete(machineId);
 		this.#setupLifecycle.forgetMachine(machineId);
 	}
+	close(): void {
+		for (const machineId of [...this.#guestClients.keys()]) this.#closeGuestClient(machineId);
+	}
+	#guestClient(
+		machine: Readonly<LxdCodingMachineBinding>,
+		client: FolderOptions["client"],
+		bootId?: string,
+	): LxdCodingGuestClient {
+		const existing = this.#guestClients.get(machine.machineId);
+		if (existing) {
+			if (bootId !== undefined && existing.bootId !== undefined && existing.bootId !== bootId) {
+				existing.client.close?.();
+				this.#guestClients.delete(machine.machineId);
+			} else {
+				if (existing.bootId === undefined && bootId !== undefined) existing.bootId = bootId;
+				return existing.client;
+			}
+		}
+		const created = new LxdCodingGuestClient({ machine, client });
+		this.#guestClients.set(machine.machineId, { bootId, client: created });
+		return created;
+	}
+	#closeGuestClient(machineId: string): void {
+		const existing = this.#guestClients.get(machineId);
+		if (!existing) return;
+		this.#guestClients.delete(machineId);
+		existing.client.close?.();
+	}
 	#clearChannelCaches(machineId: string): void {
+		this.#closeGuestClient(machineId);
 		const codex = this.#channelCodexes.get(machineId);
 		this.#channelCodexes.delete(machineId);
 		if (codex && !codex.settled) codex.controller.abort();

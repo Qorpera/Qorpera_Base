@@ -441,7 +441,6 @@ export interface CodingMachineReconcileOptions {
 	 * CODING_MACHINE_PROJECT_REFUSES_AGENT_CARD before the plug, the create's authority and its dispatch, so nothing is
 	 * written down and the next create, once the project allows the card, goes out as the first. */
 	projectAllowsAgentCard?: (project: string, signal: AbortSignal) => Promise<boolean>;
-	statefulStop?: boolean;
 }
 export interface CodingMachineReconcileResult {
 	/** absent: never created; deleted: our journaled delete and no instance. */
@@ -1271,7 +1270,7 @@ export async function reconcileCodingMachine(
 			action === "create"
 				? { action, request: request as LxdCreateInstanceRequest }
 				: action === "stop"
-					? { action, name: plan.name, force: true, ...(options.statefulStop ? { stateful: true } : {}) }
+					? { action, name: plan.name, force: true }
 					: action === "rebuild"
 						? { action, name: plan.name, fingerprint: plan.request?.source.fingerprint as string }
 						: { action, name: plan.name },

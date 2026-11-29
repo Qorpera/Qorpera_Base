@@ -638,7 +638,8 @@ describe("company machine host", () => {
 		expect(execs).toEqual([
 			["prepare", id(2), expect.stringMatching(/^\d+$/)],
 			["refresh-lease", "900000"],
-			["basic.target"],
+			// A new boot is marked once it is usable.
+			["basic.target", "network-online.target"],
 		]);
 		const marked = f.calls.find((call) => call.method === "qorpera_mark_company_machine_running");
 		expect(marked?.args).toMatchObject({
@@ -1495,7 +1496,7 @@ const recorded = (f: Fixture) =>
 	f.calls.filter((call) => call.method === "qorpera_record_company_machine_commands").map((call) => call.args.p_ended);
 
 describe("company machine host's wake (perf A5)", () => {
-	const BOOT_USABLE = "/usr/bin/systemctl is-active --quiet basic.target";
+	const BOOT_USABLE = "/usr/bin/systemctl is-active --quiet basic.target network-online.target";
 	/** A guest whose agent does not answer yet, until `up.agent`; whose boot is usable from `up.usable`. */
 	function booting(f: Awaited<ReturnType<typeof fixture>>) {
 		const up = { agent: false, usable: false };
@@ -8875,5 +8876,130 @@ describe("company machine host abort scoping, stream teardown, and pass pacing",
 		releaseOpen?.();
 		await passing;
 		expect(f.service.requests.filter((request) => request.op === "open")).toHaveLength(6);
+	});
+
+	it("daemon start sends inbox in 1 RTT and rejects when daemon reconnects to a different bootId", async () => {
+		const fWithPipe = await fixture({ folder: true });
+		await fWithPipe.host.pass(fWithPipe.signal);
+		fWithPipe.running();
+		let daemonBoot = fWithPipe.boot;
+		const receivedStarts: string[] = [];
+		const commandId1 = randomUUID();
+		const commandId2 = randomUUID();
+		let activeAbort: (() => void) | undefined;
+		const execInstancePipe = vi.fn(
+			(_project: string, _name: string, request: LxdExecPipeRequest, signal: AbortSignal) => {
+				const myBoot = daemonBoot;
+				return new Promise((resolve) => {
+					const ac = new AbortController();
+					activeAbort = () => ac.abort();
+					const finish = () => resolve({ exitCode: 0, stdout: Buffer.alloc(0), stderrTail: Buffer.alloc(0) });
+					signal.addEventListener("abort", finish, { once: true });
+					ac.signal.addEventListener("abort", finish, { once: true });
+					setTimeout(() => {
+						request.stdout?.(
+							Buffer.from(
+								`${JSON.stringify({ schema: "qorpera.machine-guest-daemon/v1", type: "ready", bootId: myBoot })}\n`,
+							),
+						);
+					}, 2);
+					void (async () => {
+						let buf = "";
+						for await (const chunk of request.stdin as AsyncIterable<Uint8Array>) {
+							buf += Buffer.from(chunk).toString("utf8");
+							let nl = buf.indexOf("\n");
+							while (nl >= 0) {
+								const line = buf.slice(0, nl).trim();
+								buf = buf.slice(nl + 1);
+								if (line) {
+									const req = JSON.parse(line) as {
+										id: string;
+										op: string;
+										args?: string[];
+										stdin?: string;
+									};
+									receivedStarts.push(`${myBoot}:${req.args?.[0] ?? ""}`);
+									const payload = req.stdin
+										? (JSON.parse(req.stdin) as { inputSha256: string })
+										: { inputSha256: "e".repeat(64) };
+									request.stdout?.(
+										Buffer.from(
+											`${JSON.stringify({
+												schema: "qorpera.machine-guest-daemon/v1",
+												type: "reply",
+												id: req.id,
+												result: {
+													schema: "qorpera.machine-command-result/v1",
+													machineId: id(2),
+													commandId: req.args?.[0] ?? commandId1,
+													inputSha256: payload.inputSha256,
+													state: "running",
+													exitCode: null,
+													truncated: false,
+													log: {
+														offset: 0,
+														nextOffset: 0,
+														totalBytes: 0,
+														limitBytes: 67108864,
+														limitReached: false,
+													},
+													output: "",
+												},
+											})}\n`,
+										),
+									);
+								}
+								nl = buf.indexOf("\n");
+							}
+						}
+					})();
+				});
+			},
+		);
+		Object.assign(fWithPipe.client, { execInstancePipe });
+		fWithPipe.client.pushInstanceFile.mockClear();
+		const ok = await fWithPipe.host.command(
+			{
+				machineId: id(2),
+				placementId: id(6),
+				commandId: commandId1,
+				bootId: fWithPipe.boot,
+				runId: id(31),
+				staffAgentId: id(32),
+				requestedByUserId: id(33),
+				inputSha256: "e".repeat(64),
+			},
+			{ action: "start", commandId: commandId1, inputSha256: "e".repeat(64), command: "echo hi", timeoutMs: null },
+			fWithPipe.signal,
+		);
+		expect(ok.state).toBe("running");
+		expect(fWithPipe.client.pushInstanceFile).not.toHaveBeenCalled();
+
+		daemonBoot = "99999999-9999-4999-8999-999999999999";
+		activeAbort?.();
+		await new Promise((r) => setTimeout(r, 10));
+		await expect(
+			fWithPipe.host.command(
+				{
+					machineId: id(2),
+					placementId: id(6),
+					commandId: commandId2,
+					bootId: fWithPipe.boot,
+					runId: id(31),
+					staffAgentId: id(32),
+					requestedByUserId: id(33),
+					inputSha256: "e".repeat(64),
+				},
+				{
+					action: "start",
+					commandId: commandId2,
+					inputSha256: "e".repeat(64),
+					command: "echo nope",
+					timeoutMs: null,
+				},
+				fWithPipe.signal,
+			),
+		).rejects.toThrow("MACHINE_GUEST_BOOT_CHANGED");
+		expect(receivedStarts).toEqual([`${fWithPipe.boot}:${commandId1}`]);
 	});
 });

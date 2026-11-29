@@ -203,6 +203,7 @@ vi.mock("../src/coding-guest-client.ts", () => ({
 		status = mocked.guestStatus;
 		statusAll = mocked.guestStatusAll;
 		mount = mocked.guestMount;
+		close = vi.fn();
 	},
 	CodingGuestRefused: class extends Error {
 		readonly code: string;

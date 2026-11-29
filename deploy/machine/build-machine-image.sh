@@ -1397,9 +1397,8 @@ JS
 	find /home/desktop -mindepth 1 -maxdepth 1 ! -name .bashrc ! -name .profile ! -name .bash_logout -exec rm -rf -- {} +
 	[[ $(ls -A /home/desktop | sort | tr "\n" " ") == ".bash_logout .bashrc .profile " && -z $(ls -A /etc/qorpera-machine) ]] ||
 		{ echo "the checks left something in the desktop account, or a figure" >&2; exit 1; }
-	systemctl mask systemd-networkd-wait-online.service
 	for unit in apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service unattended-upgrades.service \
-		fwupd-refresh.timer fwupd-refresh.service fwupd.service earlyoom.service systemd-networkd-wait-online.service; do
+		fwupd-refresh.timer fwupd-refresh.service fwupd.service earlyoom.service; do
 		[[ $(readlink "/etc/systemd/system/$unit") == /dev/null ]]
 	done
 	# Nothing else refreshes firmware either, whatever fwupd names its units: no fwupd timer runs and no other fwupd unit
@@ -1435,6 +1434,17 @@ JS
 			apt-get purge -y "$package"
 		fi
 	done
+	install -d -o root -g root -m 0755 /etc/systemd/system/systemd-networkd-wait-online.service.d
+	printf "[Service]\nExecStart=\nExecStart=/lib/systemd/systemd-networkd-wait-online --any --timeout=15\n" \
+		>/etc/systemd/system/systemd-networkd-wait-online.service.d/10-qorpera-any.conf
+	chmod 0644 /etc/systemd/system/systemd-networkd-wait-online.service.d/10-qorpera-any.conf
+	systemd-analyze verify systemd-networkd-wait-online.service
+	rm -f /etc/netplan/50-cloud-init.yaml
+	install -d -o root -g root -m 0755 /etc/netplan
+	printf "network:\n  version: 2\n  renderer: networkd\n  ethernets:\n    all-en:\n      match:\n        name: \"en* eth*\"\n      dhcp4: true\n      optional: false\n" \
+		>/etc/netplan/99-qorpera-dhcp.yaml
+	chmod 0600 /etc/netplan/99-qorpera-dhcp.yaml
+	netplan generate
 	cloud-init clean --logs --machine-id
 	mkdir -p /etc/cloud && touch /etc/cloud/cloud-init.disabled
 	rm -f /etc/ssh/ssh_host_*

@@ -6,6 +6,7 @@ import { request as httpRequest } from "node:http";
 import { connect as tcpConnect } from "node:net";
 import { join, resolve } from "node:path";
 import type { Readable, Writable } from "node:stream";
+import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import {
@@ -1671,6 +1672,7 @@ async function dispatchMachineGuestOp(
 	waitMs: number | undefined,
 	ports: MachineGuestPorts,
 	emitEvent?: (frame: Record<string, unknown>) => void,
+	expectedBootId?: string,
 ): Promise<unknown> {
 	const [a, b] = args;
 	if (op === "ping" && args.length === 0) return { ok: true };
@@ -1678,6 +1680,10 @@ async function dispatchMachineGuestOp(
 	if (op === "refresh-lease" && args.length === 1 && /^[1-9][0-9]{4,6}$/.test(a))
 		return refreshMachineLease(Number(a), ports);
 	if (op === "start" && args.length === 1) {
+		if (expectedBootId !== undefined) {
+			const actualBoot = await (ports.bootId ?? currentBoot)().catch(() => undefined);
+			if (actualBoot !== expectedBootId) throw new Error("MACHINE_GUEST_BOOT_CHANGED");
+		}
 		if (stdin !== undefined) {
 			requireRoot(ports);
 			const parsed = parseCloudMachineCommandRequest(JSON.parse(stdin));
@@ -1775,6 +1781,7 @@ export async function runMachineGuestDaemon(
 		type: "ready",
 		...(boot ? { bootId: boot } : {}),
 	});
+	const decoder = new StringDecoder("utf8");
 	let buffer = "";
 	const inflight = new Set<Promise<void>>();
 	let chain: Promise<void> = Promise.resolve();
@@ -1791,10 +1798,11 @@ export async function runMachineGuestDaemon(
 			const args = Array.isArray(parsed.args) ? parsed.args.map(String) : [];
 			const stdin = typeof parsed.stdin === "string" ? parsed.stdin : undefined;
 			const waitMs = typeof parsed.waitMs === "number" ? parsed.waitMs : undefined;
+			const expectedBootId = typeof parsed.expectedBootId === "string" ? parsed.expectedBootId : undefined;
 			if (!id || !op) return;
 			const work = chain.then(async () => {
 				try {
-					const result = await dispatchMachineGuestOp(op, args, stdin, waitMs, ports, writeFrame);
+					const result = await dispatchMachineGuestOp(op, args, stdin, waitMs, ports, writeFrame, expectedBootId);
 					writeFrame({ schema: MACHINE_GUEST_DAEMON_SCHEMA, type: "reply", id, result });
 				} catch (error) {
 					writeFrame({ schema: MACHINE_GUEST_DAEMON_SCHEMA, type: "reply", id, error: codingErrorCode(error) });
@@ -1805,7 +1813,7 @@ export async function runMachineGuestDaemon(
 			work.finally(() => inflight.delete(work));
 		};
 		input.on("data", (chunk: Buffer | string) => {
-			buffer += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+			buffer += typeof chunk === "string" ? chunk : decoder.write(chunk);
 			let nl = buffer.indexOf("\n");
 			while (nl >= 0) {
 				const line = buffer.slice(0, nl).trim();
@@ -1815,6 +1823,7 @@ export async function runMachineGuestDaemon(
 			}
 		});
 		const finish = () => {
+			buffer += decoder.end();
 			if (buffer.trim()) {
 				handleLine(buffer.trim());
 				buffer = "";

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { StringDecoder } from "node:string_decoder";
 import type { LxdInstanceExecPipeClient } from "./lxd-client.ts";
 import { LINE_PIPE_BYTES, LinePipe } from "./machine-exec-server.ts";
 
@@ -9,6 +10,7 @@ export interface MachineGuestDaemonCall {
 	readonly args?: readonly string[];
 	readonly stdin?: string;
 	readonly waitMs?: number;
+	readonly expectedBootId?: string;
 }
 
 export interface MachineGuestDaemonEvent {
@@ -34,7 +36,9 @@ class GuestDaemonSession {
 	readonly #ready: Promise<void>;
 	#resolveReady!: () => void;
 	#rejectReady!: (error: Error) => void;
+	#bootId: string | undefined;
 	#closed = false;
+	readonly #decoder = new StringDecoder("utf8");
 	#buffer = "";
 	readonly #controller = new AbortController();
 
@@ -94,7 +98,7 @@ class GuestDaemonSession {
 	}
 
 	#onChunk(chunk: Buffer, readyTimer: NodeJS.Timeout): void {
-		this.#buffer += chunk.toString("utf8");
+		this.#buffer += this.#decoder.write(chunk);
 		let nl = this.#buffer.indexOf("\n");
 		while (nl >= 0) {
 			const line = this.#buffer.slice(0, nl).trim();
@@ -117,6 +121,7 @@ class GuestDaemonSession {
 		if (parsed.schema !== MACHINE_GUEST_DAEMON_SCHEMA) return;
 		if (parsed.type === "ready") {
 			clearTimeout(readyTimer);
+			this.#bootId = typeof parsed.bootId === "string" ? parsed.bootId : undefined;
 			this.#resolveReady();
 			return;
 		}
@@ -148,14 +153,23 @@ class GuestDaemonSession {
 	async request(call: MachineGuestDaemonCall, signal: AbortSignal, timeoutMs = 30_000): Promise<unknown> {
 		if (this.#closed) throw new Error("MACHINE_GUEST_DAEMON_CLOSED");
 		signal.throwIfAborted();
-		await Promise.race([
-			this.#ready,
-			new Promise<never>((_, reject) => {
-				if (signal.aborted) return reject(signal.reason);
-				signal.addEventListener("abort", () => reject(signal.reason), { once: true });
-			}),
-		]);
+		let onReadyAbort: (() => void) | undefined;
+		try {
+			await Promise.race([
+				this.#ready,
+				new Promise<never>((_, reject) => {
+					if (signal.aborted) return reject(signal.reason);
+					onReadyAbort = () => reject(signal.reason);
+					signal.addEventListener("abort", onReadyAbort, { once: true });
+				}),
+			]);
+		} finally {
+			if (onReadyAbort) signal.removeEventListener("abort", onReadyAbort);
+		}
 		if (this.#closed) throw new Error("MACHINE_GUEST_DAEMON_CLOSED");
+		if (call.expectedBootId !== undefined && this.#bootId !== call.expectedBootId) {
+			throw new Error("MACHINE_GUEST_BOOT_CHANGED");
+		}
 		const id = randomUUID();
 		return new Promise<unknown>((resolve, reject) => {
 			const timer = setTimeout(() => {
@@ -256,8 +270,7 @@ export class MachineGuestDaemonPool {
 			if (
 				createdSession &&
 				error instanceof Error &&
-				(error.message === "MACHINE_GUEST_DAEMON_READY_TIMEOUT" ||
-					error.message === "MACHINE_GUEST_DAEMON_UNSUPPORTED" ||
+				(error.message === "MACHINE_GUEST_DAEMON_UNSUPPORTED" ||
 					error.message === "MACHINE_GUEST_DAEMON_ENDED" ||
 					error.message === "MACHINE_GUEST_DAEMON_FAILED")
 			) {

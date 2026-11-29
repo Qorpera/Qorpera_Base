@@ -117,6 +117,9 @@ begin
 		('public.qorpera_reserve_runtime_node_machine(uuid,text,text,text,text,text,bigint,bigint)', 'v_node.memory_bytes-v_node.headroom_memory_bytes', 'public.qorpera_runtime_node_memory_budget(v_node)', 1),
 		('public.qorpera_runtime_node_capacity(uuid)', 'v_node.memory_bytes-v_node.headroom_memory_bytes', 'public.qorpera_runtime_node_memory_budget(v_node)', 1),
 		('public.qorpera_runtime_node_capacity(uuid)',
+			'''CPU: (physical minus headroom) times allocation ratio minus reservations; memory: physical minus headroom minus reservations''',
+			'''CPU: (physical minus headroom) times allocation ratio minus reservations; memory: (physical minus headroom) times allocation ratio minus reservations''', 1),
+		('public.qorpera_runtime_node_capacity(uuid)',
 			'''allocatableCpuMillis'',public.qorpera_runtime_node_cpu_budget(v_node)',
 			'''allocatableCpuMillis'',public.qorpera_runtime_node_cpu_budget(v_node),
   ''physicalMemoryBytes'',v_node.memory_bytes,''headroomMemoryBytes'',v_node.headroom_memory_bytes,
@@ -169,7 +172,7 @@ begin
 	select disk_bytes, disk_overcommit_ratio into v_budget, v_overcommit
 	from public.qorpera_machine_executors where owner = p_owner;
 	if v_report.owner is null then
-		return v_budget * v_overcommit - public.qorpera_machine_executor_disk_used(p_owner, p_except_placement_id);
+		return v_budget - public.qorpera_machine_executor_disk_used(p_owner, p_except_placement_id);
 	end if;
 	v_physical_room := v_report.total_bytes - v_report.used_bytes - v_report.total_bytes / 5;
 	select coalesce(sum(greatest(machine.disk_bytes - coalesce((v_report.placement_used ->> placement.id::text)::bigint, 0), 0)), 0)
@@ -180,25 +183,14 @@ begin
 		and placement.id is distinct from p_except_placement_id
 		and not exists (select 1 from public.qorpera_runtime_node_demands demand where demand.allocation_id = placement.id
 			and demand.suspended_at <= v_report.reported_at - interval '30 seconds' and demand.released_at is null);
-	return (case when v_physical_room > 0 then v_physical_room * v_overcommit else v_physical_room end) - v_growth;
+	return v_physical_room - ceil(v_growth::numeric / case when v_physical_room > 0 then v_overcommit else 1 end)::bigint;
 end
 $$;
-
-select pg_temp.cap10x_patch('public.qorpera_admit_executor_machines(text,text,integer)'::regprocedure, array[
-$old$		v_need := v_machine.disk_bytes - v_disk - v_freeing;$old$,
-$new$		v_need := ceil((v_machine.disk_bytes - v_disk)::numeric /
-			case when v_report.owner is not null and v_report.total_bytes - v_report.used_bytes - v_report.total_bytes / 5 > 0
-				then v_executor.disk_overcommit_ratio else 1 end)::bigint - v_freeing;$new$
-]);
 
 alter table public.qorpera_coding_executors
 	alter column session_cpu_millis set default 250,
 	alter column session_memory_bytes set default 536870912,
 	alter column max_attached_sessions set default 24;
-
-update public.qorpera_coding_executors
-set session_cpu_millis = 250, session_memory_bytes = 536870912, max_attached_sessions = 24, updated_at = clock_timestamp()
-where session_cpu_millis = 1000 and session_memory_bytes = 2147483648 and max_attached_sessions = 6;
 
 select pg_temp.cap10x_patch('public.qorpera_enroll_runtime_node_inventory(jsonb)'::regprocedure, array[
 $old$'infrastructure','buildSpace','codeHosts','codingAuxiliary','webApps']<>'{}'::jsonb$old$,

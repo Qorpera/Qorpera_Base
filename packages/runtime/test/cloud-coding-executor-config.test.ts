@@ -68,10 +68,12 @@ describe("coding executor service configuration", () => {
 		);
 		expect(parseCodingExecutorConfiguration(fixture()).snapshots).toBeNull();
 		expect(parseCodingExecutorConfiguration(fixture()).standbyPoolSize).toBe(0);
+		expect(parseCodingExecutorConfiguration(fixture()).machineStandbyPoolSize).toBe(0);
 		const withStandby = parseCodingExecutorConfiguration({
 			...fixture(),
 			snapshots: { enabled: true, ttlSeconds: 86400, housekeepIntervalMs: 60000 },
 			standbyPoolSize: 2,
+			machineStandbyPoolSize: 3,
 		});
 		expect(withStandby.snapshots).toEqual({
 			enabled: true,
@@ -79,6 +81,7 @@ describe("coding executor service configuration", () => {
 			housekeepIntervalMs: 60000,
 		});
 		expect(withStandby.standbyPoolSize).toBe(2);
+		expect(withStandby.machineStandbyPoolSize).toBe(3);
 		for (const bad of [
 			{ snapshots: { enabled: "yes" } },
 			{ snapshots: { enabled: true, ttlSeconds: 10 } },
@@ -86,6 +89,8 @@ describe("coding executor service configuration", () => {
 			{ snapshots: { enabled: true, extra: 1 } },
 			{ standbyPoolSize: -1 },
 			{ standbyPoolSize: 99 },
+			{ machineStandbyPoolSize: -1 },
+			{ machineStandbyPoolSize: 99 },
 			{ statefulSleep: true },
 		]) {
 			expect(() => parseCodingExecutorConfiguration({ ...fixture(), ...bad })).toThrow(

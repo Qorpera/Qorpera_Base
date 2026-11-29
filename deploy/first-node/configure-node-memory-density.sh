@@ -9,6 +9,8 @@ CODING_CPU_MILLIS=250
 CODING_MEM_BYTES=536870912
 CODING_MAX_SESSIONS=24
 SLEEP_AFTER_SECONDS=600
+SYSCTL_FILE="/etc/sysctl.d/99-qorpera-node-density.conf"
+TMPFILES_KSM_FILE="/etc/tmpfiles.d/99-qorpera-ksm.conf"
 SHARED_ENV_FILE="/etc/qorpera/shared-execution.env"
 ENV_FILE="/etc/qorpera/node-capacity.env"
 
@@ -46,15 +48,37 @@ EOF
 	systemctl restart systemd-zram-setup@zram0.service 2>/dev/null || true
 fi
 
+if [[ -d /etc/tmpfiles.d ]]; then
+	cat >"${TMPFILES_KSM_FILE}" <<'EOF'
+w /sys/kernel/mm/ksm/run - - - - 1
+w /sys/kernel/mm/ksm/sleep_millisecs - - - - 200
+w /sys/kernel/mm/ksm/pages_to_scan - - - - 2000
+EOF
+	if command -v systemd-tmpfiles >/dev/null 2>&1; then
+		systemd-tmpfiles --create "${TMPFILES_KSM_FILE}" 2>/dev/null || true
+	fi
+fi
+
 if [[ -w /sys/kernel/mm/ksm/run ]]; then
 	echo 1 >/sys/kernel/mm/ksm/run
 	echo 200 >/sys/kernel/mm/ksm/sleep_millisecs
 	echo 2000 >/sys/kernel/mm/ksm/pages_to_scan
 fi
 
+if [[ -d /etc/sysctl.d ]]; then
+	cat >"${SYSCTL_FILE}" <<'EOF'
+vm.swappiness = 10
+vm.vfs_cache_pressure = 50
+EOF
+fi
+
 if command -v sysctl >/dev/null 2>&1; then
-	sysctl -w vm.swappiness=10 >/dev/null
-	sysctl -w vm.vfs_cache_pressure=50 >/dev/null
+	if [[ -f ${SYSCTL_FILE} ]]; then
+		sysctl -p "${SYSCTL_FILE}" >/dev/null
+	else
+		sysctl -w vm.swappiness=10 >/dev/null
+		sysctl -w vm.vfs_cache_pressure=50 >/dev/null
+	fi
 fi
 
 systemctl enable --now systemd-oomd.service 2>/dev/null || true
@@ -75,18 +99,30 @@ if [[ -f ${SHARED_ENV_FILE} ]] && grep -q '^QORPERA_SHARED_EXECUTION_SLOTS=16$' 
 fi
 
 if [[ -n ${SUPABASE_DB_URL:-} ]] && command -v psql >/dev/null 2>&1 && [[ -n ${QORPERA_NODE_ID:-} ]]; then
-	psql "${SUPABASE_DB_URL}" -v ON_ERROR_STOP=1 <<SQL
+	psql "${SUPABASE_DB_URL}" -v ON_ERROR_STOP=1 \
+		-v node_id="${QORPERA_NODE_ID}" \
+		-v cpu_ratio="${CPU_RATIO}" \
+		-v mem_ratio="${MEM_RATIO}" <<'SQL'
+begin;
+select set_config('request.jwt.claims', '{"role":"service_role"}', true);
 select public.qorpera_configure_runtime_node(
-	policy || jsonb_build_object('cpuAllocationRatio', ${CPU_RATIO}, 'memoryAllocationRatio', ${MEM_RATIO}),
-	(select version from public.qorpera_runtime_nodes where id = '${QORPERA_NODE_ID}'::uuid)
+	policy || jsonb_build_object('cpuAllocationRatio', :cpu_ratio, 'memoryAllocationRatio', :mem_ratio),
+	(select version from public.qorpera_runtime_nodes where id = :'node_id'::uuid)
 )
 from public.qorpera_runtime_node_policies
-where node_id = '${QORPERA_NODE_ID}'::uuid
+where node_id = :'node_id'::uuid
 order by version desc
 limit 1;
+commit;
 SQL
 	if [[ -n ${QORPERA_MACHINE_OWNER:-} ]]; then
-		psql "${SUPABASE_DB_URL}" -v ON_ERROR_STOP=1 -c \
-			"select public.qorpera_configure_machine_disk_overcommit('${QORPERA_MACHINE_OWNER}', ${DISK_RATIO}::smallint);"
+		psql "${SUPABASE_DB_URL}" -v ON_ERROR_STOP=1 \
+			-v owner="${QORPERA_MACHINE_OWNER}" \
+			-v disk_ratio="${DISK_RATIO}" <<'SQL'
+begin;
+select set_config('request.jwt.claims', '{"role":"service_role"}', true);
+select public.qorpera_configure_machine_disk_overcommit(:'owner', (:disk_ratio)::smallint);
+commit;
+SQL
 	fi
 fi

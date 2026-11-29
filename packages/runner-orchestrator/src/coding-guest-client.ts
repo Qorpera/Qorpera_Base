@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { StringDecoder } from "node:string_decoder";
 import {
 	CODING_GUEST,
 	type CodingGuestAnswers,
@@ -65,6 +66,7 @@ class CodingGuestDaemonSession {
 	readonly #ready: Promise<void>;
 	#resolveReady!: () => void;
 	#rejectReady!: (error: Error) => void;
+	readonly #decoder = new StringDecoder("utf8");
 	#buffer = "";
 	#closed = false;
 
@@ -114,7 +116,7 @@ class CodingGuestDaemonSession {
 	}
 
 	#onChunk(chunk: Buffer, readyTimer: NodeJS.Timeout): void {
-		this.#buffer += chunk.toString("utf8");
+		this.#buffer += this.#decoder.write(chunk);
 		let nl = this.#buffer.indexOf("\n");
 		while (nl >= 0) {
 			const line = this.#buffer.slice(0, nl).trim();
@@ -159,13 +161,19 @@ class CodingGuestDaemonSession {
 	): Promise<{ line: unknown; bytes: Buffer }> {
 		if (this.#closed) throw new Error("CODING_GUEST_DAEMON_CLOSED");
 		signal.throwIfAborted();
-		await Promise.race([
-			this.#ready,
-			new Promise<never>((_, reject) => {
-				if (signal.aborted) return reject(signal.reason);
-				signal.addEventListener("abort", () => reject(signal.reason), { once: true });
-			}),
-		]);
+		let onReadyAbort: (() => void) | undefined;
+		try {
+			await Promise.race([
+				this.#ready,
+				new Promise<never>((_, reject) => {
+					if (signal.aborted) return reject(signal.reason);
+					onReadyAbort = () => reject(signal.reason);
+					signal.addEventListener("abort", onReadyAbort, { once: true });
+				}),
+			]);
+		} finally {
+			if (onReadyAbort) signal.removeEventListener("abort", onReadyAbort);
+		}
 		if (this.#closed) throw new Error("CODING_GUEST_DAEMON_CLOSED");
 		const id = randomUUID();
 		return new Promise<{ line: unknown; bytes: Buffer }>((resolve, reject) => {
@@ -307,10 +315,7 @@ export class LxdCodingGuestClient {
 					session.close();
 					this.#daemon = undefined;
 				}
-				if (
-					error instanceof Error &&
-					(error.message === "CODING_GUEST_DAEMON_TIMEOUT" || error.message === "CODING_GUEST_DAEMON_UNSUPPORTED")
-				) {
+				if (error instanceof Error && error.message === "CODING_GUEST_DAEMON_UNSUPPORTED") {
 					this.#daemonUnsupported = true;
 				}
 			}

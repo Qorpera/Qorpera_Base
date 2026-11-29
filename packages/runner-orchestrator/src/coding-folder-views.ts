@@ -357,37 +357,41 @@ export class CodingFolderViews {
 		deadline: AbortSignal,
 	): Promise<{ mount: "mounted" | "closed"; packageCaches: boolean }> {
 		const guest = new LxdCodingGuestClient({ machine: session.machine, client: this.#client });
-		// Asked in v2, the agent also says whether the machine's package caches are ready; one from before refuses v2 as an
-		// invalid request, having done nothing, and is asked the same in v1, whose answer says nothing of them.
-		let request: CodingGuestRequests["mount"] = {
-			schema: CODING_GUEST_MOUNT_V2,
-			workerId: session.workerId,
-			uid: session.uid,
-			gid: session.uid,
-			view: { environmentId: session.environmentId, viewId: view.viewId, pass: view.pass },
-		};
-		for (;;) {
-			try {
-				const { mount, packageCaches } = await guest.mount(request, deadline);
-				if (mount !== "unanswered") return { mount, packageCaches: packageCaches === true };
-			} catch (error) {
-				if (signal.aborted) throw signal.reason;
-				if (
-					error instanceof CodingGuestRefused &&
-					error.code === "CODING_GUEST_REQUEST_INVALID" &&
-					request.schema === CODING_GUEST_MOUNT_V2
-				) {
-					request = { ...request, schema: "qorpera.coding-guest-mount/v1" };
-					continue;
+		try {
+			// Asked in v2, the agent also says whether the machine's package caches are ready; one from before refuses v2 as an
+			// invalid request, having done nothing, and is asked the same in v1, whose answer says nothing of them.
+			let request: CodingGuestRequests["mount"] = {
+				schema: CODING_GUEST_MOUNT_V2,
+				workerId: session.workerId,
+				uid: session.uid,
+				gid: session.uid,
+				view: { environmentId: session.environmentId, viewId: view.viewId, pass: view.pass },
+			};
+			for (;;) {
+				try {
+					const { mount, packageCaches } = await guest.mount(request, deadline);
+					if (mount !== "unanswered") return { mount, packageCaches: packageCaches === true };
+				} catch (error) {
+					if (signal.aborted) throw signal.reason;
+					if (
+						error instanceof CodingGuestRefused &&
+						error.code === "CODING_GUEST_REQUEST_INVALID" &&
+						request.schema === CODING_GUEST_MOUNT_V2
+					) {
+						request = { ...request, schema: "qorpera.coding-guest-mount/v1" };
+						continue;
+					}
+					if (error instanceof CodingGuestRefused && !GUEST_BUSY.has(error.code)) throw error;
+					// A request the client refuses, or an answer from the agent this executor just installed that is not
+					// one: trying again would hide it.
+					if (error instanceof Error && FINAL_GUEST_ERRORS.has(error.message)) throw error;
 				}
-				if (error instanceof CodingGuestRefused && !GUEST_BUSY.has(error.code)) throw error;
-				// A request the client refuses, or an answer from the agent this executor just installed that is not
-				// one: trying again would hide it.
-				if (error instanceof Error && FINAL_GUEST_ERRORS.has(error.message)) throw error;
+				// The same request again, after a busy agent, a failed exec or one that crashed: the agent starts the
+				// program only if it is not running.
+				await this.#pause(until, signal, deadline, "CODING_FOLDER_MOUNT_UNANSWERED");
 			}
-			// The same request again, after a busy agent, a failed exec or one that crashed: the agent starts the
-			// program only if it is not running.
-			await this.#pause(until, signal, deadline, "CODING_FOLDER_MOUNT_UNANSWERED");
+		} finally {
+			guest.close?.();
 		}
 	}
 
