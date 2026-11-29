@@ -1482,6 +1482,7 @@ mod tests {
                 sha256: "a".repeat(64),
                 bytes: 10,
                 content_type: "text/html".to_string(),
+                immutable: false,
             },
         );
         let manifest = SiteManifest {
@@ -1509,6 +1510,8 @@ mod tests {
                 },
             ],
             headers: Vec::new(),
+            spa_fallback: None,
+            not_found_page: None,
         };
         match resolve_static_path(&manifest, "/app/dashboard") {
             StaticResolution::File { path, status, .. } => {
