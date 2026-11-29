@@ -134,12 +134,13 @@ export function createGoogleAccessTokenExchange(client: GoogleOAuthClient): Goog
 				cache.set(refreshToken, { token, expiresAt: Date.now() + ttlMs });
 				return token;
 			})();
-			promise.catch(() => {});
 			entry = { promise, controller, waiters: 0 };
 			inflight.set(refreshToken, entry);
-			promise.finally(() => {
-				if (inflight?.get(refreshToken) === entry) inflight.delete(refreshToken);
-			});
+			promise
+				.finally(() => {
+					if (inflight?.get(refreshToken) === entry) inflight.delete(refreshToken);
+				})
+				.catch(() => {});
 		}
 		entry.waiters += 1;
 		let active = true;
@@ -148,7 +149,10 @@ export function createGoogleAccessTokenExchange(client: GoogleOAuthClient): Goog
 				if (!active) return;
 				active = false;
 				entry.waiters = Math.max(0, entry.waiters - 1);
-				if (entry.waiters === 0) entry.controller.abort(signal.reason);
+				if (entry.waiters === 0) {
+					if (inflight?.get(refreshToken) === entry) inflight.delete(refreshToken);
+					entry.controller.abort(signal.reason);
+				}
 				reject(signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason ?? "Aborted")));
 			};
 			signal.addEventListener("abort", onAbort, { once: true });

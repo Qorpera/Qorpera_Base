@@ -859,4 +859,43 @@ it("caches and deduplicates Google OAuth token exchanges and isolates sibling ca
 	exchange.evict(refreshToken, fetchImpl);
 	expect(await exchange(refreshToken, fetchImpl, new AbortController().signal)).toBe(`${accessToken}-2`);
 	expect(tokenFetches).toBe(2);
+
+	const unhandled: unknown[] = [];
+	const onUnhandled = (reason: unknown) => unhandled.push(reason);
+	process.on("unhandledRejection", onUnhandled);
+	try {
+		const failFetch: typeof fetch = async () => Response.json({ error: "invalid_grant" }, { status: 401 });
+		await expect(exchange(refreshToken, failFetch, new AbortController().signal)).rejects.toMatchObject({
+			reason: "authorization_required",
+		});
+
+		let slowCalls = 0;
+		let releaseSlow!: () => void;
+		const slowGate = new Promise<void>((resolve) => {
+			releaseSlow = resolve;
+		});
+		const abortRaceFetch: typeof fetch = async (_url, init) => {
+			slowCalls += 1;
+			const callNum = slowCalls;
+			if (callNum === 1) {
+				await slowGate;
+				if (init?.signal?.aborted) throw new Error("aborted");
+			}
+			return Response.json({ access_token: `${accessToken}-live-${callNum}`, expires_in: 3599, token_type: "Bearer" });
+		};
+		const soleAbort = new AbortController();
+		const doomed = exchange(refreshToken, abortRaceFetch, soleAbort.signal);
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		soleAbort.abort(new Error("sole caller aborted"));
+		await expect(doomed).rejects.toThrow("sole caller aborted");
+
+		const freshToken = await exchange(refreshToken, abortRaceFetch, new AbortController().signal);
+		expect(freshToken).toBe(`${accessToken}-live-2`);
+		releaseSlow();
+
+		await new Promise((resolve) => setTimeout(resolve, 25));
+		expect(unhandled).toEqual([]);
+	} finally {
+		process.off("unhandledRejection", onUnhandled);
+	}
 });
