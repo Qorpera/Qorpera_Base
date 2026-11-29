@@ -2130,7 +2130,7 @@ export function starterOrchestrationPlan(companyName: string): StarterSurfaceBun
 					session: {
 						heading: "Forudbestilling & levering",
 						prompt: "Tilføj 30 dages ro-garanti og tydelig Batch 1-levering under forudbestilling til 1.995 kr.",
-						reply: "Klar med 2 ændringer på Website. Sammenlign også de 3 retninger i Forsidens udtryk eller slå dem til/fra i Preview.",
+						reply: "Klar med 2 ændringer på Website. Vælg også en af de 3 retninger i Forsidens udtryk.",
 						changes: [
 							{
 								heading: "Tydelig pris: 1.995 kr. inkl. fragt",
@@ -2188,7 +2188,7 @@ export function starterOrchestrationPlan(companyName: string): StarterSurfaceBun
 					session: {
 						heading: "Opdatér BOM med BrainBit OEM",
 						prompt: "Lås BrainBit som elektronik-platform til Batch 1 og tilføj vaskbart inderfor i briefet.",
-						reply: "Har opdateret product/specs.json og product/brief.md med BrainBit-elektronik og 410 kr. landed COGS. Slå hver ændring til/fra for at se forskellen.",
+						reply: "Har opdateret product/specs.json og product/brief.md med BrainBit-elektronik og 410 kr. landed COGS. Skift mellem Base og Preview for at se forskellen.",
 						changes: [
 							{
 								heading: "Lås BrainBit OEM & sænk vægt til 44 g",

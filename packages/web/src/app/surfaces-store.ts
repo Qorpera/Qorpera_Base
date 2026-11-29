@@ -99,55 +99,6 @@ async function runBounded<T>(items: readonly T[], limit: number, worker: (item: 
 	);
 }
 
-const APPROVAL_STATUS_RANK: Record<SurfaceChangeUnit["status"], number> = {
-	staged: 0,
-	conflicted: 0,
-	reverted: 0,
-	merging: 1,
-	merged: 2,
-	discarded: 2,
-};
-
-function mergeApprovedSession(previous: SurfaceSession | undefined, incoming: SurfaceSession): SurfaceSession {
-	if (!previous) return incoming;
-	const newer = incoming.updatedAt >= previous.updatedAt ? incoming : previous;
-	const older = newer === incoming ? previous : incoming;
-	const olderById = new Map(older.changes.map((change) => [change.id, change]));
-	const changes = newer.changes.map((change) => {
-		const other = olderById.get(change.id);
-		if (!other) return change;
-		return APPROVAL_STATUS_RANK[other.status] > APPROVAL_STATUS_RANK[change.status] ? other : change;
-	});
-	const openChangeCount = countOpenSurfaceChanges(changes);
-	return { ...newer, changes, openChangeCount };
-}
-
-function approvalWaves(
-	changeIds: readonly string[],
-	changes: readonly SurfaceChangeUnit[] | undefined,
-): readonly (readonly string[])[] {
-	if (changeIds.length <= 1 || !changes?.length) return [changeIds];
-	const selected = new Set(changeIds);
-	const byId = new Map(changes.map((change) => [change.id, change]));
-	const remaining = new Set(changeIds);
-	const waves: string[][] = [];
-	while (remaining.size > 0) {
-		const wave: string[] = [];
-		for (const id of changeIds) {
-			if (!remaining.has(id)) continue;
-			const deps = byId.get(id)?.dependsOnChangeIds ?? [];
-			if (!deps.some((dep) => selected.has(dep) && remaining.has(dep))) wave.push(id);
-		}
-		if (wave.length === 0) {
-			for (const id of changeIds) if (remaining.has(id)) waves.push([id]);
-			break;
-		}
-		for (const id of wave) remaining.delete(id);
-		waves.push(wave);
-	}
-	return waves;
-}
-
 export type SurfacesClient = Pick<
 	CloudSurfacesClient,
 	| "listSurfaces"
@@ -246,7 +197,7 @@ const POLL_MS = 4_000;
 const FAST_POLL_MS = 1_000;
 const HINT_DEBOUNCE_MS = 50;
 const FOLDER_HINT_DEBOUNCE_MS = 50;
-export const PREVIEW_TOGGLE_DEBOUNCE_MS = 50;
+export const PREVIEW_SELECTION_DEBOUNCE_MS = 50;
 const PREVIEW_SYNC_RETRY_MS = [1_500, 3_000, 6_000] as const;
 export const PREVIEW_PASS_TTL_MS = 45_000;
 const MAX_LOCAL_SANDBOX_CACHE = 8;
@@ -420,7 +371,6 @@ export interface SurfacesState {
 	readonly device: SurfaceDevice;
 	readonly websiteZoom: number;
 	readonly phoneZoom: number;
-	readonly hiddenChanges: Readonly<Record<string, boolean>>;
 	readonly optionPick: Readonly<Record<string, string | null>>;
 	readonly publishedChangeIds: Readonly<Record<string, true>>;
 	readonly studioPatches: Readonly<Record<string, readonly StudioPatchOp[]>>;
@@ -718,11 +668,13 @@ export function pickedOptionChangeId(
 }
 
 export function isSessionChangeShown(
-	session: Pick<SurfaceSession, "id" | "changes"> & { readonly state?: SurfaceSession["state"] },
+	session: Pick<SurfaceSession, "id" | "changes">,
 	change: SurfaceChangeUnit,
-	state: Pick<SurfacesState, "hiddenChanges" | "optionPick">,
+	state: Pick<SurfacesState, "optionPick">,
+	shown: ReadonlySet<string>,
 ): boolean {
-	if (!isOpenChange(change)) return false;
+	if (change.status === "merging") return true;
+	if (!isOpenChange(change) || !shown.has(session.id)) return false;
 	if (change.optionGroupKey) {
 		let openInGroup = 0;
 		for (const item of session.changes) {
@@ -732,13 +684,25 @@ export function isSessionChangeShown(
 			return pickedOptionChangeId(session, change.optionGroupKey, state.optionPick) === change.id;
 		}
 	}
-	const explicit = state.hiddenChanges[change.id];
-	if (explicit !== undefined) return !explicit;
-	return session.state !== "failed";
+	return true;
 }
 
 export function openExplorations(workspace: SurfaceWorkspace | undefined): SurfaceExplorationSet[] {
 	return workspace?.explorations.filter((set) => set.status === "open") ?? [];
+}
+
+export function shownSessionIds(
+	state: Pick<SurfacesState, "drawer" | "variantPick">,
+	workspace: SurfaceWorkspace | undefined,
+): ReadonlySet<string> {
+	if (!workspace) return new Set();
+	const drawer = state.drawer;
+	if (drawer && drawer.surfaceId === workspace.surface.id && !drawer.explorationId) return new Set([drawer.sessionId]);
+	return new Set(
+		openExplorations(workspace)
+			.map((exploration) => state.variantPick[exploration.id] ?? exploration.variantSessionIds[0])
+			.filter((id): id is string => Boolean(id)),
+	);
 }
 
 function workspaceHasOpenWork(workspace: SurfaceWorkspace | undefined): boolean {
@@ -868,7 +832,7 @@ let lastIdentityFiles:
 			readonly pendingPatches: readonly PendingStudioPatch[] | undefined;
 			readonly workspace: SurfaceWorkspace | undefined;
 			readonly variantPick: Readonly<Record<string, string>>;
-			readonly hiddenChanges: Readonly<Record<string, boolean>>;
+			readonly drawer: SurfacesState["drawer"];
 			readonly optionPick: Readonly<Record<string, string | null>>;
 			readonly studioPatches: Readonly<Record<string, readonly StudioPatchOp[]>>;
 			readonly result: CompanyIdentityFiles;
@@ -921,7 +885,7 @@ export function companyIdentityFiles(state: SurfacesState): CompanyIdentityFiles
 		(liveMode ||
 			(last.workspace === workspace &&
 				last.variantPick === state.variantPick &&
-				last.hiddenChanges === state.hiddenChanges &&
+				last.drawer === state.drawer &&
 				last.optionPick === state.optionPick &&
 				last.studioPatches === state.studioPatches))
 	) {
@@ -933,16 +897,11 @@ export function companyIdentityFiles(state: SurfacesState): CompanyIdentityFiles
 	let files: Readonly<Record<string, string>> = baseFiles;
 	let binaries: Readonly<Record<string, StudioBinaryRef>> = baseBinaries;
 	if (!liveMode && workspace) {
-		const pickedVariants = new Set(
-			openExplorations(workspace)
-				.map((exploration) => state.variantPick[exploration.id] ?? exploration.variantSessionIds[0])
-				.filter((id): id is string => Boolean(id)),
-		);
+		const shown = shownSessionIds(state, workspace);
 		const ordered: StudioPatchChange[] = [];
 		for (const session of workspace.activeSessions) {
-			if (isOpenVariant(session, workspace) && !pickedVariants.has(session.id)) continue;
 			for (const change of session.changes) {
-				if (change.kind !== "folder_patch" || !isSessionChangeShown(session, change, state)) continue;
+				if (change.kind !== "folder_patch" || !isSessionChangeShown(session, change, state, shown)) continue;
 				const ops = state.studioPatches[change.id] ?? change.patchManifest;
 				if (ops?.length)
 					ordered.push({
@@ -981,7 +940,7 @@ export function companyIdentityFiles(state: SurfacesState): CompanyIdentityFiles
 		pendingPatches,
 		workspace,
 		variantPick: state.variantPick,
-		hiddenChanges: state.hiddenChanges,
+		drawer: state.drawer,
 		optionPick: state.optionPick,
 		studioPatches: state.studioPatches,
 		result,
@@ -1573,7 +1532,6 @@ interface LocalSandboxCacheEntry {
 	readonly localStudioBinaries: Readonly<Record<string, Readonly<Record<string, StudioBinaryRef>>>>;
 	readonly surfaceLooks: Readonly<Record<string, SurfaceLook>>;
 	readonly studioPatches: Readonly<Record<string, readonly StudioPatchOp[]>>;
-	readonly hiddenChanges: Readonly<Record<string, boolean>>;
 	readonly optionPick: Readonly<Record<string, string | null>>;
 	readonly publishedChangeIds: Readonly<Record<string, true>>;
 	readonly localCreatedIds: readonly string[];
@@ -1615,6 +1573,7 @@ export class SurfacesStore {
 	readonly #previewSyncDebounceWaiters = new Map<string, (() => void)[]>();
 	readonly #lastPreviewSyncKey = new Map<string, string>();
 	readonly #previewSyncSettledBaselineKey = new Map<string, string>();
+	#followedDrawer: SurfacesState["drawer"];
 	readonly #previewSyncRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
 	readonly #previewSyncRetryCounts = new Map<string, { readonly key: string; readonly count: number }>();
 	readonly #previewIdSelectionKey = new Map<string, string>();
@@ -1684,7 +1643,6 @@ export class SurfacesStore {
 			device: "desktop",
 			websiteZoom: DEFAULT_SURFACE_ZOOM,
 			phoneZoom: DEFAULT_SURFACE_ZOOM,
-			hiddenChanges: {},
 			optionPick: {},
 			publishedChangeIds: {},
 			studioPatches: {},
@@ -1726,6 +1684,20 @@ export class SurfacesStore {
 				if (this.isLocalInteractive) this.#persistLocalSandbox();
 			});
 		}
+		this.store.subscribe((state) => this.#followDrawer(state.drawer));
+	}
+
+	#followDrawer(drawer: SurfacesState["drawer"]): void {
+		const previous = this.#followedDrawer;
+		if (previous?.surfaceId === drawer?.surfaceId && previous?.sessionId === drawer?.sessionId) return;
+		this.#followedDrawer = drawer;
+		for (const surfaceId of new Set([previous?.surfaceId, drawer?.surfaceId])) {
+			const surface = this.state.surfaces.find((item) => item.id === surfaceId);
+			if (!surfaceId || !surface || surface.archetype === "ops") continue;
+			this.#previewSyncSettledBaselineKey.delete(surfaceId);
+			this.#clearPreviewSyncRetry(surfaceId);
+			void this.#syncPreview(surfaceId, { debounceMs: PREVIEW_SELECTION_DEBOUNCE_MS });
+		}
 	}
 
 	#persistLocalSandbox(): void {
@@ -1743,7 +1715,6 @@ export class SurfacesStore {
 			localStudioBinaries: state.localStudioBinaries,
 			surfaceLooks: state.surfaceLooks,
 			studioPatches: state.studioPatches,
-			hiddenChanges: state.hiddenChanges,
 			optionPick: state.optionPick,
 			publishedChangeIds: state.publishedChangeIds,
 			localCreatedIds: [...this.#localCreatedIds],
@@ -2233,7 +2204,6 @@ export class SurfacesStore {
 				localStudioBinaries: cached.localStudioBinaries,
 				surfaceLooks: cached.surfaceLooks,
 				studioPatches: cached.studioPatches,
-				hiddenChanges: cached.hiddenChanges,
 				optionPick: cached.optionPick ?? {},
 				publishedChangeIds: cached.publishedChangeIds ?? {},
 				...(error ? { error } : {}),
@@ -3925,32 +3895,22 @@ export class SurfacesStore {
 		const state = this.state;
 		const surface = state.surfaces.find((item) => item.id === surfaceId);
 		const dedicatedReport = Boolean(surface && this.lookOf(surface).kind === "report");
-		const wasHidden = !this.isChangeShown(changeId);
+		const owner = this.workspace(surfaceId)?.activeSessions.find((session) =>
+			session.changes.some((change) => change.id === changeId),
+		);
+		const wasShown = this.isChangeShown(changeId);
+		if (owner && !wasShown) this.openDrawer(surfaceId, owner.id);
 		const inTab = Boolean(!dedicatedReport && path && this.#deliverableHosts.get(surfaceId)?.(path));
 		if (inTab && state.mode === "compare") this.setMode("preview");
-		if (!inTab && !dedicatedReport && !wasHidden && state.mode === "report" && state.activeReportSlug === slug) {
+		if (!inTab && !dedicatedReport && wasShown && state.mode === "report" && state.activeReportSlug === slug) {
 			this.store.set({ mode: "preview", activeReportSlug: undefined });
 			return;
 		}
-		this.store.set((current) => {
-			let hiddenChanges = current.hiddenChanges;
-			if (wasHidden) {
-				const nextHidden = { ...hiddenChanges };
-				const failedOwner = this.#changeBelongsToFailedSession(changeId);
-				if (failedOwner) nextHidden[changeId] = false;
-				else delete nextHidden[changeId];
-				hiddenChanges = nextHidden;
-			}
-			return {
-				hiddenChanges,
-				mode: dedicatedReport || inTab ? ("preview" as const) : ("report" as const),
-				activeReportSlug: slug,
-				...(current.previewPanel === "closed" ? { previewPanel: "open" as const } : {}),
-			};
-		});
-		if (wasHidden) {
-			await this.#syncPreview(surfaceId, { debounceMs: PREVIEW_TOGGLE_DEBOUNCE_MS });
-		}
+		this.store.set((current) => ({
+			mode: dedicatedReport || inTab ? ("preview" as const) : ("report" as const),
+			activeReportSlug: slug,
+			...(current.previewPanel === "closed" ? { previewPanel: "open" as const } : {}),
+		}));
 	}
 
 	openPreviewPanel(surfaceId?: string): void {
@@ -4300,7 +4260,9 @@ export class SurfacesStore {
 				? { ...options, previewBaseChangeIds: [] }
 				: options.previewBaseChangeIds === undefined && this.state.mode !== "live"
 					? (() => {
-							const previewBaseChangeIds = this.visiblePreviewChangeIds(surfaceId);
+							const previewBaseChangeIds = (this.workspace(surfaceId)?.activeSessions ?? []).flatMap((session) =>
+								session.changes.filter((change) => change.status === "merging").map((change) => change.id),
+							);
 							return previewBaseChangeIds.length > 0 ? { ...options, previewBaseChangeIds } : options;
 						})()
 					: options;
@@ -4855,159 +4817,6 @@ export class SurfacesStore {
 		return true;
 	}
 
-	async approveChanges(
-		surfaceId: string,
-		groups: readonly { readonly sessionId: string; readonly changeIds: readonly string[] }[],
-	): Promise<boolean> {
-		const targets = groups.filter((group) => group.changeIds.length > 0);
-		const ids = targets.flatMap((group) => group.changeIds);
-		if (ids.length === 0) return false;
-		const titleOf = (id: string): string =>
-			targets
-				.map((group) => this.session(group.sessionId)?.changes.find((change) => change.id === id)?.title)
-				.find(Boolean) ?? "";
-		const labelFor = (done: readonly string[]): string =>
-			done.length === 1 ? titleOf(done[0]!) : t("{count} changes", { count: done.length });
-		const verb = this.#undoVerbFor(surfaceId);
-		if (this.isLocalInteractive && isLocalSurfaceId(surfaceId)) {
-			const now = new Date().toISOString();
-			const updatedSessions: SurfaceSession[] = [];
-			for (const group of targets) {
-				const found = this.#sessionAt(group.sessionId);
-				if (!found) continue;
-				const chosen = new Set(group.changeIds);
-				const drawerOpen = this.drawerOpenOn(group.sessionId);
-				const changes = found.session.changes.map((change) =>
-					chosen.has(change.id) && isOpenChange(change)
-						? { ...change, status: "merged" as const, canUndo: true, resolvedAt: now }
-						: change,
-				);
-				const openCount = countOpenSurfaceChanges(changes);
-				updatedSessions.push({
-					...found.session,
-					state: openCount === 0 && !drawerOpen ? "completed" : "ready",
-					hasActiveChat: drawerOpen,
-					changes,
-					openChangeCount: openCount,
-					messages: [
-						...found.session.messages,
-						...found.session.changes
-							.filter((change) => chosen.has(change.id) && isOpenChange(change))
-							.map((change) => ({
-								id: `local-message-${++this.#localSeq}`,
-								sessionId: group.sessionId,
-								authorKind: "system" as const,
-								text: this.#doneLine(verb, change.title),
-								changeId: change.id,
-								createdAt: now,
-							})),
-					],
-					updatedAt: now,
-					closedAt: openCount === 0 && !drawerOpen ? now : null,
-				});
-			}
-			const done = ids.filter((id) =>
-				updatedSessions.some((session) => session.changes.some((change) => change.id === id)),
-			);
-			if (done.length === 0) return false;
-			this.#commitLocalChangesToBase(surfaceId, done);
-			for (const updated of updatedSessions)
-				this.#applySession(updated, approvalOutcome(updated, this.drawerOpenOn(updated.id)));
-			this.#offerUndo(labelFor(done), done, verb);
-			return true;
-		}
-		const client = this.#options.client;
-		if (!client) {
-			this.store.set({ error: this.#options.unavailableMessage });
-			return false;
-		}
-		const keys = ids.map((id) => `change:${id}`);
-		if (keys.some((key) => this.state.busy[key])) return false;
-		this.store.set((state) => {
-			const busy = { ...state.busy };
-			for (const key of keys) busy[key] = true;
-			return { busy, error: undefined };
-		});
-		const approved = new Map<string, SurfaceSession>();
-		const plans = targets.map((group) => {
-			const session = this.session(group.sessionId);
-			const open = session?.changes.filter(isOpenChange) ?? [];
-			const whole =
-				open.length === group.changeIds.length && open.every((change) => group.changeIds.includes(change.id));
-			return { group, whole, waves: whole ? [] : approvalWaves(group.changeIds, session?.changes) };
-		});
-		let firstError: unknown;
-		let hasError = false;
-		try {
-			// WHY: Independent sessions and dependency-free changes approve concurrently with bounded parallelism.
-			await runBounded(plans, SURFACE_BATCH_CONCURRENCY, async ({ group, whole, waves }) => {
-				try {
-					if (whole) {
-						approved.set(
-							group.sessionId,
-							mergeApprovedSession(
-								approved.get(group.sessionId),
-								await client.approveSessionAll(group.sessionId),
-							),
-						);
-						return;
-					}
-					for (const wave of waves) {
-						let waveError = false;
-						await runBounded(wave, SURFACE_BATCH_CONCURRENCY, async (id) => {
-							try {
-								const next = await client.approveSurfaceChange(id);
-								approved.set(group.sessionId, mergeApprovedSession(approved.get(group.sessionId), next));
-							} catch (error) {
-								if (!hasError) {
-									hasError = true;
-									firstError = error;
-								}
-								waveError = true;
-							}
-						});
-						if (waveError) return;
-					}
-				} catch (error) {
-					if (!hasError) {
-						hasError = true;
-						firstError = error;
-					}
-				}
-			});
-			if (hasError && !this.#options.signal.aborted)
-				this.store.set({
-					error: isMissingSurfaceRpcError(firstError) ? this.#options.unavailableMessage : describe(firstError),
-				});
-		} finally {
-			if (!this.#options.signal.aborted)
-				this.store.set((state) => {
-					const busy = { ...state.busy };
-					for (const key of keys) delete busy[key];
-					return { busy };
-				});
-		}
-		const finished = !hasError;
-		if (approved.size === 0) return false;
-		const statusById = new Map<string, SurfaceChangeUnit["status"]>();
-		for (const updated of approved.values()) {
-			if (this.drawerOpenOn(updated.id) && !updated.changes.some(isOpenChange)) {
-				this.store.set({ drawer: undefined });
-				void client.setSessionChatOpen(updated.id, false).catch(() => undefined);
-			}
-			this.#applySession(updated, approvalOutcome(updated, this.drawerOpenOn(updated.id)));
-			for (const change of updated.changes) statusById.set(change.id, change.status);
-		}
-		const merged = ids.filter((id) => statusById.get(id) === "merged");
-		const merging = ids.filter((id) => statusById.get(id) === "merging");
-		const done = [...merged, ...merging];
-		if (merging.length > 0) this.#offerPendingMerge(surfaceId, labelFor(done), done, verb);
-		else if (merged.length > 0) this.#offerUndo(labelFor(merged), merged, verb);
-		if (!finished || ids.some((id) => statusById.get(id) === "staged")) void this.refreshWorkspace(surfaceId);
-		void this.refreshSurfaces();
-		return finished;
-	}
-
 	async discardChange(sessionId: string, changeId: string): Promise<boolean> {
 		const found = this.#sessionAt(sessionId);
 		if (!found) return false;
@@ -5054,12 +4863,6 @@ export class SurfacesStore {
 				updatedAt: now,
 				closedAt: allDiscarded || closes ? now : null,
 			};
-			this.store.set((state) => {
-				if (state.hiddenChanges[changeId] === undefined) return {};
-				const hiddenChanges = { ...state.hiddenChanges };
-				delete hiddenChanges[changeId];
-				return { hiddenChanges };
-			});
 			const outcome: ApprovalOutcome = stillRunning
 				? "open"
 				: allDiscarded
@@ -5520,7 +5323,11 @@ export class SurfacesStore {
 		const previous = this.state.drawer;
 		if (previous?.sessionId === sessionId && !previous.explorationId) return;
 		if (previous) this.closeDrawer();
-		this.store.set({ drawer: { surfaceId, sessionId } });
+		const surface = this.state.surfaces.find((item) => item.id === surfaceId);
+		this.store.set((state) => ({
+			drawer: { surfaceId, sessionId },
+			...(state.mode === "live" && surface && surface.archetype !== "ops" ? { mode: "preview" as const } : {}),
+		}));
 		if (!isLocalSurfaceId(surfaceId))
 			void this.#options.client?.setSessionChatOpen(sessionId, true).catch(() => undefined);
 	}
@@ -5552,10 +5359,10 @@ export class SurfacesStore {
 		for (const workspace of Object.values(state.workspaces)) {
 			for (const session of workspace.activeSessions) {
 				const found = session.changes.find((item) => item.id === changeId);
-				if (found) return isSessionChangeShown(session, found, state);
+				if (found) return isSessionChangeShown(session, found, state, shownSessionIds(state, workspace));
 			}
 		}
-		return !state.hiddenChanges[changeId];
+		return false;
 	}
 
 	pickedOption(session: Pick<SurfaceSession, "id" | "changes">, optionGroupKey: string): string | null {
@@ -5584,12 +5391,9 @@ export class SurfacesStore {
 		const pickKey = groupKey ? optionGroupId(sessionId, groupKey) : null;
 		const finalizeLocalState = (): void => {
 			this.store.set((state) => {
-				const hiddenChanges = { ...state.hiddenChanges };
-				delete hiddenChanges[changeId];
 				const optionPick = { ...state.optionPick };
 				if (pickKey) delete optionPick[pickKey];
 				return {
-					hiddenChanges,
 					optionPick,
 					...(state.mode === "live" || state.mode === "report"
 						? { mode: "preview" as const, activeReportSlug: undefined }
@@ -5982,40 +5786,6 @@ export class SurfacesStore {
 		await this.#syncPreview(surfaceId);
 	}
 
-	#changeBelongsToFailedSession(changeId: string): boolean {
-		for (const workspace of Object.values(this.state.workspaces)) {
-			for (const session of workspace.activeSessions) {
-				if (session.changes.some((item) => item.id === changeId)) return session.state === "failed";
-			}
-		}
-		return false;
-	}
-
-	async toggleChange(surfaceId: string, changeId: string): Promise<void> {
-		this.#previewSyncSettledBaselineKey.delete(surfaceId);
-		this.#clearPreviewSyncRetry(surfaceId);
-		const currentlyShown = this.isChangeShown(changeId);
-		const failedOwner = this.#changeBelongsToFailedSession(changeId);
-		this.store.set((state) => {
-			const hiddenChanges = { ...state.hiddenChanges };
-			if (currentlyShown) {
-				if (failedOwner) delete hiddenChanges[changeId];
-				else hiddenChanges[changeId] = true;
-			} else if (failedOwner) {
-				hiddenChanges[changeId] = false;
-			} else {
-				delete hiddenChanges[changeId];
-			}
-			return {
-				hiddenChanges,
-				...(state.mode === "live" || state.mode === "report"
-					? { mode: "preview" as const, activeReportSlug: undefined }
-					: {}),
-			};
-		});
-		await this.#syncPreview(surfaceId, { debounceMs: PREVIEW_TOGGLE_DEBOUNCE_MS });
-	}
-
 	async pickVariant(surfaceId: string, explorationId: string, sessionId: string): Promise<void> {
 		this.#previewSyncSettledBaselineKey.delete(surfaceId);
 		this.#clearPreviewSyncRetry(surfaceId);
@@ -6055,24 +5825,17 @@ export class SurfacesStore {
 
 	activePreviewSessions(surfaceId: string): SurfaceSession[] {
 		const workspace = this.workspace(surfaceId);
-		const pickedExplorationSessions = new Set(
-			openExplorations(workspace)
-				.map((exploration) => this.pickedVariant(exploration))
-				.filter((id): id is string => Boolean(id)),
+		const shown = shownSessionIds(this.state, workspace);
+		return (workspace?.activeSessions ?? []).filter(
+			(session) => shown.has(session.id) || session.changes.some((change) => change.status === "merging"),
 		);
-		const sessions: SurfaceSession[] = [];
-		for (const session of workspace?.activeSessions ?? []) {
-			if (isOpenVariant(session, workspace) && !pickedExplorationSessions.has(session.id)) continue;
-			sessions.push(session);
-		}
-		return sessions;
 	}
 
 	previewSelection(surfaceId: string): { toggledChangeIds: string[]; explorationSessionId: string | null } {
 		const workspace = this.workspace(surfaceId);
-		const explorations = openExplorations(workspace);
-		const primaryExploration = explorations[0];
-		const explorationSessionId = primaryExploration ? (this.pickedVariant(primaryExploration) ?? null) : null;
+		const primaryExploration = openExplorations(workspace)[0];
+		const picked = primaryExploration ? this.pickedVariant(primaryExploration) : undefined;
+		const explorationSessionId = picked && shownSessionIds(this.state, workspace).has(picked) ? picked : null;
 		const toggledChangeIds: string[] = [];
 		for (const session of this.activePreviewSessions(surfaceId)) {
 			if (explorationSessionId && session.id === explorationSessionId) continue;
