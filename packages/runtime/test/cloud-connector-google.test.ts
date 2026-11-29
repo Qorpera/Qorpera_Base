@@ -881,7 +881,11 @@ it("caches and deduplicates Google OAuth token exchanges and isolates sibling ca
 				await slowGate;
 				if (init?.signal?.aborted) throw new Error("aborted");
 			}
-			return Response.json({ access_token: `${accessToken}-live-${callNum}`, expires_in: 3599, token_type: "Bearer" });
+			return Response.json({
+				access_token: `${accessToken}-live-${callNum}`,
+				expires_in: 3599,
+				token_type: "Bearer",
+			});
 		};
 		const soleAbort = new AbortController();
 		const doomed = exchange(refreshToken, abortRaceFetch, soleAbort.signal);

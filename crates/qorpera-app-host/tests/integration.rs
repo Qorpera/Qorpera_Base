@@ -3475,7 +3475,9 @@ async fn lxd_driver_pending_budget_guard_rejects_concurrent_second_start_while_f
     let d1 = Arc::clone(&driver);
     let l1 = Arc::clone(&logs);
     let first_task = tokio::spawn(async move { d1.start(spec1, l1).await });
-    create_entered.notified().await;
+    tokio::time::timeout(Duration::from_secs(10), create_entered.notified())
+        .await
+        .expect("first start did not reach LXD POST /1.0/instances");
 
     let second_err = driver.start(spec2, Arc::clone(&logs)).await.unwrap_err();
     assert!(second_err.starts_with("web_app_budget_exceeded"), "got {second_err}");
@@ -3544,7 +3546,8 @@ async fn oci_gc_waits_for_active_upload_and_deletes_only_unreferenced_images() {
 
     let reg_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let reg_addr = reg_listener.local_addr().unwrap();
-    let image_ref = format!("{reg_addr}/qorpera-apps/demo@{manifest_digest}");
+    let reg_server = format!("http://{reg_addr}");
+    let alias_ref = format!("qorpera-apps/demo@{manifest_digest}");
     let mb = Bytes::from(manifest_bytes);
     let cb = Bytes::from(cfg_bytes);
     let lb = Bytes::from(layer_buf);
@@ -3733,12 +3736,13 @@ async fn oci_gc_waits_for_active_upload_and_deletes_only_unreferenced_images() {
 
     let sp = sock_path.clone();
     let l1 = Arc::clone(&locks);
-    let iref = image_ref.clone();
     let import_task = tokio::spawn(async move {
-        ensure_oci_image_imported(&sp, "qorpera-web-apps", "http", &iref, &cfg, &l1).await
+        ensure_oci_image_imported(&sp, "qorpera-web-apps", &reg_server, &alias_ref, &cfg, &l1).await
     });
 
-    upload_entered.notified().await;
+    tokio::time::timeout(Duration::from_secs(10), upload_entered.notified())
+        .await
+        .expect("upload did not reach LXD POST /1.0/images");
     let lists_before_gc = alias_lists.load(Ordering::SeqCst);
 
     let sp_gc = sock_path.clone();
