@@ -62,6 +62,8 @@ cross join lateral (
 		when 'qorpera-member-pictures' then 'kept: member pictures (they belong to accounts)'
 		when 'qorpera-member-chat-images' then (
 			case
+				when o.name !~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/[0-9a-f]{64}\.(png|jpg|gif|webp)$'
+					then 'kept: unexpected name (no phase removes it)'
 				when exists (select 1 from public.qorpera_member_chat_image_deletions d where d.object_name = o.name)
 					then 'REMOVED: queued for cleanup (member chat image phase)'
 				when exists (select 1 from public.qorpera_member_chat_image_staging s

@@ -1500,7 +1500,9 @@ while it is being deleted), and for a `user` who is not another member of it.
   "qorpera.member-message/v1", userId, message}`. `text` may be blank when `images` is non-empty, otherwise non-blank,
   and at most 16 KiB (else 22023). `images` (optional, up to 5 `{sha256, bytes, mediaType}` entries totaling at most 8
   MiB) must already be uploaded by the caller to `qorpera-member-chat-images` (else P0002), where each member may keep
-  at most 20 unattached staged images per company and each `client_message_id` holds at most 5. `client_message_id` is
+  at most 20 unattached staged images per company and each `client_message_id` holds at most 5. `P0002` also arrives
+  when an image was claimed by `artifact-gc-worker` before sending; clear uploaded state and re-upload on retry
+  (uploads for a claimed name are refused until its 5-minute claim finishes or expires). `client_message_id` is
   the client's own uuid for the message: the same call again answers the same message and writes nothing; the id with
   other words or images or for another member is refused (23505). No read mark moves: a member's own messages are never
   unread to them.

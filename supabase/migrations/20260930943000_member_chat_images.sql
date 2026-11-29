@@ -150,7 +150,8 @@ create table public.qorpera_member_chat_image_deletions (
 		object_name ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/[0-9a-f]{64}\.(png|jpg|gif|webp)$'
 	),
 	profile_id uuid not null,
-	requested_at timestamptz not null default clock_timestamp()
+	requested_at timestamptz not null default clock_timestamp(),
+	claimed_until timestamptz
 );
 
 create index qorpera_member_chat_image_deletions_requested
@@ -256,6 +257,14 @@ begin
 		where m.profile_id = v_profile_id
 			and m.author_user_id = v_author
 			and m.client_message_id = v_client_id
+	) then
+		return false;
+	end if;
+	if exists (
+		select 1
+		from public.qorpera_member_chat_image_deletions as d
+		where d.object_name = p_object_name
+			and d.claimed_until > clock_timestamp()
 	) then
 		return false;
 	end if;
@@ -436,6 +445,14 @@ begin
 	) as staged;
 	if v_staged >= 20 then
 		raise exception 'too many staged member chat images' using errcode = '42501';
+	end if;
+	if exists (
+		select 1
+		from public.qorpera_member_chat_image_deletions as d
+		where d.object_name = new.name
+			and d.claimed_until > clock_timestamp()
+	) then
+		raise exception 'member chat image removal in progress' using errcode = '42501';
 	end if;
 	delete from public.qorpera_member_chat_image_deletions
 	where object_name = new.name;
@@ -820,12 +837,13 @@ begin
 	where d.object_name in (
 		select d2.object_name
 		from public.qorpera_member_chat_image_deletions as d2
-		where not exists (
-			select 1
-			from storage.objects as o
-			where o.bucket_id = 'qorpera-member-chat-images'
-				and o.name = d2.object_name
-		)
+		where (d2.claimed_until is null or d2.claimed_until <= clock_timestamp())
+			and not exists (
+				select 1
+				from storage.objects as o
+				where o.bucket_id = 'qorpera-member-chat-images'
+					and o.name = d2.object_name
+			)
 		order by d2.requested_at, d2.object_name
 		limit p_limit
 	);
@@ -879,20 +897,28 @@ begin
 		delete from public.qorpera_member_chat_image_staging
 		where object_name = v_staged.object_name;
 	end loop;
-	select coalesce(jsonb_agg(candidate.object_name order by candidate.object_name), '[]'::jsonb)
-	into v_objects
-	from (
-		select d.object_name
-		from public.qorpera_member_chat_image_deletions as d
-		where exists (
-			select 1
-			from storage.objects as o
-			where o.bucket_id = 'qorpera-member-chat-images'
-				and o.name = d.object_name
+	with picked as (
+		update public.qorpera_member_chat_image_deletions as d
+		set claimed_until = clock_timestamp() + interval '5 minutes'
+		where d.object_name in (
+			select d2.object_name
+			from public.qorpera_member_chat_image_deletions as d2
+			where (d2.claimed_until is null or d2.claimed_until <= clock_timestamp())
+				and exists (
+					select 1
+					from storage.objects as o
+					where o.bucket_id = 'qorpera-member-chat-images'
+						and o.name = d2.object_name
+				)
+			order by d2.requested_at, d2.object_name
+			limit p_limit
+			for update of d2 skip locked
 		)
-		order by d.requested_at, d.object_name
-		limit p_limit
-	) as candidate;
+		returning d.object_name
+	)
+	select coalesce(jsonb_agg(picked.object_name order by picked.object_name), '[]'::jsonb)
+	into v_objects
+	from picked;
 	return v_objects;
 end $$;
 

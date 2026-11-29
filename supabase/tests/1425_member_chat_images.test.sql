@@ -386,6 +386,7 @@ declare
 	v_claimed jsonb;
 	v_id2 uuid;
 	v_id8 uuid;
+	v_lease_blocked boolean;
 begin
 	perform pg_temp.mci_exec('a',
 		format('insert into storage.objects (bucket_id, name, metadata) values (''qorpera-member-chat-images'', %L, ''{"size":5000000}'')', v_obj2));
@@ -500,6 +501,10 @@ begin
 	perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
 	set local role service_role;
 	v_claimed := public.qorpera_claim_member_chat_image_gc(100);
+	perform pg_temp.mci_assert(
+		public.qorpera_claim_member_chat_image_gc(100) = '[]'::jsonb,
+		'second claim within lease does not re-offer claimed objects'
+	);
 	reset role;
 	perform set_config('request.jwt.claims', '', true);
 
@@ -530,11 +535,27 @@ begin
 	perform set_config('request.jwt.claims', '', true);
 
 	delete from storage.objects where bucket_id = 'qorpera-member-chat-images' and name in (v_obj8, v_obj_old, v_obj_purged);
+	perform pg_temp.mci_refused('a',
+		format('insert into storage.objects (bucket_id, name, metadata) values (''qorpera-member-chat-images'', %L, ''{"size":100}'')', v_obj_old),
+		'42501', 'policy refuses re-upload while gc lease is active');
+	v_lease_blocked := false;
+	begin
+		insert into storage.objects (bucket_id, name, metadata)
+		values ('qorpera-member-chat-images', v_obj_old, '{"size":100}');
+	exception when sqlstate '42501' then
+		v_lease_blocked := true;
+	end;
+	perform pg_temp.mci_assert(v_lease_blocked, 'trigger refuses re-upload while gc lease is active');
+
+	update public.qorpera_member_chat_image_deletions
+	set claimed_until = clock_timestamp() - interval '1 second'
+	where object_name = v_obj_old;
+
 	perform pg_temp.mci_exec('a',
 		format('insert into storage.objects (bucket_id, name, metadata) values (''qorpera-member-chat-images'', %L, ''{"size":100}'')', v_obj_old));
 	perform pg_temp.mci_assert(
 		not exists (select 1 from public.qorpera_member_chat_image_deletions where object_name = v_obj_old),
-		're-upload clears deletion ledger row'
+		're-upload after lease expiry clears deletion ledger row'
 	);
 	perform pg_temp.mci_call('a',
 		format('public.qorpera_send_member_message($shop, $b, %L, '''', %L::jsonb)',
