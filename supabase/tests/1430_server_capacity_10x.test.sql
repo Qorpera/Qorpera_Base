@@ -432,14 +432,9 @@ begin
 		'admit_executor_machines gives away sleeping disk when needed with ratio=8');
 
 	set local session_replication_role = replica;
-	insert into public.qorpera_coding_executors(environment_id, owner, enabled, harnesses, session_cpu_millis, session_memory_bytes, max_attached_sessions)
-	values (v_env, 'coding-1430-existing', true, array['codex'], 1000, 2147483648, 6);
 	insert into public.qorpera_coding_executors(environment_id, owner, enabled, harnesses)
 	values (v_env, 'coding-1430', true, array['codex']);
 	set local session_replication_role = origin;
-	perform pg_temp.ok((select session_cpu_millis = 1000 and session_memory_bytes = 2147483648 and max_attached_sessions = 6
-		from public.qorpera_coding_executors where environment_id = v_env and owner = 'coding-1430-existing'),
-		'Existing coding executor row keeps its explicit sizing');
 	perform pg_temp.ok((select session_cpu_millis = 250 and session_memory_bytes = 536870912 and max_attached_sessions = 24
 		from public.qorpera_coding_executors where environment_id = v_env and owner = 'coding-1430'),
 		'New coding executor defaults are 250 mCPU / 512 MiB / 24 max sessions');

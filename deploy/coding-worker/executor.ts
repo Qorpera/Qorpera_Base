@@ -176,12 +176,17 @@ interface Config {
 		housekeepIntervalMs?: number;
 	} | null;
 	standbyPoolSize: number;
-	machineStandbyPoolSize: number;
+	machineStandby: {
+		poolSize: number;
+		cpus: number;
+		memoryBytes: number;
+		rootDiskBytes: number;
+	} | null;
 }
 interface PinnedFile { path: string; sha256: string }
 const RESERVED_CREDENTIALS = new Set(["qorpera-coding-executor-config", "qorpera-coding-registry", "qorpera-coding-command", "qorpera-coding-peer-command"]);
 const CONFIG_KEYS = "commandPeers,commandPort,guest,owner,peerCommandPort,repositories,schema,storagePolicy,supabaseUrl,vmPolicy";
-const OPTIONAL_CONFIG_KEYS = new Set(["broker", "codeHost", "desktopStreams", "folder", "gitHttp", "machineStandbyPoolSize", "machines", "memberScreens", "memberStreams", "snapshots", "standbyPoolSize", "webHosting"]);
+const OPTIONAL_CONFIG_KEYS = new Set(["broker", "codeHost", "desktopStreams", "folder", "gitHttp", "machineStandby", "machines", "memberScreens", "memberStreams", "snapshots", "standbyPoolSize", "webHosting"]);
 function object(value: unknown): Record<string, unknown> {
 	if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("CODING_EXECUTOR_CONFIG_INVALID");
 	return value as Record<string, unknown>;
@@ -447,8 +452,8 @@ export function parseCodingExecutorConfiguration(value: unknown): Config {
 		desktopStreams: desktopStreamsConfig(config.desktopStreams),
 		webHosting: webHostingConfig(config.webHosting),
 		snapshots: snapshotsConfig(config.snapshots),
-		standbyPoolSize: standbyPoolSizeConfig(config.standbyPoolSize, CODING_STANDBY_MAX_POOL_SIZE),
-		machineStandbyPoolSize: standbyPoolSizeConfig(config.machineStandbyPoolSize, MACHINE_STANDBY_MAX_POOL_SIZE),
+		standbyPoolSize: standbyPoolSizeConfig(config.standbyPoolSize),
+		machineStandby: machineStandbyConfig(config.machineStandby, machines),
 	};
 }
 
@@ -477,11 +482,47 @@ function snapshotsConfig(value: unknown): Config["snapshots"] {
 	};
 }
 
-function standbyPoolSizeConfig(value: unknown, max: number): number {
+function standbyPoolSizeConfig(value: unknown): number {
 	if (value === undefined) return 0;
-	if (!Number.isSafeInteger(value) || Number(value) < 0 || Number(value) > max)
+	if (!Number.isSafeInteger(value) || Number(value) < 0 || Number(value) > CODING_STANDBY_MAX_POOL_SIZE)
 		throw new Error("CODING_EXECUTOR_CONFIG_INVALID");
 	return Number(value);
+}
+
+function machineStandbyConfig(value: unknown, machines: Config["machines"]): Config["machineStandby"] {
+	if (value === undefined) return null;
+	if (!machines) throw new Error("CODING_EXECUTOR_CONFIG_INVALID");
+	const input = object(value);
+	if (Object.keys(input).sort().join() !== "cpus,memoryBytes,poolSize,rootDiskBytes")
+		throw new Error("CODING_EXECUTOR_CONFIG_INVALID");
+	const poolSize = input.poolSize;
+	const cpus = input.cpus;
+	const memoryBytes = input.memoryBytes;
+	const rootDiskBytes = input.rootDiskBytes;
+	if (
+		!Number.isSafeInteger(poolSize) ||
+		Number(poolSize) < 0 ||
+		Number(poolSize) > MACHINE_STANDBY_MAX_POOL_SIZE ||
+		!Number.isSafeInteger(cpus) ||
+		Number(cpus) < 1 ||
+		Number(cpus) > 64 ||
+		!Number.isSafeInteger(memoryBytes) ||
+		Number(memoryBytes) < 1073741824 ||
+		Number(memoryBytes) > 1099511627776 ||
+		Number(memoryBytes) % 1073741824 !== 0 ||
+		!Number.isSafeInteger(rootDiskBytes) ||
+		Number(rootDiskBytes) < 10737418240 ||
+		Number(rootDiskBytes) > 2199023255552 ||
+		Number(rootDiskBytes) % 1073741824 !== 0
+	) {
+		throw new Error("CODING_EXECUTOR_CONFIG_INVALID");
+	}
+	return {
+		poolSize: Number(poolSize),
+		cpus: Number(cpus),
+		memoryBytes: Number(memoryBytes),
+		rootDiskBytes: Number(rootDiskBytes),
+	};
 }
 
 /** A loggable code for an executor error: fixed identifiers only (they carry
@@ -821,18 +862,18 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 	process.on("SIGINT", shutdown);
 	const machineLxd = config.machines ? new LxdUnixClient() : undefined;
 	const machineStandbyPool =
-		config.machines && config.machineStandbyPoolSize > 0
+		config.machines && config.machineStandby && config.machineStandby.poolSize > 0
 			? new CompanyMachineStandbyPool({
 					lxd: machineLxd!,
 					policy: {
 						project: config.machines.policy.project,
 						imageFingerprint: config.machines.policy.imageFingerprint,
 						storagePool: config.machines.policy.storagePool,
-						cpus: config.vmPolicy.cpus,
-						memoryBytes: config.vmPolicy.memoryBytes,
-						rootDiskBytes: config.vmPolicy.rootDiskBytes,
+						cpus: config.machineStandby.cpus,
+						memoryBytes: config.machineStandby.memoryBytes,
+						rootDiskBytes: config.machineStandby.rootDiskBytes,
 					},
-					standbyPoolSize: config.machineStandbyPoolSize,
+					standbyPoolSize: config.machineStandby.poolSize,
 					report: (event) => console.log(JSON.stringify(event)),
 				})
 			: undefined;

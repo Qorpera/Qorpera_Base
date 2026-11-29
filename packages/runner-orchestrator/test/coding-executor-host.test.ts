@@ -143,6 +143,7 @@ const mocked = vi.hoisted(() => ({
 	guestStatus: vi.fn(),
 	guestStatusAll: vi.fn(),
 	guestMount: vi.fn(),
+	guestClose: vi.fn(),
 	folderTransports: [] as Record<string, unknown>[],
 	/** The folder model's transports the host builds are the real ones, over the guest agent's client faked here. */
 	realTransports: false,
@@ -203,7 +204,7 @@ vi.mock("../src/coding-guest-client.ts", () => ({
 		status = mocked.guestStatus;
 		statusAll = mocked.guestStatusAll;
 		mount = mocked.guestMount;
-		close = vi.fn();
+		close = mocked.guestClose;
 	},
 	CodingGuestRefused: class extends Error {
 		readonly code: string;
@@ -11504,5 +11505,42 @@ describe("coding machine load reporting and horizontal overflow (step 5k)", () =
 			.catch((error: unknown) => error);
 		expect(nasError).toBeInstanceOf(CodingWorkspaceFailed);
 		expect((nasError as CodingWorkspaceFailed).message).toBe("CODING_SURFACE_FOLDER_MODEL_REQUIRED");
+	});
+
+	it("caches guest clients per machine boot and closes them on boot change, machine sleep, and host close", async () => {
+		const f = await folderFixture();
+		await f.host.prepareWorkspace(f.claim, f.turn(), f.signal);
+		f.host.endTurn(f.claim);
+		f.state.listed = [f.entry()];
+		await f.host.keep(f.signal);
+		expect(mocked.guestClose).not.toHaveBeenCalled();
+
+		const rebooted = randomUUID();
+		f.files.set("/proc/sys/kernel/random/boot_id", {
+			uid: 0,
+			gid: 0,
+			mode: 0o444,
+			content: Buffer.from(`${rebooted}\n`),
+		});
+		mocked.guestStatus.mockResolvedValue(f.status([], { bootId: rebooted }));
+		await f.host.keep(f.signal);
+		expect(mocked.guestClose).toHaveBeenCalledTimes(1);
+
+		f.state.listed = [f.entry({ sleepDue: true })];
+		expect(await f.host.housekeep(f.signal)).toEqual([
+			{ machineId: f.machine.machineId, step: "sleep", state: "done" },
+		]);
+		expect(mocked.guestClose).toHaveBeenCalledTimes(2);
+
+		const g = await folderFixture();
+		await g.host.prepareWorkspace(g.claim, g.turn(), g.signal);
+		g.host.endTurn(g.claim);
+		g.state.listed = [g.entry()];
+		await g.host.keep(g.signal);
+		expect(mocked.guestClose).toHaveBeenCalledTimes(2);
+		g.host.close();
+		expect(mocked.guestClose).toHaveBeenCalledTimes(3);
+		g.host.close();
+		expect(mocked.guestClose).toHaveBeenCalledTimes(3);
 	});
 });

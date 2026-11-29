@@ -27,6 +27,14 @@ done
 echo "Node density settings: cpu_allocation_ratio=${CPU_RATIO} memory_allocation_ratio=${MEM_RATIO} disk_overcommit_ratio=${DISK_RATIO} sleep_after_seconds=${SLEEP_AFTER_SECONDS}"
 echo "Coding session sizing: cpu_millis=${CODING_CPU_MILLIS} memory_bytes=${CODING_MEM_BYTES} max_attached_sessions=${CODING_MAX_SESSIONS}"
 
+for ratio_name in CPU_RATIO MEM_RATIO DISK_RATIO; do
+	ratio_val="${!ratio_name}"
+	if ! [[ ${ratio_val} =~ ^[1-9][0-9]*$ ]]; then
+		echo "${ratio_name} must be a positive integer: ${ratio_val}" >&2
+		exit 2
+	fi
+done
+
 if [[ ${APPLY} -ne 1 ]]; then
 	echo "Dry-run mode. Pass --apply to persist ZRAM / KSM / swappiness / systemd-oomd / control-plane capacity settings."
 	exit 0
@@ -106,7 +114,7 @@ if [[ -n ${SUPABASE_DB_URL:-} ]] && command -v psql >/dev/null 2>&1 && [[ -n ${Q
 begin;
 select set_config('request.jwt.claims', '{"role":"service_role"}', true);
 select public.qorpera_configure_runtime_node(
-	policy || jsonb_build_object('cpuAllocationRatio', :cpu_ratio, 'memoryAllocationRatio', :mem_ratio),
+	policy || jsonb_build_object('cpuAllocationRatio', (:'cpu_ratio')::int, 'memoryAllocationRatio', (:'mem_ratio')::int),
 	(select version from public.qorpera_runtime_nodes where id = :'node_id'::uuid)
 )
 from public.qorpera_runtime_node_policies

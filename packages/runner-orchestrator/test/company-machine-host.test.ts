@@ -42,6 +42,7 @@ import {
 	LxdCompanyMachineHost,
 	MAX_WATCHED_DESKTOPS,
 } from "../src/company-machine-host.ts";
+import { CompanyMachineStandbyPool } from "../src/company-machine-standby-pool.ts";
 import {
 	COMPANY_MACHINE_DESKTOP_VIEW,
 	COMPANY_MACHINE_DESKTOP_VIEW_PROGRAM,
@@ -166,6 +167,7 @@ async function fixture(
 		desktopStartGapMs?: number | undefined;
 		nodeStartGapMs?: number | undefined;
 		streamReleaseCacheMs?: number | undefined;
+		standbyPool?: CompanyMachineHostOptions["standbyPool"];
 	} = {},
 ) {
 	const { folder: withFolder, guestPageBytes, ...pins } = options;
@@ -9001,5 +9003,122 @@ describe("company machine host abort scoping, stream teardown, and pass pacing",
 			),
 		).rejects.toThrow("MACHINE_GUEST_BOOT_CHANGED");
 		expect(receivedStarts).toEqual([`${fWithPipe.boot}:${commandId1}`]);
+	});
+
+	it("claims a matching pre-warmed standby VM via rename without calling LXD create", async () => {
+		const f = await fixture();
+		const targetName = lxdCompanyMachineName(id(6));
+		const standbys = new Map<string, LxdInstanceRecord>();
+		let claimed: LxdInstanceRecord | undefined;
+		let pendingAction: LxdTrackedInstanceAction | undefined;
+		const baseSubmit = f.client.submitInstanceOperation.getMockImplementation()!;
+		f.client.getInstance.mockImplementation(async (...args: string[]) => {
+			const name = args[1];
+			return name ? (standbys.get(name) ?? (claimed?.name === name ? claimed : undefined)) : claimed;
+		});
+		f.client.submitInstanceOperation.mockImplementation(async (project, action) => {
+			pendingAction = action;
+			return baseSubmit(project, action);
+		});
+		f.client.inspectInstanceOperation.mockImplementation(async () => {
+			if (claimed && pendingAction && pendingAction.action !== "create" && pendingAction.action !== "delete") {
+				claimed.status = pendingAction.action === "start" ? "Running" : "Stopped";
+				claimed.statusCode = pendingAction.action === "start" ? 103 : 102;
+			}
+			pendingAction = undefined;
+			return "succeeded";
+		});
+
+		const renameInstance = vi.fn(async (_project: string, from: string, to: string) => {
+			const cur = standbys.get(from);
+			if (!cur) return;
+			standbys.delete(from);
+			const renamed: LxdInstanceRecord = { ...cur, name: to };
+			if (to === targetName) claimed = renamed;
+			else standbys.set(to, renamed);
+		});
+		const updateInstanceConfig = vi.fn(
+			async (
+				_project: string,
+				name: string,
+				patch: { config: Record<string, string>; devices: Record<string, Record<string, string>> },
+			) => {
+				const cur = standbys.get(name) ?? (claimed?.name === name ? claimed : undefined);
+				if (!cur) return;
+				const nextConfig: Record<string, string> = {};
+				for (const [key, value] of Object.entries(cur.config)) {
+					if (key.startsWith("volatile.") || key.startsWith("image.")) nextConfig[key] = value;
+				}
+				for (const [key, value] of Object.entries(patch.config)) nextConfig[key] = value;
+				cur.config = nextConfig;
+				cur.expandedConfig = { ...nextConfig };
+				cur.devices = structuredClone(patch.devices);
+				cur.expandedDevices = structuredClone(patch.devices);
+			},
+		);
+
+		const standbyPool = new CompanyMachineStandbyPool({
+			lxd: {
+				hasImage: vi.fn(async () => true),
+				listInstances: vi.fn(async () => [...standbys.values()]),
+				createInstance: vi.fn(async (_project, request) => {
+					standbys.set(request.name, {
+						name: request.name,
+						type: request.type,
+						status: "Stopped",
+						statusCode: 102,
+						profiles: [...request.profiles],
+						devices: structuredClone(request.devices),
+						expandedDevices: structuredClone(request.devices),
+						config: { ...request.config, "volatile.base_image": policy.imageFingerprint },
+						expandedConfig: { ...request.config, "volatile.base_image": policy.imageFingerprint },
+					});
+				}),
+				getInstance: vi.fn(
+					async (_project, name) => standbys.get(name) ?? (claimed?.name === name ? claimed : undefined),
+				),
+				renameInstance,
+				updateInstanceConfig,
+				deleteInstance: vi.fn(async (_project, name) => {
+					standbys.delete(name);
+					if (claimed?.name === name) claimed = undefined;
+				}),
+				setInstancePower: vi.fn(async () => undefined),
+			},
+			policy: {
+				project: policy.project,
+				imageFingerprint: policy.imageFingerprint,
+				storagePool: policy.storagePool,
+				cpus: 4,
+				memoryBytes: 8 * 1024 ** 3,
+				rootDiskBytes: 40 * 1024 ** 3,
+			},
+			standbyPoolSize: 1,
+		});
+
+		try {
+			standbyPool.start();
+			await standbyPool.waitIdle();
+			expect(standbyPool.readyCount()).toBe(1);
+
+			f.restart({ standbyPool });
+			expect(await f.host.pass(f.signal)).toEqual([{ placementId: id(6), step: "start", state: "done" }]);
+			expect(renameInstance).toHaveBeenCalledWith(
+				policy.project,
+				expect.stringMatching(/^qorpera-machine-standby-/),
+				targetName,
+				expect.any(AbortSignal),
+			);
+			expect(updateInstanceConfig).toHaveBeenCalledTimes(1);
+			expect(updateInstanceConfig.mock.calls[0]?.[2]?.devices?.network?.hwaddr).toBe(testAgentMac);
+			expect(f.client.submitInstanceOperation.mock.calls.map((call) => call[1].action)).toEqual(["start"]);
+			expect(f.order).toContain("lxd:start");
+			expect(f.order).not.toContain("lxd:create");
+			expect(f.calls.some((call) => call.method === "qorpera_mark_company_machine_running")).toBe(true);
+			expect(claimed?.status).toBe("Running");
+			expect(claimed?.devices.network?.hwaddr).toBe(testAgentMac);
+		} finally {
+			await standbyPool.close();
+		}
 	});
 });
