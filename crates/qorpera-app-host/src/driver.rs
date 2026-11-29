@@ -867,6 +867,7 @@ pub struct LxdAppDriver {
     pub oci_registry_scheme: Option<String>,
     pub oci_import: Option<OciImportConfig>,
     pub budget: Option<WebAppBudget>,
+    client: Arc<LxdUnixClient>,
     oci_locks: Arc<OciImportLocks>,
     budget_lock: Arc<tokio::sync::Mutex<()>>,
 }
@@ -887,6 +888,7 @@ impl LxdAppDriver {
         bind_ip: String,
         socket_path: PathBuf,
     ) -> Self {
+        let client = Arc::new(LxdUnixClient::new(socket_path.clone()));
         Self {
             project,
             egress_profile,
@@ -895,6 +897,7 @@ impl LxdAppDriver {
             oci_registry_scheme: None,
             oci_import: None,
             budget: None,
+            client,
             oci_locks: Arc::new(OciImportLocks::new()),
             budget_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
@@ -938,7 +941,7 @@ impl AppRuntimeDriver for LxdAppDriver {
         let profile = self.egress_profile.clone();
         let bind_ip = self.bind_ip.clone();
         let socket_path = self.socket_path.clone();
-        let client = LxdUnixClient::new(socket_path.clone());
+        let client = Arc::clone(&self.client);
         let oci_scheme = self.oci_registry_scheme.clone();
         let oci_import = self.oci_import.clone();
         let oci_locks = Arc::clone(&self.oci_locks);
@@ -1222,7 +1225,7 @@ impl AppRuntimeDriver for LxdAppDriver {
 
     fn stop(&self, deployment_id: &str) -> BoxFuture<'_, Result<(), String>> {
         let project = self.project.clone();
-        let client = LxdUnixClient::new(self.socket_path.clone());
+        let client = Arc::clone(&self.client);
         let cname = Self::container_name(deployment_id);
         Box::pin(async move {
             client
@@ -1234,7 +1237,7 @@ impl AppRuntimeDriver for LxdAppDriver {
     fn delete(&self, deployment_id: &str) -> BoxFuture<'_, Result<(), String>> {
         let project = self.project.clone();
         let socket_path = self.socket_path.clone();
-        let client = LxdUnixClient::new(socket_path.clone());
+        let client = Arc::clone(&self.client);
         let cname = Self::container_name(deployment_id);
         let run_oci_gc = self.oci_import.is_some();
         let oci_locks = Arc::clone(&self.oci_locks);
@@ -1254,7 +1257,7 @@ impl AppRuntimeDriver for LxdAppDriver {
 
     fn freeze(&self, deployment_id: &str) -> BoxFuture<'_, Result<(), String>> {
         let project = self.project.clone();
-        let client = LxdUnixClient::new(self.socket_path.clone());
+        let client = Arc::clone(&self.client);
         let cname = Self::container_name(deployment_id);
         Box::pin(async move {
             client
@@ -1265,7 +1268,7 @@ impl AppRuntimeDriver for LxdAppDriver {
 
     fn unfreeze(&self, deployment_id: &str) -> BoxFuture<'_, Result<(), String>> {
         let project = self.project.clone();
-        let client = LxdUnixClient::new(self.socket_path.clone());
+        let client = Arc::clone(&self.client);
         let cname = Self::container_name(deployment_id);
         let budget = self.budget;
         let budget_lock = Arc::clone(&self.budget_lock);
@@ -1307,7 +1310,7 @@ impl AppRuntimeDriver for LxdAppDriver {
 
     fn is_running(&self, deployment_id: &str) -> BoxFuture<'_, bool> {
         let project = self.project.clone();
-        let client = LxdUnixClient::new(self.socket_path.clone());
+        let client = Arc::clone(&self.client);
         let cname = Self::container_name(deployment_id);
         Box::pin(async move {
             match client.get_instance_status(&project, &cname).await {

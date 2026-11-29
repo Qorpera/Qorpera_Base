@@ -563,12 +563,44 @@ pub async fn proxy_http_or_ws(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn proxy_empty_request(
+async fn proxy_websocket(
+    upstream_addr: &str,
+    req: Request<Incoming>,
+    forwarded_host: &str,
+    client_ip: &str,
+    is_private: bool,
+    frame_ancestors: Option<&HeaderValue>,
+    ws_limiter: &Arc<WsLimiter>,
+    activity: &Arc<ActivityTracker>,
+    deployment_id: &str,
+    ws_heartbeat: Duration,
+    ws_idle_timeout: Duration,
+) -> Result<Response<BoxBody>, ProxyError> {
+    let upstream_conn =
+        connect_upstream_websocket(upstream_addr, ws_limiter, deployment_id, client_ip).await?;
+    finish_upstream_websocket(
+        upstream_conn,
+        req,
+        forwarded_host,
+        client_ip,
+        is_private,
+        frame_ancestors,
+        activity,
+        deployment_id,
+        ws_heartbeat,
+        ws_idle_timeout,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn proxy_buffered_request(
     pool: &PooledProxyClient,
     upstream_addr: &str,
     method: http::Method,
     path_and_query: &str,
     incoming_headers: &HeaderMap,
+    body: Bytes,
     forwarded_host: &str,
     client_ip: &str,
     is_private: bool,
@@ -583,7 +615,7 @@ pub async fn proxy_empty_request(
         copy_request_headers(incoming_headers, headers, forwarded_host, client_ip, false);
     }
     let upstream_req = out_builder
-        .body(full_body(Bytes::new()))
+        .body(full_body(body))
         .map_err(|e| ProxyError::UpstreamFailed(format!("build_retry_request_failed: {e}")))?;
     let upstream_res = tokio::time::timeout(PROXY_RESPONSE_TIMEOUT, pool.client.request(upstream_req))
         .await
@@ -594,21 +626,45 @@ pub async fn proxy_empty_request(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn proxy_websocket(
+pub async fn proxy_empty_request(
+    pool: &PooledProxyClient,
     upstream_addr: &str,
-    mut req: Request<Incoming>,
+    method: http::Method,
+    path_and_query: &str,
+    incoming_headers: &HeaderMap,
     forwarded_host: &str,
     client_ip: &str,
     is_private: bool,
     frame_ancestors: Option<&HeaderValue>,
-    ws_limiter: &Arc<WsLimiter>,
-    activity: &Arc<ActivityTracker>,
-    deployment_id: &str,
-    ws_heartbeat: Duration,
-    ws_idle_timeout: Duration,
 ) -> Result<Response<BoxBody>, ProxyError> {
+    proxy_buffered_request(
+        pool,
+        upstream_addr,
+        method,
+        path_and_query,
+        incoming_headers,
+        Bytes::new(),
+        forwarded_host,
+        client_ip,
+        is_private,
+        frame_ancestors,
+    )
+    .await
+}
+
+pub struct UpstreamWsConn {
+    sender: hyper::client::conn::http1::SendRequest<Incoming>,
+    permit: WsPermit,
+}
+
+pub async fn connect_upstream_websocket(
+    upstream_addr: &str,
+    ws_limiter: &Arc<WsLimiter>,
+    deployment_id: &str,
+    client_ip: &str,
+) -> Result<UpstreamWsConn, ProxyError> {
     // WHY: Cap concurrent upgraded WebSockets globally, per deployment, and per client IP before dialing upstream.
-    let ws_permit = ws_limiter
+    let permit = ws_limiter
         .try_acquire(deployment_id, client_ip)
         .ok_or(ProxyError::Overloaded)?;
     let stream = tokio::time::timeout(PROXY_CONNECT_TIMEOUT, TcpStream::connect(upstream_addr))
@@ -617,7 +673,7 @@ async fn proxy_websocket(
         .map_err(|e| ProxyError::ConnectFailed(format!("upstream_connect_failed: {e}")))?;
     let _ = stream.set_nodelay(true);
     let io = TokioIo::new(stream);
-    let (mut sender, conn) = tokio::time::timeout(
+    let (sender, conn) = tokio::time::timeout(
         WS_HANDSHAKE_TIMEOUT,
         hyper::client::conn::http1::handshake(io),
     )
@@ -627,7 +683,23 @@ async fn proxy_websocket(
     tokio::spawn(async move {
         let _ = conn.with_upgrades().await;
     });
+    Ok(UpstreamWsConn { sender, permit })
+}
 
+#[allow(clippy::too_many_arguments)]
+pub async fn finish_upstream_websocket(
+    mut upstream_conn: UpstreamWsConn,
+    mut req: Request<Incoming>,
+    forwarded_host: &str,
+    client_ip: &str,
+    is_private: bool,
+    frame_ancestors: Option<&HeaderValue>,
+    activity: &Arc<ActivityTracker>,
+    deployment_id: &str,
+    ws_heartbeat: Duration,
+    ws_idle_timeout: Duration,
+) -> Result<Response<BoxBody>, ProxyError> {
+    let ws_permit = upstream_conn.permit;
     let path_and_query = req
         .uri()
         .path_and_query()
@@ -646,10 +718,13 @@ async fn proxy_websocket(
         .body(req.into_body())
         .map_err(|e| ProxyError::UpstreamFailed(format!("build_upstream_request_failed: {e}")))?;
 
-    let mut upstream_res = tokio::time::timeout(WS_HANDSHAKE_TIMEOUT, sender.send_request(upstream_req))
-        .await
-        .map_err(|_| ProxyError::UpstreamFailed("ws_handshake_timeout".to_string()))?
-        .map_err(|e| ProxyError::UpstreamFailed(format!("upstream_send_failed: {e}")))?;
+    let mut upstream_res = tokio::time::timeout(
+        WS_HANDSHAKE_TIMEOUT,
+        upstream_conn.sender.send_request(upstream_req),
+    )
+    .await
+    .map_err(|_| ProxyError::UpstreamFailed("ws_handshake_timeout".to_string()))?
+    .map_err(|e| ProxyError::UpstreamFailed(format!("upstream_send_failed: {e}")))?;
 
     let status = upstream_res.status();
     let resp_headers = upstream_res.headers().clone();

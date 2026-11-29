@@ -7,6 +7,7 @@ const MAX_RECORD_BYTES = 1024 * 1024;
 const MAX_RECORDS = 50_000;
 const MAX_TEMP_FILES = 256;
 const MAX_AUDIT_BYTES = 128 * 1024 * 1024;
+const MAX_AUDIT_ROTATIONS = 3;
 
 interface DirectoryTracker {
 	known: Set<string>;
@@ -19,11 +20,12 @@ interface DirectoryTracker {
 export class ObjectGatewayJournal {
 	readonly #root: string;
 	readonly #maxRecords: number;
+	readonly #maxAuditBytes: number;
 	readonly #locks = new Map<string, Promise<unknown>>();
 	readonly #tracked = new Map<string, DirectoryTracker>();
 	readonly #creating = new Map<string, Promise<void>>();
 
-	constructor(root: string, maxRecords = MAX_RECORDS) {
+	constructor(root: string, maxRecords = MAX_RECORDS, options?: { readonly maxAuditBytes?: number }) {
 		if (!isAbsolute(root) || /[\0\r\n]/.test(root) || resolve(root) === "/") {
 			throw new Error("Gateway journal root must be a private absolute directory");
 		}
@@ -31,6 +33,10 @@ export class ObjectGatewayJournal {
 		if (!Number.isSafeInteger(maxRecords) || maxRecords < 1 || maxRecords > MAX_RECORDS)
 			throw new Error("Gateway journal capacity is invalid");
 		this.#maxRecords = maxRecords;
+		const maxAuditBytes = options?.maxAuditBytes ?? MAX_AUDIT_BYTES;
+		if (!Number.isSafeInteger(maxAuditBytes) || maxAuditBytes < 16 * 1024 || maxAuditBytes > MAX_AUDIT_BYTES)
+			throw new Error("Gateway audit capacity is invalid");
+		this.#maxAuditBytes = maxAuditBytes;
 	}
 
 	get maxRecords(): number {
@@ -201,23 +207,53 @@ export class ObjectGatewayJournal {
 			if (lines.some((line) => Buffer.byteLength(line) > 16 * 1024))
 				throw new Error("Gateway audit event is too large");
 			const encoded = lines.join("");
-			const handle = await open(
-				join(this.#root, "audit.jsonl"),
-				constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW,
-				0o600,
-			);
-			try {
-				const metadata = await handle.stat();
-				this.#private(metadata.mode, metadata.uid);
-				if (!metadata.isFile() || metadata.size + Buffer.byteLength(encoded) > MAX_AUDIT_BYTES)
-					throw new Error("Gateway audit capacity requires operator attention");
-				await handle.writeFile(encoded);
-				await handle.sync();
-			} finally {
-				await handle.close();
+			if (await this.#writeAuditBytes(encoded, true)) {
+				await this.#rotateAudit();
+				await this.#writeAuditBytes(encoded, false);
 			}
 			await this.#sync(this.#root);
 		});
+	}
+
+	async #writeAuditBytes(encoded: string, allowRotate: boolean): Promise<boolean> {
+		const handle = await open(
+			join(this.#root, "audit.jsonl"),
+			constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW,
+			0o600,
+		);
+		try {
+			const metadata = await handle.stat();
+			this.#private(metadata.mode, metadata.uid);
+			if (!metadata.isFile()) throw new Error("Gateway audit capacity requires operator attention");
+			const encodedBytes = Buffer.byteLength(encoded);
+			if (metadata.size > 0 && metadata.size + encodedBytes > this.#maxAuditBytes) {
+				if (allowRotate) return true;
+				throw new Error("Gateway audit capacity requires operator attention");
+			}
+			if (encodedBytes > this.#maxAuditBytes) throw new Error("Gateway audit event batch is too large");
+			await handle.writeFile(encoded);
+			await handle.sync();
+			return false;
+		} finally {
+			await handle.close();
+		}
+	}
+
+	async #rotateAudit(): Promise<void> {
+		await rm(join(this.#root, `audit.${MAX_AUDIT_ROTATIONS}.jsonl`), { force: true });
+		for (let slot = MAX_AUDIT_ROTATIONS - 1; slot >= 1; slot--) {
+			try {
+				await rename(join(this.#root, `audit.${slot}.jsonl`), join(this.#root, `audit.${slot + 1}.jsonl`));
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+			}
+		}
+		try {
+			await rename(join(this.#root, "audit.jsonl"), join(this.#root, "audit.1.jsonl"));
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		}
+		await this.#sync(this.#root);
 	}
 
 	#path(key: string): string {

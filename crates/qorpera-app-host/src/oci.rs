@@ -24,6 +24,7 @@ const REGISTRY_TIMEOUT: Duration = Duration::from_secs(30);
 const LAYER_TIMEOUT: Duration = Duration::from_secs(180);
 const LXD_IMAGE_UPLOAD_TIMEOUT: Duration = Duration::from_secs(180);
 const LXD_CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
+const LXD_GC_WAIT_TIMEOUT: Duration = Duration::from_secs(40);
 const MANIFEST_ACCEPT: &str = "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json";
 
 #[derive(Debug, Clone)]
@@ -857,7 +858,7 @@ pub async fn gc_unused_oci_images(
                     Some((base, _)) => format!("{}/wait?timeout=30", base.trim_end_matches('/')),
                     None => format!("{}/wait?timeout=30", d_env.operation.trim_end_matches('/')),
                 };
-                let _ = lxd_json_request(socket_path, Method::GET, &wait_path, None, LXD_CONTROL_TIMEOUT).await;
+                let _ = lxd_json_request(socket_path, Method::GET, &wait_path, None, LXD_GC_WAIT_TIMEOUT).await;
             }
             deleted += 1;
         }

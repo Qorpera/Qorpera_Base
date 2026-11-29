@@ -82,7 +82,7 @@ const TOOL_NAME = /^[a-z][a-z0-9_]{0,63}$/;
 const CALL_ID = /^[A-Za-z0-9_:.-]{1,160}$/;
 const MAX_ARGUMENT_BYTES = DEFAULT_TOOL_JSON_MAX_BYTES;
 export const MAX_TOOL_ARGUMENT_BYTES = 960 * 1024;
-const MAX_PARALLEL_READS = 6;
+const MAX_PARALLEL_READS = 16;
 const MAX_CONTENT_BYTES = 32 * 1024;
 const MAX_SOURCE_BYTES = 1024 * 1024;
 /** A webhook signing secret as Stripe and Standard Webhooks write it (`whsec_` and base64), also as text carries it

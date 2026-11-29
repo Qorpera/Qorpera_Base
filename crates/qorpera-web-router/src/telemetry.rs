@@ -244,14 +244,13 @@ impl AppTelemetryTracker {
 }
 
 async fn flush_batch_to_postgres(
-    database_url: &str,
+    client: &tokio_postgres::Client,
     batch: &[AppTelemetryBucketPayload],
 ) -> Result<i32, String> {
     if batch.is_empty() {
         return Ok(0);
     }
     let payload = serde_json::to_value(batch).map_err(|e| format!("serialize failed: {e}"))?;
-    let client = connect_postgres_client(database_url, TELEMETRY_FLUSH_TIMEOUT).await?;
     let row = tokio::time::timeout(
         TELEMETRY_FLUSH_TIMEOUT,
         client.query_one("SELECT public.qorpera_ingest_app_telemetry($1::jsonb)", &[&payload]),
@@ -263,14 +262,49 @@ async fn flush_batch_to_postgres(
 }
 
 pub async fn flush_telemetry_once(database_url: &str, telemetry: &AppTelemetryTracker) {
+    let mut client = None;
+    flush_telemetry_with_client(database_url, &mut client, telemetry).await;
+}
+
+async fn flush_telemetry_with_client(
+    database_url: &str,
+    client_slot: &mut Option<tokio_postgres::Client>,
+    telemetry: &AppTelemetryTracker,
+) {
     let drained = telemetry.drain();
     if drained.is_empty() {
         return;
     }
     let mut failed: Vec<AppTelemetryBucketPayload> = Vec::new();
     for chunk in drained.chunks(MAX_FLUSH_BATCH_SIZE) {
-        if let Err(err) = flush_batch_to_postgres(database_url, chunk).await {
-            warn!(error = %err, buckets = chunk.len(), "failed flushing app telemetry batch");
+        let mut flushed = false;
+        for attempt in 0..2 {
+            let needs_connect = client_slot.as_ref().is_none_or(|c| c.is_closed());
+            if needs_connect {
+                *client_slot = connect_postgres_client(database_url, TELEMETRY_FLUSH_TIMEOUT)
+                    .await
+                    .ok();
+            }
+            let Some(ref client) = *client_slot else {
+                if attempt == 1 {
+                    warn!(buckets = chunk.len(), "failed connecting postgres for app telemetry");
+                }
+                continue;
+            };
+            match flush_batch_to_postgres(client, chunk).await {
+                Ok(_) => {
+                    flushed = true;
+                    break;
+                }
+                Err(err) => {
+                    *client_slot = None;
+                    if attempt == 1 {
+                        warn!(error = %err, buckets = chunk.len(), "failed flushing app telemetry batch");
+                    }
+                }
+            }
+        }
+        if !flushed {
             failed.extend_from_slice(chunk);
         }
     }
@@ -286,6 +320,7 @@ pub fn spawn_telemetry_flusher(
     mut shutdown: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let mut client: Option<tokio_postgres::Client> = None;
         let mut ticker = tokio::time::interval(interval.max(Duration::from_secs(5)));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         ticker.tick().await;
@@ -294,13 +329,13 @@ pub fn spawn_telemetry_flusher(
                 biased;
                 changed = shutdown.changed() => {
                     if changed.is_err() || *shutdown.borrow() {
-                        flush_telemetry_once(&database_url, &telemetry).await;
+                        flush_telemetry_with_client(&database_url, &mut client, &telemetry).await;
                         info!("flushed app telemetry on shutdown");
                         break;
                     }
                 }
                 _ = ticker.tick() => {
-                    flush_telemetry_once(&database_url, &telemetry).await;
+                    flush_telemetry_with_client(&database_url, &mut client, &telemetry).await;
                 }
             }
         }

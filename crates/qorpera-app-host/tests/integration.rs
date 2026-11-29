@@ -2680,3 +2680,89 @@ async fn wake_refused_by_budget_keeps_container_frozen_and_port_reserved() {
     srv_task.abort();
     let _ = std::fs::remove_file(&sock_path);
 }
+
+#[tokio::test]
+async fn lxd_driver_reuses_unix_keepalive_connection_across_lifecycle_calls() {
+    use http::Response;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+
+    let accepted_conns = Arc::new(AtomicUsize::new(0));
+    let sock_path = PathBuf::from(format!("/tmp/qlxd-keepalive-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&sock_path);
+    let unix_listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+    let accepted_srv = Arc::clone(&accepted_conns);
+    let srv_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = unix_listener.accept().await else {
+                break;
+            };
+            accepted_srv.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |req: Request<hyper::body::Incoming>| async move {
+                    let method = req.method().clone();
+                    let path = req.uri().path().to_string();
+                    let _ = req.into_body().collect().await;
+                    let body = if method == Method::GET && path.ends_with("/state") {
+                        serde_json::json!({
+                            "type": "sync",
+                            "status_code": 200,
+                            "metadata": { "status": "Running" }
+                        })
+                    } else if method == Method::PUT && path.ends_with("/state") {
+                        serde_json::json!({
+                            "type": "sync",
+                            "status_code": 200,
+                            "metadata": {}
+                        })
+                    } else {
+                        serde_json::json!({
+                            "type": "sync",
+                            "status_code": 200,
+                            "metadata": {
+                                "name": "qapp-dep-ka",
+                                "status": "Frozen",
+                                "config": {
+                                    "limits.cpu": "1",
+                                    "limits.memory": "512MiB"
+                                },
+                                "expanded_config": {
+                                    "limits.cpu": "1",
+                                    "limits.memory": "512MiB"
+                                },
+                                "devices": {}
+                            }
+                        })
+                    };
+                    Ok::<_, std::convert::Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/json")
+                            .body(Full::new(Bytes::from(body.to_string())))
+                            .unwrap(),
+                    )
+                });
+                let _ = http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+
+    let driver = LxdAppDriver::with_socket_path(
+        "qorpera-web-apps".to_string(),
+        "qorpera-web-apps-egress".to_string(),
+        "127.0.0.1".to_string(),
+        sock_path.clone(),
+    );
+
+    assert!(driver.is_running("dep-ka").await);
+    assert!(driver.is_running("dep-ka").await);
+    driver.freeze("dep-ka").await.unwrap();
+    driver.unfreeze("dep-ka").await.unwrap();
+    driver.stop("dep-ka").await.unwrap();
+
+    assert_eq!(accepted_conns.load(Ordering::SeqCst), 1);
+
+    srv_task.abort();
+    let _ = std::fs::remove_file(&sock_path);
+}
