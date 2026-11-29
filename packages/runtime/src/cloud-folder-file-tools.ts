@@ -107,7 +107,7 @@ const CHANGED_WHILE_LISTED =
 /** A glob, as company_search's (MAX_QUERY there). */
 const MAX_GLOB = 256;
 const MAX_PATHS = 24;
-const READ_MANY_CONCURRENCY = 6;
+const READ_MANY_CONCURRENCY = 16;
 const LINE_RANGE_READ_BYTES = 256 * 1024;
 const MAX_LINE_NUMBER = 1_000_000;
 const MANY_JSON_BYTES = MAX_PATHS * (MAX_READ_BYTES * 6 + 32 * 1024);

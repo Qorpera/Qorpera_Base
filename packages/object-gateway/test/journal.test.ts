@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -155,5 +155,33 @@ describe("ObjectGatewayJournal durability and admission guards", () => {
 		await Promise.all([first, second]);
 		expect(resolvedCount).toBe(2);
 		expect(await journal.list("pending")).toEqual(["pending/a", "pending/b"]);
+	});
+
+	it("rotates audit logs at capacity with 0600 permissions and retains the latest 3 generations", async () => {
+		const root = await tempRoot();
+		const journal = new ObjectGatewayJournal(root, 10, { maxAuditBytes: 16 * 1024 });
+		const pad = "x".repeat(8 * 1024);
+
+		for (let i = 0; i < 6; i++) {
+			await journal.audit({ seq: i, pad });
+		}
+
+		const files = (await readdir(root)).filter((name) => name.startsWith("audit.")).sort();
+		expect(files).toEqual(["audit.1.jsonl", "audit.2.jsonl", "audit.3.jsonl", "audit.jsonl"]);
+		expect(files).not.toContain("audit.4.jsonl");
+
+		const activeStat = await lstat(join(root, "audit.jsonl"));
+		expect(activeStat.mode & 0o777).toBe(0o600);
+		const rotatedStat = await lstat(join(root, "audit.1.jsonl"));
+		expect(rotatedStat.mode & 0o777).toBe(0o600);
+
+		const seqs: number[] = [];
+		for (const file of ["audit.3.jsonl", "audit.2.jsonl", "audit.1.jsonl", "audit.jsonl"]) {
+			const content = await readFile(join(root, file), "utf8");
+			for (const line of content.trim().split("\n")) {
+				seqs.push((JSON.parse(line) as { seq: number }).seq);
+			}
+		}
+		expect(seqs).toEqual([2, 3, 4, 5]);
 	});
 });

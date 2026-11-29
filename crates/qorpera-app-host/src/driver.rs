@@ -885,6 +885,61 @@ fn extract_bound_port(info: &LxdInstanceInfo, bind_ip: &str) -> Option<u16> {
     Some(port)
 }
 
+#[derive(Clone, Copy)]
+struct PendingBudgetReservation {
+    cpu_millis: u64,
+    memory_bytes: u64,
+}
+
+struct PendingBudgetGuard {
+    pending: Arc<Mutex<HashMap<String, PendingBudgetReservation>>>,
+    name: String,
+}
+
+impl Drop for PendingBudgetGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.pending.lock() {
+            guard.remove(&self.name);
+        }
+    }
+}
+
+async fn reserve_web_app_budget(
+    client: &LxdUnixClient,
+    project: &str,
+    budget: WebAppBudget,
+    budget_lock: &tokio::sync::Mutex<()>,
+    pending: &Arc<Mutex<HashMap<String, PendingBudgetReservation>>>,
+    target_name: &str,
+    target_cpu_millis: u64,
+    target_memory_bytes: u64,
+) -> Result<PendingBudgetGuard, String> {
+    let _lock = budget_lock.lock().await;
+    check_web_app_budget(
+        client,
+        project,
+        budget,
+        pending,
+        target_name,
+        target_cpu_millis,
+        target_memory_bytes,
+    )
+    .await?;
+    if let Ok(mut guard) = pending.lock() {
+        guard.insert(
+            target_name.to_string(),
+            PendingBudgetReservation {
+                cpu_millis: target_cpu_millis,
+                memory_bytes: target_memory_bytes,
+            },
+        );
+    }
+    Ok(PendingBudgetGuard {
+        pending: Arc::clone(pending),
+        name: target_name.to_string(),
+    })
+}
+
 pub struct LxdAppDriver {
     pub project: String,
     pub egress_profile: String,
@@ -893,8 +948,10 @@ pub struct LxdAppDriver {
     pub oci_registry_scheme: Option<String>,
     pub oci_import: Option<OciImportConfig>,
     pub budget: Option<WebAppBudget>,
+    client: Arc<LxdUnixClient>,
     oci_locks: Arc<OciImportLocks>,
     budget_lock: Arc<tokio::sync::Mutex<()>>,
+    pending_budget: Arc<Mutex<HashMap<String, PendingBudgetReservation>>>,
 }
 
 impl LxdAppDriver {
@@ -913,6 +970,7 @@ impl LxdAppDriver {
         bind_ip: String,
         socket_path: PathBuf,
     ) -> Self {
+        let client = Arc::new(LxdUnixClient::new(socket_path.clone()));
         Self {
             project,
             egress_profile,
@@ -921,8 +979,10 @@ impl LxdAppDriver {
             oci_registry_scheme: None,
             oci_import: None,
             budget: None,
+            client,
             oci_locks: Arc::new(OciImportLocks::new()),
             budget_lock: Arc::new(tokio::sync::Mutex::new(())),
+            pending_budget: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -964,12 +1024,9 @@ impl AppRuntimeDriver for LxdAppDriver {
         let profile = self.egress_profile.clone();
         let bind_ip = self.bind_ip.clone();
         let socket_path = self.socket_path.clone();
-        let client = LxdUnixClient::new(socket_path.clone());
+        let client = Arc::clone(&self.client);
         let oci_scheme = self.oci_registry_scheme.clone();
         let oci_import = self.oci_import.clone();
-        let oci_locks = Arc::clone(&self.oci_locks);
-        let budget = self.budget;
-        let budget_lock = Arc::clone(&self.budget_lock);
         Box::pin(async move {
             let image = spec
                 .oci_image_ref
@@ -978,6 +1035,10 @@ impl AppRuntimeDriver for LxdAppDriver {
             if spec.memory_mb == 0 {
                 return Err("lxd driver requires memory_mb >= 1".to_string());
             }
+            let oci_locks = Arc::clone(&self.oci_locks);
+            let budget_lock = Arc::clone(&self.budget_lock);
+            let pending_budget = Arc::clone(&self.pending_budget);
+            let budget = self.budget;
             let cname = Self::container_name(&spec.deployment_id);
             let cpu_cores = spec.vcpu_limit.ceil().max(1.0) as u32;
             let target_cpu_millis = u64::from(cpu_cores).saturating_mul(1000);
@@ -989,17 +1050,6 @@ impl AppRuntimeDriver for LxdAppDriver {
 
             let active_port = match existing {
                 None => {
-                    if let Some(b) = budget {
-                        check_web_app_budget(
-                            &client,
-                            &project,
-                            b,
-                            &cname,
-                            target_cpu_millis,
-                            target_memory_bytes,
-                        )
-                        .await?;
-                    }
                     let mut config = serde_json::Map::new();
                     config.insert("security.nesting".to_string(), serde_json::json!("false"));
                     config.insert("security.privileged".to_string(), serde_json::json!("false"));
@@ -1021,6 +1071,23 @@ impl AppRuntimeDriver for LxdAppDriver {
                     );
 
                     let raw_source = parse_lxd_image_source(&image, oci_scheme.as_deref());
+                    let is_oci_import = oci_import.is_some()
+                        && raw_source.get("protocol").and_then(|v| v.as_str()) == Some("oci");
+                    if is_oci_import {
+                        if let Some(b) = budget {
+                            let _precheck = reserve_web_app_budget(
+                                &client,
+                                &project,
+                                b,
+                                &budget_lock,
+                                &pending_budget,
+                                &cname,
+                                target_cpu_millis,
+                                target_memory_bytes,
+                            )
+                            .await?;
+                        }
+                    }
                     let mut _fp_pin = None;
                     let resolved_source = if let Some(ref import_cfg) = oci_import {
                         if raw_source.get("protocol").and_then(|v| v.as_str()) == Some("oci") {
@@ -1054,17 +1121,19 @@ impl AppRuntimeDriver for LxdAppDriver {
                     };
 
                     let _budget_guard = if let Some(b) = budget {
-                        let guard = budget_lock.lock().await;
-                        check_web_app_budget(
-                            &client,
-                            &project,
-                            b,
-                            &cname,
-                            target_cpu_millis,
-                            target_memory_bytes,
+                        Some(
+                            reserve_web_app_budget(
+                                &client,
+                                &project,
+                                b,
+                                &budget_lock,
+                                &pending_budget,
+                                &cname,
+                                target_cpu_millis,
+                                target_memory_bytes,
+                            )
+                            .await?,
                         )
-                        .await?;
-                        Some(guard)
                     } else {
                         None
                     };
@@ -1108,17 +1177,19 @@ impl AppRuntimeDriver for LxdAppDriver {
                         }
                     }
                     let _budget_guard = if let Some(b) = budget {
-                        let guard = budget_lock.lock().await;
-                        check_web_app_budget(
-                            &client,
-                            &project,
-                            b,
-                            &cname,
-                            target_cpu_millis,
-                            target_memory_bytes,
+                        Some(
+                            reserve_web_app_budget(
+                                &client,
+                                &project,
+                                b,
+                                &budget_lock,
+                                &pending_budget,
+                                &cname,
+                                target_cpu_millis,
+                                target_memory_bytes,
+                            )
+                            .await?,
                         )
-                        .await?;
-                        Some(guard)
                     } else {
                         None
                     };
@@ -1137,17 +1208,19 @@ impl AppRuntimeDriver for LxdAppDriver {
                 Some(info) if info.status.eq_ignore_ascii_case("frozen") => {
                     let needs_limit_patch = container_limits_differ(&info, &expected_memory, &expected_cpu);
                     let _budget_guard = if let Some(b) = budget {
-                        let guard = budget_lock.lock().await;
-                        check_web_app_budget(
-                            &client,
-                            &project,
-                            b,
-                            &cname,
-                            target_cpu_millis,
-                            target_memory_bytes,
+                        Some(
+                            reserve_web_app_budget(
+                                &client,
+                                &project,
+                                b,
+                                &budget_lock,
+                                &pending_budget,
+                                &cname,
+                                target_cpu_millis,
+                                target_memory_bytes,
+                            )
+                            .await?,
                         )
-                        .await?;
-                        Some(guard)
                     } else {
                         None
                     };
@@ -1183,17 +1256,19 @@ impl AppRuntimeDriver for LxdAppDriver {
                 Some(info) => {
                     let needs_limit_patch = container_limits_differ(&info, &expected_memory, &expected_cpu);
                     let _budget_guard = if let Some(b) = budget {
-                        let guard = budget_lock.lock().await;
-                        check_web_app_budget(
-                            &client,
-                            &project,
-                            b,
-                            &cname,
-                            target_cpu_millis,
-                            target_memory_bytes,
+                        Some(
+                            reserve_web_app_budget(
+                                &client,
+                                &project,
+                                b,
+                                &budget_lock,
+                                &pending_budget,
+                                &cname,
+                                target_cpu_millis,
+                                target_memory_bytes,
+                            )
+                            .await?,
                         )
-                        .await?;
-                        Some(guard)
                     } else {
                         None
                     };
@@ -1248,7 +1323,7 @@ impl AppRuntimeDriver for LxdAppDriver {
 
     fn stop(&self, deployment_id: &str) -> BoxFuture<'_, Result<(), String>> {
         let project = self.project.clone();
-        let client = LxdUnixClient::new(self.socket_path.clone());
+        let client = Arc::clone(&self.client);
         let cname = Self::container_name(deployment_id);
         Box::pin(async move {
             client
@@ -1265,7 +1340,7 @@ impl AppRuntimeDriver for LxdAppDriver {
     fn delete_runtime_instance(&self, runtime_id: &str) -> BoxFuture<'_, Result<(), String>> {
         let project = self.project.clone();
         let socket_path = self.socket_path.clone();
-        let client = LxdUnixClient::new(socket_path.clone());
+        let client = Arc::clone(&self.client);
         let cname = runtime_id.to_string();
         let run_oci_gc = self.oci_import.is_some();
         let oci_locks = Arc::clone(&self.oci_locks);
@@ -1289,7 +1364,7 @@ impl AppRuntimeDriver for LxdAppDriver {
     fn list_managed_instances(&self) -> BoxFuture<'_, Result<Vec<ObservedManagedInstance>, String>> {
         let project = self.project.clone();
         let bind_ip = self.bind_ip.clone();
-        let client = LxdUnixClient::new(self.socket_path.clone());
+        let client = Arc::clone(&self.client);
         Box::pin(async move {
             let instances = client.list_instances(&project).await?;
             let mut observed = Vec::new();
@@ -1345,7 +1420,7 @@ impl AppRuntimeDriver for LxdAppDriver {
 
     fn freeze(&self, deployment_id: &str) -> BoxFuture<'_, Result<(), String>> {
         let project = self.project.clone();
-        let client = LxdUnixClient::new(self.socket_path.clone());
+        let client = Arc::clone(&self.client);
         let cname = Self::container_name(deployment_id);
         Box::pin(async move {
             client
@@ -1356,33 +1431,35 @@ impl AppRuntimeDriver for LxdAppDriver {
 
     fn unfreeze(&self, deployment_id: &str) -> BoxFuture<'_, Result<(), String>> {
         let project = self.project.clone();
-        let client = LxdUnixClient::new(self.socket_path.clone());
+        let client = Arc::clone(&self.client);
         let cname = Self::container_name(deployment_id);
         let budget = self.budget;
         let budget_lock = Arc::clone(&self.budget_lock);
+        let pending_budget = Arc::clone(&self.pending_budget);
         Box::pin(async move {
-            let _budget_guard = if budget.is_some() {
-                Some(budget_lock.lock().await)
-            } else {
-                None
-            };
             let info = client
                 .get_instance(&project, &cname)
                 .await?
                 .ok_or_else(|| format!("lxd_instance_not_found: {cname}"))?;
-            if let Some(b) = budget {
+            let _budget_guard = if let Some(b) = budget {
                 let target_cpu_millis = parse_instance_cpu_millis(&info)?;
                 let target_memory_bytes = parse_instance_memory_bytes(&info)?;
-                check_web_app_budget(
-                    &client,
-                    &project,
-                    b,
-                    &cname,
-                    target_cpu_millis,
-                    target_memory_bytes,
+                Some(
+                    reserve_web_app_budget(
+                        &client,
+                        &project,
+                        b,
+                        &budget_lock,
+                        &pending_budget,
+                        &cname,
+                        target_cpu_millis,
+                        target_memory_bytes,
+                    )
+                    .await?,
                 )
-                .await?;
-            }
+            } else {
+                None
+            };
             if info
                 .config
                 .get("limits.memory")
@@ -1398,7 +1475,7 @@ impl AppRuntimeDriver for LxdAppDriver {
 
     fn is_running(&self, deployment_id: &str) -> BoxFuture<'_, bool> {
         let project = self.project.clone();
-        let client = LxdUnixClient::new(self.socket_path.clone());
+        let client = Arc::clone(&self.client);
         let cname = Self::container_name(deployment_id);
         Box::pin(async move {
             match client.get_instance_status(&project, &cname).await {
@@ -1466,6 +1543,7 @@ async fn check_web_app_budget(
     client: &LxdUnixClient,
     project: &str,
     budget: WebAppBudget,
+    pending: &Arc<Mutex<HashMap<String, PendingBudgetReservation>>>,
     target_name: &str,
     target_cpu_millis: u64,
     target_memory_bytes: u64,
@@ -1483,20 +1561,39 @@ async fn check_web_app_budget(
         ));
     }
     let instances = client.list_instances(project).await?;
+    let pending_snapshot: HashMap<String, PendingBudgetReservation> = pending
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::with_capacity(instances.len());
     let mut other_count: usize = 0;
     let mut other_memory: u64 = 0;
     let mut other_running_cpu: u64 = 0;
     for inst in &instances {
+        seen_names.insert(inst.name.clone());
         if inst.name == target_name {
             continue;
         }
         other_count = other_count.saturating_add(1);
-        other_memory = other_memory.saturating_add(parse_instance_memory_bytes(inst)?);
-        let suspended =
-            inst.status.eq_ignore_ascii_case("stopped") || inst.status.eq_ignore_ascii_case("frozen");
-        if !suspended {
-            other_running_cpu = other_running_cpu.saturating_add(parse_instance_cpu_millis(inst)?);
+        if let Some(resv) = pending_snapshot.get(&inst.name) {
+            other_memory = other_memory.saturating_add(resv.memory_bytes);
+            other_running_cpu = other_running_cpu.saturating_add(resv.cpu_millis);
+        } else {
+            other_memory = other_memory.saturating_add(parse_instance_memory_bytes(inst)?);
+            let suspended =
+                inst.status.eq_ignore_ascii_case("stopped") || inst.status.eq_ignore_ascii_case("frozen");
+            if !suspended {
+                other_running_cpu = other_running_cpu.saturating_add(parse_instance_cpu_millis(inst)?);
+            }
         }
+    }
+    for (name, resv) in &pending_snapshot {
+        if name == target_name || seen_names.contains(name) {
+            continue;
+        }
+        other_count = other_count.saturating_add(1);
+        other_memory = other_memory.saturating_add(resv.memory_bytes);
+        other_running_cpu = other_running_cpu.saturating_add(resv.cpu_millis);
     }
     if other_count.saturating_add(1) > budget.max_containers {
         return Err(format!(

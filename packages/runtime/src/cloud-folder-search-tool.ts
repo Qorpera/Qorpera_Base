@@ -897,8 +897,14 @@ export function folderSearchText(
 			: undefined;
 		return lay(shown, first, seal(next, carried, showsFile, nextPrior)).text;
 	};
-	let shown = units.length;
-	while (shown > 1 && !fitsOneResult(lay(shown).text)) shown--;
+	let low = units.length === 0 ? 0 : 1;
+	let high = units.length;
+	while (low < high) {
+		const middle = Math.ceil((low + high) / 2);
+		if (fitsOneResult(lay(middle).text)) low = middle;
+		else high = middle - 1;
+	}
+	const shown = low;
 	if (shown === 0 || fitsOneResult(lay(shown).text)) return sealed(shown);
 	// One that does not fit whole: a hit without its context lines, then its line (or a link's target) shorter and
 	// shorter, then its path.

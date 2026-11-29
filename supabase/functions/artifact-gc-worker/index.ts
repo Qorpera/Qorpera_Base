@@ -120,7 +120,7 @@ Deno.serve(async (request) => {
 						if (error) throw new Error("Company storage cleanup completion failed");
 					},
 				},
-				{ budgetMs: Math.min(35_000, remainingMs()), concurrency: 4 },
+				{ budgetMs: Math.min(35_000, remainingMs()), concurrency: 12 },
 			);
 	}
 	const gatewayUrl = Deno.env.get("QORPERA_OBJECT_GATEWAY_URL")?.replace(/\/$/, "");
@@ -276,7 +276,7 @@ Deno.serve(async (request) => {
 							reconciliationFailed += 1;
 						}
 					},
-					{ budgetMs: Math.min(30_000, remainingMs()), concurrency: 4 },
+					{ budgetMs: Math.min(30_000, remainingMs()), concurrency: 12 },
 				);
 			} catch {
 				reconciliationFailed += 1;
@@ -284,7 +284,7 @@ Deno.serve(async (request) => {
 		}
 	}
 	const storage: ArtifactGcStorageProvider = createRoutedArtifactGcStorageProvider({
-		concurrency: 4,
+		concurrency: 12,
 		hasBudget: () => remainingMs() > 2_000,
 		removeSupabase: async (object, gcLeaseId) => {
 			const { data, error } = await client.rpc("qorpera_authorize_profile_object_deletion", {

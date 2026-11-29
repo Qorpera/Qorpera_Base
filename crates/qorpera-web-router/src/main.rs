@@ -12,6 +12,10 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tracing::info;
 
+const DEFAULT_WAKE_TIMEOUT_MS: u64 = 40_000;
+const MIN_WAKE_TIMEOUT_MS: u64 = 1_000;
+const MAX_WAKE_TIMEOUT_MS: u64 = 180_000;
+
 fn main() {
     let default_threads = std::thread::available_parallelism()
         .map_or(4, |n| n.get().clamp(2, 16));
@@ -86,6 +90,12 @@ async fn async_main() {
     let app_host_url = env::var("QORPERA_WEB_APP_HOST_URL").ok().filter(|v| !v.trim().is_empty());
     let database_url = read_secret("QORPERA_WEB_ROUTER_DATABASE_URL", "QORPERA_WEB_ROUTER_DATABASE_URL_FILE").ok();
 
+    let wake_timeout_ms = env::var("QORPERA_WEB_WAKE_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_WAKE_TIMEOUT_MS)
+        .clamp(MIN_WAKE_TIMEOUT_MS, MAX_WAKE_TIMEOUT_MS);
+
     let cfg = RouterConfig {
         public_bind,
         internal_bind,
@@ -103,7 +113,7 @@ async fn async_main() {
         unlock_limit_rps: 0.2,
         unlock_limit_burst: 5.0,
         app_host_url,
-        wake_timeout: Duration::from_secs(15),
+        wake_timeout: Duration::from_millis(wake_timeout_ms),
         dns_servers: dns_servers.clone(),
         database_url: database_url.clone(),
         auth_backend: None,

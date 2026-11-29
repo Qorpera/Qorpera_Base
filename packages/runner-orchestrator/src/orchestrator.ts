@@ -3135,7 +3135,7 @@ function folderDrainBackoff(previous: FolderDrainBackoff | undefined, now: numbe
 	};
 }
 
-const DEFAULT_COMPANY_CONCURRENCY = 4;
+const DEFAULT_COMPANY_CONCURRENCY = 8;
 const MAX_COMPANY_CONCURRENCY = 16;
 
 // WHY: companies in one drain or materialization page are independent transactions; bounded concurrency cuts multi-company reconcile latency while settling in-flight workers cleanly on abort.

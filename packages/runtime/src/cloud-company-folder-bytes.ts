@@ -528,7 +528,7 @@ export class HttpCloudCompanyFolderBytes implements CloudCompanyFolderBytes {
 	async #chunks(
 		file: CloudCompanyFolderFile,
 		signal: AbortSignal,
-	): Promise<{ readonly sha256: string; readonly bytes: number }[]> {
+	): Promise<readonly { readonly sha256: string; readonly bytes: number }[]> {
 		// WHY: canonical manifest hash proves chunks === [{ sha256: fileSha256, bytes }] without a manifest HTTP round trip.
 		if (canonicalSingleChunkManifestSha256(file) === file.manifestSha256)
 			return [{ sha256: file.fileSha256, bytes: file.bytes }];

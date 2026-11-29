@@ -162,13 +162,16 @@ export async function readReleaseKeys({ folder, legacy, owner = 0 }) {
 		need(folderInfo.isDirectory() && ownedSafely(folderInfo, owner), "RELEASE_KEYS_FOLDER");
 		const names = (await readdir(folder)).sort();
 		need(names.length <= MAX_RELEASE_KEYS, "RELEASE_KEYS_COUNT");
-		for (const name of names) {
-			const info = await lstat(join(folder, name));
-			need(info.isFile(), `RELEASE_KEYS_ENTRY ${name}`);
-			need(ownedSafely(info, owner) && info.size <= MAX_RELEASE_KEY_BYTES, `RELEASE_KEYS_FILE ${name}`);
-			need(RELEASE_KEY_NAME.test(name), `RELEASE_KEYS_NAME ${name}`);
-			files.push({ path: join(folder, name), info, label: name });
-		}
+		const listed = await Promise.all(
+			names.map(async (name) => {
+				const info = await lstat(join(folder, name));
+				need(info.isFile(), `RELEASE_KEYS_ENTRY ${name}`);
+				need(ownedSafely(info, owner) && info.size <= MAX_RELEASE_KEY_BYTES, `RELEASE_KEYS_FILE ${name}`);
+				need(RELEASE_KEY_NAME.test(name), `RELEASE_KEYS_NAME ${name}`);
+				return { path: join(folder, name), info, label: name };
+			}),
+		);
+		files.push(...listed);
 	}
 	const legacyInfo = await lstatOrNull(legacy);
 	if (legacyInfo) {
@@ -179,12 +182,15 @@ export async function readReleaseKeys({ folder, legacy, owner = 0 }) {
 		files.push({ path: legacy, info: legacyInfo, label: "legacy" });
 	}
 	const keys = new Map();
-	for (const { path, info, label } of files) {
-		const key = await readReleaseKey(path, info, owner, label);
-		const id = sha256(key.export({ type: "spki", format: "der" })).slice(0, 16);
-		need(label === "legacy" || label === `${id}.pem`, `RELEASE_KEYS_NAME ${label}`);
-		keys.set(id, key);
-	}
+	const loaded = await Promise.all(
+		files.map(async ({ path, info, label }) => {
+			const key = await readReleaseKey(path, info, owner, label);
+			const id = sha256(key.export({ type: "spki", format: "der" })).slice(0, 16);
+			need(label === "legacy" || label === `${id}.pem`, `RELEASE_KEYS_NAME ${label}`);
+			return [id, key];
+		}),
+	);
+	for (const [id, key] of loaded) keys.set(id, key);
 	need(keys.size <= MAX_RELEASE_KEYS, "RELEASE_KEYS_COUNT");
 	need(keys.size > 0, "RELEASE_KEYS_NONE");
 	return [...keys.keys()].sort().map((id) => ({ id, key: keys.get(id) }));
@@ -498,7 +504,11 @@ export class NodeAgent {
 			await this.ports.sleep(500);
 		}
 		need(same(command, expected), `ROLE_COMMAND ${role} ${command.join(" ")}`);
-		for (const url of settings.health) need(await this.ports.healthy(url), `ROLE_HEALTH ${role} ${url}`);
+		await Promise.all(
+			settings.health.map(async (url) => {
+				need(await this.ports.healthy(url), `ROLE_HEALTH ${role} ${url}`);
+			}),
+		);
 		// WHY: Filter journalctl with millisecond --since and --grep so any refusal since restart (including a failed first try before Restart=always) is caught without maxBuffer overflow.
 		need(
 			!(await this.ports.journalSince(settings.unit, since, { grep: REFUSAL })).includes(REFUSAL),
@@ -510,8 +520,10 @@ export class NodeAgent {
 	/** A role runs under its new unit once `switch` enabled it. Until every role has switched, releases do not apply:
 	 * an old and a new unit enabled side by side would conflict at boot. */
 	async assertSwitched(config, roles) {
-		const unswitched = [];
-		for (const role of roles) if (!(await this.ports.isEnabled(config.roles[role].unit))) unswitched.push(role);
+		const checks = await Promise.all(
+			roles.map(async (role) => ((await this.ports.isEnabled(config.roles[role].unit)) ? null : role)),
+		);
+		const unswitched = checks.filter((role) => role !== null);
 		need(!unswitched.length, `ROLES_NOT_SWITCHED ${unswitched.join(",")}`);
 	}
 
