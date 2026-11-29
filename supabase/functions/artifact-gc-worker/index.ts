@@ -5,7 +5,6 @@ import {
 	parseAuthorizedArtifactGcWorkerObjects,
 	parseCompanyObjectGcWorkerJob,
 	parseCompanyStorageDeletions,
-	parseFolderObjectGcClaim,
 	createRoutedArtifactGcStorageProvider,
 	resolveArtifactGcWorkerAuthorization,
 	runCompanyObjectGcWorkerJob,

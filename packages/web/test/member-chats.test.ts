@@ -2025,4 +2025,44 @@ describe("member chat images", () => {
 		expect(lines).toContain("Photo");
 		expect(lines).toContain("2 photos");
 	});
+
+	it("clears uploaded tracking on P0002 so retry re-uploads pictures", async () => {
+		const uploadImage = vi.fn(async () => true);
+		let attempts = 0;
+		const send = vi.fn(async (_userId: string, clientMessageId: string) => {
+			attempts += 1;
+			if (attempts === 1) {
+				throw new CloudRpcError("qorpera_send_member_message", {
+					message: "Upload images before sending",
+					code: "P0002",
+				});
+			}
+			return {
+				id: id(7950),
+				seq: 1,
+				authorUserId: me,
+				createdAt: "2026-11-10T09:00:00Z",
+				clientMessageId,
+				images: [makeImage(me, clientMessageId, pngSha, pngBytes.length, "image/png")],
+			};
+		});
+		const { controller } = chats({ uploadImage, send: send as MemberChatCalls["send"] });
+
+		const file = new File([pngBytes], "retry.png", { type: "image/png" });
+		expect(controller.send(sofie, "", [file])).toBe(true);
+		await vi.waitFor(() => {
+			expect(controller.thread(sofie).get().outgoing[0]?.failed).toBe(
+				"Not sent. Check your connection and try again.",
+			);
+		});
+		expect(uploadImage).toHaveBeenCalledTimes(1);
+		expect(controller.thread(sofie).get().outgoing[0]?.uploaded).toBeUndefined();
+
+		const clientId = controller.thread(sofie).get().outgoing[0]!.clientMessageId;
+		controller.retry(sofie, clientId);
+		await vi.waitFor(() => {
+			expect(controller.thread(sofie).get().outgoing[0]?.sent?.id).toBe(id(7950));
+		});
+		expect(uploadImage).toHaveBeenCalledTimes(2);
+	});
 });

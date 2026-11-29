@@ -398,6 +398,49 @@ export function parseFolderObjectGcClaim(value: unknown, leaseId: string): Folde
  * the phase for this run, so GC never crowds out live traffic, and so does the phase's time budget, so a slow gateway
  * never leaves the worker's other phases without time; the marks not reached expire. Any other failure leaves that
  * object's mark to expire. A failed sweep or claim fails the phase; the caller keeps it apart from the other phases. */
+export async function runFolderObjectGc(
+	store: FolderObjectGcStore,
+	leaseId: string,
+	limits: { sweep: number; claim: number; budgetMs: number } = { sweep: 25, claim: 25, budgetMs: 60_000 },
+	now: () => number = Date.now,
+): Promise<FolderObjectGcResult> {
+	const deadline = now() + limits.budgetMs;
+	const result: FolderObjectGcResult = {
+		enabled: false,
+		swept: 0,
+		claimed: 0,
+		removed: 0,
+		restored: 0,
+		stale: 0,
+		failed: 0,
+		stopped: false,
+	};
+	if (!(await store.enabled())) return result;
+	result.enabled = true;
+	result.swept = await store.sweep(limits.sweep);
+	const objects = parseFolderObjectGcClaim(await store.claim(limits.claim, leaseId), leaseId);
+	result.claimed = objects.length;
+	for (const object of objects) {
+		if (now() >= deadline) {
+			result.stopped = true;
+			break;
+		}
+		let outcome: FolderObjectGcOutcome | "busy";
+		try {
+			outcome = await store.collect(object);
+		} catch {
+			result.failed += 1;
+			continue;
+		}
+		if (outcome === "busy") {
+			result.stopped = true;
+			break;
+		}
+		result[outcome] += 1;
+	}
+	return result;
+}
+
 export interface MemberChatImageGcStore {
 	claim(limit: number): Promise<unknown>;
 	remove(paths: string[]): Promise<void>;
@@ -460,49 +503,6 @@ export async function runMemberChatImageGc(
 		} catch {
 			result.failed += chunk.length;
 		}
-	}
-	return result;
-}
-
-export async function runFolderObjectGc(
-	store: FolderObjectGcStore,
-	leaseId: string,
-	limits: { sweep: number; claim: number; budgetMs: number } = { sweep: 25, claim: 25, budgetMs: 60_000 },
-	now: () => number = Date.now,
-): Promise<FolderObjectGcResult> {
-	const deadline = now() + limits.budgetMs;
-	const result: FolderObjectGcResult = {
-		enabled: false,
-		swept: 0,
-		claimed: 0,
-		removed: 0,
-		restored: 0,
-		stale: 0,
-		failed: 0,
-		stopped: false,
-	};
-	if (!(await store.enabled())) return result;
-	result.enabled = true;
-	result.swept = await store.sweep(limits.sweep);
-	const objects = parseFolderObjectGcClaim(await store.claim(limits.claim, leaseId), leaseId);
-	result.claimed = objects.length;
-	for (const object of objects) {
-		if (now() >= deadline) {
-			result.stopped = true;
-			break;
-		}
-		let outcome: FolderObjectGcOutcome | "busy";
-		try {
-			outcome = await store.collect(object);
-		} catch {
-			result.failed += 1;
-			continue;
-		}
-		if (outcome === "busy") {
-			result.stopped = true;
-			break;
-		}
-		result[outcome] += 1;
 	}
 	return result;
 }

@@ -562,9 +562,19 @@ export class MemberChats {
 				}));
 			} catch (error) {
 				if (this.#stopped) return;
+				const missingUploads = error instanceof CloudRpcError && error.code === "P0002";
 				store.set((thread) => ({
 					outgoing: thread.outgoing.map((item) =>
-						item.clientMessageId === clientMessageId ? { ...item, failed: sendProblem(error) } : item,
+						item.clientMessageId === clientMessageId
+							? {
+									clientMessageId: item.clientMessageId,
+									text: item.text,
+									...(item.files ? { files: item.files } : {}),
+									...(!missingUploads && item.uploaded ? { uploaded: item.uploaded } : {}),
+									createdAt: item.createdAt,
+									failed: sendProblem(error),
+								}
+							: item,
 					),
 				}));
 			}

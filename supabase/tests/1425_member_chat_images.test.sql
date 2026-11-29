@@ -137,7 +137,9 @@ from unnest(array[
 	'public.qorpera_member_chat_image_name(uuid,uuid,uuid,text,text)',
 	'public.qorpera_member_chat_images_normalized(uuid,uuid,uuid,jsonb)',
 	'public.qorpera_member_message_json(uuid,bigint,uuid,timestamptz,timestamptz,text,uuid,jsonb)',
-	'public.qorpera_guard_member_chat_image_insert()'
+	'public.qorpera_guard_member_chat_image_insert()',
+	'public.qorpera_cleanup_member_chat_image_staging()',
+	'public.qorpera_capture_purged_member_chat_images()'
 ]) as signature,
 	unnest(array['anon', 'authenticated', 'service_role']) as role_name;
 
@@ -154,10 +156,14 @@ from unnest(array[
 ]) as signature;
 
 select pg_temp.mci_assert(
-	not has_table_privilege(role_name, 'public.qorpera_member_chat_image_deletions', priv),
-	role_name || ' may not ' || priv || ' qorpera_member_chat_image_deletions'
+	not has_table_privilege(role_name, table_name, priv),
+	role_name || ' may not ' || priv || ' ' || table_name
 )
-from unnest(array['anon', 'authenticated', 'service_role', 'qorpera_secret_broker']) as role_name,
+from unnest(array[
+	'public.qorpera_member_chat_image_deletions',
+	'public.qorpera_member_chat_image_staging'
+]) as table_name,
+	unnest(array['anon', 'authenticated', 'service_role', 'qorpera_secret_broker']) as role_name,
 	unnest(array['SELECT', 'INSERT', 'UPDATE', 'DELETE']) as priv;
 
 select pg_temp.mci_assert(
@@ -468,8 +474,24 @@ begin
 		updated_at = clock_timestamp() - interval '2 hours'
 	where bucket_id = 'qorpera-member-chat-images'
 		and name in (v_obj1, v_obj_old);
-	insert into storage.objects (bucket_id, name, metadata)
-	values ('qorpera-member-chat-images', v_obj_purged, '{"size":100}');
+	update public.qorpera_member_chat_image_staging
+	set staged_at = clock_timestamp() - interval '2 hours'
+	where object_name = v_obj_old;
+
+	insert into public.qorpera_profiles (id, name, created_by_user_id)
+	values (v_purged::uuid, 'Purged Img Shop', pg_temp.mci_user('a'));
+	insert into public.qorpera_profile_members (profile_id, user_id, email, display_name, role, joined_at)
+	values
+		(v_purged::uuid, pg_temp.mci_user('a'), 'img-ann@example.test', 'Ann', 'owner', statement_timestamp()),
+		(v_purged::uuid, pg_temp.mci_user('b'), 'img-bo@example.test', 'Bo', 'contributor', statement_timestamp());
+	perform pg_temp.mci_exec('a',
+		format('insert into storage.objects (bucket_id, name, metadata) values (''qorpera-member-chat-images'', %L, ''{"size":100}'')', v_obj_purged));
+	perform pg_temp.mci_call('a',
+		format('public.qorpera_send_member_message(%L, $b, %L, '''', %L::jsonb)',
+			v_purged,
+			v_msg_old,
+			jsonb_build_array(jsonb_build_object('sha256', repeat('f', 64), 'bytes', 100, 'mediaType', 'image/png'))::text));
+	delete from public.qorpera_profiles where id = v_purged::uuid;
 
 	perform pg_temp.mci_refused('a', 'select public.qorpera_claim_member_chat_image_gc(100)', '42501', 'member claiming chat image gc');
 	perform pg_temp.mci_refused(null, 'select public.qorpera_claim_member_chat_image_gc(100)', '42501', 'anon claiming chat image gc');
@@ -492,6 +514,12 @@ begin
 		'gc claims deleted, abandoned, and purged images only: ' || v_claimed::text
 	);
 
+	perform pg_temp.mci_refused('a',
+		format('select public.qorpera_send_member_message($shop, $b, %L, '''', %L::jsonb)',
+			v_msg_old,
+			jsonb_build_array(jsonb_build_object('sha256', repeat('e', 64), 'bytes', 100, 'mediaType', 'image/png'))::text),
+		'P0002', 'send refuses claimed staged object');
+
 	perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
 	set local role service_role;
 	perform pg_temp.mci_assert(
@@ -502,17 +530,28 @@ begin
 	perform set_config('request.jwt.claims', '', true);
 
 	delete from storage.objects where bucket_id = 'qorpera-member-chat-images' and name in (v_obj8, v_obj_old, v_obj_purged);
+	perform pg_temp.mci_exec('a',
+		format('insert into storage.objects (bucket_id, name, metadata) values (''qorpera-member-chat-images'', %L, ''{"size":100}'')', v_obj_old));
+	perform pg_temp.mci_assert(
+		not exists (select 1 from public.qorpera_member_chat_image_deletions where object_name = v_obj_old),
+		're-upload clears deletion ledger row'
+	);
+	perform pg_temp.mci_call('a',
+		format('public.qorpera_send_member_message($shop, $b, %L, '''', %L::jsonb)',
+			v_msg_old,
+			jsonb_build_array(jsonb_build_object('sha256', repeat('e', 64), 'bytes', 100, 'mediaType', 'image/png'))::text));
+
 	perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
 	set local role service_role;
 	perform pg_temp.mci_assert(
-		public.qorpera_complete_member_chat_image_gc(array[v_obj8, v_obj_old, v_obj_purged]) = 1,
-		'complete removes ledger row once storage object is gone'
+		public.qorpera_complete_member_chat_image_gc(array[v_obj8, v_obj_old, v_obj_purged]) = 2,
+		'complete removes ledger rows once storage objects are gone'
 	);
 	reset role;
 	perform set_config('request.jwt.claims', '', true);
 	perform pg_temp.mci_assert(
-		not exists (select 1 from public.qorpera_member_chat_image_deletions where object_name = v_obj8),
-		'completed deletion ledger row removed'
+		not exists (select 1 from public.qorpera_member_chat_image_deletions where object_name in (v_obj8, v_obj_purged)),
+		'completed deletion ledger rows removed'
 	);
 
 	perform pg_temp.mci_exec('b',
