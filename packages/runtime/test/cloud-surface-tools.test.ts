@@ -482,6 +482,7 @@ describe("cloud surface runtime tools", () => {
 				surfaceSlug: "inbox",
 				surfaceTitle: "Inbox",
 				sourceKind: "native_ops",
+				briefMarkdown: null,
 				recordChange: vi.fn(),
 			}),
 		).not.toContain(SURFACE_SESSION_REVIEW);
@@ -494,6 +495,7 @@ describe("cloud surface runtime tools", () => {
 			surfaceSlug: "shop",
 			surfaceTitle: "Shop",
 			surfaceKind: "web_app",
+			briefMarkdown: null,
 			repositoryKey: "surfaces/shop",
 			recordChange: vi.fn(),
 		});
