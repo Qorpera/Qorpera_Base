@@ -678,14 +678,18 @@ describe("stage_surface_patch and the layout", () => {
 				{ op: "write_text", path: "reports/q3.report.json", content: validReport },
 				{ op: "write_text", path: "reports/launch.report.json", content: validSecondReport },
 			]),
-		).toThrow("Stage each report (*.report.json) or standalone HTML document in its own stage_surface_patch call");
+		).toThrow(
+			"Stage each report (*.report.json) or standalone HTML document in its own stage_surface_patch call so members can open each one on its own and a follow-up can revise it alone",
+		);
 
 		expect(() =>
 			checkStagedSurfaceDeliverables([
 				{ op: "write_text", path: "post-1.html", content: "<html><title>One</title></html>" },
 				{ op: "write_text", path: "post-2.html", content: "<html><title>Two</title></html>" },
 			]),
-		).toThrow("Stage each report (*.report.json) or standalone HTML document in its own stage_surface_patch call");
+		).toThrow(
+			"Stage each report (*.report.json) or standalone HTML document in its own stage_surface_patch call so members can open each one on its own and a follow-up can revise it alone",
+		);
 
 		expect(() =>
 			checkStagedSurfaceDeliverables([

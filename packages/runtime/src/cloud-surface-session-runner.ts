@@ -78,6 +78,8 @@ import {
 import {
 	buildSurfaceTurnBrief,
 	type CompanyInterfacesContext,
+	SURFACE_SESSION_CLOSING,
+	SURFACE_SESSION_REVIEW,
 	SURFACE_STAGED_CODING_INSTRUCTIONS,
 	type SurfaceCodingTurnBinding,
 	type SurfaceConflictDetail,
@@ -597,7 +599,7 @@ export const STUDIO_NUMBERS_TAB_RULE =
 
 const STUDIO_PAGE_RULES = [
 	"Put values in the files the layout binds; the page draws them from there.",
-	`Change the page's shape by staging ${SURFACE_LAYOUT_PATH} with stage_surface_patch like any other file: it shows in Changes and is approved like content. A layout that does not parse is refused when it is staged (checked on top of this session's own waiting changes, not other sessions'); deleting ${SURFACE_LAYOUT_PATH} brings back the starter.`,
+	`Change the page's shape by staging ${SURFACE_LAYOUT_PATH} with stage_surface_patch like any other file: it is approved with the session, like content. A layout that does not parse is refused when it is staged (checked on top of this session's own waiting changes, not other sessions'); deleting ${SURFACE_LAYOUT_PATH} brings back the starter.`,
 	`Figures filled from an object show only values of at most ${SURFACE_FACT_FIGURE_CHARS} characters.`,
 	"A module is a folder (modules/<name>/) with index.html and its own css and js linked relatively: no network, nothing from outside its folder except tokens.css / qorpera-identity.css, and an auto module must not size itself by the viewport (100vh).",
 	"An artifacts block shows only what no other block draws; add one to any tab in layout.json when that tab should show vector art, pictures, notes, pages or extra files.",
@@ -736,7 +738,7 @@ export function buildFolderSurfaceInstructions(
 		if (options?.hasOmittedBases) {
 			return (
 				`This is an automatic silent reconciliation turn for the Studio/Identity Surface "${input.surfaceTitle}" (${input.surfaceSlug}), projecting ${folderRoot}/ from Company Files. ` +
-				"A previous preview change that this change built on was removed or toggled off. " +
+				"A previous preview change that this change built on was removed or is no longer shown in Preview. " +
 				"Your job is to adapt the staged change(s) listed in the Conflict Reconciliation section via stage_surface_patch so they work cleanly on the current published files without relying on the omitted preview changes. " +
 				"Inspect current published files read-only via company_read as needed, call stage_surface_patch once with complete, untruncated ops covering every required path, and finish with surface_reply. Never ask the founder questions."
 			);
@@ -760,14 +762,14 @@ export function buildFolderSurfaceInstructions(
 	}
 	return (
 		`This session works on the interface "${input.surfaceTitle}" (${input.surfaceSlug}); its page shows ${folderRoot}/ from Company Files. ` +
-		"Members preview staged patches, any of them on or off together, before they approve one. " +
+		`${SURFACE_SESSION_REVIEW} ${SURFACE_SESSION_CLOSING} ` +
 		`Change files in ${folderRoot}/ only with stage_surface_patch (write_text, merge_json, delete; paths relative to ${folderRoot}/), calling stage_surface_patch once per independent deliverable (one change per report, blog post, article, or distinct section update — never bundle multiple deliverables into one change). ` +
 		"When a follow-up revises an existing open change in this session, pass its changeId to stage_surface_patch to update it in place instead of creating a duplicate change (use replaceAll: true only when replacing the whole change from scratch, and createNew: true only when adding a separate new deliverable). " +
 		"Write reports, analyses, essays, and blog posts as structured *.report.json articles (or self-contained .html files when custom visual presentation is asked for), not raw .md files; keep .md for brief working notes. " +
 		"A question that needs evidence is answered as a research post: read_skill research-posts (scope platform) before you research, and research-check is its second reader's brief. " +
 		"A post's sources are read again later, and a sentence a source no longer backs is marked on the page: read_skill research-upkeep (scope platform) before you look again or prepare a fix. " +
 		"A subject the founders should take in by watching is told as a talk: read_skill talks (scope platform) before you write one, and talk-listen is its cold listener's brief. " +
-		"When the founder asks for multiple design, layout, or copy directions to flick through inside this session, stage each complete standalone alternative with stage_surface_patch using the same optionGroup slug (and optional optionGroupTitle) so they appear as a single multiple-choice picker in Changes — never embed a concept switcher or design-question UI into the real page or module. " +
+		"When the founder asks for multiple design, layout, or copy directions to flick through inside this session, stage each complete standalone alternative with stage_surface_patch using the same optionGroup slug (and optional optionGroupTitle) so they appear as a single multiple-choice picker in the session — never embed a concept switcher or design-question UI into the real page or module. " +
 		`Direct file writes are for notes under ${notesRoot}/ only; attach them as notePaths rather than loose files elsewhere.` +
 		(options?.hasMakePicture
 			? " Use make_picture to generate bespoke PNG visuals (hero scenes, product concepts, illustrations) directly into Preview as staged changes, inspect each image inline, and pass changeId if regenerating to update it in place."
