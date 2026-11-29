@@ -1,3 +1,5 @@
+import { readSurfaceWhy } from "./surface-why.ts";
+
 export const SURFACE_EPISTEMIC_TIERS = ["verified", "benchmark", "hypothesis"] as const;
 export type SurfaceEpistemicTier = (typeof SURFACE_EPISTEMIC_TIERS)[number];
 
@@ -18,6 +20,7 @@ export interface EconomicsInput {
 	readonly tier: SurfaceEpistemicTier;
 	readonly source?: string;
 	readonly note?: string;
+	readonly why?: string;
 	readonly primary?: boolean;
 	readonly marks?: readonly EconomicsInputMark[];
 }
@@ -483,6 +486,7 @@ export function parseEconomicsDocument(value: unknown): EconomicsDocument | null
 		const unit = asString(raw.unit);
 		const source = asString(raw.source);
 		const note = asString(raw.note);
+		const why = readSurfaceWhy(raw.why);
 		inputs.push({
 			id,
 			label,
@@ -495,6 +499,7 @@ export function parseEconomicsDocument(value: unknown): EconomicsDocument | null
 			...(step !== undefined && step > 0 ? { step } : {}),
 			...(source ? { source } : {}),
 			...(note ? { note } : {}),
+			...(why ? { why } : {}),
 			...(raw.primary === true ? { primary: true } : {}),
 			...(marks && marks.length > 0 ? { marks } : {}),
 		});
