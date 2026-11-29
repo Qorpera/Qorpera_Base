@@ -152,8 +152,8 @@
     },
     {
       "file": "qorpera-native-provider-host.mjs",
-      "bytes": 4849140,
-      "sha256": "33c6cc025abe20aa65938a93817034f9672b627ac669e5b61330b1a4d3a8fa73"
+      "bytes": 4952780,
+      "sha256": "65b14a540e30688a09829ba05451908e69e9fe5a7e89428cb8b8f37add9eafe6"
     },
     {
       "file": "qorpera-native-provider-host.service",

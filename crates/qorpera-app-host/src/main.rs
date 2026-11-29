@@ -6,12 +6,13 @@ use qorpera_app_host::logs::LogRingBuffer;
 use qorpera_app_host::oci::{cleanup_stale_staging_dirs, encode_basic_auth_header, OciImportConfig};
 use qorpera_app_host::reaper::spawn_idle_reaper;
 use qorpera_app_host::server::AppHostServer;
+use qorpera_app_host::state::DEFAULT_STATE_FILE_PATH;
 use std::env;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::info;
+use tracing::{info, warn};
 
 fn main() {
     let default_threads = std::thread::available_parallelism()
@@ -140,16 +141,68 @@ async fn async_main() {
         Some(Duration::from_secs(deep_hibernate_sec))
     };
 
+    let state_file = match env::var("QORPERA_APP_HOST_STATE_FILE")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+    {
+        Some(v) if v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("none") => None,
+        Some(v) => Some(PathBuf::from(v)),
+        None if driver_mode != "local" => Some(PathBuf::from(DEFAULT_STATE_FILE_PATH)),
+        None => None,
+    };
+
     let logs = Arc::new(LogRingBuffer::new(2000, 256 * 1024));
-    let manager = Arc::new(
-        AppLifecycleManager::new(
-            driver,
-            logs,
-            Duration::from_millis(health_timeout_ms),
-            Duration::from_millis(drain_ms),
-        )
-        .with_deep_hibernate_delay(deep_hibernate_delay),
-    );
+    let mut manager = AppLifecycleManager::new(
+        driver,
+        logs,
+        Duration::from_millis(health_timeout_ms),
+        Duration::from_millis(drain_ms),
+    )
+    .with_deep_hibernate_delay(deep_hibernate_delay);
+    if let Some(path) = state_file {
+        if driver_mode == "local" {
+            manager = manager.with_state_file(path);
+        } else {
+            manager = manager.with_state_file_requiring_adoption(path);
+        }
+    }
+    let manager = Arc::new(manager);
+
+    if driver_mode != "local" {
+        let mut adopted = false;
+        let retry_delays = [
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            Duration::from_secs(4),
+            Duration::from_secs(5),
+        ];
+        for attempt in 0..=retry_delays.len() {
+            match manager.adopt_existing().await {
+                Ok(summary) => {
+                    info!(
+                        adopted_running = summary.adopted_running,
+                        adopted_frozen = summary.adopted_frozen,
+                        adopted_hibernated = summary.adopted_hibernated,
+                        cleaned_orphans = summary.cleaned_orphans,
+                        "adopted existing app instances"
+                    );
+                    adopted = true;
+                    break;
+                }
+                Err(err) => {
+                    warn!(attempt = attempt + 1, error = %err, "failed adopting existing app instances on startup");
+                    if let Some(delay) = retry_delays.get(attempt) {
+                        tokio::time::sleep(*delay).await;
+                    }
+                }
+            }
+        }
+        if !adopted {
+            eprintln!("qorpera-app-host: refusing to start after repeated adoption failures");
+            std::process::exit(1);
+        }
+    }
 
     let mut reaper_handle = None;
     if let Ok(router_url) = env::var("QORPERA_APP_HOST_ROUTER_URL") {
@@ -182,7 +235,11 @@ async fn async_main() {
     if let Some(h) = reaper_handle {
         h.abort();
     }
-    manager.shutdown_all().await;
+    if driver_mode == "local" {
+        manager.shutdown_all().await;
+    } else {
+        manager.flush_state();
+    }
 }
 
 async fn shutdown_signal() {

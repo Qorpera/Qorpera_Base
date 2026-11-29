@@ -14,13 +14,18 @@ import {
 	parseRecord,
 	parseSha256Hex,
 	parseStudioPatchOps,
+	parseSurfaceBinding,
 	parseSurfaceLayoutText,
+	parseSurfaceReportEvidence,
 	parseSurfaceSessionArtifact,
 	parseSurfaceSessionChecksSummary,
 	parseSurfaceSessionProgressStep,
 	parseSurfaceSlug,
 	parseUuid,
+	readSurfaceLayout,
+	readSurfaceTalk,
 	resolveStudioFolderPath,
+	resolveSurfaceSource,
 	type StudioPatchOp,
 	SURFACE_ARCHETYPES,
 	SURFACE_AUTOMATION_STATUSES,
@@ -42,6 +47,7 @@ import {
 	SURFACE_PREVIEW_MODES,
 	SURFACE_PROGRESS_STEP_STATUSES,
 	SURFACE_PUBLISH_STATUSES,
+	SURFACE_REPORT_RESEARCH_KEYS,
 	SURFACE_SESSION_ARTIFACT_FORMATS,
 	SURFACE_SESSION_ARTIFACT_KEY_PATTERN,
 	SURFACE_SESSION_ARTIFACT_KINDS,
@@ -49,6 +55,7 @@ import {
 	SURFACE_SESSION_STATES,
 	SURFACE_SOURCE_KINDS,
 	SURFACE_STATUSES,
+	SURFACE_TALK_FILE,
 	type SurfaceArchetype,
 	type SurfaceAutomationStatus,
 	type SurfaceChangeDiffStats,
@@ -65,6 +72,13 @@ import {
 	type SurfaceSessionState,
 	type SurfaceSourceKind,
 	type SurfaceStatus,
+	type SurfaceTalk,
+	surfaceReportLookDays,
+	surfaceReportMarkedKey,
+	surfaceTalkPosts,
+	surfaceTalkStarter,
+	surfaceWhyPointers,
+	WireValueError,
 } from "@qorpera/contracts";
 import { withAbortScopes } from "./abort-scope.ts";
 import type { CloudCompanyPathControl } from "./cloud-company-path-gateway.ts";
@@ -1632,6 +1646,8 @@ export interface SurfaceLayoutStaging {
 	readonly folderRoot: string;
 	readonly waitingOps: readonly StudioPatchOp[] | null;
 	readLayout(signal: AbortSignal): Promise<string | null>;
+	readText?(relativePath: string, signal: AbortSignal): Promise<string | null>;
+	readSaved?(relativePath: string, signal: AbortSignal): Promise<string | null>;
 }
 
 export type StagedLayoutCheck = "checked" | "unchecked";
@@ -1663,7 +1679,11 @@ const LAYOUT_REFUSAL_PREFIX = `${SURFACE_LAYOUT_PATH} would not draw:`;
 const LAYOUT_REFUSAL_FIX = "Fix it and stage the patch again; nothing was staged.";
 const REPORT_FILE_RE = /\.report\.json$/i;
 const STANDALONE_HTML_FILE_RE = /\.html?$/i;
+const TALK_FILE_RE = new RegExp(`(?:^|/)${SURFACE_TALK_FILE.replace(".", "\\.")}$`, "i");
+const LANDSCAPE_DEFAULT_FILE = "landscape.json";
+const TALK_RIVALS_MAX = 60;
 const MODULE_PATH_RE = /(?:^|\/)modules\/[^/]+\//i;
+const JSON_FILE_RE = /\.json$/i;
 const REPORT_BLOCK_KINDS = new Set(["quote", "bar_chart", "line_chart", "table", "callout", "figure"]);
 
 function layoutRefusal(problem: string): CloudToolRefusal {
@@ -1684,8 +1704,50 @@ function reportRefusal(path: string, problem: string): CloudToolRefusal {
 	return new CloudToolRefusal(`${prefix} ${plain.length > room ? `${plain.slice(0, room)}...` : plain}. ${fix}`);
 }
 
+function talkRefusal(path: string, problems: readonly string[]): CloudToolRefusal {
+	const rawPath = path.replace(/[^\u0020-\u007e]/g, "?");
+	const safePath = rawPath.length > 160 ? `${rawPath.slice(0, 157)}...` : rawPath;
+	const prefix = `${safePath} is not a talk the founder can be shown:`;
+	const fix = "Fix it and stage the talk whole again; nothing was staged.";
+	const plain = problems.join("; ").replace(/[^\u0020-\u007e]/g, "?");
+	const room = Math.max(80, 1000 - prefix.length - fix.length - 4);
+	return new CloudToolRefusal(`${prefix} ${plain.length > room ? `${plain.slice(0, room)}...` : plain}. ${fix}`);
+}
+
+function lookRefusal(path: string, problem: string): CloudToolRefusal {
+	const rawPath = path.replace(/[^\u0020-\u007e]/g, "?");
+	const safePath = rawPath.length > 160 ? `${rawPath.slice(0, 157)}...` : rawPath;
+	const prefix = `${safePath} would not keep this look at its sources:`;
+	const fix = 'Fix "looks" and stage it again, alone; nothing was staged.';
+	const plain = problem.replace(/[^\u0020-\u007e]/g, "?");
+	const room = Math.max(80, 1000 - prefix.length - fix.length - 4);
+	return new CloudToolRefusal(`${prefix} ${plain.length > room ? `${plain.slice(0, room)}...` : plain}. ${fix}`);
+}
+
+function whyRefusal(path: string, problem: string): CloudToolRefusal {
+	const rawPath = path.replace(/[^\u0020-\u007e]/g, "?");
+	const safePath = rawPath.length > 160 ? `${rawPath.slice(0, 157)}...` : rawPath;
+	const prefix = `${safePath} points a figure to a post that would not open:`;
+	const fix = 'Give "why" a research post that is in this folder, or leave it out; nothing was staged.';
+	const plain = problem.replace(/[^\u0020-\u007e]/g, "?");
+	const room = Math.max(80, 1000 - prefix.length - fix.length - 4);
+	return new CloudToolRefusal(`${prefix} ${plain.length > room ? `${plain.slice(0, room)}...` : plain}. ${fix}`);
+}
+
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
 	return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function stagedTalk(path: string, content: string, rivals: readonly string[] = []): SurfaceTalk {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(content);
+	} catch {
+		throw talkRefusal(path, ["content is not valid JSON"]);
+	}
+	const read = readSurfaceTalk(parsed, { rivals });
+	if (!read.talk) throw talkRefusal(path, read.problems);
+	return read.talk;
 }
 
 function nonEmptyString(value: unknown): boolean {
@@ -1773,18 +1835,54 @@ function validateReportMetrics(metrics: unknown, path: string): void {
 	}
 }
 
+function checkReportEvidence(report: Readonly<Record<string, unknown>>, path: string): void {
+	try {
+		parseSurfaceReportEvidence(report, { path, looks: "staged" });
+	} catch (error) {
+		if (error instanceof WireValueError) throw reportRefusal(path, error.message);
+		throw error;
+	}
+}
+
 export function checkStagedSurfaceDeliverables(
 	ops: readonly StudioPatchOp[],
 	options?: { readonly allowMultipleDeliverables?: boolean },
 ): void {
 	const deliverablePaths = new Set<string>();
+	let talks = 0;
 	for (const op of ops) {
 		if (op.op === "delete") continue;
 		const normalized = op.path
 			.trim()
 			.replace(/^\/+|\/+$/g, "")
 			.toLowerCase();
-		if (REPORT_FILE_RE.test(op.path)) {
+		if (TALK_FILE_RE.test(op.path)) {
+			if (!deliverablePaths.has(normalized)) talks += 1;
+			deliverablePaths.add(normalized);
+			if (op.op === "merge_json")
+				throw talkRefusal(op.path, ["a talk is written whole, with write_text, never merged"]);
+			if (op.op === "write_text") stagedTalk(op.path, op.content);
+		} else if (REPORT_FILE_RE.test(op.path)) {
+			if (op.op === "merge_json" && op.patch.looks !== undefined) {
+				const others = Object.keys(op.patch).filter((key) => key !== "looks");
+				if (others.length > 0)
+					throw lookRefusal(
+						op.path,
+						`the merge also carries ${others.join(", ")}: a look is saved alone, as a merge_json that holds "looks" and nothing else`,
+					);
+				if (op.patch.looks === null)
+					throw lookRefusal(
+						op.path,
+						"a merge cannot remove looks: they go when the corrected post is written whole, with write_text",
+					);
+				try {
+					parseSurfaceReportEvidence(op.patch, { path: op.path, looks: "staged" });
+				} catch (error) {
+					if (error instanceof WireValueError) throw lookRefusal(op.path, error.message);
+					throw error;
+				}
+				continue;
+			}
 			deliverablePaths.add(normalized);
 			if (op.op === "write_text") {
 				let parsed: unknown;
@@ -1799,6 +1897,7 @@ export function checkStagedSurfaceDeliverables(
 				}
 				if (parsed.keyMetrics !== undefined) validateReportMetrics(parsed.keyMetrics, op.path);
 				validateReportSections(parsed.sections, op.path);
+				checkReportEvidence(parsed, op.path);
 			} else if (op.op === "merge_json") {
 				const patch = op.patch;
 				if (patch.headline !== undefined && !nonEmptyString(patch.headline)) {
@@ -1806,15 +1905,350 @@ export function checkStagedSurfaceDeliverables(
 				}
 				if (patch.keyMetrics !== undefined) validateReportMetrics(patch.keyMetrics, op.path);
 				if (patch.sections !== undefined) validateReportSections(patch.sections, op.path);
+				const whole = SURFACE_REPORT_RESEARCH_KEYS.filter((key) => patch[key] !== undefined);
+				if (whole.length > 0) {
+					throw reportRefusal(
+						op.path,
+						`${whole.join(", ")} cannot be merged: a research post's question, short answer, sources, method and not-found list are written whole, with write_text`,
+					);
+				}
+				if (patch.theme === null) {
+					throw reportRefusal(
+						op.path,
+						"theme cannot be removed by a merge: a research post needs it; write the post whole, with write_text",
+					);
+				}
+				const marked = surfaceReportMarkedKey(patch);
+				if (marked !== undefined) {
+					throw reportRefusal(
+						op.path,
+						`${marked} carries a source mark in a merge: a mark is read against the post's sources, so a post with marks is written whole, with write_text`,
+					);
+				}
+				checkReportEvidence(
+					Object.fromEntries(Object.entries(patch).filter(([, value]) => value !== null)),
+					op.path,
+				);
 			}
 		} else if (STANDALONE_HTML_FILE_RE.test(op.path) && !MODULE_PATH_RE.test(normalized)) {
 			deliverablePaths.add(normalized);
 		}
 	}
 	if (!options?.allowMultipleDeliverables && deliverablePaths.size > 1) {
+		if (talks > 0)
+			throw new CloudToolRefusal(
+				"Stage each talk alone in its own stage_surface_patch call, apart from any other talk, report (*.report.json) or standalone HTML document, so members can preview and approve it on its own. Nothing was staged.",
+			);
 		throw new CloudToolRefusal(
 			"Stage each report (*.report.json) or standalone HTML document in its own stage_surface_patch call so members can preview, toggle, and approve each deliverable independently. Nothing was staged.",
 		);
+	}
+}
+
+async function pageRivals(staging: SurfaceLayoutStaging, signal: AbortSignal): Promise<string[]> {
+	const read = staging.readText;
+	if (!read) return [];
+	const layoutText = await staging.readLayout(signal);
+	const layout = layoutText === null ? undefined : readSurfaceLayout(layoutText);
+	const sources: unknown[] = [];
+	if (layout && "layout" in layout) {
+		for (const tab of layout.layout.tabs)
+			for (const node of tab.blocks)
+				for (const block of node.type === "row" ? node.blocks : [node])
+					if (block.type === "landscape") sources.push(block.from);
+	} else sources.push(LANDSCAPE_DEFAULT_FILE);
+	const files = new Map<string, unknown>();
+	for (const choice of sources.flat()) {
+		if (typeof choice !== "string") continue;
+		let path: string;
+		try {
+			path = parseSurfaceBinding(choice).path;
+		} catch {
+			continue;
+		}
+		if (path.startsWith("/") || files.has(path)) continue;
+		try {
+			files.set(path, JSON.parse((await read(path, signal)) ?? ""));
+		} catch {
+			files.set(path, undefined);
+		}
+	}
+	const names: string[] = [];
+	for (const source of sources) {
+		const landscape = resolveSurfaceSource(source, (path) => files.get(path));
+		const players =
+			landscape.found && isPlainRecord(landscape.value) && Array.isArray(landscape.value.players)
+				? landscape.value.players
+				: [];
+		for (const player of players)
+			if (
+				isPlainRecord(player) &&
+				player.isUs !== true &&
+				nonEmptyString(player.name) &&
+				names.length < TALK_RIVALS_MAX
+			)
+				names.push((player.name as string).trim());
+	}
+	return names;
+}
+
+export async function checkStagedSurfaceTalks(
+	ops: readonly StudioPatchOp[],
+	staging: SurfaceLayoutStaging,
+	signal: AbortSignal,
+): Promise<void> {
+	const read = staging.readText;
+	if (!read) return;
+	const relative = (path: string): string => {
+		const clean = path.trim().replace(/^\/+|\/+$/g, "");
+		return clean.startsWith(`${staging.folderRoot}/`) ? clean.slice(staging.folderRoot.length + 1) : clean;
+	};
+	const written = new Set(ops.filter((op) => op.op !== "delete").map((op) => relative(op.path).toLowerCase()));
+	let rivals: readonly string[] | undefined;
+	for (const op of ops) {
+		if (op.op !== "write_text" || !TALK_FILE_RE.test(op.path)) continue;
+		let talk = stagedTalk(op.path, op.content);
+		if (surfaceTalkStarter(talk.starter)?.never.includes("rivals")) {
+			rivals ??= await pageRivals(staging, signal);
+			talk = stagedTalk(op.path, op.content, rivals);
+		}
+		for (const post of surfaceTalkPosts(talk)) {
+			if (post.startsWith("/") || written.has(relative(post).toLowerCase())) continue;
+			if ((await read(relative(post), signal)) === null)
+				throw talkRefusal(op.path, [
+					`a picture rests on ${post}, which is not in this folder: a picture rests on a post that exists, on a bet, on the plan or on the founders' own words`,
+				]);
+		}
+	}
+}
+
+function savedLooks(text: string | null | undefined, path: string) {
+	let post: unknown;
+	try {
+		post = text ? JSON.parse(text) : undefined;
+	} catch {
+		post = undefined;
+	}
+	const latest = new Map<number, { readonly day: string; readonly unread: number }>();
+	if (isPlainRecord(post)) {
+		try {
+			for (const look of parseSurfaceReportEvidence(post, { path }).looks ?? [])
+				latest.set(look.n, { day: look.day, unread: look.unread ?? 0 });
+		} catch (error) {
+			if (!(error instanceof WireValueError)) throw error;
+		}
+	}
+	return { latest, days: surfaceReportLookDays(post) };
+}
+
+function lookList(text: string | null | undefined, day: string): string | undefined {
+	let post: unknown;
+	try {
+		post = text ? JSON.parse(text) : undefined;
+	} catch {
+		post = undefined;
+	}
+	const looks = isPlainRecord(post) && isPlainRecord(post.looks) ? post.looks[day] : undefined;
+	return Array.isArray(looks) ? JSON.stringify(looks) : undefined;
+}
+
+export async function checkStagedSurfaceLooks(
+	ops: readonly StudioPatchOp[],
+	staging: SurfaceLayoutStaging,
+	signal: AbortSignal,
+	options: { readonly updated?: readonly StudioPatchOp[] } = {},
+): Promise<void> {
+	const read = staging.readText;
+	if (!read) return;
+	const relative = (path: string): string => {
+		const clean = path.trim().replace(/^\/+|\/+$/g, "");
+		return clean.startsWith(`${staging.folderRoot}/`) ? clean.slice(staging.folderRoot.length + 1) : clean;
+	};
+	const staged = new Map<string, string | null>();
+	for (const op of ops) {
+		if (!REPORT_FILE_RE.test(op.path)) continue;
+		const key = relative(op.path);
+		if (op.op === "delete") {
+			staged.set(key, null);
+			continue;
+		}
+		if (op.op !== "write_text" && op.op !== "merge_json") continue;
+		const patch = op.op === "merge_json" && isPlainRecord(op.patch.looks) ? op.patch.looks : undefined;
+		if (op.op === "merge_json" && patch === undefined) continue;
+		const sameChange = staged.has(key);
+		const before = sameChange ? staged.get(key) : await read(key, signal);
+		let post: unknown;
+		if (op.op === "write_text") {
+			staged.set(key, op.content);
+			try {
+				post = JSON.parse(op.content);
+			} catch {
+				continue;
+			}
+			if (!isPlainRecord(post) || post.looks === undefined) continue;
+		} else {
+			if (before === null || before === undefined)
+				throw lookRefusal(
+					op.path,
+					"the post could not be read in this folder: a look is saved on a post that exists and can be read",
+				);
+			let current: unknown;
+			try {
+				current = JSON.parse(before);
+			} catch {
+				current = undefined;
+			}
+			if (!isPlainRecord(current) || !nonEmptyString(current.question))
+				throw lookRefusal(op.path, "the file is not a research post: only a post with sources is looked at again");
+			const day = Object.keys(patch ?? {}).find((name) => patch?.[name] !== null) ?? "";
+			post = { ...current, looks: { [day]: patch?.[day] } };
+			staged.set(
+				key,
+				JSON.stringify({ ...current, looks: mergeLayoutJson(current.looks, patch as Record<string, unknown>) }),
+			);
+		}
+		let looks: NonNullable<ReturnType<typeof parseSurfaceReportEvidence>["looks"]>;
+		let numbers: readonly number[];
+		try {
+			const evidence = parseSurfaceReportEvidence(post as Record<string, unknown>, {
+				path: op.path,
+				looks: "staged",
+			});
+			looks = evidence.looks ?? [];
+			numbers = (evidence.sources ?? []).map((source) => source.n);
+		} catch (error) {
+			if (error instanceof WireValueError) {
+				if (op.op === "write_text") continue;
+				throw lookRefusal(op.path, error.message);
+			}
+			throw error;
+		}
+		if (patch !== undefined) {
+			const looked = new Set(looks.map((look) => look.n));
+			const missed = numbers.filter((n) => !looked.has(n));
+			if (missed.length > 0)
+				throw lookRefusal(
+					op.path,
+					`${missed.length === 1 ? "source" : "sources"} ${missed.slice(0, 12).join(", ")} ${missed.length === 1 ? "has" : "have"} no result: a look opens every source of the post and returns one result for each; a page that could not be read is "unread"`,
+				);
+		}
+		let approved = before;
+		if (staging.readSaved) {
+			try {
+				approved = await staging.readSaved(key, signal);
+			} catch (error) {
+				if (signal.aborted) throw error;
+				throw lookRefusal(
+					op.path,
+					"the approved post could not be read just now, so the count of unread looks cannot be checked: stage the look again",
+				);
+			}
+		}
+		const saved = savedLooks(approved, op.path);
+		for (const look of looks) {
+			const last = saved.latest.get(look.n);
+			if (last && look.day < last.day)
+				throw lookRefusal(
+					op.path,
+					`the look at source ${look.n} is dated ${look.day}, before the look already saved (${last.day})`,
+				);
+			if (look.result !== "unread") continue;
+			const expected = !last || last.unread === 0 ? 1 : look.day > last.day ? last.unread + 1 : last.unread;
+			if (look.unread !== expected)
+				throw lookRefusal(
+					op.path,
+					`source ${look.n} says unread ${look.unread}, and it must be ${expected}: the count is one more than the saved look before it when that one could not read the source either, and 1 otherwise`,
+				);
+		}
+		const day = looks[0]?.day;
+		const own = (options.updated ?? []).some(
+			(held) =>
+				held.op === "merge_json" &&
+				relative(held.path) === key &&
+				isPlainRecord(held.patch.looks) &&
+				Array.isArray(held.patch.looks[day ?? ""]),
+		);
+		if (patch !== undefined && day !== undefined && !sameChange && !own && staging.readSaved) {
+			const seen = lookList(before, day);
+			if (seen !== undefined && seen !== lookList(approved, day))
+				throw lookRefusal(
+					op.path,
+					`a look of ${day} at this post already waits for the founder's approval: when that change is one of this session's, update it in place (pass its changeId); otherwise leave this post out of this look until it is approved`,
+				);
+		}
+		if (patch !== undefined && day !== undefined) {
+			const kept = saved.days.filter((old) => old < day && patch[old] !== null);
+			if (kept.length > 0)
+				throw lookRefusal(
+					op.path,
+					`the post still holds the ${kept.length === 1 ? "look" : "looks"} of ${kept.slice(0, 6).join(", ")}: clear ${kept.length === 1 ? "it" : "each"} in this same merge with null ("looks":{"${day}":[...],"${kept[0]}":null}), so the post keeps only its latest look`,
+				);
+		}
+	}
+}
+
+function whyPostProblem(text: string | null): string | undefined {
+	if (text === null) return "is not in this folder: a figure rests on a post that exists, so stage the post first";
+	let post: unknown;
+	try {
+		post = JSON.parse(text);
+	} catch {
+		post = undefined;
+	}
+	return isPlainRecord(post) && nonEmptyString(post.question)
+		? undefined
+		: "names no question: a figure rests on a research post, one with a question, sources and a short answer";
+}
+
+export async function checkStagedSurfaceWhys(
+	ops: readonly StudioPatchOp[],
+	staging: SurfaceLayoutStaging,
+	signal: AbortSignal,
+): Promise<void> {
+	const read = staging.readText;
+	const relative = (path: string): string => {
+		const clean = path.trim().replace(/^\/+|\/+$/g, "");
+		return clean.startsWith(`${staging.folderRoot}/`) ? clean.slice(staging.folderRoot.length + 1) : clean;
+	};
+	const staged = new Map<string, string | null>();
+	for (const op of ops) {
+		const key = relative(op.path);
+		if (op.op === "delete") staged.set(key, null);
+		else if (op.op === "write_text") staged.set(key, op.content);
+		else if (op.op === "write_file" || staged.get(key) === null) staged.set(key, "");
+	}
+	const problems = new Map<string, string | undefined>();
+	for (const op of ops) {
+		if ((op.op !== "write_text" && op.op !== "merge_json") || !JSON_FILE_RE.test(op.path)) continue;
+		let value: unknown;
+		if (op.op === "merge_json") value = op.patch;
+		else {
+			try {
+				value = JSON.parse(op.content);
+			} catch {
+				continue;
+			}
+		}
+		let pointers: ReturnType<typeof surfaceWhyPointers>;
+		try {
+			pointers = surfaceWhyPointers(value);
+		} catch (error) {
+			if (error instanceof WireValueError) throw whyRefusal(op.path, error.message);
+			throw error;
+		}
+		for (const pointer of pointers) {
+			const key = pointer.post;
+			if (!problems.has(key)) {
+				const content = staged.get(key);
+				let problem: string | undefined;
+				if (content === null) problem = "this same change deletes";
+				else if (content !== undefined) problem = whyPostProblem(content);
+				else if (read) problem = whyPostProblem(await read(key, signal));
+				problems.set(key, problem);
+			}
+			const problem = problems.get(key);
+			if (problem !== undefined) throw whyRefusal(op.path, `${pointer.at} names ${pointer.post}, which ${problem}`);
+		}
 	}
 }
 
@@ -2205,6 +2639,13 @@ export function createStageSurfacePatchTool(
 				allowMultipleDeliverables: options.allowMultipleDeliverables,
 			});
 			if (!layout) return parsed;
+			await checkStagedSurfaceTalks(deliverableOps, layout, context.signal);
+			await checkStagedSurfaceWhys(deliverableOps, layout, context.signal);
+			await checkStagedSurfaceLooks(deliverableOps, layout, context.signal, {
+				updated: targetId
+					? (currentOpsByChangeId.get(targetId) ?? openById.get(targetId)?.patchManifest ?? [])
+					: [],
+			});
 			let waitingOps: readonly StudioPatchOp[] | null;
 			if (targetId && req.replaceAll) {
 				const allOtherKnown = openChanges.every(
