@@ -360,4 +360,68 @@ describe("codingAuxiliary node inventory and observer", () => {
 		expect(r3.state).toBe("ready");
 		expect(r3.entries[0]).toMatchObject({ category: "managed", reason: null });
 	});
+
+	it("accepts codingAuxiliary maxStandby up to 16 and machineAuxiliary stopped standby VMs", () => {
+		const codingMax16 = makePolicy(makeAuxPolicy({ maxBuilders: 1, maxStandby: 16 }));
+		expect(codingMax16.codingAuxiliary?.maxStandby).toBe(16);
+		expect(() => makePolicy(makeAuxPolicy({ maxStandby: 17 }))).toThrow("INVALID_NODE_INVENTORY_POLICY");
+
+		const machinePolicy = parseRuntimeNodeInventoryPolicy({
+			schema: "qorpera.runtime-node-inventory-policy/v1",
+			nodeId: randomUUID(),
+			host: {
+				machineIdSha256: SHA_A,
+				socketPath: "/var/snap/lxd/common/lxd/unix.socket",
+				socketGid: 101,
+				certificateSha256: SHA_B,
+				serverName: "node-01",
+				serverVersion: "6.9",
+				architecture: "x86_64",
+			},
+			operatingCpuMillis: 2000,
+			operatingMemoryBytes: 4 * GIB,
+			infrastructure: [],
+			machineAuxiliary: {
+				project: "machines",
+				storagePool: "qorpera-vm",
+				cpus: 2,
+				memoryBytes: 4 * GIB,
+				rootDiskBytes: 40 * GIB,
+				maxStandby: 16,
+			},
+		});
+		const volatileUuid = randomUUID();
+		const standbyVm = makeStandbyInstance({
+			project: "machines",
+			name: `qorpera-machine-standby-${randomUUID().replaceAll("-", "").slice(0, 24)}`,
+			config: {
+				...CODING_MACHINE_BASE_CONFIG,
+				"limits.cpu": "2",
+				"limits.memory": String(4 * GIB),
+				"user.qorpera.schema": "qorpera.machine-standby/v1",
+				"user.qorpera.standby_image": SHA_C,
+				"volatile.uuid": volatileUuid,
+			},
+			expandedConfig: {
+				...CODING_MACHINE_BASE_CONFIG,
+				"limits.cpu": "2",
+				"limits.memory": String(4 * GIB),
+				"user.qorpera.schema": "qorpera.machine-standby/v1",
+				"user.qorpera.standby_image": SHA_C,
+				"volatile.uuid": volatileUuid,
+			},
+			devices: { root: { type: "disk", path: "/", pool: "qorpera-vm", size: String(40 * GIB) } },
+			expandedDevices: { root: { type: "disk", path: "/", pool: "qorpera-vm", size: String(40 * GIB) } },
+		});
+		const reconciled = reconcileRuntimeNodeInventory(makeInventory([standbyVm]), {
+			policy: machinePolicy,
+			nodeVersion: 1,
+			contextSha256: SHA_A,
+			headroomCpuMillis: 4000,
+			headroomMemoryBytes: 8 * GIB,
+			allocations: [],
+		});
+		expect(reconciled.state).toBe("ready");
+		expect(reconciled.entries[0]).toMatchObject({ category: "machine-standby", reason: null });
+	});
 });

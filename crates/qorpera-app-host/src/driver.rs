@@ -1579,9 +1579,12 @@ async fn check_web_app_budget(
             other_memory = other_memory.saturating_add(resv.memory_bytes);
             other_running_cpu = other_running_cpu.saturating_add(resv.cpu_millis);
         } else {
-            other_memory = other_memory.saturating_add(parse_instance_memory_bytes(inst)?);
-            let suspended =
-                inst.status.eq_ignore_ascii_case("stopped") || inst.status.eq_ignore_ascii_case("frozen");
+            let mem = parse_instance_memory_bytes(inst)?;
+            let stopped = inst.status.eq_ignore_ascii_case("stopped");
+            let suspended = stopped || inst.status.eq_ignore_ascii_case("frozen");
+            if !stopped {
+                other_memory = other_memory.saturating_add(mem);
+            }
             if !suspended {
                 other_running_cpu = other_running_cpu.saturating_add(parse_instance_cpu_millis(inst)?);
             }

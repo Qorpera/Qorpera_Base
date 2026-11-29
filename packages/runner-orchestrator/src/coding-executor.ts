@@ -791,7 +791,7 @@ export class CloudCodingExecutor {
 		this.#control = options.control;
 		this.#host = options.host;
 		this.#owner = options.owner;
-		this.#turnPollMs = options.turnPollMs ?? 2000;
+		this.#turnPollMs = options.turnPollMs ?? 250;
 		this.#wake = options.wake;
 		this.#report = options.report;
 	}

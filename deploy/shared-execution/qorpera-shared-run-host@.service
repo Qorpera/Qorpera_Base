@@ -70,10 +70,11 @@ AmbientCapabilities=
 # Only the trusted launcher creates these; bubblewrap disables nested user
 # namespaces before the native harness runs. No shared network or host proc.
 RestrictNamespaces=user mnt pid net ipc uts cgroup
+MemoryHigh=1536M
 MemoryMax=2G
 MemorySwapMax=0
 TasksMax=256
-CPUQuota=200%
+CPUQuota=400%
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 LockPersonality=yes
 RestrictSUIDSGID=yes

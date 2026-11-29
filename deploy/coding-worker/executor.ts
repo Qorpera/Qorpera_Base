@@ -59,6 +59,10 @@ import { parseCodingGuestConfiguration } from "../../packages/runtime/src/cloud-
 import { withAbortScope } from "../../packages/runner-orchestrator/src/abort-scope.ts";
 import { desktopRelay, LxdCompanyMachineHost } from "../../packages/runner-orchestrator/src/company-machine-host.ts";
 import {
+	CompanyMachineStandbyPool,
+	MACHINE_STANDBY_MAX_POOL_SIZE,
+} from "../../packages/runner-orchestrator/src/company-machine-standby-pool.ts";
+import {
 	DESKTOP_STREAM_IDLE_GRACE_MS, DESKTOP_STREAM_ROLE, type DesktopRelaySpec, desktopStreamProgramVersion,
 	InstanceDesktop, runDesktopStreamInstance,
 } from "../../packages/runner-orchestrator/src/company-machine-stream-process.ts";
@@ -172,11 +176,17 @@ interface Config {
 		housekeepIntervalMs?: number;
 	} | null;
 	standbyPoolSize: number;
+	machineStandby: {
+		poolSize: number;
+		cpus: number;
+		memoryBytes: number;
+		rootDiskBytes: number;
+	} | null;
 }
 interface PinnedFile { path: string; sha256: string }
 const RESERVED_CREDENTIALS = new Set(["qorpera-coding-executor-config", "qorpera-coding-registry", "qorpera-coding-command", "qorpera-coding-peer-command"]);
 const CONFIG_KEYS = "commandPeers,commandPort,guest,owner,peerCommandPort,repositories,schema,storagePolicy,supabaseUrl,vmPolicy";
-const OPTIONAL_CONFIG_KEYS = new Set(["broker", "codeHost", "desktopStreams", "folder", "gitHttp", "machines", "memberScreens", "memberStreams", "snapshots", "standbyPoolSize", "webHosting"]);
+const OPTIONAL_CONFIG_KEYS = new Set(["broker", "codeHost", "desktopStreams", "folder", "gitHttp", "machineStandby", "machines", "memberScreens", "memberStreams", "snapshots", "standbyPoolSize", "webHosting"]);
 function object(value: unknown): Record<string, unknown> {
 	if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("CODING_EXECUTOR_CONFIG_INVALID");
 	return value as Record<string, unknown>;
@@ -443,6 +453,7 @@ export function parseCodingExecutorConfiguration(value: unknown): Config {
 		webHosting: webHostingConfig(config.webHosting),
 		snapshots: snapshotsConfig(config.snapshots),
 		standbyPoolSize: standbyPoolSizeConfig(config.standbyPoolSize),
+		machineStandby: machineStandbyConfig(config.machineStandby, machines),
 	};
 }
 
@@ -476,6 +487,42 @@ function standbyPoolSizeConfig(value: unknown): number {
 	if (!Number.isSafeInteger(value) || Number(value) < 0 || Number(value) > CODING_STANDBY_MAX_POOL_SIZE)
 		throw new Error("CODING_EXECUTOR_CONFIG_INVALID");
 	return Number(value);
+}
+
+function machineStandbyConfig(value: unknown, machines: Config["machines"]): Config["machineStandby"] {
+	if (value === undefined) return null;
+	if (!machines) throw new Error("CODING_EXECUTOR_CONFIG_INVALID");
+	const input = object(value);
+	if (Object.keys(input).sort().join() !== "cpus,memoryBytes,poolSize,rootDiskBytes")
+		throw new Error("CODING_EXECUTOR_CONFIG_INVALID");
+	const poolSize = input.poolSize;
+	const cpus = input.cpus;
+	const memoryBytes = input.memoryBytes;
+	const rootDiskBytes = input.rootDiskBytes;
+	if (
+		!Number.isSafeInteger(poolSize) ||
+		Number(poolSize) < 0 ||
+		Number(poolSize) > MACHINE_STANDBY_MAX_POOL_SIZE ||
+		!Number.isSafeInteger(cpus) ||
+		Number(cpus) < 1 ||
+		Number(cpus) > 64 ||
+		!Number.isSafeInteger(memoryBytes) ||
+		Number(memoryBytes) < 1073741824 ||
+		Number(memoryBytes) > 1099511627776 ||
+		Number(memoryBytes) % 1073741824 !== 0 ||
+		!Number.isSafeInteger(rootDiskBytes) ||
+		Number(rootDiskBytes) < 10737418240 ||
+		Number(rootDiskBytes) > 2199023255552 ||
+		Number(rootDiskBytes) % 1073741824 !== 0
+	) {
+		throw new Error("CODING_EXECUTOR_CONFIG_INVALID");
+	}
+	return {
+		poolSize: Number(poolSize),
+		cpus: Number(cpus),
+		memoryBytes: Number(memoryBytes),
+		rootDiskBytes: Number(rootDiskBytes),
+	};
 }
 
 /** A loggable code for an executor error: fixed identifiers only (they carry
@@ -813,12 +860,30 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 	const shutdown = () => stop.abort(new Error("CODING_EXECUTOR_SHUTDOWN"));
 	process.on("SIGTERM", shutdown);
 	process.on("SIGINT", shutdown);
+	const machineLxd = config.machines ? new LxdUnixClient() : undefined;
+	const machineStandbyPool =
+		config.machines && config.machineStandby && config.machineStandby.poolSize > 0
+			? new CompanyMachineStandbyPool({
+					lxd: machineLxd!,
+					policy: {
+						project: config.machines.policy.project,
+						imageFingerprint: config.machines.policy.imageFingerprint,
+						storagePool: config.machines.policy.storagePool,
+						cpus: config.machineStandby.cpus,
+						memoryBytes: config.machineStandby.memoryBytes,
+						rootDiskBytes: config.machineStandby.rootDiskBytes,
+					},
+					standbyPoolSize: config.machineStandby.poolSize,
+					report: (event) => console.log(JSON.stringify(event)),
+				})
+			: undefined;
 	const machineHost = config.machines ? new LxdCompanyMachineHost({
 		control, owner: config.owner, machineIdSha256: createHash("sha256").update(machine).digest("hex"),
-		policy: config.machines.policy, client: new LxdUnixClient(), journalRoot, storagePolicy: config.storagePolicy,
+		policy: config.machines.policy, client: machineLxd!, journalRoot, storagePolicy: config.storagePolicy,
 		helperSha256: config.machines.helperSha256, previousHelperSha256s: config.machines.previousHelperSha256s,
 		...(config.machines.folderHelperSha256s ? { folderHelperSha256s: config.machines.folderHelperSha256s } : {}),
 		...(config.machines.folder ? { folder: new UnixFolderControl() } : {}),
+		...(machineStandbyPool ? { standbyPool: machineStandbyPool } : {}),
 		// Every watched desktop in a process of its own that systemd starts for each connection to the socket, in its own
 		// cgroup: it opens the relay itself, and no byte of the guest's is read in this process. Without the socket in
 		// the configuration, members' live pictures are refused here.
@@ -1012,6 +1077,13 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 					console.error(JSON.stringify({ event: "coding-standby-sweep-error", ...loggedError(error) }));
 			});
 			standbyPool.start();
+		}
+		if (machineStandbyPool) {
+			await machineStandbyPool.sweepOrphans(stop.signal).catch((error) => {
+				if (!stop.signal.aborted)
+					console.error(JSON.stringify({ event: "machine-standby-sweep-error", ...loggedError(error) }));
+			});
+			machineStandbyPool.start();
 		}
 		const running = new CloudCodingExecutor({
 			control,
@@ -1267,9 +1339,11 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 		await closeStep("host-settled", async () => {
 			for (const outcome of await host.settled())
 				console.log(JSON.stringify({ event: outcome.state === "failed" ? "coding-session-error" : "coding-session", ...outcome }));
+			host.close();
 		});
 		await closeStep("snapshot-builder", () => snapshotBuilder?.close());
 		await closeStep("standby-pool", () => standbyPool?.close());
+		await closeStep("machine-standby-pool", () => machineStandbyPool?.close());
 		await closeStep("code-host-jobs", () => codeHostJobs?.close());
 		await closeStep("code-hosts", () => codeHosts?.close());
 		await closeStep("commands", () => commands.close());

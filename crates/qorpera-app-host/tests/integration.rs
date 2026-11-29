@@ -2685,6 +2685,121 @@ async fn wake_refused_by_budget_keeps_container_frozen_and_port_reserved() {
 }
 
 #[tokio::test]
+async fn lxd_driver_allows_160_stopped_hibernated_apps_within_1gib_budget() {
+    use http::Response;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use qorpera_app_host::driver::WebAppBudget;
+
+    let stopped: Vec<serde_json::Value> = (0..159)
+        .map(|idx| {
+            serde_json::json!({
+                "name": format!("qapp-hib-{idx}"),
+                "status": "Stopped",
+                "config": {
+                    "limits.cpu": "1",
+                    "limits.memory": "512MiB"
+                },
+                "expanded_config": {
+                    "limits.cpu": "1",
+                    "limits.memory": "512MiB"
+                },
+                "devices": {}
+            })
+        })
+        .collect();
+    let list_payload = Arc::new(stopped);
+    let sock_path = PathBuf::from(format!("/tmp/qlxd-160-test-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&sock_path);
+    let unix_listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+    let list_srv = Arc::clone(&list_payload);
+    let srv_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = unix_listener.accept().await else {
+                break;
+            };
+            let list_ref = Arc::clone(&list_srv);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let list_inner = Arc::clone(&list_ref);
+                    async move {
+                        let method = req.method().clone();
+                        let path = req.uri().path().to_string();
+                        let json_reply = |code: StatusCode, v: serde_json::Value| {
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(code)
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::from(v.to_string())))
+                                    .unwrap(),
+                            )
+                        };
+                        if method == Method::GET && path == "/1.0/instances" {
+                            return json_reply(
+                                StatusCode::OK,
+                                serde_json::json!({ "type": "sync", "status_code": 200, "metadata": &*list_inner }),
+                            );
+                        }
+                        if method == Method::POST && path == "/1.0/instances" {
+                            return json_reply(
+                                StatusCode::OK,
+                                serde_json::json!({ "type": "sync", "status_code": 200, "metadata": {} }),
+                            );
+                        }
+                        if path.starts_with("/1.0/instances/") && path.ends_with("/state") && method == Method::PUT {
+                            return json_reply(
+                                StatusCode::OK,
+                                serde_json::json!({ "type": "sync", "status_code": 200, "metadata": {} }),
+                            );
+                        }
+                        json_reply(
+                            StatusCode::NOT_FOUND,
+                            serde_json::json!({ "type": "error", "status_code": 404, "error": "not found" }),
+                        )
+                    }
+                });
+                let _ = http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+
+    let driver = LxdAppDriver::with_socket_path(
+        "qorpera-web-apps".to_string(),
+        "qorpera-web-apps-egress".to_string(),
+        "127.0.0.1".to_string(),
+        sock_path.clone(),
+    )
+    .with_budget(WebAppBudget {
+        max_containers: 160,
+        max_memory_bytes: 1024 * 1024 * 1024,
+        max_running_cpu_millis: 4000,
+    });
+    let logs = Arc::new(LogRingBuffer::new(16, 4096));
+    driver
+        .start(
+            AppLaunchSpec {
+                deployment_id: "active-160".to_string(),
+                site_id: "site-160".to_string(),
+                oci_image_ref: Some("a".repeat(64)),
+                command: None,
+                port: 41160,
+                health_path: "/health".to_string(),
+                memory_mb: 512,
+                vcpu_limit: 1.0,
+                pids_limit: 256,
+                env: HashMap::new(),
+            },
+            logs,
+        )
+        .await
+        .unwrap();
+
+    srv_task.abort();
+    let _ = std::fs::remove_file(&sock_path);
+}
+
+#[tokio::test]
 async fn lxd_driver_reuses_unix_keepalive_connection_across_lifecycle_calls() {
     use http::Response;
     use hyper::server::conn::http1;

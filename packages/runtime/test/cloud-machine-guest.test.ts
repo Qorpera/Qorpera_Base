@@ -25,6 +25,7 @@ import {
 	MACHINE_APP_CRASH_STDERR_LINES,
 	MACHINE_APP_RESTART_POLICY,
 	MACHINE_FOLDER,
+	MACHINE_GUEST_DAEMON_SCHEMA,
 	MachineAppRingLogger,
 	type MachineGuestPorts,
 	mountMachineFolder,
@@ -38,6 +39,7 @@ import {
 	refreshMachineLease,
 	reloadMachineApp,
 	runMachineGuestCli,
+	runMachineGuestDaemon,
 	runMachineWatchdog,
 	startMachineApp,
 	startMachineCommand,
@@ -1524,5 +1526,79 @@ describe("managed app supervision, rolling NDJSON logs, and crash summaries", ()
 		expect(bigLogs.crashSummary).not.toBeNull();
 		expect(bigLogs.crashSummary?.exitCode).toBe(1);
 		expect(bigLogs.crashSummary?.stderrTail.length).toBeGreaterThan(0);
+	});
+
+	it("serves prepare, lease, and ping frames in persistent daemon mode", async () => {
+		const m = await machine();
+		const stdin = new PassThrough();
+		const stdout = new PassThrough();
+		const frames: Record<string, unknown>[] = [];
+		let buf = "";
+		stdout.on("data", (chunk: Buffer) => {
+			buf += chunk.toString("utf8");
+			let nl = buf.indexOf("\n");
+			while (nl >= 0) {
+				const line = buf.slice(0, nl).trim();
+				buf = buf.slice(nl + 1);
+				if (line) frames.push(JSON.parse(line) as Record<string, unknown>);
+				nl = buf.indexOf("\n");
+			}
+		});
+		const run = runMachineGuestDaemon(stdin, stdout, m.ports);
+		await new Promise((r) => setTimeout(r, 15));
+		stdin.write(`${JSON.stringify({ id: "1", op: "prepare", args: [m.machineId, "1"] })}\n`);
+		stdin.write(`${JSON.stringify({ id: "2", op: "refresh-lease", args: ["900000"] })}\n`);
+		stdin.write(`${JSON.stringify({ id: "3", op: "ping", args: [] })}\n`);
+		stdin.end();
+		await expect(run).resolves.toBe(0);
+		expect(frames[0]).toMatchObject({ schema: MACHINE_GUEST_DAEMON_SCHEMA, type: "ready" });
+		expect(frames.find((f) => f.id === "1")?.result).toMatchObject({ machineId: m.machineId });
+		expect(frames.find((f) => f.id === "2")?.result).toMatchObject({ validForMs: 900000 });
+		expect(frames.find((f) => f.id === "3")?.result).toEqual({ ok: true });
+	});
+
+	it("refuses start in daemon mode when expectedBootId mismatches guest boot_id without writing inbox", async () => {
+		const m = await machine();
+		const stdin = new PassThrough();
+		const stdout = new PassThrough();
+		const frames: Record<string, unknown>[] = [];
+		let buf = "";
+		stdout.on("data", (chunk: Buffer) => {
+			buf += chunk.toString("utf8");
+			let nl = buf.indexOf("\n");
+			while (nl >= 0) {
+				const line = buf.slice(0, nl).trim();
+				buf = buf.slice(nl + 1);
+				if (line) frames.push(JSON.parse(line) as Record<string, unknown>);
+				nl = buf.indexOf("\n");
+			}
+		});
+		const commandId = randomUUID();
+		const wrongBoot = "99999999-9999-4999-8999-999999999999";
+		const run = runMachineGuestDaemon(stdin, stdout, m.ports);
+		await new Promise((r) => setTimeout(r, 15));
+		stdin.write(
+			`${JSON.stringify({
+				id: "start-mismatch",
+				op: "start",
+				args: [commandId],
+				expectedBootId: wrongBoot,
+				stdin: JSON.stringify({
+					schema: "qorpera.machine-command-request/v1",
+					machineId: m.machineId,
+					commandId,
+					inputSha256: "a".repeat(64),
+					command: "echo hi",
+					timeoutMs: null,
+				}),
+			})}\n`,
+		);
+		stdin.end();
+		await expect(run).resolves.toBe(0);
+		expect(frames.find((f) => f.id === "start-mismatch")).toMatchObject({
+			type: "reply",
+			error: "MACHINE_GUEST_BOOT_CHANGED",
+		});
+		await expect(readFile(join(m.root, "state/inbox", `${commandId}.json`), "utf8")).rejects.toThrow();
 	});
 });

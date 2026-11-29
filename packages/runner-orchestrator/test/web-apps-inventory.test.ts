@@ -206,14 +206,25 @@ describe("webApps node inventory and observer", () => {
 
 		const overMem = reconcileRuntimeNodeInventory(
 			makeInventory([
+				makeWebAppInstance({ status: "Frozen", statusCode: 110 }, {}, 39201),
+				makeWebAppInstance({ status: "Frozen", statusCode: 110 }, {}, 39202),
+				makeWebAppInstance({ status: "Frozen", statusCode: 110 }, {}, 39203),
+			]),
+			baseContext(policy),
+		);
+		expect(overMem.state).toBe("unavailable");
+		expect(overMem.entries.every((e) => e.reason === "WEB_APP_SPACE_EXCEEDED")).toBe(true);
+
+		const stoppedWebApps = reconcileRuntimeNodeInventory(
+			makeInventory([
 				makeWebAppInstance({ status: "Stopped", statusCode: 102 }, {}, 39201),
 				makeWebAppInstance({ status: "Stopped", statusCode: 102 }, {}, 39202),
 				makeWebAppInstance({ status: "Stopped", statusCode: 102 }, {}, 39203),
 			]),
 			baseContext(policy),
 		);
-		expect(overMem.state).toBe("unavailable");
-		expect(overMem.entries.every((e) => e.reason === "WEB_APP_SPACE_EXCEEDED")).toBe(true);
+		expect(stoppedWebApps.state).toBe("ready");
+		expect(stoppedWebApps.entries.every((e) => e.reason === null && e.memoryCharged === false)).toBe(true);
 
 		const overSingleCpu = reconcileRuntimeNodeInventory(
 			makeInventory([makeWebAppInstance({ status: "Stopped", statusCode: 102 }, { "limits.cpu": "4" }, 39201)]),
@@ -267,7 +278,7 @@ describe("webApps node inventory and observer", () => {
 
 	it("rejects invalid or colliding webApps policies", () => {
 		expect(() => makePolicy(makeWebAppsPolicy({ maxContainers: 0 }))).toThrow("INVALID_NODE_INVENTORY_POLICY");
-		expect(() => makePolicy(makeWebAppsPolicy({ maxContainers: 257 }))).toThrow("INVALID_NODE_INVENTORY_POLICY");
+		expect(() => makePolicy(makeWebAppsPolicy({ maxContainers: 1025 }))).toThrow("INVALID_NODE_INVENTORY_POLICY");
 		expect(() =>
 			makePolicy(makeWebAppsPolicy({ project: "qorpera-codehost-0123456789abcdef0123456789abcdef" })),
 		).toThrow("INVALID_NODE_INVENTORY_POLICY");

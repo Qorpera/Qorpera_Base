@@ -17,7 +17,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { Readable, Writable } from "node:stream";
+import { PassThrough, Readable, Writable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import {
 	CODING_CHECK_CACHES,
@@ -31,9 +31,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	ageAndTrimCodingPackageCaches,
 	ageCodingPackageTrees,
+	CODING_GUEST_DAEMON_SCHEMA,
 	type CodingGuestAgentPorts,
 	codingPackageCachesTmpfiles,
 	runCodingGuestAgent,
+	runCodingGuestDaemon,
 	trimCodingCheckCaches,
 	trimCodingPackageCaches,
 } from "../src/cloud-coding-guest-agent.ts";
@@ -803,7 +805,7 @@ describe("mounting a session", () => {
 		silent.state.folder = "silent";
 		expect((await call(silent, "mount", mountRequest(randomUUID()))).line.mount).toBe("unanswered");
 		expect(silent.calls.filter((entry) => entry[1] === "show")).toHaveLength(102);
-		expect(silent.sleeps).toEqual(Array.from({ length: 99 }, () => 200));
+		expect(silent.sleeps).toEqual([10, 25, 50, 50, ...Array.from({ length: 95 }, () => 100)]);
 		expect(silent.calls.some(([tool]) => tool === "loginctl")).toBe(false);
 	});
 	it("takes the program's mount as either type it lists as, and only from its own source", async () => {
@@ -2804,5 +2806,38 @@ describe("batched status-all, cgroup isolation, lock-free network reuse, and end
 		expect(status.line.sessions[0].commands.map((c: { commandId: string }) => c.commandId)).toEqual([liveId]);
 		await call(m, "cancel", { schema: "qorpera.coding-guest-cancel/v1", workerId, commandId: liveId });
 		await m.settle();
+	});
+
+	it("serves multiplexed status and ping frames in persistent daemon mode", async () => {
+		const m = await machine();
+		const workerId = randomUUID();
+		const stdin = new PassThrough();
+		const stdout = new PassThrough();
+		const frames: Record<string, unknown>[] = [];
+		let buf = "";
+		stdout.on("data", (chunk: Buffer) => {
+			buf += chunk.toString("utf8");
+			let nl = buf.indexOf("\n");
+			while (nl >= 0) {
+				const line = buf.slice(0, nl).trim();
+				buf = buf.slice(nl + 1);
+				if (line) frames.push(JSON.parse(line) as Record<string, unknown>);
+				nl = buf.indexOf("\n");
+			}
+		});
+		const run = runCodingGuestDaemon(stdin, stdout, m.ports);
+		await delay(10);
+		stdin.write(`${JSON.stringify({ id: "p1", verb: "ping", request: {} })}\n`);
+		stdin.write(
+			`${JSON.stringify({ id: "s1", verb: "status", request: { schema: "qorpera.coding-guest-session/v1", workerId } })}\n`,
+		);
+		stdin.end();
+		await expect(run).resolves.toBe(0);
+		expect(frames[0]).toMatchObject({ schema: CODING_GUEST_DAEMON_SCHEMA, type: "ready" });
+		expect(frames.find((f) => f.id === "p1")?.line).toEqual({ ok: true });
+		expect(frames.find((f) => f.id === "s1")?.line).toMatchObject({
+			schema: "qorpera.coding-guest-status/v2",
+			workerId,
+		});
 	});
 });
