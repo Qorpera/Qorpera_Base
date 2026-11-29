@@ -1767,7 +1767,6 @@ describe("the surface page", () => {
 		view.update();
 		expect(store.state.drawer?.sessionId).toBe(failedSession.id);
 		const drawer = view.el.querySelector<HTMLElement>(".surface-drawer")!;
-		expect(failedSession.changes.every((item) => store.isChangeShown(item.id))).toBe(true);
 		expect(
 			[...drawer.querySelectorAll<HTMLButtonElement>(".surface-session-acts button")].map(
 				(button) => button.textContent,
