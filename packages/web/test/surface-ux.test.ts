@@ -2611,7 +2611,9 @@ describe("unified agents, the retired Members surface, and Thetaband orchestrati
 		}
 	});
 
-	it("ignores the later presses of a double-click that opened a session, so they cannot arm Approve or Discard", async () => {
+	it("ignores the later presses of a double-click that opened a session or an exploration, so they cannot arm Approve or Discard or choose a variant", async () => {
+		const press = (el: Element, detail: number) =>
+			el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail }));
 		const surface = summary({ kind: "website", icon: "globe" });
 		const ready = session([], {
 			surfaceId: surface.id,
@@ -2638,8 +2640,6 @@ describe("unified agents, the retired Members surface, and Thetaband orchestrati
 			await flush();
 			store.openPreviewPanel(surface.id);
 			view.update();
-			const press = (el: Element, detail: number) =>
-				el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail }));
 			const approve = () =>
 				view.el.querySelector<HTMLButtonElement>('.surface-session-acts [data-act="approve-all"]')!;
 			const discard = () =>
@@ -2661,6 +2661,36 @@ describe("unified agents, the retired Members surface, and Thetaband orchestrati
 		} finally {
 			view.dispose();
 			store.dispose();
+		}
+
+		const local = storeWith(undefined, {
+			companyName: "Thetaband",
+			localInteractive: true,
+			synthesize: () => ({ companyId: COMPANY, sites: [], pages: ["mailbox"] }),
+		});
+		await local.load();
+		const website = local.state.surfaces.find((item) => item.slug === "website")!;
+		const localView = new SurfaceView(
+			{ store: local, mount: () => undefined, openMigration: () => undefined },
+			"website",
+		);
+		document.body.append(localView.el);
+		try {
+			await flush();
+			localView.update();
+			const useVariant = () => localView.el.querySelector<HTMLButtonElement>('[data-act="choose-variant"]')!;
+			press(localView.el.querySelector('[data-act="focus-exploration"]')!, 1);
+			localView.update();
+			expect(local.state.drawer?.explorationId).toBe(local.workspace(website.id)!.explorations[0]!.id);
+			press(useVariant(), 2);
+			await flush();
+			expect(local.workspace(website.id)?.explorations[0]?.status).toBe("open");
+			press(useVariant(), 1);
+			await flush();
+			expect(local.workspace(website.id)?.explorations[0]?.status).toBe("chosen");
+		} finally {
+			localView.dispose();
+			local.dispose();
 		}
 	});
 

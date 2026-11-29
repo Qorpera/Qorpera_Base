@@ -1914,13 +1914,13 @@ export class SurfaceSessionDrawer {
 	}
 
 	#click(event: MouseEvent): void {
+		if (event.detail <= 1) this.#openedByPress = false;
 		const hit = event.target as Element;
 		const target = hit.closest<HTMLElement>("[data-act]");
 		if (!target) return;
 		const link = hit.closest("a");
 		if (link && link !== target && target.contains(link)) return;
-		if (event.detail <= 1) this.#openedByPress = false;
-		else if (this.#openedByPress) return;
+		if (this.#openedByPress && event.detail > 1) return;
 		const store = this.#store;
 		const drawer = store.state.drawer;
 		const surfaceId = drawer?.surfaceId ?? this.#surfaceId;
