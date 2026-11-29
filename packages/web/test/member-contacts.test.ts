@@ -296,6 +296,7 @@ describe("keeping a place", () => {
 			...calls,
 		} as MemberChatCalls;
 		const host: MemberChatsHost = {
+			profileId: profileA.profileId,
 			userId: me,
 			calls: () => all,
 			available: () => true,

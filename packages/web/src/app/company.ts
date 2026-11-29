@@ -967,6 +967,7 @@ export class CompanyController {
 		});
 		const chatCalls = memberChatCalls(api.cloud, profile.profileId);
 		this.memberChats = new MemberChats({
+			profileId: profile.profileId,
 			userId,
 			calls: () => chatCalls,
 			available: () => {

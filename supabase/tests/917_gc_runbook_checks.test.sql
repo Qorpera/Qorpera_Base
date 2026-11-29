@@ -80,6 +80,18 @@ cross join lateral (
 				then 'kept: company live'
 			else 'kept: company gone, nothing recorded (no phase removes it)' end)
 		when 'qorpera-member-pictures' then 'kept: member pictures (they belong to accounts)'
+		when 'qorpera-member-chat-images' then (
+			case
+				when o.name !~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/[0-9a-f]{64}\.(png|jpg|gif|webp)$'
+					then 'kept: unexpected name (no phase removes it)'
+				when exists (select 1 from public.qorpera_member_chat_image_deletions d where d.object_name = o.name)
+					then 'REMOVED: queued for cleanup (member chat image phase)'
+				when exists (select 1 from public.qorpera_member_chat_image_staging s
+					where s.object_name = o.name and s.staged_at < now() - interval '1 hour')
+					then 'REMOVED: staged upload over an hour old (member chat image phase)'
+				when exists (select 1 from public.qorpera_member_chat_image_staging s where s.object_name = o.name)
+					then 'kept: staged upload under an hour old'
+				else 'kept: attached to a live member message' end)
 		else 'kept: a bucket the worker never touches' end as kind) k
 group by o.bucket, k.kind
 order by o.bucket, k.kind;
@@ -305,6 +317,18 @@ cross join lateral (
 				then 'kept: company live'
 			else 'kept: company gone, nothing recorded (no phase removes it)' end)
 		when 'qorpera-member-pictures' then 'kept: member pictures (they belong to accounts)'
+		when 'qorpera-member-chat-images' then (
+			case
+				when o.name !~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/[0-9a-f]{64}\.(png|jpg|gif|webp)$'
+					then 'kept: unexpected name (no phase removes it)'
+				when exists (select 1 from public.qorpera_member_chat_image_deletions d where d.object_name = o.name)
+					then 'REMOVED: queued for cleanup (member chat image phase)'
+				when exists (select 1 from public.qorpera_member_chat_image_staging s
+					where s.object_name = o.name and s.staged_at < now() - interval '1 hour')
+					then 'REMOVED: staged upload over an hour old (member chat image phase)'
+				when exists (select 1 from public.qorpera_member_chat_image_staging s where s.object_name = o.name)
+					then 'kept: staged upload under an hour old'
+				else 'kept: attached to a live member message' end)
 		else 'kept: a bucket the worker never touches' end as kind) k
 group by o.bucket, k.kind
 order by o.bucket, k.kind;

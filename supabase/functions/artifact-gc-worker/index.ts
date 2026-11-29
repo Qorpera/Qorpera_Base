@@ -10,10 +10,12 @@ import {
 	runCompanyObjectGcWorkerJob,
 	runCompanyStorageDeletions,
 	runFolderObjectGc,
+	runMemberChatImageGc,
 	reconcileAuthorizedArtifactGcWorkerObjects,
 	type ArtifactGcStorageProvider,
 	type CompanyObjectGcWorkerStore,
 	type FolderObjectGcResult,
+	type MemberChatImageGcResult,
 } from "./artifact-gc-worker.ts";
 
 const OBJECT_BUCKET = "qorpera-profile-objects";
@@ -385,10 +387,42 @@ Deno.serve(async (request) => {
 			);
 		}
 	}
+	let memberChatImages: MemberChatImageGcResult | { error: true } | { deferred: true };
+	const memberChatImageBudgetMs = Math.min(25_000, remainingMs());
+	if (memberChatImageBudgetMs <= 2_000) {
+		memberChatImages = { deferred: true };
+	} else {
+		try {
+			memberChatImages = await runMemberChatImageGc(
+				{
+					claim: async (limit) => {
+						const { data, error } = await client.rpc("qorpera_claim_member_chat_image_gc", { p_limit: limit });
+						if (error) throw new Error("Member chat image cleanup claim failed");
+						return data;
+					},
+					remove: async (paths) => {
+						const { error } = await client.storage.from("qorpera-member-chat-images").remove(paths);
+						if (error) throw new Error("Member chat image removal failed");
+					},
+					complete: async (paths) => {
+						const { data, error } = await client.rpc("qorpera_complete_member_chat_image_gc", {
+							p_object_names: paths,
+						});
+						if (error || !Number.isSafeInteger(data)) throw new Error("Member chat image cleanup completion failed");
+						return data as number;
+					},
+				},
+				{ limit: 100, batchSize: 25, budgetMs: memberChatImageBudgetMs },
+			);
+		} catch {
+			memberChatImages = { error: true };
+		}
+	}
 	return jsonResponse({
 		deletedProfileObjects,
 		companyStorage,
 		folderObjects,
+		memberChatImages,
 		...(reconciliationFailed > 0 ? { reconciliationFailed } : {}),
 	});
 });
