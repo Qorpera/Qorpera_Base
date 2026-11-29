@@ -486,7 +486,19 @@ describe("cloud surface runtime tools", () => {
 			}),
 		).not.toContain(SURFACE_SESSION_REVIEW);
 		expect(SURFACE_SESSION_REVIEW).toContain("review one session at a time");
-		expect(SURFACE_SESSION_REVIEW).toContain("never other sessions' unapproved work");
+		expect(SURFACE_SESSION_REVIEW).toContain(
+			"never other sessions' unapproved work unless the member combines app tracks",
+		);
+		const appTrack = buildSurfaceTurnBrief({
+			sessionId,
+			surfaceSlug: "shop",
+			surfaceTitle: "Shop",
+			surfaceKind: "web_app",
+			repositoryKey: "surfaces/shop",
+			recordChange: vi.fn(),
+		});
+		expect(appTrack).toContain(SURFACE_SESSION_REVIEW);
+		expect(appTrack).toContain("never blend into other tracks unless the member explicitly combines them");
 		expect(SURFACE_SESSION_REVIEW).toContain("approve or discard that session as a whole");
 		expect(SURFACE_SESSION_CLOSING).toContain("one coherent piece");
 		expect(SURFACE_SESSION_CLOSING).toContain("say in your closing summary what it did as a whole");
@@ -861,7 +873,10 @@ describe("cloud surface runtime tools", () => {
 		expect(withBoth).toContain("populate Identity first");
 		expect(withBoth).toContain("activateImmediately: true");
 		expect(withBoth).toContain("proposed");
-		expect(withBoth).toContain("approve or discard that session as a whole, so give each session one coherent piece");
+		expect(withBoth).toContain(
+			"unless a member combines app tracks, and they approve or discard that session as a whole",
+		);
+		expect(withBoth).toContain("so give each session one coherent piece of work");
 		expect(withBoth).toContain("directions to flick through and keep one");
 		expect(withBoth).toContain("Notes");
 		expect(withBoth).toContain("propose_surface");

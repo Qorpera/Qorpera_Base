@@ -669,7 +669,7 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		kind: "behaviour",
 		date: "2026-11-29",
 		title: "A session is reviewed and approved as a whole",
-		text: "Founders now review an interface's work one session at a time. They open a session, the page shows what is already approved with that session's work on top, and they approve or discard the whole session with one button: there is no list of changes, no switch for each change and no approving a part. Another session's unapproved work is not on the page meanwhile. So ask each session for one coherent piece, and start a separate session for work the founders may want to decide on its own. A session says in its closing reply what it did, and a founder who wants a part dropped writes that to the session.",
+		text: "Founders now review an interface's work one session at a time. They open a session, the page shows what is already approved with that session's work on top, and they approve or discard the whole session with one button: there is no list of changes, no switch for each change and no approving a part. Another session's unapproved work is not on the page meanwhile, unless a member combines app tracks. So ask each session for one coherent piece, and start a separate session for work the founders may want to decide on its own. A session says in its closing reply what it did, and a founder who wants a part dropped writes that to the session.",
 	},
 ]);
 

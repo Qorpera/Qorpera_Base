@@ -612,7 +612,7 @@ export interface SurfaceCodingTurnBinding extends SurfaceTurnBriefInput {
 }
 
 export const SURFACE_SESSION_REVIEW =
-	"Founders review one session at a time: Preview shows Base (the work already approved) with the open session's staged work on top, never other sessions' unapproved work, and they approve or discard that session as a whole.";
+	"Founders review one session at a time: Preview shows Base (the work already approved) with the open session's staged work on top, never other sessions' unapproved work unless the member combines app tracks, and they approve or discard that session as a whole.";
 
 export const SURFACE_SESSION_CLOSING =
 	"Leave the session as one coherent piece and say in your closing summary what it did as a whole: the founder judges the session by the page and that summary, not change by change.";
