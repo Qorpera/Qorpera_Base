@@ -35,3 +35,13 @@ Covers `crates/qorpera-app-host`, `crates/qorpera-web-router`, `deploy/web-hosti
 | `packages/web` transport, Realtime & caches | `DATABASE_ANSWER_MS = 20 s` (`/rest/v1/` & `/auth/v1/`), `eventsPerSecond = 10`, `RESUBSCRIBE = [1,2,5,10,30] s`, `Reconnect 1..15 s`; boot modulepreload `<= 15`, `theme.js < 3584 B`, `/build/*` immutable `1 y`; `WARM_COMPANIES = 3`, `WARM_SURFACES = 3`, `MAX_CACHED_CONVERSATIONS = 25`; IndexedDB `kept-objects` `1 GiB` (`8 MiB`/obj); `interface-apps`: `200` apps, `120/min`, `8` conc | Speed / Capacity | `packages/web/src/cloud/client.ts:145,332`, `realtime.ts:47-62`, `public/_headers:67`, `scripts/bundle.test.mjs:85,160`, `app/application.ts:880`, `cloud/kept-objects.ts:13-21`, `app/interface-apps.ts` |
 | `packages/web` polling & desktop watch | `company.ts` heartbeat `30 s`, sessions `60 s`/`5 m`; `surfaces-store` `4 s` / `1 s` fast, batch `4`; `surface-address` poll `15 s`, domain cap `5`, env cap `64`; `machine-stream` `8 MiB`, `450 ms` active look -> `1/2/3 s` idle -> `30 m` pause, pointer `34 ms` (`5 s` timeout) | Speed / Capacity | `packages/web/src/app/company.ts`, `surfaces-store.ts`, `views/surface-address-sheet.ts`, `views/computer.ts`, `cloud/machine-stream.ts` |
 | Interface App Frame browser SLOs | Zero leaks (`0` DNS/UDP/TCP/external HTTP across 17 isolation tests); module worker cap `1,532 KiB`; `waitForFunction 60 s` | Reliability / Capability | `scripts/test-web-app-frame-browser.mjs:885-923,1127-1136`, `test-web-page-frame-browser.mjs:248-269` |
+
+## Branch Measured Results (29 Nov 2026, Rust `--release`)
+
+| Benchmark | `origin/master` | After | Change | Source |
+| --- | --- | --- | --- | --- |
+| `qorpera-web-router` `routes_50k_static_lookups` | `5.43 ms` (`9.20M ops/s`) | `3.65 ms` (`13.71M ops/s`) | **1.49x** | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `crates/qorpera-web-router/tests/bench.rs` |
+| `qorpera-web-router` `get_640_encoded` | `0.96 ms` (`669k ops/s`) | `0.69 ms` (`924k ops/s`) | **1.38x** | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `crates/qorpera-web-router/tests/bench.rs` |
+| `qorpera-web-router` `put_64x16k` | `24.33 ms` (`p50 22.52 ms`) | `29.91 ms` (`p50 17.84 ms`) | `p50` **1.26x** (`total 0.81x`) | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `crates/qorpera-web-router/tests/bench.rs` |
+| `qorpera-web-router` `routes_apply_50x200_sites` | `28.03 ms` | `27.97 ms` | `1.00x` (lock-free `apply_prebuilt`) | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `crates/qorpera-web-router/src/routes.rs` |
+| `qorpera-app-host` `bench_concurrent_lxd_start_and_keepalive` (`24` starts) | `12.62 ms` | `12.47 ms` | `1.01x` (mock socket) | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `crates/qorpera-app-host/tests/bench.rs` |

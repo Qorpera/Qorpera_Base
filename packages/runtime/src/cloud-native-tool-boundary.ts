@@ -1070,16 +1070,19 @@ export class CloudNativeToolBoundary {
 					...this.#result(callId, tool, digest, "denied", { kind: "text", value: AFTER_ANSWER }),
 					completesTurn: true as const,
 				};
-			const executed = await this.#execute(callId, tool, digest, argumentsText, observation, logged);
+			const executed = await this.#execute(callId, tool, digest, argumentsText, rawArguments, observation, logged);
 			if (executed.answered) this.#answers.add(digest);
 			return executed;
 		};
 		let canParallelRead = false;
+		let rawArguments: { ok: true; value: JsonValue } | { ok: false } = { ok: false };
 		if (!tool.prepare && !this.#folderReports) {
 			if (tool.parallelRead === true) canParallelRead = true;
 			else if (typeof tool.parallelRead === "function") {
 				try {
-					canParallelRead = tool.parallelRead(JSON.parse(argumentsText) as JsonValue) === true;
+					const parsedJson = JSON.parse(argumentsText) as JsonValue;
+					rawArguments = { ok: true, value: parsedJson };
+					canParallelRead = tool.parallelRead(parsedJson) === true;
 				} catch {
 					canParallelRead = false;
 				}
@@ -1142,11 +1145,11 @@ export class CloudNativeToolBoundary {
 		// A cached result is not authority to release data after revocation.
 		try {
 			this.#signal.throwIfAborted();
-			await untilStopped(() => this.#assertActive(this.#signal), this.#signal);
+			await Promise.all([
+				untilStopped(() => this.#assertActive(this.#signal), this.#signal),
+				...(this.#captures ? [untilStopped(() => this.#captures!.assertReadable(this.#signal), this.#signal)] : []),
+			]);
 			this.#signal.throwIfAborted();
-			if (this.#captures) {
-				await untilStopped(() => this.#captures!.assertReadable(this.#signal), this.#signal);
-			}
 			release?.finish("succeeded");
 			this.#folderChecked(reply, true);
 			return reply;
@@ -1182,18 +1185,28 @@ export class CloudNativeToolBoundary {
 		tool: CloudNativeTool,
 		digest: string,
 		argumentsText: string,
+		rawArguments: { readonly ok: true; readonly value: JsonValue } | { readonly ok: false },
 		observation?: CloudRuntimeObservationSpan,
 		logged?: LoggedCall,
 	): Promise<CloudDynamicToolResponse> {
 		let response: CloudDynamicToolResponse | undefined;
 		try {
-			if (!logged) response = await this.#act(callId, tool, digest, argumentsText, observation);
+			if (!logged) response = await this.#act(callId, tool, digest, argumentsText, rawArguments, observation);
 			else if (this.#runLog?.gone)
 				response = this.#result(callId, tool, digest, "denied", { kind: "text", value: WORK_LOG_GONE });
 			// Every release the call makes is kept with its step.
 			else
 				response = await cloudRunLogReleases(logged.releases, () =>
-					this.#act(callId, tool, digest, argumentsText, observation, logged.step, logged.resultPaths),
+					this.#act(
+						callId,
+						tool,
+						digest,
+						argumentsText,
+						rawArguments,
+						observation,
+						logged.step,
+						logged.resultPaths,
+					),
 				);
 			return response;
 		} finally {
@@ -1254,6 +1267,7 @@ export class CloudNativeToolBoundary {
 		tool: CloudNativeTool,
 		digest: string,
 		argumentsText: string,
+		rawArguments: { readonly ok: true; readonly value: JsonValue } | { readonly ok: false },
 		observation?: CloudRuntimeObservationSpan,
 		step?: number,
 		resultPaths?: string[],
@@ -1274,7 +1288,7 @@ export class CloudNativeToolBoundary {
 			return reported("denied", { kind: "text", value: "TOOL_UNAVAILABLE" });
 		let parsed: JsonValue;
 		try {
-			parsed = tool.parseArguments(JSON.parse(argumentsText) as JsonValue);
+			parsed = tool.parseArguments(rawArguments.ok ? rawArguments.value : (JSON.parse(argumentsText) as JsonValue));
 			const bound = tool.maxArgumentBytes ?? MAX_ARGUMENT_BYTES;
 			if (Buffer.byteLength(cloudToolJsonText(parsed, bound)) > bound) throw new Error("Oversized parsed arguments");
 			if (tool.source !== "company_file") observation?.update({ inputBytes: Buffer.byteLength(argumentsText) });
@@ -1602,24 +1616,30 @@ export class CloudNativeToolBoundary {
 		// The folder report goes before the content: the content is cut to what is left. A report that leaves no room
 		// stays for a later result, and so does one that would cut an answer that fits without it (a page's nextOffset
 		// sits at its end).
-		let serialized = encode(end);
-		const whole = Buffer.byteLength(serialized) <= MAX_CLOUD_TOOL_RESULT_BYTES;
+		let serialized: string;
 		if (folder) {
-			const baseSerialized = serialized;
 			result.companyFolder = folder.report;
-			const emptyFits = Buffer.byteLength(encode(0)) <= MAX_CLOUD_TOOL_RESULT_BYTES;
-			if (!emptyFits) {
-				delete result.companyFolder;
-				serialized = baseSerialized;
+			const withFolder = encode(end);
+			if (Buffer.byteLength(withFolder) <= MAX_CLOUD_TOOL_RESULT_BYTES) {
+				serialized = withFolder;
 			} else {
-				const withFolder = encode(end);
-				if (whole && Buffer.byteLength(withFolder) > MAX_CLOUD_TOOL_RESULT_BYTES) {
+				const emptyFits = Buffer.byteLength(encode(0)) <= MAX_CLOUD_TOOL_RESULT_BYTES;
+				if (!emptyFits) {
 					delete result.companyFolder;
-					serialized = baseSerialized;
+					serialized = encode(end);
 				} else {
-					serialized = withFolder;
+					delete result.companyFolder;
+					const withoutFolder = encode(end);
+					if (Buffer.byteLength(withoutFolder) <= MAX_CLOUD_TOOL_RESULT_BYTES) {
+						serialized = withoutFolder;
+					} else {
+						result.companyFolder = folder.report;
+						serialized = withFolder;
+					}
 				}
 			}
+		} else {
+			serialized = encode(end);
 		}
 		if (Buffer.byteLength(serialized) > MAX_CLOUD_TOOL_RESULT_BYTES) {
 			let low = 0;

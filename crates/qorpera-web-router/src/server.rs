@@ -1241,7 +1241,7 @@ async fn handle_internal(state: Arc<RouterState>, req: Request<Incoming>) -> Res
             };
             RouteTable::from_snapshot(snapshot)
         };
-        state.routes.update(|table| table.apply_prebuilt(prebuilt));
+        state.routes.apply_prebuilt(prebuilt);
         state.ready.store(true, Ordering::Release);
         return json_response(StatusCode::OK, HealthBody { ok: true });
     }

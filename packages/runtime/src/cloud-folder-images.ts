@@ -268,16 +268,17 @@ export function folderImageView(bytes: Uint8Array, options?: FolderImageViewOpti
 		const fitWidth = Math.min(maxWidth, Math.max(1, Math.round(raster.width * scale)));
 		const fitHeight = Math.min(maxHeight, Math.max(1, Math.round(raster.height * scale)));
 		const fitted = resample(raster, fitWidth, fitHeight);
+		const useFast = fitWidth * fitHeight > 250_000;
 		let shownWidth = fitWidth;
 		let shownHeight = fitHeight;
-		let png = encodePng(fitted, shownWidth, shownHeight);
+		let png = encodePng(fitted, shownWidth, shownHeight, useFast);
 		for (let tries = 0; png.byteLength > maxBytes; tries++) {
 			if (tries === 16) throw new Error("The image does not fit the byte budget");
 			const factor = Math.sqrt(maxBytes / png.byteLength) * 0.9;
 			shownWidth = Math.max(1, Math.floor(shownWidth * factor));
 			shownHeight = Math.max(1, Math.floor(shownHeight * factor));
 			const smaller = resample(bufferRaster(fitted, fitWidth, fitHeight), shownWidth, shownHeight);
-			png = encodePng(smaller, shownWidth, shownHeight);
+			png = encodePng(smaller, shownWidth, shownHeight, useFast);
 		}
 		return {
 			format,
@@ -439,7 +440,7 @@ function resample(source: Raster, width: number, height: number): Uint8Array {
 }
 
 /** An 8-bit PNG of RGBA pixels: RGB when every pixel is opaque, each row with the filter that varies least. */
-function encodePng(rgba: Uint8Array, width: number, height: number): Buffer {
+function encodePng(rgba: Uint8Array, width: number, height: number, fast = false): Buffer {
 	let opaque = true;
 	for (let i = 3; i < rgba.length; i += 4) {
 		if (rgba[i] !== 255) {
@@ -450,6 +451,38 @@ function encodePng(rgba: Uint8Array, width: number, height: number): Buffer {
 	const channels = opaque ? 3 : 4;
 	const stride = width * channels;
 	const filtered = Buffer.allocUnsafe((stride + 1) * height);
+	if (fast) {
+		const row = opaque ? new Uint8Array(stride) : null;
+		for (let y = 0; y < height; y++) {
+			let current: Uint8Array;
+			if (opaque) {
+				current = row!;
+				for (let i = y * width * 4, end = i + width * 4, j = 0; i < end; i += 4, j += 3) {
+					current[j] = rgba[i];
+					current[j + 1] = rgba[i + 1];
+					current[j + 2] = rgba[i + 2];
+				}
+			} else {
+				current = rgba.subarray(y * stride, (y + 1) * stride);
+			}
+			const offset = y * (stride + 1);
+			filtered[offset] = 1;
+			let i = 0;
+			for (; i < channels && i < stride; i++) filtered[offset + 1 + i] = current[i];
+			for (; i < stride; i++) filtered[offset + 1 + i] = (current[i] - current[i - channels]) & 0xff;
+		}
+		const header = Buffer.alloc(13);
+		header.writeUInt32BE(width, 0);
+		header.writeUInt32BE(height, 4);
+		header[8] = 8;
+		header[9] = opaque ? 2 : 6;
+		return Buffer.concat([
+			PNG_SIGNATURE,
+			pngChunk("IHDR", header),
+			pngChunk("IDAT", deflateSync(filtered, { level: 3 })),
+			pngChunk("IEND", new Uint8Array(0)),
+		]);
+	}
 	const zeroRow = new Uint8Array(stride);
 	const rowA = opaque ? new Uint8Array(stride) : zeroRow;
 	const rowB = opaque ? new Uint8Array(stride) : zeroRow;

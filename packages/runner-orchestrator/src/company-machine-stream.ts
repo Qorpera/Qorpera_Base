@@ -1496,7 +1496,7 @@ export class DesktopStream {
 					failures = 0;
 					if (typeof verdict === "object") return verdict.end;
 					if (verdict === "pending") {
-						await pause(this.#options.retryMs ?? 250, done);
+						await pause(this.#options.retryMs ?? 50, done);
 						continue;
 					}
 					if (done.aborted) continue;

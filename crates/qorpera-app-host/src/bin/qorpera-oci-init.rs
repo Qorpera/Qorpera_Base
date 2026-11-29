@@ -28,7 +28,63 @@ mod dhcp_proto {
     pub const DHCP_OFFER: u8 = 2;
     pub const DHCP_REQUEST: u8 = 3;
     pub const DHCP_ACK: u8 = 5;
+    pub const DHCP_NAK: u8 = 6;
     pub const DEFAULT_LEASE_TIME_SEC: u32 = 3600;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct StaticNetSpec {
+        pub ip: Ipv4Addr,
+        pub mask: Ipv4Addr,
+        pub router: Option<Ipv4Addr>,
+        pub dns: Vec<Ipv4Addr>,
+    }
+
+    pub fn prefix_to_netmask(prefix: u8) -> Option<Ipv4Addr> {
+        if prefix > 32 {
+            return None;
+        }
+        let bits = if prefix == 0 {
+            0u32
+        } else {
+            u32::MAX.checked_shl(32 - prefix as u32).unwrap_or(0)
+        };
+        Some(Ipv4Addr::from(bits))
+    }
+
+    pub fn parse_static_net_spec(
+        ip_raw: Option<&str>,
+        prefix_raw: Option<&str>,
+        gw_raw: Option<&str>,
+        dns_raw: Option<&str>,
+    ) -> Option<StaticNetSpec> {
+        let ip = ip_raw?.trim().parse::<Ipv4Addr>().ok()?;
+        let prefix = match prefix_raw.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(v) => v.parse::<u8>().ok()?,
+            None => 24,
+        };
+        let mask = prefix_to_netmask(prefix)?;
+        let router = gw_raw
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse::<Ipv4Addr>().ok());
+        let mut dns: Vec<Ipv4Addr> = dns_raw
+            .unwrap_or("")
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| s.parse::<Ipv4Addr>().ok())
+            .collect();
+        if dns.is_empty() {
+            if let Some(gw) = router {
+                dns.push(gw);
+            }
+        }
+        Some(StaticNetSpec {
+            ip,
+            mask,
+            router,
+            dns,
+        })
+    }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct ParsedDhcp {
@@ -174,13 +230,14 @@ mod dhcp_proto {
 #[cfg(target_os = "linux")]
 mod linux_net {
     use super::dhcp_proto::{
-        build_dhcp_packet, parse_dhcp_reply, renewal_retry_sleep_secs, renewal_sleep_secs,
-        DEFAULT_LEASE_TIME_SEC, DHCP_ACK, DHCP_DISCOVER, DHCP_OFFER, DHCP_REQUEST,
+        build_dhcp_packet, parse_dhcp_reply, parse_static_net_spec, renewal_retry_sleep_secs,
+        renewal_sleep_secs, DEFAULT_LEASE_TIME_SEC, DHCP_ACK, DHCP_DISCOVER, DHCP_NAK,
+        DHCP_OFFER, DHCP_REQUEST,
     };
     use std::fs;
     use std::mem;
     use std::net::Ipv4Addr;
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     #[derive(Clone)]
     struct DhcpLease {
@@ -284,6 +341,23 @@ mod linux_net {
         Some(&ip_pkt[ihl + 8..])
     }
 
+    fn set_recv_timeout(fd: libc::c_int, timeout: Duration) {
+        let clamped = timeout.max(Duration::from_millis(1));
+        let tv = libc::timeval {
+            tv_sec: clamped.as_secs() as libc::time_t,
+            tv_usec: clamped.subsec_micros() as libc::suseconds_t,
+        };
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_RCVTIMEO,
+                &tv as *const libc::timeval as *const libc::c_void,
+                mem::size_of::<libc::timeval>() as libc::socklen_t,
+            );
+        }
+    }
+
     fn open_dhcp_packet_socket(ifname: &str) -> Option<(libc::c_int, u32)> {
         let if_c = format!("{ifname}\0");
         let ifindex = unsafe { libc::if_nametoindex(if_c.as_ptr() as *const libc::c_char) };
@@ -295,19 +369,64 @@ mod linux_net {
         if fd < 0 {
             return None;
         }
-        let tv = libc::timeval {
-            tv_sec: 0,
-            tv_usec: 600_000,
+        let mut bpf = [
+            libc::sock_filter {
+                code: (libc::BPF_LD | libc::BPF_B | libc::BPF_ABS) as u16,
+                jt: 0,
+                jf: 0,
+                k: 9,
+            },
+            libc::sock_filter {
+                code: (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
+                jt: 0,
+                jf: 4,
+                k: 17,
+            },
+            libc::sock_filter {
+                code: (libc::BPF_LDX | libc::BPF_B | libc::BPF_MSH) as u16,
+                jt: 0,
+                jf: 0,
+                k: 0,
+            },
+            libc::sock_filter {
+                code: (libc::BPF_LD | libc::BPF_H | libc::BPF_IND) as u16,
+                jt: 0,
+                jf: 0,
+                k: 2,
+            },
+            libc::sock_filter {
+                code: (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
+                jt: 0,
+                jf: 1,
+                k: 68,
+            },
+            libc::sock_filter {
+                code: (libc::BPF_RET | libc::BPF_K) as u16,
+                jt: 0,
+                jf: 0,
+                k: 0xffff_ffff,
+            },
+            libc::sock_filter {
+                code: (libc::BPF_RET | libc::BPF_K) as u16,
+                jt: 0,
+                jf: 0,
+                k: 0,
+            },
+        ];
+        let prog = libc::sock_fprog {
+            len: bpf.len() as u16,
+            filter: bpf.as_mut_ptr(),
         };
         unsafe {
             libc::setsockopt(
                 fd,
                 libc::SOL_SOCKET,
-                libc::SO_RCVTIMEO,
-                &tv as *const libc::timeval as *const libc::c_void,
-                mem::size_of::<libc::timeval>() as libc::socklen_t,
+                libc::SO_ATTACH_FILTER,
+                &prog as *const libc::sock_fprog as *const libc::c_void,
+                mem::size_of::<libc::sock_fprog>() as libc::socklen_t,
             );
         }
+        set_recv_timeout(fd, Duration::from_millis(150));
         let mut bind_addr: libc::sockaddr_ll = unsafe { mem::zeroed() };
         bind_addr.sll_family = libc::AF_PACKET as u16;
         bind_addr.sll_protocol = (libc::ETH_P_IP as u16).to_be();
@@ -326,6 +445,45 @@ mod linux_net {
             return None;
         }
         Some((fd, ifindex))
+    }
+
+    enum RecvDhcpOutcome {
+        Reply(super::dhcp_proto::ParsedDhcp),
+        Nak,
+        Timeout,
+    }
+
+    fn recv_dhcp_until(
+        fd: libc::c_int,
+        buf: &mut [u8],
+        xid: u32,
+        expected_msg: u8,
+        timeout: Duration,
+    ) -> RecvDhcpOutcome {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return RecvDhcpOutcome::Timeout;
+            };
+            if remaining.is_zero() {
+                return RecvDhcpOutcome::Timeout;
+            }
+            set_recv_timeout(fd, remaining);
+            let n = unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
+            if n <= 0 {
+                return RecvDhcpOutcome::Timeout;
+            }
+            if let Some(payload) = extract_udp_dhcp_payload(&buf[..n as usize]) {
+                if let Some(parsed) = parse_dhcp_reply(payload, xid) {
+                    if parsed.msg_type == DHCP_NAK {
+                        return RecvDhcpOutcome::Nak;
+                    }
+                    if parsed.msg_type == expected_msg && !parsed.yiaddr.is_unspecified() {
+                        return RecvDhcpOutcome::Reply(parsed);
+                    }
+                }
+            }
+        }
     }
 
     fn make_xid(mac: [u8; 6]) -> u32 {
@@ -361,14 +519,14 @@ mod linux_net {
         let xid = make_xid(mac);
         let mut buf = [0u8; 1600];
         let mut result = None;
-        for _ in 0..2 {
+        for attempt in 0..2usize {
             let req = wrap_ip_udp_dhcp(
                 &build_dhcp_packet(
                     xid,
                     mac,
                     DHCP_REQUEST,
-                    Some(current.ip),
-                    current.server_id,
+                    None,
+                    None,
                     Some(current.ip),
                 ),
                 current.ip,
@@ -376,40 +534,32 @@ mod linux_net {
             if !send_broadcast_dhcp(fd, ifindex, &req) {
                 continue;
             }
-            let ack = loop {
-                let n = unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
-                if n <= 0 {
-                    break None;
-                }
-                if let Some(payload) = extract_udp_dhcp_payload(&buf[..n as usize]) {
-                    if let Some(parsed) = parse_dhcp_reply(payload, xid) {
-                        if parsed.msg_type == DHCP_ACK && !parsed.yiaddr.is_unspecified() {
-                            break Some(parsed);
+            let timeout = Duration::from_millis(if attempt == 0 { 350 } else { 600 });
+            match recv_dhcp_until(fd, &mut buf, xid, DHCP_ACK, timeout) {
+                RecvDhcpOutcome::Reply(ack) => {
+                    let router = ack.router.or(current.router);
+                    let mut dns = if !ack.dns.is_empty() {
+                        ack.dns
+                    } else {
+                        current.dns.clone()
+                    };
+                    if dns.is_empty() {
+                        if let Some(gw) = router {
+                            dns.push(gw);
                         }
                     }
+                    result = Some(DhcpLease {
+                        ip: ack.yiaddr,
+                        mask: ack.mask.unwrap_or(current.mask),
+                        router,
+                        server_id: ack.server_id.or(current.server_id),
+                        dns,
+                        lease_time_sec: ack.lease_time_sec.unwrap_or(current.lease_time_sec),
+                    });
+                    break;
                 }
-            };
-            if let Some(ack) = ack {
-                let router = ack.router.or(current.router);
-                let mut dns = if !ack.dns.is_empty() {
-                    ack.dns
-                } else {
-                    current.dns.clone()
-                };
-                if dns.is_empty() {
-                    if let Some(gw) = router {
-                        dns.push(gw);
-                    }
-                }
-                result = Some(DhcpLease {
-                    ip: ack.yiaddr,
-                    mask: ack.mask.unwrap_or(current.mask),
-                    router,
-                    server_id: ack.server_id.or(current.server_id),
-                    dns,
-                    lease_time_sec: ack.lease_time_sec.unwrap_or(current.lease_time_sec),
-                });
-                break;
+                RecvDhcpOutcome::Nak => break,
+                RecvDhcpOutcome::Timeout => {}
             }
         }
         unsafe {
@@ -422,9 +572,14 @@ mod linux_net {
         let (fd, ifindex) = open_dhcp_packet_socket(ifname)?;
         let xid = make_xid(mac);
         let mut buf = [0u8; 1600];
+        let attempt_timeouts = [
+            Duration::from_millis(120),
+            Duration::from_millis(250),
+            Duration::from_millis(500),
+        ];
 
         let mut result = None;
-        for _ in 0..3 {
+        for timeout in attempt_timeouts {
             let discover = wrap_ip_udp_dhcp(
                 &build_dhcp_packet(xid, mac, DHCP_DISCOVER, None, None, None),
                 Ipv4Addr::UNSPECIFIED,
@@ -432,20 +587,9 @@ mod linux_net {
             if !send_broadcast_dhcp(fd, ifindex, &discover) {
                 continue;
             }
-            let offer = loop {
-                let n = unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
-                if n <= 0 {
-                    break None;
-                }
-                if let Some(payload) = extract_udp_dhcp_payload(&buf[..n as usize]) {
-                    if let Some(parsed) = parse_dhcp_reply(payload, xid) {
-                        if parsed.msg_type == DHCP_OFFER && !parsed.yiaddr.is_unspecified() {
-                            break Some(parsed);
-                        }
-                    }
-                }
-            };
-            let Some(offer) = offer else {
+            let RecvDhcpOutcome::Reply(offer) =
+                recv_dhcp_until(fd, &mut buf, xid, DHCP_OFFER, timeout)
+            else {
                 continue;
             };
 
@@ -463,20 +607,9 @@ mod linux_net {
             if !send_broadcast_dhcp(fd, ifindex, &request) {
                 continue;
             }
-            let ack = loop {
-                let n = unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
-                if n <= 0 {
-                    break None;
-                }
-                if let Some(payload) = extract_udp_dhcp_payload(&buf[..n as usize]) {
-                    if let Some(parsed) = parse_dhcp_reply(payload, xid) {
-                        if parsed.msg_type == DHCP_ACK && !parsed.yiaddr.is_unspecified() {
-                            break Some(parsed);
-                        }
-                    }
-                }
-            };
-            if let Some(ack) = ack {
+            if let RecvDhcpOutcome::Reply(ack) =
+                recv_dhcp_until(fd, &mut buf, xid, DHCP_ACK, timeout)
+            {
                 let router = ack.router.or(offer.router);
                 let mut dns = if !ack.dns.is_empty() { ack.dns } else { offer.dns };
                 if dns.is_empty() {
@@ -507,11 +640,15 @@ mod linux_net {
     fn apply_lease(sock_fd: libc::c_int, ifname: &str, lease: &DhcpLease) {
         let mut req = make_ifreq(ifname);
         req.ifr_ifru.ifru_addr = make_sockaddr_in(lease.ip);
-        let _ = unsafe { libc::ioctl(sock_fd, libc::SIOCSIFADDR as _, &mut req) };
+        if unsafe { libc::ioctl(sock_fd, libc::SIOCSIFADDR as _, &mut req) } != 0 {
+            eprintln!("qorpera-oci-init: SIOCSIFADDR failed on {ifname}");
+        }
 
         let mut mask_req = make_ifreq(ifname);
         mask_req.ifr_ifru.ifru_netmask = make_sockaddr_in(lease.mask);
-        let _ = unsafe { libc::ioctl(sock_fd, libc::SIOCSIFNETMASK as _, &mut mask_req) };
+        if unsafe { libc::ioctl(sock_fd, libc::SIOCSIFNETMASK as _, &mut mask_req) } != 0 {
+            eprintln!("qorpera-oci-init: SIOCSIFNETMASK failed on {ifname}");
+        }
 
         if let Some(gw) = lease.router {
             let mut rt: libc::rtentry = unsafe { mem::zeroed() };
@@ -522,7 +659,17 @@ mod linux_net {
             let mut dev_bytes: Vec<libc::c_char> = ifname.bytes().map(|b| b as libc::c_char).collect();
             dev_bytes.push(0);
             rt.rt_dev = dev_bytes.as_mut_ptr();
-            let _ = unsafe { libc::ioctl(sock_fd, libc::SIOCADDRT as _, &mut rt) };
+            if unsafe { libc::ioctl(sock_fd, libc::SIOCADDRT as _, &mut rt) } != 0 {
+                let mut del_rt: libc::rtentry = unsafe { mem::zeroed() };
+                del_rt.rt_dst = make_sockaddr_in(Ipv4Addr::UNSPECIFIED);
+                del_rt.rt_genmask = make_sockaddr_in(Ipv4Addr::UNSPECIFIED);
+                del_rt.rt_flags = libc::RTF_UP as u16;
+                del_rt.rt_dev = dev_bytes.as_mut_ptr();
+                let _ = unsafe { libc::ioctl(sock_fd, libc::SIOCDELRT as _, &mut del_rt) };
+                if unsafe { libc::ioctl(sock_fd, libc::SIOCADDRT as _, &mut rt) } != 0 {
+                    eprintln!("qorpera-oci-init: SIOCADDRT failed for gw {gw} on {ifname}");
+                }
+            }
         }
 
         if !lease.dns.is_empty() {
@@ -537,7 +684,13 @@ mod linux_net {
             for ns in &lease.dns {
                 content.push_str(&format!("nameserver {ns}\n"));
             }
-            let _ = fs::write("/etc/resolv.conf", content);
+            let tmp = "/etc/.resolv.conf.tmp";
+            if fs::write(tmp, &content).is_ok() {
+                if fs::rename(tmp, "/etc/resolv.conf").is_err() {
+                    let _ = fs::remove_file(tmp);
+                    let _ = fs::write("/etc/resolv.conf", content);
+                }
+            }
         }
     }
 
@@ -584,7 +737,23 @@ mod linux_net {
         }
         let _ = bring_interface_up(sock_fd, "lo");
         if bring_interface_up(sock_fd, "eth0") {
-            if let Some(mac) = get_mac(sock_fd, "eth0") {
+            let static_cfg = parse_static_net_spec(
+                std::env::var("QORPERA_STATIC_IPV4").ok().as_deref(),
+                std::env::var("QORPERA_STATIC_PREFIX").ok().as_deref(),
+                std::env::var("QORPERA_STATIC_GW").ok().as_deref(),
+                std::env::var("QORPERA_STATIC_DNS").ok().as_deref(),
+            );
+            if let Some(cfg) = static_cfg {
+                let lease = DhcpLease {
+                    ip: cfg.ip,
+                    mask: cfg.mask,
+                    router: cfg.router,
+                    server_id: None,
+                    dns: cfg.dns,
+                    lease_time_sec: DEFAULT_LEASE_TIME_SEC,
+                };
+                apply_lease(sock_fd, "eth0", &lease);
+            } else if let Some(mac) = get_mac(sock_fd, "eth0") {
                 if let Some(lease) = obtain_dhcp_lease("eth0", mac) {
                     apply_lease(sock_fd, "eth0", &lease);
                     spawn_dhcp_renewer(mac, lease);
@@ -941,5 +1110,35 @@ mod tests {
         );
         assert!(resolve_user_spec_from("ghost", Some(passwd), Some(group)).is_err());
         assert!(resolve_user_spec_from("node:missinggrp", Some(passwd), Some(group)).is_err());
+    }
+
+    #[test]
+    fn parses_static_net_spec_and_dhcp_nak() {
+        let spec = parse_static_net_spec(
+            Some("10.209.0.55"),
+            Some("24"),
+            Some("10.209.0.1"),
+            Some("1.1.1.1, 8.8.8.8"),
+        )
+        .unwrap();
+        assert_eq!(spec.ip, Ipv4Addr::new(10, 209, 0, 55));
+        assert_eq!(spec.mask, Ipv4Addr::new(255, 255, 255, 0));
+        assert_eq!(spec.router, Some(Ipv4Addr::new(10, 209, 0, 1)));
+        assert_eq!(
+            spec.dns,
+            vec![Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)]
+        );
+
+        let gw_fallback = parse_static_net_spec(Some("10.209.0.56"), None, Some("10.209.0.1"), None).unwrap();
+        assert_eq!(gw_fallback.dns, vec![Ipv4Addr::new(10, 209, 0, 1)]);
+        assert!(parse_static_net_spec(Some("10.209.0.56"), Some("33"), None, None).is_none());
+
+        let xid: u32 = 0xdead_beef;
+        let mut nak = [0u8; 300];
+        nak[0] = 2;
+        nak[4..8].copy_from_slice(&xid.to_be_bytes());
+        nak[236..240].copy_from_slice(&DHCP_MAGIC);
+        nak[240..244].copy_from_slice(&[53, 1, DHCP_NAK, 255]);
+        assert_eq!(parse_dhcp_reply(&nak, xid).unwrap().msg_type, DHCP_NAK);
     }
 }

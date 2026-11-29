@@ -2321,7 +2321,6 @@ export class FolderService {
 	async #firstLoad(view: View): Promise<void> {
 		try {
 			const { tree, seq } = await this.#listAll(view);
-			// A core view is served only under a lease the core confirmed: renewed at once, whenever its machine came.
 			await this.#renew(view);
 			if (view.closed) return;
 			view.tree = tree;
@@ -4831,22 +4830,60 @@ export class FolderService {
 			}
 			return memberFolderStructured(path, text);
 		};
-		const out: CommitUnit[] = [];
-		for (const unit of units) {
+		const jobs: Array<{ unitIndex: number; childIndex: number; path: string; file: FileRef }> = [];
+		for (let i = 0; i < units.length; i++) {
+			const unit = units[i]!;
 			if (unit.op === "write") {
-				const structured = await parse(unit.path, unit.file);
-				out.push(structured ? { ...unit, structured: [structured] } : unit);
+				if (companyStatePath(unit.path))
+					jobs.push({ unitIndex: i, childIndex: -1, path: unit.path, file: unit.file });
 			} else if (unit.op === "new_folder") {
-				const parsed: Record<string, unknown>[] = [];
-				for (const c of unit.contents)
+				for (let j = 0; j < unit.contents.length; j++) {
+					const c = unit.contents[j]!;
 					if (c.file) {
-						const structured = await parse(`${unit.path}/${c.path}`, c.file);
-						if (structured) parsed.push(structured);
+						const fullPath = `${unit.path}/${c.path}`;
+						if (companyStatePath(fullPath))
+							jobs.push({ unitIndex: i, childIndex: j, path: fullPath, file: c.file });
 					}
-				out.push(parsed.length > 0 ? { ...unit, structured: parsed } : unit);
-			} else out.push(unit);
+				}
+			}
 		}
-		return out;
+		if (jobs.length === 0) return [...units];
+		const writeResults = new Map<number, Record<string, unknown>>();
+		const folderResults = new Map<number, (Record<string, unknown> | null)[]>();
+		let nextJob = 0;
+		const workerCount = Math.min(8, jobs.length);
+		await Promise.all(
+			Array.from({ length: workerCount }, async () => {
+				while (nextJob < jobs.length) {
+					const job = jobs[nextJob++]!;
+					const structured = await parse(job.path, job.file);
+					if (!structured) continue;
+					if (job.childIndex < 0) {
+						writeResults.set(job.unitIndex, structured);
+					} else {
+						let list = folderResults.get(job.unitIndex);
+						if (!list) {
+							list = [];
+							folderResults.set(job.unitIndex, list);
+						}
+						list[job.childIndex] = structured;
+					}
+				}
+			}),
+		);
+		return units.map((unit, i) => {
+			if (unit.op === "write") {
+				const structured = writeResults.get(i);
+				return structured ? { ...unit, structured: [structured] } : unit;
+			}
+			if (unit.op === "new_folder") {
+				const parsed = (folderResults.get(i) ?? []).filter(
+					(item): item is Record<string, unknown> => item !== null,
+				);
+				return parsed.length > 0 ? { ...unit, structured: parsed } : unit;
+			}
+			return unit;
+		});
 	}
 
 	/** The commit, asked again under the same key while no answer comes. Undefined: no answer yet; a refusal of the

@@ -242,7 +242,7 @@ export class NasObjects {
 	constructor(options: NasObjectsOptions) {
 		this.#root = resolve(options.root);
 		this.#cache = new ByteCache(options.cacheBytes);
-		this.#parallel = options.parallel ?? 16;
+		this.#parallel = options.parallel ?? 32;
 		this.#timeoutMs = options.timeoutMs ?? 30_000;
 		if (!Number.isSafeInteger(this.#parallel) || this.#parallel < 1)
 			throw new Error("Object read parallelism is invalid");

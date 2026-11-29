@@ -889,7 +889,7 @@ export const COMPANY_MACHINE_DISK_REPORT_EVERY_MS = 30000;
  * call): it runs beside the passes and never holds up admission. */
 const DISK_REPORT_MS = 20000;
 /** How long a pass waits for its placements' steps by default. */
-const PASS_HOLD_MS = 2000;
+const PASS_HOLD_MS = 500;
 
 /** Why a boot whose folder ended (6d-2) has no /company, by the cause its ending keeps (#endings). */
 const FOLDER_ENDED: Readonly<Record<string, string>> = Object.freeze({

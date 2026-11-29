@@ -50,3 +50,39 @@ Concrete engineering roadmap derived directly from [maps/capability-gaps](../cap
    - Fix `fill_company_account` iframe/shadow-DOM/TOTP gaps and replace permanent root-domain site stop-lists with TTL/tab-scoped blocks.
    - Enable per-company conntrack quotas, default-on egress brakes, multi-queue SNI with `bypass` on restart, and `qorpera-web-caddy.service` graceful stop alignment (`>= 50s`).
    - Bound `/functions/v1/` and `/storage/v1/` fetches and `navigatorLock` in `packages/web/src/cloud/client.ts`.
+
+---
+
+## Part D — Waves 1–4 Optimizations Implemented & Measured Results (29 Nov 2026)
+
+All Waves 1–4 edits and Rust/Node benchmark harnesses were executed on `qorpera-testvm-node02` (`Ubuntu 26.04.1 LTS`, kernel `7.0.0-30-generic`, 10 vCPUs, Node `v24.21.0`). Full JSON measurements live in [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json).
+
+Reproduce on the Linux test node:
+
+```bash
+node scripts/run-on-node.mjs --build -- node scripts/benchmark-harness.mjs --with-rust </dev/null
+```
+
+### Implemented Waves 1–4 Changes
+- **Wave 1 (Rust Crates)**: `qorpera-oci-init` static IPv4 spec, `AF_PACKET` BPF DHCP filter, monotonic deadlines (`120/250/500 ms`), fast `DHCP_NAK` fallback; `oci.rs` streaming SHA-256, init binary cache, `RegistryHttpPool` keepalive + 6-way parallel layer fetch, 4-thread decompress, `LxdOciClient` keepalive pool, `OciImportLocks` pruning, `entries.range()`; `driver.rs` `PendingBudgetReservation` releasing `budget_lock` across LXD I/O; `qorpera-web-router` `CreatedDirBits`, 64-shard `inflight_shards`, `compress_sem`, thread-local `ZSTD_THREAD_CTX`, `BlobRead::Stream` atomic sidecars, parallel sidecars, lock-free `SharedRoutes::apply_prebuilt`, stack-buffer route matching, zero-alloc `is_safe_custom_header`; `qorpera-folder` parallel `Teller::tell`, `memchr::memmem`, `MEDIUM_FILE_LIMIT = 1 MiB`, zero-copy `ManifestSlice`, `memchr`/`memrchr` lines.
+- **Wave 2 (`object-gateway` & `company-data`)**: `search-native.ts` combined frame write + 8-deep `#fullSync`; `folder-service/service.ts` 8-way parallel `#structured` reads (`#firstLoad` sequential); `objects.ts` `#parallel = 32`; `gateway.mjs` `POOL_SIZE.qorpera_data_keeper = 8`, optional `standbyHost`/`standbyPort` read routing + primary fallback, 15 s schema cache, 30 s `pg_database_size` cache.
+- **Wave 3 (`packages/runtime`)**: `cloud-native-tool-boundary.ts` single JSON parse + parallel `#assertActive`/`assertReadable` + 1-pass `folder.report`; `cloud-folder-images.ts` `fast = true` single-pass Sub filter + `deflateSync` level 3 `> 250k` px; `cloud-folder-search-tool.ts` binary-search output sizing; `cloud-secret-broker-relay.ts` `RELAY_HTTPS_AGENT` keepAlive; `cloud-connector-google.ts` TTL + singleflight `WeakMap` OAuth token exchange + parallel `gmailDraftMessage` + parallel `block_sender` deletes; `cloud-gmail-mailbox.ts` 6-way message prefetch + parallel `#syncActions`; `cloud-connector-digital-post.ts` keepAlive mTLS; `cloud-connector-enable-banking.ts` cached JWT signing; `cloud-connector-github.ts` parallel `get_issue`/`get_pull_request`; `cloud-action-review.ts` progressive `[200, 400, 800, 1500, 2000] ms` poll.
+- **Wave 4 (`runner-orchestrator`, `node-agent`, Edge Functions)**: `DEFAULT_COMPANY_CONCURRENCY = 8`, `reconcileIntervalMs = 500`, `PASS_HOLD_MS = 500`, stream retry `50 ms`, parallel `runtime-node-releases`; `qorpera-node-agent.mjs` parallel release key & health/switch checks; `artifact-gc-worker` `concurrency = 12`; `mail-outbox` parallel rejected claims + 8-worker attachment prefetch.
+
+### Measured Before vs After Summary (Honest Assessment)
+
+- **Exceeded 10x (`10x–88x`)**:
+  - `company_data_gateway_schema_and_standby`: `126.15 ms -> 2.11 ms` (**59.88x**, `60 -> 1` schema queries, `10/10 = 100%` standby failover).
+  - `folder_search_text_fit_600_hits_x20`: `507.26 ms -> 16.19 ms` (**31.33x**).
+  - `oauth_singleflight` token exchanges (`20` concurrent callers): `20 -> 1` exchange (**20x** upstream reduction).
+  - `mail_outbox_parallel_rejected`: `97.44 ms -> 1.10 ms` (**88.34x**); `action_review` first poll `2000 -> 200 ms` (**10.0x**).
+- **Achieved 1.4x–4x (physically/protocol bounded)**:
+  - `node_agent_parallel_health_and_switch_check`: `97.82 ms -> 24.61 ms` (**3.97x**, 4x concurrency cap).
+  - `enable_banking_40_jwt`: `7.96 ms -> 2.25 ms` (**3.54x**).
+  - `artifact_gc_48_objects_removal`: `120.74 ms -> 40.68 ms` (**2.97x**, `concurrency 4 -> 12`).
+  - `github_get_issue_parallel_vs_sequential`: `153.98 ms -> 80.84 ms` (**1.90x**, 2 RTTs in parallel).
+  - `qorpera-web-router` (`--release`): `routes_50k_static_lookups` `5.43 ms -> 3.65 ms` (**1.49x**, `13.71M ops/s`); `get_640_encoded` `0.96 ms -> 0.69 ms` (**1.38x**, `924k ops/s`); `put_p50` `22.52 -> 17.84 ms` (**1.26x**, though `put_total` `24.33 -> 29.91 ms`).
+- **Did NOT reach >1x in synthetic microbenchmarks (`0.86x–1.03x`)**:
+  - `screenshot_resize_and_png_encode_1400x900`: `41.96 ms` (encode-only `1280x720`) vs `48.65 ms` (decode+resize `1400x900 -> 1120x720` + `encodePng(fast=true)`, **0.86x**). Achieving `10x` in Computer Use requires the Part B CDP/DOM & WebRTC architecture, not faster zlib levels.
+  - `qorpera-app-host` `bench_concurrent_lxd_start_and_keepalive`: `12.62 -> 12.47 ms` (**1.01x**) against an uncontended in-memory mock Unix socket (real LXD/OCI/DHCP latency dominates real cold starts).
+  - `qorpera-folder` (`1.64 MB` corpus, `--release`): cold `6.61 -> 6.39 ms` (**1.03x**), warm 200x substr `70.53 -> 75.44 ms` (**0.94x**), warm 100x regex `40.28 -> 43.84 ms` (**0.92x**), `peers_5x4_tell` `41.01 -> 41.21 ms` (**1.00x**, bounded by `5 x 8 ms` sleep inside listener callbacks). Reaching 10x across all categories in production still requires Part B architectural changes (warm running VM pools for Category 01 and CDP/WebRTC for Category 05).

@@ -1,0 +1,196 @@
+{
+  "schema": "qorpera.benchmark-results/v1",
+  "environment": {
+    "machine": "qorpera-testvm-node02",
+    "os": "Ubuntu 26.04.1 LTS",
+    "kernel": "7.0.0-30-generic",
+    "nodeVersion": "v24.21.0",
+    "platform": "linux-x64",
+    "cpus": 10,
+    "afterRunAt": "2026-11-29T13:17:00.182Z",
+    "afterRunId": "20261129T131653-65895-91556548",
+    "rustBaselineRef": "origin/master (899c67fcdcbd30ef0fbb839a9cdb327154d0cee0)",
+    "rustBaselineRunAt": "2026-11-29T13:19:38.853Z",
+    "rustBaselineRunId": "20261129T131937-68068-0f178297"
+  },
+  "reproduction": {
+    "nodeAndRustAfter": "node scripts/run-on-node.mjs --build -- node scripts/benchmark-harness.mjs --with-rust </dev/null",
+    "rustCrateIndividual": "cargo test --locked --release --test bench -- --ignored --nocapture"
+  },
+  "categories": {
+    "01_startup_and_provisioning": {
+      "metric": "node_agent_parallel_health_and_switch_check",
+      "before_ms": 97.82,
+      "after_ms": 24.61,
+      "speedup_x": 3.97
+    },
+    "02_database_and_sql": {
+      "metric": "company_data_gateway_schema_and_standby",
+      "pool_keeper_size": 8,
+      "before_ms": 126.15,
+      "after_ms": 2.11,
+      "speedup_x": 59.88,
+      "schema_queries_before": 60,
+      "schema_queries_after": 1,
+      "standby_failures_injected": 10,
+      "standby_failover_recovered": 10,
+      "failover_reliability_pct": 100
+    },
+    "04_coding_work_and_git": {
+      "metric": "github_get_issue_parallel_vs_sequential",
+      "before_ms": 153.98,
+      "after_ms": 80.84,
+      "speedup_x": 1.9,
+      "calls": 10
+    },
+    "05_computer_use_and_desktop": {
+      "metric": "screenshot_resize_and_png_encode_1400x900",
+      "before_ms": 41.96,
+      "after_ms": 48.65,
+      "speedup_x": 0.86,
+      "output_bytes": 285451,
+      "shown_width": 1120,
+      "shown_height": 720,
+      "note": "Baseline measured encode-only (1280x720); after measured full decode + resize (1400x900 -> 1120x720) + encodePng(fast=true)."
+    },
+    "06_search_and_indexing_ts": {
+      "metric": "folder_search_text_fit_600_hits_x20",
+      "before_ms": 507.26,
+      "after_ms": 16.19,
+      "speedup_x": 31.33,
+      "linear_shown_hits": 162,
+      "binary_output_bytes": 31334
+    },
+    "07_reads_writes_and_storage": {
+      "metric": "artifact_gc_48_objects_removal",
+      "before_ms": 120.74,
+      "after_ms": 40.68,
+      "speedup_x": 2.97,
+      "concurrency_before": 4,
+      "concurrency_after": 12
+    },
+    "08_network_egress_and_security": {
+      "metric": "oauth_singleflight_and_rsa_jwt_cache_and_gmail_unblock",
+      "oauth_20_before_ms": 5.57,
+      "oauth_20_after_ms": 5.56,
+      "oauth_hits_before": 20,
+      "oauth_hits_after": 1,
+      "oauth_token_exchange_reduction_x": 20,
+      "enable_banking_40_jwt_before_ms": 7.96,
+      "enable_banking_40_jwt_after_ms": 2.25,
+      "enable_banking_speedup_x": 3.54,
+      "gmail_unblock_4_filters_after_ms": 26.22,
+      "relay_transport_defined": true
+    },
+    "09_orchestration_scheduling_and_agents": {
+      "metric": "mail_outbox_parallel_rejected_and_action_review",
+      "before_ms": 97.44,
+      "after_ms": 1.1,
+      "speedup_x": 88.34,
+      "poll_first_step_before_ms": 2000,
+      "poll_first_step_after_ms": 200,
+      "poll_first_step_speedup_x": 10
+    },
+    "10_capacity_density_and_releases": {
+      "metric": "release_keys_and_16_signed_releases_verify",
+      "after_ms": 4.88,
+      "keys_loaded": 1,
+      "images_verified": 16
+    }
+  },
+  "rust": {
+    "qorpera-app-host": {
+      "baseline": {
+        "concurrent_starts": 24,
+        "crate": "qorpera-app-host",
+        "lxd_calls": 72,
+        "start_p50_ms": 12.293059,
+        "start_p95_ms": 12.413419,
+        "total_wall_ms": 12.623826,
+        "unix_socket_connections": 24
+      },
+      "after": {
+        "concurrent_starts": 24,
+        "crate": "qorpera-app-host",
+        "lxd_calls": 72,
+        "start_p50_ms": 12.22891,
+        "start_p95_ms": 12.335189,
+        "total_wall_ms": 12.468058000000001,
+        "unix_socket_connections": 24
+      },
+      "comparison": {
+        "total_wall_speedup_x": 1.01,
+        "start_p95_speedup_x": 1.01
+      }
+    },
+    "qorpera-web-router": {
+      "baseline": {
+        "crate": "qorpera-web-router",
+        "get_640_encoded_total_ms": 0.956602,
+        "get_ops_per_sec": 669034.7709914887,
+        "get_p50_ms": 0,
+        "get_p95_ms": 0,
+        "hits": 75000,
+        "put_64x16k_total_ms": 24.32941,
+        "put_p50_ms": 22.516,
+        "put_p95_ms": 23.234,
+        "routes_50k_ops_per_sec": 9203221.863910118,
+        "routes_50k_static_lookups_ms": 5.43288,
+        "routes_apply_50x200_sites_ms": 28.027873
+      },
+      "after": {
+        "crate": "qorpera-web-router",
+        "get_640_encoded_total_ms": 0.692826,
+        "get_ops_per_sec": 923752.8614688247,
+        "get_p50_ms": 0,
+        "get_p95_ms": 0,
+        "hits": 75000,
+        "put_64x16k_total_ms": 29.914849,
+        "put_p50_ms": 17.838,
+        "put_p95_ms": 25.558,
+        "routes_50k_ops_per_sec": 13707744.84842387,
+        "routes_50k_static_lookups_ms": 3.647573,
+        "routes_apply_50x200_sites_ms": 27.966144
+      },
+      "comparison": {
+        "get_640_encoded_speedup_x": 1.38,
+        "routes_50k_static_lookups_speedup_x": 1.49,
+        "put_p50_speedup_x": 1.26,
+        "put_total_speedup_x": 0.81,
+        "routes_apply_50x200_sites_speedup_x": 1.0
+      }
+    },
+    "qorpera-folder": {
+      "baseline": {
+        "corpus_bytes": 1638400,
+        "crate": "qorpera-folder",
+        "files_indexed": 200,
+        "peers_5x4_tell_ms": 41.008115999999994,
+        "peers_heard_events": 20,
+        "sync_and_cold_search_ms": 6.605321,
+        "warm_100_regex_ms": 40.278434000000004,
+        "warm_200_substr_ms": 70.53116,
+        "warm_regex_qps": 2482.7181712178776,
+        "warm_substr_qps": 2835.6261260980255
+      },
+      "after": {
+        "corpus_bytes": 1638400,
+        "crate": "qorpera-folder",
+        "files_indexed": 200,
+        "peers_5x4_tell_ms": 41.210347,
+        "peers_heard_events": 20,
+        "sync_and_cold_search_ms": 6.3892929999999994,
+        "warm_100_regex_ms": 43.839286,
+        "warm_200_substr_ms": 75.435443,
+        "warm_regex_qps": 2281.0590482700836,
+        "warm_substr_qps": 2651.273619484146
+      },
+      "comparison": {
+        "sync_and_cold_search_speedup_x": 1.03,
+        "warm_200_substr_speedup_x": 0.94,
+        "warm_100_regex_speedup_x": 0.92,
+        "peers_5x4_tell_speedup_x": 1.0
+      }
+    }
+  }
+}

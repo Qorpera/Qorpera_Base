@@ -56,3 +56,10 @@ Production sets `cron.use_background_workers = off` (every tick forks a backend;
 | Caches, test schemas & triggers | `WATCH_CACHE = 32 MiB`, `TEXT_CACHE = 32 MiB`, `METADATA_CACHE = 5,000`; test schemas TTL `15..60 m`, `8`/company, `128`/cluster; triggers `1,000` total / `256`/company, `minInterval = 60 s`, wake `5 s` / `32` conc / `256` queued; public config `64` questions / `32` changes / `60` rpm def | Speed / Capacity | `deploy/company-data/gateway/gateway.mjs:35-50,174-187,454-504` |
 | Snapshot CSV export & `bench-vs-supabase` | `PIECE = 4 MiB`, `PART = 16 MiB`, `CURSOR_BATCH = 2,000`, `MAX_SCHEMA_DUMP = 64 MiB`, tries `8`; benchmark suite: 50k rows, conc `8..12`, 25 watchers, ref Supabase realtime `246 ms` | Speed / Capacity | `deploy/company-data/gateway/snapshot.mjs:24-35`, `proof/bench-vs-supabase.mjs:14-18,671` |
 | `cloud-member-data` client budgets | `WATCH_DEADLINE = 35 s`, `DESCRIBE/EDIT = 20 s`, `QUERY/ROWS = 15 s`, `MAX_WATCH = 8 MiB`, `MAX_DESCRIBE = 4 MiB`, `MAX_ANSWER = 1 MiB`, `FOLDER_ROUNDS = 16`, `NEED_ROUNDS = 2`, batch text read `8` | Speed / Reliability | `packages/cloud-client/src/cloud-member-data.ts:14-67,1093-1094` |
+
+## Branch Measured Results (29 Nov 2026)
+
+| Benchmark | Baseline | After | Speedup / Reliability | Source |
+| --- | --- | --- | --- | --- |
+| `company_data_gateway_schema_and_standby` (`60` queries + `10` standby failures) | `126.15 ms` (`60` schema queries) | `2.11 ms` (`1` query) | **59.88x**; `10/10 = 100%` primary failover | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `deploy/company-data/gateway/gateway.mjs` |
+| `POOL_SIZE.qorpera_data_keeper` | `4` | `8` (`standbyHost`/`standbyPort` read routing + `30 s` size cache) | **2x** keeper pool | `deploy/company-data/gateway/gateway.mjs` |

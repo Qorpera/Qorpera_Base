@@ -33,3 +33,10 @@ Covers `crates/qorpera-folder`, `packages/object-gateway` (`folder-service`, `ob
 | Company image decode & inspection | `MAX_FOLDER_IMAGE = 64 MiB`, `40M` px/samples, `SHOWN_MAX = 1920x1200 / 1 MiB` (26 MP JPEG ~`2.7 s` sync JS decode, serialized `oneImageAtATime`); `cloud-coding-image-inspect`: `8 MiB`, `30 s` (+`5 s`) | Speed / Capacity | `packages/runtime/src/cloud-folder-images.ts:23-48,89-103`, `cloud-coding-image-inspect.ts:31-43` |
 | Supabase Storage buckets & account quotas | `qorpera-profile-objects`: `8 MiB`; `native-compute-capsules`: `65 MiB`; `identity-recovery`: `16 KiB`; `member-pictures`: `512 KiB`; `company-logos`: `1 MiB`; Freemium storage `50 GiB`, unlimited execution cap `1 TiB`, plan `CHECK` `2 TiB` | Capacity | `supabase/migrations/20260816010000:7`, `20260928499180:142`, `20260828015000:134`, `20260924150000:18`, `20260930696000:15`, `20260822004000:55-109` |
 | Folder-v2 commits, upload intents & quiet publish | Commit `1..1000` units (`50,000` subtree, `2,600 B` key); intent TTL `15 m` open / `1 h` sealed / `24 h` root; machine quiet publish `QUIET_MS = 2000 ms` (verified `1.5–8 s` and `<= powerOffAt`) | Capacity / Reliability | `supabase/migrations/20260928120000:607-638`, `20260928279520:356-372`, `scripts/test-test-machine-folder.mjs:59,527-584` |
+
+## Branch Measured Results (29 Nov 2026)
+
+| Benchmark | Baseline | After | Change | Source |
+| --- | --- | --- | --- | --- |
+| `artifact_gc_48_objects_removal` (`conc 4 -> 12`) | `120.74 ms` | `40.68 ms` | **2.97x** | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `supabase/functions/artifact-gc-worker/index.ts` |
+| `qorpera-folder` `peers_5x4_tell` (`--release`, `5 x 4` listeners w/ `8 ms` sleep) | `41.01 ms` (`20` events) | `41.21 ms` (`20` events) | `1.00x` (sleep-bound) | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `crates/qorpera-folder/src/peers.rs` |

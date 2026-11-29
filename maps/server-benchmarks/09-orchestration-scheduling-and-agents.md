@@ -25,3 +25,11 @@ Covers `packages/runner-orchestrator`, `packages/runtime` (`cloud-runner-*`, `cl
 | Notebooks, run logs & summary tree | Notebook: `6 KiB` profile, `28 KiB` file, `8 KiB` / `40` facts composed, `7 d` note fade, `1%` write rate; `HEAD = 16,000 B`; Run log: `16` steps / `64 KiB` / `30 s`; Tree: `512 B` node, `96k` view (`192k` run), `32k` compact, `4` jobs, `1.5 s` settle | Capacity / Speed | `cloud-memory-tools.ts:52-68`, `cloud-agent-head.ts:33`, `cloud-run-log.ts:46-69`, `memory-tree/tree.ts:12-37` |
 | Voice, TTS, narration & pictures | Picture: `12 MiB`, `4 m`, Gemini/ChatGPT `24 MiB` (`[1, 3] s` retry); TTS: `30` voices, `24 MiB`, `60 s`; Narration/Voice: `240–270 s` budget, `<= 400` clips (`60 s`/clip, `3` conc), Opus 128 kbps | Capacity / Speed | `cloud-picture-channel.ts:14-17`, `cloud-gemini-tts.ts:7-53`, `cloud-app-narrate-tool.ts:86-107`, `cloud-studio-voice-recorder.ts:60-78` |
 | Runtime telemetry exporter | `qorpera.runtime-observation/v1`: batch `50` (`queue 256`), `4` retries (`250 ms..2 s`), gather `1 s`, flush `1 s`, `30 d` retention; gateway ring `512` / `15 m` | Speed / Reliability | `cloud-runtime-observability.ts:327-435`, `member-observability.ts:7-8`, `RUNTIME-STEPS-0-2-OBSERVABILITY.md:66-132` |
+
+## Branch Measured Results (29 Nov 2026)
+
+| Benchmark | Baseline | After | Speedup | Source |
+| --- | --- | --- | --- | --- |
+| `mail_outbox_parallel_rejected` (`8` rejected claims) | `97.44 ms` | `1.10 ms` | **88.34x** | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `supabase/functions/mail-outbox/mail-outbox.ts` |
+| `cloud-action-review` progressive first poll | `2000 ms` | `200 ms` (`[200, 400, 800, 1500, 2000]`) | **10.0x** (1st poll) | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `packages/runtime/src/cloud-action-review.ts` |
+| `runner-orchestrator` `reconcileIntervalMs` / `DEFAULT_COMPANY_CONCURRENCY` | `2000 ms` / `4` | `500 ms` / `8` | `4x` reconcile cadence, `2x` company concurrency | `packages/runner-orchestrator/src/service.ts`, `orchestrator.ts` |

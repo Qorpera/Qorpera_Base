@@ -52,3 +52,11 @@ All measured boot latencies, readiness poll budgets, DHCP/mount/container startu
 | `folder-service` / `hosted-db` / `node-observer` boot waits | Folder service `60 s`; PG `30 s` (`test-hosted-db-cluster`) or `60 s` (`load-folder-core`); observer `20 s`; `lxd-provider` `/healthz` `10 s` | Reliability | `scripts/prove-s4-folder-search.mjs:510`, `test-hosted-db-cluster.mjs:379`, `load-folder-core.mjs:955`, `test-node-observer-installation-systemd.mjs:23`, `test-jitless-services.test.mjs:39` |
 | `screens-door` readiness check | `30 s` wall-clock (`curl --max-time 2`, `1 s` sleep) | Reliability | `deploy/screens-door/qorpera-screens-door:113-134` |
 | `prove-machine-memory` VM boot & settle gates | `basic.target` `120 s` (`240 x 0.5 s`); settle `60 s`; `desktop start` `60 s` | Reliability | `scripts/prove-machine-memory.sh:96-105`, `machine-memory-proof/guest.sh:275` |
+
+## Branch Measured Results (29 Nov 2026)
+
+| Benchmark | Baseline | After | Speedup | Source |
+| --- | --- | --- | --- | --- |
+| `node_agent_parallel_health_and_switch_check` | `97.82 ms` | `24.61 ms` | **3.97x** | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `scripts/benchmark-harness.mjs` |
+| `qorpera-app-host` `bench_concurrent_lxd_start_and_keepalive` (`24` starts, `--release`) | `12.62 ms` (`p95 12.41 ms`) | `12.47 ms` (`p95 12.34 ms`) | **1.01x** (mock Unix socket) | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `crates/qorpera-app-host/tests/bench.rs` |
+| `qorpera-oci-init` DHCP & static IP path (code changes) | `600 ms x 3` timeout | Static IPv4 spec + BPF filter + monotonic `120/250/500 ms` + fast `DHCP_NAK` | Not live-LXD measured | `crates/qorpera-app-host/src/bin/qorpera-oci-init.rs` |

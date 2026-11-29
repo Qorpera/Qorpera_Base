@@ -35,3 +35,9 @@ Covers `deploy/coding-machine`, `deploy/coding-worker`, `deploy/code-host`, `dep
 | GitHub two-way sync & webhooks | `MAX_SYNC_BUNDLE = 128 MiB`, `MAX_SCAN = 32 MiB`, chunk `4 MiB`, PR title `<= 256`, body `<= 20,000`, track sync lease `10 m` | Capacity | `packages/runner-orchestrator/src/code-github-sync.ts:33-47`, `20260930938000:774` |
 | Native Edge vs. legacy site uploads | Native Edge: `10,000` files, `512 MiB` total, `100 MiB`/file, conc `16`, batch `1024` files / `32 MiB`, `30 s` x 3 retries; Legacy/preflight: `500` files, `25 MiB` total, `10 MiB`/file (`code-site-uploads` `8` conc, `88 KiB` part) | Capacity / Speed | `site-blob-upload.ts:7-17,502`, `code-site.ts:18-23`, `code-site-uploads.ts:49-73`, `cloud-code-checks.ts:247-256` |
 | Surface preview code-host & builds | `PREVIEW_WORKSPACES_MAX_KEPT = 8`, `BUILD_PLAN_TTL = 5 m` (`256`), upload conc `6`, company conc `4`, sweep `30 s`, source tar `128 MiB`, preview expiry `24 h` (speculative `1 h`), build stall `10 m`; workbench tracks `32` artifacts (`256 KiB`), `16` steps/checks | Speed / Capacity | `surface-code-host-worker.ts:190-195,790,936`, `surface-preview-workspace.ts:5`, `code-host-sites.ts:881`, `20260930888000:93`, `20260930937000:80-1408` |
+
+## Branch Measured Results (29 Nov 2026)
+
+| Benchmark | Baseline | After | Speedup | Source |
+| --- | --- | --- | --- | --- |
+| `github_get_issue_parallel_vs_sequential` (`5 x 2` REST calls) | `153.98 ms` | `80.84 ms` | **1.90x** (2-call Amdahl ceiling) | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `packages/runtime/src/cloud-connector-github.ts` |

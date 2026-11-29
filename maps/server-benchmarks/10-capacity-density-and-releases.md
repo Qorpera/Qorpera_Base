@@ -23,3 +23,9 @@ Covers node inventory/capacity/health, ZFS/disk floors, builder coexistence, tes
 | Rolling update & release engine | Paused cut `1–3 m`; rolling update `10–20 m` (drain `<1..14 m`); `sql-only` `~2 m` (vs `33–42 m` legacy); LXD image `1.82 GB` (`zstd`); `driver.mjs` `3` tries, `90 s` delay; SQL packets `lock_timeout 5 s` (`2 s` pause), `stmt 120 s`, obs `<= 60 s`, hb `<= 30 s`; watch `15 m` (`30 s` poll) | Speed / Reliability | `RUNTIME-ROLLING-UPDATE.md`, `RELEASE-ENGINE.md`, `scripts/release-engine/driver.mjs`, `manifest.mjs`, `scripts/runtime-roll.mjs` |
 | Packaging & runtime-bundle bounds | `agent.mjs <= 256 KiB`; coding helpers `<= 128 KiB`; machine guest `<= 64 KiB`; bundle layer `<= 64 MiB` (`gzip 9`); native binary `<= 1 GiB`; manifest `<= 512 KiB`; `build-native-codex` `4` jobs (`1..16`) | Capacity | `scripts/package-coding-guest-agent.mjs:20`, `package-machine-guest.mjs:113`, `package-runtime-bundle-layer.mjs:34`, `generate-cloud-runtime-bundle.mjs:175,215` |
 | GitHub Actions & local test runner | `ephemeral-runner-linux`, `step2-lxd`, `runtime-release-train` (5+1 shards): `20 m`; `hosted-db`, `root-typecheck`, `web-client`: `15 m`; `npm-audit`: daily; `test.sh` workers `1..32`; Vitest `testTimeout = 30 s` (`--enable-experimental-regexp-engine` on object-gateway) | Reliability / Speed | `.github/workflows/*.yml`, `test.sh:94-99`, `packages/*/vitest.config.ts` |
+
+## Branch Measured Results (29 Nov 2026)
+
+| Benchmark | Value Measured | Scope | Source |
+| --- | --- | --- | --- |
+| `release_keys_and_16_signed_releases_verify` | `4.88 ms` (`1` key, `16` signed manifests) | Parallel async `lstat`/`readFile`/Ed25519 verify | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `packages/runner-orchestrator/src/runtime-node-releases.ts`, `deploy/node-agent/qorpera-node-agent.mjs` |

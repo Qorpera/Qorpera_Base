@@ -466,6 +466,10 @@ export class GmailMailboxClient {
 	async address(refreshToken: string, signal: AbortSignal): Promise<string> {
 		return (await (await this.api(refreshToken, signal)).profile(signal)).address;
 	}
+
+	invalidate(refreshToken: string): void {
+		this.#exchange.evict(refreshToken, this.fetch);
+	}
 }
 
 function clean(value: string): string {
@@ -1054,7 +1058,7 @@ const database = (): AbortSignal => AbortSignal.timeout(DATABASE_DEADLINE_MS);
 export class CloudGmailMailboxes {
 	readonly #authority: GmailMailboxAuthority;
 	readonly #keyring: Pick<CloudSecretKeyring, "use">;
-	readonly #gmail: Pick<GmailMailboxClient, "api">;
+	readonly #gmail: Pick<GmailMailboxClient, "api"> & { invalidate?: (refreshToken: string) => void };
 	readonly #now: () => number;
 	readonly #budgetMs: number;
 	readonly #messagesPerPass: number;
@@ -1062,7 +1066,7 @@ export class CloudGmailMailboxes {
 	constructor(options: {
 		authority: GmailMailboxAuthority;
 		keyring: Pick<CloudSecretKeyring, "use">;
-		gmail: Pick<GmailMailboxClient, "api">;
+		gmail: Pick<GmailMailboxClient, "api"> & { invalidate?: (refreshToken: string) => void };
 		now?: () => number;
 		budgetMs?: number;
 		messagesPerPass?: number;
@@ -1115,7 +1119,10 @@ export class CloudGmailMailboxes {
 					try {
 						const api = await this.#gmail.api(fields.refresh_token ?? "", signal);
 						const profile = await api.profile(signal);
-						if (profile.address !== signIn.address) throw new GmailSignInRefused();
+						if (profile.address !== signIn.address) {
+							this.#gmail.invalidate?.(fields.refresh_token ?? "");
+							throw new GmailSignInRefused();
+						}
 						return { value: await work(api, profile) };
 					} catch (error) {
 						return { error };
@@ -1191,8 +1198,9 @@ export class CloudGmailMailboxes {
 		gmailId: string,
 		imported: boolean,
 		signal: AbortSignal,
+		prefetched?: Awaited<ReturnType<GmailMailboxApi["message"]>>,
 	): Promise<string> {
-		const message = await api.message(gmailId, signal);
+		const message = prefetched === undefined ? await api.message(gmailId, signal) : prefetched;
 		if (message === null) return "gone";
 		const mail = gmailMailMessage(gmailEmailId(claim.companyId, claim.address, gmailId), message);
 		return broughtIn(
@@ -1249,17 +1257,25 @@ export class CloudGmailMailboxes {
 			const ids = [...new Set(page.messages.map((message) => message.id))];
 			const { unknown, stops } = await this.#known(claim, ids);
 			const reached = claim.gap ? ids.findIndex((id) => stops.has(id)) : -1;
-			for (const id of reached < 0 ? unknown : unknown.filter((item) => ids.indexOf(item) < reached)) {
+			const toFetch = reached < 0 ? unknown : unknown.filter((item) => ids.indexOf(item) < reached);
+			for (let index = 0; index < toFetch.length; index += 6) {
 				if (count >= GMAIL_IMPORT_BOUND)
 					return { outcome: "imported", historyId, pageToken: null, total, capped: true };
 				if (spent()) return { outcome: "importing", historyId, pageToken, total };
-				const outcome = await this.#bring(api, claim, id, true, signal);
-				tally.messages += 1;
-				if (outcome === "accepted") count += 1;
-				else if (outcome === "bounded")
-					return { outcome: "imported", historyId, pageToken: null, total, capped: true };
-				else if (outcome !== "duplicate" && outcome !== "gone")
-					throw new GmailMailboxError("the mail door did not take the message");
+				const batch = toFetch.slice(index, index + 6);
+				const fetched = await Promise.all(batch.map((id) => api.message(id, signal)));
+				for (let k = 0; k < batch.length; k++) {
+					if (count >= GMAIL_IMPORT_BOUND)
+						return { outcome: "imported", historyId, pageToken: null, total, capped: true };
+					if (spent()) return { outcome: "importing", historyId, pageToken, total };
+					const outcome = await this.#bring(api, claim, batch[k]!, true, signal, fetched[k]!);
+					tally.messages += 1;
+					if (outcome === "accepted") count += 1;
+					else if (outcome === "bounded")
+						return { outcome: "imported", historyId, pageToken: null, total, capped: true };
+					else if (outcome !== "duplicate" && outcome !== "gone")
+						throw new GmailMailboxError("the mail door did not take the message");
+				}
 			}
 			if (reached >= 0 || page.next === null) return { outcome: "imported", historyId, pageToken: null, total };
 			pageToken = page.next;
@@ -1284,13 +1300,19 @@ export class CloudGmailMailboxes {
 				if (error instanceof GmailHistoryGone) return this.#restart(api, profile, claim, signal, tally);
 				throw error;
 			}
-			for (const id of await this.#unknown(claim, [...new Set(page.added.map((message) => message.id))])) {
+			const unknownIds = await this.#unknown(claim, [...new Set(page.added.map((message) => message.id))]);
+			for (let index = 0; index < unknownIds.length; index += 6) {
 				if (spent()) return { outcome: "current", historyId: mark, pageToken: null, total: null };
-				const outcome = await this.#bring(api, claim, id, false, signal);
-				tally.messages += 1;
-				if (outcome === "limited") return { outcome: "limited", historyId: mark, pageToken: null, total: null };
-				if (outcome !== "accepted" && outcome !== "duplicate" && outcome !== "gone")
-					throw new GmailMailboxError("the mail door did not take the message");
+				const batch = unknownIds.slice(index, index + 6);
+				const fetched = await Promise.all(batch.map((id) => api.message(id, signal)));
+				for (let k = 0; k < batch.length; k++) {
+					if (spent()) return { outcome: "current", historyId: mark, pageToken: null, total: null };
+					const outcome = await this.#bring(api, claim, batch[k]!, false, signal, fetched[k]!);
+					tally.messages += 1;
+					if (outcome === "limited") return { outcome: "limited", historyId: mark, pageToken: null, total: null };
+					if (outcome !== "accepted" && outcome !== "duplicate" && outcome !== "gone")
+						throw new GmailMailboxError("the mail door did not take the message");
+				}
 			}
 			if (page.labelChanges.length > 0 && this.#authority.applyGoogleMailLabelChanges) {
 				for (let offset = 0; offset < page.labelChanges.length; offset += 200) {
@@ -1318,11 +1340,15 @@ export class CloudGmailMailboxes {
 	): Promise<PassEnd> {
 		const { historyId } = profile;
 		const page = await api.list(null, signal);
-		for (const id of await this.#unknown(claim, [...new Set(page.messages.map((message) => message.id))])) {
-			const outcome = await this.#bring(api, claim, id, true, signal);
-			tally.messages += 1;
-			if (outcome !== "accepted" && outcome !== "duplicate" && outcome !== "gone")
-				throw new GmailMailboxError("the mail door did not take the message");
+		const unknownIds = await this.#unknown(claim, [...new Set(page.messages.map((message) => message.id))]);
+		for (let index = 0; index < unknownIds.length; index += 6) {
+			const batch = unknownIds.slice(index, index + 6);
+			const outcomes = await Promise.all(batch.map((id) => this.#bring(api, claim, id, true, signal)));
+			for (const outcome of outcomes) {
+				tally.messages += 1;
+				if (outcome !== "accepted" && outcome !== "duplicate" && outcome !== "gone")
+					throw new GmailMailboxError("the mail door did not take the message");
+			}
 		}
 		return { outcome: "current", historyId, pageToken: null, total: null };
 	}
@@ -1470,26 +1496,38 @@ export class CloudGmailMailboxes {
 				await this.#withApi(claimed, signal, async (api) => {
 					switch (claimed.action) {
 						case "trash":
-							for (const threadId of claimed.gmailThreadIds) await api.trashThread(threadId, signal);
+							await Promise.all(claimed.gmailThreadIds.map((threadId) => api.trashThread(threadId, signal)));
 							break;
 						case "untrash":
-							for (const threadId of claimed.gmailThreadIds) await api.untrashThread(threadId, signal);
+							await Promise.all(claimed.gmailThreadIds.map((threadId) => api.untrashThread(threadId, signal)));
 							break;
 						case "archive":
-							for (const threadId of claimed.gmailThreadIds)
-								await api.modifyThread(threadId, { removeLabelIds: ["INBOX"] }, signal);
+							await Promise.all(
+								claimed.gmailThreadIds.map((threadId) =>
+									api.modifyThread(threadId, { removeLabelIds: ["INBOX"] }, signal),
+								),
+							);
 							break;
 						case "unarchive":
-							for (const threadId of claimed.gmailThreadIds)
-								await api.modifyThread(threadId, { addLabelIds: ["INBOX"], removeLabelIds: ["TRASH"] }, signal);
+							await Promise.all(
+								claimed.gmailThreadIds.map((threadId) =>
+									api.modifyThread(threadId, { addLabelIds: ["INBOX"], removeLabelIds: ["TRASH"] }, signal),
+								),
+							);
 							break;
 						case "star":
-							for (const threadId of claimed.gmailThreadIds)
-								await api.modifyThread(threadId, { addLabelIds: ["STARRED"] }, signal);
+							await Promise.all(
+								claimed.gmailThreadIds.map((threadId) =>
+									api.modifyThread(threadId, { addLabelIds: ["STARRED"] }, signal),
+								),
+							);
 							break;
 						case "unstar":
-							for (const threadId of claimed.gmailThreadIds)
-								await api.modifyThread(threadId, { removeLabelIds: ["STARRED"] }, signal);
+							await Promise.all(
+								claimed.gmailThreadIds.map((threadId) =>
+									api.modifyThread(threadId, { removeLabelIds: ["STARRED"] }, signal),
+								),
+							);
 							break;
 						case "block_sender":
 							if (claimed.sender) await api.blockSenderFilter(claimed.sender, signal);

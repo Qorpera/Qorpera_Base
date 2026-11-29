@@ -99,13 +99,16 @@ export async function readNodeReleaseKeys({
 		need(folderInfo.isDirectory() && ownedSafely(folderInfo, owner), "RELEASE_KEYS_FOLDER");
 		const names = (await readdir(folder)).sort();
 		need(names.length <= MAX_RELEASE_KEYS, "RELEASE_KEYS_COUNT");
-		for (const name of names) {
-			const info = await lstat(join(folder, name));
-			need(info.isFile(), `RELEASE_KEYS_ENTRY ${name}`);
-			need(ownedSafely(info, owner) && info.size <= MAX_RELEASE_KEY_BYTES, `RELEASE_KEYS_FILE ${name}`);
-			need(RELEASE_KEY_NAME.test(name), `RELEASE_KEYS_NAME ${name}`);
-			files.push({ path: join(folder, name), info, label: name });
-		}
+		const listed = await Promise.all(
+			names.map(async (name) => {
+				const info = await lstat(join(folder, name));
+				need(info.isFile(), `RELEASE_KEYS_ENTRY ${name}`);
+				need(ownedSafely(info, owner) && info.size <= MAX_RELEASE_KEY_BYTES, `RELEASE_KEYS_FILE ${name}`);
+				need(RELEASE_KEY_NAME.test(name), `RELEASE_KEYS_NAME ${name}`);
+				return { path: join(folder, name), info, label: name };
+			}),
+		);
+		files.push(...listed);
 	}
 	const legacyInfo = await lstatOrNull(legacy);
 	if (legacyInfo) {
@@ -116,15 +119,18 @@ export async function readNodeReleaseKeys({
 		files.push({ path: legacy, info: legacyInfo, label: "legacy" });
 	}
 	const keys = new Map<string, KeyObject>();
-	for (const { path, info, label } of files) {
-		const key = await readReleaseKey(path, info, owner, label);
-		const id = createHash("sha256")
-			.update(key.export({ type: "spki", format: "der" }))
-			.digest("hex")
-			.slice(0, 16);
-		need(label === "legacy" || label === `${id}.pem`, `RELEASE_KEYS_NAME ${label}`);
-		keys.set(id, key);
-	}
+	const loaded = await Promise.all(
+		files.map(async ({ path, info, label }) => {
+			const key = await readReleaseKey(path, info, owner, label);
+			const id = createHash("sha256")
+				.update(key.export({ type: "spki", format: "der" }))
+				.digest("hex")
+				.slice(0, 16);
+			need(label === "legacy" || label === `${id}.pem`, `RELEASE_KEYS_NAME ${label}`);
+			return [id, key] as const;
+		}),
+	);
+	for (const [id, key] of loaded) keys.set(id, key);
 	need(keys.size <= MAX_RELEASE_KEYS, "RELEASE_KEYS_COUNT");
 	need(keys.size > 0, "RELEASE_KEYS_NONE");
 	return [...keys].sort(([a], [b]) => (a < b ? -1 : 1)).map(([id, key]) => ({ id, key }));
@@ -150,31 +156,40 @@ export async function readNodeReleaseImages(root = RELEASES, keyPaths: NodeRelea
 		.filter((name) => REVISION.test(name))
 		.sort((a, b) => Number(b) - Number(a))
 		.slice(0, MAX_RELEASES);
-	for (const revision of revisions) {
-		try {
-			// Only small regular files are read: a pipe or device would block the observer's scan.
-			const path = join(root, revision, "release.json"),
-				signaturePath = join(root, revision, "release.sig");
-			const [info, signatureInfo] = await Promise.all([stat(path), stat(signaturePath)]);
-			if (
-				!info.isFile() ||
-				!signatureInfo.isFile() ||
-				info.size > MAX_RELEASE_BYTES ||
-				signatureInfo.size > MAX_SIGNATURE_BYTES
-			)
-				continue;
-			const bytes = await readFile(path);
-			if (bytes.length > MAX_RELEASE_BYTES) continue;
-			const signature = Buffer.from((await readFile(signaturePath, "utf8")).trim(), "base64");
-			if (!keys.some(({ key }) => verify(null, bytes, key, signature))) continue;
-			const release: unknown = JSON.parse(new TextDecoder("utf8", { fatal: true }).decode(bytes));
-			if (field(release, "schema") !== "qorpera.node-release/v1" || field(release, "revision") !== Number(revision))
-				continue;
-			const image = field(field(field(field(release, "roles"), "provider"), "env"), "QORPERA_LXD_IMAGE_FINGERPRINT");
-			if (typeof image === "string" && SHA256.test(image)) images.add(image);
-		} catch {
-			/* not a complete release */
-		}
-	}
+	const found = await Promise.all(
+		revisions.map(async (revision): Promise<string | null> => {
+			try {
+				// Only small regular files are read: a pipe or device would block the observer's scan.
+				const path = join(root, revision, "release.json"),
+					signaturePath = join(root, revision, "release.sig");
+				const [info, signatureInfo] = await Promise.all([stat(path), stat(signaturePath)]);
+				if (
+					!info.isFile() ||
+					!signatureInfo.isFile() ||
+					info.size > MAX_RELEASE_BYTES ||
+					signatureInfo.size > MAX_SIGNATURE_BYTES
+				)
+					return null;
+				const [bytes, signatureText] = await Promise.all([readFile(path), readFile(signaturePath, "utf8")]);
+				if (bytes.length > MAX_RELEASE_BYTES) return null;
+				const signature = Buffer.from(signatureText.trim(), "base64");
+				if (!keys.some(({ key }) => verify(null, bytes, key, signature))) return null;
+				const release: unknown = JSON.parse(new TextDecoder("utf8", { fatal: true }).decode(bytes));
+				if (
+					field(release, "schema") !== "qorpera.node-release/v1" ||
+					field(release, "revision") !== Number(revision)
+				)
+					return null;
+				const image = field(
+					field(field(field(release, "roles"), "provider"), "env"),
+					"QORPERA_LXD_IMAGE_FINGERPRINT",
+				);
+				return typeof image === "string" && SHA256.test(image) ? image : null;
+			} catch {
+				return null;
+			}
+		}),
+	);
+	for (const image of found) if (image) images.add(image);
 	return images;
 }

@@ -256,12 +256,15 @@ export function createGitHubConnectorAdapters(
 			},
 			async get_issue(args, context) {
 				const base = `${repositoryPath(args)}/issues/${jsonInteger(args.number)}`;
-				const issue = jsonRecord(await github(context, base));
 				const commentLimit = jsonInteger(args.comment_limit) ?? 10;
-				const comments =
+				const [issuePayload, commentsPayload] = await Promise.all([
+					github(context, base),
 					commentLimit > 0
-						? jsonArray(await github(context, `${base}/comments`, { query: { per_page: String(commentLimit) } }))
-						: [];
+						? github(context, `${base}/comments`, { query: { per_page: String(commentLimit) } })
+						: Promise.resolve([]),
+				]);
+				const issue = jsonRecord(issuePayload);
+				const comments = jsonArray(commentsPayload);
 				const body = clipText(typeof issue.body === "string" ? issue.body : "", BODY_CHARS, BODY_BYTES);
 				// Comments share one text budget so the whole result stays readable
 				// inside the tool-result size the model receives.
@@ -403,8 +406,12 @@ export function createGitHubConnectorAdapters(
 			},
 			async get_pull_request(args, context) {
 				const base = `${repositoryPath(args)}/pulls/${jsonInteger(args.number)}`;
-				const pull = jsonRecord(await github(context, base));
-				const files = jsonArray(await github(context, `${base}/files`, { query: { per_page: "50" } }));
+				const [pullPayload, filesPayload] = await Promise.all([
+					github(context, base),
+					github(context, `${base}/files`, { query: { per_page: "50" } }),
+				]);
+				const pull = jsonRecord(pullPayload);
+				const files = jsonArray(filesPayload);
 				const body = clipText(jsonString(pull.body, 100_000) ?? "", BODY_CHARS, BODY_BYTES);
 				const changedFiles = fitItems(
 					files.map((item) => {

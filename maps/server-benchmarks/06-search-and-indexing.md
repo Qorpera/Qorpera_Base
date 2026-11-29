@@ -22,3 +22,11 @@ Covers `crates/qorpera-folder/src/search.rs`, `re.rs`, `packages/object-gateway/
 | Protocol & `cloud-folder-search-tool` | `MAX_QUERY = 256` chars, `MAX_CONTEXT = 5` lines, `MAX_PAYLOAD = 2 MiB`, `HELLO_MS = 10 m`, `PAGE_MS = 60 s`, `CALL_PAGES = 6`, `CALL_MS = 10 s`, `CALL_FILL = 20 KiB`, `MAX_RELEASED = 10,000`, `MAX_TARGET = 4095 B`; `prove-s4` paging guard `< 60` pages | Speed / Capacity | `protocol.ts:472-473`, `cloud-folder-search-tool.ts:41-69,133`, `prove-s4-folder-search.mjs:1562` |
 | Member folder search (`cloud-member-folder`) | `SEARCH = 50` results, `SEARCH_QUERY = 200` chars (max `8` words) | Capacity | `packages/cloud-client/src/cloud-member-folder.ts:27,1003` |
 | Skill, memory & mail search bounds | Skills: `1..50` (def `20`), `SEARCH_MAX_FILES = 400`, conc `16`, query `<= 512 B`; Memory recall: `20` (`<= 50`), conc `8`; Mail `find_mail`: `1..50`, `waitSeconds 0..120` (poll `3 s`) | Capacity / Speed | `cloud-skill-tools.ts:64-82`, `cloud-memory-tools.ts:52-68`, `cloud-event-tools.ts:100-102` |
+
+## Branch Measured Results (29 Nov 2026)
+
+| Benchmark | Baseline | After | Speedup | Source |
+| --- | --- | --- | --- | --- |
+| `folder_search_text_fit_600_hits_x20` (TS binary fit) | `507.26 ms` | `16.19 ms` (`162` hits fit, `31,334 B`) | **31.33x** | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `packages/runtime/src/cloud-folder-search-tool.ts` |
+| `qorpera-folder` `sync_and_cold_search` (`200` x `8 KiB`, `--release`) | `6.61 ms` | `6.39 ms` | **1.03x** | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `crates/qorpera-folder/tests/bench.rs` |
+| `qorpera-folder` `warm_200_substr` / `warm_100_regex` (`--release`) | `70.53 ms` / `40.28 ms` | `75.44 ms` / `43.84 ms` | `0.94x` / `0.92x` (`MEDIUM_FILE_LIMIT = 1 MiB`) | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `crates/qorpera-folder/src/search.rs` |

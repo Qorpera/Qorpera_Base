@@ -1,5 +1,5 @@
 import type { ClientRequest, IncomingMessage } from "node:http";
-import { request as httpsRequest } from "node:https";
+import { Agent as HttpsAgent, request as httpsRequest } from "node:https";
 import type { Readable } from "node:stream";
 import { nativeEgressPublicAddress, resolveNativeHost } from "./cloud-native-egress.ts";
 
@@ -28,6 +28,13 @@ export interface CloudSecretRelayTransport {
 
 /** Real DNS (IPv4 only, as the native egress), then HTTPS to the checked address with the certificate verified
  * against the host name. One connection per request, never pooled. */
+const RELAY_HTTPS_AGENT = new HttpsAgent({
+	keepAlive: true,
+	maxSockets: 64,
+	maxFreeSockets: 16,
+	keepAliveMsecs: 30_000,
+});
+
 export const CLOUD_SECRET_RELAY_TRANSPORT: CloudSecretRelayTransport = {
 	resolve: resolveNativeHost,
 	request: (target) =>
@@ -39,7 +46,7 @@ export const CLOUD_SECRET_RELAY_TRANSPORT: CloudSecretRelayTransport = {
 			method: target.method,
 			path: target.path,
 			headers: target.headers,
-			agent: false,
+			agent: RELAY_HTTPS_AGENT,
 		}),
 };
 
