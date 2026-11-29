@@ -425,6 +425,7 @@ export class SurfaceSessionDrawer {
 	#quotedChange: QuotedChangeRef | undefined;
 	#armedApprove: string | undefined;
 	#armTimer: ReturnType<typeof setTimeout> | undefined;
+	#openedByPress = false;
 	#mention: { options: MentionTarget[]; active: number } | undefined;
 	readonly #signal: AbortSignal;
 	#stageObserver: ResizeObserver | undefined;
@@ -1918,6 +1919,8 @@ export class SurfaceSessionDrawer {
 		if (!target) return;
 		const link = hit.closest("a");
 		if (link && link !== target && target.contains(link)) return;
+		if (event.detail <= 1) this.#openedByPress = false;
+		else if (this.#openedByPress) return;
 		const store = this.#store;
 		const drawer = store.state.drawer;
 		const surfaceId = drawer?.surfaceId ?? this.#surfaceId;
@@ -1939,10 +1942,16 @@ export class SurfaceSessionDrawer {
 				if (change && report) void store.openChangeDeliverable(surfaceId, change, report, target.dataset.path);
 				return;
 			case "focus-session":
-				if (session) store.openDrawer(surfaceId, session);
+				if (session) {
+					this.#openedByPress = true;
+					store.openDrawer(surfaceId, session);
+				}
 				return;
 			case "focus-exploration":
-				if (exploration) store.openExplorationDrawer(surfaceId, exploration);
+				if (exploration) {
+					this.#openedByPress = true;
+					store.openExplorationDrawer(surfaceId, exploration);
+				}
 				return;
 			case "pick-variant":
 				if (exploration && session) void store.pickVariant(surfaceId, exploration, session);

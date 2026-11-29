@@ -2611,6 +2611,59 @@ describe("unified agents, the retired Members surface, and Thetaband orchestrati
 		}
 	});
 
+	it("ignores the later presses of a double-click that opened a session, so they cannot arm Approve or Discard", async () => {
+		const surface = summary({ kind: "website", icon: "globe" });
+		const ready = session([], {
+			surfaceId: surface.id,
+			title: "Add seasonal banner",
+			changes: [change(CHANGES[0], 1, "staged", { surfaceId: surface.id, title: "Temporary seasonal banner" })],
+		});
+		const approveSessionAll = vi.fn(async () => ({
+			...ready,
+			changes: [change(CHANGES[0], 1, "merging", { surfaceId: surface.id })],
+		}));
+		const store = storeWith(
+			fakeClient({
+				listSurfaces: vi.fn(async () => [surface]),
+				getSurfaceWorkspace: vi.fn(async () => workspace([ready], { surface })),
+				setPreviewSelection: vi.fn(async () => workspace([ready], { surface }).previewState),
+				approveSessionAll,
+			}),
+		);
+		await store.load();
+		await store.openSurface(surface.slug);
+		const view = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, surface.slug);
+		document.body.append(view.el);
+		try {
+			await flush();
+			store.openPreviewPanel(surface.id);
+			view.update();
+			const press = (el: Element, detail: number) =>
+				el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail }));
+			const approve = () =>
+				view.el.querySelector<HTMLButtonElement>('.surface-session-acts [data-act="approve-all"]')!;
+			const discard = () =>
+				view.el.querySelector<HTMLButtonElement>('.surface-session-acts [data-act="discard-session-armed"]')!;
+
+			press(view.el.querySelector(".surface-session-row")!, 1);
+			view.update();
+			press(approve(), 2);
+			press(discard(), 3);
+			expect(approve().classList.contains("is-confirming")).toBe(false);
+			expect(discard().classList.contains("is-confirming")).toBe(false);
+
+			press(approve(), 1);
+			expect(approve().classList.contains("is-confirming")).toBe(true);
+			expect(approveSessionAll).not.toHaveBeenCalled();
+			press(approve(), 2);
+			await flush();
+			expect(approveSessionAll).toHaveBeenCalledWith(ready.id);
+		} finally {
+			view.dispose();
+			store.dispose();
+		}
+	});
+
 	it("lists an inbox session as one line and keeps Send and Discard on its email card inside the session", async () => {
 		const inboxSurface = summary({
 			id: "22222222-2222-4222-8222-222222222288",
