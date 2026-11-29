@@ -2265,6 +2265,7 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 		extra?: {
 			claimStandby?: CodingMachineReconcileOptions["claimStandby"];
 			cancel?: AbortSignal;
+			statefulStop?: boolean;
 		},
 	): Promise<"running" | "stopped" | "absent" | "deleted"> {
 		const checked = AbortSignal.any([
@@ -2296,6 +2297,7 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 					starting,
 					claimStandby: extra?.claimStandby,
 					projectAllowsAgentCard: (project, read) => this.#options.client.allowsAgentCard(project, read),
+					...(extra?.statefulStop ? { statefulStop: true } : {}),
 				});
 			} catch (error) {
 				if (sawPending && error instanceof CodingMachineUnavailable && !checked.aborted) {
@@ -7573,8 +7575,9 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 			"stopped",
 			async (_intent, checked) => this.#custody(journal, text, "stop", checked),
 			budget,
-			// Stopped from outside: each attachment ends as MACHINE_STOPPED, so the SLEEP records below find none.
 			member ? (start, checked) => this.#recordMachineStopped(member, start, checked) : undefined,
+			undefined,
+			folder ? { statefulStop: true } : undefined,
 		);
 		if (state === "stopped" && member) {
 			// Stopped, it needs no lease; one left behind lapses all the same.

@@ -5,7 +5,7 @@ import { lstat, mkdir, open, readdir, readFile, rename, rm } from "node:fs/promi
 import { request as httpRequest } from "node:http";
 import { connect as tcpConnect } from "node:net";
 import { join, resolve } from "node:path";
-import type { Readable } from "node:stream";
+import type { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import {
@@ -1118,7 +1118,8 @@ async function showFolderView(
 			return { schema: "qorpera.machine-guest-folder/v1", viewId: view.viewId, mount: "closed" };
 		if (poll + 1 >= FOLDER_POLLS)
 			return { schema: "qorpera.machine-guest-folder/v1", viewId: view.viewId, mount: "unanswered" };
-		await (ports.sleep ?? ((ms: number) => new Promise((done) => setTimeout(done, ms))))(200);
+		const delayMs = poll === 0 ? 10 : poll === 1 ? 25 : poll === 2 ? 50 : 100;
+		await (ports.sleep ?? ((ms: number) => new Promise((done) => setTimeout(done, ms))))(delayMs);
 	}
 }
 
@@ -1645,8 +1646,190 @@ async function reply(ports: MachineGuestPorts, nonce: string, value: unknown): P
 	await writeJson(join(directory, `${guestUuid(nonce)}.json`), value);
 }
 
+export const MACHINE_GUEST_DAEMON_SCHEMA = "qorpera.machine-guest-daemon/v1";
+
+function parseReadArgs(args: readonly string[]) {
+	const [commandId, b, c] = args;
+	if (
+		(b !== undefined && b !== "tail" && !/^(0|[1-9][0-9]*)$/.test(b)) ||
+		(c !== undefined && !/^[1-9][0-9]*$/.test(c))
+	)
+		throw new Error("INVALID_MACHINE_GUEST_ARGUMENTS");
+	const read =
+		b === undefined
+			? {}
+			: b === "tail"
+				? { tail: true, limit: Number(c ?? 4096) }
+				: { offset: Number(b), limit: Number(c ?? 4096) };
+	return { commandId: commandId as string, read };
+}
+
+async function dispatchMachineGuestOp(
+	op: string,
+	args: readonly string[],
+	stdin: string | undefined,
+	waitMs: number | undefined,
+	ports: MachineGuestPorts,
+	emitEvent?: (frame: Record<string, unknown>) => void,
+): Promise<unknown> {
+	const [a, b] = args;
+	if (op === "ping" && args.length === 0) return { ok: true };
+	if (op === "prepare" && args.length === 2) return prepareMachineGuest(guestUuid(a), Number(b), ports);
+	if (op === "refresh-lease" && args.length === 1 && /^[1-9][0-9]{4,6}$/.test(a))
+		return refreshMachineLease(Number(a), ports);
+	if (op === "start" && args.length === 1) {
+		if (stdin !== undefined) {
+			requireRoot(ports);
+			const parsed = parseCloudMachineCommandRequest(JSON.parse(stdin));
+			if (parsed.commandId !== a) throw new Error("MACHINE_GUEST_COMMAND_SCOPE_CHANGED");
+			const inboxPath = join(roots(ports).inbox, `${guestUuid(a)}.json`);
+			await mkdir(roots(ports).inbox, { recursive: true, mode: 0o700 });
+			await writeJson(inboxPath, parsed, 0o400);
+		}
+		let current = await startMachineCommand(a, ports);
+		const boundMs = typeof waitMs === "number" && Number.isFinite(waitMs) ? Math.min(Math.max(0, waitMs), 10000) : 0;
+		const sleep = ports.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
+		if (boundMs > 0 && current.state === "running") {
+			const deadline = Date.now() + boundMs;
+			let step = 5;
+			while (current.state === "running" && Date.now() < deadline) {
+				await sleep(Math.min(step, Math.max(1, deadline - Date.now())));
+				current = await readMachineCommand(a, {}, ports);
+				step = Math.min(50, step * 2);
+			}
+		}
+		if (emitEvent && current.state === "running") {
+			void (async () => {
+				for (let n = 0; n < 120; n++) {
+					await sleep(50);
+					const next = await readMachineCommand(a, {}, ports).catch(() => undefined);
+					if (!next) return;
+					if (TERMINAL.has(next.state)) {
+						emitEvent({
+							schema: MACHINE_GUEST_DAEMON_SCHEMA,
+							type: "event",
+							event: "command-ended",
+							commandId: a,
+							data: { state: next.state, exitCode: next.exitCode },
+						});
+						return;
+					}
+				}
+			})();
+		}
+		return current;
+	}
+	if (op === "cancel" && args.length === 1) return cancelMachineCommand(a, ports);
+	if (op === "read" && args.length >= 1 && args.length <= 3) {
+		const { commandId, read } = parseReadArgs(args);
+		return readMachineCommand(commandId, read, ports);
+	}
+	if (op === "observe" && args.length === 1) return observeMachine(a === "-" ? [] : a.split(","), ports);
+	if (op === "stop-commands" && args.length === 0) return stopMachineCommands(ports);
+	if (op === "folder-mount" && args.length === 0) {
+		const input =
+			stdin !== undefined
+				? Buffer.from(stdin, "utf8")
+				: await (ports.readInput ?? ((max: number) => readMachineInput(process.stdin, max)))(FOLDER_VIEW_MAX_BYTES);
+		return mountMachineFolder(input, ports);
+	}
+	if (op === "app-start" && args.length === 1)
+		return startMachineApp(stdin !== undefined ? JSON.parse(stdin) : await readInboxOnce(ports, a, 65536), ports);
+	if (op === "app-health" && args.length === 1) return probeMachineAppHealth(a, ports);
+	if (op === "app-reload" && args.length >= 1 && args.length <= 2)
+		return reloadMachineApp(
+			a,
+			stdin !== undefined
+				? (JSON.parse(stdin) as { port?: number; healthPath?: string })
+				: b
+					? ((await readInboxOnce(ports, b, 4096)) as { port?: number; healthPath?: string })
+					: {},
+			ports,
+		);
+	if (op === "app-logs" && args.length >= 1 && args.length <= 2)
+		return queryMachineAppLogs(
+			a,
+			stdin !== undefined
+				? (JSON.parse(stdin) as MachineAppLogsQuery)
+				: b
+					? ((await readInboxOnce(ports, b, 4096)) as MachineAppLogsQuery)
+					: {},
+			ports,
+		);
+	if (op === "app-stop" && args.length === 1) return stopMachineApp(a, ports);
+	throw new Error("INVALID_MACHINE_GUEST_ARGUMENTS");
+}
+
+export async function runMachineGuestDaemon(
+	input: Readable,
+	output: Writable,
+	ports: MachineGuestPorts = {},
+): Promise<number> {
+	requireRoot(ports);
+	const boot = await (ports.bootId ?? currentBoot)().catch(() => undefined);
+	const writeFrame = (frame: Record<string, unknown>) => {
+		if (!output.destroyed && !output.writableEnded) output.write(`${JSON.stringify(frame)}\n`);
+	};
+	writeFrame({
+		schema: MACHINE_GUEST_DAEMON_SCHEMA,
+		type: "ready",
+		...(boot ? { bootId: boot } : {}),
+	});
+	let buffer = "";
+	const inflight = new Set<Promise<void>>();
+	let chain: Promise<void> = Promise.resolve();
+	await new Promise<void>((done) => {
+		const handleLine = (line: string) => {
+			let parsed: Record<string, unknown>;
+			try {
+				parsed = JSON.parse(line) as Record<string, unknown>;
+			} catch {
+				return;
+			}
+			const id = typeof parsed.id === "string" ? parsed.id : "";
+			const op = typeof parsed.op === "string" ? parsed.op : "";
+			const args = Array.isArray(parsed.args) ? parsed.args.map(String) : [];
+			const stdin = typeof parsed.stdin === "string" ? parsed.stdin : undefined;
+			const waitMs = typeof parsed.waitMs === "number" ? parsed.waitMs : undefined;
+			if (!id || !op) return;
+			const work = chain.then(async () => {
+				try {
+					const result = await dispatchMachineGuestOp(op, args, stdin, waitMs, ports, writeFrame);
+					writeFrame({ schema: MACHINE_GUEST_DAEMON_SCHEMA, type: "reply", id, result });
+				} catch (error) {
+					writeFrame({ schema: MACHINE_GUEST_DAEMON_SCHEMA, type: "reply", id, error: codingErrorCode(error) });
+				}
+			});
+			chain = work.catch(() => undefined);
+			inflight.add(work);
+			work.finally(() => inflight.delete(work));
+		};
+		input.on("data", (chunk: Buffer | string) => {
+			buffer += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+			let nl = buffer.indexOf("\n");
+			while (nl >= 0) {
+				const line = buffer.slice(0, nl).trim();
+				buffer = buffer.slice(nl + 1);
+				if (line) handleLine(line);
+				nl = buffer.indexOf("\n");
+			}
+		});
+		const finish = () => {
+			if (buffer.trim()) {
+				handleLine(buffer.trim());
+				buffer = "";
+			}
+			Promise.allSettled([...inflight]).then(() => done());
+		};
+		input.once("end", finish);
+		input.once("close", finish);
+	});
+	return 0;
+}
+
 export async function runMachineGuestCli(argv: readonly string[], ports: MachineGuestPorts = {}): Promise<number> {
 	const [first, second, ...rest] = argv;
+	if (first === "daemon" && second === undefined) return runMachineGuestDaemon(process.stdin, process.stdout, ports);
 	if (first === "execute" && second && rest.length === 0) return executeMachineCommand(second, ports);
 	if (first === "app-execute" && second && rest.length === 0) return executeMachineApp(second, ports);
 	if (first === "watchdog" && second === undefined) {
@@ -1656,50 +1839,8 @@ export async function runMachineGuestCli(argv: readonly string[], ports: Machine
 	const nonce = guestUuid(first);
 	let result: unknown;
 	try {
-		const [a, b, c] = rest;
-		if (second === "prepare" && rest.length === 2) result = await prepareMachineGuest(guestUuid(a), Number(b), ports);
-		else if (second === "refresh-lease" && rest.length === 1 && /^[1-9][0-9]{4,6}$/.test(a))
-			result = await refreshMachineLease(Number(a), ports);
-		else if (second === "start" && rest.length === 1) result = await startMachineCommand(a, ports);
-		else if (second === "cancel" && rest.length === 1) result = await cancelMachineCommand(a, ports);
-		else if (second === "read" && rest.length >= 1 && rest.length <= 3) {
-			if (
-				(b !== undefined && b !== "tail" && !/^(0|[1-9][0-9]*)$/.test(b)) ||
-				(c !== undefined && !/^[1-9][0-9]*$/.test(c))
-			)
-				throw new Error("INVALID_MACHINE_GUEST_ARGUMENTS");
-			const read =
-				b === undefined
-					? {}
-					: b === "tail"
-						? { tail: true, limit: Number(c ?? 4096) }
-						: { offset: Number(b), limit: Number(c ?? 4096) };
-			result = await readMachineCommand(a, read, ports);
-		} else if (second === "observe" && rest.length === 1)
-			result = await observeMachine(a === "-" ? [] : a.split(","), ports);
-		else if (second === "stop-commands" && rest.length === 0) result = await stopMachineCommands(ports);
-		else if (second === "folder-mount" && rest.length === 0)
-			result = await mountMachineFolder(
-				await (ports.readInput ?? ((max: number) => readMachineInput(process.stdin, max)))(FOLDER_VIEW_MAX_BYTES),
-				ports,
-			);
-		else if (second === "app-start" && rest.length === 1)
-			result = await startMachineApp(await readInboxOnce(ports, a, 65536), ports);
-		else if (second === "app-health" && rest.length === 1) result = await probeMachineAppHealth(a, ports);
-		else if (second === "app-reload" && rest.length >= 1 && rest.length <= 2)
-			result = await reloadMachineApp(
-				a,
-				b ? ((await readInboxOnce(ports, b, 4096)) as { port?: number; healthPath?: string }) : {},
-				ports,
-			);
-		else if (second === "app-logs" && rest.length >= 1 && rest.length <= 2)
-			result = await queryMachineAppLogs(
-				a,
-				b ? ((await readInboxOnce(ports, b, 4096)) as MachineAppLogsQuery) : {},
-				ports,
-			);
-		else if (second === "app-stop" && rest.length === 1) result = await stopMachineApp(a, ports);
-		else throw new Error("INVALID_MACHINE_GUEST_ARGUMENTS");
+		if (!second) throw new Error("INVALID_MACHINE_GUEST_ARGUMENTS");
+		result = await dispatchMachineGuestOp(second, rest, undefined, undefined, ports);
 	} catch (error) {
 		result = { schema: "qorpera.machine-guest-refusal/v1", code: codingErrorCode(error) };
 	}

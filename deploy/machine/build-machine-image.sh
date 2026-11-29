@@ -194,7 +194,8 @@ lx exec "$BUILDER" -- env NODE_VERSION="$NODE_VERSION" NODE_SHA256="$NODE_SHA256
 	echo "${MISE_SHA256}  /tmp/mise" | sha256sum -c -
 	install -o root -g root -m 0755 /tmp/mise /usr/local/bin/mise
 	rm -f /tmp/mise
-	systemctl enable docker.service containerd.service
+	systemctl disable docker.service containerd.service
+	systemctl enable docker.socket
 	# The desktop browser: Chrome for Testing, pinned like the coding image one.
 	curl -fsSLo /tmp/chromium.zip "$CHROMIUM_URL"
 	echo "${CHROMIUM_SHA256}  /tmp/chromium.zip" | sha256sum -c -
@@ -1396,8 +1397,9 @@ JS
 	find /home/desktop -mindepth 1 -maxdepth 1 ! -name .bashrc ! -name .profile ! -name .bash_logout -exec rm -rf -- {} +
 	[[ $(ls -A /home/desktop | sort | tr "\n" " ") == ".bash_logout .bashrc .profile " && -z $(ls -A /etc/qorpera-machine) ]] ||
 		{ echo "the checks left something in the desktop account, or a figure" >&2; exit 1; }
+	systemctl mask systemd-networkd-wait-online.service
 	for unit in apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service unattended-upgrades.service \
-		fwupd-refresh.timer fwupd-refresh.service fwupd.service earlyoom.service; do
+		fwupd-refresh.timer fwupd-refresh.service fwupd.service earlyoom.service systemd-networkd-wait-online.service; do
 		[[ $(readlink "/etc/systemd/system/$unit") == /dev/null ]]
 	done
 	# Nothing else refreshes firmware either, whatever fwupd names its units: no fwupd timer runs and no other fwupd unit
@@ -1422,7 +1424,19 @@ JS
 	# Nothing of this build stays: logs, keys, caches (the LibreOffice profile too), the machine id.
 	apt-get clean
 	rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* /root/.cache /root/.npm /root/.config/libreoffice
+	if [[ -f /etc/default/grub ]] && command -v update-grub >/dev/null; then
+		install -d -o root -g root -m 0755 /etc/default/grub.d
+		printf "GRUB_TIMEOUT=0\nGRUB_RECORDFAIL_TIMEOUT=0\n" >/etc/default/grub.d/99-qorpera-boot.cfg
+		chmod 0644 /etc/default/grub.d/99-qorpera-boot.cfg
+		update-grub
+	fi
+	for package in snapd openssh-server; do
+		if dpkg -s "$package" >/dev/null 2>&1; then
+			apt-get purge -y "$package"
+		fi
+	done
 	cloud-init clean --logs --machine-id
+	mkdir -p /etc/cloud && touch /etc/cloud/cloud-init.disabled
 	rm -f /etc/ssh/ssh_host_*
 	journalctl --rotate --vacuum-time=1s >/dev/null 2>&1 || true
 	# The builder has the smallest machine disk (10 GiB): say how much of it is free, and refuse an image that leaves
@@ -1436,7 +1450,7 @@ JS
 	sync
 '
 lx stop "$BUILDER"
-lx publish "$BUILDER" --alias "$ALIAS" description="Qorpera company machine $STAMP (Ubuntu 26.04, Docker, Node $NODE_VERSION, toolbox, company folder, desktop with Chromium $CHROMIUM_VERSION, Playwright $PLAYWRIGHT_VERSION)"
+lx publish "$BUILDER" --alias "$ALIAS" --compression zstd description="Qorpera company machine $STAMP (Ubuntu 26.04, Docker, Node $NODE_VERSION, toolbox, company folder, desktop with Chromium $CHROMIUM_VERSION, Playwright $PLAYWRIGHT_VERSION)"
 FINGERPRINT=$(lx image info "$ALIAS" | awk '/^Fingerprint:/ {print $2}')
 [[ $FINGERPRINT =~ ^[0-9a-f]{64}$ ]] || { echo "no image fingerprint" >&2; exit 1; }
 echo "published $FINGERPRINT (delete it by hand if this build fails from here)" >&2

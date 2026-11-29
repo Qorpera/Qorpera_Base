@@ -302,11 +302,9 @@ start)
 		fi
 		systemctl reset-failed "$UNIT" 2>/dev/null || true
 		systemctl start "$UNIT"
-		for _ in $(seq 1 100); do running && break; sleep 0.1; done
+		for _ in $(seq 1 200); do running && break; sleep 0.05; done
 		running || { journalctl -u "$UNIT" -n 20 --no-pager >&2; fail "the desktop did not start"; }
-		# The session draws its panel and background a moment after the display is up; without a window manager
-		# nothing can be driven.
-		for _ in $(seq 1 100); do wmctrl -m >/dev/null 2>&1 && break; sleep 0.1; done
+		for _ in $(seq 1 200); do wmctrl -m >/dev/null 2>&1 && break; sleep 0.05; done
 		wmctrl -m >/dev/null 2>&1 || { systemctl stop "$UNIT"; fail "the desktop's session did not start"; }
 		# The dock and the backdrop are drawn a second or two after that (1.2 to 1.7 s after the start, measured on
 		# 12 Nov 2026; the backdrop last); until then the screen is one colour and a screenshot of it shows nothing. XFCE's

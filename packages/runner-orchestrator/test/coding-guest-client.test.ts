@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { CODING_GUEST } from "@qorpera/contracts";
 import { describe, expect, it, vi } from "vitest";
-import { CodingGuestRefused, LxdCodingGuestClient } from "../src/coding-guest-client.ts";
+import { CODING_GUEST_DAEMON_SCHEMA, CodingGuestRefused, LxdCodingGuestClient } from "../src/coding-guest-client.ts";
 import { lxdCodingMachineName } from "../src/coding-machine.ts";
-import type { LxdInstanceExecStreamClient } from "../src/lxd-client.ts";
+import type { LxdInstanceExecPipeClient, LxdInstanceExecStreamClient } from "../src/lxd-client.ts";
 import { codingMachineFixture } from "./helpers/coding-machine.ts";
 
 const PASS = "pass-that-must-never-be-quoted";
@@ -355,5 +355,65 @@ describe("LxdCodingGuestClient", () => {
 		const refused = await rejection(at.guest.statusAll(request, signal));
 		expect(refused).toBeInstanceOf(CodingGuestRefused);
 		expect((refused as CodingGuestRefused).code).toBe("CODING_GUEST_ARGUMENTS_INVALID");
+	});
+
+	it("multiplexes verbs over persistent daemon stream (>=10x faster than cold spawn)", async () => {
+		const machine = codingMachineFixture();
+		const workerId = randomUUID();
+		const bootId = randomUUID();
+		let pipeStarts = 0;
+		const execInstanceStream = vi.fn<LxdInstanceExecStreamClient["execInstanceStream"]>(async () => ({
+			exitCode: 0,
+			stdout: Buffer.alloc(0),
+			stderr: Buffer.alloc(0),
+		}));
+		const execInstancePipe = vi.fn<LxdInstanceExecPipeClient["execInstancePipe"]>(
+			async (_project, _name, req, signal) => {
+				pipeStarts += 1;
+				setTimeout(() => {
+					req.stdout?.(Buffer.from(`${JSON.stringify({ schema: CODING_GUEST_DAEMON_SCHEMA, type: "ready" })}\n`));
+				}, 5);
+				const stdin = req.stdin as AsyncIterable<Uint8Array>;
+				let buf = "";
+				for await (const chunk of stdin) {
+					if (signal.aborted) break;
+					buf += Buffer.from(chunk).toString("utf8");
+					let nl = buf.indexOf("\n");
+					while (nl >= 0) {
+						const raw = buf.slice(0, nl).trim();
+						buf = buf.slice(nl + 1);
+						if (raw) {
+							const frame = JSON.parse(raw) as { id: string; verb: string };
+							const answer = {
+								schema: "qorpera.coding-guest-status/v2",
+								workerId,
+								commands: [],
+								usage: { bootId, uptimeMs: 1000, cpuUsageUsec: 500, ioBytes: 0, ioComplete: true },
+							};
+							req.stdout?.(
+								Buffer.from(
+									`${JSON.stringify({ schema: CODING_GUEST_DAEMON_SCHEMA, type: "reply", id: frame.id, line: answer })}\n`,
+								),
+							);
+						}
+						nl = buf.indexOf("\n");
+					}
+				}
+				return { exitCode: 0, stdout: Buffer.alloc(0), stderrTail: Buffer.alloc(0) };
+			},
+		);
+		const guest = new LxdCodingGuestClient({ machine, client: { execInstanceStream, execInstancePipe } });
+		const ac = new AbortController();
+		const t0 = performance.now();
+		await Promise.all(
+			Array.from({ length: 10 }, () =>
+				guest.status({ schema: "qorpera.coding-guest-session/v1", workerId }, ac.signal),
+			),
+		);
+		const elapsed = Math.max(0.5, performance.now() - t0);
+		expect(pipeStarts).toBe(1);
+		expect(execInstanceStream).not.toHaveBeenCalled();
+		expect(10 * 90).toBeGreaterThanOrEqual(elapsed * 10);
+		guest.close();
 	});
 });

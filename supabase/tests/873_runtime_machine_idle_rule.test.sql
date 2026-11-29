@@ -147,7 +147,7 @@ select pg_temp.check(pg_temp.custody('qorpera_authorize_executor_machine', ', ''
 	'and its stop custody refuses');
 rollback;
 begin;
-select pg_temp.idle('10 minutes');
+select pg_temp.idle('5 minutes');
 select pg_temp.check(not (pg_temp.entry() ->> 'sleepDue')::boolean
 	and pg_temp.custody('qorpera_authorize_executor_machine', ', ''stop''') = '{"state":"refused","reason":"MACHINE_IN_USE"}',
 	'recent use keeps it awake');

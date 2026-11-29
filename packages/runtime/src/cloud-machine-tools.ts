@@ -111,7 +111,7 @@ export const CLOUD_MACHINE_START_ANSWER_MS = CLOUD_TOOL_REQUEST_MAX_MS;
  * to ask again. A read leaves nothing open, so it is not sent again. */
 export const CLOUD_MACHINE_READ_MS = 30_000;
 /** How often a waiting worker looks at the machine's status again, when no word from its executor ends the wait first. */
-const WAIT_STEP_MS = 5000;
+const WAIT_POLL_BACKOFF_MS = [250, 250, 500, 1000, 2000, 5000] as const;
 /** How long a run waits for the executor to take a wake it does not wait on. A lost word costs only the executor's next
  * pass, 10 s at most. */
 const WAKE_SENT_MS = 2000;
@@ -440,12 +440,12 @@ export function cloudMachineTools(options: {
 		if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Machine result differs");
 		return value as Record<string, JsonValue>;
 	};
-	// WHY: Cache resolved running machine IDs per run so consecutive machine_screen calls skip the redundant list RPC.
-	const runningMachines = new Map<string, { readonly machineId: string; readonly name: string }>();
+	// WHY: Cache resolved running machine views per run so consecutive machine_screen/machine_run calls skip redundant list RPCs.
+	const runningMachines = new Map<string, MachineView>();
 	const rememberMachine = (machine: MachineView | null | undefined): void => {
 		if (!machine || typeof machine.name !== "string") return;
 		if (machine.state === "running" && typeof machine.machineId === "string" && UUID_PATTERN.test(machine.machineId))
-			runningMachines.set(machine.name, { machineId: machine.machineId, name: machine.name });
+			runningMachines.set(machine.name, machine);
 		else runningMachines.delete(machine.name);
 	};
 	const list = async (signal: AbortSignal): Promise<MachineView[]> => {
@@ -564,6 +564,7 @@ export function cloudMachineTools(options: {
 			return listen();
 		};
 		let waiting = ask();
+		let step = 0;
 		for (;;) {
 			try {
 				const outcome = await settled();
@@ -574,14 +575,19 @@ export function cloudMachineTools(options: {
 			}
 			const left = deadline - Date.now();
 			if (left <= 0) return undefined;
+			const delay = WAIT_POLL_BACKOFF_MS[Math.min(step, WAIT_POLL_BACKOFF_MS.length - 1)]!;
+			step += 1;
 			const cut = new AbortController();
 			const heard = waiting;
 			void heard?.then((told) => {
-				if (told) cut.abort();
+				if (told) {
+					step = 0;
+					cut.abort();
+				}
 				// Each word is taken once, by the first look that hears it.
 				if (waiting === heard) waiting = told ? ask() : undefined;
 			});
-			await pause(Math.min(WAIT_STEP_MS, left), AbortSignal.any([signal, cut.signal])).catch(() => undefined);
+			await pause(Math.min(delay, left), AbortSignal.any([signal, cut.signal])).catch(() => undefined);
 			signal.throwIfAborted();
 		}
 	};
@@ -1157,10 +1163,12 @@ export function cloudMachineTools(options: {
 		async execute(value, context) {
 			check(context);
 			const { scripts: _scripts, ...input } = value as Record<string, JsonValue>;
-			const machine = await find(String(input.machine), context.signal);
+			const cached = runningMachines.get(String(input.machine));
+			const found = cached ? undefined : await find(String(input.machine), context.signal);
+			const machine = cached ?? found;
 			if (!machine) return refused("MACHINE_NOT_FOUND", `no machine is named ${String(input.machine)}`);
-			if (machine.state !== "running")
-				return refused("MACHINE_NOT_RUNNING", `${machine.name} is ${machine.state}`, { state: machine.state });
+			if (!cached && found && found.state !== "running")
+				return refused("MACHINE_NOT_RUNNING", `${found.name} is ${found.state}`, { state: found.state });
 			const scope = { machineId: machine.machineId };
 			const started = await options.operations.execute({
 				operation: {

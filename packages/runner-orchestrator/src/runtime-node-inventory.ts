@@ -100,7 +100,7 @@ export function parseCodingAuxiliaryPolicy(value: unknown): Readonly<CodingAuxil
 		!whole(input.memoryBytes, GIB, 1024 * GIB, GIB) ||
 		!whole(input.rootDiskBytes, 10 * GIB, 2048 * GIB, GIB) ||
 		!whole(input.maxBuilders, 0, 4) ||
-		!whole(input.maxStandby, 0, 8) ||
+		!whole(input.maxStandby, 0, 16) ||
 		(input.maxBuilders as number) + (input.maxStandby as number) < 1
 	)
 		throw new Error("INVALID_NODE_INVENTORY_POLICY");
@@ -111,6 +111,47 @@ export function parseCodingAuxiliaryPolicy(value: unknown): Readonly<CodingAuxil
 		memoryBytes: input.memoryBytes as number,
 		rootDiskBytes: input.rootDiskBytes as number,
 		maxBuilders: input.maxBuilders as number,
+		maxStandby: input.maxStandby as number,
+	});
+}
+export const MACHINE_STANDBY_SCHEMA = "qorpera.machine-standby/v1";
+export const MACHINE_STANDBY_VM_NAME = /^qorpera-machine-standby-[0-9a-f]{24}$/;
+export interface MachineAuxiliaryPolicy {
+	project: string;
+	storagePool: string;
+	cpus: number;
+	memoryBytes: number;
+	rootDiskBytes: number;
+	maxStandby: number;
+}
+const MACHINE_AUXILIARY_KEYS = [
+	"project",
+	"storagePool",
+	"cpus",
+	"memoryBytes",
+	"rootDiskBytes",
+	"maxStandby",
+] as const;
+export function parseMachineAuxiliaryPolicy(value: unknown): Readonly<MachineAuxiliaryPolicy> {
+	const input = officeFields(value, MACHINE_AUXILIARY_KEYS.join(","));
+	const whole = (n: unknown, min: number, max: number, unit = 1) =>
+		Number.isSafeInteger(n) && (n as number) >= min && (n as number) <= max && (n as number) % unit === 0;
+	const project = text(input.project, NAME);
+	const storagePool = text(input.storagePool, NAME);
+	if (
+		CODE_HOST_PROJECT.test(project) ||
+		!whole(input.cpus, 1, 64) ||
+		!whole(input.memoryBytes, GIB, 1024 * GIB, GIB) ||
+		!whole(input.rootDiskBytes, 10 * GIB, 2048 * GIB, GIB) ||
+		!whole(input.maxStandby, 1, 16)
+	)
+		throw new Error("INVALID_NODE_INVENTORY_POLICY");
+	return Object.freeze({
+		project,
+		storagePool,
+		cpus: input.cpus as number,
+		memoryBytes: input.memoryBytes as number,
+		rootDiskBytes: input.rootDiskBytes as number,
 		maxStandby: input.maxStandby as number,
 	});
 }
@@ -140,7 +181,7 @@ const WEB_APPS_KEYS = [
 	"memoryBytes",
 	"maxContainers",
 ] as const;
-const MAX_WEB_APP_CONTAINERS = 256;
+const MAX_WEB_APP_CONTAINERS = 1024;
 export function parseWebAppsPolicy(value: unknown): Readonly<RuntimeNodeWebAppsPolicy> {
 	const input = officeFields(value, WEB_APPS_KEYS.join(","));
 	const project = text(input.project, NAME);
@@ -177,6 +218,7 @@ export interface RuntimeNodeInventoryPolicy {
 	codeHosts?: CodeHostPolicy;
 	codingAuxiliary?: CodingAuxiliaryPolicy;
 	webApps?: RuntimeNodeWebAppsPolicy;
+	machineAuxiliary?: MachineAuxiliaryPolicy;
 }
 /** What the policy holds back from the node's headroom whether anything runs or not. */
 export function runtimeNodeReserved(p: RuntimeNodeInventoryPolicy): { cpuMillis: number; memoryBytes: number } {
@@ -204,9 +246,10 @@ export function parseRuntimeNodeInventoryPolicy(value: unknown): RuntimeNodeInve
 	const coding = !!value && typeof value === "object" && Object.hasOwn(value, "codeHosts");
 	const auxiliary = !!value && typeof value === "object" && Object.hasOwn(value, "codingAuxiliary");
 	const hostingWebApps = !!value && typeof value === "object" && Object.hasOwn(value, "webApps");
+	const machineAux = !!value && typeof value === "object" && Object.hasOwn(value, "machineAuxiliary");
 	const p = officeFields(
 		value,
-		`schema,nodeId,host,operatingCpuMillis,operatingMemoryBytes,infrastructure${building ? ",buildSpace" : ""}${coding ? ",codeHosts" : ""}${auxiliary ? ",codingAuxiliary" : ""}${hostingWebApps ? ",webApps" : ""}`,
+		`schema,nodeId,host,operatingCpuMillis,operatingMemoryBytes,infrastructure${building ? ",buildSpace" : ""}${coding ? ",codeHosts" : ""}${auxiliary ? ",codingAuxiliary" : ""}${hostingWebApps ? ",webApps" : ""}${machineAux ? ",machineAuxiliary" : ""}`,
 	);
 	const h = officeFields(
 		p.host,
@@ -270,6 +313,8 @@ export function parseRuntimeNodeInventoryPolicy(value: unknown): RuntimeNodeInve
 	if (auxiliary) codingAuxiliary = parseCodingAuxiliaryPolicy(p.codingAuxiliary);
 	let webApps: RuntimeNodeWebAppsPolicy | undefined;
 	if (hostingWebApps) webApps = parseWebAppsPolicy(p.webApps);
+	let machineAuxiliary: MachineAuxiliaryPolicy | undefined;
+	if (machineAux) machineAuxiliary = parseMachineAuxiliaryPolicy(p.machineAuxiliary);
 	if (
 		new Set(infrastructure.map((i) => JSON.stringify([i.project, i.name]))).size !== infrastructure.length ||
 		new Set(infrastructure.map((i) => i.physicalId)).size !== infrastructure.length ||
@@ -278,6 +323,10 @@ export function parseRuntimeNodeInventoryPolicy(value: unknown): RuntimeNodeInve
 		(webApps && infrastructure.some((i) => i.project === webApps.project)) ||
 		(webApps && buildSpace && webApps.project === buildSpace.project) ||
 		(webApps && codingAuxiliary && webApps.project === codingAuxiliary.project) ||
+		(machineAuxiliary && infrastructure.some((i) => i.project === machineAuxiliary.project)) ||
+		(machineAuxiliary && buildSpace && machineAuxiliary.project === buildSpace.project) ||
+		(machineAuxiliary && codingAuxiliary && machineAuxiliary.project === codingAuxiliary.project) ||
+		(machineAuxiliary && webApps && machineAuxiliary.project === webApps.project) ||
 		// A code host project holds its code host and nothing else.
 		infrastructure.some((i) => CODE_HOST_PROJECT.test(i.project)) ||
 		(buildSpace && CODE_HOST_PROJECT.test(buildSpace.project))
@@ -302,6 +351,7 @@ export function parseRuntimeNodeInventoryPolicy(value: unknown): RuntimeNodeInve
 		...(codeHosts ? { codeHosts } : {}),
 		...(codingAuxiliary ? { codingAuxiliary } : {}),
 		...(webApps ? { webApps } : {}),
+		...(machineAuxiliary ? { machineAuxiliary } : {}),
 	};
 }
 export interface RuntimeNodeInventoryAllocation {
@@ -397,6 +447,7 @@ export interface RuntimeNodeInventoryEntry {
 		| "code-host"
 		| "coding-snapshot-builder"
 		| "coding-standby"
+		| "machine-standby"
 		| "web-app"
 		| "unmanaged";
 	reason:
@@ -408,11 +459,13 @@ export interface RuntimeNodeInventoryEntry {
 		| "CODE_HOST_SPACE_EXCEEDED"
 		| "CODING_SNAPSHOT_BUILDER_SPACE_EXCEEDED"
 		| "CODING_STANDBY_SPACE_EXCEEDED"
+		| "MACHINE_STANDBY_SPACE_EXCEEDED"
 		| "WEB_APP_SPACE_EXCEEDED"
 		| null;
 	/** Only on an infrastructure entry whose policy declares identityVolumes:
 	 * the identities of its identity devices, sorted. */
 	identities?: string[];
+	memoryCharged?: boolean;
 }
 
 const SESSION_DEVICE = /^(data|custody)-([0-9a-f]{32})$/;
@@ -663,7 +716,7 @@ const AUXILIARY_STANDBY_KEYS = new Set([
 
 function auxiliaryRootDiskMatches(
 	device: Readonly<Record<string, string>> | undefined,
-	policy: CodingAuxiliaryPolicy,
+	policy: Pick<CodingAuxiliaryPolicy, "storagePool" | "rootDiskBytes">,
 	exactSize: boolean,
 ): boolean {
 	if (!device || Object.keys(device).some((k) => !["type", "path", "pool", "size"].includes(k))) return false;
@@ -719,9 +772,13 @@ export function codingSnapshotBuilderInstanceMatches(
 	return isDeepStrictEqual(i.devices, i.expandedDevices);
 }
 
-export function codingStandbyInstanceMatches(policy: CodingAuxiliaryPolicy, i: LxdHostInventoryInstance): boolean {
-	if (i.type !== "virtual-machine" || !CODING_STANDBY_VM_NAME.test(i.name) || !isDeepStrictEqual(i.profiles, []))
-		return false;
+function standbyInstanceMatches(
+	policy: Pick<CodingAuxiliaryPolicy, "storagePool" | "cpus" | "memoryBytes" | "rootDiskBytes">,
+	i: LxdHostInventoryInstance,
+	namePattern: RegExp,
+	schema: string,
+): boolean {
+	if (i.type !== "virtual-machine" || !namePattern.test(i.name) || !isDeepStrictEqual(i.profiles, [])) return false;
 	for (const config of [i.config, i.expandedConfig]) {
 		for (const [key, value] of Object.entries(CODING_MACHINE_BASE_CONFIG)) {
 			if (config[key] !== value) return false;
@@ -729,7 +786,7 @@ export function codingStandbyInstanceMatches(policy: CodingAuxiliaryPolicy, i: L
 		if (
 			config["limits.cpu"] !== String(policy.cpus) ||
 			config["limits.memory"] !== String(policy.memoryBytes) ||
-			config["user.qorpera.schema"] !== CODING_STANDBY_SCHEMA ||
+			config["user.qorpera.schema"] !== schema ||
 			!AUXILIARY_SHA256.test(config["user.qorpera.standby_image"] ?? "")
 		)
 			return false;
@@ -745,6 +802,14 @@ export function codingStandbyInstanceMatches(policy: CodingAuxiliaryPolicy, i: L
 		if (!auxiliaryRootDiskMatches(devMap.root, policy, true)) return false;
 	}
 	return isDeepStrictEqual(i.devices, i.expandedDevices);
+}
+
+export function codingStandbyInstanceMatches(policy: CodingAuxiliaryPolicy, i: LxdHostInventoryInstance): boolean {
+	return standbyInstanceMatches(policy, i, CODING_STANDBY_VM_NAME, CODING_STANDBY_SCHEMA);
+}
+
+export function machineStandbyInstanceMatches(policy: MachineAuxiliaryPolicy, i: LxdHostInventoryInstance): boolean {
+	return standbyInstanceMatches(policy, i, MACHINE_STANDBY_VM_NAME, MACHINE_STANDBY_SCHEMA);
 }
 
 const WEB_APP_CONTAINER_NAME = /^qapp-[a-z0-9][a-z0-9-]{0,47}$/;
@@ -971,8 +1036,24 @@ export function reconcileRuntimeNodeInventory(
 						? null
 						: "INSTANCE_AUTHORITY_DIFFERS";
 			}
+		} else if (
+			p.machineAuxiliary &&
+			i.project === p.machineAuxiliary.project &&
+			MACHINE_STANDBY_VM_NAME.test(i.name)
+		) {
+			category = "machine-standby";
+			reason =
+				physicalId &&
+				resources.cpuMillis !== null &&
+				resources.memoryBytes !== null &&
+				machineStandbyInstanceMatches(p.machineAuxiliary, i) &&
+				i.statusCode === 102 &&
+				i.status === "Stopped"
+					? null
+					: "INSTANCE_AUTHORITY_DIFFERS";
 		}
 		if (!reason && s === "unavailable") reason = "INSTANCE_STATE_UNAVAILABLE";
+		const memoryCharged = category === "web-app" && i.statusCode === 102 ? false : undefined;
 		return {
 			project: i.project,
 			name: i.name,
@@ -985,6 +1066,7 @@ export function reconcileRuntimeNodeInventory(
 			category,
 			reason,
 			...(identities ? { identities } : {}),
+			...(memoryCharged === false ? { memoryCharged: false } : {}),
 		};
 	});
 	// Build machines share one declared space, stopped ones included.
@@ -1015,9 +1097,13 @@ export function reconcileRuntimeNodeInventory(
 			) ||
 			webApps.filter((e) => e.state !== "suspended").reduce((sum, e) => sum + (e.cpuMillis ?? 0), 0) >
 				webAppPolicy.cpuMillis ||
-			webApps.reduce((sum, e) => sum + (e.memoryBytes ?? 0), 0) > webAppPolicy.memoryBytes)
+			webApps.filter((e) => e.memoryCharged !== false).reduce((sum, e) => sum + (e.memoryBytes ?? 0), 0) >
+				webAppPolicy.memoryBytes)
 	)
 		for (const e of webApps) if (e.reason === null) e.reason = "WEB_APP_SPACE_EXCEEDED";
+	const machineStandbys = entries.filter((e) => e.category === "machine-standby");
+	if (p.machineAuxiliary && machineStandbys.length > p.machineAuxiliary.maxStandby)
+		for (const e of machineStandbys) if (e.reason === null) e.reason = "MACHINE_STANDBY_SPACE_EXCEEDED";
 	const reserved = runtimeNodeReserved(p);
 	const headroomValid = reserved.cpuMillis <= c.headroomCpuMillis && reserved.memoryBytes <= c.headroomMemoryBytes;
 	return {

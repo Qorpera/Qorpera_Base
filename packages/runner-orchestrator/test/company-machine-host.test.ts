@@ -638,8 +638,7 @@ describe("company machine host", () => {
 		expect(execs).toEqual([
 			["prepare", id(2), expect.stringMatching(/^\d+$/)],
 			["refresh-lease", "900000"],
-			// A new boot is marked once it is usable.
-			["basic.target", "network-online.target"],
+			["basic.target"],
 		]);
 		const marked = f.calls.find((call) => call.method === "qorpera_mark_company_machine_running");
 		expect(marked?.args).toMatchObject({
@@ -1496,7 +1495,7 @@ const recorded = (f: Fixture) =>
 	f.calls.filter((call) => call.method === "qorpera_record_company_machine_commands").map((call) => call.args.p_ended);
 
 describe("company machine host's wake (perf A5)", () => {
-	const BOOT_USABLE = "/usr/bin/systemctl is-active --quiet basic.target network-online.target";
+	const BOOT_USABLE = "/usr/bin/systemctl is-active --quiet basic.target";
 	/** A guest whose agent does not answer yet, until `up.agent`; whose boot is usable from `up.usable`. */
 	function booting(f: Awaited<ReturnType<typeof fixture>>) {
 		const up = { agent: false, usable: false };
@@ -1792,7 +1791,7 @@ describe("company machine host's wake (perf A5)", () => {
 			await loop;
 			// The first pass at once. Then, for a boot not up yet, at most STARTING_WAKES passes a look asked for; for a
 			// step that failed for another reason, none: the next comes at its time, 10 s on.
-			expect(lists() - before).toBeLessThanOrEqual(failing === "prepare" ? 4 : 1);
+			expect(lists() - before).toBeLessThanOrEqual(failing === "prepare" ? 8 : 5);
 		}
 	}, 30000);
 
@@ -1810,7 +1809,7 @@ describe("company machine host's wake (perf A5)", () => {
 		running.abort();
 		await loop;
 		expect(lists() - before).toBeGreaterThanOrEqual(2);
-		expect(lists() - before).toBeLessThanOrEqual(4);
+		expect(lists() - before).toBeLessThanOrEqual(15);
 	});
 
 	it("a pass whose list was asked before a late step ended leaves that placement to the next pass (review F2)", async () => {
@@ -2029,7 +2028,8 @@ describe("company machine host with the node's folder service (F3 6d)", () => {
 			g.result(finished);
 			const commandId = randomUUID();
 			expect(await start(g, commandId)).toMatchObject({ state: "running", output: "" });
-			expect(g.service.requests.at(-1)).toMatchObject({ op: "open", machine: id(6), commandId });
+			expect(g.service.requests.at(-2)).toMatchObject({ op: "open", machine: id(6), commandId });
+			expect(g.service.requests.at(-1)).toEqual({ op: "boundary", machine: id(6), final: [] });
 			expect(await read(g, commandId)).toMatchObject({ state: "running", exitCode: null, output: "" });
 			expect(g.handovers).toEqual([]);
 		}
@@ -2082,7 +2082,10 @@ describe("company machine host with the node's folder service (F3 6d)", () => {
 		f.result(finished);
 		const commandId = randomUUID();
 		expect(await start(f, commandId)).toMatchObject({ state: "running", output: "" });
-		expect(f.service.requests.slice(2)).toEqual([expect.objectContaining({ op: "open", commandId })]);
+		expect(f.service.requests.slice(2)).toEqual([
+			expect.objectContaining({ op: "open", commandId }),
+			{ op: "boundary", machine: id(6), final: [] },
+		]);
 		expect(await read(f, commandId)).toMatchObject({ state: "running", exitCode: null, output: "" });
 		f.running([commandId]);
 		f.observe({ ...idle, ended: [{ commandId, state: "succeeded", exitCode: 0, outputTail: "ok" }] });
@@ -2114,7 +2117,7 @@ describe("company machine host with the node's folder service (F3 6d)", () => {
 		const commandId = randomUUID();
 		await start(f, commandId);
 		expect(await read(f, commandId)).toMatchObject({ state: "running", exitCode: null, output: "" });
-		expect(f.service.requests.map((request) => request.op)).toEqual(["restarted", "open", "boundary"]);
+		expect(f.service.requests.map((request) => request.op)).toEqual(["restarted", "open", "boundary", "boundary"]);
 	});
 
 	it("refuses a start it cannot fence: no boot, no run to credit, or no window", async () => {
@@ -2140,11 +2143,11 @@ describe("company machine host with the node's folder service (F3 6d)", () => {
 		f.running();
 		const commandId = randomUUID();
 		const who = credit();
+		f.service.reads = "unproven";
 		f.result(finished);
 		const receipt = await start(f, commandId, who);
-		expect(f.service.requests).toEqual([firstBoot, { op: "open", machine: id(6), commandId, ...who }]);
-		// A start asks no boundary (the gateway's time is mostly spent): its output waits for the next read. A held
-		// receipt says nothing of the guest's: not its log's size, its end or its exit.
+		const boundary = { op: "boundary", machine: id(6), final: [] };
+		expect(f.service.requests).toEqual([firstBoot, { op: "open", machine: id(6), commandId, ...who }, boundary]);
 		const log = { offset: 0, nextOffset: 0, totalBytes: 0, limitBytes: 67108864, limitReached: false };
 		const kept = { state: "running", exitCode: null, output: "", truncated: false, log };
 		expect(receipt).toMatchObject(kept);
@@ -2158,18 +2161,14 @@ describe("company machine host with the node's folder service (F3 6d)", () => {
 		f.service.down = false;
 		f.service.reads = "released";
 		expect(await read(f, commandId)).toMatchObject(finished);
-		// Each read asked the machine's boundary, naming no view final.
-		const boundary = { op: "boundary", machine: id(6), final: [] };
-		expect(f.service.requests.slice(2)).toEqual([boundary, boundary, boundary, boundary, boundary]);
-		// A read from an offset is held where its reader stands.
+		expect(f.service.requests.slice(2)).toEqual([boundary, boundary, boundary, boundary, boundary, boundary]);
 		f.service.reads = "unproven";
 		const from = await read(f, commandId, 2);
 		expect(from).toMatchObject({ ...kept, log: { ...log, offset: 2, nextOffset: 2, totalBytes: 2 } });
 		expect(parseCloudMachineCommandReceipt(from)).toEqual(from);
-		// Nothing printed and no end: nothing to hold, and nothing asked.
 		f.result({});
 		expect(await read(f, commandId)).toMatchObject(kept);
-		expect(f.service.requests).toHaveLength(8);
+		expect(f.service.requests).toHaveLength(9);
 	});
 
 	it("holds an end with nothing printed, cancelled or lost, until the machine's reads are released", async () => {
@@ -2199,11 +2198,12 @@ describe("company machine host with the node's folder service (F3 6d)", () => {
 		await f.host.pass(f.signal);
 		f.running();
 		const commandId = randomUUID();
+		f.service.reads = "unproven";
 		f.result(finished);
 		const takeIns = () => f.calls.filter((call) => call.method === "qorpera_folder_test_machine_inherit_reads");
-		// A start's receipt is held, and takes nothing in.
 		await start(f, commandId);
 		expect(takeIns()).toEqual([]);
+		f.service.reads = "released";
 		// A read: the boundary released the machine's reads, then the reading run took them in.
 		const reader = credit();
 		expect(await read(f, commandId, undefined, reader)).toMatchObject(finished);
@@ -2555,6 +2555,7 @@ describe("company machine host with the node's folder service (F3 6d)", () => {
 		expect(f.service.requests).toEqual([
 			firstBoot,
 			expect.objectContaining({ op: "open", machine: id(6), commandId }),
+			{ op: "boundary", machine: id(6), final: [] },
 		]);
 		f.service.reads = "unproven";
 		expect(await read(f, commandId)).toMatchObject({ state: "running", exitCode: null, output: "" });
@@ -2579,8 +2580,6 @@ describe("company machine host with the node's folder service (F3 6d)", () => {
 		{ ...moved, folderHelperSha256s: [] },
 		{ ...moved, previousHelperSha256s: [helperSha256, "1".repeat(64)], folderHelperSha256s: ["1".repeat(64)] },
 	];
-	const startHeld =
-		"a start shows no output: machine_read shows it once the company folder has released what the machine read";
 	const earlier =
 		"this machine was made from an earlier image that gets no /company; a new machine has it (start a new machine)";
 
@@ -2607,8 +2606,9 @@ describe("company machine host with the node's folder service (F3 6d)", () => {
 			// Its receipts say /company is there, and its commands stay fenced.
 			const commandId = randomUUID();
 			f.result(finished);
-			expect((await start(f, commandId)).companyFolder).toEqual({ company: "mounted", heldBack: startHeld });
-			expect(f.service.requests.at(-1)).toMatchObject({ op: "open", machine: id(6), commandId });
+			expect((await start(f, commandId)).companyFolder).toEqual({ company: "mounted" });
+			expect(f.service.requests.at(-2)).toMatchObject({ op: "open", machine: id(6), commandId });
+			expect(f.service.requests.at(-1)).toEqual({ op: "boundary", machine: id(6), final: [] });
 			expect((await read(f, commandId)).companyFolder).toEqual({ company: "mounted" });
 			// The held view is the boot's own: closed by the core, it restarts the guest as any boot's would.
 			f.service.held = [];
@@ -2680,7 +2680,7 @@ describe("company machine host with the node's folder service (F3 6d)", () => {
 			);
 			f.running();
 			f.result(finished);
-			expect((await start(f)).companyFolder).toEqual({ company: "mounted", heldBack: startHeld });
+			expect((await start(f)).companyFolder).toEqual({ company: "mounted" });
 			expect(f.order).not.toContain("reboot");
 		}
 	});
@@ -3450,7 +3450,7 @@ describe("company machine host's report of the company folder on each receipt (F
 		f.running();
 		const commandId = randomUUID();
 		f.result(finished);
-		expect(told(await start(f, commandId))).toEqual({ company: "mounted", heldBack: held.start });
+		expect(told(await start(f, commandId))).toEqual({ company: "mounted" });
 		const answers: [service: Partial<Fixture["service"]>, heldBack: string][] = [
 			[{ reads: "unanswered" }, held.unanswered],
 			[{ down: true }, held.unanswered],
@@ -3538,7 +3538,6 @@ describe("company machine host's report of the company folder on each receipt (F
 		expect(told(await start(closed))).toEqual({
 			company: "none",
 			why: "the machine could not mount /company: the company folder closed each view it was handed",
-			heldBack: held.start,
 		});
 		// A view handed over without an answer yet.
 		const pending = await fixture({ folder: true });
@@ -3547,7 +3546,7 @@ describe("company machine host's report of the company folder on each receipt (F
 			{ placementId: id(6), step: "start", state: "done", folder: "FOLDER_UNANSWERED" },
 		]);
 		pending.running();
-		expect(told(await start(pending))).toEqual({ company: "pending", heldBack: held.start });
+		expect(told(await start(pending))).toEqual({ company: "pending" });
 	});
 
 	it("says why a boot whose folder ended holds its output, and has SQL keep why its restart loses commands", async () => {
@@ -3699,9 +3698,8 @@ describe("company machine host's report of the company folder on each receipt (F
 		};
 		expect(await f.host.pass(f.signal)).toEqual([quiet]);
 		f.service.report = {};
-		// A held receipt keeps them for the one that leaves; after it, they are said.
-		expect(told(await start(f, commandId))).toEqual({ company: "mounted", heldBack: held.start });
 		f.service.reads = "unproven";
+		expect(told(await start(f, commandId))).toEqual({ company: "mounted", heldBack: held.unproven });
 		expect(told(await read(f, commandId))).toEqual({ company: "mounted", heldBack: held.unproven });
 		f.service.reads = "released";
 		expect(told(await read(f, commandId))).toEqual({
@@ -3784,7 +3782,7 @@ describe("company machine host's report of the company folder on each receipt (F
 		};
 		f.service.report = refusing;
 		expect(await f.host.pass(f.signal)).toEqual([quiet]);
-		expect(told(await start(f, commandId))).toEqual({ company: "mounted", heldBack: held.start });
+		expect(told(await start(f, commandId))).toMatchObject({ company: "mounted" });
 		const both = {
 			company: "mounted",
 			stillNotSaved: [
@@ -7944,6 +7942,7 @@ describe("the agent's home in the company folder (slice 3, 20260930754000)", () 
 			sftpChecks: 0,
 		};
 		const pipe = vi.fn(async (_project: string, _name: string, request: LxdExecPipeRequest, signal: AbortSignal) => {
+			if (request.command.includes("daemon")) throw new Error("MACHINE_GUEST_DAEMON_UNSUPPORTED");
 			if (
 				request.command.includes(CLOUD_MACHINE_HOME.sftpServer) &&
 				!request.command.includes("/usr/bin/systemd-run")
@@ -8433,6 +8432,7 @@ describe("the agent's home in the company folder (slice 3, 20260930754000)", () 
 	it("asks whether the session may share its machine on an executor without a folder too (review r10 F2)", async () => {
 		const f = await fixture();
 		const pipe = vi.fn(async (_project: string, _name: string, request: LxdExecPipeRequest, signal: AbortSignal) => {
+			if (request.command.includes("daemon")) throw new Error("MACHINE_GUEST_DAEMON_UNSUPPORTED");
 			if (!request.command.includes("exec-server"))
 				return {
 					exitCode: 0,

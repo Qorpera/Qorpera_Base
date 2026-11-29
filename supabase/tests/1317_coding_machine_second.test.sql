@@ -112,7 +112,7 @@ declare v_p1 jsonb; v_p2 jsonb; v_p3 jsonb; v_p4 jsonb; v_p5 jsonb; v_p6 jsonb; 
 	v_environment constant uuid := '13170000-0000-4000-8000-000000000020';
 	v_enrolled constant uuid := '13170000-0000-4000-8000-000000000021';
 begin
-	perform pg_temp.ok((select session_cpu_millis = 1000 and session_memory_bytes = 2147483648 and max_attached_sessions = 6
+	perform pg_temp.ok((select session_cpu_millis = 250 and session_memory_bytes = 536870912 and max_attached_sessions = 24
 		from public.qorpera_coding_executors where environment_id = v_environment and owner = 'exec-1317'),
 		'default session sizing and attachment cap are set');
 	perform set_config('request.jwt.claims', '{"role":"authenticated"}', true);
@@ -128,7 +128,7 @@ begin
 	perform public.qorpera_coding_executor_enroll(v_enrolled, 'codex');
 	perform pg_temp.ok(exists (select 1 from public.qorpera_coding_executors
 		where environment_id = v_enrolled and owner = 'exec-1317'
-			and session_cpu_millis = 1000 and session_memory_bytes = 2147483648 and max_attached_sessions = 6),
+			and session_cpu_millis = 1000 and session_memory_bytes = 2147483648 and max_attached_sessions = 24),
 		'auto-enrolled executor inherits session_cpu_millis, session_memory_bytes and max_attached_sessions');
 	delete from public.qorpera_coding_executors where environment_id = v_enrolled;
 

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpStream;
 use tokio::sync::broadcast;
 
-const DEFAULT_DEEP_HIBERNATE_SEC: u64 = 3600;
+const DEFAULT_DEEP_HIBERNATE_SEC: u64 = 900;
 const MAX_STOPPED_HISTORY: usize = 128;
 const MAX_IDLE_LOCKS: usize = 64;
 const THAW_HEALTH_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -49,7 +49,7 @@ fn default_health_path() -> String {
 }
 
 fn default_idle_timeout() -> u64 {
-    900
+    300
 }
 
 fn default_memory_mb() -> u32 {
