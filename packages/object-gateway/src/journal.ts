@@ -240,7 +240,15 @@ export class ObjectGatewayJournal {
 	}
 
 	async #rotateAudit(): Promise<void> {
-		await rm(join(this.#root, `audit.${MAX_AUDIT_ROTATIONS}.jsonl`), { force: true });
+		const oldestPath = join(this.#root, `audit.${MAX_AUDIT_ROTATIONS}.jsonl`);
+		let droppedOldest = false;
+		try {
+			await lstat(oldestPath);
+			droppedOldest = true;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		}
+		await rm(oldestPath, { force: true });
 		for (let slot = MAX_AUDIT_ROTATIONS - 1; slot >= 1; slot--) {
 			try {
 				await rename(join(this.#root, `audit.${slot}.jsonl`), join(this.#root, `audit.${slot + 1}.jsonl`));
@@ -254,6 +262,13 @@ export class ObjectGatewayJournal {
 			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 		}
 		await this.#sync(this.#root);
+		console.warn(
+			JSON.stringify({
+				event: "object_gateway_audit_rotated",
+				retainedRotations: MAX_AUDIT_ROTATIONS,
+				droppedOldest,
+			}),
+		);
 	}
 
 	#path(key: string): string {

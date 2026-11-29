@@ -68,13 +68,21 @@ export function createGoogleAccessTokenExchange(client: GoogleOAuthClient): Goog
 		typeof fetch,
 		Map<string, { readonly token: string; readonly expiresAt: number }>
 	>();
-	const inflightByFetch = new WeakMap<typeof fetch, Map<string, Promise<string>>>();
+	interface InflightExchange {
+		readonly promise: Promise<string>;
+		readonly controller: AbortController;
+		waiters: number;
+	}
+	const inflightByFetch = new WeakMap<typeof fetch, Map<string, InflightExchange>>();
 	const exchange = async (
 		refreshToken: string,
 		fetchImplementation: typeof fetch,
 		signal: AbortSignal,
 	): Promise<string> => {
 		if (!/^[A-Za-z0-9_./-]{20,512}$/.test(refreshToken)) throw new Error("Google credential shape is invalid");
+		if (signal.aborted) {
+			throw signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason ?? "Aborted"));
+		}
 		let cache = cachedByFetch.get(fetchImplementation);
 		if (!cache) {
 			cache = new Map();
@@ -88,49 +96,79 @@ export function createGoogleAccessTokenExchange(client: GoogleOAuthClient): Goog
 			inflight = new Map();
 			inflightByFetch.set(fetchImplementation, inflight);
 		}
-		const pending = inflight.get(refreshToken);
-		if (pending) return pending;
-		const work = (async (): Promise<string> => {
-			const body = new URLSearchParams({
-				client_id: client.clientId,
-				client_secret: client.clientSecret,
-				refresh_token: refreshToken,
-				grant_type: "refresh_token",
-			}).toString();
-			const response = await connectorRequest({
-				fetch: fetchImplementation,
-				origin: GOOGLE_TOKEN_ORIGIN,
-				path: GOOGLE_TOKEN_PATH,
-				method: "POST",
-				headers: { "content-type": "application/x-www-form-urlencoded" },
-				body,
-				signal,
-				maximumBytes: 64 * 1024,
+		let entry = inflight.get(refreshToken);
+		if (!entry) {
+			const controller = new AbortController();
+			const promise = (async (): Promise<string> => {
+				const body = new URLSearchParams({
+					client_id: client.clientId,
+					client_secret: client.clientSecret,
+					refresh_token: refreshToken,
+					grant_type: "refresh_token",
+				}).toString();
+				const response = await connectorRequest({
+					fetch: fetchImplementation,
+					origin: GOOGLE_TOKEN_ORIGIN,
+					path: GOOGLE_TOKEN_PATH,
+					method: "POST",
+					headers: { "content-type": "application/x-www-form-urlencoded" },
+					body,
+					signal: controller.signal,
+					maximumBytes: 64 * 1024,
+				});
+				if (response.status !== 200) {
+					const refusal = providerRefusal(response, "Google sign-in");
+					throw new ConnectorRequestError(
+						response.status === 400 || response.status === 401 ? "authorization_required" : refusal.reason,
+						response.status === 400 || response.status === 401
+							? "Google no longer accepts this connection. Ask the member to connect the account again."
+							: refusal.message,
+					);
+				}
+				const parsed = jsonRecord(parseJsonResponse(response));
+				const token = jsonString(parsed.access_token, 4096);
+				if (!token || !/^[A-Za-z0-9_./-]{20,4096}$/.test(token)) throw new Error("Google access token is invalid");
+				const expiresSec =
+					typeof parsed.expires_in === "number" && Number.isFinite(parsed.expires_in) ? parsed.expires_in : 300;
+				const ttlMs = Math.max(1_000, Math.min(3_000_000, (expiresSec - 60) * 1000));
+				cache.set(refreshToken, { token, expiresAt: Date.now() + ttlMs });
+				return token;
+			})();
+			promise.catch(() => {});
+			entry = { promise, controller, waiters: 0 };
+			inflight.set(refreshToken, entry);
+			promise.finally(() => {
+				if (inflight?.get(refreshToken) === entry) inflight.delete(refreshToken);
 			});
-			if (response.status !== 200) {
-				const refusal = providerRefusal(response, "Google sign-in");
-				throw new ConnectorRequestError(
-					response.status === 400 || response.status === 401 ? "authorization_required" : refusal.reason,
-					response.status === 400 || response.status === 401
-						? "Google no longer accepts this connection. Ask the member to connect the account again."
-						: refusal.message,
-				);
-			}
-			const parsed = jsonRecord(parseJsonResponse(response));
-			const token = jsonString(parsed.access_token, 4096);
-			if (!token || !/^[A-Za-z0-9_./-]{20,4096}$/.test(token)) throw new Error("Google access token is invalid");
-			const expiresSec =
-				typeof parsed.expires_in === "number" && Number.isFinite(parsed.expires_in) ? parsed.expires_in : 300;
-			const ttlMs = Math.max(1_000, Math.min(3_000_000, (expiresSec - 60) * 1000));
-			cache.set(refreshToken, { token, expiresAt: Date.now() + ttlMs });
-			return token;
-		})();
-		inflight.set(refreshToken, work);
-		try {
-			return await work;
-		} finally {
-			if (inflight.get(refreshToken) === work) inflight.delete(refreshToken);
 		}
+		entry.waiters += 1;
+		let active = true;
+		return await new Promise<string>((resolve, reject) => {
+			const onAbort = () => {
+				if (!active) return;
+				active = false;
+				entry.waiters = Math.max(0, entry.waiters - 1);
+				if (entry.waiters === 0) entry.controller.abort(signal.reason);
+				reject(signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason ?? "Aborted")));
+			};
+			signal.addEventListener("abort", onAbort, { once: true });
+			entry.promise.then(
+				(token) => {
+					if (!active) return;
+					active = false;
+					entry.waiters = Math.max(0, entry.waiters - 1);
+					signal.removeEventListener("abort", onAbort);
+					resolve(token);
+				},
+				(err) => {
+					if (!active) return;
+					active = false;
+					entry.waiters = Math.max(0, entry.waiters - 1);
+					signal.removeEventListener("abort", onAbort);
+					reject(err);
+				},
+			);
+		});
 	};
 	exchange.evict = (refreshToken: string, fetchImplementation: typeof fetch): void => {
 		cachedByFetch.get(fetchImplementation)?.delete(refreshToken);

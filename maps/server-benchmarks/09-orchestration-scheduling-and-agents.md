@@ -30,6 +30,6 @@ Covers `packages/runner-orchestrator`, `packages/runtime` (`cloud-runner-*`, `cl
 
 | Benchmark | Baseline | After | Speedup | Source |
 | --- | --- | --- | --- | --- |
-| `mail_outbox_parallel_rejected` (`8` rejected claims) | `97.44 ms` | `1.10 ms` | **88.34x** | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `supabase/functions/mail-outbox/mail-outbox.ts` |
+| `mail_outbox_parallel_rejected` (`8` rejected claims) | `99.01 ms` | `0.99 ms` | **99.72x** | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `supabase/functions/mail-outbox/mail-outbox.ts` |
 | `cloud-action-review` progressive first poll | `2000 ms` | `200 ms` (`[200, 400, 800, 1500, 2000]`) | **10.0x** (1st poll) | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `packages/runtime/src/cloud-action-review.ts` |
 | `runner-orchestrator` `reconcileIntervalMs` / `DEFAULT_COMPANY_CONCURRENCY` | `2000 ms` / `4` | `500 ms` / `8` | `4x` reconcile cadence, `2x` company concurrency | `packages/runner-orchestrator/src/service.ts`, `orchestrator.ts` |

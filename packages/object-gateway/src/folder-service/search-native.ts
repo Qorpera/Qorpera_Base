@@ -816,6 +816,7 @@ export class NativeSearchWorker {
 						},
 						generation,
 					);
+					sent.catch(() => {});
 					inFlight.push(sent);
 					serving?.();
 					if (inFlight.length >= 8) {

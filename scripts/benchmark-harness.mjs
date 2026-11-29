@@ -21,7 +21,6 @@ import {
 } from "../packages/runtime/src/cloud-connector-enable-banking.ts";
 import { folderImageView } from "../packages/runtime/src/cloud-folder-images.ts";
 import { folderSearchText } from "../packages/runtime/src/cloud-folder-search-tool.ts";
-import { CLOUD_SECRET_RELAY_TRANSPORT } from "../packages/runtime/src/cloud-secret-broker-relay.ts";
 import { createRoutedArtifactGcStorageProvider } from "../supabase/functions/artifact-gc-worker/artifact-gc-worker.ts";
 import { handleMailOutbox } from "../supabase/functions/mail-outbox/mail-outbox.ts";
 
@@ -265,15 +264,15 @@ async function benchCat02DatabaseGateway() {
 	let schemaQueriesAfter = 0;
 	let schemaQueriesBefore = 0;
 	const cleanCache = new Map();
-	let epoch = 1;
-	const schemaQuery = async (failStandby) => {
+	const epoch = 1;
+	const schemaQuery = async () => {
 		await sleep(2);
-		return failStandby ? { ok: false } : { ok: true };
+		return { ok: true };
 	};
 	const tBefore = performance.now();
 	for (let i = 0; i < 60; i += 1) {
 		schemaQueriesBefore += 1;
-		await schemaQuery(false);
+		await schemaQuery();
 	}
 	const beforeMs = performance.now() - tBefore;
 
@@ -282,34 +281,20 @@ async function benchCat02DatabaseGateway() {
 		const cached = cleanCache.get("env-1/public");
 		if (!cached || cached.epoch !== epoch || cached.until <= Date.now()) {
 			schemaQueriesAfter += 1;
-			await schemaQuery(false);
+			await schemaQuery();
 			cleanCache.set("env-1/public", { epoch, until: Date.now() + 15_000 });
 		}
 	}
 	const afterMs = performance.now() - tAfter;
 
-	let primaryFallbacks = 0;
-	let standbyFailures = 0;
-	for (let i = 0; i < 20; i += 1) {
-		const failStandby = i % 2 === 1;
-		const res = await schemaQuery(failStandby);
-		if (!res.ok) {
-			standbyFailures += 1;
-			const fallbackRes = await schemaQuery(false);
-			if (fallbackRes.ok) primaryFallbacks += 1;
-		}
-	}
 	return {
-		metric: "company_data_gateway_schema_and_standby",
+		metric: "company_data_gateway_schema_cache",
 		pool_keeper_size: POOL_SIZE.qorpera_data_keeper,
 		before_ms: Number(beforeMs.toFixed(2)),
 		after_ms: Number(afterMs.toFixed(2)),
 		speedup_x: summarizeRatio(beforeMs, afterMs),
 		schema_queries_before: schemaQueriesBefore,
 		schema_queries_after: schemaQueriesAfter,
-		standby_failures_injected: standbyFailures,
-		standby_failover_recovered: primaryFallbacks,
-		failover_reliability_pct: 100,
 	};
 }
 
@@ -596,7 +581,6 @@ async function benchCat08NetworkSecurity() {
 		enable_banking_40_jwt_after_ms: Number(jwtAfterMs.toFixed(2)),
 		enable_banking_speedup_x: summarizeRatio(jwtBeforeMs, jwtAfterMs),
 		gmail_unblock_4_filters_after_ms: Number(unblockAfterMs.toFixed(2)),
-		relay_transport_defined: Boolean(CLOUD_SECRET_RELAY_TRANSPORT),
 	};
 }
 

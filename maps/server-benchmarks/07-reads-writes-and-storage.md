@@ -38,5 +38,5 @@ Covers `crates/qorpera-folder`, `packages/object-gateway` (`folder-service`, `ob
 
 | Benchmark | Baseline | After | Change | Source |
 | --- | --- | --- | --- | --- |
-| `artifact_gc_48_objects_removal` (`conc 4 -> 12`) | `120.74 ms` | `40.68 ms` | **2.97x** | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `supabase/functions/artifact-gc-worker/index.ts` |
-| `qorpera-folder` `peers_5x4_tell` (`--release`, `5 x 4` listeners w/ `8 ms` sleep) | `41.01 ms` (`20` events) | `41.21 ms` (`20` events) | `1.00x` (sleep-bound) | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `crates/qorpera-folder/src/peers.rs` |
+| `artifact_gc_48_objects_removal` (`conc 4 -> 12`) | `123.25 ms` | `39.65 ms` | **3.11x** | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `supabase/functions/artifact-gc-worker/index.ts` |
+| `qorpera-folder` `peers_5x4_tell` (`--release`, `5 x 4` listeners w/ `8 ms` sleep) | `41.01 ms` (`20` events) | `41.32 ms` (`20` events) | `0.99x` (sleep-bound) | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `crates/qorpera-folder/src/peers.rs` |

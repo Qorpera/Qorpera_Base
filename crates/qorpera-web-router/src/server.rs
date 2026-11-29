@@ -1792,7 +1792,7 @@ async fn handle_public(
                 .await
             {
                 Ok(conn) => Ok(conn),
-                Err(ProxyError::ConnectFailed(_)) => {
+                Err(ProxyError::ConnectRefused(_) | ProxyError::ConnectFailed(_)) => {
                     match resolve_stale_upstream(&state, deployment, &upstream, wake_deployment())
                         .await
                     {
@@ -1909,7 +1909,7 @@ async fn handle_public(
                 record_telemetry(res.status());
                 res
             }
-            Err(ProxyError::ConnectFailed(_)) => {
+            Err(ProxyError::ConnectRefused(_)) => {
                 if let Ok(new_upstream) =
                     resolve_stale_upstream(&state, deployment, &upstream, wake_deployment()).await
                 {
@@ -1984,7 +1984,7 @@ async fn handle_public(
                 "too many websocket connections",
             )
         }
-        Err(ProxyError::ConnectFailed(_)) => {
+        Err(ProxyError::ConnectRefused(_) | ProxyError::ConnectFailed(_)) => {
             if let Some((method, pq, headers)) = retry_meta {
                 if let Ok(new_upstream) =
                     resolve_stale_upstream(&state, deployment, &upstream, wake_deployment()).await

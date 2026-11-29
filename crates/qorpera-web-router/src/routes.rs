@@ -476,15 +476,21 @@ impl RouteTable {
             );
         }
         if !prev.upstream_overrides.is_empty() {
+            let active_dep_ids: HashSet<&str> = self
+                .sites_by_id
+                .values()
+                .filter(|site| !site.taken_down)
+                .flat_map(|site| {
+                    site.live_deployment
+                        .iter()
+                        .chain(site.preview_deployments.values())
+                        .map(|d| d.id.as_str())
+                })
+                .collect();
             for (dep_id, ov) in &prev.upstream_overrides {
-                let Some(site) = self.sites_by_id.values().find(|site| {
-                    !site.taken_down
-                        && (site.live_deployment.as_ref().is_some_and(|d| d.id == *dep_id)
-                            || site.preview_deployments.values().any(|d| d.id == *dep_id))
-                }) else {
+                if !active_dep_ids.contains(dep_id.as_str()) {
                     continue;
-                };
-                let _ = site;
+                }
                 let Some(next_snap_addr) = self
                     .deployment_snapshot_upstreams
                     .get(dep_id.as_str())
@@ -864,30 +870,32 @@ pub fn resolve_static_path<'a>(manifest: &'a SiteManifest, raw_path: &'a str) ->
     }
 
     if !manifest.redirects.is_empty() {
-        let matched = with_stack_prefix_or_suffix("/", normalized, "", |request_path| {
-            manifest
-                .redirects
-                .iter()
-                .find_map(|rule| match_redirect(rule, request_path).map(|target| (rule.status, target)))
-        });
-        if let Some((status, target)) = matched {
-            if matches!(status, 301 | 302 | 303 | 307 | 308) {
-                if let Some(safe_loc) = sanitize_redirect_location(&target) {
-                    return StaticResolution::Redirect {
-                        status,
-                        location: safe_loc,
-                    };
-                }
-            } else if status == 200 {
-                let rewritten = target.trim_start_matches('/');
-                if let Some((key, file)) = manifest.files.get_key_value(rewritten) {
-                    return StaticResolution::File {
-                        path: Cow::Borrowed(key.as_str()),
-                        file,
-                        status: 200,
-                    };
+        if let Some(res) = with_stack_prefix_or_suffix("/", normalized, "", |request_path| {
+            for rule in &manifest.redirects {
+                let Some(target) = match_redirect(rule, request_path) else {
+                    continue;
+                };
+                if matches!(rule.status, 301 | 302 | 303 | 307 | 308) {
+                    if let Some(safe_loc) = sanitize_redirect_location(&target) {
+                        return Some(StaticResolution::Redirect {
+                            status: rule.status,
+                            location: safe_loc,
+                        });
+                    }
+                } else if rule.status == 200 {
+                    let rewritten = target.trim_start_matches('/');
+                    if let Some((key, file)) = manifest.files.get_key_value(rewritten) {
+                        return Some(StaticResolution::File {
+                            path: Cow::Borrowed(key.as_str()),
+                            file,
+                            status: 200,
+                        });
+                    }
                 }
             }
+            None
+        }) {
+            return res;
         }
     }
 
@@ -1463,5 +1471,58 @@ mod tests {
         let next = site.deployment_for(HostScope::NextHost, None).unwrap();
         assert_eq!(next.deployment.id, "dep-1");
         assert!(next.db_version_id.is_none());
+    }
+
+    #[test]
+    fn resolve_static_path_falls_through_missing_rewrite_and_unsafe_redirect() {
+        let mut files = HashMap::new();
+        files.insert(
+            "index.html".to_string(),
+            ManifestFile {
+                sha256: "a".repeat(64),
+                bytes: 10,
+                content_type: "text/html".to_string(),
+            },
+        );
+        let manifest = SiteManifest {
+            files,
+            redirects: vec![
+                RedirectRule {
+                    from: "/app/*".to_string(),
+                    to: "/app/:splat.html".to_string(),
+                    status: 200,
+                },
+                RedirectRule {
+                    from: "/app/*".to_string(),
+                    to: "/index.html".to_string(),
+                    status: 200,
+                },
+                RedirectRule {
+                    from: "/go".to_string(),
+                    to: "//evil.example/phish".to_string(),
+                    status: 301,
+                },
+                RedirectRule {
+                    from: "/go".to_string(),
+                    to: "/safe".to_string(),
+                    status: 301,
+                },
+            ],
+            headers: Vec::new(),
+        };
+        match resolve_static_path(&manifest, "/app/dashboard") {
+            StaticResolution::File { path, status, .. } => {
+                assert_eq!(path.as_ref(), "index.html");
+                assert_eq!(status, 200);
+            }
+            other => panic!("expected SPA fallback file, got {other:?}"),
+        }
+        match resolve_static_path(&manifest, "/go") {
+            StaticResolution::Redirect { status, location } => {
+                assert_eq!(status, 301);
+                assert_eq!(location, "/safe");
+            }
+            other => panic!("expected safe fallback redirect, got {other:?}"),
+        }
     }
 }

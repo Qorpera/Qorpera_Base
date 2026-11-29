@@ -41,4 +41,4 @@ Covers `deploy/machine`, `deploy/screens-door`, `company-machine-host.ts`, `comp
 
 | Benchmark | Baseline | After | Change | Source |
 | --- | --- | --- | --- | --- |
-| `screenshot_resize_and_png_encode_1400x900` | `41.96 ms` (`1280x720` encode only) | `48.65 ms` (decode+resize `1120x720` + `encodePng(fast=true)`) | **0.86x** (`285,451 B`; `< 10x`, CDP/WebRTC still required) | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `packages/runtime/src/cloud-folder-images.ts` |
+| `screenshot_resize_and_png_encode_1400x900` | `50.32 ms` (`1280x720` encode only) | `48.44 ms` (decode+resize `1120x720` + `encodePng(fast=true)`) | **1.04x** (`285,451 B`; `< 10x`, CDP/WebRTC still required) | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `packages/runtime/src/cloud-folder-images.ts` |

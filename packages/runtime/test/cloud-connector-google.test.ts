@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import type { JsonValue } from "@qorpera/contracts";
 import {
 	createGmailConnectorAdapters,
+	createGoogleAccessTokenExchange,
 	createGoogleDriveConnectorAdapters,
 	GOOGLE_TOKEN_ORIGIN,
 } from "@qorpera/runtime/cloud-connector-google";
@@ -825,4 +826,37 @@ it("blocks and unblocks Gmail senders via Trash filters and trashes existing mai
 		},
 	});
 	expect(deletedFilters).toEqual(["flt1"]);
+});
+
+it("caches and deduplicates Google OAuth token exchanges and isolates sibling callers on abort", async () => {
+	let tokenFetches = 0;
+	let releaseFetch!: () => void;
+	const gate = new Promise<void>((resolve) => {
+		releaseFetch = resolve;
+	});
+	const fetchImpl: typeof fetch = async () => {
+		tokenFetches += 1;
+		await gate;
+		return Response.json({ access_token: `${accessToken}-${tokenFetches}`, expires_in: 3599, token_type: "Bearer" });
+	};
+	const exchange = createGoogleAccessTokenExchange(client);
+	const ac1 = new AbortController();
+	const ac2 = new AbortController();
+	const p1 = exchange(refreshToken, fetchImpl, ac1.signal);
+	const p2 = exchange(refreshToken, fetchImpl, ac2.signal);
+	await new Promise((resolve) => setTimeout(resolve, 10));
+	expect(tokenFetches).toBe(1);
+
+	ac1.abort(new Error("caller-1 aborted"));
+	await expect(p1).rejects.toThrow("caller-1 aborted");
+
+	releaseFetch();
+	const token2 = await p2;
+	expect(token2).toBe(`${accessToken}-1`);
+	expect(await exchange(refreshToken, fetchImpl, new AbortController().signal)).toBe(`${accessToken}-1`);
+	expect(tokenFetches).toBe(1);
+
+	exchange.evict(refreshToken, fetchImpl);
+	expect(await exchange(refreshToken, fetchImpl, new AbortController().signal)).toBe(`${accessToken}-2`);
+	expect(tokenFetches).toBe(2);
 });

@@ -57,6 +57,6 @@ All measured boot latencies, readiness poll budgets, DHCP/mount/container startu
 
 | Benchmark | Baseline | After | Speedup | Source |
 | --- | --- | --- | --- | --- |
-| `node_agent_parallel_health_and_switch_check` | `97.82 ms` | `24.61 ms` | **3.97x** | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `scripts/benchmark-harness.mjs` |
-| `qorpera-app-host` `bench_concurrent_lxd_start_and_keepalive` (`24` starts, `--release`) | `12.62 ms` (`p95 12.41 ms`) | `12.47 ms` (`p95 12.34 ms`) | **1.01x** (mock Unix socket) | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `crates/qorpera-app-host/tests/bench.rs` |
-| `qorpera-oci-init` DHCP & static IP path (code changes) | `600 ms x 3` timeout | Static IPv4 spec + BPF filter + monotonic `120/250/500 ms` + fast `DHCP_NAK` | Not live-LXD measured | `crates/qorpera-app-host/src/bin/qorpera-oci-init.rs` |
+| `node_agent_parallel_health_and_switch_check` | `97.63 ms` | `24.76 ms` | **3.94x** | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `scripts/benchmark-harness.mjs` |
+| `qorpera-app-host` `bench_concurrent_lxd_start_and_keepalive` (`24` starts, `--release`) | `12.62 ms` (`p95 12.41 ms`) | `12.51 ms` (`p95 12.35 ms`) | **1.01x** (mock Unix socket) | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `crates/qorpera-app-host/tests/bench.rs` |
+| `qorpera-oci-init` DHCP path (code changes) | `600 ms x 3` timeout | BPF filter + monotonic `120/250/500 ms` + fast `DHCP_NAK` fallback | Not live-LXD measured | `crates/qorpera-app-host/src/bin/qorpera-oci-init.rs` |

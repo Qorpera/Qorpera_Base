@@ -32,61 +32,6 @@ mod dhcp_proto {
     pub const DEFAULT_LEASE_TIME_SEC: u32 = 3600;
 
     #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct StaticNetSpec {
-        pub ip: Ipv4Addr,
-        pub mask: Ipv4Addr,
-        pub router: Option<Ipv4Addr>,
-        pub dns: Vec<Ipv4Addr>,
-    }
-
-    pub fn prefix_to_netmask(prefix: u8) -> Option<Ipv4Addr> {
-        if prefix > 32 {
-            return None;
-        }
-        let bits = if prefix == 0 {
-            0u32
-        } else {
-            u32::MAX.checked_shl(32 - prefix as u32).unwrap_or(0)
-        };
-        Some(Ipv4Addr::from(bits))
-    }
-
-    pub fn parse_static_net_spec(
-        ip_raw: Option<&str>,
-        prefix_raw: Option<&str>,
-        gw_raw: Option<&str>,
-        dns_raw: Option<&str>,
-    ) -> Option<StaticNetSpec> {
-        let ip = ip_raw?.trim().parse::<Ipv4Addr>().ok()?;
-        let prefix = match prefix_raw.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(v) => v.parse::<u8>().ok()?,
-            None => 24,
-        };
-        let mask = prefix_to_netmask(prefix)?;
-        let router = gw_raw
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .and_then(|s| s.parse::<Ipv4Addr>().ok());
-        let mut dns: Vec<Ipv4Addr> = dns_raw
-            .unwrap_or("")
-            .split(|c: char| c == ',' || c.is_whitespace())
-            .filter(|s| !s.is_empty())
-            .filter_map(|s| s.parse::<Ipv4Addr>().ok())
-            .collect();
-        if dns.is_empty() {
-            if let Some(gw) = router {
-                dns.push(gw);
-            }
-        }
-        Some(StaticNetSpec {
-            ip,
-            mask,
-            router,
-            dns,
-        })
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct ParsedDhcp {
         pub msg_type: u8,
         pub yiaddr: Ipv4Addr,
@@ -230,9 +175,8 @@ mod dhcp_proto {
 #[cfg(target_os = "linux")]
 mod linux_net {
     use super::dhcp_proto::{
-        build_dhcp_packet, parse_dhcp_reply, parse_static_net_spec, renewal_retry_sleep_secs,
-        renewal_sleep_secs, DEFAULT_LEASE_TIME_SEC, DHCP_ACK, DHCP_DISCOVER, DHCP_NAK,
-        DHCP_OFFER, DHCP_REQUEST,
+        build_dhcp_packet, parse_dhcp_reply, renewal_retry_sleep_secs, renewal_sleep_secs,
+        DEFAULT_LEASE_TIME_SEC, DHCP_ACK, DHCP_DISCOVER, DHCP_NAK, DHCP_OFFER, DHCP_REQUEST,
     };
     use std::fs;
     use std::mem;
@@ -737,23 +681,7 @@ mod linux_net {
         }
         let _ = bring_interface_up(sock_fd, "lo");
         if bring_interface_up(sock_fd, "eth0") {
-            let static_cfg = parse_static_net_spec(
-                std::env::var("QORPERA_STATIC_IPV4").ok().as_deref(),
-                std::env::var("QORPERA_STATIC_PREFIX").ok().as_deref(),
-                std::env::var("QORPERA_STATIC_GW").ok().as_deref(),
-                std::env::var("QORPERA_STATIC_DNS").ok().as_deref(),
-            );
-            if let Some(cfg) = static_cfg {
-                let lease = DhcpLease {
-                    ip: cfg.ip,
-                    mask: cfg.mask,
-                    router: cfg.router,
-                    server_id: None,
-                    dns: cfg.dns,
-                    lease_time_sec: DEFAULT_LEASE_TIME_SEC,
-                };
-                apply_lease(sock_fd, "eth0", &lease);
-            } else if let Some(mac) = get_mac(sock_fd, "eth0") {
+            if let Some(mac) = get_mac(sock_fd, "eth0") {
                 if let Some(lease) = obtain_dhcp_lease("eth0", mac) {
                     apply_lease(sock_fd, "eth0", &lease);
                     spawn_dhcp_renewer(mac, lease);
@@ -1113,26 +1041,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_static_net_spec_and_dhcp_nak() {
-        let spec = parse_static_net_spec(
-            Some("10.209.0.55"),
-            Some("24"),
-            Some("10.209.0.1"),
-            Some("1.1.1.1, 8.8.8.8"),
-        )
-        .unwrap();
-        assert_eq!(spec.ip, Ipv4Addr::new(10, 209, 0, 55));
-        assert_eq!(spec.mask, Ipv4Addr::new(255, 255, 255, 0));
-        assert_eq!(spec.router, Some(Ipv4Addr::new(10, 209, 0, 1)));
-        assert_eq!(
-            spec.dns,
-            vec![Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)]
-        );
-
-        let gw_fallback = parse_static_net_spec(Some("10.209.0.56"), None, Some("10.209.0.1"), None).unwrap();
-        assert_eq!(gw_fallback.dns, vec![Ipv4Addr::new(10, 209, 0, 1)]);
-        assert!(parse_static_net_spec(Some("10.209.0.56"), Some("33"), None, None).is_none());
-
+    fn parses_dhcp_nak_reply() {
         let xid: u32 = 0xdead_beef;
         let mut nak = [0u8; 300];
         nak[0] = 2;

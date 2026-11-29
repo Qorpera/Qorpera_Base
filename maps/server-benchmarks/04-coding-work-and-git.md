@@ -40,4 +40,4 @@ Covers `deploy/coding-machine`, `deploy/coding-worker`, `deploy/code-host`, `dep
 
 | Benchmark | Baseline | After | Speedup | Source |
 | --- | --- | --- | --- | --- |
-| `github_get_issue_parallel_vs_sequential` (`5 x 2` REST calls) | `153.98 ms` | `80.84 ms` | **1.90x** (2-call Amdahl ceiling) | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `packages/runtime/src/cloud-connector-github.ts` |
+| `github_get_issue_parallel_vs_sequential` (`5 x 2` REST calls) | `154.54 ms` | `81.45 ms` | **1.90x** (2-call Amdahl ceiling) | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `packages/runtime/src/cloud-connector-github.ts` |

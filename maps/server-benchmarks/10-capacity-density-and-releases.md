@@ -28,4 +28,4 @@ Covers node inventory/capacity/health, ZFS/disk floors, builder coexistence, tes
 
 | Benchmark | Value Measured | Scope | Source |
 | --- | --- | --- | --- |
-| `release_keys_and_16_signed_releases_verify` | `4.88 ms` (`1` key, `16` signed manifests) | Parallel async `lstat`/`readFile`/Ed25519 verify | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `packages/runner-orchestrator/src/runtime-node-releases.ts`, `deploy/node-agent/qorpera-node-agent.mjs` |
+| `release_keys_and_16_signed_releases_verify` | `5.19 ms` (`1` key, `16` signed manifests) | Parallel async `lstat`/`readFile`/Ed25519 verify | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `packages/runner-orchestrator/src/runtime-node-releases.ts`, `deploy/node-agent/qorpera-node-agent.mjs` |

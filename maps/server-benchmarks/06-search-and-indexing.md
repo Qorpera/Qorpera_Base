@@ -27,6 +27,6 @@ Covers `crates/qorpera-folder/src/search.rs`, `re.rs`, `packages/object-gateway/
 
 | Benchmark | Baseline | After | Speedup | Source |
 | --- | --- | --- | --- | --- |
-| `folder_search_text_fit_600_hits_x20` (TS binary fit) | `507.26 ms` | `16.19 ms` (`162` hits fit, `31,334 B`) | **31.33x** | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `packages/runtime/src/cloud-folder-search-tool.ts` |
-| `qorpera-folder` `sync_and_cold_search` (`200` x `8 KiB`, `--release`) | `6.61 ms` | `6.39 ms` | **1.03x** | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `crates/qorpera-folder/tests/bench.rs` |
-| `qorpera-folder` `warm_200_substr` / `warm_100_regex` (`--release`) | `70.53 ms` / `40.28 ms` | `75.44 ms` / `43.84 ms` | `0.94x` / `0.92x` (`MEDIUM_FILE_LIMIT = 1 MiB`) | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `crates/qorpera-folder/src/search.rs` |
+| `folder_search_text_fit_600_hits_x20` (TS binary fit) | `520.40 ms` | `16.09 ms` (`162` hits fit, `31,334 B`) | **32.34x** | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `packages/runtime/src/cloud-folder-search-tool.ts` |
+| `qorpera-folder` `sync_and_cold_search` (`200` x `8 KiB`, `--release`) | `6.61 ms` | `7.58 ms` | **0.87x** | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `crates/qorpera-folder/tests/bench.rs` |
+| `qorpera-folder` `warm_200_substr` / `warm_100_regex` (`--release`) | `70.53 ms` / `40.28 ms` | `76.33 ms` / `44.21 ms` | `0.92x` / `0.91x` (`MEDIUM_FILE_LIMIT = 1 MiB`) | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `crates/qorpera-folder/src/search.rs` |

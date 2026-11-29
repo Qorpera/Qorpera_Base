@@ -1069,62 +1069,63 @@ pub async fn gc_unused_oci_images(
     let _gc_serial = gc_run_lock.lock().await;
     let client = locks.lxd_client(socket_path);
 
-    let aliases_path = lxd_project_path_with_query("/1.0/images/aliases", project, "recursion=1");
-    let (a_status, a_env) =
-        lxd_json_request_with_client(&client, Method::GET, &aliases_path, None, LXD_CONTROL_TIMEOUT)
-            .await?;
-    if a_status.as_u16() >= 400 || a_env.kind == "error" {
-        return Err(format!("lxd_gc_aliases_error: {}", a_env.error));
-    }
-    let Some(alias_list) = a_env.metadata.as_array() else {
-        return Ok(0);
-    };
-
-    let inst_path = lxd_project_path_with_query("/1.0/instances", project, "recursion=1");
-    let (i_status, i_env) =
-        lxd_json_request_with_client(&client, Method::GET, &inst_path, None, LXD_CONTROL_TIMEOUT)
-            .await?;
-    if i_status.as_u16() >= 400 || i_env.kind == "error" {
-        return Err(format!("lxd_gc_instances_error: {}", i_env.error));
-    }
-
-    let mut referenced: HashSet<String> = HashSet::new();
-    if let Some(instances) = i_env.metadata.as_array() {
-        for inst in instances {
-            if let Some(fp) = inst
-                .get("config")
-                .and_then(|c| c.get("volatile.base_image"))
-                .and_then(|v| v.as_str())
-            {
-                if !fp.is_empty() {
-                    referenced.insert(fp.to_string());
-                }
-            }
-        }
-    }
-
-    let mut fp_to_aliases: HashMap<String, Vec<String>> = HashMap::new();
-    for entry in alias_list {
-        let Some(name) = entry.get("name").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let Some(target) = entry.get("target").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        if !name.starts_with("qoci-") || target.is_empty() {
-            continue;
-        }
-        fp_to_aliases
-            .entry(target.to_string())
-            .or_default()
-            .push(name.to_string());
-    }
-
     let mut deleted = 0usize;
     let mut pending_waits: Vec<String> = Vec::new();
     {
         let gc_rwlock = locks.gc_rwlock();
         let _gc_guard = gc_rwlock.write().await;
+
+        let aliases_path = lxd_project_path_with_query("/1.0/images/aliases", project, "recursion=1");
+        let (a_status, a_env) =
+            lxd_json_request_with_client(&client, Method::GET, &aliases_path, None, LXD_CONTROL_TIMEOUT)
+                .await?;
+        if a_status.as_u16() >= 400 || a_env.kind == "error" {
+            return Err(format!("lxd_gc_aliases_error: {}", a_env.error));
+        }
+        let Some(alias_list) = a_env.metadata.as_array() else {
+            return Ok(0);
+        };
+
+        let inst_path = lxd_project_path_with_query("/1.0/instances", project, "recursion=1");
+        let (i_status, i_env) =
+            lxd_json_request_with_client(&client, Method::GET, &inst_path, None, LXD_CONTROL_TIMEOUT)
+                .await?;
+        if i_status.as_u16() >= 400 || i_env.kind == "error" {
+            return Err(format!("lxd_gc_instances_error: {}", i_env.error));
+        }
+
+        let mut referenced: HashSet<String> = HashSet::new();
+        if let Some(instances) = i_env.metadata.as_array() {
+            for inst in instances {
+                if let Some(fp) = inst
+                    .get("config")
+                    .and_then(|c| c.get("volatile.base_image"))
+                    .and_then(|v| v.as_str())
+                {
+                    if !fp.is_empty() {
+                        referenced.insert(fp.to_string());
+                    }
+                }
+            }
+        }
+
+        let mut fp_to_aliases: HashMap<String, Vec<String>> = HashMap::new();
+        for entry in alias_list {
+            let Some(name) = entry.get("name").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Some(target) = entry.get("target").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if !name.starts_with("qoci-") || target.is_empty() {
+                continue;
+            }
+            fp_to_aliases
+                .entry(target.to_string())
+                .or_default()
+                .push(name.to_string());
+        }
+
         let in_flight = locks.active_aliases();
         let pinned = locks.pinned_set();
         for (fp, aliases) in fp_to_aliases {
@@ -2424,13 +2425,14 @@ pub async fn ensure_oci_image_imported(
     .await
     .map_err(|e| format!("oci_assemble_join_failed: {e}"))??;
 
-    let fp = lxd_upload_image_tar(&lxd_client, socket_path, project, &tar_path).await?;
     let pin = {
         let _gc_read = gc_rwlock.read().await;
+        let fp = lxd_upload_image_tar(&lxd_client, socket_path, project, &tar_path).await?;
         let pin = locks.pin_fingerprint(&fp);
         lxd_register_alias(&lxd_client, project, &lxd_alias, &fp).await?;
-        pin
+        (fp, pin)
     };
+    let (fp, pin) = pin;
     cleanup.remove_now().await;
     Ok((fp, pin))
 }

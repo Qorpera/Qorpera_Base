@@ -158,6 +158,7 @@ pub fn full_body(bytes: impl Into<Bytes>) -> BoxBody {
 
 #[derive(Debug, Clone)]
 pub enum ProxyError {
+    ConnectRefused(String),
     ConnectFailed(String),
     UpstreamFailed(String),
     Overloaded,
@@ -166,6 +167,7 @@ pub enum ProxyError {
 impl std::fmt::Display for ProxyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            ProxyError::ConnectRefused(e) => write!(f, "connect_refused: {e}"),
             ProxyError::ConnectFailed(e) => write!(f, "connect_failed: {e}"),
             ProxyError::UpstreamFailed(e) => write!(f, "upstream_failed: {e}"),
             ProxyError::Overloaded => write!(f, "ws_overloaded"),
@@ -200,7 +202,7 @@ impl PooledProxyClient {
 
 fn classify_client_error(err: hyper_util::client::legacy::Error) -> ProxyError {
     if err.is_connect() {
-        return ProxyError::ConnectFailed(err.to_string());
+        return ProxyError::ConnectRefused(err.to_string());
     }
     let mut cur: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(&err);
     for _ in 0..6 {
@@ -479,7 +481,12 @@ async fn send_wake_http(
                 return Ok(parsed.upstream_addr);
             }
             Err(err) => {
-                if attempt == 0 && matches!(classify_client_error(err), ProxyError::ConnectFailed(_)) {
+                if attempt == 0
+                    && matches!(
+                        classify_client_error(err),
+                        ProxyError::ConnectRefused(_) | ProxyError::ConnectFailed(_)
+                    )
+                {
                     continue;
                 }
                 return Err("app_host_request_failed".to_string());

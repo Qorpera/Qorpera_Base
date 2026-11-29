@@ -59,7 +59,7 @@ Production sets `cron.use_background_workers = off` (every tick forks a backend;
 
 ## Branch Measured Results (29 Nov 2026)
 
-| Benchmark | Baseline | After | Speedup / Reliability | Source |
+| Benchmark | Baseline | After | Speedup / Notes | Source |
 | --- | --- | --- | --- | --- |
-| `company_data_gateway_schema_and_standby` (`60` queries + `10` standby failures) | `126.15 ms` (`60` schema queries) | `2.11 ms` (`1` query) | **59.88x**; `10/10 = 100%` primary failover | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `deploy/company-data/gateway/gateway.mjs` |
-| `POOL_SIZE.qorpera_data_keeper` | `4` | `8` (`standbyHost`/`standbyPort` read routing + `30 s` size cache) | **2x** keeper pool | `deploy/company-data/gateway/gateway.mjs` |
+| `company_data_gateway_schema_cache` (`60` queries) | `123.90 ms` (`60` schema queries) | `2.10 ms` (`1` query) | **59.04x** (live PG 15s skip & epoch invalidation tested in `gateway.test.mjs`) | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `deploy/company-data/gateway/gateway.mjs` |
+| `POOL_SIZE.qorpera_data_keeper` | `4` | `8` (`30 s` `pg_database_size` cache verified in `gateway.test.mjs`) | **2x** keeper pool | `deploy/company-data/gateway/gateway.mjs` |

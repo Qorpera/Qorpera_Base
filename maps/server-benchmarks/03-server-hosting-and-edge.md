@@ -40,8 +40,8 @@ Covers `crates/qorpera-app-host`, `crates/qorpera-web-router`, `deploy/web-hosti
 
 | Benchmark | `origin/master` | After | Change | Source |
 | --- | --- | --- | --- | --- |
-| `qorpera-web-router` `routes_50k_static_lookups` | `5.43 ms` (`9.20M ops/s`) | `3.65 ms` (`13.71M ops/s`) | **1.49x** | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `crates/qorpera-web-router/tests/bench.rs` |
-| `qorpera-web-router` `get_640_encoded` | `0.96 ms` (`669k ops/s`) | `0.69 ms` (`924k ops/s`) | **1.38x** | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `crates/qorpera-web-router/tests/bench.rs` |
-| `qorpera-web-router` `put_64x16k` | `24.33 ms` (`p50 22.52 ms`) | `29.91 ms` (`p50 17.84 ms`) | `p50` **1.26x** (`total 0.81x`) | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `crates/qorpera-web-router/tests/bench.rs` |
-| `qorpera-web-router` `routes_apply_50x200_sites` | `28.03 ms` | `27.97 ms` | `1.00x` (lock-free `apply_prebuilt`) | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `crates/qorpera-web-router/src/routes.rs` |
-| `qorpera-app-host` `bench_concurrent_lxd_start_and_keepalive` (`24` starts) | `12.62 ms` | `12.47 ms` | `1.01x` (mock socket) | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `crates/qorpera-app-host/tests/bench.rs` |
+| `qorpera-web-router` `routes_50k_static_lookups` | `5.43 ms` (`9.20M ops/s`) | `3.73 ms` (`13.41M ops/s`) | **1.46x** | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `crates/qorpera-web-router/tests/bench.rs` |
+| `qorpera-web-router` `get_640_encoded` | `0.96 ms` (`669k ops/s`) | `0.65 ms` (`991k ops/s`) | **1.48x** | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `crates/qorpera-web-router/tests/bench.rs` |
+| `qorpera-web-router` `put_64x16k` | `24.33 ms` (`p50 22.52 ms`) | `33.69 ms` (`p50 19.59 ms`) | `p50` **1.15x** (`total 0.72x`) | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `crates/qorpera-web-router/tests/bench.rs` |
+| `qorpera-web-router` `routes_apply_50x200_sites` | `28.03 ms` | `27.79 ms` | `1.01x` (lock-free `apply_prebuilt`) | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `crates/qorpera-web-router/src/routes.rs` |
+| `qorpera-app-host` `bench_concurrent_lxd_start_and_keepalive` (`24` starts) | `12.62 ms` | `12.51 ms` | `1.01x` (mock socket) | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `crates/qorpera-app-host/tests/bench.rs` |

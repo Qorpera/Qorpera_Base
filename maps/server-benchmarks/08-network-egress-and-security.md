@@ -29,6 +29,6 @@ Covers `deploy/agent-exit`, `deploy/guest-guard`, `deploy/cloud-secret-broker`, 
 
 | Benchmark | Baseline | After | Speedup / Savings | Source |
 | --- | --- | --- | --- | --- |
-| Google OAuth singleflight TTL cache (`20` concurrent callers) | `20` exchanges (`5.57 ms`) | `1` exchange (`5.56 ms`) | **20x** fewer token calls | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `packages/runtime/src/cloud-connector-google.ts` |
-| EnableBanking cached RSA JWT signing (`40` calls) | `7.96 ms` | `2.25 ms` | **3.54x** | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `packages/runtime/src/cloud-connector-enable-banking.ts` |
-| Gmail unblock (`4` filters) & relay keepalive `HttpsAgent` | Sequential filter deletes; `agent: false` | `26.22 ms`; `RELAY_HTTPS_AGENT` keepAlive (`true`) | Verified active | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `packages/runtime/src/cloud-secret-broker-relay.ts` |
+| Google OAuth singleflight TTL cache (`20` concurrent callers) | `20` exchanges (`6.16 ms`) | `1` exchange (`6.17 ms`) | **20x** fewer token calls | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `packages/runtime/src/cloud-connector-google.ts` |
+| EnableBanking cached RSA JWT signing (`40` calls) | `7.90 ms` | `2.49 ms` | **3.17x** | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `packages/runtime/src/cloud-connector-enable-banking.ts` |
+| Gmail unblock (`4` filters) & relay transport | Sequential filter deletes | `25.86 ms` parallel; relay keeps `agent: false` per no-cap contract | Verified tested | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `packages/runtime/src/cloud-gmail-mailbox.ts` |

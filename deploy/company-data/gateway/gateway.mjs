@@ -1528,16 +1528,11 @@ export class Gateway {
 	 * session is a member of nothing and can switch to no other role. Each folder's logins have their own connections,
 	 * so a company with many folders can reach its database's connection limit with connections that only wait: then
 	 * the idle ones of its other logins are given back and the call tries again. */
-	#pool(database, user, door = user, { standby = false } = {}) {
+	#pool(database, user, door = user) {
 		const folderKind = FOLDER_LOGIN.exec(user)?.[1];
 		const testKind = folderKind ? null : TEST_ROLE_LOGIN.exec(user)?.[1] ?? null;
 		const kind = folderKind ?? (testKind ? `t${testKind}` : undefined);
-		const useStandby =
-			standby &&
-			(kind === "r" || kind === "tr") &&
-			typeof this.#store.standbyHost === "string" &&
-			this.#store.standbyHost.trim() !== "";
-		const key = `${door}${useStandby ? "@standby" : ""}@${database}`;
+		const key = `${door}@${database}`;
 		const currentPool = () => {
 			if (this.#closed) throw new Refusal(503, "The data store did not answer");
 			let entry = this.#pools.get(key);
@@ -1548,8 +1543,8 @@ export class Gateway {
 						? Math.max(1, Math.floor(baseMax / this.#workers))
 						: baseMax;
 				const pool = new pg.Pool({
-					host: useStandby ? this.#store.standbyHost.trim() : this.#store.host,
-					port: useStandby ? (this.#store.standbyPort ?? this.#store.port) : this.#store.port,
+					host: this.#store.host,
+					port: this.#store.port,
 					user,
 					password: this.#password(user),
 					database,
@@ -2168,31 +2163,16 @@ export class Gateway {
 	 * must be over, its wait for a connection included: with none free by then it is refused (the read role's
 	 * connections are few, and a call would else wait for one as long as the pool lets it), and the statement gets
 	 * what is left of the time. */
-	async #connectReader(ready, readRole, until) {
-		const hasStandby =
-			!ready.testSchema &&
-			typeof this.#store.standbyHost === "string" &&
-			this.#store.standbyHost.trim() !== "";
-		if (hasStandby) {
-			try {
-				const p = this.#pool(ready.database, readRole, readRole, { standby: true }).connect(until ?? undefined);
-				return await (until === null ? p : inTime(p, until));
-			} catch {
-			}
-		}
-		const connecting = this.#pool(ready.database, readRole).connect(until ?? undefined);
-		return await (until === null ? connecting : inTime(connecting, until)).catch((error) => {
-			throw storeProblem(error);
-		});
-	}
-
 	async #reading(ready, { ms = Number.POSITIVE_INFINITY, gone = null, agent = false, until = null, settings = "" }, work) {
 		const cap = agent ? this.#limits.agentMs : this.#limits.questionMs;
 		const maxRows = agent ? this.#limits.agentRows : this.#limits.questionRows;
 		const maxBytes = agent ? this.#limits.agentBytes : this.#limits.questionBytes;
 		const schema = ready.schema ?? ready.name;
 		const readRole = ready.testSchema ? ready.testSchema.readRole : `${ready.database}_r${ready.n}`;
-		const client = await this.#connectReader(ready, readRole, until);
+		const connecting = this.#pool(ready.database, readRole).connect(until ?? undefined);
+		const client = await (until === null ? connecting : inTime(connecting, until)).catch((error) => {
+			throw storeProblem(error);
+		});
 		const pid = client.processID;
 		if (agent) {
 			this.setAgentRead(pid, 1);
@@ -2254,7 +2234,10 @@ export class Gateway {
 		const maxBytes = agent ? this.#limits.agentBytes : this.#limits.questionBytes;
 		const schema = ready.schema ?? ready.name;
 		const readRole = ready.testSchema ? ready.testSchema.readRole : `${ready.database}_r${ready.n}`;
-		const client = await this.#connectReader(ready, readRole, until);
+		const connecting = this.#pool(ready.database, readRole).connect(until ?? undefined);
+		const client = await (until === null ? connecting : inTime(connecting, until)).catch((error) => {
+			throw storeProblem(error);
+		});
 		const pid = client.processID;
 		if (agent) {
 			this.setAgentRead(pid, 1);

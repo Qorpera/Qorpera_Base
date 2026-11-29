@@ -1493,40 +1493,37 @@ export class CloudGmailMailboxes {
 					database(),
 				);
 			try {
+				const runThreadBatch = async (threadIds: readonly string[], fn: (threadId: string) => Promise<void>) => {
+					for (let index = 0; index < threadIds.length; index += 6) {
+						await Promise.all(threadIds.slice(index, index + 6).map(fn));
+					}
+				};
 				await this.#withApi(claimed, signal, async (api) => {
 					switch (claimed.action) {
 						case "trash":
-							await Promise.all(claimed.gmailThreadIds.map((threadId) => api.trashThread(threadId, signal)));
+							await runThreadBatch(claimed.gmailThreadIds, (threadId) => api.trashThread(threadId, signal));
 							break;
 						case "untrash":
-							await Promise.all(claimed.gmailThreadIds.map((threadId) => api.untrashThread(threadId, signal)));
+							await runThreadBatch(claimed.gmailThreadIds, (threadId) => api.untrashThread(threadId, signal));
 							break;
 						case "archive":
-							await Promise.all(
-								claimed.gmailThreadIds.map((threadId) =>
-									api.modifyThread(threadId, { removeLabelIds: ["INBOX"] }, signal),
-								),
+							await runThreadBatch(claimed.gmailThreadIds, (threadId) =>
+								api.modifyThread(threadId, { removeLabelIds: ["INBOX"] }, signal),
 							);
 							break;
 						case "unarchive":
-							await Promise.all(
-								claimed.gmailThreadIds.map((threadId) =>
-									api.modifyThread(threadId, { addLabelIds: ["INBOX"], removeLabelIds: ["TRASH"] }, signal),
-								),
+							await runThreadBatch(claimed.gmailThreadIds, (threadId) =>
+								api.modifyThread(threadId, { addLabelIds: ["INBOX"], removeLabelIds: ["TRASH"] }, signal),
 							);
 							break;
 						case "star":
-							await Promise.all(
-								claimed.gmailThreadIds.map((threadId) =>
-									api.modifyThread(threadId, { addLabelIds: ["STARRED"] }, signal),
-								),
+							await runThreadBatch(claimed.gmailThreadIds, (threadId) =>
+								api.modifyThread(threadId, { addLabelIds: ["STARRED"] }, signal),
 							);
 							break;
 						case "unstar":
-							await Promise.all(
-								claimed.gmailThreadIds.map((threadId) =>
-									api.modifyThread(threadId, { removeLabelIds: ["STARRED"] }, signal),
-								),
+							await runThreadBatch(claimed.gmailThreadIds, (threadId) =>
+								api.modifyThread(threadId, { removeLabelIds: ["STARRED"] }, signal),
 							);
 							break;
 						case "block_sender":
