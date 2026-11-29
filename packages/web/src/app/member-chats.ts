@@ -10,7 +10,12 @@ import {
 	type MemberChatSummary,
 	type MemberContactPlacing,
 	type MemberMessage,
+	type MemberMessageImage,
+	type MemberMessageImageInput,
+	memberChatImageName,
 } from "../cloud/member-chats.ts";
+import { type SessionAttachmentProblem, sessionAttachmentProblem } from "../cloud/session-attachments.ts";
+import { pictureSha256 } from "../ui/picture-file.ts";
 import { t } from "../ui/preferences.ts";
 import { Store } from "./state.ts";
 
@@ -33,6 +38,8 @@ import { Store } from "./state.ts";
 export interface OutgoingMemberMessage {
 	readonly clientMessageId: string;
 	readonly text: string;
+	readonly files?: readonly File[];
+	readonly uploaded?: readonly string[];
 	readonly createdAt: string;
 	/** Why it was not sent. It stays until it is sent again or dropped. */
 	readonly failed?: string;
@@ -57,11 +64,13 @@ export interface MemberChatThread {
 	readonly theirReadSeq: number;
 	readonly outgoing: readonly OutgoingMemberMessage[];
 	readonly draft: string;
+	readonly attachments: readonly File[];
 	/** Why the last send or take-back did not go through, until the next one. */
 	readonly notice?: string;
 }
 
 export interface MemberChatsHost {
+	readonly profileId: string;
 	readonly userId: string;
 	calls(): MemberChatCalls;
 	/** This member is in the company with someone to write to, and the company is open here. */
@@ -89,7 +98,16 @@ const EMPTY: MemberChatThread = {
 	theirReadSeq: 0,
 	outgoing: [],
 	draft: "",
+	attachments: [],
 };
+
+export function memberChatAttachmentProblemText(problem: SessionAttachmentProblem): string {
+	return problem === "type"
+		? t("Choose PNG, JPEG, GIF or WebP images.")
+		: problem === "size"
+			? t("Choose up to 5 images totaling no more than 8 MiB.")
+			: t("Choose nonempty image files.");
+}
 
 /** How many reads one refresh of a chat may take to reach the oldest message shown (2,000 messages). Past that the
  * chat starts at what was read: it shows less, never a hole. */
@@ -399,22 +417,43 @@ export class MemberChats {
 		if (store.get().draft !== draft) store.set({ draft });
 	}
 
+	setAttachments(userId: string, attachments: readonly File[]): void {
+		const store = this.thread(userId);
+		const current = store.get().attachments;
+		if (current.length !== attachments.length || attachments.some((file, index) => file !== current[index])) {
+			store.set({ attachments: [...attachments] });
+		}
+	}
+
 	/** Sends the words to the member. The message shows at once; false when there was nothing to send. */
-	send(userId: string, text: string): boolean {
+	send(userId: string, text: string, files: readonly File[] = []): boolean {
 		const key = userId.toLowerCase();
 		const body = text.trim();
-		if (this.#stopped || !body || !this.#host.available()) return false;
+		if (this.#stopped || (!body && !files.length) || !this.#host.available()) return false;
 		const store = this.thread(key);
-		if (new TextEncoder().encode(body).length > MEMBER_MESSAGE_MAX_BYTES) {
+		if (body && new TextEncoder().encode(body).length > MEMBER_MESSAGE_MAX_BYTES) {
 			store.set({ notice: t("This message is too long to send. Send it in parts.") });
 			return false;
+		}
+		if (files.length) {
+			const problem = sessionAttachmentProblem(files);
+			if (problem) {
+				store.set({ notice: memberChatAttachmentProblemText(problem) });
+				return false;
+			}
 		}
 		const outgoing: OutgoingMemberMessage = {
 			clientMessageId: crypto.randomUUID(),
 			text: body,
+			...(files.length ? { files: [...files] } : {}),
 			createdAt: new Date().toISOString(),
 		};
-		store.set((thread) => ({ outgoing: [...thread.outgoing, outgoing], draft: "", notice: undefined }));
+		store.set((thread) => ({
+			outgoing: [...thread.outgoing, outgoing],
+			draft: "",
+			attachments: [],
+			notice: undefined,
+		}));
 		this.#deliver(key, outgoing.clientMessageId);
 		return true;
 	}
@@ -431,7 +470,13 @@ export class MemberChats {
 		store.set((thread) => ({
 			outgoing: thread.outgoing.map((item) =>
 				item.clientMessageId === clientMessageId
-					? { clientMessageId, text: item.text, createdAt: item.createdAt }
+					? {
+							clientMessageId,
+							text: item.text,
+							...(item.files ? { files: item.files } : {}),
+							...(item.uploaded ? { uploaded: item.uploaded } : {}),
+							createdAt: item.createdAt,
+						}
 					: item,
 			),
 		}));
@@ -440,9 +485,17 @@ export class MemberChats {
 
 	/** Drops a message that was not sent. */
 	discard(userId: string, clientMessageId: string): void {
-		this.thread(userId).set((thread) => ({
+		const store = this.thread(userId);
+		const removed = store.get().outgoing.find((item) => item.clientMessageId === clientMessageId && item.failed);
+		if (!removed) return;
+		store.set((thread) => ({
 			outgoing: thread.outgoing.filter((item) => item.clientMessageId !== clientMessageId || !item.failed),
 		}));
+		if (removed.uploaded?.length)
+			void this.#host
+				.calls()
+				.deleteImages?.(removed.uploaded)
+				.catch(() => {});
 	}
 
 	#deliver(key: string, clientMessageId: string): void {
@@ -451,7 +504,41 @@ export class MemberChats {
 			const outgoing = store.get().outgoing.find((item) => item.clientMessageId === clientMessageId);
 			if (this.#stopped || !outgoing || outgoing.failed || outgoing.sent) return;
 			try {
-				const message = await this.#host.calls().send(key, clientMessageId, outgoing.text);
+				const calls = this.#host.calls();
+				let images: MemberMessageImageInput[] | undefined;
+				if (outgoing.files?.length) {
+					if (!calls.uploadImage) throw new Error("Image upload is unavailable.");
+					const seen = new Set<string>();
+					const uploaded = new Set(outgoing.uploaded ?? []);
+					const inputs: MemberMessageImageInput[] = [];
+					for (const file of outgoing.files) {
+						const sha256 = await pictureSha256(file);
+						if (this.#stopped) return;
+						if (seen.has(sha256)) continue;
+						seen.add(sha256);
+						const objectName = memberChatImageName(
+							this.#host.profileId,
+							this.#host.userId,
+							clientMessageId,
+							sha256,
+							file.type,
+						);
+						if (!uploaded.has(objectName)) {
+							await calls.uploadImage(objectName, file);
+							if (this.#stopped) return;
+							uploaded.add(objectName);
+							const nextUploaded = [...uploaded];
+							store.set((thread) => ({
+								outgoing: thread.outgoing.map((item) =>
+									item.clientMessageId === clientMessageId ? { ...item, uploaded: nextUploaded } : item,
+								),
+							}));
+						}
+						inputs.push({ sha256, bytes: file.size, mediaType: file.type });
+					}
+					images = inputs;
+				}
+				const message = await calls.send(key, clientMessageId, outgoing.text, images);
 				if (this.#stopped) return;
 				store.set((thread) => {
 					// A read that came before this answer (a hint's) already reaches its place: it is among the messages
@@ -491,6 +578,11 @@ export class MemberChats {
 		const key = userId.toLowerCase();
 		const store = this.thread(key);
 		if (this.#stopped || !this.#host.available()) return;
+		const snapshot = store.get();
+		const target =
+			snapshot.messages.find((item) => item.id === messageId) ??
+			snapshot.outgoing.find((item) => item.sent?.id === messageId)?.sent;
+		const images = target?.images;
 		try {
 			const message = await this.#host.calls().remove(messageId);
 			if (this.#stopped) return;
@@ -502,9 +594,28 @@ export class MemberChats {
 				notice: undefined,
 			}));
 			this.#summarize(key, (chat) => (chat.last?.id === message.id ? { ...chat, last: message } : chat));
+			if (images?.length) {
+				void this.#host
+					.calls()
+					.deleteImages?.(images.map((item) => item.objectName))
+					.catch(() => {});
+			}
 		} catch {
 			if (!this.#stopped) store.set({ notice: t("Could not delete the message. Try again.") });
 		}
+	}
+
+	async downloadImage(image: MemberMessageImage, signal?: AbortSignal): Promise<Blob> {
+		signal?.throwIfAborted();
+		const download = this.#host.calls().downloadImage;
+		if (!download) throw new Error("Image download is unavailable.");
+		const blob = await download(image.objectName);
+		signal?.throwIfAborted();
+		if (blob.size !== image.bytes || (await pictureSha256(blob)) !== image.sha256) {
+			throw new Error("The image failed verification.");
+		}
+		signal?.throwIfAborted();
+		return new Blob([blob], { type: image.mediaType });
 	}
 
 	/** The open chat is in front of someone: what it shows is read. The rail's count goes at once; the cloud is told,
