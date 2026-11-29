@@ -3,7 +3,7 @@ import { SurfaceDialog } from "../../ui/dialog.ts";
 import { h, icon, personAvatar } from "../../ui/dom.ts";
 import { t } from "../../ui/preferences.ts";
 import { askedToPublish, type SurfacesStore, unpublishedChanges } from "../surfaces-store.ts";
-import { publishFailureText } from "./surface-door.ts";
+import { publishFailureDetail, publishFailureText } from "./surface-door.ts";
 import { surfaceTile } from "./surface-rail.ts";
 
 export function firstName(name: string): string {
@@ -78,6 +78,7 @@ export function openPublishSheet(store: SurfacesStore, initialSurface: SurfaceSu
 					surface.lastPublishError?.trim() ||
 					t("The last publish failed. Try again.")
 				: "";
+		const publishDetail = surface.publishStatus === "failed" ? publishFailureDetail(surface.lastPublishError) : null;
 		const beingFixed = Boolean(publishError) && surface.publishBeingFixed === true;
 
 		const renderKey = JSON.stringify([
@@ -87,6 +88,7 @@ export function openPublishSheet(store: SurfacesStore, initialSurface: SurfaceSu
 			merging,
 			surface.publishStatus ?? "",
 			publishError,
+			publishDetail ?? "",
 			beingFixed,
 			host,
 			look.kind,
@@ -323,6 +325,16 @@ export function openPublishSheet(store: SurfacesStore, initialSurface: SurfaceSu
 				),
 			),
 			...(publishError ? [h("p", { class: "surface-sheet-error", role: "alert" }, publishError)] : []),
+			...(publishDetail
+				? [
+						h(
+							"details",
+							{ class: "surface-sheet-error-details" },
+							h("summary", null, t("Details")),
+							h("pre", { class: "surface-sheet-error-pre" }, publishDetail),
+						),
+					]
+				: []),
 			...(beingFixed ? [h("p", { class: "surface-sheet-lead", role: "status" }, t("Being fixed"))] : []),
 			...(merging && !publishInProgress
 				? [h("p", { class: "surface-sheet-lead", role: "status" }, t("Waiting for changes to finish merging…"))]

@@ -977,6 +977,7 @@ function partsFor(company: CompanyController, redraw: () => void): RailParts {
 			(event) => {
 				if (!created.toolbar.isConnected) return;
 				pressClosesMenu =
+					Boolean(openMenu()?.el.isConnected) &&
 					companyButton.getAttribute("aria-expanded") === "true" &&
 					event.target instanceof Node &&
 					companyButton.contains(event.target);
@@ -2046,6 +2047,7 @@ export function renderRail(container: HTMLElement, company: CompanyController, c
 			(element) => element !== null,
 		),
 	);
+	surfaceRail?.revealActive();
 	if (shouldMeasure) parts.selection.move(parts.list);
 	parts.hover.settle();
 	parts.dockHover.settle();

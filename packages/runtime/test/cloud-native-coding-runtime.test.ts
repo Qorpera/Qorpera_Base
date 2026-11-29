@@ -6,7 +6,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CLAUDE_BOX_CODING_FOLDERS, CLAUDE_BOX_TOOLS, type ClaudeCodeBox } from "../src/cloud-claude-box.ts";
+import {
+	CLAUDE_BOX_CODING_FOLDERS,
+	CLAUDE_BOX_TOOLS,
+	type ClaudeCodeBox,
+	type ClaudeCodeBoxOptions,
+} from "../src/cloud-claude-box.ts";
 import type { ClaudeWorkerLogins } from "../src/cloud-claude-worker.ts";
 import type { CloudCodingCommandGateway } from "../src/cloud-coding-command-tools.ts";
 import { HttpCloudCodingControl } from "../src/cloud-coding-control.ts";
@@ -2904,7 +2909,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 			(f.turn.wake.payload as Record<string, unknown>).harness = "claude-code";
 			(f.turn.wake.payload as Record<string, unknown>).coding = { harness: "claude-code" };
 			const close = vi.fn().mockResolvedValue(undefined);
-			const launch = vi.fn(async () => ({
+			const launch = vi.fn(async (_options: ClaudeCodeBoxOptions) => ({
 				lines: (async function* () {
 					for (const line of lines) yield line;
 				})(),
@@ -3006,6 +3011,10 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 					unsubmitted.f.turn,
 				),
 			).rejects.toThrow("CODING_TURN_ENDED_WITHOUT_SUBMISSION");
+			expect(unsubmitted.launch).toHaveBeenCalledTimes(3);
+			expect(unsubmitted.launch.mock.calls[0]?.[0]?.resumeSessionId).toBeUndefined();
+			expect(unsubmitted.launch.mock.calls[1]?.[0]?.resumeSessionId).toBe("s-none");
+			expect(unsubmitted.launch.mock.calls[2]?.[0]?.resumeSessionId).toBe("s-none");
 
 			const mismatch = makeClaudeFixture(validLogins());
 			(mismatch.f.turn.wake.payload as Record<string, unknown>).coding = { harness: "codex" };
@@ -3129,6 +3138,190 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 			expect(postSubmitChannelError).toBeInstanceOf(Error);
 			expect((postSubmitChannelError as Error).message).toBe("CODING_COMMAND_AFTER_SUBMISSION");
 			expect(runCloudNativeRunToolSession).not.toHaveBeenCalled();
+		} finally {
+			await rm(parent, { recursive: true, force: true });
+		}
+	});
+
+	it("resumes a warm Claude coding session in place when a turn ends without submission", async () => {
+		const parent = await mkdtemp(join(tmpdir(), "qcc-recover-"));
+		const identityRoot = join(parent, "id");
+		await mkdir(identityRoot, { mode: 0o700 });
+		try {
+			const f = fixture();
+			f.coding.harness = "claude-code";
+			f.coding.model = "claude-opus-5-5";
+			(f.coding as Record<string, unknown>).claude = { model: "claude-opus-5-5", effort: "high" };
+			(f.turn.wake.payload as Record<string, unknown>).harness = "claude-code";
+			(f.turn.wake.payload as Record<string, unknown>).coding = { harness: "claude-code" };
+			const logins: ClaudeWorkerLogins = {
+				open: vi.fn().mockResolvedValue({
+					claudeLoginId: randomUUID(),
+					version: 1,
+					envelopeSha256: "f".repeat(64),
+					files: new Map([[".credentials.json", Buffer.from("{}")]]),
+					fileSha256: {},
+				}),
+			};
+			const loginFolders: string[] = [];
+			const mcpSockets: string[] = [];
+			const resumeIds: (string | undefined)[] = [];
+			const prompts: string[] = [];
+			const closeCounts: number[] = [];
+			let attempt = 0;
+			const launch = vi.fn(async (options) => {
+				const currentAttempt = attempt;
+				attempt += 1;
+				loginFolders.push("folder" in options.login ? options.login.folder : "");
+				mcpSockets.push(options.mcp?.socketPath ?? "");
+				resumeIds.push(options.resumeSessionId);
+				prompts.push(options.prompt);
+				let closed = 0;
+				let finishExit!: (code: number) => void;
+				const exited = new Promise<number>((resolve) => {
+					finishExit = resolve;
+				});
+				const close = vi.fn(async () => {
+					closed += 1;
+					closeCounts[currentAttempt] = closed;
+					finishExit(0);
+				});
+				return {
+					lines: (async function* () {
+						yield JSON.stringify({
+							type: "system",
+							subtype: "init",
+							session_id: "claude-rec-1",
+							model: "claude-opus-5-5",
+							tools: [...CLAUDE_BOX_TOOLS, "mcp__qorpera__coding_finish", "mcp__qorpera__coding_ask"],
+						});
+						if (currentAttempt === 0) {
+							yield JSON.stringify({
+								type: "result",
+								subtype: "success",
+								is_error: false,
+								result: "Finished edits without submitting.",
+							});
+							finishExit(0);
+							return;
+						}
+						const sock = connect(options.mcp?.socketPath ?? "");
+						await new Promise<void>((resolve, reject) => {
+							sock.once("connect", resolve);
+							sock.once("error", reject);
+						});
+						const replyText = await new Promise<string>((resolve, reject) => {
+							let buffer = "";
+							sock.on("data", (chunk) => {
+								buffer += chunk.toString("utf8");
+								const newline = buffer.indexOf("\n");
+								if (newline >= 0) resolve(buffer.slice(0, newline));
+							});
+							sock.once("error", reject);
+							sock.write(
+								`${JSON.stringify({
+									jsonrpc: "2.0",
+									id: 2,
+									method: "tools/call",
+									params: {
+										name: "coding_finish",
+										arguments: {
+											operationKey: "rec-fin-1",
+											summary: "Submitted on warm resume.",
+											headSha: "c".repeat(40),
+										},
+									},
+								})}\n`,
+							);
+						});
+						sock.destroy();
+						const reply = JSON.parse(replyText) as { result: { isError: boolean } };
+						expect(reply.result.isError).toBe(false);
+						yield JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "Done." });
+					})(),
+					exited,
+					stderr: () => "",
+					overflowed: () => false,
+					shell: {} as ClaudeCodeBox["shell"],
+					close,
+				} satisfies ClaudeCodeBox;
+			});
+			const runtime = new CloudNativeCodingRuntime({
+				control: f.control,
+				gateway: f.gatewayFactory,
+				command: ["/pinned/codex"],
+				binarySha256: CLOUD_RUNTIME_NATIVE_BINARY_SHA256,
+				claude: {
+					channel: () => ({ open: vi.fn() }),
+					logins,
+					launch,
+				},
+			});
+			const out = await runtime.execute(f.request, identityRoot, f.context.signal, f.turn);
+			expect(launch).toHaveBeenCalledTimes(2);
+			expect(resumeIds).toEqual([undefined, "claude-rec-1"]);
+			expect(loginFolders[0]).toBeTruthy();
+			expect(loginFolders[1]).toBe(loginFolders[0]);
+			expect(mcpSockets[0]).toBeTruthy();
+			expect(mcpSockets[1]).toBe(mcpSockets[0]);
+			expect(closeCounts[0]).toBeGreaterThanOrEqual(1);
+			expect(prompts[1]).toContain("coding_finish");
+			expect(prompts[1]).toContain("Do not repeat completed work.");
+			expect(prompts[1]).not.toContain("This is the last turn of this run");
+			expect(out.providerSessionId).toContain("claude-rec-1");
+			expect(f.coding.submission).toMatchObject({ kind: "finish", headSha: "c".repeat(40), state: "submitted" });
+			expect(existsSync(loginFolders[0]!)).toBe(false);
+			expect(existsSync(mcpSockets[0]!)).toBe(false);
+
+			const fFail = fixture();
+			fFail.coding.harness = "claude-code";
+			fFail.coding.model = "claude-opus-5-5";
+			(fFail.coding as Record<string, unknown>).claude = { model: "claude-opus-5-5", effort: "high" };
+			(fFail.turn.wake.payload as Record<string, unknown>).harness = "claude-code";
+			(fFail.turn.wake.payload as Record<string, unknown>).coding = { harness: "claude-code" };
+			let failAttempt = 0;
+			const failingLaunch = vi.fn(async () => {
+				failAttempt += 1;
+				if (failAttempt === 2) throw new Error("EEXIST: scratch busy");
+				return {
+					lines: (async function* () {
+						yield JSON.stringify({
+							type: "system",
+							subtype: "init",
+							session_id: "claude-rec-fail",
+							model: "claude-opus-5-5",
+							tools: [...CLAUDE_BOX_TOOLS, "mcp__qorpera__coding_finish", "mcp__qorpera__coding_ask"],
+						});
+						yield JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "No submit." });
+					})(),
+					exited: Promise.resolve(0),
+					stderr: () => "",
+					overflowed: () => false,
+					shell: {} as ClaudeCodeBox["shell"],
+					close: vi.fn().mockResolvedValue(undefined),
+				} satisfies ClaudeCodeBox;
+			});
+			const failingRuntime = new CloudNativeCodingRuntime({
+				control: fFail.control,
+				gateway: fFail.gatewayFactory,
+				command: ["/pinned/codex"],
+				binarySha256: CLOUD_RUNTIME_NATIVE_BINARY_SHA256,
+				claude: {
+					channel: () => ({ open: vi.fn() }),
+					logins,
+					launch: failingLaunch,
+				},
+			});
+			let caught: unknown;
+			try {
+				await failingRuntime.execute(fFail.request, identityRoot, fFail.context.signal, fFail.turn);
+			} catch (error) {
+				caught = error;
+			}
+			expect(caught).toBeInstanceOf(Error);
+			expect((caught as Error).message).toBe("CODING_TURN_ENDED_WITHOUT_SUBMISSION");
+			expect((caught as Error).cause).toBeInstanceOf(Error);
+			expect(((caught as Error).cause as Error).message).toContain("CODING_CLAUDE_BOX_FAILED:");
 		} finally {
 			await rm(parent, { recursive: true, force: true });
 		}

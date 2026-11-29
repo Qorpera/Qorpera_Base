@@ -799,3 +799,23 @@ it("sets CLAUDE_CODE_TMPDIR when tmpDir is provided and rejects unsafe tmpDir pa
 		}),
 	).toThrow("Invalid Claude tmpDir");
 });
+
+it("passes --resume when resumeSessionId is valid and rejects unsafe session ids", () => {
+	expect(claudeBoxArguments({ resumeSessionId: "sess_abc-123.4" }).slice(-2)).toEqual(["--resume", "sess_abc-123.4"]);
+	const inv = claudeBoxInvocation({
+		...base,
+		login: { folder: `${scratch}/login` },
+		resumeSessionId: "sess-42",
+	});
+	expect(inv.args.slice(-2)).toEqual(["--resume", "sess-42"]);
+	for (const bad of ["", "-flag", "--settings", "a b", "a/b", "a".repeat(129)]) {
+		expect(() => claudeBoxArguments({ resumeSessionId: bad })).toThrow("Invalid Claude resume session");
+		expect(() =>
+			claudeBoxInvocation({
+				...base,
+				login: { folder: `${scratch}/login` },
+				resumeSessionId: bad,
+			}),
+		).toThrow("Invalid Claude resume session");
+	}
+});

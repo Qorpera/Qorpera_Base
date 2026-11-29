@@ -23,6 +23,7 @@ import { confirmDialog, h, icon, linkHref, setLinkHref } from "../../ui/dom.ts";
 import { matchesKey } from "../../ui/keys.ts";
 import { nameDialog } from "../../ui/name-dialog.ts";
 import { presentationLocale, t } from "../../ui/preferences.ts";
+import { uiScale } from "../../ui/scale.ts";
 import {
 	type SurfaceFigureId,
 	type SurfaceFigurePaint,
@@ -348,6 +349,11 @@ export class SurfaceRail {
 	readonly #savingFigures = new Map<string, SurfaceFigureId>();
 	#hoveredFigure: { readonly surfaceId: string; readonly figure: SurfaceFigureId } | undefined;
 	#activeSlug: string | undefined;
+	#pendingRevealSlug: string | undefined;
+	#railObserver: ResizeObserver | undefined;
+	#observedScroll: HTMLElement | undefined;
+	#observedDock: HTMLElement | undefined;
+	#lastVisibleSpan = 0;
 	#shown: readonly unknown[] | undefined;
 	#arranged: ArrangedRail<SurfaceSummary> = { loose: [], sections: [] };
 
@@ -374,6 +380,7 @@ export class SurfaceRail {
 		this.el.addEventListener("contextmenu", (event) => this.#menu(event), { signal });
 		pressToOpenMenu(this.el, signal, (event) => this.#menu(event));
 		this.el.addEventListener("keydown", (event) => this.#keydown(event), { signal });
+		signal.addEventListener("abort", () => this.#stopRailObserver(), { once: true });
 	}
 
 	canDrag(itemId: string): boolean {
@@ -725,10 +732,12 @@ export class SurfaceRail {
 			}
 			if (this.#activeSlug !== activeSlug) {
 				this.#activeSlug = activeSlug;
+				this.#pendingRevealSlug = activeSlug;
 				for (const entry of this.#rows.values()) {
 					setRowActive(entry.el, entry.el.dataset.surfaceSlug === activeSlug);
 				}
 			}
+			this.revealActive();
 			return;
 		}
 		const looks = state.surfaceLooks;
@@ -825,11 +834,122 @@ export class SurfaceRail {
 		for (const id of [...this.#groups.keys()]) if (!zones.has(id)) this.#groups.delete(id);
 		for (const id of [...this.#rows.keys()]) if (!seenActive.has(id)) this.#rows.delete(id);
 		for (const id of [...this.#proposedRows.keys()]) if (!seenProposed.has(id)) this.#proposedRows.delete(id);
+		if (activeSlug !== this.#activeSlug) this.#pendingRevealSlug = activeSlug;
 		reconcileChildren(this.el, [loose, ...sections]);
 		this.el.hidden = this.#arranged.loose.length + proposed.length + this.#arranged.sections.length === 0;
 		this.#crew.settle();
 		this.#shown = deps;
 		this.#activeSlug = activeSlug;
+		this.revealActive();
+	}
+
+	revealActive(): void {
+		this.#syncRailObserver();
+		if (this.#pendingRevealSlug) this.#revealActiveRow();
+	}
+
+	#revealActiveRow(): void {
+		const slug = this.#pendingRevealSlug;
+		if (!slug) return;
+		const scroll = this.el.closest<HTMLElement>(".rail-scroll");
+		const active = [...this.#rows.values()].find((entry) => entry.el.dataset.surfaceSlug === slug)?.el;
+		if (!scroll || !active) return;
+		this.#pendingRevealSlug = undefined;
+		const dock = scroll.querySelector<HTMLElement>(":scope > .rail-dock") ?? undefined;
+		const dockRect = dock?.getBoundingClientRect();
+		this.#lastVisibleSpan = this.#visibleSpan(scroll, dock);
+		if (scroll.scrollHeight <= scroll.clientHeight) return;
+		const scrollRect = scroll.getBoundingClientRect();
+		const rowRect = active.getBoundingClientRect();
+		const scale = uiScale();
+		const visibleBottom =
+			dockRect && dockRect.height > 0 ? Math.min(scrollRect.bottom, dockRect.top) : scrollRect.bottom;
+		const visibleTop = scrollRect.top + 16 * scale;
+		const margin = 8 * scale;
+		const maxScroll = scroll.scrollHeight - scroll.clientHeight;
+		if (rowRect.bottom + margin > visibleBottom) {
+			scroll.scrollTop = Math.min(maxScroll, scroll.scrollTop + rowRect.bottom + margin - visibleBottom);
+		} else if (rowRect.top - margin < visibleTop) {
+			scroll.scrollTop = Math.max(0, scroll.scrollTop - (visibleTop - (rowRect.top - margin)));
+		}
+	}
+
+	#visibleSpan(scroll: HTMLElement, dock: HTMLElement | undefined): number {
+		const dockRect = dock?.getBoundingClientRect();
+		const dockHeight = dockRect && dockRect.height > 0 ? dockRect.height : 0;
+		return Math.max(0, scroll.getBoundingClientRect().height - dockHeight);
+	}
+
+	#observeRailElements(scroll: HTMLElement, dock: HTMLElement | undefined): void {
+		this.#railObserver?.disconnect();
+		this.#railObserver = undefined;
+		if (typeof ResizeObserver === "undefined") return;
+		this.#railObserver = new ResizeObserver(() => this.#handleRailResize());
+		this.#railObserver.observe(scroll);
+		if (dock) this.#railObserver.observe(dock);
+	}
+
+	#stopRailObserver(): void {
+		this.#railObserver?.disconnect();
+		this.#railObserver = undefined;
+		this.#observedScroll = undefined;
+		this.#observedDock = undefined;
+		this.#lastVisibleSpan = 0;
+	}
+
+	#syncRailObserver(): void {
+		const scroll = this.el.closest<HTMLElement>(".rail-scroll") ?? undefined;
+		const dock = scroll?.querySelector<HTMLElement>(":scope > .rail-dock") ?? undefined;
+		if (!scroll) {
+			this.#stopRailObserver();
+			return;
+		}
+		if (scroll !== this.#observedScroll) {
+			this.#observedScroll = scroll;
+			this.#observedDock = dock;
+			this.#lastVisibleSpan = this.#visibleSpan(scroll, dock);
+			this.#observeRailElements(scroll, dock);
+			return;
+		}
+		if (dock === this.#observedDock) return;
+		this.#observedDock = dock;
+		this.#observeRailElements(scroll, dock);
+		this.#handleRailResize();
+	}
+
+	#handleRailResize(): void {
+		const scroll = this.#observedScroll;
+		if (!scroll || !scroll.isConnected) return;
+		const dock = this.#observedDock?.isConnected ? this.#observedDock : undefined;
+		const scrollRect = scroll.getBoundingClientRect();
+		const dockRect = dock?.getBoundingClientRect();
+		const dockHeight = dockRect && dockRect.height > 0 ? dockRect.height : 0;
+		const nextSpan = Math.max(0, scrollRect.height - dockHeight);
+		const prevSpan = this.#lastVisibleSpan;
+		this.#lastVisibleSpan = nextSpan;
+		if (
+			nextSpan >= prevSpan - 0.5 ||
+			!this.#activeSlug ||
+			this.#pendingRevealSlug ||
+			scroll.scrollHeight <= scroll.clientHeight
+		) {
+			return;
+		}
+		const active = [...this.#rows.values()].find((entry) => entry.el.dataset.surfaceSlug === this.#activeSlug)?.el;
+		if (!active) return;
+		const rowRect = active.getBoundingClientRect();
+		const scale = uiScale();
+		const margin = 8 * scale;
+		const visibleTop = scrollRect.top + 16 * scale;
+		const prevVisibleBottom = scrollRect.top + prevSpan;
+		if (rowRect.top >= prevVisibleBottom || rowRect.bottom <= visibleTop) return;
+		const visibleBottom = dockHeight > 0 ? Math.min(scrollRect.bottom, dockRect!.top) : scrollRect.bottom;
+		if (rowRect.bottom + margin <= visibleBottom) return;
+		const maxPush = Math.max(0, rowRect.top - margin - visibleTop);
+		const needed = Math.min(maxPush, rowRect.bottom + margin - visibleBottom);
+		if (needed > 0) {
+			scroll.scrollTop = Math.min(scroll.scrollHeight - scroll.clientHeight, scroll.scrollTop + needed);
+		}
 	}
 
 	#click(event: MouseEvent): void {

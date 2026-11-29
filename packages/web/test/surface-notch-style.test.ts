@@ -43,6 +43,32 @@ describe("surface notch track spacing", () => {
 		).toContain("margin-left: 6px");
 	});
 
+	it("compacts pill address, toggles, and dividers at medium container widths before the 40em breakpoint", () => {
+		const medium = containerBlock("max-width: 56em");
+		expect(declarations(".surface-pill > .surface-pill-address", medium)).toContain("max-width: 150px");
+		expect(declarations(".surface-pill-divider", medium)).toContain("margin: 0 8px");
+		expect(declarations(".surface-toggle > button", medium)).toContain("padding: 0 11px");
+		expect(declarations(".surface-pill:where(:has(> .surface-publish)) > .surface-pill-address", medium)).toContain(
+			"max-width: 112px",
+		);
+		expect(
+			declarations(":where(.surface-pill:has(> .surface-publish)) > .surface-toggle > button", medium),
+		).toContain("padding: 0 9px");
+		expect(declarations(".surface-pill:where(:has(> .surface-publish)) .surface-publish-main", medium)).toContain(
+			"padding: 0 7px",
+		);
+		const narrow = containerBlock("max-width: 40em");
+		expect(declarations(".surface-pill:where(:has(> .surface-publish)) > .surface-pill-address", narrow)).toContain(
+			"max-width: 112px",
+		);
+		expect(
+			declarations(":where(.surface-pill:has(> .surface-publish)) > .surface-toggle > button", narrow),
+		).toContain("padding: 0 9px");
+		expect(surfacesCss.indexOf("@container (max-width: 56em)")).toBeLessThan(
+			surfacesCss.indexOf("@container (max-width: 40em)"),
+		);
+	});
+
 	it("tightens Publish and Hide-panels divider margins at narrow container widths without overlap", () => {
 		const narrow = containerBlock("max-width: 40em");
 		expect(
@@ -122,5 +148,18 @@ describe("surface notch track spacing", () => {
 		expect(declarations(".surface-bar.is-phone-stacked.is-phone-tight > .surface-phone-corner.is-end")).toContain(
 			"grid-row: 3",
 		);
+	});
+
+	it("wraps long hostnames and change text inside the publish confirmation sheet without horizontal overflow", () => {
+		const headingSub = declarations(".surface-publish-heading p");
+		expect(headingSub).toContain("overflow-wrap: anywhere");
+		expect(headingSub).not.toContain("white-space: nowrap");
+		expect(declarations(".surface-publish-body")).toContain("grid-template-columns: minmax(0, 1fr)");
+		const list = declarations(".surface-publish-changes");
+		expect(list).toContain("grid-template-columns: minmax(0, 1fr)");
+		expect(list).toContain("overflow-x: hidden");
+		expect(declarations(".surface-publish-change")).toContain("grid-template-columns: minmax(0, 1fr)");
+		expect(declarations(".surface-publish-change-top strong")).toContain("overflow-wrap: anywhere");
+		expect(declarations(".surface-publish-change p")).toContain("overflow-wrap: anywhere");
 	});
 });

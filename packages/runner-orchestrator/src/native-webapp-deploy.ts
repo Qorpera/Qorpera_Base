@@ -544,6 +544,7 @@ export async function buildAppImageWithScript(
 				PATH: process.env.PATH ?? "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
 				...(input.dockerfile ? { QORPERA_DOCKERFILE: input.dockerfile } : {}),
 				QORPERA_APP_PORT: String(input.port),
+				QORPERA_BUILDAH_CACHE_SCOPE: input.target.companyId,
 			},
 		}),
 	);
@@ -559,16 +560,39 @@ export async function buildAppImageWithScript(
 	};
 }
 
-const defaultAppHostFetch: AppHostFetch = async (url, init) =>
-	withTimeoutScope(init.signal, 30_000, async (bounded) => {
-		const res = await fetch(url, {
-			method: init.method,
-			headers: init.headers,
-			body: init.body,
-			signal: bounded,
+export const APP_HOST_CONTROL_TIMEOUT_MS = 30_000;
+export const APP_HOST_DEPLOY_TIMEOUT_MS = 180_000;
+
+export function createRepoBuildSerializer(): <T>(repoKey: string, fn: () => Promise<T>) => Promise<T> {
+	const tails = new Map<string, Promise<unknown>>();
+	return <T>(repoKey: string, fn: () => Promise<T>): Promise<T> => {
+		const prev = tails.get(repoKey) ?? Promise.resolve();
+		const next = prev.catch(() => undefined).then(fn);
+		const tail = next
+			.catch(() => undefined)
+			.finally(() => {
+				if (tails.get(repoKey) === tail) tails.delete(repoKey);
+			});
+		tails.set(repoKey, tail);
+		return next;
+	};
+}
+
+function createDefaultAppHostFetch(timeoutMs: number): AppHostFetch {
+	return async (url, init) =>
+		withTimeoutScope(init.signal, timeoutMs, async (bounded) => {
+			const res = await fetch(url, {
+				method: init.method,
+				headers: init.headers,
+				body: init.body,
+				signal: bounded,
+			});
+			return { status: res.status, body: await res.text() };
 		});
-		return { status: res.status, body: await res.text() };
-	});
+}
+
+const defaultAppHostFetch: AppHostFetch = createDefaultAppHostFetch(APP_HOST_CONTROL_TIMEOUT_MS);
+const defaultAppHostDeployFetch: AppHostFetch = createDefaultAppHostFetch(APP_HOST_DEPLOY_TIMEOUT_MS);
 
 export async function emitHostedAppUnhealthy(
 	control: CodeChangeRecordsOptions["control"],
@@ -624,7 +648,7 @@ export async function triggerBlueGreenAppDeploy(options: {
 	readonly signal?: AbortSignal;
 }): Promise<{ upstreamAddr: string }> {
 	const base = options.appHostInternalUrl.replace(/\/+$/, "");
-	const fetchImpl = options.fetchImpl ?? defaultAppHostFetch;
+	const fetchImpl = options.fetchImpl ?? defaultAppHostDeployFetch;
 	try {
 		const res = await fetchImpl(`${base}/_internal/apps/deploy`, {
 			method: "POST",

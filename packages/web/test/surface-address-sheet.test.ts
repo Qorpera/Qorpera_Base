@@ -29,7 +29,7 @@ function mount(
 	manage = true,
 	hooks: Pick<
 		SurfaceAddressSetup,
-		"beforePublic" | "publicChanged" | "slugChanged" | "codeSource" | "runtimeConfig"
+		"beforePublic" | "publicChanged" | "slugChanged" | "codeSource" | "runtimeConfig" | "autoPublish"
 	> = {},
 	liveUrl = LIVE_URL,
 ) {
@@ -1334,8 +1334,25 @@ describe("editing the platform subdomain", () => {
 			};
 		});
 
+		const createSecret = vi.fn(
+			async (input: { readonly name: string; readonly value: string; readonly purpose: string }) => {
+				runtimeState = {
+					...runtimeState,
+					availableSecrets: [
+						...runtimeState.availableSecrets,
+						{
+							secretId: "66666666-6666-4666-8666-666666666666",
+							name: input.name,
+							purpose: input.purpose,
+							version: 1,
+						},
+					],
+				};
+			},
+		);
+
 		const { address } = mount({ entry: { isPublic: true, domains: [] } }, true, {
-			runtimeConfig: () => ({ load, saveConfig, grantSecret, revokeGrant }),
+			runtimeConfig: () => ({ load, saveConfig, grantSecret, revokeGrant, createSecret }),
 		});
 		await settle();
 		address.open();
@@ -1346,6 +1363,7 @@ describe("editing the platform subdomain", () => {
 		runtimeRow.click();
 		await settle();
 		expect(title()).toBe("Environment & secrets");
+		expect(sheet().querySelector(".surface-address-runtime-mode-pill")?.textContent).toBe("Server app");
 		expect(load).toHaveBeenCalledTimes(1);
 
 		sheet().querySelector<HTMLButtonElement>('[data-key="runtime-add-env"]')!.click();
@@ -1406,6 +1424,198 @@ describe("editing the platform subdomain", () => {
 		await settle();
 		expect(revokeGrant).toHaveBeenCalledWith(grantId);
 		expect(sheet().textContent).toContain("No secrets granted to this app yet.");
+
+		sheet().querySelector<HTMLButtonElement>('[data-key="runtime-toggle-new-secret"]')!.click();
+		const newName = sheet().querySelector<HTMLInputElement>('[data-key="runtime-new-secret-name"]')!;
+		const newValue = sheet().querySelector<HTMLInputElement>('[data-key="runtime-new-secret-value"]')!;
+		newName.value = "resend_api_key";
+		newValue.value = "short";
+		newName.closest("form")!.dispatchEvent(new SubmitEvent("submit", { bubbles: true, cancelable: true }));
+		expect(problem()).toBe("Enter at least 8 characters for a secret value.");
+		expect(createSecret).not.toHaveBeenCalled();
+
+		newValue.value = "re_live_1234567890";
+		newName.closest("form")!.dispatchEvent(new SubmitEvent("submit", { bubbles: true, cancelable: true }));
+		await settle();
+		expect(createSecret).toHaveBeenCalledWith(
+			{ name: "RESEND_API_KEY", value: "re_live_1234567890", purpose: "App secret" },
+			expect.any(AbortSignal),
+		);
+		expect(grantSecret).toHaveBeenLastCalledWith({
+			secretId: "66666666-6666-4666-8666-666666666666",
+			siteId: HOSTED_SITE,
+			scope: "runtime",
+			targetEnv: "dev",
+		});
+		expect(newValue.value).toBe("");
+
+		sheet().querySelector<HTMLButtonElement>('[data-key="runtime-toggle-new-secret"]')!.click();
+		createSecret.mockRejectedValueOnce(refusal("duplicate key", "23505"));
+		const dupName = sheet().querySelector<HTMLInputElement>('[data-key="runtime-new-secret-name"]')!;
+		const dupValue = sheet().querySelector<HTMLInputElement>('[data-key="runtime-new-secret-value"]')!;
+		dupName.value = "STRIPE_SECRET_KEY";
+		dupValue.value = "sk_live_duplicate_123";
+		dupName.closest("form")!.dispatchEvent(new SubmitEvent("submit", { bubbles: true, cancelable: true }));
+		await settle();
+		expect(problem()).toBe("A secret with that name already exists. Select it from the list to grant it.");
+		expect(sheet().querySelector('[data-key="runtime-new-secret-name"]')).not.toBeNull();
+
+		createSecret.mockImplementationOnce(async (input) => {
+			runtimeState = {
+				...runtimeState,
+				availableSecrets: [
+					...runtimeState.availableSecrets,
+					{
+						secretId: "77777777-7777-4777-8777-777777777777",
+						name: input.name,
+						purpose: input.purpose,
+						version: 1,
+					},
+				],
+			};
+		});
+		grantSecret.mockRejectedValueOnce(new Error("transient grant error"));
+		dupName.value = "POSTMARK_TOKEN";
+		dupValue.value = "pm_live_1234567890";
+		dupName.closest("form")!.dispatchEvent(new SubmitEvent("submit", { bubbles: true, cancelable: true }));
+		await settle();
+		expect(dupValue.value).toBe("");
+		expect(problem()).toBe("Saved, but it could not be granted automatically. Select it from the list to grant it.");
+		expect(sheet().querySelector('[data-key="runtime-new-secret-name"]')).toBeNull();
+		const selectOptions = [
+			...sheet().querySelectorAll<HTMLOptionElement>('[data-key="runtime-secret-select"] option'),
+		].map((opt) => opt.textContent);
+		expect(selectOptions.some((text) => text?.includes("POSTMARK_TOKEN"))).toBe(true);
+
+		document.body.replaceChildren();
+		let autoPublishOn = true;
+		let autoPublishBusy = false;
+		const toggleAutoPublish = vi.fn(() => {
+			autoPublishOn = !autoPublishOn;
+		});
+		let dbList: readonly string[] | undefined;
+		let resolveDbRefresh: (() => void) | undefined;
+		const refreshDatabases = vi.fn(
+			() =>
+				new Promise<void>((resolve) => {
+					resolveDbRefresh = () => {
+						dbList = ["studio", "crm"];
+						resolve();
+					};
+				}),
+		);
+		let chipHidden = false;
+		const domainMount = mount({ entry: { isPublic: true, domains: [] } }, true, {
+			codeSource: () => ({
+				repositoryKey: "surfaces/web-app",
+				repositorySubpath: null,
+				defaultBranch: "main",
+				listRepositories: vi.fn(async () => []),
+				save: vi.fn(async () => true),
+			}),
+			runtimeConfig: () => ({
+				load,
+				saveConfig,
+				grantSecret,
+				revokeGrant,
+				availableDatabases: () => dbList,
+				refreshDatabases,
+			}),
+			autoPublish: () => ({
+				enabled: autoPublishOn,
+				busy: autoPublishBusy,
+				toggle: toggleAutoPublish,
+			}),
+		});
+		await settle();
+		const container = document.querySelector<HTMLElement>(".surface-canvas")!;
+		let chipBtn = h("button", { type: "button", class: "workbench-repo-chip" }, "surfaces/web-app");
+		container.append(chipBtn);
+		const rect = (left: number, top: number, width: number, height: number): DOMRect =>
+			({
+				left,
+				top,
+				right: left + width,
+				bottom: top + height,
+				width,
+				height,
+				x: left,
+				y: top,
+				toJSON: () => ({}),
+			}) as DOMRect;
+		vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+			if (this === container) return rect(0, 0, 1000, 800);
+			if (this.classList.contains("workbench-repo-chip")) {
+				return chipHidden ? rect(0, 0, 0, 0) : rect(360, 10, 140, 28);
+			}
+			if (this.classList.contains("surface-pill-address")) return rect(120, 10, 160, 30);
+			return rect(0, 0, 0, 0);
+		});
+		Object.defineProperty(sheet(), "offsetWidth", { configurable: true, value: 316 });
+
+		const staleChip = chipBtn;
+		chipBtn = h("button", { type: "button", class: "workbench-repo-chip" }, "surfaces/web-app");
+		staleChip.replaceWith(chipBtn);
+		domainMount.address.openSource(false, staleChip);
+		await settle();
+		expect(title()).toBe("Code source");
+		expect(sheet().style.left).toBe("354px");
+
+		chipHidden = true;
+		domainMount.address.openSource(false, chipBtn);
+		domainMount.address.openSource(false, chipBtn);
+		await settle();
+		expect(sheet().classList.contains("is-placed")).toBe(true);
+		expect(sheet().style.left).toBe("114px");
+		chipHidden = false;
+
+		domainMount.address.close();
+		domainMount.address.open();
+		await settle();
+		expect(sheet().style.left).toBe("114px");
+		const autoSwitch = sheet().querySelector<HTMLButtonElement>('[data-key="auto-publish"]')!;
+		expect(autoSwitch.getAttribute("role")).toBe("switch");
+		expect(autoSwitch.getAttribute("aria-checked")).toBe("true");
+		autoSwitch.click();
+		expect(toggleAutoPublish).toHaveBeenCalledTimes(1);
+		domainMount.address.sync(true, domainMount.target, LIVE_URL);
+		expect(sheet().querySelector('[data-key="auto-publish"]')?.getAttribute("aria-checked")).toBe("false");
+		autoPublishBusy = true;
+		domainMount.address.sync(true, domainMount.target, LIVE_URL);
+		expect(sheet().querySelector<HTMLButtonElement>('[data-key="auto-publish"]')?.disabled).toBe(true);
+		autoPublishBusy = false;
+
+		sheet().querySelector<HTMLButtonElement>('[data-key="runtime-config"]')!.click();
+		await settle();
+		expect(refreshDatabases).toHaveBeenCalledTimes(1);
+		expect(sheet().querySelector('[data-db-pick="studio"]')).toBeNull();
+		resolveDbRefresh!();
+		await settle();
+		const studioPick = sheet().querySelector<HTMLButtonElement>('[data-db-pick="studio"]')!;
+		expect(studioPick.textContent).toBe("studio");
+		studioPick.click();
+		expect(sheet().querySelector<HTMLInputElement>('[data-key="runtime-db"]')?.value).toBe("studio");
+		expect(studioPick.classList.contains("is-selected")).toBe(true);
+		dbList = [];
+		sheet().querySelector<HTMLInputElement>('[data-key="runtime-db"]')!.value = "";
+		domainMount.address.sync(true, domainMount.target, LIVE_URL);
+		expect(sheet().textContent).toContain("No company databases exist yet.");
+		back();
+
+		domainMount.address.openSource(false, chipBtn);
+		await settle();
+		expect(sheet().style.left).toBe("354px");
+
+		back();
+		press("Use your own domain");
+		const connectBtn = sheet().querySelector<HTMLButtonElement>('[data-key="connect"]')!;
+		expect(connectBtn.disabled).toBe(true);
+		field()!.value = "example.com";
+		field()!.dispatchEvent(new Event("input", { bubbles: true }));
+		expect(connectBtn.disabled).toBe(false);
+		field()!.value = "   ";
+		field()!.dispatchEvent(new Event("input", { bubbles: true }));
+		expect(connectBtn.disabled).toBe(true);
 
 		document.body.replaceChildren();
 		runtimeState = { ...runtimeState, canManage: false };

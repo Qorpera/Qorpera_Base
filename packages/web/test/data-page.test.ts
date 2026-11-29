@@ -510,7 +510,8 @@ describe("find and linked rows (app/views/data.ts)", () => {
 			expect.anything(),
 		);
 		expect(texts(container, ".data-row-open")).toEqual(["Gazelle"]);
-		expect(container.querySelector(".data-foot")?.textContent).toContain("1 rows");
+		expect(container.querySelector(".data-foot")?.textContent).toContain("1 row");
+		expect(container.querySelector(".data-foot")?.textContent).not.toContain("1 rows");
 		expect(container.querySelector<HTMLInputElement>(".data-find-input")).toBe(field);
 
 		field!.value = "zzz";

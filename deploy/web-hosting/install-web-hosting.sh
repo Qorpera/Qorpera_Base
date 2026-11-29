@@ -24,22 +24,84 @@ if ! id -u qorpera-apphost >/dev/null 2>&1; then
 	useradd --system --no-create-home --shell /usr/sbin/nologin --groups lxd qorpera-apphost
 fi
 if ! id -u caddy >/dev/null 2>&1; then
-	useradd --system --no-create-home --shell /usr/sbin/nologin caddy
+	if ! getent group caddy >/dev/null 2>&1; then
+		groupadd --system --gid 20050 caddy 2>/dev/null || groupadd --system caddy
+	fi
+	useradd --system --uid 20050 --gid caddy --no-create-home --shell /usr/sbin/nologin caddy 2>/dev/null \
+		|| useradd --system --gid caddy --no-create-home --shell /usr/sbin/nologin caddy
+fi
+CADDY_UID="$(id -u caddy 2>/dev/null || true)"
+if [ -n "$CADDY_UID" ] && [ "$CADDY_UID" != "20050" ]; then
+	echo "Warning: existing caddy user has UID ${CADDY_UID} (expected 20050 for shared NAS certs)." >&2
 fi
 usermod -aG qorpera-web caddy
 
 install -d -m 0755 /etc/qorpera-web
 install -d -m 0750 -o qorpera-web -g qorpera-web /var/lib/qorpera-web-blobs 2>/dev/null || install -d -m 0755 /var/lib/qorpera-web-blobs
 install -d -m 0750 -o caddy -g caddy /var/lib/qorpera-web-certs 2>/dev/null || install -d -m 0755 /var/lib/qorpera-web-certs
+install -d -m 0750 -o qorpera-web -g qorpera-web /var/lib/qorpera-web-registry 2>/dev/null || install -d -m 0755 /var/lib/qorpera-web-registry
 install -d -m 0755 /usr/local/libexec/qorpera-web-hosting
 
 install -m 0755 "$BIN_DIR/qorpera-web-router" /usr/local/bin/qorpera-web-router
 install -m 0755 "$BIN_DIR/qorpera-app-host" /usr/local/bin/qorpera-app-host
+if [ -x "$BIN_DIR/qorpera-oci-init" ]; then
+	install -m 0755 "$BIN_DIR/qorpera-oci-init" /usr/local/libexec/qorpera-web-hosting/qorpera-oci-init
+fi
 if [ -x "$BIN_DIR/caddy" ]; then
 	install -m 0755 "$BIN_DIR/caddy" /usr/bin/caddy
 fi
 install -m 0755 "$KIT_DIR/builder-railpack.sh" /usr/local/libexec/qorpera-web-hosting/builder-railpack.sh
 install -m 0644 "$KIT_DIR/Caddyfile" /etc/qorpera-web/Caddyfile
+if [ -f "$KIT_DIR/registry-config.yml" ]; then
+	install -m 0644 "$KIT_DIR/registry-config.yml" /etc/qorpera-web/registry-config.yml
+fi
+if [ ! -f /etc/qorpera-web/registry.htpasswd ]; then
+	REG_PASS=""
+	if command -v openssl >/dev/null 2>&1; then
+		REG_PASS="$(openssl rand -hex 24)"
+	fi
+	if [ -n "$REG_PASS" ] && command -v htpasswd >/dev/null 2>&1; then
+		(
+			umask 077
+			printf '%s\n' "$REG_PASS" | htpasswd -Bci /etc/qorpera-web/registry.htpasswd qorpera-web-builder >/dev/null
+			printf 'qorpera-web-builder:%s\n' "$REG_PASS" >/etc/qorpera-web/registry-pull.auth
+			printf 'qorpera-web-builder:%s\n' "$REG_PASS" >/etc/qorpera-web/registry-push.auth
+		)
+	elif [ -n "$REG_PASS" ] && command -v python3 >/dev/null 2>&1 && python3 -c 'import bcrypt' >/dev/null 2>&1; then
+		(
+			umask 077
+			REG_PASS="$REG_PASS" python3 -c '
+import bcrypt, os
+pw_s = os.environ["REG_PASS"]
+h = bcrypt.hashpw(pw_s.encode(), bcrypt.gensalt(rounds=10)).decode()
+with open("/etc/qorpera-web/registry.htpasswd", "w") as f:
+    f.write(f"qorpera-web-builder:{h}\n")
+with open("/etc/qorpera-web/registry-pull.auth", "w") as f:
+    f.write(f"qorpera-web-builder:{pw_s}\n")
+with open("/etc/qorpera-web/registry-push.auth", "w") as f:
+    f.write(f"qorpera-web-builder:{pw_s}\n")
+'
+		)
+	else
+		echo "Error: /etc/qorpera-web/registry.htpasswd missing and openssl plus htpasswd or python3-bcrypt are required." >&2
+		exit 1
+	fi
+fi
+if [ -f /etc/qorpera-web/registry.htpasswd ]; then
+	chown root:qorpera-web /etc/qorpera-web/registry.htpasswd
+	chmod 0640 /etc/qorpera-web/registry.htpasswd
+fi
+if [ -f /etc/qorpera-web/registry-pull.auth ]; then
+	chown qorpera-apphost:qorpera-apphost /etc/qorpera-web/registry-pull.auth
+	chmod 0400 /etc/qorpera-web/registry-pull.auth
+fi
+if [ -f /etc/qorpera-web/registry-push.auth ] && id -u qorpera-coding-executor >/dev/null 2>&1; then
+	chown qorpera-coding-executor:qorpera-coding-executor /etc/qorpera-web/registry-push.auth
+	chmod 0400 /etc/qorpera-web/registry-push.auth
+fi
+if ! command -v docker-registry >/dev/null 2>&1; then
+	echo "Warning: /usr/bin/docker-registry not found; install package docker-registry before starting qorpera-web-registry." >&2
+fi
 install -m 0644 "$KIT_DIR/nftables-edge.nft" /etc/qorpera-web/nftables-edge.nft
 if [ -f /etc/qorpera-web/company-data-egress.conf ]; then
 	DATA_ENDPOINTS=""
@@ -77,6 +139,13 @@ fi
 install -m 0644 "$KIT_DIR/qorpera-web-router.service" /etc/systemd/system/qorpera-web-router.service
 install -m 0644 "$KIT_DIR/qorpera-app-host.service" /etc/systemd/system/qorpera-app-host.service
 install -m 0644 "$KIT_DIR/qorpera-web-caddy.service" /etc/systemd/system/qorpera-web-caddy.service
+if [ -f "$KIT_DIR/qorpera-web-registry.service" ]; then
+	install -m 0644 "$KIT_DIR/qorpera-web-registry.service" /etc/systemd/system/qorpera-web-registry.service
+fi
+if [ -f "$KIT_DIR/qorpera-coding-executor-web-hosting.conf" ]; then
+	install -d -m 0755 /etc/systemd/system/qorpera-coding-executor.service.d
+	install -m 0644 "$KIT_DIR/qorpera-coding-executor-web-hosting.conf" /etc/systemd/system/qorpera-coding-executor.service.d/96-web-hosting-buildah.conf
+fi
 
 if [ ! -f /etc/qorpera-web/edge.env ]; then
 	LAN_IP="$(ip -4 -o addr show scope global | awk '$2 != "tailscale0" && $2 !~ /^(docker|lxd|qweb|qorpera|qdb|br-|veth)/ {sub(/\/.*/, "", $4); print $4; exit}' || true)"
@@ -113,7 +182,10 @@ if command -v lxc >/dev/null 2>&1; then
 			-c features.storage.volumes=true \
 			-c restricted=true \
 			-c restricted.containers.nesting=block \
-			-c restricted.containers.privilege=unprivileged
+			-c restricted.containers.privilege=unprivileged \
+			-c restricted.devices.proxy=allow
+	else
+		lxc project set qorpera-web-apps restricted.devices.proxy=allow
 	fi
 	if ! lxc --project qorpera-web-apps profile show qorpera-web-apps-egress >/dev/null 2>&1; then
 		lxc --project qorpera-web-apps profile create qorpera-web-apps-egress
@@ -144,5 +216,5 @@ Next steps:
      - qorpera-web-database-url
   2. Apply firewall rules: nft -f /etc/qorpera-web/nftables-edge.nft
   3. Enable and start services:
-     systemctl enable --now qorpera-web-router qorpera-app-host qorpera-web-caddy
+     systemctl enable --now qorpera-web-registry qorpera-web-router qorpera-app-host qorpera-web-caddy
 EOF

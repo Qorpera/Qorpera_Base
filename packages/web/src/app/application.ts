@@ -4,12 +4,18 @@ import {
 	surfaceFolderRoots,
 } from "@qorpera/cloud-client/surface-folder-files";
 import { CloudSurfacesClient } from "@qorpera/cloud-client/surfaces";
-import { inferSurfaceKind, type StudioBinaryRef, type SurfaceSummary } from "@qorpera/contracts";
+import {
+	inferSurfaceKind,
+	isSurfaceLinkedDatabaseName,
+	type StudioBinaryRef,
+	type SurfaceSummary,
+} from "@qorpera/contracts";
 import type { User } from "@supabase/supabase-js";
 import { withAbortScopes } from "../cloud/abort-scope.ts";
 import { CloudApi } from "../cloud/api.ts";
 import { forgetChatGptPlanSignIn, takeChatGptPlanReturn } from "../cloud/chatgpt-plan-sign-in.ts";
 import { type Cloud, CloudRpcError, describeError, translateCloudErrors } from "../cloud/client.ts";
+import { createWebCodingEnvironment } from "../cloud/coding-environment.ts";
 import { createWebCompanyAgents } from "../cloud/company-agents.ts";
 import { WebCompanyFiles } from "../cloud/company-files.ts";
 import { askCompanyNumbers } from "../cloud/company-numbers.ts";
@@ -346,6 +352,13 @@ function cardAppOf(apps: readonly CompanyApp[] | undefined, name: string): Inter
 				cover: manifest.cover ? `${found.path}/${manifest.cover}` : null,
 			}
 		: undefined;
+}
+
+export function linkedCompanyDatabaseNames(
+	data: { readonly databases: readonly { readonly database: string }[] } | null | undefined,
+): readonly string[] | undefined {
+	if (!data) return undefined;
+	return data.databases.map((db) => db.database).filter((name) => isSurfaceLinkedDatabaseName(name));
 }
 
 export function mountApplication(
@@ -1230,6 +1243,19 @@ export function mountApplication(
 		agentNotes = undefined;
 		sidePanel = undefined;
 		appPage?.dispose();
+		for (const el of [
+			appPage?.el,
+			siteView?.el,
+			whatsNewPage?.el,
+			newProgramPage?.view.el,
+			surfaceView?.view.el,
+			conceptsView?.el,
+			conversation?.el,
+			memberChat?.view.el,
+			newConversation?.el,
+		]) {
+			if (el?.parentElement === main) el.remove();
+		}
 		appPage = undefined;
 		appReturn = undefined;
 		siteView?.view.dispose();
@@ -1385,26 +1411,32 @@ export function mountApplication(
 	}
 
 	async function ensureCompany(profileId: string): Promise<CompanyController | undefined> {
-		if (company?.profile.profileId === profileId) return company;
+		if (company?.profile.profileId === profileId) {
+			if (!company.signal.aborted || company.store.get().accessLost) return company;
+			teardownCompany();
+		}
 		const warm = warmCompanyFor(profileId);
 		if (warm) {
-			parkCompany();
 			warmCompanies.delete(profileId);
-			const latest = profiles.find((item) => item.profileId === profileId);
-			if (latest && JSON.stringify(latest) !== JSON.stringify(warm.profile)) {
-				warm.store.set({ profile: latest });
+			parkCompany();
+			if (!warm.signal.aborted && !warm.store.get().accessLost) {
+				const latest = profiles.find((item) => item.profileId === profileId);
+				if (latest && JSON.stringify(latest) !== JSON.stringify(warm.profile)) {
+					warm.store.set({ profile: latest });
+				}
+				company = warm;
+				companyActiveAbort = new AbortController();
+				computerPanels = createComputerPanels(warm, warm.profile, warm.userId);
+				unsubscribeCompany = warm.store.subscribe(() => render());
+				warm.resume();
+				surfacesStoreOf(warm)?.resume();
+				appQuestions.get(warm)?.resume();
+				appData.get(warm)?.resume();
+				appNumbers.get(warm)?.resume();
+				logos.resumeIdentity(profileId);
+				return warm;
 			}
-			company = warm;
-			companyActiveAbort = new AbortController();
-			computerPanels = createComputerPanels(warm, warm.profile, warm.userId);
-			unsubscribeCompany = warm.store.subscribe(() => render());
-			warm.resume();
-			surfacesStoreOf(warm)?.resume();
-			appQuestions.get(warm)?.resume();
-			appData.get(warm)?.resume();
-			appNumbers.get(warm)?.resume();
-			logos.resumeIdentity(profileId);
-			return warm;
+			warm.stop();
 		}
 		if (pendingCompany?.profileId === profileId && pendingCompany.revision === routeRevision) {
 			if (!profiles.some((item) => item.profileId === profileId)) return pendingCompany.promise;
@@ -2782,7 +2814,10 @@ export function mountApplication(
 							return client;
 						},
 						(described) => {
-							if (companyDatabases === databases) controller.store.set({ companyData: described });
+							if (companyDatabases === databases) {
+								controller.store.set({ companyData: described });
+								if (surfaceView?.company === controller) surfaceView.view.update();
+							}
 						},
 						controller.signal,
 					)
@@ -3921,6 +3956,13 @@ export function mountApplication(
 								return site ? { siteId: site.id, client: siteHosting } : undefined;
 							},
 							managesSites,
+							createCompanySecret: (input, signal) =>
+								createWebCodingEnvironment(cloud, controller.profile, controller.userId).capture(
+									{ ownerKind: "company", name: input.name, value: input.value, purpose: input.purpose },
+									signal,
+								),
+							availableDatabases: () => linkedCompanyDatabaseNames(controller.store.get().companyData),
+							refreshDatabases: () => companyDatabases?.refresh(),
 							canWrite: () => controller.store.get().team?.capabilities.write === true,
 							isSiteLive: (surface) => siteServed(controller.store.get(), surface),
 							isMountLoading: (surface) => {

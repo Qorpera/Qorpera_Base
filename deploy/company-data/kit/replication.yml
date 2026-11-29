@@ -1,6 +1,7 @@
 # On the primary's machine only, after docker-compose.yml in COMPOSE_FILE: the database's port on the machine's
-# private address, for the standby on the other machine. pg_hba.conf lets only the replication login in from there,
-# over TLS, from the address `standby.sh allow` names. The gateway's logins match no line for that address.
+# private address, for the standby on the other machine (and optional operator-written hosted-app direct-login rules).
+# pg_hba.conf lets the replication login in over TLS from the address `standby.sh allow` names, plus any narrowly
+# scoped direct-app rules an operator writes in `hba-direct-apps.conf`. The gateway's logins match no line for that address.
 #   DATA_DB_LISTEN   this machine's private address and port, for example 10.250.9.2:5432
 # The drill does not use this file: its two machines share a docker network instead (drill/drill.yml).
 services:

@@ -16,6 +16,7 @@ import {
 	type SurfaceAppTargetEnv,
 } from "@qorpera/contracts";
 import { CloudRpcError } from "../../cloud/client.ts";
+import { CODING_VARIABLE_NAME, codingValueProblem } from "../../cloud/coding-environment.ts";
 import {
 	type CompanySiteHostingState,
 	cleanSiteSlugInput,
@@ -59,6 +60,18 @@ export interface SurfaceRuntimeConfigBinding {
 	readonly saveConfig: (input: SetSurfaceAppRuntimeConfigInput) => Promise<SurfaceAppRuntimeConfig | undefined>;
 	readonly grantSecret: (input: GrantSurfaceAppSecretInput) => Promise<void>;
 	readonly revokeGrant: (grantId: string) => Promise<void>;
+	readonly createSecret?: (
+		input: { readonly name: string; readonly value: string; readonly purpose: string },
+		signal?: AbortSignal,
+	) => Promise<void>;
+	readonly availableDatabases?: () => readonly string[] | undefined;
+	readonly refreshDatabases?: () => Promise<void> | void;
+}
+
+export interface SurfaceAutoPublishBinding {
+	readonly enabled: boolean;
+	readonly busy: boolean;
+	readonly toggle: () => void;
 }
 
 export interface SurfaceAddressSetup {
@@ -71,6 +84,7 @@ export interface SurfaceAddressSetup {
 	readonly slugChanged?: (updated: UpdatedSiteSlug) => void;
 	readonly codeSource?: () => SurfaceCodeSourceBinding | undefined;
 	readonly runtimeConfig?: () => SurfaceRuntimeConfigBinding | undefined;
+	readonly autoPublish?: () => SurfaceAutoPublishBinding | undefined;
 }
 
 export type AddressMark = "unknown" | "private" | "live";
@@ -268,6 +282,17 @@ function pageName(page: Shown): string {
 	return page.kind === "domain" ? `domain:${page.domain.hostname}` : page.kind;
 }
 
+function deploymentKindLabel(kind: SurfaceAppRuntimeConfig["deploymentKind"]): string {
+	switch (kind) {
+		case "server":
+			return t("Server app");
+		case "hybrid":
+			return t("Full-stack app");
+		default:
+			return t("Static site");
+	}
+}
+
 export class SurfaceAddress {
 	readonly #setup: SurfaceAddressSetup;
 	readonly #sheet = h("div", { class: "surface-address-sheet", role: "dialog", tabindex: "-1", hidden: true });
@@ -333,6 +358,22 @@ export class SurfaceAddress {
 		class: "surface-address-select",
 		"data-key": "runtime-secret-select",
 	});
+	readonly #runtimeNewSecretName = h("input", {
+		type: "text",
+		class: "surface-address-input",
+		maxlength: "64",
+		autocomplete: "off",
+		autocapitalize: "characters",
+		spellcheck: "false",
+		"data-key": "runtime-new-secret-name",
+	});
+	readonly #runtimeNewSecretValue = h("input", {
+		type: "password",
+		class: "surface-address-input",
+		autocomplete: "off",
+		spellcheck: "false",
+		"data-key": "runtime-new-secret-value",
+	});
 	readonly #runtimeScopeSelect = h(
 		"select",
 		{
@@ -371,8 +412,14 @@ export class SurfaceAddress {
 	#runtimeConfig: SurfaceAppRuntimeConfig | null | undefined;
 	#runtimeLoading = false;
 	#savingRuntime = false;
+	#runtimeSaved = false;
+	#runtimeSavedTimer: ReturnType<typeof setTimeout> | undefined;
 	#grantingSecret = false;
+	#addingSecret = false;
+	#creatingSecret = false;
 	#revokingGrantId: string | null = null;
+	#anchorEl: HTMLElement | null = null;
+	#anchorSelector: string | null = null;
 	#runtimeEnvRows: Array<{ id: number; key: string; value: string }> = [];
 	#runtimeEnvRowSeq = 0;
 	#slugCheck: SlugCheckState = { kind: "idle" };
@@ -393,6 +440,7 @@ export class SurfaceAddress {
 		this.#setup = setup;
 		this.#field.setAttribute("aria-label", t("Your own domain"));
 		this.#field.placeholder = t("yourdomain.com");
+		this.#field.addEventListener("input", () => this.#syncConnectButton());
 		this.#slugField.setAttribute("aria-label", t("Site address"));
 		this.#slugField.addEventListener("input", () => this.#onSlugInput());
 		this.#sourceRepoSelect.setAttribute("aria-label", t("Repository"));
@@ -408,7 +456,15 @@ export class SurfaceAddress {
 		});
 		this.#runtimeDbField.setAttribute("aria-label", t("Linked company database (optional)"));
 		this.#runtimeDbField.placeholder = t("e.g. shop");
+		this.#runtimeDbField.addEventListener("input", () => {
+			this.#clearRuntimeSaved();
+			this.#syncRuntimeDbChips();
+		});
 		this.#runtimeSecretSelect.setAttribute("aria-label", t("Secret to grant"));
+		this.#runtimeNewSecretName.setAttribute("aria-label", t("Secret name"));
+		this.#runtimeNewSecretName.placeholder = t("e.g. STRIPE_SECRET_KEY");
+		this.#runtimeNewSecretValue.setAttribute("aria-label", t("Secret value"));
+		this.#runtimeNewSecretValue.placeholder = t("Secret value (at least 8 characters)");
 		this.#runtimeScopeSelect.setAttribute("aria-label", t("Secret scope"));
 		this.#runtimeTargetSelect.setAttribute("aria-label", t("Target environment"));
 		setup.container.append(this.#sheet);
@@ -427,6 +483,7 @@ export class SurfaceAddress {
 			this.#savingSource ||
 			this.#savingRuntime ||
 			this.#grantingSecret ||
+			this.#creatingSecret ||
 			this.#revokingGrantId !== null
 		);
 	}
@@ -459,10 +516,15 @@ export class SurfaceAddress {
 			this.#runtimeConfig = undefined;
 			this.#runtimeLoading = false;
 			this.#savingRuntime = false;
+			this.#clearRuntimeSaved(false);
 			this.#grantingSecret = false;
+			this.#addingSecret = false;
+			this.#creatingSecret = false;
 			this.#revokingGrantId = null;
 			this.#runtimeEnvRows = [];
 			this.#runtimeDbField.value = "";
+			this.#runtimeNewSecretName.value = "";
+			this.#runtimeNewSecretValue.value = "";
 			this.#liveUrl = url;
 			this.#syncedLiveUrl = url;
 			if (next) void this.#read();
@@ -471,7 +533,16 @@ export class SurfaceAddress {
 			this.#liveUrl = url;
 		}
 		if (this.#open && this.#paintKey() !== this.#painted) this.#paint();
-		return url ? JSON.stringify([this.mark(), this.name(), this.#open]) : "";
+		const autoPublish = this.#setup.autoPublish?.();
+		return url
+			? JSON.stringify([
+					this.mark(),
+					this.name(),
+					this.#open,
+					autoPublish?.enabled ?? null,
+					autoPublish?.busy ?? null,
+				])
+			: "";
 	}
 
 	mark(): AddressMark {
@@ -518,9 +589,31 @@ export class SurfaceAddress {
 		else this.open(fromKeyboard);
 	}
 
-	open(fromKeyboard = false): void {
+	openSource(fromKeyboard = false, anchor?: HTMLElement | null): void {
+		const source = this.#setup.canManage() ? this.#setup.codeSource?.() : undefined;
+		if (!source) {
+			this.toggle(fromKeyboard);
+			return;
+		}
+		if (this.#open && this.#page.kind === "source") {
+			this.close(true);
+			return;
+		}
+		const selector = anchor?.closest(".workbench-repo-chip") ? ".workbench-repo-chip" : null;
+		if (!this.#open) this.open(fromKeyboard, anchor, selector);
+		else {
+			this.#anchorEl = anchor ?? null;
+			this.#anchorSelector = selector;
+			this.#place();
+		}
+		if (this.#open) this.#openSource(source);
+	}
+
+	open(fromKeyboard = false, anchor?: HTMLElement | null, anchorSelector?: string | null): void {
 		if (this.#open || !this.#liveUrl || this.#setup.signal.aborted) return;
 		const takeFocus = fromKeyboard || document.activeElement === this.#addressButton();
+		this.#anchorEl = anchor ?? null;
+		this.#anchorSelector = anchorSelector ?? null;
 		this.#open = true;
 		this.#problem = undefined;
 		this.#page = MAIN;
@@ -534,7 +627,7 @@ export class SurfaceAddress {
 				if (this.#armed && !(target instanceof Element && target.closest("[data-armed='true']")))
 					this.#disarm(true);
 				if (this.#sheet.contains(target)) return;
-				if (target instanceof Element && target.closest(".surface-pill-address")) return;
+				if (target instanceof Element && target.closest(".surface-pill-address, .workbench-repo-chip")) return;
 				this.close();
 			},
 			{ capture: true, signal: listeners.signal },
@@ -571,6 +664,14 @@ export class SurfaceAddress {
 		if (this.#timer !== undefined) clearTimeout(this.#timer);
 		this.#timer = undefined;
 		this.#cancelSlugCheck();
+		this.#clearRuntimeSaved(false);
+		this.#addingSecret = false;
+		this.#runtimeNewSecretValue.value = "";
+		this.#anchorEl = null;
+		this.#anchorSelector = null;
+		this.#sheet.style.left = "";
+		this.#sheet.style.top = "";
+		this.#sheet.classList.remove("is-placed");
 		this.#disarm(false);
 		this.#sheet.hidden = true;
 		this.#sheet.replaceChildren();
@@ -1192,6 +1293,8 @@ export class SurfaceAddress {
 	#paintKey(): string {
 		const known = this.#known;
 		const source = this.#setup.codeSource?.();
+		const autoPublish = this.#setup.autoPublish?.();
+		const availableDbs = this.#setup.runtimeConfig?.()?.availableDatabases?.();
 		return JSON.stringify([
 			this.#liveUrl,
 			this.#setup.canManage(),
@@ -1205,9 +1308,14 @@ export class SurfaceAddress {
 			this.#sourceReposLoaded,
 			this.#sourceRepos.map((repo) => [repo.repositoryKey, repo.sourceBranch]),
 			source ? [source.repositoryKey ?? "", source.repositorySubpath ?? "", source.defaultBranch] : null,
+			autoPublish ? [autoPublish.enabled, autoPublish.busy] : null,
+			availableDbs ?? null,
 			this.#runtimeLoading,
 			this.#savingRuntime,
+			this.#runtimeSaved,
 			this.#grantingSecret,
+			this.#addingSecret,
+			this.#creatingSecret,
 			this.#revokingGrantId ?? "",
 			this.#runtimeEnvRows.map((row) => row.id),
 			this.#runtimeConfig === undefined
@@ -1302,10 +1410,26 @@ export class SurfaceAddress {
 	}
 
 	#place(): void {
-		const anchor = this.#addressButton();
 		const box = this.#setup.container.getBoundingClientRect();
-		const from = anchor?.getBoundingClientRect();
-		if (!from || box.width <= 0 || from.width <= 0) {
+		if (box.width <= 0) {
+			this.#sheet.classList.remove("is-placed");
+			return;
+		}
+		const candidates = [
+			this.#anchorSelector ? this.#setup.container.querySelector<HTMLElement>(this.#anchorSelector) : null,
+			this.#anchorEl?.isConnected ? this.#anchorEl : null,
+			this.#addressButton(),
+		];
+		let from: DOMRect | undefined;
+		for (const candidate of candidates) {
+			if (!candidate || !candidate.isConnected) continue;
+			const rect = candidate.getBoundingClientRect();
+			if (rect.width > 0) {
+				from = rect;
+				break;
+			}
+		}
+		if (!from) {
 			this.#sheet.classList.remove("is-placed");
 			return;
 		}
@@ -1368,11 +1492,13 @@ export class SurfaceAddress {
 							: known.hosting.publicEnabled
 								? this.#goButton()
 								: this.#quietLine(t(REFUSALS.PUBLIC_SITES_DISABLED!));
+		const autoPublish = manage ? this.#setup.autoPublish?.() : undefined;
+		const autoPublishRow = autoPublish ? this.#autoPublishRow(autoPublish) : null;
 		const source = manage ? this.#setup.codeSource?.() : undefined;
 		const sourceRow = source ? this.#sourceRow(source) : null;
 		const runtime = this.#setup.runtimeConfig?.();
 		const runtimeRow = runtime ? this.#runtimeRow(runtime) : null;
-		const configRows = [sourceRow, runtimeRow].filter((item): item is HTMLElement => item !== null);
+		const configRows = [autoPublishRow, sourceRow, runtimeRow].filter((item): item is HTMLElement => item !== null);
 		const head = h("div", { class: "surface-address-head" }, nameRow, under, this.#problemLine());
 		if (!known) return [head, configRows.length > 0 ? this.#group(...configRows) : null];
 		const domains = known.domains.map((domain) => this.#domainRow(domain, manage));
@@ -1404,6 +1530,31 @@ export class SurfaceAddress {
 					)
 				: null,
 		];
+	}
+
+	#autoPublishRow(binding: SurfaceAutoPublishBinding): HTMLElement {
+		return h(
+			"button",
+			{
+				type: "button",
+				role: "switch",
+				"aria-checked": String(binding.enabled),
+				class: "surface-address-row",
+				"data-key": "auto-publish",
+				disabled: binding.busy,
+				onclick: () => binding.toggle(),
+			},
+			icon("bolt"),
+			h("span", { class: "surface-address-row-label" }, t("Auto-publish on ship")),
+			h(
+				"span",
+				{ class: "surface-address-row-end" },
+				h("span", {
+					class: `surface-address-switch${binding.enabled ? " is-on" : ""}`,
+					"aria-hidden": "true",
+				}),
+			),
+		);
 	}
 
 	#sourceRow(source: SurfaceCodeSourceBinding): HTMLElement {
@@ -1650,7 +1801,38 @@ export class SurfaceAddress {
 		}
 	}
 
+	#syncRuntimeDbChips(): void {
+		const selected = this.#runtimeDbField.value.trim();
+		for (const chip of this.#sheet.querySelectorAll<HTMLButtonElement>("[data-db-pick]")) {
+			chip.classList.toggle("is-selected", chip.dataset.dbPick === selected);
+		}
+	}
+
+	#clearRuntimeSaved(repaint = true): void {
+		if (this.#runtimeSavedTimer !== undefined) {
+			clearTimeout(this.#runtimeSavedTimer);
+			this.#runtimeSavedTimer = undefined;
+		}
+		if (!this.#runtimeSaved) return;
+		this.#runtimeSaved = false;
+		if (repaint) this.#paint();
+	}
+
+	#markRuntimeSaved(): void {
+		if (this.#runtimeSavedTimer !== undefined) clearTimeout(this.#runtimeSavedTimer);
+		this.#runtimeSaved = true;
+		this.#runtimeSavedTimer = setTimeout(() => {
+			this.#runtimeSavedTimer = undefined;
+			if (!this.#runtimeSaved || this.#setup.signal.aborted) return;
+			this.#runtimeSaved = false;
+			this.#paint();
+		}, 2500);
+	}
+
 	#openRuntime(binding: SurfaceRuntimeConfigBinding): void {
+		this.#clearRuntimeSaved(false);
+		this.#addingSecret = false;
+		this.#runtimeNewSecretValue.value = "";
 		this.#go({ kind: "runtime" });
 		void this.#loadRuntime(binding);
 	}
@@ -1660,6 +1842,16 @@ export class SurfaceAddress {
 		this.#runtimeLoading = true;
 		this.#problem = undefined;
 		this.#paint();
+		const dbRefresh = binding.refreshDatabases?.();
+		if (dbRefresh) {
+			void Promise.resolve(dbRefresh).then(
+				() => {
+					if (this.#setup.signal.aborted || target !== this.#target) return;
+					if (this.#open && this.#paintKey() !== this.#painted) this.#paint();
+				},
+				() => undefined,
+			);
+		}
 		try {
 			const loaded = await binding.load(this.#setup.signal);
 			if (this.#setup.signal.aborted || target !== this.#target) return;
@@ -1714,6 +1906,7 @@ export class SurfaceAddress {
 		}
 		const target = this.#target;
 		this.#savingRuntime = true;
+		this.#clearRuntimeSaved(false);
 		this.#problem = undefined;
 		this.#paint();
 		this.#setup.changed();
@@ -1724,6 +1917,7 @@ export class SurfaceAddress {
 				if (updated) {
 					this.#runtimeConfig = updated;
 					this.#syncRuntimeFields(updated);
+					this.#markRuntimeSaved();
 				}
 				this.#changed();
 			},
@@ -1762,6 +1956,106 @@ export class SurfaceAddress {
 				this.#changed();
 			},
 		);
+	}
+
+	#createRuntimeSecret(): void {
+		const binding = this.#setup.runtimeConfig?.();
+		const createSecret = binding?.createSecret;
+		const current = this.#runtimeConfig;
+		if (this.#creatingSecret || !binding || !createSecret || !current || !current.canManage || !current.siteId)
+			return;
+		const name = this.#runtimeNewSecretName.value.trim().toUpperCase();
+		const value = this.#runtimeNewSecretValue.value;
+		if (!CODING_VARIABLE_NAME.test(name)) {
+			this.#problem = t("Enter an uppercase secret name like STRIPE_SECRET_KEY.");
+			this.#paint();
+			this.#runtimeNewSecretName.focus();
+			return;
+		}
+		const valueIssue = codingValueProblem(value);
+		if (valueIssue === "short") {
+			this.#problem = t("Enter at least 8 characters for a secret value.");
+			this.#paint();
+			this.#runtimeNewSecretValue.focus();
+			return;
+		}
+		if (valueIssue === "long") {
+			this.#problem = t("That secret value is too long.");
+			this.#paint();
+			this.#runtimeNewSecretValue.focus();
+			return;
+		}
+		if (valueIssue === "nul") {
+			this.#problem = t("Secret values cannot include null characters.");
+			this.#paint();
+			this.#runtimeNewSecretValue.focus();
+			return;
+		}
+		const scope = (this.#runtimeScopeSelect.value || "runtime") as SurfaceAppSecretScope;
+		const targetEnv = (this.#runtimeTargetSelect.value || "prod") as SurfaceAppTargetEnv;
+		const siteId = current.siteId;
+		const target = this.#target;
+		const grantFailedMessage = t(
+			"Saved, but it could not be granted automatically. Select it from the list to grant it.",
+		);
+		this.#creatingSecret = true;
+		this.#problem = undefined;
+		this.#paint();
+		this.#setup.changed();
+		let saved = false;
+		void (async () => {
+			try {
+				await createSecret({ name, value, purpose: "App secret" }, this.#setup.signal);
+				saved = true;
+				this.#runtimeNewSecretValue.value = "";
+				if (this.#setup.signal.aborted || target !== this.#target) {
+					this.#creatingSecret = false;
+					return;
+				}
+				const refreshed = await binding.load(this.#setup.signal);
+				if (this.#setup.signal.aborted || target !== this.#target) {
+					this.#creatingSecret = false;
+					return;
+				}
+				if (refreshed) {
+					this.#runtimeConfig = refreshed;
+					this.#syncRuntimeFields(refreshed);
+				}
+				const created = refreshed?.availableSecrets.find((item) => item.name === name);
+				if (!created) {
+					this.#runtimeNewSecretName.value = "";
+					this.#addingSecret = false;
+					this.#creatingSecret = false;
+					this.#problem = grantFailedMessage;
+					this.#changed();
+					return;
+				}
+				await binding.grantSecret({ secretId: created.secretId, siteId, scope, targetEnv });
+				this.#runtimeNewSecretName.value = "";
+				this.#addingSecret = false;
+				this.#creatingSecret = false;
+				if (this.#setup.signal.aborted || target !== this.#target) return;
+				await this.#loadRuntime(binding);
+			} catch (error: unknown) {
+				this.#creatingSecret = false;
+				if (this.#setup.signal.aborted || target !== this.#target) return;
+				if (saved) {
+					this.#runtimeNewSecretName.value = "";
+					this.#addingSecret = false;
+					await this.#loadRuntime(binding);
+					if (this.#setup.signal.aborted || target !== this.#target) return;
+					this.#problem = grantFailedMessage;
+					this.#changed();
+					return;
+				}
+				if (error instanceof CloudRpcError && error.code === "23505") {
+					this.#problem = t("A secret with that name already exists. Select it from the list to grant it.");
+				} else {
+					this.#problem = addressRefusal(error, phrase("The secret could not be saved. Try again."));
+				}
+				this.#changed();
+			}
+		})();
 	}
 
 	#revokeRuntimeGrant(grantId: string): void {
@@ -1831,6 +2125,7 @@ export class SurfaceAddress {
 								"data-key": `runtime-env-key-${row.id}`,
 								oninput: (event: Event) => {
 									row.key = (event.target as HTMLInputElement).value;
+									this.#clearRuntimeSaved();
 								},
 							});
 							const valueInput = h("input", {
@@ -1843,6 +2138,7 @@ export class SurfaceAddress {
 								"data-key": `runtime-env-val-${row.id}`,
 								oninput: (event: Event) => {
 									row.value = (event.target as HTMLInputElement).value;
+									this.#clearRuntimeSaved();
 								},
 							});
 							return h(
@@ -1861,6 +2157,7 @@ export class SurfaceAddress {
 												disabled: this.#savingRuntime,
 												"data-key": `runtime-env-rm-${row.id}`,
 												onclick: () => {
+													this.#clearRuntimeSaved(false);
 													this.#runtimeEnvRows = this.#runtimeEnvRows.filter((item) => item.id !== row.id);
 													this.#paint();
 												},
@@ -1907,18 +2204,28 @@ export class SurfaceAddress {
 						),
 					);
 
-		this.#runtimeSecretSelect.disabled = !canEdit || this.#grantingSecret;
-		this.#runtimeScopeSelect.disabled = !canEdit || this.#grantingSecret;
-		this.#runtimeTargetSelect.disabled = !canEdit || this.#grantingSecret;
+		this.#runtimeSecretSelect.disabled = !canEdit || this.#grantingSecret || this.#creatingSecret;
+		this.#runtimeNewSecretName.disabled = !canEdit || this.#creatingSecret;
+		this.#runtimeNewSecretValue.disabled = !canEdit || this.#creatingSecret;
+		this.#runtimeScopeSelect.disabled = !canEdit || this.#grantingSecret || this.#creatingSecret;
+		this.#runtimeTargetSelect.disabled = !canEdit || this.#grantingSecret || this.#creatingSecret;
+		const canCreateSecret = Boolean(canEdit && this.#setup.runtimeConfig?.()?.createSecret);
 
 		const grantForm = !canEdit
 			? null
-			: config.availableSecrets.length === 0
-				? this.#quietLine(t("Add environment secrets in Settings first, then grant them here."))
-				: h(
-						"div",
-						{ class: "surface-address-runtime-grant-form" },
-						this.#runtimeSecretSelect,
+			: this.#addingSecret && canCreateSecret
+				? h(
+						"form",
+						{
+							class: "surface-address-runtime-grant-form",
+							autocomplete: "off",
+							onsubmit: (event: SubmitEvent) => {
+								event.preventDefault();
+								this.#createRuntimeSecret();
+							},
+						},
+						this.#runtimeNewSecretName,
+						this.#runtimeNewSecretValue,
 						h(
 							"div",
 							{ class: "surface-address-runtime-grant-row" },
@@ -1927,22 +2234,96 @@ export class SurfaceAddress {
 							h(
 								"button",
 								{
-									type: "button",
+									type: "submit",
 									class: "surface-address-pill",
-									"data-key": "runtime-grant-secret",
-									disabled: this.#grantingSecret,
-									onclick: () => this.#grantRuntimeSecret(),
+									"data-key": "runtime-create-secret",
+									disabled: this.#creatingSecret,
 								},
-								this.#grantingSecret ? t("Granting…") : t("Grant secret"),
+								this.#creatingSecret ? t("Saving…") : t("Save & grant"),
 							),
 						),
-					);
+					)
+				: config.availableSecrets.length === 0
+					? this.#quietLine(
+							canCreateSecret
+								? t("Create an encrypted company secret to inject it at build, test, or runtime.")
+								: t("Add environment secrets in Settings first, then grant them here."),
+						)
+					: h(
+							"div",
+							{ class: "surface-address-runtime-grant-form" },
+							this.#runtimeSecretSelect,
+							h(
+								"div",
+								{ class: "surface-address-runtime-grant-row" },
+								this.#runtimeScopeSelect,
+								this.#runtimeTargetSelect,
+								h(
+									"button",
+									{
+										type: "button",
+										class: "surface-address-pill",
+										"data-key": "runtime-grant-secret",
+										disabled: this.#grantingSecret,
+										onclick: () => this.#grantRuntimeSecret(),
+									},
+									this.#grantingSecret ? t("Granting…") : t("Grant secret"),
+								),
+							),
+						);
+
+		const availableDbs = this.#setup.runtimeConfig?.()?.availableDatabases?.();
+		const selectedDb = this.#runtimeDbField.value.trim();
+		const dbPicksEl =
+			availableDbs && availableDbs.length > 0
+				? h(
+						"div",
+						{
+							class: "surface-address-db-picks",
+							role: "group",
+							"aria-label": t("Available company databases"),
+						},
+						...availableDbs.map((db) =>
+							h(
+								"button",
+								{
+									type: "button",
+									class: `surface-address-db-chip${selectedDb === db ? " is-selected" : ""}`,
+									"data-db-pick": db,
+									disabled: !canEdit || this.#savingRuntime,
+									onclick: () => {
+										this.#runtimeDbField.value = db;
+										this.#clearRuntimeSaved();
+										this.#syncRuntimeDbChips();
+									},
+								},
+								db,
+							),
+						),
+					)
+				: null;
+		const dbHint =
+			availableDbs && availableDbs.length === 0 && !selectedDb
+				? t("No company databases exist yet. Ask your Co-Founder to create one before linking it here.")
+				: t("Injects a scoped DATABASE_URL automatically on the next preview or publish.");
 
 		return [
 			this.#top(t("Environment & secrets"), MAIN),
 			h(
 				"div",
 				{ class: "surface-address-body" },
+				config.deploymentKind
+					? h(
+							"div",
+							{ class: "surface-address-runtime-mode" },
+							h("span", null, t("Hosting")),
+							h(
+								"span",
+								{ class: "surface-address-runtime-mode-pill" },
+								deploymentKindLabel(config.deploymentKind),
+							),
+						)
+					: null,
 				h(
 					"form",
 					{
@@ -1959,11 +2340,8 @@ export class SurfaceAddress {
 						h("span", null, t("Linked company database (optional)")),
 						this.#runtimeDbField,
 					),
-					h(
-						"p",
-						{ class: "surface-address-hint" },
-						t("Injects a scoped DATABASE_URL automatically on the next preview or publish."),
-					),
+					dbPicksEl,
+					h("p", { class: "surface-address-hint" }, dbHint),
 					h(
 						"div",
 						{ class: "surface-address-runtime-head" },
@@ -1977,6 +2355,7 @@ export class SurfaceAddress {
 										"data-key": "runtime-add-env",
 										disabled: this.#savingRuntime || this.#runtimeEnvRows.length >= 64,
 										onclick: () => {
+											this.#clearRuntimeSaved(false);
 											this.#runtimeEnvRows.push({ id: ++this.#runtimeEnvRowSeq, key: "", value: "" });
 											this.#paint();
 										},
@@ -1991,6 +2370,14 @@ export class SurfaceAddress {
 						? h(
 								"div",
 								{ class: "surface-address-end" },
+								this.#runtimeSaved
+									? h(
+											"span",
+											{ class: "surface-address-saved", role: "status" },
+											icon("check"),
+											h("span", null, t("Saved")),
+										)
+									: null,
 								h(
 									"button",
 									{
@@ -2007,7 +2394,33 @@ export class SurfaceAddress {
 				h(
 					"div",
 					{ class: "surface-address-runtime-section" },
-					h("h3", { class: "surface-address-runtime-heading" }, t("App secrets")),
+					h(
+						"div",
+						{ class: "surface-address-runtime-head" },
+						h("h3", { class: "surface-address-runtime-heading" }, t("App secrets")),
+						canCreateSecret
+							? h(
+									"button",
+									{
+										type: "button",
+										class: "surface-address-runtime-add",
+										"data-key": "runtime-toggle-new-secret",
+										disabled: this.#creatingSecret,
+										onclick: () => {
+											this.#addingSecret = !this.#addingSecret;
+											this.#problem = undefined;
+											if (!this.#addingSecret) this.#runtimeNewSecretValue.value = "";
+											this.#paint();
+											if (this.#addingSecret && this.#runtimeNewSecretName.isConnected) {
+												this.#runtimeNewSecretName.focus();
+											}
+										},
+									},
+									this.#addingSecret ? null : icon("plus"),
+									this.#addingSecret ? t("Cancel") : t("New secret"),
+								)
+							: null,
+					),
 					grantsEl,
 					grantForm,
 				),
@@ -2144,6 +2557,12 @@ export class SurfaceAddress {
 		];
 	}
 
+	#syncConnectButton(): void {
+		if (!this.#open || this.#page.kind !== "add") return;
+		const btn = this.#sheet.querySelector<HTMLButtonElement>('[data-key="connect"]');
+		if (btn) btn.disabled = cleanDomain(this.#field.value).length === 0;
+	}
+
 	#addPage(from: string | undefined): HTMLElement[] {
 		const back: Page = from ? { kind: "domain", hostname: from } : MAIN;
 		return [
@@ -2162,7 +2581,16 @@ export class SurfaceAddress {
 				h(
 					"div",
 					{ class: "surface-address-end" },
-					h("button", { type: "submit", class: "surface-address-pill", "data-key": "connect" }, t("Connect")),
+					h(
+						"button",
+						{
+							type: "submit",
+							class: "surface-address-pill",
+							"data-key": "connect",
+							disabled: cleanDomain(this.#field.value).length === 0,
+						},
+						t("Connect"),
+					),
 				),
 				this.#problemLine(),
 			),

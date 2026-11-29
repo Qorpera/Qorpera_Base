@@ -2512,6 +2512,149 @@ describe("unified agents, the retired Members surface, and Thetaband orchestrati
 		controller.abort();
 		store.dispose();
 	});
+
+	it("keeps the drawer side-by-side when the stage fits 580+ design px, caps width to leave 320 design px for the canvas, and toggles overlay below 580 design px", async () => {
+		localStorage.setItem("qorpera.web.surface-drawer-width.v1", "560");
+		const surface = summary({ kind: "website", icon: "globe" });
+		const pending = session([], { surfaceId: surface.id, title: "Landing refresh" });
+		const store = storeWith(
+			fakeClient({
+				listSurfaces: vi.fn(async () => [surface]),
+				getSurfaceWorkspace: vi.fn(async () => workspace([pending], { surface })),
+			}),
+		);
+		await store.load();
+		await store.openSurface(surface.slug);
+		const view = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, surface.slug);
+		document.body.append(view.el);
+		try {
+			await flush();
+
+			const stage = view.el.querySelector<HTMLElement>(".surface-stage")!;
+			const drawer = view.el.querySelector<HTMLElement>(".surface-drawer")!;
+			const resizer = drawer.querySelector<HTMLElement>(".surface-drawer-resizer")!;
+			let stageWidth = 700;
+			Object.defineProperty(stage, "clientWidth", { configurable: true, get: () => stageWidth });
+
+			store.openDrawer(surface.id, pending.id);
+			view.update();
+			expect(drawer.classList.contains("is-open")).toBe(true);
+			expect(drawer.classList.contains("is-overlay")).toBe(false);
+			const drawerPx = Number.parseFloat(drawer.style.getPropertyValue("--drawer-width"));
+			const drawerVal = Number(resizer.getAttribute("aria-valuenow"));
+			const scale = drawerPx / drawerVal;
+			const expectedCap700 = Math.max(
+				260,
+				Math.min(560, Math.floor((stageWidth / scale) * 0.56), Math.floor(stageWidth / scale) - 320),
+			);
+			expect(drawerVal).toBe(expectedCap700);
+			expect(resizer.getAttribute("aria-valuemax")).toBe(String(expectedCap700));
+			expect(stageWidth - drawerPx).toBeGreaterThanOrEqual(Math.floor(320 * scale));
+
+			stageWidth = 520;
+			window.dispatchEvent(new Event("qorpera-rail-resize"));
+			expect(drawer.classList.contains("is-overlay")).toBe(true);
+
+			stageWidth = 897;
+			window.dispatchEvent(new Event("resize"));
+			expect(drawer.classList.contains("is-overlay")).toBe(false);
+			const widePx = Number.parseFloat(drawer.style.getPropertyValue("--drawer-width"));
+			expect(stageWidth - widePx).toBeGreaterThanOrEqual(Math.floor(320 * scale));
+		} finally {
+			localStorage.removeItem("qorpera.web.surface-drawer-width.v1");
+			view.dispose();
+			store.dispose();
+		}
+	});
+
+	it("places overview Discard and Approve buttons in their own action row below the change title", async () => {
+		const surface = summary({ kind: "website", icon: "globe" });
+		const ready = session([], {
+			surfaceId: surface.id,
+			title: "Add seasonal banner",
+			state: "completed",
+			changes: [change(CHANGES[0], 1, "staged", { surfaceId: surface.id, title: "Temporary seasonal banner" })],
+		});
+		const store = storeWith(
+			fakeClient({
+				listSurfaces: vi.fn(async () => [surface]),
+				getSurfaceWorkspace: vi.fn(async () => workspace([ready], { surface })),
+			}),
+		);
+		await store.load();
+		await store.openSurface(surface.slug);
+		const view = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, surface.slug);
+		document.body.append(view.el);
+		try {
+			await flush();
+			store.openPreviewPanel(surface.id);
+			view.update();
+			const row = view.el.querySelector<HTMLElement>(".surface-overview-change")!;
+			const titleRow = row.querySelector<HTMLElement>(".surface-overview-change-row")!;
+			const actsRow = row.querySelector<HTMLElement>(".surface-overview-change-acts")!;
+			expect(titleRow.querySelector(".surface-overview-change-title")?.textContent).toBe(
+				"Temporary seasonal banner",
+			);
+			expect(titleRow.querySelector('[data-act="approve"]')).toBeNull();
+			expect(titleRow.querySelector('[data-act="discard-change-armed"]')).toBeNull();
+			expect(actsRow.querySelector('[data-act="discard-change-armed"]')).not.toBeNull();
+			expect(actsRow.querySelector('[data-act="approve"]')).not.toBeNull();
+		} finally {
+			view.dispose();
+			store.dispose();
+		}
+	});
+
+	it("places inbox Send and Discard buttons in the overview action row without a switch", async () => {
+		const inboxSurface = summary({
+			id: "22222222-2222-4222-8222-222222222288",
+			slug: "inbox",
+			title: "Inbox",
+			kind: "inbox",
+			icon: "envelope",
+			liveUrl: null,
+		});
+		const emailDraft = session([], {
+			surfaceId: inboxSurface.id,
+			title: "Reply to customer",
+			state: "completed",
+			changes: [
+				change(CHANGES[0], 1, "staged", {
+					surfaceId: inboxSurface.id,
+					kind: "ops_action",
+					title: "Quick follow-up quote",
+				}),
+			],
+		});
+		const store = storeWith(
+			fakeClient({
+				listSurfaces: vi.fn(async () => [inboxSurface]),
+				getSurfaceWorkspace: vi.fn(async () => workspace([emailDraft], { surface: inboxSurface })),
+			}),
+		);
+		await store.load();
+		await store.openSurface(inboxSurface.slug);
+		const view = new SurfaceView(
+			{ store, mount: () => undefined, openMigration: () => undefined },
+			inboxSurface.slug,
+		);
+		document.body.append(view.el);
+		try {
+			await flush();
+			store.openPreviewPanel(inboxSurface.id);
+			view.update();
+			const row = view.el.querySelector<HTMLElement>(".surface-overview-change")!;
+			const titleRow = row.querySelector<HTMLElement>(".surface-overview-change-row")!;
+			const actsRow = row.querySelector<HTMLElement>(".surface-overview-change-acts")!;
+			expect(titleRow.querySelector(".surface-switch")).toBeNull();
+			expect(titleRow.querySelector('[data-act="approve"]')).toBeNull();
+			expect(actsRow.querySelector('[data-act="approve"]')?.textContent).toBe("Send");
+			expect(actsRow.querySelector('[data-act="discard-change-armed"]')).not.toBeNull();
+		} finally {
+			view.dispose();
+			store.dispose();
+		}
+	});
 });
 
 describe("a website that is not live", () => {
@@ -3334,6 +3477,220 @@ describe("a website's rail row", () => {
 		rail.update(undefined);
 		expect(line("analytics")).toBe("Salg, penge og besøgende");
 		store.dispose();
+	});
+
+	it("scrolls .rail-scroll so a newly activated surface clears the sticky .rail-dock without fighting manual scroll", async () => {
+		const bottom = summary({ id: "surf-bottom", slug: "bottom-site", title: "Bottom Site" });
+		const top = summary({ id: "surf-top", slug: "top-site", title: "Top Site" });
+		const store = storeWith(
+			fakeClient({
+				listSurfaces: vi.fn(async () => [top, bottom]),
+				getSurfaceWorkspace: vi.fn(async () => workspace([])),
+			}),
+		);
+		await store.load();
+		const scroll = document.createElement("div");
+		scroll.className = "rail-scroll";
+		Object.defineProperty(scroll, "scrollHeight", { value: 600, configurable: true });
+		Object.defineProperty(scroll, "clientHeight", { value: 360, configurable: true });
+		scroll.scrollTop = 0;
+		const dock = document.createElement("div");
+		dock.className = "rail-dock";
+		const rail = new SurfaceRail(store, COMPANY, new AbortController().signal);
+		scroll.append(rail.el, dock);
+		document.body.append(scroll);
+		const rect = (topPx: number, height: number): DOMRect =>
+			({
+				top: topPx,
+				bottom: topPx + height,
+				height,
+				left: 0,
+				right: 220,
+				width: 220,
+				x: 0,
+				y: topPx,
+				toJSON: () => ({}),
+			}) as DOMRect;
+		scroll.getBoundingClientRect = () => rect(0, 360);
+		dock.getBoundingClientRect = () => rect(280, 80);
+		try {
+			rail.update("top-site");
+			const topRow = rail.el.querySelector<HTMLElement>('.rail-surface[data-surface-slug="top-site"]')!;
+			const bottomRow = rail.el.querySelector<HTMLElement>('.rail-surface[data-surface-slug="bottom-site"]')!;
+			topRow.getBoundingClientRect = () => rect(4 - scroll.scrollTop, 42);
+			bottomRow.getBoundingClientRect = () => rect(256 - scroll.scrollTop, 42);
+
+			rail.update("bottom-site");
+			expect(scroll.scrollTop).toBe(26);
+
+			scroll.scrollTop = 90;
+			rail.update("bottom-site");
+			expect(scroll.scrollTop).toBe(90);
+
+			rail.update("top-site");
+			expect(scroll.scrollTop).toBe(0);
+		} finally {
+			scroll.remove();
+			store.dispose();
+		}
+	});
+
+	it("keeps a pending reveal across detached renders and slow-path surface loads until .rail-scroll and row exist", async () => {
+		const bottom = summary({ id: "surf-bottom", slug: "bottom-site", title: "Bottom Site" });
+		const top = summary({ id: "surf-top", slug: "top-site", title: "Top Site" });
+		let listed = [top];
+		const store = storeWith(
+			fakeClient({
+				listSurfaces: vi.fn(async () => listed),
+				getSurfaceWorkspace: vi.fn(async () => workspace([])),
+			}),
+		);
+		const scroll = document.createElement("div");
+		scroll.className = "rail-scroll";
+		Object.defineProperty(scroll, "scrollHeight", { value: 600, configurable: true });
+		Object.defineProperty(scroll, "clientHeight", { value: 360, configurable: true });
+		scroll.scrollTop = 0;
+		const dock = document.createElement("div");
+		dock.className = "rail-dock";
+		const rail = new SurfaceRail(store, COMPANY, new AbortController().signal);
+		const rect = (topPx: number, height: number): DOMRect =>
+			({
+				top: topPx,
+				bottom: topPx + height,
+				height,
+				left: 0,
+				right: 220,
+				width: 220,
+				x: 0,
+				y: topPx,
+				toJSON: () => ({}),
+			}) as DOMRect;
+		scroll.getBoundingClientRect = () => rect(0, 360);
+		dock.getBoundingClientRect = () => rect(280, 80);
+		document.body.append(scroll);
+		try {
+			rail.update("bottom-site");
+			listed = [top, bottom];
+			await store.load();
+			rail.update("bottom-site");
+			const bottomRow = rail.el.querySelector<HTMLElement>('.rail-surface[data-surface-slug="bottom-site"]')!;
+			const topRow = rail.el.querySelector<HTMLElement>('.rail-surface[data-surface-slug="top-site"]')!;
+			bottomRow.getBoundingClientRect = () => rect(298 - scroll.scrollTop, 42);
+			topRow.getBoundingClientRect = () => rect(4 - scroll.scrollTop, 42);
+			scroll.append(rail.el, dock);
+
+			rail.update("bottom-site");
+			expect(scroll.scrollTop).toBe(68);
+
+			scroll.scrollTop = 90;
+			rail.update("bottom-site");
+			expect(scroll.scrollTop).toBe(90);
+
+			listed = [top, { ...bottom, title: "Bottom Site Updated" }];
+			await store.load();
+			rail.update("top-site");
+			expect(scroll.scrollTop).toBe(0);
+		} finally {
+			scroll.remove();
+			store.dispose();
+		}
+	});
+
+	it("scrolls .rail-scroll when an expanding .rail-dock covers a visible active surface and stops observing on abort", async () => {
+		const bottom = summary({ id: "surf-bottom", slug: "bottom-site", title: "Bottom Site" });
+		const top = summary({ id: "surf-top", slug: "top-site", title: "Top Site" });
+		const store = storeWith(
+			fakeClient({
+				listSurfaces: vi.fn(async () => [top, bottom]),
+				getSurfaceWorkspace: vi.fn(async () => workspace([])),
+			}),
+		);
+		await store.load();
+		const OriginalResizeObserver = globalThis.ResizeObserver;
+		const resizeCallbacks = new Map<Element, () => void>();
+		let disconnected = 0;
+		globalThis.ResizeObserver = class {
+			readonly #cb: () => void;
+			constructor(cb: ResizeObserverCallback) {
+				this.#cb = () => cb([], this as unknown as ResizeObserver);
+			}
+			observe(target: Element): void {
+				resizeCallbacks.set(target, this.#cb);
+			}
+			unobserve(): void {}
+			disconnect(): void {
+				disconnected += 1;
+			}
+		} as unknown as typeof ResizeObserver;
+		const scroll = document.createElement("div");
+		scroll.className = "rail-scroll";
+		Object.defineProperty(scroll, "scrollHeight", { value: 1200, configurable: true });
+		Object.defineProperty(scroll, "clientHeight", { value: 800, configurable: true });
+		scroll.scrollTop = 0;
+		const dock = document.createElement("div");
+		dock.className = "rail-dock";
+		let scrollClientHeight = 800;
+		let dockHeight = 88;
+		const rect = (topPx: number, height: number): DOMRect =>
+			({
+				top: topPx,
+				bottom: topPx + height,
+				height,
+				left: 0,
+				right: 220,
+				width: 220,
+				x: 0,
+				y: topPx,
+				toJSON: () => ({}),
+			}) as DOMRect;
+		Object.defineProperty(scroll, "clientHeight", { get: () => scrollClientHeight, configurable: true });
+		scroll.getBoundingClientRect = () => rect(0, scrollClientHeight);
+		dock.getBoundingClientRect = () => rect(scrollClientHeight - dockHeight, dockHeight);
+		const ac = new AbortController();
+		const rail = new SurfaceRail(store, COMPANY, ac.signal);
+		scroll.append(rail.el, dock);
+		document.body.append(scroll);
+		try {
+			rail.update("bottom-site");
+			const bottomRow = rail.el.querySelector<HTMLElement>('.rail-surface[data-surface-slug="bottom-site"]')!;
+			bottomRow.getBoundingClientRect = () => rect(620 - scroll.scrollTop, 80);
+
+			rail.update("bottom-site");
+			expect(scroll.scrollTop).toBe(0);
+			const dockResizeCallback = resizeCallbacks.get(dock);
+			const scrollResizeCallback = resizeCallbacks.get(scroll);
+			expect(dockResizeCallback).toBeDefined();
+			expect(scrollResizeCallback).toBeDefined();
+
+			dockHeight = 376;
+			dockResizeCallback!();
+			expect(scroll.scrollTop).toBe(284);
+
+			dockHeight = 88;
+			dockResizeCallback!();
+			expect(scroll.scrollTop).toBe(284);
+
+			scroll.scrollTop = 0;
+			bottomRow.getBoundingClientRect = () => rect(750, 80);
+			dockHeight = 376;
+			dockResizeCallback!();
+			expect(scroll.scrollTop).toBe(0);
+
+			scrollClientHeight = 1160;
+			dockHeight = 88;
+			scrollResizeCallback!();
+			bottomRow.getBoundingClientRect = () => rect(700 - scroll.scrollTop, 80);
+			scrollClientHeight = 772;
+			scrollResizeCallback!();
+			expect(scroll.scrollTop).toBe(104);
+
+			ac.abort();
+			expect(disconnected).toBeGreaterThan(0);
+		} finally {
+			globalThis.ResizeObserver = OriginalResizeObserver;
+			scroll.remove();
+			store.dispose();
+		}
 	});
 });
 

@@ -2,7 +2,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createSocket } from "node:dgram";
 import { existsSync, readFileSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -13,7 +13,10 @@ import { codeSiteCollectAnswer, codeSiteReported } from "../src/code-site.ts";
 import { type CodeSiteUploadFile, CodeSiteUploads } from "../src/code-site-uploads.ts";
 import { CompanyMachineSecretsManager, maskAppLogText } from "../src/company-machine-secrets.ts";
 import {
+	APP_HOST_CONTROL_TIMEOUT_MS,
+	APP_HOST_DEPLOY_TIMEOUT_MS,
 	buildNativeAppEnvSpec,
+	createRepoBuildSerializer,
 	deployCodeSiteToNativeEdge,
 	fetchAppLogs,
 	NATIVE_WEB_HOSTING_RPCS,
@@ -501,6 +504,90 @@ describe("CodeSiteUploads with nativeEdge for static and full-stack webapps", ()
 			});
 		} finally {
 			await rm(rootDir, { recursive: true, force: true });
+		}
+	});
+
+	it("allows blue-green app deploys longer than the 30s control timeout", async () => {
+		expect(APP_HOST_DEPLOY_TIMEOUT_MS).toBeGreaterThanOrEqual(180_000);
+		expect(APP_HOST_DEPLOY_TIMEOUT_MS).toBeGreaterThan(APP_HOST_CONTROL_TIMEOUT_MS);
+		vi.useFakeTimers();
+		const originalFetch = globalThis.fetch;
+		try {
+			globalThis.fetch = vi.fn((_input: string | URL | Request, init?: RequestInit) => {
+				const signal = init?.signal;
+				return new Promise<Response>((resolve, reject) => {
+					const timer = setTimeout(() => {
+						resolve(
+							new Response(JSON.stringify({ upstream_addr: "127.0.0.1:41234" }), {
+								status: 200,
+								headers: { "content-type": "application/json" },
+							}),
+						);
+					}, APP_HOST_CONTROL_TIMEOUT_MS + 15_000);
+					signal?.addEventListener(
+						"abort",
+						() => {
+							clearTimeout(timer);
+							reject(signal.reason);
+						},
+						{ once: true },
+					);
+				});
+			}) as typeof fetch;
+
+			const pending = triggerBlueGreenAppDeploy({
+				appHostInternalUrl: "http://127.0.0.1:8096",
+				controlToken: "app-token",
+				deploymentId: DEPLOYMENT_ID,
+				siteId: SITE_ID,
+				ociImageRef: IMAGE_REF,
+				healthPath: "/health",
+				idleTimeoutSec: 600,
+				memoryMb: 512,
+				vcpuLimit: 1,
+				env: { PORT: "3000" },
+			});
+
+			await vi.advanceTimersByTimeAsync(APP_HOST_CONTROL_TIMEOUT_MS + 15_000);
+			await expect(pending).resolves.toEqual({ upstreamAddr: "127.0.0.1:41234" });
+		} finally {
+			globalThis.fetch = originalFetch;
+			vi.useRealTimers();
+		}
+	});
+
+	it("serializes repo builds without unhandled rejections when a build fails", async () => {
+		const serialize = createRepoBuildSerializer();
+		const unhandled: unknown[] = [];
+		const onUnhandled = (reason: unknown) => {
+			unhandled.push(reason);
+		};
+		process.on("unhandledRejection", onUnhandled);
+		try {
+			const order: string[] = [];
+			let release!: () => void;
+			const gate = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			const first = serialize("env:owner/repo", async () => {
+				order.push("first-start");
+				await gate;
+				order.push("first-fail");
+				throw new Error("DEPLOY_TIMED_OUT");
+			});
+			const second = serialize("env:owner/repo", async () => {
+				order.push("second-run");
+				return "ok";
+			});
+			await vi.waitFor(() => expect(order).toEqual(["first-start"]));
+			release();
+			await expect(first).rejects.toThrow("DEPLOY_TIMED_OUT");
+			await expect(second).resolves.toBe("ok");
+			await new Promise((resolve) => setTimeout(resolve, 10));
+			expect(order).toEqual(["first-start", "first-fail", "second-run"]);
+			expect(unhandled).toEqual([]);
+		} finally {
+			process.off("unhandledRejection", onUnhandled);
 		}
 	});
 });
@@ -1162,5 +1249,122 @@ describe("hosted app runtime env, broker secret resolution, direct-login DB prov
 		expect(blockIdx).toBeGreaterThan(allowIdx);
 
 		execFileSync("bash", ["-n", join(REPO_ROOT, "deploy/web-hosting/install-web-hosting.sh")], { stdio: "pipe" });
+		execFileSync("bash", ["-n", join(REPO_ROOT, "deploy/web-hosting/builder-railpack.sh")], { stdio: "pipe" });
+	});
+
+	it("scopes Buildah layer cache per company and keeps build-cache tag while rejecting unsafe cache scopes", async () => {
+		const dir = await mkdtemp(join(tmpdir(), "qorpera-builder-cache-"));
+		try {
+			const srcDir = join(dir, "src");
+			const binDir = join(dir, "bin");
+			const homeDir = join(dir, "home");
+			const logFile = join(dir, "buildah.log");
+			await mkdir(srcDir, { recursive: true });
+			await mkdir(binDir, { recursive: true });
+			await mkdir(homeDir, { recursive: true });
+			await writeFile(join(srcDir, "Dockerfile"), "FROM scratch\n");
+			await writeFile(join(binDir, "pasta"), "#!/usr/bin/env bash\nexit 0\n");
+			await chmod(join(binDir, "pasta"), 0o755);
+			const fakeDigest = `sha256:${"e".repeat(64)}`;
+			await writeFile(
+				join(binDir, "buildah"),
+				[
+					"#!/usr/bin/env bash",
+					"set -euo pipefail",
+					`printf '%s\\n' "$*" >> "${logFile}"`,
+					`if [ "\${1:-}" = "unshare" ]; then`,
+					"  shift",
+					'  "$@"',
+					"  exit $?",
+					"fi",
+					"for ((i=1; i<=$#; i++)); do",
+					`  arg="\${!i}"`,
+					'  if [ "$arg" = "images" ]; then',
+					'    printf "2026-11-28 20:00:00 +0000 UTC\\t127.0.0.1:5000/qorpera-apps/newest:build-cache\\n"',
+					'    printf "2026-11-28 19:00:00 +0000 UTC\\t127.0.0.1:5000/qorpera-apps/middle:build-cache\\n"',
+					'    printf "2026-11-28 18:00:00 +0000 UTC\\t127.0.0.1:5000/qorpera-apps/oldest:build-cache\\n"',
+					"    exit 0",
+					"  fi",
+					'  if [ "$arg" = "--digestfile" ]; then',
+					"    next=$((i + 1))",
+					`    printf '%s\\n' "${fakeDigest}" > "\${!next}"`,
+					"  fi",
+					"done",
+					"exit 0",
+				].join("\n"),
+			);
+			await chmod(join(binDir, "buildah"), 0o755);
+
+			const scriptPath = join(REPO_ROOT, "deploy/web-hosting/builder-railpack.sh");
+			const baseEnv = {
+				PATH: `${binDir}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`,
+				HOME: homeDir,
+			};
+
+			execFileSync(scriptPath, [srcDir, "127.0.0.1:5000/qorpera-apps/unscoped:c0-abcdef123456"], {
+				env: baseEnv,
+				encoding: "utf8",
+			});
+			const unscopedBud = readFileSync(logFile, "utf8")
+				.trim()
+				.split("\n")
+				.find((line) => line.includes(" bud "));
+			expect(unscopedBud).toBeTruthy();
+			expect(unscopedBud).not.toContain("--layers");
+			await writeFile(logFile, "");
+
+			const staleScopeDir = join(homeDir, ".local/share/containers/storage-scopes/stale-company-old");
+			await mkdir(staleScopeDir, { recursive: true });
+			const staleMarker = join(staleScopeDir, ".last-used");
+			await writeFile(staleMarker, "");
+			const twoHoursAgo = new Date(Date.now() - 2 * 3600 * 1000);
+			await utimes(staleMarker, twoHoursAgo, twoHoursAgo);
+
+			const env = {
+				...baseEnv,
+				QORPERA_BUILDAH_CACHE_SCOPE: COMPANY,
+				QORPERA_BUILDAH_CACHE_MAX_REPOS: "2",
+				QORPERA_BUILDAH_MAX_SCOPES: "1",
+			};
+			const out = execFileSync(scriptPath, [srcDir, "127.0.0.1:5000/qorpera-apps/demo:c1-abcdef123456"], {
+				env,
+				encoding: "utf8",
+			}).trim();
+			expect(out).toBe(`127.0.0.1:5000/qorpera-apps/demo@${fakeDigest}`);
+
+			const invocations = readFileSync(logFile, "utf8").trim().split("\n");
+			const budLine = invocations.find((line) => line.includes(" bud "));
+			expect(budLine).toBeTruthy();
+			expect(budLine).toContain("--layers");
+			expect(budLine).toContain(`storage-scopes/${COMPANY}`);
+			expect(
+				invocations.some((line) =>
+					line.includes(
+						" tag 127.0.0.1:5000/qorpera-apps/demo:c1-abcdef123456 127.0.0.1:5000/qorpera-apps/demo:build-cache",
+					),
+				),
+			).toBe(true);
+			expect(
+				invocations.some((line) => line.includes(" rmi 127.0.0.1:5000/qorpera-apps/demo:c1-abcdef123456")),
+			).toBe(true);
+			expect(invocations.some((line) => line.includes(" rmi 127.0.0.1:5000/qorpera-apps/oldest:build-cache"))).toBe(
+				true,
+			);
+			expect(invocations.some((line) => line.includes(" rmi 127.0.0.1:5000/qorpera-apps/newest:build-cache"))).toBe(
+				false,
+			);
+			expect(invocations.some((line) => line.includes(" rmi --prune"))).toBe(true);
+			expect(invocations.some((line) => line.includes("rmi --all --force"))).toBe(true);
+			expect(existsSync(staleScopeDir)).toBe(false);
+
+			expect(() =>
+				execFileSync(scriptPath, [srcDir, "127.0.0.1:5000/qorpera-apps/demo:c2-abcdef123456"], {
+					env: { ...env, QORPERA_BUILDAH_CACHE_SCOPE: "../escape" },
+					stdio: "pipe",
+				}),
+			).toThrow();
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+		}
 	});
 });
