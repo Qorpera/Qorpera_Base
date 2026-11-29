@@ -534,7 +534,7 @@ describe("sidepanel company selector wordmark", () => {
 		expect(name.hidden).toBe(false);
 	});
 
-	it("reflects staged preview wordmarks in preview mode and live files in live mode", async () => {
+	it("reflects an open session's staged wordmark in preview mode, and Base files in live mode or once the session is closed", async () => {
 		const { store, rail, identitySurface } = mountRail({
 			files: { "identity/wordmark.svg": LIGHT_SVG },
 			stagedDarkSvg: DARK_SVG,
@@ -545,9 +545,20 @@ describe("sidepanel company selector wordmark", () => {
 
 		const img = rail.querySelector<HTMLImageElement>(".rail-company-wordmark")!;
 		setTheme("dark");
+		expect(img.getAttribute("src")).toBe(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(LIGHT_SVG)}`);
+
+		store.openDrawer(identitySurface.id, SESSION);
+		await Promise.resolve();
 		expect(img.getAttribute("src")).toBe(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(DARK_SVG)}`);
 
 		store.setMode("live");
+		await Promise.resolve();
+		expect(img.getAttribute("src")).toBe(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(LIGHT_SVG)}`);
+
+		store.setMode("preview");
+		await Promise.resolve();
+		expect(img.getAttribute("src")).toBe(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(DARK_SVG)}`);
+		store.closeDrawer();
 		await Promise.resolve();
 		expect(img.getAttribute("src")).toBe(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(LIGHT_SVG)}`);
 	});
@@ -927,7 +938,7 @@ describe("sidepanel company selector wordmark", () => {
 		expect(cache.get(profileA.profileId)).toBeUndefined();
 	});
 
-	it("keeps cached staged dark wordmark while workspace hydrates and hydrates Identity in parallel", async () => {
+	it("keeps the cached dark wordmark of an open session while its workspace hydrates and hydrates Identity in parallel", async () => {
 		setTheme("dark");
 		const cache = new CompanyWordmarkCache("test-staged");
 		cache.setAccount(userA.id);
@@ -943,6 +954,7 @@ describe("sidepanel company selector wordmark", () => {
 			fakeClient({
 				listSurfaces: vi.fn(async () => [identitySurface]),
 				getSurfaceWorkspace,
+				setPreviewSelection: vi.fn(async () => workspace([], { surface: identitySurface }).previewState),
 			}),
 			{ loadCloudFiles },
 		);
@@ -977,6 +989,7 @@ describe("sidepanel company selector wordmark", () => {
 		expect(img.getAttribute("src")).toBe(svgUrl(DARK_SVG));
 
 		await store.load();
+		store.openDrawer(identitySurface.id, SESSION);
 		store.refreshPendingCloudFiles();
 		await settle();
 		expect(loadCloudFiles).toHaveBeenCalledTimes(1);

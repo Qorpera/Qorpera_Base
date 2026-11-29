@@ -419,15 +419,41 @@ impl Teller {
 					Err(e) => fail(&name, e),
 				}
 			}
-			for mut told in sent {
-				match answers(&mut told.stream, first, window.len(), deadline) {
-					Ok(()) => {
-						self.idle.lock().unwrap().entry(told.name.clone()).or_default().push(told.stream);
-						programs.push(told.name);
+			if sent.len() <= 1 {
+				for mut told in sent {
+					match answers(&mut told.stream, first, window.len(), deadline) {
+						Ok(()) => {
+							self.idle.lock().unwrap().entry(told.name.clone()).or_default().push(told.stream);
+							programs.push(told.name);
+						}
+						// A program that ended meanwhile has no mount left to be stale.
+						Err(_) if self.gone(&told.name) => {}
+						Err(e) => fail(&told.name, e),
 					}
-					// A program that ended meanwhile has no mount left to be stale.
-					Err(_) if self.gone(&told.name) => {}
-					Err(e) => fail(&told.name, e),
+				}
+			} else {
+				let results: Vec<(Telling, io::Result<()>)> = std::thread::scope(|scope| {
+					let handles: Vec<_> = sent
+						.into_iter()
+						.map(|mut told| {
+							scope.spawn(move || {
+								let res = answers(&mut told.stream, first, window.len(), deadline);
+								(told, res)
+							})
+						})
+						.collect();
+					handles.into_iter().map(|h| h.join().unwrap()).collect()
+				});
+				for (told, res) in results {
+					match res {
+						Ok(()) => {
+							self.idle.lock().unwrap().entry(told.name.clone()).or_default().push(told.stream);
+							programs.push(told.name);
+						}
+						// A program that ended meanwhile has no mount left to be stale.
+						Err(_) if self.gone(&told.name) => {}
+						Err(e) => fail(&told.name, e),
+					}
 				}
 			}
 		}

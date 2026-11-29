@@ -30,7 +30,7 @@ const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 const INDEX_SHARDS: usize = 16;
 const SMALL_EXACT_TRIGRAM_LIMIT: usize = 32;
 const SMALL_FILE_COLLECT_LIMIT: u64 = 16 * 1024;
-const MEDIUM_FILE_LIMIT: u64 = 256 * 1024;
+const MEDIUM_FILE_LIMIT: u64 = 1024 * 1024;
 const MAX_INVERTED_TRIGRAMS_PER_DOC: usize = 16_384;
 const PREFETCH_BATCH_SIZE: usize = 256;
 const PREFETCH_MAX_FILE_BYTES: u64 = (CHUNK_BYTES as u64) * 2;
@@ -3256,25 +3256,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 	if needle.is_empty() {
 		return Some(0);
 	}
-	if needle.len() > haystack.len() {
-		return None;
-	}
-	let first = needle[0];
-	let last_idx = needle.len() - 1;
-	let last = needle[last_idx];
-	let limit = haystack.len() - needle.len() + 1;
-	let mut i = 0usize;
-	while i < limit {
-		let Some(rel) = haystack[i..limit].iter().position(|&b| b == first) else {
-			return None;
-		};
-		let pos = i + rel;
-		if haystack[pos + last_idx] == last && &haystack[pos..pos + needle.len()] == needle {
-			return Some(pos);
-		}
-		i = pos + 1;
-	}
-	None
+	memchr::memmem::find(haystack, needle)
 }
 
 enum Matcher {
@@ -3418,6 +3400,27 @@ struct ActiveChunk {
 	data: Arc<Vec<u8>>,
 }
 
+enum ManifestSlice {
+	Chunk {
+		data: Arc<Vec<u8>>,
+		from: usize,
+		to: usize,
+	},
+	Owned(Vec<u8>),
+}
+
+impl std::ops::Deref for ManifestSlice {
+	type Target = [u8];
+
+	#[inline]
+	fn deref(&self) -> &[u8] {
+		match self {
+			ManifestSlice::Chunk { data, from, to } => &data[*from..*to],
+			ManifestSlice::Owned(buf) => buf.as_slice(),
+		}
+	}
+}
+
 fn read_manifest_slice(
 	index: &SharedIndex,
 	profile_id: &str,
@@ -3426,13 +3429,27 @@ fn read_manifest_slice(
 	offset: u64,
 	length: usize,
 	active: &mut Option<ActiveChunk>,
-) -> Result<Vec<u8>, ObjectError> {
+) -> Result<ManifestSlice, ObjectError> {
 	let end = manifest.bytes.min(offset.saturating_add(length as u64));
 	if offset >= end {
-		return Ok(Vec::new());
+		return Ok(ManifestSlice::Owned(Vec::new()));
+	}
+	let first = manifest.chunks.partition_point(|c| c.start + c.bytes as u64 <= offset);
+	if let Some(chunk) = manifest.chunks.get(first) {
+		if chunk.start < end && end <= chunk.start + chunk.bytes as u64 {
+			let data = if let Some(cached) = active.as_ref().filter(|a| a.chunk_idx == first && a.sha256 == chunk.sha256_bytes) {
+				cached.data.clone()
+			} else {
+				let loaded = index.load_chunk(profile_id, profile_uuid, chunk)?;
+				*active = Some(ActiveChunk { chunk_idx: first, sha256: chunk.sha256_bytes, data: loaded.clone() });
+				loaded
+			};
+			let from = offset.saturating_sub(chunk.start) as usize;
+			let to = (end - chunk.start).min(chunk.bytes as u64) as usize;
+			return Ok(ManifestSlice::Chunk { data, from, to });
+		}
 	}
 	let mut out = Vec::with_capacity((end - offset) as usize);
-	let first = manifest.chunks.partition_point(|c| c.start + c.bytes as u64 <= offset);
 	for (rel, chunk) in manifest.chunks[first..].iter().enumerate() {
 		if chunk.start >= end {
 			break;
@@ -3449,7 +3466,7 @@ fn read_manifest_slice(
 		let to = (end - chunk.start).min(chunk.bytes as u64) as usize;
 		out.extend_from_slice(&data[from..to]);
 	}
-	Ok(out)
+	Ok(ManifestSlice::Owned(out))
 }
 
 struct InvUpdate {
@@ -4053,7 +4070,7 @@ fn execute_search_with_tree(
 			if !started {
 				started = true;
 				record_read(entry, entry_idx, &mut state, &mut read_indices, &mut read_ranges);
-				if offset == 0 && piece[..piece.len().min(BINARY_PROBE)].contains(&0) {
+				if offset == 0 && memchr::memchr(0, &piece[..piece.len().min(BINARY_PROBE)]).is_some() {
 					if piece_bytes >= BINARY_PROBE {
 						if let Some(m_sha) = manifest_sha {
 							index.put_trigram(
@@ -4081,21 +4098,21 @@ fn execute_search_with_tree(
 			if let Some(b) = builder.as_mut() {
 				b.push_raw_chunk(&piece, last);
 			}
-			let bytes: Vec<u8> = if carry.is_empty() {
+			let bytes = if carry.is_empty() {
 				piece
 			} else {
 				let mut merged = Vec::with_capacity(carry.len() + piece.len());
 				merged.extend_from_slice(&carry);
 				merged.extend_from_slice(&piece);
-				merged
+				ManifestSlice::Owned(merged)
 			};
 			let base = offset - carry.len() as u64;
-			let cut_at = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |p| p + 1);
+			let cut_at = memchr::memrchr(b'\n', &bytes).map_or(0, |p| p + 1);
 			let whole = &bytes[..cut_at];
 
 			if cut_at > 0 && !line_hit && !long && wanted == 0 && !matcher.chunk_has_match(whole, &mut scratch) {
 				let mut from_pos = 0usize;
-				while let Some(rel) = whole[from_pos..].iter().position(|&b| b == b'\n') {
+				while let Some(rel) = memchr::memchr(b'\n', &whole[from_pos..]) {
 					let nl = from_pos + rel;
 					if use_regex && nl - from_pos > longest_line {
 						long_lines += 1;
@@ -4110,7 +4127,7 @@ fn execute_search_with_tree(
 						let begin = if stop == 0 {
 							0
 						} else {
-							whole[..stop].iter().rposition(|&b| b == b'\n').map_or(0, |p| p + 1)
+							memchr::memrchr(b'\n', &whole[..stop]).map_or(0, |p| p + 1)
 						};
 						tail.push(ContextLine { text: context_text(&whole[begin..stop]), start: base + begin as u64 });
 						if begin == 0 {
@@ -4129,7 +4146,7 @@ fn execute_search_with_tree(
 			} else {
 				let mut start = 0usize;
 				while start < cut_at {
-					let Some(rel) = bytes[start..cut_at].iter().position(|&b| b == b'\n') else {
+					let Some(rel) = memchr::memchr(b'\n', &bytes[start..cut_at]) else {
 						break;
 					};
 					let stop = start + rel;

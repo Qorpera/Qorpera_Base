@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import http from "node:http";
 import { after, before, describe, it } from "node:test";
+import pg from "pg";
 import { companyDatabase, folderPassword, Gateway, listMembers, Platform, POOL_SIZE, serve } from "./gateway.mjs";
 import {
 	COUNT,
@@ -1500,6 +1501,69 @@ put(ENV_B, {
 		const logged = await change(owner, "remove-logged", { id: 15 });
 		assert.deepEqual([logged.status, logged.value.changed, logged.value.rows], [200, 1, [[true]]], JSON.stringify(logged.value));
 		assert.deepEqual(await desk("select count(*)::int as n from desk.log where line = 'removed 15'"), { n: 1 });
+	});
+
+	it("caches clean unwatched schema checks for 15s and invalidates on schema epoch bump", async () => {
+		await writersGone();
+		await withGateway({ limits: LIMITS_HERE }, async () => {
+			let unwatchedCalls = 0;
+			const origQuery = pg.Client.prototype.query;
+			pg.Client.prototype.query = function (config, values, callback) {
+				const text = typeof config === "string" ? config : config?.text;
+				if (typeof text === "string" && text.includes("qorpera_data.unwatched")) unwatchedCalls += 1;
+				return origQuery.call(this, config, values, callback);
+			};
+			try {
+				assert.equal((await change(owner, "open-ticket", { title: "Cache 1" })).status, 200);
+				assert.equal(unwatchedCalls, 1);
+				assert.equal((await change(owner, "open-ticket", { title: "Cache 2" })).status, 200);
+				assert.equal(unwatchedCalls, 1);
+
+				const current = (await ask(viewer, "query", { database: "desk", question: "open" })).value;
+				const waiting = call(viewer, "watch", { watches: [{ database: "desk", question: "open", etag: current.etag }], wait: 3 });
+				await sleep(50);
+				await asAdmin(companyDatabase(ENV_A), "select pg_notify('qorpera_data', 'desk.*')");
+				await waiting;
+
+				assert.equal((await change(owner, "open-ticket", { title: "Cache 3" })).status, 200);
+				assert.equal(unwatchedCalls, 2);
+			} finally {
+				pg.Client.prototype.query = origQuery;
+			}
+		});
+	});
+
+	it("caches pg_database_size checks in watchOnce for 30s and invalidates on writes", async () => {
+		await writersGone();
+		await withGateway({ limits: LIMITS_HERE }, async (other) => {
+			const seenCachedArgs = [];
+			const origQuery = pg.Pool.prototype.query;
+			pg.Pool.prototype.query = function (config, values, callback) {
+				const text = typeof config === "string" ? config : config?.text;
+				if (typeof text === "string" && text.includes("pg_catalog.pg_database_size")) {
+					seenCachedArgs.push([...(values?.[0] ?? [])]);
+				}
+				return origQuery.call(this, config, values, callback);
+			};
+			try {
+				const targetDb = companyDatabase(ENV_A);
+				await other.watchOnce();
+				assert.equal(seenCachedArgs.length, 1);
+				assert.ok(!seenCachedArgs[0].includes(targetDb));
+
+				await other.watchOnce();
+				assert.equal(seenCachedArgs.length, 2);
+				assert.ok(seenCachedArgs[1].includes(targetDb));
+
+				assert.equal((await change(owner, "open-ticket", { title: "Size invalidation" })).status, 200);
+
+				await other.watchOnce();
+				assert.equal(seenCachedArgs.length, 3);
+				assert.ok(!seenCachedArgs[2].includes(targetDb));
+			} finally {
+				pg.Pool.prototype.query = origQuery;
+			}
+		});
 	});
 
 });

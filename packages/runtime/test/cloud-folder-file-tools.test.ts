@@ -379,9 +379,9 @@ it("shares one result alike among files too large to show whole, each with its o
 	expect(on.bytesRead).toBeGreaterThan(0);
 });
 
-it("reads entries side by side and bytes in bounded parallel up to 6 while serializing identical fileSha256", async () => {
+it("reads entries side by side and bytes in bounded parallel up to 16 while serializing identical fileSha256", async () => {
 	const files: Record<string, string> = {};
-	for (let n = 0; n < 10; n++) files[`docs/f${n}.md`] = `file ${n} `.repeat(100);
+	for (let n = 0; n < 18; n++) files[`docs/f${n}.md`] = `file ${n} `.repeat(50);
 	files["docs/copy-1.md"] = "the same words in two files ".repeat(40);
 	files["docs/copy-2.md"] = "the same words in two files ".repeat(40);
 	let ranges = 0;
@@ -422,9 +422,9 @@ it("reads entries side by side and bytes in bounded parallel up to 6 while seria
 	expect(parse(content).files.map((file: { path: string; text: string }) => [file.path, file.text])).toEqual(
 		Object.entries(files),
 	);
-	expect(mostReads).toBe(12);
+	expect(mostReads).toBe(20);
 	expect(mostRanges).toBeGreaterThan(1);
-	expect(mostRanges).toBeLessThanOrEqual(6);
+	expect(mostRanges).toBeLessThanOrEqual(16);
 	expect(f.releases).toHaveLength(1);
 	const range = vi.spyOn(f.folder, "readRange").mockImplementation(async (entry, offset, length, signal) => {
 		if (entry.path === "docs/f0.md") throw new CloudRuntimeDiagnosticError("timeout");

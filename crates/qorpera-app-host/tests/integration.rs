@@ -2800,6 +2800,92 @@ async fn lxd_driver_allows_160_stopped_hibernated_apps_within_1gib_budget() {
 }
 
 #[tokio::test]
+async fn lxd_driver_reuses_unix_keepalive_connection_across_lifecycle_calls() {
+    use http::Response;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+
+    let accepted_conns = Arc::new(AtomicUsize::new(0));
+    let sock_path = PathBuf::from(format!("/tmp/qlxd-keepalive-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&sock_path);
+    let unix_listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+    let accepted_srv = Arc::clone(&accepted_conns);
+    let srv_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = unix_listener.accept().await else {
+                break;
+            };
+            accepted_srv.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |req: Request<hyper::body::Incoming>| async move {
+                    let method = req.method().clone();
+                    let path = req.uri().path().to_string();
+                    let _ = req.into_body().collect().await;
+                    let body = if method == Method::GET && path.ends_with("/state") {
+                        serde_json::json!({
+                            "type": "sync",
+                            "status_code": 200,
+                            "metadata": { "status": "Running" }
+                        })
+                    } else if method == Method::PUT && path.ends_with("/state") {
+                        serde_json::json!({
+                            "type": "sync",
+                            "status_code": 200,
+                            "metadata": {}
+                        })
+                    } else {
+                        serde_json::json!({
+                            "type": "sync",
+                            "status_code": 200,
+                            "metadata": {
+                                "name": "qapp-dep-ka",
+                                "status": "Frozen",
+                                "config": {
+                                    "limits.cpu": "1",
+                                    "limits.memory": "512MiB"
+                                },
+                                "expanded_config": {
+                                    "limits.cpu": "1",
+                                    "limits.memory": "512MiB"
+                                },
+                                "devices": {}
+                            }
+                        })
+                    };
+                    Ok::<_, std::convert::Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/json")
+                            .body(Full::new(Bytes::from(body.to_string())))
+                            .unwrap(),
+                    )
+                });
+                let _ = http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+
+    let driver = LxdAppDriver::with_socket_path(
+        "qorpera-web-apps".to_string(),
+        "qorpera-web-apps-egress".to_string(),
+        "127.0.0.1".to_string(),
+        sock_path.clone(),
+    );
+
+    assert!(driver.is_running("dep-ka").await);
+    assert!(driver.is_running("dep-ka").await);
+    driver.freeze("dep-ka").await.unwrap();
+    driver.unfreeze("dep-ka").await.unwrap();
+    driver.stop("dep-ka").await.unwrap();
+
+    assert_eq!(accepted_conns.load(Ordering::SeqCst), 1);
+
+    srv_task.abort();
+    let _ = std::fs::remove_file(&sock_path);
+}
+
+#[tokio::test]
 async fn persists_non_secret_state_adopts_running_frozen_and_cleans_orphans_across_restart() {
     struct PersistentMockInstance {
         runtime_id: String,
@@ -3353,4 +3439,449 @@ async fn adoption_handles_failure_corrupt_state_hibernated_live_and_superseded_b
     assert!(!entries.iter().any(|n| n.starts_with(".corrupt-state.json.tmp.")));
 
     let _ = std::fs::remove_dir_all(&state_dir);
+}
+
+#[tokio::test]
+async fn lxd_driver_pending_budget_guard_rejects_concurrent_second_start_while_first_creates() {
+    use http::Response;
+    use http_body_util::{BodyExt, Full};
+    use hyper::body::Incoming;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use qorpera_app_host::driver::WebAppBudget;
+
+    let tmp_root = std::env::temp_dir().join(format!("qapp-pbg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    std::fs::create_dir_all(&tmp_root).unwrap();
+    let sock_path = tmp_root.join("lxd.sock");
+    let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+
+    let post_count = Arc::new(AtomicUsize::new(0));
+    let create_entered = Arc::new(tokio::sync::Notify::new());
+    let release_create = Arc::new(tokio::sync::Notify::new());
+    let instances: Arc<Mutex<HashMap<String, serde_json::Value>>> = Arc::new(Mutex::new(HashMap::new()));
+
+    let post_srv = Arc::clone(&post_count);
+    let entered_srv = Arc::clone(&create_entered);
+    let release_srv = Arc::clone(&release_create);
+    let inst_srv = Arc::clone(&instances);
+    let srv_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let io = TokioIo::new(stream);
+            let post_req = Arc::clone(&post_srv);
+            let entered_req = Arc::clone(&entered_srv);
+            let release_req = Arc::clone(&release_srv);
+            let inst_req = Arc::clone(&inst_srv);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let method = req.method().clone();
+                    let path = req.uri().path().to_string();
+                    let post_h = Arc::clone(&post_req);
+                    let entered_h = Arc::clone(&entered_req);
+                    let release_h = Arc::clone(&release_req);
+                    let inst_h = Arc::clone(&inst_req);
+                    async move {
+                        let body = req
+                            .into_body()
+                            .collect()
+                            .await
+                            .map(|c| c.to_bytes())
+                            .unwrap_or_default();
+                        let reply = |status: StatusCode, val: serde_json::Value| {
+                            Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(status)
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::from(serde_json::to_vec(&val).unwrap())))
+                                    .unwrap(),
+                            )
+                        };
+                        if method == Method::GET && path == "/1.0/instances" {
+                            let vals: Vec<serde_json::Value> =
+                                inst_h.lock().unwrap().values().cloned().collect();
+                            return reply(
+                                StatusCode::OK,
+                                serde_json::json!({ "type": "sync", "status_code": 200, "metadata": vals }),
+                            );
+                        }
+                        if method == Method::POST && path == "/1.0/instances" {
+                            post_h.fetch_add(1, Ordering::SeqCst);
+                            entered_h.notify_one();
+                            release_h.notified().await;
+                            let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                            let name = parsed["name"].as_str().unwrap().to_string();
+                            inst_h.lock().unwrap().insert(
+                                name.clone(),
+                                serde_json::json!({
+                                    "name": name,
+                                    "status": "Running",
+                                    "config": parsed["config"],
+                                    "expanded_config": parsed["config"],
+                                    "devices": parsed["devices"]
+                                }),
+                            );
+                            return reply(
+                                StatusCode::OK,
+                                serde_json::json!({ "type": "sync", "status_code": 200, "metadata": {} }),
+                            );
+                        }
+                        if let Some(rest) = path.strip_prefix("/1.0/instances/") {
+                            if let Some((cname, "state")) = rest.split_once('/') {
+                                let _ = cname;
+                                return reply(
+                                    StatusCode::OK,
+                                    serde_json::json!({ "type": "sync", "status_code": 200, "metadata": {} }),
+                                );
+                            }
+                            if method == Method::GET {
+                                if let Some(val) = inst_h.lock().unwrap().get(rest).cloned() {
+                                    return reply(
+                                        StatusCode::OK,
+                                        serde_json::json!({ "type": "sync", "status_code": 200, "metadata": val }),
+                                    );
+                                }
+                            }
+                        }
+                        reply(
+                            StatusCode::NOT_FOUND,
+                            serde_json::json!({ "type": "error", "status_code": 404, "error": "not found" }),
+                        )
+                    }
+                });
+                let _ = http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+
+    let driver = Arc::new(
+        LxdAppDriver::with_socket_path(
+            "qorpera-web-apps".to_string(),
+            "qorpera-web-apps-egress".to_string(),
+            "127.0.0.1".to_string(),
+            sock_path.clone(),
+        )
+        .with_budget(WebAppBudget {
+            max_containers: 1,
+            max_memory_bytes: 512 * 1024 * 1024,
+            max_running_cpu_millis: 1000,
+        }),
+    );
+    let logs = Arc::new(LogRingBuffer::new(32, 8 * 1024));
+    let spec1 = AppLaunchSpec {
+        deployment_id: "dep-pbg-1".to_string(),
+        site_id: "site-pbg-1".to_string(),
+        oci_image_ref: Some("a".repeat(64)),
+        command: None,
+        port: 19101,
+        health_path: "/".to_string(),
+        memory_mb: 256,
+        vcpu_limit: 1.0,
+        pids_limit: 128,
+        env: HashMap::new(),
+    };
+    let spec2 = AppLaunchSpec {
+        deployment_id: "dep-pbg-2".to_string(),
+        site_id: "site-pbg-2".to_string(),
+        port: 19102,
+        ..spec1.clone()
+    };
+
+    let d1 = Arc::clone(&driver);
+    let l1 = Arc::clone(&logs);
+    let first_task = tokio::spawn(async move { d1.start(spec1, l1).await });
+    tokio::time::timeout(Duration::from_secs(10), create_entered.notified())
+        .await
+        .expect("first start did not reach LXD POST /1.0/instances");
+
+    let second_err = driver.start(spec2, Arc::clone(&logs)).await.unwrap_err();
+    assert!(second_err.starts_with("web_app_budget_exceeded"), "got {second_err}");
+    assert_eq!(post_count.load(Ordering::SeqCst), 1);
+
+    release_create.notify_one();
+    let first_handle = first_task.await.unwrap().unwrap();
+    assert_eq!(first_handle.upstream_addr, "127.0.0.1:19101");
+
+    srv_task.abort();
+    let _ = std::fs::remove_dir_all(&tmp_root);
+}
+
+#[tokio::test]
+async fn oci_gc_waits_for_active_upload_and_deletes_only_unreferenced_images() {
+    use http::Response;
+    use http_body_util::{BodyExt, Full};
+    use hyper::body::Incoming;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use qorpera_app_host::oci::{
+        ensure_oci_image_imported, gc_unused_oci_images, sha256_hex, OciImportConfig, OciImportLocks,
+    };
+
+    let tmp_root = std::env::temp_dir().join(format!("qapp-ocigc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    std::fs::create_dir_all(&tmp_root).unwrap();
+
+    let mut hdr = [0u8; 512];
+    let name = b"app/hi.txt";
+    hdr[..name.len()].copy_from_slice(name);
+    hdr[100..108].copy_from_slice(b"0000644\0");
+    hdr[108..116].copy_from_slice(b"0000000\0");
+    hdr[116..124].copy_from_slice(b"0000000\0");
+    let payload = b"hi";
+    hdr[124..136].copy_from_slice(format!("{:011o}\0", payload.len()).as_bytes());
+    hdr[136..148].copy_from_slice(b"14521000000\0");
+    hdr[148..156].fill(b' ');
+    hdr[156] = b'0';
+    hdr[257..263].copy_from_slice(b"ustar\0");
+    hdr[263..265].copy_from_slice(b"00");
+    let sum: u64 = hdr.iter().map(|&b| b as u64).sum();
+    hdr[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    let mut layer_buf = Vec::with_capacity(2048);
+    layer_buf.extend_from_slice(&hdr);
+    layer_buf.extend_from_slice(payload);
+    layer_buf.resize(1024, 0);
+    layer_buf.extend_from_slice(&[0u8; 1024]);
+    let layer_digest = format!("sha256:{}", sha256_hex(&layer_buf));
+
+    let cfg_bytes = serde_json::to_vec(&serde_json::json!({
+        "architecture": "amd64",
+        "os": "linux",
+        "config": { "Env": ["PORT=3000"], "Cmd": ["/bin/sh"] }
+    }))
+    .unwrap();
+    let cfg_digest = format!("sha256:{}", sha256_hex(&cfg_bytes));
+    let manifest_bytes = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": { "digest": cfg_digest, "size": cfg_bytes.len() },
+        "layers": [{ "mediaType": "application/vnd.oci.image.layer.v1.tar", "digest": layer_digest, "size": layer_buf.len() }]
+    }))
+    .unwrap();
+    let manifest_digest = format!("sha256:{}", sha256_hex(&manifest_bytes));
+
+    let reg_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let reg_addr = reg_listener.local_addr().unwrap();
+    let reg_server = format!("http://{reg_addr}");
+    let alias_ref = format!("qorpera-apps/demo@{manifest_digest}");
+    let mb = Bytes::from(manifest_bytes);
+    let cb = Bytes::from(cfg_bytes);
+    let lb = Bytes::from(layer_buf);
+    let reg_srv = tokio::spawn(async move {
+        while let Ok((stream, _)) = reg_listener.accept().await {
+            let io = TokioIo::new(stream);
+            let mb = mb.clone();
+            let cb = cb.clone();
+            let lb = lb.clone();
+            let md = manifest_digest.clone();
+            let cd = cfg_digest.clone();
+            let ld = layer_digest.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let path = req.uri().path().to_string();
+                    let mb = mb.clone();
+                    let cb = cb.clone();
+                    let lb = lb.clone();
+                    let md = md.clone();
+                    let cd = cd.clone();
+                    let ld = ld.clone();
+                    async move {
+                        if path == format!("/v2/qorpera-apps/demo/manifests/{md}") {
+                            return Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("docker-content-digest", md)
+                                    .body(Full::new(mb))
+                                    .unwrap(),
+                            );
+                        }
+                        if path == format!("/v2/qorpera-apps/demo/blobs/{cd}") {
+                            return Ok(Response::builder().status(StatusCode::OK).body(Full::new(cb)).unwrap());
+                        }
+                        if path == format!("/v2/qorpera-apps/demo/blobs/{ld}") {
+                            return Ok(Response::builder().status(StatusCode::OK).body(Full::new(lb)).unwrap());
+                        }
+                        Ok(Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .body(Full::new(Bytes::new()))
+                            .unwrap())
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+
+    let stale_fp = "c".repeat(64);
+    let fresh_fp = "d".repeat(64);
+    let aliases: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::from([(
+        "qoci-stale".to_string(),
+        stale_fp.clone(),
+    )])));
+    let deleted: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let alias_lists = Arc::new(AtomicUsize::new(0));
+    let upload_entered = Arc::new(tokio::sync::Notify::new());
+    let release_upload = Arc::new(tokio::sync::Notify::new());
+
+    let sock_path = tmp_root.join("lxd.sock");
+    let lxd_listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+    let aliases_srv = Arc::clone(&aliases);
+    let deleted_srv = Arc::clone(&deleted);
+    let lists_srv = Arc::clone(&alias_lists);
+    let entered_srv = Arc::clone(&upload_entered);
+    let release_srv = Arc::clone(&release_upload);
+    let fresh_srv = fresh_fp.clone();
+    let lxd_srv = tokio::spawn(async move {
+        while let Ok((stream, _)) = lxd_listener.accept().await {
+            let io = TokioIo::new(stream);
+            let aliases_r = Arc::clone(&aliases_srv);
+            let deleted_r = Arc::clone(&deleted_srv);
+            let lists_r = Arc::clone(&lists_srv);
+            let entered_r = Arc::clone(&entered_srv);
+            let release_r = Arc::clone(&release_srv);
+            let fresh_r = fresh_srv.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let method = req.method().clone();
+                    let path = req.uri().path().to_string();
+                    let aliases_h = Arc::clone(&aliases_r);
+                    let deleted_h = Arc::clone(&deleted_r);
+                    let lists_h = Arc::clone(&lists_r);
+                    let entered_h = Arc::clone(&entered_r);
+                    let release_h = Arc::clone(&release_r);
+                    let fresh_h = fresh_r.clone();
+                    async move {
+                        let body = req
+                            .into_body()
+                            .collect()
+                            .await
+                            .map(|c| c.to_bytes())
+                            .unwrap_or_default();
+                        let reply = |status: StatusCode, val: serde_json::Value| {
+                            Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(status)
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::from(serde_json::to_vec(&val).unwrap())))
+                                    .unwrap(),
+                            )
+                        };
+                        if method == Method::GET && path == "/1.0/images/aliases" {
+                            lists_h.fetch_add(1, Ordering::SeqCst);
+                            let list: Vec<serde_json::Value> = aliases_h
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .map(|(name, target)| serde_json::json!({ "name": name, "target": target }))
+                                .collect();
+                            return reply(
+                                StatusCode::OK,
+                                serde_json::json!({ "type": "sync", "status_code": 200, "metadata": list }),
+                            );
+                        }
+                        if method == Method::GET && path.starts_with("/1.0/images/aliases/") {
+                            let name = path.trim_start_matches("/1.0/images/aliases/");
+                            return match aliases_h.lock().unwrap().get(name).cloned() {
+                                Some(target) => reply(
+                                    StatusCode::OK,
+                                    serde_json::json!({ "type": "sync", "status_code": 200, "metadata": { "name": name, "target": target } }),
+                                ),
+                                None => reply(
+                                    StatusCode::NOT_FOUND,
+                                    serde_json::json!({ "type": "error", "status_code": 404, "error": "not found" }),
+                                ),
+                            };
+                        }
+                        if method == Method::POST && path == "/1.0/images/aliases" {
+                            let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                            aliases_h.lock().unwrap().insert(
+                                doc["name"].as_str().unwrap().to_string(),
+                                doc["target"].as_str().unwrap().to_string(),
+                            );
+                            return reply(
+                                StatusCode::OK,
+                                serde_json::json!({ "type": "sync", "status_code": 200, "metadata": {} }),
+                            );
+                        }
+                        if method == Method::POST && path == "/1.0/images" {
+                            entered_h.notify_one();
+                            release_h.notified().await;
+                            return reply(
+                                StatusCode::OK,
+                                serde_json::json!({
+                                    "type": "sync",
+                                    "status_code": 200,
+                                    "metadata": { "fingerprint": fresh_h }
+                                }),
+                            );
+                        }
+                        if method == Method::GET && path == "/1.0/instances" {
+                            return reply(
+                                StatusCode::OK,
+                                serde_json::json!({ "type": "sync", "status_code": 200, "metadata": [] }),
+                            );
+                        }
+                        if method == Method::DELETE && path.starts_with("/1.0/images/") {
+                            let fp = path.trim_start_matches("/1.0/images/").to_string();
+                            deleted_h.lock().unwrap().push(fp.clone());
+                            aliases_h.lock().unwrap().retain(|_, v| v != &fp);
+                            return reply(
+                                StatusCode::OK,
+                                serde_json::json!({ "type": "sync", "status_code": 200, "metadata": {} }),
+                            );
+                        }
+                        reply(
+                            StatusCode::NOT_FOUND,
+                            serde_json::json!({ "type": "error", "status_code": 404, "error": "not found" }),
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+
+    let init_bin = tmp_root.join("qorpera-oci-init");
+    std::fs::write(&init_bin, b"FAKE-INIT").unwrap();
+    let cfg = OciImportConfig {
+        staging_dir: tmp_root.join("staging"),
+        init_binary_path: init_bin,
+        registry_auth_header: None,
+    };
+    let locks = Arc::new(OciImportLocks::new());
+
+    let sp = sock_path.clone();
+    let l1 = Arc::clone(&locks);
+    let import_task = tokio::spawn(async move {
+        ensure_oci_image_imported(&sp, "qorpera-web-apps", &reg_server, &alias_ref, &cfg, &l1).await
+    });
+
+    tokio::time::timeout(Duration::from_secs(10), upload_entered.notified())
+        .await
+        .expect("upload did not reach LXD POST /1.0/images");
+    let lists_before_gc = alias_lists.load(Ordering::SeqCst);
+
+    let sp_gc = sock_path.clone();
+    let l_gc = Arc::clone(&locks);
+    let gc_task = tokio::spawn(async move {
+        gc_unused_oci_images(&sp_gc, "qorpera-web-apps", &l_gc).await
+    });
+
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(
+        alias_lists.load(Ordering::SeqCst),
+        lists_before_gc,
+        "gc must wait on gc_rwlock while image upload holds read lock"
+    );
+
+    release_upload.notify_one();
+    let (imported_fp, pin) = import_task.await.unwrap().unwrap();
+    assert_eq!(imported_fp, fresh_fp);
+    let deleted_count = gc_task.await.unwrap().unwrap();
+    assert_eq!(deleted_count, 1);
+    assert_eq!(*deleted.lock().unwrap(), vec![stale_fp]);
+    drop(pin);
+
+    reg_srv.abort();
+    lxd_srv.abort();
+    let _ = std::fs::remove_dir_all(&tmp_root);
 }

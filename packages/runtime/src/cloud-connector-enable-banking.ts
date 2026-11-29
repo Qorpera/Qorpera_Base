@@ -150,6 +150,7 @@ export class EnableBankingClient {
 	readonly #key: KeyObject;
 	readonly #fetch: typeof fetch;
 	readonly #now: () => Date;
+	#cachedToken: { readonly token: string; readonly issuedSec: number; readonly expiresSec: number } | undefined;
 
 	constructor(app: EnableBankingApp, fetchImpl: typeof fetch, now: () => Date = () => new Date()) {
 		this.#app = app;
@@ -157,6 +158,16 @@ export class EnableBankingClient {
 		if (this.#key.asymmetricKeyType !== "rsa") throw new Error("The Enable Banking key must be an RSA key");
 		this.#fetch = fetchImpl;
 		this.#now = now;
+	}
+
+	#authorizationToken(): string {
+		const nowSec = Math.floor(this.#now().getTime() / 1000);
+		const cached = this.#cachedToken;
+		if (cached && nowSec >= cached.issuedSec && nowSec < cached.expiresSec) return cached.token;
+		const nowDate = new Date(nowSec * 1000);
+		const token = enableBankingToken(this.#app, this.#key, nowDate);
+		this.#cachedToken = { token, issuedSec: nowSec, expiresSec: nowSec + TOKEN_SECONDS - 30 };
+		return token;
 	}
 
 	async #call(
@@ -173,7 +184,7 @@ export class EnableBankingClient {
 			signal,
 			...(options.query ? { query: options.query } : {}),
 			headers: {
-				authorization: `Bearer ${enableBankingToken(this.#app, this.#key, this.#now())}`,
+				authorization: `Bearer ${this.#authorizationToken()}`,
 				...(options.body === undefined ? {} : { "content-type": "application/json" }),
 			},
 			...(options.body === undefined ? {} : { body: JSON.stringify(options.body) }),
