@@ -350,10 +350,10 @@ export class SurfaceRail {
 	#hoveredFigure: { readonly surfaceId: string; readonly figure: SurfaceFigureId } | undefined;
 	#activeSlug: string | undefined;
 	#pendingRevealSlug: string | undefined;
-	#dockObserver: ResizeObserver | undefined;
+	#railObserver: ResizeObserver | undefined;
 	#observedScroll: HTMLElement | undefined;
 	#observedDock: HTMLElement | undefined;
-	#lastDockHeight = 0;
+	#lastVisibleSpan = 0;
 	#shown: readonly unknown[] | undefined;
 	#arranged: ArrangedRail<SurfaceSummary> = { loose: [], sections: [] };
 
@@ -380,7 +380,7 @@ export class SurfaceRail {
 		this.el.addEventListener("contextmenu", (event) => this.#menu(event), { signal });
 		pressToOpenMenu(this.el, signal, (event) => this.#menu(event));
 		this.el.addEventListener("keydown", (event) => this.#keydown(event), { signal });
-		signal.addEventListener("abort", () => this.#stopDockObserver(), { once: true });
+		signal.addEventListener("abort", () => this.#stopRailObserver(), { once: true });
 	}
 
 	canDrag(itemId: string): boolean {
@@ -844,7 +844,7 @@ export class SurfaceRail {
 	}
 
 	revealActive(): void {
-		this.#syncDockObserver();
+		this.#syncRailObserver();
 		if (this.#pendingRevealSlug) this.#revealActiveRow();
 	}
 
@@ -855,9 +855,9 @@ export class SurfaceRail {
 		const active = [...this.#rows.values()].find((entry) => entry.el.dataset.surfaceSlug === slug)?.el;
 		if (!scroll || !active) return;
 		this.#pendingRevealSlug = undefined;
-		const dock = scroll.querySelector<HTMLElement>(":scope > .rail-dock");
+		const dock = scroll.querySelector<HTMLElement>(":scope > .rail-dock") ?? undefined;
 		const dockRect = dock?.getBoundingClientRect();
-		this.#lastDockHeight = dockRect?.height ?? 0;
+		this.#lastVisibleSpan = this.#visibleSpan(scroll, dock);
 		if (scroll.scrollHeight <= scroll.clientHeight) return;
 		const scrollRect = scroll.getBoundingClientRect();
 		const rowRect = active.getBoundingClientRect();
@@ -874,58 +874,61 @@ export class SurfaceRail {
 		}
 	}
 
-	#stopDockObserver(): void {
-		this.#dockObserver?.disconnect();
-		this.#dockObserver = undefined;
-		this.#observedScroll = undefined;
-		this.#observedDock = undefined;
-		this.#lastDockHeight = 0;
+	#visibleSpan(scroll: HTMLElement, dock: HTMLElement | undefined): number {
+		const dockRect = dock?.getBoundingClientRect();
+		const dockHeight = dockRect && dockRect.height > 0 ? dockRect.height : 0;
+		return Math.max(0, scroll.getBoundingClientRect().height - dockHeight);
 	}
 
-	#syncDockObserver(): void {
+	#observeRailElements(scroll: HTMLElement, dock: HTMLElement | undefined): void {
+		this.#railObserver?.disconnect();
+		this.#railObserver = undefined;
+		if (typeof ResizeObserver === "undefined") return;
+		this.#railObserver = new ResizeObserver(() => this.#handleRailResize());
+		this.#railObserver.observe(scroll);
+		if (dock) this.#railObserver.observe(dock);
+	}
+
+	#stopRailObserver(): void {
+		this.#railObserver?.disconnect();
+		this.#railObserver = undefined;
+		this.#observedScroll = undefined;
+		this.#observedDock = undefined;
+		this.#lastVisibleSpan = 0;
+	}
+
+	#syncRailObserver(): void {
 		const scroll = this.el.closest<HTMLElement>(".rail-scroll") ?? undefined;
 		const dock = scroll?.querySelector<HTMLElement>(":scope > .rail-dock") ?? undefined;
 		if (!scroll) {
-			this.#stopDockObserver();
+			this.#stopRailObserver();
 			return;
 		}
 		if (scroll !== this.#observedScroll) {
-			this.#dockObserver?.disconnect();
-			this.#dockObserver = undefined;
 			this.#observedScroll = scroll;
 			this.#observedDock = dock;
-			this.#lastDockHeight = dock?.getBoundingClientRect().height ?? 0;
-			if (dock && typeof ResizeObserver !== "undefined") {
-				this.#dockObserver = new ResizeObserver(() => this.#handleDockResize());
-				this.#dockObserver.observe(dock);
-			}
+			this.#lastVisibleSpan = this.#visibleSpan(scroll, dock);
+			this.#observeRailElements(scroll, dock);
 			return;
 		}
 		if (dock === this.#observedDock) return;
-		this.#dockObserver?.disconnect();
-		this.#dockObserver = undefined;
 		this.#observedDock = dock;
-		if (dock) {
-			if (typeof ResizeObserver !== "undefined") {
-				this.#dockObserver = new ResizeObserver(() => this.#handleDockResize());
-				this.#dockObserver.observe(dock);
-			}
-			this.#handleDockResize();
-		} else {
-			this.#lastDockHeight = 0;
-		}
+		this.#observeRailElements(scroll, dock);
+		this.#handleRailResize();
 	}
 
-	#handleDockResize(): void {
+	#handleRailResize(): void {
 		const scroll = this.#observedScroll;
-		const dock = this.#observedDock;
-		if (!scroll || !dock || !scroll.isConnected || !dock.isConnected) return;
-		const dockRect = dock.getBoundingClientRect();
-		const nextHeight = dockRect.height;
-		const prevHeight = this.#lastDockHeight;
-		this.#lastDockHeight = nextHeight;
+		if (!scroll || !scroll.isConnected) return;
+		const dock = this.#observedDock?.isConnected ? this.#observedDock : undefined;
+		const scrollRect = scroll.getBoundingClientRect();
+		const dockRect = dock?.getBoundingClientRect();
+		const dockHeight = dockRect && dockRect.height > 0 ? dockRect.height : 0;
+		const nextSpan = Math.max(0, scrollRect.height - dockHeight);
+		const prevSpan = this.#lastVisibleSpan;
+		this.#lastVisibleSpan = nextSpan;
 		if (
-			nextHeight <= prevHeight + 0.5 ||
+			nextSpan >= prevSpan - 0.5 ||
 			!this.#activeSlug ||
 			this.#pendingRevealSlug ||
 			scroll.scrollHeight <= scroll.clientHeight
@@ -934,15 +937,13 @@ export class SurfaceRail {
 		}
 		const active = [...this.#rows.values()].find((entry) => entry.el.dataset.surfaceSlug === this.#activeSlug)?.el;
 		if (!active) return;
-		const scrollRect = scroll.getBoundingClientRect();
 		const rowRect = active.getBoundingClientRect();
 		const scale = uiScale();
 		const margin = 8 * scale;
 		const visibleTop = scrollRect.top + 16 * scale;
-		const prevVisibleBottom =
-			prevHeight > 0 ? Math.min(scrollRect.bottom, scrollRect.bottom - prevHeight) : scrollRect.bottom;
+		const prevVisibleBottom = scrollRect.top + prevSpan;
 		if (rowRect.top >= prevVisibleBottom || rowRect.bottom <= visibleTop) return;
-		const visibleBottom = Math.min(scrollRect.bottom, dockRect.top);
+		const visibleBottom = dockHeight > 0 ? Math.min(scrollRect.bottom, dockRect!.top) : scrollRect.bottom;
 		if (rowRect.bottom + margin <= visibleBottom) return;
 		const maxPush = Math.max(0, rowRect.top - margin - visibleTop);
 		const needed = Math.min(maxPush, rowRect.bottom + margin - visibleBottom);

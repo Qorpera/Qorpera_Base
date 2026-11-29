@@ -1,17 +1,22 @@
 use crate::driver::{
-    is_loopback_port_available, AppInstanceHandle, AppLaunchSpec, AppRuntimeDriver,
+    is_loopback_port_available, AppInstanceHandle, AppLaunchSpec, AppRuntimeDriver, LxdAppDriver,
+    ObservedInstanceStatus,
 };
 use crate::logs::LogRingBuffer;
+use crate::state::{AppHostStateStore, PersistedAppHostState, PersistedDeployment, STATE_SCHEMA_VERSION};
 use bytes::Bytes;
 use http::Request;
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpStream;
 use tokio::sync::broadcast;
+use tracing::warn;
 
 const DEFAULT_DEEP_HIBERNATE_SEC: u64 = 3600;
 const MAX_STOPPED_HISTORY: usize = 128;
@@ -139,6 +144,14 @@ impl Drop for WakingGuard<'_> {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AdoptionSummary {
+    pub adopted_running: usize,
+    pub adopted_frozen: usize,
+    pub adopted_hibernated: usize,
+    pub cleaned_orphans: usize,
+}
+
 pub struct AppLifecycleManager {
     driver: Arc<dyn AppRuntimeDriver>,
     logs: Arc<LogRingBuffer>,
@@ -147,11 +160,14 @@ pub struct AppLifecycleManager {
     drain_delay: Duration,
     deep_hibernate_delay: Option<Duration>,
     deployments: Arc<Mutex<HashMap<String, ManagedDeployment>>>,
-    live_by_site: Mutex<HashMap<String, String>>,
+    live_by_site: Arc<Mutex<HashMap<String, String>>>,
     waking: Mutex<HashMap<String, broadcast::Sender<Result<WakeOutcome, String>>>>,
     deploy_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     deployment_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     reserved_ports: Arc<Mutex<HashSet<u16>>>,
+    state_store: Option<Arc<AppHostStateStore>>,
+    state_seq: Arc<AtomicU64>,
+    persist_enabled: Arc<AtomicBool>,
 }
 
 impl AppLifecycleManager {
@@ -169,12 +185,294 @@ impl AppLifecycleManager {
             drain_delay,
             deep_hibernate_delay: Some(Duration::from_secs(DEFAULT_DEEP_HIBERNATE_SEC)),
             deployments: Arc::new(Mutex::new(HashMap::new())),
-            live_by_site: Mutex::new(HashMap::new()),
+            live_by_site: Arc::new(Mutex::new(HashMap::new())),
             waking: Mutex::new(HashMap::new()),
             deploy_locks: Mutex::new(HashMap::new()),
             deployment_locks: Mutex::new(HashMap::new()),
             reserved_ports: Arc::new(Mutex::new(HashSet::new())),
+            state_store: None,
+            state_seq: Arc::new(AtomicU64::new(1)),
+            persist_enabled: Arc::new(AtomicBool::new(true)),
         }
+    }
+
+    pub fn with_state_file(mut self, path: PathBuf) -> Self {
+        self.state_store = Some(Arc::new(AppHostStateStore::new(path)));
+        self.persist_enabled.store(true, Ordering::SeqCst);
+        self
+    }
+
+    pub fn with_state_file_requiring_adoption(mut self, path: PathBuf) -> Self {
+        self.state_store = Some(Arc::new(AppHostStateStore::new(path)));
+        self.persist_enabled.store(false, Ordering::SeqCst);
+        self
+    }
+
+    pub fn flush_state(&self) {
+        if let Some(store) = &self.state_store {
+            if self.persist_enabled.load(Ordering::SeqCst) {
+                persist_state_from_maps_sync(
+                    store,
+                    &self.state_seq,
+                    &self.deployments,
+                    &self.live_by_site,
+                );
+            }
+        }
+    }
+
+    fn persist_state(&self) {
+        if let Some(store) = &self.state_store {
+            if self.persist_enabled.load(Ordering::SeqCst) {
+                persist_state_from_maps(
+                    Arc::clone(store),
+                    &self.state_seq,
+                    &self.deployments,
+                    &self.live_by_site,
+                );
+            }
+        }
+    }
+
+    pub async fn adopt_existing(&self) -> Result<AdoptionSummary, String> {
+        let observed = self.driver.list_managed_instances().await?;
+
+        let persisted = match &self.state_store {
+            Some(store) => match store.load() {
+                Ok(Some(state)) => state,
+                Ok(None) => PersistedAppHostState::default(),
+                Err(err) => {
+                    match store.quarantine_corrupt() {
+                        Ok(Some(dest)) => warn!(
+                            error = %err,
+                            path = %store.path().display(),
+                            quarantined = %dest.display(),
+                            "quarantined unreadable app-host state file"
+                        ),
+                        Ok(None) => warn!(
+                            error = %err,
+                            path = %store.path().display(),
+                            "ignoring missing unreadable app-host state file"
+                        ),
+                        Err(q_err) => warn!(
+                            error = %err,
+                            quarantine_error = %q_err,
+                            path = %store.path().display(),
+                            "failed quarantining unreadable app-host state file"
+                        ),
+                    }
+                    PersistedAppHostState::default()
+                }
+            },
+            None => PersistedAppHostState::default(),
+        };
+
+        let mut by_container_name: HashMap<String, &PersistedDeployment> = HashMap::new();
+        let mut by_deployment_id: HashMap<String, &PersistedDeployment> = HashMap::new();
+        for dep in &persisted.deployments {
+            by_container_name.insert(LxdAppDriver::container_name(&dep.deployment_id), dep);
+            by_deployment_id.insert(dep.deployment_id.clone(), dep);
+        }
+        let live_deployment_ids: HashSet<&str> =
+            persisted.live_by_site.values().map(String::as_str).collect();
+        let observed_deployment_ids: HashSet<String> = observed
+            .iter()
+            .filter(|obs| obs.status != ObservedInstanceStatus::Stopped || obs.bound_port.is_some())
+            .map(|obs| {
+                by_container_name
+                    .get(&obs.runtime_id)
+                    .copied()
+                    .or_else(|| by_deployment_id.get(&obs.deployment_id_hint).copied())
+                    .or_else(|| by_deployment_id.get(&obs.runtime_id).copied())
+                    .map(|p| p.deployment_id.clone())
+                    .unwrap_or_else(|| obs.deployment_id_hint.clone())
+            })
+            .collect();
+
+        let now_ms = unix_ms();
+        let mut summary = AdoptionSummary::default();
+        let mut adopted_entries: Vec<(String, ManagedDeployment, Option<u16>, Option<String>)> =
+            Vec::new();
+        let mut orphans: Vec<String> = Vec::new();
+
+        for obs in observed {
+            let matched = by_container_name
+                .get(&obs.runtime_id)
+                .copied()
+                .or_else(|| by_deployment_id.get(&obs.deployment_id_hint).copied())
+                .or_else(|| by_deployment_id.get(&obs.runtime_id).copied());
+            let deployment_id = matched
+                .map(|p| p.deployment_id.clone())
+                .unwrap_or_else(|| obs.deployment_id_hint.clone());
+            let superseded_by_live = matched.is_some_and(|p| {
+                !p.is_preview
+                    && !p.site_id.is_empty()
+                    && persisted.live_by_site.get(&p.site_id).is_some_and(|live_id| {
+                        live_id != &deployment_id && observed_deployment_ids.contains(live_id)
+                    })
+            });
+            if superseded_by_live {
+                orphans.push(obs.runtime_id);
+                continue;
+            }
+            let is_live = matched.is_some_and(|p| {
+                !p.is_preview
+                    && !p.site_id.is_empty()
+                    && persisted
+                        .live_by_site
+                        .get(&p.site_id)
+                        .map(String::as_str)
+                        == Some(deployment_id.as_str())
+            });
+            let live_site = if is_live {
+                matched.map(|p| p.site_id.clone())
+            } else {
+                None
+            };
+
+            let build_spec = |env: HashMap<String, String>| match matched {
+                Some(p) => DeployRequest {
+                    deployment_id: p.deployment_id.clone(),
+                    site_id: p.site_id.clone(),
+                    oci_image_ref: p.oci_image_ref.clone(),
+                    command: None,
+                    health_path: p.health_path.clone(),
+                    idle_timeout_sec: p.idle_timeout_sec,
+                    memory_mb: p.memory_mb,
+                    vcpu_limit: p.vcpu_limit,
+                    pids_limit: p.pids_limit,
+                    env,
+                    is_preview: p.is_preview,
+                },
+                None => DeployRequest {
+                    deployment_id: deployment_id.clone(),
+                    site_id: String::new(),
+                    oci_image_ref: None,
+                    command: None,
+                    health_path: default_health_path(),
+                    idle_timeout_sec: default_idle_timeout(),
+                    memory_mb: obs.memory_mb.unwrap_or_else(default_memory_mb),
+                    vcpu_limit: obs.vcpu_limit.unwrap_or_else(default_vcpu),
+                    pids_limit: obs.pids_limit.unwrap_or_else(default_pids),
+                    env,
+                    is_preview: false,
+                },
+            };
+
+            match obs.status {
+                ObservedInstanceStatus::Running => {
+                    if let (Some(port), Some(addr)) = (obs.bound_port, obs.upstream_addr) {
+                        let spec = build_spec(obs.env);
+                        adopted_entries.push((
+                            deployment_id.clone(),
+                            ManagedDeployment {
+                                spec,
+                                handle: Some(AppInstanceHandle {
+                                    deployment_id,
+                                    upstream_addr: addr,
+                                    runtime_id: obs.runtime_id,
+                                }),
+                                last_port: Some(port),
+                                state: InstanceState::Running,
+                                started_at_ms: matched.and_then(|p| p.started_at_ms).or(Some(now_ms)),
+                                frozen_at_ms: None,
+                                wake_generation: 1,
+                            },
+                            Some(port),
+                            live_site,
+                        ));
+                        summary.adopted_running += 1;
+                    } else {
+                        orphans.push(obs.runtime_id);
+                    }
+                }
+                ObservedInstanceStatus::Frozen => {
+                    if let (Some(port), Some(addr)) = (obs.bound_port, obs.upstream_addr) {
+                        let spec = build_spec(obs.env);
+                        adopted_entries.push((
+                            deployment_id.clone(),
+                            ManagedDeployment {
+                                spec,
+                                handle: Some(AppInstanceHandle {
+                                    deployment_id,
+                                    upstream_addr: addr,
+                                    runtime_id: obs.runtime_id,
+                                }),
+                                last_port: Some(port),
+                                state: InstanceState::Frozen,
+                                started_at_ms: matched.and_then(|p| p.started_at_ms),
+                                frozen_at_ms: matched.and_then(|p| p.frozen_at_ms).or(Some(now_ms)),
+                                wake_generation: 1,
+                            },
+                            Some(port),
+                            live_site,
+                        ));
+                        summary.adopted_frozen += 1;
+                    } else {
+                        orphans.push(obs.runtime_id);
+                    }
+                }
+                ObservedInstanceStatus::Stopped => {
+                    if matched.is_some() && live_deployment_ids.contains(deployment_id.as_str()) {
+                        let spec = build_spec(obs.env);
+                        adopted_entries.push((
+                            deployment_id,
+                            ManagedDeployment {
+                                spec,
+                                handle: None,
+                                last_port: matched.and_then(|p| p.last_port).or(obs.bound_port),
+                                state: InstanceState::Hibernated,
+                                started_at_ms: matched.and_then(|p| p.started_at_ms),
+                                frozen_at_ms: None,
+                                wake_generation: 1,
+                            },
+                            None,
+                            live_site,
+                        ));
+                        summary.adopted_hibernated += 1;
+                    } else {
+                        orphans.push(obs.runtime_id);
+                    }
+                }
+            }
+        }
+
+        {
+            let mut map = self
+                .deployments
+                .lock()
+                .map_err(|_| "lock_poisoned".to_string())?;
+            let mut live_map = self
+                .live_by_site
+                .lock()
+                .map_err(|_| "lock_poisoned".to_string())?;
+            let mut reserved = self
+                .reserved_ports
+                .lock()
+                .map_err(|_| "lock_poisoned".to_string())?;
+            for (dep_id, entry, port, live_site) in adopted_entries {
+                if let Some(p) = port {
+                    reserved.insert(p);
+                }
+                if let Some(site_id) = live_site {
+                    live_map.insert(site_id, dep_id.clone());
+                }
+                map.entry(dep_id).or_insert(entry);
+            }
+        }
+
+        for runtime_id in orphans {
+            match self.driver.delete_runtime_instance(&runtime_id).await {
+                Ok(()) => summary.cleaned_orphans += 1,
+                Err(err) => {
+                    warn!(runtime_id = %runtime_id, error = %err, "failed removing orphan app container during adoption");
+                }
+            }
+        }
+
+        self.persist_enabled.store(true, Ordering::SeqCst);
+        self.flush_state();
+        Ok(summary)
     }
 
     fn reserve_port(&self, preferred: Option<u16>) -> Result<u16, String> {
@@ -391,6 +689,7 @@ impl AppLifecycleManager {
 
             (status, previous_live)
         };
+        self.persist_state();
 
         if let Some(prev_id) = previous_live {
             if self.drain_delay.is_zero() {
@@ -398,8 +697,12 @@ impl AppLifecycleManager {
             } else {
                 let driver = Arc::clone(&self.driver);
                 let deployments = Arc::clone(&self.deployments);
+                let live_by_site = Arc::clone(&self.live_by_site);
                 let logs = Arc::clone(&self.logs);
                 let reserved_ports = Arc::clone(&self.reserved_ports);
+                let state_store = self.state_store.clone();
+                let state_seq = Arc::clone(&self.state_seq);
+                let persist_enabled = Arc::clone(&self.persist_enabled);
                 let prev_lock = self.deployment_lock(&prev_id)?;
                 let delay = self.drain_delay;
                 tokio::spawn(async move {
@@ -427,6 +730,16 @@ impl AppLifecycleManager {
                     if let Some(port) = released_port {
                         if let Ok(mut reserved) = reserved_ports.lock() {
                             reserved.remove(&port);
+                        }
+                    }
+                    if let Some(store) = &state_store {
+                        if persist_enabled.load(Ordering::SeqCst) {
+                            persist_state_from_maps(
+                                Arc::clone(store),
+                                &state_seq,
+                                &deployments,
+                                &live_by_site,
+                            );
                         }
                     }
                     for id in evicted {
@@ -494,15 +807,34 @@ impl AppLifecycleManager {
 
         if let Some(spec) = fallback_spec {
             let mut map = self.deployments.lock().map_err(|_| "lock_poisoned".to_string())?;
-            map.entry(deployment_id.to_string()).or_insert(ManagedDeployment {
-                spec,
-                handle: None,
-                last_port: None,
-                state: InstanceState::Hibernated,
-                started_at_ms: None,
-                frozen_at_ms: None,
-                wake_generation: 0,
-            });
+            match map.entry(deployment_id.to_string()) {
+                std::collections::hash_map::Entry::Vacant(vacant) => {
+                    vacant.insert(ManagedDeployment {
+                        spec,
+                        handle: None,
+                        last_port: None,
+                        state: InstanceState::Hibernated,
+                        started_at_ms: None,
+                        frozen_at_ms: None,
+                        wake_generation: 0,
+                    });
+                }
+                std::collections::hash_map::Entry::Occupied(mut occupied) => {
+                    let dep = occupied.get_mut();
+                    if dep.spec.site_id.is_empty() && !spec.site_id.is_empty() {
+                        dep.spec.site_id = spec.site_id;
+                    }
+                    if dep.spec.oci_image_ref.is_none() && spec.oci_image_ref.is_some() {
+                        dep.spec.oci_image_ref = spec.oci_image_ref;
+                    }
+                    if dep.spec.health_path == "/" && spec.health_path != "/" {
+                        dep.spec.health_path = spec.health_path;
+                    }
+                    if dep.spec.env.is_empty() && !spec.env.is_empty() {
+                        dep.spec.env = spec.env;
+                    }
+                }
+            }
         }
 
         let existing_rx = {
@@ -589,6 +921,7 @@ impl AppLifecycleManager {
                                     entry.wake_generation = entry.wake_generation.wrapping_add(1);
                                 }
                             }
+                            self.persist_state();
                             self.logs.push(
                                 deployment_id,
                                 "system",
@@ -697,6 +1030,7 @@ impl AppLifecycleManager {
                 entry.wake_generation = entry.wake_generation.wrapping_add(1);
             }
         }
+        self.persist_state();
         Ok(WakeOutcome {
             upstream_addr: addr,
             mode: WakeMode::ColdStart,
@@ -742,6 +1076,7 @@ impl AppLifecycleManager {
             entry.frozen_at_ms = Some(now_ms);
             status_from_entry(entry)
         };
+        self.persist_state();
         self.logs
             .push(deployment_id, "system", "froze deployment".to_string());
         Ok(status)
@@ -816,6 +1151,7 @@ impl AppLifecycleManager {
         if let Ok(mut reserved) = self.reserved_ports.lock() {
             reserved.clear();
         }
+        self.persist_state();
     }
 
     async fn stop_deployment_unlocked(
@@ -845,6 +1181,7 @@ impl AppLifecycleManager {
             }
         };
         self.release_port(released_port);
+        self.persist_state();
         Ok(())
     }
 
@@ -988,6 +1325,7 @@ impl AppLifecycleManager {
                         entry.frozen_at_ms = Some(frozen_at_ms);
                     }
                 }
+                self.persist_state();
                 self.logs
                     .push(deployment_id, "system", "froze idle deployment".to_string());
                 true
@@ -1125,6 +1463,91 @@ impl AppLifecycleManager {
 
     pub fn active_deployment_for_site(&self, site_id: &str) -> Option<String> {
         self.live_by_site.lock().ok()?.get(site_id).cloned()
+    }
+}
+
+fn build_state_snapshot(
+    state_seq: &AtomicU64,
+    deployments: &Mutex<HashMap<String, ManagedDeployment>>,
+    live_by_site: &Mutex<HashMap<String, String>>,
+) -> Option<(u64, PersistedAppHostState)> {
+    let Ok(map) = deployments.lock() else {
+        return None;
+    };
+    let Ok(live_map) = live_by_site.lock() else {
+        return None;
+    };
+    let seq = state_seq.fetch_add(1, Ordering::SeqCst);
+    let mut active_deps: Vec<PersistedDeployment> = map
+        .values()
+        .filter(|dep| dep.state != InstanceState::Stopped)
+        .map(|dep| PersistedDeployment {
+            deployment_id: dep.spec.deployment_id.clone(),
+            site_id: dep.spec.site_id.clone(),
+            oci_image_ref: dep.spec.oci_image_ref.clone(),
+            health_path: dep.spec.health_path.clone(),
+            idle_timeout_sec: dep.spec.idle_timeout_sec,
+            memory_mb: dep.spec.memory_mb,
+            vcpu_limit: dep.spec.vcpu_limit,
+            pids_limit: dep.spec.pids_limit,
+            is_preview: dep.spec.is_preview,
+            last_port: dep.last_port,
+            started_at_ms: dep.started_at_ms,
+            frozen_at_ms: dep.frozen_at_ms,
+        })
+        .collect();
+    active_deps.sort_by(|a, b| a.deployment_id.cmp(&b.deployment_id));
+    let active_ids: HashSet<&str> = active_deps
+        .iter()
+        .filter(|d| !d.is_preview)
+        .map(|d| d.deployment_id.as_str())
+        .collect();
+    let filtered_live: HashMap<String, String> = live_map
+        .iter()
+        .filter(|(_, dep_id)| active_ids.contains(dep_id.as_str()))
+        .map(|(site, dep_id)| (site.clone(), dep_id.clone()))
+        .collect();
+    Some((
+        seq,
+        PersistedAppHostState {
+            version: STATE_SCHEMA_VERSION,
+            deployments: active_deps,
+            live_by_site: filtered_live,
+        },
+    ))
+}
+
+fn persist_state_from_maps_sync(
+    store: &AppHostStateStore,
+    state_seq: &AtomicU64,
+    deployments: &Mutex<HashMap<String, ManagedDeployment>>,
+    live_by_site: &Mutex<HashMap<String, String>>,
+) {
+    let Some((seq, snapshot)) = build_state_snapshot(state_seq, deployments, live_by_site) else {
+        return;
+    };
+    if let Err(err) = store.save(seq, &snapshot) {
+        warn!(error = %err, path = %store.path().display(), "failed persisting app-host state");
+    }
+}
+
+fn persist_state_from_maps(
+    store: Arc<AppHostStateStore>,
+    state_seq: &AtomicU64,
+    deployments: &Mutex<HashMap<String, ManagedDeployment>>,
+    live_by_site: &Mutex<HashMap<String, String>>,
+) {
+    let Some((seq, snapshot)) = build_state_snapshot(state_seq, deployments, live_by_site) else {
+        return;
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(move || {
+            if let Err(err) = store.save(seq, &snapshot) {
+                warn!(error = %err, path = %store.path().display(), "failed persisting app-host state");
+            }
+        });
+    } else if let Err(err) = store.save(seq, &snapshot) {
+        warn!(error = %err, path = %store.path().display(), "failed persisting app-host state");
     }
 }
 

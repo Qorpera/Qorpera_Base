@@ -149,4 +149,17 @@ describe("surface notch track spacing", () => {
 			"grid-row: 3",
 		);
 	});
+
+	it("wraps long hostnames and change text inside the publish confirmation sheet without horizontal overflow", () => {
+		const headingSub = declarations(".surface-publish-heading p");
+		expect(headingSub).toContain("overflow-wrap: anywhere");
+		expect(headingSub).not.toContain("white-space: nowrap");
+		expect(declarations(".surface-publish-body")).toContain("grid-template-columns: minmax(0, 1fr)");
+		const list = declarations(".surface-publish-changes");
+		expect(list).toContain("grid-template-columns: minmax(0, 1fr)");
+		expect(list).toContain("overflow-x: hidden");
+		expect(declarations(".surface-publish-change")).toContain("grid-template-columns: minmax(0, 1fr)");
+		expect(declarations(".surface-publish-change-top strong")).toContain("overflow-wrap: anywhere");
+		expect(declarations(".surface-publish-change p")).toContain("overflow-wrap: anywhere");
+	});
 });

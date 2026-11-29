@@ -1492,22 +1492,25 @@ a.surface-address-row:hover { text-decoration: none; }
 	background: color-mix(in srgb, var(--text) 4%, transparent); color: var(--text-muted); font-size: 12px;
 }
 .surface-dialog.surface-sheet.surface-publish-sheet { width: min(520px, calc(100vw - 32px)); max-height: min(720px, calc(100dvh - 44px)); }
-.surface-publish-body { display: grid; gap: 16px; width: 100%; }
+.surface-publish-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; width: 100%; }
 .surface-publish-head { display: flex; align-items: center; gap: 12px; padding-right: 28px; }
 .surface-publish-heading { flex: 1; min-width: 0; display: grid; gap: 2px; }
 .surface-publish-heading h2 { margin: 0; font-size: 20px; line-height: 24px; letter-spacing: -0.01em; }
 .surface-publish-heading p {
 	margin: 0; color: var(--text-muted); font-size: 13px; line-height: 18px;
-	overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+	overflow-wrap: anywhere;
 }
-.surface-publish-changes { display: grid; max-height: 360px; overflow-y: auto; margin: 0; padding: 0; list-style: none; }
-.surface-publish-change { display: grid; gap: 4px; padding: 12px 0; }
+.surface-publish-changes {
+	display: grid; grid-template-columns: minmax(0, 1fr);
+	max-height: 360px; overflow-y: auto; overflow-x: hidden; margin: 0; padding: 0; list-style: none;
+}
+.surface-publish-change { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: 4px; padding: 12px 0; }
 .surface-publish-change:first-child { padding-top: 0; }
 .surface-publish-change:last-child { padding-bottom: 0; }
 .surface-publish-change + .surface-publish-change { border-top: 1px solid var(--border); }
 .surface-publish-change-top { display: flex; align-items: flex-start; gap: 12px; min-width: 0; }
-.surface-publish-change-top strong { flex: 1; min-width: 0; font-size: 14px; font-weight: 620; line-height: 20px; color: var(--text); }
-.surface-publish-change p { margin: 0; color: var(--text-muted); font-size: 13px; line-height: 19px; }
+.surface-publish-change-top strong { flex: 1; min-width: 0; font-size: 14px; font-weight: 620; line-height: 20px; color: var(--text); overflow-wrap: anywhere; }
+.surface-publish-change p { margin: 0; color: var(--text-muted); font-size: 13px; line-height: 19px; overflow-wrap: anywhere; }
 .surface-publish-change p.surface-publish-change-by { color: var(--text-soft); font-size: 12px; line-height: 17px; }
 .surface-publish-undo {
 	display: inline-flex; align-items: center; gap: 5px; flex: none; height: 26px; margin: -3px -8px -3px 0; padding: 0 8px;
