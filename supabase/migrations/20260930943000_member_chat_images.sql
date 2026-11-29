@@ -142,6 +142,23 @@ begin
 	);
 end $$;
 
+drop function public.qorpera_send_member_message(uuid, uuid, uuid, text);
+drop function public.qorpera_member_message_json(uuid, bigint, uuid, timestamptz, timestamptz, text, uuid);
+
+create table public.qorpera_member_chat_image_deletions (
+	object_name text primary key check (
+		object_name ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/[0-9a-f]{64}\.(png|jpg|gif|webp)$'
+	),
+	profile_id uuid not null,
+	requested_at timestamptz not null default clock_timestamp()
+);
+
+create index qorpera_member_chat_image_deletions_requested
+	on public.qorpera_member_chat_image_deletions (requested_at, object_name);
+
+alter table public.qorpera_member_chat_image_deletions enable row level security;
+revoke all on public.qorpera_member_chat_image_deletions from public, anon, authenticated, service_role, qorpera_secret_broker;
+
 create function public.qorpera_member_message_json(
 	p_id uuid,
 	p_seq bigint,
@@ -150,7 +167,7 @@ create function public.qorpera_member_message_json(
 	p_deleted_at timestamptz,
 	p_body text,
 	p_client_message_id uuid,
-	p_images jsonb
+	p_images jsonb default '[]'::jsonb
 )
 returns jsonb
 language sql
@@ -189,7 +206,10 @@ declare
 	v_profile_id uuid;
 	v_author uuid;
 	v_client_id uuid;
+	v_author_prefix text;
+	v_prefix text;
 	v_count integer;
+	v_staged integer;
 begin
 	if auth.role() is distinct from 'authenticated'
 		or auth.uid() is null
@@ -204,7 +224,10 @@ begin
 	if v_author <> auth.uid() or public.qorpera_member_role(v_profile_id) is null then
 		return false;
 	end if;
-	perform pg_advisory_xact_lock(hashtextextended('qorpera-member-chat-images:' || left(p_object_name, 110), 0));
+	v_author_prefix := v_profile_id::text || '/' || v_author::text;
+	v_prefix := v_author_prefix || '/' || v_client_id::text;
+	perform pg_advisory_xact_lock(hashtextextended('qorpera-member-chat-images-author:' || v_author_prefix, 0));
+	perform pg_advisory_xact_lock(hashtextextended('qorpera-member-chat-images:' || v_prefix, 0));
 	if exists (
 		select 1
 		from public.qorpera_member_messages as m
@@ -217,9 +240,37 @@ begin
 	select count(*)::integer into v_count
 	from storage.objects as o
 	where o.bucket_id = 'qorpera-member-chat-images'
-		and left(o.name, 111) = left(p_object_name, 111)
+		and o.name like v_prefix || '/%'
 		and o.name <> p_object_name;
-	return v_count < 5;
+	if v_count >= 5 then
+		return false;
+	end if;
+	select count(*)::integer into v_staged
+	from (
+		select 1
+		from storage.objects as o
+		where o.bucket_id = 'qorpera-member-chat-images'
+			and o.name like v_author_prefix || '/%'
+			and o.name <> p_object_name
+			and not exists (
+				select 1
+				from public.qorpera_member_messages as m
+				where m.profile_id = v_profile_id
+					and m.author_user_id = v_author
+					and m.client_message_id = case
+						when o.name ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/[0-9a-f]{64}\.(png|jpg|gif|webp)$'
+						then split_part(o.name, '/', 3)::uuid
+					end
+					and m.deleted_at is null
+					and exists (
+						select 1
+						from jsonb_array_elements(m.images) as i
+						where i.value ->> 'objectName' = o.name
+					)
+			)
+		limit 20
+	) as staged;
+	return v_staged < 20;
 end $$;
 
 create function public.qorpera_can_read_member_chat_image(p_object_name text)
@@ -325,8 +376,10 @@ declare
 	v_profile_id uuid;
 	v_author uuid;
 	v_client_id uuid;
+	v_author_prefix text;
 	v_prefix text;
 	v_count integer;
+	v_staged integer;
 begin
 	if new.bucket_id <> 'qorpera-member-chat-images'
 		or new.name !~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/[0-9a-f]{64}\.(png|jpg|gif|webp)$'
@@ -336,7 +389,9 @@ begin
 	v_profile_id := split_part(new.name, '/', 1)::uuid;
 	v_author := split_part(new.name, '/', 2)::uuid;
 	v_client_id := split_part(new.name, '/', 3)::uuid;
-	v_prefix := left(new.name, 110);
+	v_author_prefix := v_profile_id::text || '/' || v_author::text;
+	v_prefix := v_author_prefix || '/' || v_client_id::text;
+	perform pg_advisory_xact_lock(hashtextextended('qorpera-member-chat-images-author:' || v_author_prefix, 0));
 	perform pg_advisory_xact_lock(hashtextextended('qorpera-member-chat-images:' || v_prefix, 0));
 	if exists (
 		select 1
@@ -350,11 +405,40 @@ begin
 	select count(*)::integer into v_count
 	from storage.objects as o
 	where o.bucket_id = 'qorpera-member-chat-images'
-		and left(o.name, 111) = v_prefix || '/'
+		and o.name like v_prefix || '/%'
 		and o.name <> new.name
 		and not (tg_op = 'UPDATE' and old.bucket_id = 'qorpera-member-chat-images' and o.name = old.name);
 	if v_count >= 5 then
 		raise exception 'a member chat message holds five images at most' using errcode = '42501';
+	end if;
+	select count(*)::integer into v_staged
+	from (
+		select 1
+		from storage.objects as o
+		where o.bucket_id = 'qorpera-member-chat-images'
+			and o.name like v_author_prefix || '/%'
+			and o.name <> new.name
+			and not (tg_op = 'UPDATE' and old.bucket_id = 'qorpera-member-chat-images' and o.name = old.name)
+			and not exists (
+				select 1
+				from public.qorpera_member_messages as m
+				where m.profile_id = v_profile_id
+					and m.author_user_id = v_author
+					and m.client_message_id = case
+						when o.name ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/[0-9a-f]{64}\.(png|jpg|gif|webp)$'
+						then split_part(o.name, '/', 3)::uuid
+					end
+					and m.deleted_at is null
+					and exists (
+						select 1
+						from jsonb_array_elements(m.images) as i
+						where i.value ->> 'objectName' = o.name
+					)
+			)
+		limit 20
+	) as staged;
+	if v_staged >= 20 then
+		raise exception 'too many staged member chat images' using errcode = '42501';
 	end if;
 	return new;
 end $$;
@@ -517,7 +601,7 @@ create function public.qorpera_send_member_message(
 	p_user_id uuid,
 	p_client_message_id uuid,
 	p_text text,
-	p_images jsonb
+	p_images jsonb default '[]'::jsonb
 )
 returns jsonb
 language plpgsql
@@ -602,20 +686,6 @@ begin
 	);
 end $$;
 
-create or replace function public.qorpera_send_member_message(
-	p_profile_id uuid,
-	p_user_id uuid,
-	p_client_message_id uuid,
-	p_text text
-)
-returns jsonb
-language sql
-security definer
-set search_path = ''
-as $$
-	select public.qorpera_send_member_message(p_profile_id, p_user_id, p_client_message_id, p_text, '[]'::jsonb)
-$$;
-
 create or replace function public.qorpera_delete_member_message(p_profile_id uuid, p_message_id uuid)
 returns jsonb
 language plpgsql
@@ -630,18 +700,25 @@ begin
 		or public.qorpera_member_role(p_profile_id) is null then
 		raise exception 'Member chat unavailable' using errcode = '42501';
 	end if;
-	update public.qorpera_member_messages as message
-	set deleted_at = clock_timestamp(), body = '', images = '[]'::jsonb
+	select * into v_message
+	from public.qorpera_member_messages as message
 	where message.id = p_message_id and message.profile_id = p_profile_id and message.author_user_id = v_user
-		and message.deleted_at is null
-	returning * into v_message;
+	for update;
 	if not found then
-		select * into v_message
-		from public.qorpera_member_messages as message
-		where message.id = p_message_id and message.profile_id = p_profile_id and message.author_user_id = v_user;
-		if not found then
-			raise exception 'Member chat unavailable' using errcode = '42501';
+		raise exception 'Member chat unavailable' using errcode = '42501';
+	end if;
+	if v_message.deleted_at is null then
+		if jsonb_typeof(v_message.images) = 'array' and jsonb_array_length(v_message.images) > 0 then
+			insert into public.qorpera_member_chat_image_deletions (object_name, profile_id)
+			select i.value ->> 'objectName', p_profile_id
+			from jsonb_array_elements(v_message.images) as i
+			where i.value ->> 'objectName' is not null
+			on conflict do nothing;
 		end if;
+		update public.qorpera_member_messages as message
+		set deleted_at = clock_timestamp(), body = '', images = '[]'::jsonb
+		where message.id = v_message.id
+		returning * into v_message;
 	end if;
 	return jsonb_build_object(
 		'schema', 'qorpera.member-message/v1',
@@ -659,12 +736,123 @@ begin
 	);
 end $$;
 
+create function public.qorpera_claim_member_chat_image_gc(p_limit integer default 100)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+	v_objects jsonb;
+begin
+	if auth.role() is distinct from 'service_role' then
+		raise exception 'Member chat image cleanup requires the service role' using errcode = '42501';
+	end if;
+	if p_limit is null or p_limit not between 1 and 100 then
+		raise exception 'Invalid member chat image cleanup limit' using errcode = '22023';
+	end if;
+	delete from public.qorpera_member_chat_image_deletions as d
+	where d.object_name in (
+		select d2.object_name
+		from public.qorpera_member_chat_image_deletions as d2
+		where not exists (
+			select 1
+			from storage.objects as o
+			where o.bucket_id = 'qorpera-member-chat-images'
+				and o.name = d2.object_name
+		)
+		order by d2.requested_at, d2.object_name
+		limit p_limit
+	);
+	select coalesce(jsonb_agg(candidate.name order by candidate.name), '[]'::jsonb)
+	into v_objects
+	from (
+		select o.name
+		from storage.objects as o
+		where o.bucket_id = 'qorpera-member-chat-images'
+			and not (
+				case
+					when o.name ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/[0-9a-f]{64}\.(png|jpg|gif|webp)$'
+					then exists (
+						select 1
+						from public.qorpera_member_messages as m
+						where m.profile_id = split_part(o.name, '/', 1)::uuid
+							and m.author_user_id = split_part(o.name, '/', 2)::uuid
+							and m.client_message_id = split_part(o.name, '/', 3)::uuid
+							and m.deleted_at is null
+							and exists (
+								select 1
+								from jsonb_array_elements(m.images) as i
+								where i.value ->> 'objectName' = o.name
+							)
+					)
+					else false
+				end
+			)
+			and (
+				exists (
+					select 1
+					from public.qorpera_member_chat_image_deletions as d
+					where d.object_name = o.name
+				)
+				or case
+					when o.name ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/'
+					then not exists (
+						select 1
+						from public.qorpera_profiles as p
+						where p.id = split_part(o.name, '/', 1)::uuid
+					)
+					else false
+				end
+				or greatest(o.created_at, o.updated_at) < clock_timestamp() - interval '1 hour'
+			)
+		order by o.created_at, o.name
+		limit p_limit
+	) as candidate;
+	return v_objects;
+end $$;
+
+create function public.qorpera_complete_member_chat_image_gc(p_object_names text[])
+returns integer
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+	v_count integer;
+begin
+	if auth.role() is distinct from 'service_role' then
+		raise exception 'Member chat image cleanup requires the service role' using errcode = '42501';
+	end if;
+	if p_object_names is null or coalesce(array_length(p_object_names, 1), 0) > 100 then
+		raise exception 'Invalid member chat image cleanup list' using errcode = '22023';
+	end if;
+	delete from public.qorpera_member_chat_image_deletions as d
+	where d.object_name = any(p_object_names)
+		and not exists (
+			select 1
+			from storage.objects as o
+			where o.bucket_id = 'qorpera-member-chat-images'
+				and o.name = d.object_name
+		);
+	get diagnostics v_count = row_count;
+	return v_count;
+end $$;
+
 revoke all on function public.qorpera_member_chat_image_ext(text),
 	public.qorpera_member_chat_image_name(uuid, uuid, uuid, text, text),
 	public.qorpera_member_chat_images_normalized(uuid, uuid, uuid, jsonb),
 	public.qorpera_member_message_json(uuid, bigint, uuid, timestamptz, timestamptz, text, uuid, jsonb),
 	public.qorpera_guard_member_chat_image_insert()
 	from public, anon, authenticated, service_role, qorpera_secret_broker;
+
+revoke all on function public.qorpera_claim_member_chat_image_gc(integer),
+	public.qorpera_complete_member_chat_image_gc(text[])
+	from public, anon, authenticated, qorpera_secret_broker;
+
+grant execute on function public.qorpera_claim_member_chat_image_gc(integer),
+	public.qorpera_complete_member_chat_image_gc(text[])
+	to service_role;
 
 revoke all on function public.qorpera_can_upload_member_chat_image(text),
 	public.qorpera_can_read_member_chat_image(text),

@@ -91,9 +91,13 @@ create function pg_temp.mci_can_see(p_who text, p_object text) returns boolean l
 declare v_count integer;
 begin
 	perform pg_temp.mci_sign_in(p_who);
-	select count(*) into v_count
-	from storage.objects
-	where bucket_id = 'qorpera-member-chat-images' and name = p_object;
+	begin
+		select count(*) into v_count
+		from storage.objects
+		where bucket_id = 'qorpera-member-chat-images' and name = p_object;
+	exception when insufficient_privilege then
+		v_count := 0;
+	end;
 	reset role;
 	perform set_config('request.jwt.claims', '', true);
 	return v_count = 1;
@@ -137,6 +141,31 @@ from unnest(array[
 ]) as signature,
 	unnest(array['anon', 'authenticated', 'service_role']) as role_name;
 
+select pg_temp.mci_assert(
+	has_function_privilege('service_role', signature, 'EXECUTE')
+		and not has_function_privilege('anon', signature, 'EXECUTE')
+		and not has_function_privilege('authenticated', signature, 'EXECUTE')
+		and not has_function_privilege('qorpera_secret_broker', signature, 'EXECUTE'),
+	'service_role alone may call ' || signature
+)
+from unnest(array[
+	'public.qorpera_claim_member_chat_image_gc(integer)',
+	'public.qorpera_complete_member_chat_image_gc(text[])'
+]) as signature;
+
+select pg_temp.mci_assert(
+	not has_table_privilege(role_name, 'public.qorpera_member_chat_image_deletions', priv),
+	role_name || ' may not ' || priv || ' qorpera_member_chat_image_deletions'
+)
+from unnest(array['anon', 'authenticated', 'service_role', 'qorpera_secret_broker']) as role_name,
+	unnest(array['SELECT', 'INSERT', 'UPDATE', 'DELETE']) as priv;
+
+select pg_temp.mci_assert(
+	to_regprocedure('public.qorpera_send_member_message(uuid,uuid,uuid,text)') is null
+		and to_regprocedure('public.qorpera_member_message_json(uuid,bigint,uuid,timestamptz,timestamptz,text,uuid)') is null,
+	'old member message signatures dropped'
+);
+
 do $$
 declare
 	v_shop text := '14250000-0000-4000-8000-000000000101';
@@ -147,17 +176,17 @@ declare
 	v_msg1 text := '14250000-0000-4000-8000-0000000000f1';
 	v_msg2 text := '14250000-0000-4000-8000-0000000000f2';
 	v_msg3 text := '14250000-0000-4000-8000-0000000000f3';
+	v_msg7 text := '14250000-0000-4000-8000-0000000000f7';
 	v_msg_c text := '14250000-0000-4000-8000-0000000000c1';
 	v_obj1 text := v_shop || '/' || v_a || '/' || v_msg1 || '/' || repeat('1', 64) || '.png';
-	v_obj2 text := v_shop || '/' || v_a || '/' || v_msg2 || '/' || repeat('2', 64) || '.jpg';
-	v_obj3 text := v_shop || '/' || v_a || '/' || v_msg2 || '/' || repeat('3', 64) || '.webp';
-	v_obj_c text := v_shop || '/' || v_c || '/' || v_msg_c || '/' || repeat('4', 64) || '.gif';
 	v_unused text := v_shop || '/' || v_a || '/' || v_msg1 || '/' || repeat('9', 64) || '.png';
 	v_res jsonb;
 	v_again jsonb;
 	v_page jsonb;
 	v_list jsonb;
 	v_id1 uuid;
+	v_msg3_imgs jsonb := '[]'::jsonb;
+	v_blocked boolean;
 begin
 	perform pg_temp.mci_refused('b',
 		format('insert into storage.objects (bucket_id, name, metadata) values (''qorpera-member-chat-images'', %L, ''{"size":100}'')', v_obj1),
@@ -231,6 +260,16 @@ begin
 			v_shop || '/' || v_a || '/' || v_msg1 || '/' || repeat('a', 64) || '.png'),
 		'42501', 'cannot upload under committed message id');
 
+	v_blocked := false;
+	begin
+		insert into storage.objects (bucket_id, name, metadata)
+		values ('qorpera-member-chat-images',
+			v_shop || '/' || v_a || '/' || v_msg1 || '/' || repeat('b', 64) || '.png', '{"size":100}');
+	exception when sqlstate '42501' then
+		v_blocked := true;
+	end;
+	perform pg_temp.mci_assert(v_blocked, 'trigger blocked insert under committed message id');
+
 	perform pg_temp.mci_assert(pg_temp.mci_can_see('a', v_obj1), 'author sees committed image');
 	perform pg_temp.mci_assert(pg_temp.mci_can_see('b', v_obj1), 'recipient sees committed image');
 	perform pg_temp.mci_assert(not pg_temp.mci_can_see('c', v_obj1), 'other company member cannot see image');
@@ -260,18 +299,57 @@ begin
 		perform pg_temp.mci_exec('a',
 			format('insert into storage.objects (bucket_id, name, metadata) values (''qorpera-member-chat-images'', %L, ''{"size":100}'')',
 				v_shop || '/' || v_a || '/' || v_msg3 || '/' || repeat(i::text, 64) || '.png'));
+		v_msg3_imgs := v_msg3_imgs || jsonb_build_array(jsonb_build_object(
+			'sha256', repeat(i::text, 64), 'bytes', 100, 'mediaType', 'image/png'));
 	end loop;
 	perform pg_temp.mci_refused('a',
 		format('insert into storage.objects (bucket_id, name, metadata) values (''qorpera-member-chat-images'', %L, ''{"size":100}'')',
 			v_shop || '/' || v_a || '/' || v_msg3 || '/' || repeat('6', 64) || '.png'),
 		'42501', '6th image upload refused');
 
-	insert into storage.objects (bucket_id, name, metadata)
-	values ('qorpera-member-chat-images',
-		v_shop || '/' || v_a || '/' || v_msg3 || '/' || repeat('7', 64) || '.png', '{"size":100}');
-	raise exception 'trigger failed to block 6th object';
-exception when sqlstate '42501' then
-	null;
+	v_blocked := false;
+	begin
+		insert into storage.objects (bucket_id, name, metadata)
+		values ('qorpera-member-chat-images',
+			v_shop || '/' || v_a || '/' || v_msg3 || '/' || repeat('7', 64) || '.png', '{"size":100}');
+	exception when sqlstate '42501' then
+		v_blocked := true;
+	end;
+	perform pg_temp.mci_assert(v_blocked, 'trigger blocked 6th object');
+
+	for msg_idx in 4..6 loop
+		for img_idx in 1..5 loop
+			perform pg_temp.mci_exec('a',
+				format('insert into storage.objects (bucket_id, name, metadata) values (''qorpera-member-chat-images'', %L, ''{"size":100}'')',
+					v_shop || '/' || v_a || '/14250000-0000-4000-8000-0000000000f' || msg_idx::text || '/' || repeat(img_idx::text, 64) || '.png'));
+		end loop;
+	end loop;
+
+	perform pg_temp.mci_refused('a',
+		format('insert into storage.objects (bucket_id, name, metadata) values (''qorpera-member-chat-images'', %L, ''{"size":100}'')',
+			v_shop || '/' || v_a || '/' || v_msg7 || '/' || repeat('1', 64) || '.png'),
+		'42501', '21st staged image refused by policy');
+
+	v_blocked := false;
+	begin
+		insert into storage.objects (bucket_id, name, metadata)
+		values ('qorpera-member-chat-images',
+			v_shop || '/' || v_a || '/' || v_msg7 || '/' || repeat('2', 64) || '.png', '{"size":100}');
+	exception when sqlstate '42501' then
+		v_blocked := true;
+	end;
+	perform pg_temp.mci_assert(v_blocked, 'trigger blocked 21st staged image');
+
+	perform pg_temp.mci_call('a',
+		format('public.qorpera_send_member_message($shop, $b, %L, '''', %L::jsonb)', v_msg3, v_msg3_imgs::text));
+	perform pg_temp.mci_exec('a',
+		format('insert into storage.objects (bucket_id, name, metadata) values (''qorpera-member-chat-images'', %L, ''{"size":100}'')',
+			v_shop || '/' || v_a || '/' || v_msg7 || '/' || repeat('1', 64) || '.png'));
+	for msg_idx in 4..7 loop
+		perform pg_temp.mci_exec('a',
+			format('delete from storage.objects where bucket_id = ''qorpera-member-chat-images'' and name like %L',
+				v_shop || '/' || v_a || '/14250000-0000-4000-8000-0000000000f' || msg_idx::text || '/%'));
+	end loop;
 end $$;
 
 do $$
@@ -280,16 +358,28 @@ declare
 	v_a text := pg_temp.mci_user('a')::text;
 	v_b text := pg_temp.mci_user('b')::text;
 	v_c text := pg_temp.mci_user('c')::text;
+	v_msg1 text := '14250000-0000-4000-8000-0000000000f1';
 	v_msg2 text := '14250000-0000-4000-8000-0000000000f2';
+	v_msg8 text := '14250000-0000-4000-8000-0000000000f8';
 	v_msg_b text := '14250000-0000-4000-8000-0000000000b1';
 	v_msg_c text := '14250000-0000-4000-8000-0000000000c1';
+	v_msg_fresh text := '14250000-0000-4000-8000-0000000000a1';
+	v_msg_old text := '14250000-0000-4000-8000-0000000000a2';
+	v_purged text := '14250000-0000-4000-8000-000000000999';
+	v_obj1 text := v_shop || '/' || v_a || '/' || v_msg1 || '/' || repeat('1', 64) || '.png';
 	v_obj2 text := v_shop || '/' || v_a || '/' || v_msg2 || '/' || repeat('2', 64) || '.jpg';
 	v_obj3 text := v_shop || '/' || v_a || '/' || v_msg2 || '/' || repeat('3', 64) || '.webp';
+	v_obj8 text := v_shop || '/' || v_a || '/' || v_msg8 || '/' || repeat('8', 64) || '.png';
 	v_obj_b text := v_shop || '/' || v_b || '/' || v_msg_b || '/' || repeat('5', 64) || '.png';
 	v_obj_c text := v_shop || '/' || v_c || '/' || v_msg_c || '/' || repeat('4', 64) || '.gif';
+	v_obj_fresh text := v_shop || '/' || v_a || '/' || v_msg_fresh || '/' || repeat('d', 64) || '.png';
+	v_obj_old text := v_shop || '/' || v_a || '/' || v_msg_old || '/' || repeat('e', 64) || '.png';
+	v_obj_purged text := v_purged || '/' || v_a || '/' || v_msg_old || '/' || repeat('f', 64) || '.png';
 	v_res jsonb;
 	v_del jsonb;
+	v_claimed jsonb;
 	v_id2 uuid;
+	v_id8 uuid;
 begin
 	perform pg_temp.mci_exec('a',
 		format('insert into storage.objects (bucket_id, name, metadata) values (''qorpera-member-chat-images'', %L, ''{"size":5000000}'')', v_obj2));
@@ -348,12 +438,81 @@ begin
 			and not (v_del -> 'message' ? 'text'),
 		'deleted image message clears images: ' || v_del::text
 	);
+	perform pg_temp.mci_assert(
+		exists (select 1 from public.qorpera_member_chat_image_deletions where object_name = v_obj2),
+		'delete records image for cleanup'
+	);
 	perform pg_temp.mci_assert(not pg_temp.mci_can_see('b', v_obj2), 'recipient cannot read deleted image');
 	perform pg_temp.mci_exec('a',
 		format('delete from storage.objects where bucket_id = ''qorpera-member-chat-images'' and name = %L', v_obj2));
 	perform pg_temp.mci_assert(
 		not exists (select 1 from storage.objects where bucket_id = 'qorpera-member-chat-images' and name = v_obj2),
 		'author can delete object after message deletion'
+	);
+
+	perform pg_temp.mci_exec('a',
+		format('insert into storage.objects (bucket_id, name, metadata) values (''qorpera-member-chat-images'', %L, ''{"size":300}'')', v_obj8));
+	v_res := pg_temp.mci_call('a',
+		format('public.qorpera_send_member_message($shop, $b, %L, '''', %L::jsonb)',
+			v_msg8,
+			jsonb_build_array(jsonb_build_object('sha256', repeat('8', 64), 'bytes', 300, 'mediaType', 'image/png'))::text));
+	v_id8 := (v_res -> 'message' ->> 'id')::uuid;
+	perform pg_temp.mci_call('a', format('public.qorpera_delete_member_message($shop, %L)', v_id8));
+
+	perform pg_temp.mci_exec('a',
+		format('insert into storage.objects (bucket_id, name, metadata) values (''qorpera-member-chat-images'', %L, ''{"size":100}'')', v_obj_fresh));
+	perform pg_temp.mci_exec('a',
+		format('insert into storage.objects (bucket_id, name, metadata) values (''qorpera-member-chat-images'', %L, ''{"size":100}'')', v_obj_old));
+	update storage.objects
+	set created_at = clock_timestamp() - interval '2 hours',
+		updated_at = clock_timestamp() - interval '2 hours'
+	where bucket_id = 'qorpera-member-chat-images'
+		and name in (v_obj1, v_obj_old);
+	insert into storage.objects (bucket_id, name, metadata)
+	values ('qorpera-member-chat-images', v_obj_purged, '{"size":100}');
+
+	perform pg_temp.mci_refused('a', 'select public.qorpera_claim_member_chat_image_gc(100)', '42501', 'member claiming chat image gc');
+	perform pg_temp.mci_refused(null, 'select public.qorpera_claim_member_chat_image_gc(100)', '42501', 'anon claiming chat image gc');
+	perform pg_temp.mci_refused('a', format('select public.qorpera_complete_member_chat_image_gc(array[%L])', v_obj8), '42501', 'member completing chat image gc');
+
+	perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
+	set local role service_role;
+	v_claimed := public.qorpera_claim_member_chat_image_gc(100);
+	reset role;
+	perform set_config('request.jwt.claims', '', true);
+
+	perform pg_temp.mci_assert(
+		not exists (select 1 from public.qorpera_member_chat_image_deletions where object_name = v_obj2),
+		'gc prunes already-deleted ledger row'
+	);
+	perform pg_temp.mci_assert(
+		v_claimed @> jsonb_build_array(v_obj8, v_obj_old, v_obj_purged)
+			and not (v_claimed @> jsonb_build_array(v_obj1))
+			and not (v_claimed @> jsonb_build_array(v_obj_fresh)),
+		'gc claims deleted, abandoned, and purged images only: ' || v_claimed::text
+	);
+
+	perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
+	set local role service_role;
+	perform pg_temp.mci_assert(
+		public.qorpera_complete_member_chat_image_gc(array[v_obj8]) = 0,
+		'complete keeps ledger row while storage object remains'
+	);
+	reset role;
+	perform set_config('request.jwt.claims', '', true);
+
+	delete from storage.objects where bucket_id = 'qorpera-member-chat-images' and name in (v_obj8, v_obj_old, v_obj_purged);
+	perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
+	set local role service_role;
+	perform pg_temp.mci_assert(
+		public.qorpera_complete_member_chat_image_gc(array[v_obj8, v_obj_old, v_obj_purged]) = 1,
+		'complete removes ledger row once storage object is gone'
+	);
+	reset role;
+	perform set_config('request.jwt.claims', '', true);
+	perform pg_temp.mci_assert(
+		not exists (select 1 from public.qorpera_member_chat_image_deletions where object_name = v_obj8),
+		'completed deletion ledger row removed'
 	);
 
 	perform pg_temp.mci_exec('b',
@@ -363,12 +522,12 @@ begin
 			v_msg_b,
 			jsonb_build_array(jsonb_build_object('sha256', repeat('5', 64), 'bytes', 180, 'mediaType', 'image/png'))::text));
 	perform pg_temp.mci_assert(pg_temp.mci_can_see('a', v_obj_b), 'recipient sees Bo''s image before departure');
+	perform pg_temp.mci_assert(pg_temp.mci_can_see('b', v_obj1), 'Bo reads Ann''s committed image before departure');
 
 	delete from public.qorpera_profile_members
 	where profile_id = '14250000-0000-4000-8000-000000000101'
 		and user_id = pg_temp.mci_user('b');
-	perform pg_temp.mci_assert(not pg_temp.mci_can_see('b',
-		v_shop || '/' || v_a || '/14250000-0000-4000-8000-0000000000f1/' || repeat('1', 64) || '.png'),
+	perform pg_temp.mci_assert(not pg_temp.mci_can_see('b', v_obj1),
 		'departed member cannot read image');
 	perform pg_temp.mci_assert(not pg_temp.mci_can_see('a', v_obj_b),
 		'recipient cannot read departed member''s image');

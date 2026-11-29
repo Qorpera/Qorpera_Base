@@ -1496,19 +1496,22 @@ while it is being deleted), and for a `user` who is not another member of it.
   orders the messages of a chat; it is not dense. A chat's sends go one at a time, so its messages are committed in `seq`
   order: none appears later in front of one already read. A message taken back keeps its `seq`, so a client shows the
   change only by reading that message again: the web reads every message it shows again on each hint and poll.
-- `qorpera_send_member_message(profile, user, client_message_id, text)` and
-  `qorpera_send_member_message(profile, user, client_message_id, text, images)`: `{schema: "qorpera.member-message/v1",
-  userId, message}`. `text` may be blank when `images` is non-empty, otherwise non-blank, and at most 16 KiB (else
-  22023). `images` (optional, up to 5 `{sha256, bytes, mediaType}` entries totaling at most 8 MiB) must already be
-  uploaded by the caller to `qorpera-member-chat-images` (else P0002). `client_message_id` is the client's own
-  uuid for the message: the same call again answers the same message and writes nothing; the id with other words or
-  images or for another member is refused (23505). No read mark moves: a member's own messages are never unread to them.
+- `qorpera_send_member_message(profile, user, client_message_id, text, images default '[]')`: `{schema:
+  "qorpera.member-message/v1", userId, message}`. `text` may be blank when `images` is non-empty, otherwise non-blank,
+  and at most 16 KiB (else 22023). `images` (optional, up to 5 `{sha256, bytes, mediaType}` entries totaling at most 8
+  MiB) must already be uploaded by the caller to `qorpera-member-chat-images` (else P0002), where each member may keep
+  at most 20 unattached staged images per company and each `client_message_id` holds at most 5. `client_message_id` is
+  the client's own uuid for the message: the same call again answers the same message and writes nothing; the id with
+  other words or images or for another member is refused (23505). No read mark moves: a member's own messages are never
+  unread to them.
 - `qorpera_mark_member_chat_read(profile, user, seq)`: `{schema: "qorpera.member-chat-read/v1", userId, readSeq}`.
   The caller has seen the chat up to `seq`: the mark moves to the chat's newest message at or before `seq`, never
   back; `readSeq` is the mark as it stands. Call it when new messages of the open chat are in front of the member.
 - `qorpera_delete_member_message(profile, message)`: `{schema: "qorpera.member-message/v1", userId, message}`, the
-  message now `deleted` with `body` and `images` cleared (and its objects removable from `qorpera-member-chat-images`
-  by its author). Only its author, while a member; twice answers the same.
+  message now `deleted` with `body` and `images` cleared (and its objects recorded in
+  `qorpera_member_chat_image_deletions` for immediate GC removal as well as removable by its author; abandoned uploads
+  over 1 hour old and purged companies' objects are swept by `artifact-gc-worker`). Only its author, while a member;
+  twice answers the same.
 
 ### An agent's computer, watched (20260930712000_machine_member_screens)
 

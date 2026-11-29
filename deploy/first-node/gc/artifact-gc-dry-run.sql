@@ -60,6 +60,31 @@ cross join lateral (
 				then 'kept: company live'
 			else 'kept: company gone, nothing recorded (no phase removes it)' end)
 		when 'qorpera-member-pictures' then 'kept: member pictures (they belong to accounts)'
+		when 'qorpera-member-chat-images' then (
+			case when o.name !~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/[0-9a-f]{64}\.(png|jpg|gif|webp)$'
+				then (case
+					when (case
+						when o.name ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/'
+							then not exists (select 1 from public.qorpera_profiles p where p.id = split_part(o.name, '/', 1)::uuid)
+						else false end)
+						then 'REMOVED: purged company (member chat image phase)'
+					when o.touched_at < now() - interval '1 hour'
+						then 'REMOVED: unexpected name over an hour old (member chat image phase)'
+					else 'kept: unexpected name under an hour old' end)
+			when exists (select 1 from public.qorpera_member_messages m
+					where m.profile_id = split_part(o.name, '/', 1)::uuid
+						and m.author_user_id = split_part(o.name, '/', 2)::uuid
+						and m.client_message_id = split_part(o.name, '/', 3)::uuid
+						and m.deleted_at is null
+						and exists (select 1 from jsonb_array_elements(m.images) i where i.value ->> 'objectName' = o.name))
+				then 'kept: attached to a live member message'
+			when exists (select 1 from public.qorpera_member_chat_image_deletions d where d.object_name = o.name)
+				then 'REMOVED: deleted member message (member chat image phase)'
+			when not exists (select 1 from public.qorpera_profiles p where p.id = split_part(o.name, '/', 1)::uuid)
+				then 'REMOVED: purged company (member chat image phase)'
+			when o.touched_at < now() - interval '1 hour'
+				then 'REMOVED: unattached upload over an hour old (member chat image phase)'
+			else 'kept: staged upload under an hour old' end)
 		else 'kept: a bucket the worker never touches' end as kind) k
 group by o.bucket, k.kind
 order by o.bucket, k.kind;
