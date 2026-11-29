@@ -4260,7 +4260,9 @@ export class SurfacesStore {
 				? { ...options, previewBaseChangeIds: [] }
 				: options.previewBaseChangeIds === undefined && this.state.mode !== "live"
 					? (() => {
-							const previewBaseChangeIds = this.visiblePreviewChangeIds(surfaceId);
+							const previewBaseChangeIds = (this.workspace(surfaceId)?.activeSessions ?? []).flatMap((session) =>
+								session.changes.filter((change) => change.status === "merging").map((change) => change.id),
+							);
 							return previewBaseChangeIds.length > 0 ? { ...options, previewBaseChangeIds } : options;
 						})()
 					: options;

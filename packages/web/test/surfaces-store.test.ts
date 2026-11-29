@@ -3161,11 +3161,7 @@ describe("SurfacesStore", () => {
 		expect(store.workspace(SURFACE)?.previewState.primary.toggledChangeIds).toEqual([opt2.id]);
 
 		await store.startSession(SURFACE, "Refine the picked option");
-		expect(startSurfaceSession).toHaveBeenLastCalledWith(
-			SURFACE,
-			"Refine the picked option",
-			expect.objectContaining({ previewBaseChangeIds: [opt2.id] }),
-		);
+		expect(startSurfaceSession).toHaveBeenLastCalledWith(SURFACE, "Refine the picked option", {});
 
 		await store.pickOption(SURFACE, SESSION, "concept", opt2.id);
 		expect(store.pickedOption(groupedSession, "concept")).toBeNull();
@@ -3229,12 +3225,19 @@ describe("SurfacesStore", () => {
 		idStore.dispose();
 	});
 
-	it("captures the open session's change IDs when starting a session in preview mode and omits them on Base or in live mode", async () => {
+	it("starts a new session on Base whichever session is open, carrying only changes that are merging", async () => {
 		const startSurfaceSession = vi.fn(async (_surfaceId: string, prompt: string) =>
 			session(["staged"], { id: "77777777-7777-4777-8777-777777777777", prompt }),
 		);
+		const open = session(["staged", "staged"]);
+		const landing = session([], {
+			id: "77777777-7777-4777-8777-777777777778",
+			changes: [change(CHANGES[2], 1, "merging", { sessionId: "77777777-7777-4777-8777-777777777778" })],
+		});
+		let active = [open];
 		const client = fakeClient({
-			getSurfaceWorkspace: vi.fn(async () => workspace([session(["staged", "staged"])])),
+			getSurfaceWorkspace: vi.fn(async () => workspace(active)),
+			setPreviewSelection: vi.fn(async () => workspace(active).previewState),
 			startSurfaceSession,
 		});
 		const store = storeWith(client);
@@ -3242,18 +3245,22 @@ describe("SurfacesStore", () => {
 		await store.openSurface("website");
 
 		store.openDrawer(SURFACE, SESSION);
-		await store.startSession(SURFACE, "Build on active preview");
-		expect(startSurfaceSession).toHaveBeenLastCalledWith(
-			SURFACE,
-			"Build on active preview",
-			expect.objectContaining({ previewBaseChangeIds: [CHANGES[0], CHANGES[1]] }),
-		);
+		expect(store.visiblePreviewChangeIds(SURFACE)).toEqual([CHANGES[0], CHANGES[1]]);
+		await store.startSession(SURFACE, "A request of its own");
+		expect(startSurfaceSession).toHaveBeenLastCalledWith(SURFACE, "A request of its own", {});
 
 		store.closeDrawer();
 		await store.startSession(SURFACE, "Build on Base");
 		expect(startSurfaceSession).toHaveBeenLastCalledWith(SURFACE, "Build on Base", {});
 
+		active = [open, landing];
+		await store.refreshWorkspace(SURFACE);
 		store.openDrawer(SURFACE, SESSION);
+		await store.startSession(SURFACE, "Build on what is landing");
+		expect(startSurfaceSession).toHaveBeenLastCalledWith(SURFACE, "Build on what is landing", {
+			previewBaseChangeIds: [CHANGES[2]],
+		});
+
 		store.setMode("live");
 		await store.startSession(SURFACE, "Build on live base");
 		expect(startSurfaceSession).toHaveBeenLastCalledWith(SURFACE, "Build on live base", {});
@@ -4143,10 +4150,8 @@ describe("SurfacesStore", () => {
 		expect(store.isChangeShown(CHANGES[0])).toBe(true);
 		expect(store.isChangeShown(CHANGES[1])).toBe(false);
 		expect(store.previewSelection(SURFACE).toggledChangeIds).toEqual([CHANGES[0]]);
-		await store.startSession(SURFACE, "Build on the failed session");
-		expect(startSurfaceSession).toHaveBeenLastCalledWith(SURFACE, "Build on the failed session", {
-			previewBaseChangeIds: [CHANGES[0]],
-		});
+		await store.startSession(SURFACE, "A request beside the failed session");
+		expect(startSurfaceSession).toHaveBeenLastCalledWith(SURFACE, "A request beside the failed session", {});
 
 		store.closeDrawer();
 		expect(store.isChangeShown(CHANGES[0])).toBe(false);
