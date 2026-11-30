@@ -162,16 +162,15 @@ export async function readReleaseKeys({ folder, legacy, owner = 0 }) {
 		need(folderInfo.isDirectory() && ownedSafely(folderInfo, owner), "RELEASE_KEYS_FOLDER");
 		const names = (await readdir(folder)).sort();
 		need(names.length <= MAX_RELEASE_KEYS, "RELEASE_KEYS_COUNT");
-		const listed = await Promise.all(
-			names.map(async (name) => {
-				const info = await lstat(join(folder, name));
-				need(info.isFile(), `RELEASE_KEYS_ENTRY ${name}`);
-				need(ownedSafely(info, owner) && info.size <= MAX_RELEASE_KEY_BYTES, `RELEASE_KEYS_FILE ${name}`);
-				need(RELEASE_KEY_NAME.test(name), `RELEASE_KEYS_NAME ${name}`);
-				return { path: join(folder, name), info, label: name };
-			}),
-		);
-		files.push(...listed);
+		const stats = await Promise.all(names.map((name) => lstat(join(folder, name))));
+		for (let i = 0; i < names.length; i++) {
+			const name = names[i];
+			const info = stats[i];
+			need(info.isFile(), `RELEASE_KEYS_ENTRY ${name}`);
+			need(ownedSafely(info, owner) && info.size <= MAX_RELEASE_KEY_BYTES, `RELEASE_KEYS_FILE ${name}`);
+			need(RELEASE_KEY_NAME.test(name), `RELEASE_KEYS_NAME ${name}`);
+			files.push({ path: join(folder, name), info, label: name });
+		}
 	}
 	const legacyInfo = await lstatOrNull(legacy);
 	if (legacyInfo) {
@@ -182,7 +181,7 @@ export async function readReleaseKeys({ folder, legacy, owner = 0 }) {
 		files.push({ path: legacy, info: legacyInfo, label: "legacy" });
 	}
 	const keys = new Map();
-	const loaded = await Promise.all(
+	const settled = await Promise.allSettled(
 		files.map(async ({ path, info, label }) => {
 			const key = await readReleaseKey(path, info, owner, label);
 			const id = sha256(key.export({ type: "spki", format: "der" })).slice(0, 16);
@@ -190,7 +189,11 @@ export async function readReleaseKeys({ folder, legacy, owner = 0 }) {
 			return [id, key];
 		}),
 	);
-	for (const [id, key] of loaded) keys.set(id, key);
+	for (const outcome of settled) {
+		if (outcome.status === "rejected") throw outcome.reason;
+		const [id, key] = outcome.value;
+		keys.set(id, key);
+	}
 	need(keys.size <= MAX_RELEASE_KEYS, "RELEASE_KEYS_COUNT");
 	need(keys.size > 0, "RELEASE_KEYS_NONE");
 	return [...keys.keys()].sort().map((id) => ({ id, key: keys.get(id) }));
@@ -249,23 +252,45 @@ async function copyBoundedRegularFile(sourcePath, destinationPath, maxBytes, own
 	}
 }
 
+async function runBoundedReleaseFiles(items, workerCount, work) {
+	const errors = new Array(items.length);
+	let next = 0;
+	const workers = Math.min(workerCount, items.length);
+	await Promise.all(
+		Array.from({ length: workers }, async () => {
+			while (next < items.length) {
+				const index = next++;
+				try {
+					await work(items[index]);
+				} catch (error) {
+					errors[index] = error;
+				}
+			}
+		}),
+	);
+	for (let i = 0; i < errors.length; i++) {
+		if (errors[i] !== undefined) throw errors[i];
+	}
+}
+
 /** Reads and verifies a release folder: the signature over release.json by one of the release keys, and every listed
  * file. `keyId` names the key that verified it. */
 export async function verifyReleaseFolder(folder, keys) {
-	const bytes = await readBoundedRegularFile(join(folder, "release.json"), MAX_MANIFEST_BYTES, "RELEASE_MANIFEST_UNSAFE");
-	const signature = Buffer.from(
-		(await readBoundedRegularFile(join(folder, "release.sig"), MAX_SIGNATURE_BYTES, "RELEASE_SIGNATURE_UNSAFE"))
-			.toString("utf8")
-			.trim(),
-		"base64",
-	);
+	const [manifestRes, sigRes] = await Promise.allSettled([
+		readBoundedRegularFile(join(folder, "release.json"), MAX_MANIFEST_BYTES, "RELEASE_MANIFEST_UNSAFE"),
+		readBoundedRegularFile(join(folder, "release.sig"), MAX_SIGNATURE_BYTES, "RELEASE_SIGNATURE_UNSAFE"),
+	]);
+	if (manifestRes.status === "rejected") throw manifestRes.reason;
+	if (sigRes.status === "rejected") throw sigRes.reason;
+	const bytes = manifestRes.value;
+	const signature = Buffer.from(sigRes.value.toString("utf8").trim(), "base64");
 	const keyId = keys.find(({ key }) => verify(null, bytes, key, signature))?.id;
 	need(keyId, "RELEASE_SIGNATURE");
 	const release = parseRelease(bytes);
-	for (const file of release.files) {
+	await runBoundedReleaseFiles(release.files, 4, async (file) => {
 		const content = await readBoundedRegularFile(join(folder, file.name), file.bytes, `RELEASE_FILE_MISMATCH ${file.name}`);
 		need(content.length === file.bytes && sha256(content) === file.sha256, `RELEASE_FILE_MISMATCH ${file.name}`);
-	}
+	});
 	return { release, bytes, keyId };
 }
 
@@ -407,7 +432,7 @@ export class NodeAgent {
 					code: `RELEASE_FILE_MISMATCH ${file.name}`,
 				})),
 			];
-			for (const entry of stagedFiles) {
+			await runBoundedReleaseFiles(stagedFiles, 4, async (entry) => {
 				await copyBoundedRegularFile(
 					join(source, entry.name),
 					join(temporary, entry.name),
@@ -415,7 +440,7 @@ export class NodeAgent {
 					this.owner,
 					entry.code,
 				);
-			}
+			});
 			// The copy must be the manifest verified above, not a second one swapped into the source meanwhile.
 			const copied = await verifyReleaseFolder(temporary, keys);
 			need(sha256(copied.bytes) === sha256(bytes), "STAGE_SOURCE_CHANGED");

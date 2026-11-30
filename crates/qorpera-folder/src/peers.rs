@@ -230,7 +230,7 @@ fn serve(stream: UnixStream, heard: &(dyn Fn(Heard) + Send + Sync)) {
 			}
 		};
 		let Some(seq) = seq else { return };
-		let ack = serde_json::to_string(&Ack { seq }).expect("serializes") + "\n";
+		let ack = format!("{{\"seq\":{seq}}}\n");
 		if let Err(e) = out.write_all(ack.as_bytes()) {
 			return eprintln!("qorpera-folder: programs: {e}");
 		}
@@ -406,14 +406,14 @@ impl Teller {
 			let deadline = Instant::now() + self.wait;
 			let first = self.seq.fetch_add(window.len() as u64, Ordering::Relaxed);
 			let at = now();
-			let mut text = String::new();
+			let mut text = Vec::with_capacity(window.len() * 64);
 			for (i, change) in window.iter().enumerate() {
-				text += &serde_json::to_string(&Line::new(first + i as u64, at, change)).expect("serializes");
-				text.push('\n');
+				serde_json::to_writer(&mut text, &Line::new(first + i as u64, at, change)).expect("serializes");
+				text.push(b'\n');
 			}
 			let mut sent = Vec::new();
 			for name in std::mem::take(&mut programs) {
-				match self.send(&name, text.as_bytes(), deadline) {
+				match self.send(&name, &text, deadline) {
 					Ok(Some(stream)) => sent.push(Telling { name, stream }),
 					Ok(None) => {}
 					Err(e) => fail(&name, e),
@@ -426,33 +426,29 @@ impl Teller {
 							self.idle.lock().unwrap().entry(told.name.clone()).or_default().push(told.stream);
 							programs.push(told.name);
 						}
-						// A program that ended meanwhile has no mount left to be stale.
 						Err(_) if self.gone(&told.name) => {}
 						Err(e) => fail(&told.name, e),
 					}
 				}
 			} else {
-				let results: Vec<(Telling, io::Result<()>)> = std::thread::scope(|scope| {
-					let handles: Vec<_> = sent
-						.into_iter()
-						.map(|mut told| {
-							scope.spawn(move || {
-								let res = answers(&mut told.stream, first, window.len(), deadline);
-								(told, res)
-							})
-						})
-						.collect();
-					handles.into_iter().map(|h| h.join().unwrap()).collect()
-				});
-				for (told, res) in results {
+				let results = answers_all(&mut sent, first, window.len(), deadline);
+				let mut idle_guard = self.idle.lock().unwrap();
+				let mut check_gone = Vec::new();
+				for (told, (res, reusable)) in sent.into_iter().zip(results) {
 					match res {
 						Ok(()) => {
-							self.idle.lock().unwrap().entry(told.name.clone()).or_default().push(told.stream);
+							if reusable {
+								idle_guard.entry(told.name.clone()).or_default().push(told.stream);
+							}
 							programs.push(told.name);
 						}
-						// A program that ended meanwhile has no mount left to be stale.
-						Err(_) if self.gone(&told.name) => {}
-						Err(e) => fail(&told.name, e),
+						Err(e) => check_gone.push((told.name, e)),
+					}
+				}
+				drop(idle_guard);
+				for (name, e) in check_gone {
+					if !self.gone(&name) {
+						fail(&name, e);
 					}
 				}
 			}
@@ -512,7 +508,7 @@ impl Teller {
 		}
 		let path = self.dir.join(name);
 		let mut stream = match connect(&path, self.wait) {
-			Ok(s) => BufReader::new(s),
+			Ok(s) => BufReader::with_capacity(512, s),
 			Err(e) if e.raw_os_error() == Some(libc::ECONNREFUSED) => {
 				let _ = fs::remove_file(&path);
 				return Ok(None);
@@ -547,21 +543,192 @@ fn write(stream: &mut UnixStream, text: &[u8], deadline: Instant) -> io::Result<
 	stream.write_all(text).map_err(timed)
 }
 
-/// Reads the answers to `count` lines from `first` on, in order.
+fn parse_ack_seq(raw: &[u8]) -> Option<u64> {
+	let trimmed = raw.strip_suffix(b"\r").unwrap_or(raw);
+	if let Some(rest) = trimmed.strip_prefix(b"{\"seq\":").and_then(|s| s.strip_suffix(b"}")) {
+		if !rest.is_empty() && rest.iter().all(|b| b.is_ascii_digit()) {
+			return std::str::from_utf8(rest).ok().and_then(|s| s.parse::<u64>().ok());
+		}
+	}
+	serde_json::from_slice::<Ack>(trimmed).ok().map(|a| a.seq)
+}
+
 fn answers(stream: &mut BufReader<UnixStream>, first: u64, count: usize, deadline: Instant) -> io::Result<()> {
-	let mut line = String::new();
+	let mut line = Vec::with_capacity(32);
 	for i in 0..count as u64 {
 		stream.get_ref().set_read_timeout(Some(left(deadline)?))?;
 		line.clear();
-		if stream.by_ref().take(64).read_line(&mut line).map_err(timed)? == 0 {
+		if stream.by_ref().take(64).read_until(b'\n', &mut line).map_err(timed)? == 0 {
 			return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "closed before its answer"));
 		}
-		match serde_json::from_str::<Ack>(line.trim_end()) {
-			Ok(Ack { seq }) if seq == first + i => {}
-			_ => return Err(io::Error::new(io::ErrorKind::InvalidData, format!("answered {:?}", line.trim_end()))),
+		let content = line.strip_suffix(b"\n").unwrap_or(&line);
+		match parse_ack_seq(content) {
+			Some(seq) if seq == first + i => {}
+			_ => {
+				return Err(io::Error::new(
+					io::ErrorKind::InvalidData,
+					format!("answered {:?}", String::from_utf8_lossy(content)),
+				));
+			}
 		}
 	}
 	Ok(())
+}
+
+struct PeerRecvState {
+	buf: Vec<u8>,
+	pos: usize,
+	seen: u64,
+	done: Option<io::Result<()>>,
+}
+
+impl PeerRecvState {
+	fn consume_acks(&mut self, first: u64, count: usize) {
+		while self.done.is_none() && self.seen < count as u64 {
+			let avail = &self.buf[self.pos..];
+			let scan_len = avail.len().min(64);
+			if let Some(nl) = memchr::memchr(b'\n', &avail[..scan_len]) {
+				let content = &avail[..nl];
+				match parse_ack_seq(content) {
+					Some(seq) if seq == first + self.seen => {
+						self.pos += nl + 1;
+						self.seen += 1;
+					}
+					_ => {
+						self.done = Some(Err(io::Error::new(
+							io::ErrorKind::InvalidData,
+							format!("answered {:?}", String::from_utf8_lossy(content)),
+						)));
+						return;
+					}
+				}
+			} else if avail.len() >= 64 {
+				self.done = Some(Err(io::Error::new(
+					io::ErrorKind::InvalidData,
+					format!("answered {:?}", String::from_utf8_lossy(&avail[..64])),
+				)));
+				return;
+			} else {
+				break;
+			}
+		}
+		if self.done.is_none() && self.seen == count as u64 {
+			self.done = Some(Ok(()));
+		}
+		if self.pos > 0 && (self.pos == self.buf.len() || self.pos >= 512) {
+			self.buf.drain(..self.pos);
+			self.pos = 0;
+		}
+	}
+}
+
+fn answers_all(
+	sent: &mut [Telling],
+	first: u64,
+	count: usize,
+	deadline: Instant,
+) -> Vec<(io::Result<()>, bool)> {
+	let mut states: Vec<PeerRecvState> = sent
+		.iter_mut()
+		.map(|told| {
+			let buffered = told.stream.buffer().to_vec();
+			let blen = buffered.len();
+			if blen > 0 {
+				told.stream.consume(blen);
+			}
+			let mut st = PeerRecvState { buf: buffered, pos: 0, seen: 0, done: None };
+			st.consume_acks(first, count);
+			st
+		})
+		.collect();
+
+	let mut pfds = Vec::with_capacity(sent.len());
+	let mut idx_map = Vec::with_capacity(sent.len());
+	let mut tmp = [0u8; 4096];
+
+	loop {
+		pfds.clear();
+		idx_map.clear();
+		for (idx, st) in states.iter().enumerate() {
+			if st.done.is_none() {
+				pfds.push(libc::pollfd {
+					fd: sent[idx].stream.get_ref().as_raw_fd(),
+					events: libc::POLLIN,
+					revents: 0,
+				});
+				idx_map.push(idx);
+			}
+		}
+		if pfds.is_empty() {
+			break;
+		}
+		let rem = match deadline.checked_duration_since(Instant::now()) {
+			Some(d) if !d.is_zero() => d,
+			_ => {
+				for &idx in &idx_map {
+					states[idx].done = Some(Err(io::Error::new(io::ErrorKind::TimedOut, "no answer in time")));
+				}
+				break;
+			}
+		};
+		let timeout_ms = rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+		let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
+		if rc < 0 {
+			let err = io::Error::last_os_error();
+			if err.kind() == io::ErrorKind::Interrupted {
+				continue;
+			}
+			for &idx in &idx_map {
+				states[idx].done = Some(Err(io::Error::from_raw_os_error(err.raw_os_error().unwrap_or(libc::EIO))));
+			}
+			break;
+		}
+		if rc == 0 {
+			continue;
+		}
+		for (pfd, &idx) in pfds.iter().zip(idx_map.iter()) {
+			if pfd.revents == 0 {
+				continue;
+			}
+			let st = &mut states[idx];
+			loop {
+				let n = unsafe {
+					libc::recv(pfd.fd, tmp.as_mut_ptr().cast(), tmp.len(), libc::MSG_DONTWAIT)
+				};
+				if n > 0 {
+					st.buf.extend_from_slice(&tmp[..n as usize]);
+					st.consume_acks(first, count);
+					if st.done.is_some() {
+						break;
+					}
+				} else if n == 0 {
+					st.done = Some(Err(io::Error::new(
+						io::ErrorKind::UnexpectedEof,
+						"closed before its answer",
+					)));
+					break;
+				} else {
+					let err = io::Error::last_os_error();
+					match err.kind() {
+						io::ErrorKind::WouldBlock => break,
+						io::ErrorKind::Interrupted => continue,
+						_ => {
+							st.done = Some(Err(err));
+							break;
+						}
+					}
+				}
+			}
+		}
+	}
+
+	states
+		.into_iter()
+		.map(|st| {
+			let reusable = st.pos == st.buf.len();
+			(st.done.unwrap_or_else(|| Err(io::Error::new(io::ErrorKind::TimedOut, "no answer in time"))), reusable)
+		})
+		.collect()
 }
 
 fn left(deadline: Instant) -> io::Result<Duration> {

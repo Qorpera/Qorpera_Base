@@ -165,6 +165,14 @@ export function digitalPostTransport(
 		maxSockets: 16,
 		maxFreeSockets: 4,
 		keepAliveMsecs: 30_000,
+		maxCachedSessions: 16,
+		cert: app.certificatePem,
+		key: app.privateKeyPem,
+		minVersion: "TLSv1.2",
+		...(target ? { ca: target.ca } : {}),
+	});
+	agent.on("free", (socket) => {
+		socket.unref?.();
 	});
 	return (request, maximumBytes, deadlineMs, signal) =>
 		withAbortScopes(
@@ -178,13 +186,9 @@ export function digitalPostTransport(
 							host,
 							port: target?.port ?? 443,
 							servername: host,
-							...(target ? { ca: target.ca } : {}),
 							method: request.method,
 							path: request.path,
 							headers: { ...request.headers, ...(body ? { "content-length": String(body.byteLength) } : {}) },
-							cert: app.certificatePem,
-							key: app.privateKeyPem,
-							minVersion: "TLSv1.2",
 							agent,
 						},
 						(response) => {

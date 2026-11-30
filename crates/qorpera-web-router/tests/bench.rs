@@ -1,8 +1,9 @@
 use bytes::Bytes;
+use http::HeaderMap;
 use qorpera_web_router::blob_store::{sha256_hex, AcceptedEncodings, BlobStore, PutOutcome};
 use qorpera_web_router::routes::{
-    matching_custom_headers, resolve_static_path, EdgeSnapshot, HostScope, ResolvedHost, RouteTable, SharedRoutes,
-    StaticResolution,
+    apply_compiled_custom_headers, matching_custom_headers, resolve_static_path, EdgeSnapshot,
+    HostScope, ResolvedHost, RouteTable, SharedRoutes, StaticResolution,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -33,8 +34,8 @@ async fn bench_blob_store_and_routes() {
     let mut payloads = Vec::with_capacity(64);
     for i in 0..64usize {
         let html = format!(
-            "<!doctype html><html><body><h1>Page {i}</h1><p>{}</p></body></html>",
-            "fast edge static asset payload ".repeat(480)
+            "<!doctype html><html><head><title>Page {i}</title></head><body><h1>Page {i}</h1><p>{}</p></body></html>",
+            format!("edge static asset payload block {i} with varied tokens abcdefghij ").repeat(480)
         );
         let bytes = Bytes::from(html);
         let hash = sha256_hex(&bytes);
@@ -63,8 +64,8 @@ async fn bench_blob_store_and_routes() {
 
     let enc = AcceptedEncodings::from_header("br, zstd, gzip");
     let get_t0 = Instant::now();
-    let mut get_tasks = Vec::with_capacity(640);
-    for round in 0..10usize {
+    let mut get_tasks = Vec::with_capacity(6400);
+    for round in 0..100usize {
         for i in 0..64usize {
             let s = Arc::clone(&store);
             let h = hashes[(i + round) % 64].clone();
@@ -76,11 +77,23 @@ async fn bench_blob_store_and_routes() {
             }));
         }
     }
-    let mut get_samples = Vec::with_capacity(640);
+    let mut get_samples = Vec::with_capacity(6400);
     for task in get_tasks {
         get_samples.push(task.await.unwrap());
     }
     let get_ms = get_t0.elapsed().as_secs_f64() * 1000.0;
+
+    let mut batch_hashes = hashes.clone();
+    for i in 0..64usize {
+        batch_hashes.push(format!("{i:064x}"));
+    }
+    let exists_t0 = Instant::now();
+    for _ in 0..20usize {
+        let found = store.exists_batch(&batch_hashes).await.unwrap();
+        assert_eq!(found.len(), 64);
+    }
+    let exists_batch_ms = exists_t0.elapsed().as_secs_f64() * 1000.0;
+
     let _ = std::fs::remove_dir_all(&dir);
 
     let dummy_sha = "a".repeat(64);
@@ -122,7 +135,7 @@ async fn bench_blob_store_and_routes() {
                         { "from": "/old", "to": "/assets/page-0.html", "status": 301 }
                     ],
                     "headers": [
-                        { "path_prefix": "/assets/", "headers": { "Cache-Control": "public, max-age=3600" } },
+                        { "path_prefix": "/assets/", "headers": { "Cache-Control": "public, max-age=3600", "X-Content-Type-Options": "nosniff" } },
                         { "path_prefix": "/index.html", "headers": { "X-Site-Frame": "allow" } }
                     ]
                 }
@@ -159,13 +172,14 @@ async fn bench_blob_store_and_routes() {
 
     let loaded = routes.load();
     let res = loaded.resolve_host("shop-42.example.com").unwrap();
-    let mut look_t0_hits = 0usize;
-    let route_t0 = Instant::now();
     let site_ref = match res {
         ResolvedHost::Site { site, .. } => site,
         _ => panic!("expected resolved site"),
     };
     let chosen = site_ref.deployment_for(HostScope::CustomDomain, None).unwrap();
+
+    let mut legacy_hits = 0usize;
+    let legacy_t0 = Instant::now();
     for i in 0..50_000usize {
         let path = match i % 4 {
             0 => "/",
@@ -175,26 +189,52 @@ async fn bench_blob_store_and_routes() {
         };
         let r = resolve_static_path(&chosen.deployment.manifest, path);
         let h = matching_custom_headers(&chosen.deployment.manifest, path, true);
-        look_t0_hits += h.len() + match r {
-            StaticResolution::File { .. } => 1,
-            _ => 0,
-        };
+        legacy_hits += h.len()
+            + match r {
+                StaticResolution::File { .. } => 1,
+                _ => 0,
+            };
     }
-    let route_lookup_ms = route_t0.elapsed().as_secs_f64() * 1000.0;
+    let legacy_ms = legacy_t0.elapsed().as_secs_f64() * 1000.0;
+
+    let compiled_rules = loaded.compiled_headers_for(&chosen.deployment.id).unwrap();
+    let mut compiled_hits = 0usize;
+    let mut header_map = HeaderMap::with_capacity(8);
+    let compiled_t0 = Instant::now();
+    for i in 0..50_000usize {
+        let path = match i % 4 {
+            0 => "/",
+            1 => "/assets/page-3",
+            2 => "/assets/page-7.html",
+            _ => "/assets/page-12/",
+        };
+        let r = resolve_static_path(&chosen.deployment.manifest, path);
+        header_map.clear();
+        apply_compiled_custom_headers(&compiled_rules, path, true, &mut header_map);
+        compiled_hits += header_map.len()
+            + match r {
+                StaticResolution::File { .. } => 1,
+                _ => 0,
+            };
+    }
+    let compiled_ms = compiled_t0.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(compiled_hits, legacy_hits);
 
     let report = serde_json::json!({
         "crate": "qorpera-web-router",
-        "put_64x16k_total_ms": put_ms,
+        "put_64x32k_total_ms": put_ms,
         "put_p50_ms": percentile_ms(&mut put_samples, 0.50),
         "put_p95_ms": percentile_ms(&mut put_samples, 0.95),
-        "get_640_encoded_total_ms": get_ms,
-        "get_ops_per_sec": (640.0 * 1000.0) / get_ms.max(0.001),
+        "get_6400_encoded_total_ms": get_ms,
+        "get_ops_per_sec": (6400.0 * 1000.0) / get_ms.max(0.001),
         "get_p50_ms": percentile_ms(&mut get_samples, 0.50),
         "get_p95_ms": percentile_ms(&mut get_samples, 0.95),
+        "exists_batch_20x128_ms": exists_batch_ms,
         "routes_apply_50x200_sites_ms": apply_ms,
-        "routes_50k_static_lookups_ms": route_lookup_ms,
-        "routes_50k_ops_per_sec": (50_000.0 * 1000.0) / route_lookup_ms.max(0.001),
-        "hits": look_t0_hits,
+        "routes_50k_static_lookups_legacy_ms": legacy_ms,
+        "routes_50k_static_lookups_compiled_ms": compiled_ms,
+        "routes_50k_compiled_ops_per_sec": (50_000.0 * 1000.0) / compiled_ms.max(0.001),
+        "hits": compiled_hits,
     });
     println!("BENCH_JSON:{report}");
 }

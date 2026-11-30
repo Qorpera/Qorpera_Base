@@ -903,3 +903,26 @@ it("caches and deduplicates Google OAuth token exchanges and isolates sibling ca
 		process.off("unhandledRejection", onUnhandled);
 	}
 });
+
+it("bounds the Google OAuth access token cache at 1024 entries and evicts oldest tokens", async () => {
+	let calls = 0;
+	const fetchImpl: typeof fetch = async () => {
+		calls += 1;
+		return Response.json({
+			access_token: `${accessToken}-cap-${calls}`,
+			expires_in: 3599,
+			token_type: "Bearer",
+		});
+	};
+	const exchange = createGoogleAccessTokenExchange(client);
+	const tok = (i: number) => `1//refresh-token-cap-${String(i).padStart(8, "0")}`;
+	const ac = new AbortController();
+	for (let i = 0; i < 1025; i++) {
+		await exchange(tok(i), fetchImpl, ac.signal);
+	}
+	expect(calls).toBe(1025);
+	await exchange(tok(1024), fetchImpl, ac.signal);
+	expect(calls).toBe(1025);
+	await exchange(tok(0), fetchImpl, ac.signal);
+	expect(calls).toBe(1026);
+});

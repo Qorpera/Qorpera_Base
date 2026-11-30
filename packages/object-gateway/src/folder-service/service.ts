@@ -4863,7 +4863,9 @@ export class FolderService {
 					} else {
 						let list = folderResults.get(job.unitIndex);
 						if (!list) {
-							list = [];
+							const parent = units[job.unitIndex]!;
+							const length = parent.op === "new_folder" ? parent.contents.length : job.childIndex + 1;
+							list = new Array<Record<string, unknown> | null>(length).fill(null);
 							folderResults.set(job.unitIndex, list);
 						}
 						list[job.childIndex] = structured;

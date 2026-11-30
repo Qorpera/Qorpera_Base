@@ -671,17 +671,19 @@ export async function handleMailOutbox(request: Request, outbox: MailOutbox): Pr
 	}
 	let rejected = 0;
 	if (claim.rejected.length > 0) {
-		const settled = await Promise.all(
-			claim.rejected.map(async (job) => {
-				try {
-					await store.fail(job.mailId, job.leaseId, job.message, false);
-					return 1;
-				} catch {
-					return 0;
+		let nextRejected = 0;
+		const workers = Math.min(8, claim.rejected.length);
+		await Promise.all(
+			Array.from({ length: workers }, async () => {
+				while (nextRejected < claim.rejected.length) {
+					const job = claim.rejected[nextRejected++]!;
+					try {
+						await store.fail(job.mailId, job.leaseId, job.message, false);
+						rejected += 1;
+					} catch {}
 				}
 			}),
 		);
-		for (const count of settled) rejected += count;
 	}
 	const pace = outbox.pace ?? PACE_MS;
 	const sleep = outbox.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));

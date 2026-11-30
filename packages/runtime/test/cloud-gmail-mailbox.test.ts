@@ -1132,3 +1132,95 @@ it("chunks Gmail history label changes at 200 entries per RPC call", async () =>
 	expect(chunkSizes).toEqual([200, 50]);
 	keyring.close();
 });
+
+it("does not over-fetch Gmail messages past messagesPerPass during import", async () => {
+	const keyring = new CloudSecretKeyring({ k1: randomBytes(32) });
+	const environmentId = randomUUID();
+	const secretId = randomUUID();
+	const mailboxId = randomUUID();
+	const lease = randomUUID();
+	const sealed = keyring.seal(
+		{ refresh_token: "1//refresh-token-value-1234567890" },
+		{ companyId: COMPANY, environmentId, secretId, version: 1, keyId: "k1" },
+	);
+	const envelopeSha256 = createHash("sha256").update(sealed).digest("hex");
+	const encryptedEnvelopeBase64 = Buffer.from(sealed).toString("base64");
+	const fetchedIds: string[] = [];
+	const fetchMock = vi.fn<typeof fetch>(async (target) => {
+		const url = new URL(String(target));
+		if (url.href === "https://oauth2.googleapis.com/token") {
+			return Response.json({ access_token: "ya29.access-token-value-1234567890" });
+		}
+		const path = url.pathname.replace("/gmail/v1/users/me", "");
+		if (path === "/profile") return Response.json({ emailAddress: ADDRESS, historyId: "500" });
+		if (path === "/messages") {
+			return Response.json({
+				messages: Array.from({ length: 10 }, (_, i) => ({ id: `m${i + 1}`, threadId: `t${i + 1}` })),
+			});
+		}
+		if (path.startsWith("/messages/")) {
+			const id = path.slice("/messages/".length);
+			fetchedIds.push(id);
+			return Response.json({
+				id,
+				threadId: `t-${id}`,
+				internalDate: String(Date.parse("2026-10-20T12:00:00Z")),
+				labelIds: ["INBOX"],
+				payload: {
+					mimeType: "text/plain",
+					headers: [
+						{ name: "From", value: "sender@example.com" },
+						{ name: "To", value: ADDRESS },
+						{ name: "Subject", value: `Msg ${id}` },
+					],
+					body: { data: Buffer.from(`Body ${id}`).toString("base64url") },
+				},
+			});
+		}
+		return Response.json({ error: { code: 404 } }, { status: 404 });
+	});
+	let claimedOnce = false;
+	const authority: GmailMailboxAuthority = {
+		claimGoogleMailbox: async () => {
+			if (claimedOnce) return null;
+			claimedOnce = true;
+			return {
+				schema: "qorpera.google-mailbox-claim/v1",
+				mailboxId,
+				lease,
+				address: ADDRESS,
+				state: "bringing_in",
+				historyId: null,
+				pageToken: null,
+				broughtIn: 0,
+				total: 10,
+				importCount: 0,
+				gap: false,
+				companyId: COMPANY,
+				environmentId,
+				secretId,
+				secretVersion: 1,
+				keyId: "k1",
+				encryptedEnvelopeBase64,
+				envelopeSha256,
+			};
+		},
+		googleMailKnownAmong: async () => ({ schema: "qorpera.google-mail-known/v1", known: [], stops: [] }),
+		bringInGoogleMail: async () => ({ schema: "qorpera.google-mail-brought-in/v1", outcome: "accepted" }),
+		finishGoogleMailboxPass: async () => ({ schema: "qorpera.google-mailbox-pass/v1" }),
+		claimGoogleMailSends: async () => ({ schema: "qorpera.google-mail-sends/v1", sends: [] }),
+		recordGoogleMailDraft: async () => ({ schema: "qorpera.google-mail-draft/v1", recorded: true }),
+		completeGoogleMailSend: async () => ({ schema: "qorpera.google-mail-send/v1", completed: true }),
+		failGoogleMailSend: async () => ({ schema: "qorpera.google-mail-send/v1", completed: true }),
+	};
+	const mailboxes = new CloudGmailMailboxes({
+		authority,
+		keyring,
+		gmail: new GmailMailboxClient({ client: google, fetch: fetchMock }),
+		messagesPerPass: 2,
+	});
+	const outcome = await mailboxes.pass(signal);
+	expect(outcome.messages).toBe(2);
+	expect(fetchedIds).toEqual(["m1", "m2"]);
+	keyring.close();
+});

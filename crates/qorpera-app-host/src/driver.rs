@@ -153,8 +153,13 @@ async fn drain_bounded_lines<R: AsyncRead + Unpin>(
         if n == 0 {
             break;
         }
-        for &byte in &chunk[..n] {
-            if byte == b'\n' {
+        let mut slice = &chunk[..n];
+        while !slice.is_empty() {
+            if let Some(nl) = slice.iter().position(|&b| b == b'\n') {
+                if !discarding {
+                    let take = nl.min(MAX_CAPTURED_LOG_LINE_BYTES.saturating_sub(line.len()));
+                    line.extend_from_slice(&slice[..take]);
+                }
                 if line.last() == Some(&b'\r') {
                     line.pop();
                 }
@@ -165,12 +170,18 @@ async fn drain_bounded_lines<R: AsyncRead + Unpin>(
                 );
                 line.clear();
                 discarding = false;
-            } else if !discarding {
-                if line.len() < MAX_CAPTURED_LOG_LINE_BYTES {
-                    line.push(byte);
-                } else {
-                    discarding = true;
+                slice = &slice[nl + 1..];
+            } else {
+                if !discarding {
+                    let rem = MAX_CAPTURED_LOG_LINE_BYTES.saturating_sub(line.len());
+                    if slice.len() <= rem {
+                        line.extend_from_slice(slice);
+                    } else {
+                        line.extend_from_slice(&slice[..rem]);
+                        discarding = true;
+                    }
                 }
+                break;
             }
         }
     }
@@ -429,7 +440,7 @@ struct LxdOperationMetadata {
     err: String,
 }
 
-const MAX_IDLE_LXD_CONNS: usize = 8;
+const MAX_IDLE_LXD_CONNS: usize = 32;
 
 #[derive(Clone)]
 struct LxdUnixClient {
@@ -524,7 +535,7 @@ impl LxdUnixClient {
         let mut sender = None;
         let mut reused = false;
         while let Some(mut candidate) = self.take_idle_sender() {
-            if candidate.ready().await.is_ok() {
+            if matches!(tokio::time::timeout(timeout, candidate.ready()).await, Ok(Ok(()))) {
                 sender = Some(candidate);
                 reused = true;
                 break;

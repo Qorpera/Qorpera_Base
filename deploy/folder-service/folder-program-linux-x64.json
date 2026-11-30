@@ -3,7 +3,7 @@
   "image": "rust:1.95.0-slim-bookworm@sha256:d7482085ff5b415f84dba5647ae71606650bdef00db7aeb69f4b3d170c3e4082",
   "target": "x86_64-unknown-linux-gnu",
   "profile": "release",
-  "sourceSha256": "df1d0f7c4950677a1eed8c8f4e6dd16c26edb91fe899e77115251ca071b504cb",
-  "bytes": 3185672,
-  "sha256": "a39ed2e85e661057d8fa9113ffd05287fb8ddb5094c8d2f37179b83d918c5305"
+  "sourceSha256": "8c952530011d7968d786a4ca6170e55069666b745119e3dbf5d40b75f4618c40",
+  "bytes": 3226728,
+  "sha256": "9e7e6ff91cde114437a29fe4b7d699d4a5042aa8419ea91ce370f016d2f611be"
 }

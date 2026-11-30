@@ -268,10 +268,13 @@ export function folderImageView(bytes: Uint8Array, options?: FolderImageViewOpti
 		const fitWidth = Math.min(maxWidth, Math.max(1, Math.round(raster.width * scale)));
 		const fitHeight = Math.min(maxHeight, Math.max(1, Math.round(raster.height * scale)));
 		const fitted = resample(raster, fitWidth, fitHeight);
-		const useFast = fitWidth * fitHeight > 250_000;
+		const useFast = fitWidth * fitHeight > 65_536;
 		let shownWidth = fitWidth;
 		let shownHeight = fitHeight;
 		let png = encodePng(fitted, shownWidth, shownHeight, useFast);
+		if (useFast && png.byteLength > maxBytes && png.byteLength <= Math.floor(maxBytes * 1.4)) {
+			png = encodePng(fitted, shownWidth, shownHeight, false);
+		}
 		for (let tries = 0; png.byteLength > maxBytes; tries++) {
 			if (tries === 16) throw new Error("The image does not fit the byte budget");
 			const factor = Math.sqrt(maxBytes / png.byteLength) * 0.9;
@@ -384,22 +387,34 @@ function resample(source: Raster, width: number, height: number): Uint8Array {
 	}
 	const sums = new Float32Array(width4 * height);
 	const line = new Float32Array(width4 + 4);
-	let y = 0;
-	source.rows((row) => {
-		line.fill(0);
+	const invSourceWidth = 1 / sourceWidth;
+	const invSourceHeight = 1 / sourceHeight;
+	const xOffset = new Int32Array(sourceWidth);
+	const xLeftWeight = new Float32Array(sourceWidth);
+	const xRightWeight = new Float32Array(sourceWidth);
+	{
 		let column = 0;
 		let boundary = sourceWidth;
-		for (let x = 0, i = 0; x < sourceWidth; x++, i += 4) {
+		for (let x = 0; x < sourceWidth; x++) {
 			const start = x * width;
 			while (start >= boundary) {
 				column++;
 				boundary += sourceWidth;
 			}
+			const leftUnits = Math.min(start + width, boundary) - start;
+			xOffset[x] = column * 4;
+			xLeftWeight[x] = leftUnits * invSourceWidth;
+			xRightWeight[x] = leftUnits < width ? (width - leftUnits) * invSourceWidth : 0;
+		}
+	}
+	let y = 0;
+	source.rows((row) => {
+		line.fill(0);
+		for (let x = 0, i = 0; x < sourceWidth; x++, i += 4) {
 			const alpha = row[i + 3];
 			if (alpha === 0) continue;
-			const leftUnits = Math.min(start + width, boundary) - start;
-			const left = (leftUnits / sourceWidth) * alpha;
-			const j = column * 4;
+			const j = xOffset[x];
+			const left = xLeftWeight[x] * alpha;
 			const r = row[i];
 			const g = row[i + 1];
 			const b = row[i + 2];
@@ -407,8 +422,9 @@ function resample(source: Raster, width: number, height: number): Uint8Array {
 			line[j + 1] += g * left;
 			line[j + 2] += b * left;
 			line[j + 3] += left;
-			if (leftUnits < width) {
-				const right = ((width - leftUnits) / sourceWidth) * alpha;
+			const rightFactor = xRightWeight[x];
+			if (rightFactor > 0) {
+				const right = rightFactor * alpha;
 				line[j + 4] += r * right;
 				line[j + 5] += g * right;
 				line[j + 6] += b * right;
@@ -416,12 +432,12 @@ function resample(source: Raster, width: number, height: number): Uint8Array {
 			}
 		}
 		const rowStart = y * height;
-		const target = Math.floor(rowStart / sourceHeight);
+		const target = Math.floor(rowStart * invSourceHeight);
 		const topUnits = Math.min(rowStart + height, (target + 1) * sourceHeight) - rowStart;
-		const topWeight = topUnits / sourceHeight;
+		const topWeight = topUnits * invSourceHeight;
 		for (let i = 0, j = target * width4; i < width4; i++, j++) sums[j] += line[i] * topWeight;
 		if (topUnits < height) {
-			const bottomWeight = (height - topUnits) / sourceHeight;
+			const bottomWeight = (height - topUnits) * invSourceHeight;
 			for (let i = 0, j = (target + 1) * width4; i < width4; i++, j++) sums[j] += line[i] * bottomWeight;
 		}
 		y++;
@@ -431,9 +447,10 @@ function resample(source: Raster, width: number, height: number): Uint8Array {
 	for (let i = 0; i < out.length; i += 4) {
 		const alpha = sums[i + 3];
 		if (alpha <= 0) continue;
-		out[i] = Math.min(255, Math.round(sums[i] / alpha));
-		out[i + 1] = Math.min(255, Math.round(sums[i + 1] / alpha));
-		out[i + 2] = Math.min(255, Math.round(sums[i + 2] / alpha));
+		const invAlpha = 1 / alpha;
+		out[i] = Math.min(255, Math.round(sums[i] * invAlpha));
+		out[i + 1] = Math.min(255, Math.round(sums[i + 1] * invAlpha));
+		out[i + 2] = Math.min(255, Math.round(sums[i + 2] * invAlpha));
 		out[i + 3] = Math.min(255, Math.round(alpha));
 	}
 	return out;
@@ -452,36 +469,59 @@ function encodePng(rgba: Uint8Array, width: number, height: number, fast = false
 	const stride = width * channels;
 	const filtered = Buffer.allocUnsafe((stride + 1) * height);
 	if (fast) {
-		const row = opaque ? new Uint8Array(stride) : null;
-		for (let y = 0; y < height; y++) {
-			let current: Uint8Array;
-			if (opaque) {
-				current = row!;
-				for (let i = y * width * 4, end = i + width * 4, j = 0; i < end; i += 4, j += 3) {
-					current[j] = rgba[i];
-					current[j + 1] = rgba[i + 1];
-					current[j + 2] = rgba[i + 2];
+		if (opaque) {
+			const rowInStride = width * 4;
+			for (let y = 0; y < height; y++) {
+				const rowOut = y * (stride + 1);
+				filtered[rowOut] = 1;
+				let inOff = y * rowInStride;
+				let outOff = rowOut + 1;
+				let prevR = 0;
+				let prevG = 0;
+				let prevB = 0;
+				for (let x = 0; x < width; x++) {
+					const r = rgba[inOff];
+					const g = rgba[inOff + 1];
+					const b = rgba[inOff + 2];
+					filtered[outOff] = (r - prevR) & 0xff;
+					filtered[outOff + 1] = (g - prevG) & 0xff;
+					filtered[outOff + 2] = (b - prevB) & 0xff;
+					prevR = r;
+					prevG = g;
+					prevB = b;
+					inOff += 4;
+					outOff += 3;
 				}
-			} else {
-				current = rgba.subarray(y * stride, (y + 1) * stride);
 			}
-			const offset = y * (stride + 1);
-			filtered[offset] = 1;
-			let i = 0;
-			for (; i < channels && i < stride; i++) filtered[offset + 1 + i] = current[i];
-			for (; i < stride; i++) filtered[offset + 1 + i] = (current[i] - current[i - channels]) & 0xff;
+		} else {
+			for (let y = 0; y < height; y++) {
+				const rowOut = y * (stride + 1);
+				filtered[rowOut] = 1;
+				let inOff = y * stride;
+				let outOff = rowOut + 1;
+				let prevR = 0;
+				let prevG = 0;
+				let prevB = 0;
+				let prevA = 0;
+				for (let x = 0; x < width; x++) {
+					const r = rgba[inOff];
+					const g = rgba[inOff + 1];
+					const b = rgba[inOff + 2];
+					const a = rgba[inOff + 3];
+					filtered[outOff] = (r - prevR) & 0xff;
+					filtered[outOff + 1] = (g - prevG) & 0xff;
+					filtered[outOff + 2] = (b - prevB) & 0xff;
+					filtered[outOff + 3] = (a - prevA) & 0xff;
+					prevR = r;
+					prevG = g;
+					prevB = b;
+					prevA = a;
+					inOff += 4;
+					outOff += 4;
+				}
+			}
 		}
-		const header = Buffer.alloc(13);
-		header.writeUInt32BE(width, 0);
-		header.writeUInt32BE(height, 4);
-		header[8] = 8;
-		header[9] = opaque ? 2 : 6;
-		return Buffer.concat([
-			PNG_SIGNATURE,
-			pngChunk("IHDR", header),
-			pngChunk("IDAT", deflateSync(filtered, { level: 3 })),
-			pngChunk("IEND", new Uint8Array(0)),
-		]);
+		return assemblePng(width, height, opaque ? 2 : 6, deflateSync(filtered, { level: 1 }));
 	}
 	const zeroRow = new Uint8Array(stride);
 	const rowA = opaque ? new Uint8Array(stride) : zeroRow;
@@ -596,26 +636,37 @@ function encodePng(rgba: Uint8Array, width: number, height: number, fast = false
 		previous = current;
 		if (opaque) current = current === rowA ? rowB : rowA;
 	}
+	return assemblePng(width, height, opaque ? 2 : 6, deflateSync(filtered, { level: 6 }));
+}
+
+const PNG_IEND_CHUNK = (() => {
+	const buf = Buffer.alloc(12);
+	buf.write("IEND", 4, "latin1");
+	buf.writeUInt32BE(crc32(buf.subarray(4, 8)), 8);
+	return buf;
+})();
+
+function writePngChunk(target: Buffer, offset: number, type: string, data: Uint8Array): number {
+	target.writeUInt32BE(data.byteLength, offset);
+	target.write(type, offset + 4, "latin1");
+	target.set(data, offset + 8);
+	target.writeUInt32BE(crc32(target.subarray(offset + 4, offset + 8 + data.byteLength)), offset + 8 + data.byteLength);
+	return offset + 12 + data.byteLength;
+}
+
+function assemblePng(width: number, height: number, colorType: 2 | 6, compressed: Buffer): Buffer {
 	const header = Buffer.alloc(13);
 	header.writeUInt32BE(width, 0);
 	header.writeUInt32BE(height, 4);
 	header[8] = 8;
-	header[9] = opaque ? 2 : 6;
-	return Buffer.concat([
-		PNG_SIGNATURE,
-		pngChunk("IHDR", header),
-		pngChunk("IDAT", deflateSync(filtered, { level: 6 })),
-		pngChunk("IEND", new Uint8Array(0)),
-	]);
-}
-
-function pngChunk(type: string, data: Uint8Array): Buffer {
-	const chunk = Buffer.alloc(12 + data.byteLength);
-	chunk.writeUInt32BE(data.byteLength, 0);
-	chunk.write(type, 4, "latin1");
-	chunk.set(data, 8);
-	chunk.writeUInt32BE(crc32(chunk.subarray(4, 8 + data.byteLength)), 8 + data.byteLength);
-	return chunk;
+	header[9] = colorType;
+	const out = Buffer.allocUnsafe(PNG_SIGNATURE.byteLength + 12 + 13 + 12 + compressed.byteLength + 12);
+	PNG_SIGNATURE.copy(out, 0);
+	let at = PNG_SIGNATURE.byteLength;
+	at = writePngChunk(out, at, "IHDR", header);
+	at = writePngChunk(out, at, "IDAT", compressed);
+	PNG_IEND_CHUNK.copy(out, at);
+	return out;
 }
 
 /*

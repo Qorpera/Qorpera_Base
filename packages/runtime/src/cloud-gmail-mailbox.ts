@@ -1258,11 +1258,17 @@ export class CloudGmailMailboxes {
 			const { unknown, stops } = await this.#known(claim, ids);
 			const reached = claim.gap ? ids.findIndex((id) => stops.has(id)) : -1;
 			const toFetch = reached < 0 ? unknown : unknown.filter((item) => ids.indexOf(item) < reached);
-			for (let index = 0; index < toFetch.length; index += 6) {
+			for (let index = 0; index < toFetch.length; ) {
 				if (count >= GMAIL_IMPORT_BOUND)
 					return { outcome: "imported", historyId, pageToken: null, total, capped: true };
 				if (spent()) return { outcome: "importing", historyId, pageToken, total };
-				const batch = toFetch.slice(index, index + 6);
+				const batchSize = Math.min(
+					6,
+					GMAIL_IMPORT_BOUND - count,
+					Math.max(1, this.#messagesPerPass - tally.messages),
+				);
+				const batch = toFetch.slice(index, index + batchSize);
+				index += batch.length;
 				const fetched = await Promise.all(batch.map((id) => api.message(id, signal)));
 				for (let k = 0; k < batch.length; k++) {
 					if (count >= GMAIL_IMPORT_BOUND)
@@ -1301,9 +1307,11 @@ export class CloudGmailMailboxes {
 				throw error;
 			}
 			const unknownIds = await this.#unknown(claim, [...new Set(page.added.map((message) => message.id))]);
-			for (let index = 0; index < unknownIds.length; index += 6) {
+			for (let index = 0; index < unknownIds.length; ) {
 				if (spent()) return { outcome: "current", historyId: mark, pageToken: null, total: null };
-				const batch = unknownIds.slice(index, index + 6);
+				const batchSize = Math.min(6, Math.max(1, this.#messagesPerPass - tally.messages));
+				const batch = unknownIds.slice(index, index + batchSize);
+				index += batch.length;
 				const fetched = await Promise.all(batch.map((id) => api.message(id, signal)));
 				for (let k = 0; k < batch.length; k++) {
 					if (spent()) return { outcome: "current", historyId: mark, pageToken: null, total: null };
@@ -1343,8 +1351,9 @@ export class CloudGmailMailboxes {
 		const unknownIds = await this.#unknown(claim, [...new Set(page.messages.map((message) => message.id))]);
 		for (let index = 0; index < unknownIds.length; index += 6) {
 			const batch = unknownIds.slice(index, index + 6);
-			const outcomes = await Promise.all(batch.map((id) => this.#bring(api, claim, id, true, signal)));
-			for (const outcome of outcomes) {
+			const fetched = await Promise.all(batch.map((id) => api.message(id, signal)));
+			for (let k = 0; k < batch.length; k++) {
+				const outcome = await this.#bring(api, claim, batch[k]!, true, signal, fetched[k]!);
 				tally.messages += 1;
 				if (outcome !== "accepted" && outcome !== "duplicate" && outcome !== "gone")
 					throw new GmailMailboxError("the mail door did not take the message");

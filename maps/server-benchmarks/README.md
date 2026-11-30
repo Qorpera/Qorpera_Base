@@ -1,6 +1,6 @@
 # Server Benchmarks, Metrics & Capacity Map
 
-Exhaustive repository-wide inventory of Qorpera's **execution speeds, capability bounds, reliability gates, and capacity knobs**, converged across a 5-pass audit loop (`Pass 1` through `Pass 5` = `0` new metrics).
+Exhaustive repository-wide inventory of Qorpera's **execution speeds, capability bounds, reliability gates, and capacity knobs**, converged across a 7-pass audit loop (`Pass 1` through `Pass 7` = `0` new metrics through `7cabf4ca9e` + this branch).
 
 For capability gaps blocking company building, see [maps/capability-gaps/README.md](../capability-gaps/README.md).
 
@@ -19,32 +19,32 @@ For capability gaps blocking company building, see [maps/capability-gaps/README.
 | [09-orchestration-scheduling-and-agents.md](09-orchestration-scheduling-and-agents.md) | Orchestration, Scheduling & Agent Execution | Orchestrator loops/leases, fair admission, surface workers, routines, action review, Codex/Claude/Gemini turns, memory tree, media/TTS/voice |
 | [10-capacity-density-and-releases.md](10-capacity-density-and-releases.md) | Capacity, Density, Node Ops & Releases | Node capacity/inventory/health, ZFS/disk floors, builder coexistence, test-machine CI scheduler, node-agent/tidy/parity, release engine & CI |
 | [11-10x-speed-100x-reliability-plan.md](11-10x-speed-100x-reliability-plan.md) | 10x Speed & 100x Reliability Plan | Implemented Waves 1–4 optimizations, verified Before/After tables, and phased remaining roadmap |
-| [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json) | Measured Benchmark Results (JSON) | Raw Linux (`qorpera-testvm-node02`) Before/After Node 24 & Rust `--release` numbers (`29 Nov 2026`) |
-| [AUDIT-LOG.md](AUDIT-LOG.md) | Audit Convergence Log | Exact pass-by-pass coverage, reconciled discrepancies, and Pass 5 zero-delta termination proof |
+| [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json) | Measured Benchmark Results (JSON) | Raw Linux (`qorpera-testvm-node02`) 3-way Node 24, live PostgreSQL 17.6 & Rust `--release` numbers (`30 Nov 2026`) |
+| [AUDIT-LOG.md](AUDIT-LOG.md) | Audit Convergence Log | Exact pass-by-pass coverage, reconciled discrepancies, and Pass 7 zero-delta termination proof |
 
-## Branch Measured Verification (29 Nov 2026, `qorpera-testvm-node02`)
+## Branch Measured Verification (30 Nov 2026, `qorpera-testvm-node02`)
 
-Reproduced on Linux (`Ubuntu 26.04.1 LTS`, kernel `7.0.0-30-generic`, 10 vCPUs, Node `v24.21.0`) via:
+Reproduced on Linux (`Ubuntu 26.04.1 LTS`, kernel `7.0.0-30-generic`, 10 vCPUs, Node `v24.21.0`, `postgres:17.6-bookworm`) via:
 
 ```bash
-node scripts/run-on-node.mjs --build -- node scripts/benchmark-harness.mjs --with-rust </dev/null
+node scripts/run-on-node.mjs --machine node02 --build -- node scripts/benchmark-harness.mjs --with-rust --live-pg </dev/null
 ```
 
-Raw outputs and `origin/master` Rust `--release` baseline (`899c67fcdc`) live in [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json).
+Three-way apples-to-apples measurements compare pre-`#2535` baseline (`b7539e1855`), `origin/master` (`7cabf4ca9e`, Hydrogen `#2535` + `#2538` + `#2541` + `#2542`), and this branch (`neon_head`) using the identical harness and assertions in [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json).
 
-| Category / Crate | Measured Benchmark | Baseline | After | Change | Honesty / Physical Bound Note |
-| --- | --- | --- | --- | --- | --- |
-| **01. Startup / Node** | `node_agent_parallel_health_and_switch_check` | `97.63 ms` | `24.76 ms` | **3.94x** | Bounded by 4 mocked health checks vs 8 sequential (`<10x`; real VM cold-boot remains ~15–63s without warm VM pools) |
-| **01/03. `qorpera-app-host`** | `bench_concurrent_lxd_start_and_keepalive` (`24` starts, `--release`) | `12.62 ms` | `12.51 ms` | **1.01x** | Uncontended in-memory mock Unix socket (`<10x`; real DHCP/OCI savings in `qorpera-oci-init` & keepalive pool only materialize under real network/LXD latency) |
-| **02. Database Gateway** | `company_data_gateway_schema_cache` (60 calls) | `123.90 ms` (`60` queries) | `2.10 ms` (`1` query) | **59.04x** | 15s schema cache + `POOL_SIZE.qorpera_data_keeper` raised `4 -> 8` (15s schema cache & 30s size cache verified against live PG in `gateway.test.mjs`) |
-| **03. `qorpera-web-router`** | `routes_50k_static_lookups` (`--release`) | `5.43 ms` (`9.20M ops/s`) | `3.73 ms` (`13.41M ops/s`) | **1.46x** | `get_640_encoded` improved **1.48x** (`0.96 -> 0.65 ms`, `991k ops/s`); `put_p50` `22.52 -> 19.59 ms` (**1.15x**, `put_total` `24.33 -> 33.69 ms`); `apply_50x200` CPU `28.03 -> 27.79 ms` |
-| **04. Coding Work (GitHub)** | `github_get_issue_parallel_vs_sequential` (5 x 2 calls) | `154.54 ms` | `81.45 ms` | **1.90x** | Bounded by Amdahl's law on 2 parallel REST RTTs vs 2 sequential calls |
-| **05. Computer Use PNG** | `screenshot_resize_and_png_encode_1400x900` | `50.32 ms` (encode only `1280x720`) | `48.44 ms` (decode+resize+encode) | **1.04x** | Synthetic gradient `decode+resize+encode(fast=true)` runs ~near encode-only cost; raw browser/Xvnc pixel pipeline still needs CDP/WebRTC for 10x+ |
-| **06. Search (TS + Rust)** | `folder_search_text_fit_600_hits_x20`; `qorpera-folder` `--release` | `520.40 ms` (TS); `6.61 ms` cold / `70.53 ms` 200x substr | `16.09 ms` (TS); `7.58 ms` cold / `76.33 ms` 200x substr | **32.34x** (TS); **0.87x / 0.92x** (Rust 1.6 MB) | Binary-search prefix fit gives 32.3x in TS; 1.6 MB warm Rust corpus stays memory/mutex-bound while `MEDIUM_FILE_LIMIT = 1 MiB` benefits `256 KiB..1 MiB` files |
-| **07. Storage / GC** | `artifact_gc_48_objects_removal` (`conc 4 -> 12`) | `123.25 ms` | `39.65 ms` | **3.11x** | Bounded by `3x` concurrency increase (`4 -> 12`) |
-| **08. Egress & Auth** | Google OAuth singleflight (`20` conc) + EnableBanking RSA JWT (`40` calls) | `20` OAuth calls; `7.90 ms` JWT | `1` OAuth call; `2.49 ms` JWT | **20x** fewer OAuth calls; **3.17x** JWT | Secret-broker relay retains `agent: false` per no-cap contract; wall time of OAuth test reflects mocked latency |
-| **09. Orchestration / Mail** | `mail_outbox_parallel_rejected` (`8` claims) + `action_review` 1st poll | `99.01 ms`; `2000 ms` poll | `0.99 ms`; `200 ms` poll | **99.72x**; **10.0x** 1st poll | Parallel `claim.rejected` RPCs + progressive `[200,400,800,1500,2000] ms` poll |
-| **10. Release Verify** | `release_keys_and_16_signed_releases_verify` | — (after-only baseline check) | `5.19 ms` (`1` key, `16` images) | `5.19 ms` | Async parallel `lstat`/`readFile` release key & image manifest verification |
+| Category / Crate | Measured Benchmark | Pre-`#2535` (`b7539e1855`) | `origin/master` (`7cabf4ca9e`) | Neon HEAD | Neon vs Pre-`#2535` | Honesty / Physical Bound Note |
+| --- | --- | --- | --- | --- | --- | --- |
+| **01. Startup / Node Agent** | `verify` / `stage` (`4 x 4 MiB`) + loopback health/switch | `31.61` / `69.76` / `98.14 ms` | `42.09` / `97.67` / `54.74 ms` | `27.04` / `37.22` / `36.54 ms` | **1.17x** / **1.87x** / **2.69x** | 4-worker parallel SHA-256 verify + copy; real VM cold boots remain ~15–63s without warm standby claims (`#2538` added `CompanyMachineStandbyPool`) |
+| **01/03. `qorpera-app-host`** | `24` concurrent starts (Wave 2) + 6-layer 360-file OCI import (`--release`) | `7.98 ms` (`24` new conns) / `40.71 ms` OCI | `8.96 ms` (`16` new conns) / `38.45 ms` OCI | `7.29 ms` (`0` new conns) / `32.85 ms` OCI | **1.09x** (`0` Wave-2 conns) / **1.24x** OCI | `MAX_IDLE_LXD_CONNS` raised `8 -> 32` eliminates all Wave-2 Unix reconnects (`24 -> 16 -> 0`); parallel decompress/tar-read speeds OCI import |
+| **02. Database Gateway (Live PG 17.6)** | `60` live HTTP `change` txns + `20` `watchOnce` cycles (`postgres:17.6`) | `113.38 ms` (`60` schema queries) / `41.67 ms` (`0` skips) | `276.38 ms` (`1` query) / `54.27 ms` (`19` skips) | `88.31 ms` (`1` query) / `27.08 ms` (`19` skips) | **60x** fewer schema queries (**1.28x** live E2E) / **1.54x** watch | Measured against live PostgreSQL 17.6 Docker container via `createGatewayHarness` (replaces prior dummy `Map` benchmark) |
+| **03. `qorpera-web-router`** | `put_64x32k`, `get_6400`, `exists_batch`, `routes_50k` (`--release`) | `29.04 ms` put / `12.81 ms` get / `6.31 ms` routes (`7.92M ops/s`) | `22.67 ms` put / `10.90 ms` get / `4.20 ms` routes (`11.90M ops/s`) | `22.87 ms` put / `11.16 ms` get / `3.35 ms` compiled (`14.93M ops/s`) | **1.27x** put / **1.15x** get / **1.88x** routes | `PutCompressPool` eliminates prior `0.72x` put regression; precompiled `CompiledHeaderRule` reaches `14.93M` static lookups/s |
+| **04. Coding Work (GitHub)** | `get_issue` / `get_pull_request` (`5x` loopback, `12 ms` RTT) | `133.55 ms` / `129.69 ms` | `82.63 ms` / `75.86 ms` | `72.09 ms` / `65.00 ms` | **1.85x** / **2.00x** | Bounded by Amdahl's law on 2 parallel REST RTTs vs 2 sequential calls |
+| **05. Computer Use PNG & Stream** | `1400x900 -> 1120x720` resize, `1280x720` RGB re-encode, `4096` `visibleRects` | `76.68 ms` / `39.81 ms` / `0.815 ms` | `51.96 ms` / `22.72 ms` / `0.983 ms` | `43.30 ms` / `13.38 ms` (`2.74 ms` fast-path) / `0.610 ms` | **1.77x** / **2.98x** / **1.34x** | Apples-to-apples resize + fused RGBA/Sub/deflate-1 encoding (`> 65,536` px); 10x+ computer-use speed still requires CDP/WebRTC |
+| **06. Search (TS + Rust `qorpera-folder`)** | TS `folderSearchText` (`600` hits x20); Rust `--release` cold / `200x` substr / `100x` regex / `20x` sparse | `1082.57 ms` (TS); `7.34` / `73.72` / `42.79` / `577.55 ms` (Rust) | `28.52 ms` (TS); `6.62` / `67.66` / `38.92` / `523.21 ms` (Rust) | `36.96 ms` (TS); `2.55` / `11.54` / `4.14` / `88.39 ms` (Rust) | **29.29x** (TS); **2.88x** / **6.39x** / **10.34x** / **6.53x** (Rust) | Rust warm regex reaches **24,170 QPS** (**10.34x**), warm substr **17,325 QPS** (**6.39x**), sparse 10 MB **6.53x** via streaming varint posting intersection, 64-entry regex LRU, and Jump-to-Match line scan |
+| **07. Storage, Journal & Peers** | `journal.audit` (`50` fsyncs); `artifact-gc` (`conc 4 -> 12`); `qorpera-folder` `peers_100x4_raw_tell` | `13.32 ms` / `112.48 ms` / `3.31 ms` | `30.22 ms` / `46.99 ms` / `11.19 ms` (`3.38x` slower) | `6.97 ms` / `48.54 ms` / `2.94 ms` | **1.91x** / **2.31x** / **1.13x** (**3.81x** vs Hydrogen) | Skips redundant steady-state parent dir fsync in `journal.audit`; `libc::poll` zero-thread-spawn fan-out fixes Hydrogen's `3.38x` `Teller::tell` regression |
+| **08. Egress & Auth** | Google OAuth (`20` conc / `25` seq), Digital Post mTLS (`25` calls), EnableBanking JWT (`40` calls) | `20` calls (`166.97 ms` seq); `40.53 ms` (`25` HS); `10.59 ms` | `1` call (`0.07 ms` raw-key cache); `8.06 ms` (`1` HS); `3.05 ms` | `1` call (`0.32 ms` HMAC-keyed); `7.09 ms` (`1` HS); `2.78 ms` | **20x** conc / **518.5x** seq; **5.72x** (**25x** fewer HS); **3.81x** JWT | Neon replaces raw `refreshToken` cache keys with per-instance HMAC-SHA256 + `1024`-entry cap, moves Digital Post PEM key onto `HttpsAgent` constructor with `socket.unref()` |
+| **09. Orchestration & Mail** | `mail-outbox` (`16` rejected, HTTP 200); `CloudNativeToolBoundary` (`16` parallel reads); `action_review` 1st poll | `135.50 ms` / `38.41 ms` / `2000 ms` | `17.04 ms` (unbounded) / `25.40 ms` / `200 ms` | `23.38 ms` (`8`-bounded) / `18.64 ms` / `200 ms` | **5.80x** / **2.06x** / **10.0x** 1st poll | Replaces Hydrogen's invalid HTTP 503 `"99.72x"` claim with verified HTTP 200 (`rejected === 16`, 8-worker cap) and single-pass UTF-8 decode in `CloudNativeToolBoundary` |
+| **10. Release Verify** | `4` distinct Ed25519 keys + `16` signed releases verify | `9.47 ms` (`4` keys, `16` imgs) | `32.76 ms` (`4` keys, `16` imgs) | `7.61 ms` (`4` keys, `16` imgs) | **1.24x** (**4.31x** vs Hydrogen) | Fixes `${id}.pem` benchmark overwrite + restores deterministic sorted error order in `readNodeReleaseKeys` / `readReleaseKeys` |
 
 ## Key Measured Production & Proof Baselines
 

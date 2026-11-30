@@ -6,11 +6,12 @@ use hyper::body::{Body, Frame};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
 use std::io::{SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc as std_mpsc, Arc, Mutex, RwLock};
+use std::sync::{mpsc as std_mpsc, Arc, Mutex, OnceLock, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter};
@@ -26,7 +27,6 @@ const STREAM_TO_DISK_THRESHOLD: usize = 4 * 1024 * 1024;
 const BLOCKING_OFFLOAD_THRESHOLD: usize = 16 * 1024;
 const CACHE_SHARDS: usize = 64;
 const MAX_CONCURRENT_PRECOMPRESS: usize = 2;
-const MAX_COMPRESS_QUEUE: usize = 32;
 const MAX_BG_PRECOMPRESS_QUEUE: usize = 1024;
 const MAX_BG_PRECOMPRESS_BYTES: usize = 64 * 1024 * 1024;
 const MAX_STREAM_COMPRESS_CONCURRENCY: usize = MAX_CONCURRENT_PRECOMPRESS;
@@ -36,9 +36,63 @@ const ENTRY_STRUCTURAL_OVERHEAD: usize = 256;
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const BROTLI_QUALITY: i32 = 4;
 const BROTLI_MAX_WINDOW: u32 = 22;
-const ZSTD_LEVEL: i32 = 5;
+const ZSTD_LEVEL: i32 = 3;
 
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+static TEMP_PROCESS_SALT: OnceLock<(u32, u128)> = OnceLock::new();
+static SHA_HASH_SEED: OnceLock<u64> = OnceLock::new();
+
+#[derive(Clone, Default)]
+struct ShaHexBuildHasher;
+
+struct ShaHexHasher {
+    state: u64,
+}
+
+impl BuildHasher for ShaHexBuildHasher {
+    type Hasher = ShaHexHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        let seed = *SHA_HASH_SEED.get_or_init(|| {
+            use std::collections::hash_map::RandomState;
+            let mut h = RandomState::new().build_hasher();
+            h.write_u64(0x9e37_79b9_7f4a_7c15);
+            h.finish()
+        });
+        ShaHexHasher { state: seed }
+    }
+}
+
+impl Hasher for ShaHexHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut s = self.state;
+        if bytes.len() == 64 {
+            let a = u64::from_ne_bytes(bytes[0..8].try_into().unwrap());
+            let b = u64::from_ne_bytes(bytes[8..16].try_into().unwrap());
+            let c = u64::from_ne_bytes(bytes[56..64].try_into().unwrap());
+            s = (s ^ a).wrapping_mul(0x517c_c1b7_2722_0a95);
+            s = (s ^ b).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            s = (s ^ c).wrapping_mul(0x517c_c1b7_2722_0a95);
+        } else {
+            let mut chunks = bytes.chunks_exact(8);
+            for chunk in &mut chunks {
+                let v = u64::from_ne_bytes(chunk.try_into().unwrap());
+                s = (s ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
+            }
+            for &b in chunks.remainder() {
+                s = (s ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+            }
+        }
+        self.state = s ^ (s >> 32);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.state
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PutOutcome {
@@ -97,23 +151,25 @@ impl AcceptedEncodings {
     pub fn from_header(header: &str) -> Self {
         let mut out = Self::default();
         for part in header.split(',') {
-            let mut segments = part.split(';');
-            let Some(coding) = segments.next().map(str::trim) else {
-                continue;
+            let (coding, q) = match part.split_once(';') {
+                None => (part.trim(), 1.0f32),
+                Some((head, tail)) => {
+                    let mut q = 1.0f32;
+                    for param in tail.split(';') {
+                        let p = param.trim();
+                        if let Some(val) = p.strip_prefix("q=").or_else(|| p.strip_prefix("Q=")) {
+                            if let Ok(parsed) = val.trim().parse::<f32>() {
+                                if parsed.is_finite() {
+                                    q = parsed.clamp(0.0, 1.0);
+                                }
+                            }
+                        }
+                    }
+                    (head.trim(), q)
+                }
             };
             if coding.is_empty() {
                 continue;
-            }
-            let mut q = 1.0f32;
-            for param in segments {
-                let p = param.trim();
-                if let Some(val) = p.strip_prefix("q=").or_else(|| p.strip_prefix("Q=")) {
-                    if let Ok(parsed) = val.trim().parse::<f32>() {
-                        if parsed.is_finite() {
-                            q = parsed.clamp(0.0, 1.0);
-                        }
-                    }
-                }
             }
             if coding.eq_ignore_ascii_case("br") {
                 out.br_q = q;
@@ -126,22 +182,25 @@ impl AcceptedEncodings {
         out
     }
 
+    #[inline]
     pub fn ranked_sidecars(self) -> [Option<(ContentEncoding, &'static str)>; 3] {
-        let mut candidates = [
-            (ContentEncoding::Brotli, ".br", self.br_q),
-            (ContentEncoding::Zstd, ".zst", self.zstd_q),
-            (ContentEncoding::Gzip, ".gz", self.gzip_q),
-        ];
-        candidates.sort_by(|a, b| b.2.total_cmp(&a.2));
-        let mut out = [None; 3];
-        let mut idx = 0;
-        for (enc, ext, q) in candidates {
-            if q > 0.0 {
-                out[idx] = Some((enc, ext));
-                idx += 1;
+        let mut c0 = (ContentEncoding::Brotli, ".br", self.br_q);
+        let mut c1 = (ContentEncoding::Zstd, ".zst", self.zstd_q);
+        let mut c2 = (ContentEncoding::Gzip, ".gz", self.gzip_q);
+        if c1.2 > c0.2 {
+            std::mem::swap(&mut c0, &mut c1);
+        }
+        if c2.2 > c1.2 {
+            std::mem::swap(&mut c1, &mut c2);
+            if c1.2 > c0.2 {
+                std::mem::swap(&mut c0, &mut c1);
             }
         }
-        out
+        [
+            (c0.2 > 0.0).then_some((c0.0, c0.1)),
+            (c1.2 > 0.0).then_some((c1.0, c1.1)),
+            (c2.2 > 0.0).then_some((c2.0, c2.1)),
+        ]
     }
 }
 
@@ -428,7 +487,7 @@ struct SieveNode {
 }
 
 struct SieveShard {
-    index: HashMap<Arc<str>, usize>,
+    index: HashMap<Arc<str>, usize, ShaHexBuildHasher>,
     nodes: Vec<Option<SieveNode>>,
     free: Vec<usize>,
     head: Option<usize>,
@@ -515,7 +574,7 @@ impl WaitFreeShard {
 impl SieveShard {
     fn new(max_bytes: usize) -> Self {
         Self {
-            index: HashMap::new(),
+            index: HashMap::with_hasher(ShaHexBuildHasher),
             nodes: Vec::new(),
             free: Vec::new(),
             head: None,
@@ -713,18 +772,21 @@ fn shard_for_sha(sha256: &str) -> usize {
     ((n0 << 4) | n1) & (CACHE_SHARDS - 1)
 }
 
+#[cfg(test)]
 struct PrecompressedVariants {
     gzip: Option<Bytes>,
     brotli: Option<Bytes>,
     zstd: Option<Bytes>,
 }
 
+#[cfg(test)]
 struct CompressJob {
     raw: Bytes,
     reply: oneshot::Sender<PrecompressedVariants>,
     _permit: OwnedSemaphorePermit,
 }
 
+#[cfg(test)]
 struct CompressPool {
     tx: Mutex<Option<std_mpsc::SyncSender<CompressJob>>>,
     queue_sem: Arc<Semaphore>,
@@ -732,11 +794,8 @@ struct CompressPool {
     max_queue: usize,
 }
 
+#[cfg(test)]
 impl CompressPool {
-    fn new() -> Self {
-        Self::with_limits(MAX_CONCURRENT_PRECOMPRESS, MAX_COMPRESS_QUEUE)
-    }
-
     fn with_limits(max_workers: usize, max_queue: usize) -> Self {
         Self {
             tx: Mutex::new(None),
@@ -747,7 +806,6 @@ impl CompressPool {
     }
 
     async fn compress(&self, raw: Bytes) -> Result<PrecompressedVariants, BlobError> {
-        // WHY: Bound queued + active precompression jobs asynchronously so bursts do not grow RAM unboundedly or block Tokio workers.
         let permit = Arc::clone(&self.queue_sem)
             .acquire_owned()
             .await
@@ -883,7 +941,11 @@ impl BackgroundPrecompress {
                                 } = job;
                                 let brotli = compress_brotli_if_smaller(&raw);
                                 if let Some(ref br) = brotli {
-                                    let _ = write_atomic_sync(&BlobStore::sidecar_path(&path, ".br"), br, false);
+                                    let _ = write_atomic_sync(
+                                        &BlobStore::sidecar_path(&path, ".br"),
+                                        br,
+                                        false,
+                                    );
                                 }
                                 shards_ref[shard_idx].upgrade_if_present(&sha256, brotli);
                                 if let Some(ref zs) = compress_zstd_if_smaller(&raw, zstd_ctx.as_mut()) {
@@ -909,6 +971,132 @@ impl BackgroundPrecompress {
             _slot_permit: slot_permit,
             _byte_permit: byte_permit,
         });
+    }
+}
+
+struct PutCompressJob {
+    sha256: String,
+    path: PathBuf,
+    raw: Bytes,
+    shard_idx: usize,
+    verify_hash: bool,
+    reply: oneshot::Sender<Result<PutCompressOutput, BlobError>>,
+    _permit: OwnedSemaphorePermit,
+}
+
+enum PutCompressOutput {
+    Exists,
+    Compressed {
+        brotli: Option<Bytes>,
+        zstd: Option<Bytes>,
+        gzip: Option<Bytes>,
+    },
+}
+
+struct PutCompressPool {
+    tx: Mutex<Option<std_mpsc::SyncSender<PutCompressJob>>>,
+    queue_sem: Arc<Semaphore>,
+    shards: Arc<Vec<WaitFreeShard>>,
+    max_workers: usize,
+    max_queue: usize,
+}
+
+impl PutCompressPool {
+    fn new(shards: Arc<Vec<WaitFreeShard>>, max_workers: usize) -> Self {
+        let max_queue = (max_workers * 8).max(64);
+        Self {
+            tx: Mutex::new(None),
+            queue_sem: Arc::new(Semaphore::new(max_queue)),
+            shards,
+            max_workers: max_workers.max(1),
+            max_queue,
+        }
+    }
+
+    async fn run(
+        &self,
+        sha256: String,
+        path: PathBuf,
+        raw: Bytes,
+        shard_idx: usize,
+        verify_hash: bool,
+    ) -> Result<PutCompressOutput, BlobError> {
+        let permit = Arc::clone(&self.queue_sem)
+            .acquire_owned()
+            .await
+            .map_err(|_| BlobError::Io(std::io::Error::other("compress queue closed")))?;
+        let sender = {
+            let mut guard = self
+                .tx
+                .lock()
+                .map_err(|_| BlobError::Io(std::io::Error::other("compress pool poisoned")))?;
+            if let Some(ref tx) = *guard {
+                tx.clone()
+            } else {
+                let (tx, rx) = std_mpsc::sync_channel::<PutCompressJob>(self.max_queue);
+                let shared_rx = Arc::new(Mutex::new(rx));
+                for worker_idx in 0..self.max_workers {
+                    let rx_ref = Arc::clone(&shared_rx);
+                    let shards_ref = Arc::clone(&self.shards);
+                    let _ = std::thread::Builder::new()
+                        .name(format!("qorpera-put-compress-{worker_idx}"))
+                        .spawn(move || {
+                            let mut zstd_ctx = zstd::bulk::Compressor::new(ZSTD_LEVEL).ok();
+                            loop {
+                                let job = {
+                                    let Ok(rx_guard) = rx_ref.lock() else {
+                                        break;
+                                    };
+                                    rx_guard.recv()
+                                };
+                                let Ok(job) = job else {
+                                    break;
+                                };
+                                let PutCompressJob {
+                                    sha256,
+                                    path,
+                                    raw,
+                                    shard_idx,
+                                    verify_hash,
+                                    reply,
+                                    _permit,
+                                } = job;
+                                let out = if verify_hash && sha256_hex(&raw) != sha256 {
+                                    Err(BlobError::HashMismatch)
+                                } else if shards_ref[shard_idx].contains(&sha256)
+                                    || std::fs::metadata(&path).map_or(false, |m| m.is_file())
+                                {
+                                    Ok(PutCompressOutput::Exists)
+                                } else {
+                                    let brotli = compress_brotli_if_smaller(&raw);
+                                    let zstd = compress_zstd_if_smaller(&raw, zstd_ctx.as_mut());
+                                    let gzip = compress_gzip_if_smaller(&raw);
+                                    Ok(PutCompressOutput::Compressed { brotli, zstd, gzip })
+                                };
+                                drop(_permit);
+                                let _ = reply.send(out);
+                            }
+                        });
+                }
+                *guard = Some(tx.clone());
+                tx
+            }
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        sender
+            .try_send(PutCompressJob {
+                sha256,
+                path,
+                raw,
+                shard_idx,
+                verify_hash,
+                reply: reply_tx,
+                _permit: permit,
+            })
+            .map_err(|_| BlobError::Io(std::io::Error::other("compress pool unavailable")))?;
+        reply_rx
+            .await
+            .map_err(|_| BlobError::Io(std::io::Error::other("compress job dropped")))?
     }
 }
 
@@ -964,7 +1152,7 @@ pub struct BlobStore {
     stream_threshold_bytes: usize,
     shards: Arc<Vec<WaitFreeShard>>,
     inflight_shards: Vec<Mutex<HashMap<String, broadcast::Sender<ReadResult>>>>,
-    compress_pool: CompressPool,
+    put_compress: PutCompressPool,
     bg_compress: BackgroundPrecompress,
     created_dirs: Arc<CreatedDirBits>,
     compress_sem: Arc<Semaphore>,
@@ -988,9 +1176,10 @@ impl BlobStore {
         }
         let shards = Arc::new(shards);
         let bg_compress = BackgroundPrecompress::new(Arc::clone(&shards));
-        let compress_permits = std::thread::available_parallelism()
+        let compress_workers = std::thread::available_parallelism()
             .map(|n| n.get().clamp(2, 8))
             .unwrap_or(4);
+        let put_compress = PutCompressPool::new(Arc::clone(&shards), compress_workers);
         Self {
             root,
             max_blob_bytes,
@@ -998,10 +1187,10 @@ impl BlobStore {
             stream_threshold_bytes: DEFAULT_STREAM_THRESHOLD_BYTES,
             shards,
             inflight_shards,
-            compress_pool: CompressPool::new(),
+            put_compress,
             bg_compress,
             created_dirs: Arc::new(CreatedDirBits::new()),
-            compress_sem: Arc::new(Semaphore::new(compress_permits)),
+            compress_sem: Arc::new(Semaphore::new(compress_workers)),
             stream_compress_sem: Arc::new(Semaphore::new(MAX_STREAM_COMPRESS_CONCURRENCY)),
             stream_sidecar_inflight: Mutex::new(HashMap::new()),
             stream_sidecar_skip: Mutex::new(HashSet::new()),
@@ -1025,11 +1214,16 @@ impl BlobStore {
         self.max_blob_bytes
     }
 
+    #[inline]
+    fn blob_path_unchecked(&self, sha256: &str) -> PathBuf {
+        self.root.join(&sha256[0..2]).join(&sha256[2..4]).join(sha256)
+    }
+
     fn blob_path(&self, sha256: &str) -> Result<PathBuf, BlobError> {
         if !is_valid_sha256(sha256) {
             return Err(BlobError::InvalidHash);
         }
-        Ok(self.root.join(&sha256[0..2]).join(&sha256[2..4]).join(sha256))
+        Ok(self.blob_path_unchecked(sha256))
     }
 
     fn sidecar_path(raw_path: &Path, ext: &str) -> PathBuf {
@@ -1039,11 +1233,14 @@ impl BlobStore {
     }
 
     pub async fn exists(&self, sha256: &str) -> Result<bool, BlobError> {
-        let path = self.blob_path(sha256)?;
+        if !is_valid_sha256(sha256) {
+            return Err(BlobError::InvalidHash);
+        }
         let shard_idx = shard_for_sha(sha256);
         if self.shards[shard_idx].contains(sha256) {
             return Ok(true);
         }
+        let path = self.blob_path_unchecked(sha256);
         match tokio::fs::metadata(&path).await {
             Ok(meta) => Ok(meta.is_file()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -1057,7 +1254,9 @@ impl BlobStore {
         let mut existing = Vec::new();
         let mut to_stat: Vec<(String, PathBuf)> = Vec::new();
         for sha256 in hashes {
-            let path = self.blob_path(sha256)?;
+            if !is_valid_sha256(sha256) {
+                return Err(BlobError::InvalidHash);
+            }
             if !seen.insert(sha256.as_str()) {
                 continue;
             }
@@ -1065,7 +1264,7 @@ impl BlobStore {
             if self.shards[shard_idx].contains(sha256) {
                 existing.push(sha256.clone());
             } else {
-                to_stat.push((sha256.clone(), path));
+                to_stat.push((sha256.clone(), self.blob_path_unchecked(sha256)));
             }
         }
         if to_stat.is_empty() {
@@ -1096,29 +1295,22 @@ impl BlobStore {
         bytes: Bytes,
         precompress: bool,
     ) -> Result<PutOutcome, BlobError> {
-        let path = self.blob_path(sha256)?;
+        if !is_valid_sha256(sha256) {
+            return Err(BlobError::InvalidHash);
+        }
         if bytes.len() > self.max_blob_bytes {
             return Err(BlobError::TooLarge);
         }
 
-        let hash_ok = if bytes.len() >= BLOCKING_OFFLOAD_THRESHOLD {
-            let expected_sha = sha256.to_string();
-            let bytes_for_hash = bytes.clone();
-            tokio::task::spawn_blocking(move || sha256_hex(&bytes_for_hash) == expected_sha)
-                .await
-                .map_err(|e| BlobError::Io(std::io::Error::other(e.to_string())))?
-        } else {
-            sha256_hex(&bytes) == sha256
-        };
-        if !hash_ok {
-            return Err(BlobError::HashMismatch);
-        }
-
         let shard_idx = shard_for_sha(sha256);
-        if self.shards[shard_idx].contains(sha256)
-            || tokio::fs::metadata(&path).await.map_or(false, |m| m.is_file())
-        {
-            return Ok(PutOutcome::Exists);
+        let inline_hashed = bytes.len() < BLOCKING_OFFLOAD_THRESHOLD;
+        if inline_hashed {
+            if sha256_hex(&bytes) != sha256 {
+                return Err(BlobError::HashMismatch);
+            }
+            if self.shards[shard_idx].contains(sha256) {
+                return Ok(PutOutcome::Exists);
+            }
         }
 
         let should_precompress = precompress
@@ -1126,44 +1318,70 @@ impl BlobStore {
             && bytes.len() <= PRECOMPRESS_MAX_BYTES
             && !is_likely_incompressible(&bytes);
 
-        let variants = if should_precompress {
-            self.compress_pool.compress(bytes.clone()).await?
+        let write_path = self.blob_path_unchecked(sha256);
+        let write_sha = sha256.to_string();
+        let (brotli, zstd_bytes, gzip_bytes, hash_verified) = if should_precompress {
+            match self
+                .put_compress
+                .run(
+                    write_sha.clone(),
+                    write_path.clone(),
+                    bytes.clone(),
+                    shard_idx,
+                    !inline_hashed,
+                )
+                .await?
+            {
+                PutCompressOutput::Exists => return Ok(PutOutcome::Exists),
+                PutCompressOutput::Compressed { brotli, zstd, gzip } => (brotli, zstd, gzip, true),
+            }
         } else {
-            PrecompressedVariants {
-                gzip: None,
-                brotli: None,
-                zstd: None,
-            }
+            (None, None, None, inline_hashed)
         };
 
-        let dir_key = dir_bucket_key(sha256);
-        if !self.created_dirs.contains(dir_key) {
-            if let Some(parent) = path.parent() {
-                tokio::fs::create_dir_all(parent).await?;
-            }
-            self.created_dirs.insert(dir_key);
+        let write_bytes = bytes.clone();
+        let brotli_for_disk = brotli.clone();
+        let shards = Arc::clone(&self.shards);
+        let created_dirs = Arc::clone(&self.created_dirs);
+
+        let outcome =
+            tokio::task::spawn_blocking(move || -> Result<PutOutcome, BlobError> {
+                if !hash_verified && sha256_hex(&write_bytes) != write_sha {
+                    return Err(BlobError::HashMismatch);
+                }
+                if !should_precompress
+                    && (shards[shard_idx].contains(&write_sha)
+                        || std::fs::metadata(&write_path).map_or(false, |m| m.is_file()))
+                {
+                    return Ok(PutOutcome::Exists);
+                }
+                Self::ensure_parent_dir_sync(&created_dirs, &write_sha, &write_path)?;
+                if let Err(err) = write_atomic_sync(&write_path, &write_bytes, true) {
+                    if let Some(parent) = write_path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    write_atomic_sync(&write_path, &write_bytes, true).map_err(|_| err)?;
+                }
+                if let Some(ref br) = brotli_for_disk {
+                    let _ = write_atomic_sync(&Self::sidecar_path(&write_path, ".br"), br, false);
+                }
+                if let Some(ref zs) = zstd_bytes {
+                    let _ = write_atomic_sync(&Self::sidecar_path(&write_path, ".zst"), zs, false);
+                }
+                if let Some(ref gz) = gzip_bytes {
+                    let _ = write_atomic_sync(&Self::sidecar_path(&write_path, ".gz"), gz, false);
+                }
+                Ok(PutOutcome::Stored)
+            })
+            .await
+            .map_err(|e| BlobError::Io(std::io::Error::other(e.to_string())))??;
+
+        if outcome == PutOutcome::Exists {
+            return Ok(PutOutcome::Exists);
         }
-        write_atomic(&path, &bytes, true).await?;
-
-        let gz_fut = async {
-            if let Some(ref gz) = variants.gzip {
-                let _ = write_atomic(&Self::sidecar_path(&path, ".gz"), gz, false).await;
-            }
-        };
-        let br_fut = async {
-            if let Some(ref br) = variants.brotli {
-                let _ = write_atomic(&Self::sidecar_path(&path, ".br"), br, false).await;
-            }
-        };
-        let zs_fut = async {
-            if let Some(ref zs) = variants.zstd {
-                let _ = write_atomic(&Self::sidecar_path(&path, ".zst"), zs, false).await;
-            }
-        };
-        tokio::join!(gz_fut, br_fut, zs_fut);
 
         if bytes.len() <= self.direct_cache_limit() {
-            let cached = CachedBlob::warm_after_put(bytes, variants.brotli);
+            let cached = CachedBlob::warm_after_put(bytes, brotli);
             if cached.accounted_bytes <= PUT_CACHE_WARM_MAX_BYTES {
                 self.shards[shard_idx].insert(sha256, cached);
             }
@@ -1458,11 +1676,14 @@ impl BlobStore {
         sha256: &str,
         accepted: AcceptedEncodings,
     ) -> Result<BlobRead, BlobError> {
-        let path = self.blob_path(sha256)?;
+        if !is_valid_sha256(sha256) {
+            return Err(BlobError::InvalidHash);
+        }
         let shard_idx = shard_for_sha(sha256);
         if let Some(hit) = self.shards[shard_idx].get_wait_free(sha256, accepted) {
             return Ok(BlobRead::Buffered(hit));
         }
+        let path = self.blob_path_unchecked(sha256);
         let meta = tokio::fs::metadata(&path).await?;
         let total = meta.len() as usize;
         if total > self.direct_cache_limit() {
@@ -1612,7 +1833,9 @@ impl BlobStore {
         start: usize,
         end_inclusive: usize,
     ) -> Result<BlobRangeRead, BlobError> {
-        let path = self.blob_path(sha256)?;
+        if !is_valid_sha256(sha256) {
+            return Err(BlobError::InvalidHash);
+        }
         let shard_idx = shard_for_sha(sha256);
         if let Some(hit) = self.shards[shard_idx].get_wait_free(sha256, AcceptedEncodings::IDENTITY) {
             let total = hit.raw_len;
@@ -1622,6 +1845,7 @@ impl BlobStore {
             let capped_end = end_inclusive.min(total - 1);
             return Ok(BlobRangeRead::Buffered(hit.bytes.slice(start..=capped_end), total));
         }
+        let path = self.blob_path_unchecked(sha256);
 
         let meta = tokio::fs::metadata(&path).await?;
         let total = meta.len() as usize;
@@ -1657,11 +1881,14 @@ impl BlobStore {
         sha256: &str,
         accepted: AcceptedEncodings,
     ) -> Result<BlobPayload, BlobError> {
-        let path = self.blob_path(sha256)?;
+        if !is_valid_sha256(sha256) {
+            return Err(BlobError::InvalidHash);
+        }
         let shard_idx = shard_for_sha(sha256);
         if let Some(hit) = self.shards[shard_idx].get_wait_free(sha256, accepted) {
             return Ok(hit);
         }
+        let path = self.blob_path_unchecked(sha256);
 
         let existing_rx = {
             let mut map = self.inflight_shards[shard_idx]
@@ -1873,7 +2100,9 @@ impl BlobStore {
         start: usize,
         end_inclusive: usize,
     ) -> Result<(Bytes, usize), BlobError> {
-        let path = self.blob_path(sha256)?;
+        if !is_valid_sha256(sha256) {
+            return Err(BlobError::InvalidHash);
+        }
         let shard_idx = shard_for_sha(sha256);
         if let Some(hit) = self.shards[shard_idx].get_wait_free(sha256, AcceptedEncodings::IDENTITY) {
             let total = hit.raw_len;
@@ -1883,6 +2112,7 @@ impl BlobStore {
             let capped_end = end_inclusive.min(total - 1);
             return Ok((hit.bytes.slice(start..=capped_end), total));
         }
+        let path = self.blob_path_unchecked(sha256);
 
         let meta = tokio::fs::metadata(&path).await?;
         let total = meta.len() as usize;
@@ -1955,6 +2185,7 @@ async fn compress_single_async(
         .flatten()
 }
 
+#[cfg(test)]
 fn precompress_all_with_ctx(
     raw: &[u8],
     zstd_ctx: Option<&mut zstd::bulk::Compressor<'_>>,
@@ -1992,7 +2223,8 @@ fn compress_brotli_if_smaller(raw: &[u8]) -> Option<Bytes> {
     params.size_hint = raw.len();
     let mut out = Vec::with_capacity((raw.len() / 2).max(64));
     {
-        let mut writer = brotli::CompressorWriter::with_params(&mut out, 4096, &params);
+        let buf_len = raw.len().clamp(4096, 65_536);
+        let mut writer = brotli::CompressorWriter::with_params(&mut out, buf_len, &params);
         writer.write_all(raw).ok()?;
     }
     if out.len() * 100 < raw.len() * 95 {
@@ -2067,14 +2299,17 @@ impl Drop for TempFileGuard {
 
 fn unique_temp_path(target: &Path) -> PathBuf {
     let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
+    let &(pid, salt) = TEMP_PROCESS_SALT.get_or_init(|| {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        (std::process::id(), nanos)
+    });
     let file_name = target
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("blob");
-    target.with_file_name(format!(".{file_name}.tmp-{}-{seq}-{nonce}", std::process::id()))
+    target.with_file_name(format!(".{file_name}.tmp-{pid}-{seq}-{salt}"))
 }
 
 fn write_atomic_sync(target: &Path, bytes: &[u8], sync_data: bool) -> Result<(), BlobError> {

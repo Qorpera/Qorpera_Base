@@ -53,10 +53,14 @@ All measured boot latencies, readiness poll budgets, DHCP/mount/container startu
 | `screens-door` readiness check | `30 s` wall-clock (`curl --max-time 2`, `1 s` sleep) | Reliability | `deploy/screens-door/qorpera-screens-door:113-134` |
 | `prove-machine-memory` VM boot & settle gates | `basic.target` `120 s` (`240 x 0.5 s`); settle `60 s`; `desktop start` `60 s` | Reliability | `scripts/prove-machine-memory.sh:96-105`, `machine-memory-proof/guest.sh:275` |
 
-## Branch Measured Results (29 Nov 2026)
+| `CompanyMachineStandbyPool` & `MachineGuestDaemon` (`#2538`) | `MACHINE_STANDBY_MAX_POOL_SIZE = 16`, `MACHINE_STANDBY_CONCURRENCY = 2`, replenish `5 s`, cleanup `30 s`; persistent `node` guest daemon (`LINE_PIPE_BYTES`) | Speed / Reliability | `packages/runner-orchestrator/src/company-machine-standby-pool.ts:6-9,80-81`, `machine-guest-daemon.ts:6-80` |
 
-| Benchmark | Baseline | After | Speedup | Source |
-| --- | --- | --- | --- | --- |
-| `node_agent_parallel_health_and_switch_check` | `97.63 ms` | `24.76 ms` | **3.94x** | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `scripts/benchmark-harness.mjs` |
-| `qorpera-app-host` `bench_concurrent_lxd_start_and_keepalive` (`24` starts, `--release`) | `12.62 ms` (`p95 12.41 ms`) | `12.51 ms` (`p95 12.35 ms`) | **1.01x** (mock Unix socket) | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `crates/qorpera-app-host/tests/bench.rs` |
-| `qorpera-oci-init` DHCP path (code changes) | `600 ms x 3` timeout | BPF filter + monotonic `120/250/500 ms` + fast `DHCP_NAK` fallback | Not live-LXD measured | `crates/qorpera-app-host/src/bin/qorpera-oci-init.rs` |
+## Branch Measured Results (30 Nov 2026)
+
+| Benchmark | Pre-`#2535` (`b7539e1855`) | `origin/master` (`7cabf4ca9e`) | Neon HEAD | Neon vs Pre-`#2535` | Source |
+| --- | --- | --- | --- | --- | --- |
+| `node_agent` `verify_4x4mib` / `stage_4x4mib` (4-worker parallel) | `31.61 ms` / `69.76 ms` | `42.09 ms` / `97.67 ms` | `27.04 ms` / `37.22 ms` | **1.17x** / **1.87x** (**1.56x** / **2.62x** vs Hydrogen) | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `deploy/node-agent/qorpera-node-agent.mjs` |
+| `node_agent` `restart_health_and_switch_loopback` | `98.14 ms` | `54.74 ms` | `36.54 ms` | **2.69x** (**1.50x** vs Hydrogen) | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `scripts/benchmark-harness.mjs` |
+| `qorpera-app-host` `24` concurrent starts (Wave 2) (`--release`) | `7.98 ms` (`24` new conns) | `8.96 ms` (`16` new conns) | `7.29 ms` (`0` new conns) | **1.09x** (`0` Wave-2 reconnects) | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `crates/qorpera-app-host/tests/bench.rs` |
+| `qorpera-app-host` `oci_6layer_360files_import` (`--release`) | `40.71 ms` | `38.45 ms` | `32.85 ms` | **1.24x** (**1.17x** vs Hydrogen) | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `crates/qorpera-app-host/src/oci.rs` |
+| `qorpera-oci-init` DHCP path (code changes) | `600 ms x 3` timeout | BPF filter + monotonic `120/250/500 ms` + fast `DHCP_NAK` fallback | Retained | Not live-LXD measured | `crates/qorpera-app-host/src/bin/qorpera-oci-init.rs` |

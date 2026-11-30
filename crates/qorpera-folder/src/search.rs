@@ -7,12 +7,64 @@ use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
+use std::hash::{BuildHasher, Hasher};
 use std::io::{self, BufWriter, ErrorKind, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
+
+static SEARCH_HASH_SEED: OnceLock<u64> = OnceLock::new();
+
+#[derive(Clone, Default)]
+struct FastSearchBuildHasher;
+
+struct FastSearchHasher {
+	state: u64,
+}
+
+impl BuildHasher for FastSearchBuildHasher {
+	type Hasher = FastSearchHasher;
+
+	#[inline]
+	fn build_hasher(&self) -> Self::Hasher {
+		let seed = *SEARCH_HASH_SEED.get_or_init(|| {
+			use std::collections::hash_map::RandomState;
+			let mut h = RandomState::new().build_hasher();
+			h.write_u64(0x9e37_79b9_7f4a_7c15);
+			h.finish()
+		});
+		FastSearchHasher { state: seed }
+	}
+}
+
+impl Hasher for FastSearchHasher {
+	#[inline]
+	fn write_u32(&mut self, i: u32) {
+		let x = (self.state ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+		self.state = x ^ (x >> 32);
+	}
+
+	#[inline]
+	fn write(&mut self, bytes: &[u8]) {
+		let mut s = self.state;
+		let mut chunks = bytes.chunks_exact(8);
+		for chunk in &mut chunks {
+			let v = u64::from_ne_bytes(chunk.try_into().unwrap());
+			s = (s ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
+		}
+		for &b in chunks.remainder() {
+			s = (s ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+		}
+		self.state = s ^ (s >> 32);
+	}
+
+	#[inline]
+	fn finish(&self) -> u64 {
+		self.state
+	}
+}
 
 pub const CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CHUNKS: usize = 64;
@@ -140,7 +192,7 @@ struct LruNode<K, V> {
 }
 
 struct LruShard<K, V> {
-	map: HashMap<K, usize>,
+	map: HashMap<K, usize, FastSearchBuildHasher>,
 	nodes: Vec<Option<LruNode<K, V>>>,
 	free: Vec<usize>,
 	head: usize,
@@ -154,7 +206,7 @@ const NIL: usize = usize::MAX;
 impl<K: Eq + std::hash::Hash + Clone, V: Clone> LruShard<K, V> {
 	fn new(max_bytes: usize) -> Self {
 		Self {
-			map: HashMap::new(),
+			map: HashMap::with_hasher(FastSearchBuildHasher),
 			nodes: Vec::new(),
 			free: Vec::new(),
 			head: NIL,
@@ -492,9 +544,14 @@ impl TrigramBuilder {
 		}
 		let mut b0 = self.last2[0];
 		let mut b1 = self.last2[1];
+		let mut seen = [u32::MAX; 512];
 		for &b2 in &bytes[i..] {
 			let tri = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
-			self.add_tri(tri);
+			let slot = (tri.wrapping_mul(0x9e37_79b1) >> 23) as usize & 511;
+			if seen[slot] != tri {
+				seen[slot] = tri;
+				self.add_tri(tri);
+			}
 			b0 = b1;
 			b1 = b2;
 		}
@@ -516,10 +573,15 @@ impl TrigramBuilder {
 		}
 		let mut b0 = self.last2[0];
 		let mut b1 = self.last2[1];
+		let mut seen = [u32::MAX; 512];
 		for &raw in &bytes[i..] {
 			let b2 = raw.to_ascii_lowercase();
 			let tri = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
-			self.add_tri(tri);
+			let slot = (tri.wrapping_mul(0x9e37_79b1) >> 23) as usize & 511;
+			if seen[slot] != tri {
+				seen[slot] = tri;
+				self.add_tri(tri);
+			}
 			b0 = b1;
 			b1 = b2;
 		}
@@ -528,18 +590,16 @@ impl TrigramBuilder {
 
 	fn push_raw_chunk(&mut self, chunk: &[u8], is_last: bool) {
 		let mut start = 0usize;
-		for (i, &b) in chunk.iter().enumerate() {
-			if b == b'\n' {
-				let line_len = self.cur_line_bytes + (i - start) as u64;
-				if line_len > self.max_line_bytes {
-					self.max_line_bytes = line_len;
-				}
-				if line_len > DEFAULT_LONGEST_LINE as u64 {
-					self.long_lines_1m = self.long_lines_1m.saturating_add(1);
-				}
-				self.cur_line_bytes = 0;
-				start = i + 1;
+		for nl in memchr::memchr_iter(b'\n', chunk) {
+			let line_len = self.cur_line_bytes + (nl - start) as u64;
+			if line_len > self.max_line_bytes {
+				self.max_line_bytes = line_len;
 			}
+			if line_len > DEFAULT_LONGEST_LINE as u64 {
+				self.long_lines_1m = self.long_lines_1m.saturating_add(1);
+			}
+			self.cur_line_bytes = 0;
+			start = nl + 1;
 		}
 		self.cur_line_bytes += (chunk.len() - start) as u64;
 		if is_last && self.cur_line_bytes > 0 {
@@ -642,7 +702,7 @@ const FLAG_GM: u32 = 1 << 7;
 
 struct MediaInternerState {
 	by_str: HashMap<Box<str>, u16>,
-	list: Vec<Arc<str>>,
+	next_id: u16,
 }
 
 struct MediaInterner {
@@ -651,7 +711,7 @@ struct MediaInterner {
 
 impl MediaInterner {
 	fn new() -> Self {
-		Self { inner: Mutex::new(MediaInternerState { by_str: HashMap::new(), list: Vec::new() }) }
+		Self { inner: Mutex::new(MediaInternerState { by_str: HashMap::new(), next_id: 1 }) }
 	}
 
 	fn intern_id(&self, s: &str) -> u16 {
@@ -659,21 +719,13 @@ impl MediaInterner {
 		if let Some(&id) = guard.by_str.get(s) {
 			return id;
 		}
-		if guard.list.len() >= (MEDIA_EXTRA as usize) - 1 {
+		if guard.next_id == MEDIA_EXTRA {
 			return MEDIA_EXTRA;
 		}
-		let id = (guard.list.len() + 1) as u16;
-		guard.list.push(Arc::from(s));
+		let id = guard.next_id;
+		guard.next_id += 1;
 		guard.by_str.insert(Box::from(s), id);
 		id
-	}
-
-	fn resolve(&self, id: u16) -> Option<Arc<str>> {
-		if id == MEDIA_NONE || id == MEDIA_EXTRA {
-			return None;
-		}
-		let guard = self.inner.lock().unwrap();
-		guard.list.get((id - 1) as usize).cloned()
 	}
 }
 
@@ -1117,17 +1169,6 @@ impl<'a> EntryRef<'a> {
 		self.tree.extras[self.raw.extra_idx as usize].media.as_deref()
 	}
 
-	fn media_type(&self, media: &MediaInterner) -> Option<String> {
-		let id = self.raw.media_id();
-		if id == MEDIA_NONE {
-			None
-		} else if id == MEDIA_EXTRA {
-			self.extra_media().map(str::to_string)
-		} else {
-			media.resolve(id).map(|s| s.to_string())
-		}
-	}
-
 	#[inline]
 	fn version_is_empty(&self) -> bool {
 		self.raw.ver_kind() == 0
@@ -1172,15 +1213,20 @@ struct ManifestMeta {
 }
 
 impl ManifestMeta {
-	fn from_manifest(m: &ParsedManifest, media: &MediaInterner) -> Self {
-		let (media_id, media_extra) = match m.media_type.as_deref() {
-			None => (MEDIA_NONE, None),
-			Some(s) => {
-				let id = media.intern_id(s);
-				if id == MEDIA_EXTRA { (id, Some(Arc::from(s))) } else { (id, None) }
-			}
+	fn from_manifest(m: &ParsedManifest) -> Self {
+		let media_extra = if m.media_id == MEDIA_EXTRA {
+			m.media_type.as_deref().map(Arc::from)
+		} else {
+			None
 		};
-		Self { v2: m.v2, file_sha256: m.file_sha256, bytes: m.bytes, media_id, media_extra, executable: m.executable }
+		Self {
+			v2: m.v2,
+			file_sha256: m.file_sha256,
+			bytes: m.bytes,
+			media_id: m.media_id,
+			media_extra,
+			executable: m.executable,
+		}
 	}
 
 	fn matches_entry(&self, entry: EntryRef<'_>) -> bool {
@@ -1237,6 +1283,7 @@ struct ParsedManifest {
 	v2: bool,
 	file_sha256: [u8; 32],
 	bytes: u64,
+	media_id: u16,
 	media_type: Option<String>,
 	executable: Option<bool>,
 	chunks: Vec<ManifestChunk>,
@@ -1373,7 +1420,7 @@ impl PostingList {
 }
 
 struct InvertedBase {
-	postings: HashMap<u32, PostingList>,
+	postings: HashMap<u32, PostingList, FastSearchBuildHasher>,
 	doc_info: Vec<DocInfo>,
 	postings_bytes: usize,
 	extra_doc_info_bytes: usize,
@@ -1392,7 +1439,13 @@ impl InvertedBase {
 		// WHY: live DocInfo slots are charged in TS COMPACT_ENTRY_BYTES (136); charge any dead-slot overflow to InvertedBudget.
 		let extra_doc_info_bytes = doc_count.saturating_sub(live_docs) * std::mem::size_of::<DocInfo>();
 		budget.charge(extra_doc_info_bytes);
-		Self { postings: HashMap::new(), doc_info, postings_bytes: 0, extra_doc_info_bytes, budget }
+		Self {
+			postings: HashMap::with_hasher(FastSearchBuildHasher),
+			doc_info,
+			postings_bytes: 0,
+			extra_doc_info_bytes,
+			budget,
+		}
 	}
 
 	fn try_push_posting(&mut self, tri: u32, doc_id: u32) -> bool {
@@ -1413,7 +1466,7 @@ struct InvertedIndex {
 	base: Arc<InvertedBase>,
 	removed_docs: HashSet<u32>,
 	added_docs: HashMap<u32, DocInfo>,
-	added_postings: HashMap<u32, Vec<u32>>,
+	added_postings: HashMap<u32, Vec<u32>, FastSearchBuildHasher>,
 	delta_bytes: usize,
 	budget: Arc<InvertedBudget>,
 	live_docs: usize,
@@ -1435,7 +1488,7 @@ impl InvertedIndex {
 			base: Arc::new(InvertedBase::with_docs(doc_count, doc_count, budget.clone())),
 			removed_docs: HashSet::new(),
 			added_docs: HashMap::new(),
-			added_postings: HashMap::new(),
+			added_postings: HashMap::with_hasher(FastSearchBuildHasher),
 			delta_bytes: 0,
 			budget,
 			live_docs: doc_count,
@@ -1746,28 +1799,100 @@ fn insert_sorted_posting(list: &mut Vec<u32>, doc_id: u32) -> bool {
 		out
 	}
 
+	fn intersect_exact_in_place(&self, acc: &mut Vec<u32>, tri: u32) {
+		if acc.is_empty() {
+			return;
+		}
+		if self.added_postings.get(&tri).is_none() {
+			let Some(plist) = self.base.postings.get(&tri) else {
+				acc.clear();
+				return;
+			};
+			let max_target = *acc.last().unwrap();
+			let mut write = 0usize;
+			let mut read = 0usize;
+			let len = acc.len();
+			let mut iter = plist.iter();
+			let mut cur_b = iter.next();
+			while read < len {
+				let a = acc[read];
+				loop {
+					match cur_b {
+						None => {
+							acc.truncate(write);
+							return;
+						}
+						Some(b) if b < a => {
+							cur_b = iter.next();
+						}
+						Some(b) if b == a => {
+							acc[write] = a;
+							write += 1;
+							read += 1;
+							cur_b = iter.next();
+							break;
+						}
+						Some(b) => {
+							if b > max_target {
+								acc.truncate(write);
+								return;
+							}
+							read += 1;
+							break;
+						}
+					}
+				}
+			}
+			acc.truncate(write);
+			return;
+		}
+		let other = self.postings_for(tri);
+		intersect_sorted_in_place(acc, &other);
+	}
+
 	fn eval_query(&self, q: &CompiledTrigramQuery) -> Option<Vec<u32>> {
 		match q {
 			CompiledTrigramQuery::All => None,
 			CompiledTrigramQuery::Exact { tri, .. } => Some(self.postings_for(*tri)),
 			CompiledTrigramQuery::And(xs) => {
-				let mut order: Vec<(usize, usize)> =
-					xs.iter().enumerate().map(|(i, c)| (self.estimate_cost(c), i)).collect();
+				let mut small_order = [(0usize, 0usize); 32];
+				let mut big_order: Vec<(usize, usize)>;
+				let order: &mut [(usize, usize)] = if xs.len() <= 32 {
+					for (i, c) in xs.iter().enumerate() {
+						small_order[i] = (self.estimate_cost(c), i);
+					}
+					&mut small_order[..xs.len()]
+				} else {
+					big_order = xs.iter().enumerate().map(|(i, c)| (self.estimate_cost(c), i)).collect();
+					&mut big_order
+				};
 				order.sort_unstable_by_key(|&(cost, _)| cost);
 				let mut acc: Option<Vec<u32>> = None;
-				for (_, idx) in order {
-					let Some(next) = self.eval_query(&xs[idx]) else {
+				for &(_, idx) in order.iter() {
+					let child = &xs[idx];
+					if let Some(ref mut prev) = acc {
+						if let CompiledTrigramQuery::Exact { tri, .. } = child {
+							self.intersect_exact_in_place(prev, *tri);
+							if prev.is_empty() {
+								return Some(Vec::new());
+							}
+							continue;
+						}
+					}
+					let Some(next) = self.eval_query(child) else {
 						continue;
 					};
 					if next.is_empty() {
 						return Some(Vec::new());
 					}
-					acc = Some(match acc {
-						None => next,
-						Some(prev) => intersect_sorted(&prev, &next),
-					});
-					if acc.as_ref().is_some_and(Vec::is_empty) {
-						return Some(Vec::new());
+					match acc {
+						None => acc = Some(next),
+						Some(ref mut prev) => {
+							intersect_sorted_in_place(prev, &next);
+							if prev.is_empty() {
+								return Some(Vec::new());
+							}
+						}
 					}
 				}
 				acc
@@ -1788,21 +1913,22 @@ fn insert_sorted_posting(list: &mut Vec<u32>, doc_id: u32) -> bool {
 	}
 }
 
-fn intersect_sorted(a: &[u32], b: &[u32]) -> Vec<u32> {
-	let mut out = Vec::with_capacity(a.len().min(b.len()));
+fn intersect_sorted_in_place(a: &mut Vec<u32>, b: &[u32]) {
+	let mut write = 0usize;
 	let (mut i, mut j) = (0usize, 0usize);
 	while i < a.len() && j < b.len() {
 		match a[i].cmp(&b[j]) {
 			Ordering::Less => i += 1,
 			Ordering::Greater => j += 1,
 			Ordering::Equal => {
-				out.push(a[i]);
+				a[write] = a[i];
+				write += 1;
 				i += 1;
 				j += 1;
 			}
 		}
 	}
-	out
+	a.truncate(write);
 }
 
 fn union_sorted(a: &[u32], b: &[u32]) -> Vec<u32> {
@@ -2091,6 +2217,47 @@ impl<T: Clone> SingleFlight<T> {
 	}
 }
 
+const REGEX_CACHE_CAP: usize = 64;
+
+struct CachedPattern {
+	regex: Arc<Regex>,
+	trigram_query: CompiledTrigramQuery,
+}
+
+struct RegexCache {
+	entries: VecDeque<((String, bool), Arc<CachedPattern>)>,
+}
+
+impl RegexCache {
+	fn new() -> Self {
+		Self { entries: VecDeque::with_capacity(REGEX_CACHE_CAP) }
+	}
+
+	fn get(&mut self, pattern: &str, case_sensitive: bool) -> Option<Arc<CachedPattern>> {
+		let pos = self
+			.entries
+			.iter()
+			.position(|((p, cs), _)| *cs == case_sensitive && p == pattern)?;
+		let entry = self.entries.remove(pos)?;
+		let hit = Arc::clone(&entry.1);
+		self.entries.push_back(entry);
+		Some(hit)
+	}
+
+	fn insert(&mut self, pattern: String, case_sensitive: bool, val: Arc<CachedPattern>) {
+		if let Some(pos) = self
+			.entries
+			.iter()
+			.position(|((p, cs), _)| *cs == case_sensitive && p == &pattern)
+		{
+			self.entries.remove(pos);
+		} else if self.entries.len() >= REGEX_CACHE_CAP {
+			self.entries.pop_front();
+		}
+		self.entries.push_back(((pattern, case_sensitive), val));
+	}
+}
+
 pub struct SharedIndex {
 	storage_root: PathBuf,
 	trigrams: ShardedLru<ObjectKey, IndexedEntry>,
@@ -2099,6 +2266,7 @@ pub struct SharedIndex {
 	chunk_flight: SingleFlight<Arc<Vec<u8>>>,
 	trees: TreeCache,
 	media: MediaInterner,
+	regex_cache: Mutex<RegexCache>,
 }
 
 #[derive(Debug, Clone)]
@@ -2139,7 +2307,19 @@ impl SharedIndex {
 			chunk_flight: SingleFlight::new(),
 			trees: TreeCache::new(inverted_bytes),
 			media: MediaInterner::new(),
+			regex_cache: Mutex::new(RegexCache::new()),
 		}
+	}
+
+	fn get_or_compile_regex(&self, pattern: &str, case_sensitive: bool) -> Result<Arc<CachedPattern>, PatternError> {
+		if let Some(hit) = self.regex_cache.lock().unwrap().get(pattern, case_sensitive) {
+			return Ok(hit);
+		}
+		let regex = Arc::new(Regex::compile(pattern, case_sensitive)?);
+		let trigram_query = CompiledTrigramQuery::from_query(regex.trigram_query());
+		let compiled = Arc::new(CachedPattern { regex, trigram_query });
+		self.regex_cache.lock().unwrap().insert(pattern.to_string(), case_sensitive, Arc::clone(&compiled));
+		Ok(compiled)
 	}
 
 	pub fn sync_tree(&self, snapshot_id: u64, entries: Vec<WorkerEntry>, append: bool, complete: bool) -> bool {
@@ -2259,7 +2439,7 @@ impl SharedIndex {
 		let key = ObjectKey { profile_uuid, sha256: manifest_sha };
 		let shard = shard_of(&key);
 		if let Some(CachedObject::Manifest(parsed)) = self.objects.get(shard, &key) {
-			verify_manifest_against_entry(&parsed, entry, &self.media)?;
+			verify_manifest_against_entry(&parsed, entry)?;
 			return Ok(parsed);
 		}
 		let parsed = self.manifest_flight.run(key, || {
@@ -2268,12 +2448,12 @@ impl SharedIndex {
 			}
 			let manifest_hex = hex_encode_32(&manifest_sha);
 			let raw = self.read_verified_file(profile_id, &manifest_hex, manifest_sha, MAX_MANIFEST_BYTES, None)?;
-			let parsed = Arc::new(parse_manifest_raw(&raw)?);
+			let parsed = Arc::new(parse_manifest_raw(&raw, &self.media)?);
 			let cost = 256 + parsed.chunks.len() * 128;
 			self.objects.insert(shard, key, CachedObject::Manifest(parsed.clone()), cost);
 			Ok(parsed)
 		})?;
-		verify_manifest_against_entry(&parsed, entry, &self.media)?;
+		verify_manifest_against_entry(&parsed, entry)?;
 		Ok(parsed)
 	}
 
@@ -2402,11 +2582,11 @@ impl SharedIndex {
 			let data = self.load_chunk(profile_id, profile_uuid, chunk).ok()?;
 			if !checked_binary {
 				checked_binary = true;
-				if data[..data.len().min(BINARY_PROBE)].contains(&0) {
+				if memchr::memchr(0, &data[..data.len().min(BINARY_PROBE)]).is_some() {
 					self.put_trigram(
 						profile_uuid,
 						manifest_sha,
-						IndexedEntry::Binary { meta: ManifestMeta::from_manifest(&manifest, &self.media) },
+						IndexedEntry::Binary { meta: ManifestMeta::from_manifest(&manifest) },
 					);
 					return Some((
 						entry.doc_id(),
@@ -2420,98 +2600,207 @@ impl SharedIndex {
 		}
 		let max_line_bytes = builder.max_line_bytes;
 		let long_lines_1m = builder.long_lines_1m;
-		let (indexed_entry, exact_tris) = builder.finish(ManifestMeta::from_manifest(&manifest, &self.media));
+		let (indexed_entry, exact_tris) = builder.finish(ManifestMeta::from_manifest(&manifest));
 		self.put_trigram(profile_uuid, manifest_sha, indexed_entry);
 		let kind = if exact_tris.is_some() { DOC_INDEXED } else { DOC_BLOOM_ONLY };
 		Some((entry.doc_id(), DocInfo { kind, long_lines_1m, max_line_bytes }, exact_tris))
 	}
 }
 
-fn verify_manifest_against_entry(
-	m: &ParsedManifest,
-	entry: EntryRef<'_>,
-	media: &MediaInterner,
-) -> Result<(), ObjectError> {
+fn verify_manifest_against_entry(m: &ParsedManifest, entry: EntryRef<'_>) -> Result<(), ObjectError> {
 	if entry.file_sha() != Some(m.file_sha256) || m.bytes != entry.bytes() {
 		return Err(ObjectError::Integrity("Manifest does not match its entry".to_string()));
 	}
-	if m.v2
-		&& (m.media_type.is_none()
-			|| m.media_type.as_deref() != entry.media_type(media).as_deref()
-			|| m.executable != Some(entry.executable()))
-	{
-		return Err(ObjectError::Integrity("Manifest does not match its entry".to_string()));
+	if m.v2 {
+		if m.media_id == MEDIA_NONE
+			|| m.media_id != entry.media_id()
+			|| m.executable != Some(entry.executable())
+		{
+			return Err(ObjectError::Integrity("Manifest does not match its entry".to_string()));
+		}
+		if m.media_id == MEDIA_EXTRA && m.media_type.as_deref() != entry.extra_media() {
+			return Err(ObjectError::Integrity("Manifest does not match its entry".to_string()));
+		}
 	}
 	Ok(())
 }
 
-fn parse_manifest_raw(raw: &[u8]) -> Result<ParsedManifest, ObjectError> {
+struct RawManifestChunk {
+	sha256: String,
+	bytes: u64,
+}
+
+impl<'de> serde::Deserialize<'de> for RawManifestChunk {
+	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		struct ChunkVisitor;
+		impl<'de> serde::de::Visitor<'de> for ChunkVisitor {
+			type Value = RawManifestChunk;
+			fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+				f.write_str("manifest chunk object")
+			}
+			fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+				let mut sha256: Option<String> = None;
+				let mut bytes: Option<u64> = None;
+				while let Some(key) = map.next_key::<&str>()? {
+					match key {
+						"sha256" => {
+							if sha256.is_some() {
+								return Err(serde::de::Error::custom("duplicate sha256"));
+							}
+							sha256 = Some(map.next_value()?);
+						}
+						"bytes" => {
+							if bytes.is_some() {
+								return Err(serde::de::Error::custom("duplicate bytes"));
+							}
+							bytes = Some(map.next_value()?);
+						}
+						_ => return Err(serde::de::Error::custom("unknown chunk field")),
+					}
+				}
+				let sha256 = sha256.ok_or_else(|| serde::de::Error::custom("missing sha256"))?;
+				let bytes = bytes.ok_or_else(|| serde::de::Error::custom("missing bytes"))?;
+				Ok(RawManifestChunk { sha256, bytes })
+			}
+		}
+		deserializer.deserialize_map(ChunkVisitor)
+	}
+}
+
+struct RawManifestDoc {
+	schema: String,
+	file_sha256: String,
+	bytes: u64,
+	media_type: Option<String>,
+	has_media_type: bool,
+	executable: Option<bool>,
+	has_executable: bool,
+	chunks: Vec<RawManifestChunk>,
+}
+
+impl<'de> serde::Deserialize<'de> for RawManifestDoc {
+	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		struct DocVisitor;
+		impl<'de> serde::de::Visitor<'de> for DocVisitor {
+			type Value = RawManifestDoc;
+			fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+				f.write_str("manifest object")
+			}
+			fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+				let mut schema: Option<String> = None;
+				let mut file_sha256: Option<String> = None;
+				let mut bytes: Option<u64> = None;
+				let mut media_type: Option<String> = None;
+				let mut has_media_type = false;
+				let mut executable: Option<bool> = None;
+				let mut has_executable = false;
+				let mut chunks: Option<Vec<RawManifestChunk>> = None;
+				while let Some(key) = map.next_key::<&str>()? {
+					match key {
+						"schema" => {
+							if schema.is_some() {
+								return Err(serde::de::Error::custom("duplicate schema"));
+							}
+							schema = Some(map.next_value()?);
+						}
+						"fileSha256" => {
+							if file_sha256.is_some() {
+								return Err(serde::de::Error::custom("duplicate fileSha256"));
+							}
+							file_sha256 = Some(map.next_value()?);
+						}
+						"bytes" => {
+							if bytes.is_some() {
+								return Err(serde::de::Error::custom("duplicate bytes"));
+							}
+							bytes = Some(map.next_value()?);
+						}
+						"mediaType" => {
+							if has_media_type {
+								return Err(serde::de::Error::custom("duplicate mediaType"));
+							}
+							has_media_type = true;
+							media_type = map.next_value::<Option<String>>()?;
+						}
+						"executable" => {
+							if has_executable {
+								return Err(serde::de::Error::custom("duplicate executable"));
+							}
+							has_executable = true;
+							executable = map.next_value::<Option<bool>>()?;
+						}
+						"chunks" => {
+							if chunks.is_some() {
+								return Err(serde::de::Error::custom("duplicate chunks"));
+							}
+							chunks = Some(map.next_value()?);
+						}
+						_ => return Err(serde::de::Error::custom("unknown manifest field")),
+					}
+				}
+				Ok(RawManifestDoc {
+					schema: schema.ok_or_else(|| serde::de::Error::custom("missing schema"))?,
+					file_sha256: file_sha256.ok_or_else(|| serde::de::Error::custom("missing fileSha256"))?,
+					bytes: bytes.ok_or_else(|| serde::de::Error::custom("missing bytes"))?,
+					media_type,
+					has_media_type,
+					executable,
+					has_executable,
+					chunks: chunks.ok_or_else(|| serde::de::Error::custom("missing chunks"))?,
+				})
+			}
+		}
+		deserializer.deserialize_map(DocVisitor)
+	}
+}
+
+fn parse_manifest_raw(raw: &[u8], media: &MediaInterner) -> Result<ParsedManifest, ObjectError> {
 	let text = std::str::from_utf8(raw).map_err(|_| ObjectError::Integrity("Manifest is not JSON".to_string()))?;
-	let val: serde_json::Value =
-		serde_json::from_str(text).map_err(|_| ObjectError::Integrity("Manifest is not JSON".to_string()))?;
-	let obj = val.as_object().ok_or_else(|| ObjectError::Integrity("Manifest is not an object".to_string()))?;
-	let schema = obj.get("schema").and_then(|v| v.as_str()).unwrap_or("");
-	let v2 = schema == "qorpera.cloud-file-manifest/v2";
-	let expected_keys: &[&str] = if v2 {
-		&["schema", "fileSha256", "bytes", "mediaType", "executable", "chunks"]
-	} else if schema == "qorpera.cloud-file-manifest/v1" {
-		&["schema", "fileSha256", "bytes", "mediaType", "chunks"]
-	} else {
-		return Err(ObjectError::Integrity("Manifest has an unknown shape".to_string()));
-	};
-	if obj.len() != expected_keys.len() || expected_keys.iter().any(|k| !obj.contains_key(*k)) {
+	let doc: RawManifestDoc = serde_json::from_str(text)
+		.map_err(|_| ObjectError::Integrity("Manifest has an unknown shape".to_string()))?;
+	let v2 = doc.schema == "qorpera.cloud-file-manifest/v2";
+	let v1 = doc.schema == "qorpera.cloud-file-manifest/v1";
+	if (!v2 && !v1) || !doc.has_media_type || (v2 && !doc.has_executable) || (v1 && doc.has_executable) {
 		return Err(ObjectError::Integrity("Manifest has an unknown shape".to_string()));
 	}
-	let file_sha256 = obj
-		.get("fileSha256")
-		.and_then(|v| v.as_str())
-		.and_then(parse_hex_sha256)
+	let file_sha256 = parse_hex_sha256(&doc.file_sha256)
 		.ok_or_else(|| ObjectError::Integrity("Manifest does not match its entry".to_string()))?;
-	let bytes = obj
-		.get("bytes")
-		.and_then(|v| v.as_u64())
-		.ok_or_else(|| ObjectError::Integrity("Manifest does not match its entry".to_string()))?;
-	let media_type = obj.get("mediaType").and_then(|v| v.as_str()).map(str::to_string);
-	let executable = obj.get("executable").and_then(|v| v.as_bool());
-	let raw_chunks = obj
-		.get("chunks")
-		.and_then(|v| v.as_array())
-		.ok_or_else(|| ObjectError::Integrity("Manifest does not match its entry".to_string()))?;
-	if raw_chunks.len() > MAX_CHUNKS {
+	if doc.chunks.len() > MAX_CHUNKS {
 		return Err(ObjectError::Integrity("Manifest does not match its entry".to_string()));
 	}
 	let mut start = 0u64;
-	let mut chunks = Vec::with_capacity(raw_chunks.len());
-	for (idx, item) in raw_chunks.iter().enumerate() {
-		let c = item.as_object().ok_or_else(|| ObjectError::Integrity("Manifest chunk is invalid".to_string()))?;
-		if c.len() != 2 {
-			return Err(ObjectError::Integrity("Manifest chunk is invalid".to_string()));
-		}
-		let sha_str = c
-			.get("sha256")
-			.and_then(|v| v.as_str())
-			.ok_or_else(|| ObjectError::Integrity("Manifest chunk is invalid".to_string()))?;
+	let mut chunks = Vec::with_capacity(doc.chunks.len());
+	let chunk_count = doc.chunks.len();
+	for (idx, c) in doc.chunks.into_iter().enumerate() {
 		let sha_bytes =
-			parse_hex_sha256(sha_str).ok_or_else(|| ObjectError::Integrity("Manifest chunk is invalid".to_string()))?;
-		let c_bytes = c
-			.get("bytes")
-			.and_then(|v| v.as_u64())
-			.ok_or_else(|| ObjectError::Integrity("Manifest chunk is invalid".to_string()))?;
-		if c_bytes < 1 || c_bytes > CHUNK_BYTES as u64 {
+			parse_hex_sha256(&c.sha256).ok_or_else(|| ObjectError::Integrity("Manifest chunk is invalid".to_string()))?;
+		if c.bytes < 1 || c.bytes > CHUNK_BYTES as u64 {
 			return Err(ObjectError::Integrity("Manifest chunk is invalid".to_string()));
 		}
-		if !v2 && idx + 1 < raw_chunks.len() && c_bytes != CHUNK_BYTES as u64 {
+		if !v2 && idx + 1 < chunk_count && c.bytes != CHUNK_BYTES as u64 {
 			return Err(ObjectError::Integrity("Manifest chunk is invalid".to_string()));
 		}
-		chunks.push(ManifestChunk { sha256: sha_str.to_string(), sha256_bytes: sha_bytes, bytes: c_bytes as usize, start });
+		chunks.push(ManifestChunk { sha256: c.sha256, sha256_bytes: sha_bytes, bytes: c.bytes as usize, start });
 		start = start
-			.checked_add(c_bytes)
+			.checked_add(c.bytes)
 			.ok_or_else(|| ObjectError::Integrity("Manifest chunks do not add up to the file".to_string()))?;
 	}
-	if start != bytes {
+	if start != doc.bytes {
 		return Err(ObjectError::Integrity("Manifest chunks do not add up to the file".to_string()));
 	}
-	Ok(ParsedManifest { v2, file_sha256, bytes, media_type, executable, chunks })
+	let media_id = match doc.media_type.as_deref() {
+		Some(s) => media.intern_id(s),
+		None => MEDIA_NONE,
+	};
+	Ok(ParsedManifest {
+		v2,
+		file_sha256,
+		bytes: doc.bytes,
+		media_id,
+		media_type: doc.media_type,
+		executable: doc.executable,
+		chunks,
+	})
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -3252,44 +3541,41 @@ fn around(line: &str, found_folded_byte: usize, raw_byte_offset: bool) -> String
 	out
 }
 
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-	if needle.is_empty() {
-		return Some(0);
-	}
-	memchr::memmem::find(haystack, needle)
-}
-
 enum Matcher {
 	Always,
 	Literal {
 		query_folded: String,
-		raw_bytes: Option<Vec<u8>>,
+		raw_finder: Option<memchr::memmem::Finder<'static>>,
 		case_sensitive: bool,
 	},
 	Pattern {
-		regex: Regex,
+		regex: Arc<Regex>,
 	},
 }
 
 impl Matcher {
-	fn build(query: Option<&str>, regex: bool, case_sensitive: bool) -> Result<(Self, CompiledTrigramQuery), PatternError> {
+	fn build_cached(
+		index: &SharedIndex,
+		query: Option<&str>,
+		regex: bool,
+		case_sensitive: bool,
+	) -> Result<(Self, CompiledTrigramQuery), PatternError> {
 		let Some(q) = query else {
 			return Ok((Self::Always, CompiledTrigramQuery::All));
 		};
 		if regex {
-			let re = Regex::compile(q, case_sensitive)?;
-			let tq = CompiledTrigramQuery::from_query(re.trigram_query());
-			return Ok((Self::Pattern { regex: re }, tq));
+			let cached = index.get_or_compile_regex(q, case_sensitive)?;
+			return Ok((Self::Pattern { regex: Arc::clone(&cached.regex) }, cached.trigram_query.clone()));
 		}
 		let folded = fold_text(q);
 		let tq = CompiledTrigramQuery::from_query(&trigrams_of_bytes(folded.as_bytes()));
-		let raw_bytes = if case_sensitive && !q.is_empty() && !q.contains('\u{fffd}') {
-			Some(q.as_bytes().to_vec())
+		let raw_finder = if case_sensitive && !q.is_empty() && !q.contains('\u{fffd}') {
+			Some(memchr::memmem::Finder::new(q.as_bytes()).into_owned())
 		} else {
 			None
 		};
 		let query_match = if case_sensitive { q.to_string() } else { folded };
-		Ok((Self::Literal { query_folded: query_match, raw_bytes, case_sensitive }, tq))
+		Ok((Self::Literal { query_folded: query_match, raw_finder, case_sensitive }, tq))
 	}
 
 	fn uses_raw_byte_offsets(&self) -> bool {
@@ -3300,11 +3586,41 @@ impl Matcher {
 		}
 	}
 
+	fn supports_byte_jump(&self, whole: &[u8]) -> bool {
+		match self {
+			Self::Always => false,
+			Self::Literal { query_folded, raw_finder, case_sensitive } => {
+				if raw_finder.is_some() {
+					return true;
+				}
+				!*case_sensitive && !query_folded.is_empty() && query_folded.is_ascii() && whole.is_ascii()
+			}
+			Self::Pattern { regex } => !regex.has_text_anchor() && whole.is_ascii(),
+		}
+	}
+
+	#[inline]
+	fn find_next_in_bytes(&self, hay: &[u8]) -> Option<usize> {
+		match self {
+			Self::Always => Some(0),
+			Self::Literal { query_folded, raw_finder, .. } => {
+				if let Some(finder) = raw_finder {
+					finder.find(hay)
+				} else {
+					find_subslice_ascii_icase(hay, query_folded.as_bytes())
+				}
+			}
+			Self::Pattern { regex } => regex.find_in_ascii_bytes(hay),
+		}
+	}
+
 	fn find_str(&self, text: &str, scratch: &mut ExecScratch) -> Option<usize> {
 		match self {
 			Self::Always => Some(0),
-			Self::Literal { query_folded, case_sensitive, .. } => {
-				if *case_sensitive {
+			Self::Literal { query_folded, raw_finder, case_sensitive } => {
+				if let Some(finder) = raw_finder {
+					finder.find(text.as_bytes())
+				} else if *case_sensitive {
 					text.find(query_folded.as_str())
 				} else if text.is_ascii() && query_folded.is_ascii() {
 					find_subslice_ascii_icase(text.as_bytes(), query_folded.as_bytes())
@@ -3319,9 +3635,9 @@ impl Matcher {
 	fn chunk_has_match(&self, whole: &[u8], scratch: &mut ExecScratch) -> bool {
 		match self {
 			Self::Always => true,
-			Self::Literal { query_folded, raw_bytes, case_sensitive, .. } => {
-				if let Some(raw) = raw_bytes {
-					return find_subslice(whole, raw).is_some();
+			Self::Literal { query_folded, raw_finder, case_sensitive } => {
+				if let Some(finder) = raw_finder {
+					return finder.find(whole).is_some();
 				}
 				if *case_sensitive {
 					return String::from_utf8_lossy(whole).contains(query_folded.as_str());
@@ -3346,6 +3662,42 @@ impl Matcher {
 				let folded = fold_text(&String::from_utf8_lossy(whole));
 				regex.find_in_folded(&folded, scratch).is_some()
 			}
+		}
+	}
+}
+
+fn push_tail_context_lines(
+	ring: &mut VecDeque<ContextLine>,
+	whole: &[u8],
+	from: usize,
+	to: usize,
+	base: u64,
+	context: usize,
+) {
+	if context == 0 || to <= from {
+		return;
+	}
+	let mut tail: Vec<ContextLine> = Vec::with_capacity(context);
+	let mut stop = to - 1;
+	while tail.len() < context {
+		let begin = if stop <= from {
+			from
+		} else {
+			memchr::memrchr(b'\n', &whole[from..stop]).map_or(from, |p| from + p + 1)
+		};
+		tail.push(ContextLine { text: context_text(&whole[begin..stop]), start: base + begin as u64 });
+		if begin <= from {
+			break;
+		}
+		stop = begin - 1;
+	}
+	if tail.len() >= context {
+		ring.clear();
+	}
+	for item in tail.into_iter().rev() {
+		ring.push_back(item);
+		if ring.len() > context {
+			ring.pop_front();
 		}
 	}
 }
@@ -3541,7 +3893,7 @@ fn execute_search_with_tree(
 	let files_only = v2 && req.files_only;
 	let context = if v2 { req.context.min(5) } else { 0 };
 	let (matcher, trigram_query) =
-		Matcher::build(req.query.as_deref(), use_regex, req.case_sensitive)
+		Matcher::build_cached(index, req.query.as_deref(), use_regex, req.case_sensitive)
 			.map_err(|e| WorkerError::simple("pattern", e.0))?;
 	let raw_offsets = matcher.uses_raw_byte_offsets();
 	let use_ranges = req.snapshot_id.is_some();
@@ -3894,7 +4246,9 @@ fn execute_search_with_tree(
 							}
 							prefetched_until = scan_end;
 							if batch.len() >= 4 {
-								let workers = PREFETCH_THREADS.min(batch.len());
+								let max_workers = std::thread::available_parallelism()
+									.map_or(PREFETCH_THREADS, |n| n.get().clamp(PREFETCH_THREADS, 8));
+								let workers = max_workers.min(batch.len());
 								let cursor = AtomicUsize::new(0);
 								let prefetch_deadline = deadline.checked_sub(Duration::from_millis(15)).unwrap_or(deadline);
 								let batch_ref = batch.as_slice();
@@ -4076,7 +4430,7 @@ fn execute_search_with_tree(
 							index.put_trigram(
 								profile_uuid,
 								m_sha,
-								IndexedEntry::Binary { meta: ManifestMeta::from_manifest(&manifest, &index.media) },
+								IndexedEntry::Binary { meta: ManifestMeta::from_manifest(&manifest) },
 							);
 							if synced_inv.is_some() {
 								inv_flush.updates.push(InvUpdate {
@@ -4109,8 +4463,207 @@ fn execute_search_with_tree(
 			let base = offset - carry.len() as u64;
 			let cut_at = memchr::memrchr(b'\n', &bytes).map_or(0, |p| p + 1);
 			let whole = &bytes[..cut_at];
+			let rest_non_empty = cut_at < bytes.len();
 
-			if cut_at > 0 && !line_hit && !long && wanted == 0 && !matcher.chunk_has_match(whole, &mut scratch) {
+			if cut_at > 0
+				&& !line_hit
+				&& !long
+				&& !unsearched
+				&& (!use_regex || cut_at <= longest_line)
+				&& matcher.supports_byte_jump(whole)
+			{
+				let mut pos = 0usize;
+				let mut next_match = matcher.find_next_in_bytes(whole);
+				while pos < cut_at {
+					if wanted > 0 {
+						let le = pos + memchr::memchr(b'\n', &whole[pos..]).unwrap();
+						if next_match.is_some_and(|m| m < pos) {
+							next_match = matcher.find_next_in_bytes(&whole[pos..]).map(|r| pos + r);
+						}
+						let mut matched = false;
+						if next_match.is_some_and(|m| m <= le) {
+							let line_bytes = &whole[pos..le];
+							if !line_bytes.is_empty() || use_regex {
+								let text_line = String::from_utf8_lossy(line_bytes);
+								if let Some(found) = matcher.find_str(&text_line, &mut scratch) {
+									matched = true;
+									if files_only {
+										count += 1;
+									} else {
+										let shown = SearchHit {
+											path: entry_path.to_string(),
+											kind: "file".to_string(),
+											line: line + 1,
+											text: around(&text_line, found, raw_offsets),
+											version: entry.version_string(),
+											offset: line_start,
+											target: None,
+											before: if context > 0 {
+												Some(ring.iter().map(|r| r.text.clone()).collect())
+											} else {
+												None
+											},
+											after: if context > 0 { Some(Vec::new()) } else { None },
+											from: if context > 0 {
+												Some(ring.front().map_or(line_start, |r| r.start))
+											} else {
+												None
+											},
+										};
+										if !push_hit(shown, &mut state, &mut hits) {
+											let cursor = match ring.front() {
+												Some(first) => at_cursor(entry, first.start, line - ring.len() as u64),
+												None => at_cursor(entry, line_start, line),
+											};
+											if count > 0 {
+												files.push(SearchFile {
+													path: entry_path.to_string(),
+													version: entry.version_string(),
+													count,
+													partial: Some(true),
+												});
+											}
+											return Ok(WorkerOk {
+												hits,
+												files,
+												searched,
+												binary,
+												unreadable,
+												long_lines,
+												read_indices,
+												read_ranges,
+												logs,
+												next: Some(cursor),
+												done: true,
+												state,
+											});
+										}
+										if context > 0 {
+											ring.clear();
+											open_hit_idx = Some(hits.len() - 1);
+											wanted = context;
+										}
+									}
+								}
+							}
+						}
+						if !matched && context > 0 {
+							if let Some(idx) = open_hit_idx.filter(|_| wanted > 0) {
+								let line_text = context_text(&whole[pos..le]);
+								state.hit_bytes += shown_line(&hits[idx].path, line + 1, &line_text);
+								hits[idx].after.as_mut().unwrap().push(line_text);
+								wanted -= 1;
+							}
+						}
+						line += 1;
+						pos = le + 1;
+						line_start = base + pos as u64;
+						if next_match.is_some_and(|m| m < pos) {
+							next_match = if pos < cut_at {
+								matcher.find_next_in_bytes(&whole[pos..]).map(|r| pos + r)
+							} else {
+								None
+							};
+						}
+						continue;
+					}
+
+					let Some(m_abs) = next_match else {
+						line += memchr::memchr_iter(b'\n', &whole[pos..]).count() as u64;
+						if context > 0 && (!last || rest_non_empty) {
+							push_tail_context_lines(&mut ring, whole, pos, cut_at, base, context);
+						}
+						line_start = base + cut_at as u64;
+						break;
+					};
+
+					let ls = memchr::memrchr(b'\n', &whole[pos..m_abs]).map_or(pos, |p| pos + p + 1);
+					let le = memchr::memchr(b'\n', &whole[m_abs..]).map_or(cut_at, |p| m_abs + p);
+					let skipped_lines = memchr::memchr_iter(b'\n', &whole[pos..ls]).count() as u64;
+					let line_bytes = &whole[ls..le];
+					let text_line = String::from_utf8_lossy(line_bytes);
+					if let Some(found) = matcher.find_str(&text_line, &mut scratch) {
+						line += skipped_lines;
+						line_start = base + ls as u64;
+						if files_only {
+							count += 1;
+						} else {
+							if context > 0 && ls > pos {
+								push_tail_context_lines(&mut ring, whole, pos, ls, base, context);
+							}
+							let shown = SearchHit {
+								path: entry_path.to_string(),
+								kind: "file".to_string(),
+								line: line + 1,
+								text: around(&text_line, found, raw_offsets),
+								version: entry.version_string(),
+								offset: line_start,
+								target: None,
+								before: if context > 0 {
+									Some(ring.iter().map(|r| r.text.clone()).collect())
+								} else {
+									None
+								},
+								after: if context > 0 { Some(Vec::new()) } else { None },
+								from: if context > 0 {
+									Some(ring.front().map_or(line_start, |r| r.start))
+								} else {
+									None
+								},
+							};
+							if !push_hit(shown, &mut state, &mut hits) {
+								let cursor = match ring.front() {
+									Some(first) => at_cursor(entry, first.start, line - ring.len() as u64),
+									None => at_cursor(entry, line_start, line),
+								};
+								if count > 0 {
+									files.push(SearchFile {
+										path: entry_path.to_string(),
+										version: entry.version_string(),
+										count,
+										partial: Some(true),
+									});
+								}
+								return Ok(WorkerOk {
+									hits,
+									files,
+									searched,
+									binary,
+									unreadable,
+									long_lines,
+									read_indices,
+									read_ranges,
+									logs,
+									next: Some(cursor),
+									done: true,
+									state,
+								});
+							}
+							if context > 0 {
+								ring.clear();
+								open_hit_idx = Some(hits.len() - 1);
+								wanted = context;
+							}
+						}
+						line += 1;
+						pos = le + 1;
+						line_start = base + pos as u64;
+					} else {
+						line += skipped_lines + 1;
+						let next_pos = le + 1;
+						if context > 0 {
+							push_tail_context_lines(&mut ring, whole, pos, next_pos, base, context);
+						}
+						pos = next_pos;
+						line_start = base + pos as u64;
+					}
+					next_match = if pos < cut_at {
+						matcher.find_next_in_bytes(&whole[pos..]).map(|r| pos + r)
+					} else {
+						None
+					};
+				}
+			} else if cut_at > 0 && !line_hit && !long && wanted == 0 && !matcher.chunk_has_match(whole, &mut scratch) {
 				let mut from_pos = 0usize;
 				while let Some(rel) = memchr::memchr(b'\n', &whole[from_pos..]) {
 					let nl = from_pos + rel;
@@ -4120,27 +4673,8 @@ fn execute_search_with_tree(
 					line += 1;
 					from_pos = nl + 1;
 				}
-				if context > 0 {
-					let mut tail: Vec<ContextLine> = Vec::with_capacity(context);
-					let mut stop = cut_at - 1;
-					while tail.len() < context {
-						let begin = if stop == 0 {
-							0
-						} else {
-							memchr::memrchr(b'\n', &whole[..stop]).map_or(0, |p| p + 1)
-						};
-						tail.push(ContextLine { text: context_text(&whole[begin..stop]), start: base + begin as u64 });
-						if begin == 0 {
-							break;
-						}
-						stop = begin - 1;
-					}
-					for item in tail.into_iter().rev() {
-						ring.push_back(item);
-						if ring.len() > context {
-							ring.pop_front();
-						}
-					}
+				if context > 0 && (!last || rest_non_empty) {
+					push_tail_context_lines(&mut ring, whole, 0, cut_at, base, context);
 				}
 				line_start = base + cut_at as u64;
 			} else {
@@ -4437,7 +4971,7 @@ fn execute_search_with_tree(
 			if !skipped {
 				let max_line_bytes = b.max_line_bytes;
 				let long_lines_1m = b.long_lines_1m;
-				let (indexed_entry, exact_tris) = b.finish(ManifestMeta::from_manifest(&manifest, &index.media));
+				let (indexed_entry, exact_tris) = b.finish(ManifestMeta::from_manifest(&manifest));
 				index.put_trigram(profile_uuid, m_sha, indexed_entry);
 				if synced_inv.is_some() {
 					let kind = if exact_tris.is_some() { DOC_INDEXED } else { DOC_BLOOM_ONLY };
