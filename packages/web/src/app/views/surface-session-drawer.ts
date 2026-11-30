@@ -117,55 +117,6 @@ export function approveLabel(rest: string, armed: boolean, glyph?: string): HTML
 	);
 }
 
-function overviewDiscardButton(sessionId: string, changeId: string, armed: boolean, busy: boolean): HTMLElement {
-	return h(
-		"button",
-		{
-			type: "button",
-			class: `surface-overview-act is-quiet surface-discard-btn${armed ? " is-confirming" : ""}`,
-			disabled: busy,
-			"data-act": "discard-change-armed",
-			"data-session": sessionId,
-			"data-change": changeId,
-			...(armed ? { "data-armed": "true" } : {}),
-		},
-		approveLabel(t("Discard"), armed),
-	);
-}
-
-function overviewChangeActions(
-	sessionId: string,
-	changeId: string,
-	discardArmed: boolean,
-	approveArmed: boolean,
-	approveText: string,
-	busy: boolean,
-	canDiscard: boolean,
-	running: boolean,
-): HTMLElement | null {
-	if (!canDiscard && running) return null;
-	return h(
-		"div",
-		{ class: "surface-overview-change-acts" },
-		canDiscard ? overviewDiscardButton(sessionId, changeId, discardArmed, busy) : null,
-		!running
-			? h(
-					"button",
-					{
-						type: "button",
-						class: `surface-overview-act surface-approve-btn${approveArmed ? " is-confirming" : ""}`,
-						disabled: busy,
-						"data-act": "approve",
-						"data-session": sessionId,
-						"data-change": changeId,
-						...(approveArmed ? { "data-armed": "true" } : {}),
-					},
-					approveLabel(approveText, approveArmed),
-				)
-			: null,
-	);
-}
-
 function actionCard(
 	change: SurfaceChangeUnit,
 	look: SurfaceLook,
@@ -349,26 +300,15 @@ function messageRow(
 	return memberBubble(message.text, "", fmtTime(message.createdAt), author, images, to);
 }
 
-function changeTag(change: SurfaceChangeUnit): HTMLElement | null {
-	if (change.status === "merged") return h("span", { class: "surface-tag is-merged" }, icon("check"), t("Merged"));
-	if (change.status === "discarded") return h("span", { class: "surface-tag" }, t("Discarded"));
-	if (change.status === "reverted") return h("span", { class: "surface-tag" }, t("Reverted"));
-	if (change.status === "merging") return h("span", { class: "surface-tag" }, t("Merging"));
-	return null;
-}
-
-function isActionSession(session: SurfaceSession, surface: SurfaceSummary): boolean {
-	const listed = session.changes.filter((change) => change.status !== "discarded");
-	return (
-		surface.archetype === "ops" || (listed.length > 0 && listed.every((change) => isActionChange(change, surface)))
-	);
-}
-
-function agentStatusLine(session: SurfaceSession): string | null {
-	if (session.state === "needs_input") return t("Paused");
-	if (session.state === "failed") return t("Failed");
-	if (isRunningSession(session)) return t("Working");
-	return null;
+function sessionMark(session: SurfaceSession): { readonly mark: string; readonly label: string } {
+	if (session.state === "failed") return { mark: "is-failed", label: t("Failed") };
+	if (session.state === "needs_input" || session.question) return { mark: "is-asking", label: t("Needs you") };
+	if (isRunningSession(session)) return { mark: "is-running", label: "" };
+	const open = session.changes.filter(isOpenChange);
+	if (groupSessionChanges(open).some((entry) => entry.kind === "option_group"))
+		return { mark: "is-asking", label: t("Needs you") };
+	if (open.length > 0) return { mark: "is-ready", label: t("Ready") };
+	return { mark: "", label: "" };
 }
 
 function failedSessionDetail(session: SurfaceSession): string {
@@ -484,9 +424,6 @@ export class SurfaceSessionDrawer {
 	#messages = 0;
 	#quotedChange: QuotedChangeRef | undefined;
 	#armedApprove: string | undefined;
-	#unfolded: string | undefined;
-	#openChange: string | undefined;
-	#approvable: readonly { readonly sessionId: string; readonly changeIds: readonly string[] }[] = [];
 	#armTimer: ReturnType<typeof setTimeout> | undefined;
 	#mention: { options: MentionTarget[]; active: number } | undefined;
 	readonly #signal: AbortSignal;
@@ -608,23 +545,23 @@ export class SurfaceSessionDrawer {
 			{ signal },
 		);
 		this.el.addEventListener("click", (event) => this.#click(event), { signal });
-		this.el.addEventListener("contextmenu", (event) => this.#cardMenu(event), { signal });
-		pressToOpenMenu(this.el, signal, (event) => this.#cardMenu(event));
+		this.el.addEventListener("contextmenu", (event) => this.#rowMenu(event), { signal });
+		pressToOpenMenu(this.el, signal, (event) => this.#rowMenu(event));
 	}
 
-	#cardMenu(event: MouseEvent): void {
+	#rowMenu(event: MouseEvent): void {
 		if (event.shiftKey && (event.clientX || event.clientY)) return;
-		const card = (event.target as Element | null)?.closest<HTMLElement>(".surface-overview-card.is-agent");
-		const sessionId = card?.dataset.session;
+		const row = (event.target as Element | null)?.closest<HTMLElement>(".surface-session-row");
+		const sessionId = row?.dataset.session;
 		const session = sessionId ? this.#store.session(sessionId) : undefined;
-		if (!card || !session) return;
+		if (!row || !session) return;
 		event.preventDefault();
 		openContextMenu({
 			label: session.title,
-			...menuPoint(event, card),
-			opener: card,
+			...menuPoint(event, row),
+			opener: row,
 			findOpener: () =>
-				[...this.el.querySelectorAll<HTMLElement>(".surface-overview-card.is-agent")].find(
+				[...this.el.querySelectorAll<HTMLElement>(".surface-session-row")].find(
 					(item) => item.dataset.session === session.id,
 				) ?? null,
 			items: [
@@ -955,42 +892,14 @@ export class SurfaceSessionDrawer {
 		return (state.mode === "report" || state.mode === "preview") && state.activeReportSlug === slug;
 	}
 
-	#overviewDeliverablePill(
+	#deliverableButtons(
 		look: SurfaceLook | undefined,
-		change: SurfaceChangeUnit,
-		item: SurfaceChangeDeliverable,
-		showTitle: boolean,
+		deliverables: readonly { readonly change: SurfaceChangeUnit; readonly item: SurfaceChangeDeliverable }[],
 	): HTMLElement {
-		const open = this.#isDeliverableOpen(look, change.id, item.slug);
-		const label = showTitle ? item.title : open ? t("Open") : deliverableKindLabel(item.kind);
-		return h(
-			"button",
-			{
-				type: "button",
-				class: `surface-overview-deliverable${open ? " is-open" : ""}`,
-				"aria-pressed": String(open),
-				"aria-label": t("Open {title}", { title: item.title }),
-				title: item.title,
-				"data-act": "open-deliverable",
-				"data-change": change.id,
-				"data-report": item.slug,
-				"data-path": item.path,
-			},
-			icon("file"),
-			h("span", null, label),
-		);
-	}
-
-	#focusedDeliverableButtons(
-		look: SurfaceLook | undefined,
-		change: SurfaceChangeUnit,
-		deliverables: readonly SurfaceChangeDeliverable[],
-	): HTMLElement | null {
-		if (!deliverables.length) return null;
 		return h(
 			"div",
-			{ class: "surface-drawer-change-deliverables" },
-			...deliverables.map((item) => {
+			{ class: "surface-drawer-deliverables" },
+			...deliverables.map(({ change, item }) => {
 				const open = this.#isDeliverableOpen(look, change.id, item.slug);
 				const meta = [deliverableKindLabel(item.kind), item.readingTime].filter(Boolean).join(" · ");
 				return h(
@@ -1117,16 +1026,9 @@ export class SurfaceSessionDrawer {
 			look.accent,
 			state.mode,
 			state.activeReportSlug,
-			state.hiddenChanges,
-			state.optionPick,
 			state.variantPick,
 			state.busy,
 			this.#armedApprove,
-			state.localStudioBase[surface.id],
-			state.cloudSurfaceFiles[surface.id],
-			state.localStudioBinaries[surface.id],
-			state.cloudSurfaceBinaries[surface.id],
-			state.studioPatches,
 			workspace,
 		];
 		if (sameDeps(this.#shown, deps)) return;
@@ -1142,44 +1044,8 @@ export class SurfaceSessionDrawer {
 		this.#sessionId = "";
 		this.#messages = 0;
 
-		const approvable = plainSessions
-			.filter((session) => !isRunningSession(session) && !isActionSession(session, surface))
-			.map((session) => ({
-				sessionId: session.id,
-				changeIds: groupSessionChanges(session.changes.filter(isOpenChange))
-					.filter(
-						(entry): entry is { readonly kind: "change"; readonly change: SurfaceChangeUnit } =>
-							entry.kind === "change",
-					)
-					.map((entry) => entry.change)
-					.filter(
-						(change) => change.status === "staged" && store.isChangeShown(change.id) && !this.#isApplying(change),
-					)
-					.map((change) => change.id),
-			}))
-			.filter((group) => group.changeIds.length > 0);
-		const approvableCount = approvable.reduce((sum, group) => sum + group.changeIds.length, 0);
-		const armedAll = this.#armedApprove === `approve-shown:${surface.id}`;
 		this.#head.className = "surface-drawer-head is-overview";
-		this.#head.replaceChildren(
-			h("div", { class: "surface-drawer-title" }, h("h2", null, t("Changes"))),
-			...(approvableCount > 0
-				? [
-						h(
-							"button",
-							{
-								type: "button",
-								class: `surface-overview-act surface-approve-btn surface-approve-all${armedAll ? " is-confirming" : ""}`,
-								"aria-label": approveName(t("Approve all {count}", { count: approvableCount }), armedAll),
-								"data-act": "approve-shown",
-								...(armedAll ? { "data-armed": "true" } : {}),
-							},
-							approveLabel(t("Approve all {count}", { count: approvableCount }), armedAll),
-						),
-					]
-				: []),
-		);
-		this.#approvable = approvable;
+		this.#head.replaceChildren(h("div", { class: "surface-drawer-title" }, h("h2", null, t("Sessions"))));
 
 		const parts: HTMLElement[] = [];
 		if (workspace) {
@@ -1187,17 +1053,11 @@ export class SurfaceSessionDrawer {
 				parts.push(this.#explorationCard(exploration, workspace, surface));
 			}
 		}
-		for (const session of plainSessions) {
-			const card = this.#agentCard(session, surface, look);
-			if (card) parts.push(card);
-		}
+		const rows = plainSessions.flatMap((session) => this.#sessionRow(session) ?? []);
+		if (rows.length > 0) parts.push(h("div", { class: "surface-session-rail" }, ...rows));
 		if (parts.length === 0) {
 			parts.push(
-				h(
-					"p",
-					{ class: "surface-overview-empty" },
-					t("No open changes yet. Describe a change below to start an agent."),
-				),
+				h("p", { class: "surface-overview-empty" }, t("No sessions yet. Describe a change below to start one.")),
 			);
 		}
 		this.#crew.settle();
@@ -1311,269 +1171,31 @@ export class SurfaceSessionDrawer {
 		return change.status === "merging" || Boolean(this.#store.state.busy[`change:${change.id}`]);
 	}
 
-	#agentCard(session: SurfaceSession, surface: SurfaceSummary, look: SurfaceLook): HTMLElement | null {
-		const store = this.#store;
-		const state = store.state;
-		const running = isRunningSession(session);
-		const canDiscard = !running || session.state === "needs_input";
-		const listed = session.changes.filter((change) => change.status !== "discarded");
-		const allOpen = listed.filter(isOpenChange);
-		const openChanges = allOpen.filter((change) => !this.#isApplying(change));
-		const actionSession = isActionSession(session, surface);
-		const failed = session.state === "failed";
-		if (allOpen.length > 0 && openChanges.length === 0 && !running && !failed && !session.question) return null;
-		const deliverablesByChange = new Map<string, readonly SurfaceChangeDeliverable[]>();
-		const claimedPaths = new Set<string>();
-		for (const change of openChanges) {
-			const items = changeDeliverables(state, surface.id, change);
-			if (items.length > 0) {
-				deliverablesByChange.set(change.id, items);
-				for (const item of items) claimedPaths.add(item.path);
-			}
-		}
-		const ownedNotes = reportsOwnedBy(state, surface.id, { kind: "session", id: session.id }).filter(
-			(note) => !claimedPaths.has(note.path),
-		);
-		const noteNodes = this.#noteButtons(ownedNotes);
-		const statusLine = agentStatusLine(session);
-
-		const head = h(
+	#sessionRow(session: SurfaceSession): HTMLElement | null {
+		const open = session.changes.filter(isOpenChange);
+		if (
+			open.length > 0 &&
+			open.every((change) => this.#isApplying(change)) &&
+			!isRunningSession(session) &&
+			session.state !== "failed" &&
+			!session.question
+		)
+			return null;
+		const { mark, label } = sessionMark(session);
+		return h(
 			"button",
 			{
 				type: "button",
-				class: "surface-overview-agent-head",
-				"data-act": "focus-session",
-				"data-session": session.id,
-				title: t("View responses"),
-			},
-			this.#crew.take(session, 36, "", this.#store.turnHolder(session)),
-			h(
-				"span",
-				{ class: "surface-overview-agent-copy" },
-				h("strong", null, session.title),
-				statusLine ? h("span", null, statusLine) : null,
-			),
-			h("span", { class: "surface-overview-agent-go", "aria-hidden": "true" }, icon("chevron")),
-		);
-
-		const bodyItems: HTMLElement[] = [...noteNodes];
-		if (failed) {
-			bodyItems.push(
-				h(
-					"div",
-					{ class: "surface-failed is-compact", role: "alert" },
-					h("p", null, failedSessionDetail(session)),
-					h(
-						"button",
-						{
-							type: "button",
-							class: "surface-overview-act is-danger",
-							disabled: Boolean(state.busy[`reply:${session.id}`]),
-							"data-act": "retry-session",
-							"data-session": session.id,
-						},
-						t("Retry"),
-					),
-				),
-			);
-		}
-		if (session.question) {
-			bodyItems.push(
-				h(
-					"div",
-					{ class: "surface-question is-compact" },
-					h("div", { class: "surface-question-text" }, cachedMarkdown(session.question.text)),
-					h(
-						"div",
-						{ class: "surface-question-options" },
-						session.question.options.map((option) =>
-							h(
-								"button",
-								{
-									type: "button",
-									class: "btn btn-small",
-									"data-act": "answer",
-									"data-session": session.id,
-									"data-answer": option,
-								},
-								option,
-							),
-						),
-					),
-				),
-			);
-		}
-		if (actionSession && openChanges.length > 0) {
-			const inbox = look.kind === "inbox";
-			bodyItems.push(
-				h(
-					"div",
-					{ class: "surface-overview-changes" },
-					...openChanges.map((change) => {
-						const armed = this.#armedApprove === `approve:${session.id}:${change.id}`;
-						const busyChange = Boolean(state.busy[`change:${change.id}`]);
-						return h(
-							"div",
-							{ class: "surface-overview-change" },
-							h(
-								"div",
-								{ class: "surface-overview-change-row" },
-								h("span", { class: "surface-overview-change-title" }, change.title),
-							),
-							overviewChangeActions(
-								session.id,
-								change.id,
-								this.#armedApprove === `discard:${session.id}:${change.id}`,
-								armed,
-								inbox ? t("Send") : t("Approve"),
-								busyChange,
-								canDiscard,
-								running,
-							),
-						);
-					}),
-				),
-			);
-		} else if (!actionSession && openChanges.length > 0) {
-			const entries = groupSessionChanges(openChanges);
-			const grouped: HTMLElement[] = [];
-			for (const entry of entries) {
-				if (entry.kind === "option_group") {
-					const { group } = entry;
-					const pickedId = store.pickedOption(session, group.key);
-					const busyGroup = Boolean(state.busy[`option-group:${optionGroupId(session.id, group.key)}`]);
-					const discardArmed = this.#armedApprove === `discard-group:${session.id}:${group.key}`;
-					const groupHeading =
-						group.title && group.title.toLowerCase() !== session.title.trim().toLowerCase() ? group.title : null;
-					grouped.push(
-						h(
-							"div",
-							{ class: "surface-overview-option-group", "data-option-group": group.key },
-							groupHeading ? h("div", { class: "surface-overview-option-group-title" }, groupHeading) : null,
-							h(
-								"div",
-								{
-									class: "surface-overview-options",
-									role: "group",
-									"aria-label": group.title ?? session.title,
-								},
-								...group.options.map((option) => {
-									const checked = option.id === pickedId;
-									const line = option.summary.trim();
-									return h(
-										"button",
-										{
-											type: "button",
-											class: `surface-overview-option${checked ? " is-picked" : ""}`,
-											"aria-pressed": String(checked),
-											title: checked ? t("Click again to unselect") : t("Preview this option"),
-											"data-act": "pick-option",
-											"data-session": session.id,
-											"data-option-group": group.key,
-											"data-change": option.id,
-										},
-										h("span", { class: "surface-radio", "aria-hidden": "true" }),
-										h(
-											"span",
-											{ class: "surface-overview-option-copy" },
-											h("span", { class: "surface-overview-option-label" }, option.title),
-											line ? h("span", { class: "surface-overview-option-line" }, line) : null,
-										),
-									);
-								}),
-							),
-							h(
-								"div",
-								{ class: "surface-overview-card-foot is-options" },
-								h(
-									"button",
-									{
-										type: "button",
-										class: "surface-overview-act is-primary",
-										disabled: busyGroup || running || !pickedId,
-										"data-act": "choose-option",
-										"data-session": session.id,
-										...(pickedId ? { "data-change": pickedId } : {}),
-									},
-									t("Use this one"),
-								),
-								canDiscard
-									? h(
-											"button",
-											{
-												type: "button",
-												class: `surface-overview-act is-quiet${discardArmed ? " is-danger" : ""}`,
-												disabled: busyGroup,
-												"data-act": "discard-option-group-armed",
-												"data-session": session.id,
-												"data-option-group": group.key,
-												...(discardArmed ? { "data-armed": "true" } : {}),
-											},
-											discardArmed ? t("Confirm") : t("Discard"),
-										)
-									: null,
-							),
-						),
-					);
-					continue;
-				}
-				const { change } = entry;
-				const shown = store.isChangeShown(change.id);
-				const armed = this.#armedApprove === `approve:${session.id}:${change.id}`;
-				const deliverables = deliverablesByChange.get(change.id) ?? [];
-				const busyChange = Boolean(state.busy[`change:${change.id}`]);
-				grouped.push(
-					h(
-						"div",
-						{ class: "surface-overview-change" },
-						h(
-							"div",
-							{ class: "surface-overview-change-row" },
-							h("button", {
-								type: "button",
-								class: "surface-switch",
-								role: "switch",
-								"aria-checked": String(shown),
-								"aria-label": t("Show {title} in the preview", { title: change.title }),
-								"data-act": "toggle",
-								"data-change": change.id,
-							}),
-							h("span", { class: "surface-overview-change-title" }, change.title),
-						),
-						deliverables.length > 0
-							? h(
-									"div",
-									{ class: "surface-overview-change-deliverables" },
-									...deliverables.map((item) =>
-										this.#overviewDeliverablePill(look, change, item, deliverables.length > 1),
-									),
-								)
-							: null,
-						overviewChangeActions(
-							session.id,
-							change.id,
-							this.#armedApprove === `discard:${session.id}:${change.id}`,
-							armed,
-							t("Approve"),
-							busyChange,
-							canDiscard,
-							running,
-						),
-					),
-				);
-			}
-			bodyItems.push(h("div", { class: "surface-overview-changes" }, ...grouped));
-		}
-
-		return h(
-			"section",
-			{
-				class: ["surface-overview-card", "is-agent", failed && "is-failed"].filter(Boolean).join(" "),
+				class: "surface-session-row",
+				title: session.title,
 				"data-act": "focus-session",
 				"data-session": session.id,
 			},
-			head,
-			...bodyItems,
+			mark === "is-running"
+				? h("span", { class: "surface-state is-running", role: "img", "aria-label": t("Working") })
+				: h("span", { class: `surface-state${mark ? ` ${mark}` : ""}`, "aria-hidden": "true" }),
+			h("span", { class: "surface-session-row-title" }, session.title),
+			label ? h("span", { class: `surface-session-row-meta${mark ? ` ${mark}` : ""}` }, label) : null,
 		);
 	}
 
@@ -1621,8 +1243,8 @@ export class SurfaceSessionDrawer {
 				{
 					type: "button",
 					class: "icon-button surface-drawer-back",
-					"aria-label": t("All changes"),
-					title: t("All changes"),
+					"aria-label": t("All sessions"),
+					title: t("All sessions"),
 					"data-act": "back-overview",
 				},
 				icon("back"),
@@ -1739,7 +1361,6 @@ export class SurfaceSessionDrawer {
 			state.sessionImages[session.id],
 			state.mode,
 			state.activeReportSlug,
-			state.hiddenChanges,
 			state.optionPick,
 			state.busy,
 			state.studioPatches,
@@ -1750,8 +1371,6 @@ export class SurfaceSessionDrawer {
 			look?.kind,
 			look?.accent,
 			this.#armedApprove,
-			this.#unfolded,
-			this.#openChange,
 			ownedNotes,
 		];
 		if (state.unseenNotes[session.id]) store.seeNotes(session.id);
@@ -1760,16 +1379,7 @@ export class SurfaceSessionDrawer {
 		this.#input.placeholder = t("Steer this session…");
 		this.#input.setAttribute("aria-label", t("Steer this session…"));
 		this.#send.setAttribute("aria-label", t("Send"));
-		const turnHolder = store.turnHolder(session);
-		const headDeps: readonly unknown[] = [
-			session.id,
-			session.title,
-			session.state,
-			session.workerId,
-			session.changes.length,
-			turnHolder?.userId,
-			turnHolder?.name,
-		];
+		const headDeps: readonly unknown[] = [session.id, session.title];
 		if (!sameDeps(this.#focusedHeadDeps, headDeps)) {
 			this.#focusedHeadDeps = headDeps;
 			this.#head.className = "surface-drawer-head";
@@ -1779,16 +1389,14 @@ export class SurfaceSessionDrawer {
 					{
 						type: "button",
 						class: "icon-button surface-drawer-back",
-						"aria-label": t("All changes"),
-						title: t("All changes"),
+						"aria-label": t("All sessions"),
+						title: t("All sessions"),
 						"data-act": "back-overview",
 					},
 					icon("back"),
 				),
-				this.#crew.take(session, 43, "is-large", turnHolder),
 				h("div", { class: "surface-drawer-title" }, h("h2", null, session.title)),
 			);
-			this.#crew.settle();
 		}
 		const pinnedDeps: readonly unknown[] = [
 			session.id,
@@ -1798,7 +1406,6 @@ export class SurfaceSessionDrawer {
 			resolvedSurface,
 			state.mode,
 			state.activeReportSlug,
-			state.hiddenChanges,
 			state.optionPick,
 			state.busy,
 			state.studioPatches,
@@ -1809,8 +1416,6 @@ export class SurfaceSessionDrawer {
 			look?.kind,
 			look?.accent,
 			this.#armedApprove,
-			this.#unfolded,
-			this.#openChange,
 			ownedNotes,
 		];
 		if (!sameDeps(this.#focusedPinnedDeps, pinnedDeps)) {
@@ -1835,14 +1440,16 @@ export class SurfaceSessionDrawer {
 		const store = this.#store;
 		const parts: HTMLElement[] = [];
 		const listed = session.changes.filter((change) => change.status !== "discarded");
-		const deliverablesByChange = new Map<string, readonly SurfaceChangeDeliverable[]>();
+		const deliverables = new Map<
+			string,
+			{ readonly change: SurfaceChangeUnit; readonly item: SurfaceChangeDeliverable }
+		>();
 		const claimedPaths = new Set<string>();
 		if (surface) {
 			for (const change of listed) {
-				const items = changeDeliverables(store.state, surface.id, change);
-				if (items.length > 0) {
-					deliverablesByChange.set(change.id, items);
-					for (const item of items) claimedPaths.add(item.path);
+				for (const item of changeDeliverables(store.state, surface.id, change)) {
+					claimedPaths.add(item.path);
+					if (isOpenChange(change)) deliverables.set(item.path, { change, item });
 				}
 			}
 		}
@@ -1853,6 +1460,7 @@ export class SurfaceSessionDrawer {
 					(listed.length > 0 && listed.every((change) => isActionChange(change, surface)))),
 		);
 		if (surface && standaloneNotes.length > 0) parts.push(...this.#noteButtons(standaloneNotes));
+		if (deliverables.size > 0) parts.push(this.#deliverableButtons(look, [...deliverables.values()]));
 		if (isRunningSession(session) && session.state !== "needs_input")
 			parts.push(
 				h(
@@ -2099,185 +1707,46 @@ export class SurfaceSessionDrawer {
 					),
 				);
 			}
-			if (regularChanges.length > 0)
-				parts.push(this.#changesBox(session, regularChanges, look, deliverablesByChange, hasOpenOptionGroup));
+			const waiting = regularChanges.some((change) => isOpenChange(change) && !this.#isApplying(change));
+			if (waiting && !running && !hasOpenOptionGroup) {
+				const busy = Boolean(
+					store.state.busy[`session:${session.id}`] || store.state.busy[`discard-session:${session.id}`],
+				);
+				const armedApprove = this.#armedApprove === `approve-all:${session.id}`;
+				const armedDiscard = this.#armedApprove === `discard-session:${session.id}`;
+				parts.push(
+					h(
+						"div",
+						{ class: "surface-session-acts" },
+						h(
+							"button",
+							{
+								type: "button",
+								class: `surface-session-approve surface-approve-btn${armedApprove ? " is-confirming" : ""}`,
+								"aria-label": approveName(t("Approve"), armedApprove),
+								disabled: busy,
+								"data-act": "approve-all",
+								...(armedApprove ? { "data-armed": "true" } : {}),
+							},
+							approveLabel(t("Approve"), armedApprove),
+						),
+						h(
+							"button",
+							{
+								type: "button",
+								class: `surface-session-discard surface-discard-btn${armedDiscard ? " is-confirming" : ""}`,
+								"aria-label": approveName(t("Discard"), armedDiscard),
+								disabled: busy,
+								"data-act": "discard-session-armed",
+								...(armedDiscard ? { "data-armed": "true" } : {}),
+							},
+							approveLabel(t("Discard"), armedDiscard),
+						),
+					),
+				);
+			}
 		}
 		return parts;
-	}
-
-	#changesBox(
-		session: SurfaceSession,
-		listed: readonly SurfaceChangeUnit[],
-		look: SurfaceLook | undefined,
-		deliverablesByChange: ReadonlyMap<string, readonly SurfaceChangeDeliverable[]>,
-		hasOpenOptionGroup: boolean,
-	): HTMLElement {
-		const running = isRunningSession(session);
-		const unfolded = this.#unfolded === session.id;
-		const open = listed.filter(isOpenChange).length;
-		const armedAll = this.#armedApprove === `approve-all:${session.id}`;
-		const label =
-			open === 1
-				? t("1 change ready")
-				: open > 1
-					? t("{count} changes ready", { count: open })
-					: listed.length === 1
-						? t("1 change")
-						: t("{count} changes", { count: listed.length });
-		const single = listed.length === 1;
-		return h(
-			"div",
-			{ class: `surface-changes${unfolded ? " is-open" : ""}` },
-			h(
-				"div",
-				{ class: "surface-changes-head" },
-				h(
-					"button",
-					{
-						type: "button",
-						class: "surface-changes-toggle",
-						"aria-expanded": String(unfolded),
-						"data-act": "fold-changes",
-					},
-					label,
-				),
-				unfolded && !running && open > 1 && !hasOpenOptionGroup
-					? h(
-							"button",
-							{
-								type: "button",
-								class: `surface-changes-approve surface-approve-btn${armedAll ? " is-confirming" : ""}`,
-								"aria-label": approveName(t("Approve all"), armedAll),
-								"data-act": "approve-all",
-								...(armedAll ? { "data-armed": "true" } : {}),
-							},
-							approveLabel(t("Approve all"), armedAll),
-						)
-					: null,
-				h(
-					"button",
-					{
-						type: "button",
-						class: "icon-button surface-changes-fold",
-						"aria-label": unfolded ? t("Hide the changes") : t("Show the changes"),
-						"aria-expanded": String(unfolded),
-						"data-act": "fold-changes",
-					},
-					icon("chevron-down"),
-				),
-			),
-			...(unfolded
-				? listed.map((change) =>
-						this.#changeRow(
-							session,
-							change,
-							look,
-							deliverablesByChange.get(change.id) ?? [],
-							single || this.#openChange === change.id,
-							single,
-							running,
-						),
-					)
-				: []),
-		);
-	}
-
-	#changeRow(
-		session: SurfaceSession,
-		change: SurfaceChangeUnit,
-		look: SurfaceLook | undefined,
-		deliverables: readonly SurfaceChangeDeliverable[],
-		expanded: boolean,
-		single: boolean,
-		running: boolean,
-	): HTMLElement {
-		const store = this.#store;
-		const open = isOpenChange(change);
-		const busyChange = Boolean(store.state.busy[`change:${change.id}`]);
-		const armed = this.#armedApprove === `approve:${session.id}:${change.id}`;
-		const summaryText = change.summary.trim();
-		const showSummary = expanded && summaryText.length > 0 && summaryText !== change.title.trim();
-		const title = h("span", { class: "surface-drawer-change-title" }, change.title);
-		return h(
-			"div",
-			{
-				class: `surface-drawer-change${open ? "" : " is-closed"}${expanded ? " is-expanded" : ""}`,
-				"data-change": change.id,
-			},
-			h(
-				"div",
-				{ class: "surface-drawer-change-top" },
-				open
-					? h("button", {
-							type: "button",
-							class: "surface-switch",
-							role: "switch",
-							"aria-checked": String(store.isChangeShown(change.id)),
-							"aria-label": t("Show {title} in the preview", { title: change.title }),
-							"data-act": "toggle",
-							"data-change": change.id,
-						})
-					: h("span", { class: "surface-change-mark" }, icon("check")),
-				single
-					? h("div", { class: "surface-drawer-change-row" }, title, open ? null : changeTag(change))
-					: h(
-							"button",
-							{
-								type: "button",
-								class: "surface-drawer-change-row",
-								"aria-expanded": String(expanded),
-								"data-act": "open-change",
-								"data-change": change.id,
-							},
-							title,
-							open ? null : changeTag(change),
-							h("span", { class: "surface-drawer-change-arrow", "aria-hidden": "true" }, icon("chevron-down")),
-						),
-			),
-			showSummary ? h("p", { class: "surface-drawer-change-summary" }, summaryText) : null,
-			expanded ? this.#focusedDeliverableButtons(look, change, deliverables) : null,
-			expanded && open && !running
-				? h(
-						"div",
-						{ class: "surface-drawer-change-acts" },
-						h(
-							"button",
-							{
-								type: "button",
-								class: `surface-change-btn is-approve surface-approve-btn${armed ? " is-confirming" : ""}`,
-								"data-act": "approve",
-								"data-change": change.id,
-								...(armed ? { "data-armed": "true" } : {}),
-								disabled: busyChange,
-							},
-							approveLabel(t("Approve"), armed),
-						),
-						h(
-							"button",
-							{
-								type: "button",
-								class: "surface-change-btn is-quiet",
-								"data-act": "quote-change",
-								"data-session": session.id,
-								"data-change": change.id,
-								"data-change-title": change.title,
-							},
-							t("Change"),
-						),
-						h(
-							"button",
-							{
-								type: "button",
-								class: "surface-change-btn is-quiet is-muted",
-								"data-act": "discard-change",
-								"data-change": change.id,
-								disabled: busyChange,
-							},
-							t("Discard"),
-						),
-					)
-				: null,
-		);
 	}
 
 	#setPinned(parts: readonly HTMLElement[]): void {
@@ -2504,37 +1973,12 @@ export class SurfaceSessionDrawer {
 					void store.discardOptionGroup(sessionId, optionGroup);
 				}
 				return;
-			case "toggle":
-				if (change) void store.toggleChange(surfaceId, change);
-				return;
 			case "approve":
 				if (sessionId && change && this.#confirmOrArm(`approve:${sessionId}:${change}`))
 					void store.approveChange(sessionId, change);
 				return;
 			case "approve-all":
 				if (sessionId && this.#confirmOrArm(`approve-all:${sessionId}`)) void store.approveAll(sessionId);
-				return;
-			case "fold-changes":
-				this.#unfolded = this.#unfolded === sessionId ? undefined : sessionId;
-				this.#redraw();
-				this.#pinned
-					.querySelector<HTMLElement>(
-						target.classList.contains("surface-changes-fold")
-							? ".surface-changes-fold"
-							: ".surface-changes-toggle",
-					)
-					?.focus({ preventScroll: true });
-				return;
-			case "open-change":
-				this.#openChange = this.#openChange === change ? undefined : change;
-				this.#redraw();
-				[...this.#pinned.querySelectorAll<HTMLElement>('[data-act="open-change"]')]
-					.find((row) => row.dataset.change === change)
-					?.focus({ preventScroll: true });
-				return;
-			case "approve-shown":
-				if (surfaceId && this.#confirmOrArm(`approve-shown:${surfaceId}`))
-					void store.approveChanges(surfaceId, this.#approvable);
 				return;
 			case "open-publish": {
 				const targetSurface = store.state.surfaces.find((item) => item.id === surfaceId);
@@ -2555,17 +1999,8 @@ export class SurfaceSessionDrawer {
 				this.#setQuotedChange(undefined);
 				this.#input.focus({ preventScroll: true });
 				return;
-			case "discard-change":
-				if (sessionId && change) {
-					if (this.#quotedChange?.changeId === change) this.#setQuotedChange(undefined);
-					void store.discardChange(sessionId, change);
-				}
-				return;
-			case "discard-change-armed":
-				if (sessionId && change && this.#confirmOrArm(`discard:${sessionId}:${change}`)) {
-					if (this.#quotedChange?.changeId === change) this.#setQuotedChange(undefined);
-					void store.discardChange(sessionId, change);
-				}
+			case "discard-session-armed":
+				if (sessionId && this.#confirmOrArm(`discard-session:${sessionId}`)) void store.discardSession(sessionId);
 				return;
 			case "discard":
 				if (sessionId) void store.discardSession(sessionId);

@@ -770,6 +770,9 @@ export const CONVERSATION: Record<string, string> = {
 	"Show more": "Vis mere",
 	"Show less": "Vis mindre",
 	// A member's chat with another member (app/views/member-chat.ts, app/member-chats.ts) and its row in the rail.
+	"Choose PNG, JPEG, GIF or WebP images.": "Vælg billeder i PNG, JPEG, GIF eller WebP.",
+	Photo: "Billede",
+	"{count} photos": "{count} billeder",
 	"Unread: {count}": "Ulæste: {count}",
 	"This member is no longer in the company.": "Dette medlem er ikke længere i virksomheden.",
 	"Write the first message to {name}.": "Skriv den første besked til {name}.",

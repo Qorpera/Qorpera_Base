@@ -964,19 +964,24 @@ export async function reconcileCodingMachine(
 	await checkDirectory(root);
 	await publish(root, "binding.json", encode(plan.binding));
 	let current = await readEvents(root, plan.binding, plan.disposable === true, plan.selfStops === true);
-	const append = (entry: Omit<Event, "sequence" | "previousSha256">): Promise<boolean> => {
-		if (current.events.length >= MAX_RETAINED_EVENTS) throw new Error("CODING_MACHINE_JOURNAL_FULL");
-		return publish(
-			current.root,
-			`${String(current.events.length).padStart(6, "0")}.json`,
-			encode({ sequence: current.events.length, previousSha256: current.previousSha256, ...entry }),
-		);
-	};
 	let tail = current.events.at(-1) ?? current.prior;
+	const append = async (entry: Omit<Event, "sequence" | "previousSha256">): Promise<Event | undefined> => {
+		if (current.events.length >= MAX_RETAINED_EVENTS) throw new Error("CODING_MACHINE_JOURNAL_FULL");
+		const event: Event = {
+			sequence: current.events.length,
+			previousSha256: current.previousSha256,
+			...entry,
+		} as Event;
+		const bytes = encode(event);
+		if (!(await publish(current.root, `${String(event.sequence).padStart(6, "0")}.json`, bytes))) return undefined;
+		current = {
+			...current,
+			events: [...current.events, event],
+			previousSha256: sha(bytes),
+		};
+		return event;
+	};
 	if (tail?.kind === "dispatch") {
-		// Whether LXD took this effect is unknown. A disposable VM settles it from the VM once any
-		// operation it could have started is long over; the accepted record then names an operation
-		// id no LXD issued (none was ever confirmed). Anything else waits for an operator.
 		if (!plan.disposable) return result("recovery-required");
 		const written = await stat(join(current.root, `${String(tail.sequence).padStart(6, "0")}.json`));
 		if (Date.now() - written.mtimeMs < DISPATCH_SETTLE_MS) return result("recovery-required");
@@ -984,15 +989,23 @@ export async function reconcileCodingMachine(
 		signal.throwIfAborted();
 		const state = effectFromView(tail.action, plan, observed, intent);
 		if (!state) return result("recovery-required");
-		if (!(await append({ action: tail.action, kind: "accepted", operationId: randomUUID(), state: null })))
-			return result("pending");
-		current = await readEvents(root, plan.binding, true);
-		tail = current.events.at(-1);
-		if (tail?.kind !== "accepted") return result("recovery-required");
-		await append({ action: tail.action, kind: "settled", operationId: tail.operationId, state });
-		current = await readEvents(root, plan.binding, true);
-		tail = current.events.at(-1);
-		if (tail?.kind !== "settled" || tail.state !== state) return result("recovery-required");
+		const recoveredAction = tail.action;
+		const recoveredOperationId = randomUUID();
+		const accepted = await append({
+			action: recoveredAction,
+			kind: "accepted",
+			operationId: recoveredOperationId,
+			state: null,
+		});
+		if (!accepted) return result("pending");
+		const settled = await append({
+			action: recoveredAction,
+			kind: "settled",
+			operationId: recoveredOperationId,
+			state,
+		});
+		if (!settled || settled.kind !== "settled" || settled.state !== state) return result("recovery-required");
+		tail = settled;
 	}
 	if (tail?.kind === "accepted") {
 		signal.throwIfAborted();
@@ -1003,11 +1016,6 @@ export async function reconcileCodingMachine(
 				signal,
 			);
 		} catch (error) {
-			// LXD keeps a finished operation only briefly. A stop or delete it no
-			// longer knows is settled from the VM itself: stopped (or gone) is the
-			// effect, still running (or still there) is its absence. A disposable
-			// VM's create or start is settled the same way, and a rebuild as failed
-			// on a stopped VM. Anything else stays unknown.
 			if (
 				(tail.action !== "stop" && tail.action !== "delete" && tail.action !== "rebuild" && !plan.disposable) ||
 				!(error instanceof Error) ||
@@ -1023,10 +1031,9 @@ export async function reconcileCodingMachine(
 		signal.throwIfAborted();
 		if (state === "pending") return { ...result("pending"), pendingOperationId: tail.operationId as string };
 		if (state !== "succeeded" && state !== "failed") return result("recovery-required");
-		await append({ action: tail.action, kind: "settled", operationId: tail.operationId, state });
-		current = await readEvents(root, plan.binding, plan.disposable === true, plan.selfStops === true);
-		tail = current.events.at(-1);
-		if (tail?.kind !== "settled" || tail.state !== state) return result("recovery-required");
+		const settled = await append({ action: tail.action, kind: "settled", operationId: tail.operationId, state });
+		if (!settled || settled.kind !== "settled" || settled.state !== state) return result("recovery-required");
+		tail = settled;
 	}
 	if (
 		tail?.state === "failed" &&
@@ -1216,7 +1223,9 @@ export async function reconcileCodingMachine(
 	// chooses one winner across processes. A crash after claiming is unknown.
 	signal = await authorize(action === "rebuild" ? "rebuild" : intent);
 	const dispatched = { segment: current.segment, sequence: current.events.length };
-	if (!(await append({ action, kind: "dispatch", operationId: null, state: null }))) return result("pending");
+	const dispatchedEvent = await append({ action, kind: "dispatch", operationId: null, state: null });
+	if (!dispatchedEvent) return result("pending");
+	tail = dispatchedEvent;
 	let operationId: string;
 	try {
 		signal.throwIfAborted();
@@ -1224,20 +1233,36 @@ export async function reconcileCodingMachine(
 			const claimed = await options.claimStandby(plan.project, request, signal);
 			if (claimed) {
 				if (!UUID_PATTERN.test(claimed.operationId)) throw new Error("CODING_MACHINE_OPERATION_UNBOUND");
-				current = await readEvents(root, plan.binding, plan.disposable === true, plan.selfStops === true);
-				tail = current.events.at(-1);
 				if (tail?.kind !== "dispatch" || tail.action !== "create")
 					throw new Error("CODING_MACHINE_JOURNAL_CONFLICT");
-				await append({ action: "create", kind: "accepted", operationId: claimed.operationId, state: null });
-				current = await readEvents(root, plan.binding, plan.disposable === true, plan.selfStops === true);
-				await append({
+				const standbyAccepted = await append({
+					action: "create",
+					kind: "accepted",
+					operationId: claimed.operationId,
+					state: null,
+				});
+				if (!standbyAccepted) throw new Error("CODING_MACHINE_JOURNAL_CONFLICT");
+				const standbySettled = await append({
 					action: "create",
 					kind: "settled",
 					operationId: claimed.operationId,
 					state: "succeeded",
 				});
+				if (!standbySettled) throw new Error("CODING_MACHINE_JOURNAL_CONFLICT");
+				tail = standbySettled;
 				options.signal.throwIfAborted();
-				return result("pending");
+				if (options.starting) {
+					const afterCreate = await options.starting(claimed.operationId, options.signal, "create");
+					options.signal.throwIfAborted();
+					if (afterCreate === "rebuild") return result("pending");
+				}
+				action = "start";
+				signal = await authorize("run");
+				dispatched.segment = current.segment;
+				dispatched.sequence = current.events.length;
+				const startDispatched = await append({ action: "start", kind: "dispatch", operationId: null, state: null });
+				if (!startDispatched) return result("pending");
+				tail = startDispatched;
 			}
 		}
 		const reference = await options.client.submitInstanceOperation(
@@ -1259,19 +1284,14 @@ export async function reconcileCodingMachine(
 			throw new Error("CODING_MACHINE_OPERATION_UNBOUND");
 		operationId = reference.operationId;
 	} catch (error) {
-		// The dispatch stays the journal's tail, its outcome unknown. What the submission threw, and what LXD answered if
-		// it did, is written down next to the journal for whoever settles it; LXD's status also goes with the result. A
-		// record that could not be written changes nothing else.
 		await recordDispatchError(root, dispatched.segment, dispatched.sequence, action, error).catch(() => undefined);
 		return error instanceof LxdSubmissionRefused
 			? { ...result("recovery-required"), lxdStatus: error.status }
 			: result("recovery-required");
 	}
-	// Preserve operation custody even if authority loss follows LXD acceptance.
-	current = await readEvents(root, plan.binding, plan.disposable === true, plan.selfStops === true);
-	tail = current.events.at(-1);
 	if (tail?.kind !== "dispatch" || tail.action !== action) throw new Error("CODING_MACHINE_JOURNAL_CONFLICT");
-	await append({ action, kind: "accepted", operationId, state: null });
+	if (!(await append({ action, kind: "accepted", operationId, state: null })))
+		throw new Error("CODING_MACHINE_JOURNAL_CONFLICT");
 	options.signal.throwIfAborted();
 	return { ...result("pending"), pendingOperationId: operationId };
 }

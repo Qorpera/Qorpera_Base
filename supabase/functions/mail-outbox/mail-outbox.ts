@@ -670,11 +670,18 @@ export async function handleMailOutbox(request: Request, outbox: MailOutbox): Pr
 		return json({ error: "The mail claim failed" }, 503);
 	}
 	let rejected = 0;
-	for (const job of claim.rejected) {
-		try {
-			await store.fail(job.mailId, job.leaseId, job.message, false);
-			rejected += 1;
-		} catch {}
+	if (claim.rejected.length > 0) {
+		const settled = await Promise.all(
+			claim.rejected.map(async (job) => {
+				try {
+					await store.fail(job.mailId, job.leaseId, job.message, false);
+					return 1;
+				} catch {
+					return 0;
+				}
+			}),
+		);
+		for (const count of settled) rejected += count;
 	}
 	const pace = outbox.pace ?? PACE_MS;
 	const sleep = outbox.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
@@ -723,7 +730,7 @@ export async function handleMailOutbox(request: Request, outbox: MailOutbox): Pr
 				} else {
 					const results = new Array<string[]>(job.attachments.length);
 					let nextAttachment = 0;
-					const workers = Math.min(4, job.attachments.length);
+					const workers = Math.min(8, job.attachments.length);
 					await Promise.all(
 						Array.from({ length: workers }, async () => {
 							while (nextAttachment < job.attachments.length) {
@@ -792,18 +799,20 @@ export async function handleMailOutbox(request: Request, outbox: MailOutbox): Pr
 			const job = jobs[index]!;
 			if (now() >= deadline) {
 				if (store.releaseUnsubscribe) {
-					for (const remaining of jobs.slice(index)) {
-						try {
-							await store.releaseUnsubscribe(remaining.unsubscribeId, remaining.leaseId);
-						} catch {}
-					}
+					await Promise.all(
+						jobs.slice(index).map(async (remaining) => {
+							try {
+								await store.releaseUnsubscribe!(remaining.unsubscribeId, remaining.leaseId);
+							} catch {}
+						}),
+					);
 				}
 				break;
 			}
 			try {
 				await sendOneClickUnsubscribe(job.url, { fetchImpl, resolveHost });
 				await store.completeUnsubscribe(job.unsubscribeId, job.leaseId);
-				counts.unsubscribed += 1;
+				counts.unsubscribed! += 1;
 			} catch (error) {
 				const failure =
 					error instanceof MailSendError
@@ -812,7 +821,7 @@ export async function handleMailOutbox(request: Request, outbox: MailOutbox): Pr
 				try {
 					await store.failUnsubscribe(job.unsubscribeId, job.leaseId, failure.message, failure.retryable);
 				} catch {}
-				counts.unsubscribeFailed += 1;
+				counts.unsubscribeFailed! += 1;
 			}
 		}
 	}

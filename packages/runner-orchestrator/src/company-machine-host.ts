@@ -38,6 +38,7 @@ import {
 } from "./company-machine.ts";
 import { type CompanyMachineDiskPlacement, CompanyMachineDiskReader } from "./company-machine-disk.ts";
 import { COMPANY_MACHINE_DESKTOP_FIGURE, companyMachineDesktopFigure } from "./company-machine-figure.ts";
+import type { CompanyMachineStandbyPool } from "./company-machine-standby-pool.ts";
 import {
 	COMPANY_MACHINE_DESKTOP_VIEW,
 	COMPANY_MACHINE_DESKTOP_VIEW_PROGRAM,
@@ -56,6 +57,7 @@ import type {
 } from "./lxd-client.ts";
 import { checkDirectory, code } from "./lxd-office-journal-files.ts";
 import { LINE_PIPE_BYTES, LinePipe, sftpBytes, sftpLines } from "./machine-exec-server.ts";
+import { MachineGuestDaemonPool } from "./machine-guest-daemon.ts";
 import { type HomeFolderSession, HomeOutputGate, parseHomeFolderAnswer } from "./machine-home-folder.ts";
 
 async function awaitRaceAbort(promise: Promise<unknown>, signal: AbortSignal): Promise<void> {
@@ -861,11 +863,9 @@ const LOG_LIMIT_BYTES = 67108864;
  * before it is bounded only by its caller's own signal (a start's 300 s, a stop's 120 s). */
 const STORAGE_TASK_MS = 5000;
 /** Between passes, how often the guests still starting are asked whether they are up (#lookAtStarting). */
-const STARTING_LOOK_MS = 1000;
+const STARTING_LOOK_MS = 200;
 /** One look at a starting guest answers within this, or counts as not yet. */
 const STARTING_LOOK_LIMIT_MS = 5000;
-/** A boot that reached these runs commands: systemd's basic system is up (sockets too, so a first `docker` waits for its
- * daemon instead of failing) and the network answers. */
 const BOOT_USABLE = ["/usr/bin/systemctl", "is-active", "--quiet", "basic.target", "network-online.target"];
 /** How long a new boot waits to be usable, counted from when its agent first answered, before it is marked running all the
  * same (a boot that never gets there runs as it always did). */
@@ -879,9 +879,9 @@ const DESKTOP_WORD_TRIES = 3;
 /** How often a starting boot's looks may ask for a pass. */
 const STARTING_WAKES = 3;
 /** The least time between passes, however many wakes come. */
-const PASS_FLOOR_MS = 1000;
+const PASS_FLOOR_MS = 200;
 /** The most time between passes. */
-export const COMPANY_MACHINE_PASS_EVERY_MS = 10000;
+export const COMPANY_MACHINE_PASS_EVERY_MS = 2000;
 /** How often a pass reads its storage pool's real use for the kernel (20260930757000), at most: the kernel decides on a
  * report for 2 minutes, then on the paper budget. */
 export const COMPANY_MACHINE_DISK_REPORT_EVERY_MS = 30000;
@@ -889,7 +889,7 @@ export const COMPANY_MACHINE_DISK_REPORT_EVERY_MS = 30000;
  * call): it runs beside the passes and never holds up admission. */
 const DISK_REPORT_MS = 20000;
 /** How long a pass waits for its placements' steps by default. */
-const PASS_HOLD_MS = 2000;
+const PASS_HOLD_MS = 500;
 
 /** Why a boot whose folder ended (6d-2) has no /company, by the cause its ending keeps (#endings). */
 const FOLDER_ENDED: Readonly<Record<string, string>> = Object.freeze({
@@ -1038,6 +1038,7 @@ export interface CompanyMachineHostOptions {
 	streamReleaseCacheMs?: number;
 	/** The clock a desktop's busy grace and the disk report's 30 s are counted on (default Date.now): the tests' own. */
 	now?: () => number;
+	standbyPool?: CompanyMachineStandbyPool;
 }
 
 /** One placement of a machine as SQL lists it for this executor
@@ -1741,6 +1742,7 @@ export class LxdCompanyMachineHost {
 	readonly #homeSftps = new Map<string, string>();
 	// WHY: Skip re-reading and rehashing the immutable 50 KiB guest helper on every 10s heartbeat while bootId is unchanged.
 	readonly #verifiedHelpers = new Map<string, { readonly bootId: string; readonly sha256: string }>();
+	readonly #daemon: MachineGuestDaemonPool;
 	readonly #generation = Math.floor(Date.now() / 1000);
 	constructor(options: CompanyMachineHostOptions) {
 		if (
@@ -1767,6 +1769,12 @@ export class LxdCompanyMachineHost {
 				...(options.now ? { now: options.now } : {}),
 			});
 		if (options.journalRoot !== this.#storage.controlPath) throw new Error("COMPANY_MACHINE_JOURNAL_NOT_ON_NAS");
+		this.#daemon = new MachineGuestDaemonPool({
+			client: client as LxdInstanceExecPipeClient,
+			helperPath: PATHS.helper,
+			connectTimeoutMs: 2500,
+			onEvent: () => this.wake(),
+		});
 		this.#options = Object.freeze({ ...options });
 	}
 
@@ -1908,6 +1916,12 @@ export class LxdCompanyMachineHost {
 						authorize,
 						signal: checked,
 						plug: this.#options.agentPlug,
+						...(desiredState === "running" && this.#options.standbyPool
+							? {
+									claimStandby: (project, request, claimSignal) =>
+										this.#options.standbyPool!.claimStandby(project, request, claimSignal),
+								}
+							: {}),
 					});
 				} catch (error) {
 					if (refused) return "not-now";
@@ -1928,6 +1942,12 @@ export class LxdCompanyMachineHost {
 				if (result.state === "recovery-required") throw new Error("COMPANY_MACHINE_RECOVERY_REQUIRED");
 				if (desiredState === "running" && result.state !== "running")
 					throw new Error("COMPANY_MACHINE_RECOVERY_REQUIRED");
+				if (desiredState === "running" && e.bootId === null) {
+					this.#daemon.reset(plan.project, plan.name);
+				}
+				if (desiredState === "stopped" || desiredState === "deleted") {
+					this.#daemon.reset(plan.project, plan.name);
+				}
 				if (desiredState === "stopped" && result.state !== "stopped" && result.state !== "absent")
 					throw new Error("COMPANY_MACHINE_RECOVERY_REQUIRED");
 				if (desiredState === "deleted" && result.state !== "deleted" && result.state !== "absent")
@@ -1949,6 +1969,20 @@ export class LxdCompanyMachineHost {
 	 * back (LXD's exec failed, the helper could not write its reply, or the file could not be read). */
 	async #ask(e: CompanyMachineEntry, args: readonly string[], signal: AbortSignal): Promise<Buffer> {
 		const plan = this.#plan(e);
+		if (this.#daemon.supported && args.length > 0) {
+			try {
+				const result = await this.#daemon.request(
+					plan.project,
+					plan.name,
+					{ op: args[0]!, args: args.slice(1) },
+					signal,
+				);
+				return Buffer.from(JSON.stringify(result), "utf8");
+			} catch (error) {
+				if (signal.aborted) throw error;
+				this.#daemon.evict(plan.project, plan.name);
+			}
+		}
 		const nonce = randomUUID();
 		await this.#options.client.execInstance(
 			plan.project,
@@ -2508,21 +2542,40 @@ export class LxdCompanyMachineHost {
 		signal: AbortSignal,
 	): Promise<"mounted" | "closed" | "unanswered"> {
 		const plan = this.#plan(e);
-		const nonce = randomUUID();
-		const client = this.#options.client as LxdInstanceExecStreamClient;
-		await client.execInstanceStream(
-			plan.project,
-			plan.name,
-			{
-				command: ["/usr/bin/node", PATHS.helper, nonce, "folder-mount"],
-				stdin: Buffer.from(JSON.stringify({ environmentId: e.binding.environmentId, ...view })),
-				maxStdoutBytes: 65536,
-				maxStderrBytes: 65536,
-				timeoutMs: FOLDER_MOUNT_MS,
-			},
-			signal,
-		);
-		const answer = guestAnswer(await this.#reply(plan, nonce, signal));
+		const payload = JSON.stringify({ environmentId: e.binding.environmentId, ...view });
+		let answer: Record<string, unknown> | undefined;
+		if (this.#daemon.supported) {
+			try {
+				const daemonResult = await this.#daemon.request(
+					plan.project,
+					plan.name,
+					{ op: "folder-mount", args: [], stdin: payload },
+					signal,
+					FOLDER_MOUNT_MS,
+				);
+				if (isRecord(daemonResult)) answer = daemonResult;
+			} catch (error) {
+				if (signal.aborted) throw error;
+				this.#daemon.evict(plan.project, plan.name);
+			}
+		}
+		if (!answer) {
+			const nonce = randomUUID();
+			const client = this.#options.client as LxdInstanceExecStreamClient;
+			await client.execInstanceStream(
+				plan.project,
+				plan.name,
+				{
+					command: ["/usr/bin/node", PATHS.helper, nonce, "folder-mount"],
+					stdin: Buffer.from(payload),
+					maxStdoutBytes: 65536,
+					maxStderrBytes: 65536,
+					timeoutMs: FOLDER_MOUNT_MS,
+				},
+				signal,
+			);
+			answer = guestAnswer(await this.#reply(plan, nonce, signal));
+		}
 		if (
 			answer.schema !== "qorpera.machine-guest-folder/v1" ||
 			answer.viewId !== view.viewId ||
@@ -5014,8 +5067,6 @@ export class LxdCompanyMachineHost {
 		const nonce = randomUUID();
 		const folder = this.#options.folder;
 		let args: string[];
-		// The boot a start on a machine with a folder was let in on, which its guest checks at the start's exec.
-		let on: string | undefined;
 		if (request.action === "start") {
 			if (request.inputSha256 !== authority.inputSha256) throw new Error("COMPANY_MACHINE_COMMAND_INVALID");
 			// A machine with a folder starts a command only once its boot's folder settled, and with its window open: what
@@ -5053,28 +5104,78 @@ export class LxdCompanyMachineHost {
 				// Opened again each pass until the command ends (#reopen).
 				boot.windows.set(commandId, window);
 			}
-			fenced();
-			await this.#options.client.pushInstanceFile(
-				machine.project,
-				name,
-				`${PATHS.state}/inbox/${commandId}.json`,
-				JSON.stringify({
-					schema: "qorpera.machine-command-request/v1",
-					machineId: machine.machineId,
-					commandId,
-					inputSha256: request.inputSha256,
-					command: request.command,
-					timeoutMs: request.timeoutMs,
-				}),
-				0o400,
-				signal,
-			);
-			fenced();
-			on = boot?.bootId;
+			let startInboxPayload: string | undefined;
+			const startPayload = () => {
+				if (startInboxPayload === undefined) {
+					startInboxPayload = JSON.stringify({
+						schema: "qorpera.machine-command-request/v1",
+						machineId: machine.machineId,
+						commandId,
+						inputSha256: request.inputSha256,
+						command: request.command,
+						timeoutMs: request.timeoutMs,
+					});
+				}
+				return startInboxPayload;
+			};
+			const on = boot?.bootId;
 			args = ["start", commandId];
+			fenced();
+			let value: Record<string, unknown> | undefined;
+			if (this.#daemon.supported) {
+				try {
+					const daemonResult = await this.#daemon.request(
+						machine.project,
+						name,
+						{
+							op: "start",
+							args: [commandId],
+							stdin: startPayload(),
+							waitMs: 1500,
+							...(on ? { expectedBootId: on } : {}),
+						},
+						signal,
+					);
+					if (isRecord(daemonResult)) value = daemonResult;
+				} catch (error) {
+					if (signal.aborted) throw error;
+					this.#daemon.evict(machine.project, name);
+					if (error instanceof Error && error.message === "MACHINE_GUEST_BOOT_CHANGED") throw error;
+				}
+			}
+			if (!value) {
+				fenced();
+				await this.#options.client.pushInstanceFile(
+					machine.project,
+					name,
+					`${PATHS.state}/inbox/${commandId}.json`,
+					startPayload(),
+					0o400,
+					signal,
+				);
+				fenced();
+				const helper = ["/usr/bin/node", PATHS.helper, nonce, ...args];
+				await this.#options.client.execInstance(
+					machine.project,
+					name,
+					on ? ["/bin/sh", "-c", ON_BOOT, on, ...helper] : helper,
+					signal,
+				);
+				const file = await this.#options.client.readInstanceFile(
+					machine.project,
+					name,
+					`${PATHS.runtime}/replies/${nonce}.json`,
+					65536,
+					signal,
+				);
+				value = JSON.parse(new TextDecoder("utf8", { fatal: true }).decode(file.content)) as Record<
+					string,
+					unknown
+				>;
+			}
+			return this.#interpretCommandValue(authority, request, machine, commandId, value, folder, signal);
 		} else if (request.action === "cancel") args = ["cancel", commandId];
 		else {
-			// The guest is asked for no more than its helper said it takes; a smaller page answers the read as well.
 			const limit = String(
 				Math.min(
 					request.read.limit ?? 4096,
@@ -5087,26 +5188,41 @@ export class LxdCompanyMachineHost {
 				...(request.read.tail ? ["tail", limit] : [String(request.read.offset ?? 0), limit]),
 			];
 		}
-		const helper = ["/usr/bin/node", PATHS.helper, nonce, ...args];
-		// A start that crosses its guest's restart (it was let in before, and reaches the next boot) fails in the guest's
-		// shell, and nothing starts (ON_BOOT).
-		await this.#options.client.execInstance(
-			machine.project,
-			name,
-			on ? ["/bin/sh", "-c", ON_BOOT, on, ...helper] : helper,
-			signal,
-		);
-		const file = await this.#options.client.readInstanceFile(
-			machine.project,
-			name,
-			`${PATHS.runtime}/replies/${nonce}.json`,
-			65536,
-			signal,
-		);
-		const value = JSON.parse(new TextDecoder("utf8", { fatal: true }).decode(file.content)) as Record<
-			string,
-			unknown
-		>;
+		let value: Record<string, unknown> | undefined;
+		if (this.#daemon.supported) {
+			try {
+				const op = request.action;
+				const opArgs = args.slice(1);
+				const daemonResult = await this.#daemon.request(machine.project, name, { op, args: opArgs }, signal);
+				if (isRecord(daemonResult)) value = daemonResult;
+			} catch (error) {
+				if (signal.aborted) throw error;
+				this.#daemon.evict(machine.project, name);
+			}
+		}
+		if (!value) {
+			const helper = ["/usr/bin/node", PATHS.helper, nonce, ...args];
+			await this.#options.client.execInstance(machine.project, name, helper, signal);
+			const file = await this.#options.client.readInstanceFile(
+				machine.project,
+				name,
+				`${PATHS.runtime}/replies/${nonce}.json`,
+				65536,
+				signal,
+			);
+			value = JSON.parse(new TextDecoder("utf8", { fatal: true }).decode(file.content)) as Record<string, unknown>;
+		}
+		return this.#interpretCommandValue(authority, request, machine, commandId, value, folder, signal);
+	}
+	async #interpretCommandValue(
+		authority: CompanyMachineCommandAuthority,
+		request: CompanyMachineCommand,
+		machine: { readonly machineId: string; readonly project: string },
+		commandId: string,
+		value: Record<string, unknown>,
+		folder: FolderControl | undefined,
+		signal: AbortSignal,
+	): Promise<CloudMachineCommandReceipt> {
 		if (value?.schema === "qorpera.machine-guest-refusal/v1")
 			throw new Error(
 				typeof value.code === "string" && /^[A-Z][A-Z0-9_:]{2,120}$/.test(value.code)
@@ -5123,22 +5239,12 @@ export class LxdCompanyMachineHost {
 		)
 			throw new Error("COMPANY_MACHINE_COMMAND_INVALID");
 		if (!folder) return receipt;
-		// What the command printed, and how it ended, leave only once every read the machine was served is released
-		// (F3 6d): a boundary first. A start, whose wait took most of the gateway's time, holds them for the next read,
-		// and a command still running with nothing printed has nothing to let out. Nothing leaves a boot whose folder
-		// ended (6d-2), whatever a boundary answers (a crashed service's successor releases reads it never served) and
-		// whatever came of its folder: its guest may still run, its reboot not taken yet. A boot can end while its guest
-		// answers or the boundary is out, so it is checked after each. Only a boot without /company (none) skips the
-		// boundary. Then the run that gets the output takes in the reads of the machine's views (6d-3b, "Reads" rule 3),
-		// on a boot without /company too: the disk keeps what any boot of it was served. Each receipt says why what it
-		// holds back is held (6e-2a, #told).
 		const f = this.#folders.get(authority.placementId);
 		const boot = f?.bootId === authority.bootId ? f : undefined;
 		const at = (request.action === "read" && !request.read.tail && request.read.offset) || 0;
 		const holding = (heldBack?: string) => this.#told(authority, boot, held(receipt, at), heldBack, false);
 		const already = this.#heldAlready(authority, boot);
 		if (already !== undefined) return holding(already);
-		if (request.action === "start" && boot?.state !== "none") return holding(HELD.start);
 		if (receipt.state === "running" && receipt.log.totalBytes === 0) return holding();
 		const heldBack = await this.#release(folder, authority, boot, BOUNDARY_MS, signal);
 		return heldBack === undefined ? this.#told(authority, boot, receipt, undefined, true) : holding(heldBack);
@@ -5509,6 +5615,24 @@ export class LxdCompanyMachineHost {
 		signal: AbortSignal,
 	): Promise<Record<string, unknown>> {
 		const name = lxdCompanyMachineName(placementId);
+		if (this.#daemon.supported && commandArgs.length > 0) {
+			try {
+				const daemonResult = await this.#daemon.request(
+					this.#policy.project,
+					name,
+					{
+						op: commandArgs[0]!,
+						args: commandArgs.slice(1),
+						...(inboxPayload !== null ? { stdin: JSON.stringify(inboxPayload) } : {}),
+					},
+					signal,
+				);
+				if (isRecord(daemonResult)) return daemonResult;
+			} catch (error) {
+				if (signal.aborted) throw error;
+				this.#daemon.evict(this.#policy.project, name);
+			}
+		}
 		const nonce = randomUUID();
 		const args = [...commandArgs];
 		if (inboxPayload !== null) {
@@ -5561,7 +5685,7 @@ export class LxdCompanyMachineHost {
 			if (typeof authority.bootId === "string" && f?.bootId === authority.bootId && f.state !== "pending") return f;
 			if (typeof authority.bootId !== "string" || Date.now() >= deadline)
 				throw new Error("COMPANY_MACHINE_FOLDER_UNANSWERED");
-			await setTimeout(200, undefined, { signal });
+			await setTimeout(25, undefined, { signal });
 		}
 	}
 }

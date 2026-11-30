@@ -1,0 +1,43 @@
+# 04 — Coding Work, Code Host & Git Metrics
+
+Covers `deploy/coding-machine`, `deploy/coding-worker`, `deploy/code-host`, `deploy/claude-box`, `packages/runner-orchestrator/src/coding-*` & `code-*`, and `packages/contracts/src/cloud-code-checks.ts`.
+
+## 1. Coding VM, Executor, Standby Pools & Snapshots
+
+| Metric / Knob | Value / Limit | Dimension | Source |
+| --- | --- | --- | --- |
+| Coding VM cold boot & pre-fix turn timeout rate | Cold boot **~62 s**; pre-fix (10 Nov) **1 in 6** turns timed out as `"executor stopped responding"` | Speed / Reliability | `deploy/coding-machine/README.md:129`, `coding-executor.ts:235` |
+| `qorpera-coding-executor.service` caps & pools | `MemoryMax=4G`, `CPUQuota=400%`, `TasksMax=1024`, `LimitNOFILE=16384`, `TimeoutStopSec=75s`; `CODING_OBSERVE_CONCURRENCY = 4`, `HOUSEKEEP_CONCURRENCY = 4`, `KEPT_COMMAND_CACHE = 4096` | Capacity | `deploy/coding-worker/qorpera-coding-executor.service:46-70`, `coding-executor-host.ts:210-211,1893-1894` |
+| Coding executor poll & housekeeping cadences | Claim `2 s`, keep `10 s` (`KEEP_MACHINE = 15 s`), housekeep `30 s`, deletions `60 s`, codeCare `300 s`, codeRequests `5 s` (`1 s` if Realtime down), codeRecords/Sites `60 s`, surfaceCodeHost `50/250..2000 ms`, `ARCHIVE_SCAN = 10 min`; `POLL_BACKOFF_MS = [100, 200, 500]` | Speed | `deploy/coding-worker/executor.ts:1073-1247`, `coding-executor-host.ts:210` |
+| Node load admission thresholds | `CPU_FULL_PERCENT = 85%`, `MEMORY_FULL_PERCENT = 80%`, `MEMINFO_AVAILABLE_MIN = 15%`, `CPU_HYSTERESIS_SAMPLES = 3` | Reliability / Capacity | `packages/runner-orchestrator/src/coding-executor-host.ts:568-574` |
+| Coding VM sleep, archive & retirement budgets | `machine_sleep_after = 600 s` (`60..86400`), `session_archive_after = 30 d`, code-care cleanup `7 d` after archive (`24 h` surface); `CLEANUP_STOP_BUDGET = 45 s`, `VM_STOP_BUDGET = 30 s`, `VM_QUIESCE = 8 s`, `SESSION_QUIESCE = 20 s`, `LEASE = 60 s` (`30..300`), retry `[2, 4, 8] s`, `SUMMARY_BYTES = 4000` | Capacity / Reliability | `coding-executor.ts:24-35,180`, `20260924220000:119`, `20260928187000:67`, `20260930928000:411-420` |
+| Journal & quarantine limits (`coding-machine.ts`) | `MAX_EVENTS = 384` (+3 stop), `MAX_FAILED_ATTEMPTS = 3`, `DISPATCH_SETTLE = 10 min`, `MAX_OUTSIDE_STOPS = 3 / 1 h`; VM bounds `<= 64` CPUs, `<= 1 TiB` RAM, `<= 1 TiB` disk | Reliability / Capacity | `packages/runner-orchestrator/src/coding-machine.ts:35-50,130-132` |
+| Standby pool & setup snapshots | `standbyPoolSize` `0..8` (def `0`), `MAX_FINGERPRINTS = 4`, replenish `5 s`, cleanup `30 s`; snapshots: `1` concurrent/node, build timeout `15 min`, step `10 min`, TTL `7 d` (`5m..90d`), housekeep `5 min`, queue `64`, `readyTimeout = 90 s` | Speed / Capacity | `coding-standby-pool.ts:8-9,89-90`, `coding-snapshots.ts:29-38,328-332`, `deploy/coding-worker/executor.ts:455-466` |
+| Guest agent, cgroups & package caches | `qorpera-coding.slice`: `MemoryHigh=80%`, `MemoryMax=90%`, `MemorySwapMax=0`; per-session `MinMemMax = 512 MiB`, `Headroom = 1024 MiB`, `TasksMax = 512`, `NETWORKS = 16,384`; command page `64 KiB`, ring `8 MiB`, log `1 MiB..1 GiB` (flush `64 KiB / 250 ms`), cmd `<= 16 KiB`; 11 shared package caches `8 GiB / 30 d` + check caches `8 GiB / 30 d` | Capacity / Speed | `packages/runtime/src/cloud-coding-guest-agent.ts:77-100`, `packages/contracts/src/cloud-coding-guest.ts:28-146`, `cloud-coding-command.ts:7-114`, `deploy/coding-worker/qorpera-coding.slice` |
+| Watchdogs, gateway & forwarder | Host watchdog every `5 s` (`45 s` pass, `30 s` LXD stop); guest watchdog every `1 s` (`100 ms` acc); nginx `16384` NOFILE, `4096` conns, `256k` body, `60 s` read (`90 s` WS), `128` keepalive; forwarder `512` max conns | Reliability / Capacity | `deploy/coding-worker/qorpera-coding-host-watchdog.timer`, `qorpera-coding-watchdog.timer`, `coding-gateway-nginx.conf`, `qorpera-coding-forward.socket` |
+
+## 2. Home Channels (Codex & Claude Box), SFTP & Code Checks v2
+
+| Metric / Knob | Value / Limit | Dimension | Source |
+| --- | --- | --- | --- |
+| Home channel LXD I/O & cleanup benchmarks | `3,000` multibyte readdir (`0` U+FFFD), `600 KB` stdout, `20` `echo` RTTs, `1 MiB` x 4 + `8 MiB` stream, `3 MiB` `writeFile+readFile` (4 MiB JSON-RPC over 64 KiB frames); streaming `>= 4` chunks over `>= 3 s`; cleanup `<= 8,000 ms` | Speed / Reliability | `scripts/prove-home-lxd.mjs:404-723` |
+| SFTP / sshfs gate benchmark (200 small files) | `105 s` (`200 ms` spacing) -> `1.8 s` (`0 ms`); `exec` 7-run median asserts `burst4r10 < burst1r10` & `< route + 100 ms`; cleanup `<= 15,000 ms` | Speed / Reliability | `company-machine-host.ts:107-113`, `scripts/prove-home-sftp.mjs:357-489,632-640` |
+| Codex home channel & `HomeOutputGate` | Codex `0.170.0` (`398.4 MB`; legacy `0.147.0` `319 MB`); hash check `60 s`; `SPACING = 200 ms`, `BURST = 4`, `SFTP_SPACING = 0 ms`, `TRIES = 3`, `OUTPUT_WAIT = 16 MiB`, `BOUNDARY = 15 s`, `MAX_CONNECTIONS = 4`, `ANSWER_READ = 262,144` chars | Speed / Reliability | `company-machine-host.ts:103-138`, `coding-executor-host.ts:1512-1519`, `cloud-codex-home.ts:45-117`, `native-codex/linux-x64-artifact.json` |
+| Claude Box & Haiku action reviewer | Claude `2.1.325` (`365.8 MB`, min `2.1.311`), review hook `600 s`, note `64 KiB`, stdout line `16 MiB`, SFTP piece `768 KiB`, warm Haiku reviewer `16` turns / `128 KiB` / `5 min`, `claude-home-shell` `64` conns / `4 MiB` req / `16 MiB` event | Capacity / Speed | `packages/runtime/src/cloud-claude-box.ts:64-1269`, `cloud-claude-home-shell.ts:67-79` |
+| Code Checks v2 (`cloud-code-checks.ts`) | Config `16 KiB`, `<= 20` checks, check `600 s` (`10..1800 s`), preview `180 s` (max `600 s`), critical path `3600 s`, total CPU `7200 s`, parallel `4` (`1..8`), retries `<= 2`, caches `8` (`16` paths, `8` restore keys), env `64`, secrets `64`, failed tests `25`; executor copy `300 s`, cache save `120 s`, site budget `240 s` | Speed / Capacity | `packages/contracts/src/cloud-code-checks.ts:1-40,1043`, `coding-executor-host.ts:1325-1402`, `code-checks.ts:274-342` |
+
+## 3. Code Host, Git Operations, Surface Previews & GitHub Sync
+
+| Metric / Knob | Value / Limit | Dimension | Source |
+| --- | --- | --- | --- |
+| Code-host VM & import/download caps | `git 2.56.0` (no-NIC VM), policy `1..64` CPUs, `1..1024 GiB` RAM, `10..2048 GiB` disk, `limits.instances = 1`; GitHub import `1 GiB` (`2 GiB` store, `20,000` refs, `5,000` wants, `60 m` fetch, `30 m` fsck); file import `256 MiB`; browser download `200 MiB`, `20/day/company`; bundle store `7` kept (`2 GiB` max) | Capacity / Speed | `deploy/code-host/build-code-host-image.sh:130`, `code-host.ts:66-69`, `code-import.ts:47-116`, `code-bundle-store.ts:54-66`, `packages/web/src/cloud/code-downloads.ts:18-21,109` |
+| Code-host internal jobs & Git HTTP | `MAX_BLOB/PACK/LISTING = 256 MiB`, `packSizeLimit = 200m`, ref lock `10 s`; `code-git-http`: `120 s` req, `8 MiB` upload-pack, `64 MiB` receive-pack, `16 MiB` advertise; Git HTTP tokens `20`/member (`1..90 d`, def `30 d`); `manage_code` diff `64 KiB`, show `128 KiB`, query `15 s`, undo `30 s` | Capacity / Reliability | `code-host-jobs.ts:96-148`, `code-git-http.ts:62-66`, `20260930940000:102-170`, `cloud-code-tools.ts:125-131` |
+| GitHub two-way sync & webhooks | `MAX_SYNC_BUNDLE = 128 MiB`, `MAX_SCAN = 32 MiB`, chunk `4 MiB`, PR title `<= 256`, body `<= 20,000`, track sync lease `10 m` | Capacity | `packages/runner-orchestrator/src/code-github-sync.ts:33-47`, `20260930938000:774` |
+| Native Edge vs. legacy site uploads | Native Edge: `10,000` files, `512 MiB` total, `100 MiB`/file, conc `16`, batch `1024` files / `32 MiB`, `30 s` x 3 retries; Legacy/preflight: `500` files, `25 MiB` total, `10 MiB`/file (`code-site-uploads` `8` conc, `88 KiB` part) | Capacity / Speed | `site-blob-upload.ts:7-17,502`, `code-site.ts:18-23`, `code-site-uploads.ts:49-73`, `cloud-code-checks.ts:247-256` |
+| Surface preview code-host & builds | `PREVIEW_WORKSPACES_MAX_KEPT = 8`, `BUILD_PLAN_TTL = 5 m` (`256`), upload conc `6`, company conc `4`, sweep `30 s`, source tar `128 MiB`, preview expiry `24 h` (speculative `1 h`), build stall `10 m`; workbench tracks `32` artifacts (`256 KiB`), `16` steps/checks | Speed / Capacity | `surface-code-host-worker.ts:190-195,790,936`, `surface-preview-workspace.ts:5`, `code-host-sites.ts:881`, `20260930888000:93`, `20260930937000:80-1408` |
+
+## Branch Measured Results (29 Nov 2026)
+
+| Benchmark | Baseline | After | Speedup | Source |
+| --- | --- | --- | --- | --- |
+| `github_get_issue_parallel_vs_sequential` (`5 x 2` REST calls) | `154.54 ms` | `81.45 ms` | **1.90x** (2-call Amdahl ceiling) | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `packages/runtime/src/cloud-connector-github.ts` |

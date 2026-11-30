@@ -52,16 +52,17 @@ async function opened(
 }
 
 describe("two people in one interface session", () => {
-	it("puts the face of the member whose turn runs on the session's figure, only while it works or asks", async () => {
+	it("puts the face of the member whose turn runs on the session's small figure in the rail, only while it works or asks, and never in the panel", async () => {
 		const running = session([], { state: "running", createdByUserId: JONAS, turnRequestedByUserId: SOFIE });
 		const { store, view, drawer } = await opened(running);
-		const face = drawer.querySelector<HTMLElement>(".surface-drawer-head .surface-crew > .surface-crew-turn")!;
-		expect(face.textContent).toBe("SL");
-		expect(face.title).toBe("Sofie's turn");
+		expect(drawer.querySelector(".surface-drawer-head .surface-crew")).toBeNull();
+		expect(drawer.querySelector(".surface-crew-turn")).toBeNull();
 		expect(view.el.querySelector(".surface-bar .surface-crew")).toBeNull();
 		const rail = new SurfaceRail(store, COMPANY, new AbortController().signal);
 		rail.update("website");
-		expect(rail.el.querySelector(".rail-surface-crew .surface-crew-turn")?.textContent).toBe("SL");
+		const face = rail.el.querySelector<HTMLElement>(".rail-surface-crew .surface-crew > .surface-crew-turn")!;
+		expect(face.textContent).toBe("SL");
+		expect(face.title).toBe("Sofie's turn");
 
 		expect(store.turnHolder({ ...running, state: "needs_input" })?.userId).toBe(SOFIE);
 		expect(store.turnHolder({ ...running, state: "ready" })).toBeUndefined();
@@ -70,7 +71,10 @@ describe("two people in one interface session", () => {
 		store.dispose();
 
 		const alone = await opened(running, {}, true);
-		expect(alone.drawer.querySelector(".surface-crew-turn")).toBeNull();
+		const aloneRail = new SurfaceRail(alone.store, COMPANY, new AbortController().signal);
+		aloneRail.update("website");
+		expect(aloneRail.el.querySelector(".rail-surface-crew .surface-crew")).not.toBeNull();
+		expect(aloneRail.el.querySelector(".surface-crew-turn")).toBeNull();
 		alone.view.dispose();
 		alone.store.dispose();
 	});

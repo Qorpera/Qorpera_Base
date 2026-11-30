@@ -248,8 +248,10 @@ export interface RealtimeTopicWakeOptions {
 	readonly ca?: string;
 	readonly heartbeatMs?: number;
 	readonly connectTimeoutMs?: number;
+	readonly joinTimeoutMs?: number;
 	readonly reconnectInitialMs?: number;
 	readonly reconnectMaximumMs?: number;
+	readonly random?: () => number;
 }
 
 export interface RealtimeBroadcastEvent {
@@ -265,11 +267,16 @@ export class RealtimeTopicSubscriber {
 	readonly #ca: string | undefined;
 	readonly #heartbeatMs: number;
 	readonly #connectTimeoutMs: number;
+	readonly #joinTimeoutMs: number;
 	readonly #reconnectInitialMs: number;
 	readonly #reconnectMaximumMs: number;
+	readonly #random: () => number;
 	readonly #topics = new Map<string, Set<(event: RealtimeBroadcastEvent | null) => void>>();
 	readonly #joinRefs = new Map<string, string>();
 	readonly #joined = new Set<string>();
+	readonly #topicTimers = new Map<string, ReturnType<typeof setTimeout>>();
+	readonly #joinTimers = new Map<string, ReturnType<typeof setTimeout>>();
+	readonly #topicAttempts = new Map<string, number>();
 	#socket: WakeWebSocket | undefined;
 	#connecting = false;
 	#stopped = false;
@@ -297,8 +304,10 @@ export class RealtimeTopicSubscriber {
 		this.#ca = options.ca;
 		this.#heartbeatMs = options.heartbeatMs ?? 25_000;
 		this.#connectTimeoutMs = options.connectTimeoutMs ?? 10_000;
+		this.#joinTimeoutMs = options.joinTimeoutMs ?? 10_000;
 		this.#reconnectInitialMs = options.reconnectInitialMs ?? 1_000;
 		this.#reconnectMaximumMs = options.reconnectMaximumMs ?? 30_000;
+		this.#random = options.random ?? Math.random;
 	}
 
 	subscribe(topic: string, listener: (event: RealtimeBroadcastEvent | null) => void): () => void {
@@ -325,6 +334,8 @@ export class RealtimeTopicSubscriber {
 				this.#topics.delete(topic);
 				this.#joined.delete(topic);
 				this.#joinRefs.delete(topic);
+				this.#clearTopicTimers(topic);
+				this.#topicAttempts.delete(topic);
 				if (this.#socket && !this.#socket.closed) this.#leave(topic);
 				if (this.#topics.size === 0) this.#disconnect();
 			}
@@ -340,6 +351,11 @@ export class RealtimeTopicSubscriber {
 	#disconnect(): void {
 		if (this.#timer) clearTimeout(this.#timer);
 		this.#timer = undefined;
+		for (const timer of this.#topicTimers.values()) clearTimeout(timer);
+		this.#topicTimers.clear();
+		for (const timer of this.#joinTimers.values()) clearTimeout(timer);
+		this.#joinTimers.clear();
+		this.#topicAttempts.clear();
 		this.#heartbeatRef = undefined;
 		this.#joined.clear();
 		this.#joinRefs.clear();
@@ -383,8 +399,17 @@ export class RealtimeTopicSubscriber {
 	}
 
 	#join(topic: string): void {
+		this.#clearTopicTimers(topic);
 		const joinRef = this.#nextRef();
 		this.#joinRefs.set(topic, joinRef);
+		const joinTimer = setTimeout(() => {
+			this.#joinTimers.delete(topic);
+			if (this.#stopped || !this.#socket || this.#socket.closed) return;
+			if (this.#joinRefs.get(topic) !== joinRef || this.#joined.has(topic)) return;
+			this.#recoverTopic(topic, false);
+		}, this.#joinTimeoutMs);
+		joinTimer.unref();
+		this.#joinTimers.set(topic, joinTimer);
 		this.#send({
 			topic: `realtime:${topic}`,
 			event: "phx_join",
@@ -435,20 +460,27 @@ export class RealtimeTopicSubscriber {
 		const listeners = this.#topics.get(topic);
 		if (!listeners) return;
 		if (frame.event === "phx_reply" && frame.ref === this.#joinRefs.get(topic)) {
+			const joinTimer = this.#joinTimers.get(topic);
+			if (joinTimer) {
+				clearTimeout(joinTimer);
+				this.#joinTimers.delete(topic);
+			}
 			const status =
 				frame.payload && typeof frame.payload === "object" && !Array.isArray(frame.payload)
 					? (frame.payload as { status?: unknown }).status
 					: undefined;
 			if (status === "ok") {
 				this.#attempt = 0;
+				this.#topicAttempts.delete(topic);
 				this.#joined.add(topic);
 				this.#notify(listeners, null);
+			} else {
+				this.#recoverTopic(topic, true);
 			}
 			return;
 		}
 		if (frame.event === "phx_error" || frame.event === "phx_close") {
-			this.#joined.delete(topic);
-			if (this.#topics.has(topic) && this.#socket && !this.#socket.closed) this.#drop();
+			this.#recoverTopic(topic, true);
 			return;
 		}
 		if (frame.event === "broadcast") {
@@ -478,6 +510,45 @@ export class RealtimeTopicSubscriber {
 		}
 	}
 
+	#clearTopicTimers(topic: string): void {
+		const retryTimer = this.#topicTimers.get(topic);
+		if (retryTimer) {
+			clearTimeout(retryTimer);
+			this.#topicTimers.delete(topic);
+		}
+		const joinTimer = this.#joinTimers.get(topic);
+		if (joinTimer) {
+			clearTimeout(joinTimer);
+			this.#joinTimers.delete(topic);
+		}
+	}
+
+	#recoverTopic(topic: string, notifyDisconnect: boolean): void {
+		if (this.#stopped) return;
+		const listeners = this.#topics.get(topic);
+		if (!listeners) return;
+		const wasJoined = this.#joined.delete(topic);
+		this.#joinRefs.delete(topic);
+		this.#clearTopicTimers(topic);
+		if (notifyDisconnect && wasJoined) this.#notify(listeners, null);
+		if (!this.#socket || this.#socket.closed) return;
+		const attempt = this.#topicAttempts.get(topic) ?? 0;
+		this.#topicAttempts.set(topic, attempt + 1);
+		const timer = setTimeout(() => {
+			this.#topicTimers.delete(topic);
+			if (this.#stopped || !this.#topics.has(topic) || !this.#socket || this.#socket.closed) return;
+			this.#join(topic);
+		}, this.#jitteredDelay(attempt));
+		timer.unref();
+		this.#topicTimers.set(topic, timer);
+	}
+
+	#jitteredDelay(attempt: number): number {
+		const base = Math.min(this.#reconnectMaximumMs, this.#reconnectInitialMs * 2 ** Math.min(attempt, 10));
+		const factor = 0.75 + 0.5 * Math.min(1, Math.max(0, this.#random()));
+		return Math.max(1, Math.round(base * factor));
+	}
+
 	#drop(): void {
 		const hadJoined = this.#joined.size > 0;
 		this.#disconnect();
@@ -489,7 +560,7 @@ export class RealtimeTopicSubscriber {
 
 	#retry(): void {
 		if (this.#stopped || this.#topics.size === 0) return;
-		const delay = Math.min(this.#reconnectMaximumMs, this.#reconnectInitialMs * 2 ** Math.min(this.#attempt, 10));
+		const delay = this.#jitteredDelay(this.#attempt);
 		this.#attempt += 1;
 		this.#schedule(delay, () => {
 			void this.#connect();

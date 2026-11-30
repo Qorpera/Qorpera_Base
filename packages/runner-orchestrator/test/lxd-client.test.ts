@@ -901,7 +901,7 @@ describe("LXD Unix client", () => {
 				command: ["/usr/bin/systemctl", "enable", "--now", "qorpera-lxd-runner-bootstrap.service"],
 				interactive: false,
 				"wait-for-websocket": false,
-				"record-output": true,
+				"record-output": false,
 				user: 0,
 				group: 0,
 			},

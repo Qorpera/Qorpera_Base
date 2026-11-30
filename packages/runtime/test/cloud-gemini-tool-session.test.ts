@@ -1213,7 +1213,7 @@ describe("runCloudGeminiToolSession", () => {
 				expectedCode: "quota_exhausted",
 				expectedDetail: "rate_limited",
 				expectedFailure: "GEMINI_API:QUOTA_EXHAUSTED",
-				expectedAttempts: 3,
+				expectedAttempts: 4,
 			},
 			{
 				status: 503,
@@ -1226,42 +1226,50 @@ describe("runCloudGeminiToolSession", () => {
 				expectedCode: "provider_outage",
 				expectedDetail: "overloaded",
 				expectedFailure: "GEMINI_API:PROVIDER_OUTAGE",
-				expectedAttempts: 3,
+				expectedAttempts: 4,
 			},
 		] as const;
 
-		for (const item of cases) {
-			let attempts = 0;
-			const errorFetch: typeof fetch = async () => {
-				attempts += 1;
-				return new Response(JSON.stringify(item.body), {
-					status: item.status,
-					headers: { "content-type": "application/json" },
-				});
-			};
-			const err = await runCloudGeminiToolSession({
-				boundary: makeBoundary([]),
-				observability,
-				model: "gemini-4-neon",
-				effort: "low",
-				apiKey: CANARY_KEY,
-				apiBaseUrl: "http://127.0.0.1:1",
-				allowLoopback: true,
-				fetch: errorFetch,
-				initialSpendMicrodollars: 0,
-				monthlyCapCents: null,
-				prompt: "Check error classification",
-				signal: AbortSignal.timeout(15_000),
-			}).catch((failure: unknown) => failure);
-			expect(attempts).toBe(item.expectedAttempts);
-			expect(err).toBeInstanceOf(GeminiProviderError);
-			expect(geminiProviderErrorCode(err)).toBe(item.expectedCode);
-			expect(geminiProviderFailureCode(err)).toBe(item.expectedFailure);
-			const diag = geminiProviderDiagnostic(err) ?? "";
-			expect(diag).toContain(`geminiCode=${item.expectedCode}`);
-			if (item.expectedDetail) expect(diag).toContain(`geminiDetail=${item.expectedDetail}`);
-			expect(diag).toContain(`httpStatus=${item.status}`);
-			expect(diag).not.toContain("secret");
+		vi.useFakeTimers();
+		try {
+			for (const item of cases) {
+				let attempts = 0;
+				const controller = new AbortController();
+				const errorFetch: typeof fetch = async () => {
+					attempts += 1;
+					return new Response(JSON.stringify(item.body), {
+						status: item.status,
+						headers: { "content-type": "application/json" },
+					});
+				};
+				const run = runCloudGeminiToolSession({
+					boundary: makeBoundary([]),
+					observability,
+					model: "gemini-4-neon",
+					effort: "low",
+					apiKey: CANARY_KEY,
+					apiBaseUrl: "http://127.0.0.1:1",
+					allowLoopback: true,
+					fetch: errorFetch,
+					initialSpendMicrodollars: 0,
+					monthlyCapCents: null,
+					prompt: "Check error classification",
+					signal: controller.signal,
+				}).catch((failure: unknown) => failure);
+				await vi.advanceTimersByTimeAsync(15_000);
+				const err = await run;
+				expect(attempts).toBe(item.expectedAttempts);
+				expect(err).toBeInstanceOf(GeminiProviderError);
+				expect(geminiProviderErrorCode(err)).toBe(item.expectedCode);
+				expect(geminiProviderFailureCode(err)).toBe(item.expectedFailure);
+				const diag = geminiProviderDiagnostic(err) ?? "";
+				expect(diag).toContain(`geminiCode=${item.expectedCode}`);
+				if (item.expectedDetail) expect(diag).toContain(`geminiDetail=${item.expectedDetail}`);
+				expect(diag).toContain(`httpStatus=${item.status}`);
+				expect(diag).not.toContain("secret");
+			}
+		} finally {
+			vi.useRealTimers();
 		}
 	});
 
@@ -1881,5 +1889,61 @@ describe("runCloudGeminiToolSession", () => {
 			signal: AbortSignal.timeout(10_000),
 		});
 		expect(ungroundedSent).toEqual([{ text: "The staging box is [10.0.0.5]." }]);
+	});
+
+	it("recovers after three consecutive 503 responses using 1s, 3s, and 7s retry waits", async () => {
+		vi.useFakeTimers();
+		try {
+			let attempts = 0;
+			const controller = new AbortController();
+			const run = runCloudGeminiToolSession({
+				boundary: makeBoundary([]),
+				model: "gemini-4-neon",
+				effort: "low",
+				apiKey: CANARY_KEY,
+				apiBaseUrl: "http://127.0.0.1:1",
+				allowLoopback: true,
+				fetch: async () => {
+					attempts += 1;
+					if (attempts <= 3) {
+						return new Response(
+							JSON.stringify({ error: { status: "UNAVAILABLE", message: "Transient overload" } }),
+							{ status: 503, headers: { "content-type": "application/json" } },
+						);
+					}
+					return new Response(
+						JSON.stringify({
+							candidates: [{ content: { role: "model", parts: [{ text: "Recovered after third retry." }] } }],
+							usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 12 },
+						}),
+						{ status: 200, headers: { "content-type": "application/json" } },
+					);
+				},
+				initialSpendMicrodollars: 0,
+				monthlyCapCents: null,
+				prompt: "Survive three transient 503 responses",
+				signal: controller.signal,
+			});
+
+			await vi.advanceTimersByTimeAsync(999);
+			expect(attempts).toBe(1);
+			await vi.advanceTimersByTimeAsync(1);
+			expect(attempts).toBe(2);
+
+			await vi.advanceTimersByTimeAsync(2_999);
+			expect(attempts).toBe(2);
+			await vi.advanceTimersByTimeAsync(1);
+			expect(attempts).toBe(3);
+
+			await vi.advanceTimersByTimeAsync(6_999);
+			expect(attempts).toBe(3);
+			await vi.advanceTimersByTimeAsync(1);
+			expect(attempts).toBe(4);
+
+			const result = await run;
+			expect(result.codexVersion).toBe("gemini-4-neon");
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });

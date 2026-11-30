@@ -1,5 +1,7 @@
+import { POSTGRES_UUID_PATTERN, SHA256_HEX_PATTERN } from "@qorpera/contracts";
 import type { Cloud } from "./client.ts";
 import { array, boundedInteger, CloudShapeError, cloudRecord, cloudUuid, timestamp } from "./parse.ts";
+import { SESSION_IMAGE_TYPES } from "./session-attachments.ts";
 
 /* Members of a company message each other (supabase/CLIENT-CONTRACT.md "Member chats", migration
  * 20260930715000_member_messages): one chat per pair of members per company. The list says, per other member, what
@@ -16,6 +18,25 @@ export const MEMBER_CHAT_PAGE = 50;
 /** The most messages one read gives, as the cloud bounds it. */
 export const MEMBER_CHAT_READ_MAX = 200;
 
+export const MEMBER_CHAT_IMAGE_BUCKET = "qorpera-member-chat-images";
+export const MEMBER_CHAT_IMAGE_MAX_COUNT = 5;
+export const MEMBER_CHAT_IMAGE_MAX_BYTES = 8 * 1024 * 1024;
+
+export type MemberChatImageExtension = "png" | "jpg" | "gif" | "webp";
+
+export interface MemberMessageImage {
+	readonly objectName: string;
+	readonly sha256: string;
+	readonly bytes: number;
+	readonly mediaType: string;
+}
+
+export interface MemberMessageImageInput {
+	readonly sha256: string;
+	readonly bytes: number;
+	readonly mediaType: string;
+}
+
 export interface MemberMessage {
 	readonly id: string;
 	/** Its place in the chat: later messages have higher ones. */
@@ -24,9 +45,41 @@ export interface MemberMessage {
 	readonly createdAt: string;
 	/** Its words; none once its author took it back. */
 	readonly text?: string;
+	readonly images?: readonly MemberMessageImage[];
 	readonly deleted?: true;
 	/** On a message the reading member wrote: the id they sent it with. Never on the other member's. */
 	readonly clientMessageId?: string;
+}
+
+const IMAGE_OBJECT_NAME = new RegExp(
+	`^(${POSTGRES_UUID_PATTERN.source.slice(1, -1)})/${POSTGRES_UUID_PATTERN.source.slice(1, -1)}/${POSTGRES_UUID_PATTERN.source.slice(1, -1)}/(${SHA256_HEX_PATTERN.source.slice(1, -1)})\\.(png|jpg|gif|webp)$`,
+);
+
+export function memberChatImageExtension(mediaType: string): MemberChatImageExtension | null {
+	if (mediaType === "image/png") return "png";
+	if (mediaType === "image/jpeg") return "jpg";
+	if (mediaType === "image/gif") return "gif";
+	if (mediaType === "image/webp") return "webp";
+	return null;
+}
+
+export function memberChatImageName(
+	profileId: string,
+	authorUserId: string,
+	clientMessageId: string,
+	sha256: string,
+	mediaType: string,
+): string {
+	const extension = memberChatImageExtension(mediaType);
+	if (!extension) throw new Error("Invalid chat image type.");
+	const name = `${profileId.toLowerCase()}/${authorUserId.toLowerCase()}/${clientMessageId.toLowerCase()}/${sha256.toLowerCase()}.${extension}`;
+	if (!IMAGE_OBJECT_NAME.test(name)) throw new Error("Invalid chat image name.");
+	return name;
+}
+
+export function isMemberChatImageName(value: string, profileId?: string): boolean {
+	const match = IMAGE_OBJECT_NAME.exec(value);
+	return Boolean(match) && (profileId === undefined || match![1] === profileId.toLowerCase());
 }
 
 /** Where a member keeps a contact in their own rail: the Members group, the pinned row, what is in no section, or a
@@ -91,6 +144,44 @@ export interface MemberChatPage {
 
 const SEQ_MAX = Number.MAX_SAFE_INTEGER;
 
+function parseImages(value: unknown): MemberMessageImage[] | undefined {
+	if (value === undefined || value === null) return undefined;
+	const items = array(value, "member message images");
+	if (!items.length || items.length > MEMBER_CHAT_IMAGE_MAX_COUNT) {
+		throw new CloudShapeError("member message images");
+	}
+	const seen = new Set<string>();
+	let totalBytes = 0;
+	const images = items.map((entry): MemberMessageImage => {
+		const item = cloudRecord(entry, "member message image");
+		if (typeof item.objectName !== "string") throw new CloudShapeError("member message image");
+		const match = IMAGE_OBJECT_NAME.exec(item.objectName);
+		if (!match) throw new CloudShapeError("member message image");
+		if (typeof item.sha256 !== "string" || !SHA256_HEX_PATTERN.test(item.sha256)) {
+			throw new CloudShapeError("member message image");
+		}
+		if (typeof item.mediaType !== "string" || !SESSION_IMAGE_TYPES.has(item.mediaType)) {
+			throw new CloudShapeError("member message image");
+		}
+		const extension = memberChatImageExtension(item.mediaType);
+		if (!extension || match[2] !== item.sha256 || match[3] !== extension) {
+			throw new CloudShapeError("member message image");
+		}
+		const bytes = boundedInteger(item.bytes, "member message image bytes", 1, MEMBER_CHAT_IMAGE_MAX_BYTES);
+		if (seen.has(item.sha256)) throw new CloudShapeError("member message images");
+		seen.add(item.sha256);
+		totalBytes += bytes;
+		return {
+			objectName: item.objectName,
+			sha256: item.sha256,
+			bytes,
+			mediaType: item.mediaType,
+		};
+	});
+	if (totalBytes > MEMBER_CHAT_IMAGE_MAX_BYTES) throw new CloudShapeError("member message images");
+	return images;
+}
+
 function parseMessage(value: unknown): MemberMessage {
 	const input = cloudRecord(value, "member message");
 	const base = {
@@ -103,8 +194,11 @@ function parseMessage(value: unknown): MemberMessage {
 			: { clientMessageId: cloudUuid(input.clientMessageId, "member message client id") }),
 	};
 	if (input.deleted === true) return { ...base, deleted: true };
-	if (typeof input.text !== "string" || !input.text.trim()) throw new CloudShapeError("member message words");
-	return { ...base, text: input.text };
+	const text = typeof input.text === "string" && input.text.trim() ? input.text : undefined;
+	if (input.text !== undefined && input.text !== null && !text) throw new CloudShapeError("member message words");
+	const images = parseImages(input.images);
+	if (!text && !images) throw new CloudShapeError("member message words");
+	return { ...base, ...(text ? { text } : {}), ...(images ? { images } : {}) };
 }
 
 function parsePlace(value: unknown): MemberContactPlace {
@@ -189,14 +283,25 @@ export interface MemberChatCalls {
 	/** The chat's newest messages, or those before `beforeSeq`. */
 	read(userId: string, beforeSeq?: number, limit?: number): Promise<MemberChatPage>;
 	/** `clientMessageId` is this browser's id for the message: the same call again is the same message. */
-	send(userId: string, clientMessageId: string, text: string): Promise<MemberMessage>;
+	send(
+		userId: string,
+		clientMessageId: string,
+		text: string,
+		images?: readonly MemberMessageImageInput[],
+	): Promise<MemberMessage>;
 	/** This member has seen the chat up to `seq`; answers their mark as it stands. */
 	markRead(userId: string, seq: number): Promise<number>;
 	/** Takes back a message of this member's own. */
 	remove(messageId: string): Promise<MemberMessage>;
+	uploadImage?(objectName: string, file: Blob): Promise<boolean>;
+	downloadImage?(objectName: string): Promise<Blob>;
+	deleteImages?(objectNames: readonly string[]): Promise<void>;
 }
 
-export function memberChatCalls(cloud: Pick<Cloud, "rpc">, profileId: string): MemberChatCalls {
+export function memberChatCalls(
+	cloud: Pick<Cloud, "rpc"> & Partial<Pick<Cloud, "supabase">>,
+	profileId: string,
+): MemberChatCalls {
 	return {
 		list: async () => parseMemberChatList(await cloud.rpc("qorpera_list_member_chats", { p_profile_id: profileId })),
 		place: async (contacts) =>
@@ -223,13 +328,14 @@ export function memberChatCalls(cloud: Pick<Cloud, "rpc">, profileId: string): M
 				}),
 				userId,
 			),
-		send: async (userId, clientMessageId, text) =>
+		send: async (userId, clientMessageId, text, images) =>
 			parseSent(
 				await cloud.rpc("qorpera_send_member_message", {
 					p_profile_id: profileId,
 					p_user_id: userId,
 					p_client_message_id: clientMessageId,
 					p_text: text,
+					...(images?.length ? { p_images: images } : {}),
 				}),
 				userId,
 			),
@@ -249,5 +355,30 @@ export function memberChatCalls(cloud: Pick<Cloud, "rpc">, profileId: string): M
 			parseSent(
 				await cloud.rpc("qorpera_delete_member_message", { p_profile_id: profileId, p_message_id: messageId }),
 			),
+		uploadImage: async (objectName, file) => {
+			if (!isMemberChatImageName(objectName, profileId)) throw new Error("Invalid chat image name.");
+			if (!cloud.supabase) throw new Error("Image storage is unavailable.");
+			const { error } = await cloud.supabase.storage.from(MEMBER_CHAT_IMAGE_BUCKET).upload(objectName, file, {
+				contentType: file.type,
+				cacheControl: "31536000",
+				upsert: false,
+			});
+			if (!error) return true;
+			if (error.statusCode === "409" || /already exists/i.test(error.message)) return false;
+			throw error;
+		},
+		downloadImage: async (objectName) => {
+			if (!isMemberChatImageName(objectName, profileId)) throw new Error("Invalid chat image name.");
+			if (!cloud.supabase) throw new Error("Image storage is unavailable.");
+			const { data, error } = await cloud.supabase.storage.from(MEMBER_CHAT_IMAGE_BUCKET).download(objectName);
+			if (error || !data) throw error ?? new Error("The image is unavailable.");
+			return data;
+		},
+		deleteImages: async (objectNames) => {
+			const valid = objectNames.filter((name) => isMemberChatImageName(name, profileId));
+			if (!valid.length || !cloud.supabase) return;
+			const { error } = await cloud.supabase.storage.from(MEMBER_CHAT_IMAGE_BUCKET).remove(valid);
+			if (error) throw error;
+		},
 	};
 }

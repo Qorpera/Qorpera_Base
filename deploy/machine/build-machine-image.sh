@@ -84,7 +84,7 @@ BLENDER_VERSION=4.3.2
 BLENDER_SHA256=4da1c956673c0485e63054e563ee69198cc8f80d8157dd7592dffc8a6a5592e6
 # The company folder's program: the build deploy/folder-service/folder-program-linux-x64.json records
 # (scripts/folder-program-artifact.test.mjs keeps this pin on that record).
-EXPECTED_FOLDER_PROGRAM_SHA256="da2f37ea3d2de7cb20e4d93d1498c2e42233f09949c55556f722406d38652c97"
+EXPECTED_FOLDER_PROGRAM_SHA256="a39ed2e85e661057d8fa9113ffd05287fb8ddb5094c8d2f37179b83d918c5305"
 # The pin: the record's artifact, its sha-256 and its size (both under "artifact").
 EXPECTED_CODEX_SHA256= EXPECTED_CODEX_BYTES=
 read -r EXPECTED_CODEX_SHA256 EXPECTED_CODEX_BYTES < <(python3 -c 'import json,sys;a=json.load(open(sys.argv[1]))["artifact"];print(a["sha256"],a["bytes"])' \
@@ -194,7 +194,8 @@ lx exec "$BUILDER" -- env NODE_VERSION="$NODE_VERSION" NODE_SHA256="$NODE_SHA256
 	echo "${MISE_SHA256}  /tmp/mise" | sha256sum -c -
 	install -o root -g root -m 0755 /tmp/mise /usr/local/bin/mise
 	rm -f /tmp/mise
-	systemctl enable docker.service containerd.service
+	systemctl disable docker.service containerd.service
+	systemctl enable docker.socket
 	# The desktop browser: Chrome for Testing, pinned like the coding image one.
 	curl -fsSLo /tmp/chromium.zip "$CHROMIUM_URL"
 	echo "${CHROMIUM_SHA256}  /tmp/chromium.zip" | sha256sum -c -
@@ -1422,7 +1423,30 @@ JS
 	# Nothing of this build stays: logs, keys, caches (the LibreOffice profile too), the machine id.
 	apt-get clean
 	rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* /root/.cache /root/.npm /root/.config/libreoffice
+	if [[ -f /etc/default/grub ]] && command -v update-grub >/dev/null; then
+		install -d -o root -g root -m 0755 /etc/default/grub.d
+		printf "GRUB_TIMEOUT=0\nGRUB_RECORDFAIL_TIMEOUT=0\n" >/etc/default/grub.d/99-qorpera-boot.cfg
+		chmod 0644 /etc/default/grub.d/99-qorpera-boot.cfg
+		update-grub
+	fi
+	for package in snapd openssh-server; do
+		if dpkg -s "$package" >/dev/null 2>&1; then
+			apt-get purge -y "$package"
+		fi
+	done
+	install -d -o root -g root -m 0755 /etc/systemd/system/systemd-networkd-wait-online.service.d
+	printf "[Service]\nExecStart=\nExecStart=/lib/systemd/systemd-networkd-wait-online --any --timeout=15\n" \
+		>/etc/systemd/system/systemd-networkd-wait-online.service.d/10-qorpera-any.conf
+	chmod 0644 /etc/systemd/system/systemd-networkd-wait-online.service.d/10-qorpera-any.conf
+	systemd-analyze verify systemd-networkd-wait-online.service
+	rm -f /etc/netplan/50-cloud-init.yaml
+	install -d -o root -g root -m 0755 /etc/netplan
+	printf "network:\n  version: 2\n  renderer: networkd\n  ethernets:\n    all-en:\n      match:\n        name: \"en* eth*\"\n      dhcp4: true\n      optional: false\n" \
+		>/etc/netplan/99-qorpera-dhcp.yaml
+	chmod 0600 /etc/netplan/99-qorpera-dhcp.yaml
+	netplan generate
 	cloud-init clean --logs --machine-id
+	mkdir -p /etc/cloud && touch /etc/cloud/cloud-init.disabled
 	rm -f /etc/ssh/ssh_host_*
 	journalctl --rotate --vacuum-time=1s >/dev/null 2>&1 || true
 	# The builder has the smallest machine disk (10 GiB): say how much of it is free, and refuse an image that leaves
@@ -1436,7 +1460,7 @@ JS
 	sync
 '
 lx stop "$BUILDER"
-lx publish "$BUILDER" --alias "$ALIAS" description="Qorpera company machine $STAMP (Ubuntu 26.04, Docker, Node $NODE_VERSION, toolbox, company folder, desktop with Chromium $CHROMIUM_VERSION, Playwright $PLAYWRIGHT_VERSION)"
+lx publish "$BUILDER" --alias "$ALIAS" --compression zstd description="Qorpera company machine $STAMP (Ubuntu 26.04, Docker, Node $NODE_VERSION, toolbox, company folder, desktop with Chromium $CHROMIUM_VERSION, Playwright $PLAYWRIGHT_VERSION)"
 FINGERPRINT=$(lx image info "$ALIAS" | awk '/^Fingerprint:/ {print $2}')
 [[ $FINGERPRINT =~ ^[0-9a-f]{64}$ ]] || { echo "no image fingerprint" >&2; exit 1; }
 echo "published $FINGERPRINT (delete it by hand if this build fails from here)" >&2

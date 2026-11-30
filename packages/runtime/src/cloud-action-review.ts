@@ -39,6 +39,7 @@ export const CLOUD_ACTION_REVIEW_TOOL = "review_verdict";
  * on work: an approval never expires. */
 export const CLOUD_ACTION_REVIEW_HOLD_MS = 5 * 60_000;
 const POLL_MS = 2_000;
+const POLL_STEPS_MS = [200, 400, 800, 1_500, POLL_MS];
 /** One review is one short model turn; one that does not answer in this time is
  * "review unavailable" (the call does not run), never an approval. */
 const REVIEW_DEADLINE_MS = 90_000;
@@ -2052,6 +2053,7 @@ export class CloudActionReviewGate {
 	readonly #reviewer: CloudActionReviewer;
 	readonly #holdMs: number;
 	readonly #pollMs: number;
+	readonly #customPollMs: boolean;
 	readonly #reviewWaitsMs: readonly number[];
 	readonly #reviewRetryMs: number;
 	readonly #request: string;
@@ -2089,6 +2091,7 @@ export class CloudActionReviewGate {
 		this.#mandate = options.mandate ?? null;
 		this.#holdMs = options.holdMs;
 		this.#pollMs = options.pollMs ?? POLL_MS;
+		this.#customPollMs = options.pollMs !== undefined;
 		this.#reviewWaitsMs = options.reviewWaitsMs ?? REVIEW_WAITS_MS;
 		this.#reviewRetryMs = options.reviewRetryMs ?? REVIEW_RETRY_MS;
 		this.#connectorEffects = options.connectorEffects ?? new Map();
@@ -2346,7 +2349,10 @@ export class CloudActionReviewGate {
 	): Promise<CloudActionGateResult> {
 		const until = Date.now() + this.#holdMs;
 		let parkUntil: number | undefined;
+		let pollAttempt = 0;
 		for (let parkFailures = 0; ; ) {
+			const nextPollMs = () =>
+				this.#customPollMs ? this.#pollMs : POLL_STEPS_MS[Math.min(pollAttempt++, POLL_STEPS_MS.length - 1)]!;
 			const now = Date.now();
 			const park = now >= until;
 			if (park && parkUntil === undefined) parkUntil = now + PARK_ON_EXIT_MS;
@@ -2386,7 +2392,7 @@ export class CloudActionReviewGate {
 					}
 					await cloudControlPause(wait, signal);
 				} else {
-					await cloudControlPause(Math.max(0, Math.min(this.#pollMs, until - Date.now())), signal);
+					await cloudControlPause(Math.max(0, Math.min(nextPollMs(), until - Date.now())), signal);
 				}
 				continue;
 			}
@@ -2416,7 +2422,7 @@ export class CloudActionReviewGate {
 				};
 			// A wait that asked to park is answered, used or parked, never still pending.
 			if (state.state !== "pending" || park) throw new Error("Action review response is invalid");
-			await cloudControlPause(Math.max(0, Math.min(this.#pollMs, until - Date.now())), signal);
+			await cloudControlPause(Math.max(0, Math.min(nextPollMs(), until - Date.now())), signal);
 		}
 	}
 }

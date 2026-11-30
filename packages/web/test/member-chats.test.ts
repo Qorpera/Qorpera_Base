@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
 
+import { Blob as NodeBlob, File as NodeFile } from "node:buffer";
+import { createHash, webcrypto } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mountApplication } from "../src/app/application.ts";
 import { AuthController } from "../src/app/auth.ts";
@@ -10,13 +12,16 @@ import { MemberChatView, memberPresence } from "../src/app/views/member-chat.ts"
 import { renderRail } from "../src/app/views/shell.ts";
 import { CloudRpcError } from "../src/cloud/client.ts";
 import {
+	MEMBER_CHAT_IMAGE_BUCKET,
 	MEMBER_MESSAGE_MAX_BYTES,
 	type MemberChatCalls,
 	type MemberChatList,
 	type MemberChatPage,
 	type MemberChatSummary,
 	type MemberMessage,
+	type MemberMessageImage,
 	memberChatCalls,
+	memberChatImageName,
 	parseMemberChatPage,
 	parseMemberChats,
 } from "../src/cloud/member-chats.ts";
@@ -112,6 +117,7 @@ function chats(calls: Partial<MemberChatCalls>, options: { visible?: boolean; av
 		...calls,
 	};
 	const host: MemberChatsHost = {
+		profileId: profileA.profileId,
 		userId: me,
 		calls: () => all,
 		available: () => options.available !== false && !state.unavailable,
@@ -1037,11 +1043,28 @@ function company(
 		if (name === "qorpera_mark_member_chat_read")
 			return { schema: "qorpera.member-chat-read/v1", userId: other, readSeq: args.p_seq };
 		if (name === "qorpera_send_member_message") {
+			const clientMessageId = String(args.p_client_message_id);
+			const text = String(args.p_text ?? "");
+			const images = Array.isArray(args.p_images)
+				? (args.p_images as readonly { sha256: string; bytes: number; mediaType: string }[]).map((img) => ({
+						objectName: memberChatImageName(profileA.profileId, me, clientMessageId, img.sha256, img.mediaType),
+						sha256: img.sha256,
+						bytes: img.bytes,
+						mediaType: img.mediaType,
+					}))
+				: undefined;
+			const base = (answers.send?.(text) ?? {
+				id: id(7900),
+				seq: 900,
+				authorUserId: me,
+				createdAt: new Date().toISOString(),
+				...(text.trim() ? { text } : {}),
+				...(images?.length ? { images } : {}),
+			}) as MemberMessage;
 			// As the cloud answers: the sender's own message, with the id it was sent with.
 			const answer: MemberMessage = {
-				...((answers.send?.(String(args.p_text)) ??
-					message(900, me, String(args.p_text), new Date().toISOString())) as MemberMessage),
-				clientMessageId: String(args.p_client_message_id),
+				...base,
+				clientMessageId,
 			};
 			const chat = kept[other] ?? page(other, []);
 			kept[other] = { ...chat, messages: [...chat.messages, answer] };
@@ -1616,5 +1639,430 @@ describe("the member chat's address", () => {
 			profileId: profileA.profileId,
 			section: "home",
 		});
+	});
+});
+
+describe("member chat images", () => {
+	const pngBytes = Uint8Array.from(
+		Buffer.from(
+			"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a4X8AAAAASUVORK5CYII=",
+			"base64",
+		),
+	);
+	const pngSha = createHash("sha256").update(pngBytes).digest("hex");
+	const jpgBytes = Uint8Array.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+	const jpgSha = createHash("sha256").update(jpgBytes).digest("hex");
+
+	const makeImage = (
+		author: string,
+		clientId: string,
+		sha256 = pngSha,
+		bytes = pngBytes.length,
+		mediaType = "image/png",
+	): MemberMessageImage => ({
+		objectName: memberChatImageName(profileA.profileId, author, clientId, sha256, mediaType),
+		sha256,
+		bytes,
+		mediaType,
+	});
+
+	beforeEach(() => {
+		vi.stubGlobal("crypto", webcrypto);
+		vi.stubGlobal("Blob", NodeBlob);
+		vi.stubGlobal("File", NodeFile);
+		URL.createObjectURL = vi.fn(() => "blob:member-chat-image");
+		URL.revokeObjectURL = vi.fn();
+		HTMLDialogElement.prototype.showModal = function () {
+			this.open = true;
+		};
+		HTMLDialogElement.prototype.close = function () {
+			this.open = false;
+		};
+	});
+
+	it("parses image-only and text+image messages and rejects malformed image arrays", () => {
+		const image = makeImage(sofie, id(90));
+		const parsed = parseMemberChatPage(
+			{
+				schema: "qorpera.member-chat/v1",
+				userId: sofie,
+				messages: [
+					{
+						id: id(7101),
+						seq: 1,
+						authorUserId: sofie,
+						createdAt: "2026-11-10T09:00:00Z",
+						images: [image],
+					},
+					{
+						id: id(7102),
+						seq: 2,
+						authorUserId: me,
+						createdAt: "2026-11-10T09:01:00Z",
+						text: "With caption",
+						images: [makeImage(me, id(91), jpgSha, jpgBytes.length, "image/jpeg")],
+						clientMessageId: id(91),
+					},
+					{
+						id: id(7103),
+						seq: 3,
+						authorUserId: sofie,
+						createdAt: "2026-11-10T09:02:00Z",
+						deleted: true,
+					},
+				],
+				hasMore: false,
+				readSeq: 0,
+				theirReadSeq: 0,
+			},
+			sofie,
+		);
+		expect(parsed.messages[0]).toEqual({
+			id: id(7101),
+			seq: 1,
+			authorUserId: sofie,
+			createdAt: "2026-11-10T09:00:00Z",
+			images: [image],
+		});
+		expect(parsed.messages[1]?.text).toBe("With caption");
+		expect(parsed.messages[1]?.images).toHaveLength(1);
+
+		const badPage = (msg: Record<string, unknown>) => ({
+			schema: "qorpera.member-chat/v1",
+			userId: sofie,
+			messages: [{ id: id(7104), seq: 1, authorUserId: sofie, createdAt: "2026-11-10T09:00:00Z", ...msg }],
+			hasMore: false,
+			readSeq: 0,
+			theirReadSeq: 0,
+		});
+		for (const bad of [
+			{ images: [] },
+			{ images: [image, image] },
+			{ images: [{ ...image, mediaType: "image/svg+xml" }] },
+			{ images: [{ ...image, objectName: image.objectName.replace(".png", ".jpg") }] },
+			{ images: [{ ...image, bytes: 8 * 1024 * 1024 + 1 }] },
+			{
+				images: Array.from({ length: 6 }, (_, idx) =>
+					makeImage(sofie, id(90), `${String(idx)}${pngSha.slice(1)}`, 10),
+				),
+			},
+			{ text: "   ", images: [image] },
+		]) {
+			expect(() => parseMemberChatPage(badPage(bad), sofie)).toThrow();
+		}
+	});
+
+	it("uploads, sends, downloads, and deletes images through memberChatCalls", async () => {
+		const rpc = vi.fn(async () => ({
+			schema: "qorpera.member-message/v1",
+			userId: sofie,
+			message: {
+				id: id(7200),
+				seq: 1,
+				authorUserId: me,
+				createdAt: "2026-11-10T09:00:00Z",
+				images: [makeImage(me, id(55))],
+				clientMessageId: id(55),
+			},
+		}));
+		const upload = vi
+			.fn()
+			.mockResolvedValueOnce({ error: null })
+			.mockResolvedValueOnce({ error: { statusCode: "409", message: "The resource already exists" } });
+		const download = vi.fn(async () => ({ data: new Blob([pngBytes], { type: "image/png" }), error: null }));
+		const remove = vi.fn(async () => ({ error: null }));
+		const from = vi.fn(() => ({ upload, download, remove }));
+		const calls = memberChatCalls({ rpc, supabase: { storage: { from } } as never }, profileA.profileId);
+
+		const name = memberChatImageName(profileA.profileId, me, id(55), pngSha, "image/png");
+		const file = new File([pngBytes], "sample.png", { type: "image/png" });
+		expect(await calls.uploadImage!(name, file)).toBe(true);
+		expect(await calls.uploadImage!(name, file)).toBe(false);
+		expect(from).toHaveBeenCalledWith(MEMBER_CHAT_IMAGE_BUCKET);
+		expect(upload).toHaveBeenCalledWith(name, file, {
+			contentType: "image/png",
+			cacheControl: "31536000",
+			upsert: false,
+		});
+
+		await calls.send(sofie, id(55), "", [{ sha256: pngSha, bytes: pngBytes.length, mediaType: "image/png" }]);
+		expect(rpc).toHaveBeenCalledWith("qorpera_send_member_message", {
+			p_profile_id: profileA.profileId,
+			p_user_id: sofie,
+			p_client_message_id: id(55),
+			p_text: "",
+			p_images: [{ sha256: pngSha, bytes: pngBytes.length, mediaType: "image/png" }],
+		});
+
+		const blob = await calls.downloadImage!(name);
+		expect(blob.size).toBe(pngBytes.length);
+		await calls.deleteImages!([name, "invalid/path.png"]);
+		expect(remove).toHaveBeenCalledWith([name]);
+	});
+
+	it("uploads attachments, retries, discards, deletes, and verifies downloaded image hashes", async () => {
+		const uploadImage = vi.fn(async () => true);
+		const downloadImage = vi.fn(async () => new Blob([pngBytes], { type: "application/octet-stream" }));
+		const deleteImages = vi.fn(async () => {});
+		let failSend = true;
+		const send = vi.fn(
+			async (_userId: string, clientMessageId: string, text: string, images?: readonly MemberMessageImage[]) => {
+				if (failSend) throw new Error("network");
+				return {
+					id: id(7300),
+					seq: 10,
+					authorUserId: me,
+					createdAt: "2026-11-10T09:00:00Z",
+					...(text ? { text } : {}),
+					...(images
+						? {
+								images: images.map((item) =>
+									makeImage(me, clientMessageId, item.sha256, item.bytes, item.mediaType),
+								),
+							}
+						: {}),
+					clientMessageId,
+				};
+			},
+		);
+		const remove = vi.fn(async () => ({
+			id: id(7300),
+			seq: 10,
+			authorUserId: me,
+			createdAt: "2026-11-10T09:00:00Z",
+			deleted: true as const,
+		}));
+		const { controller } = chats({
+			uploadImage,
+			downloadImage,
+			deleteImages,
+			send: send as MemberChatCalls["send"],
+			remove,
+		});
+
+		const f1 = new File([pngBytes], "a.png", { type: "image/png" });
+		const f1Dup = new File([pngBytes], "a-copy.png", { type: "image/png" });
+		controller.setAttachments(sofie, [f1, f1Dup]);
+		expect(controller.thread(sofie).get().attachments).toHaveLength(2);
+		expect(controller.send(sofie, "", [f1, f1Dup])).toBe(true);
+		expect(controller.thread(sofie).get().attachments).toHaveLength(0);
+
+		await vi.waitFor(() => {
+			expect(controller.thread(sofie).get().outgoing[0]?.failed).toBe(
+				"Not sent. Check your connection and try again.",
+			);
+		});
+		expect(uploadImage).toHaveBeenCalledTimes(1);
+		const outgoing = controller.thread(sofie).get().outgoing[0]!;
+		expect(outgoing.uploaded).toHaveLength(1);
+
+		failSend = false;
+		controller.retry(sofie, outgoing.clientMessageId);
+		await vi.waitFor(() => expect(controller.thread(sofie).get().outgoing[0]?.sent?.images).toHaveLength(1));
+		expect(uploadImage).toHaveBeenCalledTimes(1);
+		expect(send).toHaveBeenCalledTimes(2);
+
+		await controller.remove(sofie, id(7300));
+		expect(deleteImages).toHaveBeenCalledWith([makeImage(me, outgoing.clientMessageId).objectName]);
+
+		failSend = true;
+		expect(controller.send(sofie, "", [f1])).toBe(true);
+		await vi.waitFor(() => expect(controller.thread(sofie).get().outgoing[1]?.failed).toBeDefined());
+		const failedId = controller.thread(sofie).get().outgoing[1]!.clientMessageId;
+		controller.discard(sofie, failedId);
+		expect(deleteImages).toHaveBeenLastCalledWith([makeImage(me, failedId).objectName]);
+
+		const verified = await controller.downloadImage(makeImage(sofie, id(80)));
+		expect(verified.type).toBe("image/png");
+		expect(verified.size).toBe(pngBytes.length);
+
+		downloadImage.mockResolvedValueOnce(new Blob([jpgBytes], { type: "image/jpeg" }));
+		await expect(controller.downloadImage(makeImage(sofie, id(80)))).rejects.toThrow(
+			"The image failed verification.",
+		);
+	});
+
+	it("attaches, sends, renders, previews, preserves across Seen, and deletes images in MemberChatView", async () => {
+		const stored = new Map<string, Blob>();
+		const { controller, f } = company({
+			pages: {
+				[sofie]: page(sofie, [], { readSeq: 0, theirReadSeq: 0 }),
+			},
+		});
+		(f.cloud.supabase as unknown as { storage: unknown }).storage = {
+			from: vi.fn(() => ({
+				upload: vi.fn(async (name: string, blob: Blob) => {
+					stored.set(name, blob);
+					return { error: null };
+				}),
+				download: vi.fn(async (name: string) => ({
+					data: stored.get(name) ?? null,
+					error: stored.has(name) ? null : new Error("Missing"),
+				})),
+				remove: vi.fn(async (names: string[]) => {
+					for (const name of names) stored.delete(name);
+					return { error: null };
+				}),
+			})),
+		};
+		const view = chatView(controller);
+		await settle();
+
+		const attachButton = view.el.querySelector<HTMLButtonElement>('button[aria-label="Attach images"]')!;
+		const fileInput = view.el.querySelector<HTMLInputElement>('input[type="file"]')!;
+		const sendButton = view.el.querySelector<HTMLButtonElement>(".composer-send")!;
+		expect(attachButton).toBeTruthy();
+		expect(sendButton.disabled).toBe(true);
+
+		const badFile = new File([new Uint8Array([1, 2, 3])], "notes.txt", { type: "text/plain" });
+		Object.defineProperty(fileInput, "files", { configurable: true, value: [badFile] });
+		fileInput.dispatchEvent(new Event("change"));
+		expect(sendButton.disabled).toBe(true);
+		expect(view.el.querySelector(".attachment-status")?.textContent).toBe("Choose PNG, JPEG, GIF or WebP images.");
+
+		view.el.querySelector<HTMLButtonElement>(".attachment-remove")?.click();
+		expect(view.el.querySelector(".attachment-tray")?.getAttribute("hidden")).not.toBeNull();
+
+		const imgFile = new File([pngBytes], "yoga.png", { type: "image/png" });
+		Object.defineProperty(fileInput, "files", { configurable: true, value: [imgFile] });
+		fileInput.dispatchEvent(new Event("change"));
+		expect(sendButton.disabled).toBe(false);
+		expect(view.el.querySelectorAll(".attachment-chip")).toHaveLength(1);
+
+		sendButton.click();
+		await vi.waitFor(() => expect(controller.memberChats.thread(sofie).get().messages).toHaveLength(1));
+
+		const msgEl = view.el.querySelector<HTMLElement>("article.message.mine")!;
+		expect(msgEl.querySelector(".bubble")).toBeNull();
+		const attachmentsEl = msgEl.querySelector(".received-attachments")!;
+		expect(attachmentsEl).toBeTruthy();
+		const imgButton = attachmentsEl.querySelector<HTMLButtonElement>("button.received-image")!;
+		await vi.waitFor(() => expect(imgButton.classList.contains("has-thumbnail")).toBe(true));
+
+		const msgSeq = controller.memberChats.thread(sofie).get().messages[0]!.seq;
+		controller.memberChats.thread(sofie).set({ theirReadSeq: msgSeq });
+		await settle();
+		expect(msgEl.querySelector(".message-caption")?.textContent).toBe("Seen");
+		expect(msgEl.querySelector(".received-attachments")).toBe(attachmentsEl);
+
+		imgButton.click();
+		await settle();
+		const viewer = document.querySelector<HTMLDialogElement>("dialog.image-viewer-dialog");
+		expect(viewer?.open).toBe(true);
+		viewer?.querySelector<HTMLButtonElement>('button[aria-label="Close"]')?.click();
+
+		const shell = view.el.querySelector<HTMLElement>(".composer-shell")!;
+		const pasteEvent = new Event("paste", { bubbles: true, cancelable: true }) as Event & {
+			clipboardData: { files: File[] };
+		};
+		pasteEvent.clipboardData = { files: [new File([jpgBytes], "pasted.jpg", { type: "image/jpeg" })] };
+		shell.dispatchEvent(pasteEvent);
+		expect(view.el.querySelectorAll(".attachment-chip")).toHaveLength(1);
+		expect(sendButton.disabled).toBe(false);
+	});
+
+	it("shows Photo in the rail for unread image-only member messages", async () => {
+		const f = fixture();
+		const image = makeImage(sofie, id(44));
+		vi.mocked(f.cloud.rpc).mockImplementation(async (name: string) => {
+			if (name === "qorpera_list_member_chats") {
+				return {
+					schema: "qorpera.member-chats/v1",
+					placing: true,
+					chats: [
+						{
+							...summary(sofie, {
+								unread: 1,
+								last: {
+									id: id(7400),
+									seq: 1,
+									authorUserId: sofie,
+									createdAt: "2026-11-10T09:00:00Z",
+									images: [image],
+								},
+							}),
+							hidden: false,
+						},
+						{
+							...summary(mads, {
+								unread: 2,
+								last: {
+									id: id(7401),
+									seq: 2,
+									authorUserId: mads,
+									createdAt: "2026-11-10T09:01:00Z",
+									images: [image, makeImage(mads, id(45), jpgSha, jpgBytes.length, "image/jpeg")],
+								},
+							}),
+							hidden: false,
+						},
+					],
+				};
+			}
+			return { schema: "qorpera.member-chats/v1", placing: true, chats: [] };
+		});
+		const controller = new CompanyController(f.api, profileA, me);
+		controller.store.set({ loading: false, team: { ...team, members: people } });
+		cleanup.push(() => controller.stop());
+		await controller.memberChats.refresh();
+		const el = document.createElement("aside");
+		const auth = new AuthController(f.cloud);
+		cleanup.push(() => auth.dispose());
+		renderRail(el, controller, {
+			profiles: [profileA],
+			user: userA,
+			route: { name: "company", profileId: profileA.profileId, section: "home" },
+			auth,
+			invitations: 0,
+			openSettings: () => {},
+			openFeedback: () => {},
+			openFriends: () => {},
+			agentActions: {},
+		});
+		const lines = [...el.querySelectorAll(".rail-members a")].map(
+			(row) => row.querySelector("small")?.textContent ?? "",
+		);
+		expect(lines).toContain("Photo");
+		expect(lines).toContain("2 photos");
+	});
+
+	it("clears uploaded tracking on P0002 so retry re-uploads pictures", async () => {
+		const uploadImage = vi.fn(async () => true);
+		let attempts = 0;
+		const send = vi.fn(async (_userId: string, clientMessageId: string) => {
+			attempts += 1;
+			if (attempts === 1) {
+				throw new CloudRpcError("qorpera_send_member_message", {
+					message: "Upload images before sending",
+					code: "P0002",
+				});
+			}
+			return {
+				id: id(7950),
+				seq: 1,
+				authorUserId: me,
+				createdAt: "2026-11-10T09:00:00Z",
+				clientMessageId,
+				images: [makeImage(me, clientMessageId, pngSha, pngBytes.length, "image/png")],
+			};
+		});
+		const { controller } = chats({ uploadImage, send: send as MemberChatCalls["send"] });
+
+		const file = new File([pngBytes], "retry.png", { type: "image/png" });
+		expect(controller.send(sofie, "", [file])).toBe(true);
+		await vi.waitFor(() => {
+			expect(controller.thread(sofie).get().outgoing[0]?.failed).toBe(
+				"Not sent. Check your connection and try again.",
+			);
+		});
+		expect(uploadImage).toHaveBeenCalledTimes(1);
+		expect(controller.thread(sofie).get().outgoing[0]?.uploaded).toBeUndefined();
+
+		const clientId = controller.thread(sofie).get().outgoing[0]!.clientMessageId;
+		controller.retry(sofie, clientId);
+		await vi.waitFor(() => {
+			expect(controller.thread(sofie).get().outgoing[0]?.sent?.id).toBe(id(7950));
+		});
+		expect(uploadImage).toHaveBeenCalledTimes(2);
 	});
 });

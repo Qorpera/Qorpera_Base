@@ -3,7 +3,7 @@ import { type StudioPatchOp, SURFACE_LAYOUT_SCHEMA, type SurfaceSummary } from "
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SurfaceStudioView } from "../src/app/views/surface-studio-view.ts";
 import { setLanguagePreference } from "../src/ui/preferences.ts";
-import { CHANGES, change, fakeClient, session, storeWith, summary, workspace } from "./surface-fixtures.ts";
+import { CHANGES, change, fakeClient, SESSION, session, storeWith, summary, workspace } from "./surface-fixtures.ts";
 
 const ROOT = "surfaces/strategy";
 const HW_PATH = `${ROOT}/research/2-nothing-on-sale.report.json`;
@@ -180,7 +180,10 @@ async function open(
 	);
 	await store.load();
 	await store.openSurface(surface.slug);
-	if (options.ops) store.setStudioPatch(CHANGES[0], options.ops);
+	if (options.ops) {
+		store.setStudioPatch(CHANGES[0], options.ops);
+		store.openDrawer(surface.id, SESSION);
+	}
 	const view = new SurfaceStudioView({
 		store,
 		surface,
@@ -435,13 +438,13 @@ describe("The Research tab's library", () => {
 		done();
 	});
 
-	it("marks the post a waiting change touched and the parts it changed, and nothing once it is hidden", async () => {
+	it("marks the post a waiting change touched and the parts it changed, and nothing once its session is closed", async () => {
 		const next = {
 			...HARDWARE,
 			shortAnswer: [...HARDWARE.shortAnswer, "Seven of eight devices cost more than one sale leaves. [2]"],
 			sections: [{ ...HARDWARE.sections[0], paragraphs: ["Four dry sensors. [1]"] }],
 		};
-		const { texts, find, press, store, surface, view, done } = await open(researchFiles(), {
+		const { texts, find, press, store, view, done } = await open(researchFiles(), {
 			ops: [{ op: "write_text", path: "research/2-nothing-on-sale.report.json", content: JSON.stringify(next) }],
 		});
 		expect(texts(".lib-card .studio-changed-pill")).toEqual(["Updated"]);
@@ -454,7 +457,7 @@ describe("The Research tab's library", () => {
 		]);
 		expect(texts(".po-short li")).toHaveLength(3);
 
-		await store.toggleChange(surface.id, CHANGES[0]);
+		store.closeDrawer();
 		view.update();
 		expect(find(".lib")?.dataset.at).toBe("post");
 		expect(find(".studio-changed-pill")).toBeNull();

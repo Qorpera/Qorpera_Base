@@ -440,3 +440,69 @@ export async function runFolderObjectGc(
 	}
 	return result;
 }
+
+export interface MemberChatImageGcStore {
+	claim(limit: number): Promise<unknown>;
+	remove(paths: string[]): Promise<void>;
+	complete(paths: string[]): Promise<number>;
+}
+
+export interface MemberChatImageGcResult {
+	claimed: number;
+	removed: number;
+	failed: number;
+	deferred?: true;
+}
+
+export function parseMemberChatImageGcClaim(value: unknown): string[] {
+	if (!Array.isArray(value) || value.length > 100) {
+		throw new Error("Member chat image cleanup claim is invalid");
+	}
+	const seen = new Set<string>();
+	return value.map((item) => {
+		if (
+			typeof item !== "string" ||
+			item.length === 0 ||
+			item.length > 256 ||
+			item.startsWith("/") ||
+			item.includes("..") ||
+			item.includes("\u0000") ||
+			seen.has(item)
+		) {
+			throw new Error("Member chat image cleanup claim is invalid");
+		}
+		seen.add(item);
+		return item;
+	});
+}
+
+export async function runMemberChatImageGc(
+	store: MemberChatImageGcStore,
+	options?: { readonly limit?: number; readonly batchSize?: number; readonly budgetMs?: number; readonly now?: () => number },
+): Promise<MemberChatImageGcResult> {
+	const now = options?.now ?? Date.now;
+	const deadline = options?.budgetMs !== undefined ? now() + options.budgetMs : undefined;
+	const limit = Math.max(1, Math.min(100, Math.floor(options?.limit ?? 100)));
+	const batchSize = Math.max(1, Math.min(limit, Math.floor(options?.batchSize ?? 25)));
+	const paths = parseMemberChatImageGcClaim(await store.claim(limit));
+	const result: MemberChatImageGcResult = {
+		claimed: paths.length,
+		removed: 0,
+		failed: 0,
+	};
+	for (let offset = 0; offset < paths.length; offset += batchSize) {
+		if (deadline !== undefined && now() >= deadline) {
+			result.deferred = true;
+			break;
+		}
+		const chunk = paths.slice(offset, offset + batchSize);
+		try {
+			await store.remove(chunk);
+			await store.complete(chunk);
+			result.removed += chunk.length;
+		} catch {
+			result.failed += chunk.length;
+		}
+	}
+	return result;
+}

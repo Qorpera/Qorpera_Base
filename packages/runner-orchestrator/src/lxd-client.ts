@@ -2052,7 +2052,7 @@ export class LxdUnixClient
 				command: [...command],
 				interactive: false,
 				"wait-for-websocket": false,
-				"record-output": true,
+				"record-output": false,
 				user: 0,
 				group: 0,
 			},

@@ -20,6 +20,7 @@ import {
 import { constants as osConstants, totalmem } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { Readable, Writable } from "node:stream";
+import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import {
@@ -80,7 +81,6 @@ const SUBID_COUNT = 65536;
 const SUBID_LIMIT = 4294967295;
 const NETWORKS = 16384;
 const FOLDER_POLLS = 100;
-const POLL_MS = 200;
 const OUTPUT_POLL_BACKOFF_MS = [15, 30, 60, 150] as const;
 const PRUNE_INTERVAL_MS = 60_000;
 const CACHE_STAT_BATCH = 32;
@@ -1371,7 +1371,8 @@ async function showView(
 		if (now.active === "failed" && now.result === "exit-code" && now.mainCode === "1" && now.mainStatus === "3")
 			return { mount: "closed", restarted };
 		if (poll >= FOLDER_POLLS) return { mount: "unanswered", restarted };
-		await at.sleep(POLL_MS);
+		const delayMs = poll === 1 ? 10 : poll === 2 ? 25 : poll <= 4 ? 50 : 100;
+		await at.sleep(delayMs);
 	}
 }
 async function writeUnitIfChanged(path: string, text: string): Promise<boolean> {
@@ -2428,6 +2429,123 @@ async function readRequest<V extends CodingGuestVerb>(
 	}
 }
 
+export const CODING_GUEST_DAEMON_SCHEMA = "qorpera.coding-guest-daemon/v1";
+
+async function dispatchCodingGuestVerb(
+	verb: CodingGuestVerb,
+	rawRequest: unknown,
+	ports: CodingGuestAgentPorts,
+): Promise<{ line: unknown; bytes: Buffer }> {
+	let parsed: CodingGuestRequests[CodingGuestVerb];
+	try {
+		parsed = parseCodingGuestRequest(verb, rawRequest);
+	} catch {
+		throw new Error("CODING_GUEST_REQUEST_INVALID");
+	}
+	if (verb === "mount")
+		return { line: await mountCodingGuestSession(parsed as CodingGuestMountRequest, ports), bytes: Buffer.alloc(0) };
+	if (verb === "run")
+		return { line: await runCodingGuestCommand(parsed as CodingGuestRunRequest, ports), bytes: Buffer.alloc(0) };
+	if (verb === "output") {
+		const { answer, bytes } = await readCodingGuestOutput(parsed as CodingGuestOutputRequest, ports);
+		return { line: answer, bytes };
+	}
+	if (verb === "cancel")
+		return {
+			line: await cancelCodingGuestCommand(parsed as CodingGuestCancelRequest, ports),
+			bytes: Buffer.alloc(0),
+		};
+	if (verb === "quiesce")
+		return {
+			line: await quiesceCodingGuestSession(parsed as CodingGuestSessionRequest, ports),
+			bytes: Buffer.alloc(0),
+		};
+	if (verb === "stop-session")
+		return { line: await stopCodingGuestSession(parsed as CodingGuestSessionRequest, ports), bytes: Buffer.alloc(0) };
+	if (verb === "status-all")
+		return {
+			line: await readCodingGuestStatusAll(parsed as CodingGuestStatusAllRequest, ports),
+			bytes: Buffer.alloc(0),
+		};
+	return { line: await readCodingGuestStatus(parsed as CodingGuestSessionRequest, ports), bytes: Buffer.alloc(0) };
+}
+
+export async function runCodingGuestDaemon(
+	input: Readable,
+	output: Writable,
+	ports: CodingGuestAgentPorts = {},
+): Promise<number> {
+	requireRoot(settle(ports));
+	const writeFrame = (frame: Record<string, unknown>) => {
+		if (!output.destroyed && !output.writableEnded) output.write(`${JSON.stringify(frame)}\n`);
+	};
+	writeFrame({ schema: CODING_GUEST_DAEMON_SCHEMA, type: "ready" });
+	const decoder = new StringDecoder("utf8");
+	let buffer = "";
+	const inflight = new Set<Promise<void>>();
+	await new Promise<void>((done) => {
+		const handleLine = (line: string) => {
+			let parsed: Record<string, unknown>;
+			try {
+				parsed = JSON.parse(line) as Record<string, unknown>;
+			} catch {
+				return;
+			}
+			const id = typeof parsed.id === "string" ? parsed.id : "";
+			const verb = typeof parsed.verb === "string" ? parsed.verb : "";
+			if (!id || !verb) return;
+			const work = (async () => {
+				try {
+					if (verb === "ping") {
+						writeFrame({ schema: CODING_GUEST_DAEMON_SCHEMA, type: "reply", id, line: { ok: true } });
+						return;
+					}
+					if (!CODING_GUEST_VERBS.includes(verb as CodingGuestVerb))
+						throw new Error("CODING_GUEST_ARGUMENTS_INVALID");
+					const res = await dispatchCodingGuestVerb(verb as CodingGuestVerb, parsed.request, ports);
+					writeFrame({
+						schema: CODING_GUEST_DAEMON_SCHEMA,
+						type: "reply",
+						id,
+						line: res.line,
+						...(res.bytes.byteLength > 0 ? { bytesBase64: res.bytes.toString("base64") } : {}),
+					});
+				} catch (error) {
+					writeFrame({
+						schema: CODING_GUEST_DAEMON_SCHEMA,
+						type: "reply",
+						id,
+						line: { schema: "qorpera.coding-guest-refusal/v1", code: codingErrorCode(error) },
+					});
+				}
+			})();
+			inflight.add(work);
+			work.finally(() => inflight.delete(work));
+		};
+		input.on("data", (chunk: Buffer | string) => {
+			buffer += typeof chunk === "string" ? chunk : decoder.write(chunk);
+			let nl = buffer.indexOf("\n");
+			while (nl >= 0) {
+				const line = buffer.slice(0, nl).trim();
+				buffer = buffer.slice(nl + 1);
+				if (line) handleLine(line);
+				nl = buffer.indexOf("\n");
+			}
+		});
+		const finish = () => {
+			buffer += decoder.end();
+			if (buffer.trim()) {
+				handleLine(buffer.trim());
+				buffer = "";
+			}
+			Promise.allSettled([...inflight]).then(() => done());
+		};
+		input.once("end", finish);
+		input.once("close", finish);
+	});
+	return 0;
+}
+
 /** The agent's entry: one verb, its request on stdin, one answer line on stdout (`output` adds its bytes). Exits 0
  * with a refusal line when the verb refused. */
 export async function runCodingGuestAgent(
@@ -2437,6 +2555,7 @@ export async function runCodingGuestAgent(
 	ports: CodingGuestAgentPorts = {},
 ): Promise<number> {
 	const [verb, ...rest] = argv;
+	if (verb === "daemon" && rest.length === 0) return runCodingGuestDaemon(input, output, ports);
 	if (verb === "relay") return relayCodingGuestCommand(rest, input, ports);
 	if (verb === "sweep-caches") return sweepCodingGuestCaches(rest, ports);
 	let line: unknown;

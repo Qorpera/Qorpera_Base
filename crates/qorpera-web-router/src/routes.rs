@@ -354,6 +354,37 @@ impl SharedRoutes {
         self.inner.store(Arc::new(next));
         out
     }
+
+    pub fn apply_prebuilt(&self, prebuilt: RouteTable) {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let current = self.inner.load();
+        let mut next = prebuilt;
+        next.inherit_runtime_state_from(&current);
+        self.inner.store(Arc::new(next));
+    }
+}
+
+fn with_stack_prefix_or_suffix<'a, R>(
+    prefix: &str,
+    mid: &str,
+    suffix: &str,
+    f: impl FnOnce(&str) -> R,
+) -> R {
+    let total = prefix.len() + mid.len() + suffix.len();
+    if total <= 512 {
+        let mut buf = [0u8; 512];
+        buf[..prefix.len()].copy_from_slice(prefix.as_bytes());
+        buf[prefix.len()..prefix.len() + mid.len()].copy_from_slice(mid.as_bytes());
+        buf[prefix.len() + mid.len()..total].copy_from_slice(suffix.as_bytes());
+        if let Ok(s) = std::str::from_utf8(&buf[..total]) {
+            return f(s);
+        }
+    }
+    let mut owned = String::with_capacity(total);
+    owned.push_str(prefix);
+    owned.push_str(mid);
+    owned.push_str(suffix);
+    f(&owned)
 }
 
 impl RouteTable {
@@ -434,49 +465,59 @@ impl RouteTable {
         self.apply_prebuilt(Self::from_snapshot(snapshot));
     }
 
-    pub fn apply_prebuilt(&mut self, mut next: RouteTable) {
-        if !self.routing_ok_domain_ids.is_empty() {
-            next.routing_ok_domain_ids = Arc::new(
-                next.domains_by_host
+    fn inherit_runtime_state_from(&mut self, prev: &RouteTable) {
+        if !prev.routing_ok_domain_ids.is_empty() {
+            self.routing_ok_domain_ids = Arc::new(
+                self.domains_by_host
                     .values()
-                    .filter(|domain| self.routing_ok_domain_ids.contains(&domain.id))
+                    .filter(|domain| prev.routing_ok_domain_ids.contains(&domain.id))
                     .map(|domain| domain.id.clone())
                     .collect(),
             );
         }
-        let old_overrides = std::mem::take(&mut self.upstream_overrides);
-        if !old_overrides.is_empty() {
-            let mut active_upstreams: HashMap<&str, Option<&str>> = HashMap::new();
-            for site in next.sites_by_id.values() {
-                if site.taken_down {
+        if !prev.upstream_overrides.is_empty() {
+            let active_dep_ids: HashSet<&str> = self
+                .sites_by_id
+                .values()
+                .filter(|site| !site.taken_down)
+                .flat_map(|site| {
+                    site.live_deployment
+                        .iter()
+                        .chain(site.preview_deployments.values())
+                        .map(|d| d.id.as_str())
+                })
+                .collect();
+            for (dep_id, ov) in &prev.upstream_overrides {
+                if !active_dep_ids.contains(dep_id.as_str()) {
                     continue;
                 }
-                if let Some(ref dep) = site.live_deployment {
-                    active_upstreams.insert(dep.id.as_str(), dep.upstream_addr.as_deref());
-                }
-                for dep in site.preview_deployments.values() {
-                    active_upstreams.insert(dep.id.as_str(), dep.upstream_addr.as_deref());
-                }
-            }
-            for (dep_id, ov) in old_overrides {
-                let Some(next_snap_addr) = active_upstreams.get(dep_id.as_str()).copied() else {
+                let Some(next_snap_addr) = self
+                    .deployment_snapshot_upstreams
+                    .get(dep_id.as_str())
+                    .map(|o| o.as_deref())
+                else {
                     continue;
                 };
                 match ov {
                     UpstreamOverride::Set(addr) => {
                         if next_snap_addr.is_none() {
-                            next.upstream_overrides.insert(dep_id, UpstreamOverride::Set(addr));
+                            self.upstream_overrides
+                                .insert(dep_id.clone(), UpstreamOverride::Set(addr.clone()));
                         }
                     }
                     UpstreamOverride::Cleared(cleared_addr) => {
                         if next_snap_addr.is_some() && next_snap_addr == cleared_addr.as_deref() {
-                            next.upstream_overrides
-                                .insert(dep_id, UpstreamOverride::Cleared(cleared_addr));
+                            self.upstream_overrides
+                                .insert(dep_id.clone(), UpstreamOverride::Cleared(cleared_addr.clone()));
                         }
                     }
                 }
             }
         }
+    }
+
+    pub fn apply_prebuilt(&mut self, mut next: RouteTable) {
+        next.inherit_runtime_state_from(self);
         *self = next;
     }
 
@@ -521,28 +562,41 @@ impl RouteTable {
     }
 
     pub fn update_domain_status(&mut self, domain_id: &str, status: DomainStatus) -> bool {
-        let domains = Arc::make_mut(&mut self.domains_by_host);
-        for domain in domains.values_mut() {
-            if domain.id == domain_id {
-                domain.status = status;
-                return true;
-            }
+        let Some(host_key) = self
+            .domains_by_host
+            .iter()
+            .find(|(_, d)| d.id == domain_id)
+            .map(|(k, d)| (k.clone(), d.status))
+        else {
+            return false;
+        };
+        if host_key.1 == status {
+            return true;
+        }
+        if let Some(domain) = Arc::make_mut(&mut self.domains_by_host).get_mut(&host_key.0) {
+            domain.status = status;
+            return true;
         }
         false
     }
 
     pub fn update_domain_check(&mut self, domain_id: &str, status: DomainStatus, verified: bool) -> bool {
-        let domains = Arc::make_mut(&mut self.domains_by_host);
-        for domain in domains.values_mut() {
-            if domain.id == domain_id {
-                domain.status = status;
-                domain.consecutive_misses = if verified {
-                    0
-                } else {
-                    domain.consecutive_misses.saturating_add(1)
-                };
-                return true;
-            }
+        let Some(host_key) = self
+            .domains_by_host
+            .iter()
+            .find(|(_, d)| d.id == domain_id)
+            .map(|(k, _)| k.clone())
+        else {
+            return false;
+        };
+        if let Some(domain) = Arc::make_mut(&mut self.domains_by_host).get_mut(&host_key) {
+            domain.status = status;
+            domain.consecutive_misses = if verified {
+                0
+            } else {
+                domain.consecutive_misses.saturating_add(1)
+            };
+            return true;
         }
         false
     }
@@ -816,29 +870,32 @@ pub fn resolve_static_path<'a>(manifest: &'a SiteManifest, raw_path: &'a str) ->
     }
 
     if !manifest.redirects.is_empty() {
-        let request_path = format!("/{normalized}");
-        for rule in &manifest.redirects {
-            if let Some(target) = match_redirect(rule, &request_path) {
+        if let Some(res) = with_stack_prefix_or_suffix("/", normalized, "", |request_path| {
+            for rule in &manifest.redirects {
+                let Some(target) = match_redirect(rule, request_path) else {
+                    continue;
+                };
                 if matches!(rule.status, 301 | 302 | 303 | 307 | 308) {
                     if let Some(safe_loc) = sanitize_redirect_location(&target) {
-                        return StaticResolution::Redirect {
+                        return Some(StaticResolution::Redirect {
                             status: rule.status,
                             location: safe_loc,
-                        };
+                        });
                     }
-                    continue;
-                }
-                if rule.status == 200 {
+                } else if rule.status == 200 {
                     let rewritten = target.trim_start_matches('/');
                     if let Some((key, file)) = manifest.files.get_key_value(rewritten) {
-                        return StaticResolution::File {
+                        return Some(StaticResolution::File {
                             path: Cow::Borrowed(key.as_str()),
                             file,
                             status: 200,
-                        };
+                        });
                     }
                 }
             }
+            None
+        }) {
+            return res;
         }
     }
 
@@ -858,8 +915,9 @@ pub fn resolve_static_path<'a>(manifest: &'a SiteManifest, raw_path: &'a str) ->
             };
         }
     } else if normalized.ends_with('/') {
-        let index = format!("{normalized}index.html");
-        if let Some((key, file)) = manifest.files.get_key_value(&index) {
+        if let Some((key, file)) = with_stack_prefix_or_suffix("", normalized, "index.html", |k| {
+            manifest.files.get_key_value(k)
+        }) {
             return StaticResolution::File {
                 path: Cow::Borrowed(key.as_str()),
                 file,
@@ -874,18 +932,22 @@ pub fn resolve_static_path<'a>(manifest: &'a SiteManifest, raw_path: &'a str) ->
                 status: 200,
             };
         }
-        let html_clean = format!("{normalized}.html");
-        if let Some((key, file)) = manifest.files.get_key_value(&html_clean) {
+        if let Some((key, file)) = with_stack_prefix_or_suffix("", normalized, ".html", |k| {
+            manifest.files.get_key_value(k)
+        }) {
             return StaticResolution::File {
                 path: Cow::Borrowed(key.as_str()),
                 file,
                 status: 200,
             };
         }
-        let dir_index = format!("{normalized}/index.html");
-        if manifest.files.contains_key(&dir_index) {
-            let loc = format!("/{normalized}/");
-            if let Some(safe_loc) = sanitize_redirect_location(&loc) {
+        let has_dir_index = with_stack_prefix_or_suffix("", normalized, "/index.html", |k| {
+            manifest.files.contains_key(k)
+        });
+        if has_dir_index {
+            let safe_loc =
+                with_stack_prefix_or_suffix("/", normalized, "/", sanitize_redirect_location);
+            if let Some(safe_loc) = safe_loc {
                 return StaticResolution::Redirect {
                     status: 308,
                     location: safe_loc,
@@ -939,58 +1001,55 @@ pub fn matching_custom_headers(
     if manifest.headers.is_empty() {
         return Vec::new();
     }
-    let normalized = if path.starts_with('/') {
-        std::borrow::Cow::Borrowed(path)
-    } else {
-        std::borrow::Cow::Owned(format!("/{path}"))
-    };
-    let mut out = Vec::new();
-    for rule in &manifest.headers {
-        if rule.path_prefix == "*" || normalized.starts_with(&rule.path_prefix) {
-            for (k, v) in &rule.headers {
-                if is_safe_custom_header(k, is_public) {
-                    out.push((k.clone(), v.clone()));
+    let collect = |normalized: &str| {
+        let mut out = Vec::new();
+        for rule in &manifest.headers {
+            if rule.path_prefix == "*" || normalized.starts_with(&rule.path_prefix) {
+                for (k, v) in &rule.headers {
+                    if is_safe_custom_header(k, is_public) {
+                        out.push((k.clone(), v.clone()));
+                    }
                 }
             }
         }
+        out
+    };
+    if path.starts_with('/') {
+        collect(path)
+    } else {
+        with_stack_prefix_or_suffix("/", path, "", collect)
     }
-    out
 }
 
 fn is_safe_custom_header(name: &str, is_public: bool) -> bool {
-    let lower = name.to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "set-cookie"
-            | "strict-transport-security"
-            | "content-length"
-            | "transfer-encoding"
-            | "connection"
-            | "upgrade"
-            | "host"
-            | "x-qorpera-client-ip"
-            | "content-encoding"
-            | "etag"
-            | "content-range"
-            | "accept-ranges"
-            | "location"
-            | "content-type"
-            | "vary"
-    ) {
+    let blocked_common = name.eq_ignore_ascii_case("set-cookie")
+        || name.eq_ignore_ascii_case("strict-transport-security")
+        || name.eq_ignore_ascii_case("content-length")
+        || name.eq_ignore_ascii_case("transfer-encoding")
+        || name.eq_ignore_ascii_case("connection")
+        || name.eq_ignore_ascii_case("upgrade")
+        || name.eq_ignore_ascii_case("host")
+        || name.eq_ignore_ascii_case("x-qorpera-client-ip")
+        || name.eq_ignore_ascii_case("content-encoding")
+        || name.eq_ignore_ascii_case("etag")
+        || name.eq_ignore_ascii_case("content-range")
+        || name.eq_ignore_ascii_case("accept-ranges")
+        || name.eq_ignore_ascii_case("location")
+        || name.eq_ignore_ascii_case("content-type")
+        || name.eq_ignore_ascii_case("vary");
+    if blocked_common {
         return false;
     }
-    if !is_public
-        && matches!(
-            lower.as_str(),
-            "cache-control"
-                | "expires"
-                | "cdn-cache-control"
-                | "surrogate-control"
-                | "x-robots-tag"
-                | "cross-origin-resource-policy"
-        )
-    {
-        return false;
+    if !is_public {
+        let blocked_private = name.eq_ignore_ascii_case("cache-control")
+            || name.eq_ignore_ascii_case("expires")
+            || name.eq_ignore_ascii_case("cdn-cache-control")
+            || name.eq_ignore_ascii_case("surrogate-control")
+            || name.eq_ignore_ascii_case("x-robots-tag")
+            || name.eq_ignore_ascii_case("cross-origin-resource-policy");
+        if blocked_private {
+            return false;
+        }
     }
     true
 }
@@ -1412,5 +1471,61 @@ mod tests {
         let next = site.deployment_for(HostScope::NextHost, None).unwrap();
         assert_eq!(next.deployment.id, "dep-1");
         assert!(next.db_version_id.is_none());
+    }
+
+    #[test]
+    fn resolve_static_path_falls_through_missing_rewrite_and_unsafe_redirect() {
+        let mut files = HashMap::new();
+        files.insert(
+            "index.html".to_string(),
+            ManifestFile {
+                sha256: "a".repeat(64),
+                bytes: 10,
+                content_type: "text/html".to_string(),
+                immutable: false,
+            },
+        );
+        let manifest = SiteManifest {
+            files,
+            redirects: vec![
+                RedirectRule {
+                    from: "/app/*".to_string(),
+                    to: "/app/:splat.html".to_string(),
+                    status: 200,
+                },
+                RedirectRule {
+                    from: "/app/*".to_string(),
+                    to: "/index.html".to_string(),
+                    status: 200,
+                },
+                RedirectRule {
+                    from: "/go".to_string(),
+                    to: "//evil.example/phish".to_string(),
+                    status: 301,
+                },
+                RedirectRule {
+                    from: "/go".to_string(),
+                    to: "/safe".to_string(),
+                    status: 301,
+                },
+            ],
+            headers: Vec::new(),
+            spa_fallback: None,
+            not_found_page: None,
+        };
+        match resolve_static_path(&manifest, "/app/dashboard") {
+            StaticResolution::File { path, status, .. } => {
+                assert_eq!(path.as_ref(), "index.html");
+                assert_eq!(status, 200);
+            }
+            other => panic!("expected SPA fallback file, got {other:?}"),
+        }
+        match resolve_static_path(&manifest, "/go") {
+            StaticResolution::Redirect { status, location } => {
+                assert_eq!(status, 301);
+                assert_eq!(location, "/safe");
+            }
+            other => panic!("expected safe fallback redirect, got {other:?}"),
+        }
     }
 }
