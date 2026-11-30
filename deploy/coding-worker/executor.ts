@@ -181,7 +181,7 @@ interface Config {
 		cpus: number;
 		memoryBytes: number;
 		rootDiskBytes: number;
-		warm: boolean;
+		warm?: boolean;
 	} | null;
 }
 interface PinnedFile { path: string; sha256: string }
@@ -501,9 +501,9 @@ function machineStandbyConfig(value: unknown, machines: Config["machines"]): Con
 	const cpus = input.cpus;
 	const memoryBytes = input.memoryBytes;
 	const rootDiskBytes = input.rootDiskBytes;
-	const warm = input.warm ?? false;
+	const warm = input.warm;
 	if (
-		typeof warm !== "boolean" ||
+		(warm !== undefined && typeof warm !== "boolean") ||
 		!Number.isSafeInteger(poolSize) ||
 		Number(poolSize) < 0 ||
 		Number(poolSize) > MACHINE_STANDBY_MAX_POOL_SIZE ||
@@ -526,7 +526,7 @@ function machineStandbyConfig(value: unknown, machines: Config["machines"]): Con
 		cpus: Number(cpus),
 		memoryBytes: Number(memoryBytes),
 		rootDiskBytes: Number(rootDiskBytes),
-		warm,
+		...(warm !== undefined ? { warm } : {}),
 	};
 }
 
