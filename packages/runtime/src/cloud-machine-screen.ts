@@ -1,6 +1,8 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import type { Readable, Writable } from "node:stream";
+import { StringDecoder } from "node:string_decoder";
 import { setTimeout as sleep } from "node:timers/promises";
 import { isUuid } from "@qorpera/contracts";
 
@@ -18,6 +20,7 @@ import { isUuid } from "@qorpera/contracts";
 export const MACHINE_SCREEN_REQUEST_SCHEMA = "qorpera.machine-screen-request/v1";
 export const MACHINE_SCREEN_HEADER_SCHEMA = "qorpera.machine-screen/v1";
 export const MACHINE_SCREEN_REFUSAL_SCHEMA = "qorpera.machine-screen-refusal/v1";
+export const MACHINE_SCREEN_DAEMON_SCHEMA = "qorpera.machine-screen-daemon/v1";
 /** The helper's exit when the request's action was taken on this boot before: it never acts twice. */
 export const MACHINE_SCREEN_ACTION_TAKEN_EXIT = 96;
 /** Why the helper did nothing; each also reaches the agent (cloud-machine-tools.ts says what to do). */
@@ -726,5 +729,126 @@ export async function runMachineScreenCli(options: {
 			? Buffer.concat([Buffer.from(`${JSON.stringify(output.header)}\n`, "utf8"), output.png])
 			: `${JSON.stringify(output.header)}\n`,
 	);
+	return 0;
+}
+
+export async function runMachineScreenDaemon(
+	input: Readable,
+	output: Writable,
+	ports: MachineScreenPorts = machineScreenPorts(),
+	readBootId: () => Promise<string> = async () => (await readFile("/proc/sys/kernel/random/boot_id", "utf8")).trim(),
+): Promise<number> {
+	const bootId = await readBootId().catch(() => undefined);
+	const writeFrame = (frame: Record<string, unknown>) => {
+		if (!output.destroyed && !output.writableEnded) output.write(`${JSON.stringify(frame)}\n`);
+	};
+	writeFrame({
+		schema: MACHINE_SCREEN_DAEMON_SCHEMA,
+		type: "ready",
+		...(bootId ? { bootId } : {}),
+	});
+	const decoder = new StringDecoder("utf8");
+	let buffer = "";
+	let chain: Promise<void> = Promise.resolve();
+	await new Promise<void>((done) => {
+		let finished = false;
+		const handleLine = (line: string) => {
+			let parsed: Record<string, unknown>;
+			try {
+				parsed = JSON.parse(line) as Record<string, unknown>;
+			} catch {
+				return;
+			}
+			const id = typeof parsed.id === "string" ? parsed.id : "";
+			const op = typeof parsed.op === "string" ? parsed.op : "";
+			const expectedBootId = typeof parsed.expectedBootId === "string" ? parsed.expectedBootId : undefined;
+			const stdinText = typeof parsed.stdin === "string" ? parsed.stdin : undefined;
+			if (!id || !op) return;
+			chain = chain.then(async () => {
+				try {
+					if (op === "ping") {
+						writeFrame({ schema: MACHINE_SCREEN_DAEMON_SCHEMA, type: "reply", id, result: { ok: true } });
+						return;
+					}
+					if (op !== "screen") {
+						writeFrame({
+							schema: MACHINE_SCREEN_DAEMON_SCHEMA,
+							type: "reply",
+							id,
+							error: "SCREEN_REQUEST_INVALID",
+						});
+						return;
+					}
+					if (expectedBootId !== undefined) {
+						const liveBoot = await readBootId().catch(() => undefined);
+						if (liveBoot !== expectedBootId) {
+							writeFrame({
+								schema: MACHINE_SCREEN_DAEMON_SCHEMA,
+								type: "reply",
+								id,
+								error: "MACHINE_GUEST_BOOT_CHANGED",
+							});
+							return;
+						}
+					}
+					let req: unknown = null;
+					if (stdinText !== undefined && Buffer.byteLength(stdinText, "utf8") <= 16384) {
+						try {
+							req = JSON.parse(stdinText);
+						} catch {
+							req = null;
+						}
+					}
+					const out = await machineScreen(req, ports);
+					if (out.kind === "taken") {
+						writeFrame({ schema: MACHINE_SCREEN_DAEMON_SCHEMA, type: "reply", id, result: { kind: "taken" } });
+					} else if (out.kind === "refused") {
+						writeFrame({
+							schema: MACHINE_SCREEN_DAEMON_SCHEMA,
+							type: "reply",
+							id,
+							result: { kind: "refused", code: out.code },
+						});
+					} else {
+						writeFrame({
+							schema: MACHINE_SCREEN_DAEMON_SCHEMA,
+							type: "reply",
+							id,
+							result: {
+								kind: "screen",
+								header: out.header,
+								pngBase64: out.png ? out.png.toString("base64") : null,
+							},
+						});
+					}
+				} catch {
+					writeFrame({ schema: MACHINE_SCREEN_DAEMON_SCHEMA, type: "reply", id, error: "MACHINE_SCREEN_FAILED" });
+				}
+			});
+		};
+		input.on("data", (chunk: Buffer | string) => {
+			buffer += typeof chunk === "string" ? chunk : decoder.write(chunk);
+			let nl = buffer.indexOf("\n");
+			while (nl >= 0) {
+				const line = buffer.slice(0, nl).trim();
+				buffer = buffer.slice(nl + 1);
+				if (line) handleLine(line);
+				nl = buffer.indexOf("\n");
+			}
+			if (Buffer.byteLength(buffer) > 65536) buffer = "";
+		});
+		const finish = () => {
+			if (finished) return;
+			finished = true;
+			buffer += decoder.end();
+			if (buffer.trim()) {
+				handleLine(buffer.trim());
+				buffer = "";
+			}
+			chain.finally(() => done());
+		};
+		input.once("end", finish);
+		input.once("close", finish);
+	});
 	return 0;
 }

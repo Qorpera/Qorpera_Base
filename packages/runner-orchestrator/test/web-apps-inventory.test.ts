@@ -277,8 +277,9 @@ describe("webApps node inventory and observer", () => {
 	});
 
 	it("rejects invalid or colliding webApps policies", () => {
+		expect(makePolicy(makeWebAppsPolicy({ maxContainers: 2048 })).webApps?.maxContainers).toBe(2048);
 		expect(() => makePolicy(makeWebAppsPolicy({ maxContainers: 0 }))).toThrow("INVALID_NODE_INVENTORY_POLICY");
-		expect(() => makePolicy(makeWebAppsPolicy({ maxContainers: 1025 }))).toThrow("INVALID_NODE_INVENTORY_POLICY");
+		expect(() => makePolicy(makeWebAppsPolicy({ maxContainers: 2049 }))).toThrow("INVALID_NODE_INVENTORY_POLICY");
 		expect(() =>
 			makePolicy(makeWebAppsPolicy({ project: "qorpera-codehost-0123456789abcdef0123456789abcdef" })),
 		).toThrow("INVALID_NODE_INVENTORY_POLICY");

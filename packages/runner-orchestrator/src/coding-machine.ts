@@ -394,6 +394,8 @@ type Client = Pick<LxdTrackedClient, "getInstance" | "submitInstanceOperation" |
 export type CodingMachineDesiredState = "running" | "stopped" | "deleted";
 export interface CodingMachineStandbyClaim {
 	readonly operationId: string;
+	readonly started?: boolean;
+	readonly startOperationId?: string;
 }
 export interface CodingMachineReconcileOptions {
 	plan: CodingMachineJournalPlan;
@@ -1048,8 +1050,13 @@ export async function reconcileCodingMachine(
 	signal.throwIfAborted();
 	let action: Action;
 	if (!tail) {
-		// An existing name, even with identical labels, is not proof of our create.
-		if (instance) return result("recovery-required");
+		const isPreAdoptedStandby =
+			instance !== undefined &&
+			options.claimStandby !== undefined &&
+			plan.request != null &&
+			instance.config["user.qorpera.schema"] === "qorpera.machine-standby/v1" &&
+			instance.config["user.qorpera.standby_image"] === plan.request.source.fingerprint;
+		if (instance && !isPreAdoptedStandby) return result("recovery-required");
 		if (intent !== "run") return result("absent");
 		if (!plan.request) return result("recovery-required");
 		action = "create";
@@ -1273,6 +1280,25 @@ export async function reconcileCodingMachine(
 			const startDispatched = await append({ action: "start", kind: "dispatch", operationId: null, state: null });
 			if (!startDispatched) return result("pending");
 			tail = startDispatched;
+			if (claimedStandby.started && claimedStandby.startOperationId) {
+				if (!UUID_PATTERN.test(claimedStandby.startOperationId))
+					throw new Error("CODING_MACHINE_OPERATION_UNBOUND");
+				const startAccepted = await append({
+					action: "start",
+					kind: "accepted",
+					operationId: claimedStandby.startOperationId,
+					state: null,
+				});
+				if (!startAccepted) throw new Error("CODING_MACHINE_JOURNAL_CONFLICT");
+				const startSettled = await append({
+					action: "start",
+					kind: "settled",
+					operationId: claimedStandby.startOperationId,
+					state: "succeeded",
+				});
+				if (!startSettled) throw new Error("CODING_MACHINE_JOURNAL_CONFLICT");
+				return result("running");
+			}
 		}
 	}
 	let operationId: string;

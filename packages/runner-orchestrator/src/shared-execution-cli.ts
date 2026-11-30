@@ -130,7 +130,7 @@ export async function sharedExecutionConfigFromEnvironment(): Promise<{
 	const host = process.env.QORPERA_RUNNER_PROVIDER_HOST ?? "127.0.0.1";
 	if (host !== "127.0.0.1" && host !== "localhost")
 		throw new Error("The shared execution service answers its co-located orchestrator on loopback only");
-	const slotCount = integer("QORPERA_SHARED_EXECUTION_SLOTS", 16, 1, 64);
+	const slotCount = integer("QORPERA_SHARED_EXECUTION_SLOTS", 16, 1, 128);
 	const config: SharedExecutionProviderConfig = {
 		adapterId: required("QORPERA_RUNNER_PROVIDER_ADAPTER"),
 		hostId: required("QORPERA_SHARED_EXECUTION_HOST_ID"),

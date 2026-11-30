@@ -150,15 +150,11 @@ export type CompanyMachineRequestShape = (
  * of these or the current shape made it from the same binding. A release that changes the shape adds the shape as it
  * was here, written out as it stood (never derived from the current one). Empty: the shape has not changed since this
  * list began. */
-export const EARLIER_COMPANY_MACHINE_REQUESTS: readonly CompanyMachineRequestShape[] = [];
+export const COMPANY_MACHINE_QEMU_CONF =
+	'[device "qemu_balloon"]\nfree-page-reporting = "on"\n[object "mem0"]\nmerge = "on"\n';
 
-/** The current shape. Its name and its user.qorpera.placement_id and user.qorpera.instance_sha256 markers never change
- * from one shape to the next: a stop and a delete know the placement's instance by them alone. */
-function companyMachineRequest(
-	binding: Readonly<LxdCompanyMachineBinding>,
-	instanceSha256: string,
-): LxdCreateInstanceRequest {
-	return {
+export const EARLIER_COMPANY_MACHINE_REQUESTS: readonly CompanyMachineRequestShape[] = [
+	(binding, instanceSha256) => ({
 		name: lxdCompanyMachineName(binding.placementId),
 		type: "virtual-machine",
 		profiles: [],
@@ -168,8 +164,6 @@ function companyMachineRequest(
 			"boot.autostart": "false",
 			"limits.cpu": String(binding.cpus),
 			"limits.memory": String(binding.memoryBytes),
-			// /dev/lxd offers the guest nothing: no LXD API, no config, no metadata. The host starts every stream
-			// into the machine; no pass or secret is ever in its config.
 			"security.devlxd": "false",
 			"user.qorpera.schema": binding.schema,
 			"user.qorpera.machine_id": binding.machineId,
@@ -184,9 +178,40 @@ function companyMachineRequest(
 		},
 		devices: {
 			root: { type: "disk", path: "/", pool: binding.storagePool, size: String(binding.rootDiskBytes) },
-			// On the agents' bridge: machines never reach each other or pretend to be another machine (LXD's MAC
-			// filter and port isolation, and the exit's bridge rules). Its MAC comes from the agent plug right before
-			// the create (withAgentPlug).
+			network: agentPlugCard("eth0"),
+		},
+	}),
+];
+
+function companyMachineRequest(
+	binding: Readonly<LxdCompanyMachineBinding>,
+	instanceSha256: string,
+): LxdCreateInstanceRequest {
+	return {
+		name: lxdCompanyMachineName(binding.placementId),
+		type: "virtual-machine",
+		profiles: [],
+		source: { type: "image", fingerprint: binding.imageFingerprint },
+		config: {
+			"boot.mode": "uefi-secureboot",
+			"boot.autostart": "false",
+			"limits.cpu": String(binding.cpus),
+			"limits.memory": String(binding.memoryBytes),
+			"raw.qemu.conf": COMPANY_MACHINE_QEMU_CONF,
+			"security.devlxd": "false",
+			"user.qorpera.schema": binding.schema,
+			"user.qorpera.machine_id": binding.machineId,
+			"user.qorpera.placement_id": binding.placementId,
+			"user.qorpera.allocation_id": binding.placementId,
+			"user.qorpera.company_id": binding.companyId,
+			"user.qorpera.environment_id": binding.environmentId,
+			"user.qorpera.provider_id": binding.providerId,
+			"user.qorpera.instance_sha256": instanceSha256,
+			"user.qorpera.provider_policy_sha256": binding.providerPolicySha256,
+			"user.qorpera.bootstrap_sha256": binding.bootstrapSha256,
+		},
+		devices: {
+			root: { type: "disk", path: "/", pool: binding.storagePool, size: String(binding.rootDiskBytes) },
 			network: agentPlugCard("eth0"),
 		},
 	};

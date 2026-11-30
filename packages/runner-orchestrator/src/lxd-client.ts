@@ -44,7 +44,7 @@ const MAX_EXEC_PIPE_ENVIRONMENT = 256;
 /** Each stdin message; the next waits for the socket to drain. */
 const EXEC_PIPE_MESSAGE_BYTES = 64 * 1024;
 
-export type LxdInstancePowerAction = "start" | "stop";
+export type LxdInstancePowerAction = "start" | "stop" | "freeze" | "unfreeze";
 
 export interface LxdInstanceRecord {
 	name: string;

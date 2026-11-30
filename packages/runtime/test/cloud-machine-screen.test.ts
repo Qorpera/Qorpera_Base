@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { PassThrough } from "node:stream";
 import {
 	MACHINE_SCREEN_ACTION_TAKEN_EXIT,
+	MACHINE_SCREEN_DAEMON_SCHEMA,
 	MACHINE_SCREEN_KILL_MS,
 	MACHINE_SCREEN_STEP_MS,
 	MACHINE_SCREEN_XDOTOOL_COMMANDS,
@@ -13,6 +15,7 @@ import {
 	parseMachineScreenAction,
 	parseMachineScreenHeader,
 	runMachineScreenCli,
+	runMachineScreenDaemon,
 } from "@qorpera/runtime/cloud-machine-screen";
 import { describe, expect, it, vi } from "vitest";
 
@@ -514,5 +517,50 @@ describe("machine_screen's helper as a program", () => {
 			"SCREEN_REQUEST_INVALID",
 		);
 		expect(argued.runs).toEqual([]);
+	});
+
+	it("serves repeated screen requests over persistent NDJSON daemon with boot-id verification", async () => {
+		const bootId = randomUUID();
+		const m = machine();
+		const stdin = new PassThrough();
+		const stdout = new PassThrough();
+		const frames: Record<string, unknown>[] = [];
+		let buf = "";
+		stdout.on("data", (chunk: Buffer) => {
+			buf += chunk.toString("utf8");
+			for (let nl = buf.indexOf("\n"); nl >= 0; nl = buf.indexOf("\n")) {
+				frames.push(JSON.parse(buf.slice(0, nl)) as Record<string, unknown>);
+				buf = buf.slice(nl + 1);
+			}
+		});
+		const doneRun = runMachineScreenDaemon(stdin, stdout, m.ports, async () => bootId);
+		const lookReq = request();
+		const clickReq = action({ type: "click", x: 12, y: 34 });
+		stdin.write(
+			`${JSON.stringify({ id: "r1", op: "screen", expectedBootId: bootId, stdin: JSON.stringify(lookReq) })}\n`,
+		);
+		stdin.write(
+			`${JSON.stringify({ id: "r2", op: "screen", expectedBootId: bootId, stdin: JSON.stringify(clickReq) })}\n`,
+		);
+		stdin.write(
+			`${JSON.stringify({ id: "r3", op: "screen", expectedBootId: bootId, stdin: JSON.stringify(clickReq) })}\n`,
+		);
+		stdin.write(
+			`${JSON.stringify({ id: "r4", op: "screen", expectedBootId: randomUUID(), stdin: JSON.stringify(lookReq) })}\n`,
+		);
+		stdin.end();
+		expect(await doneRun).toBe(0);
+		expect(frames[0]).toEqual({ schema: MACHINE_SCREEN_DAEMON_SCHEMA, type: "ready", bootId });
+		const r1 = frames.find((f) => f.id === "r1")?.result as {
+			kind: string;
+			pngBase64: string;
+			header: { png: number };
+		};
+		expect(r1.kind).toBe("screen");
+		expect(Buffer.from(r1.pngBase64, "base64")).toEqual(PNG);
+		expect(r1.header.png).toBe(PNG.length);
+		expect(frames.find((f) => f.id === "r2")?.result).toMatchObject({ kind: "screen" });
+		expect(frames.find((f) => f.id === "r3")?.result).toEqual({ kind: "taken" });
+		expect(frames.find((f) => f.id === "r4")?.error).toBe("MACHINE_GUEST_BOOT_CHANGED");
 	});
 });
