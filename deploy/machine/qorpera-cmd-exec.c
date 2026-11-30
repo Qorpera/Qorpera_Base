@@ -20,7 +20,7 @@
 #define REFUSED_EXIT_CODE 125
 #define STATE_ROOT "/var/lib/qorpera-machine"
 #define RUNTIME_ROOT "/run/qorpera-machine"
-#define IDENTITY_PATH STATE_ROOT "/identity.json"
+#define IDENTITY_PATH RUNTIME_ROOT "/machine.json"
 #define LEASE_PATH RUNTIME_ROOT "/lease.json"
 #define RELAYS_ENDED_PATH RUNTIME_ROOT "/relays-ended.log"
 #define BOOT_ID_PATH "/proc/sys/kernel/random/boot_id"
