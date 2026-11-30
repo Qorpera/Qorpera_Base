@@ -363,6 +363,9 @@ test("the image has a desktop that only `desktop start` starts, with Chromium sa
 			file,
 		);
 	}
+	const cmdExec = read("deploy/machine/qorpera-cmd-exec.c");
+	assert.match(cmdExec, /^#define IDENTITY_PATH RUNTIME_ROOT "\/machine\.json"$/m);
+	assert.match(cmdExec, /^#define LEASE_PATH RUNTIME_ROOT "\/lease\.json"$/m);
 	const unit = read("deploy/machine/qorpera-machine-desktop.service");
 	assert.doesNotMatch(unit, /^\[Install\]/m);
 	assert.match(unit, /\nSlice=qorpera-machine\.slice\n/);
