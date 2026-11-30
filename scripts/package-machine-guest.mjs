@@ -35,6 +35,7 @@ const units = [
 	"qorpera-machine-memory-guard.service",
 	"qorpera-machine-desktop-dock.path",
 	"qorpera-machine-desktop-dock.service",
+	"qorpera-grow-root.service",
 ];
 // The desktop (9 Nov 2026): its session, the agents' `desktop` command and Chromium's AppArmor profile. Since 10 Nov
 // 2026 also the page `desktop selftest` opens, the browser's managed policy (no translate offer, no sign-in), a
@@ -80,6 +81,7 @@ const files = [
 	// The agent's home (13 Nov 2026): the account Codex's own shell runs as reaches root without a password, as every
 	// coding session's user does, so that shell can do on the machine everything `machine_run` does there as root.
 	{ file: "qorpera-agent.sudoers", installedPath: "/etc/sudoers.d/qorpera-agent", mode: "0440" },
+	{ file: "qorpera-grow-root", installedPath: "/usr/local/libexec/qorpera-machine/qorpera-grow-root", mode: "0555" },
 ];
 await Promise.all([...units, ...files.map((entry) => entry.file)].map((file) => readFile(`deploy/machine/${file}`)));
 // The desktop's pictures (the dock icons and the backdrop sets), one archive the image build unpacks at

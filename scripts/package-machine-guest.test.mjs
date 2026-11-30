@@ -347,6 +347,7 @@ test("the image has a desktop that only `desktop start` starts, with Chromium sa
 		{ file: "render-assets.md", installedPath: "/opt/qorpera-assets/README.md", mode: "0444" },
 		{ file: "render-assets-preview.jpg", installedPath: "/opt/qorpera-assets/preview.jpg", mode: "0444" },
 		{ file: "qorpera-agent.sudoers", installedPath: "/etc/sudoers.d/qorpera-agent", mode: "0440" },
+		{ file: "qorpera-grow-root", installedPath: "/usr/local/libexec/qorpera-machine/qorpera-grow-root", mode: "0555" },
 	]);
 	const required = words(imageScript.match(/for file in ([^;]+); do\n\t\[\[ -f \$PACKAGE\/\$file \]\]/)[1]);
 	for (const { file, installedPath, mode } of files) {
@@ -2737,4 +2738,13 @@ test("desktop serve cleans up stale markers on failure and never clobbers an occ
 	} finally {
 		await rm(work, { recursive: true, force: true });
 	}
+});
+
+test("the image disables cloud-init cleanly with grow-root, valid netplan, static hostname, and no metadata templates", () => {
+	assert.match(imageScript, /cloud-guest-utils/);
+	assert.match(imageScript, /systemctl enable [^\n]*qorpera-grow-root\.service/);
+	assert.match(imageScript, /name: \\"en\*\\"/);
+	assert.doesNotMatch(imageScript, /name: \\"en\* eth\*\\"/);
+	assert.match(imageScript, /echo qorpera-machine >\/etc\/hostname/);
+	assert.match(imageScript, /lx config template delete "\$BUILDER" "\$template"/);
 });

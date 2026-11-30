@@ -2484,6 +2484,7 @@ export async function runCodingGuestDaemon(
 	let buffer = "";
 	const inflight = new Set<Promise<void>>();
 	await new Promise<void>((done) => {
+		let finished = false;
 		const handleLine = (line: string) => {
 			let parsed: Record<string, unknown>;
 			try {
@@ -2531,8 +2532,11 @@ export async function runCodingGuestDaemon(
 				if (line) handleLine(line);
 				nl = buffer.indexOf("\n");
 			}
+			if (Buffer.byteLength(buffer) > 1048576) buffer = "";
 		});
 		const finish = () => {
+			if (finished) return;
+			finished = true;
 			buffer += decoder.end();
 			if (buffer.trim()) {
 				handleLine(buffer.trim());

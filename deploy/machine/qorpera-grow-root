@@ -1,0 +1,22 @@
+#!/bin/bash
+set -euo pipefail
+read -r source fstype < <(findmnt -no SOURCE,FSTYPE /)
+[[ $fstype == ext4 ]] || exit 0
+part=$(basename "$(readlink -f "$source")")
+disk=$(lsblk -no PKNAME "/dev/$part")
+number=$(<"/sys/class/block/$part/partition")
+read -r disk_sectors <"/sys/class/block/$disk/size"
+read -r start_sector <"/sys/class/block/$part/start"
+read -r part_sectors <"/sys/class/block/$part/size"
+gap=$(( (disk_sectors - start_sector - part_sectors) * 512 ))
+if (( gap >= 1048576 )); then
+	growpart "/dev/$disk" "$number" || [[ $? -eq 1 ]]
+	read -r part_sectors <"/sys/class/block/$part/size"
+fi
+part_bytes=$(( part_sectors * 512 ))
+super=$(dumpe2fs -h "/dev/$part" 2>/dev/null || true)
+blocks=$(awk -F: '/^Block count:/ {print $2 + 0}' <<<"$super")
+block=$(awk -F: '/^Block size:/ {print $2 + 0}' <<<"$super")
+if (( blocks <= 0 || block <= 0 || part_bytes - blocks * block >= block )); then
+	resize2fs "/dev/$part"
+fi

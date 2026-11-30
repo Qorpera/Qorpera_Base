@@ -106,7 +106,8 @@ for file in cloud-machine-guest.mjs cloud-machine-coding-value.mjs cloud-machine
 	desktop-selftest.html qorpera-chromium-policy.json chromium qorpera-machine-profile.sh playwright-check.cjs \
 	machine-memory lxd-agent-memory.conf qorpera-machine-desktop-dock.path qorpera-machine-desktop-dock.service \
 	desktop-look desktop-dock-open desktop-files qorpera-machine-desktop.tmpfiles render-check.py render-assets.tsv \
-	render-assets.md render-assets-preview.jpg desktop-art.tar qorpera-folder qorpera-agent.sudoers manifest.json; do
+	render-assets.md render-assets-preview.jpg desktop-art.tar qorpera-folder qorpera-agent.sudoers \
+	qorpera-grow-root qorpera-grow-root.service manifest.json; do
 	[[ -f $PACKAGE/$file ]] || { echo "package misses $file" >&2; exit 1; }
 done
 [[ $(sha256sum <"$PACKAGE/qorpera-folder" | cut -d' ' -f1) == "$EXPECTED_FOLDER_PROGRAM_SHA256" ]] ||
@@ -156,7 +157,7 @@ lx exec "$BUILDER" -- env NODE_VERSION="$NODE_VERSION" NODE_SHA256="$NODE_SHA256
 	apt-get update
 	apt-get install -y --no-install-recommends ca-certificates curl git jq unzip zip xz-utils make pkg-config sudo \
 		build-essential python3 python3-venv python3-pip docker.io docker-compose-v2 docker-buildx \
-		ripgrep fd-find sqlite3 libreoffice-nogui fuse3 file ffmpeg openssh-sftp-server \
+		ripgrep fd-find sqlite3 libreoffice-nogui fuse3 cloud-guest-utils file ffmpeg openssh-sftp-server \
 		imagemagick webp python3-pil python3-numpy libxrender1 libxxf86vm1 libxi6 libsm6 libice6 libgl1 \
 		poppler-utils python3-fonttools python3-brotli python3-pypdf \
 		tigervnc-standalone-server xfce4-session xfwm4 xfce4-panel xfdesktop4 xfce4-terminal xfconf thunar dbus-x11 \
@@ -280,6 +281,7 @@ lx exec "$BUILDER" -- env NODE_VERSION="$NODE_VERSION" NODE_SHA256="$NODE_SHA256
 	# Its look (the dock, the backdrop, the windows) is written into the account by its session at every start
 	# (desktop-look, which the package brings), from the pictures unpacked here; nothing of it is kept in the account.
 	install -d -o root -g root -m 0755 /opt/qorpera-machine /opt/qorpera-folder /usr/share/qorpera-desktop
+	install -d -o root -g root -m 0755 /usr/local/libexec/qorpera-machine
 	# Where a machine names the figure of the agent it belongs to (one word in desktop-figure; no file: the neutral
 	# backdrop).
 	install -d -o root -g root -m 0755 /etc/qorpera-machine
@@ -327,6 +329,7 @@ lx file push "$PACKAGE/qorpera-machine-desktop.tmpfiles" "$BUILDER/etc/tmpfiles.
 # The agent's home (slice 1): the account Codex's own shell runs as reaches root without a password, so that shell can
 # do on the machine everything `machine_run` does there as root. The desktop's account gets none of it.
 lx file push "$PACKAGE/qorpera-agent.sudoers" "$BUILDER/etc/sudoers.d/qorpera-agent" --uid 0 --gid 0 --mode 0440
+lx file push "$PACKAGE/qorpera-grow-root" "$BUILDER/usr/local/libexec/qorpera-machine/qorpera-grow-root" --uid 0 --gid 0 --mode 0555
 lx file push "$PACKAGE/render-check.py" "$BUILDER/opt/qorpera-machine/render-check.py" --uid 0 --gid 0 --mode 0444
 lx file push "$PACKAGE/render-assets.tsv" "$BUILDER/opt/qorpera-assets/SOURCES.tsv" --uid 0 --gid 0 --mode 0444
 lx file push "$PACKAGE/render-assets.md" "$BUILDER/opt/qorpera-assets/README.md" --uid 0 --gid 0 --mode 0444
@@ -335,13 +338,14 @@ lx file push "$PACKAGE/render-assets-preview.jpg" "$BUILDER/opt/qorpera-assets/p
 lx file push "$PACKAGE/desktop-art.tar" "$BUILDER/tmp/desktop-art.tar" --uid 0 --gid 0 --mode 0644
 for unit in qorpera-machine.slice qorpera-machine-watchdog.service qorpera-machine-watchdog.timer qorpera-machine-folder.service \
 	qorpera-machine-desktop.service qorpera-machine-memory.service qorpera-machine-memory-guard.service \
-	qorpera-machine-desktop-dock.path qorpera-machine-desktop-dock.service; do
+	qorpera-machine-desktop-dock.path qorpera-machine-desktop-dock.service qorpera-grow-root.service; do
 	lx file push "$PACKAGE/$unit" "$BUILDER/etc/systemd/system/$unit" --uid 0 --gid 0 --mode 0644
 done
 lx exec "$BUILDER" -- env EXPECTED_FOLDER_PROGRAM_SHA256="$EXPECTED_FOLDER_PROGRAM_SHA256" EXPECTED_CODEX_SHA256="$EXPECTED_CODEX_SHA256" \
 	PLAYWRIGHT_VERSION="$PLAYWRIGHT_VERSION" BLENDER_VERSION="$BLENDER_VERSION" bash -euo pipefail -c '
 	systemctl daemon-reload
 	systemctl enable qorpera-machine-watchdog.timer qorpera-machine-memory.service qorpera-machine-memory-guard.service
+	systemctl enable qorpera-grow-root.service
 	# The desktop look (12 Nov 2026): the pictures, root-owned and read-only for everyone else; the unit that hears a
 	# press on the dock, from every boot on; and the folder such a press asks in, as a boot makes it.
 	tar -xf /tmp/desktop-art.tar -C /usr/share/qorpera-desktop --no-same-owner
@@ -1419,13 +1423,22 @@ JS
 		/etc/systemd/system/qorpera-machine-folder.service
 	systemd-analyze verify /etc/systemd/system/qorpera-machine-desktop.service
 	systemd-analyze verify /etc/systemd/system/qorpera-machine-desktop-dock.path /etc/systemd/system/qorpera-machine-desktop-dock.service
-	systemd-analyze verify /etc/systemd/system/qorpera-machine-memory.service /etc/systemd/system/qorpera-machine-memory-guard.service
+	systemd-analyze verify /etc/systemd/system/qorpera-machine-memory.service /etc/systemd/system/qorpera-machine-memory-guard.service /etc/systemd/system/qorpera-grow-root.service
+	[[ $(systemctl is-enabled qorpera-grow-root.service) == enabled ]] || { echo "qorpera-grow-root.service is not enabled" >&2; exit 1; }
+	[[ $(systemctl is-enabled docker.socket) == enabled ]] || { echo "docker.socket is not enabled" >&2; exit 1; }
 	# Nothing of this build stays: logs, keys, caches (the LibreOffice profile too), the machine id.
 	apt-get clean
 	rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* /root/.cache /root/.npm /root/.config/libreoffice
 	if [[ -f /etc/default/grub ]] && command -v update-grub >/dev/null; then
 		install -d -o root -g root -m 0755 /etc/default/grub.d
-		printf "GRUB_TIMEOUT=0\nGRUB_RECORDFAIL_TIMEOUT=0\n" >/etc/default/grub.d/99-qorpera-boot.cfg
+		printf "%s\n" \
+			"GRUB_TIMEOUT=0" \
+			"GRUB_RECORDFAIL_TIMEOUT=0" \
+			"case \" \${GRUB_CMDLINE_LINUX_DEFAULT:-} \" in" \
+			"	*\" quiet \"*) ;;" \
+			"	*) GRUB_CMDLINE_LINUX_DEFAULT=\"\${GRUB_CMDLINE_LINUX_DEFAULT:+\$GRUB_CMDLINE_LINUX_DEFAULT }quiet\" ;;" \
+			"esac" \
+			>/etc/default/grub.d/99-qorpera-boot.cfg
 		chmod 0644 /etc/default/grub.d/99-qorpera-boot.cfg
 		update-grub
 	fi
@@ -1435,20 +1448,36 @@ JS
 		fi
 	done
 	install -d -o root -g root -m 0755 /etc/systemd/system/systemd-networkd-wait-online.service.d
-	printf "[Service]\nExecStart=\nExecStart=/lib/systemd/systemd-networkd-wait-online --any --timeout=15\n" \
+	printf "[Service]\nExecStart=\nExecStart=/usr/lib/systemd/systemd-networkd-wait-online --any --timeout=15\n" \
 		>/etc/systemd/system/systemd-networkd-wait-online.service.d/10-qorpera-any.conf
 	chmod 0644 /etc/systemd/system/systemd-networkd-wait-online.service.d/10-qorpera-any.conf
 	systemd-analyze verify systemd-networkd-wait-online.service
 	rm -f /etc/netplan/50-cloud-init.yaml
 	install -d -o root -g root -m 0755 /etc/netplan
-	printf "network:\n  version: 2\n  renderer: networkd\n  ethernets:\n    all-en:\n      match:\n        name: \"en* eth*\"\n      dhcp4: true\n      optional: false\n" \
-		>/etc/netplan/99-qorpera-dhcp.yaml
-	chmod 0600 /etc/netplan/99-qorpera-dhcp.yaml
+	printf "%s\n" \
+		"network:" \
+		"  version: 2" \
+		"  renderer: networkd" \
+		"  ethernets:" \
+		"    card:" \
+		"      match:" \
+		"        name: \"en*\"" \
+		"      dhcp4: true" \
+		"      dhcp-identifier: mac" \
+		"      dhcp6: false" \
+		"      accept-ra: false" \
+		"      link-local: []" \
+		>/etc/netplan/10-qorpera-machine.yaml
+	chmod 0600 /etc/netplan/10-qorpera-machine.yaml
+	echo qorpera-machine >/etc/hostname
+	printf "%s\n" "127.0.0.1 localhost" "127.0.1.1 qorpera-machine" "::1 localhost ip6-localhost ip6-loopback" \
+		"ff02::1 ip6-allnodes" "ff02::2 ip6-allrouters" >/etc/hosts
 	netplan generate
 	cloud-init clean --logs --machine-id
 	mkdir -p /etc/cloud && touch /etc/cloud/cloud-init.disabled
 	rm -f /etc/ssh/ssh_host_*
 	journalctl --rotate --vacuum-time=1s >/dev/null 2>&1 || true
+	fstrim -v / || true
 	# The builder has the smallest machine disk (10 GiB): say how much of it is free, and refuse an image that leaves
 	# that machine too little room to work in. Measured here, after the clean-up, because that is what a machine gets:
 	# the packages apt downloaded and the caches of this build are gone (measured before it, the second build on a
@@ -1460,6 +1489,14 @@ JS
 	sync
 '
 lx stop "$BUILDER"
+{ lx config metadata show "$BUILDER" | awk '/^templates:/ {skip = 1; next} /^[^ ]/ {skip = 0} !skip'; echo "templates: {}"; } |
+	lx config metadata edit "$BUILDER"
+lx config template list "$BUILDER" --format csv | while read -r template; do
+	lx config template delete "$BUILDER" "$template" </dev/null
+done
+TEMPLATES=$(lx config metadata show "$BUILDER" | awk '/^templates:/ {print; skip = 1; next} /^[^ ]/ {skip = 0} skip')
+[[ $TEMPLATES == "templates: {}" && -z $(lx config template list "$BUILDER" --format csv) ]] ||
+	{ echo "the builder keeps metadata templates: $TEMPLATES" >&2; exit 1; }
 lx publish "$BUILDER" --alias "$ALIAS" --compression zstd description="Qorpera company machine $STAMP (Ubuntu 26.04, Docker, Node $NODE_VERSION, toolbox, company folder, desktop with Chromium $CHROMIUM_VERSION, Playwright $PLAYWRIGHT_VERSION)"
 FINGERPRINT=$(lx image info "$ALIAS" | awk '/^Fingerprint:/ {print $2}')
 [[ $FINGERPRINT =~ ^[0-9a-f]{64}$ ]] || { echo "no image fingerprint" >&2; exit 1; }

@@ -5305,6 +5305,7 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 				machine,
 				bootId: guest.bootId,
 				uid: guest.folder.uid,
+				guest: this.#guestClient(machine, folder.client, guest.bootId),
 			};
 			// Its view, under the attachment and while SQL keeps it, never beside the machine's lifecycle steps. A view it
 			// replaces is one whose attachment SQL let lapse: how that one ended is reported. One the node closed is not

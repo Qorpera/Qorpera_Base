@@ -1,6 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, constants } from "node:fs";
+import { appendFileSync, constants, type FSWatcher, watch as watchFs } from "node:fs";
 import { lstat, mkdir, open, readdir, readFile, rename, rm } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { connect as tcpConnect } from "node:net";
@@ -1665,64 +1665,63 @@ function parseReadArgs(args: readonly string[]) {
 	return { commandId: commandId as string, read };
 }
 
+interface DaemonControl {
+	readonly serialize: <T>(work: () => Promise<T>) => Promise<T>;
+	readonly waitCommandEnd: (commandId: string, ms: number) => Promise<void>;
+	readonly watchCommand: (commandId: string) => void;
+}
+
+const START_WAIT_STEPS_MS = [20, 40, 80, 150, 250] as const;
+
 async function dispatchMachineGuestOp(
 	op: string,
 	args: readonly string[],
 	stdin: string | undefined,
 	waitMs: number | undefined,
 	ports: MachineGuestPorts,
-	emitEvent?: (frame: Record<string, unknown>) => void,
+	daemon?: DaemonControl,
 	expectedBootId?: string,
 ): Promise<unknown> {
 	const [a, b] = args;
+	const runControl = <T>(work: () => Promise<T>): Promise<T> => (daemon ? daemon.serialize(work) : work());
 	if (op === "ping" && args.length === 0) return { ok: true };
-	if (op === "prepare" && args.length === 2) return prepareMachineGuest(guestUuid(a), Number(b), ports);
+	if (op === "prepare" && args.length === 2)
+		return runControl(() => prepareMachineGuest(guestUuid(a), Number(b), ports));
 	if (op === "refresh-lease" && args.length === 1 && /^[1-9][0-9]{4,6}$/.test(a))
-		return refreshMachineLease(Number(a), ports);
+		return runControl(() => refreshMachineLease(Number(a), ports));
 	if (op === "start" && args.length === 1) {
-		if (expectedBootId !== undefined) {
-			const actualBoot = await (ports.bootId ?? currentBoot)().catch(() => undefined);
-			if (actualBoot !== expectedBootId) throw new Error("MACHINE_GUEST_BOOT_CHANGED");
-		}
-		if (stdin !== undefined) {
-			requireRoot(ports);
-			const parsed = parseCloudMachineCommandRequest(JSON.parse(stdin));
-			if (parsed.commandId !== a) throw new Error("MACHINE_GUEST_COMMAND_SCOPE_CHANGED");
-			const inboxPath = join(roots(ports).inbox, `${guestUuid(a)}.json`);
-			await mkdir(roots(ports).inbox, { recursive: true, mode: 0o700 });
-			await writeJson(inboxPath, parsed, 0o400);
-		}
-		let current = await startMachineCommand(a, ports);
+		let current = await runControl(async () => {
+			if (expectedBootId !== undefined) {
+				const actualBoot = await (ports.bootId ?? currentBoot)().catch(() => undefined);
+				if (actualBoot !== expectedBootId) throw new Error("MACHINE_GUEST_BOOT_CHANGED");
+			}
+			if (stdin !== undefined) {
+				requireRoot(ports);
+				const parsed = parseCloudMachineCommandRequest(JSON.parse(stdin));
+				if (parsed.commandId !== a) throw new Error("MACHINE_GUEST_COMMAND_SCOPE_CHANGED");
+				const inboxPath = join(roots(ports).inbox, `${guestUuid(a)}.json`);
+				await mkdir(roots(ports).inbox, { recursive: true, mode: 0o700 });
+				await writeJson(inboxPath, parsed, 0o400);
+			}
+			return startMachineCommand(a, ports);
+		});
 		const boundMs = typeof waitMs === "number" && Number.isFinite(waitMs) ? Math.min(Math.max(0, waitMs), 10000) : 0;
 		const sleep = ports.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
 		if (boundMs > 0 && current.state === "running") {
 			const deadline = Date.now() + boundMs;
-			let step = 5;
+			let stepIndex = 0;
 			while (current.state === "running" && Date.now() < deadline) {
-				await sleep(Math.min(step, Math.max(1, deadline - Date.now())));
+				const delayMs = Math.min(
+					START_WAIT_STEPS_MS[Math.min(stepIndex, START_WAIT_STEPS_MS.length - 1)]!,
+					Math.max(1, deadline - Date.now()),
+				);
+				stepIndex += 1;
+				if (daemon) await daemon.waitCommandEnd(a, delayMs);
+				else await sleep(delayMs);
 				current = await readMachineCommand(a, {}, ports);
-				step = Math.min(50, step * 2);
 			}
 		}
-		if (emitEvent && current.state === "running") {
-			void (async () => {
-				for (let n = 0; n < 120; n++) {
-					await sleep(50);
-					const next = await readMachineCommand(a, {}, ports).catch(() => undefined);
-					if (!next) return;
-					if (TERMINAL.has(next.state)) {
-						emitEvent({
-							schema: MACHINE_GUEST_DAEMON_SCHEMA,
-							type: "event",
-							event: "command-ended",
-							commandId: a,
-							data: { state: next.state, exitCode: next.exitCode },
-						});
-						return;
-					}
-				}
-			})();
-		}
+		if (daemon && current.state === "running") daemon.watchCommand(a);
 		return current;
 	}
 	if (op === "cancel" && args.length === 1) return cancelMachineCommand(a, ports);
@@ -1731,7 +1730,7 @@ async function dispatchMachineGuestOp(
 		return readMachineCommand(commandId, read, ports);
 	}
 	if (op === "observe" && args.length === 1) return observeMachine(a === "-" ? [] : a.split(","), ports);
-	if (op === "stop-commands" && args.length === 0) return stopMachineCommands(ports);
+	if (op === "stop-commands" && args.length === 0) return runControl(() => stopMachineCommands(ports));
 	if (op === "folder-mount" && args.length === 0) {
 		const input =
 			stdin !== undefined
@@ -1773,6 +1772,7 @@ export async function runMachineGuestDaemon(
 ): Promise<number> {
 	requireRoot(ports);
 	const boot = await (ports.bootId ?? currentBoot)().catch(() => undefined);
+	const sleep = ports.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
 	const writeFrame = (frame: Record<string, unknown>) => {
 		if (!output.destroyed && !output.writableEnded) output.write(`${JSON.stringify(frame)}\n`);
 	};
@@ -1784,55 +1784,228 @@ export async function runMachineGuestDaemon(
 	const decoder = new StringDecoder("utf8");
 	let buffer = "";
 	const inflight = new Set<Promise<void>>();
-	let chain: Promise<void> = Promise.resolve();
-	await new Promise<void>((done) => {
-		const handleLine = (line: string) => {
-			let parsed: Record<string, unknown>;
-			try {
-				parsed = JSON.parse(line) as Record<string, unknown>;
-			} catch {
+	let controlTail: Promise<unknown> = Promise.resolve();
+	const waiters = new Map<string, Set<() => void>>();
+	const watched = new Set<string>();
+	let endedOffset = 0;
+	let watcher: FSWatcher | undefined;
+	let safetyTimer: NodeJS.Timeout | undefined;
+	let readingEnded = false;
+	let closed = false;
+
+	const emitIfTerminal = async (commandId: string, retries: number): Promise<void> => {
+		for (let i = 0; i <= retries && !closed; i++) {
+			const next = await readMachineCommand(commandId, {}, ports).catch(() => undefined);
+			if (!next) return;
+			if (TERMINAL.has(next.state)) {
+				writeFrame({
+					schema: MACHINE_GUEST_DAEMON_SCHEMA,
+					type: "event",
+					event: "command-ended",
+					commandId,
+					data: { state: next.state, exitCode: next.exitCode },
+				});
 				return;
 			}
-			const id = typeof parsed.id === "string" ? parsed.id : "";
-			const op = typeof parsed.op === "string" ? parsed.op : "";
-			const args = Array.isArray(parsed.args) ? parsed.args.map(String) : [];
-			const stdin = typeof parsed.stdin === "string" ? parsed.stdin : undefined;
-			const waitMs = typeof parsed.waitMs === "number" ? parsed.waitMs : undefined;
-			const expectedBootId = typeof parsed.expectedBootId === "string" ? parsed.expectedBootId : undefined;
-			if (!id || !op) return;
-			const work = chain.then(async () => {
+			if (i < retries) await sleep(25);
+		}
+		if (!closed && watched.size < 64) {
+			watched.add(commandId);
+			armSafetyTimer();
+		}
+	};
+
+	const readEndedRelays = async (): Promise<void> => {
+		if (readingEnded || closed) return;
+		readingEnded = true;
+		try {
+			const raw = await missing(async () => {
+				const handle = await open(roots(ports).relaysEnded, constants.O_RDONLY | constants.O_NOFOLLOW);
 				try {
-					const result = await dispatchMachineGuestOp(op, args, stdin, waitMs, ports, writeFrame, expectedBootId);
-					writeFrame({ schema: MACHINE_GUEST_DAEMON_SCHEMA, type: "reply", id, result });
-				} catch (error) {
-					writeFrame({ schema: MACHINE_GUEST_DAEMON_SCHEMA, type: "reply", id, error: codingErrorCode(error) });
+					const stat = await handle.stat();
+					if (stat.size < endedOffset) endedOffset = 0;
+					const bytes = stat.size - endedOffset;
+					if (bytes <= 0) return "";
+					const buf = Buffer.alloc(Math.min(bytes, 262144));
+					const { bytesRead } = await handle.read(buf, 0, buf.length, endedOffset);
+					return buf.subarray(0, bytesRead).toString("utf8");
+				} finally {
+					await handle.close();
 				}
+			}).catch(() => "");
+			if (!raw) return;
+			const lastNl = raw.lastIndexOf("\n");
+			if (lastNl < 0) return;
+			const complete = raw.slice(0, lastNl + 1);
+			endedOffset += Buffer.byteLength(complete);
+			for (const line of complete.split("\n")) {
+				const [lineBoot, cmdId] = line.split(" ");
+				if (!cmdId || !UUID.test(cmdId) || (boot && lineBoot !== boot)) continue;
+				const wakeSet = waiters.get(cmdId);
+				if (wakeSet) {
+					waiters.delete(cmdId);
+					for (const wake of wakeSet) wake();
+				}
+				if (watched.delete(cmdId)) void emitIfTerminal(cmdId, 4);
+			}
+		} finally {
+			readingEnded = false;
+		}
+	};
+
+	const ensureWatcher = (): void => {
+		if (watcher || closed) return;
+		try {
+			watcher = watchFs(roots(ports).runtime, (_eventType, filename) => {
+				if (!filename || filename === "relays-ended.log") void readEndedRelays();
 			});
-			chain = work.catch(() => undefined);
-			inflight.add(work);
-			work.finally(() => inflight.delete(work));
-		};
-		input.on("data", (chunk: Buffer | string) => {
-			buffer += typeof chunk === "string" ? chunk : decoder.write(chunk);
-			let nl = buffer.indexOf("\n");
-			while (nl >= 0) {
-				const line = buffer.slice(0, nl).trim();
-				buffer = buffer.slice(nl + 1);
-				if (line) handleLine(line);
-				nl = buffer.indexOf("\n");
+			watcher.on("error", () => {
+				watcher?.close();
+				watcher = undefined;
+			});
+			watcher.unref?.();
+		} catch {
+			watcher = undefined;
+		}
+	};
+
+	const armSafetyTimer = (): void => {
+		if (safetyTimer || closed || watched.size === 0) return;
+		safetyTimer = setInterval(() => {
+			if (closed || watched.size === 0) {
+				if (safetyTimer) clearInterval(safetyTimer);
+				safetyTimer = undefined;
+				return;
 			}
+			void readEndedRelays();
+			for (const cmdId of [...watched]) {
+				void readMachineCommand(cmdId, {}, ports)
+					.then((next) => {
+						if (!TERMINAL.has(next.state) || !watched.delete(cmdId)) return;
+						writeFrame({
+							schema: MACHINE_GUEST_DAEMON_SCHEMA,
+							type: "event",
+							event: "command-ended",
+							commandId: cmdId,
+							data: { state: next.state, exitCode: next.exitCode },
+						});
+					})
+					.catch(() => {
+						watched.delete(cmdId);
+					});
+			}
+		}, 5000);
+		safetyTimer.unref();
+	};
+
+	const daemonControl: DaemonControl = {
+		serialize: <T>(work: () => Promise<T>): Promise<T> => {
+			const run = controlTail.then(work);
+			controlTail = run.then(
+				() => undefined,
+				() => undefined,
+			);
+			return run;
+		},
+		waitCommandEnd: async (commandId: string, ms: number): Promise<void> => {
+			ensureWatcher();
+			await readEndedRelays();
+			await new Promise<void>((resolveWait) => {
+				let settled = false;
+				const doneWait = () => {
+					if (settled) return;
+					settled = true;
+					const set = waiters.get(commandId);
+					set?.delete(doneWait);
+					if (set && set.size === 0) waiters.delete(commandId);
+					resolveWait();
+				};
+				let set = waiters.get(commandId);
+				if (!set) {
+					set = new Set();
+					waiters.set(commandId, set);
+				}
+				set.add(doneWait);
+				void sleep(ms).then(doneWait);
+			});
+		},
+		watchCommand: (commandId: string): void => {
+			if (closed || watched.size >= 64) return;
+			watched.add(commandId);
+			ensureWatcher();
+			void readEndedRelays();
+			armSafetyTimer();
+		},
+	};
+
+	try {
+		await new Promise<void>((done) => {
+			let finished = false;
+			const handleLine = (line: string) => {
+				let parsed: Record<string, unknown>;
+				try {
+					parsed = JSON.parse(line) as Record<string, unknown>;
+				} catch {
+					return;
+				}
+				const id = typeof parsed.id === "string" ? parsed.id : "";
+				const op = typeof parsed.op === "string" ? parsed.op : "";
+				const args = Array.isArray(parsed.args) ? parsed.args.map(String) : [];
+				const stdin = typeof parsed.stdin === "string" ? parsed.stdin : undefined;
+				const waitMs = typeof parsed.waitMs === "number" ? parsed.waitMs : undefined;
+				const expectedBootId = typeof parsed.expectedBootId === "string" ? parsed.expectedBootId : undefined;
+				if (!id || !op) return;
+				const work = (async () => {
+					try {
+						const result = await dispatchMachineGuestOp(
+							op,
+							args,
+							stdin,
+							waitMs,
+							ports,
+							daemonControl,
+							expectedBootId,
+						);
+						writeFrame({ schema: MACHINE_GUEST_DAEMON_SCHEMA, type: "reply", id, result });
+					} catch (error) {
+						writeFrame({ schema: MACHINE_GUEST_DAEMON_SCHEMA, type: "reply", id, error: codingErrorCode(error) });
+					}
+				})();
+				inflight.add(work);
+				work.finally(() => inflight.delete(work));
+			};
+			input.on("data", (chunk: Buffer | string) => {
+				buffer += typeof chunk === "string" ? chunk : decoder.write(chunk);
+				let nl = buffer.indexOf("\n");
+				while (nl >= 0) {
+					const line = buffer.slice(0, nl).trim();
+					buffer = buffer.slice(nl + 1);
+					if (line) handleLine(line);
+					nl = buffer.indexOf("\n");
+				}
+				if (Buffer.byteLength(buffer) > 1048576) buffer = "";
+			});
+			const finish = () => {
+				if (finished) return;
+				finished = true;
+				buffer += decoder.end();
+				if (buffer.trim()) {
+					handleLine(buffer.trim());
+					buffer = "";
+				}
+				Promise.allSettled([...inflight]).then(() => done());
+			};
+			input.once("end", finish);
+			input.once("close", finish);
 		});
-		const finish = () => {
-			buffer += decoder.end();
-			if (buffer.trim()) {
-				handleLine(buffer.trim());
-				buffer = "";
-			}
-			Promise.allSettled([...inflight]).then(() => done());
-		};
-		input.once("end", finish);
-		input.once("close", finish);
-	});
+	} finally {
+		closed = true;
+		watcher?.close();
+		if (safetyTimer) clearInterval(safetyTimer);
+		watched.clear();
+		for (const set of waiters.values()) for (const wake of set) wake();
+		waiters.clear();
+	}
 	return 0;
 }
 
