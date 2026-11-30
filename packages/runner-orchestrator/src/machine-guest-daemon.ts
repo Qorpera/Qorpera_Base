@@ -5,6 +5,15 @@ import { LINE_PIPE_BYTES, LinePipe } from "./machine-exec-server.ts";
 
 export const MACHINE_GUEST_DAEMON_SCHEMA = "qorpera.machine-guest-daemon/v1";
 
+export class MachineGuestDaemonRefusal extends Error {
+	readonly code: string;
+	constructor(code: string) {
+		const normalized = /^[A-Z][A-Z0-9_:]{2,120}$/.test(code) ? code : "MACHINE_GUEST_REFUSED";
+		super(normalized);
+		this.code = normalized;
+	}
+}
+
 export interface MachineGuestDaemonCall {
 	readonly op: string;
 	readonly args?: readonly string[];
@@ -37,6 +46,7 @@ class GuestDaemonSession {
 	#resolveReady!: () => void;
 	#rejectReady!: (error: Error) => void;
 	#bootId: string | undefined;
+	#wasReady = false;
 	#closed = false;
 	readonly #decoder = new StringDecoder("utf8");
 	#buffer = "";
@@ -97,6 +107,10 @@ class GuestDaemonSession {
 		return this.#closed;
 	}
 
+	get wasReady(): boolean {
+		return this.#wasReady;
+	}
+
 	#onChunk(chunk: Buffer, readyTimer: NodeJS.Timeout): void {
 		this.#buffer += this.#decoder.write(chunk);
 		let nl = this.#buffer.indexOf("\n");
@@ -121,6 +135,7 @@ class GuestDaemonSession {
 		if (parsed.schema !== MACHINE_GUEST_DAEMON_SCHEMA) return;
 		if (parsed.type === "ready") {
 			clearTimeout(readyTimer);
+			this.#wasReady = true;
 			this.#bootId = typeof parsed.bootId === "string" ? parsed.bootId : undefined;
 			this.#resolveReady();
 			return;
@@ -143,7 +158,7 @@ class GuestDaemonSession {
 			this.#pending.delete(parsed.id);
 			clearTimeout(entry.timer);
 			if (typeof parsed.error === "string") {
-				entry.reject(new Error(parsed.error));
+				entry.reject(new MachineGuestDaemonRefusal(parsed.error));
 			} else {
 				entry.resolve(parsed.result);
 			}
@@ -168,7 +183,7 @@ class GuestDaemonSession {
 		}
 		if (this.#closed) throw new Error("MACHINE_GUEST_DAEMON_CLOSED");
 		if (call.expectedBootId !== undefined && this.#bootId !== call.expectedBootId) {
-			throw new Error("MACHINE_GUEST_BOOT_CHANGED");
+			throw new MachineGuestDaemonRefusal("MACHINE_GUEST_BOOT_CHANGED");
 		}
 		const id = randomUUID();
 		return new Promise<unknown>((resolve, reject) => {
@@ -251,7 +266,6 @@ export class MachineGuestDaemonPool {
 		const key = `${project}/${name}`;
 		if (!this.supported || this.#unsupportedInstances.has(key)) throw new Error("MACHINE_GUEST_DAEMON_UNSUPPORTED");
 		let session = this.#sessions.get(key);
-		let createdSession = false;
 		if (!session || session.closed) {
 			session = new GuestDaemonSession(
 				this.#client,
@@ -262,13 +276,17 @@ export class MachineGuestDaemonPool {
 				this.#onEvent,
 			);
 			this.#sessions.set(key, session);
-			createdSession = true;
 		}
 		try {
 			return await session.request(call, signal, timeoutMs);
 		} catch (error) {
+			if (error instanceof MachineGuestDaemonRefusal) {
+				if (this.#sessions.get(key) === session && session.closed) this.#sessions.delete(key);
+				throw error;
+			}
 			if (
-				createdSession &&
+				!session.wasReady &&
+				!signal.aborted &&
 				error instanceof Error &&
 				(error.message === "MACHINE_GUEST_DAEMON_UNSUPPORTED" ||
 					error.message === "MACHINE_GUEST_DAEMON_ENDED" ||

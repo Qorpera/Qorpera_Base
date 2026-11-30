@@ -2,16 +2,18 @@
 set -euo pipefail
 
 APPLY=0
-CPU_RATIO=10
+CPU_RATIO=16
 MEM_RATIO=6
 DISK_RATIO=8
 CODING_CPU_MILLIS=250
 CODING_MEM_BYTES=536870912
 CODING_MAX_SESSIONS=24
 SLEEP_AFTER_SECONDS=600
+ZRAM_MAX_BYTES=68719476736
 SYSCTL_FILE="/etc/sysctl.d/99-qorpera-node-density.conf"
 TMPFILES_KSM_FILE="/etc/tmpfiles.d/99-qorpera-ksm.conf"
-SHARED_ENV_FILE="/etc/qorpera/shared-execution.env"
+ZRAM_HELPER="/usr/local/libexec/qorpera-zram-swap.sh"
+ZRAM_UNIT="/etc/systemd/system/qorpera-zram-swap.service"
 ENV_FILE="/etc/qorpera/node-capacity.env"
 
 while (($# > 0)); do
@@ -36,7 +38,7 @@ for ratio_name in CPU_RATIO MEM_RATIO DISK_RATIO; do
 done
 
 if [[ ${APPLY} -ne 1 ]]; then
-	echo "Dry-run mode. Pass --apply to persist ZRAM / KSM / swappiness / systemd-oomd / control-plane capacity settings."
+	echo "Dry-run mode. Pass --apply to persist ZRAM / KSM / swappiness / control-plane capacity settings."
 	exit 0
 fi
 
@@ -45,7 +47,7 @@ if [[ ${EUID} -ne 0 ]]; then
 	exit 1
 fi
 
-if [[ -f /etc/systemd/zram-generator.conf ]] || command -v zramctl >/dev/null 2>&1; then
+if [[ -x /usr/lib/systemd/system-generators/systemd-zram-generator ]]; then
 	cat >/etc/systemd/zram-generator.conf <<'EOF'
 [zram0]
 zram-size = min(ram / 2, 65536)
@@ -53,8 +55,54 @@ compression-algorithm = zstd
 swap-priority = 100
 EOF
 	systemctl daemon-reload
-	systemctl restart systemd-zram-setup@zram0.service 2>/dev/null || true
+	systemctl restart systemd-zram-setup@zram0.service
+else
+	install -d -m 0755 "$(dirname "${ZRAM_HELPER}")"
+	cat >"${ZRAM_HELPER}" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+if swapon --show=NAME --noheadings | grep -qx '/dev/zram0'; then
+	exit 0
 fi
+modprobe zram
+mem_kb=\$(awk '/^MemTotal:/ {print \$2}' /proc/meminfo)
+size_bytes=\$(( mem_kb * 512 ))
+if (( size_bytes > ${ZRAM_MAX_BYTES} )); then
+	size_bytes=${ZRAM_MAX_BYTES}
+fi
+if [[ -b /dev/zram0 ]]; then
+	zramctl --reset /dev/zram0 2>/dev/null || true
+fi
+dev=\$(zramctl --find --algorithm zstd --size "\${size_bytes}")
+mkswap -L qorpera-zram "\${dev}" >/dev/null
+swapon --priority 100 "\${dev}"
+EOF
+	chmod 0755 "${ZRAM_HELPER}"
+	cat >"${ZRAM_UNIT}" <<EOF
+[Unit]
+Description=Qorpera compressed ZRAM swap
+DefaultDependencies=no
+After=local-fs.target
+Before=swap.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=${ZRAM_HELPER}
+ExecStop=/bin/bash -c 'swapoff /dev/zram0 2>/dev/null || true; zramctl --reset /dev/zram0 2>/dev/null || true'
+
+[Install]
+WantedBy=swap.target
+EOF
+	chmod 0644 "${ZRAM_UNIT}"
+	systemctl daemon-reload
+	systemctl enable --now qorpera-zram-swap.service
+fi
+
+swapon --show=NAME --noheadings | grep -qx '/dev/zram0' || {
+	echo "ZRAM swap /dev/zram0 failed to activate" >&2
+	exit 1
+}
 
 if [[ -d /etc/tmpfiles.d ]]; then
 	cat >"${TMPFILES_KSM_FILE}" <<'EOF'
@@ -63,7 +111,7 @@ w /sys/kernel/mm/ksm/sleep_millisecs - - - - 200
 w /sys/kernel/mm/ksm/pages_to_scan - - - - 2000
 EOF
 	if command -v systemd-tmpfiles >/dev/null 2>&1; then
-		systemd-tmpfiles --create "${TMPFILES_KSM_FILE}" 2>/dev/null || true
+		systemd-tmpfiles --create "${TMPFILES_KSM_FILE}"
 	fi
 fi
 
@@ -89,8 +137,6 @@ if command -v sysctl >/dev/null 2>&1; then
 	fi
 fi
 
-systemctl enable --now systemd-oomd.service 2>/dev/null || true
-
 install -d -m 0755 "$(dirname "${ENV_FILE}")"
 cat >"${ENV_FILE}" <<EOF
 QORPERA_NODE_CPU_ALLOCATION_RATIO=${CPU_RATIO}
@@ -101,10 +147,6 @@ QORPERA_CODING_SESSION_CPU_MILLIS=${CODING_CPU_MILLIS}
 QORPERA_CODING_SESSION_MEMORY_BYTES=${CODING_MEM_BYTES}
 QORPERA_CODING_MAX_ATTACHED_SESSIONS=${CODING_MAX_SESSIONS}
 EOF
-
-if [[ -f ${SHARED_ENV_FILE} ]] && grep -q '^QORPERA_SHARED_EXECUTION_SLOTS=16$' "${SHARED_ENV_FILE}"; then
-	sed -i 's/^QORPERA_SHARED_EXECUTION_SLOTS=16$/QORPERA_SHARED_EXECUTION_SLOTS=32/' "${SHARED_ENV_FILE}"
-fi
 
 if [[ -n ${SUPABASE_DB_URL:-} ]] && command -v psql >/dev/null 2>&1 && [[ -n ${QORPERA_NODE_ID:-} ]]; then
 	psql "${SUPABASE_DB_URL}" -v ON_ERROR_STOP=1 \

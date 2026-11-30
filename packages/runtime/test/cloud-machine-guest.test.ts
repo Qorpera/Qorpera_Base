@@ -1601,4 +1601,70 @@ describe("managed app supervision, rolling NDJSON logs, and crash summaries", ()
 		});
 		await expect(readFile(join(m.root, "state/inbox", `${commandId}.json`), "utf8")).rejects.toThrow();
 	});
+
+	it("does not head-of-line block ping behind start waitMs and emits command-ended from relays-ended.log", async () => {
+		const m = await machine();
+		await prepareMachineGuest(m.machineId, 1, m.ports);
+		await refreshMachineLease(900_000, m.ports);
+		const bootId = await m.ports.bootId!();
+		const commandId = randomUUID();
+		const stdin = new PassThrough();
+		const stdout = new PassThrough();
+		const frames: Array<Record<string, unknown> & { at: number }> = [];
+		let buf = "";
+		stdout.on("data", (chunk: Buffer) => {
+			buf += chunk.toString("utf8");
+			let nl = buf.indexOf("\n");
+			while (nl >= 0) {
+				const line = buf.slice(0, nl).trim();
+				buf = buf.slice(nl + 1);
+				if (line) frames.push({ ...(JSON.parse(line) as Record<string, unknown>), at: performance.now() });
+				nl = buf.indexOf("\n");
+			}
+		});
+		const run = runMachineGuestDaemon(stdin, stdout, m.ports);
+		await vi.waitFor(() => expect(frames.some((f) => f.type === "ready")).toBe(true));
+
+		stdin.write(
+			`${JSON.stringify({
+				id: "slow-start",
+				op: "start",
+				args: [commandId],
+				waitMs: 500,
+				stdin: JSON.stringify({
+					schema: "qorpera.machine-command-request/v1",
+					machineId: m.machineId,
+					commandId,
+					inputSha256: "a".repeat(64),
+					command: "sleep 10",
+					timeoutMs: null,
+				}),
+			})}\n`,
+		);
+		stdin.write(`${JSON.stringify({ id: "fast-ping", op: "ping", args: [] })}\n`);
+		await vi.waitFor(() => expect(frames.some((f) => f.id === "fast-ping")).toBe(true), { timeout: 250 });
+		expect(frames.some((f) => f.id === "slow-start")).toBe(false);
+
+		await vi.waitFor(() => expect(frames.some((f) => f.id === "slow-start")).toBe(true), { timeout: 1500 });
+		const startFrame = frames.find((f) => f.id === "slow-start");
+		expect(startFrame?.result).toMatchObject({ state: "running", commandId });
+
+		m.units.set(
+			`qorpera-machine-command-${commandId}.service`,
+			"LoadState=loaded\nActiveState=inactive\nSubState=dead\nResult=success\nExecMainCode=1\nExecMainStatus=0\n",
+		);
+		await appendFile(join(m.root, "run", "relays-ended.log"), `${bootId} ${commandId} 1234\n`);
+		await vi.waitFor(
+			() =>
+				expect(
+					frames.find((f) => f.type === "event" && f.event === "command-ended" && f.commandId === commandId),
+				).toMatchObject({
+					data: { state: "succeeded", exitCode: 0 },
+				}),
+			{ timeout: 1000 },
+		);
+
+		stdin.end();
+		await expect(run).resolves.toBe(0);
+	});
 });

@@ -1335,7 +1335,10 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 			return undefined;
 		});
 		await closeStep("code-requests", () => codeRequests?.settled());
-		await closeStep("machine-host", () => machineHost?.settled());
+		await closeStep("machine-host", async () => {
+			await machineHost?.settled();
+			machineHost?.close();
+		});
 		await closeStep("host-settled", async () => {
 			for (const outcome of await host.settled())
 				console.log(JSON.stringify({ event: outcome.state === "failed" ? "coding-session-error" : "coding-session", ...outcome }));

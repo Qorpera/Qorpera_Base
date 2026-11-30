@@ -116,14 +116,15 @@ export class CompanyMachineStandbyPool {
 		const rootDevice = request.devices.root;
 		const rootDiskBytes = Number(rootDevice?.size);
 		if (
-			!Number.isFinite(cpus) ||
-			cpus !== this.#policy.cpus ||
-			!Number.isFinite(memoryBytes) ||
-			memoryBytes !== this.#policy.memoryBytes ||
+			!Number.isSafeInteger(cpus) ||
+			cpus < 1 ||
+			cpus > 64 ||
+			!Number.isSafeInteger(memoryBytes) ||
+			memoryBytes < 1073741824 ||
 			!rootDevice ||
 			rootDevice.pool !== this.#policy.storagePool ||
-			!Number.isFinite(rootDiskBytes) ||
-			rootDiskBytes !== this.#policy.rootDiskBytes
+			!Number.isSafeInteger(rootDiskBytes) ||
+			rootDiskBytes < this.#policy.rootDiskBytes
 		) {
 			return null;
 		}

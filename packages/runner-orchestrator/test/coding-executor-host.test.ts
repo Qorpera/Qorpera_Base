@@ -2984,6 +2984,7 @@ describe("a coding session on the folder model", () => {
 					machine: f.machine,
 					bootId: f.bootId,
 					uid: 200000,
+					guest: expect.objectContaining({ mount: expect.any(Function) }),
 				},
 				expect.any(Number),
 				f.signal,

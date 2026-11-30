@@ -1,0 +1,10 @@
+[Unit]
+Description=Grow the root file system to fill the machine disk
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/qorpera-machine/qorpera-grow-root
+
+[Install]
+WantedBy=multi-user.target

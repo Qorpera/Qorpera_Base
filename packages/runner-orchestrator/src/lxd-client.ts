@@ -2052,7 +2052,8 @@ export class LxdUnixClient
 				command: [...command],
 				interactive: false,
 				"wait-for-websocket": false,
-				"record-output": false,
+				// WHY: LXD 6.9 VM lxd-agent returns 137 (SIGKILL) on non-websocket exec when record-output is false.
+				"record-output": true,
 				user: 0,
 				group: 0,
 			},

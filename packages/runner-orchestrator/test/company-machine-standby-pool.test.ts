@@ -111,4 +111,119 @@ describe("CompanyMachineStandbyPool", () => {
 		await pool.close();
 		expect(events.some((e) => e.event === "machine-standby-claimed")).toBe(true);
 	});
+
+	it("claims standby VMs for different CPU, memory, and larger root disk sizes, rejecting only smaller disks", async () => {
+		const live = new Map<
+			string,
+			{
+				status: string;
+				statusCode: number;
+				config: Record<string, string>;
+				devices: Record<string, Record<string, string>>;
+			}
+		>();
+		const lxd = {
+			hasImage: vi.fn(async () => true),
+			createInstance: vi.fn(
+				async (
+					_project: string,
+					req: { name: string; config: Record<string, string>; devices: Record<string, Record<string, string>> },
+				) => {
+					live.set(req.name, {
+						status: "Stopped",
+						statusCode: 102,
+						config: { ...req.config },
+						devices: structuredClone(req.devices),
+					});
+				},
+			),
+			getInstance: vi.fn(async (_project: string, name: string) => {
+				const found = live.get(name);
+				return found
+					? ({
+							name,
+							type: "virtual-machine",
+							expandedConfig: found.config,
+							expandedDevices: found.devices,
+							profiles: [],
+							...found,
+						} as never)
+					: undefined;
+			}),
+			setInstancePower: vi.fn(async () => undefined),
+			deleteInstance: vi.fn(async (_project: string, name: string) => {
+				live.delete(name);
+			}),
+			updateInstanceConfig: vi.fn(
+				async (
+					_project: string,
+					name: string,
+					patch: { config: Record<string, string>; devices: Record<string, Record<string, string>> },
+				) => {
+					const cur = live.get(name);
+					if (cur) {
+						cur.config = { ...patch.config };
+						cur.devices = structuredClone(patch.devices);
+					}
+				},
+			),
+			renameInstance: vi.fn(async (_project: string, from: string, to: string) => {
+				const cur = live.get(from);
+				if (cur) {
+					live.delete(from);
+					live.set(to, cur);
+				}
+			}),
+			listInstances: vi.fn(async () => [...live.entries()].map(([name, info]) => ({ name, ...info })) as never),
+		};
+
+		const pool = new CompanyMachineStandbyPool({
+			lxd: lxd as never,
+			policy: {
+				project: "machines",
+				imageFingerprint: HEX_A,
+				storagePool: "qorpera-vm",
+				cpus: 2,
+				memoryBytes: 4 * GIB,
+				rootDiskBytes: 40 * GIB,
+			},
+			standbyPoolSize: 2,
+		});
+		pool.start();
+		await pool.waitIdle();
+
+		const smaller = await pool.claimStandby(
+			"machines",
+			{
+				name: `qorpera-company-machine-${randomUUID().replaceAll("-", "")}`,
+				type: "virtual-machine",
+				profiles: [],
+				source: { type: "image", fingerprint: HEX_A },
+				config: { ...CODING_MACHINE_BASE_CONFIG, "limits.cpu": "1", "limits.memory": String(2 * GIB) },
+				devices: { root: { type: "disk", path: "/", pool: "qorpera-vm", size: String(10 * GIB) } },
+			},
+			new AbortController().signal,
+		);
+		expect(smaller).toBeNull();
+		expect(pool.readyCount()).toBe(2);
+
+		const grownName = `qorpera-company-machine-${randomUUID().replaceAll("-", "")}`;
+		const grown = await pool.claimStandby(
+			"machines",
+			{
+				name: grownName,
+				type: "virtual-machine",
+				profiles: [],
+				source: { type: "image", fingerprint: HEX_A },
+				config: { ...CODING_MACHINE_BASE_CONFIG, "limits.cpu": "4", "limits.memory": String(8 * GIB) },
+				devices: { root: { type: "disk", path: "/", pool: "qorpera-vm", size: String(48 * GIB) } },
+			},
+			new AbortController().signal,
+		);
+		expect(grown).not.toBeNull();
+		expect(live.get(grownName)?.config["limits.cpu"]).toBe("4");
+		expect(live.get(grownName)?.config["limits.memory"]).toBe(String(8 * GIB));
+		expect(live.get(grownName)?.devices.root?.size).toBe(String(48 * GIB));
+		await pool.close();
+	});
 });

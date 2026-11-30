@@ -1,6 +1,10 @@
 import { PassThrough } from "node:stream";
 import { describe, expect, it } from "vitest";
-import { MACHINE_GUEST_DAEMON_SCHEMA, MachineGuestDaemonPool } from "../src/machine-guest-daemon.ts";
+import {
+	MACHINE_GUEST_DAEMON_SCHEMA,
+	MachineGuestDaemonPool,
+	MachineGuestDaemonRefusal,
+} from "../src/machine-guest-daemon.ts";
 
 describe("MachineGuestDaemonPool", () => {
 	it("multiplexes concurrent requests, emits events, recovers on close, and beats cold spawn >=10x", async () => {
@@ -162,6 +166,84 @@ describe("MachineGuestDaemonPool", () => {
 			pool.request("machines", "vm-boot", { op: "start", args: ["cmd-2"], expectedBootId: bootB }, signal),
 		).resolves.toEqual({ ok: true });
 		expect(receivedOps).toEqual(["start"]);
+		pool.closeAll();
+	});
+
+	it("preserves healthy daemon on guest refusals and caches unsupported across concurrent callers", async () => {
+		let spawns = 0;
+		const pool = new MachineGuestDaemonPool({
+			helperPath: "/opt/qorpera-machine/cloud-machine-guest.mjs",
+			client: {
+				execInstancePipe: (_project, name, request, signal) => {
+					spawns += 1;
+					if (name === "legacy-vm") {
+						return new Promise((resolve) =>
+							setTimeout(
+								() => resolve({ exitCode: 1, stdout: Buffer.alloc(0), stderrTail: Buffer.alloc(0) }),
+								10,
+							),
+						);
+					}
+					return new Promise((resolve) => {
+						signal.addEventListener(
+							"abort",
+							() => resolve({ exitCode: 0, stdout: Buffer.alloc(0), stderrTail: Buffer.alloc(0) }),
+							{ once: true },
+						);
+						request.stdout?.(
+							Buffer.from(`${JSON.stringify({ schema: MACHINE_GUEST_DAEMON_SCHEMA, type: "ready" })}\n`),
+						);
+						void (async () => {
+							let buf = "";
+							for await (const chunk of request.stdin as AsyncIterable<Uint8Array>) {
+								buf += Buffer.from(chunk).toString("utf8");
+								let nl = buf.indexOf("\n");
+								while (nl >= 0) {
+									const line = buf.slice(0, nl).trim();
+									buf = buf.slice(nl + 1);
+									if (line) {
+										const req = JSON.parse(line) as { id: string; op: string };
+										const reply =
+											req.op === "read"
+												? {
+														schema: MACHINE_GUEST_DAEMON_SCHEMA,
+														type: "reply",
+														id: req.id,
+														error: "MACHINE_COMMAND_UNKNOWN",
+													}
+												: {
+														schema: MACHINE_GUEST_DAEMON_SCHEMA,
+														type: "reply",
+														id: req.id,
+														result: { ok: true },
+													};
+										request.stdout?.(Buffer.from(`${JSON.stringify(reply)}\n`));
+									}
+									nl = buf.indexOf("\n");
+								}
+							}
+						})();
+					});
+				},
+			},
+		});
+		const signal = new AbortController().signal;
+		await expect(
+			pool.request("machines", "modern-vm", { op: "read", args: ["missing"] }, signal),
+		).rejects.toBeInstanceOf(MachineGuestDaemonRefusal);
+		await expect(pool.request("machines", "modern-vm", { op: "ping" }, signal)).resolves.toEqual({ ok: true });
+		expect(spawns).toBe(1);
+
+		const results = await Promise.allSettled([
+			pool.request("machines", "legacy-vm", { op: "ping" }, signal),
+			pool.request("machines", "legacy-vm", { op: "ping" }, signal),
+		]);
+		expect(results.every((r) => r.status === "rejected")).toBe(true);
+		expect(spawns).toBe(2);
+		await expect(pool.request("machines", "legacy-vm", { op: "ping" }, signal)).rejects.toThrow(
+			"MACHINE_GUEST_DAEMON_UNSUPPORTED",
+		);
+		expect(spawns).toBe(2);
 		pool.closeAll();
 	});
 });

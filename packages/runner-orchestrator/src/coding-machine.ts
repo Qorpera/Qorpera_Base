@@ -1226,45 +1226,58 @@ export async function reconcileCodingMachine(
 	const dispatchedEvent = await append({ action, kind: "dispatch", operationId: null, state: null });
 	if (!dispatchedEvent) return result("pending");
 	tail = dispatchedEvent;
-	let operationId: string;
-	try {
-		signal.throwIfAborted();
-		if (action === "create" && options.claimStandby && request) {
-			const claimed = await options.claimStandby(plan.project, request, signal);
-			if (claimed) {
-				if (!UUID_PATTERN.test(claimed.operationId)) throw new Error("CODING_MACHINE_OPERATION_UNBOUND");
+	let claimedStandby: CodingMachineStandbyClaim | null = null;
+	if (action === "create" && options.claimStandby && request) {
+		try {
+			signal.throwIfAborted();
+			claimedStandby = await options.claimStandby(plan.project, request, signal);
+			if (claimedStandby) {
+				if (!UUID_PATTERN.test(claimedStandby.operationId)) throw new Error("CODING_MACHINE_OPERATION_UNBOUND");
 				if (tail?.kind !== "dispatch" || tail.action !== "create")
 					throw new Error("CODING_MACHINE_JOURNAL_CONFLICT");
 				const standbyAccepted = await append({
 					action: "create",
 					kind: "accepted",
-					operationId: claimed.operationId,
+					operationId: claimedStandby.operationId,
 					state: null,
 				});
 				if (!standbyAccepted) throw new Error("CODING_MACHINE_JOURNAL_CONFLICT");
 				const standbySettled = await append({
 					action: "create",
 					kind: "settled",
-					operationId: claimed.operationId,
+					operationId: claimedStandby.operationId,
 					state: "succeeded",
 				});
 				if (!standbySettled) throw new Error("CODING_MACHINE_JOURNAL_CONFLICT");
 				tail = standbySettled;
-				options.signal.throwIfAborted();
-				if (options.starting) {
-					const afterCreate = await options.starting(claimed.operationId, options.signal, "create");
-					options.signal.throwIfAborted();
-					if (afterCreate === "rebuild") return result("pending");
-				}
-				action = "start";
-				signal = await authorize("run");
-				dispatched.segment = current.segment;
-				dispatched.sequence = current.events.length;
-				const startDispatched = await append({ action: "start", kind: "dispatch", operationId: null, state: null });
-				if (!startDispatched) return result("pending");
-				tail = startDispatched;
 			}
+		} catch (error) {
+			await recordDispatchError(root, dispatched.segment, dispatched.sequence, action, error).catch(() => undefined);
+			return error instanceof LxdSubmissionRefused
+				? { ...result("recovery-required"), lxdStatus: error.status }
+				: result("recovery-required");
 		}
+		if (claimedStandby) {
+			options.signal.throwIfAborted();
+			options.cancel?.throwIfAborted();
+			if (options.starting) {
+				const afterCreate = await options.starting(claimedStandby.operationId, options.signal, "create");
+				options.signal.throwIfAborted();
+				if (afterCreate === "rebuild") return result("pending");
+			}
+			options.cancel?.throwIfAborted();
+			action = "start";
+			signal = await authorize("run");
+			dispatched.segment = current.segment;
+			dispatched.sequence = current.events.length;
+			const startDispatched = await append({ action: "start", kind: "dispatch", operationId: null, state: null });
+			if (!startDispatched) return result("pending");
+			tail = startDispatched;
+		}
+	}
+	let operationId: string;
+	try {
+		signal.throwIfAborted();
 		const reference = await options.client.submitInstanceOperation(
 			plan.project,
 			action === "create"

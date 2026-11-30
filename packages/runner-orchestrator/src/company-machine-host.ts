@@ -57,7 +57,7 @@ import type {
 } from "./lxd-client.ts";
 import { checkDirectory, code } from "./lxd-office-journal-files.ts";
 import { LINE_PIPE_BYTES, LinePipe, sftpBytes, sftpLines } from "./machine-exec-server.ts";
-import { MachineGuestDaemonPool } from "./machine-guest-daemon.ts";
+import { MachineGuestDaemonPool, MachineGuestDaemonRefusal } from "./machine-guest-daemon.ts";
 import { type HomeFolderSession, HomeOutputGate, parseHomeFolderAnswer } from "./machine-home-folder.ts";
 
 async function awaitRaceAbort(promise: Promise<unknown>, signal: AbortSignal): Promise<void> {
@@ -1980,6 +1980,11 @@ export class LxdCompanyMachineHost {
 				return Buffer.from(JSON.stringify(result), "utf8");
 			} catch (error) {
 				if (signal.aborted) throw error;
+				if (error instanceof MachineGuestDaemonRefusal)
+					return Buffer.from(
+						JSON.stringify({ schema: "qorpera.machine-guest-refusal/v1", code: error.code }),
+						"utf8",
+					);
 				this.#daemon.evict(plan.project, plan.name);
 			}
 		}
@@ -2556,6 +2561,7 @@ export class LxdCompanyMachineHost {
 				if (isRecord(daemonResult)) answer = daemonResult;
 			} catch (error) {
 				if (signal.aborted) throw error;
+				if (error instanceof MachineGuestDaemonRefusal) throw new Error(error.code);
 				this.#daemon.evict(plan.project, plan.name);
 			}
 		}
@@ -3201,6 +3207,10 @@ export class LxdCompanyMachineHost {
 	/** The steps still running, once they ended. */
 	async settled(): Promise<void> {
 		await Promise.allSettled([...this.#work.values(), this.#diskReport]);
+	}
+
+	close(): void {
+		this.#daemon.closeAll();
 	}
 
 	/**
@@ -5139,8 +5149,11 @@ export class LxdCompanyMachineHost {
 					if (isRecord(daemonResult)) value = daemonResult;
 				} catch (error) {
 					if (signal.aborted) throw error;
+					if (error instanceof MachineGuestDaemonRefusal) {
+						if (error.code === "MACHINE_GUEST_BOOT_CHANGED") this.#daemon.evict(machine.project, name);
+						throw new Error(error.code);
+					}
 					this.#daemon.evict(machine.project, name);
-					if (error instanceof Error && error.message === "MACHINE_GUEST_BOOT_CHANGED") throw error;
 				}
 			}
 			if (!value) {
@@ -5197,6 +5210,7 @@ export class LxdCompanyMachineHost {
 				if (isRecord(daemonResult)) value = daemonResult;
 			} catch (error) {
 				if (signal.aborted) throw error;
+				if (error instanceof MachineGuestDaemonRefusal) throw new Error(error.code);
 				this.#daemon.evict(machine.project, name);
 			}
 		}
@@ -5630,6 +5644,7 @@ export class LxdCompanyMachineHost {
 				if (isRecord(daemonResult)) return daemonResult;
 			} catch (error) {
 				if (signal.aborted) throw error;
+				if (error instanceof MachineGuestDaemonRefusal) throw new Error(error.code);
 				this.#daemon.evict(this.#policy.project, name);
 			}
 		}

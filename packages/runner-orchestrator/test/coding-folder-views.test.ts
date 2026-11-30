@@ -1390,4 +1390,27 @@ describe("CodingFolderViews", () => {
 			expect(execEnded).toBe(true);
 		});
 	});
+
+	it("reuses a caller-supplied guest client without closing it and resets daemon support after program install", async () => {
+		const at = fixture({ installed: false });
+		const resetDaemonSupport = vi.fn();
+		const close = vi.fn();
+		const mount = vi.fn(async (request: CodingGuestRequests["mount"]) => ({
+			schema: "qorpera.coding-guest-mounted/v1" as const,
+			workerId: request.workerId,
+			viewId: request.view.viewId,
+			mount: "mounted" as const,
+			packageCaches: true,
+		}));
+		const attached = await at.views.attach(
+			session({ guest: { mount, resetDaemonSupport, close } as never }),
+			later(),
+			live(),
+		);
+		expect(attached.viewId).toBeTruthy();
+		expect(attached.packageCaches).toBe(true);
+		expect(resetDaemonSupport).toHaveBeenCalledTimes(1);
+		expect(mount).toHaveBeenCalledTimes(1);
+		expect(close).not.toHaveBeenCalled();
+	});
 });
