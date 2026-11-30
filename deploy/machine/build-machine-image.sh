@@ -1423,7 +1423,8 @@ JS
 		/etc/systemd/system/qorpera-machine-folder.service
 	systemd-analyze verify /etc/systemd/system/qorpera-machine-desktop.service
 	systemd-analyze verify /etc/systemd/system/qorpera-machine-desktop-dock.path /etc/systemd/system/qorpera-machine-desktop-dock.service
-	systemd-analyze verify /etc/systemd/system/qorpera-machine-memory.service /etc/systemd/system/qorpera-machine-memory-guard.service /etc/systemd/system/qorpera-grow-root.service
+	systemd-analyze verify /etc/systemd/system/qorpera-machine-memory.service /etc/systemd/system/qorpera-machine-memory-guard.service
+	systemd-analyze verify /etc/systemd/system/qorpera-grow-root.service
 	[[ $(systemctl is-enabled qorpera-grow-root.service) == enabled ]] || { echo "qorpera-grow-root.service is not enabled" >&2; exit 1; }
 	[[ $(systemctl is-enabled docker.socket) == enabled ]] || { echo "docker.socket is not enabled" >&2; exit 1; }
 	# Nothing of this build stays: logs, keys, caches (the LibreOffice profile too), the machine id.
