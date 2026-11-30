@@ -1,6 +1,15 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, constants, type FSWatcher, watch as watchFs } from "node:fs";
+import {
+	accessSync,
+	appendFileSync,
+	constants,
+	existsSync,
+	type FSWatcher,
+	readdirSync,
+	readFileSync,
+	watch as watchFs,
+} from "node:fs";
 import { lstat, mkdir, open, readdir, readFile, rename, rm } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { connect as tcpConnect } from "node:net";
@@ -39,6 +48,29 @@ import { ensureFolderCacheDir, FOLDER_CACHE } from "./cloud-folder-cache-dir.ts"
 
 const executeFile = promisify(execFile);
 const PATHS = CLOUD_MACHINE_GUEST_PATHS;
+const CMD_EXEC_PATH = "/opt/qorpera-machine/qorpera-cmd-exec";
+let cmdExecAvailable: boolean | undefined;
+function hasCmdExec(ports: MachineGuestPorts): boolean {
+	if (
+		ports.helper !== undefined ||
+		ports.stateRoot !== undefined ||
+		ports.runtimeRoot !== undefined ||
+		ports.system !== undefined ||
+		ports.home !== undefined
+	)
+		return false;
+	if (cmdExecAvailable === undefined) {
+		try {
+			accessSync(CMD_EXEC_PATH, constants.X_OK);
+			cmdExecAvailable = true;
+		} catch {
+			cmdExecAvailable = false;
+		}
+	}
+	return cmdExecAvailable;
+}
+let cachedOwnUnitsBootId: string | undefined;
+const cachedOwnUnits = new Map<string, string | null>();
 /** 64 MiB of output per command; later output is dropped after one marker. */
 export const MACHINE_GUEST_MAX_LOG_BYTES = 67108864;
 /** Exit status of an execute step refused before the command started. */
@@ -481,10 +513,9 @@ export async function startMachineCommand(
 		constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
 		0o600,
 	);
-	await log.sync();
 	await log.close();
+	const useNativeExec = hasCmdExec(ports);
 	try {
-		// systemd owns the command's lifetime, independent of this short helper.
 		await (ports.system ?? system)("/usr/bin/systemd-run", [
 			"--quiet",
 			`--unit=${paths.unit}`,
@@ -497,14 +528,18 @@ export async function startMachineCommand(
 			"--property=TimeoutStopSec=10",
 			"--property=StandardOutput=null",
 			"--property=StandardError=journal",
-			"/usr/bin/env",
-			"-i",
-			`PATH=${COMMAND_ENV.PATH}`,
-			"LANG=C.UTF-8",
-			"/usr/bin/node",
-			ports.helper ?? PATHS.helper,
-			"execute",
-			commandId,
+			...(useNativeExec
+				? [CMD_EXEC_PATH, commandId]
+				: [
+						"/usr/bin/env",
+						"-i",
+						`PATH=${COMMAND_ENV.PATH}`,
+						"LANG=C.UTF-8",
+						"/usr/bin/node",
+						ports.helper ?? PATHS.helper,
+						"execute",
+						commandId,
+					]),
 		]);
 	} catch {
 		/* An unknown submission stays retained and is observed below. */
@@ -640,64 +675,135 @@ async function relayUsec(ports: MachineGuestPorts, bootId: string, relays: Map<s
 		usec += Math.max(0, Number(final) - (seen.get(command) ?? 0));
 		seen.delete(command);
 	}
-	// A relay gone without a word (killed outright) is forgotten: what it used after its last look is the machine's.
 	for (const command of [...seen.keys()]) if (!relays.has(command)) seen.delete(command);
-	await writeJson(paths.relays, {
-		schema: "qorpera.machine-relays/v1",
-		bootId,
-		usec,
-		offset,
-		relays: Object.fromEntries(seen),
-	});
+	const sameRelays = same ? Object.keys((same.relays ?? {}) as Record<string, unknown>) : undefined;
+	const unchanged =
+		same !== undefined &&
+		usec === Number(same.usec) &&
+		offset === Number(same.offset) &&
+		seen.size === (sameRelays?.length ?? -1) &&
+		sameRelays?.every((command) => seen.get(command) === Number((same.relays as Record<string, unknown>)[command]));
+	if (!unchanged) {
+		await writeJson(paths.relays, {
+			schema: "qorpera.machine-relays/v1",
+			bootId,
+			usec,
+			offset,
+			relays: Object.fromEntries(seen),
+		});
+	}
 	return usec;
 }
-/** The whole machine's work so far, apart from its own control and the system's plumbing: the processor time it used
- * (microseconds, all processors) and the bytes its processes passed to read and write calls, the commands' relays
- * aside (a relay only copies its command's output to the log; its children, the command, count). The idle rule's busy
- * measure, taken between two looks. */
+function readSystemFileFast(path: string): string {
+	try {
+		return readFileSync(path, "utf8");
+	} catch {
+		return "";
+	}
+}
+async function resolveOwnUnitCgroup(
+	ports: MachineGuestPorts,
+	bootId: string,
+	unit: string,
+): Promise<string | undefined> {
+	if (ports.system !== undefined) return unitCgroup(ports, unit).catch(() => undefined);
+	if (cachedOwnUnitsBootId !== bootId) {
+		cachedOwnUnitsBootId = bootId;
+		cachedOwnUnits.clear();
+	}
+	const hit = cachedOwnUnits.get(unit);
+	if (hit !== undefined) return hit ?? undefined;
+	const group = await unitCgroup(ports, unit).catch(() => undefined);
+	cachedOwnUnits.set(unit, group ?? null);
+	return group;
+}
+function isCommandRelayArgv(argv: readonly string[], helperPath: string): string | undefined {
+	const command = argv.at(-1) ?? "";
+	if (!UUID.test(command)) return undefined;
+	if (argv.at(-3) === helperPath && argv.at(-2) === "execute") return command;
+	if (argv.at(-2) === CMD_EXEC_PATH) return command;
+	return undefined;
+}
 async function machineWork(ports: MachineGuestPorts, bootId: string): Promise<{ cpuUsec: number; ioBytes: number }> {
-	const ticks = (await (ports.readCpu ?? (() => readFile("/proc/stat", "utf8")))())
-		.split("\n")[0]
-		.trim()
-		.split(/\s+/)
-		.slice(1)
-		.map(Number);
-	// user, nice, system, irq and softirq. Idle and iowait are no work, steal is the host's (it ran something else), and
-	// guest and guest_nice are already in user and nice.
+	const useSyncProc =
+		ports.readCpu === undefined && ports.readSystemFile === undefined && ports.listSystemDirectory === undefined;
+	const statText = useSyncProc
+		? readFileSync("/proc/stat", "utf8")
+		: await (ports.readCpu ?? (() => readFile("/proc/stat", "utf8")))();
+	const ticks = statText.split("\n")[0].trim().split(/\s+/).slice(1).map(Number);
 	const busy = [0, 1, 2, 5, 6].reduce((sum, field) => sum + (ticks[field] ?? 0), 0);
 	const own: string[] = [];
 	let ownUsec = 0;
+	const cgroupRoot = ports.cgroupRoot ?? "/sys/fs/cgroup";
 	for (const unit of OWN_UNITS) {
-		const group = await unitCgroup(ports, unit).catch(() => undefined);
+		const group = await resolveOwnUnitCgroup(ports, bootId, unit);
 		if (group === undefined) continue;
 		own.push(group);
-		ownUsec += await cgroupUsec(ports, group).catch(() => 0);
+		if (useSyncProc) {
+			const stat = readSystemFileFast(join(cgroupRoot, group, "cpu.stat"));
+			const usage = Number(/^usage_usec ([0-9]+)$/m.exec(stat)?.[1]);
+			if (Number.isSafeInteger(usage)) ownUsec += usage;
+		} else {
+			ownUsec += await cgroupUsec(ports, group).catch(() => 0);
+		}
 	}
 	let ioBytes = 0;
 	const relays = new Map<string, number>();
-	const pids = (await systemDirectory(ports, "/proc").catch(() => [] as string[]))
-		.filter((pid) => /^[1-9][0-9]*$/.test(pid))
-		.slice(0, MACHINE_PROCESSES_READ);
-	for (const pid of pids) {
-		const group =
-			(await systemFile(ports, `/proc/${pid}/cgroup`).catch(() => ""))
-				.split("\n")
-				.find((line) => line.startsWith("0::"))
-				?.slice(3) ?? "";
-		if (own.some((ownGroup) => group === ownGroup || group.startsWith(`${ownGroup}/`))) continue;
-		// Linux ends every argument, the last one too, with a NUL.
-		const argv = (await systemFile(ports, `/proc/${pid}/cmdline`).catch(() => "")).replace(/\0$/, "").split("\0");
-		const command = argv.at(-1) ?? "";
-		if (argv.at(-3) === (ports.helper ?? PATHS.helper) && argv.at(-2) === "execute" && UUID.test(command)) {
-			// Its own time: utime and stime, fields 14 and 15 of /proc/<pid>/stat (after the command name).
-			const fields =
-				(await systemFile(ports, `/proc/${pid}/stat`).catch(() => "")).split(") ").at(-1)?.split(" ") ?? [];
-			const [utime, stime] = [fields[11], fields[12]].map(Number);
-			if ([utime, stime].every((value) => Number.isSafeInteger(value) && value >= 0))
-				relays.set(command, ((utime + stime) * 1000000) / CLOCK_TICKS_PER_SECOND);
-			continue;
+	const helperPath = ports.helper ?? PATHS.helper;
+	if (useSyncProc) {
+		let entries: string[];
+		try {
+			entries = readdirSync("/proc");
+		} catch {
+			entries = [];
 		}
-		ioBytes += idleRuleProcessIoBytes(await systemFile(ports, `/proc/${pid}/io`).catch(() => ""));
+		let scanned = 0;
+		for (const pid of entries) {
+			if (!/^[1-9][0-9]*$/.test(pid)) continue;
+			if (++scanned > MACHINE_PROCESSES_READ) break;
+			const group =
+				readSystemFileFast(`/proc/${pid}/cgroup`)
+					.split("\n")
+					.find((line) => line.startsWith("0::"))
+					?.slice(3) ?? "";
+			if (own.some((ownGroup) => group === ownGroup || group.startsWith(`${ownGroup}/`))) continue;
+			const cmdline = readSystemFileFast(`/proc/${pid}/cmdline`);
+			if (cmdline) {
+				const argv = cmdline.replace(/\0$/, "").split("\0");
+				const command = isCommandRelayArgv(argv, helperPath);
+				if (command !== undefined) {
+					const fields = readSystemFileFast(`/proc/${pid}/stat`).split(") ").at(-1)?.split(" ") ?? [];
+					const [utime, stime] = [fields[11], fields[12]].map(Number);
+					if ([utime, stime].every((value) => Number.isSafeInteger(value) && value >= 0))
+						relays.set(command, ((utime + stime) * 1000000) / CLOCK_TICKS_PER_SECOND);
+					continue;
+				}
+			}
+			ioBytes += idleRuleProcessIoBytes(readSystemFileFast(`/proc/${pid}/io`));
+		}
+	} else {
+		const pids = (await systemDirectory(ports, "/proc").catch(() => [] as string[]))
+			.filter((pid) => /^[1-9][0-9]*$/.test(pid))
+			.slice(0, MACHINE_PROCESSES_READ);
+		for (const pid of pids) {
+			const group =
+				(await systemFile(ports, `/proc/${pid}/cgroup`).catch(() => ""))
+					.split("\n")
+					.find((line) => line.startsWith("0::"))
+					?.slice(3) ?? "";
+			if (own.some((ownGroup) => group === ownGroup || group.startsWith(`${ownGroup}/`))) continue;
+			const argv = (await systemFile(ports, `/proc/${pid}/cmdline`).catch(() => "")).replace(/\0$/, "").split("\0");
+			const command = isCommandRelayArgv(argv, helperPath);
+			if (command !== undefined) {
+				const fields =
+					(await systemFile(ports, `/proc/${pid}/stat`).catch(() => "")).split(") ").at(-1)?.split(" ") ?? [];
+				const [utime, stime] = [fields[11], fields[12]].map(Number);
+				if ([utime, stime].every((value) => Number.isSafeInteger(value) && value >= 0))
+					relays.set(command, ((utime + stime) * 1000000) / CLOCK_TICKS_PER_SECOND);
+				continue;
+			}
+			ioBytes += idleRuleProcessIoBytes(await systemFile(ports, `/proc/${pid}/io`).catch(() => ""));
+		}
 	}
 	const relayed = await relayUsec(ports, bootId, relays).catch(() => 0);
 	return { cpuUsec: Math.max(0, (busy * 1000000) / CLOCK_TICKS_PER_SECOND - ownUsec - relayed), ioBytes };
@@ -1780,6 +1886,7 @@ export async function runMachineGuestDaemon(
 		schema: MACHINE_GUEST_DAEMON_SCHEMA,
 		type: "ready",
 		...(boot ? { bootId: boot } : {}),
+		...(hasCmdExec(ports) ? { screenDaemon: true } : {}),
 	});
 	const decoder = new StringDecoder("utf8");
 	let buffer = "";
@@ -1847,6 +1954,11 @@ export async function runMachineGuestDaemon(
 					for (const wake of wakeSet) wake();
 				}
 				if (watched.delete(cmdId)) void emitIfTerminal(cmdId, 4);
+				if (hasCmdExec(ports) && existsSync(commandPaths(ports, cmdId).completion)) {
+					void (ports.system ?? system)("/usr/bin/systemctl", ["stop", commandPaths(ports, cmdId).unit]).catch(
+						() => undefined,
+					);
+				}
 			}
 		} finally {
 			readingEnded = false;

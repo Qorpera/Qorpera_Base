@@ -272,8 +272,8 @@ fn parse_web_app_budget_from_env() -> Option<WebAppBudget> {
     let max_containers = raw_count
         .as_deref()
         .and_then(|v| v.parse::<usize>().ok())
-        .filter(|&n| (1..=256).contains(&n))
-        .unwrap_or_else(|| fail("QORPERA_APP_HOST_MAX_CONTAINERS must be 1..=256 when budget limits are configured"));
+        .filter(|&n| (1..=2048).contains(&n))
+        .unwrap_or_else(|| fail("QORPERA_APP_HOST_MAX_CONTAINERS must be 1..=2048 when budget limits are configured"));
     let max_memory_bytes = raw_mem
         .as_deref()
         .and_then(|v| v.parse::<u64>().ok())

@@ -389,7 +389,7 @@ function validateConfig(config: SharedExecutionProviderConfig): void {
 	] as const) {
 		if (!isAbsolute(path) || resolve(path) !== path) throw new Error(`${label} must be an absolute physical path`);
 	}
-	if (!Number.isSafeInteger(config.slotCount) || config.slotCount < 1 || config.slotCount > 64)
+	if (!Number.isSafeInteger(config.slotCount) || config.slotCount < 1 || config.slotCount > 128)
 		throw new Error("Slot count is outside the supported range");
 	if (
 		!Number.isSafeInteger(config.portBase) ||

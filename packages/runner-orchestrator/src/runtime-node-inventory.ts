@@ -11,6 +11,7 @@ import {
 import { CODING_MACHINE_BASE_CONFIG } from "./coding-machine.ts";
 import { CODING_SNAPSHOT_BUILDER_SCHEMA, CODING_SNAPSHOT_BUILDER_VM_NAME } from "./coding-snapshots.ts";
 import { CODING_STANDBY_SCHEMA, CODING_STANDBY_VM_NAME } from "./coding-standby-pool.ts";
+import { COMPANY_MACHINE_QEMU_CONF } from "./company-machine.ts";
 import {
 	type ExecutionHostIdentityVolumes,
 	executionHostIdentityDevices,
@@ -100,7 +101,7 @@ export function parseCodingAuxiliaryPolicy(value: unknown): Readonly<CodingAuxil
 		!whole(input.memoryBytes, GIB, 1024 * GIB, GIB) ||
 		!whole(input.rootDiskBytes, 10 * GIB, 2048 * GIB, GIB) ||
 		!whole(input.maxBuilders, 0, 4) ||
-		!whole(input.maxStandby, 0, 16) ||
+		!whole(input.maxStandby, 0, 32) ||
 		(input.maxBuilders as number) + (input.maxStandby as number) < 1
 	)
 		throw new Error("INVALID_NODE_INVENTORY_POLICY");
@@ -116,6 +117,7 @@ export function parseCodingAuxiliaryPolicy(value: unknown): Readonly<CodingAuxil
 }
 export const MACHINE_STANDBY_SCHEMA = "qorpera.machine-standby/v1";
 export const MACHINE_STANDBY_VM_NAME = /^qorpera-machine-standby-[0-9a-f]{24}$/;
+export const MACHINE_WARM_STANDBY_VM_NAME = /^qorpera-machine-[0-9a-f]{32}$/;
 export interface MachineAuxiliaryPolicy {
 	project: string;
 	storagePool: string;
@@ -143,7 +145,7 @@ export function parseMachineAuxiliaryPolicy(value: unknown): Readonly<MachineAux
 		!whole(input.cpus, 1, 64) ||
 		!whole(input.memoryBytes, GIB, 1024 * GIB, GIB) ||
 		!whole(input.rootDiskBytes, 10 * GIB, 2048 * GIB, GIB) ||
-		!whole(input.maxStandby, 1, 16)
+		!whole(input.maxStandby, 1, 32)
 	)
 		throw new Error("INVALID_NODE_INVENTORY_POLICY");
 	return Object.freeze({
@@ -181,7 +183,7 @@ const WEB_APPS_KEYS = [
 	"memoryBytes",
 	"maxContainers",
 ] as const;
-const MAX_WEB_APP_CONTAINERS = 1024;
+const MAX_WEB_APP_CONTAINERS = 2048;
 export function parseWebAppsPolicy(value: unknown): Readonly<RuntimeNodeWebAppsPolicy> {
 	const input = officeFields(value, WEB_APPS_KEYS.join(","));
 	const project = text(input.project, NAME);
@@ -777,6 +779,7 @@ function standbyInstanceMatches(
 	i: LxdHostInventoryInstance,
 	namePattern: RegExp,
 	schema: string,
+	allowQemuConf = false,
 ): boolean {
 	if (i.type !== "virtual-machine" || !namePattern.test(i.name) || !isDeepStrictEqual(i.profiles, [])) return false;
 	for (const config of [i.config, i.expandedConfig]) {
@@ -790,9 +793,14 @@ function standbyInstanceMatches(
 			!AUXILIARY_SHA256.test(config["user.qorpera.standby_image"] ?? "")
 		)
 			return false;
+		if (
+			config["raw.qemu.conf"] !== undefined &&
+			(!allowQemuConf || config["raw.qemu.conf"] !== COMPANY_MACHINE_QEMU_CONF)
+		)
+			return false;
 		for (const key of Object.keys(config)) {
 			if (key.startsWith("volatile.") || key.startsWith("image.")) continue;
-			if (!AUXILIARY_STANDBY_KEYS.has(key)) return false;
+			if (!AUXILIARY_STANDBY_KEYS.has(key) && !(allowQemuConf && key === "raw.qemu.conf")) return false;
 			if (i.config[key] !== i.expandedConfig[key]) return false;
 		}
 	}
@@ -809,7 +817,8 @@ export function codingStandbyInstanceMatches(policy: CodingAuxiliaryPolicy, i: L
 }
 
 export function machineStandbyInstanceMatches(policy: MachineAuxiliaryPolicy, i: LxdHostInventoryInstance): boolean {
-	return standbyInstanceMatches(policy, i, MACHINE_STANDBY_VM_NAME, MACHINE_STANDBY_SCHEMA);
+	const namePattern = MACHINE_STANDBY_VM_NAME.test(i.name) ? MACHINE_STANDBY_VM_NAME : MACHINE_WARM_STANDBY_VM_NAME;
+	return standbyInstanceMatches(policy, i, namePattern, MACHINE_STANDBY_SCHEMA, true);
 }
 
 const WEB_APP_CONTAINER_NAME = /^qapp-[a-z0-9][a-z0-9-]{0,47}$/;
@@ -1039,16 +1048,17 @@ export function reconcileRuntimeNodeInventory(
 		} else if (
 			p.machineAuxiliary &&
 			i.project === p.machineAuxiliary.project &&
-			MACHINE_STANDBY_VM_NAME.test(i.name)
+			(MACHINE_STANDBY_VM_NAME.test(i.name) ||
+				(MACHINE_WARM_STANDBY_VM_NAME.test(i.name) && i.config["user.qorpera.schema"] === MACHINE_STANDBY_SCHEMA))
 		) {
 			category = "machine-standby";
+			const warmState = s === "suspended" || s === "running" || s === "starting" || s === "stopping";
 			reason =
 				physicalId &&
 				resources.cpuMillis !== null &&
 				resources.memoryBytes !== null &&
 				machineStandbyInstanceMatches(p.machineAuxiliary, i) &&
-				i.statusCode === 102 &&
-				i.status === "Stopped"
+				(MACHINE_STANDBY_VM_NAME.test(i.name) ? i.statusCode === 102 && i.status === "Stopped" : warmState)
 					? null
 					: "INSTANCE_AUTHORITY_DIFFERS";
 		}

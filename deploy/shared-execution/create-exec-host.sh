@@ -58,8 +58,8 @@ if [[ ! ${VM} =~ ^qorpera-exec-[a-z0-9-]{1,40}$ ]]; then
 	echo "EXEC_VM must be qorpera-exec-<short node name>, e.g. qorpera-exec-node01." >&2
 	exit 1
 fi
-if [[ ! ${SLOTS} =~ ^[1-9][0-9]?$ ]] || ((SLOTS > 64)) || [[ ! ${SLOT_CPU} =~ ^[1-9]$ ]] || [[ ! ${SLOT_GIB} =~ ^[1-9][0-9]?$ ]]; then
-	echo "EXEC_SLOTS (1-64), EXEC_SLOT_CPU (1-9) and EXEC_SLOT_GIB (1-99) must be whole numbers." >&2
+if [[ ! ${SLOTS} =~ ^[1-9][0-9]{0,2}$ ]] || ((SLOTS > 128)) || [[ ! ${SLOT_CPU} =~ ^[1-9]$ ]] || [[ ! ${SLOT_GIB} =~ ^[1-9][0-9]?$ ]]; then
+	echo "EXEC_SLOTS (1-128), EXEC_SLOT_CPU (1-9) and EXEC_SLOT_GIB (1-99) must be whole numbers." >&2
 	exit 1
 fi
 if lxc info "${VM}" --project "${PROJECT}" >/dev/null 2>&1; then

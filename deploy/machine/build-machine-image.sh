@@ -107,7 +107,7 @@ for file in cloud-machine-guest.mjs cloud-machine-coding-value.mjs cloud-machine
 	machine-memory lxd-agent-memory.conf qorpera-machine-desktop-dock.path qorpera-machine-desktop-dock.service \
 	desktop-look desktop-dock-open desktop-files qorpera-machine-desktop.tmpfiles render-check.py render-assets.tsv \
 	render-assets.md render-assets-preview.jpg desktop-art.tar qorpera-folder qorpera-agent.sudoers \
-	qorpera-grow-root qorpera-grow-root.service manifest.json; do
+	qorpera-grow-root qorpera-grow-root.service qorpera-cmd-exec.c 99-qorpera-cpu-online.rules manifest.json; do
 	[[ -f $PACKAGE/$file ]] || { echo "package misses $file" >&2; exit 1; }
 done
 [[ $(sha256sum <"$PACKAGE/qorpera-folder" | cut -d' ' -f1) == "$EXPECTED_FOLDER_PROGRAM_SHA256" ]] ||
@@ -330,6 +330,8 @@ lx file push "$PACKAGE/qorpera-machine-desktop.tmpfiles" "$BUILDER/etc/tmpfiles.
 # do on the machine everything `machine_run` does there as root. The desktop's account gets none of it.
 lx file push "$PACKAGE/qorpera-agent.sudoers" "$BUILDER/etc/sudoers.d/qorpera-agent" --uid 0 --gid 0 --mode 0440
 lx file push "$PACKAGE/qorpera-grow-root" "$BUILDER/usr/local/libexec/qorpera-machine/qorpera-grow-root" --uid 0 --gid 0 --mode 0555
+lx file push "$PACKAGE/qorpera-cmd-exec.c" "$BUILDER/tmp/qorpera-cmd-exec.c" --uid 0 --gid 0 --mode 0444
+lx file push "$PACKAGE/99-qorpera-cpu-online.rules" "$BUILDER/etc/udev/rules.d/99-qorpera-cpu-online.rules" --uid 0 --gid 0 --mode 0644
 lx file push "$PACKAGE/render-check.py" "$BUILDER/opt/qorpera-machine/render-check.py" --uid 0 --gid 0 --mode 0444
 lx file push "$PACKAGE/render-assets.tsv" "$BUILDER/opt/qorpera-assets/SOURCES.tsv" --uid 0 --gid 0 --mode 0444
 lx file push "$PACKAGE/render-assets.md" "$BUILDER/opt/qorpera-assets/README.md" --uid 0 --gid 0 --mode 0444
@@ -346,6 +348,16 @@ lx exec "$BUILDER" -- env EXPECTED_FOLDER_PROGRAM_SHA256="$EXPECTED_FOLDER_PROGR
 	systemctl daemon-reload
 	systemctl enable qorpera-machine-watchdog.timer qorpera-machine-memory.service qorpera-machine-memory-guard.service
 	systemctl enable qorpera-grow-root.service
+	gcc -O2 -Wall -Wextra -Werror -o /opt/qorpera-machine/qorpera-cmd-exec /tmp/qorpera-cmd-exec.c
+	chown root:root /opt/qorpera-machine/qorpera-cmd-exec
+	chmod 0555 /opt/qorpera-machine/qorpera-cmd-exec
+	rm -f /tmp/qorpera-cmd-exec.c
+	rc=0
+	/opt/qorpera-machine/qorpera-cmd-exec not-a-uuid 2>/dev/null || rc=$?
+	[[ $rc -eq 125 ]]
+	install -d -o root -g root -m 0755 /etc/modules-load.d
+	printf "%s\n" "zram" >/etc/modules-load.d/qorpera-zram.conf
+	chmod 0644 /etc/modules-load.d/qorpera-zram.conf
 	# The desktop look (12 Nov 2026): the pictures, root-owned and read-only for everyone else; the unit that hears a
 	# press on the dock, from every boot on; and the folder such a press asks in, as a boot makes it.
 	tar -xf /tmp/desktop-art.tar -C /usr/share/qorpera-desktop --no-same-owner
@@ -1430,6 +1442,14 @@ JS
 	# Nothing of this build stays: logs, keys, caches (the LibreOffice profile too), the machine id.
 	apt-get clean
 	rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* /root/.cache /root/.npm /root/.config/libreoffice
+	if [[ -d /etc/initramfs-tools/conf.d ]] && command -v update-initramfs >/dev/null; then
+		printf "%s\n" "MODULES=dep" "COMPRESS=zstd" "COMPRESSLEVEL=1" >/etc/initramfs-tools/conf.d/99-qorpera-fastboot.conf
+		chmod 0644 /etc/initramfs-tools/conf.d/99-qorpera-fastboot.conf
+		for mod in virtio_pci virtio_blk virtio_scsi virtio_net virtio_balloon virtio_vsock vmw_vsock_virtio_transport ext4 zram; do
+			grep -qxF "$mod" /etc/initramfs-tools/modules 2>/dev/null || echo "$mod" >>/etc/initramfs-tools/modules
+		done
+		update-initramfs -u -k all
+	fi
 	if [[ -f /etc/default/grub ]] && command -v update-grub >/dev/null; then
 		install -d -o root -g root -m 0755 /etc/default/grub.d
 		printf "%s\n" \
@@ -1476,6 +1496,9 @@ JS
 	netplan generate
 	cloud-init clean --logs --machine-id
 	mkdir -p /etc/cloud && touch /etc/cloud/cloud-init.disabled
+	for ci_unit in cloud-init-local.service cloud-init-main.service cloud-init-network.service cloud-config.service cloud-final.service; do
+		ln -snf /dev/null "/etc/systemd/system/$ci_unit"
+	done
 	rm -f /etc/ssh/ssh_host_*
 	journalctl --rotate --vacuum-time=1s >/dev/null 2>&1 || true
 	fstrim -v / || true

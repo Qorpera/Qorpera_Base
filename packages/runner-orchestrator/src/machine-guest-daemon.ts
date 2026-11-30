@@ -41,11 +41,14 @@ class GuestDaemonSession {
 	readonly #name: string;
 	readonly #toGuest = new LinePipe();
 	readonly #pending = new Map<string, PendingCall>();
+	readonly #schema: string;
+	readonly #maxFrameBytes: number;
 	readonly #onEvent?: (event: MachineGuestDaemonEvent) => void;
 	readonly #ready: Promise<void>;
 	#resolveReady!: () => void;
 	#rejectReady!: (error: Error) => void;
 	#bootId: string | undefined;
+	#screenDaemon = false;
 	#wasReady = false;
 	#closed = false;
 	readonly #decoder = new StringDecoder("utf8");
@@ -58,10 +61,14 @@ class GuestDaemonSession {
 		name: string,
 		helperPath: string,
 		connectTimeoutMs: number,
+		schema: string,
+		maxFrameBytes: number,
 		onEvent?: (event: MachineGuestDaemonEvent) => void,
 	) {
 		this.#project = project;
 		this.#name = name;
+		this.#schema = schema;
+		this.#maxFrameBytes = maxFrameBytes;
 		this.#onEvent = onEvent;
 		this.#ready = new Promise<void>((resolve, reject) => {
 			this.#resolveReady = resolve;
@@ -85,7 +92,7 @@ class GuestDaemonSession {
 				cwd: "/",
 				stdin: this.#toGuest.read(),
 				stdout: (chunk) => this.#onChunk(chunk, readyTimer),
-				maxStdoutBytes: LINE_PIPE_BYTES,
+				maxStdoutBytes: maxFrameBytes,
 				stderrTailBytes: 4096,
 			},
 			this.#controller.signal,
@@ -111,6 +118,10 @@ class GuestDaemonSession {
 		return this.#wasReady;
 	}
 
+	get screenDaemon(): boolean {
+		return this.#screenDaemon;
+	}
+
 	#onChunk(chunk: Buffer, readyTimer: NodeJS.Timeout): void {
 		this.#buffer += this.#decoder.write(chunk);
 		let nl = this.#buffer.indexOf("\n");
@@ -120,7 +131,7 @@ class GuestDaemonSession {
 			if (line) this.#handleLine(line, readyTimer);
 			nl = this.#buffer.indexOf("\n");
 		}
-		if (Buffer.byteLength(this.#buffer) > LINE_PIPE_BYTES) {
+		if (Buffer.byteLength(this.#buffer) > this.#maxFrameBytes) {
 			this.close(new Error("MACHINE_GUEST_DAEMON_FRAME_TOO_LARGE"));
 		}
 	}
@@ -132,11 +143,12 @@ class GuestDaemonSession {
 		} catch {
 			return;
 		}
-		if (parsed.schema !== MACHINE_GUEST_DAEMON_SCHEMA) return;
+		if (parsed.schema !== this.#schema) return;
 		if (parsed.type === "ready") {
 			clearTimeout(readyTimer);
 			this.#wasReady = true;
 			this.#bootId = typeof parsed.bootId === "string" ? parsed.bootId : undefined;
+			this.#screenDaemon = parsed.screenDaemon === true;
 			this.#resolveReady();
 			return;
 		}
@@ -236,6 +248,8 @@ export class MachineGuestDaemonPool {
 	readonly #client: LxdInstanceExecPipeClient;
 	readonly #helperPath: string;
 	readonly #connectTimeoutMs: number;
+	readonly #schema: string;
+	readonly #maxFrameBytes: number;
 	readonly #sessions = new Map<string, GuestDaemonSession>();
 	readonly #unsupportedInstances = new Set<string>();
 	readonly #onEvent?: (event: MachineGuestDaemonEvent) => void;
@@ -244,16 +258,25 @@ export class MachineGuestDaemonPool {
 		client: LxdInstanceExecPipeClient;
 		helperPath: string;
 		connectTimeoutMs?: number;
+		schema?: string;
+		maxFrameBytes?: number;
 		onEvent?: (event: MachineGuestDaemonEvent) => void;
 	}) {
 		this.#client = options.client;
 		this.#helperPath = options.helperPath;
 		this.#connectTimeoutMs = options.connectTimeoutMs ?? 5000;
+		this.#schema = options.schema ?? MACHINE_GUEST_DAEMON_SCHEMA;
+		this.#maxFrameBytes = options.maxFrameBytes ?? LINE_PIPE_BYTES;
 		this.#onEvent = options.onEvent;
 	}
 
 	get supported(): boolean {
 		return typeof this.#client.execInstancePipe === "function";
+	}
+
+	hasScreenDaemon(project: string, name: string): boolean {
+		const session = this.#sessions.get(`${project}/${name}`);
+		return session !== undefined && !session.closed && session.wasReady && session.screenDaemon;
 	}
 
 	async request(
@@ -273,6 +296,8 @@ export class MachineGuestDaemonPool {
 				name,
 				this.#helperPath,
 				this.#connectTimeoutMs,
+				this.#schema,
+				this.#maxFrameBytes,
 				this.#onEvent,
 			);
 			this.#sessions.set(key, session);

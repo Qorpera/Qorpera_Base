@@ -82,6 +82,12 @@ const files = [
 	// coding session's user does, so that shell can do on the machine everything `machine_run` does there as root.
 	{ file: "qorpera-agent.sudoers", installedPath: "/etc/sudoers.d/qorpera-agent", mode: "0440" },
 	{ file: "qorpera-grow-root", installedPath: "/usr/local/libexec/qorpera-machine/qorpera-grow-root", mode: "0555" },
+	{ file: "qorpera-cmd-exec.c", installedPath: "/tmp/qorpera-cmd-exec.c", mode: "0444" },
+	{
+		file: "99-qorpera-cpu-online.rules",
+		installedPath: "/etc/udev/rules.d/99-qorpera-cpu-online.rules",
+		mode: "0644",
+	},
 ];
 await Promise.all([...units, ...files.map((entry) => entry.file)].map((file) => readFile(`deploy/machine/${file}`)));
 // The desktop's pictures (the dock icons and the backdrop sets), one archive the image build unpacks at

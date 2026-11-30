@@ -1896,4 +1896,10 @@ describe("warm conversations", () => {
 		releaseKill();
 		await reconciling;
 	});
+
+	it("accepts up to 128 slots and rejects 129", async () => {
+		const max = await fixture({ slotCount: 128 });
+		expect(max.backend.slotCount).toBe(128);
+		await expect(fixture({ slotCount: 129 })).rejects.toThrow("Slot count is outside the supported range");
+	});
 });

@@ -271,10 +271,10 @@ begin
 	perform public.qorpera_enroll_runtime_node_provider('12560000-0000-4000-8000-000000000410', repeat('d',64), 'machine', 'machine-1256',
 		repeat('f',64), 8000, 34359738368);
 	perform public.qorpera_configure_machine_executor('mx-1256', repeat('d',64), true, v_policy, 322122547200);
-	perform pg_temp.base_assert((select member_sleep_after_seconds = 600 and sleep_after_seconds = 600
-		from public.qorpera_machine_executors where owner = 'mx-1256'), '0: 600 seconds by default');
+	perform pg_temp.base_assert((select member_sleep_after_seconds = 300 and sleep_after_seconds = 300
+		from public.qorpera_machine_executors where owner = 'mx-1256'), '0: 300 seconds by default');
 	set local session_replication_role = replica;
-	update public.qorpera_machine_executors set sleep_after_seconds = 3600 where owner = 'mx-1256';
+	update public.qorpera_machine_executors set sleep_after_seconds = 3600, member_sleep_after_seconds = 600 where owner = 'mx-1256';
 	set local session_replication_role = origin;
 end $$;
 
