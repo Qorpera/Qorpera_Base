@@ -151,6 +151,8 @@ const INDEX_LINES: Readonly<Record<string, string>> = {
 	start_surface_session: "launch a scoped session or 2-3 comparable directions on a Surface",
 	steer_surface_session: "reply to or unblock a paused, conflicted, or failed Surface session",
 	manage_surface_automation: "create, update, pause, or delete a recurring Scheduled Agent targeting a Surface",
+	place_phone_call: "place a phone call",
+	read_phone_call: "read a phone call's transcript",
 };
 
 /** Bytes of a tool's description: the boundary's bound. */

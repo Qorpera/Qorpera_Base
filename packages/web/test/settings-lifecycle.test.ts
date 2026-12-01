@@ -95,7 +95,8 @@ function sdkRpcs(f: { cloud: Cloud }): string[] {
 			// The rail's line under each agent's name reads the next planned runs (app/agent-notes.ts).
 			name !== "qorpera_list_cloud_routines" &&
 			name !== "qorpera_list_member_open_decisions" &&
-			name !== "qorpera_list_company_open_decisions",
+			name !== "qorpera_list_company_open_decisions" &&
+			name !== "qorpera_get_member_phone_settings",
 	);
 }
 function click(root: Element, selector: string) {
@@ -224,7 +225,12 @@ describe("settings session lifecycle", () => {
 			expect(f.root.querySelector<HTMLElement>(".settings-back")!.hidden).toBe(true);
 			// The pages are switched from the rail now: Settings read none, and no rules until the Company tab draws them.
 			expect(
-				rpcNames(f).filter((name) => name !== "qorpera_list_review_rules" && name !== "qorpera_read_works_for"),
+				rpcNames(f).filter(
+					(name) =>
+						name !== "qorpera_list_review_rules" &&
+						name !== "qorpera_read_works_for" &&
+						name !== "qorpera_get_member_phone_settings",
+				),
 			).toEqual([]);
 		},
 	);

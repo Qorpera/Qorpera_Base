@@ -3,6 +3,7 @@ import type { JsonValue } from "../cloud/types.ts";
 import { foldLong } from "./card-fold.ts";
 import { stoppedCardNote } from "./card-notes.ts";
 import { badge, fmtTime, h, icon } from "./dom.ts";
+import { renderPhoneCallReviewCard } from "./phone-call-cards.ts";
 import { phrase, t } from "./preferences.ts";
 
 /** A runner custom entry keeps its facts under `entry.data`; older desktop bodies keep them at the top. */
@@ -279,6 +280,7 @@ export function renderActionReviewCard(
 		/** Present only while this member may answer the card. */
 		answer?: (answer: ActionReviewAnswer, ruleText?: string) => void;
 		memberName: (userId: string) => string;
+		agentName?: string;
 		/** An earlier answer never reached the agent: the card is open again. */
 		answerFailed?: boolean;
 		/** A member stopped the work that raised the card: it stays open, and an answer starts new work. */
@@ -288,6 +290,15 @@ export function renderActionReviewCard(
 	},
 ): HTMLElement {
 	const resolved = resolution === undefined ? undefined : authorizationData(resolution);
+	if (card.tool === "place_phone_call") {
+		return renderPhoneCallReviewCard(card, resolved, {
+			answer: options.answer,
+			memberName: options.memberName,
+			agentName: options.agentName,
+			answerFailed: options.answerFailed,
+			chainStopped: options.chainStopped,
+		});
+	}
 	const decision = typeof resolved?.decision === "string" ? resolved.decision : "";
 	const exact =
 		resolved?.answer && typeof resolved.answer === "object" && !Array.isArray(resolved.answer)

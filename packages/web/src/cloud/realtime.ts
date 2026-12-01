@@ -10,7 +10,8 @@ export type RealtimeResource =
 	| "member-chats"
 	| "machines"
 	| "surfaces"
-	| "activity";
+	| "activity"
+	| "phone-calls";
 export type RealtimePhase = "connecting" | "connected" | "degraded" | "stopped";
 
 export interface RealtimeSubscription {
@@ -38,6 +39,7 @@ const HINT_EVENTS: readonly RealtimeResource[] = [
 	"machines",
 	"surfaces",
 	"activity",
+	"phone-calls",
 ];
 
 function refusedJoin(error: string | undefined): boolean {

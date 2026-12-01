@@ -142,6 +142,7 @@ it("lists exactly the calls the host makes inside a job, with the long budget fo
 			"_mailbox_email_actions.sql",
 			"_app_workbench_tracks_backend.sql",
 			"_github_track_pr_sync_and_webhooks.sql",
+			"_outbound_phone_calls.sql",
 		].flatMap((suffix) =>
 			rowsOf(
 				read(
@@ -174,7 +175,7 @@ it("lists exactly the calls the host makes inside a job, with the long budget fo
 			.filter(([, name, scope]) => scope !== "identity" && !removed.has(name))
 			.map(([, name]) => [name, long.has(name) ? "long" : "standard"]),
 	);
-	expect(rows).toHaveLength(174);
+	expect(rows).toHaveLength(178);
 	expect([...removed]).toEqual([
 		"qorpera_native_mail_attachment",
 		"qorpera_manage_agent_todo",

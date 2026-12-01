@@ -181,6 +181,7 @@ import {
 	CloudNativeToolOperations,
 } from "./cloud-native-tool-operations.ts";
 import { cloudToolsOnDemand } from "./cloud-native-tools-on-demand.ts";
+import { cloudPhoneTools } from "./cloud-phone-tools.ts";
 import { cloudRecordReflectionTool, readCloudPlatformUpdates } from "./cloud-platform-updates.ts";
 import { cloudReviewRuleTools } from "./cloud-review-rule-tools.ts";
 import { cloudRoutineDecisionTool, cloudRoutineTools } from "./cloud-routine-tools.ts";
@@ -1771,6 +1772,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 											: []),
 										// The agent changes the company's hooks through its folder client (E3a).
 										...cloudEventTools(binding, identity, this.#paths, folder.client),
+										...cloudPhoneTools(binding, identity, this.#paths),
 										// Company sites (20260930550000): a static website from the company folder at a
 										// private, password-protected link, and taking one offline; private app links (v195): one
 										// port of an always-on machine at such a link (share_app).

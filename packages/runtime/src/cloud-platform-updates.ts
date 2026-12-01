@@ -671,6 +671,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		title: "A session is reviewed and approved as a whole",
 		text: "Founders now review an interface's work one session at a time. They open a session, the page shows what is already approved with that session's work on top, and they approve or discard the whole session with one button: there is no list of changes, no switch for each change and no approving a part. Another session's unapproved work is not on the page meanwhile, unless a member combines app tracks. So ask each session for one coherent piece, and start a separate session for work the founders may want to decide on its own. A session says in its closing reply what it did, and a founder who wants a part dropped writes that to the session.",
 	},
+	{
+		id: "outbound-phone-calls",
+		kind: "capability",
+		date: "2026-12-01",
+		title: "Outbound phone calls with live transcript",
+		text: "Your agents can now place outbound phone calls to businesses and consenting people using place_phone_call (and check live status or transcripts with read_phone_call). Every call asks the member to confirm on a phone call card first (and accept calling terms once before the first call). During a call, members watch the live transcript, answer timed questions or approve context to share mid-call, transfer the call to their own phone (saved in Account settings), or hang up, and play back or export the recording and transcript afterwards.",
+	},
 ]);
 
 export const REFLECTION_DECISIONS = ["use", "later", "not", "reviewed"] as const;

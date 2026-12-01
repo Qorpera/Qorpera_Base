@@ -195,6 +195,10 @@ const PERMITTED_RPCS: ReadonlySet<CloudCompanyPathRpc> = new Set([
 	"qorpera_native_list_company_interfaces",
 	"qorpera_native_surface_complete_turn",
 	"qorpera_native_surface_renew_lease",
+	"qorpera_check_phone_call_terms",
+	"qorpera_record_phone_call_terms_acceptance",
+	"qorpera_place_phone_call",
+	"qorpera_get_phone_call",
 ]);
 
 /** No end-user token, arbitrary URL, redirect, provider credential or retry. */
