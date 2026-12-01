@@ -15,7 +15,7 @@ import {
 	utimesSync,
 	writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import { join, relative } from "node:path";
 import test from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -96,6 +96,8 @@ import {
 	shellQuote,
 	slotsTaken,
 	suiteCommand,
+	TMP_IDLE_HOURS,
+	tmpTidyLine,
 	treeDigest,
 	WIDE_SLOTS,
 	wholeBlocks,
@@ -2069,7 +2071,7 @@ test("untracked files that look like secrets are named", () => {
 test("cleanup prunes runs by the UTC time in their name, never by mtime", () => {
 	const script = pruneScript()
 		.split("\n")
-		.filter((line) => line !== laneTidyLine())
+		.filter((line) => line !== laneTidyLine() && line !== tmpTidyLine())
 		.join("\n");
 	assert.match(script, /date -u -d '-1 day' \+%Y%m%dT%H%M%S/);
 	assert.match(script, /\$\{n%%-\*\}" < "\$cutoff"/);
@@ -2308,6 +2310,52 @@ test("a stale lane goes; a kept, linked, fresh or unreadable one stays", { skip:
 		rmSync(lanes, { recursive: true });
 		tidy({ idleMinutes: 0 });
 		assert.equal(existsSync(lanes), false);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("cleanup removes what runner users left in /tmp once nothing in it changed for a day", () => {
+	assert.equal(TMP_IDLE_HOURS, 24);
+	const line = tmpTidyLine();
+	assert.ok(pruneScript().split("\n").includes(line));
+	assert.match(line, /^if \[ -z "\$\(find \/home\/tester\/\.tmp-tidy -mmin -60 2>\/dev\/null\)" \]; then touch \/home\/tester\/\.tmp-tidy; /);
+	assert.match(line, /sudo -n find \/tmp -mindepth 1 -maxdepth 1 \\\( -type f -o -type d \\\) ! -mmin -1440 ! -cmin -1440 -printf '%u %p\\0' 2>\/dev\/null \| while /);
+	assert.match(line, /case " ci01 ci02 [ci0-9 ]+ ci16 " in \*" \$\{e%% \*\} "\*\) ;; \*\) continue ;; esac; p=\$\{e#\* \};/);
+	assert.match(line, /recent=\$\(sudo -n find "\$p" \\\( -mmin -1440 -o -cmin -1440 \\\) -print -quit 2>\/dev\/null\) \|\| continue;/);
+	assert.match(line, /\[ -z "\$recent" \] && sudo -n rm -rf -- "\$p"; done; fi$/);
+	assert.equal(spawnSync("bash", ["-n", "-c", line]).status, 0);
+});
+
+test("a runner's stale temp file or folder goes; a fresh one, another owner's, a pipe and one that cannot be read stay", { skip: gnuFind ? false : "no GNU find here; the test machines have it" }, () => {
+	const root = mkdtempSync(join(tmpdir(), "run-on-node-tmp-"));
+	try {
+		const tmp = join(root, "tmp");
+		mkdirSync(join(tmp, "left by a run", "client"), { recursive: true });
+		writeFileSync(join(tmp, "left by a run", "client", "cache.bin"), "x");
+		writeFileSync(join(tmp, "left.log"), "x");
+		writeFileSync(join(root, "precious"), "x");
+		const stamp = join(root, "stamp");
+		const tidy = (options) => {
+			rmSync(stamp, { force: true });
+			const line = tmpTidyLine({ tmp, owners: ["ci01", userInfo().username], sudo: "", stamp, ...options });
+			const result = spawnSync("bash", ["-c", line], { encoding: "utf8" });
+			assert.equal(result.stderr, "");
+		};
+		tidy({ idleMinutes: 60 });
+		assert.deepEqual(readdirSync(tmp).sort(), ["left by a run", "left.log"]);
+		tidy({ idleMinutes: 0, owners: ["ci01", "ci02"] });
+		assert.deepEqual(readdirSync(tmp).sort(), ["left by a run", "left.log"]);
+		tidy({ idleMinutes: 0, sudo: "/nonexistent/sudo " });
+		assert.deepEqual(readdirSync(tmp).sort(), ["left by a run", "left.log"]);
+		assert.equal(spawnSync("mkfifo", [join(tmp, "pipe")]).status, 0);
+		tidy({ idleMinutes: 0 });
+		assert.deepEqual(readdirSync(tmp), ["pipe"]);
+		assert.deepEqual(readdirSync(root).sort(), ["precious", "stamp", "tmp"]);
+		rmSync(join(tmp, "pipe"));
+		writeFileSync(join(tmp, "new.log"), "x");
+		spawnSync("bash", ["-c", tmpTidyLine({ tmp, owners: [userInfo().username], idleMinutes: 0, sudo: "", stamp })]);
+		assert.deepEqual(readdirSync(tmp), ["new.log"]);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

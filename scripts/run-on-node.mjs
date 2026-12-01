@@ -125,6 +125,10 @@ export const LANE_TIDY_STAMP = `${HOME}/.lane-tidy`;
 export const LANE_TIDY_EVERY_MINUTES = 60;
 export const DISK_TIDY_STAMP = `${HOME}/.disk-tidy`;
 export const DISK_TIDY_EVERY_MINUTES = 60;
+export const TMP_FOLDER = "/tmp";
+export const TMP_IDLE_HOURS = 24;
+export const TMP_TIDY_STAMP = `${HOME}/.tmp-tidy`;
+export const TMP_TIDY_EVERY_MINUTES = 60;
 export const TREE_KEEP_COUNT = 12;
 export const LOW_DISK_MIB = 15 * 1024;
 export const TIDY_DISK_MIB = 25 * 1024;
@@ -460,6 +464,7 @@ export function pruneScript() {
 		`for f in ${CORES}*; do n=\${f#${CORES}}; if [[ "$n" =~ ^[0-9]{8}T[0-9]{6}- && "\${n%%-*}" < "$cutoff" ]]; then rm -f -- "$f"; fi; done`,
 		`find ${HOME}/trees -maxdepth 1 -name '*.lock' -mtime +2 2>/dev/null | while read -r l; do flock -n "$l" sudo -n rm -rf -- "\${l%.lock}" && rm -f -- "$l"; done`,
 		laneTidyLine(),
+		tmpTidyLine(),
 		`for id in $(docker ps -aq --filter name=^qorpera-hosted-db- 2>/dev/null; docker ps -aq --filter label=${RUN_LABEL} 2>/dev/null); do c=$(docker inspect -f '{{.Created}}' "$id") && [ $(( $(date +%s) - $(date -d "$c" +%s) )) -gt 21600 ] && docker rm -f "$id" >/dev/null; done`,
 		`for id in $(docker ps -aq --filter name=^cdgateway- 2>/dev/null; docker ps -aq --filter name=^qext- 2>/dev/null); do c=$(docker inspect -f '{{.Created}}' "$id") && [ $(( $(date +%s) - $(date -d "$c" +%s) )) -gt 7200 ] && docker rm -f -v "$id" >/dev/null; done`,
 		diskTidyLine(),
@@ -491,6 +496,20 @@ export function laneTidyLine({
 	everyMinutes = LANE_TIDY_EVERY_MINUTES,
 } = {}) {
 	const tidy = `for d in ${lanes}/*/; do d=\${d%/}; [ -d "$d" ] && [ ! -L "$d" ] || continue; ${sudo}test -e "$d/${LANE_KEEP}" 2>/dev/null && continue; recent=$(${sudo}find "$d" \\( -mmin -${idleMinutes} -o -cmin -${idleMinutes} \\) -print -quit 2>/dev/null) || continue; [ -z "$recent" ] && ${sudo}rm -rf -- "$d"; done`;
+	return `if [ -z "$(find ${stamp} -mmin -${everyMinutes} 2>/dev/null)" ]; then touch ${stamp}; ${tidy}; fi`;
+}
+
+export function tmpTidyLine({
+	tmp = TMP_FOLDER,
+	owners = RUNNERS,
+	idleMinutes = TMP_IDLE_HOURS * 60,
+	sudo = "sudo -n ",
+	stamp = TMP_TIDY_STAMP,
+	everyMinutes = TMP_TIDY_EVERY_MINUTES,
+} = {}) {
+	const idle = `-mmin -${idleMinutes} -o -cmin -${idleMinutes}`;
+	// WHY: files and folders only. A socket or pipe keeps its old times while a process still listens on it.
+	const tidy = `${sudo}find ${tmp} -mindepth 1 -maxdepth 1 \\( -type f -o -type d \\) ! -mmin -${idleMinutes} ! -cmin -${idleMinutes} -printf '%u %p\\0' 2>/dev/null | while IFS= read -r -d '' e; do case " ${owners.join(" ")} " in *" \${e%% *} "*) ;; *) continue ;; esac; p=\${e#* }; recent=$(${sudo}find "$p" \\( ${idle} \\) -print -quit 2>/dev/null) || continue; [ -z "$recent" ] && ${sudo}rm -rf -- "$p"; done`;
 	return `if [ -z "$(find ${stamp} -mmin -${everyMinutes} 2>/dev/null)" ]; then touch ${stamp}; ${tidy}; fi`;
 }
 
