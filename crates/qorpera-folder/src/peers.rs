@@ -930,4 +930,61 @@ mod tests {
 		a.tell(&[Change::ino(A)]).unwrap();
 		assert!(a.idle.lock().unwrap().is_empty());
 	}
+
+	#[test]
+	fn answers_all_times_out_stalled_peer_while_delivering_to_healthy_peer() {
+		let dir = programs();
+		let (healthy, heard_healthy) = listening(&dir);
+		let _stalled = UnixListener::bind(dir.join("9.57a11ed0")).unwrap();
+		let teller = Teller::waiting(&dir, "a", Duration::from_millis(250)).unwrap();
+		let started = Instant::now();
+		let err = teller.tell(&[Change::ino(A)]).unwrap_err();
+		assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+		assert!(started.elapsed() < Duration::from_secs(3));
+		assert_eq!(*heard_healthy.lock().unwrap(), vec![Heard::Change(Change::ino(A))]);
+		let idle = teller.idle.lock().unwrap();
+		assert_eq!(idle.get(healthy.name()).map(Vec::len), Some(1));
+		assert!(!idle.contains_key("9.57a11ed0"));
+	}
+
+	#[test]
+	fn answers_all_drops_connection_with_trailing_bytes_and_reconnects() {
+		let dir = programs();
+		let (healthy, heard_healthy) = listening(&dir);
+		let extra_name = "8.e77ab7e5";
+		let extra_sock = UnixListener::bind(dir.join(extra_name)).unwrap();
+		let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+		let accepts_srv = Arc::clone(&accepts);
+		let handle = std::thread::spawn(move || {
+			for _ in 0..2 {
+				let (mut stream, _) = extra_sock.accept().unwrap();
+				accepts_srv.fetch_add(1, Ordering::SeqCst);
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut line = String::new();
+				reader.read_line(&mut line).unwrap();
+				let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+				let seq = v["seq"].as_u64().unwrap();
+				stream
+					.write_all(format!("{{\"seq\":{seq}}}\nextra-trailing-bytes").as_bytes())
+					.unwrap();
+				stream.flush().unwrap();
+				let mut drain = [0u8; 16];
+				let _ = stream.read(&mut drain);
+			}
+		});
+		let teller = Teller::waiting(&dir, "a", Duration::from_secs(2)).unwrap();
+		teller.tell(&[Change::ino(A)]).unwrap();
+		{
+			let idle = teller.idle.lock().unwrap();
+			assert_eq!(idle.get(healthy.name()).map(Vec::len), Some(1));
+			assert!(!idle.contains_key(extra_name));
+		}
+		teller.tell(&[Change::ino(B)]).unwrap();
+		handle.join().unwrap();
+		assert_eq!(accepts.load(Ordering::SeqCst), 2);
+		assert_eq!(
+			*heard_healthy.lock().unwrap(),
+			vec![Heard::Change(Change::ino(A)), Heard::Change(Change::ino(B))]
+		);
+	}
 }

@@ -4473,12 +4473,15 @@ fn execute_search_with_tree(
 				&& matcher.supports_byte_jump(whole)
 			{
 				let mut pos = 0usize;
-				let mut next_match = matcher.find_next_in_bytes(whole);
+				let mut next_match = matcher.find_next_in_bytes(whole).filter(|&m| m < cut_at);
 				while pos < cut_at {
 					if wanted > 0 {
 						let le = pos + memchr::memchr(b'\n', &whole[pos..]).unwrap();
 						if next_match.is_some_and(|m| m < pos) {
-							next_match = matcher.find_next_in_bytes(&whole[pos..]).map(|r| pos + r);
+							next_match = matcher
+								.find_next_in_bytes(&whole[pos..])
+								.map(|r| pos + r)
+								.filter(|&m| m < cut_at);
 						}
 						let mut matched = false;
 						if next_match.is_some_and(|m| m <= le) {
@@ -4560,7 +4563,10 @@ fn execute_search_with_tree(
 						line_start = base + pos as u64;
 						if next_match.is_some_and(|m| m < pos) {
 							next_match = if pos < cut_at {
-								matcher.find_next_in_bytes(&whole[pos..]).map(|r| pos + r)
+								matcher
+									.find_next_in_bytes(&whole[pos..])
+									.map(|r| pos + r)
+									.filter(|&m| m < cut_at)
 							} else {
 								None
 							};
@@ -4658,7 +4664,10 @@ fn execute_search_with_tree(
 						line_start = base + pos as u64;
 					}
 					next_match = if pos < cut_at {
-						matcher.find_next_in_bytes(&whole[pos..]).map(|r| pos + r)
+						matcher
+							.find_next_in_bytes(&whole[pos..])
+							.map(|r| pos + r)
+							.filter(|&m| m < cut_at)
 					} else {
 						None
 					};
@@ -6392,6 +6401,35 @@ mod tests {
 		let compiled = CompiledTrigramQuery::from_query(&TrigramQuery::Exact(tri));
 		let got = patched.eval_query(&compiled).unwrap();
 		assert_eq!(got, vec![1, 2, 3, 5, 7, 8, 9, 10]);
+	}
+
+	#[test]
+	fn regex_non_word_boundary_across_chunk_boundary_has_no_phantom_hit() {
+		let dir = temp_dir("non-word-boundary-chunk");
+		let entry = write_object_file(
+			&dir,
+			"lines.txt",
+			"00000000-0000-4000-8000-000000000092",
+			b"a\nbb\nc\n",
+			1024,
+			0,
+		);
+		let index = SharedIndex::new(dir.clone(), 4);
+		let mut expected: Option<Vec<(u64, String)>> = None;
+		for piece_bytes in [256 * 1024usize, 2usize, 3usize] {
+			let mut req = base_request(vec![entry.clone()], Some(r"\B"));
+			req.regex = true;
+			req.piece_bytes = Some(piece_bytes);
+			let res = execute_search(&index, &req).unwrap();
+			let got: Vec<(u64, String)> = res.hits.into_iter().map(|h| (h.line, h.text)).collect();
+			assert_eq!(got, vec![(2, "bb".to_string())], "piece_bytes={piece_bytes}");
+			if let Some(ref prev) = expected {
+				assert_eq!(&got, prev, "piece_bytes={piece_bytes}");
+			} else {
+				expected = Some(got);
+			}
+		}
+		let _ = fs::remove_dir_all(&dir);
 	}
 
 	fn pipe_buffer() -> (SharedBuf, SharedReader) {

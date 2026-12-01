@@ -251,7 +251,7 @@
         "digital_post_mtls_handshake_reduction_x": 25,
         "enable_banking_jwt_neon_vs_baseline_x": 3.81,
         "gmail_unblock_neon_vs_baseline_x": 1.75,
-        "security_note": "Neon hashes refreshToken cache keys with per-instance random-key HMAC-SHA256 (bounded 1024 entries) and moves Digital Post PEM private key onto HttpsAgent constructor with socket.unref() on free."
+        "security_note": "Neon hashes refreshToken cache keys with per-instance random-key HMAC-SHA256 (bounded 1024 entries) and configures Digital Post mTLS keepalive pooling on a dedicated per-transport HttpsAgent."
       }
     },
     "09_orchestration_scheduling_and_agents": {

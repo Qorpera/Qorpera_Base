@@ -772,96 +772,6 @@ fn shard_for_sha(sha256: &str) -> usize {
     ((n0 << 4) | n1) & (CACHE_SHARDS - 1)
 }
 
-#[cfg(test)]
-struct PrecompressedVariants {
-    gzip: Option<Bytes>,
-    brotli: Option<Bytes>,
-    zstd: Option<Bytes>,
-}
-
-#[cfg(test)]
-struct CompressJob {
-    raw: Bytes,
-    reply: oneshot::Sender<PrecompressedVariants>,
-    _permit: OwnedSemaphorePermit,
-}
-
-#[cfg(test)]
-struct CompressPool {
-    tx: Mutex<Option<std_mpsc::SyncSender<CompressJob>>>,
-    queue_sem: Arc<Semaphore>,
-    max_workers: usize,
-    max_queue: usize,
-}
-
-#[cfg(test)]
-impl CompressPool {
-    fn with_limits(max_workers: usize, max_queue: usize) -> Self {
-        Self {
-            tx: Mutex::new(None),
-            queue_sem: Arc::new(Semaphore::new(max_queue.max(1))),
-            max_workers: max_workers.max(1),
-            max_queue: max_queue.max(1),
-        }
-    }
-
-    async fn compress(&self, raw: Bytes) -> Result<PrecompressedVariants, BlobError> {
-        let permit = Arc::clone(&self.queue_sem)
-            .acquire_owned()
-            .await
-            .map_err(|_| BlobError::Io(std::io::Error::other("compress queue closed")))?;
-        let sender = {
-            let mut guard = self
-                .tx
-                .lock()
-                .map_err(|_| BlobError::Io(std::io::Error::other("compress pool lock poisoned")))?;
-            if let Some(ref tx) = *guard {
-                tx.clone()
-            } else {
-                let (tx, rx) = std_mpsc::sync_channel::<CompressJob>(self.max_queue);
-                let shared_rx = Arc::new(Mutex::new(rx));
-                for worker_idx in 0..self.max_workers {
-                    let rx_ref = Arc::clone(&shared_rx);
-                    let _ = std::thread::Builder::new()
-                        .name(format!("qorpera-compress-{worker_idx}"))
-                        .spawn(move || {
-                            let mut zstd_ctx = zstd::bulk::Compressor::new(ZSTD_LEVEL).ok();
-                            loop {
-                                let job = {
-                                    let Ok(rx_guard) = rx_ref.lock() else {
-                                        break;
-                                    };
-                                    rx_guard.recv()
-                                };
-                                let Ok(job) = job else {
-                                    break;
-                                };
-                                let CompressJob { raw, reply, _permit } = job;
-                                let variants = precompress_all_with_ctx(&raw, zstd_ctx.as_mut());
-                                drop(_permit);
-                                let _ = reply.send(variants);
-                            }
-                        });
-                }
-                *guard = Some(tx.clone());
-                tx
-            }
-        };
-
-        let (reply_tx, reply_rx) = oneshot::channel();
-        sender
-            .try_send(CompressJob {
-                raw,
-                reply: reply_tx,
-                _permit: permit,
-            })
-            .map_err(|_| BlobError::Io(std::io::Error::other("compress pool unavailable")))?;
-        reply_rx
-            .await
-            .map_err(|_| BlobError::Io(std::io::Error::other("compress job dropped")))
-    }
-}
-
 fn dir_bucket_key(sha256: &str) -> u16 {
     let b = sha256.as_bytes();
     let p0 = (hex_nibble(b[0]) << 4) | hex_nibble(b[1]);
@@ -1004,6 +914,11 @@ struct PutCompressPool {
 impl PutCompressPool {
     fn new(shards: Arc<Vec<WaitFreeShard>>, max_workers: usize) -> Self {
         let max_queue = (max_workers * 8).max(64);
+        Self::with_limits(shards, max_workers, max_queue)
+    }
+
+    fn with_limits(shards: Arc<Vec<WaitFreeShard>>, max_workers: usize, max_queue: usize) -> Self {
+        let max_queue = max_queue.max(1);
         Self {
             tx: Mutex::new(None),
             queue_sem: Arc::new(Semaphore::new(max_queue)),
@@ -2185,17 +2100,6 @@ async fn compress_single_async(
         .flatten()
 }
 
-#[cfg(test)]
-fn precompress_all_with_ctx(
-    raw: &[u8],
-    zstd_ctx: Option<&mut zstd::bulk::Compressor<'_>>,
-) -> PrecompressedVariants {
-    let gzip = compress_gzip_if_smaller(raw);
-    let brotli = compress_brotli_if_smaller(raw);
-    let zstd = compress_zstd_if_smaller(raw, zstd_ctx);
-    PrecompressedVariants { gzip, brotli, zstd }
-}
-
 fn compress_gzip_if_smaller(raw: &[u8]) -> Option<Bytes> {
     let cap = (raw.len() / 2).max(64);
     let mut encoder = GzEncoder::new(Vec::with_capacity(cap), Compression::fast());
@@ -2681,36 +2585,85 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compress_pool_enforces_queue_bound_and_completes_burst() {
-        let pool = Arc::new(CompressPool::with_limits(1, 2));
+    async fn put_compress_pool_enforces_queue_bound_verifies_hash_and_short_circuits_existing() {
+        let dir = tempdir().unwrap();
+        let mut shards_vec = Vec::with_capacity(CACHE_SHARDS);
+        for _ in 0..CACHE_SHARDS {
+            shards_vec.push(WaitFreeShard::new(1024 * 1024));
+        }
+        let shards = Arc::new(shards_vec);
+        let pool = Arc::new(PutCompressPool::with_limits(Arc::clone(&shards), 1, 2));
         let payload = Bytes::from("compressible-payload-".repeat(256));
+        let sha = sha256_hex(&payload);
+        let shard_idx = shard_for_sha(&sha);
+        let missing_path = dir.path().join("missing-blob");
 
         let held1 = Arc::clone(&pool.queue_sem).acquire_owned().await.unwrap();
         let held2 = Arc::clone(&pool.queue_sem).acquire_owned().await.unwrap();
         let blocked = {
             let p = Arc::clone(&pool);
+            let s = sha.clone();
+            let path = missing_path.clone();
             let data = payload.clone();
-            tokio::spawn(async move { p.compress(data).await.unwrap() })
+            tokio::spawn(async move { p.run(s, path, data, shard_idx, true).await.unwrap() })
         };
         tokio::time::sleep(Duration::from_millis(30)).await;
-        assert!(!blocked.is_finished(), "compress must wait when queue bound is full");
+        assert!(!blocked.is_finished(), "put_compress must wait when queue bound is full");
         drop(held1);
         drop(held2);
-        let first = blocked.await.unwrap();
-        assert!(first.brotli.is_some());
+        match blocked.await.unwrap() {
+            PutCompressOutput::Compressed { brotli, zstd, gzip } => {
+                assert!(brotli.is_some());
+                assert!(zstd.is_some());
+                assert!(gzip.is_some());
+            }
+            PutCompressOutput::Exists => panic!("expected compressed output for missing blob"),
+        }
 
         let mut tasks = Vec::new();
         for _ in 0..8 {
             let p = Arc::clone(&pool);
+            let s = sha.clone();
+            let path = missing_path.clone();
             let data = payload.clone();
-            tasks.push(tokio::spawn(async move { p.compress(data).await.unwrap() }));
+            tasks.push(tokio::spawn(async move {
+                p.run(s, path, data, shard_idx, true).await.unwrap()
+            }));
         }
         for task in tasks {
-            let variants = task.await.unwrap();
-            assert!(variants.gzip.is_some());
-            assert!(variants.brotli.is_some());
-            assert!(variants.zstd.is_some());
+            match task.await.unwrap() {
+                PutCompressOutput::Compressed { brotli, zstd, gzip } => {
+                    assert!(gzip.is_some());
+                    assert!(brotli.is_some());
+                    assert!(zstd.is_some());
+                }
+                PutCompressOutput::Exists => panic!("expected compressed burst output"),
+            }
         }
+        assert_eq!(pool.queue_sem.available_permits(), 2);
+
+        let wrong_sha = "0".repeat(64);
+        assert!(matches!(
+            pool.run(wrong_sha, missing_path.clone(), payload.clone(), 0, true).await,
+            Err(BlobError::HashMismatch)
+        ));
+
+        let disk_path = dir.path().join("on-disk-blob");
+        std::fs::write(&disk_path, &payload).unwrap();
+        assert!(matches!(
+            pool.run(sha.clone(), disk_path, payload.clone(), shard_idx, true)
+                .await
+                .unwrap(),
+            PutCompressOutput::Exists
+        ));
+
+        shards[shard_idx].insert(&sha, CachedBlob::warm_after_put(payload.clone(), None));
+        assert!(matches!(
+            pool.run(sha, missing_path, payload, shard_idx, true)
+                .await
+                .unwrap(),
+            PutCompressOutput::Exists
+        ));
         assert_eq!(pool.queue_sem.available_permits(), 2);
     }
 

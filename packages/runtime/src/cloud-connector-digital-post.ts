@@ -171,9 +171,6 @@ export function digitalPostTransport(
 		minVersion: "TLSv1.2",
 		...(target ? { ca: target.ca } : {}),
 	});
-	agent.on("free", (socket) => {
-		socket.unref?.();
-	});
 	return (request, maximumBytes, deadlineMs, signal) =>
 		withAbortScopes(
 			[signal],
