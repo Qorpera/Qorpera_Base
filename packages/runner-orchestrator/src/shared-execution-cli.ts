@@ -48,6 +48,15 @@ export function folderSearch(environment: NodeJS.ProcessEnv = process.env): bool
 	throw new Error("QORPERA_SHARED_EXECUTION_FOLDER_SEARCH must be on or off");
 }
 
+export function maxActiveRuns(slotCount: number, environment: NodeJS.ProcessEnv = process.env): number | undefined {
+	const raw = environment.QORPERA_SHARED_EXECUTION_MAX_ACTIVE_RUNS?.trim();
+	if (raw === undefined || raw === "") return undefined;
+	const value = Number(raw);
+	if (!Number.isSafeInteger(value) || value < 1 || value > slotCount)
+		throw new Error("QORPERA_SHARED_EXECUTION_MAX_ACTIVE_RUNS is invalid");
+	return value;
+}
+
 function integer(name: string, fallback: number, minimum: number, maximum: number): number {
 	const encoded = process.env[name];
 	const value = encoded === undefined ? fallback : Number(encoded);
@@ -131,6 +140,7 @@ export async function sharedExecutionConfigFromEnvironment(): Promise<{
 	if (host !== "127.0.0.1" && host !== "localhost")
 		throw new Error("The shared execution service answers its co-located orchestrator on loopback only");
 	const slotCount = integer("QORPERA_SHARED_EXECUTION_SLOTS", 16, 1, 128);
+	const activeRunCap = maxActiveRuns(slotCount);
 	const config: SharedExecutionProviderConfig = {
 		adapterId: required("QORPERA_RUNNER_PROVIDER_ADAPTER"),
 		hostId: required("QORPERA_SHARED_EXECUTION_HOST_ID"),
@@ -141,6 +151,7 @@ export async function sharedExecutionConfigFromEnvironment(): Promise<{
 		runRoot: resolve(process.env.QORPERA_SHARED_EXECUTION_RUN_ROOT ?? "/run/qorpera-shared-execution"),
 		identityRoot: resolve(process.env.QORPERA_SHARED_EXECUTION_IDENTITY_ROOT ?? "/var/lib/qorpera/identities"),
 		slotCount,
+		...(activeRunCap !== undefined ? { maxActiveRuns: activeRunCap } : {}),
 		portBase: integer("QORPERA_SHARED_EXECUTION_PORT_BASE", 20_000, 1024, 65_535 - slotCount * 2),
 		hostUnitPrefix: "qorpera-shared-run-host@",
 		runnerUnitPrefix: "qorpera-shared-runner@",

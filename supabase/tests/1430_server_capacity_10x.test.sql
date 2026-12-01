@@ -435,9 +435,9 @@ begin
 	insert into public.qorpera_coding_executors(environment_id, owner, enabled, harnesses)
 	values (v_env, 'coding-1430', true, array['codex']);
 	set local session_replication_role = origin;
-	perform pg_temp.ok((select session_cpu_millis = 100 and session_memory_bytes = 268435456 and max_attached_sessions = 64
+	perform pg_temp.ok((select session_cpu_millis = 250 and session_memory_bytes = 536870912 and max_attached_sessions = 16
 		from public.qorpera_coding_executors where environment_id = v_env and owner = 'coding-1430'),
-		'New coding executor defaults are 100 mCPU / 256 MiB / 64 max sessions');
+		'New coding executor defaults are 250 mCPU / 512 MiB / 16 max sessions');
 
 	perform pg_temp.ok(
 		not has_function_privilege('anon', 'public.qorpera_configure_machine_disk_overcommit(text, smallint)', 'EXECUTE')

@@ -83,12 +83,16 @@ FILES=(
 	"qorpera-coding.tmpfiles /etc/tmpfiles.d/qorpera-coding.conf 0644"
 	"qorpera-grow-root.service /etc/systemd/system/qorpera-grow-root.service 0644"
 	"qorpera-grow-root /usr/local/libexec/qorpera-coding/qorpera-grow-root 0755"
+	"coding-memory /opt/qorpera-coding/coding-memory 0555"
+	"qorpera-coding-memory.service /etc/systemd/system/qorpera-coding-memory.service 0644"
+	"qorpera-coding-memory-guard.service /etc/systemd/system/qorpera-coding-memory-guard.service 0644"
 	"../coding-worker/qorpera-coding.slice /etc/systemd/system/qorpera-coding.slice 0644"
 )
 for entry in "${FILES[@]}"; do
 	read -r source _ _ <<<"$entry"
 	[[ -f $HERE/$source ]] || { echo "missing $source" >&2; exit 1; }
 done
+[[ -f $HERE/qorpera-coding-relay.c ]] || { echo "missing qorpera-coding-relay.c" >&2; exit 1; }
 
 STAMP=$(date -u +%Y%m%d%H%M%S)
 BUILDER="qorpera-coding-build-$STAMP-$$"
@@ -142,7 +146,7 @@ lx exec "$BUILDER" -- env \
 		python3 python3-venv python3-pip python3-dev python-is-python3 pipx golang-go rustc cargo default-jdk-headless \
 		ruby ruby-dev ruby-bundler libreoffice-nogui \
 		docker.io docker-compose-v2 docker-buildx rootlesskit slirp4netns passt uidmap dbus-user-session socat \
-		fuse3 cloud-guest-utils \
+		fuse3 cloud-guest-utils earlyoom \
 		libcurl4-openssl-dev libexpat1-dev libpcre2-dev zlib1g-dev libssl-dev gettext \
 		libnss3 libnspr4 libasound2t64 libgbm1 libcups2t64 libatk1.0-0t64 libatk-bridge2.0-0t64 libatspi2.0-0t64 \
 		libxkbcommon0 libxcomposite1 libxdamage1 libxrandr2 libxfixes3 libxext6 libx11-6 libxcb1 libpango-1.0-0 \
@@ -245,6 +249,7 @@ lx exec "$BUILDER" -- env \
 	chmod 0555 /usr/local/bin/data
 '
 lx file push "$CODEX" "$BUILDER/opt/qorpera-coding/codex" --uid 0 --gid 0 --mode 0555
+lx file push "$HERE/qorpera-coding-relay.c" "$BUILDER/tmp/qorpera-coding-relay.c" --uid 0 --gid 0 --mode 0444
 for entry in "${FILES[@]}"; do
 	read -r source destination mode <<<"$entry"
 	lx file push "$HERE/$source" "$BUILDER$destination" --uid 0 --gid 0 --mode "$mode"
@@ -262,8 +267,33 @@ lx exec "$BUILDER" -- env NODE_VERSION="$NODE_VERSION" GIT_VERSION="$GIT_VERSION
 	systemctl daemon-reload
 	groupadd --system qorpera-coding
 	systemctl disable docker.service containerd.service
-	systemctl enable docker.socket qorpera-grow-root.service
+	systemctl disable --now earlyoom.service >/dev/null 2>&1 || true
+	systemctl mask earlyoom.service
+	systemctl enable docker.socket qorpera-grow-root.service qorpera-coding-memory.service qorpera-coding-memory-guard.service
 	systemctl --global enable qorpera-docker.socket
+	gcc -O2 -Wall -Wextra -Werror -o /opt/qorpera-guest/qorpera-coding-relay /tmp/qorpera-coding-relay.c
+	chown root:root /opt/qorpera-guest/qorpera-coding-relay
+	chmod 0555 /opt/qorpera-guest/qorpera-coding-relay
+	rm -f /tmp/qorpera-coding-relay.c
+	rc=0
+	/opt/qorpera-guest/qorpera-coding-relay bad-arg 2>/dev/null || rc=$?
+	[[ $rc -eq 125 ]] || refuse "qorpera-coding-relay accepted invalid arguments ($rc)"
+	relay_w="11111111-1111-4111-8111-111111111111"
+	relay_c="22222222-2222-4222-8222-222222222222"
+	relay_w32="${relay_w//-/}"
+	relay_c32="${relay_c//-/}"
+	relay_out="/var/lib/qorpera-guest/sessions/$relay_w32/commands/$relay_c32/output"
+	install -d -o root -g root -m 0755 "/var/lib/qorpera-guest/sessions/$relay_w32/commands/$relay_c32"
+	install -d -o 200001 -g 200001 -m 0700 "$relay_out"
+	printf '\''{"schema":"qorpera.coding-guest-run/v1","workerId":"%s","commandId":"%s","uid":200001,"gid":200001,"command":"echo relay-ok","cwd":"/tmp","environment":{"PATH":"/usr/bin:/bin"},"timeoutMs":10000}'\'' "$relay_w" "$relay_c" |
+		setpriv --reuid=200001 --regid=200001 --clear-groups /opt/qorpera-guest/qorpera-coding-relay "$relay_w32" "$relay_c32" ||
+		refuse "qorpera-coding-relay self-test failed"
+	[[ $(cat "$relay_out/0000000000000000.out") == "relay-ok" && $(cat "$relay_out/exit.json") == '\''{"code":0,"signal":null}'\'' ]] ||
+		refuse "qorpera-coding-relay wrote unexpected output or exit"
+	rm -rf /var/lib/qorpera-guest
+	install -d -o root -g root -m 0755 /etc/modules-load.d
+	printf "%s\n" "zram" >/etc/modules-load.d/qorpera-zram.conf
+	chmod 0644 /etc/modules-load.d/qorpera-zram.conf
 	# No self-update: the image stays what was reviewed; agents update what they need inside their own machine.
 	systemctl mask apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service unattended-upgrades.service systemd-networkd-wait-online.service
 	if [[ -f /etc/default/grub ]] && command -v update-grub >/dev/null; then
@@ -352,10 +382,37 @@ lx exec "$BUILDER" -- env NODE_VERSION="$NODE_VERSION" GIT_VERSION="$GIT_VERSION
 	getent group qorpera-coding >/dev/null || refuse "no group qorpera-coding"
 	# Sessions'"'"' users are plain /etc/passwd users (5g), with sub-ids only where 5g gives them.
 	[[ ! -s /etc/subuid && ! -s /etc/subgid ]] || refuse "the image has sub-ids: $(cat /etc/subuid /etc/subgid)"
-	systemd-analyze verify /etc/systemd/system/qorpera-grow-root.service /etc/systemd/system/qorpera-coding.slice
-	for unit in docker.socket qorpera-grow-root.service; do
+	systemd-analyze verify /etc/systemd/system/qorpera-grow-root.service /etc/systemd/system/qorpera-coding.slice \
+		/etc/systemd/system/qorpera-coding-memory.service /etc/systemd/system/qorpera-coding-memory-guard.service
+	for unit in docker.socket qorpera-grow-root.service qorpera-coding-memory.service qorpera-coding-memory-guard.service; do
 		[[ $(systemctl is-enabled "$unit") == enabled ]] || refuse "$unit is not enabled"
 	done
+	[[ $(readlink /etc/systemd/system/earlyoom.service) == /dev/null ]] || refuse "earlyoom.service is not masked"
+	[[ $(stat -c "%U:%G %a" /opt/qorpera-guest/qorpera-coding-relay) == "root:root 555" ]] || refuse "qorpera-coding-relay has wrong mode"
+	[[ $(stat -c "%U:%G %a" /opt/qorpera-coding/coding-memory) == "root:root 555" ]] || refuse "coding-memory has wrong mode"
+	[[ -n $(ls /lib/modules) ]] || refuse "no kernel modules"
+	for kernel in /lib/modules/*; do
+		modinfo -k "$(basename "$kernel")" zram >/dev/null || refuse "kernel $(basename "$kernel") has no zram module"
+	done
+	memory_swap() { awk "\$1 == \"/dev/zram0\" {print \$3, \$5}" /proc/swaps; }
+	systemctl start qorpera-coding-memory.service
+	read -r swap_kb swap_priority <<<"$(memory_swap)"
+	memory_kb=$(awk "/^MemTotal:/ {print \$2}" /proc/meminfo)
+	[[ -n ${swap_kb:-} ]] && (( memory_kb - swap_kb >= 0 && memory_kb - swap_kb <= 64 )) && [[ $swap_priority == 100 ]] ||
+		refuse "compressed memory is not the size of the memory at priority 100"
+	grep -q "\[zstd\]" /sys/block/zram0/comp_algorithm || refuse "compressed memory does not use zstd"
+	[[ $(cat /proc/sys/vm/swappiness) == 150 && $(cat /proc/sys/vm/page-cluster) == 0 ]] ||
+		refuse "vm.swappiness and vm.page-cluster are not 150 and 0"
+	systemctl start qorpera-coding-memory-guard.service
+	for _ in $(seq 1 50); do
+		guard=$(systemctl show qorpera-coding-memory-guard.service -p MainPID --value)
+		[[ $(cat "/proc/$guard/comm" 2>/dev/null) == earlyoom ]] && break
+		sleep 0.1
+	done
+	[[ $(cat "/proc/$guard/comm") == earlyoom && $(cat "/proc/$guard/oom_score_adj") == -1000 ]] ||
+		refuse "coding memory guard does not run earlyoom protected"
+	grep -q "/qorpera-control.slice/" "/proc/$guard/cgroup" || refuse "coding memory guard is not in qorpera-control.slice"
+	if systemctl is-active --quiet earlyoom.service systemd-oomd.service; then refuse "another memory guard runs"; fi
 	for unit in docker.service containerd.service; do
 		[[ $(systemctl is-enabled "$unit" 2>/dev/null || true) != enabled ]] || refuse "$unit is enabled at boot"
 	done
@@ -379,7 +436,18 @@ lx exec "$BUILDER" -- env NODE_VERSION="$NODE_VERSION" GIT_VERSION="$GIT_VERSION
 	apt-get clean
 	rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* /root/.cache /root/.npm /root/.cargo /root/.config/libreoffice \
 		/root/.config/mise /root/.local/share/mise /root/.local/state/mise
+	if [[ -d /etc/initramfs-tools/conf.d ]] && command -v update-initramfs >/dev/null; then
+		printf "%s\n" "MODULES=dep" "COMPRESS=zstd" "COMPRESSLEVEL=1" >/etc/initramfs-tools/conf.d/99-qorpera-fastboot.conf
+		chmod 0644 /etc/initramfs-tools/conf.d/99-qorpera-fastboot.conf
+		for mod in virtio_pci virtio_blk virtio_scsi virtio_net virtio_balloon virtio_vsock vmw_vsock_virtio_transport ext4 zram; do
+			grep -qxF "$mod" /etc/initramfs-tools/modules 2>/dev/null || echo "$mod" >>/etc/initramfs-tools/modules
+		done
+		update-initramfs -u -k all
+	fi
 	cloud-init clean --logs --machine-id
+	for ci_unit in cloud-init-local.service cloud-init-main.service cloud-init-network.service cloud-config.service cloud-final.service; do
+		ln -snf /dev/null "/etc/systemd/system/$ci_unit"
+	done
 	rm -f /etc/ssh/ssh_host_*
 	journalctl --rotate --vacuum-time=1s >/dev/null 2>&1 || true
 	fstrim -v / || true
@@ -434,7 +502,7 @@ for project in "${CODING[@]}"; do
 		{ echo "the image is not in the store of project $project" >&2; exit 1; }
 done
 # The bootstrap digest pins exactly what was installed: this script, the pins and every file pushed.
-SOURCES=()
+SOURCES=("$HERE/qorpera-coding-relay.c")
 for entry in "${FILES[@]}"; do read -r source _ _ <<<"$entry"; SOURCES+=("$HERE/$source"); done
 BOOTSTRAP=$(cat "$0" "$PINS" "$CODEX_PIN" "${SOURCES[@]}" | sha256sum | cut -d' ' -f1)
 jq -n --arg imageFingerprint "$FINGERPRINT" --arg bootstrapSha256 "$BOOTSTRAP" --arg alias "$ALIAS" \
