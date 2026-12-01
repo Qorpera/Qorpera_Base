@@ -108,6 +108,17 @@ workflows and run at least what those ran for the same change:
 - shared configuration (`package.json`, the lockfile, `tsconfig`, `vitest.base.ts`, `biome.json`,
   `packages/contracts`, `packages/company`) and any path no rule knows: every step.
 
+Every step has a time limit of its own: 15 minutes, and 30 for `hosted-db` and each half of `runner-orchestrator`
+(`STEP_LIMIT_SECONDS`, `LONG_STEP_LIMIT_SECONDS`). A step that runs past it is stopped: its processes are ended (TERM, then
+KILL after 10 s), its output so far is printed with a line `stopped after N s for taking too long`, and it fails by name
+like any other failed step, so the run ends, frees its slot and posts `failed: <step>`. The other steps run on. The
+limits are at least three times the slowest pass logged for each step in about 1,700 runs up to 28 Nov 2026 (the slowest
+of all: `runner-orchestrator-2` at 507 s, `hosted-db` at 454 s), so a slow but healthy step on a busy machine is not
+stopped. Before the limits, one test process that never started its tests held a slot for 19 h 38 min (27-28 Nov). The
+stopped step's containers named after its processes (hosted-db's) are removed with it; those that bind the run's
+directory are removed once the run's last step has ended, because nothing ties such a container to one step. `npm ci`
+and the build before the steps have no limit.
+
 A moved file counts at both paths. Every step runs even when an earlier one fails. Steps run side by side, longest
 first, within six cores (`--cores N` for another number; two with `--front`): a run starts in one slot's two cores and
 takes more slots while they are free (below); their tree-wide parts (lint, typecheck, the checks, the web release build)
