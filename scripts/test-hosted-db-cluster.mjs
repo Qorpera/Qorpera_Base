@@ -226,6 +226,29 @@ export function bestSnapshot(snapshots, prefix) {
 	return snapshots.filter((snapshot) => snapshot.applied <= prefix).sort((a, b) => b.applied - a.applied)[0];
 }
 
+export function sessionOutput(child, sql) {
+	let output = "";
+	let problem = "";
+	child.stdout.setEncoding("utf8");
+	child.stderr.setEncoding("utf8");
+	child.stdout.on("data", (chunk) => {
+		output += chunk;
+	});
+	child.stderr.on("data", (chunk) => {
+		problem = (problem + chunk).slice(-8000);
+	});
+	// WHY: psql that stops on an error before it read everything is reported by its exit below.
+	child.stdin.on("error", () => {});
+	child.stdin.end(sql);
+	return new Promise((resolveOutput, rejectOutput) => {
+		child.on("error", rejectOutput);
+		child.on("close", (code, signal) => {
+			if (code === 0) resolveOutput(output);
+			else rejectOutput(new Error(`psql failed (exit ${code ?? signal}):\n${problem.trim()}`));
+		});
+	});
+}
+
 export class HostedDbCluster {
 	/** @type {string} */ container;
 	/** @type {{ applied: number, database: string }[]} */ snapshots = [];
@@ -412,6 +435,10 @@ export class HostedDbCluster {
 	/** Runs `sql` on `database` in one psql session and returns its standard output. */
 	psql(database, sql, options = []) {
 		return run("docker", this.psqlArgs(database, options), { input: sql });
+	}
+
+	psqlInBackground(database, sql, options = []) {
+		return sessionOutput(this.spawnPsql(database, options), sql);
 	}
 
 	/** Runs `sql` as the bootstrap superuser on its own database (creating and dropping databases). */
