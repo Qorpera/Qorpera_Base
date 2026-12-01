@@ -68,6 +68,7 @@ class CodingGuestDaemonSession {
 	#rejectReady!: (error: Error) => void;
 	readonly #decoder = new StringDecoder("utf8");
 	#buffer = "";
+	#wasReady = false;
 	#closed = false;
 
 	constructor(client: LxdInstanceExecPipeClient, project: string, name: string) {
@@ -115,6 +116,10 @@ class CodingGuestDaemonSession {
 		return this.#closed;
 	}
 
+	get wasReady(): boolean {
+		return this.#wasReady;
+	}
+
 	#onChunk(chunk: Buffer, readyTimer: NodeJS.Timeout): void {
 		this.#buffer += this.#decoder.write(chunk);
 		let nl = this.#buffer.indexOf("\n");
@@ -139,6 +144,7 @@ class CodingGuestDaemonSession {
 		if (parsed.schema !== CODING_GUEST_DAEMON_SCHEMA) return;
 		if (parsed.type === "ready") {
 			clearTimeout(readyTimer);
+			this.#wasReady = true;
 			this.#resolveReady();
 			return;
 		}
@@ -244,6 +250,11 @@ export class LxdCodingGuestClient {
 		this.#daemon = undefined;
 	}
 
+	resetDaemonSupport(): void {
+		this.#daemonUnsupported = false;
+		this.close();
+	}
+
 	async mount(request: CodingGuestRequests["mount"], signal: AbortSignal): Promise<CodingGuestMountAnswer> {
 		return (await this.#call("mount", request, signal)).answer;
 	}
@@ -315,7 +326,13 @@ export class LxdCodingGuestClient {
 					session.close();
 					this.#daemon = undefined;
 				}
-				if (error instanceof Error && error.message === "CODING_GUEST_DAEMON_UNSUPPORTED") {
+				if (
+					!session.wasReady &&
+					error instanceof Error &&
+					(error.message === "CODING_GUEST_DAEMON_UNSUPPORTED" ||
+						error.message === "CODING_GUEST_DAEMON_ENDED" ||
+						error.message === "CODING_GUEST_DAEMON_FAILED")
+				) {
 					this.#daemonUnsupported = true;
 				}
 			}

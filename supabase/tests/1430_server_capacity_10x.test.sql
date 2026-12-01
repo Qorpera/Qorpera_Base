@@ -160,11 +160,11 @@ begin
 
 	perform pg_temp.err(
 		format('select public.qorpera_configure_runtime_node(%L::jsonb, 1)',
-			pg_temp.node_policy(v_node_base, v_machine_base, 'node-base', 17, 1)),
+			pg_temp.node_policy(v_node_base, v_machine_base, 'node-base', 65, 1)),
 		'42501');
 	perform pg_temp.err(
 		format('select public.qorpera_configure_runtime_node(%L::jsonb, 1)',
-			pg_temp.node_policy(v_node_base, v_machine_base, 'node-base', 1, 9)),
+			pg_temp.node_policy(v_node_base, v_machine_base, 'node-base', 1, 33)),
 		'42501');
 
 	perform public.qorpera_enroll_runtime_node_inventory(pg_temp.inv_policy(
@@ -301,9 +301,9 @@ begin
 		200 * v_gib
 	);
 
-	perform pg_temp.ok((select sleep_after_seconds = 600 and disk_overcommit_ratio = 1
+	perform pg_temp.ok((select sleep_after_seconds = 300 and disk_overcommit_ratio = 1
 		from public.qorpera_machine_executors where owner = 'exec-1430'),
-		'Default sleep_after_seconds=600 and disk_overcommit_ratio=1');
+		'Default sleep_after_seconds=300 and disk_overcommit_ratio=1');
 
 	perform public.qorpera_report_executor_disk('exec-1430', v_machine_10x,
 		jsonb_build_object(
@@ -435,9 +435,9 @@ begin
 	insert into public.qorpera_coding_executors(environment_id, owner, enabled, harnesses)
 	values (v_env, 'coding-1430', true, array['codex']);
 	set local session_replication_role = origin;
-	perform pg_temp.ok((select session_cpu_millis = 250 and session_memory_bytes = 536870912 and max_attached_sessions = 24
+	perform pg_temp.ok((select session_cpu_millis = 250 and session_memory_bytes = 536870912 and max_attached_sessions = 16
 		from public.qorpera_coding_executors where environment_id = v_env and owner = 'coding-1430'),
-		'New coding executor defaults are 250 mCPU / 512 MiB / 24 max sessions');
+		'New coding executor defaults are 250 mCPU / 512 MiB / 16 max sessions');
 
 	perform pg_temp.ok(
 		not has_function_privilege('anon', 'public.qorpera_configure_machine_disk_overcommit(text, smallint)', 'EXECUTE')

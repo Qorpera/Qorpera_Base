@@ -4,6 +4,7 @@ import { agentPlugCard } from "../src/agent-plug.ts";
 import { CODING_MACHINE_BASE_CONFIG } from "../src/coding-machine.ts";
 import { CODING_SNAPSHOT_BUILDER_SCHEMA } from "../src/coding-snapshots.ts";
 import { CODING_STANDBY_SCHEMA } from "../src/coding-standby-pool.ts";
+import { COMPANY_MACHINE_QEMU_CONF } from "../src/company-machine.ts";
 import type { LxdHostInventory, LxdHostInventoryInstance } from "../src/lxd-client.ts";
 import {
 	type CodingAuxiliaryPolicy,
@@ -361,10 +362,10 @@ describe("codingAuxiliary node inventory and observer", () => {
 		expect(r3.entries[0]).toMatchObject({ category: "managed", reason: null });
 	});
 
-	it("accepts codingAuxiliary maxStandby up to 16 and machineAuxiliary stopped standby VMs", () => {
-		const codingMax16 = makePolicy(makeAuxPolicy({ maxBuilders: 1, maxStandby: 16 }));
-		expect(codingMax16.codingAuxiliary?.maxStandby).toBe(16);
-		expect(() => makePolicy(makeAuxPolicy({ maxStandby: 17 }))).toThrow("INVALID_NODE_INVENTORY_POLICY");
+	it("accepts codingAuxiliary maxStandby up to 32 and cold/warm machineAuxiliary standby VMs", () => {
+		const codingMax32 = makePolicy(makeAuxPolicy({ maxBuilders: 1, maxStandby: 32 }));
+		expect(codingMax32.codingAuxiliary?.maxStandby).toBe(32);
+		expect(() => makePolicy(makeAuxPolicy({ maxStandby: 33 }))).toThrow("INVALID_NODE_INVENTORY_POLICY");
 
 		const machinePolicy = parseRuntimeNodeInventoryPolicy({
 			schema: "qorpera.runtime-node-inventory-policy/v1",
@@ -387,41 +388,90 @@ describe("codingAuxiliary node inventory and observer", () => {
 				cpus: 2,
 				memoryBytes: 4 * GIB,
 				rootDiskBytes: 40 * GIB,
-				maxStandby: 16,
+				maxStandby: 32,
 			},
 		});
-		const volatileUuid = randomUUID();
-		const standbyVm = makeStandbyInstance({
-			project: "machines",
-			name: `qorpera-machine-standby-${randomUUID().replaceAll("-", "").slice(0, 24)}`,
-			config: {
+		const makeMachineStandby = (
+			name: string,
+			status: string,
+			statusCode: number,
+			extraConfig: Record<string, string> = {},
+		) => {
+			const config: Record<string, string> = {
 				...CODING_MACHINE_BASE_CONFIG,
 				"limits.cpu": "2",
 				"limits.memory": String(4 * GIB),
 				"user.qorpera.schema": "qorpera.machine-standby/v1",
 				"user.qorpera.standby_image": SHA_C,
-				"volatile.uuid": volatileUuid,
-			},
-			expandedConfig: {
-				...CODING_MACHINE_BASE_CONFIG,
-				"limits.cpu": "2",
-				"limits.memory": String(4 * GIB),
-				"user.qorpera.schema": "qorpera.machine-standby/v1",
-				"user.qorpera.standby_image": SHA_C,
-				"volatile.uuid": volatileUuid,
-			},
-			devices: { root: { type: "disk", path: "/", pool: "qorpera-vm", size: String(40 * GIB) } },
-			expandedDevices: { root: { type: "disk", path: "/", pool: "qorpera-vm", size: String(40 * GIB) } },
-		});
-		const reconciled = reconcileRuntimeNodeInventory(makeInventory([standbyVm]), {
+				"volatile.uuid": randomUUID(),
+				...extraConfig,
+			};
+			return makeStandbyInstance({
+				project: "machines",
+				name,
+				status,
+				statusCode,
+				config,
+				expandedConfig: { ...config },
+				devices: { root: { type: "disk", path: "/", pool: "qorpera-vm", size: String(40 * GIB) } },
+				expandedDevices: { root: { type: "disk", path: "/", pool: "qorpera-vm", size: String(40 * GIB) } },
+			});
+		};
+		const context = {
 			policy: machinePolicy,
 			nodeVersion: 1,
 			contextSha256: SHA_A,
 			headroomCpuMillis: 4000,
 			headroomMemoryBytes: 8 * GIB,
 			allocations: [],
+		};
+		const coldStandby = makeMachineStandby(
+			`qorpera-machine-standby-${randomUUID().replaceAll("-", "").slice(0, 24)}`,
+			"Stopped",
+			102,
+		);
+		const warmFrozen = makeMachineStandby(`qorpera-machine-${randomUUID().replaceAll("-", "")}`, "Frozen", 110, {
+			"raw.qemu.conf": COMPANY_MACHINE_QEMU_CONF,
 		});
+		const warmBooting = makeMachineStandby(`qorpera-machine-${randomUUID().replaceAll("-", "")}`, "Starting", 106, {
+			"raw.qemu.conf": COMPANY_MACHINE_QEMU_CONF,
+		});
+		const warmFreezing = makeMachineStandby(`qorpera-machine-${randomUUID().replaceAll("-", "")}`, "Freezing", 109, {
+			"raw.qemu.conf": COMPANY_MACHINE_QEMU_CONF,
+		});
+		const reconciled = reconcileRuntimeNodeInventory(
+			makeInventory([coldStandby, warmFrozen, warmBooting, warmFreezing]),
+			context,
+		);
 		expect(reconciled.state).toBe("ready");
-		expect(reconciled.entries[0]).toMatchObject({ category: "machine-standby", reason: null });
+		expect(reconciled.entries.map((entry) => [entry.category, entry.reason])).toEqual([
+			["machine-standby", null],
+			["machine-standby", null],
+			["machine-standby", null],
+			["machine-standby", null],
+		]);
+
+		const badQemuConf = makeMachineStandby(`qorpera-machine-${randomUUID().replaceAll("-", "")}`, "Frozen", 110, {
+			"raw.qemu.conf": "[global]\nfoo = bar",
+		});
+		expect(reconcileRuntimeNodeInventory(makeInventory([badQemuConf]), context).entries[0].reason).toBe(
+			"INSTANCE_AUTHORITY_DIFFERS",
+		);
+
+		const coldRunning = makeMachineStandby(
+			`qorpera-machine-standby-${randomUUID().replaceAll("-", "").slice(0, 24)}`,
+			"Running",
+			103,
+		);
+		expect(reconcileRuntimeNodeInventory(makeInventory([coldRunning]), context).entries[0].reason).toBe(
+			"INSTANCE_AUTHORITY_DIFFERS",
+		);
+
+		const warmError = makeMachineStandby(`qorpera-machine-${randomUUID().replaceAll("-", "")}`, "Error", 112, {
+			"raw.qemu.conf": COMPANY_MACHINE_QEMU_CONF,
+		});
+		expect(reconcileRuntimeNodeInventory(makeInventory([warmError]), context).entries[0].reason).toBe(
+			"INSTANCE_AUTHORITY_DIFFERS",
+		);
 	});
 });

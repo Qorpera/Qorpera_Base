@@ -7,7 +7,7 @@
 # with its mount unit (F3). Nothing in the pinned image is replaced.
 set -euo pipefail
 
-EXPECTED_SERVICE_SHA256="b06d803ea29f0e54d4f319b7533d0a985a4d3cdad7f89a4241bfe41542f28c08"
+EXPECTED_SERVICE_SHA256="1898dccce0bc78b36df9840df4e8e08f737f77b9b2324bbb0c1e3ef160dd3dcc"
 EXPECTED_SERVICE_UNIT_SHA256="52d595b4e1c8ebe71b6ef81e6e1689532c9ac820fa3314268f221b25edf8bd8a"
 EXPECTED_HOST_UNIT_SHA256="c1f8b8e1a8ddf6a168618cf5db19e1aa33c484f135cc00ac0638ec16c5b5529c"
 EXPECTED_RUNNER_UNIT_SHA256="09070c9dd6d8f1a4c2dd5aab25f251e5e3da1735ce9dab50f6591d9b59becbfd"
@@ -32,8 +32,8 @@ if [[ ${EUID} -ne 0 ]]; then
 	echo "Run this script as root inside the execution host VM." >&2
 	exit 1
 fi
-if ! [[ ${SLOT_COUNT} =~ ^[1-9][0-9]?$ ]] || ((SLOT_COUNT > 64)); then
-	echo "QORPERA_SHARED_EXECUTION_SLOTS must be 1..64." >&2
+if ! [[ ${SLOT_COUNT} =~ ^[1-9][0-9]{0,2}$ ]] || ((SLOT_COUNT > 128)); then
+	echo "QORPERA_SHARED_EXECUTION_SLOTS must be 1..128." >&2
 	exit 1
 fi
 install -o root -g root -m 0644 /dev/null "${INSTALL_LOG}"

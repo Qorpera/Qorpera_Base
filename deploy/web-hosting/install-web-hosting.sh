@@ -173,7 +173,7 @@ fi
 
 if command -v lxc >/dev/null 2>&1; then
 	if ! lxc network show qweb0 >/dev/null 2>&1; then
-		lxc network create qweb0 ipv4.address=10.209.0.1/24 ipv4.nat=true ipv6.address=none
+		lxc network create qweb0 ipv4.address=10.209.0.1/20 ipv4.nat=true ipv6.address=none
 	fi
 	if ! lxc project show qorpera-web-apps >/dev/null 2>&1; then
 		lxc project create qorpera-web-apps \

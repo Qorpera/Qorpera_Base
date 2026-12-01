@@ -181,6 +181,7 @@ interface Config {
 		cpus: number;
 		memoryBytes: number;
 		rootDiskBytes: number;
+		warm?: boolean;
 	} | null;
 }
 interface PinnedFile { path: string; sha256: string }
@@ -493,13 +494,16 @@ function machineStandbyConfig(value: unknown, machines: Config["machines"]): Con
 	if (value === undefined) return null;
 	if (!machines) throw new Error("CODING_EXECUTOR_CONFIG_INVALID");
 	const input = object(value);
-	if (Object.keys(input).sort().join() !== "cpus,memoryBytes,poolSize,rootDiskBytes")
+	const keys = Object.keys(input).sort().join();
+	if (keys !== "cpus,memoryBytes,poolSize,rootDiskBytes" && keys !== "cpus,memoryBytes,poolSize,rootDiskBytes,warm")
 		throw new Error("CODING_EXECUTOR_CONFIG_INVALID");
 	const poolSize = input.poolSize;
 	const cpus = input.cpus;
 	const memoryBytes = input.memoryBytes;
 	const rootDiskBytes = input.rootDiskBytes;
+	const warm = input.warm;
 	if (
+		(warm !== undefined && typeof warm !== "boolean") ||
 		!Number.isSafeInteger(poolSize) ||
 		Number(poolSize) < 0 ||
 		Number(poolSize) > MACHINE_STANDBY_MAX_POOL_SIZE ||
@@ -522,6 +526,7 @@ function machineStandbyConfig(value: unknown, machines: Config["machines"]): Con
 		cpus: Number(cpus),
 		memoryBytes: Number(memoryBytes),
 		rootDiskBytes: Number(rootDiskBytes),
+		...(warm !== undefined ? { warm } : {}),
 	};
 }
 
@@ -874,11 +879,53 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 						rootDiskBytes: config.machineStandby.rootDiskBytes,
 					},
 					standbyPoolSize: config.machineStandby.poolSize,
+					warm: config.machineStandby.warm,
+					...(config.machineStandby.warm
+						? {
+								registerStandby: async (record, signal) => {
+									await control.call(
+										"qorpera_register_machine_standby",
+										{
+											p_owner: config.owner,
+											p_machine_id_sha256: machineIdSha256,
+											p_placement_id: record.placementId,
+											p_image_fingerprint: record.imageFingerprint,
+											p_cpus: record.cpus,
+											p_memory_bytes: record.memoryBytes,
+											p_disk_bytes: record.rootDiskBytes,
+										},
+										signal,
+									);
+								},
+								unregisterStandby: async (placementId, signal) => {
+									await control.call(
+										"qorpera_unregister_machine_standby",
+										{
+											p_owner: config.owner,
+											p_machine_id_sha256: machineIdSha256,
+											p_placement_id: placementId,
+										},
+										signal,
+									);
+								},
+								syncStandbys: async (placementIds, signal) => {
+									await control.call(
+										"qorpera_sync_machine_standbys",
+										{
+											p_owner: config.owner,
+											p_machine_id_sha256: machineIdSha256,
+											p_placement_ids: [...placementIds],
+										},
+										signal,
+									);
+								},
+							}
+						: {}),
 					report: (event) => console.log(JSON.stringify(event)),
 				})
 			: undefined;
 	const machineHost = config.machines ? new LxdCompanyMachineHost({
-		control, owner: config.owner, machineIdSha256: createHash("sha256").update(machine).digest("hex"),
+		control, owner: config.owner, machineIdSha256,
 		policy: config.machines.policy, client: machineLxd!, journalRoot, storagePolicy: config.storagePolicy,
 		helperSha256: config.machines.helperSha256, previousHelperSha256s: config.machines.previousHelperSha256s,
 		...(config.machines.folderHelperSha256s ? { folderHelperSha256s: config.machines.folderHelperSha256s } : {}),
@@ -1335,7 +1382,10 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 			return undefined;
 		});
 		await closeStep("code-requests", () => codeRequests?.settled());
-		await closeStep("machine-host", () => machineHost?.settled());
+		await closeStep("machine-host", async () => {
+			await machineHost?.settled();
+			machineHost?.close();
+		});
 		await closeStep("host-settled", async () => {
 			for (const outcome of await host.settled())
 				console.log(JSON.stringify({ event: outcome.state === "failed" ? "coding-session-error" : "coding-session", ...outcome }));

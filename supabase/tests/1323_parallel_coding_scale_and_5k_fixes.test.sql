@@ -297,9 +297,9 @@ declare
 	v_machines uuid[] := '{}';
 	v_machine_counts integer[];
 begin
-	perform pg_temp.t1323_ok((select session_cpu_millis = 250 and session_memory_bytes = 536870912 and max_attached_sessions = 24
+	perform pg_temp.t1323_ok((select session_cpu_millis = 250 and session_memory_bytes = 536870912 and max_attached_sessions = 16
 		from public.qorpera_coding_executors where environment_id = v_env_spread and owner = 'exec-1323-big'),
-		'sane non-zero defaults and max_attached_sessions=24 applied to new executors');
+		'sane non-zero defaults and max_attached_sessions=16 applied to new executors');
 	perform pg_temp.t1323_ok(pg_temp.t1323_error(format('select public.qorpera_configure_coding_session_size(%L, %L, 1000, 2147483648, 0)',
 		v_env_spread, 'exec-1323-big')) like '22023 %'
 		and pg_temp.t1323_error(format('select public.qorpera_configure_coding_session_size(%L, %L, 1000, 2147483648, 65)',
@@ -319,7 +319,7 @@ begin
 	perform public.qorpera_configure_coding_session_size(v_env_spread, 'exec-1323-big', 1000, 2147483648, 5);
 	perform public.qorpera_coding_executor_enroll(v_env_enroll, 'codex');
 	perform pg_temp.t1323_ok(exists (select 1 from public.qorpera_coding_executors
-		where environment_id = v_env_enroll and max_attached_sessions in (5, 6, 24)),
+		where environment_id = v_env_enroll and max_attached_sessions in (5, 6, 16)),
 		'auto-enrolled executor inherits max_attached_sessions');
 	delete from public.qorpera_coding_executors where environment_id = v_env_enroll;
 	perform public.qorpera_configure_coding_session_size(v_env_spread, 'exec-1323-big', 1000, 2147483648, 6);

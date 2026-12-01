@@ -394,6 +394,8 @@ type Client = Pick<LxdTrackedClient, "getInstance" | "submitInstanceOperation" |
 export type CodingMachineDesiredState = "running" | "stopped" | "deleted";
 export interface CodingMachineStandbyClaim {
 	readonly operationId: string;
+	readonly started?: boolean;
+	readonly startOperationId?: string;
 }
 export interface CodingMachineReconcileOptions {
 	plan: CodingMachineJournalPlan;
@@ -1048,8 +1050,13 @@ export async function reconcileCodingMachine(
 	signal.throwIfAborted();
 	let action: Action;
 	if (!tail) {
-		// An existing name, even with identical labels, is not proof of our create.
-		if (instance) return result("recovery-required");
+		const isPreAdoptedStandby =
+			instance !== undefined &&
+			options.claimStandby !== undefined &&
+			plan.request != null &&
+			instance.config["user.qorpera.schema"] === "qorpera.machine-standby/v1" &&
+			instance.config["user.qorpera.standby_image"] === plan.request.source.fingerprint;
+		if (instance && !isPreAdoptedStandby) return result("recovery-required");
 		if (intent !== "run") return result("absent");
 		if (!plan.request) return result("recovery-required");
 		action = "create";
@@ -1226,45 +1233,77 @@ export async function reconcileCodingMachine(
 	const dispatchedEvent = await append({ action, kind: "dispatch", operationId: null, state: null });
 	if (!dispatchedEvent) return result("pending");
 	tail = dispatchedEvent;
-	let operationId: string;
-	try {
-		signal.throwIfAborted();
-		if (action === "create" && options.claimStandby && request) {
-			const claimed = await options.claimStandby(plan.project, request, signal);
-			if (claimed) {
-				if (!UUID_PATTERN.test(claimed.operationId)) throw new Error("CODING_MACHINE_OPERATION_UNBOUND");
+	let claimedStandby: CodingMachineStandbyClaim | null = null;
+	if (action === "create" && options.claimStandby && request) {
+		try {
+			signal.throwIfAborted();
+			claimedStandby = await options.claimStandby(plan.project, request, signal);
+			if (claimedStandby) {
+				if (!UUID_PATTERN.test(claimedStandby.operationId)) throw new Error("CODING_MACHINE_OPERATION_UNBOUND");
 				if (tail?.kind !== "dispatch" || tail.action !== "create")
 					throw new Error("CODING_MACHINE_JOURNAL_CONFLICT");
 				const standbyAccepted = await append({
 					action: "create",
 					kind: "accepted",
-					operationId: claimed.operationId,
+					operationId: claimedStandby.operationId,
 					state: null,
 				});
 				if (!standbyAccepted) throw new Error("CODING_MACHINE_JOURNAL_CONFLICT");
 				const standbySettled = await append({
 					action: "create",
 					kind: "settled",
-					operationId: claimed.operationId,
+					operationId: claimedStandby.operationId,
 					state: "succeeded",
 				});
 				if (!standbySettled) throw new Error("CODING_MACHINE_JOURNAL_CONFLICT");
 				tail = standbySettled;
+			}
+		} catch (error) {
+			await recordDispatchError(root, dispatched.segment, dispatched.sequence, action, error).catch(() => undefined);
+			return error instanceof LxdSubmissionRefused
+				? { ...result("recovery-required"), lxdStatus: error.status }
+				: result("recovery-required");
+		}
+		if (claimedStandby) {
+			options.signal.throwIfAborted();
+			options.cancel?.throwIfAborted();
+			if (options.starting) {
+				const afterCreate = await options.starting(claimedStandby.operationId, options.signal, "create");
 				options.signal.throwIfAborted();
-				if (options.starting) {
-					const afterCreate = await options.starting(claimed.operationId, options.signal, "create");
-					options.signal.throwIfAborted();
-					if (afterCreate === "rebuild") return result("pending");
-				}
-				action = "start";
-				signal = await authorize("run");
-				dispatched.segment = current.segment;
-				dispatched.sequence = current.events.length;
-				const startDispatched = await append({ action: "start", kind: "dispatch", operationId: null, state: null });
-				if (!startDispatched) return result("pending");
-				tail = startDispatched;
+				if (afterCreate === "rebuild") return result("pending");
+			}
+			options.cancel?.throwIfAborted();
+			action = "start";
+			signal = await authorize("run");
+			dispatched.segment = current.segment;
+			dispatched.sequence = current.events.length;
+			const startDispatched = await append({ action: "start", kind: "dispatch", operationId: null, state: null });
+			if (!startDispatched) return result("pending");
+			tail = startDispatched;
+			if (claimedStandby.started && claimedStandby.startOperationId) {
+				if (!UUID_PATTERN.test(claimedStandby.startOperationId))
+					throw new Error("CODING_MACHINE_OPERATION_UNBOUND");
+				const startAccepted = await append({
+					action: "start",
+					kind: "accepted",
+					operationId: claimedStandby.startOperationId,
+					state: null,
+				});
+				if (!startAccepted) throw new Error("CODING_MACHINE_JOURNAL_CONFLICT");
+				const startSettled = await append({
+					action: "start",
+					kind: "settled",
+					operationId: claimedStandby.startOperationId,
+					state: "succeeded",
+				});
+				if (!startSettled) throw new Error("CODING_MACHINE_JOURNAL_CONFLICT");
+				return result("running");
 			}
 		}
+	}
+	let operationId: string;
+	try {
+		signal.throwIfAborted();
 		const reference = await options.client.submitInstanceOperation(
 			plan.project,
 			action === "create"

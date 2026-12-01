@@ -5,6 +5,15 @@ import { LINE_PIPE_BYTES, LinePipe } from "./machine-exec-server.ts";
 
 export const MACHINE_GUEST_DAEMON_SCHEMA = "qorpera.machine-guest-daemon/v1";
 
+export class MachineGuestDaemonRefusal extends Error {
+	readonly code: string;
+	constructor(code: string) {
+		const normalized = /^[A-Z][A-Z0-9_:]{2,120}$/.test(code) ? code : "MACHINE_GUEST_REFUSED";
+		super(normalized);
+		this.code = normalized;
+	}
+}
+
 export interface MachineGuestDaemonCall {
 	readonly op: string;
 	readonly args?: readonly string[];
@@ -32,11 +41,15 @@ class GuestDaemonSession {
 	readonly #name: string;
 	readonly #toGuest = new LinePipe();
 	readonly #pending = new Map<string, PendingCall>();
+	readonly #schema: string;
+	readonly #maxFrameBytes: number;
 	readonly #onEvent?: (event: MachineGuestDaemonEvent) => void;
 	readonly #ready: Promise<void>;
 	#resolveReady!: () => void;
 	#rejectReady!: (error: Error) => void;
 	#bootId: string | undefined;
+	#screenDaemon = false;
+	#wasReady = false;
 	#closed = false;
 	readonly #decoder = new StringDecoder("utf8");
 	#buffer = "";
@@ -48,10 +61,14 @@ class GuestDaemonSession {
 		name: string,
 		helperPath: string,
 		connectTimeoutMs: number,
+		schema: string,
+		maxFrameBytes: number,
 		onEvent?: (event: MachineGuestDaemonEvent) => void,
 	) {
 		this.#project = project;
 		this.#name = name;
+		this.#schema = schema;
+		this.#maxFrameBytes = maxFrameBytes;
 		this.#onEvent = onEvent;
 		this.#ready = new Promise<void>((resolve, reject) => {
 			this.#resolveReady = resolve;
@@ -75,7 +92,7 @@ class GuestDaemonSession {
 				cwd: "/",
 				stdin: this.#toGuest.read(),
 				stdout: (chunk) => this.#onChunk(chunk, readyTimer),
-				maxStdoutBytes: LINE_PIPE_BYTES,
+				maxStdoutBytes: maxFrameBytes,
 				stderrTailBytes: 4096,
 			},
 			this.#controller.signal,
@@ -97,6 +114,14 @@ class GuestDaemonSession {
 		return this.#closed;
 	}
 
+	get wasReady(): boolean {
+		return this.#wasReady;
+	}
+
+	get screenDaemon(): boolean {
+		return this.#screenDaemon;
+	}
+
 	#onChunk(chunk: Buffer, readyTimer: NodeJS.Timeout): void {
 		this.#buffer += this.#decoder.write(chunk);
 		let nl = this.#buffer.indexOf("\n");
@@ -106,7 +131,7 @@ class GuestDaemonSession {
 			if (line) this.#handleLine(line, readyTimer);
 			nl = this.#buffer.indexOf("\n");
 		}
-		if (Buffer.byteLength(this.#buffer) > LINE_PIPE_BYTES) {
+		if (Buffer.byteLength(this.#buffer) > this.#maxFrameBytes) {
 			this.close(new Error("MACHINE_GUEST_DAEMON_FRAME_TOO_LARGE"));
 		}
 	}
@@ -118,10 +143,12 @@ class GuestDaemonSession {
 		} catch {
 			return;
 		}
-		if (parsed.schema !== MACHINE_GUEST_DAEMON_SCHEMA) return;
+		if (parsed.schema !== this.#schema) return;
 		if (parsed.type === "ready") {
 			clearTimeout(readyTimer);
+			this.#wasReady = true;
 			this.#bootId = typeof parsed.bootId === "string" ? parsed.bootId : undefined;
+			this.#screenDaemon = parsed.screenDaemon === true;
 			this.#resolveReady();
 			return;
 		}
@@ -143,7 +170,7 @@ class GuestDaemonSession {
 			this.#pending.delete(parsed.id);
 			clearTimeout(entry.timer);
 			if (typeof parsed.error === "string") {
-				entry.reject(new Error(parsed.error));
+				entry.reject(new MachineGuestDaemonRefusal(parsed.error));
 			} else {
 				entry.resolve(parsed.result);
 			}
@@ -168,7 +195,7 @@ class GuestDaemonSession {
 		}
 		if (this.#closed) throw new Error("MACHINE_GUEST_DAEMON_CLOSED");
 		if (call.expectedBootId !== undefined && this.#bootId !== call.expectedBootId) {
-			throw new Error("MACHINE_GUEST_BOOT_CHANGED");
+			throw new MachineGuestDaemonRefusal("MACHINE_GUEST_BOOT_CHANGED");
 		}
 		const id = randomUUID();
 		return new Promise<unknown>((resolve, reject) => {
@@ -221,6 +248,8 @@ export class MachineGuestDaemonPool {
 	readonly #client: LxdInstanceExecPipeClient;
 	readonly #helperPath: string;
 	readonly #connectTimeoutMs: number;
+	readonly #schema: string;
+	readonly #maxFrameBytes: number;
 	readonly #sessions = new Map<string, GuestDaemonSession>();
 	readonly #unsupportedInstances = new Set<string>();
 	readonly #onEvent?: (event: MachineGuestDaemonEvent) => void;
@@ -229,16 +258,25 @@ export class MachineGuestDaemonPool {
 		client: LxdInstanceExecPipeClient;
 		helperPath: string;
 		connectTimeoutMs?: number;
+		schema?: string;
+		maxFrameBytes?: number;
 		onEvent?: (event: MachineGuestDaemonEvent) => void;
 	}) {
 		this.#client = options.client;
 		this.#helperPath = options.helperPath;
 		this.#connectTimeoutMs = options.connectTimeoutMs ?? 5000;
+		this.#schema = options.schema ?? MACHINE_GUEST_DAEMON_SCHEMA;
+		this.#maxFrameBytes = options.maxFrameBytes ?? LINE_PIPE_BYTES;
 		this.#onEvent = options.onEvent;
 	}
 
 	get supported(): boolean {
 		return typeof this.#client.execInstancePipe === "function";
+	}
+
+	hasScreenDaemon(project: string, name: string): boolean {
+		const session = this.#sessions.get(`${project}/${name}`);
+		return session !== undefined && !session.closed && session.wasReady && session.screenDaemon;
 	}
 
 	async request(
@@ -251,7 +289,6 @@ export class MachineGuestDaemonPool {
 		const key = `${project}/${name}`;
 		if (!this.supported || this.#unsupportedInstances.has(key)) throw new Error("MACHINE_GUEST_DAEMON_UNSUPPORTED");
 		let session = this.#sessions.get(key);
-		let createdSession = false;
 		if (!session || session.closed) {
 			session = new GuestDaemonSession(
 				this.#client,
@@ -259,16 +296,22 @@ export class MachineGuestDaemonPool {
 				name,
 				this.#helperPath,
 				this.#connectTimeoutMs,
+				this.#schema,
+				this.#maxFrameBytes,
 				this.#onEvent,
 			);
 			this.#sessions.set(key, session);
-			createdSession = true;
 		}
 		try {
 			return await session.request(call, signal, timeoutMs);
 		} catch (error) {
+			if (error instanceof MachineGuestDaemonRefusal) {
+				if (this.#sessions.get(key) === session && session.closed) this.#sessions.delete(key);
+				throw error;
+			}
 			if (
-				createdSession &&
+				!session.wasReady &&
+				!signal.aborted &&
 				error instanceof Error &&
 				(error.message === "MACHINE_GUEST_DAEMON_UNSUPPORTED" ||
 					error.message === "MACHINE_GUEST_DAEMON_ENDED" ||

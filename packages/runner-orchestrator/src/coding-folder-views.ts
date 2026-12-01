@@ -74,6 +74,7 @@ export interface CodingFolderViewSession {
 	readonly bootId: string;
 	/** The session's own user in the machine; its group has the same id. */
 	readonly uid: number;
+	readonly guest?: Pick<LxdCodingGuestClient, "mount"> & Partial<Pick<LxdCodingGuestClient, "resetDaemonSupport">>;
 }
 
 /** The attachment a session's view was opened under, by its record. */
@@ -179,20 +180,22 @@ export class CodingFolderViews {
 		this.#closeMs = options.closeMs ?? CLOSE_MS;
 	}
 
-	async install(machine: LxdCodingMachineBinding, signal: AbortSignal): Promise<void> {
+	async install(machine: LxdCodingMachineBinding, signal: AbortSignal): Promise<boolean> {
 		const { project, machineId } = lxdCodingMachinePlan(machine).binding;
 		const name = lxdCodingMachineName(machineId);
 		const differing = await this.#differing(project, name, signal);
 		for (const program of differing) await this.#write(project, name, program, signal);
 		if (differing.length > 0 && (await this.#differing(project, name, signal)).length > 0)
 			throw new Error("CODING_FOLDER_GUEST_INSTALL_UNCONFIRMED");
+		return differing.length > 0;
 	}
 
-	async #installForBoot(machine: LxdCodingMachineBinding, bootId: string, signal: AbortSignal): Promise<void> {
+	async #installForBoot(machine: LxdCodingMachineBinding, bootId: string, signal: AbortSignal): Promise<boolean> {
 		const { machineId } = lxdCodingMachinePlan(machine).binding;
-		if (this.#verifiedBoots.get(machineId) === bootId) return;
-		await this.install(machine, signal);
+		if (this.#verifiedBoots.get(machineId) === bootId) return false;
+		const updated = await this.install(machine, signal);
 		this.#verifiedBoots.set(machineId, bootId);
+		return updated;
 	}
 
 	/** Shows the session its view at /company: the one it has, on a later turn of the same attachment, or a new one.
@@ -236,7 +239,7 @@ export class CodingFolderViews {
 		const asked = { ...session, workerId, environmentId, attachmentToken, bootId };
 		return withTimeoutScope(signal, left, async (deadline) => {
 			try {
-				await this.#installForBoot(session.machine, bootId, deadline);
+				if (await this.#installForBoot(session.machine, bootId, deadline)) session.guest?.resetDaemonSupport?.();
 			} catch (error) {
 				throw stopped(signal, deadline, error, "CODING_FOLDER_GUEST_INSTALL_UNCONFIRMED");
 			}
@@ -356,7 +359,8 @@ export class CodingFolderViews {
 		signal: AbortSignal,
 		deadline: AbortSignal,
 	): Promise<{ mount: "mounted" | "closed"; packageCaches: boolean }> {
-		const guest = new LxdCodingGuestClient({ machine: session.machine, client: this.#client });
+		const owned = session.guest === undefined;
+		const guest = session.guest ?? new LxdCodingGuestClient({ machine: session.machine, client: this.#client });
 		try {
 			// Asked in v2, the agent also says whether the machine's package caches are ready; one from before refuses v2 as an
 			// invalid request, having done nothing, and is asked the same in v1, whose answer says nothing of them.
@@ -391,7 +395,7 @@ export class CodingFolderViews {
 				await this.#pause(until, signal, deadline, "CODING_FOLDER_MOUNT_UNANSWERED");
 			}
 		} finally {
-			guest.close?.();
+			if (owned) (guest as LxdCodingGuestClient).close();
 		}
 	}
 

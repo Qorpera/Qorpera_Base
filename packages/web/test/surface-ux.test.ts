@@ -2611,6 +2611,89 @@ describe("unified agents, the retired Members surface, and Thetaband orchestrati
 		}
 	});
 
+	it("ignores the later presses of a double-click that opened a session or an exploration, so they cannot arm Approve or Discard or choose a variant", async () => {
+		const press = (el: Element, detail: number) =>
+			el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail }));
+		const surface = summary({ kind: "website", icon: "globe" });
+		const ready = session([], {
+			surfaceId: surface.id,
+			title: "Add seasonal banner",
+			changes: [change(CHANGES[0], 1, "staged", { surfaceId: surface.id, title: "Temporary seasonal banner" })],
+		});
+		const approveSessionAll = vi.fn(async () => ({
+			...ready,
+			changes: [change(CHANGES[0], 1, "merging", { surfaceId: surface.id })],
+		}));
+		const store = storeWith(
+			fakeClient({
+				listSurfaces: vi.fn(async () => [surface]),
+				getSurfaceWorkspace: vi.fn(async () => workspace([ready], { surface })),
+				setPreviewSelection: vi.fn(async () => workspace([ready], { surface }).previewState),
+				approveSessionAll,
+			}),
+		);
+		await store.load();
+		await store.openSurface(surface.slug);
+		const view = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, surface.slug);
+		document.body.append(view.el);
+		try {
+			await flush();
+			store.openPreviewPanel(surface.id);
+			view.update();
+			const approve = () =>
+				view.el.querySelector<HTMLButtonElement>('.surface-session-acts [data-act="approve-all"]')!;
+			const discard = () =>
+				view.el.querySelector<HTMLButtonElement>('.surface-session-acts [data-act="discard-session-armed"]')!;
+
+			press(view.el.querySelector(".surface-session-row")!, 1);
+			view.update();
+			press(approve(), 2);
+			press(discard(), 3);
+			expect(approve().classList.contains("is-confirming")).toBe(false);
+			expect(discard().classList.contains("is-confirming")).toBe(false);
+
+			press(approve(), 1);
+			expect(approve().classList.contains("is-confirming")).toBe(true);
+			expect(approveSessionAll).not.toHaveBeenCalled();
+			press(approve(), 2);
+			await flush();
+			expect(approveSessionAll).toHaveBeenCalledWith(ready.id);
+		} finally {
+			view.dispose();
+			store.dispose();
+		}
+
+		const local = storeWith(undefined, {
+			companyName: "Thetaband",
+			localInteractive: true,
+			synthesize: () => ({ companyId: COMPANY, sites: [], pages: ["mailbox"] }),
+		});
+		await local.load();
+		const website = local.state.surfaces.find((item) => item.slug === "website")!;
+		const localView = new SurfaceView(
+			{ store: local, mount: () => undefined, openMigration: () => undefined },
+			"website",
+		);
+		document.body.append(localView.el);
+		try {
+			await flush();
+			localView.update();
+			const useVariant = () => localView.el.querySelector<HTMLButtonElement>('[data-act="choose-variant"]')!;
+			press(localView.el.querySelector('[data-act="focus-exploration"]')!, 1);
+			localView.update();
+			expect(local.state.drawer?.explorationId).toBe(local.workspace(website.id)!.explorations[0]!.id);
+			press(useVariant(), 2);
+			await flush();
+			expect(local.workspace(website.id)?.explorations[0]?.status).toBe("open");
+			press(useVariant(), 1);
+			await flush();
+			expect(local.workspace(website.id)?.explorations[0]?.status).toBe("chosen");
+		} finally {
+			localView.dispose();
+			local.dispose();
+		}
+	});
+
 	it("lists an inbox session as one line and keeps Send and Discard on its email card inside the session", async () => {
 		const inboxSurface = summary({
 			id: "22222222-2222-4222-8222-222222222288",

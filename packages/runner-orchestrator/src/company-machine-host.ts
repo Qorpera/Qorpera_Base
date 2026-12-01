@@ -57,7 +57,7 @@ import type {
 } from "./lxd-client.ts";
 import { checkDirectory, code } from "./lxd-office-journal-files.ts";
 import { LINE_PIPE_BYTES, LinePipe, sftpBytes, sftpLines } from "./machine-exec-server.ts";
-import { MachineGuestDaemonPool } from "./machine-guest-daemon.ts";
+import { MachineGuestDaemonPool, MachineGuestDaemonRefusal } from "./machine-guest-daemon.ts";
 import { type HomeFolderSession, HomeOutputGate, parseHomeFolderAnswer } from "./machine-home-folder.ts";
 
 async function awaitRaceAbort(promise: Promise<unknown>, signal: AbortSignal): Promise<void> {
@@ -251,6 +251,9 @@ export const COMPANY_MACHINE_SCREEN_HELPER = "/opt/qorpera-machine/cloud-machine
 const SCREEN_HEADER_BYTES = 65536;
 const SCREEN_PNG_BYTES = 8 * 1024 * 1024;
 const SCREEN_OUTPUT_BYTES = SCREEN_PNG_BYTES + SCREEN_HEADER_BYTES;
+const SCREEN_DAEMON_SCHEMA = "qorpera.machine-screen-daemon/v1";
+const SCREEN_DAEMON_MAX_FRAME_BYTES = 12 * 1024 * 1024;
+const SCREEN_REFUSAL_SCHEMA = "qorpera.machine-screen-refusal/v1";
 /** The helper's steps take 21 s at most (cloud-machine-screen.ts, MACHINE_SCREEN_STEP_MS: the desktop's status, its
  * start or the action, the settle and the shot); then the company folder's release (SCREEN_BOUNDARY_MS) and the run's
  * take-in. With an owed clear before it (SCREEN_CLEAR_MS, 3 s) that is 29 s, inside the gateway's 30 s. */
@@ -959,6 +962,9 @@ export const COMPANY_MACHINE_HOST_RPCS = [
 	"qorpera_folder_home_session_window",
 	// A member's open, right before it touches the desktop (20260930758000, review r1 F1 of #1781).
 	"qorpera_member_machine_desktop_open_check",
+	"qorpera_register_machine_standby",
+	"qorpera_unregister_machine_standby",
+	"qorpera_sync_machine_standbys",
 ] as const;
 
 export interface CompanyMachineHostOptions {
@@ -1743,6 +1749,7 @@ export class LxdCompanyMachineHost {
 	// WHY: Skip re-reading and rehashing the immutable 50 KiB guest helper on every 10s heartbeat while bootId is unchanged.
 	readonly #verifiedHelpers = new Map<string, { readonly bootId: string; readonly sha256: string }>();
 	readonly #daemon: MachineGuestDaemonPool;
+	readonly #screenDaemon: MachineGuestDaemonPool;
 	readonly #generation = Math.floor(Date.now() / 1000);
 	constructor(options: CompanyMachineHostOptions) {
 		if (
@@ -1774,6 +1781,13 @@ export class LxdCompanyMachineHost {
 			helperPath: PATHS.helper,
 			connectTimeoutMs: 2500,
 			onEvent: () => this.wake(),
+		});
+		this.#screenDaemon = new MachineGuestDaemonPool({
+			client: client as LxdInstanceExecPipeClient,
+			helperPath: COMPANY_MACHINE_SCREEN_HELPER,
+			connectTimeoutMs: 2500,
+			schema: SCREEN_DAEMON_SCHEMA,
+			maxFrameBytes: SCREEN_DAEMON_MAX_FRAME_BYTES,
 		});
 		this.#options = Object.freeze({ ...options });
 	}
@@ -1944,9 +1958,11 @@ export class LxdCompanyMachineHost {
 					throw new Error("COMPANY_MACHINE_RECOVERY_REQUIRED");
 				if (desiredState === "running" && e.bootId === null) {
 					this.#daemon.reset(plan.project, plan.name);
+					this.#screenDaemon.reset(plan.project, plan.name);
 				}
 				if (desiredState === "stopped" || desiredState === "deleted") {
 					this.#daemon.reset(plan.project, plan.name);
+					this.#screenDaemon.reset(plan.project, plan.name);
 				}
 				if (desiredState === "stopped" && result.state !== "stopped" && result.state !== "absent")
 					throw new Error("COMPANY_MACHINE_RECOVERY_REQUIRED");
@@ -1980,6 +1996,11 @@ export class LxdCompanyMachineHost {
 				return Buffer.from(JSON.stringify(result), "utf8");
 			} catch (error) {
 				if (signal.aborted) throw error;
+				if (error instanceof MachineGuestDaemonRefusal)
+					return Buffer.from(
+						JSON.stringify({ schema: "qorpera.machine-guest-refusal/v1", code: error.code }),
+						"utf8",
+					);
 				this.#daemon.evict(plan.project, plan.name);
 			}
 		}
@@ -2556,6 +2577,7 @@ export class LxdCompanyMachineHost {
 				if (isRecord(daemonResult)) answer = daemonResult;
 			} catch (error) {
 				if (signal.aborted) throw error;
+				if (error instanceof MachineGuestDaemonRefusal) throw new Error(error.code);
 				this.#daemon.evict(plan.project, plan.name);
 			}
 		}
@@ -3203,6 +3225,11 @@ export class LxdCompanyMachineHost {
 		await Promise.allSettled([...this.#work.values(), this.#diskReport]);
 	}
 
+	close(): void {
+		this.#daemon.closeAll();
+		this.#screenDaemon.closeAll();
+	}
+
 	/**
 	 * save_coding_value (20260930705000): the image's clipboard helper on a machine of this node, as root, on exactly the
 	 * boot SQL named, with SQL's target on its stdin. It reads the desktop's clipboard, seals the one key of the service
@@ -3622,17 +3649,73 @@ export class LxdCompanyMachineHost {
 	}
 	/** The screen helper once, as root on exactly the boot SQL named (CODING_VALUE_ON_BOOT), with the request on its stdin;
 	 * its stdout read within its bound and never logged, its stderr dropped. */
-	#screenHelper(
+	async #screenHelper(
 		pipe: NonNullable<LxdInstanceExecPipeClient["execInstancePipe"]>,
 		placementId: string,
 		bootId: string,
 		request: Record<string, unknown>,
 		signal: AbortSignal,
 	): ReturnType<NonNullable<LxdInstanceExecPipeClient["execInstancePipe"]>> {
-		return withTimeoutScope(signal, this.#options.screenTimeoutMs ?? SCREEN_MS, (checked) =>
+		const timeoutMs = this.#options.screenTimeoutMs ?? SCREEN_MS;
+		const instanceName = lxdCompanyMachineName(placementId);
+		if (this.#screenDaemon.supported && this.#daemon.hasScreenDaemon(this.#policy.project, instanceName)) {
+			try {
+				const reply = await withTimeoutScope(signal, timeoutMs, (checked) =>
+					this.#screenDaemon.request(
+						this.#policy.project,
+						instanceName,
+						{ op: "screen", expectedBootId: bootId, stdin: JSON.stringify(request) },
+						checked,
+						timeoutMs,
+					),
+				);
+				if (isRecord(reply)) {
+					if (reply.kind === "taken")
+						return { exitCode: 96, stdout: Buffer.alloc(0), stderrTail: Buffer.alloc(0) };
+					if (reply.kind === "refused" && typeof reply.code === "string") {
+						return {
+							exitCode: 0,
+							stdout: Buffer.from(
+								`${JSON.stringify({ schema: SCREEN_REFUSAL_SCHEMA, code: reply.code })}\n`,
+								"utf8",
+							),
+							stderrTail: Buffer.alloc(0),
+						};
+					}
+					if (reply.kind === "screen" && isRecord(reply.header)) {
+						const headerLine = Buffer.from(`${JSON.stringify(reply.header)}\n`, "utf8");
+						const png = typeof reply.pngBase64 === "string" ? Buffer.from(reply.pngBase64, "base64") : null;
+						return {
+							exitCode: 0,
+							stdout: png ? Buffer.concat([headerLine, png]) : headerLine,
+							stderrTail: Buffer.alloc(0),
+						};
+					}
+				}
+				this.#screenDaemon.evict(this.#policy.project, instanceName);
+			} catch (error) {
+				if (signal.aborted) throw error;
+				if (error instanceof MachineGuestDaemonRefusal) {
+					if (error.code === "MACHINE_GUEST_BOOT_CHANGED") {
+						this.#screenDaemon.evict(this.#policy.project, instanceName);
+						return { exitCode: 97, stdout: Buffer.alloc(0), stderrTail: Buffer.alloc(0) };
+					}
+					return {
+						exitCode: 0,
+						stdout: Buffer.from(
+							`${JSON.stringify({ schema: SCREEN_REFUSAL_SCHEMA, code: error.code })}\n`,
+							"utf8",
+						),
+						stderrTail: Buffer.alloc(0),
+					};
+				}
+				this.#screenDaemon.evict(this.#policy.project, instanceName);
+			}
+		}
+		return withTimeoutScope(signal, timeoutMs, (checked) =>
 			pipe(
 				this.#policy.project,
-				lxdCompanyMachineName(placementId),
+				instanceName,
 				{
 					command: ["/bin/sh", "-c", CODING_VALUE_ON_BOOT, bootId, "/usr/bin/node", COMPANY_MACHINE_SCREEN_HELPER],
 					environment: {},
@@ -5139,8 +5222,11 @@ export class LxdCompanyMachineHost {
 					if (isRecord(daemonResult)) value = daemonResult;
 				} catch (error) {
 					if (signal.aborted) throw error;
+					if (error instanceof MachineGuestDaemonRefusal) {
+						if (error.code === "MACHINE_GUEST_BOOT_CHANGED") this.#daemon.evict(machine.project, name);
+						throw new Error(error.code);
+					}
 					this.#daemon.evict(machine.project, name);
-					if (error instanceof Error && error.message === "MACHINE_GUEST_BOOT_CHANGED") throw error;
 				}
 			}
 			if (!value) {
@@ -5197,6 +5283,7 @@ export class LxdCompanyMachineHost {
 				if (isRecord(daemonResult)) value = daemonResult;
 			} catch (error) {
 				if (signal.aborted) throw error;
+				if (error instanceof MachineGuestDaemonRefusal) throw new Error(error.code);
 				this.#daemon.evict(machine.project, name);
 			}
 		}
@@ -5630,6 +5717,7 @@ export class LxdCompanyMachineHost {
 				if (isRecord(daemonResult)) return daemonResult;
 			} catch (error) {
 				if (signal.aborted) throw error;
+				if (error instanceof MachineGuestDaemonRefusal) throw new Error(error.code);
 				this.#daemon.evict(this.#policy.project, name);
 			}
 		}

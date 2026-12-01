@@ -512,4 +512,74 @@ describe("LxdCodingGuestClient", () => {
 		expect(pipeStarts).toBe(2);
 		expect(execInstanceStream).not.toHaveBeenCalled();
 	});
+
+	it("caches unsupported when legacy agent exits before ready and re-enables daemon after resetDaemonSupport", async () => {
+		const machine = codingMachineFixture();
+		const workerId = randomUUID();
+		const bootId = randomUUID();
+		const answer = {
+			schema: "qorpera.coding-guest-status/v2",
+			workerId,
+			commands: [],
+			usage: { bootId, uptimeMs: 1000, cpuUsageUsec: 500, ioBytes: 0, ioComplete: true },
+		};
+		let upgraded = false;
+		let pipeStarts = 0;
+		const execInstanceStream = vi.fn<LxdInstanceExecStreamClient["execInstanceStream"]>(async () => ({
+			exitCode: 0,
+			stdout: line(answer),
+			stderr: Buffer.alloc(0),
+		}));
+		const execInstancePipe = vi.fn<NonNullable<LxdInstanceExecPipeClient["execInstancePipe"]>>(
+			async (_project, _name, req, signal) => {
+				pipeStarts += 1;
+				if (!upgraded) return { exitCode: 1, stdout: Buffer.alloc(0), stderrTail: Buffer.alloc(0) };
+				req.stdout?.(Buffer.from(`${JSON.stringify({ schema: CODING_GUEST_DAEMON_SCHEMA, type: "ready" })}\n`));
+				void (async () => {
+					let buf = "";
+					for await (const chunk of req.stdin as AsyncIterable<Uint8Array>) {
+						buf += Buffer.from(chunk).toString("utf8");
+						let nl = buf.indexOf("\n");
+						while (nl >= 0) {
+							const raw = buf.slice(0, nl).trim();
+							buf = buf.slice(nl + 1);
+							if (raw) {
+								const frame = JSON.parse(raw) as { id: string };
+								req.stdout?.(
+									Buffer.from(
+										`${JSON.stringify({ schema: CODING_GUEST_DAEMON_SCHEMA, type: "reply", id: frame.id, line: answer })}\n`,
+									),
+								);
+							}
+							nl = buf.indexOf("\n");
+						}
+					}
+				})();
+				await new Promise<void>((resolve) => {
+					if (signal.aborted) resolve();
+					else signal.addEventListener("abort", () => resolve(), { once: true });
+				});
+				return { exitCode: 0, stdout: Buffer.alloc(0), stderrTail: Buffer.alloc(0) };
+			},
+		);
+		const guest = new LxdCodingGuestClient({ machine, client: { execInstanceStream, execInstancePipe } });
+		const signal = AbortSignal.timeout(1000);
+		await expect(guest.status({ schema: "qorpera.coding-guest-session/v1", workerId }, signal)).resolves.toEqual(
+			answer,
+		);
+		await expect(guest.status({ schema: "qorpera.coding-guest-session/v1", workerId }, signal)).resolves.toEqual(
+			answer,
+		);
+		expect(pipeStarts).toBe(1);
+		expect(execInstanceStream).toHaveBeenCalledTimes(2);
+
+		upgraded = true;
+		guest.resetDaemonSupport();
+		await expect(guest.status({ schema: "qorpera.coding-guest-session/v1", workerId }, signal)).resolves.toEqual(
+			answer,
+		);
+		expect(pipeStarts).toBe(2);
+		expect(execInstanceStream).toHaveBeenCalledTimes(2);
+		guest.close();
+	});
 });

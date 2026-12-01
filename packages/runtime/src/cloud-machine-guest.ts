@@ -1,6 +1,15 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, constants } from "node:fs";
+import {
+	accessSync,
+	appendFileSync,
+	constants,
+	existsSync,
+	type FSWatcher,
+	readdirSync,
+	readFileSync,
+	watch as watchFs,
+} from "node:fs";
 import { lstat, mkdir, open, readdir, readFile, rename, rm } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { connect as tcpConnect } from "node:net";
@@ -39,6 +48,29 @@ import { ensureFolderCacheDir, FOLDER_CACHE } from "./cloud-folder-cache-dir.ts"
 
 const executeFile = promisify(execFile);
 const PATHS = CLOUD_MACHINE_GUEST_PATHS;
+const CMD_EXEC_PATH = "/opt/qorpera-machine/qorpera-cmd-exec";
+let cmdExecAvailable: boolean | undefined;
+function hasCmdExec(ports: MachineGuestPorts): boolean {
+	if (
+		ports.helper !== undefined ||
+		ports.stateRoot !== undefined ||
+		ports.runtimeRoot !== undefined ||
+		ports.system !== undefined ||
+		ports.home !== undefined
+	)
+		return false;
+	if (cmdExecAvailable === undefined) {
+		try {
+			accessSync(CMD_EXEC_PATH, constants.X_OK);
+			cmdExecAvailable = true;
+		} catch {
+			cmdExecAvailable = false;
+		}
+	}
+	return cmdExecAvailable;
+}
+let cachedOwnUnitsBootId: string | undefined;
+const cachedOwnUnits = new Map<string, string | null>();
 /** 64 MiB of output per command; later output is dropped after one marker. */
 export const MACHINE_GUEST_MAX_LOG_BYTES = 67108864;
 /** Exit status of an execute step refused before the command started. */
@@ -481,10 +513,9 @@ export async function startMachineCommand(
 		constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
 		0o600,
 	);
-	await log.sync();
 	await log.close();
+	const useNativeExec = hasCmdExec(ports);
 	try {
-		// systemd owns the command's lifetime, independent of this short helper.
 		await (ports.system ?? system)("/usr/bin/systemd-run", [
 			"--quiet",
 			`--unit=${paths.unit}`,
@@ -497,14 +528,18 @@ export async function startMachineCommand(
 			"--property=TimeoutStopSec=10",
 			"--property=StandardOutput=null",
 			"--property=StandardError=journal",
-			"/usr/bin/env",
-			"-i",
-			`PATH=${COMMAND_ENV.PATH}`,
-			"LANG=C.UTF-8",
-			"/usr/bin/node",
-			ports.helper ?? PATHS.helper,
-			"execute",
-			commandId,
+			...(useNativeExec
+				? [CMD_EXEC_PATH, commandId]
+				: [
+						"/usr/bin/env",
+						"-i",
+						`PATH=${COMMAND_ENV.PATH}`,
+						"LANG=C.UTF-8",
+						"/usr/bin/node",
+						ports.helper ?? PATHS.helper,
+						"execute",
+						commandId,
+					]),
 		]);
 	} catch {
 		/* An unknown submission stays retained and is observed below. */
@@ -640,64 +675,135 @@ async function relayUsec(ports: MachineGuestPorts, bootId: string, relays: Map<s
 		usec += Math.max(0, Number(final) - (seen.get(command) ?? 0));
 		seen.delete(command);
 	}
-	// A relay gone without a word (killed outright) is forgotten: what it used after its last look is the machine's.
 	for (const command of [...seen.keys()]) if (!relays.has(command)) seen.delete(command);
-	await writeJson(paths.relays, {
-		schema: "qorpera.machine-relays/v1",
-		bootId,
-		usec,
-		offset,
-		relays: Object.fromEntries(seen),
-	});
+	const sameRelays = same ? Object.keys((same.relays ?? {}) as Record<string, unknown>) : undefined;
+	const unchanged =
+		same !== undefined &&
+		usec === Number(same.usec) &&
+		offset === Number(same.offset) &&
+		seen.size === (sameRelays?.length ?? -1) &&
+		sameRelays?.every((command) => seen.get(command) === Number((same.relays as Record<string, unknown>)[command]));
+	if (!unchanged) {
+		await writeJson(paths.relays, {
+			schema: "qorpera.machine-relays/v1",
+			bootId,
+			usec,
+			offset,
+			relays: Object.fromEntries(seen),
+		});
+	}
 	return usec;
 }
-/** The whole machine's work so far, apart from its own control and the system's plumbing: the processor time it used
- * (microseconds, all processors) and the bytes its processes passed to read and write calls, the commands' relays
- * aside (a relay only copies its command's output to the log; its children, the command, count). The idle rule's busy
- * measure, taken between two looks. */
+function readSystemFileFast(path: string): string {
+	try {
+		return readFileSync(path, "utf8");
+	} catch {
+		return "";
+	}
+}
+async function resolveOwnUnitCgroup(
+	ports: MachineGuestPorts,
+	bootId: string,
+	unit: string,
+): Promise<string | undefined> {
+	if (ports.system !== undefined) return unitCgroup(ports, unit).catch(() => undefined);
+	if (cachedOwnUnitsBootId !== bootId) {
+		cachedOwnUnitsBootId = bootId;
+		cachedOwnUnits.clear();
+	}
+	const hit = cachedOwnUnits.get(unit);
+	if (hit !== undefined) return hit ?? undefined;
+	const group = await unitCgroup(ports, unit).catch(() => undefined);
+	cachedOwnUnits.set(unit, group ?? null);
+	return group;
+}
+function isCommandRelayArgv(argv: readonly string[], helperPath: string): string | undefined {
+	const command = argv.at(-1) ?? "";
+	if (!UUID.test(command)) return undefined;
+	if (argv.at(-3) === helperPath && argv.at(-2) === "execute") return command;
+	if (argv.at(-2) === CMD_EXEC_PATH) return command;
+	return undefined;
+}
 async function machineWork(ports: MachineGuestPorts, bootId: string): Promise<{ cpuUsec: number; ioBytes: number }> {
-	const ticks = (await (ports.readCpu ?? (() => readFile("/proc/stat", "utf8")))())
-		.split("\n")[0]
-		.trim()
-		.split(/\s+/)
-		.slice(1)
-		.map(Number);
-	// user, nice, system, irq and softirq. Idle and iowait are no work, steal is the host's (it ran something else), and
-	// guest and guest_nice are already in user and nice.
+	const useSyncProc =
+		ports.readCpu === undefined && ports.readSystemFile === undefined && ports.listSystemDirectory === undefined;
+	const statText = useSyncProc
+		? readFileSync("/proc/stat", "utf8")
+		: await (ports.readCpu ?? (() => readFile("/proc/stat", "utf8")))();
+	const ticks = statText.split("\n")[0].trim().split(/\s+/).slice(1).map(Number);
 	const busy = [0, 1, 2, 5, 6].reduce((sum, field) => sum + (ticks[field] ?? 0), 0);
 	const own: string[] = [];
 	let ownUsec = 0;
+	const cgroupRoot = ports.cgroupRoot ?? "/sys/fs/cgroup";
 	for (const unit of OWN_UNITS) {
-		const group = await unitCgroup(ports, unit).catch(() => undefined);
+		const group = await resolveOwnUnitCgroup(ports, bootId, unit);
 		if (group === undefined) continue;
 		own.push(group);
-		ownUsec += await cgroupUsec(ports, group).catch(() => 0);
+		if (useSyncProc) {
+			const stat = readSystemFileFast(join(cgroupRoot, group, "cpu.stat"));
+			const usage = Number(/^usage_usec ([0-9]+)$/m.exec(stat)?.[1]);
+			if (Number.isSafeInteger(usage)) ownUsec += usage;
+		} else {
+			ownUsec += await cgroupUsec(ports, group).catch(() => 0);
+		}
 	}
 	let ioBytes = 0;
 	const relays = new Map<string, number>();
-	const pids = (await systemDirectory(ports, "/proc").catch(() => [] as string[]))
-		.filter((pid) => /^[1-9][0-9]*$/.test(pid))
-		.slice(0, MACHINE_PROCESSES_READ);
-	for (const pid of pids) {
-		const group =
-			(await systemFile(ports, `/proc/${pid}/cgroup`).catch(() => ""))
-				.split("\n")
-				.find((line) => line.startsWith("0::"))
-				?.slice(3) ?? "";
-		if (own.some((ownGroup) => group === ownGroup || group.startsWith(`${ownGroup}/`))) continue;
-		// Linux ends every argument, the last one too, with a NUL.
-		const argv = (await systemFile(ports, `/proc/${pid}/cmdline`).catch(() => "")).replace(/\0$/, "").split("\0");
-		const command = argv.at(-1) ?? "";
-		if (argv.at(-3) === (ports.helper ?? PATHS.helper) && argv.at(-2) === "execute" && UUID.test(command)) {
-			// Its own time: utime and stime, fields 14 and 15 of /proc/<pid>/stat (after the command name).
-			const fields =
-				(await systemFile(ports, `/proc/${pid}/stat`).catch(() => "")).split(") ").at(-1)?.split(" ") ?? [];
-			const [utime, stime] = [fields[11], fields[12]].map(Number);
-			if ([utime, stime].every((value) => Number.isSafeInteger(value) && value >= 0))
-				relays.set(command, ((utime + stime) * 1000000) / CLOCK_TICKS_PER_SECOND);
-			continue;
+	const helperPath = ports.helper ?? PATHS.helper;
+	if (useSyncProc) {
+		let entries: string[];
+		try {
+			entries = readdirSync("/proc");
+		} catch {
+			entries = [];
 		}
-		ioBytes += idleRuleProcessIoBytes(await systemFile(ports, `/proc/${pid}/io`).catch(() => ""));
+		let scanned = 0;
+		for (const pid of entries) {
+			if (!/^[1-9][0-9]*$/.test(pid)) continue;
+			if (++scanned > MACHINE_PROCESSES_READ) break;
+			const group =
+				readSystemFileFast(`/proc/${pid}/cgroup`)
+					.split("\n")
+					.find((line) => line.startsWith("0::"))
+					?.slice(3) ?? "";
+			if (own.some((ownGroup) => group === ownGroup || group.startsWith(`${ownGroup}/`))) continue;
+			const cmdline = readSystemFileFast(`/proc/${pid}/cmdline`);
+			if (cmdline) {
+				const argv = cmdline.replace(/\0$/, "").split("\0");
+				const command = isCommandRelayArgv(argv, helperPath);
+				if (command !== undefined) {
+					const fields = readSystemFileFast(`/proc/${pid}/stat`).split(") ").at(-1)?.split(" ") ?? [];
+					const [utime, stime] = [fields[11], fields[12]].map(Number);
+					if ([utime, stime].every((value) => Number.isSafeInteger(value) && value >= 0))
+						relays.set(command, ((utime + stime) * 1000000) / CLOCK_TICKS_PER_SECOND);
+					continue;
+				}
+			}
+			ioBytes += idleRuleProcessIoBytes(readSystemFileFast(`/proc/${pid}/io`));
+		}
+	} else {
+		const pids = (await systemDirectory(ports, "/proc").catch(() => [] as string[]))
+			.filter((pid) => /^[1-9][0-9]*$/.test(pid))
+			.slice(0, MACHINE_PROCESSES_READ);
+		for (const pid of pids) {
+			const group =
+				(await systemFile(ports, `/proc/${pid}/cgroup`).catch(() => ""))
+					.split("\n")
+					.find((line) => line.startsWith("0::"))
+					?.slice(3) ?? "";
+			if (own.some((ownGroup) => group === ownGroup || group.startsWith(`${ownGroup}/`))) continue;
+			const argv = (await systemFile(ports, `/proc/${pid}/cmdline`).catch(() => "")).replace(/\0$/, "").split("\0");
+			const command = isCommandRelayArgv(argv, helperPath);
+			if (command !== undefined) {
+				const fields =
+					(await systemFile(ports, `/proc/${pid}/stat`).catch(() => "")).split(") ").at(-1)?.split(" ") ?? [];
+				const [utime, stime] = [fields[11], fields[12]].map(Number);
+				if ([utime, stime].every((value) => Number.isSafeInteger(value) && value >= 0))
+					relays.set(command, ((utime + stime) * 1000000) / CLOCK_TICKS_PER_SECOND);
+				continue;
+			}
+			ioBytes += idleRuleProcessIoBytes(await systemFile(ports, `/proc/${pid}/io`).catch(() => ""));
+		}
 	}
 	const relayed = await relayUsec(ports, bootId, relays).catch(() => 0);
 	return { cpuUsec: Math.max(0, (busy * 1000000) / CLOCK_TICKS_PER_SECOND - ownUsec - relayed), ioBytes };
@@ -1665,64 +1771,63 @@ function parseReadArgs(args: readonly string[]) {
 	return { commandId: commandId as string, read };
 }
 
+interface DaemonControl {
+	readonly serialize: <T>(work: () => Promise<T>) => Promise<T>;
+	readonly waitCommandEnd: (commandId: string, ms: number) => Promise<void>;
+	readonly watchCommand: (commandId: string) => void;
+}
+
+const START_WAIT_STEPS_MS = [20, 40, 80, 150, 250] as const;
+
 async function dispatchMachineGuestOp(
 	op: string,
 	args: readonly string[],
 	stdin: string | undefined,
 	waitMs: number | undefined,
 	ports: MachineGuestPorts,
-	emitEvent?: (frame: Record<string, unknown>) => void,
+	daemon?: DaemonControl,
 	expectedBootId?: string,
 ): Promise<unknown> {
 	const [a, b] = args;
+	const runControl = <T>(work: () => Promise<T>): Promise<T> => (daemon ? daemon.serialize(work) : work());
 	if (op === "ping" && args.length === 0) return { ok: true };
-	if (op === "prepare" && args.length === 2) return prepareMachineGuest(guestUuid(a), Number(b), ports);
+	if (op === "prepare" && args.length === 2)
+		return runControl(() => prepareMachineGuest(guestUuid(a), Number(b), ports));
 	if (op === "refresh-lease" && args.length === 1 && /^[1-9][0-9]{4,6}$/.test(a))
-		return refreshMachineLease(Number(a), ports);
+		return runControl(() => refreshMachineLease(Number(a), ports));
 	if (op === "start" && args.length === 1) {
-		if (expectedBootId !== undefined) {
-			const actualBoot = await (ports.bootId ?? currentBoot)().catch(() => undefined);
-			if (actualBoot !== expectedBootId) throw new Error("MACHINE_GUEST_BOOT_CHANGED");
-		}
-		if (stdin !== undefined) {
-			requireRoot(ports);
-			const parsed = parseCloudMachineCommandRequest(JSON.parse(stdin));
-			if (parsed.commandId !== a) throw new Error("MACHINE_GUEST_COMMAND_SCOPE_CHANGED");
-			const inboxPath = join(roots(ports).inbox, `${guestUuid(a)}.json`);
-			await mkdir(roots(ports).inbox, { recursive: true, mode: 0o700 });
-			await writeJson(inboxPath, parsed, 0o400);
-		}
-		let current = await startMachineCommand(a, ports);
+		let current = await runControl(async () => {
+			if (expectedBootId !== undefined) {
+				const actualBoot = await (ports.bootId ?? currentBoot)().catch(() => undefined);
+				if (actualBoot !== expectedBootId) throw new Error("MACHINE_GUEST_BOOT_CHANGED");
+			}
+			if (stdin !== undefined) {
+				requireRoot(ports);
+				const parsed = parseCloudMachineCommandRequest(JSON.parse(stdin));
+				if (parsed.commandId !== a) throw new Error("MACHINE_GUEST_COMMAND_SCOPE_CHANGED");
+				const inboxPath = join(roots(ports).inbox, `${guestUuid(a)}.json`);
+				await mkdir(roots(ports).inbox, { recursive: true, mode: 0o700 });
+				await writeJson(inboxPath, parsed, 0o400);
+			}
+			return startMachineCommand(a, ports);
+		});
 		const boundMs = typeof waitMs === "number" && Number.isFinite(waitMs) ? Math.min(Math.max(0, waitMs), 10000) : 0;
 		const sleep = ports.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
 		if (boundMs > 0 && current.state === "running") {
 			const deadline = Date.now() + boundMs;
-			let step = 5;
+			let stepIndex = 0;
 			while (current.state === "running" && Date.now() < deadline) {
-				await sleep(Math.min(step, Math.max(1, deadline - Date.now())));
+				const delayMs = Math.min(
+					START_WAIT_STEPS_MS[Math.min(stepIndex, START_WAIT_STEPS_MS.length - 1)]!,
+					Math.max(1, deadline - Date.now()),
+				);
+				stepIndex += 1;
+				if (daemon) await daemon.waitCommandEnd(a, delayMs);
+				else await sleep(delayMs);
 				current = await readMachineCommand(a, {}, ports);
-				step = Math.min(50, step * 2);
 			}
 		}
-		if (emitEvent && current.state === "running") {
-			void (async () => {
-				for (let n = 0; n < 120; n++) {
-					await sleep(50);
-					const next = await readMachineCommand(a, {}, ports).catch(() => undefined);
-					if (!next) return;
-					if (TERMINAL.has(next.state)) {
-						emitEvent({
-							schema: MACHINE_GUEST_DAEMON_SCHEMA,
-							type: "event",
-							event: "command-ended",
-							commandId: a,
-							data: { state: next.state, exitCode: next.exitCode },
-						});
-						return;
-					}
-				}
-			})();
-		}
+		if (daemon && current.state === "running") daemon.watchCommand(a);
 		return current;
 	}
 	if (op === "cancel" && args.length === 1) return cancelMachineCommand(a, ports);
@@ -1731,7 +1836,7 @@ async function dispatchMachineGuestOp(
 		return readMachineCommand(commandId, read, ports);
 	}
 	if (op === "observe" && args.length === 1) return observeMachine(a === "-" ? [] : a.split(","), ports);
-	if (op === "stop-commands" && args.length === 0) return stopMachineCommands(ports);
+	if (op === "stop-commands" && args.length === 0) return runControl(() => stopMachineCommands(ports));
 	if (op === "folder-mount" && args.length === 0) {
 		const input =
 			stdin !== undefined
@@ -1773,6 +1878,7 @@ export async function runMachineGuestDaemon(
 ): Promise<number> {
 	requireRoot(ports);
 	const boot = await (ports.bootId ?? currentBoot)().catch(() => undefined);
+	const sleep = ports.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
 	const writeFrame = (frame: Record<string, unknown>) => {
 		if (!output.destroyed && !output.writableEnded) output.write(`${JSON.stringify(frame)}\n`);
 	};
@@ -1780,59 +1886,238 @@ export async function runMachineGuestDaemon(
 		schema: MACHINE_GUEST_DAEMON_SCHEMA,
 		type: "ready",
 		...(boot ? { bootId: boot } : {}),
+		...(hasCmdExec(ports) ? { screenDaemon: true } : {}),
 	});
 	const decoder = new StringDecoder("utf8");
 	let buffer = "";
 	const inflight = new Set<Promise<void>>();
-	let chain: Promise<void> = Promise.resolve();
-	await new Promise<void>((done) => {
-		const handleLine = (line: string) => {
-			let parsed: Record<string, unknown>;
-			try {
-				parsed = JSON.parse(line) as Record<string, unknown>;
-			} catch {
+	let controlTail: Promise<unknown> = Promise.resolve();
+	const waiters = new Map<string, Set<() => void>>();
+	const watched = new Set<string>();
+	let endedOffset = 0;
+	let watcher: FSWatcher | undefined;
+	let safetyTimer: NodeJS.Timeout | undefined;
+	let readingEnded = false;
+	let closed = false;
+
+	const emitIfTerminal = async (commandId: string, retries: number): Promise<void> => {
+		for (let i = 0; i <= retries && !closed; i++) {
+			const next = await readMachineCommand(commandId, {}, ports).catch(() => undefined);
+			if (!next) return;
+			if (TERMINAL.has(next.state)) {
+				writeFrame({
+					schema: MACHINE_GUEST_DAEMON_SCHEMA,
+					type: "event",
+					event: "command-ended",
+					commandId,
+					data: { state: next.state, exitCode: next.exitCode },
+				});
 				return;
 			}
-			const id = typeof parsed.id === "string" ? parsed.id : "";
-			const op = typeof parsed.op === "string" ? parsed.op : "";
-			const args = Array.isArray(parsed.args) ? parsed.args.map(String) : [];
-			const stdin = typeof parsed.stdin === "string" ? parsed.stdin : undefined;
-			const waitMs = typeof parsed.waitMs === "number" ? parsed.waitMs : undefined;
-			const expectedBootId = typeof parsed.expectedBootId === "string" ? parsed.expectedBootId : undefined;
-			if (!id || !op) return;
-			const work = chain.then(async () => {
+			if (i < retries) await sleep(25);
+		}
+		if (!closed && watched.size < 64) {
+			watched.add(commandId);
+			armSafetyTimer();
+		}
+	};
+
+	const readEndedRelays = async (): Promise<void> => {
+		if (readingEnded || closed) return;
+		readingEnded = true;
+		try {
+			const raw = await missing(async () => {
+				const handle = await open(roots(ports).relaysEnded, constants.O_RDONLY | constants.O_NOFOLLOW);
 				try {
-					const result = await dispatchMachineGuestOp(op, args, stdin, waitMs, ports, writeFrame, expectedBootId);
-					writeFrame({ schema: MACHINE_GUEST_DAEMON_SCHEMA, type: "reply", id, result });
-				} catch (error) {
-					writeFrame({ schema: MACHINE_GUEST_DAEMON_SCHEMA, type: "reply", id, error: codingErrorCode(error) });
+					const stat = await handle.stat();
+					if (stat.size < endedOffset) endedOffset = 0;
+					const bytes = stat.size - endedOffset;
+					if (bytes <= 0) return "";
+					const buf = Buffer.alloc(Math.min(bytes, 262144));
+					const { bytesRead } = await handle.read(buf, 0, buf.length, endedOffset);
+					return buf.subarray(0, bytesRead).toString("utf8");
+				} finally {
+					await handle.close();
 				}
+			}).catch(() => "");
+			if (!raw) return;
+			const lastNl = raw.lastIndexOf("\n");
+			if (lastNl < 0) return;
+			const complete = raw.slice(0, lastNl + 1);
+			endedOffset += Buffer.byteLength(complete);
+			for (const line of complete.split("\n")) {
+				const [lineBoot, cmdId] = line.split(" ");
+				if (!cmdId || !UUID.test(cmdId) || (boot && lineBoot !== boot)) continue;
+				const wakeSet = waiters.get(cmdId);
+				if (wakeSet) {
+					waiters.delete(cmdId);
+					for (const wake of wakeSet) wake();
+				}
+				if (watched.delete(cmdId)) void emitIfTerminal(cmdId, 4);
+				if (hasCmdExec(ports) && existsSync(commandPaths(ports, cmdId).completion)) {
+					void (ports.system ?? system)("/usr/bin/systemctl", ["stop", commandPaths(ports, cmdId).unit]).catch(
+						() => undefined,
+					);
+				}
+			}
+		} finally {
+			readingEnded = false;
+		}
+	};
+
+	const ensureWatcher = (): void => {
+		if (watcher || closed) return;
+		try {
+			watcher = watchFs(roots(ports).runtime, (_eventType, filename) => {
+				if (!filename || filename === "relays-ended.log") void readEndedRelays();
 			});
-			chain = work.catch(() => undefined);
-			inflight.add(work);
-			work.finally(() => inflight.delete(work));
-		};
-		input.on("data", (chunk: Buffer | string) => {
-			buffer += typeof chunk === "string" ? chunk : decoder.write(chunk);
-			let nl = buffer.indexOf("\n");
-			while (nl >= 0) {
-				const line = buffer.slice(0, nl).trim();
-				buffer = buffer.slice(nl + 1);
-				if (line) handleLine(line);
-				nl = buffer.indexOf("\n");
+			watcher.on("error", () => {
+				watcher?.close();
+				watcher = undefined;
+			});
+			watcher.unref?.();
+		} catch {
+			watcher = undefined;
+		}
+	};
+
+	const armSafetyTimer = (): void => {
+		if (safetyTimer || closed || watched.size === 0) return;
+		safetyTimer = setInterval(() => {
+			if (closed || watched.size === 0) {
+				if (safetyTimer) clearInterval(safetyTimer);
+				safetyTimer = undefined;
+				return;
 			}
+			void readEndedRelays();
+			for (const cmdId of [...watched]) {
+				void readMachineCommand(cmdId, {}, ports)
+					.then((next) => {
+						if (!TERMINAL.has(next.state) || !watched.delete(cmdId)) return;
+						writeFrame({
+							schema: MACHINE_GUEST_DAEMON_SCHEMA,
+							type: "event",
+							event: "command-ended",
+							commandId: cmdId,
+							data: { state: next.state, exitCode: next.exitCode },
+						});
+					})
+					.catch(() => {
+						watched.delete(cmdId);
+					});
+			}
+		}, 5000);
+		safetyTimer.unref();
+	};
+
+	const daemonControl: DaemonControl = {
+		serialize: <T>(work: () => Promise<T>): Promise<T> => {
+			const run = controlTail.then(work);
+			controlTail = run.then(
+				() => undefined,
+				() => undefined,
+			);
+			return run;
+		},
+		waitCommandEnd: async (commandId: string, ms: number): Promise<void> => {
+			ensureWatcher();
+			await readEndedRelays();
+			await new Promise<void>((resolveWait) => {
+				let settled = false;
+				const doneWait = () => {
+					if (settled) return;
+					settled = true;
+					const set = waiters.get(commandId);
+					set?.delete(doneWait);
+					if (set && set.size === 0) waiters.delete(commandId);
+					resolveWait();
+				};
+				let set = waiters.get(commandId);
+				if (!set) {
+					set = new Set();
+					waiters.set(commandId, set);
+				}
+				set.add(doneWait);
+				void sleep(ms).then(doneWait);
+			});
+		},
+		watchCommand: (commandId: string): void => {
+			if (closed || watched.size >= 64) return;
+			watched.add(commandId);
+			ensureWatcher();
+			void readEndedRelays();
+			armSafetyTimer();
+		},
+	};
+
+	try {
+		await new Promise<void>((done) => {
+			let finished = false;
+			const handleLine = (line: string) => {
+				let parsed: Record<string, unknown>;
+				try {
+					parsed = JSON.parse(line) as Record<string, unknown>;
+				} catch {
+					return;
+				}
+				const id = typeof parsed.id === "string" ? parsed.id : "";
+				const op = typeof parsed.op === "string" ? parsed.op : "";
+				const args = Array.isArray(parsed.args) ? parsed.args.map(String) : [];
+				const stdin = typeof parsed.stdin === "string" ? parsed.stdin : undefined;
+				const waitMs = typeof parsed.waitMs === "number" ? parsed.waitMs : undefined;
+				const expectedBootId = typeof parsed.expectedBootId === "string" ? parsed.expectedBootId : undefined;
+				if (!id || !op) return;
+				const work = (async () => {
+					try {
+						const result = await dispatchMachineGuestOp(
+							op,
+							args,
+							stdin,
+							waitMs,
+							ports,
+							daemonControl,
+							expectedBootId,
+						);
+						writeFrame({ schema: MACHINE_GUEST_DAEMON_SCHEMA, type: "reply", id, result });
+					} catch (error) {
+						writeFrame({ schema: MACHINE_GUEST_DAEMON_SCHEMA, type: "reply", id, error: codingErrorCode(error) });
+					}
+				})();
+				inflight.add(work);
+				work.finally(() => inflight.delete(work));
+			};
+			input.on("data", (chunk: Buffer | string) => {
+				buffer += typeof chunk === "string" ? chunk : decoder.write(chunk);
+				let nl = buffer.indexOf("\n");
+				while (nl >= 0) {
+					const line = buffer.slice(0, nl).trim();
+					buffer = buffer.slice(nl + 1);
+					if (line) handleLine(line);
+					nl = buffer.indexOf("\n");
+				}
+				if (Buffer.byteLength(buffer) > 1048576) buffer = "";
+			});
+			const finish = () => {
+				if (finished) return;
+				finished = true;
+				buffer += decoder.end();
+				if (buffer.trim()) {
+					handleLine(buffer.trim());
+					buffer = "";
+				}
+				Promise.allSettled([...inflight]).then(() => done());
+			};
+			input.once("end", finish);
+			input.once("close", finish);
 		});
-		const finish = () => {
-			buffer += decoder.end();
-			if (buffer.trim()) {
-				handleLine(buffer.trim());
-				buffer = "";
-			}
-			Promise.allSettled([...inflight]).then(() => done());
-		};
-		input.once("end", finish);
-		input.once("close", finish);
-	});
+	} finally {
+		closed = true;
+		watcher?.close();
+		if (safetyTimer) clearInterval(safetyTimer);
+		watched.clear();
+		for (const set of waiters.values()) for (const wake of set) wake();
+		waiters.clear();
+	}
 	return 0;
 }
 

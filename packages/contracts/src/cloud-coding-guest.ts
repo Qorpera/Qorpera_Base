@@ -17,6 +17,7 @@ export const CODING_GUEST = /* @__PURE__ */ Object.freeze({
 	node: "/usr/bin/node",
 	/** Pushed by the executor at each start; 5f makes the folder (root 0755). */
 	agent: "/opt/qorpera-guest/agent.mjs",
+	relayBinary: "/opt/qorpera-guest/qorpera-coding-relay",
 	/** On the machine's disk: each session's commands, their intents and their output rings. */
 	state: "/var/lib/qorpera-guest",
 	/** In memory: a command's input until systemd opened it, and the session networks' allocation. */
@@ -131,6 +132,12 @@ export const CODING_PACKAGE_CACHES = /* @__PURE__ */ Object.freeze({
 		/* @__PURE__ */ Object.freeze({
 			folder: "sccache",
 			variables: ["SCCACHE_DIR"],
+			settings: {},
+			trees: [],
+		}),
+		/* @__PURE__ */ Object.freeze({
+			folder: "node-compile-cache",
+			variables: ["NODE_COMPILE_CACHE"],
 			settings: {},
 			trees: [],
 		}),

@@ -1,0 +1,36 @@
+[Unit]
+Description=Ends one program when this coding machine's memory and its compressed reserve are both nearly gone
+After=qorpera-coding-memory.service
+PartOf=qorpera-coding-memory.service
+ConditionPathExists=/usr/bin/earlyoom
+
+[Service]
+Type=exec
+ExecStart=/opt/qorpera-coding/coding-memory guard
+Slice=qorpera-control.slice
+Restart=always
+RestartSec=2s
+OOMScoreAdjust=-1000
+Nice=-20
+MemoryMax=64M
+TasksMax=16
+SyslogIdentifier=qorpera-coding-memory-guard
+CapabilityBoundingSet=CAP_KILL CAP_IPC_LOCK CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

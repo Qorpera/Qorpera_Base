@@ -5,7 +5,7 @@ import type { LxdClient, LxdCreateInstanceRequest, LxdImageClient, LxdStandbyCli
 export const CODING_STANDBY_SCHEMA = "qorpera.coding-standby/v1";
 export const CODING_STANDBY_VM_PREFIX = "qorpera-coding-standby-";
 export const CODING_STANDBY_VM_NAME = /^qorpera-coding-standby-[0-9a-f]{24}$/;
-export const CODING_STANDBY_MAX_POOL_SIZE = 16;
+export const CODING_STANDBY_MAX_POOL_SIZE = 32;
 export const CODING_STANDBY_CONCURRENCY = 2;
 export const CODING_STANDBY_DEFAULT_MAX_FINGERPRINTS = 4;
 

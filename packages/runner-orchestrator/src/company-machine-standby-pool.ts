@@ -1,19 +1,28 @@
 import { randomBytes, randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { CODING_MACHINE_BASE_CONFIG, type CodingMachineStandbyClaim } from "./coding-machine.ts";
+import { COMPANY_MACHINE_QEMU_CONF, lxdCompanyMachineName } from "./company-machine.ts";
 import type { LxdClient, LxdCreateInstanceRequest, LxdImageClient, LxdStandbyClient } from "./lxd-client.ts";
-import { MACHINE_STANDBY_SCHEMA } from "./runtime-node-inventory.ts";
+import { MACHINE_STANDBY_SCHEMA, MACHINE_WARM_STANDBY_VM_NAME } from "./runtime-node-inventory.ts";
 
 export const MACHINE_STANDBY_VM_PREFIX = "qorpera-machine-standby-";
 export const MACHINE_STANDBY_VM_NAME = /^qorpera-machine-standby-[0-9a-f]{24}$/;
-export const MACHINE_STANDBY_MAX_POOL_SIZE = 16;
+export const MACHINE_STANDBY_MAX_POOL_SIZE = 32;
 export const MACHINE_STANDBY_CONCURRENCY = 2;
 
 const HEX_64 = /^[0-9a-f]{64}$/;
+const WARM_BOOT_TIMEOUT_MS = 60_000;
+const WARM_BOOT_POLL_MS = 250;
+const WARM_IPV4_TIMEOUT_MS = 4_000;
+const WARM_IPV4_POLL_MS = 40;
+const WARM_BASIC_CHECK = ["/usr/bin/systemctl", "is-active", "--quiet", "basic.target"] as const;
+const WARM_IPV4_CHECK = ["/bin/sh", "-c", "ip -4 -o addr show scope global | grep -q 'inet '"] as const;
 
 export type CompanyMachineStandbyLxdClient = Pick<
 	LxdClient,
 	"getInstance" | "createInstance" | "setInstancePower" | "deleteInstance"
 > &
+	Partial<Pick<LxdClient, "execInstance">> &
 	LxdStandbyClient &
 	Partial<LxdImageClient>;
 
@@ -26,10 +35,25 @@ export interface CompanyMachineStandbyPolicy {
 	readonly rootDiskBytes: number;
 }
 
+export interface WarmMachineStandbyRecord {
+	readonly placementId: string;
+	readonly imageFingerprint: string;
+	readonly cpus: number;
+	readonly memoryBytes: number;
+	readonly rootDiskBytes: number;
+}
+
 export interface CompanyMachineStandbyPoolOptions {
 	readonly lxd: CompanyMachineStandbyLxdClient;
 	readonly policy: CompanyMachineStandbyPolicy;
 	readonly standbyPoolSize?: number;
+	readonly warm?: boolean;
+	readonly warmBootTimeoutMs?: number;
+	readonly warmBootPollMs?: number;
+	readonly warmIpv4TimeoutMs?: number;
+	readonly registerStandby?: (record: WarmMachineStandbyRecord, signal: AbortSignal) => Promise<void>;
+	readonly unregisterStandby?: (placementId: string, signal: AbortSignal) => Promise<void>;
+	readonly syncStandbys?: (placementIds: readonly string[], signal: AbortSignal) => Promise<void>;
 	readonly replenishBackoffMs?: number;
 	readonly cleanupTimeoutMs?: number;
 	readonly report?: (event: Record<string, unknown>) => void;
@@ -37,6 +61,8 @@ export interface CompanyMachineStandbyPoolOptions {
 
 interface StandbyEntry {
 	readonly name: string;
+	readonly placementId?: string;
+	readonly warm: boolean;
 	readonly imageFingerprint: string;
 	readonly storagePool: string;
 	readonly cpus: number;
@@ -55,6 +81,13 @@ export class CompanyMachineStandbyPool {
 	readonly #lxd: CompanyMachineStandbyLxdClient;
 	readonly #policy: CompanyMachineStandbyPolicy;
 	readonly #standbyPoolSize: number;
+	readonly #warm: boolean;
+	readonly #warmBootTimeoutMs: number;
+	readonly #warmBootPollMs: number;
+	readonly #warmIpv4TimeoutMs: number;
+	readonly #registerStandby?: (record: WarmMachineStandbyRecord, signal: AbortSignal) => Promise<void>;
+	readonly #unregisterStandby?: (placementId: string, signal: AbortSignal) => Promise<void>;
+	readonly #syncStandbys?: (placementIds: readonly string[], signal: AbortSignal) => Promise<void>;
 	readonly #replenishBackoffMs: number;
 	readonly #cleanupTimeoutMs: number;
 	readonly #report: (event: Record<string, unknown>) => void;
@@ -77,6 +110,13 @@ export class CompanyMachineStandbyPool {
 		this.#lxd = options.lxd;
 		this.#policy = options.policy;
 		this.#standbyPoolSize = size;
+		this.#warm = options.warm === true;
+		this.#warmBootTimeoutMs = options.warmBootTimeoutMs ?? WARM_BOOT_TIMEOUT_MS;
+		this.#warmBootPollMs = options.warmBootPollMs ?? WARM_BOOT_POLL_MS;
+		this.#warmIpv4TimeoutMs = options.warmIpv4TimeoutMs ?? WARM_IPV4_TIMEOUT_MS;
+		this.#registerStandby = options.registerStandby;
+		this.#unregisterStandby = options.unregisterStandby;
+		this.#syncStandbys = options.syncStandbys;
 		this.#replenishBackoffMs = options.replenishBackoffMs ?? 5_000;
 		this.#cleanupTimeoutMs = options.cleanupTimeoutMs ?? 30_000;
 		const report = options.report;
@@ -91,6 +131,10 @@ export class CompanyMachineStandbyPool {
 
 	get size(): number {
 		return this.#standbyPoolSize;
+	}
+
+	get warm(): boolean {
+		return this.#warm;
 	}
 
 	readyCount(): number {
@@ -116,19 +160,111 @@ export class CompanyMachineStandbyPool {
 		const rootDevice = request.devices.root;
 		const rootDiskBytes = Number(rootDevice?.size);
 		if (
-			!Number.isFinite(cpus) ||
-			cpus !== this.#policy.cpus ||
-			!Number.isFinite(memoryBytes) ||
-			memoryBytes !== this.#policy.memoryBytes ||
+			!Number.isSafeInteger(cpus) ||
+			cpus < 1 ||
+			cpus > 64 ||
+			!Number.isSafeInteger(memoryBytes) ||
+			memoryBytes < 1073741824 ||
 			!rootDevice ||
 			rootDevice.pool !== this.#policy.storagePool ||
-			!Number.isFinite(rootDiskBytes) ||
-			rootDiskBytes !== this.#policy.rootDiskBytes
+			!Number.isSafeInteger(rootDiskBytes) ||
+			rootDiskBytes < this.#policy.rootDiskBytes
 		) {
 			return null;
 		}
+		if (this.#warm) {
+			return this.#claimWarmStandby(request, fingerprint, cpus, memoryBytes, rootDiskBytes, signal);
+		}
+		return this.#claimStoppedStandby(request, fingerprint, signal);
+	}
+
+	async #claimWarmStandby(
+		request: LxdCreateInstanceRequest,
+		fingerprint: string,
+		cpus: number,
+		memoryBytes: number,
+		rootDiskBytes: number,
+		signal: AbortSignal,
+	): Promise<CodingMachineStandbyClaim | null> {
+		const idx = this.#ready.findIndex((entry) => entry.warm && entry.name === request.name);
+		if (idx < 0) {
+			const stray = await this.#lxd.getInstance(this.#policy.project, request.name, signal);
+			if (stray && stray.config["user.qorpera.schema"] === MACHINE_STANDBY_SCHEMA) {
+				await this.#destroyStandbyVm(request.name);
+			}
+			this.#ensureReplenished();
+			return null;
+		}
+		const [entry] = this.#ready.splice(idx, 1);
+		if (!entry) return null;
+		this.#claiming.add(entry.name);
+		let claimed = false;
+		try {
+			const compatible =
+				cpus >= entry.cpus && memoryBytes === entry.memoryBytes && rootDiskBytes === entry.rootDiskBytes;
+			const live = compatible ? await this.#lxd.getInstance(this.#policy.project, entry.name, signal) : undefined;
+			const validLive =
+				live !== undefined &&
+				live.config["user.qorpera.schema"] === MACHINE_STANDBY_SCHEMA &&
+				live.config["user.qorpera.standby_image"] === fingerprint &&
+				((live.status === "Frozen" && live.statusCode === 110) ||
+					(live.status === "Stopped" && live.statusCode === 102));
+			if (!compatible || !validLive || !live) {
+				await this.#destroyStandbyVm(entry.name);
+				return null;
+			}
+			try {
+				if (live.statusCode === 110) {
+					await this.#lxd.setInstancePower(this.#policy.project, entry.name, "unfreeze", signal);
+					await this.#lxd.updateInstanceConfig(
+						this.#policy.project,
+						entry.name,
+						{ config: request.config, devices: request.devices },
+						signal,
+					);
+					await this.#waitForIpv4(entry.name, signal);
+				} else {
+					await this.#lxd.updateInstanceConfig(
+						this.#policy.project,
+						entry.name,
+						{ config: request.config, devices: request.devices },
+						signal,
+					);
+					await this.#lxd.setInstancePower(this.#policy.project, entry.name, "start", signal);
+				}
+				this.#ownedNames.delete(entry.name);
+				claimed = true;
+			} catch (error) {
+				await this.#destroyStandbyVm(entry.name);
+				if (signal.aborted) throw error;
+				return null;
+			}
+		} finally {
+			this.#claiming.delete(entry.name);
+		}
+		if (claimed) {
+			this.#ensureReplenished();
+			this.#report({
+				event: "machine-standby-claimed",
+				mode: "warm",
+				standbyName: entry.name,
+				instanceName: request.name,
+				imageFingerprint: fingerprint,
+			});
+			return { operationId: randomUUID(), started: true, startOperationId: randomUUID() };
+		}
+		return null;
+	}
+
+	async #claimStoppedStandby(
+		request: LxdCreateInstanceRequest,
+		fingerprint: string,
+		signal: AbortSignal,
+	): Promise<CodingMachineStandbyClaim | null> {
 		while (true) {
-			const entry = this.#ready.shift();
+			const idx = this.#ready.findIndex((entry) => !entry.warm);
+			if (idx < 0) break;
+			const [entry] = this.#ready.splice(idx, 1);
 			if (!entry) break;
 			this.#claiming.add(entry.name);
 			let claimed = false;
@@ -174,6 +310,7 @@ export class CompanyMachineStandbyPool {
 				this.#ensureReplenished();
 				this.#report({
 					event: "machine-standby-claimed",
+					mode: "stopped",
 					standbyName: entry.name,
 					instanceName: request.name,
 					imageFingerprint: fingerprint,
@@ -191,10 +328,18 @@ export class CompanyMachineStandbyPool {
 		const removed: string[] = [];
 		for (const inst of instances) {
 			signal.throwIfAborted();
-			if (!inst.name.startsWith(MACHINE_STANDBY_VM_PREFIX)) continue;
+			const isStandby =
+				inst.name.startsWith(MACHINE_STANDBY_VM_PREFIX) ||
+				(MACHINE_WARM_STANDBY_VM_NAME.test(inst.name) &&
+					inst.config["user.qorpera.schema"] === MACHINE_STANDBY_SCHEMA);
+			if (!isStandby) continue;
 			if (this.#ownedNames.has(inst.name)) continue;
 			await this.#destroyStandbyVm(inst.name);
 			removed.push(inst.name);
+		}
+		if (this.#syncStandbys) {
+			const liveIds = this.#ready.flatMap((entry) => (entry.placementId ? [entry.placementId] : []));
+			await this.#syncStandbys(liveIds, signal);
 		}
 		return removed;
 	}
@@ -219,8 +364,21 @@ export class CompanyMachineStandbyPool {
 			handle.controller.abort(new Error("MACHINE_STANDBY_POOL_CLOSED"));
 		}
 		await Promise.all([...this.#provisions].map((h) => h.done.catch(() => undefined)));
-		const toDelete = this.#ready.splice(0).map((entry) => entry.name);
-		await Promise.all(toDelete.map((name) => this.#destroyStandbyVm(name)));
+		const readyEntries = this.#ready.splice(0);
+		if (this.#syncStandbys) {
+			await this.#syncStandbys([], AbortSignal.timeout(this.#cleanupTimeoutMs)).catch(() => undefined);
+		} else if (this.#unregisterStandby) {
+			await Promise.all(
+				readyEntries
+					.filter((entry) => entry.placementId !== undefined)
+					.map((entry) =>
+						this.#unregisterStandby!(entry.placementId!, AbortSignal.timeout(this.#cleanupTimeoutMs)).catch(
+							() => undefined,
+						),
+					),
+			);
+		}
+		await Promise.all(readyEntries.map((entry) => this.#destroyStandbyVm(entry.name)));
 		await Promise.all([...this.#destroyTasks].map((p) => p.catch(() => undefined)));
 	}
 
@@ -231,20 +389,24 @@ export class CompanyMachineStandbyPool {
 	#ensureReplenished(): void {
 		if (this.#closed || this.#standbyPoolSize === 0) return;
 		if (this.#retryTimer) return;
-		while (this.#provisions.size < MACHINE_STANDBY_CONCURRENCY && this.#totalAllocated() < this.#standbyPoolSize) {
+		const concurrency = this.#warm ? 1 : MACHINE_STANDBY_CONCURRENCY;
+		while (this.#provisions.size < concurrency && this.#totalAllocated() < this.#standbyPoolSize) {
 			this.#launchProvision();
 		}
 	}
 
 	#launchProvision(): void {
-		const name = `${MACHINE_STANDBY_VM_PREFIX}${randomBytes(12).toString("hex")}`;
+		const placementId = this.#warm ? randomUUID() : undefined;
+		const name = placementId
+			? lxdCompanyMachineName(placementId)
+			: `${MACHINE_STANDBY_VM_PREFIX}${randomBytes(12).toString("hex")}`;
 		const controller = new AbortController();
 		const onShutdown = () => controller.abort(this.#shutdown.signal.reason ?? new Error("STANDBY_SHUTDOWN"));
 		this.#shutdown.signal.addEventListener("abort", onShutdown, { once: true });
 		this.#ownedNames.add(name);
 
 		const handle: ProvisionHandle = { name, controller, done: Promise.resolve() };
-		const task = this.#provisionOne(name, controller.signal)
+		const task = this.#provisionOne(name, placementId, controller.signal)
 			.then((entry) => {
 				if (
 					entry &&
@@ -253,8 +415,17 @@ export class CompanyMachineStandbyPool {
 				) {
 					this.#failures = 0;
 					this.#ready.push(entry);
-					this.#report({ event: "machine-standby-ready", standbyName: entry.name });
+					this.#report({
+						event: "machine-standby-ready",
+						mode: entry.warm ? "warm" : "stopped",
+						standbyName: entry.name,
+					});
 				} else if (entry) {
+					if (entry.placementId && this.#unregisterStandby) {
+						void this.#unregisterStandby(entry.placementId, AbortSignal.timeout(this.#cleanupTimeoutMs)).catch(
+							() => undefined,
+						);
+					}
 					this.#trackDestroy(this.#destroyStandbyVm(entry.name));
 				}
 			})
@@ -285,8 +456,44 @@ export class CompanyMachineStandbyPool {
 		this.#provisions.add(handle);
 	}
 
-	async #provisionOne(name: string, signal: AbortSignal): Promise<StandbyEntry | null> {
+	async #waitForWarmBoot(name: string, signal: AbortSignal): Promise<void> {
+		if (!this.#lxd.execInstance) return;
+		const deadline = Date.now() + this.#warmBootTimeoutMs;
+		while (Date.now() < deadline) {
+			signal.throwIfAborted();
+			try {
+				await this.#lxd.execInstance(this.#policy.project, name, [...WARM_BASIC_CHECK], signal, 5);
+				return;
+			} catch {
+				signal.throwIfAborted();
+				await delay(this.#warmBootPollMs, undefined, { signal });
+			}
+		}
+		throw new Error("MACHINE_STANDBY_WARM_BOOT_TIMEOUT");
+	}
+
+	async #waitForIpv4(name: string, signal: AbortSignal): Promise<void> {
+		if (!this.#lxd.execInstance) return;
+		const deadline = Date.now() + this.#warmIpv4TimeoutMs;
+		while (Date.now() < deadline) {
+			signal.throwIfAborted();
+			try {
+				await this.#lxd.execInstance(this.#policy.project, name, [...WARM_IPV4_CHECK], signal, 2);
+				return;
+			} catch {
+				signal.throwIfAborted();
+				await delay(WARM_IPV4_POLL_MS, undefined, { signal });
+			}
+		}
+	}
+
+	async #provisionOne(
+		name: string,
+		placementId: string | undefined,
+		signal: AbortSignal,
+	): Promise<StandbyEntry | null> {
 		let created = false;
+		let registered = false;
 		try {
 			if (
 				this.#lxd.hasImage &&
@@ -306,6 +513,7 @@ export class CompanyMachineStandbyPool {
 						...CODING_MACHINE_BASE_CONFIG,
 						"limits.cpu": String(this.#policy.cpus),
 						"limits.memory": String(this.#policy.memoryBytes),
+						"raw.qemu.conf": COMPANY_MACHINE_QEMU_CONF,
 						"user.qorpera.schema": MACHINE_STANDBY_SCHEMA,
 						"user.qorpera.standby_image": this.#policy.imageFingerprint,
 					},
@@ -321,8 +529,29 @@ export class CompanyMachineStandbyPool {
 				signal,
 			);
 			signal.throwIfAborted();
+			if (this.#warm && placementId) {
+				await this.#lxd.setInstancePower(this.#policy.project, name, "start", signal);
+				await this.#waitForWarmBoot(name, signal);
+				await this.#lxd.setInstancePower(this.#policy.project, name, "freeze", signal);
+				signal.throwIfAborted();
+				if (this.#registerStandby) {
+					await this.#registerStandby(
+						{
+							placementId,
+							imageFingerprint: this.#policy.imageFingerprint,
+							cpus: this.#policy.cpus,
+							memoryBytes: this.#policy.memoryBytes,
+							rootDiskBytes: this.#policy.rootDiskBytes,
+						},
+						signal,
+					);
+					registered = true;
+				}
+			}
 			return {
 				name,
+				...(placementId ? { placementId } : {}),
+				warm: this.#warm,
 				imageFingerprint: this.#policy.imageFingerprint,
 				storagePool: this.#policy.storagePool,
 				cpus: this.#policy.cpus,
@@ -331,6 +560,11 @@ export class CompanyMachineStandbyPool {
 				createdAt: Date.now(),
 			};
 		} catch (error) {
+			if (registered && placementId && this.#unregisterStandby) {
+				await this.#unregisterStandby(placementId, AbortSignal.timeout(this.#cleanupTimeoutMs)).catch(
+					() => undefined,
+				);
+			}
 			if (created) await this.#destroyStandbyVm(name);
 			else this.#ownedNames.delete(name);
 			throw error;
@@ -342,7 +576,12 @@ export class CompanyMachineStandbyPool {
 		try {
 			const existing = await this.#lxd.getInstance(this.#policy.project, name, cleanupSignal);
 			if (!existing) return true;
-			if (existing.status === "Running" || existing.statusCode === 103) {
+			if (
+				existing.status === "Running" ||
+				existing.status === "Frozen" ||
+				existing.statusCode === 103 ||
+				existing.statusCode === 110
+			) {
 				await this.#lxd.setInstancePower(this.#policy.project, name, "stop", cleanupSignal);
 			}
 			await this.#lxd.deleteInstance(this.#policy.project, name, cleanupSignal);
