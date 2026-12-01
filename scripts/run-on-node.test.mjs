@@ -2350,14 +2350,23 @@ test("a runner's stale temp file or folder goes; a fresh one, another owner's, a
 		tidy({ idleMinutes: 0, sudo: "/nonexistent/sudo " });
 		assert.deepEqual(readdirSync(tmp).sort(), ["left by a run", "left.log"]);
 		assert.equal(spawnSync("mkfifo", [join(tmp, "pipe")]).status, 0);
+		mkdirSync(join(tmp, "locked", "inner"), { recursive: true });
+		chmodSync(join(tmp, "locked", "inner"), 0o000);
+		const kept = process.getuid() === 0 ? ["pipe"] : ["locked", "pipe"];
 		tidy({ idleMinutes: 0 });
-		assert.deepEqual(readdirSync(tmp), ["pipe"]);
+		assert.deepEqual(readdirSync(tmp).sort(), kept);
 		assert.deepEqual(readdirSync(root).sort(), ["precious", "stamp", "tmp"]);
 		rmSync(join(tmp, "pipe"));
+		if (kept.includes("locked")) {
+			chmodSync(join(tmp, "locked", "inner"), 0o755);
+			tidy({ idleMinutes: 0 });
+			assert.deepEqual(readdirSync(tmp), []);
+		}
 		writeFileSync(join(tmp, "new.log"), "x");
 		spawnSync("bash", ["-c", tmpTidyLine({ tmp, owners: [me], idleMinutes: 0, sudo: "", stamp })]);
 		assert.deepEqual(readdirSync(tmp), ["new.log"]);
 	} finally {
+		if (existsSync(join(root, "tmp", "locked", "inner"))) chmodSync(join(root, "tmp", "locked", "inner"), 0o755);
 		rmSync(root, { recursive: true, force: true });
 	}
 });
