@@ -6213,6 +6213,7 @@ describe("a run of a repository's checks in the session's machine (own code stor
 			BUN_INSTALL_CACHE_DIR: "/var/cache/qorpera-packages/bun",
 			TURBO_CACHE_DIR: "/var/cache/qorpera-packages/turbo",
 			SCCACHE_DIR: "/var/cache/qorpera-packages/sccache",
+			NODE_COMPILE_CACHE: "/var/cache/qorpera-packages/node-compile-cache",
 		});
 		const company = Object.fromEntries(
 			Object.keys(CODING_PACKAGE_CACHE_ENVIRONMENT).map((name) => [name, `/company/value/of/${name}`]),

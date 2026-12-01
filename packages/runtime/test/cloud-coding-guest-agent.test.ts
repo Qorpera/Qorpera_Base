@@ -1173,6 +1173,7 @@ describe("the machine's package caches (own code storage, step 6)", () => {
 				{ folder: "bun", variables: ["BUN_INSTALL_CACHE_DIR"], settings: {}, trees: ["*"] },
 				{ folder: "turbo", variables: ["TURBO_CACHE_DIR"], settings: {}, trees: [] },
 				{ folder: "sccache", variables: ["SCCACHE_DIR"], settings: {}, trees: [] },
+				{ folder: "node-compile-cache", variables: ["NODE_COMPILE_CACHE"], settings: {}, trees: [] },
 			],
 		});
 		const acl = "group:qorpera-coding:rwx,default:group:qorpera-coding:rwx";
@@ -1193,6 +1194,7 @@ describe("the machine's package caches (own code storage, step 6)", () => {
 					"/bun",
 					"/turbo",
 					"/sccache",
+					"/node-compile-cache",
 				].flatMap((folder) => [
 					`d /var/cache/qorpera-packages${folder} 2775 root qorpera-coding 30d`,
 					`a /var/cache/qorpera-packages${folder} - - - - ${acl}`,
@@ -2839,5 +2841,75 @@ describe("batched status-all, cgroup isolation, lock-free network reuse, and end
 			schema: "qorpera.coding-guest-status/v2",
 			workerId,
 		});
+	});
+
+	it("dispatches the native C relay when executable, falls back when absent, and excludes native relay from /proc IO", async () => {
+		const m = await machine();
+		const workerId = await mounted(m);
+		const s = sessionAt(m, workerId);
+		const nativeRelay = join(m.root, "qorpera-coding-relay");
+		await writeFile(nativeRelay, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+		m.ports.relayBinary = nativeRelay;
+		m.state.command = "hold";
+
+		const cmdNative = randomUUID();
+		const xNative = commandAt(m, workerId, cmdNative);
+		expect((await call(m, "run", runRequest(m, workerId, cmdNative, "echo ok"))).line).toMatchObject({
+			commandId: cmdNative,
+			state: "running",
+		});
+		const runNativeArgs = m.calls.find(([tool]) => tool === "systemd-run") ?? [];
+		expect(runNativeArgs.slice(-3)).toEqual([nativeRelay, s.w, xNative.c]);
+		expect(runNativeArgs).not.toContain("/usr/bin/env");
+		expect(runNativeArgs).not.toContain(CODING_GUEST.node);
+
+		m.calls.length = 0;
+		await rm(nativeRelay);
+		const cmdFallback = randomUUID();
+		const xFallback = commandAt(m, workerId, cmdFallback);
+		expect((await call(m, "run", runRequest(m, workerId, cmdFallback, "echo ok"))).line).toMatchObject({
+			commandId: cmdFallback,
+			state: "running",
+		});
+		const runFallbackArgs = m.calls.find(([tool]) => tool === "systemd-run") ?? [];
+		expect(runFallbackArgs.slice(-5)).toEqual([CODING_GUEST.node, CODING_GUEST.agent, "relay", s.w, xFallback.c]);
+
+		const group = `qorpera.slice/qorpera-coding.slice/${s.slice}/${xNative.unit}`;
+		await mkdir(join(m.root, "proc", "701"), { recursive: true });
+		await writeFile(join(m.root, "proc", "701", "cgroup"), `0::/${group}\n`);
+		await writeFile(join(m.root, "proc", "701", "cmdline"), `${nativeRelay}\0${s.w}\0${xNative.c}\0`);
+		await writeFile(join(m.root, "proc", "701", "io"), "rchar: 500000\nwchar: 500000\n");
+		await mkdir(join(m.root, "proc", "702"), { recursive: true });
+		await writeFile(join(m.root, "proc", "702", "cgroup"), `0::/${group}\n`);
+		await writeFile(join(m.root, "proc", "702", "cmdline"), "/bin/bash\0-c\0echo ok\0");
+		await writeFile(join(m.root, "proc", "702", "io"), "rchar: 400\nwchar: 200\n");
+		expect((await call(m, "status", sessionRequest(workerId))).line.usage.ioBytes).toBe(600);
+	});
+
+	it("observes running commands directly from cgroup.procs without calling systemctl show until exited", async () => {
+		const m = await machine();
+		const workerId = await mounted(m);
+		const s = sessionAt(m, workerId);
+		m.state.command = "hold";
+		const commandId = randomUUID();
+		const x = commandAt(m, workerId, commandId);
+		await call(m, "run", runRequest(m, workerId, commandId, "sleep 30"));
+
+		const unitCgroup = join(m.root, "cgroup", "qorpera.slice", "qorpera-coding.slice", s.slice, x.unit);
+		await mkdir(unitCgroup, { recursive: true });
+		await writeFile(join(unitCgroup, "cgroup.procs"), "4242\n");
+		m.calls.length = 0;
+
+		const liveOutput = await call(m, "output", outputRequest(workerId, commandId, 0));
+		expect(liveOutput.line).toMatchObject({ state: "running", exit: null, end: 0 });
+		expect(m.calls).toEqual([]);
+
+		await writeFile(join(unitCgroup, "cgroup.procs"), "");
+		await writeFile(join(x.output, "exit.json"), EXIT_0);
+		m.units.set(x.unit, { ...INACTIVE });
+
+		const doneOutput = await call(m, "output", outputRequest(workerId, commandId, 0));
+		expect(doneOutput.line).toMatchObject({ state: "exited", exit: { code: 0, signal: null }, end: 0 });
+		expect(m.calls).toEqual([show(x.unit), ["systemctl", "reset-failed", x.unit]]);
 	});
 });
