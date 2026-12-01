@@ -703,6 +703,12 @@ export const CLOUD_PHONE_CALL_TERMS_REASON =
 export const CLOUD_PHONE_CALL_CONFIRM_REASON =
 	"Every outbound phone call requires explicit member confirmation before dialing.";
 
+export function cloudActionReviewArgumentSha256(argumentSha256: string, identity: string | undefined): string {
+	return identity === undefined
+		? argumentSha256
+		: createHash("sha256").update(`${argumentSha256}\n${identity}`).digest("hex");
+}
+
 export function phoneCallCheck(
 	call: Pick<CloudActionCall, "tool" | "parsed">,
 	verdict: CloudActionVerdict,
@@ -2178,10 +2184,7 @@ export class CloudActionReviewGate {
 		const effect = cloudActionEffect(call.tool, call.parsed, this.#connectorEffects, this.#offlineShells);
 		if (effect === "read" || effect === "internal") return { run: true };
 		const files = call.tool.reviewIdentity?.(call.parsed);
-		const argumentSha256 =
-			files === undefined
-				? call.argumentSha256
-				: createHash("sha256").update(`${call.argumentSha256}\n${files}`).digest("hex");
+		const argumentSha256 = cloudActionReviewArgumentSha256(call.argumentSha256, files);
 		const begin = object(
 			await this.#control.call(
 				"qorpera_begin_action_review",

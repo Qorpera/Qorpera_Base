@@ -18,6 +18,7 @@ import {
 	parsePhoneCallRecord,
 	XAI_PHONE_VOICES,
 } from "@qorpera/contracts";
+import { cloudActionReviewArgumentSha256 } from "./cloud-action-review.ts";
 import type { CloudCompanyPathControl } from "./cloud-company-path-gateway.ts";
 import {
 	type CloudNativeToolBinding,
@@ -171,6 +172,7 @@ export function cloudPhoneTools(
 	const pollIntervalMs = Math.max(50, options.pollIntervalMs ?? DEFAULT_POLL_MS);
 	const allowlist = options.allowlist ?? process.env.QORPERA_PHONE_ALLOWLIST ?? "*";
 	const defaultProvider = defaultVoiceProviderFromEnv(options.defaultVoiceProvider);
+	let pendingTermsUserId: string | undefined;
 
 	async function pollUntilEnded(
 		call: PhoneCallRecord,
@@ -360,7 +362,15 @@ export function cloudPhoneTools(
 			assertContext(context, identity);
 			const args = parsed as unknown as ParsedPlacePhoneCall;
 			const termsRaw = await cloudToolRequest(
-				(requestSignal) => control.call("qorpera_check_phone_call_terms", { p_binding: admitted }, requestSignal),
+				(requestSignal) =>
+					control.call(
+						"qorpera_check_phone_call_terms",
+						{
+							p_binding: admitted,
+							...(pendingTermsUserId ? { p_user_id: pendingTermsUserId } : {}),
+						},
+						requestSignal,
+					),
 				context.signal,
 			);
 			const terms = isRecord(termsRaw) ? termsRaw : {};
@@ -397,6 +407,7 @@ export function cloudPhoneTools(
 						),
 					context.signal,
 				);
+				pendingTermsUserId = undefined;
 				return {
 					kind: "text",
 					value: cloudToolJsonText({
@@ -408,6 +419,10 @@ export function cloudPhoneTools(
 					}),
 				};
 			}
+			const reviewArgumentSha256 = cloudActionReviewArgumentSha256(
+				context.argumentSha256,
+				placePhoneCall.reviewIdentity?.(value),
+			);
 			const placedRaw = await cloudToolRequest(
 				(requestSignal) =>
 					control.call(
@@ -417,7 +432,7 @@ export function cloudPhoneTools(
 							p_call_id: args.operationKey,
 							p_review_id: context.actionReviewId,
 							p_request: {
-								argumentSha256: context.argumentSha256,
+								argumentSha256: reviewArgumentSha256,
 								toE164: args.toE164,
 								toDisplay: args.toDisplay,
 								...(args.calleeName ? { calleeName: args.calleeName } : {}),
@@ -435,7 +450,20 @@ export function cloudPhoneTools(
 			);
 			const placed = isRecord(placedRaw) ? placedRaw : {};
 			if (placed.status === "terms_required") {
-				throw new CloudToolRefusal("Phone calling terms must be accepted first; call place_phone_call again");
+				pendingTermsUserId =
+					typeof placed.approverUserId === "string" && isUuid(placed.approverUserId)
+						? placed.approverUserId
+						: undefined;
+				return {
+					kind: "text",
+					value: cloudToolJsonText({
+						schema: "qorpera.phone-call-terms-required/v1",
+						status: "terms_required",
+						termsVersion: PHONE_CALL_TERMS_VERSION,
+						message:
+							"The approving member must accept phone calling terms before dialing. Call place_phone_call again with the exact same arguments to show the terms card.",
+					}),
+				};
 			}
 			const initialCall = parsePhoneCallRecord(placed.call);
 			if (!initialCall) throw new Error("Phone call response is invalid");

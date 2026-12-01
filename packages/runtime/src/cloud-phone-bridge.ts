@@ -596,6 +596,9 @@ export class PhoneCallBridgeServer {
 		let verifiedCall: VerifiedPhoneCallStream | null = null;
 		let voiceSession: PhoneCallVoiceSession | null = null;
 		let controlTimer: ReturnType<typeof setInterval> | undefined;
+		let dtmfSeq = 0;
+		let activeDtmfMark: string | null = null;
+		let dtmfMarkTimer: ReturnType<typeof setTimeout> | undefined;
 		let ended = false;
 		let disposed = false;
 
@@ -607,6 +610,11 @@ export class PhoneCallBridgeServer {
 				clearInterval(controlTimer);
 				controlTimer = undefined;
 			}
+			if (dtmfMarkTimer) {
+				clearTimeout(dtmfMarkTimer);
+				dtmfMarkTimer = undefined;
+			}
+			activeDtmfMark = null;
 			voiceSession?.close();
 			voiceSession = null;
 			twilioWs?.close(1000);
@@ -647,6 +655,16 @@ export class PhoneCallBridgeServer {
 						}
 						const ulaw = synthesizeDtmfMuLaw(keys);
 						if (ulaw.byteLength === 0) return { ok: false, error: "Invalid DTMF digits" };
+						const markName = `dtmf:${++dtmfSeq}:${keys}`;
+						activeDtmfMark = markName;
+						if (dtmfMarkTimer) clearTimeout(dtmfMarkTimer);
+						dtmfMarkTimer = setTimeout(
+							() => {
+								if (activeDtmfMark === markName) activeDtmfMark = null;
+								dtmfMarkTimer = undefined;
+							},
+							Math.ceil(ulaw.byteLength / 8) + 2_000,
+						);
 						twilioWs.send(JSON.stringify({ event: "clear", streamSid }));
 						const frameBytes = 160;
 						for (let offset = 0; offset < ulaw.byteLength; offset += frameBytes) {
@@ -659,9 +677,16 @@ export class PhoneCallBridgeServer {
 								}),
 							);
 						}
-						twilioWs.send(JSON.stringify({ event: "mark", streamSid, mark: { name: `dtmf:${keys}` } }));
+						twilioWs.send(JSON.stringify({ event: "mark", streamSid, mark: { name: markName } }));
 					}
 				} catch (error) {
+					if (activeDtmfMark) {
+						activeDtmfMark = null;
+						if (dtmfMarkTimer) {
+							clearTimeout(dtmfMarkTimer);
+							dtmfMarkTimer = undefined;
+						}
+					}
 					return { ok: false, error: error instanceof Error ? error.message : "Failed to send DTMF tones" };
 				}
 				await this.#store.appendEvent({
@@ -778,7 +803,7 @@ export class PhoneCallBridgeServer {
 						twilioWs.send(JSON.stringify({ event: "media", streamSid, media: { payload } }));
 					},
 					onBargeIn: () => {
-						if (!streamSid || !twilioWs || twilioWs.closed) return;
+						if (!streamSid || !twilioWs || twilioWs.closed || activeDtmfMark) return;
 						twilioWs.send(JSON.stringify({ event: "clear", streamSid }));
 					},
 					onTranscript: (speaker, text) => {
@@ -879,6 +904,16 @@ export class PhoneCallBridgeServer {
 				}
 				if (event === "media" && isRecord(msg.media) && typeof msg.media.payload === "string") {
 					voiceSession?.appendAudio(msg.media.payload);
+					return;
+				}
+				if (event === "mark" && isRecord(msg.mark) && typeof msg.mark.name === "string") {
+					if (msg.mark.name === activeDtmfMark) {
+						activeDtmfMark = null;
+						if (dtmfMarkTimer) {
+							clearTimeout(dtmfMarkTimer);
+							dtmfMarkTimer = undefined;
+						}
+					}
 					return;
 				}
 				if (event === "stop") {

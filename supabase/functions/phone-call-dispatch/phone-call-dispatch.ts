@@ -176,9 +176,13 @@ export async function handlePhoneCallDispatch(
 				}
 				summary.controlsHandled += 1;
 			}
-		} catch {
+		} catch (error) {
 			if (ctrl.control === "hang_up") {
-				await store.requeueControl(ctrl.callId, "hang_up").catch(() => undefined);
+				if (error instanceof TwilioApiError && error.retryable) {
+					await store.requeueControl(ctrl.callId, "hang_up").catch(() => undefined);
+				} else {
+					await store.updateStatusEnded(ctrl.callId, "user_hangup").catch(() => undefined);
+				}
 			} else if (ctrl.control === "transfer") {
 				await store.updateTransferFailed(ctrl.callId).catch(() => undefined);
 			} else if (ctrl.control === "retry_recording") {

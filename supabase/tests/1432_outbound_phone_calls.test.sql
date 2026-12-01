@@ -238,8 +238,29 @@ begin
 	perform pg_temp.pc_assert(jsonb_array_length(v_controls) = 1 and v_controls #>> '{0,control}' = 'hang_up', 'dispatch claims dialing hang_up control');
 	v_res := pg_temp.pc_call('bridge', format('public.qorpera_requeue_phone_call_control(%L::uuid, ''hang_up'', null, null)', v_private_call_id));
 	perform pg_temp.pc_assert((v_res ->> 'requeued')::boolean = true, 'failed dialing hang_up requeued');
+	perform pg_temp.pc_assert(
+		(select pending_control_not_before > clock_timestamp() from public.qorpera_phone_calls where call_id = v_private_call_id),
+		'requeued hang_up sets backoff not_before'
+	);
 	v_controls := pg_temp.pc_call('bridge', 'public.qorpera_claim_phone_call_controls(10)');
-	perform pg_temp.pc_assert(jsonb_array_length(v_controls) = 1 and v_controls #>> '{0,control}' = 'hang_up', 'requeued hang_up claimed again');
+	perform pg_temp.pc_assert(jsonb_array_length(v_controls) = 0, 'claim respects requeued control backoff');
+	update public.qorpera_phone_calls set pending_control_not_before = clock_timestamp() - interval '1 second' where call_id = v_private_call_id;
+	v_controls := pg_temp.pc_call('bridge', 'public.qorpera_claim_phone_call_controls(10)');
+	perform pg_temp.pc_assert(jsonb_array_length(v_controls) = 1 and v_controls #>> '{0,control}' = 'hang_up', 'requeued hang_up claimed after backoff (attempt 2)');
+	v_res := pg_temp.pc_call('bridge', format('public.qorpera_requeue_phone_call_control(%L::uuid, ''hang_up'', null, null)', v_private_call_id));
+	perform pg_temp.pc_assert((v_res ->> 'requeued')::boolean = true, 'attempt 2 hang_up requeued');
+	update public.qorpera_phone_calls set pending_control_not_before = clock_timestamp() - interval '1 second' where call_id = v_private_call_id;
+	v_controls := pg_temp.pc_call('bridge', 'public.qorpera_claim_phone_call_controls(10)');
+	perform pg_temp.pc_assert(jsonb_array_length(v_controls) = 1 and v_controls #>> '{0,control}' = 'hang_up', 'requeued hang_up claimed after backoff (attempt 3)');
+	v_res := pg_temp.pc_call('bridge', format('public.qorpera_requeue_phone_call_control(%L::uuid, ''hang_up'', null, null)', v_private_call_id));
+	perform pg_temp.pc_assert(
+		(v_res ->> 'requeued')::boolean = false and (v_res ->> 'ended')::boolean = true,
+		'hang_up requeue caps at 3 attempts and ends call'
+	);
+	perform pg_temp.pc_assert(
+		(select status = 'ended' and end_reason = 'user_hangup' from public.qorpera_phone_calls where call_id = v_private_call_id),
+		'capped hang_up finalized call locally'
+	);
 
 	insert into public.qorpera_phone_calls (
 		call_id, profile_id, session_id, call_idempotency_key, agent_name, requested_by_user_id,

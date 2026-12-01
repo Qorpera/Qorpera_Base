@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { cloudActionEffect, describeCloudAction, phoneCallCheck } from "../src/cloud-action-review.ts";
+import {
+	cloudActionEffect,
+	cloudActionReviewArgumentSha256,
+	describeCloudAction,
+	phoneCallCheck,
+} from "../src/cloud-action-review.ts";
 import type { CloudCompanyPathControl, CloudCompanyPathRpc } from "../src/cloud-company-path-gateway.ts";
 import { CloudToolArgumentRefusal, CloudToolRefusal } from "../src/cloud-native-tool-boundary.ts";
 import { cloudPhoneTools } from "../src/cloud-phone-tools.ts";
@@ -191,6 +196,12 @@ describe("cloudPhoneTools", () => {
 		expect(placedJson.outcome).toBe("answered");
 		expect(placedJson.stillActive).toBe(false);
 		expect(getPollCount).toBe(2);
+		const placeRpcArgs = calls.find((entry) => entry.method === "qorpera_place_phone_call")?.args as {
+			p_request?: { argumentSha256?: string };
+		};
+		expect(placeRpcArgs.p_request?.argumentSha256).toBe(
+			cloudActionReviewArgumentSha256(baseCtx.argumentSha256, "phone-call-confirm:call-1"),
+		);
 
 		expect(cloudActionEffect(place, prepared2)).toBe("external");
 		expect(cloudActionEffect(read, { callId: CALL_ID, waitSeconds: 0 })).toBe("read");
@@ -207,5 +218,73 @@ describe("cloudPhoneTools", () => {
 			"qorpera_get_phone_call",
 			"qorpera_get_phone_call",
 		]);
+	});
+
+	it("recovers cleanly when a different approver has not yet accepted phone calling terms", async () => {
+		const approverId = "77777777-7777-4777-8777-777777777777";
+		const termChecks: Array<string | undefined> = [];
+		let approverAccepted = false;
+
+		const control: CloudCompanyPathControl = {
+			async call(method, args) {
+				if (method === "qorpera_check_phone_call_terms") {
+					const userId = typeof args.p_user_id === "string" ? args.p_user_id : undefined;
+					termChecks.push(userId);
+					return {
+						termsAccepted: userId === approverId ? approverAccepted : true,
+						hasTransferNumber: true,
+						transferToDisplay: "+45 12 34 56 78",
+					};
+				}
+				if (method === "qorpera_record_phone_call_terms_acceptance") {
+					approverAccepted = true;
+					return { accepted: true, termsVersion: "2026-12-01" };
+				}
+				if (method === "qorpera_place_phone_call") {
+					if (!approverAccepted) {
+						return { status: "terms_required", termsVersion: "2026-12-01", approverUserId: approverId };
+					}
+					return { status: "ok", call: makeCallRecord("ended") };
+				}
+				throw new Error(`Unexpected RPC ${method}`);
+			},
+		};
+
+		const [place] = cloudPhoneTools(BINDING, IDENTITY, control, { pollIntervalMs: 50 });
+		const ac = new AbortController();
+		const baseCtx = {
+			companyId: COMPANY_ID,
+			runId: RUN_ID,
+			callId: "tool-call-split",
+			argumentSha256: "b".repeat(64),
+			signal: ac.signal,
+			identity: IDENTITY,
+			actionReviewId: REVIEW_ID,
+		};
+
+		const parsed = place.parseArguments({
+			operationKey: "call-split-1",
+			to: "+14155550199",
+			calleeName: "Acme Bakery",
+			purpose: "Confirm pickup",
+			instructions: "Ask when order 42 is ready",
+			waitSeconds: 0,
+		});
+
+		const preparedCall1 = await place.prepare!(parsed, baseCtx);
+		expect(place.reviewIdentity!(preparedCall1)).toBe("phone-call-confirm:call-split-1");
+		const firstAttempt = await place.execute(preparedCall1, baseCtx);
+		expect(JSON.parse(firstAttempt.value as string).status).toBe("terms_required");
+
+		const preparedTerms = await place.prepare!(parsed, baseCtx);
+		expect(place.reviewIdentity!(preparedTerms)).toBe("phone-call-terms:2026-12-01");
+		const termsResult = await place.execute(preparedTerms, baseCtx);
+		expect(JSON.parse(termsResult.value as string).status).toBe("terms_accepted");
+
+		const preparedCall2 = await place.prepare!(parsed, baseCtx);
+		expect(place.reviewIdentity!(preparedCall2)).toBe("phone-call-confirm:call-split-1");
+		const finalResult = await place.execute(preparedCall2, baseCtx);
+		expect(JSON.parse(finalResult.value as string).status).toBe("ended");
+		expect(termChecks).toEqual([undefined, approverId, undefined]);
 	});
 });

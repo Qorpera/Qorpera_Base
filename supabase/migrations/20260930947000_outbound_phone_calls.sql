@@ -69,6 +69,8 @@ create table public.qorpera_phone_calls (
 	transfer_state text check (transfer_state is null or transfer_state in ('ringing', 'answered', 'failed')),
 	pending_control text check (pending_control is null or pending_control in ('hang_up', 'transfer', 'retry_recording')),
 	pending_control_requested_at timestamptz,
+	pending_control_not_before timestamptz,
+	pending_control_attempts integer not null default 0 check (pending_control_attempts >= 0),
 	pending_control_target_e164 text check (pending_control_target_e164 is null or pending_control_target_e164 ~ '^\+[1-9][0-9]{6,14}$'),
 	pending_control_target_name text check (pending_control_target_name is null or char_length(pending_control_target_name) <= 160),
 	recording_status text check (recording_status is null or recording_status in ('processing', 'ready', 'unavailable', 'failed')),
@@ -259,6 +261,7 @@ create trigger qorpera_phone_call_dispatch_control_kick
 	after update of pending_control on public.qorpera_phone_calls
 	for each row when (
 		new.pending_control is not null
+		and new.pending_control_not_before is null
 		and (new.status in ('queued', 'dialing') or new.pending_control = 'retry_recording')
 	)
 	execute function public.qorpera_phone_call_dispatch_kick();
@@ -585,8 +588,10 @@ begin
 			return jsonb_build_object('accepted', false, 'call', public.qorpera_phone_call_json(v_call));
 		end if;
 		update public.qorpera_phone_calls
-		set pending_control = 'hang_up',
-			pending_control_requested_at = clock_timestamp(),
+		set pending_control = case when status = 'queued' then null else 'hang_up' end,
+			pending_control_requested_at = case when status = 'queued' then null else clock_timestamp() end,
+			pending_control_not_before = null,
+			pending_control_attempts = 0,
 			status = case when status = 'queued' then 'ended' else status end,
 			outcome = case when status = 'queued' then 'failed' else outcome end,
 			end_reason = case when status = 'queued' then 'user_hangup' else end_reason end,
@@ -615,6 +620,8 @@ begin
 		update public.qorpera_phone_calls
 		set pending_control = 'transfer',
 			pending_control_requested_at = clock_timestamp(),
+			pending_control_not_before = null,
+			pending_control_attempts = 0,
 			pending_control_target_e164 = v_target_e164,
 			pending_control_target_name = v_target_name,
 			transfer_to_e164 = v_target_e164,
@@ -632,6 +639,8 @@ begin
 		update public.qorpera_phone_calls
 		set pending_control = 'retry_recording',
 			pending_control_requested_at = clock_timestamp(),
+			pending_control_not_before = null,
+			pending_control_attempts = 0,
 			recording_status = 'processing',
 			recording_since_at = clock_timestamp(),
 			updated_at = clock_timestamp()
@@ -799,7 +808,10 @@ end $$;
 revoke all on function public.qorpera_resolve_phone_call_context(uuid, text, text) from public, anon, service_role, qorpera_phone_bridge;
 grant execute on function public.qorpera_resolve_phone_call_context(uuid, text, text) to authenticated;
 
-create function public.qorpera_check_phone_call_terms(p_binding jsonb)
+create function public.qorpera_check_phone_call_terms(
+	p_binding jsonb,
+	p_user_id uuid default null
+)
 returns jsonb
 language plpgsql
 security definer
@@ -807,39 +819,53 @@ set search_path = ''
 as $$
 declare
 	v_run public.qorpera_execution_runs%rowtype;
-	v_row public.qorpera_member_phone_settings%rowtype;
-	v_member_id uuid;
-	v_terms_accepted boolean := false;
+	v_terms_row public.qorpera_member_phone_settings%rowtype;
+	v_transfer_row public.qorpera_member_phone_settings%rowtype;
+	v_terms_user_id uuid;
+	v_terms_accepted boolean := true;
 begin
 	v_run := public.qorpera_native_tool_locked_run(p_binding);
-	v_member_id := coalesce(v_run.requested_by_user_id, v_run.created_by_user_id);
-	select * into v_row from public.qorpera_member_phone_settings where user_id = v_member_id;
-	v_terms_accepted := v_row.terms_accepted_at is not null and v_row.terms_version = '2026-12-01';
-	if not v_terms_accepted and v_run.requested_by_user_id is null then
-		select s.*
-		into v_row
-		from public.qorpera_action_reviews as r
-		join public.qorpera_member_phone_settings as s on s.user_id = r.answered_by_user_id
-		where r.profile_id = v_run.profile_id
-			and r.staff_agent_id = v_run.staff_agent_id
-			and r.tool_name = 'place_phone_call'
-			and r.action #>> '{details,phoneCallStage}' = 'terms'
-			and r.answer in ('allow_once', 'always_allow')
-			and s.terms_accepted_at is not null
-			and s.terms_version = '2026-12-01'
-		order by r.answered_at desc nulls last
-		limit 1;
-		v_terms_accepted := found;
+	if v_run.session_id is not null and exists (
+		select 1
+		from public.qorpera_action_reviews as review
+		where review.profile_id = v_run.profile_id
+			and review.staff_agent_id = v_run.staff_agent_id
+			and review.card_session_id = v_run.session_id
+			and review.tool_name = 'place_phone_call'
+			and review.action #>> '{details,phoneCallStage}' = 'terms'
+			and review.answer in ('allow_once', 'always_allow')
+			and review.consumed_at is null
+	) then
+		v_terms_accepted := false;
+	else
+		if p_user_id is not null then
+			if not exists (
+				select 1 from public.qorpera_profile_members
+				where profile_id = v_run.profile_id and user_id = p_user_id
+			) then
+				raise exception 'invalid member for phone call terms check' using errcode = '42501';
+			end if;
+			v_terms_user_id := p_user_id;
+		else
+			v_terms_user_id := v_run.requested_by_user_id;
+		end if;
+		if v_terms_user_id is not null then
+			select * into v_terms_row from public.qorpera_member_phone_settings where user_id = v_terms_user_id;
+			v_terms_accepted := v_terms_row.terms_accepted_at is not null and v_terms_row.terms_version = '2026-12-01';
+		end if;
+	end if;
+	if v_run.requested_by_user_id is not null then
+		select * into v_transfer_row from public.qorpera_member_phone_settings where user_id = v_run.requested_by_user_id;
 	end if;
 	return jsonb_build_object(
 		'termsAccepted', v_terms_accepted,
-		'termsVersion', v_row.terms_version,
-		'hasTransferNumber', v_row.phone_number is not null,
-		'transferToDisplay', public.qorpera_phone_format_display(v_row.phone_number)
+		'termsVersion', v_terms_row.terms_version,
+		'hasTransferNumber', v_transfer_row.phone_number is not null,
+		'transferToDisplay', public.qorpera_phone_format_display(v_transfer_row.phone_number)
 	);
 end $$;
-revoke all on function public.qorpera_check_phone_call_terms(jsonb) from public, anon, authenticated, qorpera_phone_bridge;
-grant execute on function public.qorpera_check_phone_call_terms(jsonb) to service_role;
+revoke all on function public.qorpera_check_phone_call_terms(jsonb, uuid) from public, anon, authenticated, qorpera_phone_bridge;
+grant execute on function public.qorpera_check_phone_call_terms(jsonb, uuid) to service_role;
 
 create function public.qorpera_record_phone_call_terms_acceptance(
 	p_binding jsonb,
@@ -910,6 +936,7 @@ declare
 	v_language text;
 	v_agent_name text;
 	v_member_id uuid;
+	v_transfer_user_id uuid;
 	v_transfer_number text;
 	v_transfer_name text;
 	v_now timestamptz := clock_timestamp();
@@ -959,7 +986,11 @@ begin
 	from public.qorpera_member_phone_settings
 	where user_id = v_review.answered_by_user_id;
 	if v_settings.terms_accepted_at is null or v_settings.terms_version is distinct from '2026-12-01' then
-		return jsonb_build_object('status', 'terms_required', 'termsVersion', '2026-12-01');
+		return jsonb_build_object(
+			'status', 'terms_required',
+			'termsVersion', '2026-12-01',
+			'approverUserId', v_review.answered_by_user_id
+		);
 	end if;
 	v_to_display := coalesce(nullif(btrim(coalesce(p_request ->> 'toDisplay', '')), ''), public.qorpera_phone_format_display(v_to_e164));
 	v_callee_name := nullif(btrim(coalesce(p_request ->> 'calleeName', '')), '');
@@ -982,10 +1013,17 @@ begin
 	from public.qorpera_profile_staff as staff
 	where staff.profile_id = v_run.profile_id and staff.staff_agent_id = v_run.staff_agent_id;
 	v_agent_name := coalesce(nullif(btrim(coalesce(v_agent_name, '')), ''), 'Agent');
-	v_transfer_number := v_settings.phone_number;
+	v_transfer_user_id := coalesce(v_run.requested_by_user_id, v_review.answered_by_user_id);
+	if v_transfer_user_id = v_review.answered_by_user_id then
+		v_transfer_number := v_settings.phone_number;
+	else
+		select settings.phone_number into v_transfer_number
+		from public.qorpera_member_phone_settings as settings
+		where settings.user_id = v_transfer_user_id;
+	end if;
 	select member.display_name into v_transfer_name
 	from public.qorpera_profile_members as member
-	where member.profile_id = v_run.profile_id and member.user_id = v_review.answered_by_user_id;
+	where member.profile_id = v_run.profile_id and member.user_id = v_transfer_user_id;
 	insert into public.qorpera_phone_calls (
 		profile_id, session_id, run_id, action_review_id, call_idempotency_key,
 		staff_agent_id, agent_name, requested_by_user_id, callee_kind, callee_name,
@@ -1621,6 +1659,7 @@ set search_path = ''
 as $$
 declare
 	v_limit integer := least(greatest(coalesce(p_limit, 20), 1), 50);
+	v_now timestamptz := clock_timestamp();
 	v_rows jsonb;
 begin
 	if session_user not in ('postgres', 'service_role', 'qorpera_phone_bridge')
@@ -1638,6 +1677,7 @@ begin
 			pending_control_target_name
 		from public.qorpera_phone_calls
 		where pending_control is not null
+			and (pending_control_not_before is null or pending_control_not_before <= v_now)
 			and (
 				status in ('queued', 'dialing')
 				or pending_control = 'retry_recording'
@@ -1650,9 +1690,11 @@ begin
 		update public.qorpera_phone_calls as call
 		set pending_control = null,
 			pending_control_requested_at = null,
+			pending_control_not_before = null,
+			pending_control_attempts = call.pending_control_attempts + 1,
 			pending_control_target_e164 = null,
 			pending_control_target_name = null,
-			updated_at = clock_timestamp()
+			updated_at = v_now
 		from claimed
 		where call.call_id = claimed.call_id
 		returning
@@ -1693,6 +1735,7 @@ set search_path = ''
 as $$
 declare
 	v_call public.qorpera_phone_calls%rowtype;
+	v_now timestamptz := clock_timestamp();
 begin
 	if session_user not in ('postgres', 'service_role', 'qorpera_phone_bridge')
 		and auth.role() is distinct from 'service_role' then
@@ -1701,17 +1744,36 @@ begin
 	if p_control not in ('hang_up', 'transfer', 'retry_recording') then
 		raise exception 'invalid phone call control' using errcode = '22023';
 	end if;
+	select * into v_call from public.qorpera_phone_calls where call_id = p_call_id for update;
+	if not found or v_call.pending_control is not null then
+		return jsonb_build_object('requeued', false);
+	end if;
+	if p_control <> 'retry_recording' and v_call.status = 'ended' then
+		return jsonb_build_object('requeued', false);
+	end if;
+	if v_call.pending_control_attempts >= 3 then
+		if p_control = 'hang_up' and v_call.status <> 'ended' then
+			update public.qorpera_phone_calls
+			set status = 'ended',
+				outcome = coalesce(outcome, 'failed'),
+				end_reason = coalesce(end_reason, 'user_hangup'),
+				ended_at = coalesce(ended_at, v_now),
+				duration_ms = coalesce(duration_ms, 0),
+				updated_at = v_now
+			where call_id = p_call_id;
+			return jsonb_build_object('requeued', false, 'ended', true);
+		end if;
+		return jsonb_build_object('requeued', false);
+	end if;
 	update public.qorpera_phone_calls
 	set pending_control = p_control,
-		pending_control_requested_at = clock_timestamp(),
+		pending_control_requested_at = v_now,
+		pending_control_not_before = v_now + (interval '15 seconds' * greatest(1, v_call.pending_control_attempts)),
 		pending_control_target_e164 = coalesce(p_target_e164, pending_control_target_e164),
 		pending_control_target_name = coalesce(p_target_name, pending_control_target_name),
-		updated_at = clock_timestamp()
-	where call_id = p_call_id
-		and pending_control is null
-		and (p_control = 'retry_recording' or status <> 'ended')
-	returning * into v_call;
-	return jsonb_build_object('requeued', found);
+		updated_at = v_now
+	where call_id = p_call_id;
+	return jsonb_build_object('requeued', true);
 end $$;
 revoke all on function public.qorpera_requeue_phone_call_control(uuid, text, text, text) from public, anon, authenticated;
 grant execute on function public.qorpera_requeue_phone_call_control(uuid, text, text, text) to service_role, qorpera_phone_bridge;

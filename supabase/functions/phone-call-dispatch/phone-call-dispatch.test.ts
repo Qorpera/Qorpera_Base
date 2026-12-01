@@ -206,10 +206,11 @@ describe("handlePhoneCallDispatch", () => {
 		assert.equal(recordingUpdates[0]?.peaksLen, 123);
 	});
 
-	it("hangs up orphaned Twilio calls when markDialing returns false or throws, marks ambiguous createCall non-retryable, and requeues failed hang_up controls", async () => {
+	it("hangs up orphaned Twilio calls when markDialing returns false or throws, marks ambiguous createCall non-retryable, requeues retryable hang_up, and ends locally on non-retryable hang_up", async () => {
 		const hangUps: string[] = [];
 		const failedDials: Array<{ callId: string; retryable: boolean }> = [];
 		const requeuedControls: Array<{ callId: string; control: string }> = [];
+		const endedCalls: Array<{ callId: string; endReason: string }> = [];
 
 		const timeoutClient = new TwilioRestClient({
 			accountSid: "AC123",
@@ -286,11 +287,19 @@ describe("handlePhoneCallDispatch", () => {
 			},
 			claimControls: async () => [
 				{ callId: CALL_ID, companyId: COMPANY_ID, providerCallSid: "CA_RINGING", control: "hang_up" },
+				{
+					callId: "14320000-0000-4000-8000-000000000404",
+					companyId: COMPANY_ID,
+					providerCallSid: "CA_ALREADY_DONE",
+					control: "hang_up",
+				},
 			],
 			requeueControl: async (callId, control) => {
 				requeuedControls.push({ callId, control });
 			},
-			updateStatusEnded: async () => undefined,
+			updateStatusEnded: async (callId, endReason) => {
+				endedCalls.push({ callId, endReason });
+			},
 			updateTransferFailed: async () => undefined,
 			updateRecording: async () => undefined,
 		};
@@ -302,6 +311,7 @@ describe("handlePhoneCallDispatch", () => {
 			},
 			hangUpCall: async (sid) => {
 				if (sid === "CA_RINGING") throw new TwilioApiError("Twilio 503", 503, true);
+				if (sid === "CA_ALREADY_DONE") throw new TwilioApiError("Call is not in-progress", 400, false);
 				hangUps.push(sid);
 			},
 			updateCallTwiml: async () => undefined,
@@ -328,12 +338,13 @@ describe("handlePhoneCallDispatch", () => {
 		const body = (await res.json()) as Record<string, unknown>;
 		assert.equal(body.dialed, 0);
 		assert.equal(body.dialFailed, 2);
-		assert.equal(body.controlErrors, 1);
+		assert.equal(body.controlErrors, 2);
 		assert.deepEqual(hangUps, ["CA_CANCELLED", "CA_DB_ERR"]);
 		assert.deepEqual(failedDials, [
 			{ callId: "14320000-0000-4000-8000-000000000402", retryable: false },
 			{ callId: "14320000-0000-4000-8000-000000000403", retryable: false },
 		]);
 		assert.deepEqual(requeuedControls, [{ callId: CALL_ID, control: "hang_up" }]);
+		assert.deepEqual(endedCalls, [{ callId: "14320000-0000-4000-8000-000000000404", endReason: "user_hangup" }]);
 	});
 });

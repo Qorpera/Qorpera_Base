@@ -211,7 +211,7 @@ describe("PhoneCallBridgeServer", () => {
 					m.event === "mark" &&
 					typeof m.mark === "object" &&
 					m.mark !== null &&
-					(m.mark as { name?: string }).name === "dtmf:2",
+					(m.mark as { name?: string }).name === "dtmf:1:2",
 			),
 		).toBe(true);
 		expect(statusUpdates.some((s) => s.conversationId === "xai_conv_1")).toBe(true);
@@ -397,6 +397,104 @@ describe("PhoneCallBridgeServer", () => {
 		const outputItem = toolOutputs[0]?.item as { output?: string } | undefined;
 		expect(JSON.parse(outputItem?.output ?? "{}")).toEqual({ ok: false, error: "Twilio DTMF rejected" });
 		expect(events.some((e) => e.action === "pressed")).toBe(false);
+
+		twilioClient.close();
+		await bridge.close();
+		await new Promise<void>((resolve) => mockXai.close(() => resolve()));
+	});
+
+	it("suppresses barge-in clear while synthesized DTMF tones are playing until Twilio echoes the DTMF mark", async () => {
+		let voiceServerSocket: PhoneBridgeWebSocket | null = null;
+		const mockXai = createServer();
+		mockXai.on("upgrade", (req, socket, head) => {
+			voiceServerSocket = PhoneBridgeWebSocket.accept(req, socket, head, {
+				message: (text) => {
+					const parsed = JSON.parse(text) as Record<string, unknown>;
+					if (parsed.type === "session.update") {
+						voiceServerSocket?.send(
+							JSON.stringify({
+								type: "response.function_call_arguments.done",
+								call_id: "fn_dtmf_guard",
+								name: "press_keypad",
+								arguments: JSON.stringify({ digits: "123" }),
+							}),
+						);
+					}
+				},
+				close: () => undefined,
+			});
+		});
+		await new Promise<void>((resolve) => mockXai.listen(0, "127.0.0.1", () => resolve()));
+		const xaiAddr = mockXai.address() as AddressInfo;
+
+		const bridge = new PhoneCallBridgeServer({
+			store: {
+				verifyStreamToken: async () => ({
+					callId: CALL_ID,
+					companyId: COMPANY_ID,
+					sessionId: SESSION_ID,
+					providerCallSid: "CA123",
+					agentName: "Co-Founder",
+					calleeKind: "business",
+					toE164: "+14155550199",
+					toDisplay: "+1 (415) 555-0199",
+					purpose: "Navigate IVR",
+					instructions: "Press 123",
+					voiceProvider: "xai",
+					transferAvailable: false,
+				}),
+				updateStatus: async () => undefined,
+				appendEvent: async () => undefined,
+				askQuestion: async () => null,
+				pollQuestion: async () => null,
+				requestContext: async () => null,
+				pollContext: async () => null,
+				pollControl: async () => null,
+				updateTransfer: async () => undefined,
+			},
+			telephony: {
+				hangUp: async () => undefined,
+				transfer: async () => undefined,
+			},
+			adapters: {
+				xai: new XaiRealtimeVoiceAdapter({ apiKey: "xai-key", url: `ws://127.0.0.1:${xaiAddr.port}` }),
+			},
+		});
+		const bridgeAddr = await bridge.listen(0, "127.0.0.1");
+
+		const twilioReceived: Record<string, unknown>[] = [];
+		const twilioClient = await PhoneBridgeWebSocket.connect(
+			new URL(`ws://127.0.0.1:${bridgeAddr.port}/media-stream`),
+			{},
+			{
+				message: (text) => {
+					twilioReceived.push(JSON.parse(text) as Record<string, unknown>);
+				},
+				close: () => undefined,
+			},
+		);
+
+		twilioClient.send(
+			JSON.stringify({
+				event: "start",
+				start: { streamSid: "MZ777", customParameters: { callId: CALL_ID, streamToken: STREAM_TOKEN } },
+			}),
+		);
+
+		await waitFor(() => twilioReceived.some((m) => m.event === "mark"));
+		const markIndex = twilioReceived.findIndex((m) => m.event === "mark");
+		const markName = (twilioReceived[markIndex]?.mark as { name?: string } | undefined)?.name;
+		expect(markName).toBe("dtmf:1:123");
+
+		voiceServerSocket!.send(JSON.stringify({ type: "input_audio_buffer.speech_started" }));
+		await new Promise((resolve) => setTimeout(resolve, 60));
+		const clearsAfterMarkBeforeAck = twilioReceived.slice(markIndex + 1).filter((m) => m.event === "clear");
+		expect(clearsAfterMarkBeforeAck).toHaveLength(0);
+
+		twilioClient.send(JSON.stringify({ event: "mark", streamSid: "MZ777", mark: { name: markName } }));
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		voiceServerSocket!.send(JSON.stringify({ type: "input_audio_buffer.speech_started" }));
+		await waitFor(() => twilioReceived.slice(markIndex + 1).some((m) => m.event === "clear"));
 
 		twilioClient.close();
 		await bridge.close();
