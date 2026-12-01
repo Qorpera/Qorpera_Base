@@ -8,90 +8,100 @@ import { runtimeEmbeddedAssetPaths } from "./runtime-assets-plugin.mjs";
 
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const generatedSource = "packages/runtime/src/cloud-runtime-bundle.generated.ts";
-const activation = "supabase/migrations/20260929030199_runtime_bundle_activation_v301.sql";
-const activationVersion = 301;
-const previousActivationVersion = 300;
-const previousActivationSha256 = "6dddd327a59bf0c23431fa1c7ad434999175df88655cd7668c110207f99d56eb";
+const activation = "supabase/migrations/20260929030299_runtime_bundle_activation_v302.sql";
+const activationVersion = 302;
+const previousActivationVersion = 301;
+const previousActivationSha256 = "a32414d95d04266f51ae260926384f6d8a9c9d7950275a6b2783502621147e59";
 const activationRequires = Object.freeze([
 	[
 		"20260930926000_company_mail_bare_handle",
-		"#2467 (bare-handle company email addresses): bundle 301 pairs with the bare-handle branch of qorpera_mail_admit_local_part",
+		"#2467 (bare-handle company email addresses): bundle 302 pairs with the bare-handle branch of qorpera_mail_admit_local_part",
 		"strpos(coalesce(pg_get_functiondef(to_regprocedure('public.qorpera_mail_admit_local_part(uuid,text,uuid)')), ''), 'v_box := null;') > 0",
 	],
 	[
 		"20260930927000_google_mailboxes",
-		"#2472 (Google mail in the Mailbox): bundle 301 pairs with qorpera_google_mailboxes",
+		"#2472 (Google mail in the Mailbox): bundle 302 pairs with qorpera_google_mailboxes",
 		"to_regclass('public.qorpera_google_mailboxes') is not null",
 	],
 	[
 		"20260930931000_mailbox_email_actions",
-		"#2483 (mailbox and Gmail email actions): bundle 301 pairs with qorpera_manage_agent_mail",
+		"#2483 (mailbox and Gmail email actions): bundle 302 pairs with qorpera_manage_agent_mail",
 		"to_regprocedure('public.qorpera_manage_agent_mail(jsonb,text,jsonb)') is not null",
 	],
 	[
 		"20260930933000_surface_worker_guard_and_reconcile_hygiene",
-		"#2488 (surface worker guard and supersedeKey): bundle 301 pairs with supersede_key on qorpera_surface_changes",
+		"#2488 (surface worker guard and supersedeKey): bundle 302 pairs with supersede_key on qorpera_surface_changes",
 		"exists (select 1 from information_schema.columns where table_schema = 'public' and table_name = 'qorpera_surface_changes' and column_name = 'supersede_key')",
 	],
 	[
 		"20260930934000_surface_repo_subpath_and_branch",
-		"#2490 (surface repository subpath and branch): bundle 301 pairs with qorpera_surface_repository_subpath_valid",
+		"#2490 (surface repository subpath and branch): bundle 302 pairs with qorpera_surface_repository_subpath_valid",
 		"to_regprocedure('public.qorpera_surface_repository_subpath_valid(text)') is not null",
 	],
 	[
 		"20260930935000_surface_app_host_server_hosting",
-		"#2492 (surface server and hybrid hosting): bundle 301 pairs with qorpera_surface_site_deployment_set_upstream",
+		"#2492 (surface server and hybrid hosting): bundle 302 pairs with qorpera_surface_site_deployment_set_upstream",
 		"to_regprocedure('public.qorpera_surface_site_deployment_set_upstream(uuid,text)') is not null",
 	],
 	[
 		"20260930936000_surface_app_secrets_and_auth_unblock",
-		"#2493 (app secrets, linked database, and auth unblock): bundle 301 pairs with qorpera_get_surface_app_runtime_config",
+		"#2493 (app secrets, linked database, and auth unblock): bundle 302 pairs with qorpera_get_surface_app_runtime_config",
 		"to_regprocedure('public.qorpera_get_surface_app_runtime_config(uuid)') is not null",
 	],
 	[
 		"20260930937000_app_workbench_tracks_backend",
-		"#2494 (app workbench tracks, artifacts, and live progress): bundle 301 pairs with qorpera_surface_session_artifacts",
+		"#2494 (app workbench tracks, artifacts, and live progress): bundle 302 pairs with qorpera_surface_session_artifacts",
 		"to_regclass('public.qorpera_surface_session_artifacts') is not null",
 	],
 	[
 		"20260930938000_github_track_pr_sync_and_webhooks",
-		"#2497 (GitHub track PR sync and webhooks): bundle 301 pairs with qorpera_surface_github_webhook_receipts",
+		"#2497 (GitHub track PR sync and webhooks): bundle 302 pairs with qorpera_surface_github_webhook_receipts",
 		"to_regclass('public.qorpera_surface_github_webhook_receipts') is not null",
 	],
 	[
 		"20260930939000_surface_inspect_receipt_and_activity_hygiene",
-		"#2500 (studio-inspect receipt hygiene): bundle 301 pairs with 20260930939000 exemption in qorpera_folder_complete_run_job",
+		"#2500 (studio-inspect receipt hygiene): bundle 302 pairs with 20260930939000 exemption in qorpera_folder_complete_run_job",
 		"strpos(coalesce(pg_get_functiondef(to_regprocedure('public.qorpera_folder_complete_run_job(uuid,text,uuid,text,uuid,uuid,uuid,jsonb)')), ''), '20260930939000') > 0",
 	],
 	[
 		"20260930940000_git_http_remote_and_ops_telemetry",
-		"#2503 (scoped Git HTTPS remote, ops executor, and app telemetry): bundle 301 pairs with qorpera_code_git_tokens and qorpera_app_telemetry_hourly",
+		"#2503 (scoped Git HTTPS remote, ops executor, and app telemetry): bundle 302 pairs with qorpera_code_git_tokens and qorpera_app_telemetry_hourly",
 		"to_regclass('public.qorpera_code_git_tokens') is not null and to_regclass('public.qorpera_app_telemetry_hourly') is not null",
 	],
 	[
 		"20260930941000_runtime_node_inventory_web_apps",
-		"#2521 (runtime node inventory webApps space): bundle 301 pairs with WEB_APP_SPACE_EXCEEDED in qorpera_observe_runtime_node_inventory",
+		"#2521 (runtime node inventory webApps space): bundle 302 pairs with WEB_APP_SPACE_EXCEEDED in qorpera_observe_runtime_node_inventory",
 		"strpos(coalesce(pg_get_functiondef(to_regprocedure('public.qorpera_observe_runtime_node_inventory(jsonb,text,jsonb)')), ''), 'WEB_APP_SPACE_EXCEEDED') > 0",
 	],
 	[
 		"20260930942000_coding_lease_and_reconciliation_reliability",
-		"#2527 (coding lease grace, reconciliation TTL, and preview handoff): bundle 301 pairs with qorpera_runner_jobs lease guard in qorpera_surface_expire_coding_sessions",
+		"#2527 (coding lease grace, reconciliation TTL, and preview handoff): bundle 302 pairs with qorpera_runner_jobs lease guard in qorpera_surface_expire_coding_sessions",
 		"strpos(coalesce(pg_get_functiondef(to_regprocedure('public.qorpera_surface_expire_coding_sessions(timestamptz,integer)')), ''), 'qorpera_runner_jobs') > 0",
 	],
 	[
 		"20260930943000_member_chat_images",
-		"#2541 (member chat images): bundle 301 pairs with images column on qorpera_member_messages",
+		"#2541 (member chat images): bundle 302 pairs with images column on qorpera_member_messages",
 		"exists (select 1 from information_schema.columns where table_schema = 'public' and table_name = 'qorpera_member_messages' and column_name = 'images')",
 	],
 	[
 		"20260930945000_server_capacity_10x",
-		"#2538 (10x server capacity density): bundle 301 pairs with qorpera_configure_machine_disk_overcommit",
+		"#2538 (10x server capacity density): bundle 302 pairs with qorpera_configure_machine_disk_overcommit",
 		"to_regprocedure('public.qorpera_configure_machine_disk_overcommit(text,smallint)') is not null",
 	],
 	[
 		"20260930946000_server_capacity_machine_speed_round2",
-		"#2549 (Round 2 10x server capacity and machine speed): bundle 301 pairs with qorpera_machine_standby_placements",
+		"#2549 (Round 2 10x server capacity and machine speed): bundle 302 pairs with qorpera_machine_standby_placements",
 		"to_regclass('public.qorpera_machine_standby_placements') is not null",
+	],
+	[
+		"20260930947000_outbound_phone_calls",
+		"#2552 (outbound phone calls): bundle 302 pairs with qorpera_phone_calls",
+		"to_regclass('public.qorpera_phone_calls') is not null",
+	],
+	[
+		"20260930948000_proven_coding_efficiency_defaults",
+		"#2553 (proven coding efficiency defaults): bundle 302 pairs with 250m/512MiB/16 coding defaults",
+		"exists (select 1 from information_schema.columns where table_schema = 'public' and table_name = 'qorpera_coding_executors' and column_name = 'max_attached_sessions' and column_default = '16')",
 	],
 ]);
 const activationRequiresSql = activationRequires
