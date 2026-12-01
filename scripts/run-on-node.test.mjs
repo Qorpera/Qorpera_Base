@@ -1316,6 +1316,9 @@ test(
 			await exited;
 		};
 		const free = (file) => spawnSync("flock", ["--nonblock", file, "true"]).status === 0;
+		// WHY: a live session's grow locks each free slot for the instant of its probe, every turn, so a free slot can be
+		// found locked just then. A slot it took stays locked however long this waits.
+		const freeBetweenProbes = (file) => spawnSync("flock", ["--timeout", "5", file, "true"]).status === 0;
 		const until = async (what, check) => {
 			for (const end = Date.now() + 15_000; !check(); await sleep(25)) if (Date.now() > end) assert.fail(`timed out waiting for ${what}`);
 		};
@@ -1383,12 +1386,12 @@ test(
 			// A run waits in the queue: slots 3 and 2 free, and it takes neither, saying so once.
 			const owner = join(queue, "1760650000000000000-2");
 			await hold(owner);
+			await until("the wait", () => second.out.includes(waits));
 			await release(slot(3));
 			await release(slot(2));
-			await until("the wait", () => second.out.includes(waits));
 			await sleep(350);
 			assert.doesNotMatch(second.out, /too/);
-			assert.deepEqual([free(slot(3)), free(slot(2))], [true, true]);
+			assert.deepEqual([freeBetweenProbes(slot(3)), freeBetweenProbes(slot(2))], [true, true]);
 			// A ticket nobody holds is a run that died, not one that waits: once the live one has gone, it takes slot 3, and
 			// leaves slot 2, the last free one, for the next run that comes, saying so once.
 			writeFileSync(join(queue, "1760640000000000000-3"), "");
@@ -1397,7 +1400,7 @@ test(
 			await until("the last free slot", () => second.out.includes(last));
 			await sleep(350);
 			assert.equal(second.out, `started\n${waits}== run-on-node: slot 3 too: 2 slots, 4 cores\n${last}`);
-			assert.deepEqual([free(slot(2)), budget()], [true, "4"]);
+			assert.deepEqual([freeBetweenProbes(slot(2)), budget()], [true, "4"]);
 			await end(second);
 			// A --front run's growing ticket, a quick run's and a copy under way each count as a run that waits; a copy's marker
 			// older than 10 minutes does not. Slots 2 and 3 free: once none waits, it takes slot 3.
@@ -1445,7 +1448,7 @@ test(
 			await until("slot 3 and the last free slot", () => sixth.out.includes(last));
 			// Its first turn may come before the session's own line.
 			assert.equal(sixth.out.replace("started\n", ""), `== run-on-node: slot 3 too: 2 slots, 4 cores\n${last}`);
-			assert.deepEqual([free(slot(2)), budget()], [true, "4"]);
+			assert.deepEqual([freeBetweenProbes(slot(2)), budget()], [true, "4"]);
 			await end(sixth);
 			// While a run waits, it gives its extra slots back, the last taken first: one slot's cores less at once, so its steps
 			// start nothing past them, and the slot on a later turn, once its running steps fit in the slots it keeps.
@@ -1503,7 +1506,7 @@ test(
 			answer(500, 1);
 			await until("slot 4 back", () => seventh.out.includes("== run-on-node: slot 4 back for a run that waits: 1 slot, 2 cores\n"));
 			assert.match(seventh.out, /== run-on-node: slot 3 back for a run that waits: 2 slots, 4 cores\n[^]*== run-on-node: slot 4 back/);
-			assert.deepEqual([budget(), free(slot(3)), free(slot(4))], ["2", true, true]);
+			assert.deepEqual([budget(), freeBetweenProbes(slot(3)), freeBetweenProbes(slot(4))], ["2", true, true]);
 			// Two steps that need more than one slot gives are not one alone: from three slots, none goes back.
 			await end(seventh);
 			assert.deepEqual([free(slot(3)), free(slot(4)), existsSync(cores)], [true, true, false]);
