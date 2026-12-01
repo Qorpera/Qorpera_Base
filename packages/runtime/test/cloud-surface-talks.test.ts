@@ -145,7 +145,7 @@ describe("staging a talk", () => {
 				write("talks/why-it-exists/talk.json", madeTalk()),
 				write("research/a.report.json", post),
 			]),
-		).toThrow("Stage each talk alone in its own stage_surface_patch call");
+		).toThrow(/^Stage each talk alone in its own stage_surface_patch call, .* a follow-up can revise it alone\. /);
 		expect(() =>
 			checkStagedSurfaceDeliverables([
 				write("talks/why-it-exists/talk.json", madeTalk()),

@@ -91,6 +91,16 @@ describe("the list of platform updates", () => {
 			).toBe(true);
 	});
 
+	it("tells the Co-Founder that a session is reviewed and approved as a whole", () => {
+		const update = PLATFORM_UPDATES.find((entry) => entry.id === "sessions-approved-whole");
+		expect(update?.kind).toBe("behaviour");
+		expect(update?.text).toContain("approve or discard the whole session with one button");
+		expect(update?.text).toContain(
+			"Another session's unapproved work is not on the page meanwhile, unless a member combines app tracks",
+		);
+		expect(update?.text).toContain("ask each session for one coherent piece");
+	});
+
 	it("takes the decisions that fit each kind", () => {
 		expect(decisionsFor("capability")).toEqual(["use", "later", "not"]);
 		expect(decisionsFor("model")).toEqual(["reviewed"]);

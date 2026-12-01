@@ -2,7 +2,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import { sharedExecutionConfigFromEnvironment, warmIdleMs } from "../src/shared-execution-cli.ts";
+import { maxActiveRuns, sharedExecutionConfigFromEnvironment, warmIdleMs } from "../src/shared-execution-cli.ts";
 
 const roots: string[] = [];
 
@@ -56,4 +56,12 @@ it("defaults warm slots to 300000 ms and supports explicit opt-out via 0 or off"
 	expect(warmIdleMs({ QORPERA_SHARED_EXECUTION_WARM_IDLE_MS: "60000" })).toBe(60_000);
 	expect(() => warmIdleMs({ QORPERA_SHARED_EXECUTION_WARM_IDLE_MS: "300001" })).toThrow("is invalid");
 	expect(() => warmIdleMs({ QORPERA_SHARED_EXECUTION_WARM_IDLE_MS: "-1" })).toThrow("is invalid");
+});
+
+it("parses optional maxActiveRuns within slotCount bounds", () => {
+	expect(maxActiveRuns(16, {})).toBeUndefined();
+	expect(maxActiveRuns(16, { QORPERA_SHARED_EXECUTION_MAX_ACTIVE_RUNS: "" })).toBeUndefined();
+	expect(maxActiveRuns(16, { QORPERA_SHARED_EXECUTION_MAX_ACTIVE_RUNS: "8" })).toBe(8);
+	expect(() => maxActiveRuns(16, { QORPERA_SHARED_EXECUTION_MAX_ACTIVE_RUNS: "0" })).toThrow("is invalid");
+	expect(() => maxActiveRuns(16, { QORPERA_SHARED_EXECUTION_MAX_ACTIVE_RUNS: "17" })).toThrow("is invalid");
 });

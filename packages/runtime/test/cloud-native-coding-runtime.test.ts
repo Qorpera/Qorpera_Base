@@ -2668,6 +2668,9 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 			expect(note).not.toContain("coding_run_command");
 		}
 		expect(CLAUDE_SURFACE_CODING_SYSTEM_NOTE).toContain("mcp__qorpera__coding_record_change");
+		expect(CLAUDE_SURFACE_CODING_SYSTEM_NOTE).toContain("approve or discard that session as a whole");
+		expect(CLAUDE_SURFACE_CODING_SYSTEM_NOTE).toContain("say in your closing summary what it did as a whole");
+		expect(CLAUDE_SURFACE_CODING_SYSTEM_NOTE).not.toMatch(/toggl/i);
 
 		const twentyKib = `OPENING_STUDIO_CONTEXT\n${"a".repeat(20_000)}\nEvery turn MUST end with mcp__qorpera__coding_finish.`;
 		expect(boundClaudeSystemNote(twentyKib, 65_536)).toBe(twentyKib);

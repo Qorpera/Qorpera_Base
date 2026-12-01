@@ -137,6 +137,7 @@ export interface CodingGuestAgentPorts {
 	resolvConf?: string;
 	dataCommand?: string;
 	agent?: string;
+	relayBinary?: string;
 	/** Runs a tool; throws CODING_GUEST_SYSTEM_UNCONFIRMED with the exit status (null when it did not exit). */
 	system?: (executable: string, args: readonly string[]) => Promise<string>;
 	bootId?: () => Promise<string>;
@@ -160,7 +161,7 @@ export interface CodingGuestAgentPorts {
 	netnsExists?: (namespace: string) => Promise<boolean>;
 	totalMemoryBytes?: () => Promise<number>;
 }
-type Agent = Required<CodingGuestAgentPorts>;
+type Agent = Required<CodingGuestAgentPorts> & { explicitRelayBinary: boolean };
 
 function settle(ports: CodingGuestAgentPorts): Agent {
 	return {
@@ -184,6 +185,8 @@ function settle(ports: CodingGuestAgentPorts): Agent {
 		resolvConf: ports.resolvConf ?? "/run/systemd/resolve/resolv.conf",
 		dataCommand: ports.dataCommand ?? "/usr/local/bin/data",
 		agent: ports.agent ?? CODING_GUEST.agent,
+		relayBinary: ports.relayBinary ?? CODING_GUEST.relayBinary,
+		explicitRelayBinary: ports.relayBinary !== undefined,
 		system: ports.system ?? system,
 		bootId: ports.bootId ?? currentBoot,
 		uptimeMs:
@@ -388,6 +391,7 @@ function commandPlaces(at: Agent, session: Places, commandId: string) {
 	const directory = join(session.commands, command);
 	return {
 		command,
+		slice: session.slice,
 		directory,
 		intent: join(directory, "intent.json"),
 		cancel: join(directory, "cancel.json"),
@@ -1669,6 +1673,17 @@ async function ringEnd(output: string): Promise<number> {
 	return last ? last.start + last.size : 0;
 }
 
+async function cgroupHasLiveProcess(at: Agent, command: CommandPlaces): Promise<boolean> {
+	for (const group of [
+		join(at.cgroupRoot, "qorpera.slice/qorpera-coding.slice", command.slice, command.unit, "cgroup.procs"),
+		join(at.cgroupRoot, "qorpera-coding.slice", command.slice, command.unit, "cgroup.procs"),
+	]) {
+		const procs = await missing(() => readFile(group, "utf8")).catch(() => undefined);
+		if (procs !== undefined && /^[1-9][0-9]*$/m.test(procs)) return true;
+	}
+	return false;
+}
+
 /** A command's state now. An ended command's outcome is kept once, with its last byte; the relay's exit record says how
  * bash ended, the cancel record and the unit's timeout what ended it. */
 async function observe(at: Agent, command: CommandPlaces, commandId: string): Promise<CodingGuestCommand> {
@@ -1680,6 +1695,9 @@ async function observe(at: Agent, command: CommandPlaces, commandId: string): Pr
 	const intent = await readIntent(command);
 	if (!intent) throw new Error("CODING_GUEST_COMMAND_UNKNOWN");
 	const sameBoot = intent.bootId === (await at.bootId());
+	if (sameBoot && (await cgroupHasLiveProcess(at, command))) {
+		return { commandId, state: "running", exit: null, end: await ringEnd(command.output) };
+	}
 	const starting = sameBoot && (await young(at, command.input));
 	const unit = sameBoot ? await unitState(at, command.unit) : undefined;
 	let state: CodingGuestCommandState;
@@ -1712,7 +1730,37 @@ async function young(at: Agent, path: string): Promise<boolean> {
 	return stat !== undefined && at.nowMs() - stat.mtimeMs < INPUT_GRACE_MS;
 }
 
-function runArgs(at: Agent, session: Places, command: CommandPlaces, request: CodingGuestRunRequest, resolv: boolean) {
+async function relayCommand(at: Agent, session: Places, command: CommandPlaces): Promise<readonly string[]> {
+	if (
+		at.explicitRelayBinary ||
+		(at.stateRoot === CODING_GUEST.state &&
+			at.ring.segmentBytes === CODING_GUEST.segmentBytes &&
+			at.ring.segments === CODING_GUEST.segments)
+	) {
+		const stat = await missing(() => lstat(at.relayBinary));
+		if (stat?.isFile() && (stat.mode & 0o111) !== 0) return [at.relayBinary, session.worker, command.command];
+	}
+	return [
+		"/usr/bin/env",
+		"-i",
+		"PATH=/usr/bin:/bin",
+		"LANG=C.UTF-8",
+		CODING_GUEST.node,
+		at.agent,
+		"relay",
+		session.worker,
+		command.command,
+	];
+}
+
+function runArgs(
+	at: Agent,
+	session: Places,
+	command: CommandPlaces,
+	request: CodingGuestRunRequest,
+	resolv: boolean,
+	relayExec: readonly string[],
+) {
 	const properties = [
 		"Type=exec",
 		"ExitType=cgroup",
@@ -1738,15 +1786,7 @@ function runArgs(at: Agent, session: Places, command: CommandPlaces, request: Co
 		`--uid=${request.uid}`,
 		`--gid=${request.gid}`,
 		...properties.flatMap((property) => ["--property", property]),
-		"/usr/bin/env",
-		"-i",
-		"PATH=/usr/bin:/bin",
-		"LANG=C.UTF-8",
-		CODING_GUEST.node,
-		at.agent,
-		"relay",
-		session.worker,
-		command.command,
+		...relayExec,
 	];
 }
 async function pruneEnded(at: Agent, session: Places): Promise<void> {
@@ -1824,7 +1864,8 @@ export async function runCodingGuestCommand(
 				const bootId = await at.bootId();
 				await retain(command.intent, { schema: INTENT_SCHEMA, commandId: request.commandId, digest, bootId });
 				await writeText(command.active, "", 0o600);
-				await at.system(TOOLS.systemdRun, runArgs(at, session, command, request, await exists(at.resolvConf)));
+				const [resolv, relayExec] = await Promise.all([exists(at.resolvConf), relayCommand(at, session, command)]);
+				await at.system(TOOLS.systemdRun, runArgs(at, session, command, request, resolv, relayExec));
 			} finally {
 				await rm(command.input, { force: true });
 			}
@@ -2019,10 +2060,11 @@ async function readProcIoBySession(
 		if (!matched) continue;
 		const argv = (await kernel(join(at.procRoot, pid, "cmdline"))).replace(/\0$/, "").split("\0");
 		if (
-			argv.at(-4) === at.agent &&
-			argv.at(-3) === "relay" &&
-			argv.at(-2) === matched.worker &&
-			COMPACT.test(argv.at(-1) ?? "")
+			(argv.at(-4) === at.agent &&
+				argv.at(-3) === "relay" &&
+				argv.at(-2) === matched.worker &&
+				COMPACT.test(argv.at(-1) ?? "")) ||
+			(argv.length === 3 && argv[0] === at.relayBinary && argv[1] === matched.worker && COMPACT.test(argv[2] ?? ""))
 		)
 			continue;
 		ioByWorker.set(

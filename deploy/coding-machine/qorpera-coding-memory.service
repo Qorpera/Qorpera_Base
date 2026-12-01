@@ -1,0 +1,16 @@
+[Unit]
+Description=Compressed memory for this coding machine (zram swap as large as its memory)
+DefaultDependencies=no
+After=systemd-modules-load.service systemd-udevd.service systemd-sysctl.service local-fs.target
+Before=basic.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/qorpera-coding/coding-memory swap
+TimeoutStartSec=20
+SyslogIdentifier=qorpera-coding-memory
+
+[Install]
+WantedBy=basic.target
