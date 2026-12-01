@@ -822,7 +822,8 @@ declare
 	v_terms_row public.qorpera_member_phone_settings%rowtype;
 	v_transfer_row public.qorpera_member_phone_settings%rowtype;
 	v_terms_user_id uuid;
-	v_terms_accepted boolean := true;
+	v_accepter_user_id uuid;
+	v_terms_accepted boolean := false;
 begin
 	v_run := public.qorpera_native_tool_locked_run(p_binding);
 	if v_run.session_id is not null and exists (
@@ -849,14 +850,28 @@ begin
 		else
 			v_terms_user_id := v_run.requested_by_user_id;
 		end if;
-		if v_terms_user_id is not null then
-			select * into v_terms_row from public.qorpera_member_phone_settings where user_id = v_terms_user_id;
-			v_terms_accepted := v_terms_row.terms_accepted_at is not null and v_terms_row.terms_version = '2026-12-01';
+		select * into v_terms_row from public.qorpera_member_phone_settings where user_id = v_terms_user_id;
+		v_terms_accepted := v_terms_row.terms_accepted_at is not null and v_terms_row.terms_version = '2026-12-01';
+		if not v_terms_accepted and p_user_id is null and v_run.session_id is not null then
+			select review.answered_by_user_id into v_accepter_user_id
+			from public.qorpera_action_reviews as review
+			where review.profile_id = v_run.profile_id
+				and review.staff_agent_id = v_run.staff_agent_id
+				and review.card_session_id = v_run.session_id
+				and review.tool_name = 'place_phone_call'
+				and review.action #>> '{details,phoneCallStage}' = 'terms'
+				and review.answer in ('allow_once', 'always_allow')
+				and review.consumed_at is not null
+				and review.answered_by_user_id is not null
+			order by review.consumed_at desc, review.id desc
+			limit 1;
+			if v_accepter_user_id is not null then
+				select * into v_terms_row from public.qorpera_member_phone_settings where user_id = v_accepter_user_id;
+				v_terms_accepted := v_terms_row.terms_accepted_at is not null and v_terms_row.terms_version = '2026-12-01';
+			end if;
 		end if;
 	end if;
-	if v_run.requested_by_user_id is not null then
-		select * into v_transfer_row from public.qorpera_member_phone_settings where user_id = v_run.requested_by_user_id;
-	end if;
+	select * into v_transfer_row from public.qorpera_member_phone_settings where user_id = v_run.requested_by_user_id;
 	return jsonb_build_object(
 		'termsAccepted', v_terms_accepted,
 		'termsVersion', v_terms_row.terms_version,
@@ -902,7 +917,11 @@ begin
 	set terms_accepted_at = clock_timestamp(),
 		terms_version = excluded.terms_version,
 		updated_at = clock_timestamp();
-	return jsonb_build_object('accepted', true, 'termsVersion', v_version);
+	return jsonb_build_object(
+		'accepted', true,
+		'termsVersion', v_version,
+		'acceptedByUserId', v_review.answered_by_user_id
+	);
 end $$;
 revoke all on function public.qorpera_record_phone_call_terms_acceptance(jsonb, uuid, text) from public, anon, authenticated, qorpera_phone_bridge;
 grant execute on function public.qorpera_record_phone_call_terms_acceptance(jsonb, uuid, text) to service_role;
@@ -1013,7 +1032,7 @@ begin
 	from public.qorpera_profile_staff as staff
 	where staff.profile_id = v_run.profile_id and staff.staff_agent_id = v_run.staff_agent_id;
 	v_agent_name := coalesce(nullif(btrim(coalesce(v_agent_name, '')), ''), 'Agent');
-	v_transfer_user_id := coalesce(v_run.requested_by_user_id, v_review.answered_by_user_id);
+	v_transfer_user_id := v_run.requested_by_user_id;
 	if v_transfer_user_id = v_review.answered_by_user_id then
 		v_transfer_number := v_settings.phone_number;
 	else

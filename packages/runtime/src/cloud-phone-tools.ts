@@ -394,7 +394,7 @@ export function cloudPhoneTools(
 				throw new CloudToolRefusal("Member confirmation on the phone call card is required before dialing");
 			}
 			if (args.termsAccepted === false) {
-				await cloudToolRequest(
+				const recordedRaw = await cloudToolRequest(
 					(requestSignal) =>
 						control.call(
 							"qorpera_record_phone_call_terms_acceptance",
@@ -407,7 +407,11 @@ export function cloudPhoneTools(
 						),
 					context.signal,
 				);
-				pendingTermsUserId = undefined;
+				const recorded = isRecord(recordedRaw) ? recordedRaw : {};
+				pendingTermsUserId =
+					typeof recorded.acceptedByUserId === "string" && isUuid(recorded.acceptedByUserId)
+						? recorded.acceptedByUserId
+						: undefined;
 				return {
 					kind: "text",
 					value: cloudToolJsonText({
@@ -465,6 +469,7 @@ export function cloudPhoneTools(
 					}),
 				};
 			}
+			pendingTermsUserId = undefined;
 			const initialCall = parsePhoneCallRecord(placed.call);
 			if (!initialCall) throw new Error("Phone call response is invalid");
 			const finalCall = await pollUntilEnded(initialCall, args.waitSeconds, context);

@@ -238,7 +238,7 @@ describe("cloudPhoneTools", () => {
 				}
 				if (method === "qorpera_record_phone_call_terms_acceptance") {
 					approverAccepted = true;
-					return { accepted: true, termsVersion: "2026-12-01" };
+					return { accepted: true, termsVersion: "2026-12-01", acceptedByUserId: approverId };
 				}
 				if (method === "qorpera_place_phone_call") {
 					if (!approverAccepted) {
@@ -285,6 +285,66 @@ describe("cloudPhoneTools", () => {
 		expect(place.reviewIdentity!(preparedCall2)).toBe("phone-call-confirm:call-split-1");
 		const finalResult = await place.execute(preparedCall2, baseCtx);
 		expect(JSON.parse(finalResult.value as string).status).toBe("ended");
-		expect(termChecks).toEqual([undefined, approverId, undefined]);
+		expect(termChecks).toEqual([undefined, approverId, approverId]);
+	});
+
+	it("proceeds to call confirmation when an owner accepts terms on behalf of an unaccepted requester", async () => {
+		const ownerId = "88888888-8888-4888-8888-888888888888";
+		const termChecks: Array<string | undefined> = [];
+		let ownerAccepted = false;
+
+		const control: CloudCompanyPathControl = {
+			async call(method, args) {
+				if (method === "qorpera_check_phone_call_terms") {
+					const userId = typeof args.p_user_id === "string" ? args.p_user_id : undefined;
+					termChecks.push(userId);
+					return {
+						termsAccepted: userId === ownerId ? ownerAccepted : false,
+						hasTransferNumber: true,
+						transferToDisplay: "+45 22 22 22 22",
+					};
+				}
+				if (method === "qorpera_record_phone_call_terms_acceptance") {
+					ownerAccepted = true;
+					return { accepted: true, termsVersion: "2026-12-01", acceptedByUserId: ownerId };
+				}
+				if (method === "qorpera_place_phone_call") {
+					return { status: "ok", call: makeCallRecord("ended") };
+				}
+				throw new Error(`Unexpected RPC ${method}`);
+			},
+		};
+
+		const [place] = cloudPhoneTools(BINDING, IDENTITY, control, { pollIntervalMs: 50 });
+		const ac = new AbortController();
+		const baseCtx = {
+			companyId: COMPANY_ID,
+			runId: RUN_ID,
+			callId: "tool-call-owner-terms",
+			argumentSha256: "c".repeat(64),
+			signal: ac.signal,
+			identity: IDENTITY,
+			actionReviewId: REVIEW_ID,
+		};
+
+		const parsed = place.parseArguments({
+			operationKey: "call-owner-terms-1",
+			to: "+14155550199",
+			calleeName: "Acme Bakery",
+			purpose: "Confirm pickup",
+			instructions: "Ask when order 42 is ready",
+			waitSeconds: 0,
+		});
+
+		const preparedTerms = await place.prepare!(parsed, baseCtx);
+		expect(place.reviewIdentity!(preparedTerms)).toBe("phone-call-terms:2026-12-01");
+		const termsResult = await place.execute(preparedTerms, baseCtx);
+		expect(JSON.parse(termsResult.value as string).status).toBe("terms_accepted");
+
+		const preparedCall = await place.prepare!(parsed, baseCtx);
+		expect(place.reviewIdentity!(preparedCall)).toBe("phone-call-confirm:call-owner-terms-1");
+		const callResult = await place.execute(preparedCall, baseCtx);
+		expect(JSON.parse(callResult.value as string).status).toBe("ended");
+		expect(termChecks).toEqual([undefined, ownerId]);
 	});
 });

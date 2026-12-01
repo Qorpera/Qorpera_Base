@@ -1,4 +1,4 @@
-begin;
+-- @fixture 924_folder_runtime_base.test.sql until "-- The checks start here"
 
 insert into auth.users (id, email, email_confirmed_at, last_sign_in_at, raw_user_meta_data)
 values
@@ -277,6 +277,158 @@ begin
 	perform pg_temp.pc_assert(
 		(select status = 'ended' and end_reason = 'failed' from public.qorpera_phone_calls where call_id = '14320000-0000-4000-8000-000000000403'),
 		'exhausted expired queued row finalized as ended/failed'
+	);
+end $$;
+
+do $$
+declare
+	v_binding jsonb := current_setting('qorpera_test.base_binding')::jsonb;
+	v_run public.qorpera_execution_runs%rowtype;
+	v_owner uuid := '92400000-0000-4000-8000-000000000001';
+	v_member uuid := '92400000-0000-4000-8000-000000000002';
+	v_admin uuid := '92400000-0000-4000-8000-000000000004';
+	v_outsider uuid := '92400000-0000-4000-8000-000000000005';
+	v_terms_review_id uuid := '14320000-0000-4000-8000-000000000601';
+	v_call_review_1 uuid := '14320000-0000-4000-8000-000000000602';
+	v_arg_sha text := repeat('c', 64);
+	v_res jsonb;
+	v_state text;
+	v_call_id_1 uuid;
+begin
+	select * into strict v_run
+	from public.qorpera_execution_runs
+	where id = (v_binding ->> 'runId')::uuid;
+
+	update auth.users set raw_user_meta_data = '{"display_name":"Owner"}' where id = v_owner;
+	update auth.users set raw_user_meta_data = '{"display_name":"Member"}' where id = v_member;
+	update auth.users set raw_user_meta_data = '{"display_name":"Admin"}' where id = v_admin;
+
+	insert into public.qorpera_member_phone_settings (user_id, phone_number, terms_accepted_at, terms_version)
+	values
+		(v_owner, '+4511111111', null, null),
+		(v_member, '+4522222222', null, null),
+		(v_admin, '+4544444444', clock_timestamp(), '2026-12-01');
+
+	perform pg_temp.base_claims('service_role');
+
+	v_res := public.qorpera_check_phone_call_terms(v_binding);
+	perform pg_temp.pc_assert(
+		(v_res ->> 'termsAccepted')::boolean = false
+			and (v_res ->> 'hasTransferNumber')::boolean = true
+			and v_res ->> 'transferToDisplay' = '+45 11 11 11 11',
+		'unaccepted requester returns termsAccepted=false with own transferToDisplay'
+	);
+
+	v_res := public.qorpera_check_phone_call_terms(v_binding, v_admin);
+	perform pg_temp.pc_assert(
+		(v_res ->> 'termsAccepted')::boolean = true and v_res ->> 'transferToDisplay' = '+45 11 11 11 11',
+		'accepted explicit p_user_id returns termsAccepted=true while preserving requester transferToDisplay'
+	);
+
+	v_res := public.qorpera_check_phone_call_terms(v_binding, v_member);
+	perform pg_temp.pc_assert(
+		(v_res ->> 'termsAccepted')::boolean = false and v_res ->> 'transferToDisplay' = '+45 11 11 11 11',
+		'unaccepted explicit p_user_id returns termsAccepted=false while preserving requester transferToDisplay'
+	);
+
+	begin
+		perform public.qorpera_check_phone_call_terms(v_binding, v_outsider);
+		raise exception 'expected 42501 for non-member p_user_id';
+	exception when others then
+		get stacked diagnostics v_state = returned_sqlstate;
+		perform pg_temp.pc_assert(v_state = '42501', 'non-member p_user_id rejected with 42501, got ' || v_state);
+	end;
+
+	insert into public.qorpera_action_reviews (
+		id, profile_id, run_id, call_id, staff_agent_id, session_id, requester_user_id,
+		tool_name, effect, argument_sha256, action, decision, built_in, reason, reviewer_model,
+		approver_scope, card_session_id, answer, answered_by_user_id, answered_at
+	) values (
+		v_terms_review_id, v_run.profile_id, v_run.id, 'phone-terms-1', v_run.staff_agent_id,
+		v_run.session_id, v_owner, 'place_phone_call', 'external', repeat('d', 64),
+		jsonb_build_object('title', 'Accept phone calling terms', 'details', jsonb_build_object('phoneCallStage', 'terms')),
+		'ask', 'none', 'Phone terms required', 'gpt-6-luna',
+		'owners_admins', v_run.session_id, 'allow_once', v_admin, clock_timestamp()
+	);
+
+	v_res := public.qorpera_check_phone_call_terms(v_binding, v_admin);
+	perform pg_temp.pc_assert(
+		(v_res ->> 'termsAccepted')::boolean = false,
+		'answered unconsumed terms review forces termsAccepted=false even for accepted user'
+	);
+
+	update public.qorpera_action_reviews
+	set consumed_at = clock_timestamp(), consumed_run_id = v_run.id
+	where id = v_terms_review_id;
+
+	v_res := public.qorpera_record_phone_call_terms_acceptance(v_binding, v_terms_review_id, '2026-12-01');
+	perform pg_temp.pc_assert(
+		(v_res ->> 'accepted')::boolean = true and v_res ->> 'acceptedByUserId' = v_admin::text,
+		'record terms acceptance returns acceptedByUserId'
+	);
+
+	v_res := public.qorpera_check_phone_call_terms(v_binding);
+	perform pg_temp.pc_assert(
+		(v_res ->> 'termsAccepted')::boolean = true and v_res ->> 'transferToDisplay' = '+45 11 11 11 11',
+		'unaccepted requester proceeds after admin accepted consumed terms review in session'
+	);
+
+	insert into public.qorpera_action_reviews (
+		id, profile_id, run_id, call_id, staff_agent_id, session_id, requester_user_id,
+		tool_name, effect, argument_sha256, action, decision, built_in, reason, reviewer_model,
+		approver_scope, card_session_id, answer, answered_by_user_id, answered_at, consumed_at, consumed_run_id
+	) values (
+		v_call_review_1, v_run.profile_id, v_run.id, 'phone-call-1', v_run.staff_agent_id,
+		v_run.session_id, v_owner, 'place_phone_call', 'external', v_arg_sha,
+		jsonb_build_object(
+			'title', 'Call Acme Bakery?',
+			'details', jsonb_build_object('phoneCallStage', 'call', 'toE164', '+14155550199')
+		),
+		'ask', 'none', 'Phone call confirmation', 'gpt-6-luna',
+		'owners_admins', v_run.session_id, 'allow_once', v_member, clock_timestamp(), clock_timestamp(), v_run.id
+	);
+
+	v_res := public.qorpera_place_phone_call(
+		v_binding,
+		'sql-split-call-1',
+		v_call_review_1,
+		jsonb_build_object(
+			'argumentSha256', v_arg_sha,
+			'toE164', '+14155550199',
+			'toDisplay', '+1 (415) 555-0199',
+			'calleeName', 'Acme Bakery',
+			'purpose', 'Confirm pickup',
+			'instructions', 'Ask pickup time'
+		)
+	);
+	perform pg_temp.pc_assert(
+		v_res ->> 'status' = 'terms_required' and v_res ->> 'approverUserId' = v_member::text,
+		'place_phone_call returns terms_required with approverUserId when approver lacks terms'
+	);
+
+	update public.qorpera_member_phone_settings
+	set terms_accepted_at = clock_timestamp(), terms_version = '2026-12-01'
+	where user_id = v_member;
+
+	v_res := public.qorpera_place_phone_call(
+		v_binding,
+		'sql-split-call-1',
+		v_call_review_1,
+		jsonb_build_object(
+			'argumentSha256', v_arg_sha,
+			'toE164', '+14155550199',
+			'toDisplay', '+1 (415) 555-0199',
+			'calleeName', 'Acme Bakery',
+			'purpose', 'Confirm pickup',
+			'instructions', 'Ask pickup time'
+		)
+	);
+	perform pg_temp.pc_assert(v_res ->> 'status' = 'ok', 'place_phone_call succeeds once approver accepts terms');
+	v_call_id_1 := (v_res #>> '{call,callId}')::uuid;
+	perform pg_temp.pc_assert(
+		(select transfer_to_e164 = '+4511111111' and transfer_target_name = 'Owner'
+			from public.qorpera_phone_calls where call_id = v_call_id_1),
+		'transfer target uses requested_by_user_id even when another member approved'
 	);
 end $$;
 
