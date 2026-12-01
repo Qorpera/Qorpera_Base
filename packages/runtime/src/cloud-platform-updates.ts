@@ -664,6 +664,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		title: "Source changed: research is read again and marked",
 		text: "A research post's sources are now read again by the second reader: before a talk or a number leans on a post last read over 30 days ago, when a founder presses Check again, and monthly for posts that talks or numbers rest on. A claim its source no longer backs, or could not be read three looks in a row, shows Source changed on the post, its numbers and its talk pictures. Nothing is rewritten by itself: the session prepares a correction to approve, or a research plan. Keep one manage_routine per interface with such posts, never one per post, that asks a session there monthly to read them again. Have one post read first and tell the founder how long it took.",
 	},
+	{
+		id: "outbound-phone-calls",
+		kind: "capability",
+		date: "2026-12-01",
+		title: "Outbound phone calls with live transcript",
+		text: "Your agents can now place outbound phone calls to businesses and consenting people using place_phone_call (and check live status or transcripts with read_phone_call). Every call asks the member to confirm on a phone call card first (and accept calling terms once before the first call). During a call, members watch the live transcript, answer timed questions or approve context to share mid-call, transfer the call to their own phone (saved in Account settings), or hang up, and play back or export the recording and transcript afterwards.",
+	},
 ]);
 
 export const REFLECTION_DECISIONS = ["use", "later", "not", "reviewed"] as const;

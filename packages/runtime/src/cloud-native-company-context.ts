@@ -443,6 +443,11 @@ function situationSections(has: CloudOfferedTool, worker: boolean, includeBank =
 				]
 			: []),
 		...(has("company_account") ? [accountsSection(has)] : []),
+		...(has("place_phone_call")
+			? [
+					"\n# Phone calls\nUse place_phone_call to call a real business or consenting person on the member's behalf (never emergency numbers). Every call raises a confirmation card for the member first (and a one-time terms card before their first call — if terms_accepted is returned, call place_phone_call again with the exact same arguments to confirm the call). Write clear, self-contained instructions for the live voice agent covering what to say, what to ask, IVR menu navigation, when to ask the member or request permission to share extra context mid-call, and when to hang up. Use read_phone_call to check or wait on an active call.",
+				]
+			: []),
 	];
 }
 

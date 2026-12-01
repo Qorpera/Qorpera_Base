@@ -1,3 +1,4 @@
+import type { MemberPhoneSettings, PhoneCallControlAction, PhoneCallRecord } from "@qorpera/contracts";
 import { withAbortScopes } from "./abort-scope.ts";
 import { type MemberAppLayout, type MemberAppLayoutRead, parseMemberAppLayoutRead } from "./app-groups.ts";
 import type { Cloud } from "./client.ts";
@@ -71,6 +72,19 @@ import {
 	parseWorkerRunControl,
 	UUID_PATTERN,
 } from "./parse.ts";
+import {
+	acceptPhoneCallTerms,
+	answerPhoneCallQuestion,
+	controlPhoneCall,
+	downloadPhoneCallRecording,
+	getMemberPhoneSettings,
+	listSessionPhoneCalls,
+	type PhoneCallContextResolutionResult,
+	type PhoneCallControlResult,
+	type PhoneCallQuestionAnswerResult,
+	resolvePhoneCallContext,
+	setMemberPhoneNumber,
+} from "./phone-calls.ts";
 import { type CloudPresenceHandle, joinCompanyPresence, type PresenceHealth, type PresenceMember } from "./presence.ts";
 import {
 	type FolderProposalPage,
@@ -1112,6 +1126,50 @@ export class CloudApi {
 			p_include_diagnostics: false,
 			p_diagnostics: {},
 		});
+	}
+
+	getMemberPhoneSettings(): Promise<MemberPhoneSettings> {
+		return getMemberPhoneSettings(this.cloud);
+	}
+
+	setMemberPhoneNumber(phoneNumber: string | null): Promise<MemberPhoneSettings> {
+		return setMemberPhoneNumber(this.cloud, phoneNumber);
+	}
+
+	acceptPhoneCallTerms(version?: string): Promise<MemberPhoneSettings> {
+		return acceptPhoneCallTerms(this.cloud, version);
+	}
+
+	listSessionPhoneCalls(sessionId: string): Promise<PhoneCallRecord[]> {
+		return listSessionPhoneCalls(this.cloud, requiredUuid(sessionId, "Session id"));
+	}
+
+	controlPhoneCall(
+		callId: string,
+		control: PhoneCallControlAction,
+		transferPhoneNumber?: string,
+	): Promise<PhoneCallControlResult> {
+		return controlPhoneCall(this.cloud, requiredUuid(callId, "Call id"), control, transferPhoneNumber);
+	}
+
+	answerPhoneCallQuestion(
+		questionId: string,
+		action: "send" | "skip",
+		answer?: string,
+	): Promise<PhoneCallQuestionAnswerResult> {
+		return answerPhoneCallQuestion(this.cloud, requiredUuid(questionId, "Question id"), action, answer);
+	}
+
+	resolvePhoneCallContext(
+		requestId: string,
+		decision: "approved" | "denied",
+		context?: string,
+	): Promise<PhoneCallContextResolutionResult> {
+		return resolvePhoneCallContext(this.cloud, requiredUuid(requestId, "Request id"), decision, context);
+	}
+
+	downloadPhoneCallRecording(storagePath: string): Promise<Blob> {
+		return downloadPhoneCallRecording(this.cloud, storagePath);
 	}
 }
 

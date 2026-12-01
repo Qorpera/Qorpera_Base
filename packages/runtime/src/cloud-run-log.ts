@@ -78,6 +78,7 @@ const HASH_ONLY_TOOLS = new Set([
 	"report_work",
 	"coding_finish",
 	"coding_ask",
+	"place_phone_call",
 ]);
 /** Calls whose results hold hook addresses. */
 const ADDRESS_TOOLS = new Set(["list_hooks", "manage_hook"]);

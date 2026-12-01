@@ -180,7 +180,11 @@ export type CloudCompanyPathRpc =
 	| "qorpera_native_surface_session_images"
 	| "qorpera_native_list_company_interfaces"
 	| "qorpera_native_surface_complete_turn"
-	| "qorpera_native_surface_renew_lease";
+	| "qorpera_native_surface_renew_lease"
+	| "qorpera_check_phone_call_terms"
+	| "qorpera_record_phone_call_terms_acceptance"
+	| "qorpera_place_phone_call"
+	| "qorpera_get_phone_call";
 
 /** Service-only transport. Never exposed as an arbitrary RPC tool. */
 export interface CloudCompanyPathControl {

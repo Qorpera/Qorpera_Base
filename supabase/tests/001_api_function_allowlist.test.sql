@@ -503,7 +503,15 @@ insert into api_function_allowlist(signature, anon, authenticated, reason) value
 	('public.qorpera_toggle_automation(uuid,boolean)', false, true, 'member: qorpera_assert_surface_member(profile, true); pauses or resumes a surface automation (20260930843000)'),
 	('public.qorpera_undo_surface_change(uuid)', false, true, 'member: qorpera_assert_surface_member(profile, true); reverses a merged surface change unit (20260930843000)'),
 	('public.qorpera_withdraw_surface_publish_ask(uuid)', false, true, 'member: qorpera_assert_surface_member(profile, false); only the asker takes their ask back (20260930867000)'),
-	('public.qorpera_update_surface_automation(uuid,text,text,text,text,boolean)', false, true, 'member: qorpera_assert_surface_member(profile, true); updates schedule, prompt, or target surface of a surface automation (20260930843000)');
+	('public.qorpera_update_surface_automation(uuid,text,text,text,text,boolean)', false, true, 'member: qorpera_assert_surface_member(profile, true); updates schedule, prompt, or target surface of a surface automation (20260930843000)'),
+	('public.qorpera_accept_phone_call_terms(text)', false, true, 'member: auth.uid(); records the caller''s own outbound phone calling terms acceptance (20260930947000)'),
+	('public.qorpera_answer_phone_call_question(uuid,text,text)', false, true, 'member: auth.uid() + session write access (viewers refused); answers or skips a live phone call question (20260930947000)'),
+	('public.qorpera_can_read_phone_recording(text)', false, true, 'member: auth.uid() + session read access; runs inside the phone recordings bucket read policy (20260930947000)'),
+	('public.qorpera_control_phone_call(uuid,text,text)', false, true, 'member: auth.uid() + session write access (viewers refused); hangs up, transfers, or retries recording on an outbound phone call (20260930947000)'),
+	('public.qorpera_get_member_phone_settings()', false, true, 'member: auth.uid(); reads only the caller''s own saved phone number and terms acceptance (20260930947000)'),
+	('public.qorpera_list_session_phone_calls(uuid)', false, true, 'member: auth.uid() + qorpera_can_read_session; lists outbound phone calls, live transcripts, questions, and context requests for one readable session (20260930947000)'),
+	('public.qorpera_resolve_phone_call_context(uuid,text,text)', false, true, 'member: auth.uid() + session write access (viewers refused); approves or denies a pending phone call context request (20260930947000)'),
+	('public.qorpera_set_member_phone_number(text)', false, true, 'member: auth.uid(); sets or clears only the caller''s own validated E.164 phone number (20260930947000)');
 
 do $$
 declare v_unknown text[]; v_unlisted text[]; v_changed text[]; v_stale text[];

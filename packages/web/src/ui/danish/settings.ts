@@ -864,4 +864,14 @@ export const SETTINGS: Record<string, string> = {
 	"This website isn't live yet.": "Hjemmesiden er ikke live endnu.",
 	"Try again in a moment.": "Prøv igen om et øjeblik.",
 	"The domain could not be added. Try again.": "Domænet kunne ikke tilføjes. Prøv igen.",
+	"Sign in to update your phone number.": "Log ind for at opdatere dit telefonnummer.",
+	"Emergency phone numbers are not allowed.": "Nødnumre er ikke tilladt.",
+	"Enter a valid phone number with country code, such as +1 415 555 0199 or +45 12 34 56 78.":
+		"Indtast et gyldigt telefonnummer med landekode, f.eks. +1 415 555 0199 eller +45 12 34 56 78.",
+	"+1 415 555 0199": "+45 12 34 56 78",
+	"Phone number": "Telefonnummer",
+	"Used when you take over a live phone call from an agent.":
+		"Bruges når du overtager et live telefonopkald fra en agent.",
+	"Phone number saved for call transfers.": "Telefonnummer gemt til omstilling af opkald.",
+	"Phone number removed.": "Telefonnummer fjernet.",
 };

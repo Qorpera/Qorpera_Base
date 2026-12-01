@@ -1,7 +1,14 @@
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
 import { companyStatePath, osPath } from "@qorpera/cloud-client/company-state-files";
-import { isRecord, type JsonValue, POSTGRES_UUID_ANY_CASE_PATTERN as UUID } from "@qorpera/contracts";
+import {
+	isRecord,
+	type JsonValue,
+	PHONE_CALL_POLICY_URL,
+	PHONE_CALL_TERMS_URL,
+	PHONE_CALL_TERMS_VERSION,
+	POSTGRES_UUID_ANY_CASE_PATTERN as UUID,
+} from "@qorpera/contracts";
 import { withAbortScopes } from "./abort-scope.ts";
 import { cloudConnectorOperation } from "./cloud-connector-catalog.ts";
 import { cloudControlBackoffMs, cloudControlPause, cloudControlRetryable } from "./cloud-control-errors.ts";
@@ -322,6 +329,7 @@ export function cloudActionEffect(
 		case "crew_and_members":
 		case "read_event":
 		case "find_mail":
+		case "read_phone_call":
 		// Interfaces (I8): a table, read with the run's own authority.
 		case "table_read":
 		// Summary trees (M1b-3): a conversation's lines and messages, as read_context reads the run's own.
@@ -432,6 +440,7 @@ export function cloudActionEffect(
 					: "external";
 		// An email from a company mailbox leaves the company (M2b).
 		case "send_mail":
+		case "place_phone_call":
 		// A website at a private link (company sites, 20260930550000) is reachable from the internet: a first publish and
 		// an update are outside effects. A first publish is also a built-in access check (siteAccessCheck, below).
 		case "publish_site":
@@ -689,6 +698,32 @@ export const CLOUD_DATA_DESTROY_REASON =
  * step in the run's data pass only for a member's Allow on that card (qorpera_run_data_pass_approved,
  * 20260930764000), so nothing here is what the data gateway trusts.
  */
+export const CLOUD_PHONE_CALL_TERMS_REASON =
+	"Accepting phone calling terms is required before your agent can place outbound phone calls.";
+export const CLOUD_PHONE_CALL_CONFIRM_REASON =
+	"Every outbound phone call requires explicit member confirmation before dialing.";
+
+export function phoneCallCheck(
+	call: Pick<CloudActionCall, "tool" | "parsed">,
+	verdict: CloudActionVerdict,
+	askFirst: ReadonlySet<string>,
+): CloudActionVerdict {
+	if (call.tool.name !== "place_phone_call" || call.tool.source !== "runtime" || verdict.decision === "deny")
+		return verdict;
+	const args = jsonObject(call.parsed);
+	const termsStage = args.termsAccepted === false;
+	return {
+		...verdict,
+		decision: "ask",
+		builtIn: "none",
+		ruleIds: verdict.ruleIds.filter((id) => askFirst.has(id.toLowerCase())),
+		proposedRule: null,
+		reason: termsStage
+			? CLOUD_PHONE_CALL_TERMS_REASON
+			: bounded(`${CLOUD_PHONE_CALL_CONFIRM_REASON} ${verdict.reason}`, 500),
+	};
+}
+
 export function dataDestroyCheck(
 	call: Pick<CloudActionCall, "tool" | "parsed">,
 	verdict: CloudActionVerdict,
@@ -1085,6 +1120,28 @@ export function describeCloudAction(
 		if (typeof args.inReplyTo === "string") add("thread", "A reply to an email the company received");
 		// The company files that leave with it.
 		add("attachments", addresses(args.attachments));
+	} else if (tool.name === "place_phone_call") {
+		if (args.termsAccepted === false) {
+			title = "Accept phone calling terms";
+			target = null;
+			add("phoneCallStage", "terms");
+			add("termsVersion", typeof args.termsVersion === "string" ? args.termsVersion : PHONE_CALL_TERMS_VERSION);
+			add("termsUrl", typeof args.termsUrl === "string" ? args.termsUrl : PHONE_CALL_TERMS_URL);
+			add("policyUrl", typeof args.policyUrl === "string" ? args.policyUrl : PHONE_CALL_POLICY_URL);
+		} else {
+			const calleeName = text(args.calleeName, 160);
+			const destination = text(args.toDisplay, 64) || text(args.toE164, 32);
+			title = calleeName ? `Call ${calleeName}?` : "Call this number?";
+			target = destination || null;
+			add("phoneCallStage", "call");
+			add("calleeKind", args.calleeKind === "person" ? "person" : "business");
+			if (calleeName) add("calleeName", calleeName);
+			if (destination) add("destination", destination);
+			add("toE164", args.toE164);
+			add("purpose", args.purpose);
+			add("voiceProvider", args.voiceProvider);
+			if (args.hasTransferNumber === true) add("ringIfNeeded", "true");
+		}
 	} else if (tool.name === "manage_mail") {
 		const verb = text(args.action);
 		const titles: Record<string, string> = {
@@ -2225,18 +2282,22 @@ export class CloudActionReviewGate {
 					: [],
 			),
 		);
-		verdict = dataDestroyCheck(
+		verdict = phoneCallCheck(
 			call,
-			repositoryAccessCheck(
+			dataDestroyCheck(
 				call,
-				siteAccessCheck(
+				repositoryAccessCheck(
 					call,
-					workerWorkCheck(
+					siteAccessCheck(
 						call,
-						machineWorkCheck(call, verdict, askFirst, cloudScriptContentsIncomplete(contents)),
-						askFirst,
+						workerWorkCheck(
+							call,
+							machineWorkCheck(call, verdict, askFirst, cloudScriptContentsIncomplete(contents)),
+							askFirst,
+						),
 					),
 				),
+				askFirst,
 			),
 			askFirst,
 		);
