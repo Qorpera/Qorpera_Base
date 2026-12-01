@@ -2336,15 +2336,16 @@ test("a runner's stale temp file or folder goes; a fresh one, another owner's, a
 		writeFileSync(join(tmp, "left.log"), "x");
 		writeFileSync(join(root, "precious"), "x");
 		const stamp = join(root, "stamp");
+		const me = userInfo().username;
 		const tidy = (options) => {
 			rmSync(stamp, { force: true });
-			const line = tmpTidyLine({ tmp, owners: ["ci01", userInfo().username], sudo: "", stamp, ...options });
+			const line = tmpTidyLine({ tmp, owners: [`${me}-other`, me], sudo: "", stamp, ...options });
 			const result = spawnSync("bash", ["-c", line], { encoding: "utf8" });
 			assert.equal(result.stderr, "");
 		};
 		tidy({ idleMinutes: 60 });
 		assert.deepEqual(readdirSync(tmp).sort(), ["left by a run", "left.log"]);
-		tidy({ idleMinutes: 0, owners: ["ci01", "ci02"] });
+		tidy({ idleMinutes: 0, owners: [`${me}-other`, `other-${me}`] });
 		assert.deepEqual(readdirSync(tmp).sort(), ["left by a run", "left.log"]);
 		tidy({ idleMinutes: 0, sudo: "/nonexistent/sudo " });
 		assert.deepEqual(readdirSync(tmp).sort(), ["left by a run", "left.log"]);
@@ -2354,7 +2355,7 @@ test("a runner's stale temp file or folder goes; a fresh one, another owner's, a
 		assert.deepEqual(readdirSync(root).sort(), ["precious", "stamp", "tmp"]);
 		rmSync(join(tmp, "pipe"));
 		writeFileSync(join(tmp, "new.log"), "x");
-		spawnSync("bash", ["-c", tmpTidyLine({ tmp, owners: [userInfo().username], idleMinutes: 0, sudo: "", stamp })]);
+		spawnSync("bash", ["-c", tmpTidyLine({ tmp, owners: [me], idleMinutes: 0, sudo: "", stamp })]);
 		assert.deepEqual(readdirSync(tmp), ["new.log"]);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
