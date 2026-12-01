@@ -46,6 +46,8 @@ import {
 	buildSurfaceTurnBrief,
 	parseSurfaceTurnOpenChanges,
 	parseSurfaceTurnResolvedChanges,
+	SURFACE_SESSION_CLOSING,
+	SURFACE_SESSION_REVIEW,
 	SURFACE_STAGED_CODING_INSTRUCTIONS,
 } from "../src/cloud-surface-turn-context.ts";
 import { folderWriterFixture } from "./fixtures/folder-writer-fixture.ts";
@@ -68,6 +70,7 @@ describe("cloud surface runtime tools", () => {
 		const recordChange = vi.fn().mockResolvedValue({ changeId, seq: 1, openChangeCount: 1 });
 		const tool = createCodingRecordChangeTool(sessionId, { recordChange });
 
+		expect(tool.description).toContain("approve or discard the session as a whole, not each recorded change");
 		expect(() => tool.parseArguments({ title: "Bad", summary: "No", commitSha: "not-a-sha" })).toThrow();
 
 		const parsed = tool.parseArguments({
@@ -260,6 +263,8 @@ describe("cloud surface runtime tools", () => {
 		const stageSurfacePatch = vi.fn().mockResolvedValue({ changeId, seq: 2, openChangeCount: 2 });
 		const tool = createStageSurfacePatchTool(sessionId, { stageSurfacePatch });
 
+		expect(tool.description).toContain("once per independent deliverable");
+		expect(tool.description).toContain("members approve or discard the session as a whole");
 		const parsed = tool.parseArguments({
 			title: "Refine Nordic linen palette",
 			summary: "Updates design tokens and Danish voice guidelines.",
@@ -469,8 +474,36 @@ describe("cloud surface runtime tools", () => {
 		});
 
 		expect(text).toContain("# Surface Context: Website (website)");
-		expect(text).toContain("## Surface Projection & Parallel Preview");
-		expect(text).toContain("toggle multiple unmerged staged changes from concurrent sessions");
+		expect(text).toContain("## Surface Projection & Session Review");
+		expect(text).toContain(SURFACE_SESSION_REVIEW);
+		expect(
+			buildSurfaceTurnBrief({
+				sessionId,
+				surfaceSlug: "inbox",
+				surfaceTitle: "Inbox",
+				sourceKind: "native_ops",
+				briefMarkdown: null,
+				recordChange: vi.fn(),
+			}),
+		).not.toContain(SURFACE_SESSION_REVIEW);
+		expect(SURFACE_SESSION_REVIEW).toContain("review one session at a time");
+		expect(SURFACE_SESSION_REVIEW).toContain(
+			"never other sessions' unapproved work unless the member combines app tracks",
+		);
+		const appTrack = buildSurfaceTurnBrief({
+			sessionId,
+			surfaceSlug: "shop",
+			surfaceTitle: "Shop",
+			surfaceKind: "web_app",
+			briefMarkdown: null,
+			repositoryKey: "surfaces/shop",
+			recordChange: vi.fn(),
+		});
+		expect(appTrack).toContain(SURFACE_SESSION_REVIEW);
+		expect(appTrack).toContain("never blend into other tracks unless the member explicitly combines them");
+		expect(SURFACE_SESSION_REVIEW).toContain("approve or discard that session as a whole");
+		expect(SURFACE_SESSION_CLOSING).toContain("one coherent piece");
+		expect(SURFACE_SESSION_CLOSING).toContain("say in your closing summary what it did as a whole");
 		expect(text).toContain("atomic, self-contained, and conflict-minimizing");
 		expect(text).not.toContain("## Global Company Identity");
 		expect(text).toContain("QorperaOS/surfaces/website/brief.md");
@@ -483,7 +516,9 @@ describe("cloud surface runtime tools", () => {
 		expect(text).toContain("coding_record_change");
 		expect(SURFACE_STAGED_CODING_INSTRUCTIONS).toContain("coding_record_change");
 		expect(SURFACE_STAGED_CODING_INSTRUCTIONS).toContain("direct live projection");
-		expect(SURFACE_STAGED_CODING_INSTRUCTIONS).toContain("toggled on or off simultaneously in Preview");
+		expect(SURFACE_STAGED_CODING_INSTRUCTIONS).toContain(SURFACE_SESSION_REVIEW);
+		expect(SURFACE_STAGED_CODING_INSTRUCTIONS).toContain(SURFACE_SESSION_CLOSING);
+		expect(`${text}${SURFACE_STAGED_CODING_INSTRUCTIONS}`).not.toMatch(/toggl|Changes sidebar/i);
 		expect(SURFACE_STAGED_CODING_INSTRUCTIONS).toContain("atomic, self-contained, and conflict-minimizing");
 		expect(SURFACE_STAGED_CODING_INSTRUCTIONS).toContain("surfaceGate");
 		expect(SURFACE_STAGED_CODING_INSTRUCTIONS).toContain("apps/<repo>*/index.html");
@@ -840,7 +875,11 @@ describe("cloud surface runtime tools", () => {
 		expect(withBoth).toContain("populate Identity first");
 		expect(withBoth).toContain("activateImmediately: true");
 		expect(withBoth).toContain("proposed");
-		expect(withBoth).toContain("Changes");
+		expect(withBoth).toContain(
+			"unless a member combines app tracks, and they approve or discard that session as a whole",
+		);
+		expect(withBoth).toContain("so give each session one coherent piece of work");
+		expect(withBoth).toContain("directions to flick through and keep one");
 		expect(withBoth).toContain("Notes");
 		expect(withBoth).toContain("propose_surface");
 		expect(withBoth).toContain("start_surface_session");

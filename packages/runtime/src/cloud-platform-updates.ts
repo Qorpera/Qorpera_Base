@@ -291,7 +291,7 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		kind: "behaviour",
 		date: "2026-11-22",
 		title: "Surfaces, live previews and shared identity",
-		text: "Your company now runs on live Surfaces instead of ad-hoc files and separate specialist hierarchies. Every product or brand area projects its real codebase or company folder directly into the founder's canvas, where parallel work sessions propose toggleable changes and side-by-side design explorations before anything merges or goes live. Shared identity styling syncs across builds automatically, and recurring work runs as focused automations instead of permanent background roles. Keep the company folder lean by editing live surface files directly rather than creating extra draft or memo documents.",
+		text: "Your company now runs on live Surfaces instead of ad-hoc files and separate specialist hierarchies. Every product or brand area projects its real codebase or company folder directly into the founder's canvas, where parallel work sessions propose changes and side-by-side design explorations before anything merges or goes live. Shared identity styling syncs across builds automatically, and recurring work runs as focused automations instead of permanent background roles. Keep the company folder lean by editing live surface files directly rather than creating extra draft or memo documents.",
 	},
 	{
 		id: "vault-secrets-and-code-routines",
@@ -368,7 +368,7 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		kind: "behaviour",
 		date: "2026-11-23",
 		title: "Studio files change only through staged changes",
-		text: "An interface's Studio files now change only through staged changes that the member previews, toggles and approves. In a Studio or Identity session, company_write, company_edit, company_mkdir, moves and deletions inside the Studio folder are refused, and the session stages the change for the member instead. When you start a Studio session, ask for staged changes, not direct edits. Notes under the interface's notes folder are unaffected and can still be written directly.",
+		text: "An interface's Studio files now change only through staged changes that the member previews and approves. In a Studio or Identity session, company_write, company_edit, company_mkdir, moves and deletions inside the Studio folder are refused, and the session stages the change for the member instead. When you start a Studio session, ask for staged changes, not direct edits. Notes under the interface's notes folder are unaffected and can still be written directly.",
 	},
 	{
 		id: "interface-pages-shaped-by-a-layout",
@@ -417,7 +417,7 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		kind: "behaviour",
 		date: "2026-11-24",
 		title: "Reports and posts stage one deliverable per change",
-		text: "Studio and report sessions now stage each report, analysis, essay or blog post as its own staged change rather than bundling several pieces together, and malformed report payloads are refused at stage time. Write finished reports and posts as structured reports (or standalone HTML pages when bespoke presentation is requested) instead of raw Markdown, and members open each piece directly from its change row in Preview before approving it.",
+		text: "Studio and report sessions now stage each report, analysis, essay or blog post as its own staged change rather than bundling several pieces together, and malformed report payloads are refused at stage time. Write finished reports and posts as structured reports (or standalone HTML pages when bespoke presentation is requested) instead of raw Markdown, and members open each piece directly from its session in Preview before approving.",
 	},
 	{
 		id: "coding-picture-generation-and-reference-study",
@@ -438,7 +438,7 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		kind: "capability",
 		date: "2026-11-24",
 		title: "Multiple real options inside a single interface change",
-		text: "A single interface session can now stage 2 to 4 mutually exclusive real options inside one choice block in the Changes sidebar instead of embedding an in-page concept switcher into a website or spinning up separate sessions. Members flick through real standalone previews, can unselect all options to inspect Base, and click Use this one to discard the other options and keep the picked one as a normal toggleable change ready to approve. When a member asks for design ideas or a multiple choice to flick through, start a single session on that interface and ask for grouped options rather than an in-page concept picker.",
+		text: "A single interface session can now stage 2 to 4 mutually exclusive real options inside one choice block in the session instead of embedding an in-page concept switcher into a website or spinning up separate sessions. Members flick through real standalone previews, can unselect all options to inspect Base, and click Use this one to discard the other options and keep the picked one as a normal change, approved with its session. When a member asks for design ideas or a multiple choice to flick through, start a single session on that interface and ask for grouped options rather than an in-page concept picker.",
 	},
 	{
 		id: "image-generation-gemini-and-gpt",
@@ -663,6 +663,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		date: "2026-11-28",
 		title: "Source changed: research is read again and marked",
 		text: "A research post's sources are now read again by the second reader: before a talk or a number leans on a post last read over 30 days ago, when a founder presses Check again, and monthly for posts that talks or numbers rest on. A claim its source no longer backs, or could not be read three looks in a row, shows Source changed on the post, its numbers and its talk pictures. Nothing is rewritten by itself: the session prepares a correction to approve, or a research plan. Keep one manage_routine per interface with such posts, never one per post, that asks a session there monthly to read them again. Have one post read first and tell the founder how long it took.",
+	},
+	{
+		id: "sessions-approved-whole",
+		kind: "behaviour",
+		date: "2026-11-29",
+		title: "A session is reviewed and approved as a whole",
+		text: "Founders now review an interface's work one session at a time. They open a session, the page shows what is already approved with that session's work on top, and they approve or discard the whole session with one button: there is no list of changes, no switch for each change and no approving a part. Another session's unapproved work is not on the page meanwhile, unless a member combines app tracks. So ask each session for one coherent piece, and start a separate session for work the founders may want to decide on its own. A session says in its closing reply what it did, and a founder who wants a part dropped writes that to the session.",
 	},
 ]);
 
