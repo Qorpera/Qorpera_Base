@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import type { JsonValue } from "@qorpera/contracts";
 import { type ConnectorOperationContext, defineConnectorAdapters } from "./cloud-connector-adapter.ts";
 import { cloudConnector } from "./cloud-connector-catalog.ts";
@@ -61,9 +61,14 @@ export type GoogleAccessTokenExchange = ((
 	evict: (refreshToken: string, fetchImplementation: typeof fetch) => void;
 };
 
+const MAX_GOOGLE_TOKEN_CACHE_ENTRIES = 1024;
+
 export function createGoogleAccessTokenExchange(client: GoogleOAuthClient): GoogleAccessTokenExchange {
 	if (!client.clientId || !client.clientSecret || /[\s\0]/.test(client.clientId + client.clientSecret))
 		throw new Error("Google OAuth client is invalid");
+	const cacheSecret = randomBytes(32);
+	const cacheKeyFor = (refreshToken: string): string =>
+		createHmac("sha256", cacheSecret).update(refreshToken).digest("base64url");
 	const cachedByFetch = new WeakMap<
 		typeof fetch,
 		Map<string, { readonly token: string; readonly expiresAt: number }>
@@ -83,20 +88,24 @@ export function createGoogleAccessTokenExchange(client: GoogleOAuthClient): Goog
 		if (signal.aborted) {
 			throw signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason ?? "Aborted"));
 		}
+		const cacheKey = cacheKeyFor(refreshToken);
 		let cache = cachedByFetch.get(fetchImplementation);
 		if (!cache) {
 			cache = new Map();
 			cachedByFetch.set(fetchImplementation, cache);
 		}
 		const now = Date.now();
-		const cached = cache.get(refreshToken);
-		if (cached && cached.expiresAt > now) return cached.token;
+		const cached = cache.get(cacheKey);
+		if (cached) {
+			if (cached.expiresAt > now) return cached.token;
+			cache.delete(cacheKey);
+		}
 		let inflight = inflightByFetch.get(fetchImplementation);
 		if (!inflight) {
 			inflight = new Map();
 			inflightByFetch.set(fetchImplementation, inflight);
 		}
-		let entry = inflight.get(refreshToken);
+		let entry = inflight.get(cacheKey);
 		if (!entry) {
 			const controller = new AbortController();
 			const promise = (async (): Promise<string> => {
@@ -131,14 +140,25 @@ export function createGoogleAccessTokenExchange(client: GoogleOAuthClient): Goog
 				const expiresSec =
 					typeof parsed.expires_in === "number" && Number.isFinite(parsed.expires_in) ? parsed.expires_in : 300;
 				const ttlMs = Math.max(1_000, Math.min(3_000_000, (expiresSec - 60) * 1000));
-				cache.set(refreshToken, { token, expiresAt: Date.now() + ttlMs });
+				const storeNow = Date.now();
+				if (cache.size >= MAX_GOOGLE_TOKEN_CACHE_ENTRIES && !cache.has(cacheKey)) {
+					for (const [k, v] of cache) {
+						if (v.expiresAt <= storeNow) cache.delete(k);
+					}
+					while (cache.size >= MAX_GOOGLE_TOKEN_CACHE_ENTRIES) {
+						const oldest = cache.keys().next().value;
+						if (oldest === undefined) break;
+						cache.delete(oldest);
+					}
+				}
+				cache.set(cacheKey, { token, expiresAt: storeNow + ttlMs });
 				return token;
 			})();
 			entry = { promise, controller, waiters: 0 };
-			inflight.set(refreshToken, entry);
+			inflight.set(cacheKey, entry);
 			promise
 				.finally(() => {
-					if (inflight?.get(refreshToken) === entry) inflight.delete(refreshToken);
+					if (inflight?.get(cacheKey) === entry) inflight.delete(cacheKey);
 				})
 				.catch(() => {});
 		}
@@ -150,7 +170,7 @@ export function createGoogleAccessTokenExchange(client: GoogleOAuthClient): Goog
 				active = false;
 				entry.waiters = Math.max(0, entry.waiters - 1);
 				if (entry.waiters === 0) {
-					if (inflight?.get(refreshToken) === entry) inflight.delete(refreshToken);
+					if (inflight?.get(cacheKey) === entry) inflight.delete(cacheKey);
 					entry.controller.abort(signal.reason);
 				}
 				reject(signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason ?? "Aborted")));
@@ -175,7 +195,7 @@ export function createGoogleAccessTokenExchange(client: GoogleOAuthClient): Goog
 		});
 	};
 	exchange.evict = (refreshToken: string, fetchImplementation: typeof fetch): void => {
-		cachedByFetch.get(fetchImplementation)?.delete(refreshToken);
+		cachedByFetch.get(fetchImplementation)?.delete(cacheKeyFor(refreshToken));
 	};
 	return exchange;
 }
@@ -811,9 +831,9 @@ export function createGmailConnectorAdapters(options: {
 					const removeIds = matchingFilters
 						.map((filter) => jsonString(filter.id, 128))
 						.filter((filterId): filterId is string => Boolean(filterId && GOOGLE_ID.test(filterId)));
-					await Promise.all(
-						removeIds.map((filterId) => google(context, `${filtersPath}/${filterId}`, { method: "DELETE" })),
-					);
+					await runBoundedGmailCalls(removeIds, context, async (filterId, scopedContext) => {
+						await google(scopedContext, `${filtersPath}/${filterId}`, { method: "DELETE" });
+					});
 					const removed = removeIds.length;
 					const result: Record<string, JsonValue> = {
 						sender: normalized.sender,

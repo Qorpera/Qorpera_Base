@@ -932,10 +932,11 @@ export class NativeSearchWorker {
 		const proc = this.#proc;
 		if (!proc || this.#closed) return;
 		const frame: DropTreeFrame = { op: "dropTree", id: 0, snapshotId };
-		const payload = Buffer.from(JSON.stringify(frame), "utf8");
-		const packet = Buffer.allocUnsafe(4 + payload.byteLength);
-		packet.writeUInt32BE(payload.byteLength, 0);
-		payload.copy(packet, 4);
+		const jsonText = JSON.stringify(frame);
+		const byteLength = Buffer.byteLength(jsonText, "utf8");
+		const packet = Buffer.allocUnsafe(4 + byteLength);
+		packet.writeUInt32BE(byteLength, 0);
+		packet.write(jsonText, 4, "utf8");
 		try {
 			proc.stdin.write(packet);
 		} catch (error) {

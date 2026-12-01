@@ -25,10 +25,11 @@ Covers `deploy/agent-exit`, `deploy/guest-guard`, `deploy/cloud-secret-broker`, 
 | Event intake, webhooks & mail | `50` hooks (`20` mailboxes, `3` bare handles); per-hook `60/min` (`1..120`), `64 KiB` (`1..256 KiB`); co 2h budget `2000` / `64 MiB`; verify `5 s` pass (`300 s` skew, `16` claim, `1..125 m` backoff, `5` tries); outbox `10/min` (`600 ms` pace, `8` tries), `60/hr`, `300/d`, `10` recips, `28 MiB` attach; retention `7 d` body / `30 d` row | Capacity / Speed | `supabase/migrations/20260928259260`, `20260930927000`, `supabase/functions/mail-outbox/mail-outbox.ts:31-46`, `cloud-event-verification.ts:36-53` |
 | Digital Post & Bank sync | Bank `60 s` (`4 m` fetch, `1000` pages, `5000` batch); DP `60 s` (`6 m` budget / `13 m` deadline, `20` pages x `50` memos, `32 MiB` XML, `48 MiB` stage, PDF `200` pages / `256 KiB` / `40 s` / `MemoryMax=256M` / `MaxConnections=4`) | Capacity / Speed | `cloud-bank-sync.ts:100-108`, `cloud-digital-post-sync.ts:88-102`, `digital-post-memo.ts:23-28`, `RUNTIME-DIGITAL-POST.md:116-124` |
 
-## Branch Measured Results (29 Nov 2026)
+## Branch Measured Results (30 Nov 2026)
 
-| Benchmark | Baseline | After | Speedup / Savings | Source |
-| --- | --- | --- | --- | --- |
-| Google OAuth singleflight TTL cache (`20` concurrent callers) | `20` exchanges (`6.16 ms`) | `1` exchange (`6.17 ms`) | **20x** fewer token calls | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `packages/runtime/src/cloud-connector-google.ts` |
-| EnableBanking cached RSA JWT signing (`40` calls) | `7.90 ms` | `2.49 ms` | **3.17x** | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `packages/runtime/src/cloud-connector-enable-banking.ts` |
-| Gmail unblock (`4` filters) & relay transport | Sequential filter deletes | `25.86 ms` parallel; relay keeps `agent: false` per no-cap contract | Verified tested | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `packages/runtime/src/cloud-gmail-mailbox.ts` |
+| Benchmark | Pre-`#2535` (`b7539e1855`) | `origin/master` (`7cabf4ca9e`) | Neon HEAD | Neon vs Pre-`#2535` | Source |
+| --- | --- | --- | --- | --- | --- |
+| Google OAuth singleflight TTL cache (`20` conc / `25` seq) | `20` upstream (`166.97 ms` seq) | `1` upstream (`0.07 ms`, raw-key unbounded) | `1` upstream (`0.32 ms`, HMAC-SHA256 keyed, max `1024`) | **20x** conc / **518.55x** seq | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `packages/runtime/src/cloud-connector-google.ts` |
+| Digital Post mTLS keepalive (`25` requests, real P-256 TLS) | `40.53 ms` (`25` handshakes) | `8.06 ms` (`1` HS) | `7.09 ms` (`1` HS, dedicated keepalive `HttpsAgent`) | **5.72x** (**25x** fewer handshakes) | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `packages/runtime/src/cloud-connector-digital-post.ts` |
+| EnableBanking cached RSA JWT signing (`40` calls) | `10.59 ms` | `3.05 ms` | `2.78 ms` | **3.81x** | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `packages/runtime/src/cloud-connector-enable-banking.ts` |
+| Gmail unblock (`4` filters, bounded parallel) | `52.36 ms` | `34.28 ms` | `29.88 ms` | **1.75x** | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `packages/runtime/src/cloud-connector-google.ts` |

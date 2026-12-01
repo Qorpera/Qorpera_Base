@@ -207,15 +207,18 @@ export class ObjectGatewayJournal {
 			if (lines.some((line) => Buffer.byteLength(line) > 16 * 1024))
 				throw new Error("Gateway audit event is too large");
 			const encoded = lines.join("");
-			if (await this.#writeAuditBytes(encoded, true)) {
+			const outcome = await this.#writeAuditBytes(encoded, true);
+			if (outcome === "rotate") {
 				await this.#rotateAudit();
 				await this.#writeAuditBytes(encoded, false);
+				await this.#sync(this.#root);
+			} else if (outcome === "created") {
+				await this.#sync(this.#root);
 			}
-			await this.#sync(this.#root);
 		});
 	}
 
-	async #writeAuditBytes(encoded: string, allowRotate: boolean): Promise<boolean> {
+	async #writeAuditBytes(encoded: string, allowRotate: boolean): Promise<"appended" | "created" | "rotate"> {
 		const handle = await open(
 			join(this.#root, "audit.jsonl"),
 			constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW,
@@ -227,13 +230,13 @@ export class ObjectGatewayJournal {
 			if (!metadata.isFile()) throw new Error("Gateway audit capacity requires operator attention");
 			const encodedBytes = Buffer.byteLength(encoded);
 			if (metadata.size > 0 && metadata.size + encodedBytes > this.#maxAuditBytes) {
-				if (allowRotate) return true;
+				if (allowRotate) return "rotate";
 				throw new Error("Gateway audit capacity requires operator attention");
 			}
 			if (encodedBytes > this.#maxAuditBytes) throw new Error("Gateway audit event batch is too large");
 			await handle.writeFile(encoded);
 			await handle.sync();
-			return false;
+			return metadata.size === 0 ? "created" : "appended";
 		} finally {
 			await handle.close();
 		}

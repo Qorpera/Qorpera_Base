@@ -99,16 +99,15 @@ export async function readNodeReleaseKeys({
 		need(folderInfo.isDirectory() && ownedSafely(folderInfo, owner), "RELEASE_KEYS_FOLDER");
 		const names = (await readdir(folder)).sort();
 		need(names.length <= MAX_RELEASE_KEYS, "RELEASE_KEYS_COUNT");
-		const listed = await Promise.all(
-			names.map(async (name) => {
-				const info = await lstat(join(folder, name));
-				need(info.isFile(), `RELEASE_KEYS_ENTRY ${name}`);
-				need(ownedSafely(info, owner) && info.size <= MAX_RELEASE_KEY_BYTES, `RELEASE_KEYS_FILE ${name}`);
-				need(RELEASE_KEY_NAME.test(name), `RELEASE_KEYS_NAME ${name}`);
-				return { path: join(folder, name), info, label: name };
-			}),
-		);
-		files.push(...listed);
+		const stats = await Promise.all(names.map((name) => lstat(join(folder, name))));
+		for (let i = 0; i < names.length; i++) {
+			const name = names[i]!;
+			const info = stats[i]!;
+			need(info.isFile(), `RELEASE_KEYS_ENTRY ${name}`);
+			need(ownedSafely(info, owner) && info.size <= MAX_RELEASE_KEY_BYTES, `RELEASE_KEYS_FILE ${name}`);
+			need(RELEASE_KEY_NAME.test(name), `RELEASE_KEYS_NAME ${name}`);
+			files.push({ path: join(folder, name), info, label: name });
+		}
 	}
 	const legacyInfo = await lstatOrNull(legacy);
 	if (legacyInfo) {
@@ -119,7 +118,7 @@ export async function readNodeReleaseKeys({
 		files.push({ path: legacy, info: legacyInfo, label: "legacy" });
 	}
 	const keys = new Map<string, KeyObject>();
-	const loaded = await Promise.all(
+	const settled = await Promise.allSettled(
 		files.map(async ({ path, info, label }) => {
 			const key = await readReleaseKey(path, info, owner, label);
 			const id = createHash("sha256")
@@ -130,7 +129,11 @@ export async function readNodeReleaseKeys({
 			return [id, key] as const;
 		}),
 	);
-	for (const [id, key] of loaded) keys.set(id, key);
+	for (const outcome of settled) {
+		if (outcome.status === "rejected") throw outcome.reason;
+		const [id, key] = outcome.value;
+		keys.set(id, key);
+	}
 	need(keys.size <= MAX_RELEASE_KEYS, "RELEASE_KEYS_COUNT");
 	need(keys.size > 0, "RELEASE_KEYS_NONE");
 	return [...keys].sort(([a], [b]) => (a < b ? -1 : 1)).map(([id, key]) => ({ id, key }));

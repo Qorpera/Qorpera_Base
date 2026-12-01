@@ -1,10 +1,136 @@
 use crate::security::sanitize_redirect_location;
 use arc_swap::{ArcSwap, Guard};
-use http::HeaderValue;
+use http::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::hash::{BuildHasher, Hasher};
+use std::sync::{Arc, Mutex, OnceLock};
+
+static ROUTE_HASH_SEED: OnceLock<u64> = OnceLock::new();
+
+#[derive(Clone, Default)]
+struct FastStrBuildHasher;
+
+struct FastStrHasher {
+    state: u64,
+}
+
+impl BuildHasher for FastStrBuildHasher {
+    type Hasher = FastStrHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        let seed = *ROUTE_HASH_SEED.get_or_init(|| {
+            use std::collections::hash_map::RandomState;
+            let mut h = RandomState::new().build_hasher();
+            h.write_u64(0x9e37_79b9_7f4a_7c15);
+            h.finish()
+        });
+        FastStrHasher { state: seed }
+    }
+}
+
+impl Hasher for FastStrHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut s = self.state ^ (bytes.len() as u64);
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            let v = u64::from_ne_bytes(chunk.try_into().unwrap());
+            s = (s ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut tail = 0u64;
+            for (idx, &b) in rem.iter().enumerate() {
+                tail |= u64::from(b) << (idx * 8);
+            }
+            s = (s ^ tail).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+        self.state = s ^ (s >> 32);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.state
+    }
+}
+
+#[derive(Clone)]
+struct SnapshotUpstream {
+    addr: Option<String>,
+    active: bool,
+}
+
+#[derive(Clone)]
+pub struct CompiledHeaderRule {
+    path_prefix: String,
+    is_wildcard: bool,
+    headers: Vec<(HeaderName, HeaderValue, bool)>,
+}
+
+fn compile_manifest_headers(manifest: &SiteManifest) -> Option<Arc<[CompiledHeaderRule]>> {
+    if manifest.headers.is_empty() {
+        return None;
+    }
+    let mut rules = Vec::with_capacity(manifest.headers.len());
+    for rule in &manifest.headers {
+        let mut headers = Vec::with_capacity(rule.headers.len());
+        for (k, v) in &rule.headers {
+            if !is_safe_custom_header(k, true) {
+                continue;
+            }
+            let Ok(name) = HeaderName::from_bytes(k.as_bytes()) else {
+                continue;
+            };
+            let Ok(val) = HeaderValue::from_str(v) else {
+                continue;
+            };
+            let allow_private = is_safe_custom_header(k, false);
+            headers.push((name, val, allow_private));
+        }
+        if !headers.is_empty() {
+            rules.push(CompiledHeaderRule {
+                is_wildcard: rule.path_prefix == "*",
+                path_prefix: rule.path_prefix.clone(),
+                headers,
+            });
+        }
+    }
+    if rules.is_empty() {
+        None
+    } else {
+        Some(Arc::from(rules))
+    }
+}
+
+pub fn apply_compiled_custom_headers(
+    rules: &[CompiledHeaderRule],
+    path: &str,
+    is_public: bool,
+    out: &mut HeaderMap,
+) {
+    if rules.is_empty() {
+        return;
+    }
+    let mut apply = |normalized: &str| {
+        for rule in rules {
+            if rule.is_wildcard || normalized.starts_with(&rule.path_prefix) {
+                for (name, val, allow_private) in &rule.headers {
+                    if is_public || *allow_private {
+                        out.insert(name.clone(), val.clone());
+                    }
+                }
+            }
+        }
+    };
+    if path.starts_with('/') {
+        apply(path);
+    } else {
+        with_stack_prefix_or_suffix("/", path, "", apply);
+    }
+}
 
 fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
@@ -320,13 +446,14 @@ pub struct RouteTable {
     pub edge_ipv4: Option<String>,
     pub edge_ipv6: Option<String>,
     pub edge_cname_target: Option<String>,
-    sites_by_slug: Arc<HashMap<String, Arc<SiteRecord>>>,
-    sites_by_id: Arc<HashMap<String, Arc<SiteRecord>>>,
-    domains_by_host: Arc<HashMap<String, CustomDomainRecord>>,
+    sites_by_slug: Arc<HashMap<String, Arc<SiteRecord>, FastStrBuildHasher>>,
+    sites_by_id: Arc<HashMap<String, Arc<SiteRecord>, FastStrBuildHasher>>,
+    domains_by_host: Arc<HashMap<String, CustomDomainRecord, FastStrBuildHasher>>,
     routing_ok_domain_ids: Arc<HashSet<String>>,
-    deployment_snapshot_upstreams: Arc<HashMap<String, Option<String>>>,
+    deployment_snapshot_upstreams: Arc<HashMap<String, SnapshotUpstream, FastStrBuildHasher>>,
     upstream_overrides: HashMap<String, UpstreamOverride>,
-    content_type_headers: Arc<HashMap<String, HeaderValue>>,
+    content_type_headers: Arc<HashMap<String, HeaderValue, FastStrBuildHasher>>,
+    compiled_headers: Arc<HashMap<String, Arc<[CompiledHeaderRule]>, FastStrBuildHasher>>,
 }
 
 pub struct SharedRoutes {
@@ -389,27 +516,55 @@ fn with_stack_prefix_or_suffix<'a, R>(
 
 impl RouteTable {
     pub fn from_snapshot(snapshot: EdgeSnapshot) -> Self {
-        let mut sites_by_slug = HashMap::with_capacity(snapshot.sites.len());
-        let mut sites_by_id = HashMap::with_capacity(snapshot.sites.len());
-        let mut deployment_snapshot_upstreams = HashMap::with_capacity(snapshot.sites.len());
-        let mut content_type_headers = HashMap::new();
+        let mut sites_by_slug =
+            HashMap::with_capacity_and_hasher(snapshot.sites.len(), FastStrBuildHasher);
+        let mut sites_by_id =
+            HashMap::with_capacity_and_hasher(snapshot.sites.len(), FastStrBuildHasher);
+        let mut deployment_snapshot_upstreams =
+            HashMap::with_capacity_and_hasher(snapshot.sites.len(), FastStrBuildHasher);
+        let mut content_type_headers = HashMap::with_hasher(FastStrBuildHasher);
+        let mut compiled_headers =
+            HashMap::with_capacity_and_hasher(snapshot.sites.len(), FastStrBuildHasher);
         for site in snapshot.sites {
+            let active = !site.taken_down;
             if let Some(ref dep) = site.live_deployment {
                 collect_precomputed_headers(&dep.manifest, &mut content_type_headers);
-                deployment_snapshot_upstreams.insert(dep.id.clone(), dep.upstream_addr.clone());
+                if let Some(rules) = compile_manifest_headers(&dep.manifest) {
+                    compiled_headers.insert(dep.id.clone(), rules);
+                }
+                deployment_snapshot_upstreams.insert(
+                    dep.id.clone(),
+                    SnapshotUpstream {
+                        addr: dep.upstream_addr.clone(),
+                        active,
+                    },
+                );
             }
             for dep in site.preview_deployments.values() {
                 collect_precomputed_headers(&dep.manifest, &mut content_type_headers);
-                deployment_snapshot_upstreams.insert(dep.id.clone(), dep.upstream_addr.clone());
+                if let Some(rules) = compile_manifest_headers(&dep.manifest) {
+                    compiled_headers.insert(dep.id.clone(), rules);
+                }
+                deployment_snapshot_upstreams.insert(
+                    dep.id.clone(),
+                    SnapshotUpstream {
+                        addr: dep.upstream_addr.clone(),
+                        active,
+                    },
+                );
             }
             for dep in site.db_live.iter().chain(site.db_previews.values()) {
                 collect_precomputed_headers(&dep.manifest, &mut content_type_headers);
+                if let Some(rules) = compile_manifest_headers(&dep.manifest) {
+                    compiled_headers.insert(dep.id.clone(), rules);
+                }
             }
             let arc = Arc::new(site);
             sites_by_slug.insert(arc.slug.clone(), Arc::clone(&arc));
             sites_by_id.insert(arc.id.clone(), arc);
         }
-        let mut domains_by_host = HashMap::with_capacity(snapshot.custom_domains.len());
+        let mut domains_by_host =
+            HashMap::with_capacity_and_hasher(snapshot.custom_domains.len(), FastStrBuildHasher);
         for domain in snapshot.custom_domains {
             if let Some(norm) = normalize_host(&domain.hostname) {
                 domains_by_host.insert(norm, domain);
@@ -435,7 +590,13 @@ impl RouteTable {
             deployment_snapshot_upstreams: Arc::new(deployment_snapshot_upstreams),
             upstream_overrides: HashMap::new(),
             content_type_headers: Arc::new(content_type_headers),
+            compiled_headers: Arc::new(compiled_headers),
         }
+    }
+
+    #[inline]
+    pub fn compiled_headers_for(&self, deployment_id: &str) -> Option<Arc<[CompiledHeaderRule]>> {
+        self.compiled_headers.get(deployment_id).map(Arc::clone)
     }
 
     #[inline]
@@ -476,28 +637,14 @@ impl RouteTable {
             );
         }
         if !prev.upstream_overrides.is_empty() {
-            let active_dep_ids: HashSet<&str> = self
-                .sites_by_id
-                .values()
-                .filter(|site| !site.taken_down)
-                .flat_map(|site| {
-                    site.live_deployment
-                        .iter()
-                        .chain(site.preview_deployments.values())
-                        .map(|d| d.id.as_str())
-                })
-                .collect();
             for (dep_id, ov) in &prev.upstream_overrides {
-                if !active_dep_ids.contains(dep_id.as_str()) {
-                    continue;
-                }
-                let Some(next_snap_addr) = self
-                    .deployment_snapshot_upstreams
-                    .get(dep_id.as_str())
-                    .map(|o| o.as_deref())
-                else {
+                let Some(entry) = self.deployment_snapshot_upstreams.get(dep_id.as_str()) else {
                     continue;
                 };
+                if !entry.active {
+                    continue;
+                }
+                let next_snap_addr = entry.addr.as_deref();
                 match ov {
                     UpstreamOverride::Set(addr) => {
                         if next_snap_addr.is_none() {
@@ -524,7 +671,7 @@ impl RouteTable {
     fn snapshot_upstream_for(&self, deployment_id: &str) -> Option<String> {
         self.deployment_snapshot_upstreams
             .get(deployment_id)
-            .and_then(|addr| addr.clone())
+            .and_then(|entry| entry.addr.clone())
     }
 
     pub fn set_upstream_override(&mut self, deployment_id: String, upstream_addr: Option<String>) {
@@ -795,11 +942,17 @@ fn is_verified(status: DomainStatus) -> bool {
 
 fn collect_precomputed_headers(
     manifest: &SiteManifest,
-    content_types: &mut HashMap<String, HeaderValue>,
+    content_types: &mut HashMap<String, HeaderValue, FastStrBuildHasher>,
 ) {
+    let mut last_ct: &str = "";
     for file in manifest.files.values() {
-        if !content_types.contains_key(&file.content_type) {
-            let hv = HeaderValue::from_str(&file.content_type)
+        let ct = file.content_type.as_str();
+        if ct == last_ct {
+            continue;
+        }
+        last_ct = ct;
+        if !content_types.contains_key(ct) {
+            let hv = HeaderValue::from_str(ct)
                 .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
             content_types.insert(file.content_type.clone(), hv);
         }
@@ -815,33 +968,53 @@ pub fn normalize_host_cow(raw: &str) -> Option<Cow<'_, str>> {
     if trimmed.is_empty() || trimmed.len() > 260 {
         return None;
     }
-    let without_port = if trimmed.starts_with('[') {
-        return None;
-    } else if let Some((h, _port)) = trimmed.split_once(':') {
-        h
-    } else {
-        trimmed
-    };
-    let stripped = without_port.strip_suffix('.').unwrap_or(without_port);
-    if stripped.is_empty() || stripped.len() > 253 {
+    let bytes = trimmed.as_bytes();
+    if bytes[0] == b'[' {
         return None;
     }
-    if stripped.starts_with('.') || stripped.ends_with('.') || stripped.contains("..") {
-        return None;
-    }
-    let mut needs_lower = false;
-    for label in stripped.split('.') {
-        if label.is_empty() || label.len() > 63 || label.starts_with('-') || label.ends_with('-') {
-            return None;
+    let mut end = bytes.len();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b':' {
+            end = idx;
+            break;
         }
-        for b in label.bytes() {
+    }
+    if end > 0 && bytes[end - 1] == b'.' {
+        end -= 1;
+    }
+    if end == 0 || end > 253 {
+        return None;
+    }
+    let slice = &bytes[..end];
+    let mut needs_lower = false;
+    let mut label_len = 0usize;
+    let mut prev = b'.';
+    for &b in slice {
+        if b == b'.' {
+            if label_len == 0 || label_len > 63 || prev == b'-' {
+                return None;
+            }
+            label_len = 0;
+        } else {
+            if label_len == 0 && b == b'-' {
+                return None;
+            }
             if matches!(b, b'A'..=b'Z') {
                 needs_lower = true;
             } else if !matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-') {
                 return None;
             }
+            label_len += 1;
+            if label_len > 63 {
+                return None;
+            }
         }
+        prev = b;
     }
+    if label_len == 0 || prev == b'-' {
+        return None;
+    }
+    let stripped = &trimmed[..end];
     if needs_lower {
         Some(Cow::Owned(stripped.to_ascii_lowercase()))
     } else {
@@ -853,10 +1026,38 @@ pub fn is_valid_slug(slug: &str) -> bool {
     if !(3..=48).contains(&slug.len()) {
         return false;
     }
-    if slug.starts_with('-') || slug.ends_with('-') || slug.contains("--") {
+    let bytes = slug.as_bytes();
+    if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
         return false;
     }
-    slug.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+    let mut prev = 0u8;
+    for &b in bytes {
+        if b == b'-' && prev == b'-' {
+            return false;
+        }
+        if !matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-') {
+            return false;
+        }
+        prev = b;
+    }
+    true
+}
+
+#[inline]
+fn has_dot_segment(normalized: &str) -> bool {
+    let bytes = normalized.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    if bytes[0] == b'.' {
+        return true;
+    }
+    for i in 1..bytes.len() {
+        if bytes[i] == b'.' && bytes[i - 1] == b'/' {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn resolve_static_path<'a>(manifest: &'a SiteManifest, raw_path: &'a str) -> StaticResolution<'a> {
@@ -870,7 +1071,7 @@ pub fn resolve_static_path<'a>(manifest: &'a SiteManifest, raw_path: &'a str) ->
     }
 
     if !manifest.redirects.is_empty() {
-        if let Some(res) = with_stack_prefix_or_suffix("/", normalized, "", |request_path| {
+        let eval_redirects = |request_path: &str| {
             for rule in &manifest.redirects {
                 let Some(target) = match_redirect(rule, request_path) else {
                     continue;
@@ -894,15 +1095,18 @@ pub fn resolve_static_path<'a>(manifest: &'a SiteManifest, raw_path: &'a str) ->
                 }
             }
             None
-        }) {
+        };
+        let redirect_res = if decoded.len() == normalized.len() + 1 && decoded.starts_with('/') {
+            eval_redirects(decoded.as_ref())
+        } else {
+            with_stack_prefix_or_suffix("/", normalized, "", eval_redirects)
+        };
+        if let Some(res) = redirect_res {
             return res;
         }
     }
 
-    if normalized
-        .split('/')
-        .any(|seg| seg == ".." || seg == "." || seg.starts_with('.'))
-    {
+    if has_dot_segment(normalized) {
         return StaticResolution::NotFound;
     }
 
@@ -1022,31 +1226,35 @@ pub fn matching_custom_headers(
 }
 
 fn is_safe_custom_header(name: &str, is_public: bool) -> bool {
-    let blocked_common = name.eq_ignore_ascii_case("set-cookie")
-        || name.eq_ignore_ascii_case("strict-transport-security")
-        || name.eq_ignore_ascii_case("content-length")
-        || name.eq_ignore_ascii_case("transfer-encoding")
-        || name.eq_ignore_ascii_case("connection")
-        || name.eq_ignore_ascii_case("upgrade")
-        || name.eq_ignore_ascii_case("host")
-        || name.eq_ignore_ascii_case("x-qorpera-client-ip")
-        || name.eq_ignore_ascii_case("content-encoding")
-        || name.eq_ignore_ascii_case("etag")
-        || name.eq_ignore_ascii_case("content-range")
-        || name.eq_ignore_ascii_case("accept-ranges")
-        || name.eq_ignore_ascii_case("location")
-        || name.eq_ignore_ascii_case("content-type")
-        || name.eq_ignore_ascii_case("vary");
+    let blocked_common = match name.len() {
+        4 => name.eq_ignore_ascii_case("host")
+            || name.eq_ignore_ascii_case("etag")
+            || name.eq_ignore_ascii_case("vary"),
+        7 => name.eq_ignore_ascii_case("upgrade"),
+        8 => name.eq_ignore_ascii_case("location"),
+        10 => name.eq_ignore_ascii_case("set-cookie") || name.eq_ignore_ascii_case("connection"),
+        12 => name.eq_ignore_ascii_case("content-type"),
+        13 => name.eq_ignore_ascii_case("content-range") || name.eq_ignore_ascii_case("accept-ranges"),
+        14 => name.eq_ignore_ascii_case("content-length"),
+        16 => name.eq_ignore_ascii_case("content-encoding"),
+        17 => name.eq_ignore_ascii_case("transfer-encoding"),
+        19 => name.eq_ignore_ascii_case("x-qorpera-client-ip"),
+        25 => name.eq_ignore_ascii_case("strict-transport-security"),
+        _ => false,
+    };
     if blocked_common {
         return false;
     }
     if !is_public {
-        let blocked_private = name.eq_ignore_ascii_case("cache-control")
-            || name.eq_ignore_ascii_case("expires")
-            || name.eq_ignore_ascii_case("cdn-cache-control")
-            || name.eq_ignore_ascii_case("surrogate-control")
-            || name.eq_ignore_ascii_case("x-robots-tag")
-            || name.eq_ignore_ascii_case("cross-origin-resource-policy");
+        let blocked_private = match name.len() {
+            7 => name.eq_ignore_ascii_case("expires"),
+            12 => name.eq_ignore_ascii_case("x-robots-tag"),
+            13 => name.eq_ignore_ascii_case("cache-control"),
+            17 => name.eq_ignore_ascii_case("cdn-cache-control")
+                || name.eq_ignore_ascii_case("surrogate-control"),
+            28 => name.eq_ignore_ascii_case("cross-origin-resource-policy"),
+            _ => false,
+        };
         if blocked_private {
             return false;
         }

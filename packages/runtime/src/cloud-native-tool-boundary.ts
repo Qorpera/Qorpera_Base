@@ -1596,7 +1596,7 @@ export class CloudNativeToolBoundary {
 			status,
 			content: {
 				kind: content.kind,
-				text: bytes.subarray(0, end).toString("utf8"),
+				text: "",
 				originalBytes: bytes.length,
 				includedBytes: end,
 				sha256: createHash("sha256").update(bytes).digest("hex"),

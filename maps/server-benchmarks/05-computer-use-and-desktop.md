@@ -37,8 +37,10 @@ Covers `deploy/machine`, `deploy/screens-door`, `company-machine-host.ts`, `comp
 | `DesktopStream` PNG encoder & rate caps | Cycle `34 ms` (~29.4 FPS), `PNG_DEFLATE_LEVEL = 1`, `65,536` px/turn, `MAX_AREA = 262,144` px, `MAX_RECTS = 1024`, `32 MiB/s`, `4096` ring (`64 MiB`), `MAX_WATCHED_DESKTOPS = 8`/node, `8` members/desktop, `2`/member, `64` streams (`256` conns), high-water `2 MiB` / `16` msgs, ping `30 s` / pong `60 s`, max `8 h` (`9 h` systemd, `MemoryMax=512M`, `CPUQuota=100%`, slice `3G / 400% / 384 tasks`) | Speed / Capacity | `company-machine-stream.ts:986-1384`, `company-machine-stream-process.ts:72-160`, `cloud-member-machine-stream-http.ts:46-119`, `deploy/coding-worker/qorpera-desktop-stream@.service`, `qorpera_desktop_streams.slice` |
 | `screens-door` & account-fill Docker limits | Tunnel `MemoryMax=512M`, `TasksMax=128`, `TimeoutStopSec=15`, `RestartSec=5`; fill-test container `--network none --memory 2g --cpus 2 --pids-limit 1024 --shm-size 512m` | Capacity | `deploy/screens-door/qorpera-screens-tunnel.service:19-54`, `scripts/test-machine-account-fill-browser.mjs:61-72` |
 
-## Branch Measured Results (29 Nov 2026)
+## Branch Measured Results (30 Nov 2026)
 
-| Benchmark | Baseline | After | Change | Source |
-| --- | --- | --- | --- | --- |
-| `screenshot_resize_and_png_encode_1400x900` | `50.32 ms` (`1280x720` encode only) | `48.44 ms` (decode+resize `1120x720` + `encodePng(fast=true)`) | **1.04x** (`285,451 B`; `< 10x`, CDP/WebRTC still required) | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `packages/runtime/src/cloud-folder-images.ts` |
+| Benchmark | Pre-`#2535` (`b7539e1855`) | `origin/master` (`7cabf4ca9e`) | Neon HEAD | Neon vs Pre-`#2535` | Source |
+| --- | --- | --- | --- | --- | --- |
+| `folderImageView` `1400x900 -> 1120x720` resize + PNG encode | `76.68 ms` | `51.96 ms` | `43.30 ms` (`358,180 B`) | **1.77x** (**1.20x** vs Hydrogen) | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `packages/runtime/src/cloud-folder-images.ts` |
+| `folderImageView` `1280x720` RGBA->RGB re-encode / RGB fast-path | `39.81 ms` / `2.12 ms` | `22.72 ms` / `4.65 ms` | `13.38 ms` / `2.74 ms` | **2.98x** re-encode (**1.70x** vs Hydrogen; CDP/WebRTC still needed for 10x+ computer use) | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `packages/runtime/src/cloud-folder-images.ts` |
+| `DesktopStream` `visibleRects` (`4,096` rects) / `encodePng` `1280x720` | `0.815 ms` / `5.23 ms` | `0.983 ms` / `8.13 ms` | `0.610 ms` / `5.47 ms` | **1.34x** `visibleRects` (**1.61x** vs Hydrogen) | [BENCHMARK-RESULTS.json](BENCHMARK-RESULTS.json), `packages/runner-orchestrator/src/company-machine-stream.ts` |

@@ -1318,31 +1318,57 @@ const VISIBLE_CANDIDATES = 8;
  */
 export function visibleRects(rects: readonly RfbRect[]): RfbRect[] {
 	const keep: boolean[] = new Array(rects.length);
-	const spots = new Set<string>();
+	const spots = new Set<number | string>();
 	const largest: RfbRect[] = [];
+	const largestAreas: number[] = [];
 	for (let index = rects.length - 1; index >= 0; index--) {
 		const rect = rects[index] as RfbRect;
-		const spot = `${rect.x},${rect.y},${rect.width},${rect.height}`;
-		const hidden = spots.has(spot) || largest.some((later) => covers(later, rect));
+		const spot: number | string =
+			(rect.x | rect.y | rect.width | rect.height) < 8192 &&
+			rect.x >= 0 &&
+			rect.y >= 0 &&
+			rect.width >= 0 &&
+			rect.height >= 0
+				? ((rect.x * 8192 + rect.y) * 8192 + rect.width) * 8192 + rect.height
+				: `${rect.x},${rect.y},${rect.width},${rect.height}`;
+		let hidden = spots.has(spot);
+		if (!hidden) {
+			for (let i = 0; i < largest.length; i++) {
+				if (covers(largest[i] as RfbRect, rect)) {
+					hidden = true;
+					break;
+				}
+			}
+		}
 		keep[index] = !hidden;
 		// A hidden area covers nothing its own cover does not: only kept ones are remembered.
 		if (hidden) continue;
 		spots.add(spot);
 		const area = rect.width * rect.height;
-		if (largest.length < VISIBLE_CANDIDATES) largest.push(rect);
-		else {
+		if (largest.length < VISIBLE_CANDIDATES) {
+			largest.push(rect);
+			largestAreas.push(area);
+		} else {
 			let smallest = 0;
-			for (let i = 1; i < largest.length; i++)
-				if (
-					(largest[i] as RfbRect).width * (largest[i] as RfbRect).height <
-					(largest[smallest] as RfbRect).width * (largest[smallest] as RfbRect).height
-				)
+			let smallestArea = largestAreas[0] as number;
+			for (let i = 1; i < largest.length; i++) {
+				const candidateArea = largestAreas[i] as number;
+				if (candidateArea < smallestArea) {
 					smallest = i;
-			if (area > (largest[smallest] as RfbRect).width * (largest[smallest] as RfbRect).height)
+					smallestArea = candidateArea;
+				}
+			}
+			if (area > smallestArea) {
 				largest[smallest] = rect;
+				largestAreas[smallest] = area;
+			}
 		}
 	}
-	return rects.filter((_, index) => keep[index]);
+	const out: RfbRect[] = [];
+	for (let index = 0; index < rects.length; index++) {
+		if (keep[index]) out.push(rects[index] as RfbRect);
+	}
+	return out;
 }
 
 /** A batch of areas goes out once it passes this many bytes (the browser and the peer take up to 8 MiB a message; a

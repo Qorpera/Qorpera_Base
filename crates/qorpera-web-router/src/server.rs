@@ -13,9 +13,9 @@ use crate::proxy::{
 };
 use crate::ratelimit::RateLimiter;
 use crate::routes::{
-    matching_custom_headers, normalize_host_cow, resolve_static_path, DeploymentKind,
-    DeploymentRecord, EdgeSnapshot, HostScope, ManifestFile, ResolvedHost, RouteTable, SharedRoutes,
-    SiteRecord, StaticResolution,
+    apply_compiled_custom_headers, matching_custom_headers, normalize_host_cow, resolve_static_path,
+    CompiledHeaderRule, DeploymentKind, DeploymentRecord, EdgeSnapshot, HostScope, ManifestFile,
+    ResolvedHost, RouteTable, SharedRoutes, SiteRecord, StaticResolution,
 };
 use crate::security::{
     check_cross_site_write, constant_time_eq, extract_client_ip_cow, frame_ancestors_csp,
@@ -1706,6 +1706,7 @@ async fn handle_public(
                 if deployment.kind == DeploymentKind::Static || status == 200 {
                     let ct_hdr = route_table.content_type_header(&file.content_type);
                     let etag_hdr = route_table.etag_header(&file.sha256);
+                    let compiled_headers = route_table.compiled_headers_for(&deployment.id);
                     drop(route_table);
                     if let Some(version_id) = chosen.db_version_id {
                         if matches!(*req.method(), Method::GET | Method::HEAD)
@@ -1719,6 +1720,7 @@ async fn handle_public(
                         &state.inspector_asset,
                         &state.preview_html_cache,
                         &deployment.manifest,
+                        compiled_headers.as_deref(),
                         resolved_path.as_ref(),
                         file,
                         ct_hdr,
@@ -1876,7 +1878,7 @@ async fn handle_public(
             .map(|pq| pq.as_str().to_string())
             .unwrap_or_else(|| "/".to_string());
         let body_bytes =
-            match read_limited_body(body, MAX_RETRYABLE_BODY_BYTES, BODY_READ_TIMEOUT).await {
+            match read_limited_body(body, MAX_RETRYABLE_BODY_BYTES, state.body_read_timeout).await {
                 Ok(bytes) => bytes,
                 Err(BodyReadError::TooLarge) => {
                     record_telemetry(StatusCode::PAYLOAD_TOO_LARGE);
@@ -1931,6 +1933,13 @@ async fn handle_public(
                         return res;
                     }
                 }
+                record_telemetry(StatusCode::BAD_GATEWAY);
+                app_unavailable_response(StatusCode::BAD_GATEWAY, frame_ancestors)
+            }
+            Err(ProxyError::ConnectFailed(_)) => {
+                state.routes.update(|table| {
+                    table.clear_upstream_if_matches(&deployment.id, &upstream);
+                });
                 record_telemetry(StatusCode::BAD_GATEWAY);
                 app_unavailable_response(StatusCode::BAD_GATEWAY, frame_ancestors)
             }
@@ -2569,6 +2578,7 @@ async fn serve_static_file(
     inspector_asset: &InspectorAsset,
     preview_html_cache: &PreviewHtmlCache,
     manifest: &crate::routes::SiteManifest,
+    compiled_headers: Option<&[CompiledHeaderRule]>,
     resolved_path: &str,
     file: &crate::routes::ManifestFile,
     content_type_hdr: HeaderValue,
@@ -2611,6 +2621,7 @@ async fn serve_static_file(
                     None,
                     None,
                     manifest,
+                    compiled_headers,
                     resolved_path,
                     file,
                     content_type_hdr,
@@ -2671,6 +2682,7 @@ async fn serve_static_file(
                             Some(content_len),
                             Some(format!("bytes {start}-{actual_end}/{total}")),
                             manifest,
+                            compiled_headers,
                             resolved_path,
                             file,
                             content_type_hdr,
@@ -2725,6 +2737,7 @@ async fn serve_static_file(
                 Some(len),
                 None,
                 manifest,
+                compiled_headers,
                 resolved_path,
                 file,
                 content_type_hdr,
@@ -2786,6 +2799,7 @@ async fn serve_static_file(
             Some(len),
             None,
             manifest,
+            compiled_headers,
             resolved_path,
             file,
             content_type_hdr,
@@ -2827,6 +2841,7 @@ async fn serve_static_file(
             Some(len),
             None,
             manifest,
+            compiled_headers,
             resolved_path,
             file,
             content_type_hdr,
@@ -2877,6 +2892,7 @@ async fn serve_static_file(
         Some(len),
         None,
         manifest,
+        compiled_headers,
         resolved_path,
         file,
         content_type_hdr,
@@ -2896,6 +2912,7 @@ fn build_static_response(
     content_length: Option<usize>,
     content_range: Option<String>,
     manifest: &crate::routes::SiteManifest,
+    compiled_headers: Option<&[CompiledHeaderRule]>,
     resolved_path: &str,
     file: &crate::routes::ManifestFile,
     content_type_hdr: HeaderValue,
@@ -2977,7 +2994,9 @@ fn build_static_response(
             HeaderValue::from_static("same-origin"),
         );
     }
-    if !manifest.headers.is_empty() {
+    if let Some(rules) = compiled_headers {
+        apply_compiled_custom_headers(rules, resolved_path, is_public, headers);
+    } else if !manifest.headers.is_empty() {
         for (k, v) in matching_custom_headers(manifest, resolved_path, is_public) {
             if let (Ok(name), Ok(val)) = (
                 HeaderName::from_bytes(k.as_bytes()),
