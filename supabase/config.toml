@@ -73,3 +73,9 @@ verify_jwt = false
 # a site's password page, then a session token in the path, which the database checks.
 [functions.site-serve]
 verify_jwt = false
+
+[functions.phone-call-dispatch]
+verify_jwt = false
+
+[functions.phone-call-webhook]
+verify_jwt = false

@@ -195,10 +195,16 @@ begin
 	perform pg_temp.pc_assert((v_res ->> 'accepted')::boolean = true and v_res #>> '{call,transfer,state}' = 'ringing', 'owner triggered transfer');
 
 	v_controls := pg_temp.pc_call('bridge', 'public.qorpera_claim_phone_call_controls(10)');
-	perform pg_temp.pc_assert(jsonb_array_length(v_controls) = 1 and v_controls #>> '{0,control}' = 'transfer', 'bridge claimed transfer control');
+	perform pg_temp.pc_assert(jsonb_array_length(v_controls) = 0, 'dispatch does not claim controls on in_progress calls');
+
+	v_res := pg_temp.pc_call('bridge', format('public.qorpera_phone_call_poll_control(%L::uuid)', v_call_id));
+	perform pg_temp.pc_assert(v_res ->> 'control' = 'transfer', 'bridge polled in_progress transfer control');
 
 	perform pg_temp.pc_call('bridge', format('public.qorpera_phone_call_update_transfer(%L::uuid, ''answered'', ''Ann'')', v_call_id));
+	perform pg_temp.pc_call('bridge', format('public.qorpera_phone_call_update_transfer(%L::uuid, ''answered'', ''Ann'')', v_call_id));
 	perform pg_temp.pc_call('bridge', format('public.qorpera_phone_call_update_status(%L::uuid, ''ended'', ''answered'', ''handed_off'', null, 42000, ''Transferred to Ann'', null, null)', v_call_id));
+	v_res := pg_temp.pc_call('bridge', format('public.qorpera_phone_call_update_status(%L::uuid, ''ended'', ''answered'', ''completed'', null, 43000, null, null, null)', v_call_id));
+	perform pg_temp.pc_assert(v_res ->> 'endReason' = 'handed_off', 'completed replay after handed_off preserves handed_off');
 	perform pg_temp.pc_call('bridge', format(
 		'public.qorpera_phone_call_update_recording(%L::uuid, ''ready'', ''RE123'', ''14320000-0000-4000-8000-000000000101/%s.wav'', ''audio/wav'', ''[0.2,0.8,0.5]''::jsonb, null)',
 		v_call_id, v_call_id
@@ -207,7 +213,7 @@ begin
 	v_list := pg_temp.pc_call('c', 'public.qorpera_list_session_phone_calls(''14320000-0000-4000-8000-000000000301''::uuid)');
 	perform pg_temp.pc_assert(jsonb_array_length(v_list) = 1, 'viewer reads company session phone calls');
 	perform pg_temp.pc_assert(v_list #>> '{0,recording,status}' = 'ready', 'recording status exposed');
-	perform pg_temp.pc_assert(jsonb_array_length(v_list #> '{0,transcript}') = 6, 'all 6 transcript/action events ordered');
+	perform pg_temp.pc_assert(jsonb_array_length(v_list #> '{0,transcript}') = 6, 'all 6 transcript/action events ordered without duplicate transfer row');
 
 	perform pg_temp.pc_refused('b', 'select public.qorpera_list_session_phone_calls(''14320000-0000-4000-8000-000000000302''::uuid)', '42501', 'private session calls isolated from other members');
 	perform pg_temp.pc_refused('d', 'select public.qorpera_list_session_phone_calls(''14320000-0000-4000-8000-000000000301''::uuid)', '42501', 'company session calls isolated from other companies');
@@ -223,6 +229,34 @@ begin
 
 	v_res := pg_temp.pc_call('a', format('public.qorpera_control_phone_call(%L::uuid, ''retry_recording'', null)', v_call_id));
 	perform pg_temp.pc_assert((v_res ->> 'accepted')::boolean = true and v_res #>> '{call,recording,status}' = 'processing', 'retry_recording resets status to processing');
+	v_controls := pg_temp.pc_call('bridge', 'public.qorpera_claim_phone_call_controls(10)');
+	perform pg_temp.pc_assert(jsonb_array_length(v_controls) = 1 and v_controls #>> '{0,control}' = 'retry_recording', 'dispatch claims retry_recording control');
+
+	perform pg_temp.pc_call('bridge', format('public.qorpera_phone_call_mark_dialing(%L::uuid, %L::uuid, ''CA_PRIV'', %L)', v_private_call_id, v_lease_id, v_token_hash));
+	v_res := pg_temp.pc_call('a', format('public.qorpera_control_phone_call(%L::uuid, ''hang_up'', null)', v_private_call_id));
+	v_controls := pg_temp.pc_call('bridge', 'public.qorpera_claim_phone_call_controls(10)');
+	perform pg_temp.pc_assert(jsonb_array_length(v_controls) = 1 and v_controls #>> '{0,control}' = 'hang_up', 'dispatch claims dialing hang_up control');
+	v_res := pg_temp.pc_call('bridge', format('public.qorpera_requeue_phone_call_control(%L::uuid, ''hang_up'', null, null)', v_private_call_id));
+	perform pg_temp.pc_assert((v_res ->> 'requeued')::boolean = true, 'failed dialing hang_up requeued');
+	v_controls := pg_temp.pc_call('bridge', 'public.qorpera_claim_phone_call_controls(10)');
+	perform pg_temp.pc_assert(jsonb_array_length(v_controls) = 1 and v_controls #>> '{0,control}' = 'hang_up', 'requeued hang_up claimed again');
+
+	insert into public.qorpera_phone_calls (
+		call_id, profile_id, session_id, call_idempotency_key, agent_name, requested_by_user_id,
+		callee_kind, callee_name, to_e164, to_display, purpose, instructions,
+		voice_provider, status, attempt_count, lease_expires_at
+	) values (
+		'14320000-0000-4000-8000-000000000403', '14320000-0000-4000-8000-000000000101', '14320000-0000-4000-8000-000000000301',
+		'call-key-exhausted', 'Co-Founder', pg_temp.pc_user('a'),
+		'business', 'Exhausted Co', '+14155550198', '+1 (415) 555-0198', 'Retry cap test', 'Test',
+		'xai', 'queued', 3, clock_timestamp() - interval '1 minute'
+	);
+	v_claimed := pg_temp.pc_call('bridge', format('public.qorpera_claim_queued_phone_calls(10, %L::uuid)', v_lease_id));
+	perform pg_temp.pc_assert(jsonb_array_length(v_claimed) = 0, 'claim refuses queued rows at attempt_count >= 3');
+	perform pg_temp.pc_assert(
+		(select status = 'ended' and end_reason = 'failed' from public.qorpera_phone_calls where call_id = '14320000-0000-4000-8000-000000000403'),
+		'exhausted expired queued row finalized as ended/failed'
+	);
 end $$;
 
 rollback;

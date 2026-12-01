@@ -198,7 +198,7 @@ export function buildVoiceAgentInstructions(call: VerifiedPhoneCallStream): stri
 		`Instructions from the member's agent:\n${call.instructions}`,
 		call.language ? `Preferred language: ${call.language}.` : "Speak naturally in the language the callee uses.",
 		"Guidelines:",
-		"- Be polite, concise, clear, and natural on the phone. Start by clearly identifying yourself as an AI assistant calling on behalf of your member and stating the reason for calling.",
+		"- Be polite, concise, clear, and natural on the phone. Start by clearly identifying yourself as an AI assistant calling on behalf of your member, letting the callee know the call is being recorded, and stating the reason for calling.",
 		"- Listen carefully and pause when the other party speaks. Keep turns short.",
 		"- Use press_keypad when navigating automated phone trees (IVR).",
 		"- If the callee asks for details you do not know, politely ask them to hold briefly and call present_call_question.",
@@ -207,6 +207,74 @@ export function buildVoiceAgentInstructions(call: VerifiedPhoneCallStream): stri
 		"- Once the objective is achieved or resolved, say goodbye politely and call end_phone_call with a brief summary.",
 	];
 	return lines.join("\n");
+}
+
+const DTMF_FREQUENCIES: Readonly<Record<string, readonly [number, number]>> = {
+	"1": [697, 1209],
+	"2": [697, 1336],
+	"3": [697, 1477],
+	A: [697, 1633],
+	"4": [770, 1209],
+	"5": [770, 1336],
+	"6": [770, 1477],
+	B: [770, 1633],
+	"7": [852, 1209],
+	"8": [852, 1336],
+	"9": [852, 1477],
+	C: [852, 1633],
+	"*": [941, 1209],
+	"0": [941, 1336],
+	"#": [941, 1477],
+	D: [941, 1633],
+};
+
+function encodeMuLawSample(sample: number): number {
+	const sign = sample < 0 ? 0x80 : 0x00;
+	const magnitude = Math.min(32635, Math.abs(Math.trunc(sample))) + 0x84;
+	let exponent = 7;
+	for (let mask = 0x4000; (magnitude & mask) === 0 && exponent > 0; mask >>= 1) {
+		exponent -= 1;
+	}
+	const mantissa = (magnitude >> (exponent + 3)) & 0x0f;
+	return ~(sign | (exponent << 4) | mantissa) & 0xff;
+}
+
+export function synthesizeDtmfMuLaw(keys: string): Uint8Array {
+	const sampleRate = 8000;
+	const toneSamples = 1280;
+	const gapSamples = 640;
+	const shortPauseSamples = 4000;
+	const longPauseSamples = 8000;
+	let totalSamples = 0;
+	for (const ch of keys) {
+		if (ch === "w") totalSamples += shortPauseSamples;
+		else if (ch === "W") totalSamples += longPauseSamples;
+		else if (DTMF_FREQUENCIES[ch]) totalSamples += toneSamples + gapSamples;
+	}
+	const out = new Uint8Array(totalSamples);
+	out.fill(0xff);
+	let offset = 0;
+	for (const ch of keys) {
+		if (ch === "w") {
+			offset += shortPauseSamples;
+			continue;
+		}
+		if (ch === "W") {
+			offset += longPauseSamples;
+			continue;
+		}
+		const freqs = DTMF_FREQUENCIES[ch];
+		if (!freqs) continue;
+		const [f1, f2] = freqs;
+		const w1 = (2 * Math.PI * f1) / sampleRate;
+		const w2 = (2 * Math.PI * f2) / sampleRate;
+		for (let i = 0; i < toneSamples; i++) {
+			const pcm = (Math.sin(w1 * i) + Math.sin(w2 * i)) * 0.4 * 32767;
+			out[offset + i] = encodeMuLawSample(pcm);
+		}
+		offset += toneSamples + gapSamples;
+	}
+	return out;
 }
 
 function capitalizeVoice(name: string | undefined, fallback: string): string {
@@ -570,8 +638,31 @@ export class PhoneCallBridgeServer {
 			if (toolCall.name === "press_keypad") {
 				const keys = normalizeDtmfKeys(String(toolCall.arguments.digits ?? ""));
 				if (!keys) return { ok: false, error: "Invalid DTMF digits" };
-				if (call.providerCallSid && this.#telephony.sendDtmf) {
-					await this.#telephony.sendDtmf(call.providerCallSid, keys).catch(() => undefined);
+				try {
+					if (call.providerCallSid && this.#telephony.sendDtmf) {
+						await this.#telephony.sendDtmf(call.providerCallSid, keys);
+					} else {
+						if (!twilioWs || disposed || ended || !streamSid) {
+							return { ok: false, error: "Call audio stream is not active" };
+						}
+						const ulaw = synthesizeDtmfMuLaw(keys);
+						if (ulaw.byteLength === 0) return { ok: false, error: "Invalid DTMF digits" };
+						twilioWs.send(JSON.stringify({ event: "clear", streamSid }));
+						const frameBytes = 160;
+						for (let offset = 0; offset < ulaw.byteLength; offset += frameBytes) {
+							const chunk = Buffer.from(ulaw.subarray(offset, Math.min(offset + frameBytes, ulaw.byteLength)));
+							twilioWs.send(
+								JSON.stringify({
+									event: "media",
+									streamSid,
+									media: { payload: chunk.toString("base64") },
+								}),
+							);
+						}
+						twilioWs.send(JSON.stringify({ event: "mark", streamSid, mark: { name: `dtmf:${keys}` } }));
+					}
+				} catch (error) {
+					return { ok: false, error: error instanceof Error ? error.message : "Failed to send DTMF tones" };
 				}
 				await this.#store.appendEvent({
 					callId: call.callId,

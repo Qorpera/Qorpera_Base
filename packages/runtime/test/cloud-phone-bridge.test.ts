@@ -3,9 +3,11 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { describe, expect, it } from "vitest";
 import {
+	buildVoiceAgentInstructions,
 	OpenAiRealtimeVoiceAdapter,
 	PhoneCallBridgeServer,
 	type PhoneCallBridgeStore,
+	synthesizeDtmfMuLaw,
 	type VerifiedPhoneCallStream,
 	XaiRealtimeVoiceAdapter,
 } from "../src/cloud-phone-bridge.ts";
@@ -203,6 +205,15 @@ describe("PhoneCallBridgeServer", () => {
 		expect(events.some((e) => e.speaker === "agent" && e.text === "Hello, calling about order 42.")).toBe(true);
 		expect(events.some((e) => e.speaker === "callee" && e.text === "Please press 2 for pickup.")).toBe(true);
 		expect(events.some((e) => e.action === "pressed" && e.keys === "2")).toBe(true);
+		expect(
+			twilioReceived.some(
+				(m) =>
+					m.event === "mark" &&
+					typeof m.mark === "object" &&
+					m.mark !== null &&
+					(m.mark as { name?: string }).name === "dtmf:2",
+			),
+		).toBe(true);
 		expect(statusUpdates.some((s) => s.conversationId === "xai_conv_1")).toBe(true);
 
 		pendingControl = { callId: CALL_ID, providerCallSid: "CA123", control: "hang_up" };
@@ -264,5 +275,131 @@ describe("PhoneCallBridgeServer", () => {
 		await waitFor(() => seenHeader === "realtime=v1" && seenFormat === "g711_ulaw");
 		session.close();
 		await new Promise<void>((resolve) => mockOpenAi.close(() => resolve()));
+	});
+
+	it("synthesizes ITU-T Q.23 mu-law DTMF tones, discloses recording, and fails closed if sendDtmf rejects", async () => {
+		const ulaw = synthesizeDtmfMuLaw("2w");
+		expect(ulaw.byteLength).toBe(1280 + 640 + 4000);
+		const decode = (b: number): number => {
+			const inv = ~b & 0xff;
+			const sign = (inv & 0x80) !== 0 ? -1 : 1;
+			const exp = (inv >> 4) & 0x07;
+			const mant = inv & 0x0f;
+			return sign * ((((mant << 3) + 0x84) << exp) - 0x84);
+		};
+		const energyAt = (freq: number): number => {
+			const w = (2 * Math.PI * freq) / 8000;
+			let re = 0;
+			let im = 0;
+			for (let i = 0; i < 1280; i++) {
+				const s = decode(ulaw[i]!) / 32768;
+				re += s * Math.cos(w * i);
+				im += s * Math.sin(w * i);
+			}
+			return Math.hypot(re, im);
+		};
+		expect(energyAt(697)).toBeGreaterThan(150);
+		expect(energyAt(1336)).toBeGreaterThan(150);
+		expect(energyAt(941)).toBeLessThan(30);
+
+		const instructions = buildVoiceAgentInstructions({
+			callId: CALL_ID,
+			companyId: COMPANY_ID,
+			sessionId: SESSION_ID,
+			agentName: "Co-Founder",
+			calleeKind: "business",
+			toE164: "+14155550199",
+			toDisplay: "+1 (415) 555-0199",
+			purpose: "Confirm hours",
+			instructions: "Ask when they close",
+			voiceProvider: "xai",
+			transferAvailable: false,
+		});
+		expect(instructions).toContain("being recorded");
+
+		const toolOutputs: Array<Record<string, unknown>> = [];
+		const events: Array<Record<string, unknown>> = [];
+		const mockXai = createServer();
+		mockXai.on("upgrade", (req, socket, head) => {
+			const ws = PhoneBridgeWebSocket.accept(req, socket, head, {
+				message: (text) => {
+					const parsed = JSON.parse(text) as Record<string, unknown>;
+					if (parsed.type === "session.update") {
+						ws?.send(
+							JSON.stringify({
+								type: "response.function_call_arguments.done",
+								call_id: "fn_bad_dtmf",
+								name: "press_keypad",
+								arguments: JSON.stringify({ digits: "9" }),
+							}),
+						);
+					} else if (parsed.type === "conversation.item.create") {
+						toolOutputs.push(parsed);
+					}
+				},
+				close: () => undefined,
+			});
+		});
+		await new Promise<void>((resolve) => mockXai.listen(0, "127.0.0.1", () => resolve()));
+		const xaiAddr = mockXai.address() as AddressInfo;
+
+		const bridge = new PhoneCallBridgeServer({
+			store: {
+				verifyStreamToken: async () => ({
+					callId: CALL_ID,
+					companyId: COMPANY_ID,
+					sessionId: SESSION_ID,
+					providerCallSid: "CA123",
+					agentName: "Co-Founder",
+					calleeKind: "business",
+					toE164: "+14155550199",
+					toDisplay: "+1 (415) 555-0199",
+					purpose: "Test",
+					instructions: "Test",
+					voiceProvider: "xai",
+					transferAvailable: false,
+				}),
+				updateStatus: async () => undefined,
+				appendEvent: async (input) => {
+					events.push(input as unknown as Record<string, unknown>);
+				},
+				askQuestion: async () => null,
+				pollQuestion: async () => null,
+				requestContext: async () => null,
+				pollContext: async () => null,
+				pollControl: async () => null,
+				updateTransfer: async () => undefined,
+			},
+			telephony: {
+				hangUp: async () => undefined,
+				transfer: async () => undefined,
+				sendDtmf: async () => {
+					throw new Error("Twilio DTMF rejected");
+				},
+			},
+			adapters: {
+				xai: new XaiRealtimeVoiceAdapter({ apiKey: "xai-key", url: `ws://127.0.0.1:${xaiAddr.port}` }),
+			},
+		});
+		const bridgeAddr = await bridge.listen(0, "127.0.0.1");
+		const twilioClient = await PhoneBridgeWebSocket.connect(
+			new URL(`ws://127.0.0.1:${bridgeAddr.port}/media-stream`),
+			{},
+			{ message: () => undefined, close: () => undefined },
+		);
+		twilioClient.send(
+			JSON.stringify({
+				event: "start",
+				start: { streamSid: "MZ999", customParameters: { callId: CALL_ID, streamToken: STREAM_TOKEN } },
+			}),
+		);
+		await waitFor(() => toolOutputs.length === 1);
+		const outputItem = toolOutputs[0]?.item as { output?: string } | undefined;
+		expect(JSON.parse(outputItem?.output ?? "{}")).toEqual({ ok: false, error: "Twilio DTMF rejected" });
+		expect(events.some((e) => e.action === "pressed")).toBe(false);
+
+		twilioClient.close();
+		await bridge.close();
+		await new Promise<void>((resolve) => mockXai.close(() => resolve()));
 	});
 });

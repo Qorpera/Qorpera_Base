@@ -15,3 +15,7 @@ Terminate TLS at Caddy/nginx and proxy `wss://phone-bridge.qorpera.com/media-str
 ## Database Role
 
 Connect as the least-privilege `qorpera_phone_bridge` role provisioned by migration `20260930947000_outbound_phone_calls.sql`.
+
+## Full Deployment Runbook
+
+See `deploy/first-node/RUNTIME-PHONE-CALLS.md` for Edge Function deployment, Vault secrets, instant `pg_net` wake + `pg_cron` fallback scheduling, monitoring, and acceptance checks.

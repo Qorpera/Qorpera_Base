@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { TwilioApiError, type TwilioClient } from "../_shared/twilio.ts";
+import { TwilioApiError, type TwilioClient, TwilioRestClient } from "../_shared/twilio.ts";
 import {
 	handlePhoneCallDispatch,
 	type PendingPhoneCallControl,
@@ -41,6 +41,7 @@ describe("handlePhoneCallDispatch", () => {
 			markDialing: async () => true,
 			failDial: async () => undefined,
 			claimControls: async () => [],
+			requeueControl: async () => undefined,
 			updateStatusEnded: async () => undefined,
 			updateTransferFailed: async () => undefined,
 			updateRecording: async () => undefined,
@@ -145,6 +146,7 @@ describe("handlePhoneCallDispatch", () => {
 				failedCalls.push({ callId, retryable });
 			},
 			claimControls: async () => controls,
+			requeueControl: async () => undefined,
 			updateStatusEnded: async () => undefined,
 			updateTransferFailed: async () => undefined,
 			updateRecording: async (callId, status, _sid, _path, _mime, peaks) => {
@@ -197,9 +199,141 @@ describe("handlePhoneCallDispatch", () => {
 		assert.equal(failedCalls[0]?.retryable, true);
 		assert.deepEqual(hangUps, ["CA1"]);
 		assert.equal(twimlUpdates.length, 1);
-		assert.match(twimlUpdates[0]?.twiml ?? "", /<Number>\+4599887766<\/Number>/);
+		assert.match(twimlUpdates[0]?.twiml ?? "", /statusCallbackEvent="answered"/);
+		assert.match(twimlUpdates[0]?.twiml ?? "", /\+4599887766<\/Number>/);
 		assert.equal(uploads[0]?.path, `${COMPANY_ID}/${CALL_ID}.wav`);
 		assert.equal(recordingUpdates[0]?.status, "ready");
 		assert.equal(recordingUpdates[0]?.peaksLen, 123);
+	});
+
+	it("hangs up orphaned Twilio calls when markDialing returns false or throws, marks ambiguous createCall non-retryable, and requeues failed hang_up controls", async () => {
+		const hangUps: string[] = [];
+		const failedDials: Array<{ callId: string; retryable: boolean }> = [];
+		const requeuedControls: Array<{ callId: string; control: string }> = [];
+
+		const timeoutClient = new TwilioRestClient({
+			accountSid: "AC123",
+			authToken: "token",
+			fetchImplementation: async () => {
+				throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+			},
+		});
+		await assert.rejects(
+			() =>
+				timeoutClient.createCall({
+					toE164: "+14155550199",
+					fromE164: "+15550001111",
+					twiml: "<Response/>",
+					statusCallbackUrl: "https://api.example.test/status",
+					recordingStatusCallbackUrl: "https://api.example.test/recording",
+				}),
+			(error: unknown) => error instanceof TwilioApiError && error.retryable === false,
+		);
+
+		const jobs: QueuedPhoneCallJob[] = [
+			{
+				callId: CALL_ID,
+				companyId: COMPANY_ID,
+				sessionId: SESSION_ID,
+				leaseId: LEASE_ID,
+				attemptCount: 1,
+				toE164: "+14155550199",
+				toDisplay: "+1 (415) 555-0199",
+				calleeKind: "business",
+				agentName: "Co-Founder",
+				purpose: "Cancelled mid-dial",
+				instructions: "Test markDialing=false",
+				voiceProvider: "xai",
+			},
+			{
+				callId: "14320000-0000-4000-8000-000000000402",
+				companyId: COMPANY_ID,
+				sessionId: SESSION_ID,
+				leaseId: LEASE_ID,
+				attemptCount: 1,
+				toE164: "+14155550198",
+				toDisplay: "+1 (415) 555-0198",
+				calleeKind: "business",
+				agentName: "Co-Founder",
+				purpose: "DB error after dial",
+				instructions: "Test markDialing throws",
+				voiceProvider: "xai",
+			},
+			{
+				callId: "14320000-0000-4000-8000-000000000403",
+				companyId: COMPANY_ID,
+				sessionId: SESSION_ID,
+				leaseId: LEASE_ID,
+				attemptCount: 1,
+				toE164: "+14155550197",
+				toDisplay: "+1 (415) 555-0197",
+				calleeKind: "business",
+				agentName: "Co-Founder",
+				purpose: "Timeout during create",
+				instructions: "Test non-retryable timeout",
+				voiceProvider: "xai",
+			},
+		];
+
+		const store: PhoneCallDispatchStore = {
+			claimQueued: async () => jobs,
+			markDialing: async (callId) => {
+				if (callId === CALL_ID) return false;
+				throw new Error("DB connection reset");
+			},
+			failDial: async (callId, _leaseId, _message, retryable) => {
+				failedDials.push({ callId, retryable });
+			},
+			claimControls: async () => [
+				{ callId: CALL_ID, companyId: COMPANY_ID, providerCallSid: "CA_RINGING", control: "hang_up" },
+			],
+			requeueControl: async (callId, control) => {
+				requeuedControls.push({ callId, control });
+			},
+			updateStatusEnded: async () => undefined,
+			updateTransferFailed: async () => undefined,
+			updateRecording: async () => undefined,
+		};
+
+		const twilio: TwilioClient = {
+			createCall: async (input) => {
+				if (input.toE164 === "+14155550197") return timeoutClient.createCall(input);
+				return { sid: input.toE164 === "+14155550199" ? "CA_CANCELLED" : "CA_DB_ERR" };
+			},
+			hangUpCall: async (sid) => {
+				if (sid === "CA_RINGING") throw new TwilioApiError("Twilio 503", 503, true);
+				hangUps.push(sid);
+			},
+			updateCallTwiml: async () => undefined,
+			downloadRecordingWav: async () => buildMinimalWav(),
+		};
+
+		const res = await handlePhoneCallDispatch(
+			new Request("https://api.example.test/dispatch", {
+				method: "POST",
+				headers: { apikey: SECRET },
+			}),
+			{
+				keys: [SECRET],
+				fromNumber: "+15550001111",
+				bridgeWsUrl: "wss://bridge.example.test/media-stream",
+				webhookBaseUrl: "https://api.example.test/functions/v1/phone-call-webhook",
+				store: () => store,
+				uploader: () => ({ upload: async () => undefined }),
+				twilio,
+			},
+		);
+
+		assert.equal(res.status, 200);
+		const body = (await res.json()) as Record<string, unknown>;
+		assert.equal(body.dialed, 0);
+		assert.equal(body.dialFailed, 2);
+		assert.equal(body.controlErrors, 1);
+		assert.deepEqual(hangUps, ["CA_CANCELLED", "CA_DB_ERR"]);
+		assert.deepEqual(failedDials, [
+			{ callId: "14320000-0000-4000-8000-000000000402", retryable: false },
+			{ callId: "14320000-0000-4000-8000-000000000403", retryable: false },
+		]);
+		assert.deepEqual(requeuedControls, [{ callId: CALL_ID, control: "hang_up" }]);
 	});
 });

@@ -417,6 +417,7 @@ export function cloudPhoneTools(
 							p_call_id: args.operationKey,
 							p_review_id: context.actionReviewId,
 							p_request: {
+								argumentSha256: context.argumentSha256,
 								toE164: args.toE164,
 								toDisplay: args.toDisplay,
 								...(args.calleeName ? { calleeName: args.calleeName } : {}),

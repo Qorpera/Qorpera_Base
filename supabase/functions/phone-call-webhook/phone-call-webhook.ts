@@ -44,6 +44,8 @@ export interface PhoneCallWebhookDeps {
 	readonly uploader: PhoneRecordingUploader;
 }
 
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
 function twimlResponse(xml: string, status = 200): Response {
 	return new Response(xml, {
 		status,
@@ -84,7 +86,7 @@ export async function handlePhoneCallWebhook(
 	const route = routeName(requestUrl.pathname);
 	if (!route) return jsonResponse({ error: "Not found" }, 404);
 	const callId = requestUrl.searchParams.get("callId")?.trim() ?? "";
-	if (!callId) return jsonResponse({ error: "Missing callId" }, 400);
+	if (!callId || !UUID_PATTERN.test(callId)) return jsonResponse({ error: "Invalid callId" }, 400);
 
 	const rawBody = await readBoundedText(request, 256 * 1024);
 	const params = parseFormBody(rawBody);
@@ -96,7 +98,11 @@ export async function handlePhoneCallWebhook(
 
 	const call = await deps.store.getCall(callId);
 	if (!call) return jsonResponse({ error: "Call not found" }, 404);
-	const callSid = params.CallSid?.trim();
+	const isTransferAnsweredCallback =
+		route === "transfer-status" && requestUrl.searchParams.get("event") === "answered";
+	const callSid = isTransferAnsweredCallback
+		? (params.ParentCallSid?.trim() || params.CallSid?.trim())
+		: params.CallSid?.trim();
 	if (call.providerCallSid && callSid && call.providerCallSid !== callSid) {
 		return jsonResponse({ error: "Call SID mismatch" }, 403);
 	}
@@ -148,6 +154,13 @@ export async function handlePhoneCallWebhook(
 	}
 
 	if (route === "transfer-status") {
+		if (isTransferAnsweredCallback) {
+			const legStatus = (params.CallStatus ?? "").trim().toLowerCase();
+			if (legStatus === "in-progress" || legStatus === "answered") {
+				await deps.store.updateTransfer(callId, "answered", call.transferTargetName);
+			}
+			return jsonResponse({ ok: true });
+		}
 		const dialStatus = (params.DialCallStatus ?? "").trim().toLowerCase();
 		if (dialStatus === "completed" || dialStatus === "answered") {
 			await deps.store.updateTransfer(callId, "answered", call.transferTargetName);

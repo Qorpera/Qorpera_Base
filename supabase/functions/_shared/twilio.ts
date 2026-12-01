@@ -61,12 +61,16 @@ export function buildTransferTwiml(options: {
 	readonly transferToE164: string;
 	readonly callerId: string;
 	readonly actionUrl: string;
+	readonly statusCallbackUrl?: string;
 }): string {
+	const numberAttrs = options.statusCallbackUrl
+		? ` statusCallback="${xmlEscape(options.statusCallbackUrl)}" statusCallbackEvent="answered" statusCallbackMethod="POST"`
+		: "";
 	return [
 		'<?xml version="1.0" encoding="UTF-8"?>',
 		"<Response>",
 		`<Dial callerId="${xmlEscape(options.callerId)}" action="${xmlEscape(options.actionUrl)}" method="POST" timeout="30">`,
-		`<Number>${xmlEscape(options.transferToE164)}</Number>`,
+		`<Number${numberAttrs}>${xmlEscape(options.transferToE164)}</Number>`,
 		"</Dial>",
 		"</Response>",
 	].join("");
@@ -205,9 +209,13 @@ export class TwilioRestClient implements TwilioClient {
 		params.append("RecordingStatusCallback", input.recordingStatusCallbackUrl);
 		params.append("RecordingStatusCallbackMethod", "POST");
 		params.append("RecordingStatusCallbackEvent", "completed");
-		const parsed = await this.#postForm(`/2010-04-01/Accounts/${encodeURIComponent(this.#accountSid)}/Calls.json`, params);
+		const parsed = await this.#postForm(
+			`/2010-04-01/Accounts/${encodeURIComponent(this.#accountSid)}/Calls.json`,
+			params,
+			{ retryAmbiguous: false },
+		);
 		const sid = typeof parsed.sid === "string" ? parsed.sid : "";
-		if (!sid) throw new TwilioApiError("Twilio call response missing sid", 502, true);
+		if (!sid) throw new TwilioApiError("Twilio call response missing sid", 502, false);
 		return { sid };
 	}
 
@@ -243,7 +251,12 @@ export class TwilioRestClient implements TwilioClient {
 		});
 	}
 
-	async #postForm(path: string, body: URLSearchParams): Promise<Record<string, unknown>> {
+	async #postForm(
+		path: string,
+		body: URLSearchParams,
+		options?: { readonly retryAmbiguous?: boolean },
+	): Promise<Record<string, unknown>> {
+		const retryAmbiguous = options?.retryAmbiguous ?? true;
 		return withTimeoutScope(TWILIO_API_TIMEOUT_MS, async (signal) => {
 			let response: Response;
 			try {
@@ -262,7 +275,7 @@ export class TwilioRestClient implements TwilioClient {
 				throw new TwilioApiError(
 					error instanceof Error ? error.message : "Twilio network error",
 					0,
-					true,
+					retryAmbiguous,
 				);
 			}
 			const text = await readBoundedText(response, 256 * 1024, { signal }).catch(() => "");
@@ -274,7 +287,7 @@ export class TwilioRestClient implements TwilioClient {
 				} catch {
 					if (text.trim()) detail = text.trim().slice(0, 240);
 				}
-				const retryable = response.status === 429 || response.status >= 500;
+				const retryable = response.status === 429 || (retryAmbiguous && response.status >= 500);
 				throw new TwilioApiError(detail, response.status, retryable);
 			}
 			const json = text ? (JSON.parse(text) as unknown) : {};

@@ -12,8 +12,13 @@ const PUBLIC_BASE = "https://api.qorpera.com/functions/v1/phone-call-webhook";
 const CALL_ID = "14320000-0000-4000-8000-000000000401";
 const COMPANY_ID = "14320000-0000-4000-8000-000000000101";
 
-function signedFormRequest(route: string, params: Record<string, string>, sigOverride?: string): Request {
-	const query = `?callId=${CALL_ID}`;
+function signedFormRequest(
+	route: string,
+	params: Record<string, string>,
+	sigOverride?: string,
+	extraQuery = "",
+): Request {
+	const query = `?callId=${CALL_ID}${extraQuery}`;
 	const fullUrl = `${PUBLIC_BASE}/${route}${query}`;
 	const signature = sigOverride ?? computeTwilioSignature(AUTH_TOKEN, fullUrl, params);
 	return new Request(`https://internal.local/phone-call-webhook/${route}${query}`, {
@@ -86,6 +91,21 @@ describe("handlePhoneCallWebhook", () => {
 			},
 		);
 		assert.equal(badSid.status, 403);
+
+		const badUuid = await handlePhoneCallWebhook(
+			new Request("https://internal.local/phone-call-webhook/status?callId=not-a-uuid", {
+				method: "POST",
+				body: "",
+			}),
+			{
+				authToken: AUTH_TOKEN,
+				publicBaseUrl: PUBLIC_BASE,
+				store,
+				twilio: { downloadRecordingWav: async () => buildMinimalWav() },
+				uploader: { upload: async () => undefined },
+			},
+		);
+		assert.equal(badUuid.status, 400);
 	});
 
 	it("handles status, transfer-status, and recording callbacks end to end", async () => {
@@ -127,13 +147,28 @@ describe("handlePhoneCallWebhook", () => {
 		assert.equal(statuses[0]?.outcome, "answered");
 		assert.equal(statuses[0]?.durationMs, 47000);
 
+		const answeredLegRes = await handlePhoneCallWebhook(
+			signedFormRequest(
+				"transfer-status",
+				{ CallSid: "CA_CHILD_LEG", ParentCallSid: "CA12345", CallStatus: "in-progress" },
+				undefined,
+				"&event=answered",
+			),
+			deps,
+		);
+		assert.equal(answeredLegRes.status, 200);
+		assert.equal(transfers.length, 1);
+		assert.equal(transfers[0]?.state, "answered");
+		assert.equal(statuses.length, 1);
+
 		const transferRes = await handlePhoneCallWebhook(
 			signedFormRequest("transfer-status", { CallSid: "CA12345", DialCallStatus: "completed" }),
 			deps,
 		);
 		assert.equal(transferRes.status, 200);
 		assert.match(await transferRes.text(), /<Hangup\/>/);
-		assert.equal(transfers[0]?.state, "answered");
+		assert.equal(transfers[1]?.state, "answered");
+		assert.equal(statuses[1]?.endReason, "handed_off");
 
 		const recRes = await handlePhoneCallWebhook(
 			signedFormRequest("recording", {

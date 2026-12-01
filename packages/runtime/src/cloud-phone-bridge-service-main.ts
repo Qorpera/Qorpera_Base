@@ -147,12 +147,14 @@ function createTwilioTelephony(options: {
 			await postCallUpdate(providerCallSid, new URLSearchParams({ Status: "completed" }));
 		},
 		async transfer(providerCallSid, targetE164, callId) {
-			const actionUrl = `${webhookBase}/transfer-status?callId=${encodeURIComponent(callId)}`;
+			const encodedId = encodeURIComponent(callId);
+			const actionUrl = `${webhookBase}/transfer-status?callId=${encodedId}`;
+			const statusCallbackUrl = `${webhookBase}/transfer-status?callId=${encodedId}&event=answered`;
 			const twiml = [
 				'<?xml version="1.0" encoding="UTF-8"?>',
 				"<Response>",
 				`<Dial callerId="${xmlEscape(options.fromNumber)}" action="${xmlEscape(actionUrl)}" method="POST" timeout="30">`,
-				`<Number>${xmlEscape(targetE164)}</Number>`,
+				`<Number statusCallback="${xmlEscape(statusCallbackUrl)}" statusCallbackEvent="answered" statusCallbackMethod="POST">${xmlEscape(targetE164)}</Number>`,
 				"</Dial>",
 				"</Response>",
 			].join("");

@@ -78,6 +78,15 @@ function createStore(secretKey: string): PhoneCallDispatchStore {
 			if (error) throw new Error(error.message);
 			return Array.isArray(data) ? data : [];
 		},
+		async requeueControl(callId, control, targetE164, targetName) {
+			const { error } = await client.rpc("qorpera_requeue_phone_call_control", {
+				p_call_id: callId,
+				p_control: control,
+				p_target_e164: targetE164 ?? null,
+				p_target_name: targetName ?? null,
+			});
+			if (error) throw new Error(error.message);
+		},
 		async updateStatusEnded(callId, endReason) {
 			const { error } = await client.rpc("qorpera_phone_call_update_status", {
 				p_call_id: callId,

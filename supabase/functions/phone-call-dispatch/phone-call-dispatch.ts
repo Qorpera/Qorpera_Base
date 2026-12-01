@@ -40,6 +40,12 @@ export interface PhoneCallDispatchStore {
 	markDialing(callId: string, leaseId: string, providerCallSid: string, streamTokenHash: string): Promise<boolean>;
 	failDial(callId: string, leaseId: string, message: string, retryable: boolean): Promise<void>;
 	claimControls(limit: number): Promise<PendingPhoneCallControl[]>;
+	requeueControl(
+		callId: string,
+		control: "hang_up" | "transfer" | "retry_recording",
+		targetE164?: string,
+		targetName?: string,
+	): Promise<void>;
 	updateStatusEnded(callId: string, endReason: string): Promise<void>;
 	updateTransferFailed(callId: string): Promise<void>;
 	updateRecording(
@@ -102,22 +108,37 @@ export async function handlePhoneCallDispatch(
 			callId: job.callId,
 			streamToken,
 		});
+		let created: { readonly sid: string };
 		try {
-			const created = await deps.twilio.createCall({
+			created = await deps.twilio.createCall({
 				toE164: job.toE164,
 				fromE164: deps.fromNumber,
 				twiml,
 				statusCallbackUrl: `${webhookBase}/status?callId=${encodeURIComponent(job.callId)}`,
 				recordingStatusCallbackUrl: `${webhookBase}/recording?callId=${encodeURIComponent(job.callId)}`,
 			});
-			await store.markDialing(job.callId, job.leaseId, created.sid, streamTokenHash);
-			summary.dialed += 1;
 		} catch (error) {
 			const retryable = error instanceof TwilioApiError ? error.retryable : false;
 			const message = error instanceof Error ? error.message : "Failed to initiate phone call";
 			await store.failDial(job.callId, job.leaseId, message, retryable);
 			summary.dialFailed += 1;
+			continue;
 		}
+		let marked = false;
+		try {
+			marked = await store.markDialing(job.callId, job.leaseId, created.sid, streamTokenHash);
+		} catch (error) {
+			await deps.twilio.hangUpCall(created.sid).catch(() => undefined);
+			const message = error instanceof Error ? error.message : "Failed to record dialing state";
+			await store.failDial(job.callId, job.leaseId, message, false).catch(() => undefined);
+			summary.dialFailed += 1;
+			continue;
+		}
+		if (!marked) {
+			await deps.twilio.hangUpCall(created.sid).catch(() => undefined);
+			continue;
+		}
+		summary.dialed += 1;
 	}
 
 	const controls = await store.claimControls(limit);
@@ -133,10 +154,12 @@ export async function handlePhoneCallDispatch(
 				if (!ctrl.providerCallSid || !ctrl.targetE164) {
 					await store.updateTransferFailed(ctrl.callId);
 				} else {
+					const encodedId = encodeURIComponent(ctrl.callId);
 					const transferTwiml = buildTransferTwiml({
 						transferToE164: ctrl.targetE164,
 						callerId: deps.fromNumber,
-						actionUrl: `${webhookBase}/transfer-status?callId=${encodeURIComponent(ctrl.callId)}`,
+						actionUrl: `${webhookBase}/transfer-status?callId=${encodedId}`,
+						statusCallbackUrl: `${webhookBase}/transfer-status?callId=${encodedId}&event=answered`,
 					});
 					await deps.twilio.updateCallTwiml(ctrl.providerCallSid, transferTwiml);
 				}
@@ -154,7 +177,9 @@ export async function handlePhoneCallDispatch(
 				summary.controlsHandled += 1;
 			}
 		} catch {
-			if (ctrl.control === "transfer") {
+			if (ctrl.control === "hang_up") {
+				await store.requeueControl(ctrl.callId, "hang_up").catch(() => undefined);
+			} else if (ctrl.control === "transfer") {
 				await store.updateTransferFailed(ctrl.callId).catch(() => undefined);
 			} else if (ctrl.control === "retry_recording") {
 				await store.updateRecording(ctrl.callId, "failed", ctrl.recordingSid).catch(() => undefined);
