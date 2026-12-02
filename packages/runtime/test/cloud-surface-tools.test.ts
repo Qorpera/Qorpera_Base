@@ -3230,6 +3230,11 @@ describe("cloud surface runtime tools", () => {
 			const sessionId = randomUUID();
 			const leaseToken = randomUUID();
 			const fullPrompt = `${"Design the mobile meditation preview flow. ".repeat(65)}FULL_PROMPT_TAIL`;
+			const wholeReply = `${"Make the breathing timer calmer and slower. ".repeat(240)}WHOLE_REPLY_TAIL`;
+			const turnInput = {
+				recorded: `${wholeReply.slice(0, 1900)}\n[Cut here: this is the start of a message of ${wholeReply.length} characters.]`,
+				whole: wholeReply,
+			};
 			const codingWake = {
 				schema: "qorpera.wake-envelope/v1",
 				id: randomUUID(),
@@ -3325,6 +3330,7 @@ describe("cloud surface runtime tools", () => {
 					surfaceSlug: "meditation-app",
 					surfaceTitle: "Meditationsapp",
 					fullPrompt,
+					wholeTurnInput: turnInput,
 					memberImages: [
 						{
 							clientInputId: codingInputId,
@@ -3409,6 +3415,7 @@ describe("cloud surface runtime tools", () => {
 								surfaceTitle: "Meditationsapp",
 								sourceKind: "code_repo",
 								prompt: fullPrompt,
+								turnInput,
 								state: "running",
 								repositoryKey: "surfaces/meditation-app",
 								folderRoot: null,

@@ -265,6 +265,7 @@ import {
 	parseSurfaceConflictDetails,
 	parseSurfaceTurnOpenChanges,
 	parseSurfaceTurnResolvedChanges,
+	parseSurfaceWholeTurnInput,
 	type SurfaceCodingTurnBinding,
 } from "./cloud-surface-turn-context.ts";
 import {
@@ -2452,6 +2453,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			briefMarkdown:
 				briefMarkdown ?? (typeof sessionTurnRaw.briefSummary === "string" ? sessionTurnRaw.briefSummary : null),
 			fullPrompt: sessionTurnRaw.prompt,
+			wholeTurnInput: parseSurfaceWholeTurnInput(sessionTurnRaw.turnInput),
 			repositoryKey: typeof sessionTurnRaw.repositoryKey === "string" ? sessionTurnRaw.repositoryKey : null,
 			...(typeof sessionTurnRaw.repositorySubpath === "string"
 				? { repositorySubpath: sessionTurnRaw.repositorySubpath }
