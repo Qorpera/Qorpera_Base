@@ -507,10 +507,10 @@ a.surface-address-row:hover { text-decoration: none; }
 	.surface-notch:has(> .surface-pill > .surface-toggle[data-toggle="device"]:only-child) { display: none; }
 }
 @container (max-width: 23em) {
-	.surface-pill > .surface-zoom,
-	.surface-pill > .surface-pill-divider:has(+ .surface-zoom),
-	.surface-pill > .surface-zoom:first-child + .surface-pill-divider { display: none; }
-	.surface-notch:has(> .surface-pill > .surface-zoom:only-child) { display: none; }
+	.surface-pill > .surface-zoom:not(.is-zoomed),
+	.surface-pill > .surface-pill-divider:has(+ .surface-zoom:not(.is-zoomed)),
+	.surface-pill > .surface-zoom:not(.is-zoomed):first-child + .surface-pill-divider,
+	.surface-pill > .surface-zoom .surface-zoom-step { display: none; }
 	.surface-pill:has(> :is([data-toggle="mode"], .surface-publish)) > .surface-pill-address { width: 28px; }
 	.surface-pill > .surface-hide-panels { width: 28px; }
 	.surface-toggle > button { padding: 0 6px; font-size: 12px; }

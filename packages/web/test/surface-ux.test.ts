@@ -2513,7 +2513,7 @@ describe("unified agents, the retired Members surface, and Thetaband orchestrati
 		store.dispose();
 	});
 
-	it("keeps the drawer side-by-side when the stage fits 420+ design px, caps width to leave 320 design px when space allows, and toggles overlay below 420 design px", async () => {
+	it("keeps the drawer side-by-side when the stage fits 460+ design px, caps width to leave 320 design px when space allows, and toggles overlay below 460 design px", async () => {
 		localStorage.setItem("qorpera.web.surface-drawer-width.v1", "560");
 		const surface = summary({ kind: "website", icon: "globe" });
 		const pending = session([], { surfaceId: surface.id, title: "Landing refresh" });
@@ -2551,12 +2551,12 @@ describe("unified agents, the retired Members surface, and Thetaband orchestrati
 			expect(resizer.getAttribute("aria-valuemax")).toBe(String(expectedCap700));
 			expect(stageWidth - drawerPx).toBeGreaterThanOrEqual(Math.floor(320 * scale));
 
-			stageWidth = Math.ceil(466 * scale);
+			stageWidth = Math.ceil(460 * scale);
 			window.dispatchEvent(new Event("qorpera-rail-resize"));
 			expect(drawer.classList.contains("is-overlay")).toBe(false);
 			expect(Number(resizer.getAttribute("aria-valuenow"))).toBe(260);
 
-			stageWidth = Math.floor(400 * scale);
+			stageWidth = Math.floor(459 * scale);
 			window.dispatchEvent(new Event("qorpera-rail-resize"));
 			expect(drawer.classList.contains("is-overlay")).toBe(true);
 

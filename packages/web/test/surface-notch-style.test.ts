@@ -163,11 +163,13 @@ describe("surface notch track spacing", () => {
 		expect(declarations(".surface-publish-change p")).toContain("overflow-wrap: anywhere");
 	});
 
-	it("hides zoom controls and tightens pill controls below 23em so narrow side-by-side canvases keep Hide panels unclipped", () => {
+	it("hides default zoom and step buttons below 23em while keeping the zoomed menu and Hide panels", () => {
 		const tight = containerBlock("max-width: 23em");
-		expect(tight).toContain(".surface-pill > .surface-zoom");
-		expect(tight).toContain(".surface-pill > .surface-pill-divider:has(+ .surface-zoom)");
-		expect(tight).toContain(".surface-pill > .surface-zoom:first-child + .surface-pill-divider");
+		expect(tight).toContain(".surface-pill > .surface-zoom:not(.is-zoomed)");
+		expect(tight).toContain(".surface-pill > .surface-pill-divider:has(+ .surface-zoom:not(.is-zoomed))");
+		expect(tight).toContain(".surface-pill > .surface-zoom:not(.is-zoomed):first-child + .surface-pill-divider");
+		expect(tight).toContain(".surface-pill > .surface-zoom .surface-zoom-step");
+		expect(tight).not.toContain(".surface-zoom:only-child");
 		expect(declarations(".surface-pill > .surface-hide-panels", tight)).toContain("width: 28px");
 		expect(declarations(".surface-toggle > button", tight)).toContain("padding: 0 6px");
 		expect(declarations(".surface-page.has-drawer .surface-composer")).toContain("calc(100% - 24px)");
