@@ -148,8 +148,29 @@ describe("the conversation a folder session's turn is given", () => {
 		expect(Number(note?.[1])).toBe(total - 4_000 - newestRoom);
 	});
 
-	it("takes a speaker's line as where a message starts, not a short line or a heading inside a message", () => {
-		const inside = `Mette Holm:\nIntro.\n\nNotes:\n${"a".repeat(600)}\n\n## Plan\n${"b".repeat(600)}\n\nNotes:\nend`;
+	it("keeps the founder's newest message when the conversation begins with the agent's own reply and little room is left", () => {
+		const reply = (round: number) => `You:\n第${round}回の返事。${"返事の作り物の一文。".repeat(300)}`;
+		const newestMessage = `Jonas:\n${"新しい指示。".repeat(100)}LAST WORD`;
+		const question = "## Your open question\nA か B か？";
+		const whole = [
+			"計画を最初から作る。",
+			CONVERSATION,
+			reply(1),
+			"Jonas:\n直してください。",
+			reply(2),
+			newestMessage,
+			question,
+		].join("\n\n");
+		const brief = briefOf(whole, "概要。".repeat(2_600));
+		for (const room of [1_000, Buffer.byteLength(brief) - 9_000, Buffer.byteLength(brief) - 7_000]) {
+			const given = requestOf(surfaceTurnBriefWithin(brief, whole, room));
+			const newest = given.split(LEFT_OUT).at(-1) ?? "";
+			expect(newest, String(room)).toBe(`${newestMessage}\n\n${question}`);
+		}
+	});
+
+	it("starts the newest part at the first line that looks like a speaker's and passes none, a heading inside a message is not one", () => {
+		const inside = `Mette Holm:\nIntro.\n\n## Plan\n${"b".repeat(1_200)}\n\nNotes:\n${"a".repeat(300)}`;
 		const whole = [
 			"Build the plan from scratch.",
 			`${CONVERSATION}\n(3 earlier messages are left out.)`,
@@ -159,7 +180,7 @@ describe("the conversation a folder session's turn is given", () => {
 		].join("\n\n");
 		expect(whole.length).toBeGreaterThan(SURFACE_MAX_PROMPT_CHARS + 2_000);
 		const newest = requestIn(whole).split(LEFT_OUT).at(-1) ?? "";
-		expect(newest.startsWith("Mette Holm:\nIntro.\n\nNotes:\n")).toBe(true);
+		expect(newest).toMatch(/^(Mette Holm:\nIntro\.|Notes:\na)/);
 		expect(newest.endsWith("Mette Holm:\nMove the price up. LAST WORD\n\n## Your open question\nA or B?")).toBe(true);
 	});
 

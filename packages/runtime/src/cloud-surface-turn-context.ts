@@ -600,20 +600,12 @@ function firstCharacters(text: string, limit: number): string {
 const SURFACE_REQUEST_HEADING = "## Full Surface Request\n";
 const SURFACE_REQUEST_START_CHARS = 4_000;
 const SURFACE_REQUEST_MIN_BYTES = 8 * 1024;
-const SURFACE_CONVERSATION_FIRST_SPEAKER =
-	/\n\n## The conversation since this request\n[^\n]*(?:\n\([^\n]*\))?\n\n([^\n]{1,80}):\n/;
-const SURFACE_OPEN_QUESTION_HEADING = "## Your open question\n";
+const SURFACE_MESSAGE_START = /\n\n(?=[^\n]{1,80}:\n|## Your open question\n)/;
 const SURFACE_MESSAGE_SCAN_CHARS = 4_100;
 const SURFACE_FINISH_TOOLS = ["coding_finish", "mcp__qorpera__coding_finish"];
 
 export function rewriteSurfaceReplyMentions(text: string, finishTool: string): string {
 	return text.replaceAll("surface_reply", finishTool).replaceAll("surface_ask", finishTool.replace("finish", "ask"));
-}
-
-function surfaceMessageStart(text: string): RegExp {
-	const speakers = ["You", "A teammate", SURFACE_CONVERSATION_FIRST_SPEAKER.exec(text)?.[1] ?? "You"];
-	const names = [...new Set(speakers)].map((name) => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
-	return new RegExp(`\\n\\n(?=(?:${names}):\\n|${SURFACE_OPEN_QUESTION_HEADING})`);
 }
 
 function startAndNewestCharacters(text: string, limit: number, maxBytes = Number.POSITIVE_INFINITY): string {
@@ -645,7 +637,7 @@ function startAndNewestCharacters(text: string, limit: number, maxBytes = Number
 	const cut = characters.length - newest;
 	let kept = characters.slice(cut).join("");
 	const lead = characters.slice(Math.max(start, cut - 2), cut).join("");
-	const message = surfaceMessageStart(text).exec(`${lead}${kept.slice(0, SURFACE_MESSAGE_SCAN_CHARS)}`);
+	const message = SURFACE_MESSAGE_START.exec(`${lead}${kept.slice(0, SURFACE_MESSAGE_SCAN_CHARS)}`);
 	const skipped = message ? message.index + 2 - lead.length : 0;
 	if (skipped > 0) {
 		newest -= Array.from(kept.slice(0, skipped)).length;

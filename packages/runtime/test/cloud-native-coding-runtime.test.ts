@@ -1304,6 +1304,60 @@ describe("the coding composition of a native turn", () => {
 				Buffer.byteLength(JSON.stringify(recorded)),
 		);
 	});
+	const surfaceConversationHeading =
+		'## The conversation since this request\nOldest first. "You" is what you said in earlier turns of this session. Act on the newest member message; the request above is where the session began.';
+	async function composedSurfacePrompt(
+		kind: "git_repo" | "surface_folder",
+		session: {
+			readonly fullPrompt: string;
+			readonly briefMarkdown: string;
+			readonly identityContext?: { briefMarkdown: string; voiceSummary: string; tokensJson: string };
+		},
+	): Promise<string> {
+		const f = fixture();
+		const sessionId = "22222222-2222-4222-8222-222222222222";
+		Object.assign(f.coding, { sequence: 2 });
+		const wake = structuredClone(f.turn.wake) as unknown as { payload: Record<string, unknown> };
+		wake.payload.sequence = 2;
+		if (kind === "surface_folder") {
+			f.coding.repository = null as unknown as typeof f.coding.repository;
+			Object.assign(f.coding, { workspaceKind: "surface_folder", surfaceSessionId: sessionId });
+			wake.payload.coding = { harness: "codex", workspaceKind: "surface_folder" };
+		} else {
+			f.coding.repository = { host: "qorpera", owner: "surfaces", name: "website", baseBranch: "main" };
+		}
+		f.turnContext.earlierTurns = [
+			{ sequence: 1, input: { from: "dispatch", text: null }, submitted: null, outcome: null },
+		];
+		f.turnContext.input = { from: "member", text: "B。値段を上に。LAST WORD", answers: null };
+		let prompt = "";
+		vi.mocked(runCloudNativeRunToolSession).mockImplementationOnce(async (options) => {
+			prompt = options.prompt ?? "";
+			throw new Error("stop after composing");
+		});
+		await expect(
+			f.runtime.execute(f.request, "/private", f.context.signal, {
+				...f.turn,
+				wake: wake as unknown as CloudWakeEnvelope,
+				surfaceSession: {
+					sessionId,
+					surfaceSlug: "website",
+					surfaceTitle: "Website",
+					...session,
+					...(kind === "surface_folder"
+						? {
+								sourceKind: "folder" as const,
+								repositoryKey: null,
+								folderRoot: "surfaces/website",
+								stageSurfacePatch: vi.fn(),
+							}
+						: { repositoryKey: "surfaces/website", recordChange: vi.fn() }),
+				},
+			}),
+		).rejects.toThrow("stop after composing");
+		return prompt;
+	}
+
 	it.each(["git_repo", "surface_folder"] as const)(
 		"keeps the newest message and the open question of a long conversation when the brief of a %s turn must shrink to fit",
 		async (kind) => {
@@ -1313,54 +1367,13 @@ describe("the coding composition of a native turn", () => {
 			});
 			const fullPrompt = [
 				"計画を最初から作る。surface_reply と書いた。",
-				'## The conversation since this request\nOldest first. "You" is what you said in earlier turns of this session. Act on the newest member message; the request above is where the session began.',
+				surfaceConversationHeading,
 				...said,
 				"Jonas:\nB。値段を上に。LAST WORD",
 				"## Your open question\n保存した頁を先に承認しますか（A）、書き直しますか（B）？",
 			].join("\n\n");
 			expect(Array.from(fullPrompt).length).toBeGreaterThan(24_000);
-			const f = fixture();
-			const sessionId = "22222222-2222-4222-8222-222222222222";
-			Object.assign(f.coding, { sequence: 2 });
-			const wake = structuredClone(f.turn.wake) as unknown as { payload: Record<string, unknown> };
-			wake.payload.sequence = 2;
-			if (kind === "surface_folder") {
-				f.coding.repository = null as unknown as typeof f.coding.repository;
-				Object.assign(f.coding, { workspaceKind: "surface_folder", surfaceSessionId: sessionId });
-				wake.payload.coding = { harness: "codex", workspaceKind: "surface_folder" };
-			} else {
-				f.coding.repository = { host: "qorpera", owner: "surfaces", name: "website", baseBranch: "main" };
-			}
-			f.turnContext.earlierTurns = [
-				{ sequence: 1, input: { from: "dispatch", text: null }, submitted: null, outcome: null },
-			];
-			f.turnContext.input = { from: "member", text: "B。値段を上に。LAST WORD", answers: null };
-			let prompt = "";
-			vi.mocked(runCloudNativeRunToolSession).mockImplementationOnce(async (options) => {
-				prompt = options.prompt ?? "";
-				throw new Error("stop after composing");
-			});
-			await expect(
-				f.runtime.execute(f.request, "/private", f.context.signal, {
-					...f.turn,
-					wake: wake as unknown as CloudWakeEnvelope,
-					surfaceSession: {
-						sessionId,
-						surfaceSlug: "website",
-						surfaceTitle: "Website",
-						briefMarkdown: "概要。".repeat(2_600),
-						fullPrompt,
-						...(kind === "surface_folder"
-							? {
-									sourceKind: "folder" as const,
-									repositoryKey: null,
-									folderRoot: "surfaces/website",
-									stageSurfacePatch: vi.fn(),
-								}
-							: { repositoryKey: "surfaces/website", recordChange: vi.fn() }),
-					},
-				}),
-			).rejects.toThrow("stop after composing");
+			const prompt = await composedSurfacePrompt(kind, { fullPrompt, briefMarkdown: "概要。".repeat(2_600) });
 			expect(Buffer.byteLength(prompt)).toBeLessThanOrEqual(64 * 1024);
 			expect(Buffer.byteLength(prompt)).toBeGreaterThan(64 * 1024 - 4_200 * 3);
 			const request = prompt.slice(prompt.indexOf("## Full Surface Request\n"));
@@ -1378,6 +1391,47 @@ describe("the coding composition of a native turn", () => {
 			expect(prompt).not.toContain("...[truncated]");
 		},
 	);
+
+	it("keeps the founder's newest message when the conversation begins with the session's own reply and little room is left for it", async () => {
+		const reply = (round: number) => `You:\n第${round}回の返事。${"返事の作り物の一文。".repeat(300)}`;
+		const newestMessage = `Jonas:\n${"新しい指示。".repeat(100)}LAST WORD`;
+		const question = "## Your open question\nA か B か？";
+		const fullPrompt = [
+			"計画を最初から作る。",
+			surfaceConversationHeading,
+			reply(1),
+			"Jonas:\n直してください。",
+			reply(2),
+			newestMessage,
+			question,
+		].join("\n\n");
+		const briefMarkdown = "概要。".repeat(2_600);
+		const without = await composedSurfacePrompt("surface_folder", { fullPrompt: "短い依頼。", briefMarkdown });
+		expect(without).not.toContain("## Full Surface Request\n");
+		const padding = 64 * 1024 - Buffer.byteLength(without) - 12_000;
+		expect(padding).toBeGreaterThan(6_000);
+		expect(padding).toBeLessThan(30_000);
+		const filler = "社".repeat(Math.floor(padding / 3));
+		const prompt = await composedSurfacePrompt("surface_folder", {
+			fullPrompt,
+			briefMarkdown,
+			identityContext: {
+				briefMarkdown: filler.slice(0, 4_000),
+				voiceSummary: filler.slice(4_000, 6_000) || "声。",
+				tokensJson: filler.slice(6_000) || "{}",
+			},
+		});
+		expect(Buffer.byteLength(prompt)).toBeLessThanOrEqual(64 * 1024);
+		expect(prompt).not.toContain("...[truncated]");
+		const request = prompt.slice(prompt.indexOf("## Full Surface Request\n"));
+		expect(Buffer.byteLength(request)).toBeGreaterThan(3_000);
+		expect(Buffer.byteLength(request)).toBeLessThan(14_000);
+		const newest =
+			request
+				.split(/\n\n\[\d+ characters are left out here, from the middle\. What follows is the newest part\.\]\n\n/)
+				.at(-1) ?? "";
+		expect(newest.startsWith(`${newestMessage}\n\n${question}\n\n`)).toBe(true);
+	});
 	it("forwards verified coding screenshot images through the tool boundary and context view, and refuses forged image provenance", async () => {
 		const f = fixture();
 		const png = pngFile(pngHeader(2, 1, 8, 2), pngRows([[255, 0, 0, 0, 0, 255]]));
