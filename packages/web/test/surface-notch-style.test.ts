@@ -165,13 +165,15 @@ describe("surface notch track spacing", () => {
 
 	it("hides default zoom and step buttons below 23em while keeping the zoomed menu and Hide panels", () => {
 		const tight = containerBlock("max-width: 23em");
+		expect(declarations(".surface-pill", tight)).toContain("padding: 0 2px");
 		expect(tight).toContain(".surface-pill > .surface-zoom:not(.is-zoomed)");
 		expect(tight).toContain(".surface-pill > .surface-pill-divider:has(+ .surface-zoom:not(.is-zoomed))");
 		expect(tight).toContain(".surface-pill > .surface-zoom:not(.is-zoomed):first-child + .surface-pill-divider");
 		expect(tight).toContain(".surface-pill > .surface-zoom .surface-zoom-step");
+		expect(declarations(".surface-pill > .surface-zoom .surface-zoom-value", tight)).toContain("min-width: 0");
 		expect(tight).not.toContain(".surface-zoom:only-child");
-		expect(declarations(".surface-pill > .surface-hide-panels", tight)).toContain("width: 28px");
-		expect(declarations(".surface-toggle > button", tight)).toContain("padding: 0 6px");
+		expect(declarations(".surface-pill > .surface-hide-panels", tight)).toContain("width: 26px");
+		expect(declarations(".surface-toggle > button", tight)).toContain("padding: 0 4px");
 		expect(declarations(".surface-page.has-drawer .surface-composer")).toContain("calc(100% - 24px)");
 	});
 });
