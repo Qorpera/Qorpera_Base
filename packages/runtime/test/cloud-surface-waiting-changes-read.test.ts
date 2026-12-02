@@ -18,6 +18,7 @@ import {
 	createSurfaceSessionOwnOverlay,
 	parseSurfaceSessionOpenChanges,
 	SURFACE_SESSION_CHANGE_PAGE_CHARS,
+	SURFACE_SESSION_CHANGES_LISTED,
 	type SurfaceSessionChangePageReader,
 } from "../src/cloud-surface-preview-overlay.ts";
 import { buildSurfaceTurnBrief } from "../src/cloud-surface-turn-context.ts";
@@ -37,6 +38,7 @@ function pagesOf(stored: ReadonlyMap<string, string>): {
 	readonly asked: { changeId: string; offset: number; limit: number }[];
 } {
 	const asked: { changeId: string; offset: number; limit: number }[] = [];
+	const order = [...stored.keys()];
 	return {
 		asked,
 		reader: async (request) => {
@@ -46,10 +48,19 @@ function pagesOf(stored: ReadonlyMap<string, string>): {
 				return { schema: "qorpera.native-surface-session-change/v1", changeId: request.changeId, found: false };
 			}
 			const chars = Array.from(text);
+			const at = order.indexOf(request.changeId);
 			return {
 				schema: "qorpera.native-surface-session-change/v1",
 				changeId: request.changeId,
 				found: true,
+				seq: at + 1,
+				title: `Waiting change ${at + 1}`,
+				summary: `Summary ${at + 1}`,
+				status: "staged",
+				optionGroupKey: null,
+				optionGroupTitle: null,
+				previewBaseChangeIds: [],
+				nextChangeId: order[at + 1] ?? null,
 				totalChars: chars.length,
 				sha256: createHash("sha256").update(text).digest("hex"),
 				offset: request.offset,
@@ -578,6 +589,117 @@ describe("filling in the waiting changes a turn read had to cut", () => {
 		);
 		expect(brief.match(/waiting version not loaded this turn/g)).toHaveLength(4);
 		expect(brief).toMatch(/Waiting change 5 · paths: pages\/fine\.md\n/);
+	});
+
+	function fortyWaiting(lastListedWhole: boolean) {
+		const stored = new Map<string, string>();
+		const ids = Array.from({ length: 40 }, (_, at) => {
+			const changeId = randomUUID();
+			stored.set(changeId, storedChange(`pages/p${at + 1}.md`, `Waiting page ${at + 1}`));
+			return changeId;
+		});
+		const listed = parseSurfaceSessionOpenChanges(
+			ids.slice(0, SURFACE_SESSION_CHANGES_LISTED).map((changeId, at) =>
+				(at === SURFACE_SESSION_CHANGES_LISTED - 1 ? !lastListedWhole : at % 3 === 0)
+					? cutChange(changeId, at + 1, [`pages/p${at + 1}.md`])
+					: {
+							...cutChange(changeId, at + 1, [`pages/p${at + 1}.md`]),
+							truncated: false,
+							...(JSON.parse(stored.get(changeId) ?? "{}") as Record<string, unknown>),
+						},
+			),
+		);
+		return { stored, ids, listed };
+	}
+
+	it("follows on from the last change the turn listed, so the thirty-third waiting change and later ones are read too", async () => {
+		for (const lastListedWhole of [true, false]) {
+			const { stored, ids, listed } = fortyWaiting(lastListedWhole);
+			expect(listed).toHaveLength(SURFACE_SESSION_CHANGES_LISTED);
+			expect(Boolean(listed.at(-1)?.patchManifest)).toBe(lastListedWhole);
+			const pages = pagesOf(stored);
+			const all = await completeSurfaceSessionOpenChanges(listed, pages.reader, signal);
+			expect(all.map((change) => change.changeId)).toEqual(ids);
+			expect(all.map((change) => change.seq)).toEqual(ids.map((_, at) => at + 1));
+			expect(all.every((change) => change.patchManifest?.length === 1 && !change.truncated)).toBe(true);
+			expect(all[39]).toMatchObject({
+				title: "Waiting change 40",
+				summary: "Summary 40",
+				kind: "folder_patch",
+				status: "staged",
+				affectedPaths: ["pages/p40.md"],
+				patchManifest: [{ op: "write_text", path: "pages/p40.md", content: "Waiting page 40" }],
+			});
+			expect(pages.asked.filter((page) => page.limit === 1)).toEqual(
+				lastListedWhole ? [{ changeId: ids[31], offset: 0, limit: 1 }] : [],
+			);
+
+			const overlay = createSurfaceSessionOwnOverlay({
+				folderRoot: "strategy",
+				sessionOpenChanges: all,
+				baseReader: { readText: async () => null },
+			});
+			expect(await overlay?.prepare(signal)).toEqual({ status: "ready", skippedPaths: [] });
+			const read = await overlay?.lookup("strategy/pages/p40.md", signal);
+			expect(read?.kind === "file" ? read.content : null).toBe("Waiting page 40");
+		}
+	});
+
+	it("tells the session its waiting files are not all known when the changes past the listed ones cannot be read", async () => {
+		const { stored, ids, listed } = fortyWaiting(true);
+		const pages = pagesOf(stored);
+		const failingAt = async (failing: string) =>
+			completeSurfaceSessionOpenChanges(
+				listed,
+				async (request, pageSignal) => {
+					if (request.changeId === failing && (failing !== ids[31] || request.limit === 1))
+						throw new Error("transport");
+					return pages.reader(request, pageSignal);
+				},
+				signal,
+			);
+		const briefOf = async (changes: Awaited<ReturnType<typeof failingAt>>) => {
+			const overlay = createSurfaceSessionOwnOverlay({
+				folderRoot: "strategy",
+				sessionOpenChanges: changes,
+				baseReader: { readText: async () => null },
+			});
+			const status = await overlay?.prepare(signal);
+			expect(status).toEqual({ status: "truncated", skippedPaths: [] });
+			return buildSurfaceTurnBrief({
+				sessionId: randomUUID(),
+				surfaceSlug: "strategy",
+				surfaceTitle: "Strategy",
+				sourceKind: "folder",
+				briefMarkdown: null,
+				folderRoot: "strategy",
+				sessionOpenChanges: changes,
+				sessionOverlayStatus: status?.status ?? null,
+				sessionOverlaySkippedPaths: status?.skippedPaths ?? null,
+			});
+		};
+		const warning =
+			"Some of them could not be loaded this turn, so `company_read` under `strategy/` shows the saved files, not your waiting versions. Never rewrite such a file from memory";
+
+		const noPointer = await failingAt(ids[31] ?? "");
+		expect(noPointer).toHaveLength(SURFACE_SESSION_CHANGES_LISTED);
+		expect(noPointer.at(-1)).toMatchObject({
+			changeId: ids[31],
+			seq: 32,
+			title: "Waiting change 32",
+			truncated: true,
+			pathsTruncated: true,
+			patchManifest: null,
+		});
+		expect(await briefOf(noPointer)).toContain(warning);
+
+		const brokenAt36 = await failingAt(ids[35] ?? "");
+		expect(brokenAt36.map((change) => change.changeId)).toEqual(ids.slice(0, 36));
+		expect(brokenAt36.slice(0, 35).every((change) => change.patchManifest?.length === 1)).toBe(true);
+		expect(brokenAt36[35]).toMatchObject({ changeId: ids[35], seq: 36, truncated: true, pathsTruncated: true });
+		const brief = await briefOf(brokenAt36);
+		expect(brief).toContain(warning);
+		expect(brief.match(/waiting version not loaded this turn/g)).toHaveLength(1);
 	});
 
 	it("stops with the turn when the turn is stopped while pieces are being read", async () => {

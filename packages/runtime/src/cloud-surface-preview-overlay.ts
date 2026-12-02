@@ -17,6 +17,8 @@ const OVERLAY_BASE_READS_AT_ONCE = 48;
 const MAX_OVERLAY_BASE_FILE_BYTES = 128 * 1024;
 const MAX_OVERLAY_BASE_TOTAL_CHARS = 4_000_000;
 export const SURFACE_SESSION_CHANGE_PAGE_CHARS = 48_000;
+export const SURFACE_SESSION_CHANGES_LISTED = 32;
+const MAX_SESSION_CHANGES_FOLLOWED = 224;
 const MAX_SESSION_CHANGE_CHARS = 4_000_000;
 const MAX_SESSION_CHANGES_TOTAL_CHARS = 16_000_000;
 
@@ -240,10 +242,56 @@ export type SurfaceSessionChangePageReader = (
 	signal: AbortSignal,
 ) => Promise<unknown>;
 
+interface SessionChangePage {
+	readonly totalChars: number;
+	readonly sha256: string;
+	readonly text: string;
+	readonly seq: number | null;
+	readonly title: string | null;
+	readonly summary: string;
+	readonly status: string;
+	readonly optionGroupKey: string | null;
+	readonly optionGroupTitle: string | null;
+	readonly previewBaseChangeIds: readonly string[];
+	readonly nextChangeId: string | null;
+}
+
 interface WholeSessionChange {
 	readonly patchManifest: readonly StudioPatchOp[];
 	readonly baseFiles: Readonly<Record<string, string | null>> | null;
 	readonly chars: number;
+	readonly first: SessionChangePage;
+}
+
+function parseSessionChangePage(raw: unknown, offset: number): SessionChangePage | "absent" | null {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+	const page = raw as Record<string, unknown>;
+	if (page.found === false) return "absent";
+	if (
+		page.found !== true ||
+		page.offset !== offset ||
+		typeof page.text !== "string" ||
+		typeof page.sha256 !== "string" ||
+		typeof page.totalChars !== "number" ||
+		!Number.isSafeInteger(page.totalChars) ||
+		page.totalChars < 1
+	) {
+		return null;
+	}
+	const text = (value: unknown): string | null => (typeof value === "string" && value.trim() ? value.trim() : null);
+	return {
+		totalChars: page.totalChars,
+		sha256: page.sha256,
+		text: page.text,
+		seq: typeof page.seq === "number" && Number.isInteger(page.seq) && page.seq > 0 ? page.seq : null,
+		title: text(page.title),
+		summary: text(page.summary) ?? "",
+		status: text(page.status) ?? "staged",
+		optionGroupKey: text(page.optionGroupKey),
+		optionGroupTitle: text(page.optionGroupTitle),
+		previewBaseChangeIds: parseNonEmptyStrings(page.previewBaseChangeIds, 64),
+		nextChangeId: text(page.nextChangeId),
+	};
 }
 
 async function readWholeSessionChange(
@@ -254,35 +302,29 @@ async function readWholeSessionChange(
 ): Promise<WholeSessionChange | null> {
 	const pages: string[] = [];
 	let offset = 0;
-	let total: number | null = null;
-	let sha256: string | null = null;
-	while (total === null || offset < total) {
+	let first: SessionChangePage | null = null;
+	while (first === null || offset < first.totalChars) {
 		signal.throwIfAborted();
-		const raw = await readPage({ changeId, offset, limit: SURFACE_SESSION_CHANGE_PAGE_CHARS }, signal);
-		if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-		const page = raw as Record<string, unknown>;
+		const page = parseSessionChangePage(
+			await readPage({ changeId, offset, limit: SURFACE_SESSION_CHANGE_PAGE_CHARS }, signal),
+			offset,
+		);
 		if (
-			page.found !== true ||
-			page.offset !== offset ||
-			typeof page.text !== "string" ||
-			typeof page.sha256 !== "string" ||
-			typeof page.totalChars !== "number" ||
-			!Number.isSafeInteger(page.totalChars) ||
-			page.totalChars < 1 ||
+			page === null ||
+			page === "absent" ||
 			page.totalChars > roomChars ||
-			(total !== null && (page.totalChars !== total || page.sha256 !== sha256))
+			(first !== null && (page.totalChars !== first.totalChars || page.sha256 !== first.sha256))
 		) {
 			return null;
 		}
-		total = page.totalChars;
-		sha256 = page.sha256;
+		first ??= page;
 		const read = Array.from(page.text).length;
-		if (read < 1 || read > SURFACE_SESSION_CHANGE_PAGE_CHARS || offset + read > total) return null;
+		if (read < 1 || read > SURFACE_SESSION_CHANGE_PAGE_CHARS || offset + read > first.totalChars) return null;
 		pages.push(page.text);
 		offset += read;
 	}
 	const text = pages.join("");
-	if (createHash("sha256").update(text, "utf8").digest("hex") !== sha256) return null;
+	if (createHash("sha256").update(text, "utf8").digest("hex") !== first.sha256) return null;
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(text);
@@ -293,7 +335,37 @@ async function readWholeSessionChange(
 	const record = parsed as Record<string, unknown>;
 	const patchManifest = parseOptionalManifest(record.patchManifest, "sessionOpenChange.patchManifest");
 	if (!patchManifest) return null;
-	return { patchManifest, baseFiles: parseOptionalBaseFileMap(record.baseFiles), chars: total };
+	return { patchManifest, baseFiles: parseOptionalBaseFileMap(record.baseFiles), chars: first.totalChars, first };
+}
+
+function sessionChangePaths(ops: readonly StudioPatchOp[]): string[] {
+	return [...new Set(ops.map((op) => op.path))].slice(0, 200);
+}
+
+function sessionChangeNotLoaded(
+	changeId: string,
+	seq: number,
+	from: Partial<SurfaceSessionOpenChange> = {},
+): SurfaceSessionOpenChange {
+	return {
+		changeId,
+		seq,
+		title: from.title ?? changeId,
+		summary: from.summary ?? "",
+		kind: "folder_patch",
+		status: from.status ?? "staged",
+		parentSha: null,
+		headSha: null,
+		affectedPaths: [],
+		previewBaseChangeIds: from.previewBaseChangeIds ?? [],
+		actionKind: null,
+		optionGroupKey: from.optionGroupKey ?? null,
+		optionGroupTitle: from.optionGroupTitle ?? null,
+		patchManifest: null,
+		baseFiles: null,
+		truncated: true,
+		pathsTruncated: true,
+	};
 }
 
 export async function completeSurfaceSessionOpenChanges(
@@ -302,28 +374,38 @@ export async function completeSurfaceSessionOpenChanges(
 	signal: AbortSignal,
 ): Promise<SurfaceSessionOpenChange[]> {
 	const out: SurfaceSessionOpenChange[] = [];
+	const nextAfter = new Map<string, string | null>();
 	let usedChars = 0;
+	const roomChars = (): number => Math.min(MAX_SESSION_CHANGE_CHARS, MAX_SESSION_CHANGES_TOTAL_CHARS - usedChars);
+	const attempt = async <T>(read: () => Promise<T>): Promise<T | null> => {
+		try {
+			return await read();
+		} catch (error) {
+			if (signal.aborted || (error instanceof Error && error.name === "AbortError")) throw error;
+			return null;
+		}
+	};
+	const whole = async (changeId: string): Promise<WholeSessionChange | null> => {
+		const room = roomChars();
+		if (room < 1) return null;
+		const read = await attempt(() => readWholeSessionChange(changeId, readPage, room, signal));
+		if (read) {
+			usedChars += read.chars;
+			nextAfter.set(changeId, read.first.nextChangeId);
+		}
+		return read;
+	};
+
 	for (const change of changes) {
 		const cut =
 			change.kind === "folder_patch" &&
 			change.truncated === true &&
 			(!change.patchManifest || change.patchManifest.length === 0);
-		const roomChars = Math.min(MAX_SESSION_CHANGE_CHARS, MAX_SESSION_CHANGES_TOTAL_CHARS - usedChars);
-		if (!cut || roomChars < 1) {
+		const read = cut ? await whole(change.changeId) : null;
+		if (!read) {
 			out.push(change);
 			continue;
 		}
-		let whole: WholeSessionChange | null = null;
-		try {
-			whole = await readWholeSessionChange(change.changeId, readPage, roomChars, signal);
-		} catch (error) {
-			if (signal.aborted || (error instanceof Error && error.name === "AbortError")) throw error;
-		}
-		if (!whole) {
-			out.push(change);
-			continue;
-		}
-		usedChars += whole.chars;
 		out.push({
 			changeId: change.changeId,
 			seq: change.seq,
@@ -336,14 +418,60 @@ export async function completeSurfaceSessionOpenChanges(
 			affectedPaths:
 				change.affectedPaths.length > 0 && !change.pathsTruncated
 					? change.affectedPaths
-					: [...new Set(whole.patchManifest.map((op) => op.path))].slice(0, 200),
+					: sessionChangePaths(read.patchManifest),
 			previewBaseChangeIds: change.previewBaseChangeIds,
 			actionKind: change.actionKind,
 			optionGroupKey: change.optionGroupKey ?? null,
 			optionGroupTitle: change.optionGroupTitle ?? null,
-			patchManifest: whole.patchManifest,
-			baseFiles: whole.baseFiles,
+			patchManifest: read.patchManifest,
+			baseFiles: read.baseFiles,
 		});
+	}
+
+	const last = out.at(-1);
+	if (changes.length < SURFACE_SESSION_CHANGES_LISTED || !last || last.kind !== "folder_patch") return out;
+	let next = nextAfter.get(last.changeId);
+	if (next === undefined) {
+		const page = await attempt(async () =>
+			parseSessionChangePage(await readPage({ changeId: last.changeId, offset: 0, limit: 1 }, signal), 0),
+		);
+		if (page === null) {
+			out[out.length - 1] = sessionChangeNotLoaded(last.changeId, last.seq, last);
+			return out;
+		}
+		next = page === "absent" ? null : page.nextChangeId;
+	}
+	const seen = new Set(out.map((change) => change.changeId));
+	let seq = last.seq;
+	let followed = 0;
+	while (next && !seen.has(next)) {
+		const changeId = next;
+		seen.add(changeId);
+		const read = followed < MAX_SESSION_CHANGES_FOLLOWED ? await whole(changeId) : null;
+		if (!read) {
+			out.push(sessionChangeNotLoaded(changeId, seq + 1));
+			break;
+		}
+		followed += 1;
+		seq = read.first.seq ?? seq + 1;
+		out.push({
+			changeId,
+			seq,
+			title: read.first.title ?? changeId,
+			summary: read.first.summary,
+			kind: "folder_patch",
+			status: read.first.status,
+			parentSha: null,
+			headSha: null,
+			affectedPaths: sessionChangePaths(read.patchManifest),
+			previewBaseChangeIds: [...read.first.previewBaseChangeIds],
+			actionKind: null,
+			optionGroupKey: read.first.optionGroupKey,
+			optionGroupTitle: read.first.optionGroupTitle,
+			patchManifest: read.patchManifest,
+			baseFiles: read.baseFiles,
+		});
+		next = read.first.nextChangeId;
 	}
 	return out;
 }

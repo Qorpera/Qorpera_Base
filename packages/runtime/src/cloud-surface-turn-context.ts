@@ -868,8 +868,12 @@ export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 				);
 			}
 			const maxOpenShown = 20;
-			for (let i = 0; i < Math.min(sessionOpenChanges.length, maxOpenShown); i += 1) {
-				const item = sessionOpenChanges[i]!;
+			const notLoaded = (item: SurfaceSessionOpenChange): boolean =>
+				item.kind === "folder_patch" && item.truncated === true && !item.patchManifest?.length;
+			const shownOpen = sessionOpenChanges
+				.filter((item, index) => index < maxOpenShown || notLoaded(item))
+				.slice(0, 2 * maxOpenShown);
+			for (const item of shownOpen) {
 				const isTargeted = Boolean(replyChangeId && item.changeId === replyChangeId);
 				const parts: string[] = [
 					`#${item.seq} \`${item.changeId}\` — ${item.title.slice(0, 160)}${item.optionGroupKey ? ` (optionGroup: ${item.optionGroupKey})` : ""}${isTargeted ? " **(targeted by follow-up)**" : ""}`,
@@ -889,7 +893,7 @@ export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 				if (item.affectedPaths.length > 0) {
 					parts.push(`paths: ${item.affectedPaths.slice(0, 16).join(", ")}`);
 				}
-				if (item.kind === "folder_patch" && item.truncated === true && !item.patchManifest?.length) {
+				if (notLoaded(item)) {
 					parts.push("waiting version not loaded this turn");
 				}
 				if (item.summary) {
@@ -897,8 +901,8 @@ export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 				}
 				lines.push(`- ${parts.join(" · ")}`);
 			}
-			if (sessionOpenChanges.length > maxOpenShown) {
-				lines.push(`- ...and ${sessionOpenChanges.length - maxOpenShown} more open changes`);
+			if (sessionOpenChanges.length > shownOpen.length) {
+				lines.push(`- ...and ${sessionOpenChanges.length - shownOpen.length} more open changes`);
 			}
 			if (binding.repositoryKey) {
 				const latestOpen = sessionOpenChanges[sessionOpenChanges.length - 1];

@@ -159,6 +159,49 @@ begin
 		'a place past the end gives an empty piece and the whole''s length'
 	);
 
+	for v_i in 14..34 loop
+		v_change := (public.qorpera_native_surface_record_change(
+			v_profile, v_session, 'Page ' || v_i, repeat('Resumé ', 80) || v_i, 'folder_patch', null, null, '{}'::uuid[],
+			array['pages/page-' || v_i || '.md'], null,
+			jsonb_build_object('ops', jsonb_build_array(jsonb_build_object(
+				'op', 'write_text', 'path', 'pages/page-' || v_i || '.md', 'content', 'Page ' || v_i
+			))),
+			false, v_lease
+		) ->> 'changeId')::uuid;
+		v_changes := v_changes || v_change;
+	end loop;
+	v_turn := public.qorpera_native_surface_read_session_turn(v_profile, v_session, v_lease);
+	perform pg_temp.sscr_assert(
+		jsonb_array_length(v_turn -> 'sessionOpenChanges') = 32
+		and v_turn #>> '{sessionOpenChanges,31,changeId}' = v_changes[32]::text
+		and not exists (
+			select 1 from jsonb_array_elements(v_turn -> 'sessionOpenChanges') as item
+			where item ->> 'changeId' in (v_changes[33]::text, v_changes[34]::text)
+		),
+		'the turn read lists the first thirty-two of thirty-four waiting changes and nothing of the last two'
+	);
+	v_page := public.qorpera_native_surface_read_session_change(v_profile, v_session, v_lease, v_changes[32], 0, 1);
+	perform pg_temp.sscr_assert(
+		v_page ->> 'nextChangeId' = v_changes[33]::text and char_length(v_page ->> 'text') = 1
+		and (v_page ->> 'seq')::integer = 32 and v_page ->> 'title' = 'Page 32' and v_page ->> 'status' = 'staged',
+		'one character of the last listed change names the thirty-third: ' || (v_page - 'text')::text
+	);
+	v_page := public.qorpera_native_surface_read_session_change(v_profile, v_session, v_lease, v_changes[33]);
+	perform pg_temp.sscr_assert(
+		v_page ->> 'nextChangeId' = v_changes[34]::text
+		and (v_page ->> 'seq')::integer = 33 and v_page ->> 'title' = 'Page 33'
+		and octet_length(v_page ->> 'summary') between 300 and 320 and v_page ->> 'summary' like 'Resumé Resumé %'
+		and v_page -> 'optionGroupKey' = 'null'::jsonb and v_page -> 'previewBaseChangeIds' = '[]'::jsonb
+		and (v_page ->> 'text')::jsonb #>> '{patchManifest,0,content}' = 'Page 33',
+		'the thirty-third change comes whole with its name, a summary cut to 320 bytes, and the next one: ' || (v_page - 'text')::text
+	);
+	v_page := public.qorpera_native_surface_read_session_change(v_profile, v_session, v_lease, v_changes[34]);
+	perform pg_temp.sscr_assert(
+		v_page ? 'nextChangeId' and v_page -> 'nextChangeId' = 'null'::jsonb
+		and (v_page ->> 'text')::jsonb #>> '{patchManifest,0,content}' = 'Page 34',
+		'the last waiting change names no next one'
+	);
+
 	update public.qorpera_surface_changes set status = 'conflicted' where id = v_changes[12];
 	perform pg_temp.sscr_assert(
 		(public.qorpera_native_surface_read_session_change(v_profile, v_session, v_lease, v_changes[12]) ->> 'found')::boolean,
@@ -169,6 +212,11 @@ begin
 		public.qorpera_native_surface_read_session_change(v_profile, v_session, v_lease, v_changes[11])
 			= jsonb_build_object('schema', 'qorpera.native-surface-session-change/v1', 'changeId', v_changes[11], 'found', false),
 		'a change that no longer waits is not handed over'
+	);
+	perform pg_temp.sscr_assert(
+		public.qorpera_native_surface_read_session_change(v_profile, v_session, v_lease, v_changes[10], 0, 1) ->> 'nextChangeId'
+			= v_changes[12]::text,
+		'the next waiting change is the one after a change that no longer waits'
 	);
 
 	v_other_change := (public.qorpera_record_surface_change(
@@ -183,6 +231,11 @@ begin
 	perform pg_temp.sscr_assert(
 		not (public.qorpera_native_surface_read_session_change(v_profile, v_session, v_lease, extensions.gen_random_uuid()) ->> 'found')::boolean,
 		'an unknown change is not found'
+	);
+	perform pg_temp.sscr_assert(
+		public.qorpera_native_surface_read_session_change(v_profile, v_session, v_lease, v_changes[34], 0, 1) -> 'nextChangeId'
+			= 'null'::jsonb,
+		'another session''s waiting change is never named as the next one'
 	);
 
 	update public.qorpera_surface_sessions
@@ -226,13 +279,19 @@ begin
 			perform pg_temp.sscr_assert(v_errcode = '22023', 'a piece of ' || v_i || ' characters fails with 22023, got ' || v_errcode);
 		end;
 	end loop;
-	begin
-		perform public.qorpera_native_surface_read_session_change(v_profile, v_session, v_lease, v_changes[13], -1, 100);
-		perform pg_temp.sscr_assert(false, 'a place before the start must be refused');
-	exception when others then
-		get stacked diagnostics v_errcode = returned_sqlstate;
-		perform pg_temp.sscr_assert(v_errcode = '22023', 'a place before the start fails with 22023, got ' || v_errcode);
-	end;
+	foreach v_i in array array[-1, 1073741824, 2147483647] loop
+		begin
+			perform public.qorpera_native_surface_read_session_change(v_profile, v_session, v_lease, v_changes[13], v_i, 100);
+			perform pg_temp.sscr_assert(false, 'the place ' || v_i || ' must be refused');
+		exception when others then
+			get stacked diagnostics v_errcode = returned_sqlstate;
+			perform pg_temp.sscr_assert(v_errcode = '22023', 'the place ' || v_i || ' fails with 22023, got ' || v_errcode);
+		end;
+	end loop;
+	perform pg_temp.sscr_assert(
+		public.qorpera_native_surface_read_session_change(v_profile, v_session, v_lease, v_changes[13], 1073741823, 48000) ->> 'text' = '',
+		'the farthest place allowed gives an empty piece'
+	);
 
 	update public.qorpera_surface_sessions set is_internal = true where id = v_session;
 	perform pg_temp.sscr_assert(

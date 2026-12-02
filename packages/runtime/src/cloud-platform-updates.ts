@@ -683,7 +683,7 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		kind: "behaviour",
 		date: "2026-12-02",
 		title: "A session reads its own waiting work back",
-		text: "An interface session can now read all of its own waiting work back, however much there is: every change that waits for the founder's approval is in what the session reads, large pages in pieces. Before, a session with more than a little waiting work got most of it back as titles only and rewrote it from scratch, which undid earlier corrections. So when a founder wants corrections to work that still waits, send them to the same session and ask it to change only what was named: the work need not be approved first or written again. A session that says it could not read a waiting file must not rewrite that file from memory.",
+		text: "An interface session can now read its own waiting work back, also when there is a lot of it: the changes that wait for the founder's approval are in what the session reads, large pages in pieces. Before, a session with more than a little waiting work got most of it back as titles only and rewrote it from scratch, which undid earlier corrections. So when a founder wants corrections to work that still waits, send them to the same session and ask it to change only what was named: the work need not be approved first or written again. A session names any waiting file it could not read, and must not rewrite that file from memory.",
 	},
 ]);
 
