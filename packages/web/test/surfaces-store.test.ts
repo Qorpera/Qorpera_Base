@@ -268,6 +268,8 @@ describe("SurfacesStore", () => {
 		store.openDrawer(SURFACE, SESSION);
 		expect(client.setSessionChatOpen).toHaveBeenCalledWith(SESSION, true);
 		expect(await store.approveChange(SESSION, CHANGES[2])).toBe("hold");
+		expect(store.state.drawer).toEqual({ surfaceId: SURFACE, sessionId: SESSION });
+		expect(client.setSessionChatOpen).toHaveBeenLastCalledWith(SESSION, false);
 		expect(store.workspace(SURFACE)?.activeSessions).toHaveLength(1);
 		store.closeDrawer();
 		expect(client.setSessionChatOpen).toHaveBeenCalledWith(SESSION, false);
@@ -325,6 +327,34 @@ describe("SurfacesStore", () => {
 		expect(store.state.drawer).toEqual({ surfaceId: SURFACE, sessionId: approved.id });
 		expect(client.setSessionChatOpen).not.toHaveBeenCalledWith(approved.id, true);
 		store.dispose();
+	});
+
+	it("tells the cloud the chat is closed when the last change is thrown away in an open session, and says nothing when a finished one is closed", async () => {
+		const client = fakeClient({
+			getSurfaceWorkspace: vi.fn(async () => workspace([session(["staged"])])),
+			discardSurfaceChange: vi.fn(async () => session(["discarded"], { hasActiveChat: true })),
+		});
+		const store = storeWith(client);
+		await store.load();
+		await store.openSurface("website");
+		store.openDrawer(SURFACE, SESSION);
+		expect(await store.discardChange(SESSION, CHANGES[0])).toBe(true);
+		expect(store.state.drawer).toEqual({ surfaceId: SURFACE, sessionId: SESSION });
+		expect(client.setSessionChatOpen).toHaveBeenLastCalledWith(SESSION, false);
+		store.dispose();
+
+		const finished = session(["merged"], { state: "completed", removedAt: null });
+		const later = fakeClient({
+			getSurfaceWorkspace: vi.fn(async () => workspace([], { recentHistory: [finished] })),
+		});
+		const quiet = storeWith(later);
+		await quiet.load();
+		await quiet.openSurface("website");
+		quiet.openDrawer(SURFACE, SESSION);
+		quiet.closeDrawer();
+		expect(later.setSessionChatOpen).not.toHaveBeenCalled();
+		expect(quiet.workspace(SURFACE)?.recentHistory.map((item) => item.id)).toEqual([SESSION]);
+		quiet.dispose();
 	});
 
 	it("removes a session with the remove call, and falls back to discard on a backend that cannot remove", async () => {

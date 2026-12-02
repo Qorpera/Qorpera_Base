@@ -1178,7 +1178,7 @@ export class AppWorkbenchView {
 
 	#drawTracks(surface: SurfaceSummary, workspace: SurfaceWorkspace | undefined, selectedId: string | null): void {
 		const active = workspace?.activeSessions ?? [];
-		const history = workspace?.recentHistory ?? [];
+		const history = (workspace?.recentHistory ?? []).filter((session) => !session.removedAt);
 		const query = this.#searchQuery;
 		const matches = (session: SurfaceSession) =>
 			!query ||

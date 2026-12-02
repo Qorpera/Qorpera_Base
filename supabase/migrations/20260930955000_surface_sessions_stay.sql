@@ -88,6 +88,15 @@ $new$		'closedAt', p_session.closed_at,
 -- WHY: a removed session that landed work stays in the read (Undo and the publish list look its changes up there),
 -- after the ones still listed, so it never takes a listed session's place.
 select pg_temp.sss_patch('public.qorpera_get_surface_workspace(uuid)'::regprocedure, array[
+$old$	select coalesce(jsonb_agg(public.qorpera_surface_session_json(s) order by s.closed_at desc nulls last), '[]'::jsonb)
+	into v_history_sessions$old$,
+$new$	select coalesce(
+		jsonb_agg(
+			public.qorpera_surface_session_json(s) order by (s.removed_at is not null), s.closed_at desc nulls last
+		),
+		'[]'::jsonb
+	)
+	into v_history_sessions$new$,
 $old$		where s.surface_id = p_surface_id and not s.is_internal and s.state in ('completed', 'discarded')
 		order by s.closed_at desc nulls last
 		limit 30$old$,

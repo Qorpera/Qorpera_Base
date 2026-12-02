@@ -4544,6 +4544,13 @@ export class SurfacesStore {
 		}
 	}
 
+	// WHY: The session stays open in the panel after its last change is settled, so the cloud is told the chat is
+	// closed here. Otherwise a tab closed on it leaves it ready for good: listed as active, its worktree never retired.
+	#settleOpenSession(sessionId: string, outcome: ApprovalOutcome): void {
+		if (outcome !== "open" && this.drawerOpenOn(sessionId))
+			void this.#options.client?.setSessionChatOpen(sessionId, false).catch(() => undefined);
+	}
+
 	#applySession(session: SurfaceSession, outcome: ApprovalOutcome): void {
 		const workspace = this.state.workspaces[session.surfaceId];
 		if (!workspace) return;
@@ -4769,6 +4776,7 @@ export class SurfacesStore {
 		const updated = await this.#run(`change:${changeId}`, (client) => client.approveSurfaceChange(changeId));
 		if (!updated) return undefined;
 		const outcome = approvalOutcome(updated, this.drawerOpenOn(sessionId));
+		this.#settleOpenSession(sessionId, outcome);
 		this.#applySession(updated, outcome);
 		const change = updated.changes.find((item) => item.id === changeId);
 		const verb = this.#undoVerbFor(updated.surfaceId);
@@ -4902,6 +4910,7 @@ export class SurfacesStore {
 			: openCount === 0 && !hasMerged
 				? "history"
 				: approvalOutcome(updated, this.drawerOpenOn(sessionId));
+		this.#settleOpenSession(sessionId, outcome);
 		const hasDependents = this.workspace(updated.surfaceId)?.activeSessions.some((session) =>
 			session.changes.some(
 				(change) =>
@@ -5397,9 +5406,9 @@ export class SurfacesStore {
 		const drawer = this.state.drawer;
 		if (!drawer) return;
 		this.store.set({ drawer: undefined });
-		if (!isLocalSurfaceId(drawer.surfaceId))
-			void this.#options.client?.setSessionChatOpen(drawer.sessionId, false).catch(() => undefined);
 		const session = this.session(drawer.sessionId);
+		if (!isLocalSurfaceId(drawer.surfaceId) && !(session && isClosedSession(session)))
+			void this.#options.client?.setSessionChatOpen(drawer.sessionId, false).catch(() => undefined);
 		if (session && sessionHeld(session)) this.#applySession(session, "history");
 	}
 
@@ -5594,6 +5603,7 @@ export class SurfacesStore {
 			: openCount === 0 && !hasMerged
 				? "history"
 				: approvalOutcome(updated, this.drawerOpenOn(sessionId));
+		this.#settleOpenSession(sessionId, outcome);
 		const hasDependents =
 			droppedIds.size > 0 &&
 			Boolean(

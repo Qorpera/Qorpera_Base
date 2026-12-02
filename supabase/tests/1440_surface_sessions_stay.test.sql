@@ -72,6 +72,7 @@ declare
 	v_working uuid;
 	v_landing uuid;
 	v_hidden uuid;
+	v_early uuid;
 	v_variant uuid;
 	v_removed_at timestamptz;
 	v_read jsonb;
@@ -101,6 +102,7 @@ begin
 	v_working := (public.qorpera_start_surface_session(v_note, 'Bigger title', 'Title') ->> 'id')::uuid;
 	v_landing := (public.qorpera_start_surface_session(v_note, 'New footer', 'Footer') ->> 'id')::uuid;
 	v_hidden := (public.qorpera_start_surface_session(v_note, 'Keep in step', 'Sync') ->> 'id')::uuid;
+	v_early := (public.qorpera_start_surface_session(v_note, 'Shorter intro', 'Intro') ->> 'id')::uuid;
 	v_variant := (public.qorpera_start_surface_session(
 		v_site, 'Try two looks', 'Looks', 'member', null, null, 2, 'Two looks'
 	) ->> 'id')::uuid;
@@ -109,12 +111,17 @@ begin
 	set state = 'ready', has_active_chat = true, lease_token = null, lease_expires_at = null
 	where id in (v_approved, v_tossed, v_working, v_landing, v_hidden);
 	update public.qorpera_surface_sessions set is_internal = true where id = v_hidden;
+	update public.qorpera_surface_sessions
+	set state = 'completed', has_active_chat = false, lease_token = null, lease_expires_at = null,
+		closed_at = clock_timestamp() - interval '1 hour'
+	where id = v_early;
 	insert into public.qorpera_surface_changes(profile_id, surface_id, session_id, seq, title, status)
 	values
 		(v_company, v_note, v_approved, 1, 'Typo fixed', 'merged'),
 		(v_company, v_note, v_tossed, 1, 'Wordmark in the header', 'staged'),
 		(v_company, v_note, v_working, 1, 'Bigger title', 'staged'),
-		(v_company, v_note, v_landing, 1, 'New footer', 'merging');
+		(v_company, v_note, v_landing, 1, 'New footer', 'merging'),
+		(v_company, v_note, v_early, 1, 'Shorter intro', 'merged');
 
 	v_read := pg_temp.sss_read(v_anna, v_note);
 	perform pg_temp.sss_assert(
@@ -177,6 +184,34 @@ begin
 			and (select removed_at from public.qorpera_surface_sessions where id = v_approved) = v_removed_at,
 		'a second call answers the same and keeps the first time'
 	);
+
+	perform pg_temp.sss_assert(
+		(select array_agg(e ->> 'id' order by ord)
+			from jsonb_array_elements(v_read -> 'recentHistory') with ordinality as h(e, ord))
+			= array[v_early::text, v_approved::text],
+		'a listed session comes before a removed one that closed after it: ' || (v_read -> 'recentHistory')::text
+	);
+
+	insert into public.qorpera_surface_sessions
+	select (jsonb_populate_record(
+		null::public.qorpera_surface_sessions,
+		to_jsonb(s) || jsonb_build_object(
+			'id', gen_random_uuid(), 'title', 'Older ' || n, 'closed_at', clock_timestamp() - interval '2 hours'
+		)
+	)).*
+	from public.qorpera_surface_sessions s, generate_series(1, 60) n
+	where s.id = v_early;
+	v_read := pg_temp.sss_read(v_anna, v_note);
+	perform pg_temp.sss_assert(
+		jsonb_array_length(v_read -> 'recentHistory') = 60
+			and pg_temp.sss_listed(v_read, 'recentHistory', v_early) is not null
+			and pg_temp.sss_listed(v_read, 'recentHistory', v_approved) is null
+			and not exists (
+				select 1 from jsonb_array_elements(v_read -> 'recentHistory') e where e ->> 'removedAt' is not null
+			),
+		'the read holds 60 finished sessions, and a removed one never takes a listed one''s place'
+	);
+	delete from public.qorpera_surface_sessions where title like 'Older %' and surface_id = v_note;
 
 	v_result := pg_temp.sss_remove(v_anna, v_working);
 	v_read := pg_temp.sss_read(v_anna, v_note);
