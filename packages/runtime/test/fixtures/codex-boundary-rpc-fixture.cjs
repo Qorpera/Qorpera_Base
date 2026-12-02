@@ -148,6 +148,13 @@ const companyCalls = mode === "company-office"
 			{ tool: "read_skill", arguments: { name: "identity-studio" } },
 			{ tool: "read_skill", arguments: { name: "identity-studio", scope: "member" } },
 			{
+				tool: "surface_ask",
+				arguments: {
+					text: "Which accent should the identity use?",
+					options: ["Use the warm terracotta accent across every page of the identity", "Keep the blue"],
+				},
+			},
+			{
 				tool: "stage_surface_patch",
 				arguments: {
 					title: "Warm terracotta accent",
