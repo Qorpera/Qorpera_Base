@@ -430,7 +430,7 @@ export async function completeSurfaceSessionOpenChanges(
 
 	const last = out.at(-1);
 	if (changes.length < SURFACE_SESSION_CHANGES_LISTED || !last || last.kind !== "folder_patch") return out;
-	let next = nextAfter.get(last.changeId);
+	let next: string | null | undefined = nextAfter.get(last.changeId);
 	if (next === undefined) {
 		const page = await attempt(async () =>
 			parseSessionChangePage(await readPage({ changeId: last.changeId, offset: 0, limit: 1 }, signal), 0),
@@ -445,9 +445,9 @@ export async function completeSurfaceSessionOpenChanges(
 	let seq = last.seq;
 	let followed = 0;
 	while (next && !seen.has(next)) {
-		const changeId = next;
+		const changeId: string = next;
 		seen.add(changeId);
-		const read = followed < MAX_SESSION_CHANGES_FOLLOWED ? await whole(changeId) : null;
+		const read: WholeSessionChange | null = followed < MAX_SESSION_CHANGES_FOLLOWED ? await whole(changeId) : null;
 		if (!read) {
 			out.push(sessionChangeNotLoaded(changeId, seq + 1));
 			break;
