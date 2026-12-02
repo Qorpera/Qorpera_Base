@@ -1030,7 +1030,12 @@ describe("SupabaseCloudRunnerOrchestratorControlPlane surface actions and servic
 							originRef: null,
 							repositoryKey: "surfaces/website",
 							leaseToken,
-							placement: { strategy: "reuse_machine", machineId: randomUUID(), activeTurns: 0, targetDensity: 6 },
+							placement: {
+								strategy: "reuse_machine",
+								machineId: randomUUID(),
+								activeTurns: 0,
+								targetDensity: 6,
+							},
 						},
 					],
 					previews: [],

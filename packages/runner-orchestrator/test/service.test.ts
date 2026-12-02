@@ -526,7 +526,13 @@ describe("runner orchestrator service boundary", () => {
 		};
 		const dispatch = () => config.dispatchSessionTurn(job, runnerId, new AbortController().signal);
 
-		for (const reason of ["no_sponsor", "no_coding_executor", "session_turn_limit", "no_member", "repository_conflict"]) {
+		for (const reason of [
+			"no_sponsor",
+			"no_coding_executor",
+			"session_turn_limit",
+			"no_member",
+			"repository_conflict",
+		]) {
 			answer = { status: "unavailable", reason };
 			const refused = await dispatch().catch((error: unknown) => error);
 			expect(refused).toBeInstanceOf(SurfaceSessionRefused);
@@ -543,7 +549,13 @@ describe("runner orchestrator service boundary", () => {
 		answer = { status: "deferred", reason: "paused", retryAfterSeconds: 15 };
 		await expect(dispatch()).resolves.toBeUndefined();
 		expect(events).toEqual([
-			{ kind: "session_deferred", sessionId: runnerId, surfaceId: logicalComputerId, reason: "paused", retryAfterSeconds: 15 },
+			{
+				kind: "session_deferred",
+				sessionId: runnerId,
+				surfaceId: logicalComputerId,
+				reason: "paused",
+				retryAfterSeconds: 15,
+			},
 		]);
 		expect(providerFetch).not.toHaveBeenCalled();
 	});
