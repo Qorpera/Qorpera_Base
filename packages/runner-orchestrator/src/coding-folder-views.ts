@@ -13,9 +13,11 @@ import {
 import { withTimeoutScope } from "./abort-scope.ts";
 import { CodingControlRefused } from "./coding-executor.ts";
 import {
+	CODING_FOLDER_SAVE_WAIT_MS,
 	type CodingFolderBoundary,
 	type CodingFolderReads,
 	codingFolderBoundaryChecking,
+	codingFolderBoundarySaving,
 	codingFolderBoundaryUnreadable,
 	codingFolderViewSaved,
 } from "./coding-folder-control.ts";
@@ -288,6 +290,11 @@ export class CodingFolderViews {
 		return view && { machineId: view.machineId, bootId: view.bootId, attachmentToken: view.attachmentToken };
 	}
 
+	async viewOf(workerId: string, signal: AbortSignal): Promise<string | undefined> {
+		const worker = normalizeUuid(workerId);
+		return worker ? (await this.#held(worker, signal))?.viewId : undefined;
+	}
+
 	/** The session's view ends, once nothing of the session runs any more and before the guest unmounts it: its final
 	 * boundary, then its close, and its record goes (a close the core did not confirm leaves the view to lapse with its
 	 * lease). Undefined when the session holds no view. Rejects with the caller's reason, or with
@@ -414,7 +421,13 @@ export class CodingFolderViews {
 			boundary = await this.#folder.boundary(machineId, ids, signal);
 			// A save check the boundary did not wait for to end (a large git pack's, 5j-5 a) goes on in the service: the
 			// views close once each such path is saved or refused, or when the caller gives up.
-			while (ids.length > 0 && boundary.machine === machineId && codingFolderBoundaryChecking(boundary, ids)) {
+			const savedBy = performance.now() + CODING_FOLDER_SAVE_WAIT_MS;
+			while (
+				ids.length > 0 &&
+				boundary.machine === machineId &&
+				(codingFolderBoundaryChecking(boundary, ids) ||
+					(codingFolderBoundarySaving(boundary, ids) && performance.now() < savedBy))
+			) {
 				await delay(this.#retryMs, undefined, { signal });
 				boundary = await this.#folder.boundary(machineId, ids, signal);
 			}

@@ -108,11 +108,24 @@ This replaces §2's "saved with each command's read record": step 3 has no comma
 
 ## A boundary
 
-A boundary publishes the view's pending changes as one change set whenever they fit the core's per-commit bounds (at
-most 1,000 units, 64 parsed structured files, and 1 MiB of parsed structured text). When a non-final boundary exceeds
-those bounds, the folder service splits it into consecutive dependency-preserving change sets (at most 100 per
-boundary), each under a deterministic operation key derived from the boundary's base key (`base`, `base:b1`, …). A
-final boundary (`final: true`) is never split: it remains one change set so the core closes the view atomically.
+A boundary publishes the view's pending changes as one change set whenever they fit one change set's bounds (at
+most 200 units, 64 parsed structured files, and 1 MiB of parsed structured text; the core itself takes 1,000 units).
+When a non-final boundary exceeds those bounds, the folder service splits it into consecutive dependency-preserving
+change sets (at most 100 per boundary), each under a deterministic operation key derived from the boundary's base key
+(`base`, `base:b1`, …). A final boundary (`final: true`) is never split: it remains one change set so the core closes
+the view atomically.
+
+The 200 is there for the database's time limit (2 December 2026). PostgREST's role gives one call 8 s, and a commit
+costs the database 2 to 4 ms a unit, more per unit as the change set grows: on an idle test database 200 units take
+0.4 s, 770 units 2.5 to 2.9 s and 998 units 4.3 s, while a new folder of 1,000 files (one unit) takes 0.4 s. On node 1
+a coding session's commit of 672 loose git objects (770 units, each object its own write) ran past the 8 s every time
+it was asked, and was asked again unchanged for as long as its view stayed open. So a commit the database cancels for
+its time (SQLSTATE 57014) is now a known outcome, not a missing answer: the database rolled it back, so nothing of it
+is in the folder and it is never asked again as it was. The view's change sets shrink to a quarter of the cancelled
+one's units (never under 10) for as long as the view lives, and the boundary plans what is still pending again at that
+size. When a change set of 10 units or fewer is cancelled too, the boundary gives up: every path it still holds is
+reported `not_applied` with "the company folder could not take the save in time", stays pending, and the next boundary
+tries one change set again. A commit with no answer at all is still asked again under its key, unchanged.
 
 **When.** In step 3: when the machine asks (`qorpera-folder publish --view-file <file>`), for a mount configured with a quiet
 period about two seconds after the last change (the desktop rule of §2), and before a change that needs what is

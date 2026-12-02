@@ -84,8 +84,13 @@ export function codingFolderViewSaved(view: CodingFolderBoundaryView | undefined
  * any of them carries one of the machine's secret values; `unchecked` when the check only could not finish checking
  * them (git's storage too big or broken, or the node's checks too busy), so no value was found; undefined when the
  * output is held for anything else, such as a path the core refused for another reason. */
-export function codingFolderSaveRefused(boundary: CodingFolderBoundary): "carries" | "unchecked" | undefined {
-	const unsaved = boundary.views.filter((view) => !codingFolderViewSaved(view));
+export function codingFolderSaveRefused(
+	boundary: CodingFolderBoundary,
+	viewIds?: readonly string[],
+): "carries" | "unchecked" | undefined {
+	const unsaved = boundary.views.filter(
+		(view) => (viewIds === undefined || viewIds.includes(view.viewId)) && !codingFolderViewSaved(view),
+	);
 	const checked =
 		boundary.reads === "released" &&
 		unsaved.length > 0 &&
@@ -110,13 +115,25 @@ export function codingFolderBoundaryChecking(boundary: CodingFolderBoundary, vie
 	return boundary.views.some((view) => named(view) && (view.checking ?? 0) > 0);
 }
 
+export function codingFolderBoundarySaving(boundary: CodingFolderBoundary, viewIds?: readonly string[]): boolean {
+	if (boundary.reads !== "released") return false;
+	return boundary.views.some(
+		(view) => (viewIds === undefined || viewIds.includes(view.viewId)) && view.error === STILL_SAVING,
+	);
+}
+
 /** Why a boundary holds the machine's output back, as a code's reason (`[A-Z][A-Z0-9_]{0,63}`), or undefined when it
  * released every read and saved every view: `READS_<reads>` unless the reads were released; otherwise, for the first
  * view not saved, the code of its error, `REFUSED_<refusal>` for a change set refused whole, `UNSAVED_<outcome>` with
  * the outcome of its first changed path not saved, or `UNREPORTED`. Its paths are not named. */
-export function codingFolderBoundaryHeld(boundary: CodingFolderBoundary): string | undefined {
+export function codingFolderBoundaryHeld(
+	boundary: CodingFolderBoundary,
+	viewIds?: readonly string[],
+): string | undefined {
 	if (boundary.reads !== "released") return `READS_${boundary.reads.toUpperCase()}`;
-	const view = boundary.views.find((each) => !codingFolderViewSaved(each));
+	const view = boundary.views.find(
+		(each) => (viewIds === undefined || viewIds.includes(each.viewId)) && !codingFolderViewSaved(each),
+	);
 	if (view === undefined) return undefined;
 	if (view.error !== undefined) return view.error;
 	if (view.refused !== undefined) return `REFUSED_${view.refused.toUpperCase()}`;
@@ -174,6 +191,10 @@ const SECRET_UNCHECKED: readonly string[] = [
 /** Why a path waits for its save check (the service's plan.ts `CHECK_RUNNING`): the check has not ended yet. */
 const CHECK_RUNNING = "its check for secret values has not ended yet";
 
+// WHY: the service answers a boundary in time and names a view whose save still runs BUSY (its service.ts,
+// `STILL_SAVING`): that save goes on, and asking again hears how it ended.
+const STILL_SAVING = "BUSY";
+export const CODING_FOLDER_SAVE_WAIT_MS = 120_000;
 const INVALID = "CODING_FOLDER_CONTROL_ANSWER_INVALID";
 /** Views one boundary may name final, as the service takes them. */
 const MAX_FINAL = 256;

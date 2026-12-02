@@ -503,10 +503,9 @@ describe("the lock protocol in the folder service", () => {
 		expect(core.entries.has(`${R}/objects/info/packs`)).toBe(false);
 	});
 
-	it("saves a publish's objects first when it would take more than the core's 1000 units", async () => {
+	it("saves a publish's objects first, in change sets of at most 200 units, when it would take more than one", async () => {
 		const { core, open } = await repo();
 		const view = await open("first");
-		// 740 objects in 256 folders, with `objects`, the ref, its log and their folders: 1004 units in one change set.
 		for (let n = 0; n < 256; n++) {
 			const folder = n.toString(16).padStart(2, "0");
 			if (folder !== "ab") await view.mkdir(`${R}/objects/${folder}`);
@@ -522,9 +521,11 @@ describe("the lock protocol in the folder service", () => {
 		const before = core.commits.length;
 		await view.rename({ from: `${MAIN}.lock`, to: MAIN, noReplace: false });
 		const saves = core.commits.slice(before);
-		expect(saves).toHaveLength(1);
-		expect(saves[0]?.units.flatMap((u) => (u.op === "write" ? [u.path] : [])).sort()).toEqual([...objects].sort());
-		expect(saves[0]?.units.filter((u) => u.op === "mkdir")).toHaveLength(257);
+		expect(saves.length).toBeGreaterThan(1);
+		for (const save of saves) expect(save.units.length).toBeLessThanOrEqual(200);
+		expect(saves.flatMap((save) => save.units.flatMap((u) => (u.op === "write" ? [u.path] : []))).sort()).toEqual(
+			[...objects].sort(),
+		);
 		expect(core.gitPublishes).toEqual([
 			{
 				leaseId: expect.any(String),

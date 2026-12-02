@@ -76,13 +76,14 @@ async function company(vouched?: readonly string[]) {
 	const objects = new NasObjects({ root, cacheBytes: 64 * 1024 * 1024 });
 	const services: FolderService[] = [];
 	const handles: ViewHandle[] = [];
-	const serve = (next = vouched): FolderService => {
+	const serve = (next = vouched, boundaryAnswerMs?: number): FolderService => {
 		const service = new FolderService({
 			core,
 			objects,
 			grants: codingGrants(),
 			staging: new FolderStaging(core, new FakeUploads(root, core), objects),
 			...(next === undefined ? {} : { vouched: next }),
+			...(boundaryAnswerMs === undefined ? {} : { boundaryAnswerMs }),
 			log: () => undefined,
 		});
 		service.secrets(CODING_MACHINE_ID, noSecrets());
@@ -775,6 +776,57 @@ describe("the control socket", () => {
 		// What the service takes are the hashes the executor made (secret-scan.test.ts), under its key.
 		expect(sets[0]?.[1].carries("a test-value-0001 in a name")).toBe(true);
 		expect(sets[0]?.[1].carries("a test-value-0002 in a name")).toBe(false);
+	});
+
+	it("answers a machine's boundary in time while one view's save still runs: the other view's report is in it, and the slow save goes on once", async () => {
+		const { core, serve, open } = await company();
+		const service = serve(undefined, 200);
+		const slow = await open(SESSION, AT_CODING, service);
+		const quick = await open(SECOND, AT_CODING, service);
+		await write(slow, "docs/slow.txt", "a large save");
+		await write(quick, "docs/quick.txt", "a small save");
+
+		let release!: () => void;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const commit = core.commit.bind(core);
+		const asked: string[] = [];
+		core.commit = async (...args) => {
+			const viewId = args[1].kind === "view" ? args[1].viewId : "";
+			asked.push(viewId);
+			if (viewId === SESSION) await gate;
+			return commit(...args);
+		};
+
+		const started = performance.now();
+		const first = await service.boundary(CODING_MACHINE_ID);
+		expect(performance.now() - started).toBeLessThan(2_000);
+		expect(first.reads).toBe("released");
+		expect(first.views.find((view) => view.viewId === SESSION)).toEqual({
+			viewId: SESSION,
+			error: { code: "BUSY", message: "The view is still saving; ask again" },
+		});
+		expect(first.views.find((view) => view.viewId === SECOND)?.report?.paths).toEqual([
+			{ path: "docs/quick.txt", outcome: "saved" },
+		]);
+		expect(core.entries.has("docs/quick.txt")).toBe(true);
+
+		await write(quick, "docs/quick-2.txt", "the other session works on");
+		const second = await service.boundary(CODING_MACHINE_ID);
+		expect(second.views.find((view) => view.viewId === SESSION)?.error?.code).toBe("BUSY");
+		expect(second.views.find((view) => view.viewId === SECOND)?.report?.paths).toEqual([
+			{ path: "docs/quick-2.txt", outcome: "saved" },
+		]);
+		expect(asked.filter((viewId) => viewId === SESSION)).toHaveLength(1);
+
+		release();
+		const third = await service.boundary(CODING_MACHINE_ID);
+		expect(third.views.find((view) => view.viewId === SESSION)?.report?.paths).toEqual([
+			{ path: "docs/slow.txt", outcome: "saved" },
+		]);
+		expect(asked.filter((viewId) => viewId === SESSION)).toHaveLength(1);
+		expect(core.entries.has("docs/slow.txt")).toBe(true);
 	});
 
 	it("coalesces concurrent machine boundaries and runs lightweight releaseReads without flushing sibling writes", async () => {

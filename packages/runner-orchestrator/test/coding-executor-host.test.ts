@@ -4690,6 +4690,63 @@ describe("a coding session on the folder model", () => {
 		]);
 		expect(f.boundary.mock.invocationCallOrder[1]).toBeLessThan(f.repositories.export.mock.invocationCallOrder[0]!);
 	});
+	it("hands in on its own view's save: another session's view, unsaved or still saving, holds nothing of it", async () => {
+		const f = await folderFixture();
+		const viewOf = vi.fn<CodingFolderViews["viewOf"]>(async () => f.viewId);
+		Object.assign(f.views, { viewOf });
+		await f.host.prepareWorkspace(f.claim, f.turn(), f.signal);
+		f.boundary.mockResolvedValueOnce({
+			machine: f.machine.machineId,
+			reads: "released" as const,
+			views: [
+				{ viewId: f.viewId, unsaved: 0 },
+				{ viewId: randomUUID(), unsaved: 769, unsavedOutcome: "not_applied" },
+				{ viewId: randomUUID(), error: "BUSY" },
+			],
+		});
+		expect(await f.host.publish(f.claim, f.submission, f.signal)).toEqual({
+			pullRequest: f.pullRequest,
+			noChange: false,
+		});
+		expect(viewOf.mock.calls).toEqual([[f.claim.workerId, f.signal]]);
+		expect(f.boundary.mock.calls).toEqual([[f.machine.machineId, [], f.signal]]);
+	});
+	it("asks the boundary again while its own view is still saving, and hands in once it saved", async () => {
+		const f = await folderFixture();
+		Object.assign(f.views, { viewOf: vi.fn<CodingFolderViews["viewOf"]>(async () => f.viewId) });
+		await f.host.prepareWorkspace(f.claim, f.turn(), f.signal);
+		f.boundary.mockResolvedValueOnce({
+			machine: f.machine.machineId,
+			reads: "released" as const,
+			views: [{ viewId: f.viewId, error: "BUSY" }],
+		});
+		expect(await f.host.publish(f.claim, f.submission, f.signal)).toEqual({
+			pullRequest: f.pullRequest,
+			noChange: false,
+		});
+		expect(f.boundary.mock.calls).toEqual([
+			[f.machine.machineId, [], f.signal],
+			[f.machine.machineId, [], f.signal],
+		]);
+		expect(f.boundary.mock.invocationCallOrder[1]).toBeLessThan(f.repositories.export.mock.invocationCallOrder[0]!);
+	});
+	it("publishes nothing when its own view's save did not get through, though every other view saved", async () => {
+		const f = await folderFixture();
+		Object.assign(f.views, { viewOf: vi.fn<CodingFolderViews["viewOf"]>(async () => f.viewId) });
+		await f.host.prepareWorkspace(f.claim, f.turn(), f.signal);
+		f.boundary.mockResolvedValueOnce({
+			machine: f.machine.machineId,
+			reads: "released" as const,
+			views: [
+				{ viewId: randomUUID(), unsaved: 0 },
+				{ viewId: f.viewId, unsaved: 30, unsavedOutcome: "not_applied" },
+			],
+		});
+		await expect(f.host.publish(f.claim, f.submission, f.signal)).rejects.toThrow(
+			new Error("CODING_FOLDER_BOUNDARY_HELD:UNSAVED_NOT_APPLIED"),
+		);
+		expect(f.repositories.export).not.toHaveBeenCalled();
+	});
 	it("checks a publication against the session's values and its environment asked again, the pull request first", async () => {
 		const f = await folderFixture();
 		// Made-up values.

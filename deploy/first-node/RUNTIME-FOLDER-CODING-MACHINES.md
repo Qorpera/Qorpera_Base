@@ -529,6 +529,17 @@ A boundary on a coding machine covers the whole machine: the service flushes the
 every recorded read of the machine, then publishes every view of the machine with pending changes. The executor asks
 for it over a host-local Unix control socket of the folder service (5c), not through the guest.
 
+The answer leaves within 15 s of the ask (2 December 2026), inside the 20 s the executor's control client waits. Each
+view of the machine publishes on its own: a view whose save is still running by then is named with the error `BUSY`
+("The view is still saving; ask again") in place of its report, the other views' reports are in the answer, and the
+machine's reads are released before it as always. The slow view's save goes on in the service; a boundary asked
+meanwhile joins it and does not start another. A session's hand-in (`publish`) judges only its own view's save, asks
+again every second while that view is `BUSY` or has a check running, for 2 minutes at most
+(`CODING_FOLDER_SAVE_SLOW` after that), and still needs the whole machine's reads released. Another session's view on
+the same machine, unsaved, refused or still saving, no longer holds it: the export reads the folder, where another
+view's unsaved changes are not. Before this, one view's commit that never got through made every hand-in from the
+member's machine fail after 20 s (`CODING_FOLDER_CONTROL_TIMEOUT`). A test machine's boundary is as before.
+
 | When | What happens |
 | --- | --- |
 | A command ends | a boundary, before its result is returned |

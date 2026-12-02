@@ -83,10 +83,12 @@ import {
 	type LxdCodingFolderCommandTransportOptions,
 } from "./coding-folder-command-transport.ts";
 import {
+	CODING_FOLDER_SAVE_WAIT_MS,
 	type CodingFolderBoundary,
 	type CodingFolderControl,
 	codingFolderBoundaryChecking,
 	codingFolderBoundaryHeld,
+	codingFolderBoundarySaving,
 	codingFolderBoundaryUnreadable,
 	codingFolderSaveRefused,
 } from "./coding-folder-control.ts";
@@ -331,7 +333,8 @@ export interface LxdCodingExecutorHostOptions {
 	 * runs as its own user, and runs its commands through the guest agent; nothing is hot-plugged, installed or seeded.
 	 * Absent, the NAS model. */
 	folder?: {
-		views: Pick<CodingFolderViews, "attach" | "held" | "end" | "endMachine">;
+		views: Pick<CodingFolderViews, "attach" | "held" | "end" | "endMachine"> &
+			Partial<Pick<CodingFolderViews, "viewOf">>;
 		control: Pick<CodingFolderControl, "boundary" | "restarted" | "secrets"> &
 			Partial<Pick<CodingFolderControl, "releaseReads">>;
 		/** The guest agent's exec client (the executor's LXD client). */
@@ -5441,14 +5444,21 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 			// a path any view left unsaved holds the publication. The error's reason says why, without a path.
 			const { machine, storage } = ready;
 			const starts = this.#folderStarts.get(machine.machineId) ?? 0;
+			// WHY: the export reads only what this session's own view saved; another session's unsaved view shows it nothing.
+			const own = await folder.views.viewOf?.(claim.workerId, signal);
+			const mine = own === undefined ? undefined : [own];
+			const savedBy = performance.now() + CODING_FOLDER_SAVE_WAIT_MS;
 			let boundary = await folder.control.boundary(machine.machineId, [], signal);
 			// A save check the boundary did not wait for to end (a large git pack's, 5j-5 a) goes on in the service: the
 			// publication asks again until each has saved its path or refused it.
-			while (codingFolderBoundaryChecking(boundary)) {
+			for (;;) {
+				const saving = codingFolderBoundarySaving(boundary, mine);
+				if (saving && performance.now() >= savedBy) throw new Error("CODING_FOLDER_SAVE_SLOW");
+				if (!saving && !codingFolderBoundaryChecking(boundary, mine)) break;
 				await setTimeout(CODING_FOLDER_CHECK_RETRY_MS, undefined, { signal });
 				boundary = await folder.control.boundary(machine.machineId, [], signal);
 			}
-			const held = codingFolderBoundaryHeld(boundary),
+			const held = codingFolderBoundaryHeld(boundary, mine),
 				unreadable = codingFolderBoundaryUnreadable(boundary);
 			if (held === "READS_UNPROVEN" || unreadable)
 				// What the machine read can't be proven released (rule 4): it restarts before a view opens on it again,
@@ -5469,7 +5479,7 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 			// checking them, stay refused until the session changes them (or, for a check the node was too busy for, until
 			// the next boundary), so its turn fails with what to do and the session stays attached. Any other refusal holds
 			// the publication as before.
-			const refusal = codingFolderSaveRefused(boundary);
+			const refusal = codingFolderSaveRefused(boundary, mine);
 			if (refusal) throw new CodingSaveRefused(refusal === "unchecked");
 			if (held !== undefined) throw new Error(`CODING_FOLDER_BOUNDARY_HELD:${held}`);
 			this.#current(ready);

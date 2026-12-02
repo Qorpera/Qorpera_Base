@@ -4,6 +4,7 @@ import { type AddressInfo, connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ObjectStatementTimeout } from "../src/dependency.ts";
 import { NasObjects } from "../src/folder-service/objects.ts";
 import { MAX_COMMIT_STRUCTURED_BYTES, STRUCTURED_TOO_LARGE } from "../src/folder-service/plan.ts";
 import {
@@ -73,6 +74,7 @@ async function fixture(
 		platform?: boolean;
 		cacheBytes?: number;
 		maxBoundaryBatches?: number;
+		commitBatchUnits?: number;
 		wrapUploads?: (inner: FakeUploads) => FolderUploads;
 	} = {},
 ) {
@@ -90,6 +92,7 @@ async function fixture(
 			log: () => undefined,
 			...(options.now ? { now: options.now } : {}),
 			...(options.maxBoundaryBatches !== undefined ? { maxBoundaryBatches: options.maxBoundaryBatches } : {}),
+			...(options.commitBatchUnits !== undefined ? { commitBatchUnits: options.commitBatchUnits } : {}),
 		});
 	let service = start();
 	const handles: ViewHandle[] = [];
@@ -2332,7 +2335,7 @@ describe("write-through ByteCache and sliding-window staging", () => {
 
 describe("multi-batch boundary commits", () => {
 	it("publishes up to 1,000 units in a single commit RPC without batch splitting", async () => {
-		const { core, open } = await fixture();
+		const { core, open } = await fixture({ commitBatchUnits: 1000 });
 		core.seed([folder("bulk")]);
 		const view = await open();
 		for (let i = 0; i < 1000; i++) await write(view, `bulk/f${String(i).padStart(4, "0")}.txt`, `v-${i % 8}`);
@@ -2351,7 +2354,7 @@ describe("multi-batch boundary commits", () => {
 	});
 
 	it("splits a 2,500-file boundary into 1,000 + 1,000 + 500 sequential commits and clears pending state", async () => {
-		const { core, open } = await fixture();
+		const { core, open } = await fixture({ commitBatchUnits: 1000 });
 		core.seed([folder("bulk")]);
 		const view = await open();
 		for (let i = 0; i < 2500; i++) await write(view, `bulk/f${String(i).padStart(4, "0")}.txt`, `body-${i % 16}`);
@@ -2372,7 +2375,7 @@ describe("multi-batch boundary commits", () => {
 	});
 
 	it("preserves parent-before-child, free-before-fill, and kept denied bytes across multi-batch boundaries", async () => {
-		const { root, core, open } = await fixture();
+		const { root, core, open } = await fixture({ commitBatchUnits: 1000 });
 		const seeded = [
 			folder("work"),
 			await storeFile(root, "work/old.txt", "old", 1),
@@ -2449,6 +2452,7 @@ describe("multi-batch boundary commits", () => {
 			objects,
 			grants: companyGrants(),
 			staging: new FolderStaging(core, new FakeUploads(root, core), objects),
+			commitBatchUnits: 1000,
 			log: () => undefined,
 		});
 		const atOffice: BridgeInfo = { cid: 90, lookup: "found", machine: OFFICE };
@@ -2483,7 +2487,7 @@ describe("multi-batch boundary commits", () => {
 	});
 
 	it("stops on mid-batch refusal, clears batch 1, keeps batches 2 and 3 pending, and retries cleanly", async () => {
-		const { core, open } = await fixture();
+		const { core, open } = await fixture({ commitBatchUnits: 1000 });
 		core.seed([folder("bulk")]);
 		const view = await open();
 		for (let i = 0; i < 2500; i++) await write(view, `bulk/f${String(i).padStart(4, "0")}.txt`, `v-${i % 8}`);
@@ -2515,7 +2519,7 @@ describe("multi-batch boundary commits", () => {
 	});
 
 	it("handles non-liftable mid-batch denied refusal without corrupting pending state", async () => {
-		const { root, core, open } = await fixture();
+		const { root, core, open } = await fixture({ commitBatchUnits: 1000 });
 		const seeded = [folder("bulk"), await storeFile(root, "bulk/del.txt", "d", 1)];
 		for (let i = 0; i < 1000; i++)
 			seeded.push(await storeFile(root, `bulk/e${String(i).padStart(4, "0")}.txt`, "v1", 10 + i));
@@ -2556,7 +2560,7 @@ describe("multi-batch boundary commits", () => {
 	});
 
 	it("replays an unanswered mid-batch commit under its deterministic key and finishes remaining batches", async () => {
-		const { core, open } = await fixture();
+		const { core, open } = await fixture({ commitBatchUnits: 1000 });
 		core.seed([folder("bulk")]);
 		const view = await open();
 		for (let i = 0; i < 2500; i++) await write(view, `bulk/f${String(i).padStart(4, "0")}.txt`, `v-${i % 8}`);
@@ -2593,7 +2597,7 @@ describe("multi-batch boundary commits", () => {
 	});
 
 	it("splits boundaries exceeding 64 structured files into compliant batches", async () => {
-		const { core, open } = await fixture();
+		const { core, open } = await fixture({ commitBatchUnits: 1000 });
 		core.seed([folder("QorperaOS")]);
 		const view = await open();
 		await view.mkdir("QorperaOS/rules");
@@ -2610,7 +2614,7 @@ describe("multi-batch boundary commits", () => {
 	});
 
 	it("orders git objects before index and logs across batches and keeps repo metadata intact on mid-batch refusal", async () => {
-		const { root, core, open } = await fixture();
+		const { root, core, open } = await fixture({ commitBatchUnits: 1000 });
 		const indexEntry = await storeFile(root, "code/acme/app/repo.git/worktrees/w1/index", "idx-v1", 1);
 		const logEntry = await storeFile(root, "code/acme/app/repo.git/worktrees/w1/logs/HEAD", "log-v1", 2);
 		core.seed([
@@ -2659,7 +2663,7 @@ describe("multi-batch boundary commits", () => {
 	});
 
 	it("stops at maxBoundaryBatches and completes remaining batches on the next publish", async () => {
-		const { core, open } = await fixture({ maxBoundaryBatches: 2 });
+		const { core, open } = await fixture({ maxBoundaryBatches: 2, commitBatchUnits: 1000 });
 		core.seed([folder("bulk")]);
 		const view = await open();
 		for (let i = 0; i < 2500; i++) await write(view, `bulk/f${String(i).padStart(4, "0")}.txt`, `v-${i % 8}`);
@@ -2680,6 +2684,82 @@ describe("multi-batch boundary commits", () => {
 		expect(await view.publish()).toEqual({ commitId: null, seq: null, paths: [] });
 	});
 
+	it("publishes a save of 1,500 small files in change sets of 200 units", async () => {
+		const { core, open } = await fixture();
+		core.seed([folder("bulk")]);
+		const view = await open();
+		for (let i = 0; i < 1500; i++) await write(view, `bulk/f${String(i).padStart(4, "0")}.txt`, `v-${i % 8}`);
+
+		const report = await view.publish();
+		expect(core.commits.map((c) => c.units.length)).toEqual([200, 200, 200, 200, 200, 200, 200, 100]);
+		expect(report.paths).toHaveLength(1500);
+		expect(report.paths.every((p) => p.outcome === "saved")).toBe(true);
+		expect(await view.publish()).toEqual({ commitId: null, seq: null, paths: [] });
+	});
+
+	it("makes its change sets smaller when the database cancels one for its time, never asks that one again, and saves all", async () => {
+		const { core, open } = await fixture();
+		core.seed([folder("bulk")]);
+		const view = await open();
+		for (let i = 0; i < 500; i++) await write(view, `bulk/f${String(i).padStart(4, "0")}.txt`, `v-${i % 8}`);
+		const commit = core.commit.bind(core);
+		const asked: number[] = [];
+		core.commit = async (...args) => {
+			asked.push(args[3].length);
+			if (args[3].length > 60) throw new ObjectStatementTimeout();
+			return commit(...args);
+		};
+
+		const report = await view.publish();
+		expect(asked).toEqual([200, ...Array.from({ length: 10 }, () => 50)]);
+		expect(core.commits.map((c) => c.units.length)).toEqual(Array.from({ length: 10 }, () => 50));
+		expect(report.paths).toHaveLength(500);
+		expect(report.paths.every((p) => p.outcome === "saved")).toBe(true);
+
+		for (let i = 0; i < 120; i++) await write(view, `bulk/g${String(i).padStart(4, "0")}.txt`, `w-${i % 8}`);
+		asked.length = 0;
+		expect((await view.publish()).paths.every((p) => p.outcome === "saved")).toBe(true);
+		expect(asked).toEqual([50, 50, 20]);
+	});
+
+	it("gives up with a plain reason when even its smallest change set is cancelled, keeps the changes, and saves them later", async () => {
+		const { core, open } = await fixture();
+		core.seed([folder("bulk")]);
+		const view = await open();
+		for (let i = 0; i < 30; i++) await write(view, `bulk/f${String(i).padStart(2, "0")}.txt`, `v-${i}`);
+		const commit = core.commit.bind(core);
+		const asked: number[] = [];
+		core.commit = async (...args) => {
+			asked.push(args[3].length);
+			throw new ObjectStatementTimeout();
+		};
+
+		const stuck = await view.publish();
+		expect(asked).toEqual([30, 10]);
+		expect(stuck.commitId).toBeNull();
+		expect(stuck.paths).toHaveLength(30);
+		expect(
+			stuck.paths.every(
+				(p) =>
+					p.outcome === "not_applied" &&
+					p.kept &&
+					p.reason === "the company folder could not take the save in time",
+			),
+		).toBe(true);
+		expect(core.commits).toHaveLength(0);
+
+		asked.length = 0;
+		expect((await view.publish()).paths.every((p) => p.outcome === "not_applied")).toBe(true);
+		expect(asked).toEqual([10]);
+		await write(view, "bulk/later.txt", "the view still takes changes");
+
+		core.commit = commit;
+		const saved = await view.publish();
+		expect(saved.paths).toHaveLength(31);
+		expect(saved.paths.every((p) => p.outcome === "saved")).toBe(true);
+		expect(core.commits.map((c) => c.units.length)).toEqual([10, 10, 10, 1]);
+	});
+
 	it("records one notice per committed or refused batch for unasked desktop boundaries", async () => {
 		const root = await mkdtemp(join(tmpdir(), "qorpera-folder-writes-notices-"));
 		const core = new FakeCore();
@@ -2693,6 +2773,7 @@ describe("multi-batch boundary commits", () => {
 			objects,
 			grants: companyGrants(),
 			staging: new FolderStaging(core, new FakeUploads(root, core), objects),
+			commitBatchUnits: 1000,
 			log: () => undefined,
 		});
 		const atOffice: BridgeInfo = { cid: 90, lookup: "found", machine: OFFICE };
@@ -2742,6 +2823,7 @@ describe("multi-batch boundary commits", () => {
 			objects,
 			grants: companyGrants(),
 			staging: new FolderStaging(core, new FakeUploads(root, core), objects),
+			commitBatchUnits: 1000,
 			log: () => undefined,
 		});
 		const atOffice: BridgeInfo = { cid: 90, lookup: "found", machine: OFFICE };
@@ -2807,6 +2889,7 @@ describe("multi-batch boundary commits", () => {
 			objects,
 			grants: companyGrants(),
 			staging: new FolderStaging(core, new FakeUploads(root, core), objects),
+			commitBatchUnits: 1000,
 			log: () => undefined,
 		});
 		const atOffice: BridgeInfo = { cid: 90, lookup: "found", machine: OFFICE };
@@ -2865,6 +2948,7 @@ describe("multi-batch boundary commits", () => {
 			objects,
 			grants: codingGrants(),
 			staging: new FolderStaging(core, new FakeUploads(root, core), objects),
+			commitBatchUnits: 1000,
 			log: () => undefined,
 		});
 		service.secrets(CODING_MACHINE_ID, noSecrets());
@@ -2915,7 +2999,7 @@ describe("multi-batch boundary commits", () => {
 	});
 
 	it("defers feed catch-up and FUSE change push across multi-batch commits until settlement at the end", async () => {
-		const { core, open } = await fixture();
+		const { core, open } = await fixture({ commitBatchUnits: 1000 });
 		core.seed([folder("bulk")]);
 		const pushes: unknown[] = [];
 		const view = await open();
@@ -2943,7 +3027,7 @@ describe("multi-batch boundary commits", () => {
 	});
 
 	it("settles committed earlier batches when a mid-loop structured NAS read throws", async () => {
-		const { core, objects, open } = await fixture();
+		const { core, objects, open } = await fixture({ commitBatchUnits: 1000 });
 		core.seed([folder("bulk"), folder("QorperaOS"), folder("QorperaOS/rules")]);
 		const view = await open();
 		for (let i = 0; i < 1000; i++) await write(view, `bulk/f${String(i).padStart(4, "0")}.txt`, `v-${i % 8}`);
@@ -2976,7 +3060,7 @@ describe("multi-batch boundary commits", () => {
 	});
 
 	it("fails fast on a single structured file over 1 MiB while publishing valid sibling files", async () => {
-		const { core, open } = await fixture();
+		const { core, open } = await fixture({ commitBatchUnits: 1000 });
 		core.seed([folder("QorperaOS"), folder("QorperaOS/rules")]);
 		const view = await open();
 		await write(view, "QorperaOS/rules/huge.md", "x".repeat(MAX_COMMIT_STRUCTURED_BYTES + 1));
@@ -2996,7 +3080,7 @@ describe("multi-batch boundary commits", () => {
 	});
 
 	it("parallelizes multi-chunk puts and ordered chunk reads up to STAGE_CONCURRENCY", async () => {
-		const { root, core, objects } = await fixture();
+		const { root, core, objects } = await fixture({ commitBatchUnits: 1000 });
 		const chunkBuffers = Array.from({ length: 6 }, (_, i) => Buffer.from(`chunk-${i}-${"a".repeat(128)}`));
 		const chunkRefs = chunkBuffers.map((buf) => ({ sha256: hashOf(buf), bytes: buf.byteLength }));
 		for (let i = 0; i < chunkBuffers.length; i++) {
@@ -3126,7 +3210,7 @@ describe("multi-batch boundary commits", () => {
 
 	it("pushes only settled batch paths in #settleNodes and runs due renewIntents concurrently without overlap", async () => {
 		let clock = 1_000_000;
-		const f = await fixture({ now: () => clock, maxBoundaryBatches: 1 });
+		const f = await fixture({ commitBatchUnits: 1000, now: () => clock, maxBoundaryBatches: 1 });
 		f.core.seed([folder("QorperaOS"), folder("QorperaOS/rules"), folder("src")]);
 		const view = await f.open();
 		const feedMessages: { resync: boolean; paths: string[] }[] = [];
@@ -3167,7 +3251,7 @@ describe("multi-batch boundary commits", () => {
 	});
 
 	it("reuses a single-chunk upload intent on stage and falls back cleanly when metadata changes or intent lapses", async () => {
-		const { core, open } = await fixture();
+		const { core, open } = await fixture({ commitBatchUnits: 1000 });
 		const openSpy = vi.spyOn(core, "openUpload");
 		const sealSpy = vi.spyOn(core, "sealUpload");
 		const view = await open();
