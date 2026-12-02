@@ -575,7 +575,8 @@ export class SurfaceSessionDrawer {
 		this.el.addEventListener(
 			"pointerdown",
 			(event) => {
-				this.#outputsShut = event === this.#outputsShutBy;
+				const onButton = event.target instanceof Element && event.target.closest('[data-act="outputs"]');
+				this.#outputsShut = Boolean(onButton) && event === this.#outputsShutBy;
 			},
 			{ signal },
 		);
@@ -1004,8 +1005,8 @@ export class SurfaceSessionDrawer {
 		];
 	}
 
-	#outputsMenu(opener: HTMLElement): void {
-		const shut = this.#outputsShut;
+	#outputsMenu(opener: HTMLElement, click: MouseEvent): void {
+		const shut = this.#outputsShut && click.detail > 0;
 		this.#outputsShut = false;
 		if (shut) return;
 		const state = this.#store.state;
@@ -1532,6 +1533,8 @@ export class SurfaceSessionDrawer {
 			session.id,
 			session.state,
 			session.changes,
+			[...lastStagedNotes(session).keys()].join(" "),
+			session.state === "failed" ? session.messages[session.messages.length - 1]?.text : undefined,
 			session.question,
 			resolvedSurface,
 			state.mode,
@@ -1641,7 +1644,11 @@ export class SurfaceSessionDrawer {
 			parts.push(
 				h(
 					"div",
-					{ class: `surface-failed${said ? " is-said" : ""}`, role: "alert" },
+					{
+						class: `surface-failed${said ? " is-said" : ""}`,
+						role: "alert",
+						...(said ? { "aria-label": detail } : {}),
+					},
 					said ? null : h("p", null, detail),
 					h(
 						"button",
@@ -2094,7 +2101,7 @@ export class SurfaceSessionDrawer {
 				store.returnToOverview(surfaceId);
 				return;
 			case "outputs":
-				this.#outputsMenu(target);
+				this.#outputsMenu(target, event);
 				return;
 			case "open-report":
 				store.openReport(surfaceId, report);

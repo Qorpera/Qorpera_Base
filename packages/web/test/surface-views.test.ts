@@ -2503,6 +2503,23 @@ describe("the surface page", () => {
 		expect(outputs.getAttribute("aria-expanded")).toBe("false");
 		expect(store.state.activeReportSlug).toBe("pilot");
 		expect(view.el.querySelector(".report-headline")?.textContent).toBe("What must be in place?");
+
+		outputs.click();
+		expect(openMenu()).toBeDefined();
+		outputs.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+		expect(openMenu()).toBeUndefined();
+		outputs.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
+		expect(openMenu()).toBeUndefined();
+		outputs.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
+		expect(openMenu()).toBeDefined();
+		rows[1]!.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+		expect(openMenu()).toBeUndefined();
+		outputs.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 0 }));
+		expect(openMenu()).toBeDefined();
+		outputs.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+		outputs.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 0 }));
+		expect(openMenu()).toBeDefined();
+		openMenu()?.close();
 		view.dispose();
 		store.dispose();
 	});
@@ -2536,6 +2553,7 @@ describe("the surface page", () => {
 		expect(drawer.querySelector(".surface-drawer-head")?.textContent).toBe(sess.title);
 		const failed = drawer.querySelector<HTMLElement>(".surface-drawer-tail .surface-failed")!;
 		expect(failed.classList.contains("is-said")).toBe(true);
+		expect(failed.getAttribute("aria-label")).toBe(stopped);
 		expect(failed.querySelector("p")).toBeNull();
 		expect(failed.querySelector('[data-act="retry-session"]')).not.toBeNull();
 		expect(drawer.querySelector(".surface-drawer-body")?.textContent).toContain(stopped);
