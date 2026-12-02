@@ -1,12 +1,16 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { SURFACE_MAX_CHANGE_PATH_CHARS, SURFACE_MAX_CHANGE_PATHS, surfaceChangePaths } from "@qorpera/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	CLEANUP_STOP_BUDGET_MS,
 	CloudCodingExecutor,
 	CODING_LEASE_MARGIN_MS,
 	CODING_RETRY_PAUSES_MS,
+	CODING_STAGED_PATHS_REQUEST_BYTES,
+	COMPLETION_REFUSED,
 	CodingControlBusy,
+	CodingControlInvalid,
 	CodingControlRefused,
 	type CodingExecutorControl,
 	type CodingExecutorHost,
@@ -831,6 +835,131 @@ describe("the coding executor over a session turn", () => {
 		const completion = w.world.calls.find((c) => c.method === "qorpera_complete_coding_turn")!.args;
 		expect(completion.p_outcome).toBe("succeeded");
 		expect(completion.p_artifacts).toEqual([{ kind: "staged", branch, baseSha, headSha }]);
+	});
+
+	it("hands in a staged change of more and longer paths than a track keeps, cut to what the control sends", async () => {
+		const w = world();
+		w.world.claim.repository = { host: "qorpera", owner: "surfaces", name: "website", baseBranch: "main" } as never;
+		(w.world.claim as Record<string, unknown>).surfaceSession = {
+			sessionId: randomUUID(),
+			surfaceId: randomUUID(),
+			slug: "website",
+			title: "Hjemmeside",
+		};
+		const branch = `qorpera/coding/${w.world.claim.workerId}`;
+		const changed = Array.from(
+			{ length: SURFACE_MAX_CHANGE_PATHS + 40 },
+			(_, index) => `${index}/${"\u0001".repeat(SURFACE_MAX_CHANGE_PATH_CHARS + 40)}`,
+		);
+		const diffStats = { filesChanged: changed.length, additions: 9000, deletions: 12 };
+		vi.mocked(w.host.publish).mockResolvedValueOnce({
+			pullRequest: null,
+			noChange: false,
+			staged: { branch, baseSha, headSha, filesChanged: changed.length, affectedPaths: changed, diffStats },
+		});
+		const finish = {
+			schema: "qorpera.coding-submission/v1",
+			workerId: w.world.claim.workerId,
+			sequence: 1,
+			kind: "finish",
+			state: "submitted",
+			summary: "\u0001".repeat(4000),
+			headSha,
+			operationKey: "done",
+		};
+		const control = withHook(w.control, endTurnOnPoll(w.world, "completed", finish));
+		const executor = new CloudCodingExecutor({ control, host: w.host, owner: "exec-test", turnPollMs: 1 });
+		expect(await executor.runOnce(new AbortController().signal)).toBe("completed");
+		const completion = w.world.calls.find((c) => c.method === "qorpera_complete_coding_turn")!.args;
+		const sent = (completion.p_artifacts as { affectedPaths: string[] }[])[0]!.affectedPaths;
+		expect(sent).toHaveLength(SURFACE_MAX_CHANGE_PATHS);
+		expect(sent.every((path) => path.length === SURFACE_MAX_CHANGE_PATH_CHARS)).toBe(true);
+		expect(completion.p_artifacts).toEqual([
+			{ kind: "staged", branch, baseSha, headSha, affectedPaths: surfaceChangePaths(changed), diffStats },
+		]);
+		expect(completion.p_files_changed).toBe(changed.length);
+		expect(Buffer.byteLength(JSON.stringify(completion))).toBeLessThanOrEqual(
+			128 * 1024 + CODING_STAGED_PATHS_REQUEST_BYTES,
+		);
+	});
+
+	it("a report the kernel refuses for what it carries fails the turn once, in plain words, and is never sent again as it was", async () => {
+		const finish = (workerId: string) => ({
+			schema: "qorpera.coding-submission/v1",
+			workerId,
+			sequence: 1,
+			kind: "finish",
+			state: "submitted",
+			summary: "Tests passed",
+			headSha,
+			operationKey: "done",
+		});
+		const refusal = () =>
+			new CodingControlInvalid(undefined, {
+				cause: new Error("qorpera_complete_coding_turn: HTTP 400 23514 new row violates check constraint"),
+			});
+
+		const w = world();
+		const inner = withHook(w.control, endTurnOnPoll(w.world, "completed", finish(w.world.claim.workerId)));
+		const refused: CodingExecutorControl = {
+			call: (method, args, signal) => {
+				if (method !== "qorpera_complete_coding_turn" || args.p_outcome !== "succeeded")
+					return inner.call(method, args, signal);
+				w.world.calls.push({ method, args });
+				return Promise.reject(refusal());
+			},
+		};
+		const report = vi.fn();
+		const executor = new CloudCodingExecutor({
+			control: refused,
+			host: w.host,
+			owner: "exec-test",
+			turnPollMs: 1,
+			report,
+		});
+		expect(await executor.runOnce(new AbortController().signal)).toBe("failed");
+		const reports = w.world.calls.filter((c) => c.method === "qorpera_complete_coding_turn");
+		expect(
+			reports.map((c) => [c.args.p_outcome, c.args.p_summary, c.args.p_pull_request, c.args.p_artifacts]),
+		).toEqual([
+			["succeeded", "Tests passed", { url: "https://github.com/Qorpera/app/pull/12", number: 12, headSha }, null],
+			["failed", COMPLETION_REFUSED, null, null],
+		]);
+		expect(w.world.phase).toBe("failed");
+		expect(report.mock.calls).toEqual([["complete", expect.any(CodingControlInvalid)]]);
+		expect(w.host.publish).toHaveBeenCalledTimes(1);
+		expect(w.host.endTurn).toHaveBeenCalledTimes(1);
+		expect(w.host.detachSession).not.toHaveBeenCalled();
+		expect(COMPLETION_REFUSED).toMatch(/ \[code=CODING_COMPLETION_REFUSED\]$/);
+		expect(COMPLETION_REFUSED.replace(/ \[code=CODING_COMPLETION_REFUSED\]$/, "")).not.toMatch(
+			/[[\]_]|[A-Z]{3}|executor|lease|database|responding/,
+		);
+
+		const v = world();
+		const ask = {
+			schema: "qorpera.coding-submission/v1",
+			workerId: v.world.claim.workerId,
+			sequence: 1,
+			kind: "ask",
+			state: "submitted",
+			summary: "Blocked",
+			question: "Which key?",
+			options: [],
+			operationKey: "ask",
+		};
+		const asking = withHook(v.control, endTurnOnPoll(v.world, "completed", ask));
+		const both: CodingExecutorControl = {
+			call: (method, args, signal) => {
+				if (method !== "qorpera_complete_coding_turn") return asking.call(method, args, signal);
+				v.world.calls.push({ method, args });
+				return Promise.reject(refusal());
+			},
+		};
+		const lost = new CloudCodingExecutor({ control: both, host: v.host, owner: "exec-test", turnPollMs: 1 });
+		expect(await lost.runOnce(new AbortController().signal)).toBe("recovery-required");
+		expect(
+			v.world.calls.filter((c) => c.method === "qorpera_complete_coding_turn").map((c) => c.args.p_outcome),
+		).toEqual(["blocked", "failed"]);
 	});
 
 	it.each([

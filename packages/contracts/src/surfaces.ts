@@ -25,6 +25,8 @@ export const SURFACE_MAX_TITLE_CHARS = 80;
 export const SURFACE_MAX_PROMPT_CHARS = 16_000;
 export const SURFACE_MAX_CHANGE_TITLE_CHARS = 160;
 export const SURFACE_MAX_CHANGE_SUMMARY_CHARS = 2_000;
+export const SURFACE_MAX_CHANGE_PATHS = 500;
+export const SURFACE_MAX_CHANGE_PATH_CHARS = 512;
 export const SURFACE_MAX_OPTION_GROUP_KEY_CHARS = 80;
 export const SURFACE_MAX_OPTION_GROUP_TITLE_CHARS = 160;
 export const SURFACE_MAX_SUPERSEDE_KEY_CHARS = 80;
@@ -670,6 +672,12 @@ function parseOptionalTimestamp(value: unknown, label: string): string | null {
 	return parseTimestamp(value, label).text;
 }
 
+export function surfaceChangePaths(paths: readonly string[]): string[] {
+	return paths
+		.slice(0, SURFACE_MAX_CHANGE_PATHS)
+		.map((path) => path.slice(0, SURFACE_MAX_CHANGE_PATH_CHARS).toWellFormed());
+}
+
 function parseStringArray(value: unknown, label: string, maxItems: number, maxLength: number): string[] {
 	if (!Array.isArray(value) || value.length > maxItems) throw new WireValueError(label);
 	return value.map((item, index) => parseBoundedText(item, `${label}[${index}]`, maxLength));
@@ -1068,7 +1076,12 @@ export function parseSurfaceChangeUnit(value: unknown, label = "change"): Surfac
 		headSha: parseOptionalText(raw.headSha, `${label}.headSha`, 64),
 		dependsOnChangeIds: parseUuidArray(raw.dependsOnChangeIds ?? [], `${label}.dependsOnChangeIds`, 64),
 		...(previewBaseChangeIds !== undefined ? { previewBaseChangeIds } : {}),
-		affectedPaths: parseStringArray(raw.affectedPaths ?? [], `${label}.affectedPaths`, 500, 512),
+		affectedPaths: parseStringArray(
+			raw.affectedPaths ?? [],
+			`${label}.affectedPaths`,
+			SURFACE_MAX_CHANGE_PATHS,
+			SURFACE_MAX_CHANGE_PATH_CHARS,
+		),
 		...(patchManifest !== undefined ? { patchManifest } : {}),
 		...(baseFiles !== undefined ? { baseFiles } : {}),
 		diffStats,

@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { getEventListeners } from "node:events";
+import { SURFACE_MAX_CHANGE_PATH_CHARS, SURFACE_MAX_CHANGE_PATHS } from "@qorpera/contracts";
 import { describe, expect, it, vi } from "vitest";
 import { BrokerCodingEnvironment } from "../../../deploy/coding-worker/coding-environment.ts";
 import { CodingExecutorHttpControl } from "../../../deploy/coding-worker/control.ts";
@@ -7,7 +8,12 @@ import { BrokerMachineAccountFill } from "../../../deploy/coding-worker/machine-
 import { MemberMachineScreenControl } from "../../../deploy/coding-worker/member-control.ts";
 import { BrokerRepositoryCredentials } from "../../../deploy/coding-worker/repository-credentials.ts";
 import { withTimeoutSignal } from "../../../deploy/coding-worker/timeout-signal.ts";
-import { CodingControlBusy, CodingControlRefused } from "../../runner-orchestrator/src/coding-executor.ts";
+import {
+	CODING_STAGED_PATHS_REQUEST_BYTES,
+	CodingControlBusy,
+	CodingControlInvalid,
+	CodingControlRefused,
+} from "../../runner-orchestrator/src/coding-executor.ts";
 
 describe("dedicated coding executor control", () => {
 	it("uses a closed RPC set and fixed HTTPS origin without retries", async () => {
@@ -436,6 +442,104 @@ describe("dedicated coding executor control", () => {
 			// The message is the fixed code alone; the details, where a row's values would be, are never kept.
 			await expect(call).rejects.toMatchObject({ message: "CODING_CONTROL_UNCONFIRMED", cause: { message: why } });
 		}
+	});
+	it("tells a turn's report the kernel refused for what it carries apart, with why as its cause, and no other call's", async () => {
+		const refused = {
+			code: "23514",
+			details: "Failing row contains (secret).",
+			hint: null,
+			message:
+				'new row for relation "qorpera_coding_sessions" violates check constraint "qorpera_coding_sessions_artifacts_check"',
+		};
+		const cases: [method: string, status: number, code: string, invalid: boolean][] = [
+			["qorpera_complete_coding_turn", 400, "23514", true],
+			["qorpera_complete_coding_turn", 400, "22023", true],
+			["qorpera_complete_coding_turn", 409, "23505", true],
+			["qorpera_complete_coding_turn", 500, "23514", false],
+			["qorpera_complete_coding_turn", 400, "P0001", false],
+			["qorpera_complete_coding_turn", 403, "42501", false],
+			["qorpera_begin_coding_turn", 400, "22023", false],
+			["qorpera_record_coding_progress", 400, "23514", false],
+		];
+		for (const [method, status, code, invalid] of cases) {
+			const fetcher = vi.fn<typeof fetch>(
+				async () =>
+					new Response(JSON.stringify({ ...refused, code }), {
+						status,
+						headers: { "content-type": "application/json" },
+					}),
+			);
+			const control = new CodingExecutorHttpControl({
+				supabaseUrl: "https://project.supabase.co",
+				serviceRoleKey: "private",
+				fetch: fetcher,
+			});
+			const call = control.call(method, {}, new AbortController().signal);
+			const why = { message: `${method}: HTTP ${status} ${code} ${refused.message}` };
+			if (invalid) {
+				await expect(call).rejects.toBeInstanceOf(CodingControlInvalid);
+				await expect(call).rejects.toMatchObject({ message: "CODING_CONTROL_INVALID", cause: why });
+			} else {
+				await expect(call).rejects.not.toBeInstanceOf(CodingControlInvalid);
+				await expect(call).rejects.toMatchObject({ message: "CODING_CONTROL_UNCONFIRMED", cause: why });
+			}
+			expect(fetcher).toHaveBeenCalledTimes(1);
+		}
+	});
+	it("sends a turn's report with the longest staged file list, and refuses a longer one before it leaves", async () => {
+		const fetcher = vi.fn<typeof fetch>(async () => new Response("{}", { status: 200 }));
+		const control = new CodingExecutorHttpControl({
+			supabaseUrl: "https://project.supabase.co",
+			serviceRoleKey: "private",
+			fetch: fetcher,
+		});
+		const workerId = randomUUID();
+		const longest = Array.from({ length: SURFACE_MAX_CHANGE_PATHS }, () =>
+			"\u0001".repeat(SURFACE_MAX_CHANGE_PATH_CHARS),
+		);
+		const report = (affectedPaths: readonly string[]) => ({
+			p_worker_id: workerId,
+			p_lease_token: randomUUID(),
+			p_outcome: "succeeded",
+			p_summary: "\u0001".repeat(4000),
+			p_needs: null,
+			p_pull_request: null,
+			p_checks: null,
+			p_artifacts: [
+				{
+					kind: "staged",
+					branch: `qorpera/coding/${workerId}`,
+					baseSha: "a".repeat(40),
+					headSha: "b".repeat(40),
+					affectedPaths,
+					diffStats: { filesChanged: 999999, additions: 99999999, deletions: 99999999 },
+				},
+			],
+			p_harness_session_ref: "r".repeat(512),
+			p_files_changed: 999999,
+			p_options: null,
+		});
+		expect(Buffer.byteLength(JSON.stringify(report(longest)))).toBeGreaterThan(CODING_STAGED_PATHS_REQUEST_BYTES);
+		expect(await control.call("qorpera_complete_coding_turn", report(longest), new AbortController().signal)).toEqual(
+			{},
+		);
+		expect(fetcher).toHaveBeenCalledTimes(1);
+
+		const longer = control.call(
+			"qorpera_complete_coding_turn",
+			report([...longest, ...longest]),
+			new AbortController().signal,
+		);
+		await expect(longer).rejects.toBeInstanceOf(CodingControlInvalid);
+		await expect(longer).rejects.toThrow("CODING_CONTROL_REQUEST_TOO_LARGE");
+		await expect(
+			control.call(
+				"qorpera_record_coding_progress",
+				{ p_last_step: "x".repeat(128 * 1024) },
+				new AbortController().signal,
+			),
+		).rejects.toThrow("CODING_CONTROL_REQUEST_TOO_LARGE");
+		expect(fetcher).toHaveBeenCalledTimes(1);
 	});
 	it("does not wait on an error body that stalls", async () => {
 		const fetcher = vi.fn<typeof fetch>(

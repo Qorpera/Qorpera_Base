@@ -3,6 +3,7 @@ import {
 	compileIdentityTokensCss,
 	isUuid,
 	SURFACE_IDENTITY_CSS_MOUNT_PATH,
+	surfaceChangePaths,
 } from "@qorpera/contracts";
 import { CODE_FOLDER_ANY_SESSION, codeFolderRefuses } from "./code-folder-names.ts";
 import {
@@ -873,9 +874,6 @@ export async function composePreviewTree(
 	});
 }
 
-const MAX_STAGED_AFFECTED_PATHS = 500;
-const MAX_STAGED_AFFECTED_PATH_CHARS = 512;
-
 function parseGitNumstatZ(numstat: string): {
 	readonly affectedPaths: string[];
 	readonly diffStats: { readonly filesChanged: number; readonly additions: number; readonly deletions: number };
@@ -894,11 +892,8 @@ function parseGitNumstatZ(numstat: string): {
 		const filePath = parts.slice(2).join("\t");
 		if (filePath) allPaths.push(filePath);
 	}
-	const affectedPaths = allPaths
-		.slice(0, MAX_STAGED_AFFECTED_PATHS)
-		.map((filePath) => filePath.slice(0, MAX_STAGED_AFFECTED_PATH_CHARS));
 	return {
-		affectedPaths,
+		affectedPaths: surfaceChangePaths(allPaths),
 		diffStats: { filesChanged: allPaths.length, additions, deletions },
 	};
 }
