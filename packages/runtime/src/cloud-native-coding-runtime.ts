@@ -111,6 +111,9 @@ import {
 	createCodingPublishArtifactTool,
 	createCodingRecordChangeTool,
 	createCodingReportProgressTool,
+	parseSurfaceAskOptions,
+	SURFACE_ASK_OPTIONS_SCHEMA,
+	surfaceAskButtonRules,
 } from "./cloud-surface-tools.ts";
 import {
 	buildCompanyInterfacesSection,
@@ -1214,8 +1217,8 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 		const ask: CloudNativeTool = {
 			name: "coding_ask" satisfies CloudRuntimeToolOperation,
 			source: "worker",
-			description: isSurfaceWorkspace
-				? "End the turn ONLY on a genuine hard blocker you cannot resolve or stage as a visual Preview variant. Give the exact question and, when there are natural choices, up to six short options. The session pauses and escalates to the Co-Founder (members are not badged directly on the Surface rail); your next turn continues when steered. Never use coding_ask for taste preferences or a completed report or no-change answer (call coding_finish instead), and never mention internal Qorpera tools, harnesses, or staging mechanics in the question."
+			description: surfaceSession
+				? `End the turn ONLY on a genuine hard blocker you cannot resolve or stage as a visual Preview variant. Give the exact question and, when there are natural choices, options. The session pauses and escalates to the Co-Founder (members are not badged directly on the Surface rail); your next turn continues when steered. Never use coding_ask for taste preferences or a completed report or no-change answer (call coding_finish instead), and never mention internal Qorpera tools, harnesses, or staging mechanics in the question. ${surfaceAskButtonRules("question")}`
 				: "End the turn with a blocker question to the dispatching agent (never directly to a human). Give the exact question and, when there are natural choices, up to six short options. The session pauses until the dispatching agent follows up; your next turn continues from their follow-up. Use it only for genuine blockers or decisions that change scope or behaviour — never for things you can find out in the repository, never to hand off a read-only or no-change report (when HEAD still equals the session's baseSha, use coding_finish with that headSha instead), and never mention internal Qorpera tools, harnesses, or landing mechanics in the question.",
 			inputSchema: {
 				type: "object",
@@ -1223,14 +1226,20 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 					operationKey: { type: "string", pattern: OPERATION_KEY.source },
 					summary: { type: "string", minLength: 1, maxLength: 4000 },
 					question: { type: "string", minLength: 1, maxLength: 1000 },
-					options: { type: "array", items: { type: "string", minLength: 1, maxLength: 120 }, maxItems: 6 },
+					options: surfaceSession
+						? SURFACE_ASK_OPTIONS_SCHEMA
+						: { type: "array", items: { type: "string", minLength: 1, maxLength: 120 }, maxItems: 6 },
 				},
 				required: ["operationKey", "summary", "question"],
 				additionalProperties: false,
 			},
 			parseArguments(value) {
 				const input = codingObject(value, "Invalid coding question");
-				const options = input.options === undefined ? [] : input.options;
+				const options: unknown = surfaceSession
+					? parseSurfaceAskOptions(input.options, "question")
+					: input.options === undefined
+						? []
+						: input.options;
 				if (
 					Object.keys(input).some((key) => !["operationKey", "summary", "question", "options"].includes(key)) ||
 					typeof input.operationKey !== "string" ||

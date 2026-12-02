@@ -223,6 +223,7 @@ export const SURFACES: Record<string, string> = {
 	"Hide panels": "Skjul paneler",
 	"Show panels": "Vis paneler",
 	"All sessions": "Alle sessioner",
+	Outputs: "Output",
 	Sessions: "Sessioner",
 	"View responses": "Se svar",
 	"Use this one": "Brug denne",

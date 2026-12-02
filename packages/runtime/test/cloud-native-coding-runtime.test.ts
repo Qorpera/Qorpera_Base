@@ -46,6 +46,7 @@ import {
 	type CloudRuntimeObservation,
 } from "../src/cloud-runtime-observability.ts";
 import { SITE_NAME_RULE } from "../src/cloud-site-tools.ts";
+import { SURFACE_ASK_OPTIONS_SCHEMA, surfaceAskButtonRules } from "../src/cloud-surface-tools.ts";
 import type { CloudWakeEnvelope } from "../src/cloud-wake-bus.ts";
 import { folderWriterFixture } from "./fixtures/folder-writer-fixture.ts";
 import { nativeToolAuthorityFixture } from "./fixtures/native-tool-authority-fixture.ts";
@@ -1873,6 +1874,35 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 					run,
 				);
 				offered = adapters.tools.map((tool) => tool.name);
+				const askTool = adapters.tools.find((tool) => tool.name === "coding_ask")!;
+				expect(askTool.description).toBe(
+					`End the turn ONLY on a genuine hard blocker you cannot resolve or stage as a visual Preview variant. Give the exact question and, when there are natural choices, options. The session pauses and escalates to the Co-Founder (members are not badged directly on the Surface rail); your next turn continues when steered. Never use coding_ask for taste preferences or a completed report or no-change answer (call coding_finish instead), and never mention internal Qorpera tools, harnesses, or staging mechanics in the question. ${surfaceAskButtonRules("question")}`,
+				);
+				expect(askTool.description).not.toContain("never directly to a human");
+				expect(askTool.description).not.toContain("up to six short options");
+				expect(Buffer.byteLength(askTool.description)).toBeLessThanOrEqual(4096);
+				expect((askTool.inputSchema as { properties: { options: unknown } }).properties.options).toEqual(
+					SURFACE_ASK_OPTIONS_SCHEMA,
+				);
+				const asked = {
+					operationKey: "surf-ask-price",
+					summary: "Blocked on the launch price.",
+					question: "Which launch price? A: 1,995 kr, sells faster. B: 2,995 kr, pays for the device sooner.",
+				};
+				expect(askTool.parseArguments({ ...asked, options: [" A: 1,995 kr ", "B: 2,995 kr"] })).toEqual({
+					...asked,
+					options: ["A: 1,995 kr", "B: 2,995 kr"],
+				});
+				expect(askTool.parseArguments(asked)).toEqual({ ...asked, options: [] });
+				expect(() =>
+					askTool.parseArguments({
+						...asked,
+						options: ["Sell the first hundred at 1,995 kr and raise the price after the reviews"],
+					}),
+				).toThrow(CloudToolArgumentRefusal);
+				expect(() => askTool.parseArguments({ ...asked, options: ["A", "B", "C", "D", "E"] })).toThrow(
+					"options must be an array of at most 4 strings, each the words on one button: name the choices A, B, C in question and offer fewer",
+				);
 				const boundary = new CloudNativeToolBoundary({
 					companyId: f.authority.identity.companyId,
 					runId: f.authority.identity.runId,
@@ -2071,6 +2101,19 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 						.description,
 				).toContain("Equals the session's baseSha when no commits exist beyond the session base.");
 				expect(ask.description).toContain("never to hand off a read-only or no-change report");
+				expect(ask.description).toContain(
+					"End the turn with a blocker question to the dispatching agent (never directly to a human). Give the exact question and, when there are natural choices, up to six short options.",
+				);
+				expect(ask.description).not.toContain("as buttons side by side");
+				const sixLong = Array.from({ length: 6 }, () => "x".repeat(120));
+				expect(
+					ask.parseArguments({
+						operationKey: "ask-long",
+						summary: "Blocked.",
+						question: "Which one?",
+						options: sixLong,
+					}),
+				).toMatchObject({ options: sixLong });
 				expect(ask.description).toContain("never mention internal Qorpera tools, harnesses, or landing mechanics");
 				const correction = await options.turnCorrection?.(options.signal);
 				expect(correction).toContain(

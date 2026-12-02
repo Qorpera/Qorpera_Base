@@ -255,8 +255,11 @@ import {
 	createProposeSurfaceTool,
 	createStartSurfaceSessionTool,
 	createSteerSurfaceSessionTool,
+	parseSurfaceAskOptions,
+	SURFACE_ASK_OPTIONS_SCHEMA,
 	type SurfaceCompanySenses,
 	type SurfaceToolsRpcClient,
+	surfaceAskButtonRules,
 } from "./cloud-surface-tools.ts";
 import {
 	type CompanyInterfacesContext,
@@ -2904,8 +2907,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			const surfaceAskTool: CloudNativeTool = {
 				name: "surface_ask",
 				source: "runtime",
-				description:
-					"Pause this Surface session turn ONLY on a genuine hard blocker you cannot resolve or stage as a visual Preview variant. Escalates to the Co-Founder (members are not badged directly on the Surface rail).",
+				description: `Pause this Surface session turn ONLY on a genuine hard blocker you cannot resolve or stage as a visual Preview variant. Escalates to the Co-Founder (members are not badged directly on the Surface rail). ${surfaceAskButtonRules("text")}`,
 				inputSchema: {
 					type: "object",
 					additionalProperties: false,
@@ -2913,11 +2915,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 					properties: {
 						text: { type: "string", minLength: 1, maxLength: 1000 },
 						replyText: { type: "string", minLength: 1, maxLength: 2000 },
-						options: {
-							type: "array",
-							maxItems: 6,
-							items: { type: "string", minLength: 1, maxLength: 160 },
-						},
+						options: SURFACE_ASK_OPTIONS_SCHEMA,
 					},
 				},
 				parseArguments(value) {
@@ -2940,22 +2938,9 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 					if (replyText === null) {
 						throw new CloudToolArgumentRefusal("replyText must be 1..2000 characters when supplied");
 					}
-					let options: string[] = [];
-					if (rec.options !== undefined) {
-						if (!Array.isArray(rec.options) || rec.options.length > 6) {
-							throw new CloudToolArgumentRefusal("options must be an array of at most 6 strings");
-						}
-						options = rec.options.map((entry) => {
-							const label = typeof entry === "string" ? entry.trim() : "";
-							if (!label || label.length > 160) {
-								throw new CloudToolArgumentRefusal("Each option must be a string of 1..160 characters");
-							}
-							return label;
-						});
-					}
 					return {
 						text: questionText,
-						options,
+						options: parseSurfaceAskOptions(rec.options, "text"),
 						...(replyText ? { replyText } : {}),
 					};
 				},

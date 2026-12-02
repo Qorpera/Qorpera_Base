@@ -101,6 +101,15 @@ describe("the list of platform updates", () => {
 		expect(update?.text).toContain("ask each session for one coherent piece");
 	});
 
+	it("tells the Co-Founder that a session's answers are button length", () => {
+		const update = PLATFORM_UPDATES.find((entry) => entry.id === "session-questions-button-answers");
+		expect(update?.kind).toBe("behaviour");
+		expect(update?.date).toBe("2026-12-02");
+		expect(update?.text).toContain("the question, with its answers under it as a few buttons side by side");
+		expect(update?.text).toContain("four words at most, at most four answers, the one it would pick first");
+		expect(update?.text).toContain("An answer over 40 characters is refused");
+	});
+
 	it("takes the decisions that fit each kind", () => {
 		expect(decisionsFor("capability")).toEqual(["use", "later", "not"]);
 		expect(decisionsFor("model")).toEqual(["reviewed"]);
