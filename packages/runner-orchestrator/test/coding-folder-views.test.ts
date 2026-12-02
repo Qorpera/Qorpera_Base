@@ -515,9 +515,11 @@ describe("CodingFolderViews", () => {
 				bootId: BOOT,
 				attachmentToken: TOKEN,
 			});
+			await expect(at.views.viewOf(WORKER, live())).resolves.toBe(VIEWS[0]);
 			await expect(at.views.endMachine(MACHINE, live())).resolves.toEqual([
 				{ workerId: WORKER, viewId: VIEWS[0], saved: true, closed: true },
 			]);
+			await expect(at.views.viewOf(WORKER, live())).resolves.toBeUndefined();
 			await expect(
 				at.views.attach(session({ attachmentToken: TOKEN_2, bootId: BOOT_2 }), later(), live()),
 			).resolves.toEqual({ viewId: VIEWS[1], packageCaches: true });
