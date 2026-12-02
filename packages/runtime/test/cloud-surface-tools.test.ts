@@ -18,7 +18,12 @@ import {
 } from "../src/cloud-native-company-context.ts";
 import { CloudNativeCompanyRuntime, createControlPlaneSurfaceToolsPort } from "../src/cloud-native-company-runtime.ts";
 import type { NativeCompanyExecutionRequest, NativeProviderControlPlane } from "../src/cloud-native-provider-host.ts";
-import { type CloudNativeTool, type CloudToolContext, CloudToolRefusal } from "../src/cloud-native-tool-boundary.ts";
+import {
+	type CloudNativeTool,
+	CloudToolArgumentRefusal,
+	type CloudToolContext,
+	CloudToolRefusal,
+} from "../src/cloud-native-tool-boundary.ts";
 import type { CloudNativeToolOperationControlPlane } from "../src/cloud-native-tool-operations.ts";
 import { cloudToolsOnDemand } from "../src/cloud-native-tools-on-demand.ts";
 import { CLOUD_PLATFORM_SKILLS } from "../src/cloud-platform-skills.ts";
@@ -41,6 +46,11 @@ import {
 	createStageSurfacePatchTool,
 	createStartSurfaceSessionTool,
 	createSteerSurfaceSessionTool,
+	parseSurfaceAskOptions,
+	SURFACE_ASK_MAX_OPTIONS,
+	SURFACE_ASK_OPTION_MAX_CHARS,
+	SURFACE_ASK_OPTIONS_SCHEMA,
+	surfaceAskButtonRules,
 } from "../src/cloud-surface-tools.ts";
 import {
 	buildCompanyInterfacesSection,
@@ -2435,11 +2445,22 @@ describe("cloud surface runtime tools", () => {
 			const evidence = JSON.parse(await readFile(evidencePath, "utf8")) as {
 				threadParameters: {
 					developerInstructions?: string;
-					dynamicTools: { tools: { name: string; description: string }[] }[];
+					dynamicTools: {
+						tools: { name: string; description: string; inputSchema: { properties: Record<string, unknown> } }[];
+					}[];
 				};
 				outputs: { output: string }[];
 			};
 			const offeredNames = evidence.threadParameters.dynamicTools[0].tools.map((tool) => tool.name);
+			const offeredAsk = evidence.threadParameters.dynamicTools[0].tools.find((tool) => tool.name === "surface_ask");
+			expect(offeredAsk?.description).toBe(
+				`Pause this Surface session turn ONLY on a genuine hard blocker you cannot resolve or stage as a visual Preview variant. ${SURFACE_ASK_FOUNDER_FACT} Escalates to the Co-Founder (members are not badged directly on the Surface rail). ${surfaceAskButtonRules("text")}`,
+			);
+			expect(Buffer.byteLength(offeredAsk?.description ?? "")).toBeLessThanOrEqual(4096);
+			expect(offeredAsk?.inputSchema.properties.options).toEqual(SURFACE_ASK_OPTIONS_SCHEMA);
+			expect(evidence.outputs[2].output).toContain(
+				"INVALID_ARGUMENTS: Each option is the words on a button: 1..40 characters, four words at most. Say what each choice means and costs in text, naming the choices A, B, C, and keep each option to its choice's short name",
+			);
 			expect(offeredNames).toContain("read_skill");
 			expect(offeredNames).toContain("search_skills");
 			expect(offeredNames).not.toContain("update_skill");
@@ -2459,9 +2480,6 @@ describe("cloud surface runtime tools", () => {
 			expect(offeredNames).toContain("stage_surface_patch");
 			expect(offeredNames).toContain("surface_reply");
 			expect(offeredNames).toContain("surface_ask");
-			expect(
-				evidence.threadParameters.dynamicTools[0].tools.find((tool) => tool.name === "surface_ask")?.description,
-			).toContain(SURFACE_ASK_FOUNDER_FACT);
 			expect(offeredNames).toContain("company_read");
 			expect(offeredNames).not.toContain("send_message");
 
@@ -4504,6 +4522,61 @@ describe("cloud surface runtime tools", () => {
 				toolContext(),
 			),
 		).rejects.toThrow(CloudToolRefusal);
+	});
+
+	it("keeps a session question's options to button length and refuses a longer one with how to fix it", () => {
+		expect(parseSurfaceAskOptions(undefined, "text")).toEqual([]);
+		expect(parseSurfaceAskOptions([" Yes, research it ", "Change the plan"], "text")).toEqual([
+			"Yes, research it",
+			"Change the plan",
+		]);
+		expect(parseSurfaceAskOptions(["x".repeat(SURFACE_ASK_OPTION_MAX_CHARS)], "text")).toHaveLength(1);
+		expect(parseSurfaceAskOptions(["A", "B", "C", "D"], "question")).toHaveLength(SURFACE_ASK_MAX_OPTIONS);
+
+		const refusal = (value: unknown, field: "text" | "question"): string => {
+			try {
+				parseSurfaceAskOptions(value, field);
+			} catch (error) {
+				expect(error).toBeInstanceOf(CloudToolArgumentRefusal);
+				const message = (error as Error).message;
+				expect(Buffer.byteLength(message)).toBeLessThanOrEqual(1024);
+				expect(message).toMatch(/^[ -~]*$/);
+				return message;
+			}
+			throw new Error("The options were not refused");
+		};
+		const sentence = "Sell the first hundred bands at cost and raise the price once the reviews are in";
+		expect(refusal([sentence, "Keep the price"], "text")).toBe(
+			"Each option is the words on a button: 1..40 characters, four words at most. Say what each choice means and costs in text, naming the choices A, B, C, and keep each option to its choice's short name",
+		);
+		expect(refusal(["x".repeat(SURFACE_ASK_OPTION_MAX_CHARS + 1)], "question")).toContain(
+			"Say what each choice means and costs in question",
+		);
+		expect(refusal(["   "], "text")).toContain("Each option is the words on a button");
+		expect(refusal([4], "text")).toContain("Each option is the words on a button");
+		expect(refusal(["A", "B", "C", "D", "E"], "text")).toBe(
+			"options must be an array of at most 4 strings, each the words on one button: name the choices A, B, C in text and offer fewer, or leave options out and ask an open question",
+		);
+		expect(refusal("Yes", "question")).toContain("name the choices A, B, C in question");
+
+		expect(SURFACE_ASK_OPTIONS_SCHEMA).toMatchObject({
+			type: "array",
+			maxItems: 4,
+			items: { type: "string", minLength: 1, maxLength: 40 },
+		});
+		expect(SURFACE_ASK_OPTIONS_SCHEMA.description).toContain("the one you would pick first");
+		for (const field of ["text", "question"] as const) {
+			const rules = surfaceAskButtonRules(field);
+			expect(rules).toContain(
+				`A founder who opens the session sees one card: ${field}, with the options under it as buttons side by side.`,
+			);
+			expect(rules).toContain(
+				"four words at most, about 28 characters (over 40 is refused), at most 4 options, the one you would pick first",
+			);
+			expect(rules).toContain(`Everything they need to choose goes in ${field}`);
+			expect(rules).toContain(`An option never repeats a sentence from ${field}.`);
+			expect(rules).toContain("A click comes back to you as that option's own words beside your question");
+		}
 	});
 
 	it("steers an existing Surface session via steer_surface_session with optional changeId", async () => {

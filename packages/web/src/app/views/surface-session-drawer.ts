@@ -301,6 +301,31 @@ function messageRow(
 	return memberBubble(message.text, "", fmtTime(message.createdAt), author, images, to);
 }
 
+interface SessionDeliverable {
+	readonly change: SurfaceChangeUnit;
+	readonly item: SurfaceChangeDeliverable;
+}
+
+interface SessionDeliverables {
+	readonly open: readonly SessionDeliverable[];
+	readonly claimedPaths: ReadonlySet<string>;
+}
+
+function isStagedNote(message: SurfaceSessionMessage): boolean {
+	return (
+		message.authorKind === "system" &&
+		Boolean(message.changeId) &&
+		(message.text.startsWith(STAGED_NOTE) || message.text.startsWith(STAGED_OPTION_NOTE))
+	);
+}
+
+function lastStagedNotes(session: SurfaceSession): ReadonlyMap<string, string> {
+	const notes = new Map<string, string>();
+	for (const message of session.messages)
+		if (isStagedNote(message) && message.changeId) notes.set(message.changeId, message.id);
+	return notes;
+}
+
 function sessionMark(session: SurfaceSession): { readonly mark: string; readonly label: string } {
 	if (session.state === "failed") return { mark: "is-failed", label: t("Failed") };
 	if (session.state === "needs_input" || session.question) return { mark: "is-asking", label: t("Needs you") };
@@ -372,8 +397,9 @@ export class SurfaceSessionDrawer {
 		"aria-valuemin": String(DRAWER_MIN),
 	});
 	readonly #head = h("div", { class: "surface-drawer-head" });
-	readonly #pinned = h("div", { class: "surface-drawer-pinned", hidden: true });
 	readonly #body = h("div", { class: "surface-drawer-body" });
+	readonly #tail = h("div", { class: "surface-drawer-tail", hidden: true });
+	readonly #scroll = h("div", { class: "surface-drawer-scroll" }, this.#body, this.#tail);
 	readonly #replyTitle = h("span", { class: "surface-drawer-reply-title" });
 	readonly #replyStrip = h(
 		"div",
@@ -418,7 +444,8 @@ export class SurfaceSessionDrawer {
 	#surfaceId = "";
 	#shown: readonly unknown[] | undefined;
 	#focusedHeadDeps: readonly unknown[] | undefined;
-	#focusedPinnedDeps: readonly unknown[] | undefined;
+	#focusedTailDeps: readonly unknown[] | undefined;
+	#deliverables: { readonly deps: readonly unknown[]; readonly value: SessionDeliverables } | undefined;
 	#bodyMode: "none" | "overview" | "thread" = "none";
 	readonly #renderedThread = new Map<string, { readonly key: string; readonly el: HTMLElement }>();
 	#sessionId = "";
@@ -427,6 +454,8 @@ export class SurfaceSessionDrawer {
 	#armedApprove: string | undefined;
 	#armTimer: ReturnType<typeof setTimeout> | undefined;
 	#openedByPress = false;
+	#outputsShutBy: Event | undefined;
+	#outputsShut = false;
 	#mention: { options: MentionTarget[]; active: number } | undefined;
 	readonly #signal: AbortSignal;
 	#stageObserver: ResizeObserver | undefined;
@@ -459,10 +488,7 @@ export class SurfaceSessionDrawer {
 			},
 			{ once: true },
 		);
-		this.el.append(
-			this.#resizer,
-			h("div", { class: "surface-drawer-inner" }, this.#head, this.#pinned, this.#body, this.#form),
-		);
+		this.el.append(this.#resizer, h("div", { class: "surface-drawer-inner" }, this.#head, this.#scroll, this.#form));
 		this.#wireResizer(signal);
 		this.#applyWidth();
 		signal.addEventListener("abort", () => this.#disarm(false), { once: true });
@@ -543,6 +569,14 @@ export class SurfaceSessionDrawer {
 					event.preventDefault();
 					this.#setQuotedChange(undefined);
 				}
+			},
+			{ signal },
+		);
+		this.el.addEventListener(
+			"pointerdown",
+			(event) => {
+				const onButton = event.target instanceof Element && event.target.closest('[data-act="outputs"]');
+				this.#outputsShut = Boolean(onButton) && event === this.#outputsShutBy;
 			},
 			{ signal },
 		);
@@ -854,7 +888,7 @@ export class SurfaceSessionDrawer {
 	#redraw(): void {
 		this.#shown = undefined;
 		this.#focusedHeadDeps = undefined;
-		this.#focusedPinnedDeps = undefined;
+		this.#focusedTailDeps = undefined;
 		const current = this.#store.state.surfaces.find(
 			(item) => item.id === (this.#store.state.drawer?.surfaceId ?? this.#surfaceId),
 		);
@@ -894,10 +928,7 @@ export class SurfaceSessionDrawer {
 		return (state.mode === "report" || state.mode === "preview") && state.activeReportSlug === slug;
 	}
 
-	#deliverableButtons(
-		look: SurfaceLook | undefined,
-		deliverables: readonly { readonly change: SurfaceChangeUnit; readonly item: SurfaceChangeDeliverable }[],
-	): HTMLElement {
+	#deliverableButtons(look: SurfaceLook | undefined, deliverables: readonly SessionDeliverable[]): HTMLElement {
 		return h(
 			"div",
 			{ class: "surface-drawer-deliverables" },
@@ -923,6 +954,86 @@ export class SurfaceSessionDrawer {
 				);
 			}),
 		);
+	}
+
+	#sessionDeliverables(session: SurfaceSession, surface: SurfaceSummary | undefined): SessionDeliverables {
+		const state = this.#store.state;
+		const deps: readonly unknown[] = [
+			session.changes,
+			surface?.id,
+			state.studioPatches,
+			state.pendingStudioPatches,
+			surface ? state.workspaces[surface.id]?.surface.folderRoot : undefined,
+			surface ? state.localStudioBase[surface.id] : undefined,
+			surface ? state.cloudSurfaceFiles[surface.id] : undefined,
+			surface ? state.localStudioBinaries[surface.id] : undefined,
+			surface ? state.cloudSurfaceBinaries[surface.id] : undefined,
+		];
+		if (this.#deliverables && sameDeps(this.#deliverables.deps, deps)) return this.#deliverables.value;
+		const open = new Map<string, SessionDeliverable>();
+		const claimedPaths = new Set<string>();
+		if (surface) {
+			for (const change of session.changes) {
+				if (change.status === "discarded") continue;
+				for (const item of changeDeliverables(state, surface.id, change)) {
+					claimedPaths.add(item.path);
+					if (isOpenChange(change)) open.set(item.path, { change, item });
+				}
+			}
+		}
+		const value = { open: [...open.values()], claimedPaths };
+		this.#deliverables = { deps, value };
+		return value;
+	}
+
+	#sessionOutputs(
+		session: SurfaceSession,
+		surface: SurfaceSummary | undefined,
+		ownedNotes: readonly SurfaceReportSummary[],
+	): { readonly title: string; readonly open: () => void }[] {
+		if (!surface) return [];
+		const store = this.#store;
+		const { open, claimedPaths } = this.#sessionDeliverables(session, surface);
+		return [
+			...ownedNotes
+				.filter((note) => !claimedPaths.has(note.path))
+				.map((note) => ({ title: note.title, open: () => store.openReport(surface.id, note.slug) })),
+			...open.map(({ change, item }) => ({
+				title: item.title,
+				open: () => void store.openChangeDeliverable(surface.id, change.id, item.slug, item.path),
+			})),
+		];
+	}
+
+	#outputsMenu(opener: HTMLElement, click: MouseEvent): void {
+		const shut = this.#outputsShut && click.detail > 0;
+		this.#outputsShut = false;
+		if (shut) return;
+		const state = this.#store.state;
+		const session = state.drawer ? this.#store.session(state.drawer.sessionId) : undefined;
+		const surface = session ? state.surfaces.find((item) => item.id === session.surfaceId) : undefined;
+		if (!session || !surface) return;
+		const outputs = this.#sessionOutputs(
+			session,
+			surface,
+			reportsOwnedBy(state, surface.id, { kind: "session", id: session.id }),
+		);
+		if (!outputs.length) return;
+		const rect = opener.getBoundingClientRect();
+		const current = () => this.el.querySelector<HTMLElement>(".surface-drawer-outputs");
+		opener.setAttribute("aria-expanded", "true");
+		openContextMenu({
+			label: t("Outputs"),
+			x: rect.left,
+			y: rect.bottom + 4 * uiScale(),
+			opener,
+			findOpener: current,
+			items: outputs.map((output) => ({ label: output.title, icon: "file", select: output.open })),
+			onClose: (press) => {
+				this.#outputsShutBy = press;
+				current()?.setAttribute("aria-expanded", "false");
+			},
+		});
 	}
 
 	#noteButtons(reports: readonly SurfaceReportSummary[]): HTMLElement[] {
@@ -987,7 +1098,7 @@ export class SurfaceSessionDrawer {
 		if (!open) {
 			this.#shown = undefined;
 			this.#focusedHeadDeps = undefined;
-			this.#focusedPinnedDeps = undefined;
+			this.#focusedTailDeps = undefined;
 			this.#bodyMode = "none";
 			this.#renderedThread.clear();
 			this.#sessionId = "";
@@ -1036,7 +1147,7 @@ export class SurfaceSessionDrawer {
 		if (sameDeps(this.#shown, deps)) return;
 		this.#shown = deps;
 		this.#focusedHeadDeps = undefined;
-		this.#focusedPinnedDeps = undefined;
+		this.#focusedTailDeps = undefined;
 		this.#bodyMode = "overview";
 		this.#renderedThread.clear();
 		const explorations = openExplorations(workspace);
@@ -1063,7 +1174,7 @@ export class SurfaceSessionDrawer {
 			);
 		}
 		this.#crew.settle();
-		this.#setPinned([]);
+		this.#setTail([]);
 		this.#body.replaceChildren(...parts);
 	}
 
@@ -1233,7 +1344,7 @@ export class SurfaceSessionDrawer {
 		if (sameDeps(this.#shown, deps)) return;
 		this.#shown = deps;
 		this.#focusedHeadDeps = undefined;
-		this.#focusedPinnedDeps = undefined;
+		this.#focusedTailDeps = undefined;
 		this.#input.placeholder = t("Steer this session…");
 		this.#input.setAttribute("aria-label", t("Steer this session…"));
 		this.#send.setAttribute("aria-label", t("Send"));
@@ -1256,10 +1367,10 @@ export class SurfaceSessionDrawer {
 		);
 		this.#crew.settle();
 
-		const pinned: HTMLElement[] = [];
-		if (resolvedSurface) pinned.push(...this.#noteButtons(ownedNotes));
+		const tail: HTMLElement[] = [];
+		if (resolvedSurface) tail.push(...this.#noteButtons(ownedNotes));
 		if (variants.length > 0)
-			pinned.push(
+			tail.push(
 				h(
 					"div",
 					{ class: "surface-drawer-changes is-options", role: "radiogroup", "aria-label": exploration.title },
@@ -1329,7 +1440,7 @@ export class SurfaceSessionDrawer {
 					}),
 				),
 			);
-		this.#setPinned(pinned);
+		this.#setTail(tail);
 		if (picked) {
 			this.#reconcileThread(picked, notes);
 		} else {
@@ -1342,7 +1453,7 @@ export class SurfaceSessionDrawer {
 		if (activeId !== this.#sessionId || count !== this.#messages) {
 			this.#sessionId = activeId;
 			this.#messages = count;
-			this.#body.scrollTop = this.#body.scrollHeight;
+			this.#scroll.scrollTop = this.#scroll.scrollHeight;
 		}
 	}
 
@@ -1381,7 +1492,8 @@ export class SurfaceSessionDrawer {
 		this.#input.placeholder = t("Steer this session…");
 		this.#input.setAttribute("aria-label", t("Steer this session…"));
 		this.#send.setAttribute("aria-label", t("Send"));
-		const headDeps: readonly unknown[] = [session.id, session.title];
+		const hasOutputs = this.#sessionOutputs(session, resolvedSurface, ownedNotes).length > 0;
+		const headDeps: readonly unknown[] = [session.id, session.title, hasOutputs];
 		if (!sameDeps(this.#focusedHeadDeps, headDeps)) {
 			this.#focusedHeadDeps = headDeps;
 			this.#head.className = "surface-drawer-head";
@@ -1398,12 +1510,31 @@ export class SurfaceSessionDrawer {
 					icon("back"),
 				),
 				h("div", { class: "surface-drawer-title" }, h("h2", null, session.title)),
+				...(hasOutputs
+					? [
+							h(
+								"button",
+								{
+									type: "button",
+									class: "icon-button surface-drawer-outputs",
+									"aria-label": t("Outputs"),
+									"aria-haspopup": "menu",
+									"aria-expanded": "false",
+									title: t("Outputs"),
+									"data-act": "outputs",
+								},
+								icon("file"),
+							),
+						]
+					: []),
 			);
 		}
-		const pinnedDeps: readonly unknown[] = [
+		const tailDeps: readonly unknown[] = [
 			session.id,
 			session.state,
 			session.changes,
+			[...lastStagedNotes(session).keys()].join(" "),
+			session.state === "failed" ? session.messages[session.messages.length - 1]?.text : undefined,
 			session.question,
 			resolvedSurface,
 			state.mode,
@@ -1420,16 +1551,16 @@ export class SurfaceSessionDrawer {
 			this.#armedApprove,
 			ownedNotes,
 		];
-		if (!sameDeps(this.#focusedPinnedDeps, pinnedDeps)) {
-			this.#focusedPinnedDeps = pinnedDeps;
-			this.#setPinned(this.#content(session, resolvedSurface, look, ownedNotes));
+		if (!sameDeps(this.#focusedTailDeps, tailDeps)) {
+			this.#focusedTailDeps = tailDeps;
+			this.#setTail(this.#content(session, resolvedSurface, look, ownedNotes));
 		}
-		this.#reconcileThread(session, notes);
+		this.#reconcileThread(session, notes, resolvedSurface, look);
 		const count = (session.messages.length || (session.prompt ? 1 : 0)) + notes.length;
 		if (session.id !== this.#sessionId || count !== this.#messages) {
 			this.#sessionId = session.id;
 			this.#messages = count;
-			this.#body.scrollTop = this.#body.scrollHeight;
+			this.#scroll.scrollTop = this.#scroll.scrollHeight;
 		}
 	}
 
@@ -1442,19 +1573,9 @@ export class SurfaceSessionDrawer {
 		const store = this.#store;
 		const parts: HTMLElement[] = [];
 		const listed = session.changes.filter((change) => change.status !== "discarded");
-		const deliverables = new Map<
-			string,
-			{ readonly change: SurfaceChangeUnit; readonly item: SurfaceChangeDeliverable }
-		>();
-		const claimedPaths = new Set<string>();
-		if (surface) {
-			for (const change of listed) {
-				for (const item of changeDeliverables(store.state, surface.id, change)) {
-					claimedPaths.add(item.path);
-					if (isOpenChange(change)) deliverables.set(item.path, { change, item });
-				}
-			}
-		}
+		const { open: deliverables, claimedPaths } = this.#sessionDeliverables(session, surface);
+		const inThread = lastStagedNotes(session);
+		const unplaced = deliverables.filter(({ change }) => !inThread.has(change.id));
 		const standaloneNotes = ownedNotes.filter((note) => !claimedPaths.has(note.path));
 		const actionSession = Boolean(
 			surface &&
@@ -1462,15 +1583,20 @@ export class SurfaceSessionDrawer {
 					(listed.length > 0 && listed.every((change) => isActionChange(change, surface)))),
 		);
 		if (surface && standaloneNotes.length > 0) parts.push(...this.#noteButtons(standaloneNotes));
-		if (deliverables.size > 0) parts.push(this.#deliverableButtons(look, [...deliverables.values()]));
+		if (unplaced.length > 0) parts.push(this.#deliverableButtons(look, unplaced));
 		if (isRunningSession(session) && session.state !== "needs_input")
 			parts.push(
 				h(
 					"p",
 					{ class: "surface-drawer-working" },
-					actionSession
-						? t("On it — you'll review everything here before anything goes out.")
-						: t("Working — changes appear in Preview when they are ready."),
+					h("span", { class: "surface-state is-running", "aria-hidden": "true" }),
+					h(
+						"span",
+						null,
+						actionSession
+							? t("On it — you'll review everything here before anything goes out.")
+							: t("Working — changes appear in Preview when they are ready."),
+					),
 				),
 			);
 		if (sessionHeld(session))
@@ -1512,12 +1638,18 @@ export class SurfaceSessionDrawer {
 					),
 				),
 			);
-		if (session.state === "failed")
+		if (session.state === "failed") {
+			const detail = failedSessionDetail(session);
+			const said = session.messages[session.messages.length - 1]?.text.trim() === detail;
 			parts.push(
 				h(
 					"div",
-					{ class: "surface-failed", role: "alert" },
-					h("p", null, failedSessionDetail(session)),
+					{
+						class: `surface-failed${said ? " is-said" : ""}`,
+						role: "alert",
+						...(said ? { "aria-label": detail } : {}),
+					},
+					said ? null : h("p", null, detail),
 					h(
 						"button",
 						{
@@ -1531,6 +1663,7 @@ export class SurfaceSessionDrawer {
 					),
 				),
 			);
+		}
 		if (session.question)
 			parts.push(
 				h(
@@ -1540,10 +1673,15 @@ export class SurfaceSessionDrawer {
 					h(
 						"div",
 						{ class: "surface-question-options" },
-						session.question.options.map((option) =>
+						session.question.options.map((option, index) =>
 							h(
 								"button",
-								{ type: "button", class: "btn btn-small", "data-act": "answer", "data-answer": option },
+								{
+									type: "button",
+									class: `surface-answer${index === 0 ? " is-first" : ""}`,
+									"data-act": "answer",
+									"data-answer": option,
+								},
 								option,
 							),
 						),
@@ -1751,13 +1889,20 @@ export class SurfaceSessionDrawer {
 		return parts;
 	}
 
-	#setPinned(parts: readonly HTMLElement[]): void {
-		this.#pinned.replaceChildren(...parts);
-		this.#pinned.hidden = parts.length === 0;
+	#setTail(parts: readonly HTMLElement[]): void {
+		const atEnd = this.#scroll.scrollHeight - this.#scroll.scrollTop - this.#scroll.clientHeight < 24;
+		this.#tail.replaceChildren(...parts);
+		this.#tail.hidden = parts.length === 0;
+		if (atEnd) this.#scroll.scrollTop = this.#scroll.scrollHeight;
 	}
 
 	// WHY: Reconcile thread turns in place by message id so streaming updates never tear down or re-parse unchanged turns.
-	#reconcileThread(session: SurfaceSession, notes: readonly SurfaceNote[]): void {
+	#reconcileThread(
+		session: SurfaceSession,
+		notes: readonly SurfaceNote[],
+		surface?: SurfaceSummary,
+		look?: SurfaceLook,
+	): void {
 		if (this.#bodyMode !== "thread") {
 			this.#bodyMode = "thread";
 			this.#renderedThread.clear();
@@ -1768,6 +1913,10 @@ export class SurfaceSessionDrawer {
 		const keepImages = new Set<string>();
 		const activeIds = new Set<string>();
 		const parts: HTMLElement[] = [];
+		const written = new Map<string, SessionDeliverable[]>();
+		for (const entry of this.#sessionDeliverables(session, surface).open)
+			written.set(entry.change.id, [...(written.get(entry.change.id) ?? []), entry]);
+		const writtenAt = lastStagedNotes(session);
 		const take = (id: string, key: string, build: () => HTMLElement): HTMLElement => {
 			activeIds.add(id);
 			const existing = this.#renderedThread.get(id);
@@ -1778,12 +1927,27 @@ export class SurfaceSessionDrawer {
 		};
 		if (session.messages.length > 0) {
 			for (const message of session.messages) {
-				if (
-					message.authorKind === "system" &&
-					message.changeId &&
-					(message.text.startsWith(STAGED_NOTE) || message.text.startsWith(STAGED_OPTION_NOTE))
-				)
+				if (isStagedNote(message)) {
+					const items = written.get(message.changeId ?? "");
+					if (items && writtenAt.get(message.changeId ?? "") === message.id)
+						parts.push(
+							take(
+								`written:${session.id}:${message.changeId}`,
+								JSON.stringify(
+									items.map(({ change, item }) => [
+										item.path,
+										item.slug,
+										item.kind,
+										item.title,
+										item.readingTime ?? "",
+										this.#isDeliverableOpen(look, change.id, item.slug),
+									]),
+								),
+								() => this.#deliverableButtons(look, items),
+							),
+						);
 					continue;
+				}
 				const attached =
 					message.authorKind === "member" ? sent.find((item) => item.messageId === message.id) : undefined;
 				let imgKey = "";
@@ -1935,6 +2099,9 @@ export class SurfaceSessionDrawer {
 				return;
 			case "back-overview":
 				store.returnToOverview(surfaceId);
+				return;
+			case "outputs":
+				this.#outputsMenu(target, event);
 				return;
 			case "open-report":
 				store.openReport(surfaceId, report);
