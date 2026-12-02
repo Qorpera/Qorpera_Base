@@ -31,6 +31,7 @@ import {
 	createInspectSurfaceTool,
 	renderStudioPreviewHtml,
 	STUDIO_INSPECT_SURFACE_SCHEMA,
+	studioTabWarnings,
 } from "../src/cloud-surface-inspect-tool.ts";
 import { createComposeSurfaceLayoutTool, STUDIO_COMPOSE_LAYOUT_SCHEMA } from "../src/cloud-surface-layout-tool.ts";
 import {
@@ -794,6 +795,48 @@ describe("Studio visual inspect & draw tools", () => {
 		});
 		expect(named.renderedBlocks).toEqual([{ type: "library", heading: "Research", filled: false }]);
 		expect(named.html).toContain("Hair · no post yet");
+	});
+
+	it("warns on a Strategy tab that opens on text or stacks tables, and on no other kind of page", () => {
+		const rows = JSON.stringify([{ step: "Ask the teachers", costs: "0 kr" }]);
+		const figures = JSON.stringify({ own: "30-50,000 kr", later: "50,000 kr" });
+		const layout = (blocks: readonly unknown[]) =>
+			JSON.stringify({ schema: SURFACE_LAYOUT_SCHEMA, tabs: [{ id: "plan", title: "Plan", blocks }] });
+		const table = (id: string, from = "steps.json") => ({ type: "table", id, from, heading: id });
+		const facts = { type: "facts", id: "frame", from: "frame.json" };
+		const warned = (blocks: readonly unknown[], starter: "strategy" | "product" = "strategy") =>
+			renderStudioPreviewHtml({
+				snapshot: {
+					surfaceTitle: "Strategy",
+					folderRoot: "surfaces/strategy",
+					starter,
+					files: {
+						"surfaces/strategy/layout.json": layout(blocks),
+						"surfaces/strategy/steps.json": rows,
+						"surfaces/strategy/frame.json": figures,
+					},
+					binaries: {},
+				},
+				theme: "light",
+			}).warnings.filter((warning) => warning.startsWith('Tab "Plan"'));
+		const title = { type: "title", id: "name", line: { value: "Meditation you can track." } };
+		const goals = { type: "spec_list", id: "goals", from: "frame.json", heading: "Goals" };
+
+		expect(warned([title, goals, table("steps"), table("costs")])).toEqual([
+			'Tab "Plan" opens on text (spec_list): the founder has nothing to look at first. Open it with one picture, chart or figure that carries the tab\'s answer, and let the text support it.',
+			'Tab "Plan" shows 3 tables. Keep at most one small table on a tab: turn the others into a chart or key figures, or move them into a research post.',
+		]);
+		expect(warned([title, facts, table("steps")])).toEqual([]);
+		expect(warned([{ type: "row", blocks: [table("steps"), facts] }, goals])).toEqual([
+			'Tab "Plan" shows 2 tables. Keep at most one small table on a tab: turn the others into a chart or key figures, or move them into a research post.',
+		]);
+		expect(warned([{ type: "row", blocks: [table("steps"), goals] }])[0]).toContain("opens on text (table, spec_list)");
+		expect(warned([table("empty", "nothing.json"), facts, table("steps")])).toEqual([]);
+		expect(warned([title])).toEqual([]);
+		expect(warned([title, goals, table("steps"), table("costs")], "product")).toEqual([]);
+		expect(studioTabWarnings("Notes", [[{ type: "report", filled: true }], [{ type: "chart", filled: true }]])).toEqual([
+			'Tab "Notes" opens on text (report): the founder has nothing to look at first. Open it with one picture, chart or figure that carries the tab\'s answer, and let the text support it.',
+		]);
 	});
 
 	it("inspect_surface renders Studio preview HTML, bounds commands under 16KB even with 2MB PNGs, and reports scroll pagination", async () => {

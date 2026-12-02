@@ -678,6 +678,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		title: "Outbound phone calls with live transcript",
 		text: "Your agents can now place outbound phone calls to businesses and consenting people using place_phone_call (and check live status or transcripts with read_phone_call). Every call asks the member to confirm on a phone call card first (and accept calling terms once before the first call). During a call, members watch the live transcript, answer timed questions or approve context to share mid-call, transfer the call to their own phone (saved in Account settings), or hang up, and play back or export the recording and transcript afterwards.",
 	},
+	{
+		id: "strategy-looked-at-and-asked-first",
+		kind: "behaviour",
+		date: "2026-12-02",
+		title: "Strategy tabs open on a picture; founders are asked first",
+		text: "A Strategy page is now built to be looked at. Every tab opens on one picture, chart or figure that carries its answer, with at most one small table, and the agent's own look at the page warns it of a tab that opens on text or stacks tables. Before it prepares anything, the agent reads the vision; if that does not say what money the founders put in, what time they have and who they already know, its first turn ends with those questions, starting \"Before I build:\". They are the founder's own to answer: pass them on and wait. A research post with no picture gets a cover the page draws from its first claim, so the first claim is the main finding.",
+	},
 ]);
 
 export const REFLECTION_DECISIONS = ["use", "later", "not", "reviewed"] as const;

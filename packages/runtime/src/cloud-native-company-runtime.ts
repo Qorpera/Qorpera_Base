@@ -2865,7 +2865,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 				name: "surface_ask",
 				source: "runtime",
 				description:
-					"Pause this Surface session turn ONLY on a genuine hard blocker you cannot resolve or stage as a visual Preview variant. Escalates to the Co-Founder (members are not badged directly on the Surface rail).",
+					"Pause this Surface session turn ONLY on a genuine hard blocker you cannot resolve or stage as a visual Preview variant. A fact only the founder can give, and the page rests on, is one: ask it before you stage, not after. Escalates to the Co-Founder (members are not badged directly on the Surface rail).",
 				inputSchema: {
 					type: "object",
 					additionalProperties: false,

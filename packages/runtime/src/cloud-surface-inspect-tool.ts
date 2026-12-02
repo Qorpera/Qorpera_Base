@@ -1986,6 +1986,33 @@ export function studioLookWarnings(snapshot: StudioInspectSnapshot, today: strin
 	return warnings;
 }
 
+const PICTURE_FIRST_STARTERS: ReadonlySet<SurfaceStarterKind> = new Set(["strategy"]);
+const TAB_TABLE_BLOCKS: ReadonlySet<string> = new Set(["table", "spec_list"]);
+const TAB_TEXT_BLOCKS: ReadonlySet<string> = new Set(["table", "spec_list", "cards", "report"]);
+
+export interface StudioTabShownBlock {
+	readonly type: string;
+	readonly filled: boolean;
+}
+
+export function studioTabWarnings(title: string, nodes: readonly (readonly StudioTabShownBlock[])[]): string[] {
+	const shown = nodes
+		.map((node) => node.filter((block) => block.filled && block.type !== "title"))
+		.filter((node) => node.length > 0);
+	const warnings: string[] = [];
+	const opening = shown[0];
+	if (opening?.every((block) => TAB_TEXT_BLOCKS.has(block.type)))
+		warnings.push(
+			`Tab "${title}" opens on text (${opening.map((block) => block.type).join(", ")}): the founder has nothing to look at first. Open it with one picture, chart or figure that carries the tab's answer, and let the text support it.`,
+		);
+	const tables = shown.flat().filter((block) => TAB_TABLE_BLOCKS.has(block.type)).length;
+	if (tables > 1)
+		warnings.push(
+			`Tab "${title}" shows ${tables} tables. Keep at most one small table on a tab: turn the others into a chart or key figures, or move them into a research post.`,
+		);
+	return warnings;
+}
+
 export function studioPreviewAsks(snapshot: StudioInspectSnapshot, tabId?: string): SurfaceAskSource[] {
 	const found = new Map<string, SurfaceAskSource>();
 	for (const node of previewTab(snapshot, tabId).activeTab.blocks) {
@@ -2057,8 +2084,11 @@ export function renderStudioPreviewHtml(options: {
 		warnings.push(`layout.json parse warning (using starter fallback): ${read.problem}`);
 	}
 
+	const shownNodes: StudioTabShownBlock[][] = [];
 	const nodesHtml = activeTab.blocks
 		.map((node) => {
+			const from = renderedBlocks.length;
+			let html: string;
 			if (node.type === "row") {
 				const cells = node.blocks
 					.map(
@@ -2066,12 +2096,14 @@ export function renderStudioPreviewHtml(options: {
 							`<div class="pv-row-cell">${renderBlockHtml(child, snapshot, reader, dark, inlineBudget, renderedBlocks, warnings, previewCtx)}</div>`,
 					)
 					.join("");
-				return `<div class="pv-row" style="--cols:${node.blocks.length}">${cells}</div>`;
-			}
-			return renderBlockHtml(node, snapshot, reader, dark, inlineBudget, renderedBlocks, warnings, previewCtx);
+				html = `<div class="pv-row" style="--cols:${node.blocks.length}">${cells}</div>`;
+			} else html = renderBlockHtml(node, snapshot, reader, dark, inlineBudget, renderedBlocks, warnings, previewCtx);
+			shownNodes.push(renderedBlocks.slice(from));
+			return html;
 		})
 		.join("\n");
 
+	if (PICTURE_FIRST_STARTERS.has(snapshot.starter)) warnings.push(...studioTabWarnings(activeTab.title, shownNodes));
 	warnings.push(...studioWhyWarnings(snapshot, layout));
 	warnings.push(...studioLookWarnings(snapshot, options.today ?? new Date().toISOString().slice(0, 10)));
 	for (const one of asks) {

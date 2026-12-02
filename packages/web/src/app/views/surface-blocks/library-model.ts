@@ -20,8 +20,17 @@ export interface LibraryPost {
 	readonly flags: readonly SurfaceReportFlag[];
 	readonly flaggedClaims: readonly number[];
 	readonly cover?: { readonly path: string; readonly alt: string };
+	readonly drawn: LibraryDrawnCover;
 	readonly related: readonly string[];
 }
+
+export interface LibraryDrawnCover {
+	readonly hue: number;
+	readonly figure?: string;
+	readonly say: string;
+}
+
+export const LIBRARY_COVER_HUES = 8;
 
 export interface LibraryTheme {
 	readonly key: string;
@@ -50,6 +59,19 @@ export interface LibraryInput {
 }
 
 const SOURCE_MARKS = /\s*\[\d{1,3}(?:\s*,\s*\d{1,3})*\]/g;
+const AMOUNT = String.raw`\d{1,3}(?:[., \u00a0\u202f]\d{3})+(?:[.,]\d+)?|\d+(?:[.,]\d+)?`;
+const SCALE = String.raw`(?:\s?(?:mio\.?|mia\.?|millioner|million|milliarder|billion|tusind|thousand|[kKM]))?`;
+const RANGE = String.raw`(?:(?:${AMOUNT})\s?(?:[–-]|to|til)\s?)?`;
+const UNIT_BEFORE = String.raw`(?:(?:US\$|[$€£])\s?|(?:kr\.?|DKK|SEK|NOK|EUR|USD|GBP)\s)`;
+const UNIT_AFTER = String.raw`(?:US\$|[$€£%]|(?:kr\.|kroner|kr|DKK|SEK|NOK|EUR|USD|GBP|euros?|dollars?|pct\.?|percent|procent)(?![\p{L}\d]))`;
+const COVER_FIGURE = new RegExp(
+	String.raw`(?<![\p{L}\d.,])(?:${UNIT_BEFORE}${RANGE}(?:${AMOUNT})${SCALE}(?![\p{L}\d])|${RANGE}(?:${AMOUNT})${SCALE}\s?${UNIT_AFTER})`,
+	"u",
+);
+
+export function coverFigure(text: string): string | undefined {
+	return COVER_FIGURE.exec(text)?.[0].replace(/\s+/g, " ");
+}
 
 function readDocument(path: string, value: string, base: string | undefined): ReportDocument | undefined {
 	const parsed = parseReportJson(path, value);
@@ -81,6 +103,7 @@ export function buildLibraryModel(input: LibraryInput): LibraryModel {
 		const theme = doc.evidence?.theme;
 		if (theme && !names.has(surfaceLibraryThemeKey(theme))) names.set(surfaceLibraryThemeKey(theme), theme.trim());
 	}
+	const themeKeys = [...names.keys()];
 	const pictures = new Set<string>();
 	const numbered = documents.map((doc, index): LibraryPost => {
 		const evidence = doc.evidence;
@@ -91,6 +114,13 @@ export function buildLibraryModel(input: LibraryInput): LibraryModel {
 		if (coverPath) pictures.add(coverPath);
 		const basis = mostCommon(sources.flatMap((source) => (source.kind ? [source.kind] : [])));
 		const checked = doc.standing?.read ?? "";
+		const claims = (evidence?.shortAnswer ?? []).map((claim) =>
+			sources.length ? claim.replace(SOURCE_MARKS, "").trim() : claim,
+		);
+		const metric = doc.keyMetrics[0];
+		const answer = claims[0];
+		const figure = answer === undefined ? metric?.value : coverFigure(answer);
+		const themeAt = themeKey === undefined ? -1 : themeKeys.indexOf(themeKey);
 		return {
 			path: doc.path,
 			doc,
@@ -99,12 +129,15 @@ export function buildLibraryModel(input: LibraryInput): LibraryModel {
 			sourceCount: sources.length,
 			...(basis ? { basis } : {}),
 			...(checked ? { checked } : {}),
-			claims: (evidence?.shortAnswer ?? []).map((claim) =>
-				sources.length ? claim.replace(SOURCE_MARKS, "").trim() : claim,
-			),
+			claims,
 			flags: doc.standing?.flags ?? [],
 			flaggedClaims: doc.standing?.claims ?? [],
 			...(coverPath && evidence?.cover ? { cover: { path: coverPath, alt: evidence.cover.alt } } : {}),
+			drawn: {
+				hue: themeAt < 0 ? 0 : 1 + (themeAt % (LIBRARY_COVER_HUES - 1)),
+				...(figure ? { figure } : {}),
+				say: answer ?? (metric?.value ? metric.label : doc.subtitle),
+			},
 			related: (evidence?.related ?? []).flatMap((path) => {
 				const resolved = input.resolve(path);
 				return resolved ? [resolved] : [];
