@@ -310,31 +310,44 @@ describe("the vault's Claude renewer", () => {
 		expect(db.login.version).toBe(3);
 	});
 
-	it("gives a poll no longer than its wait and a first open longer, and goes on renewing after either", async () => {
+	it("gives a poll exactly its wait and a first open exactly its longer one, and goes on renewing after either", async () => {
 		const db = database();
 		let finish: (check: ClaudeLoginCheck) => void = () => undefined;
+		let checks = 0;
 		const renewer = new CloudClaudeLoginRenewer({
 			authority: db.authority,
 			checker: {
-				checkClaudeLogin: () =>
-					new Promise((resolve) => {
+				checkClaudeLogin: () => {
+					checks += 1;
+					return new Promise((resolve) => {
 						finish = resolve;
-					}),
+					});
+				},
 			},
 			keyring: db.keyring,
 			openWaitMs: 20,
 			firstOpenWaitMs: 60,
 		});
-		let started = Date.now();
-		expect(await renewer.checkForRun(db.login.id, "poll")).toBe("pending");
-		expect(Date.now() - started).toBeLessThan(55);
-		started = Date.now();
-		expect(await renewer.checkForRun(db.login.id, "open")).toBe("pending");
-		expect(Date.now() - started).toBeGreaterThanOrEqual(55);
-		const later = renewer.check(db.login.id, "open");
-		finish({ outcome: "renewed", credentials: b64(credentials("v2")) });
-		expect(await later).toBe("renewed");
-		expect(db.login.version).toBe(2);
+		vi.useFakeTimers();
+		try {
+			for (const [purpose, waitMs] of [
+				["poll", 20],
+				["open", 60],
+			] as const) {
+				const answer = renewer.checkForRun(db.login.id, purpose);
+				await vi.advanceTimersByTimeAsync(waitMs - 1);
+				expect(await Promise.race([answer, "waiting"])).toBe("waiting");
+				await vi.advanceTimersByTimeAsync(1);
+				expect(await Promise.race([answer, "waiting"])).toBe("pending");
+			}
+			expect(checks).toBe(1);
+			const later = renewer.check(db.login.id, "open");
+			finish({ outcome: "renewed", credentials: b64(credentials("v2")) });
+			expect(await later).toBe("renewed");
+			expect(db.login.version).toBe(2);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it("lets an open wait for another vault host's renewal of the same login, then open again", async () => {
