@@ -1875,7 +1875,10 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 				);
 				offered = adapters.tools.map((tool) => tool.name);
 				const askTool = adapters.tools.find((tool) => tool.name === "coding_ask")!;
-				expect(askTool.description).toContain(surfaceAskButtonRules("question"));
+				expect(askTool.description).toBe(
+					`End the turn ONLY on a genuine hard blocker you cannot resolve or stage as a visual Preview variant. Give the exact question and, when there are natural choices, options. The session pauses and escalates to the Co-Founder (members are not badged directly on the Surface rail); your next turn continues when steered. Never use coding_ask for taste preferences or a completed report or no-change answer (call coding_finish instead), and never mention internal Qorpera tools, harnesses, or staging mechanics in the question. ${surfaceAskButtonRules("question")}`,
+				);
+				expect(askTool.description).not.toContain("never directly to a human");
 				expect(askTool.description).not.toContain("up to six short options");
 				expect(Buffer.byteLength(askTool.description)).toBeLessThanOrEqual(4096);
 				expect((askTool.inputSchema as { properties: { options: unknown } }).properties.options).toEqual(
@@ -2098,7 +2101,9 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 						.description,
 				).toContain("Equals the session's baseSha when no commits exist beyond the session base.");
 				expect(ask.description).toContain("never to hand off a read-only or no-change report");
-				expect(ask.description).toContain("when there are natural choices, up to six short options");
+				expect(ask.description).toContain(
+					"End the turn with a blocker question to the dispatching agent (never directly to a human). Give the exact question and, when there are natural choices, up to six short options.",
+				);
 				expect(ask.description).not.toContain("as buttons side by side");
 				const sixLong = Array.from({ length: 6 }, () => "x".repeat(120));
 				expect(
