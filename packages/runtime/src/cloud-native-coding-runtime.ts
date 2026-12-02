@@ -104,6 +104,7 @@ import {
 	prepareSurfaceCodingWorkspace,
 	type SurfaceInboxMailToolsPort,
 } from "./cloud-surface-coding-tools.ts";
+import { SURFACE_ASK_FOUNDER_FACT } from "./cloud-surface-escalation-wake.ts";
 import { CODING_ATTACHMENT_VIEW_SCHEMA, createCodingViewAttachmentTool } from "./cloud-surface-images.ts";
 import { STUDIO_INSPECT_SURFACE_SCHEMA } from "./cloud-surface-inspect-tool.ts";
 import { STUDIO_MAKE_PICTURE_SCHEMA } from "./cloud-surface-picture-tool.ts";
@@ -1218,7 +1219,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 			name: "coding_ask" satisfies CloudRuntimeToolOperation,
 			source: "worker",
 			description: surfaceSession
-				? `End the turn ONLY on a genuine hard blocker you cannot resolve or stage as a visual Preview variant. Give the exact question and, when there are natural choices, options. The session pauses and escalates to the Co-Founder (members are not badged directly on the Surface rail); your next turn continues when steered. Never use coding_ask for taste preferences or a completed report or no-change answer (call coding_finish instead), and never mention internal Qorpera tools, harnesses, or staging mechanics in the question. ${surfaceAskButtonRules("question")}`
+				? `End the turn ONLY on a genuine hard blocker you cannot resolve or stage as a visual Preview variant. ${SURFACE_ASK_FOUNDER_FACT} Give the exact question and, when there are natural choices, options. The session pauses and escalates to the Co-Founder (members are not badged directly on the Surface rail); your next turn continues when steered. Never use coding_ask for taste preferences or a completed report or no-change answer (call coding_finish instead), and never mention internal Qorpera tools, harnesses, or staging mechanics in the question. ${surfaceAskButtonRules("question")}`
 				: "End the turn with a blocker question to the dispatching agent (never directly to a human). Give the exact question and, when there are natural choices, up to six short options. The session pauses until the dispatching agent follows up; your next turn continues from their follow-up. Use it only for genuine blockers or decisions that change scope or behaviour — never for things you can find out in the repository, never to hand off a read-only or no-change report (when HEAD still equals the session's baseSha, use coding_finish with that headSha instead), and never mention internal Qorpera tools, harnesses, or landing mechanics in the question.",
 			inputSchema: {
 				type: "object",

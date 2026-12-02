@@ -46,6 +46,7 @@ import {
 	type CloudRuntimeObservation,
 } from "../src/cloud-runtime-observability.ts";
 import { SITE_NAME_RULE } from "../src/cloud-site-tools.ts";
+import { SURFACE_ASK_FOUNDER_FACT } from "../src/cloud-surface-escalation-wake.ts";
 import { SURFACE_ASK_OPTIONS_SCHEMA, surfaceAskButtonRules } from "../src/cloud-surface-tools.ts";
 import type { CloudWakeEnvelope } from "../src/cloud-wake-bus.ts";
 import { folderWriterFixture } from "./fixtures/folder-writer-fixture.ts";
@@ -1876,7 +1877,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 				offered = adapters.tools.map((tool) => tool.name);
 				const askTool = adapters.tools.find((tool) => tool.name === "coding_ask")!;
 				expect(askTool.description).toBe(
-					`End the turn ONLY on a genuine hard blocker you cannot resolve or stage as a visual Preview variant. Give the exact question and, when there are natural choices, options. The session pauses and escalates to the Co-Founder (members are not badged directly on the Surface rail); your next turn continues when steered. Never use coding_ask for taste preferences or a completed report or no-change answer (call coding_finish instead), and never mention internal Qorpera tools, harnesses, or staging mechanics in the question. ${surfaceAskButtonRules("question")}`,
+					`End the turn ONLY on a genuine hard blocker you cannot resolve or stage as a visual Preview variant. ${SURFACE_ASK_FOUNDER_FACT} Give the exact question and, when there are natural choices, options. The session pauses and escalates to the Co-Founder (members are not badged directly on the Surface rail); your next turn continues when steered. Never use coding_ask for taste preferences or a completed report or no-change answer (call coding_finish instead), and never mention internal Qorpera tools, harnesses, or staging mechanics in the question. ${surfaceAskButtonRules("question")}`,
 				);
 				expect(askTool.description).not.toContain("never directly to a human");
 				expect(askTool.description).not.toContain("up to six short options");
@@ -3725,6 +3726,11 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 							"coding_finish",
 							"coding_ask",
 						]);
+						expect(
+							(mcpAnswers[1]?.result as { tools: { name: string; description: string }[] }).tools.find(
+								(t) => t.name === "coding_ask",
+							)?.description,
+						).toContain(SURFACE_ASK_FOUNDER_FACT);
 						expect((mcpAnswers[2]?.result as { isError: boolean }).isError).toBe(false);
 						expect((mcpAnswers[3]?.result as { isError: boolean }).isError).toBe(false);
 						yield JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "Done." });

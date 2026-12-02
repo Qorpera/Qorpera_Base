@@ -21,17 +21,17 @@ Offer "Yes, research it" and "Change the plan". Their yes is a hard blocker by r
 
 ## 3. Reading
 - Save every source the moment you read it, in the post's `sources`: its title, who published it, its link, the day you opened it, and the line it backs in the source's own figures and currency.
-- Say what kind each is: a maker's own page, a reseller, a regulator, a study, a vendor's claim. A fact you could not open yourself (a search summary, a page behind a wall) is unconfirmed and carries no claim.
-- If your run can start helpers, split the sources among them by kind to read side by side, each returning sources in that shape. A run on GPT has no helpers: read alone, one source after another, and plan for fewer.
+- Say what kind each is: a maker's own page, a reseller, a regulator, a study, a vendor's claim. A fact you could not open yourself is unconfirmed and carries no claim.
+- If your run can start helpers, split the sources among them by kind, each returning sources in that shape. A run on GPT has no helpers: read alone, one source after another, and plan for fewer.
 - Look for what would prove the answer wrong. What you looked for and did not find goes in `notFound`, with what would close it.
 
 ## 4. Writing
 - One writer, from the saved sources only. A figure with no saved source is cut or becomes a `notFound` line. Nothing comes from memory.
-- The short answer first: at most five claims, one sentence each, each ending in the mark of the source behind it.
+- The short answer first: at most five claims, one sentence each, each ending in the mark of the source behind it. The first is the main finding, figure included: the page draws the post's cover from it.
 - Then as long as the evidence needs, no longer: plain sentences, a chart or table where figures are compared, a mark after every sentence a source backs.
 - Say what this changes: which tab, which line by its label, what it says now. Each figure among them names this post (`why`).
 - Say how the answer was found: when, how many sources, which kinds count as firm, what was left out.
-- Give the post its theme, a cover picture of its main finding, and the posts it relates to. Its home is the page's `library`, under that theme: name a new theme there first. No `library` yet: add one on a Research tab.
+- Give the post its theme and the posts it relates to. Its home is the page's `library`, under that theme: name a new theme there first. No `library` yet: add one on a Research tab.
 
 ## 5. The check, before the founder sees it
 A second reader who has seen none of your reasoning opens every source again and checks each number and name against it. Its whole brief is the research-check skill (`read_skill`).

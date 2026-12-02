@@ -155,7 +155,18 @@ class LibraryView {
 			const binary = shown.ctx.binary(cover.path).value;
 			if (binary) return this.#options.pictures.binaryImage(binary, cover.alt, "");
 		}
-		return h("span", { class: "lib-cover-none", "aria-hidden": "true" }, post.number);
+		const { hue, figure, say } = post.drawn;
+		const drawn = h(
+			"span",
+			{
+				class: `lib-cover is-hue-${hue} is-shape-${Number(post.number) % 4}${figure ? "" : " is-words"}`,
+				"aria-hidden": "true",
+			},
+			figure ? h("b", { class: "lib-cover-fig" }, figure) : null,
+			say ? h("span", { class: "lib-cover-say" }, say) : null,
+		);
+		if (figure) drawn.style.setProperty("--lib-fig", String(figure.length));
+		return drawn;
 	}
 
 	#card(shown: LibraryShown, post: LibraryPost): HTMLElement {

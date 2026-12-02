@@ -685,6 +685,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		title: "A session's question: answers as short as a button",
 		text: "When a session in an interface asks a founder a question, the founder now sees one card: the question, with its answers under it as a few buttons side by side. So a session writes each answer as the words on a button: four words at most, at most four answers, the one it would pick first. What each choice means and what it costs is said in the question itself, with the choices named A, B, C. An answer over 40 characters is refused, and the session is told how to shorten it. A click reaches the session as that answer's own words beside its question. When you answer a session's question for the founder, name the choice the same way.",
 	},
+	{
+		id: "strategy-looked-at-and-asked-first",
+		kind: "behaviour",
+		date: "2026-12-02",
+		title: "Strategy tabs open on a picture; founders are asked first",
+		text: "A Strategy page is now built to be looked at. Every tab opens on one picture, chart or figure that carries its answer, with at most one small table, and the agent's own look at the page warns it of a tab that opens on text or stacks tables. Before it prepares anything, the agent reads the vision; if that does not say what money the founders put in, what time they have and who they already know, its first turn ends with those questions, starting \"Before I build:\". They are the founder's own to answer: pass them on and wait. A research post with no picture gets a cover the page draws from its first claim, so the first claim is the main finding.",
+	},
 ]);
 
 export const REFLECTION_DECISIONS = ["use", "later", "not", "reviewed"] as const;

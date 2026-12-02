@@ -2341,12 +2341,44 @@ button.studio-svg-stage:focus-visible { outline: 2px solid var(--accent); outlin
 .lib-feat-art { position: relative; min-height: 240px; }
 .lib-feat-art > * { position: absolute; inset: 0; width: 100%; height: 100%; }
 .lib-feat-art img, .lib-card-art img { display: block; object-fit: cover; }
-.lib-cover-none {
-	display: grid; place-items: center; width: 100%; height: 100%; background: var(--lib-tray); color: var(--text-soft);
-	font-size: 28px; font-weight: 650; letter-spacing: -0.02em; font-variant-numeric: tabular-nums;
+.lib-feat-art, .lib-card-art { container-type: size; }
+.lib-cover {
+	--lib-cover-hue: var(--lib-brand); --lib-cover-field: 13%; --lib-cover-mark: 26%;
+	position: relative; display: flex; flex-direction: column; justify-content: flex-end; gap: 3.2cqmin; width: 100%; height: 100%;
+	padding: 9cqmin; overflow: hidden; background: color-mix(in srgb, var(--lib-cover-hue) var(--lib-cover-field), var(--bg));
+	color: var(--text);
 }
-.lib-feat-art .lib-cover-none {
-	background: color-mix(in srgb, var(--lib-feat-ink) 8%, var(--lib-feat)); color: var(--lib-feat-muted); font-size: 64px;
+.lib-cover.is-hue-1 { --lib-cover-hue: #0f7a55; }
+.lib-cover.is-hue-2 { --lib-cover-hue: #2b6cb0; }
+.lib-cover.is-hue-3 { --lib-cover-hue: #b7791f; }
+.lib-cover.is-hue-4 { --lib-cover-hue: #7c4dff; }
+.lib-cover.is-hue-5 { --lib-cover-hue: #0e8599; }
+.lib-cover.is-hue-6 { --lib-cover-hue: #c24b7c; }
+.lib-cover.is-hue-7 { --lib-cover-hue: #4a55a2; }
+.lib-cover::before {
+	content: ""; position: absolute; top: -24cqmin; right: -20cqmin; width: 84cqmin; height: 84cqmin; border-radius: 50%;
+	background: color-mix(in srgb, var(--lib-cover-hue) var(--lib-cover-mark), var(--bg));
+}
+.lib-cover.is-shape-1::before { top: -46cqmin; right: 6cqmin; width: 96cqmin; height: 96cqmin; }
+.lib-cover.is-shape-2::before {
+	top: -10cqmin; right: -30cqmin; border: 11cqmin solid color-mix(in srgb, var(--lib-cover-hue) var(--lib-cover-mark), var(--bg));
+	background: none;
+}
+.lib-cover.is-shape-3::before { top: -12cqmin; right: -12cqmin; width: 62cqmin; height: 62cqmin; border-radius: 0 0 0 100%; }
+.lib-cover > * { position: relative; }
+.lib-cover-fig {
+	font-size: min(22cqmin, calc(150cqi / var(--lib-fig, 8))); font-weight: 700; letter-spacing: -0.035em; line-height: 1;
+	font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.lib-cover-say {
+	display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden;
+	font-size: max(12px, 4.7cqmin); font-weight: 550; line-height: 1.36; color: color-mix(in srgb, var(--text) 78%, var(--lib-cover-hue));
+}
+.lib-feat-art .lib-cover-fig { font-size: min(30cqmin, calc(150cqi / var(--lib-fig, 8))); }
+.lib-feat-art .lib-cover-fig + .lib-cover-say { display: none; }
+.lib-cover.is-words .lib-cover-say {
+	-webkit-line-clamp: 7; font-family: var(--lib-serif); font-size: max(13px, 6.5cqmin); font-weight: 600; letter-spacing: -0.012em;
+	line-height: 1.27; color: var(--text); text-wrap: pretty;
 }
 
 .lib-gridhead {
@@ -2356,9 +2388,9 @@ button.studio-svg-stage:focus-visible { outline: 2px solid var(--accent); outlin
 .lib-gridhead b { font-size: 11px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-soft); font-variant-numeric: tabular-nums; }
 .lib-gridhead span { font-size: 12.5px; color: var(--text-soft); font-weight: 600; }
 .lib-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 30px 20px; margin-top: 22px; }
-.lib-card { display: grid; gap: 10px; align-content: start; border-radius: 10px; }
+.lib-card { display: grid; grid-template-rows: subgrid; grid-row: span 4; gap: 10px; align-content: start; border-radius: 10px; }
 .lib-card-meta {
-	display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; font-size: 12px; color: var(--text-soft); font-weight: 600;
+	display: flex; flex-wrap: wrap; align-items: center; align-self: end; gap: 4px 10px; font-size: 12px; color: var(--text-soft); font-weight: 600;
 	font-variant-numeric: tabular-nums;
 }
 .lib-card-meta i { font-style: normal; padding: 1px 8px; border-radius: 999px; background: var(--lib-tray); color: var(--text-muted); }

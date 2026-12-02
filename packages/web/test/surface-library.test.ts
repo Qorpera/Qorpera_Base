@@ -254,7 +254,8 @@ describe("The Research tab's library", () => {
 
 		expect(texts(".lib-feat h3")).toEqual([MAKER.headline]);
 		expect(texts(".lib-feat-nav span")).toEqual(["01 / 02"]);
-		expect(find(".lib-feat-art .lib-cover-none")?.textContent).toBe("004");
+		expect(find(".lib-feat-art .lib-cover")?.className).toBe("lib-cover is-hue-1 is-shape-0 is-words");
+		expect(texts(".lib-feat-art .lib-cover > *")).toEqual(["Our name on the device makes us its legal maker."]);
 		press('[data-act="library-featured"][data-step="1"]');
 		expect(texts(".lib-feat h3")).toEqual([HARDWARE.headline]);
 		expect(texts(".lib-feat-meta span")).toEqual(["Hardware", "Jan 10, 2026"]);
@@ -271,9 +272,42 @@ describe("The Research tab's library", () => {
 		]);
 		expect(texts(".lib-card-title")).toEqual([MAKER.headline, PREPAY.headline, HARDWARE.headline, OLD.headline]);
 		expect(find(`${card(HW_PATH)} .lib-card-art img`)?.getAttribute("alt")).toBe("A head from above");
-		expect(find(`${card(OLD_PATH)} .lib-card-art .lib-cover-none`)?.textContent).toBe("001");
+		expect(find(`${card(OLD_PATH)} .lib-card-art .lib-cover`)?.className).toBe("lib-cover is-hue-0 is-shape-1");
+		expect(texts(`${card(OLD_PATH)} .lib-cover > *`)).toEqual(["112 kr", "Left"]);
+		expect(find(`${card(OLD_PATH)} .lib-cover`)?.style.getPropertyValue("--lib-fig")).toBe("6");
+		expect(find(`${card(PREPAY_PATH)} .lib-cover`)?.className).toBe("lib-cover is-hue-2 is-shape-3 is-words");
+		expect(all(".lib-cover-none")).toEqual([]);
 		expect(texts(`${card(HW_PATH)} .lib-card-src`)).toEqual(["2 sources · Maker's own page"]);
 		expect(find(`${card(OLD_PATH)} .lib-card-src`)).toBeNull();
+		done();
+	});
+
+	it("draws a cover for every post that shows no picture: the first claim, with its money figure large when it has one", async () => {
+		const files = researchFiles();
+		files[HW_PATH] = JSON.stringify({ ...HARDWARE, cover: { src: "research/covers/gone.svg", alt: "Gone" } });
+		files[MAKER_PATH] = JSON.stringify({
+			...MAKER,
+			shortAnswer: ["A maker asks EUR 390 before VAT for one band. [1]", "Our name makes us its legal maker. [1]"],
+		});
+		files[PREPAY_PATH] = JSON.stringify({
+			...PREPAY,
+			shortAnswer: ["A Danish web shop may not draw the money first. [1]", "A late order costs 49 kr. [1]"],
+		});
+		files[OLD_PATH] = JSON.stringify({ ...OLD, keyMetrics: [], subtitle: "" });
+		const { find, texts, all, done } = await open(files);
+		expect(all(".lib-card-art img")).toEqual([]);
+		expect(all(".lib-card-art .lib-cover").length).toBe(4);
+		expect(texts(`${card(MAKER_PATH)} .lib-cover > *`)).toEqual([
+			"EUR 390",
+			"A maker asks EUR 390 before VAT for one band.",
+		]);
+		expect(find(`${card(MAKER_PATH)} .lib-cover`)?.classList.contains("is-words")).toBe(false);
+		expect(texts(`${card(PREPAY_PATH)} .lib-cover > *`)).toEqual(["A Danish web shop may not draw the money first."]);
+		expect(texts(`${card(HW_PATH)} .lib-cover > *`)).toEqual(["Nothing on sale matches both needs."]);
+		expect(find(`${card(HW_PATH)} .lib-cover`)?.className).toBe("lib-cover is-hue-1 is-shape-2 is-words");
+		expect(find(`${card(OLD_PATH)} .lib-cover`)?.className).toBe("lib-cover is-hue-0 is-shape-1 is-words");
+		expect(find(`${card(OLD_PATH)} .lib-cover`)?.childElementCount).toBe(0);
+		expect(find(`${card(MAKER_PATH)} .lib-cover`)?.getAttribute("aria-hidden")).toBe("true");
 		done();
 	});
 

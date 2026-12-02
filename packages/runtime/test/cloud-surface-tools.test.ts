@@ -35,6 +35,7 @@ import {
 	cloudCoFounderPlanningRun,
 	cloudRuntimeHireBehavior,
 } from "../src/cloud-runtime-hire-overlays.ts";
+import { SURFACE_ASK_FOUNDER_FACT } from "../src/cloud-surface-escalation-wake.ts";
 import {
 	createCodingPublishArtifactTool,
 	createCodingRecordChangeTool,
@@ -2453,7 +2454,7 @@ describe("cloud surface runtime tools", () => {
 			const offeredNames = evidence.threadParameters.dynamicTools[0].tools.map((tool) => tool.name);
 			const offeredAsk = evidence.threadParameters.dynamicTools[0].tools.find((tool) => tool.name === "surface_ask");
 			expect(offeredAsk?.description).toBe(
-				`Pause this Surface session turn ONLY on a genuine hard blocker you cannot resolve or stage as a visual Preview variant. Escalates to the Co-Founder (members are not badged directly on the Surface rail). ${surfaceAskButtonRules("text")}`,
+				`Pause this Surface session turn ONLY on a genuine hard blocker you cannot resolve or stage as a visual Preview variant. ${SURFACE_ASK_FOUNDER_FACT} Escalates to the Co-Founder (members are not badged directly on the Surface rail). ${surfaceAskButtonRules("text")}`,
 			);
 			expect(Buffer.byteLength(offeredAsk?.description ?? "")).toBeLessThanOrEqual(4096);
 			expect(offeredAsk?.inputSchema.properties.options).toEqual(SURFACE_ASK_OPTIONS_SCHEMA);

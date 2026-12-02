@@ -4,7 +4,7 @@ import { SURFACE_BLOCK_TYPES, SURFACE_STARTER_KINDS, UUID_PATTERN } from "@qorpe
 import { describe, expect, it } from "vitest";
 import { CLOUD_PLATFORM_SKILLS, PLATFORM_SKILL_FILES, SURFACE_STARTER_SKILLS } from "../src/cloud-platform-skills.ts";
 import { cloudStudioSkill } from "../src/cloud-skill-tools.ts";
-import { SURFACE_ESCALATION_WAKE_PROTOCOL } from "../src/cloud-surface-escalation-wake.ts";
+import { SURFACE_ASK_FOUNDER_FACT, SURFACE_ESCALATION_WAKE_PROTOCOL } from "../src/cloud-surface-escalation-wake.ts";
 
 const SKILLS = new URL("../skills/", import.meta.url);
 const STUDIO_TOOLS = [
@@ -55,7 +55,18 @@ describe("the platform's skills", () => {
 		const strategy = PLATFORM_SKILL_FILES["strategy-studio"] as string;
 		const writer = PLATFORM_SKILL_FILES["research-posts"] as string;
 		expect(strategy).toContain("Read the company's vision first, whole");
-		expect(strategy).toContain("ask the founder with `surface_ask`, as open questions");
+		expect(strategy).toContain(
+			'Silent on one: end this turn with `surface_ask`, its text starting "Before I build:", those open questions, nothing staged.',
+		);
+		expect(strategy.indexOf("Before I build:")).toBeLessThan(strategy.indexOf("`stage_surface_patch`"));
+		expect(strategy).toContain("never the founders' own money, time or contacts");
+		expect(strategy).toContain("opens with ONE picture, chart or figure that carries the answer");
+		expect(strategy).toContain("at most one small table a tab");
+		expect(strategy).toContain("Call `inspect_surface` on every tab before you finish");
+		expect(SURFACE_ESCALATION_WAKE_PROTOCOL).toContain('"Before I build:"');
+		expect(SURFACE_ASK_FOUNDER_FACT).toBe(
+			"A fact only the founder can give, and the page rests on, is one: ask it before you stage, not after.",
+		);
 		expect(strategy).toContain("`read_skill` research-posts");
 		expect(strategy).not.toMatch(/light and scannable|Never pause to ask/);
 		expect(writer).toContain("the research-check skill (`read_skill`)");
