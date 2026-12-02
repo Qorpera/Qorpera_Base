@@ -1021,6 +1021,15 @@ export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 		const isFolderSurface = binding.sourceKind === "folder";
 		const skippedPaths = (binding.previewSkippedPaths ?? []).filter((p) => p.trim().length > 0);
 		const truncatedCount = previewBaseChanges.filter((item) => item.truncated === true).length;
+		const previewWithoutSaved = (item: SurfacePreviewBaseChange): boolean =>
+			item.kind === "folder_patch" && item.baseFilesOmitted === true && Boolean(item.patchManifest?.length);
+		const withoutSavedPaths = [
+			...new Set(
+				previewBaseChanges
+					.filter(previewWithoutSaved)
+					.flatMap((item) => item.patchManifest?.map((op) => op.path) ?? []),
+			),
+		];
 		const folderRootLabel = folderRoot || binding.surfaceSlug;
 		const folderIntro =
 			binding.previewOverlayStatus === "conflicted"
@@ -1031,6 +1040,10 @@ export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 					: `The member started this request while viewing Preview with ${previewBaseChanges.length} unmerged staged change${previewBaseChanges.length === 1 ? "" : "s"} active. \`company_read\` and \`company_list\` under \`${folderRootLabel}/\` already reflect this preview state. Build cleanly on top of what is visible in Preview, and touch only the files needed for this request.${
 							skippedPaths.length > 0
 								? ` Note: ${skippedPaths.length} preview-touched path${skippedPaths.length === 1 ? "" : "s"} could not be loaded this turn and show${skippedPaths.length === 1 ? "s" : ""} the saved file instead (${skippedPaths.slice(0, 12).join(", ")}${skippedPaths.length > 12 ? `, +${skippedPaths.length - 12} more` : ""}). ${SURFACE_PREVIEW_NOT_LOADED}`
+								: ""
+						}${
+							withoutSavedPaths.length > 0
+								? ` Note: ${withoutSavedPaths.length} preview-touched path${withoutSavedPaths.length === 1 ? "" : "s"} came without the saved file ${withoutSavedPaths.length === 1 ? "its change was" : "their changes were"} written against and may differ from Preview where that saved file has changed since (${withoutSavedPaths.slice(0, 12).join(", ")}${withoutSavedPaths.length > 12 ? `, +${withoutSavedPaths.length - 12} more` : ""}). If the request depends on one of them, say so in your reply.`
 								: ""
 						}`;
 		const lines: string[] = [
@@ -1044,7 +1057,10 @@ export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 			item.kind === "folder_patch" && item.truncated === true && !item.patchManifest?.length;
 		const shownPreview = previewBaseChanges
 			.map((item, index) => ({ item, index }))
-			.filter(({ item, index }) => index < maxPreviewChanges || (isFolderSurface && previewNotLoaded(item)))
+			.filter(
+				({ item, index }) =>
+					index < maxPreviewChanges || (isFolderSurface && (previewNotLoaded(item) || previewWithoutSaved(item))),
+			)
 			.slice(0, 2 * maxPreviewChanges);
 		for (const { item, index } of shownPreview) {
 			const parts: string[] = [`${index + 1}. ${item.title.slice(0, 160)}`];
@@ -1060,6 +1076,8 @@ export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 			}
 			if (isFolderSurface && previewNotLoaded(item)) {
 				parts.push("Preview version not loaded this turn");
+			} else if (isFolderSurface && previewWithoutSaved(item)) {
+				parts.push("loaded without its saved files");
 			}
 			if (item.summary) {
 				parts.push(`summary: ${item.summary.slice(0, 240)}`);

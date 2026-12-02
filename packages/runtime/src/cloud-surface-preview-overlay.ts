@@ -371,8 +371,15 @@ function sessionChangeNotLoaded(
 	};
 }
 
-function wholeChangeReads(readPage: SurfaceSessionChangePageReader, signal: AbortSignal) {
-	let usedChars = 0;
+export interface SurfaceWholeChangeBudget {
+	usedChars: number;
+}
+
+function wholeChangeReads(
+	readPage: SurfaceSessionChangePageReader,
+	signal: AbortSignal,
+	budget: SurfaceWholeChangeBudget,
+) {
 	const attempt = async <T>(read: () => Promise<T>): Promise<T | null> => {
 		try {
 			return await read();
@@ -382,10 +389,10 @@ function wholeChangeReads(readPage: SurfaceSessionChangePageReader, signal: Abor
 		}
 	};
 	const whole = async (changeId: string): Promise<WholeSessionChange | null> => {
-		const room = Math.min(MAX_SESSION_CHANGE_CHARS, MAX_SESSION_CHANGES_TOTAL_CHARS - usedChars);
+		const room = Math.min(MAX_SESSION_CHANGE_CHARS, MAX_SESSION_CHANGES_TOTAL_CHARS - budget.usedChars);
 		if (room < 1) return null;
 		const read = await attempt(() => readWholeSessionChange(changeId, readPage, room, signal));
-		if (read) usedChars += read.chars;
+		if (read) budget.usedChars += read.chars;
 		return read;
 	};
 	return { attempt, whole };
@@ -395,8 +402,9 @@ export async function completeSurfacePreviewBaseChanges(
 	changes: readonly SurfacePreviewBaseChange[],
 	readPage: SurfaceSessionChangePageReader,
 	signal: AbortSignal,
+	budget: SurfaceWholeChangeBudget = { usedChars: 0 },
 ): Promise<SurfacePreviewBaseChange[]> {
-	const reads = wholeChangeReads(readPage, signal);
+	const reads = wholeChangeReads(readPage, signal, budget);
 	const out: SurfacePreviewBaseChange[] = [];
 	for (const change of changes) {
 		const cut =
@@ -430,10 +438,11 @@ export async function completeSurfaceSessionOpenChanges(
 	changes: readonly SurfaceSessionOpenChange[],
 	readPage: SurfaceSessionChangePageReader,
 	signal: AbortSignal,
+	budget: SurfaceWholeChangeBudget = { usedChars: 0 },
 ): Promise<SurfaceSessionOpenChange[]> {
 	const out: SurfaceSessionOpenChange[] = [];
 	const nextAfter = new Map<string, string | null>();
-	const { attempt, whole: wholeRead } = wholeChangeReads(readPage, signal);
+	const { attempt, whole: wholeRead } = wholeChangeReads(readPage, signal, budget);
 	const whole = async (changeId: string): Promise<WholeSessionChange | null> => {
 		const read = await wholeRead(changeId);
 		if (read) nextAfter.set(changeId, read.first.nextChangeId);

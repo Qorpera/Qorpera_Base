@@ -1078,9 +1078,10 @@ describe("filling in the Preview changes of other sessions a turn read had to cu
 		const failing = randomUUID();
 		const gone = randomUUID();
 		const fine = randomUUID();
+		const withoutSaved = randomUUID();
 		const pages = pagesOf(new Map([[fine, storedChange("pages/fine.md", "Readable")]]));
 		const reader: SurfaceSessionChangePageReader = async (request, pageSignal) => {
-			if (request.changeId === failing) throw new Error("transport");
+			if (request.changeId === failing || request.changeId === withoutSaved) throw new Error("transport");
 			return pages.reader(request, pageSignal);
 		};
 		const before = parseSurfacePreviewContext({
@@ -1088,18 +1089,32 @@ describe("filling in the Preview changes of other sessions a turn read had to cu
 				listed(failing, "Failing", ["pages/failing.md"], { truncated: true, pathsTruncated: false }),
 				listed(gone, "Gone", ["pages/gone.md"], { truncated: true, pathsTruncated: false }),
 				listed(fine, "Waiting change 1", ["pages/fine.md"], { truncated: true, pathsTruncated: false }),
+				listed(withoutSaved, "Prices under a new heading", ["pages/prices.md"], {
+					patchManifest: [{ op: "write_text", path: "pages/prices.md", content: rewritten }],
+				}),
 			],
 		}).previewBaseChanges;
 		const after = await completeSurfacePreviewBaseChanges(before, reader, signal);
 		expect(after.slice(0, 2)).toEqual(before.slice(0, 2));
 		expect(after[2]?.patchManifest).toEqual([{ op: "write_text", path: "pages/fine.md", content: "Readable" }]);
+		expect(after[3]).toEqual(before[3]);
+		expect(after[3]).toMatchObject({ baseFilesOmitted: true, baseFiles: null });
 
-		const status = await previewOf(after)?.prepare(signal);
+		const preview = previewOf(after);
+		const status = await preview?.prepare(signal);
 		expect(status).toEqual({
 			status: "ready",
 			skippedPaths: ["strategy/pages/failing.md", "strategy/pages/gone.md"],
 		});
+		const prices = await preview?.lookup("strategy/pages/prices.md", signal);
+		expect(prices?.kind === "file" ? prices.content : null).toBe(rewritten);
 		const brief = briefOf(after, status);
+		expect(brief).toContain(
+			"Note: 1 preview-touched path came without the saved file its change was written against and may differ from Preview where that saved file has changed since (pages/prices.md). If the request depends on one of them, say so in your reply.",
+		);
+		expect(brief).toContain(
+			"- 4. Prices under a new heading · paths: pages/prices.md · loaded without its saved files",
+		);
 		expect(brief).toContain(
 			"Note: 2 preview-touched paths could not be loaded this turn and show the saved file instead (strategy/pages/failing.md, strategy/pages/gone.md). For those files you are not seeing what the member sees in Preview: do not recreate or guess their Preview content, and if the request depends on one of them, say in your reply which files you could not read.",
 		);
@@ -1118,6 +1133,46 @@ describe("filling in the Preview changes of other sessions a turn read had to cu
 		expect(briefOf(stillPathless, off)).toContain(
 			"Some of them could not be loaded this turn, so `company_read` and `company_list` under `strategy/` show the saved files, not what the member sees in Preview. For those files you are not seeing what the member sees in Preview: do not recreate or guess",
 		);
+	});
+
+	it("counts the session's own waiting changes and its Preview changes against one bound for the turn", async () => {
+		const own = randomUUID();
+		const large = randomUUID();
+		const small = randomUUID();
+		const stored = new Map([
+			[own, storedChange("pages/own.md", "Own page")],
+			[large, storedChange("pages/large.md", "L".repeat(400))],
+			[small, storedChange("pages/small.md", "Small")],
+		]);
+		const charsOf = (changeId: string) => Array.from(stored.get(changeId) ?? "").length;
+		const pages = pagesOf(stored);
+		const budget = { usedChars: 16_000_000 - 300 };
+
+		const [ownAfter] = await completeSurfaceSessionOpenChanges(
+			parseSurfaceSessionOpenChanges([cutChange(own, 1, ["pages/own.md"])]),
+			pages.reader,
+			signal,
+			budget,
+		);
+		expect(ownAfter?.patchManifest).toEqual([{ op: "write_text", path: "pages/own.md", content: "Own page" }]);
+		expect(budget.usedChars).toBe(16_000_000 - 300 + charsOf(own));
+		expect(charsOf(large)).toBeGreaterThan(300 - charsOf(own));
+		expect(charsOf(small)).toBeLessThan(300 - charsOf(own));
+
+		const after = await completeSurfacePreviewBaseChanges(
+			parseSurfacePreviewContext({
+				previewBaseChanges: [
+					listed(large, "Large", ["pages/large.md"], { truncated: true, pathsTruncated: false }),
+					listed(small, "Small", ["pages/small.md"], { truncated: true, pathsTruncated: false }),
+				],
+			}).previewBaseChanges,
+			pages.reader,
+			signal,
+			budget,
+		);
+		expect(after[0]).toMatchObject({ changeId: large, truncated: true, patchManifest: null });
+		expect(after[1]?.patchManifest).toEqual([{ op: "write_text", path: "pages/small.md", content: "Small" }]);
+		expect(budget.usedChars).toBe(16_000_000 - 300 + charsOf(own) + charsOf(small));
 	});
 
 	it("keeps the list's twenty-first and later changes in the brief when they are not loaded", async () => {

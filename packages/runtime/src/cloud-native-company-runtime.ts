@@ -2548,18 +2548,19 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 					},
 					pageSignal,
 				);
-		const [sessionOpenChanges, previewBaseChanges] = await Promise.all([
-			completeSurfaceSessionOpenChanges(
-				parseSurfaceSessionOpenChanges(rawSessionOpenChanges),
-				pagesFrom("qorpera_native_surface_read_session_change"),
-				signal,
-			),
-			completeSurfacePreviewBaseChanges(
-				listedPreviewBaseChanges,
-				pagesFrom("qorpera_native_surface_read_preview_change"),
-				signal,
-			),
-		]);
+		const budget = { usedChars: 0 };
+		const sessionOpenChanges = await completeSurfaceSessionOpenChanges(
+			parseSurfaceSessionOpenChanges(rawSessionOpenChanges),
+			pagesFrom("qorpera_native_surface_read_session_change"),
+			signal,
+			budget,
+		);
+		const previewBaseChanges = await completeSurfacePreviewBaseChanges(
+			listedPreviewBaseChanges,
+			pagesFrom("qorpera_native_surface_read_preview_change"),
+			signal,
+			budget,
+		);
 		return { sessionOpenChanges, previewBaseChanges };
 	}
 
