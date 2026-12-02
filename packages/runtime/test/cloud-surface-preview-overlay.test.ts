@@ -444,7 +444,7 @@ describe("surface preview overlay and lineage turn context", () => {
 				completeSessionTurn: vi.fn().mockResolvedValue(undefined),
 			},
 		);
-		expect(seenBrief).toContain("exceeded overlay read limits");
+		expect(seenBrief).toContain("could not be loaded this turn and shows the saved file instead");
 		expect(seenBrief).toContain("identity/big.json");
 		expect((stagedRequests[0] as { baseFiles?: Record<string, string | null> }).baseFiles).toBeUndefined();
 
@@ -680,8 +680,8 @@ describe("surface preview overlay and lineage turn context", () => {
 			previewOverlayStatus: droppedStatus.status,
 			previewSkippedPaths: droppedStatus.skippedPaths,
 		});
-		expect(brief).toContain("exceeded the turn context budget");
-		expect(brief).toContain("reading the current published live files instead");
+		expect(brief).toContain("Some of them could not be loaded this turn");
+		expect(brief).toContain("show the saved files, not what the member sees in Preview");
 	});
 
 	it("overlays own session open changes on follow-up reads while capturing baseFiles from external preview state only", async () => {

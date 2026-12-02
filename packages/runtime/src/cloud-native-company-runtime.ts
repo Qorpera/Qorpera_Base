@@ -229,10 +229,13 @@ import {
 	surfaceMemberImagesSection,
 } from "./cloud-surface-images.ts";
 import {
+	completeSurfacePreviewBaseChanges,
 	completeSurfaceSessionOpenChanges,
 	parseSurfaceOmittedBaseChanges,
 	parseSurfacePreviewContext,
 	parseSurfaceSessionOpenChanges,
+	type SurfacePreviewBaseChange,
+	type SurfaceSessionChangePageReader,
 	type SurfaceSessionOpenChange,
 } from "./cloud-surface-preview-overlay.ts";
 import {
@@ -2344,11 +2347,12 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 		const openChanges = parseSurfaceTurnOpenChanges(sessionTurnRaw.openChanges);
 		const resolvedChanges = parseSurfaceTurnResolvedChanges(sessionTurnRaw.resolvedChanges);
 		const previewContext = parseSurfacePreviewContext(sessionTurnRaw.previewContext);
-		const sessionOpenChanges = await this.#wholeSurfaceSessionOpenChanges(
+		const { sessionOpenChanges, previewBaseChanges } = await this.#wholeSurfaceWaitingChanges(
 			identity.companyId,
 			sessionId,
 			leaseToken,
 			sessionTurnRaw.sessionOpenChanges,
+			previewContext.previewBaseChanges,
 			signal,
 		);
 		const replyChangeId =
@@ -2473,7 +2477,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			pointToChangeTarget,
 			conflictPaths,
 			conflictDetails,
-			previewBaseChanges: previewContext.previewBaseChanges,
+			previewBaseChanges,
 			...(sessionOpenChanges.length > 0 ? { sessionOpenChanges } : {}),
 			...(replyChangeId ? { replyChangeId } : {}),
 			chainMode,
@@ -2519,18 +2523,21 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 		);
 	}
 
-	async #wholeSurfaceSessionOpenChanges(
+	async #wholeSurfaceWaitingChanges(
 		companyId: string,
 		sessionId: string,
 		leaseToken: string,
-		raw: unknown,
+		rawSessionOpenChanges: unknown,
+		listedPreviewBaseChanges: readonly SurfacePreviewBaseChange[],
 		signal: AbortSignal,
-	): Promise<SurfaceSessionOpenChange[]> {
-		return completeSurfaceSessionOpenChanges(
-			parseSurfaceSessionOpenChanges(raw),
+	): Promise<{ sessionOpenChanges: SurfaceSessionOpenChange[]; previewBaseChanges: SurfacePreviewBaseChange[] }> {
+		const pagesFrom =
+			(
+				call: "qorpera_native_surface_read_session_change" | "qorpera_native_surface_read_preview_change",
+			): SurfaceSessionChangePageReader =>
 			(request, pageSignal) =>
 				this.#paths.call(
-					"qorpera_native_surface_read_session_change",
+					call,
 					{
 						p_profile_id: companyId,
 						p_session_id: sessionId,
@@ -2540,9 +2547,21 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 						p_limit: request.limit,
 					},
 					pageSignal,
-				),
+				);
+		const budget = { usedChars: 0 };
+		const sessionOpenChanges = await completeSurfaceSessionOpenChanges(
+			parseSurfaceSessionOpenChanges(rawSessionOpenChanges),
+			pagesFrom("qorpera_native_surface_read_session_change"),
 			signal,
+			budget,
 		);
+		const previewBaseChanges = await completeSurfacePreviewBaseChanges(
+			listedPreviewBaseChanges,
+			pagesFrom("qorpera_native_surface_read_preview_change"),
+			signal,
+			budget,
+		);
+		return { sessionOpenChanges, previewBaseChanges };
 	}
 
 	async #surfaceSessionTurn(
@@ -2611,11 +2630,12 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 		const openChanges = parseSurfaceTurnOpenChanges(sessionTurnRaw.openChanges);
 		const resolvedChanges = parseSurfaceTurnResolvedChanges(sessionTurnRaw.resolvedChanges);
 		const previewContext = parseSurfacePreviewContext(sessionTurnRaw.previewContext);
-		const sessionOpenChanges = await this.#wholeSurfaceSessionOpenChanges(
+		const { sessionOpenChanges, previewBaseChanges } = await this.#wholeSurfaceWaitingChanges(
 			identity.companyId,
 			sessionId,
 			leaseToken,
 			sessionTurnRaw.sessionOpenChanges,
+			previewContext.previewBaseChanges,
 			signal,
 		);
 		const replyChangeId =
@@ -2693,9 +2713,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			originRef: sessionTurnRaw.originRef ?? null,
 			...(conflictPaths.length > 0 ? { conflictPaths } : {}),
 			...(conflictDetails.length > 0 ? { conflictDetails } : {}),
-			...(previewContext.previewBaseChanges.length > 0
-				? { previewBaseChanges: previewContext.previewBaseChanges }
-				: {}),
+			...(previewBaseChanges.length > 0 ? { previewBaseChanges } : {}),
 			...(previewContext.previewReconciliations.length > 0
 				? { previewReconciliations: previewContext.previewReconciliations }
 				: {}),

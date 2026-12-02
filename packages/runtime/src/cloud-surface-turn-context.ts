@@ -636,6 +636,9 @@ export const SURFACE_STAGED_CODING_INSTRUCTIONS =
 const SURFACE_WAITING_NOT_LOADED =
 	"Never rewrite such a file from memory: change only what you can read, and say in your reply which waiting files you could not read.";
 
+const SURFACE_PREVIEW_NOT_LOADED =
+	"For those files you are not seeing what the member sees in Preview: do not recreate or guess their Preview content, and if the request depends on one of them, say in your reply which files you could not read.";
+
 // WHY: Injects global company Identity assets, Surface domain taste (brief.md), Point-to-Change DOM context, and conflict paths directly into scoped coding turns.
 export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 	const headerLines = [`# Surface Context: ${binding.surfaceTitle} (${binding.surfaceSlug})`];
@@ -1018,16 +1021,29 @@ export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 		const isFolderSurface = binding.sourceKind === "folder";
 		const skippedPaths = (binding.previewSkippedPaths ?? []).filter((p) => p.trim().length > 0);
 		const truncatedCount = previewBaseChanges.filter((item) => item.truncated === true).length;
+		const previewWithoutSaved = (item: SurfacePreviewBaseChange): boolean =>
+			item.kind === "folder_patch" && item.baseFilesOmitted === true && Boolean(item.patchManifest?.length);
+		const withoutSavedPaths = [
+			...new Set(
+				previewBaseChanges
+					.filter(previewWithoutSaved)
+					.flatMap((item) => item.patchManifest?.map((op) => op.path) ?? []),
+			),
+		];
 		const folderRootLabel = folderRoot || binding.surfaceSlug;
 		const folderIntro =
 			binding.previewOverlayStatus === "conflicted"
 				? `The member started this request while viewing Preview with ${previewBaseChanges.length} unmerged staged change${previewBaseChanges.length === 1 ? "" : "s"} active. Those preview changes currently overlap and are reconciling, so \`company_read\` and \`company_list\` under \`${folderRootLabel}/\` are reading the current published live files instead of a partial preview. Keep your edits atomic and touch only the files needed for this request.`
 				: binding.previewOverlayStatus === "truncated" ||
 						(binding.previewOverlayStatus == null && truncatedCount > 0)
-					? `The member started this request while viewing Preview with ${previewBaseChanges.length} unmerged staged change${previewBaseChanges.length === 1 ? "" : "s"} active. Their patch manifests exceeded the turn context budget, so \`company_read\` and \`company_list\` under \`${folderRootLabel}/\` are reading the current published live files instead. Keep your edits atomic and touch only the files needed for this request.`
+					? `The member started this request while viewing Preview with ${previewBaseChanges.length} unmerged staged change${previewBaseChanges.length === 1 ? "" : "s"} active. Some of them could not be loaded this turn, so \`company_read\` and \`company_list\` under \`${folderRootLabel}/\` show the saved files, not what the member sees in Preview. ${SURFACE_PREVIEW_NOT_LOADED} Keep your edits atomic and touch only the files needed for this request.`
 					: `The member started this request while viewing Preview with ${previewBaseChanges.length} unmerged staged change${previewBaseChanges.length === 1 ? "" : "s"} active. \`company_read\` and \`company_list\` under \`${folderRootLabel}/\` already reflect this preview state. Build cleanly on top of what is visible in Preview, and touch only the files needed for this request.${
 							skippedPaths.length > 0
-								? ` Note: ${skippedPaths.length} preview-touched path${skippedPaths.length === 1 ? "" : "s"} exceeded overlay read limits and ${skippedPaths.length === 1 ? "is" : "are"} reading published live files instead (${skippedPaths.slice(0, 12).join(", ")}${skippedPaths.length > 12 ? `, +${skippedPaths.length - 12} more` : ""}).`
+								? ` Note: ${skippedPaths.length} preview-touched path${skippedPaths.length === 1 ? "" : "s"} could not be loaded this turn and show${skippedPaths.length === 1 ? "s" : ""} the saved file instead (${skippedPaths.slice(0, 12).join(", ")}${skippedPaths.length > 12 ? `, +${skippedPaths.length - 12} more` : ""}). ${SURFACE_PREVIEW_NOT_LOADED}`
+								: ""
+						}${
+							withoutSavedPaths.length > 0
+								? ` Note: ${withoutSavedPaths.length} preview-touched path${withoutSavedPaths.length === 1 ? "" : "s"} came without the saved file ${withoutSavedPaths.length === 1 ? "its change was" : "their changes were"} written against and may differ from Preview where that saved file has changed since (${withoutSavedPaths.slice(0, 12).join(", ")}${withoutSavedPaths.length > 12 ? `, +${withoutSavedPaths.length - 12} more` : ""}). If the request depends on one of them, say so in your reply.`
 								: ""
 						}`;
 		const lines: string[] = [
@@ -1037,9 +1053,17 @@ export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 				: `The member started this request while viewing Preview with ${previewBaseChanges.length} unmerged staged change${previewBaseChanges.length === 1 ? "" : "s"} active. Inspect any relevant staged commits via \`git show <sha>\` or \`git diff <parent>..<head>\` so your work aligns cleanly while staying atomic on this session branch.`,
 		];
 		const maxPreviewChanges = 20;
-		for (let i = 0; i < Math.min(previewBaseChanges.length, maxPreviewChanges); i += 1) {
-			const item = previewBaseChanges[i]!;
-			const parts: string[] = [`${i + 1}. ${item.title.slice(0, 160)}`];
+		const previewNotLoaded = (item: SurfacePreviewBaseChange): boolean =>
+			item.kind === "folder_patch" && item.truncated === true && !item.patchManifest?.length;
+		const shownPreview = previewBaseChanges
+			.map((item, index) => ({ item, index }))
+			.filter(
+				({ item, index }) =>
+					index < maxPreviewChanges || (isFolderSurface && (previewNotLoaded(item) || previewWithoutSaved(item))),
+			)
+			.slice(0, 2 * maxPreviewChanges);
+		for (const { item, index } of shownPreview) {
+			const parts: string[] = [`${index + 1}. ${item.title.slice(0, 160)}`];
 			if (!isFolderSurface) {
 				if (item.parentSha && item.headSha) {
 					parts.push(`range \`${item.parentSha.slice(0, 40)}..${item.headSha.slice(0, 40)}\``);
@@ -1050,13 +1074,18 @@ export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 			if (item.affectedPaths.length > 0) {
 				parts.push(`paths: ${item.affectedPaths.slice(0, 12).join(", ")}`);
 			}
+			if (isFolderSurface && previewNotLoaded(item)) {
+				parts.push("Preview version not loaded this turn");
+			} else if (isFolderSurface && previewWithoutSaved(item)) {
+				parts.push("loaded without its saved files");
+			}
 			if (item.summary) {
 				parts.push(`summary: ${item.summary.slice(0, 240)}`);
 			}
 			lines.push(`- ${parts.join(" · ")}`);
 		}
-		if (previewBaseChanges.length > maxPreviewChanges) {
-			lines.push(`- ...and ${previewBaseChanges.length - maxPreviewChanges} more active preview changes`);
+		if (previewBaseChanges.length > shownPreview.length) {
+			lines.push(`- ...and ${previewBaseChanges.length - shownPreview.length} more active preview changes`);
 		}
 		sections.push(lines.join("\n"));
 	}
