@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- `CloudSurfacesClient.removeSurfaceSession` (`surfaces.ts`, migration `20260930955000_surface_sessions_stay.sql`) calls `qorpera_remove_surface_session`: the session's waiting work is thrown away and it leaves the Sessions list.
 - The Co-Founder's seeded instructions and first todo (`company-state-files.ts`) no longer speak of toggleable changes waiting in Changes: founders open a session and approve it as a whole.
 - Added scoped Git HTTPS token client helpers (`code-git-tokens.ts`: `createCodeGitToken`, `listCodeGitTokens`, `revokeCodeGitToken`) and extended `appNumbersRead` (`interface-apps.ts`) to authorize `app-*` server telemetry questions (`app-health`, `app-latency`, `app-errors`) under the `site` read scope.
 - Added `CloudSurfacesClient.linkSurfaceTrackPr` (`surfaces.ts`, migration `20260930938000_github_track_pr_sync_and_webhooks.sql`) calling `qorpera_link_surface_track_pr` and re-exported `SurfaceSessionExternalPr`.

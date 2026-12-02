@@ -910,7 +910,8 @@ describe("unified agents, the retired Members surface, and Thetaband orchestrati
 		confirmSession.click();
 		await flush();
 		view.update();
-		expect(store.state.drawer).toBeUndefined();
+		expect(store.state.drawer?.surfaceId).toBe(website.id);
+		expect(drawer.querySelector(".surface-session-acts")).toBeNull();
 		expect(store.state.surfaces.find((surface) => surface.id === website.id)?.unpublishedChangeCount).toBe(3);
 
 		view.el.querySelector<HTMLButtonElement>('[data-act="publish"]')!.click();
@@ -2122,7 +2123,7 @@ describe("unified agents, the retired Members surface, and Thetaband orchestrati
 		store.dispose();
 	});
 
-	it("approves a whole session from inside it, with no Approve all in the list, and drops its line while it merges", async () => {
+	it("approves a whole session from inside it, with no Approve all in the list, and keeps its line while it merges", async () => {
 		const OTHER = "33333333-3333-4333-8333-333333333334";
 		const first = session(["staged", "staged"], { title: "Header split" });
 		const second = session([], {
@@ -2168,8 +2169,14 @@ describe("unified agents, the retired Members surface, and Thetaband orchestrati
 
 		expect(approveSessionAll).toHaveBeenCalledWith(SESSION);
 		expect(approveSurfaceChange).not.toHaveBeenCalled();
-		expect(store.state.drawer).toBeUndefined();
-		expect(rowTitles()).toEqual(["Footer copy"]);
+		expect(store.state.drawer).toEqual({ surfaceId: SURFACE, sessionId: SESSION });
+		expect(approve()).toBeNull();
+		view.el.querySelector<HTMLButtonElement>('[data-act="back-overview"]')!.click();
+		view.update();
+		expect(rowTitles()).toEqual(["Header split", "Footer copy"]);
+		const merging = view.el.querySelector<HTMLElement>(`.surface-session-row[data-session="${SESSION}"]`)!;
+		expect(merging.querySelector(".surface-state")?.classList.contains("is-running")).toBe(true);
+		expect(merging.querySelector(".surface-session-row-meta")).toBeNull();
 		expect(store.state.undo).toMatchObject({ pending: true, changeIds: [CHANGES[0], CHANGES[1]] });
 		expect(view.el.querySelector(".surface-toast.is-pending")?.textContent).toContain("Header split");
 

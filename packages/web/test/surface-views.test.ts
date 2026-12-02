@@ -474,7 +474,8 @@ describe("the surface page", () => {
 		view.update();
 		expect(approveSessionAll).toHaveBeenCalledWith(SESSION);
 		expect(view.el.querySelector(".surface-toast")?.textContent).toContain("Forudbestilling & konvertering");
-		expect(store.state.drawer).toBeUndefined();
+		expect(store.state.drawer).toEqual({ surfaceId: SURFACE, sessionId: SESSION });
+		expect(drawer.querySelector(".surface-session-acts")).toBeNull();
 		expect(store.workspace(SURFACE)?.recentHistory.map((item) => item.id)).toEqual([SESSION]);
 		view.dispose();
 		store.dispose();
@@ -1837,7 +1838,69 @@ describe("the surface page", () => {
 		store.dispose();
 	});
 
-	it("lists one line per session and discards an open session as a whole on a second press, keeping the button's size", async () => {
+	it("keeps a finished session in the list as a plain line, opens it and continues it on a reply", async () => {
+		const finished = session(["merged"], {
+			state: "completed",
+			title: "Whole kroner prices",
+			removedAt: null,
+			closedAt: "2026-12-01T10:00:00.000Z",
+			messages: [
+				sessionMessage(MESSAGE_IDS[0], "member", "Make the prices whole kroner."),
+				sessionMessage(MESSAGE_IDS[1], "session", "Done: whole kroner everywhere."),
+			],
+		});
+		const working = session(["staged"], {
+			id: "33333333-3333-4333-8333-333333333371",
+			title: "Add customer quotes",
+			state: "running",
+		});
+		const replySurfaceSession = vi.fn(async () => ({
+			...finished,
+			state: "queued" as const,
+			hasActiveChat: true,
+			closedAt: null,
+			messages: [...finished.messages, sessionMessage(MESSAGE_IDS[2], "member", "Also on the front page.")],
+		}));
+		const client = fakeClient({
+			getSurfaceWorkspace: vi.fn(async () => workspace([working], { recentHistory: [finished] })),
+			replySurfaceSession,
+		});
+		const store = storeWith(client);
+		await store.load();
+		const view = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, "website");
+		document.body.append(view.el);
+		await flush();
+		view.update();
+
+		const drawer = view.el.querySelector<HTMLElement>(".surface-drawer")!;
+		const rows = () => [...drawer.querySelectorAll<HTMLButtonElement>(".surface-session-rail .surface-session-row")];
+		expect(rows().map((item) => item.dataset.session)).toEqual([working.id, finished.id]);
+		expect(rows()[1]!.querySelector(".surface-state")?.className).toBe("surface-state");
+		expect(rows()[1]!.querySelector(".surface-session-row-meta")).toBeNull();
+
+		rows()[1]!.click();
+		view.update();
+		expect(store.state.drawer).toEqual({ surfaceId: SURFACE, sessionId: finished.id });
+		expect(client.setSessionChatOpen).not.toHaveBeenCalledWith(finished.id, true);
+		expect(drawer.querySelector(".surface-drawer-body")?.textContent).toContain("Done: whole kroner everywhere.");
+		expect(drawer.querySelector(".surface-session-acts")).toBeNull();
+		expect(drawer.querySelector<HTMLElement>(".surface-drawer-foot")?.hidden).toBe(false);
+
+		const input = drawer.querySelector<HTMLInputElement>(".surface-drawer-input")!;
+		input.value = "Also on the front page.";
+		drawer.querySelector<HTMLFormElement>(".surface-drawer-foot")!.requestSubmit();
+		await flush();
+		await flush();
+		view.update();
+		expect(replySurfaceSession).toHaveBeenCalledTimes(1);
+		expect(store.workspace(SURFACE)?.activeSessions.map((item) => item.id)).toContain(finished.id);
+		expect(store.workspace(SURFACE)?.recentHistory).toEqual([]);
+		expect(drawer.querySelector(".surface-drawer-working")).not.toBeNull();
+		view.dispose();
+		store.dispose();
+	});
+
+	it("lists one line per session and throws an open session's work away on a second press, keeping the session", async () => {
 		const ready = session(["staged", "staged"], { id: "33333333-3333-4333-8333-333333333351", title: "Ready" });
 		const waiting = session(["staged"], {
 			id: "33333333-3333-4333-8333-333333333352",
@@ -1854,17 +1917,19 @@ describe("the surface page", () => {
 		});
 		const quiet = session([], { id: "33333333-3333-4333-8333-333333333354", title: "Quiet" });
 		let active = [ready, waiting, working, quiet];
+		let finished: SurfaceSession[] = [];
 		const discardSurfaceSession = vi.fn(async (sessionId: string) => {
-			const ended = active.find((item) => item.id === sessionId)!;
-			active = active.filter((item) => item.id !== sessionId);
-			return {
-				...ended,
-				state: "discarded" as const,
-				changes: ended.changes.map((item) => ({ ...item, status: "discarded" as const })),
+			const ended: SurfaceSession = {
+				...active.find((item) => item.id === sessionId)!,
+				state: "discarded",
+				removedAt: null,
 			};
+			active = active.filter((item) => item.id !== sessionId);
+			finished = [{ ...ended, changes: ended.changes.map((item) => ({ ...item, status: "discarded" as const })) }];
+			return finished[0]!;
 		});
 		const client = fakeClient({
-			getSurfaceWorkspace: vi.fn(async () => workspace(active)),
+			getSurfaceWorkspace: vi.fn(async () => workspace(active, { recentHistory: finished })),
 			discardSurfaceSession,
 		});
 		const store = storeWith(client);
@@ -1938,10 +2003,14 @@ describe("the surface page", () => {
 		expect(discardSurfaceSession).toHaveBeenCalledTimes(1);
 		expect(discardSurfaceSession).toHaveBeenCalledWith(ready.id);
 		view.update();
-		expect(store.state.drawer).toBeUndefined();
+		expect(store.state.drawer).toEqual({ surfaceId: SURFACE, sessionId: ready.id });
+		expect(drawer.querySelector(".surface-session-acts")).toBeNull();
 		expect(store.workspace(SURFACE)?.activeSessions.map((item) => item.id)).not.toContain(ready.id);
-		expect(row(ready.id)).toBeUndefined();
-		expect(rows().map((item) => item.dataset.session)).toEqual([waiting.id, working.id, quiet.id]);
+		drawer.querySelector<HTMLButtonElement>('[data-act="back-overview"]')!.click();
+		view.update();
+		expect(rows().map((item) => item.dataset.session)).toEqual([waiting.id, working.id, quiet.id, ready.id]);
+		expect(row(ready.id)!.querySelector(".surface-state")?.className).toBe("surface-state");
+		expect(row(ready.id)!.querySelector(".surface-session-row-meta")).toBeNull();
 		view.dispose();
 		store.dispose();
 	});
@@ -2818,16 +2887,18 @@ describe("removing a session from the Sessions list", () => {
 		await new Promise((resolve) => setTimeout(resolve, 0));
 	});
 
-	it("removes a finished routine at once and asks first for one that is working on a change", async () => {
+	it("asks before it removes a session, and says what is lost when the session is working on a change", async () => {
 		const routine = session([], {
 			id: "33333333-3333-4333-8333-333333333351",
 			title: "Co-Founder Pulse",
 			state: "ready",
+			removedAt: null,
 		});
 		const working = session(["staged"], {
 			id: "33333333-3333-4333-8333-333333333352",
 			title: "Add the wordmark",
 			state: "running",
+			removedAt: null,
 		});
 		const kept = session(["staged"], {
 			id: "33333333-3333-4333-8333-333333333353",
@@ -2835,20 +2906,23 @@ describe("removing a session from the Sessions list", () => {
 			state: "ready",
 		});
 		let active = [routine, working, kept];
-		const discardSurfaceSession = vi.fn(async (sessionId: string) => {
+		const removeSurfaceSession = vi.fn(async (sessionId: string) => {
 			const ended = active.find((item) => item.id === sessionId)!;
 			active = active.filter((item) => item.id !== sessionId);
 			return {
 				...ended,
 				state: "discarded" as const,
+				removedAt: "2026-12-02T08:00:00.000Z",
 				changes: ended.changes.map((item) => ({ ...item, status: "discarded" as const })),
 			};
 		});
+		const discardSurfaceSession = vi.fn(async () => routine);
 		const store = storeWith(
 			fakeClient({
 				listSurfaces: vi.fn(async () => [summary()]),
 				getSurfaceWorkspace: vi.fn(async () => workspace(active)),
 				discardSurfaceSession,
+				removeSurfaceSession,
 			}),
 		);
 		await store.load();
@@ -2887,9 +2961,13 @@ describe("removing a session from the Sessions list", () => {
 			[...dialog()!.querySelectorAll<HTMLButtonElement>("button")].find((item) => item.textContent === label)!;
 
 		await chooseRemove(routine.id);
-		expect(dialog()).toBeNull();
-		expect(discardSurfaceSession).toHaveBeenCalledWith(routine.id);
+		expect(dialog()?.querySelector("p")?.textContent).toBe(
+			"Remove Co-Founder Pulse? It leaves the list. What it changed stays.",
+		);
+		dialogButton("Remove").click();
+		await flush();
 		view.update();
+		expect(removeSurfaceSession).toHaveBeenCalledWith(routine.id);
 		expect(card(routine.id)).toBeNull();
 
 		await chooseRemove(working.id);
@@ -2898,7 +2976,7 @@ describe("removing a session from the Sessions list", () => {
 		);
 		dialogButton("Cancel").click();
 		await flush();
-		expect(discardSurfaceSession).toHaveBeenCalledTimes(1);
+		expect(removeSurfaceSession).toHaveBeenCalledTimes(1);
 		expect(card(working.id)).not.toBeNull();
 
 		await chooseRemove(working.id);
@@ -2906,7 +2984,8 @@ describe("removing a session from the Sessions list", () => {
 		dialogButton("Remove").click();
 		await flush();
 		view.update();
-		expect(discardSurfaceSession).toHaveBeenLastCalledWith(working.id);
+		expect(removeSurfaceSession).toHaveBeenLastCalledWith(working.id);
+		expect(discardSurfaceSession).not.toHaveBeenCalled();
 		expect(card(working.id)).toBeNull();
 		expect(card(kept.id)).not.toBeNull();
 		view.dispose();

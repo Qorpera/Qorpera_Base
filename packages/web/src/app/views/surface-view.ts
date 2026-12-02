@@ -34,6 +34,7 @@ import {
 	SURFACE_ZOOM_LEVELS,
 	type SurfacePreviewMode,
 	type SurfacesStore,
+	stayingSessions,
 	stepSurfaceZoom,
 	surfaceBySlug,
 	surfaceHasDeliverables,
@@ -1422,7 +1423,7 @@ export class SurfaceView {
 		const panelOpen = store.isPreviewPanelOpen(surface.id);
 		const openWorkCount =
 			plainSessions.filter((session) => session.changes.some(isOpenChange)).length + explorations.length;
-		const hasAgents = explorations.length + plainSessions.length > 0;
+		const hasAgents = explorations.length + plainSessions.length + stayingSessions(workspace).length > 0;
 		const reportMode = state.mode === "report" && look.kind !== "report" && surfaceHasDeliverables(state, surface.id);
 		const effectiveMode: SurfacePreviewMode = state.mode === "live" ? "live" : reportMode ? "report" : "preview";
 		const showViewportSplit = supportsViewportSplit(surface, look);

@@ -116,6 +116,7 @@ export type SurfacesClient = Pick<
 	| "chooseSurfaceChangeOption"
 	| "discardSurfaceOptionGroup"
 	| "discardSurfaceSession"
+	| "removeSurfaceSession"
 	| "undoSurfaceChange"
 	| "chooseExploration"
 	| "reconcileChanges"
@@ -708,6 +709,26 @@ export function shownSessionIds(
 
 function workspaceHasOpenWork(workspace: SurfaceWorkspace | undefined): boolean {
 	return Boolean(workspace && (workspace.activeSessions.length > 0 || openExplorations(workspace).length > 0));
+}
+
+export function isClosedSession(session: Pick<SurfaceSession, "state">): boolean {
+	return session.state === "completed" || session.state === "discarded";
+}
+
+// WHY: A cloud session carries removedAt only from a backend that can remove one; before that its closed sessions
+// include every one a member threw away, so none of them is listed.
+export function stayingSessions(workspace: SurfaceWorkspace | undefined): readonly SurfaceSession[] {
+	if (!workspace) return [];
+	const local = isLocalSurfaceId(workspace.surface.id);
+	return workspace.recentHistory.filter(
+		(session) =>
+			(local ? !session.removedAt : session.removedAt === null) &&
+			!(session.explorationId && session.state === "discarded"),
+	);
+}
+
+export function workspaceHasSessions(workspace: SurfaceWorkspace | undefined): boolean {
+	return workspaceHasOpenWork(workspace) || stayingSessions(workspace).length > 0;
 }
 
 export function isOpenVariant(
@@ -3100,7 +3121,7 @@ export class SurfacesStore {
 				existingSurface !== undefined && JSON.stringify(existingSurface) === JSON.stringify(workspace.surface);
 			const patchesChanged =
 				nextPatches !== state.studioPatches && JSON.stringify(nextPatches) !== JSON.stringify(state.studioPatches);
-			const clearOpsPanel = state.opsPanelSurfaceId === surfaceId && !workspaceHasOpenWork(mergedWorkspace);
+			const clearOpsPanel = state.opsPanelSurfaceId === surfaceId && !workspaceHasSessions(mergedWorkspace);
 			if (
 				workspaceUnchanged &&
 				surfaceUnchanged &&
@@ -3920,7 +3941,7 @@ export class SurfacesStore {
 		if (this.state.drawer) this.closeDrawer();
 		if (target?.archetype === "ops") {
 			this.store.set({
-				opsPanelSurfaceId: workspaceHasOpenWork(this.state.workspaces[target.id]) ? target.id : undefined,
+				opsPanelSurfaceId: workspaceHasSessions(this.state.workspaces[target.id]) ? target.id : undefined,
 			});
 			return;
 		}
@@ -3955,7 +3976,8 @@ export class SurfacesStore {
 		if (!surface) return false;
 		if (state.drawer?.surfaceId === surfaceId) return true;
 		const hasWork = workspaceHasOpenWork(state.workspaces[surfaceId]);
-		if (surface.archetype === "ops") return hasWork && state.opsPanelSurfaceId === surfaceId;
+		if (surface.archetype === "ops")
+			return workspaceHasSessions(state.workspaces[surfaceId]) && state.opsPanelSurfaceId === surfaceId;
 		if (state.previewPanel === "closed") return false;
 		if (state.previewPanel === "open") return true;
 		if (state.mode === "live") return false;
@@ -4529,7 +4551,6 @@ export class SurfacesStore {
 		this.#putWorkspace(
 			isLocalSurfaceId(session.surfaceId) ? { ...next, surface: this.#syncLocalSurfaceCounts(next) } : next,
 		);
-		if (outcome === "history" && this.state.drawer?.sessionId === session.id) this.store.set({ drawer: undefined });
 	}
 
 	#commitLocalChangesToBase(surfaceId: string, changeIds: readonly string[]): void {
@@ -4787,7 +4808,6 @@ export class SurfacesStore {
 				closedAt: now,
 			};
 			this.#commitLocalChangesToBase(found.workspace.surface.id, openIds);
-			if (this.drawerOpenOn(sessionId)) this.store.set({ drawer: undefined });
 			this.#applySession(updated, "history");
 			if (openIds.length > 0) {
 				this.#offerUndo(formatTrackTitle(updated), openIds, this.#undoVerb(found.workspace.surface));
@@ -4809,10 +4829,6 @@ export class SurfacesStore {
 					before?.changes.find((item) => item.id === change.id)?.status !== "merging",
 			)
 			.map((change) => change.id);
-		if (this.drawerOpenOn(sessionId)) {
-			this.store.set({ drawer: undefined });
-			void this.#options.client?.setSessionChatOpen(sessionId, false).catch(() => undefined);
-		}
 		this.#applySession(updated, approvalOutcome(updated, false));
 		const verb = this.#undoVerbFor(updated.surfaceId);
 		const label = formatTrackTitle(updated);
@@ -4874,7 +4890,6 @@ export class SurfacesStore {
 				: allDiscarded
 					? "history"
 					: approvalOutcome(updated, drawerOpen);
-			if (outcome === "history" && this.drawerOpenOn(sessionId)) this.store.set({ drawer: undefined });
 			this.#applySession(updated, outcome);
 			return true;
 		}
@@ -4887,10 +4902,6 @@ export class SurfacesStore {
 			: openCount === 0 && !hasMerged
 				? "history"
 				: approvalOutcome(updated, this.drawerOpenOn(sessionId));
-		if (outcome === "history" && this.drawerOpenOn(sessionId)) {
-			this.store.set({ drawer: undefined });
-			void this.#options.client?.setSessionChatOpen(sessionId, false).catch(() => undefined);
-		}
 		const hasDependents = this.workspace(updated.surfaceId)?.activeSessions.some((session) =>
 			session.changes.some(
 				(change) =>
@@ -4981,7 +4992,6 @@ export class SurfacesStore {
 				updatedAt: now,
 				closedAt: now,
 			};
-			if (this.drawerOpenOn(sessionId)) this.store.set({ drawer: undefined });
 			this.#applySession(updated, "history");
 			return true;
 		}
@@ -4989,7 +4999,6 @@ export class SurfacesStore {
 			client.discardSurfaceSession(sessionId),
 		);
 		if (!closed) return false;
-		if (this.drawerOpenOn(sessionId)) this.store.set({ drawer: undefined });
 		const discardedIds = new Set<string>([
 			...session.changes.filter(isOpenChange).map((change) => change.id),
 			...closed.changes.filter((change) => change.status === "discarded").map((change) => change.id),
@@ -5008,6 +5017,34 @@ export class SurfacesStore {
 				false);
 		this.#applySession(closed, "history");
 		if (hasDependents) void this.refreshWorkspace(closed.surfaceId);
+		void this.refreshSurfaces();
+		return true;
+	}
+
+	canRemoveSession(session: SurfaceSession): boolean {
+		return isLocalSurfaceId(session.surfaceId) || session.removedAt !== undefined || !isClosedSession(session);
+	}
+
+	async removeSession(sessionId: string): Promise<boolean> {
+		const session = this.session(sessionId);
+		if (!session) return false;
+		const local = this.isLocalInteractive && isLocalSurfaceId(session.surfaceId);
+		if (!local && session.removedAt === undefined) return this.discardSession(sessionId);
+		if (local) {
+			if (!isClosedSession(session) && !(await this.discardSession(sessionId))) return false;
+			const closed = this.session(sessionId);
+			if (!closed) return false;
+			if (this.drawerOpenOn(sessionId)) this.store.set({ drawer: undefined });
+			this.#applySession({ ...closed, removedAt: new Date().toISOString() }, "history");
+			return true;
+		}
+		const removed = await this.#run(`discard-session:${sessionId}`, (client) =>
+			client.removeSurfaceSession(sessionId),
+		);
+		if (!removed) return false;
+		if (this.drawerOpenOn(sessionId)) this.store.set({ drawer: undefined });
+		this.#applySession(removed, "history");
+		void this.refreshWorkspace(removed.surfaceId);
 		void this.refreshSurfaces();
 		return true;
 	}
@@ -5339,7 +5376,8 @@ export class SurfacesStore {
 			drawer: { surfaceId, sessionId },
 			...(state.mode === "live" && surface && surface.archetype !== "ops" ? { mode: "preview" as const } : {}),
 		}));
-		if (!isLocalSurfaceId(surfaceId))
+		const opened = this.session(sessionId);
+		if (!isLocalSurfaceId(surfaceId) && !(opened && isClosedSession(opened)))
 			void this.#options.client?.setSessionChatOpen(sessionId, true).catch(() => undefined);
 	}
 
@@ -5536,7 +5574,6 @@ export class SurfacesStore {
 				: allDiscarded
 					? "history"
 					: approvalOutcome(updated, drawerOpen);
-			if (outcome === "history" && this.drawerOpenOn(sessionId)) this.store.set({ drawer: undefined });
 			this.#applySession(updated, outcome);
 			return true;
 		}
@@ -5557,10 +5594,6 @@ export class SurfacesStore {
 			: openCount === 0 && !hasMerged
 				? "history"
 				: approvalOutcome(updated, this.drawerOpenOn(sessionId));
-		if (outcome === "history" && this.drawerOpenOn(sessionId)) {
-			this.store.set({ drawer: undefined });
-			void this.#options.client?.setSessionChatOpen(sessionId, false).catch(() => undefined);
-		}
 		const hasDependents =
 			droppedIds.size > 0 &&
 			Boolean(

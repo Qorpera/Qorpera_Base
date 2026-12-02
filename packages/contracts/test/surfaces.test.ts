@@ -325,6 +325,33 @@ describe("surfaces contracts", () => {
 		expect(session.branchHeadSha).toBe("b".repeat(40));
 	});
 
+	it("keeps apart a session that is not removed, one that is, and one from a backend that cannot remove", () => {
+		const now = "2026-12-02T08:00:00Z";
+		const base = {
+			id: randomUUID(),
+			surfaceId: randomUUID(),
+			workerId: null,
+			title: "Typo",
+			prompt: "Fix a typo",
+			state: "completed",
+			originKind: "member",
+			originLabel: null,
+			explorationId: null,
+			explorationVariantLabel: null,
+			hasActiveChat: false,
+			question: null,
+			changes: [],
+			messages: [],
+			createdAt: now,
+			updatedAt: now,
+			closedAt: now,
+		};
+		expect(parseSurfaceSession({ ...base, removedAt: null }).removedAt).toBeNull();
+		expect(parseSurfaceSession({ ...base, removedAt: now }).removedAt).toBe(now);
+		expect("removedAt" in parseSurfaceSession(base)).toBe(false);
+		expect(() => parseSurfaceSession({ ...base, removedAt: "yesterday" })).toThrow();
+	});
+
 	it("parses a surface's ask to publish", () => {
 		const base = {
 			id: randomUUID(),

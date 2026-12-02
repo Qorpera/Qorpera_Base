@@ -471,6 +471,8 @@ export interface SurfaceSession {
 	readonly createdAt: string;
 	readonly updatedAt: string;
 	readonly closedAt: string | null;
+	/** When a member removed the session from the Sessions list. Absent from a backend that cannot remove one. */
+	readonly removedAt?: string | null;
 }
 
 export interface SurfaceExplorationSet {
@@ -1391,6 +1393,9 @@ export function parseSurfaceSession(value: unknown, label = "session"): SurfaceS
 		createdAt: parseTimestamp(raw.createdAt, `${label}.createdAt`).text,
 		updatedAt: parseTimestamp(raw.updatedAt, `${label}.updatedAt`).text,
 		closedAt: parseOptionalTimestamp(raw.closedAt, `${label}.closedAt`),
+		...(raw.removedAt !== undefined
+			? { removedAt: parseOptionalTimestamp(raw.removedAt, `${label}.removedAt`) }
+			: {}),
 	};
 }
 

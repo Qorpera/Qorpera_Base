@@ -7,7 +7,7 @@ import type {
 	SurfaceSummary,
 	SurfaceWorkspace,
 } from "@qorpera/contracts";
-import { menuPoint, openContextMenu, pressToOpenMenu } from "../../ui/context-menu.ts";
+import { type MenuEntry, menuPoint, openContextMenu, pressToOpenMenu } from "../../ui/context-menu.ts";
 import { confirmDialog, fmtTime, h, icon, personAvatar, replace } from "../../ui/dom.ts";
 import { markdown } from "../../ui/markdown.ts";
 import { leadingMentions, type MentionTarget, matchTargets, mentionQuery } from "../../ui/mentions.ts";
@@ -31,6 +31,7 @@ import {
 	type SurfacesStore,
 	type SurfaceTeammate,
 	sessionHeld,
+	stayingSessions,
 } from "../surfaces-store.ts";
 import { SurfaceComposerImages } from "./surface-composer-images.ts";
 import { CrewFigures } from "./surface-crew.ts";
@@ -602,8 +603,12 @@ export class SurfaceSessionDrawer {
 				) ?? null,
 			items: [
 				{ label: t("Copy ID"), icon: "copy", select: () => void this.#copyId(session.id) },
-				{ kind: "separator" },
-				{ label: t("Remove"), icon: "trash", danger: true, select: () => void this.#remove(session.id) },
+				...(this.#store.canRemoveSession(session)
+					? ([
+							{ kind: "separator" },
+							{ label: t("Remove"), icon: "trash", danger: true, select: () => void this.#remove(session.id) },
+						] satisfies MenuEntry[])
+					: []),
 			],
 		});
 	}
@@ -622,13 +627,13 @@ export class SurfaceSessionDrawer {
 		if (!session) return;
 		const running = isRunningSession(session);
 		const open = session.changes.some(isOpenChange);
-		if (running || open) {
-			const question = running
-				? t("Remove {title}? The agent stops and its unapproved changes are dropped.", { title: session.title })
-				: t("Remove {title}? Its unapproved changes are dropped.", { title: session.title });
-			if (!(await confirmDialog(question, t("Remove"), true, undefined, this.#signal))) return;
-		}
-		await this.#store.discardSession(sessionId);
+		const question = running
+			? t("Remove {title}? The agent stops and its unapproved changes are dropped.", { title: session.title })
+			: open
+				? t("Remove {title}? Its unapproved changes are dropped.", { title: session.title })
+				: t("Remove {title}? It leaves the list. What it changed stays.", { title: session.title });
+		if (!(await confirmDialog(question, t("Remove"), true, undefined, this.#signal))) return;
+		await this.#store.removeSession(sessionId);
 	}
 
 	#teammates(): MentionTarget[] {
@@ -1151,9 +1156,10 @@ export class SurfaceSessionDrawer {
 		this.#bodyMode = "overview";
 		this.#renderedThread.clear();
 		const explorations = openExplorations(workspace);
-		const plainSessions = rankSessions(
-			(workspace?.activeSessions ?? []).filter((session) => !isOpenVariant(session, workspace)),
-		);
+		const plainSessions = [
+			...rankSessions((workspace?.activeSessions ?? []).filter((session) => !isOpenVariant(session, workspace))),
+			...stayingSessions(workspace),
+		];
 		this.#sessionId = "";
 		this.#messages = 0;
 
@@ -1166,8 +1172,10 @@ export class SurfaceSessionDrawer {
 				parts.push(this.#explorationCard(exploration, workspace, surface));
 			}
 		}
-		const rows = plainSessions.flatMap((session) => this.#sessionRow(session) ?? []);
-		if (rows.length > 0) parts.push(h("div", { class: "surface-session-rail" }, ...rows));
+		if (plainSessions.length > 0)
+			parts.push(
+				h("div", { class: "surface-session-rail" }, ...plainSessions.map((session) => this.#sessionRow(session))),
+			);
 		if (parts.length === 0) {
 			parts.push(
 				h("p", { class: "surface-overview-empty" }, t("No sessions yet. Describe a change below to start one.")),
@@ -1284,17 +1292,15 @@ export class SurfaceSessionDrawer {
 		return change.status === "merging" || Boolean(this.#store.state.busy[`change:${change.id}`]);
 	}
 
-	#sessionRow(session: SurfaceSession): HTMLElement | null {
+	#sessionRow(session: SurfaceSession): HTMLElement {
 		const open = session.changes.filter(isOpenChange);
-		if (
+		const applying =
 			open.length > 0 &&
 			open.every((change) => this.#isApplying(change)) &&
 			!isRunningSession(session) &&
 			session.state !== "failed" &&
-			!session.question
-		)
-			return null;
-		const { mark, label } = sessionMark(session);
+			!session.question;
+		const { mark, label } = applying ? { mark: "is-running", label: "" } : sessionMark(session);
 		return h(
 			"button",
 			{
@@ -1599,7 +1605,13 @@ export class SurfaceSessionDrawer {
 					),
 				),
 			);
-		if (sessionHeld(session))
+		if (sessionHeld(session)) {
+			const toPublish = Boolean(
+				!actionSession &&
+					surface &&
+					surface.archetype !== "ops" &&
+					(surface.unpublishedChangeCount > 0 || surface.hasUnpublishedChanges),
+			);
 			parts.push(
 				h(
 					"div",
@@ -1611,33 +1623,24 @@ export class SurfaceSessionDrawer {
 						null,
 						actionSession
 							? t("Nothing else waits on you here.")
-							: t("They are in Base. Publish when you're ready."),
+							: toPublish
+								? t("They are in Base. Publish when you're ready.")
+								: t("They are in Base."),
 					),
-					h(
-						"div",
-						{ class: "surface-done-acts" },
-						!actionSession &&
-							surface &&
-							surface.archetype !== "ops" &&
-							(surface.unpublishedChangeCount > 0 || surface.hasUnpublishedChanges)
-							? h(
+					toPublish
+						? h(
+								"div",
+								{ class: "surface-done-acts" },
+								h(
 									"button",
 									{ type: "button", class: "btn btn-primary btn-small", "data-act": "open-publish" },
 									t("Review & publish"),
-								)
-							: null,
-						h(
-							"button",
-							{
-								type: "button",
-								class: `btn btn-small${actionSession || !surface || (surface.unpublishedChangeCount === 0 && !surface.hasUnpublishedChanges) ? " btn-primary" : ""}`,
-								"data-act": "close",
-							},
-							t("Close"),
-						),
-					),
+								),
+							)
+						: null,
 				),
 			);
+		}
 		if (session.state === "failed") {
 			const detail = failedSessionDetail(session);
 			const said = session.messages[session.messages.length - 1]?.text.trim() === detail;
