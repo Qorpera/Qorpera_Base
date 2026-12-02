@@ -1238,7 +1238,11 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 			},
 			parseArguments(value) {
 				const input = codingObject(value, "Invalid coding question");
-				const options = input.options === undefined ? [] : input.options;
+				const options: unknown = surfaceSession
+					? parseSurfaceAskOptions(input.options, "question")
+					: input.options === undefined
+						? []
+						: input.options;
 				if (
 					Object.keys(input).some((key) => !["operationKey", "summary", "question", "options"].includes(key)) ||
 					typeof input.operationKey !== "string" ||
@@ -1249,18 +1253,12 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 					typeof input.question !== "string" ||
 					!input.question.trim() ||
 					Buffer.byteLength(input.question) > 1000 ||
-					(!surfaceSession &&
-						(!Array.isArray(options) ||
-							options.length > 6 ||
-							options.some((o) => typeof o !== "string" || !o.trim() || Buffer.byteLength(o) > 120)))
+					!Array.isArray(options) ||
+					options.length > 6 ||
+					options.some((o) => typeof o !== "string" || !o.trim() || Buffer.byteLength(o) > 120)
 				)
 					throw new Error("Invalid coding question");
-				return {
-					operationKey: input.operationKey,
-					summary: input.summary,
-					question: input.question,
-					options: surfaceSession ? parseSurfaceAskOptions(input.options, "question") : options,
-				};
+				return { operationKey: input.operationKey, summary: input.summary, question: input.question, options };
 			},
 			execute: async (value, toolContext) => {
 				const input = ask.parseArguments(value) as Record<string, JsonValue>;
