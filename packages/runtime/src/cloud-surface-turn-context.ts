@@ -597,6 +597,20 @@ function firstCharacters(text: string, limit: number): string {
 	return text.length <= limit ? text : Array.from(text).slice(0, limit).join("");
 }
 
+const SURFACE_REQUEST_START_CHARS = 4_000;
+
+function startAndNewestCharacters(text: string, limit: number): string {
+	if (text.length <= limit) return text;
+	const characters = Array.from(text);
+	if (characters.length <= limit) return text;
+	const leftOut = (count: number) =>
+		`\n\n[${count} characters are left out here, from the middle. What follows is the newest part.]\n\n`;
+	const newest = limit - SURFACE_REQUEST_START_CHARS - leftOut(characters.length).length;
+	return `${characters.slice(0, SURFACE_REQUEST_START_CHARS).join("")}${leftOut(
+		characters.length - SURFACE_REQUEST_START_CHARS - newest,
+	)}${characters.slice(characters.length - newest).join("")}`;
+}
+
 export function parseSurfaceWholeTurnInput(raw: unknown): SurfaceWholeTurnInput | null {
 	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
 	const { recorded, whole } = raw as Record<string, unknown>;
@@ -800,7 +814,7 @@ export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 
 	const fullPrompt = binding.fullPrompt?.trim();
 	if (fullPrompt && Buffer.byteLength(fullPrompt) > 1400) {
-		sections.push(`## Full Surface Request\n${firstCharacters(fullPrompt, SURFACE_MAX_PROMPT_CHARS)}`);
+		sections.push(`## Full Surface Request\n${startAndNewestCharacters(fullPrompt, SURFACE_MAX_PROMPT_CHARS)}`);
 	}
 
 	const target = binding.pointToChangeTarget;
