@@ -665,7 +665,8 @@ describe("surfaces contracts", () => {
 		expect(() => parseSurfaceSession(session(changed))).toThrow("session.changes[0].affectedPaths");
 
 		const split = `${"a".repeat(SURFACE_MAX_CHANGE_PATH_CHARS - 1)}\u{1F600}`;
-		expect(surfaceChangePaths([split])).toEqual([`${"a".repeat(SURFACE_MAX_CHANGE_PATH_CHARS - 1)}\uFFFD`]);
+		expect(surfaceChangePaths([split])).toEqual(["a".repeat(SURFACE_MAX_CHANGE_PATH_CHARS - 1)]);
+		expect(surfaceChangePaths([split.slice(1)])).toEqual([split.slice(1)]);
 		expect(surfaceChangePaths(["src/app.ts"])).toEqual(["src/app.ts"]);
 	});
 

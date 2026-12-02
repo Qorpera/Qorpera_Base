@@ -673,9 +673,11 @@ function parseOptionalTimestamp(value: unknown, label: string): string | null {
 }
 
 export function surfaceChangePaths(paths: readonly string[]): string[] {
-	return paths
-		.slice(0, SURFACE_MAX_CHANGE_PATHS)
-		.map((path) => path.slice(0, SURFACE_MAX_CHANGE_PATH_CHARS).toWellFormed());
+	return paths.slice(0, SURFACE_MAX_CHANGE_PATHS).map((path) => {
+		const cut = path.slice(0, SURFACE_MAX_CHANGE_PATH_CHARS);
+		const splitsPair = cut.length < path.length && /[\uD800-\uDBFF]$/.test(cut);
+		return splitsPair ? cut.slice(0, -1) : cut;
+	});
 }
 
 function parseStringArray(value: unknown, label: string, maxItems: number, maxLength: number): string[] {
