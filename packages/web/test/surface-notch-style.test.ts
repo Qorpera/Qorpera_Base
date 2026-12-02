@@ -162,4 +162,16 @@ describe("surface notch track spacing", () => {
 		expect(declarations(".surface-publish-change-top strong")).toContain("overflow-wrap: anywhere");
 		expect(declarations(".surface-publish-change p")).toContain("overflow-wrap: anywhere");
 	});
+
+	it("hides default zoom and step buttons below 23em while keeping the zoomed menu and Hide panels", () => {
+		const tight = containerBlock("max-width: 23em");
+		expect(tight).toContain(".surface-pill > .surface-zoom:not(.is-zoomed)");
+		expect(tight).toContain(".surface-pill > .surface-pill-divider:has(+ .surface-zoom:not(.is-zoomed))");
+		expect(tight).toContain(".surface-pill > .surface-zoom:not(.is-zoomed):first-child + .surface-pill-divider");
+		expect(tight).toContain(".surface-pill > .surface-zoom .surface-zoom-step");
+		expect(tight).not.toContain(".surface-zoom:only-child");
+		expect(declarations(".surface-pill > .surface-hide-panels", tight)).toContain("width: 28px");
+		expect(declarations(".surface-toggle > button", tight)).toContain("padding: 0 6px");
+		expect(declarations(".surface-page.has-drawer .surface-composer")).toContain("calc(100% - 24px)");
+	});
 });

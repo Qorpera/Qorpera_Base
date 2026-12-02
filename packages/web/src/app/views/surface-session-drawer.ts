@@ -44,6 +44,7 @@ const DRAWER_MIN = 260;
 const DRAWER_MAX = 560;
 const DRAWER_MAX_SHARE = 0.56;
 const DRAWER_MIN_CANVAS = 320;
+const DRAWER_OVERLAY_MIN_CANVAS = 200;
 const STAGED_NOTE = "Staged change: ";
 const STAGED_OPTION_NOTE = "Staged option: ";
 const DISCARDED_CHANGE_NOTE = "Discarded change: ";
@@ -831,7 +832,7 @@ export class SurfaceSessionDrawer {
 		const scale = uiScale();
 		const hostPx = drawerHostWidth(stage);
 		const hostDesign = Math.floor(hostPx / scale);
-		const overlay = stage !== null && hostPx > 0 && hostDesign < DRAWER_MIN + DRAWER_MIN_CANVAS;
+		const overlay = stage !== null && hostPx > 0 && hostDesign < DRAWER_MIN + DRAWER_OVERLAY_MIN_CANVAS;
 		this.el.classList.toggle("is-overlay", overlay);
 		this.el.style.setProperty("--drawer-width", `${Math.round(width * scale)}px`);
 		this.#resizer.setAttribute("aria-valuemax", String(max));
