@@ -633,6 +633,9 @@ export const SURFACE_STAGED_CODING_INSTRUCTIONS =
 	"When all requested deliverables are committed and verified, call coding_finish with the final headSha to stage the session as ready for review. " +
 	SURFACE_SESSION_CLOSING;
 
+const SURFACE_WAITING_NOT_LOADED =
+	"Never rewrite such a file from memory: change only what you can read, and say in your reply which waiting files you could not read.";
+
 // WHY: Injects global company Identity assets, Surface domain taste (brief.md), Point-to-Change DOM context, and conflict paths directly into scoped coding turns.
 export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 	const headerLines = [`# Surface Context: ${binding.surfaceTitle} (${binding.surfaceSlug})`];
@@ -837,13 +840,13 @@ export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 					(binding.sessionOverlayStatus == null && anyTruncated)
 				) {
 					lines.push(
-						`This session already has ${sessionOpenChanges.length} open staged change${sessionOpenChanges.length === 1 ? "" : "s"}. Part of the prior patch manifest exceeded the inline context budget, so \`company_read\` under \`${folderRootLabel}/\` may show live files for omitted paths.`,
+						`This session already has ${sessionOpenChanges.length} open staged change${sessionOpenChanges.length === 1 ? "" : "s"}. Some of them could not be loaded this turn, so \`company_read\` under \`${folderRootLabel}/\` shows the saved files, not your waiting versions. ${SURFACE_WAITING_NOT_LOADED}`,
 					);
 				} else {
 					lines.push(
 						`This session already has ${sessionOpenChanges.length} open staged change${sessionOpenChanges.length === 1 ? "" : "s"}. \`company_read\` and \`company_list\` under \`${folderRootLabel}/\` already reflect this session's staged files above.${
 							ownSkipped.length > 0
-								? ` (${ownSkipped.length} path${ownSkipped.length === 1 ? "" : "s"} exceeded overlay limits: ${ownSkipped.slice(0, 10).join(", ")}${ownSkipped.length > 10 ? `, +${ownSkipped.length - 10} more` : ""}.)`
+								? ` Except ${ownSkipped.length} path${ownSkipped.length === 1 ? "" : "s"} that could not be loaded this turn and show${ownSkipped.length === 1 ? "s" : ""} the saved file instead: ${ownSkipped.slice(0, 10).join(", ")}${ownSkipped.length > 10 ? `, +${ownSkipped.length - 10} more` : ""}. ${SURFACE_WAITING_NOT_LOADED}`
 								: ""
 						}`,
 					);
@@ -865,8 +868,12 @@ export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 				);
 			}
 			const maxOpenShown = 20;
-			for (let i = 0; i < Math.min(sessionOpenChanges.length, maxOpenShown); i += 1) {
-				const item = sessionOpenChanges[i]!;
+			const notLoaded = (item: SurfaceSessionOpenChange): boolean =>
+				item.kind === "folder_patch" && item.truncated === true && !item.patchManifest?.length;
+			const shownOpen = sessionOpenChanges
+				.filter((item, index) => index < maxOpenShown || notLoaded(item))
+				.slice(0, 2 * maxOpenShown);
+			for (const item of shownOpen) {
 				const isTargeted = Boolean(replyChangeId && item.changeId === replyChangeId);
 				const parts: string[] = [
 					`#${item.seq} \`${item.changeId}\` — ${item.title.slice(0, 160)}${item.optionGroupKey ? ` (optionGroup: ${item.optionGroupKey})` : ""}${isTargeted ? " **(targeted by follow-up)**" : ""}`,
@@ -886,13 +893,16 @@ export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 				if (item.affectedPaths.length > 0) {
 					parts.push(`paths: ${item.affectedPaths.slice(0, 16).join(", ")}`);
 				}
+				if (notLoaded(item)) {
+					parts.push("waiting version not loaded this turn");
+				}
 				if (item.summary) {
 					parts.push(`summary: ${item.summary.slice(0, 240)}`);
 				}
 				lines.push(`- ${parts.join(" · ")}`);
 			}
-			if (sessionOpenChanges.length > maxOpenShown) {
-				lines.push(`- ...and ${sessionOpenChanges.length - maxOpenShown} more open changes`);
+			if (sessionOpenChanges.length > shownOpen.length) {
+				lines.push(`- ...and ${sessionOpenChanges.length - shownOpen.length} more open changes`);
 			}
 			if (binding.repositoryKey) {
 				const latestOpen = sessionOpenChanges[sessionOpenChanges.length - 1];

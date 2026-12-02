@@ -450,8 +450,8 @@ describe("surface preview overlay and lineage turn context", () => {
 
 		const manyFiles: Record<string, string> = {};
 		const manyOps: { op: "merge_json"; path: string; patch: Record<string, unknown> }[] = [];
-		for (let i = 1; i <= 50; i += 1) {
-			const rel = `doc-${String(i).padStart(2, "0")}.json`;
+		for (let i = 1; i <= 482; i += 1) {
+			const rel = `doc-${String(i).padStart(3, "0")}.json`;
 			manyFiles[`identity/${rel}`] = JSON.stringify({ live: i });
 			manyOps.push({ op: "merge_json", path: rel, patch: { staged: i } });
 		}
@@ -461,7 +461,7 @@ describe("surface preview overlay and lineage turn context", () => {
 				{
 					changeId: randomUUID(),
 					title: "Many files",
-					summary: "50 json patches",
+					summary: "482 json patches",
 					kind: "folder_patch",
 					parentSha: null,
 					headSha: null,
@@ -479,12 +479,12 @@ describe("surface preview overlay and lineage turn context", () => {
 		});
 		const capStatus = await capOverlay!.prepare(signal);
 		expect(capStatus.status).toBe("ready");
-		expect(capStatus.skippedPaths).toEqual(["identity/doc-49.json", "identity/doc-50.json"]);
-		const doc48 = await capOverlay!.lookup("identity/doc-48.json", signal);
-		expect(doc48?.kind).toBe("file");
-		if (doc48?.kind === "file") expect(JSON.parse(doc48.content)).toEqual({ live: 48, staged: 48 });
-		expect(await capOverlay!.lookup("identity/doc-49.json", signal)).toBeNull();
-		expect(await capOverlay!.lookup("identity/doc-50.json", signal)).toBeNull();
+		expect(capStatus.skippedPaths).toEqual(["identity/doc-481.json", "identity/doc-482.json"]);
+		const doc480 = await capOverlay!.lookup("identity/doc-480.json", signal);
+		expect(doc480?.kind).toBe("file");
+		if (doc480?.kind === "file") expect(JSON.parse(doc480.content)).toEqual({ live: 480, staged: 480 });
+		expect(await capOverlay!.lookup("identity/doc-481.json", signal)).toBeNull();
+		expect(await capOverlay!.lookup("identity/doc-482.json", signal)).toBeNull();
 	});
 
 	it("drops the overlay to live reads and notes it in turn brief when preview bases conflict", async () => {

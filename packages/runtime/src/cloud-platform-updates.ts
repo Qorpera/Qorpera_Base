@@ -685,6 +685,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		title: "A session's question: answers as short as a button",
 		text: "When a session in an interface asks a founder a question, the founder now sees one card: the question, with its answers under it as a few buttons side by side. So a session writes each answer as the words on a button: four words at most, at most four answers, the one it would pick first. What each choice means and what it costs is said in the question itself, with the choices named A, B, C. An answer over 40 characters is refused, and the session is told how to shorten it. A click reaches the session as that answer's own words beside its question. When you answer a session's question for the founder, name the choice the same way.",
 	},
+	{
+		id: "sessions-read-waiting-work",
+		kind: "behaviour",
+		date: "2026-12-02",
+		title: "A session reads its own waiting work back",
+		text: "An interface session can now read its own waiting work back, also when there is a lot of it: the changes that wait for the founder's approval are in what the session reads, large pages in pieces. Before, a session with more than a little waiting work got most of it back as titles only and rewrote it from scratch, which undid earlier corrections. So when a founder wants corrections to work that still waits, send them to the same session and ask it to change only what was named: the work need not be approved first or written again. A session names any waiting file it could not read, and must not rewrite that file from memory.",
+	},
 ]);
 
 export const REFLECTION_DECISIONS = ["use", "later", "not", "reviewed"] as const;
