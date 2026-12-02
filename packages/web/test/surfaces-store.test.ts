@@ -30,6 +30,7 @@ import {
 	reportsOwnedBy,
 	runningSessionTotal,
 	SURFACE_UNDO_MS,
+	stayingSessions,
 	surfaceDocSlug,
 	surfaceHasDeliverables,
 	surfaceHasReports,
@@ -267,6 +268,8 @@ describe("SurfacesStore", () => {
 		store.openDrawer(SURFACE, SESSION);
 		expect(client.setSessionChatOpen).toHaveBeenCalledWith(SESSION, true);
 		expect(await store.approveChange(SESSION, CHANGES[2])).toBe("hold");
+		expect(store.state.drawer).toEqual({ surfaceId: SURFACE, sessionId: SESSION });
+		expect(client.setSessionChatOpen).toHaveBeenLastCalledWith(SESSION, false);
 		expect(store.workspace(SURFACE)?.activeSessions).toHaveLength(1);
 		store.closeDrawer();
 		expect(client.setSessionChatOpen).toHaveBeenCalledWith(SESSION, false);
@@ -289,7 +292,110 @@ describe("SurfacesStore", () => {
 		store.dispose();
 	});
 
-	it("Approve all closes the drawer, files the session and Undo restores it", async () => {
+	it("lists finished sessions that were not removed, and opens one without telling the cloud its chat is open", async () => {
+		const approved = session(["merged"], { id: SESSION, state: "completed", removedAt: null });
+		const tossed = session(["discarded"], {
+			id: "33333333-3333-4333-8333-333333333361",
+			state: "discarded",
+			removedAt: null,
+		});
+		const removed = session(["merged"], {
+			id: "33333333-3333-4333-8333-333333333362",
+			state: "completed",
+			removedAt: "2026-12-02T08:00:00.000Z",
+		});
+		const lostVariant = session(["discarded"], {
+			id: "33333333-3333-4333-8333-333333333363",
+			state: "discarded",
+			explorationId: "88888888-8888-4888-8888-888888888861",
+			removedAt: null,
+		});
+		const older = session(["merged"], { id: "33333333-3333-4333-8333-333333333364", state: "completed" });
+		const client = fakeClient({
+			getSurfaceWorkspace: vi.fn(async () =>
+				workspace([], { recentHistory: [approved, tossed, removed, lostVariant, older] }),
+			),
+		});
+		const store = storeWith(client);
+		await store.load();
+		await store.openSurface("website");
+		expect(stayingSessions(store.workspace(SURFACE)).map((item) => item.id)).toEqual([approved.id, tossed.id]);
+		expect(stayingSessions(workspace([], { recentHistory: [older] }))).toEqual([]);
+		expect(store.canRemoveSession(approved)).toBe(true);
+		expect(store.canRemoveSession(older)).toBe(false);
+		store.openDrawer(SURFACE, approved.id);
+		expect(store.state.drawer).toEqual({ surfaceId: SURFACE, sessionId: approved.id });
+		expect(client.setSessionChatOpen).not.toHaveBeenCalledWith(approved.id, true);
+		store.dispose();
+	});
+
+	it("tells the cloud the chat is closed when the last change is thrown away in an open session, and says nothing when a finished one is closed", async () => {
+		const client = fakeClient({
+			getSurfaceWorkspace: vi.fn(async () => workspace([session(["staged"])])),
+			discardSurfaceChange: vi.fn(async () => session(["discarded"], { hasActiveChat: true })),
+		});
+		const store = storeWith(client);
+		await store.load();
+		await store.openSurface("website");
+		store.openDrawer(SURFACE, SESSION);
+		expect(await store.discardChange(SESSION, CHANGES[0])).toBe(true);
+		expect(store.state.drawer).toEqual({ surfaceId: SURFACE, sessionId: SESSION });
+		expect(client.setSessionChatOpen).toHaveBeenLastCalledWith(SESSION, false);
+		store.dispose();
+
+		const finished = session(["merged"], { state: "completed", removedAt: null });
+		const later = fakeClient({
+			getSurfaceWorkspace: vi.fn(async () => workspace([], { recentHistory: [finished] })),
+		});
+		const quiet = storeWith(later);
+		await quiet.load();
+		await quiet.openSurface("website");
+		quiet.openDrawer(SURFACE, SESSION);
+		quiet.closeDrawer();
+		expect(later.setSessionChatOpen).not.toHaveBeenCalled();
+		expect(quiet.workspace(SURFACE)?.recentHistory.map((item) => item.id)).toEqual([SESSION]);
+		quiet.dispose();
+	});
+
+	it("removes a session with the remove call, and falls back to discard on a backend that cannot remove", async () => {
+		let listed = [session(["staged"], { removedAt: null })];
+		const removeSurfaceSession = vi.fn(async () => {
+			listed = [];
+			return session(["discarded"], { state: "discarded", removedAt: "2026-12-02T08:00:00.000Z" });
+		});
+		const discardSurfaceSession = vi.fn(async () => session(["discarded"], { state: "discarded" }));
+		const client = fakeClient({
+			getSurfaceWorkspace: vi.fn(async () => workspace(listed)),
+			removeSurfaceSession,
+			discardSurfaceSession,
+		});
+		const store = storeWith(client);
+		await store.load();
+		await store.openSurface("website");
+		store.openDrawer(SURFACE, SESSION);
+		expect(await store.removeSession(SESSION)).toBe(true);
+		expect(removeSurfaceSession).toHaveBeenCalledWith(SESSION);
+		expect(discardSurfaceSession).not.toHaveBeenCalled();
+		expect(store.state.drawer).toBeUndefined();
+		expect(store.workspace(SURFACE)?.activeSessions).toEqual([]);
+		expect(stayingSessions(store.workspace(SURFACE))).toEqual([]);
+		store.dispose();
+
+		const before = fakeClient({
+			getSurfaceWorkspace: vi.fn(async () => workspace([session(["staged"])])),
+			removeSurfaceSession,
+			discardSurfaceSession,
+		});
+		const old = storeWith(before);
+		await old.load();
+		await old.openSurface("website");
+		expect(await old.removeSession(SESSION)).toBe(true);
+		expect(removeSurfaceSession).toHaveBeenCalledTimes(1);
+		expect(discardSurfaceSession).toHaveBeenCalledWith(SESSION);
+		old.dispose();
+	});
+
+	it("Approve all keeps the session open, files it with the finished ones and Undo restores it", async () => {
 		const statuses: ("merged" | "staged")[] = ["merged", "merged", "merged"];
 		const client = fakeClient({
 			approveSessionAll: vi.fn(async () => session(["merged", "merged", "merged"], { state: "completed" })),
@@ -304,7 +410,9 @@ describe("SurfacesStore", () => {
 		await store.openSurface("website");
 		store.openDrawer(SURFACE, SESSION);
 		expect(await store.approveAll(SESSION)).toBe(true);
-		expect(store.state.drawer).toBeUndefined();
+		expect(store.state.drawer).toEqual({ surfaceId: SURFACE, sessionId: SESSION });
+		expect(client.setSessionChatOpen).not.toHaveBeenCalledWith(SESSION, false);
+		expect(store.session(SESSION)?.state).toBe("completed");
 		expect(store.workspace(SURFACE)?.recentHistory).toHaveLength(1);
 		expect(store.state.undo?.changeIds).toEqual([...CHANGES]);
 		expect(await store.undo()).toBe(true);

@@ -471,6 +471,7 @@ export interface SurfaceSession {
 	readonly createdAt: string;
 	readonly updatedAt: string;
 	readonly closedAt: string | null;
+	readonly removedAt?: string | null;
 }
 
 export interface SurfaceExplorationSet {
@@ -1391,6 +1392,9 @@ export function parseSurfaceSession(value: unknown, label = "session"): SurfaceS
 		createdAt: parseTimestamp(raw.createdAt, `${label}.createdAt`).text,
 		updatedAt: parseTimestamp(raw.updatedAt, `${label}.updatedAt`).text,
 		closedAt: parseOptionalTimestamp(raw.closedAt, `${label}.closedAt`),
+		...(raw.removedAt !== undefined
+			? { removedAt: parseOptionalTimestamp(raw.removedAt, `${label}.removedAt`) }
+			: {}),
 	};
 }
 

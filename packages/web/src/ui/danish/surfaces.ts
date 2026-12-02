@@ -46,6 +46,8 @@ export const SURFACES: Record<string, string> = {
 	"Remove {title}? The agent stops and its unapproved changes are dropped.":
 		"Fjern {title}? Agenten stopper, og dens ikke-godkendte ændringer kasseres.",
 	"Remove {title}? Its unapproved changes are dropped.": "Fjern {title}? Dens ikke-godkendte ændringer kasseres.",
+	"Remove {title}? It leaves the list. What it changed stays.":
+		"Fjern {title}? Den forsvinder fra listen. Det, den har ændret, bliver.",
 	"Discarded “{title}”": "Kasserede “{title}”",
 	"Discarded option “{title}”": "Kasserede forslag “{title}”",
 	"Discarded options: {titles}": "Kasserede forslag: {titles}",
@@ -60,6 +62,7 @@ export const SURFACES: Record<string, string> = {
 		"Arbejder — ændringerne vises i forhåndsvisningen, når de er klar.",
 	"All changes merged": "Alle ændringer er flettet",
 	"They are in Base. Publish when you're ready.": "De er i Base. Udgiv, når du er klar.",
+	"They are in Base.": "De er i Base.",
 	"Approve all {count}": "Godkend alle {count}",
 	"{count} changes": "{count} ændringer",
 	"1 change": "1 ændring",

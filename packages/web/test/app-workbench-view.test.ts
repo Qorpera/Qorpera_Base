@@ -1241,6 +1241,48 @@ describe("AppWorkbenchView", () => {
 		store.dispose();
 	});
 
+	it("leaves a removed track out of History", async () => {
+		const webApp = appSummary({ repositoryKey: "surfaces/web-app" });
+		const landed = (id: string, title: string, removedAt: string | null) =>
+			session([], {
+				id,
+				surfaceId: webApp.id,
+				title,
+				prompt: title,
+				state: "completed",
+				removedAt,
+				changes: [change(CHANGES[0], 1, "merged", { sessionId: id, surfaceId: webApp.id, title })],
+			});
+		const client = fakeClient({
+			listSurfaces: vi.fn(async () => [webApp]),
+			getSurfaceWorkspace: vi.fn(async () =>
+				workspace([], {
+					surface: webApp,
+					recentHistory: [
+						landed(SESSION, "CSV export", null),
+						landed(SESSION_2, "Dark mode", "2026-12-02T08:00:00.000Z"),
+					],
+				}),
+			),
+		});
+		const store = storeWith(client);
+		await store.load();
+		const view = new SurfaceView(
+			{ store, mount: () => undefined, openMigration: () => undefined, managesSites: () => true },
+			"web-app",
+		);
+		document.body.append(view.el);
+		for (let i = 0; i < 3; i++) {
+			await flush();
+			view.update();
+		}
+		const history = view.el.querySelector<HTMLElement>(".workbench-history")!;
+		expect(history.textContent).toContain("CSV export");
+		expect(history.textContent).not.toContain("Dark mode");
+		view.dispose();
+		store.dispose();
+	});
+
 	it("resets empty composer height, disables attach while running, and formats publish error banners", async () => {
 		const longTailError =
 			'The build "npm run build" in "." exited with status 1 after 12 s.\n' +
