@@ -830,11 +830,23 @@ describe("Studio visual inspect & draw tools", () => {
 		expect(warned([{ type: "row", blocks: [table("steps"), facts] }, goals])).toEqual([
 			'Tab "Plan" shows 2 tables. Keep at most one small table on a tab: turn the others into a chart or key figures, or move them into a research post.',
 		]);
-		expect(warned([{ type: "row", blocks: [table("steps"), goals] }])[0]).toContain("opens on text (table, spec_list)");
+		expect(warned([{ type: "row", blocks: [table("steps"), goals] }])[0]).toContain(
+			"opens on text (table, spec_list)",
+		);
 		expect(warned([table("empty", "nothing.json"), facts, table("steps")])).toEqual([]);
 		expect(warned([title])).toEqual([]);
 		expect(warned([title, goals, table("steps"), table("costs")], "product")).toEqual([]);
-		expect(studioTabWarnings("Notes", [[{ type: "report", filled: true }], [{ type: "chart", filled: true }]])).toEqual([
+		expect(
+			studioTabWarnings("Bets", [[{ type: "hypotheses", filled: true }], [{ type: "table", filled: true }]]),
+		).toEqual([]);
+		expect(studioTabWarnings("Ways", [[{ type: "plays", filled: true }], [{ type: "chart", filled: true }]])).toEqual(
+			[
+				'Tab "Ways" opens on text (plays): the founder has nothing to look at first. Open it with one picture, chart or figure that carries the tab\'s answer, and let the text support it.',
+			],
+		);
+		expect(
+			studioTabWarnings("Notes", [[{ type: "report", filled: true }], [{ type: "chart", filled: true }]]),
+		).toEqual([
 			'Tab "Notes" opens on text (report): the founder has nothing to look at first. Open it with one picture, chart or figure that carries the tab\'s answer, and let the text support it.',
 		]);
 	});

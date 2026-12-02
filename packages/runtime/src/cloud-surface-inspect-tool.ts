@@ -1988,7 +1988,7 @@ export function studioLookWarnings(snapshot: StudioInspectSnapshot, today: strin
 
 const PICTURE_FIRST_STARTERS: ReadonlySet<SurfaceStarterKind> = new Set(["strategy"]);
 const TAB_TABLE_BLOCKS: ReadonlySet<string> = new Set(["table", "spec_list"]);
-const TAB_TEXT_BLOCKS: ReadonlySet<string> = new Set(["table", "spec_list", "cards", "report"]);
+const TAB_TEXT_BLOCKS: ReadonlySet<string> = new Set(["table", "spec_list", "cards", "report", "plays"]);
 
 export interface StudioTabShownBlock {
 	readonly type: string;
@@ -2097,7 +2097,8 @@ export function renderStudioPreviewHtml(options: {
 					)
 					.join("");
 				html = `<div class="pv-row" style="--cols:${node.blocks.length}">${cells}</div>`;
-			} else html = renderBlockHtml(node, snapshot, reader, dark, inlineBudget, renderedBlocks, warnings, previewCtx);
+			} else
+				html = renderBlockHtml(node, snapshot, reader, dark, inlineBudget, renderedBlocks, warnings, previewCtx);
 			shownNodes.push(renderedBlocks.slice(from));
 			return html;
 		})

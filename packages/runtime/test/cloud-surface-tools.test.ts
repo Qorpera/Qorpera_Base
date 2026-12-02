@@ -30,6 +30,7 @@ import {
 	cloudCoFounderPlanningRun,
 	cloudRuntimeHireBehavior,
 } from "../src/cloud-runtime-hire-overlays.ts";
+import { SURFACE_ASK_FOUNDER_FACT } from "../src/cloud-surface-escalation-wake.ts";
 import {
 	createCodingPublishArtifactTool,
 	createCodingRecordChangeTool,
@@ -2434,7 +2435,7 @@ describe("cloud surface runtime tools", () => {
 			const evidence = JSON.parse(await readFile(evidencePath, "utf8")) as {
 				threadParameters: {
 					developerInstructions?: string;
-					dynamicTools: { tools: { name: string }[] }[];
+					dynamicTools: { tools: { name: string; description: string }[] }[];
 				};
 				outputs: { output: string }[];
 			};
@@ -2458,6 +2459,9 @@ describe("cloud surface runtime tools", () => {
 			expect(offeredNames).toContain("stage_surface_patch");
 			expect(offeredNames).toContain("surface_reply");
 			expect(offeredNames).toContain("surface_ask");
+			expect(
+				evidence.threadParameters.dynamicTools[0].tools.find((tool) => tool.name === "surface_ask")?.description,
+			).toContain(SURFACE_ASK_FOUNDER_FACT);
 			expect(offeredNames).toContain("company_read");
 			expect(offeredNames).not.toContain("send_message");
 

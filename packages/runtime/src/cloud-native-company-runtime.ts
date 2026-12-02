@@ -222,6 +222,7 @@ import {
 	unavailableCloudAgentSkills,
 } from "./cloud-skill-tools.ts";
 import { buildInboxOpsMailTools, type SurfaceInboxMailToolsPort } from "./cloud-surface-coding-tools.ts";
+import { SURFACE_ASK_FOUNDER_FACT } from "./cloud-surface-escalation-wake.ts";
 import {
 	parseNativeSurfaceSessionImages,
 	readSurfaceMemberImage,
@@ -2864,8 +2865,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			const surfaceAskTool: CloudNativeTool = {
 				name: "surface_ask",
 				source: "runtime",
-				description:
-					"Pause this Surface session turn ONLY on a genuine hard blocker you cannot resolve or stage as a visual Preview variant. A fact only the founder can give, and the page rests on, is one: ask it before you stage, not after. Escalates to the Co-Founder (members are not badged directly on the Surface rail).",
+				description: `Pause this Surface session turn ONLY on a genuine hard blocker you cannot resolve or stage as a visual Preview variant. ${SURFACE_ASK_FOUNDER_FACT} Escalates to the Co-Founder (members are not badged directly on the Surface rail).`,
 				inputSchema: {
 					type: "object",
 					additionalProperties: false,

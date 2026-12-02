@@ -18,6 +18,17 @@ describe("the figure a drawn cover shows", () => {
 		expect(coverFigure("Et bånd koster 2 995 kroner, altså 400 euro.")).toBe("2 995 kroner");
 	});
 
+	it("keeps the whole amount and its scale, and shows no figure sooner than half of one", () => {
+		expect(coverFigure("The market is €2.5bn.")).toBe("€2.5bn");
+		expect(coverFigure("It reached $3.4m ARR in year one.")).toBe("$3.4m");
+		expect(coverFigure("It raised $1.2B.")).toBe("$1.2B");
+		expect(coverFigure("DKK 2.5bn in sales a year.")).toBe("DKK 2.5bn");
+		expect(coverFigure("A market of €2.5 bn.")).toBe("€2.5 bn");
+		expect(coverFigure("Der sælges for 3 mia. kr. om året.")).toBe("3 mia. kr.");
+		expect(coverFigure("Sold at €2.5x revenue.")).toBeUndefined();
+		expect(coverFigure("Kursen er 7,4737 kr. pr. euro.")).toBe("7,4737 kr.");
+	});
+
 	it("is nothing where a number is not money or a share", () => {
 		for (const text of [
 			"Muse 2 kan ikke sendes til Danmark.",

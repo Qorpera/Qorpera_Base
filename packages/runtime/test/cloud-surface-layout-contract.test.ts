@@ -912,6 +912,6 @@ describe("stage_surface_patch and the layout", () => {
 			);
 			expect(text).toContain("read_skill research-posts (scope platform) before you research");
 		}
-		expect(await instructionsFor(STRATEGY)).toContain("## Start from the vision");
+		expect(await instructionsFor(STRATEGY)).toContain("## First the vision, then the founder");
 	});
 });

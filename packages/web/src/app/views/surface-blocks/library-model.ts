@@ -60,12 +60,13 @@ export interface LibraryInput {
 
 const SOURCE_MARKS = /\s*\[\d{1,3}(?:\s*,\s*\d{1,3})*\]/g;
 const AMOUNT = String.raw`\d{1,3}(?:[., \u00a0\u202f]\d{3})+(?:[.,]\d+)?|\d+(?:[.,]\d+)?`;
-const SCALE = String.raw`(?:\s?(?:mio\.?|mia\.?|millioner|million|milliarder|billion|tusind|thousand|[kKM]))?`;
-const RANGE = String.raw`(?:(?:${AMOUNT})\s?(?:[–-]|to|til)\s?)?`;
+const SCALE = String.raw`(?:\s?(?:mio\.?|mia\.?|mrd\.?|millioner|millions?|milliarder|billions?|trillion|tusind|thousand|bn|mn|tn|[kKmMbB]))?`;
+const WHOLE = String.raw`(?:${AMOUNT})(?![.,]?\d)`;
+const RANGE = String.raw`(?:${WHOLE}\s?(?:[–-]|to|til)\s?)?`;
 const UNIT_BEFORE = String.raw`(?:(?:US\$|[$€£])\s?|(?:kr\.?|DKK|SEK|NOK|EUR|USD|GBP)\s)`;
 const UNIT_AFTER = String.raw`(?:US\$|[$€£%]|(?:kr\.|kroner|kr|DKK|SEK|NOK|EUR|USD|GBP|euros?|dollars?|pct\.?|percent|procent)(?![\p{L}\d]))`;
 const COVER_FIGURE = new RegExp(
-	String.raw`(?<![\p{L}\d.,])(?:${UNIT_BEFORE}${RANGE}(?:${AMOUNT})${SCALE}(?![\p{L}\d])|${RANGE}(?:${AMOUNT})${SCALE}\s?${UNIT_AFTER})`,
+	String.raw`(?<![\p{L}\d.,])(?:${UNIT_BEFORE}${RANGE}${WHOLE}${SCALE}(?![\p{L}\d])|${RANGE}${WHOLE}${SCALE}\s?${UNIT_AFTER})`,
 	"u",
 );
 
