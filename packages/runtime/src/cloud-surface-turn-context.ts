@@ -597,18 +597,60 @@ function firstCharacters(text: string, limit: number): string {
 	return text.length <= limit ? text : Array.from(text).slice(0, limit).join("");
 }
 
+const SURFACE_REQUEST_HEADING = "## Full Surface Request\n";
 const SURFACE_REQUEST_START_CHARS = 4_000;
+const SURFACE_REQUEST_MIN_BYTES = 8 * 1024;
+const SURFACE_MESSAGE_START = /\n\n(?=[^\n]{1,80}:\n|## )/;
+const SURFACE_MESSAGE_SCAN_CHARS = 4_100;
 
-function startAndNewestCharacters(text: string, limit: number): string {
-	if (text.length <= limit) return text;
+function startAndNewestCharacters(text: string, limit: number, maxBytes = Number.POSITIVE_INFINITY): string {
+	if (text.length <= limit && Buffer.byteLength(text) <= maxBytes) return text;
 	const characters = Array.from(text);
-	if (characters.length <= limit) return text;
+	if (characters.length <= limit && Buffer.byteLength(text) <= maxBytes) return text;
 	const leftOut = (count: number) =>
 		`\n\n[${count} characters are left out here, from the middle. What follows is the newest part.]\n\n`;
-	const newest = limit - SURFACE_REQUEST_START_CHARS - leftOut(characters.length).length;
-	return `${characters.slice(0, SURFACE_REQUEST_START_CHARS).join("")}${leftOut(
-		characters.length - SURFACE_REQUEST_START_CHARS - newest,
-	)}${characters.slice(characters.length - newest).join("")}`;
+	const markRoom = leftOut(characters.length).length;
+	const startByteRoom = (maxBytes - markRoom) / 4;
+	let start = 0;
+	let startBytes = 0;
+	while (start < SURFACE_REQUEST_START_CHARS && start < characters.length) {
+		const bytes = Buffer.byteLength(characters[start] ?? "");
+		if (startBytes + bytes > startByteRoom) break;
+		startBytes += bytes;
+		start += 1;
+	}
+	const newestCharRoom = limit - start - markRoom;
+	const newestByteRoom = maxBytes - startBytes - markRoom;
+	let newest = 0;
+	let newestBytes = 0;
+	while (newest < newestCharRoom && start + newest < characters.length) {
+		const bytes = Buffer.byteLength(characters[characters.length - 1 - newest] ?? "");
+		if (newestBytes + bytes > newestByteRoom) break;
+		newestBytes += bytes;
+		newest += 1;
+	}
+	let kept = characters.slice(characters.length - newest).join("");
+	const message = SURFACE_MESSAGE_START.exec(kept.slice(0, SURFACE_MESSAGE_SCAN_CHARS));
+	if (message) {
+		newest -= Array.from(kept.slice(0, message.index + 2)).length;
+		kept = kept.slice(message.index + 2);
+	}
+	return `${characters.slice(0, start).join("")}${leftOut(characters.length - start - newest)}${kept}`;
+}
+
+export function surfaceTurnBriefWithin(brief: string, fullPrompt: string | null | undefined, maxBytes: number): string {
+	const over = Buffer.byteLength(brief) - maxBytes;
+	const request = fullPrompt?.trim();
+	if (over <= 0 || !request) return brief;
+	const shown = `${SURFACE_REQUEST_HEADING}${startAndNewestCharacters(request, SURFACE_MAX_PROMPT_CHARS)}`;
+	const at = brief.indexOf(shown);
+	if (at === -1) return brief;
+	const room = Math.max(
+		SURFACE_REQUEST_MIN_BYTES,
+		Buffer.byteLength(shown) - Buffer.byteLength(SURFACE_REQUEST_HEADING) - over,
+	);
+	const smaller = `${SURFACE_REQUEST_HEADING}${startAndNewestCharacters(request, SURFACE_MAX_PROMPT_CHARS, room)}`;
+	return `${brief.slice(0, at)}${smaller}${brief.slice(at + shown.length)}`;
 }
 
 export function parseSurfaceWholeTurnInput(raw: unknown): SurfaceWholeTurnInput | null {
@@ -814,7 +856,7 @@ export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 
 	const fullPrompt = binding.fullPrompt?.trim();
 	if (fullPrompt && Buffer.byteLength(fullPrompt) > 1400) {
-		sections.push(`## Full Surface Request\n${startAndNewestCharacters(fullPrompt, SURFACE_MAX_PROMPT_CHARS)}`);
+		sections.push(`${SURFACE_REQUEST_HEADING}${startAndNewestCharacters(fullPrompt, SURFACE_MAX_PROMPT_CHARS)}`);
 	}
 
 	const target = binding.pointToChangeTarget;

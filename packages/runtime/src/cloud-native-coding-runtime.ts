@@ -120,6 +120,7 @@ import {
 	SURFACE_SESSION_REVIEW,
 	SURFACE_STAGED_CODING_INSTRUCTIONS,
 	type SurfaceCodingTurnBinding,
+	surfaceTurnBriefWithin,
 } from "./cloud-surface-turn-context.ts";
 import type { CloudVoiceChannel } from "./cloud-voice-channel.ts";
 import type { CloudWakeEnvelope } from "./cloud-wake-bus.ts";
@@ -966,7 +967,10 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 			if (activeBrief !== null) {
 				const maxBriefBytes = Math.max(0, promptBytes - emptyContextBytes - 2);
 				if (Buffer.byteLength(activeBrief) > maxBriefBytes) {
-					activeBrief = trimUtf8ToBytes(activeBrief, maxBriefBytes);
+					activeBrief = trimUtf8ToBytes(
+						surfaceTurnBriefWithin(activeBrief, surfaceSession?.fullPrompt, maxBriefBytes),
+						maxBriefBytes,
+					);
 				}
 			}
 			let fits = 0;

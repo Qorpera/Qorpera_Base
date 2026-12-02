@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { SURFACE_MAX_PROMPT_CHARS } from "@qorpera/contracts";
 import { describe, expect, it } from "vitest";
-import { buildSurfaceTurnBrief } from "../src/cloud-surface-turn-context.ts";
+import { buildSurfaceTurnBrief, surfaceTurnBriefWithin } from "../src/cloud-surface-turn-context.ts";
 
 const HEADING = "## Full Surface Request\n";
 const CONVERSATION =
@@ -9,13 +9,13 @@ const CONVERSATION =
 const LEFT_OUT = /\n\n\[(\d+) characters are left out here, from the middle\. What follows is the newest part\.\]\n\n/;
 const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 
-function requestIn(fullPrompt: string): string {
-	const brief = buildSurfaceTurnBrief({
+function briefOf(fullPrompt: string, briefMarkdown: string | null = null): string {
+	return buildSurfaceTurnBrief({
 		sessionId: randomUUID(),
 		surfaceSlug: "strategy",
 		surfaceTitle: "Strategy",
 		sourceKind: "folder",
-		briefMarkdown: null,
+		briefMarkdown,
 		folderRoot: "surfaces/strategy",
 		fullPrompt,
 		pointToChangeTarget: {
@@ -28,10 +28,17 @@ function requestIn(fullPrompt: string): string {
 			viewport: { width: 1280, height: 800 },
 		},
 	});
+}
+
+function requestOf(brief: string): string {
 	const start = brief.indexOf(HEADING);
 	const end = brief.indexOf("\n\n## Point-to-Change Target");
 	if (start === -1 || end === -1) throw new Error("The request section is missing");
 	return brief.slice(start + HEADING.length, end);
+}
+
+function requestIn(fullPrompt: string): string {
+	return requestOf(briefOf(fullPrompt));
 }
 
 function longSession(letter: string): string {
@@ -72,8 +79,41 @@ describe("the conversation a folder session's turn is given", () => {
 		expect(Number(note[1])).toBe(
 			Array.from(whole).length - Array.from(before ?? "").length - Array.from(after ?? "").length,
 		);
+		expect(after).toMatch(/^(Jonas|You):\nRound \d+ starts\. /);
 		expect(Array.from(given).length).toBeLessThanOrEqual(SURFACE_MAX_PROMPT_CHARS);
-		expect(Array.from(given).length).toBeGreaterThan(SURFACE_MAX_PROMPT_CHARS - 10);
+		expect(Array.from(given).length).toBeGreaterThan(SURFACE_MAX_PROMPT_CHARS - SURFACE_MAX_PROMPT_CHARS / 4);
+	});
+
+	it("gives up the middle of the conversation first when the whole brief must shrink to a number of bytes", () => {
+		const whole = longSession("会");
+		const brief = briefOf(whole, "概要。".repeat(2_600));
+		const full = Buffer.byteLength(brief);
+		expect(full).toBeGreaterThan(30_000);
+
+		expect(surfaceTurnBriefWithin(brief, whole, full)).toBe(brief);
+		expect(surfaceTurnBriefWithin(brief, null, full - 1)).toBe(brief);
+		expect(surfaceTurnBriefWithin(brief, "Another request altogether.".repeat(100), full - 1)).toBe(brief);
+
+		const room = full - 6_000;
+		const fitted = surfaceTurnBriefWithin(brief, whole, room);
+		expect(Buffer.byteLength(fitted)).toBeLessThanOrEqual(room);
+		expect(Buffer.byteLength(fitted)).toBeGreaterThan(room - 4_200);
+		const given = requestOf(fitted);
+		expect(given.startsWith("Build the plan from scratch.\n\n")).toBe(true);
+		expect(given).toContain("LAST WORD\n\n## Your open question\nApprove first");
+		expect(given).not.toMatch(LONE_SURROGATE);
+		const note = LEFT_OUT.exec(given);
+		if (!note) throw new Error("The cut is not marked");
+		const [before, after] = given.split(note[0]);
+		expect(whole.startsWith(before ?? "\0")).toBe(true);
+		expect(whole.endsWith(after ?? "\0")).toBe(true);
+		expect(after).toMatch(/^(Jonas|You):\n/);
+		expect(fitted.replace(given, "")).toBe(brief.replace(requestOf(brief), ""));
+
+		const least = requestOf(surfaceTurnBriefWithin(brief, whole, 1_000));
+		expect(Buffer.byteLength(least)).toBeLessThanOrEqual(8 * 1024);
+		expect(Buffer.byteLength(least)).toBeGreaterThan(8 * 1024 - 4_200);
+		expect(least).toContain("LAST WORD\n\n## Your open question\nApprove first");
 	});
 
 	it("cuts between characters, also where each takes two code units", () => {
@@ -81,6 +121,7 @@ describe("the conversation a folder session's turn is given", () => {
 		expect(given).not.toMatch(LONE_SURROGATE);
 		expect(given).toMatch(LEFT_OUT);
 		expect(given).toContain("LAST WORD");
+		expect(given.split(LEFT_OUT).at(-1)).toMatch(/^(Jonas|You):\n/);
 		expect(Array.from(given).length).toBeLessThanOrEqual(SURFACE_MAX_PROMPT_CHARS);
 	});
 
