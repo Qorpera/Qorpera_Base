@@ -597,6 +597,78 @@ function firstCharacters(text: string, limit: number): string {
 	return text.length <= limit ? text : Array.from(text).slice(0, limit).join("");
 }
 
+const SURFACE_REQUEST_HEADING = "## Full Surface Request\n";
+const SURFACE_REQUEST_START_CHARS = 4_000;
+const SURFACE_REQUEST_MIN_BYTES = 8 * 1024;
+const SURFACE_MESSAGE_START = /\n\n(?=[^\n]{1,80}:\n|## Your open question\n)/;
+const SURFACE_MESSAGE_SCAN_CHARS = 4_100;
+const SURFACE_FINISH_TOOLS = ["coding_finish", "mcp__qorpera__coding_finish"];
+
+export function rewriteSurfaceReplyMentions(text: string, finishTool: string): string {
+	return text.replaceAll("surface_reply", finishTool).replaceAll("surface_ask", finishTool.replace("finish", "ask"));
+}
+
+function startAndNewestCharacters(text: string, limit: number, maxBytes = Number.POSITIVE_INFINITY): string {
+	if (text.length <= limit && Buffer.byteLength(text) <= maxBytes) return text;
+	const characters = Array.from(text);
+	if (characters.length <= limit && Buffer.byteLength(text) <= maxBytes) return text;
+	const leftOut = (count: number) =>
+		`\n\n[${count} characters are left out here, from the middle. What follows is the newest part.]\n\n`;
+	const markRoom = leftOut(characters.length).length;
+	const startByteRoom = (maxBytes - markRoom) / 4;
+	let start = 0;
+	let startBytes = 0;
+	while (start < SURFACE_REQUEST_START_CHARS && start < characters.length) {
+		const bytes = Buffer.byteLength(characters[start] ?? "");
+		if (startBytes + bytes > startByteRoom) break;
+		startBytes += bytes;
+		start += 1;
+	}
+	const newestCharRoom = limit - start - markRoom;
+	const newestByteRoom = maxBytes - startBytes - markRoom;
+	let newest = 0;
+	let newestBytes = 0;
+	while (newest < newestCharRoom && start + newest < characters.length) {
+		const bytes = Buffer.byteLength(characters[characters.length - 1 - newest] ?? "");
+		if (newestBytes + bytes > newestByteRoom) break;
+		newestBytes += bytes;
+		newest += 1;
+	}
+	const cut = characters.length - newest;
+	let kept = characters.slice(cut).join("");
+	const lead = characters.slice(Math.max(start, cut - 2), cut).join("");
+	const message = SURFACE_MESSAGE_START.exec(`${lead}${kept.slice(0, SURFACE_MESSAGE_SCAN_CHARS)}`);
+	const skipped = message ? message.index + 2 - lead.length : 0;
+	if (skipped > 0) {
+		newest -= Array.from(kept.slice(0, skipped)).length;
+		kept = kept.slice(skipped);
+	}
+	return `${characters.slice(0, start).join("")}${leftOut(characters.length - start - newest)}${kept}`;
+}
+
+export function surfaceTurnBriefWithin(brief: string, fullPrompt: string | null | undefined, maxBytes: number): string {
+	const over = Buffer.byteLength(brief) - maxBytes;
+	const request = fullPrompt?.trim();
+	if (over <= 0 || !request) return brief;
+	const whole = startAndNewestCharacters(request, SURFACE_MAX_PROMPT_CHARS);
+	const asWritten = [(text: string) => text].concat(
+		SURFACE_FINISH_TOOLS.map((tool) => (text: string) => rewriteSurfaceReplyMentions(text, tool)),
+	);
+	for (const written of asWritten) {
+		const shown = `${SURFACE_REQUEST_HEADING}${written(whole)}`;
+		const at = brief.indexOf(shown);
+		if (at === -1) continue;
+		const longer = Math.max(0, Buffer.byteLength(written(request)) - Buffer.byteLength(request));
+		const room = Math.max(
+			SURFACE_REQUEST_MIN_BYTES,
+			Buffer.byteLength(shown) - Buffer.byteLength(SURFACE_REQUEST_HEADING) - over - longer,
+		);
+		const smaller = written(startAndNewestCharacters(request, SURFACE_MAX_PROMPT_CHARS, room));
+		return `${brief.slice(0, at)}${SURFACE_REQUEST_HEADING}${smaller}${brief.slice(at + shown.length)}`;
+	}
+	return brief;
+}
+
 export function parseSurfaceWholeTurnInput(raw: unknown): SurfaceWholeTurnInput | null {
 	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
 	const { recorded, whole } = raw as Record<string, unknown>;
@@ -800,7 +872,7 @@ export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 
 	const fullPrompt = binding.fullPrompt?.trim();
 	if (fullPrompt && Buffer.byteLength(fullPrompt) > 1400) {
-		sections.push(`## Full Surface Request\n${firstCharacters(fullPrompt, SURFACE_MAX_PROMPT_CHARS)}`);
+		sections.push(`${SURFACE_REQUEST_HEADING}${startAndNewestCharacters(fullPrompt, SURFACE_MAX_PROMPT_CHARS)}`);
 	}
 
 	const target = binding.pointToChangeTarget;

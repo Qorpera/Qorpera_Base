@@ -59,7 +59,11 @@ import {
 	type SurfaceLayoutStaging,
 	type SurfacePatchToolPort,
 } from "./cloud-surface-tools.ts";
-import { buildSurfaceTurnBrief, type SurfaceCodingTurnBinding } from "./cloud-surface-turn-context.ts";
+import {
+	buildSurfaceTurnBrief,
+	rewriteSurfaceReplyMentions,
+	type SurfaceCodingTurnBinding,
+} from "./cloud-surface-turn-context.ts";
 import type { CloudVoiceName } from "./cloud-voice-channel.ts";
 
 export type CodingWorkspaceKind = "git_repo" | "surface_folder" | "surface_ops";
@@ -246,10 +250,6 @@ export interface PreparedSurfaceCodingWorkspace {
 
 function normalizeFolderRoot(raw: string): string {
 	return raw.trim().replace(/^\/+|\/+$/g, "");
-}
-
-function rewriteSurfaceReplyMentions(text: string, finishTool: string): string {
-	return text.replaceAll("surface_reply", finishTool).replaceAll("surface_ask", finishTool.replace("finish", "ask"));
 }
 
 function toSurfaceTurnInput(binding: SurfaceCodingTurnBinding, folderRoot: string | null): SurfaceSessionTurnInput {
