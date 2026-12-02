@@ -191,9 +191,9 @@ const SECRET_UNCHECKED: readonly string[] = [
 /** Why a path waits for its save check (the service's plan.ts `CHECK_RUNNING`): the check has not ended yet. */
 const CHECK_RUNNING = "its check for secret values has not ended yet";
 
-// WHY: the service answers a boundary in time and names a view whose save still runs BUSY (its service.ts,
-// `STILL_SAVING`): that save goes on, and asking again hears how it ended.
-const STILL_SAVING = "BUSY";
+// WHY: the service answers a boundary in time and names a view whose save still runs SAVING (its service.ts): that
+// save goes on, and asking again hears how it ended. Its BUSY is another matter (a save the feed has not brought back).
+const STILL_SAVING = "SAVING";
 export const CODING_FOLDER_SAVE_WAIT_MS = 120_000;
 const INVALID = "CODING_FOLDER_CONTROL_ANSWER_INVALID";
 /** Views one boundary may name final, as the service takes them. */

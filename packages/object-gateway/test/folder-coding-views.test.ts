@@ -805,7 +805,7 @@ describe("the control socket", () => {
 		expect(first.reads).toBe("released");
 		expect(first.views.find((view) => view.viewId === SESSION)).toEqual({
 			viewId: SESSION,
-			error: { code: "BUSY", message: "The view is still saving; ask again" },
+			error: { code: "SAVING", message: "The view is still saving; ask again" },
 		});
 		expect(first.views.find((view) => view.viewId === SECOND)?.report?.paths).toEqual([
 			{ path: "docs/quick.txt", outcome: "saved" },
@@ -814,7 +814,7 @@ describe("the control socket", () => {
 
 		await write(quick, "docs/quick-2.txt", "the other session works on");
 		const second = await service.boundary(CODING_MACHINE_ID);
-		expect(second.views.find((view) => view.viewId === SESSION)?.error?.code).toBe("BUSY");
+		expect(second.views.find((view) => view.viewId === SESSION)?.error?.code).toBe("SAVING");
 		expect(second.views.find((view) => view.viewId === SECOND)?.report?.paths).toEqual([
 			{ path: "docs/quick-2.txt", outcome: "saved" },
 		]);

@@ -4701,7 +4701,7 @@ describe("a coding session on the folder model", () => {
 			views: [
 				{ viewId: f.viewId, unsaved: 0 },
 				{ viewId: randomUUID(), unsaved: 769, unsavedOutcome: "not_applied" },
-				{ viewId: randomUUID(), error: "BUSY" },
+				{ viewId: randomUUID(), error: "SAVING" },
 			],
 		});
 		expect(await f.host.publish(f.claim, f.submission, f.signal)).toEqual({
@@ -4718,7 +4718,7 @@ describe("a coding session on the folder model", () => {
 		f.boundary.mockResolvedValueOnce({
 			machine: f.machine.machineId,
 			reads: "released" as const,
-			views: [{ viewId: f.viewId, error: "BUSY" }],
+			views: [{ viewId: f.viewId, error: "SAVING" }],
 		});
 		expect(await f.host.publish(f.claim, f.submission, f.signal)).toEqual({
 			pullRequest: f.pullRequest,
@@ -4729,6 +4729,20 @@ describe("a coding session on the folder model", () => {
 			[f.machine.machineId, [], f.signal],
 		]);
 		expect(f.boundary.mock.invocationCallOrder[1]).toBeLessThan(f.repositories.export.mock.invocationCallOrder[0]!);
+	});
+	it("does not wait on its own view's BUSY, which is not a save still running: the hand-in is held at once", async () => {
+		const f = await folderFixture();
+		Object.assign(f.views, { viewOf: vi.fn<CodingFolderViews["viewOf"]>(async () => f.viewId) });
+		await f.host.prepareWorkspace(f.claim, f.turn(), f.signal);
+		f.boundary.mockResolvedValueOnce({
+			machine: f.machine.machineId,
+			reads: "released" as const,
+			views: [{ viewId: f.viewId, error: "BUSY" }],
+		});
+		await expect(f.host.publish(f.claim, f.submission, f.signal)).rejects.toThrow(
+			new Error("CODING_FOLDER_BOUNDARY_HELD:BUSY"),
+		);
+		expect(f.boundary.mock.calls).toEqual([[f.machine.machineId, [], f.signal]]);
 	});
 	it("publishes nothing when its own view's save did not get through, though every other view saved", async () => {
 		const f = await folderFixture();

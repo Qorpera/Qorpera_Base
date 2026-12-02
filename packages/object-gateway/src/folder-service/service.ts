@@ -202,6 +202,7 @@ const MIN_COMMIT_BATCH_UNITS = 10;
 // with a view still saving named so, and that view's save goes on.
 const BOUNDARY_ANSWER_MS = 15_000;
 const RELEASE_ANSWER_MS = 3_000;
+const SAVING = "SAVING";
 const STILL_SAVING = "The view is still saving; ask again";
 const SAVE_TOO_SLOW = "the company folder could not take the save in time";
 type Cancelled = "cancelled";
@@ -265,7 +266,7 @@ export interface MachineReadsRelease {
 export interface MachineViewReport {
 	readonly viewId: string;
 	readonly report?: Report;
-	readonly error?: { readonly code: ErrorCode; readonly message: string };
+	readonly error?: { readonly code: ErrorCode | typeof SAVING; readonly message: string };
 }
 
 /** A chunk being streamed from a machine to the gateway. */
@@ -1209,7 +1210,7 @@ export class FolderService {
 						});
 					if (view.access?.testMachine) return { viewId, report: await step() };
 					const report = await this.#inTime(this.#asked(view, last, step), answerBy);
-					if (report === undefined) return { viewId, error: { code: ErrorCode.busy, message: STILL_SAVING } };
+					if (report === undefined) return { viewId, error: { code: SAVING, message: STILL_SAVING } };
 					return { viewId, report };
 				} catch (error) {
 					if (!(error instanceof ProtocolError))
