@@ -301,7 +301,7 @@ const SERVICE_LINES = [
 	"a stale save is kept as a conflict copy on its receipt, and the live file stays the other writer's",
 	"a boundary whose answer was lost is asked again under the same key, and saves once",
 	"a new folder, a move and deletes publish as the core's units",
-	"a save of hundreds of small files publishes in change sets of at most 200 units, each inside the database's " +
+	"a save of 600 and of 1,500 units publishes in change sets of at most 200 units, each inside the database's " +
 		"8 s; when the database cancels one for its time, nothing of it is saved and the rest goes in smaller ones",
 ];
 
@@ -1060,43 +1060,49 @@ async function serviceWrites(report, context) {
 		});
 
 		await report.check(6, async () => {
-			const bulk = Number(process.env.QORPERA_ACCEPTANCE_BULK_SAVE ?? 400);
-			const text = (round, i) => Buffer.from(`${round} file ${i}\n`);
-			const name = (round, i) => `machine/${round}${String(i).padStart(4, "0")}.txt`;
 			const sizes = (from) => core.commits.slice(from).map((c) => c.ops.length);
-			const timed = async (round, count) => {
-				for (let i = 0; i < count; i++) await save(name(round, i), text(round, i));
+			const folderOf = (round, i) => `machine/bulk/${round}${String(i).padStart(4, "0")}`;
+			const text = (i) => Buffer.from(`cut file ${i}\n`);
+			// WHY: a file's staging costs this stand-in a psql process per call; a new folder is a unit of its own too.
+			const timed = async (round, folders, files = 0) => {
+				for (let i = 0; i < folders; i++) await view.mkdir(folderOf(round, i));
+				for (let i = 0; i < files; i++) await save(`${folderOf(round, i)}.txt`, text(i));
 				const from = core.commits.length;
 				const began = performance.now();
 				let saved = 0;
 				let answer;
 				// WHY: a cancelled call with no other call answered meanwhile opens the core client's circuit for 2 s.
-				for (let asked = 0; asked < 4 && saved < count; asked++) {
+				for (let asked = 0; asked < 4 && saved < folders + files; asked++) {
 					if (asked > 0) await new Promise((resolve) => setTimeout(resolve, 2_500));
 					answer = await view.publish();
 					saved += answer.paths.filter((p) => p.outcome === "saved").length;
 				}
-				const seconds = (performance.now() - began) / 1000;
-				assert.equal(saved, count, `${round}: ${JSON.stringify(answer).slice(0, 400)}`);
-				for (const i of [0, count - 1])
-					assert.equal(live(name(round, i))?.file_sha256, sha256hex(text(round, i)), `${name(round, i)}'s bytes`);
-				return { from, seconds };
+				assert.equal(saved, folders + files, `${round}: ${JSON.stringify(answer).slice(0, 400)}`);
+				assert.equal(live(folderOf(round, folders - 1))?.kind, "folder", `${folderOf(round, folders - 1)} is live`);
+				return { from, seconds: (performance.now() - began) / 1000 };
 			};
-			const plain = await timed("bulk", bulk);
-			const whole = Array.from({ length: Math.floor(bulk / 200) }, () => 200);
-			assert.deepEqual(sizes(plain.from), bulk % 200 ? [...whole, bulk % 200] : whole, "change sets of 200 units");
+			await view.mkdir("machine/bulk");
+			await published("the folder the bulk goes in");
+			const plain = [];
+			for (const count of [600, 1500]) {
+				const { from, seconds } = await timed(`plain${count}-`, count);
+				const whole = Array.from({ length: Math.floor(count / 200) }, () => 200);
+				assert.deepEqual(sizes(from), count % 200 ? [...whole, count % 200] : whole, "change sets of 200 units");
+				plain.push(`${count} units in ${sizes(from).length} change sets in ${seconds.toFixed(1)} s`);
+			}
 
 			stand.cancel.next = "qorpera_folder_commit";
-			const cut = await timed("cut", 210);
+			const cut = await timed("cut", 200, 10);
 			assert.equal(stand.cancel.cancelled, 1, "the database cancelled one commit");
 			assert.deepEqual(sizes(cut.from), [50, 50, 50, 50, 10], "the cancelled 200 never saved; a quarter the size did");
 			assert(logs.some((line) => line.includes("ran past the database's time limit")), "the cancel was logged");
+			assert.equal(live(`${folderOf("cut", 9)}.txt`)?.file_sha256, sha256hex(text(9)), "a file's bytes after the cancel");
 			assert.equal(
 				db.query(`select count(*) from public.qorpera_folder_entries where environment_id = ${literal(env)}
-					and kind = 'file' and (path like 'machine/bulk%' or path like 'machine/cut%')`),
-				String(bulk + 210),
+					and kind <> 'claim' and path like 'machine/bulk/%'`),
+				String(600 + 1500 + 210),
 			);
-			return `${bulk} files in ${sizes(plain.from).length} change sets, ${plain.seconds.toFixed(1)} s with staging; 210 after a cancel in ${cut.seconds.toFixed(1)} s`;
+			return `${plain.join("; ")}; 210 units after one cancelled commit in ${cut.seconds.toFixed(1)} s`;
 		});
 
 		// Links (LK3): the same view, through a machine on protocol 4.
