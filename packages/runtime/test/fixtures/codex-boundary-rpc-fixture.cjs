@@ -165,6 +165,13 @@ const companyCalls = mode === "company-office"
 				},
 			},
 		]
+	: mode === "company-surface-waiting-read"
+	? [
+			{ tool: "company_read", arguments: { path: "identity/pages/page-07.md", offset: 0, limit: 256 } },
+			{ tool: "company_read", arguments: { path: "identity/pages/page-07.md", offset: 59904, limit: 256 } },
+			{ tool: "company_read", arguments: { path: "identity/pages/page-01.md", offset: 0, limit: 256 } },
+			{ tool: "surface_reply", arguments: { replyText: "Read the waiting pages back.", notePaths: [] } },
+		]
 	: mode === "company-silent" || mode === "company-no-send" || mode === "company-worker" || mode === "company-corrected"
 	? [{ tool: "company_read", arguments: { path: "note.md", offset: 0, limit: 256 } }]
 	: mode === "company-secret"

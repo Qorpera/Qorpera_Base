@@ -229,9 +229,11 @@ import {
 	surfaceMemberImagesSection,
 } from "./cloud-surface-images.ts";
 import {
+	completeSurfaceSessionOpenChanges,
 	parseSurfaceOmittedBaseChanges,
 	parseSurfacePreviewContext,
 	parseSurfaceSessionOpenChanges,
+	type SurfaceSessionOpenChange,
 } from "./cloud-surface-preview-overlay.ts";
 import {
 	cloudStudioFileReader,
@@ -2339,7 +2341,13 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 		const openChanges = parseSurfaceTurnOpenChanges(sessionTurnRaw.openChanges);
 		const resolvedChanges = parseSurfaceTurnResolvedChanges(sessionTurnRaw.resolvedChanges);
 		const previewContext = parseSurfacePreviewContext(sessionTurnRaw.previewContext);
-		const sessionOpenChanges = parseSurfaceSessionOpenChanges(sessionTurnRaw.sessionOpenChanges);
+		const sessionOpenChanges = await this.#wholeSurfaceSessionOpenChanges(
+			identity.companyId,
+			sessionId,
+			leaseToken,
+			sessionTurnRaw.sessionOpenChanges,
+			signal,
+		);
 		const replyChangeId =
 			typeof sessionTurnRaw.replyChangeId === "string" && sessionTurnRaw.replyChangeId.trim()
 				? sessionTurnRaw.replyChangeId.trim()
@@ -2508,6 +2516,32 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 		);
 	}
 
+	async #wholeSurfaceSessionOpenChanges(
+		companyId: string,
+		sessionId: string,
+		leaseToken: string,
+		raw: unknown,
+		signal: AbortSignal,
+	): Promise<SurfaceSessionOpenChange[]> {
+		return completeSurfaceSessionOpenChanges(
+			parseSurfaceSessionOpenChanges(raw),
+			(request, pageSignal) =>
+				this.#paths.call(
+					"qorpera_native_surface_read_session_change",
+					{
+						p_profile_id: companyId,
+						p_session_id: sessionId,
+						p_lease_token: leaseToken,
+						p_change_id: request.changeId,
+						p_offset: request.offset,
+						p_limit: request.limit,
+					},
+					pageSignal,
+				),
+			signal,
+		);
+	}
+
 	async #surfaceSessionTurn(
 		identityRoot: string,
 		signal: AbortSignal,
@@ -2574,7 +2608,13 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 		const openChanges = parseSurfaceTurnOpenChanges(sessionTurnRaw.openChanges);
 		const resolvedChanges = parseSurfaceTurnResolvedChanges(sessionTurnRaw.resolvedChanges);
 		const previewContext = parseSurfacePreviewContext(sessionTurnRaw.previewContext);
-		const sessionOpenChanges = parseSurfaceSessionOpenChanges(sessionTurnRaw.sessionOpenChanges);
+		const sessionOpenChanges = await this.#wholeSurfaceSessionOpenChanges(
+			identity.companyId,
+			sessionId,
+			leaseToken,
+			sessionTurnRaw.sessionOpenChanges,
+			signal,
+		);
 		const replyChangeId =
 			typeof sessionTurnRaw.replyChangeId === "string" && sessionTurnRaw.replyChangeId.trim()
 				? sessionTurnRaw.replyChangeId.trim()
@@ -3161,6 +3201,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 														stagedRoots: turnReq.stagedRoots,
 														savesQuestions: turnReq.savesQuestions === true,
 													},
+													...(turnReq.readOverlay ? { previewOverlay: turnReq.readOverlay } : {}),
 												}),
 												...notebooks.tools(
 													(files) => cloudReadOnlySkillTools(files, runIdentity, agentFolders),

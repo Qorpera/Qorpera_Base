@@ -12,9 +12,13 @@ import {
 import { CloudCompanyPathNotText } from "./cloud-company-path-gateway.ts";
 import type { SurfaceFolderTextReader } from "./cloud-surface-session-runner.ts";
 
-const MAX_OVERLAY_BASE_FILES = 48;
+const MAX_OVERLAY_BASE_FILES = 480;
+const OVERLAY_BASE_READS_AT_ONCE = 48;
 const MAX_OVERLAY_BASE_FILE_BYTES = 128 * 1024;
-const MAX_OVERLAY_BASE_TOTAL_CHARS = 512_000;
+const MAX_OVERLAY_BASE_TOTAL_CHARS = 4_000_000;
+export const SURFACE_SESSION_CHANGE_PAGE_CHARS = 48_000;
+const MAX_SESSION_CHANGE_CHARS = 4_000_000;
+const MAX_SESSION_CHANGES_TOTAL_CHARS = 16_000_000;
 
 export interface SurfacePreviewBaseChange {
 	readonly changeId: string;
@@ -226,6 +230,119 @@ export function parseSurfaceSessionOpenChanges(raw: unknown): SurfaceSessionOpen
 			baseFiles: parseOptionalBaseFileMap(item.baseFiles),
 			...(item.truncated === true ? { truncated: true } : {}),
 			...(item.pathsTruncated === true ? { pathsTruncated: true } : {}),
+		});
+	}
+	return out;
+}
+
+export type SurfaceSessionChangePageReader = (
+	request: { readonly changeId: string; readonly offset: number; readonly limit: number },
+	signal: AbortSignal,
+) => Promise<unknown>;
+
+interface WholeSessionChange {
+	readonly patchManifest: readonly StudioPatchOp[];
+	readonly baseFiles: Readonly<Record<string, string | null>> | null;
+	readonly chars: number;
+}
+
+async function readWholeSessionChange(
+	changeId: string,
+	readPage: SurfaceSessionChangePageReader,
+	roomChars: number,
+	signal: AbortSignal,
+): Promise<WholeSessionChange | null> {
+	const pages: string[] = [];
+	let offset = 0;
+	let total: number | null = null;
+	let sha256: string | null = null;
+	while (total === null || offset < total) {
+		signal.throwIfAborted();
+		const raw = await readPage({ changeId, offset, limit: SURFACE_SESSION_CHANGE_PAGE_CHARS }, signal);
+		if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+		const page = raw as Record<string, unknown>;
+		if (
+			page.found !== true ||
+			page.offset !== offset ||
+			typeof page.text !== "string" ||
+			typeof page.sha256 !== "string" ||
+			typeof page.totalChars !== "number" ||
+			!Number.isSafeInteger(page.totalChars) ||
+			page.totalChars < 1 ||
+			page.totalChars > roomChars ||
+			(total !== null && (page.totalChars !== total || page.sha256 !== sha256))
+		) {
+			return null;
+		}
+		total = page.totalChars;
+		sha256 = page.sha256;
+		const read = Array.from(page.text).length;
+		if (read < 1 || read > SURFACE_SESSION_CHANGE_PAGE_CHARS || offset + read > total) return null;
+		pages.push(page.text);
+		offset += read;
+	}
+	const text = pages.join("");
+	if (createHash("sha256").update(text, "utf8").digest("hex") !== sha256) return null;
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(text);
+	} catch {
+		return null;
+	}
+	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+	const record = parsed as Record<string, unknown>;
+	const patchManifest = parseOptionalManifest(record.patchManifest, "sessionOpenChange.patchManifest");
+	if (!patchManifest) return null;
+	return { patchManifest, baseFiles: parseOptionalBaseFileMap(record.baseFiles), chars: total };
+}
+
+export async function completeSurfaceSessionOpenChanges(
+	changes: readonly SurfaceSessionOpenChange[],
+	readPage: SurfaceSessionChangePageReader,
+	signal: AbortSignal,
+): Promise<SurfaceSessionOpenChange[]> {
+	const out: SurfaceSessionOpenChange[] = [];
+	let usedChars = 0;
+	for (const change of changes) {
+		const cut =
+			change.kind === "folder_patch" &&
+			change.truncated === true &&
+			(!change.patchManifest || change.patchManifest.length === 0);
+		const roomChars = Math.min(MAX_SESSION_CHANGE_CHARS, MAX_SESSION_CHANGES_TOTAL_CHARS - usedChars);
+		if (!cut || roomChars < 1) {
+			out.push(change);
+			continue;
+		}
+		let whole: WholeSessionChange | null = null;
+		try {
+			whole = await readWholeSessionChange(change.changeId, readPage, roomChars, signal);
+		} catch (error) {
+			if (signal.aborted || (error instanceof Error && error.name === "AbortError")) throw error;
+		}
+		if (!whole) {
+			out.push(change);
+			continue;
+		}
+		usedChars += whole.chars;
+		out.push({
+			changeId: change.changeId,
+			seq: change.seq,
+			title: change.title,
+			summary: change.summary,
+			kind: change.kind,
+			status: change.status,
+			parentSha: change.parentSha,
+			headSha: change.headSha,
+			affectedPaths:
+				change.affectedPaths.length > 0 && !change.pathsTruncated
+					? change.affectedPaths
+					: [...new Set(whole.patchManifest.map((op) => op.path))].slice(0, 200),
+			previewBaseChangeIds: change.previewBaseChangeIds,
+			actionKind: change.actionKind,
+			optionGroupKey: change.optionGroupKey ?? null,
+			optionGroupTitle: change.optionGroupTitle ?? null,
+			patchManifest: whole.patchManifest,
+			baseFiles: whole.baseFiles,
 		});
 	}
 	return out;
@@ -446,23 +563,25 @@ export function createSurfaceFolderPreviewOverlay(options: {
 				const key = folderKey(overflowPath);
 				if (!unreadableByKey.has(key)) unreadableByKey.set(key, overflowPath);
 			}
-			const reads: BaseReadOutcome[] = await Promise.all(
-				toRead.map(async (fullPath): Promise<BaseReadOutcome> => {
-					if (unreadableByKey.has(folderKey(fullPath))) {
-						return { kind: "unreadable", fullPath };
-					}
-					try {
-						const found = await options.liveReader.readText(fullPath, MAX_OVERLAY_BASE_FILE_BYTES, signal);
-						if (found === null) return { kind: "missing", fullPath };
-						if (found === undefined) return { kind: "unreadable", fullPath };
-						const text = typeof found === "string" ? found : found.text;
-						return { kind: "text", fullPath, text };
-					} catch (error) {
-						if (signal.aborted || (error instanceof Error && error.name === "AbortError")) throw error;
-						return { kind: "unreadable", fullPath };
-					}
-				}),
-			);
+			const readBase = async (fullPath: string): Promise<BaseReadOutcome> => {
+				if (unreadableByKey.has(folderKey(fullPath))) {
+					return { kind: "unreadable", fullPath };
+				}
+				try {
+					const found = await options.liveReader.readText(fullPath, MAX_OVERLAY_BASE_FILE_BYTES, signal);
+					if (found === null) return { kind: "missing", fullPath };
+					if (found === undefined) return { kind: "unreadable", fullPath };
+					const text = typeof found === "string" ? found : found.text;
+					return { kind: "text", fullPath, text };
+				} catch (error) {
+					if (signal.aborted || (error instanceof Error && error.name === "AbortError")) throw error;
+					return { kind: "unreadable", fullPath };
+				}
+			};
+			const reads: BaseReadOutcome[] = [];
+			for (let start = 0; start < toRead.length; start += OVERLAY_BASE_READS_AT_ONCE) {
+				reads.push(...(await Promise.all(toRead.slice(start, start + OVERLAY_BASE_READS_AT_ONCE).map(readBase))));
+			}
 			for (const item of reads) {
 				if (item.kind === "unreadable") {
 					const key = folderKey(item.fullPath);

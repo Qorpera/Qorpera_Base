@@ -678,6 +678,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		title: "Outbound phone calls with live transcript",
 		text: "Your agents can now place outbound phone calls to businesses and consenting people using place_phone_call (and check live status or transcripts with read_phone_call). Every call asks the member to confirm on a phone call card first (and accept calling terms once before the first call). During a call, members watch the live transcript, answer timed questions or approve context to share mid-call, transfer the call to their own phone (saved in Account settings), or hang up, and play back or export the recording and transcript afterwards.",
 	},
+	{
+		id: "sessions-read-waiting-work",
+		kind: "behaviour",
+		date: "2026-12-02",
+		title: "A session reads its own waiting work back",
+		text: "An interface session can now read all of its own waiting work back, however much there is: every change that waits for the founder's approval is in what the session reads, large pages in pieces. Before, a session with more than a little waiting work got most of it back as titles only and rewrote it from scratch, which undid earlier corrections. So when a founder wants corrections to work that still waits, send them to the same session and ask it to change only what was named: the work need not be approved first or written again. A session that says it could not read a waiting file must not rewrite that file from memory.",
+	},
 ]);
 
 export const REFLECTION_DECISIONS = ["use", "later", "not", "reviewed"] as const;

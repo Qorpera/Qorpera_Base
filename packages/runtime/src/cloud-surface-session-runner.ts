@@ -57,6 +57,7 @@ import type { StudioChatGptVoiceBatchResult } from "./cloud-studio-voice-recorde
 import { createNarrateExplainerTool } from "./cloud-surface-narrate-tool.ts";
 import { createStudioPictureTool } from "./cloud-surface-picture-tool.ts";
 import {
+	type CloudFolderPreviewOverlay,
 	chainFolderPreviewOverlays,
 	createSurfaceFolderPreviewOverlay,
 	createSurfaceSessionOwnOverlay,
@@ -222,6 +223,7 @@ export interface SurfaceFolderOrOpsTurnRequest {
 	readonly writableRoots: readonly string[];
 	readonly stagedRoots: readonly string[];
 	readonly savesQuestions?: boolean;
+	readonly readOverlay?: CloudFolderPreviewOverlay;
 	readonly signal: AbortSignal;
 }
 
@@ -1352,6 +1354,7 @@ export async function runSurfaceSessionTurn(
 				writableRoots,
 				stagedRoots,
 				savesQuestions,
+				...(turnReadOverlay ? { readOverlay: turnReadOverlay } : {}),
 				signal,
 			});
 		} else if (input.sourceKind === "native_ops") {
