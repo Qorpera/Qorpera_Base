@@ -30,4 +30,5 @@ export * from "./surface-change-dispatcher.ts";
 export * from "./surface-code-host-worker.ts";
 export * from "./surface-execution-bridge.ts";
 export * from "./surface-preview-runner.ts";
+export * from "./surface-session-words.ts";
 export * from "./surface-worker-loop.ts";

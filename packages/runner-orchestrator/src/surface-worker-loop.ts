@@ -4,6 +4,7 @@ import type {
 	SurfaceSessionState,
 	SurfaceSourceKind,
 } from "@qorpera/contracts";
+import { SurfaceSessionRefused, surfaceSessionNotStartedWords } from "./surface-session-words.ts";
 
 export type SurfaceClaimLane = "all" | "sessions" | "folder" | "code_repo";
 
@@ -459,6 +460,7 @@ export class SurfaceWorkerLoop {
 						this.#emit({
 							kind: "session_failed",
 							sessionId: session.sessionId,
+							...(error instanceof SurfaceSessionRefused ? { reason: error.reason } : {}),
 							error: error instanceof Error ? error.message : String(error),
 						});
 					})
@@ -555,14 +557,12 @@ export class SurfaceWorkerLoop {
 				throw error;
 			}
 			if (!signal.aborted && this.#ports.reportSessionFailure) {
-				const raw = error instanceof Error ? error.message : String(error);
-				const errorDetail = raw.replace(/\0/g, "").trim().slice(0, 1000).trim() || "Session dispatch failed";
 				try {
 					await this.#ports.reportSessionFailure(
 						{
 							sessionId: session.sessionId,
 							...(session.leaseToken !== undefined ? { leaseToken: session.leaseToken } : {}),
-							errorDetail,
+							errorDetail: surfaceSessionNotStartedWords(error),
 						},
 						signal,
 					);

@@ -100,6 +100,7 @@ const MAX_PATCH_BASE_FILES_TOTAL_CHARS = 512_000;
 const MAX_STUDIO_TEXT_READ_BYTES = 262_144;
 const MAX_STAGED_LAYOUT_READ_BYTES = 1024 * 1024;
 const MAX_FAILURE_REPLY_CHARS = 500;
+const SURFACE_SESSION_FAILURE_WORDS = "The assistant stopped before it finished. Reply to try again.";
 const READ_ONLY_FOLDER_TOOLS = new Set(["company_read", "company_list"]);
 const COMPANY_VISION_PATH = osPath("vision/vision.md");
 
@@ -845,8 +846,7 @@ export function buildOpsSurfaceInstructions(input: SurfaceSessionTurnInput): str
 function formatSessionFailure(error: unknown): { readonly errorMessage: string; readonly replyText: string } {
 	const raw = error instanceof Error ? error.message.trim() : String(error ?? "Unknown error").trim();
 	const errorMessage = (raw || "Surface session turn failed").replace(/\s+/g, " ").slice(0, MAX_FAILURE_REPLY_CHARS);
-	const replyText = `The surface session could not complete: ${errorMessage}`.slice(0, MAX_FAILURE_REPLY_CHARS);
-	return { errorMessage, replyText };
+	return { errorMessage, replyText: SURFACE_SESSION_FAILURE_WORDS };
 }
 
 export function createControlPlaneSessionCompletionPort(

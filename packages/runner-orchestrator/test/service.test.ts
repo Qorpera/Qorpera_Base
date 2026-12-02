@@ -9,6 +9,7 @@ import {
 	createDefaultSurfaceWorkerConfig,
 	runCloudRunnerOrchestratorService,
 } from "../src/service.ts";
+import { SurfaceSessionRefused } from "../src/surface-session-words.ts";
 
 const runnerId = "55555555-5555-4555-8555-555555555555";
 const logicalComputerId = "66666666-6666-4666-8666-666666666666";
@@ -483,6 +484,68 @@ describe("runner orchestrator service boundary", () => {
 		} finally {
 			await rm(dir, { recursive: true, force: true });
 		}
+	});
+
+	it("throws a refusal that names its reason when a session run is refused, and stays quiet for a lost lease", async () => {
+		const orchestratorId = "11111111-1111-4111-8111-111111111111";
+		const leaseToken = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+		let answer: Record<string, unknown> = {};
+		const fakeControl = new SupabaseCloudRunnerOrchestratorControlPlane(
+			"https://project.supabase.co",
+			"publishable-key",
+			orchestratorId,
+			"c".repeat(43),
+			vi.fn(async () => Response.json({ value: answer })) as typeof fetch,
+		);
+		const providerFetch = vi.fn();
+		const events: Record<string, unknown>[] = [];
+		const config = createDefaultSurfaceWorkerConfig(
+			{
+				controlPlane: fakeControl,
+				providerAdapter: new HttpCloudRunnerProviderAdapter(
+					"https://provider.example",
+					"managed",
+					"provider-token",
+					providerFetch as typeof fetch,
+				),
+				orchestratorId,
+			},
+			{ onEvent: (event) => events.push(event) },
+		);
+		const job = {
+			sessionId: runnerId,
+			surfaceId: logicalComputerId,
+			profileId: "88888888-8888-4888-8888-888888888888",
+			state: "queued" as const,
+			prompt: "Add a pricing page",
+			originKind: "member",
+			originRef: null,
+			repositoryKey: "surfaces/website",
+			leaseToken,
+			placement: { strategy: "reuse_machine" as const, machineId: runnerId, activeTurns: 0, targetDensity: 6 },
+		};
+		const dispatch = () => config.dispatchSessionTurn(job, runnerId, new AbortController().signal);
+
+		for (const reason of ["no_sponsor", "no_coding_executor", "session_turn_limit", "no_member", "repository_conflict"]) {
+			answer = { status: "unavailable", reason };
+			const refused = await dispatch().catch((error: unknown) => error);
+			expect(refused).toBeInstanceOf(SurfaceSessionRefused);
+			expect((refused as SurfaceSessionRefused).reason).toBe(reason);
+			expect((refused as SurfaceSessionRefused).message).toBe(`Surface session could not start (${reason})`);
+		}
+		answer = { status: "unavailable" };
+		expect(await dispatch().catch((error: unknown) => error)).toMatchObject({ reason: "unavailable" });
+
+		for (const reason of ["lease_lost", "surfaces_disabled"]) {
+			answer = { status: "unavailable", reason };
+			await expect(dispatch()).resolves.toBeUndefined();
+		}
+		answer = { status: "deferred", reason: "paused", retryAfterSeconds: 15 };
+		await expect(dispatch()).resolves.toBeUndefined();
+		expect(events).toEqual([
+			{ kind: "session_deferred", sessionId: runnerId, surfaceId: logicalComputerId, reason: "paused", retryAfterSeconds: 15 },
+		]);
+		expect(providerFetch).not.toHaveBeenCalled();
 	});
 
 	it("enriches fallback deliverSurfaceSession jobs with shared productFolderRoots", async () => {

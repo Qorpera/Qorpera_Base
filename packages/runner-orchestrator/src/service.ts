@@ -8,6 +8,7 @@ import { CloudRunnerOrchestrator, SupabaseCloudRunnerOrchestratorControlPlane } 
 import { RealtimeOrchestratorWake, type RealtimeOrchestratorWakeState } from "./orchestrator-wake.ts";
 import { CloudRunnerProviderRequestError, HttpCloudRunnerProviderAdapter } from "./provider-http.ts";
 import { createSurfaceExecutionHandlers, type SurfaceExecutionBridgePorts } from "./surface-execution-bridge.ts";
+import { SurfaceSessionRefused } from "./surface-session-words.ts";
 import { type SurfaceClaimLane, SurfaceWorkerLoop, type SurfaceWorkerLoopPorts } from "./surface-worker-loop.ts";
 
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
@@ -155,10 +156,7 @@ export function createDefaultSurfaceWorkerConfig(
 					if (enqueued.reason === "lease_lost" || enqueued.reason === "surfaces_disabled") {
 						return;
 					}
-					if (enqueued.reason === "no_sponsor") {
-						throw new Error("Connect an AI model account in Settings to run this Surface session.");
-					}
-					throw new Error(`Surface session could not start (${enqueued.reason})`);
+					throw new SurfaceSessionRefused(enqueued.reason);
 				}
 				if (typeof context.providerAdapter.deliverSurfaceSession === "function") {
 					let deliveryJob = job;
