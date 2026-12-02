@@ -178,6 +178,7 @@ export type CloudCompanyPathRpc =
 	| "qorpera_native_surface_report_progress"
 	| "qorpera_native_surface_read_session_turn"
 	| "qorpera_native_surface_read_session_change"
+	| "qorpera_native_surface_read_preview_change"
 	| "qorpera_native_surface_session_images"
 	| "qorpera_native_list_company_interfaces"
 	| "qorpera_native_surface_complete_turn"

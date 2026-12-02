@@ -14,8 +14,11 @@ import { CLOUD_RUNTIME_NATIVE_BINARY_SHA256 } from "../src/cloud-runtime-bundle.
 import * as runtimeBundle from "../src/cloud-runtime-bundle.ts";
 import { prepareSurfaceCodingWorkspace } from "../src/cloud-surface-coding-tools.ts";
 import {
+	completeSurfacePreviewBaseChanges,
 	completeSurfaceSessionOpenChanges,
+	createSurfaceFolderPreviewOverlay,
 	createSurfaceSessionOwnOverlay,
+	parseSurfacePreviewContext,
 	parseSurfaceSessionOpenChanges,
 	SURFACE_SESSION_CHANGE_PAGE_CHARS,
 	SURFACE_SESSION_CHANGES_LISTED,
@@ -33,7 +36,10 @@ function storedChange(path: string, content: string, base: string | null = null)
 	return JSON.stringify({ patchManifest: [{ op: "write_text", path, content }], baseFiles: { [path]: base } });
 }
 
-function pagesOf(stored: ReadonlyMap<string, string>): {
+function pagesOf(
+	stored: ReadonlyMap<string, string>,
+	builtOn: ReadonlyMap<string, readonly string[]> = new Map(),
+): {
 	readonly reader: SurfaceSessionChangePageReader;
 	readonly asked: { changeId: string; offset: number; limit: number }[];
 } {
@@ -59,7 +65,7 @@ function pagesOf(stored: ReadonlyMap<string, string>): {
 				status: "staged",
 				optionGroupKey: null,
 				optionGroupTitle: null,
-				previewBaseChangeIds: [],
+				previewBaseChangeIds: builtOn.get(request.changeId) ?? [],
 				nextChangeId: order[at + 1] ?? null,
 				totalChars: chars.length,
 				sha256: createHash("sha256").update(text).digest("hex"),
@@ -99,8 +105,18 @@ function pageText(index: number): string {
 	return `${head}${filler}\n${tail}`;
 }
 
-describe("an interface session reads its own waiting changes back", () => {
-	it("serves every waiting file through company_read when the turn read could only carry two of thirteen changes", async () => {
+interface StoredChange {
+	readonly changeId: string;
+	readonly stored: string;
+}
+
+describe("an interface session reads waiting changes back through company_read", () => {
+	async function turnThroughRuntime(turn: {
+		readonly sessionOpenChanges?: readonly unknown[];
+		readonly previewContext?: unknown;
+		readonly ownChanges?: readonly StoredChange[];
+		readonly previewChanges?: readonly StoredChange[];
+	}) {
 		const tempRoot = await mkdtemp(join(tmpdir(), "qorpera-surface-waiting-read-test-"));
 		const rpcFixture = fileURLToPath(new URL("./fixtures/codex-boundary-rpc-fixture.cjs", import.meta.url));
 		const binarySha256 = createHash("sha256")
@@ -182,43 +198,9 @@ describe("an interface session reads its own waiting changes back", () => {
 				causal: { rootId: randomUUID(), agentIds: [f.context.identity.staffAgentId] },
 			};
 
-			const waiting = Array.from({ length: WAITING_CHANGES }, (_, at) => {
-				const index = at + 1;
-				const path = pagePath(index);
-				return {
-					changeId: randomUUID(),
-					seq: index,
-					title: `Page ${index}`,
-					path,
-					stored: JSON.stringify({
-						patchManifest: [{ op: "write_text", path, content: pageText(index) }],
-						baseFiles: { [path]: null },
-					}),
-				};
-			});
-			const sessionOpenChanges = waiting.map((change) => {
-				const meta = {
-					changeId: change.changeId,
-					seq: change.seq,
-					title: change.title,
-					summary: "",
-					kind: "folder_patch",
-					status: "staged",
-					parentSha: null,
-					headSha: null,
-					affectedPaths: [change.path],
-					previewBaseChangeIds: [],
-					optionGroupKey: null,
-					optionGroupTitle: null,
-					actionKind: null,
-				};
-				return change.seq <= INLINE_CHANGES
-					? { ...meta, ...(JSON.parse(change.stored) as Record<string, unknown>) }
-					: { ...meta, truncated: true, pathsTruncated: false };
-			});
-
 			let nativeAdmission: Record<string, unknown> | undefined;
 			const changeReads: Record<string, unknown>[] = [];
+			const previewReads: Record<string, unknown>[] = [];
 			const completions: Record<string, unknown>[] = [];
 			const control = {
 				describeToolAuthority: vi.fn(async () => structuredClone(f.authority)),
@@ -339,23 +321,27 @@ describe("an interface session reads its own waiting changes back", () => {
 						baseSha: null,
 						branchHeadSha: null,
 						conflictPaths: [],
-						sessionOpenChanges,
+						sessionOpenChanges: turn.sessionOpenChanges ?? [],
+						...(turn.previewContext ? { previewContext: turn.previewContext } : {}),
 					};
 				}
-				if (method === "qorpera_native_surface_read_session_change") {
-					changeReads.push(args);
-					const change = waiting.find((item) => item.changeId === args.p_change_id);
-					if (!change) {
-						return {
-							schema: "qorpera.native-surface-session-change/v1",
-							changeId: args.p_change_id,
-							found: false,
-						};
-					}
+				if (
+					method === "qorpera_native_surface_read_session_change" ||
+					method === "qorpera_native_surface_read_preview_change"
+				) {
+					const own = method === "qorpera_native_surface_read_session_change";
+					(own ? changeReads : previewReads).push(args);
+					const schema = own
+						? "qorpera.native-surface-session-change/v1"
+						: "qorpera.native-surface-preview-change/v1";
+					const change = (own ? turn.ownChanges : turn.previewChanges)?.find(
+						(item) => item.changeId === args.p_change_id,
+					);
+					if (!change) return { schema, changeId: args.p_change_id, found: false };
 					const offset = args.p_offset as number;
 					const chars = Array.from(change.stored);
 					return {
-						schema: "qorpera.native-surface-session-change/v1",
+						schema,
 						changeId: change.changeId,
 						found: true,
 						totalChars: chars.length,
@@ -427,45 +413,146 @@ describe("an interface session reads its own waiting changes back", () => {
 			await runtime.execute(request, identityRoot, new AbortController().signal);
 
 			const evidence = JSON.parse(await readFile(evidencePath, "utf8")) as { outputs: { output: string }[] };
-			const [first, last, inline] = evidence.outputs.map((output) => {
-				const result = JSON.parse(output.output) as { content: { text: string } };
-				return JSON.parse(result.content.text) as Record<string, unknown>;
-			});
-			expect(first).toMatchObject({
-				path: "identity/pages/page-07.md",
-				kind: "file",
-				offset: 0,
-				totalBytes: 60_000,
-			});
-			expect(first?.text).toMatch(/^PAGE-07 START\n/);
-			expect(first?.nextOffset).toBe(first?.bytesRead);
-			expect(last).toMatchObject({ kind: "file", totalBytes: 60_000, nextOffset: null });
-			expect(last?.text).toMatch(/PAGE-07 END\n$/);
-			expect(inline).toMatchObject({ path: "identity/pages/page-01.md", kind: "file", totalBytes: 400 });
-
-			const cutChanges = waiting.slice(INLINE_CHANGES);
-			expect(changeReads).toEqual(
-				cutChanges.flatMap((change) =>
-					Array.from({ length: Math.ceil(Array.from(change.stored).length / PAGE_CHARS) }, (_, page) => ({
-						p_profile_id: f.context.identity.companyId,
-						p_session_id: sessionId,
-						p_lease_token: leaseToken,
-						p_change_id: change.changeId,
-						p_offset: page * PAGE_CHARS,
-						p_limit: PAGE_CHARS,
-					})),
-				),
-			);
-			expect(changeReads).toHaveLength(cutChanges.length + 1);
-
-			const brief = JSON.stringify(evidence);
-			expect(brief).toContain("already reflect this session's staged files");
-			expect(brief).not.toContain("could not be loaded");
-			expect(completions).toEqual([expect.objectContaining({ p_state: "ready" })]);
+			return {
+				reads: evidence.outputs.map((output) => {
+					const result = JSON.parse(output.output) as { content: { text: string } };
+					return JSON.parse(result.content.text) as Record<string, unknown>;
+				}),
+				brief: JSON.stringify(evidence),
+				changeReads,
+				previewReads,
+				completions,
+				readArgs: {
+					p_profile_id: f.context.identity.companyId,
+					p_session_id: sessionId,
+					p_lease_token: leaseToken,
+				},
+			};
 		} finally {
 			bundleSpy.mockRestore();
 			await rm(tempRoot, { recursive: true, force: true });
 		}
+	}
+
+	function thirteenPages() {
+		return Array.from({ length: WAITING_CHANGES }, (_, at) => {
+			const index = at + 1;
+			const path = pagePath(index);
+			return {
+				changeId: randomUUID(),
+				seq: index,
+				title: `Page ${index}`,
+				path,
+				stored: storedChange(path, pageText(index)),
+			};
+		});
+	}
+
+	function piecesOf(changes: readonly StoredChange[], readArgs: Record<string, unknown>) {
+		return changes.flatMap((change) =>
+			Array.from({ length: Math.ceil(Array.from(change.stored).length / PAGE_CHARS) }, (_, page) => ({
+				...readArgs,
+				p_change_id: change.changeId,
+				p_offset: page * PAGE_CHARS,
+				p_limit: PAGE_CHARS,
+			})),
+		);
+	}
+
+	it("serves every waiting file through company_read when the turn read could only carry two of thirteen changes", async () => {
+		const waiting = thirteenPages();
+		const turn = await turnThroughRuntime({
+			ownChanges: waiting,
+			sessionOpenChanges: waiting.map((change) => {
+				const meta = {
+					changeId: change.changeId,
+					seq: change.seq,
+					title: change.title,
+					summary: "",
+					kind: "folder_patch",
+					status: "staged",
+					parentSha: null,
+					headSha: null,
+					affectedPaths: [change.path],
+					previewBaseChangeIds: [],
+					optionGroupKey: null,
+					optionGroupTitle: null,
+					actionKind: null,
+				};
+				return change.seq <= INLINE_CHANGES
+					? { ...meta, ...(JSON.parse(change.stored) as Record<string, unknown>) }
+					: { ...meta, truncated: true, pathsTruncated: false };
+			}),
+		});
+		const [first, last, inline] = turn.reads;
+		expect(first).toMatchObject({
+			path: "identity/pages/page-07.md",
+			kind: "file",
+			offset: 0,
+			totalBytes: 60_000,
+		});
+		expect(first?.text).toMatch(/^PAGE-07 START\n/);
+		expect(first?.nextOffset).toBe(first?.bytesRead);
+		expect(last).toMatchObject({ kind: "file", totalBytes: 60_000, nextOffset: null });
+		expect(last?.text).toMatch(/PAGE-07 END\n$/);
+		expect(inline).toMatchObject({ path: "identity/pages/page-01.md", kind: "file", totalBytes: 400 });
+
+		const cutChanges = waiting.slice(INLINE_CHANGES);
+		expect(turn.changeReads).toEqual(piecesOf(cutChanges, turn.readArgs));
+		expect(turn.changeReads).toHaveLength(cutChanges.length + 1);
+		expect(turn.previewReads).toEqual([]);
+
+		expect(turn.brief).toContain("already reflect this session's staged files");
+		expect(turn.brief).not.toContain("could not be loaded");
+		expect(turn.completions).toEqual([expect.objectContaining({ p_state: "ready" })]);
+	});
+
+	it("serves the pages other sessions left waiting, as Preview shows them, when the turn read could only carry some of them", async () => {
+		const inPreview = thirteenPages();
+		const withoutSavedFiles = inPreview[2];
+		const turn = await turnThroughRuntime({
+			previewChanges: inPreview,
+			previewContext: {
+				previewBaseChanges: inPreview.map((change) => {
+					const meta = {
+						changeId: change.changeId,
+						title: change.title,
+						summary: "",
+						kind: "folder_patch",
+						parentSha: null,
+						headSha: null,
+						affectedPaths: [change.path],
+						previewBaseChangeIds: [],
+					};
+					const whole = JSON.parse(change.stored) as Record<string, unknown>;
+					if (change.seq <= INLINE_CHANGES) return { ...meta, ...whole };
+					if (change === withoutSavedFiles) return { ...meta, patchManifest: whole.patchManifest };
+					return change.seq === WAITING_CHANGES
+						? { ...meta, affectedPaths: [], truncated: true, pathsTruncated: true }
+						: { ...meta, truncated: true, pathsTruncated: false };
+				}),
+				previewReconciliations: [],
+			},
+		});
+		const [first, last, inline] = turn.reads;
+		expect(first).toMatchObject({
+			path: "identity/pages/page-07.md",
+			kind: "file",
+			offset: 0,
+			totalBytes: 60_000,
+		});
+		expect(first?.text).toMatch(/^PAGE-07 START\n/);
+		expect(last).toMatchObject({ kind: "file", totalBytes: 60_000, nextOffset: null });
+		expect(last?.text).toMatch(/PAGE-07 END\n$/);
+		expect(inline).toMatchObject({ path: "identity/pages/page-01.md", kind: "file", totalBytes: 400 });
+
+		expect(turn.previewReads).toEqual(piecesOf(inPreview.slice(INLINE_CHANGES), turn.readArgs));
+		expect(turn.changeReads).toEqual([]);
+
+		expect(turn.brief).toContain("already reflect this preview state");
+		expect(turn.brief).not.toContain("could not be loaded");
+		expect(turn.brief).not.toContain("not loaded this turn");
+		expect(turn.completions).toEqual([expect.objectContaining({ p_state: "ready" })]);
 	});
 });
 
@@ -721,7 +808,10 @@ describe("filling in the waiting changes a turn read had to cut", () => {
 describe("a session on a coding machine reads its own waiting changes back", () => {
 	const signal = new AbortController().signal;
 
-	async function sessionOn(sessionOpenChanges: ReturnType<typeof parseSurfaceSessionOpenChanges>) {
+	async function sessionOn(
+		sessionOpenChanges: ReturnType<typeof parseSurfaceSessionOpenChanges>,
+		previewBaseChanges: ReturnType<typeof parseSurfacePreviewContext>["previewBaseChanges"] = [],
+	) {
 		const folder = {
 			list: vi.fn(async () => ({ entries: [], asOfSeq: 1, next: null })),
 			readRange: vi.fn(),
@@ -744,6 +834,7 @@ describe("a session on a coding machine reads its own waiting changes back", () 
 				briefMarkdown: null,
 				fullPrompt: "Correct page seven, keep the rest as it is.",
 				sessionOpenChanges,
+				previewBaseChanges,
 				stageSurfacePatch: vi.fn(async () => ({ changeId: randomUUID(), seq: 1, openChangeCount: 1 })),
 			} as unknown as Parameters<typeof prepareSurfaceCodingWorkspace>[0]["surfaceSession"],
 			isClaudeTurn: false,
@@ -808,64 +899,317 @@ describe("a session on a coding machine reads its own waiting changes back", () 
 		expect(after.brief).toContain("already reflect this session's staged files above.\n");
 		expect(after.brief).not.toContain("not loaded this turn");
 	});
+
+	it("gets the pages other sessions left waiting once the cut ones are filled in, and no page of theirs before", async () => {
+		const stored = new Map<string, string>();
+		const listed = Array.from({ length: WAITING_CHANGES }, (_, at) => {
+			const index = at + 1;
+			const changeId = randomUUID();
+			stored.set(changeId, storedChange(pagePath(index), pageText(index)));
+			const cut = cutChange(
+				changeId,
+				index,
+				index === WAITING_CHANGES ? [] : [pagePath(index)],
+				index === WAITING_CHANGES,
+			);
+			return index <= INLINE_CHANGES
+				? { ...cut, truncated: false, ...(JSON.parse(stored.get(changeId) ?? "{}") as Record<string, unknown>) }
+				: cut;
+		});
+		const cut = parseSurfacePreviewContext({ previewBaseChanges: listed }).previewBaseChanges;
+
+		const before = await sessionOn([], cut);
+		expect(await before.read("surfaces/strategy/pages/page-07.md", 0)).toMatchObject({ kind: "absent" });
+		expect(await before.read("surfaces/strategy/pages/page-01.md", 0)).toMatchObject({ kind: "absent" });
+		expect(before.brief).toContain(
+			"Some of them could not be loaded this turn, so `company_read` and `company_list` under `surfaces/strategy/` show the saved files, not what the member sees in Preview.",
+		);
+		expect(before.brief.match(/Preview version not loaded this turn/g)).toHaveLength(11);
+
+		const after = await sessionOn([], await completeSurfacePreviewBaseChanges(cut, pagesOf(stored).reader, signal));
+		const first = await after.read("surfaces/strategy/pages/page-07.md", 0);
+		expect(first).toMatchObject({ kind: "file", offset: 0, totalBytes: 60_000 });
+		expect(first.text).toMatch(/^PAGE-07 START\n/);
+		for (let index = 1; index <= WAITING_CHANGES; index += 1) {
+			const page = await after.read(`surfaces/strategy/${pagePath(index)}`, 0);
+			expect(page.text, pagePath(index)).toMatch(new RegExp(`^PAGE-${String(index).padStart(2, "0")} START\n`));
+		}
+		expect(after.brief).toContain("already reflect this preview state.");
+		expect(after.brief).not.toContain("not loaded this turn");
+		expect(after.brief).not.toContain("could not be loaded");
+	});
+});
+
+describe("filling in the Preview changes of other sessions a turn read had to cut", () => {
+	const signal = new AbortController().signal;
+	const savedThen = "Prices\n\nBasic 100 kr\nPlus 200 kr\nPro 300 kr\n\nAll prices are made up.\n";
+	const savedNow = `${savedThen}Ask us for a yearly price.\n`;
+	const rewritten = savedThen.replace("Prices\n", "Our prices\n");
+
+	function listed(changeId: string, title: string, paths: readonly string[], rest: Record<string, unknown> = {}) {
+		return {
+			changeId,
+			title,
+			summary: "",
+			kind: "folder_patch",
+			parentSha: null,
+			headSha: null,
+			affectedPaths: [...paths],
+			previewBaseChangeIds: [],
+			...rest,
+		};
+	}
+
+	function previewOf(changes: ReturnType<typeof parseSurfacePreviewContext>["previewBaseChanges"]) {
+		return createSurfaceFolderPreviewOverlay({
+			folderRoot: "strategy",
+			previewBaseChanges: changes,
+			liveReader: {
+				readText: async (path) => (path === "strategy/pages/prices.md" ? { text: savedNow } : null),
+			},
+		});
+	}
+
+	function briefOf(
+		changes: ReturnType<typeof parseSurfacePreviewContext>["previewBaseChanges"],
+		status:
+			| { readonly status: "ready" | "conflicted" | "truncated"; readonly skippedPaths: readonly string[] }
+			| undefined,
+	) {
+		return buildSurfaceTurnBrief({
+			sessionId: randomUUID(),
+			surfaceSlug: "strategy",
+			surfaceTitle: "Strategy",
+			sourceKind: "folder",
+			briefMarkdown: null,
+			folderRoot: "strategy",
+			previewBaseChanges: changes,
+			previewOverlayStatus: status?.status ?? null,
+			previewSkippedPaths: status?.skippedPaths ?? null,
+		});
+	}
+
+	it("reads whole a change left as a title, one left as a name cut short, and one that came without its saved files", async () => {
+		const titleOnly = randomUUID();
+		const cutShort = randomUUID();
+		const withoutSaved = randomUUID();
+		const whole = randomUUID();
+		const code = randomUUID();
+		const stored = new Map([
+			[titleOnly, storedChange("pages/plan.md", `${"æ".repeat(SURFACE_SESSION_CHANGE_PAGE_CHARS)}🧘 planen`)],
+			[cutShort, storedChange("pages/team.md", "The team page")],
+			[withoutSaved, storedChange("pages/prices.md", rewritten, savedThen)],
+		]);
+		const pages = pagesOf(stored, new Map([[cutShort, [titleOnly]]]));
+		const before = parseSurfacePreviewContext({
+			previewBaseChanges: [
+				listed(titleOnly, "Waiting change 1", ["pages/plan.md"], { truncated: true, pathsTruncated: false }),
+				listed(cutShort, "Waiting cha", [], { truncated: true, pathsTruncated: true }),
+				listed(withoutSaved, "Waiting change 3", ["pages/prices.md"], {
+					patchManifest: [{ op: "write_text", path: "pages/prices.md", content: rewritten }],
+				}),
+				listed(whole, "A note", ["pages/note.md"], {
+					patchManifest: [{ op: "write_text", path: "pages/note.md", content: "A note" }],
+					baseFiles: null,
+				}),
+				{ ...listed(code, "A commit", ["index.html"], { truncated: true }), kind: "git_range" },
+			],
+		}).previewBaseChanges;
+
+		const cutPreview = previewOf(before);
+		expect(await cutPreview?.prepare(signal)).toEqual({ status: "truncated", skippedPaths: [] });
+		expect(await cutPreview?.lookup("strategy/pages/prices.md", signal)).toBeNull();
+
+		const after = await completeSurfacePreviewBaseChanges(before, pages.reader, signal);
+		expect([...new Set(pages.asked.map((page) => page.changeId))]).toEqual([titleOnly, cutShort, withoutSaved]);
+		expect(after.slice(3)).toEqual(before.slice(3));
+		expect(after[1]).toEqual({
+			changeId: cutShort,
+			title: "Waiting change 2",
+			summary: "Summary 2",
+			kind: "folder_patch",
+			parentSha: null,
+			headSha: null,
+			affectedPaths: ["pages/team.md"],
+			previewBaseChangeIds: [titleOnly],
+			patchManifest: [{ op: "write_text", path: "pages/team.md", content: "The team page" }],
+			baseFiles: { "pages/team.md": null },
+		});
+		expect(after[0]).toMatchObject({
+			title: "Waiting change 1",
+			affectedPaths: ["pages/plan.md"],
+			previewBaseChangeIds: [],
+		});
+		expect(after[2]).toMatchObject({ title: "Waiting change 3", baseFiles: { "pages/prices.md": savedThen } });
+		for (const change of after.slice(0, 3)) {
+			expect(change).not.toHaveProperty("truncated");
+			expect(change).not.toHaveProperty("pathsTruncated");
+			expect(change).not.toHaveProperty("baseFilesOmitted");
+		}
+
+		const preview = previewOf(after);
+		const status = await preview?.prepare(signal);
+		expect(status).toEqual({ status: "ready", skippedPaths: [] });
+		const read = async (path: string) => {
+			const found = await preview?.lookup(path, signal);
+			return found?.kind === "file" ? found.content : null;
+		};
+		expect(await read("strategy/pages/plan.md")).toBe(`${"æ".repeat(SURFACE_SESSION_CHANGE_PAGE_CHARS)}🧘 planen`);
+		expect(await read("strategy/pages/team.md")).toBe("The team page");
+		expect(await read("strategy/pages/prices.md")).toBe(`${rewritten}Ask us for a yearly price.\n`);
+		const brief = briefOf(after, status);
+		expect(brief).toContain("already reflect this preview state.");
+		expect(brief).not.toContain("not loaded this turn");
+	});
+
+	it("shows the page without the saved file's newer line when the change's saved files are missing, which is not what Preview shows", async () => {
+		const withoutSaved = parseSurfacePreviewContext({
+			previewBaseChanges: [
+				listed(randomUUID(), "Prices under a new heading", ["pages/prices.md"], {
+					patchManifest: [{ op: "write_text", path: "pages/prices.md", content: rewritten }],
+				}),
+			],
+		}).previewBaseChanges;
+		const found = await previewOf(withoutSaved)?.lookup("strategy/pages/prices.md", signal);
+		expect(found?.kind === "file" ? found.content : null).toBe(rewritten);
+	});
+
+	it("leaves a change cut, and tells the session which files are not what Preview shows, when its pieces cannot be read", async () => {
+		const failing = randomUUID();
+		const gone = randomUUID();
+		const fine = randomUUID();
+		const pages = pagesOf(new Map([[fine, storedChange("pages/fine.md", "Readable")]]));
+		const reader: SurfaceSessionChangePageReader = async (request, pageSignal) => {
+			if (request.changeId === failing) throw new Error("transport");
+			return pages.reader(request, pageSignal);
+		};
+		const before = parseSurfacePreviewContext({
+			previewBaseChanges: [
+				listed(failing, "Failing", ["pages/failing.md"], { truncated: true, pathsTruncated: false }),
+				listed(gone, "Gone", ["pages/gone.md"], { truncated: true, pathsTruncated: false }),
+				listed(fine, "Waiting change 1", ["pages/fine.md"], { truncated: true, pathsTruncated: false }),
+			],
+		}).previewBaseChanges;
+		const after = await completeSurfacePreviewBaseChanges(before, reader, signal);
+		expect(after.slice(0, 2)).toEqual(before.slice(0, 2));
+		expect(after[2]?.patchManifest).toEqual([{ op: "write_text", path: "pages/fine.md", content: "Readable" }]);
+
+		const status = await previewOf(after)?.prepare(signal);
+		expect(status).toEqual({
+			status: "ready",
+			skippedPaths: ["strategy/pages/failing.md", "strategy/pages/gone.md"],
+		});
+		const brief = briefOf(after, status);
+		expect(brief).toContain(
+			"Note: 2 preview-touched paths could not be loaded this turn and show the saved file instead (strategy/pages/failing.md, strategy/pages/gone.md). For those files you are not seeing what the member sees in Preview: do not recreate or guess their Preview content, and if the request depends on one of them, say in your reply which files you could not read.",
+		);
+		expect(brief.match(/Preview version not loaded this turn/g)).toHaveLength(2);
+		expect(brief).toContain("- 3. Waiting change 1 · paths: pages/fine.md · summary: Summary 1");
+
+		const pathless = parseSurfacePreviewContext({
+			previewBaseChanges: [
+				listed(failing, "Failing", [], { truncated: true, pathsTruncated: true }),
+				listed(fine, "Waiting change 1", ["pages/fine.md"], { truncated: true, pathsTruncated: false }),
+			],
+		}).previewBaseChanges;
+		const stillPathless = await completeSurfacePreviewBaseChanges(pathless, reader, signal);
+		const off = await previewOf(stillPathless)?.prepare(signal);
+		expect(off).toEqual({ status: "truncated", skippedPaths: [] });
+		expect(briefOf(stillPathless, off)).toContain(
+			"Some of them could not be loaded this turn, so `company_read` and `company_list` under `strategy/` show the saved files, not what the member sees in Preview. For those files you are not seeing what the member sees in Preview: do not recreate or guess",
+		);
+	});
+
+	it("keeps the list's twenty-first and later changes in the brief when they are not loaded", async () => {
+		const changes = parseSurfacePreviewContext({
+			previewBaseChanges: Array.from({ length: 24 }, (_, at) =>
+				at === 22
+					? listed(randomUUID(), "Not loaded", ["pages/late.md"], { truncated: true, pathsTruncated: false })
+					: listed(randomUUID(), `Loaded ${at + 1}`, [`pages/p${at + 1}.md`], {
+							patchManifest: [{ op: "write_text", path: `pages/p${at + 1}.md`, content: "x" }],
+							baseFiles: null,
+						}),
+			),
+		}).previewBaseChanges;
+		const brief = briefOf(changes, { status: "ready", skippedPaths: ["strategy/pages/late.md"] });
+		expect(brief).toContain("- 23. Not loaded · paths: pages/late.md · Preview version not loaded this turn");
+		expect(brief).toContain("- ...and 3 more active preview changes");
+		expect(brief).not.toContain("Loaded 21");
+	});
+
+	it("stops with the turn when the turn is stopped while pieces are being read", async () => {
+		const stopped = new AbortController();
+		const reader: SurfaceSessionChangePageReader = async () => {
+			stopped.abort();
+			throw stopped.signal.reason;
+		};
+		await expect(
+			completeSurfacePreviewBaseChanges(
+				parseSurfacePreviewContext({
+					previewBaseChanges: [listed(randomUUID(), "Cut", ["a.md"], { truncated: true })],
+				}).previewBaseChanges,
+				reader,
+				stopped.signal,
+			),
+		).rejects.toBe(stopped.signal.reason);
+	});
 });
 
 describe("the waiting change's read from the run's host", () => {
-	it("reaches SQL through the real path control and the native host's entry point, and its largest piece fits one answer", async () => {
-		const origin = "https://project.supabase.example";
-		const publishableKey = "sb_publishable_waitingRead0123456789";
-		const leaseToken = "L".repeat(43);
-		const sent: { url: string; body: Record<string, unknown> }[] = [];
-		const changeId = randomUUID();
-		const largest = "🧘".repeat(SURFACE_SESSION_CHANGE_PAGE_CHARS);
-		const dispatch = new NativeHostDispatch({
-			supabaseUrl: origin,
-			identity: { computeIdentityId: randomUUID(), credential: "I".repeat(43), publishableKey },
-			fetch: async (input, init) => {
-				sent.push({ url: String(input), body: JSON.parse(String(init?.body)) as Record<string, unknown> });
-				return Response.json({
-					schema: "qorpera.native-surface-session-change/v1",
-					changeId,
-					found: true,
-					totalChars: 3 * SURFACE_SESSION_CHANGE_PAGE_CHARS,
-					sha256: "a".repeat(64),
-					offset: 0,
-					text: largest,
-				});
-			},
-		});
-		const { binding } = nativeToolAuthorityFixture();
-		dispatch.begin(binding.jobId, { leaseToken, publishableKey });
-		const paths = new HttpCloudCompanyPathControl({
-			supabaseUrl: origin,
-			serviceRoleKey: publishableKey,
-			fetch: dispatch.fetch,
-		});
-		const args = {
-			p_profile_id: randomUUID(),
-			p_session_id: randomUUID(),
-			p_lease_token: randomUUID(),
-			p_change_id: changeId,
-			p_offset: 0,
-			p_limit: SURFACE_SESSION_CHANGE_PAGE_CHARS,
-		};
-		const answer = (await paths.call(
-			"qorpera_native_surface_read_session_change",
-			args,
-			AbortSignal.timeout(5_000),
-		)) as Record<string, unknown>;
-		expect(answer.text).toBe(largest);
-		expect(NATIVE_HOST_CALLS.get("qorpera_native_surface_read_session_change")).toBe("standard");
-		expect(sent).toEqual([
-			{
-				url: `${origin}/rest/v1/rpc/qorpera_native_host_call`,
-				body: {
-					p_job_id: binding.jobId,
-					p_job_lease_token: leaseToken,
-					p_name: "qorpera_native_surface_read_session_change",
-					p_args: args,
+	it.each(["qorpera_native_surface_read_session_change", "qorpera_native_surface_read_preview_change"] as const)(
+		"%s reaches SQL through the real path control and the native host's entry point, and its largest piece fits one answer",
+		async (call) => {
+			const origin = "https://project.supabase.example";
+			const publishableKey = "sb_publishable_waitingRead0123456789";
+			const leaseToken = "L".repeat(43);
+			const sent: { url: string; body: Record<string, unknown> }[] = [];
+			const changeId = randomUUID();
+			const largest = "🧘".repeat(SURFACE_SESSION_CHANGE_PAGE_CHARS);
+			const dispatch = new NativeHostDispatch({
+				supabaseUrl: origin,
+				identity: { computeIdentityId: randomUUID(), credential: "I".repeat(43), publishableKey },
+				fetch: async (input, init) => {
+					sent.push({ url: String(input), body: JSON.parse(String(init?.body)) as Record<string, unknown> });
+					return Response.json({
+						schema: "qorpera.native-surface-session-change/v1",
+						changeId,
+						found: true,
+						totalChars: 3 * SURFACE_SESSION_CHANGE_PAGE_CHARS,
+						sha256: "a".repeat(64),
+						offset: 0,
+						text: largest,
+					});
 				},
-			},
-		]);
-	});
+			});
+			const { binding } = nativeToolAuthorityFixture();
+			dispatch.begin(binding.jobId, { leaseToken, publishableKey });
+			const paths = new HttpCloudCompanyPathControl({
+				supabaseUrl: origin,
+				serviceRoleKey: publishableKey,
+				fetch: dispatch.fetch,
+			});
+			const args = {
+				p_profile_id: randomUUID(),
+				p_session_id: randomUUID(),
+				p_lease_token: randomUUID(),
+				p_change_id: changeId,
+				p_offset: 0,
+				p_limit: SURFACE_SESSION_CHANGE_PAGE_CHARS,
+			};
+			const answer = (await paths.call(call, args, AbortSignal.timeout(5_000))) as Record<string, unknown>;
+			expect(answer.text).toBe(largest);
+			expect(NATIVE_HOST_CALLS.get(call)).toBe("standard");
+			expect(sent).toEqual([
+				{
+					url: `${origin}/rest/v1/rpc/qorpera_native_host_call`,
+					body: {
+						p_job_id: binding.jobId,
+						p_job_lease_token: leaseToken,
+						p_name: call,
+						p_args: args,
+					},
+				},
+			]);
+		},
+	);
 });
