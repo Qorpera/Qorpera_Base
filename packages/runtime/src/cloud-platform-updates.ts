@@ -678,6 +678,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		title: "Outbound phone calls with live transcript",
 		text: "Your agents can now place outbound phone calls to businesses and consenting people using place_phone_call (and check live status or transcripts with read_phone_call). Every call asks the member to confirm on a phone call card first (and accept calling terms once before the first call). During a call, members watch the live transcript, answer timed questions or approve context to share mid-call, transfer the call to their own phone (saved in Account settings), or hang up, and play back or export the recording and transcript afterwards.",
 	},
+	{
+		id: "session-questions-button-answers",
+		kind: "behaviour",
+		date: "2026-12-02",
+		title: "A session's question: answers as short as a button",
+		text: "When a session in an interface asks a founder a question, the founder now sees one card: the question, with its answers under it as a few buttons side by side. So a session writes each answer as the words on a button: four words at most, at most four answers, the one it would pick first. What each choice means and what it costs is said in the question itself, with the choices named A, B, C. An answer over 40 characters is refused, and the session is told how to shorten it. A click reaches the session as that answer's own words beside its question. When you answer a session's question for the founder, name the choice the same way.",
+	},
 ]);
 
 export const REFLECTION_DECISIONS = ["use", "later", "not", "reviewed"] as const;

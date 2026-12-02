@@ -111,6 +111,9 @@ import {
 	createCodingPublishArtifactTool,
 	createCodingRecordChangeTool,
 	createCodingReportProgressTool,
+	parseSurfaceAskOptions,
+	SURFACE_ASK_OPTIONS_SCHEMA,
+	surfaceAskButtonRules,
 } from "./cloud-surface-tools.ts";
 import {
 	buildCompanyInterfacesSection,
@@ -1211,19 +1214,24 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 						};
 					},
 				};
+		const askOptionsWords = surfaceSession ? "options" : "up to six short options";
 		const ask: CloudNativeTool = {
 			name: "coding_ask" satisfies CloudRuntimeToolOperation,
 			source: "worker",
-			description: isSurfaceWorkspace
-				? "End the turn ONLY on a genuine hard blocker you cannot resolve or stage as a visual Preview variant. Give the exact question and, when there are natural choices, up to six short options. The session pauses and escalates to the Co-Founder (members are not badged directly on the Surface rail); your next turn continues when steered. Never use coding_ask for taste preferences or a completed report or no-change answer (call coding_finish instead), and never mention internal Qorpera tools, harnesses, or staging mechanics in the question."
-				: "End the turn with a blocker question to the dispatching agent (never directly to a human). Give the exact question and, when there are natural choices, up to six short options. The session pauses until the dispatching agent follows up; your next turn continues from their follow-up. Use it only for genuine blockers or decisions that change scope or behaviour — never for things you can find out in the repository, never to hand off a read-only or no-change report (when HEAD still equals the session's baseSha, use coding_finish with that headSha instead), and never mention internal Qorpera tools, harnesses, or landing mechanics in the question.",
+			description: `${
+				isSurfaceWorkspace
+					? `End the turn ONLY on a genuine hard blocker you cannot resolve or stage as a visual Preview variant. Give the exact question and, when there are natural choices, ${askOptionsWords}. The session pauses and escalates to the Co-Founder (members are not badged directly on the Surface rail); your next turn continues when steered. Never use coding_ask for taste preferences or a completed report or no-change answer (call coding_finish instead), and never mention internal Qorpera tools, harnesses, or staging mechanics in the question.`
+					: `End the turn with a blocker question to the dispatching agent (never directly to a human). Give the exact question and, when there are natural choices, ${askOptionsWords}. The session pauses until the dispatching agent follows up; your next turn continues from their follow-up. Use it only for genuine blockers or decisions that change scope or behaviour — never for things you can find out in the repository, never to hand off a read-only or no-change report (when HEAD still equals the session's baseSha, use coding_finish with that headSha instead), and never mention internal Qorpera tools, harnesses, or landing mechanics in the question.`
+			}${surfaceSession ? ` ${surfaceAskButtonRules("question")}` : ""}`,
 			inputSchema: {
 				type: "object",
 				properties: {
 					operationKey: { type: "string", pattern: OPERATION_KEY.source },
 					summary: { type: "string", minLength: 1, maxLength: 4000 },
 					question: { type: "string", minLength: 1, maxLength: 1000 },
-					options: { type: "array", items: { type: "string", minLength: 1, maxLength: 120 }, maxItems: 6 },
+					options: surfaceSession
+						? SURFACE_ASK_OPTIONS_SCHEMA
+						: { type: "array", items: { type: "string", minLength: 1, maxLength: 120 }, maxItems: 6 },
 				},
 				required: ["operationKey", "summary", "question"],
 				additionalProperties: false,
@@ -1241,12 +1249,18 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 					typeof input.question !== "string" ||
 					!input.question.trim() ||
 					Buffer.byteLength(input.question) > 1000 ||
-					!Array.isArray(options) ||
-					options.length > 6 ||
-					options.some((o) => typeof o !== "string" || !o.trim() || Buffer.byteLength(o) > 120)
+					(!surfaceSession &&
+						(!Array.isArray(options) ||
+							options.length > 6 ||
+							options.some((o) => typeof o !== "string" || !o.trim() || Buffer.byteLength(o) > 120)))
 				)
 					throw new Error("Invalid coding question");
-				return { operationKey: input.operationKey, summary: input.summary, question: input.question, options };
+				return {
+					operationKey: input.operationKey,
+					summary: input.summary,
+					question: input.question,
+					options: surfaceSession ? parseSurfaceAskOptions(input.options, "question") : options,
+				};
 			},
 			execute: async (value, toolContext) => {
 				const input = ask.parseArguments(value) as Record<string, JsonValue>;

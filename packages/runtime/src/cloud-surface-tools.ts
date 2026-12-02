@@ -1642,6 +1642,38 @@ export function createSteerSurfaceSessionTool(port: {
 	};
 }
 
+export const SURFACE_ASK_MAX_OPTIONS = 4;
+export const SURFACE_ASK_OPTION_MAX_CHARS = 40;
+
+export function surfaceAskButtonRules(questionField: "text" | "question"): string {
+	return `A founder who opens the session sees one card: ${questionField}, with the options under it as buttons side by side. Each option is only the words on a button: four words at most, about 28 characters (over ${SURFACE_ASK_OPTION_MAX_CHARS} is refused), at most ${SURFACE_ASK_MAX_OPTIONS} options, the one you would pick first. Everything they need to choose goes in ${questionField}: what each choice means and what it costs, the choices named A, B, C when there are several. An option never repeats a sentence from ${questionField}. A click comes back to you as that option's own words beside your question, so each option still names its choice. An open question takes no options: the founder types the answer, as they can to any question.`;
+}
+
+export const SURFACE_ASK_OPTIONS_SCHEMA = {
+	type: "array",
+	maxItems: SURFACE_ASK_MAX_OPTIONS,
+	items: { type: "string", minLength: 1, maxLength: SURFACE_ASK_OPTION_MAX_CHARS },
+	description: `Button labels under the question, side by side: each four words at most, about 28 characters and never over ${SURFACE_ASK_OPTION_MAX_CHARS}; at most ${SURFACE_ASK_MAX_OPTIONS}; the one you would pick first. Leave out for an open question.`,
+} as const;
+
+export function parseSurfaceAskOptions(value: unknown, questionField: "text" | "question"): string[] {
+	if (value === undefined) return [];
+	if (!Array.isArray(value) || value.length > SURFACE_ASK_MAX_OPTIONS) {
+		throw new CloudToolArgumentRefusal(
+			`options must be an array of at most ${SURFACE_ASK_MAX_OPTIONS} strings, each the words on one button: name the choices A, B, C in ${questionField} and offer fewer, or leave options out and ask an open question`,
+		);
+	}
+	return value.map((entry) => {
+		const label = typeof entry === "string" ? entry.trim() : "";
+		if (!label || label.length > SURFACE_ASK_OPTION_MAX_CHARS) {
+			throw new CloudToolArgumentRefusal(
+				`Each option is the words on a button: 1..${SURFACE_ASK_OPTION_MAX_CHARS} characters, four words at most. Say what each choice means and costs in ${questionField}, naming the choices A, B, C, and keep each option to its choice's short name`,
+			);
+		}
+		return label;
+	});
+}
+
 export interface SurfaceLayoutStaging {
 	readonly folderRoot: string;
 	readonly waitingOps: readonly StudioPatchOp[] | null;
