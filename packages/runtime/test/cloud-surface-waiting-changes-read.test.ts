@@ -1139,7 +1139,7 @@ describe("filling in the Preview changes of other sessions a turn read had to cu
 		const own = randomUUID();
 		const large = randomUUID();
 		const small = randomUUID();
-		const stored = new Map([
+		const stored = new Map<string, string>([
 			[own, storedChange("pages/own.md", "Own page")],
 			[large, storedChange("pages/large.md", "L".repeat(400))],
 			[small, storedChange("pages/small.md", "Small")],
