@@ -26,7 +26,10 @@ import {
 	parseSurfaceWorkspace,
 	STUDIO_BINARY_MAX_BYTES,
 	STUDIO_BINARY_MEDIA_TYPES,
+	SURFACE_MAX_CHANGE_PATH_CHARS,
+	SURFACE_MAX_CHANGE_PATHS,
 	SURFACE_MAX_OPTION_GROUP_TITLE_CHARS,
+	surfaceChangePaths,
 } from "../src/surfaces.ts";
 
 describe("surfaces contracts", () => {
@@ -604,6 +607,67 @@ describe("surfaces contracts", () => {
 				closedAt: null,
 			}),
 		).toThrow("session.changes[0].previewBaseChangeIds[0]");
+	});
+
+	it("cuts a change's path list to exactly what a session's reader takes", () => {
+		const now = "2026-12-02T04:00:00Z";
+		const surfaceId = randomUUID();
+		const sessionId = randomUUID();
+		const session = (affectedPaths: readonly string[]) => ({
+			id: sessionId,
+			surfaceId,
+			workerId: null,
+			title: "Many files",
+			prompt: "Change many files",
+			state: "ready",
+			originKind: "member",
+			originLabel: null,
+			explorationId: null,
+			explorationVariantLabel: null,
+			hasActiveChat: false,
+			question: null,
+			changes: [
+				{
+					id: randomUUID(),
+					sessionId,
+					surfaceId,
+					seq: 1,
+					title: "Many files",
+					summary: "",
+					kind: "git_range",
+					status: "staged",
+					parentSha: "a".repeat(40),
+					headSha: "b".repeat(40),
+					dependsOnChangeIds: [],
+					affectedPaths,
+					diffStats: { filesChanged: 900, additions: 42, deletions: 7 },
+					conflictPaths: null,
+					landedChangeNumber: null,
+					canUndo: false,
+					createdAt: now,
+					resolvedAt: null,
+				},
+			],
+			messages: [],
+			createdAt: now,
+			updatedAt: now,
+			closedAt: null,
+		});
+		const changed = Array.from(
+			{ length: SURFACE_MAX_CHANGE_PATHS + 7 },
+			(_, index) => `${index}/${"é".repeat(SURFACE_MAX_CHANGE_PATH_CHARS + 90)}`,
+		);
+		const cut = surfaceChangePaths(changed);
+		expect(cut).toHaveLength(SURFACE_MAX_CHANGE_PATHS);
+		expect(cut.every((path) => path.length === SURFACE_MAX_CHANGE_PATH_CHARS)).toBe(true);
+		expect(cut[0]).toBe(changed[0]?.slice(0, SURFACE_MAX_CHANGE_PATH_CHARS));
+		expect(parseSurfaceSession(session(cut)).changes[0]?.affectedPaths).toEqual(cut);
+		expect(() => parseSurfaceSession(session(changed))).toThrow("session.changes[0].affectedPaths");
+
+		const split = `${"a".repeat(SURFACE_MAX_CHANGE_PATH_CHARS - 1)}\u{1F600}`;
+		expect(surfaceChangePaths([split])).toEqual(["a".repeat(SURFACE_MAX_CHANGE_PATH_CHARS - 1)]);
+		expect(surfaceChangePaths([split.slice(1)])).toEqual([split.slice(1)]);
+		expect(surfaceChangePaths(["src/app.ts"])).toEqual(["src/app.ts"]);
 	});
 
 	it("parses optional optionGroupKey and optionGroupTitle on surface changes and rejects invalid slugs", () => {
