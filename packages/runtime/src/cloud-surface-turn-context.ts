@@ -600,8 +600,21 @@ function firstCharacters(text: string, limit: number): string {
 const SURFACE_REQUEST_HEADING = "## Full Surface Request\n";
 const SURFACE_REQUEST_START_CHARS = 4_000;
 const SURFACE_REQUEST_MIN_BYTES = 8 * 1024;
-const SURFACE_MESSAGE_START = /\n\n(?=[^\n]{1,80}:\n|## )/;
+const SURFACE_CONVERSATION_FIRST_SPEAKER =
+	/\n\n## The conversation since this request\n[^\n]*(?:\n\([^\n]*\))?\n\n([^\n]{1,80}):\n/;
+const SURFACE_OPEN_QUESTION_HEADING = "## Your open question\n";
 const SURFACE_MESSAGE_SCAN_CHARS = 4_100;
+const SURFACE_FINISH_TOOLS = ["coding_finish", "mcp__qorpera__coding_finish"];
+
+export function rewriteSurfaceReplyMentions(text: string, finishTool: string): string {
+	return text.replaceAll("surface_reply", finishTool).replaceAll("surface_ask", finishTool.replace("finish", "ask"));
+}
+
+function surfaceMessageStart(text: string): RegExp {
+	const speakers = ["You", "A teammate", SURFACE_CONVERSATION_FIRST_SPEAKER.exec(text)?.[1] ?? "You"];
+	const names = [...new Set(speakers)].map((name) => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+	return new RegExp(`\\n\\n(?=(?:${names}):\\n|${SURFACE_OPEN_QUESTION_HEADING})`);
+}
 
 function startAndNewestCharacters(text: string, limit: number, maxBytes = Number.POSITIVE_INFINITY): string {
 	if (text.length <= limit && Buffer.byteLength(text) <= maxBytes) return text;
@@ -629,11 +642,14 @@ function startAndNewestCharacters(text: string, limit: number, maxBytes = Number
 		newestBytes += bytes;
 		newest += 1;
 	}
-	let kept = characters.slice(characters.length - newest).join("");
-	const message = SURFACE_MESSAGE_START.exec(kept.slice(0, SURFACE_MESSAGE_SCAN_CHARS));
-	if (message) {
-		newest -= Array.from(kept.slice(0, message.index + 2)).length;
-		kept = kept.slice(message.index + 2);
+	const cut = characters.length - newest;
+	let kept = characters.slice(cut).join("");
+	const lead = characters.slice(Math.max(start, cut - 2), cut).join("");
+	const message = surfaceMessageStart(text).exec(`${lead}${kept.slice(0, SURFACE_MESSAGE_SCAN_CHARS)}`);
+	const skipped = message ? message.index + 2 - lead.length : 0;
+	if (skipped > 0) {
+		newest -= Array.from(kept.slice(0, skipped)).length;
+		kept = kept.slice(skipped);
 	}
 	return `${characters.slice(0, start).join("")}${leftOut(characters.length - start - newest)}${kept}`;
 }
@@ -642,15 +658,23 @@ export function surfaceTurnBriefWithin(brief: string, fullPrompt: string | null 
 	const over = Buffer.byteLength(brief) - maxBytes;
 	const request = fullPrompt?.trim();
 	if (over <= 0 || !request) return brief;
-	const shown = `${SURFACE_REQUEST_HEADING}${startAndNewestCharacters(request, SURFACE_MAX_PROMPT_CHARS)}`;
-	const at = brief.indexOf(shown);
-	if (at === -1) return brief;
-	const room = Math.max(
-		SURFACE_REQUEST_MIN_BYTES,
-		Buffer.byteLength(shown) - Buffer.byteLength(SURFACE_REQUEST_HEADING) - over,
+	const whole = startAndNewestCharacters(request, SURFACE_MAX_PROMPT_CHARS);
+	const asWritten = [(text: string) => text].concat(
+		SURFACE_FINISH_TOOLS.map((tool) => (text: string) => rewriteSurfaceReplyMentions(text, tool)),
 	);
-	const smaller = `${SURFACE_REQUEST_HEADING}${startAndNewestCharacters(request, SURFACE_MAX_PROMPT_CHARS, room)}`;
-	return `${brief.slice(0, at)}${smaller}${brief.slice(at + shown.length)}`;
+	for (const written of asWritten) {
+		const shown = `${SURFACE_REQUEST_HEADING}${written(whole)}`;
+		const at = brief.indexOf(shown);
+		if (at === -1) continue;
+		const longer = Math.max(0, Buffer.byteLength(written(request)) - Buffer.byteLength(request));
+		const room = Math.max(
+			SURFACE_REQUEST_MIN_BYTES,
+			Buffer.byteLength(shown) - Buffer.byteLength(SURFACE_REQUEST_HEADING) - over - longer,
+		);
+		const smaller = written(startAndNewestCharacters(request, SURFACE_MAX_PROMPT_CHARS, room));
+		return `${brief.slice(0, at)}${SURFACE_REQUEST_HEADING}${smaller}${brief.slice(at + shown.length)}`;
+	}
+	return brief;
 }
 
 export function parseSurfaceWholeTurnInput(raw: unknown): SurfaceWholeTurnInput | null {
