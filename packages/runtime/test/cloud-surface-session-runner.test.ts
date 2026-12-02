@@ -9,10 +9,12 @@ import { CloudPictureChannel } from "../src/cloud-picture-channel.ts";
 import {
 	createControlPlaneSessionCompletionPort,
 	createControlPlaneSessionLeaseRenewalPort,
+	createSurfaceSessionProviderHook,
 	loadSurfaceIdentityContext,
 	loadSurfaceSharedAssets,
 	runSurfaceSessionTurn,
 	type SurfaceFolderTextReader,
+	type SurfaceSessionProviderHookFailure,
 } from "../src/cloud-surface-session-runner.ts";
 import { SURFACE_SESSION_CLOSING, SURFACE_SESSION_REVIEW } from "../src/cloud-surface-turn-context.ts";
 import { folderWriterFixture } from "./fixtures/folder-writer-fixture.ts";
@@ -548,17 +550,68 @@ describe("cloud surface session runner", () => {
 
 		expect(result.state).toBe("failed");
 		expect(result.error).toContain("Coding VM disconnected mid-build");
+		expect(result.replyText).toBe("The assistant stopped before it finished. Reply to try again.");
 		expect(completeSessionTurn).toHaveBeenCalledWith(
 			expect.objectContaining({
 				sessionId,
 				state: "failed",
-				replyText: "The surface session could not complete: Coding VM disconnected mid-build",
+				replyText: "The assistant stopped before it finished. Reply to try again.",
 				question: null,
 				notePaths: null,
 				branchHeadSha: null,
 			}),
 			expect.any(AbortSignal),
 		);
+	});
+
+	it("replies to a failed turn with one plain sentence and keeps the raw error and its code for the error report", async () => {
+		const words = "The assistant stopped before it finished. Reply to try again.";
+		const raw = "bridge request failed (HTTP 502) [code=NATIVE_PROVIDER_UNAVAILABLE]";
+		const thrown = new Error(raw);
+		const sessionId = randomUUID();
+		const surfaceId = randomUUID();
+		const profileId = randomUUID();
+		const job = { sessionId, surfaceId, profileId, prompt: "Update pricing.", repositoryKey: "surfaces/website" };
+		const completeSessionTurn = vi.fn().mockResolvedValue(undefined);
+		const reported: SurfaceSessionProviderHookFailure[] = [];
+
+		const failedTurn = await createSurfaceSessionProviderHook({
+			resolveRunnerPorts: () => ({
+				surfaceTools: { recordChange: vi.fn() },
+				completeSessionTurn,
+				async executeCodeRepoTurn() {
+					throw thrown;
+				},
+			}),
+			onError: (failure) => {
+				reported.push(failure);
+			},
+		}).runDeliveredSession(job, "machine-1");
+
+		expect(failedTurn.state).toBe("failed");
+		expect(failedTurn.replyText).toBe(words);
+		expect(failedTurn.error).toBe(raw);
+		expect(failedTurn.cause).toBe(thrown);
+		expect(completeSessionTurn).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({ sessionId, state: "failed", replyText: words }),
+			expect.any(AbortSignal),
+		);
+
+		const neverRan = await createSurfaceSessionProviderHook({
+			resolveRunnerPorts: () => {
+				throw thrown;
+			},
+			onError: (failure) => {
+				reported.push(failure);
+			},
+		}).runDeliveredSession(job, "machine-2");
+
+		expect(neverRan.replyText).toBe(words);
+		expect(neverRan.error).toBe(raw);
+		expect(reported).toEqual([
+			{ sessionId, surfaceId, companyId: profileId, machineId: "machine-1", error: raw },
+			{ sessionId, surfaceId, companyId: profileId, machineId: "machine-2", error: raw },
+		]);
 	});
 
 	it("bridges completeSessionTurn onto qorpera_native_surface_complete_turn via createControlPlaneSessionCompletionPort", async () => {

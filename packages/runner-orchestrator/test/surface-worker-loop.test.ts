@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { SupabaseCloudRunnerOrchestratorControlPlane } from "../src/orchestrator.ts";
 import { createSurfaceWorkerLoop, runCloudRunnerOrchestratorService } from "../src/service.ts";
+import { SurfaceSessionRefused } from "../src/surface-session-words.ts";
 import {
 	type ClaimedSurfaceJobs,
 	type ClaimedSurfaceMergeJob,
@@ -250,7 +251,7 @@ describe("SurfaceWorkerLoop horizontal scaling and drain", () => {
 			expect.any(AbortSignal),
 		);
 		expect(reportSessionFailure).toHaveBeenCalledWith(
-			{ sessionId, leaseToken: sessionLease, errorDetail: "provider rejected turn" },
+			{ sessionId, leaseToken: sessionLease, errorDetail: "The assistant could not start. Reply to try again." },
 			expect.any(AbortSignal),
 		);
 
@@ -967,6 +968,103 @@ describe("SupabaseCloudRunnerOrchestratorControlPlane surface actions and servic
 		await expect(
 			makePlane({ sponsor: { sponsorBindingId: randomUUID(), sponsorVersion: 0 } }).claimSurfaceJobs(4),
 		).rejects.toThrow("sponsor version");
+	});
+
+	it("leaves plain words on a session whose turn could not start and keeps the raw text in the log", async () => {
+		const neutral = "The assistant could not start. Reply to try again.";
+		const ownWords: Readonly<Record<string, string>> = {
+			no_sponsor: "Connect an AI model account in Settings to run this Surface session.",
+			no_coding_executor:
+				"No coding machine can run the coding model this work uses right now, so the assistant could not start. Reply to try again later, or start again with another model chosen under Coding & working in Settings.",
+			session_turn_limit:
+				"The assistant has taken as many turns here as it can, so it could not start another. To continue, start a new track or session.",
+			no_member:
+				"The person who asked for this is no longer a member of the company, so the assistant could not start. Write here yourself to continue.",
+		};
+		const otherReasons = [
+			"no_cofounder",
+			"no_substrate",
+			"surface_missing",
+			"invalid_repository",
+			"repository_conflict",
+			"repository_disabled",
+			"session_unavailable",
+			"unavailable",
+			"a_reason_added_later",
+			"constructor",
+		];
+		const thrown: readonly unknown[] = [
+			new Error(
+				'Runner orchestrator request failed (500): duplicate key value violates unique constraint "qorpera_runtime_workers_pkey" [code=NATIVE_CONTROL_REFUSED]',
+			),
+			new Error("Surface session dispatch is not configured for provider managed"),
+			new Error(""),
+			"fetch failed",
+			null,
+		];
+		const cases: readonly { readonly error: unknown; readonly words: string; readonly reason?: string }[] = [
+			...Object.entries(ownWords).map(([reason, words]) => ({
+				error: new SurfaceSessionRefused(reason),
+				words,
+				reason,
+			})),
+			...otherReasons.map((reason) => ({ error: new SurfaceSessionRefused(reason), words: neutral, reason })),
+			...thrown.map((error) => ({ error, words: neutral })),
+		];
+
+		for (const { error, words, reason } of cases) {
+			const sessionId = randomUUID();
+			const leaseToken = randomUUID();
+			const events: Record<string, unknown>[] = [];
+			const reportSessionFailure = vi.fn().mockResolvedValue(undefined);
+			const loop = new SurfaceWorkerLoop({
+				claimPendingJobs: vi.fn().mockResolvedValue({
+					sessions: [
+						{
+							sessionId,
+							surfaceId: randomUUID(),
+							profileId: randomUUID(),
+							state: "queued",
+							prompt: "Update homepage",
+							originKind: "member",
+							originRef: null,
+							repositoryKey: "surfaces/website",
+							leaseToken,
+							placement: {
+								strategy: "reuse_machine",
+								machineId: randomUUID(),
+								activeTurns: 0,
+								targetDensity: 6,
+							},
+						},
+					],
+					previews: [],
+					merges: [],
+					publishes: [],
+				}),
+				dispatchSessionTurn: vi.fn().mockRejectedValue(error),
+				runPreviewJob: vi.fn(),
+				reportSessionFailure,
+				onEvent: (event) => events.push(event),
+			});
+
+			await loop.tick(new AbortController().signal);
+			await loop.drain();
+
+			expect(reportSessionFailure).toHaveBeenCalledExactlyOnceWith(
+				{ sessionId, leaseToken, errorDetail: words },
+				expect.any(AbortSignal),
+			);
+			expect(words).not.toMatch(/[_[\]()]|code=|\d/);
+			const raw = error instanceof Error ? error.message : String(error);
+			expect(events).toContainEqual({
+				kind: "session_failed",
+				sessionId,
+				...(reason !== undefined ? { reason } : {}),
+				error: raw,
+			});
+			if (reason !== undefined) expect(raw).toBe(`Surface session could not start (${reason})`);
+		}
 	});
 
 	it("releases the session claim without failing the session when provider dispatch returns HTTP 429", async () => {
