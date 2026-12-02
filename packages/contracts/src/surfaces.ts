@@ -471,7 +471,6 @@ export interface SurfaceSession {
 	readonly createdAt: string;
 	readonly updatedAt: string;
 	readonly closedAt: string | null;
-	/** When a member removed the session from the Sessions list. Absent from a backend that cannot remove one. */
 	readonly removedAt?: string | null;
 }
 
