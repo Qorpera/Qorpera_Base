@@ -2342,7 +2342,7 @@ describe("the surface page", () => {
 		expect(drawer.querySelectorAll(".surface-drawer-change-summary")).toHaveLength(0);
 		const pills = () => [
 			...drawer.querySelectorAll<HTMLButtonElement>(
-				'.surface-drawer-pinned .surface-drawer-deliverables button.surface-drawer-deliverable[data-act="open-deliverable"]',
+				'.surface-drawer-tail .surface-drawer-deliverables button.surface-drawer-deliverable[data-act="open-deliverable"]',
 			),
 		];
 		expect(drawer.querySelectorAll(".surface-drawer-deliverables")).toHaveLength(1);
@@ -2374,6 +2374,189 @@ describe("the surface page", () => {
 		expect(store.state.activeReportSlug).toBe("doc:surfaces/marketing/posts/launch.html");
 		expect(view.el.querySelector(".report-html-card h2")?.textContent).toBe("Launch Post");
 
+		view.dispose();
+		store.dispose();
+	});
+
+	it("reads an open session as one conversation: articles where they were staged, the question last, outputs behind a button", async () => {
+		const studio = summary({
+			id: "22222222-2222-4222-8222-222222222262",
+			slug: "strategy",
+			title: "Strategy",
+			archetype: "studio",
+			kind: "custom",
+			sourceKind: "folder",
+			repositoryKey: null,
+			folderRoot: "surfaces/strategy",
+			siteSlug: null,
+			liveUrl: null,
+			activeSessionCount: 1,
+			pendingChangeCount: 2,
+		});
+		const article = (id: string, seq: number, slug: string, headline: string) =>
+			change(id, seq, "staged", {
+				surfaceId: studio.id,
+				title: headline,
+				kind: "folder_patch",
+				affectedPaths: [`research/${slug}.report.json`],
+				patchManifest: [
+					{
+						op: "write_text",
+						path: `research/${slug}.report.json`,
+						content: JSON.stringify({
+							slug,
+							headline,
+							readingTime: "4 min",
+							sections: [{ id: "s1", heading: "Answer", paragraphs: ["It depends."] }],
+						}),
+					},
+				],
+			});
+		const cost = article(CHANGES[0], 1, "cost", "What does it cost?");
+		const pilot = article(CHANGES[1], 2, "pilot", "What must be in place?");
+		const sess = session([], {
+			surfaceId: studio.id,
+			title: "Build the strategy",
+			state: "needs_input",
+			changes: [cost, pilot],
+			openChangeCount: 2,
+			question: { text: "Which one first?", options: ["Cost", "Pilot"] },
+			messages: [
+				sessionMessage(MESSAGE_IDS[0], "member", "Build the strategy."),
+				sessionMessage(MESSAGE_IDS[1], "system", "Staged change: What does it cost?", { changeId: cost.id }),
+				sessionMessage(MESSAGE_IDS[2], "session", "The first article is in."),
+				sessionMessage("77777777-7777-4777-8777-777777777779", "system", "Staged change: What does it cost?", {
+					changeId: cost.id,
+				}),
+			],
+		});
+		const store = storeWith(
+			fakeClient({
+				listSurfaces: vi.fn(async () => [studio]),
+				getSurfaceWorkspace: vi.fn(async () => workspace([sess], { surface: studio })),
+			}),
+			{ loadCloudFiles: vi.fn(async () => folderContents({})) },
+		);
+		await store.load();
+		const view = new SurfaceView(
+			{
+				store,
+				mount: () => ({ el: document.createElement("div"), update: vi.fn(), dispose: vi.fn() }),
+				openMigration: () => undefined,
+			},
+			studio.slug,
+		);
+		document.body.append(view.el);
+		await flush();
+		view.update();
+		const drawer = view.el.querySelector<HTMLElement>(".surface-drawer")!;
+		drawer.querySelector<HTMLButtonElement>(`[data-act="focus-session"][data-session="${SESSION}"]`)!.click();
+		view.update();
+
+		const inner = drawer.querySelector<HTMLElement>(".surface-drawer-inner")!;
+		expect([...inner.children].map((child) => child.className)).toEqual([
+			"surface-drawer-head",
+			"surface-drawer-scroll",
+			"surface-drawer-foot",
+		]);
+		expect([...inner.querySelector(".surface-drawer-scroll")!.children].map((child) => child.className)).toEqual([
+			"surface-drawer-body",
+			"surface-drawer-tail",
+		]);
+		const rows = [...drawer.querySelectorAll<HTMLElement>(".surface-drawer-body > *")];
+		expect(rows.map((row) => row.classList.contains("surface-drawer-deliverables"))).toEqual([false, false, true]);
+		expect(rows[1]!.textContent).toBe("The first article is in.");
+		expect(
+			[...rows[2]!.querySelectorAll<HTMLElement>(".surface-drawer-deliverable")].map((chip) => chip.dataset.change),
+		).toEqual([cost.id]);
+
+		const tail = drawer.querySelector<HTMLElement>(".surface-drawer-tail")!;
+		expect(
+			[...tail.querySelectorAll<HTMLElement>(".surface-drawer-deliverable")].map((chip) => chip.dataset.change),
+		).toEqual([pilot.id]);
+		const card = tail.querySelector<HTMLElement>(".surface-question")!;
+		expect(tail.lastElementChild).toBe(card);
+		expect(card.querySelector(".surface-question-text")?.textContent).toBe("Which one first?");
+		expect(
+			[...card.querySelectorAll<HTMLButtonElement>('.surface-answer[data-act="answer"]')].map((answer) => [
+				answer.dataset.answer,
+				answer.classList.contains("is-first"),
+			]),
+		).toEqual([
+			["Cost", true],
+			["Pilot", false],
+		]);
+
+		const outputs = drawer.querySelector<HTMLButtonElement>('.surface-drawer-head [data-act="outputs"]')!;
+		expect(outputs.getAttribute("aria-expanded")).toBe("false");
+		outputs.click();
+		const menu = openMenu()!;
+		expect(outputs.getAttribute("aria-expanded")).toBe("true");
+		expect([...menu.el.querySelectorAll(".context-menu-label")].map((label) => label.textContent)).toEqual([
+			"What does it cost?",
+			"What must be in place?",
+		]);
+		[...menu.el.querySelectorAll<HTMLElement>(".context-menu-item")].at(-1)!.click();
+		await flush();
+		view.update();
+		expect(openMenu()).toBeUndefined();
+		expect(outputs.getAttribute("aria-expanded")).toBe("false");
+		expect(store.state.activeReportSlug).toBe("pilot");
+		expect(view.el.querySelector(".report-headline")?.textContent).toBe("What must be in place?");
+
+		outputs.click();
+		expect(openMenu()).toBeDefined();
+		outputs.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+		expect(openMenu()).toBeUndefined();
+		outputs.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
+		expect(openMenu()).toBeUndefined();
+		outputs.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
+		expect(openMenu()).toBeDefined();
+		rows[1]!.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+		expect(openMenu()).toBeUndefined();
+		outputs.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 0 }));
+		expect(openMenu()).toBeDefined();
+		outputs.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+		outputs.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 0 }));
+		expect(openMenu()).toBeDefined();
+		openMenu()?.close();
+		view.dispose();
+		store.dispose();
+	});
+
+	it("shows no outputs button on a session that made nothing, and lets the last message speak for a stopped one", async () => {
+		const stopped = "The session stopped before it finished.";
+		const sess = session(["staged"], {
+			state: "failed",
+			messages: [
+				sessionMessage(MESSAGE_IDS[0], "member", "Tighten the hero."),
+				sessionMessage(MESSAGE_IDS[1], "system", stopped),
+			],
+		});
+		const store = storeWith(fakeClient({ getSurfaceWorkspace: vi.fn(async () => workspace([sess])) }));
+		await store.load();
+		const view = new SurfaceView(
+			{
+				store,
+				mount: () => ({ el: document.createElement("div"), update: vi.fn(), dispose: vi.fn() }),
+				openMigration: () => undefined,
+			},
+			"website",
+		);
+		document.body.append(view.el);
+		await flush();
+		view.update();
+		const drawer = view.el.querySelector<HTMLElement>(".surface-drawer")!;
+		drawer.querySelector<HTMLButtonElement>(`[data-act="focus-session"][data-session="${SESSION}"]`)!.click();
+		view.update();
+		expect(drawer.querySelector('[data-act="outputs"]')).toBeNull();
+		expect(drawer.querySelector(".surface-drawer-head")?.textContent).toBe(sess.title);
+		const failed = drawer.querySelector<HTMLElement>(".surface-drawer-tail .surface-failed")!;
+		expect(failed.classList.contains("is-said")).toBe(true);
+		expect(failed.getAttribute("aria-label")).toBe(stopped);
+		expect(failed.querySelector("p")).toBeNull();
+		expect(failed.querySelector('[data-act="retry-session"]')).not.toBeNull();
+		expect(drawer.querySelector(".surface-drawer-body")?.textContent).toContain(stopped);
 		view.dispose();
 		store.dispose();
 	});

@@ -807,7 +807,7 @@ describe("unified agents, the retired Members surface, and Thetaband orchestrati
 		view.update();
 		expect(drawer.classList.contains("is-overview")).toBe(false);
 		expect(drawer.querySelector(".surface-drawer-head h2")?.textContent).toBe("Forsidens udtryk");
-		expect(drawer.querySelector(".surface-drawer-pinned > .surface-agent-note")).not.toBeNull();
+		expect(drawer.querySelector(".surface-drawer-tail > .surface-agent-note")).not.toBeNull();
 		expect(drawer.querySelectorAll(".surface-drawer-option-row")).toHaveLength(3);
 
 		const useVariant = drawer.querySelector<HTMLButtonElement>('[data-act="choose-variant"]')!;
@@ -830,12 +830,12 @@ describe("unified agents, the retired Members surface, and Thetaband orchestrati
 		expect(drawer.classList.contains("is-overview")).toBe(false);
 		expect(drawer.querySelector(".surface-changes-toggle")).toBeNull();
 		expect(drawer.querySelector(".surface-drawer-change:not(.is-option)")).toBeNull();
-		expect(drawer.querySelector(".surface-drawer-pinned .surface-session-acts")).not.toBeNull();
+		expect(drawer.querySelector(".surface-drawer-tail .surface-session-acts")).not.toBeNull();
 		expect(drawer.querySelector(".surface-drawer-body .surface-session-acts")).toBeNull();
 		drawer.querySelector<HTMLButtonElement>('[data-act="back-overview"]')!.click();
 		view.update();
 		expect(drawer.classList.contains("is-overview")).toBe(true);
-		expect(drawer.querySelector<HTMLElement>(".surface-drawer-pinned")?.hidden).toBe(true);
+		expect(drawer.querySelector<HTMLElement>(".surface-drawer-tail")?.hidden).toBe(true);
 		expect(drawer.querySelector(".surface-overview-card.is-exploration")).toBeNull();
 		expect(drawer.querySelector(".surface-overview-card.is-agent")).toBeNull();
 		const keptRow = drawer.querySelector<HTMLButtonElement>(`.surface-session-row[data-session="${pickedId}"]`)!;
@@ -844,7 +844,7 @@ describe("unified agents, the retired Members surface, and Thetaband orchestrati
 		expect(drawer.querySelector(".surface-session-rail .surface-agent-note")).toBeNull();
 		keptRow.click();
 		view.update();
-		expect(drawer.querySelector(".surface-drawer-pinned > .surface-agent-note")?.textContent).toContain(
+		expect(drawer.querySelector(".surface-drawer-tail > .surface-agent-note")?.textContent).toContain(
 			"How Thetaband Presents Itself at First Visit",
 		);
 		drawer.querySelector<HTMLButtonElement>('[data-act="back-overview"]')!.click();
@@ -1086,7 +1086,7 @@ describe("unified agents, the retired Members surface, and Thetaband orchestrati
 		expect(view.el.querySelector(".surface-drawer .surface-agent-note")).toBeNull();
 		view.el.querySelector<HTMLButtonElement>(".surface-drawer .surface-session-row")!.click();
 		view.update();
-		const agentNote = view.el.querySelector<HTMLButtonElement>(".surface-drawer-pinned > .surface-agent-note")!;
+		const agentNote = view.el.querySelector<HTMLButtonElement>(".surface-drawer-tail > .surface-agent-note")!;
 		expect(agentNote.textContent).toContain("Designing the Thetaband App for Quiet Evenings");
 		agentNote.click();
 		view.update();
@@ -2243,7 +2243,7 @@ describe("unified agents, the retired Members surface, and Thetaband orchestrati
 
 		store.openDrawer(site.id, SESSION);
 		view.update();
-		const pinned = view.el.querySelector<HTMLElement>(".surface-drawer-pinned")!;
+		const pinned = view.el.querySelector<HTMLElement>(".surface-drawer-tail")!;
 		expect(pinned.querySelector(".surface-session-acts")).not.toBeNull();
 		expect(pinned.textContent).not.toContain("Refine hero & tokens");
 		expect(pinned.textContent).not.toContain("src/Hero.tsx");
@@ -2602,14 +2602,12 @@ describe("unified agents, the retired Members surface, and Thetaband orchestrati
 			expect(view.el.querySelector(".surface-drawer.is-overview .surface-session-acts")).toBeNull();
 			row.click();
 			view.update();
-			const acts = view.el.querySelector<HTMLElement>(".surface-drawer-pinned .surface-session-acts")!;
+			const acts = view.el.querySelector<HTMLElement>(".surface-drawer-tail .surface-session-acts")!;
 			expect([...acts.querySelectorAll<HTMLButtonElement>("button")].map((button) => button.dataset.act)).toEqual([
 				"approve-all",
 				"discard-session-armed",
 			]);
-			expect(view.el.querySelector(".surface-drawer-pinned")?.textContent).not.toContain(
-				"Temporary seasonal banner",
-			);
+			expect(view.el.querySelector(".surface-drawer-tail")?.textContent).not.toContain("Temporary seasonal banner");
 		} finally {
 			view.dispose();
 			store.dispose();
@@ -2743,7 +2741,7 @@ describe("unified agents, the retired Members surface, and Thetaband orchestrati
 			expect(view.el.querySelector('.surface-session-rail [data-act="approve"]')).toBeNull();
 			row.click();
 			view.update();
-			const card = view.el.querySelector<HTMLElement>(".surface-drawer-pinned .surface-action-card")!;
+			const card = view.el.querySelector<HTMLElement>(".surface-drawer-tail .surface-action-card")!;
 			expect(card.querySelector('[data-act="approve"]')?.textContent).toBe("Send");
 			expect(card.querySelector('[data-act="discard"]')).not.toBeNull();
 			expect(view.el.querySelector(".surface-session-acts")).toBeNull();
