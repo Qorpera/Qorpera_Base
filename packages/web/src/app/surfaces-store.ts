@@ -56,6 +56,7 @@ import {
 	slugifySurfaceTitle,
 	surfaceLookOf,
 } from "./surface-kinds.ts";
+import { surfaceMessageLength } from "./surface-message-length.ts";
 
 type LocalSandboxModule = typeof import("./surface-local-sandbox.ts");
 let localSandbox: LocalSandboxModule | undefined;
@@ -4208,6 +4209,11 @@ export class SurfacesStore {
 	): Promise<SurfaceSession | undefined> {
 		const text = prompt.trim();
 		if (!text) return undefined;
+		const length = surfaceMessageLength(text);
+		if (length.tooLong) {
+			this.store.set({ error: length.note });
+			return undefined;
+		}
 		if (this.isLocalInteractive && isLocalSurfaceId(surfaceId)) {
 			const surface = this.state.surfaces.find((item) => item.id === surfaceId);
 			if (!surface) return undefined;
@@ -5200,6 +5206,11 @@ export class SurfacesStore {
 	async reply(sessionId: string, text: string, files: readonly File[] = [], changeId?: string): Promise<boolean> {
 		const message = text.trim();
 		if (!message || this.state.busy[`reply:${sessionId}`]) return false;
+		const length = surfaceMessageLength(message);
+		if (length.tooLong) {
+			this.store.set({ error: length.note });
+			return false;
+		}
 		const targetChangeId = changeId?.trim() || undefined;
 		const existing = this.session(sessionId);
 		if (this.isLocalInteractive && existing && isLocalSurfaceId(existing.surfaceId)) {

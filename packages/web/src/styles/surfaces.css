@@ -3701,6 +3701,12 @@ button.workbench-repo-chip:hover { background: var(--hover); border-color: var(-
 }
 .workbench-composer > .attachment-tray { max-width: 780px; width: 100%; margin: 0 auto 8px; padding: 0; }
 .workbench-composer > .attachment-status { max-width: 780px; width: 100%; margin: 6px auto 0; padding: 0 4px; }
+.workbench-composer-length {
+	max-width: 780px; width: 100%; margin: 6px auto 0; padding: 0 4px; font-size: 11px; color: var(--text-muted);
+	font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
+}
+.workbench-composer-length:empty { display: none; }
+.workbench-composer-length.is-over { color: var(--danger); }
 .workbench-composer-shell {
 	max-width: 780px; width: 100%; margin: 0 auto; display: flex; align-items: flex-end; gap: 8px; padding: 8px 10px;
 	border: 1px solid var(--border-strong); border-radius: 14px; background: var(--bg);

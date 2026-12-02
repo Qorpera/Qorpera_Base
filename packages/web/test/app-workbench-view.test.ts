@@ -1377,6 +1377,95 @@ describe("AppWorkbenchView", () => {
 		store.dispose();
 	});
 
+	it("shows how long a message is near the limit and will not send one that would be refused", async () => {
+		const webApp = appSummary();
+		const track = session(["staged"], { id: SESSION, surfaceId: webApp.id, title: "New sidebar", state: "ready" });
+		const replySurfaceSession = vi.fn(async () => track);
+		const startSurfaceSession = vi.fn(async () => track);
+		const client = fakeClient({
+			listSurfaces: vi.fn(async () => [webApp]),
+			getSurfaceWorkspace: vi.fn(async () => workspace([track], { surface: webApp })),
+			surfaceSessionImages: vi.fn(async () => ({ sessionId: SESSION, messages: [] })),
+			replySurfaceSession,
+			startSurfaceSession,
+		});
+		const store = storeWith(client);
+		await store.load();
+		const view = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, "web-app");
+		document.body.append(view.el);
+		for (let i = 0; i < 3; i++) {
+			await flush();
+			view.update();
+		}
+		store.selectTrack(webApp.id, SESSION);
+		view.update();
+
+		const input = view.el.querySelector<HTMLTextAreaElement>(".workbench-composer-input")!;
+		const form = view.el.querySelector<HTMLFormElement>(".workbench-composer")!;
+		const note = view.el.querySelector<HTMLElement>(".workbench-composer-length")!;
+		const send = () => view.el.querySelector<HTMLButtonElement>(".workbench-send")!;
+		const write = (text: string) => {
+			input.value = text;
+			input.dispatchEvent(new Event("input", { bubbles: true }));
+		};
+		expect(input.placeholder).toBe("Reply or refine this track…");
+
+		write("Make the sidebar narrower.");
+		expect(note.textContent).toBe("");
+		expect(send().disabled).toBe(false);
+
+		write("a".repeat(12_799));
+		expect(note.textContent).toBe("");
+
+		write("a".repeat(12_800));
+		expect(note.textContent).toBe("12,800 of 16,000 characters");
+		expect(note.classList.contains("is-over")).toBe(false);
+		expect(send().disabled).toBe(false);
+
+		write(`  ${"a".repeat(16_000)}  `);
+		expect(note.textContent).toBe("16,000 of 16,000 characters");
+		expect(send().disabled).toBe(false);
+		expect(input.hasAttribute("aria-invalid")).toBe(false);
+
+		const tooLong = "a".repeat(16_652);
+		write(tooLong);
+		expect(note.textContent).toBe(
+			"This message is 16,652 characters. A message can be up to 16,000. Shorten it to send it.",
+		);
+		expect(note.classList.contains("is-over")).toBe(true);
+		expect(note.getAttribute("role")).toBe("status");
+		expect(input.getAttribute("aria-invalid")).toBe("true");
+		expect(send().disabled).toBe(true);
+		expect(send().classList.contains("is-ready")).toBe(false);
+
+		form.dispatchEvent(new Event("submit", { cancelable: true }));
+		input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+		await flush();
+		expect(replySurfaceSession).not.toHaveBeenCalled();
+		expect(input.value).toBe(tooLong);
+
+		expect(await store.reply(SESSION, tooLong)).toBe(false);
+		expect(await store.startSession(webApp.id, tooLong)).toBeUndefined();
+		expect(replySurfaceSession).not.toHaveBeenCalled();
+		expect(startSurfaceSession).not.toHaveBeenCalled();
+		expect(store.state.error).toBe(
+			"This message is 16,652 characters. A message can be up to 16,000. Shorten it to send it.",
+		);
+		expect(store.state.error).not.toMatch(/relation|constraint|qorpera_/);
+
+		const whole = "a".repeat(16_000);
+		write(whole);
+		expect(note.getAttribute("role")).toBeNull();
+		form.dispatchEvent(new Event("submit", { cancelable: true }));
+		await flush();
+		expect(replySurfaceSession).toHaveBeenCalledWith(SESSION, whole);
+		expect(input.value).toBe("");
+		expect(note.textContent).toBe("");
+
+		view.dispose();
+		store.dispose();
+	});
+
 	it("formats singular and plural diff stats and plain-English app-host deploy failure banners", async () => {
 		let failedSurface = appSummary({
 			publishStatus: "failed",

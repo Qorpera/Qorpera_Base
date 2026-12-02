@@ -1158,6 +1158,152 @@ describe("the coding composition of a native turn", () => {
 		expect(context.earlierTurns[0].submitted.question.startsWith("Keep the raw log?")).toBe(true);
 		expect(context.omittedEarlierTurns).toBe(1);
 	});
+
+	it("gives the session a long member reply whole when the turn's record is only its marked start", async () => {
+		const whole = `${'Ret prisen på forsiden — "linje" æøå.\n'.repeat(280)}END_OF_REPLY`;
+		const recorded = `${whole.slice(0, 1800)}\n[Cut here: this is the start of a message of ${Array.from(whole).length} characters.]`;
+		const composed = async (wholeTurnInput: { recorded: string; whole: string } | null) => {
+			const f = fixture();
+			f.coding.repository = { host: "qorpera", owner: "surfaces", name: "website", baseBranch: "main" };
+			Object.assign(f.coding, { sequence: 2 });
+			const wake = structuredClone(f.turn.wake) as unknown as { payload: { sequence: number } };
+			wake.payload.sequence = 2;
+			f.turnContext.earlierTurns = [
+				{ sequence: 1, input: { from: "dispatch", text: null }, submitted: null, outcome: null },
+			];
+			f.turnContext.input = { from: "member", text: recorded, answers: null };
+			let prompt = "";
+			vi.mocked(runCloudNativeRunToolSession).mockImplementationOnce(async (options) => {
+				prompt = options.prompt ?? "";
+				throw new Error("stop after composing");
+			});
+			await expect(
+				f.runtime.execute(f.request, "/private", f.context.signal, {
+					...f.turn,
+					wake: wake as unknown as CloudWakeEnvelope,
+					surfaceSession: {
+						sessionId: "22222222-2222-4222-8222-222222222222",
+						surfaceSlug: "website",
+						surfaceTitle: "Website",
+						repositoryKey: "surfaces/website",
+						briefMarkdown: "Brief ".repeat(1400),
+						fullPrompt: "Full prompt ".repeat(1400),
+						identityContext: {
+							briefMarkdown: "Identity ".repeat(500),
+							voiceSummary: "Voice ".repeat(400),
+							tokensJson: `{"brand":"${"t".repeat(3000)}"}`,
+						},
+						wholeTurnInput,
+						recordChange: vi.fn(),
+					},
+				}),
+			).rejects.toThrow("stop after composing");
+			const brief = prompt.indexOf("\n\n# Surface Context: Website (website)");
+			return {
+				prompt,
+				brief: prompt.slice(brief),
+				context: JSON.parse(prompt.slice(0, brief)) as { input: { from: string; text: string } },
+			};
+		};
+
+		expect(Array.from(whole).length).toBeGreaterThan(10_000);
+		const cut = await composed(null);
+		expect(cut.context.input.text).toBe(recorded);
+
+		const carried = await composed({ recorded, whole });
+		expect(carried.context.input).toEqual({ from: "member", text: whole, answers: null });
+		expect(carried.prompt).not.toContain("[Cut here:");
+		expect(carried.brief).toBe(cut.brief);
+		expect(Buffer.byteLength(carried.prompt) - Buffer.byteLength(cut.prompt)).toBe(
+			Buffer.byteLength(JSON.stringify(whole)) - Buffer.byteLength(JSON.stringify(recorded)),
+		);
+
+		const other = await composed({ recorded: `${recorded} `, whole });
+		expect(other.context.input.text).toBe(recorded);
+		expect(other.prompt).not.toContain("END_OF_REPLY");
+	});
+
+	it("keeps the brief and the earlier turns as they were when a whole reply joins a full prompt", async () => {
+		const whole = `${"Tilføj en kurv og en kasse, og vis momsen på hver linje. ".repeat(280)}END_OF_REPLY`;
+		const recorded = `${whole.slice(0, 1800)}\n[Cut here: this is the start of a message of ${whole.length} characters.]`;
+		const composed = async (wholeTurnInput: { recorded: string; whole: string } | null) => {
+			const f = fixture();
+			f.coding.repository = { host: "qorpera", owner: "surfaces", name: "website", baseBranch: "main" };
+			Object.assign(f.coding, { sequence: 13 });
+			const wake = structuredClone(f.turn.wake) as unknown as { payload: { sequence: number } };
+			wake.payload.sequence = 13;
+			f.turnContext.earlierTurns = Array.from({ length: 12 }, (_, index) => ({
+				sequence: index + 1,
+				input: {
+					from: index === 0 ? "dispatch" : "member",
+					text: index === 0 ? null : `Reply ${index}: ${"x".repeat(3200)}`,
+				},
+				submitted: {
+					kind: "finish",
+					summary: `Turn ${index + 1} summary ${"y".repeat(3200)}`,
+					question: null,
+					options: [],
+					headSha: "a".repeat(40),
+				},
+				outcome: {
+					state: "succeeded",
+					summary: `Outcome ${index + 1} ${"z".repeat(1200)}`,
+					reason: null,
+					needs: null,
+					options: [],
+					pullRequest: null,
+				},
+			}));
+			f.turnContext.input = { from: "member", text: recorded, answers: null };
+			let prompt = "";
+			vi.mocked(runCloudNativeRunToolSession).mockImplementationOnce(async (options) => {
+				prompt = options.prompt ?? "";
+				throw new Error("stop after composing");
+			});
+			await expect(
+				f.runtime.execute(f.request, "/private", f.context.signal, {
+					...f.turn,
+					wake: wake as unknown as CloudWakeEnvelope,
+					surfaceSession: {
+						sessionId: "22222222-2222-4222-8222-222222222222",
+						surfaceSlug: "website",
+						surfaceTitle: "Website",
+						repositoryKey: "surfaces/website",
+						briefMarkdown: "Brief ".repeat(1400),
+						fullPrompt: "Full prompt ".repeat(1400),
+						wholeTurnInput,
+						recordChange: vi.fn(),
+					},
+				}),
+			).rejects.toThrow("stop after composing");
+			const brief = prompt.indexOf("\n\n# Surface Context: Website (website)");
+			return {
+				prompt,
+				brief: prompt.slice(brief),
+				context: JSON.parse(prompt.slice(0, brief)) as {
+					input: { text: string };
+					earlierTurns: { sequence: number }[];
+					omittedEarlierTurns: number;
+				},
+			};
+		};
+
+		const cut = await composed(null);
+		const carried = await composed({ recorded, whole });
+		expect(Buffer.byteLength(cut.prompt)).toBeLessThanOrEqual(64 * 1024);
+		expect(cut.context.omittedEarlierTurns).toBeGreaterThan(0);
+		expect(carried.context.input.text).toBe(whole);
+		expect(carried.context.earlierTurns.map((turn) => turn.sequence)).toEqual(
+			cut.context.earlierTurns.map((turn) => turn.sequence),
+		);
+		expect(carried.context.omittedEarlierTurns).toBe(cut.context.omittedEarlierTurns);
+		expect(carried.brief).toBe(cut.brief);
+		expect(Buffer.byteLength(carried.prompt)).toBe(
+			Buffer.byteLength(cut.prompt) +
+				Buffer.byteLength(JSON.stringify(whole)) -
+				Buffer.byteLength(JSON.stringify(recorded)),
+		);
+	});
 	it("forwards verified coding screenshot images through the tool boundary and context view, and refuses forged image provenance", async () => {
 		const f = fixture();
 		const png = pngFile(pngHeader(2, 1, 8, 2), pngRows([[255, 0, 0, 0, 0, 255]]));

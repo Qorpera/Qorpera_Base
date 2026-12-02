@@ -19,6 +19,7 @@ import { framePage } from "../../ui/page-frame.ts";
 import { t } from "../../ui/preferences.ts";
 import { ReceivedAttachments } from "../../ui/received-attachments.ts";
 import { uiScale } from "../../ui/scale.ts";
+import { surfaceMessageLength } from "../surface-message-length.ts";
 import {
 	formatTrackTitle,
 	groupSessionChanges,
@@ -265,6 +266,7 @@ export class AppWorkbenchView {
 		"aria-label": t("Message"),
 	}) as HTMLTextAreaElement;
 	readonly #composerAction = h("div", { class: "workbench-composer-actions" });
+	readonly #composerLength = h("p", { class: "workbench-composer-length" });
 	readonly #composerShell = h("div", { class: "workbench-composer-shell" });
 	readonly #composerForm = h("form", { class: "workbench-composer" });
 	readonly #images: SurfaceComposerImages;
@@ -364,7 +366,12 @@ export class AppWorkbenchView {
 		this.#images = new SurfaceComposerImages(this.#composerShell, life, () => this.#syncComposerState());
 		this.#images.setAvailable(host.store.canAttachImages);
 		this.#composerShell.append(this.#images.button, this.#composerInput, this.#composerAction);
-		this.#composerForm.append(this.#images.tray.el, this.#composerShell, this.#images.tray.status);
+		this.#composerForm.append(
+			this.#images.tray.el,
+			this.#composerShell,
+			this.#composerLength,
+			this.#images.tray.status,
+		);
 
 		this.#door = new SurfaceDoorStage(life, {
 			onRetry: () => {
@@ -2815,8 +2822,18 @@ export class AppWorkbenchView {
 		const completed = resolved?.state === "completed";
 		const busy = Boolean(resolved && store.state.busy[`reply:${resolved.id}`]);
 		const stopBusy = Boolean(resolved && store.state.busy[`stop-turn:${resolved.id}`]);
-		const textReady = this.#composerInput.value.trim().length > 0 && !this.#images.problem;
+		const length = surfaceMessageLength(this.#composerInput.value);
+		const textReady = this.#composerInput.value.trim().length > 0 && !length.tooLong && !this.#images.problem;
 
+		this.#composerLength.textContent = length.note;
+		this.#composerLength.classList.toggle("is-over", length.tooLong);
+		if (length.tooLong) {
+			this.#composerLength.setAttribute("role", "status");
+			this.#composerInput.setAttribute("aria-invalid", "true");
+		} else {
+			this.#composerLength.removeAttribute("role");
+			this.#composerInput.removeAttribute("aria-invalid");
+		}
 		this.#composerInput.disabled = !canWrite || running || Boolean(discarded);
 		this.#images.setDisabled(this.#composerInput.disabled);
 		this.#composerInput.placeholder = !resolved
@@ -2869,6 +2886,7 @@ export class AppWorkbenchView {
 		const surface = this.#surface;
 		const text = this.#composerInput.value.trim();
 		if (!surface || !text || this.#composerInput.disabled || this.#images.problem) return;
+		if (surfaceMessageLength(text).tooLong) return;
 		const store = this.#host.store;
 		const selectedId = store.selectedTrackOf(surface.id);
 		const files = this.#images.files;

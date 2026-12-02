@@ -823,6 +823,9 @@ export const SURFACES: Record<string, string> = {
 	"Answer or reply…": "Svar eller skriv…",
 	"Ask for a follow-up change…": "Bed om en opfølgende ændring…",
 	"Reply or refine this track…": "Svar eller tilpas dette spor…",
+	"{count} of {limit} characters": "{count} af {limit} tegn",
+	"This message is {count} characters. A message can be up to {limit}. Shorten it to send it.":
+		"Beskeden er på {count} tegn. En besked kan højst være på {limit}. Gør den kortere for at sende den.",
 	"Send reply": "Send svar",
 	"Start track": "Start spor",
 	"This will discard “{title}” and remove its unmerged changes.":

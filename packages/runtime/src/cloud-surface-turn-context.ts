@@ -12,6 +12,7 @@ import {
 	type StudioPatchOp,
 	SURFACE_IDENTITY_CSS_MOUNT_PATH,
 	SURFACE_KINDS,
+	SURFACE_MAX_PROMPT_CHARS,
 	SURFACE_SHARED_DIR,
 	type SurfaceArchetype,
 	type SurfaceKind,
@@ -587,7 +588,25 @@ export interface SurfaceCodingNarratePort {
 	}) => Promise<StudioChatGptVoiceBatchResult>;
 }
 
+export interface SurfaceWholeTurnInput {
+	readonly recorded: string;
+	readonly whole: string;
+}
+
+function firstCharacters(text: string, limit: number): string {
+	return text.length <= limit ? text : Array.from(text).slice(0, limit).join("");
+}
+
+export function parseSurfaceWholeTurnInput(raw: unknown): SurfaceWholeTurnInput | null {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+	const { recorded, whole } = raw as Record<string, unknown>;
+	if (typeof recorded !== "string" || typeof whole !== "string" || !recorded || !whole) return null;
+	if (firstCharacters(whole, SURFACE_MAX_PROMPT_CHARS) !== whole) return null;
+	return { recorded, whole };
+}
+
 export interface SurfaceCodingTurnBinding extends SurfaceTurnBriefInput {
+	readonly wholeTurnInput?: SurfaceWholeTurnInput | null;
 	readonly recordChange?: CloudSurfaceToolsPort["recordChange"];
 	readonly publishArtifact?: CloudSurfaceToolsPort["publishArtifact"];
 	readonly reportProgress?: CloudSurfaceToolsPort["reportProgress"];
@@ -780,8 +799,8 @@ export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 	}
 
 	const fullPrompt = binding.fullPrompt?.trim();
-	if (fullPrompt && fullPrompt.length > 1400) {
-		sections.push(`## Full Surface Request\n${fullPrompt.slice(0, 16000)}`);
+	if (fullPrompt && Buffer.byteLength(fullPrompt) > 1400) {
+		sections.push(`## Full Surface Request\n${firstCharacters(fullPrompt, SURFACE_MAX_PROMPT_CHARS)}`);
 	}
 
 	const target = binding.pointToChangeTarget;

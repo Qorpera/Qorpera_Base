@@ -855,7 +855,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 			throw new Error("CODING_SURFACE_RECORD_CHANGE_REQUIRED");
 		const scope = initial.scope;
 		// The session's own record of its turns, read once: earlier turns never change.
-		const turn = parseCloudCodingTurnContext(
+		const recordedTurn = parseCloudCodingTurnContext(
 			await codingTurnRead(
 				(checked) => this.#control.call("qorpera_read_coding_turn_context", { p_binding: binding }, checked),
 				signal,
@@ -864,6 +864,18 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 			initial.repository,
 			initial.workspaceKind,
 		);
+		const offeredInput = surfaceSession?.wholeTurnInput;
+		const wholeInput = offeredInput && recordedTurn.input.text === offeredInput.recorded ? offeredInput : null;
+		const turn: CloudCodingTurnContext = wholeInput
+			? { ...recordedTurn, input: { ...recordedTurn.input, text: wholeInput.whole } }
+			: recordedTurn;
+		// WHY: The whole message is the member's own words and must arrive uncut, so it gets its own room on top of
+		// the budget; everything else is trimmed exactly as it would be beside the short record.
+		const promptBytes = wholeInput
+			? PROMPT_BYTES +
+				Buffer.byteLength(JSON.stringify(wholeInput.whole)) -
+				Buffer.byteLength(JSON.stringify(wholeInput.recorded))
+			: PROMPT_BYTES;
 		let pictures = context.pictures;
 		let attachPicturesToCodex = context.attachPicturesToCodex ?? (pictures !== undefined && !pictures.attached);
 		if (
@@ -947,12 +959,12 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 			brief ? `${compose(kept)}\n\n${brief}` : compose(kept);
 		const newest = (count: number) => turn.earlierTurns.slice(turn.earlierTurns.length - count);
 		let effectivePrompt = assemblePrompt(turn.earlierTurns, surfaceBrief);
-		if (Buffer.byteLength(effectivePrompt) > PROMPT_BYTES) {
+		if (Buffer.byteLength(effectivePrompt) > promptBytes) {
 			let activeBrief = surfaceBrief;
 			const emptyContextBytes = Buffer.byteLength(compose([]));
-			if (emptyContextBytes > PROMPT_BYTES) throw new Error("CODING_TURN_CONTEXT_TOO_LARGE");
+			if (emptyContextBytes > promptBytes) throw new Error("CODING_TURN_CONTEXT_TOO_LARGE");
 			if (activeBrief !== null) {
-				const maxBriefBytes = Math.max(0, PROMPT_BYTES - emptyContextBytes - 2);
+				const maxBriefBytes = Math.max(0, promptBytes - emptyContextBytes - 2);
 				if (Buffer.byteLength(activeBrief) > maxBriefBytes) {
 					activeBrief = trimUtf8ToBytes(activeBrief, maxBriefBytes);
 				}
@@ -961,19 +973,19 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 			let fails = turn.earlierTurns.length;
 			while (fails - fits > 1) {
 				const middle = Math.floor((fits + fails) / 2);
-				if (Buffer.byteLength(assemblePrompt(newest(middle), activeBrief)) <= PROMPT_BYTES) fits = middle;
+				if (Buffer.byteLength(assemblePrompt(newest(middle), activeBrief)) <= promptBytes) fits = middle;
 				else fails = middle;
 			}
 			effectivePrompt = assemblePrompt(newest(fits), activeBrief);
 			const previous = turn.earlierTurns.at(-1);
 			for (const limit of fits === 0 && previous ? [2000, 1000, 500, 200] : []) {
 				const shortened = assemblePrompt([shortenedTurn(previous as CloudCodingEarlierTurn, limit)], activeBrief);
-				if (Buffer.byteLength(shortened) <= PROMPT_BYTES) {
+				if (Buffer.byteLength(shortened) <= promptBytes) {
 					effectivePrompt = shortened;
 					break;
 				}
 			}
-			if (Buffer.byteLength(effectivePrompt) > PROMPT_BYTES) throw new Error("CODING_TURN_CONTEXT_TOO_LARGE");
+			if (Buffer.byteLength(effectivePrompt) > promptBytes) throw new Error("CODING_TURN_CONTEXT_TOO_LARGE");
 		}
 		const effectiveContextSha256 = createHash("sha256").update(effectivePrompt).digest("hex");
 		let submitted = false;
