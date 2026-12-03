@@ -2343,7 +2343,7 @@ function syncAgentsHub(company: CompanyController, input: AgentsHubInput): HTMLE
 						"data-hub-session": session.id,
 						onclick: () => {
 							location.hash = surfaceHash(input.profileId, surface.slug);
-							store.openDrawer(surface.id, session.id);
+							if (!store.isDirectApply(surface)) store.openDrawer(surface.id, session.id);
 						},
 					},
 					hub!.workingCrew.take(session, 32, "", store.turnHolder(session)),

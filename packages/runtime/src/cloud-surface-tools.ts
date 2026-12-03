@@ -1482,7 +1482,7 @@ export function createCreateSurfaceTool(port: Pick<CloudSurfaceToolsPort, "creat
 		name: "create_surface",
 		source: "runtime",
 		description:
-			'Create and immediately activate a primary Surface in the company sidebar (no founder approval step needed). Use archetype "studio" + sourceKind "folder" for Strategy, Identity, Product Studio, Analytics (live business numbers, kind "dashboard"), or Custom Studio workspaces (planning rooms, economics labs, GTM boards, sketching spaces), and archetype "live_build" + sourceKind "code_repo" for customer-facing websites and software products.',
+			'Create and immediately activate a primary Surface in the company sidebar (no founder approval step needed). Use archetype "studio" + sourceKind "folder" for Strategy, Identity, Product Studio, Analytics (live business numbers, kind "dashboard"), or folder-backed Custom Studio workspaces. Use archetype "live_build" + sourceKind "code_repo" with kind "dashboard" or "custom" for live code-backed internal dashboards, server analytics, and custom tools (opens in the simple Direct-Apply single-canvas view), and kind "website", "web_app", "mobile_app", or "desktop_app" for customer-facing websites and multi-track software products.',
 		inputSchema: {
 			type: "object",
 			additionalProperties: false,
@@ -1496,7 +1496,7 @@ export function createCreateSurfaceTool(port: Pick<CloudSurfaceToolsPort, "creat
 					type: "string",
 					enum: [...SURFACE_KINDS],
 					description:
-						"Semantic kind of surface (identity, strategy, custom, website, web_app, mobile_app, desktop_app, product, report, etc.). Analytics: studio, kind dashboard.",
+						"Semantic kind of surface (identity, strategy, dashboard, custom, website, web_app, mobile_app, desktop_app, product, report, etc.). Analytics: studio, kind dashboard. Use dashboard or custom for live internal dashboards/analytics tools; reserve web_app/mobile_app/desktop_app for multi-track product apps.",
 				},
 				figure: {
 					type: "string",

@@ -497,6 +497,7 @@ insert into api_function_allowlist(signature, anon, authenticated, reason) value
 	('public.qorpera_ship_surface_track(uuid,boolean)', false, true, 'member: qorpera_assert_surface_member(profile, true); lands and optionally publishes only the selected surface track without touching other tracks (20260930937000)'),
 	('public.qorpera_spawn_cross_surface_session(uuid,text,text,text,jsonb)', false, true, 'member: qorpera_assert_surface_member(profile, true); spawns a linked follow-up session on a sibling surface (20260930842000)'),
 	('public.qorpera_start_surface_session(uuid,text,text,text,text,jsonb,integer,text,text[],text)', false, true, 'member: qorpera_assert_surface_member(profile, true); starts a single session or multi-variant exploration on a surface with optional supersedeKey (20260930933000)'),
+	('public.qorpera_step_surface_history(uuid,text)', false, true, 'member: qorpera_assert_surface_member(profile, true); steps a direct-apply surface backward or forward across its revision history (20260930960000)'),
 	('public.qorpera_surface_migration_checklist(uuid)', false, true, 'member: qorpera_assert_surface_member(company, false); reads surface migration checklist for the company (20260930840000)'),
 	('public.qorpera_surfaces_enabled()', false, true, 'member: reads platform-wide qorpera_surface_settings.enabled switch (20260930843000)'),
 	('public.qorpera_toggle_automation(uuid,boolean)', false, true, 'member: qorpera_assert_surface_member(profile, true); pauses or resumes a surface automation (20260930843000)'),

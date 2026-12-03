@@ -1115,24 +1115,23 @@ describe("unified agents, the retired Members surface, and Thetaband orchestrati
 		await flush();
 		view.update();
 
+		expect(view.el.classList.contains("is-direct-apply")).toBe(true);
+		expect(view.el.querySelector<HTMLElement>(".surface-history-controls")?.hidden).toBe(false);
+		expect(view.el.querySelector<HTMLElement>(".surface-panel-toggle")?.hidden).toBe(true);
+		expect(view.el.querySelector<HTMLElement>(".surface-drawer")?.hidden).toBe(true);
 		expect(view.el.querySelector(".studio-stage .studio-model")).not.toBeNull();
 		expect(view.el.querySelector(".studio-3d-canvas")).toBeNull();
 		expect(view.el.querySelector<HTMLElement>(".studio-model .studio-3d-view")?.hidden).toBe(true);
 		expect(view.el.querySelectorAll(".studio-vendor-card")).toHaveLength(0);
 		expect(view.el.querySelector(".studio-diff-prev")).toBeNull();
 		expect(view.el.querySelector(".studio-fact.is-changed")).toBeNull();
-		const product = store.state.surfaces.find((surface) => surface.slug === "product")!;
-		store.openDrawer(product.id, store.workspace(product.id)!.activeSessions[0]!.id);
-		view.update();
-		expect(view.el.querySelector(".studio-fact.is-changed")).not.toBeNull();
 
 		const tabLabels = () =>
 			[...view.el.querySelectorAll<HTMLButtonElement>(".studio-tab")].map((tab) => tab.textContent);
 		expect(tabLabels()).toEqual(["Overview", "Specs", "Vendors", "Reports", "Breakdowns"]);
 
 		view.el.querySelector<HTMLButtonElement>('[data-act="studio-tab"][data-tab="specs"]')!.click();
-		expect(view.el.querySelector(".studio-diff-prev")?.textContent).toBe("Prototype v2 (BrainBit evaluering)");
-		expect(view.el.querySelector(".studio-diff-next")?.textContent).toBe("Klar til Batch 1 (BrainBit låst)");
+		expect(view.el.querySelector(".studio-diff-prev")).toBeNull();
 
 		view.el.querySelector<HTMLButtonElement>('[data-act="studio-tab"][data-tab="vendors"]')!.click();
 		expect(view.el.querySelectorAll(".studio-vendor-card")).toHaveLength(4);
@@ -1142,10 +1141,7 @@ describe("unified agents, the retired Members surface, and Thetaband orchestrati
 		expect(view.el.querySelector(".report-table")).not.toBeNull();
 		expect(view.el.querySelector(".report-callout.is-decision")).not.toBeNull();
 		expect(view.el.querySelector('[data-act="report-lens"]')).toBeNull();
-
-		view.el.querySelector<HTMLButtonElement>('[data-act="mode"][data-mode="live"]')!.click();
-		view.update();
-		expect(view.el.querySelector(".studio-diff-prev")).toBeNull();
+		expect(view.el.querySelector('[data-act="mode"]')).toBeNull();
 		view.dispose();
 		store.dispose();
 	});
@@ -1612,24 +1608,23 @@ describe("unified agents, the retired Members surface, and Thetaband orchestrati
 		const tabs = [...view.el.querySelectorAll<HTMLButtonElement>(".studio-tab")].map((tab) => tab.textContent);
 		expect(tabs).toEqual(["Overview", "Strategy", "Philosophy", "Voice", "Design system", "Breakdowns"]);
 
+		expect(view.el.classList.contains("is-direct-apply")).toBe(true);
+		expect(view.el.querySelector<HTMLElement>(".surface-history-controls")?.hidden).toBe(false);
 		expect(view.el.querySelector(".studio-reach")).toBeNull();
 		expect(view.el.querySelector("[data-link-dir]")).toBeNull();
 		expect(view.el.querySelector('[data-token="colors.Aften Lavendel"] code')?.textContent).toBe("#7c6fd6");
-		const identity = store.state.surfaces.find((surface) => surface.slug === "identity")!;
-		store.openDrawer(identity.id, store.workspace(identity.id)!.activeSessions[0]!.id);
-		view.update();
-		expect(view.el.querySelector('[data-token="colors.Aften Lavendel"] code')?.textContent).toBe("#6f61cf");
 
 		view.el.querySelector<HTMLButtonElement>('[data-act="studio-tab"][data-tab="philosophy"]')!.click();
 		expect(view.el.querySelector(".report-headline")?.textContent).toBe("Calm Technology You Actually Put On");
 
 		view.el.querySelector<HTMLButtonElement>('[data-act="studio-tab"][data-tab="voice"]')!.click();
 		expect(view.el.querySelector('[data-file="identity/voice.md"]')?.textContent).toContain(
-			"Vi siger / Vi siger aldrig",
+			"Thetaband Voice & Positioning",
 		);
 
 		const panelToggle = view.el.querySelector<HTMLButtonElement>(":scope > .surface-panel-toggle");
-		expect(panelToggle).not.toBeNull();
+		expect(panelToggle?.hidden).toBe(true);
+		expect(view.el.querySelector<HTMLElement>(".surface-drawer")?.hidden).toBe(true);
 		expect(view.el.querySelector(".surface-canvas .surface-panel-toggle")).toBeNull();
 		expect(view.el.querySelector('.surface-drawer [data-act="close-panel"]')).toBeNull();
 		expect(view.el.querySelector('.surface-drawer [data-act="close"]')).toBeNull();

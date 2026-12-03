@@ -1,4 +1,5 @@
 import {
+	isDirectApplySurface as isDirectApplyContractSurface,
 	SURFACE_KINDS as STORED_KINDS,
 	type SurfaceLookKind,
 	type SurfaceSummary,
@@ -132,12 +133,26 @@ export function isAppWorkbenchSurface(
 	);
 }
 
+export function isDirectApplySurface(
+	surface: Pick<SurfaceSummary, "archetype" | "sourceKind" | "kind" | "slug" | "icon" | "directApply">,
+	look?: Pick<SurfaceLook, "kind">,
+): boolean {
+	if (typeof surface.directApply === "boolean") return surface.directApply;
+	return isDirectApplyContractSurface({
+		archetype: surface.archetype,
+		sourceKind: surface.sourceKind,
+		kind: look ? look.kind : surface.kind,
+		slug: surface.slug,
+		icon: surface.icon,
+	});
+}
+
 export function supportsViewportSplit(
 	surface: Pick<SurfaceSummary, "archetype">,
 	look: Pick<SurfaceLook, "kind">,
 ): boolean {
 	if (surface.archetype !== "live_build") return false;
-	return look.kind === "website" || look.kind === "web_app" || look.kind === "custom";
+	return look.kind === "website" || look.kind === "web_app";
 }
 
 export function opsComposerPlaceholder(kind: SurfaceKind): string {

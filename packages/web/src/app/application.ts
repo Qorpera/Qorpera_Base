@@ -3225,6 +3225,7 @@ export function mountApplication(
 				);
 				let wasPublishing = surface.publishStatus === "publishing";
 				let lastUnpublished = surface.unpublishedChangeCount;
+				let lastHeadSha = surface.liveHeadSha ?? null;
 				return {
 					el: h("div", { class: "surface-site is-alone" }, view.el),
 					update: () => {
@@ -3232,11 +3233,18 @@ export function mountApplication(
 						const latest = surfacesOf(controller)?.state.surfaces.find((item) => item.id === surface.id);
 						if (!latest) return;
 						const nowPublishing = latest.publishStatus === "publishing";
+						const nextHeadSha = latest.liveHeadSha ?? null;
 						const publishFinished =
 							(wasPublishing && !nowPublishing && latest.publishStatus !== "failed") ||
-							(!wasPublishing && !nowPublishing && lastUnpublished > 0 && latest.unpublishedChangeCount === 0);
+							(!wasPublishing && !nowPublishing && lastUnpublished > 0 && latest.unpublishedChangeCount === 0) ||
+							(!nowPublishing &&
+								latest.publishStatus !== "failed" &&
+								nextHeadSha !== null &&
+								lastHeadSha !== null &&
+								nextHeadSha !== lastHeadSha);
 						wasPublishing = nowPublishing;
 						lastUnpublished = latest.unpublishedChangeCount;
+						if (!nowPublishing && latest.publishStatus !== "failed") lastHeadSha = nextHeadSha;
 						if (publishFinished) view.reload();
 					},
 					park: () => view.park(),

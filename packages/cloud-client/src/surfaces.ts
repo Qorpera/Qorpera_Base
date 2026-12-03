@@ -4,6 +4,7 @@ import {
 	type PointToChangeTarget,
 	parseCompanyCodeRepositorySummary,
 	parsePointToChangeTarget,
+	parseStepSurfaceHistoryResult,
 	parseSurfaceAppRuntimeConfig,
 	parseSurfaceAutomationSummary,
 	parseSurfaceCombineTracksResult,
@@ -16,6 +17,7 @@ import {
 	parseSurfaceSummary,
 	parseSurfaceUnseenNotes,
 	parseSurfaceWorkspace,
+	type StepSurfaceHistoryResult,
 	type SurfaceAppRuntimeConfig,
 	type SurfaceAppSecretScope,
 	type SurfaceAppTargetEnv,
@@ -23,6 +25,8 @@ import {
 	type SurfaceAutomationSummary,
 	type SurfaceChangeUnit,
 	type SurfaceCombineTracksResult,
+	type SurfaceHistoryDirection,
+	type SurfaceHistoryState,
 	type SurfaceImageRef,
 	type SurfaceKind,
 	type SurfaceMigrationChecklist,
@@ -578,6 +582,19 @@ export class CloudSurfacesClient {
 		return parseSurfaceSummary(data, "surface");
 	}
 
+	async stepSurfaceHistory(
+		surfaceId: string,
+		direction: SurfaceHistoryDirection,
+		signal?: AbortSignal,
+	): Promise<StepSurfaceHistoryResult> {
+		const data = await this.#rpc(
+			"qorpera_step_surface_history",
+			{ p_surface_id: surfaceId, p_direction: direction },
+			signal,
+		);
+		return parseStepSurfaceHistoryResult(data, "stepHistory");
+	}
+
 	async askSurfacePublish(surfaceId: string, userId: string): Promise<SurfaceSummary> {
 		const data = await this.#rpc("qorpera_ask_surface_publish", { p_surface_id: surfaceId, p_user_id: userId });
 		return parseSurfaceSummary(data, "surface");
@@ -705,12 +722,15 @@ export class CloudSurfacesClient {
 export type {
 	CompanyCodeRepositorySummary,
 	PointToChangeTarget,
+	StepSurfaceHistoryResult,
 	SurfaceAppRuntimeConfig,
 	SurfaceAppSecretScope,
 	SurfaceAppTargetEnv,
 	SurfaceAutomationSummary,
 	SurfaceChangeUnit,
 	SurfaceCombineTracksResult,
+	SurfaceHistoryDirection,
+	SurfaceHistoryState,
 	SurfaceMigrationChecklist,
 	SurfacePreviewCompositionState,
 	SurfaceReconciliation,

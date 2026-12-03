@@ -100,7 +100,7 @@ export interface ClaimedSurfacePeerSession {
 
 export interface ClaimedSurfaceMergeJob {
 	readonly jobId: string;
-	readonly kind: "land_change" | "undo_change";
+	readonly kind: "land_change" | "undo_change" | "restore_history";
 	readonly surfaceId: string;
 	readonly sessionId: string | null;
 	readonly profileId: string;

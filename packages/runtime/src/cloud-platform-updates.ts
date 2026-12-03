@@ -706,6 +706,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		title: "Create and archive interfaces directly without approval",
 		text: "New interfaces you create now go live in the sidebar immediately with no proposed state or founder approval step. You can also archive and delete obsolete, duplicate, or superseded non-built-in interfaces yourself (by surface ID or slug), which stops their open sessions, preview builds, and scheduled agents and takes any published site offline. When replacing an interface with a new one, create the replacement and archive the old one yourself instead of asking the founder to clean up or approve it.",
 	},
+	{
+		id: "direct-apply-simple-interfaces",
+		kind: "behaviour",
+		date: "2026-12-03",
+		title: "Direct live updates on Studio and internal dashboards",
+		text: "Studio interfaces (Identity, Strategy, Product, and folder studios) and code-backed internal dashboards or custom tools now apply agent changes directly in place with no preview toggle or approval queue, replacing the right sidepanel with Back and Forward version buttons and a compact Running Agents window. When creating a live server analytics page or internal tool, pick kind dashboard or custom so it opens in this clean single-canvas view, keeping web, mobile, and desktop app kinds for full multi-track product apps.",
+	},
 ]);
 
 export const REFLECTION_DECISIONS = ["use", "later", "not", "reviewed"] as const;

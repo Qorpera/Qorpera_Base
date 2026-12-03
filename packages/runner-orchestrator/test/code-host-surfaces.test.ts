@@ -23,6 +23,7 @@ import {
 	ensureSurfaceStarterRepository,
 	inspectChangeRange,
 	rebaseSessionChanges,
+	restoreSurfaceHistoryCommit,
 	verifyStagedSurfaceBranch,
 } from "../src/code-host-surfaces.ts";
 import { readSurfacePreviewRecipe } from "../src/surface-preview-runner.ts";
@@ -896,5 +897,130 @@ describe("code-host surfaces multi-change engine", () => {
 		expect(verified.filesChanged).toBe(2);
 		expect(verified.affectedPaths).toEqual(["src/index.ts", "src/styles.css"]);
 		expect(verified.diffStats).toEqual({ filesChanged: 2, additions: 3, deletions: 0 });
+	}, 20_000);
+
+	it("restores earlier and later surface history commits non-destructively via restoreSurfaceHistoryCommit", async () => {
+		const f = await keptFixture();
+		const s1 = await f.startSession();
+		const h1 = await s1.commit({ "index.html": "<h1>V1</h1>\n", "v1.txt": "1\n" }, "Revision 1");
+		const m1 = await cherryPickChangeUnits(f.job, {
+			repository: f.repository,
+			expectMainSha: f.baseSha,
+			changes: [{ changeId: randomUUID(), parentSha: f.baseSha, headSha: h1, title: "Revision 1" }],
+		});
+
+		const s2 = await f.startSession(m1.mainAfter);
+		const h2 = await s2.commit({ "index.html": "<h1>V2</h1>\n", "v2.txt": "2\n" }, "Revision 2");
+		const m2 = await cherryPickChangeUnits(f.job, {
+			repository: f.repository,
+			expectMainSha: m1.mainAfter,
+			changes: [{ changeId: randomUUID(), parentSha: m1.mainAfter, headSha: h2, title: "Revision 2" }],
+		});
+
+		const steppedBack = await restoreSurfaceHistoryCommit(f.job, {
+			repository: f.repository,
+			targetSha: m1.mainAfter,
+			title: "Restore Revision 1",
+		});
+		expect(steppedBack.changed).toBe(true);
+		expect(steppedBack.mainBefore).toBe(m2.mainAfter);
+		expect(steppedBack.mainAfter).not.toBe(m2.mainAfter);
+		expect(steppedBack.mainAfter).not.toBe(m1.mainAfter);
+		expect(await readFile(join(f.code, "main/index.html"), "utf8")).toBe("<h1>V1</h1>\n");
+		expect(await readFile(join(f.code, "main/v1.txt"), "utf8")).toBe("1\n");
+		expect(await exists(join(f.code, "main/v2.txt"))).toBe(false);
+		expect(await f.git(f.repo, "--git-dir=.", "rev-parse", `${steppedBack.mainAfter}^1`)).toBe(m2.mainAfter);
+
+		const sameTree = await restoreSurfaceHistoryCommit(f.job, {
+			repository: f.repository,
+			targetSha: m1.mainAfter,
+		});
+		expect(sameTree.changed).toBe(false);
+		expect(sameTree.mainAfter).toBe(steppedBack.mainAfter);
+
+		const steppedForward = await restoreSurfaceHistoryCommit(f.job, {
+			repository: f.repository,
+			targetSha: m2.mainAfter,
+			title: "Restore Revision 2",
+		});
+		expect(steppedForward.changed).toBe(true);
+		expect(steppedForward.mainBefore).toBe(steppedBack.mainAfter);
+		expect(await readFile(join(f.code, "main/index.html"), "utf8")).toBe("<h1>V2</h1>\n");
+		expect(await readFile(join(f.code, "main/v2.txt"), "utf8")).toBe("2\n");
+	}, 20_000);
+
+	it("preserves out-of-band disjoint commits and refuses overlapping edits in scoped restoreSurfaceHistoryCommit", async () => {
+		const f = await keptFixture();
+		const s1 = await f.startSession();
+		const h1 = await s1.commit({ "apps/a/index.html": "<h1>A1</h1>\n" }, "A rev 1");
+		const m1 = await cherryPickChangeUnits(f.job, {
+			repository: f.repository,
+			expectMainSha: f.baseSha,
+			changes: [{ changeId: randomUUID(), parentSha: f.baseSha, headSha: h1, title: "A rev 1" }],
+		});
+
+		const s2 = await f.startSession(m1.mainAfter);
+		const h2 = await s2.commit({ "apps/a/index.html": "<h1>A2</h1>\n" }, "A rev 2");
+		const m2 = await cherryPickChangeUnits(f.job, {
+			repository: f.repository,
+			expectMainSha: m1.mainAfter,
+			changes: [{ changeId: randomUUID(), parentSha: m1.mainAfter, headSha: h2, title: "A rev 2" }],
+		});
+
+		const sSibling = await f.startSession(m2.mainAfter);
+		const hSibling = await sSibling.commit({ "apps/b/page.html": "<h1>B1</h1>\n" }, "Sibling subpath");
+		const m3 = await cherryPickChangeUnits(f.job, {
+			repository: f.repository,
+			expectMainSha: m2.mainAfter,
+			changes: [{ changeId: randomUUID(), parentSha: m2.mainAfter, headSha: hSibling, title: "Sibling subpath" }],
+		});
+
+		const jobId = randomUUID();
+		const steppedBack = await restoreSurfaceHistoryCommit(f.job, {
+			repository: f.repository,
+			fromSha: m2.mainAfter,
+			targetSha: m1.mainAfter,
+			expectMainSha: m2.mainAfter,
+			jobId,
+			title: "Revert A rev 2",
+		});
+		expect(steppedBack.changed).toBe(true);
+		expect(steppedBack.mainBefore).toBe(m3.mainAfter);
+		expect(await readFile(join(f.code, "main/apps/a/index.html"), "utf8")).toBe("<h1>A1</h1>\n");
+		expect(await readFile(join(f.code, "main/apps/b/page.html"), "utf8")).toBe("<h1>B1</h1>\n");
+
+		const idempotentRetry = await restoreSurfaceHistoryCommit(f.job, {
+			repository: f.repository,
+			fromSha: m2.mainAfter,
+			targetSha: m1.mainAfter,
+			jobId,
+			title: "Revert A rev 2",
+		});
+		expect(idempotentRetry.changed).toBe(false);
+		expect(idempotentRetry.mainAfter).toBe(steppedBack.mainAfter);
+
+		const sOverlap = await f.startSession(steppedBack.mainAfter);
+		const hOverlap = await sOverlap.commit({ "apps/a/index.html": "<h1>Manual hotfix</h1>\n" }, "Out-of-band edit");
+		const m4 = await cherryPickChangeUnits(f.job, {
+			repository: f.repository,
+			expectMainSha: steppedBack.mainAfter,
+			changes: [{ changeId: randomUUID(), parentSha: steppedBack.mainAfter, headSha: hOverlap, title: "Hotfix" }],
+		});
+
+		await expect(
+			restoreSurfaceHistoryCommit(f.job, {
+				repository: f.repository,
+				fromSha: m1.mainAfter,
+				targetSha: m2.mainAfter,
+				jobId: randomUUID(),
+				title: "Restore A rev 2",
+			}),
+		).rejects.toMatchObject({
+			name: "CodeHostChangeConflict",
+			code: "CODE_HOST_RESTORE_CONFLICT",
+			paths: ["apps/a/index.html"],
+		});
+		expect(await f.git(f.repo, "--git-dir=.", "rev-parse", "refs/heads/main")).toBe(m4.mainAfter);
+		expect(await readFile(join(f.code, "main/apps/a/index.html"), "utf8")).toBe("<h1>Manual hotfix</h1>\n");
 	}, 20_000);
 });

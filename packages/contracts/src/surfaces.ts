@@ -268,6 +268,30 @@ export interface CrossSurfaceHandoffRequest {
 	readonly sourceRef?: Readonly<Record<string, unknown>>;
 }
 
+export const SURFACE_HISTORY_DIRECTIONS = ["back", "forward"] as const;
+export type SurfaceHistoryDirection = (typeof SURFACE_HISTORY_DIRECTIONS)[number];
+
+export interface SurfaceHistoryState {
+	readonly cursorSeq: number;
+	readonly totalCount: number;
+	readonly canBack: boolean;
+	readonly canForward: boolean;
+	readonly backTitle: string | null;
+	readonly forwardTitle: string | null;
+	readonly busy: boolean;
+	readonly lastError?: string | null;
+	readonly lastErrorDirection?: SurfaceHistoryDirection | null;
+}
+
+export interface StepSurfaceHistoryResult {
+	readonly surfaceId: string;
+	readonly jobId: string;
+	readonly direction: SurfaceHistoryDirection;
+	readonly fromSeq: number;
+	readonly toSeq: number;
+	readonly history: SurfaceHistoryState | null;
+}
+
 export interface SurfacePublishAsk {
 	readonly askedByUserId: string;
 	readonly askedUserId: string;
@@ -307,6 +331,8 @@ export interface SurfaceSummary {
 	readonly runningSessionCount: number;
 	readonly pendingChangeCount: number;
 	readonly needsAttentionCount: number;
+	readonly directApply?: boolean;
+	readonly history?: SurfaceHistoryState | null;
 	readonly sortOrder: number;
 	readonly publishAsk?: SurfacePublishAsk | null;
 	readonly publishBeingFixed?: boolean;
@@ -880,6 +906,47 @@ export function surfaceLinkTarget(href: string): SurfaceLinkTarget | undefined {
 	return { slug, tab };
 }
 
+export function parseSurfaceHistoryState(value: unknown, label = "history"): SurfaceHistoryState {
+	const raw = parseRecord(value, label);
+	if (typeof raw.canBack !== "boolean") throw new WireValueError(`${label}.canBack`);
+	if (typeof raw.canForward !== "boolean") throw new WireValueError(`${label}.canForward`);
+	if (typeof raw.busy !== "boolean") throw new WireValueError(`${label}.busy`);
+	const lastError =
+		raw.lastError === undefined ? undefined : parseOptionalText(raw.lastError, `${label}.lastError`, 1000);
+	const lastErrorDirection =
+		raw.lastErrorDirection === undefined
+			? undefined
+			: raw.lastErrorDirection === null
+				? null
+				: parseEnum(raw.lastErrorDirection, SURFACE_HISTORY_DIRECTIONS, `${label}.lastErrorDirection`);
+	return {
+		cursorSeq: parseInteger(raw.cursorSeq, `${label}.cursorSeq`, 0, 1_000_000_000),
+		totalCount: parseInteger(raw.totalCount, `${label}.totalCount`, 0, 1_000_000_000),
+		canBack: raw.canBack,
+		canForward: raw.canForward,
+		backTitle: parseOptionalText(raw.backTitle, `${label}.backTitle`, 200),
+		forwardTitle: parseOptionalText(raw.forwardTitle, `${label}.forwardTitle`, 200),
+		busy: raw.busy,
+		...(lastError !== undefined ? { lastError } : {}),
+		...(lastErrorDirection !== undefined ? { lastErrorDirection } : {}),
+	};
+}
+
+export function parseStepSurfaceHistoryResult(value: unknown, label = "stepHistory"): StepSurfaceHistoryResult {
+	const raw = parseRecord(value, label);
+	return {
+		surfaceId: parseUuid(raw.surfaceId, `${label}.surfaceId`),
+		jobId: parseUuid(raw.jobId, `${label}.jobId`),
+		direction: parseEnum(raw.direction, SURFACE_HISTORY_DIRECTIONS, `${label}.direction`),
+		fromSeq: parseInteger(raw.fromSeq, `${label}.fromSeq`, 0, 1_000_000_000),
+		toSeq: parseInteger(raw.toSeq, `${label}.toSeq`, 0, 1_000_000_000),
+		history:
+			raw.history === null || raw.history === undefined
+				? null
+				: parseSurfaceHistoryState(raw.history, `${label}.history`),
+	};
+}
+
 function parseSurfacePublishAsk(value: unknown, label: string): SurfacePublishAsk {
 	const raw = parseRecord(value, label);
 	return {
@@ -924,6 +991,13 @@ export function parseSurfaceSummary(value: unknown, label = "surface"): SurfaceS
 			? raw.publishAsk
 			: parseSurfacePublishAsk(raw.publishAsk, `${label}.publishAsk`);
 	const publishBeingFixed = parseOptionalFlag(raw.publishBeingFixed, `${label}.publishBeingFixed`);
+	const directApply = parseOptionalFlag(raw.directApply, `${label}.directApply`);
+	const history =
+		raw.history === undefined
+			? undefined
+			: raw.history === null
+				? null
+				: parseSurfaceHistoryState(raw.history, `${label}.history`);
 	const repositorySubpath =
 		raw.repositorySubpath === undefined
 			? undefined
@@ -977,6 +1051,8 @@ export function parseSurfaceSummary(value: unknown, label = "surface"): SurfaceS
 		runningSessionCount: parseInteger(raw.runningSessionCount ?? 0, `${label}.runningSessionCount`, 0, 10_000),
 		pendingChangeCount: parseInteger(raw.pendingChangeCount ?? 0, `${label}.pendingChangeCount`, 0, 100_000),
 		needsAttentionCount: parseInteger(raw.needsAttentionCount ?? 0, `${label}.needsAttentionCount`, 0, 100_000),
+		...(directApply !== undefined ? { directApply } : {}),
+		...(history !== undefined ? { history } : {}),
 		sortOrder: parseInteger(raw.sortOrder ?? 0, `${label}.sortOrder`, -10_000, 100_000),
 		...(publishAsk !== undefined ? { publishAsk } : {}),
 		...(publishBeingFixed !== undefined ? { publishBeingFixed } : {}),
@@ -1982,6 +2058,20 @@ export function surfaceLookKind(surface: SurfaceKindFacts): SurfaceLookKind {
 	return surface.kind && surface.kind !== "custom" && surface.kind !== "members"
 		? surface.kind
 		: inferSurfaceKind(surface);
+}
+
+export function isDirectApplySurface(
+	surface: Pick<SurfaceSummary, "archetype" | "sourceKind" | "kind" | "slug" | "icon"> & {
+		readonly directApply?: boolean;
+	},
+): boolean {
+	if (typeof surface.directApply === "boolean") return surface.directApply;
+	if (surface.archetype === "studio" && surface.sourceKind === "folder") return true;
+	if (surface.archetype === "live_build" && surface.sourceKind === "code_repo") {
+		const lookKind = surfaceLookKind(surface);
+		return lookKind === "dashboard" || lookKind === "custom";
+	}
+	return false;
 }
 
 export type SurfacePageKind = "layout" | "report";

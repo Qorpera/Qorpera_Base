@@ -571,7 +571,14 @@ begin
 		false, v_lease_8, null, null
 	) ->> 'changeId')::uuid;
 	perform public.qorpera_native_surface_complete_turn(
-		v_company, v_studio_session, 'ready', 'Staged brief and voice drafts.', null, null, null, v_lease_8
+		v_company,
+		v_studio_session,
+		'needs_input',
+		'Staged brief and voice drafts.',
+		jsonb_build_object('text', 'Keep both drafts?', 'options', '[]'::jsonb),
+		null,
+		null,
+		v_lease_8
 	);
 	reset role;
 

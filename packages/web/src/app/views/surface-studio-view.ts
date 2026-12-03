@@ -368,7 +368,8 @@ export class SurfaceStudioView {
 		if (
 			this.#active &&
 			!this.#lifetime.signal.aborted &&
-			this.#options.store.isActiveSurface(this.#options.surface.id)
+			this.#options.store.isActiveSurface(this.#options.surface.id) &&
+			!this.#options.store.isDirectApply(this.#options.surface.id)
 		) {
 			this.#options.store.openDrawer(this.#options.surface.id, session.id);
 		}

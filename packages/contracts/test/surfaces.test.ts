@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
 	countOpenSurfaceChanges,
+	isDirectApplySurface,
 	isSurfaceDefaultBranch,
 	isSurfaceLinkedDatabaseName,
 	isSurfaceOptionGroupKey,
@@ -13,6 +14,7 @@ import {
 	normalizeSurfaceRepositorySubpath,
 	parseCompanyCodeRepositorySummary,
 	parsePointToChangeTarget,
+	parseStepSurfaceHistoryResult,
 	parseStudioPatchOps,
 	parseSurfaceAppRuntimeConfig,
 	parseSurfaceCombineTracksResult,
@@ -1090,5 +1092,169 @@ describe("surfaces contracts", () => {
 			changeIds: [changeId],
 			jobId,
 		});
+	});
+
+	it("classifies Direct-Apply surfaces consistently with surfaceLookKind and parses version history metadata", () => {
+		expect(
+			isDirectApplySurface({
+				archetype: "studio",
+				sourceKind: "folder",
+				kind: "identity",
+				slug: "identity",
+				icon: "spark",
+			}),
+		).toBe(true);
+		expect(
+			isDirectApplySurface({
+				archetype: "studio",
+				sourceKind: "folder",
+				kind: "custom",
+				slug: "notes",
+				icon: "page",
+			}),
+		).toBe(true);
+		expect(
+			isDirectApplySurface({
+				archetype: "live_build",
+				sourceKind: "code_repo",
+				kind: "dashboard",
+				slug: "server-analytics",
+				icon: "figure:bars",
+			}),
+		).toBe(true);
+		expect(
+			isDirectApplySurface({
+				archetype: "live_build",
+				sourceKind: "code_repo",
+				kind: "custom",
+				slug: "status-board",
+				icon: "star",
+			}),
+		).toBe(true);
+		expect(
+			isDirectApplySurface({
+				archetype: "live_build",
+				sourceKind: "code_repo",
+				kind: "custom",
+				slug: "marketing",
+				icon: "page",
+			}),
+		).toBe(false);
+		expect(
+			isDirectApplySurface({
+				archetype: "live_build",
+				sourceKind: "code_repo",
+				kind: "custom",
+				slug: "marketing",
+				icon: "globe",
+			}),
+		).toBe(false);
+		expect(
+			isDirectApplySurface({
+				archetype: "live_build",
+				sourceKind: "code_repo",
+				kind: "web_app",
+				slug: "shop",
+				icon: "figure:monitor",
+			}),
+		).toBe(false);
+		expect(
+			isDirectApplySurface({
+				archetype: "live_build",
+				sourceKind: "code_repo",
+				kind: "website",
+				slug: "website",
+				icon: "globe",
+			}),
+		).toBe(false);
+		expect(
+			isDirectApplySurface({
+				archetype: "ops",
+				sourceKind: "native_ops",
+				kind: "inbox",
+				slug: "inbox",
+				icon: "mail",
+			}),
+		).toBe(false);
+		expect(
+			isDirectApplySurface({
+				archetype: "live_build",
+				sourceKind: "code_repo",
+				kind: "web_app",
+				slug: "shop",
+				icon: "figure:monitor",
+				directApply: true,
+			}),
+		).toBe(true);
+
+		const surfaceId = randomUUID();
+		const jobId = randomUUID();
+		const summary = parseSurfaceSummary({
+			id: surfaceId,
+			slug: "server-analytics",
+			title: "Server Analytics",
+			group: "products",
+			archetype: "live_build",
+			kind: "dashboard",
+			status: "active",
+			icon: "figure:bars",
+			sourceKind: "code_repo",
+			repositoryKey: "surfaces/server-analytics",
+			folderRoot: null,
+			siteSlug: "stifteren-server-analytics",
+			previewMode: "static_site",
+			autoPublish: true,
+			directApply: true,
+			history: {
+				totalCount: 3,
+				cursorSeq: 2,
+				canBack: true,
+				canForward: true,
+				busy: false,
+				backTitle: "Add temperature cards",
+				forwardTitle: "Tune spread chart",
+				lastError: "Conflict on server.js",
+				lastErrorDirection: "back",
+			},
+			liveUrl: "https://stifteren-server-analytics.qorpera.site/",
+			hasUnpublishedChanges: false,
+			unpublishedChangeCount: 0,
+			sortOrder: 4,
+		});
+		expect(summary.directApply).toBe(true);
+		expect(summary.history).toEqual({
+			totalCount: 3,
+			cursorSeq: 2,
+			canBack: true,
+			canForward: true,
+			busy: false,
+			backTitle: "Add temperature cards",
+			forwardTitle: "Tune spread chart",
+			lastError: "Conflict on server.js",
+			lastErrorDirection: "back",
+		});
+
+		const stepped = parseStepSurfaceHistoryResult({
+			jobId,
+			surfaceId,
+			direction: "back",
+			fromSeq: 2,
+			toSeq: 1,
+			history: {
+				totalCount: 3,
+				cursorSeq: 2,
+				canBack: true,
+				canForward: true,
+				busy: true,
+				backTitle: "Add temperature cards",
+				forwardTitle: "Tune spread chart",
+			},
+		});
+		expect(stepped.direction).toBe("back");
+		expect(stepped.toSeq).toBe(1);
+		expect(stepped.history?.busy).toBe(true);
+		expect(() => parseStepSurfaceHistoryResult({ ...stepped, direction: "sideways" })).toThrow(
+			"stepHistory.direction",
+		);
 	});
 });

@@ -5157,5 +5157,52 @@ describe("cloud surface runtime tools", () => {
 			briefMarkdown: null,
 		});
 		expect(siteBrief).not.toContain("## App Workbench Collaboration");
+		expect(siteBrief).toContain("## Surface Projection & Session Review");
+		expect(siteBrief).toContain(SURFACE_SESSION_REVIEW);
+
+		const dashboardBrief = buildSurfaceTurnBrief({
+			sessionId,
+			surfaceSlug: "server-analytics",
+			surfaceTitle: "Server Analytics",
+			sourceKind: "code_repo",
+			surfaceArchetype: "live_build",
+			surfaceKind: "dashboard",
+			surfaceIcon: "figure:bars",
+			repositoryKey: "surfaces/server-analytics",
+			briefMarkdown: null,
+		});
+		expect(dashboardBrief).toContain("## Surface Projection & Direct Apply");
+		expect(dashboardBrief).toContain("apply automatically to the live interface");
+		expect(dashboardBrief).toContain("Back and Forward across versions");
+		expect(dashboardBrief).not.toContain(SURFACE_SESSION_REVIEW);
+		expect(dashboardBrief).not.toContain("## App Workbench Collaboration");
+
+		const studioBrief = buildSurfaceTurnBrief({
+			sessionId,
+			surfaceSlug: "identity",
+			surfaceTitle: "Identity",
+			sourceKind: "folder",
+			surfaceArchetype: "studio",
+			surfaceKind: "identity",
+			folderRoot: "identity",
+			briefMarkdown: null,
+		});
+		expect(studioBrief).toContain("## Surface Projection & Direct Apply");
+		expect(studioBrief).toContain("apply automatically when your turn finishes");
+		expect(studioBrief).not.toContain(SURFACE_SESSION_REVIEW);
+
+		const legacySiteBrief = buildSurfaceTurnBrief({
+			sessionId,
+			surfaceSlug: "marketing",
+			surfaceTitle: "Marketing",
+			sourceKind: "code_repo",
+			surfaceArchetype: "live_build",
+			surfaceKind: "custom",
+			surfaceIcon: "page",
+			repositoryKey: "surfaces/marketing",
+			briefMarkdown: null,
+		});
+		expect(legacySiteBrief).toContain("## Surface Projection & Session Review");
+		expect(legacySiteBrief).toContain(SURFACE_SESSION_REVIEW);
 	});
 });
