@@ -40,7 +40,7 @@ if [[ -f "${SOURCE_ROOT}/../node-parity/qorpera-node-parity.mjs" ]]; then
 fi
 if [[ -f "${SOURCE_ROOT}/../../scripts/run-on-node.mjs" ]]; then
 	install -d -o root -g root -m 0755 "${INSTALL_DIR}/runner/scripts" "${INSTALL_DIR}/runner/deploy/ops-gateway"
-	for runner_file in run-on-node.mjs run-on-node-plan.mjs run-on-node-status.mjs check-comments.mjs; do
+	for runner_file in run-on-node.mjs run-on-node-plan.mjs run-on-node-status.mjs check-comments.mjs release-prep-plan.mjs check-release-train-derived-files.mjs test-hosted-db.mjs test-hosted-db-cluster.mjs; do
 		install -o root -g root -m 0644 "${SOURCE_ROOT}/../../scripts/${runner_file}" "${INSTALL_DIR}/runner/scripts/${runner_file}"
 	done
 	install -o root -g root -m 0644 "${SOURCE_ROOT}/qops.mjs" "${INSTALL_DIR}/runner/deploy/ops-gateway/qops.mjs"
