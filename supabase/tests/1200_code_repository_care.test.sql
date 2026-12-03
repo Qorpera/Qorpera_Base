@@ -302,11 +302,10 @@ begin
 	update public.qorpera_coding_executors set enabled = false where environment_id = pg_temp.care_here();
 	perform pg_temp.base_assert(pg_temp.care_names() = '', 'the executor is switched off');
 	update public.qorpera_coding_executors set enabled = true where environment_id = pg_temp.care_here();
-	-- Two executors enabled for the company: neither cares for it. A second one switched off does not count.
 	insert into public.qorpera_coding_executors(environment_id, owner, enabled, harnesses, nas_machine_id_sha256)
 	values (pg_temp.care_here(), 'exec-two', true, array['codex'], repeat('6', 64));
-	perform pg_temp.base_assert(pg_temp.care_names() = '' and pg_temp.care_names('exec-two', repeat('6', 64)) = '',
-		'two executors');
+	perform pg_temp.base_assert(pg_temp.care_names() = 'shop,site' and pg_temp.care_names('exec-two', repeat('6', 64)) = '',
+		'two executors: the first enrolled cares, the second does not');
 	update public.qorpera_coding_executors set enabled = false where owner = 'exec-two';
 	perform pg_temp.base_assert(pg_temp.care_names() = 'shop,site'
 		and pg_temp.care_names('exec-two', repeat('6', 64)) = '', 'the second is off');
@@ -390,8 +389,6 @@ begin
 	perform pg_temp.base_assert(pg_temp.care_step(v_token, 'fsck') = v_busy
 		and (pg_temp.care_shop()).care_until < clock_timestamp() + interval '11 minutes', 'busy in a run');
 	perform pg_temp.care_phase('completed');
-	-- No longer due there: care switched off, the company being deleted, a second executor, the executor off or on
-	-- another machine.
 	update public.qorpera_code_repositories set care_enabled = false where name = 'shop';
 	perform pg_temp.base_assert(pg_temp.care_step(v_token, 'fsck') = v_not_due, 'care is switched off in a run');
 	update public.qorpera_code_repositories set care_enabled = true where name = 'shop';
@@ -400,7 +397,9 @@ begin
 	perform pg_temp.base_assert(pg_temp.care_step(v_token, 'fsck') = v_not_due, 'the company is being deleted in a run');
 	delete from public.qorpera_company_deletions where profile_id = '92400000-0000-4000-8000-000000000010';
 	update public.qorpera_coding_executors set enabled = true where owner = 'exec-two';
-	perform pg_temp.base_assert(pg_temp.care_step(v_token, 'fsck') = v_not_due, 'a second executor in a run');
+	perform pg_temp.base_assert(pg_temp.care_step(v_token, 'fsck') ->> 'state' = 'go', 'a second executor in a run');
+	perform pg_temp.base_assert(pg_temp.care_step(v_token, 'fsck', 'exec-two', repeat('6', 64)) ->> 'state' = 'lost',
+		'the second executor does not take the run');
 	delete from public.qorpera_coding_executors where owner = 'exec-two';
 	update public.qorpera_coding_executors set enabled = false where environment_id = pg_temp.care_here();
 	perform pg_temp.base_assert(pg_temp.care_step(v_token, 'fsck') = v_not_due, 'the executor is switched off in a run');
