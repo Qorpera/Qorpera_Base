@@ -134,6 +134,7 @@ export const CLOUD_RUNTIME_TOOL_OPERATIONS = [
 	"archive_surface",
 	"start_surface_session",
 	"steer_surface_session",
+	"configure_surface_runtime",
 	"stage_surface_patch",
 	"stage_surface_ops_action",
 	"manage_surface_automation",

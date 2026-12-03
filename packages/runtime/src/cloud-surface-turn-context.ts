@@ -531,6 +531,7 @@ export function buildCompanyInterfacesSection(
 
 export interface SurfaceTurnBriefInput {
 	readonly sessionId: string;
+	readonly surfaceId?: string;
 	readonly surfaceSlug: string;
 	readonly surfaceTitle: string;
 	readonly sourceKind?: SurfaceSourceKind;
@@ -566,6 +567,7 @@ export interface SurfaceTurnBriefInput {
 	readonly recordChange?: CloudSurfaceToolsPort["recordChange"];
 	readonly publishArtifact?: CloudSurfaceToolsPort["publishArtifact"];
 	readonly reportProgress?: CloudSurfaceToolsPort["reportProgress"];
+	readonly configureSurfaceRuntime?: CloudSurfaceToolsPort["configureSurfaceRuntime"];
 	readonly surfaceKind?: string;
 	readonly memberImages?: readonly SurfaceMemberImage[] | null;
 	readonly viewAttachment?: SurfaceAttachmentReader;
@@ -610,6 +612,7 @@ export interface SurfaceCodingTurnBinding extends SurfaceTurnBriefInput {
 	readonly recordChange?: CloudSurfaceToolsPort["recordChange"];
 	readonly publishArtifact?: CloudSurfaceToolsPort["publishArtifact"];
 	readonly reportProgress?: CloudSurfaceToolsPort["reportProgress"];
+	readonly configureSurfaceRuntime?: CloudSurfaceToolsPort["configureSurfaceRuntime"];
 	readonly stageSurfacePatch?: SurfacePatchToolPort["stageSurfacePatch"];
 	readonly stageSurfaceOpsAction?: SurfaceOpsActionToolPort["stageSurfaceOpsAction"];
 	readonly surfaceIcon?: string | null;
@@ -685,6 +688,9 @@ export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 				'This Surface projects its underlying codebase or Company Files folder directly into the live edge Preview (up to 10,000 files / 512 MiB). For bundled static apps, configure `"preview": { "run": "...", "folder": "dist" }` in `.qorpera/checks.json` instead of committing `dist/` into git (Qorpera runs warm incremental builds with lockfile-cached dependencies). For full-stack server or hybrid apps, set `"site": { "kind": "server" | "hybrid", "folder": "dist", "port": 3000, "healthPath": "/health", "dockerfile": "Dockerfile" }` (valid `site` keys are strictly `kind`, `folder`, `port`, `healthPath`, `dockerfile`, `idleTimeoutSec`, `memoryMb`, `vcpuLimit`, `spaFallback`, `name`, `title`; listen on `process.env.PORT`; granted secrets and linked company `DATABASE_URL` are injected at runtime, where `DATABASE_URL` is read-only in Preview and read-write once published). Simple static sites without a bundler resolve `site.folder`, root `index.html`, `dist`/`build`/`out`/`public`, or `apps/<repo>*/index.html`. ' +
 				(binding.sourceKind === "native_ops" ? "" : `${SURFACE_SESSION_REVIEW} `) +
 				'Whenever you create or edit `.qorpera/checks.json` (and for multi-file codebases), run `coding_run_command` (`runChecks: true`) before `coding_finish` so schema and build checks are verified pre-flight (opt into `"surfaceGate": "stage"` to enforce checks automatically on `coding_finish`, or leave default `"none"` for instant Preview staging). ' +
+				(binding.configureSurfaceRuntime
+					? 'When this hosted app needs company Vault secrets, runtime environment variables, or a linked company database, call `configure_surface_runtime` with `action: "inspect"` to see available company Vault secret names (never values) and `action: "configure"` (`grantSecrets`, `runtimeEnvConfig`, `linkedDatabaseName`) to wire them directly before finishing — do not stop at a setup banner asking the member to grant saved secrets in Settings. '
+					: "") +
 				"Keep each staged change atomic, self-contained, and conflict-minimizing — touch only the files required for your deliverable and avoid unnecessary edits to unrelated shared files.",
 	];
 

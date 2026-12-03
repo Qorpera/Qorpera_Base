@@ -543,6 +543,8 @@ export function cloudActionEffect(
 		case "narrate_app":
 		case "narrate_explainer":
 			return "internal";
+		case "configure_surface_runtime":
+			return args.action === "inspect" ? "read" : "internal";
 		case "propose_surface":
 		case "create_surface":
 		case "start_surface_session":

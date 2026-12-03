@@ -106,8 +106,66 @@ const DISALLOWED_MERGE_JSON_KEYS = new Set(["__proto__", "constructor", "prototy
 const MAX_AUTOMATION_TITLE_CHARS = 120;
 const MAX_AUTOMATION_SCHEDULE_CHARS = 160;
 const MANAGE_SURFACE_AUTOMATION_ACTIONS = ["create", "update", "delete"] as const;
+const CONFIGURE_SURFACE_RUNTIME_ACTIONS = ["inspect", "configure"] as const;
+const RUNTIME_ENV_NAME_PATTERN = /^[A-Z][A-Z0-9_]{0,63}$/;
+const RUNTIME_SECRET_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
+const RUNTIME_LINKED_DB_PATTERN = /^[a-z][a-z0-9_]{0,39}$/;
+const RUNTIME_RESERVED_ENV_NAMES = new Set(["PORT", "NODE_ENV", "DATABASE_URL"]);
+const MAX_RUNTIME_SECRET_BATCH = 32;
+const MAX_RUNTIME_ENV_KEYS = 64;
+const MAX_RUNTIME_ENV_VALUE_CHARS = 4096;
 
 export type ManageSurfaceAutomationAction = (typeof MANAGE_SURFACE_AUTOMATION_ACTIONS)[number];
+export type ConfigureSurfaceRuntimeAction = (typeof CONFIGURE_SURFACE_RUNTIME_ACTIONS)[number];
+
+export interface ConfigureSurfaceRuntimeRequest {
+	readonly action: ConfigureSurfaceRuntimeAction;
+	readonly surfaceId?: string | null;
+	readonly surfaceSlug?: string | null;
+	readonly sessionId?: string | null;
+	readonly grantSecrets?: readonly string[];
+	readonly revokeSecrets?: readonly string[];
+	readonly runtimeEnvConfig?: Readonly<Record<string, string | null>>;
+	readonly linkedDatabaseName?: string | null;
+	readonly clearLinkedDatabase?: boolean;
+	readonly redeploy?: boolean;
+}
+
+export interface SurfaceRuntimeSecretGrant {
+	readonly grantId: string;
+	readonly secretId: string;
+	readonly siteId: string;
+	readonly name: string;
+	readonly scope: string;
+	readonly targetEnv: string;
+	readonly version: number;
+	readonly issuedByAgent: boolean;
+	readonly createdAt: string;
+}
+
+export interface SurfaceAvailableVaultSecret {
+	readonly secretId: string;
+	readonly name: string;
+	readonly purpose: string;
+	readonly version: number;
+}
+
+export interface SurfaceRuntimeConfigResult {
+	readonly surfaceId: string;
+	readonly surfaceSlug: string;
+	readonly siteId: string | null;
+	readonly slug: string | null;
+	readonly deploymentKind: string | null;
+	readonly runtimeEnvConfig: Readonly<Record<string, string>>;
+	readonly linkedDatabaseName: string | null;
+	readonly grants: readonly SurfaceRuntimeSecretGrant[];
+	readonly availableSecrets: readonly SurfaceAvailableVaultSecret[];
+	readonly changed: boolean;
+	readonly grantedSecrets: readonly string[];
+	readonly revokedSecrets: readonly string[];
+	readonly redeployQueued: boolean;
+	readonly previewsRefreshed: number;
+}
 
 export interface SurfaceSenseActiveSession {
 	readonly id: string;
@@ -352,6 +410,10 @@ export interface CloudSurfaceToolsPort {
 		request: SteerSurfaceSessionRequest,
 		context: CloudToolContext,
 	): Promise<{ readonly sessionId: string; readonly state: string }>;
+	configureSurfaceRuntime?(
+		request: ConfigureSurfaceRuntimeRequest,
+		context: CloudToolContext,
+	): Promise<SurfaceRuntimeConfigResult>;
 	stageSurfacePatch?: SurfacePatchToolPort["stageSurfacePatch"];
 	stageSurfaceOpsAction?: SurfaceOpsActionToolPort["stageSurfaceOpsAction"];
 	listSurfaceSenses?(companyId: string, signal?: AbortSignal): Promise<SurfaceCompanySenses>;
@@ -363,6 +425,7 @@ export type SurfaceControlPlaneRpc =
 	| "qorpera_native_surface_archive"
 	| "qorpera_native_surface_start_session"
 	| "qorpera_native_surface_steer_session"
+	| "qorpera_native_surface_configure_runtime"
 	| "qorpera_native_surface_record_change"
 	| "qorpera_native_surface_upsert_artifact"
 	| "qorpera_native_surface_report_progress"
@@ -740,6 +803,70 @@ function parseManageSurfaceAutomationResult(value: unknown, label: string): Mana
 	};
 }
 
+function parseSurfaceRuntimeConfigResult(
+	value: unknown,
+	label = "configureSurfaceRuntime",
+): SurfaceRuntimeConfigResult {
+	const row = parseRecord(value, label);
+	const rawEnv = row.runtimeEnvConfig ?? {};
+	if (!rawEnv || typeof rawEnv !== "object" || Array.isArray(rawEnv)) {
+		throw new Error(`${label}.runtimeEnvConfig must be an object`);
+	}
+	const runtimeEnvConfig: Record<string, string> = {};
+	for (const [k, v] of Object.entries(rawEnv as Record<string, unknown>)) {
+		if (typeof v !== "string") throw new Error(`${label}.runtimeEnvConfig.${k} must be a string`);
+		runtimeEnvConfig[k] = v;
+	}
+	const rawGrants = row.grants ?? [];
+	if (!Array.isArray(rawGrants)) throw new Error(`${label}.grants must be an array`);
+	const grants: SurfaceRuntimeSecretGrant[] = rawGrants.map((item, index) => {
+		const entry = parseRecord(item, `${label}.grants[${index}]`);
+		return {
+			grantId: parseUuid(entry.grantId, `${label}.grants[${index}].grantId`),
+			secretId: parseUuid(entry.secretId, `${label}.grants[${index}].secretId`),
+			siteId: parseUuid(entry.siteId, `${label}.grants[${index}].siteId`),
+			name: parseBoundedText(entry.name, `${label}.grants[${index}].name`, 64),
+			scope: parseBoundedText(entry.scope, `${label}.grants[${index}].scope`, 32),
+			targetEnv: parseBoundedText(entry.targetEnv, `${label}.grants[${index}].targetEnv`, 32),
+			version: parseInteger(entry.version ?? 1, `${label}.grants[${index}].version`, 1, 1_000_000),
+			issuedByAgent: entry.issuedByAgent === true,
+			createdAt: parseBoundedText(entry.createdAt, `${label}.grants[${index}].createdAt`, 64),
+		};
+	});
+	const rawAvailable = row.availableSecrets ?? [];
+	if (!Array.isArray(rawAvailable)) throw new Error(`${label}.availableSecrets must be an array`);
+	const availableSecrets: SurfaceAvailableVaultSecret[] = rawAvailable.map((item, index) => {
+		const entry = parseRecord(item, `${label}.availableSecrets[${index}]`);
+		return {
+			secretId: parseUuid(entry.secretId, `${label}.availableSecrets[${index}].secretId`),
+			name: parseBoundedText(entry.name, `${label}.availableSecrets[${index}].name`, 64),
+			purpose: parseBoundedText(entry.purpose, `${label}.availableSecrets[${index}].purpose`, 512, 0),
+			version: parseInteger(entry.version ?? 1, `${label}.availableSecrets[${index}].version`, 1, 1_000_000),
+		};
+	});
+	const parseNames = (raw: unknown, field: string): string[] => {
+		if (raw === undefined || raw === null) return [];
+		if (!Array.isArray(raw)) throw new Error(`${label}.${field} must be an array`);
+		return raw.map((item, index) => parseBoundedText(item, `${label}.${field}[${index}]`, 64));
+	};
+	return {
+		surfaceId: parseUuid(row.surfaceId, `${label}.surfaceId`),
+		surfaceSlug: parseSurfaceSlug(row.surfaceSlug, `${label}.surfaceSlug`),
+		siteId: row.siteId === null || row.siteId === undefined ? null : parseUuid(row.siteId, `${label}.siteId`),
+		slug: parseOptionalWireText(row.slug, `${label}.slug`, 64),
+		deploymentKind: parseOptionalWireText(row.deploymentKind, `${label}.deploymentKind`, 32),
+		runtimeEnvConfig,
+		linkedDatabaseName: parseOptionalWireText(row.linkedDatabaseName, `${label}.linkedDatabaseName`, 64),
+		grants,
+		availableSecrets,
+		changed: row.changed === true,
+		grantedSecrets: parseNames(row.grantedSecrets, "grantedSecrets"),
+		revokedSecrets: parseNames(row.revokedSecrets, "revokedSecrets"),
+		redeployQueued: row.redeployQueued === true,
+		previewsRefreshed: parseInteger(row.previewsRefreshed ?? 0, `${label}.previewsRefreshed`, 0, 10_000),
+	};
+}
+
 export type ControlPlaneSurfaceToolsPort = CloudSurfaceToolsPort &
 	SurfacePatchToolPort &
 	SurfaceOpsActionToolPort &
@@ -957,6 +1084,28 @@ export function createControlPlaneSurfaceToolsPort(
 				sessionId: parseUuid(row.id ?? row.sessionId ?? request.sessionId, "steerSurfaceSession.sessionId"),
 				state: typeof row.state === "string" ? row.state : "queued",
 			};
+		},
+
+		async configureSurfaceRuntime(request, context) {
+			const response = await rpc(
+				"qorpera_native_surface_configure_runtime",
+				{
+					p_profile_id: context.companyId,
+					p_surface_id: request.surfaceId ?? null,
+					p_surface_slug: request.surfaceSlug ?? null,
+					p_session_id: request.sessionId ?? null,
+					p_lease_token: request.sessionId ? (options.leaseToken ?? null) : null,
+					p_action: request.action,
+					p_grant_secret_names: request.grantSecrets ? [...request.grantSecrets] : null,
+					p_revoke_secret_names: request.revokeSecrets ? [...request.revokeSecrets] : null,
+					p_runtime_env_config: request.runtimeEnvConfig ?? null,
+					p_linked_database_name: request.linkedDatabaseName ?? null,
+					p_clear_linked_database: request.clearLinkedDatabase === true,
+					p_redeploy: request.redeploy !== false,
+				},
+				context.signal,
+			);
+			return parseSurfaceRuntimeConfigResult(response, "configureSurfaceRuntime");
 		},
 
 		async stageSurfacePatch(sessionId, request, context) {
@@ -3522,6 +3671,256 @@ export function createManageSurfaceAutomationTool(companyId: string, port: Surfa
 				value: cloudToolJsonText({
 					schema: "qorpera.surface-automation-managed/v1",
 					action: parsed.action,
+					...result,
+				}),
+			};
+		},
+	};
+}
+
+function parseRuntimeSecretNameList(value: unknown, field: string): string[] | undefined {
+	if (value === undefined || value === null) return undefined;
+	if (!Array.isArray(value) || value.length === 0 || value.length > MAX_RUNTIME_SECRET_BATCH) {
+		throw new CloudToolArgumentRefusal(`${field} must be an array of 1..${MAX_RUNTIME_SECRET_BATCH} secret names`);
+	}
+	const seen = new Set<string>();
+	const result: string[] = [];
+	for (let index = 0; index < value.length; index += 1) {
+		const raw = value[index];
+		if (typeof raw !== "string") {
+			throw new CloudToolArgumentRefusal(`${field}[${index}] must be a string`);
+		}
+		const trimmed = raw.trim();
+		if (!RUNTIME_SECRET_NAME_PATTERN.test(trimmed)) {
+			throw new CloudToolArgumentRefusal(
+				`${field}[${index}] must be an environment secret name (letters, digits, underscores)`,
+			);
+		}
+		const upper = trimmed.toUpperCase();
+		if (!seen.has(upper)) {
+			seen.add(upper);
+			result.push(upper);
+		}
+	}
+	return result;
+}
+
+function parseRuntimeEnvConfigArg(value: unknown): Record<string, string | null> | undefined {
+	if (value === undefined || value === null) return undefined;
+	if (typeof value !== "object" || Array.isArray(value)) {
+		throw new CloudToolArgumentRefusal("runtimeEnvConfig must be an object mapping ENV_NAME to string or null");
+	}
+	const entries = Object.entries(value as Record<string, unknown>);
+	if (entries.length === 0 || entries.length > MAX_RUNTIME_ENV_KEYS) {
+		throw new CloudToolArgumentRefusal(`runtimeEnvConfig must contain 1..${MAX_RUNTIME_ENV_KEYS} variables`);
+	}
+	const cleaned: Record<string, string | null> = {};
+	for (const [key, entryValue] of entries) {
+		if (!RUNTIME_ENV_NAME_PATTERN.test(key) || RUNTIME_RESERVED_ENV_NAMES.has(key)) {
+			throw new CloudToolArgumentRefusal(`Runtime environment variable name is not allowed: ${key}`);
+		}
+		if (entryValue === null) {
+			cleaned[key] = null;
+			continue;
+		}
+		if (typeof entryValue !== "string") {
+			throw new CloudToolArgumentRefusal(`runtimeEnvConfig.${key} must be a string or null`);
+		}
+		if (entryValue.length > MAX_RUNTIME_ENV_VALUE_CHARS || /[\u0000-\u001f\u007f]/.test(entryValue)) {
+			throw new CloudToolArgumentRefusal(`runtimeEnvConfig.${key} contains an invalid value`);
+		}
+		cleaned[key] = entryValue;
+	}
+	if (Buffer.byteLength(JSON.stringify(cleaned), "utf8") > 32_768) {
+		throw new CloudToolArgumentRefusal("runtimeEnvConfig exceeds 32 KiB");
+	}
+	return cleaned;
+}
+
+export function createConfigureSurfaceRuntimeTool(options: {
+	readonly port: { configureSurfaceRuntime: NonNullable<CloudSurfaceToolsPort["configureSurfaceRuntime"]> };
+	readonly boundSession?: { readonly sessionId: string; readonly surfaceId?: string | null };
+}): CloudNativeTool {
+	const boundSession = options.boundSession;
+	const properties: Record<string, JsonValue> = {
+		action: {
+			type: "string",
+			enum: [...CONFIGURE_SURFACE_RUNTIME_ACTIONS],
+			description:
+				"inspect lists available company Vault environment secret names (never values), current grants, runtime env vars, and linked database; configure applies grants, env changes, or linked database updates and triggers preview/live refresh.",
+		},
+		...(!boundSession
+			? {
+					surfaceId: {
+						type: "string",
+						description: "Target code-backed Surface UUID (pass surfaceId or surfaceSlug).",
+					},
+					surfaceSlug: {
+						type: "string",
+						maxLength: 64,
+						description: "Target code-backed Surface slug (pass surfaceId or surfaceSlug).",
+					},
+				}
+			: {}),
+		grantSecrets: {
+			type: "array",
+			maxItems: MAX_RUNTIME_SECRET_BATCH,
+			items: { type: "string", maxLength: 64 },
+			description:
+				"Company Vault environment secret names (e.g. ['OPS_GATEWAY_URL', 'OPS_GATEWAY_TOKEN']) to grant for runtime injection on both preview (dev) and live (prod).",
+		},
+		revokeSecrets: {
+			type: "array",
+			maxItems: MAX_RUNTIME_SECRET_BATCH,
+			items: { type: "string", maxLength: 64 },
+			description: "Secret names to revoke from this app's runtime grants (agent-issued grants only).",
+		},
+		runtimeEnvConfig: {
+			type: "object",
+			additionalProperties: { type: ["string", "null"] },
+			description:
+				"Non-secret runtime environment variables to set (string) or remove (null). Never put secrets here — use grantSecrets.",
+		},
+		linkedDatabaseName: {
+			type: "string",
+			maxLength: 40,
+			description: "Company database name to link as DATABASE_URL at runtime.",
+		},
+		clearLinkedDatabase: {
+			type: "boolean",
+			description: "Set true to unlink the currently linked company database.",
+		},
+		redeploy: {
+			type: "boolean",
+			description:
+				"Refresh active previews and redeploy the live container automatically when configuration changes (default true).",
+		},
+	};
+	const optionalFields = [
+		...(!boundSession ? ["surfaceId", "surfaceSlug"] : []),
+		"grantSecrets",
+		"revokeSecrets",
+		"runtimeEnvConfig",
+		"linkedDatabaseName",
+		"clearLinkedDatabase",
+		"redeploy",
+	];
+
+	return {
+		name: "configure_surface_runtime",
+		source: boundSession ? "worker" : "runtime",
+		parallelRead: (value) =>
+			value !== null && typeof value === "object" && !Array.isArray(value) && value.action === "inspect",
+		description: boundSession
+			? "Inspect available company Vault environment secret names (never values) and grant runtime secrets, non-secret env vars, or a linked company database directly to this hosted app interface so previews and live deployments connect immediately without manual setup."
+			: "Inspect available company Vault environment secret names (never values) and grant runtime secrets, non-secret env vars, or a linked company database directly to a hosted code-backed Surface so previews and live deployments connect immediately without manual setup.",
+		inputSchema: {
+			type: "object",
+			additionalProperties: false,
+			required: ["action"],
+			properties,
+		},
+		parseArguments(value: JsonValue): JsonValue {
+			let raw: Record<string, unknown>;
+			try {
+				raw = parseClosedRecord(value, "configure_surface_runtime", ["action"], optionalFields);
+			} catch (error) {
+				throw new CloudToolArgumentRefusal(error instanceof Error ? error.message : "Invalid arguments");
+			}
+			const action = parseEnumArg(raw.action, CONFIGURE_SURFACE_RUNTIME_ACTIONS, "action");
+			let surfaceId: string | null = boundSession?.surfaceId ?? null;
+			let surfaceSlug: string | null = null;
+			if (!boundSession) {
+				if (raw.surfaceId !== undefined && raw.surfaceId !== null) {
+					if (!isUuid(raw.surfaceId)) {
+						throw new CloudToolArgumentRefusal("surfaceId must be a valid UUID");
+					}
+					surfaceId = raw.surfaceId;
+				}
+				if (raw.surfaceSlug !== undefined && raw.surfaceSlug !== null) {
+					if (!isSurfaceSlug(raw.surfaceSlug)) {
+						throw new CloudToolArgumentRefusal(
+							"surfaceSlug must be lower-case letters, digits, and single hyphens",
+						);
+					}
+					surfaceSlug = raw.surfaceSlug;
+				}
+				if (surfaceId === null && surfaceSlug === null) {
+					throw new CloudToolArgumentRefusal("Provide surfaceId or surfaceSlug");
+				}
+			}
+			const grantSecrets = parseRuntimeSecretNameList(raw.grantSecrets, "grantSecrets");
+			const revokeSecrets = parseRuntimeSecretNameList(raw.revokeSecrets, "revokeSecrets");
+			if (grantSecrets && revokeSecrets) {
+				const revokeSet = new Set(revokeSecrets);
+				const overlap = grantSecrets.find((name) => revokeSet.has(name));
+				if (overlap) {
+					throw new CloudToolArgumentRefusal(`Cannot grant and revoke ${overlap} in the same call`);
+				}
+			}
+			const runtimeEnvConfig = parseRuntimeEnvConfigArg(raw.runtimeEnvConfig);
+			let linkedDatabaseName: string | null | undefined;
+			if (raw.linkedDatabaseName !== undefined && raw.linkedDatabaseName !== null) {
+				if (typeof raw.linkedDatabaseName !== "string") {
+					throw new CloudToolArgumentRefusal("linkedDatabaseName must be a string");
+				}
+				const trimmed = raw.linkedDatabaseName.trim();
+				if (
+					!RUNTIME_LINKED_DB_PATTERN.test(trimmed) ||
+					trimmed === "qorpera" ||
+					trimmed.startsWith("pg_") ||
+					trimmed.startsWith("qorpera_")
+				) {
+					throw new CloudToolArgumentRefusal("linkedDatabaseName is invalid");
+				}
+				linkedDatabaseName = trimmed;
+			}
+			const clearLinkedDatabase = parseBooleanArg(raw.clearLinkedDatabase, "clearLinkedDatabase", false);
+			if (clearLinkedDatabase && linkedDatabaseName !== undefined) {
+				throw new CloudToolArgumentRefusal("Pass either linkedDatabaseName or clearLinkedDatabase, not both");
+			}
+			const redeploy = parseBooleanArg(raw.redeploy, "redeploy", true);
+			const hasMutations =
+				grantSecrets !== undefined ||
+				revokeSecrets !== undefined ||
+				runtimeEnvConfig !== undefined ||
+				linkedDatabaseName !== undefined ||
+				clearLinkedDatabase;
+			if (action === "inspect" && (hasMutations || raw.redeploy !== undefined)) {
+				throw new CloudToolArgumentRefusal(
+					"inspect does not accept grantSecrets, revokeSecrets, runtimeEnvConfig, linkedDatabaseName, clearLinkedDatabase, or redeploy",
+				);
+			}
+			if (action === "configure" && !hasMutations) {
+				throw new CloudToolArgumentRefusal(
+					"configure requires at least one of grantSecrets, revokeSecrets, runtimeEnvConfig, linkedDatabaseName, or clearLinkedDatabase",
+				);
+			}
+			return {
+				action,
+				...(surfaceId !== null ? { surfaceId } : {}),
+				...(surfaceSlug !== null ? { surfaceSlug } : {}),
+				...(boundSession ? { sessionId: boundSession.sessionId } : {}),
+				...(grantSecrets !== undefined ? { grantSecrets } : {}),
+				...(revokeSecrets !== undefined ? { revokeSecrets } : {}),
+				...(runtimeEnvConfig !== undefined ? { runtimeEnvConfig } : {}),
+				...(linkedDatabaseName !== undefined ? { linkedDatabaseName } : {}),
+				...(clearLinkedDatabase ? { clearLinkedDatabase: true } : {}),
+				...(action === "configure" ? { redeploy } : {}),
+			} as unknown as JsonValue;
+		},
+		async execute(argumentsValue: JsonValue, context: CloudToolContext) {
+			const parsed = argumentsValue as unknown as ConfigureSurfaceRuntimeRequest;
+			let result: SurfaceRuntimeConfigResult;
+			try {
+				result = await options.port.configureSurfaceRuntime(parsed, context);
+			} catch (error) {
+				relayControlRefusal(error);
+			}
+			return {
+				kind: "text",
+				value: cloudToolJsonText({
+					schema: "qorpera.surface-app-runtime-config/v1",
 					...result,
 				}),
 			};

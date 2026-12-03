@@ -249,6 +249,7 @@ import {
 	type CloudSurfaceToolsPort,
 	type ControlPlaneSurfaceToolsPortOptions,
 	createArchiveSurfaceTool,
+	createConfigureSurfaceRuntimeTool,
 	createControlPlaneSurfaceToolsPort,
 	createCreateSurfaceTool,
 	createManageSurfaceAutomationTool,
@@ -330,7 +331,10 @@ export { type ControlPlaneSurfaceToolsPortOptions, createControlPlaneSurfaceTool
 
 type CloudRuntimeSurfaceToolsPort = Pick<CloudSurfaceToolsPort, "createSurface" | "startSurfaceSession"> &
 	Partial<
-		Pick<CloudSurfaceToolsPort, "archiveSurface" | "listSurfaceSenses" | "manageAutomation" | "steerSurfaceSession">
+		Pick<
+			CloudSurfaceToolsPort,
+			"archiveSurface" | "listSurfaceSenses" | "manageAutomation" | "steerSurfaceSession" | "configureSurfaceRuntime"
+		>
 	>;
 
 const EXPLICIT_MEMBER_DOC_PATTERN =
@@ -1919,6 +1923,19 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 																}),
 															]
 														: []),
+													...(this.#surfaceTools.configureSurfaceRuntime
+														? [
+																createConfigureSurfaceRuntimeTool({
+																	port: {
+																		configureSurfaceRuntime: (runtimeRequest, toolContext) =>
+																			this.#surfaceTools!.configureSurfaceRuntime!(
+																				runtimeRequest,
+																				toolContext,
+																			),
+																	},
+																}),
+															]
+														: []),
 													...(this.#surfaceTools.manageAutomation
 														? [
 																createManageSurfaceAutomationTool(identity.companyId, {
@@ -2445,6 +2462,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 				: undefined;
 		return {
 			sessionId,
+			...(typeof sessionTurnRaw.surfaceId === "string" ? { surfaceId: sessionTurnRaw.surfaceId } : {}),
 			surfaceSlug,
 			surfaceTitle,
 			sourceKind,
@@ -2492,6 +2510,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			recordChange: surfaceTools.recordChange,
 			publishArtifact: surfaceTools.publishArtifact,
 			reportProgress: surfaceTools.reportProgress,
+			...(sourceKind === "code_repo" ? { configureSurfaceRuntime: surfaceTools.configureSurfaceRuntime } : {}),
 			stageSurfacePatch: surfaceTools.stageSurfacePatch,
 			stageSurfaceOpsAction: surfaceTools.stageSurfaceOpsAction,
 			...(narratePort ? { narrateExplainer: narratePort, stageBytes: narratePort.stageBytes } : {}),
