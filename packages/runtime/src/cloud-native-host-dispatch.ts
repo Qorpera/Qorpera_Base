@@ -133,6 +133,7 @@ export const NATIVE_HOST_CALLS: ReadonlyMap<string, "standard" | "long"> = new M
 	["qorpera_native_office_capture", "standard"],
 	["qorpera_native_office_descriptor", "standard"],
 	["qorpera_native_surface_complete_turn", "standard"],
+	["qorpera_native_surface_configure_runtime", "standard"],
 	["qorpera_native_surface_describe_senses", "standard"],
 	["qorpera_native_surface_manage_automation", "standard"],
 	["qorpera_native_surface_propose", "standard"],

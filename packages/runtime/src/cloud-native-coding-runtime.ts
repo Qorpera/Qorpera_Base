@@ -111,6 +111,7 @@ import {
 	createCodingPublishArtifactTool,
 	createCodingRecordChangeTool,
 	createCodingReportProgressTool,
+	createConfigureSurfaceRuntimeTool,
 	parseSurfaceAskOptions,
 	SURFACE_ASK_OPTIONS_SCHEMA,
 	surfaceAskButtonRules,
@@ -1468,6 +1469,17 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 					? [
 							createCodingReportProgressTool(surfaceSession.sessionId, {
 								reportProgress: surfaceSession.reportProgress,
+							}),
+						]
+					: []),
+				...(surfaceSession && !surfaceSession.isInternalReconciliation && surfaceSession.configureSurfaceRuntime
+					? [
+							createConfigureSurfaceRuntimeTool({
+								port: { configureSurfaceRuntime: surfaceSession.configureSurfaceRuntime },
+								boundSession: {
+									sessionId: surfaceSession.sessionId,
+									surfaceId: surfaceSession.surfaceId ?? null,
+								},
 							}),
 						]
 					: []),
