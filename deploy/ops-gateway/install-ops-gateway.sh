@@ -19,7 +19,7 @@ if ! id -u "${SERVICE_USER}" >/dev/null 2>&1; then
 fi
 
 install -d -o root -g root -m 0755 "${INSTALL_DIR}"
-for file in cli.mjs config.mjs fleet.mjs qops.mjs server.mjs store.mjs test-runs.mjs webauthn.mjs ui.html; do
+for file in cli.mjs config.mjs deploys.mjs fleet.mjs qops.mjs server.mjs shells.mjs store.mjs test-runs.mjs webauthn.mjs ui.html; do
 	if [[ ! -f "${SOURCE_ROOT}/${file}" || -L "${SOURCE_ROOT}/${file}" ]]; then
 		echo "Missing source file: ${SOURCE_ROOT}/${file}" >&2
 		exit 1

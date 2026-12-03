@@ -18,6 +18,10 @@ Commands:
   test-status <runId>
   test-logs <runId>
   test-cancel <runId>
+  deploy-list [--limit <n>]
+  deploy-propose --kind <sql-only|runtime-roll|node-release|edge-functions|service-restart> --reason <text> [flags]
+  deploy-status <deployId>
+  deploy-logs <deployId>
 
 Environment:
   QORPERA_OPS_GATEWAY_URL     Gateway origin (e.g. https://ops.qorpera.com)
@@ -149,6 +153,12 @@ export function createOpsClient({ url, token, fetchImpl = fetch } = {}) {
 		streamTestRun: (runId, onEvent, { signal } = {}) =>
 			requestSse(`/v1/test-runs/${encodeURIComponent(runId)}/stream`, onEvent, { signal }),
 		cancelTestRun: (runId) => requestJson(`/v1/test-runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" }),
+		listDeploys: (limit = 30) => requestJson(`/v1/deploys?limit=${encodeURIComponent(String(limit))}`),
+		proposeDeploy: (payload) => requestJson("/v1/deploys", { method: "POST", body: payload }),
+		getDeploy: (deployId, { includeLog = false } = {}) =>
+			requestJson(`/v1/deploys/${encodeURIComponent(deployId)}${includeLog ? "?includeLog=1" : ""}`),
+		streamDeploy: (deployId, onEvent, { signal } = {}) =>
+			requestSse(`/v1/deploys/${encodeURIComponent(deployId)}/stream`, onEvent, { signal }),
 	};
 }
 
@@ -263,6 +273,62 @@ export async function runQopsCli(argv, { env = process.env, stdout = process.std
 	}
 	if (cmd === "test-cancel" && rest[0]) {
 		printJson(await client.cancelTestRun(rest[0]));
+		return 0;
+	}
+	if (cmd === "deploy-list") {
+		let limit = 30;
+		for (let i = 0; i < rest.length; i++) {
+			if (rest[i] === "--limit") limit = Number(rest[++i]);
+		}
+		printJson(await client.listDeploys(limit));
+		return 0;
+	}
+	if (cmd === "deploy-status" && rest[0]) {
+		printJson(await client.getDeploy(rest[0]));
+		return 0;
+	}
+	if (cmd === "deploy-logs" && rest[0]) {
+		let failed = false;
+		await client.streamDeploy(rest[0], (event, raw) => {
+			if (event === "chunk") stdout.write(JSON.parse(raw).text);
+			else if (event === "done") {
+				const rec = JSON.parse(raw);
+				failed = ["paused_on_error", "rollback_failed", "rehearsal_failed", "rejected"].includes(rec.status);
+			}
+		});
+		return failed ? 1 : 0;
+	}
+	if (cmd === "deploy-propose") {
+		const payload = {};
+		const migrations = [];
+		const functions = [];
+		const nodes = [];
+		for (let i = 0; i < rest.length; i++) {
+			const flag = rest[i];
+			const val = rest[++i];
+			if (val === undefined) throw new Error(`Flag ${flag} requires a value`);
+			if (flag === "--kind") payload.kind = val;
+			else if (flag === "--reason") payload.reason = val;
+			else if (flag === "--commit") payload.commitSha = val;
+			else if (flag === "--base-commit") payload.baseCommit = val;
+			else if (flag === "--migration") migrations.push(val);
+			else if (flag === "--activation") payload.activationMigration = val;
+			else if (flag === "--from-version") payload.fromVersion = Number(val);
+			else if (flag === "--to-version") payload.toVersion = Number(val);
+			else if (flag === "--from-sha") payload.fromSha = val;
+			else if (flag === "--to-sha") payload.toSha = val;
+			else if (flag === "--empty") payload.empty = val;
+			else if (flag === "--node-release") payload.nodeReleaseRevision = Number(val);
+			else if (flag === "--revision") payload.revision = Number(val);
+			else if (flag === "--function") functions.push(val);
+			else if (flag === "--service") payload.service = val;
+			else if (flag === "--node") nodes.push(val);
+			else throw new Error(`Unknown deploy-propose flag: ${flag}`);
+		}
+		if (migrations.length) payload.migrations = migrations;
+		if (functions.length) payload.functions = functions;
+		if (nodes.length) payload.nodes = nodes;
+		printJson(await client.proposeDeploy(payload));
 		return 0;
 	}
 	throw new Error(`Invalid arguments for '${cmd}'\n\n${USAGE}`);

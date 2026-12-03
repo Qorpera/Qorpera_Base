@@ -174,6 +174,180 @@ function validateTestMachinesConfig(raw) {
 	});
 }
 
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const SERVICE_KEY_PATTERN = /^[a-z][a-z0-9-]{0,63}$/;
+
+function validateDeployConfig(raw, nodes, { allowLoopbackHttp = false } = {}) {
+	if (raw === undefined || raw === null) return null;
+	assertObject(raw, "deploy");
+	const releaseKeyFile =
+		raw.releaseKeyFile !== undefined && raw.releaseKeyFile !== null
+			? assertNonEmptyString(raw.releaseKeyFile, "deploy.releaseKeyFile", 1024)
+			: null;
+	const operatorDatabase =
+		raw.operatorDatabase !== undefined && raw.operatorDatabase !== null
+			? validateDatabaseConfig("operator", raw.operatorDatabase)
+			: null;
+	const nodeOrderRaw = raw.nodeOrder ?? Object.keys(nodes).sort();
+	assertCondition(Array.isArray(nodeOrderRaw) && nodeOrderRaw.length <= 16, "deploy.nodeOrder must be an array");
+	for (const name of nodeOrderRaw) {
+		assertCondition(typeof name === "string" && Object.hasOwn(nodes, name), `deploy.nodeOrder references unknown node ${name}`);
+	}
+	const nodeIdsRaw = raw.nodeIds ?? {};
+	assertObject(nodeIdsRaw, "deploy.nodeIds");
+	const nodeIds = {};
+	for (const [name, id] of Object.entries(nodeIdsRaw)) {
+		assertCondition(Object.hasOwn(nodes, name), `deploy.nodeIds references unknown node ${name}`);
+		assertCondition(typeof id === "string" && UUID_PATTERN.test(id), `deploy.nodeIds.${name} must be a UUID`);
+		nodeIds[name] = id;
+	}
+	let edgeFunctions = null;
+	if (raw.edgeFunctions !== undefined && raw.edgeFunctions !== null) {
+		assertObject(raw.edgeFunctions, "deploy.edgeFunctions");
+		const host = assertNonEmptyString(raw.edgeFunctions.host, "deploy.edgeFunctions.host", 253);
+		assertCondition(HOST_PATTERN.test(host), "deploy.edgeFunctions.host: invalid host");
+		const sshUser = assertNonEmptyString(raw.edgeFunctions.sshUser, "deploy.edgeFunctions.sshUser", 32);
+		assertCondition(USER_PATTERN.test(sshUser), "deploy.edgeFunctions.sshUser: invalid sshUser");
+		const sshPort =
+			raw.edgeFunctions.sshPort !== undefined
+				? assertPositiveInt(raw.edgeFunctions.sshPort, "deploy.edgeFunctions.sshPort", 1, 65535)
+				: 22;
+		const sshKeyFile = assertNonEmptyString(raw.edgeFunctions.sshKeyFile, "deploy.edgeFunctions.sshKeyFile", 1024);
+		const knownHostsFile = assertNonEmptyString(raw.edgeFunctions.knownHostsFile, "deploy.edgeFunctions.knownHostsFile", 1024);
+		const functionsDir = assertNonEmptyString(raw.edgeFunctions.functionsDir, "deploy.edgeFunctions.functionsDir", 512);
+		assertCondition(isAbsolute(functionsDir), "deploy.edgeFunctions.functionsDir must be an absolute path");
+		const restartCommand = raw.edgeFunctions.restartCommand ?? [];
+		assertCondition(
+			Array.isArray(restartCommand) && restartCommand.length <= 16 && restartCommand.every((s) => typeof s === "string" && s.length > 0 && !/[\0\r\n]/.test(s)),
+			"deploy.edgeFunctions.restartCommand must be an array of non-empty strings",
+		);
+		edgeFunctions = Object.freeze({
+			host,
+			sshUser,
+			sshPort,
+			sshKeyFile,
+			knownHostsFile,
+			functionsDir,
+			restartCommand: Object.freeze([...restartCommand]),
+		});
+	}
+	const allowedServicesRaw = raw.allowedServices ?? {};
+	assertObject(allowedServicesRaw, "deploy.allowedServices");
+	const allowedServices = {};
+	for (const [key, entry] of Object.entries(allowedServicesRaw)) {
+		assertCondition(SERVICE_KEY_PATTERN.test(key), `deploy.allowedServices.${key}: invalid service key`);
+		assertObject(entry, `deploy.allowedServices.${key}`);
+		const unit = assertNonEmptyString(entry.unit, `deploy.allowedServices.${key}.unit`, 128);
+		assertCondition(ALLOWED_UNIT_PATTERN.test(unit), `deploy.allowedServices.${key}.unit: disallowed unit ${unit}`);
+		assertCondition(Array.isArray(entry.nodes) && entry.nodes.length >= 1, `deploy.allowedServices.${key}.nodes must be non-empty`);
+		for (const nodeName of entry.nodes) {
+			assertCondition(Object.hasOwn(nodes, nodeName), `deploy.allowedServices.${key}.nodes references unknown node ${nodeName}`);
+		}
+		allowedServices[key] = Object.freeze({
+			key,
+			unit,
+			nodes: Object.freeze([...new Set(entry.nodes)]),
+		});
+	}
+	let webhookUrl = null;
+	if (raw.webhookUrl !== undefined && raw.webhookUrl !== null && raw.webhookUrl !== "") {
+		const parsed = new URL(assertNonEmptyString(raw.webhookUrl, "deploy.webhookUrl", 512));
+		const isLoopback = parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost";
+		assertCondition(
+			parsed.protocol === "https:" || (allowLoopbackHttp && isLoopback && parsed.protocol === "http:"),
+			"deploy.webhookUrl must use https",
+		);
+		webhookUrl = parsed.toString();
+	}
+	const webhookSecretFile =
+		raw.webhookSecretFile !== undefined && raw.webhookSecretFile !== null
+			? assertNonEmptyString(raw.webhookSecretFile, "deploy.webhookSecretFile", 1024)
+			: null;
+	const workDir =
+		raw.workDir !== undefined && raw.workDir !== null
+			? assertNonEmptyString(raw.workDir, "deploy.workDir", 1024)
+			: null;
+	if (workDir !== null) assertCondition(isAbsolute(workDir), "deploy.workDir must be an absolute path");
+	const drainPollMs =
+		raw.drainPollMs !== undefined ? assertPositiveInt(raw.drainPollMs, "deploy.drainPollMs", 50, 60_000) : 5_000;
+	const drainTimeoutMs =
+		raw.drainTimeoutMs !== undefined
+			? assertPositiveInt(raw.drainTimeoutMs, "deploy.drainTimeoutMs", 1_000, 3_600_000)
+			: 900_000;
+	return Object.freeze({
+		releaseKeyFile,
+		operatorDatabase,
+		nodeOrder: Object.freeze([...nodeOrderRaw]),
+		nodeIds: Object.freeze(nodeIds),
+		edgeFunctions,
+		allowedServices: Object.freeze(allowedServices),
+		webhookUrl,
+		webhookSecretFile,
+		workDir,
+		drainPollMs,
+		drainTimeoutMs,
+	});
+}
+
+function validateShellsConfig(raw, nodes) {
+	if (raw === undefined || raw === null) return null;
+	assertObject(raw, "shells");
+	const enabled = raw.enabled !== undefined ? Boolean(raw.enabled) : true;
+	const defaultTtlSeconds =
+		raw.defaultTtlSeconds !== undefined ? assertPositiveInt(raw.defaultTtlSeconds, "shells.defaultTtlSeconds", 60, 3600) : 900;
+	const maxTtlSeconds =
+		raw.maxTtlSeconds !== undefined ? assertPositiveInt(raw.maxTtlSeconds, "shells.maxTtlSeconds", 60, 7200) : 3600;
+	assertCondition(defaultTtlSeconds <= maxTtlSeconds, "shells.defaultTtlSeconds must be <= maxTtlSeconds");
+	const maxConcurrent =
+		raw.maxConcurrent !== undefined ? assertPositiveInt(raw.maxConcurrent, "shells.maxConcurrent", 1, 8) : 2;
+	const targetsRaw = raw.targets ?? {};
+	assertObject(targetsRaw, "shells.targets");
+	const targets = {};
+	for (const [name, entry] of Object.entries(targetsRaw)) {
+		assertCondition(NAME_PATTERN.test(name), `shells.targets.${name}: invalid target name`);
+		assertObject(entry, `shells.targets.${name}`);
+		if (entry.node !== undefined) {
+			const node = nodes[entry.node];
+			assertCondition(Boolean(node), `shells.targets.${name}.node references unknown node ${entry.node}`);
+			targets[name] = Object.freeze({
+				name,
+				host: node.host,
+				sshUser: node.sshUser,
+				sshPort: node.sshPort,
+				sshKeyFile: node.sshKeyFile,
+				knownHostsFile: node.knownHostsFile,
+				jump: null,
+			});
+		} else {
+			const host = assertNonEmptyString(entry.host, `shells.targets.${name}.host`, 253);
+			assertCondition(HOST_PATTERN.test(host), `shells.targets.${name}.host: invalid host`);
+			const sshUser = assertNonEmptyString(entry.sshUser, `shells.targets.${name}.sshUser`, 32);
+			assertCondition(USER_PATTERN.test(sshUser), `shells.targets.${name}.sshUser: invalid sshUser`);
+			const sshPort =
+				entry.sshPort !== undefined ? assertPositiveInt(entry.sshPort, `shells.targets.${name}.sshPort`, 1, 65535) : 22;
+			const sshKeyFile = assertNonEmptyString(entry.sshKeyFile, `shells.targets.${name}.sshKeyFile`, 1024);
+			const knownHostsFile = assertNonEmptyString(entry.knownHostsFile, `shells.targets.${name}.knownHostsFile`, 1024);
+			const jump = entry.jump ? assertNonEmptyString(entry.jump, `shells.targets.${name}.jump`, 253) : null;
+			targets[name] = Object.freeze({
+				name,
+				host,
+				sshUser,
+				sshPort,
+				sshKeyFile,
+				knownHostsFile,
+				jump,
+			});
+		}
+	}
+	return Object.freeze({
+		enabled,
+		defaultTtlSeconds,
+		maxTtlSeconds,
+		maxConcurrent,
+		targets: Object.freeze(targets),
+	});
+}
+
 export function validateConfig(raw, { allowLoopbackHttp = false } = {}) {
 	assertObject(raw, "config");
 	assertCondition(raw.schema === OPS_GATEWAY_CONFIG_SCHEMA, `config.schema must be ${OPS_GATEWAY_CONFIG_SCHEMA}`);
@@ -220,6 +394,8 @@ export function validateConfig(raw, { allowLoopbackHttp = false } = {}) {
 	);
 
 	const testMachines = validateTestMachinesConfig(raw.testMachines);
+	const deploy = validateDeployConfig(raw.deploy, nodes, { allowLoopbackHttp });
+	const shells = validateShellsConfig(raw.shells, nodes);
 
 	const limitsRaw = raw.limits ?? {};
 	assertObject(limitsRaw, "limits");
@@ -263,6 +439,8 @@ export function validateConfig(raw, { allowLoopbackHttp = false } = {}) {
 		nodes,
 		databases,
 		testMachines,
+		deploy,
+		shells,
 		limits,
 	});
 }

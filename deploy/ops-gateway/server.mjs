@@ -2,7 +2,9 @@ import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { DeployManager } from "./deploys.mjs";
 import { createFleetAdapter, redactSensitiveOutput } from "./fleet.mjs";
+import { ShellManager } from "./shells.mjs";
 import { AUTOMATION_SCOPES, OpsStore } from "./store.mjs";
 import { TestRunManager } from "./test-runs.mjs";
 import {
@@ -117,6 +119,8 @@ export function createOpsGatewayApp(config, overrides = {}) {
 		});
 	const fleet = overrides.fleet ?? createFleetAdapter(config, overrides.fleetOverrides);
 	const testRuns = overrides.testRuns ?? new TestRunManager(config, store, overrides.testRunOverrides);
+	const deploys = overrides.deploys ?? new DeployManager(config, store, overrides.deployOverrides);
+	const shells = overrides.shells ?? new ShellManager(config, store, overrides.shellOverrides);
 	const isHttps = config.publicOrigin.startsWith("https://");
 	const cookieName = isHttps ? "__Host-qorpera_ops_session" : "qorpera_ops_session";
 	const crossOriginAllowed = config.allowedOrigins.length > 1;
@@ -256,7 +260,7 @@ export function createOpsGatewayApp(config, overrides = {}) {
 
 		try {
 			if (req.method === "GET" && pathname === "/healthz") {
-				sendJson(res, 200, { ok: true, service: "qorpera-ops-gateway", phase: 1 }, cors);
+				sendJson(res, 200, { ok: true, service: "qorpera-ops-gateway", phase: 3 }, cors);
 				return;
 			}
 
@@ -268,7 +272,7 @@ export function createOpsGatewayApp(config, overrides = {}) {
 					"x-frame-options": "DENY",
 					"referrer-policy": "no-referrer",
 					"content-security-policy":
-						"default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+						"default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
 				});
 				res.end(uiHtml);
 				return;
@@ -822,6 +826,162 @@ export function createOpsGatewayApp(config, overrides = {}) {
 				return;
 			}
 
+			if (req.method === "GET" && pathname === "/v1/deploys") {
+				const actor = authorize(req, res, cors, { requireScope: "deploy:propose" });
+				if (!actor) return;
+				sendJson(res, 200, { deploys: deploys.list(url.searchParams.get("limit") ?? 50), activeDeployId: deploys.activeDeployId() }, cors);
+				return;
+			}
+
+			if (req.method === "POST" && pathname === "/v1/deploys") {
+				const actor = authorize(req, res, cors, { requireScope: "deploy:propose" });
+				if (!actor) return;
+				const body = await readJsonBody(req, config.limits.maxRequestBodyBytes);
+				const record = await deploys.propose(body, actor);
+				audit(actor, req, "deploys.propose", 201, record.id, `${record.plan.kind} ${record.status}`);
+				sendJson(res, 201, record, cors);
+				return;
+			}
+
+			const deployGetMatch = req.method === "GET" && /^\/v1\/deploys\/([A-Za-z0-9_-]{8,64})$/.exec(pathname);
+			if (deployGetMatch) {
+				const actor = authorize(req, res, cors, { requireScope: "deploy:propose" });
+				if (!actor) return;
+				const deployId = deployGetMatch[1];
+				const record = deploys.get(deployId);
+				if (!record) {
+					sendJson(res, 404, { error: "Deploy not found" }, cors);
+					return;
+				}
+				const includeLog = url.searchParams.get("includeLog") === "1";
+				sendJson(res, 200, includeLog ? { ...record, log: deploys.readLog(deployId) } : record, cors);
+				return;
+			}
+
+			const deployStreamMatch = req.method === "GET" && /^\/v1\/deploys\/([A-Za-z0-9_-]{8,64})\/stream$/.exec(pathname);
+			if (deployStreamMatch) {
+				const actor = authorize(req, res, cors, { requireScope: "deploy:propose" });
+				if (!actor) return;
+				const deployId = deployStreamMatch[1];
+				if (!deploys.get(deployId)) {
+					sendJson(res, 404, { error: "Deploy not found" }, cors);
+					return;
+				}
+				sendSseHeaders(res, cors);
+				let keepAlive = null;
+				const unsubscribe = deploys.subscribe(deployId, (event, payload) => {
+					if (res.writableEnded) return;
+					writeSseEvent(res, event, payload);
+					if (event === "done") {
+						if (keepAlive) clearInterval(keepAlive);
+						res.end();
+					}
+				});
+				if (!res.writableEnded) {
+					keepAlive = setInterval(() => {
+						if (!res.writableEnded) res.write(": keepalive\n\n");
+					}, 15_000);
+					res.on("close", () => {
+						if (keepAlive) clearInterval(keepAlive);
+						unsubscribe?.();
+					});
+				}
+				return;
+			}
+
+			const deployActionMatch =
+				req.method === "POST" && /^\/v1\/deploys\/([A-Za-z0-9_-]{8,64})\/(approve|reject|resume|rollback)$/.exec(pathname);
+			if (deployActionMatch) {
+				const actor = authorize(req, res, cors, { requireOwner: true });
+				if (!actor) return;
+				const [, deployId, action] = deployActionMatch;
+				const body = await readJsonBody(req, config.limits.maxRequestBodyBytes);
+				if (action === "approve") {
+					const record = deploys.approve(deployId, body, actor);
+					audit(actor, req, "deploys.approve", 202, deployId, record.planSha256.slice(0, 12));
+					sendJson(res, 202, record, cors);
+					return;
+				}
+				if (action === "reject") {
+					const record = deploys.reject(deployId, actor);
+					audit(actor, req, "deploys.reject", 200, deployId);
+					sendJson(res, 200, record, cors);
+					return;
+				}
+				if (action === "resume") {
+					const record = deploys.resume(deployId, body, actor);
+					audit(actor, req, "deploys.resume", 202, deployId, body.fromStep ?? "failed");
+					sendJson(res, 202, record, cors);
+					return;
+				}
+				const record = deploys.rollback(deployId, body, actor);
+				audit(actor, req, "deploys.rollback", 202, deployId, body.reason ?? null);
+				sendJson(res, 202, record, cors);
+				return;
+			}
+
+			if (req.method === "GET" && pathname === "/v1/shells/targets") {
+				const actor = authorize(req, res, cors, { requireOwner: true });
+				if (!actor) return;
+				sendJson(res, 200, { targets: shells.listTargets() }, cors);
+				return;
+			}
+
+			if (req.method === "GET" && pathname === "/v1/shells") {
+				const actor = authorize(req, res, cors, { requireOwner: true });
+				if (!actor) return;
+				sendJson(res, 200, { shells: shells.list(url.searchParams.get("limit") ?? 50) }, cors);
+				return;
+			}
+
+			if (req.method === "POST" && pathname === "/v1/shells") {
+				const actor = authorize(req, res, cors, { requireOwner: true });
+				if (!actor) return;
+				const body = await readJsonBody(req, config.limits.maxRequestBodyBytes);
+				const record = shells.open(body, actor);
+				audit(actor, req, "shells.open", 201, record.id, `${record.target} ${record.reason}`);
+				sendJson(res, 201, record, cors);
+				return;
+			}
+
+			const shellGetMatch = req.method === "GET" && /^\/v1\/shells\/([A-Za-z0-9_-]{8,64})$/.exec(pathname);
+			if (shellGetMatch) {
+				const actor = authorize(req, res, cors, { requireOwner: true });
+				if (!actor) return;
+				const shellId = shellGetMatch[1];
+				const record = shells.get(shellId);
+				if (!record) {
+					sendJson(res, 404, { error: "Shell session not found" }, cors);
+					return;
+				}
+				const includeTranscript = url.searchParams.get("includeTranscript") === "1";
+				sendJson(res, 200, includeTranscript ? { ...record, transcript: shells.readTranscript(shellId) } : record, cors);
+				return;
+			}
+
+			const shellExecMatch = req.method === "POST" && /^\/v1\/shells\/([A-Za-z0-9_-]{8,64})\/exec$/.exec(pathname);
+			if (shellExecMatch) {
+				const actor = authorize(req, res, cors, { requireOwner: true });
+				if (!actor) return;
+				const shellId = shellExecMatch[1];
+				const body = await readJsonBody(req, config.limits.maxRequestBodyBytes);
+				const result = await shells.execCommand(shellId, body);
+				audit(actor, req, "shells.exec", 200, shellId, `exit=${result.exitCode}`);
+				sendJson(res, 200, result, cors);
+				return;
+			}
+
+			const shellCloseMatch = req.method === "DELETE" && /^\/v1\/shells\/([A-Za-z0-9_-]{8,64})$/.exec(pathname);
+			if (shellCloseMatch) {
+				const actor = authorize(req, res, cors, { requireOwner: true });
+				if (!actor) return;
+				const shellId = shellCloseMatch[1];
+				const record = shells.close(shellId, "owner_closed");
+				audit(actor, req, "shells.close", 200, shellId);
+				sendJson(res, 200, record, cors);
+				return;
+			}
+
 			sendJson(res, 404, { error: "Not found" }, cors);
 		} catch (error) {
 			const status = Number.isSafeInteger(error?.statusCode) ? error.statusCode : 400;
@@ -833,11 +993,37 @@ export function createOpsGatewayApp(config, overrides = {}) {
 		void handleRequest(req, res);
 	});
 
+	server.on("upgrade", (req, socket, head) => {
+		const url = new URL(req.url ?? "/", config.publicOrigin);
+		const match = /^\/v1\/shells\/([A-Za-z0-9_-]{8,64})\/ws$/.exec(url.pathname);
+		if (!match) {
+			socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+			socket.destroy();
+			return;
+		}
+		const origin = req.headers.origin;
+		if (typeof origin !== "string" || !config.allowedOrigins.includes(origin)) {
+			socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+			socket.destroy();
+			return;
+		}
+		const actor = resolveActor(req);
+		if (actor.kind !== "owner") {
+			socket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
+			socket.destroy();
+			return;
+		}
+		audit(actor, req, "shells.ws_attach", 101, match[1]);
+		shells.attachWebSocket(match[1], req, socket, head);
+	});
+
 	return {
 		server,
 		store,
 		fleet,
 		testRuns,
+		deploys,
+		shells,
 		async listen() {
 			await new Promise((resolvePromise, rejectPromise) => {
 				server.once("error", rejectPromise);
@@ -853,7 +1039,9 @@ export function createOpsGatewayApp(config, overrides = {}) {
 			};
 		},
 		async close() {
+			shells.shutdown();
 			await testRuns.shutdown();
+			await deploys.waitForIdle();
 			await new Promise((resolvePromise) => server.close(() => resolvePromise()));
 		},
 	};

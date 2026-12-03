@@ -105,9 +105,11 @@
   <section id="app-view" class="hidden">
     <nav id="tabs">
       <button data-tab="overview" class="active">Fleet Overview</button>
+      <button data-tab="deploys">Deploys</button>
       <button data-tab="logs">Services &amp; Logs</button>
       <button data-tab="db">Database Read</button>
       <button data-tab="tests">Test Runs</button>
+      <button data-tab="shell">Live Shell</button>
       <button data-tab="tokens">API Keys</button>
       <button data-tab="passkeys">Passkeys &amp; Audit</button>
     </nav>
@@ -119,6 +121,19 @@
           <button class="btn secondary" id="refresh-overview-btn">Refresh</button>
         </div>
         <div id="overview-content" class="grid" style="margin-top:14px"></div>
+      </div>
+    </div>
+
+    <div id="tab-deploys" class="tab-panel hidden">
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <h2 style="margin:0;font-size:15px">Release &amp; Deploy Queue</h2>
+          <button class="btn secondary" id="refresh-deploys-btn">Refresh</button>
+        </div>
+        <p class="muted" style="margin-top:6px">Coding machines propose deploys here; you review the rehearsal and approve to run detached on the gateway.</p>
+        <div id="deploy-msg" class="msg hidden"></div>
+        <div id="deploys-list" style="margin-top:10px"></div>
+        <pre id="deploy-output" class="hidden"></pre>
       </div>
     </div>
 
@@ -173,6 +188,25 @@
       </div>
     </div>
 
+    <div id="tab-shell" class="tab-panel hidden">
+      <div class="card">
+        <h2 style="margin-top:0;font-size:15px">Break-Glass Live Server Shell (Owner Only)</h2>
+        <div class="row">
+          <div><label for="shell-target">Server target</label><select id="shell-target"></select></div>
+          <div><label for="shell-reason">Reason</label><input id="shell-reason" placeholder="Inspect live issue"></div>
+          <div class="fit"><label for="shell-ttl">TTL (sec)</label><input id="shell-ttl" type="number" value="900" style="width:100px"></div>
+          <div class="fit"><button class="btn" id="open-shell-btn">Open shell</button></div>
+          <div class="fit"><button class="btn danger hidden" id="close-shell-btn">Close shell</button></div>
+        </div>
+        <div id="shell-msg" class="msg hidden"></div>
+        <pre id="shell-output" class="hidden" style="min-height:240px"></pre>
+        <div id="shell-input-row" class="row hidden" style="margin-top:8px">
+          <div><input id="shell-cmd-input" class="mono" placeholder="Type command and press Enter..."></div>
+          <div class="fit"><button class="btn" id="shell-send-btn">Send</button></div>
+        </div>
+      </div>
+    </div>
+
     <div id="tab-tokens" class="tab-panel hidden">
       <div class="card">
         <h2 style="margin-top:0;font-size:15px">Scoped Vault API Keys</h2>
@@ -217,6 +251,9 @@
 const $ = (id) => document.getElementById(id);
 let activeLogStream = null;
 let activeTestStream = null;
+let activeDeployStream = null;
+let activeShellId = null;
+let activeShellWs = null;
 
 function b64uToBytes(str) {
   const pad = "=".repeat((4 - (str.length % 4)) % 4);
@@ -337,9 +374,85 @@ async function loadOverview() {
 }
 
 async function loadSelectors() {
-  const [{ nodes }, { databases }] = await Promise.all([api("/v1/nodes"), api("/v1/databases")]);
+  const [{ nodes }, { databases }, shellTargets] = await Promise.all([
+    api("/v1/nodes"),
+    api("/v1/databases"),
+    api("/v1/shells/targets").catch(() => ({ targets: [] })),
+  ]);
   $("log-node").innerHTML = nodes.map((n) => `<option value="${esc(n.name)}">${esc(n.name)} (${esc(n.host)})</option>`).join("");
   $("db-target").innerHTML = databases.map((d) => `<option value="${esc(d.name)}">${esc(d.name)} (${esc(d.host)})</option>`).join("");
+  $("shell-target").innerHTML = (shellTargets.targets || []).map((t) => `<option value="${esc(t.name)}">${esc(t.name)} (${esc(t.host)})</option>`).join("");
+}
+
+async function loadDeploys() {
+  try {
+    const { deploys } = await api("/v1/deploys?limit=30");
+    if (!deploys.length) { $("deploys-list").innerHTML = "<p class='muted'>No deploy proposals yet.</p>"; return; }
+    $("deploys-list").innerHTML = `<table><thead><tr><th>Deploy</th><th>Kind</th><th>Commit</th><th>Status</th><th>Rehearsal</th><th>Actions</th></tr></thead><tbody>${deploys.map((d) => {
+      const pill = d.status === "succeeded" ? "ok" : d.status === "awaiting_approval" || d.status === "running" || d.status === "rolling_back" ? "warn" : "bad";
+      const actions = [`<button class="btn secondary" data-dep-watch="${esc(d.id)}">Logs</button>`];
+      if (d.status === "awaiting_approval") {
+        actions.push(`<button class="btn" data-dep-approve="${esc(d.id)}" data-dep-sha="${esc(d.planSha256)}">Approve</button>`);
+        actions.push(`<button class="btn danger" data-dep-reject="${esc(d.id)}">Reject</button>`);
+      }
+      if (d.status === "paused_on_error") {
+        actions.push(`<button class="btn" data-dep-resume="${esc(d.id)}">Resume</button>`);
+        actions.push(`<button class="btn danger" data-dep-rollback="${esc(d.id)}">Rollback</button>`);
+      }
+      if (d.status === "succeeded") {
+        actions.push(`<button class="btn danger" data-dep-rollback="${esc(d.id)}">Rollback</button>`);
+      }
+      return `<tr>
+        <td class="mono">${esc(d.id)}<div class="muted">${esc(d.plan.reason)}</div></td>
+        <td class="mono">${esc(d.plan.kind)}</td>
+        <td class="mono">${esc((d.plan.commitSha || "-").slice(0, 10))}</td>
+        <td><span class="pill ${pill}">${esc(d.status)}</span></td>
+        <td class="mono">${esc(d.rehearsal?.detail || "")}</td>
+        <td style="display:flex;gap:6px;flex-wrap:wrap">${actions.join("")}</td>
+      </tr>`;
+    }).join("")}</tbody></table>`;
+    for (const b of $("deploys-list").querySelectorAll("[data-dep-watch]")) b.onclick = () => watchDeploy(b.dataset.depWatch);
+    for (const b of $("deploys-list").querySelectorAll("[data-dep-approve]")) {
+      b.onclick = async () => {
+        try {
+          await api(`/v1/deploys/${b.dataset.depApprove}/approve`, { method: "POST", body: { planSha256: b.dataset.depSha } });
+          showMsg($("deploy-msg"), `Approved ${b.dataset.depApprove}. Running detached.`, false);
+          await loadDeploys();
+          watchDeploy(b.dataset.depApprove);
+        } catch (err) { showMsg($("deploy-msg"), err.message, true); }
+      };
+    }
+    for (const b of $("deploys-list").querySelectorAll("[data-dep-reject]")) {
+      b.onclick = async () => { await api(`/v1/deploys/${b.dataset.depReject}/reject`, { method: "POST", body: {} }); await loadDeploys(); };
+    }
+    for (const b of $("deploys-list").querySelectorAll("[data-dep-resume]")) {
+      b.onclick = async () => {
+        await api(`/v1/deploys/${b.dataset.depResume}/resume`, { method: "POST", body: {} });
+        await loadDeploys();
+        watchDeploy(b.dataset.depResume);
+      };
+    }
+    for (const b of $("deploys-list").querySelectorAll("[data-dep-rollback]")) {
+      b.onclick = async () => {
+        if (!confirm(`Trigger emergency rollback for ${b.dataset.depRollback}?`)) return;
+        await api(`/v1/deploys/${b.dataset.depRollback}/rollback`, { method: "POST", body: { reason: "owner rollback from UI" } });
+        await loadDeploys();
+        watchDeploy(b.dataset.depRollback);
+      };
+    }
+  } catch (err) {
+    $("deploys-list").innerHTML = `<div class="muted">${esc(err.message)}</div>`;
+  }
+}
+
+function watchDeploy(deployId) {
+  if (activeDeployStream) activeDeployStream.close();
+  const out = $("deploy-output");
+  out.textContent = "";
+  out.classList.remove("hidden");
+  activeDeployStream = new EventSource(`/v1/deploys/${encodeURIComponent(deployId)}/stream`);
+  activeDeployStream.addEventListener("chunk", (ev) => { const d = JSON.parse(ev.data); out.textContent += d.text; out.scrollTop = out.scrollHeight; });
+  activeDeployStream.addEventListener("done", () => { activeDeployStream.close(); activeDeployStream = null; loadDeploys(); });
 }
 
 async function loadTokens() {
@@ -407,7 +520,7 @@ async function boot() {
     $("header-actions").classList.remove("hidden");
     $("auth-view").classList.add("hidden");
     $("app-view").classList.remove("hidden");
-    await Promise.all([loadSelectors(), loadOverview(), loadTokens(), loadTests(), loadPasskeysAndAudit()]);
+    await Promise.all([loadSelectors(), loadOverview(), loadDeploys(), loadTokens(), loadTests(), loadPasskeysAndAudit()]);
   } else {
     pill.textContent = state.enrolled ? "Locked" : "Setup";
     pill.className = "pill warn";
@@ -440,7 +553,52 @@ $("recovery-btn").onclick = async () => {
 };
 $("logout-btn").onclick = async () => { await api("/v1/auth/logout", { method: "POST" }); await boot(); };
 $("refresh-overview-btn").onclick = loadOverview;
+$("refresh-deploys-btn").onclick = loadDeploys;
 $("refresh-tests-btn").onclick = loadTests;
+$("open-shell-btn").onclick = async () => {
+  try {
+    const rec = await api("/v1/shells", {
+      method: "POST",
+      body: {
+        target: $("shell-target").value,
+        reason: $("shell-reason").value.trim() || "live debug",
+        ttlSeconds: Number($("shell-ttl").value) || 900,
+      },
+    });
+    activeShellId = rec.id;
+    const out = $("shell-output");
+    out.textContent = `Connected to ${rec.target} (expires ${rec.expiresAt})\n`;
+    out.classList.remove("hidden");
+    $("shell-input-row").classList.remove("hidden");
+    $("close-shell-btn").classList.remove("hidden");
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    activeShellWs = new WebSocket(`${proto}//${location.host}/v1/shells/${encodeURIComponent(rec.id)}/ws`);
+    activeShellWs.onmessage = (ev) => {
+      const msg = JSON.parse(ev.data);
+      if (msg.type === "output") { out.textContent += msg.data; out.scrollTop = out.scrollHeight; }
+      else if (msg.type === "exit") { out.textContent += `\n[closed: ${msg.reason}]\n`; }
+    };
+    activeShellWs.onclose = () => {
+      $("close-shell-btn").classList.add("hidden");
+      $("shell-input-row").classList.add("hidden");
+    };
+  } catch (err) {
+    showMsg($("shell-msg"), err.message, true);
+  }
+};
+$("shell-send-btn").onclick = () => {
+  const input = $("shell-cmd-input");
+  if (!activeShellWs || activeShellWs.readyState !== 1) return;
+  activeShellWs.send(JSON.stringify({ type: "input", data: input.value + "\n" }));
+  input.value = "";
+};
+$("shell-cmd-input").onkeydown = (ev) => { if (ev.key === "Enter") $("shell-send-btn").click(); };
+$("close-shell-btn").onclick = async () => {
+  if (activeShellWs) { activeShellWs.close(); activeShellWs = null; }
+  if (activeShellId) { await api(`/v1/shells/${encodeURIComponent(activeShellId)}`, { method: "DELETE" }).catch(() => {}); activeShellId = null; }
+  $("close-shell-btn").classList.add("hidden");
+  $("shell-input-row").classList.add("hidden");
+};
 $("refresh-audit-btn").onclick = loadPasskeysAndAudit;
 $("load-services-btn").onclick = async () => {
   try {

@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createHash, generateKeyPairSync, randomBytes, sign } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes, sign, verify } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -16,6 +17,7 @@ import {
 	resolveFileOrCredentialPath,
 	validateConfig,
 } from "./config.mjs";
+import { buildSignedNodeRelease } from "./deploys.mjs";
 import { redactSensitiveOutput, validateReadOnlySql, verifyPinnedCaFile } from "./fleet.mjs";
 import { runQopsCli } from "./qops.mjs";
 import { createOpsGatewayApp } from "./server.mjs";
@@ -832,6 +834,365 @@ test("end-to-end gateway: passkey enrollment, recovery codes, CORS/CSRF, scoped 
 			0,
 		);
 		assert.equal(JSON.parse(cliOut.join("")).ok, true);
+	} finally {
+		await app.close();
+		rmSync(tempDir, { recursive: true, force: true });
+	}
+});
+
+function encodeMaskedClientWsFrame(text) {
+	const payload = Buffer.from(text, "utf8");
+	const mask = randomBytes(4);
+	const header = payload.length < 126
+		? Buffer.from([0x81, 0x80 | payload.length])
+		: (() => {
+				const h = Buffer.alloc(4);
+				h[0] = 0x81;
+				h[1] = 0x80 | 126;
+				h.writeUInt16BE(payload.length, 2);
+				return h;
+			})();
+	const masked = Buffer.alloc(payload.length);
+	for (let i = 0; i < payload.length; i++) masked[i] = payload[i] ^ mask[i & 3];
+	return Buffer.concat([header, mask, masked]);
+}
+
+function decodeServerWsFrames(buf) {
+	const frames = [];
+	let offset = 0;
+	while (offset + 2 <= buf.length) {
+		const opcode = buf[offset] & 0x0f;
+		let len = buf[offset + 1] & 0x7f;
+		let pos = offset + 2;
+		if (len === 126) {
+			if (pos + 2 > buf.length) break;
+			len = buf.readUInt16BE(pos);
+			pos += 2;
+		}
+		if (pos + len > buf.length) break;
+		frames.push({ opcode, payload: buf.subarray(pos, pos + len) });
+		offset = pos + len;
+	}
+	return frames;
+}
+
+test("Phase 2 & 3: signed releases, detached rolling deploys, resume, rollback, webhooks and break-glass shells", async () => {
+	const tempDir = mkdtempSync(join(tmpdir(), "qops-p23-"));
+	const repoDir = join(tempDir, "repo");
+	const mirrorDir = join(tempDir, "mirror.git");
+	execFileSync("git", ["init", "-q", "-b", "master", repoDir]);
+	execFileSync("git", ["-C", repoDir, "config", "user.email", "test@qorpera.com"]);
+	execFileSync("git", ["-C", repoDir, "config", "user.name", "Test"]);
+	mkdirSync(join(repoDir, "supabase", "migrations"), { recursive: true });
+	writeFileSync(join(repoDir, "supabase", "migrations", "20261203010000_add_ops_note.sql"), "select 1;\n");
+	writeFileSync(join(repoDir, "supabase", "migrations", "20261203020000_runtime_bundle_activation_v291.sql"), "select 2;\n");
+	execFileSync("git", ["-C", repoDir, "add", "."]);
+	execFileSync("git", ["-C", repoDir, "commit", "-q", "-m", "release"]);
+	execFileSync("git", ["clone", "-q", "--bare", repoDir, mirrorDir]);
+	const commitSha = execFileSync("git", ["-C", repoDir, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+
+	const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+	const releaseOut = join(tempDir, "signed-rel");
+	const dummyFile = join(tempDir, "qorpera-lxd-provider.mjs");
+	writeFileSync(dummyFile, "console.log('ok');\n");
+	const signed = buildSignedNodeRelease(
+		{
+			revision: 9,
+			previousRevision: 8,
+			sourceCommit: commitSha,
+			runtimeBundleSha256: "b".repeat(64),
+			order: "schema-first",
+			files: { "qorpera-lxd-provider.mjs": dummyFile },
+			roles: { provider: { component: "qorpera-lxd-provider.mjs", env: {} } },
+		},
+		privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
+		releaseOut,
+	);
+	const releaseBytes = readFileSync(join(releaseOut, "release.json"));
+	const sigBuf = Buffer.from(readFileSync(join(releaseOut, "release.sig"), "utf8").trim(), "base64");
+	assert.equal(verify(null, releaseBytes, publicKey, sigBuf), true);
+	assert.equal(signed.release.revision, 9);
+
+	const webhooks = [];
+	const nodeOps = [];
+	let failApplyNode02Once = true;
+	let drainPollCount = 0;
+
+	const config = makeTestConfig(tempDir, {
+		repoMirrorDir: mirrorDir,
+		deploy: {
+			operatorDatabase: {
+				host: "db-primary.qorpera.internal",
+				port: 5432,
+				database: "postgres",
+				user: "postgres",
+				passwordFile: "/tmp/unused",
+				caFile: "/tmp/unused",
+				caSha256: FAKE_SHA,
+			},
+			nodeOrder: ["node01", "node02"],
+			nodeIds: {
+				node01: "11111111-1111-4111-8111-111111111111",
+				node02: "22222222-2222-4222-8222-222222222222",
+			},
+			allowedServices: {
+				"coding-executor": { nodes: ["node01", "node02"], unit: "qorpera-coding-executor.service" },
+			},
+			webhookUrl: "http://127.0.0.1:9999/hook",
+			drainPollMs: 50,
+			drainTimeoutMs: 5000,
+		},
+		shells: {
+			enabled: true,
+			defaultTtlSeconds: 600,
+			maxTtlSeconds: 1800,
+			maxConcurrent: 2,
+			targets: {
+				node01: { node: "node01" },
+				node02: { node: "node02" },
+			},
+		},
+	});
+
+	const app = createOpsGatewayApp(config, {
+		deployOverrides: {
+			ports: {
+				async execOperatorSql(_db, sql) {
+					if (sql.includes("qorpera_runtime_node_drain_status")) {
+						drainPollCount += 1;
+						const ready = drainPollCount >= 2;
+						return { stdout: JSON.stringify({ readyForNodeRelease: ready, readyForUpdate: ready, runs: ready ? 0 : 1, codingTurns: 0 }), stderr: "" };
+					}
+					return { stdout: "ok", stderr: "" };
+				},
+				async execNodeSsh(node, argv) {
+					const cmd = argv.join(" ");
+					nodeOps.push(`${node.name}:${cmd}`);
+					if (node.name === "node02" && cmd.includes("apply 9") && failApplyNode02Once) {
+						failApplyNode02Once = false;
+						throw new Error("simulated apply error on node02");
+					}
+					if (cmd.includes("is-active")) return { stdout: "active\n", stderr: "" };
+					return { stdout: "ok\n", stderr: "" };
+				},
+				async sendWebhook(event) {
+					webhooks.push(JSON.parse(event.body));
+				},
+				async sleep() {},
+			},
+		},
+		shellOverrides: {
+			ports: {
+				async execShellCommand(target, command) {
+					return { stdout: `ran on ${target.name}: ${command} Bearer secret_xyz123456\n`, stderr: "" };
+				},
+				spawnShell(target) {
+					const child = new EventEmitter();
+					child.stdin = new PassThrough();
+					child.stdout = new PassThrough();
+					child.stderr = new PassThrough();
+					child.kill = () => {
+						child.stdout.end();
+						child.emit("close", 0);
+					};
+					child.stdin.setEncoding("utf8").on("data", (chunk) => {
+						child.stdout.write(`echo(${target.name}): ${chunk}`);
+						if (chunk.includes("exit")) {
+							child.stdout.end();
+							child.emit("close", 0);
+						}
+					});
+					return child;
+				},
+			},
+		},
+	});
+
+	const bound = await app.listen();
+	const baseUrl = `http://127.0.0.1:${bound.port}`;
+	const csrfOrigin = "http://127.0.0.1:8890";
+
+	try {
+		const ownerSession = app.store.createOwnerSession({ method: "passkey" });
+		const ownerCookie = `qorpera_ops_session=${encodeURIComponent(ownerSession.sessionToken)}`;
+		const proposeToken = app.store.createAutomationToken({ name: "coding-proposer", scopes: ["deploy:propose"] });
+
+		const proposed = await (
+			await fetch(`${baseUrl}/v1/deploys`, {
+				method: "POST",
+				headers: { authorization: `Bearer ${proposeToken.token}`, "content-type": "application/json" },
+				body: JSON.stringify({
+					kind: "runtime-roll",
+					reason: "roll v291",
+					commitSha,
+					empty: "full",
+					fromVersion: 290,
+					toVersion: 291,
+					fromSha: "a".repeat(64),
+					toSha: "b".repeat(64),
+					migrations: ["supabase/migrations/20261203010000_add_ops_note.sql"],
+					activationMigration: "supabase/migrations/20261203020000_runtime_bundle_activation_v291.sql",
+					nodeReleaseRevision: 9,
+				}),
+			})
+		).json();
+		assert.equal(proposed.status, "awaiting_approval");
+		assert.equal(proposed.rehearsal.ok, true);
+
+		const tokenApproveDenied = await fetch(`${baseUrl}/v1/deploys/${proposed.id}/approve`, {
+			method: "POST",
+			headers: { authorization: `Bearer ${proposeToken.token}`, "content-type": "application/json" },
+			body: JSON.stringify({ planSha256: proposed.planSha256 }),
+		});
+		assert.equal(tokenApproveDenied.status, 403);
+
+		const wrongHashDenied = await fetch(`${baseUrl}/v1/deploys/${proposed.id}/approve`, {
+			method: "POST",
+			headers: { cookie: ownerCookie, "x-qorpera-ops-csrf": "1", "content-type": "application/json" },
+			body: JSON.stringify({ planSha256: "0".repeat(64) }),
+		});
+		assert.equal(wrongHashDenied.status, 409);
+
+		const approveRes = await fetch(`${baseUrl}/v1/deploys/${proposed.id}/approve`, {
+			method: "POST",
+			headers: { cookie: ownerCookie, "x-qorpera-ops-csrf": "1", "content-type": "application/json" },
+			body: JSON.stringify({ planSha256: proposed.planSha256 }),
+		});
+		assert.equal(approveRes.status, 202);
+		await app.deploys.waitForIdle();
+
+		const paused = app.deploys.get(proposed.id);
+		assert.equal(paused.status, "paused_on_error");
+		assert.equal(paused.failedStep, "apply-node02");
+		assert.equal(webhooks.at(-1).status, "paused_on_error");
+
+		const resumeRes = await fetch(`${baseUrl}/v1/deploys/${proposed.id}/resume`, {
+			method: "POST",
+			headers: { cookie: ownerCookie, "x-qorpera-ops-csrf": "1", "content-type": "application/json" },
+			body: JSON.stringify({}),
+		});
+		assert.equal(resumeRes.status, 202);
+		await app.deploys.waitForIdle();
+
+		const finished = app.deploys.get(proposed.id);
+		assert.equal(finished.status, "succeeded");
+		assert.equal(webhooks.at(-1).status, "succeeded");
+
+		const rollbackRes = await fetch(`${baseUrl}/v1/deploys/${proposed.id}/rollback`, {
+			method: "POST",
+			headers: { cookie: ownerCookie, "x-qorpera-ops-csrf": "1", "content-type": "application/json" },
+			body: JSON.stringify({ reason: "post-check issue" }),
+		});
+		assert.equal(rollbackRes.status, 202);
+		await app.deploys.waitForIdle();
+		const rolledBack = app.deploys.get(proposed.id);
+		assert.equal(rolledBack.status, "rolled_back");
+		assert.ok(nodeOps.some((op) => op.includes("node01:") && op.includes("rollback")));
+		assert.ok(nodeOps.some((op) => op.includes("node02:") && op.includes("rollback")));
+
+		const qopsDeployOut = [];
+		assert.equal(
+			await runQopsCli(["deploy-propose", "--kind", "service-restart", "--service", "coding-executor", "--node", "node01", "--reason", "restart test"], {
+				env: { QORPERA_OPS_GATEWAY_URL: baseUrl, QORPERA_OPS_GATEWAY_TOKEN: proposeToken.token },
+				stdout: { write: (s) => qopsDeployOut.push(s) },
+			}),
+			0,
+		);
+		const svcDeploy = JSON.parse(qopsDeployOut.join(""));
+		assert.equal(svcDeploy.status, "awaiting_approval");
+		await fetch(`${baseUrl}/v1/deploys/${svcDeploy.id}/approve`, {
+			method: "POST",
+			headers: { cookie: ownerCookie, "x-qorpera-ops-csrf": "1", "content-type": "application/json" },
+			body: JSON.stringify({ planSha256: svcDeploy.planSha256 }),
+		});
+		await app.deploys.waitForIdle();
+		assert.equal(app.deploys.get(svcDeploy.id).status, "succeeded");
+
+		const shellDeniedToken = await fetch(`${baseUrl}/v1/shells`, {
+			method: "POST",
+			headers: { authorization: `Bearer ${proposeToken.token}`, "content-type": "application/json" },
+			body: JSON.stringify({ target: "node01", reason: "nope" }),
+		});
+		assert.equal(shellDeniedToken.status, 403);
+
+		const shellRes = await fetch(`${baseUrl}/v1/shells`, {
+			method: "POST",
+			headers: { cookie: ownerCookie, "x-qorpera-ops-csrf": "1", "content-type": "application/json" },
+			body: JSON.stringify({ target: "node01", reason: "inspect incident", ttlSeconds: 300 }),
+		});
+		assert.equal(shellRes.status, 201);
+		const shell = await shellRes.json();
+
+		const execRes = await fetch(`${baseUrl}/v1/shells/${shell.id}/exec`, {
+			method: "POST",
+			headers: { cookie: ownerCookie, "x-qorpera-ops-csrf": "1", "content-type": "application/json" },
+			body: JSON.stringify({ command: "uptime" }),
+		});
+		assert.equal(execRes.status, 200);
+		const execData = await execRes.json();
+		assert.ok(execData.stdout.includes("ran on node01: uptime"));
+		assert.ok(!execData.stdout.includes("secret_xyz123456"));
+
+		const wsFrames = await new Promise((resolvePromise, rejectPromise) => {
+			const sock = createConnection({ host: "127.0.0.1", port: bound.port });
+			let handshakeDone = false;
+			let rawBuf = Buffer.alloc(0);
+			const received = [];
+			sock.on("connect", () => {
+				sock.write(
+					[
+						`GET /v1/shells/${shell.id}/ws HTTP/1.1`,
+						`Host: 127.0.0.1:${bound.port}`,
+						"Upgrade: websocket",
+						"Connection: Upgrade",
+						`Origin: ${csrfOrigin}`,
+						`Cookie: ${ownerCookie}`,
+						`Sec-WebSocket-Key: ${randomBytes(16).toString("base64")}`,
+						"Sec-WebSocket-Version: 13",
+						"",
+						"",
+					].join("\r\n"),
+				);
+			});
+			sock.on("data", (chunk) => {
+				rawBuf = Buffer.concat([rawBuf, chunk]);
+				if (!handshakeDone) {
+					const end = rawBuf.indexOf("\r\n\r\n");
+					if (end < 0) return;
+					const header = rawBuf.subarray(0, end).toString("utf8");
+					if (!header.startsWith("HTTP/1.1 101")) {
+						rejectPromise(new Error(`WS upgrade failed: ${header}`));
+						sock.destroy();
+						return;
+					}
+					handshakeDone = true;
+					rawBuf = rawBuf.subarray(end + 4);
+					sock.write(encodeMaskedClientWsFrame(JSON.stringify({ type: "input", data: "whoami\n" })));
+					sock.write(encodeMaskedClientWsFrame(JSON.stringify({ type: "input", data: "exit\n" })));
+				}
+				const decoded = decodeServerWsFrames(rawBuf);
+				for (const frame of decoded) {
+					if (frame.opcode === 1) {
+						received.push(JSON.parse(frame.payload.toString("utf8")));
+					}
+				}
+				if (received.some((m) => m.type === "exit")) {
+					sock.destroy();
+					resolvePromise(received);
+				}
+			});
+			sock.on("error", rejectPromise);
+		});
+		assert.ok(wsFrames.some((m) => m.type === "ready" && m.target === "node01"));
+		assert.ok(wsFrames.some((m) => m.type === "output" && m.data.includes("echo(node01): whoami")));
+
+		const transcriptRes = await fetch(`${baseUrl}/v1/shells/${shell.id}?includeTranscript=1`, {
+			headers: { cookie: ownerCookie },
+		});
+		const shellDetails = await transcriptRes.json();
+		assert.equal(shellDetails.status, "closed");
+		assert.ok(shellDetails.transcript.includes("whoami"));
+		assert.ok(!shellDetails.transcript.includes("secret_xyz123456"));
 	} finally {
 		await app.close();
 		rmSync(tempDir, { recursive: true, force: true });

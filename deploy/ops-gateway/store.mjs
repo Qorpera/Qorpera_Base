@@ -106,6 +106,8 @@ export class OpsStore {
 	#stateDir;
 	#auditDir;
 	#testRunsDir;
+	#deploysDir;
+	#shellsDir;
 	#ownerPath;
 	#tokensPath;
 	#now;
@@ -119,6 +121,8 @@ export class OpsStore {
 		this.#stateDir = stateDir;
 		this.#auditDir = join(stateDir, "audit");
 		this.#testRunsDir = join(stateDir, "test-runs");
+		this.#deploysDir = join(stateDir, "deploys");
+		this.#shellsDir = join(stateDir, "shells");
 		this.#ownerPath = join(stateDir, "owner.json");
 		this.#tokensPath = join(stateDir, "tokens.json");
 		this.#now = now;
@@ -127,6 +131,8 @@ export class OpsStore {
 		ensurePrivateDir(this.#stateDir);
 		ensurePrivateDir(this.#auditDir);
 		ensurePrivateDir(this.#testRunsDir);
+		ensurePrivateDir(this.#deploysDir);
+		ensurePrivateDir(this.#shellsDir);
 	}
 
 	#readOwner() {
@@ -529,6 +535,77 @@ export class OpsStore {
 		for (const name of files) {
 			try {
 				items.push(JSON.parse(readFileSync(join(this.#testRunsDir, name), "utf8")));
+			} catch {}
+		}
+		items.sort((a, b) => String(b.createdAt ?? "").localeCompare(String(a.createdAt ?? "")));
+		return items.slice(0, bounded);
+	}
+
+	deployMetaPath(deployId) {
+		if (!/^[A-Za-z0-9_-]{8,64}$/.test(deployId)) throw new Error("Invalid deployId");
+		return join(this.#deploysDir, `${deployId}.json`);
+	}
+
+	deployLogPath(deployId) {
+		if (!/^[A-Za-z0-9_-]{8,64}$/.test(deployId)) throw new Error("Invalid deployId");
+		return join(this.#deploysDir, `${deployId}.log`);
+	}
+
+	deployPacketsDir(deployId) {
+		if (!/^[A-Za-z0-9_-]{8,64}$/.test(deployId)) throw new Error("Invalid deployId");
+		return join(this.#deploysDir, `${deployId}.packets`);
+	}
+
+	saveDeploy(record) {
+		writeAtomicJson(this.deployMetaPath(record.id), record);
+	}
+
+	getDeploy(deployId) {
+		const path = this.deployMetaPath(deployId);
+		if (!existsSync(path)) return null;
+		return JSON.parse(readFileSync(path, "utf8"));
+	}
+
+	listDeploys(limit = 50) {
+		const bounded = Math.max(1, Math.min(200, Number(limit) || 50));
+		const files = readdirSync(this.#deploysDir).filter((name) => name.endsWith(".json"));
+		const items = [];
+		for (const name of files) {
+			try {
+				items.push(JSON.parse(readFileSync(join(this.#deploysDir, name), "utf8")));
+			} catch {}
+		}
+		items.sort((a, b) => String(b.createdAt ?? "").localeCompare(String(a.createdAt ?? "")));
+		return items.slice(0, bounded);
+	}
+
+	shellMetaPath(shellId) {
+		if (!/^[A-Za-z0-9_-]{8,64}$/.test(shellId)) throw new Error("Invalid shellId");
+		return join(this.#shellsDir, `${shellId}.json`);
+	}
+
+	shellTranscriptPath(shellId) {
+		if (!/^[A-Za-z0-9_-]{8,64}$/.test(shellId)) throw new Error("Invalid shellId");
+		return join(this.#shellsDir, `${shellId}.transcript.log`);
+	}
+
+	saveShell(record) {
+		writeAtomicJson(this.shellMetaPath(record.id), record);
+	}
+
+	getShell(shellId) {
+		const path = this.shellMetaPath(shellId);
+		if (!existsSync(path)) return null;
+		return JSON.parse(readFileSync(path, "utf8"));
+	}
+
+	listShells(limit = 50) {
+		const bounded = Math.max(1, Math.min(200, Number(limit) || 50));
+		const files = readdirSync(this.#shellsDir).filter((name) => name.endsWith(".json"));
+		const items = [];
+		for (const name of files) {
+			try {
+				items.push(JSON.parse(readFileSync(join(this.#shellsDir, name), "utf8")));
 			} catch {}
 		}
 		items.sort((a, b) => String(b.createdAt ?? "").localeCompare(String(a.createdAt ?? "")));

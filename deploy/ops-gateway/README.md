@@ -1,6 +1,6 @@
-# Qorpera Operations Gateway (Phase 1)
+# Qorpera Operations Gateway (Phases 1–3)
 
-Standalone operator service (`ops.qorpera.com`) that lives completely outside Qorpera-the-product. It gives Jonas and Qorpera-company coding machines a single audited HTTPS gateway for fleet inspection, read-only database queries, and remote test execution (`run-on-node`) without placing SSH keys or database credentials inside coding machines.
+Standalone operator service (`ops.qorpera.com`) that lives completely outside Qorpera-the-product. It gives Jonas and Qorpera-company coding machines a single audited HTTPS gateway for fleet inspection, read-only database queries, remote test execution (`run-on-node`), detached platform deploys/rollbacks, and owner-only break-glass live server shells — without placing SSH keys, release signing keys, or database credentials inside coding machines.
 
 ## Placement
 
@@ -83,6 +83,11 @@ node deploy/ops-gateway/qops.mjs sql db-primary "select label, enabled, runs_ena
 | `GET,POST /v1/test-runs` | `tests:run` | List or start detached test runs |
 | `GET /v1/test-runs/:id[/stream]` | `tests:run` | Inspect run metadata or stream live SSE output |
 | `POST /v1/test-runs/:id/cancel` | `tests:run` | Cancel a running test |
+| `GET,POST /v1/deploys` | `deploy:propose` | List or propose a hashed, rehearsed release plan |
+| `GET /v1/deploys/:id[/stream]` | `deploy:propose` | Inspect deploy receipts or stream live SSE progress |
+| `POST /v1/deploys/:id/{approve,reject,resume,rollback}` | Owner | Approve & run detached, reject, resume, or roll back |
+| `GET /v1/shells/targets`, `GET,POST /v1/shells` | Owner | List targets or open a timed break-glass shell |
+| `POST /v1/shells/:id/exec`, `GET /v1/shells/:id/ws`, `DELETE /v1/shells/:id` | Owner | One-shot debug command, interactive WebSocket PTY, or close |
 
 ## Tests
 
