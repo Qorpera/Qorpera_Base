@@ -2508,4 +2508,10 @@ test("gateway flags and environment resolution control ops-gateway dispatch", ()
 	);
 	assert.equal(resolveGatewaySettings(fromEnv, {}), null);
 	assert.throws(() => parseArgs(["--gateway", "ftp://bad.example", "changed"]), /Invalid --gateway/);
+	assert.throws(() => parseArgs(["--gateway", "http://ops.qorpera.com", "changed"]), /https required/);
+	assert.equal(parseArgs(["--gateway", "http://127.0.0.1:8890", "changed"]).gateway, "http://127.0.0.1:8890");
+	assert.throws(
+		() => resolveGatewaySettings(fromEnv, { OPS_GATEWAY_URL: "http://ops.qorpera.com", OPS_GATEWAY_TOKEN: "tok" }),
+		/https required/,
+	);
 });

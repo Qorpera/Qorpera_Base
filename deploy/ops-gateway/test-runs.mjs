@@ -3,7 +3,9 @@ import { randomBytes } from "node:crypto";
 import {
 	appendFileSync,
 	chmodSync,
+	copyFileSync,
 	existsSync,
+	lstatSync,
 	mkdirSync,
 	readFileSync,
 	rmSync,
@@ -266,6 +268,27 @@ export class TestRunManager {
 		this.#store = store;
 		this.#env = env;
 		this.#runner = runner;
+		this.#reconcileInterrupted();
+	}
+
+	#reconcileInterrupted() {
+		const nowIso = new Date().toISOString();
+		for (const record of this.#store.listTestRuns(200)) {
+			if (record.status === "queued" || record.status === "running") {
+				record.status = "error";
+				record.exitCode = 143;
+				record.error = "Gateway restarted while test run was in progress";
+				record.finishedAt = nowIso;
+				this.#store.saveTestRun(record);
+				try {
+					appendFileSync(
+						this.#store.testRunLogPath(record.id),
+						"\n== ops-gateway: marked failed after gateway restart\n",
+						"utf8",
+					);
+				} catch {}
+			}
+		}
 	}
 
 	activeCount() {
@@ -376,6 +399,7 @@ export class TestRunManager {
 		const workBase = tm ? tm.workDir : join(this.#config.stateDir, "test-workspaces");
 		const workspaceDir = join(workBase, runId);
 		const recordPath = join(workBase, `${runId}.record.json`);
+		const perRunKeyPath = join(workBase, `${runId}.ssh.key`);
 		try {
 			state.record.status = "running";
 			state.record.startedAt = new Date().toISOString();
@@ -415,14 +439,33 @@ export class TestRunManager {
 					state.record.exitCode = 130;
 					return;
 				}
-				const keyPath = resolveFileOrCredentialPath(tm.sshKeyFile, "testMachines.sshKeyFile", this.#env);
-				const scriptPath = tm.runOnNodeScript ?? join(workspaceDir, "scripts", "run-on-node.mjs");
+				const scriptPath = resolve(tm.runOnNodeScript);
+				const resolvedWorkspace = resolve(workspaceDir);
+				if (scriptPath === resolvedWorkspace || scriptPath.startsWith(`${resolvedWorkspace}/`)) {
+					throw new Error("testMachines.runOnNodeScript must not point inside a test workspace");
+				}
+				const scriptStat = lstatSync(scriptPath);
+				if (!scriptStat.isFile() || (scriptStat.mode & 0o022) !== 0) {
+					throw new Error("testMachines.runOnNodeScript must be a non-symlink file not writable by group or others");
+				}
+				const rawKeyPath = resolveFileOrCredentialPath(tm.sshKeyFile, "testMachines.sshKeyFile", this.#env);
+				const knownHostsPath = resolveFileOrCredentialPath(tm.knownHostsFile, "testMachines.knownHostsFile", this.#env);
+				let childKeyPath = rawKeyPath;
+				if (tm.sshKeyFile.startsWith("credential:")) {
+					copyFileSync(rawKeyPath, perRunKeyPath);
+					chmodSync(perRunKeyPath, 0o600);
+					childKeyPath = perRunKeyPath;
+				}
 				const argv = [scriptPath, ...buildRunOnNodeArgv(validated, recordPath)];
-				const childEnv = { ...this.#env, QORPERA_TEST_MACHINE_KEY: keyPath };
-				delete childEnv.OPS_GATEWAY_URL;
-				delete childEnv.OPS_GATEWAY_TOKEN;
-				delete childEnv.QORPERA_OPS_GATEWAY_URL;
-				delete childEnv.QORPERA_OPS_GATEWAY_TOKEN;
+				const childEnv = {
+					PATH: this.#env.PATH || "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+					HOME: this.#env.HOME || this.#config.stateDir,
+					LANG: this.#env.LANG || "C.UTF-8",
+					LC_ALL: this.#env.LC_ALL || "C.UTF-8",
+					TMPDIR: this.#env.TMPDIR || "/tmp",
+					QORPERA_TEST_MACHINE_KEY: childKeyPath,
+					QORPERA_TEST_MACHINE_KNOWN_HOSTS: knownHostsPath,
+				};
 				const child = spawn(process.execPath, argv, {
 					cwd: workspaceDir,
 					env: childEnv,
@@ -460,6 +503,7 @@ export class TestRunManager {
 			this.#subscribers.delete(runId);
 			rmSync(workspaceDir, { recursive: true, force: true });
 			rmSync(recordPath, { force: true });
+			rmSync(perRunKeyPath, { force: true });
 		}
 	}
 

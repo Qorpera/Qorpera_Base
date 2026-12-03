@@ -82,7 +82,7 @@ Options: --install / --no-install   run npm ci --ignore-scripts first (default: 
                                     comparing file contents (for checkouts made fresh per run, such as
                                     pr-loop's merged trees)
          --no-status                do not post the result as a GitHub status on the commit
-         --gateway URL              dispatch through the Qorpera Ops Gateway instead of direct SSH
+         --gateway URL              dispatch through the Qorpera Ops Gateway instead of direct SSH (does not post GitHub statuses)
          --no-gateway               force direct SSH even when OPS_GATEWAY_URL is set
          --dry-run                  print what would run and where, change nothing
 
@@ -100,7 +100,8 @@ A named suite run on a clean, pushed commit posts its result as the commit statu
 Target (environment): QORPERA_TEST_MACHINE      one other machine instead of the list (default tester@10.201.0.2)
                       QORPERA_TEST_MACHINE_JUMP its jump host (default company41-node-02; empty: connect directly)
                       QORPERA_TEST_MACHINE_KEY  default ~/.ssh/id_ed25519_qorpera_testvm
-                      OPS_GATEWAY_URL           dispatch via Ops Gateway (e.g. https://ops.qorpera.com; fallback QORPERA_OPS_GATEWAY_URL)
+                      QORPERA_TEST_MACHINE_KNOWN_HOSTS default ~/.ssh/known_hosts_qorpera_test_machines
+                      OPS_GATEWAY_URL           dispatch via Ops Gateway (https://... or loopback http://; does not post GitHub statuses; fallback QORPERA_OPS_GATEWAY_URL)
                       OPS_GATEWAY_TOKEN         scoped Ops Gateway API token (qops_...; fallback QORPERA_OPS_GATEWAY_TOKEN)`;
 
 /** The operator test machines, one VM per node (deploy/test-machine/README.md), each reached through its node's
@@ -289,14 +290,7 @@ export function parseArgs(argv) {
 			if (value === undefined) throw new Error(`${flag} needs a value`);
 			if (flag === "--record") options.record = value;
 			else if (flag === "--gateway") {
-				let parsedUrl;
-				try {
-					parsedUrl = new URL(value);
-				} catch {
-					throw new Error(`Invalid --gateway ${value}`);
-				}
-				if (parsedUrl.protocol !== "https:" && parsedUrl.protocol !== "http:") throw new Error(`Invalid --gateway ${value}`);
-				options.gateway = parsedUrl.origin;
+				options.gateway = validateGatewayUrl(value, "--gateway");
 			}
 			else if (flag === "--cores") {
 				if (!/^[1-9][0-9]?$/.test(value)) throw new Error(`Invalid --cores ${value}`);
@@ -1164,6 +1158,8 @@ export function describeProbes(probes) {
 }
 
 export function sshArgs(machine, key) {
+	const knownHosts =
+		process.env.QORPERA_TEST_MACHINE_KNOWN_HOSTS || join(homedir(), ".ssh", "known_hosts_qorpera_test_machines");
 	return [
 		"-o",
 		"BatchMode=yes",
@@ -1172,7 +1168,7 @@ export function sshArgs(machine, key) {
 		"-o",
 		"StrictHostKeyChecking=accept-new",
 		"-o",
-		`UserKnownHostsFile=${join(homedir(), ".ssh", "known_hosts_qorpera_test_machines")}`,
+		`UserKnownHostsFile=${knownHosts}`,
 		"-o",
 		"ServerAliveInterval=30",
 		// A machine that cannot be reached fails in seconds rather than at the kernel's connect timeout.
@@ -1561,10 +1557,25 @@ export function changedFiles(root, base, untracked) {
 	return { mergeBase, files: [...new Set([...tracked, ...untracked])].sort() };
 }
 
+function validateGatewayUrl(value, label) {
+	let parsedUrl;
+	try {
+		parsedUrl = new URL(value);
+	} catch {
+		throw new Error(`Invalid ${label} ${value}`);
+	}
+	const isLoopback = parsedUrl.hostname === "127.0.0.1" || parsedUrl.hostname === "localhost" || parsedUrl.hostname === "::1";
+	if (parsedUrl.protocol !== "https:" && !(parsedUrl.protocol === "http:" && isLoopback)) {
+		throw new Error(`Invalid ${label} ${value} (https required except loopback)`);
+	}
+	return parsedUrl.origin;
+}
+
 export function resolveGatewaySettings(options, env = process.env) {
 	if (options.noGateway) return null;
-	const url = options.gateway || env.OPS_GATEWAY_URL || env.QORPERA_OPS_GATEWAY_URL || "";
-	if (!url) return null;
+	const rawUrl = options.gateway || env.OPS_GATEWAY_URL || env.QORPERA_OPS_GATEWAY_URL || "";
+	if (!rawUrl) return null;
+	const url = options.gateway ? rawUrl : validateGatewayUrl(rawUrl, "OPS_GATEWAY_URL");
 	return { url, token: env.OPS_GATEWAY_TOKEN || env.QORPERA_OPS_GATEWAY_TOKEN || "" };
 }
 
@@ -1753,6 +1764,9 @@ async function main() {
 		if (options.build && !options.install) throw new Error("--build needs --install");
 	}
 	if (gateway) {
+		if (options.suite && !options.noStatus) {
+			console.log("== run-on-node: gateway mode does not post GitHub commit statuses");
+		}
 		return runViaGateway({ gateway, root, options, source, untracked });
 	}
 	// The base copy unchanged files are taken from on the machine (and from another checkout's, copyOptions): one per checkout, so a run copies only what

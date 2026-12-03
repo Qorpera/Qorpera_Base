@@ -13,7 +13,7 @@ import {
 import { basename, join } from "node:path";
 import { promisify } from "node:util";
 import { resolveFileOrCredentialPath } from "./config.mjs";
-import { redactSensitiveOutput, verifyPinnedCaFile } from "./fleet.mjs";
+import { maskSqlLiteralsAndComments, redactSensitiveOutput, verifyPinnedCaFile } from "./fleet.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -30,6 +30,8 @@ const SHA64_PATTERN = /^[0-9a-f]{64}$/;
 const MIGRATION_PATH_PATTERN = /^supabase\/migrations\/(\d{14})_([a-z0-9_]+)\.sql$/;
 const FUNCTION_NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const REASON_PATTERN = /^(?=.*[^ ])[A-Za-z0-9 ._:+/#()-]{1,200}$/;
+const FORBIDDEN_MIGRATION_TX_PATTERN =
+	/\b(begin|start\s+transaction|commit|end\s+transaction|rollback|savepoint|prepare\s+transaction)\b/i;
 const MAX_DEPLOY_LOG_BYTES = 16 * 1024 * 1024;
 
 function sha256Hex(value) {
@@ -45,8 +47,12 @@ function quoteRemoteArg(arg) {
 	return /^[A-Za-z0-9_@%+=:,./-]+$/.test(arg) ? arg : `'${String(arg).replaceAll("'", `'\\''`)}'`;
 }
 
-function psqlQuote(value) {
+function libpqQuote(value) {
 	return `'${String(value).replaceAll("\\", "\\\\").replaceAll("'", "\\'")}'`;
+}
+
+export function sqlLiteral(value) {
+	return `'${String(value).replaceAll("'", "''")}'`;
 }
 
 function buildSshArgs(target, env) {
@@ -77,8 +83,38 @@ function buildSshArgs(target, env) {
 	];
 }
 
-function defaultExecNodeSsh(nodeConfig, remoteArgv, { timeoutMs = 120_000, env = process.env } = {}) {
+function defaultExecNodeSsh(nodeConfig, remoteArgv, { timeoutMs = 120_000, env = process.env, input = null } = {}) {
 	const args = [...buildSshArgs(nodeConfig, env), "--", remoteArgv.map(quoteRemoteArg).join(" ")];
+	if (input !== null) {
+		return new Promise((resolvePromise, rejectPromise) => {
+			const child = spawn("ssh", args, { stdio: ["pipe", "pipe", "pipe"] });
+			let out = "";
+			let err = "";
+			const timer = setTimeout(() => {
+				child.kill("SIGKILL");
+				rejectPromise(new Error("SSH command timed out"));
+			}, timeoutMs);
+			child.stdout.on("data", (chunk) => {
+				if (out.length < 256 * 1024) out += chunk.toString("utf8");
+			});
+			child.stderr.on("data", (chunk) => {
+				if (err.length < 32 * 1024) err += chunk.toString("utf8");
+			});
+			child.on("error", (error) => {
+				clearTimeout(timer);
+				rejectPromise(error);
+			});
+			child.on("close", (code) => {
+				clearTimeout(timer);
+				if (code !== 0) {
+					rejectPromise(new Error(redactSensitiveOutput(err.trim() || `ssh exited ${code}`)));
+					return;
+				}
+				resolvePromise({ stdout: out, stderr: err });
+			});
+			child.stdin.end(input);
+		});
+	}
 	return execFileAsync("ssh", args, { encoding: "utf8", timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 });
 }
 
@@ -87,13 +123,25 @@ async function defaultExecOperatorSql(dbConfig, sqlText, { dryRun = false, env =
 	verifyPinnedCaFile(caPath, dbConfig.caSha256);
 	const passwordPath = resolveFileOrCredentialPath(dbConfig.passwordFile, "deploy.operatorDatabase.passwordFile", env);
 	const password = readFileSync(passwordPath, "utf8").trim();
+	const masked = maskSqlLiteralsAndComments(sqlText);
+	if (masked.includes("\\")) {
+		throw new Error("Backslash commands are not allowed in operator SQL");
+	}
+	if (dryRun) {
+		if (/\b(commit|prepare\s+transaction)\b/i.test(masked)) {
+			throw new Error("Dry-run SQL must not contain COMMIT or PREPARE TRANSACTION");
+		}
+		if (!/\brollback\s*;\s*$/i.test(masked.trim())) {
+			throw new Error("Dry-run SQL must end with ROLLBACK;");
+		}
+	}
 	const conn = [
-		`host=${psqlQuote(dbConfig.host)}`,
-		`port=${psqlQuote(dbConfig.port)}`,
-		`dbname=${psqlQuote(dbConfig.database)}`,
-		`user=${psqlQuote(dbConfig.user)}`,
+		`host=${libpqQuote(dbConfig.host)}`,
+		`port=${libpqQuote(dbConfig.port)}`,
+		`dbname=${libpqQuote(dbConfig.database)}`,
+		`user=${libpqQuote(dbConfig.user)}`,
 		"sslmode=verify-full",
-		`sslrootcert=${psqlQuote(caPath)}`,
+		`sslrootcert=${libpqQuote(caPath)}`,
 		"gssencmode=disable",
 		"connect_timeout=15",
 		"application_name=qorpera-ops-deploy",
@@ -103,12 +151,6 @@ async function defaultExecOperatorSql(dbConfig, sqlText, { dryRun = false, env =
 		if (!key.startsWith("PG")) cleanEnv[key] = value;
 	}
 	cleanEnv.PGPASSWORD = password;
-	let body = sqlText;
-	if (dryRun) {
-		body = /\bcommit\s*;\s*$/i.test(body.trim())
-			? body.replace(/\bcommit\s*;\s*$/i, "rollback;\n")
-			: `begin;\n${body}\nrollback;\n`;
-	}
 	return new Promise((resolvePromise, rejectPromise) => {
 		const child = spawn(
 			"psql",
@@ -120,11 +162,11 @@ async function defaultExecOperatorSql(dbConfig, sqlText, { dryRun = false, env =
 				"--no-align",
 				"--set",
 				"ON_ERROR_STOP=1",
-				"--file",
-				"-",
 				`--dbname=${conn}`,
+				"--command",
+				sqlText,
 			],
-			{ env: cleanEnv, stdio: ["pipe", "pipe", "pipe"] },
+			{ env: cleanEnv, stdio: ["ignore", "pipe", "pipe"] },
 		);
 		let out = "";
 		let err = "";
@@ -150,8 +192,57 @@ async function defaultExecOperatorSql(dbConfig, sqlText, { dryRun = false, env =
 			}
 			resolvePromise({ stdout: out.trim(), stderr: err.trim() });
 		});
-		child.stdin.end(body, "utf8");
 	});
+}
+
+export function validateMigrationSql(filePath, sqlText) {
+	if (!MIGRATION_PATH_PATTERN.test(filePath)) throw new Error(`Invalid migration path: ${filePath}`);
+	if (typeof sqlText !== "string" || sqlText.includes("\0")) throw new Error(`Invalid SQL text in ${filePath}`);
+	const masked = maskSqlLiteralsAndComments(sqlText);
+	if (masked.includes("\\")) {
+		throw new Error(`Backslash commands are not allowed in migration ${filePath}`);
+	}
+	let startIdx = 0;
+	let endIdx = sqlText.length;
+	const leadBegin = /^\s*begin\s*;/i.exec(masked);
+	if (leadBegin) startIdx = leadBegin[0].length;
+	const tailCommit = /\bcommit\s*;\s*$/i.exec(masked.slice(startIdx));
+	if (tailCommit) endIdx = startIdx + tailCommit.index;
+	const innerMasked = masked.slice(startIdx, endIdx);
+	const txMatch = FORBIDDEN_MIGRATION_TX_PATTERN.exec(innerMasked);
+	if (txMatch) {
+		throw new Error(
+			`Transaction-control statement (${txMatch[1].toUpperCase()}) is not allowed inside migration ${filePath}`,
+		);
+	}
+	return sqlText.slice(startIdx, endIdx).trim();
+}
+
+export function buildMigrationBodySql(filePath, sqlText) {
+	const match = MIGRATION_PATH_PATTERN.exec(filePath);
+	if (!match) throw new Error(`Invalid migration path: ${filePath}`);
+	const [, version, name] = match;
+	const stripped = validateMigrationSql(filePath, sqlText);
+	let tag = `$ops_${randomBytes(6).toString("hex")}$`;
+	while (sqlText.includes(tag)) tag = `$ops_${randomBytes(6).toString("hex")}$`;
+	return [
+		`do $guard_${version}$ begin if exists (select 1 from supabase_migrations.schema_migrations where version = ${sqlLiteral(version)}) then raise exception '${version}_${name}.sql is already recorded'; end if; end $guard_${version}$;`,
+		stripped.endsWith(";") ? stripped : `${stripped};`,
+		`insert into supabase_migrations.schema_migrations(version,name,statements) values (${sqlLiteral(version)},${sqlLiteral(name)},array[${tag}${sqlText}${tag}]);`,
+		`select jsonb_build_object('migration',${sqlLiteral(`${version}_${name}.sql`)},'applied',true) as roll_migration;`,
+	].join("\n");
+}
+
+export function buildTransactionSql(bodies, { dryRun = false } = {}) {
+	const joined = Array.isArray(bodies) ? bodies.join("\n") : String(bodies);
+	return [
+		"begin;",
+		"set local lock_timeout = '5s';",
+		"set local statement_timeout = '120s';",
+		joined,
+		dryRun ? "rollback;" : "commit;",
+		"",
+	].join("\n");
 }
 
 export function buildSignedNodeRelease(spec, privateKeyPem, outDir) {
@@ -190,28 +281,6 @@ export function buildSignedNodeRelease(spec, privateKeyPem, outDir) {
 	return { release, releaseSha256: sha256Hex(bytes), signature: signature.trim() };
 }
 
-function wrapMigrationSqlPacket(filePath, sqlText) {
-	const match = MIGRATION_PATH_PATTERN.exec(filePath);
-	if (!match) throw new Error(`Invalid migration path: ${filePath}`);
-	const [, version, name] = match;
-	const stripped = sqlText
-		.trim()
-		.replace(/^begin\s*;\s*/i, "")
-		.replace(/\s*commit\s*;\s*$/i, "");
-	const tag = `$ops_${randomBytes(4).toString("hex")}$`;
-	return [
-		"begin;",
-		"set local lock_timeout = '5s';",
-		"set local statement_timeout = '120s';",
-		`do $guard$ begin if exists (select 1 from supabase_migrations.schema_migrations where version = '${version}') then raise exception '${version}_${name}.sql is already recorded'; end if; end $guard$;`,
-		stripped,
-		`insert into supabase_migrations.schema_migrations(version,name,statements) values ('${version}','${name}',array[${tag}${sqlText}${tag}]);`,
-		`select jsonb_build_object('migration','${version}_${name}.sql','applied',true) as roll_migration;`,
-		"commit;",
-		"",
-	].join("\n");
-}
-
 async function ensureMirrorHasCommit(repoMirrorDir, commitSha) {
 	try {
 		await execFileAsync("git", ["-C", repoMirrorDir, "cat-file", "-e", `${commitSha}^{commit}`], { timeout: 10_000 });
@@ -233,6 +302,15 @@ async function gitShowFile(repoMirrorDir, commitSha, relPath) {
 	return stdout;
 }
 
+async function gitArchiveBuffer(repoMirrorDir, commitSha, relPath) {
+	const { stdout } = await execFileAsync(
+		"git",
+		["-C", repoMirrorDir, "archive", "--format=tar", commitSha, "--", relPath],
+		{ encoding: "buffer", maxBuffer: 32 * 1024 * 1024, timeout: 30_000 },
+	);
+	return stdout;
+}
+
 async function gitDiffFiles(repoMirrorDir, fromSha, toSha) {
 	const { stdout } = await execFileAsync(
 		"git",
@@ -240,6 +318,50 @@ async function gitDiffFiles(repoMirrorDir, fromSha, toSha) {
 		{ encoding: "utf8", maxBuffer: 16 * 1024 * 1024, timeout: 30_000 },
 	);
 	return stdout.split("\0").filter(Boolean).sort();
+}
+
+async function defaultSyncEdgeFunction(ef, { repoMirrorDir, commitSha, name, env, execNodeSsh }) {
+	if (!repoMirrorDir) throw new Error("repoMirrorDir is required to sync edge functions");
+	const archiveBuf = await gitArchiveBuffer(repoMirrorDir, commitSha, `supabase/functions/${name}`);
+	if (!archiveBuf || archiveBuf.length === 0) {
+		throw new Error(`Edge function supabase/functions/${name} not found at ${commitSha}`);
+	}
+	const targetDir = join(ef.functionsDir, name);
+	const stageDir = `${targetDir}.stage-${randomBytes(4).toString("hex")}`;
+	const remoteScript = [
+		"set -euo pipefail",
+		`rm -rf ${quoteRemoteArg(stageDir)}`,
+		`mkdir -p ${quoteRemoteArg(stageDir)}`,
+		`tar -xf - --strip-components=3 -C ${quoteRemoteArg(stageDir)}`,
+		`rm -rf ${quoteRemoteArg(targetDir)}`,
+		`mv ${quoteRemoteArg(stageDir)} ${quoteRemoteArg(targetDir)}`,
+	].join("; ");
+	await execNodeSsh(ef, ["sudo", "-n", "bash", "-c", remoteScript], { env, input: archiveBuf, timeoutMs: 120_000 });
+}
+
+async function uploadAndStageSignedRelease({ node, releaseSpec, releaseKeyFile, stageDir, workDir, env, execNodeSsh }) {
+	const keyPath = resolveFileOrCredentialPath(releaseKeyFile, "deploy.releaseKeyFile", env);
+	const privateKeyPem = readFileSync(keyPath, "utf8");
+	const localOut = join(workDir, `signed-rev-${releaseSpec.revision}-${randomBytes(4).toString("hex")}`);
+	try {
+		const signed = buildSignedNodeRelease(releaseSpec, privateKeyPem, localOut);
+		const { stdout: tarBuf } = await execFileAsync("tar", ["-cf", "-", "-C", localOut, "."], {
+			encoding: "buffer",
+			maxBuffer: 64 * 1024 * 1024,
+			timeout: 60_000,
+		});
+		const remotePrep = [
+			"set -euo pipefail",
+			`rm -rf ${quoteRemoteArg(stageDir)}`,
+			`mkdir -p ${quoteRemoteArg(stageDir)}`,
+			`tar -xf - -C ${quoteRemoteArg(stageDir)}`,
+		].join("; ");
+		await execNodeSsh(node, ["bash", "-c", remotePrep], { env, input: tarBuf, timeoutMs: 120_000 });
+		const res = await execNodeSsh(node, ["sudo", "-n", "/usr/bin/node", node.nodeAgentBin, "stage", stageDir], { env });
+		return `${node.name}: signed(${signed.releaseSha256.slice(0, 12)}) ${res.stdout.trim()}`;
+	} finally {
+		rmSync(localOut, { recursive: true, force: true });
+	}
 }
 
 export function validateDeployProposal(body, config) {
@@ -323,6 +445,7 @@ export function validateDeployProposal(body, config) {
 				throw new Error(`Invalid edge function name: ${fn}`);
 			}
 		}
+		const releaseSpec = body.releaseSpec ?? null;
 		return {
 			kind,
 			reason,
@@ -339,6 +462,7 @@ export function validateDeployProposal(body, config) {
 			nodeB,
 			nodeReleaseRevision,
 			edgeFunctions,
+			releaseSpec,
 		};
 	}
 
@@ -349,11 +473,12 @@ export function validateDeployProposal(body, config) {
 		for (const n of nodes) {
 			if (!config.nodes[n]) throw new Error(`Unknown node in nodes: ${n}`);
 		}
-		const deferRoles = Array.isArray(body.deferRoles) ? body.deferRoles : [];
+		const deferRoles = Array.isArray(body.deferRoles) ? [...new Set(body.deferRoles)] : [];
 		for (const r of deferRoles) {
 			if (typeof r !== "string" || !/^[a-z][a-z0-9-]{0,31}$/.test(r)) throw new Error(`Invalid role: ${r}`);
 		}
-		return { kind, reason, commitSha, revision, nodes, deferRoles };
+		const releaseSpec = body.releaseSpec ?? null;
+		return { kind, reason, commitSha, revision, nodes, deferRoles, releaseSpec };
 	}
 
 	if (kind === "edge-functions") {
@@ -425,6 +550,8 @@ export class DeployManager {
 	#ports;
 	#activeDeployId = null;
 	#activePromise = null;
+	#stopping = false;
+	#sleepWake = null;
 	#subscribers = new Map();
 
 	constructor(config, store, { env = process.env, ports = {} } = {}) {
@@ -437,9 +564,49 @@ export class DeployManager {
 			stageNodeRelease: ports.stageNodeRelease ?? null,
 			syncEdgeFunction: ports.syncEdgeFunction ?? null,
 			sendWebhook: ports.sendWebhook ?? null,
-			sleep: ports.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))),
+			sleep: ports.sleep ?? null,
 			fetchImpl: ports.fetchImpl ?? fetch,
 		};
+		this.#reconcileInterrupted();
+	}
+
+	#reconcileInterrupted() {
+		const nowIso = new Date().toISOString();
+		for (const record of this.#store.listDeploys(200)) {
+			if (record.status === "running") {
+				record.status = "paused_on_error";
+				record.failedStep = record.currentStep ?? record.plan?.steps?.[0] ?? null;
+				record.error = "Gateway restarted while step was in progress; inspect state before resuming or rolling back";
+				record.finishedAt = nowIso;
+				this.#store.saveDeploy(record);
+				try {
+					appendFileSync(this.#store.deployLogPath(record.id), "== gateway restarted; deploy paused_on_error\n", "utf8");
+				} catch {}
+			} else if (record.status === "rolling_back") {
+				record.status = "rollback_failed";
+				record.error = "Gateway restarted during rollback; inspect state before retrying";
+				record.finishedAt = nowIso;
+				this.#store.saveDeploy(record);
+				try {
+					appendFileSync(this.#store.deployLogPath(record.id), "== gateway restarted; rollback marked failed\n", "utf8");
+				} catch {}
+			}
+		}
+	}
+
+	#interruptibleSleep(ms) {
+		if (this.#ports.sleep) return this.#ports.sleep(ms);
+		return new Promise((resolvePromise) => {
+			const timer = setTimeout(() => {
+				this.#sleepWake = null;
+				resolvePromise();
+			}, ms);
+			this.#sleepWake = () => {
+				clearTimeout(timer);
+				this.#sleepWake = null;
+				resolvePromise();
+			};
+		});
 	}
 
 	activeDeployId() {
@@ -482,7 +649,6 @@ export class DeployManager {
 
 	async propose(body, actor) {
 		const proposal = validateDeployProposal(body, this.#config);
-		const deployCfg = this.#config.deploy;
 		const deployId = `dep_${new Date().toISOString().replace(/[-:]/g, "").replace(/\..*/, "")}_${randomBytes(4).toString("hex")}`;
 		const packetsDir = this.#store.deployPacketsDir(deployId);
 		mkdirSync(packetsDir, { recursive: true, mode: 0o700 });
@@ -512,16 +678,16 @@ export class DeployManager {
 			}
 			for (const migFile of enriched.migrations) {
 				const sql = await gitShowFile(this.#config.repoMirrorDir, enriched.commitSha, migFile);
-				const packet = wrapMigrationSqlPacket(migFile, sql);
+				const bodySql = buildMigrationBodySql(migFile, sql);
 				const outName = `10-migration-${basename(migFile)}`;
-				writeFileSync(join(packetsDir, outName), packet, { mode: 0o600 });
-				packetChecksums[outName] = sha256Hex(packet);
+				writeFileSync(join(packetsDir, outName), bodySql, { mode: 0o600 });
+				packetChecksums[outName] = sha256Hex(bodySql);
 			}
 			if (enriched.kind === "runtime-roll") {
 				const actSql = await gitShowFile(this.#config.repoMirrorDir, enriched.commitSha, enriched.activationMigration);
-				const actPacket = wrapMigrationSqlPacket(enriched.activationMigration, actSql);
-				writeFileSync(join(packetsDir, "40-activation.sql"), actPacket, { mode: 0o600 });
-				packetChecksums["40-activation.sql"] = sha256Hex(actPacket);
+				const actBody = buildMigrationBodySql(enriched.activationMigration, actSql);
+				writeFileSync(join(packetsDir, "40-activation.sql"), actBody, { mode: 0o600 });
+				packetChecksums["40-activation.sql"] = sha256Hex(actBody);
 			}
 		}
 
@@ -540,6 +706,8 @@ export class DeployManager {
 			nodeA: enriched.nodeA ?? null,
 			nodeB: enriched.nodeB ?? null,
 			nodeReleaseRevision: enriched.nodeReleaseRevision ?? enriched.revision ?? null,
+			deferRoles: enriched.deferRoles ?? [],
+			releaseSpec: enriched.releaseSpec ?? null,
 			edgeFunctions: enriched.edgeFunctions ?? enriched.functions ?? [],
 			service: enriched.service ?? null,
 			unit: enriched.unit ?? null,
@@ -549,31 +717,20 @@ export class DeployManager {
 		};
 		const planSha256 = sha256Hex(JSON.stringify(planBasis));
 
-		let rehearsal = { ran: false, ok: true, detail: "no SQL rehearsal required" };
-		if ((enriched.kind === "sql-only" || enriched.kind === "runtime-roll") && deployCfg.operatorDatabase) {
-			const combinedRehearsal = Object.keys(packetChecksums)
-				.filter((name) => name.startsWith("10-migration-"))
-				.sort()
-				.map((name) => readFileSync(join(packetsDir, name), "utf8"))
-				.join("\n");
-			if (combinedRehearsal) {
-				try {
-					await this.#ports.execOperatorSql(deployCfg.operatorDatabase, combinedRehearsal, {
-						dryRun: true,
-						env: this.#env,
-					});
-					rehearsal = { ran: true, ok: true, detail: `${enriched.migrations.length} migration(s) rehearsed cleanly` };
-				} catch (error) {
-					rehearsal = { ran: true, ok: false, detail: redactSensitiveOutput(error.message) };
-				}
-			}
-		}
+		const rehearsal = {
+			ran: false,
+			ok: true,
+			detail:
+				enriched.kind === "sql-only" || enriched.kind === "runtime-roll"
+					? `${enriched.migrations.length} migration(s) statically validated; live rollback rehearsal runs after owner approval`
+					: "no SQL rehearsal required",
+		};
 
 		const nowIso = new Date().toISOString();
 		const record = {
 			id: deployId,
 			schema: "qorpera.ops-deploy/v1",
-			status: rehearsal.ok ? "awaiting_approval" : "rehearsal_failed",
+			status: "awaiting_approval",
 			planSha256,
 			plan: planBasis,
 			rehearsal,
@@ -587,13 +744,50 @@ export class DeployManager {
 			failedStep: null,
 			receipts: [],
 			rollbackReceipts: [],
-			error: rehearsal.ok ? null : rehearsal.detail,
+			error: null,
 		};
 		this.#store.saveDeploy(record);
-		writeFileSync(this.#store.deployLogPath(deployId), `== proposed ${deployId} (${enriched.kind}) plan=${planSha256.slice(0, 12)}\n`, {
-			encoding: "utf8",
-			mode: 0o600,
-		});
+		writeFileSync(
+			this.#store.deployLogPath(deployId),
+			`== proposed ${deployId} (${enriched.kind}) plan=${planSha256.slice(0, 12)}\n`,
+			{ encoding: "utf8", mode: 0o600 },
+		);
+		return record;
+	}
+
+	async rehearse(deployId, actor) {
+		const record = this.#store.getDeploy(deployId);
+		if (!record) throw Object.assign(new Error(`Unknown deploy: ${deployId}`), { statusCode: 404 });
+		if (record.status !== "awaiting_approval" && record.status !== "rehearsal_failed") {
+			throw Object.assign(new Error(`Cannot rehearse deploy in status '${record.status}'`), { statusCode: 409 });
+		}
+		const db = this.#config.deploy?.operatorDatabase;
+		if (!db) throw Object.assign(new Error("deploy.operatorDatabase is not configured"), { statusCode: 503 });
+		const packetsDir = this.#store.deployPacketsDir(deployId);
+		const migFiles = readdirSync(packetsDir)
+			.filter((name) => name.startsWith("10-migration-"))
+			.sort();
+		if (migFiles.length === 0) {
+			return record;
+		}
+		const combinedSql = buildTransactionSql(
+			migFiles.map((name) => readFileSync(join(packetsDir, name), "utf8")),
+			{ dryRun: true },
+		);
+		try {
+			await this.#ports.execOperatorSql(db, combinedSql, { dryRun: true, env: this.#env });
+			record.rehearsal = { ran: true, ok: true, detail: `${migFiles.length} migration(s) rehearsed cleanly (rolled back)` };
+			record.status = "awaiting_approval";
+			record.error = null;
+			this.#appendLog(deployId, `== owner rehearsal by ${actor.kind}:${actor.id}: ok\n`);
+		} catch (error) {
+			const msg = redactSensitiveOutput(error.message);
+			record.rehearsal = { ran: true, ok: false, detail: msg };
+			record.status = "rehearsal_failed";
+			record.error = msg;
+			this.#appendLog(deployId, `== owner rehearsal by ${actor.kind}:${actor.id}: FAILED (${msg})\n`);
+		}
+		this.#store.saveDeploy(record);
 		return record;
 	}
 
@@ -661,6 +855,14 @@ export class DeployManager {
 	rollback(deployId, { reason = "emergency rollback" } = {}, actor) {
 		const record = this.#store.getDeploy(deployId);
 		if (!record) throw Object.assign(new Error(`Unknown deploy: ${deployId}`), { statusCode: 404 });
+		if (record.plan.kind !== "runtime-roll" && record.plan.kind !== "node-release") {
+			throw Object.assign(
+				new Error(
+					`Automatic rollback is not supported for '${record.plan.kind}' deploys; propose a forward fix or previous commit instead`,
+				),
+				{ statusCode: 501 },
+			);
+		}
 		if (!["paused_on_error", "succeeded", "rollback_failed"].includes(record.status)) {
 			throw Object.assign(new Error(`Cannot roll back deploy in status '${record.status}'`), { statusCode: 409 });
 		}
@@ -715,11 +917,10 @@ export class DeployManager {
 
 		if (stepName === "preflight") {
 			if (!db) throw new Error("deploy.operatorDatabase is required");
-			const res = await this.#ports.execOperatorSql(
-				db,
-				"select count(*) as active_nodes from public.qorpera_runtime_nodes where enabled;",
-				{ dryRun: true, env: this.#env },
-			);
+			const sql = buildTransactionSql("select count(*) as active_nodes from public.qorpera_runtime_nodes where enabled;", {
+				dryRun: true,
+			});
+			const res = await this.#ports.execOperatorSql(db, sql, { dryRun: true, env: this.#env });
 			return res.stdout || "preflight ok";
 		}
 
@@ -729,7 +930,10 @@ export class DeployManager {
 				.filter((name) => name.startsWith("10-migration-"))
 				.sort();
 			if (migFiles.length === 0) return "no migrations to rehearse";
-			const combined = migFiles.map((name) => readFileSync(join(packetsDir, name), "utf8")).join("\n");
+			const combined = buildTransactionSql(
+				migFiles.map((name) => readFileSync(join(packetsDir, name), "utf8")),
+				{ dryRun: true },
+			);
 			const res = await this.#ports.execOperatorSql(db, combined, { dryRun: true, env: this.#env });
 			return res.stdout || `rehearsed ${migFiles.length} migration(s)`;
 		}
@@ -737,19 +941,21 @@ export class DeployManager {
 		if (stepName.startsWith("apply-migration:")) {
 			if (!db) throw new Error("deploy.operatorDatabase is required");
 			const fileName = stepName.slice("apply-migration:".length);
-			const packet = readFileSync(join(packetsDir, `10-migration-${fileName}`), "utf8");
-			await this.#ports.execOperatorSql(db, packet, { dryRun: true, env: this.#env });
-			const res = await this.#ports.execOperatorSql(db, packet, { dryRun: false, env: this.#env });
+			const bodySql = readFileSync(join(packetsDir, `10-migration-${fileName}`), "utf8");
+			await this.#ports.execOperatorSql(db, buildTransactionSql(bodySql, { dryRun: true }), { dryRun: true, env: this.#env });
+			const res = await this.#ports.execOperatorSql(db, buildTransactionSql(bodySql, { dryRun: false }), {
+				dryRun: false,
+				env: this.#env,
+			});
 			return res.stdout || `applied ${fileName}`;
 		}
 
 		if (stepName === "post-verify") {
 			if (!db) throw new Error("deploy.operatorDatabase is required");
-			const res = await this.#ports.execOperatorSql(
-				db,
-				"select version from supabase_migrations.schema_migrations order by version desc limit 5;",
-				{ dryRun: true, env: this.#env },
-			);
+			const sql = buildTransactionSql("select version from supabase_migrations.schema_migrations order by version desc limit 5;", {
+				dryRun: true,
+			});
+			const res = await this.#ports.execOperatorSql(db, sql, { dryRun: true, env: this.#env });
 			return res.stdout || "verified";
 		}
 
@@ -759,7 +965,32 @@ export class DeployManager {
 			for (const nodeName of targets) {
 				const node = this.#config.nodes[nodeName];
 				if (this.#ports.stageNodeRelease) {
-					outputs.push(await this.#ports.stageNodeRelease({ node, revision: plan.nodeReleaseRevision, commitSha: plan.commitSha }));
+					outputs.push(
+						await this.#ports.stageNodeRelease({
+							node,
+							revision: plan.nodeReleaseRevision,
+							commitSha: plan.commitSha,
+							releaseSpec: plan.releaseSpec,
+						}),
+					);
+				} else if (plan.releaseSpec) {
+					if (!deployCfg.releaseKeyFile) {
+						throw new Error("deploy.releaseKeyFile is required to sign releaseSpec");
+					}
+					const stageDir = `/var/lib/qorpera-node-agent/staging/rev-${plan.nodeReleaseRevision}`;
+					const workDir = deployCfg.workDir ?? join(this.#config.stateDir, "deploy-work");
+					mkdirSync(workDir, { recursive: true, mode: 0o700 });
+					outputs.push(
+						await uploadAndStageSignedRelease({
+							node,
+							releaseSpec: plan.releaseSpec,
+							releaseKeyFile: deployCfg.releaseKeyFile,
+							stageDir,
+							workDir,
+							env: this.#env,
+							execNodeSsh: this.#ports.execNodeSsh,
+						}),
+					);
 				} else {
 					const stageDir = `/var/lib/qorpera-node-agent/staging/rev-${plan.nodeReleaseRevision}`;
 					const res = await this.#ports.execNodeSsh(
@@ -778,7 +1009,7 @@ export class DeployManager {
 			const nodeName = stepName.slice("declare-".length, -"-old".length);
 			const nodeId = deployCfg.nodeIds[nodeName];
 			if (!nodeId) throw new Error(`Missing deploy.nodeIds.${nodeName}`);
-			const sql = `begin; select set_config('request.jwt.claims','{"role":"service_role"}',true); select public.qorpera_declare_runtime_node_bundle('${nodeId}'::uuid, '${plan.fromSha}'); commit;`;
+			const sql = `begin; select set_config('request.jwt.claims','{"role":"service_role"}',true); select public.qorpera_declare_runtime_node_bundle(${sqlLiteral(nodeId)}::uuid, ${sqlLiteral(plan.fromSha)}); commit;`;
 			const res = await this.#ports.execOperatorSql(db, sql, { dryRun: false, env: this.#env });
 			return res.stdout || `declared ${nodeName} as ${plan.fromSha.slice(0, 12)}`;
 		}
@@ -790,19 +1021,23 @@ export class DeployManager {
 			if (!nodeId) throw new Error(`Missing deploy.nodeIds.${nodeName}`);
 			const fn = plan.empty === "full" ? "qorpera_set_runtime_node_serving" : "qorpera_set_runtime_node_runs";
 			const gateKey = plan.empty === "full" ? "readyForUpdate" : "readyForNodeRelease";
-			const drainSql = `begin; select set_config('request.jwt.claims','{"role":"service_role"}',true); select public.${fn}('${nodeId}'::uuid, false, (select version from public.qorpera_runtime_nodes where id = '${nodeId}'::uuid), ${psqlQuote(plan.reason)}); commit;`;
+			const drainSql = `begin; select set_config('request.jwt.claims','{"role":"service_role"}',true); select public.${fn}(${sqlLiteral(nodeId)}::uuid, false, (select version from public.qorpera_runtime_nodes where id = ${sqlLiteral(nodeId)}::uuid), ${sqlLiteral(plan.reason)}); commit;`;
 			await this.#ports.execOperatorSql(db, drainSql, { dryRun: false, env: this.#env });
 
 			const deadline = Date.now() + deployCfg.drainTimeoutMs;
 			while (Date.now() <= deadline) {
-				const statusSql = `begin transaction read only; select set_config('request.jwt.claims','{"role":"service_role"}',true); select public.qorpera_runtime_node_drain_status('${nodeId}'::uuid)::text; commit;`;
+				if (this.#stopping) throw new Error("Gateway shutting down during node drain; resume after restart");
+				const statusSql = `begin transaction read only; select set_config('request.jwt.claims','{"role":"service_role"}',true); select public.qorpera_runtime_node_drain_status(${sqlLiteral(nodeId)}::uuid)::text; commit;`;
 				const check = await this.#ports.execOperatorSql(db, statusSql, { dryRun: false, env: this.#env });
 				const parsed = JSON.parse(check.stdout.split("\n").filter(Boolean).at(-1) || "{}");
 				if (parsed[gateKey] === true) {
 					return `${nodeName} drained (${gateKey}=true)`;
 				}
-				this.#appendLog(record.id, `  waiting for ${nodeName} drain (${gateKey}=false, runs=${parsed.runs ?? "?"}, coding=${parsed.codingTurns ?? "?"})\n`);
-				await this.#ports.sleep(deployCfg.drainPollMs);
+				this.#appendLog(
+					record.id,
+					`  waiting for ${nodeName} drain (${gateKey}=false, runs=${parsed.runs ?? "?"}, coding=${parsed.codingTurns ?? "?"})\n`,
+				);
+				await this.#interruptibleSleep(deployCfg.drainPollMs);
 			}
 			throw new Error(`Timed out waiting for ${nodeName} drain (${gateKey})`);
 		}
@@ -810,7 +1045,20 @@ export class DeployManager {
 		if (stepName.startsWith("apply-")) {
 			const nodeName = stepName.slice("apply-".length);
 			const node = this.#config.nodes[nodeName];
-			const argv = ["sudo", "-n", "/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "/usr/bin/node", node.nodeAgentBin, "apply", String(plan.nodeReleaseRevision)];
+			const deferArgs = (plan.deferRoles ?? []).flatMap((role) => ["--defer", role]);
+			const argv = [
+				"sudo",
+				"-n",
+				"/usr/bin/systemd-run",
+				"--wait",
+				"--pipe",
+				"--collect",
+				"/usr/bin/node",
+				node.nodeAgentBin,
+				"apply",
+				String(plan.nodeReleaseRevision),
+				...deferArgs,
+			];
 			const res = await this.#ports.execNodeSsh(node, argv, { timeoutMs: 300_000, env: this.#env });
 			return res.stdout.trim() || `applied rev ${plan.nodeReleaseRevision} on ${nodeName}`;
 		}
@@ -819,21 +1067,22 @@ export class DeployManager {
 			if (!db) throw new Error("deploy.operatorDatabase is required");
 			const nodeAId = deployCfg.nodeIds[plan.nodeA];
 			if (!nodeAId) throw new Error(`Missing deploy.nodeIds.${plan.nodeA}`);
-			const actPacket = readFileSync(join(packetsDir, "40-activation.sql"), "utf8");
-			await this.#ports.execOperatorSql(db, actPacket, { dryRun: false, env: this.#env });
-			const returnSql = [
-				"begin;",
-				"select set_config('request.jwt.claims','{\"role\":\"service_role\"}',true);",
-				`select public.qorpera_declare_runtime_node_bundle('${nodeAId}'::uuid, '${plan.toSha}');`,
-				`select public.qorpera_set_runtime_node_runs('${nodeAId}'::uuid, true, (select version from public.qorpera_runtime_nodes where id = '${nodeAId}'::uuid), ${psqlQuote(plan.reason)});`,
-				...(plan.empty === "full"
-					? [
-							`select public.qorpera_set_runtime_node_serving('${nodeAId}'::uuid, true, (select version from public.qorpera_runtime_nodes where id = '${nodeAId}'::uuid), ${psqlQuote(plan.reason)});`,
-						]
-					: []),
-				"commit;",
-			].join("\n");
-			await this.#ports.execOperatorSql(db, returnSql, { dryRun: false, env: this.#env });
+			const actBody = readFileSync(join(packetsDir, "40-activation.sql"), "utf8");
+			const combinedSwitch = buildTransactionSql(
+				[
+					"select set_config('request.jwt.claims','{\"role\":\"service_role\"}',true);",
+					actBody,
+					`select public.qorpera_declare_runtime_node_bundle(${sqlLiteral(nodeAId)}::uuid, ${sqlLiteral(plan.toSha)});`,
+					`select public.qorpera_set_runtime_node_runs(${sqlLiteral(nodeAId)}::uuid, true, (select version from public.qorpera_runtime_nodes where id = ${sqlLiteral(nodeAId)}::uuid), ${sqlLiteral(plan.reason)});`,
+					...(plan.empty === "full"
+						? [
+								`select public.qorpera_set_runtime_node_serving(${sqlLiteral(nodeAId)}::uuid, true, (select version from public.qorpera_runtime_nodes where id = ${sqlLiteral(nodeAId)}::uuid), ${sqlLiteral(plan.reason)});`,
+							]
+						: []),
+				],
+				{ dryRun: false },
+			);
+			await this.#ports.execOperatorSql(db, combinedSwitch, { dryRun: false, env: this.#env });
 			return `switched active bundle to v${plan.toVersion} and returned ${plan.nodeA}`;
 		}
 
@@ -845,14 +1094,13 @@ export class DeployManager {
 				if (this.#ports.syncEdgeFunction) {
 					await this.#ports.syncEdgeFunction({ name: fn, commitSha: plan.commitSha });
 				} else {
-					const cmd = [
-						"sudo",
-						"-n",
-						"bash",
-						"-c",
-						`mkdir -p ${quoteRemoteArg(join(ef.functionsDir, fn))}`,
-					];
-					await this.#ports.execNodeSsh(ef, cmd, { env: this.#env });
+					await defaultSyncEdgeFunction(ef, {
+						repoMirrorDir: this.#config.repoMirrorDir,
+						commitSha: plan.commitSha,
+						name: fn,
+						env: this.#env,
+						execNodeSsh: this.#ports.execNodeSsh,
+					});
 				}
 			}
 			return `synced edge function(s): ${fns.join(", ")}`;
@@ -881,11 +1129,11 @@ export class DeployManager {
 			const sql = [
 				"begin;",
 				"select set_config('request.jwt.claims','{\"role\":\"service_role\"}',true);",
-				`select public.qorpera_declare_runtime_node_bundle('${nodeId}'::uuid, '${plan.toSha}');`,
-				`select public.qorpera_set_runtime_node_runs('${nodeId}'::uuid, true, (select version from public.qorpera_runtime_nodes where id = '${nodeId}'::uuid), ${psqlQuote(plan.reason)});`,
+				`select public.qorpera_declare_runtime_node_bundle(${sqlLiteral(nodeId)}::uuid, ${sqlLiteral(plan.toSha)});`,
+				`select public.qorpera_set_runtime_node_runs(${sqlLiteral(nodeId)}::uuid, true, (select version from public.qorpera_runtime_nodes where id = ${sqlLiteral(nodeId)}::uuid), ${sqlLiteral(plan.reason)});`,
 				...(plan.empty === "full"
 					? [
-							`select public.qorpera_set_runtime_node_serving('${nodeId}'::uuid, true, (select version from public.qorpera_runtime_nodes where id = '${nodeId}'::uuid), ${psqlQuote(plan.reason)});`,
+							`select public.qorpera_set_runtime_node_serving(${sqlLiteral(nodeId)}::uuid, true, (select version from public.qorpera_runtime_nodes where id = ${sqlLiteral(nodeId)}::uuid), ${sqlLiteral(plan.reason)});`,
 						]
 					: []),
 				"commit;",
@@ -901,8 +1149,8 @@ export class DeployManager {
 			const sql = [
 				"begin;",
 				"select set_config('request.jwt.claims','{\"role\":\"service_role\"}',true);",
-				`select public.qorpera_declare_runtime_node_bundle('${nodeAId}'::uuid, null);`,
-				`select public.qorpera_declare_runtime_node_bundle('${nodeBId}'::uuid, null);`,
+				`select public.qorpera_declare_runtime_node_bundle(${sqlLiteral(nodeAId)}::uuid, null);`,
+				`select public.qorpera_declare_runtime_node_bundle(${sqlLiteral(nodeBId)}::uuid, null);`,
 				"commit;",
 			].join("\n");
 			await this.#ports.execOperatorSql(db, sql, { dryRun: false, env: this.#env });
@@ -936,6 +1184,15 @@ export class DeployManager {
 			const steps = record.plan.steps;
 			for (let i = startIndex; i < steps.length; i++) {
 				const stepName = steps[i];
+				if (this.#stopping) {
+					record.status = "paused_on_error";
+					record.failedStep = stepName;
+					record.error = "Gateway shutting down; resume after restart";
+					record.finishedAt = new Date().toISOString();
+					this.#store.saveDeploy(record);
+					this.#appendLog(record.id, `== paused before step '${stepName}' due to gateway shutdown\n`);
+					return;
+				}
 				record.currentStep = stepName;
 				this.#store.saveDeploy(record);
 				this.#appendLog(record.id, `== step [${i + 1}/${steps.length}]: ${stepName}\n`);
@@ -971,7 +1228,10 @@ export class DeployManager {
 					record.error = errMsg;
 					record.finishedAt = new Date().toISOString();
 					this.#store.saveDeploy(record);
-					this.#appendLog(record.id, `   FAILED (${stepName}): ${errMsg}\n== deploy paused_on_error; inspect receipts, then resume or rollback\n`);
+					this.#appendLog(
+						record.id,
+						`   FAILED (${stepName}): ${errMsg}\n== deploy paused_on_error; inspect receipts, then resume or rollback\n`,
+					);
 					this.#emit(record.id, "step", receipt);
 					await this.#notifyWebhook(record);
 					return;
@@ -994,12 +1254,7 @@ export class DeployManager {
 	async #runRollback(record) {
 		const deployCfg = this.#config.deploy;
 		const plan = record.plan;
-		const rollbackNodes =
-			plan.kind === "runtime-roll"
-				? [plan.nodeA, plan.nodeB]
-				: plan.kind === "node-release"
-					? plan.nodes
-					: [];
+		const rollbackNodes = plan.kind === "runtime-roll" ? [plan.nodeA, plan.nodeB] : plan.nodes;
 		try {
 			const steps = [];
 			if (plan.kind === "runtime-roll" && deployCfg.operatorDatabase) {
@@ -1008,8 +1263,27 @@ export class DeployManager {
 					run: async () => {
 						const sql = [
 							"begin;",
+							"set local lock_timeout = '5s';",
 							"select set_config('request.jwt.claims','{\"role\":\"service_role\"}',true);",
-							`update public.qorpera_active_runtime_bundle set runtime_bundle_id = (select id from public.qorpera_runtime_bundles where bundle_key = 'qorpera.cloud-runtime' and version = ${plan.fromVersion} and sha256 = '${plan.fromSha}'), runtime_bundle_sha256 = '${plan.fromSha}' where singleton;`,
+							`do $rb$
+declare
+  v_cur_sha text;
+  v_target_id uuid;
+begin
+  select runtime_bundle_sha256 into v_cur_sha from public.qorpera_active_runtime_bundle where singleton for update;
+  if v_cur_sha is null then raise exception 'active runtime bundle row missing'; end if;
+  if v_cur_sha <> ${sqlLiteral(plan.toSha)} and v_cur_sha <> ${sqlLiteral(plan.fromSha)} then
+    raise exception 'active runtime bundle changed unexpectedly: %', v_cur_sha;
+  end if;
+  select id into v_target_id from public.qorpera_runtime_bundles
+    where bundle_key = 'qorpera.cloud-runtime' and version = ${plan.fromVersion} and sha256 = ${sqlLiteral(plan.fromSha)};
+  if v_target_id is null then
+    raise exception 'rollback target bundle v% (%) not found', ${plan.fromVersion}, ${sqlLiteral(plan.fromSha)};
+  end if;
+  update public.qorpera_active_runtime_bundle
+    set runtime_bundle_id = v_target_id, runtime_bundle_sha256 = ${sqlLiteral(plan.fromSha)}, activated_at = statement_timestamp()
+    where singleton;
+end $rb$;`,
 							"commit;",
 						].join("\n");
 						await this.#ports.execOperatorSql(deployCfg.operatorDatabase, sql, { dryRun: false, env: this.#env });
@@ -1038,13 +1312,13 @@ export class DeployManager {
 						const lines = ["begin;", "select set_config('request.jwt.claims','{\"role\":\"service_role\"}',true);"];
 						for (const nodeName of [plan.nodeA, plan.nodeB]) {
 							const id = deployCfg.nodeIds[nodeName];
-							lines.push(`select public.qorpera_declare_runtime_node_bundle('${id}'::uuid, null);`);
+							lines.push(`select public.qorpera_declare_runtime_node_bundle(${sqlLiteral(id)}::uuid, null);`);
 							lines.push(
-								`select public.qorpera_set_runtime_node_runs('${id}'::uuid, true, (select version from public.qorpera_runtime_nodes where id = '${id}'::uuid), 'rollback');`,
+								`select public.qorpera_set_runtime_node_runs(${sqlLiteral(id)}::uuid, true, (select version from public.qorpera_runtime_nodes where id = ${sqlLiteral(id)}::uuid), 'rollback');`,
 							);
 							if (plan.empty === "full") {
 								lines.push(
-									`select public.qorpera_set_runtime_node_serving('${id}'::uuid, true, (select version from public.qorpera_runtime_nodes where id = '${id}'::uuid), 'rollback');`,
+									`select public.qorpera_set_runtime_node_serving(${sqlLiteral(id)}::uuid, true, (select version from public.qorpera_runtime_nodes where id = ${sqlLiteral(id)}::uuid), 'rollback');`,
 								);
 							}
 						}
@@ -1056,6 +1330,7 @@ export class DeployManager {
 			}
 
 			for (const step of steps) {
+				if (this.#stopping) throw new Error("Gateway shutting down during rollback");
 				const startedAt = new Date().toISOString();
 				this.#appendLog(record.id, `== rollback step: ${step.name}\n`);
 				const output = await step.run();
@@ -1112,6 +1387,14 @@ export class DeployManager {
 			set.delete(listener);
 			if (set.size === 0) this.#subscribers.delete(deployId);
 		};
+	}
+
+	async shutdown() {
+		this.#stopping = true;
+		if (this.#sleepWake) this.#sleepWake();
+		if (this.#activePromise) {
+			await Promise.allSettled([this.#activePromise]);
+		}
 	}
 
 	async waitForIdle() {

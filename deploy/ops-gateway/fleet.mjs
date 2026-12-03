@@ -23,7 +23,7 @@ export function redactSensitiveOutput(text) {
 		.replace(/(\b(?:token|password|passwd|secret|apikey|api_key|authorization)\s*[=:]\s*)([^\s"',;]{6,})/gi, "$1[REDACTED]");
 }
 
-function maskSqlLiteralsAndComments(sql) {
+export function maskSqlLiteralsAndComments(sql) {
 	const chars = sql.split("");
 	let i = 0;
 	const n = sql.length;
@@ -85,6 +85,9 @@ export function validateReadOnlySql(rawSql) {
 	if (rawSql.includes("\0")) throw new Error("sql must not contain NUL bytes");
 	if (Buffer.byteLength(rawSql, "utf8") > 16 * 1024) throw new Error("sql exceeds 16 KiB limit");
 	const masked = maskSqlLiteralsAndComments(rawSql);
+	if (masked.includes("\\")) {
+		throw new Error("Backslash commands are not allowed in SQL queries");
+	}
 	const parts = [];
 	let start = 0;
 	for (let i = 0; i < masked.length; i++) {
@@ -273,7 +276,7 @@ function summarizeLxdInstances(raw) {
 		.sort((a, b) => `${a.project}/${a.name}`.localeCompare(`${b.project}/${b.name}`));
 }
 
-function psqlQuote(value) {
+function libpqQuote(value) {
 	return `'${String(value).replaceAll("\\", "\\\\").replaceAll("'", "\\'")}'`;
 }
 
@@ -283,15 +286,16 @@ async function defaultExecPsql(dbConfig, wrappedSql, { env = process.env } = {})
 	const passwordPath = resolveFileOrCredentialPath(dbConfig.passwordFile, `databases.${dbConfig.name}.passwordFile`, env);
 	const password = readFileSync(passwordPath, "utf8").trim();
 	const conn = [
-		`host=${psqlQuote(dbConfig.host)}`,
-		`port=${psqlQuote(dbConfig.port)}`,
-		`dbname=${psqlQuote(dbConfig.database)}`,
-		`user=${psqlQuote(dbConfig.user)}`,
+		`host=${libpqQuote(dbConfig.host)}`,
+		`port=${libpqQuote(dbConfig.port)}`,
+		`dbname=${libpqQuote(dbConfig.database)}`,
+		`user=${libpqQuote(dbConfig.user)}`,
 		"sslmode=verify-full",
-		`sslrootcert=${psqlQuote(caPath)}`,
+		`sslrootcert=${libpqQuote(caPath)}`,
 		"gssencmode=disable",
 		"connect_timeout=10",
 		"application_name=qorpera-ops-gateway",
+		`options=${libpqQuote(`-c default_transaction_read_only=on -c statement_timeout=${dbConfig.statementTimeoutMs}ms`)}`,
 	].join(" ");
 	const cleanEnv = {};
 	for (const [key, value] of Object.entries(env)) {
@@ -309,11 +313,11 @@ async function defaultExecPsql(dbConfig, wrappedSql, { env = process.env } = {})
 				"--no-align",
 				"--set",
 				"ON_ERROR_STOP=1",
-				"--file",
-				"-",
 				`--dbname=${conn}`,
+				"--command",
+				wrappedSql,
 			],
-			{ env: cleanEnv, stdio: ["pipe", "pipe", "pipe"] },
+			{ env: cleanEnv, stdio: ["ignore", "pipe", "pipe"] },
 		);
 		let out = "";
 		let err = "";
@@ -351,31 +355,16 @@ async function defaultExecPsql(dbConfig, wrappedSql, { env = process.env } = {})
 			}
 			resolvePromise({ stdout: out, stderr: err });
 		});
-		child.stdin.end(wrappedSql, "utf8");
 	});
 }
 
-function buildWrappedReadOnlySql(statement, { maxRows, statementTimeoutMs }) {
+function buildWrappedReadOnlySql(statement, { maxRows }) {
 	const stripped = statement.replace(/;+\s*$/, "");
 	const isShowOrExplain = /^(show|explain)\b/i.test(stripped);
 	if (isShowOrExplain) {
-		return [
-			"begin transaction read only;",
-			`set local statement_timeout = '${statementTimeoutMs}ms';`,
-			"set local default_transaction_read_only = on;",
-			`${stripped};`,
-			"commit;",
-			"",
-		].join("\n");
+		return stripped;
 	}
-	return [
-		"begin transaction read only;",
-		`set local statement_timeout = '${statementTimeoutMs}ms';`,
-		"set local default_transaction_read_only = on;",
-		`with _qorpera_ops_q as (${stripped}), _qorpera_ops_limited as (select * from _qorpera_ops_q limit ${maxRows + 1}) select coalesce(json_agg(_qorpera_ops_limited), '[]'::json)::text from _qorpera_ops_limited;`,
-		"commit;",
-		"",
-	].join("\n");
+	return `with _qorpera_ops_q as (${stripped}), _qorpera_ops_limited as (select * from _qorpera_ops_q limit ${maxRows + 1}) select coalesce(json_agg(_qorpera_ops_limited), '[]'::json)::text from _qorpera_ops_limited`;
 }
 
 function compareParityObjects(left, right, path = "") {

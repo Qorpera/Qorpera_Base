@@ -85,7 +85,7 @@ node deploy/ops-gateway/qops.mjs sql db-primary "select label, enabled, runs_ena
 | `POST /v1/test-runs/:id/cancel` | `tests:run` | Cancel a running test |
 | `GET,POST /v1/deploys` | `deploy:propose` | List or propose a hashed, rehearsed release plan |
 | `GET /v1/deploys/:id[/stream]` | `deploy:propose` | Inspect deploy receipts or stream live SSE progress |
-| `POST /v1/deploys/:id/{approve,reject,resume,rollback}` | Owner | Approve & run detached, reject, resume, or roll back |
+| `POST /v1/deploys/:id/{rehearse,approve,reject,resume,rollback}` | Owner | Dry-run rehearse, approve & run detached, reject, resume, or roll back |
 | `GET /v1/shells/targets`, `GET,POST /v1/shells` | Owner | List targets or open a timed break-glass shell |
 | `POST /v1/shells/:id/exec`, `GET /v1/shells/:id/ws`, `DELETE /v1/shells/:id` | Owner | One-shot debug command, interactive WebSocket PTY, or close |
 

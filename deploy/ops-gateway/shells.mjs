@@ -141,6 +141,22 @@ export class ShellManager {
 			spawnShell: ports.spawnShell ?? defaultSpawnShell,
 			execShellCommand: ports.execShellCommand ?? defaultExecShellCommand,
 		};
+		this.#reconcileInterrupted();
+	}
+
+	#reconcileInterrupted() {
+		const nowIso = new Date().toISOString();
+		for (const record of this.#store.listShells(200)) {
+			if (record.status === "open") {
+				record.status = "closed";
+				record.closedAt = nowIso;
+				record.closeReason = "gateway_restarted";
+				this.#store.saveShell(record);
+				try {
+					appendFileSync(this.#store.shellTranscriptPath(record.id), "== closed (gateway_restarted)\n", "utf8");
+				} catch {}
+			}
+		}
 	}
 
 	listTargets() {

@@ -139,6 +139,12 @@ export function createOpsGatewayApp(config, overrides = {}) {
 		};
 	}
 
+	function resolveClientKey(req) {
+		const cfIp = req.headers["cf-connecting-ip"];
+		if (typeof cfIp === "string" && cfIp.trim()) return cfIp.trim().slice(0, 64);
+		return String(req.socket?.remoteAddress ?? "unknown").slice(0, 64);
+	}
+
 	function resolveActor(req) {
 		const authHeader = req.headers.authorization;
 		if (typeof authHeader === "string" && authHeader.startsWith("Bearer ")) {
@@ -308,14 +314,22 @@ export function createOpsGatewayApp(config, overrides = {}) {
 					sendJson(res, 403, { error: "Missing CSRF header" }, cors);
 					return;
 				}
+				const clientKey = resolveClientKey(req);
 				const body = await readJsonBody(req, config.limits.maxRequestBodyBytes);
 				const summary = store.getOwnerSummary();
 				const actor = resolveActor(req);
 				let enrollmentMode = "owner";
 				if (!summary.enrolled) {
-					if (!store.verifyBootstrapToken(body.bootstrapToken)) {
-						audit(null, req, "auth.enroll_options", 401, null, "invalid_bootstrap_token");
-						sendJson(res, 401, { error: "Valid bootstrap enrollment token required" }, cors);
+					const bootCheck = store.verifyBootstrapToken(body.bootstrapToken, clientKey);
+					if (!bootCheck.ok) {
+						const status = bootCheck.reason === "rate_limited" ? 429 : 401;
+						audit(null, req, "auth.enroll_options", status, null, bootCheck.reason);
+						sendJson(
+							res,
+							status,
+							{ error: status === 429 ? "Too many failed attempts; try later" : "Valid bootstrap enrollment token required" },
+							cors,
+						);
 						return;
 					}
 					enrollmentMode = "bootstrap";
@@ -323,10 +337,14 @@ export function createOpsGatewayApp(config, overrides = {}) {
 					sendJson(res, 401, { error: "Sign in as owner to register an additional passkey" }, cors);
 					return;
 				}
-				const challenge = store.issueChallenge("enroll", {
-					mode: enrollmentMode,
-					label: typeof body.label === "string" ? body.label.slice(0, 80) : "Passkey",
-				});
+				const challenge = store.issueChallenge(
+					"enroll",
+					{
+						mode: enrollmentMode,
+						label: typeof body.label === "string" ? body.label.slice(0, 80) : "Passkey",
+					},
+					clientKey,
+				);
 				const options = buildRegistrationOptions({
 					rpId: config.rpId,
 					rpName: config.rpName,
@@ -344,6 +362,7 @@ export function createOpsGatewayApp(config, overrides = {}) {
 					sendJson(res, 403, { error: "Missing CSRF header" }, cors);
 					return;
 				}
+				const clientKey = resolveClientKey(req);
 				const body = await readJsonBody(req, config.limits.maxRequestBodyBytes);
 				const challenge = typeof body.challenge === "string" ? body.challenge : "";
 				const pending = store.consumeChallenge(challenge, "enroll");
@@ -354,9 +373,13 @@ export function createOpsGatewayApp(config, overrides = {}) {
 				const summary = store.getOwnerSummary();
 				const actor = resolveActor(req);
 				if (pending.meta.mode === "bootstrap") {
-					if (summary.enrolled || !store.verifyBootstrapToken(body.bootstrapToken)) {
-						audit(null, req, "auth.enroll_verify", 401, null, "bootstrap_rejected");
-						sendJson(res, 401, { error: "Bootstrap token invalid or already used" }, cors);
+					const bootCheck = summary.enrolled
+						? { ok: false, reason: "already_enrolled" }
+						: store.verifyBootstrapToken(body.bootstrapToken, clientKey);
+					if (!bootCheck.ok) {
+						const status = bootCheck.reason === "rate_limited" ? 429 : 401;
+						audit(null, req, "auth.enroll_verify", status, null, bootCheck.reason);
+						sendJson(res, status, { error: "Bootstrap token invalid or already used" }, cors);
 						return;
 					}
 				} else if (actor.kind !== "owner") {
@@ -403,7 +426,7 @@ export function createOpsGatewayApp(config, overrides = {}) {
 					sendJson(res, 409, { error: "Owner passkey is not enrolled yet" }, cors);
 					return;
 				}
-				const challenge = store.issueChallenge("login");
+				const challenge = store.issueChallenge("login", {}, resolveClientKey(req));
 				const options = buildAuthenticationOptions({
 					rpId: config.rpId,
 					challenge,
@@ -419,22 +442,16 @@ export function createOpsGatewayApp(config, overrides = {}) {
 					sendJson(res, 403, { error: "Missing CSRF header" }, cors);
 					return;
 				}
-				if (store.isRateLimited()) {
-					sendJson(res, 429, { error: "Too many failed attempts; try later" }, cors);
-					return;
-				}
 				const body = await readJsonBody(req, config.limits.maxRequestBodyBytes);
 				const challenge = typeof body.challenge === "string" ? body.challenge : "";
 				const pending = store.consumeChallenge(challenge, "login");
 				if (!pending) {
-					store.recordAuthFailure();
 					sendJson(res, 400, { error: "Challenge missing, expired or already used" }, cors);
 					return;
 				}
 				const credentialId = typeof body.credentialId === "string" ? body.credentialId : "";
 				const credential = store.findPasskeyByCredentialId(credentialId);
 				if (!credential) {
-					store.recordAuthFailure();
 					audit(null, req, "auth.login", 401, null, "unknown_credential");
 					sendJson(res, 401, { error: "Unknown passkey credential" }, cors);
 					return;
@@ -450,7 +467,6 @@ export function createOpsGatewayApp(config, overrides = {}) {
 						requireUserVerification: config.limits.requireUserVerification,
 					}));
 				} catch (error) {
-					store.recordAuthFailure();
 					audit(null, req, "auth.login", 401, credential.id, error.message);
 					sendJson(res, 401, { error: error.message }, cors);
 					return;
@@ -483,7 +499,7 @@ export function createOpsGatewayApp(config, overrides = {}) {
 					return;
 				}
 				const body = await readJsonBody(req, config.limits.maxRequestBodyBytes);
-				const result = store.redeemRecoveryCode(body.code);
+				const result = store.redeemRecoveryCode(body.code, resolveClientKey(req));
 				if (!result.ok) {
 					const status = result.reason === "rate_limited" ? 429 : 401;
 					audit(null, req, "auth.recovery", status, null, result.reason);
@@ -890,12 +906,18 @@ export function createOpsGatewayApp(config, overrides = {}) {
 			}
 
 			const deployActionMatch =
-				req.method === "POST" && /^\/v1\/deploys\/([A-Za-z0-9_-]{8,64})\/(approve|reject|resume|rollback)$/.exec(pathname);
+				req.method === "POST" && /^\/v1\/deploys\/([A-Za-z0-9_-]{8,64})\/(approve|reject|resume|rollback|rehearse)$/.exec(pathname);
 			if (deployActionMatch) {
 				const actor = authorize(req, res, cors, { requireOwner: true });
 				if (!actor) return;
 				const [, deployId, action] = deployActionMatch;
 				const body = await readJsonBody(req, config.limits.maxRequestBodyBytes);
+				if (action === "rehearse") {
+					const record = await deploys.rehearse(deployId, actor);
+					audit(actor, req, "deploys.rehearse", 200, deployId, record.rehearsal?.ok ? "ok" : "failed");
+					sendJson(res, 200, record, cors);
+					return;
+				}
 				if (action === "approve") {
 					const record = deploys.approve(deployId, body, actor);
 					audit(actor, req, "deploys.approve", 202, deployId, record.planSha256.slice(0, 12));
@@ -1041,7 +1063,7 @@ export function createOpsGatewayApp(config, overrides = {}) {
 		async close() {
 			shells.shutdown();
 			await testRuns.shutdown();
-			await deploys.waitForIdle();
+			await deploys.shutdown();
 			await new Promise((resolvePromise) => server.close(() => resolvePromise()));
 		},
 	};

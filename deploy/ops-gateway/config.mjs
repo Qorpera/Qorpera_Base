@@ -152,9 +152,8 @@ function validateTestMachinesConfig(raw) {
 	const knownHostsFile = assertNonEmptyString(raw.knownHostsFile, "testMachines.knownHostsFile", 1024);
 	const workDir = assertNonEmptyString(raw.workDir, "testMachines.workDir", 1024);
 	assertCondition(isAbsolute(workDir), "testMachines.workDir must be an absolute path");
-	const runOnNodeScript =
-		raw.runOnNodeScript !== undefined ? assertNonEmptyString(raw.runOnNodeScript, "testMachines.runOnNodeScript", 1024) : null;
-	if (runOnNodeScript !== null) assertCondition(isAbsolute(runOnNodeScript), "testMachines.runOnNodeScript must be an absolute path");
+	const runOnNodeScript = assertNonEmptyString(raw.runOnNodeScript, "testMachines.runOnNodeScript", 1024);
+	assertCondition(isAbsolute(runOnNodeScript), "testMachines.runOnNodeScript must be an absolute path");
 	const machinesRaw = raw.machines ?? [];
 	assertCondition(Array.isArray(machinesRaw) && machinesRaw.length >= 1 && machinesRaw.length <= 8, "testMachines.machines must have 1..8 entries");
 	const machines = machinesRaw.map((entry, idx) => {
@@ -162,8 +161,7 @@ function validateTestMachinesConfig(raw) {
 		const name = assertNonEmptyString(entry.name, `testMachines.machines[${idx}].name`, 32);
 		assertCondition(NAME_PATTERN.test(name), `testMachines.machines[${idx}].name: invalid machine name`);
 		const host = assertNonEmptyString(entry.host, `testMachines.machines[${idx}].host`, 253);
-		const jump = entry.jump ? assertNonEmptyString(entry.jump, `testMachines.machines[${idx}].jump`, 253) : null;
-		return Object.freeze({ name, host, jump });
+		return Object.freeze({ name, host });
 	});
 	return Object.freeze({
 		sshKeyFile,

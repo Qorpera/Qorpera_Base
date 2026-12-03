@@ -62,16 +62,15 @@
 		"sshKeyFile": "credential:ssh-testvm-key",
 		"knownHostsFile": "/etc/qorpera-ops-gateway/known_hosts_test_machines",
 		"workDir": "/var/lib/qorpera-ops-gateway/test-workspaces",
+		"runOnNodeScript": "/opt/qorpera-ops-gateway/runner/scripts/run-on-node.mjs",
 		"machines": [
 			{
 				"name": "node02",
-				"host": "tester@10.201.0.2",
-				"jump": "company41-node-02"
+				"host": "tester@10.201.0.2"
 			},
 			{
 				"name": "node01",
-				"host": "tester@10.201.0.3",
-				"jump": "company41-node-01"
+				"host": "tester@10.201.0.3"
 			}
 		]
 	},

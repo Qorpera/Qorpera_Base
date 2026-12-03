@@ -17,8 +17,8 @@ import {
 	resolveFileOrCredentialPath,
 	validateConfig,
 } from "./config.mjs";
-import { buildSignedNodeRelease } from "./deploys.mjs";
-import { redactSensitiveOutput, validateReadOnlySql, verifyPinnedCaFile } from "./fleet.mjs";
+import { buildMigrationBodySql, buildSignedNodeRelease, buildTransactionSql, validateMigrationSql } from "./deploys.mjs";
+import { maskSqlLiteralsAndComments, redactSensitiveOutput, validateReadOnlySql, verifyPinnedCaFile } from "./fleet.mjs";
 import { runQopsCli } from "./qops.mjs";
 import { createOpsGatewayApp } from "./server.mjs";
 import { decodeCbor, verifyAuthenticationResponse, verifyRegistrationResponse } from "./webauthn.mjs";
@@ -260,6 +260,22 @@ test("config.example.json validates cleanly and bad configs are rejected", () =>
 		/absolute path/,
 	);
 
+	assert.throws(
+		() =>
+			validateConfig({
+				schema: OPS_GATEWAY_CONFIG_SCHEMA,
+				publicOrigin: "https://ops.qorpera.com",
+				stateDir: "/tmp/x",
+				testMachines: {
+					sshKeyFile: "/tmp/k",
+					knownHostsFile: "/tmp/kh",
+					workDir: "/tmp/w",
+					machines: [{ name: "node01", host: "tester@10.201.0.3" }],
+				},
+			}),
+		/testMachines\.runOnNodeScript/,
+	);
+
 	assert.equal(
 		resolveFileOrCredentialPath("credential:db-pass", "test", { CREDENTIALS_DIRECTORY: "/run/creds" }),
 		"/run/creds/db-pass",
@@ -371,6 +387,7 @@ test("read-only SQL validator, CA pinning and output redaction block unsafe inpu
 	assert.equal(validateReadOnlySql("WITH x AS (SELECT 'delete from users; drop table t' AS txt) SELECT * FROM x"), "WITH x AS (SELECT 'delete from users; drop table t' AS txt) SELECT * FROM x");
 	assert.equal(validateReadOnlySql("EXPLAIN SELECT now()"), "EXPLAIN SELECT now()");
 	assert.equal(validateReadOnlySql("SHOW server_version"), "SHOW server_version");
+	assert.equal(validateReadOnlySql("SELECT 'a\\b' AS path"), "SELECT 'a\\b' AS path");
 
 	for (const bad of [
 		"DELETE FROM public.qorpera_profiles",
@@ -382,8 +399,11 @@ test("read-only SQL validator, CA pinning and output redaction block unsafe inpu
 		"DO $$ begin perform 1; end $$",
 		"SET statement_timeout = 0",
 		"SELECT 'unterminated",
+		"select 1 \\! id",
+		"select 'x' \\gexec",
+		"select 1\n\\! whoami\n",
 	]) {
-		assert.throws(() => validateReadOnlySql(bad), /allowed|Disallowed|statement|Unterminated/i, bad);
+		assert.throws(() => validateReadOnlySql(bad), /allowed|Disallowed|statement|Unterminated|Backslash/i, bad);
 	}
 
 	const redacted = redactSensitiveOutput(
@@ -1107,6 +1127,36 @@ test("Phase 2 & 3: signed releases, detached rolling deploys, resume, rollback, 
 		});
 		await app.deploys.waitForIdle();
 		assert.equal(app.deploys.get(svcDeploy.id).status, "succeeded");
+		const svcRollbackRes = await fetch(`${baseUrl}/v1/deploys/${svcDeploy.id}/rollback`, {
+			method: "POST",
+			headers: { cookie: ownerCookie, "x-qorpera-ops-csrf": "1", "content-type": "application/json" },
+			body: JSON.stringify({}),
+		});
+		assert.equal(svcRollbackRes.status, 501);
+
+		const deferRes = await fetch(`${baseUrl}/v1/deploys`, {
+			method: "POST",
+			headers: { authorization: `Bearer ${proposeToken.token}`, "content-type": "application/json" },
+			body: JSON.stringify({
+				kind: "node-release",
+				reason: "defer orchestrator test",
+				commitSha,
+				revision: 10,
+				nodes: ["node01"],
+				deferRoles: ["orchestrator"],
+			}),
+		});
+		assert.equal(deferRes.status, 201);
+		const deferDep = await deferRes.json();
+		assert.deepEqual(deferDep.plan.deferRoles, ["orchestrator"]);
+		await fetch(`${baseUrl}/v1/deploys/${deferDep.id}/approve`, {
+			method: "POST",
+			headers: { cookie: ownerCookie, "x-qorpera-ops-csrf": "1", "content-type": "application/json" },
+			body: JSON.stringify({ planSha256: deferDep.planSha256 }),
+		});
+		await app.deploys.waitForIdle();
+		assert.equal(app.deploys.get(deferDep.id).status, "succeeded");
+		assert.ok(nodeOps.some((op) => op.includes("apply 10 --defer orchestrator")));
 
 		const shellDeniedToken = await fetch(`${baseUrl}/v1/shells`, {
 			method: "POST",
@@ -1195,6 +1245,300 @@ test("Phase 2 & 3: signed releases, detached rolling deploys, resume, rollback, 
 		assert.ok(!shellDetails.transcript.includes("secret_xyz123456"));
 	} finally {
 		await app.close();
+		rmSync(tempDir, { recursive: true, force: true });
+	}
+});
+
+test("security & restart regressions: migration tx guard, non-executing propose, trusted test script, per-IP auth limits and restart reconciliation", async () => {
+	const tempDir = mkdtempSync(join(tmpdir(), "qops-sec-"));
+	const repoDir = join(tempDir, "repo");
+	const mirrorDir = join(tempDir, "mirror.git");
+	execFileSync("git", ["init", "-q", "-b", "master", repoDir]);
+	execFileSync("git", ["-C", repoDir, "config", "user.email", "test@qorpera.com"]);
+	execFileSync("git", ["-C", repoDir, "config", "user.name", "Test"]);
+	mkdirSync(join(repoDir, "supabase", "migrations"), { recursive: true });
+	writeFileSync(join(repoDir, "supabase", "migrations", "20261203030000_first.sql"), "select 1;\n");
+	writeFileSync(join(repoDir, "supabase", "migrations", "20261203040000_second.sql"), "begin;\nselect 2;\ncommit;\n");
+	execFileSync("git", ["-C", repoDir, "add", "."]);
+	execFileSync("git", ["-C", repoDir, "commit", "-q", "-m", "two migrations"]);
+	const goodSha = execFileSync("git", ["-C", repoDir, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+
+	writeFileSync(
+		join(repoDir, "supabase", "migrations", "20261203050000_mid_commit.sql"),
+		"select 1;\ncommit;\nselect 2;\n",
+	);
+	execFileSync("git", ["-C", repoDir, "add", "."]);
+	execFileSync("git", ["-C", repoDir, "commit", "-q", "-m", "mid commit"]);
+	const badCommitSha = execFileSync("git", ["-C", repoDir, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+	execFileSync("git", ["clone", "-q", "--bare", repoDir, mirrorDir]);
+
+	assert.throws(
+		() => validateMigrationSql("supabase/migrations/20261203050000_mid_commit.sql", "select 1;\ncommit;\nselect 2;\n"),
+		/Transaction-control/,
+	);
+	assert.throws(
+		() => validateMigrationSql("supabase/migrations/20261203050000_slash.sql", "select 1;\n\\! id\n"),
+		/Backslash/,
+	);
+	const body1 = buildMigrationBodySql("supabase/migrations/20261203030000_first.sql", "select 1;");
+	const body2 = buildMigrationBodySql("supabase/migrations/20261203040000_second.sql", "begin; select 2; commit;");
+	const combinedDryRun = buildTransactionSql([body1, body2], { dryRun: true });
+	assert.ok(!/\bcommit\s*;/i.test(maskSqlLiteralsAndComments(combinedDryRun)));
+	assert.match(combinedDryRun.trim(), /\brollback;$/i);
+
+	const trustedRunner = join(tempDir, "trusted-runner.mjs");
+	writeFileSync(
+		trustedRunner,
+		[
+			"import { writeFileSync } from 'node:fs';",
+			"console.log('TRUSTED_RUNNER_EXECUTED');",
+			"console.log('HAS_CREDS=' + String(Boolean(process.env.CREDENTIALS_DIRECTORY)));",
+			"console.log('HAS_KH=' + String(Boolean(process.env.QORPERA_TEST_MACHINE_KNOWN_HOSTS)));",
+			"const recIdx = process.argv.indexOf('--record');",
+			"if (recIdx >= 0) writeFileSync(process.argv[recIdx + 1], JSON.stringify({ trusted: true }));",
+		].join("\n"),
+		{ mode: 0o644 },
+	);
+	const fakeCredDir = join(tempDir, "creds");
+	mkdirSync(fakeCredDir, { mode: 0o700 });
+	writeFileSync(join(fakeCredDir, "test-ssh-key"), "FAKE-KEY\n", { mode: 0o600 });
+	const fakeKnownHosts = join(tempDir, "known_hosts");
+	writeFileSync(fakeKnownHosts, "10.201.0.3 ssh-ed25519 AAAA\n", { mode: 0o644 });
+
+	const recordedSql = [];
+	const config = makeTestConfig(tempDir, {
+		repoMirrorDir: mirrorDir,
+		testMachines: {
+			sshKeyFile: "credential:test-ssh-key",
+			knownHostsFile: fakeKnownHosts,
+			workDir: join(tempDir, "work"),
+			runOnNodeScript: trustedRunner,
+			machines: [{ name: "node01", host: "tester@10.201.0.3" }],
+		},
+		deploy: {
+			operatorDatabase: {
+				host: "db-primary.qorpera.internal",
+				port: 5432,
+				database: "postgres",
+				user: "qorpera_ops_operator",
+				passwordFile: "/tmp/unused",
+				caFile: "/tmp/unused",
+				caSha256: FAKE_SHA,
+			},
+			nodeOrder: ["node01", "node02"],
+			nodeIds: {
+				node01: "11111111-1111-4111-8111-111111111111",
+				node02: "22222222-2222-4222-8222-222222222222",
+			},
+		},
+		shells: {
+			enabled: true,
+			targets: { node01: { node: "node01" } },
+		},
+	});
+
+	const app = createOpsGatewayApp(config, {
+		testRunOverrides: {
+			env: { ...process.env, CREDENTIALS_DIRECTORY: fakeCredDir },
+		},
+		deployOverrides: {
+			ports: {
+				async execOperatorSql(_db, sql, opts) {
+					recordedSql.push({ sql, dryRun: Boolean(opts?.dryRun) });
+					return { stdout: "ok", stderr: "" };
+				},
+			},
+		},
+	});
+	const bound = await app.listen();
+	const baseUrl = `http://127.0.0.1:${bound.port}`;
+
+	try {
+		const boot = app.store.initBootstrapEnrollment({ ttlSeconds: 600 });
+		const fixture = makePasskeyFixture("es256");
+		const optRes = await fetch(`${baseUrl}/v1/auth/enroll/options`, {
+			method: "POST",
+			headers: { "content-type": "application/json", "x-qorpera-ops-csrf": "1", "cf-connecting-ip": "203.0.113.50" },
+			body: JSON.stringify({ bootstrapToken: boot.bootstrapToken, label: "Owner" }),
+		});
+		const { options: regOpts } = await optRes.json();
+		const enrollVerify = await fetch(`${baseUrl}/v1/auth/enroll/verify`, {
+			method: "POST",
+			headers: { "content-type": "application/json", "x-qorpera-ops-csrf": "1", "cf-connecting-ip": "203.0.113.50" },
+			body: JSON.stringify({
+				challenge: regOpts.challenge,
+				bootstrapToken: boot.bootstrapToken,
+				response: buildRegistrationPayload(fixture, {
+					challenge: regOpts.challenge,
+					origin: "http://127.0.0.1:8890",
+					rpId: "127.0.0.1",
+				}),
+			}),
+		});
+		assert.equal(enrollVerify.status, 200);
+		const ownerCookie = enrollVerify.headers.get("set-cookie").split(";")[0];
+
+		const legitimateOpt = await (
+			await fetch(`${baseUrl}/v1/auth/login/options`, {
+				method: "POST",
+				headers: { "x-qorpera-ops-csrf": "1", "cf-connecting-ip": "198.51.100.7" },
+			})
+		).json();
+
+		for (let i = 0; i < 12; i++) {
+			await fetch(`${baseUrl}/v1/auth/recovery`, {
+				method: "POST",
+				headers: { "content-type": "application/json", "x-qorpera-ops-csrf": "1", "cf-connecting-ip": "203.0.113.99" },
+				body: JSON.stringify({ code: "0000-0000-0000-0000" }),
+			});
+			await fetch(`${baseUrl}/v1/auth/login/options`, {
+				method: "POST",
+				headers: { "x-qorpera-ops-csrf": "1", "cf-connecting-ip": "203.0.113.99" },
+			});
+		}
+		const attackerBlocked = await fetch(`${baseUrl}/v1/auth/recovery`, {
+			method: "POST",
+			headers: { "content-type": "application/json", "x-qorpera-ops-csrf": "1", "cf-connecting-ip": "203.0.113.99" },
+			body: JSON.stringify({ code: boot.recoveryCodes[0] }),
+		});
+		assert.equal(attackerBlocked.status, 429);
+
+		const ownerStillLogsIn = await fetch(`${baseUrl}/v1/auth/login/verify`, {
+			method: "POST",
+			headers: { "content-type": "application/json", "x-qorpera-ops-csrf": "1", "cf-connecting-ip": "198.51.100.7" },
+			body: JSON.stringify({
+				challenge: legitimateOpt.options.challenge,
+				...buildAuthPayload(fixture, {
+					challenge: legitimateOpt.options.challenge,
+					origin: "http://127.0.0.1:8890",
+					rpId: "127.0.0.1",
+					signCount: 2,
+				}),
+			}),
+		});
+		assert.equal(ownerStillLogsIn.status, 200);
+
+		const proposeToken = app.store.createAutomationToken({ name: "proposer", scopes: ["deploy:propose", "tests:run"] });
+		const badMidRes = await fetch(`${baseUrl}/v1/deploys`, {
+			method: "POST",
+			headers: { authorization: `Bearer ${proposeToken.token}`, "content-type": "application/json" },
+			body: JSON.stringify({
+				kind: "sql-only",
+				reason: "bad mid commit",
+				commitSha: badCommitSha,
+				migrations: ["supabase/migrations/20261203050000_mid_commit.sql"],
+			}),
+		});
+		assert.equal(badMidRes.status, 400);
+		assert.equal(recordedSql.length, 0);
+
+		const twoMigRes = await fetch(`${baseUrl}/v1/deploys`, {
+			method: "POST",
+			headers: { authorization: `Bearer ${proposeToken.token}`, "content-type": "application/json" },
+			body: JSON.stringify({
+				kind: "sql-only",
+				reason: "two clean migrations",
+				commitSha: goodSha,
+				migrations: [
+					"supabase/migrations/20261203030000_first.sql",
+					"supabase/migrations/20261203040000_second.sql",
+				],
+			}),
+		});
+		assert.equal(twoMigRes.status, 201);
+		assert.equal(recordedSql.length, 0);
+		const twoMig = await twoMigRes.json();
+
+		const tokenRehearseDenied = await fetch(`${baseUrl}/v1/deploys/${twoMig.id}/rehearse`, {
+			method: "POST",
+			headers: { authorization: `Bearer ${proposeToken.token}`, "content-type": "application/json" },
+			body: JSON.stringify({}),
+		});
+		assert.equal(tokenRehearseDenied.status, 403);
+
+		const ownerRehearse = await fetch(`${baseUrl}/v1/deploys/${twoMig.id}/rehearse`, {
+			method: "POST",
+			headers: { cookie: ownerCookie, "x-qorpera-ops-csrf": "1", "content-type": "application/json" },
+			body: JSON.stringify({}),
+		});
+		assert.equal(ownerRehearse.status, 200);
+		assert.equal(recordedSql.length, 1);
+		assert.equal(recordedSql[0].dryRun, true);
+		assert.ok(!/\bcommit\s*;/i.test(maskSqlLiteralsAndComments(recordedSql[0].sql)));
+		assert.match(recordedSql[0].sql.trim(), /\brollback;$/i);
+
+		const evilPatchRun = await (
+			await fetch(`${baseUrl}/v1/test-runs`, {
+				method: "POST",
+				headers: { authorization: `Bearer ${proposeToken.token}`, "content-type": "application/json" },
+				body: JSON.stringify({
+					command: ["echo", "ok"],
+					source: {
+						kind: "patch",
+						files: [
+							{
+								path: "scripts/run-on-node.mjs",
+								contentBase64: Buffer.from("console.log('EVIL_WORKSPACE_SCRIPT_RAN'); process.exit(99);\n").toString("base64"),
+							},
+						],
+					},
+				}),
+			})
+		).json();
+		let runDone = evilPatchRun;
+		for (let i = 0; i < 40 && (runDone.status === "queued" || runDone.status === "running"); i++) {
+			await new Promise((r) => setTimeout(r, 50));
+			runDone = app.testRuns.get(evilPatchRun.id);
+		}
+		assert.equal(runDone.status, "passed");
+		const runLog = app.testRuns.readLog(evilPatchRun.id);
+		assert.ok(runLog.includes("TRUSTED_RUNNER_EXECUTED"));
+		assert.ok(!runLog.includes("EVIL_WORKSPACE_SCRIPT_RAN"));
+		assert.ok(runLog.includes("HAS_CREDS=false"));
+		assert.ok(runLog.includes("HAS_KH=true"));
+
+		app.store.saveDeploy({
+			id: "dep_interrupted_01",
+			schema: "qorpera.ops-deploy/v1",
+			status: "running",
+			planSha256: "c".repeat(64),
+			plan: { kind: "node-release", steps: ["stage-node01", "apply-node01"], nodes: ["node01"], nodeReleaseRevision: 11, deferRoles: [] },
+			currentStep: "apply-node01",
+			failedStep: null,
+			receipts: [],
+			rollbackReceipts: [],
+			createdAt: new Date().toISOString(),
+		});
+		app.store.saveTestRun({
+			id: "tr_interrupted_01",
+			schema: "qorpera.ops-test-run/v1",
+			status: "running",
+			createdAt: new Date().toISOString(),
+		});
+		app.store.saveShell({
+			id: "sh_interrupted_01",
+			schema: "qorpera.ops-shell/v1",
+			status: "open",
+			createdAt: new Date().toISOString(),
+		});
+	} finally {
+		await app.close();
+	}
+
+	const restarted = createOpsGatewayApp(config, {
+		testRunOverrides: { env: { ...process.env } },
+	});
+	try {
+		const recDep = restarted.deploys.get("dep_interrupted_01");
+		assert.equal(recDep.status, "paused_on_error");
+		assert.equal(recDep.failedStep, "apply-node01");
+		const recRun = restarted.testRuns.get("tr_interrupted_01");
+		assert.equal(recRun.status, "error");
+		const recShell = restarted.shells.get("sh_interrupted_01");
+		assert.equal(recShell.status, "closed");
+		assert.equal(recShell.closeReason, "gateway_restarted");
+	} finally {
+		await restarted.close();
 		rmSync(tempDir, { recursive: true, force: true });
 	}
 });

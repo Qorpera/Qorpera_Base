@@ -19,7 +19,9 @@ export const AUTOMATION_SCOPES = Object.freeze(["fleet:read", "db:read", "tests:
 
 const SCOPE_SET = new Set(AUTOMATION_SCOPES);
 const MAX_SESSIONS = 32;
-const MAX_PENDING_CHALLENGES = 64;
+const MAX_CHALLENGES_PER_SOURCE = 8;
+const MAX_TOTAL_CHALLENGES = 512;
+const MAX_RATE_BUCKETS = 1024;
 const AUTH_WINDOW_MS = 15 * 60 * 1000;
 const AUTH_MAX_FAILURES = 10;
 const TOKEN_LAST_USED_PERSIST_MS = 60_000;
@@ -114,7 +116,7 @@ export class OpsStore {
 	#sessionTtlMs;
 	#challengeTtlMs;
 	#challenges = new Map();
-	#failedAuthTimestamps = [];
+	#failedAuthByBucket = new Map();
 	#lastTokenTouch = new Map();
 
 	constructor(stateDir, { now = () => Date.now(), sessionTtlSeconds = 12 * 3600, challengeTtlSeconds = 300 } = {}) {
@@ -155,16 +157,33 @@ export class OpsStore {
 		writeAtomicJson(this.#tokensPath, state);
 	}
 
-	isRateLimited() {
+	isRateLimited(bucketKey = "default") {
 		const cutoff = this.#now() - AUTH_WINDOW_MS;
-		this.#failedAuthTimestamps = this.#failedAuthTimestamps.filter((ts) => ts >= cutoff);
-		return this.#failedAuthTimestamps.length >= AUTH_MAX_FAILURES;
+		const existing = this.#failedAuthByBucket.get(bucketKey);
+		if (!existing) return false;
+		const fresh = existing.filter((ts) => ts >= cutoff);
+		if (fresh.length === 0) {
+			this.#failedAuthByBucket.delete(bucketKey);
+			return false;
+		}
+		this.#failedAuthByBucket.set(bucketKey, fresh);
+		return fresh.length >= AUTH_MAX_FAILURES;
 	}
 
-	recordAuthFailure() {
+	recordAuthFailure(bucketKey = "default") {
 		const cutoff = this.#now() - AUTH_WINDOW_MS;
-		this.#failedAuthTimestamps = this.#failedAuthTimestamps.filter((ts) => ts >= cutoff);
-		this.#failedAuthTimestamps.push(this.#now());
+		const existing = this.#failedAuthByBucket.get(bucketKey) ?? [];
+		const fresh = existing.filter((ts) => ts >= cutoff);
+		fresh.push(this.#now());
+		this.#failedAuthByBucket.set(bucketKey, fresh);
+		if (this.#failedAuthByBucket.size > MAX_RATE_BUCKETS) {
+			for (const [key, list] of this.#failedAuthByBucket.entries()) {
+				const kept = list.filter((ts) => ts >= cutoff);
+				if (kept.length === 0) this.#failedAuthByBucket.delete(key);
+				else this.#failedAuthByBucket.set(key, kept);
+				if (this.#failedAuthByBucket.size <= MAX_RATE_BUCKETS) break;
+			}
+		}
 	}
 
 	getOwnerSummary() {
@@ -203,34 +222,42 @@ export class OpsStore {
 		return { bootstrapToken: token, expiresAt, recoveryCodes: plainCodes };
 	}
 
-	verifyBootstrapToken(rawToken) {
-		if (this.isRateLimited()) return false;
+	verifyBootstrapToken(rawToken, clientKey = "default") {
+		const bucket = `bootstrap:${clientKey}`;
+		if (this.isRateLimited(bucket)) return { ok: false, reason: "rate_limited" };
 		if (typeof rawToken !== "string" || rawToken.length < 16) {
-			this.recordAuthFailure();
-			return false;
+			this.recordAuthFailure(bucket);
+			return { ok: false, reason: "invalid" };
 		}
 		const state = this.#readOwner();
 		if (!state.enrollment) {
-			this.recordAuthFailure();
-			return false;
+			this.recordAuthFailure(bucket);
+			return { ok: false, reason: "invalid" };
 		}
 		const ok = safeHexEqual(sha256Hex(rawToken), state.enrollment.tokenHash);
-		if (!ok) this.recordAuthFailure();
-		return ok;
+		if (!ok) {
+			this.recordAuthFailure(bucket);
+			return { ok: false, reason: "invalid" };
+		}
+		return { ok: true };
 	}
 
-	issueChallenge(kind, meta = {}) {
+	issueChallenge(kind, meta = {}, clientKey = "default") {
 		const nowMs = this.#now();
 		for (const [key, item] of this.#challenges.entries()) {
 			if (item.expiresAt <= nowMs) this.#challenges.delete(key);
 		}
-		while (this.#challenges.size >= MAX_PENDING_CHALLENGES) {
-			const oldest = this.#challenges.keys().next().value;
-			if (oldest === undefined) break;
-			this.#challenges.delete(oldest);
+		let forClient = 0;
+		for (const item of this.#challenges.values()) {
+			if (item.clientKey === clientKey) forClient++;
+		}
+		if (forClient >= MAX_CHALLENGES_PER_SOURCE || this.#challenges.size >= MAX_TOTAL_CHALLENGES) {
+			throw Object.assign(new Error("Too many pending login challenges from this address; try shortly"), {
+				statusCode: 429,
+			});
 		}
 		const challenge = randomBytes(32).toString("base64url");
-		this.#challenges.set(challenge, { kind, expiresAt: nowMs + this.#challengeTtlMs, meta });
+		this.#challenges.set(challenge, { kind, clientKey, expiresAt: nowMs + this.#challengeTtlMs, meta });
 		return challenge;
 	}
 
@@ -309,11 +336,12 @@ export class OpsStore {
 		return { ok: true };
 	}
 
-	redeemRecoveryCode(rawCode) {
-		if (this.isRateLimited()) return { ok: false, reason: "rate_limited" };
+	redeemRecoveryCode(rawCode, clientKey = "default") {
+		const bucket = `recovery:${clientKey}`;
+		if (this.isRateLimited(bucket)) return { ok: false, reason: "rate_limited" };
 		const normalized = normalizeRecoveryCode(rawCode);
 		if (!/^[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}$/.test(normalized)) {
-			this.recordAuthFailure();
+			this.recordAuthFailure(bucket);
 			return { ok: false, reason: "invalid" };
 		}
 		const state = this.#readOwner();
@@ -329,7 +357,7 @@ export class OpsStore {
 				};
 			}
 		}
-		this.recordAuthFailure();
+		this.recordAuthFailure(bucket);
 		return { ok: false, reason: "invalid" };
 	}
 
