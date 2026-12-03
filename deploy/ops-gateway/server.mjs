@@ -3,7 +3,7 @@ import { createServer } from "node:http";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DeployManager } from "./deploys.mjs";
-import { createFleetAdapter, redactSensitiveOutput } from "./fleet.mjs";
+import { createFleetAdapter, redactSensitiveOutput, summarizeHealthSample } from "./fleet.mjs";
 import { ShellManager } from "./shells.mjs";
 import { AUTOMATION_SCOPES, OpsStore } from "./store.mjs";
 import { TestRunManager } from "./test-runs.mjs";
@@ -125,6 +125,52 @@ export function createOpsGatewayApp(config, overrides = {}) {
 	const cookieName = isHttps ? "__Host-qorpera_ops_session" : "qorpera_ops_session";
 	const crossOriginAllowed = config.allowedOrigins.length > 1;
 	const uiHtml = readFileSync(UI_PATH, "utf8");
+	const enableHealthSampler = overrides.enableHealthSampler === true;
+	const healthSampleIntervalMs = Number(overrides.healthSampleIntervalMs) || 60_000;
+	let lastHealthSampleMs = 0;
+	let healthTimer = null;
+	let healthInFlight = null;
+	let closing = false;
+
+	function recordHealthSample(health, { force = false } = {}) {
+		const now = Date.now();
+		if (!force && now - lastHealthSampleMs < healthSampleIntervalMs) return;
+		lastHealthSampleMs = now;
+		try {
+			store.appendHealthSample(summarizeHealthSample(health));
+		} catch {}
+	}
+
+	function fetchFleetHealthCoalesced({ record = !enableHealthSampler, forceRecord = false } = {}) {
+		if (healthInFlight) {
+			if (forceRecord && !healthInFlight.willRecord) {
+				healthInFlight.willRecord = true;
+				healthInFlight.forceRecord = true;
+			}
+			return healthInFlight.promise;
+		}
+		const entry = { willRecord: Boolean(record || forceRecord), forceRecord: Boolean(forceRecord), promise: null };
+		entry.promise = Promise.resolve()
+			.then(() => fleet.getFleetHealth())
+			.then((health) => {
+				if (!closing && entry.willRecord) recordHealthSample(health, { force: entry.forceRecord });
+				return health;
+			})
+			.finally(() => {
+				if (healthInFlight === entry) healthInFlight = null;
+			});
+		healthInFlight = entry;
+		return entry.promise;
+	}
+
+	async function sampleHealthNow() {
+		if (closing || Object.keys(config.nodes).length === 0) return null;
+		try {
+			return await fetchFleetHealthCoalesced({ record: true, forceRecord: true });
+		} catch {
+			return null;
+		}
+	}
 
 	function corsHeaders(req) {
 		const origin = req.headers.origin;
@@ -645,6 +691,27 @@ export function createOpsGatewayApp(config, overrides = {}) {
 				return;
 			}
 
+			if (req.method === "GET" && pathname === "/v1/fleet/health") {
+				const actor = authorize(req, res, cors, { requireScope: "fleet:read" });
+				if (!actor) return;
+				const health = await fetchFleetHealthCoalesced();
+				audit(actor, req, "fleet.health", 200);
+				sendJson(res, 200, health, cors);
+				return;
+			}
+
+			if (req.method === "GET" && pathname === "/v1/fleet/health/history") {
+				const actor = authorize(req, res, cors, { requireScope: "fleet:read" });
+				if (!actor) return;
+				const history = store.readHealthHistory({
+					minutes: url.searchParams.get("minutes") ?? undefined,
+					limit: url.searchParams.get("limit") ?? undefined,
+				});
+				audit(actor, req, "fleet.health_history", 200, null, `minutes=${history.minutes} count=${history.samples.length}`);
+				sendJson(res, 200, { ...history, sampleIntervalSeconds: Math.round(healthSampleIntervalMs / 1000) }, cors);
+				return;
+			}
+
 			if (req.method === "GET" && pathname === "/v1/fleet/parity") {
 				const actor = authorize(req, res, cors, { requireScope: "fleet:read" });
 				if (!actor) return;
@@ -1046,6 +1113,7 @@ export function createOpsGatewayApp(config, overrides = {}) {
 		testRuns,
 		deploys,
 		shells,
+		sampleHealthNow,
 		async listen() {
 			await new Promise((resolvePromise, rejectPromise) => {
 				server.once("error", rejectPromise);
@@ -1054,6 +1122,13 @@ export function createOpsGatewayApp(config, overrides = {}) {
 					resolvePromise();
 				});
 			});
+			if (enableHealthSampler && Object.keys(config.nodes).length > 0) {
+				void sampleHealthNow();
+				healthTimer = setInterval(() => {
+					void sampleHealthNow();
+				}, healthSampleIntervalMs);
+				healthTimer.unref();
+			}
 			const address = server.address();
 			return {
 				host: typeof address === "object" && address ? address.address : config.listen.host,
@@ -1061,6 +1136,14 @@ export function createOpsGatewayApp(config, overrides = {}) {
 			};
 		},
 		async close() {
+			closing = true;
+			if (healthTimer) {
+				clearInterval(healthTimer);
+				healthTimer = null;
+			}
+			if (healthInFlight) {
+				await Promise.allSettled([healthInFlight.promise]);
+			}
 			shells.shutdown();
 			await testRuns.shutdown();
 			await deploys.shutdown();

@@ -5,6 +5,8 @@ const USAGE = `Usage: qops [--url <gateway-url>] [--token <token>] <command> [ar
 
 Commands:
   overview
+  health
+  health-history [--minutes <n>]
   nodes
   status <node>
   services <node>
@@ -122,6 +124,8 @@ export function createOpsClient({ url, token, fetchImpl = fetch } = {}) {
 
 	return {
 		overview: () => requestJson("/v1/fleet/overview"),
+		health: () => requestJson("/v1/fleet/health"),
+		healthHistory: (minutes = 60) => requestJson(`/v1/fleet/health/history?minutes=${encodeURIComponent(String(minutes))}`),
 		nodes: () => requestJson("/v1/nodes"),
 		nodeStatus: (node) => requestJson(`/v1/nodes/${encodeURIComponent(node)}/status`),
 		nodeServices: (node) => requestJson(`/v1/nodes/${encodeURIComponent(node)}/services`),
@@ -188,6 +192,21 @@ export async function runQopsCli(argv, { env = process.env, stdout = process.std
 
 	if (cmd === "overview") {
 		printJson(await client.overview());
+		return 0;
+	}
+	if (cmd === "health") {
+		printJson(await client.health());
+		return 0;
+	}
+	if (cmd === "health-history") {
+		let minutes = 60;
+		for (let i = 0; i < rest.length; i++) {
+			if (rest[i] === "--minutes") {
+				minutes = Number(rest[++i]);
+				if (!Number.isFinite(minutes) || minutes < 1) throw new Error("--minutes must be a positive number");
+			} else throw new Error(`Unknown health-history flag: ${rest[i]}`);
+		}
+		printJson(await client.healthHistory(minutes));
 		return 0;
 	}
 	if (cmd === "nodes") {

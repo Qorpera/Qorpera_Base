@@ -254,10 +254,141 @@ function parseMeminfo(raw) {
 		const match = /^([A-Za-z0-9_()]+):\s+(\d+)\s+kB/.exec(line);
 		if (match) map[match[1]] = Number(match[2]) * 1024;
 	}
+	const totalBytes = map.MemTotal ?? null;
+	const availableBytes = map.MemAvailable ?? null;
+	const freeBytes = map.MemFree ?? null;
+	const usedBytes = totalBytes !== null && availableBytes !== null ? Math.max(0, totalBytes - availableBytes) : null;
+	const usedPercent = totalBytes && usedBytes !== null ? Math.round((usedBytes / totalBytes) * 1000) / 10 : null;
 	return {
-		totalBytes: map.MemTotal ?? null,
-		availableBytes: map.MemAvailable ?? null,
-		freeBytes: map.MemFree ?? null,
+		totalBytes,
+		availableBytes,
+		freeBytes,
+		usedBytes,
+		usedPercent,
+	};
+}
+
+function classifyTempCategory(source, label) {
+	const src = String(source ?? "").toLowerCase();
+	const lbl = String(label ?? "").toLowerCase();
+	if (
+		src === "k10temp" ||
+		src === "coretemp" ||
+		src === "zenpower" ||
+		src === "x86_pkg_temp" ||
+		src === "acpitz" ||
+		/^(tctl|tccd\d+|tdie|package id|core \d+|cputin)/.test(lbl)
+	) {
+		return "cpu";
+	}
+	if (src === "nvme") return "nvme";
+	if (src === "drivetemp") return "disk";
+	if (src === "spd5118" || src === "jc42") return "memory";
+	if (src === "amdgpu" || src === "nouveau" || src === "i915" || src === "xe") return "gpu";
+	if (/^(r8169|mt7925|iwlwifi|igc|ixgbe|e1000e|mlx5)/.test(src)) return "network";
+	return "board";
+}
+
+export function parseTemperatures(raw) {
+	const entries = [];
+	for (const line of String(raw ?? "").split("\n")) {
+		const trimmed = line.trim();
+		if (!trimmed) continue;
+		const parts = trimmed.split("|");
+		let source = "";
+		let label = "";
+		let rawMilli = "";
+		if (parts[0] === "tz" && parts.length >= 3) {
+			source = parts[1].trim() || "thermal_zone";
+			label = source;
+			rawMilli = parts[2].trim();
+		} else if (parts[0] === "hwmon" && parts.length >= 4) {
+			source = parts[1].trim() || "hwmon";
+			label = parts[2].trim() || "temp";
+			rawMilli = parts[3].trim();
+		} else {
+			continue;
+		}
+		const milli = Number(rawMilli);
+		if (!Number.isFinite(milli) || milli <= 0 || milli >= 150_000) continue;
+		entries.push({
+			source,
+			label,
+			category: classifyTempCategory(source, label),
+			celsius: Math.round((milli / 1000) * 10) / 10,
+		});
+	}
+	const keyCounts = new Map();
+	for (const entry of entries) {
+		const key = `${entry.source}\0${entry.label}`;
+		keyCounts.set(key, (keyCounts.get(key) ?? 0) + 1);
+	}
+	const seenCounts = new Map();
+	const sensors = entries.map((entry) => {
+		const key = `${entry.source}\0${entry.label}`;
+		if ((keyCounts.get(key) ?? 0) <= 1) return entry;
+		const idx = (seenCounts.get(key) ?? 0) + 1;
+		seenCounts.set(key, idx);
+		return { ...entry, label: `${entry.label} #${idx}` };
+	});
+	const cpuSensors = sensors.filter((s) => s.category === "cpu");
+	const cpuPrimary =
+		cpuSensors.find((s) => /^tctl$/i.test(s.label)) ??
+		cpuSensors.find((s) => /^package id 0$/i.test(s.label)) ??
+		cpuSensors[0] ??
+		null;
+	const cpuCelsius = cpuPrimary ? cpuPrimary.celsius : null;
+	const cpuPeakCelsius = cpuSensors.length ? Math.max(...cpuSensors.map((s) => s.celsius)) : null;
+	const nvmeSensors = sensors.filter((s) => s.category === "nvme");
+	const nvmePrimary = nvmeSensors.filter((s) => /^composite\b/i.test(s.label));
+	const nvmePool = nvmePrimary.length ? nvmePrimary : nvmeSensors;
+	const nvmeCelsius = nvmePool.length ? Math.max(...nvmePool.map((s) => s.celsius)) : null;
+	const maxCelsius = sensors.length ? Math.max(...sensors.map((s) => s.celsius)) : null;
+	return {
+		cpuCelsius,
+		cpuPeakCelsius,
+		nvmeCelsius,
+		maxCelsius,
+		sensors,
+	};
+}
+
+export function summarizeHealthSample(health) {
+	const nodes = {};
+	for (const [name, node] of Object.entries(health?.nodes ?? {})) {
+		if (!node?.ok) {
+			nodes[name] = { ok: false };
+			continue;
+		}
+		nodes[name] = {
+			ok: true,
+			cpuCount: node.cpuCount ?? null,
+			load1: node.loadAverage?.[0] ?? null,
+			load5: node.loadAverage?.[1] ?? null,
+			load15: node.loadAverage?.[2] ?? null,
+			loadPercent: node.loadPercent ?? null,
+			memoryUsedPercent: node.memory?.usedPercent ?? null,
+			cpuCelsius: node.temperatures?.cpuCelsius ?? null,
+			cpuPeakCelsius: node.temperatures?.cpuPeakCelsius ?? null,
+			nvmeCelsius: node.temperatures?.nvmeCelsius ?? null,
+			maxCelsius: node.temperatures?.maxCelsius ?? null,
+			runningInstances: node.spread?.runningInstances ?? null,
+			runningSharePercent: node.spread?.runningSharePercent ?? null,
+			loadSharePercent: node.loadSharePercent ?? node.spread?.loadSharePercent ?? null,
+		};
+	}
+	return {
+		at: health?.checkedAt ?? new Date().toISOString(),
+		nodes,
+		spread: health?.spread
+			? {
+					totalRunningInstances: health.spread.totalRunningInstances,
+					loadAverage1mTotal: health.spread.loadAverage1mTotal,
+					loadAverage1mSpread: health.spread.loadAverage1mSpread,
+					instanceSpread: health.spread.instanceSpread,
+					temperatureSpreadCelsius: health.spread.temperatureSpreadCelsius,
+				}
+			: null,
 	};
 }
 
@@ -450,8 +581,10 @@ export function createFleetAdapter(config, overrides = {}) {
 				"printf '===HOSTNAME===\\n'; hostname -f 2>/dev/null || hostname",
 				"printf '===UPTIME===\\n'; cat /proc/uptime",
 				"printf '===LOAD===\\n'; cat /proc/loadavg",
+				"printf '===CPU===\\n'; nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || true",
 				"printf '===MEM===\\n'; cat /proc/meminfo",
 				"printf '===DF===\\n'; df -PB1 / /var 2>/dev/null || df -PB1 /",
+				"printf '===TEMPS===\\n'; for z in /sys/class/thermal/thermal_zone*; do [ -r \"$z/temp\" ] && printf 'tz|%s|%s\\n' \"$(cat \"$z/type\" 2>/dev/null)\" \"$(cat \"$z/temp\" 2>/dev/null)\"; done; for h in /sys/class/hwmon/hwmon*; do [ -d \"$h\" ] || continue; n=$(cat \"$h/name\" 2>/dev/null || basename \"$h\"); for t in \"$h\"/temp*_input; do [ -r \"$t\" ] || continue; l=$(cat \"${t%_input}_label\" 2>/dev/null || basename \"${t%_input}\"); printf 'hwmon|%s|%s|%s\\n' \"$n\" \"$l\" \"$(cat \"$t\" 2>/dev/null)\"; done; done",
 				`printf '===AGENT===\\n'; if [ -f ${quoteRemoteArg(node.nodeAgentBin)} ]; then sudo -n /usr/bin/node ${quoteRemoteArg(node.nodeAgentBin)} status 2>/dev/null || true; fi`,
 			].join("; "),
 		];
@@ -463,6 +596,12 @@ export function createFleetAdapter(config, overrides = {}) {
 		}
 		const uptimeSeconds = Number((sections.UPTIME ?? "").split(/\s+/)[0]);
 		const loadParts = (sections.LOAD ?? "").split(/\s+/).slice(0, 3).map(Number);
+		const loadAverage = loadParts.every(Number.isFinite) && loadParts.length === 3 ? loadParts : null;
+		const parsedCpu = Number.parseInt(sections.CPU ?? "", 10);
+		const cpuCount = Number.isSafeInteger(parsedCpu) && parsedCpu > 0 ? parsedCpu : null;
+		const loadPerCore = loadAverage && cpuCount ? Math.round((loadAverage[0] / cpuCount) * 1000) / 1000 : null;
+		const loadPercent = loadAverage && cpuCount ? Math.round((loadAverage[0] / cpuCount) * 1000) / 10 : null;
+		const temperatures = parseTemperatures(sections.TEMPS ?? "");
 		let nodeAgent = null;
 		if (sections.AGENT) {
 			try {
@@ -476,9 +615,13 @@ export function createFleetAdapter(config, overrides = {}) {
 			label: node.label,
 			hostname: sections.HOSTNAME || node.host,
 			uptimeSeconds: Number.isFinite(uptimeSeconds) ? uptimeSeconds : null,
-			loadAverage: loadParts.every(Number.isFinite) && loadParts.length === 3 ? loadParts : null,
+			cpuCount,
+			loadAverage,
+			loadPerCore,
+			loadPercent,
 			memory: parseMeminfo(sections.MEM ?? ""),
 			disks: parseDfLines(sections.DF ?? ""),
+			temperatures,
 			nodeAgent,
 		};
 	}
@@ -734,6 +877,191 @@ export function createFleetAdapter(config, overrides = {}) {
 		};
 	}
 
+	async function getFleetHealth() {
+		const nodeNames = Object.keys(config.nodes).sort();
+		const [nodeRows, runtimeNodesById] = await Promise.all([
+			Promise.all(
+				nodeNames.map(async (name) => {
+					const [statusRes, lxdRes] = await Promise.allSettled([getNodeStatus(name), getNodeLxd(name)]);
+					if (statusRes.status === "rejected") {
+						return [name, { ok: false, node: name, error: redactSensitiveOutput(statusRes.reason?.message ?? "probe failed") }];
+					}
+					let spread = null;
+					let lxdError = null;
+					if (lxdRes.status === "fulfilled") {
+						const instances = lxdRes.value.instances ?? [];
+						let runningInstances = 0;
+						let stoppedInstances = 0;
+						const byProject = {};
+						const byType = {};
+						for (const inst of instances) {
+							const isRunning = String(inst.status ?? "").toLowerCase() === "running";
+							if (isRunning) {
+								runningInstances += 1;
+								const proj = inst.project || "default";
+								byProject[proj] = (byProject[proj] ?? 0) + 1;
+								const kind = inst.type || "unknown";
+								byType[kind] = (byType[kind] ?? 0) + 1;
+							} else {
+								stoppedInstances += 1;
+							}
+						}
+						spread = {
+							totalInstances: instances.length,
+							runningInstances,
+							stoppedInstances,
+							runningSharePercent: null,
+							loadSharePercent: null,
+							byProject,
+							byType,
+						};
+					} else {
+						lxdError = redactSensitiveOutput(lxdRes.reason?.message ?? "lxd probe failed");
+					}
+					return [
+						name,
+						{
+							ok: true,
+							...statusRes.value,
+							spread,
+							...(lxdError ? { lxdError } : {}),
+							runtimeNode: null,
+						},
+					];
+				}),
+			),
+			(async () => {
+				const map = new Map();
+				if (!config.databases["db-primary"]) return map;
+				try {
+					const res = await queryDatabase("db-primary", {
+						sql: "select id, label, enabled, runs_enabled, last_resort, cpu_millis, memory_bytes, headroom_cpu_millis, headroom_memory_bytes, version from public.qorpera_runtime_nodes order by label",
+						maxRows: 32,
+					});
+					for (const row of res.rows) {
+						if (row?.id) map.set(String(row.id), row);
+					}
+				} catch {}
+				return map;
+			})(),
+		]);
+
+		const nodes = Object.fromEntries(nodeRows);
+		const nodeIdMap = config.deploy?.nodeIds ?? {};
+		for (const name of nodeNames) {
+			const entry = nodes[name];
+			if (!entry?.ok) continue;
+			const configuredId = nodeIdMap[name];
+			const rn = configuredId ? runtimeNodesById.get(configuredId) : null;
+			if (rn) {
+				entry.runtimeNode = {
+					id: rn.id,
+					label: rn.label,
+					enabled: Boolean(rn.enabled),
+					runsEnabled: Boolean(rn.runs_enabled),
+					lastResort: Boolean(rn.last_resort),
+					cpuMillis: rn.cpu_millis ?? null,
+					memoryBytes: rn.memory_bytes ?? null,
+					headroomCpuMillis: rn.headroom_cpu_millis ?? null,
+					headroomMemoryBytes: rn.headroom_memory_bytes ?? null,
+					version: rn.version ?? null,
+				};
+			}
+		}
+
+		const okNodes = nodeNames.map((name) => nodes[name]).filter((n) => n?.ok);
+		const load1Values = okNodes.map((n) => n.loadAverage?.[0]).filter((v) => typeof v === "number" && Number.isFinite(v));
+		const load1Total = load1Values.reduce((sum, v) => sum + v, 0);
+		const runningValues = okNodes
+			.map((n) => n.spread?.runningInstances)
+			.filter((v) => typeof v === "number" && Number.isFinite(v));
+		const totalRunningInstances = runningValues.reduce((sum, v) => sum + v, 0);
+		const totalInstances = okNodes.reduce((sum, n) => sum + (n.spread?.totalInstances ?? 0), 0);
+		const totalCpuCores = okNodes.reduce((sum, n) => sum + (n.cpuCount ?? 0), 0);
+		const cpuTemps = okNodes
+			.map((n) => ({ node: n.node, celsius: n.temperatures?.cpuCelsius }))
+			.filter((item) => typeof item.celsius === "number" && Number.isFinite(item.celsius));
+
+		const nodeLoadShare = new Map();
+		for (const n of okNodes) {
+			const loadShare =
+				load1Total > 0 && typeof n.loadAverage?.[0] === "number"
+					? Math.round((n.loadAverage[0] / load1Total) * 1000) / 10
+					: 0;
+			nodeLoadShare.set(n.node, loadShare);
+			n.loadSharePercent = loadShare;
+			if (n.spread) {
+				n.spread.runningSharePercent =
+					totalRunningInstances > 0 ? Math.round((n.spread.runningInstances / totalRunningInstances) * 1000) / 10 : 0;
+				n.spread.loadSharePercent = loadShare;
+			}
+		}
+
+		let busiestNode = null;
+		let busiestLoad1 = null;
+		for (const n of okNodes) {
+			const l1 = n.loadAverage?.[0];
+			if (typeof l1 === "number" && (busiestLoad1 === null || l1 > busiestLoad1)) {
+				busiestLoad1 = l1;
+				busiestNode = n.node;
+			}
+		}
+		let hottestNode = null;
+		let hottestCpuCelsius = null;
+		for (const item of cpuTemps) {
+			if (hottestCpuCelsius === null || item.celsius > hottestCpuCelsius) {
+				hottestCpuCelsius = item.celsius;
+				hottestNode = item.node;
+			}
+		}
+
+		return {
+			checkedAt: new Date().toISOString(),
+			nodes,
+			spread: {
+				totalNodes: nodeNames.length,
+				onlineNodes: okNodes.length,
+				totalCpuCores,
+				totalRunningInstances,
+				totalInstances,
+				loadAverage1mTotal: Math.round(load1Total * 100) / 100,
+				loadAverage1mSpread:
+					load1Values.length >= 2 ? Math.round((Math.max(...load1Values) - Math.min(...load1Values)) * 100) / 100 : 0,
+				instanceSpread: runningValues.length >= 2 ? Math.max(...runningValues) - Math.min(...runningValues) : 0,
+				temperatureSpreadCelsius:
+					cpuTemps.length >= 2
+						? Math.round((Math.max(...cpuTemps.map((t) => t.celsius)) - Math.min(...cpuTemps.map((t) => t.celsius))) * 10) /
+							10
+						: 0,
+				busiestNode,
+				busiestLoad1,
+				hottestNode,
+				hottestCpuCelsius,
+				byNode: nodeNames.map((name) => {
+					const n = nodes[name];
+					return {
+						node: name,
+						label: n?.label ?? name,
+						ok: Boolean(n?.ok),
+						cpuCount: n?.cpuCount ?? null,
+						load1: n?.loadAverage?.[0] ?? null,
+						load5: n?.loadAverage?.[1] ?? null,
+						load15: n?.loadAverage?.[2] ?? null,
+						loadPercent: n?.loadPercent ?? null,
+						loadSharePercent: nodeLoadShare.get(name) ?? null,
+						memoryUsedPercent: n?.memory?.usedPercent ?? null,
+						cpuCelsius: n?.temperatures?.cpuCelsius ?? null,
+						cpuPeakCelsius: n?.temperatures?.cpuPeakCelsius ?? null,
+						nvmeCelsius: n?.temperatures?.nvmeCelsius ?? null,
+						maxCelsius: n?.temperatures?.maxCelsius ?? null,
+						runningInstances: n?.spread?.runningInstances ?? null,
+						runningSharePercent: n?.spread?.runningSharePercent ?? null,
+					};
+				}),
+			},
+		};
+	}
+
 	return {
 		listNodes: () => Object.values(config.nodes).map((node) => ({ name: node.name, label: node.label, host: node.host })),
 		listDatabases: () => Object.values(config.databases).map((db) => ({ name: db.name, host: db.host, database: db.database })),
@@ -747,5 +1075,6 @@ export function createFleetAdapter(config, overrides = {}) {
 		compareFleetParity,
 		queryDatabase,
 		getFleetOverview,
+		getFleetHealth,
 	};
 }

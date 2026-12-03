@@ -25,6 +25,8 @@ const MAX_RATE_BUCKETS = 1024;
 const AUTH_WINDOW_MS = 15 * 60 * 1000;
 const AUTH_MAX_FAILURES = 10;
 const TOKEN_LAST_USED_PERSIST_MS = 60_000;
+const MAX_HEALTH_HISTORY_LINES = 1440;
+const HEALTH_COMPACT_THRESHOLD = 2000;
 
 function sha256Hex(value) {
 	return createHash("sha256").update(value, "utf8").digest("hex");
@@ -112,6 +114,8 @@ export class OpsStore {
 	#shellsDir;
 	#ownerPath;
 	#tokensPath;
+	#healthHistoryPath;
+	#healthSampleWrites = 0;
 	#now;
 	#sessionTtlMs;
 	#challengeTtlMs;
@@ -127,6 +131,7 @@ export class OpsStore {
 		this.#shellsDir = join(stateDir, "shells");
 		this.#ownerPath = join(stateDir, "owner.json");
 		this.#tokensPath = join(stateDir, "tokens.json");
+		this.#healthHistoryPath = join(stateDir, "health-history.jsonl");
 		this.#now = now;
 		this.#sessionTtlMs = sessionTtlSeconds * 1000;
 		this.#challengeTtlMs = challengeTtlSeconds * 1000;
@@ -638,5 +643,71 @@ export class OpsStore {
 		}
 		items.sort((a, b) => String(b.createdAt ?? "").localeCompare(String(a.createdAt ?? "")));
 		return items.slice(0, bounded);
+	}
+
+	appendHealthSample(sample) {
+		ensurePrivateDir(this.#stateDir);
+		appendFileSync(this.#healthHistoryPath, `${JSON.stringify(sample)}\n`, { encoding: "utf8", mode: 0o600 });
+		this.#healthSampleWrites += 1;
+		if (this.#healthSampleWrites % 60 === 1) {
+			this.#compactHealthHistoryIfNeeded();
+		}
+	}
+
+	#compactHealthHistoryIfNeeded() {
+		if (!existsSync(this.#healthHistoryPath)) return;
+		const lines = readFileSync(this.#healthHistoryPath, "utf8").split("\n").filter(Boolean);
+		if (lines.length <= HEALTH_COMPACT_THRESHOLD) return;
+		const cutoffMs = this.#now() - 24 * 60 * 60 * 1000;
+		const recent = lines.filter((line) => {
+			try {
+				const ts = Date.parse(JSON.parse(line).at ?? "");
+				return Number.isFinite(ts) && ts >= cutoffMs;
+			} catch {
+				return false;
+			}
+		});
+		const trimmed = recent.slice(-MAX_HEALTH_HISTORY_LINES);
+		const kept = trimmed.length ? `${trimmed.join("\n")}\n` : "";
+		const temp = `${this.#healthHistoryPath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+		let fd = null;
+		try {
+			fd = openSync(temp, "wx", 0o600);
+			writeSync(fd, kept, 0, "utf8");
+			fsyncSync(fd);
+			closeSync(fd);
+			fd = null;
+			renameSync(temp, this.#healthHistoryPath);
+		} catch (error) {
+			if (fd !== null) {
+				try {
+					closeSync(fd);
+				} catch {}
+			}
+			rmSync(temp, { force: true });
+			throw error;
+		}
+	}
+
+	readHealthHistory({ minutes = 60, limit = MAX_HEALTH_HISTORY_LINES } = {}) {
+		const boundedMinutes = Math.max(1, Math.min(1440, Number(minutes) || 60));
+		const boundedLimit = Math.max(1, Math.min(MAX_HEALTH_HISTORY_LINES, Number(limit) || MAX_HEALTH_HISTORY_LINES));
+		if (!existsSync(this.#healthHistoryPath)) {
+			return { minutes: boundedMinutes, samples: [] };
+		}
+		const cutoffMs = this.#now() - boundedMinutes * 60_000;
+		const lines = readFileSync(this.#healthHistoryPath, "utf8").split("\n").filter(Boolean);
+		const samples = [];
+		for (const line of lines) {
+			try {
+				const parsed = JSON.parse(line);
+				const ts = Date.parse(parsed.at ?? "");
+				if (Number.isFinite(ts) && ts >= cutoffMs) samples.push(parsed);
+			} catch {}
+		}
+		return {
+			minutes: boundedMinutes,
+			samples: samples.slice(-boundedLimit),
+		};
 	}
 }

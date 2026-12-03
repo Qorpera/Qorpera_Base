@@ -97,7 +97,7 @@ export async function runCli(argv, io = {}) {
 	}
 
 	if (action === "serve") {
-		const app = createOpsGatewayApp(config);
+		const app = createOpsGatewayApp(config, { enableHealthSampler: true });
 		const bound = await app.listen();
 		stdout.write(
 			`${JSON.stringify({
