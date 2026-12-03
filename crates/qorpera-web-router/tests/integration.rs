@@ -3943,6 +3943,7 @@ async fn own_host_member_session_rewrites_framing_headers_for_live_server_apps()
             status: DomainStatus::TlsActive,
             verification_token: "v-analytics".to_string(),
             last_checked_at: None,
+            consecutive_misses: 0,
         }],
         ..Default::default()
     };
