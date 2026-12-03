@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { setTimeout } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { type CloudCodingRepository, parseGitHubCodingRepository, UUID_PATTERN } from "@qorpera/contracts";
+import { redactCodingErrorText } from "./coding-error-detail.ts";
 import { type CodingPushCarrier, CodingPushRefused } from "./coding-executor.ts";
 import { type CodingGitSandboxOptions, codingGitSandboxPlan, codingGitSocketFilter } from "./coding-git-sandbox.ts";
 import type { CodingSecretMask, CodingSecretMaskStream } from "./coding-secret-mask.ts";
@@ -24,7 +25,7 @@ const CHECKED_BYTES = 256 * 1024 ** 2;
 
 /** The `-<sha>` prerequisite lines of a v2/v3 bundle header. Anything that is
  * not a bundle yields none, so Git itself refuses the bytes. */
-function bundlePrerequisites(bytes: Buffer): string[] {
+export function bundlePrerequisites(bytes: Buffer): string[] {
 	const signature = bytes.subarray(0, 16).toString("latin1");
 	if (signature !== "# v2 git bundle\n" && signature !== "# v3 git bundle\n") return [];
 	const end = bytes.indexOf("\n\n");
@@ -139,51 +140,64 @@ export function createCodingBrokerGitRunner(options: CodingGitSandboxOptions = {
 				const chunks: Buffer[] = [];
 				let bytes = 0,
 					streamed = 0,
-					failed = false;
-				const kill = (): void => {
-					failed = true;
+					stderr = Buffer.alloc(0),
+					killed: string | null = null;
+				const kill = (why: string): void => {
+					killed ??= why;
 					try {
 						if (child.pid) process.kill(-child.pid, "SIGKILL");
 					} catch {
 						child.kill("SIGKILL");
 					}
 				};
-				const checked = AbortSignal.any([signal, AbortSignal.timeout(long ? 300_000 : 60_000)]);
-				checked.addEventListener("abort", kill, { once: true });
-				if (checked.aborted) kill();
+				const timeout = long ? 300_000 : 60_000;
+				const checked = AbortSignal.any([signal, AbortSignal.timeout(timeout)]);
+				const stop = (): void => kill(signal.aborted ? "cancelled" : `timeout after ${timeout / 1000} s`);
+				checked.addEventListener("abort", stop, { once: true });
+				if (checked.aborted) stop();
 				child.stdout?.on("data", (value: Buffer) => {
 					if (output) {
 						// Nothing reaches the sink once Git is being killed.
-						if (failed) return;
+						if (killed) return;
 						streamed += value.length;
-						if (streamed > output.limit) kill();
+						if (streamed > output.limit) kill("output over its limit");
 						else
 							try {
 								output.write(value);
 							} catch {
-								kill();
+								kill("output refused");
 							}
 						return;
 					}
 					bytes += value.length;
-					if (bytes > 65536) kill();
+					if (bytes > 65536) kill("output over 64 KiB");
 					else chunks.push(value);
 				});
 				child.stderr?.on("data", (value: Buffer) => {
 					bytes += value.length;
-					if (bytes > 65536) kill();
+					stderr = Buffer.concat([stderr, value]).subarray(-4096);
+					if (bytes > 65536) kill("output over 64 KiB");
 				});
 				// Git stopping before it read all of its input fails the command.
-				child.stdin?.on("error", kill);
+				child.stdin?.on("error", () => kill("input not read"));
 				child.stdin?.end(input);
-				child.once("error", () => {
-					checked.removeEventListener("abort", kill);
-					reject(new Error("CODING_GIT_PROCESS_UNCONFIRMED"));
+				child.once("error", (error) => {
+					checked.removeEventListener("abort", stop);
+					reject(
+						new Error("CODING_GIT_PROCESS_UNCONFIRMED", {
+							cause: new Error(`git did not start: ${code(error, "ENOENT") ? "ENOENT" : "spawn failed"}`),
+						}),
+					);
 				});
-				child.once("close", (status) => {
-					checked.removeEventListener("abort", kill);
-					if (failed || status !== 0) reject(new Error("CODING_GIT_PROCESS_UNCONFIRMED"));
-					else resolve(Buffer.concat(chunks).toString("utf8"));
+				child.once("close", (status, exitSignal) => {
+					checked.removeEventListener("abort", stop);
+					if (!killed && status === 0) resolve(Buffer.concat(chunks).toString("utf8"));
+					else
+						reject(
+							new Error("CODING_GIT_PROCESS_UNCONFIRMED", {
+								cause: new Error(codingBrokerGitFailure({ args, status, signal: exitSignal, killed, stderr })),
+							}),
+						);
 				});
 			});
 		} finally {
@@ -194,6 +208,46 @@ export function createCodingBrokerGitRunner(options: CodingGitSandboxOptions = {
 }
 
 export const runCodingBrokerGit = createCodingBrokerGitRunner();
+
+const LIMIT_SIGNALS: Readonly<Record<number, string>> = {
+	9: "SIGKILL",
+	24: "SIGXCPU: CPU time limit",
+	25: "SIGXFSZ: file size limit",
+};
+
+export function codingBrokerGitFailure(ended: {
+	readonly args: readonly string[];
+	readonly status: number | null;
+	readonly signal: NodeJS.Signals | null;
+	readonly killed: string | null;
+	readonly stderr: Buffer;
+}): string {
+	let command = "?";
+	for (let at = 0; at < ended.args.length; at++) {
+		const arg = ended.args[at] as string;
+		if (arg === "-c" || arg === "-C") at++;
+		else if (!arg.startsWith("-")) {
+			command = /^[a-z][a-z-]{0,39}$/.test(arg) ? arg : "?";
+			break;
+		}
+	}
+	const how = ended.killed
+		? `killed (${ended.killed})`
+		: ended.signal
+			? `signal ${ended.signal}`
+			: ended.status !== null && ended.status > 128 && LIMIT_SIGNALS[ended.status - 128]
+				? `exit ${ended.status} (${LIMIT_SIGNALS[ended.status - 128]})`
+				: `exit ${ended.status ?? "?"}`;
+	const said = ended.stderr
+		.toString("utf8")
+		.split(/[\r\n]+/)
+		.map((line) => line.replace(/[\p{Cc}\p{Cf}]+/gu, " ").trim())
+		.filter(Boolean)
+		.slice(-2)
+		.join(" | ");
+	const last = redactCodingErrorText(said);
+	return `git ${command}: ${how}${last ? `: ${last.length > 400 ? `...${last.slice(-400)}` : last}` : ""}`;
+}
 
 const LF = 0x0a;
 const SPACE = 0x20;

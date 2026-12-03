@@ -1,5 +1,5 @@
 import { execFile, spawn } from "node:child_process";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -18,8 +18,9 @@ import {
 	startCodeArea,
 } from "../src/code-host-jobs.ts";
 import type { CodeHostJobs } from "../src/code-host-views.ts";
+import { codingErrorDetail } from "../src/coding-error-detail.ts";
 import type { CodingRepositoryCredentials } from "../src/coding-executor-host.ts";
-import type { CodingBrokerGitCommand } from "../src/coding-git.ts";
+import { type CodingBrokerGitCommand, codingBrokerGitFailure } from "../src/coding-git.ts";
 import { localShell } from "./helpers/code-host-shell.ts";
 
 const exec = promisify(execFile);
@@ -34,6 +35,7 @@ const BLOCK: CodeHostGcBlock = {
 	end: async () => undefined,
 };
 const roots: string[] = [];
+const FETCH_STEP = ["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head"];
 
 afterEach(async () => {
 	await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
@@ -93,15 +95,82 @@ async function runBrokerGitLocally(remoteBareDir: string, command: CodingBrokerG
 	});
 }
 
-async function setupFixture() {
+function gitStep(command: CodingBrokerGitCommand): string[] {
+	let at = 0;
+	while (at < command.args.length && command.args[at]?.startsWith("-")) at += command.args[at] === "-c" ? 2 : 1;
+	return command.args.slice(at);
+}
+
+function prerequisitesOf(bundle: Buffer): string[] {
+	const header = bundle.subarray(0, bundle.indexOf("\n\n")).toString("latin1");
+	return header
+		.split("\n")
+		.filter((line) => line.startsWith("-"))
+		.map((line) => line.slice(1, 41))
+		.sort();
+}
+
+async function shallowOf(gitDir: string): Promise<string[]> {
+	return readFile(join(gitDir, "shallow"), "latin1")
+		.then((text) => text.split("\n").filter(Boolean))
+		.catch(() => []);
+}
+
+class History {
+	readonly #lines: string[] = [];
+	#mark = 0;
+	#time = 1_700_000_000;
+
+	commit(ref: string, from: string | null, file: string, merge?: string): string {
+		const mark = `:${++this.#mark}`;
+		const message = `${file} ${this.#mark}\n`;
+		const content = `${file} at ${this.#mark}\n`;
+		this.#lines.push(
+			`commit ${ref}\nmark ${mark}\ncommitter Test <test@example.invalid> ${this.#time++} +0000\n`,
+			`data ${Buffer.byteLength(message)}\n${message}`,
+			...(from ? [`from ${from}\n`] : []),
+			...(merge ? [`merge ${merge}\n`] : []),
+			`M 100644 inline ${file}\ndata ${Buffer.byteLength(content)}\n${content}\n`,
+		);
+		return mark;
+	}
+
+	async write(gitDir: string, env: Record<string, string>): Promise<Map<string, string>> {
+		const marks = join(gitDir, "fixture-marks");
+		await new Promise<void>((resolve, reject) => {
+			const child = spawn(
+				GIT,
+				["--git-dir", gitDir, "fast-import", "--quiet", "--force", `--export-marks=${marks}`],
+				{
+					env,
+					stdio: ["pipe", "ignore", "inherit"],
+				},
+			);
+			child.once("error", reject);
+			child.once("close", (status) => (status === 0 ? resolve() : reject(new Error(`fast-import ${status}`))));
+			child.stdin.end(this.#lines.join(""));
+		});
+		this.#lines.length = 0;
+		const text = await readFile(marks, "utf8");
+		await rm(marks);
+		return new Map(
+			text
+				.split("\n")
+				.filter(Boolean)
+				.map((line) => line.split(" ") as [string, string]),
+		);
+	}
+}
+
+async function setupFixture(options: { onGit?: (command: CodingBrokerGitCommand) => Promise<void> } = {}) {
 	const root = await realpath(await mkdtemp(join(tmpdir(), "code-github-sync-test-")));
 	roots.push(root);
 	const companyRoot = join(root, "company");
 	const scratchRoot = join(root, "scratch");
-	const journalRoot = join(root, "journal");
+	const brokerRoot = join(root, "broker");
 	const remoteBare = join(root, "remote.git");
 	const workDir = join(root, "work");
-	await Promise.all([mkdir(companyRoot), mkdir(scratchRoot), mkdir(journalRoot, { mode: 0o700 }), mkdir(workDir)]);
+	await Promise.all([mkdir(companyRoot), mkdir(scratchRoot), mkdir(brokerRoot, { mode: 0o700 }), mkdir(workDir)]);
 	const env = gitEnv(root);
 	const layout: CodeHostLayout = { companyRoot, scratchRoot, git: GIT };
 	const shellLog: CodeHostCommand[] = [];
@@ -132,6 +201,7 @@ async function setupFixture() {
 	});
 
 	await exec(GIT, ["init", "--bare", "--template=", "--initial-branch=main", remoteBare], { cwd: root, env });
+	await exec(GIT, ["--git-dir", remoteBare, "config", "uploadpack.allowAnySHA1InWant", "true"], { cwd: root, env });
 	await exec(
 		GIT,
 		["--git-dir", localRepo, "push", "--quiet", `file://${remoteBare}`, "refs/heads/main:refs/heads/main"],
@@ -212,12 +282,28 @@ async function setupFixture() {
 	};
 
 	const fetchMock = vi.fn<typeof fetch>();
+	const steps: string[][] = [];
+	const bundles: { prerequisites: string[]; shallow: string[] }[] = [];
+	const reports: Record<string, unknown>[] = [];
 	const syncer = new CodeGitHubSync({
 		hosts,
 		credentials,
-		journalRoot,
-		runGit: (command) => runBrokerGitLocally(remoteBare, command),
+		scratchRoot: brokerRoot,
+		runGit: async (command) => {
+			const step = gitStep(command);
+			steps.push(step);
+			await options.onGit?.(command);
+			const output = await runBrokerGitLocally(remoteBare, command);
+			if (step[0] === "bundle" && step[1] === "create") {
+				bundles.push({
+					prerequisites: prerequisitesOf(await readFile(step[3] as string)),
+					shallow: await shallowOf(command.cwd),
+				});
+			}
+			return output;
+		},
 		fetch: fetchMock,
+		report: (event) => reports.push(event),
 	});
 
 	const baseRequest = {
@@ -233,8 +319,31 @@ async function setupFixture() {
 		githubName: "shop",
 	};
 
+	const remoteHead = async (branch: string): Promise<string> =>
+		(
+			await exec(GIT, ["--git-dir", remoteBare, "rev-parse", `refs/heads/${branch}`], { cwd: root, env })
+		).stdout.trim();
+	const keptHead = async (ref: string): Promise<string> =>
+		(await exec(GIT, ["--git-dir", localRepo, "rev-parse", ref], { cwd: root, env })).stdout.trim();
+	const writeRemote = (history: History) => history.write(remoteBare, env);
+	const setKeptMain = async (sha: string) => {
+		await exec(GIT, ["--git-dir", remoteBare, "push", "--quiet", `file://${localRepo}`, `${sha}:refs/heads/main`], {
+			cwd: root,
+			env: { ...env, GIT_ALLOW_PROTOCOL: "file" },
+		});
+	};
+
 	return {
 		syncer,
+		hosts,
+		steps,
+		bundles,
+		reports,
+		brokerRoot,
+		remoteHead,
+		keptHead,
+		writeRemote,
+		setKeptMain,
 		localRepo,
 		remoteBare,
 		initialMain,
@@ -578,5 +687,214 @@ describe("CodeGitHubSync", () => {
 			code: "GITHUB_SYNC_PR_REFUSED",
 			messages: ["No commits between main and feat/empty"],
 		});
+	});
+	it("pulls only what the kept copy lacks, 300+ commits behind with a merge, from a shallow fetch", async () => {
+		const f = await setupFixture();
+		const history = new History();
+		let old = f.initialMain;
+		const oldMarks: string[] = [];
+		for (let index = 0; index < 600; index++) {
+			old = history.commit("refs/heads/main", old, "old.txt");
+			oldMarks.push(old);
+		}
+		const oldShas = await f.writeRemote(history);
+		const forkSha = oldShas.get(oldMarks[9] as string) as string;
+		const keptSha = oldShas.get(oldMarks[599] as string) as string;
+		await f.setKeptMain(keptSha);
+
+		let side: string = forkSha;
+		for (let index = 0; index < 3; index++) side = history.commit("refs/fixture/side", side, "side.txt");
+		let main: string = keptSha;
+		for (let index = 0; index < 320; index++) main = history.commit("refs/heads/main", main, "new.txt");
+		main = history.commit("refs/heads/main", main, "merged.txt", side);
+		for (let index = 0; index < 5; index++) main = history.commit("refs/heads/main", main, "new.txt");
+		await f.writeRemote(history);
+		const tip = await f.remoteHead("main");
+
+		const pulled = await f.syncer.run(
+			{ ...f.baseRequest, op: "pull", remoteBranch: "main" },
+			new AbortController().signal,
+		);
+		expect(pulled).toEqual({
+			schema: "qorpera.code-request-outcome/v1",
+			state: "done",
+			result: "pulled",
+			githubRepo: "acme/shop",
+			remoteBranch: "main",
+			mainBefore: keptSha,
+			mainAfter: tip,
+			remoteSha: tip,
+			mode: "fast-forward",
+			commitsPulled: 329,
+		});
+		const fetches = f.steps.filter((step) => step[0] === "fetch");
+		expect(fetches.map((step) => step.find((arg) => arg.startsWith("--depth=")))).toEqual([
+			"--depth=16",
+			"--depth=32",
+			"--depth=64",
+			"--depth=128",
+			"--depth=256",
+			"--depth=512",
+		]);
+		expect(fetches.every((step) => step.at(-1) === `+${tip}:refs/heads/main`)).toBe(true);
+		expect(f.bundles).toHaveLength(1);
+		const [bundle] = f.bundles;
+		expect(bundle?.prerequisites).toEqual([forkSha, keptSha].sort());
+		expect(bundle?.shallow.length).toBeGreaterThan(0);
+		expect(bundle?.shallow.some((sha) => bundle.prerequisites.includes(sha))).toBe(false);
+		expect(await f.keptHead("refs/remotes/github/main")).toBe(tip);
+
+		f.steps.length = 0;
+		const unchanged = await f.syncer.run(
+			{ ...f.baseRequest, op: "pull", remoteBranch: "main" },
+			new AbortController().signal,
+		);
+		expect(unchanged).toMatchObject({ state: "done", result: "pulled", mode: "unchanged", commitsPulled: 0 });
+		expect(f.steps.map((step) => step[0])).toEqual(["init", "ls-remote"]);
+
+		f.steps.length = 0;
+		const feature = await f.commitOnLocal("feat/big", { "feature.txt": "on top\n" }, "Feature on top");
+		const pushed = await f.syncer.run(
+			{ ...f.baseRequest, op: "push", localRef: "refs/heads/feat/big", remoteBranch: "feat/big" },
+			new AbortController().signal,
+		);
+		expect(pushed).toMatchObject({ state: "done", result: "pushed", headSha: feature, created: true });
+		expect(f.steps.filter((step) => step[0] === "fetch")).toEqual([
+			[...FETCH_STEP, "--depth=1", "https://github.com/acme/shop.git", `${tip}:refs/qorpera/prerequisite/0`],
+		]);
+		expect(await f.remoteHead("feat/big")).toBe(feature);
+
+		f.steps.length = 0;
+		const mirrored = await f.syncer.run(
+			{ ...f.baseRequest, op: "push", localRef: "refs/heads/main", remoteBranch: "mirror" },
+			new AbortController().signal,
+		);
+		expect(mirrored).toMatchObject({ state: "done", result: "pushed", headSha: tip, created: true });
+		expect(f.steps.filter((step) => step[0] === "fetch")).toEqual([
+			[...FETCH_STEP, "--depth=1", "https://github.com/acme/shop.git", `${tip}:refs/qorpera/head`],
+		]);
+		expect(await f.remoteHead("mirror")).toBe(tip);
+	});
+
+	it("falls back to the whole branch when GitHub's history was replaced, and refuses a missing branch", async () => {
+		const f = await setupFixture();
+		const history = new History();
+		let root: string | null = null;
+		for (let index = 0; index < 1100; index++) root = history.commit("refs/heads/main", root, "rewritten.txt");
+		await f.writeRemote(history);
+		const tip = await f.remoteHead("main");
+
+		const synced = await f.syncer.run(
+			{ ...f.baseRequest, op: "sync", remoteBranch: "main" },
+			new AbortController().signal,
+		);
+		expect(synced).toEqual({
+			schema: "qorpera.code-request-outcome/v1",
+			state: "done",
+			result: "synced",
+			githubRepo: "acme/shop",
+			remoteBranch: "main",
+			remoteSha: tip,
+			mainSha: f.initialMain,
+			ahead: 2,
+			behind: 1100,
+			diverged: true,
+		});
+		const fetches = f.steps.filter((step) => step[0] === "fetch");
+		expect(fetches.map((step) => step.find((arg) => /^--(depth=\d+|unshallow)$/.test(arg)))).toEqual([
+			"--depth=16",
+			"--depth=32",
+			"--depth=64",
+			"--depth=128",
+			"--depth=256",
+			"--depth=512",
+			"--depth=1024",
+			"--unshallow",
+		]);
+		expect(f.bundles).toEqual([{ prerequisites: [], shallow: [] }]);
+
+		f.steps.length = 0;
+		const missing = await f.syncer.run(
+			{ ...f.baseRequest, op: "pull", remoteBranch: "gone" },
+			new AbortController().signal,
+		);
+		expect(missing).toMatchObject({ state: "refused", code: "GITHUB_SYNC_REMOTE_BRANCH_MISSING" });
+		expect(f.steps.map((step) => step[0])).toEqual(["init", "ls-remote"]);
+	});
+
+	it.runIf(process.getuid?.() !== 0)(
+		"keeps the sync's own outcome when its scratch cannot be removed, and logs the cleanup",
+		async () => {
+			let held = "";
+			const f = await setupFixture({
+				onGit: async (command) => {
+					if (held || gitStep(command)[0] !== "ls-remote") return;
+					held = join(command.scratchRoot, "held");
+					await mkdir(held);
+					await writeFile(join(held, "file"), "kept\n");
+					await chmod(held, 0o500);
+				},
+			});
+			const remoteSha = await f.commitOnRemote("main", { "remote.txt": "from github\n" }, "Remote change");
+			try {
+				const synced = await f.syncer.run(
+					{ ...f.baseRequest, op: "sync", remoteBranch: "main" },
+					new AbortController().signal,
+				);
+				expect(synced).toMatchObject({ state: "done", result: "synced", remoteSha, behind: 1 });
+				expect(f.reports).toEqual([
+					expect.objectContaining({
+						event: "code-github-sync-cleanup-error",
+						requestId: REQUEST,
+						op: "sync",
+						error: expect.any(Error),
+					}),
+				]);
+			} finally {
+				if (held) await chmod(held, 0o700);
+			}
+		},
+	);
+
+	it("logs why git failed without the credential it was given", async () => {
+		const f = await setupFixture();
+		const failing = new CodeGitHubSync({
+			hosts: f.hosts,
+			credentials: f.credentials,
+			scratchRoot: f.brokerRoot,
+			runGit: async (command) => {
+				if (gitStep(command)[0] === "init") return runBrokerGitLocally(f.remoteBare, command);
+				throw new Error("CODING_GIT_PROCESS_UNCONFIRMED", {
+					cause: new Error(
+						codingBrokerGitFailure({
+							args: command.args,
+							status: 128,
+							signal: null,
+							killed: null,
+							stderr: Buffer.from(
+								`fatal: unable to access 'https://x-access-token:${GH_TOKEN}@github.com/acme/shop.git/': The requested URL returned error: 403\n`,
+							),
+						}),
+					),
+				});
+			},
+			report: (event) => f.reports.push(event),
+		});
+		const failed = await failing.run(
+			{ ...f.baseRequest, op: "pull", remoteBranch: "main" },
+			new AbortController().signal,
+		);
+		expect(failed).toEqual({
+			schema: "qorpera.code-request-outcome/v1",
+			state: "failed",
+			code: "CODING_GIT_PROCESS_UNCONFIRMED",
+		});
+		const [event] = f.reports;
+		expect(event).toMatchObject({ event: "code-github-sync-error", op: "pull" });
+		const detail = codingErrorDetail(event?.error);
+		expect(detail).toBe(
+			"git ls-remote: exit 128: fatal: unable to access 'https://[redacted]@github.com/acme/shop.git/': The requested URL returned error: 403",
+		);
+		expect(detail).not.toContain(GH_TOKEN);
 	});
 });
