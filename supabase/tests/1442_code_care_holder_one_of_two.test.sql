@@ -102,3 +102,44 @@ begin
 			where id in (v_sync, v_query) and state = 'running' and lease_owner = 'exec-1170') = 2,
 		'the holder claims the queued pull and query: ' || v::text);
 end $$;
+
+do $$
+declare v jsonb; v_profile constant uuid := '92400000-0000-4000-8000-000000000010';
+begin
+	perform pg_temp.base_assert((select count(*) from public.qorpera_coding_executors
+		where environment_id = pg_temp.rec_here() and enabled) = 2, 'two executors are enabled');
+	insert into public.qorpera_code_repositories(environment_id, profile_id, owner, name, last_change, last_main)
+	values (pg_temp.rec_here(), v_profile, 'company', 'pair-a', 1, pg_temp.rec_sha('a1')),
+		(pg_temp.rec_here(), v_profile, 'company', 'pair-b', 1, pg_temp.rec_sha('b1'));
+	insert into public.qorpera_code_changes(environment_id, owner, name, n, profile_id, kind, state, main_before, main_after, title)
+	values (pg_temp.rec_here(), 'company', 'pair-a', 1, v_profile, 'found', 'landed', pg_temp.rec_sha('a0'), pg_temp.rec_sha('a1'), 'A'),
+		(pg_temp.rec_here(), 'company', 'pair-b', 1, v_profile, 'found', 'landed', pg_temp.rec_sha('b0'), pg_temp.rec_sha('b1'), 'B');
+	perform pg_temp.base_claims('service_role');
+	v := public.qorpera_folder_request_code_undo(pg_temp.c3_alice(), jsonb_build_object('operationKey', 'ch-undo', 'owner', 'company',
+		'name', 'pair-a', 'change', 1, 'andLater', false, 'reason', 'It broke.', 'notice', null));
+	perform pg_temp.base_assert(v ->> 'state' = 'queued', 'an undo is asked for with two executors: ' || v::text);
+	v := public.qorpera_folder_request_code_undo_v2(pg_temp.c3_alice(), jsonb_build_object('operationKey', 'ch-undo-v2',
+		'owner', 'company', 'name', 'pair-b', 'change', 1, 'andLater', false, 'reason', 'It broke.'));
+	perform pg_temp.base_assert(v ->> 'state' = 'queued', 'a second undo is asked for with two executors: ' || v::text);
+	v := public.qorpera_folder_code_query(pg_temp.c3_alice(), '{"op":"log","owner":"company","name":"pair-a"}');
+	perform pg_temp.base_assert(v ->> 'state' = 'queued', 'a query is asked for with two executors: ' || v::text);
+	v := public.qorpera_folder_code_lifecycle(pg_temp.c3_alice(),
+		'{"operationKey":"ch-create","op":"create","owner":"company","name":"fresh-1442"}');
+	perform pg_temp.base_assert(v ->> 'state' = 'queued', 'a create is asked for with two executors: ' || v::text);
+	v := public.qorpera_folder_code_lifecycle(pg_temp.c3_alice(),
+		'{"operationKey":"ch-tags","op":"tag","owner":"company","name":"pair-a","mode":"list"}');
+	perform pg_temp.base_assert(v ->> 'state' = 'queued', 'a tag list is asked for with two executors: ' || v::text);
+	v := public.qorpera_folder_code_lifecycle(pg_temp.c3_alice(),
+		'{"operationKey":"ch-prune","op":"prune","owner":"company","name":"pair-b"}');
+	perform pg_temp.base_assert(v ->> 'state' = 'queued', 'a prune is asked for with two executors: ' || v::text);
+	perform pg_temp.base_claims('authenticated', '92400000-0000-4000-8000-000000000001'::uuid);
+	set local role authenticated;
+	v := public.qorpera_request_code_download(v_profile, 'company', 'pair-a', 'history');
+	reset role;
+	perform pg_temp.base_assert(v ->> 'state' = 'queued', 'a download is asked for with two executors: ' || v::text);
+	update public.qorpera_coding_executors set enabled = false where environment_id = pg_temp.rec_here();
+	perform pg_temp.base_claims('service_role');
+	v := public.qorpera_folder_code_lifecycle(pg_temp.c3_alice(),
+		'{"operationKey":"ch-tags-off","op":"tag","owner":"company","name":"pair-a","mode":"list"}');
+	perform pg_temp.base_assert(v ->> 'reason' = 'no_executor', 'none enabled: no executor: ' || v::text);
+end $$;
