@@ -134,24 +134,24 @@ export function createOpsGatewayApp(config, overrides = {}) {
 
 	function recordHealthSample(health, { force = false } = {}) {
 		const now = Date.now();
-		if (!force && now - lastHealthSampleMs < 30_000) return;
+		if (!force && now - lastHealthSampleMs < healthSampleIntervalMs) return;
 		lastHealthSampleMs = now;
 		try {
 			store.appendHealthSample(summarizeHealthSample(health));
 		} catch {}
 	}
 
-	async function fetchFleetHealthCoalesced({ forceRecord = false } = {}) {
+	function fetchFleetHealthCoalesced({ record = !enableHealthSampler, forceRecord = false } = {}) {
 		if (healthInFlight) return healthInFlight;
-		const run = (async () => {
-			try {
-				const health = await fleet.getFleetHealth();
-				if (!closing) recordHealthSample(health, { force: forceRecord });
+		const run = Promise.resolve()
+			.then(() => fleet.getFleetHealth())
+			.then((health) => {
+				if (!closing && (record || forceRecord)) recordHealthSample(health, { force: forceRecord });
 				return health;
-			} finally {
-				healthInFlight = null;
-			}
-		})();
+			})
+			.finally(() => {
+				if (healthInFlight === run) healthInFlight = null;
+			});
 		healthInFlight = run;
 		return run;
 	}
@@ -159,7 +159,7 @@ export function createOpsGatewayApp(config, overrides = {}) {
 	async function sampleHealthNow() {
 		if (closing || Object.keys(config.nodes).length === 0) return null;
 		try {
-			return await fetchFleetHealthCoalesced({ forceRecord: true });
+			return await fetchFleetHealthCoalesced({ record: true, forceRecord: true });
 		} catch {
 			return null;
 		}

@@ -658,7 +658,17 @@ export class OpsStore {
 		if (!existsSync(this.#healthHistoryPath)) return;
 		const lines = readFileSync(this.#healthHistoryPath, "utf8").split("\n").filter(Boolean);
 		if (lines.length <= HEALTH_COMPACT_THRESHOLD) return;
-		const kept = `${lines.slice(-MAX_HEALTH_HISTORY_LINES).join("\n")}\n`;
+		const cutoffMs = this.#now() - 24 * 60 * 60 * 1000;
+		const recent = lines.filter((line) => {
+			try {
+				const ts = Date.parse(JSON.parse(line).at ?? "");
+				return Number.isFinite(ts) && ts >= cutoffMs;
+			} catch {
+				return false;
+			}
+		});
+		const trimmed = recent.slice(-MAX_HEALTH_HISTORY_LINES);
+		const kept = trimmed.length ? `${trimmed.join("\n")}\n` : "";
 		const temp = `${this.#healthHistoryPath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
 		let fd = null;
 		try {

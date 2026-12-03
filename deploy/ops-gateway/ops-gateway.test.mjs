@@ -27,6 +27,7 @@ import {
 } from "./fleet.mjs";
 import { runQopsCli } from "./qops.mjs";
 import { createOpsGatewayApp } from "./server.mjs";
+import { OpsStore } from "./store.mjs";
 import { decodeCbor, verifyAuthenticationResponse, verifyRegistrationResponse } from "./webauthn.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -1916,6 +1917,28 @@ test("node health telemetry: temperature parsing, fleet load/spread/temps endpoi
 	);
 
 	const tempDir = mkdtempSync(join(tmpdir(), "qops-health-"));
+	const storeClockBase = Date.parse("2026-12-03T12:00:00.000Z");
+	const ringStore = new OpsStore(join(tempDir, "ring-state"), { now: () => storeClockBase });
+	for (let i = 0; i < 2041; i++) {
+		const ts = storeClockBase - (2040 - i) * 60_000;
+		ringStore.appendHealthSample({
+			at: new Date(ts).toISOString(),
+			nodes: { node01: { ok: true, load1: i } },
+			spread: { totalRunningInstances: 2 },
+		});
+	}
+	const compactedLines = readFileSync(join(tempDir, "ring-state", "health-history.jsonl"), "utf8")
+		.split("\n")
+		.filter(Boolean);
+	assert.equal(compactedLines.length, 1440);
+	assert.equal(JSON.parse(compactedLines[0]).nodes.node01.load1, 2041 - 1440);
+	assert.equal(JSON.parse(compactedLines.at(-1)).nodes.node01.load1, 2040);
+	const lastHour = ringStore.readHealthHistory({ minutes: 60 });
+	assert.equal(lastHour.minutes, 60);
+	assert.equal(lastHour.samples.length, 61);
+	assert.equal(lastHour.samples[0].nodes.node01.load1, 2040 - 60);
+	assert.equal(lastHour.samples.at(-1).nodes.node01.load1, 2040);
+
 	const config = makeTestConfig(tempDir, {
 		deploy: {
 			nodeOrder: ["node01", "node02"],
@@ -1925,11 +1948,14 @@ test("node health telemetry: temperature parsing, fleet load/spread/temps endpoi
 			},
 		},
 	});
+	const sshCounts = { status: 0, lxd: 0 };
 	const app = createOpsGatewayApp(config, {
 		fleetOverrides: {
 			async execSsh(node, argv) {
 				const joined = argv.join(" ");
+				await new Promise((r) => setTimeout(r, 20));
 				if (joined.includes("===HOSTNAME===")) {
+					sshCounts.status += 1;
 					const isN1 = node.name === "node01";
 					return {
 						stdout: [
@@ -1958,6 +1984,7 @@ test("node health telemetry: temperature parsing, fleet load/spread/temps endpoi
 					};
 				}
 				if (argv.includes("/usr/sbin/lxc")) {
+					sshCounts.lxd += 1;
 					const instances =
 						node.name === "node01"
 							? [
@@ -2015,11 +2042,15 @@ test("node health telemetry: temperature parsing, fleet load/spread/temps endpoi
 		});
 		assert.equal(denied.status, 403);
 
-		const res = await fetch(`${baseUrl}/v1/fleet/health`, {
-			headers: { authorization: `Bearer ${tok.token}` },
-		});
-		assert.equal(res.status, 200);
-		const health = await res.json();
+		const [res1, res2] = await Promise.all([
+			fetch(`${baseUrl}/v1/fleet/health`, { headers: { authorization: `Bearer ${tok.token}` } }),
+			fetch(`${baseUrl}/v1/fleet/health`, { headers: { authorization: `Bearer ${tok.token}` } }),
+		]);
+		assert.equal(res1.status, 200);
+		assert.equal(res2.status, 200);
+		assert.equal(sshCounts.status, 2);
+		assert.equal(sshCounts.lxd, 2);
+		const health = await res1.json();
 		assert.equal(health.nodes.node01.cpuCount, 32);
 		assert.equal(health.nodes.node01.loadPercent, 10);
 		assert.equal(health.nodes.node01.memory.usedPercent, 40);
@@ -2039,6 +2070,7 @@ test("node health telemetry: temperature parsing, fleet load/spread/temps endpoi
 		assert.equal(health.spread.busiestNode, "node01");
 		assert.equal(health.spread.hottestNode, "node01");
 
+		await fetch(`${baseUrl}/v1/fleet/health`, { headers: { authorization: `Bearer ${tok.token}` } });
 		const histRes = await fetch(`${baseUrl}/v1/fleet/health/history?minutes=60`, {
 			headers: { authorization: `Bearer ${tok.token}` },
 		});
@@ -2070,6 +2102,39 @@ test("node health telemetry: temperature parsing, fleet load/spread/temps endpoi
 		assert.equal(JSON.parse(qopsHistOut.join("")).minutes, 120);
 	} finally {
 		await app.close();
+	}
+
+	let samplerCalls = 0;
+	const samplerConfig = makeTestConfig(join(tempDir, "sampler"), {});
+	const samplerApp = createOpsGatewayApp(samplerConfig, {
+		enableHealthSampler: true,
+		healthSampleIntervalMs: 60_000,
+		fleet: {
+			getFleetHealth: async () => {
+				samplerCalls += 1;
+				return {
+					checkedAt: new Date().toISOString(),
+					nodes: { node01: { ok: true, cpuCount: 32, loadAverage: [1, 1, 1], temperatures: { cpuCelsius: 50 } } },
+					spread: { totalRunningInstances: 1, loadAverage1mTotal: 1, loadAverage1mSpread: 0, instanceSpread: 0, temperatureSpreadCelsius: 0 },
+				};
+			},
+		},
+	});
+	const samplerBound = await samplerApp.listen();
+	try {
+		for (let i = 0; i < 40 && samplerApp.store.readHealthHistory({ minutes: 60 }).samples.length === 0; i++) {
+			await new Promise((r) => setTimeout(r, 20));
+		}
+		assert.equal(samplerApp.store.readHealthHistory({ minutes: 60 }).samples.length, 1);
+		const samplerTok = samplerApp.store.createAutomationToken({ name: "s", scopes: ["fleet:read"] });
+		const pollRes = await fetch(`http://127.0.0.1:${samplerBound.port}/v1/fleet/health`, {
+			headers: { authorization: `Bearer ${samplerTok.token}` },
+		});
+		assert.equal(pollRes.status, 200);
+		assert.equal(samplerApp.store.readHealthHistory({ minutes: 60 }).samples.length, 1);
+		assert.equal(samplerCalls, 2);
+	} finally {
+		await samplerApp.close();
 		rmSync(tempDir, { recursive: true, force: true });
 	}
 });
