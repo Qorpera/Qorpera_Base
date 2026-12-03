@@ -32,6 +32,12 @@ for file in cli.mjs config.mjs deploys.mjs fleet.mjs qops.mjs server.mjs shells.
 done
 
 ln -sfn "${INSTALL_DIR}/qops.mjs" /usr/local/bin/qops
+install -d -o root -g root -m 0755 /usr/local/sbin
+install -o root -g root -m 0755 "${SOURCE_ROOT}/qorpera-ops-door" /usr/local/sbin/qorpera-ops-door
+if [[ -f "${SOURCE_ROOT}/../node-parity/qorpera-node-parity.mjs" ]]; then
+	install -d -o root -g root -m 0755 /usr/local/libexec/qorpera-node-parity
+	install -o root -g root -m 0644 "${SOURCE_ROOT}/../node-parity/qorpera-node-parity.mjs" /usr/local/libexec/qorpera-node-parity/qorpera-node-parity.mjs
+fi
 install -d -o root -g "${SERVICE_USER}" -m 0750 "${CONFIG_DIR}"
 install -d -o "${SERVICE_USER}" -g "${SERVICE_USER}" -m 0700 "${STATE_DIR}" "${STATE_DIR}/state" "${STATE_DIR}/test-workspaces"
 

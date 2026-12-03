@@ -475,7 +475,7 @@ test("end-to-end gateway: passkey enrollment, recovery codes, CORS/CSRF, scoped 
 						stderr: "",
 					};
 				}
-				if (argv[0] === "lxc") {
+				if (argv.includes("/usr/sbin/lxc")) {
 					return {
 						stdout: JSON.stringify([
 							{

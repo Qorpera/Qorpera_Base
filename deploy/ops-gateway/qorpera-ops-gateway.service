@@ -9,6 +9,7 @@ ConditionPathExists=/etc/qorpera-ops-gateway/config.json
 Type=simple
 User=qorpera-ops-gateway
 Group=qorpera-ops-gateway
+Environment=HOME=/var/lib/qorpera-ops-gateway
 ExecStart=/usr/bin/node /opt/qorpera-ops-gateway/cli.mjs serve --config /etc/qorpera-ops-gateway/config.json
 Restart=on-failure
 RestartSec=5

@@ -427,7 +427,7 @@ export function createFleetAdapter(config, overrides = {}) {
 				"printf '===LOAD===\\n'; cat /proc/loadavg",
 				"printf '===MEM===\\n'; cat /proc/meminfo",
 				"printf '===DF===\\n'; df -PB1 / /var 2>/dev/null || df -PB1 /",
-				`printf '===AGENT===\\n'; if [ -f ${quoteRemoteArg(node.nodeAgentBin)} ]; then sudo -n node ${quoteRemoteArg(node.nodeAgentBin)} status 2>/dev/null || true; fi`,
+				`printf '===AGENT===\\n'; if [ -f ${quoteRemoteArg(node.nodeAgentBin)} ]; then sudo -n /usr/bin/node ${quoteRemoteArg(node.nodeAgentBin)} status 2>/dev/null || true; fi`,
 			].join("; "),
 		];
 		const { stdout } = await execSsh(node, probeCmd, { timeoutMs: 15_000, env });
@@ -533,7 +533,10 @@ export function createFleetAdapter(config, overrides = {}) {
 
 	async function getNodeLxd(nodeName) {
 		const node = requireNode(nodeName);
-		const { stdout } = await execSsh(node, ["lxc", "list", "--all-projects", "--format=json"], { timeoutMs: 20_000, env });
+		const { stdout } = await execSsh(node, ["sudo", "-n", "/usr/sbin/lxc", "list", "--all-projects", "--format=json"], {
+			timeoutMs: 20_000,
+			env,
+		});
 		return {
 			node: node.name,
 			instances: summarizeLxdInstances(stdout),
@@ -575,7 +578,7 @@ export function createFleetAdapter(config, overrides = {}) {
 
 	async function getNodeParity(nodeName) {
 		const node = requireNode(nodeName);
-		const { stdout } = await execSsh(node, ["sudo", "-n", "node", node.parityBin, "collect", node.label], {
+		const { stdout } = await execSsh(node, ["sudo", "-n", "/usr/bin/node", node.parityBin, "collect", node.label], {
 			timeoutMs: 30_000,
 			env,
 		});

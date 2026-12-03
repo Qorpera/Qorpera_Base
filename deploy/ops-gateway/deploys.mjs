@@ -764,7 +764,7 @@ export class DeployManager {
 					const stageDir = `/var/lib/qorpera-node-agent/staging/rev-${plan.nodeReleaseRevision}`;
 					const res = await this.#ports.execNodeSsh(
 						node,
-						["sudo", "-n", "node", node.nodeAgentBin, "stage", stageDir],
+						["sudo", "-n", "/usr/bin/node", node.nodeAgentBin, "stage", stageDir],
 						{ env: this.#env },
 					);
 					outputs.push(`${nodeName}: ${res.stdout.trim()}`);
@@ -810,7 +810,7 @@ export class DeployManager {
 		if (stepName.startsWith("apply-")) {
 			const nodeName = stepName.slice("apply-".length);
 			const node = this.#config.nodes[nodeName];
-			const argv = ["sudo", "-n", "systemd-run", "--wait", "--pipe", "--collect", "node", node.nodeAgentBin, "apply", String(plan.nodeReleaseRevision)];
+			const argv = ["sudo", "-n", "/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "/usr/bin/node", node.nodeAgentBin, "apply", String(plan.nodeReleaseRevision)];
 			const res = await this.#ports.execNodeSsh(node, argv, { timeoutMs: 300_000, env: this.#env });
 			return res.stdout.trim() || `applied rev ${plan.nodeReleaseRevision} on ${nodeName}`;
 		}
@@ -912,7 +912,7 @@ export class DeployManager {
 		if (stepName === "gc-nodes") {
 			for (const nodeName of [plan.nodeA, plan.nodeB]) {
 				const node = this.#config.nodes[nodeName];
-				await this.#ports.execNodeSsh(node, ["sudo", "-n", "node", node.nodeAgentBin, "gc"], { env: this.#env });
+				await this.#ports.execNodeSsh(node, ["sudo", "-n", "/usr/bin/node", node.nodeAgentBin, "gc"], { env: this.#env });
 			}
 			return "gc complete on both nodes";
 		}
@@ -920,7 +920,7 @@ export class DeployManager {
 		if (stepName.startsWith("restart-service:")) {
 			const [, nodeName, unit] = stepName.split(":");
 			const node = this.#config.nodes[nodeName];
-			await this.#ports.execNodeSsh(node, ["sudo", "-n", "systemctl", "restart", unit], { env: this.#env });
+			await this.#ports.execNodeSsh(node, ["sudo", "-n", "/usr/bin/systemctl", "restart", unit], { env: this.#env });
 			const check = await this.#ports.execNodeSsh(node, ["systemctl", "is-active", unit], { env: this.#env });
 			if (check.stdout.trim() !== "active") {
 				throw new Error(`Unit ${unit} on ${nodeName} is '${check.stdout.trim()}' after restart`);
@@ -1024,7 +1024,7 @@ export class DeployManager {
 						const node = this.#config.nodes[nodeName];
 						const res = await this.#ports.execNodeSsh(
 							node,
-							["sudo", "-n", "systemd-run", "--wait", "--pipe", "--collect", "node", node.nodeAgentBin, "rollback"],
+							["sudo", "-n", "/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "/usr/bin/node", node.nodeAgentBin, "rollback"],
 							{ timeoutMs: 300_000, env: this.#env },
 						);
 						return res.stdout.trim() || `rolled back ${nodeName}`;
