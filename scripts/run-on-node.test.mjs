@@ -81,6 +81,7 @@ import {
 	quickMemoryLine,
 	RUNNERS,
 	rankMachines,
+	resolveGatewaySettings,
 	roomyScript,
 	runCommandLine,
 	runOrder,
@@ -2529,4 +2530,49 @@ test("auto-wake only wakes caretaker-slept VMs with matching jump-host marker an
 	assert.equal(spawnSync("bash", ["-n", "-c", clearScript]).status, 0);
 	assert.match(closeScript, /noclobber/);
 	assert.match(clearScript, new RegExp(CARETAKER_CLOSE_REASON));
+});
+
+test("gateway flags and environment resolution control ops-gateway dispatch", () => {
+	const explicit = parseArgs(["--gateway", "https://ops.qorpera.com/", "hosted-db", "--", "--only", "810"]);
+	assert.equal(explicit.gateway, "https://ops.qorpera.com");
+	assert.equal(explicit.noGateway, false);
+	assert.deepEqual(explicit.extraArgs, ["--only", "810"]);
+	assert.deepEqual(resolveGatewaySettings(explicit, { QORPERA_OPS_GATEWAY_TOKEN: "tok" }), {
+		url: "https://ops.qorpera.com",
+		token: "tok",
+	});
+
+	const disabled = parseArgs(["--no-gateway", "changed"]);
+	assert.equal(disabled.noGateway, true);
+	assert.equal(
+		resolveGatewaySettings(disabled, {
+			QORPERA_OPS_GATEWAY_URL: "https://ops.qorpera.com",
+			QORPERA_OPS_GATEWAY_TOKEN: "tok",
+		}),
+		null,
+	);
+
+	const fromEnv = parseArgs(["changed"]);
+	assert.deepEqual(
+		resolveGatewaySettings(fromEnv, {
+			OPS_GATEWAY_URL: "https://ops.qorpera.com",
+			OPS_GATEWAY_TOKEN: "tok1",
+		}),
+		{ url: "https://ops.qorpera.com", token: "tok1" },
+	);
+	assert.deepEqual(
+		resolveGatewaySettings(fromEnv, {
+			QORPERA_OPS_GATEWAY_URL: "https://ops.qorpera.com",
+			QORPERA_OPS_GATEWAY_TOKEN: "tok2",
+		}),
+		{ url: "https://ops.qorpera.com", token: "tok2" },
+	);
+	assert.equal(resolveGatewaySettings(fromEnv, {}), null);
+	assert.throws(() => parseArgs(["--gateway", "ftp://bad.example", "changed"]), /Invalid --gateway/);
+	assert.throws(() => parseArgs(["--gateway", "http://ops.qorpera.com", "changed"]), /https required/);
+	assert.equal(parseArgs(["--gateway", "http://127.0.0.1:8890", "changed"]).gateway, "http://127.0.0.1:8890");
+	assert.throws(
+		() => resolveGatewaySettings(fromEnv, { OPS_GATEWAY_URL: "http://ops.qorpera.com", OPS_GATEWAY_TOKEN: "tok" }),
+		/https required/,
+	);
 });
