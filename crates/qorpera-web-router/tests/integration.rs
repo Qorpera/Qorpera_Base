@@ -3813,3 +3813,304 @@ async fn stale_cached_upstream_post_connect_failed_clears_cached_upstream() {
     assert_eq!(body2.as_ref(), b"woken-ok");
     assert_eq!(wake_count.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn own_host_member_session_rewrites_framing_headers_for_live_server_apps() {
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = upstream_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(|_req: Request<Incoming>| async move {
+                    Ok::<_, hyper::Error>(
+                        http::Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "text/html; charset=utf-8")
+                            .header("x-frame-options", "DENY")
+                            .header(
+                                "content-security-policy",
+                                "default-src 'self'; script-src 'self'; frame-ancestors 'self'",
+                            )
+                            .body(Full::new(Bytes::from_static(b"<h1>Analytics</h1>")))
+                            .unwrap(),
+                    )
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    });
+
+    let make_dep = |id: &str| DeploymentRecord {
+        id: id.to_string(),
+        kind: DeploymentKind::Server,
+        manifest: SiteManifest::default(),
+        upstream_addr: Some(upstream_addr.to_string()),
+        oci_image_ref: Some("registry.qorpera.internal/sites/analytics@sha256:1234".to_string()),
+        app_port: Some(3000),
+        health_path: "/healthz".to_string(),
+        idle_timeout_sec: 900,
+        memory_mb: 512,
+        vcpu_limit: 1.0,
+        env_spec: HashMap::new(),
+        has_credential_inputs: false,
+    };
+
+    let dir = tempdir().unwrap();
+    let blobs = Arc::new(BlobStore::new(dir.path().to_path_buf(), 8 * 1024 * 1024, 8 * 1024 * 1024));
+    let static_html = Bytes::from("<!doctype html><html><body><h1>Static</h1></body></html>");
+    let static_sha = sha256_hex(&static_html);
+    blobs.put(&static_sha, static_html.clone(), true).await.unwrap();
+    let mut static_files = HashMap::new();
+    static_files.insert(
+        "index.html".to_string(),
+        ManifestFile {
+            sha256: static_sha,
+            bytes: static_html.len(),
+            content_type: "text/html; charset=utf-8".to_string(),
+            immutable: false,
+        },
+    );
+    let mut static_dep = static_deployment("dep-static-csp", static_files);
+    static_dep.manifest.headers.push(HeaderRule {
+        path_prefix: "/".to_string(),
+        headers: HashMap::from([
+            ("x-frame-options".to_string(), "DENY".to_string()),
+            (
+                "content-security-policy".to_string(),
+                "default-src 'self'; script-src 'nonce-abc'; frame-ancestors 'none'".to_string(),
+            ),
+        ]),
+    });
+
+    let snapshot = EdgeSnapshot {
+        hosts_domain: "qorpera.site".to_string(),
+        hosts_enabled: true,
+        public_enabled: true,
+        domains_enabled: true,
+        sites: vec![
+            SiteRecord {
+                id: "site-priv-app".to_string(),
+                slug: "priv-analytics".to_string(),
+                is_public: false,
+                taken_down: false,
+                password_sha256: None,
+                password_version: 2,
+                live_deployment: Some(make_dep("dep-priv-app")),
+                preview_deployments: HashMap::new(),
+                primary_custom_domain: None,
+                db_live: None,
+                db_previews: HashMap::new(),
+            },
+            SiteRecord {
+                id: "site-pub-app".to_string(),
+                slug: "pub-analytics".to_string(),
+                is_public: true,
+                taken_down: false,
+                password_sha256: None,
+                password_version: 3,
+                live_deployment: Some(make_dep("dep-pub-app")),
+                preview_deployments: HashMap::new(),
+                primary_custom_domain: Some("analytics.example.com".to_string()),
+                db_live: None,
+                db_previews: HashMap::new(),
+            },
+            SiteRecord {
+                id: "site-static-csp".to_string(),
+                slug: "static-csp".to_string(),
+                is_public: true,
+                taken_down: false,
+                password_sha256: None,
+                password_version: 1,
+                live_deployment: Some(static_dep.clone()),
+                preview_deployments: HashMap::from([("ver-static-1".to_string(), static_dep)]),
+                primary_custom_domain: None,
+                db_live: None,
+                db_previews: HashMap::new(),
+            },
+        ],
+        custom_domains: vec![CustomDomainRecord {
+            id: "dom-analytics".to_string(),
+            site_id: "site-pub-app".to_string(),
+            hostname: "analytics.example.com".to_string(),
+            is_apex: false,
+            is_primary: true,
+            status: DomainStatus::TlsActive,
+            verification_token: "v-analytics".to_string(),
+            last_checked_at: None,
+            consecutive_misses: 0,
+        }],
+        ..Default::default()
+    };
+
+    let auth = Arc::new(MemoryAuthBackend::default());
+    auth.insert_member_pass(
+        "priv-analytics.qorpera.site",
+        "priv-pass-1",
+        RedeemedMemberPass {
+            site_id: "site-priv-app".to_string(),
+            version_id: None,
+            password_version: 2,
+            max_age: 43200,
+        },
+    );
+    auth.insert_member_pass(
+        "pub-analytics.qorpera.site",
+        "pub-pass-1",
+        RedeemedMemberPass {
+            site_id: "site-pub-app".to_string(),
+            version_id: None,
+            password_version: 3,
+            max_age: 43200,
+        },
+    );
+    auth.insert_member_pass(
+        "static-csp.qorpera.site",
+        "static-own-pass",
+        RedeemedMemberPass {
+            site_id: "site-static-csp".to_string(),
+            version_id: None,
+            password_version: 1,
+            max_age: 43200,
+        },
+    );
+    auth.insert_member_pass(
+        "static-csp--p0.qorpera.site",
+        "static-prev-pass",
+        RedeemedMemberPass {
+            site_id: "site-static-csp".to_string(),
+            version_id: Some("ver-static-1".to_string()),
+            password_version: 1,
+            max_age: 43200,
+        },
+    );
+
+    let mut cfg = test_config(None);
+    cfg.auth_backend = Some(Arc::clone(&auth) as Arc<dyn EdgeAuthBackend>);
+    let state = Arc::new(RouterState::new(blobs, snapshot, &cfg));
+    let bound = BoundServers::bind(&cfg, state).await.unwrap();
+    let pub_addr = bound.public_addr;
+    let (_p, _i) = bound.spawn();
+
+    let post_pass = |host: &str, pass: &str| {
+        Request::builder()
+            .method("POST")
+            .uri("/__qorpera/member")
+            .header("host", host)
+            .header("origin", "https://app.qorpera.com")
+            .header("sec-fetch-site", "cross-site")
+            .body(Full::new(Bytes::from(format!("pass={pass}&path=/"))))
+            .unwrap()
+    };
+
+    let (st_unauth, _, _) = http_call(pub_addr, get("priv-analytics.qorpera.site", "/", &[])).await;
+    assert_eq!(st_unauth, StatusCode::UNAUTHORIZED);
+
+    let (st_pass, hdrs_pass, _) = http_call(pub_addr, post_pass("priv-analytics.qorpera.site", "priv-pass-1")).await;
+    assert_eq!(st_pass, StatusCode::SEE_OTHER);
+    assert_eq!(
+        hdrs_pass.get("content-security-policy").unwrap(),
+        "frame-ancestors 'self' https://app.qorpera.com"
+    );
+    let priv_cookie = first_cookie(&hdrs_pass);
+
+    let (st_priv, hdrs_priv, body_priv) = http_call(
+        pub_addr,
+        get("priv-analytics.qorpera.site", "/", &[("cookie", priv_cookie.as_str())]),
+    )
+    .await;
+    assert_eq!(st_priv, StatusCode::OK);
+    assert_eq!(body_priv.as_ref(), b"<h1>Analytics</h1>");
+    assert!(hdrs_priv.get("x-frame-options").is_none());
+    assert_eq!(
+        hdrs_priv.get("content-security-policy").unwrap(),
+        "default-src 'self'; script-src 'self'; frame-ancestors 'self' https://app.qorpera.com"
+    );
+
+    let (st_pub_unauth, hdrs_pub_unauth, _) = http_call(pub_addr, get("analytics.example.com", "/", &[])).await;
+    assert_eq!(st_pub_unauth, StatusCode::OK);
+    assert_eq!(hdrs_pub_unauth.get("x-frame-options").unwrap(), "DENY");
+    assert_eq!(
+        hdrs_pub_unauth.get("content-security-policy").unwrap(),
+        "default-src 'self'; script-src 'self'; frame-ancestors 'self'"
+    );
+
+    let (st_pub_pass, hdrs_pub_pass, _) = http_call(pub_addr, post_pass("pub-analytics.qorpera.site", "pub-pass-1")).await;
+    assert_eq!(st_pub_pass, StatusCode::SEE_OTHER);
+    let pub_cookie = first_cookie(&hdrs_pub_pass);
+
+    let (st_pub_framed, hdrs_pub_framed, _) = http_call(
+        pub_addr,
+        get(
+            "pub-analytics.qorpera.site",
+            "/",
+            &[("cookie", pub_cookie.as_str()), ("sec-fetch-dest", "iframe")],
+        ),
+    )
+    .await;
+    assert_eq!(st_pub_framed, StatusCode::OK);
+    assert!(hdrs_pub_framed.get("x-frame-options").is_none());
+    assert_eq!(
+        hdrs_pub_framed.get("content-security-policy").unwrap(),
+        "default-src 'self'; script-src 'self'; frame-ancestors 'self' https://app.qorpera.com"
+    );
+
+    let (st_custom_with_cookie, hdrs_custom_with_cookie, _) = http_call(
+        pub_addr,
+        get("analytics.example.com", "/", &[("cookie", pub_cookie.as_str())]),
+    )
+    .await;
+    assert_eq!(st_custom_with_cookie, StatusCode::OK);
+    assert_eq!(hdrs_custom_with_cookie.get("x-frame-options").unwrap(), "DENY");
+    assert_eq!(
+        hdrs_custom_with_cookie.get("content-security-policy").unwrap(),
+        "default-src 'self'; script-src 'self'; frame-ancestors 'self'"
+    );
+
+    let (st_static_pub, hdrs_static_pub, _) = http_call(pub_addr, get("static-csp.qorpera.site", "/", &[])).await;
+    assert_eq!(st_static_pub, StatusCode::OK);
+    assert_eq!(hdrs_static_pub.get("x-frame-options").unwrap(), "DENY");
+    assert_eq!(
+        hdrs_static_pub.get("content-security-policy").unwrap(),
+        "default-src 'self'; script-src 'nonce-abc'; frame-ancestors 'none'"
+    );
+
+    let (st_static_pass, hdrs_static_pass, _) =
+        http_call(pub_addr, post_pass("static-csp.qorpera.site", "static-own-pass")).await;
+    assert_eq!(st_static_pass, StatusCode::SEE_OTHER);
+    let static_own_cookie = first_cookie(&hdrs_static_pass);
+
+    let (st_static_own, hdrs_static_own, _) = http_call(
+        pub_addr,
+        get("static-csp.qorpera.site", "/", &[("cookie", static_own_cookie.as_str())]),
+    )
+    .await;
+    assert_eq!(st_static_own, StatusCode::OK);
+    assert!(hdrs_static_own.get("x-frame-options").is_none());
+    assert_eq!(
+        hdrs_static_own.get("content-security-policy").unwrap(),
+        "default-src 'self'; script-src 'nonce-abc'; frame-ancestors 'self' https://app.qorpera.com"
+    );
+
+    let (st_static_prev_pass, hdrs_static_prev_pass, _) =
+        http_call(pub_addr, post_pass("static-csp--p0.qorpera.site", "static-prev-pass")).await;
+    assert_eq!(st_static_prev_pass, StatusCode::SEE_OTHER);
+    let static_prev_cookie = first_cookie(&hdrs_static_prev_pass);
+
+    let (st_static_prev, hdrs_static_prev, _) = http_call(
+        pub_addr,
+        get("static-csp--p0.qorpera.site", "/", &[("cookie", static_prev_cookie.as_str())]),
+    )
+    .await;
+    assert_eq!(st_static_prev, StatusCode::OK);
+    assert!(hdrs_static_prev.get("x-frame-options").is_none());
+    assert_eq!(
+        hdrs_static_prev.get("content-security-policy").unwrap(),
+        "frame-ancestors 'self' https://app.qorpera.com"
+    );
+}

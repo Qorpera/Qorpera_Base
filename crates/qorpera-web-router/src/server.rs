@@ -6,9 +6,9 @@ use crate::dns_verify::{default_dns_servers, verify_domains_once};
 use crate::postgres_sync::connect_postgres_client;
 use crate::proxy::{
     connect_upstream_websocket, finish_upstream_websocket, full_body, is_websocket_upgrade,
-    proxy_buffered_request, proxy_empty_request, proxy_http_or_ws, ActivityTracker, BoxBody,
-    PooledProxyClient, ProxyError, WakeCoordinator, WakeRequest, WsLimiter,
-    DEFAULT_WS_ACTIVITY_HEARTBEAT, DEFAULT_WS_IDLE_TIMEOUT, MAX_ACTIVE_WS_CONNS,
+    proxy_buffered_request, proxy_empty_request, proxy_http_or_ws, rewrite_csp_frame_ancestors,
+    ActivityTracker, BoxBody, PooledProxyClient, ProxyError, WakeCoordinator, WakeRequest,
+    WsLimiter, DEFAULT_WS_ACTIVITY_HEARTBEAT, DEFAULT_WS_IDLE_TIMEOUT, MAX_ACTIVE_WS_CONNS,
     MAX_ACTIVE_WS_PER_DEPLOYMENT, MAX_ACTIVE_WS_PER_IP,
 };
 use crate::ratelimit::RateLimiter;
@@ -1537,31 +1537,32 @@ async fn handle_public(
         && site.is_public
         && !matches!(scope, HostScope::NextHost | HostScope::PreviewSlot(_))
         && !static_credential_on_platform_host;
-    let now_unix = if canonical_redirect.is_some() || !is_public {
+    let now_unix = if scope == HostScope::OwnHost || canonical_redirect.is_some() || !is_public {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs())
     } else {
         0
     };
+    let has_own_host_site_session = scope == HostScope::OwnHost
+        && parse_cookie(req.headers(), SITE_SESSION_COOKIE).map_or(false, |cookie| {
+            verify_session_cookie(
+                &cookie,
+                &state.cookie_secret,
+                &site.id,
+                "site",
+                site.password_version,
+                now_unix,
+            )
+        });
 
     if let Some(primary) = canonical_redirect {
-        let in_app_iframe = scope == HostScope::OwnHost
+        let in_app_iframe = has_own_host_site_session
             && req
                 .headers()
                 .get("sec-fetch-dest")
                 .and_then(|v| v.to_str().ok())
-                .map_or(false, |v| v.eq_ignore_ascii_case("iframe"))
-            && parse_cookie(req.headers(), SITE_SESSION_COOKIE).map_or(false, |cookie| {
-                verify_session_cookie(
-                    &cookie,
-                    &state.cookie_secret,
-                    &site.id,
-                    "site",
-                    site.password_version,
-                    now_unix,
-                )
-            });
+                .map_or(false, |v| v.eq_ignore_ascii_case("iframe"));
         if !in_app_iframe {
             let pq = req
                 .uri()
@@ -1635,7 +1636,8 @@ async fn handle_public(
                     false
                 }
             }),
-            HostScope::OwnHost | HostScope::CustomDomain => {
+            HostScope::OwnHost => has_own_host_site_session,
+            HostScope::CustomDomain => {
                 parse_cookie(req.headers(), SITE_SESSION_COOKIE).map_or(false, |cookie| {
                     verify_session_cookie(
                         &cookie,
@@ -1672,7 +1674,7 @@ async fn handle_public(
         HostScope::PreviewSlot(_) => PreviewMode::SurfaceInspector,
         HostScope::OwnHost | HostScope::CustomDomain => PreviewMode::None,
     };
-    let frame_ancestors = if preview_mode == PreviewMode::SurfaceInspector {
+    let frame_ancestors = if preview_mode == PreviewMode::SurfaceInspector || has_own_host_site_session {
         Some(&state.frame_ancestors_header)
     } else {
         None
@@ -2420,7 +2422,7 @@ async fn handle_member_pass(
         }
     }
     let mut res = safe_redirect_response(StatusCode::SEE_OTHER, &next_path, Some(&set_cookie));
-    if is_preview_slot {
+    if matches!(scope, HostScope::PreviewSlot(_) | HostScope::OwnHost) {
         res.headers_mut().insert(
             HeaderName::from_static("content-security-policy"),
             state.frame_ancestors_header.clone(),
@@ -3008,7 +3010,31 @@ fn build_static_response(
     }
     if let Some(csp) = frame_ancestors {
         headers.remove(HeaderName::from_static("x-frame-options"));
-        headers.insert(HeaderName::from_static("content-security-policy"), csp.clone());
+        if preview_mode == PreviewMode::SurfaceInspector {
+            headers.insert(HeaderName::from_static("content-security-policy"), csp.clone());
+        } else {
+            let existing_csp: Vec<HeaderValue> = headers
+                .get_all("content-security-policy")
+                .iter()
+                .cloned()
+                .collect();
+            headers.remove(HeaderName::from_static("content-security-policy"));
+            let mut saw_csp = false;
+            if let Ok(fa_str) = csp.to_str() {
+                for value in &existing_csp {
+                    if let Ok(raw) = value.to_str() {
+                        let rewritten = rewrite_csp_frame_ancestors(raw, fa_str);
+                        if let Ok(hv) = HeaderValue::from_str(&rewritten) {
+                            headers.append(HeaderName::from_static("content-security-policy"), hv);
+                            saw_csp = true;
+                        }
+                    }
+                }
+            }
+            if !saw_csp {
+                headers.insert(HeaderName::from_static("content-security-policy"), csp.clone());
+            }
+        }
     }
     res
 }
