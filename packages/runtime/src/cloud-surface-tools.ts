@@ -1496,7 +1496,7 @@ export function createCreateSurfaceTool(port: Pick<CloudSurfaceToolsPort, "creat
 					type: "string",
 					enum: [...SURFACE_KINDS],
 					description:
-						"Semantic kind of surface (identity, strategy, dashboard, custom, website, web_app, mobile_app, desktop_app, product, report, etc.). Use dashboard or custom for live internal dashboards/analytics tools; reserve web_app/mobile_app/desktop_app for multi-track product apps.",
+						"Semantic kind of surface (identity, strategy, dashboard, custom, website, web_app, mobile_app, desktop_app, product, report, etc.). Analytics: studio, kind dashboard. Use dashboard or custom for live internal dashboards/analytics tools; reserve web_app/mobile_app/desktop_app for multi-track product apps.",
 				},
 				figure: {
 					type: "string",

@@ -2562,5 +2562,56 @@ describe("SurfaceFolderWorker", () => {
 		expect(h.readText("identity/tokens.css")).toContain("#c84b31");
 		expect(h.readText("identity/voice.md")).toBe("Calm Nordic voice.");
 		expect(h.readText("identity/legacy.md")).toBeNull();
+
+		h.putFile("identity/voice.md", "Out-of-band edit in Files.");
+		const conflictBackJobId = randomUUID();
+		h.setPendingClaim({
+			merges: [
+				{
+					jobId: conflictBackJobId,
+					kind: "restore_history",
+					surfaceId: h.surfaceId,
+					profileId: h.profileId,
+					environmentId: h.environmentId,
+					leaseToken: randomUUID(),
+					folderRoot: "identity",
+					payload: { snapshotId, applySide: "before", direction: "back", fromSeq: 1, toSeq: 0 },
+					preMergeSnapshot: null,
+					approvedChanges: [],
+				},
+			],
+		});
+		expect(await h.worker.processDue(8)).toBe(1);
+		expect(h.completedMerges[3]).toMatchObject({
+			p_job_id: conflictBackJobId,
+			p_status: "conflicted",
+			p_conflict_paths: ["identity/voice.md"],
+		});
+		expect(h.readText("identity/voice.md")).toBe("Out-of-band edit in Files.");
+
+		const conflictForwardJobId = randomUUID();
+		h.setPendingClaim({
+			merges: [
+				{
+					jobId: conflictForwardJobId,
+					kind: "restore_history",
+					surfaceId: h.surfaceId,
+					profileId: h.profileId,
+					environmentId: h.environmentId,
+					leaseToken: randomUUID(),
+					folderRoot: "identity",
+					payload: { snapshotId, applySide: "after", direction: "forward", fromSeq: 0, toSeq: 1 },
+					preMergeSnapshot: null,
+					approvedChanges: [],
+				},
+			],
+		});
+		expect(await h.worker.processDue(8)).toBe(1);
+		expect(h.completedMerges[4]).toMatchObject({
+			p_job_id: conflictForwardJobId,
+			p_status: "conflicted",
+			p_conflict_paths: ["identity/legacy.md", "identity/tokens.css", "identity/tokens.json", "identity/voice.md"],
+		});
+		expect(h.readText("identity/voice.md")).toBe("Out-of-band edit in Files.");
 	});
 });

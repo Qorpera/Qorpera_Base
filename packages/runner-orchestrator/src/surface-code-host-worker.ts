@@ -1453,8 +1453,11 @@ export class SurfaceCodeHostWorker {
 				}),
 			restoreCodeRepoHistory: async (input) =>
 				await restoreSurfaceCodeRepoHistory(codeHostJob, {
+					jobId: input.jobId,
 					repository: input.repository,
+					...(input.fromSha ? { fromSha: input.fromSha } : {}),
 					targetSha: input.targetSha,
+					...(input.expectMainSha ? { expectMainSha: input.expectMainSha } : {}),
 					...(input.title ? { title: input.title } : {}),
 				}),
 		});

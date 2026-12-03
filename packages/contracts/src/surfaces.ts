@@ -279,6 +279,8 @@ export interface SurfaceHistoryState {
 	readonly backTitle: string | null;
 	readonly forwardTitle: string | null;
 	readonly busy: boolean;
+	readonly lastError?: string | null;
+	readonly lastErrorDirection?: SurfaceHistoryDirection | null;
 }
 
 export interface StepSurfaceHistoryResult {
@@ -909,6 +911,14 @@ export function parseSurfaceHistoryState(value: unknown, label = "history"): Sur
 	if (typeof raw.canBack !== "boolean") throw new WireValueError(`${label}.canBack`);
 	if (typeof raw.canForward !== "boolean") throw new WireValueError(`${label}.canForward`);
 	if (typeof raw.busy !== "boolean") throw new WireValueError(`${label}.busy`);
+	const lastError =
+		raw.lastError === undefined ? undefined : parseOptionalText(raw.lastError, `${label}.lastError`, 1000);
+	const lastErrorDirection =
+		raw.lastErrorDirection === undefined
+			? undefined
+			: raw.lastErrorDirection === null
+				? null
+				: parseEnum(raw.lastErrorDirection, SURFACE_HISTORY_DIRECTIONS, `${label}.lastErrorDirection`);
 	return {
 		cursorSeq: parseInteger(raw.cursorSeq, `${label}.cursorSeq`, 0, 1_000_000_000),
 		totalCount: parseInteger(raw.totalCount, `${label}.totalCount`, 0, 1_000_000_000),
@@ -917,6 +927,8 @@ export function parseSurfaceHistoryState(value: unknown, label = "history"): Sur
 		backTitle: parseOptionalText(raw.backTitle, `${label}.backTitle`, 200),
 		forwardTitle: parseOptionalText(raw.forwardTitle, `${label}.forwardTitle`, 200),
 		busy: raw.busy,
+		...(lastError !== undefined ? { lastError } : {}),
+		...(lastErrorDirection !== undefined ? { lastErrorDirection } : {}),
 	};
 }
 

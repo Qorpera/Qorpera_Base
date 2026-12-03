@@ -1012,6 +1012,7 @@ export const SURFACES: Record<string, string> = {
 	"Agent needs reply": "Agent afventer svar",
 	"{count} agents need reply": "{count} agenter afventer svar",
 	"Update failed": "Opdatering fejlede",
+	"History step failed": "Historiktrin fejlede",
 	"Stepping version…": "Skifter version…",
 	"Updating live…": "Opdaterer live…",
 	"1 agent working": "1 agent arbejder",

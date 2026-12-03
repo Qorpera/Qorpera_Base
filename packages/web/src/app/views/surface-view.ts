@@ -479,7 +479,7 @@ export class SurfaceView {
 		this.#composer.append(this.#images.tray.status);
 		this.#images.setAvailable(host.store.canAttachImages);
 		this.#drawer = new SurfaceSessionDrawer(host.store, lifetimeSignal);
-		this.#agentsWindow = new SurfaceAgentsWindow(host.store, lifetimeSignal);
+		this.#agentsWindow = new SurfaceAgentsWindow(host.store, lifetimeSignal, host.canWrite);
 		this.#primaryDoor = new SurfaceDoorStage(this.#lifetime.signal, {
 			onPick: (target) => {
 				if (!this.#deactivated && !this.#parked) this.#onPick(target);
@@ -1517,10 +1517,11 @@ export class SurfaceView {
 			this.#notchPill.replaceChildren();
 			this.#notchBar.replaceChildren();
 			this.#barShown = "";
+			const canEdit = store.canStartSessions(surface) && this.#host.canWrite?.() !== false;
 			const history = surface.history ?? null;
 			const historyBusy = Boolean(state.busy[`history:${surface.id}`] || history?.busy);
-			const canBack = Boolean(history?.canBack && !historyBusy && !isLocalSurfaceId(surface.id));
-			const canForward = Boolean(history?.canForward && !historyBusy && !isLocalSurfaceId(surface.id));
+			const canBack = Boolean(canEdit && history?.canBack && !historyBusy && !isLocalSurfaceId(surface.id));
+			const canForward = Boolean(canEdit && history?.canForward && !historyBusy && !isLocalSurfaceId(surface.id));
 			const showSettings = Boolean(live && siteLive && this.#address.button());
 			const historyKey = JSON.stringify([
 				surface.id,
@@ -2498,7 +2499,14 @@ export class SurfaceView {
 
 	async #stepHistory(direction: SurfaceHistoryDirection): Promise<void> {
 		const surface = this.surface;
-		if (!surface || !this.#directApply) return;
+		if (
+			!surface ||
+			!this.#directApply ||
+			!this.#host.store.canStartSessions(surface) ||
+			this.#host.canWrite?.() === false
+		)
+			return;
+		if (isLocalSurfaceId(surface.id)) return;
 		const history = surface.history;
 		if (!history || history.busy) return;
 		if (direction === "back" && !history.canBack) return;
@@ -2508,9 +2516,13 @@ export class SurfaceView {
 
 	#keydown(event: KeyboardEvent): void {
 		if (this.#workbenchMode) return;
+		const directSurface = this.#directApply ? this.surface : undefined;
 		if (
 			!event.defaultPrevented &&
-			this.#directApply &&
+			directSurface &&
+			this.#host.store.canStartSessions(directSurface) &&
+			this.#host.canWrite?.() !== false &&
+			!isLocalSurfaceId(directSurface.id) &&
 			(event.metaKey || event.ctrlKey) &&
 			!event.altKey &&
 			!isEditableTarget(event.target) &&

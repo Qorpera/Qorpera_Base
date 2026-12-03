@@ -121,10 +121,13 @@ language plpgsql stable security definer set search_path = '' as $$
 declare
 	v_cur public.qorpera_surface_revisions%rowtype;
 	v_next public.qorpera_surface_revisions%rowtype;
+	v_last_job public.qorpera_surface_jobs%rowtype;
 	v_total integer := 0;
 	v_busy boolean := false;
 	v_can_back boolean := false;
 	v_can_forward boolean := false;
+	v_last_error text := null;
+	v_last_error_dir text := null;
 begin
 	if not public.qorpera_surface_is_direct_apply(
 		p_surface.archetype, p_surface.source_kind, p_surface.surface_kind, p_surface.slug, p_surface.icon
@@ -161,17 +164,45 @@ begin
 			and j.status in ('queued', 'running')
 	) into v_busy;
 
+	if not v_busy then
+		select j.* into v_last_job
+		from public.qorpera_surface_jobs j
+		where j.surface_id = p_surface.id
+			and j.kind in ('land_change', 'undo_change', 'restore_history')
+			and j.status in ('completed', 'failed')
+		order by coalesce(j.completed_at, j.updated_at, j.created_at) desc, j.id desc
+		limit 1;
+
+		if v_last_job.id is not null and v_last_job.kind = 'restore_history' and v_last_job.status = 'failed' then
+			v_last_error := coalesce(
+				nullif(btrim(coalesce(v_last_job.error_detail, '')), ''),
+				'Could not step version history.'
+			);
+			if (v_last_job.payload ->> 'direction') in ('back', 'forward') then
+				v_last_error_dir := v_last_job.payload ->> 'direction';
+			end if;
+		end if;
+	end if;
+
 	v_can_back := p_surface.history_cursor_seq > 0
 		and v_cur.id is not null
 		and (
 			(p_surface.source_kind = 'folder' and nullif(btrim(coalesce(v_cur.folder_snapshot_id, '')), '') is not null)
-			or (p_surface.source_kind = 'code_repo' and coalesce(v_cur.main_before, '') ~ '^[0-9a-f]{40}$')
+			or (
+				p_surface.source_kind = 'code_repo'
+				and coalesce(v_cur.main_before, '') ~ '^[0-9a-f]{40}$'
+				and coalesce(v_cur.main_after, '') ~ '^[0-9a-f]{40}$'
+			)
 		);
 
 	v_can_forward := v_next.id is not null
 		and (
 			(p_surface.source_kind = 'folder' and nullif(btrim(coalesce(v_next.folder_snapshot_id, '')), '') is not null)
-			or (p_surface.source_kind = 'code_repo' and coalesce(v_next.main_after, '') ~ '^[0-9a-f]{40}$')
+			or (
+				p_surface.source_kind = 'code_repo'
+				and coalesce(v_next.main_before, '') ~ '^[0-9a-f]{40}$'
+				and coalesce(v_next.main_after, '') ~ '^[0-9a-f]{40}$'
+			)
 		);
 
 	return jsonb_build_object(
@@ -181,7 +212,9 @@ begin
 		'canForward', v_can_forward,
 		'backTitle', case when v_can_back then v_cur.title else null end,
 		'forwardTitle', case when v_can_forward then v_next.title else null end,
-		'busy', v_busy
+		'busy', v_busy,
+		'lastError', v_last_error,
+		'lastErrorDirection', v_last_error_dir
 	);
 end $$;
 revoke all on function public.qorpera_surface_history_json(public.qorpera_surfaces)
@@ -769,6 +802,10 @@ $new$	elsif v_job.kind = 'restore_history' then
 					);
 				end if;
 			end if;
+		else
+			update public.qorpera_surfaces
+			set updated_at = clock_timestamp()
+			where id = v_job.surface_id;
 		end if;
 	end if;
 
@@ -1074,18 +1111,18 @@ begin
 			'title', v_rev.title
 		);
 	elsif v_surface.source_kind = 'code_repo' then
-		if v_dir = 'back' and coalesce(v_rev.main_before, '') !~ '^[0-9a-f]{40}$' then
-			raise exception 'Previous git commit is unavailable for this revision' using errcode = '55000';
-		end if;
-		if v_dir = 'forward' and coalesce(v_rev.main_after, '') !~ '^[0-9a-f]{40}$' then
-			raise exception 'Next git commit is unavailable for this revision' using errcode = '55000';
+		if coalesce(v_rev.main_before, '') !~ '^[0-9a-f]{40}$'
+			or coalesce(v_rev.main_after, '') !~ '^[0-9a-f]{40}$' then
+			raise exception 'Git revision commits are unavailable for this step' using errcode = '55000';
 		end if;
 		v_payload := jsonb_build_object(
 			'direction', v_dir,
 			'fromSeq', v_surface.history_cursor_seq,
 			'toSeq', v_to_seq,
 			'revisionId', v_rev.id,
+			'fromSha', case when v_dir = 'back' then v_rev.main_after else v_rev.main_before end,
 			'targetSha', case when v_dir = 'back' then v_rev.main_before else v_rev.main_after end,
+			'expectMainSha', case when coalesce(v_surface.live_head_sha, '') ~ '^[0-9a-f]{40}$' then v_surface.live_head_sha else null end,
 			'title', case when v_dir = 'back' then left('Revert ' || v_rev.title, 180) else left('Restore ' || v_rev.title, 180) end
 		);
 	else

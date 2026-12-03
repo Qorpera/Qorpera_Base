@@ -1680,6 +1680,40 @@ export class SurfaceFolderWorker {
 				storedFiles.push({ path: fullPath, file: value.file });
 			}
 		}
+
+		const expectedBaseline = new Map<string, string | null>();
+		if (applySide === "before") {
+			if (snapshot.afterContentSha256) {
+				for (const [rawPath, digest] of Object.entries(snapshot.afterContentSha256)) {
+					expectedBaseline.set(resolveStudioFolderPath(folderRoot, rawPath), digest ?? null);
+				}
+			}
+			if (snapshot.filesAfter) {
+				for (const [rawPath, value] of Object.entries(snapshot.filesAfter)) {
+					const fullPath = resolveStudioFolderPath(folderRoot, rawPath);
+					if (!expectedBaseline.has(fullPath)) {
+						expectedBaseline.set(fullPath, valueDigest(value));
+					}
+				}
+			}
+		} else {
+			for (const [rawPath, value] of Object.entries(snapshot.filesBefore)) {
+				expectedBaseline.set(resolveStudioFolderPath(folderRoot, rawPath), valueDigest(value));
+			}
+		}
+
+		const orderedPaths = [...targets.keys()].sort();
+		if (orderedPaths.some((path) => !expectedBaseline.has(path))) {
+			await this.#completeMerge(
+				job,
+				{
+					status: "failed",
+					errorDetail: "Folder history snapshot is missing baseline digests for this revision",
+				},
+				signal,
+			);
+			return;
+		}
 		if (storedFiles.length > 0) {
 			const storedProblem = await this.#storedFilesProblem(environmentId, storedFiles, signal);
 			if (storedProblem) {
@@ -1688,7 +1722,72 @@ export class SurfaceFolderWorker {
 			}
 		}
 
-		const orderedPaths = [...targets.keys()].sort();
+		const readStates = await mapBounded(
+			orderedPaths,
+			PLATFORM_STAGE_CONCURRENCY,
+			(path, _index, stepSignal) => this.#readFolderEntry(environmentId, path, stepSignal),
+			signal,
+		);
+		const currentByPath = new Map<string, FolderFileState>();
+		for (let i = 0; i < orderedPaths.length; i += 1) {
+			const path = orderedPaths[i] as string;
+			const state = readStates[i] as FolderFileState;
+			if (state.isDirectory) {
+				await this.#completeMerge(
+					job,
+					{ status: "failed", errorDetail: `Cannot restore file over folder path: ${path}` },
+					signal,
+				);
+				return;
+			}
+			currentByPath.set(path, state);
+		}
+
+		const alreadyAtTarget = orderedPaths.every(
+			(path) => valueDigest(stateValue(currentByPath.get(path)!)) === valueDigest(targets.get(path) ?? null),
+		);
+		if (alreadyAtTarget) {
+			markCommitted();
+			const completion = await retryCommittedRpc(
+				(attemptSignal) => this.#completeMerge(job, { status: "landed" }, attemptSignal),
+				shutdownSignal,
+				this.#completionRetryDelaysMs,
+				{ treatNotRunningAsDoneOnRetry: true },
+			);
+			if (completion.outcome === "unconfirmed_423") {
+				this.#emit({
+					kind: "surface_folder_history_completion_unconfirmed",
+					jobId: job.jobId,
+					surfaceId: job.surfaceId,
+					status: 423,
+				});
+				return;
+			}
+			this.#emit({ kind: "surface_folder_history_restored", jobId: job.jobId, surfaceId: job.surfaceId });
+			return;
+		}
+
+		const conflictPaths: string[] = [];
+		for (const path of orderedPaths) {
+			const currentDigest = valueDigest(stateValue(currentByPath.get(path)!));
+			if (currentDigest !== (expectedBaseline.get(path) ?? null)) {
+				conflictPaths.push(path);
+			}
+		}
+		if (conflictPaths.length > 0) {
+			await this.#completeMerge(
+				job,
+				{
+					status: "conflicted",
+					conflictPaths,
+					errorDetail: "Files changed outside this history step; cannot safely step version",
+				},
+				signal,
+			);
+			return;
+		}
+
+		const { units, unitPaths } = await this.#planUnits(environmentId, job.profileId, targets, currentByPath, signal);
 		let commitResult:
 			| { readonly status: "saved"; readonly versionsAfter: Record<string, string | null> }
 			| {
@@ -1701,60 +1800,16 @@ export class SurfaceFolderWorker {
 			status: "saved",
 			versionsAfter: {},
 		};
-		for (let attempt = 0; attempt < 2; attempt += 1) {
-			const readStates = await mapBounded(
-				orderedPaths,
-				PLATFORM_STAGE_CONCURRENCY,
-				(path, _index, stepSignal) => this.#readFolderEntry(environmentId, path, stepSignal),
-				signal,
-			);
-			const currentByPath = new Map<string, FolderFileState>();
-			for (let i = 0; i < orderedPaths.length; i += 1) {
-				const path = orderedPaths[i] as string;
-				const state = readStates[i] as FolderFileState;
-				if (state.isDirectory) {
-					await this.#completeMerge(
-						job,
-						{ status: "failed", errorDetail: `Cannot restore file over folder path: ${path}` },
-						signal,
-					);
-					return;
-				}
-				currentByPath.set(path, state);
-			}
-
-			const { units, unitPaths } = await this.#planUnits(
-				environmentId,
-				job.profileId,
-				targets,
-				currentByPath,
-				signal,
-			);
-			if (units.length === 0) {
-				break;
-			}
+		if (units.length > 0) {
 			signal.throwIfAborted();
-			const operationKey =
-				attempt === 0 ? `surface-history:${job.jobId}` : `surface-history:${job.jobId}:r${attempt}`;
 			commitResult = await this.#commitUnits(
 				environmentId,
-				operationKey,
+				`surface-history:${job.jobId}`,
 				units,
 				unitPaths,
 				shutdownSignal,
 				markCommitted,
 			);
-			if (
-				attempt === 0 &&
-				commitResult.status === "conflict" &&
-				commitResult.savedPaths.length === 0 &&
-				commitResult.failureDetail === null &&
-				!signal.aborted &&
-				!shutdownSignal?.aborted
-			) {
-				continue;
-			}
-			break;
 		}
 
 		if (commitResult.status === "conflict") {

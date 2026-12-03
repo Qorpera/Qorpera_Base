@@ -1213,6 +1213,8 @@ describe("surfaces contracts", () => {
 				busy: false,
 				backTitle: "Add temperature cards",
 				forwardTitle: "Tune spread chart",
+				lastError: "Conflict on server.js",
+				lastErrorDirection: "back",
 			},
 			liveUrl: "https://stifteren-server-analytics.qorpera.site/",
 			hasUnpublishedChanges: false,
@@ -1228,6 +1230,8 @@ describe("surfaces contracts", () => {
 			busy: false,
 			backTitle: "Add temperature cards",
 			forwardTitle: "Tune spread chart",
+			lastError: "Conflict on server.js",
+			lastErrorDirection: "back",
 		});
 
 		const stepped = parseStepSurfaceHistoryResult({

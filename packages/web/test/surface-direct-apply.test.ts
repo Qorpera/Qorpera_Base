@@ -172,7 +172,7 @@ describe("Direct-Apply simple surfaces UX", () => {
 
 		backBtn.click();
 		await flush();
-		expect(stepSurfaceHistory).toHaveBeenCalledWith(DASHBOARD_ID, "back", expect.any(AbortSignal));
+		expect(stepSurfaceHistory).toHaveBeenCalledWith(DASHBOARD_ID, "back");
 
 		stepSurfaceHistory.mockClear();
 		currentDash = dashboardSurface({
@@ -190,7 +190,7 @@ describe("Direct-Apply simple surfaces UX", () => {
 		input.blur();
 		window.dispatchEvent(new KeyboardEvent("keydown", { key: "z", ctrlKey: true, bubbles: true }));
 		await flush();
-		expect(stepSurfaceHistory).toHaveBeenCalledWith(DASHBOARD_ID, "back", expect.any(AbortSignal));
+		expect(stepSurfaceHistory).toHaveBeenCalledWith(DASHBOARD_ID, "back");
 
 		stepSurfaceHistory.mockClear();
 		await store.refreshWorkspace(DASHBOARD_ID);
@@ -198,7 +198,7 @@ describe("Direct-Apply simple surfaces UX", () => {
 
 		window.dispatchEvent(new KeyboardEvent("keydown", { key: "z", metaKey: true, shiftKey: true, bubbles: true }));
 		await flush();
-		expect(stepSurfaceHistory).toHaveBeenCalledWith(DASHBOARD_ID, "forward", expect.any(AbortSignal));
+		expect(stepSurfaceHistory).toHaveBeenCalledWith(DASHBOARD_ID, "forward");
 
 		view.dispose();
 		store.dispose();
@@ -335,7 +335,7 @@ describe("Direct-Apply simple surfaces UX", () => {
 		const firstOpt = card.querySelector<HTMLButtonElement>('[data-agents-act="option"][data-option="5 seconds"]')!;
 		firstOpt.click();
 		await flush();
-		expect(replySurfaceSession).toHaveBeenCalledWith(SESSION, "5 seconds", undefined, expect.any(AbortSignal));
+		expect(replySurfaceSession).toHaveBeenCalledWith(SESSION, "5 seconds");
 
 		replySurfaceSession.mockClear();
 		const repliedSession = session([], {
@@ -365,20 +365,15 @@ describe("Direct-Apply simple surfaces UX", () => {
 			.querySelector<HTMLFormElement>("form.surface-agent-reply")!
 			.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
 		await flush();
-		expect(replySurfaceSession).toHaveBeenCalledWith(
-			SESSION,
-			"Add disk I/O next",
-			undefined,
-			expect.any(AbortSignal),
-		);
+		expect(replySurfaceSession).toHaveBeenCalledWith(SESSION, "Add disk I/O next");
 
 		card.querySelector<HTMLButtonElement>('[data-agents-act="retry-publish"]')!.click();
 		await flush();
-		expect(publishSurface).toHaveBeenCalledWith(DASHBOARD_ID, expect.any(AbortSignal));
+		expect(publishSurface).toHaveBeenCalledWith(DASHBOARD_ID);
 
 		card.querySelector<HTMLButtonElement>('[data-agents-act="dismiss"]')!.click();
 		await flush();
-		expect(discardSurfaceSession).toHaveBeenCalledWith(SESSION, expect.any(AbortSignal));
+		expect(discardSurfaceSession).toHaveBeenCalledWith(SESSION);
 
 		currentWs = workspace([], { surface: dashboardSurface({ activeSessionCount: 0, publishStatus: "idle" }) });
 		await store.refreshWorkspace(DASHBOARD_ID);
@@ -386,6 +381,109 @@ describe("Direct-Apply simple surfaces UX", () => {
 		expect(win.hidden).toBe(true);
 
 		view.dispose();
+		store.dispose();
+	});
+
+	it("surfaces history step errors with retry, gates viewers from history stepping, and does not discard on stop failure", async () => {
+		const failedHistDash = dashboardSurface({
+			history: historyState({
+				canBack: true,
+				canForward: true,
+				lastError: "Files changed outside this history step; cannot safely step version",
+				lastErrorDirection: "back",
+			}),
+		});
+		const workingSession = session([], {
+			surfaceId: DASHBOARD_ID,
+			title: "Update chart",
+			state: "running",
+		});
+		const stepSurfaceHistory = vi.fn(
+			async (surfaceId: string, direction: "back" | "forward"): Promise<StepSurfaceHistoryResult> => ({
+				jobId: JOB_ID,
+				surfaceId,
+				direction,
+				fromSeq: 2,
+				toSeq: 1,
+				history: historyState({ busy: true }),
+			}),
+		);
+		const cancelSurfaceSessionTurn = vi.fn(async () => {
+			throw new Error("Transient cancel failure");
+		});
+		const discardSurfaceSession = vi.fn(async () => ({ ...workingSession, state: "discarded" as const }));
+
+		const store = storeWith(
+			fakeClient({
+				listSurfaces: vi.fn(async () => [failedHistDash]),
+				getSurfaceWorkspace: vi.fn(async () => workspace([workingSession], { surface: failedHistDash })),
+				stepSurfaceHistory,
+				cancelSurfaceSessionTurn,
+				discardSurfaceSession,
+			}),
+		);
+		await store.load();
+		await store.openSurface("server-analytics");
+
+		const viewerView = new SurfaceView(
+			{
+				store,
+				mount: () => undefined,
+				openMigration: () => undefined,
+				isSiteLive: () => true,
+				canWrite: () => false,
+			},
+			"server-analytics",
+		);
+		document.body.append(viewerView.el);
+		await flush();
+		viewerView.update();
+
+		const viewerBack = viewerView.el.querySelector<HTMLButtonElement>('[data-act="history-back"]')!;
+		const viewerForward = viewerView.el.querySelector<HTMLButtonElement>('[data-act="history-forward"]')!;
+		expect(viewerBack.disabled).toBe(true);
+		expect(viewerForward.disabled).toBe(true);
+		const viewerUndoEvent = new KeyboardEvent("keydown", {
+			key: "z",
+			metaKey: true,
+			bubbles: true,
+			cancelable: true,
+		});
+		window.dispatchEvent(viewerUndoEvent);
+		await flush();
+		expect(viewerUndoEvent.defaultPrevented).toBe(false);
+		expect(stepSurfaceHistory).not.toHaveBeenCalled();
+		expect(viewerView.el.querySelector('[data-agents-act="retry-history"]')).toBeNull();
+		viewerView.dispose();
+
+		const memberView = new SurfaceView(
+			{
+				store,
+				mount: () => undefined,
+				openMigration: () => undefined,
+				isSiteLive: () => true,
+				canWrite: () => true,
+			},
+			"server-analytics",
+		);
+		document.body.append(memberView.el);
+		await flush();
+		memberView.update();
+
+		const card = memberView.el.querySelector<HTMLElement>(".surface-agents-card")!;
+		expect(card.hidden).toBe(false);
+		expect(card.textContent).toContain("Files changed outside this history step; cannot safely step version");
+
+		card.querySelector<HTMLButtonElement>('[data-agents-act="retry-history"]')!.click();
+		await flush();
+		expect(stepSurfaceHistory).toHaveBeenCalledWith(DASHBOARD_ID, "back");
+
+		card.querySelector<HTMLButtonElement>('[data-agents-act="stop"]')!.click();
+		await flush();
+		expect(cancelSurfaceSessionTurn).toHaveBeenCalledWith(SESSION);
+		expect(discardSurfaceSession).not.toHaveBeenCalled();
+
+		memberView.dispose();
 		store.dispose();
 	});
 });

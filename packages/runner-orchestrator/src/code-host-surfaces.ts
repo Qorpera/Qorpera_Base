@@ -335,8 +335,10 @@ async function diffPathsBetween(run: Run, fromSha: string, toSha: string, errorC
 
 export interface RestoreSurfaceHistoryCommitInput {
 	readonly repository: CloudCodingRepository;
+	readonly fromSha?: string;
 	readonly targetSha: string;
 	readonly expectMainSha?: string;
+	readonly jobId?: string;
 	readonly title?: string;
 }
 
@@ -353,21 +355,45 @@ export async function restoreSurfaceHistoryCommit(
 ): Promise<RestoreSurfaceHistoryCommitResult> {
 	const repository = keptRepositoryOf(input.repository);
 	const targetSha = assertSha(input.targetSha);
+	const fromSha = input.fromSha !== undefined ? assertSha(input.fromSha) : undefined;
 	if (input.expectMainSha !== undefined) assertSha(input.expectMainSha);
+	if (input.jobId !== undefined && !isUuid(input.jobId)) throw new Error("INVALID_CODE_HOST_JOB");
 	const message = (input.title?.trim() || "Restore surface version").replace(/\0/g, "").slice(0, 180);
 
 	return withJob(job, repository, async (run) => {
 		const { area, base, mainSha } = await prepareKeptArea(run);
-		if (input.expectMainSha && mainSha !== input.expectMainSha) {
-			throw new CodeHostJobFailure("CODE_HOST_LAND_STALE", "default branch moved before history restore");
+		if (input.jobId) {
+			const headBody = (
+				await run.gitOk(run.repo, ["show", "-s", "--format=%B", mainSha], "CODE_HOST_RESTORE_FAILED")
+			).toString("utf8");
+			if (headBody.includes(`Qorpera-History-Job: ${input.jobId}`)) {
+				return { mainBefore: mainSha, mainAfter: mainSha, changed: false, restored: run.restored };
+			}
 		}
-		await assertAllCommits(run, [targetSha]);
 		const mainTree = await treeOfCommit(run, mainSha, "CODE_HOST_RESTORE_FAILED");
-		const targetTree = await treeOfCommit(run, targetSha, "CODE_HOST_RESTORE_FAILED");
-		if (targetTree === mainTree) {
+		let nextTree: string;
+		if (fromSha !== undefined) {
+			if (fromSha === targetSha) {
+				return { mainBefore: mainSha, mainAfter: mainSha, changed: false, restored: run.restored };
+			}
+			await assertAllCommits(run, [fromSha, targetSha]);
+			const applied = await applyRange(run, mainSha, fromSha, targetSha, "CODE_HOST_RESTORE_FAILED");
+			if (!applied.ok) {
+				throw new CodeHostChangeConflict("CODE_HOST_RESTORE_CONFLICT", input.jobId ?? ZERO, applied.paths);
+			}
+			nextTree = applied.treeSha;
+		} else {
+			if (input.expectMainSha && mainSha !== input.expectMainSha) {
+				throw new CodeHostJobFailure("CODE_HOST_LAND_STALE", "default branch moved before history restore");
+			}
+			await assertAllCommits(run, [targetSha]);
+			nextTree = await treeOfCommit(run, targetSha, "CODE_HOST_RESTORE_FAILED");
+		}
+		if (nextTree === mainTree) {
 			return { mainBefore: mainSha, mainAfter: mainSha, changed: false, restored: run.restored };
 		}
-		const nextSha = await commitTree(run, targetTree, mainSha, message, [], "CODE_HOST_RESTORE_FAILED");
+		const trailers = input.jobId ? [`Qorpera-History-Job: ${input.jobId}`] : [];
+		const nextSha = await commitTree(run, nextTree, mainSha, message, trailers, "CODE_HOST_RESTORE_FAILED");
 		const { records } = await run.checkNamesIncremental(run.repo, mainSha, nextSha);
 		const refused = codeFolderRefuses(run.area, records, CODE_FOLDER_ANY_SESSION);
 		if (refused.length > 0) throw new CodeHostRefusal("CODE_HOST_NAMES_FOLDER_REFUSES", refused);

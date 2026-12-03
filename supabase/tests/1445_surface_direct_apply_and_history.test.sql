@@ -535,14 +535,47 @@ begin
 	perform pg_temp.sdah_assert(
 		jsonb_array_length(v_claimed -> 'merges') = 1
 		and (v_claimed #>> '{merges,0,kind}') = 'restore_history'
+		and (v_claimed #>> '{merges,0,payload,fromSha}') = v_sha1
 		and (v_claimed #>> '{merges,0,payload,targetSha}') = v_sha0
+		and (v_claimed #>> '{merges,0,payload,expectMainSha}') = v_sha1
 		and jsonb_array_length(v_claimed -> 'publishes') = 0,
-		'restore_history blocks publish_surface until complete and targets main_before'
+		'restore_history blocks publish_surface until complete and carries revision range + expectMainSha'
 	);
+	perform public.qorpera_surface_complete_merge(
+		(v_claimed #>> '{merges,0,jobId}')::uuid,
+		'conflicted', null, null, null, array['server.js'], 'Conflict on server.js after out-of-band edit', null,
+		(v_claimed #>> '{merges,0,leaseToken}')::uuid
+	);
+	reset role;
+
+	perform pg_temp.sdah_as(v_owner);
+	set local role authenticated;
+	v_ws := public.qorpera_get_surface_workspace(v_dash_surface);
+	perform pg_temp.sdah_assert(
+		(v_ws #>> '{surface,history,cursorSeq}')::integer = 1
+		and (v_ws #>> '{surface,history,lastError}') = 'Conflict on server.js after out-of-band edit'
+		and (v_ws #>> '{surface,history,lastErrorDirection}') = 'back',
+		'conflicted restore_history leaves cursor unchanged and surfaces lastError + direction'
+	);
+	v_step := public.qorpera_step_surface_history(v_dash_surface, 'back');
+	reset role;
+
+	set local role service_role;
+	v_claimed := public.qorpera_surface_claim_pending_jobs_for_lane(8, 'code_repo');
 	perform public.qorpera_surface_complete_merge(
 		(v_claimed #>> '{merges,0,jobId}')::uuid,
 		'landed', v_sha1, v_sha2, null, null, null, null,
 		(v_claimed #>> '{merges,0,leaseToken}')::uuid
+	);
+	reset role;
+
+	perform pg_temp.sdah_as(v_owner);
+	set local role authenticated;
+	v_ws := public.qorpera_get_surface_workspace(v_dash_surface);
+	perform pg_temp.sdah_assert(
+		(v_ws #>> '{surface,history,lastError}') is null
+		and (v_ws #>> '{surface,history,lastErrorDirection}') is null,
+		'successful restore_history clears prior history lastError'
 	);
 	reset role;
 
@@ -560,8 +593,10 @@ begin
 	v_claimed := public.qorpera_surface_claim_pending_jobs_for_lane(8, 'code_repo');
 	perform pg_temp.sdah_assert(
 		(v_claimed #>> '{merges,0,kind}') = 'restore_history'
-		and (v_claimed #>> '{merges,0,payload,targetSha}') = v_sha1,
-		'dashboard step forward targets rev 1 main_after'
+		and (v_claimed #>> '{merges,0,payload,fromSha}') = v_sha0
+		and (v_claimed #>> '{merges,0,payload,targetSha}') = v_sha1
+		and (v_claimed #>> '{merges,0,payload,expectMainSha}') = v_sha2,
+		'dashboard step forward carries revision range + updated expectMainSha'
 	);
 	perform public.qorpera_surface_complete_merge(
 		(v_claimed #>> '{merges,0,jobId}')::uuid,

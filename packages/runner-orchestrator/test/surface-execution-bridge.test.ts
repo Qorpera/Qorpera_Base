@@ -2822,6 +2822,7 @@ describe("surface execution bridge Company Folder studio patches and publishing"
 			}),
 			expect.any(AbortSignal),
 		);
+		const restoredMainSha = completeMerge.mock.calls[0]?.[0].mainAfter as string;
 		expect(await readFile(join(f.code, "main/index.html"), "utf8")).toBe("<h1>Rev 1</h1>\n");
 
 		completeMerge.mockClear();
@@ -2901,5 +2902,71 @@ describe("surface execution bridge Company Folder studio patches and publishing"
 			expect.any(AbortSignal),
 		);
 		expect(mem.files.get("identity/voice.md")).toBe("Updated voice\n");
+
+		completeMerge.mockClear();
+		mem.mutateExternal("identity/voice.md", "Out-of-band manual edit\n");
+		const folderConflictBackId = randomUUID();
+		await handlers.runMergeJob(
+			{
+				jobId: folderConflictBackId,
+				kind: "restore_history",
+				surfaceId,
+				sessionId: null,
+				profileId,
+				sourceKind: "folder",
+				repositoryKey: null,
+				folderRoot: "identity",
+				payload: { snapshotId, applySide: "before", direction: "back", fromSeq: 1, toSeq: 0 },
+			},
+			new AbortController().signal,
+		);
+		expect(completeMerge).toHaveBeenCalledWith(
+			expect.objectContaining({
+				jobId: folderConflictBackId,
+				status: "conflicted",
+				conflictPaths: ["identity/voice.md"],
+			}),
+			expect.any(AbortSignal),
+		);
+		expect(mem.files.get("identity/voice.md")).toBe("Out-of-band manual edit\n");
+
+		completeMerge.mockClear();
+		const sOverlap = await f.startSession(restoredMainSha);
+		const shaOverlap = await sOverlap.commit({ "index.html": "<h1>Manual hotfix</h1>\n" }, "Manual hotfix");
+		await cherryPickChangeUnits(f.job, {
+			repository: f.repository,
+			changes: [{ changeId: randomUUID(), parentSha: restoredMainSha, headSha: shaOverlap, title: "Hotfix" }],
+		});
+		const codeConflictId = randomUUID();
+		await handlers.runMergeJob(
+			{
+				jobId: codeConflictId,
+				kind: "restore_history",
+				surfaceId,
+				sessionId: null,
+				profileId,
+				sourceKind: "code_repo",
+				repositoryKey: "thetaband/website",
+				folderRoot: null,
+				payload: {
+					fromSha: m1.mainAfter,
+					targetSha: m2.mainAfter,
+					title: "Restore Rev 2",
+					direction: "forward",
+					fromSeq: 1,
+					toSeq: 2,
+				},
+			},
+			new AbortController().signal,
+		);
+		expect(completeMerge).toHaveBeenCalledWith(
+			expect.objectContaining({
+				jobId: codeConflictId,
+				status: "conflicted",
+				conflictPaths: ["index.html"],
+			}),
+			expect.any(AbortSignal),
+		);
+		expect(await readFile(join(f.code, "main/index.html"), "utf8")).toBe("<h1>Manual hotfix</h1>\n");
 	}, 20_000);
 });

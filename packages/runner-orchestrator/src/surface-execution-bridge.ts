@@ -20,6 +20,7 @@ import {
 } from "@qorpera/contracts";
 import { type CodeHostJob, CodeHostJobFailure, CodeHostRefusal, undoCodeChange } from "./code-host-jobs.ts";
 import {
+	CodeHostChangeConflict,
 	type CodeHostChangeRange,
 	type EnsureSurfaceStarterRepositoryResult,
 	ensureSurfaceStarterRepository,
@@ -208,7 +209,9 @@ export interface SurfaceExecutionBridgePorts {
 			readonly surfaceId: string;
 			readonly profileId: string;
 			readonly repository: CloudCodingRepository;
+			readonly fromSha?: string;
 			readonly targetSha: string;
+			readonly expectMainSha?: string;
 			readonly title?: string;
 		},
 		signal: AbortSignal,
@@ -709,8 +712,11 @@ export async function undoSurfaceCodeRepoChange(
 export async function restoreSurfaceCodeRepoHistory(
 	codeHostJob: CodeHostJob,
 	input: {
+		readonly jobId?: string;
 		readonly repository: CloudCodingRepository;
+		readonly fromSha?: string;
 		readonly targetSha: string;
+		readonly expectMainSha?: string;
 		readonly title?: string;
 	},
 ): Promise<SurfaceCodeRepoUndoOutcome> {
@@ -719,13 +725,26 @@ export async function restoreSurfaceCodeRepoHistory(
 			await prepareSurfaceRepository(codeHostJob, { repository: input.repository, slug: input.repository.name });
 			const restored = await restoreSurfaceHistoryCommit(codeHostJob, {
 				repository: input.repository,
+				...(input.fromSha ? { fromSha: input.fromSha } : {}),
 				targetSha: input.targetSha,
+				...(input.expectMainSha ? { expectMainSha: input.expectMainSha } : {}),
+				...(input.jobId ? { jobId: input.jobId } : {}),
 				...(input.title ? { title: input.title } : {}),
 			});
 			return { status: "landed", mainBefore: restored.mainBefore, mainAfter: restored.mainAfter };
 		} catch (error) {
 			if (attempt === 0 && error instanceof CodeHostJobFailure && error.code === "CODE_HOST_BASE_MOVED") {
 				continue;
+			}
+			if (
+				error instanceof CodeHostChangeConflict ||
+				(error instanceof CodeHostRefusal && error.code === "CODE_HOST_RESTORE_CONFLICT")
+			) {
+				return {
+					status: "conflicted",
+					conflictPaths: error.paths,
+					errorDetail: formatConflictDetail(error.paths),
+				};
 			}
 			return {
 				status: "failed",
@@ -1675,7 +1694,9 @@ export function createSurfaceExecutionHandlers(ports: SurfaceExecutionBridgePort
 			throw new Error("Code-repository history restore handler is not configured");
 		}
 		const repository = await resolveRepo(job.profileId, job.surfaceId, job.repositoryKey, signal);
+		const fromSha = typeof job.payload.fromSha === "string" ? job.payload.fromSha : undefined;
 		const targetSha = typeof job.payload.targetSha === "string" ? job.payload.targetSha : null;
+		const expectMainSha = typeof job.payload.expectMainSha === "string" ? job.payload.expectMainSha : undefined;
 		const title = typeof job.payload.title === "string" ? job.payload.title : undefined;
 		if (!targetSha) {
 			throw new Error("Code-repository history restore payload is missing targetSha");
@@ -1686,7 +1707,9 @@ export function createSurfaceExecutionHandlers(ports: SurfaceExecutionBridgePort
 				surfaceId: job.surfaceId,
 				profileId: job.profileId,
 				repository,
+				...(fromSha ? { fromSha } : {}),
 				targetSha,
+				...(expectMainSha ? { expectMainSha } : {}),
 				...(title ? { title } : {}),
 			},
 			signal,
@@ -1778,6 +1801,31 @@ export function createSurfaceExecutionHandlers(ports: SurfaceExecutionBridgePort
 				value,
 			}))
 			.sort((left, right) => left.path.localeCompare(right.path));
+
+		const expectedBaseline = new Map<string, string | null>();
+		if (applySide === "before") {
+			if (loadedSnapshot.afterContentSha256) {
+				for (const [rawPath, digest] of Object.entries(loadedSnapshot.afterContentSha256)) {
+					expectedBaseline.set(assertSurfaceFolderPatchPath(rawPath, normalizedRoot), digest ?? null);
+				}
+			}
+			if (loadedSnapshot.filesAfter) {
+				for (const [rawPath, value] of Object.entries(loadedSnapshot.filesAfter)) {
+					const safePath = assertSurfaceFolderPatchPath(rawPath, normalizedRoot);
+					if (!expectedBaseline.has(safePath)) {
+						expectedBaseline.set(safePath, folderValueDigest(value));
+					}
+				}
+			}
+		} else {
+			for (const [rawPath, value] of Object.entries(loadedSnapshot.filesBefore)) {
+				expectedBaseline.set(assertSurfaceFolderPatchPath(rawPath, normalizedRoot), folderValueDigest(value));
+			}
+		}
+		if (restoreEntries.some((entry) => !expectedBaseline.has(entry.path))) {
+			throw new Error(`Folder history snapshot ${snapshotId} is missing baseline digests`);
+		}
+
 		const currentVersioned = await ports.folder.readFilesWithVersions(
 			{
 				profileId: job.profileId,
@@ -1793,6 +1841,25 @@ export function createSurfaceExecutionHandlers(ports: SurfaceExecutionBridgePort
 		if (alreadyAtTarget) {
 			markCommitted();
 			await completeCommittedMerge({ jobId: job.jobId, status: "landed" }, signal);
+			return;
+		}
+		const conflictPaths: string[] = [];
+		for (const entry of restoreEntries) {
+			const currentDigest = folderValueDigest(versionedFileValue(currentVersioned[entry.path]));
+			if (currentDigest !== (expectedBaseline.get(entry.path) ?? null)) {
+				conflictPaths.push(entry.path);
+			}
+		}
+		if (conflictPaths.length > 0) {
+			await completeMerge(
+				{
+					jobId: job.jobId,
+					status: "conflicted",
+					conflictPaths,
+					errorDetail: formatConflictDetail(conflictPaths),
+				},
+				signal,
+			);
 			return;
 		}
 		const operations: SurfaceCompanyFolderCommitOperation[] = restoreEntries.map((entry) =>

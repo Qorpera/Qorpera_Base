@@ -65,6 +65,7 @@ export class SurfaceAgentsWindow {
 	readonly el = h("aside", { class: "surface-agents-window", hidden: true });
 	readonly #store: SurfacesStore;
 	readonly #signal: AbortSignal;
+	readonly #canWrite: (() => boolean) | undefined;
 	readonly #pill = h("button", {
 		type: "button",
 		class: "surface-agents-pill",
@@ -97,9 +98,10 @@ export class SurfaceAgentsWindow {
 	#lastAttentionKey = "";
 	#renderedKey = "";
 
-	constructor(store: SurfacesStore, signal: AbortSignal) {
+	constructor(store: SurfacesStore, signal: AbortSignal, canWrite?: () => boolean) {
 		this.#store = store;
 		this.#signal = signal;
+		this.#canWrite = canWrite;
 		this.el.append(this.#pill, this.#card);
 		this.#pill.addEventListener(
 			"click",
@@ -159,10 +161,13 @@ export class SurfaceAgentsWindow {
 		const state = this.#store.state;
 		const workspace = state.workspaces[surface.id];
 		const sessions = workspace?.activeSessions ?? [];
+		const canReply = this.#store.canStartSessions(surface) && this.#canWrite?.() !== false;
 		const historyBusy = Boolean(state.busy[`history:${surface.id}`] || surface.history?.busy);
+		const historyError = !historyBusy ? surface.history?.lastError?.trim() || null : null;
+		const historyErrorDirection = historyError ? (surface.history?.lastErrorDirection ?? null) : null;
 		const publishBusy = Boolean(state.busy[`publish:${surface.id}`] || surface.publishStatus === "publishing");
 		const publishFailed = surface.publishStatus === "failed";
-		const hasActivity = sessions.length > 0 || historyBusy || publishBusy || publishFailed;
+		const hasActivity = sessions.length > 0 || historyBusy || Boolean(historyError) || publishBusy || publishFailed;
 		if (!hasActivity) {
 			this.el.hidden = true;
 			this.#renderedKey = "";
@@ -180,6 +185,7 @@ export class SurfaceAgentsWindow {
 			.filter((entry) => entry.status === "needs_input" || entry.status === "failed" || entry.status === "replied")
 			.map((entry) => `${entry.session.id}:${entry.status}:${entry.session.updatedAt}`);
 		if (publishFailed) attentionItems.push(`publish-failed:${surface.lastPublishError ?? ""}`);
+		if (historyError) attentionItems.push(`history-failed:${historyErrorDirection ?? ""}:${historyError}`);
 		const attentionKey = attentionItems.join("|");
 		if (attentionKey && attentionKey !== this.#lastAttentionKey) {
 			this.#lastAttentionKey = attentionKey;
@@ -191,7 +197,7 @@ export class SurfaceAgentsWindow {
 		const pillTone =
 			needsInputCount > 0
 				? "is-attention"
-				: failedCount > 0 || publishFailed
+				: failedCount > 0 || publishFailed || Boolean(historyError)
 					? "is-failed"
 					: workingCount > 0 || publishBusy || historyBusy
 						? "is-working"
@@ -203,21 +209,26 @@ export class SurfaceAgentsWindow {
 					: t("{count} agents need reply", { count: needsInputCount })
 				: failedCount > 0 || publishFailed
 					? t("Update failed")
-					: historyBusy
-						? t("Stepping version…")
-						: publishBusy
-							? t("Updating live…")
-							: workingCount > 0
-								? workingCount === 1
-									? t("1 agent working")
-									: t("{count} agents working", { count: workingCount })
-								: repliedCount === 1
-									? t("1 agent reply")
-									: t("{count} agent replies", { count: repliedCount });
+					: historyError
+						? t("History step failed")
+						: historyBusy
+							? t("Stepping version…")
+							: publishBusy
+								? t("Updating live…")
+								: workingCount > 0
+									? workingCount === 1
+										? t("1 agent working")
+										: t("{count} agents working", { count: workingCount })
+									: repliedCount === 1
+										? t("1 agent reply")
+										: t("{count} agent replies", { count: repliedCount });
 
 		const key = JSON.stringify([
 			surface.id,
+			canReply,
 			historyBusy,
+			historyError,
+			historyErrorDirection,
 			publishBusy,
 			publishFailed,
 			surface.lastPublishError ?? null,
@@ -248,23 +259,22 @@ export class SurfaceAgentsWindow {
 			h("span", { class: "surface-agents-pill-label" }, pillText),
 		);
 		this.#headCount.textContent = String(
-			Math.max(sessions.length, publishBusy || publishFailed || historyBusy ? 1 : 0),
+			Math.max(sessions.length, publishBusy || publishFailed || historyBusy || Boolean(historyError) ? 1 : 0),
 		);
 
-		if (historyBusy || publishBusy || publishFailed) {
-			this.#statusStrip.hidden = false;
-			this.#statusStrip.className = `surface-agents-status${publishFailed ? " is-failed" : ""}`;
-			this.#statusStrip.replaceChildren(
-				publishFailed
-					? h(
-							"div",
-							{ class: "surface-agents-status-row" },
-							h(
-								"span",
-								{ class: "surface-agents-status-text" },
-								surface.lastPublishError?.trim() || t("Live update failed."),
-							),
-							h(
+		const statusRows: HTMLElement[] = [];
+		if (publishFailed) {
+			statusRows.push(
+				h(
+					"div",
+					{ class: "surface-agents-status-row" },
+					h(
+						"span",
+						{ class: "surface-agents-status-text" },
+						surface.lastPublishError?.trim() || t("Live update failed."),
+					),
+					canReply
+						? h(
 								"button",
 								{
 									type: "button",
@@ -272,19 +282,50 @@ export class SurfaceAgentsWindow {
 									"data-agents-act": "retry-publish",
 								},
 								t("Retry"),
-							),
-						)
-					: h(
-							"div",
-							{ class: "surface-agents-status-row" },
-							h("span", { class: "surface-state is-running", "aria-hidden": "true" }),
-							h(
-								"span",
-								{ class: "surface-agents-status-text" },
-								historyBusy ? t("Stepping version…") : t("Updating live…"),
-							),
-						),
+							)
+						: null,
+				),
 			);
+		}
+		if (historyError) {
+			statusRows.push(
+				h(
+					"div",
+					{ class: "surface-agents-status-row" },
+					h("span", { class: "surface-agents-status-text" }, historyError),
+					canReply && historyErrorDirection
+						? h(
+								"button",
+								{
+									type: "button",
+									class: "btn btn-small",
+									"data-agents-act": "retry-history",
+									"data-direction": historyErrorDirection,
+								},
+								t("Retry"),
+							)
+						: null,
+				),
+			);
+		}
+		if (statusRows.length === 0 && (historyBusy || publishBusy)) {
+			statusRows.push(
+				h(
+					"div",
+					{ class: "surface-agents-status-row" },
+					h("span", { class: "surface-state is-running", "aria-hidden": "true" }),
+					h(
+						"span",
+						{ class: "surface-agents-status-text" },
+						historyBusy ? t("Stepping version…") : t("Updating live…"),
+					),
+				),
+			);
+		}
+		if (statusRows.length > 0) {
+			this.#statusStrip.hidden = false;
+			this.#statusStrip.className = `surface-agents-status${publishFailed || Boolean(historyError) ? " is-failed" : ""}`;
+			this.#statusStrip.replaceChildren(...statusRows);
 		} else {
 			this.#statusStrip.hidden = true;
 			this.#statusStrip.replaceChildren();
@@ -301,7 +342,6 @@ export class SurfaceAgentsWindow {
 			if (!liveSessionIds.has(draftId)) this.#drafts.delete(draftId);
 		}
 
-		const canReply = this.#store.canStartSessions(surface);
 		this.#list.replaceChildren(
 			...statuses.map(({ session, status }) => {
 				const isWorking = status === "working";
@@ -336,7 +376,7 @@ export class SurfaceAgentsWindow {
 									{
 										type: "button",
 										class: "surface-agent-icon-btn",
-										disabled: isBusy,
+										disabled: !canReply || isBusy,
 										"aria-label": t("Stop agent"),
 										title: t("Stop agent"),
 										"data-agents-act": "stop",
@@ -349,7 +389,7 @@ export class SurfaceAgentsWindow {
 									{
 										type: "button",
 										class: "surface-agent-icon-btn",
-										disabled: isBusy,
+										disabled: !canReply || isBusy,
 										"aria-label": t("Dismiss"),
 										title: t("Dismiss"),
 										"data-agents-act": "dismiss",
@@ -442,11 +482,16 @@ export class SurfaceAgentsWindow {
 			void this.#store.publish(this.#surfaceId);
 			return;
 		}
+		if (act === "retry-history" && this.#surfaceId) {
+			const direction = target.dataset.direction;
+			if (direction === "back" || direction === "forward") {
+				void this.#store.stepHistory(this.#surfaceId, direction);
+			}
+			return;
+		}
 		if (!sessionId) return;
 		if (act === "stop") {
-			void this.#store.stopSessionTurn(sessionId).then((res) => {
-				if (!res) void this.#store.discardSession(sessionId);
-			});
+			void this.#store.stopSessionTurn(sessionId);
 			return;
 		}
 		if (act === "dismiss") {
