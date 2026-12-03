@@ -3,14 +3,20 @@ set local lock_timeout = '3s';
 do $$ begin
 	if to_regclass('public.qorpera_surfaces') is null
 		or to_regclass('public.qorpera_native_host_calls') is null
+		or to_regclass('public.qorpera_company_cofounders') is null
 		or to_regprocedure('public.qorpera_propose_surface(uuid,text,text,text,text,text,text,text,text,text,text,text,text,boolean,boolean,text,text)') is null
 		or to_regprocedure('public.qorpera_surface_remove(uuid,boolean)') is null
 		or to_regprocedure('public.qorpera_surface_ensure_site(uuid)') is null
 		or to_regprocedure('public.qorpera_surface_summary_json(public.qorpera_surfaces)') is null
+		or to_regprocedure('public.qorpera_native_tool_locked_run(jsonb)') is null
+		or to_regprocedure('public.qorpera_assert_wake_work_allowed(uuid)') is null
+		or to_regprocedure('public.qorpera_run_worker(uuid)') is null
+		or to_regprocedure('public.qorpera_ensure_data_surface_on_database_toml()') is null
+		or to_regprocedure('public.qorpera_apply_surface_migration(uuid,text[],jsonb,text[])') is null
 		or to_regprocedure('public.qorpera_record_runtime_observation(uuid,jsonb)') is null then
-		raise exception '20260930958000 requires 20260930875000, 20260930934000 and 20260930947000';
+		raise exception '20260930958000 requires 20260930859000, 20260930875000, 20260930934000 and 20260930947000';
 	end if;
-	if to_regprocedure('public.qorpera_native_surface_archive(uuid,uuid,text)') is not null then
+	if to_regprocedure('public.qorpera_native_surface_archive(jsonb,uuid,text)') is not null then
 		raise exception '20260930958000 is already applied';
 	end if;
 end $$;
@@ -21,6 +27,8 @@ from pg_proc as p
 where p.pronamespace = 'public'::regnamespace
 	and p.oid = any(array[
 		'public.qorpera_propose_surface(uuid,text,text,text,text,text,text,text,text,text,text,text,text,boolean,boolean,text,text)'::regprocedure,
+		'public.qorpera_ensure_data_surface_on_database_toml()'::regprocedure,
+		'public.qorpera_apply_surface_migration(uuid,text[],jsonb,text[])'::regprocedure,
 		'public.qorpera_record_runtime_observation(uuid,jsonb)'::regprocedure
 	]);
 
@@ -50,7 +58,7 @@ declare
 	v_row record;
 begin
 	for v_row in
-		select s.id, s.archetype, s.site_id
+		select s.id, s.archetype, s.source_kind, s.site_id
 		from public.qorpera_surfaces s
 		where s.status = 'proposed'
 		order by s.profile_id, s.id
@@ -59,7 +67,7 @@ begin
 		set status = 'active', updated_at = clock_timestamp()
 		where id = v_row.id and status = 'proposed';
 
-		if v_row.archetype = 'live_build' and v_row.site_id is null then
+		if (v_row.archetype = 'live_build' or v_row.source_kind = 'code_repo') and v_row.site_id is null then
 			perform public.qorpera_surface_ensure_site(v_row.id);
 		end if;
 	end loop;
@@ -95,40 +103,123 @@ select pg_temp.sdca_patch(
 $old$	v_status text := case when coalesce(p_activate_immediately, false) then 'active' else 'proposed' end;$old$,
 $new$	v_status text := 'active';$new$,
 $old$		raise exception 'An interface with this slug was deleted; propose it under another slug' using errcode = '55000';$old$,
-$new$		raise exception 'An interface with this slug was deleted; create it under another slug' using errcode = '55000';$new$
+$new$		raise exception 'An interface with this slug was deleted; create it under another slug' using errcode = '55000';$new$,
+$old$	if v_surface.archetype = 'live_build' and v_surface.status = 'active' and v_surface.site_id is null then$old$,
+$new$	if (v_surface.archetype = 'live_build' or v_surface.source_kind = 'code_repo') and v_surface.status = 'active' and v_surface.site_id is null then$new$
+	]
+);
+
+select pg_temp.sdca_patch(
+	'public.qorpera_ensure_data_surface_on_database_toml()'::regprocedure,
+	array[
+$old$	if not exists (
+		select 1 from public.qorpera_surfaces s
+		where s.profile_id = v_profile_id
+			and s.status in ('active', 'proposed')
+	) then
+		return new;
+	end if;
+	if exists (
+		select 1 from public.qorpera_surfaces s
+		where s.profile_id = v_profile_id
+			and s.slug = 'data'
+			and s.status <> 'proposed'
+	) then
+		return new;
+	end if;
+	insert into public.qorpera_surfaces(
+		profile_id, slug, title, surface_group, archetype, surface_kind,
+		status, icon, source_kind, preview_mode, sort_order, created_by_user_id
+	)
+	values (
+		v_profile_id, 'data', 'Databases', 'operations', 'ops', 'data',
+		'active', 'database', 'native_ops', 'none', 130, null
+	)
+	on conflict (profile_id, slug) do update set
+		status = 'active',
+		updated_at = clock_timestamp()
+	where public.qorpera_surfaces.status = 'proposed'
+		and public.qorpera_surfaces.archetype = 'ops'
+		and public.qorpera_surfaces.surface_kind = 'data'
+		and public.qorpera_surfaces.source_kind = 'native_ops';$old$,
+$new$	if not exists (
+		select 1 from public.qorpera_surfaces s
+		where s.profile_id = v_profile_id
+			and s.status = 'active'
+	) then
+		return new;
+	end if;
+	if exists (
+		select 1 from public.qorpera_surfaces s
+		where s.profile_id = v_profile_id
+			and s.slug = 'data'
+	) then
+		return new;
+	end if;
+	insert into public.qorpera_surfaces(
+		profile_id, slug, title, surface_group, archetype, surface_kind,
+		status, icon, source_kind, preview_mode, sort_order, created_by_user_id
+	)
+	values (
+		v_profile_id, 'data', 'Databases', 'operations', 'ops', 'data',
+		'active', 'database', 'native_ops', 'none', 130, null
+	)
+	on conflict (profile_id, slug) do nothing;$new$
+	]
+);
+
+select pg_temp.sdca_patch(
+	'public.qorpera_apply_surface_migration(uuid,text[],jsonb,text[])'::regprocedure,
+	array[
+$old$		on conflict (profile_id, slug) do update set status = 'active', updated_at = clock_timestamp()
+		where public.qorpera_surfaces.status = 'proposed';$old$,
+$new$		on conflict (profile_id, slug) do nothing;$new$
 	]
 );
 
 create function public.qorpera_native_surface_archive(
-	p_profile_id uuid,
+	p_binding jsonb,
 	p_surface_id uuid default null,
 	p_slug text default null
 )
 returns jsonb
 language plpgsql security definer set search_path = '' as $$
 declare
+	v_run public.qorpera_execution_runs%rowtype;
 	v_slug text := lower(nullif(btrim(coalesce(p_slug, '')), ''));
 	v_surface public.qorpera_surfaces%rowtype;
 begin
+	v_run := public.qorpera_native_tool_locked_run(p_binding);
+	perform public.qorpera_assert_wake_work_allowed(v_run.id);
+	if v_run.staff_agent_id is null
+		or (public.qorpera_run_worker(v_run.id)).id is not null
+		or not exists (
+			select 1 from public.qorpera_company_cofounders as cofounder
+			where cofounder.profile_id = v_run.profile_id
+				and cofounder.staff_agent_id = v_run.staff_agent_id
+		) then
+		raise exception 'Only the Co-Founder can archive interfaces' using errcode = '42501';
+	end if;
+
 	if p_slug is not null and v_slug is null then
 		raise exception 'Surface slug must be non-empty when provided' using errcode = '22023';
 	end if;
-	if p_profile_id is null or (p_surface_id is null and v_slug is null) then
-		raise exception 'Surface archive requires profileId and either surfaceId or slug' using errcode = '22023';
+	if p_surface_id is null and v_slug is null then
+		raise exception 'Surface archive requires surfaceId or slug' using errcode = '22023';
 	end if;
 
 	if p_surface_id is not null and v_slug is not null then
 		select * into v_surface
 		from public.qorpera_surfaces
-		where profile_id = p_profile_id and id = p_surface_id and slug = v_slug;
+		where profile_id = v_run.profile_id and id = p_surface_id and slug = v_slug;
 	elsif p_surface_id is not null then
 		select * into v_surface
 		from public.qorpera_surfaces
-		where profile_id = p_profile_id and id = p_surface_id;
+		where profile_id = v_run.profile_id and id = p_surface_id;
 	else
 		select * into v_surface
 		from public.qorpera_surfaces
-		where profile_id = p_profile_id and slug = v_slug;
+		where profile_id = v_run.profile_id and slug = v_slug;
 	end if;
 
 	if v_surface.id is null then
@@ -139,13 +230,13 @@ begin
 	return public.qorpera_surface_summary_json(v_surface);
 end $$;
 
-revoke all on function public.qorpera_native_surface_archive(uuid, uuid, text)
+revoke all on function public.qorpera_native_surface_archive(jsonb, uuid, text)
 	from public, anon, authenticated, qorpera_secret_broker;
-grant execute on function public.qorpera_native_surface_archive(uuid, uuid, text)
+grant execute on function public.qorpera_native_surface_archive(jsonb, uuid, text)
 	to service_role;
 
 insert into public.qorpera_native_host_calls(name, scope) values
-	('qorpera_native_surface_archive', 'profile')
+	('qorpera_native_surface_archive', 'binding')
 on conflict (name) do nothing;
 
 select pg_temp.sdca_patch(
@@ -165,15 +256,15 @@ begin
 		select distinct pg_get_userbyid(proowner)
 		from pg_proc
 		where oid = any(array[
-			'public.qorpera_native_surface_archive(uuid,uuid,text)'::regprocedure
+			'public.qorpera_native_surface_archive(jsonb,uuid,text)'::regprocedure
 		])
 	loop
 		if v_owner in ('anon', 'authenticated', 'service_role', 'qorpera_secret_broker') then
 			raise exception '20260930958000 function has an API owner: %', v_owner;
 		end if;
-		execute format('grant select on public.qorpera_surfaces to %I', v_owner);
+		execute format('grant select on public.qorpera_surfaces, public.qorpera_company_cofounders to %I', v_owner);
 		execute format(
-			'grant execute on function public.qorpera_surface_remove(uuid, boolean), public.qorpera_surface_summary_json(public.qorpera_surfaces) to %I',
+			'grant execute on function public.qorpera_native_tool_locked_run(jsonb), public.qorpera_assert_wake_work_allowed(uuid), public.qorpera_run_worker(uuid), public.qorpera_surface_remove(uuid, boolean), public.qorpera_surface_summary_json(public.qorpera_surfaces) to %I',
 			v_owner
 		);
 	end loop;

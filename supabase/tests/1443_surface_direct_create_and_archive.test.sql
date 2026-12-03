@@ -1,4 +1,4 @@
--- @fixture 856_folder_company_creation.test.sql until "-- 4. No usable login"
+-- @fixture 924_folder_runtime_base.test.sql until "-- The checks start here"
 
 create function pg_temp.sdca_assert(p_ok boolean, p_msg text)
 returns void language plpgsql as $$
@@ -13,20 +13,37 @@ returns void language sql as $$
 	select set_config('request.jwt.claims', jsonb_build_object('role', 'authenticated', 'sub', p_user_id)::text, true)::text::void
 $$;
 
+set local session_replication_role = replica;
+delete from public.qorpera_company_cofounders where profile_id = '92400000-0000-4000-8000-000000000010';
+insert into public.qorpera_company_cofounders(profile_id, environment_id, staff_agent_id, created_by_user_id, created_at)
+values (
+	'92400000-0000-4000-8000-000000000010',
+	'92400000-0000-4000-8000-000000000020',
+	'92400000-0000-4000-8000-000000000030',
+	'92400000-0000-4000-8000-000000000001',
+	statement_timestamp()
+);
+set local session_replication_role = origin;
+
 do $$
 declare
-	v_claim jsonb := current_setting('qorpera_test.claim')::jsonb;
-	v_owner constant uuid := '85600000-0000-4000-8000-000000000001';
+	v_owner constant uuid := '92400000-0000-4000-8000-000000000001';
 	v_other_owner constant uuid := '14430000-0000-4000-8000-000000000002';
-	v_company_a uuid := (v_claim ->> 'profileId')::uuid;
+	v_company_a constant uuid := '92400000-0000-4000-8000-000000000010';
 	v_company_b constant uuid := '14430000-0000-4000-8000-000000000010';
+	v_alice constant uuid := '92400000-0000-4000-8000-000000000030';
+	v_bob constant uuid := '92400000-0000-4000-8000-000000000031';
+	v_binding jsonb := current_setting('qorpera_test.base_binding')::jsonb;
+	v_run_id uuid := (v_binding ->> 'runId')::uuid;
 	v_studio jsonb;
 	v_webapp jsonb;
+	v_code_studio jsonb;
 	v_both jsonb;
 	v_archived jsonb;
 	v_replacement jsonb;
 	v_studio_id uuid;
 	v_webapp_id uuid;
+	v_code_studio_id uuid;
 	v_both_id uuid;
 	v_other_surface_id uuid;
 	v_ops_id uuid;
@@ -35,6 +52,7 @@ declare
 	v_webapp_session uuid;
 	v_auto_studio uuid;
 	v_auto_ops uuid;
+	v_obs jsonb;
 	v_op text;
 	v_errcode text;
 	v_errmsg text;
@@ -47,20 +65,26 @@ begin
 	);
 
 	perform pg_temp.sdca_assert(
-		has_function_privilege('service_role', 'public.qorpera_native_surface_archive(uuid,uuid,text)', 'EXECUTE')
-		and not has_function_privilege('authenticated', 'public.qorpera_native_surface_archive(uuid,uuid,text)', 'EXECUTE')
-		and not has_function_privilege('anon', 'public.qorpera_native_surface_archive(uuid,uuid,text)', 'EXECUTE')
-		and not has_function_privilege('public', 'public.qorpera_native_surface_archive(uuid,uuid,text)', 'EXECUTE')
-		and not has_function_privilege('qorpera_secret_broker', 'public.qorpera_native_surface_archive(uuid,uuid,text)', 'EXECUTE'),
+		has_function_privilege('service_role', 'public.qorpera_native_surface_archive(jsonb,uuid,text)', 'EXECUTE')
+		and not has_function_privilege('authenticated', 'public.qorpera_native_surface_archive(jsonb,uuid,text)', 'EXECUTE')
+		and not has_function_privilege('anon', 'public.qorpera_native_surface_archive(jsonb,uuid,text)', 'EXECUTE')
+		and not has_function_privilege('public', 'public.qorpera_native_surface_archive(jsonb,uuid,text)', 'EXECUTE')
+		and not has_function_privilege('qorpera_secret_broker', 'public.qorpera_native_surface_archive(jsonb,uuid,text)', 'EXECUTE'),
 		'qorpera_native_surface_archive is service_role only'
 	);
 
 	perform pg_temp.sdca_assert(
 		exists (
 			select 1 from public.qorpera_native_host_calls
-			where name = 'qorpera_native_surface_archive' and scope = 'profile'
+			where name = 'qorpera_native_surface_archive' and scope = 'binding'
 		),
-		'qorpera_native_surface_archive is registered in qorpera_native_host_calls with profile scope'
+		'qorpera_native_surface_archive is registered in qorpera_native_host_calls with binding scope'
+	);
+
+	perform pg_temp.sdca_assert(
+		position('''proposed''' in pg_get_functiondef('public.qorpera_ensure_data_surface_on_database_toml()'::regprocedure)) = 0
+		and position('''proposed''' in pg_get_functiondef('public.qorpera_apply_surface_migration(uuid,text[],jsonb,text[])'::regprocedure)) = 0,
+		'dead proposed checks are removed from data surface trigger and surface migration'
 	);
 
 	begin
@@ -112,6 +136,10 @@ begin
 		v_company_a, 'server-analytics-app', 'Server Analytics', 'products', 'live_build', 'code_repo',
 		'figure:bars', null, null, 'static_site', 'Live analytics app', 'web_app', null, false, false
 	);
+	v_code_studio := public.qorpera_native_surface_propose(
+		v_company_a, 'code-studio-site', 'Code Studio', 'products', 'studio', 'code_repo',
+		'figure:page', 'surfaces/code-studio-site', null, 'static_site', 'Code-backed studio', 'custom', null, false, false
+	);
 	v_both := public.qorpera_propose_surface(
 		v_company_a, 'temp-board', 'Temp Board', 'products', 'studio', 'folder',
 		'figure:board', null, null, 'studio_overlay', 'Temporary board', 'custom', null, false, false
@@ -124,16 +152,19 @@ begin
 
 	v_studio_id := (v_studio ->> 'id')::uuid;
 	v_webapp_id := (v_webapp ->> 'id')::uuid;
+	v_code_studio_id := (v_code_studio ->> 'id')::uuid;
 	v_both_id := (v_both ->> 'id')::uuid;
 
 	perform pg_temp.sdca_assert(
 		v_studio ->> 'status' = 'active'
 		and v_webapp ->> 'status' = 'active'
+		and v_code_studio ->> 'status' = 'active'
 		and v_both ->> 'status' = 'active'
 		and nullif(v_webapp ->> 'siteSlug', '') is not null
 		and nullif(v_webapp ->> 'liveUrl', '') is not null
-		and (select site_id from public.qorpera_surfaces where id = v_webapp_id) is not null,
-		'native_surface_propose and propose_surface always create active surfaces and provision live_build sites immediately'
+		and (select site_id from public.qorpera_surfaces where id = v_webapp_id) is not null
+		and (select site_id from public.qorpera_surfaces where id = v_code_studio_id) is not null,
+		'native_surface_propose and propose_surface always create active surfaces and provision live_build/code_repo sites immediately'
 	);
 
 	select site_id into strict v_site_id from public.qorpera_surfaces where id = v_webapp_id;
@@ -151,10 +182,64 @@ begin
 	) ->> 'id')::uuid;
 	reset role;
 
+	set local session_replication_role = replica;
+	update public.qorpera_company_cofounders set staff_agent_id = v_bob where profile_id = v_company_a;
+	set local session_replication_role = origin;
+
 	perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
 	set local role service_role;
+	begin
+		perform public.qorpera_native_surface_archive(v_binding, v_studio_id, null);
+		perform pg_temp.sdca_assert(false, 'employee run must not archive surfaces');
+	exception when others then
+		get stacked diagnostics v_errcode = returned_sqlstate, v_errmsg = message_text;
+		perform pg_temp.sdca_assert(
+			v_errcode = '42501' and v_errmsg = 'Only the Co-Founder can archive interfaces',
+			'expected 42501 for employee run, got ' || v_errcode || ': ' || v_errmsg
+		);
+	end;
+	reset role;
 
-	v_archived := public.qorpera_native_surface_archive(v_company_a, null, '  Server-Analytics  ');
+	perform pg_temp.sdca_assert(
+		(select status from public.qorpera_surfaces where id = v_studio_id) = 'active',
+		'refused employee archive leaves surface active'
+	);
+
+	set local session_replication_role = replica;
+	update public.qorpera_company_cofounders set staff_agent_id = v_alice where profile_id = v_company_a;
+	insert into public.qorpera_agent_sends(
+		event_id, run_id, session_id, assignment_id, idempotency_key, phase, text_sha256, body_sha256
+	)
+	values (
+		'14430000-0000-4000-8000-0000000000f1',
+		v_run_id,
+		(select session_id from public.qorpera_execution_runs where id = v_run_id),
+		(v_binding ->> 'assignmentId')::uuid,
+		'sdca-final-check',
+		'final',
+		repeat('a', 64),
+		repeat('b', 64)
+	);
+	set local session_replication_role = origin;
+
+	perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
+	set local role service_role;
+	begin
+		perform public.qorpera_native_surface_archive(v_binding, v_studio_id, null);
+		perform pg_temp.sdca_assert(false, 'run after final send must refuse surface archive');
+	exception when others then
+		get stacked diagnostics v_errcode = returned_sqlstate, v_errmsg = message_text;
+		perform pg_temp.sdca_assert(
+			v_errcode = '55000' and v_errmsg = 'Wake public output is already final',
+			'expected 55000 from qorpera_assert_wake_work_allowed, got ' || v_errcode || ': ' || v_errmsg
+		);
+	end;
+	reset role;
+	delete from public.qorpera_agent_sends where event_id = '14430000-0000-4000-8000-0000000000f1';
+
+	perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
+	set local role service_role;
+	v_archived := public.qorpera_native_surface_archive(v_binding, null, '  Server-Analytics  ');
 	reset role;
 	perform pg_temp.sdca_assert(
 		v_archived ->> 'id' = v_studio_id::text
@@ -170,7 +255,7 @@ begin
 	);
 
 	set local role service_role;
-	v_archived := public.qorpera_native_surface_archive(v_company_a, v_webapp_id, null);
+	v_archived := public.qorpera_native_surface_archive(v_binding, v_webapp_id, null);
 	reset role;
 	perform pg_temp.sdca_assert(
 		v_archived ->> 'id' = v_webapp_id::text
@@ -181,20 +266,20 @@ begin
 	);
 
 	set local role service_role;
-	v_archived := public.qorpera_native_surface_archive(v_company_a, v_webapp_id, null);
+	v_archived := public.qorpera_native_surface_archive(v_binding, v_webapp_id, null);
 	perform pg_temp.sdca_assert(
 		v_archived ->> 'status' = 'archived',
 		'archiving an already-archived surface is idempotent'
 	);
 
-	v_archived := public.qorpera_native_surface_archive(v_company_a, v_both_id, 'temp-board');
+	v_archived := public.qorpera_native_surface_archive(v_binding, v_both_id, 'temp-board');
 	perform pg_temp.sdca_assert(
 		v_archived ->> 'id' = v_both_id::text and v_archived ->> 'status' = 'archived',
 		'archiving with matching id and slug succeeds'
 	);
 
 	begin
-		perform public.qorpera_native_surface_archive(v_company_a, v_both_id, 'wrong-slug');
+		perform public.qorpera_native_surface_archive(v_binding, v_both_id, 'wrong-slug');
 		perform pg_temp.sdca_assert(false, 'mismatched id and slug must fail');
 	exception when others then
 		get stacked diagnostics v_errcode = returned_sqlstate;
@@ -202,7 +287,7 @@ begin
 	end;
 
 	begin
-		perform public.qorpera_native_surface_archive(v_company_a, v_other_surface_id, null);
+		perform public.qorpera_native_surface_archive(v_binding, v_other_surface_id, null);
 		perform pg_temp.sdca_assert(false, 'cross-company archive must fail');
 	exception when others then
 		get stacked diagnostics v_errcode = returned_sqlstate;
@@ -210,7 +295,7 @@ begin
 	end;
 
 	begin
-		perform public.qorpera_native_surface_archive(v_company_a, null, null);
+		perform public.qorpera_native_surface_archive(v_binding, null, null);
 		perform pg_temp.sdca_assert(false, 'missing id and slug must fail');
 	exception when others then
 		get stacked diagnostics v_errcode = returned_sqlstate;
@@ -218,7 +303,7 @@ begin
 	end;
 
 	begin
-		perform public.qorpera_native_surface_archive(v_company_a, v_both_id, '   ');
+		perform public.qorpera_native_surface_archive(v_binding, v_both_id, '   ');
 		perform pg_temp.sdca_assert(false, 'blank slug must fail');
 	exception when others then
 		get stacked diagnostics v_errcode = returned_sqlstate;
@@ -226,7 +311,7 @@ begin
 	end;
 
 	begin
-		perform public.qorpera_native_surface_archive(v_company_a, v_ops_id, null);
+		perform public.qorpera_native_surface_archive(v_binding, v_ops_id, null);
 		perform pg_temp.sdca_assert(false, 'built-in ops surface must not be archived');
 	exception when others then
 		get stacked diagnostics v_errcode = returned_sqlstate, v_errmsg = message_text;
@@ -243,7 +328,6 @@ begin
 	);
 
 	set local role service_role;
-
 	begin
 		perform public.qorpera_native_surface_propose(
 			v_company_a, 'server-analytics', 'Server Analytics Again', 'products', 'live_build', 'code_repo'
@@ -266,42 +350,37 @@ begin
 	);
 
 	foreach v_op in array array['create_surface', 'archive_surface', 'propose_surface'] loop
-		begin
-			perform public.qorpera_record_runtime_observation(extensions.gen_random_uuid(), jsonb_build_object(
-				'schema', 'qorpera.runtime-observation/v1',
-				'attemptId', extensions.gen_random_uuid(),
-				'parentAttemptId', null,
-				'assignmentId', null,
-				'phase', 'finish',
-				'operation', v_op,
-				'logicalOperationSha256', repeat('a', 64),
-				'observedAt', '2026-12-03T10:00:00.000Z',
-				'durationMs', 10,
-				'status', 'succeeded',
-				'errorCategory', null,
-				'receiptId', null,
-				'readId', null,
-				'inputBytes', null,
-				'outputBytes', null,
-				'inputTokens', null,
-				'outputTokens', null,
-				'cachedInputTokens', null,
-				'cacheWriteInputTokens', null,
-				'reasoningOutputTokens', null,
-				'totalTokens', null
-			));
-			perform pg_temp.sdca_assert(false, 'synthetic run id must reach run lookup for ' || v_op);
-		exception when others then
-			get stacked diagnostics v_errcode = returned_sqlstate, v_errmsg = message_text;
-			perform pg_temp.sdca_assert(
-				v_errcode = '42501' and v_errmsg = 'Runtime observation run is unavailable',
-				'observation vocabulary must admit ' || v_op || ', got ' || v_errcode || ': ' || v_errmsg
-			);
-		end;
+		v_obs := public.qorpera_record_runtime_observation(v_run_id, jsonb_build_object(
+			'schema', 'qorpera.runtime-observation/v1',
+			'attemptId', extensions.gen_random_uuid(),
+			'parentAttemptId', null,
+			'assignmentId', null,
+			'phase', 'finish',
+			'operation', v_op,
+			'logicalOperationSha256', repeat('a', 64),
+			'observedAt', '2026-12-03T10:00:00.000Z',
+			'durationMs', 10,
+			'status', 'succeeded',
+			'errorCategory', null,
+			'receiptId', null,
+			'readId', null,
+			'inputBytes', null,
+			'outputBytes', null,
+			'inputTokens', null,
+			'outputTokens', null,
+			'cachedInputTokens', null,
+			'cacheWriteInputTokens', null,
+			'reasoningOutputTokens', null,
+			'totalTokens', null
+		));
+		perform pg_temp.sdca_assert(
+			v_obs ->> 'schema' = 'qorpera.runtime-observation-receipt/v1',
+			'observation vocabulary must admit ' || v_op || ': ' || v_obs::text
+		);
 	end loop;
 
 	begin
-		perform public.qorpera_record_runtime_observation(extensions.gen_random_uuid(), jsonb_build_object(
+		perform public.qorpera_record_runtime_observation(v_run_id, jsonb_build_object(
 			'schema', 'qorpera.runtime-observation/v1',
 			'attemptId', extensions.gen_random_uuid(),
 			'parentAttemptId', null,

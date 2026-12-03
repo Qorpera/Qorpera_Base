@@ -1882,7 +1882,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 													createCreateSurfaceTool(this.#surfaceTools),
 													...(context.agentKind === "cofounder" && this.#surfaceTools.archiveSurface
 														? [
-																createArchiveSurfaceTool({
+																createArchiveSurfaceTool(binding, {
 																	archiveSurface: this.#surfaceTools.archiveSurface,
 																}),
 															]

@@ -82,6 +82,7 @@ import {
 } from "@qorpera/contracts";
 import { withAbortScopes } from "./abort-scope.ts";
 import type { CloudCompanyPathControl } from "./cloud-company-path-gateway.ts";
+import { type CloudNativeToolBinding, parseCloudNativeToolBinding } from "./cloud-native-tool-authority.ts";
 import {
 	type CloudNativeTool,
 	CloudToolArgumentRefusal,
@@ -339,7 +340,7 @@ export interface CloudSurfaceToolsPort {
 		context: CloudToolContext,
 	): Promise<{ readonly id: string; readonly slug: string; readonly status: "active" }>;
 	archiveSurface?(
-		companyId: string,
+		binding: CloudNativeToolBinding,
 		request: ArchiveSurfaceRequest,
 		context: CloudToolContext,
 	): Promise<{ readonly id: string; readonly slug: string; readonly status: "archived" }>;
@@ -888,11 +889,12 @@ export function createControlPlaneSurfaceToolsPort(
 			};
 		},
 
-		async archiveSurface(companyId, request, context) {
+		async archiveSurface(binding, request, context) {
+			const admitted = parseCloudNativeToolBinding(binding);
 			const response = await rpc(
 				"qorpera_native_surface_archive",
 				{
-					p_profile_id: companyId,
+					p_binding: admitted as unknown as JsonValue,
 					p_surface_id: request.surfaceId ?? null,
 					p_slug: request.slug ?? null,
 				},
@@ -1497,9 +1499,13 @@ export function createCreateSurfaceTool(port: Pick<CloudSurfaceToolsPort, "creat
 	};
 }
 
-export function createArchiveSurfaceTool(port: {
-	archiveSurface: NonNullable<CloudSurfaceToolsPort["archiveSurface"]>;
-}): CloudNativeTool {
+export function createArchiveSurfaceTool(
+	binding: CloudNativeToolBinding,
+	port: {
+		archiveSurface: NonNullable<CloudSurfaceToolsPort["archiveSurface"]>;
+	},
+): CloudNativeTool {
+	const admitted = parseCloudNativeToolBinding(binding);
 	return {
 		name: "archive_surface",
 		source: "runtime",
@@ -1547,10 +1553,14 @@ export function createArchiveSurfaceTool(port: {
 			};
 		},
 		async execute(argumentsValue: JsonValue, context: CloudToolContext) {
+			if (context.runId !== admitted.runId) {
+				throw new Error("Surface archive tool binding differs");
+			}
+			context.signal.throwIfAborted();
 			const parsed = argumentsValue as unknown as ArchiveSurfaceRequest;
 			let result: { readonly id: string; readonly slug: string; readonly status: "archived" };
 			try {
-				result = await port.archiveSurface(context.companyId, parsed, context);
+				result = await port.archiveSurface(admitted, parsed, context);
 			} catch (error) {
 				relayControlRefusal(error);
 			}

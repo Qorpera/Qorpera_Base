@@ -545,7 +545,6 @@ export function cloudActionEffect(
 			return "internal";
 		case "propose_surface":
 		case "create_surface":
-		case "archive_surface":
 		case "start_surface_session":
 		case "steer_surface_session":
 		case "manage_surface_automation":
@@ -557,6 +556,8 @@ export function cloudActionEffect(
 		case "compose_surface_layout":
 		case "stage_surface_artifact":
 			return "internal";
+		case "archive_surface":
+			return "destructive";
 		default:
 			return "external";
 	}
@@ -1363,6 +1364,14 @@ export function describeCloudAction(
 		add(
 			"effect",
 			"Its link stops working. A website's published copy is deleted, and its files stay in the company folder; an app link keeps its password for its next share, and the app keeps running on its machine",
+		);
+	} else if (tool.name === "archive_surface") {
+		title = "Archive an interface";
+		target = text(args.slug) || text(args.surfaceId) || null;
+		if (args.slug && args.surfaceId) add("surface id", args.surfaceId);
+		add(
+			"effect",
+			"Removes the interface from the sidebar permanently, discards its open sessions and staged changes, deletes its scheduled agents, and takes any published site offline",
 		);
 	} else if (tool.name === "manage_site") {
 		target = text(args.slug) || null;
