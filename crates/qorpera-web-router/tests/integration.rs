@@ -3863,9 +3863,9 @@ async fn own_host_member_session_rewrites_framing_headers_for_live_server_apps()
 
     let dir = tempdir().unwrap();
     let blobs = Arc::new(BlobStore::new(dir.path().to_path_buf(), 8 * 1024 * 1024, 8 * 1024 * 1024));
-    let static_html = b"<!doctype html><html><body><h1>Static</h1></body></html>";
-    let static_sha = sha256_hex(static_html);
-    blobs.put_verified(&static_sha, static_html).unwrap();
+    let static_html = Bytes::from("<!doctype html><html><body><h1>Static</h1></body></html>");
+    let static_sha = sha256_hex(&static_html);
+    blobs.put(&static_sha, static_html.clone(), true).await.unwrap();
     let mut static_files = HashMap::new();
     static_files.insert(
         "index.html".to_string(),
