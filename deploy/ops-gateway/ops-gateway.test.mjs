@@ -1,0 +1,839 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createHash, generateKeyPairSync, randomBytes, sign } from "node:crypto";
+import { EventEmitter } from "node:events";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { PassThrough } from "node:stream";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { runViaGateway } from "../../scripts/run-on-node.mjs";
+import { runCli } from "./cli.mjs";
+import {
+	loadConfigFile,
+	OPS_GATEWAY_CONFIG_SCHEMA,
+	resolveFileOrCredentialPath,
+	validateConfig,
+} from "./config.mjs";
+import { redactSensitiveOutput, validateReadOnlySql, verifyPinnedCaFile } from "./fleet.mjs";
+import { runQopsCli } from "./qops.mjs";
+import { createOpsGatewayApp } from "./server.mjs";
+import { decodeCbor, verifyAuthenticationResponse, verifyRegistrationResponse } from "./webauthn.mjs";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const EXAMPLE_CONFIG = join(HERE, "config.example.json");
+const FAKE_SHA = "a".repeat(64);
+
+function encodeCborUint(major, value) {
+	const prefix = major << 5;
+	if (value < 24) return Buffer.from([prefix | value]);
+	if (value < 256) return Buffer.from([prefix | 24, value]);
+	if (value < 65536) {
+		const b = Buffer.alloc(3);
+		b[0] = prefix | 25;
+		b.writeUInt16BE(value, 1);
+		return b;
+	}
+	const b = Buffer.alloc(5);
+	b[0] = prefix | 26;
+	b.writeUInt32BE(value, 1);
+	return b;
+}
+
+function encodeCbor(value) {
+	if (typeof value === "number") {
+		if (value >= 0) return encodeCborUint(0, value);
+		return encodeCborUint(1, -1 - value);
+	}
+	if (Buffer.isBuffer(value)) {
+		return Buffer.concat([encodeCborUint(2, value.length), value]);
+	}
+	if (typeof value === "string") {
+		const bytes = Buffer.from(value, "utf8");
+		return Buffer.concat([encodeCborUint(3, bytes.length), bytes]);
+	}
+	if (Array.isArray(value)) {
+		return Buffer.concat([encodeCborUint(4, value.length), ...value.map(encodeCbor)]);
+	}
+	if (value instanceof Map) {
+		const parts = [encodeCborUint(5, value.size)];
+		for (const [k, v] of value.entries()) {
+			parts.push(encodeCbor(k), encodeCbor(v));
+		}
+		return Buffer.concat(parts);
+	}
+	throw new Error(`Unsupported test CBOR value: ${typeof value}`);
+}
+
+function makePasskeyFixture(type = "es256") {
+	if (type === "es256") {
+		const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+		const jwk = publicKey.export({ format: "jwk" });
+		const x = Buffer.from(jwk.x, "base64url");
+		const y = Buffer.from(jwk.y, "base64url");
+		const cose = new Map([
+			[1, 2],
+			[3, -7],
+			[-1, 1],
+			[-2, x],
+			[-3, y],
+		]);
+		return {
+			type,
+			alg: -7,
+			credentialId: randomBytes(16),
+			privateKey,
+			coseBytes: encodeCbor(cose),
+		};
+	}
+	const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+	const jwk = publicKey.export({ format: "jwk" });
+	const x = Buffer.from(jwk.x, "base64url");
+	const cose = new Map([
+		[1, 1],
+		[3, -8],
+		[-1, 6],
+		[-2, x],
+	]);
+	return {
+		type,
+		alg: -8,
+		credentialId: randomBytes(16),
+		privateKey,
+		coseBytes: encodeCbor(cose),
+	};
+}
+
+function buildRegistrationPayload(fixture, { challenge, origin, rpId, flags = 0x45, signCount = 1, crossOrigin = false }) {
+	const rpIdHash = createHash("sha256").update(rpId, "utf8").digest();
+	const header = Buffer.alloc(37);
+	rpIdHash.copy(header, 0);
+	header[32] = flags;
+	header.writeUInt32BE(signCount, 33);
+	const aaguid = Buffer.alloc(16, 0);
+	const idLen = Buffer.alloc(2);
+	idLen.writeUInt16BE(fixture.credentialId.length, 0);
+	const authData = Buffer.concat([header, aaguid, idLen, fixture.credentialId, fixture.coseBytes]);
+	const attestation = encodeCbor(
+		new Map([
+			["fmt", "none"],
+			["attStmt", new Map()],
+			["authData", authData],
+		]),
+	);
+	const clientData = Buffer.from(
+		JSON.stringify({ type: "webauthn.create", challenge, origin, crossOrigin }),
+		"utf8",
+	);
+	return {
+		clientDataJSON: clientData.toString("base64url"),
+		attestationObject: attestation.toString("base64url"),
+		transports: ["internal"],
+	};
+}
+
+function buildAuthPayload(fixture, { challenge, origin, rpId, flags = 0x05, signCount = 2 }) {
+	const rpIdHash = createHash("sha256").update(rpId, "utf8").digest();
+	const authData = Buffer.alloc(37);
+	rpIdHash.copy(authData, 0);
+	authData[32] = flags;
+	authData.writeUInt32BE(signCount, 33);
+	const clientData = Buffer.from(
+		JSON.stringify({ type: "webauthn.get", challenge, origin, crossOrigin: false }),
+		"utf8",
+	);
+	const signedData = Buffer.concat([authData, createHash("sha256").update(clientData).digest()]);
+	const signature = sign(fixture.alg === -8 ? null : "sha256", signedData, fixture.privateKey);
+	return {
+		credentialId: fixture.credentialId.toString("base64url"),
+		response: {
+			clientDataJSON: clientData.toString("base64url"),
+			authenticatorData: authData.toString("base64url"),
+			signature: signature.toString("base64url"),
+		},
+	};
+}
+
+function createFakeSshStream(lines) {
+	const child = new EventEmitter();
+	child.stdout = new PassThrough();
+	child.stderr = new PassThrough();
+	child.kill = () => {
+		child.stdout.end();
+		child.emit("close", 0);
+	};
+	setImmediate(() => {
+		for (const line of lines) child.stdout.write(`${line}\n`);
+		child.stdout.end();
+		child.emit("close", 0);
+	});
+	return child;
+}
+
+function makeTestConfig(tempDir, extra = {}) {
+	return validateConfig(
+		{
+			schema: OPS_GATEWAY_CONFIG_SCHEMA,
+			listen: { host: "127.0.0.1", port: 0 },
+			publicOrigin: "http://127.0.0.1:8890",
+			allowedOrigins: ["https://app.qorpera.com"],
+			stateDir: join(tempDir, "state"),
+			owner: { id: "owner-jonas", name: "jonas@qorpera.com", displayName: "Jonas" },
+			nodes: {
+				node01: {
+					label: "company41-node-01",
+					host: "100.75.4.70",
+					sshUser: "company41-admin",
+					sshKeyFile: "/tmp/unused-key",
+					knownHostsFile: "/tmp/unused-kh",
+				},
+				node02: {
+					label: "company41-node-02",
+					host: "100.80.160.64",
+					sshUser: "company41-admin",
+					sshKeyFile: "/tmp/unused-key",
+					knownHostsFile: "/tmp/unused-kh",
+				},
+			},
+			databases: {
+				"db-primary": {
+					host: "db-primary.qorpera.internal",
+					port: 5432,
+					database: "postgres",
+					user: "qorpera_ops_readonly",
+					passwordFile: "/tmp/unused-pw",
+					caFile: "/tmp/unused-ca",
+					caSha256: FAKE_SHA,
+				},
+			},
+			...extra,
+		},
+		{ allowLoopbackHttp: true },
+	);
+}
+
+test("config.example.json validates cleanly and bad configs are rejected", () => {
+	const loaded = loadConfigFile(EXAMPLE_CONFIG);
+	assert.equal(loaded.publicOrigin, "https://ops.qorpera.com");
+	assert.deepEqual(Object.keys(loaded.nodes).sort(), ["node01", "node02"]);
+	assert.deepEqual(Object.keys(loaded.databases).sort(), ["data-primary", "db-primary"]);
+
+	assert.throws(() => validateConfig({ schema: "wrong" }), /config\.schema/);
+	assert.throws(
+		() =>
+			validateConfig({
+				schema: OPS_GATEWAY_CONFIG_SCHEMA,
+				publicOrigin: "http://ops.qorpera.com",
+				stateDir: "/tmp/x",
+			}),
+		/must use https/,
+	);
+	assert.throws(
+		() =>
+			validateConfig({
+				schema: OPS_GATEWAY_CONFIG_SCHEMA,
+				publicOrigin: "https://ops.qorpera.com/",
+				stateDir: "/tmp/x",
+			}),
+		/normalized without a trailing slash/,
+	);
+	assert.throws(
+		() =>
+			validateConfig({
+				schema: OPS_GATEWAY_CONFIG_SCHEMA,
+				publicOrigin: "https://ops.qorpera.com",
+				allowedOrigins: ["*"],
+				stateDir: "/tmp/x",
+			}),
+		/valid URL/,
+	);
+	assert.throws(
+		() =>
+			validateConfig({
+				schema: OPS_GATEWAY_CONFIG_SCHEMA,
+				publicOrigin: "https://ops.qorpera.com",
+				stateDir: "relative/state",
+			}),
+		/absolute path/,
+	);
+
+	assert.equal(
+		resolveFileOrCredentialPath("credential:db-pass", "test", { CREDENTIALS_DIRECTORY: "/run/creds" }),
+		"/run/creds/db-pass",
+	);
+	assert.throws(() => resolveFileOrCredentialPath("credential:../escape", "test", { CREDENTIALS_DIRECTORY: "/run/creds" }), /invalid credential name/);
+	assert.throws(() => resolveFileOrCredentialPath("credential:db-pass", "test", {}), /CREDENTIALS_DIRECTORY/);
+});
+
+test("WebAuthn CBOR decoder and ES256/Ed25519 passkey verification enforce all security checks", () => {
+	const sampleMap = new Map([
+		["a", 1],
+		["b", -7],
+		["c", Buffer.from([1, 2, 3])],
+	]);
+	const decoded = decodeCbor(encodeCbor(sampleMap));
+	assert.equal(decoded.get("a"), 1);
+	assert.equal(decoded.get("b"), -7);
+	assert.deepEqual(decoded.get("c"), Buffer.from([1, 2, 3]));
+	assert.throws(() => decodeCbor(Buffer.concat([encodeCbor(1), Buffer.from([0])])), /Trailing bytes/);
+
+	for (const kind of ["es256", "ed25519"]) {
+		const fixture = makePasskeyFixture(kind);
+		const regChallenge = randomBytes(32).toString("base64url");
+		const regResp = buildRegistrationPayload(fixture, {
+			challenge: regChallenge,
+			origin: "https://ops.qorpera.com",
+			rpId: "ops.qorpera.com",
+		});
+		const enrolled = verifyRegistrationResponse({
+			response: regResp,
+			expectedChallenge: regChallenge,
+			expectedOrigins: ["https://ops.qorpera.com"],
+			expectedRpId: "ops.qorpera.com",
+		});
+		assert.equal(enrolled.algorithm, fixture.alg);
+
+		const authChallenge = randomBytes(32).toString("base64url");
+		const authPayload = buildAuthPayload(fixture, {
+			challenge: authChallenge,
+			origin: "https://ops.qorpera.com",
+			rpId: "ops.qorpera.com",
+			signCount: 2,
+		});
+		const authResult = verifyAuthenticationResponse({
+			response: authPayload.response,
+			credential: enrolled,
+			expectedChallenge: authChallenge,
+			expectedOrigins: ["https://ops.qorpera.com"],
+			expectedRpId: "ops.qorpera.com",
+		});
+		assert.equal(authResult.newSignCount, 2);
+
+		assert.throws(
+			() =>
+				verifyAuthenticationResponse({
+					response: authPayload.response,
+					credential: { ...enrolled, signCount: 2 },
+					expectedChallenge: authChallenge,
+					expectedOrigins: ["https://ops.qorpera.com"],
+					expectedRpId: "ops.qorpera.com",
+				}),
+			/signCount did not advance/,
+		);
+		assert.throws(
+			() =>
+				verifyAuthenticationResponse({
+					response: authPayload.response,
+					credential: enrolled,
+					expectedChallenge: authChallenge,
+					expectedOrigins: ["https://evil.example"],
+					expectedRpId: "ops.qorpera.com",
+				}),
+			/origin not allowed/,
+		);
+		assert.throws(
+			() =>
+				verifyAuthenticationResponse({
+					response: authPayload.response,
+					credential: enrolled,
+					expectedChallenge: authChallenge,
+					expectedOrigins: ["https://ops.qorpera.com"],
+					expectedRpId: "other.example",
+				}),
+			/rpIdHash mismatch/,
+		);
+		const noUv = buildAuthPayload(fixture, {
+			challenge: authChallenge,
+			origin: "https://ops.qorpera.com",
+			rpId: "ops.qorpera.com",
+			flags: 0x01,
+			signCount: 3,
+		});
+		assert.throws(
+			() =>
+				verifyAuthenticationResponse({
+					response: noUv.response,
+					credential: enrolled,
+					expectedChallenge: authChallenge,
+					expectedOrigins: ["https://ops.qorpera.com"],
+					expectedRpId: "ops.qorpera.com",
+				}),
+			/User verification flag/,
+		);
+	}
+});
+
+test("read-only SQL validator, CA pinning and output redaction block unsafe inputs", () => {
+	assert.equal(validateReadOnlySql("select 1;"), "select 1");
+	assert.equal(validateReadOnlySql("WITH x AS (SELECT 'delete from users; drop table t' AS txt) SELECT * FROM x"), "WITH x AS (SELECT 'delete from users; drop table t' AS txt) SELECT * FROM x");
+	assert.equal(validateReadOnlySql("EXPLAIN SELECT now()"), "EXPLAIN SELECT now()");
+	assert.equal(validateReadOnlySql("SHOW server_version"), "SHOW server_version");
+
+	for (const bad of [
+		"DELETE FROM public.qorpera_profiles",
+		"UPDATE public.qorpera_profiles SET name = 'x'",
+		"INSERT INTO t VALUES (1)",
+		"SELECT 1; DROP TABLE t",
+		"EXPLAIN ANALYZE SELECT 1",
+		"WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d",
+		"DO $$ begin perform 1; end $$",
+		"SET statement_timeout = 0",
+		"SELECT 'unterminated",
+	]) {
+		assert.throws(() => validateReadOnlySql(bad), /allowed|Disallowed|statement|Unterminated/i, bad);
+	}
+
+	const redacted = redactSensitiveOutput(
+		"Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.secret postgres://admin:supersecret@db:5432/postgres token=abcdef123456 qops_12345678_" +
+			"a".repeat(48),
+	);
+	assert.ok(!redacted.includes("supersecret"));
+	assert.ok(!redacted.includes("eyJhbGciOiJIUzI1NiJ9"));
+	assert.ok(!redacted.includes("abcdef123456"));
+	assert.ok(!redacted.includes("qops_12345678_"));
+
+	const tempDir = mkdtempSync(join(tmpdir(), "qops-ca-"));
+	try {
+		const pem = "-----BEGIN CERTIFICATE-----\nMIIBFAKECERTDATA==\n-----END CERTIFICATE-----\n";
+		const caPath = join(tempDir, "ca.crt");
+		writeFileSync(caPath, pem);
+		const sha = createHash("sha256").update(pem).digest("hex");
+		assert.equal(verifyPinnedCaFile(caPath, sha), sha);
+		assert.throws(() => verifyPinnedCaFile(caPath, "0".repeat(64)), /does not match pinned/);
+	} finally {
+		rmSync(tempDir, { recursive: true, force: true });
+	}
+});
+
+test("end-to-end gateway: passkey enrollment, recovery codes, CORS/CSRF, scoped tokens, fleet/DB reads, test runs, qops and run-on-node", async () => {
+	const tempDir = mkdtempSync(join(tmpdir(), "qops-e2e-"));
+	const repoDir = join(tempDir, "repo");
+	const mirrorDir = join(tempDir, "mirror.git");
+	execFileSync("git", ["init", "-q", "-b", "master", repoDir]);
+	execFileSync("git", ["-C", repoDir, "config", "user.email", "test@qorpera.com"]);
+	execFileSync("git", ["-C", repoDir, "config", "user.name", "Test"]);
+	writeFileSync(join(repoDir, "README.md"), "hello\n");
+	writeFileSync(join(repoDir, "app.mjs"), "export const v = 1;\n");
+	execFileSync("git", ["-C", repoDir, "add", "README.md", "app.mjs"]);
+	execFileSync("git", ["-C", repoDir, "commit", "-q", "-m", "init"]);
+	execFileSync("git", ["clone", "-q", "--bare", repoDir, mirrorDir]);
+	const baseSha = execFileSync("git", ["-C", repoDir, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+
+	let cancelledInRunner = false;
+	let notifySleepStarted;
+	const sleepStarted = new Promise((r) => {
+		notifySleepStarted = r;
+	});
+	const config = makeTestConfig(tempDir, { repoMirrorDir: mirrorDir });
+	const app = createOpsGatewayApp(config, {
+		fleetOverrides: {
+			async execSsh(node, argv) {
+				const joined = argv.join(" ");
+				if (joined.includes("===HOSTNAME===")) {
+					return {
+						stdout: [
+							"===HOSTNAME===",
+							node.label,
+							"===UPTIME===",
+							"12345.67 9999.00",
+							"===LOAD===",
+							"0.42 0.30 0.25 1/120 500",
+							"===MEM===",
+							"MemTotal:       32768000 kB",
+							"MemAvailable:   20480000 kB",
+							"MemFree:        10240000 kB",
+							"===DF===",
+							"Filesystem 1B-blocks Used Available Use% Mounted on",
+							"/dev/nvme0n1p1 1000000000 400000000 600000000 40% /",
+							"===AGENT===",
+							JSON.stringify({ current: 12, previous: 11 }),
+						].join("\n"),
+						stderr: "",
+					};
+				}
+				if (argv[0] === "systemctl") {
+					return {
+						stdout: JSON.stringify([
+							{ unit: "qorpera-coding-executor.service", load: "loaded", active: "active", sub: "running", description: "Coding executor" },
+							{ unit: "ssh.service", load: "loaded", active: "active", sub: "running", description: "OpenSSH" },
+						]),
+						stderr: "",
+					};
+				}
+				if (argv[0] === "journalctl") {
+					return {
+						stdout: `${JSON.stringify({
+							__REALTIME_TIMESTAMP: "1764740000000000",
+							_SYSTEMD_UNIT: "qorpera-coding-executor.service",
+							PRIORITY: "6",
+							_PID: "4242",
+							MESSAGE: "started with Authorization: Bearer secret_abc123456",
+						})}\n`,
+						stderr: "",
+					};
+				}
+				if (argv[0] === "lxc") {
+					return {
+						stdout: JSON.stringify([
+							{
+								project: "coding",
+								name: "qorpera-coding-machine-abc",
+								type: "virtual-machine",
+								status: "Running",
+								config: { "limits.cpu": "4", "limits.memory": "8GiB", "user.secret": "never-returned" },
+								state: { network: { eth0: { addresses: [{ family: "inet", scope: "global", address: "10.210.1.5" }] } } },
+							},
+						]),
+						stderr: "",
+					};
+				}
+				if (joined.includes("===EXIT_HEALTH===")) {
+					return {
+						stdout: [
+							"===EXIT_HEALTH===",
+							JSON.stringify({ healthy: true }),
+							"===EXIT_STATUS===",
+							"qexit up",
+							"===GUARD_STATUS===",
+							"enforce",
+						].join("\n"),
+						stderr: "",
+					};
+				}
+				if (argv.includes("collect")) {
+					return {
+						stdout: JSON.stringify({
+							schema: "qorpera.node-setup/v2",
+							services: { "qorpera-node-provider.service": { active: "active" } },
+							extra: node.name === "node02" ? "diff-here" : "same",
+						}),
+						stderr: "",
+					};
+				}
+				throw new Error(`Unexpected SSH argv: ${joined}`);
+			},
+			spawnSsh() {
+				return createFakeSshStream([
+					JSON.stringify({
+						__REALTIME_TIMESTAMP: "1764740001000000",
+						_SYSTEMD_UNIT: "qorpera-coding-executor.service",
+						MESSAGE: "live line password=topsecretvalue",
+					}),
+				]);
+			},
+			async execPsql(_db, wrappedSql) {
+				if (wrappedSql.includes("qorpera_active_runtime_bundle")) {
+					return { stdout: JSON.stringify([{ version: 290, sha256: FAKE_SHA, activated_at: "2026-12-01T00:00:00Z" }]), stderr: "" };
+				}
+				if (wrappedSql.includes("qorpera_runtime_nodes")) {
+					return { stdout: JSON.stringify([{ id: "n1", label: "company41-node-01", enabled: true, runs_enabled: true, version: 5 }]), stderr: "" };
+				}
+				return { stdout: JSON.stringify([{ database: "postgres", in_recovery: false, server_time: "2026-12-03T06:00:00Z" }]), stderr: "" };
+			},
+		},
+		testRunOverrides: {
+			async runner({ validated, workspaceDir, onOutput, registerCancel }) {
+				if (validated.command?.[0] === "sleep-forever") {
+					let resolveSleep;
+					registerCancel(() => {
+						cancelledInRunner = true;
+						resolveSleep?.();
+					});
+					onOutput("starting long run\n");
+					notifySleepStarted?.();
+					await new Promise((r) => {
+						resolveSleep = r;
+					});
+					return { exitCode: 130 };
+				}
+				const appText = existsSync(join(workspaceDir, "app.mjs")) ? readFileSync(join(workspaceDir, "app.mjs"), "utf8").trim() : "missing";
+				const readmeGone = !existsSync(join(workspaceDir, "README.md"));
+				onOutput(`workspace app.mjs=${appText} readmeGone=${readmeGone}\n`);
+				onOutput("all checks passed\n");
+				return {
+					exitCode: 0,
+					resultRecord: { schema: "qorpera.run-on-node/v1", exitCode: 0, result: "passed", appText, readmeGone },
+				};
+			},
+		},
+	});
+
+	const bound = await app.listen();
+	const baseUrl = `http://127.0.0.1:${bound.port}`;
+	const csrfOrigin = "http://127.0.0.1:8890";
+
+	try {
+		const health = await (await fetch(`${baseUrl}/healthz`)).json();
+		assert.equal(health.ok, true);
+
+		const uiRes = await fetch(`${baseUrl}/`);
+		assert.equal(uiRes.status, 200);
+		assert.ok((await uiRes.text()).includes("Qorpera Ops Gateway"));
+
+		const evilCors = await fetch(`${baseUrl}/healthz`, { headers: { origin: "https://evil.example" } });
+		assert.equal(evilCors.status, 403);
+		const goodCors = await fetch(`${baseUrl}/healthz`, { headers: { origin: "https://app.qorpera.com" } });
+		assert.equal(goodCors.status, 200);
+		assert.equal(goodCors.headers.get("access-control-allow-origin"), "https://app.qorpera.com");
+
+		const bootstrap = app.store.initBootstrapEnrollment({ ttlSeconds: 600, recoveryCodeCount: 4 });
+		assert.equal(bootstrap.recoveryCodes.length, 4);
+
+		const enrollOptsRes = await fetch(`${baseUrl}/v1/auth/enroll/options`, {
+			method: "POST",
+			headers: { "content-type": "application/json", "x-qorpera-ops-csrf": "1" },
+			body: JSON.stringify({ bootstrapToken: bootstrap.bootstrapToken, label: "Mac Touch ID" }),
+		});
+		assert.equal(enrollOptsRes.status, 200);
+		const { options: regOpts } = await enrollOptsRes.json();
+
+		const macKey = makePasskeyFixture("es256");
+		const regVerifyRes = await fetch(`${baseUrl}/v1/auth/enroll/verify`, {
+			method: "POST",
+			headers: { "content-type": "application/json", "x-qorpera-ops-csrf": "1" },
+			body: JSON.stringify({
+				challenge: regOpts.challenge,
+				bootstrapToken: bootstrap.bootstrapToken,
+				label: "Mac Touch ID",
+				response: buildRegistrationPayload(macKey, {
+					challenge: regOpts.challenge,
+					origin: csrfOrigin,
+					rpId: "127.0.0.1",
+				}),
+			}),
+		});
+		assert.equal(regVerifyRes.status, 200);
+		const ownerCookie = regVerifyRes.headers.get("set-cookie").split(";")[0];
+		assert.ok(ownerCookie.startsWith("qorpera_ops_session="));
+
+		const replayBootstrap = await fetch(`${baseUrl}/v1/auth/enroll/options`, {
+			method: "POST",
+			headers: { "content-type": "application/json", "x-qorpera-ops-csrf": "1" },
+			body: JSON.stringify({ bootstrapToken: bootstrap.bootstrapToken }),
+		});
+		assert.equal(replayBootstrap.status, 401);
+
+		const loginOptsRes = await fetch(`${baseUrl}/v1/auth/login/options`, {
+			method: "POST",
+			headers: { "content-type": "application/json", "x-qorpera-ops-csrf": "1" },
+			body: "{}",
+		});
+		const { options: loginOpts } = await loginOptsRes.json();
+		const loginPayload = buildAuthPayload(macKey, {
+			challenge: loginOpts.challenge,
+			origin: csrfOrigin,
+			rpId: "127.0.0.1",
+			signCount: 2,
+		});
+		const loginVerifyRes = await fetch(`${baseUrl}/v1/auth/login/verify`, {
+			method: "POST",
+			headers: { "content-type": "application/json", "x-qorpera-ops-csrf": "1" },
+			body: JSON.stringify({ challenge: loginOpts.challenge, ...loginPayload }),
+		});
+		assert.equal(loginVerifyRes.status, 200);
+
+		const recoveryRes = await fetch(`${baseUrl}/v1/auth/recovery`, {
+			method: "POST",
+			headers: { "content-type": "application/json", "x-qorpera-ops-csrf": "1" },
+			body: JSON.stringify({ code: bootstrap.recoveryCodes[0] }),
+		});
+		assert.equal(recoveryRes.status, 200);
+		const recoveryReplay = await fetch(`${baseUrl}/v1/auth/recovery`, {
+			method: "POST",
+			headers: { "content-type": "application/json", "x-qorpera-ops-csrf": "1" },
+			body: JSON.stringify({ code: bootstrap.recoveryCodes[0] }),
+		});
+		assert.equal(recoveryReplay.status, 401);
+
+		const noCsrf = await fetch(`${baseUrl}/v1/tokens`, {
+			method: "POST",
+			headers: { cookie: ownerCookie, "content-type": "application/json" },
+			body: JSON.stringify({ name: "bad", scopes: ["fleet:read"] }),
+		});
+		assert.equal(noCsrf.status, 403);
+
+		const fleetTokRes = await fetch(`${baseUrl}/v1/tokens`, {
+			method: "POST",
+			headers: { cookie: ownerCookie, "content-type": "application/json", "x-qorpera-ops-csrf": "1" },
+			body: JSON.stringify({ name: "coding-readonly", scopes: ["fleet:read"] }),
+		});
+		assert.equal(fleetTokRes.status, 201);
+		const fleetToken = await fleetTokRes.json();
+
+		const allTokRes = await fetch(`${baseUrl}/v1/tokens`, {
+			method: "POST",
+			headers: { cookie: ownerCookie, "content-type": "application/json", "x-qorpera-ops-csrf": "1" },
+			body: JSON.stringify({ name: "coding-full", scopes: ["fleet:read", "db:read", "tests:run"] }),
+		});
+		assert.equal(allTokRes.status, 201);
+		const fullToken = await allTokRes.json();
+
+		const deniedOwnerRoute = await fetch(`${baseUrl}/v1/tokens`, {
+			headers: { authorization: `Bearer ${fullToken.token}` },
+		});
+		assert.equal(deniedOwnerRoute.status, 403);
+
+		const deniedDbScope = await fetch(`${baseUrl}/v1/db/db-primary/query`, {
+			method: "POST",
+			headers: { authorization: `Bearer ${fleetToken.token}`, "content-type": "application/json" },
+			body: JSON.stringify({ sql: "select 1" }),
+		});
+		assert.equal(deniedDbScope.status, 403);
+
+		const overviewRes = await fetch(`${baseUrl}/v1/fleet/overview`, {
+			headers: { authorization: `Bearer ${fleetToken.token}` },
+		});
+		assert.equal(overviewRes.status, 200);
+		const overview = await overviewRes.json();
+		assert.equal(overview.nodes.node01.ok, true);
+		assert.equal(overview.nodes.node01.nodeAgent.current, 12);
+		assert.equal(overview.databases["db-primary"].activeRuntimeBundle.version, 290);
+
+		const svcRes = await fetch(`${baseUrl}/v1/nodes/node01/services`, {
+			headers: { authorization: `Bearer ${fleetToken.token}` },
+		});
+		const svcData = await svcRes.json();
+		assert.deepEqual(svcData.services.map((s) => s.unit), ["qorpera-coding-executor.service"]);
+
+		const badUnit = await fetch(`${baseUrl}/v1/nodes/node01/logs?unit=ssh.service`, {
+			headers: { authorization: `Bearer ${fleetToken.token}` },
+		});
+		assert.equal(badUnit.status, 400);
+
+		const logsRes = await fetch(`${baseUrl}/v1/nodes/node01/logs?unit=qorpera-coding-executor.service`, {
+			headers: { authorization: `Bearer ${fleetToken.token}` },
+		});
+		const logsData = await logsRes.json();
+		assert.equal(logsData.entries.length, 1);
+		assert.ok(!logsData.entries[0].message.includes("secret_abc123456"));
+
+		const lxdData = await (
+			await fetch(`${baseUrl}/v1/nodes/node01/lxd`, { headers: { authorization: `Bearer ${fleetToken.token}` } })
+		).json();
+		assert.equal(lxdData.instances[0].name, "qorpera-coding-machine-abc");
+		assert.equal(JSON.stringify(lxdData).includes("never-returned"), false);
+
+		const parityData = await (
+			await fetch(`${baseUrl}/v1/fleet/parity`, { headers: { authorization: `Bearer ${fleetToken.token}` } })
+		).json();
+		assert.equal(parityData.diffs[0].differences.length, 1);
+		assert.equal(parityData.diffs[0].differences[0].path, "extra");
+
+		const dbRes = await fetch(`${baseUrl}/v1/db/db-primary/query`, {
+			method: "POST",
+			headers: { authorization: `Bearer ${fullToken.token}`, "content-type": "application/json" },
+			body: JSON.stringify({ sql: "select label from public.qorpera_runtime_nodes" }),
+		});
+		assert.equal(dbRes.status, 200);
+		assert.equal((await dbRes.json()).rows[0].label, "company41-node-01");
+
+		const dbMutate = await fetch(`${baseUrl}/v1/db/db-primary/query`, {
+			method: "POST",
+			headers: { authorization: `Bearer ${fullToken.token}`, "content-type": "application/json" },
+			body: JSON.stringify({ sql: "delete from public.qorpera_runtime_nodes" }),
+		});
+		assert.equal(dbMutate.status, 400);
+
+		const qopsOut = [];
+		const qopsCode = await runQopsCli(["logs", "node01", "qorpera-coding-executor.service", "--follow"], {
+			env: { QORPERA_OPS_GATEWAY_URL: baseUrl, QORPERA_OPS_GATEWAY_TOKEN: fleetToken.token },
+			stdout: { write: (s) => qopsOut.push(s) },
+		});
+		assert.equal(qopsCode, 0);
+		assert.ok(qopsOut.join("").includes("live line password=[REDACTED]"));
+		assert.ok(!qopsOut.join("").includes("topsecretvalue"));
+
+		const badPatch = await fetch(`${baseUrl}/v1/test-runs`, {
+			method: "POST",
+			headers: { authorization: `Bearer ${fullToken.token}`, "content-type": "application/json" },
+			body: JSON.stringify({
+				suite: "changed",
+				source: { kind: "patch", baseRef: baseSha, files: [{ path: ".env", contentBase64: Buffer.from("X=1").toString("base64") }] },
+			}),
+		});
+		assert.equal(badPatch.status, 400);
+
+		writeFileSync(join(repoDir, "app.mjs"), "export const v = 2;\n");
+		rmSync(join(repoDir, "README.md"));
+		const recordFile = join(tempDir, "run-record.json");
+		const runOut = [];
+		const runErr = [];
+		const exitCode = await runViaGateway({
+			gateway: { url: baseUrl, token: fullToken.token },
+			root: repoDir,
+			options: {
+				suite: "changed",
+				command: [],
+				extraArgs: [],
+				base: "master",
+				fromRelease: null,
+				machine: null,
+				quick: false,
+				front: false,
+				failFast: false,
+				install: true,
+				build: false,
+				cores: 2,
+				parts: null,
+				env: [],
+				sudo: false,
+				dryRun: false,
+				record: recordFile,
+			},
+			source: { head: baseSha, dirty: true },
+			untracked: [],
+			stdout: { write: (s) => runOut.push(s) },
+			stderr: { write: (s) => runErr.push(s) },
+		});
+		assert.equal(exitCode, 0);
+		assert.ok(runOut.join("").includes("workspace app.mjs=export const v = 2; readmeGone=true"));
+		assert.equal(JSON.parse(readFileSync(recordFile, "utf8")).result, "passed");
+
+		const longRun = await (
+			await fetch(`${baseUrl}/v1/test-runs`, {
+				method: "POST",
+				headers: { authorization: `Bearer ${fullToken.token}`, "content-type": "application/json" },
+				body: JSON.stringify({ command: ["sleep-forever"], source: { kind: "git", ref: baseSha } }),
+			})
+		).json();
+		await sleepStarted;
+		const cancelRes = await fetch(`${baseUrl}/v1/test-runs/${longRun.id}/cancel`, {
+			method: "POST",
+			headers: { authorization: `Bearer ${fullToken.token}` },
+		});
+		assert.equal(cancelRes.status, 200);
+		assert.equal(cancelledInRunner, true);
+
+		const revokeRes = await fetch(`${baseUrl}/v1/tokens/${fleetToken.id}`, {
+			method: "DELETE",
+			headers: { cookie: ownerCookie, "x-qorpera-ops-csrf": "1" },
+		});
+		assert.equal(revokeRes.status, 200);
+		const afterRevoke = await fetch(`${baseUrl}/v1/fleet/overview`, {
+			headers: { authorization: `Bearer ${fleetToken.token}` },
+		});
+		assert.equal(afterRevoke.status, 401);
+
+		const auditRes = await fetch(`${baseUrl}/v1/audit?limit=50`, { headers: { cookie: ownerCookie } });
+		assert.equal(auditRes.status, 200);
+		const audit = await auditRes.json();
+		assert.ok(audit.entries.length >= 5);
+		assert.equal(JSON.stringify(audit).includes(fleetToken.token), false);
+		assert.equal(JSON.stringify(audit).includes(fullToken.token), false);
+
+		const cliOut = [];
+		const cliConfigPath = join(tempDir, "cli-config.json");
+		writeFileSync(cliConfigPath, JSON.stringify({ ...config, listen: { host: "127.0.0.1", port: 8890 } }));
+		assert.equal(
+			await runCli(["check-config", "--config", cliConfigPath, "--allow-loopback-http"], {
+				stdout: { write: (s) => cliOut.push(s) },
+			}),
+			0,
+		);
+		assert.equal(JSON.parse(cliOut.join("")).ok, true);
+	} finally {
+		await app.close();
+		rmSync(tempDir, { recursive: true, force: true });
+	}
+});

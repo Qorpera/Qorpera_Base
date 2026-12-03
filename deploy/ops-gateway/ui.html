@@ -1,0 +1,533 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Qorpera Ops Gateway</title>
+<style>
+  :root {
+    --bg: #0c0e12;
+    --panel: #141820;
+    --panel-2: #1b212c;
+    --border: #262e3d;
+    --text: #e8edf5;
+    --muted: #8b96a9;
+    --accent: #4c8dff;
+    --ok: #2ecc71;
+    --warn: #f1c40f;
+    --bad: #e74c3c;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: var(--sans); background: var(--bg); color: var(--text); line-height: 1.45; }
+  header { display: flex; align-items: center; justify-content: space-between; padding: 14px 20px; border-bottom: 1px solid var(--border); background: var(--panel); position: sticky; top: 0; z-index: 10; }
+  header h1 { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: 0.01em; }
+  .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--panel-2); color: var(--muted); border: 1px solid var(--border); }
+  .pill.ok { color: var(--ok); border-color: rgba(46,204,113,0.4); }
+  .pill.bad { color: var(--bad); border-color: rgba(231,76,60,0.4); }
+  .pill.warn { color: var(--warn); border-color: rgba(241,196,15,0.4); }
+  main { max-width: 1180px; margin: 0 auto; padding: 20px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 18px; margin-bottom: 16px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; }
+  nav { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 16px; }
+  nav button { background: var(--panel); color: var(--muted); border: 1px solid var(--border); border-radius: 8px; padding: 8px 14px; cursor: pointer; font-size: 13px; font-weight: 500; }
+  nav button.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+  button.btn { background: var(--accent); color: #fff; border: 0; border-radius: 7px; padding: 8px 14px; cursor: pointer; font-size: 13px; font-weight: 600; }
+  button.btn.secondary { background: var(--panel-2); color: var(--text); border: 1px solid var(--border); }
+  button.btn.danger { background: rgba(231,76,60,0.18); color: #ff8073; border: 1px solid rgba(231,76,60,0.4); }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  input, select, textarea { width: 100%; background: var(--panel-2); color: var(--text); border: 1px solid var(--border); border-radius: 7px; padding: 8px 10px; font-size: 13px; font-family: inherit; }
+  textarea { font-family: var(--mono); min-height: 90px; }
+  label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  .row { display: flex; gap: 10px; align-items: end; flex-wrap: wrap; }
+  .row > * { flex: 1; min-width: 160px; }
+  .row > .fit { flex: 0 0 auto; min-width: auto; }
+  pre { background: #07090c; border: 1px solid var(--border); border-radius: 8px; padding: 12px; font-family: var(--mono); font-size: 12px; overflow: auto; max-height: 460px; margin: 10px 0 0; white-space: pre-wrap; word-break: break-word; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 10px; }
+  th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; }
+  .mono { font-family: var(--mono); font-size: 12px; }
+  .muted { color: var(--muted); font-size: 13px; }
+  .msg { padding: 10px 12px; border-radius: 8px; font-size: 13px; margin-top: 10px; border: 1px solid var(--border); background: var(--panel-2); }
+  .msg.err { border-color: rgba(231,76,60,0.5); color: #ff9c92; }
+  .msg.ok { border-color: rgba(46,204,113,0.5); color: #8af0b4; }
+  .hidden { display: none !important; }
+  .checks { display: flex; flex-wrap: wrap; gap: 12px; margin: 8px 0; }
+  .checks label { display: inline-flex; align-items: center; gap: 6px; margin: 0; color: var(--text); font-size: 13px; }
+  .checks input { width: auto; }
+</style>
+</head>
+<body>
+<header>
+  <div style="display:flex;align-items:center;gap:10px">
+    <h1>Qorpera Ops Gateway</h1>
+    <span id="status-pill" class="pill">Loading</span>
+  </div>
+  <div id="header-actions" class="hidden" style="display:flex;gap:8px;align-items:center">
+    <span id="owner-label" class="muted"></span>
+    <button class="btn secondary" id="logout-btn">Sign out</button>
+  </div>
+</header>
+<main>
+  <section id="auth-view" class="hidden">
+    <div id="enroll-card" class="card hidden" style="max-width:500px;margin:30px auto">
+      <h2 style="margin-top:0">Enroll Owner Passkey</h2>
+      <p class="muted">Enter the one-time bootstrap token printed by <code>init-enrollment</code> on the gateway host.</p>
+      <div style="margin-bottom:10px">
+        <label for="enroll-token">Bootstrap token</label>
+        <input id="enroll-token" type="password" autocomplete="off">
+      </div>
+      <div style="margin-bottom:14px">
+        <label for="enroll-label">Device label</label>
+        <input id="enroll-label" value="Primary Mac / Touch ID">
+      </div>
+      <button class="btn" id="enroll-btn">Register Passkey</button>
+      <div id="enroll-msg" class="msg hidden"></div>
+    </div>
+
+    <div id="login-card" class="card hidden" style="max-width:460px;margin:30px auto">
+      <h2 style="margin-top:0">Sign in to Ops Gateway</h2>
+      <p class="muted">Independent owner sign-in — works even when Qorpera itself is offline.</p>
+      <button class="btn" id="passkey-login-btn" style="width:100%;padding:11px">Sign in with Passkey</button>
+      <div id="login-msg" class="msg hidden"></div>
+      <details style="margin-top:18px">
+        <summary class="muted" style="cursor:pointer">Use a one-time recovery code</summary>
+        <div style="margin-top:10px">
+          <label for="recovery-input">Recovery code</label>
+          <input id="recovery-input" placeholder="XXXX-XXXX-XXXX-XXXX" autocomplete="off">
+          <button class="btn secondary" id="recovery-btn" style="margin-top:10px">Sign in with recovery code</button>
+        </div>
+      </details>
+    </div>
+  </section>
+
+  <section id="app-view" class="hidden">
+    <nav id="tabs">
+      <button data-tab="overview" class="active">Fleet Overview</button>
+      <button data-tab="logs">Services &amp; Logs</button>
+      <button data-tab="db">Database Read</button>
+      <button data-tab="tests">Test Runs</button>
+      <button data-tab="tokens">API Keys</button>
+      <button data-tab="passkeys">Passkeys &amp; Audit</button>
+    </nav>
+
+    <div id="tab-overview" class="tab-panel">
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <h2 style="margin:0;font-size:15px">Live Fleet Status</h2>
+          <button class="btn secondary" id="refresh-overview-btn">Refresh</button>
+        </div>
+        <div id="overview-content" class="grid" style="margin-top:14px"></div>
+      </div>
+    </div>
+
+    <div id="tab-logs" class="tab-panel hidden">
+      <div class="card">
+        <div class="row">
+          <div><label for="log-node">Node</label><select id="log-node"></select></div>
+          <div><label for="log-unit">Service unit</label><input id="log-unit" placeholder="qorpera-coding-executor.service"></div>
+          <div class="fit"><label for="log-lines">Lines</label><input id="log-lines" type="number" value="100" style="width:90px"></div>
+          <div class="fit"><button class="btn secondary" id="load-services-btn">List services</button></div>
+          <div class="fit"><button class="btn" id="fetch-logs-btn">Read logs</button></div>
+          <div class="fit"><button class="btn secondary" id="tail-logs-btn">Tail live</button></div>
+        </div>
+        <div id="services-list" style="margin-top:12px"></div>
+        <pre id="logs-output">Select a node and service unit.</pre>
+      </div>
+    </div>
+
+    <div id="tab-db" class="tab-panel hidden">
+      <div class="card">
+        <div class="row">
+          <div><label for="db-target">Database target</label><select id="db-target"></select></div>
+          <div class="fit"><label for="db-max-rows">Max rows</label><input id="db-max-rows" type="number" value="100" style="width:100px"></div>
+          <div class="fit"><button class="btn" id="run-sql-btn">Run read-only query</button></div>
+        </div>
+        <div style="margin-top:10px">
+          <label for="db-sql">SQL (SELECT / WITH / EXPLAIN / SHOW)</label>
+          <textarea id="db-sql">select label, enabled, runs_enabled, version from public.qorpera_runtime_nodes order by label;</textarea>
+        </div>
+        <div id="db-msg" class="msg hidden"></div>
+        <div id="db-table"></div>
+      </div>
+    </div>
+
+    <div id="tab-tests" class="tab-panel hidden">
+      <div class="card">
+        <div class="row">
+          <div><label for="test-suite">Suite</label>
+            <select id="test-suite">
+              <option value="changed">changed</option>
+              <option value="hosted-db">hosted-db</option>
+              <option value="test">test</option>
+              <option value="release-check">release-check</option>
+            </select>
+          </div>
+          <div><label for="test-ref">Git ref / commit SHA</label><input id="test-ref" value="origin/master"></div>
+          <div class="fit"><button class="btn" id="start-test-btn">Start test run</button></div>
+          <div class="fit"><button class="btn secondary" id="refresh-tests-btn">Refresh</button></div>
+        </div>
+        <div id="tests-list" style="margin-top:12px"></div>
+        <pre id="test-output" class="hidden"></pre>
+      </div>
+    </div>
+
+    <div id="tab-tokens" class="tab-panel hidden">
+      <div class="card">
+        <h2 style="margin-top:0;font-size:15px">Scoped Vault API Keys</h2>
+        <p class="muted">Create restricted tokens for Qorpera coding machines and custom interfaces. Tokens can never approve deploys or open live server shells.</p>
+        <div class="row">
+          <div><label for="tok-name">Key name</label><input id="tok-name" placeholder="qorpera-coding-machines"></div>
+          <div class="fit"><label for="tok-days">Expires (days)</label><input id="tok-days" type="number" value="90" style="width:110px"></div>
+          <div class="fit"><button class="btn" id="create-tok-btn">Create API key</button></div>
+        </div>
+        <div class="checks" id="tok-scopes">
+          <label><input type="checkbox" value="fleet:read" checked> fleet:read</label>
+          <label><input type="checkbox" value="db:read" checked> db:read</label>
+          <label><input type="checkbox" value="tests:run" checked> tests:run</label>
+          <label><input type="checkbox" value="deploy:propose"> deploy:propose</label>
+        </div>
+        <div id="tok-created" class="msg ok hidden"></div>
+        <div id="tok-list"></div>
+      </div>
+    </div>
+
+    <div id="tab-passkeys" class="tab-panel hidden">
+      <div class="card">
+        <h2 style="margin-top:0;font-size:15px">Registered Owner Passkeys</h2>
+        <div class="row">
+          <div><label for="add-pk-label">New device label</label><input id="add-pk-label" placeholder="iPhone Face ID"></div>
+          <div class="fit"><button class="btn" id="add-pk-btn">Add passkey</button></div>
+        </div>
+        <div id="pk-msg" class="msg hidden"></div>
+        <div id="pk-list"></div>
+      </div>
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <h2 style="margin:0;font-size:15px">Recent Audit Log</h2>
+          <button class="btn secondary" id="refresh-audit-btn">Refresh</button>
+        </div>
+        <div id="audit-list"></div>
+      </div>
+    </div>
+  </section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+let activeLogStream = null;
+let activeTestStream = null;
+
+function b64uToBytes(str) {
+  const pad = "=".repeat((4 - (str.length % 4)) % 4);
+  const bin = atob(str.replace(/-/g, "+").replace(/_/g, "/") + pad);
+  return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+}
+function bytesToB64u(buf) {
+  const bytes = new Uint8Array(buf);
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+function esc(text) {
+  return String(text ?? "").replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
+}
+async function api(path, { method = "GET", body = undefined } = {}) {
+  const headers = { "x-qorpera-ops-csrf": "1" };
+  if (body !== undefined) headers["content-type"] = "application/json";
+  const res = await fetch(path, {
+    method,
+    credentials: "include",
+    headers,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+function showMsg(el, text, isErr) {
+  el.textContent = text;
+  el.className = "msg " + (isErr ? "err" : "ok");
+  el.classList.remove("hidden");
+}
+
+async function registerPasskey({ bootstrapToken = null, label, msgEl }) {
+  const { options } = await api("/v1/auth/enroll/options", {
+    method: "POST",
+    body: { bootstrapToken, label },
+  });
+  const publicKey = {
+    ...options,
+    challenge: b64uToBytes(options.challenge),
+    user: { ...options.user, id: b64uToBytes(options.user.id) },
+    excludeCredentials: (options.excludeCredentials || []).map((c) => ({ ...c, id: b64uToBytes(c.id) })),
+  };
+  const cred = await navigator.credentials.create({ publicKey });
+  await api("/v1/auth/enroll/verify", {
+    method: "POST",
+    body: {
+      challenge: options.challenge,
+      bootstrapToken,
+      label,
+      response: {
+        clientDataJSON: bytesToB64u(cred.response.clientDataJSON),
+        attestationObject: bytesToB64u(cred.response.attestationObject),
+        transports: cred.response.getTransports ? cred.response.getTransports() : [],
+      },
+    },
+  });
+  showMsg(msgEl, "Passkey registered.", false);
+  await boot();
+}
+
+async function loginWithPasskey() {
+  const msgEl = $("login-msg");
+  try {
+    const { options } = await api("/v1/auth/login/options", { method: "POST", body: {} });
+    const publicKey = {
+      ...options,
+      challenge: b64uToBytes(options.challenge),
+      allowCredentials: (options.allowCredentials || []).map((c) => ({ ...c, id: b64uToBytes(c.id) })),
+    };
+    const cred = await navigator.credentials.get({ publicKey });
+    await api("/v1/auth/login/verify", {
+      method: "POST",
+      body: {
+        challenge: options.challenge,
+        credentialId: bytesToB64u(cred.rawId),
+        response: {
+          clientDataJSON: bytesToB64u(cred.response.clientDataJSON),
+          authenticatorData: bytesToB64u(cred.response.authenticatorData),
+          signature: bytesToB64u(cred.response.signature),
+        },
+      },
+    });
+    await boot();
+  } catch (err) {
+    showMsg(msgEl, err.message, true);
+  }
+}
+
+async function loadOverview() {
+  const box = $("overview-content");
+  box.innerHTML = "<div class='muted'>Loading fleet...</div>";
+  try {
+    const data = await api("/v1/fleet/overview");
+    const cards = [];
+    for (const [name, node] of Object.entries(data.nodes || {})) {
+      const mem = node.memory?.totalBytes
+        ? `${Math.round((node.memory.availableBytes || 0) / 1073741824)} / ${Math.round(node.memory.totalBytes / 1073741824)} GiB free`
+        : "n/a";
+      cards.push(`<div class="card" style="margin:0">
+        <div style="display:flex;justify-content:space-between"><strong>${esc(name)}</strong><span class="pill ${node.ok ? "ok" : "bad"}">${node.ok ? "online" : "error"}</span></div>
+        <div class="muted mono" style="margin-top:6px">${esc(node.ok ? `load ${(node.loadAverage || []).join(", ")} · ${mem}` : node.error)}</div>
+      </div>`);
+    }
+    for (const [name, db] of Object.entries(data.databases || {})) {
+      const bundle = db.activeRuntimeBundle ? `bundle v${db.activeRuntimeBundle.version}` : (db.info?.in_recovery ? "standby" : "primary");
+      cards.push(`<div class="card" style="margin:0">
+        <div style="display:flex;justify-content:space-between"><strong>${esc(name)}</strong><span class="pill ${db.ok ? "ok" : "bad"}">${db.ok ? esc(bundle) : "error"}</span></div>
+        <div class="muted mono" style="margin-top:6px">${esc(db.ok ? (db.info?.server_time || "connected") : db.error)}</div>
+      </div>`);
+    }
+    box.innerHTML = cards.length ? cards.join("") : "<div class='muted'>No nodes or databases configured yet.</div>";
+  } catch (err) {
+    box.innerHTML = `<div class="msg err">${esc(err.message)}</div>`;
+  }
+}
+
+async function loadSelectors() {
+  const [{ nodes }, { databases }] = await Promise.all([api("/v1/nodes"), api("/v1/databases")]);
+  $("log-node").innerHTML = nodes.map((n) => `<option value="${esc(n.name)}">${esc(n.name)} (${esc(n.host)})</option>`).join("");
+  $("db-target").innerHTML = databases.map((d) => `<option value="${esc(d.name)}">${esc(d.name)} (${esc(d.host)})</option>`).join("");
+}
+
+async function loadTokens() {
+  const { tokens } = await api("/v1/tokens");
+  if (!tokens.length) { $("tok-list").innerHTML = "<p class='muted'>No API keys created yet.</p>"; return; }
+  $("tok-list").innerHTML = `<table><thead><tr><th>Name</th><th>Prefix</th><th>Scopes</th><th>Status</th><th></th></tr></thead><tbody>${tokens.map((t) => `<tr>
+    <td>${esc(t.name)}</td><td class="mono">${esc(t.prefix)}...</td><td class="mono">${esc(t.scopes.join(", "))}</td>
+    <td>${t.revokedAt ? '<span class="pill bad">revoked</span>' : '<span class="pill ok">active</span>'}</td>
+    <td>${t.revokedAt ? "" : `<button class="btn danger" data-revoke="${esc(t.id)}">Revoke</button>`}</td>
+  </tr>`).join("")}</tbody></table>`;
+  for (const btn of $("tok-list").querySelectorAll("[data-revoke]")) {
+    btn.onclick = async () => { await api(`/v1/tokens/${btn.dataset.revoke}`, { method: "DELETE" }); await loadTokens(); };
+  }
+}
+
+async function loadPasskeysAndAudit() {
+  const [{ passkeys }, audit] = await Promise.all([api("/v1/auth/passkeys"), api("/v1/audit?limit=100")]);
+  $("pk-list").innerHTML = `<table><thead><tr><th>Label</th><th>Algorithm</th><th>Last used</th><th></th></tr></thead><tbody>${passkeys.map((p) => `<tr>
+    <td>${esc(p.label)}</td><td class="mono">${esc(p.algorithm)}</td><td class="mono">${esc(p.lastUsedAt)}</td>
+    <td>${passkeys.length > 1 ? `<button class="btn danger" data-del-pk="${esc(p.id)}">Remove</button>` : ""}</td>
+  </tr>`).join("")}</tbody></table>`;
+  for (const btn of $("pk-list").querySelectorAll("[data-del-pk]")) {
+    btn.onclick = async () => { await api(`/v1/auth/passkeys/${btn.dataset.delPk}`, { method: "DELETE" }); await loadPasskeysAndAudit(); };
+  }
+  $("audit-list").innerHTML = `<table><thead><tr><th>Time</th><th>Actor</th><th>Action</th><th>Target</th><th>Status</th></tr></thead><tbody>${audit.entries.map((e) => `<tr>
+    <td class="mono">${esc(e.at)}</td><td class="mono">${esc(e.actorKind)}:${esc(e.actorId)}</td>
+    <td class="mono">${esc(e.action)}</td><td class="mono">${esc(e.target || "")}</td><td>${esc(e.status)}</td>
+  </tr>`).join("")}</tbody></table>`;
+}
+
+async function loadTests() {
+  const { runs } = await api("/v1/test-runs?limit=30");
+  if (!runs.length) { $("tests-list").innerHTML = "<p class='muted'>No test runs yet.</p>"; return; }
+  $("tests-list").innerHTML = `<table><thead><tr><th>Run</th><th>Suite</th><th>Status</th><th>Started</th><th></th></tr></thead><tbody>${runs.map((r) => `<tr>
+    <td class="mono">${esc(r.id)}</td><td class="mono">${esc(r.suite || (r.command || []).join(" "))}</td>
+    <td><span class="pill ${r.status === "passed" ? "ok" : r.status === "running" || r.status === "queued" ? "warn" : "bad"}">${esc(r.status)}</span></td>
+    <td class="mono">${esc(r.createdAt)}</td>
+    <td><button class="btn secondary" data-watch="${esc(r.id)}">Logs</button> ${r.status === "running" || r.status === "queued" ? `<button class="btn danger" data-cancel="${esc(r.id)}">Cancel</button>` : ""}</td>
+  </tr>`).join("")}</tbody></table>`;
+  for (const btn of $("tests-list").querySelectorAll("[data-watch]")) {
+    btn.onclick = () => watchTest(btn.dataset.watch);
+  }
+  for (const btn of $("tests-list").querySelectorAll("[data-cancel]")) {
+    btn.onclick = async () => { await api(`/v1/test-runs/${btn.dataset.cancel}/cancel`, { method: "POST" }); await loadTests(); };
+  }
+}
+
+function watchTest(runId) {
+  if (activeTestStream) activeTestStream.close();
+  const out = $("test-output");
+  out.textContent = "";
+  out.classList.remove("hidden");
+  activeTestStream = new EventSource(`/v1/test-runs/${encodeURIComponent(runId)}/stream`);
+  activeTestStream.addEventListener("chunk", (ev) => { const d = JSON.parse(ev.data); out.textContent += d.text; out.scrollTop = out.scrollHeight; });
+  activeTestStream.addEventListener("done", () => { activeTestStream.close(); activeTestStream = null; loadTests(); });
+}
+
+async function boot() {
+  const state = await api("/v1/auth/state");
+  const pill = $("status-pill");
+  if (state.authenticated) {
+    pill.textContent = "Signed in";
+    pill.className = "pill ok";
+    $("owner-label").textContent = state.owner.name;
+    $("header-actions").classList.remove("hidden");
+    $("auth-view").classList.add("hidden");
+    $("app-view").classList.remove("hidden");
+    await Promise.all([loadSelectors(), loadOverview(), loadTokens(), loadTests(), loadPasskeysAndAudit()]);
+  } else {
+    pill.textContent = state.enrolled ? "Locked" : "Setup";
+    pill.className = "pill warn";
+    $("header-actions").classList.add("hidden");
+    $("app-view").classList.add("hidden");
+    $("auth-view").classList.remove("hidden");
+    $("enroll-card").classList.toggle("hidden", state.enrolled);
+    $("login-card").classList.toggle("hidden", !state.enrolled);
+    const params = new URLSearchParams(location.search);
+    if (!state.enrolled && params.get("bootstrap")) $("enroll-token").value = params.get("bootstrap");
+  }
+}
+
+for (const btn of $("tabs").querySelectorAll("button")) {
+  btn.onclick = () => {
+    for (const b of $("tabs").querySelectorAll("button")) b.classList.toggle("active", b === btn);
+    for (const p of document.querySelectorAll(".tab-panel")) p.classList.toggle("hidden", p.id !== `tab-${btn.dataset.tab}`);
+  };
+}
+$("enroll-btn").onclick = () => registerPasskey({ bootstrapToken: $("enroll-token").value.trim(), label: $("enroll-label").value.trim(), msgEl: $("enroll-msg") }).catch((e) => showMsg($("enroll-msg"), e.message, true));
+$("add-pk-btn").onclick = () => registerPasskey({ label: $("add-pk-label").value.trim(), msgEl: $("pk-msg") }).catch((e) => showMsg($("pk-msg"), e.message, true));
+$("passkey-login-btn").onclick = loginWithPasskey;
+$("recovery-btn").onclick = async () => {
+  try {
+    await api("/v1/auth/recovery", { method: "POST", body: { code: $("recovery-input").value.trim() } });
+    await boot();
+  } catch (err) {
+    showMsg($("login-msg"), err.message, true);
+  }
+};
+$("logout-btn").onclick = async () => { await api("/v1/auth/logout", { method: "POST" }); await boot(); };
+$("refresh-overview-btn").onclick = loadOverview;
+$("refresh-tests-btn").onclick = loadTests;
+$("refresh-audit-btn").onclick = loadPasskeysAndAudit;
+$("load-services-btn").onclick = async () => {
+  try {
+    const node = $("log-node").value;
+    const { services } = await api(`/v1/nodes/${encodeURIComponent(node)}/services`);
+    $("services-list").innerHTML = `<table><thead><tr><th>Unit</th><th>Active</th><th>Sub</th></tr></thead><tbody>${services.map((s) => `<tr>
+      <td><a href="#" class="mono" style="color:var(--accent)" data-pick-unit="${esc(s.unit)}">${esc(s.unit)}</a></td>
+      <td><span class="pill ${s.active === "active" ? "ok" : "warn"}">${esc(s.active)}</span></td><td class="mono">${esc(s.sub)}</td>
+    </tr>`).join("")}</tbody></table>`;
+    for (const a of $("services-list").querySelectorAll("[data-pick-unit]")) {
+      a.onclick = (ev) => { ev.preventDefault(); $("log-unit").value = a.dataset.pickUnit; $("fetch-logs-btn").click(); };
+    }
+  } catch (err) {
+    $("logs-output").textContent = `Error: ${err.message}`;
+  }
+};
+$("fetch-logs-btn").onclick = async () => {
+  if (activeLogStream) { activeLogStream.close(); activeLogStream = null; $("tail-logs-btn").textContent = "Tail live"; }
+  try {
+    const node = $("log-node").value;
+    const unit = $("log-unit").value.trim();
+    const lines = $("log-lines").value;
+    const data = await api(`/v1/nodes/${encodeURIComponent(node)}/logs?unit=${encodeURIComponent(unit)}&lines=${encodeURIComponent(lines)}`);
+    $("logs-output").textContent = data.entries.map((e) => `${e.timestamp || ""} ${e.message}`).join("\n") || "(no entries)";
+  } catch (err) {
+    $("logs-output").textContent = `Error: ${err.message}`;
+  }
+};
+$("tail-logs-btn").onclick = () => {
+  if (activeLogStream) { activeLogStream.close(); activeLogStream = null; $("tail-logs-btn").textContent = "Tail live"; return; }
+  const node = $("log-node").value;
+  const unit = $("log-unit").value.trim();
+  const lines = $("log-lines").value;
+  $("logs-output").textContent = "";
+  $("tail-logs-btn").textContent = "Stop tail";
+  activeLogStream = new EventSource(`/v1/nodes/${encodeURIComponent(node)}/logs?unit=${encodeURIComponent(unit)}&lines=${encodeURIComponent(lines)}&follow=1`);
+  activeLogStream.addEventListener("log", (ev) => {
+    const e = JSON.parse(ev.data);
+    $("logs-output").textContent += `${e.timestamp || ""} ${e.message}\n`;
+    $("logs-output").scrollTop = $("logs-output").scrollHeight;
+  });
+};
+$("run-sql-btn").onclick = async () => {
+  const msgEl = $("db-msg");
+  msgEl.classList.add("hidden");
+  try {
+    const target = $("db-target").value;
+    const data = await api(`/v1/db/${encodeURIComponent(target)}/query`, {
+      method: "POST",
+      body: { sql: $("db-sql").value, maxRows: Number($("db-max-rows").value) || 100 },
+    });
+    showMsg(msgEl, `${data.rowCount} rows in ${data.elapsedMs} ms${data.truncated ? " (truncated)" : ""}`, false);
+    if (!data.columns.length) { $("db-table").innerHTML = ""; return; }
+    $("db-table").innerHTML = `<table><thead><tr>${data.columns.map((c) => `<th>${esc(c)}</th>`).join("")}</tr></thead><tbody>${data.rows.map((r) => `<tr>${data.columns.map((c) => `<td class="mono">${esc(typeof r[c] === "object" ? JSON.stringify(r[c]) : r[c])}</td>`).join("")}</tr>`).join("")}</tbody></table>`;
+  } catch (err) {
+    showMsg(msgEl, err.message, true);
+  }
+};
+$("start-test-btn").onclick = async () => {
+  try {
+    const run = await api("/v1/test-runs", {
+      method: "POST",
+      body: { suite: $("test-suite").value, source: { kind: "git", ref: $("test-ref").value.trim() } },
+    });
+    await loadTests();
+    watchTest(run.id);
+  } catch (err) {
+    const out = $("test-output");
+    out.textContent = `Error: ${err.message}`;
+    out.classList.remove("hidden");
+  }
+};
+$("create-tok-btn").onclick = async () => {
+  try {
+    const scopes = [...$("tok-scopes").querySelectorAll("input:checked")].map((i) => i.value);
+    const created = await api("/v1/tokens", {
+      method: "POST",
+      body: { name: $("tok-name").value.trim(), scopes, expiresInDays: Number($("tok-days").value) || 90 },
+    });
+    showMsg($("tok-created"), `Save this key now (shown once): ${created.token}`, false);
+    await loadTokens();
+  } catch (err) {
+    showMsg($("tok-created"), err.message, true);
+  }
+};
+
+boot().catch((err) => { $("status-pill").textContent = "Error"; $("status-pill").className = "pill bad"; console.error(err); });
+</script>
+</body>
+</html>

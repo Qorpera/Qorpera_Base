@@ -1,0 +1,87 @@
+{
+	"schema": "qorpera.ops-gateway/v1",
+	"listen": {
+		"host": "127.0.0.1",
+		"port": 8890
+	},
+	"publicOrigin": "https://ops.qorpera.com",
+	"rpName": "Qorpera Ops Gateway",
+	"allowedOrigins": [
+		"https://app.qorpera.com"
+	],
+	"stateDir": "/var/lib/qorpera-ops-gateway/state",
+	"repoMirrorDir": "/var/lib/qorpera-ops-gateway/repo-mirror.git",
+	"owner": {
+		"id": "owner-jonas",
+		"name": "jonas@qorpera.com",
+		"displayName": "Jonas"
+	},
+	"nodes": {
+		"node01": {
+			"label": "company41-node-01",
+			"host": "100.75.4.70",
+			"sshUser": "company41-admin",
+			"sshKeyFile": "credential:ssh-fleet-key",
+			"knownHostsFile": "/etc/qorpera-ops-gateway/known_hosts"
+		},
+		"node02": {
+			"label": "company41-node-02",
+			"host": "100.80.160.64",
+			"sshUser": "company41-admin",
+			"sshKeyFile": "credential:ssh-fleet-key",
+			"knownHostsFile": "/etc/qorpera-ops-gateway/known_hosts"
+		}
+	},
+	"databases": {
+		"db-primary": {
+			"host": "db-primary.qorpera.internal",
+			"port": 5432,
+			"database": "postgres",
+			"user": "qorpera_ops_readonly",
+			"passwordFile": "credential:db-primary-ro-password",
+			"caFile": "/etc/qorpera-ops-gateway/db-ca.crt",
+			"caSha256": "0000000000000000000000000000000000000000000000000000000000000000",
+			"maxRows": 200,
+			"maxBytes": 524288,
+			"statementTimeoutMs": 10000
+		},
+		"data-primary": {
+			"host": "data-primary.qorpera.internal",
+			"port": 5432,
+			"database": "postgres",
+			"user": "qorpera_ops_readonly",
+			"passwordFile": "credential:data-primary-ro-password",
+			"caFile": "/etc/qorpera-ops-gateway/data-ca.crt",
+			"caSha256": "0000000000000000000000000000000000000000000000000000000000000000",
+			"maxRows": 200,
+			"maxBytes": 524288,
+			"statementTimeoutMs": 10000
+		}
+	},
+	"testMachines": {
+		"sshKeyFile": "credential:ssh-testvm-key",
+		"knownHostsFile": "/etc/qorpera-ops-gateway/known_hosts_test_machines",
+		"workDir": "/var/lib/qorpera-ops-gateway/test-workspaces",
+		"machines": [
+			{
+				"name": "node02",
+				"host": "tester@10.201.0.2",
+				"jump": "company41-node-02"
+			},
+			{
+				"name": "node01",
+				"host": "tester@10.201.0.3",
+				"jump": "company41-node-01"
+			}
+		]
+	},
+	"limits": {
+		"maxRequestBodyBytes": 1048576,
+		"maxPatchBundleBytes": 26214400,
+		"maxLogLines": 1000,
+		"maxConcurrentTestRuns": 6,
+		"sessionTtlSeconds": 43200,
+		"challengeTtlSeconds": 300,
+		"requireUserVerification": true
+	}
+}

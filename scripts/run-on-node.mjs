@@ -4,6 +4,7 @@ import { existsSync, lstatSync, mkdtempSync, readFileSync, readlinkSync, renameS
 import { constants, homedir, hostname, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { createOpsClient } from "../deploy/ops-gateway/qops.mjs";
 import { check as checkComments, describeFindings } from "./check-comments.mjs";
 import {
 	ALL_STARTED,
@@ -81,6 +82,8 @@ Options: --install / --no-install   run npm ci --ignore-scripts first (default: 
                                     comparing file contents (for checkouts made fresh per run, such as
                                     pr-loop's merged trees)
          --no-status                do not post the result as a GitHub status on the commit
+         --gateway URL              dispatch through the Qorpera Ops Gateway instead of direct SSH
+         --no-gateway               force direct SSH even when QORPERA_OPS_GATEWAY_URL is set
          --dry-run                  print what would run and where, change nothing
 
 Machines: node02 (tester@10.201.0.2 via company41-node-02), node01 (tester@10.201.0.3 via company41-node-01).
@@ -96,7 +99,9 @@ A named suite run on a clean, pushed commit posts its result as the commit statu
 
 Target (environment): QORPERA_TEST_MACHINE      one other machine instead of the list (default tester@10.201.0.2)
                       QORPERA_TEST_MACHINE_JUMP its jump host (default company41-node-02; empty: connect directly)
-                      QORPERA_TEST_MACHINE_KEY  default ~/.ssh/id_ed25519_qorpera_testvm`;
+                      QORPERA_TEST_MACHINE_KEY  default ~/.ssh/id_ed25519_qorpera_testvm
+                      QORPERA_OPS_GATEWAY_URL   dispatch via Ops Gateway (e.g. https://ops.qorpera.com)
+                      QORPERA_OPS_GATEWAY_TOKEN scoped Ops Gateway API token (qops_...)`;
 
 /** The operator test machines, one VM per node (deploy/test-machine/README.md), each reached through its node's
  * own SSH login. Both nodes' bridges are 10.201.0.0/24; each VM has its own address there, so each has its own
@@ -260,6 +265,8 @@ export function parseArgs(argv) {
 		parts: null,
 		failFast: false,
 		quick: false,
+		gateway: null,
+		noGateway: false,
 	};
 	let i = 0;
 	for (; i < argv.length && argv[i] !== "--" && argv[i].startsWith("--"); i++) {
@@ -276,10 +283,21 @@ export function parseArgs(argv) {
 		else if (flag === "--front") options.front = true;
 		else if (flag === "--quick") options.quick = true;
 		else if (flag === "--fail-fast") options.failFast = true;
-		else if (["--env", "--record", "--base", "--from-release", "--machine", "--tree", "--cores", "--parts"].includes(flag)) {
+		else if (flag === "--no-gateway") options.noGateway = true;
+		else if (["--env", "--record", "--base", "--from-release", "--machine", "--tree", "--cores", "--parts", "--gateway"].includes(flag)) {
 			const value = argv[++i];
 			if (value === undefined) throw new Error(`${flag} needs a value`);
 			if (flag === "--record") options.record = value;
+			else if (flag === "--gateway") {
+				let parsedUrl;
+				try {
+					parsedUrl = new URL(value);
+				} catch {
+					throw new Error(`Invalid --gateway ${value}`);
+				}
+				if (parsedUrl.protocol !== "https:" && parsedUrl.protocol !== "http:") throw new Error(`Invalid --gateway ${value}`);
+				options.gateway = parsedUrl.origin;
+			}
 			else if (flag === "--cores") {
 				if (!/^[1-9][0-9]?$/.test(value)) throw new Error(`Invalid --cores ${value}`);
 				options.cores = Number(value);
@@ -340,6 +358,7 @@ export function parseArgs(argv) {
 				build: options.build,
 				suite,
 				command: [],
+				extraArgs: extra,
 				quick: false,
 				plain: plain(options, suite, extra),
 			};
@@ -356,7 +375,7 @@ export function parseArgs(argv) {
 	if (options.quick && suite && !only && !suite.startsWith("scripts/"))
 		throw new Error(`--quick is for one short command, after -- or scripts/<file>.mjs, not for ${suite}`);
 	if (quick && options.front) throw new Error(`--front is for the CPU lane; ${only ? "a hosted-db --only run" : "a --quick run"} has the quick lane`);
-	return { ...options, install, build, suite, command, quick, limit: options.quick ? QUICK_LIMIT_SECONDS : null, plain: plain(options, suite, extra) };
+	return { ...options, install, build, suite, command, extraArgs: extra, quick, limit: options.quick ? QUICK_LIMIT_SECONDS : null, plain: plain(options, suite, extra) };
 }
 
 /** The suite exactly as named: no suite arguments, environment, sudo or install/build override. Only such a
@@ -1542,9 +1561,153 @@ export function changedFiles(root, base, untracked) {
 	return { mergeBase, files: [...new Set([...tracked, ...untracked])].sort() };
 }
 
+export function resolveGatewaySettings(options, env = process.env) {
+	if (options.noGateway) return null;
+	const url = options.gateway || env.QORPERA_OPS_GATEWAY_URL || "";
+	if (!url) return null;
+	return { url, token: env.QORPERA_OPS_GATEWAY_TOKEN || "" };
+}
+
+export function buildGatewayTestPayload({ root, options, source, untracked }) {
+	if (options.sudo) {
+		throw new Error("--sudo is not supported through the ops gateway");
+	}
+	let gatewaySource;
+	const isPushedClean =
+		!source.dirty &&
+		(() => {
+			try {
+				return git(root, ["branch", "-r", "--contains", source.head]).toString("utf8").trim().length > 0;
+			} catch {
+				return false;
+			}
+		})();
+	if (isPushedClean) {
+		gatewaySource = { kind: "git", ref: source.head };
+	} else {
+		let baseRef = source.head;
+		try {
+			baseRef = git(root, ["merge-base", options.base, "HEAD"]).toString("utf8").trim() || source.head;
+		} catch {}
+		const diffTracked = git(root, ["diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", baseRef])
+			.toString("utf8")
+			.split("\0")
+			.filter(Boolean);
+		const changedPaths = [...new Set([...diffTracked, ...untracked])].sort();
+		const files = [];
+		const deleted = [];
+		for (const relPath of changedPaths) {
+			const abs = join(root, relPath);
+			if (!exists(root, relPath)) {
+				deleted.push(relPath);
+				continue;
+			}
+			const stat = lstatSync(abs);
+			if (stat.isSymbolicLink()) {
+				throw new Error(`Symbolic links are not supported in gateway patches: ${relPath}`);
+			}
+			files.push({
+				path: relPath,
+				contentBase64: readFileSync(abs).toString("base64"),
+				executable: Boolean(stat.mode & 0o111),
+			});
+		}
+		gatewaySource = { kind: "patch", baseRef, files, deleted };
+	}
+	return {
+		...(options.suite ? { suite: options.suite } : { command: options.command }),
+		source: gatewaySource,
+		options: {
+			base: options.base,
+			fromRelease: options.fromRelease,
+			machine: options.machine,
+			quick: options.quick,
+			front: options.front,
+			failFast: options.failFast,
+			install: options.install,
+			build: options.build,
+			cores: options.cores,
+			parts: options.parts,
+			extraArgs: options.extraArgs ?? [],
+			env: options.env,
+		},
+	};
+}
+
+export async function runViaGateway({
+	gateway,
+	root,
+	options,
+	source,
+	untracked,
+	fetchImpl = fetch,
+	stdout = process.stdout,
+	stderr = process.stderr,
+}) {
+	const payload = buildGatewayTestPayload({ root, options, source, untracked });
+	if (options.dryRun) {
+		stdout.write(
+			`${JSON.stringify(
+				{
+					mode: "gateway",
+					gatewayUrl: gateway.url,
+					suite: payload.suite ?? null,
+					command: payload.command ?? null,
+					source:
+						payload.source.kind === "git"
+							? payload.source
+							: {
+									kind: "patch",
+									baseRef: payload.source.baseRef,
+									filesCount: payload.source.files.length,
+									deletedCount: payload.source.deleted.length,
+								},
+					options: payload.options,
+				},
+				null,
+				2,
+			)}\n`,
+		);
+		return 0;
+	}
+	const client = createOpsClient({ url: gateway.url, token: gateway.token, fetchImpl });
+	const started = await client.startTestRun(payload);
+	stderr.write(`== run-on-node: gateway test run ${started.id} (${gateway.url})\n`);
+	let cancelling = false;
+	const onSignal = (sig, code) => () => {
+		if (cancelling) return;
+		cancelling = true;
+		stderr.write(`== run-on-node: cancelling gateway run ${started.id} (${sig})\n`);
+		void client.cancelTestRun(started.id).finally(() => process.exit(code));
+	};
+	const sigint = onSignal("SIGINT", 130);
+	const sigterm = onSignal("SIGTERM", 143);
+	process.once("SIGINT", sigint);
+	process.once("SIGTERM", sigterm);
+	let finalRecord = null;
+	try {
+		await client.streamTestRun(started.id, (event, raw) => {
+			if (event === "chunk") {
+				stdout.write(JSON.parse(raw).text);
+			} else if (event === "done") {
+				finalRecord = JSON.parse(raw);
+			}
+		});
+	} finally {
+		process.off("SIGINT", sigint);
+		process.off("SIGTERM", sigterm);
+	}
+	if (!finalRecord) finalRecord = await client.getTestRun(started.id);
+	if (options.record) {
+		writeWhole(options.record, `${JSON.stringify(finalRecord.resultRecord ?? finalRecord, null, 2)}\n`);
+	}
+	return finalRecord.exitCode ?? (finalRecord.status === "passed" ? 0 : 1);
+}
+
 async function main() {
 	const options = parseArgs(process.argv.slice(2));
 	const root = git(process.cwd(), ["rev-parse", "--show-toplevel"]).toString().trim();
+	const gateway = resolveGatewaySettings(options, process.env);
 	const machines = candidateMachines(options.machine, process.env);
 	const key = process.env.QORPERA_TEST_MACHINE_KEY || join(homedir(), ".ssh", "id_ed25519_qorpera_testvm");
 	const { files, untracked } = workingTreeFiles(root);
@@ -1588,6 +1751,9 @@ async function main() {
 		options.command = ["bash", "-c", planScript(plan.steps, { cores: options.cores, stepWorkers, failFast: options.failFast })];
 		options.build = options.build ?? plan.build;
 		if (options.build && !options.install) throw new Error("--build needs --install");
+	}
+	if (gateway) {
+		return runViaGateway({ gateway, root, options, source, untracked });
 	}
 	// The base copy unchanged files are taken from on the machine (and from another checkout's, copyOptions): one per checkout, so a run copies only what
 	// changed since its checkout's last run. A checkout made fresh for each run (pr-loop's merged trees, a new

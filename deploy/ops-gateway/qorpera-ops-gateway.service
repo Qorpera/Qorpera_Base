@@ -1,0 +1,43 @@
+[Unit]
+Description=Qorpera Ops Gateway (standalone fleet inspection and test runner)
+Documentation=https://github.com/Qorpera/Qorpera_Base/blob/master/deploy/ops-gateway/README.md
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/etc/qorpera-ops-gateway/config.json
+
+[Service]
+Type=simple
+User=qorpera-ops-gateway
+Group=qorpera-ops-gateway
+ExecStart=/usr/bin/node /opt/qorpera-ops-gateway/cli.mjs serve --config /etc/qorpera-ops-gateway/config.json
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ReadWritePaths=/var/lib/qorpera-ops-gateway
+UMask=0077
+LimitCORE=0
+MemoryMax=1G
+MemorySwapMax=0
+TasksMax=256
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target
