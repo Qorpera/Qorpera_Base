@@ -65,7 +65,7 @@ import {
 import { folderWriterFixture } from "./fixtures/folder-writer-fixture.ts";
 import { nativeCompanyContextFixture } from "./fixtures/native-company-context-fixture.ts";
 
-function toolContext(runId = randomUUID()): CloudToolContext {
+function toolContext(runId: string = randomUUID()): CloudToolContext {
 	return {
 		companyId: randomUUID(),
 		runId,
@@ -75,7 +75,7 @@ function toolContext(runId = randomUUID()): CloudToolContext {
 	};
 }
 
-function toolBinding(runId = randomUUID()): CloudNativeToolBinding {
+function toolBinding(runId: string = randomUUID()): CloudNativeToolBinding {
 	return {
 		leaseId: randomUUID(),
 		runId,

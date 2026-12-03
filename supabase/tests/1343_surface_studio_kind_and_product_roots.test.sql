@@ -22,6 +22,7 @@ declare
 	v_company_b uuid := '13430000-0000-4000-8000-000000000011';
 	v_product_1 uuid;
 	v_product_2 uuid;
+	v_archived_product uuid;
 	v_report_id uuid;
 	v_db_id uuid;
 	v_session_product uuid;
@@ -75,11 +76,19 @@ begin
 	perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
 	set local role service_role;
 
-	perform public.qorpera_native_surface_propose(
+	v_archived_product := (public.qorpera_native_surface_propose(
 		v_company_a, 'archived-product', 'Archived Product', 'products', 'studio', 'folder',
 		'figure:parcel', null, 'surfaces/archived-product', 'studio_overlay', null, 'product', null, false, false
-	);
-	perform public.qorpera_native_surface_archive(v_company_a, null, 'archived-product');
+	) ->> 'id')::uuid;
+	reset role;
+
+	perform pg_temp.spkr_as(v_owner);
+	set local role authenticated;
+	perform public.qorpera_archive_surface(v_archived_product);
+	reset role;
+
+	perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
+	set local role service_role;
 
 	v_roots := public.qorpera_surface_shared_product_folder_roots(v_company_a);
 	perform pg_temp.spkr_assert(
