@@ -18,7 +18,13 @@ import {
 	validateConfig,
 } from "./config.mjs";
 import { buildMigrationBodySql, buildSignedNodeRelease, buildTransactionSql, validateMigrationSql } from "./deploys.mjs";
-import { maskSqlLiteralsAndComments, redactSensitiveOutput, validateReadOnlySql, verifyPinnedCaFile } from "./fleet.mjs";
+import {
+	maskSqlLiteralsAndComments,
+	parseTemperatures,
+	redactSensitiveOutput,
+	validateReadOnlySql,
+	verifyPinnedCaFile,
+} from "./fleet.mjs";
 import { runQopsCli } from "./qops.mjs";
 import { createOpsGatewayApp } from "./server.mjs";
 import { decodeCbor, verifyAuthenticationResponse, verifyRegistrationResponse } from "./webauthn.mjs";
@@ -1877,6 +1883,191 @@ test("round-2 security regressions: symlink workspace traversal, _shared edge sy
 			goodSpecDep.plan.releaseFileDigests["provider.mjs"].sha256,
 			createHash("sha256").update("console.log('provider');\n").digest("hex"),
 		);
+	} finally {
+		await app.close();
+		rmSync(tempDir, { recursive: true, force: true });
+	}
+});
+
+test("node health telemetry: temperature parsing, fleet load/spread/temps endpoint, history ring buffer and qops", async () => {
+	const parsed = parseTemperatures(
+		[
+			"hwmon|nct6799|AUXTIN2|-62000",
+			"hwmon|nct6799|PCH_CHIP_TEMP|0",
+			"hwmon|nct6799|SYSTIN|40000",
+			"hwmon|k10temp|Tctl|51750",
+			"hwmon|k10temp|Tccd1|55250",
+			"hwmon|nvme|Composite|44850",
+			"hwmon|nvme|Sensor 2|50850",
+			"hwmon|spd5118|temp1|41000",
+			"hwmon|spd5118|temp1|42000",
+			"hwmon|amdgpu|edge|48000",
+			"hwmon|r8169_0_700:00|temp1|56000",
+		].join("\n"),
+	);
+	assert.equal(parsed.cpuCelsius, 51.8);
+	assert.equal(parsed.cpuPeakCelsius, 55.3);
+	assert.equal(parsed.nvmeCelsius, 44.9);
+	assert.equal(parsed.maxCelsius, 56);
+	assert.equal(parsed.sensors.some((s) => s.label === "AUXTIN2" || s.label === "PCH_CHIP_TEMP"), false);
+	assert.deepEqual(
+		parsed.sensors.filter((s) => s.category === "memory").map((s) => s.label),
+		["temp1 #1", "temp1 #2"],
+	);
+
+	const tempDir = mkdtempSync(join(tmpdir(), "qops-health-"));
+	const config = makeTestConfig(tempDir, {
+		deploy: {
+			nodeOrder: ["node01", "node02"],
+			nodeIds: {
+				node01: "11111111-1111-4111-8111-111111111111",
+				node02: "22222222-2222-4222-8222-222222222222",
+			},
+		},
+	});
+	const app = createOpsGatewayApp(config, {
+		fleetOverrides: {
+			async execSsh(node, argv) {
+				const joined = argv.join(" ");
+				if (joined.includes("===HOSTNAME===")) {
+					const isN1 = node.name === "node01";
+					return {
+						stdout: [
+							"===HOSTNAME===",
+							node.label,
+							"===UPTIME===",
+							"100000 50000",
+							"===LOAD===",
+							isN1 ? "3.20 2.50 2.00 1/200 100" : "1.60 1.20 1.00 1/150 100",
+							"===CPU===",
+							"32",
+							"===MEM===",
+							isN1
+								? "MemTotal: 100000000 kB\nMemAvailable: 60000000 kB\nMemFree: 40000000 kB"
+								: "MemTotal: 100000000 kB\nMemAvailable: 75000000 kB\nMemFree: 50000000 kB",
+							"===DF===",
+							"Filesystem 1B-blocks Used Available Use% Mounted on\n/dev/nvme0n1 1000 400 600 40% /",
+							"===TEMPS===",
+							isN1
+								? "hwmon|k10temp|Tctl|56000\nhwmon|k10temp|Tccd1|61500\nhwmon|nvme|Composite|45000"
+								: "hwmon|k10temp|Tctl|48000\nhwmon|nvme|Composite|41000",
+							"===AGENT===",
+							JSON.stringify({ current: 20 }),
+						].join("\n"),
+						stderr: "",
+					};
+				}
+				if (argv.includes("/usr/sbin/lxc")) {
+					const instances =
+						node.name === "node01"
+							? [
+									{ project: "coding", name: "c1", type: "virtual-machine", status: "Running", state: {} },
+									{ project: "coding", name: "c2", type: "virtual-machine", status: "Running", state: {} },
+									{ project: "default", name: "r1", type: "container", status: "Running", state: {} },
+									{ project: "coding", name: "c3", type: "virtual-machine", status: "Stopped", state: {} },
+								]
+							: [{ project: "coding", name: "c4", type: "virtual-machine", status: "Running", state: {} }];
+					return { stdout: JSON.stringify(instances), stderr: "" };
+				}
+				throw new Error(`Unexpected SSH argv: ${joined}`);
+			},
+			async execPsql() {
+				return {
+					stdout: JSON.stringify([
+						{
+							id: "11111111-1111-4111-8111-111111111111",
+							label: "native25-phql-a1",
+							enabled: true,
+							runs_enabled: true,
+							last_resort: false,
+							cpu_millis: 32000,
+							memory_bytes: 131672096768,
+							headroom_cpu_millis: 27000,
+							headroom_memory_bytes: 70000000000,
+							version: 44,
+						},
+						{
+							id: "22222222-2222-4222-8222-222222222222",
+							label: "native26-phql-b1",
+							enabled: true,
+							runs_enabled: true,
+							last_resort: false,
+							cpu_millis: 32000,
+							memory_bytes: 131671822336,
+							headroom_cpu_millis: 27000,
+							headroom_memory_bytes: 90000000000,
+							version: 37,
+						},
+					]),
+					stderr: "",
+				};
+			},
+		},
+	});
+	const bound = await app.listen();
+	const baseUrl = `http://127.0.0.1:${bound.port}`;
+	try {
+		const tok = app.store.createAutomationToken({ name: "health-reader", scopes: ["fleet:read"] });
+		const noScopeTok = app.store.createAutomationToken({ name: "db-only", scopes: ["db:read"] });
+
+		const denied = await fetch(`${baseUrl}/v1/fleet/health`, {
+			headers: { authorization: `Bearer ${noScopeTok.token}` },
+		});
+		assert.equal(denied.status, 403);
+
+		const res = await fetch(`${baseUrl}/v1/fleet/health`, {
+			headers: { authorization: `Bearer ${tok.token}` },
+		});
+		assert.equal(res.status, 200);
+		const health = await res.json();
+		assert.equal(health.nodes.node01.cpuCount, 32);
+		assert.equal(health.nodes.node01.loadPercent, 10);
+		assert.equal(health.nodes.node01.memory.usedPercent, 40);
+		assert.equal(health.nodes.node01.temperatures.cpuCelsius, 56);
+		assert.equal(health.nodes.node01.temperatures.cpuPeakCelsius, 61.5);
+		assert.equal(health.nodes.node01.spread.runningInstances, 3);
+		assert.equal(health.nodes.node01.spread.stoppedInstances, 1);
+		assert.equal(health.nodes.node01.spread.runningSharePercent, 75);
+		assert.equal(health.nodes.node01.runtimeNode.label, "native25-phql-a1");
+		assert.equal(health.nodes.node02.spread.runningInstances, 1);
+		assert.equal(health.nodes.node02.spread.runningSharePercent, 25);
+		assert.equal(health.spread.totalCpuCores, 64);
+		assert.equal(health.spread.totalRunningInstances, 4);
+		assert.equal(health.spread.instanceSpread, 2);
+		assert.equal(health.spread.loadAverage1mSpread, 1.6);
+		assert.equal(health.spread.temperatureSpreadCelsius, 8);
+		assert.equal(health.spread.busiestNode, "node01");
+		assert.equal(health.spread.hottestNode, "node01");
+
+		const histRes = await fetch(`${baseUrl}/v1/fleet/health/history?minutes=60`, {
+			headers: { authorization: `Bearer ${tok.token}` },
+		});
+		assert.equal(histRes.status, 200);
+		const hist = await histRes.json();
+		assert.equal(hist.minutes, 60);
+		assert.equal(hist.samples.length, 1);
+		assert.equal(hist.samples[0].nodes.node01.cpuCelsius, 56);
+		assert.equal(hist.samples[0].nodes.node02.runningInstances, 1);
+
+		const qopsHealthOut = [];
+		assert.equal(
+			await runQopsCli(["health"], {
+				env: { OPS_GATEWAY_URL: baseUrl, OPS_GATEWAY_TOKEN: tok.token },
+				stdout: { write: (s) => qopsHealthOut.push(s) },
+			}),
+			0,
+		);
+		assert.equal(JSON.parse(qopsHealthOut.join("")).spread.totalRunningInstances, 4);
+
+		const qopsHistOut = [];
+		assert.equal(
+			await runQopsCli(["health-history", "--minutes", "120"], {
+				env: { OPS_GATEWAY_URL: baseUrl, OPS_GATEWAY_TOKEN: tok.token },
+				stdout: { write: (s) => qopsHistOut.push(s) },
+			}),
+			0,
+		);
+		assert.equal(JSON.parse(qopsHistOut.join("")).minutes, 120);
 	} finally {
 		await app.close();
 		rmSync(tempDir, { recursive: true, force: true });

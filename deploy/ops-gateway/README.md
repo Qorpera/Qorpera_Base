@@ -53,6 +53,8 @@ node scripts/run-on-node.mjs hosted-db -- --only 810 </dev/null
 
 # Direct fleet & DB inspection via qops:
 node deploy/ops-gateway/qops.mjs overview
+node deploy/ops-gateway/qops.mjs health
+node deploy/ops-gateway/qops.mjs health-history --minutes 60
 node deploy/ops-gateway/qops.mjs services node01
 node deploy/ops-gateway/qops.mjs logs node01 qorpera-coding-executor.service --lines 100
 node deploy/ops-gateway/qops.mjs logs node01 qorpera-coding-executor.service --follow
@@ -75,6 +77,8 @@ node deploy/ops-gateway/qops.mjs sql db-primary "select label, enabled, runs_ena
 | `GET,POST,DELETE /v1/tokens[/:id]` | Owner | Manage scoped Vault API keys |
 | `GET /v1/audit` | Owner | Inspect audit log |
 | `GET /v1/fleet/overview` | `fleet:read` | Nodes, DBs, active runtime bundle, test machines |
+| `GET /v1/fleet/health` | `fleet:read` | Live node load, CPU cores, workload spread (LXD & runtime nodes), and hardware temperatures |
+| `GET /v1/fleet/health/history` | `fleet:read` | Rolling 24h node-health time-series (`?minutes=1..1440`) |
 | `GET /v1/fleet/parity` | `fleet:read` | Live parity comparison across nodes |
 | `GET /v1/nodes` | `fleet:read` | List configured nodes |
 | `GET /v1/nodes/:node/{status,services,logs,lxd,guard,parity}` | `fleet:read` | Inspect node (`logs?follow=1` streams SSE) |
