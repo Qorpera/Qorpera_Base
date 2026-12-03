@@ -627,7 +627,7 @@ function enforceSurfaceFilePolicy(
 	}
 	if ((policy.mode === "cofounder" || policy.mode === "worker") && root === APPS_FOLDER) {
 		throw new CloudToolRefusal(
-			'SURFACE_FILE_POLICY_REFUSED: legacy "apps/" interfaces are retired in Surface-First mode. Use the Strategy surface (surfaces/strategy) or propose a Custom Studio Surface via propose_surface (archetype: "studio", sourceKind: "folder") and stage work via start_surface_session instead.',
+			'SURFACE_FILE_POLICY_REFUSED: legacy "apps/" interfaces are retired in Surface-First mode. Use the Strategy surface (surfaces/strategy) or create a Custom Studio Surface via create_surface (archetype: "studio", sourceKind: "folder") and stage work via start_surface_session instead.',
 		);
 	}
 	if (policy.mode === "worker") return null;

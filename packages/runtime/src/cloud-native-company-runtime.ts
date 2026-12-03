@@ -248,10 +248,11 @@ import {
 import {
 	type CloudSurfaceToolsPort,
 	type ControlPlaneSurfaceToolsPortOptions,
+	createArchiveSurfaceTool,
 	createConfigureSurfaceRuntimeTool,
 	createControlPlaneSurfaceToolsPort,
+	createCreateSurfaceTool,
 	createManageSurfaceAutomationTool,
-	createProposeSurfaceTool,
 	createStartSurfaceSessionTool,
 	createSteerSurfaceSessionTool,
 	parseSurfaceAskOptions,
@@ -328,11 +329,11 @@ function confirmNativeAdmission(answer: unknown, expected: Readonly<Record<strin
 
 export { type ControlPlaneSurfaceToolsPortOptions, createControlPlaneSurfaceToolsPort, type SurfaceToolsRpcClient };
 
-type CloudRuntimeSurfaceToolsPort = Pick<CloudSurfaceToolsPort, "proposeSurface" | "startSurfaceSession"> &
+type CloudRuntimeSurfaceToolsPort = Pick<CloudSurfaceToolsPort, "createSurface" | "startSurfaceSession"> &
 	Partial<
 		Pick<
 			CloudSurfaceToolsPort,
-			"listSurfaceSenses" | "manageAutomation" | "steerSurfaceSession" | "configureSurfaceRuntime"
+			"archiveSurface" | "listSurfaceSenses" | "manageAutomation" | "steerSurfaceSession" | "configureSurfaceRuntime"
 		>
 	>;
 
@@ -1882,7 +1883,14 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 										...(work.isWorker || !this.#surfaceTools
 											? []
 											: [
-													createProposeSurfaceTool(this.#surfaceTools),
+													createCreateSurfaceTool(this.#surfaceTools),
+													...(context.agentKind === "cofounder" && this.#surfaceTools.archiveSurface
+														? [
+																createArchiveSurfaceTool(binding, {
+																	archiveSurface: this.#surfaceTools.archiveSurface,
+																}),
+															]
+														: []),
 													createStartSurfaceSessionTool({
 														startSurfaceSession: (sessionRequest, toolContext) =>
 															this.#surfaceTools!.startSurfaceSession(

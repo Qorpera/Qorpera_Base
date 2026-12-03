@@ -113,6 +113,7 @@ declare
 	v_studio_surface uuid;
 	v_ops_surface uuid;
 	v_code_surface uuid;
+	v_draft_surface uuid;
 	v_studio_session uuid;
 	v_ops_session uuid;
 	v_code_session uuid;
@@ -168,14 +169,15 @@ begin
 		v_company_a, 'website', 'Website', 'products', 'live_build', 'code_repo',
 		'globe', 'surfaces/website', null, 'static_site', 'Public marketing site', 'website', null, false, true
 	) ->> 'id')::uuid;
-	perform public.qorpera_propose_surface(
+	v_draft_surface := (public.qorpera_propose_surface(
 		v_company_a, 'draft-room', 'Draft Room', 'products', 'studio', 'folder',
-		'page', null, 'surfaces/draft-room', 'studio_overlay', 'Unapproved draft', 'custom', null, false, false
-	);
+		'page', null, 'surfaces/draft-room', 'studio_overlay', 'Archived draft', 'custom', null, false, false
+	) ->> 'id')::uuid;
 	reset role;
 
 	perform pg_temp.cict_as(v_owner);
 	set local role authenticated;
+	perform public.qorpera_archive_surface(v_draft_surface);
 	v_studio_session := (public.qorpera_start_surface_session(v_studio_surface, 'Inspect pricing data', 'Pricing Lab') ->> 'id')::uuid;
 	v_ops_session := (public.qorpera_start_surface_session(v_ops_surface, 'Review invoices', 'Ops Desk') ->> 'id')::uuid;
 	v_code_session := (public.qorpera_start_surface_session(v_code_surface, 'Build homepage', 'Website') ->> 'id')::uuid;

@@ -19,7 +19,7 @@ import {
 	sectionNameOk,
 } from "../../cloud/surface-rail-layout.ts";
 import { type MenuEntry, menuPoint, openContextMenu, pressToOpenMenu } from "../../ui/context-menu.ts";
-import { confirmDialog, h, icon, linkHref, setLinkHref } from "../../ui/dom.ts";
+import { confirmDialog, h, linkHref, setLinkHref } from "../../ui/dom.ts";
 import { matchesKey } from "../../ui/keys.ts";
 import { nameDialog } from "../../ui/name-dialog.ts";
 import { presentationLocale, t } from "../../ui/preferences.ts";
@@ -280,46 +280,6 @@ function syncSurfaceRow(
 	}
 }
 
-function proposedSurfaceRow(surface: SurfaceSummary, look: SurfaceLook, busy: boolean): HTMLElement {
-	return h(
-		"div",
-		{ class: "rail-surface-proposed", "data-proposed-surface": surface.slug },
-		surfaceTile(surface, look, "is-small"),
-		h("span", { class: "rail-surface-name" }, surface.title),
-		h("span", { class: "rail-proposed-tag" }, t("Proposed")),
-		h(
-			"span",
-			{ class: "rail-proposed-actions" },
-			h(
-				"button",
-				{
-					type: "button",
-					class: "rail-proposed-btn is-approve",
-					disabled: busy,
-					"aria-label": t("Approve {title}", { title: surface.title }),
-					title: t("Approve surface"),
-					"data-act": "approve-surface",
-					"data-surface": surface.id,
-				},
-				icon("check"),
-			),
-			h(
-				"button",
-				{
-					type: "button",
-					class: "rail-proposed-btn is-dismiss",
-					disabled: busy,
-					"aria-label": t("Dismiss {title}", { title: surface.title }),
-					title: t("Dismiss proposed surface"),
-					"data-act": "dismiss-surface",
-					"data-surface": surface.id,
-				},
-				icon("close"),
-			),
-		),
-	);
-}
-
 export interface SurfaceRailArranger {
 	layout(): SurfaceRailLayout | undefined;
 	canArrange(): boolean;
@@ -344,7 +304,6 @@ export class SurfaceRail {
 	readonly #crew = new CrewFigures();
 	readonly #groups = new Map<string, HTMLElement>();
 	readonly #rows = new Map<string, SurfaceRowEntry & { readonly item: HTMLElement }>();
-	readonly #proposedRows = new Map<string, { readonly el: HTMLElement; readonly key: string }>();
 	readonly #deleting = new Set<string>();
 	readonly #savingFigures = new Map<string, SurfaceFigureId>();
 	#hoveredFigure: { readonly surfaceId: string; readonly figure: SurfaceFigureId } | undefined;
@@ -750,9 +709,7 @@ export class SurfaceRail {
 			(surface) => surfaceLookOf(surface, looks).kind === "inbox",
 		);
 		this.#arranged = arrangeSurfaces(companyOrder, layout);
-		const proposed = state.surfaces.filter((surface) => surface.status === "proposed");
 		const seenActive = new Set<string>();
-		const seenProposed = new Set<string>();
 		const item = (listed: SurfaceSummary): HTMLElement => {
 			const asksMe = askedToPublish(listed, this.#store.userId);
 			const look = surfaceLookOf(listed, looks);
@@ -777,25 +734,6 @@ export class SurfaceRail {
 			}
 			return entry.item;
 		};
-		const proposedItem = (surface: SurfaceSummary): HTMLElement => {
-			seenProposed.add(surface.id);
-			const look = surfaceLookOf(surface, looks);
-			const busy = Boolean(state.busy[`surface:${surface.id}`]);
-			const key = JSON.stringify([
-				surface.slug,
-				surface.title,
-				surfaceFigureOf(surface, look),
-				surfaceTint(look),
-				busy,
-				presentationLocale(),
-			]);
-			let entry = this.#proposedRows.get(surface.id);
-			if (!entry || entry.key !== key) {
-				entry = { el: proposedSurfaceRow(surface, look, busy), key };
-				this.#proposedRows.set(surface.id, entry);
-			}
-			return entry.el;
-		};
 		const group = (id: string): HTMLElement => {
 			let el = this.#groups.get(id);
 			if (!el) {
@@ -807,7 +745,7 @@ export class SurfaceRail {
 		const loose = group(LOOSE_ZONE);
 		loose.className = `rail-surface-group rail-surface-loose${this.#arranged.loose.length ? "" : " is-empty"}`;
 		loose.dataset.dropZone = LOOSE_ZONE;
-		reconcileChildren(loose, [...this.#arranged.loose.map(item), ...proposed.map(proposedItem)]);
+		reconcileChildren(loose, this.#arranged.loose.map(item));
 		const sections = this.#arranged.sections.map((section) => {
 			const titleId = `rail-surface-section-${section.id}`;
 			const el = group(`${SECTION_ZONE}${section.id}`);
@@ -833,10 +771,9 @@ export class SurfaceRail {
 		const zones = new Set([LOOSE_ZONE, ...this.#arranged.sections.map((section) => `${SECTION_ZONE}${section.id}`)]);
 		for (const id of [...this.#groups.keys()]) if (!zones.has(id)) this.#groups.delete(id);
 		for (const id of [...this.#rows.keys()]) if (!seenActive.has(id)) this.#rows.delete(id);
-		for (const id of [...this.#proposedRows.keys()]) if (!seenProposed.has(id)) this.#proposedRows.delete(id);
 		if (activeSlug !== this.#activeSlug) this.#pendingRevealSlug = activeSlug;
 		reconcileChildren(this.el, [loose, ...sections]);
-		this.el.hidden = this.#arranged.loose.length + proposed.length + this.#arranged.sections.length === 0;
+		this.el.hidden = this.#arranged.loose.length + this.#arranged.sections.length === 0;
 		this.#crew.settle();
 		this.#shown = deps;
 		this.#activeSlug = activeSlug;
@@ -956,20 +893,6 @@ export class SurfaceRail {
 		const title = (event.target as Element).closest<HTMLElement>("[data-surface-section]");
 		if (title) {
 			this.#sectionMenu(event, title);
-			return;
-		}
-		const target = (event.target as Element).closest<HTMLElement>("[data-act]");
-		if (!target || !this.el.contains(target)) return;
-		event.preventDefault();
-		const { act, surface } = target.dataset;
-		const store = this.#store;
-		switch (act) {
-			case "approve-surface":
-				if (surface) void store.approveProposedSurface(surface);
-				return;
-			case "dismiss-surface":
-				if (surface) void store.archiveSurface(surface);
-				return;
 		}
 	}
 }

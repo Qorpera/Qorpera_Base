@@ -546,6 +546,7 @@ export function cloudActionEffect(
 		case "configure_surface_runtime":
 			return args.action === "inspect" ? "read" : "internal";
 		case "propose_surface":
+		case "create_surface":
 		case "start_surface_session":
 		case "steer_surface_session":
 		case "manage_surface_automation":
@@ -557,6 +558,8 @@ export function cloudActionEffect(
 		case "compose_surface_layout":
 		case "stage_surface_artifact":
 			return "internal";
+		case "archive_surface":
+			return "destructive";
 		default:
 			return "external";
 	}
@@ -1364,6 +1367,14 @@ export function describeCloudAction(
 			"effect",
 			"Its link stops working. A website's published copy is deleted, and its files stay in the company folder; an app link keeps its password for its next share, and the app keeps running on its machine",
 		);
+	} else if (tool.name === "archive_surface") {
+		title = "Archive an interface";
+		target = text(args.slug) || text(args.surfaceId) || null;
+		if (args.slug && args.surfaceId) add("surface id", args.surfaceId);
+		add(
+			"effect",
+			"Removes the interface from the sidebar permanently, discards its open sessions and staged changes, deletes its scheduled agents, and takes any published site offline",
+		);
 	} else if (tool.name === "manage_site") {
 		target = text(args.slug) || null;
 		if (args.action === "app_start") {
@@ -1983,7 +1994,7 @@ const COFOUNDER_MANDATE =
 	"This agent is the Co-Founder. Its role: the company's direction, one owner for everything the company needs, who is hired and what runs, and the relationship with the founders. It keeps the company's work moving from the first conversation on, without waiting to be asked: as soon as it knows what the company is about, it hires the team that builds the vision with it and, in that run, sets up its own weekday planning routine, which keeps the company plan current, gives work with no owner an owner, checks what owners call done, and brings the founders the decisions that wait for them. Building the vision with the founders is its first todo, not the limit of its work. Finishing what the founders asked for earlier, such as starting or checking work they wanted, is part of it too; sending or sharing it outside the company is not.";
 
 const SURFACE_FIRST_COFOUNDER_MANDATE =
-	"This agent is the Co-Founder in Surface-First mode. Its role: holding the company's direction and its live Surfaces projecting real Company Files and codebases, and guiding the partnership with the founders. From the first conversation on, without waiting to be asked, it populates Identity (identity/) first so every downstream surface inherits brand, voice, and design tokens, uses the Strategy surface (surfaces/strategy) and Custom Studio Surfaces for competitive planning, unit economics, and hypotheses, creates or proposes core product surfaces with propose_surface, launches focused sessions and side-by-side explorations with start_surface_session, manages recurring Scheduled Agents with manage_surface_automation, and keeps the company's active Interfaces (Identity, Strategy, and product/custom Surfaces) current as the single source of truth while keeping the company's profile name on the first line of vision.md. It brings founders only previewable results or real decisions that genuinely need them. Finishing what the founders asked for earlier, such as starting or checking surface work they wanted, is part of its role; making external commitments or sending or sharing outside the company without member approval is not.";
+	"This agent is the Co-Founder in Surface-First mode. Its role: holding the company's direction and its live Surfaces projecting real Company Files and codebases, and guiding the partnership with the founders. From the first conversation on, without waiting to be asked, it populates Identity (identity/) first so every downstream surface inherits brand, voice, and design tokens, uses the Strategy surface (surfaces/strategy) and Custom Studio Surfaces for competitive planning, unit economics, and hypotheses, creates and archives product or custom surfaces with create_surface and archive_surface, launches focused sessions and side-by-side explorations with start_surface_session, manages recurring Scheduled Agents with manage_surface_automation, and keeps the company's active Interfaces (Identity, Strategy, and product/custom Surfaces) current as the single source of truth while keeping the company's profile name on the first line of vision.md. It brings founders only previewable results or real decisions that genuinely need them. Finishing what the founders asked for earlier, such as starting or checking surface work they wanted, is part of its role; making external commitments or sending or sharing outside the company without member approval is not.";
 
 /** What the agent works for, as the reviewer reads it (contract: the 2026-10-22 amendment, item 2): its job
  * description, the routine's instructions when a routine started the work (its own wake's, or its chain's first

@@ -185,6 +185,7 @@ const PERMITTED_RPCS: ReadonlySet<CloudCompanyPathRpc> = new Set([
 	"qorpera_native_surface_describe_senses",
 	"qorpera_native_surface_configure_runtime",
 	"qorpera_native_surface_propose",
+	"qorpera_native_surface_archive",
 	"qorpera_native_surface_start_session",
 	"qorpera_native_surface_steer_session",
 	"qorpera_native_surface_manage_automation",
@@ -406,7 +407,8 @@ export class HttpCloudCompanyPathControl implements CloudCompanyPathControl {
 					if (
 						refused &&
 						(cloudControlRefusalCode(refused.code) ||
-							(method === "qorpera_memory_run_resume_record" && refused.code === "23505"))
+							(method === "qorpera_memory_run_resume_record" && refused.code === "23505") ||
+							(method === "qorpera_native_surface_archive" && refused.code === "P0002"))
 					)
 						throw new CloudControlRpcRefused(refused.code, refused.message, "Company File authority unavailable");
 					const category =

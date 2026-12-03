@@ -104,7 +104,6 @@ export type SurfacesClient = Pick<
 	CloudSurfacesClient,
 	| "listSurfaces"
 	| "getSurfaceWorkspace"
-	| "approveProposedSurface"
 	| "archiveSurface"
 	| "setSurfaceAutoPublish"
 	| "startSurfaceSession"
@@ -4346,20 +4345,6 @@ export class SurfacesStore {
 		void this.refreshWorkspace(surfaceId);
 		void this.refreshSurfaces();
 		return reconciled;
-	}
-
-	async approveProposedSurface(surfaceId: string): Promise<SurfaceSummary | undefined> {
-		if (!this.#options.client || isLocalSurfaceId(surfaceId)) {
-			const existing = this.state.surfaces.find((surface) => surface.id === surfaceId);
-			if (!existing) return undefined;
-			const activated: SurfaceSummary = { ...existing, status: "active" };
-			this.#putSurface(activated);
-			return activated;
-		}
-		const updated = await this.#run(`surface:${surfaceId}`, (client) => client.approveProposedSurface(surfaceId));
-		if (!updated) return undefined;
-		this.#putSurface(updated);
-		return updated;
 	}
 
 	async archiveSurface(surfaceId: string): Promise<boolean> {
