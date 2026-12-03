@@ -272,16 +272,28 @@ begin
 	perform pg_temp.base_assert(v_job #>> '{hook,hookId}' = v_hook::text and (v_job ->> 'githubHookId')::bigint = 9001,
 		'unanswered, GitHub is asked again later with the same hook: ' || coalesce(v_job::text, 'none'));
 	perform pg_temp.gh_finish(v_job, 'installed', 9001);
-	perform pg_temp.base_assert((pg_temp.gh_sync()).job_attempts = 2 and (pg_temp.gh_sync()).job_not_before > clock_timestamp(),
-		'each unanswered try counts and waits longer');
+	perform pg_temp.base_assert((pg_temp.gh_sync()).pings_unanswered = 2 and (pg_temp.gh_sync()).job_attempts = 0
+		and (pg_temp.gh_sync()).job_not_before > clock_timestamp() + interval '90 seconds',
+		'each unanswered hello counts and waits longer');
 	begin
-		update public.qorpera_github_autosyncs set job_attempts = 6, job_not_before = null where id = v_sync.id;
-		v_job := pg_temp.gh_claim() -> 'jobs' -> 0;
-		perform pg_temp.gh_finish(v_job, 'installed', 9001);
+		update public.qorpera_github_autosyncs set job_attempts = 8, pings_unanswered = 0, job_not_before = null
+		where id = v_sync.id;
+		perform pg_temp.gh_finish(pg_temp.gh_claim() -> 'jobs' -> 0, 'installed', 9001);
 		v_sync := pg_temp.gh_sync();
-		perform pg_temp.base_assert(v_sync.state = 'refused' and v_sync.refusal = 'github_unreachable'
+		perform pg_temp.base_assert(v_sync.state = 'installing' and v_sync.pings_unanswered = 1 and v_sync.hook_id = v_hook,
+			'tries GitHub did not answer before do not count against its hello');
+		raise exception 'probe' using errcode = 'QA001';
+	exception when sqlstate 'QA001' then
+		null;
+	end;
+	begin
+		update public.qorpera_github_autosyncs set pings_unanswered = 5, job_not_before = null where id = v_sync.id;
+		v_claim := pg_temp.gh_claim();
+		v_sync := pg_temp.gh_sync();
+		perform pg_temp.base_assert(jsonb_array_length(v_claim -> 'jobs') = 0 and (v_claim ->> 'settled')::integer = 1
+			and v_sync.state = 'refused' and v_sync.refusal = 'github_unreachable'
 			and v_sync.hook_id is null and v_sync.github_hook_id = 9001,
-			'GitHub never answering ends as github_unreachable, its hook kept for the next Turn on');
+			'five unanswered hellos end as github_unreachable without another call, its hook kept for the next Turn on');
 		raise exception 'probe' using errcode = 'QA001';
 	exception when sqlstate 'QA001' then
 		null;

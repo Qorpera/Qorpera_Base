@@ -43,6 +43,7 @@ create table public.qorpera_github_autosyncs (
 	job_claim uuid,
 	job_claim_until timestamptz,
 	job_attempts integer not null default 0 check (job_attempts >= 0),
+	pings_unanswered integer not null default 0 check (pings_unanswered >= 0),
 	job_not_before timestamptz,
 	created_at timestamptz not null default clock_timestamp(),
 	updated_at timestamptz not null default clock_timestamp(),
@@ -178,7 +179,7 @@ begin
 		and (public.qorpera_github_autosync_connection(p_profile_id, repo.environment_id)).id is not null
 	on conflict (environment_id, owner, name) do update
 	set state = 'installing', refusal = null, turned_on_by = excluded.turned_on_by, github_repo = excluded.github_repo,
-		branch = excluded.branch, answered_at = null, job_attempts = 0, job_not_before = null,
+		branch = excluded.branch, answered_at = null, job_attempts = 0, pings_unanswered = 0, job_not_before = null,
 		updated_at = clock_timestamp()
 	where sync.state in ('off', 'refused', 'removing');
 	return public.qorpera_github_autosync_status_json(p_profile_id);
@@ -209,7 +210,7 @@ begin
 		perform public.qorpera_github_autosync_drop_hook(v_sync.hook_id);
 		update public.qorpera_github_autosyncs
 		set state = case when github_hook_id is not null then 'removing' else 'off' end, refusal = null, hook_id = null,
-			answered_at = null, pull_wanted_at = null, job_attempts = 0, job_not_before = null,
+			answered_at = null, pull_wanted_at = null, job_attempts = 0, pings_unanswered = 0, job_not_before = null,
 			updated_at = clock_timestamp()
 		where id = v_sync.id;
 	end loop;
@@ -291,6 +292,15 @@ begin
 		for update skip locked
 	loop
 		exit when jsonb_array_length(v_jobs) >= p_limit;
+		if v_sync.state = 'installing' and v_sync.answered_at is null and v_sync.pings_unanswered >= 5 then
+			perform public.qorpera_github_autosync_drop_hook(v_sync.hook_id);
+			update public.qorpera_github_autosyncs
+			set state = 'refused', refusal = 'github_unreachable', hook_id = null, job_attempts = 0, pings_unanswered = 0,
+				job_not_before = null, updated_at = clock_timestamp()
+			where id = v_sync.id;
+			v_settled := v_settled + 1;
+			continue;
+		end if;
 		v_credential := public.qorpera_github_autosync_sealed(
 			public.qorpera_github_autosync_connection(v_sync.profile_id, v_sync.environment_id), v_authority);
 		if v_credential is null then
@@ -444,19 +454,14 @@ begin
 		return jsonb_build_object('outcome', 'retry');
 	end if;
 	if p_outcome = 'installed' and v_sync.state = 'installing' and v_sync.answered_at is null then
-		if v_sync.job_attempts < 6 then
-			update public.qorpera_github_autosyncs
-			set github_hook_id = p_github_hook_id, job_claim = null, job_claim_until = null,
-				job_not_before = clock_timestamp()
-					+ least(interval '1 minute' * power(2, v_sync.job_attempts - 1), interval '1 hour'),
-				updated_at = clock_timestamp()
-			where id = v_sync.id;
-			return jsonb_build_object('outcome', 'installed');
-		end if;
-		perform public.qorpera_github_autosync_drop_hook(v_sync.hook_id);
 		update public.qorpera_github_autosyncs
-		set state = 'refused', refusal = 'github_unreachable', github_hook_id = p_github_hook_id, hook_id = null
+		set github_hook_id = p_github_hook_id, job_claim = null, job_claim_until = null, job_attempts = 0,
+			pings_unanswered = pings_unanswered + 1,
+			job_not_before = clock_timestamp()
+				+ least(interval '1 minute' * power(2, v_sync.pings_unanswered), interval '1 hour'),
+			updated_at = clock_timestamp()
 		where id = v_sync.id;
+		return jsonb_build_object('outcome', 'installed');
 	elsif p_outcome = 'installed' then
 		update public.qorpera_github_autosyncs
 		set github_hook_id = p_github_hook_id,
@@ -600,6 +605,7 @@ begin
 		update public.qorpera_github_autosyncs
 		set answered_at = clock_timestamp(), state = case when state = 'installing' then 'on' else state end,
 			job_attempts = case when state = 'installing' then 0 else job_attempts end,
+			pings_unanswered = 0,
 			job_not_before = case when state = 'installing' then null else job_not_before end,
 			github_hook_id = coalesce(github_hook_id, case when coalesce(v_payload ->> 'hook_id', '') ~ '^[1-9][0-9]{0,17}$'
 				then (v_payload ->> 'hook_id')::bigint end),
