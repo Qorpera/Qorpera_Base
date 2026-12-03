@@ -65,7 +65,7 @@ export interface HostedConnectorSignIn {
 	serviceOrigin: string;
 	browserProof: string;
 	startedAt: number;
-	target?: "mailbox";
+	target?: "mailbox" | "github_autosync";
 }
 
 export interface HostedConnectorReturn {
@@ -96,7 +96,7 @@ function readSignIn(): HostedConnectorSignIn | undefined {
 			typeof value.browserProof !== "string" ||
 			!/^[A-Za-z0-9_-]{43}$/.test(value.browserProof) ||
 			typeof value.startedAt !== "number" ||
-			(value.target !== undefined && value.target !== "mailbox")
+			(value.target !== undefined && value.target !== "mailbox" && value.target !== "github_autosync")
 		)
 			return undefined;
 		const origin = new URL(value.serviceOrigin);
@@ -395,6 +395,7 @@ export interface WebConnectors {
 		bank?: WebBankChoice,
 	): Promise<string>;
 	beginMailboxSignIn(signal?: AbortSignal, mailboxId?: string): Promise<string>;
+	beginGitHubAutosyncSignIn(existingSecretId: string | undefined, signal?: AbortSignal): Promise<string>;
 	/** Finishes a sign-in this tab started: the broker seals the account only
 	 * for the browser that holds the proof. Resolves to the account label. */
 	finishSignIn(outcome: HostedConnectorReturn, signal?: AbortSignal): Promise<string | null>;
@@ -438,7 +439,7 @@ export function createWebConnectors(
 		returnTo: string,
 		signal: AbortSignal | undefined,
 		bank?: WebBankChoice,
-		target?: "mailbox",
+		target?: "mailbox" | "github_autosync",
 	): Promise<string> {
 		const browserProof = base64Url(crypto.getRandomValues(new Uint8Array(32)));
 		const answer = await capture.call(
@@ -493,6 +494,17 @@ export function createWebConnectors(
 			if ((connectorId === "bank") !== (bank !== undefined)) throw new Error("Invalid bank sign-in.");
 			const returnTo = `${location.origin}/${location.hash}`;
 			return start(connectorId, await ticket(connectorId, existingSecretId), returnTo, signal, bank);
+		},
+		async beginGitHubAutosyncSignIn(existingSecretId, signal) {
+			const returnTo = `${location.origin}/${location.hash}`;
+			return start(
+				"github",
+				await ticket("github", existingSecretId),
+				returnTo,
+				signal,
+				undefined,
+				"github_autosync",
+			);
 		},
 		async beginMailboxSignIn(signal, mailboxId) {
 			signal?.throwIfAborted();

@@ -21,11 +21,19 @@ import { CloudToolArgumentRefusal } from "./cloud-native-tool-boundary.ts";
 
 export const CLOUD_INTERACTION_SCHEMA = "qorpera.interaction/v1";
 
-export const CLOUD_INTERACTION_SURFACES = ["question", "secret", "form", "takeover", "draft", "credential"] as const;
+export const CLOUD_INTERACTION_SURFACES = [
+	"question",
+	"secret",
+	"form",
+	"takeover",
+	"draft",
+	"credential",
+	"github_autosync",
+] as const;
 export type CloudInteractionSurface = (typeof CLOUD_INTERACTION_SURFACES)[number];
 
 /** Surfaces with an implemented member workflow. Stored events retain the full protocol. */
-export const CLOUD_ASK_MEMBER_SURFACES = ["question", "secret", "takeover", "draft"] as const;
+export const CLOUD_ASK_MEMBER_SURFACES = ["question", "secret", "takeover", "draft", "github_autosync"] as const;
 
 const NAME_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 /** Names in the cloud secret custody start with a letter. */
@@ -166,12 +174,12 @@ const PAYLOAD_SCHEMAS: Record<CloudInteractionSurface, Schema> = {
 		{
 			platform: { type: "string", enum: ["email", "slack", "message"] },
 			connectorId: chars(1, 128),
-			from: chars(1, 320, "For Gmail, use email_address from gmail_get_profile; never guess the connected sender."),
+			from: chars(1, 320),
 			to: { type: "array", minItems: 1, maxItems: 32, items: chars(1, 320) },
 			cc: { type: "array", maxItems: 32, items: chars(1, 320) },
 			subject: chars(0, 500),
 			body: chars(1, 65536, "The whole ask_member call must stay under 64 KiB."),
-			replyTo: chars(1, 256, "For Gmail, the provider message id to reply to, not an address or draft id."),
+			replyTo: chars(1, 256),
 			threadRef: chars(1, 256),
 		},
 		"surface draft: an editable message the member reviews, saves to Gmail, sends or discards. A card alone is not a saved Gmail draft.",
@@ -181,6 +189,7 @@ const PAYLOAD_SCHEMAS: Record<CloudInteractionSurface, Schema> = {
 		{ name: matching(NAME_PATTERN), domain: matching(HOST_PATTERN), purpose: chars(0, 300) },
 		"surface credential: reserved for host-mediated sign-in from the vault. The current web client does not execute it; do not claim that raising this card signs in.",
 	),
+	github_autosync: closedObject([], { note: chars(1, 200) }),
 };
 
 /** The payload for the surface named beside it, one closed object per surface. */
@@ -232,10 +241,11 @@ function payloadRefusal(surface: CloudInteractionSurface): string {
 }
 
 const ASK_MEMBER_WORDS = [
-	"Raise one card for a member: question, secret, takeover, or draft. The card is your final send and text only introduces it — finish all independent work first, start nothing that depends on the answer, and never guess or answer the card in text.",
+	"Raise one card for a member: question, secret, takeover, draft, or github_autosync. The card is your final send and text only introduces it — finish all independent work first, start nothing that depends on the answer, and never guess or answer the card in text.",
 	"- question: an answer work genuinely stops on (never ask only in chat). Skip facts you can look up and decisions you can make yourself; ideas, offers, and updates stay in chat. Ask once, act on the answer, and follow up only for what is missing. Words a member typed instead of picking an option are a note, not a pick: if the note directly answers the question (a name, figure, or custom choice), act on it; otherwise the decision stays open — rework what they asked, ask again with updated options and asksAgain set to that card's interactionId, and start no dependent work. After a note, post nothing in their thread until the new card or action is ready (if your turn must end first while a worker or machine reworks it, send only one line saying it is being reworked and will return).",
 	"- secret: saves a value into the company vault without showing it to you; it fills no page and signs in nowhere.",
 	"- takeover: for a sign-in or entry on your shared desktop computer, so never promise it is private. End your turn; their I'm done wakes you — then inspect the screen, as I'm done is not proof of sign-in. If you have no desktop computer, say so.",
+	"- github_autosync: how GitHub auto-sync is set up; the member's one Turn on does everything: Qorpera adds a signed hook to each GitHub repository brought in as a code piece (connecting GitHub if needed), and every push to its branch is pulled in, no agent woken, no answer back. payload {} or {note}. Offer it when a repository is linked or a webhook is asked for; never hand out a hook address for such a repository.",
 	"- draft: an editable email or message raised directly without asking in chat first. A card neither saves nor sends anything and never authorizes sending: report saved or sent only from a tool result or card outcome (a sent outcome is already sent).",
 	"- Address card: a question with allowCustom: true, input {kind: mail_address}, and handle options from the company name (identical label and value, e.g. acme); the answer is the email address the member creates.",
 	"Form and credential cards are refused. Passwords, tokens, and codes never go in chat or question answers, and a question never bypasses platform approval.",
@@ -489,6 +499,8 @@ function payloadValid(surface: CloudInteractionSurface, payload: Record<string, 
 				optionalText(payload, "threadRef", 1, 256)
 			);
 		}
+		case "github_autosync":
+			return closedKeys(payload, ["note"]) && optionalText(payload, "note", 1, 200);
 		case "credential":
 			return (
 				closedKeys(payload, ["name", "domain", "purpose"]) &&

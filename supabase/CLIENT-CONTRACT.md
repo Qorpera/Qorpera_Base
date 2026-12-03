@@ -2393,6 +2393,15 @@ with the member folder client. Storage → the repository's folder → "Download
   `sessions_open` (agents still work on it on GitHub), `no_executor`, `file_missing`, `deleting`. Asked again for the
   same place and project it answers `queued` with the request that has it (the open one, or the one that brought it
   in). The list says how it goes (`bringing`, `lastImport`, `importedFrom`).
+- `qorpera_github_autosync_status(profile)`, `qorpera_github_autosync_turn_on(profile, github?)`,
+  `qorpera_github_autosync_turn_off(profile, github?)` (`20260930956000_github_autosync`): any member reads, owners and
+  admins turn on or off (42501 otherwise) GitHub auto-sync of the company's repositories brought in from GitHub, all of
+  them or the one named `Owner/Name`. Each answers `{schema: "qorpera.github-autosync/v1", canManage, connected,
+  repos: [{github, owner, name, branch, state, refusal, answeredAt, lastPushAt, lastPull: {state, commits, at} | null,
+  pullWaiting, pieces: [{id, title, icon}]}]}`; `state` is `none`, `installing`, `on` (GitHub's signed ping came),
+  `refused` (`refusal` `not_repo_admin`, `org_restricted`, `needs_github` or `github_unreachable`), `removing` or `off`.
+  Turn on without the company's GitHub connection changes nothing and answers `connected: false`; pressed again either
+  changes nothing. No secret and no hook address are ever in the answer.
 - The tables are closed to every API role; the executor's, the agent's and the operator's calls are not a member's.
 
 ### The company's numbers: door `money` (20260930767000_company_numbers_money)

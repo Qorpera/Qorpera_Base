@@ -511,7 +511,10 @@ insert into api_function_allowlist(signature, anon, authenticated, reason) value
 	('public.qorpera_get_member_phone_settings()', false, true, 'member: auth.uid(); reads only the caller''s own saved phone number and terms acceptance (20260930947000)'),
 	('public.qorpera_list_session_phone_calls(uuid)', false, true, 'member: auth.uid() + qorpera_can_read_session; lists outbound phone calls, live transcripts, questions, and context requests for one readable session (20260930947000)'),
 	('public.qorpera_resolve_phone_call_context(uuid,text,text)', false, true, 'member: auth.uid() + session write access (viewers refused); approves or denies a pending phone call context request (20260930947000)'),
-	('public.qorpera_set_member_phone_number(text)', false, true, 'member: auth.uid(); sets or clears only the caller''s own validated E.164 phone number (20260930947000)');
+	('public.qorpera_set_member_phone_number(text)', false, true, 'member: auth.uid(); sets or clears only the caller''s own validated E.164 phone number (20260930947000)'),
+	('public.qorpera_github_autosync_status(uuid)', false, true, 'member: auth.uid() + any member of the company; reads its GitHub auto-sync, no secret and no hook address (20260930956000)'),
+	('public.qorpera_github_autosync_turn_on(uuid,text)', false, true, 'member: auth.uid() + owner or admin; turns GitHub auto-sync on for the company''s repositories brought in from GitHub (20260930956000)'),
+	('public.qorpera_github_autosync_turn_off(uuid,text)', false, true, 'member: auth.uid() + owner or admin; turns GitHub auto-sync off and queues the hook''s removal on GitHub (20260930956000)');
 
 do $$
 declare v_unknown text[]; v_unlisted text[]; v_changed text[]; v_stale text[];

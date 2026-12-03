@@ -10,6 +10,7 @@ import {
 import { reviveFigures } from "../../ui/avatar.ts";
 import { type ContextMenu, type MenuEntry, openContextMenu, openMenu } from "../../ui/context-menu.ts";
 import { growToText, h, icon, personAvatar } from "../../ui/dom.ts";
+import type { GitHubAutosyncCardWatch } from "../../ui/github-autosync-card.ts";
 import { reviveGroupAvatars } from "../../ui/group-avatar.ts";
 import { playOnce } from "../../ui/motion.ts";
 import { t } from "../../ui/preferences.ts";
@@ -75,6 +76,7 @@ export interface SurfaceViewHost {
 	) => Promise<Readonly<Record<string, string>>>;
 	readonly siteHosting?: (surface: SurfaceSummary) => SurfaceSiteHosting | undefined;
 	readonly managesSites?: () => boolean;
+	readonly githubAutosync?: () => GitHubAutosyncCardWatch;
 	readonly createCompanySecret?: (
 		input: { readonly name: string; readonly value: string; readonly purpose: string },
 		signal?: AbortSignal,

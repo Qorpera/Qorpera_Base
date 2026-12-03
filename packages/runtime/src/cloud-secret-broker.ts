@@ -55,6 +55,7 @@ import {
 } from "./cloud-event-hook-vault.ts";
 import type { EventVerificationAuthority } from "./cloud-event-verification.ts";
 import type { GeminiKeyVaultAuthority } from "./cloud-gemini-key-vault.ts";
+import type { GitHubAutosyncAuthority } from "./cloud-github-autosync.ts";
 import type { GmailMailboxAuthority } from "./cloud-gmail-mailbox.ts";
 import type {
 	AccountModelLoginAuthority,
@@ -1911,6 +1912,7 @@ export class PostgresCloudSecretBrokerAuthority
 		GeminiKeyVaultAuthority,
 		ConnectorTokenRevocationAuthority,
 		EventVerificationAuthority,
+		GitHubAutosyncAuthority,
 		CompanyAccountAuthority,
 		EventHookAuthority,
 		CodingValueAuthority,
@@ -2900,6 +2902,53 @@ export class PostgresCloudSecretBrokerAuthority
 		);
 	}
 
+	claimGitHubAutosyncJobs(limit: number, signal: AbortSignal): Promise<unknown> {
+		return this.#rpc(
+			"select public.qorpera_claim_github_autosync_jobs($1::uuid,$2::text,$3::integer) as result",
+			[this.#brokerAuthorityId, this.#brokerCapabilitySha256, limit],
+			signal,
+		);
+	}
+
+	openGitHubAutosyncHook(
+		opening: Parameters<GitHubAutosyncAuthority["openGitHubAutosyncHook"]>[0],
+		signal: AbortSignal,
+	): Promise<unknown> {
+		return this.#rpc(
+			"select public.qorpera_github_autosync_open_hook($1::uuid,$2::text,$3::uuid,$4::uuid,$5::uuid,$6::text,$7::bytea,$8::text) as result",
+			[
+				this.#brokerAuthorityId,
+				this.#brokerCapabilitySha256,
+				opening.syncId,
+				opening.claim,
+				opening.secretId,
+				opening.keyId,
+				Buffer.from(opening.encryptedEnvelope),
+				opening.envelopeSha256,
+			],
+			signal,
+		);
+	}
+
+	finishGitHubAutosyncJob(
+		answer: Parameters<GitHubAutosyncAuthority["finishGitHubAutosyncJob"]>[0],
+		signal: AbortSignal,
+	): Promise<unknown> {
+		return this.#rpc(
+			"select public.qorpera_finish_github_autosync_job($1::uuid,$2::text,$3::uuid,$4::uuid,$5::text,$6::bigint,$7::text) as result",
+			[
+				this.#brokerAuthorityId,
+				this.#brokerCapabilitySha256,
+				answer.syncId,
+				answer.claim,
+				answer.outcome,
+				answer.githubHookId,
+				answer.refusal,
+			],
+			signal,
+		);
+	}
+
 	completeConnectorTokenRevocation(
 		answer: Parameters<ConnectorTokenRevocationAuthority["completeConnectorTokenRevocation"]>[0],
 		signal: AbortSignal,
@@ -3415,6 +3464,15 @@ export class PostgresCloudSecretBrokerPrincipal implements AccountModelLoginAuth
 		return oneCloudSecretRpc(
 			this.#database,
 			"select public.qorpera_broker_principal_event_verifications_due($1::uuid,$2::text) as result",
+			[this.#principalId, this.#capabilitySha256],
+			signal,
+		);
+	}
+
+	githubAutosyncDue(signal: AbortSignal): Promise<unknown> {
+		return oneCloudSecretRpc(
+			this.#database,
+			"select public.qorpera_broker_principal_github_autosync_due($1::uuid,$2::text) as result",
 			[this.#principalId, this.#capabilitySha256],
 			signal,
 		);

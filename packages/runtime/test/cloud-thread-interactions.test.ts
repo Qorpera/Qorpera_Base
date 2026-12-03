@@ -230,6 +230,10 @@ const PAYLOADS = {
 		minimal: { name: "example", domain: "app.example.com" },
 		maximal: { name: "example", domain: "app.example.com", purpose: "Signing in." },
 	},
+	github_autosync: {
+		minimal: {},
+		maximal: { note: "Web App and Website" },
+	},
 } as const;
 
 /** The first object at a dotted path, entering the first array element that has the next key. */
@@ -632,7 +636,7 @@ describe("ask_member card shapes", () => {
 	it.each(CLOUD_INTERACTION_SURFACES)("keeps the %s refusal short and plain enough to reach the model", (surface) => {
 		let message = "";
 		try {
-			parseCloudAskMemberInput(ask(surface, {}));
+			parseCloudAskMemberInput(ask(surface, { extra: true }));
 		} catch (error) {
 			message = (error as Error).message;
 		}
@@ -787,5 +791,34 @@ describe("the address card", () => {
 			"- Address card: a question with allowCustom: true, input {kind: mail_address}, and handle options from the company name (identical label and value, e.g. acme); the answer is the email address the member creates.",
 		);
 		expect(JSON.stringify(CLOUD_ASK_MEMBER_PAYLOAD_SCHEMA)).toContain('"input":{"type":"object"');
+	});
+});
+
+describe("the GitHub auto-sync card", () => {
+	it("takes no payload but a one-line note, and tells the agent the member's click does everything", () => {
+		expect(parseCloudAskMemberInput(ask("github_autosync", {})).data).toEqual({
+			schema: "qorpera.interaction/v1",
+			surface: "github_autosync",
+			title: "A decision",
+			payload: {},
+		});
+		expect(parseCloudAskMemberInput(ask("github_autosync", { note: "Web App and Website" })).data.payload).toEqual({
+			note: "Web App and Website",
+		});
+		expect(() => parseCloudAskMemberInput(ask("github_autosync", { url: "https://example.test/hook" }))).toThrow(
+			/^the github_autosync payload must be \{note\?\}/,
+		);
+		expect(() => parseCloudAskMemberInput(ask("github_autosync", { note: "" }))).toThrow(CloudToolArgumentRefusal);
+		expect(CLOUD_ASK_MEMBER_INSTRUCTIONS).toContain(
+			"- github_autosync: how GitHub auto-sync is set up; the member's one Turn on does everything",
+		);
+		expect(CLOUD_ASK_MEMBER_INSTRUCTIONS).toContain("never hand out a hook address for such a repository");
+		expect(Buffer.byteLength(CLOUD_ASK_MEMBER_INSTRUCTIONS)).toBeLessThanOrEqual(4096);
+	});
+
+	it("is announced to the Co-Founder", () => {
+		const update = PLATFORM_UPDATES.find((entry) => entry.id === "github-autosync-card");
+		expect(update?.kind).toBe("capability");
+		expect(update?.text).toContain("ask_member's GitHub auto-sync card");
 	});
 });

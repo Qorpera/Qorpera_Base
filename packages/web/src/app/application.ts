@@ -1856,6 +1856,11 @@ export function mountApplication(
 					const loadedOps = lazyOpsModule.get();
 					if (loadedOps) loadedOps.bank.noteBankReturn(bankReturn);
 					else void lazyOpsModule.load().then(({ bank: { noteBankReturn } }) => noteBankReturn(bankReturn));
+				} else if (
+					connectorReturn?.signIn.target === "github_autosync" &&
+					connectorReturn.signIn.companyId === controller.profile.profileId.toLowerCase()
+				) {
+					void controller.githubAutosync().finishConnect(connectorReturn);
 				} else if (connectorReturn?.signIn.target === "mailbox") {
 					const mailboxReturn = connectorReturn;
 					const loadedOps = lazyOpsModule.get();
@@ -3956,6 +3961,7 @@ export function mountApplication(
 								return site ? { siteId: site.id, client: siteHosting } : undefined;
 							},
 							managesSites,
+							githubAutosync: () => controller.githubAutosync(),
 							createCompanySecret: (input, signal) =>
 								createWebCodingEnvironment(cloud, controller.profile, controller.userId).capture(
 									{ ownerKind: "company", name: input.name, value: input.value, purpose: input.purpose },

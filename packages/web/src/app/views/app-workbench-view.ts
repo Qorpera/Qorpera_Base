@@ -14,6 +14,7 @@ import type {
 import { AppFrame } from "../../ui/app-frame.ts";
 import { SurfaceDialog } from "../../ui/dialog.ts";
 import { confirmDialog, fmtTime, growToText, h, icon, personAvatar, replace } from "../../ui/dom.ts";
+import { gitHubAutosyncPieceLine } from "../../ui/github-autosync-card.ts";
 import { markdown } from "../../ui/markdown.ts";
 import { framePage } from "../../ui/page-frame.ts";
 import { t } from "../../ui/preferences.ts";
@@ -240,6 +241,8 @@ export class AppWorkbenchView {
 	readonly #lifetime = new AbortController();
 	readonly #bar = h("header", { class: "workbench-bar" });
 	readonly #barLeft = h("div", { class: "workbench-bar-left" });
+	readonly #syncLine = h("div", { class: "workbench-sync-line", hidden: true });
+	#stopSyncLine: (() => void) | undefined;
 	readonly #barRight = h("div", { class: "workbench-bar-right" });
 	readonly #banner = h("div", { class: "workbench-banners", hidden: true });
 	readonly #body = h("div", { class: "workbench-body" });
@@ -400,7 +403,7 @@ export class AppWorkbenchView {
 		this.#thread.append(this.#trackHead, this.#threadScroll, this.#composerForm);
 		this.#body.append(this.#tracksRail, this.#thread, this.#panel);
 		this.#bar.append(this.#barLeft, this.#barRight);
-		this.el.append(this.#bar, this.#banner, this.#body, this.#toast);
+		this.el.append(this.#bar, this.#syncLine, this.#banner, this.#body, this.#toast);
 
 		this.#address = new SurfaceAddress({
 			container: this.el,
@@ -582,6 +585,7 @@ export class AppWorkbenchView {
 		this.#sentImages.clear();
 		for (const url of this.#localImageUrls.values()) URL.revokeObjectURL(url);
 		this.#localImageUrls.clear();
+		this.#stopSyncLine?.();
 		this.#lifetime.abort();
 		this.el.remove();
 	}
@@ -590,6 +594,7 @@ export class AppWorkbenchView {
 		if (this.#parked || this.#deactivated || this.#disposed) return;
 		const switchingSurface = this.#surface?.id !== surface.id;
 		this.#surface = surface;
+		this.#drawSyncLine();
 		const store = this.#host.store;
 		const look = store.lookOf(surface);
 		if (switchingSurface) {
@@ -900,6 +905,15 @@ export class AppWorkbenchView {
 			this.#armTimer = undefined;
 		}
 		this.#armedKey = null;
+	}
+
+	#drawSyncLine(): void {
+		const surface = this.#surface;
+		const watch = surface?.sourceKind === "code_repo" ? this.#host.githubAutosync?.() : undefined;
+		if (watch && !this.#stopSyncLine) this.#stopSyncLine = watch.subscribe(() => this.#drawSyncLine());
+		const line = watch && surface ? gitHubAutosyncPieceLine(watch, surface.id) : null;
+		this.#syncLine.hidden = !line;
+		replace(this.#syncLine, line);
 	}
 
 	#drawBar(surface: SurfaceSummary, workspace?: SurfaceWorkspace, selected?: SurfaceSession): void {

@@ -3605,6 +3605,9 @@ export class ConversationView {
 								...(address && answers
 									? { mailAddress: this.#company.mailAddressCalls(this.#sessionId, item.id) }
 									: {}),
+								...(item.request.surface === "github_autosync"
+									? { githubAutosync: this.#company.githubAutosync() }
+									: {}),
 							},
 						),
 				);
