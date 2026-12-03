@@ -1949,11 +1949,16 @@ test("node health telemetry: temperature parsing, fleet load/spread/temps endpoi
 		},
 	});
 	const sshCounts = { status: 0, lxd: 0 };
+	let holdFirstProbe = true;
+	let releaseFirstProbe;
+	const firstProbeGate = new Promise((r) => {
+		releaseFirstProbe = r;
+	});
 	const app = createOpsGatewayApp(config, {
 		fleetOverrides: {
 			async execSsh(node, argv) {
 				const joined = argv.join(" ");
-				await new Promise((r) => setTimeout(r, 20));
+				if (holdFirstProbe) await firstProbeGate;
 				if (joined.includes("===HOSTNAME===")) {
 					sshCounts.status += 1;
 					const isN1 = node.name === "node01";
@@ -2042,10 +2047,22 @@ test("node health telemetry: temperature parsing, fleet load/spread/temps endpoi
 		});
 		assert.equal(denied.status, 403);
 
+		let healthReqsAtServer = 0;
+		const onReq = (req) => {
+			if (req.url === "/v1/fleet/health" && req.headers.authorization === `Bearer ${tok.token}`) {
+				healthReqsAtServer += 1;
+				if (healthReqsAtServer === 2) {
+					holdFirstProbe = false;
+					setImmediate(releaseFirstProbe);
+				}
+			}
+		};
+		app.server.on("request", onReq);
 		const [res1, res2] = await Promise.all([
 			fetch(`${baseUrl}/v1/fleet/health`, { headers: { authorization: `Bearer ${tok.token}` } }),
 			fetch(`${baseUrl}/v1/fleet/health`, { headers: { authorization: `Bearer ${tok.token}` } }),
 		]);
+		app.server.off("request", onReq);
 		assert.equal(res1.status, 200);
 		assert.equal(res2.status, 200);
 		assert.equal(sshCounts.status, 2);
@@ -2105,6 +2122,8 @@ test("node health telemetry: temperature parsing, fleet load/spread/temps endpoi
 	}
 
 	let samplerCalls = 0;
+	let slowProbeGate = null;
+	let notifySlowProbeEntered = null;
 	const samplerConfig = makeTestConfig(join(tempDir, "sampler"), {});
 	const samplerApp = createOpsGatewayApp(samplerConfig, {
 		enableHealthSampler: true,
@@ -2112,6 +2131,10 @@ test("node health telemetry: temperature parsing, fleet load/spread/temps endpoi
 		fleet: {
 			getFleetHealth: async () => {
 				samplerCalls += 1;
+				if (slowProbeGate) {
+					notifySlowProbeEntered?.();
+					await slowProbeGate;
+				}
 				return {
 					checkedAt: new Date().toISOString(),
 					nodes: { node01: { ok: true, cpuCount: 32, loadAverage: [1, 1, 1], temperatures: { cpuCelsius: 50 } } },
@@ -2133,6 +2156,25 @@ test("node health telemetry: temperature parsing, fleet load/spread/temps endpoi
 		assert.equal(pollRes.status, 200);
 		assert.equal(samplerApp.store.readHealthHistory({ minutes: 60 }).samples.length, 1);
 		assert.equal(samplerCalls, 2);
+
+		let releaseSlowProbe;
+		slowProbeGate = new Promise((r) => {
+			releaseSlowProbe = r;
+		});
+		const slowEntered = new Promise((r) => {
+			notifySlowProbeEntered = r;
+		});
+		const reqPromise = fetch(`http://127.0.0.1:${samplerBound.port}/v1/fleet/health`, {
+			headers: { authorization: `Bearer ${samplerTok.token}` },
+		});
+		await slowEntered;
+		const tickPromise = samplerApp.sampleHealthNow();
+		slowProbeGate = null;
+		releaseSlowProbe();
+		const [slowRes] = await Promise.all([reqPromise, tickPromise]);
+		assert.equal(slowRes.status, 200);
+		assert.equal(samplerCalls, 3);
+		assert.equal(samplerApp.store.readHealthHistory({ minutes: 60 }).samples.length, 2);
 	} finally {
 		await samplerApp.close();
 		rmSync(tempDir, { recursive: true, force: true });

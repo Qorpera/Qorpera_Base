@@ -142,18 +142,25 @@ export function createOpsGatewayApp(config, overrides = {}) {
 	}
 
 	function fetchFleetHealthCoalesced({ record = !enableHealthSampler, forceRecord = false } = {}) {
-		if (healthInFlight) return healthInFlight;
-		const run = Promise.resolve()
+		if (healthInFlight) {
+			if (forceRecord && !healthInFlight.willRecord) {
+				healthInFlight.willRecord = true;
+				healthInFlight.forceRecord = true;
+			}
+			return healthInFlight.promise;
+		}
+		const entry = { willRecord: Boolean(record || forceRecord), forceRecord: Boolean(forceRecord), promise: null };
+		entry.promise = Promise.resolve()
 			.then(() => fleet.getFleetHealth())
 			.then((health) => {
-				if (!closing && (record || forceRecord)) recordHealthSample(health, { force: forceRecord });
+				if (!closing && entry.willRecord) recordHealthSample(health, { force: entry.forceRecord });
 				return health;
 			})
 			.finally(() => {
-				if (healthInFlight === run) healthInFlight = null;
+				if (healthInFlight === entry) healthInFlight = null;
 			});
-		healthInFlight = run;
-		return run;
+		healthInFlight = entry;
+		return entry.promise;
 	}
 
 	async function sampleHealthNow() {
@@ -1135,7 +1142,7 @@ export function createOpsGatewayApp(config, overrides = {}) {
 				healthTimer = null;
 			}
 			if (healthInFlight) {
-				await Promise.allSettled([healthInFlight]);
+				await Promise.allSettled([healthInFlight.promise]);
 			}
 			shells.shutdown();
 			await testRuns.shutdown();
