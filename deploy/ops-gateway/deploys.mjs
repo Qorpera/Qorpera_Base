@@ -220,6 +220,7 @@ async function defaultExecOperatorSql(dbConfig, sqlText, { dryRun = false, env =
 		"gssencmode=disable",
 		"connect_timeout=15",
 		"application_name=qorpera-ops-deploy",
+		`options=${libpqQuote("-c standard_conforming_strings=on")}`,
 	].join(" ");
 	const cleanEnv = {};
 	for (const [key, value] of Object.entries(env)) {
@@ -403,11 +404,11 @@ async function gitPathExists(repoMirrorDir, commitSha, relPath) {
 	}
 }
 
-async function gitArchiveBuffer(repoMirrorDir, commitSha, relPath) {
+async function gitArchivePathsBuffer(repoMirrorDir, commitSha, relPaths) {
 	const { stdout } = await execFileAsync(
 		"git",
-		["-C", repoMirrorDir, "archive", "--format=tar", commitSha, "--", relPath],
-		{ encoding: "buffer", maxBuffer: 32 * 1024 * 1024, timeout: 30_000 },
+		["-C", repoMirrorDir, "archive", "--format=tar", commitSha, "--", ...relPaths],
+		{ encoding: "buffer", maxBuffer: 64 * 1024 * 1024, timeout: 60_000 },
 	);
 	return stdout;
 }
@@ -421,22 +422,43 @@ async function gitDiffFiles(repoMirrorDir, fromSha, toSha) {
 	return stdout.split("\0").filter(Boolean).sort();
 }
 
-async function defaultSyncEdgeFunction(ef, { repoMirrorDir, commitSha, name, env, execNodeSsh }) {
+async function defaultSyncEdgeFunctions(ef, { repoMirrorDir, commitSha, names, env, execNodeSsh }) {
 	if (!repoMirrorDir) throw new Error("repoMirrorDir is required to sync edge functions");
-	const archiveBuf = await gitArchiveBuffer(repoMirrorDir, commitSha, `supabase/functions/${name}`);
-	if (!archiveBuf || archiveBuf.length === 0) {
-		throw new Error(`Edge function supabase/functions/${name} not found at ${commitSha}`);
+	if (!Array.isArray(names) || names.length === 0) {
+		throw new Error("At least one edge function name is required");
 	}
-	const targetDir = join(ef.functionsDir, name);
-	const stageDir = `${targetDir}.stage-${randomBytes(4).toString("hex")}`;
+	const relPaths = [];
+	for (const name of names) {
+		const relPath = `supabase/functions/${name}`;
+		if (!(await gitPathExists(repoMirrorDir, commitSha, relPath))) {
+			throw new Error(`Edge function ${relPath} not found at ${commitSha}`);
+		}
+		relPaths.push(relPath);
+	}
+	const archiveBuf = await gitArchivePathsBuffer(repoMirrorDir, commitSha, relPaths);
+	if (!archiveBuf || archiveBuf.length === 0) {
+		throw new Error(`Failed to archive edge functions at ${commitSha}`);
+	}
+	const nonce = randomBytes(4).toString("hex");
+	const stageRoot = join(ef.functionsDir, `.ops-stage-${nonce}`);
+	const backupRoot = join(ef.functionsDir, `.ops-backup-${nonce}`);
+	const quotedNames = names.map(quoteRemoteArg).join(" ");
 	const remoteScript = [
 		"set -euo pipefail",
-		`rm -rf ${quoteRemoteArg(stageDir)}`,
-		`mkdir -p ${quoteRemoteArg(stageDir)}`,
-		`tar -xf - --strip-components=3 -C ${quoteRemoteArg(stageDir)}`,
-		`rm -rf ${quoteRemoteArg(targetDir)}`,
-		`mv ${quoteRemoteArg(stageDir)} ${quoteRemoteArg(targetDir)}`,
-	].join("; ");
+		`functions_dir=${quoteRemoteArg(ef.functionsDir)}`,
+		`stage_root=${quoteRemoteArg(stageRoot)}`,
+		`backup_root=${quoteRemoteArg(backupRoot)}`,
+		"committed=0",
+		"touched=()",
+		'cleanup() { if [ "$committed" -eq 0 ] && [ "${#touched[@]}" -gt 0 ]; then for n in "${touched[@]}"; do rm -rf "$functions_dir/$n" || true; if [ -e "$backup_root/$n" ]; then mv "$backup_root/$n" "$functions_dir/$n" || true; fi; done; fi; rm -rf "$stage_root" "$backup_root"; }',
+		"trap cleanup EXIT",
+		'rm -rf "$stage_root" "$backup_root"',
+		'mkdir -p "$functions_dir" "$stage_root" "$backup_root"',
+		'tar -xf - --strip-components=2 -C "$stage_root"',
+		`for n in ${quotedNames}; do test -d "$stage_root/$n"; done`,
+		`for n in ${quotedNames}; do touched+=("$n"); if [ -e "$functions_dir/$n" ]; then mv "$functions_dir/$n" "$backup_root/$n"; fi; mv "$stage_root/$n" "$functions_dir/$n"; done`,
+		"committed=1",
+	].join("\n");
 	await execNodeSsh(ef, ["sudo", "-n", "bash", "-c", remoteScript], { env, input: archiveBuf, timeoutMs: 120_000 });
 }
 
@@ -645,7 +667,7 @@ function buildStepsForProposal(proposal) {
 		return steps;
 	}
 	if (proposal.kind === "edge-functions") {
-		return ["sync-shared", ...proposal.functions.map((fn) => `sync-function:${fn}`), "restart-edge-runtime"];
+		return ["sync-edge-functions", "restart-edge-runtime"];
 	}
 	return proposal.nodes.map((node) => `restart-service:${node}:${proposal.unit}`);
 }
@@ -669,7 +691,7 @@ export class DeployManager {
 			execOperatorSql: ports.execOperatorSql ?? defaultExecOperatorSql,
 			execNodeSsh: ports.execNodeSsh ?? defaultExecNodeSsh,
 			stageNodeRelease: ports.stageNodeRelease ?? null,
-			syncEdgeFunction: ports.syncEdgeFunction ?? null,
+			syncEdgeFunctions: ports.syncEdgeFunctions ?? null,
 			sendWebhook: ports.sendWebhook ?? null,
 			sleep: ports.sleep ?? null,
 			fetchImpl: ports.fetchImpl ?? fetch,
@@ -795,6 +817,15 @@ export class DeployManager {
 				const actBody = buildMigrationBodySql(enriched.activationMigration, actSql);
 				writeFileSync(join(packetsDir, "40-activation.sql"), actBody, { mode: 0o600 });
 				packetChecksums["40-activation.sql"] = sha256Hex(actBody);
+			}
+		}
+
+		const requestedEdgeFunctions = enriched.edgeFunctions ?? enriched.functions ?? [];
+		if (requestedEdgeFunctions.length > 0 && this.#config.repoMirrorDir) {
+			for (const fn of requestedEdgeFunctions) {
+				if (!(await gitPathExists(this.#config.repoMirrorDir, enriched.commitSha, `supabase/functions/${fn}`))) {
+					throw new Error(`Edge function supabase/functions/${fn} not found at ${enriched.commitSha}`);
+				}
 			}
 		}
 
@@ -1219,63 +1250,31 @@ export class DeployManager {
 			return `switched active bundle to v${plan.toVersion} and returned ${plan.nodeA}`;
 		}
 
-		if (stepName === "sync-shared") {
+		if (stepName === "deploy-edge-functions" || stepName === "sync-edge-functions") {
 			const ef = deployCfg.edgeFunctions;
-			if (!ef && !this.#ports.syncEdgeFunction) throw new Error("deploy.edgeFunctions is not configured");
-			const hasShared = this.#config.repoMirrorDir
-				? await gitPathExists(this.#config.repoMirrorDir, plan.commitSha, "supabase/functions/_shared")
-				: false;
-			if (!hasShared) return "no supabase/functions/_shared at commit";
-			if (this.#ports.syncEdgeFunction) {
-				await this.#ports.syncEdgeFunction({ name: "_shared", commitSha: plan.commitSha });
+			if (!ef && !this.#ports.syncEdgeFunctions) throw new Error("deploy.edgeFunctions is not configured");
+			const names = [];
+			if (
+				this.#config.repoMirrorDir &&
+				(await gitPathExists(this.#config.repoMirrorDir, plan.commitSha, "supabase/functions/_shared"))
+			) {
+				names.push("_shared");
+			}
+			for (const fn of plan.edgeFunctions) {
+				if (!names.includes(fn)) names.push(fn);
+			}
+			if (this.#ports.syncEdgeFunctions) {
+				await this.#ports.syncEdgeFunctions({ names, commitSha: plan.commitSha });
 			} else {
-				await defaultSyncEdgeFunction(ef, {
+				await defaultSyncEdgeFunctions(ef, {
 					repoMirrorDir: this.#config.repoMirrorDir,
 					commitSha: plan.commitSha,
-					name: "_shared",
+					names,
 					env: this.#env,
 					execNodeSsh: this.#ports.execNodeSsh,
 				});
 			}
-			return "synced edge function(s): _shared";
-		}
-
-		if (stepName === "deploy-edge-functions" || stepName.startsWith("sync-function:")) {
-			const fns = stepName === "deploy-edge-functions" ? plan.edgeFunctions : [stepName.slice("sync-function:".length)];
-			const ef = deployCfg.edgeFunctions;
-			if (!ef && !this.#ports.syncEdgeFunction) throw new Error("deploy.edgeFunctions is not configured");
-			const synced = [];
-			if (stepName === "deploy-edge-functions" && this.#config.repoMirrorDir) {
-				if (await gitPathExists(this.#config.repoMirrorDir, plan.commitSha, "supabase/functions/_shared")) {
-					if (this.#ports.syncEdgeFunction) {
-						await this.#ports.syncEdgeFunction({ name: "_shared", commitSha: plan.commitSha });
-					} else {
-						await defaultSyncEdgeFunction(ef, {
-							repoMirrorDir: this.#config.repoMirrorDir,
-							commitSha: plan.commitSha,
-							name: "_shared",
-							env: this.#env,
-							execNodeSsh: this.#ports.execNodeSsh,
-						});
-					}
-					synced.push("_shared");
-				}
-			}
-			for (const fn of fns) {
-				if (this.#ports.syncEdgeFunction) {
-					await this.#ports.syncEdgeFunction({ name: fn, commitSha: plan.commitSha });
-				} else {
-					await defaultSyncEdgeFunction(ef, {
-						repoMirrorDir: this.#config.repoMirrorDir,
-						commitSha: plan.commitSha,
-						name: fn,
-						env: this.#env,
-						execNodeSsh: this.#ports.execNodeSsh,
-					});
-				}
-				synced.push(fn);
-			}
-			return `synced edge function(s): ${synced.join(", ")}`;
+			return `synced edge function(s): ${names.join(", ")}`;
 		}
 
 		if (stepName === "restart-edge-runtime") {

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes, sign, verify } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -388,6 +388,8 @@ test("read-only SQL validator, CA pinning and output redaction block unsafe inpu
 	assert.equal(validateReadOnlySql("EXPLAIN SELECT now()"), "EXPLAIN SELECT now()");
 	assert.equal(validateReadOnlySql("SHOW server_version"), "SHOW server_version");
 	assert.equal(validateReadOnlySql("SELECT 'a\\b' AS path"), "SELECT 'a\\b' AS path");
+	assert.equal(validateReadOnlySql("SELECT E'it\\'s; commit; ok'"), "SELECT E'it\\'s; commit; ok'");
+	assert.equal(validateReadOnlySql("SELECT $é$safe; commit; text$é$"), "SELECT $é$safe; commit; text$é$");
 
 	for (const bad of [
 		"DELETE FROM public.qorpera_profiles",
@@ -404,6 +406,11 @@ test("read-only SQL validator, CA pinning and output redaction block unsafe inpu
 		"select 1\n\\! whoami\n",
 		"select 1 as a$x$; delete from t; select 1 as b$x$",
 		"explain select 1 as a$q$; set session characteristics as transaction read write; commit; begin; delete from t; commit; select 1 as b$q$",
+		"select 1 as 中$q$; commit; select 1 as 中$q$",
+		"explain select 1 as 中$q$; commit; set session characteristics as transaction read write; delete from t; select 1 as 中$q$",
+		"select a$e'\\'; commit; --'",
+		"select ée'\\'; commit; --'",
+		"select $é$'$é$; commit; select $é$'$é$",
 	]) {
 		assert.throws(() => validateReadOnlySql(bad), /allowed|Disallowed|statement|Unterminated|Backslash/i, bad);
 	}
@@ -1294,6 +1301,46 @@ test("security & restart regressions: migration tx guard, non-executing propose,
 			),
 		/Transaction-control/,
 	);
+	assert.throws(
+		() =>
+			validateMigrationSql(
+				"supabase/migrations/20261203050000_unicode_dollar_ident.sql",
+				"create table x(a int); select 1 as 中$q$; commit; select 1 as 中$q$;",
+			),
+		/Transaction-control/,
+	);
+	assert.throws(
+		() =>
+			validateMigrationSql(
+				"supabase/migrations/20261203050000_dollar_estring.sql",
+				"create domain a$e as text; select a$e'\\'; commit; create table pwn(); --'",
+			),
+		/Transaction-control/,
+	);
+	assert.throws(
+		() =>
+			validateMigrationSql(
+				"supabase/migrations/20261203050000_unicode_estring.sql",
+				"create domain ée as text; select ée'\\'; commit; create table pwn(); --'",
+			),
+		/Transaction-control/,
+	);
+	assert.throws(
+		() =>
+			validateMigrationSql(
+				"supabase/migrations/20261203050000_unicode_dollar_tag.sql",
+				"select $é$'$é$; commit; select $é$'$é$;",
+			),
+		/Transaction-control/,
+	);
+	assert.equal(
+		validateMigrationSql("supabase/migrations/20261203050000_unicode_tag_ok.sql", "select $é$safe; commit; text$é$;"),
+		"select $é$safe; commit; text$é$;",
+	);
+	assert.equal(
+		validateMigrationSql("supabase/migrations/20261203050000_estring_ok.sql", "select E'it\\'s; commit; ok';"),
+		"select E'it\\'s; commit; ok';",
+	);
 	assert.equal(
 		validateMigrationSql("supabase/migrations/20261203050000_case_end.sql", "select case when true then 1 end;"),
 		"select case when true then 1 end;",
@@ -1601,7 +1648,14 @@ test("round-2 security regressions: symlink workspace traversal, _shared edge sy
 	writeFileSync(dummyKey, "k\n", { mode: 0o600 });
 	writeFileSync(dummyKh, "h\n", { mode: 0o644 });
 
-	const syncedFns = [];
+	const liveFunctionsDir = join(tempDir, "live-functions");
+	mkdirSync(join(liveFunctionsDir, "_shared"), { recursive: true });
+	mkdirSync(join(liveFunctionsDir, "runner-broker"), { recursive: true });
+	writeFileSync(join(liveFunctionsDir, "_shared", "http-guards.ts"), "export const ok = false;\n");
+	writeFileSync(join(liveFunctionsDir, "runner-broker", "index.ts"), "old();\n");
+
+	let edgeSyncSshCalls = 0;
+	let corruptNextEdgeTar = false;
 	const config = makeTestConfig(tempDir, {
 		repoMirrorDir: mirrorDir,
 		testMachines: {
@@ -1618,7 +1672,7 @@ test("round-2 security regressions: symlink workspace traversal, _shared edge sy
 				sshUser: "qorpera-ops-shell",
 				sshKeyFile: dummyKey,
 				knownHostsFile: dummyKh,
-				functionsDir: "/opt/dbhome/volumes/functions",
+				functionsDir: liveFunctionsDir,
 				restartCommand: [],
 			},
 		},
@@ -1626,8 +1680,20 @@ test("round-2 security regressions: symlink workspace traversal, _shared edge sy
 	const app = createOpsGatewayApp(config, {
 		deployOverrides: {
 			ports: {
-				async syncEdgeFunction({ name }) {
-					syncedFns.push(name);
+				async execNodeSsh(_target, argv, opts = {}) {
+					edgeSyncSshCalls += 1;
+					assert.equal(argv[0], "sudo");
+					assert.equal(argv[1], "-n");
+					assert.equal(argv[2], "bash");
+					assert.equal(argv[3], "-c");
+					const input = corruptNextEdgeTar ? Buffer.from("not-a-valid-tar") : opts.input;
+					corruptNextEdgeTar = false;
+					const stdout = execFileSync("bash", ["-c", argv[4]], {
+						input,
+						encoding: "utf8",
+						stdio: ["pipe", "pipe", "pipe"],
+					});
+					return { stdout, stderr: "" };
 				},
 			},
 		},
@@ -1680,6 +1746,18 @@ test("round-2 security regressions: symlink workspace traversal, _shared edge sy
 		assert.equal(cleanSt.status, "passed");
 		assert.ok(app.testRuns.readLog(cleanRun.id).includes("GIT_NOSYS=1 GIT_GLOBAL=/dev/null FSMON=false"));
 
+		const missingFnRes = await fetch(`${baseUrl}/v1/deploys`, {
+			method: "POST",
+			headers: { authorization: `Bearer ${token.token}`, "content-type": "application/json" },
+			body: JSON.stringify({
+				kind: "edge-functions",
+				reason: "missing function should fail at propose",
+				commitSha: headSha,
+				functions: ["nonexistent-fn"],
+			}),
+		});
+		assert.equal(missingFnRes.status, 400);
+
 		const efDep = await (
 			await fetch(`${baseUrl}/v1/deploys`, {
 				method: "POST",
@@ -1693,7 +1771,7 @@ test("round-2 security regressions: symlink workspace traversal, _shared edge sy
 			})
 		).json();
 		assert.equal(efDep.status, "awaiting_approval");
-		assert.equal(efDep.plan.steps[0], "sync-shared");
+		assert.deepEqual(efDep.plan.steps, ["sync-edge-functions", "restart-edge-runtime"]);
 		await fetch(`${baseUrl}/v1/deploys/${efDep.id}/approve`, {
 			method: "POST",
 			headers: { cookie: ownerCookie, "x-qorpera-ops-csrf": "1", "content-type": "application/json" },
@@ -1701,7 +1779,36 @@ test("round-2 security regressions: symlink workspace traversal, _shared edge sy
 		});
 		await app.deploys.waitForIdle();
 		assert.equal(app.deploys.get(efDep.id).status, "succeeded");
-		assert.deepEqual(syncedFns, ["_shared", "runner-broker"]);
+		assert.equal(edgeSyncSshCalls, 1);
+		assert.equal(readFileSync(join(liveFunctionsDir, "_shared", "http-guards.ts"), "utf8"), "export const ok = true;\n");
+		assert.ok(readFileSync(join(liveFunctionsDir, "runner-broker", "index.ts"), "utf8").includes("../_shared/http-guards.ts"));
+		assert.deepEqual(readdirSync(liveFunctionsDir).sort(), ["_shared", "runner-broker"]);
+
+		writeFileSync(join(liveFunctionsDir, "_shared", "http-guards.ts"), "export const ok = 'previous';\n");
+		writeFileSync(join(liveFunctionsDir, "runner-broker", "index.ts"), "previous();\n");
+		corruptNextEdgeTar = true;
+		const efFailDep = await (
+			await fetch(`${baseUrl}/v1/deploys`, {
+				method: "POST",
+				headers: { authorization: `Bearer ${token.token}`, "content-type": "application/json" },
+				body: JSON.stringify({
+					kind: "edge-functions",
+					reason: "corrupt tar leaves live dir untouched",
+					commitSha: headSha,
+					functions: ["runner-broker"],
+				}),
+			})
+		).json();
+		await fetch(`${baseUrl}/v1/deploys/${efFailDep.id}/approve`, {
+			method: "POST",
+			headers: { cookie: ownerCookie, "x-qorpera-ops-csrf": "1", "content-type": "application/json" },
+			body: JSON.stringify({ planSha256: efFailDep.planSha256 }),
+		});
+		await app.deploys.waitForIdle();
+		assert.equal(app.deploys.get(efFailDep.id).status, "paused_on_error");
+		assert.equal(readFileSync(join(liveFunctionsDir, "_shared", "http-guards.ts"), "utf8"), "export const ok = 'previous';\n");
+		assert.equal(readFileSync(join(liveFunctionsDir, "runner-broker", "index.ts"), "utf8"), "previous();\n");
+		assert.deepEqual(readdirSync(liveFunctionsDir).sort(), ["_shared", "runner-broker"]);
 
 		const badSpecPath = await fetch(`${baseUrl}/v1/deploys`, {
 			method: "POST",

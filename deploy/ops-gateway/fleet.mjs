@@ -23,6 +23,36 @@ export function redactSensitiveOutput(text) {
 		.replace(/(\b(?:token|password|passwd|secret|apikey|api_key|authorization)\s*[=:]\s*)([^\s"',;]{6,})/gi, "$1[REDACTED]");
 }
 
+function isSqlIdentChar(ch) {
+	if (!ch) return false;
+	const code = ch.charCodeAt(0);
+	return (
+		code >= 0x80 ||
+		(code >= 48 && code <= 57) ||
+		(code >= 65 && code <= 90) ||
+		(code >= 97 && code <= 122) ||
+		code === 95 ||
+		code === 36
+	);
+}
+
+function matchDollarQuoteTag(sql, start) {
+	if (sql[start] !== "$") return null;
+	if (sql[start + 1] === "$") return "$$";
+	const first = sql[start + 1];
+	if (!first) return null;
+	const firstCode = first.charCodeAt(0);
+	if (!isSqlIdentChar(first) || first === "$" || (firstCode >= 48 && firstCode <= 57)) return null;
+	let j = start + 2;
+	while (j < sql.length) {
+		const ch = sql[j];
+		if (ch === "$") return sql.slice(start, j + 1);
+		if (!isSqlIdentChar(ch)) return null;
+		j++;
+	}
+	return null;
+}
+
 export function maskSqlLiteralsAndComments(sql) {
 	const chars = sql.split("");
 	let i = 0;
@@ -48,7 +78,7 @@ export function maskSqlLiteralsAndComments(sql) {
 			end = j;
 		} else if (sql[i] === "'" || sql[i] === '"') {
 			const quote = sql[i];
-			const escaped = quote === "'" && i > 0 && /[eE]/.test(sql[i - 1]) && (i < 2 || !/[A-Za-z0-9_]/.test(sql[i - 2]));
+			const escaped = quote === "'" && i > 0 && /[eE]/.test(sql[i - 1]) && !isSqlIdentChar(sql[i - 2]);
 			let j = i + 1;
 			let closed = false;
 			while (j < n) {
@@ -65,14 +95,12 @@ export function maskSqlLiteralsAndComments(sql) {
 			if (!closed) throw new Error("Unterminated SQL string literal");
 			end = j;
 		} else if (sql[i] === "$") {
-			const prevChar = i > 0 ? sql[i - 1] : "";
-			const afterIdent = i > 0 && /[A-Za-z0-9_$\x80-\xff]/.test(prevChar);
-			if (!afterIdent) {
-				const tagMatch = /^\$(?:[A-Za-z_][A-Za-z_0-9]*)?\$/.exec(sql.slice(i));
-				if (tagMatch) {
-					const close = sql.indexOf(tagMatch[0], i + tagMatch[0].length);
+			if (!isSqlIdentChar(sql[i - 1])) {
+				const tag = matchDollarQuoteTag(sql, i);
+				if (tag) {
+					const close = sql.indexOf(tag, i + tag.length);
 					if (close < 0) throw new Error("Unterminated SQL dollar-quoted literal");
-					end = close + tagMatch[0].length;
+					end = close + tag.length;
 				}
 			}
 		}
@@ -299,7 +327,7 @@ async function defaultExecPsql(dbConfig, wrappedSql, { env = process.env } = {})
 		"gssencmode=disable",
 		"connect_timeout=10",
 		"application_name=qorpera-ops-gateway",
-		`options=${libpqQuote(`-c default_transaction_read_only=on -c statement_timeout=${dbConfig.statementTimeoutMs}ms`)}`,
+		`options=${libpqQuote(`-c default_transaction_read_only=on -c standard_conforming_strings=on -c statement_timeout=${dbConfig.statementTimeoutMs}ms`)}`,
 	].join(" ");
 	const cleanEnv = {};
 	for (const [key, value] of Object.entries(env)) {
