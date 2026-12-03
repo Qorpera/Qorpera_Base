@@ -690,7 +690,7 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		kind: "capability",
 		date: "2026-12-03",
 		title: "GitHub auto-sync in one click",
-		text: "A code piece brought in from GitHub (a Web App, a Website) can now sync by itself. Raise ask_member with surface github_autosync: the founder presses Turn on, Qorpera adds a signed hook to each such GitHub repository (connecting GitHub first if needed), and every push to the branch it follows is pulled in within the minute, with no agent woken. Offer it once, the first time a repository is linked or when a founder asks for a webhook; never hand out a hook address for such a repository, and never tell a founder to paste one into GitHub. If GitHub refuses, the card says why and links GitHub's own page to ask for access.",
+		text: "A code piece brought in from GitHub (a Web App, a Website) can now sync by itself. Raise ask_member's GitHub auto-sync card: the founder presses Turn on, Qorpera adds a signed hook to each such GitHub repository (connecting GitHub first if needed), and every push to the branch it follows is pulled in within the minute, with no agent woken. Offer it once, the first time a repository is linked or when a founder asks for a webhook; never hand out a hook address for such a repository, and never tell a founder to paste one into GitHub. If GitHub refuses, the card says why and links GitHub's own page to ask for access.",
 	},
 ]);
 

@@ -810,7 +810,7 @@ describe("the GitHub auto-sync card", () => {
 		);
 		expect(() => parseCloudAskMemberInput(ask("github_autosync", { note: "" }))).toThrow(CloudToolArgumentRefusal);
 		expect(CLOUD_ASK_MEMBER_INSTRUCTIONS).toContain(
-			"- github_autosync: how GitHub auto-sync is set up. One Turn on does everything",
+			"- github_autosync: how GitHub auto-sync is set up; the member's one Turn on does everything",
 		);
 		expect(CLOUD_ASK_MEMBER_INSTRUCTIONS).toContain("never hand out a hook address for such a repository");
 		expect(Buffer.byteLength(CLOUD_ASK_MEMBER_INSTRUCTIONS)).toBeLessThanOrEqual(4096);
@@ -819,6 +819,6 @@ describe("the GitHub auto-sync card", () => {
 	it("is announced to the Co-Founder", () => {
 		const update = PLATFORM_UPDATES.find((entry) => entry.id === "github-autosync-card");
 		expect(update?.kind).toBe("capability");
-		expect(update?.text).toContain("github_autosync");
+		expect(update?.text).toContain("ask_member's GitHub auto-sync card");
 	});
 });

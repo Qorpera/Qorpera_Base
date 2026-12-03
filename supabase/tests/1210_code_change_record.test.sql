@@ -173,7 +173,8 @@ begin
 			where conrelid = v_table::regclass and contype = 'f' and confdeltype = 'c'
 				and confrelid in ('public.qorpera_profiles'::regclass, 'public.qorpera_code_repositories'::regclass))
 				= case v_table when 'public.qorpera_code_changes' then 2 else 1 end
-			and not exists (select 1 from pg_trigger where tgrelid = v_table::regclass and not tgisinternal),
+			and not exists (select 1 from pg_trigger where tgrelid = v_table::regclass and not tgisinternal
+				and tgtype & 8 <> 0),
 			v_table || ' goes with its company');
 	end loop;
 	foreach v_role in array array['public', 'anon', 'authenticated', 'service_role', 'qorpera_secret_broker'] loop

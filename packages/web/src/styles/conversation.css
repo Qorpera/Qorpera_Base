@@ -2289,3 +2289,4 @@ dialog.surface-dialog.image-viewer-dialog[open] { animation: image-viewer-in var
 	.gh-sync-wire-figure, .gh-sync-wire-spark { animation: none; }
 	.gh-sync-wire-spark { left: calc(50% - 5px); }
 }
+.gh-sync-head + .gh-sync-button, .gh-sync-head + .gh-sync-quiet { margin-top: 16px; }
