@@ -1,7 +1,7 @@
 -- @fixture 1210_code_change_record.test.sql until "-- The checks start here"
 
 update public.qorpera_coding_executors set nas_machine_id_sha256 = repeat('5', 64) where owner = 'exec-1170';
-update public.qorpera_event_intake_settings set public_url = 'https://api.qorpera.test';
+update public.qorpera_event_intake_settings set public_url = 'https://api.qorpera.test', enabled = true;
 
 create function pg_temp.gh_status() returns jsonb language plpgsql as $$
 declare v_res jsonb;
@@ -257,10 +257,36 @@ begin
 	v_res := pg_temp.gh_finish(v_job, 'installed', 9001);
 	v_sync := pg_temp.gh_sync();
 	perform pg_temp.base_assert(v_res ->> 'outcome' = 'installed' and v_sync.state = 'installing'
-		and v_sync.github_hook_id = 9001 and v_sync.job_claim is null,
-		'installed on GitHub, it waits for the signed hello: ' || v_res::text);
+		and v_sync.github_hook_id = 9001 and v_sync.job_claim is null and v_sync.job_not_before > clock_timestamp()
+		and jsonb_array_length(pg_temp.gh_claim() -> 'jobs') = 0,
+		'installed on GitHub, it waits for the signed hello and is not claimed again meanwhile: ' || v_res::text);
 	perform pg_temp.base_assert(pg_temp.gh_finish(v_job, 'installed', 9001) ->> 'outcome' = 'stale',
 		'a finished job answers stale');
+	update public.qorpera_event_intake_settings set enabled = false;
+	update public.qorpera_github_autosyncs set job_not_before = null where id = v_sync.id;
+	perform pg_temp.base_assert(jsonb_array_length(pg_temp.gh_claim() -> 'jobs') = 0
+		and (pg_temp.gh_sync()).job_not_before > clock_timestamp(), 'no install while the intake is off');
+	update public.qorpera_event_intake_settings set enabled = true;
+	update public.qorpera_github_autosyncs set job_not_before = null where id = v_sync.id;
+	v_job := pg_temp.gh_claim() -> 'jobs' -> 0;
+	perform pg_temp.base_assert(v_job #>> '{hook,hookId}' = v_hook::text and (v_job ->> 'githubHookId')::bigint = 9001,
+		'unanswered, GitHub is asked again later with the same hook: ' || coalesce(v_job::text, 'none'));
+	perform pg_temp.gh_finish(v_job, 'installed', 9001);
+	perform pg_temp.base_assert((pg_temp.gh_sync()).job_attempts = 2 and (pg_temp.gh_sync()).job_not_before > clock_timestamp(),
+		'each unanswered try counts and waits longer');
+	begin
+		update public.qorpera_github_autosyncs set job_attempts = 6, job_not_before = null where id = v_sync.id;
+		v_job := pg_temp.gh_claim() -> 'jobs' -> 0;
+		perform pg_temp.gh_finish(v_job, 'installed', 9001);
+		v_sync := pg_temp.gh_sync();
+		perform pg_temp.base_assert(v_sync.state = 'refused' and v_sync.refusal = 'github_unreachable'
+			and v_sync.hook_id is null and v_sync.github_hook_id = 9001,
+			'GitHub never answering ends as github_unreachable, its hook kept for the next Turn on');
+		raise exception 'probe' using errcode = 'QA001';
+	exception when sqlstate 'QA001' then
+		null;
+	end;
+	reset session authorization;
 
 	perform pg_temp.gh_deliver(v_hook, 'ping', jsonb_build_object('zen', 'Keep it simple.', 'hook_id', 9001,
 		'repository', jsonb_build_object('full_name', 'Acme/Shop', 'default_branch', 'main')));

@@ -282,5 +282,7 @@ describe("the company's auto-sync watch", () => {
 		await watching.finishConnect(back);
 		expect(links.finishSignIn).toHaveBeenCalledWith(back);
 		expect(api.turnOn).toHaveBeenCalledTimes(2);
+		expect(links.beginGitHubAutosyncSignIn).toHaveBeenCalledOnce();
+		expect(watching.error).toBe("GitHub is connected, but it does not reach these repositories. Connect it again.");
 	});
 });

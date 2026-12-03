@@ -912,4 +912,6 @@ export const CONVERSATION: Record<string, string> = {
 	"GitHub could not be opened. Try again.": "GitHub kunne ikke åbnes. Prøv igen.",
 	"GitHub did not finish the sign-in. Try again.": "GitHub gjorde ikke log-ind færdigt. Prøv igen.",
 	GitHub: "GitHub",
+	"GitHub is connected, but it does not reach these repositories. Connect it again.":
+		"GitHub er forbundet, men når ikke disse repositorier. Forbind det igen.",
 };

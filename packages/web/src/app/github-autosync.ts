@@ -57,14 +57,20 @@ export class GitHubAutosyncWatch {
 		await this.#run("load", () => this.#calls.status(), t("GitHub auto-sync could not be read. Try again."));
 	}
 
-	async turnOn(github?: string): Promise<void> {
+	async turnOn(github?: string, connectIfNeeded = true): Promise<void> {
 		this.#pollUntil = Date.now() + POLL_FOR_MS;
 		const status = await this.#run(
 			"on",
 			() => this.#calls.turnOn(github),
 			t("It could not be turned on. Try again."),
 		);
-		if (status && !status.connected) await this.connect();
+		if (status && !status.connected) {
+			if (connectIfNeeded) await this.connect();
+			else {
+				this.#error = t("GitHub is connected, but it does not reach these repositories. Connect it again.");
+				this.#notify();
+			}
+		}
 	}
 
 	async turnOff(github?: string): Promise<void> {
@@ -106,7 +112,7 @@ export class GitHubAutosyncWatch {
 			return;
 		}
 		this.#busy = undefined;
-		await this.turnOn();
+		await this.turnOn(undefined, false);
 	}
 
 	stop(): void {

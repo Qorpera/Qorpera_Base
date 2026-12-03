@@ -269,6 +269,7 @@ declare
 	v_credential jsonb;
 	v_hook_secret jsonb;
 	v_url text;
+	v_enabled boolean;
 	v_now timestamptz := clock_timestamp();
 	v_claim uuid := extensions.gen_random_uuid();
 	v_jobs jsonb := '[]'::jsonb;
@@ -278,7 +279,8 @@ begin
 		raise exception 'GitHub auto-sync claim is invalid' using errcode = '22023';
 	end if;
 	v_authority := public.qorpera_github_autosync_authority(p_broker_authority_id, p_broker_capability_sha256);
-	select settings.public_url into v_url from public.qorpera_event_intake_settings as settings;
+	select settings.public_url, settings.enabled into v_url, v_enabled
+	from public.qorpera_event_intake_settings as settings;
 	for v_sync in
 		select sync.* from public.qorpera_github_autosyncs as sync
 		where sync.profile_id = v_authority.profile_id and sync.state in ('installing', 'removing')
@@ -305,7 +307,7 @@ begin
 		end if;
 		v_hook_secret := null;
 		if v_sync.state = 'installing' then
-			if v_url is null then
+			if v_url is null or v_enabled is not true then
 				update public.qorpera_github_autosyncs set job_not_before = v_now + interval '10 minutes' where id = v_sync.id;
 				continue;
 			end if;
@@ -441,11 +443,24 @@ begin
 		where id = v_sync.id;
 		return jsonb_build_object('outcome', 'retry');
 	end if;
-	if p_outcome = 'installed' then
+	if p_outcome = 'installed' and v_sync.state = 'installing' and v_sync.answered_at is null then
+		if v_sync.job_attempts < 6 then
+			update public.qorpera_github_autosyncs
+			set github_hook_id = p_github_hook_id, job_claim = null, job_claim_until = null,
+				job_not_before = clock_timestamp()
+					+ least(interval '1 minute' * power(2, v_sync.job_attempts - 1), interval '1 hour'),
+				updated_at = clock_timestamp()
+			where id = v_sync.id;
+			return jsonb_build_object('outcome', 'installed');
+		end if;
+		perform public.qorpera_github_autosync_drop_hook(v_sync.hook_id);
+		update public.qorpera_github_autosyncs
+		set state = 'refused', refusal = 'github_unreachable', github_hook_id = p_github_hook_id, hook_id = null
+		where id = v_sync.id;
+	elsif p_outcome = 'installed' then
 		update public.qorpera_github_autosyncs
 		set github_hook_id = p_github_hook_id,
-			state = case when state = 'installing' and answered_at is not null then 'on'
-				when state in ('off', 'removing') then 'removing' else state end
+			state = case when state = 'installing' then 'on' when state in ('off', 'removing') then 'removing' else state end
 		where id = v_sync.id;
 	elsif p_outcome = 'removed' then
 		update public.qorpera_github_autosyncs
@@ -584,6 +599,8 @@ begin
 	if v_event = 'ping' then
 		update public.qorpera_github_autosyncs
 		set answered_at = clock_timestamp(), state = case when state = 'installing' then 'on' else state end,
+			job_attempts = case when state = 'installing' then 0 else job_attempts end,
+			job_not_before = case when state = 'installing' then null else job_not_before end,
 			github_hook_id = coalesce(github_hook_id, case when coalesce(v_payload ->> 'hook_id', '') ~ '^[1-9][0-9]{0,17}$'
 				then (v_payload ->> 'hook_id')::bigint end),
 			updated_at = clock_timestamp()
