@@ -836,7 +836,7 @@ fn copy_request_headers(
     );
 }
 
-fn rewrite_csp_frame_ancestors(upstream_csp: &str, frame_ancestors_header: &str) -> String {
+pub(crate) fn rewrite_csp_frame_ancestors(upstream_csp: &str, frame_ancestors_header: &str) -> String {
     let kept: Vec<&str> = upstream_csp
         .split(';')
         .map(str::trim)
