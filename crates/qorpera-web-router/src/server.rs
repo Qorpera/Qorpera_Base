@@ -3010,26 +3010,30 @@ fn build_static_response(
     }
     if let Some(csp) = frame_ancestors {
         headers.remove(HeaderName::from_static("x-frame-options"));
-        let existing_csp: Vec<HeaderValue> = headers
-            .get_all("content-security-policy")
-            .iter()
-            .cloned()
-            .collect();
-        headers.remove(HeaderName::from_static("content-security-policy"));
-        let mut saw_csp = false;
-        if let Ok(fa_str) = csp.to_str() {
-            for value in &existing_csp {
-                if let Ok(raw) = value.to_str() {
-                    let rewritten = rewrite_csp_frame_ancestors(raw, fa_str);
-                    if let Ok(hv) = HeaderValue::from_str(&rewritten) {
-                        headers.append(HeaderName::from_static("content-security-policy"), hv);
-                        saw_csp = true;
+        if preview_mode == PreviewMode::SurfaceInspector {
+            headers.insert(HeaderName::from_static("content-security-policy"), csp.clone());
+        } else {
+            let existing_csp: Vec<HeaderValue> = headers
+                .get_all("content-security-policy")
+                .iter()
+                .cloned()
+                .collect();
+            headers.remove(HeaderName::from_static("content-security-policy"));
+            let mut saw_csp = false;
+            if let Ok(fa_str) = csp.to_str() {
+                for value in &existing_csp {
+                    if let Ok(raw) = value.to_str() {
+                        let rewritten = rewrite_csp_frame_ancestors(raw, fa_str);
+                        if let Ok(hv) = HeaderValue::from_str(&rewritten) {
+                            headers.append(HeaderName::from_static("content-security-policy"), hv);
+                            saw_csp = true;
+                        }
                     }
                 }
             }
-        }
-        if !saw_csp {
-            headers.insert(HeaderName::from_static("content-security-policy"), csp.clone());
+            if !saw_csp {
+                headers.insert(HeaderName::from_static("content-security-policy"), csp.clone());
+            }
         }
     }
     res

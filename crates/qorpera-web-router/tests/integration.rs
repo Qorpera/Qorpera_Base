@@ -3863,6 +3863,31 @@ async fn own_host_member_session_rewrites_framing_headers_for_live_server_apps()
 
     let dir = tempdir().unwrap();
     let blobs = Arc::new(BlobStore::new(dir.path().to_path_buf(), 8 * 1024 * 1024, 8 * 1024 * 1024));
+    let static_html = b"<!doctype html><html><body><h1>Static</h1></body></html>";
+    let static_sha = sha256_hex(static_html);
+    blobs.put_verified(&static_sha, static_html).unwrap();
+    let mut static_files = HashMap::new();
+    static_files.insert(
+        "index.html".to_string(),
+        ManifestFile {
+            sha256: static_sha,
+            bytes: static_html.len(),
+            content_type: "text/html; charset=utf-8".to_string(),
+            immutable: false,
+        },
+    );
+    let mut static_dep = static_deployment("dep-static-csp", static_files);
+    static_dep.manifest.headers.push(HeaderRule {
+        path_prefix: "/".to_string(),
+        headers: HashMap::from([
+            ("x-frame-options".to_string(), "DENY".to_string()),
+            (
+                "content-security-policy".to_string(),
+                "default-src 'self'; script-src 'nonce-abc'; frame-ancestors 'none'".to_string(),
+            ),
+        ]),
+    });
+
     let snapshot = EdgeSnapshot {
         hosts_domain: "qorpera.site".to_string(),
         hosts_enabled: true,
@@ -3895,8 +3920,30 @@ async fn own_host_member_session_rewrites_framing_headers_for_live_server_apps()
                 db_live: None,
                 db_previews: HashMap::new(),
             },
+            SiteRecord {
+                id: "site-static-csp".to_string(),
+                slug: "static-csp".to_string(),
+                is_public: true,
+                taken_down: false,
+                password_sha256: None,
+                password_version: 1,
+                live_deployment: Some(static_dep.clone()),
+                preview_deployments: HashMap::from([("ver-static-1".to_string(), static_dep)]),
+                primary_custom_domain: None,
+                db_live: None,
+                db_previews: HashMap::new(),
+            },
         ],
-        custom_domains: HashMap::from([("analytics.example.com".to_string(), "site-pub-app".to_string())]),
+        custom_domains: vec![CustomDomainRecord {
+            id: "dom-analytics".to_string(),
+            site_id: "site-pub-app".to_string(),
+            hostname: "analytics.example.com".to_string(),
+            is_apex: false,
+            is_primary: true,
+            status: DomainStatus::TlsActive,
+            verification_token: "v-analytics".to_string(),
+            last_checked_at: None,
+        }],
         ..Default::default()
     };
 
@@ -3918,6 +3965,26 @@ async fn own_host_member_session_rewrites_framing_headers_for_live_server_apps()
             site_id: "site-pub-app".to_string(),
             version_id: None,
             password_version: 3,
+            max_age: 43200,
+        },
+    );
+    auth.insert_member_pass(
+        "static-csp.qorpera.site",
+        "static-own-pass",
+        RedeemedMemberPass {
+            site_id: "site-static-csp".to_string(),
+            version_id: None,
+            password_version: 1,
+            max_age: 43200,
+        },
+    );
+    auth.insert_member_pass(
+        "static-csp--p0.qorpera.site",
+        "static-prev-pass",
+        RedeemedMemberPass {
+            site_id: "site-static-csp".to_string(),
+            version_id: Some("ver-static-1".to_string()),
+            password_version: 1,
             max_age: 43200,
         },
     );
@@ -4002,5 +4069,47 @@ async fn own_host_member_session_rewrites_framing_headers_for_live_server_apps()
     assert_eq!(
         hdrs_custom_with_cookie.get("content-security-policy").unwrap(),
         "default-src 'self'; script-src 'self'; frame-ancestors 'self'"
+    );
+
+    let (st_static_pub, hdrs_static_pub, _) = http_call(pub_addr, get("static-csp.qorpera.site", "/", &[])).await;
+    assert_eq!(st_static_pub, StatusCode::OK);
+    assert_eq!(hdrs_static_pub.get("x-frame-options").unwrap(), "DENY");
+    assert_eq!(
+        hdrs_static_pub.get("content-security-policy").unwrap(),
+        "default-src 'self'; script-src 'nonce-abc'; frame-ancestors 'none'"
+    );
+
+    let (st_static_pass, hdrs_static_pass, _) =
+        http_call(pub_addr, post_pass("static-csp.qorpera.site", "static-own-pass")).await;
+    assert_eq!(st_static_pass, StatusCode::SEE_OTHER);
+    let static_own_cookie = first_cookie(&hdrs_static_pass);
+
+    let (st_static_own, hdrs_static_own, _) = http_call(
+        pub_addr,
+        get("static-csp.qorpera.site", "/", &[("cookie", static_own_cookie.as_str())]),
+    )
+    .await;
+    assert_eq!(st_static_own, StatusCode::OK);
+    assert!(hdrs_static_own.get("x-frame-options").is_none());
+    assert_eq!(
+        hdrs_static_own.get("content-security-policy").unwrap(),
+        "default-src 'self'; script-src 'nonce-abc'; frame-ancestors 'self' https://app.qorpera.com"
+    );
+
+    let (st_static_prev_pass, hdrs_static_prev_pass, _) =
+        http_call(pub_addr, post_pass("static-csp--p0.qorpera.site", "static-prev-pass")).await;
+    assert_eq!(st_static_prev_pass, StatusCode::SEE_OTHER);
+    let static_prev_cookie = first_cookie(&hdrs_static_prev_pass);
+
+    let (st_static_prev, hdrs_static_prev, _) = http_call(
+        pub_addr,
+        get("static-csp--p0.qorpera.site", "/", &[("cookie", static_prev_cookie.as_str())]),
+    )
+    .await;
+    assert_eq!(st_static_prev, StatusCode::OK);
+    assert!(hdrs_static_prev.get("x-frame-options").is_none());
+    assert_eq!(
+        hdrs_static_prev.get("content-security-policy").unwrap(),
+        "frame-ancestors 'self' https://app.qorpera.com"
     );
 }
