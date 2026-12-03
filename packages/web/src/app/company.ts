@@ -17,6 +17,7 @@ import {
 	WebCompanyFolderRejectedError,
 	type WebMemberFolder,
 } from "../cloud/company-folder-writes.ts";
+import { createWebConnectors } from "../cloud/connectors.ts";
 import {
 	type EmailDraftAction,
 	EmailDraftClient,
@@ -25,6 +26,7 @@ import {
 	type EmailDraftState,
 } from "../cloud/email-drafts.ts";
 import { createWebEventHooks } from "../cloud/event-hooks.ts";
+import { createWebGitHubAutosync } from "../cloud/github-autosync.ts";
 import { type GroupChatDetails, listGroupChatDetails, readGroupChatDetails } from "../cloud/group-details.ts";
 import type { InteractionAnswer, InteractionOutcome, InteractionRequest } from "../cloud/interactions.ts";
 import { type MemberChatSummary, memberChatCalls } from "../cloud/member-chats.ts";
@@ -93,6 +95,7 @@ import type { AgentNotesState } from "./agent-notes.ts";
 import { type AgentAtComputer, type AgentsAtComputers, AtComputerWatch } from "./agents-at-computers.ts";
 import type { MailState } from "./company-mail.ts";
 import { memberTimeZone, rememberTimeZoneRefused, timeZoneRefused } from "./company-time-zone.ts";
+import { GitHubAutosyncWatch } from "./github-autosync.ts";
 import type { CompanyApp, CompanyAppIcon } from "./interface-apps.ts";
 import type { InterfaceFolderState } from "./interface-folder.ts";
 import type { InterfacePagesState } from "./interface-pages.ts";
@@ -806,6 +809,7 @@ export class CompanyController {
 	readonly conversations = new Map<string, Store<ConversationState>>();
 	readonly #api: CloudApi;
 	#emailDraftClient: EmailDraftClient | undefined;
+	#githubAutosync: GitHubAutosyncWatch | undefined;
 	#worksFor: WorksForCalls | undefined;
 	readonly #emailDraftEditors = new Map<string, EmailDraftEditor>();
 	readonly #userId: string;
@@ -1173,6 +1177,7 @@ export class CompanyController {
 		this.#visitAbort.abort();
 		this.#abort.abort();
 		this.#atComputers.dispose();
+		this.#githubAutosync?.stop();
 		this.#emailDraftEditors.clear();
 		for (const store of this.conversations.values())
 			store.set((state) => ({
@@ -3855,6 +3860,15 @@ export class CompanyController {
 	canChooseMailAddress(): boolean {
 		const role = this.store.get().team?.role;
 		return role === "owner" || role === "admin";
+	}
+
+	/** The company's GitHub auto-sync, one watch for every card and piece that shows it. */
+	githubAutosync(): GitHubAutosyncWatch {
+		this.#githubAutosync ??= new GitHubAutosyncWatch({
+			calls: createWebGitHubAutosync(this.#api.cloud, this.profile.profileId),
+			connectors: createWebConnectors(this.#api.cloud, this.profile),
+		});
+		return this.#githubAutosync;
 	}
 
 	mailAddressCalls(sessionId: string, interactionId: string): MailAddressCalls {

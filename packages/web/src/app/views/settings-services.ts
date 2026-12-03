@@ -50,7 +50,7 @@ function returnReason(reason: unknown): string {
 
 type ServiceReturn = HostedConnectorReturn & { connector: HostedConnectorId };
 const isServiceReturn = (outcome: HostedConnectorReturn | undefined): outcome is ServiceReturn =>
-	outcome !== undefined && outcome.connector !== "bank" && outcome.signIn.target !== "mailbox";
+	outcome !== undefined && outcome.connector !== "bank" && outcome.signIn.target === undefined;
 
 let pendingReturn: ServiceReturn | undefined;
 export function noteConnectorReturn(outcome: HostedConnectorReturn | undefined): void {

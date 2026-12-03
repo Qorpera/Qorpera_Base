@@ -685,6 +685,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		title: "A session's question: answers as short as a button",
 		text: "When a session in an interface asks a founder a question, the founder now sees one card: the question, with its answers under it as a few buttons side by side. So a session writes each answer as the words on a button: four words at most, at most four answers, the one it would pick first. What each choice means and what it costs is said in the question itself, with the choices named A, B, C. An answer over 40 characters is refused, and the session is told how to shorten it. A click reaches the session as that answer's own words beside its question. When you answer a session's question for the founder, name the choice the same way.",
 	},
+	{
+		id: "github-autosync-card",
+		kind: "capability",
+		date: "2026-12-03",
+		title: "GitHub auto-sync in one click",
+		text: "A code piece brought in from GitHub (a Web App, a Website) can now sync by itself. Raise ask_member with surface github_autosync: the founder presses Turn on, Qorpera adds a signed hook to each such GitHub repository (connecting GitHub first if needed), and every push to the branch it follows is pulled in within the minute, with no agent woken. Offer it once, the first time a repository is linked or when a founder asks for a webhook; never hand out a hook address for such a repository, and never tell a founder to paste one into GitHub. If GitHub refuses, the card says why and links GitHub's own page to ask for access.",
+	},
 ]);
 
 export const REFLECTION_DECISIONS = ["use", "later", "not", "reviewed"] as const;

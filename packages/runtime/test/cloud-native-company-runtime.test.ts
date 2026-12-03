@@ -2472,13 +2472,20 @@ it("refuses unavailable form and credential cards without effects and lets the m
 	const ask = evidence.threadParameters.dynamicTools[0].tools.find(
 		(tool: { name: string }) => tool.name === "ask_member",
 	);
-	expect(ask.inputSchema.properties.surface.enum).toEqual(["question", "secret", "takeover", "draft"]);
+	expect(ask.inputSchema.properties.surface.enum).toEqual([
+		"question",
+		"secret",
+		"takeover",
+		"draft",
+		"github_autosync",
+	]);
 	expect(ask.inputSchema.properties.payload).toEqual(CLOUD_ASK_MEMBER_PAYLOAD_SCHEMA);
 	expect(ask.inputSchema.properties.payload.oneOf.map((branch: { required: string[] }) => branch.required)).toEqual([
 		["options"],
 		["name", "label", "purpose"],
 		["instruction"],
 		["platform", "connectorId", "from", "to", "body"],
+		[],
 	]);
 	for (const index of [0, 1]) {
 		const refused = JSON.parse(evidence.fenced.outputs[index].output);
