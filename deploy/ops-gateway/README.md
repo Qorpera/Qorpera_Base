@@ -40,11 +40,11 @@ Standalone operator service (`ops.qorpera.com`) that lives completely outside Qo
    ```sh
    sudo systemctl enable --now qorpera-ops-gateway.service qorpera-ops-tunnel.service
    ```
-8. Open the printed `enrollUrl` on your Mac or iPhone, register Touch ID / Face ID (save the recovery codes offline), then create a scoped API token (`fleet:read`, `db:read`, `tests:run`) in the **API Keys** tab and save `QORPERA_OPS_GATEWAY_URL=https://ops.qorpera.com` and `QORPERA_OPS_GATEWAY_TOKEN=qops_...` into your Qorpera company Vault.
+8. Open the printed `enrollUrl` on your Mac or iPhone, register Touch ID / Face ID (save the recovery codes offline), then create a scoped API token (`fleet:read`, `db:read`, `tests:run`, `deploy:propose`) in the **API Keys** tab and save `OPS_GATEWAY_URL=https://ops.qorpera.com` and `OPS_GATEWAY_TOKEN=qops_...` into your Qorpera company Vault (note: Qorpera's Vault reserves `QORPERA_*` variable names, so `OPS_GATEWAY_*` is the primary naming).
 
 ## Using from Qorpera coding machines
 
-With `QORPERA_OPS_GATEWAY_URL` and `QORPERA_OPS_GATEWAY_TOKEN` in the coding machine environment:
+With `OPS_GATEWAY_URL` and `OPS_GATEWAY_TOKEN` in the coding machine environment:
 
 ```sh
 # Existing test workflow automatically routes through the Ops Gateway (no SSH key needed):

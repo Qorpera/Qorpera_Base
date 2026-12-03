@@ -24,8 +24,8 @@ Commands:
   deploy-logs <deployId>
 
 Environment:
-  QORPERA_OPS_GATEWAY_URL     Gateway origin (e.g. https://ops.qorpera.com)
-  QORPERA_OPS_GATEWAY_TOKEN   Scoped automation API token (qops_...)`;
+  OPS_GATEWAY_URL             Gateway origin (e.g. https://ops.qorpera.com; fallback QORPERA_OPS_GATEWAY_URL)
+  OPS_GATEWAY_TOKEN           Scoped automation API token (qops_...; fallback QORPERA_OPS_GATEWAY_TOKEN)`;
 
 export async function consumeSseStream(response, onEvent) {
 	if (!response.body) throw new Error("Empty SSE stream body");
@@ -75,10 +75,10 @@ export async function consumeSseStream(response, onEvent) {
 
 export function createOpsClient({ url, token, fetchImpl = fetch } = {}) {
 	if (typeof url !== "string" || !url.trim()) {
-		throw new Error("Ops gateway URL is required (QORPERA_OPS_GATEWAY_URL or --url)");
+		throw new Error("Ops gateway URL is required (OPS_GATEWAY_URL or --url)");
 	}
 	if (typeof token !== "string" || !token.trim()) {
-		throw new Error("Ops gateway token is required (QORPERA_OPS_GATEWAY_TOKEN or --token)");
+		throw new Error("Ops gateway token is required (OPS_GATEWAY_TOKEN or --token)");
 	}
 	const base = url.replace(/\/+$/, "");
 
@@ -163,8 +163,8 @@ export function createOpsClient({ url, token, fetchImpl = fetch } = {}) {
 }
 
 export async function runQopsCli(argv, { env = process.env, stdout = process.stdout, fetchImpl = fetch } = {}) {
-	let url = env.QORPERA_OPS_GATEWAY_URL ?? "";
-	let token = env.QORPERA_OPS_GATEWAY_TOKEN ?? "";
+	let url = env.OPS_GATEWAY_URL || env.QORPERA_OPS_GATEWAY_URL || "";
+	let token = env.OPS_GATEWAY_TOKEN || env.QORPERA_OPS_GATEWAY_TOKEN || "";
 	const args = [...argv];
 	while (args.length > 0) {
 		if (args[0] === "--url") {

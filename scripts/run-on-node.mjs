@@ -83,7 +83,7 @@ Options: --install / --no-install   run npm ci --ignore-scripts first (default: 
                                     pr-loop's merged trees)
          --no-status                do not post the result as a GitHub status on the commit
          --gateway URL              dispatch through the Qorpera Ops Gateway instead of direct SSH
-         --no-gateway               force direct SSH even when QORPERA_OPS_GATEWAY_URL is set
+         --no-gateway               force direct SSH even when OPS_GATEWAY_URL is set
          --dry-run                  print what would run and where, change nothing
 
 Machines: node02 (tester@10.201.0.2 via company41-node-02), node01 (tester@10.201.0.3 via company41-node-01).
@@ -100,8 +100,8 @@ A named suite run on a clean, pushed commit posts its result as the commit statu
 Target (environment): QORPERA_TEST_MACHINE      one other machine instead of the list (default tester@10.201.0.2)
                       QORPERA_TEST_MACHINE_JUMP its jump host (default company41-node-02; empty: connect directly)
                       QORPERA_TEST_MACHINE_KEY  default ~/.ssh/id_ed25519_qorpera_testvm
-                      QORPERA_OPS_GATEWAY_URL   dispatch via Ops Gateway (e.g. https://ops.qorpera.com)
-                      QORPERA_OPS_GATEWAY_TOKEN scoped Ops Gateway API token (qops_...)`;
+                      OPS_GATEWAY_URL           dispatch via Ops Gateway (e.g. https://ops.qorpera.com; fallback QORPERA_OPS_GATEWAY_URL)
+                      OPS_GATEWAY_TOKEN         scoped Ops Gateway API token (qops_...; fallback QORPERA_OPS_GATEWAY_TOKEN)`;
 
 /** The operator test machines, one VM per node (deploy/test-machine/README.md), each reached through its node's
  * own SSH login. Both nodes' bridges are 10.201.0.0/24; each VM has its own address there, so each has its own
@@ -1563,9 +1563,9 @@ export function changedFiles(root, base, untracked) {
 
 export function resolveGatewaySettings(options, env = process.env) {
 	if (options.noGateway) return null;
-	const url = options.gateway || env.QORPERA_OPS_GATEWAY_URL || "";
+	const url = options.gateway || env.OPS_GATEWAY_URL || env.QORPERA_OPS_GATEWAY_URL || "";
 	if (!url) return null;
-	return { url, token: env.QORPERA_OPS_GATEWAY_TOKEN || "" };
+	return { url, token: env.OPS_GATEWAY_TOKEN || env.QORPERA_OPS_GATEWAY_TOKEN || "" };
 }
 
 export function buildGatewayTestPayload({ root, options, source, untracked }) {

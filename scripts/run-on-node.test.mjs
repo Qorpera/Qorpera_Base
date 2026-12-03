@@ -2494,6 +2494,13 @@ test("gateway flags and environment resolution control ops-gateway dispatch", ()
 	const fromEnv = parseArgs(["changed"]);
 	assert.deepEqual(
 		resolveGatewaySettings(fromEnv, {
+			OPS_GATEWAY_URL: "https://ops.qorpera.com",
+			OPS_GATEWAY_TOKEN: "tok1",
+		}),
+		{ url: "https://ops.qorpera.com", token: "tok1" },
+	);
+	assert.deepEqual(
+		resolveGatewaySettings(fromEnv, {
 			QORPERA_OPS_GATEWAY_URL: "https://ops.qorpera.com",
 			QORPERA_OPS_GATEWAY_TOKEN: "tok2",
 		}),

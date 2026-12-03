@@ -20,7 +20,7 @@ const SUITE_PATTERN = /^(changed|release-check|test|hosted-db|npm:[A-Za-z0-9:_.-
 const REF_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._/@^~-]{0,127}$/;
 const ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 const FORBIDDEN_ENV_PATTERN =
-	/^(PATH|HOME|USER|LOGNAME|SHELL|LD_.*|DYLD_.*|NODE_OPTIONS|NODE_EXTRA_CA_CERTS|SSH_.*|GIT_SSH.*|QORPERA_TEST_MACHINE.*|QORPERA_OPS_GATEWAY.*|PG.*)$/i;
+	/^(PATH|HOME|USER|LOGNAME|SHELL|LD_.*|DYLD_.*|NODE_OPTIONS|NODE_EXTRA_CA_CERTS|SSH_.*|GIT_SSH.*|QORPERA_TEST_MACHINE.*|QORPERA_OPS_GATEWAY.*|OPS_GATEWAY_.*|PG.*)$/i;
 const SECRET_FILE_PATTERN =
 	/(^|\/)(\.env(\.[^/]*)?|\.envrc|\.dev\.vars|\.npmrc|\.netrc|\.pgpass|\.git-credentials|\.aws\/credentials|[^/]*\.(env|pem|p12|pfx|key|tfvars)|id_[^/.]+|credentials[^/]*\.json|service-account[^/]*\.json|[^/]*\.private\.json)$/i;
 const MAX_LOG_BYTES_PER_RUN = 16 * 1024 * 1024;
@@ -419,6 +419,8 @@ export class TestRunManager {
 				const scriptPath = tm.runOnNodeScript ?? join(workspaceDir, "scripts", "run-on-node.mjs");
 				const argv = [scriptPath, ...buildRunOnNodeArgv(validated, recordPath)];
 				const childEnv = { ...this.#env, QORPERA_TEST_MACHINE_KEY: keyPath };
+				delete childEnv.OPS_GATEWAY_URL;
+				delete childEnv.OPS_GATEWAY_TOKEN;
 				delete childEnv.QORPERA_OPS_GATEWAY_URL;
 				delete childEnv.QORPERA_OPS_GATEWAY_TOKEN;
 				const child = spawn(process.execPath, argv, {
