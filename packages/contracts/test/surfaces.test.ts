@@ -360,6 +360,8 @@ describe("surfaces contracts", () => {
 		expect("publishAsk" in parseSurfaceSummary(base)).toBe(false);
 		expect(parseSurfaceSummary({ ...base, publishBeingFixed: true }).publishBeingFixed).toBe(true);
 		expect("publishBeingFixed" in parseSurfaceSummary(base)).toBe(false);
+		expect(parseSurfaceSummary({ ...base, status: "archived" }).status).toBe("archived");
+		expect(() => parseSurfaceSummary({ ...base, status: "proposed" })).toThrow("surface.status");
 		expect(() => parseSurfaceSummary({ ...base, publishAsk: { ...ask, status: "accepted" } })).toThrow(
 			"surface.publishAsk.status",
 		);

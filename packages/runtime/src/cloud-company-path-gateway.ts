@@ -171,6 +171,7 @@ export type CloudCompanyPathRpc =
 	| "qorpera_native_surface_describe_senses"
 	| "qorpera_native_surface_configure_runtime"
 	| "qorpera_native_surface_propose"
+	| "qorpera_native_surface_archive"
 	| "qorpera_native_surface_start_session"
 	| "qorpera_native_surface_steer_session"
 	| "qorpera_native_surface_manage_automation"

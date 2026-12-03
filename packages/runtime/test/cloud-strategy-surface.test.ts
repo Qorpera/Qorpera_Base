@@ -414,7 +414,7 @@ describe("strategy surface and custom studio runtime integration", () => {
 		const text = cloudCompanyRuntimeInstructions(
 			null,
 			false,
-			new Set(["propose_surface", "start_surface_session", "company_read", "company_write"]),
+			new Set(["create_surface", "start_surface_session", "company_read", "company_write"]),
 		);
 		expect(text).toContain("[Title](surface:<slug>)");
 		expect(text).toContain("Strategy Studio surface");
@@ -426,7 +426,7 @@ describe("strategy surface and custom studio runtime integration", () => {
 		const text = cloudCompanyRuntimeInstructions(
 			null,
 			false,
-			new Set(["propose_surface", "start_surface_session", "company_read", "company_write"]),
+			new Set(["create_surface", "start_surface_session", "company_read", "company_write"]),
 		);
 		expect(text).toContain("the Co-Founder uses everyday language only");
 		expect(text).not.toContain("unless the members themselves use technical terms");

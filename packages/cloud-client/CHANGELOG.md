@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 - Added `CloudSurfacesClient.stepSurfaceHistory(surfaceId, direction, signal?)` calling `qorpera_step_surface_history` and re-exported `SurfaceHistoryDirection`, `SurfaceHistoryState`, and `StepSurfaceHistoryResult` (`surfaces.ts`, migration `20260930960000_surface_direct_apply_and_history.sql`).
+- Removed `CloudSurfacesClient.approveProposedSurface` (`surfaces.ts`, migration `20260930958000_surface_direct_create_and_archive.sql`): interfaces are created directly as `"active"` with no proposed approval flow.
 - The Co-Founder's seeded instructions and first todo (`company-state-files.ts`) no longer speak of toggleable changes waiting in Changes: founders open a session and approve it as a whole.
 - Added scoped Git HTTPS token client helpers (`code-git-tokens.ts`: `createCodeGitToken`, `listCodeGitTokens`, `revokeCodeGitToken`) and extended `appNumbersRead` (`interface-apps.ts`) to authorize `app-*` server telemetry questions (`app-health`, `app-latency`, `app-errors`) under the `site` read scope.
 - Added `CloudSurfacesClient.linkSurfaceTrackPr` (`surfaces.ts`, migration `20260930938000_github_track_pr_sync_and_webhooks.sql`) calling `qorpera_link_surface_track_pr` and re-exported `SurfaceSessionExternalPr`.

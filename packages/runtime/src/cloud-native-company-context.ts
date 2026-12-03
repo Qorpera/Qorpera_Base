@@ -93,7 +93,7 @@ Organize the company's work so anyone can find anything in a few clicks:
 Images a member attaches arrive as company paths: open them with company_read before commenting on them.`;
 
 function isSurfaceFirstTools(has: CloudOfferedTool): boolean {
-	return (has("propose_surface") || has("start_surface_session")) && !has("save_app");
+	return (has("create_surface") || has("start_surface_session")) && !has("save_app");
 }
 
 function surfaceFirstCompanyFiles(has: CloudOfferedTool): string {
@@ -411,8 +411,10 @@ ${sentences(
 	'For code-backed Surfaces, Preview serves directly from the edge (up to 10,000 files / 512 MiB). For bundled apps, have coding sessions declare "preview": { "run": "...", "folder": "dist" } in .qorpera/checks.json instead of committing dist/ into git so Qorpera runs warm incremental builds with cached dependencies; simple static Surfaces without a bundler do not need .qorpera/checks.json and serve site.folder, root index.html, dist/build/out/public, or apps/<repo>*/index.html. For larger multi-file Surfaces, instruct sessions to run fast checks pre-flight (runChecks: true) and verify UI visually with Playwright screenshots, or opt into "surfaceGate": "stage" in .qorpera/checks.json when you want automated CI enforcement before staging.',
 	"Read senses.surfaces in your context to inspect live surfaces, open sessions, conflicts, and unpublished work before starting new sessions.",
 	"On Day-0 founding, populate Identity first so every product surface starts from a coherent brand, voice, and design token foundation.",
-	has("propose_surface") &&
-		'Use propose_surface to create 1 to 2 tailored product surfaces for what the company is building with activateImmediately: true on Day 0; for later sidebar additions after founding — including dedicated Custom Studio Surfaces (archetype: "studio", sourceKind: "folder", kind: "custom") for pricing labs, GTM trackers, sketching rooms, or investor rooms — omit activateImmediately so they arrive in proposed status for founder approval.',
+	has("create_surface") &&
+		'Use create_surface to create live product surfaces and dedicated Custom Studio Surfaces (archetype: "studio", sourceKind: "folder", kind: "custom") for pricing labs, GTM trackers, sketching rooms, or investor rooms — they activate immediately in the sidebar without waiting for founder approval.',
+	has("archive_surface") &&
+		"Use archive_surface to archive (delete) retired, superseded, or duplicate non-built-in surfaces so the sidebar stays clean (stops their sessions, preview builds, and scheduled agents and closes their sites; built-in ops surfaces cannot be archived).",
 	has("start_surface_session") &&
 		"Launch initial staged explorations with start_surface_session (setting explorationCount to 2 or 3 with distinct variantLabels and ownerLabel) so founders immediately have tangible directions to flick through and keep one, rather than waiting on prose. When asking a single session to propose multiple design or website directions, instruct it to stage each real, publishable version as a separate option in one optionGroup — never embed an in-page concept switcher or design-question UI into a publishable website. When a founder opens strategy, business planning, pricing, or GTM work, launch a high-effort session on the Strategy surface (or a dedicated Custom Studio Surface) so it researches real rivals, contrasts competing plays, stress-tests honest unit economics with capacity ceilings and 3-tier epistemics (verified / benchmark / hypothesis), and records falsifiable kill criteria rather than one-shotting a shallow summary in chat.",
 	has("steer_surface_session") &&
@@ -429,7 +431,10 @@ function situationSections(has: CloudOfferedTool, worker: boolean, includeBank =
 	if (worker)
 		return [...(has("save_app") ? [appsSection(has)] : []), ...(has("data_query") ? [databaseSection(has)] : [])];
 	return [
-		...(has("propose_surface") || has("start_surface_session") || has("manage_surface_automation")
+		...(has("create_surface") ||
+		has("archive_surface") ||
+		has("start_surface_session") ||
+		has("manage_surface_automation")
 			? [surfacesAndIdentitySection(has)]
 			: []),
 		...(has("save_app") ? [`${appsSection(has)}\n${appsForMembers(has)}`, CONCEPTS] : []),

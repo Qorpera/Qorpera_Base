@@ -305,7 +305,7 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		kind: "behaviour",
 		date: "2026-11-22",
 		title: "Surfaces are drawn as figures",
-		text: "Every surface in the sidebar is now a small figure of the thing it is (a browser for the website, notes and a gold coin for money, a folder for files), in fixed colours. When you propose a surface you may name its figure: leave it out and the surface gets its kind's own figure, or pick another that fits better, such as shop for a web store. Colours are never chosen. Members can change a surface's figure themselves from the sidebar.",
+		text: "Every surface in the sidebar is now a small figure of the thing it is (a browser for the website, notes and a gold coin for money, a folder for files), in fixed colours. When you create a surface you may name its figure: leave it out and the surface gets its kind's own figure, or pick another that fits better, such as shop for a web store. Colours are never chosen. Members can change a surface's figure themselves from the sidebar.",
 	},
 	{
 		id: "surface-session-images",
@@ -515,7 +515,7 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		kind: "capability",
 		date: "2026-11-26",
 		title: "Analytics interfaces with live numbers",
-		text: "A company can now have an Analytics interface: a Studio page of its real numbers (orders, site visits, money) that asks each question live when a member opens it, as that member, so nobody sees more than they may read. The page picks its chart colours once, linked to the company's Identity. You can read the platform's own numbers too: data_describe with database qorpera lists its questions and data_query asks them by name. When a founder asks how the business is doing, offer an Analytics interface rather than a report of copied numbers (propose it as a Studio interface on a folder, of kind dashboard), and take real figures from its numbers when you plan.",
+		text: "A company can now have an Analytics interface: a Studio page of its real numbers (orders, site visits, money) that asks each question live when a member opens it, as that member, so nobody sees more than they may read. The page picks its chart colours once, linked to the company's Identity. You can read the platform's own numbers too: data_describe with database qorpera lists its questions and data_query asks them by name. When a founder asks how the business is doing, offer an Analytics interface rather than a report of copied numbers (create it as a Studio interface on a folder, of kind dashboard), and take real figures from its numbers when you plan.",
 	},
 	{
 		id: "numbers-tabs-on-every-interface",
@@ -592,7 +592,7 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		kind: "capability",
 		date: "2026-11-27",
 		title: "Connect apps to real repositories and monorepos",
-		text: "Websites and apps can now connect directly to an existing or imported company repository, including a monorepo subfolder such as packages/web and its upstream branch name, instead of starting in a separate blank folder. Binding a whole repository locks it to Interface sessions, while binding a monorepo subfolder leaves other folders open to manage_worker. After importing a codebase with manage_code, propose new website or app interfaces straight to that repository and subfolder, or rebind existing ones in the app.",
+		text: "Websites and apps can now connect directly to an existing or imported company repository, including a monorepo subfolder such as packages/web and its upstream branch name, instead of starting in a separate blank folder. Binding a whole repository locks it to Interface sessions, while binding a monorepo subfolder leaves other folders open to manage_worker. After importing a codebase with manage_code, create new website or app interfaces straight to that repository and subfolder, or rebind existing ones in the app.",
 	},
 	{
 		id: "surface-server-and-hybrid-hosting",
@@ -700,11 +700,18 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		text: "Co-Founder, company agents, and code-backed interface sessions can now inspect available company Vault environment secret names (never values) and grant them directly onto hosted app interfaces alongside non-secret runtime environment variables and linked company databases, automatically refreshing previews and redeploying the live container. When a founder asks for a live server app or dashboard that relies on keys already saved in the company Vault, wire those secrets directly instead of leaving a setup banner asking the member to configure Settings manually.",
 	},
 	{
+		id: "direct-surface-create-and-archive",
+		kind: "capability",
+		date: "2026-12-03",
+		title: "Create and archive interfaces directly without approval",
+		text: "New interfaces you create now go live in the sidebar immediately with no proposed state or founder approval step. You can also archive and delete obsolete, duplicate, or superseded non-built-in interfaces yourself (by surface ID or slug), which stops their open sessions, preview builds, and scheduled agents and takes any published site offline. When replacing an interface with a new one, create the replacement and archive the old one yourself instead of asking the founder to clean up or approve it.",
+	},
+	{
 		id: "direct-apply-simple-interfaces",
 		kind: "behaviour",
 		date: "2026-12-03",
 		title: "Direct live updates on Studio and internal dashboards",
-		text: "Studio interfaces (Identity, Strategy, Product, and folder studios) and code-backed internal dashboards or custom tools now apply agent changes directly in place with no preview toggle or approval queue, replacing the right sidepanel with Back and Forward version buttons and a compact Running Agents window. When proposing a live server analytics page or internal tool, pick kind dashboard or custom so it opens in this clean single-canvas view, keeping web, mobile, and desktop app kinds for full multi-track product apps.",
+		text: "Studio interfaces (Identity, Strategy, Product, and folder studios) and code-backed internal dashboards or custom tools now apply agent changes directly in place with no preview toggle or approval queue, replacing the right sidepanel with Back and Forward version buttons and a compact Running Agents window. When creating a live server analytics page or internal tool, pick kind dashboard or custom so it opens in this clean single-canvas view, keeping web, mobile, and desktop app kinds for full multi-track product apps.",
 	},
 ]);
 

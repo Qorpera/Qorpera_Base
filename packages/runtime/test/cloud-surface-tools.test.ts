@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describeSurfaceBlocks, type JsonValue, starterSurfaceLayout } from "@qorpera/contracts";
 import { describe, expect, it, vi } from "vitest";
-import { cloudActionEffect, cloudActionReviewMandate } from "../src/cloud-action-review.ts";
+import { cloudActionEffect, cloudActionReviewMandate, describeCloudAction } from "../src/cloud-action-review.ts";
 import type { CloudAgentSendReceipt } from "../src/cloud-agent-mouth.ts";
 import { decodeChangeDiffOutput, parseGitNumstatZ } from "../src/cloud-coding-preflight-land.ts";
 import type { CloudCompanyPathControl } from "../src/cloud-company-path-gateway.ts";
@@ -18,6 +18,7 @@ import {
 } from "../src/cloud-native-company-context.ts";
 import { CloudNativeCompanyRuntime, createControlPlaneSurfaceToolsPort } from "../src/cloud-native-company-runtime.ts";
 import type { NativeCompanyExecutionRequest, NativeProviderControlPlane } from "../src/cloud-native-provider-host.ts";
+import type { CloudNativeToolBinding } from "../src/cloud-native-tool-authority.ts";
 import {
 	type CloudNativeTool,
 	CloudToolArgumentRefusal,
@@ -36,11 +37,12 @@ import {
 	cloudRuntimeHireBehavior,
 } from "../src/cloud-runtime-hire-overlays.ts";
 import {
+	createArchiveSurfaceTool,
 	createCodingPublishArtifactTool,
 	createCodingRecordChangeTool,
 	createCodingReportProgressTool,
+	createCreateSurfaceTool,
 	createManageSurfaceAutomationTool,
-	createProposeSurfaceTool,
 	createStageSurfaceOpsActionTool,
 	createStageSurfacePatchTool,
 	createStartSurfaceSessionTool,
@@ -63,13 +65,28 @@ import {
 import { folderWriterFixture } from "./fixtures/folder-writer-fixture.ts";
 import { nativeCompanyContextFixture } from "./fixtures/native-company-context-fixture.ts";
 
-function toolContext(): CloudToolContext {
+function toolContext(runId: string = randomUUID()): CloudToolContext {
 	return {
 		companyId: randomUUID(),
-		runId: randomUUID(),
+		runId,
 		callId: "call_1",
 		argumentSha256: "a".repeat(64),
 		signal: new AbortController().signal,
+	};
+}
+
+function toolBinding(runId: string = randomUUID()): CloudNativeToolBinding {
+	return {
+		leaseId: randomUUID(),
+		runId,
+		jobId: randomUUID(),
+		runnerId: randomUUID(),
+		assignmentId: randomUUID(),
+		credentialCapsuleId: randomUUID(),
+		computeIdentityId: randomUUID(),
+		provider: "openai",
+		nativeHarness: "codex-cli",
+		model: "gpt-6-astra",
 	};
 }
 
@@ -100,12 +117,10 @@ describe("cloud surface runtime tools", () => {
 		});
 	});
 
-	it("proposes surfaces in proposed status without unilateral activation", async () => {
+	it("creates surfaces directly in active status without an approval flow", async () => {
 		const surfaceId = randomUUID();
-		const proposeSurface = vi
-			.fn()
-			.mockResolvedValue({ id: surfaceId, slug: "headband", status: "proposed" as const });
-		const tool = createProposeSurfaceTool({ proposeSurface });
+		const createSurface = vi.fn().mockResolvedValue({ id: surfaceId, slug: "headband", status: "active" as const });
+		const tool = createCreateSurfaceTool({ createSurface });
 
 		const parsed = tool.parseArguments({
 			slug: "headband",
@@ -116,22 +131,22 @@ describe("cloud surface runtime tools", () => {
 			folderRoot: "hardware/",
 		});
 		const result = await tool.execute(parsed, toolContext());
-		expect(proposeSurface).toHaveBeenCalledTimes(1);
-		expect(proposeSurface).toHaveBeenCalledWith(
+		expect(createSurface).toHaveBeenCalledTimes(1);
+		expect(createSurface).toHaveBeenCalledWith(
 			expect.any(String),
 			expect.objectContaining({
 				slug: "headband",
 				kind: "custom",
 				icon: "page",
 				isGlobal: false,
-				activateImmediately: false,
 			}),
 			expect.any(Object),
 		);
 		expect(JSON.parse(result.value as string)).toMatchObject({
+			schema: "qorpera.surface-created/v1",
 			surfaceId,
 			slug: "headband",
-			status: "proposed",
+			status: "active",
 		});
 
 		const isolated = tool.parseArguments({
@@ -167,10 +182,10 @@ describe("cloud surface runtime tools", () => {
 		expect(globalReport.folderRoot).toBe("surfaces/company-research");
 	});
 
-	it("accepts kind, figure, isGlobal, and activateImmediately on propose_surface and rejects colours and unknown figures", async () => {
+	it("accepts kind, figure, and isGlobal on create_surface and rejects activateImmediately, colours, and unknown figures", async () => {
 		const surfaceId = randomUUID();
-		const proposeSurface = vi.fn().mockResolvedValue({ id: surfaceId, slug: "website", status: "active" as const });
-		const tool = createProposeSurfaceTool({ proposeSurface });
+		const createSurface = vi.fn().mockResolvedValue({ id: surfaceId, slug: "website", status: "active" as const });
+		const tool = createCreateSurfaceTool({ createSurface });
 		expect(tool.description).toContain('Analytics (live business numbers, kind "dashboard")');
 		expect(JSON.stringify(tool.inputSchema)).toContain("Analytics: studio, kind dashboard.");
 
@@ -183,22 +198,21 @@ describe("cloud surface runtime tools", () => {
 			kind: "website",
 			figure: "shop",
 			isGlobal: false,
-			activateImmediately: true,
 			briefSummary: "Public Scandinavian editorial storefront.",
 		});
 		const result = await tool.execute(parsed, toolContext());
-		expect(proposeSurface).toHaveBeenCalledWith(
+		expect(createSurface).toHaveBeenCalledWith(
 			expect.any(String),
 			expect.objectContaining({
 				slug: "website",
 				kind: "website",
 				icon: "figure:shop",
 				isGlobal: false,
-				activateImmediately: true,
 			}),
 			expect.any(Object),
 		);
 		expect(JSON.parse(result.value as string)).toMatchObject({
+			schema: "qorpera.surface-created/v1",
 			surfaceId,
 			slug: "website",
 			status: "active",
@@ -216,7 +230,80 @@ describe("cloud surface runtime tools", () => {
 		expect(() => tool.parseArguments({ ...base, icon: "globe" })).toThrow();
 		expect(() => tool.parseArguments({ ...base, figure: "dragon" })).toThrow();
 		expect(() => tool.parseArguments({ ...base, isGlobal: "true" })).toThrow();
-		expect(() => tool.parseArguments({ ...base, activateImmediately: 1 })).toThrow();
+		expect(() => tool.parseArguments({ ...base, activateImmediately: true })).toThrow();
+	});
+
+	it("archives surfaces by surfaceId or slug via archive_surface", async () => {
+		const surfaceId = randomUUID();
+		const binding = toolBinding();
+		const archiveSurface = vi
+			.fn()
+			.mockResolvedValue({ id: surfaceId, slug: "server-analytics", status: "archived" as const });
+		const tool = createArchiveSurfaceTool(binding, { archiveSurface });
+
+		const bySlug = tool.parseArguments({ slug: " Server-Analytics " });
+		const resBySlug = await tool.execute(bySlug, toolContext(binding.runId));
+		expect(archiveSurface).toHaveBeenCalledWith(binding, { slug: "server-analytics" }, expect.any(Object));
+		expect(JSON.parse(resBySlug.value as string)).toEqual({
+			schema: "qorpera.surface-archived/v1",
+			surfaceId,
+			slug: "server-analytics",
+			status: "archived",
+		});
+
+		const byId = tool.parseArguments({ surfaceId });
+		await tool.execute(byId, toolContext(binding.runId));
+		expect(archiveSurface).toHaveBeenCalledWith(binding, { surfaceId }, expect.any(Object));
+
+		await expect(tool.execute(byId, toolContext())).rejects.toThrow("Surface archive tool binding differs");
+
+		expect(() => tool.parseArguments({})).toThrow("Provide surfaceId or slug");
+		expect(() => tool.parseArguments({ surfaceId: "not-a-uuid" })).toThrow("surfaceId must be a valid UUID");
+		expect(() => tool.parseArguments({ slug: "bad slug!" })).toThrow(
+			"slug must be lower-case letters, digits, and single hyphens",
+		);
+
+		const refusingArchive = createArchiveSurfaceTool(binding, {
+			archiveSurface: vi
+				.fn()
+				.mockRejectedValue(new CloudControlRpcRefused("55000", "A built-in interface cannot be deleted")),
+		});
+		await expect(refusingArchive.execute({ slug: "money" }, toolContext(binding.runId))).rejects.toThrow(
+			CloudToolRefusal,
+		);
+		await expect(refusingArchive.execute({ slug: "money" }, toolContext(binding.runId))).rejects.toThrow(
+			"NOT_AVAILABLE: A built-in interface cannot be deleted",
+		);
+
+		const missingArchive = createArchiveSurfaceTool(binding, {
+			archiveSurface: vi.fn().mockRejectedValue(new CloudControlRpcRefused("P0002", "Surface not found")),
+		});
+		await expect(missingArchive.execute({ slug: "missing" }, toolContext(binding.runId))).rejects.toThrow(
+			"NOT_AVAILABLE: Surface not found",
+		);
+
+		const refusingCreate = createCreateSurfaceTool({
+			createSurface: vi
+				.fn()
+				.mockRejectedValue(
+					new CloudControlRpcRefused(
+						"55000",
+						"An interface with this slug was deleted; create it under another slug",
+					),
+				),
+		});
+		await expect(
+			refusingCreate.execute(
+				refusingCreate.parseArguments({
+					slug: "old-app",
+					title: "Old App",
+					group: "products",
+					archetype: "studio",
+					sourceKind: "folder",
+				}),
+				toolContext(),
+			),
+		).rejects.toThrow("NOT_AVAILABLE: An interface with this slug was deleted; create it under another slug");
 	});
 
 	it("launches parallel exploration sessions directly onto a Surface", async () => {
@@ -755,6 +842,9 @@ describe("cloud surface runtime tools", () => {
 					if (method === "qorpera_native_surface_propose") {
 						return { id: surfaceId, slug: "website", status: "active" };
 					}
+					if (method === "qorpera_native_surface_archive") {
+						return { id: surfaceId, slug: "website", status: "archived" };
+					}
 					if (method === "qorpera_native_surface_start_session") {
 						return { sessionId, explorationId };
 					}
@@ -767,7 +857,7 @@ describe("cloud surface runtime tools", () => {
 			{ defaultOriginLabel: "Co-Founder" },
 		);
 
-		const proposed = await port.proposeSurface(
+		const created = await port.createSurface(
 			ctx.companyId,
 			{
 				slug: "website",
@@ -776,7 +866,6 @@ describe("cloud surface runtime tools", () => {
 				archetype: "live_build",
 				kind: "website",
 				isGlobal: false,
-				activateImmediately: true,
 				sourceKind: "code_repo",
 				icon: "figure:browser",
 				repositoryKey: "thetaband/website",
@@ -786,7 +875,7 @@ describe("cloud surface runtime tools", () => {
 			},
 			ctx,
 		);
-		expect(proposed).toEqual({ id: surfaceId, slug: "website", status: "active" });
+		expect(created).toEqual({ id: surfaceId, slug: "website", status: "active" });
 		expect(calls[0]).toMatchObject({
 			method: "qorpera_native_surface_propose",
 			args: {
@@ -872,6 +961,18 @@ describe("cloud surface runtime tools", () => {
 				p_finish_session: true,
 			},
 		});
+
+		const binding = toolBinding(ctx.runId);
+		const archived = await port.archiveSurface!(binding, { slug: "website" }, ctx);
+		expect(archived).toEqual({ id: surfaceId, slug: "website", status: "archived" });
+		expect(calls[4]).toMatchObject({
+			method: "qorpera_native_surface_archive",
+			args: {
+				p_binding: binding,
+				p_surface_id: null,
+				p_slug: "website",
+			},
+		});
 	});
 
 	it("includes Co-Founder Surfaces & Identity Day-0 guidance only when surface tools are present", () => {
@@ -879,25 +980,27 @@ describe("cloud surface runtime tools", () => {
 		const context = parseCloudNativeCompanyContext(f.context, f.binding);
 		const withBoth = compileCloudNativeCompanyInstructions(context, null, {
 			head: "# Head",
-			tools: new Set(["company_read", "send_message", "propose_surface", "start_surface_session"]),
+			tools: new Set(["company_read", "send_message", "create_surface", "archive_surface", "start_surface_session"]),
 		});
 		expect(withBoth).toContain("# Surfaces & Identity");
 		expect(withBoth).toContain("populate Identity first");
-		expect(withBoth).toContain("activateImmediately: true");
-		expect(withBoth).toContain("proposed");
+		expect(withBoth).toContain("activate immediately");
+		expect(withBoth).not.toContain("activateImmediately");
+		expect(withBoth).not.toContain("proposed status");
 		expect(withBoth).toContain(
 			"unless a member combines app tracks, and they approve or discard that session as a whole",
 		);
 		expect(withBoth).toContain("so give each session one coherent piece of work");
 		expect(withBoth).toContain("directions to flick through and keep one");
 		expect(withBoth).toContain("Notes");
-		expect(withBoth).toContain("propose_surface");
+		expect(withBoth).toContain("create_surface");
+		expect(withBoth).toContain("archive_surface");
 		expect(withBoth).toContain("start_surface_session");
 
-		const onlyPropose = cloudCompanyRuntimeInstructions(null, false, new Set(["company_read", "propose_surface"]));
-		expect(onlyPropose).toContain("# Surfaces & Identity");
-		expect(onlyPropose).toContain("propose_surface");
-		expect(onlyPropose).not.toContain("start_surface_session");
+		const onlyCreate = cloudCompanyRuntimeInstructions(null, false, new Set(["company_read", "create_surface"]));
+		expect(onlyCreate).toContain("# Surfaces & Identity");
+		expect(onlyCreate).toContain("create_surface");
+		expect(onlyCreate).not.toContain("start_surface_session");
 
 		const onlyStart = cloudCompanyRuntimeInstructions(
 			null,
@@ -906,7 +1009,7 @@ describe("cloud surface runtime tools", () => {
 		);
 		expect(onlyStart).toContain("# Surfaces & Identity");
 		expect(onlyStart).toContain("start_surface_session");
-		expect(onlyStart).not.toContain("propose_surface");
+		expect(onlyStart).not.toContain("create_surface");
 
 		const withoutSurfaceTools = cloudCompanyRuntimeInstructions(
 			null,
@@ -918,13 +1021,14 @@ describe("cloud surface runtime tools", () => {
 		const workerWithTools = cloudCompanyRuntimeInstructions(
 			{ kind: "agent", source: { kind: "worker-dispatch" } } as never,
 			false,
-			new Set(["company_read", "propose_surface", "start_surface_session"]),
+			new Set(["company_read", "create_surface", "start_surface_session"]),
 		);
 		expect(workerWithTools).not.toContain("# Surfaces & Identity");
 	});
 
-	it("classifies surface tools as internal in action review and direct for Co-Founder", () => {
+	it("classifies surface tools in action review (archive_surface as destructive) and direct for Co-Founder", () => {
 		for (const name of [
+			"create_surface",
 			"propose_surface",
 			"start_surface_session",
 			"manage_surface_automation",
@@ -934,15 +1038,41 @@ describe("cloud surface runtime tools", () => {
 		]) {
 			expect(cloudActionEffect({ name, source: "runtime" }, {})).toBe("internal");
 		}
+		expect(cloudActionEffect({ name: "archive_surface", source: "runtime" }, { slug: "website" })).toBe(
+			"destructive",
+		);
+		const surfaceId = randomUUID();
+		expect(
+			describeCloudAction({ name: "archive_surface", source: "runtime" }, { slug: "website", surfaceId }),
+		).toEqual({
+			title: "Archive an interface",
+			target: "website",
+			details: {
+				"surface id": surfaceId,
+				effect:
+					"Removes the interface from the sidebar permanently, discards its open sessions and staged changes, deletes its scheduled agents, and takes any published site offline",
+			},
+		});
+		expect(describeCloudAction({ name: "archive_surface", source: "runtime" }, { surfaceId })).toEqual({
+			title: "Archive an interface",
+			target: surfaceId,
+			details: {
+				effect:
+					"Removes the interface from the sidebar permanently, discards its open sessions and staged changes, deletes its scheduled agents, and takes any published site offline",
+			},
+		});
 
-		const proposeTool = createProposeSurfaceTool({ proposeSurface: vi.fn() });
+		const binding = toolBinding();
+		const createTool = createCreateSurfaceTool({ createSurface: vi.fn() });
+		const archiveTool = createArchiveSurfaceTool(binding, { archiveSurface: vi.fn() });
 		const startTool = createStartSurfaceSessionTool({ startSurfaceSession: vi.fn() });
 		const automationTool = createManageSurfaceAutomationTool(randomUUID(), { manageAutomation: vi.fn() });
-		const cofounderOffered = cloudToolsOnDemand([proposeTool, startTool, automationTool], "cofounder");
+		const cofounderOffered = cloudToolsOnDemand([createTool, archiveTool, startTool, automationTool], "cofounder");
 		expect(cofounderOffered.deferred.size).toBe(0);
 
-		const employeeOffered = cloudToolsOnDemand([proposeTool, startTool, automationTool], "employee");
-		expect(employeeOffered.deferred.has("propose_surface")).toBe(true);
+		const employeeOffered = cloudToolsOnDemand([createTool, archiveTool, startTool, automationTool], "employee");
+		expect(employeeOffered.deferred.has("create_surface")).toBe(true);
+		expect(employeeOffered.deferred.has("archive_surface")).toBe(true);
 		expect(employeeOffered.deferred.has("start_surface_session")).toBe(true);
 		expect(employeeOffered.deferred.has("manage_surface_automation")).toBe(true);
 	});
@@ -1179,7 +1309,8 @@ describe("cloud surface runtime tools", () => {
 			new Set([
 				"company_read",
 				"company_write",
-				"propose_surface",
+				"create_surface",
+				"archive_surface",
 				"start_surface_session",
 				"manage_surface_automation",
 				"update_reading",
@@ -1208,8 +1339,10 @@ describe("cloud surface runtime tools", () => {
 		expect(combined).toContain("product/catalog.json");
 		expect(combined).toContain("<folderRoot>/");
 		expect(combined).toContain("Preview");
-		expect(combined).toContain("activateImmediately: true");
-		expect(combined).toContain("propose_surface");
+		expect(combined).toContain("create_surface");
+		expect(combined).toContain("archive_surface");
+		expect(combined).not.toContain("activateImmediately");
+		expect(combined).not.toContain("propose_surface");
 		expect(combined).toContain("start_surface_session");
 		expect(combined).toContain("manage_surface_automation");
 		expect(combined).toContain("Co-Founder Pulse");
@@ -1260,7 +1393,8 @@ describe("cloud surface runtime tools", () => {
 			tools: new Set([
 				"company_read",
 				"send_message",
-				"propose_surface",
+				"create_surface",
+				"archive_surface",
 				"start_surface_session",
 				"manage_surface_automation",
 			]),
@@ -1287,7 +1421,8 @@ describe("cloud surface runtime tools", () => {
 		const surfaceMandate = cloudActionReviewMandate(cofounderContext, null, vision, { surfaceFirst: true });
 		expect(surfaceMandate).toContain("Surface-First mode");
 		expect(surfaceMandate).toContain("Identity (identity/)");
-		expect(surfaceMandate).toContain("propose_surface");
+		expect(surfaceMandate).toContain("create_surface");
+		expect(surfaceMandate).toContain("archive_surface");
 		expect(surfaceMandate).toContain("start_surface_session");
 		expect(surfaceMandate).toContain("manage_surface_automation");
 		expect(surfaceMandate).toContain("active Interfaces (Identity, Strategy, and product/custom Surfaces)");
@@ -1996,7 +2131,8 @@ describe("cloud surface runtime tools", () => {
 				binarySha256,
 				timeoutMs: 10_000,
 				surfaceTools: {
-					proposeSurface: vi.fn(),
+					createSurface: vi.fn(),
+					archiveSurface: vi.fn(),
 					startSurfaceSession: vi.fn(),
 					listSurfaceSenses,
 					manageAutomation: vi.fn(),
@@ -2052,7 +2188,8 @@ describe("cloud surface runtime tools", () => {
 				: [];
 			const allOffered = new Set([...directTools, ...deferredTools]);
 
-			expect(directTools).toContain("propose_surface");
+			expect(directTools).toContain("create_surface");
+			expect(directTools).toContain("archive_surface");
 			expect(directTools).toContain("start_surface_session");
 			expect(directTools).toContain("manage_surface_automation");
 			for (const stripped of [
@@ -2108,6 +2245,54 @@ describe("cloud surface runtime tools", () => {
 					status: "idle",
 				},
 			]);
+
+			f.context = { ...f.context, agentKind: "employee" };
+			const employeeEvidencePath = join(tempRoot, "employee-evidence.json");
+			const employeeRuntime = new CloudNativeCompanyRuntime({
+				controlPlane: control,
+				pathControl: { call: pathCall },
+				command: [process.execPath, rpcFixture, "company-runtime", employeeEvidencePath],
+				binarySha256,
+				timeoutMs: 10_000,
+				surfaceTools: {
+					createSurface: vi.fn(),
+					archiveSurface: vi.fn(),
+					startSurfaceSession: vi.fn(),
+					listSurfaceSenses,
+					manageAutomation: vi.fn(),
+				},
+				folderBytes: () => ({
+					put: async () => {
+						throw new Error("No folder writes expected");
+					},
+					get: async (file: { fileSha256: string }) => {
+						const text = [...folderFiles.values()].find((value) => folderSha(value) === file.fileSha256);
+						if (text === undefined) throw new Error("No such file bytes");
+						return new TextEncoder().encode(text);
+					},
+					range: async (file: { fileSha256: string }, offset: number, length: number) => {
+						const text = [...folderFiles.values()].find((value) => folderSha(value) === file.fileSha256);
+						if (text === undefined) throw new Error("No such file bytes");
+						return new TextEncoder().encode(text).subarray(offset, offset + length);
+					},
+				}),
+			});
+			await employeeRuntime.execute(request, identityRoot, new AbortController().signal);
+			const employeeEvidence = JSON.parse(await readFile(employeeEvidencePath, "utf8")) as {
+				threadParameters: {
+					dynamicTools: { tools: { name: string; description: string }[] }[];
+				};
+			};
+			const employeeDirect = employeeEvidence.threadParameters.dynamicTools[0].tools.map((tool) => tool.name);
+			const employeeMore = employeeEvidence.threadParameters.dynamicTools[0].tools.find(
+				(tool) => tool.name === "more_tools",
+			);
+			const employeeDeferred = employeeMore
+				? [...employeeMore.description.matchAll(/^- ([a-z][a-z0-9_]*)(?::|$)/gm)].map((match) => match[1])
+				: [];
+			const employeeAll = new Set([...employeeDirect, ...employeeDeferred]);
+			expect(employeeAll.has("archive_surface")).toBe(false);
+			expect(employeeAll.has("create_surface")).toBe(true);
 		} finally {
 			bundleSpy.mockRestore();
 			await rm(tempRoot, { recursive: true, force: true });
@@ -4622,8 +4807,8 @@ describe("cloud surface runtime tools", () => {
 		expect(() => tool.parseArguments({ sessionId, message: "Hi", changeId: "bad" })).toThrow();
 	});
 
-	it("threads repositorySubpath and defaultBranch through propose_surface, turn briefs, and Company Interfaces", async () => {
-		const proposeSurface = vi.fn().mockResolvedValue({
+	it("threads repositorySubpath and defaultBranch through create_surface, turn briefs, and Company Interfaces", async () => {
+		const createSurface = vi.fn().mockResolvedValue({
 			id: randomUUID(),
 			slug: "web-app",
 			title: "Web App",
@@ -4631,7 +4816,7 @@ describe("cloud surface runtime tools", () => {
 			archetype: "live_build",
 			sourceKind: "code_repo",
 		});
-		const tool = createProposeSurfaceTool({ proposeSurface });
+		const tool = createCreateSurfaceTool({ createSurface });
 		const parsed = tool.parseArguments({
 			slug: "web-app",
 			title: "Web App",
@@ -4644,7 +4829,7 @@ describe("cloud surface runtime tools", () => {
 			defaultBranch: "master",
 		});
 		await tool.execute(parsed, toolContext());
-		expect(proposeSurface).toHaveBeenCalledWith(
+		expect(createSurface).toHaveBeenCalledWith(
 			expect.any(String),
 			expect.objectContaining({
 				repositoryKey: "qorpera/qorpera_base",

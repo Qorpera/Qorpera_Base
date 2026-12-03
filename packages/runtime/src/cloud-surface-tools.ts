@@ -82,6 +82,7 @@ import {
 } from "@qorpera/contracts";
 import { withAbortScopes } from "./abort-scope.ts";
 import type { CloudCompanyPathControl } from "./cloud-company-path-gateway.ts";
+import { type CloudNativeToolBinding, parseCloudNativeToolBinding } from "./cloud-native-tool-authority.ts";
 import {
 	type CloudNativeTool,
 	CloudToolArgumentRefusal,
@@ -282,14 +283,13 @@ export interface CodingReportProgressResult {
 	readonly updatedAt: string;
 }
 
-export interface ProposeSurfaceRequest {
+export interface CreateSurfaceRequest {
 	readonly slug: string;
 	readonly title: string;
 	readonly group: SurfaceGroup;
 	readonly archetype: SurfaceArchetype;
 	readonly kind?: SurfaceKind;
 	readonly isGlobal?: boolean;
-	readonly activateImmediately?: boolean;
 	readonly sourceKind: SurfaceSourceKind;
 	readonly icon: string;
 	readonly repositoryKey: string | null;
@@ -298,6 +298,11 @@ export interface ProposeSurfaceRequest {
 	readonly folderRoot: string | null;
 	readonly previewMode: SurfacePreviewMode;
 	readonly briefSummary: string | null;
+}
+
+export interface ArchiveSurfaceRequest {
+	readonly surfaceId?: string;
+	readonly slug?: string;
 }
 
 export interface StartSurfaceSessionToolRequest {
@@ -387,11 +392,16 @@ export interface CloudSurfaceToolsPort {
 		request: CodingReportProgressRequest,
 		context: CloudToolContext,
 	): Promise<CodingReportProgressResult>;
-	proposeSurface(
+	createSurface(
 		companyId: string,
-		request: ProposeSurfaceRequest,
+		request: CreateSurfaceRequest,
 		context: CloudToolContext,
-	): Promise<{ readonly id: string; readonly slug: string; readonly status: "proposed" | "active" }>;
+	): Promise<{ readonly id: string; readonly slug: string; readonly status: "active" }>;
+	archiveSurface?(
+		binding: CloudNativeToolBinding,
+		request: ArchiveSurfaceRequest,
+		context: CloudToolContext,
+	): Promise<{ readonly id: string; readonly slug: string; readonly status: "archived" }>;
 	startSurfaceSession(
 		request: StartSurfaceSessionToolRequest,
 		context: CloudToolContext,
@@ -412,6 +422,7 @@ export interface CloudSurfaceToolsPort {
 
 export type SurfaceControlPlaneRpc =
 	| "qorpera_native_surface_propose"
+	| "qorpera_native_surface_archive"
 	| "qorpera_native_surface_start_session"
 	| "qorpera_native_surface_steer_session"
 	| "qorpera_native_surface_configure_runtime"
@@ -970,7 +981,7 @@ export function createControlPlaneSurfaceToolsPort(
 			};
 		},
 
-		async proposeSurface(companyId, request, context) {
+		async createSurface(companyId, request, context) {
 			const response = await rpc(
 				"qorpera_native_surface_propose",
 				{
@@ -988,20 +999,42 @@ export function createControlPlaneSurfaceToolsPort(
 					p_kind: request.kind ?? "custom",
 					p_accent_hex: null,
 					p_is_global: request.isGlobal ?? false,
-					p_activate_immediately: request.activateImmediately ?? false,
+					p_activate_immediately: true,
 					...(request.repositorySubpath !== undefined ? { p_repository_subpath: request.repositorySubpath } : {}),
 					...(request.defaultBranch !== undefined ? { p_default_branch: request.defaultBranch } : {}),
 				},
 				context.signal,
 			);
-			const row = parseRecord(response, "proposeSurface");
-			if (row.status !== "proposed" && row.status !== "active") {
-				throw new Error("proposeSurface.status is invalid");
+			const row = parseRecord(response, "createSurface");
+			if (row.status !== "active") {
+				throw new Error("createSurface.status is invalid");
 			}
 			return {
-				id: parseUuid(row.id, "proposeSurface.id"),
-				slug: parseSurfaceSlug(row.slug, "proposeSurface.slug"),
-				status: row.status,
+				id: parseUuid(row.id, "createSurface.id"),
+				slug: parseSurfaceSlug(row.slug, "createSurface.slug"),
+				status: "active",
+			};
+		},
+
+		async archiveSurface(binding, request, context) {
+			const admitted = parseCloudNativeToolBinding(binding);
+			const response = await rpc(
+				"qorpera_native_surface_archive",
+				{
+					p_binding: admitted as unknown as JsonValue,
+					p_surface_id: request.surfaceId ?? null,
+					p_slug: request.slug ?? null,
+				},
+				context.signal,
+			);
+			const row = parseRecord(response, "archiveSurface");
+			if (row.status !== "archived") {
+				throw new Error("archiveSurface.status is invalid");
+			}
+			return {
+				id: parseUuid(row.id, "archiveSurface.id"),
+				slug: parseSurfaceSlug(row.slug, "archiveSurface.slug"),
+				status: "archived",
 			};
 		},
 
@@ -1444,12 +1477,12 @@ export function createCodingRecordChangeTool(
 	};
 }
 
-export function createProposeSurfaceTool(port: Pick<CloudSurfaceToolsPort, "proposeSurface">): CloudNativeTool {
+export function createCreateSurfaceTool(port: Pick<CloudSurfaceToolsPort, "createSurface">): CloudNativeTool {
 	return {
-		name: "propose_surface",
+		name: "create_surface",
 		source: "runtime",
 		description:
-			'Create or propose a primary Surface for the company sidebar. Use archetype "studio" + sourceKind "folder" for Strategy, Identity, Product Studio, Analytics (live business numbers, kind "dashboard"), or folder-backed Custom Studio workspaces. Use archetype "live_build" + sourceKind "code_repo" with kind "dashboard" or "custom" for live code-backed internal dashboards, server analytics, and custom tools (opens in the simple Direct-Apply single-canvas view), and kind "website", "web_app", "mobile_app", or "desktop_app" for customer-facing websites and multi-track software products. New surfaces start in proposed state until a founder approves them unless activateImmediately is true for Day-0 founding.',
+			'Create and immediately activate a primary Surface in the company sidebar (no founder approval step needed). Use archetype "studio" + sourceKind "folder" for Strategy, Identity, Product Studio, Analytics (live business numbers, kind "dashboard"), or folder-backed Custom Studio workspaces. Use archetype "live_build" + sourceKind "code_repo" with kind "dashboard" or "custom" for live code-backed internal dashboards, server analytics, and custom tools (opens in the simple Direct-Apply single-canvas view), and kind "website", "web_app", "mobile_app", or "desktop_app" for customer-facing websites and multi-track software products.',
 		inputSchema: {
 			type: "object",
 			additionalProperties: false,
@@ -1474,10 +1507,6 @@ export function createProposeSurfaceTool(port: Pick<CloudSurfaceToolsPort, "prop
 				isGlobal: {
 					type: "boolean",
 					description: "True for global cross-surface workspaces like Identity whose assets feed every surface.",
-				},
-				activateImmediately: {
-					type: "boolean",
-					description: "Set true during Day-0 founding for 1-2 core product surfaces; omit or false to propose.",
 				},
 				sourceKind: { type: "string", enum: [...SURFACE_SOURCE_KINDS] },
 				repositoryKey: {
@@ -1512,13 +1541,12 @@ export function createProposeSurfaceTool(port: Pick<CloudSurfaceToolsPort, "prop
 			try {
 				raw = parseClosedRecord(
 					value,
-					"propose_surface",
+					"create_surface",
 					["slug", "title", "group", "archetype", "sourceKind"],
 					[
 						"kind",
 						"figure",
 						"isGlobal",
-						"activateImmediately",
 						"repositoryKey",
 						"repositorySubpath",
 						"defaultBranch",
@@ -1549,7 +1577,6 @@ export function createProposeSurfaceTool(port: Pick<CloudSurfaceToolsPort, "prop
 					? null
 					: parseEnumArg(raw.figure, SURFACE_FIGURES, "figure");
 			const isGlobal = parseBooleanArg(raw.isGlobal, "isGlobal", false);
-			const activateImmediately = parseBooleanArg(raw.activateImmediately, "activateImmediately", false);
 			const icon = figure ? `figure:${figure}` : "page";
 			const repositoryKey = parseOptionalBounded(raw.repositoryKey, "repositoryKey", 200);
 			if (repositoryKey !== null && !isSurfaceRepositoryKey(repositoryKey)) {
@@ -1590,7 +1617,6 @@ export function createProposeSurfaceTool(port: Pick<CloudSurfaceToolsPort, "prop
 				archetype,
 				kind,
 				isGlobal,
-				activateImmediately,
 				sourceKind,
 				icon,
 				repositoryKey,
@@ -1602,12 +1628,95 @@ export function createProposeSurfaceTool(port: Pick<CloudSurfaceToolsPort, "prop
 			};
 		},
 		async execute(argumentsValue: JsonValue, context: CloudToolContext) {
-			const parsed = argumentsValue as unknown as ProposeSurfaceRequest;
-			const result = await port.proposeSurface(context.companyId, parsed, context);
+			const parsed = argumentsValue as unknown as CreateSurfaceRequest;
+			let result: { readonly id: string; readonly slug: string; readonly status: "active" };
+			try {
+				result = await port.createSurface(context.companyId, parsed, context);
+			} catch (error) {
+				relayControlRefusal(error);
+			}
 			return {
 				kind: "text",
 				value: cloudToolJsonText({
-					schema: "qorpera.surface-proposed/v1",
+					schema: "qorpera.surface-created/v1",
+					surfaceId: result.id,
+					slug: result.slug,
+					status: result.status,
+				}),
+			};
+		},
+	};
+}
+
+export function createArchiveSurfaceTool(
+	binding: CloudNativeToolBinding,
+	port: {
+		archiveSurface: NonNullable<CloudSurfaceToolsPort["archiveSurface"]>;
+	},
+): CloudNativeTool {
+	const admitted = parseCloudNativeToolBinding(binding);
+	return {
+		name: "archive_surface",
+		source: "runtime",
+		description:
+			"Archive (delete) an existing non-built-in Surface from the company sidebar. Stops its open sessions, preview builds, jobs, and scheduled agents, and takes any published site offline. Built-in operations surfaces (Inbox, Money, Databases, Files) cannot be archived. Pass surfaceId or slug from senses.surfaces.",
+		inputSchema: {
+			type: "object",
+			additionalProperties: false,
+			properties: {
+				surfaceId: { type: "string", description: "UUID of the surface to archive." },
+				slug: { type: "string", description: "Lower-case hyphenated slug of the surface to archive." },
+			},
+		},
+		parseArguments(value: JsonValue): JsonValue {
+			let raw: Record<string, unknown>;
+			try {
+				raw = parseClosedRecord(value, "archive_surface", [], ["surfaceId", "slug"]);
+			} catch (error) {
+				throw new CloudToolArgumentRefusal(error instanceof Error ? error.message : "Invalid arguments");
+			}
+			let surfaceId: string | undefined;
+			if (raw.surfaceId !== undefined && raw.surfaceId !== null) {
+				if (!isUuid(raw.surfaceId)) {
+					throw new CloudToolArgumentRefusal("surfaceId must be a valid UUID");
+				}
+				surfaceId = raw.surfaceId;
+			}
+			let slug: string | undefined;
+			if (raw.slug !== undefined && raw.slug !== null) {
+				if (typeof raw.slug !== "string") {
+					throw new CloudToolArgumentRefusal("slug must be lower-case letters, digits, and single hyphens");
+				}
+				const normalized = raw.slug.trim().toLowerCase();
+				if (!isSurfaceSlug(normalized)) {
+					throw new CloudToolArgumentRefusal("slug must be lower-case letters, digits, and single hyphens");
+				}
+				slug = normalized;
+			}
+			if (!surfaceId && !slug) {
+				throw new CloudToolArgumentRefusal("Provide surfaceId or slug");
+			}
+			return {
+				...(surfaceId ? { surfaceId } : {}),
+				...(slug ? { slug } : {}),
+			};
+		},
+		async execute(argumentsValue: JsonValue, context: CloudToolContext) {
+			if (context.runId !== admitted.runId) {
+				throw new Error("Surface archive tool binding differs");
+			}
+			context.signal.throwIfAborted();
+			const parsed = argumentsValue as unknown as ArchiveSurfaceRequest;
+			let result: { readonly id: string; readonly slug: string; readonly status: "archived" };
+			try {
+				result = await port.archiveSurface(admitted, parsed, context);
+			} catch (error) {
+				relayControlRefusal(error);
+			}
+			return {
+				kind: "text",
+				value: cloudToolJsonText({
+					schema: "qorpera.surface-archived/v1",
 					surfaceId: result.id,
 					slug: result.slug,
 					status: result.status,

@@ -97,7 +97,7 @@ export type SurfacePublishAskStatus = (typeof SURFACE_PUBLISH_ASK_STATUSES)[numb
 
 export const SURFACE_HEX_COLOR_PATTERN = /^#[0-9a-fA-F]{6}$/;
 
-export const SURFACE_STATUSES = ["proposed", "active", "archived"] as const;
+export const SURFACE_STATUSES = ["active", "archived"] as const;
 export type SurfaceStatus = (typeof SURFACE_STATUSES)[number];
 
 export const SURFACE_SOURCE_KINDS = ["code_repo", "folder", "native_ops"] as const;

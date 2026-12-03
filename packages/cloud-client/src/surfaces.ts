@@ -295,11 +295,6 @@ export class CloudSurfacesClient {
 		return parseSurfaceWorkspace(data, "workspace");
 	}
 
-	async approveProposedSurface(surfaceId: string): Promise<SurfaceSummary> {
-		const data = await this.#rpc("qorpera_approve_proposed_surface", { p_surface_id: surfaceId });
-		return parseSurfaceSummary(data, "surface");
-	}
-
 	async archiveSurface(surfaceId: string): Promise<SurfaceSummary> {
 		const data = await this.#rpc("qorpera_archive_surface", { p_surface_id: surfaceId });
 		return parseSurfaceSummary(data, "surface");

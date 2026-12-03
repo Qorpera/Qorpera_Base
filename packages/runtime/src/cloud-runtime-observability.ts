@@ -130,6 +130,8 @@ export const CLOUD_RUNTIME_TOOL_OPERATIONS = [
 	"coding_report_progress",
 	"coding_view_attachment",
 	"propose_surface",
+	"create_surface",
+	"archive_surface",
 	"start_surface_session",
 	"steer_surface_session",
 	"configure_surface_runtime",

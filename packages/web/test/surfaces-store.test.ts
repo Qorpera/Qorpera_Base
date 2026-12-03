@@ -958,34 +958,23 @@ describe("SurfacesStore", () => {
 		store.dispose();
 	});
 
-	it("approves or dismisses proposed surfaces cleanly", async () => {
-		const proposedA = summary({
-			id: "22222222-2222-4222-8222-222222222241",
-			slug: "app",
-			title: "Meditation App",
-			status: "proposed",
-		});
-		const proposedB = summary({
+	it("archives surfaces cleanly", async () => {
+		const target = summary({
 			id: "22222222-2222-4222-8222-222222222242",
 			slug: "press",
 			title: "Press Kit",
-			status: "proposed",
+			status: "active",
 		});
-		const approveProposedSurface = vi.fn(async () => ({ ...proposedA, status: "active" as const }));
-		const archiveSurface = vi.fn(async () => ({ ...proposedB, status: "archived" as const }));
+		const archiveSurface = vi.fn(async () => ({ ...target, status: "archived" as const }));
 		const store = storeWith(
 			fakeClient({
-				listSurfaces: vi.fn(async () => [summary(), proposedA, proposedB]),
-				approveProposedSurface,
+				listSurfaces: vi.fn(async () => [summary(), target]),
 				archiveSurface,
 			}),
 		);
 		await store.load();
-		const approved = await store.approveProposedSurface(proposedA.id);
-		expect(approved?.status).toBe("active");
-		expect(store.state.surfaces.find((item) => item.id === proposedA.id)?.status).toBe("active");
-		expect(await store.archiveSurface(proposedB.id)).toBe(true);
-		expect(store.state.surfaces.find((item) => item.id === proposedB.id)).toBeUndefined();
+		expect(await store.archiveSurface(target.id)).toBe(true);
+		expect(store.state.surfaces.find((item) => item.id === target.id)).toBeUndefined();
 		store.dispose();
 	});
 

@@ -46,7 +46,7 @@ const itemSelector = (itemId: string) =>
 	`[data-agent-id="${itemId}"], [data-room-id="${itemId}"], [data-member-id="${itemId}"], [data-surface-id="${itemId}"]`;
 /** What glides when the space moves: every row and card, and the titles and slots between them. */
 const LEAVES =
-	".rail-row, .rail-pin, .rail-section-title, .rail-hidden-toggle, .rail-drop-slot, .rail-empty, .rail-surface-item, .rail-surface-proposed";
+	".rail-row, .rail-pin, .rail-section-title, .rail-hidden-toggle, .rail-drop-slot, .rail-empty, .rail-surface-item";
 
 /** Design pixels: how far a press moves before it drags, and the band at the list's edges that scrolls it. */
 const THRESHOLD = 6;

@@ -1172,12 +1172,12 @@ describe("sidepanel company selector wordmark", () => {
 		);
 	});
 
-	it("loads identity files once when refreshSurfaces activates a proposed identity surface", async () => {
-		const proposed = identitySummary({ status: "proposed" });
+	it("loads identity files once when refreshSurfaces introduces an active identity surface", async () => {
+		const archived = identitySummary({ status: "archived" });
 		const active = identitySummary({ status: "active" });
 		const listSurfaces = vi
 			.fn<() => Promise<SurfaceSummary[]>>()
-			.mockResolvedValueOnce([proposed])
+			.mockResolvedValueOnce([archived])
 			.mockResolvedValue([active]);
 		const loadCloudFiles = vi.fn(async () => folderContents({ "identity/wordmark.svg": LIGHT_SVG }));
 		const store = storeWith(fakeClient({ listSurfaces }), { loadCloudFiles });
