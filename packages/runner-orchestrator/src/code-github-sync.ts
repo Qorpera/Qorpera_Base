@@ -41,7 +41,7 @@ const MAX_PR_RESPONSE_BYTES = 64 * 1024;
 const MAX_SCAN_BYTES = 32 * 1024 ** 2;
 const MAX_LISTED_BYTES = 16 * 1024 ** 2;
 const MAX_KNOWN_COMMITS = 1000;
-const SHALLOW_FETCH_DEPTHS: readonly number[] = [16, 32, 64, 128, 256, 512, 1024];
+const SHALLOW_FETCH_DEPTHS: readonly number[] = Array.from({ length: 13 }, (_, step) => 16 * 2 ** step);
 const FETCH = ["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head"] as const;
 const BRANCH_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
 const REFUSAL_CODE_PATTERN = /^(CODE_HOST|GITHUB_SYNC)_[A-Z0-9_]{1,100}$/;
@@ -146,6 +146,7 @@ export interface CodeGitHubSyncOptions {
 	readonly runGit?: CodingBrokerGitRunner;
 	readonly fetch?: typeof fetch;
 	readonly report?: (event: Record<string, unknown>) => void;
+	readonly fetchDepths?: readonly number[];
 }
 
 export class GitHubSyncRefusal extends Error {
@@ -585,6 +586,7 @@ export class CodeGitHubSync {
 	readonly #credentials: CodingRepositoryCredentials;
 	readonly #scratchRoot: string;
 	readonly #runGit: CodingBrokerGitRunner;
+	readonly #fetchDepths: readonly number[];
 	readonly #fetch: typeof fetch;
 	readonly #report: (event: Record<string, unknown>) => void;
 
@@ -593,6 +595,7 @@ export class CodeGitHubSync {
 		this.#credentials = options.credentials;
 		this.#scratchRoot = options.scratchRoot;
 		this.#runGit = options.runGit ?? runCodingBrokerGit;
+		this.#fetchDepths = options.fetchDepths ?? SHALLOW_FETCH_DEPTHS;
 		this.#fetch = options.fetch ?? fetch;
 		const report = options.report;
 		this.#report = (event) => {
@@ -789,7 +792,7 @@ export class CodeGitHubSync {
 					runNetwork([...FETCH, ...options, remote, `+${branchSha}:${branchRef}`], true);
 				let reached: Awaited<ReturnType<typeof reachedKnown>> = null;
 				let shallow = false;
-				for (const depth of known.length > 0 ? SHALLOW_FETCH_DEPTHS : []) {
+				for (const depth of known.length > 0 ? this.#fetchDepths : []) {
 					await fetchBranch([`--depth=${depth}`]);
 					const boundary = await shallowCommits(cwd);
 					shallow = boundary.size > 0;

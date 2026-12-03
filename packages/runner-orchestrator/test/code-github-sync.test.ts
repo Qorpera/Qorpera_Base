@@ -162,7 +162,9 @@ class History {
 	}
 }
 
-async function setupFixture(options: { onGit?: (command: CodingBrokerGitCommand) => Promise<void> } = {}) {
+async function setupFixture(
+	options: { onGit?: (command: CodingBrokerGitCommand) => Promise<void>; fetchDepths?: readonly number[] } = {},
+) {
 	const root = await realpath(await mkdtemp(join(tmpdir(), "code-github-sync-test-")));
 	roots.push(root);
 	const companyRoot = join(root, "company");
@@ -304,6 +306,7 @@ async function setupFixture(options: { onGit?: (command: CodingBrokerGitCommand)
 		},
 		fetch: fetchMock,
 		report: (event) => reports.push(event),
+		...(options.fetchDepths ? { fetchDepths: options.fetchDepths } : {}),
 	});
 
 	const baseRequest = {
@@ -809,7 +812,7 @@ describe("CodeGitHubSync", () => {
 			"--depth=256",
 			"--depth=512",
 			"--depth=1024",
-			"--unshallow",
+			"--depth=2048",
 		]);
 		expect(f.bundles).toEqual([{ prerequisites: [], shallow: [] }]);
 
@@ -820,6 +823,26 @@ describe("CodeGitHubSync", () => {
 		);
 		expect(missing).toMatchObject({ state: "refused", code: "GITHUB_SYNC_REMOTE_BRANCH_MISSING" });
 		expect(f.steps.map((step) => step[0])).toEqual(["init", "ls-remote"]);
+	});
+
+	it("unshallows once its deepest fetch reaches no known commit", async () => {
+		const f = await setupFixture({ fetchDepths: [16, 32] });
+		const history = new History();
+		let root: string | null = null;
+		for (let index = 0; index < 100; index++) root = history.commit("refs/heads/main", root, "rewritten.txt");
+		await f.writeRemote(history);
+		const tip = await f.remoteHead("main");
+		const synced = await f.syncer.run(
+			{ ...f.baseRequest, op: "sync", remoteBranch: "main" },
+			new AbortController().signal,
+		);
+		expect(synced).toMatchObject({ state: "done", result: "synced", remoteSha: tip, behind: 100, diverged: true });
+		expect(
+			f.steps
+				.filter((step) => step[0] === "fetch")
+				.map((step) => step.find((arg) => /^--(depth=\d+|unshallow)$/.test(arg))),
+		).toEqual(["--depth=16", "--depth=32", "--unshallow"]);
+		expect(f.bundles).toEqual([{ prerequisites: [], shallow: [] }]);
 	});
 
 	it.runIf(process.getuid?.() !== 0)(
