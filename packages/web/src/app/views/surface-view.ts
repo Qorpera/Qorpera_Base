@@ -76,7 +76,6 @@ export interface SurfaceViewHost {
 	) => Promise<Readonly<Record<string, string>>>;
 	readonly siteHosting?: (surface: SurfaceSummary) => SurfaceSiteHosting | undefined;
 	readonly managesSites?: () => boolean;
-	/** The company's GitHub auto-sync, for the "Syncs from GitHub" line of a code piece. */
 	readonly githubAutosync?: () => GitHubAutosyncCardWatch;
 	readonly createCompanySecret?: (
 		input: { readonly name: string; readonly value: string; readonly purpose: string },

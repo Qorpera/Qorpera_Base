@@ -3862,7 +3862,6 @@ export class CompanyController {
 		return role === "owner" || role === "admin";
 	}
 
-	/** The company's GitHub auto-sync, one watch for every card and piece that shows it. */
 	githubAutosync(): GitHubAutosyncWatch {
 		this.#githubAutosync ??= new GitHubAutosyncWatch({
 			calls: createWebGitHubAutosync(this.#api.cloud, this.profile.profileId),

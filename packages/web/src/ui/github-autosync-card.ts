@@ -10,7 +10,6 @@ import type { InteractionCardContext, InteractionCardItem } from "./interaction-
 import { t } from "./preferences.ts";
 import { surfaceFigure, surfaceFigureFromIcon } from "./surface-figure.ts";
 
-/** What the card and a piece's line need of the company's auto-sync (app/github-autosync.ts GitHubAutosyncWatch). */
 export interface GitHubAutosyncCardWatch {
 	readonly status: GitHubAutosyncStatus | undefined;
 	readonly busy: "load" | "on" | "off" | "connect" | undefined;
@@ -28,7 +27,6 @@ const GITHUB_PATHS = [
 	"M6 7.2v9.6M18 10.2c0 4-5 4-10 7.5",
 ];
 
-/** GitHub's square: a branch drawn white on black, as the design has it. */
 export function gitHubMark(): HTMLElement {
 	const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
 	svg.setAttribute("viewBox", "0 0 24 24");
@@ -93,7 +91,6 @@ function ago(iso: string, now: number): string {
 	return fmtTime(iso);
 }
 
-/** The newest push's line: what came of it, in the words of the piece it updated. */
 function pushLine(repos: readonly GitHubAutosyncRepo[], now: number): string {
 	const pushed = repos
 		.filter((repo) => repo.lastPushAt)
@@ -118,7 +115,6 @@ function pushLine(repos: readonly GitHubAutosyncRepo[], now: number): string {
 	return t("Last push {when}", { when });
 }
 
-/** GitHub's own page for the member to ask for what GitHub refused. */
 export function gitHubAccessPage(repo: GitHubAutosyncRepo): string {
 	return repo.refusal === "org_restricted"
 		? `https://github.com/organizations/${encodeURIComponent(owner(repo.github))}/settings/oauth_application_policy`
@@ -159,7 +155,6 @@ function pill(label: string, act: () => void, busy: boolean, kind: "primary" | "
 	);
 }
 
-/** The card's parts for one state: the design's Ask, Working, On, Connect, GitHub said no, Turned off. */
 export function gitHubAutosyncCardParts(
 	watch: GitHubAutosyncCardWatch,
 	options: { now?: number; note?: string } = {},
@@ -304,8 +299,6 @@ export function gitHubAutosyncCardParts(
 	}
 }
 
-/** The card an agent raises with ask_member's github_autosync surface. It needs no answer: it reads the company's
- * auto-sync and the member's click does the rest. */
 export function renderGitHubAutosyncCard(item: InteractionCardItem, context: InteractionCardContext): HTMLElement {
 	const card = h("article", {
 		class: "interaction-card surface-github_autosync gh-sync-card",
@@ -329,7 +322,6 @@ export function renderGitHubAutosyncCard(item: InteractionCardItem, context: Int
 	return card;
 }
 
-/** A piece's one line under its GitHub repository: "Syncs from GitHub", how it stands, and Turn on or Turn off. */
 export function gitHubAutosyncPieceLine(watch: GitHubAutosyncCardWatch, surfaceId: string): HTMLElement | null {
 	const repo = watch.status?.repos.find((candidate) => candidate.pieces.some((piece) => piece.id === surfaceId));
 	if (!repo || !watch.status) return null;

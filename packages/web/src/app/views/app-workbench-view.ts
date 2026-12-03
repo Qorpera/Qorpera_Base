@@ -907,7 +907,6 @@ export class AppWorkbenchView {
 		this.#armedKey = null;
 	}
 
-	/** A code piece brought in from GitHub: one line that says whether it syncs from GitHub, with Turn on or Turn off. */
 	#drawSyncLine(): void {
 		const surface = this.#surface;
 		const watch = surface?.sourceKind === "code_repo" ? this.#host.githubAutosync?.() : undefined;

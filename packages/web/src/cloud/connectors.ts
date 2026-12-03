@@ -395,7 +395,6 @@ export interface WebConnectors {
 		bank?: WebBankChoice,
 	): Promise<string>;
 	beginMailboxSignIn(signal?: AbortSignal, mailboxId?: string): Promise<string>;
-	/** Signs the company in to GitHub from a GitHub auto-sync card: back on this page, auto-sync turns on. */
 	beginGitHubAutosyncSignIn(existingSecretId: string | undefined, signal?: AbortSignal): Promise<string>;
 	/** Finishes a sign-in this tab started: the broker seals the account only
 	 * for the browser that holds the proof. Resolves to the account label. */

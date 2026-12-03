@@ -7,8 +7,6 @@ const POLL_FOR_MS = 3 * 60_000;
 
 export type GitHubAutosyncBusy = "load" | "on" | "off" | "connect";
 
-/** The company's GitHub auto-sync as the card and the pieces read it: one read shared by all of them, read again every
- * two seconds while GitHub is being set up (for at most three minutes), and never while nothing shows it. */
 export class GitHubAutosyncWatch {
 	readonly #calls: WebGitHubAutosync;
 	readonly #connectors: Pick<WebConnectors, "list" | "beginGitHubAutosyncSignIn" | "finishSignIn">;
@@ -59,7 +57,6 @@ export class GitHubAutosyncWatch {
 		await this.#run("load", () => this.#calls.status(), t("GitHub auto-sync could not be read. Try again."));
 	}
 
-	/** The member's Turn on; without a GitHub connection it goes straight on to connect GitHub. */
 	async turnOn(github?: string): Promise<void> {
 		this.#pollUntil = Date.now() + POLL_FOR_MS;
 		const status = await this.#run(
@@ -75,7 +72,6 @@ export class GitHubAutosyncWatch {
 		await this.#run("off", () => this.#calls.turnOff(github), t("It could not be turned off. Try again."));
 	}
 
-	/** Signs the company in to GitHub and comes back to this page, where the sign-in finishes and auto-sync turns on. */
 	async connect(): Promise<void> {
 		if (this.#busy === "connect") return;
 		this.#busy = "connect";
@@ -97,7 +93,6 @@ export class GitHubAutosyncWatch {
 		}
 	}
 
-	/** Back from GitHub's sign-in that the card began: the click was the ask, so it turns on now. */
 	async finishConnect(outcome: HostedConnectorReturn): Promise<void> {
 		this.#busy = "connect";
 		this.#notify();

@@ -12,7 +12,6 @@ export interface GitHubAutosyncPiece {
 }
 
 export interface GitHubAutosyncRepo {
-	/** The repository as GitHub spells it: Owner/Name. */
 	readonly github: string;
 	readonly owner: string;
 	readonly name: string;
@@ -21,14 +20,12 @@ export interface GitHubAutosyncRepo {
 	readonly answeredAt: string | null;
 	readonly lastPushAt: string | null;
 	readonly lastPull: { readonly state: GitHubAutosyncPullState; readonly commits: number | null } | null;
-	/** A push came while a pull was on its way: it is pulled when that one ends. */
 	readonly pullWaiting: boolean;
 	readonly pieces: readonly GitHubAutosyncPiece[];
 }
 
 export interface GitHubAutosyncStatus {
 	readonly canManage: boolean;
-	/** The company's GitHub connection reaches the repositories. */
 	readonly connected: boolean;
 	readonly repos: readonly GitHubAutosyncRepo[];
 }
@@ -97,8 +94,6 @@ export function parseGitHubAutosyncStatus(value: unknown): GitHubAutosyncStatus 
 	return { canManage: input.canManage, connected: input.connected, repos: array(input.repos, "repos").map(parseRepo) };
 }
 
-/** What the card shows for the repositories it speaks for: one state for them all, the one that asks most of the member
- * first. */
 export function gitHubAutosyncCardState(
 	status: GitHubAutosyncStatus,
 	repos: readonly GitHubAutosyncRepo[] = status.repos,

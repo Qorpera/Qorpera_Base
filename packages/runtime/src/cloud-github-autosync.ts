@@ -177,7 +177,6 @@ function json(response: ConnectorResponse): unknown {
 	}
 }
 
-/** GitHub's answer to a hook call that did not succeed, as the card says it, or a retry. */
 export function gitHubHookRefusal(response: ConnectorResponse): GitHubAutosyncAnswer {
 	if (response.status === 401) return refused("needs_github");
 	if (response.status === 403) {
@@ -192,7 +191,6 @@ export function gitHubHookRefusal(response: ConnectorResponse): GitHubAutosyncAn
 	return RETRY;
 }
 
-/** GitHub's repository hooks, with the company connection's token. */
 export class GitHubRepositoryHooks {
 	readonly #fetch: typeof fetch;
 
@@ -227,8 +225,6 @@ export class GitHubRepositoryHooks {
 		});
 	}
 
-	/** Adds the hook, or points the one there already (GitHub's id, or the one with this address) at this secret. GitHub
-	 * says hello to a new hook by itself; an existing one is asked to. */
 	async install(
 		token: string,
 		owner: string,
@@ -280,7 +276,6 @@ export class GitHubRepositoryHooks {
 		return (await update(id as number)) ?? RETRY;
 	}
 
-	/** Removes GitHub's hook; one GitHub no longer has counts as removed. */
 	async remove(
 		token: string,
 		owner: string,
@@ -310,8 +305,6 @@ export interface GitHubAutosyncCounts {
 	failed: number;
 }
 
-/** One company authority's GitHub auto-sync installs and removals: claims, does each on GitHub, records the answer.
- * The GitHub token and the hook's secret are opened in memory for that one call and never logged. */
 export class CloudGitHubAutosyncs {
 	readonly #authority: GitHubAutosyncAuthority;
 	readonly #keyring: Pick<CloudSecretKeyring, "use" | "seal" | "has">;
@@ -458,7 +451,6 @@ export class CloudGitHubAutosyncs {
 	}
 }
 
-/** Runs one pass and logs what happened, by count only. */
 export async function logGitHubAutosyncPass(
 	syncs: Pick<CloudGitHubAutosyncs, "pass">,
 	signal: AbortSignal,
@@ -474,7 +466,6 @@ export async function logGitHubAutosyncPass(
 	}
 }
 
-/** A single-company broker's loop: a pass every five seconds, so Turn on reaches GitHub promptly. */
 export class CloudGitHubAutosyncUpkeep {
 	readonly #syncs: Pick<CloudGitHubAutosyncs, "pass">;
 	readonly #passEveryMs: number;

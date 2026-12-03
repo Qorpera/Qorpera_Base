@@ -636,7 +636,6 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 		});
 	}
 
-	/** The GitHub auto-sync installs and removals of each company that has one due, in turn: one call asks which. */
 	syncGitHubHooks(): Promise<void> {
 		return withAbortScope(this.#closing.signal, async (signal) => {
 			const due = this.#principal.githubAutosyncDue;

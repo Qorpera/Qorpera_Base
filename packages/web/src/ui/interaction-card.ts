@@ -133,7 +133,6 @@ export interface InteractionCardContext {
 	loadEmailDraft?: () => Promise<EmailDraftState>;
 	actEmailDraft?: (action: "save" | "send" | "discard", content: EmailDraftContent) => Promise<EmailDraftState>;
 	mailAddress?: MailAddressCalls;
-	/** The company's GitHub auto-sync, which a github_autosync card reads and turns on. */
 	githubAutosync?: GitHubAutosyncCardWatch;
 	/** Reads a picture of the company's folder for an option's preview; null when there is none to show. */
 	image?: (path: string, signal: AbortSignal) => Promise<Blob | null>;
