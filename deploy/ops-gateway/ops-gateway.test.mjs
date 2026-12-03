@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes, sign, verify } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -402,6 +402,8 @@ test("read-only SQL validator, CA pinning and output redaction block unsafe inpu
 		"select 1 \\! id",
 		"select 'x' \\gexec",
 		"select 1\n\\! whoami\n",
+		"select 1 as a$x$; delete from t; select 1 as b$x$",
+		"explain select 1 as a$q$; set session characteristics as transaction read write; commit; begin; delete from t; commit; select 1 as b$q$",
 	]) {
 		assert.throws(() => validateReadOnlySql(bad), /allowed|Disallowed|statement|Unterminated|Backslash/i, bad);
 	}
@@ -1277,6 +1279,26 @@ test("security & restart regressions: migration tx guard, non-executing propose,
 		/Transaction-control/,
 	);
 	assert.throws(
+		() => validateMigrationSql("supabase/migrations/20261203050000_bare_end.sql", "create table x(a int);\nend;\nselect 1;\n"),
+		/Transaction-control/,
+	);
+	assert.throws(
+		() => validateMigrationSql("supabase/migrations/20261203050000_abort.sql", "select 1;\nabort;\n"),
+		/Transaction-control/,
+	);
+	assert.throws(
+		() =>
+			validateMigrationSql(
+				"supabase/migrations/20261203050000_dollar_ident.sql",
+				"select 1 as a$q$; commit; select 1 as b$q$;",
+			),
+		/Transaction-control/,
+	);
+	assert.equal(
+		validateMigrationSql("supabase/migrations/20261203050000_case_end.sql", "select case when true then 1 end;"),
+		"select case when true then 1 end;",
+	);
+	assert.throws(
 		() => validateMigrationSql("supabase/migrations/20261203050000_slash.sql", "select 1;\n\\! id\n"),
 		/Backslash/,
 	);
@@ -1539,6 +1561,217 @@ test("security & restart regressions: migration tx guard, non-executing propose,
 		assert.equal(recShell.closeReason, "gateway_restarted");
 	} finally {
 		await restarted.close();
+		rmSync(tempDir, { recursive: true, force: true });
+	}
+});
+
+test("round-2 security regressions: symlink workspace traversal, _shared edge sync and releaseSpec validation", async () => {
+	const tempDir = mkdtempSync(join(tmpdir(), "qops-r2-"));
+	const escapeDir = join(tempDir, "escape-target");
+	mkdirSync(escapeDir, { recursive: true });
+	const repoDir = join(tempDir, "repo");
+	const mirrorDir = join(tempDir, "mirror.git");
+	execFileSync("git", ["init", "-q", "-b", "master", repoDir]);
+	execFileSync("git", ["-C", repoDir, "config", "user.email", "test@qorpera.com"]);
+	execFileSync("git", ["-C", repoDir, "config", "user.name", "Test"]);
+	mkdirSync(join(repoDir, "supabase", "functions", "_shared"), { recursive: true });
+	mkdirSync(join(repoDir, "supabase", "functions", "runner-broker"), { recursive: true });
+	mkdirSync(join(repoDir, "deploy", "node-agent"), { recursive: true });
+	writeFileSync(join(repoDir, "supabase", "functions", "_shared", "http-guards.ts"), "export const ok = true;\n");
+	writeFileSync(
+		join(repoDir, "supabase", "functions", "runner-broker", "index.ts"),
+		"import { ok } from '../_shared/http-guards.ts'; console.log(ok);\n",
+	);
+	writeFileSync(join(repoDir, "deploy", "node-agent", "provider.mjs"), "console.log('provider');\n");
+	symlinkSync(escapeDir, join(repoDir, "linkdir"));
+	symlinkSync(".git", join(repoDir, "gitlink"));
+	execFileSync("git", ["-C", repoDir, "add", "."]);
+	execFileSync("git", ["-C", repoDir, "commit", "-q", "-m", "symlinks, functions and release file"]);
+	const headSha = execFileSync("git", ["-C", repoDir, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+	execFileSync("git", ["clone", "-q", "--bare", repoDir, mirrorDir]);
+
+	const trustedRunner = join(tempDir, "trusted-runner.mjs");
+	writeFileSync(
+		trustedRunner,
+		"console.log('GIT_NOSYS=' + process.env.GIT_CONFIG_NOSYSTEM + ' GIT_GLOBAL=' + process.env.GIT_CONFIG_GLOBAL + ' FSMON=' + process.env.GIT_CONFIG_VALUE_0);\n",
+		{ mode: 0o644 },
+	);
+	const dummyKey = join(tempDir, "k");
+	const dummyKh = join(tempDir, "kh");
+	writeFileSync(dummyKey, "k\n", { mode: 0o600 });
+	writeFileSync(dummyKh, "h\n", { mode: 0o644 });
+
+	const syncedFns = [];
+	const config = makeTestConfig(tempDir, {
+		repoMirrorDir: mirrorDir,
+		testMachines: {
+			sshKeyFile: dummyKey,
+			knownHostsFile: dummyKh,
+			workDir: join(tempDir, "work"),
+			runOnNodeScript: trustedRunner,
+			machines: [{ name: "node01", host: "tester@10.201.0.3" }],
+		},
+		deploy: {
+			nodeOrder: ["node01", "node02"],
+			edgeFunctions: {
+				host: "10.250.10.10",
+				sshUser: "qorpera-ops-shell",
+				sshKeyFile: dummyKey,
+				knownHostsFile: dummyKh,
+				functionsDir: "/opt/dbhome/volumes/functions",
+				restartCommand: [],
+			},
+		},
+	});
+	const app = createOpsGatewayApp(config, {
+		deployOverrides: {
+			ports: {
+				async syncEdgeFunction({ name }) {
+					syncedFns.push(name);
+				},
+			},
+		},
+	});
+	const bound = await app.listen();
+	const baseUrl = `http://127.0.0.1:${bound.port}`;
+
+	try {
+		const ownerSession = app.store.createOwnerSession({ method: "passkey" });
+		const ownerCookie = `qorpera_ops_session=${encodeURIComponent(ownerSession.sessionToken)}`;
+		const token = app.store.createAutomationToken({ name: "r2", scopes: ["tests:run", "deploy:propose"] });
+
+		const symlinkRun = await (
+			await fetch(`${baseUrl}/v1/test-runs`, {
+				method: "POST",
+				headers: { authorization: `Bearer ${token.token}`, "content-type": "application/json" },
+				body: JSON.stringify({
+					command: ["echo", "hi"],
+					source: {
+						kind: "patch",
+						baseRef: headSha,
+						files: [{ path: "linkdir/pwn.txt", contentBase64: Buffer.from("bad").toString("base64") }],
+					},
+				}),
+			})
+		).json();
+		let st = symlinkRun;
+		for (let i = 0; i < 40 && (st.status === "queued" || st.status === "running"); i++) {
+			await new Promise((r) => setTimeout(r, 50));
+			st = app.testRuns.get(symlinkRun.id);
+		}
+		assert.equal(st.status, "error");
+		assert.equal(existsSync(join(escapeDir, "pwn.txt")), false);
+
+		const cleanRun = await (
+			await fetch(`${baseUrl}/v1/test-runs`, {
+				method: "POST",
+				headers: { authorization: `Bearer ${token.token}`, "content-type": "application/json" },
+				body: JSON.stringify({
+					command: ["echo", "clean"],
+					source: { kind: "git", ref: headSha },
+				}),
+			})
+		).json();
+		let cleanSt = cleanRun;
+		for (let i = 0; i < 40 && (cleanSt.status === "queued" || cleanSt.status === "running"); i++) {
+			await new Promise((r) => setTimeout(r, 50));
+			cleanSt = app.testRuns.get(cleanRun.id);
+		}
+		assert.equal(cleanSt.status, "passed");
+		assert.ok(app.testRuns.readLog(cleanRun.id).includes("GIT_NOSYS=1 GIT_GLOBAL=/dev/null FSMON=false"));
+
+		const efDep = await (
+			await fetch(`${baseUrl}/v1/deploys`, {
+				method: "POST",
+				headers: { authorization: `Bearer ${token.token}`, "content-type": "application/json" },
+				body: JSON.stringify({
+					kind: "edge-functions",
+					reason: "sync runner-broker with _shared",
+					commitSha: headSha,
+					functions: ["runner-broker"],
+				}),
+			})
+		).json();
+		assert.equal(efDep.status, "awaiting_approval");
+		assert.equal(efDep.plan.steps[0], "sync-shared");
+		await fetch(`${baseUrl}/v1/deploys/${efDep.id}/approve`, {
+			method: "POST",
+			headers: { cookie: ownerCookie, "x-qorpera-ops-csrf": "1", "content-type": "application/json" },
+			body: JSON.stringify({ planSha256: efDep.planSha256 }),
+		});
+		await app.deploys.waitForIdle();
+		assert.equal(app.deploys.get(efDep.id).status, "succeeded");
+		assert.deepEqual(syncedFns, ["_shared", "runner-broker"]);
+
+		const badSpecPath = await fetch(`${baseUrl}/v1/deploys`, {
+			method: "POST",
+			headers: { authorization: `Bearer ${token.token}`, "content-type": "application/json" },
+			body: JSON.stringify({
+				kind: "node-release",
+				reason: "exfil attempt",
+				commitSha: headSha,
+				revision: 12,
+				releaseSpec: {
+					revision: 12,
+					previousRevision: 11,
+					sourceCommit: headSha,
+					runtimeBundleSha256: "b".repeat(64),
+					order: "either",
+					files: { secret: "/run/credentials/qorpera-ops-gateway.service/release-key" },
+					roles: {},
+				},
+			}),
+		});
+		assert.equal(badSpecPath.status, 400);
+
+		const badSpecRev = await fetch(`${baseUrl}/v1/deploys`, {
+			method: "POST",
+			headers: { authorization: `Bearer ${token.token}`, "content-type": "application/json" },
+			body: JSON.stringify({
+				kind: "node-release",
+				reason: "rev mismatch",
+				commitSha: headSha,
+				revision: 12,
+				releaseSpec: {
+					revision: 99,
+					previousRevision: 11,
+					sourceCommit: headSha,
+					runtimeBundleSha256: "b".repeat(64),
+					order: "either",
+					files: { "provider.mjs": "deploy/node-agent/provider.mjs" },
+					roles: {},
+				},
+			}),
+		});
+		assert.equal(badSpecRev.status, 400);
+
+		const goodSpecRes = await fetch(`${baseUrl}/v1/deploys`, {
+			method: "POST",
+			headers: { authorization: `Bearer ${token.token}`, "content-type": "application/json" },
+			body: JSON.stringify({
+				kind: "node-release",
+				reason: "valid repo releaseSpec",
+				commitSha: headSha,
+				revision: 12,
+				releaseSpec: {
+					revision: 12,
+					previousRevision: 11,
+					sourceCommit: headSha,
+					runtimeBundleSha256: "b".repeat(64),
+					order: "either",
+					files: { "provider.mjs": "deploy/node-agent/provider.mjs" },
+					roles: { provider: { component: "provider.mjs", env: {} } },
+				},
+			}),
+		});
+		assert.equal(goodSpecRes.status, 201);
+		const goodSpecDep = await goodSpecRes.json();
+		assert.equal(
+			goodSpecDep.plan.releaseFileDigests["provider.mjs"].sha256,
+			createHash("sha256").update("console.log('provider');\n").digest("hex"),
+		);
+	} finally {
+		await app.close();
 		rmSync(tempDir, { recursive: true, force: true });
 	}
 });

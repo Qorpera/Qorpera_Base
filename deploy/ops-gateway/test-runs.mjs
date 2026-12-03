@@ -3,15 +3,19 @@ import { randomBytes } from "node:crypto";
 import {
 	appendFileSync,
 	chmodSync,
+	closeSync,
+	constants as fsConstants,
 	copyFileSync,
 	existsSync,
 	lstatSync,
 	mkdirSync,
+	openSync,
 	readFileSync,
+	realpathSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
-import { dirname, isAbsolute, join, normalize, resolve } from "node:path";
+import { isAbsolute, join, normalize, resolve } from "node:path";
 import { promisify } from "node:util";
 import { resolveFileOrCredentialPath } from "./config.mjs";
 import { redactSensitiveOutput } from "./fleet.mjs";
@@ -28,6 +32,20 @@ const SECRET_FILE_PATTERN =
 const MAX_LOG_BYTES_PER_RUN = 16 * 1024 * 1024;
 const MAX_PATCH_FILES = 2000;
 
+const HARDENED_GIT_ENV = Object.freeze({
+	GIT_CONFIG_NOSYSTEM: "1",
+	GIT_CONFIG_GLOBAL: "/dev/null",
+	GIT_CONFIG_COUNT: "4",
+	GIT_CONFIG_KEY_0: "core.fsmonitor",
+	GIT_CONFIG_VALUE_0: "false",
+	GIT_CONFIG_KEY_1: "core.hooksPath",
+	GIT_CONFIG_VALUE_1: "/dev/null",
+	GIT_CONFIG_KEY_2: "core.symlinks",
+	GIT_CONFIG_VALUE_2: "false",
+	GIT_CONFIG_KEY_3: "core.sshCommand",
+	GIT_CONFIG_VALUE_3: "/usr/bin/ssh",
+});
+
 function assertSafeRelativePath(relPath) {
 	if (typeof relPath !== "string" || relPath.length === 0 || relPath.length > 512) {
 		throw new Error("Invalid file path in patch");
@@ -36,13 +54,52 @@ function assertSafeRelativePath(relPath) {
 		throw new Error(`Unsafe file path in patch: ${relPath}`);
 	}
 	const clean = normalize(relPath);
-	if (clean === "." || clean === ".." || clean.startsWith("../") || clean.startsWith(".git/") || clean === ".git") {
+	const segments = clean.split("/");
+	if (
+		clean === "." ||
+		clean === ".." ||
+		clean.startsWith("../") ||
+		segments.some((seg) => seg === "" || seg === "." || seg === ".." || seg === ".git")
+	) {
 		throw new Error(`Unsafe file path in patch: ${relPath}`);
 	}
 	if (SECRET_FILE_PATTERN.test(clean)) {
 		throw new Error(`Secret-looking file refused in test patch: ${clean}`);
 	}
 	return clean;
+}
+
+function assertWorkspacePathNoSymlinks(realRoot, relPath, { createParentDirs = false } = {}) {
+	const segments = relPath.split("/");
+	let cur = realRoot;
+	for (let i = 0; i < segments.length - 1; i++) {
+		cur = join(cur, segments[i]);
+		if (existsSync(cur)) {
+			const st = lstatSync(cur);
+			if (st.isSymbolicLink() || !st.isDirectory()) {
+				throw new Error(`Symlink or non-directory component refused in test patch: ${relPath}`);
+			}
+		} else if (createParentDirs) {
+			mkdirSync(cur, { mode: 0o755 });
+		} else {
+			return null;
+		}
+		const realCur = realpathSync(cur);
+		if (realCur !== realRoot && !realCur.startsWith(`${realRoot}/`)) {
+			throw new Error(`Path escapes workspace: ${relPath}`);
+		}
+	}
+	const abs = join(cur, segments[segments.length - 1]);
+	if (existsSync(abs)) {
+		const targetStat = lstatSync(abs);
+		if (targetStat.isSymbolicLink()) {
+			throw new Error(`Symlink target refused in test patch: ${relPath}`);
+		}
+		if (targetStat.isDirectory()) {
+			throw new Error(`Directory target refused in test patch: ${relPath}`);
+		}
+	}
+	return abs;
 }
 
 export function validateTestRunRequest(body, config) {
@@ -226,30 +283,52 @@ async function materializeWorkspace(source, repoMirrorDir, workspaceDir) {
 			throw new Error("Gateway repoMirrorDir is not configured for baseRef patch runs");
 		}
 	}
+	const gitEnv = {
+		PATH: process.env.PATH || "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+		HOME: process.env.HOME || "/tmp",
+		...HARDENED_GIT_ENV,
+	};
 	if (source.kind === "git" || source.baseRef) {
 		const targetRef = source.kind === "git" ? source.ref : source.baseRef;
 		try {
-			await execFileAsync("git", ["-C", repoMirrorDir, "cat-file", "-e", `${targetRef}^{commit}`], { timeout: 10_000 });
+			await execFileAsync("git", ["-C", repoMirrorDir, "cat-file", "-e", `${targetRef}^{commit}`], {
+				timeout: 10_000,
+				env: gitEnv,
+			});
 		} catch {
 			try {
-				await execFileAsync("git", ["-C", repoMirrorDir, "fetch", "--prune", "origin"], { timeout: 60_000 });
+				await execFileAsync("git", ["-C", repoMirrorDir, "fetch", "--prune", "origin"], {
+					timeout: 60_000,
+					env: gitEnv,
+				});
 			} catch {}
 		}
-		await execFileAsync("git", ["clone", "--no-hardlinks", repoMirrorDir, workspaceDir], { timeout: 120_000 });
-		await execFileAsync("git", ["-C", workspaceDir, "checkout", "--detach", targetRef], { timeout: 60_000 });
+		await execFileAsync("git", ["clone", "--no-hardlinks", "-c", "core.symlinks=false", repoMirrorDir, workspaceDir], {
+			timeout: 120_000,
+			env: gitEnv,
+		});
+		await execFileAsync("git", ["-C", workspaceDir, "checkout", "--detach", targetRef], {
+			timeout: 60_000,
+			env: gitEnv,
+		});
 	}
 	if (source.kind === "patch") {
-		const rootResolved = resolve(workspaceDir);
+		const realRoot = realpathSync(resolve(workspaceDir));
 		for (const del of source.deleted) {
-			const abs = resolve(rootResolved, del);
-			if (!abs.startsWith(`${rootResolved}/`)) throw new Error(`Path escapes workspace: ${del}`);
-			rmSync(abs, { force: true });
+			const abs = assertWorkspacePathNoSymlinks(realRoot, del, { createParentDirs: false });
+			if (abs) rmSync(abs, { force: true });
 		}
 		for (const file of source.files) {
-			const abs = resolve(rootResolved, file.path);
-			if (!abs.startsWith(`${rootResolved}/`)) throw new Error(`Path escapes workspace: ${file.path}`);
-			mkdirSync(dirname(abs), { recursive: true });
-			writeFileSync(abs, file.content);
+			const abs = assertWorkspacePathNoSymlinks(realRoot, file.path, { createParentDirs: true });
+			const mode = file.executable ? 0o755 : 0o644;
+			const flags =
+				fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | (fsConstants.O_NOFOLLOW ?? 0);
+			const fd = openSync(abs, flags, mode);
+			try {
+				writeFileSync(fd, file.content);
+			} finally {
+				closeSync(fd);
+			}
 			if (file.executable) chmodSync(abs, 0o755);
 		}
 	}
@@ -465,6 +544,7 @@ export class TestRunManager {
 					TMPDIR: this.#env.TMPDIR || "/tmp",
 					QORPERA_TEST_MACHINE_KEY: childKeyPath,
 					QORPERA_TEST_MACHINE_KNOWN_HOSTS: knownHostsPath,
+					...HARDENED_GIT_ENV,
 				};
 				const child = spawn(process.execPath, argv, {
 					cwd: workspaceDir,

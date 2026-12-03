@@ -9,7 +9,7 @@ const execFileAsync = promisify(execFile);
 const SINCE_PATTERN =
 	/^([1-9][0-9]{0,2}[smhd]|today|yesterday|\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}(:\d{2})?)?)$/;
 const FORBIDDEN_SQL_KEYWORD =
-	/\b(insert|update|delete|merge|create|alter|drop|truncate|grant|revoke|copy|call|do|set|reset|vacuum|analyze|lock|listen|notify|prepare|execute|deallocate|begin|commit|rollback|savepoint|checkpoint|reindex|cluster|refresh|discard)\b/i;
+	/\b(insert|update|delete|merge|create|alter|drop|truncate|grant|revoke|copy|call|do|set|reset|vacuum|analyze|lock|listen|notify|prepare|execute|deallocate|begin|commit|rollback|abort|savepoint|checkpoint|reindex|cluster|refresh|discard)\b/i;
 const ALLOWED_SQL_START = /^(select|with|explain|show|table|values)\b/i;
 const PEM_CERT_PATTERN =
 	/^(-----BEGIN CERTIFICATE-----\r?\n[A-Za-z0-9+/=\r\n]{1,16384}-----END CERTIFICATE-----\r?\n?)+$/;
@@ -65,11 +65,15 @@ export function maskSqlLiteralsAndComments(sql) {
 			if (!closed) throw new Error("Unterminated SQL string literal");
 			end = j;
 		} else if (sql[i] === "$") {
-			const tagMatch = /^\$(?:[A-Za-z_][A-Za-z_0-9]*)?\$/.exec(sql.slice(i));
-			if (tagMatch) {
-				const close = sql.indexOf(tagMatch[0], i + tagMatch[0].length);
-				if (close < 0) throw new Error("Unterminated SQL dollar-quoted literal");
-				end = close + tagMatch[0].length;
+			const prevChar = i > 0 ? sql[i - 1] : "";
+			const afterIdent = i > 0 && /[A-Za-z0-9_$\x80-\xff]/.test(prevChar);
+			if (!afterIdent) {
+				const tagMatch = /^\$(?:[A-Za-z_][A-Za-z_0-9]*)?\$/.exec(sql.slice(i));
+				if (tagMatch) {
+					const close = sql.indexOf(tagMatch[0], i + tagMatch[0].length);
+					if (close < 0) throw new Error("Unterminated SQL dollar-quoted literal");
+					end = close + tagMatch[0].length;
+				}
 			}
 		}
 		if (end >= 0) {
@@ -315,7 +319,11 @@ async function defaultExecPsql(dbConfig, wrappedSql, { env = process.env } = {})
 				"ON_ERROR_STOP=1",
 				`--dbname=${conn}`,
 				"--command",
+				"BEGIN TRANSACTION READ ONLY",
+				"--command",
 				wrappedSql,
+				"--command",
+				"ROLLBACK",
 			],
 			{ env: cleanEnv, stdio: ["ignore", "pipe", "pipe"] },
 		);

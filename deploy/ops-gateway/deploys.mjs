@@ -30,9 +30,81 @@ const SHA64_PATTERN = /^[0-9a-f]{64}$/;
 const MIGRATION_PATH_PATTERN = /^supabase\/migrations\/(\d{14})_([a-z0-9_]+)\.sql$/;
 const FUNCTION_NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const REASON_PATTERN = /^(?=.*[^ ])[A-Za-z0-9 ._:+/#()-]{1,200}$/;
+const RELEASE_FILE_NAME_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
+const TX_STMT_START_PATTERN =
+	/^(begin|start\s+transaction|commit|end|abort|rollback|savepoint|prepare\s+transaction)\b/i;
 const FORBIDDEN_MIGRATION_TX_PATTERN =
-	/\b(begin|start\s+transaction|commit|end\s+transaction|rollback|savepoint|prepare\s+transaction)\b/i;
+	/\b(start\s+transaction|commit|end\s+transaction|end\s+work|abort|rollback|savepoint|prepare\s+transaction)\b/i;
 const MAX_DEPLOY_LOG_BYTES = 16 * 1024 * 1024;
+
+function splitMaskedStatements(maskedSql) {
+	return maskedSql
+		.split(";")
+		.map((part) => part.trim())
+		.filter(Boolean);
+}
+
+function assertSafeRepoRelativePath(relPath, label) {
+	if (typeof relPath !== "string" || relPath.length === 0 || relPath.length > 512) {
+		throw new Error(`${label} must be a non-empty relative repo path`);
+	}
+	if (relPath.includes("\0") || relPath.includes("\\") || relPath.startsWith("/")) {
+		throw new Error(`${label} must be a safe repo-relative path: ${relPath}`);
+	}
+	const segments = relPath.split("/");
+	if (segments.some((seg) => seg === "" || seg === "." || seg === ".." || seg === ".git")) {
+		throw new Error(`${label} must not traverse or reference .git: ${relPath}`);
+	}
+	return relPath;
+}
+
+function validateReleaseSpecInput(raw, { expectedRevision, expectedCommit }) {
+	if (raw === undefined || raw === null) return null;
+	if (typeof raw !== "object" || Array.isArray(raw)) {
+		throw new Error("releaseSpec must be an object");
+	}
+	if (!Number.isSafeInteger(raw.revision) || raw.revision !== expectedRevision) {
+		throw new Error(`releaseSpec.revision must match target revision (${expectedRevision})`);
+	}
+	if (raw.previousRevision !== null && (!Number.isSafeInteger(raw.previousRevision) || raw.previousRevision < 0)) {
+		throw new Error("releaseSpec.previousRevision must be null or a non-negative integer");
+	}
+	if (String(raw.sourceCommit ?? "") !== expectedCommit) {
+		throw new Error("releaseSpec.sourceCommit must match commitSha");
+	}
+	if (!SHA64_PATTERN.test(String(raw.runtimeBundleSha256 ?? ""))) {
+		throw new Error("releaseSpec.runtimeBundleSha256 must be 64 lowercase hex chars");
+	}
+	if (!["code-first", "schema-first", "either", "pause"].includes(raw.order)) {
+		throw new Error("releaseSpec.order must be code-first, schema-first, either or pause");
+	}
+	if (!raw.files || typeof raw.files !== "object" || Array.isArray(raw.files)) {
+		throw new Error("releaseSpec.files must be an object mapping file names to repo-relative paths");
+	}
+	const fileEntries = Object.entries(raw.files);
+	if (fileEntries.length === 0 || fileEntries.length > 32) {
+		throw new Error("releaseSpec.files must contain 1..32 entries");
+	}
+	const files = {};
+	for (const [name, repoPath] of fileEntries) {
+		if (!RELEASE_FILE_NAME_PATTERN.test(name)) {
+			throw new Error(`Invalid releaseSpec file name: ${name}`);
+		}
+		files[name] = assertSafeRepoRelativePath(repoPath, `releaseSpec.files.${name}`);
+	}
+	if (!raw.roles || typeof raw.roles !== "object" || Array.isArray(raw.roles)) {
+		throw new Error("releaseSpec.roles must be an object");
+	}
+	return {
+		revision: raw.revision,
+		previousRevision: raw.previousRevision,
+		sourceCommit: raw.sourceCommit,
+		runtimeBundleSha256: raw.runtimeBundleSha256,
+		order: raw.order,
+		files,
+		roles: raw.roles,
+	};
+}
 
 function sha256Hex(value) {
 	return createHash("sha256").update(value).digest("hex");
@@ -128,11 +200,14 @@ async function defaultExecOperatorSql(dbConfig, sqlText, { dryRun = false, env =
 		throw new Error("Backslash commands are not allowed in operator SQL");
 	}
 	if (dryRun) {
-		if (/\b(commit|prepare\s+transaction)\b/i.test(masked)) {
-			throw new Error("Dry-run SQL must not contain COMMIT or PREPARE TRANSACTION");
+		const stmts = splitMaskedStatements(masked);
+		if (stmts.length < 2 || !/^begin\b/i.test(stmts[0]) || !/^rollback$/i.test(stmts[stmts.length - 1])) {
+			throw new Error("Dry-run SQL must begin with BEGIN; and end with ROLLBACK;");
 		}
-		if (!/\brollback\s*;\s*$/i.test(masked.trim())) {
-			throw new Error("Dry-run SQL must end with ROLLBACK;");
+		for (const stmt of stmts.slice(1, -1)) {
+			if (TX_STMT_START_PATTERN.test(stmt) || FORBIDDEN_MIGRATION_TX_PATTERN.test(stmt)) {
+				throw new Error("Dry-run SQL must not contain inner transaction-control statements");
+			}
 		}
 	}
 	const conn = [
@@ -209,11 +284,19 @@ export function validateMigrationSql(filePath, sqlText) {
 	const tailCommit = /\bcommit\s*;\s*$/i.exec(masked.slice(startIdx));
 	if (tailCommit) endIdx = startIdx + tailCommit.index;
 	const innerMasked = masked.slice(startIdx, endIdx);
-	const txMatch = FORBIDDEN_MIGRATION_TX_PATTERN.exec(innerMasked);
-	if (txMatch) {
-		throw new Error(
-			`Transaction-control statement (${txMatch[1].toUpperCase()}) is not allowed inside migration ${filePath}`,
-		);
+	for (const stmt of splitMaskedStatements(innerMasked)) {
+		const startMatch = TX_STMT_START_PATTERN.exec(stmt);
+		if (startMatch) {
+			throw new Error(
+				`Transaction-control statement (${startMatch[1].toUpperCase()}) is not allowed inside migration ${filePath}`,
+			);
+		}
+		const txMatch = FORBIDDEN_MIGRATION_TX_PATTERN.exec(stmt);
+		if (txMatch) {
+			throw new Error(
+				`Transaction-control statement (${txMatch[1].toUpperCase()}) is not allowed inside migration ${filePath}`,
+			);
+		}
 	}
 	return sqlText.slice(startIdx, endIdx).trim();
 }
@@ -300,6 +383,24 @@ async function gitShowFile(repoMirrorDir, commitSha, relPath) {
 		{ encoding: "utf8", maxBuffer: 32 * 1024 * 1024, timeout: 30_000 },
 	);
 	return stdout;
+}
+
+async function gitShowBuffer(repoMirrorDir, commitSha, relPath) {
+	const { stdout } = await execFileAsync(
+		"git",
+		["-C", repoMirrorDir, "show", "--end-of-options", `${commitSha}:${relPath}`],
+		{ encoding: "buffer", maxBuffer: 64 * 1024 * 1024, timeout: 30_000 },
+	);
+	return stdout;
+}
+
+async function gitPathExists(repoMirrorDir, commitSha, relPath) {
+	try {
+		await execFileAsync("git", ["-C", repoMirrorDir, "cat-file", "-e", `${commitSha}:${relPath}`], { timeout: 10_000 });
+		return true;
+	} catch {
+		return false;
+	}
 }
 
 async function gitArchiveBuffer(repoMirrorDir, commitSha, relPath) {
@@ -445,7 +546,10 @@ export function validateDeployProposal(body, config) {
 				throw new Error(`Invalid edge function name: ${fn}`);
 			}
 		}
-		const releaseSpec = body.releaseSpec ?? null;
+		const releaseSpec = validateReleaseSpecInput(body.releaseSpec, {
+			expectedRevision: nodeReleaseRevision,
+			expectedCommit: commitSha,
+		});
 		return {
 			kind,
 			reason,
@@ -477,7 +581,10 @@ export function validateDeployProposal(body, config) {
 		for (const r of deferRoles) {
 			if (typeof r !== "string" || !/^[a-z][a-z0-9-]{0,31}$/.test(r)) throw new Error(`Invalid role: ${r}`);
 		}
-		const releaseSpec = body.releaseSpec ?? null;
+		const releaseSpec = validateReleaseSpecInput(body.releaseSpec, {
+			expectedRevision: revision,
+			expectedCommit: commitSha,
+		});
 		return { kind, reason, commitSha, revision, nodes, deferRoles, releaseSpec };
 	}
 
@@ -538,7 +645,7 @@ function buildStepsForProposal(proposal) {
 		return steps;
 	}
 	if (proposal.kind === "edge-functions") {
-		return [...proposal.functions.map((fn) => `sync-function:${fn}`), "restart-edge-runtime"];
+		return ["sync-shared", ...proposal.functions.map((fn) => `sync-function:${fn}`), "restart-edge-runtime"];
 	}
 	return proposal.nodes.map((node) => `restart-service:${node}:${proposal.unit}`);
 }
@@ -691,6 +798,20 @@ export class DeployManager {
 			}
 		}
 
+		const releaseFileDigests = {};
+		if (enriched.releaseSpec) {
+			if (!this.#config.repoMirrorDir) {
+				throw new Error("repoMirrorDir is required to materialize releaseSpec files from commitSha");
+			}
+			const releaseFilesDir = join(packetsDir, "release-files");
+			mkdirSync(releaseFilesDir, { recursive: true, mode: 0o700 });
+			for (const [name, repoPath] of Object.entries(enriched.releaseSpec.files)) {
+				const content = await gitShowBuffer(this.#config.repoMirrorDir, enriched.commitSha, repoPath);
+				writeFileSync(join(releaseFilesDir, name), content, { mode: 0o600 });
+				releaseFileDigests[name] = { repoPath, sha256: sha256Hex(content), bytes: content.length };
+			}
+		}
+
 		const steps = buildStepsForProposal(enriched);
 		const planBasis = {
 			kind: enriched.kind,
@@ -708,6 +829,7 @@ export class DeployManager {
 			nodeReleaseRevision: enriched.nodeReleaseRevision ?? enriched.revision ?? null,
 			deferRoles: enriched.deferRoles ?? [],
 			releaseSpec: enriched.releaseSpec ?? null,
+			releaseFileDigests,
 			edgeFunctions: enriched.edgeFunctions ?? enriched.functions ?? [],
 			service: enriched.service ?? null,
 			unit: enriched.unit ?? null,
@@ -977,13 +1099,24 @@ export class DeployManager {
 					if (!deployCfg.releaseKeyFile) {
 						throw new Error("deploy.releaseKeyFile is required to sign releaseSpec");
 					}
+					const releaseFilesDir = join(packetsDir, "release-files");
+					const verifiedFiles = {};
+					for (const [name, digestInfo] of Object.entries(plan.releaseFileDigests ?? {})) {
+						const storedPath = join(releaseFilesDir, name);
+						const content = readFileSync(storedPath);
+						if (!safeHexEqual(sha256Hex(content), digestInfo.sha256)) {
+							throw new Error(`Staged release file digest mismatch for ${name}`);
+						}
+						verifiedFiles[name] = storedPath;
+					}
+					const localReleaseSpec = { ...plan.releaseSpec, files: verifiedFiles };
 					const stageDir = `/var/lib/qorpera-node-agent/staging/rev-${plan.nodeReleaseRevision}`;
 					const workDir = deployCfg.workDir ?? join(this.#config.stateDir, "deploy-work");
 					mkdirSync(workDir, { recursive: true, mode: 0o700 });
 					outputs.push(
 						await uploadAndStageSignedRelease({
 							node,
-							releaseSpec: plan.releaseSpec,
+							releaseSpec: localReleaseSpec,
 							releaseKeyFile: deployCfg.releaseKeyFile,
 							stageDir,
 							workDir,
@@ -1086,10 +1219,48 @@ export class DeployManager {
 			return `switched active bundle to v${plan.toVersion} and returned ${plan.nodeA}`;
 		}
 
+		if (stepName === "sync-shared") {
+			const ef = deployCfg.edgeFunctions;
+			if (!ef && !this.#ports.syncEdgeFunction) throw new Error("deploy.edgeFunctions is not configured");
+			const hasShared = this.#config.repoMirrorDir
+				? await gitPathExists(this.#config.repoMirrorDir, plan.commitSha, "supabase/functions/_shared")
+				: false;
+			if (!hasShared) return "no supabase/functions/_shared at commit";
+			if (this.#ports.syncEdgeFunction) {
+				await this.#ports.syncEdgeFunction({ name: "_shared", commitSha: plan.commitSha });
+			} else {
+				await defaultSyncEdgeFunction(ef, {
+					repoMirrorDir: this.#config.repoMirrorDir,
+					commitSha: plan.commitSha,
+					name: "_shared",
+					env: this.#env,
+					execNodeSsh: this.#ports.execNodeSsh,
+				});
+			}
+			return "synced edge function(s): _shared";
+		}
+
 		if (stepName === "deploy-edge-functions" || stepName.startsWith("sync-function:")) {
 			const fns = stepName === "deploy-edge-functions" ? plan.edgeFunctions : [stepName.slice("sync-function:".length)];
 			const ef = deployCfg.edgeFunctions;
 			if (!ef && !this.#ports.syncEdgeFunction) throw new Error("deploy.edgeFunctions is not configured");
+			const synced = [];
+			if (stepName === "deploy-edge-functions" && this.#config.repoMirrorDir) {
+				if (await gitPathExists(this.#config.repoMirrorDir, plan.commitSha, "supabase/functions/_shared")) {
+					if (this.#ports.syncEdgeFunction) {
+						await this.#ports.syncEdgeFunction({ name: "_shared", commitSha: plan.commitSha });
+					} else {
+						await defaultSyncEdgeFunction(ef, {
+							repoMirrorDir: this.#config.repoMirrorDir,
+							commitSha: plan.commitSha,
+							name: "_shared",
+							env: this.#env,
+							execNodeSsh: this.#ports.execNodeSsh,
+						});
+					}
+					synced.push("_shared");
+				}
+			}
 			for (const fn of fns) {
 				if (this.#ports.syncEdgeFunction) {
 					await this.#ports.syncEdgeFunction({ name: fn, commitSha: plan.commitSha });
@@ -1102,8 +1273,9 @@ export class DeployManager {
 						execNodeSsh: this.#ports.execNodeSsh,
 					});
 				}
+				synced.push(fn);
 			}
-			return `synced edge function(s): ${fns.join(", ")}`;
+			return `synced edge function(s): ${synced.join(", ")}`;
 		}
 
 		if (stepName === "restart-edge-runtime") {
