@@ -344,6 +344,7 @@ function createHarness(
 						folderRoot: args.p_folder_root,
 						changeIds: args.p_change_ids,
 						filesBefore: args.p_files_before,
+						filesAfter: args.p_files_after ?? null,
 						versionsAfter: args.p_versions_after,
 						afterContentSha256: args.p_after_content_sha256,
 					});
@@ -2462,5 +2463,104 @@ describe("SurfaceFolderWorker", () => {
 			p_conflict_paths: ["identity/guide.md"],
 		});
 		expect(hOverlap.readText("identity/guide.md")).toBe("line 1\nline 2\nline 3\nline 4\nline 5 concurrent\n");
+	});
+
+	it("persists filesAfter in folder snapshots and steps back and forward cleanly via restore_history", async () => {
+		const h = createHarness({
+			"identity/tokens.json": JSON.stringify({ colors: { accent: "#111111" } }),
+			"identity/legacy.md": "Legacy copy.",
+		});
+		const landJobId = randomUUID();
+		const changeId = randomUUID();
+		const snapshotId = `merge:${landJobId}`;
+
+		h.setPendingClaim({
+			merges: [
+				{
+					jobId: landJobId,
+					kind: "land_change",
+					surfaceId: h.surfaceId,
+					profileId: h.profileId,
+					environmentId: h.environmentId,
+					leaseToken: randomUUID(),
+					folderRoot: "identity",
+					payload: { changeIds: [changeId] },
+					preMergeSnapshot: null,
+					approvedChanges: [
+						{
+							changeId,
+							kind: "folder_patch",
+							title: "Update palette and voice",
+							summary: "Sets warm accent, adds voice, removes legacy doc",
+							affectedPaths: ["tokens.json", "voice.md", "legacy.md"],
+							patchManifest: [
+								{ op: "merge_json", path: "tokens.json", patch: { colors: { accent: "#c84b31" } } },
+								{ op: "write_text", path: "voice.md", content: "Calm Nordic voice." },
+								{ op: "delete", path: "legacy.md" },
+							],
+						},
+					],
+				},
+			],
+		});
+
+		expect(await h.worker.processDue(8)).toBe(1);
+		expect(h.completedMerges[0]).toMatchObject({ p_job_id: landJobId, p_status: "landed" });
+		const savedSnapshot = h.externalSnapshots.get(snapshotId) as {
+			filesBefore?: Record<string, unknown>;
+			filesAfter?: Record<string, unknown>;
+		};
+		expect(savedSnapshot?.filesBefore?.["identity/legacy.md"]).toBe("Legacy copy.");
+		expect(savedSnapshot?.filesAfter?.["identity/voice.md"]).toBe("Calm Nordic voice.");
+		expect(savedSnapshot?.filesAfter?.["identity/legacy.md"]).toBeNull();
+		expect(typeof savedSnapshot?.filesAfter?.["identity/tokens.css"]).toBe("string");
+
+		const backJobId = randomUUID();
+		h.setPendingClaim({
+			merges: [
+				{
+					jobId: backJobId,
+					kind: "restore_history",
+					surfaceId: h.surfaceId,
+					profileId: h.profileId,
+					environmentId: h.environmentId,
+					leaseToken: randomUUID(),
+					folderRoot: "identity",
+					payload: { snapshotId, applySide: "before", direction: "back", fromSeq: 1, toSeq: 0 },
+					preMergeSnapshot: null,
+					approvedChanges: [],
+				},
+			],
+		});
+		expect(await h.worker.processDue(8)).toBe(1);
+		expect(h.completedMerges[1]).toMatchObject({ p_job_id: backJobId, p_status: "landed" });
+		expect(JSON.parse(h.readText("identity/tokens.json") ?? "{}")).toEqual({ colors: { accent: "#111111" } });
+		expect(h.readText("identity/tokens.css")).toBeNull();
+		expect(h.readText("identity/voice.md")).toBeNull();
+		expect(h.readText("identity/legacy.md")).toBe("Legacy copy.");
+
+		const forwardJobId = randomUUID();
+		h.setPendingClaim({
+			merges: [
+				{
+					jobId: forwardJobId,
+					kind: "restore_history",
+					surfaceId: h.surfaceId,
+					profileId: h.profileId,
+					environmentId: h.environmentId,
+					leaseToken: randomUUID(),
+					folderRoot: "identity",
+					payload: { snapshotId, applySide: "after", direction: "forward", fromSeq: 0, toSeq: 1 },
+					preMergeSnapshot: null,
+					approvedChanges: [],
+				},
+			],
+		});
+		expect(await h.worker.processDue(8)).toBe(1);
+		expect(h.completedMerges[2]).toMatchObject({ p_job_id: forwardJobId, p_status: "landed" });
+		expect(JSON.parse(h.readText("identity/tokens.json") ?? "{}")).toEqual({ colors: { accent: "#c84b31" } });
+		expect(h.readText("identity/tokens.css")).toContain("#c84b31");
+		expect(h.readText("identity/voice.md")).toBe("Calm Nordic voice.");
+		expect(h.readText("identity/legacy.md")).toBeNull();
 	});
 });

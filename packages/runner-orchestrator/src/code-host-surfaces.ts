@@ -333,6 +333,49 @@ async function diffPathsBetween(run: Run, fromSha: string, toSha: string, errorC
 	return out.toString("utf8").split("\0").filter(Boolean);
 }
 
+export interface RestoreSurfaceHistoryCommitInput {
+	readonly repository: CloudCodingRepository;
+	readonly targetSha: string;
+	readonly expectMainSha?: string;
+	readonly title?: string;
+}
+
+export interface RestoreSurfaceHistoryCommitResult {
+	readonly mainBefore: string;
+	readonly mainAfter: string;
+	readonly changed: boolean;
+	readonly restored: readonly string[];
+}
+
+export async function restoreSurfaceHistoryCommit(
+	job: CodeHostJob,
+	input: RestoreSurfaceHistoryCommitInput,
+): Promise<RestoreSurfaceHistoryCommitResult> {
+	const repository = keptRepositoryOf(input.repository);
+	const targetSha = assertSha(input.targetSha);
+	if (input.expectMainSha !== undefined) assertSha(input.expectMainSha);
+	const message = (input.title?.trim() || "Restore surface version").replace(/\0/g, "").slice(0, 180);
+
+	return withJob(job, repository, async (run) => {
+		const { area, base, mainSha } = await prepareKeptArea(run);
+		if (input.expectMainSha && mainSha !== input.expectMainSha) {
+			throw new CodeHostJobFailure("CODE_HOST_LAND_STALE", "default branch moved before history restore");
+		}
+		await assertAllCommits(run, [targetSha]);
+		const mainTree = await treeOfCommit(run, mainSha, "CODE_HOST_RESTORE_FAILED");
+		const targetTree = await treeOfCommit(run, targetSha, "CODE_HOST_RESTORE_FAILED");
+		if (targetTree === mainTree) {
+			return { mainBefore: mainSha, mainAfter: mainSha, changed: false, restored: run.restored };
+		}
+		const nextSha = await commitTree(run, targetTree, mainSha, message, [], "CODE_HOST_RESTORE_FAILED");
+		const { records } = await run.checkNamesIncremental(run.repo, mainSha, nextSha);
+		const refused = codeFolderRefuses(run.area, records, CODE_FOLDER_ANY_SESSION);
+		if (refused.length > 0) throw new CodeHostRefusal("CODE_HOST_NAMES_FOLDER_REFUSES", refused);
+		await moveBase(run, area.main, base, nextSha, mainSha);
+		return { mainBefore: mainSha, mainAfter: nextSha, changed: true, restored: run.restored };
+	});
+}
+
 export async function cherryPickChangeUnits(
 	job: CodeHostJob,
 	input: CherryPickChangeUnitsInput,

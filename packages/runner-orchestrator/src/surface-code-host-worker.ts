@@ -70,6 +70,7 @@ import {
 	createSurfaceExecutionHandlers,
 	parseSurfaceRepositoryKey,
 	prepareSurfaceRepository,
+	restoreSurfaceCodeRepoHistory,
 	type SurfaceExecutionControlPlane,
 	undoSurfaceCodeRepoChange,
 } from "./surface-execution-bridge.ts";
@@ -1449,6 +1450,12 @@ export class SurfaceCodeHostWorker {
 					repository: input.repository,
 					landedMainBefore: input.landedMainBefore,
 					landedMainAfter: input.landedMainAfter,
+				}),
+			restoreCodeRepoHistory: async (input) =>
+				await restoreSurfaceCodeRepoHistory(codeHostJob, {
+					repository: input.repository,
+					targetSha: input.targetSha,
+					...(input.title ? { title: input.title } : {}),
 				}),
 		});
 	}

@@ -24,6 +24,7 @@ import {
 	type EnsureSurfaceStarterRepositoryResult,
 	ensureSurfaceStarterRepository,
 	type RebaseSessionChangesResult,
+	restoreSurfaceHistoryCommit,
 } from "./code-host-surfaces.ts";
 import type {
 	CompleteSurfaceMergeInput,
@@ -118,6 +119,7 @@ export interface SurfaceFolderUndoSnapshot {
 	readonly folderRoot: string;
 	readonly changeIds: readonly string[];
 	readonly filesBefore: Readonly<Record<string, SurfaceFolderFileValue>>;
+	readonly filesAfter?: Readonly<Record<string, SurfaceFolderFileValue>>;
 	readonly versionsAfter?: Readonly<Record<string, string | null>>;
 	readonly afterContentSha256?: Readonly<Record<string, string | null>>;
 }
@@ -197,6 +199,17 @@ export interface SurfaceExecutionBridgePorts {
 			readonly repository: CloudCodingRepository;
 			readonly landedMainBefore: string;
 			readonly landedMainAfter: string;
+		},
+		signal: AbortSignal,
+	) => Promise<SurfaceCodeRepoUndoOutcome>;
+	readonly restoreCodeRepoHistory?: (
+		input: {
+			readonly jobId: string;
+			readonly surfaceId: string;
+			readonly profileId: string;
+			readonly repository: CloudCodingRepository;
+			readonly targetSha: string;
+			readonly title?: string;
 		},
 		signal: AbortSignal,
 	) => Promise<SurfaceCodeRepoUndoOutcome>;
@@ -693,6 +706,36 @@ export async function undoSurfaceCodeRepoChange(
 	return { status: "failed", errorDetail: "Code-repository undo failed after concurrent branch update" };
 }
 
+export async function restoreSurfaceCodeRepoHistory(
+	codeHostJob: CodeHostJob,
+	input: {
+		readonly repository: CloudCodingRepository;
+		readonly targetSha: string;
+		readonly title?: string;
+	},
+): Promise<SurfaceCodeRepoUndoOutcome> {
+	for (let attempt = 0; attempt < 2; attempt += 1) {
+		try {
+			await prepareSurfaceRepository(codeHostJob, { repository: input.repository, slug: input.repository.name });
+			const restored = await restoreSurfaceHistoryCommit(codeHostJob, {
+				repository: input.repository,
+				targetSha: input.targetSha,
+				...(input.title ? { title: input.title } : {}),
+			});
+			return { status: "landed", mainBefore: restored.mainBefore, mainAfter: restored.mainAfter };
+		} catch (error) {
+			if (attempt === 0 && error instanceof CodeHostJobFailure && error.code === "CODE_HOST_BASE_MOVED") {
+				continue;
+			}
+			return {
+				status: "failed",
+				errorDetail: formatErrorDetail(error, "Code-repository history restore failed"),
+			};
+		}
+	}
+	return { status: "failed", errorDetail: "Code-repository history restore failed after concurrent branch update" };
+}
+
 export async function collectSharedCompanyAssets(
 	folder: Pick<SurfaceCompanyFolderPort, "readFiles">,
 	profileId: string,
@@ -769,6 +812,21 @@ function parseOptionalNullableStringRecord(value: unknown): Record<string, strin
 	return out;
 }
 
+function parseSnapshotFileValueMap(raw: unknown): Record<string, SurfaceFolderFileValue> | null {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+	const out: Record<string, SurfaceFolderFileValue> = {};
+	for (const [path, value] of Object.entries(raw as Record<string, unknown>)) {
+		if (value === null || typeof value === "string") {
+			out[path] = value;
+			continue;
+		}
+		const stored = parseStoredFileValue(value);
+		if (!stored) return null;
+		out[path] = stored;
+	}
+	return out;
+}
+
 function parseDurableFolderSnapshot(
 	raw: Readonly<Record<string, unknown>> | null | undefined,
 	fallback: { readonly surfaceId: string; readonly profileId: string; readonly folderRoot: string | null },
@@ -778,17 +836,13 @@ function parseDurableFolderSnapshot(
 	const folderRoot =
 		typeof raw.folderRoot === "string" && raw.folderRoot.length > 0 ? raw.folderRoot : fallback.folderRoot;
 	if (!folderRoot) return null;
-	const filesRaw = raw.filesBefore;
-	if (!filesRaw || typeof filesRaw !== "object" || Array.isArray(filesRaw)) return null;
-	const filesBefore: Record<string, SurfaceFolderFileValue> = {};
-	for (const [path, value] of Object.entries(filesRaw as Record<string, unknown>)) {
-		if (value === null || typeof value === "string") {
-			filesBefore[path] = value;
-			continue;
-		}
-		const stored = parseStoredFileValue(value);
-		if (!stored) return null;
-		filesBefore[path] = stored;
+	const filesBefore = parseSnapshotFileValueMap(raw.filesBefore);
+	if (!filesBefore) return null;
+	let filesAfter: Record<string, SurfaceFolderFileValue> | undefined;
+	if (raw.filesAfter !== undefined && raw.filesAfter !== null) {
+		const parsedAfter = parseSnapshotFileValueMap(raw.filesAfter);
+		if (!parsedAfter) return null;
+		filesAfter = parsedAfter;
 	}
 	const changeIds = Array.isArray(raw.changeIds)
 		? raw.changeIds.filter((item): item is string => typeof item === "string")
@@ -802,6 +856,7 @@ function parseDurableFolderSnapshot(
 		folderRoot,
 		changeIds,
 		filesBefore,
+		...(filesAfter !== undefined ? { filesAfter } : {}),
 		...(versionsAfter !== undefined ? { versionsAfter } : {}),
 		...(afterContentSha256 !== undefined ? { afterContentSha256 } : {}),
 	};
@@ -1278,6 +1333,7 @@ export function createSurfaceExecutionHandlers(ports: SurfaceExecutionBridgePort
 			folderRoot: normalizedRoot,
 			changeIds,
 			filesBefore,
+			filesAfter: finalFiles,
 			afterContentSha256,
 		};
 		if (ports.folderSnapshots) {
@@ -1610,6 +1666,169 @@ export function createSurfaceExecutionHandlers(ports: SurfaceExecutionBridgePort
 		);
 	}
 
+	async function runCodeRepoRestoreHistory(
+		job: ClaimedSurfaceMergeJob,
+		signal: AbortSignal,
+		completeMerge: (input: CompleteSurfaceMergeInput, callSignal?: AbortSignal) => Promise<unknown>,
+	): Promise<void> {
+		if (!ports.restoreCodeRepoHistory) {
+			throw new Error("Code-repository history restore handler is not configured");
+		}
+		const repository = await resolveRepo(job.profileId, job.surfaceId, job.repositoryKey, signal);
+		const targetSha = typeof job.payload.targetSha === "string" ? job.payload.targetSha : null;
+		const title = typeof job.payload.title === "string" ? job.payload.title : undefined;
+		if (!targetSha) {
+			throw new Error("Code-repository history restore payload is missing targetSha");
+		}
+		const outcome = await ports.restoreCodeRepoHistory(
+			{
+				jobId: job.jobId,
+				surfaceId: job.surfaceId,
+				profileId: job.profileId,
+				repository,
+				targetSha,
+				...(title ? { title } : {}),
+			},
+			signal,
+		);
+		if (outcome.status === "landed") {
+			await completeMerge(
+				{
+					jobId: job.jobId,
+					status: "landed",
+					mainBefore: outcome.mainBefore,
+					mainAfter: outcome.mainAfter,
+				},
+				signal,
+			);
+			return;
+		}
+		if (outcome.status === "conflicted") {
+			await completeMerge(
+				{
+					jobId: job.jobId,
+					status: "conflicted",
+					conflictPaths: outcome.conflictPaths,
+					errorDetail: outcome.errorDetail ?? formatConflictDetail(outcome.conflictPaths),
+				},
+				signal,
+			);
+			return;
+		}
+		await completeMerge(
+			{
+				jobId: job.jobId,
+				status: "failed",
+				errorDetail: formatErrorDetail(outcome.errorDetail, "Code-repository history restore failed"),
+			},
+			signal,
+		);
+	}
+
+	async function runFolderRestoreHistory(
+		job: ClaimedSurfaceMergeJob,
+		signal: AbortSignal,
+		completeMerge: (input: CompleteSurfaceMergeInput, callSignal?: AbortSignal) => Promise<unknown>,
+		completeCommittedMerge: (input: CompleteSurfaceMergeInput, callSignal?: AbortSignal) => Promise<unknown>,
+		markCommitted: () => void,
+	): Promise<void> {
+		if (!ports.folder) {
+			throw new Error("Company folder port is not configured");
+		}
+		if (!ports.folder.readFilesWithVersions || !ports.folder.commitFiles) {
+			throw new Error("Company folder port must support atomic compare-and-swap commitFiles");
+		}
+		const snapshotId = typeof job.payload.snapshotId === "string" ? job.payload.snapshotId.trim() : "";
+		const applySide = job.payload.applySide;
+		if (!snapshotId || (applySide !== "before" && applySide !== "after")) {
+			throw new Error("Folder history restore payload is missing snapshotId or applySide");
+		}
+		const loadedSnapshot =
+			parseDurableFolderSnapshot(job.preMergeSnapshot, {
+				surfaceId: job.surfaceId,
+				profileId: job.profileId,
+				folderRoot: job.folderRoot,
+			}) ??
+			(ports.folderSnapshots
+				? await ports.folderSnapshots.loadSnapshot(
+						{
+							profileId: job.profileId,
+							surfaceId: job.surfaceId,
+							changeId: "",
+							snapshotId,
+						},
+						signal,
+					)
+				: null);
+		const targetFiles = loadedSnapshot
+			? applySide === "before"
+				? loadedSnapshot.filesBefore
+				: loadedSnapshot.filesAfter
+			: null;
+		if (!loadedSnapshot || !targetFiles) {
+			throw new Error(`Folder history snapshot ${snapshotId} is unavailable`);
+		}
+		const normalizedRoot = normalizeSurfaceFolderRoot(job.folderRoot ?? loadedSnapshot.folderRoot);
+		if (!normalizedRoot) {
+			throw new Error("Folder history restore job has an invalid folderRoot");
+		}
+		const restoreEntries = Object.entries(targetFiles)
+			.map(([path, value]) => ({
+				path: assertSurfaceFolderPatchPath(path, normalizedRoot),
+				value,
+			}))
+			.sort((left, right) => left.path.localeCompare(right.path));
+		const currentVersioned = await ports.folder.readFilesWithVersions(
+			{
+				profileId: job.profileId,
+				folderRoot: normalizedRoot,
+				paths: restoreEntries.map((entry) => entry.path),
+			},
+			signal,
+		);
+		const alreadyAtTarget = restoreEntries.every(
+			(entry) =>
+				folderValueDigest(versionedFileValue(currentVersioned[entry.path])) === folderValueDigest(entry.value),
+		);
+		if (alreadyAtTarget) {
+			markCommitted();
+			await completeCommittedMerge({ jobId: job.jobId, status: "landed" }, signal);
+			return;
+		}
+		const operations: SurfaceCompanyFolderCommitOperation[] = restoreEntries.map((entry) =>
+			commitOperation(entry.path, currentVersioned[entry.path]?.version ?? null, entry.value),
+		);
+		const commitResult = await ports.folder.commitFiles(
+			{ profileId: job.profileId, folderRoot: normalizedRoot, operations },
+			signal,
+		);
+		if (commitResult.status === "unverified_files") {
+			await completeMerge(
+				{
+					jobId: job.jobId,
+					status: "failed",
+					errorDetail: unverifiedFilesDetail(commitResult.missingPaths, commitResult.mismatchedPaths),
+				},
+				signal,
+			);
+			return;
+		}
+		if (commitResult.status === "conflict") {
+			await completeMerge(
+				{
+					jobId: job.jobId,
+					status: "conflicted",
+					conflictPaths: commitResult.conflictPaths,
+					errorDetail: formatConflictDetail(commitResult.conflictPaths),
+				},
+				signal,
+			);
+			return;
+		}
+		markCommitted();
+		await completeCommittedMerge({ jobId: job.jobId, status: "landed" }, signal);
+	}
+
 	async function runMergeJob(job: ClaimedSurfaceMergeJob, signal: AbortSignal): Promise<void> {
 		const leaseField = job.leaseToken !== undefined ? { leaseToken: job.leaseToken } : {};
 		let reported = false;
@@ -1651,6 +1870,17 @@ export function createSurfaceExecutionHandlers(ports: SurfaceExecutionBridgePort
 					return;
 				}
 				throw new Error(`Unsupported undo_change sourceKind "${sourceKind}"`);
+			}
+			if (job.kind === "restore_history") {
+				if (sourceKind === "code_repo") {
+					await runCodeRepoRestoreHistory(job, signal, completeMerge);
+					return;
+				}
+				if (sourceKind === "folder") {
+					await runFolderRestoreHistory(job, signal, completeMerge, completeCommittedMerge, markCommitted);
+					return;
+				}
+				throw new Error(`Unsupported restore_history sourceKind "${sourceKind}"`);
 			}
 			if (sourceKind === "code_repo") {
 				await runCodeRepoLand(job, signal, completeMerge);

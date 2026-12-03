@@ -98,6 +98,7 @@ export function createDefaultSurfaceWorkerConfig(
 		...(overrides.buildAndUploadPreview ? { buildAndUploadPreview: overrides.buildAndUploadPreview } : {}),
 		...(overrides.onSessionChangesRebased ? { onSessionChangesRebased: overrides.onSessionChangesRebased } : {}),
 		...(overrides.undoCodeRepoChange ? { undoCodeRepoChange: overrides.undoCodeRepoChange } : {}),
+		...(overrides.restoreCodeRepoHistory ? { restoreCodeRepoHistory: overrides.restoreCodeRepoHistory } : {}),
 		...(overrides.folder ? { folder: overrides.folder } : {}),
 		...(overrides.folderSnapshots ? { folderSnapshots: overrides.folderSnapshots } : {}),
 		...(overrides.resolveProductFolderRoots

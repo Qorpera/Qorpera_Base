@@ -21,6 +21,7 @@ import {
 	collectSharedCompanyAssets,
 	createSurfaceExecutionHandlers,
 	parseSurfaceRepositoryKey,
+	restoreSurfaceCodeRepoHistory,
 	type SurfaceCompanyFolderCommitOperation,
 	type SurfaceCompanyFolderPort,
 	type SurfaceCompanyFolderStoredFile,
@@ -2758,5 +2759,147 @@ describe("surface execution bridge Company Folder studio patches and publishing"
 		expect(scheduled).toHaveLength(1);
 		expect(rebasedEvents).toHaveLength(1);
 		expect(rebasedEvents[0]).toMatchObject({ peerSync: [] });
+	}, 20_000);
+
+	it("executes restore_history merge jobs for both code_repo and folder surfaces", async () => {
+		const f = await createGitSurfaceFixture();
+		const s1 = await f.startSession(f.baseSha);
+		const sha1 = await s1.commit({ "index.html": "<h1>Rev 1</h1>\n" }, "Rev 1");
+		const m1 = await cherryPickChangeUnits(f.job, {
+			repository: f.repository,
+			expectMainSha: f.baseSha,
+			changes: [{ changeId: randomUUID(), parentSha: f.baseSha, headSha: sha1, title: "Rev 1" }],
+		});
+		const s2 = await f.startSession(m1.mainAfter);
+		const sha2 = await s2.commit({ "index.html": "<h1>Rev 2</h1>\n" }, "Rev 2");
+		const m2 = await cherryPickChangeUnits(f.job, {
+			repository: f.repository,
+			expectMainSha: m1.mainAfter,
+			changes: [{ changeId: randomUUID(), parentSha: m1.mainAfter, headSha: sha2, title: "Rev 2" }],
+		});
+
+		const profileId = randomUUID();
+		const surfaceId = randomUUID();
+		const sessionId = randomUUID();
+		const completeMerge = vi.fn().mockResolvedValue(undefined);
+		const mem = createInMemoryCompanyFolder({
+			"identity/voice.md": "Initial voice\n",
+		});
+		const snapshots = new InMemorySurfaceFolderSnapshotStore();
+
+		const handlers = createSurfaceExecutionHandlers({
+			controlPlane: {
+				completeSurfacePreview: vi.fn(),
+				completeSurfaceMerge: completeMerge,
+				completeSurfacePublish: vi.fn(),
+			},
+			resolveCodeHostJob: () => f.job,
+			restoreCodeRepoHistory: (input) => restoreSurfaceCodeRepoHistory(f.job, input),
+			folder: mem.folder,
+			folderSnapshots: snapshots,
+		});
+
+		const codeRestoreJobId = randomUUID();
+		await handlers.runMergeJob(
+			{
+				jobId: codeRestoreJobId,
+				kind: "restore_history",
+				surfaceId,
+				sessionId: null,
+				profileId,
+				sourceKind: "code_repo",
+				repositoryKey: "thetaband/website",
+				folderRoot: null,
+				payload: { targetSha: m1.mainAfter, title: "Step back to Rev 1", direction: "back", fromSeq: 2, toSeq: 1 },
+			},
+			new AbortController().signal,
+		);
+		expect(completeMerge).toHaveBeenCalledWith(
+			expect.objectContaining({
+				jobId: codeRestoreJobId,
+				status: "landed",
+				mainBefore: m2.mainAfter,
+			}),
+			expect.any(AbortSignal),
+		);
+		expect(await readFile(join(f.code, "main/index.html"), "utf8")).toBe("<h1>Rev 1</h1>\n");
+
+		completeMerge.mockClear();
+		const folderChangeId = randomUUID();
+		const folderLandJobId = randomUUID();
+		await handlers.runMergeJob(
+			{
+				jobId: folderLandJobId,
+				kind: "land_change",
+				surfaceId,
+				sessionId,
+				profileId,
+				sourceKind: "folder",
+				repositoryKey: null,
+				folderRoot: "identity",
+				payload: { changeIds: [folderChangeId] },
+				approvedChanges: [
+					{
+						changeId: folderChangeId,
+						kind: "folder_patch",
+						parentSha: null,
+						headSha: null,
+						title: "Refine voice",
+						summary: "",
+						patchManifest: [{ op: "write_text", path: "identity/voice.md", content: "Updated voice\n" }],
+						affectedPaths: ["identity/voice.md"],
+					},
+				],
+			},
+			new AbortController().signal,
+		);
+		const folderLandCall = completeMerge.mock.calls[0]?.[0];
+		expect(folderLandCall.status).toBe("landed");
+		expect(mem.files.get("identity/voice.md")).toBe("Updated voice\n");
+		const snapshotId = folderLandCall.mainBefore as string;
+
+		completeMerge.mockClear();
+		const folderBackJobId = randomUUID();
+		await handlers.runMergeJob(
+			{
+				jobId: folderBackJobId,
+				kind: "restore_history",
+				surfaceId,
+				sessionId: null,
+				profileId,
+				sourceKind: "folder",
+				repositoryKey: null,
+				folderRoot: "identity",
+				payload: { snapshotId, applySide: "before", direction: "back", fromSeq: 1, toSeq: 0 },
+			},
+			new AbortController().signal,
+		);
+		expect(completeMerge).toHaveBeenCalledWith(
+			expect.objectContaining({ jobId: folderBackJobId, status: "landed" }),
+			expect.any(AbortSignal),
+		);
+		expect(mem.files.get("identity/voice.md")).toBe("Initial voice\n");
+
+		completeMerge.mockClear();
+		const folderForwardJobId = randomUUID();
+		await handlers.runMergeJob(
+			{
+				jobId: folderForwardJobId,
+				kind: "restore_history",
+				surfaceId,
+				sessionId: null,
+				profileId,
+				sourceKind: "folder",
+				repositoryKey: null,
+				folderRoot: "identity",
+				payload: { snapshotId, applySide: "after", direction: "forward", fromSeq: 0, toSeq: 1 },
+			},
+			new AbortController().signal,
+		);
+		expect(completeMerge).toHaveBeenCalledWith(
+			expect.objectContaining({ jobId: folderForwardJobId, status: "landed" }),
+			expect.any(AbortSignal),
+		);
+		expect(mem.files.get("identity/voice.md")).toBe("Updated voice\n");
 	}, 20_000);
 });

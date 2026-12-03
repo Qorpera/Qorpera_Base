@@ -699,6 +699,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		title: "Agents grant vault secrets to hosted apps directly",
 		text: "Co-Founder, company agents, and code-backed interface sessions can now inspect available company Vault environment secret names (never values) and grant them directly onto hosted app interfaces alongside non-secret runtime environment variables and linked company databases, automatically refreshing previews and redeploying the live container. When a founder asks for a live server app or dashboard that relies on keys already saved in the company Vault, wire those secrets directly instead of leaving a setup banner asking the member to configure Settings manually.",
 	},
+	{
+		id: "direct-apply-simple-interfaces",
+		kind: "behaviour",
+		date: "2026-12-03",
+		title: "Direct live updates on Studio and internal dashboards",
+		text: "Studio interfaces (Identity, Strategy, Product, and folder studios) and code-backed internal dashboards or custom tools now apply agent changes directly in place with no preview toggle or approval queue, replacing the right sidepanel with Back and Forward version buttons and a compact Running Agents window. When proposing a live server analytics page or internal tool, pick kind dashboard or custom so it opens in this clean single-canvas view, keeping web, mobile, and desktop app kinds for full multi-track product apps.",
+	},
 ]);
 
 export const REFLECTION_DECISIONS = ["use", "later", "not", "reviewed"] as const;

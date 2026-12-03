@@ -46,7 +46,7 @@ interface ClaimedFolderApprovedChange {
 
 interface ClaimedFolderMergeJob {
 	readonly jobId: string;
-	readonly kind: "land_change" | "undo_change";
+	readonly kind: "land_change" | "undo_change" | "restore_history";
 	readonly surfaceId: string;
 	readonly profileId: string;
 	readonly environmentId: string | null;
@@ -182,6 +182,7 @@ interface FolderUndoSnapshot {
 	readonly folderRoot: string;
 	readonly changeIds: readonly string[];
 	readonly filesBefore: Readonly<Record<string, FolderValue>>;
+	readonly filesAfter?: Readonly<Record<string, FolderValue>>;
 	readonly versionsAfter?: Readonly<Record<string, string | null>>;
 	readonly afterContentSha256?: Readonly<Record<string, string | null>>;
 }
@@ -421,7 +422,7 @@ function parseClaimedFolderMerge(value: unknown): ClaimedFolderMergeJob | null {
 	if (
 		typeof rec.jobId !== "string" ||
 		!UUID.test(rec.jobId) ||
-		(rec.kind !== "land_change" && rec.kind !== "undo_change") ||
+		(rec.kind !== "land_change" && rec.kind !== "undo_change" && rec.kind !== "restore_history") ||
 		typeof rec.surfaceId !== "string" ||
 		!UUID.test(rec.surfaceId) ||
 		typeof rec.profileId !== "string" ||
@@ -491,20 +492,31 @@ function parseClaimedFolderPublish(value: unknown): ClaimedFolderPublishJob | nu
 	};
 }
 
-function parseSnapshotRecord(raw: Record<string, unknown>): FolderUndoSnapshot | null {
-	const filesBeforeRaw = raw.filesBefore;
-	if (!filesBeforeRaw || typeof filesBeforeRaw !== "object" || Array.isArray(filesBeforeRaw)) {
+function parseSnapshotFilesMap(raw: unknown): Record<string, FolderValue> | null {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
 		return null;
 	}
-	const filesBefore: Record<string, FolderValue> = {};
-	for (const [path, val] of Object.entries(filesBeforeRaw as Record<string, unknown>)) {
+	const out: Record<string, FolderValue> = {};
+	for (const [path, val] of Object.entries(raw as Record<string, unknown>)) {
 		if (val === null || typeof val === "string") {
-			filesBefore[path] = val;
+			out[path] = val;
 			continue;
 		}
 		const stored = parseStoredFileValue(val);
 		if (!stored) return null;
-		filesBefore[path] = stored;
+		out[path] = stored;
+	}
+	return out;
+}
+
+function parseSnapshotRecord(raw: Record<string, unknown>): FolderUndoSnapshot | null {
+	const filesBefore = parseSnapshotFilesMap(raw.filesBefore);
+	if (!filesBefore) return null;
+	let filesAfter: Record<string, FolderValue> | undefined;
+	if (raw.filesAfter !== undefined && raw.filesAfter !== null) {
+		const parsedAfter = parseSnapshotFilesMap(raw.filesAfter);
+		if (!parsedAfter) return null;
+		filesAfter = parsedAfter;
 	}
 	const versionsAfter: Record<string, string | null> | undefined =
 		raw.versionsAfter && typeof raw.versionsAfter === "object" && !Array.isArray(raw.versionsAfter)
@@ -532,6 +544,7 @@ function parseSnapshotRecord(raw: Record<string, unknown>): FolderUndoSnapshot |
 		folderRoot: typeof raw.folderRoot === "string" ? raw.folderRoot : "",
 		changeIds,
 		filesBefore,
+		...(filesAfter ? { filesAfter } : {}),
 		...(versionsAfter ? { versionsAfter } : {}),
 		...(afterContentSha256 ? { afterContentSha256 } : {}),
 	};
@@ -856,6 +869,10 @@ export class SurfaceFolderWorker {
 				await this.#handleUndo(job, job.environmentId, signal, shutdownSignal, markCommitted);
 				return;
 			}
+			if (job.kind === "restore_history") {
+				await this.#handleRestoreHistory(job, job.environmentId, signal, shutdownSignal, markCommitted);
+				return;
+			}
 			await this.#handleLand(job, job.environmentId, signal, shutdownSignal, markCommitted, markPreserveRetryable);
 		} catch (error) {
 			const errorDetail = formatError(error);
@@ -1024,6 +1041,9 @@ export class SurfaceFolderWorker {
 				afterContentSha256: existingSnapshot.afterContentSha256,
 			};
 			let preMergeSnapshot: Record<string, unknown> = inlineSnapshot;
+			const recoveredFilesAfter: Record<string, FolderValue> =
+				existingSnapshot.filesAfter ??
+				Object.fromEntries([...currentByPath].map(([path, state]) => [path, stateValue(state)]));
 			if (Buffer.byteLength(JSON.stringify(inlineSnapshot), "utf8") > MAX_INLINE_SNAPSHOT_BYTES) {
 				await retryCommittedRpc(
 					(attemptSignal) =>
@@ -1036,6 +1056,7 @@ export class SurfaceFolderWorker {
 								p_folder_root: folderRoot,
 								p_change_ids: changeIds,
 								p_files_before: existingSnapshot.filesBefore,
+								p_files_after: recoveredFilesAfter,
 								p_versions_after: versionsAfter,
 								p_after_content_sha256: existingSnapshot.afterContentSha256,
 							},
@@ -1269,8 +1290,10 @@ export class SurfaceFolderWorker {
 			}
 
 			afterContentSha256 = {};
+			const filesAfterForSnapshot: Record<string, FolderValue> = {};
 			for (const [path, value] of working) {
 				afterContentSha256[path] = valueDigest(value);
+				filesAfterForSnapshot[path] = value;
 			}
 
 			// WHY: Persist filesBefore durably before qorpera_folder_commit so crash retries never capture post-merge contents as filesBefore.
@@ -1286,6 +1309,7 @@ export class SurfaceFolderWorker {
 								p_folder_root: folderRoot,
 								p_change_ids: changeIds,
 								p_files_before: filesBefore,
+								p_files_after: filesAfterForSnapshot,
 								p_versions_after: null,
 								p_after_content_sha256: afterContentSha256,
 							},
@@ -1391,6 +1415,7 @@ export class SurfaceFolderWorker {
 		};
 		let preMergeSnapshot: Record<string, unknown> = inlineSnapshot;
 		if (Buffer.byteLength(JSON.stringify(inlineSnapshot), "utf8") > MAX_INLINE_SNAPSHOT_BYTES) {
+			const filesAfter = Object.fromEntries(working);
 			await retryCommittedRpc(
 				(attemptSignal) =>
 					this.#options.authority.publisher(
@@ -1402,6 +1427,7 @@ export class SurfaceFolderWorker {
 							p_folder_root: folderRoot,
 							p_change_ids: changeIds,
 							p_files_before: filesBefore,
+							p_files_after: filesAfter,
 							p_versions_after: versionsAfter,
 							p_after_content_sha256: afterContentSha256,
 						},
@@ -1603,6 +1629,189 @@ export class SurfaceFolderWorker {
 			return;
 		}
 		this.#emit({ kind: "surface_folder_undo_landed", jobId: job.jobId, surfaceId: job.surfaceId });
+	}
+
+	async #handleRestoreHistory(
+		job: ClaimedFolderMergeJob,
+		environmentId: string,
+		signal: AbortSignal,
+		shutdownSignal: AbortSignal | undefined,
+		markCommitted: () => void,
+	): Promise<void> {
+		const folderRoot = normalizeStudioFolderRoot(job.folderRoot);
+		const snapshotId = typeof job.payload.snapshotId === "string" ? job.payload.snapshotId.trim() : "";
+		const applySide = job.payload.applySide;
+		if (!snapshotId || (applySide !== "before" && applySide !== "after")) {
+			await this.#completeMerge(
+				job,
+				{ status: "failed", errorDetail: "History restore job is missing snapshot metadata" },
+				signal,
+			);
+			return;
+		}
+
+		const loaded = (await this.#options.authority.publisher(
+			"qorpera_surface_load_folder_snapshot",
+			{
+				p_profile_id: job.profileId,
+				p_surface_id: job.surfaceId,
+				p_change_id: null,
+				p_snapshot_id: snapshotId,
+			},
+			signal,
+		)) as Record<string, unknown> | null;
+		const snapshot = loaded ? parseSnapshotRecord(loaded) : null;
+		const targetFiles = snapshot ? (applySide === "before" ? snapshot.filesBefore : snapshot.filesAfter) : null;
+		if (!snapshot || !targetFiles) {
+			await this.#completeMerge(
+				job,
+				{ status: "failed", errorDetail: "Folder history snapshot is unavailable for this revision" },
+				signal,
+			);
+			return;
+		}
+
+		const targets = new Map<string, FolderValue>();
+		const storedFiles: { readonly path: string; readonly file: PlatformFileReference }[] = [];
+		for (const [rawPath, value] of Object.entries(targetFiles)) {
+			const fullPath = resolveStudioFolderPath(folderRoot, rawPath);
+			targets.set(fullPath, value);
+			if (value !== null && typeof value === "object") {
+				storedFiles.push({ path: fullPath, file: value.file });
+			}
+		}
+		if (storedFiles.length > 0) {
+			const storedProblem = await this.#storedFilesProblem(environmentId, storedFiles, signal);
+			if (storedProblem) {
+				await this.#completeMerge(job, { status: "failed", errorDetail: storedProblem }, signal);
+				return;
+			}
+		}
+
+		const orderedPaths = [...targets.keys()].sort();
+		let commitResult:
+			| { readonly status: "saved"; readonly versionsAfter: Record<string, string | null> }
+			| {
+					readonly status: "conflict";
+					readonly conflictPaths: string[];
+					readonly savedPaths: string[];
+					readonly failureDetail: string | null;
+			  }
+			| { readonly status: "failed"; readonly errorDetail: string; readonly savedPaths: string[] } = {
+			status: "saved",
+			versionsAfter: {},
+		};
+		for (let attempt = 0; attempt < 2; attempt += 1) {
+			const readStates = await mapBounded(
+				orderedPaths,
+				PLATFORM_STAGE_CONCURRENCY,
+				(path, _index, stepSignal) => this.#readFolderEntry(environmentId, path, stepSignal),
+				signal,
+			);
+			const currentByPath = new Map<string, FolderFileState>();
+			for (let i = 0; i < orderedPaths.length; i += 1) {
+				const path = orderedPaths[i] as string;
+				const state = readStates[i] as FolderFileState;
+				if (state.isDirectory) {
+					await this.#completeMerge(
+						job,
+						{ status: "failed", errorDetail: `Cannot restore file over folder path: ${path}` },
+						signal,
+					);
+					return;
+				}
+				currentByPath.set(path, state);
+			}
+
+			const { units, unitPaths } = await this.#planUnits(
+				environmentId,
+				job.profileId,
+				targets,
+				currentByPath,
+				signal,
+			);
+			if (units.length === 0) {
+				break;
+			}
+			signal.throwIfAborted();
+			const operationKey =
+				attempt === 0 ? `surface-history:${job.jobId}` : `surface-history:${job.jobId}:r${attempt}`;
+			commitResult = await this.#commitUnits(
+				environmentId,
+				operationKey,
+				units,
+				unitPaths,
+				shutdownSignal,
+				markCommitted,
+			);
+			if (
+				attempt === 0 &&
+				commitResult.status === "conflict" &&
+				commitResult.savedPaths.length === 0 &&
+				commitResult.failureDetail === null &&
+				!signal.aborted &&
+				!shutdownSignal?.aborted
+			) {
+				continue;
+			}
+			break;
+		}
+
+		if (commitResult.status === "conflict") {
+			await withAbortScopes(
+				shutdownSignal ? [shutdownSignal] : [],
+				(outcomeSignal) =>
+					this.#completeMerge(
+						job,
+						{
+							status: "conflicted",
+							conflictPaths: commitResult.conflictPaths,
+							errorDetail: refusalDetail(
+								"Files changed concurrently while stepping Studio history",
+								commitResult.failureDetail,
+								commitResult.savedPaths,
+							),
+						},
+						outcomeSignal,
+					),
+				10_000,
+			);
+			return;
+		}
+		if (commitResult.status === "failed") {
+			await withAbortScopes(
+				shutdownSignal ? [shutdownSignal] : [],
+				(outcomeSignal) =>
+					this.#completeMerge(
+						job,
+						{
+							status: "failed",
+							errorDetail: refusalDetail(commitResult.errorDetail, null, commitResult.savedPaths),
+						},
+						outcomeSignal,
+					),
+				10_000,
+			);
+			return;
+		}
+		markCommitted();
+
+		const completion = await retryCommittedRpc(
+			(attemptSignal) => this.#completeMerge(job, { status: "landed" }, attemptSignal),
+			shutdownSignal,
+			this.#completionRetryDelaysMs,
+			{ treatNotRunningAsDoneOnRetry: true },
+		);
+		if (completion.outcome === "unconfirmed_423") {
+			this.#emit({
+				kind: "surface_folder_history_completion_unconfirmed",
+				jobId: job.jobId,
+				surfaceId: job.surfaceId,
+				status: 423,
+			});
+			return;
+		}
+		this.#emit({ kind: "surface_folder_history_restored", jobId: job.jobId, surfaceId: job.surfaceId });
 	}
 
 	async #planUnits(

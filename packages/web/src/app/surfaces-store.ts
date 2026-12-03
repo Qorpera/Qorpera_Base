@@ -33,6 +33,7 @@ import {
 	type SurfaceChangeUnit,
 	type SurfaceCombineTracksResult,
 	type SurfaceExplorationSet,
+	type SurfaceHistoryDirection,
 	type SurfaceImageRef,
 	type SurfaceMigrationChecklist,
 	type SurfacePreviewCompositionState,
@@ -49,6 +50,7 @@ import { type SurfaceFigureId, surfaceFigureIcon } from "../ui/surface-figure.ts
 import { Store } from "./state.ts";
 import {
 	isAppWorkbenchSurface,
+	isDirectApplySurface,
 	isOpsKind,
 	isThetabandCompany,
 	type SurfaceKind,
@@ -160,6 +162,7 @@ export type SurfacesClient = Pick<
 			| "combineSurfaceTracks"
 			| "cancelSurfaceSessionTurn"
 			| "getSurfaceSessionArtifact"
+			| "stepSurfaceHistory"
 		>
 	>;
 
@@ -1894,6 +1897,7 @@ export class SurfacesStore {
 		const surface = state.surfaces.find((item) => item.id === surfaceId);
 		if (state.busy[`publish:${surfaceId}`] || surface?.publishStatus === "publishing") return "publishing";
 		if (this.isSurfaceMerging(surfaceId)) return "merging";
+		if (state.busy[`history:${surfaceId}`] || surface?.history?.busy) return "updating";
 		const workspace = state.workspaces[surfaceId];
 		if (workspace) {
 			if (
@@ -2755,6 +2759,9 @@ export class SurfacesStore {
 	setActiveSurface(surfaceId: string | undefined): void {
 		const changed = this.#activeSurfaceId !== surfaceId;
 		this.#activeSurfaceId = surfaceId;
+		if (surfaceId && this.isDirectApply(surfaceId) && this.state.drawer?.surfaceId === surfaceId) {
+			this.closeDrawer();
+		}
 		if (
 			changed &&
 			surfaceId &&
@@ -2989,7 +2996,9 @@ export class SurfacesStore {
 				isFolderSurface &&
 				prevSurface &&
 				(workspace.surface.publishStatus !== prevSurface.publishStatus ||
-					workspace.surface.unpublishedChangeCount !== prevSurface.unpublishedChangeCount)
+					workspace.surface.unpublishedChangeCount !== prevSurface.unpublishedChangeCount ||
+					workspace.surface.folderRevision !== prevSurface.folderRevision ||
+					workspace.surface.history?.cursorSeq !== prevSurface.history?.cursorSeq)
 			) {
 				needsVisibleFileReload = true;
 			}
@@ -3166,7 +3175,8 @@ export class SurfacesStore {
 			!this.#options.client ||
 			stored.surface.archetype !== "live_build" ||
 			stored.surface.sourceKind !== "code_repo" ||
-			this.isWorkbenchSurface(stored.surface)
+			this.isWorkbenchSurface(stored.surface) ||
+			this.isDirectApply(stored.surface)
 		) {
 			return;
 		}
@@ -3561,6 +3571,7 @@ export class SurfacesStore {
 	#workspaceNeedsPoll(workspace: SurfaceWorkspace): boolean {
 		return (
 			workspace.surface.publishStatus === "publishing" ||
+			workspace.surface.history?.busy === true ||
 			workspace.previewState.primary.status === "composing" ||
 			workspace.previewState.primary.status === "reconciling" ||
 			workspace.previewState.primary.status === "building" ||
@@ -3604,6 +3615,7 @@ export class SurfacesStore {
 		const fast = workspaces.some(
 			(workspace) =>
 				workspace.surface.publishStatus === "publishing" ||
+				workspace.surface.history?.busy === true ||
 				workspace.previewState.primary.status === "composing" ||
 				workspace.previewState.primary.status === "reconciling" ||
 				workspace.previewState.primary.status === "building" ||
@@ -3917,6 +3929,7 @@ export class SurfacesStore {
 	openPreviewPanel(surfaceId?: string): void {
 		const targetId = surfaceId ?? this.state.drawer?.surfaceId ?? this.#activeSurfaceId;
 		const target = targetId ? this.state.surfaces.find((item) => item.id === targetId) : undefined;
+		if (target && this.isDirectApply(target)) return;
 		if (this.state.drawer) this.closeDrawer();
 		if (target?.archetype === "ops") {
 			this.store.set({
@@ -3934,6 +3947,7 @@ export class SurfacesStore {
 			this.store.set({ previewPanel: "open", opsPanelSurfaceId: undefined });
 			return;
 		}
+		if (this.isDirectApply(targetId)) return;
 		if (this.isPreviewPanelOpen(targetId)) return;
 		this.openPreviewPanel(targetId);
 	}
@@ -3953,6 +3967,7 @@ export class SurfacesStore {
 		const state = this.state;
 		const surface = state.surfaces.find((item) => item.id === surfaceId);
 		if (!surface) return false;
+		if (this.isDirectApply(surface)) return false;
 		if (state.drawer?.surfaceId === surfaceId) return true;
 		const hasWork = workspaceHasOpenWork(state.workspaces[surfaceId]);
 		if (surface.archetype === "ops") return hasWork && state.opsPanelSurfaceId === surfaceId;
@@ -3963,6 +3978,7 @@ export class SurfacesStore {
 	}
 
 	togglePreviewPanel(surfaceId: string): void {
+		if (this.isDirectApply(surfaceId)) return;
 		if (this.isPreviewPanelOpen(surfaceId)) this.closePanel(surfaceId);
 		else this.openPreviewPanel(surfaceId);
 	}
@@ -5961,6 +5977,50 @@ export class SurfacesStore {
 
 	isWorkbenchSurface(surface: SurfaceSummary): boolean {
 		return isAppWorkbenchSurface(surface, this.lookOf(surface));
+	}
+
+	isDirectApply(surfaceOrId: SurfaceSummary | string): boolean {
+		const surface =
+			typeof surfaceOrId === "string"
+				? (this.state.surfaces.find((item) => item.id === surfaceOrId) ??
+					this.state.workspaces[surfaceOrId]?.surface)
+				: surfaceOrId;
+		if (!surface) return false;
+		return isDirectApplySurface(surface, this.lookOf(surface));
+	}
+
+	async stepHistory(surfaceId: string, direction: SurfaceHistoryDirection): Promise<boolean> {
+		if (isLocalSurfaceId(surfaceId) || !this.#options.client?.stepSurfaceHistory) return false;
+		const busyKey = `history:${surfaceId}`;
+		if (this.state.busy[busyKey]) return false;
+		const res = await this.#run(busyKey, (client) => client.stepSurfaceHistory!(surfaceId, direction));
+		if (!res) return false;
+		this.store.set((state) => {
+			const nextHistory = res.history ? { ...res.history, busy: true } : undefined;
+			const surfaces = state.surfaces.map((item) =>
+				item.id === surfaceId
+					? {
+							...item,
+							...(nextHistory
+								? { history: nextHistory }
+								: item.history
+									? { history: { ...item.history, busy: true } }
+									: {}),
+						}
+					: item,
+			);
+			const existingWs = state.workspaces[surfaceId];
+			const nextSurface = surfaces.find((item) => item.id === surfaceId);
+			return {
+				surfaces,
+				...(existingWs && nextSurface
+					? { workspaces: { ...state.workspaces, [surfaceId]: { ...existingWs, surface: nextSurface } } }
+					: {}),
+			};
+		});
+		this.#syncPolling();
+		void this.refreshWorkspace(surfaceId);
+		return true;
 	}
 
 	selectedTrackOf(surfaceId: string): string | null {

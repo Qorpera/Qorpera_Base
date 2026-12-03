@@ -4,6 +4,7 @@ import {
 	parsePointToChangeTarget,
 	SURFACE_INSPECTOR_MODE_MESSAGE,
 	SURFACE_INSPECTOR_PICK_MESSAGE,
+	type SurfaceHistoryDirection,
 	type SurfaceSummary,
 	surfacePageKind,
 } from "@qorpera/contracts";
@@ -17,7 +18,12 @@ import { t } from "../../ui/preferences.ts";
 import { uiScale } from "../../ui/scale.ts";
 import { type SurfaceSkeletonKind, surfaceSkeleton } from "../../ui/skeleton.ts";
 import { afterPaint } from "../../ui/time-slice.ts";
-import { isAppWorkbenchSurface, opsComposerPlaceholder, supportsViewportSplit } from "../surface-kinds.ts";
+import {
+	isAppWorkbenchSurface,
+	isDirectApplySurface,
+	opsComposerPlaceholder,
+	supportsViewportSplit,
+} from "../surface-kinds.ts";
 import {
 	askedToPublish,
 	clampSurfaceZoom,
@@ -41,6 +47,7 @@ import {
 } from "../surfaces-store.ts";
 import { AppWorkbenchView } from "./app-workbench-view.ts";
 import { type AddressMark, SurfaceAddress, type SurfaceSiteHosting } from "./surface-address-sheet.ts";
+import { SurfaceAgentsWindow } from "./surface-agents-window.ts";
 import type { SurfaceLiveHosts } from "./surface-blocks/live.ts";
 import { SurfaceComposerImages } from "./surface-composer-images.ts";
 import {
@@ -290,6 +297,43 @@ export class SurfaceView {
 		"data-act": "toggle-panel",
 		hidden: true,
 	});
+	readonly #historyBack = h(
+		"button",
+		{
+			type: "button",
+			class: "surface-history-btn",
+			"data-act": "history-back",
+			"aria-label": t("Back"),
+			title: t("Back"),
+			disabled: true,
+		},
+		icon("reply"),
+	);
+	readonly #historyForward = h(
+		"button",
+		{
+			type: "button",
+			class: "surface-history-btn",
+			"data-act": "history-forward",
+			"aria-label": t("Forward"),
+			title: t("Forward"),
+			disabled: true,
+		},
+		icon("forward"),
+	);
+	readonly #directSettingsSlot = h("span", { class: "surface-history-settings", hidden: true });
+	readonly #historyControls = h(
+		"div",
+		{
+			class: "surface-history-controls",
+			role: "group",
+			"aria-label": t("Version history"),
+			hidden: true,
+		},
+		this.#historyBack,
+		this.#historyForward,
+		this.#directSettingsSlot,
+	);
 	readonly #phoneModelCorner = h("div", { class: "surface-phone-corner is-start", hidden: true });
 	readonly #phoneZoomCorner = h("div", { class: "surface-phone-corner is-end", hidden: true });
 	readonly #phoneBody = h(
@@ -352,6 +396,7 @@ export class SurfaceView {
 	readonly #images: SurfaceComposerImages;
 	readonly #toast = h("div", { class: "surface-toast-host", role: "status" });
 	readonly #drawer: SurfaceSessionDrawer;
+	readonly #agentsWindow: SurfaceAgentsWindow;
 	readonly #primaryDoor: SurfaceDoorStage;
 	readonly #address: SurfaceAddress;
 	readonly #compareDoors = new Map<string, CompareColumn>();
@@ -369,6 +414,8 @@ export class SurfaceView {
 	#workbench: AppWorkbenchView | undefined;
 	#workbenchMode = false;
 	#workbenchFullPreview = false;
+	#directApply = false;
+	#historyShown = "";
 	#framesMode: "none" | "primary" | "compare" = "none";
 	#pointing = false;
 	#pointVisible = false;
@@ -432,6 +479,7 @@ export class SurfaceView {
 		this.#composer.append(this.#images.tray.status);
 		this.#images.setAvailable(host.store.canAttachImages);
 		this.#drawer = new SurfaceSessionDrawer(host.store, lifetimeSignal);
+		this.#agentsWindow = new SurfaceAgentsWindow(host.store, lifetimeSignal);
 		this.#primaryDoor = new SurfaceDoorStage(this.#lifetime.signal, {
 			onPick: (target) => {
 				if (!this.#deactivated && !this.#parked) this.#onPick(target);
@@ -465,7 +513,15 @@ export class SurfaceView {
 		this.#viewportBody.append(this.#phoneSizer);
 		this.#viewport.append(this.#viewportBody);
 		this.#bar.append(this.#barTitle, this.#phoneModelCorner, this.#notch, this.#phoneZoomCorner);
-		this.#canvas.append(this.#bar, this.#topSlot, this.#viewport, this.#composer, this.#toast);
+		this.#canvas.append(
+			this.#bar,
+			this.#historyControls,
+			this.#topSlot,
+			this.#viewport,
+			this.#composer,
+			this.#agentsWindow.el,
+			this.#toast,
+		);
 		this.#address = new SurfaceAddress({
 			container: this.#canvas,
 			canManage: () => host.managesSites?.() === true,
@@ -1024,10 +1080,12 @@ export class SurfaceView {
 		const useWorkbench = isWorkbenchCapable && !this.#workbenchFullPreview;
 		if (useWorkbench) {
 			this.#workbenchMode = true;
+			this.#directApply = false;
 			this.el.classList.add("is-workbench");
-			this.el.classList.remove("has-drawer", "has-banner", "is-pointing");
+			this.el.classList.remove("has-drawer", "has-banner", "is-pointing", "is-direct-apply");
 			this.#stage.hidden = true;
 			this.#bar.hidden = true;
+			this.#historyControls.hidden = true;
 			this.#panelToggle.hidden = true;
 			this.#composer.hidden = true;
 			this.#backToWorkbench.hidden = true;
@@ -1036,6 +1094,7 @@ export class SurfaceView {
 			this.#disposeMount();
 			this.#disposeAttachedReport();
 			this.#drawer.update(undefined);
+			this.#agentsWindow.update(undefined);
 			if (!this.#workbench) {
 				this.#workbench = new AppWorkbenchView(this.#host, this.#lifetime.signal, {
 					onFullPreview: () => {
@@ -1061,9 +1120,13 @@ export class SurfaceView {
 		}
 		this.#backToWorkbench.hidden = !(isWorkbenchCapable && this.#workbenchFullPreview);
 		this.#composer.hidden = false;
+		const directApply = isDirectApplySurface(surface, look);
+		this.#directApply = directApply;
+		this.el.classList.toggle("is-direct-apply", directApply);
 		const workspace = state.workspaces[surface.id];
 		const preview = workspace?.previewState;
-		const reportMode = state.mode === "report" && look.kind !== "report" && surfaceHasDeliverables(state, surface.id);
+		const reportMode =
+			!directApply && state.mode === "report" && look.kind !== "report" && surfaceHasDeliverables(state, surface.id);
 		const skeletonKind: SurfaceSkeletonKind =
 			reportMode || look.kind === "report"
 				? "report"
@@ -1080,12 +1143,13 @@ export class SurfaceView {
 			const localLive = store.isLocalInteractive && isLocalSurfaceId(surface.id);
 			const explorations = openExplorations(workspace);
 			const targetExploration =
-				liveBuild && !localLive && state.mode === "compare"
+				!directApply && liveBuild && !localLive && state.mode === "compare"
 					? (explorations.find((item) => item.id === state.compareTargetId) ?? explorations[0])
 					: undefined;
-			const remoteCompare = Boolean(!reportMode && targetExploration && preview && workspace);
+			const remoteCompare = Boolean(!directApply && !reportMode && targetExploration && preview && workspace);
 			const showPrimary = Boolean(
-				!reportMode &&
+				!directApply &&
+					!reportMode &&
 					liveBuild &&
 					!localLive &&
 					!remoteCompare &&
@@ -1094,7 +1158,8 @@ export class SurfaceView {
 					preview.primary.status !== "live_baseline",
 			);
 			const waitingForWorkspace = Boolean(
-				!reportMode &&
+				!directApply &&
+					!reportMode &&
 					liveBuild &&
 					!localLive &&
 					state.source === "cloud" &&
@@ -1104,7 +1169,8 @@ export class SurfaceView {
 					(surface.pendingChangeCount > 0 || surface.activeSessionCount > 0 || !surface.siteSlug),
 			);
 			const waitingForPreview = Boolean(
-				!reportMode &&
+				!directApply &&
+					!reportMode &&
 					liveBuild &&
 					!localLive &&
 					!remoteCompare &&
@@ -1171,9 +1237,11 @@ export class SurfaceView {
 			}
 		}
 		this.#drawChrome(surface);
-		this.#drawer.update(surface);
+		this.#drawer.el.hidden = directApply;
+		this.#drawer.update(directApply ? undefined : surface);
+		this.#agentsWindow.update(directApply ? surface : undefined);
 		this.#drawToast();
-		const panelOpen = store.isPreviewPanelOpen(surface.id);
+		const panelOpen = !directApply && store.isPreviewPanelOpen(surface.id);
 		this.el.classList.toggle("has-drawer", panelOpen);
 		const effectiveDevice =
 			reportMode || surface.archetype !== "live_build"
@@ -1411,33 +1479,9 @@ export class SurfaceView {
 		const store = this.#host.store;
 		const state = store.state;
 		const look = store.lookOf(surface);
+		const directApply = isDirectApplySurface(surface, look);
 		const workspace = state.workspaces[surface.id];
-		const explorations = openExplorations(workspace);
-		const plainSessions = (workspace?.activeSessions ?? []).filter((session) => !isOpenVariant(session, workspace));
-		const studioHasChanges =
-			surface.archetype === "studio" &&
-			Boolean(
-				workspace?.activeSessions.some((session) =>
-					session.changes.some((change) => change.kind === "folder_patch" && isOpenChange(change)),
-				),
-			);
-		const panelOpen = store.isPreviewPanelOpen(surface.id);
-		const openWorkCount =
-			plainSessions.filter((session) => session.changes.some(isOpenChange)).length + explorations.length;
-		const hasAgents = explorations.length + plainSessions.length > 0;
-		const reportMode = state.mode === "report" && look.kind !== "report" && surfaceHasDeliverables(state, surface.id);
-		const effectiveMode: SurfacePreviewMode = state.mode === "live" ? "live" : reportMode ? "report" : "preview";
-		const showViewportSplit = supportsViewportSplit(surface, look);
 		const live = surface.archetype === "live_build";
-		const mobileApp = look.kind === "mobile_app";
-		if (mobileApp && this.#address.isOpen) {
-			this.#address.close();
-			return;
-		}
-		const effectiveDevice =
-			reportMode || !live ? "desktop" : mobileApp ? "mobile" : showViewportSplit ? state.device : "desktop";
-		const showWebsiteZoom = live && !reportMode && effectiveDevice === "desktop";
-		const websiteZoom = clampSurfaceZoom(state.websiteZoom);
 		const served = this.#host.isSiteLive?.(surface);
 		const siteLive = served === true;
 		const addressShown = live && siteLive;
@@ -1456,7 +1500,104 @@ export class SurfaceView {
 							: "live";
 		this.#sitePublic = site === "live";
 		if (site === "private" && !this.#address.isWriting) this.#publishWhileNotLive(surface);
-		if (mark === "live" && !this.#address.isWriting) this.#switchAutoPublishOffOwed(surface);
+		if (!directApply && mark === "live" && !this.#address.isWriting) this.#switchAutoPublishOffOwed(surface);
+		if (directApply) {
+			if (this.#panelsHidden) {
+				this.#panelsHidden = false;
+				window.dispatchEvent(new Event("qorpera-rail-resize"));
+			}
+			this.#hasNotch = false;
+			this.#barOpen = false;
+			this.#barPinned = false;
+			this.#bar.hidden = true;
+			this.#notch.hidden = true;
+			this.#notch.classList.remove("is-open");
+			this.#panelToggle.hidden = true;
+			this.#barTitle.textContent = surface.title;
+			this.#notchPill.replaceChildren();
+			this.#notchBar.replaceChildren();
+			this.#barShown = "";
+			const history = surface.history ?? null;
+			const historyBusy = Boolean(state.busy[`history:${surface.id}`] || history?.busy);
+			const canBack = Boolean(history?.canBack && !historyBusy && !isLocalSurfaceId(surface.id));
+			const canForward = Boolean(history?.canForward && !historyBusy && !isLocalSurfaceId(surface.id));
+			const showSettings = Boolean(live && siteLive && this.#address.button());
+			const historyKey = JSON.stringify([
+				surface.id,
+				canBack,
+				canForward,
+				historyBusy,
+				history?.backTitle ?? null,
+				history?.forwardTitle ?? null,
+				showSettings,
+				addressKey,
+			]);
+			this.#historyControls.hidden = false;
+			if (historyKey !== this.#historyShown) {
+				this.#historyShown = historyKey;
+				const backLabel = history?.backTitle ? t("Back: {title}", { title: history.backTitle }) : t("Back");
+				const forwardLabel = history?.forwardTitle
+					? t("Forward: {title}", { title: history.forwardTitle })
+					: t("Forward");
+				this.#historyBack.disabled = !canBack;
+				this.#historyBack.title = backLabel;
+				this.#historyBack.setAttribute("aria-label", backLabel);
+				this.#historyForward.disabled = !canForward;
+				this.#historyForward.title = forwardLabel;
+				this.#historyForward.setAttribute("aria-label", forwardLabel);
+				this.#historyControls.classList.toggle("is-busy", historyBusy);
+				if (showSettings) {
+					this.#directSettingsSlot.hidden = false;
+					this.#directSettingsSlot.replaceChildren(
+						h("span", { class: "surface-history-divider", "aria-hidden": "true" }),
+						h(
+							"button",
+							{
+								type: "button",
+								class: `surface-pill-address surface-history-btn surface-direct-settings-btn is-${mark}`,
+								"aria-haspopup": "dialog",
+								"aria-expanded": String(this.#address.isOpen),
+								"aria-label": t("App settings & address"),
+								title: t("App settings & address"),
+								"data-act": "address",
+							},
+							icon("settings"),
+						),
+					);
+				} else {
+					this.#directSettingsSlot.hidden = true;
+					this.#directSettingsSlot.replaceChildren();
+				}
+			}
+			return;
+		}
+		this.#historyControls.hidden = true;
+		this.#historyShown = "";
+		const explorations = openExplorations(workspace);
+		const plainSessions = (workspace?.activeSessions ?? []).filter((session) => !isOpenVariant(session, workspace));
+		const studioHasChanges =
+			surface.archetype === "studio" &&
+			Boolean(
+				workspace?.activeSessions.some((session) =>
+					session.changes.some((change) => change.kind === "folder_patch" && isOpenChange(change)),
+				),
+			);
+		const panelOpen = store.isPreviewPanelOpen(surface.id);
+		const openWorkCount =
+			plainSessions.filter((session) => session.changes.some(isOpenChange)).length + explorations.length;
+		const hasAgents = explorations.length + plainSessions.length > 0;
+		const reportMode = state.mode === "report" && look.kind !== "report" && surfaceHasDeliverables(state, surface.id);
+		const effectiveMode: SurfacePreviewMode = state.mode === "live" ? "live" : reportMode ? "report" : "preview";
+		const showViewportSplit = supportsViewportSplit(surface, look);
+		const mobileApp = look.kind === "mobile_app";
+		if (mobileApp && this.#address.isOpen) {
+			this.#address.close();
+			return;
+		}
+		const effectiveDevice =
+			reportMode || !live ? "desktop" : mobileApp ? "mobile" : showViewportSplit ? state.device : "desktop";
+		const showWebsiteZoom = live && !reportMode && effectiveDevice === "desktop";
+		const websiteZoom = clampSurfaceZoom(state.websiteZoom);
 		const merging = store.isSurfaceMerging(surface.id);
 		const key = JSON.stringify([
 			site,
@@ -1904,6 +2045,12 @@ export class SurfaceView {
 			} else {
 				// WHY: Retry mount on next update when an ops view (e.g. Files) waits for company team permissions to load.
 				if (this.#mount) this.#mountedFor = key;
+				const directApply = isDirectApplySurface(surface, look);
+				const workspace = store.state.workspaces[surface.id];
+				const settingUp =
+					directApply &&
+					surface.archetype === "live_build" &&
+					(surface.publishStatus === "publishing" || (workspace?.activeSessions.length ?? 0) > 0);
 				this.#mountSlot.replaceChildren(
 					this.#mount?.el ??
 						h(
@@ -1914,9 +2061,11 @@ export class SurfaceView {
 							h(
 								"p",
 								null,
-								surface.archetype === "live_build"
-									? t("Nothing is live yet. Describe what to build below.")
-									: t("This surface has nothing to show yet."),
+								settingUp
+									? t("Setting up {title}…", { title: surface.title })
+									: surface.archetype === "live_build"
+										? t("Nothing is live yet. Describe what to build below.")
+										: t("This surface has nothing to show yet."),
 							),
 						),
 				);
@@ -2172,19 +2321,22 @@ export class SurfaceView {
 	#drawChrome(surface: SurfaceSummary): void {
 		const store = this.#host.store;
 		const state = store.state;
+		const look = store.lookOf(surface);
+		const directApply = isDirectApplySurface(surface, look);
 		const canStart = store.canStartSessions(surface);
-		const pointVisible = surface.archetype === "live_build";
+		const pointVisible = !directApply && surface.archetype === "live_build";
 		const pointEnabled = pointVisible && canStart && (this.#primaryDoor.hasShown || Boolean(this.#localFrame));
 		if (this.#pointing && !pointEnabled) {
 			this.#pointing = false;
 			this.#primaryDoor.setInspectorMode(false);
 			this.#localFrame?.contentWindow?.postMessage({ type: SURFACE_INSPECTOR_MODE_MESSAGE, active: false }, "*");
 		}
-		const running = runningSessionTotal(state);
+		const running = directApply ? 0 : runningSessionTotal(state);
 		const pending = migrationPending(state.migration) && !state.migrationDismissed;
 		const instead = store.insteadOf(surface.id);
 		const key = JSON.stringify([
 			surface.id,
+			directApply,
 			canStart,
 			pointVisible,
 			pointEnabled,
@@ -2206,8 +2358,10 @@ export class SurfaceView {
 			: instead
 				? t("What should it be instead?")
 				: surface.archetype === "ops"
-					? opsComposerPlaceholder(store.lookOf(surface).kind)
-					: t("Describe a change — it runs as its own session");
+					? opsComposerPlaceholder(look.kind)
+					: directApply
+						? t("Describe a change — it applies live")
+						: t("Describe a change — it runs as its own session");
 		if (instead?.id !== this.#insteadShown) {
 			this.#insteadShown = instead?.id;
 			if (instead && canStart) this.#input.focus({ preventScroll: true });
@@ -2342,8 +2496,38 @@ export class SurfaceView {
 		this.focus();
 	}
 
+	async #stepHistory(direction: SurfaceHistoryDirection): Promise<void> {
+		const surface = this.surface;
+		if (!surface || !this.#directApply) return;
+		const history = surface.history;
+		if (!history || history.busy) return;
+		if (direction === "back" && !history.canBack) return;
+		if (direction === "forward" && !history.canForward) return;
+		await this.#host.store.stepHistory(surface.id, direction);
+	}
+
 	#keydown(event: KeyboardEvent): void {
 		if (this.#workbenchMode) return;
+		if (
+			!event.defaultPrevented &&
+			this.#directApply &&
+			(event.metaKey || event.ctrlKey) &&
+			!event.altKey &&
+			!isEditableTarget(event.target) &&
+			!document.querySelector("dialog.surface-dialog[open], .settings-overlay")
+		) {
+			const lower = event.key.toLowerCase();
+			if (lower === "z") {
+				event.preventDefault();
+				void this.#stepHistory(event.shiftKey ? "forward" : "back");
+				return;
+			}
+			if (lower === "y" && !event.shiftKey) {
+				event.preventDefault();
+				void this.#stepHistory("forward");
+				return;
+			}
+		}
 		if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
 		if (event.key === "Escape" && this.#pointing) {
 			event.preventDefault();
@@ -2502,6 +2686,7 @@ export class SurfaceView {
 		if (
 			!target ||
 			this.#drawer.el.contains(target) ||
+			this.#agentsWindow.el.contains(target) ||
 			this.#workbench?.el.contains(target) ||
 			!this.el.contains(target)
 		)
@@ -2511,6 +2696,12 @@ export class SurfaceView {
 		if (!surface) return;
 		const { act } = target.dataset;
 		switch (act) {
+			case "history-back":
+				void this.#stepHistory("back");
+				return;
+			case "history-forward":
+				void this.#stepHistory("forward");
+				return;
 			case "back-to-workbench":
 				this.#workbenchFullPreview = false;
 				this.update();
@@ -2571,7 +2762,7 @@ export class SurfaceView {
 				return;
 			}
 			case "address":
-				if (!this.#hasNotch) return;
+				if (!this.#hasNotch && !this.#directApply) return;
 				this.#address.toggle(event.detail === 0);
 				return;
 			case "expand-pill":
