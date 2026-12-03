@@ -76,9 +76,10 @@ begin
 	set local role service_role;
 
 	perform public.qorpera_native_surface_propose(
-		v_company_a, 'proposed-product', 'Proposed Product', 'products', 'studio', 'folder',
-		'figure:parcel', null, 'surfaces/proposed-product', 'studio_overlay', null, 'product', null, false, false
+		v_company_a, 'archived-product', 'Archived Product', 'products', 'studio', 'folder',
+		'figure:parcel', null, 'surfaces/archived-product', 'studio_overlay', null, 'product', null, false, false
 	);
+	perform public.qorpera_native_surface_archive(v_company_a, null, 'archived-product');
 
 	v_roots := public.qorpera_surface_shared_product_folder_roots(v_company_a);
 	perform pg_temp.spkr_assert(

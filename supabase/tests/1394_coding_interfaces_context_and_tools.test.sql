@@ -170,8 +170,9 @@ begin
 	) ->> 'id')::uuid;
 	perform public.qorpera_propose_surface(
 		v_company_a, 'draft-room', 'Draft Room', 'products', 'studio', 'folder',
-		'page', null, 'surfaces/draft-room', 'studio_overlay', 'Unapproved draft', 'custom', null, false, false
+		'page', null, 'surfaces/draft-room', 'studio_overlay', 'Archived draft', 'custom', null, false, false
 	);
+	perform public.qorpera_native_surface_archive(v_company_a, null, 'draft-room');
 	reset role;
 
 	perform pg_temp.cict_as(v_owner);

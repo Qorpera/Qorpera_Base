@@ -458,7 +458,6 @@ insert into api_function_allowlist(signature, anon, authenticated, reason) value
 	('public.qorpera_withdraw_interface_supervision(uuid,uuid)', false, true, 'member: auth.uid() + membership of a folder-v2 company; only the consent''s own member (I9b)'),
 	('public.qorpera_withdraw_runtime_office_wake(jsonb,bigint,uuid)', false, true, 'member: auth.uid() + membership/ownership'),
 	('public.qorpera_apply_surface_migration(uuid,text[],jsonb,text[])', false, true, 'member: qorpera_assert_surface_member(company, true); applies surface migration selections for the caller''s company (20260930840000)'),
-	('public.qorpera_approve_proposed_surface(uuid)', false, true, 'member: qorpera_assert_surface_member(profile, true); activates a proposed surface in the caller''s company (20260930840000)'),
 	('public.qorpera_approve_session_all(uuid)', false, true, 'member: qorpera_assert_surface_member(profile, true); approves all open changes in a surface session (20260930843000)'),
 	('public.qorpera_approve_surface_change(uuid,boolean)', false, true, 'member: qorpera_assert_surface_member(profile, true); approves a surface change unit and queues merge (20260930843000)'),
 	('public.qorpera_archive_surface(uuid)', false, true, 'member: qorpera_assert_surface_member(profile, true); deletes a surface in the caller''s company: its scheduled agents, open sessions and jobs go with it (20260930875000)'),
