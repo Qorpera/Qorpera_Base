@@ -248,6 +248,7 @@ import {
 import {
 	type CloudSurfaceToolsPort,
 	type ControlPlaneSurfaceToolsPortOptions,
+	createConfigureSurfaceRuntimeTool,
 	createControlPlaneSurfaceToolsPort,
 	createManageSurfaceAutomationTool,
 	createProposeSurfaceTool,
@@ -328,7 +329,12 @@ function confirmNativeAdmission(answer: unknown, expected: Readonly<Record<strin
 export { type ControlPlaneSurfaceToolsPortOptions, createControlPlaneSurfaceToolsPort, type SurfaceToolsRpcClient };
 
 type CloudRuntimeSurfaceToolsPort = Pick<CloudSurfaceToolsPort, "proposeSurface" | "startSurfaceSession"> &
-	Partial<Pick<CloudSurfaceToolsPort, "listSurfaceSenses" | "manageAutomation" | "steerSurfaceSession">>;
+	Partial<
+		Pick<
+			CloudSurfaceToolsPort,
+			"listSurfaceSenses" | "manageAutomation" | "steerSurfaceSession" | "configureSurfaceRuntime"
+		>
+	>;
 
 const EXPLICIT_MEMBER_DOC_PATTERN =
 	/\b(?:write|create|draft|save|export|generate|make|put|prepare)\s+(?:a|an|me|us|the)?\s*(?:markdown|md|doc|document|memo|report|plan|brief|pdf|csv|spreadsheet|file)\b|\b(?:as\s+a\s+(?:markdown|md|doc|document|file|pdf|csv|memo|report))\b|\.(?:md|pdf|csv|docx|xlsx)\b/i;
@@ -1909,6 +1915,19 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 																}),
 															]
 														: []),
+													...(this.#surfaceTools.configureSurfaceRuntime
+														? [
+																createConfigureSurfaceRuntimeTool({
+																	port: {
+																		configureSurfaceRuntime: (runtimeRequest, toolContext) =>
+																			this.#surfaceTools!.configureSurfaceRuntime!(
+																				runtimeRequest,
+																				toolContext,
+																			),
+																	},
+																}),
+															]
+														: []),
 													...(this.#surfaceTools.manageAutomation
 														? [
 																createManageSurfaceAutomationTool(identity.companyId, {
@@ -2435,6 +2454,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 				: undefined;
 		return {
 			sessionId,
+			...(typeof sessionTurnRaw.surfaceId === "string" ? { surfaceId: sessionTurnRaw.surfaceId } : {}),
 			surfaceSlug,
 			surfaceTitle,
 			sourceKind,
@@ -2482,6 +2502,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			recordChange: surfaceTools.recordChange,
 			publishArtifact: surfaceTools.publishArtifact,
 			reportProgress: surfaceTools.reportProgress,
+			...(sourceKind === "code_repo" ? { configureSurfaceRuntime: surfaceTools.configureSurfaceRuntime } : {}),
 			stageSurfacePatch: surfaceTools.stageSurfacePatch,
 			stageSurfaceOpsAction: surfaceTools.stageSurfaceOpsAction,
 			...(narratePort ? { narrateExplainer: narratePort, stageBytes: narratePort.stageBytes } : {}),
