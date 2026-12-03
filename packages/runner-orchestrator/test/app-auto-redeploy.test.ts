@@ -830,8 +830,11 @@ describe("app-auto-redeploy", () => {
 						executorToken: "exec-tok",
 						executorOwner: "node-1",
 						machineIdSha256: machineSha,
-						fetchImpl: async () =>
-							new Response(
+						fetchImpl: async (input) => {
+							expect(String(input)).toBe(
+								`https://broker.internal/v1/app-secrets?company=${companyId.toLowerCase()}`,
+							);
+							return new Response(
 								JSON.stringify({
 									schema: "qorpera.app-secrets/v1",
 									siteId,
@@ -841,7 +844,8 @@ describe("app-auto-redeploy", () => {
 									secrets: { STRIPE_KEY: stripeSecret },
 								}),
 								{ status: 200, headers: { "content-type": "application/json" } },
-							),
+							);
+						},
 					},
 					buildAppImage: async () => ({ ociImageRef: newImage, builtMs: 12 }),
 					appHostFetchImpl: async (_url, init) => {
@@ -1092,8 +1096,11 @@ describe("app-auto-redeploy", () => {
 						executorToken: "exec-tok",
 						executorOwner: "node-1",
 						machineIdSha256: machineSha,
-						fetchImpl: async () =>
-							new Response(
+						fetchImpl: async (input) => {
+							expect(String(input)).toBe(
+								`https://broker.internal/v1/app-secrets?company=${companyId.toLowerCase()}`,
+							);
+							return new Response(
 								JSON.stringify({
 									schema: "qorpera.app-secrets/v1",
 									siteId,
@@ -1103,7 +1110,8 @@ describe("app-auto-redeploy", () => {
 									secrets: { STRIPE_KEY: stripeSecret },
 								}),
 								{ status: 200, headers: { "content-type": "application/json" } },
-							),
+							);
+						},
 					},
 					buildAppImage: async () => ({ ociImageRef: newImage, builtMs: 12 }),
 					appHostFetchImpl: async (_url, init) => {

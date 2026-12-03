@@ -438,6 +438,7 @@ export async function revokeCompanyDataDirectLogin(options: {
 
 export async function resolveAppRuntimeEnv(options: {
 	readonly baseEnvSpec: Readonly<Record<string, string>>;
+	readonly companyId: string;
 	readonly siteId: string;
 	readonly environmentId: string;
 	readonly deploymentId: string;
@@ -466,6 +467,7 @@ export async function resolveAppRuntimeEnv(options: {
 			executorToken: broker.executorToken,
 			executorOwner: broker.executorOwner,
 			machineIdSha256: broker.machineIdSha256,
+			companyId: options.companyId,
 			siteId: options.siteId,
 			scope: "runtime",
 			targetEnv: options.targetEnv,

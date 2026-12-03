@@ -1033,8 +1033,11 @@ describe("hosted app runtime env, broker secret resolution, direct-login DB prov
 		const dbUrlDev = "postgresql://app_dev:db-pass-112233@10.99.0.10:5432/co_shop?sslmode=require";
 		const directPayloads: Array<Record<string, unknown>> = [];
 
+		const brokerUrls: string[] = [];
+
 		const resolved = await resolveAppRuntimeEnv({
 			baseEnvSpec,
+			companyId: COMPANY,
 			siteId: SITE_ID,
 			environmentId: ENVIRONMENT,
 			deploymentId: DEPLOYMENT_ID,
@@ -1065,8 +1068,9 @@ describe("hosted app runtime env, broker secret resolution, direct-login DB prov
 					executorToken: "exec-tok",
 					executorOwner: "node-1",
 					machineIdSha256: MACHINE_SHA,
-					fetchImpl: async () =>
-						new Response(
+					fetchImpl: async (url) => {
+						brokerUrls.push(String(url));
+						return new Response(
 							JSON.stringify({
 								schema: "qorpera.app-secrets/v1",
 								siteId: SITE_ID,
@@ -1079,11 +1083,13 @@ describe("hosted app runtime env, broker secret resolution, direct-login DB prov
 								},
 							}),
 							{ status: 200, headers: { "content-type": "application/json" } },
-						),
+						);
+					},
 				},
 			},
 		});
 
+		expect(brokerUrls).toEqual([`https://broker.internal/v1/app-secrets?company=${COMPANY}`]);
 		expect(baseEnvSpec).not.toHaveProperty("STRIPE_API_KEY");
 		expect(baseEnvSpec).not.toHaveProperty("DATABASE_URL");
 		expect(resolved.runtimeEnv).toEqual({
@@ -1108,6 +1114,7 @@ describe("hosted app runtime env, broker secret resolution, direct-login DB prov
 		const previewDepId = "66666666-6666-4666-8666-666666666666";
 		const resolvedDev = await resolveAppRuntimeEnv({
 			baseEnvSpec,
+			companyId: COMPANY,
 			siteId: SITE_ID,
 			environmentId: ENVIRONMENT,
 			deploymentId: previewDepId,
@@ -1146,6 +1153,7 @@ describe("hosted app runtime env, broker secret resolution, direct-login DB prov
 		const rollbackGenCalls: Array<{ method: string; url: string; body?: string }> = [];
 		const resolvedRollback = await resolveAppRuntimeEnv({
 			baseEnvSpec,
+			companyId: COMPANY,
 			siteId: SITE_ID,
 			environmentId: ENVIRONMENT,
 			deploymentId: DEPLOYMENT_ID,
@@ -1213,6 +1221,7 @@ describe("hosted app runtime env, broker secret resolution, direct-login DB prov
 		await expect(
 			resolveAppRuntimeEnv({
 				baseEnvSpec,
+				companyId: COMPANY,
 				siteId: SITE_ID,
 				environmentId: ENVIRONMENT,
 				deploymentId: DEPLOYMENT_ID,
@@ -1226,6 +1235,7 @@ describe("hosted app runtime env, broker secret resolution, direct-login DB prov
 		await expect(
 			resolveAppRuntimeEnv({
 				baseEnvSpec,
+				companyId: COMPANY,
 				siteId: SITE_ID,
 				environmentId: ENVIRONMENT,
 				deploymentId: DEPLOYMENT_ID,
