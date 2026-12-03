@@ -3664,7 +3664,7 @@ export function createConfigureSurfaceRuntimeTool(options: {
 			type: "array",
 			maxItems: MAX_RUNTIME_SECRET_BATCH,
 			items: { type: "string", maxLength: 64 },
-			description: "Secret names to revoke from this app's runtime grants.",
+			description: "Secret names to revoke from this app's runtime grants (agent-issued grants only).",
 		},
 		runtimeEnvConfig: {
 			type: "object",

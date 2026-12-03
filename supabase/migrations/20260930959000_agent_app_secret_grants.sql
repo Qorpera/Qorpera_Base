@@ -12,6 +12,8 @@ do $$ begin
 		or to_regprocedure('public.qorpera_authorize_app_secrets(uuid,text,uuid,text,text,text,text,uuid)') is null
 		or to_regprocedure('public.qorpera_list_app_secrets(uuid,uuid)') is null
 		or to_regprocedure('public.qorpera_surface_ensure_site(uuid)') is null
+		or to_regprocedure('public.qorpera_surface_claim_pending_jobs_for_lane(integer,text)') is null
+		or to_regprocedure('public.qorpera_surface_finalize_publish(public.qorpera_surface_jobs,text,timestamptz)') is null
 		or to_regprocedure('public.qorpera_begin_native_coding_execution(jsonb,text,text,text,text,text,integer)') is null
 		or to_regprocedure('public.qorpera_record_runtime_observation(uuid,jsonb)') is null then
 		raise exception '20260930959000 requires app secret grants, surface runtime config, and coding admission migrations';
@@ -21,6 +23,31 @@ end $$;
 alter table public.qorpera_app_secret_grants
 	add column if not exists issued_by_agent boolean not null default false;
 
+do $$
+declare v_types text[];
+begin
+	select array_agg(m.value[1] order by m.ordinality) into v_types
+	from pg_constraint as c
+	cross join lateral regexp_matches(pg_get_constraintdef(c.oid), '''([a-z_]+)''', 'g')
+		with ordinality as m(value, ordinality)
+	where c.conrelid = 'public.qorpera_cloud_secret_audit_events'::regclass
+		and c.conname = 'qorpera_cloud_secret_audit_events_event_type_check';
+	if v_types is null or not ('app_secret_grant_issued' = any(v_types)) then
+		raise exception '20260930959000: unexpected audit event types: %', v_types;
+	end if;
+	if not ('app_secret_agent_grant_issued' = any(v_types)) then
+		v_types := v_types || array['app_secret_agent_grant_issued'];
+	end if;
+	if not ('app_secret_agent_grant_revoked' = any(v_types)) then
+		v_types := v_types || array['app_secret_agent_grant_revoked'];
+	end if;
+	execute format('alter table public.qorpera_cloud_secret_audit_events
+		drop constraint qorpera_cloud_secret_audit_events_event_type_check,
+		add constraint qorpera_cloud_secret_audit_events_event_type_check check (event_type in (%s))',
+		(select string_agg(quote_literal(t), ', ' order by o)
+			from unnest(v_types) with ordinality as u(t, o)));
+end $$;
+
 create temp table aasg_before as
 select p.oid, to_jsonb(p) - 'prosrc' as fields
 from pg_proc as p
@@ -28,6 +55,8 @@ where p.pronamespace = 'public'::regnamespace
 	and p.oid = any(array[
 		'public.qorpera_authorize_app_secrets(uuid,text,uuid,text,text,text,text,uuid)'::regprocedure,
 		'public.qorpera_list_app_secrets(uuid,uuid)'::regprocedure,
+		'public.qorpera_surface_claim_pending_jobs_for_lane(integer,text)'::regprocedure,
+		'public.qorpera_surface_finalize_publish(public.qorpera_surface_jobs,text,timestamptz)'::regprocedure,
 		'public.qorpera_begin_native_coding_execution(jsonb,text,text,text,text,text,integer)'::regprocedure,
 		'public.qorpera_record_runtime_observation(uuid,jsonb)'::regprocedure
 	]);
@@ -108,6 +137,84 @@ select pg_temp.aasg_patch(
 	]
 );
 
+select pg_temp.aasg_patch(
+	'public.qorpera_surface_claim_pending_jobs_for_lane(integer,text)'::regprocedure,
+	array[
+		$old$			payload = (coalesce(j.payload, '{}'::jsonb) - 'liveHeadSha' - 'requestedHeadSha')
+				|| jsonb_strip_nulls(jsonb_build_object(
+					'liveHeadSha', coalesce(picked.live_head_sha, nullif(j.payload ->> 'liveHeadSha', ''))
+				))
+				|| jsonb_build_object(
+					'includedChangeIds', coalesce(
+						(
+							select jsonb_agg(ch.id order by ch.resolved_at asc nulls last, ch.id asc)
+							from public.qorpera_surface_changes ch
+							where ch.surface_id = j.surface_id
+								and ch.status = 'merged'
+								and ch.published_at is null
+						),
+						'[]'::jsonb
+					),
+					'claimedAt', v_now
+				),$old$,
+		$new$			payload = (coalesce(j.payload, '{}'::jsonb) - 'liveHeadSha' - 'requestedHeadSha')
+				|| jsonb_strip_nulls(jsonb_build_object(
+					'liveHeadSha', coalesce(nullif(j.payload ->> 'pinnedHeadSha', ''), picked.live_head_sha, nullif(j.payload ->> 'liveHeadSha', ''))
+				))
+				|| jsonb_build_object(
+					'includedChangeIds', case
+						when nullif(j.payload ->> 'pinnedHeadSha', '') is not null then '[]'::jsonb
+						else coalesce(
+							(
+								select jsonb_agg(ch.id order by ch.resolved_at asc nulls last, ch.id asc)
+								from public.qorpera_surface_changes ch
+								where ch.surface_id = j.surface_id
+									and ch.status = 'merged'
+									and ch.published_at is null
+							),
+							'[]'::jsonb
+						)
+					end,
+					'claimedAt', v_now
+				),$new$,
+		$old$				'siteId', surf.site_id,
+				'liveHeadSha', surf.live_head_sha,
+				'payload', j.payload$old$,
+		$new$				'siteId', surf.site_id,
+				'liveHeadSha', coalesce(nullif(j.payload ->> 'pinnedHeadSha', ''), surf.live_head_sha),
+				'payload', j.payload$new$
+	]
+);
+
+select pg_temp.aasg_patch(
+	'public.qorpera_surface_finalize_publish(public.qorpera_surface_jobs,text,timestamptz)'::regprocedure,
+	array[
+		$old$	v_effective_sha := coalesce(nullif(btrim(coalesce(p_published_head_sha, '')), ''), v_surface.live_head_sha);
+	v_head_matches := v_surface.live_head_sha is null or v_effective_sha is not distinct from v_surface.live_head_sha;$old$,
+		$new$	if nullif(p_job.payload ->> 'pinnedHeadSha', '') is not null then
+		select exists (
+			select 1
+			from public.qorpera_surface_jobs q
+			where q.surface_id = p_job.surface_id
+				and q.kind = 'publish_surface'
+				and q.status = 'queued'
+				and q.id <> p_job.id
+		) into v_has_queued_publish;
+
+		update public.qorpera_surfaces
+		set
+			publish_status = case when v_has_queued_publish then 'publishing' else 'idle' end,
+			last_publish_error = null,
+			updated_at = p_now
+		where id = p_job.surface_id;
+		return;
+	end if;
+
+	v_effective_sha := coalesce(nullif(btrim(coalesce(p_published_head_sha, '')), ''), v_surface.live_head_sha);
+	v_head_matches := v_surface.live_head_sha is null or v_effective_sha is not distinct from v_surface.live_head_sha;$new$
+	]
+);
+
 create function public.qorpera_surface_trigger_runtime_refresh(
 	p_surface_id uuid,
 	p_requested_by_user_id uuid default null
@@ -122,7 +229,7 @@ as $$
 declare
 	v_surface public.qorpera_surfaces%rowtype;
 	v_has_live boolean := false;
-	v_queued_job_id uuid;
+	v_queued_job public.qorpera_surface_jobs%rowtype;
 	v_redeploy_queued boolean := false;
 	v_previews_refreshed integer := 0;
 	v_now timestamptz := clock_timestamp();
@@ -147,16 +254,7 @@ begin
 		and p.expires_at > v_now;
 	get diagnostics v_previews_refreshed = row_count;
 
-	v_has_live := v_surface.live_head_sha is not null
-		or (
-			v_surface.site_id is not null
-			and exists (
-				select 1
-				from public.qorpera_company_sites as s
-				where s.id = v_surface.site_id
-					and (s.live_deployment_id is not null or s.current_version_id is not null)
-			)
-		);
+	v_has_live := nullif(btrim(coalesce(v_surface.published_head_sha, '')), '') is not null;
 
 	if v_has_live then
 		update public.qorpera_surfaces
@@ -166,7 +264,7 @@ begin
 			updated_at = v_now
 		where id = v_surface.id;
 
-		select j.id into v_queued_job_id
+		select j.* into v_queued_job
 		from public.qorpera_surface_jobs as j
 		where j.surface_id = v_surface.id
 			and j.kind = 'publish_surface'
@@ -175,20 +273,34 @@ begin
 		limit 1
 		for update skip locked;
 
-		if v_queued_job_id is not null then
-			update public.qorpera_surface_jobs
-			set
-				payload = jsonb_build_object('repositoryKey', v_surface.repository_key),
-				requested_by_user_id = coalesce(p_requested_by_user_id, requested_by_user_id),
-				updated_at = v_now
-			where id = v_queued_job_id;
+		if v_queued_job.id is not null then
+			if nullif(v_queued_job.payload ->> 'pinnedHeadSha', '') is not null then
+				update public.qorpera_surface_jobs
+				set
+					payload = jsonb_build_object(
+						'repositoryKey', v_surface.repository_key,
+						'pinnedHeadSha', v_surface.published_head_sha,
+						'reason', 'runtime_config_changed'
+					),
+					requested_by_user_id = coalesce(p_requested_by_user_id, requested_by_user_id),
+					updated_at = v_now
+				where id = v_queued_job.id;
+			else
+				update public.qorpera_surface_jobs
+				set updated_at = v_now
+				where id = v_queued_job.id;
+			end if;
 		else
 			insert into public.qorpera_surface_jobs(
 				profile_id, surface_id, kind, payload, requested_by_user_id
 			)
 			values (
 				v_surface.profile_id, v_surface.id, 'publish_surface',
-				jsonb_build_object('repositoryKey', v_surface.repository_key),
+				jsonb_build_object(
+					'repositoryKey', v_surface.repository_key,
+					'pinnedHeadSha', v_surface.published_head_sha,
+					'reason', 'runtime_config_changed'
+				),
 				p_requested_by_user_id
 			);
 		end if;
@@ -240,7 +352,6 @@ declare
 	v_grant public.qorpera_app_secret_grants%rowtype;
 	v_revoked_row record;
 	v_issuer_user_id uuid;
-	v_refresh_user_id uuid;
 	v_target_env text;
 	v_clean_env jsonb;
 	v_entry record;
@@ -424,7 +535,6 @@ begin
 				if v_issuer_user_id is null then
 					raise exception 'No owner or administrator available to authorize app secret grant' using errcode = '42501';
 				end if;
-				v_refresh_user_id := coalesce(v_refresh_user_id, v_issuer_user_id);
 
 				foreach v_target_env in array array['dev', 'prod'] loop
 					select app_grant.* into v_grant
@@ -442,10 +552,11 @@ begin
 							'runtime', v_target_env, v_issuer_user_id, true
 						) returning * into v_grant;
 						insert into public.qorpera_cloud_secret_audit_events (
-							profile_id, environment_id, secret_id, secret_version, grant_id, event_type, actor_user_id, connector_id
+							profile_id, environment_id, secret_id, secret_version, grant_id, event_type, actor_user_id, connector_id, operation_id
 						) values (
 							v_secret.profile_id, v_secret.environment_id, v_secret.id, v_secret.current_version, v_grant.id,
-							'app_secret_grant_issued', v_issuer_user_id, v_secret.connector_id
+							'app_secret_agent_grant_issued', null, v_secret.connector_id,
+							case when p_session_id is not null then 'surface_session_grant' else 'agent_grant' end
 						);
 						v_changed := true;
 						if not (upper(v_secret.secret_name) = any(v_granted_names)) then
@@ -459,7 +570,7 @@ begin
 		if cardinality(v_revoke_names) > 0 then
 			for v_revoked_row in
 				select app_grant.id as grant_id, app_grant.profile_id, app_grant.environment_id,
-					app_grant.secret_id, secret.secret_name, secret.current_version, secret.connector_id
+					app_grant.secret_id, app_grant.issued_by_agent, secret.secret_name, secret.current_version, secret.connector_id
 				from public.qorpera_app_secret_grants as app_grant
 				join public.qorpera_cloud_secrets as secret on secret.id = app_grant.secret_id
 				where app_grant.profile_id = p_profile_id
@@ -470,16 +581,20 @@ begin
 				order by app_grant.id
 				for update of app_grant
 			loop
+				if not v_revoked_row.issued_by_agent then
+					raise exception 'Agents cannot revoke app secret grants issued by a member' using errcode = '42501';
+				end if;
 				update public.qorpera_app_secret_grants
 				set status = 'revoked', revoked_at = statement_timestamp(), revoked_by_user_id = null
 				where id = v_revoked_row.grant_id and status = 'active';
 				if found then
 					insert into public.qorpera_cloud_secret_audit_events (
-						profile_id, environment_id, secret_id, secret_version, grant_id, event_type, connector_id
+						profile_id, environment_id, secret_id, secret_version, grant_id, event_type, actor_user_id, connector_id, operation_id
 					) values (
 						v_revoked_row.profile_id, v_revoked_row.environment_id, v_revoked_row.secret_id,
-						v_revoked_row.current_version, v_revoked_row.grant_id, 'app_secret_grant_revoked',
-						v_revoked_row.connector_id
+						v_revoked_row.current_version, v_revoked_row.grant_id, 'app_secret_agent_grant_revoked', null,
+						v_revoked_row.connector_id,
+						case when p_session_id is not null then 'surface_session_revoke' else 'agent_revoke' end
 					);
 					v_changed := true;
 					if not (upper(v_revoked_row.secret_name) = any(v_revoked_names)) then
@@ -554,7 +669,7 @@ begin
 		end if;
 
 		if v_changed and coalesce(p_redeploy, true) then
-			v_refresh := public.qorpera_surface_trigger_runtime_refresh(v_surface.id, v_refresh_user_id);
+			v_refresh := public.qorpera_surface_trigger_runtime_refresh(v_surface.id, null);
 		end if;
 	else
 		if v_surface.site_id is not null then

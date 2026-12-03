@@ -41,10 +41,14 @@ declare
 	v_lease_token uuid := '14440000-0000-4000-8000-0000000000aa';
 	v_res jsonb;
 	v_grants jsonb;
+	v_claimed jsonb;
+	v_pub jsonb;
 	v_auth_1 jsonb;
 	v_auth_2 jsonb;
 	v_err text;
 	v_audit_count integer;
+	v_unpub_rows integer;
+	v_pub_job_count integer;
 begin
 	perform pg_temp.aasg_assert(
 		has_function_privilege(
@@ -189,16 +193,24 @@ begin
 		and jsonb_array_length(v_res -> 'grants') = 4
 		and v_res -> 'runtimeEnvConfig' ->> 'REFRESH_MS' = '10000'
 		and v_res ->> 'linkedDatabaseName' = 'ops_metrics'
-		and (v_res ->> 'redeployQueued')::boolean = true
+		and (v_res ->> 'redeployQueued')::boolean = false
 		and position('qops_secret_1444_value' in v_res::text) = 0,
-		'configure auto-provisions site, grants dev+prod, sets env/db, queues redeploy: ' || v_res::text
+		'configure auto-provisions site, grants dev+prod, sets env/db, does not publish never-published surface: ' || v_res::text
 	);
 
 	reset role;
+	select count(*)::integer into v_pub_job_count
+	from public.qorpera_surface_jobs
+	where surface_id = v_surface_app and kind = 'publish_surface';
+	perform pg_temp.aasg_assert(v_pub_job_count = 0, 'never-published surface gets 0 publish_surface jobs, got ' || v_pub_job_count);
+
 	select count(*)::integer into v_audit_count
 	from public.qorpera_cloud_secret_audit_events
-	where profile_id = v_company and event_type = 'app_secret_grant_issued';
-	perform pg_temp.aasg_assert(v_audit_count = 4, 'all 4 dev+prod grants audited, got ' || v_audit_count);
+	where profile_id = v_company
+		and event_type = 'app_secret_agent_grant_issued'
+		and actor_user_id is null
+		and operation_id = 'agent_grant';
+	perform pg_temp.aasg_assert(v_audit_count = 4, 'all 4 dev+prod agent grants audited with null actor_user_id, got ' || v_audit_count);
 
 	perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
 	set local role service_role;
@@ -280,14 +292,111 @@ begin
 		'ready preview reset to composing after runtime config update'
 	);
 
+	select count(*)::integer into v_audit_count
+	from public.qorpera_cloud_secret_audit_events
+	where profile_id = v_company
+		and event_type = 'app_secret_agent_grant_revoked'
+		and actor_user_id is null
+		and operation_id = 'surface_session_revoke';
+	perform pg_temp.aasg_assert(v_audit_count = 2, 'both agent revokes audited with null actor_user_id, got ' || v_audit_count);
+
+	perform pg_temp.aasg_as(v_owner);
+	set local role authenticated;
+	perform public.qorpera_grant_app_secret(v_company, v_secret_token, v_site_id, 'runtime', 'prod');
+	reset role;
+
+	perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
+	set local role service_role;
+	v_err := null;
+	begin
+		perform public.qorpera_native_surface_configure_runtime(
+			v_company, v_surface_app, null, null, null, 'configure',
+			null, array['OPS_GATEWAY_TOKEN']
+		);
+	exception when others then v_err := sqlstate; end;
+	reset role;
+	perform pg_temp.aasg_assert(v_err = '42501', 'agent refused from revoking human-issued app secret grant');
+
+	perform pg_temp.aasg_assert(
+		exists (
+			select 1 from public.qorpera_app_secret_grants
+			where site_id = v_site_id and secret_id = v_secret_token and status = 'active' and issued_by_agent = false
+		),
+		'human-issued app secret grant remains active after refused agent revoke'
+	);
+
+	update public.qorpera_surfaces
+	set auto_publish = false,
+		published_head_sha = repeat('a', 40),
+		live_head_sha = repeat('b', 40),
+		unpublished_change_count = 2
+	where id = v_surface_app;
+
+	insert into public.qorpera_surface_changes(
+		profile_id, surface_id, session_id, seq, title, summary, kind, status,
+		parent_sha, head_sha, landed_main_before, landed_main_after, resolved_at, published_at
+	) values
+		(v_company, v_surface_app, v_session_id, 1, 'Unpublished 1', 'Pending change 1', 'git_range', 'merged',
+			repeat('a', 40), repeat('d', 40), repeat('a', 40), repeat('d', 40), clock_timestamp(), null),
+		(v_company, v_surface_app, v_session_id, 2, 'Unpublished 2', 'Pending change 2', 'git_range', 'merged',
+			repeat('d', 40), repeat('b', 40), repeat('d', 40), repeat('b', 40), clock_timestamp(), null);
+
+	perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
+	set local role service_role;
+	v_res := public.qorpera_native_surface_configure_runtime(
+		v_company, v_surface_app, null, null, null, 'configure',
+		null, null, '{"LOG_LEVEL":"warn"}'::jsonb, null, false, true
+	);
+	perform pg_temp.aasg_assert(
+		(v_res ->> 'redeployQueued')::boolean = true,
+		'published surface queues pinned redeploy on runtime config change: ' || v_res::text
+	);
+
+	v_claimed := public.qorpera_surface_claim_pending_jobs_for_lane(16, 'code_repo');
+	select elem into v_pub
+	from jsonb_array_elements(v_claimed -> 'publishes') as elem
+	where (elem ->> 'surfaceId')::uuid = v_surface_app
+	limit 1;
+	perform pg_temp.aasg_assert(
+		v_pub is not null
+		and v_pub ->> 'liveHeadSha' = repeat('a', 40)
+		and v_pub -> 'payload' ->> 'pinnedHeadSha' = repeat('a', 40)
+		and v_pub -> 'payload' -> 'includedChangeIds' = '[]'::jsonb,
+		'claimed runtime redeploy pins published_head_sha and includes zero unpublished changes: ' || coalesce(v_pub::text, 'null')
+	);
+
+	perform public.qorpera_surface_complete_publish(
+		(v_pub ->> 'jobId')::uuid, 'published', repeat('a', 40), null, (v_pub ->> 'leaseToken')::uuid
+	);
+	reset role;
+
+	select count(*)::integer into v_unpub_rows
+	from public.qorpera_surface_changes
+	where surface_id = v_surface_app and status = 'merged' and published_at is null;
+	perform pg_temp.aasg_assert(
+		(select published_head_sha from public.qorpera_surfaces where id = v_surface_app) = repeat('a', 40)
+		and (select live_head_sha from public.qorpera_surfaces where id = v_surface_app) = repeat('b', 40)
+		and (select unpublished_change_count from public.qorpera_surfaces where id = v_surface_app) = 2
+		and (select publish_status from public.qorpera_surfaces where id = v_surface_app) = 'idle'
+		and v_unpub_rows = 2,
+		'pinned runtime redeploy preserves published_head_sha and unpublished changes'
+	);
+
 	perform pg_temp.aasg_as(v_owner);
 	set local role authenticated;
 	v_grants := public.qorpera_list_app_secrets(v_company, v_site_id);
 	reset role;
 	perform pg_temp.aasg_assert(
-		jsonb_array_length(v_grants) = 2
-		and (v_grants -> 0 ->> 'issuedByAgent')::boolean = true,
-		'qorpera_list_app_secrets exposes issuedByAgent: ' || v_grants::text
+		jsonb_array_length(v_grants) = 3
+		and exists (
+			select 1 from jsonb_array_elements(v_grants) as g
+			where g ->> 'name' = 'OPS_GATEWAY_URL' and (g ->> 'issuedByAgent')::boolean = true
+		)
+		and exists (
+			select 1 from jsonb_array_elements(v_grants) as g
+			where g ->> 'name' = 'OPS_GATEWAY_TOKEN' and (g ->> 'issuedByAgent')::boolean = false
+		),
+		'qorpera_list_app_secrets distinguishes agent-issued and member-issued grants: ' || v_grants::text
 	);
 
 	perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
@@ -316,10 +425,12 @@ begin
 	execute 'reset session authorization';
 
 	perform pg_temp.aasg_assert(
-		jsonb_array_length(v_auth_1 -> 'secrets') = 1
-		and v_auth_1 -> 'secrets' -> 0 ->> 'name' = 'OPS_GATEWAY_URL'
-		and jsonb_array_length(v_auth_2 -> 'secrets') = 1
-		and v_auth_2 -> 'secrets' -> 0 ->> 'name' = 'OPS_GATEWAY_URL'
+		jsonb_array_length(v_auth_1 -> 'secrets') = 2
+		and v_auth_1 -> 'secrets' -> 0 ->> 'name' = 'OPS_GATEWAY_TOKEN'
+		and v_auth_1 -> 'secrets' -> 1 ->> 'name' = 'OPS_GATEWAY_URL'
+		and jsonb_array_length(v_auth_2 -> 'secrets') = 2
+		and v_auth_2 -> 'secrets' -> 0 ->> 'name' = 'OPS_GATEWAY_TOKEN'
+		and v_auth_2 -> 'secrets' -> 1 ->> 'name' = 'OPS_GATEWAY_URL'
 		and v_err = '42501',
 		'multi-executor authorize_app_secrets succeeds on both enabled executors and refuses disabled executor'
 	);
