@@ -1619,7 +1619,7 @@ describe("unified agents, the retired Members surface, and Thetaband orchestrati
 
 		view.el.querySelector<HTMLButtonElement>('[data-act="studio-tab"][data-tab="voice"]')!.click();
 		expect(view.el.querySelector('[data-file="identity/voice.md"]')?.textContent).toContain(
-			"Vi siger / Vi siger aldrig",
+			"Thetaband Voice & Positioning",
 		);
 
 		const panelToggle = view.el.querySelector<HTMLButtonElement>(":scope > .surface-panel-toggle");
