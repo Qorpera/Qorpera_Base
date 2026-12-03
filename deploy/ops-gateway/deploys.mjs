@@ -456,7 +456,7 @@ async function defaultSyncEdgeFunctions(ef, { repoMirrorDir, commitSha, names, e
 		'mkdir -p "$functions_dir" "$stage_root" "$backup_root"',
 		'tar -xf - --strip-components=2 -C "$stage_root"',
 		`for n in ${quotedNames}; do test -d "$stage_root/$n"; done`,
-		`for n in ${quotedNames}; do touched+=("$n"); if [ -e "$functions_dir/$n" ]; then mv "$functions_dir/$n" "$backup_root/$n"; fi; mv "$stage_root/$n" "$functions_dir/$n"; done`,
+		`for n in ${quotedNames}; do if [ -e "$functions_dir/$n" ]; then mv "$functions_dir/$n" "$backup_root/$n"; touched+=("$n"); mv "$stage_root/$n" "$functions_dir/$n"; else mv "$stage_root/$n" "$functions_dir/$n"; touched+=("$n"); fi; done`,
 		"committed=1",
 	].join("\n");
 	await execNodeSsh(ef, ["sudo", "-n", "bash", "-c", remoteScript], { env, input: archiveBuf, timeoutMs: 120_000 });
