@@ -2016,6 +2016,7 @@ export class SurfaceCodeHostWorker {
 			const directLoginGeneration = registered.deploymentState === "live" ? randomUUID() : undefined;
 			const resolvedRuntime = await resolveAppRuntimeEnv({
 				baseEnvSpec: envSpec,
+				companyId: input.profileId,
 				siteId: registered.siteId,
 				environmentId: input.environmentId,
 				deploymentId,
