@@ -3866,7 +3866,7 @@ button.workbench-repo-chip:hover { background: var(--hover); border-color: var(-
 .workbench-sync-line { flex: none; padding: 6px 14px; border-bottom: 1px solid var(--border); background: var(--bg); }
 .workbench-sync-line[hidden] { display: none; }
 .gh-sync-piece-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: 13px; color: var(--text-muted); }
-.gh-sync-piece-line > .icon { flex: none; width: 14px; height: 14px; }
+.gh-sync-piece-line > .gh-sync-logo { flex: none; width: 14px; height: 14px; color: var(--text); }
 .gh-sync-piece-label { font-weight: 600; color: var(--text); }
 .gh-sync-piece-state { display: inline-flex; align-items: center; gap: 6px; }
 .gh-sync-piece-line.is-on .gh-sync-piece-state { color: #1f6b12; font-weight: 600; }
