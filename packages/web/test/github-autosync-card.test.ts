@@ -233,6 +233,16 @@ describe("a piece's line", () => {
 		expect(source.turnOn).toHaveBeenCalledWith("Qorpera/Qorpera_Website");
 		expect(gitHubAutosyncPieceLine(source, "55555555-5555-4555-8555-555555555555")).toBeNull();
 	});
+	it("shows GitHub's own logo, as the card's head and its working line do", () => {
+		const logo = (root: Element | null | undefined) => root?.querySelector(".gh-sync-logo path")?.getAttribute("d");
+		const octocat = /^M12 1\.5a10\.7 10\.7 0 0 0-3\.38 20\.85/;
+		const source = watch(status([repo({ state: "on" })]));
+		expect(logo(gitHubAutosyncPieceLine(source, WEB_APP))).toMatch(octocat);
+		expect(gitHubAutosyncPieceLine(source, WEB_APP)?.querySelector(".icon")).toBeNull();
+		expect(logo(card(source).querySelector(".gh-sync-head .gh-sync-mark"))).toMatch(octocat);
+		const working = card(watch(status([repo({ state: "installing" })])));
+		expect(logo(working.querySelector(".gh-sync-wire"))).toMatch(octocat);
+	});
 });
 
 describe("the company's auto-sync watch", () => {

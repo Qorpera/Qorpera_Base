@@ -5,7 +5,7 @@ import {
 	type GitHubAutosyncStatus,
 	gitHubAutosyncCardState,
 } from "../cloud/github-autosync.ts";
-import { fmtTime, h, icon, replace } from "./dom.ts";
+import { fmtTime, h, replace } from "./dom.ts";
 import type { InteractionCardContext, InteractionCardItem } from "./interaction-card.ts";
 import { t } from "./preferences.ts";
 import { surfaceFigure, surfaceFigureFromIcon } from "./surface-figure.ts";
@@ -20,27 +20,23 @@ export interface GitHubAutosyncCardWatch {
 	connect(): Promise<void>;
 }
 
-const GITHUB_PATHS = [
-	"M8.2 5a2.2 2.2 0 1 1-4.4 0 2.2 2.2 0 0 1 4.4 0Z",
-	"M8.2 19a2.2 2.2 0 1 1-4.4 0 2.2 2.2 0 0 1 4.4 0Z",
-	"M20.2 8a2.2 2.2 0 1 1-4.4 0 2.2 2.2 0 0 1 4.4 0Z",
-	"M6 7.2v9.6M18 10.2c0 4-5 4-10 7.5",
-];
+const GITHUB_LOGO =
+	"M12 1.5a10.7 10.7 0 0 0-3.38 20.85c.54.1.73-.23.73-.52v-2.08c-3 .65-3.63-1.27-3.63-1.27-.49-1.25-1.2-1.58-1.2-1.58-.98-.67.08-.66.08-.66 1.08.08 1.65 1.11 1.65 1.11.96 1.65 2.52 1.17 3.14.9.1-.7.38-1.17.68-1.44-2.39-.27-4.9-1.2-4.9-5.29 0-1.17.41-2.13 1.1-2.88-.11-.27-.48-1.36.1-2.84 0 0 .9-.29 2.94 1.1A10.2 10.2 0 0 1 12 6.54c.91 0 1.82.12 2.68.36 2.04-1.39 2.93-1.1 2.93-1.1.59 1.48.22 2.57.11 2.84.69.75 1.1 1.71 1.1 2.88 0 4.1-2.52 5.01-4.92 5.28.39.34.73 1 .73 2.02v3c0 .29.2.63.74.52A10.7 10.7 0 0 0 12 1.5Z";
 
-export function gitHubMark(): HTMLElement {
+export function gitHubLogo(): SVGSVGElement {
 	const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
 	svg.setAttribute("viewBox", "0 0 24 24");
-	svg.setAttribute("fill", "none");
-	svg.setAttribute("stroke", "currentColor");
-	svg.setAttribute("stroke-width", "2");
-	svg.setAttribute("stroke-linecap", "round");
+	svg.setAttribute("fill", "currentColor");
 	svg.setAttribute("aria-hidden", "true");
-	for (const d of GITHUB_PATHS) {
-		const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
-		path.setAttribute("d", d);
-		svg.append(path);
-	}
-	return h("span", { class: "gh-sync-mark", "aria-hidden": "true" }, svg);
+	svg.setAttribute("class", "gh-sync-logo");
+	const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+	path.setAttribute("d", GITHUB_LOGO);
+	svg.append(path);
+	return svg;
+}
+
+export function gitHubMark(): HTMLElement {
+	return h("span", { class: "gh-sync-mark", "aria-hidden": "true" }, gitHubLogo());
 }
 
 function pieceFigure(piece: GitHubAutosyncPiece | undefined, working = false): HTMLElement {
@@ -341,7 +337,7 @@ export function gitHubAutosyncPieceLine(watch: GitHubAutosyncCardWatch, surfaceI
 	return h(
 		"div",
 		{ class: `gh-sync-piece-line is-${repo.state}`, dataset: { github: repo.github } },
-		icon("reload"),
+		gitHubLogo(),
 		h("span", { class: "gh-sync-piece-label" }, t("Syncs from GitHub")),
 		h(
 			"span",
