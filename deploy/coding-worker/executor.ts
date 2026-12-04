@@ -594,9 +594,9 @@ export function codeHostRequestsOf(parts: {
 	control: CodeHostRequestsOptions["control"]; hosts: Pick<CodeHostJobs, "run">; records: CodeHostRequestsOptions["records"];
 	sites?: CodeHostRequestsOptions["sites"];
 	bundles: CodeBundleStore | undefined; transports: CodeImportTransports; owner: string; machineIdSha256: string;
-	credentials?: CodingRepositoryCredentials | null; journalRoot?: string;
+	credentials?: CodingRepositoryCredentials | null; gitScratchRoot?: string;
 }): CodeHostRequests {
-	const { control, hosts, records, sites, bundles, transports, owner, machineIdSha256, credentials, journalRoot } = parts;
+	const { control, hosts, records, sites, bundles, transports, owner, machineIdSha256, credentials, gitScratchRoot } = parts;
 	return new CodeHostRequests({
 		control, hosts, records, ...(sites ? { sites } : {}), owner, machineIdSha256,
 		jobs: {
@@ -612,8 +612,8 @@ export function codeHostRequestsOf(parts: {
 			control, hosts, bundles, imports: bundles, transports, fetch: fetchGitHubImport, jobs: CODE_HOST_IMPORT_JOBS, owner,
 			machineIdSha256, report: logCodeRecord,
 		}) } : {}),
-		...(credentials && journalRoot ? { githubSync: new CodeGitHubSync({
-			hosts, credentials, journalRoot, report: logCodeRecord,
+		...(credentials && gitScratchRoot ? { githubSync: new CodeGitHubSync({
+			hosts, credentials, scratchRoot: gitScratchRoot, report: logCodeRecord,
 		}) } : {}),
 		report: logCodeRecord,
 	});
@@ -742,7 +742,9 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 		transports: codeImportTransports(config.broker ? { origin: config.broker.origin,
 			executorToken: await credential(config.broker.executorTokenCredential), executorOwner: config.owner } : null),
 		owner: config.owner, machineIdSha256,
-		credentials: brokered, journalRoot,
+		// WHY: GitHub sync's scratch repositories go on the node's own disk, not the NAS. PrivateTmp gives the unit a private
+		// /var/tmp there (writable under ProtectSystem=strict, removed when it stops); /tmp may be a tmpfs, held in memory.
+		credentials: brokered, gitScratchRoot: "/var/tmp",
 	}) : undefined;
 	// WHY: Enable Realtime wake on all coding-worker nodes (not just nodes with memberScreens) using publishableKey when configured or serviceRoleKey otherwise.
 	const wakeKey =
