@@ -127,6 +127,10 @@ export function createCodingBrokerGitRunner(options: CodingGitSandboxOptions = {
 						"--nproc=512",
 						"--",
 						"/usr/bin/git",
+						// WHY: pack-objects starts a thread per CPU, each reserving a stack and a malloc arena; on a 32-CPU node
+						// that is past --as and `git bundle create` dies "unable to create thread" (Stifteren pull, 4 Dec).
+						"-c",
+						"pack.threads=2",
 						...args,
 					],
 					{
