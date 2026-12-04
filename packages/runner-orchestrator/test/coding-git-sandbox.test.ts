@@ -134,7 +134,7 @@ describe("mandatory coding Git parser containment", () => {
 				.trim()
 				.split("\n");
 			expect(outside).not.toMatch(/^Max processes\s+512\s/);
-			expect(inside).toBe("/usr/bin/prlimit --nproc=512 -- /usr/bin/git --version");
+			expect(inside).toBe("/usr/bin/prlimit --nproc=512 -- /usr/bin/git -c pack.threads=2 --version");
 			const limits = "!grep '^Max processes' /proc/self/limits";
 			expect(
 				await createCodingBrokerGitRunner(sandbox)({
@@ -144,6 +144,18 @@ describe("mandatory coding Git parser containment", () => {
 			).toMatch(/^Max processes\s+512\s+512\s/);
 		},
 	);
+	it.runIf(linux)("caps Git's pack threads, so a many-CPU host stays inside the address-space limit", async () => {
+		const command = await fixture();
+		const run = (args: string[]) => createCodingBrokerGitRunner(sandbox)({ ...command, args });
+		expect(await run(["config", "--get", "pack.threads"])).toBe("2\n");
+		await run(["init", "--quiet", "-b", "main"]);
+		await writeFile(join(command.cwd, "x"), "x\n");
+		await run(["add", "x"]);
+		await run(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "--quiet", "-m", "x"]);
+		const head = (await run(["rev-parse", "HEAD"])).trim();
+		await run(["bundle", "create", "--quiet", join(command.scratchRoot, "b.bundle"), "main"]);
+		expect(await run(["bundle", "list-heads", join(command.scratchRoot, "b.bundle")])).toContain(head);
+	});
 	it.runIf(linux)("streams stdin and stdout if asked, up to the caller's limit, and keeps the default's", async () => {
 		const command = await fixture();
 		const run = createCodingBrokerGitRunner(sandbox);
