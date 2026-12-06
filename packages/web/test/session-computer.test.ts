@@ -1,6 +1,9 @@
 // @vitest-environment jsdom
 
-import type { MemberSessionComputer } from "@qorpera/cloud-client/cloud-member-company-computer";
+import {
+	type MemberSessionComputer,
+	MemberSessionComputersFull,
+} from "@qorpera/cloud-client/cloud-member-company-computer";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DesktopHoldLedger } from "../src/app/views/desktop-holds.ts";
 import {
@@ -71,6 +74,65 @@ describe("a session computer's window (20260930961000)", () => {
 		view.refresh();
 		view.dispose();
 		expect(ledger.hasReader(sessionComputerKey(id(40)))).toBe(false);
+	});
+
+	it("says the cap when a wake of the session's machine is refused for it, in English and Danish", async () => {
+		const asleep: MemberSessionComputer = {
+			surfaceSessionId: id(40),
+			target: "live",
+			staffAgentId: id(30),
+			machines: {
+				canWake: true,
+				canTakeOver: true,
+				machines: [
+					{
+						machineId: id(20),
+						name: "brooks-app-try",
+						purpose: "Try it.",
+						state: "stopped",
+						lifetime: "task",
+						desktopCapable: true,
+						startedByAgent: true,
+						screenUsedAt: null,
+						screenAgentName: null,
+						waitingFor: null,
+						control: null,
+						epoch: 0,
+						others: [],
+						generation: 0,
+						memberSleepSeconds: null,
+						surfaceSessionId: id(40),
+					},
+				],
+			},
+		};
+		const computer = {
+			canRequestWake: true,
+			sessionComputer: vi.fn(async () => asleep),
+			wakeMachine: vi.fn(async () => {
+				throw new MemberSessionComputersFull();
+			}),
+		} as unknown as WebCompanyComputer;
+		for (const [language, words] of [
+			["en", "This company already has 3 test computers. Stop one in another session first."],
+			["da", "Firmaet har allerede 3 testcomputere. Stop en i en anden session først."],
+		] as const) {
+			if (language === "da") localStorage.setItem("qorpera.web.language", "da");
+			else localStorage.removeItem("qorpera.web.language");
+			const view = mountSessionComputer({ computer, sessionId: id(40), agent, target: () => "live" });
+			document.body.append(view.el);
+			const wake = await vi.waitFor(() => {
+				const button = [...view.el.querySelectorAll<HTMLButtonElement>("button.computer-retry")].find(
+					(one) => !one.hidden && one.textContent === (language === "da" ? "Væk den" : "Wake it"),
+				);
+				if (!button) throw new Error("no Wake it yet");
+				return button;
+			});
+			wake.click();
+			await vi.waitFor(() => expect(view.el.textContent).toContain(words));
+			view.dispose();
+		}
+		localStorage.removeItem("qorpera.web.language");
 	});
 
 	it("starts the session's machine for the window's Start one, in the panel's own answer", async () => {

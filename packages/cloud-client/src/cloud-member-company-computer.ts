@@ -152,6 +152,12 @@ export interface MemberDesktopHandBack {
 	seat: number | null;
 }
 
+export class MemberSessionComputersFull extends Error {
+	constructor() {
+		super("SESSION_COMPUTERS_FULL");
+	}
+}
+
 function field(value: unknown, error: string): Record<string, unknown> {
 	if (!isRecord(value)) throw new Error(error);
 	return value;
@@ -224,7 +230,10 @@ export class CloudMemberCompanyComputerClient {
 				};
 				const response = await this.#fetch(`${this.#origin}/rest/v1/rpc/${method}`, request);
 				if (response.status !== 200) {
-					void response.body?.cancel().catch(() => undefined);
+					const refused = await readBoundedCloudResponse(response, 4096, deadline)
+						.then((bytes) => (JSON.parse(new TextDecoder().decode(bytes)) as { message?: unknown }).message)
+						.catch(() => undefined);
+					if (refused === "SESSION_COMPUTERS_FULL") throw new MemberSessionComputersFull();
 					throw new Error("Company Computer access is unavailable");
 				}
 				const data = JSON.parse(

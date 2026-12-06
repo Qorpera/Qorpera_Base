@@ -104,31 +104,43 @@ impl WsLimiter {
     }
 
     pub fn try_acquire_from(&self, deployment_id: &str, client_ip: &str, source: Option<&str>) -> Option<WsPermit> {
+        let refused = match self.acquire_counted(deployment_id, client_ip, source) {
+            Ok(permit) => return Some(permit),
+            Err(refused) => refused,
+        };
+        if let (Some(full), Some(s)) = (refused, source) {
+            eprintln!("qorpera-web-router: shared-source websocket limit {full} key={client_ip} source={s}");
+        }
+        None
+    }
+
+    fn acquire_counted(
+        &self,
+        deployment_id: &str,
+        client_ip: &str,
+        source: Option<&str>,
+    ) -> Result<WsPermit, Option<&'static str>> {
         // WHY: Enforce per-deployment and per-IP caps atop the global semaphore so one tenant or client cannot starve others.
-        let global_permit = Arc::clone(&self.global).try_acquire_owned().ok()?;
-        let mut guard = self.counts.lock().ok()?;
+        let global_permit = Arc::clone(&self.global).try_acquire_owned().map_err(|_| Some("global"))?;
+        let mut guard = self.counts.lock().map_err(|_| None)?;
         let dep_cur = guard.by_deployment.get(deployment_id).copied().unwrap_or(0);
         let ip_cur = guard.by_ip.get(client_ip).copied().unwrap_or(0);
         let source_cur = source.map_or(0, |s| guard.by_source.get(s).copied().unwrap_or(0));
-        if dep_cur >= self.per_deployment_limit || ip_cur >= self.per_ip_limit || source_cur >= self.per_source_limit {
-            if let Some(s) = source {
-                let full = if source_cur >= self.per_source_limit {
-                    "source total"
-                } else if ip_cur >= self.per_ip_limit {
-                    "per host"
-                } else {
-                    "per deployment"
-                };
-                eprintln!("qorpera-web-router: shared-source websocket limit {full} key={client_ip} source={s}");
-            }
-            return None;
+        if source_cur >= self.per_source_limit {
+            return Err(Some("source total"));
+        }
+        if ip_cur >= self.per_ip_limit {
+            return Err(Some("per host"));
+        }
+        if dep_cur >= self.per_deployment_limit {
+            return Err(Some("per deployment"));
         }
         guard.by_deployment.insert(deployment_id.to_string(), dep_cur + 1);
         guard.by_ip.insert(client_ip.to_string(), ip_cur + 1);
         if let Some(s) = source {
             guard.by_source.insert(s.to_string(), source_cur + 1);
         }
-        Some(WsPermit {
+        Ok(WsPermit {
             _global: global_permit,
             counts: Arc::clone(&self.counts),
             deployment_id: deployment_id.to_string(),

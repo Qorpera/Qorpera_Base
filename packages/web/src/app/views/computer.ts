@@ -1,8 +1,9 @@
-import type {
-	MemberAgentComputerRefusal,
-	MemberAgentComputerStart,
-	MemberAgentMachine,
-	MemberAgentMachines,
+import {
+	type MemberAgentComputerRefusal,
+	type MemberAgentComputerStart,
+	type MemberAgentMachine,
+	type MemberAgentMachines,
+	MemberSessionComputersFull,
 } from "@qorpera/cloud-client/cloud-member-company-computer";
 import { withAbortScopes } from "../../cloud/abort-scope.ts";
 import type { WebCompanyComputer } from "../../cloud/computer.ts";
@@ -565,6 +566,7 @@ export class ComputerPanel {
 	#waking = false;
 	/** A wake of this page's that failed, for the machine named: the asleep state says so, with Try again. */
 	#wakeFailed: string | undefined;
+	#wakeFull = false;
 	/** The member's click that opened (or showed again) the window: the list reads begun before it, and when. The first
 	 * read begun after it decides what starts (OPEN_STARTS). */
 	#ask: { readonly before: number; readonly at: number } | undefined;
@@ -2720,14 +2722,16 @@ export class ComputerPanel {
 		this.#startEnded = undefined;
 		this.#startAnswered = undefined;
 		this.#wakeFailed = undefined;
+		this.#wakeFull = false;
 		this.#waking = true;
 		this.#show("starting");
 		try {
 			await computer.wakeMachine(machineId, signal);
-		} catch {
+		} catch (error) {
 			if (!signal.aborted && this.#wantOn?.machineId === machineId) {
 				this.#wantOn = undefined;
 				this.#wakeFailed = machineId;
+				this.#wakeFull = error instanceof MemberSessionComputersFull;
 				// A choice that waited for it: said, with Try again (which wakes it again, with the same open).
 				if (this.#choice?.machineId === machineId && !this.#choice.sent)
 					this.#endChoice("said", failedOpenWords(), true);
@@ -2818,7 +2822,15 @@ export class ComputerPanel {
 									: shown === "asleep"
 										? this.#listed?.canWake
 											? this.#wakeFailed !== undefined && this.#wakeFailed === this.#machineId
-												? [t("The computer could not be started. Try again."), null, t("Try again")]
+												? this.#wakeFull
+													? [
+															t(
+																"This company already has 3 test computers. Stop one in another session first.",
+															),
+															null,
+															t("Try again"),
+														]
+													: [t("The computer could not be started. Try again."), null, t("Try again")]
 												: [t("The computer is asleep."), null, this.#waking ? null : t("Wake it")]
 											: [t("The computer is asleep."), t("Someone with edit access can wake it."), null]
 										: shown === "starting"

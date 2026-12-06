@@ -620,6 +620,20 @@ do $$ begin execute pg_temp.session_desktop_machine_patched(
 	]); end $$;
 
 do $$ begin execute pg_temp.session_desktop_machine_patched(
+	'public.qorpera_claude_worker_on_home(public.qorpera_company_machines,uuid,uuid)'::regprocedure,
+	array[$old$	select coalesce(p_machine.started_by_staff_agent_id = p_staff_agent_id$old$,
+	$new$	select not exists (select 1 from public.qorpera_surface_session_computers as link where link.machine_id = p_machine.id)
+		and coalesce(p_machine.started_by_staff_agent_id = p_staff_agent_id$new$
+	]); end $$;
+
+do $$ begin execute pg_temp.session_desktop_machine_patched(
+	'public.qorpera_folder_home_shared(public.qorpera_company_machines,uuid,uuid,uuid)'::regprocedure,
+	array[$old$	select coalesce(p_machine.started_by_staff_agent_id = p_staff_agent_id$old$,
+	$new$	select not exists (select 1 from public.qorpera_surface_session_computers as link where link.machine_id = p_machine.id)
+		and coalesce(p_machine.started_by_staff_agent_id = p_staff_agent_id$new$
+	]); end $$;
+
+do $$ begin execute pg_temp.session_desktop_machine_patched(
 	'public.qorpera_company_machine_takeable(public.qorpera_company_machines,jsonb,jsonb,text)'::regprocedure,
 	array[$old$and p_machine.removed_at is null and p_machine.desired_state <> 'deleted' and p_machine.lifetime = 'task'$old$,
 	$new$and p_machine.removed_at is null and p_machine.desired_state <> 'deleted' and p_machine.lifetime = 'task'

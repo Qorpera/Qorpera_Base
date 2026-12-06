@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { CloudMemberCompanyComputerClient } from "../src/cloud-member-company-computer.ts";
+import { CloudMemberCompanyComputerClient, MemberSessionComputersFull } from "../src/cloud-member-company-computer.ts";
 
 const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
 function fixture() {
@@ -471,6 +471,20 @@ describe("member Company Computer transport", () => {
 		const calls = f.fetch.mock.calls.length;
 		await expect(f.client.startAgentComputer("agent", signal)).rejects.toThrow();
 		expect(f.fetch.mock.calls.length).toBe(calls);
+	});
+	it("tells a wake refused at the session computers' cap apart from any other failure (20260930961000)", async () => {
+		const f = fixture(),
+			signal = new AbortController().signal;
+		f.fetch.mockResolvedValueOnce(
+			Response.json({ code: "55000", message: "SESSION_COMPUTERS_FULL" }, { status: 400 }),
+		);
+		await expect(f.client.wakeMachine(id(20), signal)).rejects.toBeInstanceOf(MemberSessionComputersFull);
+		f.fetch.mockResolvedValueOnce(
+			Response.json({ code: "55000", message: "Machine is being deleted" }, { status: 400 }),
+		);
+		const other = await f.client.wakeMachine(id(20), signal).catch((error: unknown) => error);
+		expect(other).not.toBeInstanceOf(MemberSessionComputersFull);
+		expect(other).toBeInstanceOf(Error);
 	});
 	it("starts, reads and stops an interface session's computer (20260930961000), the closed answers only", async () => {
 		const f = fixture(),

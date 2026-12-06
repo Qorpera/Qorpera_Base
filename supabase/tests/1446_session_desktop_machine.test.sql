@@ -691,3 +691,51 @@ begin
 exception when raise_exception then
 	if sqlerrm <> 'sc-rollback' then raise; end if;
 end $$;
+
+create function pg_temp.sc_worker_for(p_machine uuid) returns jsonb language sql as $$
+	select jsonb_build_object(
+		'machineFor', (public.qorpera_claude_worker_machine_for(jsonb_populate_record(null::public.qorpera_runtime_workers,
+			jsonb_build_object('profile_id', machine.profile_id, 'staff_agent_id', machine.started_by_staff_agent_id,
+				'requested_by_user_id', machine.requested_by_user_id, 'harness', 'claude-code', 'access', 'write',
+				'harness_default', true)))).id,
+		'onHome', public.qorpera_claude_worker_on_home(machine, machine.started_by_staff_agent_id, machine.requested_by_user_id),
+		'homeShared', public.qorpera_folder_home_shared(machine, machine.started_by_staff_agent_id, machine.requested_by_user_id,
+			null))
+	from public.qorpera_company_machines as machine where machine.id = p_machine
+$$;
+
+do $$
+declare v_machine uuid := (pg_temp.sc_link('5c1')).machine_id; v jsonb;
+begin
+	set local session_replication_role = replica;
+	update public.qorpera_company_machines set desired_state = 'stopped' where id = v_machine;
+	delete from public.qorpera_surface_session_computers where surface_session_id = pg_temp.sc_id('5c1');
+	set local session_replication_role = origin;
+	v := pg_temp.sc_worker_for(v_machine);
+	perform pg_temp.base_assert(v ->> 'machineFor' = v_machine::text and (v ->> 'onHome')::boolean
+		and (v ->> 'homeShared')::boolean, '28: unlinked, the agent''s machine is the worker''s and the run''s home: ' || v::text);
+	raise exception 'sc-rollback';
+exception when raise_exception then
+	if sqlerrm <> 'sc-rollback' then raise; end if;
+end $$;
+
+do $$
+declare v_machine uuid := (pg_temp.sc_link('5c1')).machine_id; v jsonb;
+begin
+	set local session_replication_role = replica;
+	update public.qorpera_company_machines set desired_state = 'stopped' where id = v_machine;
+	set local session_replication_role = origin;
+	v := pg_temp.sc_worker_for(v_machine);
+	perform pg_temp.base_assert(v -> 'machineFor' = 'null'::jsonb and not (v ->> 'onHome')::boolean
+		and not (v ->> 'homeShared')::boolean,
+		'28: a stopped session machine is no Claude Code worker''s machine to wake and no home: ' || v::text);
+	set local session_replication_role = replica;
+	update public.qorpera_company_machines set desired_state = 'running' where id = v_machine;
+	set local session_replication_role = origin;
+	v := pg_temp.sc_worker_for(v_machine);
+	perform pg_temp.base_assert(v -> 'machineFor' = 'null'::jsonb and not (v ->> 'onHome')::boolean
+		and not (v ->> 'homeShared')::boolean, '28: nor a running one: ' || v::text);
+	raise exception 'sc-rollback';
+exception when raise_exception then
+	if sqlerrm <> 'sc-rollback' then raise; end if;
+end $$;
