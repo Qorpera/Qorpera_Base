@@ -164,9 +164,9 @@ const doorStage = (view: SurfaceView) => q(view, ".workbench-preview-pane .surfa
 const panelButton = (view: SurfaceView, tab: string) =>
 	q<HTMLButtonElement>(view, `[data-act="panel"][data-tab="${tab}"]`);
 
-function pressEscape(view: SurfaceView): KeyboardEvent {
+function pressEscape(): KeyboardEvent {
 	const event = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
-	q(view, ".workbench-thread-scroll").dispatchEvent(event);
+	(document.activeElement ?? document.body).dispatchEvent(event);
 	return event;
 }
 
@@ -387,15 +387,43 @@ describe("AppWorkbenchView", () => {
 		expect(sheet(view).hidden).toBe(false);
 
 		panelButton(view, "files").click();
-		expect(pressEscape(view).defaultPrevented).toBe(true);
+		expect(pressEscape().defaultPrevented).toBe(true);
 		expect(panel(view).hidden).toBe(true);
 		expect(sheet(view).hidden).toBe(false);
-		expect(pressEscape(view).defaultPrevented).toBe(true);
+		expect(pressEscape().defaultPrevented).toBe(true);
 		expect(sheet(view).hidden).toBe(true);
 		expect(store.selectedTrackOf(SURFACE)).toBeNull();
 		expect(page.inert).toBe(false);
 		expect(composer.parentElement).toBe(q(view, ".workbench-page-composer"));
-		expect(pressEscape(view).defaultPrevented).toBe(false);
+		expect(pressEscape().defaultPrevented).toBe(false);
+
+		await openSession(view, SESSION);
+		expect(document.activeElement).toBe(q(view, '[data-act="close-session"]'));
+		panelButton(view, "design").focus();
+		panelButton(view, "design").click();
+		expect(document.activeElement).toBe(panelButton(view, "design"));
+		panelButton(view, "design").click();
+		const input = q<HTMLTextAreaElement>(view, ".workbench-composer-input");
+		input.value = "half a reply";
+		input.dispatchEvent(new Event("input"));
+		input.focus();
+		const composing = new KeyboardEvent("keydown", {
+			key: "Escape",
+			bubbles: true,
+			cancelable: true,
+			isComposing: true,
+		});
+		input.dispatchEvent(composing);
+		expect(composing.defaultPrevented).toBe(false);
+		expect(sheet(view).hidden).toBe(false);
+		expect(pressEscape().defaultPrevented).toBe(true);
+		expect(sheet(view).hidden).toBe(true);
+		expect(input.value).toBe("");
+		await openSession(view, SESSION);
+		expect(input.value).toBe("half a reply");
+		input.value = "";
+		input.dispatchEvent(new Event("input"));
+		await closeSession(view);
 
 		await openSession(view, SESSION);
 		const tryHere = () => q<HTMLButtonElement>(view, '[data-act="try-here"]');
@@ -869,7 +897,9 @@ describe("AppWorkbenchView", () => {
 		expect(doorStage(view).hidden).toBe(false);
 		expect(view.el.querySelector(".workbench .surface-door-stage iframe")).not.toBeNull();
 
+		expect(store.state.mode).toBe("preview");
 		press(view, '[data-act="try-live"]');
+		expect(store.state.mode).toBe("live");
 		view.update();
 		expect(view.el.classList.contains("is-workbench")).toBe(false);
 		view.park();

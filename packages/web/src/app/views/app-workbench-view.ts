@@ -290,6 +290,8 @@ export class AppWorkbenchView {
 	#lastRenderedSessionId: string | null = null;
 	#lastRenderedMessageCount = 0;
 	#lastOpenSessionId: string | null = null;
+	#composerContext = "new";
+	readonly #drafts = new Map<string, { readonly text: string; readonly files: readonly File[] }>();
 	#lastSyncedRoute = "/";
 	#lastTrackAutoSyncKey = "";
 	#lastInitialTrackSyncKey = "";
@@ -633,6 +635,18 @@ export class AppWorkbenchView {
 	#placeComposer(selected: SurfaceSession | undefined): void {
 		const home = selected ? this.#thread : this.#pageComposerSlot;
 		if (this.#composerForm.parentElement !== home) home.append(this.#composerForm);
+		const context = selected?.id ?? "new";
+		if (context === this.#composerContext) return;
+		const text = this.#composerInput.value;
+		const files = this.#images.files;
+		if (text || files.length > 0) this.#drafts.set(this.#composerContext, { text, files });
+		else this.#drafts.delete(this.#composerContext);
+		this.#composerContext = context;
+		const draft = this.#drafts.get(context);
+		this.#drafts.delete(context);
+		this.#composerInput.value = draft?.text ?? "";
+		this.#images.set(draft?.files ?? []);
+		this.#syncComposerHeight();
 	}
 
 	#wireEvents(signal: AbortSignal): void {
@@ -724,11 +738,14 @@ export class AppWorkbenchView {
 
 		window.addEventListener("resize", () => this.#syncLayoutToWidth(), { signal });
 
-		this.el.addEventListener(
+		window.addEventListener(
 			"keydown",
 			(event) => {
-				if (event.key !== "Escape" || event.defaultPrevented || this.#parked || this.#deactivated) return;
-				if ((event.target as Element | null)?.closest?.(".surface-address-sheet, .context-menu")) return;
+				if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
+				if (this.#parked || this.#deactivated || !this.el.isConnected || this.el.closest("[hidden]")) return;
+				const target = event.target instanceof Element ? event.target : null;
+				if (target?.closest(".surface-address-sheet, .context-menu, dialog[open]")) return;
+				if (target && target !== document.body && !this.el.contains(target)) return;
 				if (this.#closeTopLayer()) event.preventDefault();
 			},
 			{ signal },
@@ -1167,6 +1184,11 @@ export class AppWorkbenchView {
 		};
 		const tryingHere = this.#showsSessionBrowser();
 
+		const focused = document.activeElement;
+		const focusKey =
+			focused instanceof HTMLElement && this.#sheetHead.contains(focused)
+				? `[data-act="${focused.dataset.act ?? ""}"]${focused.dataset.tab ? `[data-tab="${focused.dataset.tab}"]` : ""}`
+				: null;
 		replace(
 			this.#sheetHead,
 			h(
@@ -1260,6 +1282,7 @@ export class AppWorkbenchView {
 					)
 				: null,
 		);
+		if (focusKey) this.#sheetHead.querySelector<HTMLElement>(focusKey)?.focus({ preventScroll: true });
 	}
 
 	#drawThread(selected: SurfaceSession): void {
@@ -2226,6 +2249,7 @@ export class AppWorkbenchView {
 		const store = this.#host.store;
 		const selectedId = store.selectedTrackOf(surface.id);
 		const files = this.#images.files;
+		const context = this.#composerContext;
 		this.#composerInput.value = "";
 		this.#syncComposerHeight();
 		this.#images.set([]);
@@ -2235,6 +2259,10 @@ export class AppWorkbenchView {
 			? await store.reply(selectedId, text, files)
 			: Boolean(await store.startSession(surface.id, text, { previewBaseChangeIds: [] }, files));
 		if (!sent) {
+			if (context !== this.#composerContext) {
+				if (!this.#drafts.has(context)) this.#drafts.set(context, { text, files });
+				return;
+			}
 			if (!this.#composerInput.value) {
 				this.#composerInput.value = text;
 				this.#syncComposerHeight();
@@ -2308,6 +2336,7 @@ export class AppWorkbenchView {
 				return;
 			}
 			case "try-live":
+				store.setMode("live");
 				this.#options.onFullPreview?.();
 				return;
 			case "open-session": {
@@ -2315,6 +2344,7 @@ export class AppWorkbenchView {
 				if (!sessionId || event.detail > 1) return;
 				store.selectTrack(surface.id, sessionId);
 				this.update(surface);
+				this.#sheetHead.querySelector<HTMLElement>('[data-act="close-session"]')?.focus({ preventScroll: true });
 				return;
 			}
 			case "close-session":
