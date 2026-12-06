@@ -3342,6 +3342,12 @@ button.studio-svg-stage:focus-visible { outline: 2px solid var(--accent); outlin
 	background: var(--bg); color: var(--text); container-type: inline-size;
 }
 .workbench[hidden] { display: none; }
+.surface-page.is-workbench > .workbench {
+	flex: 1 1 0; width: auto; height: auto; margin: 8px 8px 8px 2px; border-radius: 16px;
+	border: 1px solid color-mix(in srgb, var(--text) 9%, transparent);
+	box-shadow: 0 1px 3px rgb(18 18 17 / 4%);
+}
+.frame.rail-hidden-desktop .surface-page.is-workbench > .workbench { margin-left: 8px; }
 .workbench-return-btn {
 	position: absolute; z-index: 20; top: 14px; left: 16px; display: inline-flex; align-items: center; gap: 6px;
 	box-shadow: var(--surface-glass-shadow);
@@ -3353,8 +3359,8 @@ button.studio-svg-stage:focus-visible { outline: 2px solid var(--accent); outlin
 	flex: none; display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 52px;
 	padding: 8px 14px; border-bottom: 1px solid var(--border); background: var(--bg);
 }
-.frame:has(.surface-page.is-workbench) .rail-reopen-btn { top: 9px; left: 12px; }
-.frame.rail-hidden-desktop .workbench-bar { padding-left: 56px; }
+.frame:has(.surface-page.is-workbench) .rail-reopen-btn { top: 17px; left: 18px; }
+.frame.rail-hidden-desktop .workbench-bar { padding-left: 54px; }
 .workbench-bar-left, .workbench-bar-right { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .workbench-bar-left { flex: 1 1 auto; }
 .workbench-bar-right { flex: none; }
