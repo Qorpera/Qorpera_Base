@@ -121,15 +121,8 @@ describe("a session computer's window (20260930961000)", () => {
 			else localStorage.removeItem("qorpera.web.language");
 			const view = mountSessionComputer({ computer, sessionId: id(40), agent, target: () => "live" });
 			document.body.append(view.el);
-			const wake = await vi.waitFor(() => {
-				const button = [...view.el.querySelectorAll<HTMLButtonElement>("button.computer-retry")].find(
-					(one) => !one.hidden && one.textContent === (language === "da" ? "Væk den" : "Wake it"),
-				);
-				if (!button) throw new Error("no Wake it yet");
-				return button;
-			});
-			wake.click();
-			await vi.waitFor(() => expect(view.el.textContent).toContain(words));
+			await vi.waitFor(() => expect(view.el.textContent).toContain(words), { timeout: 5000 });
+			expect(computer.wakeMachine).toHaveBeenCalledWith(id(20), expect.any(AbortSignal));
 			view.dispose();
 		}
 		localStorage.removeItem("qorpera.web.language");
