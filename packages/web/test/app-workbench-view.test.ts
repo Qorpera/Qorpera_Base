@@ -1759,6 +1759,36 @@ describe("AppWorkbenchView", () => {
 		store.dispose();
 	});
 
+	it("brings hidden panels back when the full preview returns to the sessions page", async () => {
+		const webApp = appSummary();
+		const client = fakeClient({
+			listSurfaces: vi.fn(async () => [webApp]),
+			getSurfaceWorkspace: vi.fn(async () => workspace([], { surface: webApp })),
+		});
+		const store = storeWith(client);
+		await store.load();
+		const view = await mountApp(store);
+		const resized = vi.fn();
+		window.addEventListener("qorpera-rail-resize", resized);
+
+		press(view, '[data-act="try-live"]');
+		view.update();
+		expect(view.el.classList.contains("is-workbench")).toBe(false);
+		q<HTMLButtonElement>(view, '[data-act="hide-panels"]').click();
+		expect(view.el.classList.contains("is-panels-hidden")).toBe(true);
+		resized.mockClear();
+
+		q<HTMLButtonElement>(view, '[data-act="back-to-workbench"]').click();
+		view.update();
+		expect(view.el.classList.contains("is-workbench")).toBe(true);
+		expect(view.el.classList.contains("is-panels-hidden")).toBe(false);
+		expect(resized).toHaveBeenCalled();
+
+		window.removeEventListener("qorpera-rail-resize", resized);
+		view.dispose();
+		store.dispose();
+	});
+
 	it("syncs reminted kept preview passes, settles stale step dots, and retries a failed session", async () => {
 		const webApp = appSummary();
 		let trackA: SurfaceSession = session(["staged"], {

@@ -1083,6 +1083,11 @@ export class SurfaceView {
 			this.#directApply = false;
 			this.el.classList.add("is-workbench");
 			this.el.classList.remove("has-drawer", "has-banner", "is-pointing", "is-direct-apply");
+			if (this.#panelsHidden) {
+				this.#panelsHidden = false;
+				this.#paintNotch();
+				window.dispatchEvent(new Event("qorpera-rail-resize"));
+			}
 			this.#stage.hidden = true;
 			this.#bar.hidden = true;
 			this.#historyControls.hidden = true;
