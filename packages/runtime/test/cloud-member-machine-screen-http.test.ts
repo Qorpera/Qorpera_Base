@@ -855,34 +855,6 @@ describe("a member's action begun as the member (deploy/coding-worker/member-con
 		expect(String(init?.body)).not.toContain("hunter2");
 	});
 
-	it("calls the session computer's begin for a start that opens a session's site (20260930961000)", async () => {
-		const startId = randomUUID();
-		const session = randomUUID();
-		const c = control(200, { schema, state: "ok", startId });
-		expect(await c.control.start(token, { ...start, session }, signal)).toEqual({ startId });
-		const [url, init] = c.fetcher.mock.calls[0]!;
-		expect(url).toBe("https://project.supabase.co/rest/v1/rpc/qorpera_member_session_computer_open_begin");
-		expect(JSON.parse(String(init?.body))).toEqual({
-			p_profile_id: start.companyId,
-			p_machine_id: start.machineId,
-			p_surface_session_id: session,
-		});
-		for (const reason of ["SITE_UNAVAILABLE", "SITE_NOT_LIVE", "PREVIEW_NOT_READY", "SESSION_COMPUTER_GONE"]) {
-			const error = await control(200, { schema, state: "refused", reason })
-				.control.start(token, { ...start, session }, signal)
-				.catch((caught: unknown) => caught);
-			expect(error).toMatchObject({ code: reason });
-		}
-		const never = control(200, {});
-		await expect(never.control.start(token, { ...start, session: "x" }, signal)).rejects.toThrow(
-			"MEMBER_START_BEGIN_INVALID",
-		);
-		await expect(never.control.start(token, { ...start, session, open: "apps/a" }, signal)).rejects.toThrow(
-			"MEMBER_START_BEGIN_INVALID",
-		);
-		expect(never.fetcher).not.toHaveBeenCalled();
-	});
-
 	it("turns the begin's refusals into the member's, and fails closed on anything else", async () => {
 		for (const reason of [
 			"MACHINE_NOT_RUNNING",
@@ -1185,6 +1157,34 @@ describe("a member's start begun as the member (deploy/coding-worker/member-cont
 			await expect(never.control.start(token, { ...start, open: bad }, signal)).rejects.toThrow(
 				"MEMBER_START_BEGIN_INVALID",
 			);
+		expect(never.fetcher).not.toHaveBeenCalled();
+	});
+
+	it("calls the session computer's begin for a start that opens a session's site (20260930961000)", async () => {
+		const startId = randomUUID();
+		const session = randomUUID();
+		const c = control(200, { schema, state: "ok", startId });
+		expect(await c.control.start(token, { ...start, session }, signal)).toEqual({ startId });
+		const [url, init] = c.fetcher.mock.calls[0]!;
+		expect(url).toBe("https://project.supabase.co/rest/v1/rpc/qorpera_member_session_computer_open_begin");
+		expect(JSON.parse(String(init?.body))).toEqual({
+			p_profile_id: start.companyId,
+			p_machine_id: start.machineId,
+			p_surface_session_id: session,
+		});
+		for (const reason of ["SITE_UNAVAILABLE", "SITE_NOT_LIVE", "PREVIEW_NOT_READY", "SESSION_COMPUTER_GONE"]) {
+			const error = await control(200, { schema, state: "refused", reason })
+				.control.start(token, { ...start, session }, signal)
+				.catch((caught: unknown) => caught);
+			expect(error).toMatchObject({ code: reason });
+		}
+		const never = control(200, {});
+		await expect(never.control.start(token, { ...start, session: "x" }, signal)).rejects.toThrow(
+			"MEMBER_START_BEGIN_INVALID",
+		);
+		await expect(never.control.start(token, { ...start, session, open: "apps/a" }, signal)).rejects.toThrow(
+			"MEMBER_START_BEGIN_INVALID",
+		);
 		expect(never.fetcher).not.toHaveBeenCalled();
 	});
 

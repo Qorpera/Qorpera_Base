@@ -89,7 +89,7 @@ async function devtools(pages: { targetId: string; url: string }[]): Promise<Dev
 		socket.write(
 			`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
 		);
-		let rest = Buffer.alloc(0);
+		let rest: Buffer = Buffer.alloc(0);
 		socket.on("data", (chunk: Buffer) => {
 			const read = clientFrames(Buffer.concat([rest, chunk]));
 			rest = read.rest;
