@@ -30,14 +30,18 @@ import {
 	MEMBER_TOUCHED_TOLD_MS,
 	machineCommandRoutes,
 } from "../../../deploy/coding-worker/machine-command-routing.ts";
-import type {
-	CompanyMachineMemberActOutcome,
-	CompanyMachineMemberLookOutcome,
-	CompanyMachineMemberPointerOutcome,
-	CompanyMachineMemberStartOutcome,
-	CompanyMachineMemberStream,
+import {
+	COMPANY_MACHINE_MEMBER_SITE_START_MS,
+	type CompanyMachineMemberActOutcome,
+	type CompanyMachineMemberLookOutcome,
+	type CompanyMachineMemberPointerOutcome,
+	type CompanyMachineMemberStartOutcome,
+	type CompanyMachineMemberStream,
 } from "../../runner-orchestrator/src/company-machine-host.ts";
-import { HttpCloudCodingCommandService } from "../src/cloud-coding-command-http.ts";
+import {
+	CLOUD_MEMBER_MACHINE_START_PEER_SERVE_MS,
+	HttpCloudCodingCommandService,
+} from "../src/cloud-coding-command-http.ts";
 import { CloudCommandPages } from "../src/cloud-command-pages.ts";
 import {
 	CloudHomeChannelRefused,
@@ -46,6 +50,7 @@ import {
 } from "../src/cloud-home-channel.ts";
 import {
 	CLOUD_MACHINE_TOOL_VERSION,
+	CLOUD_MEMBER_MACHINE_START_PEER_DEADLINE_MS,
 	type CloudMachineAccountFillHttpRequest,
 	CloudMachineAccountFillRefusal,
 	CloudMachineAppRefusal,
@@ -78,6 +83,7 @@ import {
 	parseCloudMemberMachineStartPeerRequest,
 	serveCloudMachineCommand,
 } from "../src/cloud-machine-command-http.ts";
+import { CLOUD_MEMBER_MACHINE_START_REQUEST_MS } from "../src/cloud-member-machine-screen-http.ts";
 import type { CloudNativeToolBinding } from "../src/cloud-native-tool-authority.ts";
 import { cloudNativeToolOperationEnvelope } from "../src/cloud-native-tool-operations.ts";
 import { nativeToolAuthorityFixture } from "./fixtures/native-tool-authority-fixture.ts";
@@ -3311,6 +3317,16 @@ describe("a member's pointer on a desktop (20260930744000)", () => {
 });
 
 describe("a member's start of a desktop (20260930714000)", () => {
+	it("gives a start that opens a session's site its worst case, each layer inside the one that calls it (20260930961000)", () => {
+		expect(COMPANY_MACHINE_MEMBER_SITE_START_MS).toBe(41000);
+		expect(CLOUD_MEMBER_MACHINE_START_PEER_SERVE_MS).toBe(50000);
+		expect(CLOUD_MEMBER_MACHINE_START_PEER_DEADLINE_MS).toBe(52000);
+		expect(CLOUD_MEMBER_MACHINE_START_REQUEST_MS).toBe(55000);
+		expect(COMPANY_MACHINE_MEMBER_SITE_START_MS + 5000).toBeLessThan(CLOUD_MEMBER_MACHINE_START_PEER_SERVE_MS);
+		expect(CLOUD_MEMBER_MACHINE_START_PEER_SERVE_MS).toBeLessThan(CLOUD_MEMBER_MACHINE_START_PEER_DEADLINE_MS);
+		expect(CLOUD_MEMBER_MACHINE_START_PEER_DEADLINE_MS).toBeLessThan(CLOUD_MEMBER_MACHINE_START_REQUEST_MS);
+	});
+
 	function fixture(owner = "mx-a") {
 		const ids = {
 			startId: randomUUID(),

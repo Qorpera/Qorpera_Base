@@ -547,6 +547,8 @@ export const WORKSPACE: Record<string, string> = {
 		"Sessionens version bygges stadig. Prøv igen om lidt.",
 	"This computer no longer belongs to the session.": "Computeren hører ikke længere til sessionen.",
 	"The computer cannot reach the app right now.": "Computeren kan ikke nå appen lige nu.",
+	"The live app is private on its own domain, so it cannot open on a computer. Try this session's version.":
+		"Den live app er privat på sit eget domæne og kan ikke åbnes på en computer. Prøv sessionens version.",
 	"A computer was started for this session a moment ago. Try again in a minute.":
 		"Der blev startet en computer til denne session for et øjeblik siden. Prøv igen om et minut.",
 	"The computer is asleep.": "Computeren sover.",

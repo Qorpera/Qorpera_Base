@@ -382,12 +382,14 @@ begin
 		and (pg_temp.sc_link('5c6')).machine_id is null, '14: a fourth is refused, nothing kept');
 	perform pg_temp.base_assert((pg_temp.sc_answer(pg_temp.sc_start('owner', '5c5', 'session')) ->> 'state') = 'existing',
 		'14: a session at the cap still gets its own machine');
-	perform pg_temp.sc_stop('owner', '5c5', 'delete');
-	update public.qorpera_surface_session_computers set created_at = created_at - interval '2 minutes'
-	where surface_session_id = pg_temp.sc_id('5c5');
+	perform pg_temp.sc_stop('owner', '5c5', 'stop');
 	perform pg_temp.sc_observe();
 	perform pg_temp.base_assert((pg_temp.sc_answer(pg_temp.sc_start('owner', '5c6', 'live')) ->> 'state') = 'started',
-		'14: a deleted one frees its place');
+		'14: one put to sleep frees its place');
+	perform pg_temp.base_assert(pg_temp.sc_start('owner', '5c5', 'live')
+		= pg_temp.sc_refused('qorpera.session-computer/v1', 'SESSION_COMPUTERS_FULL')
+		and (pg_temp.sc_machine((pg_temp.sc_link('5c5')).machine_id)).desired_state = 'stopped',
+		'14: an asleep one is not woken past the cap');
 	raise exception 'sc-rollback';
 exception when raise_exception then
 	if sqlerrm <> 'sc-rollback' then raise; end if;
@@ -404,8 +406,19 @@ begin
 		and (pg_temp.sc_machine(v_machine)).desired_state = 'stopped', '15: kept within the day');
 	update public.qorpera_surface_session_computers set ended_at = ended_at - interval '25 hours'
 	where surface_session_id = pg_temp.sc_id('5c1');
+	perform pg_temp.base_assert(public.qorpera_session_computer_sweep() = 0,
+		'15: a machine used within the day is kept, however long ago its session ended');
+	set local session_replication_role = replica;
+	update public.qorpera_company_machines set last_used_at = clock_timestamp() - interval '25 hours', desired_state = 'running'
+	where id = v_machine;
+	set local session_replication_role = origin;
+	perform pg_temp.base_assert(public.qorpera_session_computer_sweep() = 0
+		and (pg_temp.sc_machine(v_machine)).desired_state = 'running', '15: a machine wanted running is left');
+	set local session_replication_role = replica;
+	update public.qorpera_company_machines set desired_state = 'stopped' where id = v_machine;
+	set local session_replication_role = origin;
 	perform pg_temp.base_assert(public.qorpera_session_computer_sweep() = 1
-		and (pg_temp.sc_machine(v_machine)).desired_state = 'deleted', '15: deleted after a day');
+		and (pg_temp.sc_machine(v_machine)).desired_state = 'deleted', '15: deleted a day after its end and its last use');
 	raise exception 'sc-rollback';
 exception when raise_exception then
 	if sqlerrm <> 'sc-rollback' then raise; end if;
@@ -483,6 +496,7 @@ begin
 		verification_token)
 	values (pg_temp.sc_id('5a1'), '92400000-0000-4000-8000-000000000010', 'brooks.example.com', false, true, 'tls_active',
 		repeat('a', 32));
+	update public.qorpera_company_sites set is_public = true where id = pg_temp.sc_id('5a1');
 	set local session_replication_role = origin;
 	update public.qorpera_surface_session_computers set target = 'live' where surface_session_id = pg_temp.sc_id('5c4');
 	v := pg_temp.sc_begin('owner');
@@ -490,7 +504,7 @@ begin
 	perform pg_temp.sc_auth(v_start);
 	v_answer := pg_temp.sc_answer(pg_temp.sc_check(v_start));
 	perform pg_temp.base_assert(v_answer ->> 'url' = 'https://brooks.example.com/'
-		and v_answer ->> 'door' = 'https://brooks-app.qorpera.site/', '19: the live site at its primary domain: '
+		and v_answer ->> 'door' = 'https://brooks-app.qorpera.site/', '19: a public live site at its primary domain: '
 		|| coalesce(v_answer::text, v));
 	raise exception 'sc-rollback';
 exception when raise_exception then
@@ -504,4 +518,120 @@ begin
 	raise exception 'sc-rollback';
 exception when raise_exception then
 	if sqlerrm <> 'sc-rollback' then raise; end if;
+end $$;
+
+create function pg_temp.mc_binding() returns jsonb language sql as $$ select current_setting('qorpera_test.base_binding')::jsonb $$;
+create function pg_temp.mc_start(p_key text, p_args jsonb, p_receipt uuid default extensions.gen_random_uuid()) returns jsonb
+language plpgsql as $$
+declare v_envelope text := jsonb_build_object('schema','qorpera.cloud-tool-operation/v2',
+		'principals',(public.qorpera_describe_native_tool_authority(pg_temp.mc_binding()) -> 'identity')
+			- array['assignmentId','runnerId','leaseId','sponsorVersion','providerConnectionId','providerConnectionVersion'],
+		'operation',jsonb_build_object('tool','machine_start','toolVersion','qorpera.machine-tools/v1','logicalOperationKey',p_key,
+			'arguments',p_args,'target',jsonb_build_object('realm','company_machine'),'requiresCompanyRevision',false))::text;
+	v_sha text := encode(extensions.digest(convert_to(v_envelope, 'UTF8'), 'sha256'), 'hex'); v_result jsonb;
+begin
+	perform public.qorpera_native_machine_start(pg_temp.mc_binding(), v_envelope, 'authorize');
+	perform public.qorpera_begin_native_tool_operation(pg_temp.mc_binding(), p_receipt, 'machine_start:' || p_key, v_sha, repeat('9', 64), false);
+	v_result := public.qorpera_native_machine_start(pg_temp.mc_binding(), v_envelope, 'begin', p_receipt, repeat('9', 64));
+	perform public.qorpera_complete_native_tool_operation(pg_temp.mc_binding(), p_receipt, v_sha, v_result);
+	return v_result;
+end
+$$;
+create function pg_temp.sc_own_start(p_key text) returns jsonb language plpgsql as $$
+declare v jsonb;
+begin
+	set local session_replication_role = replica;
+	update public.qorpera_company_machines set desktop_shared_at = null, desktop_shared_user_id = null,
+		requested_by_user_id = (select run.requested_by_user_id from public.qorpera_execution_runs as run
+			where run.id = (pg_temp.mc_binding() ->> 'runId')::uuid),
+		last_used_at = clock_timestamp() - interval '1 hour'
+	where id = pg_temp.sc_id('7a1');
+	set local session_replication_role = origin;
+	perform pg_temp.base_claims('service_role');
+	perform pg_temp.sc_observe();
+	v := pg_temp.mc_start(p_key, '{"name":"alice-own","purpose":"A desktop.","cpus":2,"memoryGiB":4,"diskGiB":40,"lifetime":"task"}');
+	return v;
+end $$;
+
+do $$
+declare v jsonb;
+begin
+	set local session_replication_role = replica;
+	delete from public.qorpera_surface_session_computers where surface_session_id = pg_temp.sc_id('5c4');
+	set local session_replication_role = origin;
+	v := pg_temp.sc_own_start('sc-own-free');
+	perform pg_temp.base_assert((pg_temp.sc_machine(pg_temp.sc_id('7a1'))).reused_by_receipt_id is not null,
+		'21: without its link the machine is the agent''s own free one and is taken again: ' || coalesce(v::text, 'null'));
+	raise exception 'sc-rollback';
+exception when raise_exception then
+	if sqlerrm <> 'sc-rollback' then raise; end if;
+end $$;
+
+do $$
+declare v jsonb;
+begin
+	v := pg_temp.sc_own_start('sc-own-linked');
+	perform pg_temp.base_assert((pg_temp.sc_machine(pg_temp.sc_id('7a1'))).reused_by_receipt_id is null
+		and v::text not like '%' || pg_temp.sc_id('7a1')::text || '%',
+		'21: an agent''s own machine_start never takes a session''s machine: ' || coalesce(v::text, 'null'));
+	raise exception 'sc-rollback';
+exception when raise_exception then
+	if sqlerrm <> 'sc-rollback' then raise; end if;
+end $$;
+
+do $$
+declare v_link public.qorpera_surface_session_computers;
+begin
+	update public.qorpera_surface_sessions set state = 'completed' where id = pg_temp.sc_id('5c1');
+	update public.qorpera_surface_session_computers set ended_at = null where surface_session_id = pg_temp.sc_id('5c1');
+	perform pg_temp.sc_start('owner', '5c1', 'live');
+	v_link := pg_temp.sc_link('5c1');
+	perform pg_temp.base_assert(v_link.ended_at is not null, '22: a machine started on a completed session counts from now');
+	raise exception 'sc-rollback';
+exception when raise_exception then
+	if sqlerrm <> 'sc-rollback' then raise; end if;
+end $$;
+
+do $$
+begin
+	perform pg_temp.base_assert(exists (select 1 from pg_trigger
+			where tgrelid = 'public.qorpera_surface_sessions'::regclass and tgname = 'qorpera_surface_session_computer_deleting'
+				and tgtype & 2 = 2 and tgtype & 8 = 8)
+		and position('pg_advisory_xact_lock' in (select prosrc from pg_proc
+			where oid = 'public.qorpera_surface_session_computer_ended()'::regprocedure))
+			< position('for update' in (select prosrc from pg_proc
+			where oid = 'public.qorpera_surface_session_computer_ended()'::regprocedure)),
+		'23: the triggers take the company machines lock before a link row, as a start does');
+end $$;
+
+do $$
+begin
+	update public.qorpera_site_settings set domains_enabled = true;
+	set local session_replication_role = replica;
+	insert into public.qorpera_company_site_domains(site_id, profile_id, hostname, is_apex, is_primary, status,
+		verification_token)
+	values (pg_temp.sc_id('5a1'), '92400000-0000-4000-8000-000000000010', 'brooks.example.com', false, true, 'tls_active',
+		repeat('a', 32));
+	update public.qorpera_company_sites set is_public = false where id = pg_temp.sc_id('5a1');
+	set local session_replication_role = origin;
+	update public.qorpera_surface_session_computers set target = 'live' where surface_session_id = pg_temp.sc_id('5c4');
+	perform pg_temp.base_assert(pg_temp.sc_begin('owner')
+		= pg_temp.sc_refused('qorpera.member-machine-desktop-start/v1', 'SITE_PRIVATE_ON_CUSTOM_DOMAIN'),
+		'24: a private site behind its primary custom domain is refused, not opened on its lock page');
+	raise exception 'sc-rollback';
+exception when raise_exception then
+	if sqlerrm <> 'sc-rollback' then raise; end if;
+end $$;
+
+do $$
+declare v_original text := pg_get_functiondef('public.qorpera_list_agent_machines(uuid,uuid)'::regprocedure);
+	v_copy text := pg_get_functiondef('public.qorpera_list_session_computer_machine(uuid,uuid,uuid)'::regprocedure);
+begin
+	v_copy := replace(replace(v_copy,
+		'FUNCTION public.qorpera_list_session_computer_machine(p_profile_id uuid, p_staff_agent_id uuid, p_machine_id uuid)',
+		'FUNCTION public.qorpera_list_agent_machines(p_profile_id uuid, p_staff_agent_id uuid)'),
+		'and machine.id = p_machine_id',
+		'and (machine.started_by_staff_agent_id = p_staff_agent_id or machine.screen_staff_agent_id = p_staff_agent_id)');
+	perform pg_temp.base_assert(v_copy = v_original,
+		'25: the session list is the agent list but for its filter: a change to qorpera_list_agent_machines must be made to qorpera_list_session_computer_machine too');
 end $$;

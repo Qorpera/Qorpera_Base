@@ -66,6 +66,7 @@ const START_REFUSED = new Set([
 	"SITE_NOT_LIVE",
 	"PREVIEW_NOT_READY",
 	"SESSION_COMPUTER_GONE",
+	"SITE_PRIVATE_ON_CUSTOM_DOMAIN",
 ]);
 
 /** The member's side of a look at a desktop (20260930712000), of an action on one they hold (20260930713000) or share

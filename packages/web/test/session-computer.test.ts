@@ -10,7 +10,7 @@ import {
 	startSessionComputerForPanel,
 } from "../src/app/views/session-computer.ts";
 import type { WebCompanyComputer } from "../src/cloud/computer.ts";
-import { createWebMachineScreens } from "../src/cloud/machine-screens.ts";
+import { createWebMachineScreens, MACHINE_START_TIMEOUT_MS } from "../src/cloud/machine-screens.ts";
 import type { HostedStaffAgent } from "../src/cloud/types.ts";
 
 const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
@@ -106,6 +106,10 @@ describe("a session computer's window (20260930961000)", () => {
 		);
 	});
 
+	it("waits 62 s for a start, more than the member gateway's 58 s", () => {
+		expect(MACHINE_START_TIMEOUT_MS).toBe(62_000);
+	});
+
 	it("says each refusal in plain words, in English and Danish", async () => {
 		localStorage.removeItem("qorpera.web.language");
 		await Promise.resolve();
@@ -121,6 +125,9 @@ describe("a session computer's window (20260930961000)", () => {
 			"Firmaet har allerede 3 testcomputere. Stop en i en anden session først.",
 		);
 		expect(sessionComputerRefusalText("SITE_UNREACHABLE")).toBe("Computeren kan ikke nå appen lige nu.");
+		expect(sessionComputerRefusalText("SITE_PRIVATE_ON_CUSTOM_DOMAIN")).toBe(
+			"Den live app er privat på sit eget domæne og kan ikke åbnes på en computer. Prøv sessionens version.",
+		);
 		localStorage.removeItem("qorpera.web.language");
 	});
 

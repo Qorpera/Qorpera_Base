@@ -800,6 +800,7 @@ const MEMBER_SITE_OPEN_MS = 16000;
 /** How long an open waits for the desktop's one actor (an agent's action, a member's) to be done before it says the
  * desktop is busy. */
 const MEMBER_OPEN_WAIT_MS = 3000;
+export const COMPANY_MACHINE_MEMBER_SITE_START_MS = MEMBER_START_MS + MEMBER_OPEN_WAIT_MS + MEMBER_SITE_OPEN_MS;
 /** How long the desktop stays held after an open's unit ended: what it opened maps its window and takes the focus within
  * about this, so a member's next input waits for it rather than landing in it. */
 const MEMBER_OPEN_SETTLE_MS = 2000;

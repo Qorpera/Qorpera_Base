@@ -893,7 +893,8 @@ Every company's machines reach the edge from one of three addresses (the exit's 
 holds the floating address, else a node's office address), so the web router keeps their limits per site, not per
 address: its general limit and the member pass and password limits already go by site and address; the WebSocket
 limit (64 per address) goes by address and host for the addresses in `QORPERA_WEB_ROUTER_SHARED_SOURCES`, so one
-company's machines cannot use up another's. The router logs `qorpera-web-router: shared-source websocket limit
+company's machines cannot use up another's, and at most 512 in all per such address. The router logs the parsed list
+at start (`qorpera-web-router: shared sources [...]`) and any entry it could not read. The router logs `qorpera-web-router: shared-source websocket limit
 host=... source=...` to its journal each time such a bucket is full: watch for it
 (`journalctl -u qorpera-web-router -g shared-source`). A per-machine identity at the router was not cheap: the exit
 masquerades every machine to one address, a TLS connection carries no header the node could add, and a second node's
@@ -906,16 +907,22 @@ On node 1 and node 2, as root, from a checkout of the release head with the read
 ```bash
 bash deploy/agent-exit/install-agent-exit.sh /tmp/agent-exit-rules
 systemctl reload qorpera-agent-exit.service
+bash -euo pipefail <<'EDGE'
 edge=/etc/qorpera-web/nftables-edge.nft
-cp -p "$edge" "/root/nftables-edge.nft.before-$(date -u +%Y%m%dT%H%M%SZ)"
+saved="/root/nftables-edge.nft.before-$(date -u +%Y%m%dT%H%M%SZ)"
+cp -p "$edge" "$saved"
 endpoints() { nft -j list set inet qorpera_web_apps_egress company_data_endpoints | jq '[.nftables[] | .set? // empty | .elem // [] | length] | add // 0'; }
 before=$(endpoints)
 sed -i 's/iifname != { "lo", "tailscale0" } tcp dport { 80, 443 }/iifname != { "lo", "tailscale0", "qx-up" } tcp dport { 80, 443 }/' "$edge"
-[ "$(grep -c '"qx-up"' "$edge")" = 1 ] || { echo "the edge file did not change as expected"; exit 1; }
-nft -c -f "$edge" && nft -f "$edge"
+if [ "$(grep -c '"qx-up"' "$edge")" != 1 ]; then cp -p "$saved" "$edge"; echo "the edge file did not change as expected; restored" >&2; exit 1; fi
+if ! nft -c -f "$edge"; then cp -p "$saved" "$edge"; echo "the patched edge file does not parse; restored" >&2; exit 1; fi
+nft -f "$edge"
 after=$(endpoints)
-[ "$after" = "$before" ] && { [ "$after" -gt 0 ] || [ ! -s /etc/qorpera-web/company-data-egress.conf ]; } ||
-	{ echo "company_data_endpoints had $before elements and has $after: restore the copy in /root"; exit 1; }
+if [ "$after" != "$before" ] || { [ "$after" -eq 0 ] && [ -s /etc/qorpera-web/company-data-egress.conf ]; }; then
+	echo "company_data_endpoints had $before elements and has $after: restore $saved and nft -f it" >&2; exit 1
+fi
+echo "edge rules patched; company_data_endpoints keeps $after elements"
+EDGE
 ```
 
 The installed edge file is patched in place, never replaced by the repository's: `install-web-hosting.sh` writes the

@@ -90,6 +90,8 @@ const UTF8 = new TextDecoder("utf-8", { fatal: true });
 const RESULT_LIMIT = 128 * 1024;
 const ERROR = "Coding command gateway unavailable";
 type CommandInput = { commandId: string; inputSha256: string; command: string; timeoutMs: number | null };
+
+export const CLOUD_MEMBER_MACHINE_START_PEER_SERVE_MS = 50000;
 export type CloudCodingCommandHttpRequest = Readonly<
 	{
 		schema: "qorpera.coding-command-http/v1";
@@ -696,7 +698,7 @@ export class HttpCloudCodingCommandService {
 		this.#controllers.add(controller);
 		const timeout = setTimeout(
 			() => controller.abort(),
-			request.url === "/v1/machine-commands/member-start" ? 50000 : 30000,
+			request.url === "/v1/machine-commands/member-start" ? CLOUD_MEMBER_MACHINE_START_PEER_SERVE_MS : 30000,
 		);
 		const disconnect = (): void => {
 			if (!reply.writableFinished) controller.abort();

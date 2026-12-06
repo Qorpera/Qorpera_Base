@@ -76,11 +76,15 @@ async fn async_main() {
         .filter_map(|s| s.trim().parse::<IpAddr>().ok())
         .collect();
 
-    let shared_sources: Vec<IpAddr> = env::var("QORPERA_WEB_ROUTER_SHARED_SOURCES")
-        .unwrap_or_default()
-        .split(',')
-        .filter_map(|s| s.trim().parse::<IpAddr>().ok())
-        .collect();
+    let shared_sources_raw = env::var("QORPERA_WEB_ROUTER_SHARED_SOURCES").unwrap_or_default();
+    let mut shared_sources: Vec<IpAddr> = Vec::new();
+    for entry in shared_sources_raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        match entry.parse::<IpAddr>() {
+            Ok(ip) => shared_sources.push(ip),
+            Err(_) => eprintln!("qorpera-web-router: QORPERA_WEB_ROUTER_SHARED_SOURCES entry {entry:?} is no IP address; ignored"),
+        }
+    }
+    eprintln!("qorpera-web-router: shared sources {shared_sources:?}");
 
     let dns_servers: Vec<SocketAddr> = env::var("QORPERA_WEB_DNS_SERVERS")
         .unwrap_or_default()

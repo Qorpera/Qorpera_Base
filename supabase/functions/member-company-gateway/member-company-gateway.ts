@@ -124,7 +124,7 @@ const TIMEOUT_MS = 25_000;
  * the gateway's commit). A retry with the same input id is safe: the begin and the commit answer the same file as
  * saved until the input is posted. */
 const UPLOAD_TIMEOUT_MS = 35_000;
-const MACHINE_START_TIMEOUT_MS = 58_000;
+export const MACHINE_START_TIMEOUT_MS = 58_000;
 const MAX_STREAM_MS = 120_000;
 const FOLDER_UNAVAILABLE = "Company File gateway is unavailable. A submitted change may still apply.";
 const IMAGE_UNAVAILABLE = "Chat images are unavailable just now. An uploaded image may still be saved.";

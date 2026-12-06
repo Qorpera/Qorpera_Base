@@ -1063,7 +1063,7 @@ refused_now plugged 1.0.0.1 443 || fail "an unlisted address reached"
 refused_now plugged 93.164.62.162 443 || fail "our web edge reached by a company that lists none of its names"
 refused_now plugged 1.1.1.1 8443 || fail "a listed address on another port reached"
 ip netns exec plugged busybox ping -c 1 -W 1 1.1.1.1 >/dev/null && fail "a listed address answered a ping"
-(($(counted refused_not_listed) >= not_listed + 3)) || fail "refused_not_listed: $not_listed, then $(counted refused_not_listed)"
+(($(counted refused_not_listed) >= not_listed + 4)) || fail "refused_not_listed: $not_listed, then $(counted refused_not_listed)"
 connects agent 1.0.0.1 443 || fail "an open company's machine lost its way out"
 asks plugged 10.210.0.1 two.listed.test "NOERROR 1.0.0.1" || fail "a name under a listed one: $(ask_code plugged 10.210.0.1 two.listed.test)"
 ip netns exec plugged python3 -c 'import socket, time; s = socket.create_connection(("1.0.0.1", 443)); time.sleep(600)' &
@@ -1073,6 +1073,8 @@ wait_for "shows 'dst=1.0.0.1 sport=[0-9]* dport=443' ip netns exec qexit conntra
 # it nor its log line.
 kept=$(ip netns exec qexit nft -j list set inet qorpera_agent_exit refused_flows | python3 "$here/qorpera-agent-exit-log.py" --parse-set)
 [[ $kept == *'[["10.210.1.2", "1.0.0.1", "tcp", 443, 2147483652], '* ]] || fail "the refusal of 1.0.0.1 as kept: $kept"
+[[ $kept == *'["10.210.1.2", "93.164.62.162", "tcp", 443, 2147483652]'* ]] ||
+	fail "the web edge's refusal is not kept as not listed: $kept"
 wait_for "grep -q '\"dst\":\"1.0.0.1\",\"event\":\"refused\".*\"rule\":\"not_listed\"' $log_file"
 pass "only listed: unlisted names are no such name; the machine reaches TCP 443 on a listed name's addresses only, refused and logged as not_listed otherwise (also once the address is listed); the switch restarts the resolver and ends the connections made before"
 # Without the queue modules the exit has no sni chain and no queue rule: the flow is marked as not yet judged (ct mark

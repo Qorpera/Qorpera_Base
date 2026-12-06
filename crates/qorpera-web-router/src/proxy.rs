@@ -24,6 +24,7 @@ pub type BoxBody = http_body_util::combinators::BoxBody<Bytes, BoxBodyError>;
 pub const MAX_ACTIVE_WS_CONNS: usize = 2048;
 pub const MAX_ACTIVE_WS_PER_DEPLOYMENT: usize = 128;
 pub const MAX_ACTIVE_WS_PER_IP: usize = 64;
+pub const MAX_ACTIVE_WS_PER_SHARED_SOURCE: usize = 512;
 pub const DEFAULT_WS_ACTIVITY_HEARTBEAT: Duration = Duration::from_secs(15);
 pub const DEFAULT_WS_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_ACTIVITY_ENTRIES: usize = 16_384;
@@ -36,12 +37,14 @@ const WS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 struct WsCounts {
     by_deployment: HashMap<String, usize>,
     by_ip: HashMap<String, usize>,
+    by_source: HashMap<String, usize>,
 }
 
 pub struct WsLimiter {
     global: Arc<Semaphore>,
     per_deployment_limit: usize,
     per_ip_limit: usize,
+    per_source_limit: usize,
     counts: Arc<Mutex<WsCounts>>,
 }
 
@@ -50,6 +53,7 @@ pub struct WsPermit {
     counts: Arc<Mutex<WsCounts>>,
     deployment_id: String,
     client_ip: String,
+    source: Option<String>,
 }
 
 impl Drop for WsPermit {
@@ -67,6 +71,14 @@ impl Drop for WsPermit {
                     guard.by_ip.remove(&self.client_ip);
                 }
             }
+            if let Some(source) = &self.source {
+                if let Some(count) = guard.by_source.get_mut(source) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        guard.by_source.remove(source);
+                    }
+                }
+            }
         }
     }
 }
@@ -77,26 +89,41 @@ impl WsLimiter {
             global: Arc::new(Semaphore::new(global_limit)),
             per_deployment_limit: per_deployment_limit.max(1),
             per_ip_limit: per_ip_limit.max(1),
+            per_source_limit: MAX_ACTIVE_WS_PER_SHARED_SOURCE,
             counts: Arc::new(Mutex::new(WsCounts::default())),
         }
     }
 
+    pub fn with_per_source_limit(mut self, limit: usize) -> Self {
+        self.per_source_limit = limit.max(1);
+        self
+    }
+
     pub fn try_acquire(&self, deployment_id: &str, client_ip: &str) -> Option<WsPermit> {
+        self.try_acquire_from(deployment_id, client_ip, None)
+    }
+
+    pub fn try_acquire_from(&self, deployment_id: &str, client_ip: &str, source: Option<&str>) -> Option<WsPermit> {
         // WHY: Enforce per-deployment and per-IP caps atop the global semaphore so one tenant or client cannot starve others.
         let global_permit = Arc::clone(&self.global).try_acquire_owned().ok()?;
         let mut guard = self.counts.lock().ok()?;
         let dep_cur = guard.by_deployment.get(deployment_id).copied().unwrap_or(0);
         let ip_cur = guard.by_ip.get(client_ip).copied().unwrap_or(0);
-        if dep_cur >= self.per_deployment_limit || ip_cur >= self.per_ip_limit {
+        let source_cur = source.map_or(0, |s| guard.by_source.get(s).copied().unwrap_or(0));
+        if dep_cur >= self.per_deployment_limit || ip_cur >= self.per_ip_limit || source_cur >= self.per_source_limit {
             return None;
         }
         guard.by_deployment.insert(deployment_id.to_string(), dep_cur + 1);
         guard.by_ip.insert(client_ip.to_string(), ip_cur + 1);
+        if let Some(s) = source {
+            guard.by_source.insert(s.to_string(), source_cur + 1);
+        }
         Some(WsPermit {
             _global: global_permit,
             counts: Arc::clone(&self.counts),
             deployment_id: deployment_id.to_string(),
             client_ip: client_ip.to_string(),
+            source: source.map(str::to_string),
         })
     }
 }
@@ -670,9 +697,19 @@ pub async fn connect_upstream_websocket(
     deployment_id: &str,
     client_ip: &str,
 ) -> Result<UpstreamWsConn, ProxyError> {
+    connect_upstream_websocket_from(upstream_addr, ws_limiter, deployment_id, client_ip, None).await
+}
+
+pub async fn connect_upstream_websocket_from(
+    upstream_addr: &str,
+    ws_limiter: &Arc<WsLimiter>,
+    deployment_id: &str,
+    client_ip: &str,
+    source: Option<&str>,
+) -> Result<UpstreamWsConn, ProxyError> {
     // WHY: Cap concurrent upgraded WebSockets globally, per deployment, and per client IP before dialing upstream.
     let permit = ws_limiter
-        .try_acquire(deployment_id, client_ip)
+        .try_acquire_from(deployment_id, client_ip, source)
         .ok_or(ProxyError::Overloaded)?;
     let stream = tokio::time::timeout(PROXY_CONNECT_TIMEOUT, TcpStream::connect(upstream_addr))
         .await
@@ -1006,6 +1043,22 @@ mod tests {
         let guard = limiter.counts.lock().unwrap();
         assert!(guard.by_deployment.is_empty());
         assert!(guard.by_ip.is_empty());
+    }
+
+    #[test]
+    fn ws_limiter_bounds_a_shared_source_in_all_across_its_per_host_buckets() {
+        let limiter = WsLimiter::new(64, 64, 2).with_per_source_limit(3);
+        let a1 = limiter.try_acquire_from("dep-a", "10.209.255.2|a.site", Some("10.209.255.2")).unwrap();
+        let a2 = limiter.try_acquire_from("dep-a", "10.209.255.2|a.site", Some("10.209.255.2")).unwrap();
+        assert!(limiter.try_acquire_from("dep-a", "10.209.255.2|a.site", Some("10.209.255.2")).is_none());
+        let b1 = limiter.try_acquire_from("dep-b", "10.209.255.2|b.site", Some("10.209.255.2")).unwrap();
+        assert!(limiter.try_acquire_from("dep-c", "10.209.255.2|c.site", Some("10.209.255.2")).is_none());
+        let other = limiter.try_acquire_from("dep-c", "192.168.1.42|c.site", Some("192.168.1.42")).unwrap();
+        drop(a1);
+        let c1 = limiter.try_acquire_from("dep-c", "10.209.255.2|c.site", Some("10.209.255.2")).unwrap();
+        drop((a2, b1, c1, other));
+        let guard = limiter.counts.lock().unwrap();
+        assert!(guard.by_source.is_empty() && guard.by_ip.is_empty() && guard.by_deployment.is_empty());
     }
 
     #[test]

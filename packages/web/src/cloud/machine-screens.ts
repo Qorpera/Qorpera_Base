@@ -123,7 +123,8 @@ export type SessionSiteOpenRefusal =
 	| "SITE_NOT_LIVE"
 	| "PREVIEW_NOT_READY"
 	| "SESSION_COMPUTER_GONE"
-	| "SITE_UNREACHABLE";
+	| "SITE_UNREACHABLE"
+	| "SITE_PRIVATE_ON_CUSTOM_DOMAIN";
 export const SESSION_SITE_OPEN_REFUSALS: ReadonlySet<string> = new Set<SessionSiteOpenRefusal>([
 	...(START_REFUSALS as ReadonlySet<MachineStartRefusal>),
 	"SITE_UNAVAILABLE",
@@ -131,6 +132,7 @@ export const SESSION_SITE_OPEN_REFUSALS: ReadonlySet<string> = new Set<SessionSi
 	"PREVIEW_NOT_READY",
 	"SESSION_COMPUTER_GONE",
 	"SITE_UNREACHABLE",
+	"SITE_PRIVATE_ON_CUSTOM_DOMAIN",
 ]);
 export type SessionSiteOpenAnswer =
 	| { readonly kind: "opened" }
@@ -257,7 +259,7 @@ export interface WebMachineScreens {
 
 /** The executor answers within 30 s; this covers the bridge on the way there and back. */
 const TIMEOUT_MS = 35_000;
-const START_TIMEOUT_MS = 62_000;
+export const MACHINE_START_TIMEOUT_MS = 62_000;
 /** A pointer move is worth little once a newer one exists: the window gives up on one after this (a pass's begin too). */
 const POINTER_TIMEOUT_MS = 5_000;
 /** A pointer position within the largest screen (3840 x 2160). */
@@ -556,7 +558,7 @@ export function createWebMachineScreens(options: {
 						throw new MachineScreenError("Invalid machine start answer");
 					return { kind: answer.outcome };
 				},
-				START_TIMEOUT_MS,
+				MACHINE_START_TIMEOUT_MS,
 				signal,
 			);
 		},
@@ -575,7 +577,7 @@ export function createWebMachineScreens(options: {
 						throw new MachineScreenError("Invalid machine start answer");
 					return { kind: "opened" };
 				},
-				START_TIMEOUT_MS,
+				MACHINE_START_TIMEOUT_MS,
 				signal,
 			);
 		},

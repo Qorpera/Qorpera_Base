@@ -5,7 +5,7 @@ use crate::blob_store::{
 use crate::dns_verify::{default_dns_servers, verify_domains_once};
 use crate::postgres_sync::connect_postgres_client;
 use crate::proxy::{
-    connect_upstream_websocket, finish_upstream_websocket, full_body, is_websocket_upgrade,
+    connect_upstream_websocket_from, finish_upstream_websocket, full_body, is_websocket_upgrade,
     proxy_buffered_request, proxy_empty_request, proxy_http_or_ws, rewrite_csp_frame_ancestors,
     ActivityTracker, BoxBody, PooledProxyClient, ProxyError, WakeCoordinator, WakeRequest,
     WsLimiter, DEFAULT_WS_ACTIVITY_HEARTBEAT, DEFAULT_WS_IDLE_TIMEOUT, MAX_ACTIVE_WS_CONNS,
@@ -1799,8 +1799,9 @@ async fn handle_public(
 
     if was_cached && is_websocket_upgrade(req.headers()) {
         let ws_key = websocket_client_key(&state.shared_sources, client_ip, host);
+        let ws_source = (ws_key != ip_s).then_some(ip_s.as_str());
         let conn_res =
-            match connect_upstream_websocket(&upstream, &state.ws_limiter, &deployment.id, &ws_key)
+            match connect_upstream_websocket_from(&upstream, &state.ws_limiter, &deployment.id, &ws_key, ws_source)
                 .await
             {
                 Ok(conn) => Ok(conn),
@@ -1809,11 +1810,12 @@ async fn handle_public(
                         .await
                     {
                         Ok(new_upstream) => {
-                            connect_upstream_websocket(
+                            connect_upstream_websocket_from(
                                 &new_upstream,
                                 &state.ws_limiter,
                                 &deployment.id,
                                 &ws_key,
+                                ws_source,
                             )
                             .await
                         }

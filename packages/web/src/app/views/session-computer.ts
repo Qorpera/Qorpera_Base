@@ -59,6 +59,10 @@ export function sessionComputerRefusalText(reason: MemberSessionComputerRefusal 
 			return t("This computer no longer belongs to the session.");
 		case "SITE_UNREACHABLE":
 			return t("The computer cannot reach the app right now.");
+		case "SITE_PRIVATE_ON_CUSTOM_DOMAIN":
+			return t(
+				"The live app is private on its own domain, so it cannot open on a computer. Try this session's version.",
+			);
 		case "START_TOO_SOON":
 			return t("A computer was started for this session a moment ago. Try again in a minute.");
 		case "MACHINES_UNAVAILABLE":

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
 import { after, before, describe, it } from "node:test";
 import {
+	MACHINE_START_TIMEOUT_MS,
 	forwardMemberCompanyGateway,
 	type MemberCompanyGatewayOptions,
 	memberTokenShaped,
@@ -826,6 +827,9 @@ describe("public member Company File gateway", () => {
 		assert.equal(allowed.status, 204);
 		assert.equal(allowed.headers.get("access-control-allow-methods"), "POST");
 		assert.equal((await preflight("authorization,if-none-match")).status, 403);
+	});
+	it("gives a member's start 58 s, more than the member listener's 55 s (20260930961000)", () => {
+		assert.equal(MACHINE_START_TIMEOUT_MS, 58_000);
 	});
 	it("forwards a member's start of the desktop as it came, with the member's token, up to 1 KiB (20260930714000)", async () => {
 		const seen: string[] = [];

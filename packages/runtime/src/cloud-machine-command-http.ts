@@ -173,7 +173,7 @@ export function isCloudMachineScreenRefusal(code: unknown): code is CloudMachine
 export const CLOUD_MACHINE_SCREEN_RESPONSE_LIMIT = 12 * 1024 * 1024;
 /** How long a caller gives a screen: the executor's helper, its folder release, and the way back. */
 const SCREEN_DEADLINE_MS = 30000;
-const MEMBER_START_DEADLINE_MS = 52000;
+export const CLOUD_MEMBER_MACHINE_START_PEER_DEADLINE_MS = 52000;
 /** A pointer move between executors: a newer one replaces it, so it is never worth waiting long for. */
 const POINTER_DEADLINE_MS = 3000;
 
@@ -431,6 +431,7 @@ export const CLOUD_MEMBER_MACHINE_START_REFUSALS = [
 	"PREVIEW_NOT_READY",
 	"SESSION_COMPUTER_GONE",
 	"SITE_UNREACHABLE",
+	"SITE_PRIVATE_ON_CUSTOM_DOMAIN",
 ] as const;
 export type CloudMemberMachineStartRefusalCode = (typeof CLOUD_MEMBER_MACHINE_START_REFUSALS)[number];
 export class CloudMemberMachineStartRefusal extends Error {
@@ -2084,7 +2085,7 @@ export function createHttpMemberMachineScreenPeer(options: {
 							),
 						);
 					},
-					MEMBER_START_DEADLINE_MS,
+					CLOUD_MEMBER_MACHINE_START_PEER_DEADLINE_MS,
 					signal,
 				);
 			} catch (error) {
