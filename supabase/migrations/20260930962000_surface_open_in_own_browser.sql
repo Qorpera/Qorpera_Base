@@ -2,6 +2,8 @@ set local lock_timeout = '3s';
 
 do $$ begin
 	if to_regprocedure('public.qorpera_web_edge_redeem_ticket(text,text)') is null
+		or to_regprocedure('public.qorpera_site_enter(text,text)') is null
+		or to_regprocedure('public.qorpera_open_site_preview(uuid,text,text,integer)') is null
 		or to_regprocedure('public.qorpera_select_surface_track_preview(uuid,uuid,uuid[],text)') is null
 		or to_regprocedure('public.qorpera_surface_upsert_preview(public.qorpera_surfaces,text,uuid[],uuid)') is null
 		or to_regprocedure('public.qorpera_surface_preview_slot_host(text,integer)') is null
@@ -120,6 +122,33 @@ begin
 	);
 end $$;
 
+create function pg_temp.soob_patch(p_target regprocedure, p_old text, p_new text)
+returns void language plpgsql as $$
+declare
+	v_def text := pg_get_functiondef(p_target);
+	v_hits integer := (length(v_def) - length(replace(v_def, p_old, ''))) / length(p_old);
+begin
+	if v_hits <> 1 then
+		raise exception '20260930962000: anchor matched % time(s) in %', v_hits, p_target;
+	end if;
+	execute replace(v_def, p_old, p_new);
+end $$;
+
+select pg_temp.soob_patch('public.qorpera_site_enter(text,text)'::regprocedure,
+$old$		and ticket.expires_at > v_now
+	returning ticket.* into v_ticket;$old$,
+$new$		and ticket.expires_at > v_now and ticket.host is null
+	returning ticket.* into v_ticket;$new$);
+
+select pg_temp.soob_patch('public.qorpera_open_site_preview(uuid,text,text,integer)'::regprocedure,
+$old$		select old.ticket_sha256 from public.qorpera_company_site_tickets as old where old.site_id = v_site.id
+		order by old.created_at desc offset 19);$old$,
+$new$		select old.ticket_sha256 from public.qorpera_company_site_tickets as old where old.site_id = v_site.id
+			and old.host is null
+		order by old.created_at desc offset 19);$new$);
+
+drop function pg_temp.soob_patch(regprocedure, text, text);
+
 create function public.qorpera_open_surface_in_own_browser(
 	p_surface_id uuid,
 	p_session_id uuid default null,
@@ -153,7 +182,7 @@ begin
 	v_user_id := public.qorpera_assert_surface_member(v_surface.profile_id, false);
 	perform public.qorpera_assert_surfaces_enabled();
 
-	if char_length(v_route) > 2048 or left(v_route, 1) <> '/' or left(v_route, 2) = '//'
+	if octet_length(v_route) > 2048 or left(v_route, 1) <> '/' or left(v_route, 2) = '//'
 		or strpos(v_route, E'\\') > 0 or v_route ~ '[[:cntrl:]]' then
 		raise exception 'Route must be a path on the site' using errcode = '22023';
 	end if;
@@ -233,7 +262,8 @@ begin
 
 	delete from public.qorpera_company_site_tickets as ticket where ticket.site_id = v_site.id and ticket.expires_at <= v_now;
 	delete from public.qorpera_company_site_tickets as ticket where ticket.ticket_sha256 in (
-		select old.ticket_sha256 from public.qorpera_company_site_tickets as old where old.site_id = v_site.id
+		select old.ticket_sha256 from public.qorpera_company_site_tickets as old
+		where old.site_id = v_site.id and old.user_id = v_user_id and old.host is not null
 		order by old.created_at desc offset 19);
 	v_ticket := public.qorpera_site_new_secret();
 	v_expires_at := v_now + interval '2 minutes';

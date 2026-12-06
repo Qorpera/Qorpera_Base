@@ -47,6 +47,17 @@ begin
 	return v_result;
 end $$;
 
+create function pg_temp.soob_site_enter(p_host text, p_ticket text)
+returns jsonb language plpgsql as $$
+declare v_result jsonb;
+begin
+	perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
+	set local role service_role;
+	v_result := public.qorpera_site_enter(p_host, p_ticket);
+	reset role;
+	return v_result;
+end $$;
+
 create function pg_temp.soob_ticket(p_url text)
 returns text language sql immutable as $$
 	select substring(p_url from '\?t=([A-Za-z0-9_-]{43})&')
@@ -69,6 +80,8 @@ declare
 	v_version uuid;
 	v_open jsonb;
 	v_ticket text;
+	v_next_ticket text;
+	v_owner_ticket text;
 	v_redeem jsonb;
 	v_row public.qorpera_company_site_tickets%rowtype;
 	v_state text;
@@ -239,6 +252,54 @@ begin
 		pg_temp.soob_redeem(v_site.slug || '.qorpera.site', v_ticket) ->> 'state' = 'refused'
 		and pg_temp.soob_redeem('shop-1447.example.test', v_ticket) ->> 'state' = 'open',
 		'a domain ticket opens the domain only'
+	);
+
+	v_open := pg_temp.soob_open(v_owner, v_surface, v_s2, '/');
+	v_ticket := pg_temp.soob_ticket(v_open ->> 'url');
+	perform pg_temp.soob_assert(
+		pg_temp.soob_site_enter(v_site.slug || '--next.qorpera.site', v_ticket) ->> 'state' = 'refused'
+		and exists (select 1 from public.qorpera_company_site_tickets where ticket_sha256 = public.qorpera_site_sha256(v_ticket)),
+		'site-serve''s next door neither opens nor spends an owner''s preview ticket'
+	);
+	perform pg_temp.soob_assert(
+		pg_temp.soob_redeem(v_site.slug || '--p1.qorpera.site', v_ticket) ->> 'state' = 'open',
+		'the owner''s preview ticket still opens its slot'
+	);
+	v_next_ticket := public.qorpera_site_new_secret();
+	insert into public.qorpera_company_site_tickets(ticket_sha256, site_id, version_id, user_id, created_at, expires_at)
+	values (public.qorpera_site_sha256(v_next_ticket), v_site.id, v_version, v_owner,
+		clock_timestamp() - interval '10 seconds', clock_timestamp() + interval '2 minutes');
+	perform pg_temp.soob_assert(
+		pg_temp.soob_site_enter(v_site.slug || '--next.qorpera.site', v_next_ticket) ->> 'state' = 'open',
+		'site-serve''s next door still opens a Look first ticket'
+	);
+	perform pg_temp.soob_assert(
+		strpos(pg_get_functiondef('public.qorpera_open_site_preview(uuid,text,text,integer)'::regprocedure),
+			'and old.host is null') > 0,
+		'Look first keeps its newest 20 apart from the members'' tickets'
+	);
+
+	v_next_ticket := public.qorpera_site_new_secret();
+	insert into public.qorpera_company_site_tickets(ticket_sha256, site_id, version_id, user_id, created_at, expires_at)
+	values (public.qorpera_site_sha256(v_next_ticket), v_site.id, v_version, v_owner,
+		clock_timestamp() - interval '10 seconds', clock_timestamp() + interval '2 minutes');
+	v_open := pg_temp.soob_open(v_owner, v_surface, null, '/');
+	v_owner_ticket := pg_temp.soob_ticket(v_open ->> 'url');
+	for i in 1..21 loop
+		perform pg_temp.soob_open(v_viewer, v_surface, null, '/');
+	end loop;
+	perform pg_temp.soob_assert(
+		(select count(*) from public.qorpera_company_site_tickets
+			where site_id = v_site.id and user_id = v_viewer and host is not null) = 20
+		and exists (select 1 from public.qorpera_company_site_tickets where ticket_sha256 = public.qorpera_site_sha256(v_next_ticket))
+		and exists (select 1 from public.qorpera_company_site_tickets where ticket_sha256 = public.qorpera_site_sha256(v_owner_ticket)),
+		'a member keeps their newest 20 tickets and evicts nobody else''s'
+	);
+
+	perform pg_temp.soob_assert(
+		pg_temp.soob_open(v_viewer, v_surface, null, '/' || repeat('ü', 1023)) ->> 'state' = 'open'
+		and pg_temp.soob_open_error(v_viewer, v_surface, null, '/' || repeat('ü', 1024)) = '22023',
+		'a route is at most 2048 bytes, as the router counts it'
 	);
 
 	begin

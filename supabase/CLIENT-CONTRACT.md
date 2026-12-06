@@ -2002,13 +2002,14 @@ instead of per-preview `--p<8chars>` hosts on `site-serve`:
 `qorpera_open_surface_in_own_browser(surface, session = null, route = '/')`: any member of the surface's company
 (42501 otherwise, and for a session of another surface; P0002 "Surface not found"; 22023 "Route must be a path on the
 site" for a route that is not `/...`, starts `//`, holds a backslash or a control character, or is over 2048
-characters). The session's track preview is its waiting changes, picked as `qorpera_select_surface_track_preview` picks
+bytes in UTF-8). The session's track preview is its waiting changes, picked as `qorpera_select_surface_track_preview` picks
 them; the call finds or composes that preview itself (it does not change the member's selection) and keeps it 24 more
 hours. A session with no waiting change, a surface that is not a code surface, and `session = null` open the live site.
 Answers `{schema: "qorpera.surface-own-browser/v1", state, target: "preview" | "live", previewId, url, expiresAt}`:
 
 - `open` with `url`, `https://<host>/.qorpera/enter?t=<43 characters>&path=<route, percent-encoded>`: a one-time ticket
-  of 2 minutes, bound to the caller, the host and (for a preview) the preview's version. A preview opens on
+  of 2 minutes, bound to the caller, the host and (for a preview) the preview's version; a member keeps the newest
+  20 of a site, apart from Look first's, which keep their own newest 20. A preview opens on
   `<slug>--p<n>.<hosts_domain>`, `n` the session's place among the surface's sessions by start time, modulo 8, so two
   sessions open side by side in tabs rarely share a slot; the live site on its primary verified custom domain while
   custom domains are on, else on `<slug>.<hosts_domain>`. Open a blank tab within the click, set its `opener` to null,
