@@ -3447,23 +3447,28 @@ button.workbench-repo-chip:hover { background: var(--hover); border-color: var(-
 	transition: opacity var(--motion-base) ease;
 }
 .workbench-body:has(> .workbench-sheet:not([hidden])) > .workbench-page { opacity: 0.45; }
-.workbench-page-column { width: 100%; max-width: 600px; min-height: 100%; display: flex; flex-direction: column; }
-.workbench-page-title { margin: 0 0 8px 10px; font-size: 18px; font-weight: 660; letter-spacing: -0.015em; }
-.workbench-session-list { flex: 1 0 auto; display: flex; flex-direction: column; gap: 12px; }
+.workbench-page-column { width: 100%; max-width: 720px; min-height: 100%; display: flex; flex-direction: column; }
+.workbench-page-title { margin: 0 0 12px 12px; font-size: 18px; font-weight: 660; letter-spacing: -0.015em; }
+.workbench-session-list { flex: 1 0 auto; display: flex; flex-direction: column; gap: 16px; }
 .workbench-section {
-	display: flex; flex-direction: column; gap: 1px; padding: 8px 6px 6px; border-radius: 16px;
+	display: flex; flex-direction: column; padding: 12px 8px 8px; border-radius: 18px;
 	background: color-mix(in srgb, var(--text) 4%, var(--bg));
 }
 .workbench-section-head {
-	display: flex; align-items: baseline; gap: 8px; margin: 0; padding: 4px 12px 6px; font-size: 12.5px; font-weight: 650;
+	display: flex; align-items: baseline; gap: 8px; margin: 0; padding: 2px 14px 2px; font-size: 13px; font-weight: 650;
 	color: var(--text);
 }
 .workbench-section-count { font-size: 12px; font-weight: 400; color: var(--text-soft); font-variant-numeric: tabular-nums; }
 .workbench-session-row {
-	display: flex; align-items: center; gap: 10px; width: 100%; min-height: 38px; padding: 0 12px; border: 0;
-	border-radius: 10px; background: none; color: var(--text); font: inherit; font-size: 13.5px; text-align: left;
+	position: relative; display: flex; align-items: center; gap: 16px; width: 100%; min-height: 52px; padding: 0 14px;
+	border: 0; border-radius: 12px; background: none; color: var(--text); font: inherit; font-size: 14.5px; text-align: left;
 	cursor: default; transition: background-color var(--motion-fast) ease;
 }
+.workbench-session-row + .workbench-session-row::before {
+	content: ""; position: absolute; top: 0; left: 14px; right: 14px; height: 1px;
+	background: color-mix(in srgb, var(--text) 8%, transparent); transition: opacity var(--motion-fast) ease;
+}
+:is(.workbench-session-row:hover, .workbench-session-row:hover + .workbench-session-row)::before { opacity: 0; }
 .workbench-session-row:hover { background: var(--hover); }
 .workbench-section .workbench-session-row:hover { background: var(--bg); }
 .workbench-session-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -3478,20 +3483,20 @@ button.workbench-repo-chip:hover { background: var(--hover); border-color: var(-
 	.workbench-session-row.is-running .workbench-session-title { animation: none; }
 }
 .workbench-session-time, .workbench-session-state {
-	flex: none; font-size: 12px; color: var(--text-soft); white-space: nowrap; font-variant-numeric: tabular-nums;
+	flex: none; font-size: 13px; color: var(--text-soft); white-space: nowrap; font-variant-numeric: tabular-nums;
 }
 .workbench-sheet-head > .workbench-session-state { font-size: 12.5px; font-weight: 600; color: var(--text-muted); }
 .workbench-sheet-head > .workbench-session-state.is-attention { color: var(--text); }
 .workbench-session-empty { margin: 4px 10px; font-size: 13.5px; color: var(--text-muted); }
-.workbench-history { margin-top: 6px; }
+.workbench-history { margin-top: 10px; }
 .workbench-history-summary {
-	display: flex; align-items: center; gap: 8px; min-height: 34px; padding: 0 10px; font-size: 12.5px; font-weight: 560;
+	display: flex; align-items: center; gap: 8px; min-height: 40px; padding: 0 14px; font-size: 13px; font-weight: 560;
 	color: var(--text-muted); list-style: none; cursor: default;
 }
 .workbench-history-summary::-webkit-details-marker { display: none; }
 .workbench-history-summary .icon { width: 12px; height: 12px; transition: transform var(--motion-fast) ease; }
 .workbench-history[open] .workbench-history-summary .icon { transform: rotate(90deg); }
-.workbench-history-list { display: flex; flex-direction: column; gap: 2px; }
+.workbench-history-list { display: flex; flex-direction: column; padding: 0 8px; }
 .workbench-history-list .workbench-session-row { color: var(--text-muted); }
 .workbench-page-composer { position: sticky; bottom: 0; padding: 12px 0 24px; background: var(--bg); }
 .workbench-page-composer .workbench-composer { padding: 0; border-top: 0; }
