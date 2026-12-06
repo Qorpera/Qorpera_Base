@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Added `CloudSurfacesClient.openSurfaceInOwnBrowser(surfaceId, { sessionId?, route? })` (`surfaces.ts`, migration `20260930962000_surface_open_in_own_browser.sql`) calling `qorpera_open_surface_in_own_browser`, and `SurfaceOwnBrowserLink` / `SurfaceOwnBrowserState`: a one-use ticket link of 2 minutes that opens a session's ready track preview (on a `--p<slot>` host) or the live site (own host, or its primary custom domain) in a plain tab. `qorpera_web_edge_redeem_ticket` now also opens preview-slot, own and custom-domain hosts for any member, and `crates/qorpera-web-router` takes `GET /.qorpera/enter?t=&path=` on them, setting a `SameSite=Lax` (not partitioned) cookie bound to the same slot and version as the in-app door.
 - Added `CloudSurfacesClient.stepSurfaceHistory(surfaceId, direction, signal?)` calling `qorpera_step_surface_history` and re-exported `SurfaceHistoryDirection`, `SurfaceHistoryState`, and `StepSurfaceHistoryResult` (`surfaces.ts`, migration `20260930960000_surface_direct_apply_and_history.sql`).
 - Removed `CloudSurfacesClient.approveProposedSurface` (`surfaces.ts`, migration `20260930958000_surface_direct_create_and_archive.sql`): interfaces are created directly as `"active"` with no proposed approval flow.
 - The Co-Founder's seeded instructions and first todo (`company-state-files.ts`) no longer speak of toggleable changes waiting in Changes: founders open a session and approve it as a whole.

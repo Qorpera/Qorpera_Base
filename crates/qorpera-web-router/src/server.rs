@@ -70,7 +70,7 @@ const MAX_CONCURRENT_DB_FILE_FETCHES: usize = 4;
 #[derive(Debug, Clone)]
 pub struct RedeemedTicket {
     pub site_id: String,
-    pub version_id: String,
+    pub version_id: Option<String>,
     pub password_version: i32,
     pub max_age: u64,
 }
@@ -263,7 +263,11 @@ impl EdgeAuthBackend for PostgresAuthBackend {
             }
             Some(RedeemedTicket {
                 site_id: val.get("site_id")?.as_str()?.to_string(),
-                version_id: val.get("version_id")?.as_str()?.to_string(),
+                version_id: val
+                    .get("version_id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
                 password_version: val.get("password_version")?.as_i64()? as i32,
                 max_age: val.get("max_age")?.as_u64().unwrap_or(43200),
             })
@@ -1514,10 +1518,10 @@ async fn handle_public(
         return html_response(StatusCode::NOT_FOUND, render_not_found_page(), true);
     }
 
-    if scope == HostScope::NextHost && req.method() == Method::GET && req.uri().path() == "/.qorpera/enter" {
+    if req.method() == Method::GET && req.uri().path() == "/.qorpera/enter" {
         let host_s = host.to_string();
         drop(route_table);
-        return handle_preview_enter(state, &site, &host_s, req).await;
+        return handle_enter(state, &site, scope, &host_s, req).await;
     }
 
     if matches!(scope, HostScope::OwnHost | HostScope::PreviewSlot(_)) && is_member_pass_post {
@@ -2082,22 +2086,27 @@ async fn wake_and_record(state: &Arc<RouterState>, req: WakeRequest) -> Result<S
     Ok(addr)
 }
 
-async fn handle_preview_enter(
+async fn handle_enter(
     state: Arc<RouterState>,
     site: &crate::routes::SiteRecord,
+    scope: HostScope,
     host: &str,
     req: Request<Incoming>,
 ) -> Response<BoxBody> {
     let language = accept_language(&req);
-    let refused = || refusal_response(site, StatusCode::UNAUTHORIZED, language.as_deref(), "/", false);
+    let query = req.uri().query().unwrap_or_default();
+    let next_path = sanitize_next_path(&query_param(query, "path").unwrap_or_else(|| "/".to_string()));
+    let refused = || match scope {
+        HostScope::PreviewSlot(_) => not_live_response(StatusCode::UNAUTHORIZED, language.as_deref()),
+        HostScope::NextHost => refusal_response(site, StatusCode::UNAUTHORIZED, language.as_deref(), "/", false),
+        HostScope::OwnHost | HostScope::CustomDomain => {
+            refusal_response(site, StatusCode::UNAUTHORIZED, language.as_deref(), &next_path, false)
+        }
+    };
     let Some(backend) = state.auth_backend.as_ref() else {
         return refused();
     };
-    let ticket = req
-        .uri()
-        .query()
-        .and_then(|q| query_param(q, "t"))
-        .unwrap_or_default();
+    let ticket = query_param(query, "t").unwrap_or_default();
     if ticket.is_empty() {
         return refused();
     }
@@ -2110,18 +2119,55 @@ async fn handle_preview_enter(
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let token = sign_preview_cookie(
-        &state.cookie_secret,
-        &redeemed.site_id,
-        &redeemed.version_id,
-        redeemed.password_version,
-        now_unix + redeemed.max_age,
-    );
+    let expires_unix = now_unix + redeemed.max_age;
+    let version_id = redeemed.version_id.as_deref().filter(|v| !v.is_empty());
+    let token = match (scope, version_id) {
+        (HostScope::NextHost, Some(version_id)) => sign_preview_cookie(
+            &state.cookie_secret,
+            &redeemed.site_id,
+            version_id,
+            redeemed.password_version,
+            expires_unix,
+        ),
+        (HostScope::PreviewSlot(slot), Some(version_id)) => sign_surface_preview_cookie(
+            &state.cookie_secret,
+            &redeemed.site_id,
+            slot,
+            version_id,
+            redeemed.password_version,
+            expires_unix,
+        ),
+        (HostScope::OwnHost | HostScope::CustomDomain, None) => sign_session_cookie(
+            &state.cookie_secret,
+            &redeemed.site_id,
+            "site",
+            redeemed.password_version,
+            expires_unix,
+        ),
+        _ => return refused(),
+    };
+    let redirect_to = if scope == HostScope::NextHost {
+        "/".to_string()
+    } else {
+        location_path(&next_path)
+    };
     let set_cookie = format!(
         "{SITE_SESSION_COOKIE}={token}; Path=/; Max-Age={}; HttpOnly; Secure; SameSite=Lax",
         redeemed.max_age
     );
-    safe_redirect_response(StatusCode::SEE_OTHER, "/", Some(&set_cookie))
+    safe_redirect_response(StatusCode::SEE_OTHER, &redirect_to, Some(&set_cookie))
+}
+
+fn location_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for b in path.bytes() {
+        if b.is_ascii_graphic() {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 pub fn parse_web_origins(raw: Option<&str>) -> Vec<String> {

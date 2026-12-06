@@ -157,6 +157,7 @@ export type SurfacesClient = Pick<
 			| "withdrawSurfacePublishAsk"
 			| "ensureSurfaceReconciliation"
 			| "selectSurfaceTrackPreview"
+			| "openSurfaceInOwnBrowser"
 			| "shipSurfaceTrack"
 			| "combineSurfaceTracks"
 			| "cancelSurfaceSessionTurn"
@@ -6072,6 +6073,32 @@ export class SurfacesStore {
 			}
 		}
 		return latest;
+	}
+
+	async openInOwnBrowser(
+		surfaceId: string,
+		target: { readonly sessionId: string; readonly route?: string } | { readonly live: true; readonly route?: string },
+	): Promise<string | null> {
+		if (isLocalSurfaceId(surfaceId)) {
+			this.store.set({ error: this.#options.unavailableMessage });
+			return null;
+		}
+		const sessionId = "sessionId" in target ? target.sessionId : null;
+		const link = await this.#run(`own-browser:${surfaceId}`, async (client) => {
+			if (!client.openSurfaceInOwnBrowser) throw new Error(this.#options.unavailableMessage);
+			return await client.openSurfaceInOwnBrowser(surfaceId, { sessionId, route: target.route ?? "/" });
+		});
+		if (!link) return null;
+		if (link.state === "open" && link.url) return link.url;
+		this.store.set({
+			error:
+				link.state === "building"
+					? t("The preview is still being built. Try again in a moment.")
+					: link.state === "failed"
+						? t("The preview could not be built.")
+						: t("This site cannot be opened in your own browser right now."),
+		});
+		return null;
 	}
 
 	async shipTrack(sessionId: string, publish = false): Promise<SurfaceSession | undefined> {

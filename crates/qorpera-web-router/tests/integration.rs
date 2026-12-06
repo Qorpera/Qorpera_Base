@@ -872,7 +872,7 @@ async fn preview_ticket_member_pass_and_live_dns_domain_verification() {
         "ticket-123",
         RedeemedTicket {
             site_id: "site-1".to_string(),
-            version_id: "ver-2".to_string(),
+            version_id: Some("ver-2".to_string()),
             password_version: 3,
             max_age: 43200,
         },
@@ -2054,7 +2054,7 @@ async fn websites_not_live_yet_and_served_from_database_versions() {
         "ticket-1",
         RedeemedTicket {
             site_id: "site-closed".to_string(),
-            version_id: "ver-next".to_string(),
+            version_id: Some("ver-next".to_string()),
             password_version: 4,
             max_age: 43200,
         },
@@ -4113,4 +4113,175 @@ async fn own_host_member_session_rewrites_framing_headers_for_live_server_apps()
         hdrs_static_prev.get("content-security-policy").unwrap(),
         "frame-ancestors 'self' https://app.qorpera.com"
     );
+}
+
+#[tokio::test]
+async fn a_ticket_opens_a_preview_slot_or_a_private_live_site_in_a_plain_tab() {
+    let dir = tempdir().unwrap();
+    let blobs = Arc::new(BlobStore::new(dir.path().to_path_buf(), 8 * 1024 * 1024, 8 * 1024 * 1024));
+    let preview_html = Bytes::from("<!doctype html><html><body><h1>Preview V1</h1></body></html>");
+    let live_html = Bytes::from("<!doctype html><html><body><h1>Live site</h1></body></html>");
+    let preview_sha = sha256_hex(&preview_html);
+    let live_sha = sha256_hex(&live_html);
+    blobs.put(&preview_sha, preview_html.clone(), true).await.unwrap();
+    blobs.put(&live_sha, live_html.clone(), true).await.unwrap();
+
+    let spa = |id: &str, sha: &str, len: usize| {
+        let mut dep = static_deployment(
+            id,
+            HashMap::from([("index.html".to_string(), html_file(sha.to_string(), len))]),
+        );
+        dep.manifest.spa_fallback = Some("index.html".to_string());
+        dep
+    };
+
+    let mut atelier = site_record("site-atelier", "atelier-nord", false, Some(sha256_hex(b"pw")));
+    atelier
+        .preview_deployments
+        .insert("ver-1".to_string(), spa("dep-preview", &preview_sha, preview_html.len()));
+    atelier.live_deployment = Some(spa("dep-live", &live_sha, live_html.len()));
+    let mut kaffe = site_record("site-kaffe", "kaffe-hus", false, Some(sha256_hex(b"pw")));
+    kaffe.live_deployment = Some(spa("dep-kaffe", &live_sha, live_html.len()));
+    kaffe.primary_custom_domain = Some("kaffehus.dk".to_string());
+
+    let snapshot = EdgeSnapshot {
+        hosts_domain: "qorpera.site".to_string(),
+        hosts_enabled: true,
+        public_enabled: true,
+        domains_enabled: true,
+        sites: vec![atelier, kaffe],
+        custom_domains: vec![CustomDomainRecord {
+            id: "dom-kaffe".to_string(),
+            site_id: "site-kaffe".to_string(),
+            hostname: "kaffehus.dk".to_string(),
+            is_apex: true,
+            is_primary: true,
+            status: DomainStatus::TlsActive,
+            verification_token: "tok-kaffe".to_string(),
+            last_checked_at: None,
+            consecutive_misses: 0,
+        }],
+        ..Default::default()
+    };
+
+    let ticket = |site_id: &str, version_id: Option<&str>| RedeemedTicket {
+        site_id: site_id.to_string(),
+        version_id: version_id.map(str::to_string),
+        password_version: 4,
+        max_age: 43200,
+    };
+    let auth = Arc::new(MemoryAuthBackend::default());
+    auth.insert_ticket("atelier-nord--p1.qorpera.site", "tk-p1", ticket("site-atelier", Some("ver-1")));
+    auth.insert_ticket("atelier-nord--p1.qorpera.site", "tk-p1-again", ticket("site-atelier", Some("ver-1")));
+    auth.insert_ticket("atelier-nord--p1.qorpera.site", "tk-p1-no-version", ticket("site-atelier", None));
+    auth.insert_ticket("atelier-nord--p1.qorpera.site", "tk-p1-other-site", ticket("site-kaffe", Some("ver-1")));
+    auth.insert_ticket("atelier-nord.qorpera.site", "tk-live", ticket("site-atelier", None));
+    auth.insert_ticket("atelier-nord.qorpera.site", "tk-live-version", ticket("site-atelier", Some("ver-1")));
+    auth.insert_ticket("kaffehus.dk", "tk-domain", ticket("site-kaffe", None));
+
+    let mut cfg = test_config(None);
+    cfg.auth_backend = Some(Arc::clone(&auth) as Arc<dyn EdgeAuthBackend>);
+    let state = Arc::new(RouterState::new(Arc::clone(&blobs), snapshot, &cfg));
+    let bound = BoundServers::bind(&cfg, state).await.unwrap();
+    let pub_addr = bound.public_addr;
+    let (_p, _i) = bound.spawn();
+
+    let (st, _, _) = http_call(pub_addr, get("atelier-nord--p1.qorpera.site", "/shop", &[])).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let (st, hdrs, _) = http_call(
+        pub_addr,
+        get("atelier-nord--p1.qorpera.site", "/.qorpera/enter?t=tk-p1&path=/shop%3Fid%3D3%20%C3%BC", &[]),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    assert_eq!(hdrs.get("location").unwrap(), "/shop?id=3%20%C3%BC");
+    let set_cookie = hdrs.get("set-cookie").unwrap().to_str().unwrap();
+    assert!(set_cookie.contains("HttpOnly") && set_cookie.contains("Secure") && set_cookie.contains("SameSite=Lax"));
+    assert!(!set_cookie.contains("Partitioned") && !set_cookie.contains("SameSite=None"));
+    let slot_cookie = first_cookie(&hdrs);
+
+    let (st, _, _) = http_call(
+        pub_addr,
+        get("atelier-nord--p1.qorpera.site", "/.qorpera/enter?t=tk-p1&path=/shop", &[]),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let (st, _, body) = http_call(
+        pub_addr,
+        get("atelier-nord--p1.qorpera.site", "/shop?id=3", &[("cookie", slot_cookie.as_str())]),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8(body.to_vec()).unwrap().contains("Preview V1"));
+
+    let (st, _, _) = http_call(
+        pub_addr,
+        get("atelier-nord--p0.qorpera.site", "/shop", &[("cookie", slot_cookie.as_str())]),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let (st, hdrs, _) = http_call(
+        pub_addr,
+        get("atelier-nord--p1.qorpera.site", "/.qorpera/enter?t=tk-p1-again&path=//evil.example", &[]),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    assert_eq!(hdrs.get("location").unwrap(), "/");
+
+    for refused in ["tk-p1-no-version", "tk-p1-other-site", "tk-live"] {
+        let (st, hdrs, _) = http_call(
+            pub_addr,
+            get("atelier-nord--p1.qorpera.site", &format!("/.qorpera/enter?t={refused}"), &[]),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED, "{refused}");
+        assert!(hdrs.get("set-cookie").is_none(), "{refused}");
+    }
+
+    let (st, _, body) = http_call(pub_addr, get("atelier-nord.qorpera.site", "/about", &[])).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert!(String::from_utf8(body.to_vec()).unwrap().contains("<form"));
+
+    let (st, _, _) = http_call(
+        pub_addr,
+        get("atelier-nord.qorpera.site", "/.qorpera/enter?t=tk-live-version&path=/about", &[]),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let (st, hdrs, _) = http_call(
+        pub_addr,
+        get("atelier-nord.qorpera.site", "/.qorpera/enter?t=tk-live&path=/about", &[]),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    assert_eq!(hdrs.get("location").unwrap(), "/about");
+    assert!(hdrs.get("set-cookie").unwrap().to_str().unwrap().contains("SameSite=Lax"));
+    let live_cookie = first_cookie(&hdrs);
+
+    let (st, _, body) = http_call(
+        pub_addr,
+        get("atelier-nord.qorpera.site", "/about", &[("cookie", live_cookie.as_str())]),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8(body.to_vec()).unwrap().contains("Live site"));
+
+    let (st, _, _) = http_call(
+        pub_addr,
+        get("atelier-nord--p1.qorpera.site", "/", &[("cookie", live_cookie.as_str())]),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let (st, hdrs, _) = http_call(pub_addr, get("kaffehus.dk", "/.qorpera/enter?t=tk-domain&path=/menu", &[])).await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    assert_eq!(hdrs.get("location").unwrap(), "/menu");
+    let domain_cookie = first_cookie(&hdrs);
+    let (st, _, body) = http_call(pub_addr, get("kaffehus.dk", "/menu", &[("cookie", domain_cookie.as_str())])).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8(body.to_vec()).unwrap().contains("Live site"));
 }
