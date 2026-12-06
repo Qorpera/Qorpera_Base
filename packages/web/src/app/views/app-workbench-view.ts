@@ -2379,7 +2379,7 @@ export class AppWorkbenchView {
 			}
 			case "approve-session": {
 				const sessionId = target.dataset.session;
-				if (!sessionId || !this.#arm(`approve:${sessionId}`)) return;
+				if (!sessionId || event.detail > 1 || !this.#arm(`approve:${sessionId}`)) return;
 				await store.shipTrack(sessionId, surface.autoPublish);
 				this.update(surface);
 				return;
