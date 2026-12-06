@@ -3456,6 +3456,7 @@ button.workbench-repo-chip:hover { background: var(--hover); border-color: var(-
 }
 .workbench-session-row:hover { background: var(--hover); }
 .workbench-session-row > .workbench-dot, .workbench-sheet-head > .workbench-dot { margin: 0 3px; }
+.workbench-session-row > .surface-state, .workbench-sheet-head > .surface-state { margin: 0 1px; }
 .workbench-session-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .workbench-session-state { flex: none; font-size: 12.5px; font-weight: 600; color: var(--text-muted); white-space: nowrap; }
 .workbench-session-state.is-running { color: var(--blue); }
