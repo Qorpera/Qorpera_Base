@@ -126,7 +126,7 @@ describe("a session computer's window (20260930961000)", () => {
 		);
 		expect(sessionComputerRefusalText("SITE_UNREACHABLE")).toBe("Computeren kan ikke nå appen lige nu.");
 		expect(sessionComputerRefusalText("SITE_PRIVATE_ON_CUSTOM_DOMAIN")).toBe(
-			"Den live app er privat på sit eget domæne og kan ikke åbnes på en computer. Prøv sessionens version.",
+			"Den live app er privat på sit eget domæne og kan kun åbnes i appens browserpanel.",
 		);
 		localStorage.removeItem("qorpera.web.language");
 	});

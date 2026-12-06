@@ -1857,9 +1857,6 @@ async fn handle_public(
             },
             Err(ProxyError::Overloaded) => {
                 record_telemetry(StatusCode::SERVICE_UNAVAILABLE);
-                if ws_key != ip_s {
-                    eprintln!("qorpera-web-router: shared-source websocket limit host={host_s} source={ip_s}");
-                }
                 text_response(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "too many websocket connections",

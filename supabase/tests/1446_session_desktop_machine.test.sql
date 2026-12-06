@@ -490,7 +490,7 @@ end $$;
 do $$
 declare v text; v_start uuid; v_answer jsonb;
 begin
-	update public.qorpera_site_settings set domains_enabled = true;
+	update public.qorpera_site_settings set domains_enabled = true, public_enabled = true;
 	set local session_replication_role = replica;
 	insert into public.qorpera_company_site_domains(site_id, profile_id, hostname, is_apex, is_primary, status,
 		verification_token)
@@ -520,6 +520,9 @@ exception when raise_exception then
 	if sqlerrm <> 'sc-rollback' then raise; end if;
 end $$;
 
+create function pg_temp.answer_state(p_result text) returns text language sql as $$
+	select pg_temp.sc_answer(p_result) ->> 'state'
+$$;
 create function pg_temp.mc_binding() returns jsonb language sql as $$ select current_setting('qorpera_test.base_binding')::jsonb $$;
 create function pg_temp.mc_start(p_key text, p_args jsonb, p_receipt uuid default extensions.gen_random_uuid()) returns jsonb
 language plpgsql as $$
@@ -618,6 +621,15 @@ begin
 	perform pg_temp.base_assert(pg_temp.sc_begin('owner')
 		= pg_temp.sc_refused('qorpera.member-machine-desktop-start/v1', 'SITE_PRIVATE_ON_CUSTOM_DOMAIN'),
 		'24: a private site behind its primary custom domain is refused, not opened on its lock page');
+	set local session_replication_role = replica;
+	update public.qorpera_company_sites set is_public = true where id = pg_temp.sc_id('5a1');
+	set local session_replication_role = origin;
+	update public.qorpera_site_settings set public_enabled = false;
+	perform pg_temp.base_assert(pg_temp.sc_begin('owner')
+		= pg_temp.sc_refused('qorpera.member-machine-desktop-start/v1', 'SITE_PRIVATE_ON_CUSTOM_DOMAIN'),
+		'24: a public site is private while the platform keeps sites private');
+	update public.qorpera_site_settings set public_enabled = true;
+	perform pg_temp.base_assert(pg_temp.answer_state(pg_temp.sc_begin('owner')) = 'ok', '24: a public site opens');
 	raise exception 'sc-rollback';
 exception when raise_exception then
 	if sqlerrm <> 'sc-rollback' then raise; end if;
@@ -634,4 +646,48 @@ begin
 		'and (machine.started_by_staff_agent_id = p_staff_agent_id or machine.screen_staff_agent_id = p_staff_agent_id)');
 	perform pg_temp.base_assert(v_copy = v_original,
 		'25: the session list is the agent list but for its filter: a change to qorpera_list_agent_machines must be made to qorpera_list_session_computer_machine too');
+end $$;
+
+do $$
+declare v_machine uuid := (pg_temp.sc_link('5c1')).machine_id;
+begin
+	set local session_replication_role = replica;
+	update public.qorpera_company_machines set desired_state = 'stopped', last_used_at = clock_timestamp() - interval '25 hours'
+	where id = v_machine;
+	set local session_replication_role = origin;
+	perform pg_temp.base_assert((pg_temp.sc_link('5c1')).ended_at is null and public.qorpera_session_computer_sweep() = 0
+		and (pg_temp.sc_machine(v_machine)).desired_state = 'stopped', '26: an open session''s machine is never swept');
+	raise exception 'sc-rollback';
+exception when raise_exception then
+	if sqlerrm <> 'sc-rollback' then raise; end if;
+end $$;
+
+do $$
+declare v_asleep uuid; v jsonb;
+begin
+	perform pg_temp.sc_observe();
+	perform pg_temp.sc_start('owner', '5c5', 'live');
+	perform pg_temp.sc_stop('owner', '5c5', 'stop');
+	v_asleep := (pg_temp.sc_link('5c5')).machine_id;
+	perform pg_temp.sc_observe();
+	v := pg_temp.sc_answer(pg_temp.sc_start('owner', '5c6', 'live'));
+	perform pg_temp.base_assert(v ->> 'state' = 'started'
+		and public.qorpera_session_computers_full('92400000-0000-4000-8000-000000000010'), '27: three running: ' || coalesce(v::text, 'null')
+		|| (select jsonb_agg(jsonb_build_array(link.surface_session_id, machine.desired_state))::text
+			from public.qorpera_surface_session_computers as link
+			join public.qorpera_company_machines as machine on machine.id = link.machine_id));
+	perform pg_temp.base_assert(pg_temp.sc_as('owner', format('select public.qorpera_member_manage_company_machine(%L, %L, %L)',
+			'92400000-0000-4000-8000-000000000010', v_asleep, 'start')) = '55000:SESSION_COMPUTERS_FULL'
+		and (pg_temp.sc_machine(v_asleep)).desired_state = 'stopped', '27: a member''s wake keeps the cap');
+	perform pg_temp.base_claims('service_role');
+	v := pg_temp.mc_start('sc-named-wake', jsonb_build_object('machine', (pg_temp.sc_machine(v_asleep)).name));
+	perform pg_temp.base_assert(v #>> '{refused,reason}' = 'SESSION_COMPUTERS_FULL'
+		and (pg_temp.sc_machine(v_asleep)).desired_state = 'stopped', '27: an agent''s wake by name keeps the cap: ' || v::text);
+	perform pg_temp.sc_stop('owner', '5c6', 'stop');
+	perform pg_temp.base_assert(pg_temp.sc_as('owner', format('select public.qorpera_member_manage_company_machine(%L, %L, %L)',
+			'92400000-0000-4000-8000-000000000010', v_asleep, 'start')) like 'ok:%'
+		and (pg_temp.sc_machine(v_asleep)).desired_state = 'running', '27: below the cap a member wakes it');
+	raise exception 'sc-rollback';
+exception when raise_exception then
+	if sqlerrm <> 'sc-rollback' then raise; end if;
 end $$;

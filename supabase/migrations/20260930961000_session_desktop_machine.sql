@@ -96,7 +96,8 @@ begin
 	end if;
 	if v_site.current_version_id is null and v_site.live_deployment_id is null then
 		return jsonb_build_object('state', 'refused', 'reason', 'SITE_NOT_LIVE'); end if;
-	if not v_site.is_public
+	if not (v_site.is_public
+			and coalesce((select settings.public_enabled from public.qorpera_site_settings as settings), false))
 		and coalesce((select settings.enabled and settings.domains_enabled from public.qorpera_site_settings as settings), false)
 		and exists (select 1 from public.qorpera_company_site_domains as domain
 			where domain.site_id = v_site.id and domain.is_primary and domain.status in ('dns_verified', 'tls_active')) then
@@ -111,6 +112,25 @@ revoke all on function public.qorpera_session_computer_site(public.qorpera_surfa
 create function public.qorpera_session_computers_per_company() returns integer
 language sql immutable set search_path = '' as $$ select 3 $$;
 revoke all on function public.qorpera_session_computers_per_company()
+	from public, anon, authenticated, service_role, qorpera_secret_broker;
+
+create function public.qorpera_session_computers_full(p_profile_id uuid) returns boolean
+language sql stable security definer set search_path = '' as $$
+	select (select count(*) from public.qorpera_surface_session_computers as link
+		join public.qorpera_company_machines as machine on machine.id = link.machine_id
+		where link.profile_id = p_profile_id and machine.removed_at is null and machine.desired_state = 'running')
+		>= public.qorpera_session_computers_per_company()
+$$;
+revoke all on function public.qorpera_session_computers_full(uuid)
+	from public, anon, authenticated, service_role, qorpera_secret_broker;
+
+create function public.qorpera_session_computer_wake_full(p_machine public.qorpera_company_machines) returns boolean
+language sql stable security definer set search_path = '' as $$
+	select p_machine.desired_state <> 'running'
+		and exists (select 1 from public.qorpera_surface_session_computers as link where link.machine_id = p_machine.id)
+		and public.qorpera_session_computers_full(p_machine.profile_id)
+$$;
+revoke all on function public.qorpera_session_computer_wake_full(public.qorpera_company_machines)
 	from public, anon, authenticated, service_role, qorpera_secret_broker;
 
 create function public.qorpera_member_start_session_computer(p_profile_id uuid, p_surface_session_id uuid, p_target text)
@@ -154,10 +174,7 @@ begin
 		where id = v_link.machine_id and removed_at is null and desired_state <> 'deleted' for update;
 		if v_machine.id is not null then
 			if v_machine.desired_state <> 'running' then
-				if (select count(*) from public.qorpera_surface_session_computers as link
-				join public.qorpera_company_machines as machine on machine.id = link.machine_id
-				where link.profile_id = p_profile_id and machine.removed_at is null and machine.desired_state = 'running')
-			>= public.qorpera_session_computers_per_company() then
+				if public.qorpera_session_computers_full(p_profile_id) then
 					return jsonb_build_object('schema', 'qorpera.session-computer/v1', 'state', 'refused',
 						'reason', 'SESSION_COMPUTERS_FULL');
 				end if;
@@ -194,10 +211,7 @@ begin
 	if v_staff.staff_agent_id is null then
 		return jsonb_build_object('schema', 'qorpera.session-computer/v1', 'state', 'refused', 'reason', 'AGENT_UNAVAILABLE');
 	end if;
-	if (select count(*) from public.qorpera_surface_session_computers as link
-			join public.qorpera_company_machines as machine on machine.id = link.machine_id
-			where link.profile_id = p_profile_id and machine.removed_at is null and machine.desired_state = 'running')
-		>= public.qorpera_session_computers_per_company() then
+	if public.qorpera_session_computers_full(p_profile_id) then
 		return jsonb_build_object('schema', 'qorpera.session-computer/v1', 'state', 'refused',
 			'reason', 'SESSION_COMPUTERS_FULL');
 	end if;
@@ -471,8 +485,6 @@ declare
 	v_machine public.qorpera_company_machines%rowtype;
 	v_ended boolean := new.state in ('discarded', 'completed');
 begin
-	if not exists (select 1 from public.qorpera_surface_session_computers where surface_session_id = new.id) then
-		return null; end if;
 	perform pg_advisory_xact_lock(hashtextextended('qorpera.company-machines:' || new.profile_id::text, 0));
 	select * into v_link from public.qorpera_surface_session_computers where surface_session_id = new.id for update;
 	if v_link.machine_id is null then return null; end if;
@@ -541,7 +553,7 @@ begin
 	for v_candidate in select link.surface_session_id, link.machine_id, link.profile_id
 		from public.qorpera_surface_session_computers as link
 		join public.qorpera_company_machines as machine on machine.id = link.machine_id
-		where greatest(link.ended_at, machine.last_used_at) < clock_timestamp() - interval '24 hours'
+		where link.ended_at is not null and greatest(link.ended_at, machine.last_used_at) < clock_timestamp() - interval '24 hours'
 			and machine.removed_at is null and machine.desired_state = 'stopped'
 			and not public.qorpera_company_deleting(link.profile_id)
 		order by link.ended_at limit greatest(coalesce(p_limit, 50), 0)
@@ -551,6 +563,7 @@ begin
 			select machine.* into v_machine from public.qorpera_company_machines as machine
 			join public.qorpera_surface_session_computers as link on link.machine_id = machine.id
 			where machine.id = v_candidate.machine_id and machine.removed_at is null and machine.desired_state = 'stopped'
+				and link.ended_at is not null
 				and greatest(link.ended_at, machine.last_used_at) < clock_timestamp() - interval '24 hours'
 			for update of machine skip locked;
 			if v_machine.id is not null then
@@ -588,6 +601,23 @@ end $$;
 revoke all on function public.qorpera_session_computer_sweep(integer), public.qorpera_schedule_session_computer_sweep()
 	from public, anon, authenticated, service_role, qorpera_secret_broker;
 select public.qorpera_schedule_session_computer_sweep();
+
+do $$ begin execute pg_temp.session_desktop_machine_patched(
+	'public.qorpera_member_manage_company_machine(uuid,uuid,text)'::regprocedure,
+	array[$old$		if v_machine.desired_state = 'deleted' then raise exception 'Machine is being deleted' using errcode = '55000'; end if;$old$,
+	$new$		if v_machine.desired_state = 'deleted' then raise exception 'Machine is being deleted' using errcode = '55000'; end if;
+		if public.qorpera_session_computer_wake_full(v_machine) then
+			raise exception 'SESSION_COMPUTERS_FULL' using errcode = '55000'; end if;$new$
+	]); end $$;
+
+do $$ begin execute pg_temp.session_desktop_machine_patched(
+	'public.qorpera_native_machine_start(jsonb,text,text,uuid,text)'::regprocedure,
+	array[$old$		if v_machine.desired_state = 'deleted' then raise exception 'MACHINE_DELETING: % is being deleted', v_machine.name using errcode = 'P0F10'; end if;$old$,
+	$new$		if v_machine.desired_state = 'deleted' then raise exception 'MACHINE_DELETING: % is being deleted', v_machine.name using errcode = 'P0F10'; end if;
+		if public.qorpera_session_computer_wake_full(v_machine) then
+			raise exception 'SESSION_COMPUTERS_FULL: % is an interface session''s computer, and the company already has % of those running',
+				v_machine.name, public.qorpera_session_computers_per_company() using errcode = 'P0F10'; end if;$new$
+	]); end $$;
 
 do $$ begin execute pg_temp.session_desktop_machine_patched(
 	'public.qorpera_company_machine_takeable(public.qorpera_company_machines,jsonb,jsonb,text)'::regprocedure,

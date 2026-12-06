@@ -893,9 +893,11 @@ Every company's machines reach the edge from one of three addresses (the exit's 
 holds the floating address, else a node's office address), so the web router keeps their limits per site, not per
 address: its general limit and the member pass and password limits already go by site and address; the WebSocket
 limit (64 per address) goes by address and host for the addresses in `QORPERA_WEB_ROUTER_SHARED_SOURCES`, so one
-company's machines cannot use up another's, and at most 512 in all per such address. The router logs the parsed list
-at start (`qorpera-web-router: shared sources [...]`) and any entry it could not read. The router logs `qorpera-web-router: shared-source websocket limit
-host=... source=...` to its journal each time such a bucket is full: watch for it
+company's machines cannot use up another's per site. Beside it each such address has one total of 512 WebSockets,
+and that total is shared by all companies' machines that leave from it: one company's machines can use it up for
+every other's. The router logs the parsed list at start (`qorpera-web-router: shared sources [...]`) and any entry it
+could not read, and `qorpera-web-router: shared-source websocket limit <which> key=... source=...` to its journal each
+time such a connection is refused, `<which>` being `per host`, `source total` or `per deployment`: watch for it
 (`journalctl -u qorpera-web-router -g shared-source`). A per-machine identity at the router was not cheap: the exit
 masquerades every machine to one address, a TLS connection carries no header the node could add, and a second node's
 flow must be masqueraded again to reach the floating address.

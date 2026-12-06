@@ -111,6 +111,16 @@ impl WsLimiter {
         let ip_cur = guard.by_ip.get(client_ip).copied().unwrap_or(0);
         let source_cur = source.map_or(0, |s| guard.by_source.get(s).copied().unwrap_or(0));
         if dep_cur >= self.per_deployment_limit || ip_cur >= self.per_ip_limit || source_cur >= self.per_source_limit {
+            if let Some(s) = source {
+                let full = if source_cur >= self.per_source_limit {
+                    "source total"
+                } else if ip_cur >= self.per_ip_limit {
+                    "per host"
+                } else {
+                    "per deployment"
+                };
+                eprintln!("qorpera-web-router: shared-source websocket limit {full} key={client_ip} source={s}");
+            }
             return None;
         }
         guard.by_deployment.insert(deployment_id.to_string(), dep_cur + 1);
