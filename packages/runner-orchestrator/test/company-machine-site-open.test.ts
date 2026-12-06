@@ -220,9 +220,13 @@ describe("a session computer opens its site (20260930961000)", () => {
 			expect.stringContaining("__Host-qorpera_site"),
 			"b0075a1e-0000-4000-8000-000000000001",
 		]);
-		const input = siteOpenInput({ url: "https://brooks-app--p0.qorpera.site/", pass: PASS }, ORIGIN);
+		const input = siteOpenInput(
+			{ url: "https://brooks-app--p0.qorpera.site/", door: "https://brooks-app--p0.qorpera.site/", pass: PASS },
+			ORIGIN,
+		);
 		expect(JSON.parse(input.toString("utf8"))).toEqual({
 			url: "https://brooks-app--p0.qorpera.site/",
+			door: "https://brooks-app--p0.qorpera.site/",
 			pass: PASS,
 			origin: ORIGIN,
 		});
@@ -231,8 +235,10 @@ describe("a session computer opens its site (20260930961000)", () => {
 
 	it("reads SQL's check strictly and maps the script's exits to fixed outcomes", () => {
 		const schema = "qorpera.member-session-computer-open-check/v1";
-		expect(siteOpenCheck({ schema, state: "ok", url: "https://brooks-app.qorpera.site/", pass: PASS })).toEqual({
-			url: "https://brooks-app.qorpera.site/",
+		const door = "https://brooks-app.qorpera.site/";
+		expect(siteOpenCheck({ schema, state: "ok", url: "https://brooks.example.com/", door, pass: PASS })).toEqual({
+			url: "https://brooks.example.com/",
+			door,
 			pass: PASS,
 		});
 		for (const reason of [
@@ -246,10 +252,12 @@ describe("a session computer opens its site (20260930961000)", () => {
 		for (const bad of [
 			null,
 			[],
-			{ schema, state: "ok", url: "http://brooks-app.qorpera.site/", pass: PASS },
-			{ schema, state: "ok", url: "https://brooks-app.qorpera.site/x", pass: PASS },
-			{ schema, state: "ok", url: "https://brooks-app.qorpera.site/", pass: "short" },
-			{ schema, state: "ok", url: "https://brooks-app.qorpera.site/", pass: PASS, more: 1 },
+			{ schema, state: "ok", url: "http://brooks-app.qorpera.site/", door, pass: PASS },
+			{ schema, state: "ok", url: "https://brooks-app.qorpera.site/x", door, pass: PASS },
+			{ schema, state: "ok", url: door, door: "http://brooks-app.qorpera.site/", pass: PASS },
+			{ schema, state: "ok", url: door, pass: PASS },
+			{ schema, state: "ok", url: "https://brooks-app.qorpera.site/", door, pass: "short" },
+			{ schema, state: "ok", url: "https://brooks-app.qorpera.site/", door, pass: PASS, more: 1 },
 			{ schema, state: "refused", reason: "SOMETHING" },
 			{ schema: "other", state: "ok", url: "https://brooks-app.qorpera.site/", pass: PASS },
 		])
@@ -273,7 +281,7 @@ describe("a session computer opens its site (20260930961000)", () => {
 		]);
 		const m = await machine(tools.port);
 		await writeFile(m.desktop, "#!/bin/sh\nexit 0\n");
-		const code = await run(m, JSON.stringify({ url: site.url, pass: PASS, origin: ORIGIN }));
+		const code = await run(m, JSON.stringify({ url: site.url, door: site.url, pass: PASS, origin: ORIGIN }));
 		expect(code).toBe(0);
 		expect(site.asked).toEqual([{ origin: ORIGIN, body: `pass=${PASS}&path=%2F` }]);
 		const cookie = tools.calls.find((call) => call.method === "Storage.setCookies")?.params.cookies as Record<
@@ -311,7 +319,7 @@ describe("a session computer opens its site (20260930961000)", () => {
 			`#!/bin/sh\necho "$*" > ${join(m.root, "asked")}\ncp -R ${m.browser} ${join(m.proc, "4242")}\nprintf '%s' '${tcp}' > ${join(m.proc, "net/tcp")}\n`,
 		);
 		await chmod(m.desktop, 0o755);
-		expect(await run(m, JSON.stringify({ url: site.url, pass: PASS, origin: ORIGIN }))).toBe(0);
+		expect(await run(m, JSON.stringify({ url: site.url, door: site.url, pass: PASS, origin: ORIGIN }))).toBe(0);
 		expect(tools.calls.map((call) => call.method)).toEqual([
 			"Storage.setCookies",
 			"Target.getTargets",
@@ -321,11 +329,28 @@ describe("a session computer opens its site (20260930961000)", () => {
 		expect(tools.calls[2]?.params).toEqual({ url: site.url });
 	});
 
+	it("redeems at the platform host and opens the site where it is served, its primary domain (review F6)", async () => {
+		const site = await door({ status: 303, cookie: "__Host-qorpera_site=abc; Path=/; HttpOnly; Secure" });
+		const served = "http://127.0.0.1:1/";
+		const tools = await devtools([{ targetId: "primary-tab", url: `${served}old` }]);
+		const m = await machine(tools.port);
+		await writeFile(m.desktop, "#!/bin/sh\nexit 0\n");
+		expect(await run(m, JSON.stringify({ url: served, door: site.url, pass: PASS, origin: ORIGIN }))).toBe(0);
+		expect(site.asked).toHaveLength(1);
+		const cookie = tools.calls.find((call) => call.method === "Storage.setCookies")?.params.cookies as Record<
+			string,
+			unknown
+		>[];
+		expect(cookie[0]).toMatchObject({ url: site.url });
+		expect(tools.calls[2]?.params).toEqual({ targetId: "primary-tab", flatten: true });
+		expect(tools.calls[3]?.params).toEqual({ url: served });
+	});
+
 	it("refuses another boot, a machine without a desktop, a door it cannot reach and a pass the door refuses", async () => {
 		const tools = await devtools([]);
 		const m = await machine(tools.port);
 		const refused = await door({ status: 401 });
-		const input = (url: string) => JSON.stringify({ url, pass: PASS, origin: ORIGIN });
+		const input = (url: string) => JSON.stringify({ url, door: url, pass: PASS, origin: ORIGIN });
 		expect(await run(m, input(refused.url), {}, randomUUID())).toBe(97);
 		expect(await run(m, input(refused.url))).toBe(98);
 		await writeFile(m.desktop, "#!/bin/sh\nexit 0\n");
@@ -335,7 +360,8 @@ describe("a session computer opens its site (20260930961000)", () => {
 		await new Promise<void>((done) => closed.close(() => done()));
 		expect(await run(m, input(`http://127.0.0.1:${closedPort}/`))).toBe(93);
 		expect(await run(m, input("https://brooks-app.qorpera.site/"))).toBe(1);
-		expect(await run(m, JSON.stringify({ url: refused.url, pass: "x", origin: ORIGIN }))).toBe(1);
+		expect(await run(m, JSON.stringify({ url: refused.url, door: refused.url, pass: "x", origin: ORIGIN }))).toBe(1);
+		expect(await run(m, JSON.stringify({ url: refused.url, pass: PASS, origin: ORIGIN }))).toBe(1);
 		expect(tools.calls).toEqual([]);
 	});
 });

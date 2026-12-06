@@ -691,6 +691,15 @@ wait_for "grep -q '192.168.1.250:443 192.168.1.42' $work/lan-peers"
 grep -q '^93.164.62.162:443 ' "$work/lan-peers" && fail "the web edge was reached at our public address, not at its own"
 connects qexit 192.168.1.250 443 && fail "the exit's own uplink reaches the web edge's address"
 pass "our web edge is reached on 443 alone, at its own address on the office network, from the node's address"
+ip -n lan addr del 192.168.1.250/24 dev lan1
+ip addr add 192.168.1.250/24 dev lan0
+background - "$work/vip.out" python3 "$work/serve.py" "$work/vip-peers" 192.168.1.250:443
+connects agent 93.164.62.162 443 || fail "the agent machine cannot reach our web edge on the node that holds its address"
+wait_for "grep -q '192.168.1.250:443 10.209.255.2' $work/vip-peers"
+connects qexit 192.168.1.250 443 && fail "the exit's own uplink reaches the web edge on the node"
+ip addr del 192.168.1.250/24 dev lan0
+ip -n lan addr add 192.168.1.250/24 dev lan1
+pass "on the node that holds the web edge's address, the agent machine reaches it there, and the exit's uplink alone does not"
 connects agent 10.210.0.1 2222 && fail "the exit itself answers more than DNS and DHCP"
 pass "the exit itself is closed to agent machines"
 connects qexit 192.168.1.40 2049 && fail "the exit's own uplink reaches the NAS"
@@ -1051,6 +1060,7 @@ asks plugged 8.8.8.8 only.test NXDOMAIN || fail "a blocked name: $(ask_code plug
 asks plugged 10.210.0.1 listed.test "NOERROR 1.1.1.1" || fail "a listed name: $(ask_code plugged 10.210.0.1 listed.test)"
 connects plugged 1.1.1.1 443 || fail "the machine cannot reach a listed name's address"
 refused_now plugged 1.0.0.1 443 || fail "an unlisted address reached"
+refused_now plugged 93.164.62.162 443 || fail "our web edge reached by a company that lists none of its names"
 refused_now plugged 1.1.1.1 8443 || fail "a listed address on another port reached"
 ip netns exec plugged busybox ping -c 1 -W 1 1.1.1.1 >/dev/null && fail "a listed address answered a ping"
 (($(counted refused_not_listed) >= not_listed + 3)) || fail "refused_not_listed: $not_listed, then $(counted refused_not_listed)"

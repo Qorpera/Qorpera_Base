@@ -38,6 +38,7 @@ export interface MemberAgentMachine {
 	 * it sleeps, so its window pauses after as long without a touch. Null for every other machine (one an agent has
 	 * used since, an always-on one, one asleep), and from a database before it. */
 	memberSleepSeconds: number | null;
+	surfaceSessionId?: string | null;
 }
 export interface MemberAgentMachineControl {
 	mine: boolean;
@@ -118,6 +119,7 @@ export const MEMBER_SESSION_COMPUTER_REFUSALS = [
 	"START_TOO_SOON",
 	"MACHINE_TOO_LARGE",
 	"MACHINES_UNAVAILABLE",
+	"SESSION_COMPUTERS_FULL",
 ] as const;
 export type MemberSessionComputerRefusal = (typeof MEMBER_SESSION_COMPUTER_REFUSALS)[number];
 export type MemberSessionComputerStart =
@@ -289,7 +291,10 @@ export class CloudMemberCompanyComputerClient {
 				// Awake only for a member (20260930759000); absent (or null) for every other machine and before it.
 				(row.memberSleepSeconds !== undefined &&
 					row.memberSleepSeconds !== null &&
-					!memberSleepOf(row.memberSleepSeconds))
+					!memberSleepOf(row.memberSleepSeconds)) ||
+				(row.surfaceSessionId !== undefined &&
+					row.surfaceSessionId !== null &&
+					(typeof row.surfaceSessionId !== "string" || !COMPANY_COMPUTER_UUID.test(row.surfaceSessionId)))
 			)
 				throw new Error(invalid);
 			// Who holds the desktop (20260930713000); absent before the take-over migration.
@@ -332,6 +337,7 @@ export class CloudMemberCompanyComputerClient {
 				others: Array.isArray(row.others) ? (row.others.slice(0, OTHERS_SHOWN) as string[]) : [],
 				generation: epochOf(row.generation) ? row.generation : null,
 				memberSleepSeconds: memberSleepOf(row.memberSleepSeconds) ? row.memberSleepSeconds : null,
+				...(typeof row.surfaceSessionId === "string" ? { surfaceSessionId: row.surfaceSessionId } : {}),
 			};
 		});
 		if (new Set(machines.map((machine) => machine.machineId)).size !== machines.length) throw new Error(invalid);

@@ -257,6 +257,7 @@ export interface WebMachineScreens {
 
 /** The executor answers within 30 s; this covers the bridge on the way there and back. */
 const TIMEOUT_MS = 35_000;
+const START_TIMEOUT_MS = 62_000;
 /** A pointer move is worth little once a newer one exists: the window gives up on one after this (a pass's begin too). */
 const POINTER_TIMEOUT_MS = 5_000;
 /** A pointer position within the largest screen (3840 x 2160). */
@@ -555,7 +556,7 @@ export function createWebMachineScreens(options: {
 						throw new MachineScreenError("Invalid machine start answer");
 					return { kind: answer.outcome };
 				},
-				TIMEOUT_MS,
+				START_TIMEOUT_MS,
 				signal,
 			);
 		},
@@ -574,7 +575,7 @@ export function createWebMachineScreens(options: {
 						throw new MachineScreenError("Invalid machine start answer");
 					return { kind: "opened" };
 				},
-				TIMEOUT_MS,
+				START_TIMEOUT_MS,
 				signal,
 			);
 		},

@@ -889,6 +889,16 @@ browser, so agent road machines may reach our web edge, and nothing else of ours
 
 The floating address is written in `qorpera-agent-exit-host.nft`; if `keepalived-ha.conf` moves it, change both.
 
+Every company's machines reach the edge from one of three addresses (the exit's uplink 10.209.255.2 on the node that
+holds the floating address, else a node's office address), so the web router keeps their limits per site, not per
+address: its general limit and the member pass and password limits already go by site and address; the WebSocket
+limit (64 per address) goes by address and host for the addresses in `QORPERA_WEB_ROUTER_SHARED_SOURCES`, so one
+company's machines cannot use up another's. The router logs `qorpera-web-router: shared-source websocket limit
+host=... source=...` to its journal each time such a bucket is full: watch for it
+(`journalctl -u qorpera-web-router -g shared-source`). A per-machine identity at the router was not cheap: the exit
+masquerades every machine to one address, a TLS connection carries no header the node could add, and a second node's
+flow must be masqueraded again to reach the floating address.
+
 ### Adding the web edge to a node that runs the exit
 
 On node 1 and node 2, as root, from a checkout of the release head with the reader's package built:
@@ -896,16 +906,33 @@ On node 1 and node 2, as root, from a checkout of the release head with the read
 ```bash
 bash deploy/agent-exit/install-agent-exit.sh /tmp/agent-exit-rules
 systemctl reload qorpera-agent-exit.service
-install -m 0644 deploy/web-hosting/nftables-edge.nft /etc/qorpera-web/nftables-edge.nft
-nft -c -f /etc/qorpera-web/nftables-edge.nft && nft -f /etc/qorpera-web/nftables-edge.nft
+edge=/etc/qorpera-web/nftables-edge.nft
+cp -p "$edge" "/root/nftables-edge.nft.before-$(date -u +%Y%m%dT%H%M%SZ)"
+endpoints() { nft -j list set inet qorpera_web_apps_egress company_data_endpoints | jq '[.nftables[] | .set? // empty | .elem // [] | length] | add // 0'; }
+before=$(endpoints)
+sed -i 's/iifname != { "lo", "tailscale0" } tcp dport { 80, 443 }/iifname != { "lo", "tailscale0", "qx-up" } tcp dport { 80, 443 }/' "$edge"
+[ "$(grep -c '"qx-up"' "$edge")" = 1 ] || { echo "the edge file did not change as expected"; exit 1; }
+nft -c -f "$edge" && nft -f "$edge"
+after=$(endpoints)
+[ "$after" = "$before" ] && { [ "$after" -gt 0 ] || [ ! -s /etc/qorpera-web/company-data-egress.conf ]; } ||
+	{ echo "company_data_endpoints had $before elements and has $after: restore the copy in /root"; exit 1; }
 ```
+
+The installed edge file is patched in place, never replaced by the repository's: `install-web-hosting.sh` writes the
+company data endpoints (`/etc/qorpera-web/company-data-egress.conf`) into its `company_data_endpoints` set, and the
+repository's copy has none, so copying it over would cut every hosted app off from its company database. Re-running
+`install-web-hosting.sh` from the release head fills the set again too.
+
+Set `QORPERA_WEB_ROUTER_SHARED_SOURCES=10.209.255.2,192.168.1.27,192.168.1.42` in `/etc/qorpera-web/router.env` on both
+nodes and restart `qorpera-web-router` once a router with it is installed.
 
 Check: `X verify` prints `qorpera-agent-exit: healthy`; from a company machine on each node,
 `curl -sS -o /dev/null -w '%{http_code}\n' https://<a site's slug>.qorpera.site/` answers (200, 401 or 404), not a
 reset or a timeout. The web router must take `https://app.qorpera.com` as a member pass's Origin
 (`QORPERA_WEB_ORIGINS`, its default); the machine host sends that one.
 
-Undo: the previous release's `install-agent-exit.sh` and `nftables-edge.nft`, the same two reloads.
+Undo: the previous release's `install-agent-exit.sh` and `systemctl reload qorpera-agent-exit.service`; copy the saved
+edge file back from `/root` and `nft -f` it, then check `company_data_endpoints` as above.
 
 ## Test
 

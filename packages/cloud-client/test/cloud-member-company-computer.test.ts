@@ -496,7 +496,13 @@ describe("member Company Computer transport", () => {
 			kind: "existing",
 			target: "live",
 		});
-		for (const reason of ["SITE_UNAVAILABLE", "AGENT_UNAVAILABLE", "START_TOO_SOON", "MACHINES_UNAVAILABLE"]) {
+		for (const reason of [
+			"SITE_UNAVAILABLE",
+			"AGENT_UNAVAILABLE",
+			"START_TOO_SOON",
+			"MACHINES_UNAVAILABLE",
+			"SESSION_COMPUTERS_FULL",
+		]) {
 			answer({ schema, state: "refused", reason });
 			expect(await f.client.startSessionComputer(id(40), "live", signal)).toEqual({ kind: "refused", reason });
 		}
@@ -525,6 +531,7 @@ describe("member Company Computer transport", () => {
 			screenUsedAt: null,
 			screenAgentName: null,
 			waitingFor: null,
+			surfaceSessionId: id(40),
 		};
 		const list = (extra: Record<string, unknown>) => ({
 			schema: "qorpera.session-computer-list/v1",
@@ -541,6 +548,7 @@ describe("member Company Computer transport", () => {
 		const read = await f.client.sessionComputer(id(40), signal);
 		expect(read).toMatchObject({ surfaceSessionId: id(40), target: "live", staffAgentId: id(30) });
 		expect(read.machines.machines.map((one) => one.machineId)).toEqual([id(20)]);
+		expect(read.machines.machines[0]?.surfaceSessionId).toBe(id(40));
 		answer(list({ target: null, staffAgentId: null, machines: [] }));
 		expect(await f.client.sessionComputer(id(40), signal)).toMatchObject({ target: null, staffAgentId: null });
 		for (const wrong of [
@@ -548,6 +556,7 @@ describe("member Company Computer transport", () => {
 			list({ target: null }),
 			list({ machines: [row, { ...row, machineId: id(21) }] }),
 			list({ schema: "qorpera.agent-machines/v1" }),
+			list({ machines: [{ ...row, surfaceSessionId: "session" }] }),
 		]) {
 			answer(wrong);
 			await expect(f.client.sessionComputer(id(40), signal)).rejects.toThrow();

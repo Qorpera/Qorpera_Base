@@ -124,6 +124,7 @@ const TIMEOUT_MS = 25_000;
  * the gateway's commit). A retry with the same input id is safe: the begin and the commit answer the same file as
  * saved until the input is posted. */
 const UPLOAD_TIMEOUT_MS = 35_000;
+const MACHINE_START_TIMEOUT_MS = 58_000;
 const MAX_STREAM_MS = 120_000;
 const FOLDER_UNAVAILABLE = "Company File gateway is unavailable. A submitted change may still apply.";
 const IMAGE_UNAVAILABLE = "Chat images are unavailable just now. An uploaded image may still be saved.";
@@ -229,6 +230,7 @@ function route(path: string): RoutePolicy | undefined {
 			method: "POST",
 			headers: ["authorization", "content-type"],
 			maxBody: MAX_START_BYTES,
+			timeoutMs: MACHINE_START_TIMEOUT_MS,
 			unavailable: "The computer is unavailable just now.",
 		};
 	const verb = COMPANY_DATA.exec(path)?.[1];
@@ -545,7 +547,7 @@ export async function forwardMemberCompanyGateway(
 		return fail(503, "Member gateway is not configured");
 	}
 	const timeout = options.timeoutMs ?? policy.timeoutMs ?? TIMEOUT_MS;
-	if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > UPLOAD_TIMEOUT_MS)
+	if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > MACHINE_START_TIMEOUT_MS)
 		return fail(503, "Member gateway is not configured");
 	const maxStreamMs = options.maxStreamMs ?? MAX_STREAM_MS;
 	if (!Number.isSafeInteger(maxStreamMs) || maxStreamMs < 1 || maxStreamMs > MAX_STREAM_MS)

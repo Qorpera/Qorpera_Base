@@ -296,6 +296,7 @@ async function fixture(
 						schema: "qorpera.member-session-computer-open-check/v1",
 						state: "ok",
 						url: "https://brooks-app--p0.qorpera.site/",
+						door: "https://brooks-app--p0.qorpera.site/",
 						pass: "P".repeat(43),
 					}
 				);
@@ -7398,6 +7399,7 @@ describe("a member opens a session computer's site on its desktop (2026093096100
 		});
 		expect(JSON.parse(Buffer.from(calls[1]!.stdin as Uint8Array).toString("utf8"))).toEqual({
 			url: "https://brooks-app--p0.qorpera.site/",
+			door: "https://brooks-app--p0.qorpera.site/",
 			pass: "P".repeat(43),
 			origin: "https://app.qorpera.com",
 		});

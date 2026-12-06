@@ -619,6 +619,7 @@ pub struct RouterState {
     pub control_token: String,
     pub cookie_secret: Vec<u8>,
     pub trusted_proxies: Vec<IpAddr>,
+    pub shared_sources: Vec<IpAddr>,
     pub web_origins: Vec<String>,
     frame_ancestors_header: HeaderValue,
     inspector_asset: Arc<InspectorAsset>,
@@ -676,6 +677,7 @@ impl RouterState {
             control_token: cfg.control_token.clone(),
             cookie_secret: cfg.cookie_secret.clone(),
             trusted_proxies: cfg.trusted_proxies.clone(),
+            shared_sources: Vec::new(),
             web_origins,
             frame_ancestors_header,
             inspector_asset,
@@ -730,6 +732,11 @@ impl RouterState {
             self.preview_html_cache.clear();
             self.web_origins = origins;
         }
+        self
+    }
+
+    pub fn with_shared_sources(mut self, sources: Vec<IpAddr>) -> Self {
+        self.shared_sources = sources;
         self
     }
 
@@ -1791,8 +1798,9 @@ async fn handle_public(
     let ip_s = client_ip.to_string();
 
     if was_cached && is_websocket_upgrade(req.headers()) {
+        let ws_key = websocket_client_key(&state.shared_sources, client_ip, host);
         let conn_res =
-            match connect_upstream_websocket(&upstream, &state.ws_limiter, &deployment.id, &ip_s)
+            match connect_upstream_websocket(&upstream, &state.ws_limiter, &deployment.id, &ws_key)
                 .await
             {
                 Ok(conn) => Ok(conn),
@@ -1805,7 +1813,7 @@ async fn handle_public(
                                 &new_upstream,
                                 &state.ws_limiter,
                                 &deployment.id,
-                                &ip_s,
+                                &ws_key,
                             )
                             .await
                         }
@@ -1847,6 +1855,9 @@ async fn handle_public(
             },
             Err(ProxyError::Overloaded) => {
                 record_telemetry(StatusCode::SERVICE_UNAVAILABLE);
+                if ws_key != ip_s {
+                    eprintln!("qorpera-web-router: shared-source websocket limit host={host_s} source={ip_s}");
+                }
                 text_response(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "too many websocket connections",
@@ -3148,9 +3159,35 @@ fn url_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+pub fn websocket_client_key(shared_sources: &[IpAddr], client_ip: &str, host: &str) -> String {
+    let shared = client_ip
+        .parse::<IpAddr>()
+        .map_or(false, |ip| shared_sources.contains(&ip));
+    if shared {
+        format!("{client_ip}|{}", host.to_ascii_lowercase())
+    } else {
+        client_ip.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn websocket_key_is_per_host_for_shared_sources_only() {
+        let shared: Vec<IpAddr> = vec!["10.209.255.2".parse().unwrap(), "192.168.1.42".parse().unwrap()];
+        assert_eq!(
+            websocket_client_key(&shared, "10.209.255.2", "Shop.qorpera.site"),
+            "10.209.255.2|shop.qorpera.site"
+        );
+        assert_ne!(
+            websocket_client_key(&shared, "192.168.1.42", "a.qorpera.site"),
+            websocket_client_key(&shared, "192.168.1.42", "b.qorpera.site")
+        );
+        assert_eq!(websocket_client_key(&shared, "203.0.113.9", "a.qorpera.site"), "203.0.113.9");
+        assert_eq!(websocket_client_key(&[], "10.209.255.2", "a.qorpera.site"), "10.209.255.2");
+    }
     use std::sync::atomic::AtomicUsize;
 
     #[tokio::test]

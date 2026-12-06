@@ -2,9 +2,11 @@
 
 import type { MemberSessionComputer } from "@qorpera/cloud-client/cloud-member-company-computer";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { DesktopHoldLedger } from "../src/app/views/desktop-holds.ts";
 import {
 	mountSessionComputer,
 	sessionComputerKey,
+	sessionComputerRefusalText,
 	startSessionComputerForPanel,
 } from "../src/app/views/session-computer.ts";
 import type { WebCompanyComputer } from "../src/cloud/computer.ts";
@@ -52,7 +54,15 @@ describe("a session computer's window (20260930961000)", () => {
 				throw new Error("not the agent's list");
 			}),
 		} as unknown as WebCompanyComputer;
-		const view = mountSessionComputer({ computer, sessionId: id(40), agent, target: () => "session" });
+		const ledger = new DesktopHoldLedger(computer);
+		const view = mountSessionComputer({
+			computer,
+			sessionId: id(40),
+			agent,
+			target: () => "session",
+			panel: { ledger },
+		});
+		expect(ledger.hasReader(sessionComputerKey(id(40)))).toBe(true);
 		document.body.append(view.el);
 		expect(view.el.querySelector(".computer-panel")).not.toBeNull();
 		expect(view.panel.agentId).toBe(sessionComputerKey(id(40)));
@@ -60,6 +70,7 @@ describe("a session computer's window (20260930961000)", () => {
 		expect(computer.agentMachines).not.toHaveBeenCalled();
 		view.refresh();
 		view.dispose();
+		expect(ledger.hasReader(sessionComputerKey(id(40)))).toBe(false);
 	});
 
 	it("starts the session's machine for the window's Start one, in the panel's own answer", async () => {
@@ -74,6 +85,7 @@ describe("a session computer's window (20260930961000)", () => {
 			},
 			{ kind: "refused" as const, reason: "START_TOO_SOON" as const },
 			{ kind: "refused" as const, reason: "SITE_UNAVAILABLE" as const },
+			{ kind: "refused" as const, reason: "SESSION_COMPUTERS_FULL" as const },
 		];
 		const computer = { startSessionComputer: vi.fn(async () => answers.shift()!) };
 		const signal = new AbortController().signal;
@@ -89,6 +101,27 @@ describe("a session computer's window (20260930961000)", () => {
 			reason: "START_TOO_SOON",
 		});
 		await expect(startSessionComputerForPanel(computer, id(40), "live", signal)).rejects.toThrow("SITE_UNAVAILABLE");
+		await expect(startSessionComputerForPanel(computer, id(40), "live", signal)).rejects.toThrow(
+			"SESSION_COMPUTERS_FULL",
+		);
+	});
+
+	it("says each refusal in plain words, in English and Danish", async () => {
+		localStorage.removeItem("qorpera.web.language");
+		await Promise.resolve();
+		expect(sessionComputerRefusalText("SESSION_COMPUTERS_FULL")).toBe(
+			"This company already has 3 test computers. Stop one in another session first.",
+		);
+		expect(sessionComputerRefusalText("PREVIEW_NOT_READY")).toBe(
+			"This session's version is still being built. Try again in a moment.",
+		);
+		localStorage.setItem("qorpera.web.language", "da");
+		await Promise.resolve();
+		expect(sessionComputerRefusalText("SESSION_COMPUTERS_FULL")).toBe(
+			"Firmaet har allerede 3 testcomputere. Stop en i en anden session først.",
+		);
+		expect(sessionComputerRefusalText("SITE_UNREACHABLE")).toBe("Computeren kan ikke nå appen lige nu.");
+		localStorage.removeItem("qorpera.web.language");
 	});
 
 	it("opens a session's site through the start route with the session alone, and reads only an opened or a code", async () => {

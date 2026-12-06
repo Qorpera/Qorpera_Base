@@ -694,7 +694,10 @@ export class HttpCloudCodingCommandService {
 	async #handle(request: IncomingMessage, reply: ServerResponse): Promise<void> {
 		const controller = new AbortController();
 		this.#controllers.add(controller);
-		const timeout = setTimeout(() => controller.abort(), 30000);
+		const timeout = setTimeout(
+			() => controller.abort(),
+			request.url === "/v1/machine-commands/member-start" ? 50000 : 30000,
+		);
 		const disconnect = (): void => {
 			if (!reply.writableFinished) controller.abort();
 		};

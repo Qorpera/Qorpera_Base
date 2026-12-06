@@ -539,6 +539,16 @@ export const WORKSPACE: Record<string, string> = {
 	"{name} is no longer on the team, so it gets no computer.":
 		"{name} er ikke længere med på holdet og får ingen computer.",
 	"The computer could not be started. Try again.": "Computeren kunne ikke startes. Prøv igen.",
+	"This company already has 3 test computers. Stop one in another session first.":
+		"Firmaet har allerede 3 testcomputere. Stop en i en anden session først.",
+	"This app has no website to open on a computer.": "Denne app har ingen hjemmeside at åbne på en computer.",
+	"The app is not live yet.": "Appen er ikke live endnu.",
+	"This session's version is still being built. Try again in a moment.":
+		"Sessionens version bygges stadig. Prøv igen om lidt.",
+	"This computer no longer belongs to the session.": "Computeren hører ikke længere til sessionen.",
+	"The computer cannot reach the app right now.": "Computeren kan ikke nå appen lige nu.",
+	"A computer was started for this session a moment ago. Try again in a minute.":
+		"Der blev startet en computer til denne session for et øjeblik siden. Prøv igen om et minut.",
 	"The computer is asleep.": "Computeren sover.",
 	"Wake it": "Væk den",
 	"Someone with edit access can wake it.": "En med redigeringsadgang kan vække den.",

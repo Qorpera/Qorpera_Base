@@ -1,10 +1,13 @@
 import type {
 	MemberAgentComputerStart,
+	MemberSessionComputerRefusal,
 	MemberSessionComputerTarget,
 } from "@qorpera/cloud-client/cloud-member-company-computer";
 import type { WebCompanyComputer } from "../../cloud/computer.ts";
+import type { SessionSiteOpenRefusal } from "../../cloud/machine-screens.ts";
 import type { HostedStaffAgent } from "../../cloud/types.ts";
 import { h } from "../../ui/dom.ts";
+import { t } from "../../ui/preferences.ts";
 import { ComputerPanel, type ComputerPanelOptions } from "./computer.ts";
 
 export interface SessionComputerViewOptions {
@@ -37,8 +40,34 @@ export async function startSessionComputerForPanel(
 	const answer = await computer.startSessionComputer(sessionId, target, signal);
 	if (answer.kind !== "refused")
 		return { kind: answer.kind, machineId: answer.machineId, name: answer.name, state: answer.state };
-	if (answer.reason === "SITE_UNAVAILABLE") throw new Error("SITE_UNAVAILABLE");
+	if (answer.reason === "SITE_UNAVAILABLE" || answer.reason === "SESSION_COMPUTERS_FULL")
+		throw new Error(answer.reason);
 	return { kind: "refused", reason: answer.reason };
+}
+
+export function sessionComputerRefusalText(reason: MemberSessionComputerRefusal | SessionSiteOpenRefusal): string {
+	switch (reason) {
+		case "SESSION_COMPUTERS_FULL":
+			return t("This company already has 3 test computers. Stop one in another session first.");
+		case "SITE_UNAVAILABLE":
+			return t("This app has no website to open on a computer.");
+		case "SITE_NOT_LIVE":
+			return t("The app is not live yet.");
+		case "PREVIEW_NOT_READY":
+			return t("This session's version is still being built. Try again in a moment.");
+		case "SESSION_COMPUTER_GONE":
+			return t("This computer no longer belongs to the session.");
+		case "SITE_UNREACHABLE":
+			return t("The computer cannot reach the app right now.");
+		case "START_TOO_SOON":
+			return t("A computer was started for this session a moment ago. Try again in a minute.");
+		case "MACHINES_UNAVAILABLE":
+			return t("No server can run a computer right now. Try again later.");
+		case "MACHINE_TOO_LARGE":
+			return t("No server is large enough for a computer with a screen.");
+		default:
+			return t("The computer could not be started. Try again.");
+	}
 }
 
 export function mountSessionComputer(options: SessionComputerViewOptions): SessionComputerView {

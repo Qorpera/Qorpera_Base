@@ -680,8 +680,15 @@ export class DesktopHoldLedger {
 		this.#changed();
 	}
 
-	reader(key: string, read: (signal: AbortSignal) => Promise<MemberAgentMachines>): void {
+	reader(key: string, read: (signal: AbortSignal) => Promise<MemberAgentMachines>): () => void {
 		this.#readers.set(key, read);
+		return () => {
+			if (this.#readers.get(key) === read) this.#readers.delete(key);
+		};
+	}
+
+	hasReader(key: string): boolean {
+		return this.#readers.has(key);
 	}
 
 	/** Whether the page owes something of the machine, or has a hand-back of it unanswered. */

@@ -173,6 +173,7 @@ export function isCloudMachineScreenRefusal(code: unknown): code is CloudMachine
 export const CLOUD_MACHINE_SCREEN_RESPONSE_LIMIT = 12 * 1024 * 1024;
 /** How long a caller gives a screen: the executor's helper, its folder release, and the way back. */
 const SCREEN_DEADLINE_MS = 30000;
+const MEMBER_START_DEADLINE_MS = 52000;
 /** A pointer move between executors: a newer one replaces it, so it is never worth waiting long for. */
 const POINTER_DEADLINE_MS = 3000;
 
@@ -2083,7 +2084,7 @@ export function createHttpMemberMachineScreenPeer(options: {
 							),
 						);
 					},
-					SCREEN_DEADLINE_MS,
+					MEMBER_START_DEADLINE_MS,
 					signal,
 				);
 			} catch (error) {

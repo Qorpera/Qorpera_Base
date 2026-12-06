@@ -74,6 +74,7 @@ const IF_NONE_MATCH = /^"([0-9a-f]{64})"$/;
 /** The member bridge gives a request 25 s; the look's own steps (the begin, the read, a forward, the look, the release)
  * are bounded inside this. */
 const REQUEST_MS = 30000;
+export const CLOUD_MEMBER_MACHINE_START_REQUEST_MS = 55000;
 
 /** One look, as the listener read it from the member's request. */
 export interface CloudMemberMachineScreenLook {
@@ -402,7 +403,10 @@ export class HttpCloudMemberMachineScreenService {
 	async #handle(request: IncomingMessage, reply: ServerResponse): Promise<void> {
 		const controller = new AbortController();
 		this.#controllers.add(controller);
-		const timeout = setTimeout(() => controller.abort(), REQUEST_MS);
+		const timeout = setTimeout(
+			() => controller.abort(),
+			ROUTE.exec(request.url ?? "")?.[3] === "/start" ? CLOUD_MEMBER_MACHINE_START_REQUEST_MS : REQUEST_MS,
+		);
 		const disconnect = (): void => {
 			if (!reply.writableFinished) controller.abort();
 		};

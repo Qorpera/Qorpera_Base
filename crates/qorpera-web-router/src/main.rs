@@ -76,6 +76,12 @@ async fn async_main() {
         .filter_map(|s| s.trim().parse::<IpAddr>().ok())
         .collect();
 
+    let shared_sources: Vec<IpAddr> = env::var("QORPERA_WEB_ROUTER_SHARED_SOURCES")
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|s| s.trim().parse::<IpAddr>().ok())
+        .collect();
+
     let dns_servers: Vec<SocketAddr> = env::var("QORPERA_WEB_DNS_SERVERS")
         .unwrap_or_default()
         .split(',')
@@ -121,7 +127,11 @@ async fn async_main() {
 
     let blobs = Arc::new(BlobStore::new(blob_root, max_cache_bytes, max_blob_bytes));
     let web_origins = qorpera_web_router::server::parse_web_origins(env::var("QORPERA_WEB_ORIGINS").ok().as_deref());
-    let state = Arc::new(RouterState::new(blobs, EdgeSnapshot::default(), &cfg).with_web_origins(web_origins));
+    let state = Arc::new(
+        RouterState::new(blobs, EdgeSnapshot::default(), &cfg)
+            .with_web_origins(web_origins)
+            .with_shared_sources(shared_sources),
+    );
 
     let (dns_tx, dns_rx) = mpsc::channel::<()>(8);
     let dns_interval_sec: u64 = env::var("QORPERA_WEB_DNS_POLL_SEC")

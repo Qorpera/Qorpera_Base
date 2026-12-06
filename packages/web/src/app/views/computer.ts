@@ -735,7 +735,11 @@ export class ComputerPanel {
 		this.#body = h("div", { class: "computer-panel-body" }, this.#scene.el, this.#loading);
 		this.#parentGone = () => parentSignal?.aborted === true;
 		this.#ledger = options.ledger ?? new DesktopHoldLedger(computer, parentSignal);
-		if (options.machines) this.#ledger.reader(this.agentId, options.machines);
+		if (options.machines) {
+			const unread = this.#ledger.reader(this.agentId, options.machines);
+			if (parentSignal) parentSignal.addEventListener("abort", unread, { once: true });
+			this.#stop.signal.addEventListener("abort", unread, { once: true });
+		}
 		const signal = AbortSignal.any([this.#stop.signal, ...(parentSignal ? [parentSignal] : [])]);
 		this.#apps = () => options.apps?.() ?? [];
 		this.#chooseFile = options.chooseFile;

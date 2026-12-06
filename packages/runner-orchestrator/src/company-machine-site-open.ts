@@ -27,13 +27,15 @@ for await (const chunk of process.stdin) {
 }
 const asked = JSON.parse(text);
 const door = o.loopbackDoor ? /^http:\/\/127\.0\.0\.1:[0-9]{1,5}\/$/ : /^https:\/\/[a-z0-9][a-z0-9.-]{0,252}\/$/;
-if (typeof asked.url !== "string" || !door.test(asked.url) || typeof asked.pass !== "string"
+if (typeof asked.url !== "string" || !door.test(asked.url) || typeof asked.door !== "string" || !door.test(asked.door)
+	|| typeof asked.pass !== "string"
 	|| !/^[A-Za-z0-9_-]{43}$/.test(asked.pass) || typeof asked.origin !== "string"
 	|| !/^https:\/\/[a-z0-9.-]{1,200}$/.test(asked.origin)) quit(1);
 const site = new URL(asked.url);
+const passDoor = new URL(asked.door);
 let answer;
 try {
-	answer = await fetch(new URL("/__qorpera/member", site), { method: "POST", redirect: "manual",
+	answer = await fetch(new URL("/__qorpera/member", passDoor), { method: "POST", redirect: "manual",
 		headers: { origin: asked.origin, "content-type": "application/x-www-form-urlencoded" },
 		body: new URLSearchParams({ pass: asked.pass, path: "/" }).toString(), signal: AbortSignal.timeout(Math.min(6000, left())) });
 } catch {
@@ -124,7 +126,7 @@ const call = (method, params, sessionId) => new Promise((done, failed) => {
 	socket.send(JSON.stringify({ id: next, method, params, ...(sessionId ? { sessionId } : {}) }));
 });
 try {
-	await call("Storage.setCookies", { cookies: [{ name: cookie.name, value: cookie.value, url: site.origin + "/", path: "/",
+	await call("Storage.setCookies", { cookies: [{ name: cookie.name, value: cookie.value, url: passDoor.origin + "/", path: "/",
 		secure: true, httpOnly: true, sameSite: "None", expires: Math.floor(Date.now() / 1000) + cookie.age }] });
 	const pages = (await call("Target.getTargets", {})).targetInfos.filter((target) => {
 		try {
@@ -205,6 +207,7 @@ export function siteOpenOutcome(exitCode: number): CompanyMachineSiteOpenOutcome
 
 export interface CompanyMachineSiteDoor {
 	readonly url: string;
+	readonly door: string;
 	readonly pass: string;
 }
 
@@ -227,13 +230,15 @@ export function siteOpenCheck(value: unknown): CompanyMachineSiteDoor | { readon
 		throw new Error("COMPANY_MACHINE_SITE_CHECK_INVALID");
 	if (
 		answer.state === "ok" &&
-		keys === "pass,schema,state,url" &&
+		keys === "door,pass,schema,state,url" &&
 		typeof answer.url === "string" &&
 		SITE_URL.test(answer.url) &&
+		typeof answer.door === "string" &&
+		SITE_URL.test(answer.door) &&
 		typeof answer.pass === "string" &&
 		SITE_PASS.test(answer.pass)
 	)
-		return { url: answer.url, pass: answer.pass };
+		return { url: answer.url, door: answer.door, pass: answer.pass };
 	if (
 		answer.state === "refused" &&
 		keys === "reason,schema,state" &&
@@ -245,5 +250,5 @@ export function siteOpenCheck(value: unknown): CompanyMachineSiteDoor | { readon
 }
 
 export function siteOpenInput(door: CompanyMachineSiteDoor, origin: string): Buffer {
-	return Buffer.from(JSON.stringify({ url: door.url, pass: door.pass, origin }), "utf8");
+	return Buffer.from(JSON.stringify({ url: door.url, door: door.door, pass: door.pass, origin }), "utf8");
 }
