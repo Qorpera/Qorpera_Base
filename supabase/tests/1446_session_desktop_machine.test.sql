@@ -436,6 +436,10 @@ begin
 	perform pg_temp.base_assert(exists (select 1 from jsonb_array_elements(v -> 'machines') as row
 			where row ->> 'machineId' = v_session_machine::text and row ->> 'surfaceSessionId' = pg_temp.sc_id('5c1')::text),
 		'17: the agent''s list labels the session machine: ' || coalesce(v::text, 'null'));
+	set local session_replication_role = replica;
+	update public.qorpera_company_machines set created_at = created_at - interval '2 minutes'
+	where started_by_staff_agent_id = pg_temp.sc_cofounder();
+	set local session_replication_role = origin;
 	perform pg_temp.sc_observe();
 	v := pg_temp.sc_answer(pg_temp.sc_as('owner', format('select public.qorpera_member_start_agent_computer(%L, %L)',
 		'92400000-0000-4000-8000-000000000010', pg_temp.sc_cofounder())));
