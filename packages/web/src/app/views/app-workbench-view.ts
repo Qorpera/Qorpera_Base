@@ -1101,8 +1101,8 @@ export class AppWorkbenchView {
 		const key = JSON.stringify([
 			surface.id,
 			this.#historyOpen,
-			active.map((s) => [s.id, formatTrackTitle(s), trackStateMeta(s).label, s.updatedAt]),
-			history.map((s) => [s.id, formatTrackTitle(s), s.state, s.updatedAt]),
+			active.map((s) => [s.id, formatTrackTitle(s), trackStateMeta(s).label, fmtTime(s.updatedAt)]),
+			history.map((s) => [s.id, formatTrackTitle(s), s.state]),
 		]);
 		if (key === this.#sessionsKey) return;
 		this.#sessionsKey = key;

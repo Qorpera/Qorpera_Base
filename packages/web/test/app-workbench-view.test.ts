@@ -1246,6 +1246,73 @@ describe("AppWorkbenchView", () => {
 		store.dispose();
 	});
 
+	it("groups failed, conflicted and quiet sessions into their blocks and keeps rows across progress ticks", async () => {
+		const webApp = appSummary();
+		const ids = [
+			"33333333-3333-4333-8333-333333333341",
+			"33333333-3333-4333-8333-333333333342",
+			"33333333-3333-4333-8333-333333333343",
+			"33333333-3333-4333-8333-333333333344",
+		];
+		const failed = session(["staged"], { id: ids[0], surfaceId: webApp.id, title: "Broken build", state: "failed" });
+		const conflicted = session([], {
+			id: ids[1],
+			surfaceId: webApp.id,
+			title: "Clashing header",
+			changes: [change(CHANGES[1], 1, "conflicted", { sessionId: ids[1], surfaceId: webApp.id })],
+		});
+		const quiet = session([], {
+			id: ids[2],
+			surfaceId: webApp.id,
+			title: "Just a question",
+			changes: [],
+			openChangeCount: 0,
+		});
+		let running = session([], {
+			id: ids[3],
+			surfaceId: webApp.id,
+			title: "Long refactor",
+			state: "running",
+			updatedAt: "2026-12-06T10:00:01Z",
+		});
+		const client = fakeClient({
+			listSurfaces: vi.fn(async () => [webApp]),
+			getSurfaceWorkspace: vi.fn(async () => workspace([failed, conflicted, quiet, running], { surface: webApp })),
+		});
+		const store = storeWith(client);
+		await store.load();
+		const view = await mountApp(store);
+		const unsub = store.store.subscribe(() => view.update());
+
+		const blocks = () =>
+			[...view.el.querySelectorAll<HTMLElement>(".workbench-section")].map((section) => [
+				section.querySelector(".workbench-section-head span")?.textContent,
+				[...section.querySelectorAll(".workbench-session-title")].map((el) => el.textContent),
+			]);
+		expect(blocks()).toEqual([
+			["Needs you", ["Broken build", "Clashing header"]],
+			["Working", ["Long refactor"]],
+			["Nothing to approve yet", ["Just a question"]],
+		]);
+		const failedRow = q(view, `[data-act="open-session"][data-session="${ids[0]}"]`);
+		expect(failedRow.querySelector(".workbench-session-state")?.textContent).toBe("Failed");
+		expect(failedRow.querySelector(".workbench-session-time")).toBeNull();
+		expect(
+			q(view, `[data-act="open-session"][data-session="${ids[1]}"]`).querySelector(".workbench-session-time"),
+		).not.toBeNull();
+
+		const runningRow = q(view, `[data-act="open-session"][data-session="${ids[3]}"]`);
+		running = { ...running, updatedAt: "2026-12-06T10:00:07Z", currentActivity: "Still going" };
+		await store.refreshWorkspace(SURFACE);
+		await flush();
+		view.update();
+		expect(q(view, `[data-act="open-session"][data-session="${ids[3]}"]`)).toBe(runningRow);
+
+		unsub();
+		view.dispose();
+		store.dispose();
+	});
+
 	it("formats chopped session titles and approves without publishing once Auto-publish is switched off", async () => {
 		let current = appSummary({
 			autoPublish: true,
