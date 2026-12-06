@@ -233,7 +233,7 @@ begin
 	if not public.qorpera_can_write_profile(p_profile_id) then
 		raise exception 'Company is unavailable' using errcode = '42501'; end if;
 	perform public.qorpera_assert_surface_member(p_profile_id, true);
-	perform public.qorpera_lock_profile_gc_fence(p_profile_id);
+	perform public.qorpera_folder_machine_fence(p_profile_id);
 	perform pg_advisory_xact_lock(hashtextextended('qorpera.company-machines:' || p_profile_id::text, 0));
 	select * into v_link from public.qorpera_surface_session_computers
 	where surface_session_id = p_surface_session_id and profile_id = p_profile_id;
