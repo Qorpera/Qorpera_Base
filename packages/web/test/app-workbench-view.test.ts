@@ -1591,9 +1591,15 @@ describe("AppWorkbenchView", () => {
 		const mobile = appSummary({ kind: "mobile_app" });
 		const trackA = session(["staged"], { id: SESSION, surfaceId: mobile.id, title: "Bigger photos" });
 		const baseline = workspace([]).previewState;
-		const selectSurfaceTrackPreview = vi.fn(async (_surfaceId: string, opts?: { sessionId?: string | null }) =>
-			opts?.sessionId ? trackPreview(opts.sessionId) : baseline,
-		);
+		let serverPreview = baseline;
+		let holdNext: Promise<void> | undefined;
+		const selectSurfaceTrackPreview = vi.fn(async (_surfaceId: string, opts?: { sessionId?: string | null }) => {
+			const held = holdNext;
+			holdNext = undefined;
+			if (held) await held;
+			serverPreview = opts?.sessionId ? trackPreview(opts.sessionId) : baseline;
+			return serverPreview;
+		});
 		let failReply: (error: Error) => void = () => undefined;
 		const replySurfaceSession = vi.fn(
 			() =>
@@ -1603,7 +1609,7 @@ describe("AppWorkbenchView", () => {
 		);
 		const client = fakeClient({
 			listSurfaces: vi.fn(async () => [mobile]),
-			getSurfaceWorkspace: vi.fn(async () => workspace([trackA], { surface: mobile, previewState: baseline })),
+			getSurfaceWorkspace: vi.fn(async () => workspace([trackA], { surface: mobile, previewState: serverPreview })),
 			selectSurfaceTrackPreview,
 			replySurfaceSession,
 		});
@@ -1642,6 +1648,37 @@ describe("AppWorkbenchView", () => {
 		expect(input.value).toBe("");
 		await openSession(view, SESSION);
 		expect(input.value).toBe("Make the photos square");
+		input.value = "";
+		input.dispatchEvent(new Event("input"));
+
+		let release: () => void = () => undefined;
+		holdNext = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		press(view, '[data-act="try-here"]');
+		await flush();
+		expect(selectSurfaceTrackPreview).toHaveBeenLastCalledWith(
+			SURFACE,
+			expect.objectContaining({ sessionId: SESSION }),
+		);
+		expect(store.workspace(SURFACE)?.previewState.primary.status).toBe("live_baseline");
+		await closeSession(view);
+		release();
+		await flush();
+		await flush();
+		expect(selectSurfaceTrackPreview).toHaveBeenLastCalledWith(SURFACE, expect.objectContaining({ sessionId: null }));
+		expect(store.workspace(SURFACE)?.previewState.primary.status).toBe("live_baseline");
+
+		serverPreview = trackPreview(SESSION);
+		await store.refreshWorkspace(SURFACE);
+		view.update();
+		expect(sheet(view).hidden).toBe(true);
+		const callsBeforeTryLive = selectSurfaceTrackPreview.mock.calls.length;
+		press(view, '[data-act="try-live"]');
+		await flush();
+		expect(selectSurfaceTrackPreview.mock.calls.length).toBe(callsBeforeTryLive + 1);
+		expect(selectSurfaceTrackPreview).toHaveBeenLastCalledWith(SURFACE, expect.objectContaining({ sessionId: null }));
+		expect(store.workspace(SURFACE)?.previewState.primary.status).toBe("live_baseline");
 
 		unsub();
 		view.dispose();

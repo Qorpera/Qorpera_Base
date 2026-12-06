@@ -771,10 +771,16 @@ export class AppWorkbenchView {
 	}
 
 	#closeSession(surface: SurfaceSummary): void {
+		this.#host.store.selectTrack(surface.id, null);
+		this.#resetPreviewToLive(surface);
+	}
+
+	#resetPreviewToLive(surface: SurfaceSummary): void {
 		const store = this.#host.store;
-		store.selectTrack(surface.id, null);
 		const preview = store.workspace(surface.id)?.previewState;
-		if (preview && (preview.selectedSessionId != null || preview.primary.status !== "live_baseline")) {
+		if (!preview) return;
+		const pending = Boolean(store.state.busy[`track-preview:${surface.id}`]);
+		if (pending || preview.selectedSessionId != null || preview.primary.status !== "live_baseline") {
 			void store.selectTrackPreview(surface.id, {
 				sessionId: null,
 				activeRoute: preview.primary.activeRoute || "/",
@@ -2348,6 +2354,7 @@ export class AppWorkbenchView {
 				return;
 			}
 			case "try-live":
+				if (!this.#openSession()) this.#resetPreviewToLive(surface);
 				store.setMode("live");
 				this.#options.onFullPreview?.();
 				return;
