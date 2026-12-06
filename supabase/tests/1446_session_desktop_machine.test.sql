@@ -739,3 +739,26 @@ begin
 exception when raise_exception then
 	if sqlerrm <> 'sc-rollback' then raise; end if;
 end $$;
+
+do $$
+begin
+	perform pg_temp.base_assert(not exists (select 1 from pg_proc as proc
+			cross join lateral (select pg_get_userbyid(proc.proowner) as owner) as named
+			where proc.oid in (
+				'public.qorpera_member_machine_desktop_start_authority(uuid,text,text)'::regprocedure,
+				'public.qorpera_member_start_agent_computer(uuid,uuid)'::regprocedure,
+				'public.qorpera_list_agent_machines(uuid,uuid)'::regprocedure,
+				'public.qorpera_member_manage_company_machine(uuid,uuid,text)'::regprocedure,
+				'public.qorpera_native_machine_start(jsonb,text,text,uuid,text)'::regprocedure,
+				'public.qorpera_company_machine_takeable(public.qorpera_company_machines,jsonb,jsonb,text)'::regprocedure,
+				'public.qorpera_claude_worker_on_home(public.qorpera_company_machines,uuid,uuid)'::regprocedure,
+				'public.qorpera_folder_home_shared(public.qorpera_company_machines,uuid,uuid,uuid)'::regprocedure)
+				and (named.owner in ('anon', 'authenticated', 'service_role', 'qorpera_secret_broker')
+					or not has_table_privilege(named.owner, 'public.qorpera_surface_session_computers', 'select')
+					or not has_function_privilege(named.owner,
+						'public.qorpera_session_computer_wake_full(public.qorpera_company_machines)', 'execute')
+					or not has_function_privilege(named.owner, 'public.qorpera_session_computers_full(uuid)', 'execute')
+					or not has_function_privilege(named.owner, 'public.qorpera_session_computers_per_company()', 'execute'))),
+		'29: every function 20260930961000 patches has an owner that reaches the link and the cap');
+end $$;
+

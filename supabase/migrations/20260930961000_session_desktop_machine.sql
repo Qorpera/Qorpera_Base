@@ -677,6 +677,26 @@ end $$;
 revoke all on function public.qorpera_list_session_computer_machine(uuid, uuid, uuid)
 	from public, anon, authenticated, service_role, qorpera_secret_broker;
 
+do $$ declare v_owner name; begin
+	foreach v_owner in array array(select distinct pg_get_userbyid(proowner) from pg_proc where oid in (
+		'public.qorpera_member_machine_desktop_start_authority(uuid,text,text)'::regprocedure,
+		'public.qorpera_member_start_agent_computer(uuid,uuid)'::regprocedure,
+		'public.qorpera_list_agent_machines(uuid,uuid)'::regprocedure,
+		'public.qorpera_member_manage_company_machine(uuid,uuid,text)'::regprocedure,
+		'public.qorpera_native_machine_start(jsonb,text,text,uuid,text)'::regprocedure,
+		'public.qorpera_company_machine_takeable(public.qorpera_company_machines,jsonb,jsonb,text)'::regprocedure,
+		'public.qorpera_claude_worker_on_home(public.qorpera_company_machines,uuid,uuid)'::regprocedure,
+		'public.qorpera_folder_home_shared(public.qorpera_company_machines,uuid,uuid,uuid)'::regprocedure)) loop
+		if v_owner in ('anon', 'authenticated', 'service_role', 'qorpera_secret_broker') then
+			raise exception 'A function 20260930961000 patches has an API owner'; end if;
+		if v_owner is distinct from current_user then
+			execute format('grant select on table public.qorpera_surface_session_computers to %I', v_owner);
+			execute format('grant execute on function public.qorpera_session_computer_wake_full(public.qorpera_company_machines), '
+				'public.qorpera_session_computers_full(uuid), public.qorpera_session_computers_per_company() to %I', v_owner);
+		end if;
+	end loop;
+end $$;
+
 do $guard$
 declare v_source text := (select prosrc from pg_proc
 	where oid = 'public.qorpera_member_machine_desktop_start_authority(uuid,text,text)'::regprocedure);
