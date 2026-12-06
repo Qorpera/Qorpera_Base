@@ -19,6 +19,8 @@ import {
 	sha256Hex,
 } from "./cloud-company-folder-client.ts";
 import { CloudCompanyPathNotText } from "./cloud-company-path-gateway.ts";
+import { unavailable } from "./cloud-folder-file-tools.ts";
+import { folderWriterRefusal } from "./cloud-folder-writer-shared.ts";
 import type { CloudNativeToolIdentity } from "./cloud-native-tool-authority.ts";
 import {
 	CloudToolArgumentRefusal,
@@ -29,41 +31,10 @@ import {
 } from "./cloud-native-tool-boundary.ts";
 import type { CloudNativeToolOperations } from "./cloud-native-tool-operations.ts";
 
-/*
- * `hire_agent` as a thin writer of a folder-v2 company's agent folders (deploy/first-node/RUNTIME-COMPANY-STATE-FILES.md
- * §2 "agent.md", §5; RUNTIME-COMPANY-FOLDER-C2.md §4): one `new_folder` unit `QorperaOS/agents/<handle>` holding
- * `agent.md`, the agent's folders, and its first assignment as an open todo. The folder core's commit decides it and
- * indexes the new agent in the same transaction. A new agent folder is delegation, so the save carries the automatic
- * review's approval of this call, recorded for exactly these units (C2 R1).
- *
- * The files are checked with the arguments, before the automatic review (`check`), so a card is never raised for a
- * hire that cannot be saved. Every other check that can refuse runs before the receipt: a begun receipt that ends in
- * an error holds the run's other operations until it is resolved. The ids come from the run and the operation key.
- * The handle comes from a listing taken before the receipt and may differ on a rebuilt call; the receipt's target is
- * the agent's id, so a call that already completed replays its stored result.
- *
- * Contract 14.1 (20260929940000): an agent that cannot delegate the new agent's default access hires only on an
- * owner's or admin's answer to the review's card; the kernel's layering asks for it and the recorder checks again.
- *
- * `end_role` (the company's reading of itself, 20260930766000) is the other end of a hire: one `write` unit that sets an
- * agent's agent.md to `status: archived`, over the version read. A status change is delegation, so the save carries the
- * automatic review's approval of the call, as a hire's does. The agent is read before the review (`prepareEndRole`),
- * which refuses the Co-Founder, the calling agent and a handle that is no agent's folder, and gives the card the agent's
- * name. An agent already archived is told apart by the call's receipt (reviews r1 and r2 of #1819), looked up read
- * only (`runReceiptExists`) before the review and again before the receipt: with one, the call is a repeat of a call
- * that archived it, and goes on to its receipt, which replays its stored answer, in this run or a resumed one; with
- * none, it is a new call on a role that has already ended, refused before the review with no receipt and no commit.
- * Once archived, the folder core's follow-up pauses its routines, revokes its access and closes its threads; its files
- * stay, and a member who sets it active again brings it back.
- */
-
 const TOOL_VERSION = "folder-v2/1";
-/** A todo's title is one line of at most 200 bytes (§2 "todo"). */
 const TITLE_BYTES = 200;
-/** The folders a seeded agent has (the Co-Founder's in the seeded tree). */
 const AGENT_FOLDERS = ["memory", "skills", "routines", "todos"] as const;
 const FIRST_TODO = "todos/first-assignment.md";
-/** The agent folder listing this writer reads, at most: far beyond any company's roster. */
 const MAX_AGENTS = 10_000;
 
 export interface CloudFolderHire {
@@ -107,17 +78,13 @@ function plainMessage(message: string): string {
 	return message.replace(/[^\u0020-\u007e\u00c0-\u00ff]/g, "-");
 }
 
-/** One id per (namespace, run, operation key), formatted as the legacy hire's agent id (cloud-hiring-tools.ts), in a
- * namespace of its own so it never meets the legacy hire's or a group chat's. */
 export function hashedId(namespace: string, runId: string, operationKey: string): string {
 	const hex = createHash("sha256").update(`${namespace}:${runId}:${operationKey}`).digest("hex");
 	return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-${((Number.parseInt(hex[16] ?? "0", 16) & 3) | 8).toString(16)}${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
 }
 
-/** The first assignment's first line, as one line of at most 200 bytes, for the todo's title. */
 function titleOf(assignment: string): string {
 	const line = (assignment.split(/\r?\n/).find((item) => item.trim()) ?? "")
-		// A title is one line without control characters.
 		.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ")
 		.replace(/\s+/g, " ")
 		.trim();
@@ -129,7 +96,6 @@ function titleOf(assignment: string): string {
 	return title.trim() || "First assignment";
 }
 
-/** What the shared parser found, within the boundary's plain one-kilobyte message. */
 export function invalidMessage(
 	problems: readonly { message: string }[],
 	opening = "This hire cannot be saved as the company's files",
@@ -143,7 +109,6 @@ export function invalidMessage(
 	return message;
 }
 
-/** The new agent's two files, for a handle and ids. */
 function hireFiles(request: CloudFolderTeamMember, agentId: string, todoId: string, requesterUserId: string) {
 	return {
 		agent: writeAgentFile({
@@ -168,7 +133,6 @@ function hireFiles(request: CloudFolderTeamMember, agentId: string, todoId: stri
 	};
 }
 
-/** The parser's problems with the two files at a handle. */
 function problemsOf(root: string, files: { agent: string; todo: string }): { message: string }[] {
 	const problems: { message: string }[] = [];
 	for (const [path, text] of [
@@ -186,19 +150,12 @@ const PLACEHOLDER_ID = "00000000-0000-4000-8000-000000000000";
 
 export interface CloudFolderRoleEnd {
 	readonly operationKey: string;
-	/** The agent's handle, its folder name under QorperaOS/agents. */
 	readonly agent: string;
-	/** One sentence a founder reads. */
 	readonly reason: string;
 }
 
-/** An end of a role's logical operation key, as its receipt is kept under it (with the tool's name before it). */
 const endRoleKey = (request: CloudFolderRoleEnd) => `end-role:${request.operationKey}`;
 
-/** An agent's file as an end of its role reads it, or a refusal the model can act on: no agent's folder, the
- * Co-Founder, the calling agent. Read before the review and again before the receipt; none of these changes when the
- * call's own archive lands, so a repeated call still reaches its receipt. An archived agent is not refused here: only
- * a call with no receipt is (`#refuseEnded`). */
 async function roleOf(
 	folder: CloudCompanyFolderClient,
 	identity: CloudNativeToolIdentity,
@@ -215,7 +172,7 @@ async function roleOf(
 		found = await folder.readText(path, COMPANY_STATE_FILE_MAX_BYTES, signal);
 	} catch (error) {
 		if (error instanceof CloudCompanyPathNotText) throw none();
-		throw error;
+		return unavailable(error, "saved");
 	}
 	const parsed = found ? parseCompanyStateFile(path, found.text) : null;
 	if (!found || !parsed?.ok || parsed.file.kind !== "agent") throw none();
@@ -225,7 +182,6 @@ async function roleOf(
 	return { entry: found.entry, text: found.text, agent, path };
 }
 
-/** Hires agents as folders of the company. */
 export class CloudFolderHiring {
 	readonly #folder: CloudCompanyFolderClient;
 	readonly #operations: CloudNativeToolOperations;
@@ -241,8 +197,6 @@ export class CloudFolderHiring {
 		this.#identity = options.identity;
 	}
 
-	/** The files' own checks, which need no reads: with the arguments, before the automatic review. The handle and the
-	 * ids are placeholders; the real ones cannot add a problem (the handle is a free folder name). */
 	check(request: CloudFolderHire): void {
 		const problems = problemsOf(
 			osPath("agents/agent"),
@@ -251,17 +205,17 @@ export class CloudFolderHiring {
 		if (problems.length) throw new CloudToolArgumentRefusal(invalidMessage(problems));
 	}
 
-	/** An archived agent's role, for a call with no receipt under its key: a new call on a role that has already ended,
-	 * refused before anything begins. A repeat of a call that archived it has a receipt and goes on to it. */
 	async #refuseEnded(request: CloudFolderRoleEnd, agent: AgentFile, signal: AbortSignal): Promise<void> {
 		if (agent.status !== "archived") return;
-		// The operations layer's key for this call (`<tool>:<logicalOperationKey>`, cloud-native-tool-operations.ts).
-		if (!(await this.#folder.runReceiptExists(`end_role:${endRoleKey(request)}`, signal)))
-			throw new CloudToolRefusal(`${agent.name}'s role has already ended`);
+		let exists: boolean;
+		try {
+			exists = await this.#folder.runReceiptExists(`end_role:${endRoleKey(request)}`, signal);
+		} catch (error) {
+			return unavailable(error, "saved");
+		}
+		if (!exists) throw new CloudToolRefusal(`${agent.name}'s role has already ended`);
 	}
 
-	/** What ending a role changes, read before the automatic review: the request with the agent's name, for its card, and
-	 * `ended` for a repeat of a call that already archived it. A new call on a role that has already ended is refused. */
 	async prepareEndRole(
 		request: CloudFolderRoleEnd,
 		signal: AbortSignal,
@@ -277,7 +231,6 @@ export class CloudFolderHiring {
 
 	async endRole(request: CloudFolderRoleEnd, context: CloudToolContext): Promise<CloudToolContent> {
 		const signal = context.signal;
-		// A commit no one can complete would fence this run's later operations: refuse before writing anything.
 		if (!this.#operations.completesFolderCommits) throw new Error("This run cannot complete folder writes");
 		const actionReviewId = context.actionReviewId;
 		if (!actionReviewId)
@@ -285,7 +238,6 @@ export class CloudFolderHiring {
 				"Ending a role needs the automatic review's approval of this call, and it has none: call again, and if this repeats tell the member",
 			);
 		const role = await roleOf(this.#folder, this.#identity, request.agent, signal);
-		// Archived meanwhile, by another call: refused before the receipt as in prepare. A repeat goes on to its receipt.
 		await this.#refuseEnded(request, role.agent, signal);
 		const name = role.agent.name;
 		const folder = osPath(`agents/${request.agent}`);
@@ -306,8 +258,8 @@ export class CloudFolderHiring {
 				target: { agentId: role.agent.id },
 				requiresCompanyRevision: true,
 			},
-			// The folder core decides at the commit, under this call's receipt.
 			authorize: async () => {},
+			refused: folderWriterRefusal,
 			perform: async (_operation, { receiptId, signal: performSignal }) => {
 				const staged = await this.#folder.stage(units, performSignal);
 				const reviewId = await this.#folder.recordReview(
@@ -349,7 +301,6 @@ export class CloudFolderHiring {
 
 	async hire(request: CloudFolderHire, context: CloudToolContext): Promise<CloudToolContent> {
 		const signal = context.signal;
-		// A commit no one can complete would fence this run's later operations: refuse before writing anything.
 		if (!this.#operations.completesFolderCommits) throw new Error("This run cannot complete folder writes");
 		const actionReviewId = context.actionReviewId;
 		if (!actionReviewId)
@@ -364,8 +315,12 @@ export class CloudFolderHiring {
 			hashedId("qorpera.folder-hire-todo/v1", runId, request.operationKey),
 			this.#identity.requesterUserId,
 		);
-		// The handle: the name as a folder name, numbered past the names taken (§1 "Names").
-		const listing = await this.#folder.listAll(osPath("agents"), { maxEntries: MAX_AGENTS }, signal);
+		let listing: Awaited<ReturnType<CloudCompanyFolderClient["listAll"]>>;
+		try {
+			listing = await this.#folder.listAll(osPath("agents"), { maxEntries: MAX_AGENTS }, signal);
+		} catch (error) {
+			return unavailable(error, "saved");
+		}
 		const taken = new Set<string>(COMPANY_STATE_RESERVED_AGENT_NAMES);
 		for (const entry of listing.entries) taken.add((entry.path.split("/").at(-1) ?? "").toLowerCase());
 		const handle = freeCompanyStateName(request.name, "agent", taken);
@@ -388,8 +343,8 @@ export class CloudFolderHiring {
 				target: { agentId },
 				requiresCompanyRevision: true,
 			},
-			// The folder core decides at the commit, under this call's receipt.
 			authorize: async () => {},
+			refused: folderWriterRefusal,
 			perform: async (_operation, { receiptId, signal: performSignal }) => {
 				const staged = await this.#folder.stage(units, performSignal);
 				const reviewId = await this.#folder.recordReview(
@@ -462,7 +417,12 @@ export class CloudFolderHiring {
 		if (request.hires.length < TEAM_HIRES_MIN || request.hires.length > TEAM_HIRES_MAX)
 			throw new Error("Invalid team hire");
 		const runId = this.#identity.runId;
-		const listing = await this.#folder.listAll(osPath("agents"), { maxEntries: MAX_AGENTS }, signal);
+		let listing: Awaited<ReturnType<CloudCompanyFolderClient["listAll"]>>;
+		try {
+			listing = await this.#folder.listAll(osPath("agents"), { maxEntries: MAX_AGENTS }, signal);
+		} catch (error) {
+			return unavailable(error, "saved");
+		}
 		const taken = new Set<string>(COMPANY_STATE_RESERVED_AGENT_NAMES);
 		for (const entry of listing.entries) taken.add((entry.path.split("/").at(-1) ?? "").toLowerCase());
 		const team = request.hires.map((hire, index) => {
@@ -502,6 +462,7 @@ export class CloudFolderHiring {
 				requiresCompanyRevision: true,
 			},
 			authorize: async () => {},
+			refused: folderWriterRefusal,
 			perform: async (_operation, { receiptId, signal: performSignal }) => {
 				const staged = await this.#folder.stage(units, performSignal);
 				const reviewId = await this.#folder.recordReview(

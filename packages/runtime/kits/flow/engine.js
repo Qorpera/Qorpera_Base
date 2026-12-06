@@ -1,14 +1,7 @@
-// The flow kit's engine: "Where does it come from, and where does it go?"
-// Money or people as a river: wide soft bands from where they come (on the left) through the company (a bar in the
-// middle) to where they go (on the right), or straight from each source to each end, every band as wide as its
-// amount. A few bands only: past six on a side the smallest join one band, "Other". One big number stands at the top;
-// a member points at a band (or steps with the arrow keys) and the number becomes that band's.
-// The agent writes only flow.json (see KIT.md). Plain ES2020, one IIFE, no network, colours only from --q-* tokens.
 (() => {
 	"use strict";
 
 	const KIT = window.QORPERA_KIT || {};
-	// A concept's page is the thing itself: no title block (kitPage says so, never the data).
 	const BARE = KIT.concept === true;
 	const D = document;
 	const SVGNS = "http://www.w3.org/2000/svg";
@@ -27,7 +20,6 @@
 	const reduceMQ = window.matchMedia ? window.matchMedia("(prefers-reduced-motion: reduce)") : { matches: false };
 	const still = () => reduceMQ.matches;
 
-	// ---------------------------------------------------------------- style
 	const CSS = `
 body{margin:0}
 .fk{position:relative;box-sizing:border-box;min-height:100vh;padding:clamp(16px,2.6vw,36px);background:var(--q-bg);color:var(--q-text);font-family:var(--q-font);display:flex;flex-direction:column;-webkit-tap-highlight-color:transparent;overflow-x:hidden;
@@ -84,7 +76,6 @@ body{margin:0}
 @media (prefers-reduced-motion:reduce){.fk *,.fk *::before,.fk *::after{transition:none!important;animation:none!important}}
 `;
 
-	// ---------------------------------------------------------------- helpers
 	const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 	const list = (v) => (Array.isArray(v) ? v : []);
 	const text = (v) => (typeof v === "string" ? v : typeof v === "number" && Number.isFinite(v) ? String(v) : "");
@@ -119,21 +110,22 @@ body{margin:0}
 		return `var(--q-${tone})`;
 	}
 
-	// The page's own element: it takes the place of the one before and leaves the rest of the body (the pictures the
-	// page names in #kit-media) where it is.
 	function show(main) {
 		for (const old of D.querySelectorAll("body > main.fk")) old.remove();
 		D.body.append(main);
 	}
 
-	// ---------------------------------------------------------------- data
 	function amount(raw) {
 		const value = num(raw.value);
 		const state = STATES.includes(raw.state) ? raw.state : value === null ? "unknown" : "known";
 		return { value: state === "unknown" || value === null ? null : Math.max(0, value), state: value === null ? "unknown" : state };
 	}
-	const idOf = (raw, at, side) => (typeof raw.id === "string" && raw.id.trim() ? raw.id.trim() : typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : `${side}${at}`);
-	// What several amounts add up to: their sum, assumed where one is, not known where all are.
+	const idOf = (raw, at, side) =>
+		typeof raw.id === "string" && raw.id.trim()
+			? raw.id.trim()
+			: typeof raw.name === "string" && raw.name.trim()
+				? raw.name.trim()
+				: `${side}${at}`;
 	function sum(parts) {
 		const known = parts.filter((p) => p.value !== null);
 		if (!known.length) return { value: null, state: "unknown" };
@@ -141,8 +133,7 @@ body{margin:0}
 		return { value, state: known.length < parts.length || parts.some((p) => p.state === "assumed") ? "assumed" : "known" };
 	}
 
-	// A side of more than MAX.side ends: the largest stay in their order, a kept one always, and the rest join "Other".
-	function cap(nodes, words) {
+	function cap(nodes, words, which) {
 		if (nodes.length <= MAX.side) return { nodes, merged: new Map() };
 		const room = MAX.side - 1;
 		const kept = nodes.filter((n) => n.kept).slice(0, room);
@@ -153,7 +144,7 @@ body{margin:0}
 			.slice(0, room - kept.length);
 		const stay = new Set([...kept, ...ranked]);
 		const gone = nodes.filter((n) => !stay.has(n));
-		const other = { id: "\u0000other", name: words.other, tone: "other", kept: false, ...sum(gone) };
+		const other = { id: `\u0000other:${which}`, name: words.other, tone: "other", kept: false, ...sum(gone) };
 		const merged = new Map(gone.map((n) => [n.id, other.id]));
 		const out = nodes.filter((n) => stay.has(n) && !n.kept);
 		out.push(other, ...nodes.filter((n) => stay.has(n) && n.kept));
@@ -164,7 +155,11 @@ body{margin:0}
 		if (!isObj(raw)) throw new Error("not an object");
 		const lang = typeof raw.lang === "string" && /^[a-z]{2,3}(?:-[A-Za-z]{2})?$/.test(raw.lang) ? raw.lang : "en";
 		const words = { ...WORDS };
-		if (isObj(raw.words)) for (const k of Object.keys(WORDS)) if (typeof raw.words[k] === "string" && raw.words[k].trim()) words[k] = cut(raw.words[k], MAX.word);
+		if (isObj(raw.words)) {
+			for (const k of Object.keys(WORDS)) {
+				if (typeof raw.words[k] === "string" && raw.words[k].trim()) words[k] = cut(raw.words[k], MAX.word);
+			}
+		}
 		const linked = Array.isArray(raw.links) && raw.links.length > 0;
 		const side = (items, which, tone) => {
 			const seen = new Set();
@@ -177,10 +172,8 @@ body{margin:0}
 				const kept = which === "to" && n.kept === true;
 				out.push({ id, name: cut(n.name, MAX.name), tone: TONES.includes(n.tone) ? n.tone : kept ? "good" : tone, kept, ...amount(n) });
 			});
-			// the kept ones last, under the rest, as the sketch of the money river has them
 			return out.filter((n) => !n.kept).concat(out.filter((n) => n.kept));
 		};
-		// through the middle money comes in green; straight through, the bands take the colour of where they end
 		let from = side(raw.from, "from", linked ? "ink" : "good");
 		let to = side(raw.to, "to", "warm");
 		if (!from.length || !to.length) throw new Error("no ends");
@@ -192,16 +185,17 @@ body{margin:0}
 				const b = to.find((n) => n.id === l.to);
 				if (a && b) links.push({ from: a.id, to: b.id, ...amount(l) });
 			}
-			// an end's amount is what its bands carry
-			for (const n of [...from, ...to]) Object.assign(n, sum(links.filter((l) => l.from === n.id || l.to === n.id)));
+			for (const n of from) Object.assign(n, sum(links.filter((l) => l.from === n.id)));
+			for (const n of to) Object.assign(n, sum(links.filter((l) => l.to === n.id)));
 			from = from.filter((n) => links.some((l) => l.from === n.id));
 			to = to.filter((n) => links.some((l) => l.to === n.id));
 			if (!from.length || !to.length) throw new Error("no links");
 		}
-		const left = cap(from, words);
-		const right = cap(to, words);
+		const left = cap(from, words, "from");
+		const right = cap(to, words, "to");
+		let leftNodes = left.nodes;
+		let rightNodes = right.nodes;
 		if (linked) {
-			// bands of ends that joined Other join as well, one band from each end to each end
 			const joined = new Map();
 			for (const l of links) {
 				const a = left.merged.get(l.from) || l.from;
@@ -210,7 +204,20 @@ body{margin:0}
 				if (!joined.has(key)) joined.set(key, { from: a, to: b, parts: [] });
 				joined.get(key).parts.push(l);
 			}
-			links = [...joined.values()].map((j) => ({ from: j.from, to: j.to, ...sum(j.parts) })).slice(0, MAX.links);
+			links = [...joined.values()].map((j) => ({ from: j.from, to: j.to, ...sum(j.parts) }));
+			if (links.length > MAX.links) {
+				links = links
+					.map((l, order) => ({ l, order }))
+					.sort((a, b) => (b.l.value ?? -1) - (a.l.value ?? -1) || a.order - b.order)
+					.slice(0, MAX.links)
+					.sort((a, b) => a.order - b.order)
+					.map((x) => x.l);
+			}
+			for (const n of leftNodes) Object.assign(n, sum(links.filter((l) => l.from === n.id)));
+			for (const n of rightNodes) Object.assign(n, sum(links.filter((l) => l.to === n.id)));
+			leftNodes = leftNodes.filter((n) => links.some((l) => l.from === n.id));
+			rightNodes = rightNodes.filter((n) => links.some((l) => l.to === n.id));
+			if (!leftNodes.length || !rightNodes.length) throw new Error("no links");
 		}
 		let headline = null;
 		if (isObj(raw.headline)) {
@@ -218,15 +225,12 @@ body{margin:0}
 			const state = STATES.includes(raw.headline.state) ? raw.headline.state : value === null ? "unknown" : "known";
 			headline = { value: state === "unknown" ? null : value, state, label: cut(raw.headline.label, MAX.label) };
 		}
-		// Through the middle, what came in and what went out are the same money. Where the agent's two sides differ by
-		// more than a rounding (1 %), the side that is short gets the difference as a quiet band of its own, in the data's
-		// own word (words.rest), so no band is drawn wider or narrower than its amount. Not while an amount is not known.
 		const known = (nodes) => (nodes.every((n) => n.value !== null) ? nodes.reduce((t, n) => t + n.value, 0) : null);
-		const came = known(left.nodes);
-		const went = known(right.nodes);
+		const came = known(leftNodes);
+		const went = known(rightNodes);
 		if (!linked && came !== null && went !== null && Math.abs(came - went) > Math.max(came, went) * 0.01) {
 			const rest = { id: "\u0000rest", name: words.rest, tone: "other", kept: false, rest: true, value: Math.abs(came - went), state: "known" };
-			const short = came > went ? right.nodes : left.nodes;
+			const short = came > went ? rightNodes : leftNodes;
 			const at = short.findIndex((n) => n.kept);
 			short.splice(at < 0 ? short.length : at, 0, rest);
 		}
@@ -238,8 +242,8 @@ body{margin:0}
 			title: cut(raw.title, MAX.title),
 			line: cut(raw.line, MAX.line),
 			unit: cut(raw.unit, MAX.unit),
-			from: left.nodes,
-			to: right.nodes,
+			from: leftNodes,
+			to: rightNodes,
 			links: linked ? links : null,
 			middle,
 			headline,
@@ -247,13 +251,11 @@ body{margin:0}
 		};
 	}
 
-	// The bands a member steps through: through the middle, one for each end; straight through, one for each pair.
 	function bandsOf(m) {
 		if (m.links) return m.links.map((l) => ({ kind: "link", ...l, tone: m.to.find((n) => n.id === l.to).tone }));
 		return [...m.from.map((n) => ({ kind: "from", ...n, end: n.id })), ...m.to.map((n) => ({ kind: "to", ...n, end: n.id }))];
 	}
 
-	// ---------------------------------------------------------------- numbers
 	function formats(m) {
 		const all = [...m.from, ...m.to].map((n) => n.value).filter((v) => v !== null);
 		const span = all.length ? Math.max(...all) : 0;
@@ -270,7 +272,6 @@ body{margin:0}
 	}
 	const fmt = (m) => m.f || (m.f = formats(m));
 
-	// ---------------------------------------------------------------- page
 	let style = null;
 	function ensureStyle() {
 		if (style) return;
@@ -294,7 +295,13 @@ body{margin:0}
 		if (m.source) title.append(h("a", "fk-src", { href: m.source, title: m.words.source, "aria-label": m.words.source }, "↗"));
 		root.append(h("header", "fk-head", null, title, m.line ? h("p", "fk-line", null, m.line) : null));
 		const hero = h("div", "fk-hero", { "aria-live": "polite" });
-		const stage = h("div", "fk-stage", { tabindex: "0", role: "slider", "aria-label": m.title || m.words.total, "aria-valuemin": "0", "aria-valuemax": String(Math.max(0, ui.bands.length - 1)) });
+		const stage = h("div", "fk-stage", {
+			tabindex: "0",
+			role: "slider",
+			"aria-label": m.title || m.words.total,
+			"aria-valuemin": "0",
+			"aria-valuemax": String(Math.max(0, ui.bands.length - 1)),
+		});
 		root.append(hero, stage);
 		show(root);
 		ui.root = root;
@@ -315,7 +322,6 @@ body{margin:0}
 		return { W, H };
 	}
 
-	// A soft band from one edge to another: [x, top, bottom] at each end.
 	function ribbon(a, b) {
 		const mx = (a[0] + b[0]) / 2;
 		return `M${r1(a[0])} ${r1(a[1])}C${r1(mx)} ${r1(a[1])} ${r1(mx)} ${r1(b[1])} ${r1(b[0])} ${r1(b[1])}L${r1(b[0])} ${r1(b[2])}C${r1(mx)} ${r1(b[2])} ${r1(mx)} ${r1(a[2])} ${r1(a[0])} ${r1(a[2])}Z`;
@@ -331,9 +337,9 @@ body{margin:0}
 		const f = fmt(m);
 		const small = W < 600;
 		ui.root.classList.toggle("small", small);
-		// the columns of names: as wide as the longest name or amount, at most a quarter of the page
 		const per = small ? 7.3 : 8.4;
-		const longest = (nodes) => Math.max(...nodes.map((n) => Math.max(Array.from(n.name).length, (n.value === null ? 1 : f.num(n.value).length + Array.from(m.unit).length + 1) * 0.86)));
+		const longest = (nodes) =>
+			Math.max(...nodes.map((n) => Math.max(Array.from(n.name).length, (n.value === null ? 1 : f.num(n.value).length + Array.from(m.unit).length + 1) * 0.86)));
 		const colL = Math.min(W * (small ? 0.27 : 0.22), longest(m.from) * per + 14);
 		const colR = Math.min(W * (small ? 0.27 : 0.22), longest(m.to) * per + 14);
 		const bar = small ? 10 : 14;
@@ -344,7 +350,6 @@ body{margin:0}
 		const padT = 4;
 		const padB = m.middle ? 28 : 6;
 		const gap = small ? 10 : 18;
-		// a band nobody knows the size of: open, as wide as a small band, with a "?" in it
 		const stub = small ? 16 : 24;
 		const total = (nodes) => nodes.reduce((t, n) => t + (n.value ?? 0), 0);
 		const stubs = (nodes) => nodes.filter((n) => n.value === null).length * stub;
@@ -352,20 +357,19 @@ body{margin:0}
 		const most = Math.max(total(m.from), total(m.to), 1e-9);
 		const k = Math.max(0, Math.min(room(m.from) / Math.max(total(m.from), 1e-9), room(m.to) / Math.max(total(m.to), 1e-9), (H - padT - padB - stub * 2) / most));
 		const bands = ui.bands;
-		// a band's width; straight through, an end is as tall as its bands together
 		const hb = (b) => (b.value === null ? stub : Math.max(m.links ? 1.5 : 2, b.value * k));
-		const hOf = (n) => (m.links ? bands.filter((b) => b.from === n.id || b.to === n.id).reduce((t, b) => t + hb(b), 0) : hb(n));
-		const place = (nodes) => {
-			const height = nodes.reduce((t, n) => t + hOf(n), 0) + (nodes.length - 1) * gap;
+		const hOf = (n, side) => (m.links ? bands.filter((b) => b[side] === n.id).reduce((t, b) => t + hb(b), 0) : hb(n));
+		const place = (nodes, side) => {
+			const height = nodes.reduce((t, n) => t + hOf(n, side), 0) + (nodes.length - 1) * gap;
 			let y = padT + (H - padT - padB - height) / 2;
 			return nodes.map((n) => {
-				const at = { n, y, h: hOf(n) };
+				const at = { n, y, h: hOf(n, side) };
 				y += at.h + gap;
 				return at;
 			});
 		};
-		const L = place(m.from);
-		const R = place(m.to);
+		const L = place(m.from, "from");
+		const R = place(m.to, "to");
 		const svg = s("svg", { viewBox: `0 0 ${W} ${H}`, width: W, height: H, "aria-hidden": "true" });
 		const ins = s("g", { class: "fk-in" });
 		const outs = s("g", { class: "fk-out" });
@@ -373,41 +377,66 @@ body{margin:0}
 		const labs = s("g", { class: "fk-labs" });
 		const els = [];
 		const bandEl = (band, d, idx, g, ends) => {
-			const p = s("path", { class: `fk-band${band.rest ? " rest" : band.value === null ? " unk" : band.state === "assumed" ? " a" : ""}`, d, "data-k": idx });
+			const p = s("path", {
+				class: `fk-band${band.rest ? " rest" : band.value === null ? " unk" : band.state === "assumed" ? " a" : ""}`,
+				d,
+				"data-k": idx,
+			});
 			p.style.setProperty("--fk-tone", toneVar(band.tone));
 			g.append(p);
 			(els[idx] = els[idx] || []).push(p);
-			if (band.value === null) g.append(s("text", { class: "fk-q", x: r1((ends[0][0] + ends[1][0]) / 2), y: r1((ends[0][1] + ends[0][2] + ends[1][1] + ends[1][2]) / 4), "data-k": idx }, "?"));
+			if (band.value === null) {
+				g.append(
+					s(
+						"text",
+						{
+							class: "fk-q",
+							x: r1((ends[0][0] + ends[1][0]) / 2),
+							y: r1((ends[0][1] + ends[0][2] + ends[1][1] + ends[1][2]) / 4),
+							"data-k": idx,
+						},
+						"?",
+					),
+				);
+			}
 		};
 		if (!m.links) {
-			// through the middle: each end's band meets the middle's bar, stacked in the ends' order
 			const inH = L.reduce((t, a) => t + a.h, 0);
 			const outH = R.reduce((t, a) => t + a.h, 0);
 			const midH = Math.max(inH, outH);
 			const midY = padT + (H - padT - padB - midH) / 2;
 			let yi = midY + (midH - inH) / 2;
 			L.forEach((a, i) => {
-				const ends = [[x0 + bar, a.y, a.y + a.h], [xm, yi, yi + a.h]];
+				const ends = [
+					[x0 + bar, a.y, a.y + a.h],
+					[xm, yi, yi + a.h],
+				];
 				bandEl(bands[i], ribbon(...ends), i, ins, ends);
 				yi += a.h;
 			});
 			let yo = midY + (midH - outH) / 2;
 			R.forEach((a, i) => {
 				const idx = L.length + i;
-				const ends = [[xm + midW, yo, yo + a.h], [x2, a.y, a.y + a.h]];
+				const ends = [
+					[xm + midW, yo, yo + a.h],
+					[x2, a.y, a.y + a.h],
+				];
 				bandEl(bands[idx], ribbon(...ends), idx, outs, ends);
 				yo += a.h;
 			});
 			bars.append(s("rect", { class: "fk-mid", x: r1(xm), y: r1(midY), width: midW, height: r1(midH), rx: 5 }));
 			if (m.middle) labs.append(s("text", { class: "fk-mid-t", x: r1(xm + midW / 2), y: r1(midY + midH + 20) }, m.middle));
 		} else {
-			// straight through: at each end its bands stack in the order of the ends across
 			const offL = new Map(L.map((a) => [a.n.id, a.y]));
 			const offR = new Map(R.map((a) => [a.n.id, a.y]));
 			const order = (side, id) => side.findIndex((a) => a.n.id === id);
-			const byLeft = bands.map((b, i) => ({ b, i })).sort((p, q) => order(L, p.b.from) - order(L, q.b.from) || order(R, p.b.to) - order(R, q.b.to));
+			const byLeft = bands
+				.map((b, i) => ({ b, i }))
+				.sort((p, q) => order(L, p.b.from) - order(L, q.b.from) || order(R, p.b.to) - order(R, q.b.to));
 			const startR = new Map();
-			for (const { b, i } of bands.map((b, i) => ({ b, i })).sort((p, q) => order(R, p.b.to) - order(R, q.b.to) || order(L, p.b.from) - order(L, q.b.from))) {
+			for (const { b, i } of bands
+				.map((b, i) => ({ b, i }))
+				.sort((p, q) => order(R, p.b.to) - order(R, q.b.to) || order(L, p.b.from) - order(L, q.b.from))) {
 				const y = offR.get(b.to);
 				startR.set(i, y);
 				offR.set(b.to, y + hb(b));
@@ -416,23 +445,41 @@ body{margin:0}
 				const y = offL.get(b.from);
 				offL.set(b.from, y + hb(b));
 				const yr = startR.get(i);
-				const ends = [[x0 + bar, y, y + hb(b)], [x2, yr, yr + hb(b)]];
+				const ends = [
+					[x0 + bar, y, y + hb(b)],
+					[x2, yr, yr + hb(b)],
+				];
 				bandEl(b, ribbon(...ends), i, ins, ends);
 			}
 		}
-		// the ends' bars and their names, the names kept apart where bands are thin
 		const label = (a, x, anchor, idxs) => {
 			const n = a.n;
-			const bar_ = s("rect", { class: `fk-bar${n.value === null || n.rest ? " unk" : ""}`, x: r1(x), y: r1(a.y), width: bar, height: r1(a.h), rx: Math.min(4, bar / 3) });
+			const bar_ = s("rect", {
+				class: `fk-bar${n.value === null || n.rest ? " unk" : ""}`,
+				x: r1(x),
+				y: r1(a.y),
+				width: bar,
+				height: r1(a.h),
+				rx: Math.min(4, bar / 3),
+			});
 			bar_.style.setProperty("--fk-tone", toneVar(n.tone));
 			bars.append(bar_);
 			const share = n.value === null ? "?" : `${f.num(n.value)}${m.unit ? ` ${m.unit}` : ""}`;
-			const g = s("g", { class: `fk-lab${n.rest ? " rest" : ""}`, "data-k": idxs[0], "data-n": n.id });
+			const g = s("g", { class: `fk-lab${n.rest ? " rest" : ""}`, "data-k": idxs.length ? idxs[0] : null, "data-n": n.id });
 			const tx = anchor === "end" ? x - 10 : x + bar + 10;
-			// a finger's room round the name and the bar, so a thin band is as easy to pick as a wide one
 			const wide = Math.max(Array.from(n.name).length * per, share.length * per * 0.86) + bar + 18;
-			const hit = s("rect", { class: "fk-hit", x: r1(anchor === "end" ? x + bar - wide : x), width: r1(wide), height: 44, fill: "transparent" });
-			g.append(s("text", { class: "fk-name", x: r1(tx), "text-anchor": anchor }, n.name), s("text", { class: "fk-amt", x: r1(tx), "text-anchor": anchor }, share), hit);
+			const hit = s("rect", {
+				class: "fk-hit",
+				x: r1(anchor === "end" ? x + bar - wide : x),
+				width: r1(wide),
+				height: 44,
+				fill: "transparent",
+			});
+			g.append(
+				s("text", { class: "fk-name", x: r1(tx), "text-anchor": anchor }, n.name),
+				s("text", { class: "fk-amt", x: r1(tx), "text-anchor": anchor }, share),
+				hit,
+			);
 			labs.append(g);
 			for (const idx of idxs) (els[idx] = els[idx] || []).push(g);
 			return { g, y: a.y + a.h / 2 };
@@ -465,7 +512,6 @@ body{margin:0}
 		paint();
 	}
 
-	// The big number, the picked band, and what a reader hears.
 	function paint() {
 		const m = ui.model;
 		if (!m || !ui.hero) return;
@@ -479,9 +525,8 @@ body{margin:0}
 			state = b.state;
 			const ends = b.kind === "link" ? [m.from.find((n) => n.id === b.from).name, m.to.find((n) => n.id === b.to).name] : [b.name];
 			what.push(h("b", null, null, ends.join(" → ")));
-			// a share of all the side's bands, the one for what is not accounted for too, so a side's shares add up
 			const side = b.kind === "to" ? m.to : m.from;
-			const whole = side.every((n) => n.value !== null) ? side.reduce((sum, n) => sum + n.value, 0) : 0;
+			const whole = side.every((n) => n.value !== null) ? side.reduce((acc, n) => acc + n.value, 0) : 0;
 			if (value !== null && whole) what.push(h("span", null, null, f.share(value / whole)));
 		} else if (m.headline) {
 			value = m.headline.value;
@@ -497,17 +542,17 @@ body{margin:0}
 		if (value === null) what.push(h("span", "fk-tag", null, m.words.unknown));
 		ui.hero.replaceChildren(row, h("div", "fk-sub", null, what));
 		ui.root.classList.toggle("picking", b !== null);
-		// the picked band, and the names of its ends (an end's name stands for all its bands)
 		for (const el of ui.stage.querySelectorAll(".on")) el.classList.remove("on");
 		if (b) for (const el of (ui.els && ui.els[ui.pick]) || []) el.classList.add("on");
 		if (ui.stage) {
 			ui.stage.setAttribute("aria-valuenow", String(ui.pick === null ? 0 : ui.pick));
-			ui.stage.setAttribute("aria-valuetext", `${b ? `${b.kind === "link" ? `${m.from.find((x) => x.id === b.from).name} → ${m.to.find((x) => x.id === b.to).name}` : b.name}: ` : ""}${value === null ? "?" : f.num(value)}${value !== null && m.unit ? ` ${m.unit}` : ""}`);
+			ui.stage.setAttribute(
+				"aria-valuetext",
+				`${b ? `${b.kind === "link" ? `${m.from.find((x) => x.id === b.from).name} → ${m.to.find((x) => x.id === b.to).name}` : b.name}: ` : ""}${value === null ? "?" : f.num(value)}${value !== null && m.unit ? ` ${m.unit}` : ""}`,
+			);
 		}
 	}
-	// What a side's ends add up to: the whole the big number shows, "?" while one end is not known.
 	function sumOf(all) {
-		// the band for what is not accounted for is no end of the company's own
 		const nodes = all.filter((n) => !n.rest);
 		if (nodes.some((n) => n.value === null)) return { value: null, state: "unknown" };
 		return { value: nodes.reduce((t, n) => t + n.value, 0), state: nodes.some((n) => n.state === "assumed") ? "assumed" : "known" };
@@ -528,8 +573,6 @@ body{margin:0}
 			setPick(at(e));
 		});
 		stage.addEventListener("pointerdown", (e) => setPick(at(e)));
-		// a finger that lifts leaves what it picked (a tap is how a phone picks; the touch ends before the focus comes),
-		// a pointer that leaves takes it away
 		stage.addEventListener("pointerleave", (e) => {
 			if (e.pointerType !== "touch") setPick(null);
 		});
@@ -551,7 +594,6 @@ body{margin:0}
 		});
 	}
 
-	// ---------------------------------------------------------------- size changes
 	let resizeFrame = 0;
 	function onResize() {
 		cancelAnimationFrame(resizeFrame);
@@ -565,21 +607,24 @@ body{margin:0}
 	}
 	window.addEventListener("resize", onResize);
 
-	// ---------------------------------------------------------------- loading
 	let lastRead = 0;
 	let pending = 0;
 	let lastText = null;
+	let loads = 0;
+	let latest = 0;
 	async function load() {
+		const mine = ++loads;
 		lastRead = Date.now();
 		let txt;
 		let raw = null;
 		try {
 			const bridge = window.qorpera;
 			if (!bridge || typeof bridge.read !== "function") throw new Error("no bridge");
-			// the page puts the company's live values in place of the data's bindings
 			const res = await (typeof KIT.load === "function" ? KIT.load() : bridge.read(`apps/${KIT.app || ""}/${KIT.data || "flow.json"}`));
+			if (mine < latest) return;
 			txt = typeof res === "string" ? res : res && (res.text ?? (res.content && res.content.text) ?? res.content);
 			if (typeof txt !== "string") throw new Error("no text");
+			latest = mine;
 			if (txt === lastText && ui.root) return;
 			raw = JSON.parse(txt);
 			const next = normalize(raw);
@@ -593,8 +638,8 @@ body{margin:0}
 			ui.shown = true;
 			ui.lastH = window.innerHeight;
 		} catch {
+			if (mine < latest) return;
 			if (!ui.root) quiet((raw && isObj(raw.words) && cut(raw.words.empty, 60)) || WORDS.empty);
-			// a read that gave no text: keep what is shown, and read again ten seconds later, until a read works
 			if (typeof txt !== "string") {
 				clearTimeout(pending);
 				pending = setTimeout(load, 10000);
@@ -608,12 +653,11 @@ body{margin:0}
 	function start() {
 		ensureStyle();
 		load();
-		// a live value that moved: read again at once
 		if (typeof KIT.onLive === "function") KIT.onLive(load);
 		try {
 			if (window.qorpera && typeof window.qorpera.onChange === "function") window.qorpera.onChange(onChange);
-		} catch {
-			/* the frame may not offer it */
+		} catch (err) {
+			if (err && err.name !== "TypeError") console.error(err);
 		}
 	}
 	if (D.readyState === "loading") D.addEventListener("DOMContentLoaded", start, { once: true });

@@ -67,7 +67,11 @@ import type { CloudNativeToolBinding } from "./cloud-native-tool-authority.ts";
 import type { CloudToolContent } from "./cloud-native-tool-boundary.ts";
 import type { CloudSecretEnvelopeIdentity, CloudSecretKeyring } from "./cloud-secret-crypto.ts";
 import { cloudToolJsonText } from "./cloud-tool-json.ts";
-import { markCloudVaultDatabaseFailure } from "./cloud-vault-database-failure.ts";
+import { cloudVaultDatabaseBusy, markCloudVaultDatabaseFailure } from "./cloud-vault-database-failure.ts";
+
+function opaqueBrokerError(message: string, error: unknown): Error {
+	return cloudVaultDatabaseBusy(error) ? new Error(message, { cause: error }) : new Error(message);
+}
 
 const SHA = /^[0-9a-f]{64}$/;
 const IDENTIFIER = /^[a-z][a-z0-9_-]{0,63}$/;
@@ -75,17 +79,11 @@ const KEY_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const OPERATION_KEY = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const CAPABILITY = /^[A-Za-z0-9_-]{32,256}$/;
 const EXECUTOR_OWNER = /^[A-Za-z0-9_.:-]{1,120}$/;
-/** GitHub OAuth, app and personal access tokens: letters, digits, underscores. */
 const REPOSITORY_TOKEN = /^[A-Za-z0-9_]{20,512}$/;
-/** A coding session's environment variable name: the vault name in upper case (5j-1). */
 const ENVIRONMENT_NAME = /^[A-Z][A-Z0-9_]{0,63}$/;
-/** An MCP server's origin as the vault keeps it (5j-6a): lower case, no `:443`, at most 267 characters. */
 const MCP_ORIGIN = /^https:\/\/[a-z0-9.-]{1,253}(?::[1-9][0-9]{0,4})?$/;
-/** An MCP sign-in's value goes after its prefix on one header line: visible ASCII with inner spaces, at most 4 KiB. */
 const MCP_SIGN_IN_VALUE = /^[\x21-\x7e](?:[\x20-\x7e]{0,4094}[\x21-\x7e])?$/;
 const MCP_HEADER_PREFIX = /^(?:[A-Za-z][A-Za-z0-9_-]{0,31} )?$/;
-/** The headers an MCP sign-in never names (qorpera_coding_mcp_header_allowed, 5j-6a): the ones the relay sets or
- * forwards itself, and the ones that would change how the request travels. */
 const MCP_RESERVED_HEADERS = new Set([
 	"host",
 	"connection",
@@ -108,15 +106,9 @@ const MCP_RESERVED_HEADERS = new Set([
 	"x-real-ip",
 	"last-event-id",
 ]);
-/** A coding session's repository as its relay requests name it: `<owner>/<name>`, GitHub's rules. */
 const REPOSITORY_PATH = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\/[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$/;
 
-/** The shortest environment value, in UTF-8 bytes, the vault takes or hands out. It equals
- * `CODING_SECRET_MASK_MINIMUM_BYTES` in packages/runner-orchestrator/src/coding-secret-mask.ts (5j-2), so
- * every value a coding machine is given is long enough to be masked in its output. The runtime does not
- * import that package, so the two are kept equal by hand. */
 export const CODING_ENVIRONMENT_VALUE_MINIMUM_BYTES = 8;
-/** The most older values one answer masks (5j-4), as qorpera_authorize_coding_environment caps them. */
 export const CODING_ENVIRONMENT_MASK_MAXIMUM = 64;
 
 export interface CloudSecretCaptureRequest {
@@ -135,16 +127,11 @@ export interface CloudSecretDescriptor {
 	readonly ownerKind: "company" | "member";
 	readonly ownerUserId: string | null;
 	readonly status: "active";
-	/** Non-secret account identity shown to members, e.g. the mailbox address
-	 * or GitHub login. Set by OAuth captures; null for typed tokens. */
 	readonly accountLabel?: string | null;
 }
 
-/** What the OAuth start route may learn about a ticket before any provider
- * contact: the connector and owner class, never the ticket's key or scope. */
 export interface CloudSecretCaptureSummary {
 	readonly ticketId: string;
-	/** The ticket's company profile id (not a secret). */
 	readonly companyId: string;
 	readonly connectorId: string;
 	readonly ownerKind: "company" | "member";
@@ -191,8 +178,6 @@ export interface CloudSecretOperationAuthorization extends CloudSecretEnvelopeId
 	readonly inputSha256: string;
 }
 
-/** A coding executor asking for the repository token of one session it holds
- * (bundle v88). Naming only: the kernel checks every part against the lease. */
 export interface CodingRepositoryCredentialRequest {
 	readonly workerId: string;
 	readonly leaseToken: string;
@@ -200,8 +185,6 @@ export interface CodingRepositoryCredentialRequest {
 	readonly repository: CloudCodingRepository;
 }
 
-/** The only answer that ever carries a token out of the broker. It goes to the
- * executor's Git broker, never into a repository VM, a model turn or a log. */
 export interface CodingRepositoryCredential {
 	readonly schema: "qorpera.coding-repository-credential/v1";
 	readonly token: string;
@@ -217,8 +200,6 @@ export interface CodingRepositoryCredentialAuthorization extends CloudSecretEnve
 	readonly repository: CloudCodingRepository;
 }
 
-/** A coding executor asking for the environment of one session it holds (5j-3).
- * Naming only: the kernel checks every part against the lease. */
 export interface CodingEnvironmentRequest {
 	readonly workerId: string;
 	readonly leaseToken: string;
@@ -269,12 +250,6 @@ interface AppSecretsAuthorization {
 	readonly secrets: readonly AppSecretEntry[];
 }
 
-/** The only answer that ever carries environment values out of the broker: each
- * variable's name and value, in the authorization's order. It goes to the executor,
- * which starts the session's processes with it, never into a model turn or a log.
- * `mask` (5j-4) holds the older values used on the session's machine by its member,
- * each once and none of the environment's: the executor masks them in the output and
- * never puts them in an environment. */
 export interface CodingEnvironment {
 	readonly schema: "qorpera.coding-environment/v1";
 	readonly environment: Readonly<Record<string, string>>;
@@ -298,27 +273,19 @@ export interface CodingEnvironmentAuthorization {
 	readonly workerId: string;
 	readonly repository: CloudCodingRepository | null;
 	readonly secrets: readonly CodingEnvironmentSecret[];
-	/** The older versions for the output's mask only (5j-4); none from a database before 20260930514000. */
 	readonly maskSecrets: readonly CodingEnvironmentSecret[];
 }
 
-/** A coding session's request through the broker to an MCP server (5j-6b): the session and the server's origin.
- * Naming only: the kernel checks every part against the lease. */
 export interface CodingMcpSignInRequest extends CodingEnvironmentRequest {
 	readonly origin: string;
 }
 
-/** A coding session's fetch through the broker (5j-6b): the session and the repository it names
- * (`<owner>/<name>`), which must be the session's own. Naming only: the kernel checks the session. */
 export interface CodingRepositoryFetchRequest extends CodingEnvironmentRequest {
 	readonly repository: string;
 }
 
-/** Where the broker's relay sends one coding session's request (5j-6b), and the header that signs it in. It
- * never leaves the broker process: the relay sends the header upstream and never answers with it. */
 export interface CodingRelaySignIn {
 	readonly origin: string;
-	/** The repository on GitHub (`/<owner>/<name>.git`) for a fetch; empty for an MCP server. */
 	readonly path: string;
 	readonly headerName: string;
 	readonly headerValue: string;
@@ -362,25 +329,18 @@ export interface CloudSecretBrokerAuthority {
 	): Promise<unknown>;
 	authorizeOperation(request: CloudSecretOperationRequest, signal: AbortSignal): Promise<unknown>;
 	authorizeRepositoryCredential(request: CodingRepositoryCredentialRequest, signal: AbortSignal): Promise<unknown>;
-	/** A coding session's environment secrets (5j-3); a broker whose database role cannot run the
-	 * function leaves this out and refuses every environment request. */
 	authorizeCodingEnvironment?(request: CodingEnvironmentRequest, signal: AbortSignal): Promise<unknown>;
 	authorizeAppSecrets?(request: AppSecretsRequest, signal: AbortSignal): Promise<unknown>;
-	/** A coding session's MCP sign-in for one origin, and the company's GitHub connection for its own fetch (5j-6b);
-	 * a broker whose database role cannot run the functions leaves these out and refuses every relay request. */
 	authorizeCodingMcpSignIn?(request: CodingMcpSignInRequest, signal: AbortSignal): Promise<unknown>;
 	authorizeCodingRepositoryFetch?(request: CodingRepositoryFetchRequest, signal: AbortSignal): Promise<unknown>;
-	/** Company website accounts (A1); a broker whose database cannot serve them leaves these out. */
 	describeCompanyAccountOpen?: CompanyAccountAuthority["describeCompanyAccountOpen"];
 	openCompanyAccount?: CompanyAccountAuthority["openCompanyAccount"];
 	setCompanyAccountState?: CompanyAccountAuthority["setCompanyAccountState"];
 	readCompanyAccountFill?: CompanyAccountAuthority["readCompanyAccountFill"];
 	readCompanyAccountMachineFill?: CompanyAccountAuthority["readCompanyAccountMachineFill"];
-	/** Signed hooks' secrets (E3b-2, E3b-3); a broker whose database cannot serve them leaves these out. */
 	describeSignedHook?: EventHookAuthority["describeSignedHook"];
 	openSignedHook?: EventHookAuthority["openSignedHook"];
 	readEventHookFill?: EventHookAuthority["readEventHookFill"];
-	/** Stripe hooks' captured secrets (E3c-2); without them a Stripe create or capture is refused as unavailable. */
 	openStripeHook?: EventHookAuthority["openStripeHook"];
 	describeHookCaptureKey?: EventHookAuthority["describeHookCaptureKey"];
 	replaceHookCaptureKey?: EventHookAuthority["replaceHookCaptureKey"];
@@ -399,8 +359,6 @@ export interface CloudSecretBrokerAuthority {
 		address: string,
 		signal: AbortSignal,
 	): Promise<unknown>;
-	/** Coding values an agent takes off a service's page (20260930695000, 20260930698000); without all four, every such
-	 * capture is refused as unavailable. */
 	describeCodingValueCapture?: CodingValueAuthority["describeCodingValueCapture"];
 	prepareCodingValueCapture?: CodingValueAuthority["prepareCodingValueCapture"];
 	readCodingValueCapture?: CodingValueAuthority["readCodingValueCapture"];
@@ -836,7 +794,6 @@ function parseCodingEnvironmentAuthorization(
 		Object.hasOwn(input, "maskSecrets") ? [...keys, "maskSecrets"] : keys,
 		"Coding environment authorization",
 	);
-	// A database before 20260930514000 answers no maskSecrets: then there are none.
 	const maskSecrets = Object.hasOwn(input, "maskSecrets") ? input.maskSecrets : [];
 	if (
 		input.schema !== "qorpera.coding-environment-authorization/v1" ||
@@ -850,9 +807,6 @@ function parseCodingEnvironmentAuthorization(
 	const repository = input.repository === null ? null : parseCloudCodingRepository(input.repository);
 	const companyId = brokerUuid(input.companyId, "Cloud secret company");
 	const environmentId = brokerUuid(input.environmentId, "Cloud secret environment");
-	// The database settles a member's and the company's secret of the same name before it
-	// answers, so a repeated name here means the answer is not the one it promised. The
-	// mask's versions may repeat a name: they are older values, never an environment.
 	const names = new Set<string>();
 	const secrets = input.secrets.map((entry: unknown): CodingEnvironmentSecret => {
 		const secret = parseCodingEnvironmentSecret(entry);
@@ -901,9 +855,6 @@ function parseCodingEnvironmentSecret(entry: unknown): CodingEnvironmentSecret {
 	};
 }
 
-/** An environment secret's one value: exactly the field `value`, at least the minimum in UTF-8 bytes so a
- * coding machine can mask it in its output, and without NUL, which no environment variable can hold. The
- * error never carries the value. */
 function environmentValue(fields: Readonly<Record<string, string>>): string {
 	const names = Object.keys(fields);
 	const value = names.length === 1 && names[0] === "value" ? fields.value : undefined;
@@ -938,8 +889,6 @@ export function parseCodingRepositoryFetchRequest(value: {
 	return { ...parseCodingEnvironmentRequest(value), repository: value.repository };
 }
 
-/** The kernel's answer for one MCP sign-in. `companyId` is the shared vault's company the request came for, which
- * the session must belong to; a one-company broker names none. */
 function parseCodingMcpSignInAuthorization(
 	value: unknown,
 	request: CodingMcpSignInRequest,
@@ -980,7 +929,6 @@ function parseCodingMcpSignInAuthorization(
 	);
 	if (
 		(signIn.ownerKind !== "company" && signIn.ownerKind !== "member") ||
-		// OAuth sign-ins are 5j-7's; until then the relay sends only an API key.
 		signIn.kind !== "api_key" ||
 		typeof signIn.headerName !== "string" ||
 		!/^[a-z0-9][a-z0-9-]{0,63}$/.test(signIn.headerName) ||
@@ -1013,8 +961,6 @@ function parseCodingMcpSignInAuthorization(
 	};
 }
 
-/** The kernel's answer for one fetch: the company's GitHub connection and the session's repository, which must be
- * the one the request names (GitHub compares owner and name without case). `companyId` as above. */
 function parseCodingRepositoryFetchAuthorization(
 	value: unknown,
 	request: CodingRepositoryFetchRequest,
@@ -1069,9 +1015,6 @@ function parseCodingRepositoryFetchAuthorization(
 	};
 }
 
-/** An MCP sign-in's one value (5j-6b): exactly the field `value`, which the relay sends after the sign-in's prefix
- * on one header line, so visible ASCII with inner spaces only (no CR, LF or NUL) and at most 4 KiB. The error never
- * carries the value. */
 function mcpSignInValue(fields: Readonly<Record<string, string>>): string {
 	const names = Object.keys(fields);
 	const value = names.length === 1 && names[0] === "value" ? fields.value : undefined;
@@ -1080,9 +1023,6 @@ function mcpSignInValue(fields: Readonly<Record<string, string>>): string {
 	return value;
 }
 
-/** A Digital Post connection's key (RUNTIME-DIGITAL-POST.md): exactly the field `api_key`, which must read as the API
- * key Administrativ Adgang shows, so a key the sync could never use is not sealed. Its system id (not a secret) becomes
- * the connection's account label. The error never carries the value. */
 function digitalPostCaptureLabel(fields: Readonly<Record<string, string>>): string {
 	const names = Object.keys(fields);
 	const value = names.length === 1 && names[0] === "api_key" ? fields.api_key : undefined;
@@ -1109,9 +1049,21 @@ function adapterKey(value: {
 	].join("\0");
 }
 
-function sensitiveFingerprints(fields: Readonly<Record<string, string>>): readonly string[] {
+const SAFE_OUTPUT_KEYS = new Set(["next_page_token"]);
+const AUXILIARY_FINGERPRINT_MIN_LENGTH = 8;
+
+function sensitiveFingerprints(
+	fields: Readonly<Record<string, string>>,
+	primaryCredentialName?: string,
+): readonly string[] {
 	const fingerprints = new Set<string>();
-	for (const value of Object.values(fields)) {
+	for (const [name, value] of Object.entries(fields)) {
+		if (
+			primaryCredentialName !== undefined &&
+			name !== primaryCredentialName &&
+			value.length < AUXILIARY_FINGERPRINT_MIN_LENGTH
+		)
+			continue;
 		for (const candidate of [
 			value,
 			encodeURIComponent(value),
@@ -1137,6 +1089,7 @@ function containsSensitiveOutput(
 		if (Array.isArray(value)) return value.some((item) => containsSensitiveOutput(item, fingerprints, ancestors));
 		for (const [key, child] of Object.entries(value)) {
 			if (
+				!SAFE_OUTPUT_KEYS.has(key) &&
 				/(?:authorization|proxy_authorization|cookie|set_cookie|password|passwd|secret|token|api_?key|credential|session)/i.test(
 					key,
 				)
@@ -1160,11 +1113,6 @@ const WITHHELD_RESULT: CloudToolContent = Object.freeze({
 	}),
 });
 
-/**
- * The only component that unwraps connector credentials. It never exposes a
- * get/reveal/export method: capture commits ciphertext, and execution returns
- * only a reduced, secret-fenced connector result.
- */
 export interface GoogleMailboxTicket {
 	readonly mailboxId: string | null;
 	readonly address: string | null;
@@ -1313,13 +1261,11 @@ export class CloudSecretBroker {
 	): Promise<CloudSecretDescriptor> {
 		try {
 			return await this.#capture(request, signal, parseCloudSecretAccountLabel(accountLabel));
-		} catch {
-			throw new Error("Cloud secret capture was not confirmed");
+		} catch (error) {
+			throw opaqueBrokerError("Cloud secret capture was not confirmed", error);
 		}
 	}
 
-	/** Lets the OAuth start route confirm a ticket and learn its connector
-	 * before sending the member to the provider. Nothing is committed. */
 	async describeCapture(
 		request: Omit<CloudSecretCaptureRequest, "fields">,
 		signal: AbortSignal,
@@ -1333,8 +1279,8 @@ export class CloudSecretBroker {
 				ownerKind: description.ownerKind,
 				expiresAt: description.expiresAt,
 			};
-		} catch {
-			throw new Error("Cloud secret capture is unavailable");
+		} catch (error) {
+			throw opaqueBrokerError("Cloud secret capture is unavailable", error);
 		}
 	}
 
@@ -1361,12 +1307,8 @@ export class CloudSecretBroker {
 		accountLabel: string | null,
 	): Promise<CloudSecretDescriptor> {
 		const description = await this.#describe(request, signal);
-		// A coding session's environment secret (5j-3) is handed out only if it has the shape and length the
-		// coding machine can mask, so a value that could never be handed out is not sealed either.
 		if (description.connectorId === "environment") environmentValue(request.fields);
-		// So is an MCP sign-in (5j-6b) only if the relay can send it on one header line.
 		if (description.connectorId === "mcp") mcpSignInValue(request.fields);
-		// And a Digital Post key only if it reads as one; the connection is labelled with its system id.
 		const label = description.connectorId === "digital_post" ? digitalPostCaptureLabel(request.fields) : accountLabel;
 		const capabilitySha256 = createHash("sha256").update(request.captureCapability).digest("hex");
 		const envelope = this.#keys.seal(request.fields, description);
@@ -1428,13 +1370,11 @@ export class CloudSecretBroker {
 		}
 	}
 
-	/** One company_account tool call of an agent's run (A1): an account's facts or the database's refusal, never a value. */
 	companyAccount(request: CompanyAccountRequest, signal: AbortSignal): Promise<CompanyAccountAnswer> {
 		if (!this.#companyAccounts) return Promise.reject(new Error("Company accounts unavailable"));
 		return this.#companyAccounts.handle(request, signal);
 	}
 
-	/** One vault_fill of the Company Computer's browser (A1-3): the value sealed to that computer's boot key. */
 	companyAccountFill(
 		request: CompanyAccountFillRequest,
 		signal: AbortSignal,
@@ -1451,22 +1391,16 @@ export class CloudSecretBroker {
 		return this.#companyAccounts.machineFill(request, signal);
 	}
 
-	/** One signed manage_hook create of an agent's run (E3b-2): the hook's receipt or the database's refusal; the
-	 * secret never leaves. */
 	eventHook(request: EventHookRequest, signal: AbortSignal): Promise<EventHookAnswer> {
 		if (!this.#eventHooks) return Promise.reject(new Error("Event hooks unavailable"));
 		return this.#eventHooks.handle(request, signal);
 	}
 
-	/** One vault_fill of a hook's secret into the Company Computer's browser (E3b-3): the secret sealed to that
-	 * computer's boot key. */
 	eventHookFill(request: EventHookFillRequest, signal: AbortSignal): Promise<EventHookFillAnswer | EventHookRefusal> {
 		if (!this.#eventHooks) return Promise.reject(new Error("Event hooks unavailable"));
 		return this.#eventHooks.fill(request, signal);
 	}
 
-	/** One vault_capture of a Stripe hook's signing secret off the Company Computer's page (E3c-2): the version the
-	 * vault holds after it; the secret never leaves. */
 	eventHookCapture(
 		request: EventHookCaptureRequest,
 		signal: AbortSignal,
@@ -1475,8 +1409,6 @@ export class CloudSecretBroker {
 		return this.#eventHooks.capture(request, signal);
 	}
 
-	/** A vault_capture of a coding value, before the office reads the page (20260930695000): the value's capture key
-	 * made, made again or kept. */
 	codingValuePrepare(
 		call: CodingValueCaptureCall,
 		signal: AbortSignal,
@@ -1485,8 +1417,6 @@ export class CloudSecretBroker {
 		return this.#codingValues.prepare(call, signal);
 	}
 
-	/** The same vault_capture after it, with the office's box: the version the vault holds, granted to the call's
-	 * repository; the value never leaves. */
 	codingValueCapture(
 		request: CodingValueCaptureRequest,
 		signal: AbortSignal,
@@ -1498,14 +1428,11 @@ export class CloudSecretBroker {
 	async execute(request: CloudSecretOperationRequest, signal: AbortSignal): Promise<CloudToolContent> {
 		try {
 			return await this.#execute(request, signal);
-		} catch {
-			throw new Error("Cloud secret operation outcome unconfirmed");
+		} catch (error) {
+			throw opaqueBrokerError("Cloud secret operation outcome unconfirmed", error);
 		}
 	}
 
-	/** A member capability is bound by the kernel to one card and exact edits.
-	 * Claim commits before touching Gmail; a duplicate or an interrupted process
-	 * can only read its receipt, never issue a second provider mutation. */
 	async executeEmailDraft(actionId: string, capability: string, signal: AbortSignal): Promise<JsonValue> {
 		if (
 			!UUID.test(actionId) ||
@@ -1570,12 +1497,10 @@ export class CloudSecretBroker {
 							idempotencyKey: actionId,
 							signal,
 						});
-						if (containsSensitiveOutput(output, sensitiveFingerprints(credentials)))
+						if (containsSensitiveOutput(output, sensitiveFingerprints(credentials, "refresh_token")))
 							return { status: "unconfirmed" };
 						const response = plainRecord(output, "Gmail result");
 						if (response.status === "completed") return response.result as JsonValue;
-						// Only a definitive rejection is retryable with a NEW member action.
-						// Provider/server failures, malformed success and transport errors may have sent.
 						if (
 							response.status === "failed" &&
 							["authorization_required", "forbidden", "invalid_request", "not_found", "rate_limited"].includes(
@@ -1598,8 +1523,6 @@ export class CloudSecretBroker {
 		} catch {
 			result = { status: "unconfirmed" };
 		}
-		// Completion has its own deadline: aborting a browser/provider call must
-		// not skip persistence of a success or ambiguous result.
 		return (await this.#authority.finishEmailDraftAction(
 			actionId,
 			hash,
@@ -1647,7 +1570,8 @@ export class CloudSecretBroker {
 					signal,
 				});
 				cloudToolJsonText(result, 32 * 1024);
-				if (containsSensitiveOutput(result, sensitiveFingerprints(fields))) return structuredClone(WITHHELD_RESULT);
+				if (containsSensitiveOutput(result, sensitiveFingerprints(fields, authorization.credentialName)))
+					return structuredClone(WITHHELD_RESULT);
 				return { kind: "json", value: structuredClone(result) };
 			});
 		} finally {
@@ -1655,20 +1579,14 @@ export class CloudSecretBroker {
 		}
 	}
 
-	/**
-	 * The coding executor's repository token (bundle v88): the company's GitHub
-	 * connection, released only for a session the kernel confirms the executor
-	 * holds right now. The token goes back to the executor's Git broker and
-	 * nowhere else; every failure is the same opaque refusal.
-	 */
 	async repositoryCredential(
 		request: CodingRepositoryCredentialRequest,
 		signal: AbortSignal,
 	): Promise<CodingRepositoryCredential> {
 		try {
 			return await this.#repositoryCredential(request, signal);
-		} catch {
-			throw new Error("Coding repository credential is unavailable");
+		} catch (error) {
+			throw opaqueBrokerError("Coding repository credential is unavailable", error);
 		}
 	}
 
@@ -1699,18 +1617,11 @@ export class CloudSecretBroker {
 		}
 	}
 
-	/**
-	 * A coding session's environment (5j-3): the member's and the company's
-	 * environment secrets, released only for a session the kernel confirms the
-	 * executor holds right now. The values go back to the executor and nowhere
-	 * else; one bad secret refuses the whole answer, and every failure is the
-	 * same opaque refusal.
-	 */
 	async codingEnvironment(request: CodingEnvironmentRequest, signal: AbortSignal): Promise<CodingEnvironment> {
 		try {
 			return await this.#codingEnvironment(request, signal);
-		} catch {
-			throw new Error("Coding environment is unavailable");
+		} catch (error) {
+			throw opaqueBrokerError("Coding environment is unavailable", error);
 		}
 	}
 
@@ -1721,7 +1632,6 @@ export class CloudSecretBroker {
 			await this.#authority.authorizeCodingEnvironment(request, signal),
 			request,
 		);
-		// One envelope at a time, so at most one decoded envelope is in memory before it is zeroed.
 		const open = async (secret: CodingEnvironmentSecret): Promise<string> => {
 			const envelope = Buffer.from(secret.encryptedEnvelopeBase64, "base64");
 			try {
@@ -1741,7 +1651,6 @@ export class CloudSecretBroker {
 		};
 		const environment: Record<string, string> = {};
 		for (const secret of authorization.secrets) environment[secret.name] = await open(secret);
-		// The older values (5j-4), each once and none the environment already holds.
 		const mask = new Set<string>();
 		for (const secret of authorization.maskSecrets) mask.add(await open(secret));
 		for (const value of Object.values(environment)) mask.delete(value);
@@ -1752,8 +1661,8 @@ export class CloudSecretBroker {
 	async appSecrets(request: AppSecretsRequest, signal: AbortSignal): Promise<AppSecrets> {
 		try {
 			return await this.#appSecrets(request, signal);
-		} catch {
-			throw new Error("App secrets are unavailable");
+		} catch (error) {
+			throw opaqueBrokerError("App secrets are unavailable", error);
 		}
 	}
 
@@ -1793,13 +1702,6 @@ export class CloudSecretBroker {
 		};
 	}
 
-	/**
-	 * A coding session's MCP sign-in for one server (5j-6b), for the broker's relay: the header the
-	 * session's request is sent upstream with, released only for a session the kernel confirms the
-	 * executor holds right now. `companyId` is the shared vault's company the request came for. The
-	 * header stays in the broker process; no sign-in for the origin and every failure are the same
-	 * opaque refusal.
-	 */
 	async codingMcpSignIn(
 		request: CodingMcpSignInRequest,
 		signal: AbortSignal,
@@ -1807,8 +1709,8 @@ export class CloudSecretBroker {
 	): Promise<CodingRelaySignIn> {
 		try {
 			return await this.#codingMcpSignIn(request, signal, companyId);
-		} catch {
-			throw new Error("Coding MCP sign-in is unavailable");
+		} catch (error) {
+			throw opaqueBrokerError("Coding MCP sign-in is unavailable", error);
 		}
 	}
 
@@ -1839,13 +1741,6 @@ export class CloudSecretBroker {
 		}
 	}
 
-	/**
-	 * A running coding session's fetch of its own repository (5j-6b), for the broker's relay: the
-	 * company's GitHub connection as the header GitHub's smart HTTP takes, released only for a session
-	 * the kernel confirms the executor holds right now and only for the session's repository.
-	 * `companyId` as above. The token stays in the broker process; every failure is the same opaque
-	 * refusal.
-	 */
 	async codingRepositoryFetch(
 		request: CodingRepositoryFetchRequest,
 		signal: AbortSignal,
@@ -1853,8 +1748,8 @@ export class CloudSecretBroker {
 	): Promise<CodingRelaySignIn> {
 		try {
 			return await this.#codingRepositoryFetch(request, signal, companyId);
-		} catch {
-			throw new Error("Coding repository fetch is unavailable");
+		} catch (error) {
+			throw opaqueBrokerError("Coding repository fetch is unavailable", error);
 		}
 	}
 
@@ -1879,7 +1774,6 @@ export class CloudSecretBroker {
 				if (typeof token !== "string" || !REPOSITORY_TOKEN.test(token))
 					throw new Error("Cloud secret credential field is unavailable");
 				signal.throwIfAborted();
-				// The session's repository as the kernel names it, never the request's spelling.
 				const { owner, name } = authorization.repository;
 				return {
 					origin: "https://github.com",
@@ -1894,13 +1788,6 @@ export class CloudSecretBroker {
 	}
 }
 
-/** Least-privilege broker authority. The database login is the NOINHERIT
- * `qorpera_secret_broker` role and can execute only the custody RPCs (capture
- * description and completion, operation, repository credential, coding
- * environment, MCP sign-in and repository fetch authorization, handing a live
- * run its model login and saving or
- * giving back one renewal); it has no table privileges and never holds a
- * Supabase service key. */
 export class PostgresCloudSecretBrokerAuthority
 	implements
 		CloudSecretBrokerAuthority,
@@ -2019,8 +1906,6 @@ export class PostgresCloudSecretBrokerAuthority
 				signal,
 			);
 		} finally {
-			// A query still queued for a connection after the deadline is sent with zeros; the database's
-			// digest check refuses it (42501) before anything is written.
 			envelope.fill(0);
 		}
 	}
@@ -2058,8 +1943,6 @@ export class PostgresCloudSecretBrokerAuthority
 				signal,
 			);
 		} finally {
-			// A query still queued for a connection after the deadline is sent with zeros; the database's
-			// envelope check refuses it (42501) before anything is written.
 			envelope.fill(0);
 		}
 	}
@@ -2166,12 +2049,10 @@ export class PostgresCloudSecretBrokerAuthority
 				signal,
 			);
 		} finally {
-			// As openSignedHook: a query sent late carries zeros, which the database's envelope check refuses.
 			envelope.fill(0);
 		}
 	}
 
-	/** A coding value call's arguments after the broker's own: the binding, receipt, envelope and idempotency digest. */
 	#codingValueCall(call: CodingValueCaptureCall): unknown[] {
 		return [
 			this.#brokerAuthorityId,
@@ -2233,7 +2114,6 @@ export class PostgresCloudSecretBrokerAuthority
 				signal,
 			);
 		} finally {
-			// As openSignedHook: a query sent late carries zeros, which the database's envelope check refuses.
 			envelope.fill(0);
 		}
 	}
@@ -2285,7 +2165,6 @@ export class PostgresCloudSecretBrokerAuthority
 		);
 	}
 
-	/** The broker and the tool call, as every company account function takes them first. */
 	#companyAccountCall(call: CompanyAccountCall): unknown[] {
 		return [
 			this.#brokerAuthorityId,
@@ -2447,7 +2326,6 @@ export class PostgresCloudSecretBrokerAuthority
 		);
 	}
 
-	/** Company delete D6: this authority's queued connector tokens (20260928269500). */
 	claimConnectorTokenRevocations(limit: number, signal: AbortSignal): Promise<unknown> {
 		return this.#rpc(
 			"select public.qorpera_claim_connector_token_revocations($1::uuid,$2::text,$3::integer) as result",
@@ -2456,7 +2334,6 @@ export class PostgresCloudSecretBrokerAuthority
 		);
 	}
 
-	/** The company's bank sync, when it is due (20260930523000). */
 	claimBankSync(signal: AbortSignal): Promise<unknown> {
 		return this.#rpc(
 			"select public.qorpera_claim_bank_sync($1::uuid,$2::text) as result",
@@ -2484,7 +2361,6 @@ export class PostgresCloudSecretBrokerAuthority
 		);
 	}
 
-	/** The company's days by kind for the leased sync's range (20260930769000). */
 	recordBankDays(input: Parameters<BankSyncAuthority["recordBankDays"]>[0], signal: AbortSignal): Promise<unknown> {
 		return this.#rpc(
 			"select public.qorpera_record_bank_days($1::uuid,$2::text,$3::uuid,$4::bigint,$5::uuid,$6::jsonb,$7::date,$8::date,$9::jsonb) as result",
@@ -2522,7 +2398,6 @@ export class PostgresCloudSecretBrokerAuthority
 		);
 	}
 
-	/** The company's Digital Post sync, when it is due (20260930529000). */
 	claimDigitalPostSync(signal: AbortSignal): Promise<unknown> {
 		return this.#rpc(
 			"select public.qorpera_claim_digital_post_sync($1::uuid,$2::text) as result",
@@ -2871,7 +2746,6 @@ export class PostgresCloudSecretBrokerAuthority
 		);
 	}
 
-	/** Signed hooks W1b: the company's deliveries waiting for a signature check (20260929998000). */
 	claimEventVerifications(limit: number, signal: AbortSignal): Promise<unknown> {
 		return this.#rpc(
 			"select public.qorpera_claim_event_verifications($1::uuid,$2::text,$3::integer) as result",
@@ -2996,8 +2870,6 @@ export class PostgresCloudSecretBrokerAuthority
 		);
 	}
 
-	/** An account sign-in's completion (20260930548000): the login sealed under its member's key, linked into every
-	 * company of the member that the shared vault serves. */
 	completeAccountModelLoginSignIn(
 		completion: Parameters<ModelLoginSignInAuthority["completeModelLoginSignIn"]>[0],
 		signal: AbortSignal,
@@ -3022,8 +2894,6 @@ export class PostgresCloudSecretBrokerAuthority
 		);
 	}
 
-	/** A Claude sign-in's completion (20260930564000): Claude Code's login files, sealed under the member's key, become
-	 * the member's Claude login (coding sessions only; nothing else reads it). */
 	completeClaudeLoginSignIn(
 		completion: Parameters<NonNullable<ModelLoginSignInAuthority["completeClaudeLoginSignIn"]>>[0],
 		signal: AbortSignal,
@@ -3046,8 +2916,6 @@ export class PostgresCloudSecretBrokerAuthority
 		);
 	}
 
-	/** A Claude Code worker's run (20260930771000): its member's sealed Claude login, when the database says this run
-	 * may have it now (the open route's: the worker at work). */
 	openClaudeLoginForRun(binding: ModelLoginRunBinding, signal: AbortSignal, knownVersion?: number): Promise<unknown> {
 		return knownVersion === undefined
 			? this.#rpc(
@@ -3062,8 +2930,6 @@ export class PostgresCloudSecretBrokerAuthority
 				);
 	}
 
-	/** The same login re-opened for the vault's seal-back, which keeps the files the run did not send: every check of
-	 * the open but the worker at work (a worker that reported or was cancelled still seals back while its lease holds). */
 	openClaudeLoginForSealBack(binding: ModelLoginRunBinding, signal: AbortSignal): Promise<unknown> {
 		return this.#rpc(
 			"select public.qorpera_open_claude_login_for_seal_back($1::uuid,$2::text,$3::jsonb) as result",
@@ -3072,7 +2938,6 @@ export class PostgresCloudSecretBrokerAuthority
 		);
 	}
 
-	/** The files Claude Code changed in the run, sealed as the login's next version (a compare-and-swap). */
 	sealClaudeLoginBack(
 		seal: Parameters<ClaudeLoginRunAuthority["sealClaudeLoginBack"]>[0],
 		signal: AbortSignal,
@@ -3162,7 +3027,6 @@ export class PostgresCloudSecretBrokerAuthority
 		);
 	}
 
-	/** Sign in with ChatGPT (20260928329830): a plan sign-in's completion, with OpenAI's earliest renewal. */
 	completeChatGptPlanSignIn(
 		completion: Parameters<ModelLoginSignInAuthority["completeChatGptPlanSignIn"]>[0],
 		signal: AbortSignal,
@@ -3327,7 +3191,6 @@ export class PostgresCloudSecretBrokerAuthority
 		);
 	}
 
-	/** The daily usage check's refresh, if a login at its usage limit is due a reading (20260930575000). */
 	beginModelLoginUsageRecheck(request: { capabilitySha256: string }, signal: AbortSignal): Promise<unknown> {
 		return this.#rpc(
 			"select public.qorpera_begin_model_login_usage_recheck($1::uuid,$2::text,$3::text) as result",
@@ -3341,8 +3204,6 @@ export class PostgresCloudSecretBrokerAuthority
 	}
 }
 
-/** One broker database call: exactly one row with a `result`, within 5 s. A call that passed its own 5 s (not its
- * caller's signal) waited on the database: it is marked as the database's failure, as the client's own are. */
 async function oneCloudSecretRpc(
 	database: CloudSecretPostgresClient,
 	text: string,
@@ -3370,9 +3231,6 @@ async function oneCloudSecretRpc(
 
 const PRINCIPAL_SECRET = /^[A-Za-z0-9_-]{43}$/;
 
-/** The shared vault's capabilities (Vault By Default), all derived from its one principal secret so both
- * copies of the vault hold the same ones and nothing is stored: its own, which lets it register new
- * companies, and each company's, whose hash is that company's authority row. */
 export function sharedBrokerCapability(principalSecret: string, companyId?: string): string {
 	if (!PRINCIPAL_SECRET.test(principalSecret)) throw new Error("Shared cloud secret broker secret is invalid");
 	const label =
@@ -3382,9 +3240,6 @@ export function sharedBrokerCapability(principalSecret: string, companyId?: stri
 	return createHmac("sha256", Buffer.from(principalSecret, "base64url")).update(label).digest("base64url");
 }
 
-/** The shared vault's principal: it lists the companies it serves and registers new ones, and hands out
- * each company's own authority, which every existing broker call uses unchanged. It also keeps its members'
- * account model logins (20260930548000): their renewals, idle pass, accounts and switch-off are its own calls. */
 export class PostgresCloudSecretBrokerPrincipal implements AccountModelLoginAuthority, ClaudeLoginRenewalAuthority {
 	readonly #database: CloudSecretPostgresClient;
 	readonly #principalId: string;
@@ -3400,7 +3255,6 @@ export class PostgresCloudSecretBrokerPrincipal implements AccountModelLoginAuth
 			.digest("hex");
 	}
 
-	/** The companies it serves and the new companies it should register. */
 	companies(signal: AbortSignal): Promise<unknown> {
 		return oneCloudSecretRpc(
 			this.#database,
@@ -3410,7 +3264,6 @@ export class PostgresCloudSecretBrokerPrincipal implements AccountModelLoginAuth
 		);
 	}
 
-	/** The served companies with signed deliveries due a check (W1b): one call a pass. */
 	eventVerificationsDue(signal: AbortSignal): Promise<unknown> {
 		return oneCloudSecretRpc(
 			this.#database,
@@ -3420,7 +3273,6 @@ export class PostgresCloudSecretBrokerPrincipal implements AccountModelLoginAuth
 		);
 	}
 
-	/** The served companies with a bank sync due (20260930523000): one call a pass. */
 	bankSyncsDue(signal: AbortSignal): Promise<unknown> {
 		return oneCloudSecretRpc(
 			this.#database,
@@ -3430,7 +3282,6 @@ export class PostgresCloudSecretBrokerPrincipal implements AccountModelLoginAuth
 		);
 	}
 
-	/** The served companies with a Digital Post sync due (20260930529000): one call a pass. */
 	digitalPostSyncsDue(signal: AbortSignal): Promise<unknown> {
 		return oneCloudSecretRpc(
 			this.#database,
@@ -3449,7 +3300,6 @@ export class PostgresCloudSecretBrokerPrincipal implements AccountModelLoginAuth
 		);
 	}
 
-	/** Registers a new company: its authority row carries the hash of the capability derived for it. */
 	register(companyId: string, signal: AbortSignal): Promise<unknown> {
 		const capability = sharedBrokerCapability(this.#principalSecret, companyId);
 		return oneCloudSecretRpc(
@@ -3597,7 +3447,6 @@ export class PostgresCloudSecretBrokerPrincipal implements AccountModelLoginAuth
 		);
 	}
 
-	/** A registered company's own authority: every existing broker call with its derived capability. */
 	authority(companyId: string, authorityId: string): PostgresCloudSecretBrokerAuthority {
 		return new PostgresCloudSecretBrokerAuthority({
 			database: this.#database,

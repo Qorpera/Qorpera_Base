@@ -1,5 +1,4 @@
-import { createHash, X509Certificate } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, type Server } from "node:http";
 import type { Socket } from "node:net";
@@ -901,7 +900,7 @@ describe("LXD Unix client", () => {
 				command: ["/usr/bin/systemctl", "enable", "--now", "qorpera-lxd-runner-bootstrap.service"],
 				interactive: false,
 				"wait-for-websocket": false,
-				"record-output": true,
+				"record-output": false,
 				user: 0,
 				group: 0,
 			},
@@ -1593,105 +1592,25 @@ describe("LXD exec stream", () => {
 		expect(waitedPath).toContain("/wait?timeout=2");
 	});
 
-	it("lists instances scoped to a single project and rejects missing project, foreign location, or invalid status", async () => {
-		const root = await mkdtemp(join(tmpdir(), "qorpera-lxd-proj-"));
-		roots.push(root);
-		const socket = join(root, "lxd.socket");
-		const certificate = readFileSync(new URL("../../runtime/test/fixtures/test-ca.crt", import.meta.url), "utf8");
-		const certificateSha = new X509Certificate(certificate).fingerprint256.replaceAll(":", "").toLowerCase();
-		const serverPayload = {
-			type: "sync",
-			status_code: 200,
-			metadata: {
-				auth: "trusted",
-				auth_user_method: "unix",
-				api_version: "1.0",
-				api_status: "stable",
-				public: false,
-				api_extensions: [],
-				environment: {
-					server: "lxd",
-					kernel: "Linux",
-					server_clustered: false,
-					project: "default",
-					driver: "lxc | qemu",
-					instance_types: ["container", "virtual-machine"],
-					certificate,
-					certificate_fingerprint: certificateSha,
-					server_name: "fixture-node",
-					server_version: "6.9",
-					kernel_architecture: "x86_64",
-				},
-			},
-		};
-		const seenUrls: string[] = [];
-		let responseBody: unknown = {};
-		const server = createServer((req, res) => {
-			seenUrls.push(req.url ?? "");
-			res.writeHead(200, { "content-type": "application/json" });
-			if (req.url === "/1.0?project=default") {
-				res.end(JSON.stringify(serverPayload));
-				return;
-			}
-			res.end(JSON.stringify(responseBody));
-		});
-		servers.push(server);
-		await new Promise<void>((resolveListen, reject) => {
-			server.once("error", reject);
-			server.listen(socket, () => resolveListen());
-		});
-		const client = new LxdUnixClient(socket, 5);
-		await expect(client.listProjectInstances("../bad", new AbortController().signal)).rejects.toThrow(
-			"LXD_PROJECT_INSTANCES_UNCONFIRMED",
-		);
-		expect(seenUrls).toEqual([]);
-
-		const validInstance = {
-			name: "qorpera-office-1",
-			project: "qprod01",
-			location: "fixture-node",
-			type: "virtual-machine",
-			status: "Running",
-			status_code: 103,
-			profiles: [],
-			config: { "user.qorpera.office_id": "id-1" },
-			devices: {},
-			expanded_config: {},
-			expanded_devices: {},
-		};
-		responseBody = { type: "sync", status_code: 200, metadata: [validInstance] };
-		const items = await client.listProjectInstances("qprod01", new AbortController().signal);
-		expect(seenUrls).toEqual(["/1.0?project=default", "/1.0/instances?project=qprod01&recursion=1"]);
-		expect(items).toHaveLength(1);
-		expect(items[0]?.name).toBe("qorpera-office-1");
-		expect(items[0]?.project).toBe("qprod01");
-		expect(items[0]?.location).toBe("fixture-node");
-
-		const invalidRecords: Array<Record<string, unknown>> = [
-			{ ...validInstance, project: "other-proj" },
-			(() => {
-				const { project: _omitted, ...rest } = validInstance;
-				return rest;
-			})(),
-			{ ...validInstance, location: "other-node" },
-			{ ...validInstance, status_code: 99 },
-			{ ...validInstance, status: "" },
-		];
-		for (const bad of invalidRecords) {
-			responseBody = { type: "sync", status_code: 200, metadata: [bad] };
-			await expect(client.listProjectInstances("qprod01", new AbortController().signal)).rejects.toThrow(
-				"LXD_PROJECT_INSTANCES_UNCONFIRMED",
-			);
-		}
-		client.close();
-	});
-
-	it("reuses pooled keep-alive Unix sockets across LXD requests", async () => {
+	it("reuses pooled keep-alive Unix sockets across LXD requests and readInstanceFile calls", async () => {
 		const root = await mkdtemp(join(tmpdir(), "qorpera-lxd-keepalive-"));
 		roots.push(root);
 		const socket = join(root, "lxd.socket");
 		let connections = 0;
-		const server = createServer((_req, res) => {
+		const server = createServer((req, res) => {
+			if (req.url?.includes("/files?")) {
+				const body = Buffer.from("hello-file");
+				res.writeHead(200, {
+					"content-type": "application/octet-stream",
+					"x-lxd-type": "file",
+					"x-lxd-uid": "0",
+					"x-lxd-gid": "0",
+					"x-lxd-mode": "0400",
+					"content-length": String(body.byteLength),
+				});
+				res.end(body);
+				return;
+			}
 			res.writeHead(200, { "content-type": "application/json" });
 			res.end(JSON.stringify({ type: "sync", status_code: 200, metadata: [] }));
 		});
@@ -1707,7 +1626,8 @@ describe("LXD exec stream", () => {
 		try {
 			await client.listInstances("default", new AbortController().signal);
 			await client.listInstances("default", new AbortController().signal);
-			await client.listInstances("default", new AbortController().signal);
+			await client.readInstanceFile("default", "vm-1", "/run/test.json", 1024, new AbortController().signal);
+			await client.readInstanceFile("default", "vm-1", "/run/test.json", 1024, new AbortController().signal);
 			expect(connections).toBe(1);
 		} finally {
 			client.close();

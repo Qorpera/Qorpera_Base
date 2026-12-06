@@ -7,12 +7,13 @@ import {
 } from "node:http";
 import { createServer as createHttpsServer, type Server as HttpsServer } from "node:https";
 import { isIP } from "node:net";
-import { isUuidAnyCase, parseRecord, SURFACE_SOURCE_KINDS, type SurfaceSourceKind } from "@qorpera/contracts";
+import { isUuidAnyCase, parseRecord } from "@qorpera/contracts";
 import { withAbortScope } from "./abort-scope.ts";
 import { NODE_OBSERVATIONS_PATH, type ProviderNodeObservability } from "./node-observability.ts";
 import type { CloudRunnerAssignmentDelivery, CloudRunnerInstance, CloudRunnerWork } from "./orchestrator.ts";
 import { validateCloudRunnerWork } from "./orchestrator.ts";
-import type { ClaimedSurfaceSessionJob, ClaimedSurfaceSessionSponsor } from "./surface-worker-loop.ts";
+import { parseClaimedSurfaceSessionJobWire } from "./orchestrator-surface-wire.ts";
+import type { ClaimedSurfaceSessionJob } from "./surface-worker-loop.ts";
 
 const REQUEST_SCHEMA = "qorpera.runner-provider/v1";
 const REQUEST_PATH = "/v1/qorpera-runner-provider";
@@ -61,206 +62,6 @@ type ProviderRequest =
 			machineId: string;
 			session: ClaimedSurfaceSessionJob;
 	  };
-
-const SURFACE_SOURCE_KIND_SET: ReadonlySet<string> = new Set(SURFACE_SOURCE_KINDS);
-
-function optionalBoundedString(value: unknown, label: string, maximum: number): string | null {
-	if (value === null || value === undefined) return null;
-	if (typeof value !== "string" || value.length > maximum || value.includes("\0")) {
-		throw new Error(`${label} is invalid`);
-	}
-	return value;
-}
-
-function parseSurfaceSession(value: unknown): ClaimedSurfaceSessionJob {
-	const input = parseRecord(value, "Surface session");
-	exactKeys(
-		input,
-		[
-			"sessionId",
-			"surfaceId",
-			"profileId",
-			"state",
-			"prompt",
-			"originKind",
-			"originRef",
-			"repositoryKey",
-			"folderRoot",
-			"surfaceSlug",
-			"surfaceTitle",
-			"surfaceArchetype",
-			"surfaceSourceKind",
-			"surfaceKind",
-			"explorationId",
-			"explorationVariantLabel",
-			"siteSlug",
-			"identityFolderRoot",
-			"productFolderRoots",
-			"briefSummary",
-			"retryCount",
-			"sponsor",
-			"leaseToken",
-			"placement",
-		],
-		"Surface session",
-	);
-	if (input.state !== "queued" && input.state !== "reconciling") {
-		throw new Error("Surface session state is invalid");
-	}
-	if (typeof input.prompt !== "string" || input.prompt.length > 32_000 || input.prompt.includes("\0")) {
-		throw new Error("Surface session prompt is invalid");
-	}
-	if (
-		typeof input.originKind !== "string" ||
-		input.originKind.trim().length < 1 ||
-		input.originKind.length > 64 ||
-		/[\0\r\n]/.test(input.originKind)
-	) {
-		throw new Error("Surface session origin kind is invalid");
-	}
-	const placement = parseRecord(input.placement, "Surface session placement");
-	exactKeys(placement, ["strategy", "machineId", "activeTurns", "targetDensity"], "Surface session placement");
-	if (
-		(placement.strategy !== "reuse_machine" && placement.strategy !== "spawn_overflow_machine") ||
-		!Number.isSafeInteger(placement.activeTurns) ||
-		(placement.activeTurns as number) < 0 ||
-		(placement.activeTurns as number) > 100_000 ||
-		!Number.isSafeInteger(placement.targetDensity) ||
-		(placement.targetDensity as number) < 1 ||
-		(placement.targetDensity as number) > 10_000
-	) {
-		throw new Error("Surface session placement is invalid");
-	}
-	const placementMachineId =
-		placement.machineId === null || placement.machineId === undefined
-			? null
-			: providerUuid(placement.machineId, "Placement machine id");
-	let surfaceSourceKind: SurfaceSourceKind | undefined;
-	if (input.surfaceSourceKind !== undefined && input.surfaceSourceKind !== null) {
-		if (typeof input.surfaceSourceKind !== "string" || !SURFACE_SOURCE_KIND_SET.has(input.surfaceSourceKind)) {
-			throw new Error("Surface source kind is invalid");
-		}
-		surfaceSourceKind = input.surfaceSourceKind as SurfaceSourceKind;
-	}
-	const explorationId =
-		input.explorationId === undefined
-			? undefined
-			: input.explorationId === null
-				? null
-				: providerUuid(input.explorationId, "Surface exploration id");
-	let retryCount: number | undefined;
-	if (input.retryCount !== undefined && input.retryCount !== null) {
-		if (
-			!Number.isSafeInteger(input.retryCount) ||
-			(input.retryCount as number) < 0 ||
-			(input.retryCount as number) > 10_000
-		) {
-			throw new Error("Surface session retry count is invalid");
-		}
-		retryCount = input.retryCount as number;
-	}
-	let sponsor: ClaimedSurfaceSessionSponsor | null | undefined;
-	if (input.sponsor !== undefined) {
-		if (input.sponsor === null) {
-			sponsor = null;
-		} else {
-			const rawSponsor = parseRecord(input.sponsor, "Surface session sponsor");
-			exactKeys(rawSponsor, ["sponsorBindingId", "sponsorVersion"], "Surface session sponsor");
-			if (
-				!Number.isSafeInteger(rawSponsor.sponsorVersion) ||
-				(rawSponsor.sponsorVersion as number) < 1 ||
-				(rawSponsor.sponsorVersion as number) > 1_000_000
-			) {
-				throw new Error("Surface session sponsor version is invalid");
-			}
-			sponsor = {
-				sponsorBindingId: providerUuid(rawSponsor.sponsorBindingId, "Surface sponsor binding id"),
-				sponsorVersion: rawSponsor.sponsorVersion as number,
-			};
-		}
-	}
-	const folderRoot =
-		input.folderRoot === undefined ? undefined : optionalBoundedString(input.folderRoot, "Surface folder root", 256);
-	const surfaceSlug =
-		input.surfaceSlug === undefined || input.surfaceSlug === null
-			? undefined
-			: (optionalBoundedString(input.surfaceSlug, "Surface slug", 64) ?? undefined);
-	const surfaceTitle =
-		input.surfaceTitle === undefined || input.surfaceTitle === null
-			? undefined
-			: (optionalBoundedString(input.surfaceTitle, "Surface title", 160) ?? undefined);
-	const surfaceArchetype =
-		input.surfaceArchetype === undefined || input.surfaceArchetype === null
-			? undefined
-			: (optionalBoundedString(input.surfaceArchetype, "Surface archetype", 32) ?? undefined);
-	const surfaceKind =
-		input.surfaceKind === undefined || input.surfaceKind === null
-			? undefined
-			: (optionalBoundedString(input.surfaceKind, "Surface kind", 64) ?? undefined);
-	const explorationVariantLabel =
-		input.explorationVariantLabel === undefined
-			? undefined
-			: optionalBoundedString(input.explorationVariantLabel, "Surface exploration variant label", 120);
-	const siteSlug =
-		input.siteSlug === undefined ? undefined : optionalBoundedString(input.siteSlug, "Surface site slug", 64);
-	const identityFolderRoot =
-		input.identityFolderRoot === undefined
-			? undefined
-			: optionalBoundedString(input.identityFolderRoot, "Surface identity folder root", 256);
-	let productFolderRoots: string[] | undefined;
-	if (input.productFolderRoots !== undefined && input.productFolderRoots !== null) {
-		if (!Array.isArray(input.productFolderRoots) || input.productFolderRoots.length > 32) {
-			throw new Error("Surface product folder roots are invalid");
-		}
-		productFolderRoots = input.productFolderRoots.map((item) => {
-			if (typeof item !== "string" || item.trim().length < 1 || item.length > 256 || /[\0\r\n]/.test(item)) {
-				throw new Error("Surface product folder roots are invalid");
-			}
-			return item;
-		});
-	}
-	const briefSummary =
-		input.briefSummary === undefined
-			? undefined
-			: optionalBoundedString(input.briefSummary, "Surface brief summary", 4000);
-	const leaseToken =
-		input.leaseToken === undefined
-			? undefined
-			: input.leaseToken === null
-				? null
-				: providerUuid(input.leaseToken, "Surface lease token");
-	return {
-		sessionId: providerUuid(input.sessionId, "Surface session id"),
-		surfaceId: providerUuid(input.surfaceId, "Surface id"),
-		profileId: providerUuid(input.profileId, "Surface profile id"),
-		state: input.state,
-		prompt: input.prompt,
-		originKind: input.originKind,
-		originRef: input.originRef === undefined ? null : structuredClone(input.originRef),
-		repositoryKey: optionalBoundedString(input.repositoryKey, "Surface repository key", 200),
-		...(folderRoot !== undefined ? { folderRoot } : {}),
-		...(surfaceSlug !== undefined ? { surfaceSlug } : {}),
-		...(surfaceTitle !== undefined ? { surfaceTitle } : {}),
-		...(surfaceArchetype !== undefined ? { surfaceArchetype } : {}),
-		...(surfaceSourceKind !== undefined ? { surfaceSourceKind } : {}),
-		...(surfaceKind !== undefined ? { surfaceKind } : {}),
-		...(explorationId !== undefined ? { explorationId } : {}),
-		...(explorationVariantLabel !== undefined ? { explorationVariantLabel } : {}),
-		...(siteSlug !== undefined ? { siteSlug } : {}),
-		...(identityFolderRoot !== undefined ? { identityFolderRoot } : {}),
-		...(productFolderRoots !== undefined ? { productFolderRoots } : {}),
-		...(briefSummary !== undefined ? { briefSummary } : {}),
-		...(retryCount !== undefined ? { retryCount } : {}),
-		...(sponsor !== undefined ? { sponsor } : {}),
-		...(leaseToken !== undefined ? { leaseToken } : {}),
-		placement: {
-			strategy: placement.strategy,
-			machineId: placementMachineId,
-			activeTurns: placement.activeTurns as number,
-			targetDensity: placement.targetDensity as number,
-		},
-	};
-}
 
 function exactKeys(input: Record<string, unknown>, allowed: readonly string[], label: string): void {
 	const allowedKeys = new Set(allowed);
@@ -448,7 +249,7 @@ function parseRequest(value: unknown, adapterId: string): ProviderRequest {
 			return {
 				action: "surface_session",
 				machineId: providerUuid(input.machine_id, "Machine id"),
-				session: parseSurfaceSession(input.session),
+				session: parseClaimedSurfaceSessionJobWire(input.session, { exactKeys: true }),
 			};
 		}
 		default:
@@ -467,8 +268,6 @@ function sourceMatches(expected: string, received: string | undefined): boolean 
 	return received === expected || received === `::ffff:${expected}`;
 }
 
-/** A typed admission refusal (ceiling or node chooser) carries only a fixed reason code; anything
- * else stays an opaque rejection so backend exceptions never reach the journal or the caller. */
 function admissionRefusal(error: unknown): { state: "refused" | "deferred"; reason: string } | undefined {
 	if (typeof error !== "object" || error === null) return undefined;
 	const candidate = error as { category?: unknown; state?: unknown; reason?: unknown };
@@ -482,7 +281,6 @@ function admissionRefusal(error: unknown): { state: "refused" | "deferred"; reas
 	return { state: candidate.state, reason: candidate.reason };
 }
 
-/** The step a failed request stopped at, as fixed names and codes only (see ProviderStepFailed). */
 function stepFailure(error: unknown): Record<string, string | number> | undefined {
 	if (typeof error !== "object" || error === null) return undefined;
 	const candidate = error as {
@@ -589,7 +387,7 @@ export class HttpCloudRunnerProviderService {
 			this.#nodeObservations?.start();
 			this.#nodeObservationsStarted = this.#nodeObservations !== undefined;
 		} catch {
-			// Optional diagnostics must never turn a working provider into an outage.
+			// WHY: Optional diagnostics must never turn a working provider into an outage.
 			this.#nodeObservationsStarted = false;
 		}
 		return address.port;
@@ -602,9 +400,7 @@ export class HttpCloudRunnerProviderService {
 		this.#surfaceController.abort(new Error("Provider service stopping"));
 		try {
 			this.#nodeObservations?.stop();
-		} catch {
-			// No raw diagnostic error (or error-derived digest) is exported or logged.
-		}
+		} catch {}
 		if (!server) return;
 		await new Promise<void>((resolve, reject) => {
 			server.close((error) => (error ? reject(error) : resolve()));
@@ -718,10 +514,8 @@ export class HttpCloudRunnerProviderService {
 			response.writeHead(200, { "content-type": "application/json" }).end(`${JSON.stringify({ value })}\n`);
 		} catch (error) {
 			if (controller.signal.aborted) return;
-			// The operator journal is telemetry too. Never log a backend exception,
-			// which can contain request bodies, private host paths or credentials.
+			// WHY: Never log raw backend exceptions to the journal because they can hold bodies, paths, or credentials.
 			const refusal = admissionRefusal(error);
-			// Which step failed, by its fixed name (and a failed database call's function and code).
 			const step = refusal ? undefined : stepFailure(error);
 			console.error(
 				JSON.stringify({

@@ -44,11 +44,11 @@ const PROFILE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/;
 const STORAGE_SIZE_PATTERN = /^[1-9][0-9]*(?:KiB|MiB|GiB|TiB)$/;
 const MAX_REQUEST_BYTES = 64 * 1024;
 const MAX_RESPONSE_BYTES = 64 * 1024;
-/** Released journals move here, inside the state root, out of every scan. */
 const JOURNAL_ARCHIVE = "archive";
-/** How long a sign-in waits for its identity volume's hot-plug into the
- * node's execution host before it goes on (the sweep finishes the attach). */
 const EXECUTION_HOST_ATTACH_MS = 30_000;
+const EXECUTION_HOST_SWEEP_INTERVAL_MS = 60_000;
+const RUNTIME_NODE_HOST_CACHE_MS = 5_000;
+const BOOTSTRAP_PUSH_CONCURRENCY = 4;
 
 type NativeComputeOwnershipKind = "member" | "company" | "department" | "security_boundary";
 
@@ -90,20 +90,15 @@ const RECOVERY_CREDENTIALS_DIRECTORY = `${RECOVERY_ROOT}/credentials`;
 const RECOVERY_PUBLIC_KEY_PATH = `${RECOVERY_ROOT}/recipient-public-key`;
 const RECOVERY_RESULT_PATH = `${RECOVERY_ROOT}/restore-result.json`;
 const RECOVERY_MASTER_KEY_PATH = "/var/lib/qorpera/identity/qorpera-native-provider-master-key";
-/** The guest writes this marker when a recovery completes here (identityRecoveryEpochFilename in the runtime). */
 const recoveryEpochMarkerPath = (epoch: number): string =>
 	`/var/lib/qorpera/identity/qorpera-identity-recovery-${epoch}.json`;
-/** An approved restore retained in this guest can be resumed by the same login. */
 class LoginRecoveryPending extends Error {}
-/** RSA-3072 recipient key generated inside the pinned guest; only the public half is read back. */
 const RECOVERY_KEYGEN_SCRIPT = [
 	"set -e; umask 077",
 	`rm -rf ${RECOVERY_ROOT}; mkdir -p ${RECOVERY_CREDENTIALS_DIRECTORY}`,
 	`cd ${RECOVERY_CREDENTIALS_DIRECTORY}`,
 	`/usr/bin/node -e 'const c=require("node:crypto"),fs=require("node:fs");const {publicKey,privateKey}=c.generateKeyPairSync("rsa",{modulusLength:3072,publicExponent:65537});fs.writeFileSync("qorpera-recovery-recipient-key",privateKey.export({type:"pkcs8",format:"der"}).toString("base64url"),{mode:0o600});fs.writeFileSync("${RECOVERY_PUBLIC_KEY_PATH}",publicKey.export({type:"spki",format:"der"}).toString("base64url")+"\\n",{mode:0o600});'`,
 ].join("; ");
-/** The restore client keeps the identity volume private and service-owned; the
- * login bootstrap makes the mount 0700 too, but it has not run yet here. */
 const RECOVERY_RESTORE_SCRIPT = `set -e; umask 077; chmod 0700 /var/lib/qorpera/identity; CREDENTIALS_DIRECTORY=${RECOVERY_CREDENTIALS_DIRECTORY} /usr/bin/node /opt/qorpera-runner/qorpera-identity-recovery-restore.mjs > ${RECOVERY_RESULT_PATH}`;
 
 function preparing(loginId: string) {
@@ -183,7 +178,6 @@ export interface LxdNativeLoginGatewayConfig {
 	adapterId: string;
 	supabaseUrl: string;
 	supabaseServiceKey: string;
-	/** G2-3: the project's publishable key, which the login guest's native host sends with its identity credential. */
 	supabasePublishableKey: string;
 	stateRoot: string;
 	project: string;
@@ -205,22 +199,15 @@ export interface LxdNativeLoginGatewayConfig {
 	codexPath: string;
 	claudePath: string;
 	loginBootstrapService?: string;
-	/** 2026-09-17 amendment: node registrar for identity recovery targets (operator-enrolled capability) and the
-	 * login image's guest manifest digest. Without both, an established identity on a fresh volume is refused. */
 	identityRecoveryRegistrarCapability?: string;
 	guestManifestSha256?: string;
-	/** Bound on waiting for the recovery's quiet period before the restore (default 180 s). */
 	recoveryWaitMs?: number;
-	/** A member post that outlasts this budget answers `preparing` (default 20 s); the work continues. */
-	/** How long a new sign-in waits for the member's replaced sign-in to give its machine back (default 120 s). */
 	identityReleaseWaitMs?: number;
 	loginPreparingAfterMs?: number;
-	/** How long a released journal stays in the scanned root before it is archived (default 24 h).
-	 * A login capability lives at most an hour and an account refresh five minutes. */
 	releasedJournalRetentionMs?: number;
+	executionHostSweepIntervalMs?: number;
 }
 
-/** This node and the ids SQL names for its retirement: canonical, distinct, at most 64. */
 function parseRetirementsDue(value: unknown): { nodeId: string; computeIdentityIds: string[] } {
 	const answer = parseRecord(value, "Identity retirements");
 	const ids = answer.computeIdentityIds;
@@ -478,8 +465,6 @@ function parseResult(value: unknown, loginId: string): NativeLoginResult {
 	};
 }
 
-/** The project's publishable key, as a guest's native host accepts it: a modern `sb_publishable_` key or a legacy JWT
- * whose role is anon (G2-3). A wrong key fails here, not at every guest's bootstrap. */
 function isPublishableKey(value: string): boolean {
 	if (/^sb_publishable_[A-Za-z0-9_-]{8,}$/.test(value)) return true;
 	const parts = value.split(".");
@@ -576,6 +561,12 @@ function validateConfig(config: LxdNativeLoginGatewayConfig): void {
 	}
 	const service = config.loginBootstrapService ?? "qorpera-lxd-native-login-bootstrap.service";
 	if (!/^[A-Za-z0-9@_.-]+\.service$/.test(service)) throw new Error("LXD login bootstrap service is invalid");
+	if (
+		config.executionHostSweepIntervalMs !== undefined &&
+		(!Number.isSafeInteger(config.executionHostSweepIntervalMs) || config.executionHostSweepIntervalMs < 0)
+	) {
+		throw new Error("LXD login execution-host sweep interval is invalid");
+	}
 }
 
 export class LxdNativeLoginGateway {
@@ -583,26 +574,20 @@ export class LxdNativeLoginGateway {
 	readonly #lxd: LxdClient & Pick<LxdTrackedClient, "submitInstanceOperation" | "inspectInstanceOperation">;
 	readonly #fetch: ServiceHttpFetch;
 	readonly #serial = new Map<string, Promise<void>>();
-	/** Every sign-in and account refresh leaves its journal on disk, released. A released
-	 * journal accepts no further event, so scans read it once per process, not on every
-	 * pass (23 Sep 2026: 1 084 of them kept node 1's provider busy on one core), and
-	 * reconcile archives it once it is old. */
 	readonly #released = new Map<string, { computeIdentityId: string; releasedAt: number; placed: boolean }>();
-	/** The node's shared execution host, when it has one: every identity volume
-	 * this gateway creates is attached to it (lxd-execution-host-identity.ts). */
 	readonly #executionHost?: LxdExecutionHostIdentities;
-	/** Last execution-host problem logged, so a lasting one is logged once a minute, not every pass. */
 	#executionHostLogged = { text: "", at: 0 };
-	/** When this node last asked which deleted companies' identities to retire (at most once a minute). */
 	#retirementCheckedAt = Number.NEGATIVE_INFINITY;
-	/** SQL's last answer: this node and the deleted companies' identities on it not yet confirmed
-	 * retired. The sweep never attaches them again. */
 	#retiring = new Set<string>();
 	#retiringOn: { nodeId: string; machineIdSha256: string } | undefined;
-	/** When each was last tried: each at most once a minute, at most eight a pass. */
 	#retirementTried = new Map<string, number>();
-	/** Last retirement problem logged, so a lasting one is logged once a minute. */
 	#retirementLogged = { text: "", at: 0 };
+	#executionHostSweptAt = Number.NEGATIVE_INFINITY;
+	#executionHostSweptPlacedKey = "";
+	#executionHostSweepDirty = false;
+	#runtimeNodeHostCache: { machineIdSha256: string; expiresAt: number } | undefined;
+	readonly #boundCredentials = new Set<string>();
+	readonly #guestAgentReady = new Set<string>();
 
 	constructor(
 		config: LxdNativeLoginGatewayConfig,
@@ -611,8 +596,6 @@ export class LxdNativeLoginGateway {
 		executionHost?: LxdExecutionHostIdentities,
 	) {
 		validateConfig(config);
-		// The host mounts exactly the volumes this gateway creates: same project
-		// (identity volumes are per project), pool and name prefix.
 		if (
 			executionHost &&
 			(executionHost.host.project !== config.project ||
@@ -671,10 +654,6 @@ export class LxdNativeLoginGateway {
 			return json({ error: "Native login is unavailable" }, 403);
 		}
 
-		// The login machine's boot or identity recovery outlives any single member
-		// post (edge deadline 30 s): the route runs under the service lifetime,
-		// a post that outlasts its budget answers `preparing`, and a later post of
-		// the same login joins the running work or reads the guest's prompt.
 		const budgetMs = this.#config.loginPreparingAfterMs ?? 20_000;
 		const running = this.#routes.get(login.loginId);
 		const settled = await (running
@@ -694,8 +673,6 @@ export class LxdNativeLoginGateway {
 			console.error(settled.error instanceof Error ? settled.error.message : "LXD native login route failed");
 			return json({ error: "Native provider login is unavailable" }, 503);
 		}
-		// Joined callers share the result, never a consumable response body. Reusing
-		// this freshly completed route also keeps the post within one wait budget.
 		return json(
 			refresh
 				? { schema: NATIVE_ACCOUNT_REFRESH_RESULT_SCHEMA, request_id: login.loginId, status: "completed" }
@@ -768,11 +745,8 @@ export class LxdNativeLoginGateway {
 			if (!code(error, "ENOENT")) throw error;
 			if (await present(join(this.#config.stateRoot, login.loginId))) throw new Error("LOGIN_JOURNAL_UNCONFIRMED");
 			if (authority.status === "completed") return this.#completed(login.loginId);
-			// An archived journal was released: its login is over, never allocated again.
 			if (await present(join(this.#config.stateRoot, JOURNAL_ARCHIVE, login.loginId)))
 				throw new Error("LOGIN_ALLOCATION_CLOSED");
-			// Legacy identity-keyed VMs have no trustworthy physical allocation.
-			// Preserve them and refuse another attachment until explicitly reconciled.
 			if (
 				await this.#lxd.getInstance(
 					this.#config.project,
@@ -781,7 +755,7 @@ export class LxdNativeLoginGateway {
 				)
 			)
 				throw new Error("LOGIN_LEGACY_INSTANCE_UNRECONCILED");
-			const host = await readRuntimeNodeHost(signal);
+			const host = await this.#readRuntimeNodeHost(signal);
 			const tokens = await this.#loginTokens(login.loginId);
 			journal = await LxdLoginJournal.open(this.#config.stateRoot, login.loginId, this.#lxd, {
 				...(login.purpose ? { purpose: login.purpose } : {}),
@@ -813,17 +787,9 @@ export class LxdNativeLoginGateway {
 		const tokens = await this.#loginTokens(login.loginId, true);
 		const files = this.#bootstrapFiles(login.computeIdentityId, tokens, binding.purpose);
 		if (bootstrapSha256(files) !== binding.bootstrapSha256) throw new Error("LOGIN_BOOTSTRAP_CHANGED");
-		// This route holds the identity's lock, so the reconcile loop cannot delete a
-		// replaced sign-in's machine on this node meanwhile: do it here, first.
 		await this.#releaseReplaced(login, signal);
-		// Registration precedes identity storage; each physical dispatch has an
-		// additional fresh gate after any intervening storage/inspection work.
 		await this.#admit(journal, signal);
 		await this.#ensureIdentityVolume(login.computeIdentityId, signal);
-		// The member's next run on this node reads this volume on the node's
-		// execution host: attach it now, before the login machine. A failure or a
-		// slow hot-plug (bounded here) never fails or stalls the login; the
-		// reconcile sweep attaches it on a later pass.
 		await this.#attachToExecutionHost([login.computeIdentityId], signal, EXECUTION_HOST_ATTACH_MS);
 		signal.throwIfAborted();
 		let instance = await this.#lxd.getInstance(binding.policy.project, plan.request.name, signal);
@@ -844,14 +810,10 @@ export class LxdNativeLoginGateway {
 		if (!instance || instance.status !== "Running" || (await journal.state()).closing)
 			throw new Error("LOGIN_INSTANCE_NOT_RUNNING");
 		this.#assertInstanceAuthority(instance, binding);
-		// 2026-09-17 amendment: an established identity on a node without its
-		// volume is restored before the login bootstrap runs (no operator).
 		await this.#recoveryFor(journal, binding, plan.request.name);
 		signal.throwIfAborted();
-		// G2-3: the identity's recovery state as of now, read here (a login guest may not read it itself); pushed apart
-		// from the bootstrap files, whose digest the binding pins, since a recovery may change it.
-		await this.#pushIdentityState(plan.request.name, binding, signal);
-		await this.#installBootstrap(plan.request.name, files, signal);
+		await this.#pushIdentityState(binding, plan.request.name, signal);
+		await this.#installBootstrap(binding.allocationId, plan.request.name, files, signal);
 		const address = await this.#waitReady(instance, signal);
 		const result = await this.#forward(address, login, signal);
 		if (result.status === "completed") await this.#cleanup(journal, signal);
@@ -897,16 +859,25 @@ export class LxdNativeLoginGateway {
 			return JSON.parse(value) as unknown;
 		});
 	}
+	async #readRuntimeNodeHost(signal: AbortSignal): Promise<{ machineIdSha256: string }> {
+		const now = Date.now();
+		if (this.#runtimeNodeHostCache && now < this.#runtimeNodeHostCache.expiresAt) {
+			return { machineIdSha256: this.#runtimeNodeHostCache.machineIdSha256 };
+		}
+		const host = await readRuntimeNodeHost(signal);
+		this.#runtimeNodeHostCache = {
+			machineIdSha256: host.machineIdSha256,
+			expiresAt: Date.now() + RUNTIME_NODE_HOST_CACHE_MS,
+		};
+		return host;
+	}
 	async #admit(journal: LxdLoginJournal, signal: AbortSignal): Promise<AbortSignal> {
 		const binding = journal.binding,
 			plan = lxdLoginPlan(binding);
 		if ((await journal.state()).closing) throw new Error("LOGIN_ALLOCATION_CLOSED");
-		const host = await readRuntimeNodeHost(signal);
+		const host = await this.#readRuntimeNodeHost(signal);
 		if (!isDeepStrictEqual(lxdLoginNodePolicy(this.#config, host.machineIdSha256).policy, binding.policy))
 			throw new Error("LOGIN_PHYSICAL_POLICY_CHANGED");
-		// A member's new sign-in replaces their unfinished one. Its node deletes that
-		// machine on its next reconcile; until then the reservation answers
-		// COMPUTE_IDENTITY_RELEASING, which is a wait, not a refusal.
 		const releasingUntil = Date.now() + (this.#config.identityReleaseWaitMs ?? 120_000);
 		let result: unknown;
 		for (;;) {
@@ -932,18 +903,21 @@ export class LxdNativeLoginGateway {
 			})
 		)
 			throw new Error("LOGIN_COMPANY_ADMISSION_REFUSED");
-		// G2-3: the login guest's identity credential is bound to this allocation before its machine starts
-		// (idempotent on a re-reservation); only its hash leaves the node host.
 		const tokens = await this.#loginTokens(binding.loginId, true);
-		await this.#rpc(
-			"qorpera_bind_native_identity_credential",
-			{
-				...this.#machineIdentity(binding),
-				p_holder_kind: "login_guest",
-				p_credential_sha256: createHash("sha256").update(tokens.identity).digest("hex"),
-			},
-			signal,
-		);
+		const credentialSha256 = createHash("sha256").update(tokens.identity).digest("hex");
+		const bindKey = `${binding.allocationId}:${credentialSha256}`;
+		if (!this.#boundCredentials.has(bindKey)) {
+			await this.#rpc(
+				"qorpera_bind_native_identity_credential",
+				{
+					...this.#machineIdentity(binding),
+					p_holder_kind: "login_guest",
+					p_credential_sha256: credentialSha256,
+				},
+				signal,
+			);
+			this.#boundCredentials.add(bindKey);
+		}
 		const admission = await reserveRuntimeNodeMachine(
 			{
 				allocationId: binding.allocationId,
@@ -1029,7 +1003,6 @@ export class LxdNativeLoginGateway {
 				await this.#operation(journal, "delete", signal);
 			}
 		}
-		// A cleanup from another process may still have accepted stop/delete IO.
 		for (const action of ["stop", "delete"] as const) {
 			const outcome = await journal.observe(action, signal);
 			if (outcome.state !== "not_dispatched" && outcome.state !== "succeeded" && outcome.state !== "failed")
@@ -1054,10 +1027,13 @@ export class LxdNativeLoginGateway {
 		const description = await this.#machineDescription(binding, signal);
 		if (!description.cleanupRequired || !description.releasedAt) throw new Error("LOGIN_RELEASE_UNCONFIRMED");
 		await journal.release(description.releasedAt);
+		this.#clearAllocationCache(binding.allocationId);
 	}
-	/** A journal that never reserved a machine has nothing to release: no physical
-	 * operation was dispatched, no instance exists, and the backend knows no request
-	 * for it while the login is over or holds its machine elsewhere. */
+	#clearAllocationCache(allocationId: string): void {
+		const prefix = `${allocationId}:`;
+		for (const key of this.#boundCredentials) if (key.startsWith(prefix)) this.#boundCredentials.delete(key);
+		for (const key of this.#guestAgentReady) if (key.startsWith(prefix)) this.#guestAgentReady.delete(key);
+	}
 	async #retireOrphan(journal: LxdLoginJournal, signal: AbortSignal): Promise<boolean> {
 		const state = await journal.state();
 		if (Object.keys(state.operations).length) return false;
@@ -1074,9 +1050,6 @@ export class LxdNativeLoginGateway {
 		await journal.release(new Date().toISOString());
 		return true;
 	}
-	/** Deletes this node's machines of the same identity whose login can no longer
-	 * be used (cancelled by a newer sign-in, expired, completed). Uncertain ones are
-	 * left to the reconcile loop; the reservation then decides. */
 	async #releaseReplaced(login: NativeLoginRequest, signal: AbortSignal): Promise<void> {
 		for (const name of (await readdir(this.#config.stateRoot)).sort()) {
 			signal.throwIfAborted();
@@ -1096,16 +1069,11 @@ export class LxdNativeLoginGateway {
 			}
 		}
 	}
-	/** Bounded scan owned by the headless service, independent of member polls.
-	 * Revoked/expired/completed logins retain capacity until exact VM deletion.
-	 * One corrupt or uncertain allocation does not prevent other cleanup. */
 	async reconcile(signal: AbortSignal): Promise<{ scanned: number; unconfirmed: number }> {
 		await this.#prepareRoot();
 		let scanned = 0,
 			unconfirmed = 0;
-		/** Identities this node reserved a login machine for (their journal records the placement). */
 		const placed = new Set<string>();
-		/** Identities with a sign-in machine here not yet released: never retired. */
 		const live = new Set<string>();
 		const validNames: string[] = [];
 		for (const name of (await readdir(this.#config.stateRoot)).sort()) {
@@ -1143,7 +1111,6 @@ export class LxdNativeLoginGateway {
 									if (!state.closing && !description.cleanupRequired) return null;
 									await this.#cleanup(journal, entrySignal);
 								}
-								// Orphan retirement and cleanup release the journal or throw.
 								return (await journal.state()).releasedAt;
 							}),
 						);
@@ -1159,7 +1126,6 @@ export class LxdNativeLoginGateway {
 				} catch {
 					signal.throwIfAborted();
 					unconfirmed++;
-					// A sign-in machine whose state is unconfirmed may still be live.
 					if (identity) live.add(identity);
 				}
 			}
@@ -1173,16 +1139,11 @@ export class LxdNativeLoginGateway {
 		return { scanned, unconfirmed };
 	}
 
-	/** A deleted company's sign-in identities leave this node (RUNTIME-COMPANY-DELETE.md D4). SQL names
-	 * them once none of the company's machines was released in the last ten minutes, so no sign-in
-	 * machine, run or execution-host slot still uses them; one with a sign-in machine here that is not
-	 * released yet waits. Each is detached from the execution host, its volume deleted, both confirmed
-	 * gone, and only then confirmed to SQL, which lets the company's purge go on. */
 	async #retireDeletedIdentities(live: ReadonlySet<string>, signal: AbortSignal): Promise<void> {
 		if (Date.now() - this.#retirementCheckedAt >= 60_000) {
 			this.#retirementCheckedAt = Date.now();
 			try {
-				const machineIdSha256 = (await readRuntimeNodeHost(signal)).machineIdSha256;
+				const machineIdSha256 = (await this.#readRuntimeNodeHost(signal)).machineIdSha256;
 				const due = parseRetirementsDue(
 					await this.#rpc(
 						"qorpera_runtime_identity_retirements_due",
@@ -1241,7 +1202,6 @@ export class LxdNativeLoginGateway {
 	): Promise<{ volume: "deleted" | "absent"; device: "detached" | "absent" | "none" }> {
 		const host = this.#executionHost;
 		const name = `${this.#config.identityVolumePrefix}${computeIdentityId}`;
-		// A volume that is not exactly this identity's is left alone, attached as it is.
 		const existing = await this.#lxd.getStorageVolume(this.#config.project, this.#config.storagePool, name, signal);
 		if (existing) this.#assertIdentityVolumeAuthority(existing, computeIdentityId);
 		const device = host ? await host.detach(computeIdentityId, signal) : "none";
@@ -1280,9 +1240,9 @@ export class LxdNativeLoginGateway {
 		computeIdentityIds: readonly string[],
 		signal: AbortSignal,
 		timeoutMs?: number,
-	): Promise<void> {
+	): Promise<boolean> {
 		const host = this.#executionHost;
-		if (!host || !computeIdentityIds.length) return;
+		if (!host || !computeIdentityIds.length) return true;
 		try {
 			const { attached, refused, failed, failure } =
 				timeoutMs === undefined
@@ -1294,27 +1254,40 @@ export class LxdNativeLoginGateway {
 				this.#logExecutionHost(
 					`LXD native login refused to attach Compute Identity ${refused.join(", ")}: execution host ${host.host.instance} has another device of that name`,
 				);
-			if (failed.length)
+			if (failed.length) {
+				this.#executionHostSweepDirty = true;
 				this.#logExecutionHost(
 					`LXD native login could not attach Compute Identity ${failed.join(", ")} to execution host ${host.host.instance}: ${failure ?? "unknown"}`,
 				);
+				return false;
+			}
+			return true;
 		} catch (error) {
-			if (!signal.aborted)
+			if (!signal.aborted) {
+				this.#executionHostSweepDirty = true;
 				this.#logExecutionHost(
 					`LXD native login could not attach Compute Identity ${computeIdentityIds.join(", ")} to execution host ${host.host.instance}: ${error instanceof Error ? error.message : "unknown"}`,
 				);
+			}
+			return false;
 		}
 	}
 
-	/** Every identity volume this gateway created that the execution host lacks
-	 * is attached: a volume of exactly its name, markers and size
-	 * (#assertIdentityVolumeAuthority), for an identity whose login machine this
-	 * node reserved (a journal here records the placement), which is what the
-	 * node inventory accepts. Catches an attach that failed during a sign-in.
-	 * Nothing is ever detached. */
 	async #sweepExecutionHost(placed: ReadonlySet<string>, signal: AbortSignal): Promise<void> {
 		const host = this.#executionHost;
-		if (!host || !placed.size) return;
+		if (!host || !placed.size) {
+			this.#executionHostSweptPlacedKey = "";
+			return;
+		}
+		const placedKey = [...placed].sort().join(",");
+		const intervalMs = this.#config.executionHostSweepIntervalMs ?? EXECUTION_HOST_SWEEP_INTERVAL_MS;
+		if (
+			!this.#executionHostSweepDirty &&
+			placedKey === this.#executionHostSweptPlacedKey &&
+			Date.now() - this.#executionHostSweptAt < intervalMs
+		) {
+			return;
+		}
 		let ids: string[];
 		try {
 			const prefix = this.#config.identityVolumePrefix;
@@ -1330,12 +1303,18 @@ export class LxdNativeLoginGateway {
 			});
 		} catch (error) {
 			signal.throwIfAborted();
+			this.#executionHostSweepDirty = true;
 			this.#logExecutionHost(
 				`LXD native login could not list identity volumes for execution host ${host.host.instance}: ${error instanceof Error ? error.message : "unknown"}`,
 			);
 			return;
 		}
-		await this.#attachToExecutionHost(ids, signal);
+		const clean = await this.#attachToExecutionHost(ids, signal);
+		if (clean) {
+			this.#executionHostSweptAt = Date.now();
+			this.#executionHostSweptPlacedKey = placedKey;
+			this.#executionHostSweepDirty = false;
+		}
 	}
 
 	#logExecutionHost(text: string): void {
@@ -1355,9 +1334,6 @@ export class LxdNativeLoginGateway {
 		return released;
 	}
 
-	/** Moves a released journal out of the scanned root with its history, and deletes its bridge token, which
-	 * died with its machine. A later request for its login finds it in the archive and is refused like a
-	 * released one. */
 	async #archive(name: string): Promise<void> {
 		const archive = join(this.#config.stateRoot, JOURNAL_ARCHIVE);
 		try {
@@ -1488,20 +1464,12 @@ export class LxdNativeLoginGateway {
 				content: `${tokens.bridge}\n`,
 			},
 			{
-				// G2-3: the login guest's identity credential, bound to its machine as a login guest.
 				path: "/var/lib/qorpera-bootstrap/credentials/qorpera-native-identity",
 				content: `${nativeIdentityCredentialFile(computeIdentityId, tokens.identity, this.#config.supabasePublishableKey)}\n`,
 			},
-			// G2-5: no service key; the guest's bootstrap refuses one.
 		];
 	}
 
-	/** Identity recovery for a login of an established identity whose volume is
-	 * new on this node: keys generated inside the pinned guest, the target
-	 * registered through the node registrar, the recovery requested on the
-	 * login's behalf, and the shipped restore client run in the guest. The
-	 * master key never leaves the guest; the gateway holds only the target
-	 * capability it minted, the identity's public key and backend ids. */
 	async #recoverEstablishedIdentity(
 		journal: LxdLoginJournal,
 		binding: LxdLoginBinding,
@@ -1517,25 +1485,14 @@ export class LxdNativeLoginGateway {
 		);
 		if (state.canInitialize) return;
 		if (state.blocked) {
-			// A recovery this guest already holds the credentials for (an earlier
-			// post of the same login was cut off after approval): finish it.
 			const pending = await this.#pendingRestore(instanceName, binding, state.epoch, signal);
 			if (!pending) throw new Error("LOGIN_IDENTITY_RECOVERY_PENDING");
 			await this.#restoreInGuest(instanceName, pending.recoveryId, pending.epoch, signal);
 			await this.#repinLogin(binding, signal);
 			return;
 		}
-		// The key lives on the identity volume inside the guest. Asking before the
-		// guest agent answers reads as "no key" and would recover an identity that
-		// is already here, on every sign-in.
-		await this.#waitForGuestAgent(instanceName, signal);
+		await this.#waitForGuestAgent(binding.allocationId, instanceName, signal);
 		await this.#waitForIdentityMount(instanceName, signal);
-		// A recovery on another node raises the identity's epoch and leaves this node's
-		// copy behind: it still holds the key but not the marker of the current epoch, and
-		// the guest bootstrap refuses it. Such a copy is recovered like a missing one. The
-		// restore verifies the key already here against the release and only adds the marker.
-		// Without a known epoch (or at epoch 0) no marker can be named: the key alone decides,
-		// as before, and the guest bootstrap stays the judge of what it mounts.
 		const epoch = state.epoch;
 		if (
 			(await this.#guestFileExists(instanceName, RECOVERY_MASTER_KEY_PATH, signal)) &&
@@ -1543,8 +1500,6 @@ export class LxdNativeLoginGateway {
 				epoch === 0 ||
 				(await this.#guestFileExists(instanceName, recoveryEpochMarkerPath(epoch), signal)))
 		) {
-			// Another request may have restored this volume after the pending login
-			// was created. Reconcile its pin before bootstrap on the current epoch.
 			if (epoch !== null && epoch > 0) await this.#repinLogin(binding, signal);
 			return;
 		}
@@ -1555,8 +1510,7 @@ export class LxdNativeLoginGateway {
 		if (!configuration) throw new Error("LOGIN_IDENTITY_RECOVERY_AUTHORITY_MISSING");
 		const nodeId = (await journal.state()).nodeId;
 		if (!nodeId) throw new Error("LOGIN_IDENTITY_RECOVERY_NODE_UNKNOWN");
-		await this.#waitForGuestAgent(instanceName, signal);
-		// 1. Recipient key inside the guest; the target capability is minted here and pushed.
+		await this.#waitForGuestAgent(binding.allocationId, instanceName, signal);
 		const targetId = randomUUID(),
 			targetCapability = randomBytes(32).toString("base64url");
 		await this.#lxd.execInstance(
@@ -1577,7 +1531,6 @@ export class LxdNativeLoginGateway {
 			await this.#readGuestText(instanceName, RECOVERY_PUBLIC_KEY_PATH, 4096, signal)
 		).trim();
 		if (!/^[A-Za-z0-9_-]{400,1024}$/.test(recipientPublicKey)) throw new Error("LOGIN_IDENTITY_RECOVERY_KEY_INVALID");
-		// 2. Register the target through the node registrar.
 		const registered = await withTimeoutScope(signal, 30_000, async (checked) => {
 			const registration = await this.#fetch(new URL("/v1/provider-target", configuration.serviceOrigin).href, {
 				method: "POST",
@@ -1636,7 +1589,6 @@ export class LxdNativeLoginGateway {
 			}
 		});
 		if (registered?.targetId !== targetId) throw new Error("LOGIN_IDENTITY_RECOVERY_TARGET_REFUSED");
-		// 3. The login is the consent: request the recovery on its behalf.
 		const recovery = loginRecoveryRequest(
 			await this.#allocationRpc(
 				binding,
@@ -1652,7 +1604,6 @@ export class LxdNativeLoginGateway {
 			targetId,
 		);
 		if (recovery.status !== "approved") throw new Error("LOGIN_IDENTITY_RECOVERY_NOT_APPROVED");
-		// 4. Restore inside the guest with the shipped client, after the quiet period.
 		await this.#lxd.pushInstanceFile(
 			this.#config.project,
 			instanceName,
@@ -1684,9 +1635,6 @@ export class LxdNativeLoginGateway {
 		console.error(`LXD native login identity recovered (login ${binding.loginId}, node ${nodeId})`);
 	}
 
-	/** A completed recovery advanced the identity's generation past the one
-	 * the session was pinned to; the backend re-pins it so the login's backup
-	 * stage and completion run on the restored generation. */
 	async #repinLogin(binding: LxdLoginBinding, signal: AbortSignal): Promise<void> {
 		const r = parseRecord(
 			await this.#allocationRpc(
@@ -1701,7 +1649,6 @@ export class LxdNativeLoginGateway {
 			throw new Error("LOGIN_IDENTITY_RECOVERY_REPIN_FAILED");
 	}
 
-	/** The restore config an earlier, cut-off post left in the guest, if it belongs to the pending generation. */
 	async #pendingRestore(
 		instanceName: string,
 		binding: LxdLoginBinding,
@@ -1736,9 +1683,6 @@ export class LxdNativeLoginGateway {
 		}
 	}
 
-	/** Runs the shipped restore client in the guest; the recovery scratch is
-	 * removed only after a completed restore, so a refused (too early) attempt
-	 * can be repeated by the next post. */
 	async #restoreInGuest(instanceName: string, recoveryId: string, epoch: number, signal: AbortSignal): Promise<void> {
 		let result: { status?: unknown; receiptId?: unknown; epoch?: unknown } | undefined;
 		try {
@@ -1765,7 +1709,6 @@ export class LxdNativeLoginGateway {
 		console.error(`LXD native login identity restore completed (recovery ${recoveryId}, epoch ${epoch})`);
 	}
 
-	/** The guest agent mounts the identity volume shortly after it starts answering. */
 	async #waitForIdentityMount(instanceName: string, signal: AbortSignal): Promise<void> {
 		const deadline = Date.now() + 60_000;
 		for (;;) {
@@ -1801,28 +1744,40 @@ export class LxdNativeLoginGateway {
 		return new TextDecoder("utf8", { fatal: true }).decode(file.content);
 	}
 
-	async #installBootstrap(instanceName: string, files: readonly LoginBootstrapFile[], signal?: AbortSignal) {
+	async #installBootstrap(
+		allocationId: string,
+		instanceName: string,
+		files: readonly LoginBootstrapFile[],
+		signal?: AbortSignal,
+	) {
 		try {
-			await this.#waitForGuestAgent(instanceName, signal);
+			await this.#waitForGuestAgent(allocationId, instanceName, signal);
 		} catch (error) {
 			console.error("LXD native login bootstrap guest-agent probe failed");
 			throw error;
 		}
-		for (const [index, file] of files.entries()) {
-			try {
-				await this.#lxd.pushInstanceFile(
-					this.#config.project,
-					instanceName,
-					file.path,
-					file.content,
-					0o600,
-					signal,
-				);
-			} catch (error) {
-				console.error(`LXD native login bootstrap file ${index + 1} write failed`);
-				throw error;
+		let next = 0;
+		const pushWorker = async (): Promise<void> => {
+			while (next < files.length) {
+				const index = next++;
+				const file = files[index]!;
+				try {
+					await this.#lxd.pushInstanceFile(
+						this.#config.project,
+						instanceName,
+						file.path,
+						file.content,
+						0o600,
+						signal,
+					);
+				} catch (error) {
+					this.#guestAgentReady.delete(`${allocationId}:${instanceName}`);
+					console.error(`LXD native login bootstrap file ${index + 1} write failed`);
+					throw error;
+				}
 			}
-		}
+		};
+		await Promise.all(Array.from({ length: Math.min(BOOTSTRAP_PUSH_CONCURRENCY, files.length) }, pushWorker));
 		try {
 			await this.#lxd.execInstance(
 				this.#config.project,
@@ -1835,6 +1790,7 @@ export class LxdNativeLoginGateway {
 				signal,
 			);
 		} catch (error) {
+			this.#guestAgentReady.delete(`${allocationId}:${instanceName}`);
 			console.error(
 				`LXD native login bootstrap service restart failed (${signal?.aborted ? "request-cancelled" : "request-active"}; ${error instanceof Error ? error.message : "unknown error"})`,
 			);
@@ -1842,7 +1798,9 @@ export class LxdNativeLoginGateway {
 		}
 	}
 
-	async #waitForGuestAgent(instanceName: string, signal?: AbortSignal): Promise<void> {
+	async #waitForGuestAgent(allocationId: string, instanceName: string, signal?: AbortSignal): Promise<void> {
+		const readyKey = `${allocationId}:${instanceName}`;
+		if (this.#guestAgentReady.has(readyKey)) return;
 		const deadline = Date.now() + (this.#config.guestReadyTimeoutMs ?? 300_000);
 		let lastError: unknown;
 		while (Date.now() < deadline) {
@@ -1856,6 +1814,7 @@ export class LxdNativeLoginGateway {
 						checked,
 					),
 				);
+				this.#guestAgentReady.add(readyKey);
 				return;
 			} catch (error) {
 				if (signal?.aborted) throw signal.reason;
@@ -1938,7 +1897,6 @@ export class LxdNativeLoginGateway {
 		});
 	}
 
-	/** Refreshes share the fenced VM journal and capacity class, but never login authority. */
 	async #allocationRpc(
 		binding: LxdLoginBinding,
 		method: string,
@@ -1955,7 +1913,6 @@ export class LxdNativeLoginGateway {
 			},
 			signal,
 		);
-		// The reusable journal names its opaque authority key loginId internally.
 		if (value && typeof value === "object" && !Array.isArray(value) && "requestId" in value) {
 			const { requestId, ...fields } = value as Record<string, unknown>;
 			return { ...fields, loginId: requestId };
@@ -1963,7 +1920,6 @@ export class LxdNativeLoginGateway {
 		return value;
 	}
 
-	/** The login's bridge token and its machine's identity credential (G2-3), minted once with the journal. */
 	async #loginTokens(loginId: string, existing = false): Promise<{ bridge: string; identity: string }> {
 		const root = join(this.#config.stateRoot, loginId);
 		if (!existing) {
@@ -2000,9 +1956,7 @@ export class LxdNativeLoginGateway {
 		return { bridge: input.token, identity: input.identity };
 	}
 
-	/** The identity's recovery state as the guest reads it (the database's answer, checked), pushed for its bootstrap
-	 * and native host (G2-3). */
-	async #pushIdentityState(instanceName: string, binding: LxdLoginBinding, signal: AbortSignal): Promise<void> {
+	async #pushIdentityState(binding: LxdLoginBinding, instanceName: string, signal: AbortSignal): Promise<void> {
 		const state = await this.#rpc(
 			"qorpera_identity_recovery_runtime_state",
 			{ p_compute_identity_id: binding.computeIdentityId },
@@ -2011,8 +1965,7 @@ export class LxdNativeLoginGateway {
 		recoveryRuntimeState(state);
 		if (parseRecord(state, "Identity recovery state").computeIdentityId !== binding.computeIdentityId)
 			throw new Error("LOGIN_IDENTITY_STATE_INVALID");
-		// A new identity's guest has had no recovery step that waited for its agent.
-		await this.#waitForGuestAgent(instanceName, signal);
+		await this.#waitForGuestAgent(binding.allocationId, instanceName, signal);
 		await this.#lxd.pushInstanceFile(
 			this.#config.project,
 			instanceName,
@@ -2023,12 +1976,8 @@ export class LxdNativeLoginGateway {
 		);
 	}
 
-	/** Identity recoveries run under the service lifetime, not the member's
-	 * connection: an edge timeout must not abandon a registered target and an
-	 * approved recovery half-way. A re-post of the same login joins the run. */
 	readonly #recoveries = new Map<string, Promise<void>>();
 	readonly #lifetime = new AbortController();
-	/** Stops in-flight recoveries at service shutdown. */
 	shutdown(): void {
 		this.#lifetime.abort(new Error("LXD native login gateway shutdown"));
 	}

@@ -7,7 +7,7 @@ import type { CodeChangeRecordsOptions } from "./code-change-records.ts";
 import { CODE_SITE_MAX_BYTES, CODE_SITE_MAX_FILES } from "./code-site.ts";
 import type { CodeSiteTarget, CodeSiteUploadFile } from "./code-site-uploads.ts";
 import { buildAppSecretMask } from "./coding-command-secrets.ts";
-import { CodingSecretMask } from "./coding-secret-mask.ts";
+import { CODING_SECRET_MASK_MINIMUM_BYTES, CodingSecretMask } from "./coding-secret-mask.ts";
 import {
 	appSecretEnvNameAllowed,
 	type CompanyMachineSecretsManager,
@@ -624,8 +624,45 @@ export async function emitHostedAppUnhealthy(
 	}
 }
 
+const NON_SECRET_DEPLOY_ENV_KEYS = new Set([
+	"PORT",
+	"NODE_ENV",
+	"QORPERA_REPOSITORY",
+	"QORPERA_COMPANY_DATA_URL",
+	"QORPERA_COMPANY_DATA_PUBLIC_URL",
+	"QORPERA_OBJECT_STORAGE_URL",
+]);
+
+function maskDeployErrorText(
+	rawError: string,
+	options: {
+		readonly mask?: CodingSecretMask;
+		readonly env: Readonly<Record<string, string>>;
+		readonly controlToken: string;
+	},
+): string {
+	let masked = options.mask ? maskAppLogText(options.mask, rawError) : rawError;
+	const fallback = new CodingSecretMask();
+	let added = false;
+	if (Buffer.byteLength(options.controlToken, "utf8") >= CODING_SECRET_MASK_MINIMUM_BYTES) {
+		fallback.add(options.controlToken);
+		added = true;
+	}
+	for (const [key, value] of Object.entries(options.env)) {
+		if (NON_SECRET_DEPLOY_ENV_KEYS.has(key)) continue;
+		if (Buffer.byteLength(value, "utf8") >= CODING_SECRET_MASK_MINIMUM_BYTES) {
+			fallback.add(value);
+			added = true;
+		}
+	}
+	if (added) {
+		masked = maskAppLogText(fallback, masked);
+	}
+	return masked;
+}
+
 export function isDefiniteAppHostDeployRefusal(error: unknown): boolean {
-	return error instanceof Error && /^APP_HOST_DEPLOY_FAILED_(?:4\d\d|5(?:0[0-3]|[1-9]\d))$/.test(error.message);
+	return error instanceof Error && /^APP_HOST_DEPLOY_FAILED_(?:400|401|403|404|409|422)$/.test(error.message);
 }
 
 export async function triggerBlueGreenAppDeploy(options: {
@@ -642,6 +679,7 @@ export async function triggerBlueGreenAppDeploy(options: {
 	readonly memoryMb: number;
 	readonly vcpuLimit: number;
 	readonly env: Record<string, string>;
+	readonly mask?: CodingSecretMask;
 	readonly isPreview?: boolean;
 	readonly fetchImpl?: AppHostFetch;
 	readonly signal?: AbortSignal;
@@ -679,6 +717,11 @@ export async function triggerBlueGreenAppDeploy(options: {
 	} catch (error) {
 		if (options.control && options.environmentId && options.slug) {
 			const rawError = error instanceof Error ? error.message : "APP_HOST_DEPLOY_FAILED";
+			const maskedError = maskDeployErrorText(rawError, {
+				mask: options.mask,
+				env: options.env,
+				controlToken: options.controlToken,
+			});
 			await emitHostedAppUnhealthy(
 				options.control,
 				{
@@ -686,9 +729,9 @@ export async function triggerBlueGreenAppDeploy(options: {
 					siteId: options.siteId,
 					slug: options.slug,
 					status: "deploy_failed",
-					error: rawError,
+					error: maskedError,
 				},
-				options.signal ?? AbortSignal.timeout(5000),
+				AbortSignal.timeout(5_000),
 			);
 		}
 		throw error;

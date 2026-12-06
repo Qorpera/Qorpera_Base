@@ -13,17 +13,11 @@ import { checkDirectory, code, publish, readRecord } from "./lxd-office-journal-
 const SHA = /^[0-9a-f]{40}$/;
 const MAX_BUNDLE = 64 * 1024 ** 2;
 const MAX_PREREQUISITES = 64;
-/** The pauses between reads of the pushed branch while GitHub still shows its old head: about 7.5 s in all. */
 export const CODING_PUSH_CONFIRM_PAUSES_MS: readonly number[] = Object.freeze([250, 500, 1000, 2000, 4000]);
-/** The push check's bounds (5j-5 b). A 64 MiB bundle inflates to far more than it holds; the check reads at most 256
- * MiB of objects, framing included, which the mask takes at about 10 MiB/s with 30 values, well inside a long step.
- * The names are kept until the check ends, so their list is bounded too. */
-const CHECKED_OBJECTS = 100_000;
-const CHECKED_NAME_BYTES = 16 * 1024 ** 2;
-const CHECKED_BYTES = 256 * 1024 ** 2;
+export const CODING_GIT_CHECKED_OBJECTS = 100_000;
+export const CODING_GIT_CHECKED_NAME_BYTES = 16 * 1024 ** 2;
+export const CODING_GIT_CHECKED_BYTES = 256 * 1024 ** 2;
 
-/** The `-<sha>` prerequisite lines of a v2/v3 bundle header. Anything that is
- * not a bundle yields none, so Git itself refuses the bytes. */
 function bundlePrerequisites(bytes: Buffer): string[] {
 	const signature = bytes.subarray(0, 16).toString("latin1");
 	if (signature !== "# v2 git bundle\n" && signature !== "# v3 git bundle\n") return [];
@@ -52,28 +46,18 @@ export interface CodingBrokerGitCommand {
 	readonly scratchRoot: string;
 	readonly network: boolean;
 	readonly args: readonly string[];
-	/** Trusted broker process environment. Contains a scoped HTTP header only
-	 * for a network command; never persist, log or forward it into the VM. */
 	readonly env: Readonly<Record<string, string>>;
 	readonly signal: AbortSignal;
-	/** A whole-repository step (a seed's fetch, fsck or bundle, a push's two
-	 * fetches, the push check): 240 s of CPU and 300 s in all instead of 30 s and 60 s. */
 	readonly long?: boolean;
-	/** Bytes for Git's stdin, which is otherwise closed: the push check's object names. */
 	readonly input?: Uint8Array;
-	/** Where stdout goes instead of the returned string, which is then "": the push check. */
 	readonly output?: CodingBrokerGitOutput;
 }
-/** A streamed stdout: each chunk as it comes, `limit` bytes in all. Over the limit, or when `write` throws, Git is
- * killed and the command fails. stderr keeps its own 64 KiB limit. */
 export interface CodingBrokerGitOutput {
 	readonly limit: number;
 	write(chunk: Buffer): void;
 }
 export type CodingBrokerGitRunner = (command: CodingBrokerGitCommand) => Promise<string>;
 export interface CodingGitPushOptions {
-	/** Existing private persistent root; deployment must enforce disk quota
-	 * and service memory limits when importing compressed untrusted objects. */
 	journalRoot: string;
 	signal: AbortSignal;
 	assertAuthorized(input: Readonly<CodingGitPush>, signal: AbortSignal): Promise<void>;
@@ -82,16 +66,11 @@ export interface CodingGitPushOptions {
 		use: (token: string) => Promise<T>,
 		signal: AbortSignal,
 	): Promise<T>;
-	/** Trusted transport injection for tests; production uses mandatory Linux namespace isolation + prlimit + git. */
 	runGit?: CodingBrokerGitRunner;
-	/** The session's secret values (F3 5j-5 b): a push that carries one is refused. Without them, nothing is checked. */
 	secrets?: CodingSecretMask;
-	/** Tests only: the pauses between reads of the pushed branch (CODING_PUSH_CONFIRM_PAUSES_MS). */
 	confirmPausesMs?: readonly number[];
 }
 
-/** Closed process transport: no shell, inherited environment, error body or
- * unbounded output. Git descendants are killed together on timeout/lease loss. */
 export function createCodingBrokerGitRunner(options: CodingGitSandboxOptions = {}): CodingBrokerGitRunner {
 	return async ({ cwd, scratchRoot, network, args, env, signal, long = false, input, output }) => {
 		signal.throwIfAborted();
@@ -153,7 +132,6 @@ export function createCodingBrokerGitRunner(options: CodingGitSandboxOptions = {
 				if (checked.aborted) kill();
 				child.stdout?.on("data", (value: Buffer) => {
 					if (output) {
-						// Nothing reaches the sink once Git is being killed.
 						if (failed) return;
 						streamed += value.length;
 						if (streamed > output.limit) kill();
@@ -173,7 +151,6 @@ export function createCodingBrokerGitRunner(options: CodingGitSandboxOptions = {
 					bytes += value.length;
 					if (bytes > 65536) kill();
 				});
-				// Git stopping before it read all of its input fails the command.
 				child.stdin?.on("error", kill);
 				child.stdin?.end(input);
 				child.once("error", () => {
@@ -197,37 +174,56 @@ export const runCodingBrokerGit = createCodingBrokerGitRunner();
 
 const LF = 0x0a;
 const SPACE = 0x20;
-type CheckedType = "blob" | "tree" | "commit";
+export type StreamedGitObjectType = "blob" | "tree" | "commit";
 
-/** What a refusal may show of a path or an id: what is left of it after the mask, when that is plain text. */
-function shown(mask: CodingSecretMask, bytes: Uint8Array): string | null {
+export interface StreamedGitObjectHeader {
+	readonly oid: string;
+	readonly type: StreamedGitObjectType;
+	readonly size: number;
+	readonly path: Buffer | null;
+}
+
+export interface StreamGitPushObjectsOptions {
+	readonly head: string;
+	readonly excluded: readonly string[];
+	readonly filterBlobsOnly?: boolean;
+	readonly maxObjects?: number;
+	readonly maxNameBytes?: number;
+	readonly maxBytes?: number;
+	step(args: string[], output: CodingBrokerGitOutput, input?: Uint8Array): Promise<boolean>;
+	onObjectListed?: (entry: { readonly oid: string; readonly path: Buffer | null }) => boolean;
+	onObjectStart(entry: StreamedGitObjectHeader): ((chunk: Buffer) => void) | null;
+	onObjectEnd?: (entry: StreamedGitObjectHeader) => void;
+}
+
+export function maskedSafeDisplayText(mask: CodingSecretMask, bytes: Uint8Array): string | null {
 	const stream = mask.stream();
 	const text = Buffer.concat([stream.push(bytes), stream.end()]).toString("utf8");
 	return text.length <= 200 && !/[\x00-\x1f\x7f�]/.test(text) ? text : null;
 }
 
-/** The push check (F3 5j-5 b). Every object the head reaches and `excluded` does not, as `rev-list --objects` lists
- * it with the path it was first reached by, is read whole from `cat-file --batch` through a fresh mask stream: file
- * contents, file and folder names, and each commit with its message, so a value committed and removed later is caught.
- * `step` runs one Git command with its stdout streamed and says whether it succeeded; a sink that throws stops Git.
- * Throws `CodingPushRefused`: with what carries a value, or without when the objects are over the bounds or Git's
- * output is not what it should be. */
-async function checkPush(
-	mask: CodingSecretMask,
-	head: string,
-	excluded: readonly string[],
-	step: (args: string[], output: CodingBrokerGitOutput, input?: Uint8Array) => Promise<boolean>,
-): Promise<void> {
+export async function streamGitPushObjects(
+	options: StreamGitPushObjectsOptions,
+): Promise<"ok" | "stopped" | "invalid"> {
+	const maxObjects = options.maxObjects ?? CODING_GIT_CHECKED_OBJECTS;
+	const maxNameBytes = options.maxNameBytes ?? CODING_GIT_CHECKED_NAME_BYTES;
+	const maxBytes = options.maxBytes ?? CODING_GIT_CHECKED_BYTES;
 	const listed: Buffer[] = [];
-	const list = { limit: CHECKED_NAME_BYTES, write: (chunk: Buffer) => void listed.push(chunk) };
-	if (!(await step(["rev-list", "--objects", head, ...excluded.map((sha) => `^${sha}`)], list)))
-		throw new CodingPushRefused(null);
-	// A line is an object's name, then for a folder or a file a space and the path ("" for the top folder), in raw
-	// bytes up to the first newline.
+	const list: CodingBrokerGitOutput = { limit: maxNameBytes, write: (chunk: Buffer) => void listed.push(chunk) };
+	const revListArgs = [
+		"rev-list",
+		"--objects",
+		...(options.filterBlobsOnly ? ["--filter=object:type=blob"] : []),
+		"--end-of-options",
+		options.head,
+		...options.excluded.map((sha) => `^${sha}`),
+	];
+	if (!(await options.step(revListArgs, list))) return "invalid";
 	const lines = Buffer.concat(listed);
 	const names: string[] = [];
 	const paths: (Buffer | null)[] = [];
 	const seen = new Set<string>();
+	let listedCount = 0;
 	for (let at = 0; at < lines.length; ) {
 		const end = lines.indexOf(LF, at);
 		const name = lines.toString("latin1", at, at + 40);
@@ -236,24 +232,31 @@ async function checkPush(
 			!SHA.test(name) ||
 			(end > at + 40 && lines[at + 40] !== SPACE) ||
 			seen.has(name) ||
-			names.length === CHECKED_OBJECTS
+			listedCount === maxObjects
 		)
-			throw new CodingPushRefused(null);
+			return "invalid";
 		seen.add(name);
-		names.push(name);
-		paths.push(end > at + 40 ? lines.subarray(at + 41, end) : null);
+		listedCount++;
+		const path = end > at + 40 ? lines.subarray(at + 41, end) : null;
+		const include = options.onObjectListed ? options.onObjectListed({ oid: name, path }) : true;
+		if (include) {
+			names.push(name);
+			paths.push(path);
+		}
 		at = end + 1;
 	}
-	if (names.length === 0) return;
-	let carrier = null as CodingPushCarrier | null;
-	// Each object comes as `<name> <type> <size>\n`, its bytes and a newline, in the order asked. A commit reaches no
-	// tag object.
-	let index = 0,
-		header = Buffer.alloc(0),
-		object = null as { type: CheckedType; left: number; stream: CodingSecretMaskStream } | null,
-		closing = false;
+	if (names.length === 0) return "ok";
+	let index = 0;
+	let header = Buffer.alloc(0);
+	let current: {
+		readonly entry: StreamedGitObjectHeader;
+		left: number;
+		readonly writeChunk: ((chunk: Buffer) => void) | null;
+	} | null = null;
+	let closing = false;
+	let stoppedByCaller = false;
 	const output: CodingBrokerGitOutput = {
-		limit: CHECKED_BYTES,
+		limit: maxBytes,
 		write(chunk) {
 			for (let at = 0; at < chunk.length; ) {
 				if (closing) {
@@ -263,7 +266,7 @@ async function checkPush(
 					index++;
 					continue;
 				}
-				if (object === null) {
+				if (current === null) {
 					const end = chunk.indexOf(LF, at);
 					header = Buffer.concat([header, chunk.subarray(at, end < 0 ? chunk.length : end)]);
 					if (header.length > 80) throw new Error("CODING_PUSH_UNCHECKED");
@@ -272,45 +275,97 @@ async function checkPush(
 					const match = /^([0-9a-f]{40}) (blob|tree|commit) ([0-9]{1,10})$/.exec(header.toString("latin1"));
 					header = Buffer.alloc(0);
 					if (!match || match[1] !== names[index]) throw new Error("CODING_PUSH_UNCHECKED");
-					object = { type: match[2] as CheckedType, left: Number(match[3]), stream: mask.stream() };
+					const size = Number(match[3]);
+					const entry: StreamedGitObjectHeader = {
+						oid: match[1],
+						type: match[2] as StreamedGitObjectType,
+						size,
+						path: paths[index] ?? null,
+					};
+					let writeChunk: ((piece: Buffer) => void) | null;
+					try {
+						writeChunk = options.onObjectStart(entry);
+					} catch (error) {
+						stoppedByCaller = true;
+						throw error;
+					}
+					current = { entry, left: size, writeChunk };
 				} else {
-					const take = Math.min(object.left, chunk.length - at);
-					object.stream.scan(chunk.subarray(at, at + take));
-					object.left -= take;
+					const take = Math.min(current.left, chunk.length - at);
+					if (current.writeChunk !== null) {
+						try {
+							current.writeChunk(chunk.subarray(at, at + take));
+						} catch (error) {
+							stoppedByCaller = true;
+							throw error;
+						}
+					}
+					current.left -= take;
 					at += take;
-					if (object.stream.matched) {
-						const { type } = object,
-							path = paths[index];
-						carrier =
-							type === "commit"
-								? { kind: type, sha: shown(mask, Buffer.from(names[index].slice(0, 12))) }
-								: { kind: type === "blob" ? "file" : "folder", path: path === null ? null : shown(mask, path) };
-						// No more bytes are needed: Git stops here.
-						throw new Error("CODING_PUSH_CARRIES_SECRET");
+				}
+				if (current.left > 0) continue;
+				const finishedEntry = current.entry;
+				current = null;
+				closing = true;
+				if (options.onObjectEnd) {
+					try {
+						options.onObjectEnd(finishedEntry);
+					} catch (error) {
+						stoppedByCaller = true;
+						throw error;
 					}
 				}
-				if (object.left > 0) continue;
-				object.stream.end();
-				object = null;
-				closing = true;
 			}
 		},
 	};
-	const read = await step(["cat-file", "--batch"], output, Buffer.from(names.map((name) => `${name}\n`).join("")));
-	if (carrier) throw new CodingPushRefused(carrier);
-	// Every object asked for was read whole.
-	if (!read || index !== names.length || closing || object !== null || header.length > 0)
-		throw new CodingPushRefused(null);
+	const read = await options.step(
+		["cat-file", "--batch"],
+		output,
+		Buffer.from(names.map((name) => `${name}\n`).join("")),
+	);
+	if (stoppedByCaller) return "stopped";
+	if (!read || index !== names.length || closing || current !== null || header.length > 0) return "invalid";
+	return "ok";
 }
 
-/** Publish one bundle into the worker's fixed GitHub branch. Objects are
- * imported into a new bare broker repository; no worktree, repository config,
- * hooks, filters, submodules or model code execute in the token lane. A thin
- * bundle's prerequisites are fetched from the repository at depth 1 before it
- * is verified, and the base branch tip, when the bundle did not bring it, after
- * the checks, so the push sends only new objects.
- * The caller holds exclusive branch publication authority through draft PR
- * creation. An uncertain push is observed with ls-remote and never reissued. */
+async function checkPush(
+	mask: CodingSecretMask,
+	head: string,
+	excluded: readonly string[],
+	step: (args: string[], output: CodingBrokerGitOutput, input?: Uint8Array) => Promise<boolean>,
+): Promise<void> {
+	let carrier: CodingPushCarrier | null = null;
+	let activeStream: CodingSecretMaskStream | null = null;
+	const outcome = await streamGitPushObjects({
+		head,
+		excluded,
+		step,
+		onObjectStart(entry) {
+			const stream = mask.stream();
+			activeStream = stream;
+			return (piece) => {
+				stream.scan(piece);
+				if (stream.matched) {
+					carrier =
+						entry.type === "commit"
+							? { kind: "commit", sha: maskedSafeDisplayText(mask, Buffer.from(entry.oid.slice(0, 12))) }
+							: {
+									kind: entry.type === "blob" ? "file" : "folder",
+									path: entry.path === null ? null : maskedSafeDisplayText(mask, entry.path),
+								};
+					throw new Error("CODING_PUSH_CARRIES_SECRET");
+				}
+			};
+		},
+		onObjectEnd() {
+			activeStream?.end();
+			activeStream = null;
+		},
+	});
+	if (carrier) throw new CodingPushRefused(carrier);
+	if (outcome !== "ok") throw new CodingPushRefused(null);
+}
+
 export async function pushCloudCodingBundle(
 	value: CodingGitPush,
 	bundle: Uint8Array,
@@ -464,8 +519,6 @@ export async function pushCloudCodingBundle(
 					throw new Error("CODING_GIT_REMOTE_UNCONFIRMED");
 				found.set(match[2], match[1]);
 			}
-			// Base branch may advance normally. Worker ancestry remains pinned to the
-			// immutable original base below; its repository/branch cannot be retargeted.
 			const base = found.get(baseRef);
 			if (base === undefined) throw new Error("CODING_GIT_BASE_UNAVAILABLE");
 			return { base, head: found.get(ref) ?? null };
@@ -490,15 +543,11 @@ export async function pushCloudCodingBundle(
 			throw new Error("CODING_GIT_BUNDLE_TARGET_MISMATCH");
 		if ((await run(["cat-file", "-t", input.headSha])) !== "commit\n")
 			throw new Error("CODING_GIT_BUNDLE_TARGET_MISMATCH");
-		// A prerequisite the head does not reach is not reported.
 		await run(["fsck", "--strict", "--no-reflogs", "--no-dangling", input.headSha]);
 		await run(["merge-base", "--is-ancestor", input.baseSha, input.headSha]);
 		if (input.expectedRemoteHeadSha !== null)
 			await run(["merge-base", "--is-ancestor", input.expectedRemoteHeadSha, input.headSha]);
 		if (options.secrets && options.secrets.size > 0) {
-			// The base and the branch head the remote showed were on the repository before this push, with all they
-			// reach: what the head brings beyond them is all the push can add. A step that fails leaves the push
-			// unchecked, unless authority was lost or the push cancelled meanwhile.
 			const excluded = [
 				input.baseSha,
 				...(input.expectedRemoteHeadSha === null ? [] : [input.expectedRemoteHeadSha]),
@@ -513,23 +562,16 @@ export async function pushCloudCodingBundle(
 				}
 			});
 		}
-		// The base tip lets the push leave out what the base already has. Fetched at
-		// depth 1 it is shallow, so it is fetched only when the broker lacks it: then
-		// it is on none of the head's history, and the walks above and the push's own
-		// fast-forward check see that history whole.
 		if (prerequisites.length > 0 && (await run(["rev-list", "--no-walk", "--ignore-missing", observed.base])) === "")
 			await run([...depthOne, `${observed.base}:refs/qorpera/base`], true, cwd, true);
 		await authorize();
 		if (!(await publish(options.journalRoot, claimName, Buffer.from(JSON.stringify(claim)))))
 			throw new Error("CODING_GIT_RECONCILIATION_REQUIRED");
-		// Ordinary push only. No '+' refspec, --force or automatic second attempt.
 		await run(
 			["push", "--porcelain", "--no-verify", "--recurse-submodules=no", remote, `${input.headSha}:${ref}`],
 			true,
 		);
-		// GitHub may answer the read right after a push from a copy that has not seen it yet (8 Nov 2026, session
-		// 27038e92: the push landed, the next ls-remote showed the old head, and the turn was given up). The branch is
-		// read again a few times while it still shows the head it had before the push; any other head is no lag.
+		// WHY: GitHub ls-remote can briefly lag behind a landed push; re-read before flagging reconciliation.
 		for (const pause of [...(options.confirmPausesMs ?? CODING_PUSH_CONFIRM_PAUSES_MS), null]) {
 			const after = (await inspectRemote()).head;
 			if (after === input.headSha) return { branch, headSha: input.headSha };

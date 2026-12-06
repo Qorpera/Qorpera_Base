@@ -1,4 +1,6 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { createServer } from "node:http";
+import type { AddressInfo, Socket } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { NodeWebSocket } from "../src/node-websocket.ts";
 import {
@@ -342,6 +344,85 @@ describe("Realtime wake-up channel", () => {
 		const before = wakeUps();
 		expect(realtime.wake(next)).toBe(1);
 		await until(() => wakeUps() === before + 1);
+	});
+
+	it("aborts in-flight handshakes on stop() and closes superseded sockets across rapid stop/start cycles", async () => {
+		const acceptGuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+		const openSockets = new Set<Socket>();
+		let upgradesSeen = 0;
+		let releaseFirstUpgrade: (() => void) | undefined;
+		let firstRequestArrived!: () => void;
+		const firstArrived = new Promise<void>((resolve) => {
+			firstRequestArrived = resolve;
+		});
+		let firstSocketClosed!: () => void;
+		const firstClosed = new Promise<void>((resolve) => {
+			firstSocketClosed = resolve;
+		});
+		const server = createServer((_req, res) => res.writeHead(426).end());
+		server.on("upgrade", (req, socket: Socket) => {
+			upgradesSeen += 1;
+			const attempt = upgradesSeen;
+			openSockets.add(socket);
+			socket.on("error", () => undefined);
+			socket.on("end", () => socket.end());
+			socket.resume();
+			socket.once("close", () => {
+				openSockets.delete(socket);
+				if (attempt === 1) firstSocketClosed();
+			});
+			const key = String(req.headers["sec-websocket-key"] ?? "");
+			const accept = createHash("sha1").update(`${key}${acceptGuid}`).digest("base64");
+			const completeUpgrade = () => {
+				if (socket.destroyed) return;
+				socket.write(
+					`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
+				);
+			};
+			if (attempt === 1) {
+				firstRequestArrived();
+				releaseFirstUpgrade = completeUpgrade;
+				return;
+			}
+			completeUpgrade();
+		});
+		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+		cleanup.push(
+			() =>
+				new Promise<void>((resolve) => {
+					for (const socket of openSockets) socket.destroy();
+					server.close(() => resolve());
+				}),
+		);
+		const address = server.address() as AddressInfo;
+		const states: RealtimeOrchestratorWakeState[] = [];
+		const wake = new RealtimeOrchestratorWake({
+			supabaseUrl: `http://127.0.0.1:${address.port}`,
+			publishableKey: "sb_publishable_test",
+			topic: () => "test-topic",
+			connectTimeoutMs: 10_000,
+			onState: (state) => states.push(state),
+		});
+		cleanup.push(() => wake.stop());
+
+		wake.start();
+		await firstArrived;
+		wake.stop();
+		await Promise.race([
+			firstClosed,
+			sleep(1_500).then(() => {
+				throw new Error("stop() did not abort pending handshake promptly");
+			}),
+		]);
+		expect(states).toEqual([]);
+
+		wake.start();
+		await until(() => upgradesSeen >= 2);
+		releaseFirstUpgrade?.();
+		await sleep(50);
+		expect(openSockets.size).toBe(1);
+		wake.stop();
+		await until(() => openSockets.size === 0);
 	});
 });
 

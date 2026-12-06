@@ -7,17 +7,13 @@ const JWT_PATTERN = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
 export type RealtimeOrchestratorWakeState = "joined" | "refused" | "dropped" | "unreachable";
 
 export interface RealtimeOrchestratorWakeOptions {
-	/** The Supabase project origin (https). */
 	supabaseUrl: string;
-	/** The public key the orchestrator already holds; Realtime treats it as the anon role. */
 	publishableKey: string;
-	/** The orchestrator's current private wake topic (it follows control-token rotation). */
 	topic: () => string;
 	heartbeatMs?: number;
 	connectTimeoutMs?: number;
 	reconnectInitialMs?: number;
 	reconnectMaximumMs?: number;
-	/** Joins, refusals and drops, for the service log. Never carries the topic or a key. */
 	onState?: (state: RealtimeOrchestratorWakeState, reason?: string) => void;
 }
 
@@ -28,12 +24,6 @@ interface PhoenixMessage {
 	ref?: unknown;
 }
 
-/** Wake-ups for one orchestrator over Supabase Realtime: the database broadcasts to the orchestrator's
- * private topic whenever claimable work may have appeared, and this client passes each one to the claim loop.
- * It joins with the publishable key alone (no database credential); the topic is derived from the control
- * token, so only this orchestrator and the database know it, and only the database may publish to it.
- * Heartbeats every `heartbeatMs`; an unanswered heartbeat, a close or an error is a drop, followed by a
- * reconnect with backoff. `listening` is true only while the channel is joined. */
 export class RealtimeOrchestratorWake implements CloudRunnerWakeSource {
 	readonly #options: Required<Omit<RealtimeOrchestratorWakeOptions, "onState">> &
 		Pick<RealtimeOrchestratorWakeOptions, "onState">;
@@ -42,13 +32,14 @@ export class RealtimeOrchestratorWake implements CloudRunnerWakeSource {
 	#socket?: NodeWebSocket;
 	#topic?: string;
 	#joinRef?: string;
-	/** When the pending join was sent; a join unanswered by the next heartbeat is a drop. */
 	#joinSentAt?: number;
 	#heartbeatRef?: string;
 	#ref = 0;
 	#listening = false;
 	#running = false;
 	#attempt = 0;
+	#generation = 0;
+	#lifecycleController?: AbortController;
 	#timer?: NodeJS.Timeout;
 
 	constructor(options: RealtimeOrchestratorWakeOptions) {
@@ -56,10 +47,12 @@ export class RealtimeOrchestratorWake implements CloudRunnerWakeSource {
 		if (
 			url.protocol !== "https:" &&
 			!(url.protocol === "http:" && (url.hostname === "127.0.0.1" || url.hostname === "localhost"))
-		)
+		) {
 			throw new Error("Realtime wake-ups require an HTTPS project URL");
-		if (!options.publishableKey.trim() || /[\0\r\n]/.test(options.publishableKey))
+		}
+		if (!options.publishableKey.trim() || /[\0\r\n]/.test(options.publishableKey)) {
 			throw new Error("Realtime wake-ups require the publishable key");
+		}
 		url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
 		url.searchParams.set("apikey", options.publishableKey);
 		url.searchParams.set("vsn", "1.0.0");
@@ -82,7 +75,6 @@ export class RealtimeOrchestratorWake implements CloudRunnerWakeSource {
 		return () => this.#listeners.delete(listener);
 	}
 
-	/** The control token rotated: move to the new topic now rather than at the next heartbeat. */
 	refresh(): void {
 		if (!this.#socket) return;
 		this.#follow(this.#options.topic());
@@ -91,21 +83,29 @@ export class RealtimeOrchestratorWake implements CloudRunnerWakeSource {
 	start(): void {
 		if (this.#running) return;
 		this.#running = true;
-		void this.#connect();
+		this.#generation += 1;
+		this.#lifecycleController = new AbortController();
+		void this.#connect(this.#generation, this.#lifecycleController.signal);
 	}
 
 	stop(): void {
 		this.#running = false;
+		this.#generation += 1;
+		this.#lifecycleController?.abort();
+		this.#lifecycleController = undefined;
 		clearTimeout(this.#timer);
 		this.#timer = undefined;
 		this.#listening = false;
+		this.#heartbeatRef = undefined;
+		this.#joinRef = undefined;
+		this.#joinSentAt = undefined;
 		const socket = this.#socket;
 		this.#socket = undefined;
 		socket?.close();
 	}
 
-	async #connect(): Promise<void> {
-		if (!this.#running) return;
+	async #connect(generation: number, signal: AbortSignal): Promise<void> {
+		if (!this.#running || generation !== this.#generation || signal.aborted) return;
 		let socket: NodeWebSocket | undefined;
 		try {
 			socket = await NodeWebSocket.connect(
@@ -119,20 +119,24 @@ export class RealtimeOrchestratorWake implements CloudRunnerWakeSource {
 					},
 				},
 				this.#options.connectTimeoutMs,
+				{ signal },
 			);
 		} catch (error) {
+			if (!this.#running || generation !== this.#generation || signal.aborted) return;
 			this.#options.onState?.("unreachable", error instanceof Error ? error.message : "Realtime connection failed");
-			this.#retry();
+			this.#retry(generation, signal);
 			return;
 		}
-		if (!this.#running || socket.closed) {
+		if (!this.#running || generation !== this.#generation || signal.aborted || socket.closed) {
 			socket.close();
-			if (this.#running) this.#retry();
+			if (this.#running && generation === this.#generation && !signal.aborted) this.#retry(generation, signal);
 			return;
 		}
+		const previous = this.#socket;
 		this.#socket = socket;
+		previous?.close();
 		this.#join(this.#options.topic());
-		if (this.#socket) this.#schedule(this.#options.heartbeatMs, () => this.#heartbeat());
+		if (this.#socket === socket) this.#schedule(this.#options.heartbeatMs, () => this.#heartbeat());
 	}
 
 	#join(topic: string): void {
@@ -149,8 +153,6 @@ export class RealtimeOrchestratorWake implements CloudRunnerWakeSource {
 					postgres_changes: [],
 					private: true,
 				},
-				// A legacy anon key is a JWT and doubles as the access token; a publishable key is not, and
-				// Realtime takes the role from the connection's apikey.
 				...(JWT_PATTERN.test(this.#options.publishableKey) ? { access_token: this.#options.publishableKey } : {}),
 			},
 			ref: this.#joinRef,
@@ -179,7 +181,6 @@ export class RealtimeOrchestratorWake implements CloudRunnerWakeSource {
 		if (this.#socket) this.#schedule(this.#options.heartbeatMs, () => this.#heartbeat());
 	}
 
-	/** Leaves the joined topic and joins `topic` when they differ (after a control rotation). */
 	#follow(topic: string): void {
 		if (topic === this.#topic) return;
 		const wasListening = this.#listening;
@@ -193,7 +194,6 @@ export class RealtimeOrchestratorWake implements CloudRunnerWakeSource {
 	#message(text: string): void {
 		let message: PhoenixMessage;
 		try {
-			// A message that is not a JSON object names no topic this client listens on.
 			message = parseRecord(JSON.parse(text), "Realtime message");
 		} catch {
 			return;
@@ -213,7 +213,6 @@ export class RealtimeOrchestratorWake implements CloudRunnerWakeSource {
 				this.#joinSentAt = undefined;
 				this.#listening = true;
 				this.#options.onState?.("joined");
-				// Catch up on anything announced while the channel was not joined.
 				this.#notify();
 				return;
 			}
@@ -239,19 +238,20 @@ export class RealtimeOrchestratorWake implements CloudRunnerWakeSource {
 		const wasListening = this.#listening;
 		this.#listening = false;
 		if (report) this.#options.onState?.("dropped", reason);
-		// Whatever was announced during the gap is found by the claim this triggers or by the fast poll.
 		if (wasListening) this.#notify();
-		this.#retry();
+		if (this.#running && this.#lifecycleController) {
+			this.#retry(this.#generation, this.#lifecycleController.signal);
+		}
 	}
 
-	#retry(): void {
-		if (!this.#running) return;
+	#retry(generation: number, signal: AbortSignal): void {
+		if (!this.#running || generation !== this.#generation || signal.aborted) return;
 		const delay = Math.min(
 			this.#options.reconnectMaximumMs,
 			this.#options.reconnectInitialMs * 2 ** Math.min(this.#attempt, 16),
 		);
 		this.#attempt++;
-		this.#schedule(delay, () => void this.#connect());
+		this.#schedule(delay, () => void this.#connect(generation, signal));
 	}
 
 	#schedule(delayMs: number, action: () => void): void {

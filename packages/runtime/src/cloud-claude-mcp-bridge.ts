@@ -16,6 +16,7 @@ const SUPPORTED_PROTOCOL_VERSIONS: ReadonlySet<string> = new Set([
 ]);
 const MAX_LINE_BYTES = 4 * 1024 * 1024;
 const MAX_CONNECTIONS = 8;
+const MAX_IN_FLIGHT_TOOL_CALLS = 32;
 const DATA_IMAGE_URL = /^data:(image\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/;
 
 export interface CloudClaudeMcpToolDescriptor {
@@ -156,9 +157,21 @@ export class CloudClaudeMcpBridge {
 		};
 
 		let pending: Buffer = Buffer.alloc(0);
-		let chain = Promise.resolve();
-		const enqueue = (line: string): void => {
-			chain = chain.then(() => this.#handleLine(line, send)).catch(() => undefined);
+		let inFlightToolCalls = 0;
+		const dispatch = (line: string): void => {
+			if (this.#signal.aborted) return;
+			const task = this.#handleLine(line, send, () => {
+				if (inFlightToolCalls >= MAX_IN_FLIGHT_TOOL_CALLS) return false;
+				inFlightToolCalls += 1;
+				return true;
+			});
+			if (task) {
+				void task
+					.catch(() => undefined)
+					.finally(() => {
+						inFlightToolCalls -= 1;
+					});
+			}
 		};
 
 		socket.on("data", (chunk: Buffer) => {
@@ -175,25 +188,29 @@ export class CloudClaudeMcpBridge {
 				}
 				const line = pending.subarray(0, newline).toString("utf8").replace(/\r$/, "");
 				pending = pending.subarray(newline + 1);
-				if (line.length > 0) enqueue(line);
+				if (line.length > 0) dispatch(line);
 				newline = pending.indexOf(0x0a);
 			}
 			if (pending.byteLength > MAX_LINE_BYTES) socket.destroy();
 		});
 	}
 
-	async #handleLine(line: string, send: (payload: Record<string, unknown>) => void): Promise<void> {
-		if (this.#signal.aborted) return;
+	#handleLine(
+		line: string,
+		send: (payload: Record<string, unknown>) => void,
+		acquireToolSlot: () => boolean,
+	): Promise<void> | undefined {
+		if (this.#signal.aborted) return undefined;
 		let parsed: unknown;
 		try {
 			parsed = JSON.parse(line);
 		} catch {
 			send({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
-			return;
+			return undefined;
 		}
 		if (!isRecord(parsed)) {
 			send({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } });
-			return;
+			return undefined;
 		}
 		const request = parsed as JsonRpcRequest;
 		const hasId = Object.hasOwn(parsed, "id");
@@ -201,9 +218,9 @@ export class CloudClaudeMcpBridge {
 		const method = typeof request.method === "string" ? request.method : "";
 		if (!method) {
 			if (hasId) send({ jsonrpc: "2.0", id, error: { code: -32600, message: "Invalid Request" } });
-			return;
+			return undefined;
 		}
-		if (method.startsWith("notifications/")) return;
+		if (method.startsWith("notifications/")) return undefined;
 
 		if (method === "initialize") {
 			const requestedVersion =
@@ -223,12 +240,12 @@ export class CloudClaudeMcpBridge {
 					},
 				});
 			}
-			return;
+			return undefined;
 		}
 
 		if (method === "ping") {
 			if (hasId) send({ jsonrpc: "2.0", id, result: {} });
-			return;
+			return undefined;
 		}
 
 		if (method === "tools/list") {
@@ -245,17 +262,17 @@ export class CloudClaudeMcpBridge {
 					},
 				});
 			}
-			return;
+			return undefined;
 		}
 
 		if (method === "tools/call") {
-			if (!hasId) return;
+			if (!hasId) return undefined;
 			const params = isRecord(request.params) ? request.params : undefined;
 			const name = typeof params?.name === "string" ? params.name : "";
 			const args = params?.arguments === undefined ? {} : params.arguments;
 			if (!name) {
 				send({ jsonrpc: "2.0", id, error: { code: -32602, message: "Missing tool name" } });
-				return;
+				return undefined;
 			}
 			const blockedReason = this.#onBeforeToolCall?.(name);
 			if (blockedReason !== undefined) {
@@ -267,28 +284,42 @@ export class CloudClaudeMcpBridge {
 						isError: true,
 					},
 				});
-				return;
+				return undefined;
+			}
+			if (!acquireToolSlot()) {
+				send({ jsonrpc: "2.0", id, error: { code: -32000, message: "Too many concurrent tool calls" } });
+				return undefined;
 			}
 			const callId = `mcp_${++this.#seq}_${randomBytes(4).toString("hex")}`;
-			try {
-				const response = await this.#boundary.invoke(callId, CLOUD_CLAUDE_MCP_SERVER_NAME, name, args);
-				if (this.#signal.aborted) return;
-				send({
-					jsonrpc: "2.0",
-					id,
-					result: {
-						content: responseToMcpContent(response),
-						isError: !response.success,
-					},
-				});
-				this.#onAfterToolCall?.(name, response);
-			} catch {
-				if (this.#signal.aborted) return;
-				send({ jsonrpc: "2.0", id, error: { code: -32603, message: "Tool execution unavailable" } });
-			}
-			return;
+			return this.#invokeTool(id, callId, name, args, send);
 		}
 
 		if (hasId) send({ jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } });
+		return undefined;
+	}
+
+	async #invokeTool(
+		id: string | number | null,
+		callId: string,
+		name: string,
+		args: unknown,
+		send: (payload: Record<string, unknown>) => void,
+	): Promise<void> {
+		try {
+			const response = await this.#boundary.invoke(callId, CLOUD_CLAUDE_MCP_SERVER_NAME, name, args);
+			if (this.#signal.aborted) return;
+			send({
+				jsonrpc: "2.0",
+				id,
+				result: {
+					content: responseToMcpContent(response),
+					isError: !response.success,
+				},
+			});
+			this.#onAfterToolCall?.(name, response);
+		} catch {
+			if (this.#signal.aborted) return;
+			send({ jsonrpc: "2.0", id, error: { code: -32603, message: "Tool execution unavailable" } });
+		}
 	}
 }

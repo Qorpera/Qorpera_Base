@@ -1238,4 +1238,94 @@ describe("cloud-owned native tool boundary", () => {
 			boundary.close();
 		}
 	});
+
+	it("never breaches MAX_PARALLEL_READS under staggered completions and synchronous follow-up arrivals", async () => {
+		const { tool } = fixture();
+		let inFlight = 0;
+		let peak = 0;
+		let completed = 0;
+		const gates: Array<() => void> = [];
+		const readTool: CloudNativeTool = {
+			...tool,
+			name: "bounded_read",
+			parallelRead: true,
+			execute: async (args) => {
+				inFlight += 1;
+				peak = Math.max(peak, inFlight);
+				await new Promise<void>((resolve) => {
+					gates.push(resolve);
+				});
+				inFlight -= 1;
+				completed += 1;
+				return { kind: "text", value: (args as { path: string }).path };
+			},
+		};
+		const boundary = new CloudNativeToolBoundary({
+			companyId,
+			runId,
+			tools: [readTool],
+			assertActive: async () => undefined,
+			signal: new AbortController().signal,
+		});
+		try {
+			const calls: Array<Promise<{ success: boolean }>> = [];
+			for (let i = 0; i < 10; i += 1) {
+				calls.push(boundary.invoke(`slot_${i}`, "qorpera", "bounded_read", { path: `f_${i}.md` }));
+			}
+			await vi.waitFor(() => expect(gates.length).toBe(6));
+			expect(peak).toBe(6);
+
+			for (let i = 10; i < 16; i += 1) {
+				await vi.waitFor(() => expect(gates.length).toBeGreaterThan(0));
+				const release = gates.shift();
+				release?.();
+				calls.push(boundary.invoke(`slot_${i}`, "qorpera", "bounded_read", { path: `f_${i}.md` }));
+				await Promise.resolve();
+			}
+			while (completed < 16) {
+				if (gates.length > 0) {
+					const batch = gates.splice(0);
+					for (const done of batch) done();
+				}
+				await new Promise((resolve) => setTimeout(resolve, 1));
+			}
+			const settled = await Promise.all(calls);
+			expect(settled.every((item) => item.success)).toBe(true);
+			expect(peak).toBe(6);
+		} finally {
+			boundary.close();
+		}
+	});
+
+	it("drains queued parallelRead waiters cleanly when the boundary closes", async () => {
+		const { tool } = fixture();
+		let started = 0;
+		const readTool: CloudNativeTool = {
+			...tool,
+			name: "stalled_read",
+			parallelRead: true,
+			execute: async () => {
+				started += 1;
+				return new Promise(() => undefined);
+			},
+		};
+		const boundary = new CloudNativeToolBoundary({
+			companyId,
+			runId,
+			tools: [readTool],
+			assertActive: async () => undefined,
+			signal: new AbortController().signal,
+		});
+		const calls = Array.from({ length: 10 }, (_, i) =>
+			boundary.invoke(`stall_${i}`, "qorpera", "stalled_read", { path: `s_${i}.md` }),
+		);
+		await vi.waitFor(() => expect(started).toBe(6));
+		boundary.close();
+		const settled = await Promise.all(calls);
+		expect(settled).toHaveLength(10);
+		for (const item of settled) {
+			expect(item.success).toBe(false);
+			expect(item.contentItems[0].text).toContain("AUTHORITY_UNAVAILABLE");
+		}
+	});
 });

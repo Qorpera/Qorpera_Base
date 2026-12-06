@@ -1,25 +1,3 @@
-/** Agent skills (contract 15.2): reusable procedures an agent loads when a task
- * calls for one. The shape is the one Grok Bots, Claude and Codex share, so a
- * skill written elsewhere drops straight in: a folder holding SKILL.md, whose
- * front matter gives the skill's name and a description of when to use it, and
- * whose body holds the steps. Supporting files may sit beside SKILL.md.
- *
- * Two libraries, both ordinary Company File objects:
- * - the company library, QorperaOS/skills/<name>/SKILL.md, shared by every member and
- *   agent and governed by the usual path authority (a protected path proposes);
- * - an agent's own library, <agent folder>/skills/<name>/SKILL.md, in the agent's folder
- *   of contract 5.6 (`QorperaOS/agents/<agent-name>/`, found through cloudAgentFolder), under the
- *   same path authority.
- * A flat QorperaOS/skills/<name>.md is read as a skill too; a new skill is always a folder.
- *
- * Every turn composes a catalog, never the bodies: the agent's own skills with
- * their descriptions, and the company library (with descriptions while it is
- * small, else by name). read_skill loads a body on demand, in pages, with the
- * exact version it read; search_skills searches names and descriptions across
- * both libraries; update_skill creates, changes or deletes a skill through the
- * folder core's commits (CloudFolderNotebooks). A change names the version the agent read, so an
- * edit someone else made meanwhile is never overwritten unseen (contract 5.2).
- * A skill is guidance: it grants nothing and never replaces a current source. */
 import { createHash } from "node:crypto";
 import { type CloudAgentFolderPlace, cloudAgentFolder } from "@qorpera/cloud-client/cloud-agent-folder";
 import {
@@ -62,35 +40,28 @@ const SCOPE_ORDER: Readonly<Record<CloudSkillReadScope, number>> = { agent: 0, c
 export const CLOUD_COMPANY_SKILLS_ROOT = osPath("skills");
 const SKILL_FILE = "SKILL.md";
 const MAX_DESCRIPTION_BYTES = 1024;
-/** A description as the result fence carries it (escaped twice, markup as six-byte escapes): an imported
- * description past this is cut, so one skill always fits a page with room to spare. */
 const MAX_FENCED_DESCRIPTION_BYTES = 1100;
 const MAX_BODY_BYTES = 24 * 1024;
-/** A skill file is rewritten whole; keep it inside the gateway's text write bound. */
 const MAX_FILE_BYTES = 28 * 1024;
-/** Composed catalog bounds (contract 9.1: deterministic budgets). */
+const MAX_TRUSTED_SKILL_BYTES = 32 * 1024;
+const MAX_SKILL_METADATA_CACHE = 512;
 const COMPOSED_OWN_SKILLS = 24;
 const COMPOSED_DESCRIBED_COMPANY_SKILLS = 16;
 const COMPOSED_COMPANY_NAMES = 200;
 const COMPOSED_DESCRIPTION_BYTES = 16 * 1024;
 const SEARCH_DEFAULT_LIMIT = 20;
 const SEARCH_MAX_LIMIT = 50;
-/** Skill files one search reads; past this the result says how many it skipped. */
 const SEARCH_MAX_FILES = 400;
-/** Skill files read at once, for the catalog and a search. */
 const READ_CONCURRENCY = 16;
 const DISTINCTIVE_WORD_CHARS = 3;
-/** The characters the result fence and prompt escape as six-byte \uXXXX sequences. */
 const FENCE_ESCAPED = new RegExp(`[<>&${String.fromCodePoint(0x2028, 0x2029)}]`, "g");
 
-/** One catalog line. problem names a skill file that cannot guide this agent yet. */
 export interface CloudSkillEntry {
 	name: string;
 	description?: string;
 	problem?: "unreadable" | "no_description" | "no_access";
 }
 
-/** One library in the catalog. unavailable (a safe error category) when it could not be listed. */
 interface CloudSkillLibrary {
 	path: string;
 	skills: CloudSkillEntry[];
@@ -102,20 +73,14 @@ export interface CloudAgentSkillsBlock {
 	schema: typeof CLOUD_SKILLS_SCHEMA;
 	trust: "guidance_not_authority";
 	available: boolean;
-	/** Only when available is false: a safe error category, never provider text. */
 	reason?: string;
 	tools: readonly ["read_skill", "search_skills", "update_skill"];
-	/** The agent's own library, with descriptions. */
 	own: CloudSkillLibrary;
-	/** The company library: described while small, by name when it has grown. */
 	company: CloudSkillLibrary & { descriptions: "included" | "search_skills" };
 }
 
-/** The agent whose own library a run reads and writes, in its company. */
 export type CloudSkillOwner = Pick<CloudNativeToolIdentity, "companyId" | "staffAgentId">;
 
-/** Where a library keeps its skills; an agent's own is in its folder as the company keeps it (place, from
- * the run's context). */
 export function cloudSkillRoot(scope: CloudSkillScope, owner: CloudSkillOwner, place: CloudAgentFolderPlace): string {
 	return scope === "company"
 		? CLOUD_COMPANY_SKILLS_ROOT
@@ -129,7 +94,6 @@ type CloudSkillSearchEntry = {
 	scope: CloudSkillReadScope;
 };
 
-/** The composed shape when neither library could be read; the run still starts. */
 export function unavailableCloudAgentSkills(reason: string): CloudAgentSkillsBlock {
 	return {
 		schema: CLOUD_SKILLS_SCHEMA,
@@ -145,60 +109,158 @@ export function unavailableCloudAgentSkills(reason: string): CloudAgentSkillsBlo
 interface SkillFile {
 	readonly name: string;
 	readonly scope: CloudSkillScope;
-	/** SKILL.md in the skill's folder, or a flat <name>.md in the library. */
 	readonly path: string;
 	readonly folder: string | null;
-	/** absent keeps the version a deletion left (null if it never existed): creating the file names
-	 * it. unreadable is not skill text (too large, not UTF-8, or a link, never followed); no_access is refused to this
-	 * run. */
 	readonly state: "file" | "absent" | "unreadable" | "no_access";
 	readonly version: string | null;
 	readonly text: string;
 	readonly document: CloudSkillDocument | null;
+	readonly catalogDescription?: string | null;
 }
 
-type SkillLocation = Pick<SkillFile, "name" | "scope" | "path" | "folder">;
+type SkillLocation = Pick<SkillFile, "name" | "scope" | "path" | "folder"> & {
+	readonly listedVersion?: string;
+	readonly listedBytes?: number | null;
+};
+
+interface CachedSkillDocument {
+	readonly document: CloudSkillDocument;
+	readonly catalogDescription: string | null;
+}
+
+const skillDocumentCache = new Map<string, CachedSkillDocument>();
+
+function skillCacheKey(companyId: string, path: string, version: string): string {
+	return `${companyId}\0${path}\0${version}`;
+}
+
+function getCachedSkill(companyId: string, path: string, version: string): CachedSkillDocument | undefined {
+	const key = skillCacheKey(companyId, path, version);
+	const cached = skillDocumentCache.get(key);
+	if (!cached) return undefined;
+	skillDocumentCache.delete(key);
+	skillDocumentCache.set(key, cached);
+	return cached;
+}
+
+function setCachedSkill(companyId: string, path: string, version: string, text: string): CachedSkillDocument {
+	const document = parseCloudSkillFile(text);
+	const catalogDescription = document.description ? boundedDescription(document.description) : null;
+	const entry: CachedSkillDocument = { document, catalogDescription };
+	const key = skillCacheKey(companyId, path, version);
+	skillDocumentCache.delete(key);
+	skillDocumentCache.set(key, entry);
+	while (skillDocumentCache.size > MAX_SKILL_METADATA_CACHE) {
+		const oldest = skillDocumentCache.keys().next().value;
+		if (oldest === undefined) break;
+		skillDocumentCache.delete(oldest);
+	}
+	return entry;
+}
 
 async function readSkill(
 	gateway: CloudFolderNotebookGateway,
+	companyId: string,
 	at: SkillLocation,
 	signal: AbortSignal,
 ): Promise<SkillFile> {
+	if (
+		at.listedVersion !== undefined &&
+		(at.listedBytes === undefined || at.listedBytes === null || at.listedBytes <= MAX_TRUSTED_SKILL_BYTES)
+	) {
+		const cached = getCachedSkill(companyId, at.path, at.listedVersion);
+		if (cached) {
+			return {
+				name: at.name,
+				scope: at.scope,
+				path: at.path,
+				folder: at.folder,
+				state: "file",
+				version: at.listedVersion,
+				text: "",
+				document: cached.document,
+				catalogDescription: cached.catalogDescription,
+			};
+		}
+	}
 	let found: Awaited<ReturnType<CloudFolderNotebookGateway["readTrusted"]>>;
 	try {
 		found = await gateway.readTrusted(at.path, signal);
 	} catch (error) {
 		signal.throwIfAborted();
-		// A named gap, not a failed read: intact bytes that are not skill text, or a path
-		// a narrower grant keeps from this run. A read changes nothing, so a refusal is final.
 		if (error instanceof CloudCompanyPathNotText)
-			return { ...at, state: "unreadable", version: null, text: "", document: null };
+			return {
+				name: at.name,
+				scope: at.scope,
+				path: at.path,
+				folder: at.folder,
+				state: "unreadable",
+				version: null,
+				text: "",
+				document: null,
+			};
 		if (error instanceof CloudCompanyPathRpcRefusal || error instanceof CloudCompanyPathToolRefusal)
-			return { ...at, state: "no_access", version: null, text: "", document: null };
+			return {
+				name: at.name,
+				scope: at.scope,
+				path: at.path,
+				folder: at.folder,
+				state: "no_access",
+				version: null,
+				text: "",
+				document: null,
+			};
 		throw error;
 	}
-	if (found.kind === "absent") return { ...at, state: "absent", version: found.version, text: "", document: null };
+	if (found.kind === "absent")
+		return {
+			name: at.name,
+			scope: at.scope,
+			path: at.path,
+			folder: at.folder,
+			state: "absent",
+			version: found.version,
+			text: "",
+			document: null,
+		};
 	if (found.kind !== "file") throw new Error("Skill path is not a file");
-	return { ...at, state: "file", version: found.version, text: found.text, document: parseCloudSkillFile(found.text) };
+	const cached =
+		getCachedSkill(companyId, at.path, found.version) ??
+		setCachedSkill(companyId, at.path, found.version, found.text);
+	return {
+		name: at.name,
+		scope: at.scope,
+		path: at.path,
+		folder: at.folder,
+		state: "file",
+		version: found.version,
+		text: found.text,
+		document: cached.document,
+		catalogDescription: cached.catalogDescription,
+	};
 }
 
 function skillPaths(root: string, name: string): { folder: string; inFolder: string; flat: string } {
 	return { folder: `${root}/${name}`, inFolder: `${root}/${name}/${SKILL_FILE}`, flat: `${root}/${name}.md` };
 }
 
-/** A skill by name in one library: its folder first, then a flat file. When neither
- * exists, the folder's absent SKILL.md, whose version a creation must name. */
 async function findSkill(
 	gateway: CloudFolderNotebookGateway,
+	companyId: string,
 	scope: CloudSkillScope,
 	root: string,
 	name: string,
 	signal: AbortSignal,
 ): Promise<SkillFile> {
 	const paths = skillPaths(root, name);
-	const inFolder = await readSkill(gateway, { name, scope, path: paths.inFolder, folder: paths.folder }, signal);
+	const inFolder = await readSkill(
+		gateway,
+		companyId,
+		{ name, scope, path: paths.inFolder, folder: paths.folder },
+		signal,
+	);
 	if (inFolder.state !== "absent") return inFolder;
-	const flat = await readSkill(gateway, { name, scope, path: paths.flat, folder: null }, signal);
+	const flat = await readSkill(gateway, companyId, { name, scope, path: paths.flat, folder: null }, signal);
 	return flat.state === "absent" ? inFolder : flat;
 }
 
@@ -242,8 +304,6 @@ export async function cloudStudioSkill(
 	return platform ? { name, path: null, body: platform.body.trim() } : null;
 }
 
-/** Every skill in one library by name: skill folders, then flat <name>.md files.
- * An absent library lists empty; a failed listing is a failure, never an empty library. */
 async function listLibrary(
 	gateway: CloudFolderNotebookGateway,
 	scope: CloudSkillScope,
@@ -261,15 +321,21 @@ async function listLibrary(
 		const leaf = item.path.slice(root.length + 1);
 		const name = leaf.endsWith(".md") ? leaf.slice(0, -3) : "";
 		if (item.kind === "file" && isCloudSkillName(name) && !skills.has(name))
-			skills.set(name, { name, scope, path: item.path, folder: null });
+			skills.set(name, {
+				name,
+				scope,
+				path: item.path,
+				folder: null,
+				listedVersion: item.version,
+				listedBytes: item.bytes,
+			});
 	}
 	return [...skills.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 }
 
-/** Reads side by side, at most `concurrency` at once; after one failure the answer is
- * already a failure, so the rest stop. */
 async function readAll(
 	gateway: CloudFolderNotebookGateway,
+	companyId: string,
 	locations: readonly SkillLocation[],
 	concurrency: number,
 	signal: AbortSignal,
@@ -282,7 +348,7 @@ async function readAll(
 			while (!failed && next < locations.length) {
 				const index = next++;
 				try {
-					files[index] = await readSkill(gateway, locations[index], signal);
+					files[index] = await readSkill(gateway, companyId, locations[index]!, signal);
 				} catch (error) {
 					failed = true;
 					throw error;
@@ -293,13 +359,10 @@ async function readAll(
 	return files;
 }
 
-/** Bytes a text takes inside a fenced tool result: JSON inside JSON, markup escaped. */
 function fencedBytes(text: string): number {
 	return Buffer.byteLength(JSON.stringify(JSON.stringify(text)).replace(FENCE_ESCAPED, "\\u0000"));
 }
 
-/** A description an imported file carries past the fenced bound is cut there, at a
- * character, with an ellipsis, so one skill never crowds out the rest of a page. */
 function boundedDescription(description: string): string {
 	if (fencedBytes(description) <= MAX_FENCED_DESCRIPTION_BYTES) return description;
 	const characters = [...description];
@@ -313,14 +376,16 @@ function boundedDescription(description: string): string {
 	return `${characters.slice(0, low).join("")}…`;
 }
 
-/** A catalog line; a folder without SKILL.md is not a skill. */
 function catalogEntry(file: SkillFile): CloudSkillEntry | null {
 	if (file.state === "absent") return null;
 	if (file.state === "unreadable" || file.state === "no_access") return { name: file.name, problem: file.state };
-	const description = file.document?.description;
-	return description
-		? { name: file.name, description: boundedDescription(description) }
-		: { name: file.name, problem: "no_description" };
+	const description =
+		file.catalogDescription !== undefined
+			? file.catalogDescription
+			: file.document?.description
+				? boundedDescription(file.document.description)
+				: null;
+	return description ? { name: file.name, description } : { name: file.name, problem: "no_description" };
 }
 
 function budget(entries: CloudSkillEntry[]): CloudSkillEntry[] {
@@ -334,12 +399,6 @@ function budget(entries: CloudSkillEntry[]): CloudSkillEntry[] {
 	return kept;
 }
 
-/** Contract 15.2: the skill catalog for one turn, never the bodies. The agent's own
- * skills carry their descriptions; the company library carries descriptions while
- * it is small and names once it has grown (search_skills then reads descriptions).
- * Reads use the trusted lane, side by side, so this runs before the first
- * acknowledgement beside the notebook. A library that cannot be listed is named
- * unavailable and the other still composes; only when neither can is this a failure. */
 export async function composeCloudAgentSkills(
 	gateway: CloudFolderNotebookGateway,
 	owner: CloudSkillOwner,
@@ -360,7 +419,7 @@ export async function composeCloudAgentSkills(
 	const described = companyListed.length <= COMPOSED_DESCRIBED_COMPANY_SKILLS;
 	const ownShown = ownListed.slice(0, COMPOSED_OWN_SKILLS);
 	const reading = [...ownShown, ...(described ? companyListed : [])];
-	const files = await readAll(gateway, reading, READ_CONCURRENCY, signal);
+	const files = await readAll(gateway, owner.companyId, reading, READ_CONCURRENCY, signal);
 	const entries = (from: number, to?: number) =>
 		files
 			.slice(from, to)
@@ -393,9 +452,7 @@ export async function composeCloudAgentSkills(
 	};
 }
 
-/** Whether a tool result carrying value still fits the fence with its provenance. */
 function fitsResult(value: JsonValue): boolean {
-	// The tool's JSON text is one string inside the fence's JSON, with markup escaped.
 	return (
 		Buffer.byteLength(JSON.stringify(cloudToolJsonText(value)).replace(FENCE_ESCAPED, "\\u0000")) <=
 		MAX_CLOUD_TOOL_RESULT_BYTES - CLOUD_TOOL_RESULT_RESERVE_BYTES
@@ -455,7 +512,6 @@ export const CLOUD_UPDATE_SKILL_DESCRIPTION = [
 	"update and delete need version, the one read_skill or your last receipt for this skill gave; when someone changed the skill since, the receipt says changed and nothing is saved: read it again and redo your change. saved false saved nothing; its hint says what to do.",
 ].join("\n");
 
-/** The cloud derives the owner from the run: the own library is always the executing agent's. */
 export function cloudSkillTools(
 	gateway: CloudFolderNotebookGateway,
 	identity: CloudNativeToolIdentity,
@@ -529,7 +585,9 @@ export function cloudSkillTools(
 					? CLOUD_PLATFORM_SKILLS.get(request.name)
 					: undefined;
 			const outcomes = await Promise.allSettled(
-				libraries.map((scope) => findSkill(gateway, scope, root(scope), request.name, context.signal)),
+				libraries.map((scope) =>
+					findSkill(gateway, expected.companyId, scope, root(scope), request.name, context.signal),
+				),
 			);
 			context.signal.throwIfAborted();
 			let file: SkillFile | undefined;
@@ -605,8 +663,6 @@ export function cloudSkillTools(
 			const { folder, scope, path, version } = found;
 			const characters = [...found.body];
 			const offset = Math.min(request.offset, characters.length);
-			// Supporting files are named on the first page, relative to the skill's folder; the steps say
-			// when to open them. A list that leaves no room for the steps is left out.
 			let files =
 				offset === 0 && folder
 					? (await gateway.listTrusted(folder, context.signal))
@@ -615,6 +671,12 @@ export function cloudSkillTools(
 					: [];
 			const listed = files.length;
 			files = files.slice(0, 20);
+			const bounded =
+				file?.catalogDescription !== undefined
+					? file.catalogDescription
+					: found.description === null
+						? null
+						: boundedDescription(found.description);
 			const page = (count: number): { [key: string]: JsonValue } => ({
 				schema: "qorpera.agent-skill/v1",
 				runId: expected.runId,
@@ -631,7 +693,7 @@ export function cloudSkillTools(
 							hint: `${uncheckedHint.charAt(0).toUpperCase()}${uncheckedHint.slice(1)} could not be read just now, so a skill of this name there, if any, was not checked.`,
 						}
 					: {}),
-				description: found.description === null ? null : boundedDescription(found.description),
+				description: bounded,
 				...(listed ? { folder, files, moreFiles: listed - files.length } : {}),
 				body: {
 					text: characters.slice(offset, offset + count).join(""),
@@ -650,7 +712,6 @@ export function cloudSkillTools(
 					if (fitsResult(page(middle))) low = middle;
 					else high = middle - 1;
 				}
-			// A page must move the offset on, or the agent would ask for it again forever.
 			if (low === 0 && offset < characters.length)
 				return reply({
 					state: "too_large",
@@ -716,7 +777,6 @@ export function cloudSkillTools(
 			const scopes: readonly CloudSkillScope[] =
 				request.scope === "all" ? CLOUD_SKILL_SCOPES : request.scope === "platform" ? [] : [request.scope];
 			const withPlatform = request.scope === "all" || request.scope === "platform";
-			// A library that cannot be listed is named unavailable; the other is still searched.
 			const listings = await Promise.allSettled(
 				scopes.map((scope) => listLibrary(gateway, scope, root(scope), context.signal)),
 			);
@@ -725,7 +785,7 @@ export function cloudSkillTools(
 			if (failed && !withPlatform && listings.every((listing) => listing.status === "rejected")) throw failed.reason;
 			const listed = listings.flatMap((listing) => (listing.status === "fulfilled" ? listing.value : []));
 			const reading = listed.slice(0, SEARCH_MAX_FILES);
-			const files = await readAll(gateway, reading, READ_CONCURRENCY, context.signal);
+			const files = await readAll(gateway, expected.companyId, reading, READ_CONCURRENCY, context.signal);
 			const skills: CloudSkillSearchEntry[] = [
 				...files.flatMap((file) => {
 					const entry = catalogEntry(file);
@@ -743,7 +803,6 @@ export function cloudSkillTools(
 						)
 					: []),
 			];
-			// Distinctive words rank first (very short words match everything); else the whole query as a substring.
 			const query = normalize(request.query ?? "");
 			const words = [
 				...new Set(query.split(/[^\p{L}\p{N}]+/u).filter((word) => word.length >= DISTINCTIVE_WORD_CHARS)),
@@ -754,7 +813,6 @@ export function cloudSkillTools(
 			});
 			let matched = query ? scored.filter((item) => item.hits > 0) : scored;
 			if (query && !matched.length) matched = scored.filter((item) => item.haystack.includes(query));
-			// Your own skill first on a tie, as read_skill prefers it.
 			matched.sort(
 				(a, b) =>
 					b.hits - a.hits ||
@@ -782,8 +840,16 @@ export function cloudSkillTools(
 				}) satisfies { [key: string]: JsonValue };
 			const page = matched.slice(request.offset, request.offset + request.limit).map((item) => item.skill);
 			let shown = page.length;
-			while (shown > 0 && !fitsResult(result(page.slice(0, shown)))) shown--;
-			// Never a page without progress: a skill that does not fit alone comes without its description.
+			if (shown > 0 && !fitsResult(result(page))) {
+				let low = 0;
+				let high = shown - 1;
+				while (low < high) {
+					const middle = Math.ceil((low + high) / 2);
+					if (fitsResult(result(page.slice(0, middle)))) low = middle;
+					else high = middle - 1;
+				}
+				shown = low;
+			}
 			if (!shown && page.length) {
 				const { description: _, ...named } = page[0];
 				return { kind: "text", value: cloudToolJsonText(result([{ ...named, problem: "unreadable" }])) };
@@ -906,12 +972,17 @@ export function cloudSkillTools(
 					...(path ? { path } : {}),
 					hint: "You may not change this library. Tell a member what you wanted to save and why.",
 				});
-			// Set just before the skill's own write or delete: a refusal after that point says nothing
-			// about whether the change landed, so only one before it is a definite "not saved".
 			let changing = false;
 			try {
 				const outcome = await retryingCloudCompanyChange(async () => {
-					const file = await findSkill(gateway, request.scope, root(request.scope), request.name, context.signal);
+					const file = await findSkill(
+						gateway,
+						expected.companyId,
+						request.scope,
+						root(request.scope),
+						request.name,
+						context.signal,
+					);
 					if (file.state === "no_access") return denied(file.path);
 					if (request.action === "create") {
 						if (file.state !== "absent")
@@ -931,7 +1002,6 @@ export function cloudSkillTools(
 								saved: false,
 								hint: "Shorten the steps; a skill file holds at most 28 KiB.",
 							});
-						// A protected library proposes the skill's folder: nothing can land in it before a member approves.
 						const folder = await ensureCloudCompanyFolders(gateway, file.path, context, "skill");
 						if (folder)
 							return reply({
@@ -961,8 +1031,6 @@ export function cloudSkillTools(
 							saved: false,
 							hint: "No skill has this name in this library; search_skills lists them, and action create makes a new one.",
 						});
-					// The change was worked out against the version the agent read: someone else's edit since
-					// then (or during a redo after a lost race) is never overwritten unseen.
 					if (file.version !== request.version)
 						return reply({
 							state: "changed",
@@ -1042,9 +1110,6 @@ export function cloudSkillTools(
 				);
 			} catch (error) {
 				context.signal.throwIfAborted();
-				// Definite refusals: the gateway promotes these before any commit of that change, and a
-				// refused read or folder comes before the skill's own change. The skill was not saved
-				// (contract 5.2: never reported as an unknown outcome).
 				if (
 					error instanceof CloudCompanyPathToolRefusal ||
 					(!changing && error instanceof CloudCompanyPathRpcRefusal)

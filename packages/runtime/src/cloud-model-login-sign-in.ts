@@ -4,41 +4,15 @@ import { isAbsolute, join, resolve } from "node:path";
 import { UUID_PATTERN as UUID } from "@qorpera/contracts";
 import type { NativeHarnessDriver } from "./cloud-native-provider-host.ts";
 
-/**
- * A member's Codex sign-in, run by the vault's login helper (Stateless Compute step 1,
- * change 2B). The helper runs the official `codex login --device-auth` in a private home,
- * with the same driver a node uses, and keeps the sign-in while the member finishes in the
- * browser. The web client stops asking once it shows the link and code, so the broker
- * collects finished sign-ins itself (`listCompletedSignIns`, then `readSignIn`) and ends each
- * one (`finishSignIn`); nothing is kept after that.
- *
- * One helper serves every company broker on its host. A sign-in is bound to its company, its
- * Compute Identity and its capability digest; a newer sign-in of the same identity ends the
- * older one, and each company may run only a few at once.
- *
- * A Claude sign-in (20260930564000) runs the official, unmodified Claude Code (`claude auth login
- * --claudeai`) the same way. It shows Anthropic's sign-in page and then waits for the code Anthropic
- * gives the member, which the member pastes into Qorpera's page: `submitCode` writes it once to
- * Claude Code's input. Claude Code exchanges it itself; its login files are kept as they are, unread
- * (`CLAUDE_LOGIN_FILES`), for the vault to seal.
- */
-
 const SHA256 = /^[0-9a-f]{64}$/;
 const MAX_AUTH_JSON_BYTES = 32 * 1024;
-/** Claude Code's login files in its config directory: its credentials, and its account settings (which name the
- * signed-in account). Kept as bytes, never parsed. */
 export const CLAUDE_LOGIN_FILES = [".credentials.json", ".claude.json"] as const;
 export const CLAUDE_LOGIN_FILES_SCHEMA = "qorpera.claude-login-files/v1";
 const MAX_CLAUDE_FILE_BYTES = 16 * 1024;
-/** Both Claude files in base64, well inside a sealed login's 128 KiB. */
 const MAX_CLAUDE_FILES_BYTES = 64 * 1024;
-/** After its code, Claude Code exchanges it with Anthropic and reads the account; the answer waits this long. */
 const CODE_WAIT_MS = 25_000;
-/** Codex's device code lasts 15 minutes; a sign-in never runs longer. */
 const MAX_SIGN_IN_MS = 15 * 60_000;
-/** A finished or failed sign-in waits this long for its broker (which may be restarting). */
 const SETTLED_KEEP_MS = 5 * 60_000;
-/** An ended sign-in is not started again for this long (a late poll racing its completion). */
 const ENDED_MEMORY_MS = MAX_SIGN_IN_MS;
 
 export type ModelLoginSignInState =
@@ -46,7 +20,6 @@ export type ModelLoginSignInState =
 	| { readonly status: "awaiting_member"; readonly interactionUrl?: string; readonly userCode?: string }
 	| {
 			readonly status: "completed";
-			/** Codex's auth.json, or for a Claude sign-in its login files (`qorpera.claude-login-files/v1`). */
 			readonly authJson: string;
 			readonly providerAccountReference?: string;
 			readonly providerAccountEmail?: string;
@@ -59,27 +32,20 @@ export interface ModelLoginSignInBinding {
 	readonly computeIdentityId: string;
 	readonly capabilitySha256: string;
 	readonly expiresAt: string;
-	/** A Claude sign-in; absent for Codex. */
 	readonly harness?: "claude-code";
 }
 
-/** The helper's side of members' sign-ins, as a broker sees it. */
 export interface ModelLoginSignInHelper {
-	/** Starts the sign-in, or answers its state when it runs already. */
 	beginSignIn(binding: ModelLoginSignInBinding, signal: AbortSignal): Promise<ModelLoginSignInState>;
-	/** The sign-in's state, without starting anything; `unknown` when the helper has none. */
 	readSignIn(
 		request: { signInId: string; companyId: string },
 		signal: AbortSignal,
 	): Promise<ModelLoginSignInState | { readonly status: "unknown" }>;
-	/** The company's finished sign-ins waiting for their broker. */
 	listCompletedSignIns(
 		request: { companyId: string },
 		signal: AbortSignal,
 	): Promise<ReadonlyArray<{ signInId: string; capabilitySha256: string }>>;
-	/** Ends the sign-in and wipes it (saved, refused, or no longer pending). */
 	finishSignIn(request: { signInId: string; companyId: string }, signal: AbortSignal): Promise<void>;
-	/** A Claude sign-in: Anthropic's code, given once; the state once Claude Code has used it (or still waiting). */
 	submitCode?(
 		request: { signInId: string; companyId: string; code: string },
 		signal: AbortSignal,
@@ -92,10 +58,32 @@ interface Entry {
 	state: ModelLoginSignInState;
 	cancel?: () => Promise<void>;
 	submitCode?: (code: string) => void;
+	startup?: Promise<void>;
+	abortStartup: () => void;
 	timer: ReturnType<typeof setTimeout>;
 	changed: Promise<void>;
 	notify: () => void;
 	ended: boolean;
+}
+
+async function waitForChange(changed: Promise<void>, timeoutMs: number, signal: AbortSignal): Promise<void> {
+	if (signal.aborted) return;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	let onAbort: (() => void) | undefined;
+	try {
+		await Promise.race([
+			changed,
+			new Promise<void>((resolveWait) => {
+				timer = setTimeout(resolveWait, timeoutMs);
+				timer.unref?.();
+				onAbort = () => resolveWait();
+				signal.addEventListener("abort", onAbort, { once: true });
+			}),
+		]);
+	} finally {
+		if (timer !== undefined) clearTimeout(timer);
+		if (onAbort) signal.removeEventListener("abort", onAbort);
+	}
 }
 
 function checkBinding(binding: ModelLoginSignInBinding): number {
@@ -114,8 +102,6 @@ function checkBinding(binding: ModelLoginSignInBinding): number {
 
 const settled = (state: ModelLoginSignInState): boolean => state.status === "completed" || state.status === "failed";
 
-/** One of Claude Code's login files, as bytes: a regular file, never through a link (O_NOFOLLOW), read from the
- * handle it was checked on. */
 export async function claudeLoginFile(path: string): Promise<Buffer> {
 	const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
 	try {
@@ -127,7 +113,6 @@ export async function claudeLoginFile(path: string): Promise<Buffer> {
 	}
 }
 
-/** Claude Code's login files, as bytes: its credentials (required) and its account settings (when it wrote them). */
 async function claudeLoginFiles(configDirectory: string): Promise<string> {
 	const files: Record<string, string> = {};
 	for (const name of CLAUDE_LOGIN_FILES) {
@@ -157,17 +142,15 @@ export class CodexSignIns implements ModelLoginSignInHelper {
 	readonly #companyLimit: number;
 	readonly #promptWaitMs: number;
 	readonly #entries = new Map<string, Entry>();
-	/** Sign-ins ended recently, with the time until which they stay ended. */
 	readonly #ended = new Map<string, number>();
+	readonly #cleanups = new Set<Promise<void>>();
 
 	constructor(options: {
 		driver: Pick<NativeHarnessDriver, "beginLogin">;
 		temporaryRoot: string;
-		/** Sign-ins running at once on this helper, and per company. */
 		limit?: number;
 		companyLimit?: number;
 		promptWaitMs?: number;
-		/** The driver runs the pinned official Claude Code too; without it a Claude sign-in fails. */
 		claude?: boolean;
 	}) {
 		if (!isAbsolute(options.temporaryRoot) || resolve(options.temporaryRoot) !== options.temporaryRoot)
@@ -195,40 +178,28 @@ export class CodexSignIns implements ModelLoginSignInHelper {
 			const lifetime = Math.min(expiresAt - Date.now(), MAX_SIGN_IN_MS);
 			if (lifetime <= 0) return { status: "failed", reason: "sign_in_expired" };
 			for (const [id, until] of this.#ended) if (until <= Date.now()) this.#ended.delete(id);
-			// Ended moments ago (its broker completed it): the caller's next look finds it complete.
 			if (this.#ended.has(binding.signInId)) return { status: "preparing" };
-			// A newer sign-in of the same identity replaces the older one (a member who retried).
-			for (const [id, other] of this.#entries)
+			const replacedCleanups: Promise<void>[] = [];
+			for (const [id, other] of this.#entries) {
 				if (
 					other.binding.companyId === binding.companyId &&
 					other.binding.computeIdentityId === binding.computeIdentityId &&
 					!settled(other.state)
-				)
-					await this.#end(id);
+				) {
+					const cleanup = this.#detach(id);
+					if (cleanup) replacedCleanups.push(cleanup);
+				}
+			}
 			const running = [...this.#entries.values()].filter((other) => !settled(other.state));
 			if (
 				running.length >= this.#limit ||
 				running.filter((other) => other.binding.companyId === binding.companyId).length >= this.#companyLimit
 			)
 				return { status: "preparing" };
-			entry = this.#start(binding, lifetime);
+			entry = this.#start(binding, lifetime, replacedCleanups);
 		}
 		if (entry.state.status !== "preparing" || signal.aborted) return entry.state;
-		// Codex prints the link and code within seconds; the broker's caller asks again soon.
-		await Promise.race([
-			entry.changed,
-			new Promise<void>((resolveWait) => {
-				const timer = setTimeout(resolveWait, this.#promptWaitMs);
-				signal.addEventListener(
-					"abort",
-					() => {
-						clearTimeout(timer);
-						resolveWait();
-					},
-					{ once: true },
-				);
-			}),
-		]);
+		await waitForChange(entry.changed, this.#promptWaitMs, signal);
 		return entry.state;
 	}
 
@@ -267,34 +238,29 @@ export class CodexSignIns implements ModelLoginSignInHelper {
 		const changed = entry.changed;
 		entry.submitCode(request.code);
 		entry.submitCode = undefined;
-		await Promise.race([
-			changed,
-			new Promise<void>((resolveWait) => {
-				const timer = setTimeout(resolveWait, CODE_WAIT_MS);
-				signal.addEventListener(
-					"abort",
-					() => {
-						clearTimeout(timer);
-						resolveWait();
-					},
-					{ once: true },
-				);
-			}),
-		]);
+		await waitForChange(changed, CODE_WAIT_MS, signal);
 		return entry.state;
 	}
 
-	/** Ends every sign-in (the helper is stopping). */
 	async close(): Promise<void> {
-		await Promise.all([...this.#entries.keys()].map((id) => this.#end(id)));
+		for (const id of [...this.#entries.keys()]) this.#detach(id);
+		while (this.#cleanups.size > 0) await Promise.allSettled([...this.#cleanups]);
 	}
 
-	/** Registers the entry at once (a second poll finds it), then starts Codex or Claude Code. */
-	#start(binding: ModelLoginSignInBinding, lifetime: number): Entry {
+	#trackCleanup(cleanup: Promise<void>): void {
+		this.#cleanups.add(cleanup);
+		void cleanup.finally(() => {
+			this.#cleanups.delete(cleanup);
+		});
+	}
+
+	#start(binding: ModelLoginSignInBinding, lifetime: number, replacedCleanups: readonly Promise<void>[]): Entry {
 		let notify = (): void => undefined;
+		const startupAbort = new AbortController();
 		const entry: Entry = {
 			binding,
 			state: { status: "preparing" },
+			abortStartup: () => startupAbort.abort(),
 			timer: setTimeout(() => void this.#end(binding.signInId), lifetime),
 			changed: new Promise<void>((resolveChange) => {
 				notify = resolveChange;
@@ -313,12 +279,17 @@ export class CodexSignIns implements ModelLoginSignInHelper {
 			if (settled(state)) {
 				clearTimeout(entry.timer);
 				entry.timer = setTimeout(() => void this.#end(binding.signInId), SETTLED_KEEP_MS);
-				// Codex has stopped: the login now lives in memory only, and its home can go.
-				if (entry.root) void rm(entry.root, { recursive: true, force: true, maxRetries: 3 }).catch(() => undefined);
+				if (entry.root) {
+					this.#trackCleanup(
+						rm(entry.root, { recursive: true, force: true, maxRetries: 3 }).catch(() => undefined),
+					);
+				}
 			}
 		};
-		void (async () => {
+		entry.startup = (async () => {
 			try {
+				if (replacedCleanups.length > 0) await Promise.allSettled(replacedCleanups);
+				if (entry.ended) return;
 				const root = await mkdtemp(join(this.#temporaryRoot, "qorpera-sign-in-"));
 				entry.root = root;
 				if (entry.ended) {
@@ -333,7 +304,7 @@ export class CodexSignIns implements ModelLoginSignInHelper {
 				const handle = await this.#driver.beginLogin(
 					claude ? "claude-code" : "codex-cli",
 					root,
-					AbortSignal.timeout(lifetime),
+					AbortSignal.any([startupAbort.signal, AbortSignal.timeout(lifetime)]),
 				);
 				entry.cancel = () => handle.cancel();
 				if (claude) {
@@ -392,15 +363,25 @@ export class CodexSignIns implements ModelLoginSignInHelper {
 		return entry;
 	}
 
-	async #end(signInId: string): Promise<void> {
+	#detach(signInId: string): Promise<void> | undefined {
 		const entry = this.#entries.get(signInId);
-		if (!entry) return;
+		if (!entry) return undefined;
 		this.#entries.delete(signInId);
 		this.#ended.set(signInId, Date.now() + ENDED_MEMORY_MS);
 		entry.ended = true;
 		clearTimeout(entry.timer);
+		entry.abortStartup();
 		entry.notify();
-		await entry.cancel?.().catch(() => undefined);
-		if (entry.root) await rm(entry.root, { recursive: true, force: true, maxRetries: 3 }).catch(() => undefined);
+		const cleanup = (async () => {
+			await entry.startup?.catch(() => undefined);
+			await entry.cancel?.().catch(() => undefined);
+			if (entry.root) await rm(entry.root, { recursive: true, force: true, maxRetries: 3 }).catch(() => undefined);
+		})();
+		this.#trackCleanup(cleanup);
+		return cleanup;
+	}
+
+	async #end(signInId: string): Promise<void> {
+		await this.#detach(signInId);
 	}
 }

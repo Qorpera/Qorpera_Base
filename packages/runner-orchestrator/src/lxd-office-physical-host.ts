@@ -39,32 +39,25 @@ function identity(info: Stats) {
 	return { dev: info.dev, ino: info.ino, uid: info.uid, gid: info.gid, mode: info.mode, nlink: info.nlink };
 }
 
-/** Root-owned configuration on protected local paths. No symlinks, special
- * files, multiple hard links, concurrent replacement or unbounded reads. */
 export async function readLxdOfficeProtectedFile(path: string, limit: number): Promise<Buffer> {
 	return readProtectedFile(path, limit, false);
 }
 
-/** Credentials are root-owned and readable only by root and the provider's
- * dedicated primary group. Validate the opened descriptor before reading. */
 export async function readLxdOfficeCredentialFile(path: string, limit: number): Promise<Buffer> {
 	return readProtectedFile(path, limit, true);
 }
 
-/** Public image inventory can contain the complete dependency closure; its
- * caller must compare the bytes with the immutable signed image manifest pin. */
-export async function readLxdOfficeProtectedImageManifestFile(path: string): Promise<Buffer> {
-	return readProtectedFile(path, 1024 ** 2, false, 1024 ** 2);
-}
-
-/** Signed package code has a separate bounded size class. This reader proves
- * file custody only; callers must verify the artifact bytes against their
- * already verified immutable package inventory before staging. */
 export async function readLxdOfficeProtectedPackageArtifactFile(path: string, limit: number): Promise<Buffer> {
 	return readProtectedFile(path, limit, false, 32 * 1024 ** 2);
 }
 
-async function readProtectedFile(path: string, limit: number, confidential: boolean, ceiling = 65536): Promise<Buffer> {
+async function readProtectedFile(
+	path: string,
+	limit: number,
+	confidential: boolean,
+	ceiling = 65536,
+	mountInfoCache?: { value?: string },
+): Promise<Buffer> {
 	officePhysicalPath(path);
 	if (!Number.isSafeInteger(limit) || limit < 1 || limit > ceiling) throw new Error("INVALID_OFFICE_FILE_LIMIT");
 	await rootParents(path);
@@ -75,9 +68,9 @@ async function readProtectedFile(path: string, limit: number, confidential: bool
 		if (process.platform !== "linux") throw new Error("OFFICE_HOST_LINUX_REQUIRED");
 		const fdInfo = await metadata(`/proc/self/fdinfo/${file.fd}`, 4096);
 		const ids = [...fdInfo.matchAll(/^mnt_id:\s+([1-9][0-9]*)$/gm)];
-		const mounts = (await metadata("/proc/self/mountinfo", 1048576))
-			.split("\n")
-			.filter((line) => line.split(" ", 1)[0] === ids[0]?.[1]);
+		const mountInfo = mountInfoCache?.value ?? (await metadata("/proc/self/mountinfo", 1048576));
+		if (mountInfoCache) mountInfoCache.value = mountInfo;
+		const mounts = mountInfo.split("\n").filter((line) => line.split(" ", 1)[0] === ids[0]?.[1]);
 		if (
 			ids.length !== 1 ||
 			mounts.length !== 1 ||
@@ -127,8 +120,6 @@ async function metadata(path: string, limit: number): Promise<string> {
 	}
 }
 
-/** Match the already-open descriptor to the kernel mount ID. Checking a
- * pathname alone could accept the local directory hidden beneath lost NFS. */
 export function assertLxdOfficeHostMount(
 	mountInfo: string,
 	fdInfo: string,
@@ -201,11 +192,7 @@ export function assertLxdOfficeHostMount(
 	}
 }
 
-/** Linux restricts /proc/1/ns to PID 1's UID or a privileged observer. A
- * protected root startup record permits the dedicated provider to compare
- * its real namespace without adding SYS_PTRACE or weakening mount custody.
- */
-export async function assertLxdOfficeHostNamespace(bootId: string): Promise<string> {
+async function assertHostNamespaceWithCache(bootId: string, mountInfoCache?: { value?: string }): Promise<string> {
 	const namespace = await readlink("/proc/self/ns/mnt");
 	if (!/^mnt:\[[1-9][0-9]{0,19}\]$/.test(namespace)) throw new Error("OFFICE_PROVIDER_HOST_MOUNT_NAMESPACE_REQUIRED");
 	let hostNamespace = "";
@@ -214,13 +201,12 @@ export async function assertLxdOfficeHostNamespace(bootId: string): Promise<stri
 	} catch (error) {
 		if (!["EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
 	}
-	// A restricted proc namespace link can also return an empty target. It
-	// provides no authority; use the same protected, boot-bound startup record.
+	// WHY: Linux restricts /proc/1/ns to privileged observers and may return EACCES/EPERM or ""; fall back to the root boot-bound record.
 	if (hostNamespace === "") {
 		const record = parseLxdOfficeHostNamespace(
 			JSON.parse(
 				new TextDecoder("utf8", { fatal: true }).decode(
-					await readLxdOfficeProtectedFile(OFFICE_HOST_NAMESPACE_RECORD, 1024),
+					await readProtectedFile(OFFICE_HOST_NAMESPACE_RECORD, 1024, false, 65536, mountInfoCache),
 				),
 			),
 		);
@@ -231,9 +217,10 @@ export async function assertLxdOfficeHostNamespace(bootId: string): Promise<stri
 	return namespace;
 }
 
-/** Whole-host inventory uses only host/socket custody, independently of any
- * company's office policy, workbench, image or journal. Call before and after
- * the daemon read and compare the complete returned evidence. */
+export async function assertLxdOfficeHostNamespace(bootId: string): Promise<string> {
+	return assertHostNamespaceWithCache(bootId);
+}
+
 export async function inspectLxdHostInventorySocket(
 	host: {
 		machineIdSha256: string;
@@ -248,9 +235,10 @@ export async function inspectLxdHostInventorySocket(
 	officePhysicalPath(host.socketPath);
 	const bootId = await metadata("/proc/sys/kernel/random/boot_id", 64);
 	if (!bootId.endsWith("\n") || !isUuid(bootId.slice(0, -1))) throw new Error("NODE_OBSERVER_BOOT_UNCONFIRMED");
-	const namespace = await assertLxdOfficeHostNamespace(bootId.trim());
+	const mountInfoCache: { value?: string } = {};
+	const namespace = await assertHostNamespaceWithCache(bootId.trim(), mountInfoCache);
 	const machine = new TextDecoder("utf8", { fatal: true }).decode(
-		await readLxdOfficeProtectedFile("/etc/machine-id", 64),
+		await readProtectedFile("/etc/machine-id", 64, false, 65536, mountInfoCache),
 	);
 	if (
 		!/^[0-9a-f]{32}\n?$/.test(machine) ||
@@ -270,7 +258,6 @@ export async function inspectLxdHostInventorySocket(
 		throw new Error("NODE_OBSERVER_SOCKET_UNPROTECTED");
 	signal.throwIfAborted();
 	if (
-		bootId !== (await metadata("/proc/sys/kernel/random/boot_id", 64)) ||
 		namespace !== (await readlink("/proc/self/ns/mnt")) ||
 		!isDeepStrictEqual(identity(socket), identity(await lstat(host.socketPath)))
 	)

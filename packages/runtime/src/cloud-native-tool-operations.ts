@@ -23,7 +23,6 @@ import {
 	cloudRuntimeErrorCategory,
 } from "./cloud-runtime-observability.ts";
 
-/** The registry's refusal at the authorize before the receipt, kept apart from the same refusal anywhere later. */
 class RefusedBeforeReceipt extends Error {
 	readonly refusal: CloudToolAuthorizeRefusal;
 	constructor(refusal: CloudToolAuthorizeRefusal) {
@@ -32,9 +31,6 @@ class RefusedBeforeReceipt extends Error {
 	}
 }
 
-/** The database's refusal of the call's receipt begin, the only copy of it sent, after it found no receipt under the
- * call's key: that transaction rolled back whole and nothing before it in the call began, so the call started nothing
- * (30 Oct 2026). */
 class RefusedBegin extends Error {
 	readonly refused: CloudControlRpcRefused;
 	readonly reason: string;
@@ -45,10 +41,6 @@ class RefusedBegin extends Error {
 	}
 }
 
-/** The begin's refusals (55000) that the folder core raises only after it looked the call's key up in the run, under
- * the run's lock, and found no receipt (20260928279540), each with its words for the model: fixed, since the database's
- * own may name an id, a key or a supplied value. Any other refusal may come before that lookup, as the run check and
- * the wake's work gate do, so it says nothing of a receipt an earlier process began under the key. */
 const BEGIN_REFUSED_AFTER_LOOKUP: ReadonlyMap<string, string> = new Map([
 	[
 		"run has an unresolved operation",
@@ -57,8 +49,6 @@ const BEGIN_REFUSED_AFTER_LOOKUP: ReadonlyMap<string, string> = new Map([
 	["run operation budget is exhausted", "The database refused to start this call, so this call started nothing"],
 ]);
 
-/** The kernel's answer for a key whose receipt a resume settled as outcome_unknown (W5), kept apart from any error the
- * effect could throw. */
 class SettledOutcomeUnknown extends Error {
 	readonly receiptId: string;
 	constructor(receiptId: string) {
@@ -67,8 +57,6 @@ class SettledOutcomeUnknown extends Error {
 	}
 }
 
-/** Thrown by `perform` when the kernel settled the call's own receipt without an effect, under the receipt's lock (it
- * cancelled it): a definite outcome, so the call ends refused with the refusal's words, not unconfirmed. */
 export class CloudToolOperationSettled extends Error {
 	readonly receiptId: string;
 	readonly refusal: CloudToolRefusal;
@@ -79,9 +67,6 @@ export class CloudToolOperationSettled extends Error {
 	}
 }
 
-/** A permission check as its own child observation of the tool call, so a
- * refusal or a timeout there is told apart from the receipt, the effect and
- * the completion (each capped separately). */
 export async function observedCloudToolAuthority(
 	observation: CloudRuntimeObservationSpan | undefined,
 	check: () => Promise<void>,
@@ -92,15 +77,12 @@ export async function observedCloudToolAuthority(
 		await check();
 		span?.finish("succeeded");
 	} catch (error) {
-		// A request that ran out of time is named as such; any other failure
-		// (a refusal, a revoked run) is a denied authority, as before.
 		if (authorityTimedOut(error, signal)) span?.finish("unconfirmed", { errorCategory: "timeout" });
 		else span?.finish("denied", { errorCategory: "authority_unavailable" });
 		throw error;
 	}
 }
-/** A deadline anywhere under the failure: a request's own (a TimeoutError from
- * AbortSignal.timeout), the bounded authority request's, or the caller's. */
+
 function authorityTimedOut(error: unknown, signal: AbortSignal): boolean {
 	let current = error;
 	for (let depth = 0; depth < 8 && current instanceof Error; depth++) {
@@ -113,10 +95,9 @@ function authorityTimedOut(error: unknown, signal: AbortSignal): boolean {
 
 const OPERATION_SCHEMA = "qorpera.cloud-tool-operation/v2";
 const RESULT_SCHEMA = "qorpera.cloud-tool-operation-result/v1";
-/** Operations remembered for in-process replay; the oldest are forgotten, never refused. */
+const OPERATION_AUTHORITY_FRESH_MS = 2_000;
 export const CLOUD_NATIVE_TOOL_REMEMBERED_OPERATIONS = 65_536;
 
-/** Exact bytes used by receipt admission and independently checked effect gateways. */
 export function cloudNativeToolOperationEnvelope(
 	identity: CloudNativeToolIdentity,
 	operation: CloudNativeToolOperation,
@@ -148,9 +129,6 @@ export interface CloudNativeToolOperationControlPlane {
 		input: CompleteToolOperationInput,
 		signal: AbortSignal,
 	): Promise<unknown>;
-	/** A folder-v2 writer's completion, naming the folder commit that carried its receipt
-	 * (`qorpera_folder_complete_run_receipt`, core C1c-2b): the legacy completion names no commit. Only the company
-	 * runtime's control plane has it; an operation whose effect returns a folder commit needs it. */
 	completeFolderToolOperation?(
 		binding: CloudNativeToolBinding,
 		input: CompleteFolderToolOperationInput,
@@ -158,7 +136,6 @@ export interface CloudNativeToolOperationControlPlane {
 	): Promise<unknown>;
 }
 
-/** A completion that names no folder commit: folder-v2 refuses a snapshot or a proposal there. */
 export interface CompleteToolOperationInput {
 	receiptId: string;
 	inputSha256: string;
@@ -176,18 +153,14 @@ export interface CloudNativeToolOperation {
 	readonly tool: string;
 	readonly toolVersion: string;
 	readonly logicalOperationKey: string;
-	/** All effective arguments, including exact bytes or immutable byte hashes. Never a call ordinal. */
 	readonly arguments: JsonValue;
-	/** Resolved target, audience, expected versions and policy; the target gateway checks these independently. */
 	readonly target: { [key: string]: JsonValue };
 	readonly requiresCompanyRevision: boolean;
 }
 
 export interface CloudNativeToolOperationOutput {
 	content: CloudToolContent;
-	/** The folder commit that carried this operation's receipt (a folder-v2 writer), whatever its units' outcomes. */
 	folderCommitId?: string;
-	/** That commit parked the change for a member's review instead of saving it. */
 	proposed?: true;
 }
 
@@ -195,7 +168,6 @@ interface ConfirmedOperationResult {
 	content: CloudToolContent;
 	receiptId: string;
 	outcome: "succeeded" | "proposed" | "replayed";
-	/** A folder-v2 change parked for review: a protected path, as the path gateway reports it. */
 	parked?: true;
 }
 
@@ -211,11 +183,6 @@ function freeze(value: JsonValue): void {
 	}
 }
 
-/**
- * Uses the deployed run-operation ledger, not an in-memory exactly-once claim.
- * A fresh receipt admits one attempt; an existing executing/ambiguous/cancelled
- * receipt never authorizes another effect. Target authorization remains mandatory.
- */
 export class CloudNativeToolOperations {
 	readonly #run: CloudNativeToolRun;
 	readonly #control: CloudNativeToolOperationControlPlane;
@@ -226,8 +193,6 @@ export class CloudNativeToolOperations {
 	readonly #remembered: number;
 	#pending: Promise<void> = Promise.resolve();
 
-	/** `rememberedOperations` exists for tests, which cannot afford 65,536 real operations; it can only
-	 * lower the bound, never switch forgetting off. */
 	constructor(
 		run: CloudNativeToolRun,
 		control: CloudNativeToolOperationControlPlane,
@@ -241,21 +206,17 @@ export class CloudNativeToolOperations {
 		this.#remembered = remembered;
 	}
 
-	/** Whether an operation's effect may return a folder commit: this control plane completes folder receipts. A
-	 * folder writer asks before it commits, since a commit no one can complete fences the run's later operations. */
 	get completesFolderCommits(): boolean {
 		return this.#control.completeFolderToolOperation !== undefined;
 	}
 
 	async execute(options: {
 		operation: CloudNativeToolOperation;
-		/** Check live path/destination authority. This does not replace the effect gateway's atomic check. */
 		authorize: (
 			operation: CloudNativeToolOperation,
 			identity: CloudNativeToolIdentity,
 			signal: AbortSignal,
 		) => Promise<void>;
-		/** Must honor cancellation and pass the supplied idempotency key to the effect gateway. */
 		perform: (
 			operation: CloudNativeToolOperation,
 			context: {
@@ -266,11 +227,7 @@ export class CloudNativeToolOperations {
 				signal: AbortSignal;
 			},
 		) => Promise<CloudNativeToolOperationOutput>;
-		/** Why a confirmed answer changed nothing, when the effect gateway refuses with an answer rather than a throw (a
-		 * folder-v2 change that was not saved): the call is observed as denied with this category, a replay too, never
-		 * as succeeded. Read from the answer, which is all a replay has. */
 		refused?: (content: CloudToolContent) => CloudRuntimeErrorCategory | undefined;
-		/** How long `perform` may take, in all (30 s unless it says): for an effect that asks again by itself. */
 		performMs?: number;
 		signal: AbortSignal;
 		observation?: CloudRuntimeObservationSpan;
@@ -293,8 +250,6 @@ export class CloudNativeToolOperations {
 		)
 			throw new Error("Invalid cloud tool operation");
 		freeze(operation as unknown as JsonValue);
-		// A handoff changes execution funding and attempt identity, not the
-		// logical work. Live authority still validates all fields on every call.
 		const digest = createHash("sha256")
 			.update(cloudNativeToolOperationEnvelope(this.#run.identity, operation))
 			.digest("hex");
@@ -302,13 +257,10 @@ export class CloudNativeToolOperations {
 		if (key.length > 256) throw new Error("Invalid cloud tool operation key");
 		const previous = this.#operations.get(key);
 		if (previous && previous.digest !== digest) throw new Error("Cloud tool operation key is bound to other work");
-		// Remembered for a replay within this run; the kernel receipt stays the idempotency
-		// authority, so a forgotten key replays through it. Oldest first, never a refusal.
 		if (!previous && this.#operations.size >= this.#remembered) {
 			const oldest = this.#operations.keys().next().value;
 			if (oldest !== undefined) this.#operations.delete(oldest);
 		}
-		// Private canonical metadata survives an absent/failed exporter and does not admit work.
 		const receipt = previous?.receipt ?? { id: null };
 		const result =
 			previous?.result ??
@@ -316,7 +268,8 @@ export class CloudNativeToolOperations {
 				await observedCloudToolAuthority(
 					options.observation,
 					async () => {
-						await this.#run.assertActive(signal);
+						// WHY: Boundary just checked live authority and beginToolOperation re-verifies in SQL; skip duplicate RPC within 2 s.
+						await this.#run.assertFresh(signal, OPERATION_AUTHORITY_FRESH_MS);
 						await cloudToolRequest(
 							(requestSignal) => authorize(operation, this.#run.identity, requestSignal),
 							signal,
@@ -330,49 +283,42 @@ export class CloudNativeToolOperations {
 				const idempotencyKey = createHash("sha256")
 					.update(JSON.stringify([OPERATION_SCHEMA, this.#run.identity.runId, key]))
 					.digest("hex");
-				// The begin waits for the run's row: a lost or late answer is asked again once its copy has ended, with the
-				// same receipt, which a copy that did begin answers by its key (item 7, 29 Oct 2026). A refusal proves
-				// only its own copy changed nothing, and a copy asked again may be refused before the first one runs, so
-				// only a refusal of the one copy sent, after its key lookup, is the call's (30 Oct 2026).
 				let sent = 0;
-				const begun = receiptObject(
-					(
-						await this.#run
-							.retry(
-								(requestSignal) => {
-									sent += 1;
-									return this.#control.beginToolOperation(
-										this.#run.binding,
-										{
-											receiptId,
-											logicalOperationKey: key,
-											operationKind: "cloud_tool",
-											inputSha256: digest,
-											downstreamIdempotencyKey: idempotencyKey,
-											requiresCompanyRevision: operation.requiresCompanyRevision,
-										},
-										requestSignal,
-									);
+				const beginRetry = await this.#run
+					.retry(
+						(requestSignal) => {
+							sent += 1;
+							return this.#control.beginToolOperation(
+								this.#run.binding,
+								{
+									receiptId,
+									logicalOperationKey: key,
+									operationKind: "cloud_tool",
+									inputSha256: digest,
+									downstreamIdempotencyKey: idempotencyKey,
+									requiresCompanyRevision: operation.requiresCompanyRevision,
 								},
-								signal,
-								CLOUD_RUN_ROW_WRITE_MS,
-								CLOUD_RUN_ROW_WRITE_MS,
-							)
-							.catch((error: unknown) => {
-								if (error instanceof CloudControlRpcRefused && error.code === "55000" && sent === 1) {
-									const reason = BEGIN_REFUSED_AFTER_LOOKUP.get(error.detail);
-									if (reason !== undefined) throw new RefusedBegin(error, reason);
-								}
-								throw error;
-							})
-					).value,
-				);
+								requestSignal,
+							);
+						},
+						signal,
+						CLOUD_RUN_ROW_WRITE_MS,
+						CLOUD_RUN_ROW_WRITE_MS,
+					)
+					.catch((error: unknown) => {
+						if (error instanceof CloudControlRpcRefused && error.code === "55000" && sent === 1) {
+							const reason = BEGIN_REFUSED_AFTER_LOOKUP.get(error.detail);
+							if (reason !== undefined) throw new RefusedBegin(error, reason);
+						}
+						throw error;
+					});
+				const begun = receiptObject(beginRetry.value);
 				if (
 					begun.run_id !== this.#run.identity.runId ||
 					typeof begun.receipt_id !== "string" ||
 					!UUID.test(begun.receipt_id) ||
 					Object.keys(begun).some(
-						(key) =>
+						(field) =>
 							![
 								"run_id",
 								"receipt_id",
@@ -381,10 +327,11 @@ export class CloudNativeToolOperations {
 								"output_snapshot_id",
 								"proposal_id",
 								"folder_commit_id",
-							].includes(key),
+							].includes(field),
 					)
 				)
 					throw new Error("Cloud tool receipt names another run");
+				this.#run.markChecked(beginRetry.started);
 				if (begun.state === "completed") {
 					const revisions = [begun.output_snapshot_id, begun.proposal_id, begun.folder_commit_id].filter(
 						(value) => value != null,
@@ -424,10 +371,8 @@ export class CloudNativeToolOperations {
 					begun.proposal_id == null &&
 					begun.folder_commit_id == null
 				) {
-					// Retain a validated fence even when it forbids another effect. Never use a broker payload ID.
 					receipt.id = begun.receipt_id;
 					options.observation?.update({ receiptId: receipt.id });
-					// The run was cut off while this call ran, and its resume settled the receipt (W5): never run again.
 					if (begun.state === "outcome_unknown") throw new SettledOutcomeUnknown(begun.receipt_id);
 				}
 				if (
@@ -439,8 +384,8 @@ export class CloudNativeToolOperations {
 					begun.folder_commit_id != null
 				)
 					throw new Error("Cloud tool operation requires recovery review");
-				// WHY: beginToolOperation just verified live run authority in SQL milliseconds after the pre-receipt check; avoid a duplicate RPC within 2 s.
-				await this.#run.assertFresh(signal, 2_000);
+				// WHY: beginToolOperation just verified live run authority in SQL; avoid a duplicate RPC within 2 s.
+				await this.#run.assertFresh(signal, OPERATION_AUTHORITY_FRESH_MS);
 				await cloudToolRequest((requestSignal) => authorize(operation, this.#run.identity, requestSignal), signal);
 				signal.throwIfAborted();
 				const output = await cloudToolRequest(
@@ -455,7 +400,6 @@ export class CloudNativeToolOperations {
 					signal,
 					options.performMs ?? 30_000,
 				);
-				// An effect may have happened even if this or completion fails. Its executing receipt remains a fence.
 				signal.throwIfAborted();
 				const content = receiptObject(output.content);
 				if (
@@ -470,37 +414,33 @@ export class CloudNativeToolOperations {
 					(output.proposed !== undefined && (output.proposed !== true || output.folderCommitId === undefined))
 				)
 					throw new Error("Invalid cloud tool operation output");
-				const storedResult = JSON.parse(
-					cloudToolJsonText({ schema: RESULT_SCHEMA, inputSha256: digest, content }, 48 * 1024),
-				) as JsonValue;
-				// SQL echoes the commit id in lower case; send and compare it that way.
+				const storedResultText = cloudToolJsonText(
+					{ schema: RESULT_SCHEMA, inputSha256: digest, content },
+					48 * 1024,
+				);
+				const storedResult = JSON.parse(storedResultText) as JsonValue;
 				const folderCommitId =
 					output.folderCommitId === undefined ? undefined : parseUuid(output.folderCommitId, "Folder commit id");
-				await this.#run.assertActive(signal);
-				// The completion waits for the run's row as the begin does: asked again with the same result, which a copy
-				// that did complete answers again (item 7).
-				const completed = receiptObject(
-					(
-						await this.#run.retry(
-							(requestSignal) =>
-								folderCommitId !== undefined && this.#control.completeFolderToolOperation
-									? this.#control.completeFolderToolOperation(
-											this.#run.binding,
-											{ receiptId, inputSha256: digest, result: storedResult, folderCommitId },
-											requestSignal,
-										)
-									: this.#control.completeToolOperation(
-											this.#run.binding,
-											{ receiptId, inputSha256: digest, result: storedResult },
-											requestSignal,
-										),
-							signal,
-							CLOUD_RUN_ROW_WRITE_MS,
-							CLOUD_RUN_ROW_WRITE_MS,
-						)
-					).value,
+				// WHY: complete*ToolOperation re-verifies live run authority in SQL; skip duplicate pre-complete RPC within 2 s.
+				await this.#run.assertFresh(signal, OPERATION_AUTHORITY_FRESH_MS);
+				const completeRetry = await this.#run.retry(
+					(requestSignal) =>
+						folderCommitId !== undefined && this.#control.completeFolderToolOperation
+							? this.#control.completeFolderToolOperation(
+									this.#run.binding,
+									{ receiptId, inputSha256: digest, result: storedResult, folderCommitId },
+									requestSignal,
+								)
+							: this.#control.completeToolOperation(
+									this.#run.binding,
+									{ receiptId, inputSha256: digest, result: storedResult },
+									requestSignal,
+								),
+					signal,
+					CLOUD_RUN_ROW_WRITE_MS,
+					CLOUD_RUN_ROW_WRITE_MS,
 				);
-				// A folder-v2 completion also names its commit (null for a receipt that needed none).
+				const completed = receiptObject(completeRetry.value);
 				const keys = Object.keys(completed).sort().join();
 				if (
 					completed.run_id !== this.#run.identity.runId ||
@@ -512,13 +452,13 @@ export class CloudNativeToolOperations {
 							completed.folder_commit_id === (folderCommitId ?? null)
 						)) ||
 					(folderCommitId !== undefined && completed.folder_commit_id !== folderCommitId) ||
-					cloudToolJsonText(completed.result) !== cloudToolJsonText(storedResult)
+					cloudToolJsonText(completed.result) !== storedResultText
 				)
 					throw new Error("Cloud tool completion was not confirmed");
+				this.#run.markChecked(completeRetry.started);
 				return {
-					content: structuredClone(receiptObject(storedResult).content) as CloudToolContent,
+					content: receiptObject(storedResult).content as CloudToolContent,
 					receiptId: completed.receipt_id,
-					// The canonical completion confirms the submitted, run-owned revision/proposal link.
 					outcome: output.proposed ? "proposed" : "succeeded",
 					...(output.proposed ? { parked: true as const } : {}),
 				};
@@ -549,11 +489,12 @@ export class CloudNativeToolOperations {
 							: {}),
 				},
 			);
-			// A denied release cannot undo a confirmed effect or turn a replay into another successful effect.
 			await observedCloudToolAuthority(
 				options.observation,
 				async () => {
-					await this.#run.assertActive(signal);
+					// WHY: Fresh completion was just verified in SQL and boundary performs the live release check; cached replays still check live.
+					if (previous) await this.#run.assertActive(signal);
+					else await this.#run.assertFresh(signal, OPERATION_AUTHORITY_FRESH_MS);
 					await cloudToolRequest(
 						(requestSignal) => authorize(operation, this.#run.identity, requestSignal),
 						signal,
@@ -563,18 +504,14 @@ export class CloudNativeToolOperations {
 			);
 			return structuredClone(confirmed.content);
 		} catch (error) {
-			// Refused at the authorize before the receipt: nothing began, so the registry's words are the answer.
 			if (error instanceof RefusedBeforeReceipt && receipt.id === null && !signal.aborted) {
 				options.observation?.finish("denied", { errorCategory: "authority_unavailable" });
 				throw error.refusal;
 			}
-			// The database refused the only begin sent, finding no receipt under the key: the call started nothing either,
-			// so the model is told so in fixed words, never as an unknown outcome it would check or repeat.
 			if (error instanceof RefusedBegin && receipt.id === null && !signal.aborted) {
 				options.observation?.finish("denied", { errorCategory: error.refused.category });
 				throw new CloudToolRefusal(error.reason);
 			}
-			// Settled by the kernel without an effect, on this call's own receipt: nothing happened either.
 			if (
 				error instanceof CloudToolOperationSettled &&
 				receipt.id !== null &&
@@ -584,7 +521,6 @@ export class CloudNativeToolOperations {
 				options.observation?.finish("failed", { receiptId: receipt.id, errorCategory: "stale_version" });
 				throw error.refusal;
 			}
-			// Settled as outcome unknown by a resume: the effect may have happened, so the model checks before repeating it.
 			if (
 				error instanceof SettledOutcomeUnknown &&
 				receipt.id !== null &&

@@ -18,6 +18,7 @@ import {
 import { nativeRuntimeFailureMetadata } from "@qorpera/runtime/cloud-native-failure";
 import { type CloudNativeTool, CloudNativeToolBoundary } from "@qorpera/runtime/cloud-native-tool-boundary";
 import type { CloudRuntimeObservability } from "@qorpera/runtime/cloud-runtime-observability";
+import { CLOUD_ASK_MEMBER_PAYLOAD_SCHEMA } from "@qorpera/runtime/cloud-thread-interactions";
 import { cloudRunWorkComposer } from "@qorpera/runtime/memory-tree/run-work";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { nativeToolAuthorityFixture } from "./fixtures/native-tool-authority-fixture.ts";
@@ -112,6 +113,248 @@ describe("geminiFunctionDeclarations schema conversion", () => {
 				},
 				required: ["path"],
 			},
+		});
+	});
+
+	it("preserves multi-variant oneOf/anyOf unions and dynamic map schemas across production tools without sibling fields on anyOf", () => {
+		const assertValidGeminiSchema = (node: Record<string, unknown>, path: string): void => {
+			if ("anyOf" in node) {
+				expect(Object.keys(node), `${path} must only contain anyOf`).toEqual(["anyOf"]);
+				const branches = node.anyOf as Array<Record<string, unknown>>;
+				expect(branches.length, `${path} anyOf should have 2+ branches`).toBeGreaterThanOrEqual(2);
+				branches.forEach((branch, index) => {
+					expect("anyOf" in branch, `${path}.anyOf[${index}] must not nest anyOf`).toBe(false);
+					assertValidGeminiSchema(branch, `${path}.anyOf[${index}]`);
+				});
+				return;
+			}
+			expect(typeof node.type, `${path} must define type`).toBe("string");
+			if (node.properties && typeof node.properties === "object") {
+				for (const [key, child] of Object.entries(node.properties as Record<string, Record<string, unknown>>)) {
+					assertValidGeminiSchema(child, `${path}.properties.${key}`);
+				}
+			}
+			if (node.items && typeof node.items === "object") {
+				assertValidGeminiSchema(node.items as Record<string, unknown>, `${path}.items`);
+			}
+		};
+
+		const declarations = geminiFunctionDeclarations({
+			tools: [
+				{
+					type: "function",
+					name: "ask_member",
+					description: "Ask a member",
+					inputSchema: {
+						type: "object",
+						additionalProperties: false,
+						required: ["surface", "title", "payload"],
+						properties: {
+							surface: { type: "string", enum: ["question", "secret", "takeover", "draft"] },
+							title: { type: "string" },
+							payload: CLOUD_ASK_MEMBER_PAYLOAD_SCHEMA,
+						},
+					},
+				},
+				{
+					type: "function",
+					name: "manage_routine",
+					description: "Manage a routine",
+					inputSchema: {
+						type: "object",
+						additionalProperties: false,
+						required: ["trigger"],
+						properties: {
+							trigger: {
+								oneOf: [
+									{
+										type: "object",
+										required: ["kind", "timeZone"],
+										properties: { kind: { const: "dynamic" }, timeZone: { type: "string" } },
+									},
+									{
+										type: "object",
+										required: ["kind", "minutes"],
+										properties: {
+											kind: { const: "every" },
+											minutes: { type: "integer", minimum: 5, maximum: 10080 },
+										},
+									},
+									{
+										type: "object",
+										required: ["kind", "database", "timeZone"],
+										properties: {
+											kind: { const: "data_change" },
+											database: { type: "string" },
+											tables: { type: "array", items: { type: "string" } },
+											timeZone: { type: "string" },
+										},
+									},
+								],
+							},
+						},
+					},
+				},
+				{
+					type: "function",
+					name: "app_guide",
+					description: "Read app guides",
+					inputSchema: {
+						type: "object",
+						required: ["about"],
+						properties: {
+							about: {
+								oneOf: [
+									{ type: "string", enum: ["layout", "data", "auth"] },
+									{
+										type: "array",
+										items: { type: "string", enum: ["layout", "data", "auth"] },
+										minItems: 1,
+										maxItems: 6,
+									},
+								],
+							},
+						},
+					},
+				},
+				{
+					type: "function",
+					name: "company_read",
+					description: "Read files",
+					inputSchema: {
+						type: "object",
+						properties: {
+							paths: {
+								type: "array",
+								items: {
+									anyOf: [
+										{ type: "string", minLength: 1 },
+										{
+											type: "object",
+											required: ["path"],
+											properties: {
+												path: { type: "string", minLength: 1 },
+												startLine: { type: "integer", minimum: 1 },
+												endLine: { type: "integer", minimum: 1 },
+											},
+										},
+									],
+								},
+							},
+						},
+					},
+				},
+				{
+					type: "function",
+					name: "table_write",
+					description: "Write table rows",
+					inputSchema: {
+						type: "object",
+						required: ["set", "remove"],
+						properties: {
+							set: {
+								type: "array",
+								items: {
+									type: "object",
+									maxProperties: 64,
+									additionalProperties: {
+										anyOf: [
+											{ type: ["string", "number", "boolean", "null"] },
+											{ type: "array", maxItems: 32, items: { type: "string" } },
+										],
+									},
+								},
+							},
+							remove: {
+								type: "array",
+								items: {
+									type: "object",
+									maxProperties: 64,
+									additionalProperties: { type: ["string", "number", "boolean"] },
+								},
+							},
+						},
+					},
+				},
+				{
+					type: "function",
+					name: "update_reading",
+					description: "Update company reading",
+					inputSchema: {
+						type: "object",
+						properties: {
+							team: {
+								anyOf: [
+									{
+										type: "array",
+										items: {
+											type: "object",
+											required: ["agent", "what", "line"],
+											properties: {
+												agent: { type: "string" },
+												what: { type: "string", enum: ["hire", "keep"] },
+												line: { type: "string" },
+											},
+										},
+									},
+									{
+										type: "object",
+										required: ["none"],
+										properties: { none: { type: "string" } },
+									},
+								],
+							},
+						},
+					},
+				},
+			],
+		});
+
+		const byName = new Map(declarations.map((decl) => [decl.name, decl]));
+		for (const decl of declarations) {
+			assertValidGeminiSchema(decl.parameters as unknown as Record<string, unknown>, decl.name);
+		}
+
+		const askPayload = byName.get("ask_member")?.parameters?.properties?.payload;
+		expect(askPayload?.anyOf).toHaveLength(4);
+		expect(askPayload?.anyOf?.[0]?.properties).toHaveProperty("options");
+		expect(askPayload?.anyOf?.[0]?.required).toEqual(["options"]);
+		expect(askPayload?.anyOf?.[1]?.properties).toHaveProperty("purpose");
+		expect(askPayload?.anyOf?.[2]?.properties).toHaveProperty("instruction");
+		expect(askPayload?.anyOf?.[3]?.properties).toHaveProperty("from");
+
+		const trigger = byName.get("manage_routine")?.parameters?.properties?.trigger;
+		expect(trigger?.anyOf).toHaveLength(3);
+		expect(trigger?.anyOf?.[0]?.properties?.kind).toEqual({ type: "STRING", enum: ["dynamic"] });
+		expect(trigger?.anyOf?.[1]?.properties?.minutes).toEqual({ type: "INTEGER", minimum: 5, maximum: 10080 });
+		expect(trigger?.anyOf?.[2]?.properties?.database).toEqual({ type: "STRING" });
+
+		const about = byName.get("app_guide")?.parameters?.properties?.about;
+		expect(about).toEqual({
+			anyOf: [
+				{ type: "STRING", enum: ["layout", "data", "auth"] },
+				{ type: "ARRAY", items: { type: "STRING", enum: ["layout", "data", "auth"] }, minItems: 1, maxItems: 6 },
+			],
+		});
+
+		const readItems = byName.get("company_read")?.parameters?.properties?.paths?.items;
+		expect(readItems?.anyOf).toHaveLength(2);
+		expect(readItems?.anyOf?.[0]).toEqual({ type: "STRING", minLength: 1 });
+		expect(readItems?.anyOf?.[1]?.properties).toHaveProperty("startLine");
+		expect(readItems?.anyOf?.[1]?.required).toEqual(["path"]);
+
+		const tableSetItem = byName.get("table_write")?.parameters?.properties?.set?.items;
+		expect(tableSetItem?.type).toBe("OBJECT");
+		expect(tableSetItem?.description).toContain("STRING | NUMBER | BOOLEAN | ARRAY<STRING> (maxItems: 32) | null");
+
+		const readingTeam = byName.get("update_reading")?.parameters?.properties?.team;
+		expect(readingTeam?.anyOf).toHaveLength(2);
+		expect(readingTeam?.anyOf?.[0]?.type).toBe("ARRAY");
+		expect(readingTeam?.anyOf?.[0]?.items?.properties?.what).toEqual({ type: "STRING", enum: ["hire", "keep"] });
+		expect(readingTeam?.anyOf?.[1]).toEqual({
+			type: "OBJECT",
+			properties: { none: { type: "STRING" } },
+			required: ["none"],
 		});
 	});
 });
@@ -1881,5 +2124,212 @@ describe("runCloudGeminiToolSession", () => {
 			signal: AbortSignal.timeout(10_000),
 		});
 		expect(ungroundedSent).toEqual([{ text: "The staging box is [10.0.0.5]." }]);
+	});
+
+	it("deduplicates duplicate and cross-turn provider call IDs without failing fencing", async () => {
+		const seenArgs: JsonValue[] = [];
+		const boundary = makeBoundary([
+			{
+				name: "echo_step",
+				description: "Echo step",
+				source: "company_file",
+				parallelRead: true,
+				inputSchema: {
+					type: "object",
+					additionalProperties: false,
+					properties: { n: { type: "integer" } },
+					required: ["n"],
+				},
+				parseArguments: (args) => args,
+				execute: async (args) => {
+					seenArgs.push(args);
+					return { kind: "text", value: `step-${(args as { n: number }).n}` };
+				},
+			},
+		]);
+
+		let turn = 0;
+		const { baseUrl, requests } = await startMockGemini(() => {
+			turn += 1;
+			if (turn === 1) {
+				return {
+					body: {
+						candidates: [
+							{
+								content: {
+									role: "model",
+									parts: [
+										{ functionCall: { id: "dup_id", name: "echo_step", args: { n: 1 } } },
+										{ functionCall: { id: "dup_id", name: "echo_step", args: { n: 2 } } },
+									],
+								},
+							},
+						],
+						usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 20 },
+					},
+				};
+			}
+			if (turn === 2) {
+				return {
+					body: {
+						candidates: [
+							{
+								content: {
+									role: "model",
+									parts: [{ functionCall: { id: "dup_id", name: "echo_step", args: { n: 3 } } }],
+								},
+							},
+						],
+						usageMetadata: { promptTokenCount: 120, candidatesTokenCount: 10 },
+					},
+				};
+			}
+			return {
+				body: {
+					candidates: [{ content: { role: "model", parts: [{ text: "All three done." }] } }],
+					usageMetadata: { promptTokenCount: 150, candidatesTokenCount: 10 },
+				},
+			};
+		});
+
+		const result = await runCloudGeminiToolSession({
+			boundary,
+			model: "gemini-4-neon",
+			effort: "low",
+			apiKey: CANARY_KEY,
+			apiBaseUrl: baseUrl,
+			allowLoopback: true,
+			initialSpendMicrodollars: 0,
+			monthlyCapCents: null,
+			prompt: "Run duplicate IDs",
+			signal: AbortSignal.timeout(10_000),
+		});
+
+		expect(result.toolCalls).toBe(3);
+		expect(seenArgs).toEqual([{ n: 1 }, { n: 2 }, { n: 3 }]);
+		const secondContents = requests[1]?.body.contents as Array<{
+			role: string;
+			parts: Array<Record<string, unknown>>;
+		}>;
+		const responses = secondContents[2]?.parts.map(
+			(part) => (part.functionResponse as { id?: string } | undefined)?.id,
+		);
+		expect(responses).toEqual(["dup_id", "dup_id"]);
+	});
+
+	it("serializes concurrent turn and action-review usage flushes, latches capReached, and honors reviewer model", async () => {
+		const reviewer = new CloudActionReviewChannel();
+		const boundary = makeBoundary([
+			{
+				name: "reviewed_step",
+				description: "Reviewed step",
+				source: "company_file",
+				inputSchema: { type: "object", additionalProperties: false },
+				parseArguments: () => ({}),
+				execute: async (_args, context) => {
+					await reviewer.review(
+						{
+							instructions: "Review carefully.",
+							prompt: "Perform action",
+							model: "gemini-2.5-flash",
+							effort: "medium",
+						},
+						context.signal,
+					);
+					return { kind: "text", value: "allowed" };
+				},
+			},
+		]);
+
+		let turn = 0;
+		const { baseUrl, requests } = await startMockGemini(() => {
+			turn += 1;
+			if (turn === 1) {
+				return {
+					body: {
+						candidates: [
+							{
+								content: {
+									role: "model",
+									parts: [{ functionCall: { id: "call_rev", name: "reviewed_step", args: {} } }],
+								},
+							},
+						],
+						usageMetadata: { promptTokenCount: 500, candidatesTokenCount: 20 },
+					},
+				};
+			}
+			if (turn === 2) {
+				return {
+					body: {
+						candidates: [
+							{
+								content: {
+									role: "model",
+									parts: [
+										{ functionCall: { name: "review_verdict", args: { decision: "allow", reason: "ok" } } },
+									],
+								},
+							},
+						],
+						usageMetadata: { promptTokenCount: 300, candidatesTokenCount: 15 },
+					},
+				};
+			}
+			return {
+				body: {
+					candidates: [{ content: { role: "model", parts: [{ text: "Should not reach" }] } }],
+					usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 5 },
+				},
+			};
+		});
+
+		let inFlight = 0;
+		let maxConcurrent = 0;
+		const seenUsage: GeminiToolSessionUsage[] = [];
+		const err = await runCloudGeminiToolSession({
+			boundary,
+			model: "gemini-4-neon",
+			effort: "high",
+			apiKey: CANARY_KEY,
+			apiBaseUrl: baseUrl,
+			allowLoopback: true,
+			initialSpendMicrodollars: 0,
+			monthlyCapCents: 100,
+			prompt: "Trigger review",
+			reviewer,
+			onUsage: async (usage) => {
+				inFlight += 1;
+				maxConcurrent = Math.max(maxConcurrent, inFlight);
+				seenUsage.push(usage);
+				await new Promise((resolve) => setTimeout(resolve, seenUsage.length === 1 ? 25 : 5));
+				inFlight -= 1;
+				if (seenUsage.length === 1) {
+					return { monthSpendMicrodollars: 900_000, monthlyCapCents: 100, capReached: true };
+				}
+				return { monthSpendMicrodollars: 200_000, monthlyCapCents: 100, capReached: false };
+			},
+			signal: AbortSignal.timeout(10_000),
+		}).catch((caught: unknown) => caught);
+
+		expect(err).toBeInstanceOf(GeminiCapReachedError);
+		expect(maxConcurrent).toBe(1);
+		expect(requests).toHaveLength(2);
+		expect(requests[1]?.path).toBe("/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse");
+		expect(requests[1]?.body.generationConfig).toEqual({ thinkingConfig: { thinkingLevel: "medium" } });
+	});
+
+	it("strips grounding citations in linear time on large prose with many unmatched backticks and citation brackets", () => {
+		const unmatchedTicks = `${"word ` ".repeat(400)}${"x".repeat(40_000)} Fact [1.2.3].`;
+		const denseCitations = `${"The metric rose [1.2.3, 1.2.4] in Q4 [2.3.4]. ".repeat(500)}`;
+		const start = performance.now();
+		const cleanedTicks = stripGeminiGroundingCitations(unmatchedTicks);
+		const cleanedCitations = stripGeminiGroundingCitations(denseCitations);
+		const elapsedMs = performance.now() - start;
+
+		expect(cleanedTicks.endsWith(" Fact.")).toBe(true);
+		expect(cleanedCitations).not.toContain("[1.2.3");
+		expect(cleanedCitations).toContain("The metric rose in Q4.");
+		expect(elapsedMs).toBeLessThan(200);
 	});
 });

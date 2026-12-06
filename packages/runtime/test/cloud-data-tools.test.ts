@@ -3,7 +3,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer, type Server } from "node:https";
-import type { AddressInfo } from "node:net";
+import type { AddressInfo, Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type CloudCompanyFolderBytes, CloudCompanyFolderClient } from "@qorpera/runtime/cloud-company-folder-client";
@@ -470,6 +470,110 @@ describe("the company data tools", () => {
 				}),
 			},
 		]);
+		expect(f.platformCalls.filter((call) => call.method === READ)).toHaveLength(1);
+	});
+
+	it("skips reading the action file when data_change answer already includes table and operation", async () => {
+		const events: unknown[] = [];
+		const f = await fixture(
+			() =>
+				ok({
+					changed: 1,
+					table: "orders",
+					operation: "update",
+					rowId: 7,
+					asOf: "2026-11-22T10:01:00Z",
+				}),
+			{
+				onDataChanged: async (event) => {
+					events.push(event);
+				},
+			},
+		);
+		const answer = await f.invoke("data_change", {
+			database: "shop",
+			change: "update-order",
+			params: { id: 7 },
+		});
+		expect(answer.status).toBe("ok");
+		expect(f.platformCalls.filter((call) => call.method === READ)).toHaveLength(0);
+		expect(events).toEqual([
+			{
+				database: "shop",
+				payload: expect.objectContaining({
+					change: "update-order",
+					table: "orders",
+					tables: ["orders"],
+					operation: "update",
+					rowId: 7,
+				}),
+			},
+		]);
+	});
+
+	it("infers target table and operation for schema-qualified, quoted, ONLY, ON CONFLICT, and MERGE actions", async () => {
+		const cases: {
+			change: string;
+			sql: string;
+			expectedTable: string;
+			expectedOperation: "insert" | "update" | "delete" | undefined;
+		}[] = [
+			{
+				change: "upsert-order",
+				sql: `-- 'insert into fake_comment'\nINSERT INTO "public"."orders" (id, note) VALUES (:id, 'update fake_literal set x = 1') ON CONFLICT (id) DO UPDATE SET note = excluded.note;`,
+				expectedTable: "orders",
+				expectedOperation: "insert",
+			},
+			{
+				change: "update-only-order",
+				sql: `UPDATE ONLY public.orders SET total = :total WHERE id = :id;`,
+				expectedTable: "orders",
+				expectedOperation: "update",
+			},
+			{
+				change: "delete-only-order",
+				sql: `DELETE FROM ONLY "shop"."orders" WHERE id = :id;`,
+				expectedTable: "orders",
+				expectedOperation: "delete",
+			},
+			{
+				change: "merge-update-order",
+				sql: `MERGE INTO public.orders AS t USING (VALUES (:id, :total)) AS s(id, total) ON t.id = s.id WHEN MATCHED THEN UPDATE SET total = s.total;`,
+				expectedTable: "orders",
+				expectedOperation: "update",
+			},
+			{
+				change: "merge-upsert-order",
+				sql: `MERGE INTO ONLY "shop"."orders" AS t USING (VALUES (:id, :total)) AS s(id, total) ON t.id = s.id WHEN MATCHED THEN UPDATE SET total = s.total WHEN NOT MATCHED THEN INSERT (id, total) VALUES (s.id, s.total);`,
+				expectedTable: "orders",
+				expectedOperation: undefined,
+			},
+		];
+		for (const item of cases) {
+			const files = new Map(FILES);
+			const path = `data/shop/actions/${item.change}.sql`;
+			files.set(path, item.sql);
+			const events: { database: string; payload: Record<string, unknown> }[] = [];
+			const f = await fixture(
+				(_call, count) =>
+					count === 1
+						? ok({ need: [{ path, sha256: sha(item.sql) }] })
+						: ok({ changed: 1, asOf: "2026-11-22T10:02:00Z" }),
+				{
+					files,
+					onDataChanged: async (event) => {
+						events.push(event);
+					},
+				},
+			);
+			const answer = await f.invoke("data_change", { database: "shop", change: item.change });
+			expect(answer.status).toBe("ok");
+			expect(f.platformCalls.filter((call) => call.method === READ)).toHaveLength(1);
+			expect(events).toHaveLength(1);
+			expect(events[0]?.payload.table).toBe(item.expectedTable);
+			expect(events[0]?.payload.tables).toEqual([item.expectedTable]);
+			expect(events[0]?.payload.operation).toBe(item.expectedOperation);
+		}
 	});
 
 	it("sends no text whose hash is not the one asked for, and gives up when the files keep changing", async () => {
@@ -1177,6 +1281,25 @@ describe("the run door over HTTPS", () => {
 		const before = seen.length;
 		await expect(door.call("query", {}, new AbortController().signal)).rejects.toThrow(/unavailable/);
 		expect(seen.length).toBe(before);
+	});
+
+	it("closes keep-alive sockets when close() is called", async () => {
+		const opened = new Promise<Socket>((resolve) => {
+			server.once("connection", resolve);
+		});
+		const door = httpsCompanyDataDoor({ url: url(), ca: cert, token });
+		expect(await door.call("query", { database: "shop", pass: "p" }, new AbortController().signal)).toEqual({
+			status: 200,
+			value: { columns: [] },
+		});
+		const socket = await opened;
+		const closed = new Promise<void>((resolve) => {
+			if (socket.destroyed) resolve();
+			else socket.once("close", () => resolve());
+		});
+		door.close();
+		await closed;
+		expect(socket.destroyed).toBe(true);
 	});
 
 	it("takes only an HTTPS origin, a CA and a token of 32 bytes", () => {

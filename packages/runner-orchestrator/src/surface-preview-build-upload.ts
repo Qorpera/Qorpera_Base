@@ -268,6 +268,12 @@ for rel in paths:
 if not has_index:
 	print(json.dumps({"problem":{"code":"SITE_NO_INDEX","path":None}}))
 	sys.exit(0)
+def read_first_small(base,rels,limit):
+	for rel in (rels or []):
+		text=read_small(base,rel,limit)
+		if text:
+			return text
+	return None
 mount=cfg.get("companyMountDir") or ""
 shared={}
 css_text=read_small(mount,cfg.get("identityCssPath"),MAX_SHARED_BYTES)
@@ -277,10 +283,10 @@ else:
 	json_text=read_small(mount,cfg.get("identityJsonPath"),MAX_SHARED_BYTES)
 	if json_text:
 		shared["json"]=json_text
-specs_text=read_small(mount,cfg.get("productSpecsPath"),MAX_SHARED_BYTES)
+specs_text=read_first_small(mount,cfg.get("productSpecsPaths"),MAX_SHARED_BYTES)
 if specs_text:
 	shared["specs"]=specs_text
-catalog_text=read_small(mount,cfg.get("productCatalogPath"),MAX_SHARED_BYTES)
+catalog_text=read_first_small(mount,cfg.get("productCatalogPaths"),MAX_SHARED_BYTES)
 if catalog_text:
 	shared["catalog"]=catalog_text
 print(json.dumps({"files":files,"redirects":redirects,"headers":headers,"hasCredentialInputs":has_cred,"shared":shared}))`;
@@ -374,10 +380,22 @@ function buildSharedAssetBlobs(
 	return out;
 }
 
-function validateStreamedBlobFrames(
+function parseStreamedBlobFrames(
 	raw: Buffer,
 	expected: readonly { readonly path: string; readonly sha256: string; readonly bytes: number }[],
-): void {
+	collect: false,
+): void;
+function parseStreamedBlobFrames(
+	raw: Buffer,
+	expected: readonly { readonly path: string; readonly sha256: string; readonly bytes: number }[],
+	collect: true,
+): Map<string, Uint8Array>;
+function parseStreamedBlobFrames(
+	raw: Buffer,
+	expected: readonly { readonly path: string; readonly sha256: string; readonly bytes: number }[],
+	collect: boolean,
+): Map<string, Uint8Array> | undefined {
+	const blobs = collect ? new Map<string, Uint8Array>() : undefined;
 	let offset = 0;
 	for (const item of expected) {
 		const nl = raw.indexOf(0x0a, offset);
@@ -395,35 +413,9 @@ function validateStreamedBlobFrames(
 		) {
 			throw new Error("PREVIEW_BLOB_STREAM_MISMATCH");
 		}
-		offset = nl + 1 + byteLen;
-	}
-	if (offset !== raw.byteLength) throw new Error("PREVIEW_BLOB_STREAM_TRAILING_BYTES");
-}
-
-function parseStreamedBlobs(
-	raw: Buffer,
-	expected: readonly { readonly path: string; readonly sha256: string; readonly bytes: number }[],
-): Map<string, Uint8Array> {
-	const blobs = new Map<string, Uint8Array>();
-	let offset = 0;
-	for (const item of expected) {
-		const nl = raw.indexOf(0x0a, offset);
-		if (nl < 0) throw new Error("PREVIEW_BLOB_STREAM_TRUNCATED");
-		const header = raw.toString("ascii", offset, nl);
-		const space = header.indexOf(" ");
-		if (space < 0) throw new Error("PREVIEW_BLOB_STREAM_HEADER_INVALID");
-		const sha256 = header.slice(0, space);
-		const byteLen = Number.parseInt(header.slice(space + 1), 10);
-		if (
-			sha256 !== item.sha256 ||
-			!Number.isSafeInteger(byteLen) ||
-			byteLen !== item.bytes ||
-			nl + 1 + byteLen > raw.byteLength
-		) {
-			throw new Error("PREVIEW_BLOB_STREAM_MISMATCH");
+		if (blobs) {
+			blobs.set(sha256, new Uint8Array(raw.buffer, raw.byteOffset + nl + 1, byteLen));
 		}
-		const content = new Uint8Array(raw.buffer, raw.byteOffset + nl + 1, byteLen);
-		blobs.set(sha256, content);
 		offset = nl + 1 + byteLen;
 	}
 	if (offset !== raw.byteLength) throw new Error("PREVIEW_BLOB_STREAM_TRAILING_BYTES");
@@ -433,7 +425,14 @@ function parseStreamedBlobs(
 export async function collectAndUploadPreviewBuildToEdge(
 	options: CollectAndUploadPreviewBuildOptions,
 ): Promise<SurfacePreviewBuildOutcome> {
-	const { specsPaths, catalogPaths } = sharedProductAssetCandidates(options.productFolderRoots);
+	const candidateRoots = (options.productFolderRoots ?? [])
+		.map((raw) => raw.trim().replace(/^\/+|\/+$/g, ""))
+		.filter((cleaned) => cleaned.length > 0);
+	const { specsPaths: baseSpecsPaths, catalogPaths: baseCatalogPaths } = sharedProductAssetCandidates(
+		options.productFolderRoots,
+	);
+	const specsPaths = [...new Set([...baseSpecsPaths, ...candidateRoots.map((root) => `${root}/specs.json`)])];
+	const catalogPaths = [...new Set([...baseCatalogPaths, ...candidateRoots.map((root) => `${root}/catalog.json`)])];
 	const scanConfig = Buffer.from(
 		JSON.stringify({
 			uid: options.uid,
@@ -442,8 +441,8 @@ export async function collectAndUploadPreviewBuildToEdge(
 			companyMountDir: options.companyMountDir,
 			identityCssPath: IDENTITY_TOKENS_CSS_PATH,
 			identityJsonPath: IDENTITY_TOKENS_JSON_PATH,
-			productSpecsPath: specsPaths[0] ?? "",
-			productCatalogPath: catalogPaths[0] ?? "",
+			productSpecsPaths: [...specsPaths],
+			productCatalogPaths: [...catalogPaths],
 			secretValues: [...(options.secretValues ?? [])],
 			extensions: [...NATIVE_SITE_EXTENSIONS],
 			maxFiles: NATIVE_SITE_MAX_FILES,
@@ -640,7 +639,7 @@ export async function collectAndUploadPreviewBuildToEdge(
 			if (res.supported) return;
 			batchEndpointSupported = false;
 		}
-		const blobs = parseStreamedBlobs(rawFramed, batch);
+		const blobs = parseStreamedBlobFrames(rawFramed, batch, true);
 		await uploadQueue([...blobs.entries()].map(([sha256, content]) => ({ sha256, content })));
 	};
 
@@ -746,7 +745,7 @@ export async function collectAndUploadPreviewBuildToEdge(
 					),
 				};
 			}
-			validateStreamedBlobFrames(streamRes.stdout, batch);
+			parseStreamedBlobFrames(streamRes.stdout, batch, false);
 			await awaitInFlightUpload();
 			inFlightUpload = settleUpload(uploadBatchStreamOrFallback(streamRes.stdout, batch));
 		}

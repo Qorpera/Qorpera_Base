@@ -17,22 +17,6 @@ import type { CodeHostJobs } from "./code-host-views.ts";
 import { codeSiteNameValid } from "./code-site.ts";
 import { CodingControlBusy } from "./coding-executor.ts";
 
-/** The change record's files (own code storage, step 2b): the coding executor's side. The kernel keeps a numbered row
- * for every movement of a repository's main, and for every landing that was refused (`qorpera_code_changes`, migration
- * `20260930720000`). Each row has a file, `code/<owner>/<name>/changes/<n>.md`, and the newest hundred are listed in
- * `changes/index.md`, under two lines that say which version of the repository's site is live and which change is ready
- * in What's new (step 4), and while sites have hosts of their own a third, which change's site is being prepared for it
- * (step 5), for 30 days after a restore under one that names the changes it took out of main (step 6),
- * and for 30 days after an import that brought other lines of work under one that counts them. The kernel says which
- * are due and what they hold; this renders them; a code host job writes them:
- *
- *   in the landing's or the undo's own job   `inJob`: what is due is written before the job saves, so the files are
- *                                            there when the agent is woken; `confirm` once the job has saved
- *   otherwise, every minute                  `pass`: each repository with a file due, in a job of its own that yields
- *
- * The row is the truth and nothing waits for its file: a file that could not be written stays due, and the pass tries
- * again, with a pause per repository that the kernel doubles up to ten minutes. */
-
 export const CODE_CHANGE_RPCS = [
 	"qorpera_code_change_files_due",
 	"qorpera_code_change_files",
@@ -40,24 +24,14 @@ export const CODE_CHANGE_RPCS = [
 	"qorpera_code_change_archive",
 ] as const;
 
-/** A record file is at most this long, whatever its row holds. */
 export const CODE_CHANGE_RECORD_BYTES = 24 * 1024;
-/** The paths the kernel is told of one change: at most this many, and at most this much as JSON, so that they fit the
- * row (its `paths` may be 16 KiB as the database measures it). The rest are counted. */
 export const CODE_CHANGE_PATHS = 50;
 export const CODE_CHANGE_PATHS_BYTES = 12_000;
-/** The paths a refusal names for the kernel: its row's `refusal` may be 8 KiB. */
 export const CODE_CHANGE_REFUSAL_PATHS = 20;
 export const CODE_CHANGE_REFUSAL_BYTES = 6000;
-/** The longest path a change's picture may have: an agent names a file in the company folder by a path of at most
- * this many bytes (`qorpera_folder_describe_code_change`, migration `20260930720000`); the record's own copy of a
- * session's picture, `code/<owner>/<name>/changes/<n>.<ext>`, is far shorter. A record shows the path whole: cut, it
- * would name no file. */
 export const CODE_CHANGE_PICTURE_PATH_BYTES = 1024;
-/** A record's `## Checks` is at most this long, from its heading to its last line, whatever its row holds. */
 export const CODE_CHANGE_CHECKS_BYTES = 4096;
 
-/** A repository kept in Qorpera, as the kernel names it for its record's files. */
 export interface CodeChangeTarget {
 	companyId: string;
 	environmentId: string;
@@ -65,23 +39,18 @@ export interface CodeChangeTarget {
 	name: string;
 }
 
-/** The picture of a change, as its row holds it: a file the session committed, with the record's own copy at `at`, or
- * a file in the company folder an agent named later. */
 export type CodeChangePicture =
 	| { source: "commit"; path: string; blob: string; at: string }
 	| { source: "folder"; path: string };
 
-/** One change of `qorpera.code-change-files/v1`: a row of the record, as its file is written from. */
 export interface CodeChangeFile {
 	n: number;
 	version: number;
-	/** `import`: change 1 of a repository brought in with its history (step 6, migration `20260930736000`). */
 	kind: "landing" | "undo" | "restore" | "found" | "import" | "pull" | "push";
 	state: "landed" | "reverted" | "conflict" | "refused" | "lost";
 	how: "fast-forward" | "merged" | null;
 	createdAt: string;
 	title: string;
-	/** The session's folder path, and its turn. */
 	session: string | null;
 	turn: number | null;
 	mainBefore: string | null;
@@ -94,27 +63,15 @@ export interface CodeChangeFile {
 	filesChanged: number | null;
 	paths: CodeChangePath[] | null;
 	pathsMore: number;
-	/** The row has both ends of main and no count of files yet: the job that writes its file finds what differs. */
 	needsDiff: boolean;
 	refusal: { code: string; paths: string[] } | null;
 	undoes: number[] | null;
 	revertedBy: number | null;
 	restoredFrom: string | null;
-	/** How the checks went (step 3, migration `20260930721000`): passed, none (the repository has no checks file), off
-	 * (switched off for the repository), inherited (main's files are exactly those of a change whose checks passed),
-	 * not_run (an undo or a restore without such a change), or null (before step 3, or a movement nobody saw). A state
-	 * this executor does not know reads as null. */
 	checksState: "passed" | "none" | "off" | "inherited" | "not_run" | null;
-	/** The row's `checks` as the kernel sends it, never checked on the way in: a value of a shape its file cannot show
-	 * reads as unknown there, and stops nothing. */
 	checks: unknown;
-	/** For an import's row, where the repository came from as the kernel sends it (the registry's `imported_from`:
-	 * `branch`, the default branch it had there, `commits`, the earlier changes on it, and `lines`, the other lines of
-	 * work that came with it, from migration `20260930741000`), never checked on the way in: a value its file cannot
-	 * show is left out of its words, and stops nothing. */
 	importedFrom?: unknown;
 }
-/** One line of the list. `line` is what a customer will notice, or else the change's title. */
 export interface CodeChangeLine {
 	n: number;
 	createdAt: string;
@@ -132,10 +89,8 @@ const STATES = ["landed", "reverted", "conflict", "refused", "lost"];
 const CHANGES = ["added", "changed", "removed"];
 const CHECKS_STATES = ["passed", "none", "off", "inherited", "not_run"];
 const CHECKS_SCHEMA = "qorpera.code-checks/v1";
-/** A check's name as the checks file has it, and how many checks it has at most (step 3). */
 const CHECK_NAME = /^[a-z0-9][a-z0-9._-]{0,39}$/;
 const CHECKS_MOST = 20;
-/** A check's command is shown cut at this many bytes, or shorter when the checks would not fit their section. */
 const CHECK_RUN_BYTES = 200;
 const encoder = new TextEncoder();
 const bytes = (text: string): number => encoder.encode(text).byteLength;
@@ -147,15 +102,12 @@ const textOrNull = (value: unknown): value is string | null => value === null ||
 const whole = (value: unknown, least = 0): value is number => Number.isSafeInteger(value) && (value as number) >= least;
 const wholeOrNull = (value: unknown, least = 0): value is number | null => value === null || whole(value, least);
 
-/** An error's fixed code: the code host's own, or a message that is one. */
 export function codeChangeErrorCode(error: unknown): string {
 	if ((error instanceof CodeHostJobFailure || error instanceof CodeHostRefusal) && FIXED.test(error.code))
 		return error.code;
 	return error instanceof Error && FIXED.test(error.message) ? error.message : "UNCLASSIFIED";
 }
 
-/** A call's answer, or its signal's reason once that aborts: a call that does not heed its signal cannot hold a code
- * host job past the time the record has, and an answer after that is dropped. */
 export function answeredBefore<T>(call: () => Promise<T>, signal: AbortSignal): Promise<T> {
 	return new Promise<T>((resolve, reject) => {
 		const abort = () => reject(signal.reason);
@@ -171,10 +123,6 @@ export function answeredBefore<T>(call: () => Promise<T>, signal: AbortSignal): 
 	});
 }
 
-// The words ----------------------------------------------------------------------------------------------------------
-
-/** Whether no line of a record holds the character: a control (C0, DEL, C1), a separator that some readers break a
- * line at (LS, PS), or a mark that turns the direction of the text after it around. */
 function unseen(code: number): boolean {
 	return (
 		code < 0x20 ||
@@ -187,7 +135,6 @@ function unseen(code: number): boolean {
 }
 const halfCharacter = (code: number): boolean => code >= 0xd800 && code <= 0xdfff;
 
-/** `text` cut to at most `max` bytes of UTF-8, at a character, with an ellipsis when it was cut. */
 function within(text: string, max: number): string {
 	if (bytes(text) <= max) return text;
 	let kept = "";
@@ -200,7 +147,6 @@ function within(text: string, max: number): string {
 	return `${kept.trimEnd()}…`;
 }
 
-/** Words as one line: every run of white space and of characters no line holds is one space. */
 function oneLine(text: string): string {
 	let line = "";
 	for (const character of text) {
@@ -210,15 +156,10 @@ function oneLine(text: string): string {
 	return line.replace(/\s+/g, " ").trim();
 }
 
-/** One line of somebody's words inside a line of the file's own (a title in the heading, a line of the list): cut to
- * `max` bytes, and every character Markdown reads as more than itself there written with a backslash, so that a reader
- * shows the words and nothing else: no link, picture, code, emphasis or HTML. */
 function words(text: string, max: number): string {
 	return within(oneLine(text), max).replace(/[\\`*_[\]<>&~#|]/g, "\\$&");
 }
 
-/** A path, or a name, as Markdown code: a reader shows its characters as they are, whatever they are. A character no
- * line holds is shown as the replacement character. The code's fence is longer than any run of backticks inside. */
 function code(text: string, max = Number.POSITIVE_INFINITY): string {
 	let shown = "";
 	for (const character of text) {
@@ -228,15 +169,10 @@ function code(text: string, max = Number.POSITIVE_INFINITY): string {
 	shown = within(shown, max);
 	const longest = Math.max(0, ...(shown.match(/`+/g) ?? []).map((run) => run.length));
 	const fence = "`".repeat(longest + 1);
-	// A reader takes one space off each end of code that has one at both: so one is put there for it to take.
 	const pad = shown === "" || /^[ `]|[ `]$/.test(shown) ? " " : "";
 	return `${fence}${pad}${shown}${pad}${fence}`;
 }
 
-/** Somebody's words as a Markdown quote, line by line, so that nothing in them can pass for a line of the file's own:
- * each line begins `> `, whatever it holds (a heading, a code fence that never closes, a list). Line breaks of every
- * kind are line breaks; the characters no line holds are taken out; at most `max` bytes, cut at a line. Null when no
- * words are left. */
 function quoted(text: string, max: number): string | null {
 	let clean = "";
 	for (const character of text.replace(/\r\n?|[\v\f\u0085\u2028\u2029]/g, "\n")) {
@@ -255,7 +191,6 @@ function quoted(text: string, max: number): string | null {
 		const quote = line ? `> ${line}` : ">";
 		const size = bytes(quote) + 1;
 		if (used + size > max) {
-			// The first line alone may be too long: it is cut. Later ones are left out whole.
 			const room = max - used - bytes("> ") - 1;
 			if (!kept.length) kept.push(`> ${within(line, Math.max(room, 4))}`);
 			else kept.push("> …");
@@ -267,8 +202,6 @@ function quoted(text: string, max: number): string | null {
 	return kept.join("\n");
 }
 
-/** A list of paths as code, one a line, as many of the first as fit `max` bytes; then how many more there are
- * (`more` counts the ones the list never held). */
 function pathList(items: readonly { path: string; prefix?: string }[], more: number, max: number): string[] {
 	const lines: string[] = [];
 	let used = 0;
@@ -284,12 +217,10 @@ function pathList(items: readonly { path: string; prefix?: string }[], more: num
 	return lines;
 }
 
-/** A commit's name as it is; anything else that came in its place, as code. */
 function commit(name: string): string {
 	return SHA.test(name) ? name : code(name, 80);
 }
 
-/** A time to the minute, in UTC, and its day. */
 function minute(time: string): string {
 	const at = Date.parse(time);
 	if (!Number.isFinite(at)) return "unknown";
@@ -330,7 +261,6 @@ function kindWords(change: CodeChangeFile): string {
 				: `an undo of changes ${undone[0]} to ${undone.at(-1)}`;
 		}
 		case "restore": {
-			// A stored copy is named by its time: 20261109T021455Z-<main, 12 hex>.
 			const at = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})\d{2}Z-[0-9a-f]{12}$/.exec(change.restoredFrom ?? "");
 			return at
 				? `a restore from the copy of ${at[1]}-${at[2]}-${at[3]} ${at[4]}:${at[5]} UTC`
@@ -347,21 +277,11 @@ function kindWords(change: CodeChangeFile): string {
 	}
 }
 
-/** Where the import keeps the other heads it brought (`code-import.ts`): an agent reads them there, and never changes
- * them. */
 const IMPORTED_HEADS = "refs/qorpera/imported/heads/";
-/** How many other lines of work change 1 names at most, as the look shows them; the rest are counted. */
 const OTHER_LINES_SHOWN = 10;
-/** The longest name of a line of work the look shows (`codeImportShown`): a longer one is not shown, never cut. */
 const OTHER_LINE_NAME_BYTES = 200;
-/** The words of the other lines of work are at most this long, from their first line to their last, whatever the row
- * holds: the lines past it are counted. (The registry keeps at most 2,048 bytes of where the code came from, so they
- * fit for every row the kernel sends.) */
 const OTHER_LINES_BYTES = 4096;
 
-/** A line of work the look shows (`lines.shown`), or undefined when the value is not of its shape. Only what the
- * record says is read: the kernel checked the rest when it took the look. A name that is not shown, or that the record
- * could not show whole as it is (cut, or with a character no line holds), is null: it would name no ref. */
 function otherLineOf(
 	value: unknown,
 ): { name: string | null; ahead: number; behind: number; lastAt: unknown; fits: unknown } | undefined {
@@ -384,12 +304,6 @@ function otherLineOf(
 	};
 }
 
-/** The other lines of work a repository brought in came with (the look's `lines`, as the registry keeps them), as its
- * change 1 names them: each as the ref it is kept under, with what it has that main did not and the other way round,
- * when it last changed, and whether the company folder can hold its files; then how many more, and how one is brought
- * into main. At most ten are named, and at most as many as fit 4 KiB. Read leniently: no lines, none counted or a value
- * not of their shape is no words at all, which is the record as it was before the look measured them; a line not of
- * its shape is counted, not named. */
 function otherLinesWords(lines: unknown): string[] {
 	if (!isRecord(lines) || !whole(lines.count, 1)) return [];
 	const count = lines.count;
@@ -407,7 +321,6 @@ function otherLinesWords(lines: unknown): string[] {
 			return `- ${named}: ${ahead}, ${behind}${at}${fits}`;
 		});
 	const listed = `git for-each-ref ${IMPORTED_HEADS} lists them`;
-	/** The words with the first `named` lines of work named, and the rest counted. */
 	const section = (named: number) => {
 		const more = count - named;
 		return [
@@ -425,9 +338,6 @@ function otherLinesWords(lines: unknown): string[] {
 	return section(fit);
 }
 
-/** What came with a repository brought in, as its change 1 says it: the earlier changes on the default branch it had
- * (a name, as code), and its files; then the other lines of work that came with it, when the kernel names any. What
- * the kernel did not send is left out of the sentence. */
 function broughtInWords(change: CodeChangeFile): string[] {
 	const from = isRecord(change.importedFrom) ? change.importedFrom : {};
 	const { commits, branch } = from;
@@ -450,7 +360,6 @@ const PICTURE_PROBLEMS: Readonly<Record<string, string>> = {
 	not_a_picture: "not a picture",
 	not_shared: "not in the company's shared folders",
 };
-/** A passed run's checks (`qorpera.code-checks/v1`), as much of them as a record shows. */
 interface Passed {
 	how: "fast-forward" | "merged";
 	ms: number;
@@ -463,8 +372,6 @@ const checkNames = (value: unknown): value is string[] =>
 	value.length <= CHECKS_MOST &&
 	value.every((name) => typeof name === "string" && CHECK_NAME.test(name));
 
-/** The checks of a passed run, or undefined when the value is not of their shape. Only what the record shows is read:
- * the kernel checked the rest when it took the report. */
 function passedOf(value: Record<string, unknown>): Passed | undefined {
 	const { how, ms, checks, changed, tries } = value;
 	if (
@@ -492,7 +399,6 @@ function passedOf(value: Record<string, unknown>): Passed | undefined {
 	return { how, ms, checks: checks as Passed["checks"], changed: (changed ?? null) as Passed["changed"], tries };
 }
 
-/** A run's time, in whole minutes and seconds. */
 function runTime(ms: number): string {
 	const seconds = Math.round(ms / 1000);
 	const minutes = Math.floor(seconds / 60);
@@ -500,9 +406,6 @@ function runTime(ms: number): string {
 	return seconds % 60 ? `${minutes} min ${seconds % 60} s` : `${minutes} min`;
 }
 
-/** The section of checks that passed: each check with its time and its command, then what the change changed of the
- * checks. The commands are cut at 200 bytes, all of them shorter when the section would not fit its 4 KiB otherwise,
- * and left out as a last step: every check keeps its name. */
 function passedSection(passed: Passed): string[] {
 	const where = passed.how === "merged" ? "the merge of this change with main" : "what went into main";
 	const again = passed.tries === 2 ? ", and once more, since main moved meanwhile" : "";
@@ -530,8 +433,6 @@ function passedSection(passed: Passed): string[] {
 		const made = section(cap);
 		if (bytes(made.join("\n")) <= CODE_CHANGE_CHECKS_BYTES) return made;
 	}
-	// Names as the checks file allows them, and twenty of each at most: without their commands they always fit (the
-	// test of the most a row can hold says by how much).
 	return section(0);
 }
 
@@ -544,9 +445,6 @@ const UNKNOWN = {
 	],
 };
 
-/** A change's checks: the word of its head line and its section. Null for a landing that never went in. What the
- * record cannot say for sure (a state it does not know, a value not of its state's shape, an undo's state on any other
- * row) reads as unknown: it never stops the file. */
 function checksWords(change: CodeChangeFile): { head: string; section: string[] } | null {
 	if (change.state === "conflict" || change.state === "refused") return null;
 	const value = isRecord(change.checks) && change.checks.schema === CHECKS_SCHEMA ? change.checks : undefined;
@@ -578,7 +476,6 @@ function checksWords(change: CodeChangeFile): { head: string; section: string[] 
 					"not run",
 					"Not run: Qorpera does not check an undo. The next change that goes in is checked with these files.",
 				);
-			// Code brought in: its record's own sentence under the head says so, and it has no section of checks.
 			if (change.kind === "import") return { head: "not run", section: [] };
 			if (change.kind === "pull")
 				return said(
@@ -596,7 +493,6 @@ function checksWords(change: CodeChangeFile): { head: string; section: string[] 
 	}
 }
 
-/** What the words under a change are called: a session's report, or why somebody undid or restored. */
 const SAID: Readonly<Record<CodeChangeFile["kind"], string>> = {
 	landing: "What the session said",
 	undo: "Why it was undone",
@@ -607,13 +503,6 @@ const SAID: Readonly<Record<CodeChangeFile["kind"], string>> = {
 	push: "What was pushed",
 };
 
-/** The record's text for one change of `qorpera.code-change-files/v1`: Markdown, UTF-8, at most 24 KiB. Pure. With
- * `diff`, the files are the ones the job found between the change's two ends of main (a row that had none yet).
- *
- * What a session, an agent or a member wrote never becomes a line of the file's own. Their sentences (what a customer
- * will notice, what the session said, why a change was undone) are quoted line by line. A title is one line with
- * every Markdown character written out. A path, a check's name and its command are code. And no line holds a control
- * character. */
 export function codeChangeRecordText(change: CodeChangeFile, diff?: CodeChangeDiff): string {
 	const filesChanged = diff ? diff.filesChanged : change.filesChanged;
 	const checks = checksWords(change);
@@ -668,9 +557,6 @@ export function codeChangeRecordText(change: CodeChangeFile, diff?: CodeChangeDi
 	];
 	const paths = diff ? diff.paths : change.paths;
 	if (paths !== null) {
-		// The files get what the rest of the record left of its 24 KiB: every part above has a bound of its own (a path
-		// as code may be three times its bytes, when it is all backticks), and together they stay under 22 KiB for
-		// every row the kernel sends (its commits are commits' names, and a row that has checks never has a refusal).
 		const room = CODE_CHANGE_RECORD_BYTES - bytes(sections.join("\n")) - 64;
 		const more = diff ? diff.pathsMore : change.pathsMore;
 		const files = pathList(
@@ -691,36 +577,17 @@ const LISTED: Readonly<Record<CodeChangeFile["state"], string>> = {
 	lost: "lost in a restore",
 };
 
-/** What of a repository's site the list says (own code storage, step 4; migration `20260930729000`): the version that
- * is live, and the change that is ready in What's new; from step 5 (migration `20260930756000`), while sites have hosts
- * of their own, also the change whose site is being prepared for What's new. The kernel sends each in the list's
- * `index`, and it is never checked on the way in: a value of a shape the list cannot show reads as absent there, and
- * stops nothing. A key the kernel does not send (a kernel from before step 4, or a repository that makes no site) is
- * no line; null says that nothing is live yet, or that nothing is ready (and, for `preparing`, is no line either). */
 export interface CodeChangeReleases {
-	/** `{version, kind: "release" | "back", change, since, by, url}`: `by` is the member's name, null once the member
-	 * left; a go-back shows the number of the version it put back. */
 	live?: unknown;
-	/** `{change}`. */
 	ready?: unknown;
-	/** `{change}`: the change due in What's new whose site is not ready yet, between its landing and the upload. */
 	preparing?: unknown;
-	/** `{reason}`: Qorpera took the repository's site down (step 5.1, an operator's takedown); the kernel then sends
-	 * nothing live and no link, and the list says so in place of what is live. */
 	takenDown?: unknown;
 }
 
-/** A time as the kernel sends one (a `timestamptz` in JSON): a day, a time and its offset. */
 const TIME = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?(Z|[+-]\d{2}(:?\d{2})?)$/;
-/** A site's link as `qorpera_site_url` makes one for a site of files: the sites' origin, then the site's name. */
 const SITE_LINK = /^https:\/\/[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?\/[a-z0-9][a-z0-9-]{1,46}[a-z0-9]\/$/;
-/** A site's own host, as `qorpera_site_url` makes its link while sites have hosts of their own (step 5, migration
- * `20260930756000`), by the one host rule (STEP5-BUILD.md): one label before `.qorpera.com`, of runs of a-z and 0-9
- * joined by single hyphens (so never a next host, `<name>--next`), whose name is 3 to 48 long and one a site may have
- * (`codeSiteNameValid`), then `/`. */
 const SITE_HOST_LINK = /^https:\/\/([a-z0-9]+(?:-[a-z0-9]+)*)\.qorpera\.(?:com|site)\/$/;
 
-/** Whether `url` is a site's link as the list shows one: today's form, or a site's own host. */
 function siteLink(url: unknown): url is string {
 	if (typeof url !== "string") return false;
 	if (SITE_LINK.test(url)) return true;
@@ -728,8 +595,6 @@ function siteLink(url: unknown): url is string {
 	return name !== undefined && codeSiteNameValid(name);
 }
 
-/** The line of what is live: undefined when there is none to write. The member's name is their own text: one line of
- * words, "a member" when there is none; a link that is not a site's is left off. */
 function liveLine(live: unknown): string | undefined {
 	if (live === null) return "Live: nothing yet.";
 	if (!isRecord(live)) return undefined;
@@ -749,9 +614,6 @@ function liveLine(live: unknown): string | undefined {
 	return `Live: version ${version}${back ? " again" : ""}, made at change ${change}, since ${minute(since)}; ${name} ${back ? "went back" : "said go"}.${link}`;
 }
 
-/** The line in place of what is live while Qorpera has the site taken down (step 5.1): the words an agent reads when it
- * would publish to such a site, with the operator's reason as one line of words, and no link; undefined when the
- * kernel does not say so. */
 function takenDownLine(takenDown: unknown): string | undefined {
 	if (!isRecord(takenDown) || typeof takenDown.reason !== "string") return undefined;
 	const reason = words(takenDown.reason, 300);
@@ -760,32 +622,20 @@ function takenDownLine(takenDown: unknown): string | undefined {
 		: undefined;
 }
 
-/** The line of what is ready in What's new: undefined when there is none to write. */
 function readyLine(ready: unknown): string | undefined {
 	if (ready === null) return "Ready in What's new: nothing.";
 	return isRecord(ready) && whole(ready.change, 1) ? `Ready in What's new: change ${ready.change}.` : undefined;
 }
 
-/** The line of the change whose site is being prepared for What's new (step 5, while sites have hosts of their own):
- * undefined when nothing is, or the kernel does not say. */
 function preparingLine(preparing: unknown): string | undefined {
 	return isRecord(preparing) && whole(preparing.change, 1)
 		? `Being prepared for What's new: change ${preparing.change} (about a minute).`
 		: undefined;
 }
 
-/** How long after a restore the list opens with the changes it took out of main. */
 const RESTORE_LINE_MS = 30 * 86_400_000;
-/** How many numbers, or runs of numbers, that line names at most: the changes past them are counted. */
 const RESTORE_LINE_PARTS = 10;
 
-/** The line that opens the list for 30 days after a restore, from the lines' own kinds and states: the day of the
- * newest restore, and every change the record holds as lost in a restore (a restore's own row is no change to make
- * again, and is left out). A lost change is always older than the newest restore, and it is not in main whichever
- * restore took it out. Runs of three or more are `a to b`; after ten numbers or runs the rest are counted. Undefined
- * when no restore is among the lines, its time cannot be read, 30 days have passed since, or no change is lost.
- * `lines` are newest first. (The list is written only when the kernel says it is behind: the line goes the first time
- * it is written after the 30 days.) */
 function restoreLine(lines: readonly CodeChangeLine[], now: number): string | undefined {
 	const restore = lines.find((line) => line.kind === "restore");
 	const at = restore ? Date.parse(restore.createdAt) : Number.NaN;
@@ -813,8 +663,6 @@ function restoreLine(lines: readonly CodeChangeLine[], now: number): string | un
 	return `Put back to an earlier copy on ${day(restore.createdAt)}: ${one ? "change" : "changes"} ${list} ${one ? "is" : "are"} no longer in main.`;
 }
 
-/** What the list's head says beside the changes, as the kernel sends it in the list's `index`: what of the site is live
- * and what is ready (step 4), and the repository's import while it is new (step 6, migration `20260930741000`). */
 export interface CodeChangeIndexHead extends CodeChangeReleases {
 	imported?: unknown;
 	total?: number;
@@ -873,13 +721,8 @@ export function codeChangeArchiveText(
 	].join("\n")}\n`;
 }
 
-/** How long after an import the list opens with the other lines of work that came with it. */
 const IMPORTED_LINE_MS = 30 * 86_400_000;
 
-/** The line that opens the list for 30 days after the repository was brought in with other lines of work, in words a
- * member reads too (the record's files are the agents', and members can open them): when, how many lines, how many
- * changes the main version did not have, and where they are named. Undefined when the kernel sent none, or nothing
- * the line can say for sure (a time it cannot read, no line or change counted), or 30 days have passed by `now`. */
 function importedLine(imported: unknown, now: number): string | undefined {
 	if (!isRecord(imported) || !isRecord(imported.lines)) return undefined;
 	const { at } = imported;
@@ -892,11 +735,6 @@ function importedLine(imported: unknown, now: number): string | undefined {
 	return `Brought in on ${day(at as string)} with ${lines} that the main version did not have (${said}): changes/1.md names them.`;
 }
 
-/** The list's text, `changes/index.md`: for 30 days after a restore, the changes it took out of main; for 30 days after
- * the repository was brought in with other lines of work, how many; what of the repository's site is live and what is
- * ready, when the kernel says so; then the newest changes, one line each, newest first, at most a hundred. Pure but for
- * the time it is made at (`now`, the clock's by default). Each line's words (what a customer will notice, or the
- * title) are one line of at most 200 bytes with every Markdown character written out. */
 export function codeChangeIndexText(
 	repository: { owner: string; name: string },
 	lines: readonly CodeChangeLine[],
@@ -930,9 +768,6 @@ export function codeChangeIndexText(
 	].join("\n")}\n`;
 }
 
-// What the kernel is told of paths -----------------------------------------------------------------------------------
-
-/** The first of `paths` that fit: at most `count` of them, and at most `maximum` bytes as JSON. */
 function fitting<T>(paths: readonly T[], count: number, maximum: number): T[] {
 	const kept: T[] = [];
 	let used = 2;
@@ -945,8 +780,6 @@ function fitting<T>(paths: readonly T[], count: number, maximum: number): T[] {
 	return kept;
 }
 
-/** What differs, as the kernel takes it into a change's row: the first paths that fit the row, and the count of the
- * rest. */
 export function codeChangeDiffReported(diff: CodeChangeDiff): CodeChangeDiff {
 	const paths = fitting(diff.paths, CODE_CHANGE_PATHS, CODE_CHANGE_PATHS_BYTES).map((entry) => ({
 		path: entry.path,
@@ -959,12 +792,10 @@ export function codeChangeDiffReported(diff: CodeChangeDiff): CodeChangeDiff {
 	};
 }
 
-/** The paths a refusal named, as the kernel takes them into the row. */
 export function codeChangeRefusalPaths(paths: readonly string[]): string[] {
 	return fitting(paths, CODE_CHANGE_REFUSAL_PATHS, CODE_CHANGE_REFUSAL_BYTES);
 }
 
-/** What a job found between two commits, as it promises it, or undefined. */
 export function codeChangeDiffOf(value: unknown): CodeChangeDiff | undefined {
 	if (
 		!isRecord(value) ||
@@ -979,8 +810,6 @@ export function codeChangeDiffOf(value: unknown): CodeChangeDiff | undefined {
 	return { filesChanged: value.filesChanged, paths: value.paths as CodeChangePath[], pathsMore: value.pathsMore };
 }
 
-// The kernel's answers -----------------------------------------------------------------------------------------------
-
 function targetOf(value: unknown): CodeChangeTarget {
 	const { companyId, environmentId, owner, name } = isRecord(value) ? value : {};
 	if (!isUuid(companyId) || !isUuid(environmentId)) throw new Error("CODE_CHANGE_FILES_UNCONFIRMED");
@@ -992,7 +821,6 @@ function pictureOf(value: unknown, at: string): CodeChangePicture | null {
 	if (value === null) return null;
 	if (isRecord(value) && typeof value.path === "string") {
 		if (value.source === "folder") return { source: "folder", path: value.path };
-		// The record's own copy goes where the row says, and that is this change's place and no other.
 		if (
 			value.source === "commit" &&
 			typeof value.blob === "string" &&
@@ -1068,12 +896,10 @@ function changeOf(value: unknown, target: CodeChangeTarget): CodeChangeFile {
 		undoes: row.undoes as number[] | null,
 		revertedBy: row.revertedBy,
 		restoredFrom: row.restoredFrom as string | null,
-		// Read leniently (a kernel from before step 3 sends neither): what the file cannot show reads as unknown there.
 		checksState: CHECKS_STATES.includes(row.checksState as string)
 			? (row.checksState as CodeChangeFile["checksState"])
 			: null,
 		checks: row.checks ?? null,
-		// Read leniently too (only an import's row has it, and a kernel from before step 6 sends none).
 		importedFrom: row.importedFrom ?? null,
 	};
 }
@@ -1091,8 +917,6 @@ function lineOf(value: unknown): CodeChangeLine {
 	return { n, createdAt, state: state as CodeChangeLine["state"], kind: kind as CodeChangeLine["kind"], line };
 }
 
-/** The answer of `qorpera_code_change_files` for `target`, checked field by field: at most `limit` changes, and the
- * list when it is due. */
 function filesOf(
 	answer: unknown,
 	target: CodeChangeTarget,
@@ -1150,38 +974,23 @@ function archiveLinesOf(answer: unknown, target: CodeChangeTarget): CodeChangeLi
 	return answer.lines.map(lineOf);
 }
 
-// The writer ---------------------------------------------------------------------------------------------------------
-
 export interface CodeChangeRecordsOptions {
 	control: { call(method: string, args: Record<string, unknown>, signal: AbortSignal): Promise<unknown> };
-	/** The executor's code host jobs, with the `yields` option. */
 	hosts: Pick<CodeHostJobs, "run">;
-	/** `writeCodeChangeRecords` of `code-host-jobs.ts`, as it is. */
 	write: typeof writeCodeChangeRecords;
 	listArchives?: (job: CodeHostJob, repository: CloudCodingRepository) => Promise<ReadonlySet<string>>;
 	owner: string;
 	machineIdSha256: string;
-	/** The log lines `code-change` and `code-change-error` (whose `error` is the error itself, for the log to redact). */
 	report?: (event: Record<string, unknown>) => void;
-	/** How many due repositories one pass takes, 1 to 50. Default 20. */
 	limit?: number;
-	/** How many changes one job writes, 1 to 20. Default 20. */
 	changes?: number;
-	/** The clock the list's line about a restore is read by. */
 	now?: () => number;
 }
 
-/** Whether the job that writes a change's file is to find what differs between its two ends of main first. Never for a
- * row a restore went back past, nor for a restore's own row: the repository may no longer hold one of its ends, and
- * the job leaves a record unwritten whose commits are gone. Nor for an import's: no main was there before it. (The
- * kernel says the same; this holds without it.) */
 function diffDue(change: CodeChangeFile): boolean {
 	return change.needsDiff && change.state !== "lost" && change.kind !== "restore" && change.kind !== "import";
 }
 
-/** What one job wrote, for the kernel to be told once the job has saved. `leftOut`: a record the job was handed and
- * did not write, which stays due; the kernel is told of it as a problem, so that it waits before it names the
- * repository again. */
 interface Written {
 	changes: { n: number; version: number; diff?: CodeChangeDiff }[];
 	indexVersion: number | null;
@@ -1189,10 +998,7 @@ interface Written {
 	hasMore: boolean;
 	immutableArchives: string[];
 }
-/** The problem the kernel is told for a record a job left out. */
 const LEFT_OUT = "CODE_CHANGE_RECORD_LEFT_OUT";
-/** What one call tells the kernel of written rows, at most: the executor's control sends no request over 128 KiB, and
- * twenty rows with a found diff each can be twice that. */
 const WRITTEN_BYTES = 64 * 1024;
 
 export class CodeChangeRecords {
@@ -1232,12 +1038,11 @@ export class CodeChangeRecords {
 		this.#owner = options.owner;
 		this.#machineIdSha256 = options.machineIdSha256;
 		const report = options.report;
-		// The log must never change what happens: a reporter that throws is not heard.
 		this.#report = (event) => {
 			try {
 				report?.(event);
 			} catch {
-				/* not heard */
+				return;
 			}
 		};
 		this.#limit = limit;
@@ -1245,14 +1050,9 @@ export class CodeChangeRecords {
 		this.#now = options.now ?? Date.now;
 	}
 
-	/** Inside a job of the repository's company, which holds that company's line: the files that are due are written,
-	 * under `signal` (the time the job gives its record). Answers what to call once the job has saved: it tells the
-	 * kernel which files are written. Neither ever rejects: what failed is reported (`code-change-error`) and the files
-	 * stay due, for the pass. A job that fails afterwards saved nothing, and its caller then leaves the answer alone. */
 	async inJob(job: CodeHostJob, target: CodeChangeTarget, signal: AbortSignal): Promise<() => Promise<void>> {
 		let written: Written | undefined;
 		try {
-			// One read: a job that holds a company's line does not wait for a second.
 			written = await answeredBefore(() => this.#writeDue(job, target, signal, [this.#changes]), signal);
 		} catch (error) {
 			this.#report({ event: "code-change-error", step: "files", where: "job", ...named(target), error });
@@ -1329,14 +1129,12 @@ export class CodeChangeRecords {
 			try {
 				due.push(targetOf(entry));
 			} catch {
-				// One entry that names no repository kept here does not hold up the others.
 				this.#report({ event: "code-change-error", step: "due", error: new Error("CODE_CHANGE_DUE_UNCONFIRMED") });
 			}
 		}
 		return due;
 	}
 
-	/** One repository's due files, in a job of its own that yields. */
 	async #repository(
 		target: CodeChangeTarget,
 		signal: AbortSignal,
@@ -1514,9 +1312,6 @@ export class CodeChangeRecords {
 		return { files, immutableKeys, moreArchives, incomplete };
 	}
 
-	/** Inside a job: asks what is due, renders it and has the code host write it. Answers what was written, or undefined
-	 * when nothing was due. `limits`: how many changes to ask for, and then for how many when that answer could not be
-	 * read. */
 	async #writeDue(
 		job: CodeHostJob,
 		target: CodeChangeTarget,
@@ -1542,7 +1337,6 @@ export class CodeChangeRecords {
 				);
 				break;
 			} catch (error) {
-				// Only an answer that did not come is asked for again: not one the kernel rolled back, nor at the end.
 				if (signal.aborted || error instanceof CodingControlBusy || at === limits.length - 1 || limit <= 1)
 					throw error;
 			}
@@ -1555,12 +1349,10 @@ export class CodeChangeRecords {
 			name: target.name,
 			baseBranch: "main",
 		});
-		// The record's own copy of the picture a session committed, from git.
 		const copy = (change: CodeChangeFile) =>
 			change.picture?.source === "commit" ? { picture: { blob: change.picture.blob, to: change.picture.at } } : {};
 		const records = due.changes.map(
 			(change): CodeChangeRecordFile =>
-				// A row that has both ends of main and no files yet: the job finds what differs, and the text is made with it.
 				diffDue(change) && change.mainBefore !== null && change.mainAfter !== null
 					? {
 							n: change.n,
@@ -1667,7 +1459,6 @@ export class CodeChangeRecords {
 		return true;
 	}
 
-	/** One `qorpera_code_change_files_written`, asked `tries` times while no answer comes. */
 	async #told(
 		target: CodeChangeTarget,
 		written: Record<string, unknown>,
@@ -1691,8 +1482,6 @@ export class CodeChangeRecords {
 				);
 				if (isRecord(answer) && answer.schema === "qorpera.code-change-files-written/v1") {
 					if (answer.state === "recorded") return true;
-					// This executor does not hold the company any more, or nobody registered the repository: nothing was
-					// recorded, and asking again would change nothing.
 					if (answer.state === "lost") {
 						failure = new Error("CODE_CHANGE_WRITTEN_LOST");
 						break;

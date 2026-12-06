@@ -1,31 +1,3 @@
-/** Agent memory (runtime Step 6): the agent's own notebook, in the Grok Bot
- * shape so a Grok Bot's export drops straight in. Memory is separate from the
- * transcript and from the company's own records: it is the agent's durable
- * working notes, never a second copy of the Company File. Three tiers, two tools:
- *
- * - profile: enduring identity and preferences; always composed whole; kept small.
- * - log (default): dated decisions and history, one file per month; the recent
- *   slice is composed, the rest is reachable with recall_memory.
- * - note: short-lived facts; stored as tagged log lines that fade out of the
- *   composed slice after NOTE_FADE_DAYS and are not part of a portable export.
- *
- * On disk (Company File): <agent folder>/memory/profile.md and
- * <agent folder>/memory/log/YYYY-MM.md, one fact per line as
- * "- (YYYY-MM-DD) <fact>", a note as "- (YYYY-MM-DD) [note] <fact>". The files
- * are ordinary versioned Company File objects: writes and forgets go through the
- * folder core's commits (CloudFolderNotebooks) with the exact expected version (no silent
- * last-writer-wins), and history stays in the revision ledger.
- *
- * A fact is one fact wherever it sits: a write that is already recorded
- * anywhere in the notebook is a duplicate, and forget removes every current
- * copy. Recall and forget read the profile and every monthly file; a notebook
- * has no search horizon.
- *
- * Company first: a notebook is company state, owned by the company like the
- * rest of the agent's folder. There is no per-member memory; what an agent
- * learns about a member is a fact in its own notebook. The tools only ever
- * address the executing agent's own notebook. The agent's folder is
- * cloudAgentFolder's: QorperaOS/agents/<handle>. */
 import { createHash } from "node:crypto";
 import {
 	type CloudAgentFolderPlace,
@@ -42,19 +14,20 @@ import {
 import { CloudCompanyPathVersionChanged } from "./cloud-company-path-refusal.ts";
 import type { CloudFolderNotebookGateway } from "./cloud-folder-notebooks.ts";
 import type { CloudNativeToolIdentity } from "./cloud-native-tool-authority.ts";
-import { type CloudNativeTool, type CloudToolContext, cloudToolJsonText } from "./cloud-native-tool-boundary.ts";
+import {
+	type CloudNativeTool,
+	CloudToolArgumentRefusal,
+	type CloudToolContext,
+	cloudToolJsonText,
+} from "./cloud-native-tool-boundary.ts";
 import { CloudRuntimeDiagnosticError, type CloudRuntimeToolOperation } from "./cloud-runtime-observability.ts";
 
 export const CLOUD_MEMORY_SCHEMA = "qorpera.agent-memory/v1" as const;
 export const CLOUD_MEMORY_TIERS = ["profile", "log", "note"] as const;
 export type CloudMemoryTier = (typeof CLOUD_MEMORY_TIERS)[number];
-/** A fact is one self-contained line. */
 const MAX_FACT_BYTES = 2048;
-/** A notebook file is rewritten whole; keep it inside the gateway's text write bound. */
 const MAX_FILE_BYTES = 28 * 1024;
-/** The profile is composed whole into every turn, so a write keeps it small. */
 const MAX_PROFILE_BYTES = 6 * 1024;
-/** Composed log slice budgets (contract 9.1: deterministic budgets). */
 const COMPOSED_LOG_BYTES = 8192;
 const COMPOSED_LOG_FACTS = 40;
 const COMPOSED_LOG_MONTHS = 2;
@@ -62,10 +35,9 @@ const NOTE_FADE_DAYS = 7;
 const RECALL_DEFAULT_LIMIT = 20;
 const RECALL_MAX_LIMIT = 50;
 const DISTINCTIVE_WORD_CHARS = 4;
-/** Fresh re-reads when another writer changed a notebook file first. */
 const CONFLICT_ATTEMPTS = 3;
-/** Notebook files read at once; a search reads every month, so read them side by side. */
 const READ_CONCURRENCY = 8;
+const MAX_LOG_CACHE_ENTRIES = 64;
 const LINE = /^- \((\d{4}-\d{2}-\d{2})\) (.+)$/;
 const LOG_FILE = /^\d{4}-\d{2}\.md$/;
 const NOTE_TAG = "[note] ";
@@ -78,9 +50,6 @@ export interface CloudMemoryFact {
 
 interface NotebookFile {
 	readonly path: string;
-	/** absent keeps the version a deletion left (null if it never existed): recreating the
-	 * file must name it. unreadable is a file that is not notebook text (too large, not UTF-8, or a link, never
-	 * followed). */
 	readonly state: "file" | "absent" | "unreadable";
 	readonly version: string | null;
 	readonly lines: string[];
@@ -90,21 +59,17 @@ export interface CloudAgentMemoryBlock {
 	schema: typeof CLOUD_MEMORY_SCHEMA;
 	trust: "own_notebook_not_authority";
 	available: boolean;
-	/** Only when available is false: a safe error category, never provider text. */
 	reason?: string;
 	tools: readonly ["update_memory", "recall_memory"];
-	/** The whole profile, every fact of it (contract 15.1). */
 	profile: { path: string; version: string | null; facts: CloudMemoryFact[] };
 	recentLog: {
 		files: { path: string; version: string }[];
 		facts: CloudMemoryFact[];
 		moreFacts: number;
-		/** Recent months that are not notebook text: skipped, and named. */
 		unreadable?: string[];
 	};
 }
 
-/** The composed shape when the notebook could not be read; the run still starts. */
 export function unavailableCloudAgentMemory(reason: string): CloudAgentMemoryBlock {
 	return {
 		schema: CLOUD_MEMORY_SCHEMA,
@@ -117,7 +82,6 @@ export function unavailableCloudAgentMemory(reason: string): CloudAgentMemoryBlo
 	};
 }
 
-/** The notebook in an agent's folder (cloudAgentFolder). */
 export function cloudMemoryPaths(agentFolder: string): { root: string; profile: string; log: string } {
 	if (!isCloudAgentFolder(agentFolder)) throw new Error("Invalid memory owner");
 	const root = `${agentFolder}/memory`;
@@ -132,7 +96,6 @@ function isoDate(at: Date): string {
 	return at.toISOString().slice(0, 10);
 }
 
-/** One recorded fact: the tag decides the tier, the line's date is its own. */
 function parseLine(line: string, tier: "profile" | "log"): CloudMemoryFact | null {
 	const match = LINE.exec(line);
 	if (!match) return null;
@@ -155,7 +118,6 @@ function normalize(text: string): string {
 	return text.trim().replace(/\s+/g, " ").toLowerCase();
 }
 
-/** One fact is one fact: its text without a note tag, case and spacing aside. Write dedupe and forget share this. */
 function factIdentity(text: string): string {
 	const trimmed = text.trim();
 	return normalize(trimmed.startsWith(NOTE_TAG) ? trimmed.slice(NOTE_TAG.length) : trimmed);
@@ -169,7 +131,9 @@ function factText(value: unknown, label: string): string {
 		Buffer.byteLength(value.trim()) > MAX_FACT_BYTES ||
 		Buffer.from(value).toString("utf8") !== value
 	)
-		throw new Error(`Invalid memory ${label}`);
+		throw new CloudToolArgumentRefusal(
+			`${label} must be one non-empty line of valid UTF-8 text of at most ${MAX_FACT_BYTES} bytes`,
+		);
 	return value.trim().replace(/\s+/g, " ");
 }
 
@@ -183,7 +147,6 @@ async function readFile(gateway: CloudFolderNotebookGateway, path: string, signa
 	try {
 		found = await gateway.readTrusted(path, signal);
 	} catch (error) {
-		// Intact bytes that are not notebook text: a gap in the notebook, not a failed read.
 		if (error instanceof CloudCompanyPathNotText) return { path, state: "unreadable", version: null, lines: [] };
 		throw error;
 	}
@@ -197,33 +160,44 @@ async function readFile(gateway: CloudFolderNotebookGateway, path: string, signa
 	};
 }
 
-/** Every monthly log file, newest first. The gateway pages the listing to its end,
- * and an absent log folder lists empty. A failed listing is a failure, never an
- * empty notebook: a search that could not read must not answer "not found". */
-async function logFiles(gateway: CloudFolderNotebookGateway, log: string, signal: AbortSignal): Promise<string[]> {
+async function logFiles(
+	gateway: CloudFolderNotebookGateway,
+	log: string,
+	signal: AbortSignal,
+): Promise<{ readonly path: string; readonly version: string }[]> {
 	return (await gateway.listTrusted(log, signal))
 		.filter((item) => item.kind === "file" && LOG_FILE.test(item.path.slice(log.length + 1)))
-		.map((item) => item.path)
-		.sort()
-		.reverse();
+		.map((item) => ({ path: item.path, version: item.version }))
+		.sort((a, b) => (a.path < b.path ? 1 : a.path > b.path ? -1 : 0));
 }
 
 interface Notebook {
 	readonly profile: NotebookFile;
-	/** Every monthly log file, newest first. */
 	readonly logs: readonly NotebookFile[];
 }
 
-/** The whole notebook as it is now, for dedupe, forget and recall. */
 async function readNotebook(
 	gateway: CloudFolderNotebookGateway,
 	paths: { profile: string; log: string },
 	signal: AbortSignal,
+	logCache?: Map<string, NotebookFile>,
 ): Promise<Notebook> {
 	const listed = await logFiles(gateway, paths.log, signal);
 	const logs: NotebookFile[] = new Array(listed.length);
+	const toRead: { readonly index: number; readonly path: string; readonly version: string }[] = [];
+	for (let index = 0; index < listed.length; index++) {
+		const item = listed[index]!;
+		const cacheKey = `${item.path}\n${item.version}`;
+		const cached = logCache?.get(cacheKey);
+		if (cached !== undefined) {
+			logCache?.delete(cacheKey);
+			logCache?.set(cacheKey, cached);
+			logs[index] = cached;
+		} else {
+			toRead.push({ index, path: item.path, version: item.version });
+		}
+	}
 	let next = 0;
-	// After one failure the answer is already a failure: stop reading the rest.
 	const stop = new AbortController();
 	const [profile] = await withAbortScopes([signal, stop.signal], (readSignal) =>
 		Promise.all([
@@ -231,11 +205,20 @@ async function readNotebook(
 				stop.abort(error);
 				throw error;
 			}),
-			...Array.from({ length: Math.min(READ_CONCURRENCY, listed.length) }, async () => {
-				while (!readSignal.aborted && next < listed.length) {
-					const index = next++;
+			...Array.from({ length: Math.min(READ_CONCURRENCY, toRead.length) }, async () => {
+				while (!readSignal.aborted && next < toRead.length) {
+					const item = toRead[next++]!;
 					try {
-						logs[index] = await readFile(gateway, listed[index], readSignal);
+						const loaded = await readFile(gateway, item.path, readSignal);
+						logs[item.index] = loaded;
+						if (logCache && (loaded.state === "file" || loaded.state === "unreadable")) {
+							const versionKey = `${item.path}\n${loaded.version ?? item.version}`;
+							if (logCache.size >= MAX_LOG_CACHE_ENTRIES) {
+								const oldest = logCache.keys().next().value;
+								if (oldest !== undefined) logCache.delete(oldest);
+							}
+							logCache.set(versionKey, loaded);
+						}
 					} catch (error) {
 						stop.abort(error);
 						throw error;
@@ -247,7 +230,6 @@ async function readNotebook(
 	return { profile, logs };
 }
 
-/** The notebook's readable files with the tier their lines are read as: the profile, then each month, newest first. */
 function notebookFiles(notebook: Notebook): { file: NotebookFile; tier: "profile" | "log" }[] {
 	return [
 		{ file: notebook.profile, tier: "profile" as const },
@@ -255,13 +237,10 @@ function notebookFiles(notebook: Notebook): { file: NotebookFile; tier: "profile
 	].filter(({ file }) => file.state === "file");
 }
 
-/** How far back a search read: every monthly file there is, so nothing older was skipped.
- * Files that are not notebook text are named, because a copy of a fact could sit in one. */
 function searched(notebook: Notebook): { [key: string]: JsonValue } {
 	const unreadable = [notebook.profile, ...notebook.logs]
 		.filter((file) => file.state === "unreadable")
 		.map((file) => file.path);
-	// A month deleted between the listing and its read is not a month that was read.
 	const months = notebook.logs.filter((file) => file.state !== "absent");
 	return {
 		logMonths: months.length,
@@ -282,12 +261,6 @@ function budget<T>(items: T[], size: (item: T) => number, maxBytes: number, maxC
 	return kept;
 }
 
-/** Contract 9.1: the composed working set over the agent's own notebook. The
- * whole profile is always present (a write keeps it within MAX_PROFILE_BYTES,
- * and the turn context has room for any notebook file); the log slice is the
- * newest facts of the current and previous month with faded notes removed.
- * Reads use the trusted lane, so this runs before the first acknowledgement
- * and spends no read budget. */
 export async function composeCloudAgentMemory(
 	gateway: CloudFolderNotebookGateway,
 	agentFolder: string,
@@ -307,33 +280,41 @@ export async function composeCloudAgentMemory(
 	for (let back = 0; back < COMPOSED_LOG_MONTHS; back++) {
 		months.push(cloudMemoryLogPath(agentFolder, new Date(Date.UTC(at.getUTCFullYear(), at.getUTCMonth() - back, 1))));
 	}
-	// The files are independent: read them together, compose them in the same order.
-	const reads = [paths.profile, ...months].map((path) => readFile(gateway, path, signal));
-	for (const read of reads) read.catch(() => undefined);
-	// The whole profile or none: an unreadable one degrades the block to unavailable.
-	const profile = await reads[0];
-	if (profile.state === "unreadable")
-		throw new CloudRuntimeDiagnosticError("invalid_response", "Memory profile is not notebook text");
-	block.profile.version = profile.state === "file" ? profile.version : null;
-	block.profile.facts = facts(profile, "profile");
-	// Newest last in a file; compose the newest first, current month first.
-	const newest: CloudMemoryFact[] = [];
-	for (const [index, path] of months.entries()) {
-		const file = await reads[index + 1];
-		if (file.state === "unreadable") block.recentLog.unreadable = [...(block.recentLog.unreadable ?? []), path];
-		if (file.state !== "file") continue;
-		block.recentLog.files.push({ path, version: file.version! });
-		newest.push(...facts(file, "log").reverse());
-	}
-	const fresh = newest.filter((fact) => fact.tier !== "note" || ageDays(fact.date, at) <= NOTE_FADE_DAYS);
-	block.recentLog.facts = budget(
-		fresh,
-		(fact) => Buffer.byteLength(fact.fact) + 24,
-		COMPOSED_LOG_BYTES,
-		COMPOSED_LOG_FACTS,
-	);
-	block.recentLog.moreFacts = fresh.length - block.recentLog.facts.length;
-	return block;
+	const stop = new AbortController();
+	return await withAbortScopes([signal, stop.signal], async (readSignal) => {
+		const reads = [paths.profile, ...months].map((path) =>
+			readFile(gateway, path, readSignal).catch((error) => {
+				stop.abort(error);
+				throw error;
+			}),
+		);
+		for (const read of reads) read.catch(() => undefined);
+		const profile = await reads[0]!;
+		if (profile.state === "unreadable") {
+			const error = new CloudRuntimeDiagnosticError("invalid_response", "Memory profile is not notebook text");
+			stop.abort(error);
+			throw error;
+		}
+		block.profile.version = profile.state === "file" ? profile.version : null;
+		block.profile.facts = facts(profile, "profile");
+		const newest: CloudMemoryFact[] = [];
+		for (const [index, path] of months.entries()) {
+			const file = await reads[index + 1]!;
+			if (file.state === "unreadable") block.recentLog.unreadable = [...(block.recentLog.unreadable ?? []), path];
+			if (file.state !== "file") continue;
+			block.recentLog.files.push({ path, version: file.version! });
+			newest.push(...facts(file, "log").reverse());
+		}
+		const fresh = newest.filter((fact) => fact.tier !== "note" || ageDays(fact.date, at) <= NOTE_FADE_DAYS);
+		block.recentLog.facts = budget(
+			fresh,
+			(fact) => Buffer.byteLength(fact.fact) + 24,
+			COMPOSED_LOG_BYTES,
+			COMPOSED_LOG_FACTS,
+		);
+		block.recentLog.moreFacts = fresh.length - block.recentLog.facts.length;
+		return block;
+	});
 }
 
 export const CLOUD_UPDATE_MEMORY_DESCRIPTION = [
@@ -347,14 +328,10 @@ export const CLOUD_RECALL_MEMORY_DESCRIPTION = [
 	"Search your whole notebook, the profile and every monthly log, for facts that are not in the composed profile and recent log. query ranks facts by the distinctive words they share with it, falling back to a case-insensitive substring match. searched says how many months were read and the oldest one; each fact comes with its date and tier.",
 ].join("\n");
 
-/** A definite refusal of this change: another writer got there first and nothing of it was written. */
 function conflicted(error: unknown): boolean {
 	return error instanceof CloudCompanyPathVersionChanged || error instanceof CloudCompanyHeadConflict;
 }
 
-/** Runs a change from a fresh read, again after each definite conflict. Null
- * when every attempt lost the race, so this change wrote nothing. Any other
- * error, including an unknown outcome, is never retried here. Skills share it. */
 export async function retryingCloudCompanyChange<T>(
 	change: (attempt: number) => Promise<T>,
 	signal: AbortSignal,
@@ -370,11 +347,6 @@ export async function retryingCloudCompanyChange<T>(
 	}
 }
 
-/** The gateway never invents parent folders (the todo publication does the same): this creates each
- * missing folder on the way to path, naming the version a deleted folder left. A folder another run
- * created meanwhile refuses this mkdir as a version change and is simply there on the re-read. The
- * operation key is `<keyPrefix>-folder-<digest of folder and version>`. Returns the receipt of a
- * folder a member must approve first (a protected path proposes), else null. Skills share it. */
 export async function ensureCloudCompanyFolders(
 	gateway: CloudFolderNotebookGateway,
 	path: string,
@@ -402,7 +374,6 @@ export async function ensureCloudCompanyFolders(
 					context.signal,
 					context.observation,
 				);
-				// A protected folder is proposed, not created: nothing can land inside it yet.
 				if (result.state === "proposed") return result;
 				break;
 			} catch (error) {
@@ -413,8 +384,6 @@ export async function ensureCloudCompanyFolders(
 	return null;
 }
 
-/** The cloud derives the owner from the run: a notebook is always the executing agent's own, in
- * its folder as the company keeps it (place, from the run's context). */
 export function cloudMemoryTools(
 	gateway: CloudFolderNotebookGateway,
 	identity: CloudNativeToolIdentity,
@@ -424,6 +393,7 @@ export function cloudMemoryTools(
 	const expected = Object.freeze({ ...identity });
 	const agentFolder = cloudAgentFolder(expected.companyId, expected.staffAgentId, place);
 	const paths = cloudMemoryPaths(agentFolder);
+	const logCache = new Map<string, NotebookFile>();
 	const assertContext = (context: CloudToolContext) => {
 		if (
 			context.runId !== expected.runId ||
@@ -467,12 +437,14 @@ export function cloudMemoryTools(
 				Array.isArray(value) ||
 				Object.keys(value).some((key) => !["action", "fact", "tier"].includes(key))
 			)
-				throw new Error("Invalid memory request");
+				throw new CloudToolArgumentRefusal("update_memory takes action, fact, and optional tier only");
 			const a = value as Record<string, unknown>;
-			if (a.action !== "write" && a.action !== "forget") throw new Error("Invalid memory action");
+			if (a.action !== "write" && a.action !== "forget")
+				throw new CloudToolArgumentRefusal("action must be write or forget");
 			if (a.tier !== undefined && !CLOUD_MEMORY_TIERS.includes(a.tier as CloudMemoryTier))
-				throw new Error("Invalid memory tier");
-			if (a.action === "forget" && a.tier !== undefined) throw new Error("Forget names the fact, not a tier");
+				throw new CloudToolArgumentRefusal(`tier must be one of ${CLOUD_MEMORY_TIERS.join(", ")}`);
+			if (a.action === "forget" && a.tier !== undefined)
+				throw new CloudToolArgumentRefusal("forget names the fact without a tier");
 			return {
 				action: a.action,
 				fact: factText(a.fact, "fact"),
@@ -498,8 +470,7 @@ export function cloudMemoryTools(
 				const line = renderLine(request.fact, tier, at);
 				const key = factIdentity(request.fact);
 				const written = await retryingCloudCompanyChange(async () => {
-					const notebook = await readNotebook(gateway, paths, context.signal);
-					// A file that is not notebook text is skipped here: at worst this writes a second copy.
+					const notebook = await readNotebook(gateway, paths, context.signal, logCache);
 					for (const { file, tier: kind } of notebookFiles(notebook))
 						for (const fact of facts(file, kind))
 							if (factIdentity(fact.fact) === key)
@@ -509,7 +480,6 @@ export function cloudMemoryTools(
 							? notebook.profile
 							: (notebook.logs.find((file) => file.path === path) ??
 								(await readFile(gateway, path, context.signal)));
-					// The month may have appeared after the listing: check it too before appending.
 					const copy = facts(current, tier === "profile" ? "profile" : "log").find(
 						(fact) => factIdentity(fact.fact) === key,
 					);
@@ -534,7 +504,18 @@ export function cloudMemoryTools(
 									? "Your profile is full; keep it small: forget stale profile facts first."
 									: "This month's log file is full; forget stale facts first.",
 						});
-					if (current.state === "absent") await ensureCloudCompanyFolders(gateway, path, context, "memory");
+					if (current.state === "absent") {
+						const proposed = await ensureCloudCompanyFolders(gateway, path, context, "memory");
+						if (proposed)
+							return reply({
+								state: proposed.state,
+								tier,
+								path,
+								date: isoDate(at),
+								version: proposed.version,
+								receiptId: proposed.receiptId,
+							});
+					}
 					const result = await gateway.mutate(
 						"write",
 						{
@@ -566,13 +547,12 @@ export function cloudMemoryTools(
 					})
 				);
 			}
-			// Forget matches the same fact identity a write deduplicates on.
 			const key = factIdentity(request.fact);
 			const hit = (line: string, tier: "profile" | "log") => {
 				const fact = parseLine(line, tier);
 				return !!fact && factIdentity(fact.fact) === key;
 			};
-			const notebook = await readNotebook(gateway, paths, context.signal);
+			const notebook = await readNotebook(gateway, paths, context.signal, logCache);
 			const changes: { [key: string]: JsonValue }[] = [];
 			let removed = 0;
 			let unsaved = 0;
@@ -582,7 +562,6 @@ export function cloudMemoryTools(
 					const current = attempt === 1 ? file : await readFile(gateway, file.path, context.signal);
 					const kept = current.lines.filter((line) => !hit(line, tier));
 					const count = current.lines.length - kept.length;
-					// Another writer may have removed it meanwhile: nothing left to forget here.
 					if (current.state !== "file" || !count) return { count: 0, result: null };
 					const result = await gateway.mutate(
 						"write",
@@ -619,7 +598,6 @@ export function cloudMemoryTools(
 					searched: searched(notebook),
 					hint: "Some copies are still there because your notebook kept changing. Call forget again for the rest.",
 				});
-			// A file that is not notebook text may hold a copy: never claim every copy is gone.
 			if ([notebook.profile, ...notebook.logs].some((file) => file.state === "unreadable"))
 				return reply({
 					state: "partial",
@@ -663,15 +641,15 @@ export function cloudMemoryTools(
 				Array.isArray(value) ||
 				Object.keys(value).some((key) => !["query", "limit"].includes(key))
 			)
-				throw new Error("Invalid recall request");
+				throw new CloudToolArgumentRefusal("recall_memory takes query and optional limit only");
 			const a = value as Record<string, unknown>;
 			const query = factText(a.query, "query");
-			if (Buffer.byteLength(query) > 512) throw new Error("Invalid memory query");
+			if (Buffer.byteLength(query) > 512) throw new CloudToolArgumentRefusal("query must be at most 512 bytes");
 			if (
 				a.limit !== undefined &&
 				(!Number.isSafeInteger(a.limit) || (a.limit as number) < 1 || (a.limit as number) > RECALL_MAX_LIMIT)
 			)
-				throw new Error("Invalid memory limit");
+				throw new CloudToolArgumentRefusal(`limit must be an integer from 1 to ${RECALL_MAX_LIMIT}`);
 			return {
 				query,
 				limit: (a.limit as number | undefined) ?? RECALL_DEFAULT_LIMIT,
@@ -680,14 +658,11 @@ export function cloudMemoryTools(
 		async execute(value, context) {
 			assertContext(context);
 			const request = value as { query: string; limit: number };
-			// The trusted reads record their own provenance; the model sees facts only, as a Grok Bot does.
-			const notebook = await readNotebook(gateway, paths, context.signal);
-			// Newest first inside a month, newest month first.
+			const notebook = await readNotebook(gateway, paths, context.signal, logCache);
 			const all = [
 				...facts(notebook.profile, "profile"),
 				...notebook.logs.flatMap((file) => facts(file, "log").reverse()),
 			];
-			// Distinctive words rank first (short words match everything); else the whole query as a substring.
 			const words = [
 				...new Set(
 					normalize(request.query)

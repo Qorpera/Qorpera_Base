@@ -5,14 +5,6 @@ import { type CloudCodingRepository, folderKey, isUuid, parseCloudCodingReposito
 import { withTimeoutScope } from "./abort-scope.ts";
 import { CODE_FOLDER_ANY_SESSION, codeFolderRefuses } from "./code-folder-names.ts";
 
-/** The code host's jobs (5e, RUNTIME-FOLDER-CODING-MACHINES.md "The code host"): every git command that must not run as
- * a member's root. Each job runs in the company's code host VM, through its `code_host` view of `/company` (code/
- * only), with the pinned git and none of the repository's code or settings: no system or global config, the
- * repository config the platform's own (restored when a job finds it changed), hooks, fsmonitor, filters and
- * submodules off, and every setting given in the environment (`GIT_CONFIG_COUNT`, command scope; LXD exec takes at
- * most 64 arguments). A job's scratch is the VM's own disk, never the folder. */
-
-/** One command in the code host: exactly this argv and environment, no terminal. */
 export interface CodeHostCommand {
 	argv: readonly string[];
 	env: Readonly<Record<string, string>>;
@@ -24,20 +16,14 @@ export interface CodeHostCommand {
 export interface CodeHostCommandResult {
 	status: number;
 	stdout: Buffer;
-	/** The end of stderr, for the report. */
 	stderr: string;
 }
-/** How a job reaches its code host: LXD exec in production, a local process in tests. A status other than 0 is a
- * result, not a rejection; a lost or oversized command rejects. */
 export interface CodeHostShell {
 	run(command: CodeHostCommand, signal: AbortSignal): Promise<CodeHostCommandResult>;
 }
 export interface CodeHostLayout {
-	/** Where the job's code_host view shows the company folder (`/company`). */
 	companyRoot: string;
-	/** The code host's own disk, outside the folder: one directory per job. */
 	scratchRoot: string;
-	/** The pinned git (`/usr/local/bin/git`). */
 	git: string;
 }
 export interface CodeHostJob {
@@ -47,7 +33,6 @@ export interface CodeHostJob {
 	preparedKeptArea?: string;
 }
 
-/** A job refused by rule, naming what broke it (the first 100 paths and how many more). */
 export class CodeHostRefusal extends Error {
 	readonly code: string;
 	readonly paths: readonly string[];
@@ -62,9 +47,6 @@ export class CodeHostRefusal extends Error {
 		this.messages = Object.freeze([...messages]);
 	}
 }
-/** A session's worktree refused for the names of what it would hold (`addCodeWorktree`): the refusal of the names'
- * rules (`Run.checkNames`, and the company folder's, `CODE_HOST_NAMES_FOLDER_REFUSES`), saying whose names they are.
- * `branch`: the session's own branch, whose worktree was to be made again; `base`: the base a new worktree starts at. */
 export class CodeWorktreeNamesRefused extends CodeHostRefusal {
 	readonly of: "branch" | "base";
 	constructor(code: string, paths: readonly string[], of: "branch" | "base") {
@@ -72,7 +54,6 @@ export class CodeWorktreeNamesRefused extends CodeHostRefusal {
 		this.of = of;
 	}
 }
-/** A command that failed, with the end of what it said. */
 export class CodeHostJobFailure extends Error {
 	readonly code: string;
 	readonly detail: string;
@@ -84,38 +65,24 @@ export class CodeHostJobFailure extends Error {
 	}
 }
 
-// What follows without a doc comment of its own surface is exported for the code host's other job files (a second
-// file of jobs builds on the same run, the same guarded move of main and the same limits). It is not the executor's
-// surface: the executor calls the job functions.
 export const SHA = /^[0-9a-f]{40}$/;
 export const SHA256 = /^[0-9a-f]{64}$/;
 export const ZERO = "0".repeat(40);
 export const MiB = 1024 ** 2;
 export const GiB = 1024 ** 3;
-/** Q13: single files over 256 MiB are refused until large files; the folder refuses a pack of 256 MiB or more. */
 export const MAX_BLOB = 256 * MiB;
 export const MAX_PACK = 256 * MiB;
 export const MAX_LISTING = 256 * MiB;
-/** A commit file read (5h reads at most 1 MiB). */
 export const MAX_READ = 16 * MiB;
 export const MAX_TEXT = 64 * 1024;
-/** Every ref of a code area in one listing: a session may keep branches and tags of its own beside its branch. */
 export const MAX_REFS = 64 * MiB;
-/** One exec's output is held in memory, and LXD's pipe carries at most this (lxd-client.ts). */
+const MAX_REF_ARGS = 50;
 export const MAX_PIECE = 256 * MiB;
-/** The platform's repository config, byte for byte: no include, extension, filter, hook or worktree setting. */
 export const CODE_AREA_CONFIG = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = true\n";
 export const MAIN_LOCK = "qorpera: the default branch, platform-only";
 export const WORKTREE_LOCK = "qorpera: a coding session's worktree";
-/** The mark of a restore under way, `code/<owner>/<name>/restoring.json` (own code storage, step 2b): the platform's
- * alone, there from the job that set the damaged place aside until the job that built the repository again. */
 export const CODE_AREA_RESTORING = "restoring.json";
 
-/** Every command's settings, command scope, so they beat the repository's. §6's table for the shared directory, and
- * for gc: worker branches never packed (packed-refs is shared and the folder can't read its lines; gc packs refs
- * itself), no reflog expiry (it would lock workers' refs and worktrees' HEADs, which the gc block does not hold),
- * locked worktrees never pruned, and packs under the folder's 256 MiB. No grafts advice: with GIT_GRAFT_FILE at
- * /dev/null, git gives it for every process that reads a commit, and it would crowd git's error out of a report. */
 const SETTINGS: readonly (readonly [string, string])[] = [
 	["core.hooksPath", "/dev/null"],
 	["core.fsmonitor", "false"],
@@ -192,8 +159,6 @@ export function closed<T extends string>(value: unknown, keys: readonly T[]): Re
 		throw new Error("INVALID_CODE_HOST_JOB");
 	return value as Record<T, unknown>;
 }
-/** A base branch that is a worker branch, or a folder of them, would collide with sessions' branches; in the folder,
- * names that differ only by case are one name. */
 function repositoryOf(value: unknown): CloudCodingRepository {
 	const repository = parseCloudCodingRepository(value),
 		base = repository.baseBranch,
@@ -202,10 +167,6 @@ function repositoryOf(value: unknown): CloudCodingRepository {
 		throw new CodeHostRefusal("CODE_HOST_BASE_IS_A_WORKER_BRANCH", [base]);
 	return repository;
 }
-/** The code area's folder path, `code/<owner>/<name>`, lower-case: GitHub ignores case in both, the folder keeps one
- * entry per case-folded name and a guest's lookup is exact, so every spelling of a repository must reach the same
- * path (as 5b's machine key, `lower(owner/name)`). Both are ASCII, where this is the folder's key. GitHub and the
- * credential's claim keep the repository as claimed. */
 export function codeAreaPath(repository: CloudCodingRepository): string {
 	const { owner, name } = parseCloudCodingRepository(repository);
 	return `code/${owner.toLowerCase()}/${name.toLowerCase()}`;
@@ -217,7 +178,6 @@ export function tail(text: string): string {
 type PathType = "none" | "link" | "directory" | "file" | "other";
 const PATH_TYPES = new Set<string>(["none", "link", "directory", "file", "other"]);
 
-/** One job: its scratch directory, its environment, and the code area's paths. */
 export class Run {
 	readonly job: CodeHostJob;
 	readonly layout: CodeHostLayout;
@@ -228,7 +188,6 @@ export class Run {
 	readonly main: string;
 	readonly area: string;
 	readonly restored: string[] = [];
-	/** How often the job moved the base (`moveBase`). */
 	moves = 0;
 	readonly #env: Record<string, string>;
 	constructor(job: CodeHostJob, layout: CodeHostLayout, repository: CloudCodingRepository, directory: string) {
@@ -240,7 +199,6 @@ export class Run {
 		this.code = `${layout.companyRoot}/${this.area}`;
 		this.repo = `${this.code}/repo.git`;
 		this.main = `${this.code}/main`;
-		// The code area is the platform's: git's ownership check passes for it, and only for it.
 		const settings = [...SETTINGS, ["safe.directory", `${this.code}/*`] as const];
 		this.#env = {
 			PATH: "/usr/local/bin:/usr/bin:/bin",
@@ -270,7 +228,6 @@ export class Run {
 		});
 	}
 
-	/** A path in the code area as the folder names it, for reports. */
 	relative(path: string): string {
 		return path.startsWith(`${this.layout.companyRoot}/`) ? path.slice(this.layout.companyRoot.length + 1) : path;
 	}
@@ -302,12 +259,10 @@ export class Run {
 		return result;
 	}
 
-	/** A shell script of ours with its arguments as positional parameters, never spliced into the script. */
 	sh(script: string, args: readonly string[], options: Parameters<Run["command"]>[1] = {}) {
 		return this.command(["/bin/sh", "-c", script, "sh", ...args], options);
 	}
 
-	/** Git on one git directory, never discovered. */
 	git(gitDir: string, args: readonly string[], options: Parameters<Run["command"]>[1] = {}) {
 		return this.command([this.layout.git, "--no-replace-objects", `--git-dir=${gitDir}`, ...args], options);
 	}
@@ -334,7 +289,6 @@ export class Run {
 		return lines as PathType[];
 	}
 
-	/** A small file's bytes, or null when it is not there. */
 	async read(path: string): Promise<Buffer | null> {
 		const result = await this.sh('[ -f "$1" ] || exit 3; exec cat -- "$1"', [path]);
 		if (result.status === 3) return null;
@@ -374,8 +328,6 @@ export class Run {
 		return out;
 	}
 
-	/** Git's own lock protocol, which the folder serves: exclusive create of `X.lock`, then the rename over X (never into
-	 * X when X is a directory). */
 	async write(path: string, content: string): Promise<void> {
 		const result = await this.sh('set -C; umask 022; printf %s "$2" >"$1.lock" && exec mv -fT -- "$1.lock" "$1"', [
 			path,
@@ -384,7 +336,6 @@ export class Run {
 		if (result.status !== 0) throw new CodeHostJobFailure("CODE_HOST_WRITE_FAILED", tail(result.stderr));
 	}
 
-	/** Make a file hold exactly `content`, reporting a restore. */
 	async keep(path: string, content: string): Promise<void> {
 		const current = await this.read(path);
 		if (current?.equals(Buffer.from(content))) return;
@@ -411,10 +362,6 @@ export class Run {
 			this.restored.push(this.relative(path));
 	}
 
-	/** Before every job: no link on the way to or inside the code area's parts, the platform's config, no file that
-	 * points git elsewhere, and main/'s admin files as the platform made them. A place a restore is working on (it
-	 * holds `restoring.json`, own code storage step 2b) is refused before anything is repaired there
-	 * (`CODE_HOST_RESTORE_IN_PROGRESS`): only a restore's own jobs pass `restoring`. */
 	async prepare(workerId?: string, options: { restoring?: boolean; readOnly?: boolean } = {}) {
 		const worktree = workerId ? `${this.code}/worktrees/${workerId}` : undefined,
 			admin = workerId ? `${this.repo}/worktrees/${workerId}` : undefined,
@@ -446,7 +393,6 @@ export class Run {
 		const type = new Map([...directories, ...files, ...extra].map((path, index) => [path, types[index]]));
 		const links = [...type].filter(([, t]) => t === "link").map(([path]) => this.relative(path));
 		if (links.length) throw new CodeHostRefusal("CODE_HOST_LINK", links);
-		// Whatever has the mark's name closes the place to every job but a restore's own.
 		if (options.restoring !== true && type.get(mark) !== "none")
 			throw new CodeHostRefusal("CODE_HOST_RESTORE_IN_PROGRESS", [this.area]);
 		const wrong = [
@@ -458,8 +404,6 @@ export class Run {
 				"CODE_HOST_UNEXPECTED_FILE",
 				wrong.map((path) => this.relative(path)),
 			);
-		// Without HEAD, repo.git is no repository to git. A seed that stopped after its base ref was published (with the
-		// ref's lease) and before its HEAD was (at the job's end) leaves one so: the next seed makes it again.
 		const made = type.get(this.repo) === "directory",
 			seeded = made && type.get(`${this.repo}/HEAD`) === "file";
 		const mainAdmin = type.get(`${this.repo}/worktrees/main`) === "directory",
@@ -506,21 +450,28 @@ export class Run {
 		};
 	}
 
-	async refsNamed(refs: readonly string[]): Promise<(ref: string) => string | null> {
+	async refsNamed(
+		refs: readonly string[],
+		options?: { signal?: AbortSignal },
+	): Promise<(ref: string) => string | null> {
 		const byName = new Map<string, readonly [string, string, string]>();
 		if (refs.length > 0) {
 			const unique = [...new Set(refs)];
-			const out = (
-				await this.gitOk(
-					this.repo,
-					["for-each-ref", "--format=%(refname)%00%(objectname)%00%(objecttype)%00%(symref)", ...unique],
-					"CODE_HOST_REF_UNREADABLE",
-				)
-			).toString("utf8");
-			for (const line of out.split("\n")) {
-				if (!line) continue;
-				const [name, objectName = "", objectType = "", symref = ""] = line.split("\0");
-				if (name) byName.set(name, [objectName, objectType, symref]);
+			for (let start = 0; start < unique.length; start += MAX_REF_ARGS) {
+				const part = unique.slice(start, start + MAX_REF_ARGS);
+				const out = (
+					await this.gitOk(
+						this.repo,
+						["for-each-ref", "--format=%(refname)%00%(objectname)%00%(objecttype)%00%(symref)", ...part],
+						"CODE_HOST_REF_UNREADABLE",
+						{ maximumOutputBytes: MAX_REFS, signal: options?.signal },
+					)
+				).toString("utf8");
+				for (const line of out.split("\n")) {
+					if (!line) continue;
+					const [name, objectName = "", objectType = "", symref = ""] = line.split("\0");
+					if (name) byName.set(name, [objectName, objectType, symref]);
+				}
 			}
 		}
 		return (ref: string): string | null => {
@@ -534,13 +485,34 @@ export class Run {
 		};
 	}
 
-	/** A ref of the code area, read without following it: its commit, or null when there is none. */
+	async refShas(refs: readonly string[], options?: { signal?: AbortSignal }): Promise<Map<string, string | null>> {
+		const unique = [...new Set(refs)];
+		const byName = new Map<string, string>();
+		for (let start = 0; start < unique.length; start += MAX_REF_ARGS) {
+			const part = unique.slice(start, start + MAX_REF_ARGS);
+			const out = (
+				await this.gitOk(
+					this.repo,
+					["for-each-ref", "--format=%(refname)%00%(objectname)", ...part],
+					"CODE_HOST_REF_UNREADABLE",
+					{ maximumOutputBytes: MAX_REFS, signal: options?.signal },
+				)
+			).toString("utf8");
+			for (const line of out.split("\n")) {
+				if (!line) continue;
+				const [name, objectName = ""] = line.split("\0");
+				if (name && SHA.test(objectName)) byName.set(name, objectName);
+			}
+		}
+		const result = new Map<string, string | null>();
+		for (const ref of unique) result.set(ref, byName.get(ref) ?? null);
+		return result;
+	}
+
 	async ref(ref: string): Promise<string | null> {
 		return (await this.refsNamed([ref]))(ref);
 	}
 
-	/** Every ref of a git directory in one read, in git's order (by name), each with the object it names: for a
-	 * symbolic ref, the one it leads to. */
 	async refs(gitDir: string): Promise<{ name: string; sha: string; type: string; symref: string }[]> {
 		const out = await this.gitOk(
 			gitDir,
@@ -560,9 +532,6 @@ export class Run {
 			});
 	}
 
-	/** Whether a worktree holds exactly what its HEAD and index say, by git's own status (given whole, with its git
-	 * directory and work tree): it printed nothing. Its output stays in the scratch, so a worktree full of changes
-	 * fails no command; a status that failed proves nothing, and counts as not clean. */
 	async clean(status: readonly string[]): Promise<boolean> {
 		const result = await this.sh('out=$1; shift; "$@" >"$out" || exit 2; [ ! -s "$out" ]', [
 			`${this.directory}/status.out`,
@@ -589,9 +558,6 @@ export class Run {
 		return lines.map((line) => line === "commit");
 	}
 
-	/** §6 "Names": every name in the commit's tree in NFC, no two names in one folder that differ only by case, and no
-	 * file over 256 MiB. Refused naming the paths, before anything reaches the folder. Answers the tree's records, its
-	 * folders among them. */
 	async checkNames(gitDir: string, commit: string): Promise<ReturnType<typeof treeRecords>> {
 		const listing = await this.gitOk(
 			gitDir,
@@ -675,33 +641,36 @@ export class Run {
 		if (notUtf8.length) throw new CodeHostRefusal("CODE_HOST_NAMES_NOT_UTF8", notUtf8);
 		if (addedOrChanged === 0) return { records: [], checksFileTouched };
 		if (touchedDirs.size > 200) return { records: await this.checkNames(gitDir, nextCommit), checksFileTouched };
-		const byDepth = new Map<number, string[]>();
-		for (const dir of touchedDirs) {
-			const depth = dir === "" ? 0 : dir.split("/").length;
-			const bucket = byDepth.get(depth);
-			if (bucket) bucket.push(dir);
-			else byDepth.set(depth, [dir]);
-		}
-		const records: ReturnType<typeof treeRecords> = [];
-		const depths = [...byDepth.keys()].sort((a, b) => a - b);
-		for (const depth of depths) {
-			const dirs = byDepth.get(depth) as string[];
-			if (depth === 0) {
-				const listing = await this.gitOk(gitDir, ["ls-tree", "-l", "-z", nextCommit], "CODE_HOST_TREE_UNREADABLE", {
+		const hasRoot = touchedDirs.has("");
+		const nonRootDirs = [...touchedDirs].filter((dir) => dir !== "");
+		const tasks: Promise<Buffer>[] = [];
+		if (hasRoot) {
+			tasks.push(
+				this.gitOk(gitDir, ["ls-tree", "-l", "-z", nextCommit], "CODE_HOST_TREE_UNREADABLE", {
 					maximumOutputBytes: MAX_LISTING,
-				});
-				records.push(...treeRecords(listing));
-			} else {
-				for (let at = 0; at < dirs.length; at += 40) {
-					const part = dirs.slice(at, at + 40).map((dir) => `${dir}/`);
-					const listing = await this.gitOk(
-						gitDir,
-						["--literal-pathspecs", "ls-tree", "-l", "-z", nextCommit, "--", ...part],
-						"CODE_HOST_TREE_UNREADABLE",
-						{ maximumOutputBytes: MAX_LISTING },
-					);
-					records.push(...treeRecords(listing));
-				}
+				}),
+			);
+		}
+		for (let at = 0; at < nonRootDirs.length; at += MAX_REF_ARGS) {
+			const part = nonRootDirs.slice(at, at + MAX_REF_ARGS).map((dir) => `${dir}/`);
+			tasks.push(
+				this.gitOk(
+					gitDir,
+					["--literal-pathspecs", "ls-tree", "-l", "-z", "-t", nextCommit, "--", ...part],
+					"CODE_HOST_TREE_UNREADABLE",
+					{ maximumOutputBytes: MAX_LISTING },
+				),
+			);
+		}
+		const listings = await Promise.all(tasks);
+		const seenPaths = new Set<string>();
+		const records: ReturnType<typeof treeRecords> = [];
+		for (const listing of listings) {
+			for (const record of treeRecords(listing)) {
+				const rawKey = record.path.toString("latin1");
+				if (seenPaths.has(rawKey)) continue;
+				seenPaths.add(rawKey);
+				records.push(record);
 			}
 		}
 		records.sort((a, b) => Buffer.compare(a.path, b.path));
@@ -868,8 +837,6 @@ export async function streamFileOut(
 	if (read.digest("hex") !== expectedSha256) throw new CodeHostJobFailure(failureCode, mismatchMessage);
 }
 
-/** The records of `ls-tree -l -z`, `<mode> <type> <object> <size>\t<path>\0`, with the path as raw bytes. Only this
- * form leaves the path unquoted: `--format` C-quotes `%(path)` even with -z. */
 export function treeRecords(
 	listing: Buffer,
 ): { mode: string; type: string; name: string; size: string; path: Buffer }[] {
@@ -910,21 +877,14 @@ export async function withJob<T>(job: CodeHostJob, repository: CloudCodingReposi
 export interface CodeAreaSeed {
 	repository: CloudCodingRepository;
 	baseSha: string;
-	/** The broker's bundle of exactly `refs/heads/<baseBranch>` at baseSha: complete, or needing only what the code
-	 * area already holds. */
 	bundle: Uint8Array | AsyncIterable<Uint8Array>;
 }
 export interface CodeAreaSeeded {
 	state: "seeded" | "updated" | "unchanged";
 	baseSha: string;
-	/** Files the job found changed and put back. */
 	restored: string[];
 }
 
-/** Seed or update a code area from the broker's bundle, and move `main/` to it. The bundle is fetched into a scratch
- * repository on the code host's disk (borrowing the code area's objects), its names checked, and repacked into packs
- * under the folder's limit; only then do the packs enter `repo.git`, followed by a compare-and-swap of the base ref
- * (a base another job moved meanwhile fails, and the caller seeds again). */
 export async function seedCodeArea(job: CodeHostJob, value: CodeAreaSeed): Promise<CodeAreaSeeded> {
 	const input = closed(value, ["repository", "baseSha", "bundle"]);
 	const repository = repositoryOf(input.repository),
@@ -935,7 +895,6 @@ export async function seedCodeArea(job: CodeHostJob, value: CodeAreaSeed): Promi
 		typeof (bundle as AsyncIterable<Uint8Array>)?.[Symbol.asyncIterator] !== "function"
 	)
 		throw new Error("INVALID_CODE_HOST_JOB");
-	// A repository kept in Qorpera is never seeded from GitHub (startCodeArea makes it).
 	if (repository.host !== "github.com") throw new Error("INVALID_CODE_HOST_JOB");
 	const base = `refs/heads/${repository.baseBranch}`;
 	return withJob(job, repository, async (run) => {
@@ -973,13 +932,8 @@ export async function seedCodeArea(job: CodeHostJob, value: CodeAreaSeed): Promi
 		)
 			throw new CodeHostRefusal("CODE_HOST_SEED_HEADS", [base]);
 		const records = await run.checkNames(scratch, baseSha);
-		// And the company folder's rule for each path where a session's worktree holds it (the longest place a commit of
-		// the place is checked out at, so main/ takes it too): git takes a name such as `bad.` that the folder refuses, and
-		// the folder would refuse the checkout's whole change set once main/ or the worktree was written. Before the
-		// repack: nothing of the seed enters repo.git.
 		const refused = codeFolderRefuses(run.area, records, CODE_FOLDER_ANY_SESSION);
 		if (refused.length) throw new CodeHostRefusal("CODE_HOST_NAMES_FOLDER_REFUSES", refused);
-		// Only what the code area does not hold yet, in self-contained packs under the limit.
 		await run.gitOk(scratch, ["repack", "-a", "-d", "-l", "-q"], "CODE_HOST_SEED_FAILED");
 		const listed = await run.command([
 			"/usr/bin/find",
@@ -1023,10 +977,8 @@ export async function seedCodeArea(job: CodeHostJob, value: CodeAreaSeed): Promi
 				"CODE_HOST_SEED_FAILED",
 			);
 			await run.write(`${run.repo}/config`, CODE_AREA_CONFIG);
-			// git takes a repo.git without HEAD for a new one: it writes HEAD and leaves the refs and objects there.
 			if (area.made) run.restored.push(run.relative(`${run.repo}/HEAD`));
 		}
-		// git's own temporary-then-rename for each pack; the folder publishes them with the ref below.
 		for (const pack of packs) {
 			const indexed = await run.sh('f=$1; shift; exec "$@" <"$f"', [
 				pack.path,
@@ -1044,12 +996,6 @@ export async function seedCodeArea(job: CodeHostJob, value: CodeAreaSeed): Promi
 	});
 }
 
-/** The base ref and main/ move together. One `update-ref --stdin` transaction takes the base ref's lock (the folder's
- * lease, so for every job of every code host of the company) with the compare-and-swap, or only the check when the
- * base is unchanged; main/ is moved while the lock is held, and only then is the ref committed (aborted when main/
- * failed). A seed racing this one fails its own transaction, so no job moves main/ after a later base. main/ is a
- * locked, detached worktree at the default branch, platform-only; a half-made one is made again. Exit 10: the lock
- * or the swap, 11: main/. */
 const MOVE_BASE = `git=$1 repo=$2 dir=$3 ref=$4 new=$5 old=$6 state=$7 main=$8 reason=$9
 mkfifo -m 0600 "$dir/base.in" "$dir/base.out" || exit 1
 "$git" --no-replace-objects --git-dir="$repo" update-ref --no-deref --stdin <"$dir/base.in" >"$dir/base.out" &
@@ -1077,8 +1023,6 @@ export async function moveBase(
 	commit: string,
 	old: string,
 ) {
-	// The script makes its two pipes in the job's scratch. A job that moves a second time (nightly care's check: main/'s
-	// HEAD, then its files) removes them first.
 	if (run.moves > 0) {
 		const cleared = await run.command([
 			"/usr/bin/rm",
@@ -1108,17 +1052,12 @@ export async function moveBase(
 }
 
 export interface CodeAreaState {
-	/** The base ref's commit, or null before the first seed. */
 	base: string | null;
-	/** main/ is at the base: a seed of the same base would change nothing. */
 	ready: boolean;
-	/** The commit asked about is in repo.git. */
 	holds: boolean;
 	restored: string[];
 }
 
-/** What a session's attach needs to know before it seeds: the code area's base, whether main/ is at it, and whether
- * the session's base commit is already there. */
 export async function inspectCodeArea(
 	job: CodeHostJob,
 	value: { repository: CloudCodingRepository; commit: string },
@@ -1146,20 +1085,11 @@ export interface CodeWorktree {
 	preferCurrentBase?: boolean;
 }
 export interface CodeWorktreeAdded {
-	/** `present`: the session's worktree was already there, and is locked. */
 	state: "added" | "present";
-	/** The session's branch, or null when a present worktree's branch is gone. */
 	headSha: string | null;
 	restored: string[];
 }
 
-/** A session's worktree, `worktrees/<workerId>/` on `qorpera/coding/<workerId>`, added and locked. The branch starts at
- * baseSha, or keeps its commits when it is already there. A worktree is never unlocked when its session detaches
- * (retain-workspace). A worktree whose files are gone while git's own folder for it is left (nightly care retired it,
- * or a removal stopped halfway) is added again from its branch: that folder holds nothing the missing files do not
- * make moot, so it is removed first and named in `restored`. Files without git's folder stay a refusal. A worktree
- * whose names the code host's rules or the company folder's refuse where it stands is not added (`CodeWorktreeNamesRefused`,
- * with the paths), and nothing is written for it. */
 export async function addCodeWorktree(job: CodeHostJob, value: CodeWorktree): Promise<CodeWorktreeAdded> {
 	const input = closedWith(value, ["repository", "workerId", "baseSha"], ["preferCurrentBase"]);
 	const repository = repositoryOf(input.repository),
@@ -1214,10 +1144,6 @@ export async function addCodeWorktree(job: CodeHostJob, value: CodeWorktree): Pr
 				if (ancestor.status === 0) startSha = currentBase;
 			}
 		}
-		// The names of what the worktree would hold, by the code host's rules and then the company folder's where this
-		// worktree holds them, before anything is written: the folder would refuse the checkout's whole change set (or
-		// the mount a name over 255 bytes) once it was written, the same at every follow-up. The refusal says whose names
-		// they are: the session's branch, or the base a new worktree starts at.
 		const of = head ? "branch" : "base";
 		const records = await run.checkNames(run.repo, head ?? startSha).catch((error: unknown) => {
 			throw error instanceof CodeHostRefusal ? new CodeWorktreeNamesRefused(error.code, error.paths, of) : error;
@@ -1225,7 +1151,6 @@ export async function addCodeWorktree(job: CodeHostJob, value: CodeWorktree): Pr
 		const refused = codeFolderRefuses(run.area, records, `worktrees/${workerId}`);
 		if (refused.length) throw new CodeWorktreeNamesRefused("CODE_HOST_NAMES_FOLDER_REFUSES", refused, of);
 		if (adminLeft) {
-			// With git's folder there, git would call the branch checked out and refuse the add.
 			const removed = await run.command(["/usr/bin/rm", "-rf", "--", admin]);
 			if (removed.status !== 0) throw new CodeHostJobFailure("CODE_HOST_WORKTREE_FAILED", tail(removed.stderr));
 			run.restored.push(run.relative(admin));
@@ -1247,16 +1172,10 @@ export async function addCodeWorktree(job: CodeHostJob, value: CodeWorktree): Pr
 export interface CodeBranchExport {
 	repository: CloudCodingRepository;
 	workerId: string;
-	/** The session's base, which GitHub holds: the bundle leaves out what it reaches. */
 	baseSha: string;
-	/** The commit the session submitted: its branch's head, or a commit the branch still reaches. */
 	headSha: string;
 }
 
-/** The session's submitted commit as `refs/heads/qorpera/coding/<workerId>`, without what baseSha reaches, for
- * `coding-git.ts` (which fetches the bundle's prerequisites from GitHub, then fsck, ancestry and push); no bundle when
- * the commit has nothing beyond baseSha, so there is nothing to push. Made in a scratch repository on the code host's
- * disk that borrows the code area's objects: the code area gets no ref of the export's. */
 export async function exportCodeBranch(
 	job: CodeHostJob,
 	value: CodeBranchExport,
@@ -1276,7 +1195,6 @@ export async function exportCodeBranch(
 		if (!branch) throw new CodeHostRefusal("CODE_HOST_EXPORT_NO_BRANCH", [ref]);
 		const [hasBase, hasHead] = await run.areCommits(run.repo, [baseSha, headSha]);
 		if (!hasBase) throw new CodeHostRefusal("CODE_HOST_BASE_UNKNOWN", [baseSha]);
-		// The branch may have moved on since the session submitted; it must still hold what was submitted.
 		if (!hasHead) throw new CodeHostRefusal("CODE_HOST_EXPORT_MOVED", [ref]);
 		const held = await run.git(run.repo, ["merge-base", "--is-ancestor", headSha, branch]);
 		if (held.status === 1) throw new CodeHostRefusal("CODE_HOST_EXPORT_MOVED", [ref]);
@@ -1314,25 +1232,15 @@ export async function exportCodeBranch(
 	});
 }
 
-/** The mark of a code area kept in Qorpera (own code storage, slice 1): a ref at its first commit, made with it. A seed
- * from GitHub refuses an area that has it, and a start or a landing refuses a seeded area without it, so one code area
- * never holds both a copy of a GitHub repository and a repository kept here. */
 export const CODE_AREA_IN_QORPERA_REF = "refs/qorpera/kept-here";
-/** Who makes the platform's own commits in a repository kept in Qorpera: its first commit and its merges. */
 export const PLATFORM_COMMITTER = ["-c", "user.name=Qorpera", "-c", "user.email=code@qorpera.com"] as const;
 
 export interface CodeAreaStarted {
-	/** `started`: the repository was made by this job, with one empty commit. `present`: it was already there. */
 	state: "started" | "present";
-	/** The default branch's commit: a session's base. */
 	baseSha: string;
 	restored: string[];
 }
 
-/** A repository kept in Qorpera (host `qorpera`), made empty when it is not there yet: `repo.git` with one commit of no
- * files on the default branch, its mark, and `main/` at it. A repository already there answers its default branch, and
- * main/ is moved to it when a start or landing stopped between the two. A code area seeded from GitHub is refused
- * (`CODE_HOST_AREA_FROM_GITHUB`). */
 export async function startCodeArea(
 	job: CodeHostJob,
 	value: { repository: CloudCodingRepository },
@@ -1344,7 +1252,6 @@ export async function startCodeArea(
 	return withJob(job, repository, async (run) => {
 		const area = await run.prepare();
 		if (!area.seeded) {
-			// git takes a repo.git without HEAD for a new one: it writes HEAD and keeps any refs and objects there.
 			await run.gitOk(
 				run.repo,
 				[
@@ -1403,7 +1310,6 @@ export async function startCodeArea(
 	});
 }
 
-/** `closed`, with keys that may be left out. */
 function closedWith<T extends string, O extends string>(
 	value: unknown,
 	keys: readonly T[],
@@ -1414,14 +1320,10 @@ function closedWith<T extends string, O extends string>(
 	return closed(value, [...keys, ...given]) as Record<T, unknown> & Partial<Record<O, unknown>>;
 }
 
-/** One path that differs between two commits. A file whose kind changed (a file to a link) is `changed`. */
 export interface CodeChangePath {
 	path: string;
 	change: "added" | "changed" | "removed";
 }
-/** What a movement of the default branch changed (own code storage, step 2b): how many paths differ between the two
- * commits, and the first of them in git's order, at most 50 and at most 8 KiB of path bytes together. `pathsMore`
- * counts the rest, so `filesChanged` is always `paths.length + pathsMore`. */
 export interface CodeChangeDiff {
 	filesChanged: number;
 	paths: CodeChangePath[];
@@ -1436,9 +1338,6 @@ const DIFF_CHANGES: ReadonlyMap<string, CodeChangePath["change"]> = new Map([
 	["D", "removed"],
 ]);
 
-/** The paths that differ between two commits, by `git diff-tree -r -z --no-renames --name-status`: every file, link
- * and submodule entry counts once, a rename as one path removed and one added. A path that is not UTF-8 is shown with
- * the replacement character, and counts as the bytes it is shown with. */
 async function changeDiffAt(
 	run: Run,
 	gitDir: string,
@@ -1479,19 +1378,12 @@ async function changeDiff(run: Run, before: string, after: string, failure: stri
 	return changeDiffAt(run, run.repo, before, after, failure);
 }
 
-/** What the landing found at the path a session gave as its picture (`coding_finish.picture`), in the commit that
- * became the default branch. `ok` names the file version by its git id: exactly those bytes are the picture. */
 export type CodePictureChecked =
 	| { state: "ok"; blob: string; bytes: number; type: "png" | "jpeg" | "webp" }
 	| { state: "missing" | "not_a_file" | "too_large" | "not_a_picture" };
-/** A change's picture is at most 4 MiB. */
 const MAX_PICTURE = 4 * MiB;
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
-/** The session's picture, checked in git and never in the folder, so the session cannot swap the file afterwards: the
- * path must name a regular file of the commit (`records` is its tree, as `checkNames` read it) of at most 4 MiB whose
- * first bytes are a PNG's, a JPEG's or a WebP's. The four checks are made in that order, and the first that fails is
- * the answer. A string that can be no path in a repository names nothing: it is `missing`. */
 async function checkPictureEntry(
 	run: Run,
 	entry: ReturnType<typeof treeRecords>[number] | undefined,
@@ -1532,11 +1424,6 @@ function checksEntryKey(entry: ReturnType<typeof treeRecords>[number] | undefine
 	return `${entry.mode}:${entry.type}:${entry.name}`;
 }
 
-/** The commit of the default branch that first held `head`, which `main` reaches: `main` itself when it is `head`;
- * `head` when the branch stood at it once (it is on main's line of first parents); otherwise the oldest commit on that
- * line that reaches it, which is the merge that brought it in. Read from the commits between the two with their
- * parents (`rev-list --ancestry-path --parents`), since `--first-parent --ancestry-path` prints nothing for a head that
- * lies more than one step behind a merge's second parent. */
 async function firstHeldAt(run: Run, head: string, main: string): Promise<string> {
 	if (head === main) return main;
 	const out = await run.gitOk(
@@ -1545,7 +1432,6 @@ async function firstHeldAt(run: Run, head: string, main: string): Promise<string
 		"CODE_HOST_LAND_FAILED",
 		{ maximumOutputBytes: MAX_LISTING },
 	);
-	// Each commit that both reaches `head` and is reached by `main`, with its first parent.
 	const firstParent = new Map<string, string | undefined>();
 	for (const line of out.toString("latin1").split("\n")) {
 		const [commit, parent] = line.split(" ");
@@ -1560,75 +1446,36 @@ async function firstHeldAt(run: Run, head: string, main: string): Promise<string
 	}
 }
 
-/** The repository's checks file (own code storage, step 3): read from git at the commit that would become the default
- * branch and at the default branch, never from a worktree. */
 export const CODE_CHECKS_FILE = ".qorpera/checks.json";
-/** The checks file is read up to this size; a larger one comes back cut one byte after it. */
 const CODE_CHECKS_READ_BYTES = 16 * 1024;
 
 export interface CodeBranchLanding {
 	repository: CloudCodingRepository;
 	workerId: string;
-	/** The commit the session submitted: its branch's head, or a commit the branch still reaches. */
 	headSha: string;
-	/** The picture the session gave with its hand-in: a file's path in the repository. Checked at the commit that
-	 * becomes the default branch (`CodeBranchLanded.picture`); it never stops a landing. */
 	picture?: string;
-	/** Read .qorpera/checks.json at the commit that would become the default branch and at the default branch. When
-	 * either has anything at that path, answer `to-check`, having moved nothing. */
 	checks?: true;
-	/** Land exactly this candidate, made by an earlier job's `to-check`. When the default branch is not at `mainBefore`
-	 * any more, or the session's branch no longer holds `headSha`, or (merged) `mainAfter`'s parents are not
-	 * `[mainBefore, headSha]`, refuse with CodeHostJobFailure CODE_HOST_LAND_STALE before any write. */
 	expect?: { how: "fast-forward" | "merged"; mainBefore: string; mainAfter: string };
 }
-/** A landing that waits for its checks (own code storage, step 3): the commit that would become the default branch, and
- * the checks file at it and at the default branch. Nothing moved; for a merge, the merge commit is written. */
 export interface CodeBranchToCheck {
 	state: "to-check";
 	how: "fast-forward" | "merged";
-	/** The default branch now. */
 	mainBefore: string;
-	/** The candidate: headSha, or the merge commit this job wrote (no ref names it; it stays an object). */
 	mainAfter: string;
-	/** .qorpera/checks.json at mainAfter and at mainBefore, read with maxBytes 16 KiB. */
 	checks: CodeCommitFile;
 	mainChecks: CodeCommitFile;
 	restored: string[];
 }
 export interface CodeBranchLanded {
-	/** `fast-forward`: the default branch moved to the submitted commit. `merged`: to a merge of it with the default
-	 * branch, which had moved on. `unchanged`: the default branch already held it. */
 	state: "fast-forward" | "merged" | "unchanged";
-	/** The default branch's commit after the landing. */
 	mainSha: string;
-	/** The default branch's commit before the landing; `mainSha` itself when unchanged. */
 	mainBefore: string;
-	/** Unchanged only: the commit of the default branch that first held the submitted commit (`firstHeldAt`). */
 	containedAt: string | null;
-	/** What the landing changed in the default branch's files; nothing when unchanged. */
 	diff: CodeChangeDiff;
-	/** The picture as it was found; null when none was given, or when unchanged. */
 	picture: CodePictureChecked | null;
 	restored: string[];
 }
 
-/** A session's submitted commit landed on the default branch of a repository kept in Qorpera, with main/ moved to it
- * in the same step as the branch (`moveBase`'s compare-and-swap: a landing racing another fails, and is asked again).
- * When the default branch moved on since the session's base, the two are merged by git's own merge (`merge-tree`, no
- * worktree); a conflict lands nothing and is refused naming its paths (`CODE_HOST_LAND_CONFLICT`), for the session to
- * merge itself. The landed tree passes the same name checks as a seed. For the change's record (step 2b) the answer
- * says where the default branch was before, what the landing changed in its files and what the session's picture
- * is; all of that is read before the branch moves, so the move is the landing's last step. The names checks are
- * `Run.checkNames`, then the company folder's rule for each path where a session's worktree will hold it, which also
- * holds where main/ will (`codeFolderRefuses`, `CODE_HOST_NAMES_FOLDER_REFUSES` naming the paths).
- *
- * A landing whose checks run between two jobs (own code storage, step 3): with `checks`, after the names of the
- * commit that would become the default branch passed, the checks file is read there and at the default branch, and
- * when either has anything at its path the job answers `to-check` without the picture, the diff or the move (a merge
- * commit is written all the same). With `expect`, the next job lands exactly that candidate, as a landing does, or is
- * refused as stale before any write; it merges nothing and reads no checks file. A commit the default branch already
- * holds is `unchanged` in every case. */
 export function landCodeBranch(
 	job: CodeHostJob,
 	value: CodeBranchLanding & { checks?: undefined },
@@ -1674,7 +1521,6 @@ export async function landCodeBranch(
 				throw new CodeHostJobFailure("CODE_HOST_LAND_FAILED", tail(result.stderr));
 			return result.status === 0;
 		};
-		// The branch may have moved on since the session submitted; it must still hold what was submitted.
 		const branch = named(ref);
 		if (
 			!branch ||
@@ -1710,7 +1556,6 @@ export async function landCodeBranch(
 		const state = fastForward ? ("fast-forward" as const) : ("merged" as const);
 		let next = headSha;
 		if (expected) {
-			// Exactly the candidate that was checked: the session's commit, or the merge of the two in that order.
 			const same =
 				expected.how === state &&
 				(state === "fast-forward"
@@ -2149,24 +1994,25 @@ export async function commitCodeBranchBatch(
 					throw stale("not the candidate that was checked");
 			}
 		}
-		const committedSteps: CodeBranchBatchCommittedStep[] = [];
-		for (const step of steps) {
-			const [diff, checked] = await Promise.all([
-				changeDiff(run, step.mainBefore, step.mainAfter, "CODE_HOST_LAND_FAILED"),
-				step.picture === undefined
-					? Promise.resolve(null)
-					: checkPictureAtCommit(run, step.mainAfter, step.picture),
-			]);
-			committedSteps.push({
-				workerId: step.workerId,
-				headSha: step.headSha,
-				state: step.how,
-				mainBefore: step.mainBefore,
-				mainSha: step.mainAfter,
-				diff,
-				picture: checked,
-			});
-		}
+		const committedSteps = await Promise.all(
+			steps.map(async (step): Promise<CodeBranchBatchCommittedStep> => {
+				const [diff, checked] = await Promise.all([
+					changeDiff(run, step.mainBefore, step.mainAfter, "CODE_HOST_LAND_FAILED"),
+					step.picture === undefined
+						? Promise.resolve(null)
+						: checkPictureAtCommit(run, step.mainAfter, step.picture),
+				]);
+				return {
+					workerId: step.workerId,
+					headSha: step.headSha,
+					state: step.how,
+					mainBefore: step.mainBefore,
+					mainSha: step.mainAfter,
+					diff,
+					picture: checked,
+				};
+			}),
+		);
 		const tipSha = (steps[steps.length - 1] as (typeof steps)[number]).mainAfter;
 		await moveBase(run, area.main, base, tipSha, mainBefore);
 		return {
@@ -2178,10 +2024,7 @@ export async function commitCodeBranchBatch(
 	});
 }
 
-/** The core's gc lease block for one code area, through the job's code_host view (5b):
- * `qorpera_folder_git_gc_begin`, polled until no lease is held, and `qorpera_folder_git_gc_end`. */
 export interface CodeHostGcBlock {
-	/** `repository` is the code area's folder path, `codeAreaPath`'s `code/<owner>/<name>`. */
 	begin(repository: string, signal: AbortSignal): Promise<{ state: "blocking"; held: number } | { state: "busy" }>;
 	end(repository: string, signal: AbortSignal): Promise<void>;
 }
@@ -2196,14 +2039,9 @@ export interface CodeGarbageOptions {
 }
 export type CodeGarbageCollected =
 	| { state: "collected"; restored: string[] }
-	/** Another code host's view holds the block. */
 	| { state: "busy" }
-	/** Leases were still held when the wait ran out; the block was ended. */
 	| { state: "held"; held: number };
 
-/** gc with the lease block: new leases in repo.git wait while it runs (worktrees and everything outside repo.git do
- * not), and it starts once none is held. Worker branches stay loose; with `packRefs` false every ref does, and with
- * `prune` false no object is dropped. */
 export async function collectCodeGarbage(
 	job: CodeHostJob,
 	value: { repository: CloudCodingRepository },
@@ -2302,7 +2140,6 @@ export async function collectCodeGarbage(
 		try {
 			result = await collect();
 		} catch (error) {
-			// The block always ends; the job's own error is the one that counts.
 			await end().catch(() => {});
 			throw error;
 		}
@@ -2311,18 +2148,11 @@ export async function collectCodeGarbage(
 	});
 }
 
-// Nightly care of a repository kept in Qorpera (own code storage, step 2): a check that repairs main/, an fsck, a bundle
-// that leaves the code host, `collectCodeGarbage` with `packRefs` and `prune` off, and the retiring of archived
-// sessions' worktrees. Each is a job of its own, and none of them makes a repository or touches a ref.
-
-/** One ref: `refs/heads/main`, a session's branch, the mark. */
 export interface CodeAreaRef {
 	name: string;
 	sha: string;
 }
 
-/** The refs' fingerprint: sha256 (hex) of the refs as lines `<sha> <name>\n`, sorted by name (by its bytes, as git
- * lists them), in UTF-8. */
 export function codeRefsSha256(refs: readonly CodeAreaRef[]): string {
 	if (!Array.isArray(refs)) throw new Error("INVALID_CODE_HOST_JOB");
 	const lines = refs.map((ref: CodeAreaRef) => {
@@ -2336,9 +2166,6 @@ export function codeRefsSha256(refs: readonly CodeAreaRef[]): string {
 	return hash.digest("hex");
 }
 
-/** Every ref of a repository kept in Qorpera, and its default branch's commit. The mark and the default branch are
- * read as `Run.ref` reads them: never symbolic, always a commit. A seeded area without the mark is a copy of a GitHub
- * repository, and one without its default branch a start that stopped before it: both are refused. */
 export async function keptRefs(run: Run): Promise<{ refs: CodeAreaRef[]; mainSha: string }> {
 	const base = `refs/heads/${run.repository.baseBranch}`,
 		listed = await run.refs(run.repo);
@@ -2355,7 +2182,6 @@ export async function keptRefs(run: Run): Promise<{ refs: CodeAreaRef[]; mainSha
 	return { refs: listed.map(({ name, sha: objectName }) => ({ name, sha: objectName })), mainSha };
 }
 
-/** A care job's repository: one kept in Qorpera, as a landing's. */
 export function keptRepositoryOf(value: unknown): CloudCodingRepository {
 	const repository = repositoryOf(value);
 	if (repository.host !== "qorpera") throw new Error("INVALID_CODE_HOST_JOB");
@@ -2363,29 +2189,19 @@ export function keptRepositoryOf(value: unknown): CloudCodingRepository {
 }
 
 export type CodeAreaChecked =
-	/** Nothing is seeded at the repository's place: its first session has not started it yet. */
 	| { state: "absent" }
 	| {
 			state: "present";
-			/** The default branch's commit. */
 			mainSha: string;
 			refs: CodeAreaRef[];
 			refsSha256: string;
-			/** `repo.git/shallow` exists: history may be cut, and gc refuses. */
 			shallow: boolean;
-			/** The session ids that have a worktree folder under worktrees/. */
 			worktrees: string[];
-			/** `git count-objects -v`: loose objects, packs, and what both take on disk. */
 			objects: { loose: number; packs: number; sizeKiB: number };
-			/** What the check repaired: main/'s HEAD, or main/'s files (removed and added again). */
 			repaired: "none" | "head" | "files";
 			restored: string[];
 	  };
 
-/** Whether main/ holds exactly the commit's files: every path of its tree and no other (but a submodule's empty
- * folder), each of its kind (a file, a link, a folder) and, for a file or a link, of its size. No file's content is
- * read for that. Sizes alone also differ where the repository's own attributes convert a file at checkout (its line
- * endings), so a difference in sizes only is settled by git's status, which compares content; `deep` asks it always. */
 async function mainHolds(run: Run, commit: string, deep: boolean): Promise<boolean> {
 	const listing = await run.gitOk(
 		run.repo,
@@ -2393,13 +2209,10 @@ async function mainHolds(run: Run, commit: string, deep: boolean): Promise<boole
 		"CODE_HOST_TREE_UNREADABLE",
 		{ maximumOutputBytes: MAX_LISTING },
 	);
-	// Paths as their bytes, one character each: names are compared, never shown.
 	const wanted = new Map<string, string>(),
 		submodules = new Set<string>();
 	for (const { mode, type, size, path } of treeRecords(listing)) {
 		const name = path.toString("latin1");
-		// A submodule's commit is never checked out: its place is an empty folder, or none, as git itself takes it, and
-		// so are the folders that lead to nothing else.
 		if (type === "commit") submodules.add(name);
 		else wanted.set(name, `${mode === "120000" ? "l" : "f"} ${size}`);
 		for (let slash = name.indexOf("/"); slash >= 0; slash = name.indexOf("/", slash + 1))
@@ -2417,7 +2230,6 @@ async function mainHolds(run: Run, commit: string, deep: boolean): Promise<boole
 	for (let index = 0; index < fields.length; index += 3) {
 		const kind = fields[index],
 			name = fields[index + 2];
-		// main/'s own link to git's folder for it, which `prepare` keeps.
 		if (name === ".git" && kind === "f") continue;
 		const want = wanted.get(name);
 		if (want === undefined) {
@@ -2442,11 +2254,6 @@ async function mainHolds(run: Run, commit: string, deep: boolean): Promise<boole
 	]);
 }
 
-/** Nightly care's first job: what a repository kept in Qorpera holds, with main/ repaired when it is not at the
- * default branch. This is `startCodeArea`'s repair alone, without its power to make a repository: a place where
- * nothing is seeded answers `absent`, and nothing is written there. main/'s HEAD at another commit is moved by
- * `moveBase`'s checkout; a main/ that is missing or half there, or whose files are not the default branch's
- * (`mainHolds`), is removed and added again. `deep` also compares every file's content. */
 export async function checkCodeArea(
 	job: CodeHostJob,
 	value: { repository: CloudCodingRepository },
@@ -2469,7 +2276,6 @@ export async function checkCodeArea(
 				await moveBase(run, "present", base, mainSha, mainSha);
 				repaired = "head";
 			}
-			// A checkout leaves a file git does not know in its place, so the files are looked at after it too.
 			if (!(await mainHolds(run, mainSha, deep))) {
 				await moveBase(run, "partial", base, mainSha, mainSha);
 				repaired = "files";
@@ -2507,9 +2313,6 @@ export async function checkCodeArea(
 	});
 }
 
-/** fsck's own exit status in the first line, or `timeout` when it was stopped (TERM, and KILL 10 s later), then the
- * start of what it said. The status goes through a file, since `timeout`'s own could be fsck's: without the file,
- * `timeout` must say that it stopped the command (124, or 137 after the KILL), or the command never ran. */
 const FSCK = `out=$1 status=$2 seconds=$3; shift 3
 timeout -k 10 "$seconds" /bin/sh -c '"$@"; echo "$?" >"$0"' "$status" "$@" >"$out" 2>&1
 stopped=$?
@@ -2518,10 +2321,6 @@ elif [ "$stopped" -eq 124 ] || [ "$stopped" -eq 137 ]; then echo timeout
 else cat -- "$out" >&2; exit 1; fi
 exec head -c 61440 -- "$out"`;
 
-/** Nightly care's second job: `git fsck --connectivity-only`, which finds a missing or unreadable commit, tree or
- * file version behind any ref, diary line or worktree, and reads no file's content (the bundle's proof does that, on
- * the code host's own disk). It is stopped after `maximumMs` (default 30 minutes). `detail` is the first 2,000
- * characters of what fsck said. */
 export async function fsckCodeArea(
 	job: CodeHostJob,
 	value: { repository: CloudCodingRepository },
@@ -2563,19 +2362,10 @@ export async function fsckCodeArea(
 	});
 }
 
-/** Where a bundle's pieces go as they leave the code host, in order. */
 export interface CodeBundleSink {
 	write(chunk: Uint8Array): Promise<void>;
 }
 
-/** Nightly care's copy out: every ref of a repository kept in Qorpera in one bundle (`git bundle create --all`),
- * made in the scratch and proven to restore before a byte leaves: `bundle verify`, then a fetch of every ref into a
- * new scratch repository that borrows nothing, whose refs must be the code area's (the fetch reads and checks every
- * object, on the code host's own disk). The bundle's sha256 and size are taken in the code host, and it is read out
- * in pieces of `chunkBytes` (default 16 MiB), one exec each, handed to `sink` in order; what was handed over has that
- * sha256, or the job fails. Refuses (CodeHostRefusal) with CODE_HOST_BUNDLE_REFS_MOVED when the refs are not
- * `refsSha256` any more, and with CODE_HOST_BUNDLE_TOO_LARGE over `maximumBytes` (default 2 GiB). A session's
- * uncommitted files are in no bundle. */
 export async function bundleCodeArea(
 	job: CodeHostJob,
 	value: { repository: CloudCodingRepository; refsSha256: string },
@@ -2617,7 +2407,6 @@ export async function bundleCodeArea(
 			"CODE_HOST_BUNDLE_FAILED",
 		);
 		await run.gitOk(proof, ["bundle", "verify", "--quiet", file], "CODE_HOST_BUNDLE_FAILED");
-		// The bundle also names each worktree's HEAD, outside refs/: a restore makes no worktree, so those stay behind.
 		await run.gitOk(
 			proof,
 			["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", file, "+refs/*:refs/*"],
@@ -2625,7 +2414,6 @@ export async function bundleCodeArea(
 		);
 		const restored = (await run.refs(proof)).map(({ name, sha: objectName }) => ({ name, sha: objectName }));
 		if (codeRefsSha256(restored) !== refsSha256) {
-			// A ref that moved while the bundle was made is no fault of the bundle's: the caller starts again.
 			if (codeRefsSha256((await keptRefs(run)).refs) !== refsSha256)
 				throw new CodeHostRefusal("CODE_HOST_BUNDLE_REFS_MOVED", [run.area]);
 			throw new CodeHostJobFailure("CODE_HOST_BUNDLE_FAILED", "the bundle does not restore every ref");
@@ -2650,7 +2438,6 @@ export async function bundleCodeArea(
 	});
 }
 
-/** What git keeps in its folder for a worktree while a merge, a pick, a revert, a bisect or a rebase is under way. */
 export const WORKTREE_IN_PROGRESS = [
 	"MERGE_HEAD",
 	"CHERRY_PICK_HEAD",
@@ -2661,8 +2448,6 @@ export const WORKTREE_IN_PROGRESS = [
 	"sequencer",
 ] as const;
 
-/** Retire's first job for one session: its worktree's files are removed only when the folder's copy is exactly its
- * branch's head, so the branch gives every file back. Answers why the worktree stays, or null when its files went. */
 async function retireFiles(run: Run, workerId: string): Promise<string | null> {
 	const tree = `${run.code}/worktrees/${workerId}`,
 		admin = `${run.repo}/worktrees/${workerId}`,
@@ -2678,8 +2463,6 @@ async function retireFiles(run: Run, workerId: string): Promise<string | null> {
 		...WORKTREE_IN_PROGRESS.map((name) => `${admin}/${name}`),
 	]);
 	if (treeType !== "directory" || adminType !== "directory") return "NOT_THERE";
-	// The two link files as `addCodeWorktree` reads them, and commondir, which says whose objects, refs and config git
-	// takes for this worktree: every git command below runs on this folder.
 	if (linkType !== "file" || backType !== "file" || commonType !== "file") return "LINKS_DIFFER";
 	const [linkBytes, backBytes, commonBytes, headBytes] = await run.readMany(
 		headType === "file"
@@ -2699,8 +2482,6 @@ async function retireFiles(run: Run, workerId: string): Promise<string | null> {
 	});
 	if (!head) return "NO_BRANCH";
 	if (progress.some((type) => type !== "none")) return "IN_PROGRESS";
-	// git makes an empty refs/ in its folder for every worktree. A ref in it is the worktree's own (a bisect's, a
-	// rebase's), and no branch keeps what it names.
 	if (refsType !== "none") {
 		if (refsType !== "directory") return "IN_PROGRESS";
 		const own = await run.command([
@@ -2717,20 +2498,15 @@ async function retireFiles(run: Run, workerId: string): Promise<string | null> {
 		if (own.status !== 0) throw new CodeHostJobFailure("CODE_HOST_INSPECT_FAILED", tail(own.stderr));
 		if (own.stdout.length) return "IN_PROGRESS";
 	}
-	// The names first: a head `addCodeWorktree` would refuse could never be given back. Its rules: the code host's, then
-	// the company folder's where this worktree holds them.
 	const records = await run.checkNames(run.repo, head).catch((error: unknown) => {
 		if (error instanceof CodeHostRefusal) return null;
 		throw error;
 	});
 	if (!records || codeFolderRefuses(run.area, records, `worktrees/${workerId}`).length) return "NAMES_REFUSED";
-	// And no repository inside this one, in the head or in the folder, before git's status walks the folder.
 	if (records.some((record) => record.type === "commit")) return "SUBMODULE";
 	const nested = await run.command(["/usr/bin/find", tree, "-mindepth", "2", "-iname", ".git", "-print", "-quit"]);
 	if (nested.status !== 0) throw new CodeHostJobFailure("CODE_HOST_INSPECT_FAILED", tail(nested.stderr));
 	if (nested.stdout.length) return "SUBMODULE";
-	// A file the index tells git not to look at (assume-unchanged, skip-worktree) could differ from the head unseen by
-	// status: every entry must be a plain one, which `ls-files -v` marks `H`.
 	const plain = await run.sh(
 		'out=$1; shift; "$@" >"$out" || exit 2; grep -q -v "^H " "$out"; case $? in 1) exit 0 ;; 0) exit 1 ;; *) exit 2 ;; esac',
 		[
@@ -2754,15 +2530,11 @@ async function retireFiles(run: Run, workerId: string): Promise<string | null> {
 		"--ignore-submodules=all",
 	]);
 	if (!clean) return "NOT_CLEAN";
-	// Not `git worktree remove`: its own status enters submodules, in a tree the session controls.
 	const removed = await run.command(["/usr/bin/rm", "-rf", "--", tree]);
 	if (removed.status !== 0) throw new CodeHostJobFailure("CODE_HOST_RETIRE_FAILED", tail(removed.stderr));
 	return null;
 }
 
-/** Retire's second job for one session, in a job that sees what the first one's save left: with the files gone,
- * git's folder for the worktree goes too. Files that are still there mean the folder dropped their removal because
- * something changed meanwhile: everything stays. */
 async function retireGitFolder(run: Run, workerId: string): Promise<string | null> {
 	const tree = `${run.code}/worktrees/${workerId}`,
 		admin = `${run.repo}/worktrees/${workerId}`;
@@ -2775,16 +2547,6 @@ async function retireGitFolder(run: Run, workerId: string): Promise<string | nul
 	return null;
 }
 
-/** Nightly care's retiring of archived sessions' worktrees (at most 20 a job), in two jobs. `files` removes a
- * worktree's files when all of this holds, and says which did not (`reason`) when it leaves them:
- * both folders are there (NOT_THERE) with their link files as git made them (LINKS_DIFFER); the worktree's HEAD is its
- * session's branch (HEAD_NOT_ITS_BRANCH), which is a commit (NO_BRANCH); no merge, pick, revert, bisect or rebase is
- * under way and the worktree has no refs of its own (IN_PROGRESS); the head's names pass `addCodeWorktree`'s check
- * (NAMES_REFUSED); neither the head nor the folder holds a repository inside (SUBMODULE); and git's status of the
- * folder, untracked and ignored files included, prints nothing (NOT_CLEAN). `git-folder`, in a later job, removes
- * git's own folder for a worktree whose files are gone, and leaves one whose files are still there
- * (FILES_STILL_THERE). The branch always stays: `addCodeWorktree` gives a follow-up its worktree back from it.
- * Whether a session may be retired at all (archived, not attached, no turn waiting) is the caller's to know. */
 export async function retireCodeWorktrees(
 	job: CodeHostJob,
 	value: { repository: CloudCodingRepository; workerIds: readonly string[] },
@@ -2817,12 +2579,6 @@ export async function retireCodeWorktrees(
 	});
 }
 
-// The change record, the undo and the download of a repository kept in Qorpera (own code storage, step 2b). Each is a
-// job of its own on a kept repository whose default branch is there. Only the undo moves a ref, through `moveBase` as a
-// landing does, and as its last step: a job that fails or is cancelled before it leaves nothing behind.
-
-/** A step 2b job's place: a seeded repository kept in Qorpera (a copy of a GitHub repository is refused, as nightly
- * care refuses it), with its default branch and that branch's commit. */
 async function keptArea(run: Run, options: { readOnly?: boolean } = {}) {
 	const area = await run.prepare(undefined, options);
 	if (!area.seeded) throw new CodeHostRefusal("CODE_HOST_NOT_SEEDED", [run.area]);
@@ -2834,8 +2590,6 @@ async function keptArea(run: Run, options: { readOnly?: boolean } = {}) {
 	return { area, base, mainSha };
 }
 
-/** What stands at each of the platform's own paths in a code area, asked for as many as one command carries: a folder
- * (`folders`) or a file is there, or nothing; a link is refused, and so is anything else. */
 async function ownPaths(
 	run: Run,
 	folders: readonly string[],
@@ -2868,13 +2622,10 @@ async function ownPaths(
 	return type;
 }
 
-/** One change's record file, as the executor rendered it. */
 export interface CodeChangeRecordFile {
 	n: number;
-	/** The file's text; with `diff`, a function of what the job found between the two commits. */
 	text: string | ((diff: CodeChangeDiff) => string);
 	diff?: { before: string; after: string };
-	/** The picture's git blob and the folder path it is copied to (`code/<owner>/<name>/changes/<n>.<ext>`). */
 	picture?: { blob: string; to: string };
 }
 export interface CodeChangeArchiveFile {
@@ -2917,8 +2668,6 @@ function recordText(value: unknown): string {
 	return value;
 }
 
-/** Each file's bytes from stdin, one after the other, each under git's own lock name and then renamed over its place.
- * The arguments are the files' paths and sizes in turn. */
 const WRITE_RECORDS = `umask 022
 while [ "$#" -gt 0 ]; do
 	rm -f -- "$1.lock" || exit 1
@@ -2927,20 +2676,11 @@ while [ "$#" -gt 0 ]; do
 	mv -fT -- "$1.lock" "$1" || exit 1
 	shift 2
 done`;
-/** One file version from git's objects, written the same way. */
 const WRITE_PICTURE = `to=$1; shift; umask 022
 rm -f -- "$to.lock" || exit 1
 "$@" >"$to.lock" || exit 1
 exec mv -fT -- "$to.lock" "$to"`;
 
-/** The change record's files of a repository kept in Qorpera (step 2b): `changes/<n>.md` for each record, with the
- * session's picture copied out of git beside it (`changes/<n>.png`, `.jpg` or `.webp`, the bytes of exactly that git
- * blob), and, when given, the list `changes/index.md`. A file that already holds its bytes is left. A record with
- * `diff` is rendered with what differs between its two commits, and that is answered in `diffs`. `written` names the
- * records whose file now holds their text. What a restore took out of the repository cannot fail the job, or no file
- * of the repository would be written again: a record whose `diff` names a commit that is not here is left unwritten
- * and out of `written`, and a picture whose blob is not here (or is no file version of at most 4 MiB) is not copied
- * while its record is written. The job never touches a ref, and the folder saves what it wrote when it ends. */
 export async function writeCodeChangeRecords(
 	job: CodeHostJob,
 	value: {
@@ -3158,9 +2898,6 @@ export type CodeChangeUndoApplied =
 	  }
 	| { state: "nothing"; mainSha: string };
 
-/** An undo's answer. `undone`: the default branch moved from `mainBefore` to the undo's commit `mainAfter`, which
- * changed `diff`; `replayed` when an earlier run of the same request had made it. `nothing`: the default branch no
- * longer holds what the change did, and stays where it is. */
 export type CodeChangeUndone = CodeChangeUndoApplied | CodeChangeUndoDryRun;
 
 export type CodeChangeUndoInput = {
@@ -3384,7 +3121,6 @@ export async function undoCodeChange(job: CodeHostJob, value: CodeChangeUndoInpu
 			.toString("latin1")
 			.trim();
 		if (!SHA.test(next)) throw new CodeHostJobFailure("CODE_HOST_UNDO_FAILED", "no undo commit");
-		// A file put back may differ from a newer one only by case.
 		const undoRecords = await run.checkNames(run.repo, next);
 		const undoRefused = codeFolderRefuses(run.area, undoRecords, CODE_FOLDER_ANY_SESSION);
 		if (undoRefused.length) throw new CodeHostRefusal("CODE_HOST_NAMES_FOLDER_REFUSES", undoRefused);
@@ -3405,30 +3141,18 @@ export async function undoCodeChange(job: CodeHostJob, value: CodeChangeUndoInpu
 	});
 }
 
-/** A download's file name: one plain name ending in what its kind is, `.zip` or `.bundle`. */
 function downloadName(value: unknown): string {
 	if (typeof value !== "string" || !/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,190}\.(zip|bundle)$/.test(value))
 		throw new Error("INVALID_CODE_HOST_JOB");
 	return value;
 }
 
-/** The made file into downloads/, after the files of its kind that stood there (their lock names too): one zip and
- * one bundle stay at most. */
 const PUBLISH_DOWNLOAD = `dir=$1 made=$2 name=$3 kind=$4; umask 022
 mkdir -p -- "$dir" || exit 1
 find "$dir" -mindepth 1 -maxdepth 1 ! -type d \\( -name "*.$kind" -o -name "*.$kind.lock" \\) -exec rm -f -- {} + || exit 1
 cat -- "$made" >"$dir/$name.lock" || exit 1
 exec mv -fT -- "$dir/$name.lock" "$dir/$name"`;
 
-/** The code of a repository kept in Qorpera as one file a member downloads (step 2b), made in the scratch and then
- * put at `code/<owner>/<name>/downloads/<fileName>`. `files` is the default branch's files as a zip
- * (`git archive --format=zip`, every path under `<name>/`; what the repository's own `.gitattributes` marks
- * `export-ignore` is left out, as git does). `history` is the default branch with its history as a git bundle of
- * `HEAD` and that branch, for a developer: it is verified and cloned in the scratch, and that clone's `HEAD` must be
- * the branch at its commit, so a plain `git clone` of the file checks the code out. The sessions' branches and the
- * mark are in neither. Over `maximumBytes` (default 200 MiB, which keeps clear of a folder file's 256 MiB) it is
- * refused with `CODE_HOST_DOWNLOAD_TOO_LARGE` and nothing is written. The file replaces whatever of its kind stood in
- * downloads/. Answers its folder path, its size and SHA-256, and the commit it was made from. */
 export async function archiveCodeArea(
 	job: CodeHostJob,
 	value: { repository: CloudCodingRepository; file: "files" | "history"; fileName: string },
@@ -3462,7 +3186,6 @@ export async function archiveCodeArea(
 			const proof = `${run.directory}/proof`;
 			await run.gitOk(run.repo, ["bundle", "create", "--quiet", made, "HEAD", base], "CODE_HOST_DOWNLOAD_FAILED");
 			await run.gitOk(run.repo, ["bundle", "verify", "--quiet", made], "CODE_HOST_DOWNLOAD_FAILED");
-			// What a developer does with the file. Without its files: the clone's HEAD says what would be checked out.
 			const cloned = await run.command([
 				run.layout.git,
 				"--no-replace-objects",
@@ -3498,9 +3221,6 @@ export async function archiveCodeArea(
 	});
 }
 
-/** Downloads removed from `code/<owner>/<name>/downloads/` by their file names (at most 20; an expired request's
- * file). A name that is not there, or is a folder, is left out of `removed`; the folder itself goes when the last
- * file went. */
 export async function removeCodeDownloads(
 	job: CodeHostJob,
 	value: { repository: CloudCodingRepository; fileNames: readonly string[] },
@@ -3515,7 +3235,6 @@ export async function removeCodeDownloads(
 		await keptArea(run);
 		const folder = `${run.code}/downloads`;
 		if ((await ownPaths(run, [folder], [])).get(folder) === "none" || !fileNames.length) return { removed: [] };
-		// A link by a download's name goes as a file does: `rm` takes the link away, never what it points at.
 		const removed = await run.sh(
 			'dir=$1; shift; for n do if [ -L "$dir/$n" ] || [ -f "$dir/$n" ]; then rm -f -- "$dir/$n" || exit 1; printf "%s\\n" "$n"; fi; done; rmdir -- "$dir" 2>/dev/null; exit 0',
 			[folder, ...fileNames],
@@ -3525,11 +3244,7 @@ export async function removeCodeDownloads(
 	});
 }
 
-/** One path of a commit: a regular file (mode 100644 or 100755) with its bytes, something else (a folder, a link or a
- * submodule), or nothing. The shape of 5h's `CodingSetupSource`. */
 export type CodeCommitEntry = { kind: "missing" } | { kind: "file"; bytes: Uint8Array } | { kind: "other" };
-/** A path of one commit, as git holds it: its entry (a file's bytes cut after maxBytes + 1), and its blob's id when it
- * is a regular file. */
 export interface CodeCommitFile {
 	entry: CodeCommitEntry;
 	blob: string | null;
@@ -3540,8 +3255,6 @@ export async function readCommitChecksFile(run: Run, commit: string): Promise<Co
 	return await commitFileFromEntry(run, entry, CODE_CHECKS_READ_BYTES);
 }
 
-/** One path of a commit of the code area, read by git (`ls-tree`, then `cat-file`) and never from a worktree. `path`
- * and `maxBytes` are the caller's to check. */
 async function commitTreeEntryAt(
 	run: Run,
 	gitDir: string,
@@ -4074,91 +3787,181 @@ export async function listCodeBranches(
 	const repository = keptRepositoryOf(input.repository);
 	return withJob(job, repository, async (run) => {
 		const { base, mainSha } = await keptArea(run, { readOnly: true });
-		const allRefs = await run.refs(run.repo);
-		const codingRefs = allRefs.filter(
-			(r) => r.name.startsWith("refs/heads/qorpera/coding/") && r.type === "commit" && !r.symref,
-		);
-		const importedRefs = allRefs.filter(
-			(r) => r.name.startsWith("refs/qorpera/imported/heads/") && r.type === "commit" && !r.symref,
-		);
 		const maxListed = 100;
-		const codingPicked = codingRefs.slice(0, maxListed);
-		const importedPicked = importedRefs.slice(0, maxListed);
-		const mainMetaOut = (
-			await run.gitOk(run.repo, ["log", "-n", "1", "--format=%cI%x1f%s", mainSha], "CODE_HOST_QUERY_FAILED")
-		)
-			.toString("utf8")
-			.trim();
-		const [mainDate = "", ...mainSubj] = mainMetaOut.split("\x1f");
-		const inspectRefs = async (
-			refs: { name: string; sha: string }[],
-		): Promise<Map<string, { ahead: number; behind: number; committedAt: string; subject: string }>> => {
-			const meta = new Map<string, { ahead: number; behind: number; committedAt: string; subject: string }>();
-			for (let at = 0; at < refs.length; at += 50) {
-				const part = refs.slice(at, at + 50);
-				const ran = await run.sh(
-					'git=$1; repo=$2; main=$3; shift 3; for ref do counts=$("$git" --no-replace-objects --git-dir="$repo" rev-list --left-right --count "$main...$ref") || exit 1; info=$("$git" --no-replace-objects --git-dir="$repo" log -n 1 --format="%cI%x1f%s" "$ref") || exit 1; printf "%s\\037%s\\037%s\\0" "$ref" "$counts" "$info"; done',
-					[run.layout.git, run.repo, mainSha, ...part.map((r) => r.name)],
-					{ maximumOutputBytes: MAX_READ },
-				);
-				if (ran.status !== 0) throw new CodeHostJobFailure("CODE_HOST_QUERY_FAILED", tail(ran.stderr));
-				for (const record of ran.stdout.toString("utf8").split("\0")) {
-					if (!record) continue;
-					const [refName = "", counts = "", committedAt = "", ...subj] = record.split("\x1f");
-					const [behindRaw = "0", aheadRaw = "0"] = counts.trim().split(/\s+/);
-					meta.set(refName, {
-						behind: Number(behindRaw) || 0,
-						ahead: Number(aheadRaw) || 0,
-						committedAt,
-						subject: clipUtf8String(
-							subj
-								.join("\x1f")
-								.replace(/[\r\n]+/g, " ")
-								.trim(),
-							200,
-						),
-					});
+		const cleanSubject = (raw: string) => clipUtf8String(raw.replace(/[\r\n]+/g, " ").trim(), 200);
+		const listed = await run.git(
+			run.repo,
+			[
+				"for-each-ref",
+				"--sort=-committerdate",
+				`--format=%(refname)%00%(objectname)%00%(objecttype)%00%(symref)%00%(committerdate:iso-strict)%00%(ahead-behind:${mainSha})%00%(contents:subject)%00`,
+				"refs/heads/qorpera/coding",
+				"refs/qorpera/imported/heads",
+				base,
+			],
+			{ maximumOutputBytes: MAX_REFS },
+		);
+		if (listed.status === 0) {
+			const fields = listed.stdout.toString("utf8").split("\0");
+			let mainDate = "";
+			let mainSubject = "";
+			const coding: CodeBranchSummary[] = [];
+			const imported: CodeBranchSummary[] = [];
+			let codingTotal = 0;
+			let importedTotal = 0;
+			for (let idx = 0; idx + 6 < fields.length; idx += 7) {
+				const refName = (fields[idx] ?? "").replace(/^\n/, "");
+				const objectName = fields[idx + 1] ?? "";
+				const objectType = fields[idx + 2] ?? "";
+				const symref = fields[idx + 3] ?? "";
+				const committedAt = fields[idx + 4] ?? "";
+				const aheadBehind = fields[idx + 5] ?? "";
+				const subject = cleanSubject(fields[idx + 6] ?? "");
+				if (!refName || !SHA.test(objectName) || objectType !== "commit" || symref) continue;
+				if (refName === base) {
+					mainDate = committedAt;
+					mainSubject = subject;
+					continue;
+				}
+				const [aheadRaw = "0", behindRaw = "0"] = aheadBehind.trim().split(/\s+/);
+				const ahead = Number(aheadRaw) || 0;
+				const behind = Number(behindRaw) || 0;
+				if (refName.startsWith("refs/heads/qorpera/coding/")) {
+					codingTotal += 1;
+					if (coding.length < maxListed) {
+						const workerId = refName.slice("refs/heads/qorpera/coding/".length);
+						coding.push({
+							name: `qorpera/coding/${workerId}`,
+							ref: refName,
+							sha: objectName,
+							workerId,
+							ahead,
+							behind,
+							committedAt,
+							subject,
+						});
+					}
+				} else if (refName.startsWith("refs/qorpera/imported/heads/")) {
+					importedTotal += 1;
+					if (imported.length < maxListed) {
+						imported.push({
+							name: refName.slice("refs/qorpera/imported/heads/".length),
+							ref: refName,
+							sha: objectName,
+							ahead,
+							behind,
+							committedAt,
+							subject,
+						});
+					}
 				}
 			}
-			return meta;
-		};
-		const meta = await inspectRefs([...codingPicked, ...importedPicked]);
-		const coding: CodeBranchSummary[] = codingPicked.map((r) => {
-			const info = meta.get(r.name) ?? { ahead: 0, behind: 0, committedAt: "", subject: "" };
-			const workerId = r.name.slice("refs/heads/qorpera/coding/".length);
 			return {
-				name: `qorpera/coding/${workerId}`,
-				ref: r.name,
-				sha: r.sha,
-				workerId,
-				...info,
+				main: {
+					name: repository.baseBranch,
+					ref: base,
+					sha: mainSha,
+					committedAt: mainDate,
+					subject: mainSubject,
+				},
+				coding,
+				imported,
+				codingMore: Math.max(0, codingTotal - coding.length),
+				importedMore: Math.max(0, importedTotal - imported.length),
 			};
-		});
-		const imported: CodeBranchSummary[] = importedPicked.map((r) => {
-			const info = meta.get(r.name) ?? { ahead: 0, behind: 0, committedAt: "", subject: "" };
-			return {
-				name: r.name.slice("refs/qorpera/imported/heads/".length),
-				ref: r.name,
-				sha: r.sha,
-				...info,
-			};
-		});
+		}
+		// WHY: Production code hosts pin Git 2.56 (native %(ahead-behind:)); this fallback only handles local dev Git < 2.41.
+		if (!listed.stderr.includes("ahead-behind")) {
+			throw new CodeHostJobFailure("CODE_HOST_QUERY_FAILED", tail(listed.stderr));
+		}
+		const fallbackOut = await run.gitOk(
+			run.repo,
+			[
+				"for-each-ref",
+				"--sort=-committerdate",
+				"--format=%(refname)%00%(objectname)%00%(objecttype)%00%(symref)%00%(committerdate:iso-strict)%00%(contents:subject)%00",
+				"refs/heads/qorpera/coding",
+				"refs/qorpera/imported/heads",
+				base,
+			],
+			"CODE_HOST_QUERY_FAILED",
+			{ maximumOutputBytes: MAX_REFS },
+		);
+		const fallbackFields = fallbackOut.toString("utf8").split("\0");
+		let mainDate = "";
+		let mainSubject = "";
+		const codingRefs: { name: string; sha: string; committedAt: string; subject: string }[] = [];
+		const importedRefs: { name: string; sha: string; committedAt: string; subject: string }[] = [];
+		for (let idx = 0; idx + 5 < fallbackFields.length; idx += 6) {
+			const refName = (fallbackFields[idx] ?? "").replace(/^\n/, "");
+			const objectName = fallbackFields[idx + 1] ?? "";
+			const objectType = fallbackFields[idx + 2] ?? "";
+			const symref = fallbackFields[idx + 3] ?? "";
+			const committedAt = fallbackFields[idx + 4] ?? "";
+			const subject = cleanSubject(fallbackFields[idx + 5] ?? "");
+			if (!refName || !SHA.test(objectName) || objectType !== "commit" || symref) continue;
+			if (refName === base) {
+				mainDate = committedAt;
+				mainSubject = subject;
+			} else if (refName.startsWith("refs/heads/qorpera/coding/")) {
+				codingRefs.push({ name: refName, sha: objectName, committedAt, subject });
+			} else if (refName.startsWith("refs/qorpera/imported/heads/")) {
+				importedRefs.push({ name: refName, sha: objectName, committedAt, subject });
+			}
+		}
+		const codingPicked = codingRefs.slice(0, maxListed);
+		const importedPicked = importedRefs.slice(0, maxListed);
+		const countsByRef = new Map<string, { ahead: number; behind: number }>();
+		const picked = [...codingPicked, ...importedPicked];
+		for (let at = 0; at < picked.length; at += MAX_REF_ARGS) {
+			const part = picked.slice(at, at + MAX_REF_ARGS);
+			const ran = await run.sh(
+				'git=$1; repo=$2; main=$3; shift 3; for ref do counts=$("$git" --no-replace-objects --git-dir="$repo" rev-list --left-right --count "$main...$ref") || exit 1; printf "%s\\037%s\\0" "$ref" "$counts"; done',
+				[run.layout.git, run.repo, mainSha, ...part.map((r) => r.name)],
+				{ maximumOutputBytes: MAX_READ },
+			);
+			if (ran.status !== 0) throw new CodeHostJobFailure("CODE_HOST_QUERY_FAILED", tail(ran.stderr));
+			for (const record of ran.stdout.toString("utf8").split("\0")) {
+				if (!record) continue;
+				const [refName = "", counts = ""] = record.split("\x1f");
+				const [behindRaw = "0", aheadRaw = "0"] = counts.trim().split(/\s+/);
+				countsByRef.set(refName, { behind: Number(behindRaw) || 0, ahead: Number(aheadRaw) || 0 });
+			}
+		}
 		return {
 			main: {
 				name: repository.baseBranch,
 				ref: base,
 				sha: mainSha,
 				committedAt: mainDate,
-				subject: clipUtf8String(
-					mainSubj
-						.join("\x1f")
-						.replace(/[\r\n]+/g, " ")
-						.trim(),
-					200,
-				),
+				subject: mainSubject,
 			},
-			coding,
-			imported,
+			coding: codingPicked.map((r) => {
+				const counts = countsByRef.get(r.name) ?? { ahead: 0, behind: 0 };
+				const workerId = r.name.slice("refs/heads/qorpera/coding/".length);
+				return {
+					name: `qorpera/coding/${workerId}`,
+					ref: r.name,
+					sha: r.sha,
+					workerId,
+					ahead: counts.ahead,
+					behind: counts.behind,
+					committedAt: r.committedAt,
+					subject: r.subject,
+				};
+			}),
+			imported: importedPicked.map((r) => {
+				const counts = countsByRef.get(r.name) ?? { ahead: 0, behind: 0 };
+				return {
+					name: r.name.slice("refs/qorpera/imported/heads/".length),
+					ref: r.name,
+					sha: r.sha,
+					ahead: counts.ahead,
+					behind: counts.behind,
+					committedAt: r.committedAt,
+					subject: r.subject,
+				};
+			}),
 			codingMore: Math.max(0, codingRefs.length - codingPicked.length),
 			importedMore: Math.max(0, importedRefs.length - importedPicked.length),
 		};
@@ -4409,26 +4212,64 @@ export async function pruneCodeArea(
 					}
 				}
 				if (clean.length > 0) {
-					const mergedResult = await run.git(run.repo, [
-						"for-each-ref",
-						"--merged",
-						mainSha,
-						"--format=%(refname)",
-						"refs/heads/qorpera/coding",
-					]);
+					const mergedResult = await run.git(
+						run.repo,
+						["for-each-ref", "--merged", mainSha, "--format=%(refname)", "refs/heads/qorpera/coding"],
+						{ maximumOutputBytes: MAX_REFS },
+					);
 					const mergedRefs =
 						mergedResult.status === 0
 							? new Set(mergedResult.stdout.toString("utf8").split("\n").filter(Boolean))
 							: undefined;
-					for (const { workerId, ref, branchSha } of clean) {
+					const toDelete: { workerId: string; ref: string; branchSha: string }[] = [];
+					for (const candidate of clean) {
 						if (mergedRefs) {
-							if (!mergedRefs.has(ref)) continue;
+							if (!mergedRefs.has(candidate.ref)) continue;
 						} else {
-							const merged = await run.git(run.repo, ["merge-base", "--is-ancestor", branchSha, mainSha]);
+							const merged = await run.git(run.repo, [
+								"merge-base",
+								"--is-ancestor",
+								candidate.branchSha,
+								mainSha,
+							]);
 							if (merged.status !== 0) continue;
 						}
-						const deleted = await run.git(run.repo, ["update-ref", "-d", ref, branchSha]);
-						if (deleted.status === 0) deletedBranches.push(`qorpera/coding/${workerId}`);
+						toDelete.push(candidate);
+					}
+					if (toDelete.length > 0) {
+						const batchDelete = async (
+							items: readonly { workerId: string; ref: string; branchSha: string }[],
+						) => {
+							const stdin = Buffer.from(
+								items.map(({ ref, branchSha }) => `delete ${ref} ${branchSha}\n`).join(""),
+								"utf8",
+							);
+							return await run.git(run.repo, ["update-ref", "--no-deref", "--stdin"], { stdin });
+						};
+						const deleted = await batchDelete(toDelete);
+						if (deleted.status === 0) {
+							for (const { workerId } of toDelete) deletedBranches.push(`qorpera/coding/${workerId}`);
+						} else {
+							const latest = await run.refsNamed(toDelete.map(({ ref }) => ref));
+							const matching = toDelete.filter(({ ref, branchSha }) => {
+								try {
+									return latest(ref) === branchSha;
+								} catch {
+									return false;
+								}
+							});
+							if (matching.length > 0) {
+								const retried = await batchDelete(matching);
+								if (retried.status === 0) {
+									for (const { workerId } of matching) deletedBranches.push(`qorpera/coding/${workerId}`);
+								} else {
+									for (const { workerId, ref, branchSha } of matching) {
+										const single = await run.git(run.repo, ["update-ref", "-d", ref, branchSha]);
+										if (single.status === 0) deletedBranches.push(`qorpera/coding/${workerId}`);
+									}
+								}
+							}
+						}
 					}
 				}
 			}

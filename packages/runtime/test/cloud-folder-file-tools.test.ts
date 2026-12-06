@@ -911,9 +911,13 @@ it("reads a link's target in windows that each fit one result, however much its 
 
 it("cuts a listed link's target, and a first link's further when its path is long", async () => {
 	const long = "\u0001".repeat(4095);
-	// Its path, escaped and shown twice (the entry and where to go on), leaves less than 512 bytes of the target room.
 	const wide = `docs/${"&".repeat(2400)}`;
-	const f = await fixture({ files: { "docs/b.md": "b" }, links: { [wide]: long, "docs/a": long, "docs/c": "b.md" } });
+	const extraLinks: Record<string, string> = {};
+	for (let i = 1; i <= 6; i++) extraLinks[`docs/z${i}`] = long;
+	const f = await fixture({
+		files: { "docs/b.md": "b" },
+		links: { [wide]: long, "docs/a": long, "docs/c": "b.md", ...extraLinks },
+	});
 	const first = await f.call("company_list", { path: "docs", after: null, limit: 50 });
 	expect(fitsOneResult(String(first.value))).toBe(true);
 	const page = listing(first);
@@ -930,6 +934,12 @@ it("cuts a listed link's target, and a first link's further when its path is lon
 			{ path: "docs/a", kind: "symlink", target: "\u0001".repeat(512), targetCut: true },
 			{ path: "docs/b.md", kind: "file", bytes: 1 },
 			{ path: "docs/c", kind: "symlink", target: "b.md" },
+			...Array.from({ length: 6 }, (_, i) => ({
+				path: `docs/z${i + 1}`,
+				kind: "symlink",
+				target: "\u0001".repeat(512),
+				targetCut: true,
+			})),
 		],
 		after: null,
 	});
@@ -1963,4 +1973,68 @@ it("moves a folder only as of the model's own listing, so a change in it since s
 	const again = listing(await f.call("company_list", { path: "work", after: null, limit: 50 }));
 	expect(parse(await move("move-listed", again.asOfSeq))).toMatchObject({ state: "applied" });
 	expect(f.text("projects/b.md")).toBe("b");
+});
+
+it("enforces Surface-First file policy in company_edit for cofounder and worker modes", async () => {
+	const f = await fixture({
+		files: {
+			"apps/legacy/index.html": "<p>old</p>",
+			"strategy/plan.md": "# Plan\n",
+		},
+	});
+	const appVer = f.files.get("apps/legacy/index.html")?.version as string;
+	const strategyVer = f.files.get("strategy/plan.md")?.version as string;
+	const makeEdit = (policy: Parameters<typeof cloudFolderFileTools>[0]["surfaceFilePolicy"]) =>
+		cloudFolderFileTools({
+			folder: f.folder,
+			operations: f.operations(),
+			identity: f.identity,
+			surfaceFilePolicy: policy,
+		}).find((tool) => tool.name === "company_edit") as CloudNativeTool;
+
+	const cofounderEdit = makeEdit({ mode: "cofounder", allowExplicitMemberDoc: false });
+	await refuses(
+		cofounderEdit.execute(
+			cofounderEdit.parseArguments({
+				path: "apps/legacy/index.html",
+				operationKey: "edit-app-cf",
+				expectedVersion: appVer,
+				oldText: "old",
+				newText: "new",
+			}),
+			f.context,
+		),
+		CloudToolRefusal,
+		"SURFACE_FILE_POLICY_REFUSED",
+	);
+	await refuses(
+		cofounderEdit.execute(
+			cofounderEdit.parseArguments({
+				path: "strategy/plan.md",
+				operationKey: "edit-strategy-cf",
+				expectedVersion: strategyVer,
+				oldText: "Plan",
+				newText: "Mutated",
+			}),
+			f.context,
+		),
+		CloudToolRefusal,
+		"SURFACE_FILE_POLICY_REFUSED",
+	);
+
+	const workerEdit = makeEdit({ mode: "worker" });
+	await refuses(
+		workerEdit.execute(
+			workerEdit.parseArguments({
+				path: "apps/legacy/index.html",
+				operationKey: "edit-app-w",
+				expectedVersion: appVer,
+				oldText: "old",
+				newText: "new",
+			}),
+			f.context,
+		),
+		CloudToolRefusal,
+		"SURFACE_FILE_POLICY_REFUSED",
+	);
 });

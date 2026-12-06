@@ -157,8 +157,13 @@ async function machine() {
 	function systemctl(args: readonly string[]): string {
 		const [action, ...names] = args;
 		if (action === "show") {
-			const unit = units.get(names[0]) ?? INACTIVE;
-			return `LoadState=loaded\nActiveState=${unit.ActiveState}\nResult=${unit.Result}\nExecMainCode=${unit.ExecMainCode}\nExecMainStatus=${unit.ExecMainStatus}`;
+			const unitNames = names.filter((name) => !name.startsWith("--"));
+			return unitNames
+				.map((unitName) => {
+					const unit = units.get(unitName) ?? INACTIVE;
+					return `LoadState=loaded\nActiveState=${unit.ActiveState}\nResult=${unit.Result}\nExecMainCode=${unit.ExecMainCode}\nExecMainStatus=${unit.ExecMainStatus}`;
+				})
+				.join("\n\n");
 		}
 		if (action === "stop") {
 			const slice = /^qorpera-coding-([0-9a-f]{32})\.slice$/.exec(names[0]);
@@ -2151,6 +2156,53 @@ describe("reading a command's output", () => {
 		});
 		expect(raw.subarray(nl + 1).toString("utf8")).toBe("fast-wake\n");
 		expect(elapsedMs).toBeLessThan(500);
+	});
+	it("enforces wall-clock waitMs deadline under continuous fs.watch noise without spamming systemctl show", async () => {
+		const m = await machine();
+		const workerId = randomUUID();
+		const x = await plant(m, workerId, { unit: ACTIVE });
+		const portsWithoutCustomSleep: CodingGuestAgentPorts = { ...m.ports, sleep: undefined };
+		let noisy = true;
+		const noiseLoop = (async () => {
+			for (let counter = 0; noisy && counter < 200; counter += 1) {
+				await writeFile(join(x.directory, ".noise"), String(counter)).catch(() => undefined);
+				await delay(2);
+			}
+		})();
+		const startedAt = Date.now();
+		const sink = collector();
+		const code = await runCodingGuestAgent(
+			["output"],
+			Readable.from([Buffer.from(JSON.stringify(outputRequest(workerId, x.commandId, 0, 4096, 180)))]),
+			sink.stream,
+			portsWithoutCustomSleep,
+		);
+		noisy = false;
+		await noiseLoop;
+		const elapsedMs = Date.now() - startedAt;
+		expect(code).toBe(0);
+		expect(elapsedMs).toBeLessThan(800);
+		const showCalls = m.calls.filter(([tool, action]) => tool === "systemctl" && action === "show");
+		expect(showCalls.length).toBeLessThanOrEqual(3);
+	});
+	it("batches systemctl show across sessions in status-all and reads /proc concurrently", async () => {
+		const m = await machine();
+		const first = randomUUID();
+		const second = randomUUID();
+		const c1 = await plant(m, first, { unit: ACTIVE });
+		const c2 = await plant(m, second, { unit: ACTIVE });
+		m.calls.length = 0;
+		const answer = await call(m, "status-all", {
+			schema: "qorpera.coding-guest-status-all/v1",
+			workerIds: [first, second],
+		});
+		expect(answer.code).toBe(0);
+		expect(answer.line.sessions[0].commands.map((c: { commandId: string }) => c.commandId)).toEqual([c1.commandId]);
+		expect(answer.line.sessions[1].commands.map((c: { commandId: string }) => c.commandId)).toEqual([c2.commandId]);
+		const showCalls = m.calls.filter(([tool, action]) => tool === "systemctl" && action === "show");
+		expect(showCalls).toHaveLength(1);
+		expect(showCalls[0]).toContain(c1.unit);
+		expect(showCalls[0]).toContain(c2.unit);
 	});
 });
 

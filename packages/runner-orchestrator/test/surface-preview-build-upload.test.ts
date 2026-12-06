@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
 	IDENTITY_TOKENS_JSON_PATH,
+	PRODUCT_CATALOG_PATH,
 	PRODUCT_SPECS_PATH,
 	SURFACE_IDENTITY_CSS_MOUNT_PATH,
 	SURFACE_SHARED_DIR,
@@ -297,6 +298,39 @@ describe("collectAndUploadPreviewBuildToEdge", () => {
 		} finally {
 			process.off("unhandledRejection", onUnhandled);
 		}
+	});
+
+	it("tries all productFolderRoots candidates for specs and catalog matching collectSharedCompanyAssets", async () => {
+		const root = await makeTempDir("preview-build-multi-root-");
+		const dist = join(root, "dist");
+		const company = join(root, "company");
+		await mkdir(dist, { recursive: true });
+		await mkdir(join(company, "products/empty-first"), { recursive: true });
+		await mkdir(join(company, "products/secondary"), { recursive: true });
+		await writeFile(join(dist, "index.html"), "<!doctype html><html><body><h1>Multi</h1></body></html>");
+		await writeFile(join(company, "products/secondary/specs.json"), JSON.stringify({ model: "S2" }));
+		await writeFile(join(company, "products/secondary/catalog.json"), JSON.stringify([{ sku: "S2" }]));
+
+		const edge = createFakeEdgeRouter();
+		const uid = process.getuid?.() ?? 1000;
+		const gid = process.getgid?.() ?? 1000;
+		const res = await collectAndUploadPreviewBuildToEdge({
+			execPipe: runLocalExecPipe,
+			uid,
+			gid,
+			outputDir: dist,
+			recipeFolder: "dist",
+			companyMountDir: company,
+			productFolderRoots: ["products/empty-first", "products/secondary"],
+			routerInternalUrl: "http://127.0.0.1:8094",
+			controlToken: "test-token",
+			fetchImpl: edge.fetchImpl,
+			signal: new AbortController().signal,
+		});
+		expect(res.outcome).toBe("built");
+		if (res.outcome !== "built") throw new Error("expected built");
+		expect(res.native?.manifest.files[`${SURFACE_SHARED_DIR}/${PRODUCT_SPECS_PATH}`]).toBeDefined();
+		expect(res.native?.manifest.files[`${SURFACE_SHARED_DIR}/${PRODUCT_CATALOG_PATH}`]).toBeDefined();
 	});
 });
 

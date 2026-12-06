@@ -11,12 +11,8 @@ import { NodeWebSocket } from "./node-websocket.ts";
 
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 const MAX_INSTANCE_FILE_BYTES = 256 * 1024;
-/** A coding guest helper, which the executor reads whole to compare it with its pin: within
- * CODING_GUEST_HELPER_MAX_BYTES, the only file read past 64 KiB. */
 const CODING_GUEST_HELPER_PATH = /^\/opt\/qorpera-coding\/[a-z][a-z-]{0,62}\.mjs$/;
-/** The folder program is about 1.5 MiB. */
 const MAX_INSTANCE_PROGRAM_BYTES = 16 * 1024 * 1024;
-/** One file directly in the guest agent's or the folder program's folder (LxdInstanceProgramClient). */
 const GUEST_PROGRAM_PATH = /^\/opt\/qorpera-(guest|folder)\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const MAX_EXEC_STREAM_INPUT_BYTES = 64 * 1024;
 const MAX_EXEC_STREAM_OUTPUT_BYTES = 8 * 1024 * 1024;
@@ -33,15 +29,11 @@ const CODING_MEMORY_MAX_STDOUT_BYTES = 256 * 1024;
 const CODING_MEMORY_MAX_STDERR_BYTES = 1024;
 const CODING_MEMORY_READ_SCRIPT =
 	'for p in "$@"; do printf "=== %s ===\\n" "$p"; [ -r "$p" ] && /usr/bin/cat -- "$p" 2>/dev/null || :; printf "\\n"; done';
-/** LXD starts the command once all three are connected, and gives up after 10 seconds. */
 const EXEC_STREAM_CONNECT_MS = 10_000;
-/** After the operation ends, its streams' end barriers are already sent; this covers only their delivery. */
 const EXEC_STREAM_DRAIN_MS = 5_000;
-/** The code host's largest read (Q13: a file or pack under 256 MiB). */
 const MAX_EXEC_PIPE_OUTPUT_BYTES = 256 * 1024 * 1024;
 const MAX_EXEC_PIPE_STDERR_TAIL_BYTES = 64 * 1024;
 const MAX_EXEC_PIPE_ENVIRONMENT = 256;
-/** Each stdin message; the next waits for the socket to drain. */
 const EXEC_PIPE_MESSAGE_BYTES = 64 * 1024;
 
 export type LxdInstancePowerAction = "start" | "stop";
@@ -54,7 +46,6 @@ export interface LxdInstanceRecord {
 	config: Readonly<Record<string, string>>;
 	profiles: readonly string[];
 	devices: Readonly<Record<string, Readonly<Record<string, string>>>>;
-	/** Includes profile inheritance; local devices alone are not a containment check. */
 	expandedDevices: Readonly<Record<string, Readonly<Record<string, string>>>>;
 	expandedConfig: Readonly<Record<string, string>>;
 }
@@ -124,11 +115,7 @@ export interface LxdClient {
 		request: LxdCreateStorageVolumeRequest,
 		signal?: AbortSignal,
 	): Promise<void>;
-	/** Deletes a custom volume; true when it existed. LXD refuses a volume that
-	 * an instance still uses. */
 	deleteStorageVolume(project: string, pool: string, name: string, signal?: AbortSignal): Promise<boolean>;
-	/** Admission bounds submission only. Observation retains the caller's own
-	 * lifetime after LXD accepts the operation. A failed submission is uncertain. */
 	createInstance(
 		project: string,
 		request: LxdCreateInstanceRequest,
@@ -150,7 +137,6 @@ export interface LxdClient {
 		mode: number,
 		signal?: AbortSignal,
 	): Promise<void>;
-	/** `waitSeconds` (1-600) replaces the client's operation wait for this one command. */
 	execInstance(
 		project: string,
 		name: string,
@@ -158,23 +144,19 @@ export interface LxdClient {
 		signal?: AbortSignal,
 		waitSeconds?: number,
 	): Promise<void>;
-	/** Deletes a stopped guest and its root disk; custom volumes attached as devices stay. */
 	deleteInstance(project: string, name: string, signal?: AbortSignal): Promise<void>;
 }
 
 export interface LxdProjectRecord {
 	name: string;
 	config: Readonly<Record<string, string>>;
-	/** LXD's `used_by`: the URL of everything in the project. */
 	usedBy: readonly string[];
 }
 
-/** A node's code hosts (code-host.ts): the coding executor makes each company's project itself, on first use. */
 export interface LxdCodeHostClient
 	extends Pick<LxdClient, "getInstance" | "createInstance" | "setInstancePower" | "execInstance" | "deleteInstance"> {
 	getProject(name: string, signal?: AbortSignal): Promise<LxdProjectRecord | undefined>;
 	createProject(name: string, config: Readonly<Record<string, string>>, signal?: AbortSignal): Promise<void>;
-	/** True when it existed. LXD refuses a project that holds anything but its default profile. */
 	deleteProject(name: string, signal?: AbortSignal): Promise<boolean>;
 	listProjectNames(signal?: AbortSignal): Promise<string[]>;
 }
@@ -186,8 +168,6 @@ export interface LxdInstanceFile {
 	mode: number;
 }
 
-/** Office provisioning needs a bounded readback of boot and protected
- * bootstrap records. This capability is separate from existing runner mocks. */
 export interface LxdInspectableClient extends LxdClient {
 	readInstanceFile(
 		project: string,
@@ -201,16 +181,9 @@ export interface LxdInspectableClient extends LxdClient {
 export type LxdTrackedInstanceAction =
 	| { action: "create"; request: LxdCreateInstanceRequest }
 	| { action: "start" | "delete"; name: string }
-	/** `force` powers the VM off instead of asking the guest to shut down. Only
-	 * for machines whose state lives outside the VM (coding VMs keep all work on
-	 * the NAS); offices and login machines keep the graceful stop. */
 	| { action: "stop"; name: string; force?: true }
-	/** Gives a stopped VM a new root disk from a local image. The instance keeps
-	 * its name, configuration and devices (F3 5g-5: a coding machine's new disk). */
 	| { action: "rebuild"; name: string; fingerprint: string };
 
-/** Whether an image is still in the node's image store. Old images get cleaned
- * up, and a coding machine rebuilds only from a local image. */
 export interface LxdImageClient {
 	hasImage(project: string, fingerprint: string, signal: AbortSignal): Promise<boolean>;
 }
@@ -251,9 +224,6 @@ export interface LxdStandbyClient {
 	listInstances(project: string, signal: AbortSignal): Promise<readonly LxdInstanceRecord[]>;
 }
 
-/** Whether a project lets its instances have the agent card, read from LXD and never changed: LXD's own rule
- * (projectAllowsAgentCard), which LXD otherwise applies only at the create. LXD_PROJECT_UNCONFIRMED when the project
- * could not be read. */
 export interface LxdProjectClient {
 	allowsAgentCard(project: string, signal: AbortSignal): Promise<boolean>;
 }
@@ -272,12 +242,9 @@ export interface LxdExecStreamRequest {
 	readonly command: readonly string[];
 	readonly user?: number;
 	readonly group?: number;
-	/** Written to the command's stdin, which is then closed. Never recorded or logged. */
 	readonly stdin: Buffer;
-	/** A command printing more than this on stdout is killed and the call fails. */
 	readonly maxStdoutBytes: number;
 	readonly maxStderrBytes: number;
-	/** The whole call, from the request to the last byte. Past it the command is killed and the call fails. */
 	readonly timeoutMs: number;
 }
 
@@ -301,8 +268,6 @@ export interface LxdCodingMemoryClient {
 	): Promise<LxdCodingMachineMemory>;
 }
 
-/** Exec over LXD's websockets: input on stdin and output read off the stream, never in an argument or on the
- * host's disk. Separate from the runner mocks, like the capabilities below. */
 export interface LxdInstanceExecStreamClient {
 	execInstanceStream(
 		project: string,
@@ -313,30 +278,14 @@ export interface LxdInstanceExecStreamClient {
 }
 
 export interface LxdExecPipeRequest {
-	/** At most 64 arguments; run as root unless `user` says otherwise. */
 	readonly command: readonly string[];
-	/** The account inside the instance, by uid and gid. Root (0) unless given: an agent's home runs Codex's own
-	 * exec-server as the machine's unprivileged agent account (lanes/agent-box-20261113, slice 1). */
 	readonly user?: number;
 	readonly group?: number;
-	/** The command's environment, over LXD's defaults (`PATH`, `LANG`, `HOME` and `USER` where not given) and the
-	 * instance's `environment.*` keys. */
 	readonly environment: Readonly<Record<string, string>>;
-	/** An absolute path in the instance. */
 	readonly cwd: string;
-	/** Streamed to the command's stdin, which is then closed; without it stdin is closed at once. Never recorded or
-	 * logged. A source the call does not read to its end is closed (its `return()`) when the call ends, also while a
-	 * read is pending; an async generator runs its own close once that read settles. */
 	readonly stdin?: Uint8Array | AsyncIterable<Uint8Array>;
-	/** A command printing more than this on stdout is killed and the call fails. With `stdout`, the bound of each of
-	 * LXD's messages instead: nothing is kept. */
 	readonly maxStdoutBytes: number;
-	/** How much of the end of stderr to keep; the rest is dropped, never a failure. */
 	readonly stderrTailBytes: number;
-	/** Hands each of stdout's messages over as it comes, in order, keeping none of it (20260930745000: a desktop's live
-	 * picture, for as long as it is watched; an agent's home: Codex's exec-server channel, for as long as a turn, whose
-	 * consumer bounds what it has not read yet, machine-exec-server.ts); the result's stdout is then empty. Never
-	 * recorded or logged. A handler that throws ends the call, as an over-long message does. */
 	readonly stdout?: (chunk: Buffer) => void;
 	readonly onStdout?: (chunk: Buffer) => void;
 }
@@ -347,9 +296,6 @@ export interface LxdExecPipeResult {
 	readonly stderrTail: Buffer;
 }
 
-/** Exec over LXD's websockets for commands of any length: an input of any size streamed at the pace the command
- * reads it, an environment and a working directory, and no deadline but the signal. The code host's jobs run on it
- * (5e, RUNTIME-FOLDER-CODING-MACHINES.md "The code host"). */
 export interface LxdInstanceExecPipeClient {
 	execInstancePipe(
 		project: string,
@@ -359,10 +305,6 @@ export interface LxdInstanceExecPipeClient {
 	): Promise<LxdExecPipeResult>;
 }
 
-/** A program the executor writes into a coding machine (F3 5g-4: the guest agent and the folder program), as bytes:
- * root's file, of the given mode, at a path under `/opt/qorpera-guest/` or `/opt/qorpera-folder/` whose folder
- * exists. LXD writes the file in place, and a running program's file can't be written: the caller writes beside it and
- * renames over it. Separate from the runner mocks, like the capabilities above. */
 export interface LxdInstanceProgramClient {
 	pushInstanceProgram(
 		project: string,
@@ -374,8 +316,6 @@ export interface LxdInstanceProgramClient {
 	): Promise<void>;
 }
 
-/** A coding machine's session folders are its only devices that change after
- * creation (lxd-client replaceInstanceDevices). */
 export interface LxdInstanceDeviceClient {
 	replaceInstanceDevices(
 		project: string,
@@ -385,9 +325,6 @@ export interface LxdInstanceDeviceClient {
 	): Promise<void>;
 }
 
-/** A shared execution host's Compute Identity devices are changed by its
- * node's login gateway (lxd-execution-host-identity.ts): each change is
- * decided on, and written under, one read of the instance. */
 export interface LxdInstanceDeviceUpdateClient {
 	getInstance(project: string, name: string, signal?: AbortSignal): Promise<LxdInstanceRecord | undefined>;
 	updateInstanceDevices(
@@ -399,27 +336,15 @@ export interface LxdInstanceDeviceUpdateClient {
 	listCustomStorageVolumes(project: string, pool: string, signal: AbortSignal): Promise<LxdStorageVolumeRecord[]>;
 }
 
-/** A storage pool's own figures as LXD counts them (`lxc storage info`). */
 export interface LxdStoragePoolSpace {
 	totalBytes: number;
 	usedBytes: number;
 }
-/** The two reads of an executor's disk report (20260930757000): what one virtual machine's disk holds of its own
- * (`lxc list -c D`; a thin clone holds only what was written to it), and the pool's own figures. The caller decides the
- * order (the disks first, the pool last) and how many disks it reads. */
 export interface LxdStoragePoolUseClient {
-	/** The disk's own use, or undefined when LXD has no such disk (404) or gives no use for it. */
 	readStorageVolumeUse(pool: string, project: string, name: string, signal: AbortSignal): Promise<number | undefined>;
 	readStoragePoolSpace(pool: string, signal: AbortSignal): Promise<LxdStoragePoolSpace>;
 }
 
-/** Submission and observation are separate so an office provider can persist
- * the operation ID before polling. A rejected submission has an UNKNOWN
- * physical outcome; neither a timeout nor a 404 authorizes a retry/release.
- * Observation reports LXD's own 404 as LXD_OPERATION_UNKNOWN (LXD keeps a
- * finished operation only briefly): still no outcome. Only a caller whose
- * effect is idempotent may act on it, and then only from the instance's own
- * physical state (a coding VM's forced stop). */
 export interface LxdTrackedClient extends LxdInspectableClient {
 	submitInstanceOperation(
 		project: string,
@@ -449,8 +374,6 @@ export interface LxdHostInventory {
 	server: LxdOfficeServerIdentity;
 	instances: LxdHostInventoryInstance[];
 }
-/** All projects and both instance types. A filtered project list is not a
- * physical host inventory and cannot establish spare host capacity. */
 export interface LxdHostInventoryClient {
 	inspectHostInventory(signal: AbortSignal): Promise<LxdHostInventory>;
 }
@@ -463,9 +386,6 @@ function trackedOperation(value: unknown, reference: LxdOperationReference): Lxd
 	const instances = resources.instances;
 	const path = `/1.0/instances/${encodeURIComponent(reference.instanceName)}`;
 	const scopedPath = projectPath(path, reference.project);
-	// LXD 6.9 moved the primary target from resources to metadata.entity_url.
-	// If both are present they must agree; a legacy bare resource URL is only
-	// accepted on this already project-scoped, exact operation-ID lookup.
 	const metadata = input.metadata === undefined ? {} : parseRecord(input.metadata, "LXD operation metadata");
 	const entity = metadata.entity_url;
 	if (
@@ -503,17 +423,8 @@ interface HttpResult {
 	body: unknown;
 }
 
-/** Keys JavaScript objects treat specially. Copied with `output[key] = …`, a
- * key `__proto__` sets the copy's prototype instead of adding an entry, so a
- * device of that name would vanish from Object.keys, JSON and every digest
- * (the node inventory's above all). LXD's own name rule allows it, so an LXD
- * map carrying such a key is refused and the read fails closed. Records stay
- * plain objects, not Object.create(null): callers compare them with
- * isDeepStrictEqual, which tells the two apart. Object.fromEntries builds
- * them without ever running the `__proto__` setter. */
+// WHY: LXD permits __proto__ names that corrupt plain object copies; keep Object.prototype for isDeepStrictEqual callers.
 const RESERVED_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-/** LXD's device name rule (validate.IsDeviceName): 1-63 letters, digits and
- * `/ . - : _`, not starting with a full stop. */
 const DEVICE_NAME = /^(?!\.)[A-Za-z0-9/.:_-]{1,63}$/;
 
 function plainEntries(value: unknown, label: string): [string, unknown][] {
@@ -528,10 +439,6 @@ function stringRecord(value: unknown, label: string): Record<string, string> {
 	return Object.fromEntries(entries) as Record<string, string>;
 }
 
-/** Whether a project's instances may have the agent card, a bridged NIC whose parent is the agents' bridge (not a
- * network LXD manages). This is LXD's own rule (lxd/project/permissions.go, the NIC check and `NetworkAllowed`):
- * LXD enforces the restrictions unless `restricted` is empty or false, then needs every NIC allowed and the bridge
- * among the project's networks, if it lists any. */
 function projectAllowsAgentCard(config: Readonly<Record<string, string>>): boolean {
 	if (["", "false", "0", "no", "off"].includes((config.restricted ?? "").toLowerCase())) return true;
 	if (config["restricted.devices.nic"] !== "allow") return false;
@@ -590,10 +497,6 @@ function instanceState(value: unknown): LxdInstanceStateRecord {
 	if (typeof input.status !== "string" || typeof input.status_code !== "number") {
 		throw new Error("LXD instance state is invalid");
 	}
-	// A stopped VM has no network map. Preserve its status so readiness can
-	// recognize shutdown instead of treating every poll as a malformed response.
-	// Interface names come from inside the guest; a hidden `__proto__` one
-	// would slip past lxdGuestIpv4's one-interface-per-MAC check.
 	const networkInput =
 		input.status === "Stopped" && input.network === null
 			? []
@@ -643,13 +546,7 @@ function storageVolume(value: unknown): LxdStorageVolumeRecord {
 	};
 }
 
-/** LXD's error while a VM's lxd-agent is not (yet) up: errQemuAgentOffline
- * "LXD VM agent is not currently running" (older: "isn't"), possibly wrapped. */
 const AGENT_OFFLINE = /\bVM agent (?:is not|isn't) currently running\b/;
-/** A failed operation as a fixed code: the agent being offline is its own
- * case (a starting VM), anything else is a plain failure. */
-/** LXD reported the operation's end as Failure or Cancelled: it did not happen, and never will. Any other
- * failed wait (a timeout while it still runs, a lost reply) leaves the outcome unknown. */
 export class LxdOperationFailed extends Error {
 	constructor(message: string) {
 		super(message);
@@ -657,11 +554,6 @@ export class LxdOperationFailed extends Error {
 	}
 }
 
-/** A tracked submission LXD answered with its own error, before any operation (submitInstanceOperation). The message
- * stays LXD_OPERATION_SUBMISSION_UNCONFIRMED: a caller judges the outcome as it judges any unconfirmed submission. What
- * LXD said is kept for its operator: the HTTP status, LXD's error code and its message, on one line and at most 500
- * characters. LXD's message names what the request named (instances, devices, keys), and only a caller whose request
- * carries no secret value should keep it. */
 export class LxdSubmissionRefused extends Error {
 	readonly status: number;
 	readonly lxdCode: number | null;
@@ -692,9 +584,7 @@ function lxdError(result: HttpResult, fallback: string): Error {
 		if (typeof envelope.error === "string" && AGENT_OFFLINE.test(envelope.error))
 			return operationFailure(envelope.error);
 		if (typeof envelope.error === "string" && envelope.error.trim()) return new Error(`LXD: ${envelope.error}`);
-	} catch {
-		// Use the bounded status-only error below for malformed daemon responses.
-	}
+	} catch {}
 	return new Error(`${fallback} (${result.status})`);
 }
 
@@ -708,8 +598,6 @@ function projectPath(path: string, project: string): string {
 	return `${path}${path.includes("?") ? "&" : "?"}project=${encodeURIComponent(project)}`;
 }
 
-/** At most 64 arguments and 256 environment variables, nothing with a NUL, each argument and value at most 64 KiB and
- * all of them together at most 256 KiB (well under the kernel's limit for a new program). */
 export function validExecPipe(request: LxdExecPipeRequest): boolean {
 	const { command, environment, cwd, stdin, maxStdoutBytes, stderrTailBytes, user, group } = request;
 	for (const id of [user, group])
@@ -746,33 +634,45 @@ export function validExecPipe(request: LxdExecPipeRequest): boolean {
 	);
 }
 
-/** Hands `stdin` to an exec's stdin websocket in messages of at most 64 KiB, each sent once the last has drained, then
- * its end. True once all of it and the end are sent; false when the websocket closed first or `stop` ends the call. A
- * source that fails, or yields something other than bytes, throws. A source not read to its end is told to close (its
- * `return()`) as soon as the input stops, also while a read is pending: `stop` ends the wait for that read. */
-async function pipeInput(
+function pipeInput(
 	socket: NodeWebSocket,
 	stdin: Uint8Array | AsyncIterable<Uint8Array> | undefined,
 	stop: AbortSignal,
 ): Promise<boolean> {
-	const send = async (chunk: Uint8Array): Promise<boolean> => {
-		for (let offset = 0; offset < chunk.byteLength; offset += EXEC_PIPE_MESSAGE_BYTES) {
-			if (stop.aborted) return false;
-			const length = Math.min(EXEC_PIPE_MESSAGE_BYTES, chunk.byteLength - offset);
+	return (async () => {
+		const closeStdin = (): void => {
 			try {
-				await socket.sendBinaryDrained(Buffer.from(chunk.buffer, chunk.byteOffset + offset, length));
+				socket.send("");
 			} catch {
-				return false;
+				// WHY: A fast guest command may exit and close fd 0 after reading all bytes before EOF is written.
 			}
+		};
+		if (stdin === undefined) {
+			if (!stop.aborted) closeStdin();
+			return true;
 		}
-		return true;
-	};
-	if (stdin instanceof Uint8Array) {
-		if (!(await send(stdin))) return false;
-	} else if (stdin !== undefined) {
+		const send = async (chunk: Uint8Array): Promise<boolean> => {
+			for (let offset = 0; offset < chunk.byteLength; offset += EXEC_PIPE_MESSAGE_BYTES) {
+				if (stop.aborted) return false;
+				const length = Math.min(EXEC_PIPE_MESSAGE_BYTES, chunk.byteLength - offset);
+				try {
+					await socket.sendBinaryDrained(Buffer.from(chunk.buffer, chunk.byteOffset + offset, length));
+				} catch {
+					return false;
+				}
+			}
+			return true;
+		};
+		if (stdin instanceof Uint8Array) {
+			if (stdin.byteLength === 0) {
+				if (!stop.aborted) closeStdin();
+				return true;
+			}
+			if (!(await send(stdin))) return false;
+			if (!stop.aborted) closeStdin();
+			return true;
+		}
 		const source = stdin[Symbol.asyncIterator]();
-		// One abort listener for the whole input, which ends only the read pending at the time: racing each read
-		// against one promise for the abort would keep every read's reaction on it until the call ends.
 		let stopRead: (() => void) | undefined;
 		const stopped = () => stopRead?.();
 		stop.addEventListener("abort", stopped, { once: true });
@@ -797,23 +697,18 @@ async function pipeInput(
 			}
 		} finally {
 			stop.removeEventListener("abort", stopped);
-			// Not awaited: an async generator closes only once its pending read settles.
+			// WHY: Do not await source.return(); an async generator only runs finally once its pending read settles.
 			if (open) {
 				try {
 					Promise.resolve(source.return?.()).catch(() => undefined);
 				} catch {
-					// A source that cannot close has nothing more to give the command.
+					// WHY: Ignore cleanup errors from an already-broken stdin iterator.
 				}
 			}
 		}
-	}
-	if (stop.aborted) return false;
-	try {
-		socket.send("");
+		if (!stop.aborted) closeStdin();
 		return true;
-	} catch {
-		return false;
-	}
+	})();
 }
 
 function validCodingMemoryPath(path: string): boolean {
@@ -847,9 +742,15 @@ export class LxdUnixClient
 {
 	readonly #socketPath: string;
 	readonly #operationTimeoutSeconds: number;
+	readonly #execDrainTimeoutMs: number;
 	readonly #agent: HttpAgent;
+	readonly #certificateFingerprints = new Map<string, string>();
 
-	constructor(socketPath = "/var/snap/lxd/common/lxd/unix.socket", operationTimeoutSeconds = 120) {
+	constructor(
+		socketPath = "/var/snap/lxd/common/lxd/unix.socket",
+		operationTimeoutSeconds = 120,
+		options?: { readonly execDrainTimeoutMs?: number },
+	) {
 		if (!socketPath.startsWith("/") || /[\0\r\n]/.test(socketPath)) throw new Error("LXD socket path is invalid");
 		if (
 			!Number.isSafeInteger(operationTimeoutSeconds) ||
@@ -858,8 +759,13 @@ export class LxdUnixClient
 		) {
 			throw new Error("LXD operation timeout is invalid");
 		}
+		const execDrainTimeoutMs = options?.execDrainTimeoutMs ?? EXEC_STREAM_DRAIN_MS;
+		if (!Number.isSafeInteger(execDrainTimeoutMs) || execDrainTimeoutMs < 1 || execDrainTimeoutMs > 60_000) {
+			throw new Error("LXD exec drain timeout is invalid");
+		}
 		this.#socketPath = socketPath;
 		this.#operationTimeoutSeconds = operationTimeoutSeconds;
+		this.#execDrainTimeoutMs = execDrainTimeoutMs;
 		this.#agent = new HttpAgent({
 			keepAlive: true,
 			keepAliveMsecs: 30_000,
@@ -874,7 +780,7 @@ export class LxdUnixClient
 	}
 
 	async #officeMetadata(path: string, signal: AbortSignal, maximumBytes = 65536): Promise<Record<string, unknown>> {
-		return withAbortScopes([signal, AbortSignal.timeout(5000)], async (checked) => {
+		return withTimeoutScope(signal, 5000, async (checked) => {
 			checked.throwIfAborted();
 			const result = await this.#requestPayload("GET", path, undefined, undefined, checked, maximumBytes);
 			checked.throwIfAborted();
@@ -920,8 +826,12 @@ export class LxdUnixClient
 				(environment.kernel_architecture !== "x86_64" && environment.kernel_architecture !== "aarch64")
 			)
 				throw new Error("unsupported office server");
-			const certificate = new X509Certificate(environment.certificate);
-			const fingerprint = certificate.fingerprint256.replaceAll(":", "").toLowerCase();
+			let fingerprint = this.#certificateFingerprints.get(environment.certificate);
+			if (fingerprint === undefined) {
+				fingerprint = new X509Certificate(environment.certificate).fingerprint256.replaceAll(":", "").toLowerCase();
+				if (this.#certificateFingerprints.size >= 64) this.#certificateFingerprints.clear();
+				this.#certificateFingerprints.set(environment.certificate, fingerprint);
+			}
 			if (fingerprint !== environment.certificate_fingerprint) throw new Error("certificate identity differs");
 			return {
 				project,
@@ -935,12 +845,6 @@ export class LxdUnixClient
 		}
 	}
 
-	/** Bounded complete inventory of the already supported standalone daemon.
-	 * Cross-check non-recursive identities against two matching expanded reads:
-	 * omitted/render-failed entries, duplicates and concurrent changes all fail
-	 * closed. No project, name, instance type or running-state filter is applied.
-	 * This is daemon evidence only; callers must bind its protected local socket,
-	 * host identity, provider journals and cloud allocations before publication. */
 	async inspectHostInventory(signal: AbortSignal): Promise<LxdHostInventory> {
 		try {
 			return await withTimeoutScope(signal, 5000, async (checked) => {
@@ -968,7 +872,7 @@ export class LxdUnixClient
 					return envelope.metadata;
 				};
 				const namePattern = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/;
-				const key = (project: unknown, name: unknown): string => {
+				const validateIdentity = (project: unknown, name: unknown): { project: string; name: string } => {
 					if (
 						typeof project !== "string" ||
 						typeof name !== "string" ||
@@ -976,14 +880,34 @@ export class LxdUnixClient
 						!namePattern.test(name)
 					)
 						throw new Error("invalid inventory identity");
-					return JSON.stringify([project, name]);
+					return { project, name };
 				};
-				const unique = (values: string[]): string[] => {
-					if (new Set(values).size !== values.length) throw new Error("duplicate inventory identity");
-					return values.sort();
+				const compareIdentity = (
+					a: { project: string; name: string },
+					b: { project: string; name: string },
+				): number =>
+					a.project < b.project ? -1 : a.project > b.project ? 1 : a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+				const uniqueSorted = <T extends { project: string; name: string }>(items: T[]): T[] => {
+					const seen = new Set<string>();
+					for (const item of items) {
+						const token = `${item.project}\0${item.name}`;
+						if (seen.has(token)) throw new Error("duplicate inventory identity");
+						seen.add(token);
+					}
+					return items.sort(compareIdentity);
 				};
-				const identities = async (): Promise<string[]> =>
-					unique(
+				const sameIdentities = (
+					left: readonly { project: string; name: string }[],
+					right: readonly { project: string; name: string }[],
+				): boolean => {
+					if (left.length !== right.length) return false;
+					for (let i = 0; i < left.length; i += 1) {
+						if (left[i]!.project !== right[i]!.project || left[i]!.name !== right[i]!.name) return false;
+					}
+					return true;
+				};
+				const identities = async (): Promise<Array<{ project: string; name: string }>> =>
+					uniqueSorted(
 						(await listing(false)).map((value) => {
 							if (typeof value !== "string" || !value.startsWith("/1.0/instances/"))
 								throw new Error("invalid inventory URL");
@@ -992,107 +916,49 @@ export class LxdUnixClient
 							if (
 								url.origin !== "http://lxd.invalid" ||
 								url.hash ||
-								[...url.searchParams.keys()].some((name) => name !== "project") ||
+								[...url.searchParams.keys()].some((param) => param !== "project") ||
 								url.searchParams.getAll("project").length > 1
 							)
 								throw new Error("unscoped inventory URL");
-							return key(url.searchParams.get("project") ?? "default", name);
+							return validateIdentity(url.searchParams.get("project") ?? "default", name);
 						}),
 					);
-				const expanded = async (): Promise<LxdHostInventoryInstance[]> => {
-					const result = (await listing(true)).map((value) => {
-						const raw = parseRecord(value, "inventory instance"),
-							parsed = instance(raw);
-						key(raw.project, parsed.name);
-						if (
-							typeof raw.location !== "string" ||
-							!["", "none", server.serverName].includes(raw.location) ||
-							!Number.isSafeInteger(parsed.statusCode) ||
-							parsed.statusCode < 100 ||
-							parsed.statusCode > 599 ||
-							!parsed.status ||
-							parsed.status.length > 64
-						)
-							throw new Error("invalid inventory placement/state");
-						return { ...parsed, project: raw.project as string, location: raw.location };
-					});
-					unique(result.map((item) => key(item.project, item.name)));
-					return result.sort((a, b) => key(a.project, a.name).localeCompare(key(b.project, b.name)));
-				};
-				const before = await identities(),
-					first = await expanded(),
-					second = await expanded(),
-					after = await identities();
-				const finalServer = await this.inspectOfficeServer("default", checked, true);
+				const expanded = async (): Promise<LxdHostInventoryInstance[]> =>
+					uniqueSorted(
+						(await listing(true)).map((value) => {
+							const raw = parseRecord(value, "inventory instance"),
+								parsed = instance(raw);
+							validateIdentity(raw.project, parsed.name);
+							if (
+								typeof raw.location !== "string" ||
+								!["", "none", server.serverName].includes(raw.location) ||
+								!Number.isSafeInteger(parsed.statusCode) ||
+								parsed.statusCode < 100 ||
+								parsed.statusCode > 599 ||
+								!parsed.status ||
+								parsed.status.length > 64
+							)
+								throw new Error("invalid inventory placement/state");
+							return { ...parsed, project: raw.project as string, location: raw.location };
+						}),
+					);
+				const before = await identities();
+				const instances = await expanded();
+				const [after, finalServer] = await Promise.all([
+					identities(),
+					this.inspectOfficeServer("default", checked, true),
+				]);
 				if (
 					!isDeepStrictEqual(server, finalServer) ||
-					!isDeepStrictEqual(before, after) ||
-					!isDeepStrictEqual(before, unique(first.map((item) => key(item.project, item.name)))) ||
-					!isDeepStrictEqual(first, second)
+					!sameIdentities(before, after) ||
+					!sameIdentities(before, instances)
 				)
 					throw new Error("host inventory changed or incomplete");
 				checked.throwIfAborted();
-				return { server, instances: second };
+				return { server, instances };
 			});
 		} catch {
 			throw new Error("LXD_HOST_INVENTORY_UNCONFIRMED");
-		}
-	}
-	async listProjectInstances(project: string, signal: AbortSignal): Promise<LxdHostInventoryInstance[]> {
-		const namePattern = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/;
-		if (!namePattern.test(project)) throw new Error("LXD_PROJECT_INSTANCES_UNCONFIRMED");
-		try {
-			// WHY: Scope office passthrough instance lookups to one project while retaining standalone server, location, and status validation.
-			return await withTimeoutScope(signal, 5000, async (checked) => {
-				checked.throwIfAborted();
-				const server = await this.inspectOfficeServer("default", checked, false);
-				const result = await this.#requestPayload(
-					"GET",
-					`/1.0/instances?project=${encodeURIComponent(project)}&recursion=1`,
-					undefined,
-					undefined,
-					checked,
-					MAX_RESPONSE_BYTES,
-				);
-				const envelope = parseRecord(result.body, "project instances");
-				if (
-					result.status !== 200 ||
-					envelope.type !== "sync" ||
-					envelope.status_code !== 200 ||
-					!Array.isArray(envelope.metadata) ||
-					envelope.metadata.length > 4096
-				)
-					throw new Error("invalid project instances");
-				const seen = new Set<string>();
-				const items = envelope.metadata.map((value) => {
-					const raw = parseRecord(value, "project instance");
-					const parsed = instance(raw);
-					if (
-						typeof raw.project !== "string" ||
-						raw.project !== project ||
-						!namePattern.test(parsed.name) ||
-						seen.has(parsed.name) ||
-						typeof raw.location !== "string" ||
-						!["", "none", server.serverName].includes(raw.location) ||
-						!Number.isSafeInteger(parsed.statusCode) ||
-						parsed.statusCode < 100 ||
-						parsed.statusCode > 599 ||
-						!parsed.status ||
-						parsed.status.length > 64
-					)
-						throw new Error("invalid project instance");
-					seen.add(parsed.name);
-					return {
-						...parsed,
-						project: raw.project,
-						location: raw.location,
-					};
-				});
-				checked.throwIfAborted();
-				return items;
-			});
-		} catch {
-			throw new Error("LXD_PROJECT_INSTANCES_UNCONFIRMED");
 		}
 	}
 
@@ -1277,14 +1143,6 @@ export class LxdUnixClient
 		return instance(envelopeMetadata(result));
 	}
 
-	/** Replaces the instance's own devices and nothing else: the rest of its
-	 * configuration is written back exactly as read, under that read's ETag, so
-	 * a change between this method's read and its write fails instead of being
-	 * overwritten. The caller builds `devices` from an earlier read: callers
-	 * must serialize their device changes (the coding host holds the machine's
-	 * lifecycle lock). On a running VM LXD hot-plugs and hot-unplugs the
-	 * difference. Any failure leaves the outcome to be observed again from the
-	 * instance. */
 	async replaceInstanceDevices(
 		project: string,
 		name: string,
@@ -1300,11 +1158,6 @@ export class LxdUnixClient
 		await this.#putInstanceDevices(path, metadata, etag, devices, signal);
 	}
 
-	/** Like replaceInstanceDevices, but `update` decides from the very read
-	 * whose ETag the write carries: a change anywhere in the instance between
-	 * the two fails the write (412) instead of being overwritten, so callers
-	 * need no lock across processes. `update` returns the instance's new local
-	 * devices, or undefined to write nothing (then this returns false). */
 	async updateInstanceDevices(
 		project: string,
 		name: string,
@@ -1379,7 +1232,6 @@ export class LxdUnixClient
 		return storageVolume(envelopeMetadata(result));
 	}
 
-	/** Every custom volume of the pool in this project, with its configuration. */
 	async listCustomStorageVolumes(
 		project: string,
 		pool: string,
@@ -1397,9 +1249,6 @@ export class LxdUnixClient
 		return volumes.map(storageVolume);
 	}
 
-	/** One virtual machine disk volume's own use (`/state`), within 5 s: undefined when LXD has no such volume (404) or
-	 * gives no whole byte count for it. Measured on node 2 (LXD 6.9, 13 Nov 2026): 4.5 ms (median, 5.1 worst) for a
-	 * stopped machine's disk, 3.8 ms (4.0) for a running one's. */
 	async readStorageVolumeUse(
 		pool: string,
 		project: string,
@@ -1426,8 +1275,6 @@ export class LxdUnixClient
 		return typeof used === "number" && Number.isSafeInteger(used) && used >= 0 ? used : undefined;
 	}
 
-	/** The pool's own figures (`/resources`: LXD's space used and total, as `lxc storage info` gives them), within 5 s; a
-	 * pool whose figures are missing or not whole byte counts fails the read. Measured on node 2: 5.9 ms (7.0 worst). */
 	async readStoragePoolSpace(pool: string, signal: AbortSignal): Promise<LxdStoragePoolSpace> {
 		if (!INSTANCE_NAME.test(pool)) throw new Error("LXD storage scope is invalid");
 		const resources = await this.#officeMetadata(`/1.0/storage-pools/${encodeURIComponent(pool)}/resources`, signal);
@@ -1480,7 +1327,6 @@ export class LxdUnixClient
 		if (result.status === 404) return false;
 		const envelope = parseRecord(result.body, "LXD response");
 		if (result.status < 200 || result.status >= 300) throw lxdError(result, "LXD request failed");
-		// A custom volume's delete answers synchronously, with or without metadata.
 		if (envelope.type !== "sync") await this.#waitForOperation(result, signal);
 		return true;
 	}
@@ -1550,7 +1396,6 @@ export class LxdUnixClient
 				return response;
 			});
 			const envelope = parseRecord(result.body, "LXD response");
-			// LXD refused the request itself, with its own error and no operation: what it said is kept.
 			if (result.status >= 400 && result.status <= 599 && envelope.type === "error")
 				throw new LxdSubmissionRefused(result.status, envelope.error_code, envelope.error);
 			if (
@@ -1576,7 +1421,6 @@ export class LxdUnixClient
 		let config: Record<string, string>;
 		try {
 			if (!/^[a-z][a-z0-9-]{0,62}$/.test(project)) throw new Error("invalid project");
-			// Its used_by lists every instance, image and volume in it, so its record is not held to 64 KiB.
 			const value = await this.#officeMetadata(`/1.0/projects/${project}`, signal, MAX_RESPONSE_BYTES);
 			if (value.name !== project) throw new Error("project differs");
 			config = stringRecord(value.config, "project config");
@@ -1595,7 +1439,7 @@ export class LxdUnixClient
 				!UUID_PATTERN.test(reference.operationId)
 			)
 				throw new Error("invalid operation reference");
-			return await withAbortScopes([signal, AbortSignal.timeout(5000)], async (checked) => {
+			return await withTimeoutScope(signal, 5000, async (checked) => {
 				checked.throwIfAborted();
 				const result = await this.#request(
 					"GET",
@@ -1629,7 +1473,7 @@ export class LxdUnixClient
 			)
 				throw new Error("invalid operation reference");
 			const clamped = Math.max(1, Math.min(30, Math.trunc(waitSeconds)));
-			const result = await withAbortScopes([signal, AbortSignal.timeout((clamped + 5) * 1000)], async (checked) => {
+			const result = await withTimeoutScope(signal, (clamped + 5) * 1000, async (checked) => {
 				checked.throwIfAborted();
 				const response = await this.#request(
 					"GET",
@@ -1734,8 +1578,6 @@ export class LxdUnixClient
 		envelopeMetadata(result);
 	}
 
-	/** Provider-only metadata read, never a model/member filesystem tool. A file
-	 * response does not attest the VM, its parent paths, or cloud activation. */
 	async readInstanceFile(
 		project: string,
 		name: string,
@@ -1750,9 +1592,7 @@ export class LxdUnixClient
 		)
 			throw new Error("LXD_INSTANCE_FILE_UNCONFIRMED");
 		const file = await this.#readInstanceFile(project, name, path, maximumBytes, signal);
-		// LXD 6.9 serves procfs using its zero stat size. Preserve the real file
-		// metadata, but obtain these two public kernel values through fixed,
-		// unprivileged read. Ordinary files never gain an execution fallback.
+		// WHY: LXD 6.9 serves procfs files as 0 bytes via /files; fall back to unprivileged cat for boot_id/uptime only.
 		if ((path !== "/proc/sys/kernel/random/boot_id" && path !== "/proc/uptime") || file.content.length !== 0)
 			return file;
 		if (file.uid !== 0 || file.gid !== 0 || file.mode !== 0o444 || maximumBytes < (path === "/proc/uptime" ? 10 : 37))
@@ -1855,8 +1695,6 @@ export class LxdUnixClient
 				)
 					throw new Error("invalid public proc read");
 				if (path === "/proc/uptime") parseLxdProcUptime(Buffer.from(stdout.body));
-				// Delete only the two public output logs belonging to this completed
-				// observation. No guest file or lifecycle command is changed/replayed.
 				const removed = await Promise.all(
 					["stdout", "stderr"].map((suffix) =>
 						this.#request("DELETE", projectPath(`${prefix}.${suffix}`, project), undefined, checked),
@@ -1890,89 +1728,101 @@ export class LxdUnixClient
 				maximumBytes > (CODING_GUEST_HELPER_PATH.test(path) ? CODING_GUEST_HELPER_MAX_BYTES : 65536)
 			)
 				throw new Error("invalid request");
-			return await withAbortScopes([signal, AbortSignal.timeout(5000)], async (checked) => {
+			return await withTimeoutScope(signal, 5000, async (checked) => {
 				checked.throwIfAborted();
-				return await new Promise<LxdInstanceFile>((resolveRead, reject) => {
-					const request = httpRequest(
-						{
-							method: "GET",
-							socketPath: this.#socketPath,
-							signal: checked,
-							path: projectPath(
-								`/1.0/instances/${encodeURIComponent(name)}/files?path=${encodeURIComponent(path)}`,
-								project,
-							),
-							headers: { accept: "application/octet-stream" },
-						},
-						(response) => {
-							const fail = (): void => {
-								response.destroy();
-								request.destroy();
-								reject(new Error("invalid read"));
-							};
-							response.once("error", fail);
-							response.once("aborted", fail);
-							const integer = (key: string): number => {
-								const value = response.headers[key];
-								if (
-									typeof value !== "string" ||
-									!/^(?:0|[1-9][0-9]{0,9})$/.test(value) ||
-									Number(value) > 4294967295
-								)
-									throw new Error("invalid metadata");
-								return Number(value);
-							};
-							let uid: number;
-							let gid: number;
-							let mode: number;
-							let expectedLength: number | undefined;
-							try {
-								if (response.statusCode !== 200 || response.headers["x-lxd-type"] !== "file")
-									throw new Error("not a file");
-								uid = integer("x-lxd-uid");
-								gid = integer("x-lxd-gid");
-								const mask = response.headers["x-lxd-mode"];
-								if (typeof mask !== "string" || !/^(?:0[0-7]{3,4}|[1-9][0-9]{0,3}|0)$/.test(mask))
-									throw new Error("mode");
-								mode = Number.parseInt(mask, mask.startsWith("0") ? 8 : 10);
-								if (mode > 0o7777) throw new Error("mode");
-								if (response.headers["content-length"] !== undefined) {
-									expectedLength = integer("content-length");
-									if (expectedLength > maximumBytes) throw new Error("oversized");
+				const requestPath = projectPath(
+					`/1.0/instances/${encodeURIComponent(name)}/files?path=${encodeURIComponent(path)}`,
+					project,
+				);
+				const readOnce = (allowReusedRetry: boolean): Promise<LxdInstanceFile> =>
+					new Promise<LxdInstanceFile>((resolveRead, reject) => {
+						let responded = false;
+						const request = httpRequest(
+							{
+								method: "GET",
+								socketPath: this.#socketPath,
+								agent: this.#agent,
+								signal: checked,
+								path: requestPath,
+								headers: { accept: "application/octet-stream" },
+							},
+							(response) => {
+								responded = true;
+								const fail = (): void => {
+									response.destroy();
+									request.destroy();
+									reject(new Error("invalid read"));
+								};
+								response.once("error", fail);
+								response.once("aborted", fail);
+								const integer = (key: string): number => {
+									const value = response.headers[key];
+									if (
+										typeof value !== "string" ||
+										!/^(?:0|[1-9][0-9]{0,9})$/.test(value) ||
+										Number(value) > 4294967295
+									)
+										throw new Error("invalid metadata");
+									return Number(value);
+								};
+								let uid: number;
+								let gid: number;
+								let mode: number;
+								let expectedLength: number | undefined;
+								try {
+									if (response.statusCode !== 200 || response.headers["x-lxd-type"] !== "file")
+										throw new Error("not a file");
+									uid = integer("x-lxd-uid");
+									gid = integer("x-lxd-gid");
+									const mask = response.headers["x-lxd-mode"];
+									if (typeof mask !== "string" || !/^(?:0[0-7]{3,4}|[1-9][0-9]{0,3}|0)$/.test(mask))
+										throw new Error("mode");
+									mode = Number.parseInt(mask, mask.startsWith("0") ? 8 : 10);
+									if (mode > 0o7777) throw new Error("mode");
+									if (response.headers["content-length"] !== undefined) {
+										expectedLength = integer("content-length");
+										if (expectedLength > maximumBytes) throw new Error("oversized");
+									}
+								} catch {
+									fail();
+									return;
 								}
-							} catch {
-								fail();
+								const chunks: Buffer[] = [];
+								let length = 0;
+								response.on("data", (chunk: Buffer) => {
+									length += chunk.length;
+									if (length > maximumBytes) {
+										fail();
+										return;
+									}
+									chunks.push(chunk);
+								});
+								response.once("end", () => {
+									if (
+										checked.aborted ||
+										!response.complete ||
+										(expectedLength !== undefined && length !== expectedLength)
+									) {
+										fail();
+										return;
+									}
+									resolveRead({ content: Buffer.concat(chunks), uid, gid, mode });
+								});
+							},
+						);
+						request.once("error", () => {
+							// WHY: Retry once on a fresh socket if LXD closed an idle keep-alive Unix connection before responding.
+							if (allowReusedRetry && !responded && request.reusedSocket && !checked.aborted) {
+								readOnce(false).then(resolveRead, reject);
 								return;
 							}
-							const chunks: Buffer[] = [];
-							let length = 0;
-							response.on("data", (chunk: Buffer) => {
-								length += chunk.length;
-								if (length > maximumBytes) {
-									fail();
-									return;
-								}
-								chunks.push(chunk);
-							});
-							response.once("end", () => {
-								if (
-									checked.aborted ||
-									!response.complete ||
-									(expectedLength !== undefined && length !== expectedLength)
-								) {
-									fail();
-									return;
-								}
-								resolveRead({ content: Buffer.concat(chunks), uid, gid, mode });
-							});
-						},
-					);
-					request.once("error", () => reject(new Error("read unavailable")));
-					request.end();
-				});
+							reject(new Error("read unavailable"));
+						});
+						request.end();
+					});
+				return await readOnce(true);
 			});
 		} catch {
-			// LXD diagnostics and raw file bytes may contain private bootstrap data.
 			throw new Error("LXD_INSTANCE_FILE_UNCONFIRMED");
 		}
 	}
@@ -2004,7 +1854,6 @@ export class LxdUnixClient
 		);
 		const envelope = parseRecord(result.body, "LXD response");
 		if (result.status < 200 || result.status >= 300) throw lxdError(result, "LXD request failed");
-		// A project's create answers synchronously, with null metadata.
 		if (envelope.type !== "sync") await this.#waitForOperation(result, signal);
 	}
 
@@ -2014,7 +1863,6 @@ export class LxdUnixClient
 		if (result.status === 404) return false;
 		const envelope = parseRecord(result.body, "LXD response");
 		if (result.status < 200 || result.status >= 300) throw lxdError(result, "LXD request failed");
-		// A project's delete answers synchronously, with or without metadata.
 		if (envelope.type !== "sync") await this.#waitForOperation(result, signal);
 		return true;
 	}
@@ -2052,7 +1900,7 @@ export class LxdUnixClient
 				command: [...command],
 				interactive: false,
 				"wait-for-websocket": false,
-				"record-output": true,
+				"record-output": false,
 				user: 0,
 				group: 0,
 			},
@@ -2119,9 +1967,269 @@ export class LxdUnixClient
 		return { meminfo, stats };
 	}
 
-	/** LXD's non-interactive exec with `wait-for-websocket`: one websocket each for stdin, stdout and stderr, binary
-	 * messages, and an empty text message as each stream's end. The control websocket is left unconnected, so closing
-	 * the stdout websocket before the command ends makes LXD kill it (SIGKILL): every early exit here does that. */
+	async #execWebsocket(
+		project: string,
+		name: string,
+		options: {
+			readonly label: "LXD exec stream" | "LXD exec pipe";
+			readonly command: readonly string[];
+			readonly user: number;
+			readonly group: number;
+			readonly cwd: string;
+			readonly environment: Readonly<Record<string, string>>;
+			readonly loopStillRunningWait: boolean;
+			readonly onStdout: (payload: Buffer, fail: (error: Error) => void) => void;
+			readonly onStderr: (payload: Buffer, fail: (error: Error) => void) => void;
+			readonly sendInput: (stdinSocket: NodeWebSocket, stop: AbortSignal) => Promise<boolean>;
+			readonly requireCompleteInputOnZeroExit: boolean;
+		},
+		signal: AbortSignal,
+	): Promise<number> {
+		const { label } = options;
+		signal.throwIfAborted();
+		const result = await this.#request(
+			"POST",
+			projectPath(`/1.0/instances/${encodeURIComponent(name)}/exec`, project),
+			{
+				command: [...options.command],
+				interactive: false,
+				"wait-for-websocket": true,
+				"record-output": false,
+				user: options.user,
+				group: options.group,
+				cwd: options.cwd,
+				environment: { ...options.environment },
+			},
+			signal,
+		);
+		if (result.status < 200 || result.status >= 300) throw lxdError(result, `${label} was refused`);
+		const envelope = parseRecord(result.body, label);
+		if (
+			envelope.type !== "async" ||
+			typeof envelope.operation !== "string" ||
+			!envelope.operation.startsWith("/1.0/operations/") ||
+			!UUID_PATTERN.test(envelope.operation.slice("/1.0/operations/".length))
+		)
+			throw new Error(`${label} operation is invalid`);
+		const fds = parseRecord(
+			parseRecord(parseRecord(envelope.metadata, `${label} operation`).metadata, `${label} metadata`).fds,
+			`${label} fds`,
+		);
+		const secretOf = (fd: "0" | "1" | "2"): string => {
+			const secret = fds[fd];
+			if (typeof secret !== "string" || !/^[0-9A-Za-z]{16,256}$/.test(secret))
+				throw new Error(`${label} fds are invalid`);
+			return secret;
+		};
+		const streams = [
+			{ name: "stdout", secret: secretOf("1") },
+			{ name: "stderr", secret: secretOf("2") },
+			{ name: "stdin", secret: secretOf("0") },
+		] as const;
+		let stdoutEnded = false;
+		let stderrEnded = false;
+		const callEnd = new AbortController();
+		const sockets: [NodeWebSocket | undefined, NodeWebSocket | undefined, NodeWebSocket | undefined] = [
+			undefined,
+			undefined,
+			undefined,
+		];
+		let failure: Error | undefined;
+		let settle: () => void = () => undefined;
+		const drained = new Promise<void>((resolveDrained) => {
+			settle = resolveDrained;
+		});
+		// WHY: Closing stdout (sockets[0]) first signals LXD to SIGKILL a running guest command.
+		const fail = (error: Error): void => {
+			failure ??= error;
+			callEnd.abort();
+			for (const socket of sockets) socket?.close();
+			settle();
+		};
+		const aborted = (): void => fail(new Error(`${label} was stopped`));
+		if (signal.aborted) aborted();
+		else signal.addEventListener("abort", aborted, { once: true });
+		let connects: Promise<void>[] = [];
+		let inputPromise: Promise<boolean> | undefined;
+		let operationPromise: Promise<Record<string, unknown>> | undefined;
+		try {
+			connects = streams.map(async (stream, index) => {
+				try {
+					const socket = await NodeWebSocket.connect(
+						new URL(`ws://lxd${envelope.operation}/websocket?secret=${encodeURIComponent(stream.secret)}`),
+						{
+							message: () => {
+								if (stream.name === "stdout") stdoutEnded = true;
+								else if (stream.name === "stderr") stderrEnded = true;
+								if (stdoutEnded && stderrEnded) settle();
+							},
+							binary: (payload) => {
+								if (failure) return;
+								if (stream.name === "stdout" && !stdoutEnded) options.onStdout(payload, fail);
+								else if (stream.name === "stderr" && !stderrEnded) options.onStderr(payload, fail);
+							},
+							close: () => {
+								if ((stream.name === "stdout" && !stdoutEnded) || (stream.name === "stderr" && !stderrEnded))
+									fail(new Error(`${label} ended before its output`));
+							},
+						},
+						EXEC_STREAM_CONNECT_MS,
+						{ socketPath: this.#socketPath, signal: callEnd.signal },
+					);
+					if (failure || callEnd.signal.aborted) {
+						socket.close();
+						fail(failure ?? new Error(`${label} was stopped`));
+						throw failure;
+					}
+					sockets[index] = socket;
+				} catch (error) {
+					fail(
+						signal.aborted
+							? new Error(`${label} was stopped`)
+							: error instanceof Error
+								? error
+								: new Error(`${label} failed`),
+					);
+					throw failure;
+				}
+			});
+			await Promise.all(connects);
+			if (failure || signal.aborted) {
+				fail(failure ?? new Error(`${label} was stopped`));
+				throw failure;
+			}
+			let inputSettled = false;
+			inputPromise = options.sendInput(sockets[2]!, callEnd.signal).then(
+				(sent) => {
+					inputSettled = true;
+					return sent;
+				},
+				(error: unknown) => {
+					inputSettled = true;
+					fail(error instanceof Error ? error : new Error(`${label} input failed`));
+					return false;
+				},
+			);
+			operationPromise = options.loopStillRunningWait
+				? this.#waitForPipeOperation(result, callEnd.signal)
+				: this.#waitForOperation(result, callEnd.signal);
+			const operation = await operationPromise;
+			if (failure) throw failure;
+			const metadata = parseRecord(operation.metadata, `${label} result`);
+			const exitCode = metadata.return;
+			if (typeof exitCode !== "number" || !Number.isSafeInteger(exitCode))
+				throw new Error(`${label} result is invalid`);
+			const drainTimer = setTimeout(() => fail(new Error(`${label} output did not end`)), this.#execDrainTimeoutMs);
+			try {
+				await drained;
+			} finally {
+				clearTimeout(drainTimer);
+			}
+			if (failure) throw failure;
+			if (options.requireCompleteInputOnZeroExit && exitCode === 0 && !inputSettled) {
+				let graceTimer: ReturnType<typeof setTimeout> | undefined;
+				await Promise.race([
+					inputPromise,
+					new Promise<void>((resolveGrace) => {
+						graceTimer = setTimeout(resolveGrace, Math.min(50, this.#execDrainTimeoutMs));
+					}),
+				]);
+				if (graceTimer !== undefined) clearTimeout(graceTimer);
+			}
+			callEnd.abort();
+			const inputSent = await inputPromise;
+			if (failure) throw failure;
+			if (options.requireCompleteInputOnZeroExit && exitCode === 0 && !inputSent)
+				throw new Error(`${label} command ended before its input`);
+			return exitCode;
+		} catch (error) {
+			fail(error instanceof Error ? error : new Error(`${label} failed`));
+			await Promise.allSettled([
+				...connects,
+				...(operationPromise ? [operationPromise] : []),
+				...(inputPromise ? [inputPromise] : []),
+			]);
+			throw failure;
+		} finally {
+			callEnd.abort();
+			signal.removeEventListener("abort", aborted);
+			for (const socket of sockets) socket?.close();
+		}
+	}
+
+	async #waitForPipeOperation(result: HttpResult, signal: AbortSignal): Promise<Record<string, unknown>> {
+		const envelope = parseRecord(result.body, "LXD response");
+		if (
+			envelope.type !== "async" ||
+			typeof envelope.operation !== "string" ||
+			!envelope.operation.startsWith("/1.0/operations/")
+		)
+			throw new Error("LXD operation response is invalid");
+		const waitPath = `${envelope.operation}/wait?timeout=${this.#operationTimeoutSeconds}`;
+		for (;;) {
+			signal.throwIfAborted();
+			const wait = await this.#request("GET", waitPath, undefined, signal);
+			const waited = parseRecord(wait.body, "LXD response");
+			if (wait.status >= 200 && wait.status < 300 && waited.type === "error") {
+				const status = await this.#inspectOperationStatus(envelope.operation, signal);
+				if (status === "pending") continue;
+				throw operationFailure(waited.error, status === "failed");
+			}
+			const operation = parseRecord(envelopeMetadata(wait), "LXD operation");
+			if (
+				(operation.status_code === 100 ||
+					operation.status_code === 103 ||
+					operation.status_code === 104 ||
+					operation.status_code === 105) &&
+				(!operation.err || operation.err === "")
+			)
+				continue;
+			if (
+				typeof operation.status_code !== "number" ||
+				operation.status_code < 200 ||
+				operation.status_code >= 300 ||
+				(typeof operation.err === "string" && operation.err.length > 0)
+			) {
+				throw operationFailure(
+					operation.err,
+					(operation.status_code === 400 && operation.status === "Failure") ||
+						(operation.status_code === 401 && operation.status === "Cancelled"),
+				);
+			}
+			return operation;
+		}
+	}
+
+	async #inspectOperationStatus(
+		operationPath: string,
+		signal?: AbortSignal,
+	): Promise<"pending" | "failed" | "unknown"> {
+		try {
+			return await withTimeoutScope(signal, 5000, async (checked) => {
+				const result = await this.#request("GET", operationPath, undefined, checked);
+				const envelope = parseRecord(result.body, "LXD response");
+				if (result.status !== 200 || envelope.type !== "sync") return "unknown";
+				const operation = parseRecord(envelope.metadata, "LXD operation");
+				if (
+					(operation.status_code === 400 && operation.status === "Failure") ||
+					(operation.status_code === 401 && operation.status === "Cancelled")
+				)
+					return "failed";
+				if (
+					(operation.status_code === 100 ||
+						operation.status_code === 103 ||
+						operation.status_code === 104 ||
+						operation.status_code === 105) &&
+					(!operation.err || operation.err === "")
+				)
+					return "pending";
+				return "unknown";
+			});
+		} catch {
+			return "unknown";
+		}
+	}
+
 	async execInstanceStream(
 		project: string,
 		name: string,
@@ -2150,158 +2258,50 @@ export class LxdUnixClient
 		)
 			throw new Error("LXD instance command is invalid");
 		return withTimeoutScope(signal, timeoutMs, async (checked) => {
-			checked.throwIfAborted();
-			const result = await this.#request(
-				"POST",
-				projectPath(`/1.0/instances/${encodeURIComponent(name)}/exec`, project),
+			const stdoutChunks: Buffer[] = [];
+			const stderrChunks: Buffer[] = [];
+			let stdoutBytes = 0;
+			let stderrBytes = 0;
+			const exitCode = await this.#execWebsocket(
+				project,
+				name,
 				{
-					command: [...command],
-					interactive: false,
-					"wait-for-websocket": true,
-					"record-output": false,
+					label: "LXD exec stream",
+					command,
 					user,
 					group,
 					cwd: "/",
 					environment: {},
+					loopStillRunningWait: false,
+					onStdout: (payload, fail) => {
+						stdoutBytes += payload.byteLength;
+						if (stdoutBytes > maxStdoutBytes) {
+							fail(new Error("LXD exec stream output exceeded its bound"));
+							return;
+						}
+						stdoutChunks.push(payload);
+					},
+					onStderr: (payload, fail) => {
+						stderrBytes += payload.byteLength;
+						if (stderrBytes > maxStderrBytes) {
+							fail(new Error("LXD exec stream output exceeded its bound"));
+							return;
+						}
+						stderrChunks.push(payload);
+					},
+					sendInput: async (stdinSocket) => {
+						if (stdin.byteLength > 0) stdinSocket.sendBinary(stdin);
+						stdinSocket.send("");
+						return true;
+					},
+					requireCompleteInputOnZeroExit: false,
 				},
 				checked,
 			);
-			if (result.status < 200 || result.status >= 300) throw lxdError(result, "LXD exec stream was refused");
-			const envelope = parseRecord(result.body, "LXD exec stream");
-			if (
-				envelope.type !== "async" ||
-				typeof envelope.operation !== "string" ||
-				!envelope.operation.startsWith("/1.0/operations/") ||
-				!UUID_PATTERN.test(envelope.operation.slice("/1.0/operations/".length))
-			)
-				throw new Error("LXD exec stream operation is invalid");
-			const fds = parseRecord(
-				parseRecord(
-					parseRecord(envelope.metadata, "LXD exec stream operation").metadata,
-					"LXD exec stream metadata",
-				).fds,
-				"LXD exec stream fds",
-			);
-			const fdStream = (fd: "0" | "1" | "2", bound: number) => {
-				const secret = fds[fd];
-				if (typeof secret !== "string" || !/^[0-9A-Za-z]{16,256}$/.test(secret))
-					throw new Error("LXD exec stream fds are invalid");
-				return { secret, bound, chunks: [] as Buffer[], bytes: 0, ended: false };
-			};
-			const input = fdStream("0", 0);
-			const stdout = fdStream("1", maxStdoutBytes);
-			const stderr = fdStream("2", maxStderrBytes);
-			const connectAbort = new AbortController();
-			const sockets: [NodeWebSocket | undefined, NodeWebSocket | undefined, NodeWebSocket | undefined] = [
-				undefined,
-				undefined,
-				undefined,
-			];
-			let failure: Error | undefined;
-			let settle: () => void = () => undefined;
-			const drained = new Promise<void>((resolveDrained) => {
-				settle = resolveDrained;
-			});
-			// Ends the call: the stdout websocket closes first, which kills a command still running.
-			const fail = (error: Error): void => {
-				failure ??= error;
-				connectAbort.abort();
-				for (const socket of sockets) socket?.close();
-				settle();
-			};
-			const aborted = (): void => fail(new Error("LXD exec stream was stopped"));
-			if (checked.aborted) aborted();
-			else checked.addEventListener("abort", aborted, { once: true });
-			let connects: Promise<void>[] = [];
-			try {
-				connects = [stdout, stderr, input].map(async (stream, index) => {
-					try {
-						const socket = await NodeWebSocket.connect(
-							new URL(`ws://lxd${envelope.operation}/websocket?secret=${encodeURIComponent(stream.secret)}`),
-							{
-								// A text message is the stream's end; LXD sends it once the command's side has closed.
-								message: () => {
-									if (stream === input) return;
-									stream.ended = true;
-									if (stdout.ended && stderr.ended) settle();
-								},
-								binary: (payload) => {
-									if (stream === input || stream.ended || failure) return;
-									stream.bytes += payload.byteLength;
-									if (stream.bytes > stream.bound) {
-										fail(new Error("LXD exec stream output exceeded its bound"));
-										return;
-									}
-									stream.chunks.push(payload);
-								},
-								close: () => {
-									if (stream !== input && !stream.ended)
-										fail(new Error("LXD exec stream ended before its output"));
-								},
-							},
-							EXEC_STREAM_CONNECT_MS,
-							// The deadline and the signal also stop a handshake LXD has not answered yet.
-							{ socketPath: this.#socketPath, signal: connectAbort.signal },
-						);
-						if (failure || connectAbort.signal.aborted) {
-							socket.close();
-							fail(failure ?? new Error("LXD exec stream was stopped"));
-							throw failure;
-						}
-						sockets[index] = socket;
-					} catch (error) {
-						fail(
-							checked.aborted
-								? new Error("LXD exec stream was stopped")
-								: error instanceof Error
-									? error
-									: new Error("LXD exec stream failed"),
-						);
-						throw failure;
-					}
-				});
-				await Promise.all(connects);
-				if (failure || checked.aborted) {
-					fail(failure ?? new Error("LXD exec stream was stopped"));
-					throw failure;
-				}
-				const stdinSocket = sockets[2]!;
-				if (stdin.byteLength > 0) stdinSocket.sendBinary(stdin);
-				stdinSocket.send("");
-				const operation = await this.#waitForOperation(result, checked);
-				const metadata = parseRecord(operation.metadata, "LXD exec stream result");
-				const exitCode = metadata.return;
-				if (typeof exitCode !== "number" || !Number.isSafeInteger(exitCode))
-					throw new Error("LXD exec stream result is invalid");
-				const drainTimer = setTimeout(
-					() => fail(new Error("LXD exec stream output did not end")),
-					EXEC_STREAM_DRAIN_MS,
-				);
-				try {
-					await drained;
-				} finally {
-					clearTimeout(drainTimer);
-				}
-				if (failure) throw failure;
-				return { exitCode, stdout: Buffer.concat(stdout.chunks), stderr: Buffer.concat(stderr.chunks) };
-			} catch (error) {
-				fail(error instanceof Error ? error : new Error("LXD exec stream failed"));
-				await Promise.allSettled(connects);
-				throw failure;
-			} finally {
-				connectAbort.abort();
-				checked.removeEventListener("abort", aborted);
-				for (const socket of sockets) socket?.close();
-			}
+			return { exitCode, stdout: Buffer.concat(stdoutChunks), stderr: Buffer.concat(stderrChunks) };
 		});
 	}
 
-	/** `execInstanceStream`'s exec for the code host's jobs, which run as long as they need and move whole bundles: the
-	 * command gets its environment and working directory, its input streams in beside its output (one message at a
-	 * time, each once the last has drained, so the source is read no faster than the command reads), stdout is kept up
-	 * to its bound and only the end of stderr. The output's end messages, not a deadline, end the wait; the signal is
-	 * the only bound. As there, every early exit closes the stdout websocket, on which LXD kills the command; the end of
-	 * the call also stops a handshake LXD has not answered and closes a source it did not read to its end. */
 	async execInstancePipe(
 		project: string,
 		name: string,
@@ -2310,210 +2310,84 @@ export class LxdUnixClient
 	): Promise<LxdExecPipeResult> {
 		const { command, environment, cwd, stdin, maxStdoutBytes, stderrTailBytes, stdout: handOver, onStdout } = request;
 		if (!validExecPipe(request)) throw new Error("LXD instance command is invalid");
-		signal.throwIfAborted();
-		const result = await this.#request(
-			"POST",
-			projectPath(`/1.0/instances/${encodeURIComponent(name)}/exec`, project),
-			{
-				command: [...command],
-				interactive: false,
-				"wait-for-websocket": true,
-				"record-output": false,
-				user: request.user ?? 0,
-				group: request.group ?? 0,
-				cwd,
-				environment: { ...environment },
-			},
-			signal,
-		);
-		if (result.status < 200 || result.status >= 300) throw lxdError(result, "LXD exec pipe was refused");
-		const envelope = parseRecord(result.body, "LXD exec pipe");
-		if (
-			envelope.type !== "async" ||
-			typeof envelope.operation !== "string" ||
-			!envelope.operation.startsWith("/1.0/operations/") ||
-			!UUID_PATTERN.test(envelope.operation.slice("/1.0/operations/".length))
-		)
-			throw new Error("LXD exec pipe operation is invalid");
-		const fds = parseRecord(
-			parseRecord(parseRecord(envelope.metadata, "LXD exec pipe operation").metadata, "LXD exec pipe metadata").fds,
-			"LXD exec pipe fds",
-		);
-		const secretOf = (fd: "0" | "1" | "2"): string => {
-			const secret = fds[fd];
-			if (typeof secret !== "string" || !/^[0-9A-Za-z]{16,256}$/.test(secret))
-				throw new Error("LXD exec pipe fds are invalid");
-			return secret;
-		};
-		const streams = [
-			{ name: "stdout", secret: secretOf("1") },
-			{ name: "stderr", secret: secretOf("2") },
-			{ name: "stdin", secret: secretOf("0") },
-		] as const;
 		const stdout: Buffer[] = [];
 		let stdoutBytes = 0;
 		const stderrChunks: Buffer[] = [];
 		let stderrHead = 0;
 		let stderrBytes = 0;
-		let stdoutEnded = false;
-		let stderrEnded = false;
-		let inputSent = false;
-		// Aborted when the call ends: it stops a handshake LXD has not answered, and the input, which closes a source
-		// not read to its end.
-		const callEnd = new AbortController();
-		const sockets: [NodeWebSocket | undefined, NodeWebSocket | undefined, NodeWebSocket | undefined] = [
-			undefined,
-			undefined,
-			undefined,
-		];
-		let failure: Error | undefined;
-		let settle: () => void = () => undefined;
-		const ended = new Promise<void>((resolveEnded) => {
-			settle = resolveEnded;
-		});
-		// Ends the call: the stdout websocket closes first, which kills a command still running.
-		const fail = (error: Error): void => {
-			failure ??= error;
-			callEnd.abort();
-			for (const socket of sockets) socket?.close();
-			settle();
-		};
-		const aborted = (): void => fail(new Error("LXD exec pipe was stopped"));
-		if (signal.aborted) aborted();
-		else signal.addEventListener("abort", aborted, { once: true });
-		let connects: Promise<void>[] = [];
-		try {
-			connects = streams.map(async (stream, index) => {
-				try {
-					const socket = await NodeWebSocket.connect(
-						new URL(`ws://lxd${envelope.operation}/websocket?secret=${encodeURIComponent(stream.secret)}`),
-						{
-							// A text message is the stream's end; LXD sends it once the command's side has closed.
-							message: () => {
-								if (stream.name === "stdout") stdoutEnded = true;
-								else if (stream.name === "stderr") stderrEnded = true;
-								if (stdoutEnded && stderrEnded) settle();
-							},
-							binary: (payload) => {
-								if (failure) return;
-								if (stream.name === "stdout" && !stdoutEnded && handOver) {
-									// Handed over as it comes, nothing kept: the bound is each message's.
-									if (payload.byteLength > maxStdoutBytes)
-										fail(new Error("LXD exec pipe output exceeded its bound"));
-									else
-										try {
-											handOver(payload);
-										} catch (error) {
-											fail(error instanceof Error ? error : new Error("LXD exec pipe output was refused"));
-										}
-								} else if (stream.name === "stdout" && !stdoutEnded) {
-									stdoutBytes += payload.byteLength;
-									if (stdoutBytes > maxStdoutBytes) fail(new Error("LXD exec pipe output exceeded its bound"));
-									else {
-										stdout.push(payload);
-										// The caller's own reading may fail; that fails the call, as a bound does.
-										try {
-											onStdout?.(Buffer.from(payload));
-										} catch (error) {
-											fail(error instanceof Error ? error : new Error("LXD exec pipe output was refused"));
-										}
-									}
-								} else if (
-									stream.name === "stderr" &&
-									!stderrEnded &&
-									stderrTailBytes > 0 &&
-									payload.byteLength > 0
-								) {
-									if (payload.byteLength >= stderrTailBytes) {
-										stderrChunks.length = 0;
-										stderrHead = 0;
-										stderrChunks.push(Buffer.from(payload.subarray(payload.byteLength - stderrTailBytes)));
-										stderrBytes = stderrTailBytes;
-									} else {
-										stderrChunks.push(payload);
-										stderrBytes += payload.byteLength;
-										while (stderrBytes > stderrTailBytes && stderrHead < stderrChunks.length) {
-											const overflow = stderrBytes - stderrTailBytes;
-											const first = stderrChunks[stderrHead]!;
-											if (first.byteLength <= overflow) {
-												stderrHead += 1;
-												stderrBytes -= first.byteLength;
-											} else {
-												stderrChunks[stderrHead] = first.subarray(overflow);
-												stderrBytes -= overflow;
-											}
-										}
-										if (stderrHead > 64 && stderrHead * 2 >= stderrChunks.length) {
-											stderrChunks.splice(0, stderrHead);
-											stderrHead = 0;
-										}
-									}
-								}
-							},
-							// The stdin websocket may close as soon as the command is done with it.
-							close: () => {
-								if ((stream.name === "stdout" && !stdoutEnded) || (stream.name === "stderr" && !stderrEnded))
-									fail(new Error("LXD exec pipe ended before its output"));
-							},
-						},
-						EXEC_STREAM_CONNECT_MS,
-						// The signal and the call's end also stop a handshake LXD has not answered yet.
-						{ socketPath: this.#socketPath, signal: callEnd.signal },
-					);
-					if (failure || callEnd.signal.aborted) {
-						socket.close();
-						fail(failure ?? new Error("LXD exec pipe was stopped"));
-						throw failure;
+		const exitCode = await this.#execWebsocket(
+			project,
+			name,
+			{
+				label: "LXD exec pipe",
+				command,
+				user: request.user ?? 0,
+				group: request.group ?? 0,
+				cwd,
+				environment,
+				loopStillRunningWait: true,
+				onStdout: (payload, fail) => {
+					if (handOver) {
+						if (payload.byteLength > maxStdoutBytes) {
+							fail(new Error("LXD exec pipe output exceeded its bound"));
+							return;
+						}
+						try {
+							handOver(payload);
+						} catch (error) {
+							fail(error instanceof Error ? error : new Error("LXD exec pipe output was refused"));
+						}
+						return;
 					}
-					sockets[index] = socket;
-				} catch (error) {
-					fail(
-						signal.aborted
-							? new Error("LXD exec pipe was stopped")
-							: error instanceof Error
-								? error
-								: new Error("LXD exec pipe failed"),
-					);
-					throw failure;
-				}
-			});
-			await Promise.all(connects);
-			if (failure || signal.aborted) {
-				fail(failure ?? new Error("LXD exec pipe was stopped"));
-				throw failure;
-			}
-			// The input runs beside the output: a command may print before it has read all of its stdin. Only the
-			// source's own failure fails the call; a websocket that closed under the input leaves it to the exit code.
-			pipeInput(sockets[2]!, stdin, callEnd.signal).then(
-				(sent) => {
-					inputSent = sent;
+					stdoutBytes += payload.byteLength;
+					if (stdoutBytes > maxStdoutBytes) {
+						fail(new Error("LXD exec pipe output exceeded its bound"));
+						return;
+					}
+					stdout.push(payload);
+					try {
+						onStdout?.(Buffer.from(payload));
+					} catch (error) {
+						fail(error instanceof Error ? error : new Error("LXD exec pipe output was refused"));
+					}
 				},
-				(error: unknown) => fail(error instanceof Error ? error : new Error("LXD exec pipe input failed")),
-			);
-			await ended;
-			if (failure) throw failure;
-			const operation = await this.#waitForOperation(result, signal);
-			const metadata = parseRecord(operation.metadata, "LXD exec pipe result");
-			const exitCode = metadata.return;
-			if (typeof exitCode !== "number" || !Number.isSafeInteger(exitCode))
-				throw new Error("LXD exec pipe result is invalid");
-			if (failure) throw failure;
-			// A command that succeeded without all of its input never saw what the caller gave it.
-			if (exitCode === 0 && !inputSent) throw new Error("LXD exec pipe command ended before its input");
-			const stderrTail =
-				stderrBytes === 0
-					? Buffer.alloc(0)
-					: Buffer.concat(stderrHead === 0 ? stderrChunks : stderrChunks.slice(stderrHead), stderrBytes);
-			return { exitCode, stdout: Buffer.concat(stdout), stderrTail };
-		} catch (error) {
-			fail(error instanceof Error ? error : new Error("LXD exec pipe failed"));
-			await Promise.allSettled(connects);
-			throw failure;
-		} finally {
-			callEnd.abort();
-			signal.removeEventListener("abort", aborted);
-			for (const socket of sockets) socket?.close();
-		}
+				onStderr: (payload) => {
+					if (stderrTailBytes === 0 || payload.byteLength === 0) return;
+					if (payload.byteLength >= stderrTailBytes) {
+						stderrChunks.length = 0;
+						stderrHead = 0;
+						stderrChunks.push(Buffer.from(payload.subarray(payload.byteLength - stderrTailBytes)));
+						stderrBytes = stderrTailBytes;
+						return;
+					}
+					stderrChunks.push(payload);
+					stderrBytes += payload.byteLength;
+					while (stderrBytes > stderrTailBytes && stderrHead < stderrChunks.length) {
+						const overflow = stderrBytes - stderrTailBytes;
+						const first = stderrChunks[stderrHead]!;
+						if (first.byteLength <= overflow) {
+							stderrHead += 1;
+							stderrBytes -= first.byteLength;
+						} else {
+							stderrChunks[stderrHead] = first.subarray(overflow);
+							stderrBytes -= overflow;
+						}
+					}
+					if (stderrHead > 64 && stderrHead * 2 >= stderrChunks.length) {
+						stderrChunks.splice(0, stderrHead);
+						stderrHead = 0;
+					}
+				},
+				sendInput: (stdinSocket, stop) => pipeInput(stdinSocket, stdin, stop),
+				requireCompleteInputOnZeroExit: true,
+			},
+			signal,
+		);
+		const stderrTail =
+			stderrBytes === 0
+				? Buffer.alloc(0)
+				: Buffer.concat(stderrHead === 0 ? stderrChunks : stderrChunks.slice(stderrHead), stderrBytes);
+		return { exitCode, stdout: Buffer.concat(stdout), stderrTail };
 	}
 
 	async #waitForOperation(
@@ -2533,13 +2407,7 @@ export class LxdUnixClient
 		}
 		const waitPath = `${envelope.operation}/wait?timeout=${waitSeconds}`;
 		const wait = await this.#request("GET", waitPath, undefined, signal);
-		// LXD 5.21-6.x write the wait's 200 header before the operation ends, so a
-		// failed operation arrives as an error envelope under HTTP 200
-		// ({"type":"error","error_code":500,"error":"...","metadata":null}). Newer
-		// LXD renders the failed operation itself (status_code 400, err "...").
 		const waited = parseRecord(wait.body, "LXD response");
-		// That error envelope is also what a wait that merely timed out writes ("context deadline exceeded"):
-		// only the operation's own end says whether it failed.
 		if (wait.status >= 200 && wait.status < 300 && waited.type === "error")
 			throw operationFailure(waited.error, await this.#endedInFailure(envelope.operation, signal));
 		const operation = parseRecord(envelopeMetadata(wait), "LXD operation");
@@ -2549,7 +2417,6 @@ export class LxdUnixClient
 			operation.status_code >= 300 ||
 			(typeof operation.err === "string" && operation.err.length > 0)
 		) {
-			// Only an ended operation is a known failure; a wait that timed out returns it still running.
 			throw operationFailure(
 				operation.err,
 				(operation.status_code === 400 && operation.status === "Failure") ||
@@ -2559,8 +2426,6 @@ export class LxdUnixClient
 		return operation;
 	}
 
-	/** Whether LXD reports the operation ended in Failure or Cancelled. LXD keeps an ended operation for a few
-	 * seconds; anything else (still running, gone, unreadable) is no proof. */
 	async #endedInFailure(operationPath: string, signal?: AbortSignal): Promise<boolean> {
 		try {
 			return await withTimeoutScope(signal, 5000, async (checked) => {

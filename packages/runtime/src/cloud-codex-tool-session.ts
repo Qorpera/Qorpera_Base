@@ -131,33 +131,27 @@ const DIRECT_TOOLS_CAPABILITY = "qorpera.native-direct-tools/v1";
 const MESSAGE_COMPOSITION_CAPABILITY = "qorpera.native-message-composition/v1";
 const MAX_MESSAGE_BYTES = 1024 * 1024;
 const MAX_CAPTURE_MESSAGE_BYTES = 12 * 1024 * 1024;
-// No run is capped by its output, its number of tool calls or its silence
-// (founder, 2026-09-24): OpenAI, Anthropic and xAI publish no such caps. Single
-// messages stay bounded, and request ids, fence observations and message
-// compositions are tracked only in a rolling window of this size (the oldest
-// settled entries are forgotten).
 const TRACKED_REQUESTS = 16_384;
 
-/** Forgets the oldest settled entries past the window; open ones are kept. */
 function forgetSettled<V extends { finished: boolean }>(entries: Map<string, V>): void {
 	for (const [key, value] of entries) {
 		if (entries.size <= TRACKED_REQUESTS) return;
 		if (value.finished) entries.delete(key);
 	}
 }
+
+function addBounded<T>(set: Set<T>, value: T, limit = TRACKED_REQUESTS): void {
+	set.add(value);
+	while (set.size > limit) set.delete(set.values().next().value as T);
+}
+
+function setBounded<K, V>(map: Map<K, V>, key: K, value: V, limit = TRACKED_REQUESTS): void {
+	map.set(key, value);
+	while (map.size > limit) map.delete(map.keys().next().value as K);
+}
 const MAX_PROMPT_BYTES = 1024 * 1024;
-/** The developer instructions (RUNTIME-AGENT-MEMORY-TREE.md §6.1): the host-owned rules, about 25 KB, with the head
- * (16,000 bytes, §5.6) and the primary view (96,000, M1) as labelled data, and room to spare. */
 const MAX_RUNTIME_INSTRUCTIONS_BYTES = 256 * 1024;
-/** What the host tells the model in the one turn it adds when the agent's turn left its closing act undone
- * (`turnCorrection`): a few sentences, never a second prompt. */
 const MAX_TURN_CORRECTION_BYTES = 4 * 1024;
-/** How long Codex may take to answer a control request: its handshake, a thread's start and a turn's start. Each is
- * answered at once (a turn's start before its first model request), so one that gets no answer is a stuck process, and
- * the run used to wait on it for good, holding its conversation (reliability audit, 10 November 2026, A3). A model
- * request of Codex's for the very thread or turn being started, reaching the fence meanwhile, lifts that start's
- * deadline: it is under way then, and what its answer waits for may be this host. It is no cap on a run: a turn runs
- * as long as its work takes (founder, 2026-09-22 and 2026-09-24). */
 const CONTROL_REQUEST_MS = 120_000;
 const TOKEN_COUNTERS = [
 	"inputTokens",
@@ -168,7 +162,6 @@ const TOKEN_COUNTERS = [
 	"totalTokens",
 ] as const;
 
-/** A validated native usage snapshot as observation counters. */
 function tokenCounters(snapshot: Record<string, unknown>): CloudRuntimeObservationDetails {
 	return {
 		inputTokens: snapshot.inputTokens as number,
@@ -180,13 +173,11 @@ function tokenCounters(snapshot: Record<string, unknown>): CloudRuntimeObservati
 	};
 }
 
-/** The head of a text, at most `limit` UTF-8 bytes; a character cut at the limit is left out whole. */
 function headBytes(text: string, limit: number): string {
 	if (Buffer.byteLength(text) <= limit) return text;
 	return new StringDecoder("utf8").write(Buffer.from(text).subarray(0, limit));
 }
 
-/** Waits for a promise unless the signal stops the wait first. */
 function untilAborted<T>(promise: Promise<T>, signal: AbortSignal, cancelled = "Native review cancelled"): Promise<T> {
 	if (signal.aborted) return Promise.reject(new Error(cancelled));
 	return new Promise<T>((resolve, reject) => {
@@ -196,37 +187,22 @@ function untilAborted<T>(promise: Promise<T>, signal: AbortSignal, cancelled = "
 	});
 }
 
-/** What the reviewer's verdict call returns, and what an unknown reviewer output becomes. */
 const REVIEW_RECORDED_OUTPUT = JSON.stringify({ recorded: true });
 const REVIEW_UNAVAILABLE_OUTPUT = JSON.stringify({ recorded: false });
-/** What any output of a compactor thread is answered with: it has no tools, so it gets nothing of the agent's. */
 const COMPACT_UNAVAILABLE_OUTPUT = JSON.stringify({ available: false });
-/** A bound on one compactor reply, far above any line (RUNTIME-AGENT-MEMORY-TREE.md §7.3 sends a line over NODE back
- * to its thread): a reply past it fails its send, and the thread's turn is ended. */
 const MAX_COMPACT_REPLY_BYTES = 16 * 1024;
-/** What a voice line's transcript keeps: a caption said back, with room for what a voice adds. */
 const MAX_VOICE_TRANSCRIPT_BYTES = 4 * 1024;
-/** How long closing a voice call waits for Codex to confirm its stop; the call is retired either way, but a stop not
- * confirmed in time ends the run's voice (#closeVoice). */
 const VOICE_STOP_MS = 10_000;
-/** What ends a voice call whose voice started a turn: it may only read. */
 const VOICE_ACTED = "Native voice tried to act";
-/** What a refused request of a voice call, or of a picture call, rejects with: the call's failure, never the run's. */
 const VOICE_REJECTED = "Native voice request rejected";
 const PICTURE_REJECTED = "Native picture request rejected";
-/** The only thread config a side thread is started with: the picture thread's (cloud-picture-channel.ts). Codex's
- * image tool is on there alone, and the picture's bytes stay out of its notifications, which would otherwise carry them
- * as base64 on one line, past the bound that fails the run. They come from the file Codex saves instead. */
 const PICTURE_THREAD_CONFIG = Object.freeze({
 	"features.image_generation": true,
 	"features.omit_app_server_notification_media": true,
 });
-/** Where Codex 0.155.1 keeps a picture it made: `<codex home>/generated_images/<thread>/<call>.png`, each id with
- * every character but letters, digits, `-` and `_` made `_` (ext/image-generation/src/artifact.rs). */
 const PICTURE_FOLDER = "generated_images";
 const pictureName = (value: string): string => value.replace(/[^A-Za-z0-9_-]/gu, "_") || "generated_image";
 
-/** What binds a model request: a context composition request has no outputs. */
 type ModelRequestIdentity = Pick<CloudNativeFenceRequest, "threadId" | "turnId" | "purpose"> & {
 	outputs: readonly unknown[];
 };
@@ -256,50 +232,33 @@ interface ReviewThread {
 	retire?: boolean;
 }
 
-/** The threads a run's app-server holds beside the agent's: auto-review's, the memory compactor's, a voice call's and a
- * picture call's. */
 type SideThreadKind = "review" | "compact" | "voice" | "picture";
-/** What a control request starts: the handshake's requests start nothing of a run's, a thread's start the agent's
- * thread or a side thread (one at a time), a turn's start the agent's turn or a side thread's. */
 type ControlStart = "handshake" | "agent-thread" | "agent-turn" | "side-thread" | `side-turn:${string}`;
 
-/** The side thread now starting: the prewarm that arrives before its id is its own. */
 interface StartingSide {
 	readonly kind: SideThreadKind;
 	prewarmThreadId?: string;
 }
 
-/** A memory compactor thread (RUNTIME-AGENT-MEMORY-TREE.md §7.1): no tools, one request at a time. */
 interface CompactThread {
 	readonly threadId: string;
 	turn?: CompactTurn;
-	/** The thread's latest cumulative usage, and the one its last reply counted up to. */
 	total?: Record<string, unknown>;
 	counted?: Record<string, unknown>;
 }
 
-/** A voice call's thread (cloud-voice-channel.ts): no tools, no turn, one line at a time. */
 interface VoiceThread {
 	readonly threadId: string;
-	/** The provider's answer, until it comes. */
 	answer?: { resolve(sdp: string): void; reject(error: Error): void };
-	/** The line being spoken, until its transcript comes. */
 	speak?: { resolve(spoken: CloudVoiceSpoken): void; reject(error: Error): void };
-	/** Why the call ended; set once. */
 	ended?: Error;
-	/** The realtime session was stopped, by this host or by Codex. */
 	stopped: boolean;
-	/** Stops watching the signal the call was opened with. */
 	release?: () => void;
-	/** Settled once its stop is confirmed or given up on: the next call waits for it. */
 	settled?: Promise<void>;
-	/** Confirms its stop, from a `thread/realtime/closed`. */
 	confirm?: () => void;
-	/** Closes the relay's window for the call's control connection (#voiceEgressEnd). */
 	egress?: () => void;
 }
 
-/** What Codex said of the picture it made: where it saved it, under which item, and with what prompt. */
 interface PictureFound {
 	readonly itemId: string;
 	readonly savedPath: string;
@@ -308,26 +267,16 @@ interface PictureFound {
 	readonly transparent?: boolean;
 }
 
-/** A picture call's thread (cloud-picture-channel.ts): one turn whose model makes one picture with Codex's image tool,
- * the one thread of the run where that tool is on. */
 interface PictureThread {
 	readonly threadId: string;
 	turnId?: string;
-	/** Settles the call with the picture Codex saved, or why there is none; set once. */
 	readonly settle: { resolve(found: PictureFound): void; reject(error: Error): void };
-	/** The item of the picture the call takes: another the model makes in the same turn is no one's. */
 	foundItem?: string;
-	/** Codex said the turn's model request hit the member's usage limit. */
 	usageLimit: boolean;
-	/** The model called Codex's image tool (an `imageGeneration` item started): a turn that ends without its picture
-	 * then failed at the generator, not for want of the tool. */
 	called: boolean;
 	ended: boolean;
-	/** The turn's interrupt was sent. */
 	interrupted: boolean;
-	/** Stops watching the signal the call was made with. */
 	release?: () => void;
-	/** Closes the relay's long-wait window the call opened (NativeEgressRelay.allowLongWaits). */
 	egress?: () => void;
 }
 
@@ -382,7 +331,6 @@ async function artifactIdentity(path: string): Promise<string> {
 	return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
 }
 
-/** A run that stops does not wait for a digest another caller started. */
 function abortableDigest(value: Promise<string>, signal: AbortSignal): Promise<string> {
 	let onAbort: () => void = () => undefined;
 	const aborted = new Promise<never>((_resolve, reject) => {
@@ -390,7 +338,6 @@ function abortableDigest(value: Promise<string>, signal: AbortSignal): Promise<s
 		if (signal.aborted) onAbort();
 		else signal.addEventListener("abort", onAbort, { once: true });
 	});
-	// The race handles both promises, so neither can reject unobserved.
 	return Promise.race([value, aborted]).finally(() => signal.removeEventListener("abort", onAbort));
 }
 
@@ -429,12 +376,6 @@ async function cachedArtifactDigest(path: string, signal?: AbortSignal): Promise
 	return signal ? await abortableDigest(digest, signal) : await digest;
 }
 
-/**
- * Starts hashing the Codex artifact (about 300 MB) once per service process, before
- * its run arrives. A session still compares the digest with its pin before it starts
- * the process; it reuses this hash only for the same unchanged file (device, inode,
- * size, modification and change time in nanoseconds), and otherwise hashes again.
- */
 export async function prefetchCloudCodexArtifact(executable: string): Promise<void> {
 	try {
 		const path = await realpath(executable);
@@ -445,33 +386,18 @@ export async function prefetchCloudCodexArtifact(executable: string): Promise<vo
 	}
 }
 
-/** Codex's own names: "fast" is sent as the provider's priority tier, and
- * "default" explicitly asks for standard routing, so no model catalog default
- * can apply. */
 function codexServiceTier(tier: CloudRuntimeServiceTier): "fast" | "default" {
 	return tier === "fast" ? "fast" : "default";
 }
 
-/** The Codex model provider a plan run uses: OpenAI's API with the plan's token as the bearer. */
 export const CHATGPT_PLAN_PROVIDER = "qorpera_chatgpt_plan";
 const CHATGPT_PLAN_BASE_URL = "https://api.openai.com/v1";
-/** The token command, from the read-only /usr inside the namespace. Codex runs it again once a minute and
- * after a refused request, so a token the host replaced is used within a minute. */
 const CHATGPT_PLAN_TOKEN_COMMAND = "/bin/cat";
 const CHATGPT_PLAN_TOKEN_REFRESH_MS = 60_000;
 const CHATGPT_PLAN_TOKEN_TIMEOUT_MS = 5_000;
 
-/**
- * How a plan run's Codex gets the plan's token:
- * - `command` (the default): Codex's provider token command reads the host's token file, so a token the
- *   vault renews mid-run is used without a restart.
- * - `environment` (OpenAI's documented path, kept as a fallback): the token goes in the process's
- *   environment at start. Each run starts its own process, so the next run picks up a newer token; a run
- *   that outlives its token fails at OpenAI's refusal.
- */
 export type CloudChatGptPlanAuth = "command" | "environment";
 
-/** How one Codex process reaches a member's ChatGPT plan, once its identity root says it is a plan run. */
 type CloudCodexChatGptPlan = { readonly tokenPath: string } | { readonly environment: true };
 
 function chatGptPlanProviderConfig(plan: CloudCodexChatGptPlan): readonly string[] {
@@ -496,7 +422,6 @@ export function cloudCodexBoundaryConfig(
 ): readonly string[] {
 	return Object.freeze([
 		`model_reasoning_effort="${effort}"`,
-		// Fast mode is a Codex login's feature; a plan run always asks for standard routing.
 		`service_tier="${codexServiceTier(plan ? "standard" : serviceTier)}"`,
 		...(plan ? chatGptPlanProviderConfig(plan) : []),
 		...(home ? cloudCodexHomeConfig() : CLOUD_CODEX_BOUNDARY_FIXED_CONFIG),
@@ -510,16 +435,6 @@ export const CLOUD_CODEX_WEB_SEARCH_CONFIG: readonly string[] = Object.freeze(["
 
 export const CLOUD_CODEX_AGENT_THREAD_CONFIG = Object.freeze({ web_search: "cached" });
 
-/**
- * The run's fixed configuration when it has a home (lanes/agent-box-20261113, slice 1). Three features of Codex's own
- * are on, and its sandbox is off because the home IS the sandbox: a company machine of this company, reached through
- * one socket, whose commands are reviewed by this host before they get there (cloud-codex-home.ts).
- *
- * What stays exactly as it is without a home: no network in the box, no MCP, no apps, no skills, no sub-agents, no
- * code mode, the 32 KiB result fence, `approval_policy="never"` (Codex asks nobody; the host reviews every action,
- * which sees them all, not only the ones a rule names) and `view_image=false`, so a tool whose output the fence
- * cannot admit is never offered at all (P1 section 3; its fix is a Codex rebuild, slice 5).
- */
 function cloudCodexHomeConfig(): readonly string[] {
 	const on = new Set(["shell_tool", "unified_exec"]);
 	return CLOUD_CODEX_BOUNDARY_FIXED_CONFIG.map((line) => {
@@ -529,13 +444,8 @@ function cloudCodexHomeConfig(): readonly string[] {
 	});
 }
 
-/** The features a home turns on, for the check below and for the PR's "what OpenAI sees". */
 export const CLOUD_CODEX_HOME_FEATURES: readonly string[] = Object.freeze(["shell_tool", "unified_exec"]);
 
-/**
- * Whether an identity root is a ChatGPT plan run's: its host wrote the plan's access token in a private
- * directory there. Anything else that looks like it is refused, so a root is plainly one kind or the other.
- */
 async function chatGptPlanDirectory(identityRoot: string | undefined): Promise<string | undefined> {
 	if (!identityRoot) return undefined;
 	const directory = join(identityRoot, CHATGPT_PLAN_DIRECTORY);
@@ -581,14 +491,11 @@ export const CLOUD_CODEX_BOUNDARY_FIXED_CONFIG: readonly string[] = Object.freez
 	"analytics.enabled=false",
 	"feedback.enabled=false",
 	"tool_output_token_limit=65536",
-	// Codex drops a "fast" service tier unless this (default-on) feature is enabled.
 	"features.fast_mode=true",
-	// Defense in depth: the pinned native capability also prevents model metadata from enabling Code Mode.
 	'features.code_mode={enabled=false,direct_only_tool_namespaces=["qorpera"],excluded_tool_namespaces=["skills"]}',
 	...DISABLED_FEATURES.map((feature) => `features.${feature}=false`),
 ]);
 
-/** The boundary configuration for the default (attended-thread) effort. */
 export const CLOUD_CODEX_BOUNDARY_CONFIG: readonly string[] = cloudCodexBoundaryConfig(
 	CLOUD_RUNTIME_MODEL_POLICY.effort,
 );
@@ -610,7 +517,6 @@ function identifier(value: unknown): string {
 	return value;
 }
 
-/** A native usage report's cumulative and last snapshots; undefined when malformed. */
 function nativeTokenUsage(
 	value: unknown,
 ): { total: Record<string, unknown>; last: Record<string, unknown> } | undefined {
@@ -633,7 +539,6 @@ function nativeTokenUsage(
 	return { total, last };
 }
 
-/** What a compactor reply used: how far its thread's cumulative usage grew since the reply before it. */
 function compactUsage(
 	total: Record<string, unknown> | undefined,
 	counted: Record<string, unknown> | undefined,
@@ -644,7 +549,6 @@ function compactUsage(
 	return usage.input < 0 || usage.cached < 0 || usage.output < 0 ? undefined : usage;
 }
 
-/** Why the provider's signal stops the run's compactor (§7.2). A plan's 429 is its usage limit, as for the run. */
 function compactStopReason(
 	signal: NativeRuntimeUsageSignal | null,
 	chatGptPlan: boolean,
@@ -654,7 +558,6 @@ function compactStopReason(
 	return signal === "provider_outage" ? "outage" : null;
 }
 
-/** Only pinned native error discriminants are inspected, never diagnostic text. */
 function nativeErrorCategory(value: unknown): CloudRuntimeErrorCategory | undefined {
 	if (value === null) return "provider_failed";
 	if (typeof value === "string") {
@@ -699,9 +602,6 @@ function nativeErrorCategory(value: unknown): CloudRuntimeErrorCategory | undefi
 	return keys[0] === "responseTooManyFailedAttempts" ? "provider_failed" : "transport_unavailable";
 }
 
-/** The provider a plan run must use, exactly as configured; a Codex login's run must not use it. (A Codex
- * login's run keeps whatever provider its command sets otherwise: the real-Codex acceptance probes wrap
- * Codex with a test provider of their own.) */
 function verifyChatGptPlanProvider(config: Record<string, unknown>, plan: CloudCodexChatGptPlan | undefined): boolean {
 	if (!plan) return config.model_provider !== CHATGPT_PLAN_PROVIDER;
 	if (config.model_provider !== CHATGPT_PLAN_PROVIDER) return false;
@@ -775,16 +675,11 @@ function standaloneWebSearch(value: unknown): boolean {
 	return info.name === "OpenAI" || info.supports_standalone_web_search === true;
 }
 
-/** Splits a child's stdout into lines. Each chunk is scanned once, so a long line
- * arriving over many pipe reads costs linear time: rescanning the whole unfinished
- * line on every read held the event loop ~650 ms for a 10.7 MiB capture line. */
 export class CodexLineReader {
 	readonly #decoder = new StringDecoder("utf8");
 	#parts: string[] = [];
 	#bytes = 0;
 
-	/** Hands each complete line to `line`, in order. Throws once a line, complete or
-	 * not, exceeds `limit` UTF-8 bytes. */
 	push(chunk: Buffer, limit: number, line: (text: string) => void): void {
 		const text = this.#decoder.write(chunk);
 		let start = 0;
@@ -807,7 +702,6 @@ export class CodexLineReader {
 
 class CodexBoundaryRpc {
 	readonly #child: ChildProcessWithoutNullStreams;
-	/** Bound once, when the run arrives: a spare process is started before its run exists. */
 	#boundary?: CloudNativeToolBoundary;
 	#observability?: CloudRuntimeObservability;
 	readonly #fenceObservations = new Map<
@@ -815,10 +709,7 @@ class CodexBoundaryRpc {
 		{ span?: CloudRuntimeObservationSpan; contextRecorded: boolean; finished: boolean }
 	>();
 	#turnObservation?: CloudRuntimeObservationSpan;
-	/** The thread's last valid cumulative usage snapshot, to tell a model request's usage from a repeat. */
 	#usageTotal?: Record<string, unknown>;
-	/** The agent's turns before the current one (beginNextTurn), and the thread's usage when the current one began: a
-	 * turn's observation counts its own usage, not the thread's. */
 	#earlierTurns = 0;
 	#turnUsageBase?: Record<string, unknown>;
 	readonly #compositions = new Map<
@@ -828,18 +719,12 @@ class CodexBoundaryRpc {
 	#failureCategory: CloudRuntimeErrorCategory = "unknown";
 	#providerErrorCategory?: CloudRuntimeErrorCategory;
 	#providerUsageSignal: NativeRuntimeUsageSignal | null = null;
-	/** Codex's last terminal error discriminant as a fixed name (nativeCodexErrorToken); a name is kept over `unknown`
-	 * and `null`, which say nothing of the cause. */
 	#providerErrorToken?: string;
-	/** `quiet`: a voice call's or a picture call's request, whose refusal is the call's and never the run's: the words
-	 * it rejects with. */
 	readonly #pending = new Map<
 		number,
 		{ resolve: (value: unknown) => void; reject: (error: Error) => void; quiet?: string }
 	>();
-	/** The deadlines of the control requests Codex has not answered yet, by request id, each with what it starts. */
 	readonly #controlDeadlines = new Map<number, { starts: ControlStart; timer: ReturnType<typeof setTimeout> }>();
-	/** The agent's turns that have completed (beginNextTurn): nothing binds to one again. */
 	readonly #endedTurnIds = new Set<string>();
 	readonly #requestIds = new Set<string>();
 	readonly #lines = new CodexLineReader();
@@ -862,72 +747,38 @@ class CodexBoundaryRpc {
 	#startingTurn = false;
 	readonly #modelRequests = new Set<string>();
 	#modelRequestCount = 0;
-	/** Call ids whose fenced result closes the turn (a call after the answer that is not bookkeeping). */
 	readonly #turnEndCallIds = new Set<string>();
-	/** Calls that end the turn only if their model response made no other call. */
 	readonly #turnEndAloneCallIds = new Set<string>();
-	/** The call ids of every tool output the agent's model requests have carried so far. */
 	readonly #fencedOutputIds = new Set<string>();
-	/** Auto-review (v130): the reviewer's own short conversations, one fresh thread
-	 * per review, in this same app-server (a second process on the same login could
-	 * race the first on token refresh). Their only tool records the verdict; their
-	 * model requests pass the result fence on their own lane and are never recorded
-	 * as the agent's context. */
+	#fencedPrefixLen = 0;
+	#fencedPrefixHeadId?: string;
+	#fencedPrefixTailId?: string;
+	#turnEndFenced = false;
 	readonly #reviews = new Map<string, ReviewThread>();
-	/** Ended reviews keep their issued outputs: a closing request may still arrive before the interrupt lands. */
 	readonly #endedReviews = new Map<string, ReviewThread>();
 	#reusableReview?: ReviewThread;
 	#reviewQueue: Promise<void> = Promise.resolve();
-	/** The memory compactor (RUNTIME-AGENT-MEMORY-TREE.md §7.1): fresh tool-less threads in this same app-server, on
-	 * the run's payer, during the agent's turn and at closing after it. Their model requests pass the result fence on
-	 * their own lane and are never recorded as the agent's context. */
 	readonly #compactions = new Map<string, CompactThread>();
-	/** Ended compactor threads: a request already on its way stays on the compactor's lane. */
 	readonly #endedCompactions = new Set<string>();
-	/** The voice call (cloud-voice-channel.ts): at most one at a time, opening or live. Its model requests, a prewarm or
-	 * a turn its voice started, pass the fence on its own lane with nothing released, and never fail the run. */
 	#voice?: VoiceThread;
 	#voiceOpening = false;
-	/** The call being stopped: it holds the slot until Codex confirms the stop, and a realtime notification without a
-	 * thread meanwhile is its own. */
 	#voiceStopping?: VoiceThread;
-	/** A stop Codex never confirmed: the run opens no more calls (#closeVoice). */
 	#voiceLost = false;
-	/** How long a stop may take to be confirmed (CloudVoiceChannel.stopMs). */
 	voiceStopMs = VOICE_STOP_MS;
-	/** Ended voice threads: what Codex still says on one stays on the voice's lane. */
 	readonly #endedVoices = new Set<string>();
-	/** Opens the relay's window for a voice call's control connection (NativeEgressRelay.allowRealtime); none without
-	 * isolation, where nothing filters the process's network. */
 	readonly #realtimeEgress?: () => () => void;
-	/** The picture call (cloud-picture-channel.ts): at most one at a time, starting or making. Its model requests, a
-	 * prewarm, its turn's and the one Codex sends after the picture, pass the fence on its own lane with nothing
-	 * released, and never fail the run. */
 	#picture?: PictureThread;
 	#pictureStarting = false;
-	/** Ended picture threads: what Codex still says on one stays on the picture's lane. */
 	readonly #endedPictures = new Set<string>();
-	/** How long a picture call waits for its picture (CloudPictureChannel.timeoutMs). */
 	pictureMs = CLOUD_PICTURE_MS;
-	/** The Codex home the run's pictures are saved in, once a call named it: a picture saved after its call ended is
-	 * removed from there too. */
 	#pictureHome?: string;
-	/** The member's ChatGPT plan, as Codex last named it (`account/updated`, `account/rateLimits/updated`): only to word a
-	 * picture call that got no image tool. Codex 0.155.1 sends `account/updated` on a sign-in or sign-out alone, and a
-	 * rate-limit update's plan only when the backend gives one, so it is often not known. */
 	#planType?: string;
-	/** Opens the relay's window that lets a connection wait for a picture (NativeEgressRelay.allowLongWaits); none
-	 * without isolation. */
 	readonly #pictureEgress?: () => () => void;
 	#startingSide?: StartingSide;
-	/** The latest side thread start, settled or not: the next one waits for it. */
 	#sideStarting: Promise<void> = Promise.resolve();
-	/** Releases the side thread starts held while the agent's thread starts: its bind, or the boundary's end. */
 	#threadStarted?: () => void;
 	#turnEndRequested = false;
-	/** The run made its final send (or a card's): the member has the answer, and the turn goes on for bookkeeping. */
 	#answered = false;
-	/** The usage signal of a provider failure after the answer, which did not fail the run: its caller records it. */
 	#afterAnswerUsageSignal: NativeRuntimeUsageSignal | null = null;
 	#finished = false;
 	#closed = false;
@@ -950,7 +801,6 @@ class CodexBoundaryRpc {
 		child.on("close", () => {
 			if (!this.#closed) this.fail("Native boundary process ended unexpectedly", "transport_unavailable");
 		});
-		// Diagnostics are never kept; draining them keeps the pipe from filling.
 		child.stderr.resume();
 		child.stdout.on("data", (chunk: Buffer) => {
 			try {
@@ -968,8 +818,6 @@ class CodexBoundaryRpc {
 		});
 	}
 
-	/** Attaches the run: its tool boundary and observations. Before this only the
-	 * handshake runs; no thread, turn, tool call or provider request is accepted. */
 	bind(boundary: CloudNativeToolBoundary, observability?: CloudRuntimeObservability): void {
 		if (this.#boundary || this.#failure || this.#closed) throw new Error("Native boundary binding failed");
 		this.#boundary = boundary;
@@ -980,7 +828,6 @@ class CodexBoundaryRpc {
 		return this.#boundary !== undefined;
 	}
 
-	/** Neither failed nor closed. */
 	get usable(): boolean {
 		return !this.#failure && !this.#closed;
 	}
@@ -994,16 +841,10 @@ class CodexBoundaryRpc {
 	get failureCategory(): CloudRuntimeErrorCategory {
 		return this.#failureCategory;
 	}
-	/** A run on a member's ChatGPT plan. OpenAI answers 429 to a plan request only at the plan's usage
-	 * limit (`subscription_sharing_usage_limit_exceeded`), so for such a run that is the usage limit, which
-	 * stops the work (2026-10-01), never a rate limit. A Codex pinned with the usage-limit codes reports that
-	 * code itself as `usageLimitExceeded`; an older pin reported a 429 it gave up on, which this still reads. */
 	chatGptPlan = false;
 	webSearch = false;
-	/** The run's home, when it has one: Codex's own item notifications become its steps (slice 2). */
 	home?: CloudCodexHome;
 
-	/** The usage signal of a provider failure after the run's answer, which ended the run as delivered. */
 	get afterAnswerUsageSignal(): NativeRuntimeUsageSignal | null {
 		return this.#afterAnswerUsageSignal;
 	}
@@ -1013,7 +854,6 @@ class CodexBoundaryRpc {
 			? "usage_limit"
 			: this.#providerUsageSignal;
 	}
-	/** The fixed name of Codex's terminal error discriminant, if it reported one; never its text. */
 	get codexError(): string | null {
 		return this.#providerErrorToken ?? null;
 	}
@@ -1030,7 +870,6 @@ class CodexBoundaryRpc {
 		}
 	}
 
-	/** The agent's current turn: settled when it completed, rejected when the boundary failed. */
 	get completed(): Promise<void> {
 		return this.#completed;
 	}
@@ -1043,15 +882,10 @@ class CodexBoundaryRpc {
 		return completed;
 	}
 
-	/** One more turn in the agent's thread, after its turn completed (runCloudCodexToolSession's `turnCorrection`). The
-	 * thread and what it has carried so far stay: its request ids, its model requests and its fenced outputs, so the
-	 * next request's new outputs are still told from the old. The turn's binding, its end and its observation start
-	 * anew, as they stood before the first turn/start. */
 	beginNextTurn(inputBytes: number): void {
 		if (this.#failure) throw this.#failure;
 		if (this.#closed || !this.#threadId || !this.#finished || this.#startingTurn || this.#activeCalls > 0)
 			throw new Error("Native boundary turn binding failed");
-		// A reply the ended turn was still composing is no longer being written.
 		for (const callId of this.#compositions.keys()) this.#finishComposition(callId, "unconfirmed");
 		try {
 			this.#turnObservation?.finish("succeeded");
@@ -1061,17 +895,18 @@ class CodexBoundaryRpc {
 		this.#turnObservation = undefined;
 		this.#earlierTurns++;
 		this.#turnUsageBase = this.#usageTotal;
-		// The ended turn is over for good: a request that still names it is no part of the next one.
-		if (this.#turnId !== undefined) this.#endedTurnIds.add(this.#turnId);
+		if (this.#turnId !== undefined) addBounded(this.#endedTurnIds, this.#turnId);
 		this.#turnId = undefined;
 		this.#turnEndRequested = false;
+		this.#turnEndFenced = false;
+		this.#turnEndCallIds.clear();
+		this.#turnEndAloneCallIds.clear();
 		this.#finished = false;
 		this.#completed = this.#awaitCompletion();
 		this.#startingTurn = true;
 		this.observeTurnStart(inputBytes);
 	}
 
-	/** One host invocation, including tools/retries/compaction; not a provider HTTP attempt. */
 	observeTurnStart(inputBytes: number): void {
 		try {
 			this.#turnObservation = this.#observability?.start("model_turn", {
@@ -1085,7 +920,6 @@ class CodexBoundaryRpc {
 						),
 					)
 					.digest("hex"),
-				// Exact admitted prompt bytes, not the full provider request or network traffic.
 				inputBytes,
 			});
 		} catch {
@@ -1143,8 +977,6 @@ class CodexBoundaryRpc {
 		} else if (observation.contextRecorded && !observation.finished) {
 			observation.finished = true;
 			try {
-				// The mandatory context callback and subsequent binding check passed.
-				// Neither socket-reply delivery nor provider-request completion is observed here.
 				observation.span?.finish("unconfirmed");
 			} catch {
 				// Preserve the mandatory callback/binding/socket sequence on exporter failure.
@@ -1152,63 +984,33 @@ class CodexBoundaryRpc {
 		}
 	}
 
-	/** A model request of a reviewer thread (auto-review). */
-	isReviewRequest(request: Pick<CloudNativeFenceRequest, "threadId" | "purpose">): boolean {
-		return (
-			request.threadId !== this.#threadId &&
-			request.threadId !== this.#prewarmThreadId &&
-			(this.#reviews.has(request.threadId) ||
-				this.#endedReviews.has(request.threadId) ||
-				this.#startingPrewarm("review", request))
-		);
-	}
-
-	/** A model request of a memory compactor thread. */
-	isCompactRequest(request: Pick<CloudNativeFenceRequest, "threadId" | "purpose">): boolean {
-		return (
-			request.threadId !== this.#threadId &&
-			request.threadId !== this.#prewarmThreadId &&
-			(this.#compactions.has(request.threadId) ||
-				this.#endedCompactions.has(request.threadId) ||
-				this.#startingPrewarm("compact", request))
-		);
-	}
-
-	/** A model request of a voice call's thread. */
-	isVoiceRequest(request: Pick<CloudNativeFenceRequest, "threadId" | "purpose">): boolean {
-		return (
-			request.threadId !== this.#threadId &&
-			request.threadId !== this.#prewarmThreadId &&
-			(this.#voice?.threadId === request.threadId ||
-				this.#endedVoices.has(request.threadId) ||
-				this.#startingPrewarm("voice", request))
-		);
-	}
-
-	/** A model request of a picture call's thread. */
-	isPictureRequest(request: Pick<CloudNativeFenceRequest, "threadId" | "purpose">): boolean {
-		return (
-			request.threadId !== this.#threadId &&
-			request.threadId !== this.#prewarmThreadId &&
-			(this.#picture?.threadId === request.threadId ||
-				this.#endedPictures.has(request.threadId) ||
-				this.#startingPrewarm("picture", request))
-		);
-	}
-
-	/** The prewarm of the side thread of this kind now starting: the first one while it starts, then only its own. A
-	 * known side thread's late prewarm is never it. */
-	#startingPrewarm(kind: SideThreadKind, request: Pick<CloudNativeFenceRequest, "threadId" | "purpose">): boolean {
+	sideLaneOf(request: Pick<CloudNativeFenceRequest, "threadId" | "purpose">): SideThreadKind | undefined {
+		if (request.threadId === this.#threadId || request.threadId === this.#prewarmThreadId) return undefined;
+		if (this.#compactions.has(request.threadId) || this.#endedCompactions.has(request.threadId)) return "compact";
+		if (this.#voice?.threadId === request.threadId || this.#endedVoices.has(request.threadId)) return "voice";
+		if (this.#picture?.threadId === request.threadId || this.#endedPictures.has(request.threadId)) return "picture";
+		if (this.#reviews.has(request.threadId) || this.#endedReviews.has(request.threadId)) return "review";
 		const starting = this.#startingSide;
-		return (
-			starting?.kind === kind &&
+		if (
+			starting &&
 			request.purpose === "prewarm" &&
-			!this.#sideThread(request.threadId) &&
 			(starting.prewarmThreadId ?? request.threadId) === request.threadId
-		);
+		)
+			return starting.kind;
+		return undefined;
 	}
 
-	/** A reviewer's, a compactor's, a voice call's or a picture call's thread, live or ended. */
+	isSideRequest(request: Pick<CloudNativeFenceRequest, "threadId" | "purpose">): boolean {
+		return this.sideLaneOf(request) !== undefined;
+	}
+
+	releaseSideOutputs(request: CloudNativeFenceRequest): CloudNativeFencedResult[] | undefined {
+		const lane = this.sideLaneOf(request);
+		if (lane === undefined) return undefined;
+		if (lane === "review") return this.releaseReviewOutputs(request);
+		return this.releaseCompactOutputs(request);
+	}
+
 	#sideThread(threadId: string): boolean {
 		return (
 			this.#reviews.has(threadId) ||
@@ -1222,7 +1024,6 @@ class CodexBoundaryRpc {
 		);
 	}
 
-	/** The reviewer's lane: its prewarm and its one turn, nothing of the agent's. */
 	#assertReviewRequest(request: ModelRequestIdentity): void {
 		if (request.purpose === "prewarm") {
 			if (request.outputs.length !== 0) throw new Error("Native review binding failed");
@@ -1231,7 +1032,6 @@ class CodexBoundaryRpc {
 				starting.prewarmThreadId = request.threadId;
 			return;
 		}
-		// A request of an ended review changes nothing: its outputs are only our own acknowledgements.
 		if (this.#endedReviews.has(request.threadId)) return;
 		const review = this.#reviews.get(request.threadId);
 		if (!review || request.turnId === null) throw new Error("Native review binding failed");
@@ -1242,7 +1042,6 @@ class CodexBoundaryRpc {
 		review.turn.id = request.turnId;
 	}
 
-	/** Released outputs of a reviewer request: exactly the verdict acknowledgements this host issued. */
 	releaseReviewOutputs(request: CloudNativeFenceRequest): CloudNativeFencedResult[] {
 		const review = this.#reviews.get(request.threadId) ?? this.#endedReviews.get(request.threadId);
 		return request.outputs.map((output) => ({
@@ -1252,7 +1051,6 @@ class CodexBoundaryRpc {
 		}));
 	}
 
-	/** The compactor's lane: each thread's prewarm and its turns, one at a time, nothing of the agent's. */
 	#assertCompactRequest(request: ModelRequestIdentity): void {
 		if (request.purpose === "prewarm") {
 			if (request.outputs.length !== 0) throw new Error("Native compaction binding failed");
@@ -1261,7 +1059,6 @@ class CodexBoundaryRpc {
 				starting.prewarmThreadId = request.threadId;
 			return;
 		}
-		// A request of an ended thread changes nothing: its outputs are answered as unavailable.
 		if (this.#endedCompactions.has(request.threadId)) return;
 		const turn = this.#compactions.get(request.threadId)?.turn;
 		if (!turn || request.turnId === null || (turn.id !== undefined && turn.id !== request.turnId))
@@ -1269,7 +1066,6 @@ class CodexBoundaryRpc {
 		turn.id = request.turnId;
 	}
 
-	/** Released outputs of a compactor request: its thread has no tools, so each one is unavailable. */
 	releaseCompactOutputs(request: CloudNativeFenceRequest): CloudNativeFencedResult[] {
 		return request.outputs.map((output) => ({
 			kind: output.kind,
@@ -1278,8 +1074,6 @@ class CodexBoundaryRpc {
 		}));
 	}
 
-	/** The voice's lane: its thread's prewarm, and any turn its voice started, which ends the call. Never a throw: what a
-	 * voice does never fails the run. */
 	#assertVoiceRequest(request: ModelRequestIdentity): void {
 		if (request.purpose === "prewarm") {
 			const starting = this.#startingSide;
@@ -1290,13 +1084,10 @@ class CodexBoundaryRpc {
 		if (this.#voice?.threadId === request.threadId) this.#voiceActed(request.threadId, request.turnId);
 	}
 
-	/** Released outputs of a voice request: its thread has no tools, so each one is unavailable. */
 	releaseVoiceOutputs(request: CloudNativeFenceRequest): CloudNativeFencedResult[] {
 		return this.releaseCompactOutputs(request);
 	}
 
-	/** The picture's lane: its thread's prewarm and its one turn. Never a throw: what a picture call does never fails
-	 * the run. */
 	#assertPictureRequest(request: ModelRequestIdentity): void {
 		if (request.purpose !== "prewarm") return;
 		const starting = this.#startingSide;
@@ -1304,23 +1095,14 @@ class CodexBoundaryRpc {
 			starting.prewarmThreadId = request.threadId;
 	}
 
-	/** Released outputs of a picture request: its thread has no tools of the host's, so each one is unavailable. The
-	 * output of Codex's own image tool never gets here: the pinned fence refuses it inside Codex, and the picture's turn
-	 * ends there. */
 	releasePictureOutputs(request: CloudNativeFenceRequest): CloudNativeFencedResult[] {
 		return this.releaseCompactOutputs(request);
 	}
 
-	/** One review: a fresh reviewer thread, its turn, and the verdict its one tool call carries. */
 	review(
 		input: Parameters<CloudActionReviewer["review"]>[0] & { cwd: string },
 		signal: AbortSignal,
 	): Promise<unknown> {
-		// Reviews run one at a time, and a reviewer thread never starts while an earlier
-		// side thread is still starting (#startSide); a review that waits longer than its
-		// caller does stops waiting. (A caller that stops while queued lets the queue move
-		// on without waiting for the review ahead of it; that is safe because the boundary
-		// runs one call at a time, so at most one review is outstanding.)
 		const run = untilAborted(this.#reviewQueue, signal).then(() => this.#review(input, signal));
 		this.#reviewQueue = run.then(
 			() => undefined,
@@ -1371,9 +1153,6 @@ class CodexBoundaryRpc {
 			}
 		}
 		if (!review) {
-			// The start is followed to its end even when the caller stops waiting (its
-			// prewarm must stay on the reviewer's lane); a thread nobody waits for any
-			// more is ended at once, so its later messages are ignored.
 			const started = this.#startSide("review", signal, {
 				model: input.model,
 				cwd: input.cwd,
@@ -1500,12 +1279,9 @@ class CodexBoundaryRpc {
 		review.settled?.();
 		review.settled = undefined;
 		review.settling = undefined;
-		this.#endedReviews.set(threadId, review);
-		if (this.#endedReviews.size > TRACKED_REQUESTS)
-			this.#endedReviews.delete(this.#endedReviews.keys().next().value as string);
+		setBounded(this.#endedReviews, threadId, review);
 	}
 
-	/** Messages of a reviewer thread. Returns false when the message is not the reviewer's. */
 	#reviewMessage(message: Record<string, unknown>): boolean {
 		const params =
 			message.params && typeof message.params === "object" && !Array.isArray(message.params)
@@ -1521,7 +1297,6 @@ class CodexBoundaryRpc {
 		const review = this.#reviews.get(threadId);
 		const turn = review?.turn;
 		if (message.id !== undefined) {
-			// The verdict: the reviewer's only tool, called once in its turn.
 			if (
 				message.method !== "item/tool/call" ||
 				!review ||
@@ -1557,7 +1332,6 @@ class CodexBoundaryRpc {
 				review.retire = true;
 			}
 			turn.resolve(args);
-			// The verdict is the review's only output: stop before a closing model round.
 			if (typeof params!.turnId === "string")
 				void this.request("turn/interrupt", { threadId, turnId: params!.turnId }).catch(() => undefined);
 			return true;
@@ -1597,22 +1371,40 @@ class CodexBoundaryRpc {
 				this.#endReview(threadId);
 			}
 		}
-		// The reviewer's text, reasoning, usage and diagnostics are never delivered or kept.
 		return true;
 	}
 
-	/** Starts a side thread once the one before it has started, so that a prewarm arriving before a thread's id is
-	 * that thread's. The start is followed to its end even when the caller stops waiting. */
 	#startSide(kind: SideThreadKind, signal: AbortSignal, params: JsonValue): Promise<string> {
 		const started = this.#sideStarting.then(async () => {
 			signal.throwIfAborted();
 			const starting: StartingSide = { kind };
 			this.#startingSide = starting;
 			try {
+				const isolated = kind === "voice" || kind === "picture";
 				const quiet = kind === "voice" ? VOICE_REJECTED : kind === "picture" ? PICTURE_REJECTED : undefined;
-				const id = identifier(
-					object(object(await this.#send("thread/start", params, "side-thread", quiet)).thread).id,
-				);
+				const response = isolated
+					? await this.#sendQuietWithTimeout(
+							"thread/start",
+							params,
+							quiet!,
+							kind === "picture" ? Math.min(CONTROL_REQUEST_MS, this.pictureMs) : CONTROL_REQUEST_MS,
+							kind === "picture"
+								? new CloudPictureFailure("timeout")
+								: new Error("Native voice start timed out"),
+							(lateValue) => {
+								try {
+									const lateId = identifier(object(object(lateValue).thread).id);
+									if (lateId !== this.#threadId && !this.#sideThread(lateId)) {
+										if (kind === "voice") this.#retireVoice(lateId);
+										else this.#retirePicture(lateId);
+									}
+								} catch {
+									return;
+								}
+							},
+						)
+					: await this.#send("thread/start", params, "side-thread", quiet);
+				const id = identifier(object(object(response).thread).id);
 				if (
 					id === this.#threadId ||
 					this.#sideThread(id) ||
@@ -1631,9 +1423,6 @@ class CodexBoundaryRpc {
 		return started;
 	}
 
-	/** Opens a compactor thread (RUNTIME-AGENT-MEMORY-TREE.md §7.1): fresh, ephemeral and tool-less, its system prompt
-	 * the developer instructions. It opens once the run is bound: at the opening, before the agent's thread (settle,
-	 * §5.4), during the agent's turn, and after it for closing while the run's process lasts. */
 	async compact(
 		input: { model: string; effort: CloudRuntimeReasoningEffort; instructions: string; cwd: string },
 		signal: AbortSignal,
@@ -1656,7 +1445,6 @@ class CodexBoundaryRpc {
 		try {
 			threadId = await untilAborted(started, signal, "Native compaction cancelled");
 		} catch (error) {
-			// A thread that starts after its caller stopped is ended at once: its requests stay on this lane.
 			void started.then(
 				(id) => this.#endCompaction(id),
 				() => undefined,
@@ -1668,7 +1456,6 @@ class CodexBoundaryRpc {
 		return {
 			threadId,
 			send: (text, sendSignal) => this.#compactSend(thread, text, input.effort, sendSignal),
-			// What the thread's failed sends used: its usage grown since the last reply carried it.
 			unreported: () => {
 				const usage = thread.total === thread.counted ? undefined : compactUsage(thread.total, thread.counted);
 				thread.counted = thread.total;
@@ -1678,7 +1465,6 @@ class CodexBoundaryRpc {
 		};
 	}
 
-	/** One request in a compactor thread: a turn, answered with the text the model replied and what it used. */
 	async #compactSend(
 		thread: CompactThread,
 		text: string,
@@ -1734,7 +1520,6 @@ class CodexBoundaryRpc {
 			const started = object(await untilAborted(starting, signal, "Native compaction cancelled"));
 			const turnId = identifier(object(started.turn).id);
 			if (thread.turn !== turn) {
-				// Ended before its id was known: interrupt it now.
 				if (turn.id === undefined)
 					void this.request("turn/interrupt", { threadId: thread.threadId, turnId }).catch(() => undefined);
 			} else if (turn.id !== undefined && turn.id !== turnId) throw new Error("Native compaction binding failed");
@@ -1754,7 +1539,6 @@ class CodexBoundaryRpc {
 		}
 	}
 
-	/** Ends a compactor thread: its open turn is interrupted and rejected, and its later requests stay on its lane. */
 	#endCompaction(threadId: string, error: Error = new Error("Native compaction ended")): void {
 		const thread = this.#compactions.get(threadId);
 		this.#compactions.delete(threadId);
@@ -1765,18 +1549,13 @@ class CodexBoundaryRpc {
 				void this.request("turn/interrupt", { threadId, turnId: turn.id }).catch(() => undefined);
 			turn.reject(error);
 		}
-		this.#endedCompactions.add(threadId);
-		if (this.#endedCompactions.size > TRACKED_REQUESTS)
-			this.#endedCompactions.delete(this.#endedCompactions.values().next().value as string);
+		addBounded(this.#endedCompactions, threadId);
 	}
 
-	/** What stops the run's compactor when this process can no longer answer: the provider's signal, else an outage. */
 	#compactStop(): MemoryCompactStop {
 		return new MemoryCompactStop(compactStopReason(this.#providerUsageSignal, this.chatGptPlan) ?? "outage");
 	}
 
-	/** Messages of a compactor thread. Returns false when the message is not the compactor's. A malformed one ends
-	 * only its thread: what a compactor says never fails the run. */
 	#compactMessage(message: Record<string, unknown>): boolean {
 		const params =
 			message.params && typeof message.params === "object" && !Array.isArray(message.params)
@@ -1790,7 +1569,6 @@ class CodexBoundaryRpc {
 		)
 			return false;
 		if (message.id !== undefined) {
-			// The compactor has no tools: every request of its threads is refused.
 			this.#write({
 				id: message.id,
 				error: { code: -32601, message: "Operation not available in this cloud compaction" },
@@ -1804,7 +1582,6 @@ class CodexBoundaryRpc {
 		} catch {
 			this.#endCompaction(threadId, new Error("Invalid native boundary protocol"));
 		}
-		// The compactor's reasoning and diagnostics are never delivered or kept: its reply is only its line.
 		return true;
 	}
 
@@ -1854,9 +1631,6 @@ class CodexBoundaryRpc {
 		}
 	}
 
-	/** Opens a voice call (cloud-voice-channel.ts): a fresh thread that can do nothing, and a realtime session on it
-	 * whose voice reads the lines it is handed. The call lasts until its `close`, the abort of `signal`, or its end at
-	 * the provider. What goes wrong with it rejects the call, never the run. */
 	async voice(input: CloudVoiceOpenInput & { cwd: string }, signal: AbortSignal): Promise<CloudVoiceCall> {
 		signal.throwIfAborted();
 		const offer = cloudVoiceOpenInput(input);
@@ -1865,7 +1639,6 @@ class CodexBoundaryRpc {
 		this.#voiceOpening = true;
 		let opened: VoiceThread | undefined;
 		try {
-			// The call before is still stopping: its late words must not reach this one.
 			while (this.#voiceStopping?.settled)
 				await untilAborted(this.#voiceStopping.settled, signal, "Native voice cancelled");
 			if (this.#voiceLost || this.#failure || this.#closed) throw new CloudVoiceUnavailable();
@@ -1884,7 +1657,6 @@ class CodexBoundaryRpc {
 			try {
 				threadId = await untilAborted(started, signal, "Native voice cancelled");
 			} catch (error) {
-				// A thread that starts after its caller stopped is retired at once: its messages stay on this lane.
 				void started.then(
 					(id) => this.#retireVoice(id),
 					() => undefined,
@@ -1903,8 +1675,6 @@ class CodexBoundaryRpc {
 			signal.addEventListener("abort", abort, { once: true });
 			voice.release = () => signal.removeEventListener("abort", abort);
 			if (signal.aborted) abort();
-			// Codex joins the call it makes here over a websocket at OpenAI's API, which the relay passes only from now
-			// until the call's stop is confirmed or given up on (#closeVoice), or the process ends.
 			if (!voice.ended && !this.#failure && !this.#closed) voice.egress = this.#realtimeEgress?.();
 			const starting = this.#send(
 				"thread/realtime/start",
@@ -1914,7 +1684,6 @@ class CodexBoundaryRpc {
 					transport: { type: "webrtc", sdp: offer.offerSdp },
 					version: "v3",
 					...(offer.voice ? { voice: offer.voice } : {}),
-					// The voice hands nothing over to a model turn of its own accord, and starts from nothing of the thread.
 					clientManagedHandoffs: true,
 					includeStartupContext: false,
 					initialItems: [{ role: "developer", text: CLOUD_VOICE_READER_RULE }],
@@ -1947,7 +1716,6 @@ class CodexBoundaryRpc {
 		}
 	}
 
-	/** One line: appended to the call's realtime session, answered with what the voice said of it. */
 	async #voiceSpeak(voice: VoiceThread, text: string, signal: AbortSignal): Promise<CloudVoiceSpoken> {
 		signal.throwIfAborted();
 		if (this.#failure || this.#closed) throw new CloudVoiceUnavailable();
@@ -1964,7 +1732,6 @@ class CodexBoundaryRpc {
 			voice.speak = { resolve, reject };
 		});
 		void spoken.catch(() => undefined);
-		// A line given up on ends the call: the voice may still be saying it, and its transcript would pass for the next.
 		const abort = (): void => void this.#closeVoice(voice, new Error("Native voice cancelled"));
 		signal.addEventListener("abort", abort, { once: true });
 		try {
@@ -1990,13 +1757,10 @@ class CodexBoundaryRpc {
 		}
 	}
 
-	/** Ends a voice call and stops its realtime session, once; never rejects. */
 	async #closeVoice(voice: VoiceThread, error: Error = new Error("Native voice call ended")): Promise<void> {
 		this.#endVoice(voice, error);
 		if (voice.stopped) return;
 		voice.stopped = true;
-		// The slot stays taken until the stop is confirmed: a successful answer to the stop, or the session's close. A
-		// refused stop confirms nothing, so the close is still waited for. Its pending work was rejected above.
 		let settle: () => void = () => undefined;
 		voice.settled = new Promise<void>((resolve) => {
 			settle = resolve;
@@ -2009,7 +1773,6 @@ class CodexBoundaryRpc {
 		const confirmed = await Promise.race([
 			this.#send("thread/realtime/stop", { threadId: voice.threadId }, undefined, VOICE_REJECTED).then(
 				() => true,
-				// A process that ended can say no more, and opens no more calls.
 				() => (this.#failure || this.#closed ? true : closed),
 			),
 			closed,
@@ -2019,16 +1782,12 @@ class CodexBoundaryRpc {
 			}),
 		]);
 		clearTimeout(timer);
-		// Unconfirmed, the old session may still speak, and its notifications without a thread could not be told from a
-		// new call's: the run places no more calls. The run itself goes on.
 		if (!confirmed) this.#voiceLost = true;
 		if (this.#voiceStopping === voice) this.#voiceStopping = undefined;
-		// The call's host closes with its slot: a session not confirmed stopped keeps no way out.
 		this.#voiceEgressEnd(voice);
 		settle();
 	}
 
-	/** Ends a voice call's lane: its pending answer and line are rejected, and its thread is retired. */
 	#endVoice(voice: VoiceThread, error: Error): void {
 		if (voice.ended) return;
 		voice.ended = error;
@@ -2041,13 +1800,11 @@ class CodexBoundaryRpc {
 		voice.speak = undefined;
 	}
 
-	/** A process that failed or closed places no call: the live call's and the stopping call's windows close now. */
 	#closeVoiceWindows(): void {
 		if (this.#voice) this.#voiceEgressEnd(this.#voice);
 		if (this.#voiceStopping) this.#voiceEgressEnd(this.#voiceStopping);
 	}
 
-	/** Closes a call's relay window, once. */
 	#voiceEgressEnd(voice: VoiceThread): void {
 		const end = voice.egress;
 		voice.egress = undefined;
@@ -2055,13 +1812,9 @@ class CodexBoundaryRpc {
 	}
 
 	#retireVoice(threadId: string): void {
-		this.#endedVoices.add(threadId);
-		if (this.#endedVoices.size > TRACKED_REQUESTS)
-			this.#endedVoices.delete(this.#endedVoices.values().next().value as string);
+		addBounded(this.#endedVoices, threadId);
 	}
 
-	/** A turn on a voice thread: the voice tried to hand over to a model turn. The turn is interrupted, and a live call
-	 * ends. */
 	#voiceActed(threadId: string, turnId: unknown): void {
 		if (typeof turnId === "string" && /^[A-Za-z0-9_:.-]{1,160}$/.test(turnId))
 			void this.#send("turn/interrupt", { threadId, turnId }, undefined, VOICE_REJECTED).catch(() => undefined);
@@ -2069,8 +1822,6 @@ class CodexBoundaryRpc {
 		if (voice?.threadId === threadId) void this.#closeVoice(voice, new Error(VOICE_ACTED));
 	}
 
-	/** Messages of a voice call's thread. Returns false when the message is not the voice's. Nothing on it fails the
-	 * run: what is malformed ends only the call. */
 	#voiceMessage(message: Record<string, unknown>): boolean {
 		const params =
 			message.params && typeof message.params === "object" && !Array.isArray(message.params)
@@ -2078,7 +1829,6 @@ class CodexBoundaryRpc {
 				: undefined;
 		const method = message.method;
 		let threadId = typeof params?.threadId === "string" ? params.threadId : undefined;
-		// A realtime notification without its thread can only be the one call's: the one stopping, else the live one.
 		const only = this.#voiceStopping ?? this.#voice;
 		if (threadId === undefined && typeof method === "string" && method.startsWith("thread/realtime/") && only)
 			threadId = only.threadId;
@@ -2089,7 +1839,6 @@ class CodexBoundaryRpc {
 		)
 			return false;
 		if (message.id !== undefined) {
-			// The voice has no tools and no say: every request of its thread is refused.
 			this.#write({
 				id: message.id,
 				error: { code: -32601, message: "Operation not available in this cloud voice call" },
@@ -2123,7 +1872,6 @@ class CodexBoundaryRpc {
 				speak.resolve({ transcript: headBytes(params.text, MAX_VOICE_TRANSCRIPT_BYTES) });
 			}
 		} else if (method === "thread/realtime/error") {
-			// The provider's words are never kept.
 			void this.#closeVoice(
 				voice,
 				typeof params?.message === "string" && /usage limit/i.test(params.message)
@@ -2135,13 +1883,9 @@ class CodexBoundaryRpc {
 			this.#endVoice(voice, new Error("Native voice call ended"));
 			this.#voiceEgressEnd(voice);
 		}
-		// The voice's deltas, items, thread status and usage are never delivered or kept.
 		return true;
 	}
 
-	/** Makes one picture (cloud-picture-channel.ts): a fresh thread with Codex's image tool on and nothing else of the
-	 * agent's, one turn whose model calls that tool once, and the file Codex saved, read and removed. What goes wrong
-	 * with it rejects the call, never the run. */
 	async picture(
 		input: CloudPictureInput & { cwd: string; model: string; codexHome: string },
 		signal: AbortSignal,
@@ -2158,8 +1902,6 @@ class CodexBoundaryRpc {
 				async (until) => {
 					try {
 						const started = this.#startSide("picture", until, {
-							// provider-default omits the model, as for the agent's thread: the picture's model takes images as the
-							// agent's does, which Codex's image tool asks of it.
 							...(input.model === "provider-default" ? {} : { model: input.model }),
 							cwd: input.cwd,
 							runtimeWorkspaceRoots: [],
@@ -2176,7 +1918,6 @@ class CodexBoundaryRpc {
 						try {
 							threadId = await untilAborted(started, until, "Native picture cancelled");
 						} catch (error) {
-							// A thread that starts after its caller stopped is retired at once: its messages stay on this lane.
 							void started.then(
 								(id) => this.#retirePicture(id),
 								() => undefined,
@@ -2202,11 +1943,8 @@ class CodexBoundaryRpc {
 						until.addEventListener("abort", abort, { once: true });
 						opened.release = () => until.removeEventListener("abort", abort);
 						if (until.aborted) abort();
-						// The images request answers only once the picture exists, silent until then: the relay lets a connection wait
-						// that long while the call lasts.
 						if (!opened.ended && !this.#failure && !this.#closed) opened.egress = this.#pictureEgress?.();
 						this.#pictureHome = input.codexHome;
-						// No control deadline: Codex answers a turn's start at once, and the call's own time bounds it.
 						const starting = this.#send(
 							"turn/start",
 							{
@@ -2220,7 +1958,6 @@ class CodexBoundaryRpc {
 							undefined,
 							PICTURE_REJECTED,
 						);
-						// A turn whose start is answered after the call ended is interrupted once its id is known.
 						void starting.then(
 							(value) => {
 								const id = (value as { turn?: { id?: unknown } } | null)?.turn?.id;
@@ -2256,9 +1993,6 @@ class CodexBoundaryRpc {
 		}
 	}
 
-	/** The picture Codex saved, from the one place it keeps a picture of this thread and item: its bytes, once they are
-	 * a regular file there of one link, within the bound, that starts as a PNG. Whatever it is, that one file is removed,
-	 * and its two folders when empty; nothing else Codex names is read or touched. */
 	async #pictureFile(found: PictureFound, threadId: string, codexHome: string): Promise<CloudPictureMade> {
 		const folder = join(await realpath(codexHome), PICTURE_FOLDER);
 		const expected = join(folder, pictureName(threadId), `${pictureName(found.itemId)}.png`);
@@ -2278,7 +2012,6 @@ class CodexBoundaryRpc {
 				const metadata = await handle.stat();
 				if (!metadata.isFile() || metadata.nlink !== 1) throw new CloudPictureFailure("invalid");
 				if (metadata.size > MAX_CLOUD_PICTURE_BYTES) throw new CloudPictureFailure("too_large");
-				// One byte more than the file says it holds tells a file that grew since.
 				const png = Buffer.alloc(metadata.size + 1);
 				let read = 0;
 				while (read < png.length) {
@@ -2302,10 +2035,7 @@ class CodexBoundaryRpc {
 		}
 	}
 
-	/** Removes the one file a picture call reads and its two folders when empty, each only as itself: a folder that is
-	 * a link is never gone through. */
 	async #removePicture(folder: string, expected: string): Promise<void> {
-		// lstat follows no link: a link to a folder is no folder here.
 		const real = async (path: string): Promise<boolean> =>
 			(await lstat(path).catch(() => undefined))?.isDirectory() === true;
 		if (!(await real(folder)) || !(await real(dirname(expected)))) return;
@@ -2323,7 +2053,6 @@ class CodexBoundaryRpc {
 		else if (method === "item/started") this.#boundary?.webSearched(item.id, "", false);
 	}
 
-	/** The plan Codex names in an account notification, kept as a fixed word, never anything else of it. */
 	#notePlan(message: Record<string, unknown>): void {
 		if (message.method !== "account/updated" && message.method !== "account/rateLimits/updated") return;
 		const params = message.params as { planType?: unknown; rateLimits?: { planType?: unknown } } | undefined;
@@ -2331,8 +2060,6 @@ class CodexBoundaryRpc {
 		if (typeof plan === "string" && /^[a-z_]{1,40}$/.test(plan)) this.#planType = plan;
 	}
 
-	/** Removes the file of a picture no call takes (made after its call ended, or a second one of a turn), so the Codex
-	 * home holds no more than before. */
 	#removeUnusedPicture(threadId: string, itemId: string): void {
 		const home = this.#pictureHome;
 		if (!home) return;
@@ -2344,8 +2071,6 @@ class CodexBoundaryRpc {
 			.catch(() => undefined);
 	}
 
-	/** Ends a picture call's lane, once: its pending picture is rejected (unless it came), its turn interrupted, its
-	 * relay window closed and its thread retired. */
 	#endPicture(picture: PictureThread, error: Error = new Error("Native picture ended")): void {
 		if (picture.ended) return;
 		picture.ended = true;
@@ -2357,7 +2082,6 @@ class CodexBoundaryRpc {
 		this.#interruptPicture(picture);
 	}
 
-	/** Interrupts a picture's turn once its id is known, once. */
 	#interruptPicture(picture: PictureThread): void {
 		if (picture.interrupted || picture.turnId === undefined || this.#failure || this.#closed) return;
 		picture.interrupted = true;
@@ -2369,7 +2093,6 @@ class CodexBoundaryRpc {
 		).catch(() => undefined);
 	}
 
-	/** Closes a picture call's relay window, once. */
 	#pictureEgressEnd(picture: PictureThread): void {
 		const end = picture.egress;
 		picture.egress = undefined;
@@ -2377,13 +2100,9 @@ class CodexBoundaryRpc {
 	}
 
 	#retirePicture(threadId: string): void {
-		this.#endedPictures.add(threadId);
-		if (this.#endedPictures.size > TRACKED_REQUESTS)
-			this.#endedPictures.delete(this.#endedPictures.values().next().value as string);
+		addBounded(this.#endedPictures, threadId);
 	}
 
-	/** Messages of a picture call's thread. Returns false when the message is not the picture's. Nothing on it fails the
-	 * run: what is malformed ends only the call. */
 	#pictureMessage(message: Record<string, unknown>): boolean {
 		const params =
 			message.params && typeof message.params === "object" && !Array.isArray(message.params)
@@ -2397,7 +2116,6 @@ class CodexBoundaryRpc {
 		)
 			return false;
 		if (message.id !== undefined) {
-			// The picture's model has Codex's image tool and nothing of the host's: every request of its thread is refused.
 			this.#write({
 				id: message.id,
 				error: { code: -32601, message: "Operation not available in this cloud picture" },
@@ -2406,7 +2124,6 @@ class CodexBoundaryRpc {
 		}
 		const picture = this.#picture?.threadId === threadId ? this.#picture : undefined;
 		if (!picture) {
-			// A picture saved after its call ended is no one's.
 			const item = message.method === "item/completed" ? params?.item : undefined;
 			if (
 				item &&
@@ -2423,7 +2140,6 @@ class CodexBoundaryRpc {
 		} catch {
 			this.#endPicture(picture, new CloudPictureFailure("failed"));
 		}
-		// The picture's text, reasoning, usage and diagnostics are never delivered or kept.
 		return true;
 	}
 
@@ -2440,8 +2156,6 @@ class CodexBoundaryRpc {
 			return;
 		}
 		if (method === "turn/completed") {
-			// The turn ended without its picture: the member's usage limit stopped it, the generator failed after the tool
-			// was called, or the tool was never called (a Free plan has none).
 			const turn = object(params.turn);
 			const error =
 				turn.error && typeof turn.error === "object" && !Array.isArray(turn.error)
@@ -2470,7 +2184,6 @@ class CodexBoundaryRpc {
 		picture.called = true;
 		if (method === "item/started") return;
 		const itemId = identifier(item.id);
-		// The model made a second picture in the same turn: the call took the first.
 		if (picture.foundItem !== undefined) {
 			if (itemId !== picture.foundItem) this.#removeUnusedPicture(picture.threadId, itemId);
 			return;
@@ -2480,7 +2193,6 @@ class CodexBoundaryRpc {
 			picture.settle.resolve({
 				itemId,
 				savedPath: item.savedPath,
-				// The picture model's own prompt argument, which nothing bounds: held to a description's bound here.
 				...(typeof item.revisedPrompt === "string"
 					? Buffer.byteLength(item.revisedPrompt) <= MAX_CLOUD_PICTURE_PROMPT_BYTES
 						? { revisedPrompt: item.revisedPrompt }
@@ -2491,7 +2203,6 @@ class CodexBoundaryRpc {
 					: {}),
 				...(typeof item.transparentBackground === "boolean" ? { transparent: item.transparentBackground } : {}),
 			});
-			// The picture is all the call wants: stop before the turn's next model request, which the fence refuses anyway.
 			this.#interruptPicture(picture);
 			return;
 		}
@@ -2506,42 +2217,34 @@ class CodexBoundaryRpc {
 		this.#endPicture(
 			picture,
 			item.status === "completed"
-				? // Made, but Codex could not save it: there is nothing to read.
-					new CloudPictureFailure("invalid")
+				? new CloudPictureFailure("invalid")
 				: failure?.type === "usageLimitExceeded" && failure.limitId === "image_gen"
 					? new CloudPictureFailure("picture_limit", resetsAt)
 					: new CloudPictureFailure("refused"),
 		);
 	}
 
-	/** A model request's thread and turn: the run's, its prewarm's, a reviewer's or the compactor's. Both requests
-	 * Codex makes before a provider request, its context composition and then its fence, are bound here. */
 	#bindModelRequest(request: ModelRequestIdentity): "review" | "compact" | "voice" | "picture" | "prewarm" | "turn" {
 		if (this.#failure || this.#closed) throw new Error("Native result boundary stopped");
-		// A side thread's prewarm while that thread starts, as against a known thread's late one.
 		const sideStarting = request.purpose === "prewarm" && !this.#sideThread(request.threadId);
-		// The compactor's lane stays open after the agent's turn: closing builds its lines then (§7.1).
-		if (this.isCompactRequest(request)) {
+		const sideLane = this.sideLaneOf(request);
+		if (sideLane === "compact") {
 			this.#assertCompactRequest(request);
 			this.#underWay(
 				request.purpose !== "prewarm" ? `side-turn:${request.threadId}` : sideStarting && "side-thread",
 			);
 			return "compact";
 		}
-		// A voice call may outlive the agent's turn (closing), and its requests never fail the run.
-		if (this.isVoiceRequest(request)) {
+		if (sideLane === "voice") {
 			this.#assertVoiceRequest(request);
-			this.#underWay(request.purpose === "prewarm" && sideStarting && "side-thread");
 			return "voice";
 		}
-		// So may a picture's turn, whose request after the picture Codex sends once the call has its answer.
-		if (this.isPictureRequest(request)) {
+		if (sideLane === "picture") {
 			this.#assertPictureRequest(request);
-			this.#underWay(request.purpose === "prewarm" && sideStarting && "side-thread");
 			return "picture";
 		}
 		if (this.#finished) throw new Error("Native result boundary stopped");
-		if (this.isReviewRequest(request)) {
+		if (sideLane === "review") {
 			this.#assertReviewRequest(request);
 			this.#underWay(
 				request.purpose !== "prewarm" ? `side-turn:${request.threadId}` : sideStarting && "side-thread",
@@ -2572,9 +2275,6 @@ class CodexBoundaryRpc {
 		return "turn";
 	}
 
-	/** A model request of Codex's has reached the fence for the thread or turn a control request starts: that start is
-	 * under way, and its answer may now wait on this host's own fence work (a slow database is not Codex's silence), so
-	 * it is held to its deadline no longer. Only that start: a request of another thread says nothing of it. */
 	#underWay(starts: ControlStart | false): void {
 		if (starts === false) return;
 		for (const [id, deadline] of this.#controlDeadlines) {
@@ -2584,8 +2284,6 @@ class CodexBoundaryRpc {
 		}
 	}
 
-	/** A context composition request (`qorpera.native-context-composition/v1`): bound as its fence request is, and
-	 * neither counted nor observed; the fence request that follows it is. */
 	assertContextRequest(request: CloudNativeContextRequest): void {
 		this.#bindModelRequest({
 			threadId: request.threadId,
@@ -2603,28 +2301,33 @@ class CodexBoundaryRpc {
 			return;
 		}
 		if (!this.#modelRequests.has(request.requestId)) {
-			this.#modelRequests.add(request.requestId);
+			addBounded(this.#modelRequests, request.requestId);
 			this.#modelRequestCount++;
-			if (this.#modelRequests.size > TRACKED_REQUESTS)
-				this.#modelRequests.delete(this.#modelRequests.values().next().value as string);
-			// A request carries every tool output of its history, Codex's own answers too (such as an unknown tool's
-			// "unsupported call", which never reaches this host), and comes once all of a response's calls are answered. So the
-			// outputs no earlier request carried are the last model response's calls, all of them.
-			const fresh = request.outputs.map((output) => output.callId).filter((id) => !this.#fencedOutputIds.has(id));
-			for (const id of fresh) this.#fencedOutputIds.add(id);
-			if (fresh.length === 1 && this.#turnEndAloneCallIds.has(fresh[0])) this.#turnEndCallIds.add(fresh[0]);
+			const outputs = request.outputs;
+			const fresh: string[] = [];
+			const prefixMatches =
+				this.#fencedPrefixLen === 0 ||
+				(outputs.length >= this.#fencedPrefixLen &&
+					outputs[0]?.callId === this.#fencedPrefixHeadId &&
+					outputs[this.#fencedPrefixLen - 1]?.callId === this.#fencedPrefixTailId);
+			const scanStart = prefixMatches ? this.#fencedPrefixLen : 0;
+			for (let index = scanStart; index < outputs.length; index++) {
+				const callId = outputs[index].callId;
+				if (this.#fencedOutputIds.has(callId)) continue;
+				addBounded(this.#fencedOutputIds, callId);
+				fresh.push(callId);
+				if (this.#turnEndCallIds.has(callId)) this.#turnEndFenced = true;
+			}
+			this.#fencedPrefixLen = outputs.length;
+			this.#fencedPrefixHeadId = outputs.length > 0 ? outputs[0].callId : undefined;
+			this.#fencedPrefixTailId = outputs.length > 0 ? outputs[outputs.length - 1].callId : undefined;
+			if (fresh.length === 1 && this.#turnEndAloneCallIds.has(fresh[0])) {
+				addBounded(this.#turnEndCallIds, fresh[0]);
+				this.#turnEndFenced = true;
+			}
 		}
 		this.#observeFence(request);
-		// A worker's saved report is its last act, and after the answer (a final send)
-		// a call that is not the run's bookkeeping ends the turn (the 2026-11-13
-		// amendment). Once that result has been fenced, stop the provider instead of
-		// paying for a closing model round whose text is never delivered. The
-		// interrupted completion is a success.
-		if (
-			!this.#turnEndRequested &&
-			this.#activeCalls === 0 &&
-			request.outputs.some((output) => this.#turnEndCallIds.has(output.callId))
-		) {
+		if (!this.#turnEndRequested && this.#activeCalls === 0 && this.#turnEndFenced) {
 			this.#turnEndRequested = true;
 			void this.request("turn/interrupt", { threadId: request.threadId, turnId: request.turnId }).catch(
 				() => undefined,
@@ -2652,14 +2355,57 @@ class CodexBoundaryRpc {
 		this.#rejectCompleted(this.#failure);
 	}
 
-	/** `starts`: for a control request, which Codex answers at once. One left unanswered for CONTROL_REQUEST_MS, with
-	 * no model request for what it starts reaching the fence meanwhile (#underWay), fails the boundary, and with it
-	 * the run, as a step that got no answer in time. */
 	request(method: string, params: JsonValue, starts?: ControlStart): Promise<unknown> {
 		return this.#send(method, params, starts, undefined);
 	}
 
-	/** `quiet`: a refusal rejects with these fixed words and leaves the run's failure category as it is. */
+	async #sendQuietWithTimeout(
+		method: string,
+		params: JsonValue,
+		quiet: string,
+		timeoutMs: number,
+		timeoutError: Error,
+		onLateResult: (value: unknown) => void,
+	): Promise<unknown> {
+		if (this.#failure) throw this.#failure;
+		if (this.#closed) throw new Error("Native boundary transport closed");
+		const id = ++this.#sequence;
+		const cut = redactCloudWebhookSecretsIn(params);
+		return new Promise((resolve, reject) => {
+			let done = false;
+			const timer = setTimeout(() => {
+				if (done) return;
+				done = true;
+				// WHY: Keep a quiet pending sink on timeout so a late reply retires its thread instead of throwing "Unexpected native response id" and killing the run.
+				if (this.#pending.has(id)) {
+					this.#pending.set(id, {
+						resolve: onLateResult,
+						reject: () => undefined,
+						quiet,
+					});
+				}
+				reject(timeoutError);
+			}, timeoutMs);
+			timer.unref?.();
+			this.#pending.set(id, {
+				resolve: (value) => {
+					if (done) return;
+					done = true;
+					clearTimeout(timer);
+					resolve(value);
+				},
+				reject: (error) => {
+					if (done) return;
+					done = true;
+					clearTimeout(timer);
+					reject(error);
+				},
+				quiet,
+			});
+			this.#write({ id, method, params: cut });
+		});
+	}
+
 	async #send(
 		method: string,
 		params: JsonValue,
@@ -2669,16 +2415,10 @@ class CodexBoundaryRpc {
 		if (this.#failure) throw this.#failure;
 		if (this.#closed) throw new Error("Native boundary transport closed");
 		const id = ++this.#sequence;
-		// Every request the host makes of Codex passes here: the agent's, the reviewer's and the compactor's threads and
-		// turns, their instructions and every turn's input. A webhook signing secret is cut out of each text in it, as
-		// the tool boundary cuts one out of every tool answer (E3c-2, the only other text the host sends Codex), so no
-		// source, today's or a later one, reaches the model with one. A text cut already where it was composed comes
-		// through as it is, so a hash taken of it there still names what Codex is sent.
 		const cut = redactCloudWebhookSecretsIn(params);
 		return new Promise((resolve, reject) => {
 			if (starts === undefined) this.#pending.set(id, { resolve, reject, quiet });
 			else {
-				// Still pending then: the answer never came. Failing the boundary rejects this request with the rest.
 				const timer = setTimeout(() => {
 					this.#controlDeadlines.delete(id);
 					if (this.#pending.has(id)) this.fail("Native boundary request got no answer", "timeout");
@@ -2708,8 +2448,6 @@ class CodexBoundaryRpc {
 	initialized(): void {
 		this.#write({ method: "initialized", params: {} });
 	}
-	/** The agent's thread starts once every side thread start before it has (a compactor's at the opening), and no
-	 * other starts until its id is bound: a prewarm arriving meanwhile is always the agent's. */
 	async startThread(): Promise<void> {
 		if (!this.#boundary || this.#startingThread || this.#threadId || this.#threadStarted)
 			throw new Error("Native thread binding failed");
@@ -2796,7 +2534,6 @@ class CodexBoundaryRpc {
 				return;
 			const callId = identifier(params.callId);
 			if (params.phase === "finish") {
-				// Remember early finishes too: replayed starts must not revive a completed item.
 				if (!this.#compositions.has(callId)) {
 					this.#compositions.set(callId, { finished: true });
 					forgetSettled(this.#compositions);
@@ -2822,7 +2559,6 @@ class CodexBoundaryRpc {
 							.digest("hex"),
 						parentAttemptId: this.#turnObservation?.attemptId,
 					});
-					// Start the next expiring pulse first so a long reply has no presentation gap.
 					previous?.finish("succeeded");
 				} catch {
 					// Missing telemetry falls back to Working in the member projection.
@@ -2844,7 +2580,6 @@ class CodexBoundaryRpc {
 			if (method === "error") {
 				if (typeof params.willRetry !== "boolean") return;
 				const category = nativeErrorCategory(object(params.error).codexErrorInfo);
-				// A retry hint is not an HTTP attempt or a terminal turn outcome.
 				if (category && !params.willRetry) {
 					this.#providerErrorCategory = category;
 					this.#providerUsageSignal = nativeRuntimeUsageSignal(object(params.error).codexErrorInfo);
@@ -2856,9 +2591,6 @@ class CodexBoundaryRpc {
 			const usage = nativeTokenUsage(params.tokenUsage);
 			if (!usage) return;
 			const { total, last } = usage;
-			// Native cumulative snapshots can be replayed/recomputed. Never sum updates
-			// or label these counters billing-exact provider usage. They count the thread: a turn after the first
-			// (beginNextTurn) reports what the thread used since that turn began.
 			const base = this.#turnUsageBase;
 			this.#turnObservation.update(
 				tokenCounters(
@@ -2869,10 +2601,6 @@ class CodexBoundaryRpc {
 						: total,
 				),
 			);
-			// Codex adds each completed provider response's usage to `total` and sends it as `last`
-			// (codex-rs `TokenUsageInfo::append_last_usage`), from zero on a new thread. Repeats,
-			// estimates and a filled context window do not add up that way, so only a report with input
-			// whose total grew by exactly `last` is recorded as one model request's usage.
 			const previous = this.#usageTotal;
 			this.#usageTotal = total;
 			if (
@@ -2924,7 +2652,6 @@ class CodexBoundaryRpc {
 			if (this.#requestIds.size > TRACKED_REQUESTS)
 				this.#requestIds.delete(this.#requestIds.values().next().value as string);
 			if (message.method !== "item/tool/call") {
-				// No approval, process, credential-refresh or UI callback may become a second effect channel.
 				this.#write({
 					id: message.id,
 					error: { code: -32601, message: "Operation not available in this cloud tool boundary" },
@@ -2954,11 +2681,8 @@ class CodexBoundaryRpc {
 						this.fail("Native turn ended with a pending tool call", "invalid_response");
 						return;
 					}
-					// The host-only markers (a worker's saved report, a call after the answer that is not bookkeeping, a
-					// final send) never reach the provider; the fence that follows a turn-ending result is where the turn
-					// ends (see assertModelRequest).
-					if (completesTurn === "alone") this.#turnEndAloneCallIds.add(callId);
-					else if (completesTurn) this.#turnEndCallIds.add(callId);
+					if (completesTurn === "alone") addBounded(this.#turnEndAloneCallIds, callId);
+					else if (completesTurn) addBounded(this.#turnEndCallIds, callId);
 					if (answered) this.#answered = true;
 					this.#write({ id: message.id, result });
 				},
@@ -3005,10 +2729,6 @@ class CodexBoundaryRpc {
 				turn.status !== "interrupted" &&
 				(turn.status !== "completed" || turn.error != null)
 			) {
-				// The member has the answer: the provider failed only the bookkeeping after it, which the agent's next run
-				// finds as it was left. The run stands as delivered, never as failed under its answer; the turn's own record
-				// says it failed, and a usage limit or rate limit it met is still the login's (contract 17), for the caller
-				// to record (the 2026-11-13 amendment).
 				if (error?.codexErrorInfo !== undefined)
 					this.#providerUsageSignal = nativeRuntimeUsageSignal(error.codexErrorInfo);
 				this.#afterAnswerUsageSignal = this.usageSignal;
@@ -3042,8 +2762,6 @@ class CodexBoundaryRpc {
 		} else if (message.method === "qorpera/messageComposition") {
 			this.#observeComposition(message.params);
 		} else if (message.method === "item/agentMessage/delta") {
-			// The agent's own words go into the run's work log with its next step (RUNTIME-AGENT-MEMORY-TREE.md §4.5).
-			// Reasoning deltas are a different method and are never kept.
 			const params = object(message.params);
 			if (
 				this.#turnId &&
@@ -3054,9 +2772,6 @@ class CodexBoundaryRpc {
 			)
 				this.#boundary?.runLog?.agentText(params.delta);
 		} else if (message.method.startsWith("item/")) {
-			// What the model did on its home, as Codex says it happened: a command with its exit code, a file change
-			// with its paths. The run's work log keeps it as a step of its own (slice 2). Nothing is delivered from
-			// here to the model or the provider, and a notification this host cannot read is passed over.
 			const params = message.params;
 			if (params && typeof params === "object" && !Array.isArray(params) && !this.#finished) {
 				if ((params as Record<string, unknown>).threadId === this.#threadId)
@@ -3077,7 +2792,6 @@ async function stopProcessGroup(child: ChildProcessWithoutNullStreams): Promise<
 		return;
 	}
 	await new Promise<void>((resolve) => setTimeout(resolve, 100));
-	// The leader may already have exited while a descendant still holds the group.
 	try {
 		process.kill(processGroup, "SIGKILL");
 	} catch {
@@ -3085,7 +2799,6 @@ async function stopProcessGroup(child: ChildProcessWithoutNullStreams): Promise<
 	}
 }
 
-/** What shapes a Codex app-server before any run. A spare is used only for identical inputs. */
 interface CloudCodexProcessInputs {
 	command: readonly [string, ...string[]];
 	binarySha256: string;
@@ -3096,11 +2809,9 @@ interface CloudCodexProcessInputs {
 	home?: CloudCodexHome;
 	homeEnabled?: boolean;
 	homeProgram?: string;
-	/** How a plan run's Codex gets the plan's token (the host's setting; unused for a Codex login). */
 	chatGptPlanAuth?: CloudChatGptPlanAuth;
 }
 
-/** What the result fence reaches once a run is bound to the process. */
 interface CloudCodexRunBinding {
 	boundary?: CloudNativeToolBoundary;
 	home?: CloudCodexHome;
@@ -3109,42 +2820,32 @@ interface CloudCodexRunBinding {
 		outputs: readonly CloudNativeFencedResult[],
 		signal: AbortSignal,
 	) => Promise<void>;
-	/** recordContextView makes the run authority and read-set check itself, before release. */
 	recordChecksAuthority?: boolean;
-	/** Composes the agent's provider requests; every item is kept without it. */
 	composeContext?: CloudCodexContextComposer;
 }
 
-/** Composes one provider request's input from Codex's items (cloud-native-context-composition.ts). */
 export type CloudCodexContextComposer = (
 	request: CloudNativeContextRequest,
 	signal: AbortSignal,
 ) => CloudNativeContextComposition | Promise<CloudNativeContextComposition>;
 
-/** What a run's opening composes (RUNTIME-AGENT-MEMORY-TREE.md §5.4, §6.1): the agent's input, its laws and views, and
- * the composer of its provider requests. */
 export interface CloudCodexOpening {
 	prompt: string;
 	runtimeInstructions?: string;
 	composeContext?: CloudCodexContextComposer;
-	/** The instructions already carry CLOUD_TOOL_RESULT_INSTRUCTIONS at their own place (a company run's, after its
-	 * purpose and its files: track 3, T3-3), so the session puts no second copy before them. */
 	resultRulesInside?: boolean;
 }
 
-/** A started, handshaken Codex app-server that no run has used: no thread, no provider request. */
 interface CloudCodexProcess {
 	readonly key: string;
 	readonly identityRoot?: string;
 	readonly workspace: string;
 	readonly hostWorkspace: string;
-	/** The process's CODEX_HOME, as the host names it: where Codex saves a picture it made. */
 	readonly codexHome: string;
 	readonly rpc: CodexBoundaryRpc;
 	readonly userAgent: string;
 	readonly binding: CloudCodexRunBinding;
 	readonly fenceFailed: boolean;
-	/** True while the process, its fence and its handshake state are intact. */
 	readonly healthy: boolean;
 	close(): Promise<void>;
 }
@@ -3174,23 +2875,14 @@ function cloudCodexProcessKey(inputs: CloudCodexProcessInputs): string {
 		.digest("hex");
 }
 
-/**
- * Starts a Codex app-server and completes its handshake: artifact pin, auth-only
- * identity, result fence, isolation, initialize, configuration and skill checks.
- * Nothing of a run is involved; the result fence refuses every request until a
- * run is bound. `progress.stage` names the step a failure happened in.
- */
 async function startCloudCodexProcess(
 	inputs: CloudCodexProcessInputs,
 	progress: { stage: NativeRuntimeFailureStage },
 	signal: AbortSignal,
 ): Promise<CloudCodexProcess> {
 	signal.throwIfAborted();
-	// The process outlives the caller's start signal when it becomes a spare.
 	const lifetime = new AbortController();
 	const allocation = await mkdtemp(join(tmpdir(), "qorpera-codex-boundary-"));
-	// Linux commonly uses /tmp. Keep the runtime below the unique private
-	// allocation so the containment validator never receives a shallow root.
 	const root = join(allocation, "runtime");
 	const binding: CloudCodexRunBinding = { ...(inputs.home ? { home: inputs.home } : {}) };
 	const state = { fenceFailed: false, homeFailed: false, closed: false };
@@ -3242,7 +2934,6 @@ async function startCloudCodexProcess(
 			if (entry.name !== "auth.json" || !entry.isFile())
 				throw new Error("Native boundary requires an auth-only identity");
 		}
-		// A plan run's Codex home stays empty: the plan's token is not a Codex login.
 		const planDirectory = await chatGptPlanDirectory(inputs.identityRoot);
 		if (planDirectory && (await readdir(codexHome)).length !== 0)
 			throw new Error("Native boundary requires one login per identity");
@@ -3304,7 +2995,6 @@ async function startCloudCodexProcess(
 		progress.stage = "codex-result-fence";
 		fence = await startCloudNativeResultFence({
 			root,
-			// A request before the run is bound finds no thread and fails the fence.
 			boundary: {
 				close: () => binding.boundary?.close(),
 				fenceNativeResults: (outputs, fence) =>
@@ -3317,30 +3007,14 @@ async function startCloudCodexProcess(
 				if (!rpc?.bound) throw new Error("Native result boundary not initialized");
 				rpc.assertModelRequest(request);
 			},
-			releaseReviewOutputs: (request) =>
-				rpc?.isReviewRequest(request)
-					? rpc.releaseReviewOutputs(request)
-					: rpc?.isCompactRequest(request)
-						? rpc.releaseCompactOutputs(request)
-						: rpc?.isVoiceRequest(request)
-							? rpc.releaseVoiceOutputs(request)
-							: rpc?.isPictureRequest(request)
-								? rpc.releasePictureOutputs(request)
-								: undefined,
+			releaseReviewOutputs: (request) => rpc?.releaseSideOutputs(request),
 			context: {
 				assertRequest: (request) => {
 					if (!rpc?.bound) throw new Error("Native result boundary not initialized");
 					rpc.assertContextRequest(request);
 				},
-				// A reviewer's, the compactor's, a voice call's or a picture call's request is its own, never composed from the
-				// agent's run.
 				compose: (request, composeSignal) =>
-					rpc?.isReviewRequest(request) ||
-					rpc?.isCompactRequest(request) ||
-					rpc?.isVoiceRequest(request) ||
-					rpc?.isPictureRequest(request)
-						? undefined
-						: binding.composeContext?.(request, composeSignal),
+					rpc?.isSideRequest(request) ? undefined : binding.composeContext?.(request, composeSignal),
 			},
 			recordContextView: async (request, outputs, contextSignal) => {
 				await binding.recordContextView?.(request, outputs, contextSignal);
@@ -3494,26 +3168,17 @@ async function startCloudCodexProcess(
 	}
 }
 
-/**
- * Warm conversations (contract amendment 2026-09-27): after a run, its host may
- * start one spare Codex process for the next run of the same conversation. A
- * spare has completed its handshake and seen no run; the next run with identical
- * process inputs takes it instead of starting one, and every run still uses a
- * process of its own. A spare that is not taken within its idle window stops.
- */
 const spares = new Map<
 	string,
 	{
 		identityRoot?: string;
 		process: Promise<CloudCodexProcess | undefined>;
-		/** Set once the handshake completed; only a ready spare is ever taken. */
 		ready?: CloudCodexProcess;
 		starting: AbortController;
 		timer?: ReturnType<typeof setTimeout>;
 	}
 >();
 
-/** The ratified warm window (contract amendment 2026-09-27). */
 const MAX_SPARE_WINDOW_MS = 5 * 60_000;
 
 function discardSpare(key: string): void {
@@ -3525,13 +3190,11 @@ function discardSpare(key: string): void {
 	void spare.process.then((started) => started?.close()).catch(() => undefined);
 }
 
-/** Starts a spare for the given process inputs, replacing an older one for the same inputs. */
 export function prepareCloudCodexSpare(
 	inputs: {
 		command: readonly [string, ...string[]];
 		binarySha256: string;
 		reasoningEffort?: CloudRuntimeReasoningEffort;
-		/** The tier of the run the spare is for; a run on another tier starts its own process. */
 		serviceTier?: CloudRuntimeServiceTier;
 		identityRoot?: string;
 		isolation?: NativeIsolationConfiguration;
@@ -3556,8 +3219,6 @@ export function prepareCloudCodexSpare(
 		...(inputs.homeProgram ? { homeProgram: inputs.homeProgram } : {}),
 		...(inputs.chatGptPlanAuth ? { chatGptPlanAuth: inputs.chatGptPlanAuth } : {}),
 	};
-	// In the environment fallback a process keeps the plan token it started with, so a spare could run the
-	// next run on an older token than the vault has issued since: a plan run there starts its own process.
 	if (
 		inputs.chatGptPlanAuth === "environment" &&
 		inputs.identityRoot &&
@@ -3582,7 +3243,6 @@ export function prepareCloudCodexSpare(
 		starting,
 	};
 	spares.set(key, spare);
-	// The idle window counts from when the spare is ready; a failed start leaves nothing behind.
 	void process.then((started) => {
 		if (spares.get(key) !== spare) return;
 		if (!started) {
@@ -3597,11 +3257,6 @@ export function prepareCloudCodexSpare(
 	});
 }
 
-/**
- * Takes the spare for these inputs only if its handshake completed and it is intact.
- * A spare still starting is never waited for: a run does not depend on a start it
- * cannot stop. The caller disposes what it did not take.
- */
 async function takeCloudCodexSpare(key: string): Promise<CloudCodexProcess | undefined> {
 	const spare = spares.get(key);
 	const started = spare?.ready;
@@ -3613,7 +3268,6 @@ async function takeCloudCodexSpare(key: string): Promise<CloudCodexProcess | und
 	return undefined;
 }
 
-/** Stops the spares that use an identity root, before its host wipes it. With no root, stops all. */
 export async function disposeCloudCodexSpares(identityRoot?: string): Promise<number> {
 	const stopping: Promise<unknown>[] = [];
 	for (const [key, spare] of spares) {
@@ -3627,7 +3281,6 @@ export async function disposeCloudCodexSpares(identityRoot?: string): Promise<nu
 	return stopping.length;
 }
 
-/** Removes what an earlier Codex process on this host left beside the credential in a kept home. */
 async function pruneCodexHome(codexHome: string): Promise<void> {
 	let entries: Dirent[];
 	try {
@@ -3641,17 +3294,6 @@ async function pruneCodexHome(codexHome: string): Promise<void> {
 			await rm(join(codexHome, entry.name), { recursive: true, force: true });
 }
 
-/**
- * Cloud-host adapter selected only by the explicit company-path-v1 runtime lane.
- * No Company File directory is passed to Codex. The caller supplies the cloud tools.
- * Requires the pinned native result-fence and direct-tools capabilities; older binaries fail before thread creation.
- */
-/** What a run's Codex session gives back. `usageSignal`: the provider failed the turn after the run's answer (which left
- * the run delivered) with a usage limit, rate limit or outage, which the caller records against the run's login as it
- * records a failed run's (the 2026-11-13 amendment). */
-/** A light ask's one question (deploy/first-node/RUNTIME-LIGHT-ASK.md §3): the instructions and the text in, the model's
- * reply out. It throws what a compactor thread throws: a `MemoryCompactStop` for the payer's usage limit, a rate limit
- * or an outage, any other error for a reply that did not come. */
 export type CloudCodexLightAsk = (instructions: string, text: string, signal: AbortSignal) => Promise<string>;
 
 export interface CloudCodexToolSessionResult {
@@ -3664,91 +3306,43 @@ export interface CloudCodexToolSessionResult {
 
 export async function runCloudCodexToolSession(options: {
 	command: readonly [string, ...string[]];
-	/** Independently provisioned artifact digest, never supplied by the model or inferred from its version string. */
 	binarySha256: string;
 	boundary: CloudNativeToolBoundary;
 	model: string;
-	/** Always supplied from admitted cloud identity; standalone component probes use current policy. */
 	reasoningEffort?: CloudRuntimeReasoningEffort;
-	/** The run's admitted tier; anything that does not supply one runs at standard speed. */
 	serviceTier?: CloudRuntimeServiceTier;
-	/** The agent's input; a run with an opening takes it, its instructions and its composer from there instead. */
 	prompt?: string;
-	/** Versioned host-owned laws, and the head and views as escaped, labelled data
-	 * (RUNTIME-AGENT-MEMORY-TREE.md §6.1). */
 	runtimeInstructions?: string;
-	/** Only a fresh, host-restored Codex auth home is accepted; no user config, skills or hooks. */
 	identityRoot?: string;
-	/** Required by the production company-path entrypoint; omitted only by synthetic/native component probes. */
 	isolation?: NativeIsolationConfiguration;
-	/**
-	 * The agent's home (lanes/agent-box-20261113, slice 1): Codex's own shell and file tools, run on this run's
-	 * machine through the host's socket. Absent for every company whose switch is off, which is every company
-	 * until an operator turns it on: then the thread has no environment and the provider's request is today's.
-	 */
 	home?: CloudCodexHome;
-	/** How a ChatGPT plan run's Codex gets the plan's token; `command` unless the host chose the fallback. */
 	chatGptPlanAuth?: CloudChatGptPlanAuth;
-	/**
-	 * Warm conversations: the identity root was kept from an earlier run on this host. Without
-	 * a spare to take, the files earlier Codex processes left beside the credential are removed
-	 * before a new process starts, so the auth-only check keeps its meaning.
-	 */
 	reusedIdentityRoot?: boolean;
-	/** Called after artifact/configuration checks and before thread prewarm or any model request. */
 	beforeModelStart?: (signal: AbortSignal) => Promise<void>;
-	/** The opening (RUNTIME-AGENT-MEMORY-TREE.md §5.4): after beforeModelStart and before the agent's thread, with the
-	 * compactor's lane open, it settles the conversation's tree and composes what the agent starts with. What it throws
-	 * ends the run before the agent's thread starts. */
 	opening?: (signal: AbortSignal) => Promise<CloudCodexOpening>;
-	/** Auto-review (v130): this session answers the boundary's reviews while the agent's turn runs. */
 	reviewer?: CloudActionReviewChannel;
-	/** The memory compactor (RUNTIME-AGENT-MEMORY-TREE.md §7.1): this session answers the run's compactor calls, at the
-	 * opening, while the agent's turn runs and at closing. */
 	compactor?: MemoryCompactChannel;
-	/** A voice call's lane (cloud-voice-channel.ts): open from the agent's thread to the process's end, and only for a
-	 * Codex login's run; a run on a member's ChatGPT plan has none. */
 	voice?: CloudVoiceChannel;
-	/** The picture lane (cloud-picture-channel.ts), as the voice's: open from the agent's thread to the process's end,
-	 * and only for a Codex login's run. */
 	pictures?: CloudPictureChannel;
-	/** Closing (§7.1): runs once the agent's turn has completed and been checked, before the process goes. What it
-	 * throws never fails the run: the lines it left unbuilt stay missing, for a settle to build (§5.4). */
 	closing?: (signal: AbortSignal) => Promise<void>;
-	/** Asked once, when the agent's turn has completed and been checked, before closing: whether the turn left undone
-	 * what the run has to end with (the caller knows what that is: a final send, a worker's report, a coding
-	 * submission). The text it answers is the input of one more turn in the same thread, a few sentences saying what
-	 * is missing; undefined ends the run as it stands. What that turn leaves undone is the caller's to judge. */
 	turnCorrection?: (signal: AbortSignal) => Promise<string | undefined>;
-	/** A light ask's run (RUNTIME-LIGHT-ASK.md §3): after beforeModelStart this runs in place of the agent's thread, which
-	 * never starts, and the run ends when it ends. It asks through fresh tool-less side threads on the compactor's model
-	 * and effort, on the run's payer. A run with it has no prompt, no opening and no instructions of its own. What it
-	 * throws fails the run. */
 	light?: (ask: CloudCodexLightAsk, signal: AbortSignal) => Promise<void>;
-	/** Optional metadata-only logical-turn/gate observations; not provider HTTP timing. */
 	observability?: CloudRuntimeObservability;
 	recordContextView?: (
 		frame: CloudNativeFenceRequest,
 		outputs: readonly CloudNativeFencedResult[],
 		signal: AbortSignal,
 	) => Promise<void>;
-	/** recordContextView checks run authority and the read set itself, in the same step
-	 * as recording and before release, so the result fence does not check first. */
 	recordChecksAuthority?: boolean;
-	/** Composes each of the agent's provider requests (design §6.3); every item is kept without it. */
 	composeContext?: CloudCodexContextComposer;
 	signal: AbortSignal;
 	timeoutMs?: number;
 	idleTimeoutMs?: number;
 }): Promise<CloudCodexToolSessionResult> {
-	// A run has no wall-clock or silence cap (founder, 2026-09-22 and 2026-09-24);
-	// either timeout is a test or operator choice, never a default. A lapsed job
-	// lease still ends a run whose host is gone.
 	const timeoutMs = options.timeoutMs;
 	const idleTimeoutMs = options.idleTimeoutMs;
 	const effort = options.reasoningEffort ?? CLOUD_RUNTIME_MODEL_POLICY.effort;
 	const serviceTier = options.serviceTier ?? "standard";
-	// The agent's input: given, or composed by the opening (and never both).
 	const sized = (input: CloudCodexOpening): boolean =>
 		Buffer.byteLength(input.prompt) <= MAX_PROMPT_BYTES &&
 		Buffer.byteLength(input.runtimeInstructions ?? "") <= MAX_RUNTIME_INSTRUCTIONS_BYTES;
@@ -3797,7 +3391,6 @@ export async function runCloudCodexToolSession(options: {
 				if (spare) started = spare;
 				else {
 					if (options.identityRoot) {
-						// No other process may share this identity home with the one that starts now.
 						const disposed = await disposeCloudCodexSpares(options.identityRoot);
 						if (disposed > 0 || options.reusedIdentityRoot)
 							await pruneCodexHome(join(options.identityRoot, "codex"));
@@ -3815,8 +3408,6 @@ export async function runCloudCodexToolSession(options: {
 				rpc.fail("Native boundary execution stopped");
 			};
 			try {
-				// The run arrives: its boundary, observations and context recorder. Until
-				// now the fence refused every request and no thread could start.
 				rpc.bind(options.boundary, options.observability);
 				started.binding.boundary = options.boundary;
 				if (options.home) {
@@ -3832,8 +3423,6 @@ export async function runCloudCodexToolSession(options: {
 					!started.userAgent.split(" ").includes(CLOUD_NATIVE_CAPTURE_IMAGES_CAPABILITY)
 				)
 					throw new Error("Native boundary requires capture image support");
-				// The compactor's lane opens with the run: the opening settles through it, and the agent's turn and closing
-				// compact through it after.
 				const compaction = { model: COMPACT_MODEL, effort: COMPACT_EFFORT, cwd: started.workspace };
 				options.compactor?.attach((system, compactSignal) =>
 					rpc.compact({ ...compaction, instructions: system }, compactSignal),
@@ -3864,8 +3453,6 @@ export async function runCloudCodexToolSession(options: {
 				await options.beforeModelStart?.(signal);
 				signal.throwIfAborted();
 				if (options.light) {
-					// A light ask: each question is one fresh tool-less side thread, as a compactor's line is; the agent's thread
-					// never starts. The run's provider session is the last thread it asked in.
 					stage = "codex-turn-completion";
 					attachPictures();
 					let asked: string | undefined;
@@ -3888,7 +3475,6 @@ export async function runCloudCodexToolSession(options: {
 					signal.throwIfAborted();
 					rpc.finishObservations(true, signal);
 					return {
-						// A light run that asked nothing (an ask past its time) has no thread: its own name, by the process.
 						providerSessionId: asked ?? `light:${randomUUID()}`,
 						toolCalls: rpc.toolCalls,
 						codexVersion: CLOUD_CODEX_BOUNDARY_VERSION,
@@ -3905,14 +3491,8 @@ export async function runCloudCodexToolSession(options: {
 				signal.throwIfAborted();
 				if (!sized(opening)) throw new Error("Invalid native boundary input");
 				if (opening.composeContext) started.binding.composeContext = opening.composeContext;
-				// This run has its home, or it has none: the thread below gets one environment or the empty list of today.
 				const home = options.home !== undefined;
 				stage = "codex-identity";
-				// Generate one host-owned bootstrap and explicitly load these exact bytes.
-				// Ambient project/home instruction discovery remains disabled: a Company
-				// File or restored auth home must never add a second platform prompt.
-				// A webhook signing secret is cut out of them, as out of everything the session writes to Codex (#write): the
-				// file and the thread's instructions are the same bytes.
 				const nativeInstructions = redactCloudWebhookSecrets(
 					[opening.resultRulesInside ? undefined : CLOUD_TOOL_RESULT_INSTRUCTIONS, opening.runtimeInstructions]
 						.filter(Boolean)
@@ -3925,13 +3505,9 @@ export async function runCloudCodexToolSession(options: {
 					await rpc.request(
 						"thread/start",
 						{
-							// provider-default omits the model: the pinned Codex chooses its own default. An explicit
-							// name is only sent for a session override; the provider rejects names newer than the binary.
 							...(options.model === "provider-default" ? {} : { model: options.model }),
 							cwd: started.workspace,
 							runtimeWorkspaceRoots: [],
-							// The agent's home, or none at all (slice 1). A reviewer's, the compactor's and a voice call's
-							// threads never get one: they are not the agent's run.
 							environments: home ? [{ environmentId: CLOUD_HOME_ENVIRONMENT_ID, cwd: CLOUD_HOME_CWD }] : [],
 							ephemeral: true,
 							approvalPolicy: "never",
@@ -3950,7 +3526,6 @@ export async function runCloudCodexToolSession(options: {
 				options.reviewer?.attach({
 					review: (input, reviewSignal) => reviewing.review({ ...input, cwd: started.workspace }, reviewSignal),
 				});
-				// Only a Codex login places voice calls: a plan run's Codex reaches OpenAI's API with the plan's token instead.
 				if (!rpc.chatGptPlan && options.voice) {
 					if (options.voice.stopMs !== undefined) rpc.voiceStopMs = options.voice.stopMs;
 					options.voice.attach(
@@ -3958,7 +3533,6 @@ export async function runCloudCodexToolSession(options: {
 						(usageSignal) => rpc.voiceUsage(usageSignal),
 					);
 				}
-				// Pictures the same way: Codex's image tool reaches the Codex login's ChatGPT backend, never a plan's token.
 				attachPictures();
 				const startTurn = async (text: string): Promise<void> => {
 					const turnStarted = object(
@@ -3985,10 +3559,6 @@ export async function runCloudCodexToolSession(options: {
 				await rpc.completed;
 				rpc.assertCompleted();
 				signal.throwIfAborted();
-				// The turn completed. When it left undone what the run has to end with, the model is told so in one more turn
-				// of the same thread, with everything the first one read and did still in front of it; a run gets one such
-				// turn, and what that one leaves undone the caller fails as before (10 November 2026: a turn that ended on four
-				// tokens of private text, with no final send, failed its run and left the member unanswered).
 				const correction = await options.turnCorrection?.(signal);
 				signal.throwIfAborted();
 				if (correction !== undefined) {
@@ -4018,8 +3588,6 @@ export async function runCloudCodexToolSession(options: {
 				};
 			} catch (error) {
 				rpc.finishObservations(false, signal);
-				// A stopped run keeps only a usage limit the provider met after its answer (the 2026-11-13 amendment): that one
-				// was met before the stop.
 				if (signal.aborted)
 					throw tagNativeRuntimeFailure(
 						new Error("Native boundary execution stopped"),
@@ -4044,7 +3612,6 @@ export async function runCloudCodexToolSession(options: {
 				started.binding.home = undefined;
 				rpc.home = undefined;
 				options.boundary.close();
-				// One run per process: the next run takes a spare or starts its own.
 				await started.close();
 			}
 		},

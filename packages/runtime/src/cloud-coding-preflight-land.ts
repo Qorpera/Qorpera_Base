@@ -31,6 +31,7 @@ const MAX_POLL_MS = 1000;
 const FINISH_PREFLIGHT_MAX_POLL_MS = 500;
 const DEFAULT_TIMEOUT_GRACE_MS = 5000;
 const CANCEL_ON_ABORT_MS = 5000;
+const AUTHORITY_TTL_MS = 3_000;
 const MAX_PREFLIGHT_OUTPUT_BYTES = 128 * 1024;
 const PAYLOAD_PREFIX = "QORPERA_PREFLIGHT_LAND:";
 const FINISH_PAYLOAD_PREFIX = "QORPERA_FINISH_PREFLIGHT:";
@@ -194,6 +195,18 @@ export function decodePreflightLandOutput(rawOutput: string): CodingPreflightLan
 	}
 }
 
+function createAuthorityChecker(
+	checkAuthority: (context: CloudToolContext) => Promise<void>,
+	context: CloudToolContext,
+): (force?: boolean) => Promise<void> {
+	let lastCheckedAt = 0;
+	return async (force = false): Promise<void> => {
+		if (!force && lastCheckedAt > 0 && Date.now() - lastCheckedAt < AUTHORITY_TTL_MS) return;
+		await checkAuthority(context);
+		lastCheckedAt = Date.now();
+	};
+}
+
 export async function runCodingPreflightLand(options: {
 	scope: CloudCodingCommandScope;
 	identity: CloudNativeToolIdentity;
@@ -207,6 +220,7 @@ export async function runCodingPreflightLand(options: {
 	timeoutGraceMs?: number;
 }): Promise<CloudToolContent> {
 	const { scope, operations, gateway, checkAuthority, request, context } = options;
+	const verifyAuthority = createAuthorityChecker(checkAuthority, context);
 	const target = { schema: "qorpera.coding-command-target/v1", ...scope };
 	const basePollMs = options.pollMs ?? DEFAULT_POLL_MS;
 	const maxPollMs = Math.max(basePollMs, Math.min(MAX_POLL_MS, basePollMs * 4));
@@ -336,11 +350,12 @@ export async function runCodingPreflightLand(options: {
 			),
 			receipt.commandId,
 		);
-		await checkAuthority(context);
+		await verifyAuthority();
 		if (page.log.nextOffset <= offset) break;
 		rawOutput += page.output;
 		offset = page.log.nextOffset;
 	}
+	await verifyAuthority(true);
 
 	const decoded = decodePreflightLandOutput(rawOutput);
 	if (!decoded) {
@@ -533,6 +548,7 @@ export async function runCodingFinishConflictPreflight(options: {
 	timeoutMs?: number;
 }): Promise<CodingFinishConflictPreflightResult> {
 	const { scope, operations, gateway, checkAuthority, baseBranch, headSha, operationKey, context } = options;
+	const verifyAuthority = createAuthorityChecker(checkAuthority, context);
 	const target = { schema: "qorpera.coding-command-target/v1", ...scope };
 	const timeoutMs = options.timeoutMs ?? FINISH_PREFLIGHT_TIMEOUT_MS;
 	const basePollMs = options.pollMs ?? FINISH_PREFLIGHT_POLL_MS;
@@ -647,11 +663,12 @@ export async function runCodingFinishConflictPreflight(options: {
 					context.signal,
 				),
 			);
-			await checkAuthority(context);
+			await verifyAuthority();
 			if (page.log.nextOffset <= offset) break;
 			rawOutput += page.output;
 			offset = page.log.nextOffset;
 		}
+		await verifyAuthority(true);
 		const decoded = decodeFinishConflictPreflightOutput(rawOutput);
 		if (!decoded || decoded.mergeClean) return { conflicted: false };
 		if (decoded.conflictedPaths.length === 0 && decoded.conflictMessages.length === 0) return { conflicted: false };
@@ -754,6 +771,7 @@ export async function inspectCodingChangeDiff(options: {
 	timeoutMs?: number;
 }): Promise<CodingChangeDiffSummary | null> {
 	const { scope, operations, gateway, checkAuthority, parentSha, commitSha, context } = options;
+	const verifyAuthority = createAuthorityChecker(checkAuthority, context);
 	if (!CHANGE_DIFF_SHA_RE.test(parentSha) || !CHANGE_DIFF_SHA_RE.test(commitSha) || parentSha === commitSha) {
 		return null;
 	}
@@ -873,13 +891,14 @@ export async function inspectCodingChangeDiff(options: {
 					context.signal,
 				),
 			);
-			await checkAuthority(context);
+			await verifyAuthority();
 			if (page.log.limitReached) return null;
 			totalBytes = page.log.totalBytes;
 			if (page.log.nextOffset <= offset) break;
 			rawOutput += page.output;
 			offset = page.log.nextOffset;
 		}
+		await verifyAuthority(true);
 		if (offset < totalBytes) return null;
 		return decodeChangeDiffOutput(rawOutput);
 	} catch (error) {

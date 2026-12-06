@@ -1322,3 +1322,54 @@ it("reads retired.md and app.toml once across prepare and execute for own apps a
 	expect(pathsRead().filter((path) => path === "apps/retired.md")).toHaveLength(2);
 	expect(pathsRead().filter((path) => path === "apps/mine/app.toml")).toHaveLength(2);
 });
+
+it("blocks cross-app moves, app.toml renames, foreign app moves and deletes, and reads source once in company_move", async () => {
+	const f = await fixture({ folders: ["apps", "drafts"] });
+	const me = f.identity.staffAgentId.toLowerCase();
+	const other = "0b0c3f1e-5a7d-4c2e-9f10-1a2b3c4d5e6f";
+	f.seed("apps/mine/app.toml", `name = "Mine"\nowner = "${me}"\nposted = false\n`);
+	f.seed("apps/mine/index.html", PAGE);
+	f.seed("apps/mine/extra.html", "<p>mine</p>");
+	f.seed("apps/theirs/app.toml", `name = "Theirs"\nowner = "${other}"\nposted = true\n`);
+	f.seed("apps/theirs/index.html", PAGE);
+	f.seed("drafts/note.md", "note");
+
+	const move = (from: string, to: string, opKey: string) =>
+		f.call("company_move", {
+			from,
+			to,
+			operationKey: opKey,
+			expectedVersion: f.files.get(from)?.version ?? "00000000-0000-4000-8000-000000000000",
+			asOfSeq: f.files.has(from) ? null : 1,
+		});
+
+	await refuses(move("apps/mine/extra.html", "apps/theirs/extra.html", "m-cross"), "APP_NOT_YOURS");
+	await refuses(move("apps/mine/app.toml", "apps/theirs/app.toml", "m-toml-cross"), "APP_MOVE_REFUSED");
+	await refuses(move("apps/theirs/app.toml", "drafts/app.toml", "m-toml-out"), "APP_MOVE_REFUSED");
+	await refuses(move("apps/mine/app.toml", "apps/mine/app.toml.bak", "m-toml-rename"), "APP_MOVE_REFUSED");
+	await refuses(move("apps/theirs", "drafts/stolen", "m-app-dir-out"), "APP_MOVE_REFUSED");
+	await refuses(move("apps/theirs/index.html", "drafts/stolen.html", "m-foreign-out"), "APP_NOT_YOURS");
+	await refuses(move("apps/theirs/index.html", "apps/theirs/hijacked.html", "m-foreign-in"), "APP_NOT_YOURS");
+
+	await refuses(
+		f.call("company_delete", {
+			path: "apps/theirs/app.toml",
+			operationKey: "d-foreign-toml",
+			expectedVersion: f.files.get("apps/theirs/app.toml")?.version as string,
+		}),
+		"APP_NOT_YOURS",
+	);
+	await refuses(
+		f.call("company_delete", {
+			path: "apps/theirs/index.html",
+			operationKey: "d-foreign-html",
+			expectedVersion: f.files.get("apps/theirs/index.html")?.version as string,
+		}),
+		"APP_NOT_YOURS",
+	);
+
+	const readSpy = vi.spyOn(f.folder, "read");
+	const ok = read(await move("drafts/note.md", "apps/mine/note.md", "m-own-ok"));
+	expect(ok.state).toBe("applied");
+	expect(readSpy.mock.calls.filter(([p]) => p === "drafts/note.md")).toHaveLength(1);
+});

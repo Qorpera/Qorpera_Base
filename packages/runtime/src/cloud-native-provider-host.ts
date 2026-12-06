@@ -38,12 +38,9 @@ const MAX_CAPSULE_PLAINTEXT_BYTES = 64 * 1024 * 1024;
 const MAX_CAPSULE_FILES = 4096;
 const MAX_HARNESS_OUTPUT_BYTES = 16 * 1024 * 1024;
 const EXECUTION_AUTHORITY_RECHECK_MS = 15_000;
-/** A run whose login is in the vault asks it for a newer pass this often. */
 const MODEL_LOGIN_RECHECK_MS = 60_000;
-/** A capsule reference that names a login kept by the vault (Stateless Compute step 1). */
 const MODEL_LOGIN_REFERENCE = /^model-login\/[0-9a-f-]{36}$/;
 const CODEX_CREDENTIAL_PATHS: ReadonlySet<string> = new Set(["codex/auth.json"]);
-/** A ChatGPT plan run's token file (`<root>/chatgpt-plan/access-token`, read by the run's Codex). */
 const CHATGPT_PLAN_CREDENTIAL_PATHS: ReadonlySet<string> = new Set([
 	`${CHATGPT_PLAN_DIRECTORY}/${CHATGPT_PLAN_TOKEN_FILE}`,
 ]);
@@ -124,9 +121,6 @@ export interface NativeProviderControlPlane {
 		input: CloudAgentSendInput,
 		signal?: AbortSignal,
 	): Promise<CloudAgentSendReceipt>;
-	/** A typed card for the member, appended to the run's thread under the same lease
-	 * authority as a send. Optional so older control planes keep their shape; a
-	 * runtime without it refuses ask_member instead of guessing. */
 	appendInteractionRequest?(
 		request: NativeCompanyExecutionRequest,
 		input: CloudInteractionRequestInput,
@@ -148,13 +142,10 @@ export interface NativeHarnessLoginHandle {
 	prompt: Promise<NativeHarnessLoginPrompt>;
 	completed: Promise<{ providerAccountReference?: string; providerAccountEmail?: string }>;
 	cancel(): Promise<void>;
-	/** Claude Code only: the code Anthropic showed the member, written once to the official sign-in's input. */
 	submitCode?(code: string): void;
 }
 
-/** The pages Claude Code's own sign-in sends a member to (`claude auth login --claudeai`). */
 const CLAUDE_SIGN_IN_HOSTS = new Set(["claude.com", "claude.ai", "platform.claude.com"]);
-/** Whether a link Claude Code printed is Anthropic's own sign-in page; a link that does not parse is not. */
 function claudeSignInPage(link: string): boolean {
 	try {
 		const url = new URL(link);
@@ -163,10 +154,8 @@ function claudeSignInPage(link: string): boolean {
 		return false;
 	}
 }
-/** Anthropic's code as Claude Code reads it: one line of printable ASCII. */
 const CLAUDE_SIGN_IN_CODE = /^[\x21-\x7e]{8,512}$/;
 
-/** The official CLI's login driver. Executions run through the cloud runtime (`NativeCloudExecutionDriver`). */
 export interface NativeHarnessDriver {
 	beginLogin(
 		harness: NativeHarnessKind,
@@ -175,7 +164,6 @@ export interface NativeHarnessDriver {
 	): Promise<NativeHarnessLoginHandle>;
 }
 
-/** Cloud-selected execution, distinct from the official CLI's login driver. */
 export interface NativeCloudExecutionDriver {
 	execute(
 		request: NativeCompanyExecutionRequest,
@@ -185,13 +173,10 @@ export interface NativeCloudExecutionDriver {
 		providerSessionId: string;
 		delivery: { messageCount: number; finalMessageId: string | null };
 	}>;
-	/** Warm conversations: start a spare harness for the next run that uses this identity root. */
 	prepareSpare?(identityRoot: string, idleMs: number): void;
-	/** Stop the spares that use this identity root before it is wiped. */
 	disposeSpares?(identityRoot: string): Promise<void>;
 }
 
-/** Removes everything under `root` except the capsule's own credential files. */
 async function pruneToCredentialFiles(
 	root: string,
 	durablePaths: ReadonlySet<string>,
@@ -210,12 +195,10 @@ async function pruneToCredentialFiles(
 	return kept;
 }
 
-/** The run host's client of the vault's model logins (`POST /v1/model-logins`). */
 export interface NativeModelLoginClient {
 	issue(request: ModelLoginIssueRequest, signal: AbortSignal): Promise<ModelLoginIssue>;
 }
 
-/** A run's copy of a vault login never carries the renewal token: only the vault renews. */
 function assertAccessOnlyModelLogin(authJson: string): void {
 	let login: unknown;
 	try {
@@ -233,9 +216,6 @@ function assertAccessOnlyModelLogin(authJson: string): void {
 	if (renewal !== undefined && renewal !== "") throw new Error("Native login vault handed a run a renewal token");
 }
 
-/** Puts a login copy from the vault in the run's Codex home in one step: Codex, which re-reads
- * the file before it would renew, sees the old copy or the new one, never half of either. The
- * copy is staged beside the Codex home, not in it, which must hold `auth.json` alone. */
 async function writeModelLogin(root: string, authJson: string): Promise<void> {
 	assertAccessOnlyModelLogin(authJson);
 	const codexHome = join(root, "codex");
@@ -250,10 +230,6 @@ async function writeModelLogin(root: string, authJson: string): Promise<void> {
 	}
 }
 
-/** Puts a ChatGPT plan's access token from the vault where the run's Codex reads it, in one step: the
- * token command reads the old token or the new one, never half of either. The file holds the access token
- * alone (the vault never hands a run the refresh token), is this user's alone (0600, in a 0700 directory),
- * and lies outside everything the agent's tools reach. */
 async function writeChatGptPlanToken(root: string, accessToken: string): Promise<void> {
 	if (!/^[\x21-\x7e]{1,16384}$/.test(accessToken)) throw new Error("Native login vault returned an invalid login");
 	const directory = join(root, CHATGPT_PLAN_DIRECTORY);
@@ -272,13 +248,8 @@ interface WarmCredentialRoot {
 	key: string;
 	root: string;
 	durable: ReadonlySet<string>;
-	/** The stored capsule bytes this root was opened from or last saved as: reused only while
-	 * the store still holds them. Absent for a login kept by the vault. */
 	sealed?: Uint8Array;
-	/** The credential digest of that stored login. A change to the kept root after it (a spare
-	 * harness renewing between runs) is the next run's change to save. */
 	digest?: string;
-	/** For a login kept by the vault: the version this root holds. */
 	vaultVersion?: number;
 	timer: ReturnType<typeof setTimeout>;
 }
@@ -422,8 +393,6 @@ async function collectCapsuleFiles(root: string, durablePaths?: ReadonlySet<stri
 				if (!opened.isDirectory() || opened.dev !== metadata.dev || opened.ino !== metadata.ino)
 					throw new Error("Credential capsule directory changed");
 			}
-			// Linux deployment walks from open directory descriptors. Renaming a
-			// parent into a symlink cannot redirect a later child read outside it.
 			const anchored = handle ? `/proc/self/fd/${handle.fd}` : directory;
 			const entries = await readdir(anchored, { withFileTypes: true });
 			entries.sort((left, right) => left.name.localeCompare(right.name, "en"));
@@ -432,9 +401,6 @@ async function collectCapsuleFiles(root: string, durablePaths?: ReadonlySet<stri
 				const relativePath = prefix ? `${prefix}/${entry.name}` : entry.name;
 				if (!safeRelativePath(relativePath)) throw new Error("Credential capsule contains an invalid path");
 				const entryMetadata = await lstat(absolute);
-				// Compatibility aliases are still ignored at login. Losing a path
-				// from the original capsule during refresh is an error below, not
-				// permission to replace stored credentials with an incomplete archive.
 				if (entryMetadata.isSymbolicLink()) continue;
 				if (entryMetadata.isDirectory()) {
 					if (!containsDurableFile(relativePath)) continue;
@@ -463,8 +429,6 @@ async function collectCapsuleFiles(root: string, durablePaths?: ReadonlySet<stri
 }
 
 async function readCapsuleFile(path: string, expected: Stats): Promise<Buffer> {
-	// O_NONBLOCK makes a raced FIFO fail its type check instead of hanging
-	// credential finalization. O_NOFOLLOW prevents a raced symlink dereference.
 	const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
 	try {
 		const opened = await handle.stat();
@@ -479,8 +443,6 @@ async function readCapsuleFile(path: string, expected: Stats): Promise<Buffer> {
 			(process.getuid && opened.uid !== process.getuid())
 		)
 			throw new Error("Credential capsule file is unsafe or changed");
-		// Read at most the validated size plus one byte. readFile() after lstat
-		// could otherwise allocate past the capsule budget if a file grew.
 		const data = Buffer.alloc(opened.size + 1);
 		let offset = 0;
 		while (offset < data.length) {
@@ -507,54 +469,83 @@ async function readCapsuleFile(path: string, expected: Stats): Promise<Buffer> {
 	}
 }
 
-async function restoreCapsuleFiles(
-	root: string,
+function validateCapsuleArchive(
 	archive: CapsuleArchive,
 	credentialPaths?: ReadonlySet<string>,
-): Promise<void> {
+): Array<{ path: string; mode: number; bytes: Buffer }> {
 	if (archive.schema !== CAPSULE_SCHEMA || !Array.isArray(archive.files) || archive.files.length > MAX_CAPSULE_FILES) {
 		throw new Error("Credential capsule archive is invalid");
 	}
 	let totalBytes = 0;
 	const paths = new Set<string>();
 	const directories = new Set<string>();
-	for (const file of archive.files) {
-		if (
-			!safeRelativePath(file.path) ||
-			paths.has(file.path) ||
-			directories.has(file.path) ||
-			!Number.isSafeInteger(file.mode) ||
-			file.mode < 0 ||
-			file.mode > 0o777 ||
-			typeof file.data !== "string"
-		) {
-			throw new Error("Credential capsule entry is invalid");
+	const selected: Array<{ path: string; mode: number; bytes: Buffer }> = [];
+	try {
+		for (const file of archive.files) {
+			if (
+				!safeRelativePath(file.path) ||
+				paths.has(file.path) ||
+				directories.has(file.path) ||
+				!Number.isSafeInteger(file.mode) ||
+				file.mode < 0 ||
+				file.mode > 0o777 ||
+				typeof file.data !== "string"
+			) {
+				throw new Error("Credential capsule entry is invalid");
+			}
+			const components = file.path.split("/");
+			for (let index = 1; index < components.length; index++) {
+				const parent = components.slice(0, index).join("/");
+				if (paths.has(parent)) throw new Error("Credential capsule entry is invalid");
+				directories.add(parent);
+			}
+			paths.add(file.path);
+			const bytes = Buffer.from(file.data, "base64");
+			totalBytes += bytes.byteLength;
+			if (totalBytes > MAX_CAPSULE_PLAINTEXT_BYTES) {
+				bytes.fill(0);
+				throw new Error("Credential capsule exceeds its storage budget");
+			}
+			if (credentialPaths && !credentialPaths.has(file.path)) {
+				bytes.fill(0);
+				continue;
+			}
+			selected.push({ path: file.path, mode: file.mode, bytes });
 		}
-		const components = file.path.split("/");
-		for (let index = 1; index < components.length; index++) {
-			const parent = components.slice(0, index).join("/");
-			if (paths.has(parent)) throw new Error("Credential capsule entry is invalid");
-			directories.add(parent);
-		}
-		paths.add(file.path);
-		const bytes = Buffer.from(file.data, "base64");
-		totalBytes += bytes.byteLength;
-		if (totalBytes > MAX_CAPSULE_PLAINTEXT_BYTES) throw new Error("Credential capsule exceeds its storage budget");
-		const target = resolve(root, ...file.path.split("/"));
-		const child = relative(root, target);
-		if (!child || child === ".." || child.startsWith(`..${sep}`)) {
-			throw new Error("Credential capsule entry escapes its identity root");
-		}
-		// The login archive is not runtime configuration. Validate the complete
-		// archive, but materialize only credentials selected by trusted host
-		// policy. Extra CLI state must never enter the native auth-only mount.
-		if (credentialPaths && !credentialPaths.has(file.path)) continue;
-		await mkdir(dirname(target), { recursive: true, mode: 0o700 });
-		await writeFile(target, bytes, { flag: "wx", mode: file.mode & 0o700 });
-		await chmod(target, file.mode & 0o700);
+		if (credentialPaths && [...credentialPaths].some((path) => !paths.has(path)))
+			throw new Error("Credential capsule is missing a required credential path");
+		return selected;
+	} catch (error) {
+		for (const file of selected) file.bytes.fill(0);
+		throw error;
 	}
-	if (credentialPaths && [...credentialPaths].some((path) => !paths.has(path)))
-		throw new Error("Credential capsule is missing a required credential path");
+}
+
+async function restoreCapsuleFiles(
+	root: string,
+	archive: CapsuleArchive,
+	credentialPaths?: ReadonlySet<string>,
+): Promise<{ durablePaths: Set<string>; digest: string }> {
+	const selected = validateCapsuleArchive(archive, credentialPaths);
+	const durablePaths = new Set<string>();
+	const canonicalFiles: CapsuleFile[] = [];
+	try {
+		for (const file of selected) {
+			const target = resolve(root, ...file.path.split("/"));
+			const child = relative(root, target);
+			if (!child || child === ".." || child.startsWith(`..${sep}`)) {
+				throw new Error("Credential capsule entry escapes its identity root");
+			}
+			await mkdir(dirname(target), { recursive: true, mode: 0o700 });
+			await writeFile(target, file.bytes, { flag: "wx", mode: file.mode & 0o700 });
+			await chmod(target, file.mode & 0o700);
+			durablePaths.add(file.path);
+			canonicalFiles.push({ path: file.path, mode: file.mode & 0o700, data: file.bytes.toString("base64") });
+		}
+	} finally {
+		for (const file of selected) file.bytes.fill(0);
+	}
+	return { durablePaths, digest: credentialArchiveDigest(canonicalFiles, durablePaths) };
 }
 
 function capsuleKey(value: string): Buffer {
@@ -580,7 +571,6 @@ function credentialSealingFailure(error: unknown): string {
 	return harnessExecutionFailureCategory(error);
 }
 
-/** Transport codes that say an answer was lost on its way, never that it was refused. */
 const LOST_ANSWER_CODES = new Set([
 	"ECONNRESET",
 	"ECONNREFUSED",
@@ -595,10 +585,6 @@ const LOST_ANSWER_CODES = new Set([
 	"UND_ERR_BODY_TIMEOUT",
 ]);
 
-/** Whether a credential download got no answer: its request's deadline passed, the connection failed or was cut (28
- * October 2026), or the vault answered 503 `busy` because its database could not serve the call (3 November 2026). An
- * answer that says no (a refusal, a revoked login, or the broker's 403 for any other failure of its own), a malformed
- * answer and a redirect are answers. */
 function credentialDownloadLost(error: unknown): boolean {
 	let current = error;
 	for (let depth = 0; depth < 4 && current instanceof Error; depth++) {
@@ -636,8 +622,6 @@ function harnessExecutionFailureCategory(error: unknown): string {
 	return "unknown";
 }
 
-/** The host starts no public mouth for a company run (the company runtime sends through its own), so every
- * failure keeps the fixed `[mouth=uninitialized]` suffix it always carried. */
 function safeHarnessExecutionFailure(error: unknown): Error {
 	let message: string;
 	const metadata = nativeRuntimeFailureMetadata(error);
@@ -669,18 +653,23 @@ export async function sealNativeCredentialCapsule(
 	requiredUuid(capsuleId, "Credential capsule id");
 	const archive = await collectCapsuleFiles(requiredAbsolutePath(root, "Credential capsule root"), durablePaths);
 	const plaintext = Buffer.from(JSON.stringify(archive), "utf-8");
-	if (plaintext.byteLength > MAX_CAPSULE_PLAINTEXT_BYTES)
-		throw new Error("Credential capsule exceeds its storage budget");
-	const nonce = randomBytes(12);
-	const cipher = createCipheriv("aes-256-gcm", capsuleKey(keyValue), nonce);
-	cipher.setAAD(Buffer.from(`${CAPSULE_SCHEMA}:${capsuleId}`, "utf-8"));
-	const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
-	const tag = cipher.getAuthTag();
-	return Buffer.concat([Buffer.from("QNC1", "ascii"), nonce, tag, ciphertext]);
+	let key: Buffer | undefined;
+	try {
+		if (plaintext.byteLength > MAX_CAPSULE_PLAINTEXT_BYTES)
+			throw new Error("Credential capsule exceeds its storage budget");
+		const nonce = randomBytes(12);
+		key = capsuleKey(keyValue);
+		const cipher = createCipheriv("aes-256-gcm", key, nonce);
+		cipher.setAAD(Buffer.from(`${CAPSULE_SCHEMA}:${capsuleId}`, "utf-8"));
+		const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+		const tag = cipher.getAuthTag();
+		return Buffer.concat([Buffer.from("QNC1", "ascii"), nonce, tag, ciphertext]);
+	} finally {
+		plaintext.fill(0);
+		key?.fill(0);
+	}
 }
 
-/** Digest of a login's credential files (paths and bytes, not modes): tells whether a run
- * changed its login, and whether the stored login is still the one a run started from. */
 function credentialArchiveDigest(files: readonly CapsuleFile[], durablePaths: ReadonlySet<string>): string {
 	const entries = files
 		.filter((file) => durablePaths.has(file.path))
@@ -712,16 +701,33 @@ function decryptCapsuleArchive(bytes: Uint8Array, keyValue: string, capsuleId: s
 	const nonce = bytes.subarray(4, 16);
 	const tag = bytes.subarray(16, 32);
 	const ciphertext = bytes.subarray(32);
-	const decipher = createDecipheriv("aes-256-gcm", capsuleKey(keyValue), nonce);
-	decipher.setAAD(Buffer.from(`${CAPSULE_SCHEMA}:${capsuleId}`, "utf-8"));
-	decipher.setAuthTag(Buffer.from(tag));
+	const key = capsuleKey(keyValue);
+	let plaintext: Buffer | undefined;
 	try {
-		return JSON.parse(
-			Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf-8"),
-		) as CapsuleArchive;
-	} catch (error) {
-		throw new Error("Credential capsule failed authenticated decryption", { cause: error });
+		const decipher = createDecipheriv("aes-256-gcm", key, nonce);
+		decipher.setAAD(Buffer.from(`${CAPSULE_SCHEMA}:${capsuleId}`, "utf-8"));
+		decipher.setAuthTag(Buffer.from(tag));
+		try {
+			plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+			return JSON.parse(plaintext.toString("utf-8")) as CapsuleArchive;
+		} catch (error) {
+			throw new Error("Credential capsule failed authenticated decryption", { cause: error });
+		}
+	} finally {
+		key.fill(0);
+		plaintext?.fill(0);
 	}
+}
+
+async function openNativeCredentialCapsuleWithDigest(
+	bytes: Uint8Array,
+	root: string,
+	keyValue: string,
+	capsuleId: string,
+	credentialPaths?: ReadonlySet<string>,
+): Promise<{ durablePaths: Set<string>; digest: string }> {
+	const archive = decryptCapsuleArchive(bytes, keyValue, capsuleId);
+	return restoreCapsuleFiles(requiredAbsolutePath(root, "Credential capsule root"), archive, credentialPaths);
 }
 
 export async function openNativeCredentialCapsule(
@@ -731,8 +737,7 @@ export async function openNativeCredentialCapsule(
 	capsuleId: string,
 	credentialPaths?: ReadonlySet<string>,
 ): Promise<void> {
-	const archive = decryptCapsuleArchive(bytes, keyValue, capsuleId);
-	await restoreCapsuleFiles(requiredAbsolutePath(root, "Credential capsule root"), archive, credentialPaths);
+	await openNativeCredentialCapsuleWithDigest(bytes, root, keyValue, capsuleId, credentialPaths);
 }
 
 function collectChildOutput(child: NativeHarnessChild): {
@@ -769,13 +774,6 @@ function collectChildOutput(child: NativeHarnessChild): {
 
 export type NativeProviderUsageSignal = "usage_limit" | "rate_limited" | "provider_outage" | "sign_in_refused";
 
-/**
- * Typed usage signal from a harness failure (contract section 17). The
- * adapter distinguishes quota exhaustion (switch sponsor), transient rate
- * limiting (retry) and provider outage (wait or fail over) from the safe
- * failure category the host attached, never from provider text. Any other
- * failure is not a usage signal.
- */
 export function nativeProviderUsageSignal(error: unknown): NativeProviderUsageSignal | undefined {
 	const metadata = nativeRuntimeFailureMetadata(error);
 	if (metadata) return metadata.usageSignal ?? undefined;
@@ -811,7 +809,6 @@ function nativeHarnessFailureCategory(output: string): string | undefined {
 				if (item.type === "error" && typeof item.message === "string") diagnostics.push(item.message);
 			}
 		} catch {
-			// Startup failures can be plain stderr. The text is classified below but is never emitted.
 			diagnostics.push(line);
 		}
 	}
@@ -905,7 +902,6 @@ function interactionFromOutput(output: string): NativeHarnessLoginPrompt {
 	};
 }
 
-/** Removes a harness root; a directory that gains an entry while it is emptied is retried. */
 async function removeHarnessRoot(root: string): Promise<void> {
 	await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 }
@@ -937,10 +933,7 @@ export class OfficialCliNativeHarnessDriver implements NativeHarnessDriver {
 		claudePath = "claude",
 		isolation?: NativeIsolationConfiguration,
 		options: {
-			/** Where an isolated sign-in's scratch lives (default: the system temporary directory).
-			 * The isolation launcher needs a path at least three levels deep. */
 			scratchParent?: string;
-			/** Checked before every launch (the vault's helper re-checks its pinned binary). */
 			beforeLaunch?: () => Promise<void>;
 		} = {},
 	) {
@@ -1050,7 +1043,6 @@ export class OfficialCliNativeHarnessDriver implements NativeHarnessDriver {
 			AbortSignal.timeout(600_000),
 			...(signal ? [signal] : []),
 		]);
-		// Claude Code asks for the code Anthropic shows the member on its input; Codex reads nothing.
 		const claude = harness === "claude-code";
 		const launched = await this.#loginProcess(command, args, root, environment, loginSignal, {
 			harness,
@@ -1064,28 +1056,54 @@ export class OfficialCliNativeHarnessDriver implements NativeHarnessDriver {
 		loginSignal.addEventListener("abort", abort, { once: true });
 		if (loginSignal.aborted) abort();
 		const prompt = new Promise<NativeHarnessLoginPrompt>((resolvePrompt, reject) => {
-			const started = Date.now();
-			const poll = (): void => {
+			let settled = false;
+			const finish = (outcome: NativeHarnessLoginPrompt | Error): void => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timer);
+				child.stdout.off("data", onData);
+				child.stderr.off("data", onData);
+				child.off("exit", onExit);
+				child.off("close", onExit);
+				child.off("error", onFailure);
+				loginSignal.removeEventListener("abort", onFailure);
+				if (outcome instanceof Error) reject(outcome);
+				else resolvePrompt(outcome);
+			};
+			const check = (exited: boolean): void => {
 				const parsed = interactionFromOutput(capture.output());
-				if (parsed.interactionUrl || parsed.userCode || child.exitCode !== null) {
-					// Claude's link is Anthropic's own sign-in page, and it brings no device code. A link that does not
-					// parse rejects here: this runs on a timer, where a throw would end the process.
+				if (
+					parsed.interactionUrl ||
+					parsed.userCode ||
+					child.exitCode !== null ||
+					child.signalCode !== null ||
+					exited
+				) {
 					if (claude && parsed.interactionUrl && !claudeSignInPage(parsed.interactionUrl)) {
-						reject(new Error("Provider login did not present an official interaction URL"));
+						finish(new Error("Provider login did not present an official interaction URL"));
 						return;
 					}
-					resolvePrompt(
-						claude ? (parsed.interactionUrl ? { interactionUrl: parsed.interactionUrl } : {}) : parsed,
-					);
-					return;
+					finish(claude ? (parsed.interactionUrl ? { interactionUrl: parsed.interactionUrl } : {}) : parsed);
 				}
-				if (Date.now() - started >= 10_000) {
-					reject(new Error("Provider login did not present an official interaction URL"));
-					return;
-				}
-				setTimeout(poll, 50);
 			};
-			poll();
+			const onData = (): void => check(false);
+			const onExit = (): void => check(true);
+			const onFailure = (): void => {
+				finish(new Error("Provider login did not present an official interaction URL"));
+			};
+			const timer = setTimeout(onFailure, 10_000);
+			timer.unref?.();
+			child.stdout.on("data", onData);
+			child.stderr.on("data", onData);
+			child.once("exit", onExit);
+			child.once("close", onExit);
+			child.once("error", onFailure);
+			loginSignal.addEventListener("abort", onFailure, { once: true });
+			if (loginSignal.aborted) {
+				onFailure();
+				return;
+			}
+			check(false);
 		});
 		const completed = capture.completed
 			.then(async () => {
@@ -1143,7 +1161,6 @@ export class OfficialCliNativeHarnessDriver implements NativeHarnessDriver {
 							if (submitted || !input || child.exitCode !== null || !CLAUDE_SIGN_IN_CODE.test(code))
 								throw new Error("Provider login code is not accepted");
 							submitted = true;
-							// Once, then closed: Claude Code exchanges the code with Anthropic itself.
 							input.end(`${code}\n`);
 						},
 					}
@@ -1182,6 +1199,8 @@ export class NativeProviderHost {
 	readonly #warmIdleMs?: number;
 	readonly #accountMetadata: boolean;
 	#warm?: WarmCredentialRoot;
+	#closing = false;
+	readonly #wiping = new Set<Promise<void>>();
 	readonly #logins = new Map<string, LoginState>();
 	readonly #metadataShutdown = new AbortController();
 	#metadataRefresh?: Promise<void>;
@@ -1191,23 +1210,13 @@ export class NativeProviderHost {
 		capsules: NativeCredentialCapsuleStore;
 		harness: NativeHarnessDriver;
 		cloudRuntime?: NativeCloudExecutionDriver;
-		/** The identity's capsule key. Absent when the identity's login is kept by the vault. */
 		masterKey?: string;
-		/** The vault's model logins, for runs whose capsule names a vault login. */
 		modelLogins?: NativeModelLoginClient;
-		/** How often a run asks the vault for a newer pass (default one minute). */
 		modelLoginRecheckMs?: number;
 		computeIdentityId: string;
 		temporaryRoot?: string;
 		backupIdentityKey?: (request: NativeProviderLoginRequest) => Promise<void>;
-		/**
-		 * Warm conversations (contract amendment 2026-09-27): after a successful company run
-		 * the opened capsule stays in its private root for at most this long, for the next run
-		 * this host serves. Absent: every run opens and wipes its own root.
-		 */
 		warmIdleMs?: number;
-		/** Whether the host keeps its identity's account metadata (default true). A sign-in's login guest does not:
-		 * its credential allows it only the sign-in (G2-3). */
 		accountMetadata?: boolean;
 	}) {
 		if (options.masterKey !== undefined) capsuleKey(options.masterKey);
@@ -1233,13 +1242,11 @@ export class NativeProviderHost {
 		this.#temporaryRoot = resolve(options.temporaryRoot ?? tmpdir());
 	}
 
-	/** The identity's capsule key; a host serving only vault logins has none. */
 	#capsuleKey(): string {
 		if (this.#masterKey === undefined) throw new Error("Native credential key is unavailable");
 		return this.#masterKey;
 	}
 
-	/** Takes the warm root for this key; a warm root for another key is wiped. */
 	async #takeWarm(key: string | undefined): Promise<WarmCredentialRoot | undefined> {
 		const warm = this.#warm;
 		if (!warm) return undefined;
@@ -1251,17 +1258,31 @@ export class NativeProviderHost {
 	}
 
 	async #wipeRoot(root: string): Promise<void> {
-		await this.#cloudRuntime?.disposeSpares?.(root).catch(() => undefined);
-		await removeHarnessRoot(root);
+		const wipe = (async () => {
+			await this.#cloudRuntime?.disposeSpares?.(root).catch(() => undefined);
+			await removeHarnessRoot(root);
+		})();
+		this.#wiping.add(wipe);
+		try {
+			await wipe;
+		} finally {
+			this.#wiping.delete(wipe);
+		}
 	}
 
-	/** Wipes a kept capsule root now (service shutdown). */
 	async releaseWarm(): Promise<void> {
-		const warm = await this.#takeWarm(undefined);
-		if (warm) await this.#wipeRoot(warm.root);
+		this.#closing = true;
+		const warm = this.#warm;
+		this.#warm = undefined;
+		if (warm) {
+			clearTimeout(warm.timer);
+			await this.#wipeRoot(warm.root);
+		}
+		while (this.#wiping.size > 0) {
+			await Promise.allSettled([...this.#wiping]);
+		}
 	}
 
-	/** Display metadata refreshes never modify the credential capsule or start a model turn. */
 	async refreshRequestedAccountMetadata(
 		request: NativeAccountRefreshRequest,
 		signal?: AbortSignal,
@@ -1287,8 +1308,6 @@ export class NativeProviderHost {
 				if (authority.status !== "completed") {
 					await this.refreshAccountMetadata(checked);
 					checked.throwIfAborted();
-					// Completion records a finished attempt after the database rechecks the
-					// live epoch and requester. Failed provider reads remain unknown.
 					if (!(await control.completeAccountRefresh!(request.requestId, request.capability, checked)))
 						throw new Error("Account usage is unavailable");
 				}
@@ -1328,27 +1347,24 @@ export class NativeProviderHost {
 				for (const account of accounts.slice(0, 64)) {
 					if (refreshSignal.aborted) break;
 					if (account.nativeHarness !== "codex-cli") continue;
-					// A login kept by the vault is read there (Stateless Compute step 1), never on a node.
 					if (MODEL_LOGIN_REFERENCE.test(account.encryptedCapsuleReference) || this.#masterKey === undefined)
 						continue;
-					let root: string | undefined;
 					try {
 						await withAbortScopes(
 							[refreshSignal],
 							async (accountSignal) => {
 								const capsule = await this.#capsules.get(account.encryptedCapsuleReference, accountSignal);
 								accountSignal.throwIfAborted();
-								root = await mkdtemp(join(this.#temporaryRoot, "qorpera-native-account-"));
-								await openNativeCredentialCapsule(
-									capsule,
-									root,
-									this.#capsuleKey(),
-									account.capsuleId,
-									CODEX_CREDENTIAL_PATHS,
-								);
-								const metadata = (await collectCapsuleFiles(root, CODEX_CREDENTIAL_PATHS)).files[0]!;
-								const credential = Buffer.from(metadata.data, "base64").toString("utf8");
-								// Revocation or recovery during download must prevent provider credential use.
+								const archive = decryptCapsuleArchive(capsule, this.#capsuleKey(), account.capsuleId);
+								const selected = validateCapsuleArchive(archive, CODEX_CREDENTIAL_PATHS);
+								let credential: string;
+								try {
+									const authFile = selected.find((file) => file.path === "codex/auth.json");
+									if (!authFile) throw new Error("Credential capsule is missing a required credential path");
+									credential = authFile.bytes.toString("utf8");
+								} finally {
+									for (const file of selected) file.bytes.fill(0);
+								}
 								const current = await control.listAccountRefreshes!(this.#computeIdentityId, accountSignal);
 								if (
 									!current.some(
@@ -1385,9 +1401,7 @@ export class NativeProviderHost {
 							15_000,
 						);
 					} catch {
-						// Provider outages and stale authority must not affect login or execution.
-					} finally {
-						if (root) await rm(root, { recursive: true, force: true });
+						// WHY: metadata refresh failures must never affect login or execution.
 					}
 				}
 			},
@@ -1507,10 +1521,6 @@ export class NativeProviderHost {
 		if (signal?.aborted) externalAbort();
 		else signal?.addEventListener("abort", externalAbort, { once: true });
 		let stage = "initial-authority-validation";
-		// When the last check that answered began. A check whose answer is lost or late is asked again while the next
-		// try can begin within a native lease's length of it (WB-001, 28 Oct 2026), so a short control-plane outage does
-		// not stop the run; the run's worker, which renews the lease, stops it when the lease ends. A refusal, any other
-		// failure, or an outage past that still stops the run at once.
 		let validatedAt = performance.now();
 		const askAgain = (error: unknown, pauseMs: number, stop: AbortSignal): boolean =>
 			cloudControlRetryable(error) &&
@@ -1521,7 +1531,6 @@ export class NativeProviderHost {
 		} catch (error) {
 			throw new Error(`Native provider execution ${stage} stage failed`, { cause: error });
 		}
-		// A check at the run's end, before its login is kept: asked again after a short pause.
 		const validateAtEnd = async (): Promise<void> => {
 			for (let attempt = 0; ; attempt++) {
 				const started = performance.now();
@@ -1557,20 +1566,13 @@ export class NativeProviderHost {
 		let durableCredentialPaths: ReadonlySet<string> | undefined;
 		let sealedCapsule: Uint8Array | undefined;
 		let sealedCredentialDigest: string | undefined;
-		// The stored capsule this run started from and its login's digest: the run saves its login
-		// back only when it changed it, and only while the store still holds that login.
 		let openedCapsule: Uint8Array | undefined;
 		let openedCredentialDigest: string | undefined;
-		// A login kept by the vault (Stateless Compute step 1): the run holds a copy without its
-		// renewal token, keeps it fresh from the vault, and never saves a login back.
 		const vaultLogin = MODEL_LOGIN_REFERENCE.test(authority.encryptedCapsuleReference);
 		let vaultVersion: number | undefined;
 		const vaultStop = new AbortController();
 		let vaultRefresh: Promise<void> | undefined;
 		let harnessStarted = false;
-		// Warm conversations: the capsule root this host kept from its previous company run, reused
-		// only while the stored capsule is byte for byte the one that root was opened from or
-		// last saved as.
 		const warmKey =
 			this.#warmIdleMs !== undefined
 				? JSON.stringify([
@@ -1584,7 +1586,6 @@ export class NativeProviderHost {
 		try {
 			stage = "temporary-workspace";
 			const warm = await this.#takeWarm(warmKey);
-			// A kept root belongs to this run from here: every failure path below wipes it.
 			root = warm?.root;
 			if (vaultLogin) {
 				const modelLogins = this.#modelLogins;
@@ -1601,8 +1602,6 @@ export class NativeProviderHost {
 				};
 				const kept = warm?.vaultVersion;
 				const login = await modelLogins.issue({ binding, knownVersion: kept ?? null }, executionAbort.signal);
-				// A ChatGPT plan login (Sign in with ChatGPT) runs Codex with the plan's access token in a file
-				// of its own instead of a Codex login file; a root holds one kind only.
 				const plan = "loginKind" in login;
 				if (warm && kept === undefined) {
 					root = undefined;
@@ -1617,8 +1616,6 @@ export class NativeProviderHost {
 				} else if (kept !== login.version) throw new Error("Native login vault returned no login");
 				vaultVersion = login.version;
 				durableCredentialPaths = plan ? CHATGPT_PLAN_CREDENTIAL_PATHS : CODEX_CREDENTIAL_PATHS;
-				// The pass ends by itself; ask the vault for a newer one while the run goes on. Codex
-				// re-reads its login file before it would renew, and never renews without a token.
 				const runRoot = root;
 				const refreshSignal = AbortSignal.any([executionAbort.signal, vaultStop.signal]);
 				vaultRefresh = (async () => {
@@ -1628,10 +1625,6 @@ export class NativeProviderHost {
 								{ binding, knownVersion: vaultVersion ?? null },
 								refreshSignal,
 							);
-							// A copy comes back whenever the vault opened the login for this call: a newer
-							// version, or the same version after a renewal attempt (a pass it renewed but
-							// could not save keeps the old number). Writing it again is harmless. A copy of
-							// another kind than the run started with is never written.
 							if (plan && "loginKind" in next && next.accessToken !== null) {
 								await writeChatGptPlanToken(runRoot, next.accessToken);
 								vaultVersion = next.version;
@@ -1658,14 +1651,15 @@ export class NativeProviderHost {
 					stage = "temporary-workspace";
 					root = await mkdtemp(nativeRunRootPrefix(this.#temporaryRoot, authority.runId));
 					stage = "credential-opening";
-					await openNativeCredentialCapsule(
+					const opened = await openNativeCredentialCapsuleWithDigest(
 						capsule,
 						root,
 						this.#capsuleKey(),
 						authority.credentialCapsuleId,
 						CODEX_CREDENTIAL_PATHS,
 					);
-					durableCredentialPaths = new Set((await collectCapsuleFiles(root)).files.map((file) => file.path));
+					durableCredentialPaths = opened.durablePaths;
+					openedCredentialDigest = opened.digest;
 				}
 				if (!root || !durableCredentialPaths) throw new Error("Native credential root is unavailable");
 				stage = "credential-opening";
@@ -1673,8 +1667,6 @@ export class NativeProviderHost {
 				openedCapsule = capsule;
 			}
 			if (!root || !durableCredentialPaths) throw new Error("Native credential root is unavailable");
-			// No local prompt/transcript, canonical mount, group walk or MCP
-			// endpoint participates in the governed cloud execution path.
 			stage = "harness-execution";
 			harnessStarted = true;
 			const executed = await cloudRuntime.execute(request, root, executionAbort.signal);
@@ -1699,8 +1691,6 @@ export class NativeProviderHost {
 				!executionAbort.signal.aborted &&
 				credentialDownloadLost(error)
 			) {
-				// A download that got no answer, before the harness started, is a timeout: the runner tries the run again
-				// from the start (cloudRunnerJobFailureBeforeStartIsRetryable). A stopped run is never named one.
 				failure = new Error("Native provider execution credential-download stage failed (timeout)", {
 					cause: error,
 				});
@@ -1709,18 +1699,9 @@ export class NativeProviderHost {
 				failure = new Error(`Native provider execution ${stage} stage failed${reason}`, { cause: error });
 			}
 		} finally {
-			// A provider may rotate its login token before a later request fails.
-			// Preserve only the original credential paths, never transient sessions,
-			// and recheck live authority before replacing the capsule.
-			// Several runs may use one login at once and a renewal token works once:
-			// a run that did not change its login saves nothing, and a changed login is
-			// saved only while the store still holds the login this run started from.
-			// That check and the upload are two requests, not one atomic write.
 			vaultStop.abort();
 			await vaultRefresh;
 			if (vaultLogin && root && harnessStarted) {
-				// Nothing is saved back; the run's authority is still rechecked at its end, as for a
-				// capsule login.
 				stage = "completion-authority-validation";
 				try {
 					executionAbort.signal.throwIfAborted();
@@ -1749,7 +1730,6 @@ export class NativeProviderHost {
 					await validateAtEnd();
 					executionAbort.signal.throwIfAborted();
 					if (!refreshedCapsule) {
-						// Unchanged: the store keeps the login this run started from.
 						sealedCapsule = openedCapsule;
 						sealedCredentialDigest = openedCredentialDigest;
 					} else {
@@ -1772,8 +1752,6 @@ export class NativeProviderHost {
 							sealedCapsule = refreshedCapsule;
 							sealedCredentialDigest = endedCredentialDigest;
 						} else {
-							// Another run saved a newer login meanwhile. Keep it; this run's copy is not
-							// kept warm either.
 							console.error(
 								`Native provider execution kept a newer stored login for run ${authority.runId}; this run's changed login was not saved`,
 							);
@@ -1797,7 +1775,9 @@ export class NativeProviderHost {
 			const usedRoot = root;
 			if (usedRoot) {
 				let kept = false;
+				let previousWarm: WarmCredentialRoot | undefined;
 				if (
+					!this.#closing &&
 					warmKey &&
 					this.#warmIdleMs !== undefined &&
 					!failure &&
@@ -1805,34 +1785,39 @@ export class NativeProviderHost {
 					((sealedCapsule && sealedCredentialDigest) || vaultVersion !== undefined)
 				) {
 					try {
-						// Only the capsule's own credential files stay; the next harness starts auth-only.
 						await pruneToCredentialFiles(usedRoot, durableCredentialPaths);
-						const keptRoot = usedRoot;
-						cloudRuntime.prepareSpare?.(keptRoot, this.#warmIdleMs);
-						const timer = setTimeout(() => {
-							if (this.#warm?.root !== keptRoot) return;
-							this.#warm = undefined;
-							void this.#wipeRoot(keptRoot).catch(() => undefined);
-						}, this.#warmIdleMs);
-						timer.unref?.();
-						this.#warm = {
-							key: warmKey,
-							root: keptRoot,
-							durable: durableCredentialPaths,
-							...(vaultVersion !== undefined
-								? { vaultVersion }
-								: { sealed: sealedCapsule, digest: sealedCredentialDigest }),
-							timer,
-						};
-						kept = true;
+						if (!this.#closing) {
+							const keptRoot = usedRoot;
+							cloudRuntime.prepareSpare?.(keptRoot, this.#warmIdleMs);
+							previousWarm = this.#warm;
+							if (previousWarm) clearTimeout(previousWarm.timer);
+							const timer = setTimeout(() => {
+								if (this.#warm?.root !== keptRoot) return;
+								this.#warm = undefined;
+								void this.#wipeRoot(keptRoot).catch(() => undefined);
+							}, this.#warmIdleMs);
+							timer.unref?.();
+							this.#warm = {
+								key: warmKey,
+								root: keptRoot,
+								durable: durableCredentialPaths,
+								...(vaultVersion !== undefined
+									? { vaultVersion }
+									: { sealed: sealedCapsule, digest: sealedCredentialDigest }),
+								timer,
+							};
+							kept = true;
+						}
 					} catch {
 						kept = false;
+					}
+					if (previousWarm) {
+						await this.#wipeRoot(previousWarm.root).catch(() => undefined);
 					}
 				}
 				if (!kept) {
 					try {
-						await cloudRuntime.disposeSpares?.(usedRoot).catch(() => undefined);
-						await removeHarnessRoot(usedRoot);
+						await this.#wipeRoot(usedRoot);
 					} catch (error) {
 						failure ??= new Error(
 							`Native provider execution cleanup stage failed (${harnessExecutionFailureCategory(error)})`,
@@ -1853,7 +1838,6 @@ export class NativeProviderHost {
 			const completed = await state.handle.completed;
 			stage = "identity-key-backup";
 			await this.#backupIdentityKey?.(state.request);
-			// Named for its sign-in: the one capsule the sign-in's login guest may write (G2-4, migration 20260930103000).
 			const capsuleId = state.request.loginId;
 			const reference = `native-capsule/${capsuleId}`;
 			stage = "credential-sealing";

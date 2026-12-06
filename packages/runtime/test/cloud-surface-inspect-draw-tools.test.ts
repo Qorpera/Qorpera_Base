@@ -39,6 +39,22 @@ import {
 	type SurfacePatchToolPort,
 } from "../src/cloud-surface-tools.ts";
 
+function extractUploadedGzipText(commands: readonly string[], fileName: string): string {
+	const escaped = fileName.replaceAll(".", "\\.");
+	const pattern = new RegExp(`printf '%s' '([^']+)' >>? \\S+/${escaped}(?:\\.p(\\d+))?`, "g");
+	const parts: Array<{ readonly order: number; readonly data: string }> = [];
+	let seq = 0;
+	for (const cmd of commands) {
+		for (const match of cmd.matchAll(pattern)) {
+			const partIdx = match[2] !== undefined ? Number(match[2]) : seq++;
+			parts.push({ order: partIdx, data: match[1] ?? "" });
+		}
+	}
+	parts.sort((a, b) => a.order - b.order);
+	const b64 = parts.map((p) => p.data).join("");
+	return gunzipSync(Buffer.from(b64, "base64")).toString("utf8");
+}
+
 function crc32(data: Buffer): number {
 	let crc = 0xffffffff;
 	for (const byte of data) {
@@ -429,7 +445,7 @@ describe("Studio visual inspect & draw tools", () => {
 				{ operations: [{ op: "add_block", tabId: "overview", block: { type: "nonexistent" } }] },
 				CONTEXT,
 			),
-		).rejects.toBeInstanceOf(CloudToolArgumentRefusal);
+		).rejects.toBeInstanceOf(CloudToolRefusal);
 	});
 
 	it("compose_surface_layout keeps the layout's colours on every compose and changes them only with set_colors", async () => {
@@ -845,7 +861,7 @@ describe("Studio visual inspect & draw tools", () => {
 				expect(value.scrollY).toBe(0);
 			}
 
-			await expect(tool.execute({ tab: "missing" }, CONTEXT)).rejects.toBeInstanceOf(CloudToolArgumentRefusal);
+			await expect(tool.execute({ tab: "missing" }, CONTEXT)).rejects.toBeInstanceOf(CloudToolRefusal);
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
@@ -988,14 +1004,7 @@ describe("Studio visual inspect & draw tools", () => {
 				const val = shot.value as Record<string, JsonValue>;
 				expect(val.warnings).toEqual([]);
 			}
-			const gzChunks = recordedCommands
-				.filter((cmd) => cmd.includes("index.html.gz.b64"))
-				.map((cmd) => {
-					const m = cmd.match(/printf '%s' '([^']+)' >> /);
-					return m?.[1] ?? "";
-				})
-				.join("");
-			const renderedHtml = gunzipSync(Buffer.from(gzChunks, "base64")).toString("utf8");
+			const renderedHtml = extractUploadedGzipText(recordedCommands, "index.html.gz.b64");
 			expect(renderedHtml).toContain("/company-asset/visuals/base-mark.png");
 			expect(renderedHtml).not.toContain("option-only.png");
 			expect(renderedHtml).not.toContain("data:image/png;base64,");
@@ -1223,15 +1232,7 @@ describe("Studio visual inspect & draw tools", () => {
 			recordedCommands.length = 0;
 			const defaultShot = await inspectSurface.execute({ tab: "overview" }, CONTEXT);
 			expect(defaultShot.kind).toBe("json");
-			const defaultHtml = gunzipSync(
-				Buffer.from(
-					recordedCommands
-						.filter((cmd) => cmd.includes("index.html.gz.b64"))
-						.map((cmd) => cmd.match(/printf '%s' '([^']+)' >> /)?.[1] ?? "")
-						.join(""),
-					"base64",
-				),
-			).toString("utf8");
+			const defaultHtml = extractUploadedGzipText(recordedCommands, "index.html.gz.b64");
 			expect(defaultHtml).not.toContain("soft-core-hero.png");
 			expect(defaultHtml).not.toContain("models/band.glb");
 
@@ -1246,30 +1247,12 @@ describe("Studio visual inspect & draw tools", () => {
 				);
 				expect(warns.some((w) => w.includes("3D stage render failed: glTF missing mesh"))).toBe(true);
 			}
-			const optionHtml = gunzipSync(
-				Buffer.from(
-					recordedCommands
-						.filter((cmd) => cmd.includes("index.html.gz.b64"))
-						.map((cmd) => cmd.match(/printf '%s' '([^']+)' >> /)?.[1] ?? "")
-						.join(""),
-					"base64",
-				),
-			).toString("utf8");
+			const optionHtml = extractUploadedGzipText(recordedCommands, "index.html.gz.b64");
 			expect(optionHtml).toContain("Soft Core");
 			expect(optionHtml).toContain('data-glb-url="/staged-asset/models/band.glb"');
 			expect(optionHtml).toContain("/staged/pictures/soft-core-hero.png");
 
-			const stagedJson = JSON.parse(
-				gunzipSync(
-					Buffer.from(
-						recordedCommands
-							.filter((cmd) => cmd.includes("staged.json.gz.b64"))
-							.map((cmd) => cmd.match(/printf '%s' '([^']+)' >> /)?.[1] ?? "")
-							.join(""),
-						"base64",
-					),
-				).toString("utf8"),
-			) as {
+			const stagedJson = JSON.parse(extractUploadedGzipText(recordedCommands, "staged.json.gz.b64")) as {
 				files: Record<string, { b64?: string; text?: string }>;
 				local: Record<string, { src: string; sha256: string }>;
 			};
@@ -1492,17 +1475,10 @@ describe("Studio visual inspect & draw tools", () => {
 			);
 			recordedCommands.length = 0;
 			await inspectSurface.execute({ tab: "overview", changeId: optBId }, CONTEXT);
-			const optBStaged = JSON.parse(
-				gunzipSync(
-					Buffer.from(
-						recordedCommands
-							.filter((cmd) => cmd.includes("staged.json.gz.b64"))
-							.map((cmd) => cmd.match(/printf '%s' '([^']+)' >> /)?.[1] ?? "")
-							.join(""),
-						"base64",
-					),
-				).toString("utf8"),
-			) as { files: Record<string, { b64?: string }>; local: Record<string, { src: string; sha256: string }> };
+			const optBStaged = JSON.parse(extractUploadedGzipText(recordedCommands, "staged.json.gz.b64")) as {
+				files: Record<string, { b64?: string }>;
+				local: Record<string, { src: string; sha256: string }>;
+			};
 			expect(optBStaged.local["renders/hero.png"]).toBeUndefined();
 			expect(optBStaged.files["renders/hero.png"]?.b64).toBe(generatedPng.toString("base64"));
 
@@ -1512,17 +1488,10 @@ describe("Studio visual inspect & draw tools", () => {
 			);
 			recordedCommands.length = 0;
 			await inspectSurface.execute({ tab: "overview" }, CONTEXT);
-			const defaultOverwritten = JSON.parse(
-				gunzipSync(
-					Buffer.from(
-						recordedCommands
-							.filter((cmd) => cmd.includes("staged.json.gz.b64"))
-							.map((cmd) => cmd.match(/printf '%s' '([^']+)' >> /)?.[1] ?? "")
-							.join(""),
-						"base64",
-					),
-				).toString("utf8"),
-			) as { files: Record<string, { b64?: string }>; local: Record<string, { src: string; sha256: string }> };
+			const defaultOverwritten = JSON.parse(extractUploadedGzipText(recordedCommands, "staged.json.gz.b64")) as {
+				files: Record<string, { b64?: string }>;
+				local: Record<string, { src: string; sha256: string }>;
+			};
 			expect(defaultOverwritten.local["renders/hero.png"]).toBeUndefined();
 			expect(defaultOverwritten.files["renders/hero.png"]?.b64).toBe(generatedPng.toString("base64"));
 
@@ -1530,14 +1499,10 @@ describe("Studio visual inspect & draw tools", () => {
 			await inspectSurface.execute({ tab: "overview", changeId: priorOptId }, CONTEXT);
 			const priorStagedCmds = recordedCommands.filter((cmd) => cmd.includes("staged.json.gz.b64"));
 			expect(priorStagedCmds.length).toBeGreaterThan(0);
-			const priorStaged = JSON.parse(
-				gunzipSync(
-					Buffer.from(
-						priorStagedCmds.map((cmd) => cmd.match(/printf '%s' '([^']+)' >> /)?.[1] ?? "").join(""),
-						"base64",
-					),
-				).toString("utf8"),
-			) as { files: Record<string, { b64?: string }>; local: Record<string, { src: string; sha256: string }> };
+			const priorStaged = JSON.parse(extractUploadedGzipText(priorStagedCmds, "staged.json.gz.b64")) as {
+				files: Record<string, { b64?: string }>;
+				local: Record<string, { src: string; sha256: string }>;
+			};
 			expect(priorStaged.files["renders/hero.png"]).toBeUndefined();
 			expect(priorStaged.local["renders/hero.png"]).toBeUndefined();
 
@@ -1573,15 +1538,7 @@ describe("Studio visual inspect & draw tools", () => {
 			await stagePatch.execute(replacePatch, CONTEXT);
 			recordedCommands.length = 0;
 			await inspectSurface.execute({ tab: "overview", changeId: priorOptId }, CONTEXT);
-			const replacedHtml = gunzipSync(
-				Buffer.from(
-					recordedCommands
-						.filter((cmd) => cmd.includes("index.html.gz.b64"))
-						.map((cmd) => cmd.match(/printf '%s' '([^']+)' >> /)?.[1] ?? "")
-						.join(""),
-					"base64",
-				),
-			).toString("utf8");
+			const replacedHtml = extractUploadedGzipText(recordedCommands, "index.html.gz.b64");
 			expect(replacedHtml).not.toContain("OLD_REPLACED_TAGLINE");
 			expect(replacedHtml).toContain("DEFAULT_TURN_TAGLINE");
 
@@ -1748,15 +1705,7 @@ describe("Studio visual inspect & draw tools", () => {
 			await siblingStagePatch.execute(replaceNonOpt, CONTEXT);
 			siblingCommands.length = 0;
 			await siblingInspect.execute({ tab: "overview", changeId: nonOptReplaceId }, CONTEXT);
-			const siblingHtml = gunzipSync(
-				Buffer.from(
-					siblingCommands
-						.filter((cmd) => cmd.includes("index.html.gz.b64"))
-						.map((cmd) => cmd.match(/printf '%s' '([^']+)' >> /)?.[1] ?? "")
-						.join(""),
-					"base64",
-				),
-			).toString("utf8");
+			const siblingHtml = extractUploadedGzipText(siblingCommands, "index.html.gz.b64");
 			expect(siblingHtml).toContain("SIBLING_MERGED_TAGLINE");
 			expect(siblingHtml).toContain("42 g");
 			expect(siblingHtml).not.toContain("NON_OPT_OLD_TAGLINE");
@@ -1829,14 +1778,7 @@ describe("Studio visual inspect & draw tools", () => {
 			const stagedChunks = commands.filter((cmd) => cmd.includes("staged.json.gz.b64"));
 			expect(stagedChunks.length).toBeGreaterThan(16);
 			expect(stagedChunks.length).toBeLessThanOrEqual(34);
-			const stagedJson = JSON.parse(
-				gunzipSync(
-					Buffer.from(
-						stagedChunks.map((cmd) => cmd.match(/printf '%s' '([^']+)' >> /)?.[1] ?? "").join(""),
-						"base64",
-					),
-				).toString("utf8"),
-			) as {
+			const stagedJson = JSON.parse(extractUploadedGzipText(stagedChunks, "staged.json.gz.b64")) as {
 				files: Record<string, { b64?: string }>;
 				local: Record<string, { src: string; sha256: string }>;
 			};
@@ -1911,17 +1853,7 @@ describe("Studio visual inspect & draw tools", () => {
 
 			const tightRes = await tightTool.execute({ tab: "overview", viewport: "desktop" }, CONTEXT);
 			expect(tightRes.kind).toBe("json");
-			const tightStaged = JSON.parse(
-				gunzipSync(
-					Buffer.from(
-						tightCommands
-							.filter((cmd) => cmd.includes("staged.json.gz.b64"))
-							.map((cmd) => cmd.match(/printf '%s' '([^']+)' >> /)?.[1] ?? "")
-							.join(""),
-						"base64",
-					),
-				).toString("utf8"),
-			) as {
+			const tightStaged = JSON.parse(extractUploadedGzipText(tightCommands, "staged.json.gz.b64")) as {
 				files: Record<string, { b64?: string; text?: string }>;
 				local: Record<string, { src: string; sha256: string }>;
 			};
@@ -1991,6 +1923,261 @@ describe("Studio visual inspect & draw tools", () => {
 				.execute({ tab: "overview", viewport: "desktop" }, { ...CONTEXT, signal: abortController.signal })
 				.catch((error: unknown) => error);
 			expect(aborted).toBe(abortErr);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("keeps merge_json and replaceAll coherent across compose_surface_layout and inspect_surface, caches capture.cjs, surfaces stderr, isolates module iframes, encodes #/? paths, and renders stacked bars", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "surface-regressions-"));
+		try {
+			const rendered = renderStudioPreviewHtml({
+				snapshot: {
+					surfaceTitle: "Studio",
+					folderRoot: "surfaces/studio",
+					starter: "product",
+					files: {
+						"surfaces/studio/layout.json": JSON.stringify({
+							schema: SURFACE_LAYOUT_SCHEMA,
+							tabs: [
+								{
+									id: "overview",
+									title: "Overview",
+									blocks: [
+										{ type: "module", id: "calc", from: "modules/calc", heading: "Calc" },
+										{ type: "chart", file: "charts/revenue.json", heading: "Stacked Revenue" },
+									],
+								},
+							],
+						}),
+						"surfaces/studio/modules/calc/index.html": "<!doctype html><html><body>Calc</body></html>",
+						"surfaces/studio/charts/revenue.json": JSON.stringify({
+							type: "bar",
+							stacked: true,
+							labels: ["Q1", "Q2"],
+							series: [
+								{ name: "Direct", values: [10, 20] },
+								{ name: "Partner", values: [15, 25] },
+							],
+						}),
+					},
+					binaries: {
+						"surfaces/studio/pictures/v1#draft?rev=2.png": { bytes: VALID_PNG, mediaType: "image/png" },
+					},
+					knownBinaries: {},
+				},
+				theme: "light",
+			});
+			expect(rendered.html).toContain('sandbox="allow-scripts"');
+			expect(rendered.html).not.toContain("allow-same-origin");
+			expect(rendered.html).toContain("45");
+
+			const fakeChrome = writeFakeChromium(dir, 900);
+			const recordedCommands: string[] = [];
+			const machine = makeShellMachine(
+				dir,
+				{ ...process.env, QORPERA_INSPECT_CHROMIUM: fakeChrome },
+				recordedCommands,
+			);
+			const baseLayout = JSON.stringify({
+				schema: SURFACE_LAYOUT_SCHEMA,
+				tabs: [
+					{
+						id: "overview",
+						title: "Overview",
+						blocks: [{ type: "title", name: "brief.json#/name", line: "brief.json#/line" }],
+					},
+				],
+			});
+			const baseBrief = JSON.stringify({ name: "Base Studio", line: "Base copy" });
+			const changeId = "99999999-9999-4999-8999-999999999999";
+			const folder = {
+				async list() {
+					return {
+						entries: [
+							{
+								path: "surfaces/studio/layout.json",
+								kind: "file",
+								file: { bytes: Buffer.byteLength(baseLayout, "utf8"), mediaType: "application/json" },
+							},
+							{
+								path: "surfaces/studio/brief.json",
+								kind: "file",
+								file: { bytes: Buffer.byteLength(baseBrief, "utf8"), mediaType: "application/json" },
+							},
+						],
+					};
+				},
+				async readText(path: string) {
+					if (path === "surfaces/studio/layout.json") return { text: baseLayout };
+					if (path === "surfaces/studio/brief.json") return { text: baseBrief };
+					return null;
+				},
+				async readRange(entry: { readonly path: string }) {
+					if (entry.path === "surfaces/studio/layout.json") return Buffer.from(baseLayout, "utf8");
+					if (entry.path === "surfaces/studio/brief.json") return Buffer.from(baseBrief, "utf8");
+					return VALID_PNG;
+				},
+			} as unknown as CloudCompanyFolderClient;
+			const prepared = await prepareSurfaceCodingWorkspace({
+				workspaceKind: "surface_folder",
+				surfaceSession: {
+					sessionId: "44444444-4444-4444-8444-444444444444",
+					surfaceSlug: "studio",
+					surfaceTitle: "Studio",
+					surfaceKind: "product",
+					surfaceIcon: "product",
+					surfaceIsGlobal: false,
+					briefMarkdown: null,
+					folderRoot: "surfaces/studio",
+					sourceKind: "folder",
+					sessionOpenChanges: [
+						{
+							changeId,
+							seq: 1,
+							status: "open",
+							title: "Existing open",
+							summary: "",
+							kind: "folder_patch",
+							actionKind: null,
+							parentSha: null,
+							headSha: null,
+							affectedPaths: ["brief.json"],
+							previewBaseChangeIds: [],
+							patchManifest: [
+								{
+									op: "write_text",
+									path: "brief.json",
+									content: JSON.stringify({ name: "Draft", line: "Draft" }),
+								},
+							],
+							baseFiles: null,
+						},
+					],
+					replyChangeId: changeId,
+					stageBytes: async (bytes, mediaType) => {
+						const sha = createHash("sha256").update(bytes).digest("hex");
+						return { manifestSha256: sha, fileSha256: sha, bytes: bytes.byteLength, mediaType };
+					},
+					stageSurfacePatch: async (_sid, req) => ({
+						changeId: req.changeId ?? changeId,
+						seq: 2,
+						openChangeCount: 1,
+						updated: Boolean(req.changeId),
+					}),
+				},
+				folder,
+				isClaudeTurn: false,
+				newDisk: false,
+				signal: CONTEXT.signal,
+			});
+
+			const tools = prepared.buildTools(
+				machine.identity,
+				machine.operations as unknown as CloudNativeToolOperations,
+				machine,
+			);
+			const byName = new Map(tools.map((t) => [t.name, t]));
+			const stagePatch = byName.get("stage_surface_patch")!;
+			const composeLayout = byName.get("compose_surface_layout")!;
+			const inspectSurface = byName.get("inspect_surface")!;
+
+			const mergedPatch = stagePatch.parseArguments({
+				title: "Merge tab",
+				summary: "Adds extra tab and ghost file",
+				ops: [
+					{
+						op: "merge_json",
+						path: "layout.json",
+						patch: {
+							tabs: [
+								{
+									id: "overview",
+									title: "Overview",
+									blocks: [{ type: "title", name: "brief.json#/name", line: "brief.json#/line" }],
+								},
+								{ id: "specs", title: "Specs", blocks: [{ type: "title", name: "ghost.json#/name" }] },
+							],
+						},
+					},
+					{ op: "write_text", path: "ghost.json", content: JSON.stringify({ name: "GHOST_SENTINEL" }) },
+				],
+			});
+			await stagePatch.prepare?.(mergedPatch, CONTEXT);
+			await stagePatch.execute(mergedPatch, CONTEXT);
+
+			const composeParsed = composeLayout.parseArguments({
+				changeId,
+				operations: [{ op: "rename_tab", tabId: "specs", title: "Specifications" }],
+			});
+			const composeRes = await composeLayout.execute(composeParsed, CONTEXT);
+			expect(composeRes.kind).toBe("text");
+			const composeBody = JSON.parse(String(composeRes.value)) as {
+				tabs: readonly { id: string; title: string }[];
+			};
+			expect(composeBody.tabs[1]?.title).toBe("Specifications");
+
+			const missingTabErr = await composeLayout
+				.execute(
+					composeLayout.parseArguments({ changeId, operations: [{ op: "remove_tab", tabId: "nonexistent" }] }),
+					CONTEXT,
+				)
+				.catch((err: unknown) => err);
+			expect(missingTabErr).toBeInstanceOf(CloudToolRefusal);
+			expect((missingTabErr as Error).message).toContain("TAB_NOT_FOUND");
+
+			await inspectSurface.execute(inspectSurface.parseArguments({ tab: "specs", viewport: "desktop" }), CONTEXT);
+			const htmlFirst = extractUploadedGzipText(recordedCommands, "index.html.gz.b64");
+			expect(htmlFirst).toContain("GHOST_SENTINEL");
+
+			const replaceAllPatch = stagePatch.parseArguments({
+				changeId,
+				replaceAll: true,
+				title: "Clean slate",
+				summary: "Evicts ghost file",
+				ops: [
+					{
+						op: "write_text",
+						path: "brief.json",
+						content: JSON.stringify({ name: "CLEAN_SLATE_ONLY" }),
+					},
+				],
+			});
+			await stagePatch.prepare?.(replaceAllPatch, CONTEXT);
+			await stagePatch.execute(replaceAllPatch, CONTEXT);
+
+			const cmdCountBeforeSecond = recordedCommands.length;
+			await inspectSurface.execute(inspectSurface.parseArguments({ tab: "overview", viewport: "desktop" }), CONTEXT);
+			const secondCommands = recordedCommands.slice(cmdCountBeforeSecond);
+			expect(secondCommands.some((cmd) => cmd.includes("capture.cjs.b64"))).toBe(false);
+			const htmlSecond = extractUploadedGzipText(secondCommands, "index.html.gz.b64");
+			expect(htmlSecond).toContain("CLEAN_SLATE_ONLY");
+			expect(htmlSecond).not.toContain("GHOST_SENTINEL");
+
+			const failingChrome = join(dir, "fail-chrome.sh");
+			writeFileSync(failingChrome, "#!/bin/sh\necho 'CHROMIUM_BOOM_DIAGNOSTIC' >&2\nexit 1\n", { mode: 0o755 });
+			const failMachine = makeShellMachine(dir, { ...process.env, QORPERA_INSPECT_CHROMIUM: failingChrome }, []);
+			const failInspect = createInspectSurfaceTool({
+				machine: failMachine,
+				loadSnapshot: async () => ({
+					surfaceTitle: "Studio",
+					folderRoot: "surfaces/studio",
+					starter: "product",
+					files: {
+						"surfaces/studio/layout.json": baseLayout,
+						"surfaces/studio/brief.json": baseBrief,
+					},
+					binaries: {},
+					localAssetPaths: {},
+					knownBinaries: {},
+				}),
+				pollMs: 10,
+			});
+			const failErr = await failInspect
+				.execute({ tab: "overview", viewport: "desktop" }, CONTEXT)
+				.catch((err: unknown) => err);
+			expect(failErr).toBeInstanceOf(CloudToolRefusal);
+			expect((failErr as Error).message).toContain("CHROMIUM_BOOM_DIAGNOSTIC");
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}

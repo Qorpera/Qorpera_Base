@@ -230,6 +230,8 @@ export interface SurfaceWorkerLoopOptions {
 	readonly maxInFlight?: number;
 }
 
+const MAX_CONSECUTIVE_LEASE_RENEWAL_FAILURES = 3;
+
 // WHY: Drains pending Surface sessions, previews, merges, publishes, and due automations without blocking claim ticks on long-running work.
 export class SurfaceWorkerLoop {
 	readonly #ports: SurfaceWorkerLoopPorts;
@@ -246,6 +248,8 @@ export class SurfaceWorkerLoop {
 	readonly #inFlightAutomations = new Set<string>();
 	readonly #activeTasks = new Set<Promise<void>>();
 	#capacityBackoffUntil = 0;
+	#saturated = false;
+	#wakeLoop?: () => void;
 
 	constructor(ports: SurfaceWorkerLoopPorts, options: SurfaceWorkerLoopOptions = {}) {
 		this.#ports = ports;
@@ -292,9 +296,17 @@ export class SurfaceWorkerLoop {
 
 	#launch(task: Promise<void>): void {
 		const tracked = task.finally(() => {
+			const wasSaturated = this.#saturated || this.#activeTasks.size >= this.#maxInFlight;
 			this.#activeTasks.delete(tracked);
+			if (wasSaturated && this.#activeTasks.size < this.#maxInFlight) {
+				this.#saturated = false;
+				this.#wakeLoop?.();
+			}
 		});
 		this.#activeTasks.add(tracked);
+		if (this.#activeTasks.size >= this.#maxInFlight) {
+			this.#saturated = true;
+		}
 	}
 
 	async #withLeaseRenewal<T>(
@@ -302,34 +314,59 @@ export class SurfaceWorkerLoop {
 		id: string,
 		leaseToken: string | null | undefined,
 		signal: AbortSignal,
-		work: () => Promise<T>,
+		work: (taskSignal: AbortSignal) => Promise<T>,
 	): Promise<T> {
 		const renew = this.#ports.renewLease;
 		if (!renew || !leaseToken) {
-			return await work();
+			return await work(signal);
+		}
+		const taskController = new AbortController();
+		const onParentAbort = () => taskController.abort(signal.reason);
+		if (signal.aborted) {
+			taskController.abort(signal.reason);
+		} else {
+			signal.addEventListener("abort", onParentAbort, { once: true });
 		}
 		let renewing = false;
+		let consecutiveFailures = 0;
 		const timer = setInterval(() => {
-			if (signal.aborted || renewing) return;
+			if (taskController.signal.aborted || renewing) return;
 			renewing = true;
-			void renew({ kind, id, leaseToken, extendSeconds: this.#leaseExtendSeconds }, signal)
+			void renew({ kind, id, leaseToken, extendSeconds: this.#leaseExtendSeconds }, taskController.signal)
+				.then((result) => {
+					if (taskController.signal.aborted) return;
+					if (result && result.renewed === false) {
+						clearInterval(timer);
+						this.#emit({ kind: "lease_lost", leaseKind: kind, id });
+						taskController.abort(new Error(`Surface ${kind} lease lost for ${id}`));
+						return;
+					}
+					consecutiveFailures = 0;
+				})
 				.catch((error) => {
-					if (signal.aborted) return;
+					if (taskController.signal.aborted) return;
+					consecutiveFailures += 1;
 					this.#emit({
 						kind: "lease_renewal_failed",
 						leaseKind: kind,
 						id,
 						error: error instanceof Error ? error.message : String(error),
 					});
+					if (consecutiveFailures >= MAX_CONSECUTIVE_LEASE_RENEWAL_FAILURES) {
+						clearInterval(timer);
+						this.#emit({ kind: "lease_lost", leaseKind: kind, id, reason: "renewal_failures" });
+						taskController.abort(new Error(`Surface ${kind} lease renewal failed for ${id}`));
+					}
 				})
 				.finally(() => {
 					renewing = false;
 				});
 		}, this.#leaseRenewIntervalMs);
 		try {
-			return await work();
+			return await work(taskController.signal);
 		} finally {
 			clearInterval(timer);
+			signal.removeEventListener("abort", onParentAbort);
 		}
 	}
 
@@ -345,6 +382,7 @@ export class SurfaceWorkerLoop {
 		signal.throwIfAborted();
 		const available = Math.max(0, this.#maxInFlight - this.#activeTasks.size);
 		if (available === 0) {
+			this.#saturated = true;
 			return {
 				startedSessions: 0,
 				startedPreviews: 0,
@@ -364,12 +402,16 @@ export class SurfaceWorkerLoop {
 		let startedAutomations = 0;
 
 		for (const merge of merges) {
+			if (this.#activeTasks.size >= this.#maxInFlight) {
+				this.#saturated = true;
+				break;
+			}
 			if (!this.#ports.runMergeJob || this.#inFlightMerges.has(merge.jobId)) continue;
 			this.#inFlightMerges.add(merge.jobId);
 			startedMerges += 1;
 			this.#launch(
-				this.#withLeaseRenewal("job", merge.jobId, merge.leaseToken, signal, () =>
-					this.#ports.runMergeJob!(merge, signal),
+				this.#withLeaseRenewal("job", merge.jobId, merge.leaseToken, signal, (taskSignal) =>
+					this.#ports.runMergeJob!(merge, taskSignal),
 				)
 					.then(() => {
 						this.#emit({
@@ -395,12 +437,16 @@ export class SurfaceWorkerLoop {
 		}
 
 		for (const publish of publishes) {
+			if (this.#activeTasks.size >= this.#maxInFlight) {
+				this.#saturated = true;
+				break;
+			}
 			if (!this.#ports.runPublishJob || this.#inFlightPublishes.has(publish.jobId)) continue;
 			this.#inFlightPublishes.add(publish.jobId);
 			startedPublishes += 1;
 			this.#launch(
-				this.#withLeaseRenewal("job", publish.jobId, publish.leaseToken, signal, () =>
-					this.#ports.runPublishJob!(publish, signal),
+				this.#withLeaseRenewal("job", publish.jobId, publish.leaseToken, signal, (taskSignal) =>
+					this.#ports.runPublishJob!(publish, taskSignal),
 				)
 					.then(() => {
 						this.#emit({
@@ -424,12 +470,16 @@ export class SurfaceWorkerLoop {
 		}
 
 		for (const preview of claimed.previews) {
+			if (this.#activeTasks.size >= this.#maxInFlight) {
+				this.#saturated = true;
+				break;
+			}
 			if (this.#inFlightPreviews.has(preview.previewId)) continue;
 			this.#inFlightPreviews.add(preview.previewId);
 			startedPreviews += 1;
 			this.#launch(
-				this.#withLeaseRenewal("preview", preview.previewId, preview.leaseToken, signal, () =>
-					this.#ports.runPreviewJob(preview, signal),
+				this.#withLeaseRenewal("preview", preview.previewId, preview.leaseToken, signal, (taskSignal) =>
+					this.#ports.runPreviewJob(preview, taskSignal),
 				)
 					.then(() => {
 						this.#emit({ kind: "preview_completed", previewId: preview.previewId, surfaceId: preview.surfaceId });
@@ -448,12 +498,16 @@ export class SurfaceWorkerLoop {
 		}
 
 		for (const session of claimed.sessions) {
+			if (this.#activeTasks.size >= this.#maxInFlight) {
+				this.#saturated = true;
+				break;
+			}
 			if (this.#inFlightSessions.has(session.sessionId)) continue;
 			this.#inFlightSessions.add(session.sessionId);
 			startedSessions += 1;
 			this.#launch(
-				this.#withLeaseRenewal("session", session.sessionId, session.leaseToken, signal, () =>
-					this.#runSession(session, signal),
+				this.#withLeaseRenewal("session", session.sessionId, session.leaseToken, signal, (taskSignal) =>
+					this.#runSession(session, taskSignal),
 				)
 					.catch((error) => {
 						this.#emit({
@@ -469,6 +523,10 @@ export class SurfaceWorkerLoop {
 		}
 
 		for (const automation of automations) {
+			if (this.#activeTasks.size >= this.#maxInFlight) {
+				this.#saturated = true;
+				break;
+			}
 			if (automation.sessionId !== null) continue;
 			if (!this.#ports.runAutomationJob || this.#inFlightAutomations.has(automation.automationId)) continue;
 			this.#inFlightAutomations.add(automation.automationId);
@@ -581,14 +639,16 @@ export class SurfaceWorkerLoop {
 	async run(signal: AbortSignal, wake?: SurfaceWorkerWakeSource): Promise<void> {
 		let woken = false;
 		let releaseWait: (() => void) | undefined;
-		const unsubscribe = wake?.subscribe(() => {
+		const triggerWake = () => {
 			if (Date.now() < this.#capacityBackoffUntil) return;
 			if (releaseWait) {
 				releaseWait();
 			} else {
 				woken = true;
 			}
-		});
+		};
+		this.#wakeLoop = triggerWake;
+		const unsubscribe = wake?.subscribe(triggerWake);
 		try {
 			while (!signal.aborted) {
 				woken = false;
@@ -624,6 +684,7 @@ export class SurfaceWorkerLoop {
 				});
 			}
 		} finally {
+			this.#wakeLoop = undefined;
 			unsubscribe?.();
 			await this.drain();
 		}

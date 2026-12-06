@@ -1,10 +1,11 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, constants } from "node:fs";
-import { lstat, mkdir, open, readdir, readFile, rename, rm } from "node:fs/promises";
+import { type FileHandle, lstat, mkdir, open, readdir, readFile, rename, rm } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { connect as tcpConnect } from "node:net";
 import { join, resolve } from "node:path";
+import { performance } from "node:perf_hooks";
 import type { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -24,23 +25,9 @@ import { collectCodingCommandOutput, readCodingCommandLog } from "./cloud-coding
 import { codingErrorCode } from "./cloud-coding-error-code.ts";
 import { ensureFolderCacheDir, FOLDER_CACHE } from "./cloud-folder-cache-dir.ts";
 
-// The command guest's machine profile (2026-09-28). A company machine is a
-// whole VM for one company job: its commands run as root with no sandbox of
-// their own and no deadline unless the agent set one, and Docker works. It
-// keeps the command guest's model: a transient systemd unit per command, a
-// retained intent before systemd is contacted (a missing unit after an intent
-// is an unknown outcome, never permission to start again), bounded logs read
-// by byte cursor (cloud-coding-command-log.ts) and a lease that stops the
-// commands when the executor has been gone for longer than its lease. The
-// state lives on the machine's own disk: there is no NAS custody and no
-// session. Root can change all of this; the VM is the boundary, and the
-// executor treats everything it reads back as untrusted, bounded data.
-
 const executeFile = promisify(execFile);
 const PATHS = CLOUD_MACHINE_GUEST_PATHS;
-/** 64 MiB of output per command; later output is dropped after one marker. */
 export const MACHINE_GUEST_MAX_LOG_BYTES = 67108864;
-/** Exit status of an execute step refused before the command started. */
 export const MACHINE_GUEST_REFUSED_EXIT_CODE = 125;
 const COMMAND_ENV = Object.freeze({
 	PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -52,38 +39,29 @@ const COMMAND_ENV = Object.freeze({
 	DEBIAN_FRONTEND: "noninteractive",
 });
 const TERMINAL = new Set(["succeeded", "failed", "cancelled", "lost"]);
+const PROC_CONCURRENCY = 24;
+const REPLY_PRUNE_INTERVAL_MS = 60_000;
+const REPLY_MAX_AGE_MS = 300_000;
 
 export interface MachineGuestPorts {
 	stateRoot?: string;
 	runtimeRoot?: string;
 	helper?: string;
-	/** Linux uptime in milliseconds: monotonic across wall-clock steps. */
 	nowMs?: () => Promise<number>;
 	bootId?: () => Promise<string>;
 	system?: (executable: string, args: readonly string[]) => Promise<string>;
-	/** The first line of /proc/stat. */
 	readCpu?: () => Promise<string>;
-	/** Where cgroup paths start (/sys/fs/cgroup). */
 	cgroupRoot?: string;
-	/** A kernel file: a cgroup's cpu.stat, or a process's /proc/<pid>/cgroup, cmdline or io. */
 	readSystemFile?: (path: string) => Promise<string>;
-	/** The names in a kernel directory (/proc, a cgroup). */
 	listSystemDirectory?: (path: string) => Promise<string[]>;
-	/** Reads a command's retained log (readCodingCommandLog). */
 	readLog?: typeof readCodingCommandLog;
-	/** Where commands start (/root). */
 	home?: string;
 	requireRoot?: boolean;
-	/** The company folder's private folder (/run/qorpera-folder) and its mount (/company); see MACHINE_FOLDER. */
 	folderRoot?: string;
 	folderMountpoint?: string;
-	/** The folder program's cache folder on the machine's disk (MACHINE_FOLDER.cache). */
 	folderCache?: string;
-	/** This process's /proc/self/mountinfo. */
 	readMountinfo?: () => Promise<string>;
-	/** How long folder-mount waits for the folder's lock (FOLDER_LOCK_WAIT_SECONDS). */
 	folderLockWaitSeconds?: number;
-	/** Exec stdin, at most this many bytes. */
 	readInput?: (maxBytes: number) => Promise<Buffer>;
 	sleep?: (ms: number) => Promise<void>;
 	appLogSegments?: number;
@@ -91,17 +69,20 @@ export interface MachineGuestPorts {
 	probeApp?: (port: number, healthPath: string) => Promise<{ healthy: boolean; status: number; latencyMs: number }>;
 	readMemoryEvents?: (cgroupPath: string) => Promise<string>;
 }
+
 interface Identity {
 	schema: "qorpera.machine-guest/v1";
 	machineId: string;
 	bootId: string;
 	generation: number;
 }
+
 interface Intent {
 	schema: "qorpera.machine-command-intent/v1";
 	request: CloudMachineCommandRequest;
 	bootId: string;
 }
+
 interface Completion {
 	schema: "qorpera.machine-command-completion/v1";
 	state: "succeeded" | "failed" | "cancelled" | "lost";
@@ -112,9 +93,10 @@ function guestUuid(value: unknown): string {
 	if (!isUuid(value)) throw new Error("INVALID_MACHINE_GUEST_ID");
 	return value;
 }
+
 function roots(ports: MachineGuestPorts) {
-	const state = ports.stateRoot ?? PATHS.state,
-		runtime = ports.runtimeRoot ?? PATHS.runtime;
+	const state = ports.stateRoot ?? PATHS.state;
+	const runtime = ports.runtimeRoot ?? PATHS.runtime;
 	return {
 		state,
 		runtime,
@@ -124,33 +106,35 @@ function roots(ports: MachineGuestPorts) {
 		replies: join(runtime, "replies"),
 		identity: join(runtime, "machine.json"),
 		lease: join(runtime, "lease.json"),
-		/** The relays' processor time a look has counted so far in this boot (see relayUsec). */
 		relays: join(runtime, "relays.json"),
-		/** Appended by each command's relay as it ends: its boot, its command and its own processor time (microseconds). */
 		relaysEnded: join(runtime, "relays-ended.log"),
 	};
 }
+
 async function system(executable: string, args: readonly string[]): Promise<string> {
 	try {
 		return (
 			await executeFile(executable, [...args], {
 				env: { PATH: "/usr/bin:/bin", LANG: "C.UTF-8" },
 				timeout: 15000,
-				maxBuffer: 65536,
+				maxBuffer: 262144,
 			})
 		).stdout;
 	} catch {
 		throw new Error("MACHINE_GUEST_SERVICE_UNCONFIRMED");
 	}
 }
+
 async function uptimeMs(): Promise<number> {
 	const seconds = Number((await readFile("/proc/uptime", "utf8")).split(" ")[0]);
 	if (!Number.isFinite(seconds) || seconds < 0) throw new Error("MACHINE_GUEST_CLOCK_UNAVAILABLE");
 	return Math.floor(seconds * 1000);
 }
+
 async function currentBoot(): Promise<string> {
 	return guestUuid((await readFile("/proc/sys/kernel/random/boot_id", "utf8")).trim());
 }
+
 async function readJson(path: string, maxBytes: number): Promise<unknown> {
 	const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
 	try {
@@ -161,7 +145,7 @@ async function readJson(path: string, maxBytes: number): Promise<unknown> {
 		await handle.close();
 	}
 }
-/** Written whole, synced, then renamed into place. */
+
 async function writeJson(path: string, value: unknown, mode = 0o600): Promise<void> {
 	const temporary = `${path}.${randomUUID()}.tmp`;
 	const handle = await open(
@@ -177,7 +161,7 @@ async function writeJson(path: string, value: unknown, mode = 0o600): Promise<vo
 	}
 	await rename(temporary, path);
 }
-/** Created once; an existing record is never replaced. */
+
 async function retain(path: string, value: unknown): Promise<boolean> {
 	try {
 		const handle = await open(
@@ -197,6 +181,7 @@ async function retain(path: string, value: unknown): Promise<boolean> {
 		throw error;
 	}
 }
+
 async function missing<T>(read: () => Promise<T>): Promise<T | undefined> {
 	try {
 		return await read();
@@ -205,8 +190,53 @@ async function missing<T>(read: () => Promise<T>): Promise<T | undefined> {
 		throw error;
 	}
 }
+
 function requireRoot(ports: MachineGuestPorts): void {
 	if ((ports.requireRoot ?? true) && process.getuid?.() !== 0) throw new Error("MACHINE_GUEST_REQUIRES_ROOT");
+}
+
+function parseSystemctlBlock(block: string): Record<string, string> {
+	const fields: Record<string, string> = {};
+	for (const line of block.split("\n")) {
+		const sep = line.indexOf("=");
+		if (sep > 0) fields[line.slice(0, sep)] = line.slice(sep + 1);
+	}
+	return fields;
+}
+
+async function showSystemdUnits(
+	ports: MachineGuestPorts,
+	units: readonly string[],
+	properties: string,
+): Promise<Map<string, Record<string, string>>> {
+	const result = new Map<string, Record<string, string>>();
+	if (units.length === 0) return result;
+	const output = await (ports.system ?? system)("/usr/bin/systemctl", ["show", ...units, `--property=${properties}`]);
+	const normalized = output.replace(/\r\n/g, "\n").replace(/\n+$/, "");
+	const blocks = normalized.length === 0 ? [] : normalized.split("\n\n");
+	for (let index = 0; index < blocks.length; index += 1) {
+		const fields = parseSystemctlBlock(blocks[index]!);
+		const unitName = units[index];
+		if (unitName !== undefined) result.set(unitName, fields);
+		if (fields.Id && !result.has(fields.Id)) result.set(fields.Id, fields);
+	}
+	return result;
+}
+
+async function runBounded<T>(
+	items: readonly T[],
+	concurrency: number,
+	worker: (item: T) => Promise<void>,
+): Promise<void> {
+	let cursor = 0;
+	const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+		while (cursor < items.length) {
+			const current = items[cursor]!;
+			cursor += 1;
+			await worker(current);
+		}
+	});
+	await Promise.all(workers);
 }
 
 async function identity(ports: MachineGuestPorts): Promise<Identity> {
@@ -225,11 +255,6 @@ async function identity(ports: MachineGuestPorts): Promise<Identity> {
 	return value as unknown as Identity;
 }
 
-/** The executor claims this boot for its machine: the machine's id and the
- * executor's generation for this boot. Claiming again in the same boot keeps
- * the machine and only moves the generation forward. The answer also says what
- * this helper takes for a page of a command's log (keyholes S1): the executor
- * asks it for no more, and asks a helper that does not say for the legacy 16,384. */
 export async function prepareMachineGuest(
 	machineId: string,
 	generation: number,
@@ -238,13 +263,13 @@ export async function prepareMachineGuest(
 	requireRoot(ports);
 	guestUuid(machineId);
 	if (!Number.isSafeInteger(generation) || generation < 1) throw new Error("MACHINE_GUEST_GENERATION_INVALID");
-	const r = roots(ports);
+	const guestRoots = roots(ports);
 	for (const [path, mode] of [
-		[r.state, 0o700],
-		[r.inbox, 0o700],
-		[r.commands, 0o755],
-		[r.runtime, 0o755],
-		[r.replies, 0o700],
+		[guestRoots.state, 0o700],
+		[guestRoots.inbox, 0o700],
+		[guestRoots.commands, 0o755],
+		[guestRoots.runtime, 0o755],
+		[guestRoots.replies, 0o700],
 	] as const)
 		await mkdir(path, { recursive: true, mode });
 	const bootId = await (ports.bootId ?? currentBoot)();
@@ -256,13 +281,10 @@ export async function prepareMachineGuest(
 		bootId,
 		generation: Math.max(generation, prior?.generation ?? 0),
 	};
-	await writeJson(r.identity, next, 0o644);
+	await writeJson(guestRoots.identity, next, 0o644);
 	return { ...next, pageBytes: CLOUD_CODING_COMMAND_PAGE_BYTES };
 }
 
-/** The executor renews the lease every pass. Its length is long on purpose:
- * machine jobs run for hours and must outlive an executor restart or a
- * release cut; the lease only stops commands the control plane lost. */
 export async function refreshMachineLease(ttlMs: number, ports: MachineGuestPorts = {}) {
 	requireRoot(ports);
 	if (!Number.isSafeInteger(ttlMs) || ttlMs < 10000 || ttlMs > 3600000) throw new Error("MACHINE_GUEST_LEASE_INVALID");
@@ -283,6 +305,7 @@ export async function refreshMachineLease(ttlMs: number, ports: MachineGuestPort
 		validForMs: ttlMs,
 	};
 }
+
 async function leaseLive(ports: MachineGuestPorts): Promise<boolean> {
 	try {
 		const guest = await identity(ports);
@@ -299,7 +322,7 @@ async function leaseLive(ports: MachineGuestPorts): Promise<boolean> {
 		return false;
 	}
 }
-/** Run by the watchdog timer: without a live lease, every command stops. */
+
 export async function runMachineWatchdog(ports: MachineGuestPorts = {}): Promise<"live" | "stopped"> {
 	requireRoot(ports);
 	if (await leaseLive(ports)) return "live";
@@ -314,17 +337,18 @@ function commandPaths(ports: MachineGuestPorts, commandId: string) {
 		intent: join(directory, "intent.json"),
 		completion: join(directory, "completion.json"),
 		cancel: join(directory, "cancel.json"),
-		/** The start is past `systemd-run`: from now on, a unit systemd does not know ended or never came. */
 		launched: join(directory, "launched.json"),
 		log: join(directory, "output.log"),
 		unit: `${PATHS.unitPrefix}${commandId}.service`,
 	};
 }
+
 function commandSha(request: CloudMachineCommandRequest): string {
 	return createHash("sha256")
 		.update(JSON.stringify({ command: request.command, timeoutMs: request.timeoutMs }))
 		.digest("hex");
 }
+
 async function readIntent(ports: MachineGuestPorts, commandId: string): Promise<Intent | undefined> {
 	const value = (await missing(() => readJson(commandPaths(ports, commandId).intent, 131072))) as
 		| Record<string, unknown>
@@ -339,6 +363,7 @@ async function readIntent(ports: MachineGuestPorts, commandId: string): Promise<
 	if (request.commandId !== commandId) throw new Error("MACHINE_GUEST_INTENT_INVALID");
 	return { schema: "qorpera.machine-command-intent/v1", request, bootId: guestUuid(value.bootId) };
 }
+
 async function readCompletion(ports: MachineGuestPorts, commandId: string): Promise<Completion | undefined> {
 	const value = (await missing(() => readJson(commandPaths(ports, commandId).completion, 4096))) as
 		| Record<string, unknown>
@@ -354,13 +379,19 @@ async function readCompletion(ports: MachineGuestPorts, commandId: string): Prom
 	return value as unknown as Completion;
 }
 
-/** The command's state as systemd and the retained records show it. A
- * command of an earlier boot is lost: the machine stopped or restarted. */
+const COMMAND_SHOW_PROPERTIES = "LoadState,ActiveState,SubState,Result,ExecMainCode,ExecMainStatus";
+
+interface PreFetchedUnitObservation {
+	readonly launched: boolean;
+	readonly fields: Record<string, string> | undefined;
+}
+
 async function observe(
 	ports: MachineGuestPorts,
 	commandId: string,
 	intent: Intent,
 	bootId: string,
+	prefetched?: PreFetchedUnitObservation,
 ): Promise<{ state: CloudMachineCommandReceipt["state"]; exitCode: number | null }> {
 	const done = await readCompletion(ports, commandId);
 	if (done) return { state: done.state, exitCode: done.exitCode };
@@ -370,21 +401,17 @@ async function observe(
 	if (intent.bootId !== bootId) state = "lost";
 	else {
 		try {
-			// Read before systemd is asked: a start that gets past `systemd-run` after systemd answered leaves that
-			// answer's "no such unit" out of date.
-			const launched = !!(await missing(() => lstat(paths.launched)));
-			const fields = Object.fromEntries(
-				(
+			// WHY: Read launched before asking systemd so a racing start past systemd-run cannot turn an older not-found answer into cancelled.
+			const launched = prefetched ? prefetched.launched : !!(await missing(() => lstat(paths.launched)));
+			const fields =
+				prefetched?.fields ??
+				parseSystemctlBlock(
 					await (ports.system ?? system)("/usr/bin/systemctl", [
 						"show",
 						paths.unit,
-						"--property=LoadState,ActiveState,SubState,Result,ExecMainCode,ExecMainStatus",
-					])
-				)
-					.trim()
-					.split("\n")
-					.map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]),
-			);
+						`--property=${COMMAND_SHOW_PROPERTIES}`,
+					]),
+				);
 			const cancelled = !!(await missing(() => lstat(paths.cancel)));
 			if (fields.LoadState === "loaded") {
 				if (["active", "activating", "deactivating"].includes(fields.ActiveState) && fields.SubState !== "exited")
@@ -397,9 +424,6 @@ async function observe(
 					else if (state === "failed" && (exitCode === null || exitCode < 1 || exitCode > 255)) exitCode = 1;
 				}
 			} else if (fields.LoadState === "not-found" && cancelled && launched) {
-				// A cancel's stop that ends the command cleanly (SIGTERM is clean) lets systemd forget the transient
-				// unit at once, so the cancel finds no unit left to show. Before the start is past `systemd-run`, the
-				// unit may still come: the cancel stays unconfirmed, and the start stops the unit it made.
 				state = "cancelled";
 			}
 		} catch {
@@ -410,22 +434,24 @@ async function observe(
 	if (state === "lost") exitCode = null;
 	if (TERMINAL.has(state)) {
 		await retain(paths.completion, { schema: "qorpera.machine-command-completion/v1", state, exitCode });
-		// The finished unit has told us everything; let systemd forget it.
 		if (state !== "lost")
 			await (ports.system ?? system)("/usr/bin/systemctl", ["stop", paths.unit]).catch(() => undefined);
 	}
 	return { state, exitCode };
 }
+
 async function receipt(
 	ports: MachineGuestPorts,
 	guest: Identity,
 	commandId: string,
 	read: Omit<CloudCodingCommandRead, "commandId">,
+	prefetchedIntent?: Intent,
+	prefetchedUnit?: PreFetchedUnitObservation,
 ): Promise<CloudMachineCommandReceipt> {
-	const intent = await readIntent(ports, commandId);
+	const intent = prefetchedIntent ?? (await readIntent(ports, commandId));
 	if (!intent) throw new Error("MACHINE_COMMAND_UNKNOWN");
 	if (intent.request.machineId !== guest.machineId) throw new Error("MACHINE_GUEST_COMMAND_SCOPE_CHANGED");
-	const { state, exitCode } = await observe(ports, commandId, intent, guest.bootId);
+	const { state, exitCode } = await observe(ports, commandId, intent, guest.bootId, prefetchedUnit);
 	const paths = commandPaths(ports, commandId);
 	const page = await (ports.readLog ?? readCodingCommandLog)({
 		path: paths.log,
@@ -452,7 +478,6 @@ async function receipt(
 	};
 }
 
-/** Starts the command the executor placed in the inbox, exactly once. */
 export async function startMachineCommand(
 	commandId: string,
 	ports: MachineGuestPorts = {},
@@ -483,7 +508,6 @@ export async function startMachineCommand(
 	await log.sync();
 	await log.close();
 	try {
-		// systemd owns the command's lifetime, independent of this short helper.
 		await (ports.system ?? system)("/usr/bin/systemd-run", [
 			"--quiet",
 			`--unit=${paths.unit}`,
@@ -506,11 +530,9 @@ export async function startMachineCommand(
 			commandId,
 		]);
 	} catch {
-		/* An unknown submission stays retained and is observed below. */
+		// WHY: Intent is already retained on disk; observe() resolves unknown systemd-run failures below.
 	}
 	await retain(paths.launched, { commandId });
-	// A cancel before the unit was made found none to stop, and stayed unconfirmed: the unit stops now. A stop that
-	// fails leaves the command running, and said so, and the next cancel stops it again.
 	if (await missing(() => lstat(paths.cancel)))
 		await (ports.system ?? system)("/usr/bin/systemctl", ["stop", paths.unit]).catch(() => undefined);
 	return receipt(ports, guest, commandId, {});
@@ -541,13 +563,7 @@ export async function cancelMachineCommand(
 	return receipt(ports, guest, commandId, {});
 }
 
-/** Linux's USER_HZ, the unit of /proc/stat on every architecture machines run. */
 const CLOCK_TICKS_PER_SECOND = 100;
-/** The machine's own control: the slice of the watchdog and the company folder's program, and the LXD agent the
- * executor's calls run under. And the system's plumbing: systemd (pid 1), the journal and syslog (where the image has
- * it), which only start, log and stop for other processes, each counted on its own; the watchdog's timer alone makes
- * them move about 123 KB every 10 s. A unit the machine does not have is skipped. Everything else on the machine, its
- * commands, containers, their daemons and programs left behind, is the machine's work. */
 const OWN_UNITS = [
 	"qorpera-control.slice",
 	"lxd-agent.service",
@@ -555,45 +571,39 @@ const OWN_UNITS = [
 	"systemd-journald.service",
 	"rsyslog.service",
 ];
-/** At most this many processes are read for the bytes they moved. */
 const MACHINE_PROCESSES_READ = 8192;
-/** The ended commands' output tails share this many bytes of one reply, as JSON writes them (an escaped control
- * character takes six); each takes at most 2000. With 64 ended commands the reply stays under the executor's 64 KiB. */
 const ENDED_TAIL_BUDGET = 16384;
-/** A stop lists at most this many running commands, oldest first. */
 export const MACHINE_GUEST_STOP_LISTED = 32;
 
 async function systemFile(ports: MachineGuestPorts, path: string): Promise<string> {
 	return (ports.readSystemFile ?? ((file: string) => readFile(file, "utf8")))(path);
 }
+
 async function systemDirectory(ports: MachineGuestPorts, path: string): Promise<string[]> {
 	return (ports.listSystemDirectory ?? ((directory: string) => readdir(directory)))(path);
 }
-/** A unit's cgroup (its path under /sys/fs/cgroup), as systemd shows it. */
-async function unitCgroup(ports: MachineGuestPorts, unit: string): Promise<string> {
-	const fields = Object.fromEntries(
-		(await (ports.system ?? system)("/usr/bin/systemctl", ["show", unit, "--property=ControlGroup"]))
-			.trim()
-			.split("\n")
-			.map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]),
-	);
-	const group = String(fields.ControlGroup ?? "");
-	if (!/^\/[A-Za-z0-9_.@:\\/-]{1,512}$/.test(group) || group.split("/").includes(".."))
-		throw new Error("MACHINE_GUEST_CGROUP_UNKNOWN");
+
+function validCgroupPath(group: string): string | undefined {
+	if (!/^\/[A-Za-z0-9_.@:\\/-]{1,512}$/.test(group) || group.split("/").includes("..")) return undefined;
 	return group;
 }
-/** The processor time (microseconds) a cgroup used so far, its removed descendants' included. */
+
+async function unitCgroup(ports: MachineGuestPorts, unit: string): Promise<string> {
+	const fields = parseSystemctlBlock(
+		await (ports.system ?? system)("/usr/bin/systemctl", ["show", unit, "--property=ControlGroup"]),
+	);
+	const group = validCgroupPath(String(fields.ControlGroup ?? ""));
+	if (!group) throw new Error("MACHINE_GUEST_CGROUP_UNKNOWN");
+	return group;
+}
+
 async function cgroupUsec(ports: MachineGuestPorts, group: string): Promise<number> {
 	const stat = await systemFile(ports, join(ports.cgroupRoot ?? "/sys/fs/cgroup", group, "cpu.stat"));
 	const usage = Number(/^usage_usec ([0-9]+)$/m.exec(stat)?.[1]);
 	if (!Number.isSafeInteger(usage)) throw new Error("MACHINE_GUEST_CGROUP_UNKNOWN");
 	return usage;
 }
-/** What the commands' relays used of the processor so far in this boot (microseconds), never their children: a
- * counter kept in /run. Each look moves it on by every running relay's own time since the look before (utime + stime;
- * all of it for one first seen), and by what each relay that ended since used after its last look (its own word, as
- * it ended). So the machine's work never jumps when a command ends, and a relay's work is never the machine's. Keyed
- * by the relay's command, one relay each. */
+
 async function relayUsec(ports: MachineGuestPorts, bootId: string, relays: Map<string, number>): Promise<number> {
 	const paths = roots(ports);
 	const kept = (await missing(() => readJson(paths.relays, 1048576)).catch(() => undefined)) as
@@ -618,8 +628,6 @@ async function relayUsec(ports: MachineGuestPorts, bootId: string, relays: Map<s
 		usec += Math.max(0, now - (seen.get(command) ?? 0));
 		seen.set(command, now);
 	}
-	// The relays that ended since the last look, each once: what they used after it. A relay first seen here ended
-	// between two looks: all of its time.
 	let offset = Number(same?.offset ?? 0);
 	const read = await missing(async () => {
 		const handle = await open(paths.relaysEnded, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -639,7 +647,6 @@ async function relayUsec(ports: MachineGuestPorts, bootId: string, relays: Map<s
 		usec += Math.max(0, Number(final) - (seen.get(command) ?? 0));
 		seen.delete(command);
 	}
-	// A relay gone without a word (killed outright) is forgotten: what it used after its last look is the machine's.
 	for (const command of [...seen.keys()]) if (!relays.has(command)) seen.delete(command);
 	await writeJson(paths.relays, {
 		schema: "qorpera.machine-relays/v1",
@@ -650,10 +657,7 @@ async function relayUsec(ports: MachineGuestPorts, bootId: string, relays: Map<s
 	});
 	return usec;
 }
-/** The whole machine's work so far, apart from its own control and the system's plumbing: the processor time it used
- * (microseconds, all processors) and the bytes its processes passed to read and write calls, the commands' relays
- * aside (a relay only copies its command's output to the log; its children, the command, count). The idle rule's busy
- * measure, taken between two looks. */
+
 async function machineWork(ports: MachineGuestPorts, bootId: string): Promise<{ cpuUsec: number; ioBytes: number }> {
 	const ticks = (await (ports.readCpu ?? (() => readFile("/proc/stat", "utf8")))())
 		.split("\n")[0]
@@ -661,88 +665,126 @@ async function machineWork(ports: MachineGuestPorts, bootId: string): Promise<{ 
 		.split(/\s+/)
 		.slice(1)
 		.map(Number);
-	// user, nice, system, irq and softirq. Idle and iowait are no work, steal is the host's (it ran something else), and
-	// guest and guest_nice are already in user and nice.
 	const busy = [0, 1, 2, 5, 6].reduce((sum, field) => sum + (ticks[field] ?? 0), 0);
+	const shownUnits = await showSystemdUnits(ports, OWN_UNITS, "ControlGroup").catch(
+		() => new Map<string, Record<string, string>>(),
+	);
 	const own: string[] = [];
-	let ownUsec = 0;
 	for (const unit of OWN_UNITS) {
-		const group = await unitCgroup(ports, unit).catch(() => undefined);
-		if (group === undefined) continue;
-		own.push(group);
-		ownUsec += await cgroupUsec(ports, group).catch(() => 0);
+		const group = validCgroupPath(String(shownUnits.get(unit)?.ControlGroup ?? ""));
+		if (group !== undefined) own.push(group);
 	}
+	const ownUsages = await Promise.all(own.map((group) => cgroupUsec(ports, group).catch(() => 0)));
+	const ownUsec = ownUsages.reduce((sum, value) => sum + value, 0);
 	let ioBytes = 0;
 	const relays = new Map<string, number>();
+	const helperPath = ports.helper ?? PATHS.helper;
 	const pids = (await systemDirectory(ports, "/proc").catch(() => [] as string[]))
 		.filter((pid) => /^[1-9][0-9]*$/.test(pid))
 		.slice(0, MACHINE_PROCESSES_READ);
-	for (const pid of pids) {
+	await runBounded(pids, PROC_CONCURRENCY, async (pid) => {
 		const group =
 			(await systemFile(ports, `/proc/${pid}/cgroup`).catch(() => ""))
 				.split("\n")
 				.find((line) => line.startsWith("0::"))
 				?.slice(3) ?? "";
-		if (own.some((ownGroup) => group === ownGroup || group.startsWith(`${ownGroup}/`))) continue;
-		// Linux ends every argument, the last one too, with a NUL.
+		if (own.some((ownGroup) => group === ownGroup || group.startsWith(`${ownGroup}/`))) return;
 		const argv = (await systemFile(ports, `/proc/${pid}/cmdline`).catch(() => "")).replace(/\0$/, "").split("\0");
 		const command = argv.at(-1) ?? "";
-		if (argv.at(-3) === (ports.helper ?? PATHS.helper) && argv.at(-2) === "execute" && UUID.test(command)) {
-			// Its own time: utime and stime, fields 14 and 15 of /proc/<pid>/stat (after the command name).
+		if (argv.at(-3) === helperPath && argv.at(-2) === "execute" && UUID.test(command)) {
 			const fields =
 				(await systemFile(ports, `/proc/${pid}/stat`).catch(() => "")).split(") ").at(-1)?.split(" ") ?? [];
 			const [utime, stime] = [fields[11], fields[12]].map(Number);
 			if ([utime, stime].every((value) => Number.isSafeInteger(value) && value >= 0))
 				relays.set(command, ((utime + stime) * 1000000) / CLOCK_TICKS_PER_SECOND);
-			continue;
+			return;
 		}
-		ioBytes += idleRuleProcessIoBytes(await systemFile(ports, `/proc/${pid}/io`).catch(() => ""));
-	}
+		const pidIo = idleRuleProcessIoBytes(await systemFile(ports, `/proc/${pid}/io`).catch(() => ""));
+		ioBytes += pidIo;
+	});
 	const relayed = await relayUsec(ports, bootId, relays).catch(() => 0);
 	return { cpuUsec: Math.max(0, (busy * 1000000) / CLOCK_TICKS_PER_SECOND - ownUsec - relayed), ioBytes };
 }
-/** The bytes a text takes in a JSON reply, its quotes aside. */
+
 function jsonBytes(text: string): number {
 	return Buffer.byteLength(JSON.stringify(text)) - 2;
 }
-/** The longest end of a text that takes at most `budget` bytes in a JSON reply. */
+
 function tailWithin(text: string, budget: number): string {
 	if (jsonBytes(text) <= budget) return text;
-	let low = 0,
-		high = text.length;
+	let low = 0;
+	let high = text.length;
 	while (low < high) {
 		const middle = (low + high) >> 1;
 		if (jsonBytes(text.slice(middle)) <= budget) high = middle;
 		else low = middle + 1;
 	}
+	if (low < text.length) {
+		const code = text.charCodeAt(low);
+		if (code >= 0xdc00 && code <= 0xdfff) low += 1;
+	}
 	return text.slice(low);
 }
 
-/** One look inside for the executor's pass: how each listed command stands (only the ended ones are reported, with the
- * end of their output) and the whole machine's work so far apart from its own control and the system's plumbing, from
- * which the executor sees a busy machine (the one idle rule). The clock is the boot's (uptime). */
+async function prefetchObservations(
+	ports: MachineGuestPorts,
+	commandIds: readonly string[],
+	bootId: string,
+): Promise<{
+	intents: Map<string, Intent | undefined>;
+	units: Map<string, PreFetchedUnitObservation>;
+}> {
+	const intents = new Map<string, Intent | undefined>();
+	const pendingIds: { commandId: string; unit: string; launched: boolean }[] = [];
+	await runBounded(commandIds, PROC_CONCURRENCY, async (commandId) => {
+		const intent = await readIntent(ports, commandId);
+		intents.set(commandId, intent);
+		if (!intent || intent.bootId !== bootId) return;
+		if (await readCompletion(ports, commandId)) return;
+		const paths = commandPaths(ports, commandId);
+		// WHY: Read launched before the batched systemctl show so a concurrent start cannot be misread as cancelled.
+		const launched = !!(await missing(() => lstat(paths.launched)));
+		pendingIds.push({ commandId, unit: paths.unit, launched });
+	});
+	const units = new Map<string, PreFetchedUnitObservation>();
+	if (pendingIds.length > 0) {
+		const shown = await showSystemdUnits(
+			ports,
+			pendingIds.map((item) => item.unit),
+			COMMAND_SHOW_PROPERTIES,
+		).catch(() => undefined);
+		if (shown) {
+			for (const item of pendingIds) {
+				const fields = shown.get(item.unit);
+				if (fields) units.set(item.commandId, { launched: item.launched, fields });
+			}
+		}
+	}
+	return { intents, units };
+}
+
 export async function observeMachine(commandIds: readonly string[], ports: MachineGuestPorts = {}) {
 	requireRoot(ports);
 	if (commandIds.length > 64) throw new Error("MACHINE_GUEST_OBSERVATION_INVALID");
 	const guest = await identity(ports);
+	const validatedIds = commandIds.map((commandId) => guestUuid(commandId));
+	const prefetched = await prefetchObservations(ports, validatedIds, guest.bootId);
 	const ended: { commandId: string; state: string; exitCode: number | null; outputTail: string }[] = [];
 	let tailBytes = ENDED_TAIL_BUDGET;
-	for (const commandId of commandIds) {
-		let current: CloudMachineCommandReceipt;
-		try {
-			// A read takes at least 4 bytes; below, the tail is cut to what is left of the budget as JSON writes it.
-			current = await receipt(ports, guest, guestUuid(commandId), {
-				tail: true,
-				limit: Math.max(4, Math.min(2000, tailBytes)),
-			});
-		} catch (error) {
-			// The executor lists what SQL knows; a command whose start never reached here is lost.
-			if (error instanceof Error && error.message === "MACHINE_COMMAND_UNKNOWN") {
-				ended.push({ commandId, state: "lost", exitCode: null, outputTail: "" });
-				continue;
-			}
-			throw error;
+	for (const commandId of validatedIds) {
+		const intent = prefetched.intents.get(commandId);
+		if (!intent) {
+			ended.push({ commandId, state: "lost", exitCode: null, outputTail: "" });
+			continue;
 		}
+		const current = await receipt(
+			ports,
+			guest,
+			commandId,
+			{ tail: true, limit: Math.max(4, Math.min(2000, tailBytes)) },
+			intent,
+			prefetched.units.get(commandId),
+		);
 		if (TERMINAL.has(current.state)) {
 			const outputTail = tailWithin(current.output, Math.max(0, Math.min(2000, tailBytes)));
 			tailBytes -= jsonBytes(outputTail);
@@ -762,18 +804,21 @@ export async function observeMachine(commandIds: readonly string[], ports: Machi
 	};
 }
 
-/** The machine's stop, from the executor once SQL granted it. Right before stopping, it lists what runs: this boot's
- * commands still running (at most MACHINE_GUEST_STOP_LISTED, oldest first) and whether Docker ran containers. Then the
- * commands, Docker and containerd are stopped and the disk synced. The executor tells SQL what it listed. */
 export async function stopMachineCommands(ports: MachineGuestPorts = {}) {
 	requireRoot(ports);
 	const guest = await identity(ports);
+	const candidateNames = (await readdir(roots(ports).commands).catch(() => [] as string[])).filter((name) =>
+		UUID.test(name),
+	);
+	const prefetched = await prefetchObservations(ports, candidateNames, guest.bootId);
 	const running: { commandId: string; startedAt: number }[] = [];
-	for (const name of await readdir(roots(ports).commands).catch(() => [] as string[])) {
-		if (!UUID.test(name)) continue;
-		const intent = await readIntent(ports, name).catch(() => undefined);
+	for (const name of candidateNames) {
+		const intent = prefetched.intents.get(name);
 		if (!intent || intent.bootId !== guest.bootId) continue;
-		if ((await observe(ports, name, intent, guest.bootId).catch(() => undefined))?.state !== "running") continue;
+		const status = await observe(ports, name, intent, guest.bootId, prefetched.units.get(name)).catch(
+			() => undefined,
+		);
+		if (status?.state !== "running") continue;
 		const started = await lstat(commandPaths(ports, name).intent).catch(() => undefined);
 		running.push({ commandId: name, startedAt: started?.mtimeMs ?? 0 });
 	}
@@ -781,8 +826,6 @@ export async function stopMachineCommands(ports: MachineGuestPorts = {}) {
 		.sort((a, b) => a.startedAt - b.startedAt || (a.commandId < b.commandId ? -1 : 1))
 		.slice(0, MACHINE_GUEST_STOP_LISTED)
 		.map((command) => command.commandId);
-	// A running container has a cgroup of its own: a scope under the system slice with systemd's cgroup driver, or a
-	// group under docker/ with cgroupfs.
 	const cgroups = ports.cgroupRoot ?? "/sys/fs/cgroup";
 	const containers =
 		(await systemDirectory(ports, join(cgroups, "system.slice")).catch(() => [] as string[])).some((name) =>
@@ -820,28 +863,24 @@ async function refuse(ports: MachineGuestPorts, commandId: string, code: string)
 			await handle.close();
 		}
 	} catch {
-		/* The exit status alone still reports the refusal. */
+		return;
 	}
 }
-/** Inside the command's unit: checks the retained intent and the lease, then
- * runs the command as root in a login shell and keeps its output. */
+
 export async function executeMachineCommand(commandId: string, ports: MachineGuestPorts = {}): Promise<number> {
 	let request: CloudMachineCommandRequest;
-	// As it ends, the relay says what it used of the processor itself (getrusage of itself: never its command's), for
-	// its boot, so the machine's busy measure leaves it out (relayUsec). Stopped by systemd, it says so before the
-	// signal ends it as before; only one killed outright cannot, and then at most one look's worth of its time counts.
 	let bootId: string | undefined;
-	let said = false;
-	const say = () => {
-		if (said || bootId === undefined || !UUID.test(String(commandId))) return;
-		said = true;
+	let reported = false;
+	const reportRelayUsage = () => {
+		if (reported || bootId === undefined || !UUID.test(String(commandId))) return;
+		reported = true;
 		const usage = process.cpuUsage();
 		try {
 			appendFileSync(roots(ports).relaysEnded, `${bootId} ${commandId} ${usage.user + usage.system}\n`, {
 				mode: 0o600,
 			});
 		} catch {
-			/* Its time then counts as the machine's. */
+			return;
 		}
 	};
 	try {
@@ -857,18 +896,19 @@ export async function executeMachineCommand(commandId: string, ports: MachineGue
 		const code = codingErrorCode(error);
 		process.stderr.write(`MACHINE_GUEST_COMMAND_REFUSED ${code}\n`);
 		if (UUID.test(String(commandId))) await refuse(ports, commandId, code);
-		say();
+		reportRelayUsage();
 		return MACHINE_GUEST_REFUSED_EXIT_CODE;
 	}
 	const handle = await open(
 		commandPaths(ports, commandId).log,
 		constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW,
 	);
-	const stopped = () => {
-		say();
+	// WHY: Record the relay process's own CPU before re-raising SIGTERM so observeMachine excludes relay time.
+	const onSigterm = () => {
+		reportRelayUsage();
 		process.kill(process.pid, "SIGTERM");
 	};
-	process.once("SIGTERM", stopped);
+	process.once("SIGTERM", onSigterm);
 	try {
 		const child = spawn("/bin/bash", ["-l", "-c", request.command], {
 			cwd: ports.home ?? "/root",
@@ -889,42 +929,30 @@ export async function executeMachineCommand(commandId: string, ports: MachineGue
 		return exitCode;
 	} finally {
 		await handle.close();
-		process.removeListener("SIGTERM", stopped);
-		say();
+		process.removeListener("SIGTERM", onSigterm);
+		reportRelayUsage();
 	}
 }
 
-// The company folder (F3 step 6c; deploy/first-node/RUNTIME-FOLDER-TEST-MACHINES.md "Mounts in the VM"). The
-// executor hands the boot's view {environmentId, viewId, pass} to `folder-mount` on exec stdin: never in an argument,
-// LXD config, a unit's environment or a log. The folder program reads a view only from a file, so the view goes to one
-// root-only file in /run, which is memory (refused when it is not), next to the program's state folder. One static
-// unit (deploy/machine/qorpera-machine-folder.service) runs the program at /company, where every command and container
-// sees it, and systemd starts it again whenever it exits until it exits 3 (the node closed or refused the view). The
-// newest view wins, as the platform's open supersedes the one before (the executor opens again after its restart, or
-// after the view lapsed): handing the same view again only starts the program if it was stopped; another view stops
-// it, takes its mount away and starts it on the new view with an empty state folder. One folder-mount runs at a time:
-// it holds an flock on the root-only lock file beside the view file from its look at the view held to its answer.
 export const MACHINE_FOLDER = Object.freeze({
 	root: "/run/qorpera-folder",
 	mountpoint: "/company",
 	unit: "qorpera-machine-folder.service",
-	/** On the machine's disk, the unit's --cache-dir: the program's caches outlive its starts and the machine's boots.
-	 * Commands run as root, so walls between caches would protect nothing: one for the machine. */
 	cache: FOLDER_CACHE.machine,
 });
 const FOLDER_VIEW_MAX_BYTES = 4096;
 const FOLDER_POLLS = 100;
-/** How long a folder-mount waits for one still running (its stop, start and readiness), in seconds. */
 const FOLDER_LOCK_WAIT_SECONDS = 60;
+
 interface FolderView {
 	environmentId: string;
 	viewId: string;
 	pass: string;
 }
+
 export interface MachineFolderAnswer {
 	schema: "qorpera.machine-guest-folder/v1";
 	viewId: string;
-	/** mounted: /company is the program's; closed: the node closed or refused the view; unanswered: not yet. */
 	mount: "mounted" | "closed" | "unanswered";
 }
 
@@ -940,19 +968,20 @@ function folderView(value: unknown): FolderView {
 	const { environmentId, viewId, pass } = value as FolderView;
 	return { environmentId, viewId, pass };
 }
+
 function parseFolderView(input: Buffer): FolderView {
 	let value: unknown;
 	try {
 		value = input.length <= FOLDER_VIEW_MAX_BYTES ? JSON.parse(input.toString("utf8")) : undefined;
 	} catch {
-		// The parser's message can quote the pass.
+		// WHY: JSON.parse error messages can quote fragments of the secret pass.
 		value = undefined;
 	}
 	return folderView(value);
 }
-/** Exec stdin until the executor closes it: at most maxBytes, within 15 seconds. */
+
 export function readMachineInput(input: Readable, maxBytes: number, timeoutMs = 15000): Promise<Buffer> {
-	return new Promise((resolve, reject) => {
+	return new Promise((resolveInput, rejectInput) => {
 		const chunks: Buffer[] = [];
 		let size = 0;
 		let done = false;
@@ -961,8 +990,8 @@ export function readMachineInput(input: Readable, maxBytes: number, timeoutMs = 
 			done = true;
 			clearTimeout(timer);
 			input.destroy();
-			if (error) reject(error);
-			else resolve(Buffer.concat(chunks));
+			if (error) rejectInput(error);
+			else resolveInput(Buffer.concat(chunks));
 		};
 		const timer = setTimeout(() => end(new Error("MACHINE_FOLDER_VIEW_UNREAD")), timeoutMs);
 		input
@@ -975,7 +1004,7 @@ export function readMachineInput(input: Readable, maxBytes: number, timeoutMs = 
 			.on("error", () => end(new Error("MACHINE_FOLDER_VIEW_UNREAD")));
 	});
 }
-/** The top mount a path is on, from mountinfo. */
+
 function mountOf(mountinfo: string, path: string): { mountpoint: string; fstype: string; source: string } | undefined {
 	const decode = (field: string) =>
 		field.replace(/\\([0-7]{3})/g, (_, octal: string) => String.fromCharCode(Number.parseInt(octal, 8)));
@@ -984,15 +1013,14 @@ function mountOf(mountinfo: string, path: string): { mountpoint: string; fstype:
 		const fields = line.split(" ");
 		const dash = fields.indexOf("-", 6);
 		if (dash < 0 || fields.length < dash + 3) throw new Error("MACHINE_FOLDER_MOUNTS_UNCONFIRMED");
-		const mountpoint = decode(fields[4]);
+		const mountpoint = decode(fields[4]!);
 		if (path !== mountpoint && !path.startsWith(mountpoint === "/" ? "/" : `${mountpoint}/`)) continue;
 		if (!top || mountpoint.length >= top.mountpoint.length)
-			top = { mountpoint, fstype: fields[dash + 1], source: decode(fields[dash + 2]) };
+			top = { mountpoint, fstype: fields[dash + 1]!, source: decode(fields[dash + 2]!) };
 	}
 	return top;
 }
 
-/** Whether the view held is exactly this one; a held file in any other shape is not. */
 function sameFolderView(held: unknown, view: FolderView): boolean {
 	try {
 		const known = folderView(held);
@@ -1002,19 +1030,15 @@ function sameFolderView(held: unknown, view: FolderView): boolean {
 	}
 }
 
-/** Shows the boot's newest view at /company: writes it to the folder's private
- * file in memory, then starts the program's unit and waits for the mount. */
 export async function mountMachineFolder(input: Buffer, ports: MachineGuestPorts = {}): Promise<MachineFolderAnswer> {
 	requireRoot(ports);
 	const view = parseFolderView(input);
 	await identity(ports);
-	const root = ports.folderRoot ?? MACHINE_FOLDER.root,
-		mountpoint = ports.folderMountpoint ?? MACHINE_FOLDER.mountpoint;
+	const root = ports.folderRoot ?? MACHINE_FOLDER.root;
+	const mountpoint = ports.folderMountpoint ?? MACHINE_FOLDER.mountpoint;
 	const mountinfo = ports.readMountinfo ?? (() => readFile("/proc/self/mountinfo", "utf8"));
 	if (mountOf(await mountinfo(), root)?.fstype !== "tmpfs") throw new Error("MACHINE_FOLDER_NOT_IN_MEMORY");
 	await mkdir(root, { recursive: true, mode: 0o700 });
-	// One folder-mount at a time, from its look at the view held to the mount's readiness: a retry or an executor
-	// restart can overlap one still running, whose look would find no view held and empty the live state folder.
 	const lock = await open(join(root, "lock"), constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
 	try {
 		if (!(await lockOpenFile(lock.fd, ports.folderLockWaitSeconds ?? FOLDER_LOCK_WAIT_SECONDS)))
@@ -1025,27 +1049,22 @@ export async function mountMachineFolder(input: Buffer, ports: MachineGuestPorts
 	}
 }
 
-/** Takes the folder's lock: util-linux flock locks the open file it shares with
- * the helper, so the lock outlives flock and goes when the helper closes the
- * file or dies. False when another holds it past the wait. */
 function lockOpenFile(fd: number, waitSeconds: number): Promise<boolean> {
-	return new Promise((done, fail) => {
-		// The open file is the child's fd 3; flock exits 75 when the wait runs out.
+	return new Promise((done, failLock) => {
 		const args = ["--exclusive", "--wait", String(waitSeconds), "--conflict-exit-code", "75", "3"];
 		const child = spawn("/usr/bin/flock", args, {
 			env: { PATH: "/usr/bin:/bin", LANG: "C.UTF-8" },
 			stdio: ["ignore", "ignore", "ignore", fd],
 		});
-		child.once("error", () => fail(new Error("MACHINE_FOLDER_LOCK_FAILED")));
+		child.once("error", () => failLock(new Error("MACHINE_FOLDER_LOCK_FAILED")));
 		child.once("exit", (code) => {
 			if (code === 0) done(true);
 			else if (code === 75) done(false);
-			else fail(new Error("MACHINE_FOLDER_LOCK_FAILED"));
+			else failLock(new Error("MACHINE_FOLDER_LOCK_FAILED"));
 		});
 	});
 }
 
-/** The folder-mount sequence, under the folder's lock. */
 async function showFolderView(
 	view: FolderView,
 	ports: MachineGuestPorts,
@@ -1053,11 +1072,9 @@ async function showFolderView(
 	mountpoint: string,
 	mountinfo: () => Promise<string>,
 ): Promise<MachineFolderAnswer> {
-	const file = join(root, "view.json"),
-		state = join(root, "state");
+	const file = join(root, "view.json");
+	const state = join(root, "state");
 	const run = ports.system ?? system;
-	// The program mounts directly as root, so the kernel lists it as `fuse qorpera-company` (#1007's mountinfo, Q3's
-	// run); `fuse.qorpera` is a mount made through fusermount. The source names the program either way.
 	const programMounted = async () => {
 		const top = mountOf(await mountinfo(), mountpoint);
 		return (
@@ -1067,48 +1084,32 @@ async function showFolderView(
 		);
 	};
 	const unitState = async (): Promise<Record<string, string>> =>
-		Object.fromEntries(
-			(
-				await run("/usr/bin/systemctl", [
-					"show",
-					MACHINE_FOLDER.unit,
-					"--property=ActiveState,Result,ExecMainCode,ExecMainStatus",
-				])
-			)
-				.trim()
-				.split("\n")
-				.map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]),
+		parseSystemctlBlock(
+			await run("/usr/bin/systemctl", [
+				"show",
+				MACHINE_FOLDER.unit,
+				"--property=ActiveState,Result,ExecMainCode,ExecMainStatus",
+			]),
 		);
 	const held = await missing(() => readJson(file, FOLDER_VIEW_MAX_BYTES));
 	if (held === undefined || !sameFolderView(held, view)) {
 		if (held !== undefined) {
-			// The newest view wins: the program of the view before stops, and its mount goes with it (ExecStopPost). A
-			// program that exited 3 stays failed; reset, it starts again. Only a failed unit: systemd may unload a
-			// stopped one, and resetting a unit not loaded fails.
 			await run("/usr/bin/systemctl", ["stop", MACHINE_FOLDER.unit]);
 			if ((await unitState()).ActiveState === "failed")
 				await run("/usr/bin/systemctl", ["reset-failed", MACHINE_FOLDER.unit]);
 			if (await programMounted()) throw new Error("MACHINE_FOLDER_STILL_MOUNTED");
 		}
-		// The program's version map and read log start only in an empty state folder: a view before's never carry (SQL
-		// carries the read set).
 		await rm(state, { recursive: true, force: true });
 		await mkdir(state, { mode: 0o700 });
 		await writeJson(file, view, 0o600);
 	}
 	await mkdir(mountpoint, { recursive: true, mode: 0o755 });
-	// The image made it; it is made again if it went. The program refuses a cache folder it does not find root's and
-	// closed, and makes none of it itself.
 	await ensureFolderCacheDir(ports.folderCache ?? MACHINE_FOLDER.cache);
 	await run("/usr/bin/systemctl", ["start", MACHINE_FOLDER.unit]);
-	// The unit is up once the program runs (Type=exec); the mount comes after the node accepts the view.
 	for (let poll = 0; ; poll += 1) {
 		const fields = await unitState();
-		// Mounted only while the unit runs the program and its mount is on top of /company: starting a unit already
-		// active does nothing, and a mount without its program serves nothing.
 		if (fields.ActiveState === "active" && (await programMounted()))
 			return { schema: "qorpera.machine-guest-folder/v1", viewId: view.viewId, mount: "mounted" };
-		// Exit 3: the node closed or refused the view, and systemd does not start the program again.
 		if (
 			fields.ActiveState === "failed" &&
 			fields.Result === "exit-code" &&
@@ -1131,9 +1132,17 @@ export const MACHINE_APP_RESTART_POLICY = Object.freeze({
 	startLimitBurst: 5,
 	startLimitIntervalSec: 60,
 });
-const APP_SLUG = /^[a-z0-9][a-z0-9-]{1,46}[a-z0-9]$/;
-const APP_SCH = "qorpera.machine-app-";
-const APP_ERR = "MACHINE_APP_";
+const APP_SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{1,46}[a-z0-9]$/;
+const APP_SCHEMA_PREFIX = "qorpera.machine-app-";
+const APP_ERROR_PREFIX = "MACHINE_APP_";
+const APP_LINE_MAX_BYTES = 8192;
+const APP_STDERR_TAIL_LINE_MAX_BYTES = 4096;
+const APP_STDERR_TAIL_MAX_BYTES = 32768;
+const APP_RING_PERSIST_BYTES = 65_536;
+const APP_RING_PERSIST_INTERVAL_MS = 250;
+const APP_RING_HIGH_WATER_BYTES = 262_144;
+const APP_RING_LOW_WATER_BYTES = 65_536;
+const APP_LOG_SCAN_CHUNK_BYTES = 65_536;
 
 export interface MachineAppSpec {
 	readonly slug: string;
@@ -1143,12 +1152,14 @@ export interface MachineAppSpec {
 	readonly cwd?: string;
 	readonly env?: Readonly<Record<string, string>>;
 }
+
 export interface MachineAppLogEntry {
 	readonly ts: string;
 	readonly seq: number;
 	readonly stream: "stdout" | "stderr";
 	readonly line: string;
 }
+
 export interface MachineAppCrashSummary {
 	readonly schema: "qorpera.machine-app-crash/v1";
 	readonly slug: string;
@@ -1160,12 +1171,14 @@ export interface MachineAppCrashSummary {
 	readonly restartCount: number;
 	readonly stderrTail: readonly string[];
 }
+
 export interface MachineAppLogsQuery {
 	readonly grep?: string;
 	readonly tail?: number;
 	readonly stream?: "stdout" | "stderr" | "all";
 	readonly since?: string;
 }
+
 export interface MachineAppLogsAnswer {
 	readonly schema: "qorpera.machine-app-logs/v1";
 	readonly slug: string;
@@ -1174,6 +1187,7 @@ export interface MachineAppLogsAnswer {
 	readonly truncated: boolean;
 	readonly crashSummary: MachineAppCrashSummary | null;
 }
+
 export interface MachineAppHealthAnswer {
 	readonly schema: "qorpera.machine-app-health/v1";
 	readonly slug: string;
@@ -1187,6 +1201,7 @@ export interface MachineAppHealthAnswer {
 	readonly lastLatencyMs: number | null;
 	readonly crashSummary: MachineAppCrashSummary | null;
 }
+
 export interface MachineAppReloadAnswer {
 	readonly schema: "qorpera.machine-app-reload/v1";
 	readonly slug: string;
@@ -1196,57 +1211,112 @@ export interface MachineAppReloadAnswer {
 	readonly restarted: boolean;
 }
 
-const isPort = (v: unknown): v is number => Number.isInteger(v) && (v as number) > 0 && (v as number) < 65536;
-const isHp = (v: unknown): v is string =>
-	typeof v === "string" && (!v || (v[0] === "/" && v.length <= 256 && !/[\x00-\x1f\x7f\s]/.test(v)));
-const optJ = (f: string, n = 4096) => missing(() => readJson(f, n)).catch(() => undefined);
-const ctl = (p: MachineGuestPorts, a: readonly string[]) => (p.system ?? system)("/usr/bin/systemctl", a);
-const fail = (c: string): never => {
-	throw new Error(`${APP_ERR}${c}`);
-};
-const appP = (p: MachineGuestPorts, s: unknown) => {
-	if (typeof s !== "string" || !APP_SLUG.test(s)) fail("SLUG_INVALID");
-	const d = join(roots(p).apps, s as string);
-	const l = join(d, "logs");
-	return {
-		s: s as string,
-		l,
-		r: join(l, "ring.json"),
-		sp: join(d, "spec.json"),
-		st: join(d, "state.json"),
-		cr: join(d, "crash.json"),
-		u: `qorpera-machine-app-${s}.service`,
-		g: (i: number) => join(l, `segment-${i}.ndjson`),
-	};
-};
-async function authApp(p: MachineGuestPorts, lease = false) {
-	requireRoot(p);
-	const g = await identity(p);
-	if (lease && !(await leaseLive(p))) throw new Error("MACHINE_GUEST_LEASE_UNAVAILABLE");
-	return g;
+interface MachineAppRingMetadata {
+	schema: string;
+	segments: number;
+	segmentBytes: number;
+	activeSegment: number;
+	bytesInActive: number;
+	nextSeq: number;
 }
-function parseSpec(v: unknown): MachineAppSpec {
-	const r = (v && typeof v === "object" && !Array.isArray(v) ? v : fail("SPEC_INVALID")) as Record<string, unknown>;
-	const { slug, command, port, healthPath = "", cwd, env } = r;
-	const bad =
+
+function isPort(value: unknown): value is number {
+	return Number.isInteger(value) && (value as number) > 0 && (value as number) < 65536;
+}
+
+function isHealthPath(value: unknown): value is string {
+	return (
+		typeof value === "string" &&
+		(!value || (value[0] === "/" && value.length <= 256 && !/[\x00-\x1f\x7f\s]/.test(value)))
+	);
+}
+
+function readOptionalJson(filePath: string, maxBytes = 4096): Promise<unknown> {
+	return missing(() => readJson(filePath, maxBytes)).catch(() => undefined);
+}
+
+function systemctl(ports: MachineGuestPorts, args: readonly string[]): Promise<string> {
+	return (ports.system ?? system)("/usr/bin/systemctl", args);
+}
+
+function failApp(code: string): never {
+	throw new Error(`${APP_ERROR_PREFIX}${code}`);
+}
+
+function truncateUtf8(raw: string, maxBytes: number): { text: string; truncated: boolean } {
+	if (Buffer.byteLength(raw) <= maxBytes) return { text: raw, truncated: false };
+	const buffer = Buffer.from(raw, "utf8");
+	let end = maxBytes;
+	while (end > 0 && (buffer[end]! & 0xc0) === 0x80) end -= 1;
+	return { text: buffer.subarray(0, end).toString("utf8"), truncated: true };
+}
+
+function truncateUtf8WithEllipsis(raw: string, maxBytes: number): string {
+	const result = truncateUtf8(raw, maxBytes);
+	return result.truncated ? `${result.text}...` : result.text;
+}
+
+async function writeAllToHandle(handle: FileHandle, data: Buffer): Promise<void> {
+	let offset = 0;
+	while (offset < data.length) {
+		const written = await handle.write(data, offset, data.length - offset);
+		if (!written.bytesWritten) throw new Error("MACHINE_APP_LOG_WRITE_FAILED");
+		offset += written.bytesWritten;
+	}
+}
+
+function appPaths(ports: MachineGuestPorts, slugInput: unknown) {
+	if (typeof slugInput !== "string" || !APP_SLUG_PATTERN.test(slugInput)) failApp("SLUG_INVALID");
+	const slug = slugInput;
+	const directory = join(roots(ports).apps, slug);
+	const logsDir = join(directory, "logs");
+	return {
+		slug,
+		logsDir,
+		ring: join(logsDir, "ring.json"),
+		spec: join(directory, "spec.json"),
+		state: join(directory, "state.json"),
+		crash: join(directory, "crash.json"),
+		unit: `qorpera-machine-app-${slug}.service`,
+		segment: (index: number) => join(logsDir, `segment-${index}.ndjson`),
+	};
+}
+
+async function authorizeApp(ports: MachineGuestPorts, requireLease = false): Promise<Identity> {
+	requireRoot(ports);
+	const guest = await identity(ports);
+	if (requireLease && !(await leaseLive(ports))) throw new Error("MACHINE_GUEST_LEASE_UNAVAILABLE");
+	return guest;
+}
+
+function parseAppSpec(value: unknown): MachineAppSpec {
+	const raw = (
+		value && typeof value === "object" && !Array.isArray(value) ? value : failApp("SPEC_INVALID")
+	) as Record<string, unknown>;
+	const { slug, command, port, healthPath = "", cwd, env } = raw;
+	const invalid =
 		typeof slug !== "string" ||
-		!APP_SLUG.test(slug) ||
+		!APP_SLUG_PATTERN.test(slug) ||
 		typeof command !== "string" ||
 		!command.trim() ||
 		command.includes("\0") ||
 		Buffer.byteLength(command) > 16384 ||
 		Buffer.byteLength(JSON.stringify(command)) > 32768 ||
 		!isPort(port) ||
-		!isHp(healthPath) ||
+		!isHealthPath(healthPath) ||
 		(cwd != null && (typeof cwd !== "string" || cwd[0] !== "/" || cwd.length > 512 || /[\0\r\n]/.test(cwd))) ||
 		(env != null &&
 			(typeof env !== "object" ||
 				Array.isArray(env) ||
 				Object.keys(env).length > 128 ||
 				Object.entries(env).some(
-					([k, x]) => !/^[A-Za-z_]\w{0,127}$/.test(k) || typeof x !== "string" || x.length > 4096 || /\0/.test(x),
+					([key, envValue]) =>
+						!/^[A-Za-z_]\w{0,127}$/.test(key) ||
+						typeof envValue !== "string" ||
+						envValue.length > 4096 ||
+						/\0/.test(envValue),
 				)));
-	if (bad) fail("SPEC_INVALID");
+	if (invalid) failApp("SPEC_INVALID");
 	return {
 		slug: slug as string,
 		command: command as string,
@@ -1258,22 +1328,27 @@ function parseSpec(v: unknown): MachineAppSpec {
 }
 
 export class MachineAppRingLogger {
-	readonly #p: ReturnType<typeof appP>;
-	readonly #m: {
-		schema: string;
-		segments: number;
-		segmentBytes: number;
-		activeSegment: number;
-		bytesInActive: number;
-		nextSeq: number;
-	};
-	readonly #e: string[] = [];
-	#eb = 0;
-	#q = Promise.resolve();
+	readonly #paths: ReturnType<typeof appPaths>;
+	readonly #meta: MachineAppRingMetadata;
+	readonly #stderrTail: string[] = [];
+	#stderrTailBytes = 0;
+	#pending: Buffer[] = [];
+	#pendingBytes = 0;
+	#handle: FileHandle | null = null;
+	#handleSegment: number | null = null;
+	#dirtySegment = false;
+	#dirtyMeta = false;
+	#bytesSincePersist = 0;
+	#lastPersistAt = performance.now();
+	#persistTimer: ReturnType<typeof setTimeout> | null = null;
+	#persistRequested: "none" | "periodic" | "flush" = "none";
+	#worker: Promise<void> | null = null;
+	#drainListeners: (() => void)[] = [];
+
 	constructor(slug: string, ports: MachineGuestPorts = {}) {
-		this.#p = appP(ports, slug);
-		this.#m = {
-			schema: `${APP_SCH}ring/v1`,
+		this.#paths = appPaths(ports, slug);
+		this.#meta = {
+			schema: `${APP_SCHEMA_PREFIX}ring/v1`,
 			segments: Math.max(2, Math.min(16, ports.appLogSegments ?? MACHINE_APP_LOG_SEGMENTS)),
 			segmentBytes: Math.max(256, ports.appLogSegmentBytes ?? MACHINE_APP_LOG_SEGMENT_BYTES),
 			activeSegment: 0,
@@ -1281,109 +1356,278 @@ export class MachineAppRingLogger {
 			nextSeq: 1,
 		};
 	}
-	async init() {
-		await mkdir(this.#p.l, { recursive: true, mode: 0o700 });
-		const m = this.#m;
-		const c = (await optJ(this.#p.r)) as Record<string, unknown> | undefined;
-		if (c?.schema === m.schema && Number.isSafeInteger(c.nextSeq))
-			Object.assign(m, {
-				activeSegment: Math.max(0, Number(c.activeSegment) || 0) % m.segments,
-				bytesInActive: Math.max(0, Number(c.bytesInActive) || 0),
-				nextSeq: Math.max(1, Number(c.nextSeq)),
-			});
-		else await writeJson(this.#p.r, m, 0o600);
+
+	get backpressured(): boolean {
+		return this.#pendingBytes >= APP_RING_HIGH_WATER_BYTES;
 	}
-	write(stream: "stdout" | "stderr", raw: string) {
-		const line = Buffer.byteLength(raw) > 8192 ? `${Buffer.from(raw).subarray(0, 8192).toString("utf8")}...` : raw;
+
+	onDrain(listener: () => void): void {
+		if (this.#pendingBytes <= APP_RING_LOW_WATER_BYTES) {
+			listener();
+			return;
+		}
+		this.#drainListeners.push(listener);
+	}
+
+	async init(): Promise<void> {
+		await mkdir(this.#paths.logsDir, { recursive: true, mode: 0o700 });
+		const meta = this.#meta;
+		const stored = (await readOptionalJson(this.#paths.ring)) as Record<string, unknown> | undefined;
+		if (stored?.schema === meta.schema && Number.isSafeInteger(stored.nextSeq)) {
+			meta.activeSegment = Math.max(0, Number(stored.activeSegment) || 0) % meta.segments;
+			meta.bytesInActive = Math.max(0, Number(stored.bytesInActive) || 0);
+			meta.nextSeq = Math.max(1, Number(stored.nextSeq));
+		} else {
+			await writeJson(this.#paths.ring, meta, 0o600);
+		}
+		this.#lastPersistAt = performance.now();
+	}
+
+	write(stream: "stdout" | "stderr", raw: string): Promise<void> {
+		const line = truncateUtf8WithEllipsis(raw, APP_LINE_MAX_BYTES);
 		if (stream === "stderr") {
-			const tl =
-				Buffer.byteLength(line) > 4096 ? `${Buffer.from(line).subarray(0, 4096).toString("utf8")}...` : line;
-			this.#e.push(tl);
-			this.#eb += Buffer.byteLength(tl);
-			while (this.#e.length > MACHINE_APP_CRASH_STDERR_LINES || this.#eb > 32768) {
-				const drop = this.#e.shift();
-				if (drop !== undefined) this.#eb -= Buffer.byteLength(drop);
+			const tailLine = truncateUtf8WithEllipsis(line, APP_STDERR_TAIL_LINE_MAX_BYTES);
+			this.#stderrTail.push(tailLine);
+			this.#stderrTailBytes += Buffer.byteLength(tailLine);
+			while (
+				this.#stderrTail.length > MACHINE_APP_CRASH_STDERR_LINES ||
+				this.#stderrTailBytes > APP_STDERR_TAIL_MAX_BYTES
+			) {
+				const dropped = this.#stderrTail.shift();
+				if (dropped !== undefined) this.#stderrTailBytes -= Buffer.byteLength(dropped);
 			}
 		}
-		const m = this.#m;
-		const enc = `${JSON.stringify({ ts: new Date().toISOString(), seq: m.nextSeq++, stream, line })}\n`;
-		const len = Buffer.byteLength(enc);
-		this.#q = this.#q
-			.then(async () => {
-				const rot = m.bytesInActive > 0 && m.bytesInActive + len > m.segmentBytes;
-				if (rot) Object.assign(m, { activeSegment: (m.activeSegment + 1) % m.segments, bytesInActive: 0 });
-				const c = constants;
-				const f = await open(
-					this.#p.g(m.activeSegment),
-					c.O_WRONLY | c.O_CREAT | c.O_NOFOLLOW | (rot ? c.O_TRUNC : c.O_APPEND),
-					0o600,
-				);
-				try {
-					await f.writeFile(enc, "utf8");
-				} finally {
-					await f.close();
-				}
-				m.bytesInActive += len;
-				await writeJson(this.#p.r, m, 0o600);
-			})
-			.catch(() => undefined);
-		return this.#q;
+		const encoded = Buffer.from(
+			`${JSON.stringify({ ts: new Date().toISOString(), seq: this.#meta.nextSeq++, stream, line })}\n`,
+			"utf8",
+		);
+		this.#pending.push(encoded);
+		this.#pendingBytes += encoded.length;
+		return this.#ensureWorker();
 	}
-	flush() {
-		return this.#q;
+
+	#hasPendingWork(): boolean {
+		return this.#pending.length > 0 || this.#persistRequested !== "none" || this.#worker !== null;
 	}
+
+	async flush(): Promise<void> {
+		this.#clearPersistTimer();
+		this.#persistRequested = "flush";
+		while (this.#hasPendingWork()) {
+			await this.#ensureWorker();
+		}
+	}
+
 	stderrTail(): readonly string[] {
-		return [...this.#e];
+		return [...this.#stderrTail];
+	}
+
+	#notifyDrain(): void {
+		if (this.#pendingBytes > APP_RING_LOW_WATER_BYTES || this.#drainListeners.length === 0) return;
+		const listeners = this.#drainListeners;
+		this.#drainListeners = [];
+		for (const listener of listeners) listener();
+	}
+
+	#clearPersistTimer(): void {
+		if (this.#persistTimer !== null) {
+			clearTimeout(this.#persistTimer);
+			this.#persistTimer = null;
+		}
+	}
+
+	#armPersistTimer(): void {
+		if (this.#persistTimer !== null || !this.#dirtyMeta) return;
+		this.#persistTimer = setTimeout(() => {
+			this.#persistTimer = null;
+			if (this.#persistRequested === "none") this.#persistRequested = "periodic";
+			void this.#ensureWorker();
+		}, APP_RING_PERSIST_INTERVAL_MS);
+		this.#persistTimer.unref();
+	}
+
+	#ensureWorker(): Promise<void> {
+		if (this.#worker === null) {
+			this.#worker = this.#runWorker().finally(() => {
+				this.#worker = null;
+				if (this.#pending.length > 0 || this.#persistRequested !== "none") {
+					void this.#ensureWorker();
+				}
+			});
+		}
+		return this.#worker;
+	}
+
+	async #closeHandle(): Promise<void> {
+		const handle = this.#handle;
+		this.#handle = null;
+		this.#handleSegment = null;
+		if (handle !== null) await handle.close().catch(() => undefined);
+	}
+
+	async #openActiveHandle(truncate: boolean): Promise<FileHandle> {
+		const segment = this.#meta.activeSegment;
+		if (!truncate && this.#handle !== null && this.#handleSegment === segment) return this.#handle;
+		await this.#closeHandle();
+		const flags =
+			constants.O_WRONLY |
+			constants.O_CREAT |
+			constants.O_NOFOLLOW |
+			(truncate ? constants.O_TRUNC : constants.O_APPEND);
+		const handle = await open(this.#paths.segment(segment), flags, 0o600);
+		this.#handle = handle;
+		this.#handleSegment = segment;
+		return handle;
+	}
+
+	async #writeBatch(batch: Buffer[]): Promise<void> {
+		const meta = this.#meta;
+		let rotated = false;
+		let segmentChunks: Buffer[] = [];
+		let segmentChunkBytes = 0;
+
+		const flushSegmentChunks = async (truncateCurrent: boolean): Promise<void> => {
+			if (segmentChunks.length === 0) return;
+			const handle = await this.#openActiveHandle(truncateCurrent);
+			const payload =
+				segmentChunks.length === 1 ? segmentChunks[0]! : Buffer.concat(segmentChunks, segmentChunkBytes);
+			await writeAllToHandle(handle, payload);
+			meta.bytesInActive += segmentChunkBytes;
+			this.#bytesSincePersist += segmentChunkBytes;
+			this.#dirtySegment = true;
+			this.#dirtyMeta = true;
+			segmentChunks = [];
+			segmentChunkBytes = 0;
+		};
+
+		let needsTruncate = false;
+		try {
+			for (const entry of batch) {
+				const projectedBytes = meta.bytesInActive + segmentChunkBytes;
+				if (projectedBytes > 0 && projectedBytes + entry.length > meta.segmentBytes) {
+					await flushSegmentChunks(needsTruncate);
+					if (this.#dirtySegment && this.#handle !== null) {
+						await this.#handle.datasync();
+						this.#dirtySegment = false;
+					}
+					await this.#closeHandle();
+					meta.activeSegment = (meta.activeSegment + 1) % meta.segments;
+					meta.bytesInActive = 0;
+					needsTruncate = true;
+					rotated = true;
+				}
+				segmentChunks.push(entry);
+				segmentChunkBytes += entry.length;
+			}
+			await flushSegmentChunks(needsTruncate);
+			const dueByBytes = this.#bytesSincePersist >= APP_RING_PERSIST_BYTES;
+			const dueByTime = performance.now() - this.#lastPersistAt >= APP_RING_PERSIST_INTERVAL_MS;
+			if (rotated || dueByBytes || dueByTime) {
+				await this.#persistState(false);
+			} else if (this.#dirtyMeta) {
+				this.#armPersistTimer();
+			}
+		} catch {
+			await this.#closeHandle();
+		}
+	}
+
+	async #persistState(closing: boolean): Promise<void> {
+		try {
+			if (this.#dirtySegment && this.#handle !== null) {
+				if (closing) await this.#handle.sync();
+				else await this.#handle.datasync();
+				this.#dirtySegment = false;
+			}
+			if (this.#dirtyMeta) {
+				await writeJson(this.#paths.ring, this.#meta, 0o600);
+				this.#dirtyMeta = false;
+				this.#bytesSincePersist = 0;
+				this.#lastPersistAt = performance.now();
+			}
+		} catch {
+			await this.#closeHandle();
+		} finally {
+			if (closing) {
+				this.#clearPersistTimer();
+				await this.#closeHandle();
+			}
+		}
+	}
+
+	async #runWorker(): Promise<void> {
+		while (this.#pending.length > 0 || this.#persistRequested !== "none") {
+			if (this.#pending.length > 0) {
+				const batch = this.#pending;
+				this.#pending = [];
+				this.#pendingBytes = 0;
+				this.#notifyDrain();
+				await this.#writeBatch(batch);
+			}
+			const requested = this.#persistRequested;
+			if (requested !== "none") {
+				this.#persistRequested = "none";
+				await this.#persistState(requested === "flush");
+			}
+		}
 	}
 }
 
-export const parseCgroupOomKills = (t: string) => Math.max(0, Number(/^oom_kill\s+(\d+)$/m.exec(t)?.[1] ?? 0) || 0);
-const readCrash = async (p: MachineGuestPorts, s: string) => {
-	const v = (await optJ(appP(p, s).cr, 65536)) as Record<string, unknown> | undefined;
-	return v?.schema === `${APP_SCH}crash/v1` ? (v as unknown as MachineAppCrashSummary) : null;
-};
-function probeApp(port: number, hp: string): Promise<{ healthy: boolean; status: number; latencyMs: number }> {
-	const t0 = Date.now();
+export const parseCgroupOomKills = (text: string): number =>
+	Math.max(0, Number(/^oom_kill\s+(\d+)$/m.exec(text)?.[1] ?? 0) || 0);
+
+async function readCrash(ports: MachineGuestPorts, slug: string): Promise<MachineAppCrashSummary | null> {
+	const value = (await readOptionalJson(appPaths(ports, slug).crash, 65536)) as Record<string, unknown> | undefined;
+	return value?.schema === `${APP_SCHEMA_PREFIX}crash/v1` ? (value as unknown as MachineAppCrashSummary) : null;
+}
+
+function probeApp(port: number, healthPath: string): Promise<{ healthy: boolean; status: number; latencyMs: number }> {
+	const startedAt = Date.now();
 	return new Promise((done) => {
-		let ok = false;
-		const end = (healthy: boolean, status: number) => {
-			if (!ok) {
-				ok = true;
-				done({ healthy, status, latencyMs: Math.max(0, Date.now() - t0) });
-			}
+		let settled = false;
+		const finish = (healthy: boolean, status: number) => {
+			if (settled) return;
+			settled = true;
+			done({ healthy, status, latencyMs: Math.max(0, Date.now() - startedAt) });
 		};
-		if (hp?.startsWith("/")) {
-			const r = httpRequest({ host: "127.0.0.1", port, path: hp, agent: false, timeout: 3000 }, (res) => {
-				res.resume();
-				const c = res.statusCode ?? 0;
-				end(c >= 200 && c < 400, c);
-			});
-			r.on("timeout", () => {
-				r.destroy();
-				end(false, 0);
-			})
-				.on("error", () => end(false, 0))
+		if (healthPath?.startsWith("/")) {
+			const request = httpRequest(
+				{ host: "127.0.0.1", port, path: healthPath, agent: false, timeout: 3000 },
+				(res) => {
+					res.resume();
+					const statusCode = res.statusCode ?? 0;
+					finish(statusCode >= 200 && statusCode < 400, statusCode);
+				},
+			);
+			request
+				.on("timeout", () => {
+					request.destroy();
+					finish(false, 0);
+				})
+				.on("error", () => finish(false, 0))
 				.end();
 			return;
 		}
-		const s = tcpConnect({ host: "127.0.0.1", port }).setTimeout(3000);
-		const fin = (h: boolean) => {
-			s.destroy();
-			end(h, h ? 200 : 0);
+		const socket = tcpConnect({ host: "127.0.0.1", port }).setTimeout(3000);
+		const closeSocket = (healthy: boolean) => {
+			socket.destroy();
+			finish(healthy, healthy ? 200 : 0);
 		};
-		s.once("connect", () => fin(true))
-			.once("timeout", () => fin(false))
-			.once("error", () => fin(false));
+		socket
+			.once("connect", () => closeSocket(true))
+			.once("timeout", () => closeSocket(false))
+			.once("error", () => closeSocket(false));
 	});
 }
 
 export async function startMachineApp(specInput: unknown, ports: MachineGuestPorts = {}) {
-	const g = await authApp(ports, true);
-	const spec = parseSpec(specInput);
-	const p = appP(ports, spec.slug);
-	await mkdir(p.l, { recursive: true, mode: 0o700 });
-	await writeJson(p.sp, spec, 0o600);
-	for (const op of ["stop", "reset-failed"]) await ctl(ports, [op, p.u]).catch(() => undefined);
+	const guest = await authorizeApp(ports, true);
+	const spec = parseAppSpec(specInput);
+	const paths = appPaths(ports, spec.slug);
+	await mkdir(paths.logsDir, { recursive: true, mode: 0o700 });
+	await Promise.all([rm(paths.crash, { force: true }), rm(paths.state, { force: true })]);
+	await writeJson(paths.spec, spec, 0o600);
+	for (const op of ["stop", "reset-failed"]) await systemctl(ports, [op, paths.unit]).catch(() => undefined);
 	const { restart, restartSec, startLimitBurst, startLimitIntervalSec } = MACHINE_APP_RESTART_POLICY;
 	const props = [
 		`Slice=${PATHS.slice}`,
@@ -1399,8 +1643,8 @@ export async function startMachineApp(specInput: unknown, ports: MachineGuestPor
 	];
 	await (ports.system ?? system)("/usr/bin/systemd-run", [
 		"--quiet",
-		`--unit=${p.u}`,
-		...props.map((x) => `--property=${x}`),
+		`--unit=${paths.unit}`,
+		...props.map((prop) => `--property=${prop}`),
 		"/usr/bin/env",
 		"-i",
 		`PATH=${COMMAND_ENV.PATH}`,
@@ -1410,14 +1654,83 @@ export async function startMachineApp(specInput: unknown, ports: MachineGuestPor
 		"app-execute",
 		spec.slug,
 	]);
-	return { schema: `${APP_SCH}started/v1`, machineId: g.machineId, slug: spec.slug, unit: p.u, port: spec.port };
+	return {
+		schema: `${APP_SCHEMA_PREFIX}started/v1`,
+		machineId: guest.machineId,
+		slug: spec.slug,
+		unit: paths.unit,
+		port: spec.port,
+	};
+}
+
+function attachAppOutputStream(streamName: "stdout" | "stderr", readable: Readable, ring: MachineAppRingLogger): void {
+	let partial = "";
+	let partialBytes = 0;
+	let discardingLine = false;
+	let paused = false;
+
+	const emitLine = (line: string): void => {
+		void ring.write(streamName, line);
+		if (!paused && ring.backpressured) {
+			paused = true;
+			readable.pause();
+			ring.onDrain(() => {
+				paused = false;
+				readable.resume();
+			});
+		}
+	};
+
+	const appendPartial = (segment: string): void => {
+		if (discardingLine || segment.length === 0) return;
+		const segmentBytes = Buffer.byteLength(segment);
+		if (partialBytes + segmentBytes <= APP_LINE_MAX_BYTES) {
+			partial += segment;
+			partialBytes += segmentBytes;
+			return;
+		}
+		const remaining = APP_LINE_MAX_BYTES - partialBytes;
+		if (remaining > 0) {
+			partial += truncateUtf8(segment, remaining).text;
+			partialBytes = APP_LINE_MAX_BYTES;
+		}
+		discardingLine = true;
+	};
+
+	readable
+		.setEncoding("utf8")
+		.on("data", (chunk: string) => {
+			let start = 0;
+			for (;;) {
+				const newline = chunk.indexOf("\n", start);
+				if (newline === -1) {
+					appendPartial(chunk.slice(start));
+					break;
+				}
+				const end = newline > start && chunk.charCodeAt(newline - 1) === 0x0d ? newline - 1 : newline;
+				appendPartial(chunk.slice(start, end));
+				emitLine(discardingLine ? `${partial}...` : partial);
+				partial = "";
+				partialBytes = 0;
+				discardingLine = false;
+				start = newline + 1;
+			}
+		})
+		.on("end", () => {
+			if (partial.length > 0 || discardingLine) {
+				emitLine(discardingLine ? `${partial}...` : partial);
+				partial = "";
+				partialBytes = 0;
+				discardingLine = false;
+			}
+		});
 }
 
 export async function executeMachineApp(slug: string, ports: MachineGuestPorts = {}): Promise<number> {
-	await authApp(ports);
+	await authorizeApp(ports);
 	if (!(await leaseLive(ports))) return MACHINE_GUEST_REFUSED_EXIT_CODE;
-	const p = appP(ports, slug);
-	const spec = parseSpec(await readJson(p.sp, 65536));
+	const paths = appPaths(ports, slug);
+	const spec = parseAppSpec(await readJson(paths.spec, 65536));
 	const ring = new MachineAppRingLogger(spec.slug, ports);
 	await ring.init();
 	const child = spawn("/bin/bash", ["-l", "-c", spec.command], {
@@ -1430,58 +1743,46 @@ export async function executeMachineApp(slug: string, ports: MachineGuestPorts =
 		},
 		stdio: ["ignore", "pipe", "pipe"],
 	});
-	for (const [st, r] of [
-		["stdout", child.stdout],
-		["stderr", child.stderr],
-	] as const) {
-		let b = "";
-		r.setEncoding("utf8")
-			.on("data", (c: string) => {
-				const ls = (b + c).split(/\r?\n/);
-				b = ls.pop() ?? "";
-				for (const l of ls) void ring.write(st, l);
-			})
-			.on("end", () => {
-				if (b) void ring.write(st, b);
-			});
-	}
+	attachAppOutputStream("stdout", child.stdout, ring);
+	attachAppOutputStream("stderr", child.stderr, ring);
 	const onTerm = () => child.kill("SIGTERM");
 	process.once("SIGTERM", onTerm);
-	const out = await new Promise<{ exitCode: number | null; signal: string | null }>((d) => {
+	const exitOutcome = await new Promise<{ exitCode: number | null; signal: string | null }>((done) => {
 		child
-			.once("error", () => d({ exitCode: 127, signal: null }))
-			.once("close", (exitCode, signal) => d({ exitCode, signal }));
+			.once("error", () => done({ exitCode: 127, signal: null }))
+			.once("close", (exitCode, signal) => done({ exitCode, signal }));
 	});
 	process.removeListener("SIGTERM", onTerm);
 	await ring.flush();
-	if (out.exitCode !== 0 || out.signal !== null) {
-		const prev = (await optJ(p.st)) as { restartCount?: unknown } | undefined;
-		const restartCount = Number.isSafeInteger(prev?.restartCount) ? Number(prev?.restartCount) + 1 : 1;
+	if (exitOutcome.exitCode !== 0 || exitOutcome.signal !== null) {
+		const previous = (await readOptionalJson(paths.state)) as { restartCount?: unknown } | undefined;
+		const restartCount = Number.isSafeInteger(previous?.restartCount) ? Number(previous?.restartCount) + 1 : 1;
 		const at = new Date().toISOString();
-		await writeJson(p.st, { schema: `${APP_SCH}state/v1`, restartCount, lastExitAt: at }, 0o600);
+		await writeJson(paths.state, { schema: `${APP_SCHEMA_PREFIX}state/v1`, restartCount, lastExitAt: at }, 0o600);
 		let oomKill = 0;
-		try {
-			const cg = await unitCgroup(ports, p.u).catch(
-				async () =>
-					(await systemFile(ports, "/proc/self/cgroup"))
-						.split("\n")
-						.find((l) => l.startsWith("0::"))
-						?.slice(3) ?? "",
+		const cgroupPath = await unitCgroup(ports, paths.unit).catch(async () => {
+			const selfCgroup = await systemFile(ports, "/proc/self/cgroup").catch(() => "");
+			return (
+				selfCgroup
+					.split("\n")
+					.find((line) => line.startsWith("0::"))
+					?.slice(3) ?? ""
 			);
-			if (cg) {
-				const events = join(ports.cgroupRoot ?? "/sys/fs/cgroup", cg, "memory.events");
-				oomKill = parseCgroupOomKills(
-					await (ports.readMemoryEvents ?? ((x: string) => systemFile(ports, x)))(events),
-				);
-			}
-		} catch {}
+		});
+		if (cgroupPath) {
+			const eventsPath = join(ports.cgroupRoot ?? "/sys/fs/cgroup", cgroupPath, "memory.events");
+			const eventsText = await (ports.readMemoryEvents ?? ((file: string) => systemFile(ports, file)))(
+				eventsPath,
+			).catch(() => "");
+			if (eventsText) oomKill = parseCgroupOomKills(eventsText);
+		}
 		await writeJson(
-			p.cr,
+			paths.crash,
 			{
-				schema: `${APP_SCH}crash/v1`,
+				schema: `${APP_SCHEMA_PREFIX}crash/v1`,
 				slug: spec.slug,
 				at,
-				...out,
+				...exitOutcome,
 				oomKill,
 				oomKilled: oomKill > 0,
 				restartCount,
@@ -1490,109 +1791,254 @@ export async function executeMachineApp(slug: string, ports: MachineGuestPorts =
 			0o600,
 		);
 	}
-	return out.exitCode ?? 128;
+	return exitOutcome.exitCode ?? 128;
+}
+
+function parseAppLogLine(rawLine: string): MachineAppLogEntry | undefined {
+	if (rawLine.length === 0) return undefined;
+	try {
+		const parsed = JSON.parse(rawLine) as Partial<MachineAppLogEntry>;
+		if (
+			typeof parsed.ts === "string" &&
+			Number.isSafeInteger(parsed.seq) &&
+			(parsed.stream === "stdout" || parsed.stream === "stderr") &&
+			typeof parsed.line === "string"
+		) {
+			return { ts: parsed.ts, seq: Number(parsed.seq), stream: parsed.stream, line: parsed.line };
+		}
+	} catch {
+		return undefined;
+	}
+	return undefined;
+}
+
+async function readFirstValidEntry(filePath: string): Promise<MachineAppLogEntry | undefined> {
+	const handle = await missing(() => open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW));
+	if (!handle) return undefined;
+	try {
+		const buffer = Buffer.alloc(16384);
+		const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+		if (bytesRead === 0) return undefined;
+		for (const line of buffer.subarray(0, bytesRead).toString("utf8").split("\n")) {
+			const entry = parseAppLogLine(line);
+			if (entry) return entry;
+		}
+		return undefined;
+	} finally {
+		await handle.close();
+	}
+}
+
+async function readSegmentEntriesReverse(filePath: string, onRawLine: (rawLine: string) => boolean): Promise<boolean> {
+	const handle = await missing(() => open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW));
+	if (!handle) return true;
+	try {
+		const stat = await handle.stat();
+		if (!stat.isFile() || stat.size === 0) return true;
+		let position = stat.size;
+		let tailCarry: Buffer = Buffer.alloc(0);
+		const chunkBuffer = Buffer.allocUnsafe(Math.min(APP_LOG_SCAN_CHUNK_BYTES, stat.size));
+		while (position > 0) {
+			const readSize = Math.min(chunkBuffer.length, position);
+			position -= readSize;
+			let filled = 0;
+			while (filled < readSize) {
+				const { bytesRead } = await handle.read(chunkBuffer, filled, readSize - filled, position + filled);
+				if (bytesRead === 0) break;
+				filled += bytesRead;
+			}
+			const combined =
+				tailCarry.length === 0
+					? chunkBuffer.subarray(0, filled)
+					: Buffer.concat([chunkBuffer.subarray(0, filled), tailCarry]);
+			let end = combined.length;
+			for (;;) {
+				const newline = combined.lastIndexOf(0x0a, end - 1);
+				if (newline === -1) {
+					tailCarry = Buffer.from(combined.subarray(0, end));
+					break;
+				}
+				if (newline + 1 < end) {
+					const rawLine = combined.subarray(newline + 1, end).toString("utf8");
+					if (!onRawLine(rawLine)) return false;
+				}
+				end = newline;
+				if (end === 0) {
+					tailCarry = Buffer.alloc(0);
+					break;
+				}
+			}
+		}
+		if (tailCarry.length > 0) {
+			return onRawLine(tailCarry.toString("utf8"));
+		}
+		return true;
+	} finally {
+		await handle.close();
+	}
 }
 
 export async function queryMachineAppLogs(
 	slug: string,
-	q: MachineAppLogsQuery = {},
+	query: MachineAppLogsQuery = {},
 	ports: MachineGuestPorts = {},
 ): Promise<MachineAppLogsAnswer> {
-	await authApp(ports);
-	const p = appP(ports, slug);
-	const st = q.stream ?? "all";
-	const tail = q.tail ?? 100;
-	const since = q.since
-		? typeof q.since === "string" && q.since.length <= 64 && !Number.isNaN(Date.parse(q.since))
-			? new Date(Date.parse(q.since)).toISOString()
+	await authorizeApp(ports);
+	const paths = appPaths(ports, slug);
+	const streamFilter = query.stream ?? "all";
+	const tail = query.tail ?? 100;
+	const since = query.since
+		? typeof query.since === "string" && query.since.length <= 64 && !Number.isNaN(Date.parse(query.since))
+			? new Date(Date.parse(query.since)).toISOString()
 			: null
 		: "";
 	if (
-		!["stdout", "stderr", "all"].includes(st) ||
+		!["stdout", "stderr", "all"].includes(streamFilter) ||
 		!Number.isInteger(tail) ||
 		tail < 1 ||
 		tail > 500 ||
-		(q.grep !== undefined && (typeof q.grep !== "string" || q.grep.length > 256)) ||
+		(query.grep !== undefined && (typeof query.grep !== "string" || query.grep.length > 256)) ||
 		since === null
 	)
-		fail("LOGS_QUERY_INVALID");
-	const meta = (await optJ(p.r)) as { segments?: unknown } | undefined;
-	const segs = Number.isSafeInteger(meta?.segments)
+		failApp("LOGS_QUERY_INVALID");
+	const meta = (await readOptionalJson(paths.ring)) as { segments?: unknown; activeSegment?: unknown } | undefined;
+	const segmentCount = Number.isSafeInteger(meta?.segments)
 		? Math.max(1, Math.min(16, Number(meta?.segments)))
 		: (ports.appLogSegments ?? MACHINE_APP_LOG_SEGMENTS);
-	const entries: MachineAppLogEntry[] = [];
-	for (let i = 0; i < segs; i += 1) {
-		const raw = await missing(() => readFile(p.g(i), "utf8")).catch(() => undefined);
-		for (const l of raw ? raw.split("\n") : []) {
-			if (!l) continue;
-			try {
-				const e = JSON.parse(l) as Partial<MachineAppLogEntry>;
-				if (
-					typeof e.ts === "string" &&
-					Number.isSafeInteger(e.seq) &&
-					(e.stream === "stdout" || e.stream === "stderr") &&
-					typeof e.line === "string"
-				)
-					entries.push({ ts: e.ts, seq: Number(e.seq), stream: e.stream, line: e.line });
-			} catch {}
+	const segmentOrder: number[] = [];
+	if (Number.isSafeInteger(meta?.activeSegment)) {
+		const active = ((Number(meta?.activeSegment) % segmentCount) + segmentCount) % segmentCount;
+		for (let offset = 0; offset < segmentCount; offset += 1) {
+			segmentOrder.push((active - offset + segmentCount) % segmentCount);
+		}
+	} else {
+		const found: { index: number; seq: number }[] = [];
+		for (let index = 0; index < segmentCount; index += 1) {
+			const first = await readFirstValidEntry(paths.segment(index));
+			if (first) found.push({ index, seq: first.seq });
+		}
+		found.sort((a, b) => b.seq - a.seq);
+		for (const item of found) segmentOrder.push(item.index);
+	}
+	const existingSegments: { index: number; path: string }[] = [];
+	for (const index of segmentOrder) {
+		const segmentPath = paths.segment(index);
+		const stat = await missing(() => lstat(segmentPath)).catch(() => undefined);
+		if (stat?.isFile() && stat.size > 0) existingSegments.push({ index, path: segmentPath });
+	}
+	const crashSummary = await readCrash(ports, paths.slug);
+	const budget = Math.max(4096, 49152 - (crashSummary ? Buffer.byteLength(JSON.stringify(crashSummary)) : 0));
+	const needle = query.grep?.toLowerCase();
+	const streamToken = streamFilter === "all" ? null : `"stream":"${streamFilter}"`;
+	const hasFilter = streamFilter !== "all" || Boolean(needle) || Boolean(since);
+
+	const selectedNewestFirst: MachineAppLogEntry[] = [];
+	let selectedJsonBytes = 2;
+	let budgetFull = false;
+	let totalMatched = 0;
+	let truncated = false;
+	let newestSeq: number | null = null;
+	let stoppedEarly = false;
+
+	for (const segment of existingSegments) {
+		const finished = await readSegmentEntriesReverse(segment.path, (rawLine) => {
+			if (!hasFilter && (selectedNewestFirst.length >= tail || budgetFull)) {
+				truncated = true;
+				stoppedEarly = true;
+				return false;
+			}
+			if (streamToken !== null && !rawLine.includes(streamToken)) return true;
+			if (hasFilter && (selectedNewestFirst.length >= tail || budgetFull) && !needle && !since) {
+				if (rawLine.startsWith('{"ts":"') && rawLine.includes('"seq":')) {
+					totalMatched += 1;
+					truncated = true;
+					return true;
+				}
+			}
+			const entry = parseAppLogLine(rawLine);
+			if (!entry) return true;
+			if (newestSeq === null || entry.seq > newestSeq) newestSeq = entry.seq;
+			if (
+				(streamFilter !== "all" && entry.stream !== streamFilter) ||
+				(since && entry.ts < since) ||
+				(needle && !entry.line.toLowerCase().includes(needle))
+			) {
+				return true;
+			}
+			totalMatched += 1;
+			if (selectedNewestFirst.length < tail && !budgetFull) {
+				const entryBytes = Buffer.byteLength(JSON.stringify(entry));
+				const nextBytes = selectedJsonBytes + entryBytes + (selectedNewestFirst.length > 0 ? 1 : 0);
+				if (nextBytes <= budget) {
+					selectedNewestFirst.push(entry);
+					selectedJsonBytes = nextBytes;
+				} else {
+					budgetFull = true;
+					truncated = true;
+				}
+			} else {
+				truncated = true;
+			}
+			return true;
+		});
+		if (!finished) break;
+	}
+
+	if (stoppedEarly && newestSeq !== null) {
+		const oldestSegment = existingSegments.at(-1);
+		const oldestEntry = oldestSegment ? await readFirstValidEntry(oldestSegment.path) : undefined;
+		if (oldestEntry && oldestEntry.seq <= newestSeq) {
+			totalMatched = Math.max(totalMatched + 1, newestSeq - oldestEntry.seq + 1);
+		} else {
+			totalMatched += 1;
 		}
 	}
-	const ndl = q.grep?.toLowerCase();
-	const matched = entries
-		.sort((a, b) => a.seq - b.seq)
-		.filter(
-			(e) =>
-				(st === "all" || e.stream === st) &&
-				(!since || e.ts >= since) &&
-				(!ndl || e.line.toLowerCase().includes(ndl)),
-		);
-	let lines = matched.slice(-tail);
-	let truncated = matched.length > lines.length;
-	const crashSummary = await readCrash(ports, p.s);
-	const budget = Math.max(4096, 49152 - (crashSummary ? Buffer.byteLength(JSON.stringify(crashSummary)) : 0));
-	while (lines.length && Buffer.byteLength(JSON.stringify(lines)) > budget) {
-		lines = lines.slice(1);
-		truncated = true;
-	}
-	return { schema: `${APP_SCH}logs/v1`, slug: p.s, lines, totalMatched: matched.length, truncated, crashSummary };
+
+	const lines = selectedNewestFirst.reverse();
+	lines.sort((a, b) => a.seq - b.seq);
+	return {
+		schema: `${APP_SCHEMA_PREFIX}logs/v1`,
+		slug: paths.slug,
+		lines,
+		totalMatched,
+		truncated,
+		crashSummary,
+	};
 }
 
 export async function probeMachineAppHealth(
 	slug: string,
 	ports: MachineGuestPorts = {},
 ): Promise<MachineAppHealthAnswer> {
-	await authApp(ports);
-	const p = appP(ports, slug);
-	const raw = await optJ(p.sp, 65536);
-	const spec = raw ? parseSpec(raw) : null;
+	await authorizeApp(ports);
+	const paths = appPaths(ports, slug);
+	const raw = await readOptionalJson(paths.spec, 65536);
+	const spec = raw ? parseAppSpec(raw) : null;
 	let activeState = "unknown";
 	let subState = "unknown";
 	let restarts = 0;
-	try {
-		const f = Object.fromEntries(
-			(await ctl(ports, ["show", p.u, "--property=ActiveState,SubState,NRestarts"]))
-				.trim()
-				.split("\n")
-				.filter(Boolean)
-				.map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]),
-		);
-		activeState = f.ActiveState || "inactive";
-		subState = f.SubState || "dead";
-		restarts = /^\d+$/.test(f.NRestarts ?? "") ? Number(f.NRestarts) : 0;
-	} catch {}
-	const pr = spec ? await (ports.probeApp ?? probeApp)(spec.port, spec.healthPath ?? "") : null;
+	const shown = await systemctl(ports, ["show", paths.unit, "--property=ActiveState,SubState,NRestarts"]).catch(
+		() => undefined,
+	);
+	if (shown !== undefined) {
+		const fields = parseSystemctlBlock(shown);
+		activeState = fields.ActiveState || "inactive";
+		subState = fields.SubState || "dead";
+		restarts = /^\d+$/.test(fields.NRestarts ?? "") ? Number(fields.NRestarts) : 0;
+	}
+	const probe = spec ? await (ports.probeApp ?? probeApp)(spec.port, spec.healthPath ?? "") : null;
 	return {
-		schema: `${APP_SCH}health/v1`,
-		slug: p.s,
-		unit: p.u,
+		schema: `${APP_SCHEMA_PREFIX}health/v1`,
+		slug: paths.slug,
+		unit: paths.unit,
 		activeState,
 		subState,
 		restarts,
 		port: spec?.port ?? null,
-		healthy: pr?.healthy ?? false,
-		lastStatus: pr?.status ?? null,
-		lastLatencyMs: pr?.latencyMs ?? null,
-		crashSummary: await readCrash(ports, p.s),
+		healthy: probe?.healthy ?? false,
+		lastStatus: probe?.status ?? null,
+		lastLatencyMs: probe?.latencyMs ?? null,
+		crashSummary: await readCrash(ports, paths.slug),
 	};
 }
 
@@ -1601,47 +2047,63 @@ export async function reloadMachineApp(
 	opts: { port?: number; healthPath?: string } = {},
 	ports: MachineGuestPorts = {},
 ): Promise<MachineAppReloadAnswer> {
-	await authApp(ports, true);
-	const p = appP(ports, slug);
-	const spec = parseSpec(await readJson(p.sp, 65536));
+	await authorizeApp(ports, true);
+	const paths = appPaths(ports, slug);
+	const spec = parseAppSpec(await readJson(paths.spec, 65536));
 	const activePort = opts.port ?? spec.port;
-	const hp = opts.healthPath ?? spec.healthPath ?? "";
-	if (!isPort(activePort) || !isHp(hp)) fail("SPEC_INVALID");
+	const healthPath = opts.healthPath ?? spec.healthPath ?? "";
+	if (!isPort(activePort) || !isHealthPath(healthPath)) failApp("SPEC_INVALID");
 	const restarted = activePort === spec.port;
-	if (restarted) await ctl(ports, ["restart", p.u]);
-	const { healthy } = await (ports.probeApp ?? probeApp)(activePort, hp);
+	if (restarted) await systemctl(ports, ["restart", paths.unit]);
+	const { healthy } = await (ports.probeApp ?? probeApp)(activePort, healthPath);
 	if (!restarted) {
-		if (!healthy) fail("TARGET_UNHEALTHY");
-		await writeJson(p.sp, { ...spec, port: activePort, healthPath: hp }, 0o600);
+		if (!healthy) failApp("TARGET_UNHEALTHY");
+		await writeJson(paths.spec, { ...spec, port: activePort, healthPath }, 0o600);
 	}
-	return { schema: `${APP_SCH}reload/v1`, slug: p.s, previousPort: spec.port, activePort, healthy, restarted };
+	return {
+		schema: `${APP_SCHEMA_PREFIX}reload/v1`,
+		slug: paths.slug,
+		previousPort: spec.port,
+		activePort,
+		healthy,
+		restarted,
+	};
 }
 
 export async function stopMachineApp(slug: string, ports: MachineGuestPorts = {}) {
-	await authApp(ports);
-	const p = appP(ports, slug);
-	await ctl(ports, ["stop", p.u]).catch(() => undefined);
-	return { schema: `${APP_SCH}stopped/v1`, slug: p.s, unit: p.u };
+	await authorizeApp(ports);
+	const paths = appPaths(ports, slug);
+	await systemctl(ports, ["stop", paths.unit]).catch(() => undefined);
+	return { schema: `${APP_SCHEMA_PREFIX}stopped/v1`, slug: paths.slug, unit: paths.unit };
 }
 
-async function readInboxOnce(p: MachineGuestPorts, id: string, max: number) {
-	const f = join(roots(p).inbox, `${guestUuid(id)}.json`);
-	const v = await readJson(f, max);
-	await rm(f, { force: true }).catch(() => undefined);
-	return v;
+async function readInboxOnce(ports: MachineGuestPorts, id: string, maxBytes: number) {
+	const filePath = join(roots(ports).inbox, `${guestUuid(id)}.json`);
+	const value = await readJson(filePath, maxBytes);
+	await rm(filePath, { force: true }).catch(() => undefined);
+	return value;
 }
 
-/** Every answer goes to a reply file the executor reads back (LXD exec
- * returns no output); old replies are removed on the way. */
+async function pruneOldRepliesIfDue(directory: string): Promise<void> {
+	const stampPath = join(directory, ".prune");
+	const now = Date.now();
+	const stampStat = await missing(() => lstat(stampPath)).catch(() => undefined);
+	if (stampStat && now - stampStat.mtimeMs < REPLY_PRUNE_INTERVAL_MS) return;
+	await writeJson(stampPath, { at: now }).catch(() => undefined);
+	const names = (await readdir(directory).catch(() => [] as string[])).filter((name) =>
+		/^[0-9a-f-]{36}\.json$/.test(name),
+	);
+	await runBounded(names, PROC_CONCURRENCY, async (name) => {
+		const entryPath = join(directory, name);
+		const stat = await lstat(entryPath).catch(() => undefined);
+		if (stat && now - stat.mtimeMs > REPLY_MAX_AGE_MS) await rm(entryPath, { force: true }).catch(() => undefined);
+	});
+}
+
 async function reply(ports: MachineGuestPorts, nonce: string, value: unknown): Promise<void> {
 	const directory = roots(ports).replies;
 	await mkdir(directory, { recursive: true, mode: 0o700 });
-	const now = Date.now();
-	for (const name of await readdir(directory).catch(() => [] as string[]))
-		if (/^[0-9a-f-]{36}\.json$/.test(name)) {
-			const stat = await lstat(join(directory, name)).catch(() => undefined);
-			if (stat && now - stat.mtimeMs > 300000) await rm(join(directory, name), { force: true });
-		}
+	await pruneOldRepliesIfDue(directory);
 	await writeJson(join(directory, `${guestUuid(nonce)}.json`), value);
 }
 
@@ -1656,27 +2118,28 @@ export async function runMachineGuestCli(argv: readonly string[], ports: Machine
 	const nonce = guestUuid(first);
 	let result: unknown;
 	try {
-		const [a, b, c] = rest;
-		if (second === "prepare" && rest.length === 2) result = await prepareMachineGuest(guestUuid(a), Number(b), ports);
-		else if (second === "refresh-lease" && rest.length === 1 && /^[1-9][0-9]{4,6}$/.test(a))
-			result = await refreshMachineLease(Number(a), ports);
-		else if (second === "start" && rest.length === 1) result = await startMachineCommand(a, ports);
-		else if (second === "cancel" && rest.length === 1) result = await cancelMachineCommand(a, ports);
+		const [arg1, arg2, arg3] = rest;
+		if (second === "prepare" && rest.length === 2)
+			result = await prepareMachineGuest(guestUuid(arg1), Number(arg2), ports);
+		else if (second === "refresh-lease" && rest.length === 1 && /^[1-9][0-9]{4,6}$/.test(arg1 ?? ""))
+			result = await refreshMachineLease(Number(arg1), ports);
+		else if (second === "start" && rest.length === 1) result = await startMachineCommand(arg1!, ports);
+		else if (second === "cancel" && rest.length === 1) result = await cancelMachineCommand(arg1!, ports);
 		else if (second === "read" && rest.length >= 1 && rest.length <= 3) {
 			if (
-				(b !== undefined && b !== "tail" && !/^(0|[1-9][0-9]*)$/.test(b)) ||
-				(c !== undefined && !/^[1-9][0-9]*$/.test(c))
+				(arg2 !== undefined && arg2 !== "tail" && !/^(0|[1-9][0-9]*)$/.test(arg2)) ||
+				(arg3 !== undefined && !/^[1-9][0-9]*$/.test(arg3))
 			)
 				throw new Error("INVALID_MACHINE_GUEST_ARGUMENTS");
 			const read =
-				b === undefined
+				arg2 === undefined
 					? {}
-					: b === "tail"
-						? { tail: true, limit: Number(c ?? 4096) }
-						: { offset: Number(b), limit: Number(c ?? 4096) };
-			result = await readMachineCommand(a, read, ports);
+					: arg2 === "tail"
+						? { tail: true, limit: Number(arg3 ?? 4096) }
+						: { offset: Number(arg2), limit: Number(arg3 ?? 4096) };
+			result = await readMachineCommand(arg1!, read, ports);
 		} else if (second === "observe" && rest.length === 1)
-			result = await observeMachine(a === "-" ? [] : a.split(","), ports);
+			result = await observeMachine(arg1 === "-" ? [] : arg1!.split(","), ports);
 		else if (second === "stop-commands" && rest.length === 0) result = await stopMachineCommands(ports);
 		else if (second === "folder-mount" && rest.length === 0)
 			result = await mountMachineFolder(
@@ -1684,21 +2147,21 @@ export async function runMachineGuestCli(argv: readonly string[], ports: Machine
 				ports,
 			);
 		else if (second === "app-start" && rest.length === 1)
-			result = await startMachineApp(await readInboxOnce(ports, a, 65536), ports);
-		else if (second === "app-health" && rest.length === 1) result = await probeMachineAppHealth(a, ports);
+			result = await startMachineApp(await readInboxOnce(ports, arg1!, 65536), ports);
+		else if (second === "app-health" && rest.length === 1) result = await probeMachineAppHealth(arg1!, ports);
 		else if (second === "app-reload" && rest.length >= 1 && rest.length <= 2)
 			result = await reloadMachineApp(
-				a,
-				b ? ((await readInboxOnce(ports, b, 4096)) as { port?: number; healthPath?: string }) : {},
+				arg1!,
+				arg2 ? ((await readInboxOnce(ports, arg2, 4096)) as { port?: number; healthPath?: string }) : {},
 				ports,
 			);
 		else if (second === "app-logs" && rest.length >= 1 && rest.length <= 2)
 			result = await queryMachineAppLogs(
-				a,
-				b ? ((await readInboxOnce(ports, b, 4096)) as MachineAppLogsQuery) : {},
+				arg1!,
+				arg2 ? ((await readInboxOnce(ports, arg2, 4096)) as MachineAppLogsQuery) : {},
 				ports,
 			);
-		else if (second === "app-stop" && rest.length === 1) result = await stopMachineApp(a, ports);
+		else if (second === "app-stop" && rest.length === 1) result = await stopMachineApp(arg1!, ports);
 		else throw new Error("INVALID_MACHINE_GUEST_ARGUMENTS");
 	} catch (error) {
 		result = { schema: "qorpera.machine-guest-refusal/v1", code: codingErrorCode(error) };

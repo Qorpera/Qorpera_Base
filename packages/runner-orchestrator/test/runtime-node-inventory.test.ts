@@ -1717,4 +1717,81 @@ describe("trusted node inventory publisher composition", () => {
 			timeoutSpy.mockRestore();
 		}
 	});
+	it("reconciles 800 managed instances, 800 allocations, and 64 infrastructure entries cleanly in O(N+M)", () => {
+		const f = fixture();
+		const allocations = Array.from({ length: 800 }, (_, idx) => ({
+			allocationId: randomUUID(),
+			providerKind: "native" as const,
+			providerId: "native",
+			policySha256: sha,
+			instanceSha256: "b".repeat(64),
+			physical: null,
+			cpuMillis: 2000,
+			memoryBytes: 4 * 1024 ** 3,
+			name: `vm-${idx}`,
+		}));
+		const instances: TestInstance[] = allocations.map((a) => {
+			const config = {
+				"limits.cpu": "2",
+				"limits.memory": "4GiB",
+				"volatile.uuid": randomUUID(),
+				"user.qorpera.schema": "qorpera.native-job-vm/v1",
+				"user.qorpera.acquisition_id": a.allocationId,
+				"user.qorpera.provider_adapter": a.providerId,
+				"user.qorpera.provider_policy_sha256": a.policySha256,
+				"user.qorpera.instance_sha256": a.instanceSha256,
+			};
+			return {
+				name: a.name,
+				project: "native",
+				location: "none",
+				type: "virtual-machine",
+				config,
+				expandedConfig: { ...config },
+				devices: {},
+				expandedDevices: {},
+				profiles: [],
+				status: "Running",
+				statusCode: 103,
+			};
+		});
+		const infrastructure = Array.from({ length: 64 }, (_, idx) => {
+			const physicalId = randomUUID();
+			const config = { "limits.cpu": "1", "limits.memory": "1GiB", "volatile.uuid": physicalId };
+			const inst: TestInstance = {
+				name: `infra-${idx}`,
+				project: "default",
+				location: "none",
+				type: "virtual-machine",
+				config,
+				expandedConfig: { ...config },
+				devices: {},
+				expandedDevices: {},
+				profiles: [],
+				status: "Running",
+				statusCode: 103,
+			};
+			instances.push(inst);
+			return {
+				project: "default",
+				name: inst.name,
+				physicalId,
+				type: "virtual-machine" as const,
+				configurationSha256: runtimeNodeInstanceConfigurationSha256(inst),
+				cpuMillis: 1000,
+				memoryBytes: 1024 ** 3,
+			};
+		});
+		f.policy.infrastructure = infrastructure;
+		f.context.policy = f.policy;
+		f.context.headroomCpuMillis = 128_000;
+		f.context.headroomMemoryBytes = 256 * 1024 ** 3;
+		f.context.allocations = allocations.map(({ name: _name, ...rest }) => rest);
+		f.inventory.instances = instances;
+		const result = reconcileRuntimeNodeInventory(f.inventory, f.context);
+		expect(result.state).toBe("ready");
+		expect(result.entries).toHaveLength(864);
+		expect(result.entries.filter((e) => e.category === "managed")).toHaveLength(800);
+		expect(result.entries.filter((e) => e.category === "infrastructure")).toHaveLength(64);
+	});
 });

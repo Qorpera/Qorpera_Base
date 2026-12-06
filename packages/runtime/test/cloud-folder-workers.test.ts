@@ -777,3 +777,30 @@ it("forwards claimedPaths on coding dispatch and attaches claimOverlapWarning wh
 		},
 	]);
 });
+
+it("fits single-worker status output and hashes redacted text on release", async () => {
+	const secret = "qorp_whsec_1234567890abcdef1234567890abcdef";
+	const bigResults = writeWorkerResultsFile({
+		outcome: "succeeded",
+		reportedAt: "2026-10-04T12:00:00.000Z",
+		decision: null,
+		note: null,
+		summary: `Found webhook ${secret}. ${"Details here. ".repeat(80)}`,
+		needs: null,
+		files: [],
+	});
+	const f = await fixture(
+		{ files: { [`${FOLDER}/results.md`]: bigResults } },
+		{ workers: { "market-scan": [view("succeeded")] } },
+	);
+	const raw = await f
+		.workers()
+		.status({ todoKey: "market-scan", workerKey: "prices" }, f.context, (text) => Buffer.byteLength(text) <= 900);
+	expect(raw.kind).toBe("text");
+	if (raw.kind !== "text") throw new Error("expected text");
+	expect(Buffer.byteLength(raw.value)).toBeLessThanOrEqual(900);
+	expect(raw.value).not.toContain(secret);
+	const parsed = JSON.parse(raw.value) as { workers: { resultsTruncated?: boolean }[] };
+	expect(parsed.workers[0]?.resultsTruncated).toBe(true);
+	expect(f.releases).toHaveLength(1);
+});

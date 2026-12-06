@@ -496,4 +496,31 @@ describe("coding secret mask", () => {
 			}
 		}
 	});
+
+	it("masks stateless text and bytes without disturbing active streams and sees later additions", () => {
+		const empty = new CodingSecretMask();
+		expect(empty.maskText("plain metadata")).toBe("plain metadata");
+		expect(empty.maskText("")).toBe("");
+		expect(Buffer.from(empty.maskBytes(bytes("plain"))).toString("utf8")).toBe("plain");
+
+		const stateless = new CodingSecretMask([SECRET, SPACED, "line-one\nline-two", "12345678"]);
+		expect(stateless.maskText("clean string without secrets")).toBe("clean string without secrets");
+		expect(stateless.maskText(`a ${SECRET} b ${encodeURIComponent(SECRET)} c`)).toBe("a *** b *** c");
+		expect(stateless.maskText("[1234567812345678]")).toBe("[***]");
+		expect(stateless.maskText("key:\r\nline-one\r\nline-two\r\n")).toBe("key:\r\n***\r\n");
+		expect(
+			Buffer.from(stateless.maskBytes(bytes(`b64=${Buffer.from(SECRET).toString("base64")}`))).toString("utf8"),
+		).toBe(run(stateless, [bytes(`b64=${Buffer.from(SECRET).toString("base64")}`)]));
+
+		const active = stateless.stream();
+		expect(active.push(bytes(SECRET.slice(0, 6)))).toHaveLength(0);
+		expect(active.maskText(`inline ${SECRET}`)).toBe("inline ***");
+		expect(Buffer.from(active.maskBytes(bytes(`raw ${SPACED}`))).toString("utf8")).toBe("raw ***");
+		expect(Buffer.concat([active.push(bytes(SECRET.slice(6))), active.end()]).toString("utf8")).toBe("***");
+
+		const added = "late-stateless-secret";
+		stateless.add(added);
+		expect(stateless.maskText(`seen ${added}!`)).toBe("seen ***!");
+		expect(active.maskText(`seen ${added}!`)).toBe("seen ***!");
+	});
 });

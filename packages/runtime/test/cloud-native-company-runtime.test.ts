@@ -19,6 +19,7 @@ import type {
 	CloudCompanyPathPresenceFactory,
 } from "@qorpera/runtime/cloud-company-path-presence";
 import { CloudControlRpcEnded, CloudControlRpcRefused } from "@qorpera/runtime/cloud-control-errors";
+import { CloudFolderSearch } from "@qorpera/runtime/cloud-folder-search-tool";
 import { GeminiCapReachedError, GeminiKeyRevokedError } from "@qorpera/runtime/cloud-gemini-tool-session";
 import { CLOUD_LIGHT_ASK_NAME_APP_GROUP, composeCloudLightAsk } from "@qorpera/runtime/cloud-light-ask";
 import { compileCloudNativeCompanyInstructions } from "@qorpera/runtime/cloud-native-company-context";
@@ -4465,5 +4466,325 @@ describe("Gemini 4 Neon conversation runs", () => {
 		await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal);
 		expect(vaultFetch).toHaveBeenCalledTimes(1);
 		expect(overlapped).toBe(true);
+	});
+
+	it("skips qorpera_company_home_available on Gemini company runs even when homeChannel is wired", async () => {
+		let calls = 0;
+		const geminiFetch = vi.fn<typeof fetch>(async () => {
+			calls += 1;
+			if (calls === 1) {
+				return Response.json({
+					candidates: [
+						{
+							content: {
+								role: "model",
+								parts: [
+									{
+										functionCall: {
+											id: "send_1",
+											name: "send_message",
+											args: { idempotencyKey: "no-home-1", text: "Done.", phase: "final" },
+										},
+									},
+								],
+							},
+						},
+					],
+					usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 10 },
+				});
+			}
+			return Response.json({
+				candidates: [{ content: { role: "model", parts: [{ text: "Done." }] } }],
+				usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 10 },
+			});
+		});
+		const f = await fixture(
+			"company-runtime",
+			false,
+			undefined,
+			false,
+			false,
+			15_000,
+			false,
+			{ home: true },
+			{
+				geminiKeys: geminiVaultClient({
+					schema: "qorpera.gemini-key-for-run/v1",
+					state: "open",
+					geminiKeyId: GEMINI_KEY_ID,
+					apiKey: GEMINI_API_KEY,
+					spendMonth: "2026-11",
+					monthSpendMicrodollars: 0,
+					monthlyCapCents: 10_000,
+				}),
+				geminiFetch,
+			},
+		);
+		f.context.gemini = { model: "gemini-4-neon", effort: "low", keyId: GEMINI_KEY_ID };
+		const original = f.pathCall.getMockImplementation()!;
+		f.pathCall.mockImplementation(async (method, args, signal) => {
+			if (method === "qorpera_company_home_available") {
+				throw new Error("Gemini runs must not query company home");
+			}
+			if (method === "qorpera_record_gemini_run_usage") {
+				return {
+					schema: "qorpera.gemini-run-usage/v1",
+					spendMonth: "2026-11",
+					monthSpendMicrodollars: 1_000,
+					monthlyCapCents: 10_000,
+					capReached: false,
+				};
+			}
+			return original(method, args, signal);
+		});
+		await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal);
+		expect(rpcCalls(f, "qorpera_company_home_available")).toHaveLength(0);
+	});
+
+	it("skips machine and home preflight on light-ask wakes", async () => {
+		const f = await fixture("compact", false, undefined, true, false, 15_000, false, { home: true });
+		const original = f.pathCall.getMockImplementation()!;
+		f.pathCall.mockImplementation(async (method, args, signal) => {
+			if (method === "qorpera_company_machines_available" || method === "qorpera_company_home_available") {
+				throw new Error(`Unexpected preflight RPC ${method} on light-ask wake`);
+			}
+			return original(method, args, signal);
+		});
+		await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal);
+		expect(rpcCalls(f, "qorpera_company_machines_available")).toHaveLength(0);
+		expect(rpcCalls(f, "qorpera_company_home_available")).toHaveLength(0);
+	});
+
+	async function surfaceOverlayCase(fetchImpl: typeof fetch) {
+		const f = await fixture(
+			"company-surface-narrate",
+			false,
+			undefined,
+			true,
+			true,
+			15_000,
+			false,
+			{ home: true },
+			{
+				surfaceFirst: true,
+				geminiKeys: geminiVaultClient({
+					schema: "qorpera.gemini-key-for-run/v1",
+					state: "open",
+					geminiKeyId: GEMINI_KEY_ID,
+					apiKey: GEMINI_API_KEY,
+					spendMonth: "2026-11",
+					monthSpendMicrodollars: 0,
+					monthlyCapCents: 10_000,
+				}),
+				geminiFetch: fetchImpl,
+			},
+		);
+		f.context.gemini = { model: "gemini-4-neon", effort: "low", keyId: GEMINI_KEY_ID };
+		f.context.agentKind = "cofounder";
+		const surfaceId = randomUUID();
+		const sessionId = randomUUID();
+		const leaseToken = randomUUID();
+		const original = f.pathCall.getMockImplementation()!;
+		f.pathCall.mockImplementation(async (method, args, signal) => {
+			if (method === "qorpera_company_machines_available" || method === "qorpera_company_home_available") {
+				throw new Error(`Unexpected preflight RPC ${method} on surface-session wake`);
+			}
+			if (method === "qorpera_read_native_wake") {
+				return {
+					schema: "qorpera.wake-envelope/v1",
+					id: randomUUID(),
+					runId: f.context.identity.runId,
+					kind: "agent",
+					companyId: f.context.identity.companyId,
+					environmentId: f.context.identity.environmentId,
+					staffAgentId: f.context.identity.staffAgentId,
+					requesterUserId: f.context.identity.requesterUserId,
+					actorStaffId: null,
+					actorUserId: null,
+					audience: {
+						kind: f.context.identity.audienceKind,
+						userId: f.context.identity.audienceUserId,
+						sessionId: null,
+					},
+					source: {
+						kind: "surface-session",
+						id: sessionId,
+						occurrenceKey: `surface-session:${sessionId}:${leaseToken}`,
+					},
+					policy: {
+						schema: "qorpera.wake-policy/v1",
+						kind: "agent",
+						initial: "forbidden",
+						final: "forbidden",
+						silenceAllowed: true,
+						maxPublicSends: 0,
+					},
+					time: {
+						utc: "2026-09-02T08:00:00.000000Z",
+						local: "2026-09-02T10:00:00.000000",
+						timeZone: "Europe/Copenhagen",
+					},
+					pins: {
+						companySnapshotId: null,
+						companySeq: 1,
+						staffVersion: f.context.identity.staffVersion,
+						wakeSchema: "qorpera.wake-envelope/v1",
+						runtimeBundleVersion: null,
+					},
+					routine: null,
+					payload: {
+						schema: "qorpera.surface-session-wake/v1",
+						surfaceSessionId: sessionId,
+						surfaceId,
+						profileId: f.context.identity.companyId,
+						surfaceSlug: "identity",
+						sourceKind: "folder",
+						originKind: "member",
+						memberInitiated: true,
+						leaseToken,
+					},
+					parentRunId: null,
+					causal: { rootId: randomUUID(), agentIds: [f.context.identity.staffAgentId] },
+				};
+			}
+			if (method === "qorpera_native_surface_read_session_turn") {
+				return {
+					sessionId,
+					surfaceId,
+					surfaceSlug: "identity",
+					surfaceTitle: "Identity",
+					sourceKind: "folder",
+					prompt: "Inspect the staged preview note.",
+					state: "queued",
+					repositoryKey: null,
+					folderRoot: "identity",
+					briefSummary: "Global visual identity",
+					openScenesOps: [],
+					sessionOpenChanges: [
+						{
+							changeId: randomUUID(),
+							seq: 1,
+							title: "Preview draft",
+							summary: "Add preview note",
+							kind: "folder_patch",
+							status: "staged",
+							affectedPaths: ["notes/preview-only.md"],
+							patchManifest: [
+								{ op: "write_text", path: "notes/preview-only.md", content: "Preview draft body" },
+							],
+						},
+					],
+					explorationVariantLabel: null,
+					originKind: "member",
+					originRef: null,
+					baseSha: null,
+					branchHeadSha: null,
+					conflictPaths: [],
+				};
+			}
+			if (method === "qorpera_native_surface_session_images") {
+				return {
+					schema: "qorpera.native-surface-session-images/v1",
+					sessionId,
+					latestMemberMessageId: null,
+					messages: [],
+				};
+			}
+			if (method === "qorpera_native_surface_complete_turn") {
+				return { id: sessionId, state: args.p_state };
+			}
+			if (method === "qorpera_native_surface_renew_lease") {
+				return { renewed: true };
+			}
+			if (method === "qorpera_record_gemini_run_usage") {
+				return {
+					schema: "qorpera.gemini-run-usage/v1",
+					spendMonth: "2026-11",
+					monthSpendMicrodollars: 1_000,
+					monthlyCapCents: 10_000,
+					capReached: false,
+				};
+			}
+			return original(method, args, signal);
+		});
+		return f;
+	}
+
+	it("skips machine/home preflight on surface-session turns and wires previewOverlay into company_read", async () => {
+		const closeSpy = vi.spyOn(CloudFolderSearch.prototype, "close");
+		const seenBodies: Record<string, unknown>[] = [];
+		const geminiFetch = vi.fn<typeof fetch>(async (_input, init) => {
+			const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+			seenBodies.push(body);
+			if (seenBodies.length === 1) {
+				return Response.json({
+					candidates: [
+						{
+							content: {
+								role: "model",
+								parts: [
+									{
+										functionCall: {
+											id: "read_preview_1",
+											name: "company_read",
+											args: { path: "identity/notes/preview-only.md" },
+										},
+									},
+								],
+							},
+						},
+					],
+					usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 15 },
+				});
+			}
+			if (seenBodies.length === 2) {
+				return Response.json({
+					candidates: [
+						{
+							content: {
+								role: "model",
+								parts: [
+									{
+										functionCall: {
+											id: "reply_1",
+											name: "surface_reply",
+											args: { replyText: "Read preview file." },
+										},
+									},
+								],
+							},
+						},
+					],
+					usageMetadata: { promptTokenCount: 120, candidatesTokenCount: 12 },
+				});
+			}
+			return Response.json({
+				candidates: [{ content: { role: "model", parts: [{ text: "Done." }] } }],
+				usageMetadata: { promptTokenCount: 80, candidatesTokenCount: 5 },
+			});
+		});
+
+		const okCase = await surfaceOverlayCase(geminiFetch);
+		await okCase.runtime.execute(okCase.request, okCase.identityRoot, new AbortController().signal);
+		expect(rpcCalls(okCase, "qorpera_company_machines_available")).toHaveLength(0);
+		expect(rpcCalls(okCase, "qorpera_company_home_available")).toHaveLength(0);
+		expect(JSON.stringify(seenBodies[1] ?? {})).toContain("Preview draft body");
+		expect(closeSpy).toHaveBeenCalledTimes(1);
+	});
+
+	it("closes surfaceFolderSearch when a surface-session turn fails mid-execution", async () => {
+		const closeSpy = vi.spyOn(CloudFolderSearch.prototype, "close");
+		const failingFetch = vi.fn<typeof fetch>(
+			async () =>
+				new Response(JSON.stringify({ error: { message: "overloaded" } }), {
+					status: 503,
+					headers: { "content-type": "application/json" },
+				}),
+		);
+		const failCase = await surfaceOverlayCase(failingFetch);
+		await expect(
+			failCase.runtime.execute(failCase.request, failCase.identityRoot, new AbortController().signal),
+		).rejects.toThrow();
+		expect(closeSpy).toHaveBeenCalledTimes(1);
 	});
 });

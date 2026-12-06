@@ -11,6 +11,7 @@ export const NATIVE_SITE_MAX_PATH_BYTES = 1024;
 export const NATIVE_SITE_MAX_SEGMENTS = 24;
 export const NATIVE_SITE_CONTROL_FILE_MAX_BYTES = 256 * 1024;
 export const DEFAULT_BLOB_UPLOAD_CONCURRENCY = 16;
+export const DEFAULT_BLOB_BATCH_CONCURRENCY = 4;
 export const BLOB_EXISTS_BATCH_SIZE = 512;
 export const BLOB_BATCH_CONTENT_TYPE = "application/vnd.qorpera.blob-batch+v1";
 export const MAX_BLOB_BATCH_FILES = 1024;
@@ -334,7 +335,7 @@ const defaultFetch: BlobUploadFetch = async (url, init) =>
 					: Buffer.from(init.body.buffer, init.body.byteOffset, init.body.byteLength),
 			signal: bounded,
 		});
-		if (init.method === "POST" && res.status === 200) {
+		if (init.method === "POST" && (res.status === 200 || res.status === 201)) {
 			const data: unknown = await res.json();
 			return { status: res.status, json: async () => data };
 		}
@@ -417,16 +418,16 @@ async function fetchWithRetry(
 	throw lastErr instanceof Error ? lastErr : new Error("Blob upload failed");
 }
 
-export async function checkMissingBlobsOnEdge(options: {
+async function checkMissingBlobsOnEdgeDetailed(options: {
 	readonly routerInternalUrl: string;
 	readonly controlToken: string;
 	readonly hashes: readonly string[];
 	readonly concurrency?: number;
 	readonly fetchImpl?: BlobUploadFetch;
 	readonly signal?: AbortSignal;
-}): Promise<Set<string>> {
+}): Promise<{ readonly missing: Set<string>; readonly usedHeadFallback: boolean }> {
 	const unique = [...new Set(options.hashes)];
-	if (unique.length === 0) return new Set();
+	if (unique.length === 0) return { missing: new Set(), usedHeadFallback: false };
 	const base = options.routerInternalUrl.replace(/\/+$/, "");
 	const fetchImpl = options.fetchImpl ?? defaultFetch;
 	const authHeader = { authorization: `Bearer ${options.controlToken}` };
@@ -527,7 +528,18 @@ export async function checkMissingBlobsOnEdge(options: {
 		await Promise.all(Array.from({ length: Math.min(concurrency, remaining.length) }, () => headWorker()));
 	}
 
-	return missing;
+	return { missing, usedHeadFallback: fallbackFromIndex !== null };
+}
+
+export async function checkMissingBlobsOnEdge(options: {
+	readonly routerInternalUrl: string;
+	readonly controlToken: string;
+	readonly hashes: readonly string[];
+	readonly concurrency?: number;
+	readonly fetchImpl?: BlobUploadFetch;
+	readonly signal?: AbortSignal;
+}): Promise<Set<string>> {
+	return (await checkMissingBlobsOnEdgeDetailed(options)).missing;
 }
 
 export function encodeBlobBatchFrames(
@@ -666,76 +678,30 @@ export async function uploadSiteBlobsToEdge(options: UploadSiteBlobsOptions): Pr
 	let failed = false;
 
 	const authHeader = { authorization: `Bearer ${options.controlToken}` };
-	const knownMissing = new Set<string>();
+	let knownMissing = new Set<string>();
 	let uploadQueue: [string, Uint8Array][] = queue;
 	let usedExistsFallback = false;
 
-	// WHY: Batch existence checks via POST /_internal/blobs/exists to collapse N HEADs into 1 call, falling back to HEAD on 404/405 for rolling deploys.
 	if (queue.length > 1) {
-		const nextQueue: [string, Uint8Array][] = [];
-		let fallbackFromIndex: number | null = null;
-		for (let offset = 0; offset < queue.length; offset += BLOB_EXISTS_BATCH_SIZE) {
-			options.signal?.throwIfAborted();
-			const chunk = queue.slice(offset, offset + BLOB_EXISTS_BATCH_SIZE);
-			const chunkHashes = chunk.map(([sha]) => sha);
-			const existsRes = await fetchWithRetry(
-				fetchImpl,
-				`${base}/_internal/blobs/exists`,
-				{
-					method: "POST",
-					headers: { ...authHeader, "content-type": "application/json" },
-					body: Buffer.from(JSON.stringify({ hashes: chunkHashes }), "utf8"),
-					signal: options.signal,
-				},
-				options.signal,
-			);
-			if (existsRes.status === 404 || existsRes.status === 405) {
-				fallbackFromIndex = offset;
-				break;
-			}
-			if (existsRes.status !== 200) {
-				throw new Error(`Blob exists batch check failed with HTTP ${existsRes.status}`);
-			}
-			if (!existsRes.json) {
-				fallbackFromIndex = offset;
-				break;
-			}
-			const parsed = await existsRes.json();
-			if (
-				!parsed ||
-				typeof parsed !== "object" ||
-				!("existing" in parsed) ||
-				!Array.isArray((parsed as { existing: unknown }).existing)
-			) {
-				throw new Error("Blob exists batch check returned invalid JSON");
-			}
-			const existingSet = new Set<string>();
-			for (const entry of (parsed as { existing: unknown[] }).existing) {
-				if (typeof entry === "string" && uniqueBlobs.has(entry)) existingSet.add(entry);
-			}
-			for (const item of chunk) {
-				if (existingSet.has(item[0])) {
-					deduplicatedBlobs++;
-				} else {
-					knownMissing.add(item[0]);
-					nextQueue.push(item);
-				}
-			}
-		}
-		if (fallbackFromIndex !== null) {
-			usedExistsFallback = true;
-			for (let i = fallbackFromIndex; i < queue.length; i += 1) {
-				nextQueue.push(queue[i]!);
-			}
-		}
-		uploadQueue = nextQueue;
+		const checked = await checkMissingBlobsOnEdgeDetailed({
+			routerInternalUrl: base,
+			controlToken: options.controlToken,
+			hashes: queue.map(([sha]) => sha),
+			concurrency,
+			fetchImpl,
+			signal: options.signal,
+		});
+		knownMissing = checked.missing;
+		usedExistsFallback = checked.usedHeadFallback;
+		deduplicatedBlobs += queue.length - knownMissing.size;
+		uploadQueue = queue.filter(([sha]) => knownMissing.has(sha));
 	}
 
 	if (!usedExistsFallback && uploadQueue.length > 1) {
-		let idx = 0;
+		const batches: { sha256: string; content: Uint8Array }[][] = [];
 		const remaining: [string, Uint8Array][] = [];
+		let idx = 0;
 		while (idx < uploadQueue.length) {
-			options.signal?.throwIfAborted();
 			const batchItems: { sha256: string; content: Uint8Array }[] = [];
 			let batchBytes = 0;
 			const startIdx = idx;
@@ -755,19 +721,44 @@ export async function uploadSiteBlobsToEdge(options: UploadSiteBlobsOptions): Pr
 				remaining.push(uploadQueue[startIdx]!);
 				continue;
 			}
-			const result = await putBlobBatchToEdge({
-				routerInternalUrl: base,
-				controlToken: options.controlToken,
-				body: encodeBlobBatchFrames(batchItems),
-				fetchImpl,
-				signal: options.signal,
-			});
-			if (!result.supported) {
-				for (let j = startIdx; j < uploadQueue.length; j += 1) remaining.push(uploadQueue[j]!);
-				break;
+			batches.push(batchItems);
+		}
+
+		let batchCursor = 0;
+		let batchUnsupported = false;
+		let batchFailed = false;
+		const batchConcurrency = Math.min(DEFAULT_BLOB_BATCH_CONCURRENCY, concurrency, batches.length);
+		const batchWorker = async (): Promise<void> => {
+			while (!batchFailed && batchCursor < batches.length) {
+				options.signal?.throwIfAborted();
+				const batchItems = batches[batchCursor++]!;
+				if (batchUnsupported) {
+					for (const item of batchItems) remaining.push([item.sha256, item.content]);
+					continue;
+				}
+				try {
+					const result = await putBlobBatchToEdge({
+						routerInternalUrl: base,
+						controlToken: options.controlToken,
+						body: encodeBlobBatchFrames(batchItems),
+						fetchImpl,
+						signal: options.signal,
+					});
+					if (!result.supported) {
+						batchUnsupported = true;
+						for (const item of batchItems) remaining.push([item.sha256, item.content]);
+						continue;
+					}
+					uploadedBlobs += result.stored;
+					deduplicatedBlobs += result.exists;
+				} catch (err) {
+					batchFailed = true;
+					throw err;
+				}
 			}
-			uploadedBlobs += result.stored;
-			deduplicatedBlobs += result.exists;
+		};
+		if (batchConcurrency > 0) {
+			await Promise.all(Array.from({ length: batchConcurrency }, () => batchWorker()));
 		}
 		uploadQueue = remaining;
 	}

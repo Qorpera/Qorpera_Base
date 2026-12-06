@@ -9,24 +9,8 @@ import {
 	parseJsonResponse,
 } from "./cloud-connector-http.ts";
 
-/**
- * The Enable Banking client the company secret broker uses for a company's bank connection (PSD2 account information:
- * balances and transactions, read only). Enable Banking is the licensed provider between Qorpera and the bank; the
- * member authorizes access at the bank itself (MitID), and nothing here can move money.
- *
- * Every request carries a short JWT signed with Qorpera's application key (RS256, `kid` the application id), which
- * names the application, never a member. The key lives only in the broker's systemd credential; a company's session
- * id, which grants read access to its accounts until the consent ends, is sealed like any other company credential.
- * Provider answers are reduced here to the few fields the broker needs; nothing else leaves this module.
- *
- * API: https://enablebanking.com/docs/api/reference/
- */
-
 export const ENABLE_BANKING_ORIGIN = "https://api.enablebanking.com";
-/** A token lives an hour; Enable Banking refuses more than a day. */
 const TOKEN_SECONDS = 3600;
-/** At most this many transaction pages per account and fetch by default; a bank that pages further is cut off there
- * and the answer says it is not complete. */
 const TRANSACTION_PAGES = 40;
 const AMOUNT = /^-?\d+(\.\d+)?$/;
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
@@ -36,30 +20,24 @@ export interface EnableBankingApp {
 	readonly privateKeyPem: string;
 }
 
-/** A bank Enable Banking reaches, as the member picks it. */
 export interface EnableBankingBank {
 	readonly name: string;
 	readonly country: string;
-	/** Seconds a consent may last at this bank (180 days at most banks). */
 	readonly maximumConsentSeconds: number | null;
 }
 
 export interface EnableBankingAccount {
-	/** The id data calls use, valid while the session is authorized. */
 	readonly uid: string;
-	/** The same account across sessions. */
 	readonly identificationHash: string | null;
 	readonly name: string | null;
 	readonly currency: string | null;
 	readonly iban: string | null;
-	/** The bank's own account number (a Danish registration and account number), when it gives one. */
 	readonly otherIdentification: string | null;
 }
 
 export interface EnableBankingSession {
 	readonly sessionId: string;
 	readonly accounts: readonly EnableBankingAccount[];
-	/** When the consent ends, as the session says. */
 	readonly validUntil: string | null;
 	readonly bank: string | null;
 }
@@ -75,7 +53,6 @@ export type EnableBankingSessionStatus =
 	| "REVOKED";
 
 export interface EnableBankingBalance {
-	/** ISO 20022 type: CLBD and ITBD booked, CLAV and ITAV available, XPCD instant, and others. */
 	readonly type: string;
 	readonly amount: number;
 	readonly currency: string;
@@ -84,19 +61,14 @@ export interface EnableBankingBalance {
 
 export interface EnableBankingTransaction {
 	readonly reference: string | null;
-	/** Positive for money in, negative for money out. */
 	readonly amount: number;
 	readonly currency: string;
 	readonly status: string;
-	/** The day it was booked, else its value or transaction day. */
 	readonly date: string;
-	/** Who paid (money in) or who was paid (money out), when the bank names them. */
 	readonly counterparty: string | null;
-	/** The transfer's text, its lines joined. */
 	readonly text: string | null;
 }
 
-/** The consent behind a session ended (expired, revoked or closed): the member must authorize again. */
 export class EnableBankingSessionEnded extends Error {
 	readonly code: string;
 	constructor(code: string) {
@@ -113,7 +85,6 @@ export class EnableBankingApplicationInactive extends ConnectorRequestError {
 	}
 }
 
-/** RS256 JWT for the application, valid `TOKEN_SECONDS` from `now`. */
 export function enableBankingToken(app: EnableBankingApp, key: KeyObject, now: Date): string {
 	const issued = Math.floor(now.getTime() / 1000);
 	const header = encodeBase64Url(JSON.stringify({ typ: "JWT", alg: "RS256", kid: app.applicationId }));
@@ -130,7 +101,6 @@ export function enableBankingToken(app: EnableBankingApp, key: KeyObject, now: D
 	return `${header}.${claims}.${encodeBase64Url(signer.sign(key))}`;
 }
 
-/** An amount as Enable Banking writes it ("1234.50"), in kroner, or null. */
 function amount(value: unknown): number | null {
 	const record = jsonRecord(value);
 	const text = typeof record.amount === "string" ? record.amount : null;
@@ -204,7 +174,6 @@ export class EnableBankingClient {
 		throw new ConnectorRequestError("provider_error", detail);
 	}
 
-	/** The banks of a country for a kind of customer. */
 	async banks(country: string, psuType: "business" | "personal", signal: AbortSignal): Promise<EnableBankingBank[]> {
 		const body = await this.#call("GET", "/aspsps", signal, { query: { country, psu_type: psuType } });
 		return jsonArray(body.aspsps).flatMap((entry) => {
@@ -223,7 +192,6 @@ export class EnableBankingClient {
 		});
 	}
 
-	/** Starts a member's authorization at their bank: the URL to send their browser to. */
 	async authorize(
 		input: {
 			readonly bank: { readonly name: string; readonly country: string };
@@ -251,7 +219,6 @@ export class EnableBankingClient {
 		return { url, authorizationId: jsonString(body.authorization_id, 200) };
 	}
 
-	/** Turns the code the bank sent back into a session with the accounts the member shared. */
 	async createSession(code: string, signal: AbortSignal): Promise<EnableBankingSession> {
 		const body = await this.#call("POST", "/sessions", signal, { body: { code } });
 		const sessionId = jsonString(body.session_id, 200);
@@ -280,12 +247,13 @@ export class EnableBankingClient {
 		};
 	}
 
-	/** Ends a session at Enable Banking: the member disconnected the bank. */
-	async closeSession(sessionId: string, signal: AbortSignal): Promise<void> {
+	async closeSession(sessionId: string, signal: AbortSignal): Promise<"closed" | "already_ended"> {
 		try {
 			await this.#call("DELETE", `/sessions/${encodeURIComponent(sessionId)}`, signal);
+			return "closed";
 		} catch (error) {
-			if (!(error instanceof EnableBankingSessionEnded)) throw error;
+			if (error instanceof EnableBankingSessionEnded) return "already_ended";
+			throw error;
 		}
 	}
 
@@ -301,8 +269,6 @@ export class EnableBankingClient {
 		});
 	}
 
-	/** Every transaction from `from` on (or as far back as the bank allows, `longest`), page by page, up to `pages`
-	 * pages; `complete` is false when the bank had more. */
 	async transactions(
 		uid: string,
 		from: string | null,

@@ -713,3 +713,26 @@ it("keeps unstored lines and never overwrites with version null or latches stale
 	await staleLines.finish(open());
 	expect(staleLog.lines().map((line) => `${line.l}.${line.k}`)).toEqual(["0.0", "0.1", "1.0"]);
 });
+
+it("propagates failed leaves upward so blocked ancestors do not trigger empty compaction passes", async () => {
+	const log = new FakeLog();
+	let calls = 0;
+	const compactor = fake((prompt) => {
+		calls += 1;
+		if (prompt.includes("fail-leaf-0")) throw new Error("compactor failed");
+		return named(prompt);
+	});
+	const lines = writer(log, compactor.call);
+	log.commit(step(0, long("fail-leaf-0")), step(1, "short 1"));
+	await lines.lines(2, BUDGET, open());
+	const afterFirstPass = calls;
+	expect(afterFirstPass).toBe(1);
+	await lines.lines(2, BUDGET, open());
+	expect(calls).toBe(afterFirstPass);
+	log.commit(step(2, "short 2"), step(3, "short 3"));
+	await lines.lines(4, BUDGET, open());
+	expect(lines.built(1, 1)).toBeDefined();
+	expect(lines.built(1, 0)).toBeUndefined();
+	expect(lines.built(2, 0)).toBeUndefined();
+	expect(calls).toBe(afterFirstPass);
+});

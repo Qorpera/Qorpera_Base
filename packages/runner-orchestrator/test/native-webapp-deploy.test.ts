@@ -19,6 +19,7 @@ import {
 	createRepoBuildSerializer,
 	deployCodeSiteToNativeEdge,
 	fetchAppLogs,
+	isDefiniteAppHostDeployRefusal,
 	NATIVE_WEB_HOSTING_RPCS,
 	parseNativeCodeSiteSpec,
 	provisionCompanyDataDirectLogin,
@@ -502,6 +503,55 @@ describe("CodeSiteUploads with nativeEdge for static and full-stack webapps", ()
 					},
 				},
 			});
+
+			for (const status of [400, 401, 403, 404, 409, 422]) {
+				expect(isDefiniteAppHostDeployRefusal(new Error(`APP_HOST_DEPLOY_FAILED_${status}`)), String(status)).toBe(
+					true,
+				);
+			}
+			for (const status of [408, 429, 500, 502, 503, 504]) {
+				expect(isDefiniteAppHostDeployRefusal(new Error(`APP_HOST_DEPLOY_FAILED_${status}`)), String(status)).toBe(
+					false,
+				);
+			}
+			expect(isDefiniteAppHostDeployRefusal(new Error("TimeoutError"))).toBe(false);
+
+			const abortedController = new AbortController();
+			abortedController.abort(new Error("caller-aborted"));
+			let unhealthySignalAborted: boolean | null = null;
+			let emittedUnhealthyError = "";
+			const secretToken = "sk-live-unhealthy-leak-test-987654";
+			await expect(
+				triggerBlueGreenAppDeploy({
+					appHostInternalUrl: "http://127.0.0.1:8096",
+					controlToken: "app-control-secret-token",
+					deploymentId: DEPLOYMENT_ID,
+					siteId: SITE_ID,
+					slug: "booking-app",
+					environmentId: ENVIRONMENT,
+					control: {
+						call: async (_method, args, sig) => {
+							unhealthySignalAborted = sig.aborted;
+							emittedUnhealthyError = String((args.p_event as { error?: string }).error ?? "");
+							return { ok: true };
+						},
+					},
+					ociImageRef: IMAGE_REF,
+					healthPath: "/health",
+					idleTimeoutSec: 600,
+					memoryMb: 512,
+					vcpuLimit: 1,
+					env: { PORT: "3000", STRIPE_KEY: secretToken },
+					signal: abortedController.signal,
+					fetchImpl: async () => {
+						throw new Error(`boom with ${secretToken} and app-control-secret-token`);
+					},
+				}),
+			).rejects.toThrow(/boom/);
+			expect(unhealthySignalAborted).toBe(false);
+			expect(emittedUnhealthyError).not.toContain(secretToken);
+			expect(emittedUnhealthyError).not.toContain("app-control-secret-token");
+			expect(emittedUnhealthyError).toContain("***");
 		} finally {
 			await rm(rootDir, { recursive: true, force: true });
 		}

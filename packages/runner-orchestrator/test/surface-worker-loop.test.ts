@@ -1178,4 +1178,181 @@ describe("SupabaseCloudRunnerOrchestratorControlPlane surface actions and servic
 			vi.useRealTimers();
 		}
 	});
+
+	it("aborts in-flight work immediately when renewLease returns renewed: false", async () => {
+		const jobId = randomUUID();
+		const surfaceId = randomUUID();
+		const profileId = randomUUID();
+		const leaseToken = randomUUID();
+		const events: Record<string, unknown>[] = [];
+		let observedAborted = false;
+		let resolveAborted!: () => void;
+		const abortedPromise = new Promise<void>((resolve) => {
+			resolveAborted = resolve;
+		});
+
+		const loop = new SurfaceWorkerLoop(
+			{
+				claimPendingJobs: vi
+					.fn()
+					.mockResolvedValueOnce({
+						sessions: [],
+						previews: [],
+						merges: [
+							{
+								jobId,
+								kind: "land_change",
+								surfaceId,
+								sessionId: null,
+								profileId,
+								leaseToken,
+								repositoryKey: "acme/web",
+								folderRoot: null,
+								payload: {},
+							},
+						],
+					})
+					.mockResolvedValue({ sessions: [], previews: [], merges: [] }),
+				dispatchSessionTurn: vi.fn(),
+				runPreviewJob: vi.fn(),
+				runMergeJob: (_job, taskSignal) =>
+					new Promise<void>((_resolve, reject) => {
+						taskSignal.addEventListener(
+							"abort",
+							() => {
+								observedAborted = true;
+								resolveAborted();
+								reject(taskSignal.reason);
+							},
+							{ once: true },
+						);
+					}),
+				renewLease: vi.fn().mockResolvedValue({ renewed: false }),
+				onEvent: (event) => events.push(event),
+			},
+			{ leaseRenewIntervalMs: 20 },
+		);
+
+		await loop.tick(new AbortController().signal);
+		await abortedPromise;
+		await loop.drain();
+		expect(observedAborted).toBe(true);
+		expect(events).toEqual(
+			expect.arrayContaining([expect.objectContaining({ kind: "lease_lost", leaseKind: "job", id: jobId })]),
+		);
+	});
+
+	it("enforces maxInFlight across all categories, wakes immediately on slot release, and forwards backstopPollIntervalMs", async () => {
+		const surfaceId = randomUUID();
+		const profileId = randomUUID();
+		const releases: (() => void)[] = [];
+		let claimCall = 0;
+		const claimPendingJobs = vi.fn(async (): Promise<ClaimedSurfaceJobs> => {
+			claimCall += 1;
+			if (claimCall === 1) {
+				return {
+					merges: [
+						{
+							jobId: randomUUID(),
+							kind: "land_change",
+							surfaceId,
+							sessionId: null,
+							profileId,
+							repositoryKey: "acme/web",
+							folderRoot: null,
+							payload: {},
+						},
+						{
+							jobId: randomUUID(),
+							kind: "land_change",
+							surfaceId,
+							sessionId: null,
+							profileId,
+							repositoryKey: "acme/web",
+							folderRoot: null,
+							payload: {},
+						},
+					],
+					publishes: [
+						{
+							jobId: randomUUID(),
+							surfaceId,
+							profileId,
+							repositoryKey: "acme/web",
+							siteId: null,
+							payload: {},
+						},
+					],
+					previews: [
+						{
+							previewId: randomUUID(),
+							surfaceId,
+							profileId,
+							shortHostId: "ab12cd34",
+							baseSha: "a".repeat(40),
+							selectedChangeIds: [],
+							repositoryKey: "acme/web",
+						},
+					],
+					sessions: [],
+				};
+			}
+			return { sessions: [], previews: [], merges: [], publishes: [] };
+		});
+
+		const loop = new SurfaceWorkerLoop(
+			{
+				claimPendingJobs,
+				dispatchSessionTurn: vi.fn(),
+				runPreviewJob: vi.fn(async () => undefined),
+				runPublishJob: vi.fn(async () => undefined),
+				runMergeJob: vi.fn(
+					() =>
+						new Promise<void>((resolve) => {
+							releases.push(resolve);
+						}),
+				),
+			},
+			{ maxInFlight: 2, pollIntervalMs: 50, backstopPollIntervalMs: 60_000 },
+		);
+
+		const wake = { listening: true, subscribe: () => () => undefined };
+		const ac = new AbortController();
+		const running = loop.run(ac.signal, wake);
+		await vi.waitFor(() => expect(releases).toHaveLength(2));
+		expect(loop.inFlightTaskCount).toBe(2);
+		expect(claimCall).toBe(1);
+
+		releases[0]!();
+		await vi.waitFor(() => expect(claimCall).toBe(2), { timeout: 500 });
+		releases[1]!();
+		ac.abort();
+		await running;
+
+		vi.useFakeTimers();
+		try {
+			const forwardedClaims = vi.fn(async () => ({ sessions: [], previews: [], merges: [], publishes: [] }));
+			const helperLoop = createSurfaceWorkerLoop(
+				{ claimSurfaceJobs: forwardedClaims },
+				{
+					dispatchSessionTurn: vi.fn(),
+					runPreviewJob: vi.fn(),
+					pollIntervalMs: 100,
+					backstopPollIntervalMs: 5_000,
+				},
+			);
+			const helperAbort = new AbortController();
+			const helperRun = helperLoop.run(helperAbort.signal, { listening: true, subscribe: () => () => undefined });
+			await vi.advanceTimersByTimeAsync(0);
+			expect(forwardedClaims).toHaveBeenCalledTimes(1);
+			await vi.advanceTimersByTimeAsync(2_000);
+			expect(forwardedClaims).toHaveBeenCalledTimes(1);
+			await vi.advanceTimersByTimeAsync(3_000);
+			expect(forwardedClaims).toHaveBeenCalledTimes(2);
+			helperAbort.abort();
+			await helperRun;
+		} finally {
+			vi.useRealTimers();
+		}
+	});
 });

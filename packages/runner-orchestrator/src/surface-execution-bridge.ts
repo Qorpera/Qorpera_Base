@@ -35,7 +35,7 @@ import {
 	type PeerOpenSessionInput,
 	syncPeerSurfaceSessions,
 } from "./surface-change-dispatcher.ts";
-import { buildCompositeSurfacePreview } from "./surface-preview-runner.ts";
+import { buildCompositeSurfacePreview, formatSurfaceErrorDetail } from "./surface-preview-runner.ts";
 import type {
 	ClaimedSurfaceMergeJob,
 	ClaimedSurfacePreviewJob,
@@ -143,7 +143,12 @@ export type SurfaceCodeRepoUndoOutcome =
 export interface SurfaceExecutionBridgePorts {
 	readonly controlPlane: SurfaceExecutionControlPlane;
 	readonly resolveRepository?: (
-		input: { readonly profileId: string; readonly surfaceId: string; readonly repositoryKey: string },
+		input: {
+			readonly profileId: string;
+			readonly surfaceId: string;
+			readonly repositoryKey: string;
+			readonly defaultBranch?: string | null;
+		},
 		signal: AbortSignal,
 	) => Promise<CloudCodingRepository> | CloudCodingRepository;
 	readonly resolveCodeHostJob?: (
@@ -248,9 +253,7 @@ export type ApplyStudioFolderPatchesResult =
 	  };
 
 function formatErrorDetail(error: unknown, fallback: string): string {
-	const raw = error instanceof Error ? error.message : typeof error === "string" ? error : fallback;
-	const cleaned = raw.replace(/\0/g, "").trim().slice(0, 1000).trim();
-	return cleaned.length > 0 ? cleaned : fallback;
+	return formatSurfaceErrorDetail(error, fallback);
 }
 
 function formatConflictDetail(paths: readonly string[]): string {
@@ -413,24 +416,69 @@ export function assertSurfaceFolderPatchPath(path: string, folderRoot: string): 
 	return normalizedPath;
 }
 
-function keyOverlapsAnotherChange(
-	touchedKeys: ReadonlyMap<string, string>,
-	keyPath: string,
-	changeId: string,
-): boolean {
-	for (const [existingKey, owner] of touchedKeys) {
-		if (owner === changeId) continue;
-		if (existingKey === keyPath || existingKey.startsWith(`${keyPath}.`) || keyPath.startsWith(`${existingKey}.`)) {
-			return true;
+class JsonKeyTracker {
+	readonly #leafOwners: Map<string, string>;
+	readonly #ancestorOwners: Map<string, string | null>;
+	#singleOwner: string | null | undefined;
+
+	constructor(
+		leafOwners = new Map<string, string>(),
+		ancestorOwners = new Map<string, string | null>(),
+		singleOwner: string | null | undefined = undefined,
+	) {
+		this.#leafOwners = leafOwners;
+		this.#ancestorOwners = ancestorOwners;
+		this.#singleOwner = singleOwner;
+	}
+
+	clone(): JsonKeyTracker {
+		return new JsonKeyTracker(new Map(this.#leafOwners), new Map(this.#ancestorOwners), this.#singleOwner);
+	}
+
+	hasOwnerOtherThan(changeId: string): boolean {
+		return this.#singleOwner !== undefined && this.#singleOwner !== changeId;
+	}
+
+	overlapsAnotherChange(keyPath: string, changeId: string): boolean {
+		const exact = this.#leafOwners.get(keyPath);
+		if (exact !== undefined && exact !== changeId) return true;
+		const descendantOwner = this.#ancestorOwners.get(keyPath);
+		if (descendantOwner !== undefined && descendantOwner !== changeId) return true;
+		let dot = keyPath.indexOf(".");
+		while (dot !== -1) {
+			const ancestor = keyPath.slice(0, dot);
+			const ancestorOwner = this.#leafOwners.get(ancestor);
+			if (ancestorOwner !== undefined && ancestorOwner !== changeId) return true;
+			dot = keyPath.indexOf(".", dot + 1);
+		}
+		return false;
+	}
+
+	record(keyPath: string, changeId: string): void {
+		this.#leafOwners.set(keyPath, changeId);
+		if (this.#singleOwner === undefined) {
+			this.#singleOwner = changeId;
+		} else if (this.#singleOwner !== changeId) {
+			this.#singleOwner = null;
+		}
+		let dot = keyPath.indexOf(".");
+		while (dot !== -1) {
+			const ancestor = keyPath.slice(0, dot);
+			const existing = this.#ancestorOwners.get(ancestor);
+			if (existing === undefined) {
+				this.#ancestorOwners.set(ancestor, changeId);
+			} else if (existing !== changeId) {
+				this.#ancestorOwners.set(ancestor, null);
+			}
+			dot = keyPath.indexOf(".", dot + 1);
 		}
 	}
-	return false;
 }
 
 function mergeJsonPatch(
 	base: Record<string, unknown>,
 	patch: Readonly<Record<string, unknown>>,
-	touchedKeys: Map<string, string>,
+	touchedKeys: JsonKeyTracker,
 	changeId: string,
 	prefix: string,
 ): { readonly merged: Record<string, unknown>; readonly conflicts: string[] } {
@@ -446,10 +494,10 @@ function mergeJsonPatch(
 			merged[key] = nested.merged;
 			conflicts.push(...nested.conflicts);
 		} else {
-			if (keyOverlapsAnotherChange(touchedKeys, keyPath, changeId)) {
+			if (touchedKeys.overlapsAnotherChange(keyPath, changeId)) {
 				conflicts.push(keyPath);
 			} else {
-				touchedKeys.set(keyPath, changeId);
+				touchedKeys.record(keyPath, changeId);
 			}
 			merged[key] = structuredClone(value);
 		}
@@ -483,16 +531,22 @@ export function applyStudioFolderPatches(
 	}
 	const working: Record<string, SurfaceFolderFileValue> = { ...baseFiles };
 	const touchedWholeFiles = new Map<string, string>();
-	const touchedJsonKeys = new Map<string, Map<string, string>>();
+	const touchedJsonKeys = new Map<string, JsonKeyTracker>();
 	const modifiedPaths = new Set<string>();
 
 	for (const change of changes) {
-		const snapshot: Record<string, SurfaceFolderFileValue> = { ...working };
-		const nextWholeFiles = new Map(touchedWholeFiles);
-		const nextJsonKeys = new Map<string, Map<string, string>>();
-		for (const [filePath, keys] of touchedJsonKeys) {
-			nextJsonKeys.set(filePath, new Map(keys));
-		}
+		const rollbacks = new Map<
+			string,
+			{ readonly existed: boolean; readonly value: SurfaceFolderFileValue | undefined }
+		>();
+		const setWorking = (path: string, value: SurfaceFolderFileValue): void => {
+			if (!rollbacks.has(path)) {
+				rollbacks.set(path, { existed: Object.hasOwn(working, path), value: working[path] });
+			}
+			working[path] = value;
+		};
+		const stagedWholeFiles = new Map<string, string>();
+		const stagedJsonKeys = new Map<string, JsonKeyTracker>();
 		const conflictPaths: string[] = [];
 		const storedMergePaths: string[] = [];
 		const changeModifiedPaths = new Set<string>();
@@ -500,12 +554,10 @@ export function applyStudioFolderPatches(
 		for (const op of change.ops) {
 			const safePath = assertSurfaceFolderPatchPath(op.path, normalizedRoot);
 			if (op.op === "write_text" || op.op === "delete" || op.op === "write_file") {
-				const priorOwner = nextWholeFiles.get(safePath);
-				const jsonOwners = nextJsonKeys.get(safePath);
+				const priorOwner = stagedWholeFiles.get(safePath) ?? touchedWholeFiles.get(safePath);
+				const jsonOwners = stagedJsonKeys.get(safePath) ?? touchedJsonKeys.get(safePath);
 				const hasPriorWholeOther = Boolean(priorOwner && priorOwner !== change.changeId);
-				const hasPriorJsonOther = Boolean(
-					jsonOwners && [...jsonOwners.values()].some((owner) => owner !== change.changeId),
-				);
+				const hasPriorJsonOther = jsonOwners?.hasOwnerOtherThan(change.changeId) === true;
 				const changeBase = lookupChangeBaseFile(change.baseFiles, op.path, safePath);
 				const existingVal = working[safePath] ?? null;
 
@@ -514,8 +566,8 @@ export function applyStudioFolderPatches(
 						conflictPaths.push(safePath);
 						continue;
 					}
-					nextWholeFiles.set(safePath, change.changeId);
-					working[safePath] = storedFileValue({ ...op.file, executable: false });
+					stagedWholeFiles.set(safePath, change.changeId);
+					setWorking(safePath, storedFileValue({ ...op.file, executable: false }));
 					changeModifiedPaths.add(safePath);
 					continue;
 				}
@@ -530,8 +582,8 @@ export function applyStudioFolderPatches(
 						conflictPaths.push(safePath);
 						continue;
 					}
-					nextWholeFiles.set(safePath, change.changeId);
-					working[safePath] = null;
+					stagedWholeFiles.set(safePath, change.changeId);
+					setWorking(safePath, null);
 					changeModifiedPaths.add(safePath);
 					continue;
 				}
@@ -548,7 +600,7 @@ export function applyStudioFolderPatches(
 
 				if (effectiveBase.hasBase && (existingVal === null || typeof existingVal === "string")) {
 					if (existingVal === effectiveBase.content) {
-						working[safePath] = op.content;
+						setWorking(safePath, op.content);
 					} else if (effectiveBase.content === null) {
 						if (existingVal !== op.content) {
 							conflictPaths.push(safePath);
@@ -563,9 +615,9 @@ export function applyStudioFolderPatches(
 							conflictPaths.push(safePath);
 							continue;
 						}
-						working[safePath] = merged.content;
+						setWorking(safePath, merged.content);
 					}
-					nextWholeFiles.set(safePath, change.changeId);
+					stagedWholeFiles.set(safePath, change.changeId);
 					changeModifiedPaths.add(safePath);
 					continue;
 				}
@@ -574,13 +626,13 @@ export function applyStudioFolderPatches(
 					conflictPaths.push(safePath);
 					continue;
 				}
-				nextWholeFiles.set(safePath, change.changeId);
-				working[safePath] = op.content;
+				stagedWholeFiles.set(safePath, change.changeId);
+				setWorking(safePath, op.content);
 				changeModifiedPaths.add(safePath);
 				continue;
 			}
 
-			const wholeOwner = nextWholeFiles.get(safePath);
+			const wholeOwner = stagedWholeFiles.get(safePath) ?? touchedWholeFiles.get(safePath);
 			if (wholeOwner && wholeOwner !== change.changeId) {
 				conflictPaths.push(safePath);
 				continue;
@@ -605,33 +657,42 @@ export function applyStudioFolderPatches(
 					continue;
 				}
 			}
-			const keysForFile = nextJsonKeys.get(safePath) ?? new Map<string, string>();
+			let keysForFile = stagedJsonKeys.get(safePath);
+			if (!keysForFile) {
+				const committedKeys = touchedJsonKeys.get(safePath);
+				keysForFile = committedKeys ? committedKeys.clone() : new JsonKeyTracker();
+				stagedJsonKeys.set(safePath, keysForFile);
+			}
 			const { merged, conflicts } = mergeJsonPatch(currentObj, op.patch, keysForFile, change.changeId, "");
 			if (conflicts.length > 0) {
 				conflictPaths.push(safePath);
 				continue;
 			}
-			nextJsonKeys.set(safePath, keysForFile);
-			working[safePath] = `${JSON.stringify(merged, null, 2)}\n`;
+			setWorking(safePath, `${JSON.stringify(merged, null, 2)}\n`);
 			changeModifiedPaths.add(safePath);
 		}
 
 		if (conflictPaths.length > 0) {
+			for (const [path, previous] of rollbacks) {
+				if (previous.existed) {
+					working[path] = previous.value as SurfaceFolderFileValue;
+				} else {
+					delete working[path];
+				}
+			}
 			return {
 				status: "conflicted",
 				conflictChangeId: change.changeId,
 				conflictPaths: [...new Set(conflictPaths)],
-				files: snapshot,
+				files: working,
 				...(storedMergePaths.length > 0
 					? { errorDetail: `merge_json cannot change a stored file: ${[...new Set(storedMergePaths)].join(", ")}` }
 					: {}),
 			};
 		}
 
-		touchedWholeFiles.clear();
-		for (const [k, v] of nextWholeFiles) touchedWholeFiles.set(k, v);
-		touchedJsonKeys.clear();
-		for (const [k, v] of nextJsonKeys) touchedJsonKeys.set(k, v);
+		for (const [k, v] of stagedWholeFiles) touchedWholeFiles.set(k, v);
+		for (const [k, v] of stagedJsonKeys) touchedJsonKeys.set(k, v);
 		for (const p of changeModifiedPaths) modifiedPaths.add(p);
 	}
 
@@ -674,6 +735,12 @@ export async function undoSurfaceCodeRepoChange(
 			}
 			return { status: "landed", mainBefore: undone.mainBefore, mainAfter: undone.mainAfter };
 		} catch (error) {
+			if (
+				(error instanceof CodeHostJobFailure && error.code === "CODE_HOST_JOB_YIELDED") ||
+				codeHostJob.signal.aborted
+			) {
+				throw error;
+			}
 			if (attempt === 0 && error instanceof CodeHostJobFailure && error.code === "CODE_HOST_BASE_MOVED") {
 				continue;
 			}
@@ -812,15 +879,26 @@ export function createSurfaceExecutionHandlers(ports: SurfaceExecutionBridgePort
 		profileId: string,
 		surfaceId: string,
 		repositoryKey: string | null,
+		defaultBranch: string | null | undefined,
 		signal: AbortSignal,
 	): Promise<CloudCodingRepository> {
 		if (!repositoryKey) {
 			throw new Error("Surface job is missing repositoryKey");
 		}
+		const normalizedBranch =
+			typeof defaultBranch === "string" && defaultBranch.length > 0 ? defaultBranch : undefined;
 		if (ports.resolveRepository) {
-			return await ports.resolveRepository({ profileId, surfaceId, repositoryKey }, signal);
+			return await ports.resolveRepository(
+				{
+					profileId,
+					surfaceId,
+					repositoryKey,
+					...(normalizedBranch !== undefined ? { defaultBranch: normalizedBranch } : {}),
+				},
+				signal,
+			);
 		}
-		const parsed = parseSurfaceRepositoryKey(repositoryKey);
+		const parsed = parseSurfaceRepositoryKey(repositoryKey, normalizedBranch ?? "main");
 		if (!parsed) {
 			throw new Error(`Invalid surface repositoryKey "${repositoryKey}"`);
 		}
@@ -832,7 +910,7 @@ export function createSurfaceExecutionHandlers(ports: SurfaceExecutionBridgePort
 		let repository: CloudCodingRepository;
 		let codeHostJob: CodeHostJob;
 		try {
-			repository = await resolveRepo(job.profileId, job.surfaceId, job.repositoryKey, signal);
+			repository = await resolveRepo(job.profileId, job.surfaceId, job.repositoryKey, job.defaultBranch, signal);
 			if (!ports.resolveCodeHostJob) {
 				throw new Error("Code-host job resolver is not configured");
 			}
@@ -919,8 +997,10 @@ export function createSurfaceExecutionHandlers(ports: SurfaceExecutionBridgePort
 		job: ClaimedSurfaceMergeJob,
 		signal: AbortSignal,
 		completeMerge: (input: CompleteSurfaceMergeInput, callSignal?: AbortSignal) => Promise<unknown>,
+		completeCommittedMerge: (input: CompleteSurfaceMergeInput, callSignal?: AbortSignal) => Promise<unknown>,
+		markCommitted: () => void,
 	): Promise<void> {
-		const repository = await resolveRepo(job.profileId, job.surfaceId, job.repositoryKey, signal);
+		const repository = await resolveRepo(job.profileId, job.surfaceId, job.repositoryKey, job.defaultBranch, signal);
 		if (!ports.resolveCodeHostJob) {
 			throw new Error("Code-host job resolver is not configured");
 		}
@@ -987,7 +1067,8 @@ export function createSurfaceExecutionHandlers(ports: SurfaceExecutionBridgePort
 			return;
 		}
 
-		await completeMerge(
+		markCommitted();
+		await completeCommittedMerge(
 			{
 				jobId: job.jobId,
 				status: "landed",
@@ -1383,11 +1464,13 @@ export function createSurfaceExecutionHandlers(ports: SurfaceExecutionBridgePort
 		job: ClaimedSurfaceMergeJob,
 		signal: AbortSignal,
 		completeMerge: (input: CompleteSurfaceMergeInput, callSignal?: AbortSignal) => Promise<unknown>,
+		completeCommittedMerge: (input: CompleteSurfaceMergeInput, callSignal?: AbortSignal) => Promise<unknown>,
+		markCommitted: () => void,
 	): Promise<void> {
 		if (!ports.undoCodeRepoChange) {
 			throw new Error("Code-repository undo handler is not configured");
 		}
-		const repository = await resolveRepo(job.profileId, job.surfaceId, job.repositoryKey, signal);
+		const repository = await resolveRepo(job.profileId, job.surfaceId, job.repositoryKey, job.defaultBranch, signal);
 		const changeId = typeof job.payload.changeId === "string" ? job.payload.changeId : null;
 		const landedMainBefore = typeof job.payload.landedMainBefore === "string" ? job.payload.landedMainBefore : null;
 		const landedMainAfter = typeof job.payload.landedMainAfter === "string" ? job.payload.landedMainAfter : null;
@@ -1407,7 +1490,8 @@ export function createSurfaceExecutionHandlers(ports: SurfaceExecutionBridgePort
 			signal,
 		);
 		if (outcome.status === "landed") {
-			await completeMerge(
+			markCommitted();
+			await completeCommittedMerge(
 				{
 					jobId: job.jobId,
 					status: "landed",
@@ -1643,7 +1727,7 @@ export function createSurfaceExecutionHandlers(ports: SurfaceExecutionBridgePort
 		try {
 			if (job.kind === "undo_change") {
 				if (sourceKind === "code_repo") {
-					await runCodeRepoUndo(job, signal, completeMerge);
+					await runCodeRepoUndo(job, signal, completeMerge, completeCommittedMerge, markCommitted);
 					return;
 				}
 				if (sourceKind === "folder") {
@@ -1653,7 +1737,7 @@ export function createSurfaceExecutionHandlers(ports: SurfaceExecutionBridgePort
 				throw new Error(`Unsupported undo_change sourceKind "${sourceKind}"`);
 			}
 			if (sourceKind === "code_repo") {
-				await runCodeRepoLand(job, signal, completeMerge);
+				await runCodeRepoLand(job, signal, completeMerge, completeCommittedMerge, markCommitted);
 				return;
 			}
 			if (sourceKind === "folder") {
@@ -1685,6 +1769,9 @@ export function createSurfaceExecutionHandlers(ports: SurfaceExecutionBridgePort
 				);
 			}
 		} catch (error) {
+			if ((error instanceof CodeHostJobFailure && error.code === "CODE_HOST_JOB_YIELDED") || signal.aborted) {
+				throw error;
+			}
 			if (ports.rethrowOnCodeHostFailure && sourceKind === "code_repo" && !reported && !committed) {
 				throw error;
 			}
@@ -1708,7 +1795,7 @@ export function createSurfaceExecutionHandlers(ports: SurfaceExecutionBridgePort
 		const leaseField = job.leaseToken !== undefined ? { leaseToken: job.leaseToken } : {};
 		try {
 			const repository = job.repositoryKey
-				? await resolveRepo(job.profileId, job.surfaceId, job.repositoryKey, signal)
+				? await resolveRepo(job.profileId, job.surfaceId, job.repositoryKey, job.defaultBranch, signal)
 				: null;
 			if (!ports.publishSurface) {
 				throw new Error("Surface publish handler is not configured");

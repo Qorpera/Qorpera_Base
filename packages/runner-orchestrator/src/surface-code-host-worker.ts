@@ -149,6 +149,8 @@ export interface SurfaceCodeHostWorkerOptions {
 	readonly leaseExtendSeconds?: number;
 	readonly completionRetryDelaysMs?: readonly number[];
 	readonly yieldRetryDelaysMs?: readonly number[];
+	readonly peerSyncYieldBackoffMs?: readonly number[];
+	readonly maxPendingPeerSyncsPerCompany?: number;
 	readonly report?: (event: Record<string, unknown>) => void;
 }
 
@@ -198,6 +200,7 @@ const GIT_SHA = /^[0-9a-f]{40}$/;
 const ZERO_SHA = "0".repeat(40);
 const DEFAULT_COMPLETION_RETRY_DELAYS_MS = [250, 1_000, 2_500, 5_000, 15_000, 30_000] as const;
 const DEFAULT_YIELD_RETRY_DELAYS_MS = [150, 400, 1_000] as const;
+const DEFAULT_PEER_SYNC_YIELD_BACKOFF_MS = [500, 1_500, 4_000, 10_000] as const;
 const WEB_ASSET_EXTENSIONS = new Set(CODE_SITE_EXTENSIONS);
 const WEB_ASSET_EXTENSION = /\.([A-Za-z0-9]{1,12})$/;
 
@@ -935,7 +938,7 @@ interface ActiveLease {
 
 const PREVIEW_BUILD_PLAN_TTL_MS = 5 * 60_000;
 const PREVIEW_BUILD_PLAN_MAX = 256;
-const MAX_PENDING_PEER_SYNCS_PER_COMPANY = 16;
+const DEFAULT_MAX_PENDING_PEER_SYNCS_PER_COMPANY = 64;
 
 interface PendingPeerSyncTask {
 	readonly jobId: string;
@@ -945,6 +948,47 @@ interface PendingPeerSyncTask {
 	readonly repository: CloudCodingRepository;
 	readonly mainAfter: string;
 	readonly peerSessions: readonly PeerOpenSessionInput[];
+}
+
+interface PendingPeerSyncEntry {
+	readonly key: string;
+	readonly jobId: string;
+	readonly surfaceId: string;
+	readonly profileId: string;
+	readonly environmentId: string;
+	readonly repository: CloudCodingRepository;
+	readonly mainAfter: string;
+	readonly peer: PeerOpenSessionInput;
+	readonly retryAttempt: number;
+	readonly notBeforeMs: number;
+}
+
+type PreparedSurfaceSite =
+	| { readonly status: "invalid"; readonly detail: string }
+	| {
+			readonly status: "build";
+			readonly commitSha: string;
+			readonly treeSha: string;
+			readonly recipe: SurfacePreviewRecipe;
+	  }
+	| {
+			readonly status: "app";
+			readonly commitSha: string;
+			readonly treeSha: string;
+			readonly app: SurfaceAppSpec;
+			readonly files?: readonly CodeSiteTreeFile[];
+			readonly sharedAssets?: Readonly<Record<string, string>>;
+	  }
+	| {
+			readonly status: "ready";
+			readonly commitSha: string;
+			readonly treeSha: string;
+			readonly files: readonly CodeSiteTreeFile[];
+			readonly sharedAssets: Readonly<Record<string, string>>;
+	  };
+
+function peerSyncEntryKey(environmentId: string, repository: CloudCodingRepository, workerId: string): string {
+	return `${environmentId}\0${repository.owner.toLowerCase()}/${repository.name.toLowerCase()}\0qorpera/coding/${workerId}`;
 }
 
 function isUnseededAreaRefusal(error: unknown): boolean {
@@ -984,8 +1028,10 @@ export class SurfaceCodeHostWorker {
 	readonly #leaseExtendSeconds: number;
 	readonly #completionRetryDelaysMs: readonly number[];
 	readonly #yieldRetryDelaysMs: readonly number[];
+	readonly #peerSyncYieldBackoffMs: readonly number[];
+	readonly #maxPendingPeerSyncsPerCompany: number;
 	readonly #report: ((event: Record<string, unknown>) => void) | undefined;
-	readonly #peerSyncQueues = new Map<string, PendingPeerSyncTask[]>();
+	readonly #peerSyncDirty = new Map<string, Map<string, PendingPeerSyncEntry>>();
 	readonly #peerSyncRunners = new Map<string, Promise<void>>();
 	readonly #peerSyncWaitingCompanies: string[] = [];
 	readonly #peerSyncActiveCompanies = new Set<string>();
@@ -1009,13 +1055,25 @@ export class SurfaceCodeHostWorker {
 		this.#leaseExtendSeconds = Math.min(Math.max(30, options.leaseExtendSeconds ?? 300), 900);
 		this.#completionRetryDelaysMs = options.completionRetryDelaysMs ?? DEFAULT_COMPLETION_RETRY_DELAYS_MS;
 		this.#yieldRetryDelaysMs = options.yieldRetryDelaysMs ?? DEFAULT_YIELD_RETRY_DELAYS_MS;
+		this.#peerSyncYieldBackoffMs = options.peerSyncYieldBackoffMs ?? DEFAULT_PEER_SYNC_YIELD_BACKOFF_MS;
+		this.#maxPendingPeerSyncsPerCompany = Math.max(
+			1,
+			options.maxPendingPeerSyncsPerCompany ?? DEFAULT_MAX_PENDING_PEER_SYNCS_PER_COMPANY,
+		);
 		this.#report = options.report;
 	}
 
 	#emit(event: Record<string, unknown>): void {
+		if (!this.#report) return;
 		try {
-			this.#report?.(event);
-		} catch {}
+			this.#report(event);
+		} catch (error) {
+			console.error(
+				"surface-code-host-report-failed",
+				String(event.event ?? "unknown"),
+				error instanceof Error ? error.message : String(error),
+			);
+		}
 	}
 
 	#startLease(kind: "preview" | "job", id: string, leaseToken: string | null, parentSignal: AbortSignal): ActiveLease {
@@ -1054,7 +1112,15 @@ export class SurfaceCodeHostWorker {
 						leaseAbort.abort(new Error(`Surface ${kind} lease lost for ${id}`));
 					}
 				})
-				.catch(() => undefined)
+				.catch((error: unknown) => {
+					if (stopped || combined.aborted) return;
+					this.#emit({
+						event: "surface-code-host-lease-renew-failed",
+						kind,
+						id,
+						error: error instanceof Error ? error.message : String(error),
+					});
+				})
 				.finally(() => {
 					renewing = false;
 				});
@@ -1461,18 +1527,46 @@ export class SurfaceCodeHostWorker {
 		}
 	}
 
-	// WHY: Run peer session rebases as yieldable, bounded background work after Approve completes so user merges never wait on peer worktrees.
+	// WHY: Coalesce pending peer rebases by (environment, repository, branch) and requeue yielded sessions with bounded backoff instead of silently dropping them.
 	#enqueueBackgroundPeerSync(task: PendingPeerSyncTask, signal: AbortSignal): void {
 		if (signal.aborted || task.peerSessions.length === 0) return;
-		let queue = this.#peerSyncQueues.get(task.profileId);
-		if (!queue) {
-			queue = [];
-			this.#peerSyncQueues.set(task.profileId, queue);
+		let dirty = this.#peerSyncDirty.get(task.profileId);
+		if (!dirty) {
+			dirty = new Map();
+			this.#peerSyncDirty.set(task.profileId, dirty);
 		}
-		if (queue.length >= MAX_PENDING_PEER_SYNCS_PER_COMPANY) {
-			queue.shift();
+		for (const peer of task.peerSessions) {
+			const key = peerSyncEntryKey(task.environmentId, task.repository, peer.workerId);
+			if (dirty.has(key)) {
+				dirty.delete(key);
+			} else if (dirty.size >= this.#maxPendingPeerSyncsPerCompany) {
+				const oldest = dirty.entries().next().value;
+				if (oldest) {
+					dirty.delete(oldest[0]);
+					this.#emit({
+						event: "surface-code-host-peer-sync-queue-overflow",
+						profileId: task.profileId,
+						droppedJobId: oldest[1].jobId,
+						droppedSurfaceId: oldest[1].surfaceId,
+						droppedSessionId: oldest[1].peer.sessionId,
+						droppedWorkerId: oldest[1].peer.workerId,
+						cap: this.#maxPendingPeerSyncsPerCompany,
+					});
+				}
+			}
+			dirty.set(key, {
+				key,
+				jobId: task.jobId,
+				surfaceId: task.surfaceId,
+				profileId: task.profileId,
+				environmentId: task.environmentId,
+				repository: task.repository,
+				mainAfter: task.mainAfter,
+				peer,
+				retryAttempt: 0,
+				notBeforeMs: 0,
+			});
 		}
-		queue.push(task);
 		this.#peerSyncSignals.set(task.profileId, signal);
 		this.#schedulePeerSyncCompany(task.profileId);
 	}
@@ -1489,11 +1583,11 @@ export class SurfaceCodeHostWorker {
 		const runner = this.#drainCompanyPeerSyncQueue(profileId).finally(() => {
 			this.#peerSyncActiveCompanies.delete(profileId);
 			this.#peerSyncRunners.delete(profileId);
-			const remaining = this.#peerSyncQueues.get(profileId);
-			if (remaining && remaining.length > 0 && !this.#peerSyncSignals.get(profileId)?.aborted) {
+			const remaining = this.#peerSyncDirty.get(profileId);
+			if (remaining && remaining.size > 0 && !this.#peerSyncSignals.get(profileId)?.aborted) {
 				this.#schedulePeerSyncCompany(profileId);
 			} else {
-				this.#peerSyncQueues.delete(profileId);
+				this.#peerSyncDirty.delete(profileId);
 				this.#peerSyncSignals.delete(profileId);
 			}
 			while (
@@ -1501,11 +1595,11 @@ export class SurfaceCodeHostWorker {
 				this.#peerSyncWaitingCompanies.length > 0
 			) {
 				const nextProfileId = this.#peerSyncWaitingCompanies.shift()!;
-				const nextQueue = this.#peerSyncQueues.get(nextProfileId);
-				if (nextQueue && nextQueue.length > 0 && !this.#peerSyncSignals.get(nextProfileId)?.aborted) {
+				const nextDirty = this.#peerSyncDirty.get(nextProfileId);
+				if (nextDirty && nextDirty.size > 0 && !this.#peerSyncSignals.get(nextProfileId)?.aborted) {
 					this.#schedulePeerSyncCompany(nextProfileId);
 				} else {
-					this.#peerSyncQueues.delete(nextProfileId);
+					this.#peerSyncDirty.delete(nextProfileId);
 					this.#peerSyncSignals.delete(nextProfileId);
 				}
 			}
@@ -1517,52 +1611,106 @@ export class SurfaceCodeHostWorker {
 		while (true) {
 			const signal = this.#peerSyncSignals.get(profileId);
 			if (!signal || signal.aborted) return;
-			const queue = this.#peerSyncQueues.get(profileId);
-			const task = queue?.shift();
-			if (!task) return;
-			for (const peer of task.peerSessions) {
-				if (signal.aborted) return;
-				try {
-					const ran = await this.#runYieldable(task.profileId, task.environmentId, signal, async (codeHostJob) => {
+			const dirty = this.#peerSyncDirty.get(profileId);
+			if (!dirty || dirty.size === 0) return;
+			const now = Date.now();
+			let selected: PendingPeerSyncEntry | undefined;
+			let earliestNotBefore = Number.POSITIVE_INFINITY;
+			for (const candidate of dirty.values()) {
+				if (candidate.notBeforeMs <= now) {
+					selected = candidate;
+					break;
+				}
+				if (candidate.notBeforeMs < earliestNotBefore) earliestNotBefore = candidate.notBeforeMs;
+			}
+			if (!selected) {
+				await delayWithAbort(Math.max(1, earliestNotBefore - now), signal);
+				continue;
+			}
+			dirty.delete(selected.key);
+			try {
+				const ran = await this.#runYieldable(
+					selected.profileId,
+					selected.environmentId,
+					signal,
+					async (codeHostJob) => {
 						const synced = await syncPeerSurfaceSessions(codeHostJob, {
-							repository: task.repository,
-							ontoSha: task.mainAfter,
-							peerSessions: [peer],
+							repository: selected.repository,
+							ontoSha: selected.mainAfter,
+							peerSessions: [selected.peer],
 						});
 						return synced[0] ?? null;
-					});
-					if (ran.yielded) {
-						this.#emit({
-							event: "surface-code-host-peer-sync-yielded",
-							jobId: task.jobId,
-							surfaceId: task.surfaceId,
-							sessionId: peer.sessionId,
-						});
-						continue;
-					}
-					if (!ran.value) continue;
-					const peerOutcome = ran.value;
-					await retryCommittedCompletion(
-						(attemptSignal) =>
-							this.#persistRebaseOutcome(
-								task.surfaceId,
-								peerOutcome.sessionId,
-								peerOutcome.result,
-								attemptSignal,
-							),
-						signal,
-						this.#completionRetryDelaysMs,
-					);
-				} catch (error) {
-					if (signal.aborted) return;
+					},
+				);
+				if (ran.yielded) {
+					const backoffMs = this.#peerSyncYieldBackoffMs[selected.retryAttempt];
+					const willRequeue = backoffMs !== undefined && !signal.aborted;
 					this.#emit({
-						event: "surface-code-host-rebase-persist-failed",
-						jobId: task.jobId,
-						surfaceId: task.surfaceId,
-						sessionId: peer.sessionId,
-						error: error instanceof Error ? error.message : String(error),
+						event: "surface-code-host-peer-sync-yielded",
+						jobId: selected.jobId,
+						surfaceId: selected.surfaceId,
+						sessionId: selected.peer.sessionId,
+						attempt: selected.retryAttempt + 1,
+						requeued: willRequeue,
 					});
+					if (willRequeue) {
+						const currentDirty = this.#peerSyncDirty.get(profileId);
+						if (currentDirty && !currentDirty.has(selected.key)) {
+							if (currentDirty.size >= this.#maxPendingPeerSyncsPerCompany) {
+								const oldest = currentDirty.entries().next().value;
+								if (oldest) {
+									currentDirty.delete(oldest[0]);
+									this.#emit({
+										event: "surface-code-host-peer-sync-queue-overflow",
+										profileId,
+										droppedJobId: oldest[1].jobId,
+										droppedSurfaceId: oldest[1].surfaceId,
+										droppedSessionId: oldest[1].peer.sessionId,
+										droppedWorkerId: oldest[1].peer.workerId,
+										cap: this.#maxPendingPeerSyncsPerCompany,
+									});
+								}
+							}
+							currentDirty.set(selected.key, {
+								...selected,
+								retryAttempt: selected.retryAttempt + 1,
+								notBeforeMs: Date.now() + backoffMs,
+							});
+						}
+					} else if (!signal.aborted) {
+						this.#emit({
+							event: "surface-code-host-peer-sync-exhausted",
+							jobId: selected.jobId,
+							surfaceId: selected.surfaceId,
+							sessionId: selected.peer.sessionId,
+							workerId: selected.peer.workerId,
+							attempts: selected.retryAttempt + 1,
+						});
+					}
+					continue;
 				}
+				if (!ran.value) continue;
+				const peerOutcome = ran.value;
+				await retryCommittedCompletion(
+					(attemptSignal) =>
+						this.#persistRebaseOutcome(
+							selected.surfaceId,
+							peerOutcome.sessionId,
+							peerOutcome.result,
+							attemptSignal,
+						),
+					signal,
+					this.#completionRetryDelaysMs,
+				);
+			} catch (error) {
+				if (signal.aborted) return;
+				this.#emit({
+					event: "surface-code-host-rebase-persist-failed",
+					jobId: selected.jobId,
+					surfaceId: selected.surfaceId,
+					sessionId: selected.peer.sessionId,
+					error: error instanceof Error ? error.message : String(error),
+				});
 			}
 		}
 	}
@@ -2287,6 +2435,341 @@ export class SurfaceCodeHostWorker {
 		);
 	}
 
+	async #readSitePlanAndTree(
+		preparedJob: CodeHostJob,
+		input: {
+			readonly repository: CloudCodingRepository;
+			readonly commitSha: string;
+			readonly treeSha: string;
+			readonly subpath?: string | null;
+			readonly productFolderRoots: readonly string[];
+		},
+	): Promise<PreparedSurfaceSite> {
+		const subpathArg = input.subpath ? { subpath: input.subpath } : {};
+		if (this.#useCombinedPlanAndTree) {
+			const combined = await readSurfacePreviewPlanAndTree(preparedJob, {
+				repository: input.repository,
+				tree: input.treeSha,
+				...subpathArg,
+			});
+			if (combined.kind === "invalid") return { status: "invalid", detail: combined.detail };
+			if (combined.kind === "app") {
+				const sharedAssets =
+					combined.files && combined.files.length > 0
+						? await readSharedIdentityAssets(preparedJob, preparedJob.signal, input.productFolderRoots)
+						: undefined;
+				return {
+					status: "app",
+					commitSha: input.commitSha,
+					treeSha: input.treeSha,
+					app: combined.app,
+					...(combined.files ? { files: combined.files } : {}),
+					...(sharedAssets ? { sharedAssets } : {}),
+				};
+			}
+			if (combined.kind === "build") {
+				return {
+					status: "build",
+					commitSha: input.commitSha,
+					treeSha: input.treeSha,
+					recipe: combined.recipe,
+				};
+			}
+			const sharedAssets = await readSharedIdentityAssets(preparedJob, preparedJob.signal, input.productFolderRoots);
+			return {
+				status: "ready",
+				commitSha: input.commitSha,
+				treeSha: input.treeSha,
+				files: combined.files,
+				sharedAssets,
+			};
+		}
+		const plan = await this.#readPlan(preparedJob, {
+			repository: input.repository,
+			tree: input.treeSha,
+			...subpathArg,
+		});
+		if (plan.kind === "invalid") return { status: "invalid", detail: plan.detail };
+		if (plan.kind === "app") {
+			if (plan.app.kind === "hybrid" && plan.app.recipe === null) {
+				try {
+					const treeData = await this.#readTree(preparedJob, {
+						repository: input.repository,
+						tree: input.treeSha,
+						...subpathArg,
+					});
+					const sharedAssets = await readSharedIdentityAssets(
+						preparedJob,
+						preparedJob.signal,
+						input.productFolderRoots,
+					);
+					return {
+						status: "app",
+						commitSha: input.commitSha,
+						treeSha: input.treeSha,
+						app: plan.app,
+						files: treeData.files,
+						sharedAssets,
+					};
+				} catch (error) {
+					if (
+						error instanceof CodeSiteTreeInvalid &&
+						(error.problem.code === "SITE_FOLDER_MISSING" || error.problem.code === "SITE_NO_INDEX")
+					) {
+						return {
+							status: "app",
+							commitSha: input.commitSha,
+							treeSha: input.treeSha,
+							app: plan.app,
+							files: [],
+						};
+					}
+					throw error;
+				}
+			}
+			return { status: "app", commitSha: input.commitSha, treeSha: input.treeSha, app: plan.app };
+		}
+		if (plan.kind === "build") {
+			return {
+				status: "build",
+				commitSha: input.commitSha,
+				treeSha: input.treeSha,
+				recipe: plan.recipe,
+			};
+		}
+		const treeData = await this.#readTree(preparedJob, {
+			repository: input.repository,
+			tree: input.treeSha,
+			...subpathArg,
+		});
+		const sharedAssets = await readSharedIdentityAssets(preparedJob, preparedJob.signal, input.productFolderRoots);
+		return {
+			status: "ready",
+			commitSha: input.commitSha,
+			treeSha: input.treeSha,
+			files: treeData.files,
+			sharedAssets,
+		};
+	}
+
+	async #deliverPreparedSite(
+		input: {
+			readonly kind: "preview" | "publish";
+			readonly id: string;
+			readonly surfaceId: string;
+			readonly profileId: string;
+			readonly environmentId: string;
+			readonly repository: CloudCodingRepository;
+			readonly leaseToken: string | null | undefined;
+			readonly title: string | null;
+			readonly promoteLive: boolean;
+			readonly productFolderRoots: readonly string[];
+			readonly planCacheKey: string | null;
+			readonly prepared: PreparedSurfaceSite;
+			readonly onFail: (detail: string) => Promise<true>;
+			readonly onComplete: (result: {
+				readonly commitSha: string;
+				readonly treeSha: string;
+				readonly versionId: string;
+			}) => Promise<void>;
+		},
+		signal: AbortSignal,
+	): Promise<boolean> {
+		const { prepared } = input;
+		if (prepared.status === "invalid") return await input.onFail(prepared.detail);
+		const label = input.kind === "preview" ? "Preview" : "Publish";
+		const idEventField = input.kind === "preview" ? { previewId: input.id } : { jobId: input.id };
+		const emitYield = (extra?: Record<string, unknown>): void => {
+			this.#emit({
+				event: "surface-code-host-yielded",
+				kind: input.kind,
+				...idEventField,
+				surfaceId: input.surfaceId,
+				...extra,
+			});
+		};
+
+		if (prepared.status === "app") {
+			let staticSite: ReadSite | null = null;
+			if (prepared.app.recipe !== null) {
+				if (!input.leaseToken) return await input.onFail(`${label} job is missing its lease`);
+				let built: "parked" | "yielded" | ReadSite;
+				try {
+					built = await this.#builtSite(
+						{
+							kind: input.kind,
+							id: input.id,
+							leaseToken: input.leaseToken,
+							profileId: input.profileId,
+							environmentId: input.environmentId,
+							repository: input.repository,
+							commitSha: prepared.commitSha,
+							treeSha: prepared.treeSha,
+							recipe: prepared.app.recipe,
+							productFolderRoots: input.productFolderRoots,
+							deferSettle: true,
+						},
+						signal,
+					);
+				} catch (error) {
+					if (input.planCacheKey) this.#previewBuildPlans.delete(input.planCacheKey);
+					if (signal.aborted) throw error;
+					return await input.onFail(
+						surfaceFailureDetail(error, prepared.app.recipe.folder, `Surface ${input.kind} build failed`, {
+							native: Boolean(this.#nativeEdge),
+						}),
+					);
+				}
+				if (built === "parked") {
+					this.#setCachedPreviewPlan(input.planCacheKey, {
+						compositeCommitSha: prepared.commitSha,
+						compositeTreeSha: prepared.treeSha,
+						recipe: prepared.app.recipe,
+						app: prepared.app,
+					});
+					return true;
+				}
+				if (built === "yielded") return false;
+				if (input.planCacheKey) this.#previewBuildPlans.delete(input.planCacheKey);
+				staticSite = built;
+			} else if (prepared.files && prepared.files.length > 0) {
+				staticSite = {
+					kind: "files",
+					treeSha: prepared.treeSha,
+					files: prepared.files,
+					sharedAssets: prepared.sharedAssets ?? {},
+				};
+			}
+
+			try {
+				const deployed = await this.#deployAppSite(
+					{
+						surfaceId: input.surfaceId,
+						profileId: input.profileId,
+						environmentId: input.environmentId,
+						repository: input.repository,
+						commitSha: prepared.commitSha,
+						treeSha: prepared.treeSha,
+						title: input.title,
+						promoteLive: input.promoteLive,
+						app: prepared.app,
+						staticSite,
+					},
+					signal,
+				);
+				if (deployed.yielded) {
+					if (deployed.reason === "rollback_live_check_uncertain") {
+						this.#emit({
+							event: "surface-code-host-rollback-uncertain",
+							kind: input.kind,
+							...idEventField,
+							surfaceId: input.surfaceId,
+							deploymentId: deployed.deploymentId,
+							upstreamAddr: deployed.upstreamAddr,
+						});
+					} else {
+						emitYield();
+					}
+					return false;
+				}
+				await input.onComplete({
+					commitSha: prepared.commitSha,
+					treeSha: prepared.treeSha,
+					versionId: deployed.versionId,
+				});
+				return true;
+			} catch (error) {
+				if (signal.aborted) throw error;
+				return await input.onFail(
+					surfaceFailureDetail(
+						error,
+						prepared.app.recipe ? prepared.app.recipe.folder : null,
+						`Surface ${input.kind} app deploy failed`,
+						{ native: Boolean(this.#nativeEdge) },
+					),
+				);
+			}
+		}
+
+		let site: ReadSite;
+		if (prepared.status === "build") {
+			if (!input.leaseToken) return await input.onFail(`${label} job is missing its lease`);
+			let built: "parked" | "yielded" | ReadSite;
+			try {
+				built = await this.#builtSite(
+					{
+						kind: input.kind,
+						id: input.id,
+						leaseToken: input.leaseToken,
+						profileId: input.profileId,
+						environmentId: input.environmentId,
+						repository: input.repository,
+						commitSha: prepared.commitSha,
+						treeSha: prepared.treeSha,
+						recipe: prepared.recipe,
+						productFolderRoots: input.productFolderRoots,
+					},
+					signal,
+				);
+			} catch (error) {
+				if (input.planCacheKey) this.#previewBuildPlans.delete(input.planCacheKey);
+				if (signal.aborted) throw error;
+				return await input.onFail(
+					surfaceFailureDetail(error, prepared.recipe.folder, `Surface ${input.kind} build failed`, {
+						native: Boolean(this.#nativeEdge),
+					}),
+				);
+			}
+			if (built === "parked") {
+				this.#setCachedPreviewPlan(input.planCacheKey, {
+					compositeCommitSha: prepared.commitSha,
+					compositeTreeSha: prepared.treeSha,
+					recipe: prepared.recipe,
+				});
+				return true;
+			}
+			if (built === "yielded") return false;
+			if (input.planCacheKey) this.#previewBuildPlans.delete(input.planCacheKey);
+			site = built;
+		} else {
+			site = {
+				kind: "files",
+				treeSha: prepared.treeSha,
+				files: prepared.files,
+				sharedAssets: prepared.sharedAssets,
+			};
+		}
+
+		try {
+			const uploaded = await this.#uploadSite(
+				{
+					surfaceId: input.surfaceId,
+					mainSha: prepared.commitSha,
+					title: input.title,
+					promoteLive: input.promoteLive,
+					site,
+				},
+				signal,
+			);
+			await input.onComplete({
+				commitSha: prepared.commitSha,
+				treeSha: prepared.treeSha,
+				versionId: uploaded.versionId,
+			});
+			return true;
+		} catch (error) {
+			if (signal.aborted) throw error;
+			return await input.onFail(
+				surfaceFailureDetail(
+					error,
+					prepared.status === "build" ? prepared.recipe.folder : null,
+					`Surface ${input.kind} upload failed`,
+					{ native: Boolean(this.#nativeEdge) },
+				),
+			);
+		}
+	}
+
 	async #runPreview(preview: ClaimedSurfacePreviewJob, signal: AbortSignal): Promise<boolean> {
 		const controlPlane = createControlPlaneBridge(this.#control);
 		const leaseField = preview.leaseToken !== undefined ? { leaseToken: preview.leaseToken } : {};
@@ -2316,134 +2799,12 @@ export class SurfaceCodeHostWorker {
 					readonly changeIds: readonly string[];
 					readonly paths: readonly string[];
 			  }
-			| { readonly status: "invalid"; readonly detail: string }
-			| {
-					readonly status: "build";
-					readonly compositeCommitSha: string;
-					readonly compositeTreeSha: string;
-					readonly recipe: SurfacePreviewRecipe;
-			  }
-			| {
-					readonly status: "app";
-					readonly compositeCommitSha: string;
-					readonly compositeTreeSha: string;
-					readonly app: SurfaceAppSpec;
-					readonly files?: readonly CodeSiteTreeFile[];
-					readonly sharedAssets?: Readonly<Record<string, string>>;
-			  }
-			| {
-					readonly status: "ready";
-					readonly compositeCommitSha: string;
-					readonly compositeTreeSha: string;
-					readonly files: readonly CodeSiteTreeFile[];
-					readonly sharedAssets: Readonly<Record<string, string>>;
-			  };
+			| PreparedSurfaceSite;
 
 		const productFolderRoots = await this.#resolveProductFolderRoots(preview.profileId, signal);
 		const planCacheKey = this.#previewPlanKey(preview, environmentId, baseSha);
 		const cachedBuildPlan = this.#getCachedPreviewPlan(planCacheKey);
 		const area = codeAreaPath(repository);
-		const subpathArg = preview.repositorySubpath ? { subpath: preview.repositorySubpath } : {};
-		const readPlanAndTree = async (
-			preparedJob: CodeHostJob,
-			compositeCommitSha: string,
-			compositeTreeSha: string,
-		): Promise<PreparedPreview> => {
-			if (this.#useCombinedPlanAndTree) {
-				const combined = await readSurfacePreviewPlanAndTree(preparedJob, {
-					repository,
-					tree: compositeTreeSha,
-					...subpathArg,
-				});
-				if (combined.kind === "invalid") return { status: "invalid", detail: combined.detail };
-				if (combined.kind === "app") {
-					const sharedAssets =
-						combined.files && combined.files.length > 0
-							? await readSharedIdentityAssets(preparedJob, preparedJob.signal, productFolderRoots)
-							: undefined;
-					return {
-						status: "app",
-						compositeCommitSha,
-						compositeTreeSha,
-						app: combined.app,
-						...(combined.files ? { files: combined.files } : {}),
-						...(sharedAssets ? { sharedAssets } : {}),
-					};
-				}
-				if (combined.kind === "build") {
-					return {
-						status: "build",
-						compositeCommitSha,
-						compositeTreeSha,
-						recipe: combined.recipe,
-					};
-				}
-				const sharedAssets = await readSharedIdentityAssets(preparedJob, preparedJob.signal, productFolderRoots);
-				return {
-					status: "ready",
-					compositeCommitSha,
-					compositeTreeSha,
-					files: combined.files,
-					sharedAssets,
-				};
-			}
-			const plan = await this.#readPlan(preparedJob, { repository, tree: compositeTreeSha, ...subpathArg });
-			if (plan.kind === "invalid") return { status: "invalid", detail: plan.detail };
-			if (plan.kind === "app") {
-				if (plan.app.kind === "hybrid" && plan.app.recipe === null) {
-					try {
-						const treeData = await this.#readTree(preparedJob, {
-							repository,
-							tree: compositeTreeSha,
-							...subpathArg,
-						});
-						const sharedAssets = await readSharedIdentityAssets(
-							preparedJob,
-							preparedJob.signal,
-							productFolderRoots,
-						);
-						return {
-							status: "app",
-							compositeCommitSha,
-							compositeTreeSha,
-							app: plan.app,
-							files: treeData.files,
-							sharedAssets,
-						};
-					} catch (error) {
-						if (
-							error instanceof CodeSiteTreeInvalid &&
-							(error.problem.code === "SITE_FOLDER_MISSING" || error.problem.code === "SITE_NO_INDEX")
-						) {
-							return { status: "app", compositeCommitSha, compositeTreeSha, app: plan.app, files: [] };
-						}
-						throw error;
-					}
-				}
-				return { status: "app", compositeCommitSha, compositeTreeSha, app: plan.app };
-			}
-			if (plan.kind === "build") {
-				return {
-					status: "build",
-					compositeCommitSha,
-					compositeTreeSha,
-					recipe: plan.recipe,
-				};
-			}
-			const treeData = await this.#readTree(preparedJob, {
-				repository,
-				tree: compositeTreeSha,
-				...subpathArg,
-			});
-			const sharedAssets = await readSharedIdentityAssets(preparedJob, preparedJob.signal, productFolderRoots);
-			return {
-				status: "ready",
-				compositeCommitSha,
-				compositeTreeSha,
-				files: treeData.files,
-				sharedAssets,
-			};
-		};
 		const composeAndRead = async (codeHostJob: CodeHostJob, seedFirst: boolean): Promise<PreparedPreview> => {
 			if (seedFirst) {
 				await prepareSurfaceRepository(codeHostJob, { repository, slug: repository.name });
@@ -2469,7 +2830,13 @@ export class SurfaceCodeHostWorker {
 				};
 			}
 			const preparedJob: CodeHostJob = { ...codeHostJob, preparedKeptArea: area };
-			return await readPlanAndTree(preparedJob, composed.compositeCommitSha, composed.compositeTreeSha);
+			return await this.#readSitePlanAndTree(preparedJob, {
+				repository,
+				commitSha: composed.compositeCommitSha,
+				treeSha: composed.compositeTreeSha,
+				subpath: preview.repositorySubpath,
+				productFolderRoots,
+			});
 		};
 		const canReadOnlyPreview =
 			(preview.changes ?? []).length === 0 &&
@@ -2481,14 +2848,14 @@ export class SurfaceCodeHostWorker {
 			prepared = cachedBuildPlan.app
 				? {
 						status: "app",
-						compositeCommitSha: cachedBuildPlan.compositeCommitSha,
-						compositeTreeSha: cachedBuildPlan.compositeTreeSha,
+						commitSha: cachedBuildPlan.compositeCommitSha,
+						treeSha: cachedBuildPlan.compositeTreeSha,
 						app: cachedBuildPlan.app,
 					}
 				: {
 						status: "build",
-						compositeCommitSha: cachedBuildPlan.compositeCommitSha,
-						compositeTreeSha: cachedBuildPlan.compositeTreeSha,
+						commitSha: cachedBuildPlan.compositeCommitSha,
+						treeSha: cachedBuildPlan.compositeTreeSha,
 						recipe: cachedBuildPlan.recipe,
 					};
 		} else {
@@ -2543,195 +2910,38 @@ export class SurfaceCodeHostWorker {
 			);
 			return true;
 		}
-		if (prepared.status === "invalid") return await fail(prepared.detail);
-
-		if (prepared.status === "app") {
-			let staticSite: ReadSite | null = null;
-			if (prepared.app.recipe !== null) {
-				if (!preview.leaseToken) return await fail("Preview job is missing its lease");
-				let built: "parked" | "yielded" | ReadSite;
-				try {
-					built = await this.#builtSite(
+		return await this.#deliverPreparedSite(
+			{
+				kind: "preview",
+				id: preview.previewId,
+				surfaceId: preview.surfaceId,
+				profileId: preview.profileId,
+				environmentId,
+				repository,
+				leaseToken: preview.leaseToken,
+				title: `Preview ${preview.shortHostId}`,
+				promoteLive: false,
+				productFolderRoots,
+				planCacheKey,
+				prepared,
+				onFail: fail,
+				onComplete: async ({ treeSha, versionId }) => {
+					await controlPlane.completeSurfacePreview(
 						{
-							kind: "preview",
-							id: preview.previewId,
-							leaseToken: preview.leaseToken,
-							profileId: preview.profileId,
-							environmentId,
-							repository,
-							commitSha: prepared.compositeCommitSha,
-							treeSha: prepared.compositeTreeSha,
-							recipe: prepared.app.recipe,
-							productFolderRoots,
-							deferSettle: true,
+							previewId: preview.previewId,
+							status: "ready",
+							compositeTreeSha: treeSha,
+							siteVersionId: versionId,
+							conflictReport: null,
+							errorDetail: null,
+							...leaseField,
 						},
 						signal,
 					);
-				} catch (error) {
-					if (planCacheKey) this.#previewBuildPlans.delete(planCacheKey);
-					if (signal.aborted) throw error;
-					return await fail(
-						surfaceFailureDetail(error, prepared.app.recipe.folder, "Surface preview build failed", {
-							native: Boolean(this.#nativeEdge),
-						}),
-					);
-				}
-				if (built === "parked") {
-					this.#setCachedPreviewPlan(planCacheKey, {
-						compositeCommitSha: prepared.compositeCommitSha,
-						compositeTreeSha: prepared.compositeTreeSha,
-						recipe: prepared.app.recipe,
-						app: prepared.app,
-					});
-					return true;
-				}
-				if (built === "yielded") return false;
-				if (planCacheKey) this.#previewBuildPlans.delete(planCacheKey);
-				staticSite = built;
-			} else if (prepared.files && prepared.files.length > 0) {
-				staticSite = {
-					kind: "files",
-					treeSha: prepared.compositeTreeSha,
-					files: prepared.files,
-					sharedAssets: prepared.sharedAssets ?? {},
-				};
-			}
-
-			try {
-				const deployed = await this.#deployAppSite(
-					{
-						surfaceId: preview.surfaceId,
-						profileId: preview.profileId,
-						environmentId,
-						repository,
-						commitSha: prepared.compositeCommitSha,
-						treeSha: prepared.compositeTreeSha,
-						title: `Preview ${preview.shortHostId}`,
-						promoteLive: false,
-						app: prepared.app,
-						staticSite,
-					},
-					signal,
-				);
-				if (deployed.yielded) {
-					this.#emit({
-						event: "surface-code-host-yielded",
-						kind: "preview",
-						previewId: preview.previewId,
-						surfaceId: preview.surfaceId,
-					});
-					return false;
-				}
-				await controlPlane.completeSurfacePreview(
-					{
-						previewId: preview.previewId,
-						status: "ready",
-						compositeTreeSha: prepared.compositeTreeSha,
-						siteVersionId: deployed.versionId,
-						conflictReport: null,
-						errorDetail: null,
-						...leaseField,
-					},
-					signal,
-				);
-				return true;
-			} catch (error) {
-				if (signal.aborted) throw error;
-				return await fail(
-					surfaceFailureDetail(
-						error,
-						prepared.app.recipe ? prepared.app.recipe.folder : null,
-						"Surface preview app deploy failed",
-						{ native: Boolean(this.#nativeEdge) },
-					),
-				);
-			}
-		}
-
-		let site: ReadSite;
-		if (prepared.status === "build") {
-			if (!preview.leaseToken) return await fail("Preview job is missing its lease");
-			let built: "parked" | "yielded" | ReadSite;
-			try {
-				built = await this.#builtSite(
-					{
-						kind: "preview",
-						id: preview.previewId,
-						leaseToken: preview.leaseToken,
-						profileId: preview.profileId,
-						environmentId,
-						repository,
-						commitSha: prepared.compositeCommitSha,
-						treeSha: prepared.compositeTreeSha,
-						recipe: prepared.recipe,
-						productFolderRoots,
-					},
-					signal,
-				);
-			} catch (error) {
-				if (planCacheKey) this.#previewBuildPlans.delete(planCacheKey);
-				if (signal.aborted) throw error;
-				return await fail(
-					surfaceFailureDetail(error, prepared.recipe.folder, "Surface preview build failed", {
-						native: Boolean(this.#nativeEdge),
-					}),
-				);
-			}
-			if (built === "parked") {
-				this.#setCachedPreviewPlan(planCacheKey, {
-					compositeCommitSha: prepared.compositeCommitSha,
-					compositeTreeSha: prepared.compositeTreeSha,
-					recipe: prepared.recipe,
-				});
-				return true;
-			}
-			if (built === "yielded") return false;
-			if (planCacheKey) this.#previewBuildPlans.delete(planCacheKey);
-			site = built;
-		} else {
-			site = {
-				kind: "files",
-				treeSha: prepared.compositeTreeSha,
-				files: prepared.files,
-				sharedAssets: prepared.sharedAssets,
-			};
-		}
-
-		try {
-			const uploaded = await this.#uploadSite(
-				{
-					surfaceId: preview.surfaceId,
-					mainSha: prepared.compositeCommitSha,
-					title: `Preview ${preview.shortHostId}`,
-					promoteLive: false,
-					site,
 				},
-				signal,
-			);
-			await controlPlane.completeSurfacePreview(
-				{
-					previewId: preview.previewId,
-					status: "ready",
-					compositeTreeSha: prepared.compositeTreeSha,
-					siteVersionId: uploaded.versionId,
-					conflictReport: null,
-					errorDetail: null,
-					...leaseField,
-				},
-				signal,
-			);
-			return true;
-		} catch (error) {
-			if (signal.aborted) throw error;
-			return await fail(
-				surfaceFailureDetail(
-					error,
-					prepared.status === "build" ? prepared.recipe.folder : null,
-					"Surface preview upload failed",
-					{ native: Boolean(this.#nativeEdge) },
-				),
-			);
-		}
+			},
+			signal,
+		);
 	}
 
 	async #runMerge(merge: ClaimedSurfaceMergeJob, signal: AbortSignal, backgroundSignal: AbortSignal): Promise<void> {
@@ -2801,7 +3011,7 @@ export class SurfaceCodeHostWorker {
 						this.#completionRetryDelaysMs,
 					);
 				} catch (error) {
-					this.#report?.({
+					this.#emit({
 						event: "surface-code-host-rebase-persist-failed",
 						jobId: merge.jobId,
 						surfaceId: merge.surfaceId,
@@ -2853,30 +3063,6 @@ export class SurfaceCodeHostWorker {
 					? pub.payload.liveHeadSha
 					: null;
 
-		type PreparedPublish =
-			| { readonly status: "invalid"; readonly detail: string }
-			| {
-					readonly status: "build";
-					readonly headSha: string;
-					readonly treeSha: string;
-					readonly recipe: SurfacePreviewRecipe;
-			  }
-			| {
-					readonly status: "app";
-					readonly headSha: string;
-					readonly treeSha: string;
-					readonly app: SurfaceAppSpec;
-					readonly files?: readonly CodeSiteTreeFile[];
-					readonly sharedAssets?: Readonly<Record<string, string>>;
-			  }
-			| {
-					readonly status: "ready";
-					readonly headSha: string;
-					readonly treeSha: string;
-					readonly files: readonly CodeSiteTreeFile[];
-					readonly sharedAssets: Readonly<Record<string, string>>;
-			  };
-
 		const environmentId = pub.environmentId;
 		const failPublish = async (errorDetail: string): Promise<true> => {
 			await controlPlane.completeSurfacePublish(
@@ -2887,8 +3073,7 @@ export class SurfaceCodeHostWorker {
 		};
 		const productFolderRoots = await this.#resolveProductFolderRoots(pub.profileId, signal);
 		const area = codeAreaPath(repository);
-		const pubSubpathArg = pub.repositorySubpath ? { subpath: pub.repositorySubpath } : {};
-		const readPublish = async (codeHostJob: CodeHostJob, seedFirst: boolean): Promise<PreparedPublish> => {
+		const readPublish = async (codeHostJob: CodeHostJob, seedFirst: boolean): Promise<PreparedSurfaceSite> => {
 			if (seedFirst) {
 				await prepareSurfaceRepository(codeHostJob, { repository, slug: repository.name });
 			}
@@ -2897,102 +3082,19 @@ export class SurfaceCodeHostWorker {
 				readOnly: !seedFirst,
 			});
 			const preparedJob: CodeHostJob = { ...codeHostJob, preparedKeptArea: area };
-			if (this.#useCombinedPlanAndTree) {
-				const combined = await readSurfacePreviewPlanAndTree(preparedJob, {
-					repository,
-					tree: resolved.treeSha,
-					...pubSubpathArg,
-				});
-				if (combined.kind === "invalid") return { status: "invalid", detail: combined.detail };
-				if (combined.kind === "app") {
-					const sharedAssets =
-						combined.files && combined.files.length > 0
-							? await readSharedIdentityAssets(preparedJob, preparedJob.signal, productFolderRoots)
-							: undefined;
-					return {
-						status: "app",
-						headSha: resolved.headSha,
-						treeSha: resolved.treeSha,
-						app: combined.app,
-						...(combined.files ? { files: combined.files } : {}),
-						...(sharedAssets ? { sharedAssets } : {}),
-					};
-				}
-				if (combined.kind === "build") {
-					return {
-						status: "build",
-						headSha: resolved.headSha,
-						treeSha: resolved.treeSha,
-						recipe: combined.recipe,
-					};
-				}
-				const sharedAssets = await readSharedIdentityAssets(preparedJob, preparedJob.signal, productFolderRoots);
-				return {
-					status: "ready",
-					headSha: resolved.headSha,
-					treeSha: resolved.treeSha,
-					files: combined.files,
-					sharedAssets,
-				};
-			}
-			const plan = await this.#readPlan(preparedJob, { repository, tree: resolved.treeSha, ...pubSubpathArg });
-			if (plan.kind === "invalid") return { status: "invalid", detail: plan.detail };
-			if (plan.kind === "app") {
-				if (plan.app.kind === "hybrid" && plan.app.recipe === null) {
-					try {
-						const treeData = await this.#readTree(preparedJob, {
-							repository,
-							tree: resolved.treeSha,
-							...pubSubpathArg,
-						});
-						const sharedAssets = await readSharedIdentityAssets(
-							preparedJob,
-							preparedJob.signal,
-							productFolderRoots,
-						);
-						return {
-							status: "app",
-							headSha: resolved.headSha,
-							treeSha: resolved.treeSha,
-							app: plan.app,
-							files: treeData.files,
-							sharedAssets,
-						};
-					} catch (error) {
-						if (
-							error instanceof CodeSiteTreeInvalid &&
-							(error.problem.code === "SITE_FOLDER_MISSING" || error.problem.code === "SITE_NO_INDEX")
-						) {
-							return {
-								status: "app",
-								headSha: resolved.headSha,
-								treeSha: resolved.treeSha,
-								app: plan.app,
-								files: [],
-							};
-						}
-						throw error;
-					}
-				}
-				return { status: "app", headSha: resolved.headSha, treeSha: resolved.treeSha, app: plan.app };
-			}
-			if (plan.kind === "build")
-				return { status: "build", headSha: resolved.headSha, treeSha: resolved.treeSha, recipe: plan.recipe };
-			const treeData = await this.#readTree(preparedJob, { repository, tree: resolved.treeSha, ...pubSubpathArg });
-			const sharedAssets = await readSharedIdentityAssets(preparedJob, preparedJob.signal, productFolderRoots);
-			return {
-				status: "ready",
-				headSha: resolved.headSha,
+			return await this.#readSitePlanAndTree(preparedJob, {
+				repository,
+				commitSha: resolved.headSha,
 				treeSha: resolved.treeSha,
-				files: treeData.files,
-				sharedAssets,
-			};
+				subpath: pub.repositorySubpath,
+				productFolderRoots,
+			});
 		};
-		let prepared: PreparedPublish;
+		let prepared: PreparedSurfaceSite;
 		try {
-			let ran: { readonly yielded: false; readonly value: PreparedPublish } | { readonly yielded: true };
+			let ran: { readonly yielded: false; readonly value: PreparedSurfaceSite } | { readonly yielded: true };
 			try {
-				ran = await this.#runYieldable<PreparedPublish>(
+				ran = await this.#runYieldable<PreparedSurfaceSite>(
 					pub.profileId,
 					environmentId,
 					signal,
@@ -3001,7 +3103,7 @@ export class SurfaceCodeHostWorker {
 				);
 			} catch (error) {
 				if (!isUnseededAreaRefusal(error) || signal.aborted) throw error;
-				ran = await this.#runYieldable<PreparedPublish>(pub.profileId, environmentId, signal, (codeHostJob) =>
+				ran = await this.#runYieldable<PreparedSurfaceSite>(pub.profileId, environmentId, signal, (codeHostJob) =>
 					readPublish(codeHostJob, true),
 				);
 			}
@@ -3021,181 +3123,35 @@ export class SurfaceCodeHostWorker {
 				surfaceFailureDetail(error, null, "Surface publish read failed", { native: Boolean(this.#nativeEdge) }),
 			);
 		}
-		if (prepared.status === "invalid") return await failPublish(prepared.detail);
-
-		if (prepared.status === "app") {
-			let staticSite: ReadSite | null = null;
-			if (prepared.app.recipe !== null) {
-				if (!pub.leaseToken) return await failPublish("Publish job is missing its lease");
-				let built: "parked" | "yielded" | ReadSite;
-				try {
-					built = await this.#builtSite(
+		return await this.#deliverPreparedSite(
+			{
+				kind: "publish",
+				id: pub.jobId,
+				surfaceId: pub.surfaceId,
+				profileId: pub.profileId,
+				environmentId,
+				repository,
+				leaseToken: pub.leaseToken,
+				title: null,
+				promoteLive: true,
+				productFolderRoots,
+				planCacheKey: null,
+				prepared,
+				onFail: failPublish,
+				onComplete: async ({ commitSha }) => {
+					await controlPlane.completeSurfacePublish(
 						{
-							kind: "publish",
-							id: pub.jobId,
-							leaseToken: pub.leaseToken,
-							profileId: pub.profileId,
-							environmentId,
-							repository,
-							commitSha: prepared.headSha,
-							treeSha: prepared.treeSha,
-							recipe: prepared.app.recipe,
-							productFolderRoots,
-							deferSettle: true,
+							jobId: pub.jobId,
+							status: "published",
+							publishedHeadSha: commitSha,
+							...leaseField,
 						},
 						signal,
 					);
-				} catch (error) {
-					if (signal.aborted) throw error;
-					return await failPublish(
-						surfaceFailureDetail(error, prepared.app.recipe.folder, "Surface publish build failed", {
-							native: Boolean(this.#nativeEdge),
-						}),
-					);
-				}
-				if (built === "parked") return true;
-				if (built === "yielded") return false;
-				staticSite = built;
-			} else if (prepared.files && prepared.files.length > 0) {
-				staticSite = {
-					kind: "files",
-					treeSha: prepared.treeSha,
-					files: prepared.files,
-					sharedAssets: prepared.sharedAssets ?? {},
-				};
-			}
-
-			try {
-				const deployed = await this.#deployAppSite(
-					{
-						surfaceId: pub.surfaceId,
-						profileId: pub.profileId,
-						environmentId,
-						repository,
-						commitSha: prepared.headSha,
-						treeSha: prepared.treeSha,
-						title: null,
-						promoteLive: true,
-						app: prepared.app,
-						staticSite,
-					},
-					signal,
-				);
-				if (deployed.yielded) {
-					if (deployed.reason === "rollback_live_check_uncertain") {
-						this.#emit({
-							event: "surface-code-host-rollback-uncertain",
-							kind: "publish",
-							jobId: pub.jobId,
-							surfaceId: pub.surfaceId,
-							deploymentId: deployed.deploymentId,
-							upstreamAddr: deployed.upstreamAddr,
-						});
-					} else {
-						this.#emit({
-							event: "surface-code-host-yielded",
-							kind: "publish",
-							jobId: pub.jobId,
-							surfaceId: pub.surfaceId,
-						});
-					}
-					return false;
-				}
-				await controlPlane.completeSurfacePublish(
-					{
-						jobId: pub.jobId,
-						status: "published",
-						publishedHeadSha: prepared.headSha,
-						...leaseField,
-					},
-					signal,
-				);
-				return true;
-			} catch (error) {
-				if (signal.aborted) throw error;
-				return await failPublish(
-					surfaceFailureDetail(
-						error,
-						prepared.app.recipe ? prepared.app.recipe.folder : null,
-						"Surface publish app deploy failed",
-						{ native: Boolean(this.#nativeEdge) },
-					),
-				);
-			}
-		}
-
-		let site: ReadSite;
-		if (prepared.status === "build") {
-			if (!pub.leaseToken) return await failPublish("Publish job is missing its lease");
-			let built: "parked" | "yielded" | ReadSite;
-			try {
-				built = await this.#builtSite(
-					{
-						kind: "publish",
-						id: pub.jobId,
-						leaseToken: pub.leaseToken,
-						profileId: pub.profileId,
-						environmentId,
-						repository,
-						commitSha: prepared.headSha,
-						treeSha: prepared.treeSha,
-						recipe: prepared.recipe,
-						productFolderRoots,
-					},
-					signal,
-				);
-			} catch (error) {
-				if (signal.aborted) throw error;
-				return await failPublish(
-					surfaceFailureDetail(error, prepared.recipe.folder, "Surface publish build failed", {
-						native: Boolean(this.#nativeEdge),
-					}),
-				);
-			}
-			if (built === "parked") return true;
-			if (built === "yielded") return false;
-			site = built;
-		} else {
-			site = {
-				kind: "files",
-				treeSha: prepared.treeSha,
-				files: prepared.files,
-				sharedAssets: prepared.sharedAssets,
-			};
-		}
-
-		try {
-			await this.#uploadSite(
-				{
-					surfaceId: pub.surfaceId,
-					mainSha: prepared.headSha,
-					title: null,
-					promoteLive: true,
-					site,
 				},
-				signal,
-			);
-			await controlPlane.completeSurfacePublish(
-				{
-					jobId: pub.jobId,
-					status: "published",
-					publishedHeadSha: prepared.headSha,
-					...leaseField,
-				},
-				signal,
-			);
-			return true;
-		} catch (error) {
-			if (signal.aborted) throw error;
-			return await failPublish(
-				surfaceFailureDetail(
-					error,
-					prepared.status === "build" ? prepared.recipe.folder : null,
-					"Surface publish upload failed",
-					{ native: Boolean(this.#nativeEdge) },
-				),
-			);
-		}
+			},
+			signal,
+		);
 	}
 
 	async #runCleanup(cleanup: ClaimedSurfaceCleanupJob, signal: AbortSignal): Promise<boolean> {

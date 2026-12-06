@@ -1,19 +1,12 @@
 import { createHash } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { Writable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { createGunzip } from "node:zlib";
 import { isUuid } from "@qorpera/contracts";
 import { codeFolderRefuses } from "./code-folder-names.ts";
-import {
-	CodeHostJobFailure,
-	CodeHostRefusal,
-	MAX_PACK,
-	moveBase,
-	type Run,
-	SHA,
-	withJob,
-	ZERO,
-} from "./code-host-jobs.ts";
+import { CodeHostJobFailure, CodeHostRefusal, MAX_PACK, moveBase, SHA, withJob, ZERO } from "./code-host-jobs.ts";
 import type { CodeHostJobs } from "./code-host-views.ts";
 import { CodingControlRefused } from "./coding-executor.ts";
 
@@ -61,6 +54,7 @@ interface RefUpdateCommand {
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 120_000;
 const RECORD_PUSH_TIMEOUT_MS = 15_000;
+const ROLLBACK_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_UPLOAD_PACK_BYTES = 8 * 1024 * 1024;
 const DEFAULT_MAX_RECEIVE_PACK_BYTES = 64 * 1024 * 1024;
 const MAX_ADVERTISE_BYTES = 16 * 1024 * 1024;
@@ -239,39 +233,52 @@ function parseVerifiedToken(value: unknown): VerifiedGitToken {
 	return { tokenId, companyId, environmentId, owner, name, defaultBranch: defaultBranch.trim() };
 }
 
-async function readRequestBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
-	const chunks: Buffer[] = [];
-	let total = 0;
+async function readRequestBody(req: IncomingMessage, maxBytes: number, signal: AbortSignal): Promise<Buffer> {
+	signal.throwIfAborted();
 	const encoding = (req.headers["content-encoding"] ?? "").toLowerCase().trim();
 	if (encoding && encoding !== "identity" && encoding !== "gzip") {
 		throw new CodeHostRefusal("GIT_HTTP_UNSUPPORTED_ENCODING");
 	}
-	const gunzip = encoding === "gzip" ? createGunzip() : null;
-	const stream = gunzip ? req.pipe(gunzip) : req;
-	try {
-		for await (const chunk of stream) {
+	const chunks: Buffer[] = [];
+	let total = 0;
+	let tooLarge = false;
+	const collector = new Writable({
+		write(chunk, _enc, callback) {
 			const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
 			total += buf.length;
 			if (total > maxBytes) {
-				gunzip?.destroy();
-				req.destroy();
-				throw new CodeHostRefusal("GIT_HTTP_BODY_TOO_LARGE");
+				tooLarge = true;
+				callback(new CodeHostRefusal("GIT_HTTP_BODY_TOO_LARGE"));
+				return;
 			}
 			chunks.push(buf);
+			callback();
+		},
+	});
+	const gunzip = encoding === "gzip" ? createGunzip() : null;
+	try {
+		if (gunzip) {
+			await pipeline(req, gunzip, collector, { signal });
+		} else {
+			await pipeline(req, collector, { signal });
 		}
 	} catch (error) {
-		if (error instanceof CodeHostRefusal) throw error;
-		if (gunzip) throw new CodeHostRefusal("GIT_HTTP_INVALID_GZIP");
+		if (tooLarge || error instanceof CodeHostRefusal) {
+			throw error instanceof CodeHostRefusal ? error : new CodeHostRefusal("GIT_HTTP_BODY_TOO_LARGE");
+		}
+		if (signal.aborted) {
+			throw signal.reason ?? error;
+		}
+		if (gunzip) {
+			const code = error && typeof error === "object" ? (error as { code?: unknown }).code : undefined;
+			if (code === "ERR_STREAM_PREMATURE_CLOSE" || code === "ECONNRESET") {
+				throw error;
+			}
+			throw new CodeHostRefusal("GIT_HTTP_INVALID_GZIP");
+		}
 		throw error;
 	}
 	return Buffer.concat(chunks, total);
-}
-
-async function readRefSha(run: Run, refName: string): Promise<string | null> {
-	const res = await run.git(run.repo, ["rev-parse", "--verify", "--quiet", refName]);
-	if (res.status !== 0) return null;
-	const sha = res.stdout.toString("utf8").trim();
-	return SHA.test(sha) ? sha : null;
 }
 
 export class CodeGitHttpServer {
@@ -452,7 +459,7 @@ export class CodeGitHttpServer {
 
 			const maxBody =
 				route.endpoint === "git-receive-pack" ? this.#maxReceivePackBodyBytes : this.#maxUploadPackBodyBytes;
-			const body = await readRequestBody(req, maxBody);
+			const body = await readRequestBody(req, maxBody, controller.signal);
 
 			if (route.endpoint === "git-upload-pack") {
 				const out = await this.#hosts.run(
@@ -503,11 +510,8 @@ export class CodeGitHttpServer {
 				async (job) =>
 					withJob(job, repository, async (run) => {
 						const area = await run.prepare();
-						const refSnapshots = new Map<string, string | null>();
-						const trackedRefs = new Set<string>([defaultRef, ...commands.map((cmd) => cmd.refName)]);
-						for (const refName of trackedRefs) {
-							refSnapshots.set(refName, await readRefSha(run, refName));
-						}
+						const trackedRefs = [...new Set<string>([defaultRef, ...commands.map((cmd) => cmd.refName)])];
+						const refSnapshots = await run.refShas(trackedRefs);
 						const mainBefore = refSnapshots.get(defaultRef) ?? null;
 						const result = await run.command(
 							[
@@ -528,7 +532,7 @@ export class CodeGitHttpServer {
 						if (result.status !== 0) {
 							throw new CodeHostJobFailure("GIT_HTTP_RECEIVE_PACK_FAILED", result.stderr);
 						}
-						const mainAfter = await readRefSha(run, defaultRef);
+						const mainAfter = (await run.refShas([defaultRef])).get(defaultRef) ?? null;
 						if (mainAfter && mainAfter !== mainBefore) {
 							try {
 								const records = await run.checkNames(run.repo, mainAfter);
@@ -538,18 +542,45 @@ export class CodeGitHttpServer {
 								}
 								await moveBase(run, area.main, defaultRef, mainAfter, mainAfter);
 							} catch (error) {
-								for (const [refName, priorSha] of refSnapshots.entries()) {
-									const currentSha = await readRefSha(run, refName);
-									if (currentSha === priorSha) continue;
-									if (priorSha === null) {
-										if (currentSha) {
-											await run.git(run.repo, ["update-ref", "-d", refName, currentSha]);
+								// WHY: Rollback must execute even when the caller request or job.signal has already aborted.
+								const rollbackSignal = AbortSignal.timeout(ROLLBACK_TIMEOUT_MS);
+								try {
+									const currentRefs = await run.refShas(trackedRefs, { signal: rollbackSignal });
+									const updates: string[] = [];
+									for (const [refName, priorSha] of refSnapshots.entries()) {
+										const currentSha = currentRefs.get(refName) ?? null;
+										if (currentSha === priorSha) continue;
+										if (priorSha === null) {
+											if (currentSha) updates.push(`delete ${refName} ${currentSha}\n`);
+										} else if (currentSha) {
+											updates.push(`update ${refName} ${priorSha} ${currentSha}\n`);
+										} else {
+											updates.push(`create ${refName} ${priorSha}\n`);
 										}
-									} else if (currentSha) {
-										await run.git(run.repo, ["update-ref", refName, priorSha, currentSha]);
-									} else {
-										await run.git(run.repo, ["update-ref", refName, priorSha]);
 									}
+									if (updates.length > 0) {
+										const rolled = await run.git(run.repo, ["update-ref", "--no-deref", "--stdin"], {
+											stdin: Buffer.from(updates.join(""), "utf8"),
+											signal: rollbackSignal,
+										});
+										if (rolled.status !== 0) {
+											this.#report({
+												event: "code-git-http-rollback-error",
+												companyId: verified.companyId,
+												owner: verified.owner,
+												name: verified.name,
+												detail: rolled.stderr,
+											});
+										}
+									}
+								} catch (rollbackError) {
+									this.#report({
+										event: "code-git-http-rollback-error",
+										companyId: verified.companyId,
+										owner: verified.owner,
+										name: verified.name,
+										code: rollbackError instanceof Error ? rollbackError.message : "UNKNOWN",
+									});
 								}
 								throw error;
 							}
@@ -588,7 +619,7 @@ export class CodeGitHttpServer {
 			});
 			res.end(receiveOutcome.stdout);
 		} catch (error) {
-			if (!res.headersSent) {
+			if (!res.headersSent && !res.destroyed) {
 				if (error instanceof CodeHostRefusal) {
 					const status = error.code === "GIT_HTTP_BODY_TOO_LARGE" ? 413 : 400;
 					res.writeHead(status, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });

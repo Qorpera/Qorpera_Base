@@ -2665,7 +2665,7 @@ describe("a member's action on a desktop they hold (20260930713000)", () => {
 		await expect(plain.memberAct(f.act, f.signal)).rejects.toThrow("MACHINE_COMMAND_ROUTE_UNAVAILABLE");
 	});
 
-	it("reuses a live 10s desktop pass on memberAct with zero SQL, enforces shared rate limits, supports combined withStreamTicket, and falls back on miss, expiry, or revocation", async () => {
+	it("supports combined withStreamTicket on memberPointer and always authorizes memberAct through SQL while revoking cached pointer passes on non-transient refusals", async () => {
 		const f = fixture();
 		const passId = randomUUID();
 		let pointerAnswer: Record<string, unknown> = {
@@ -2735,9 +2735,14 @@ describe("a member's action on a desktop they hold (20260930713000)", () => {
 			shared: true as const,
 			generation: 4,
 		};
+		// WHY: memberAct must always authorize through SQL even when a live pointer pass exists so folder taint, lease expiry, audit rows, and revocations cannot be bypassed.
 		expect(await router.memberAct(sharedAct, f.signal)).toEqual({ exitCode: 0 });
-		expect(f.memberShareBegin).not.toHaveBeenCalled();
-		expect(controlCall).not.toHaveBeenCalled();
+		expect(f.memberShareBegin).toHaveBeenCalledTimes(1);
+		expect(controlCall).toHaveBeenCalledWith(
+			"qorpera_member_machine_desktop_act_authority",
+			expect.anything(),
+			expect.anything(),
+		);
 		expect(f.host.memberAct).toHaveBeenCalledWith(
 			expect.objectContaining({
 				placementId: f.placementId,
@@ -2745,33 +2750,24 @@ describe("a member's action on a desktop they hold (20260930713000)", () => {
 				seat: 4,
 				userId: f.userId,
 				shared: true,
-				passVerified: true,
 			}),
 			f.signal,
 		);
-		// WHY: Mismatched generation or token must miss the desktop pass cache and fall back to SQL authority.
-		await router.memberAct({ ...sharedAct, generation: 5 }, f.signal);
-		expect(f.memberShareBegin).toHaveBeenCalledTimes(1);
-		await router.memberAct({ ...sharedAct, token: "eyJh.eyJz.b3RoZXI" }, f.signal);
-		expect(f.memberShareBegin).toHaveBeenCalledTimes(2);
-		// WHY: Non-transient refusal revokes the cached pass so subsequent calls fall back to SQL.
-		f.host.memberAct.mockResolvedValueOnce({ refused: "DESKTOP_MEMBER_IN_CONTROL" });
-		await expect(router.memberAct(sharedAct, f.signal)).rejects.toMatchObject({ code: "DESKTOP_MEMBER_IN_CONTROL" });
-		await router.memberAct(sharedAct, f.signal);
-		expect(f.memberShareBegin).toHaveBeenCalledTimes(3);
-
-		// WHY: Shared rate limit (25 actions in 5 seconds) is enforced even on cached desktop passes.
-		const passId2 = randomUUID();
-		memberPointerBegin.mockResolvedValueOnce(passId2);
-		pointerAnswer = { ...pointerAnswer, passId: passId2 };
-		await router.memberPointer(
-			{ companyId: f.companyId, machineId: f.machineId, token: "eyJh.eyJz.c2ln", begin: { generation: 4 } },
+		expect(f.host.memberAct).toHaveBeenCalledWith(
+			expect.not.objectContaining({ passVerified: expect.anything() }),
 			f.signal,
 		);
-		for (let i = 0; i < 23; i++) await router.memberAct(sharedAct, f.signal);
-		await expect(router.memberAct(sharedAct, f.signal)).rejects.toMatchObject({ code: "DESKTOP_ACTIONS_TOO_FAST" });
 
-		// WHY: Private holds also reuse a matching live pass and require exact epoch + seat match.
+		f.host.memberAct.mockResolvedValueOnce({ refused: "DESKTOP_MEMBER_IN_CONTROL" });
+		await expect(router.memberAct(sharedAct, f.signal)).rejects.toMatchObject({ code: "DESKTOP_MEMBER_IN_CONTROL" });
+		expect(f.memberShareBegin).toHaveBeenCalledTimes(2);
+		await expect(
+			router.memberPointer(
+				{ companyId: f.companyId, machineId: f.machineId, token: "eyJh.eyJz.c2ln", pass: passId, x: 1, y: 2 },
+				f.signal,
+			),
+		).rejects.toMatchObject({ code: "POINTER_PASS_ENDED" });
+
 		sqlActAnswer = () => f.answer("mx-a");
 		const privPass = randomUUID();
 		memberPointerBegin.mockResolvedValueOnce(privPass);
@@ -2783,10 +2779,12 @@ describe("a member's action on a desktop they hold (20260930713000)", () => {
 		f.memberActBegin.mockClear();
 		controlCall.mockClear();
 		expect(await router.memberAct(f.act, f.signal)).toEqual({ exitCode: 0 });
-		expect(f.memberActBegin).not.toHaveBeenCalled();
-		expect(controlCall).not.toHaveBeenCalled();
-		await router.memberAct({ ...f.act, epoch: 5 }, f.signal);
 		expect(f.memberActBegin).toHaveBeenCalledTimes(1);
+		expect(controlCall).toHaveBeenCalledWith(
+			"qorpera_member_machine_desktop_act_authority",
+			expect.anything(),
+			expect.anything(),
+		);
 	});
 
 	it("runs only the action SQL let in: its record must be this one's, a text by its length", async () => {

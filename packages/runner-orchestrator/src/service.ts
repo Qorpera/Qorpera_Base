@@ -23,10 +23,8 @@ export interface CloudRunnerOrchestratorServiceConfig {
 	providerAdapterId: string;
 	providerServiceToken: string;
 	pollIntervalMs: number;
-	/** Control renewal, reconcilers and retained claims; defaults to 2 s. */
 	reconcileIntervalMs?: number;
 	dispatchConcurrency: number;
-	/** Push wake-ups over Supabase Realtime (off unless configured): the slow poll that backs them up. */
 	wake?: { backstopMs: number };
 	surfaceWorkerEnabled?: boolean;
 }
@@ -41,6 +39,7 @@ export interface CloudRunnerOrchestratorSurfaceWorkerOptions {
 	readonly runAutomationJob?: SurfaceWorkerLoopPorts["runAutomationJob"];
 	readonly onEvent?: SurfaceWorkerLoopPorts["onEvent"];
 	readonly pollIntervalMs?: number;
+	readonly backstopPollIntervalMs?: number;
 	readonly batchLimit?: number;
 }
 
@@ -69,6 +68,7 @@ export type DefaultSurfaceWorkerOverrides = Partial<Omit<SurfaceExecutionBridgeP
 	readonly runAutomationJob?: SurfaceWorkerLoopPorts["runAutomationJob"];
 	readonly onEvent?: SurfaceWorkerLoopPorts["onEvent"];
 	readonly pollIntervalMs?: number;
+	readonly backstopPollIntervalMs?: number;
 	readonly batchLimit?: number;
 };
 
@@ -237,6 +237,9 @@ export function createDefaultSurfaceWorkerConfig(
 			}),
 		onEvent: logEvent,
 		...(overrides.pollIntervalMs !== undefined ? { pollIntervalMs: overrides.pollIntervalMs } : {}),
+		...(overrides.backstopPollIntervalMs !== undefined
+			? { backstopPollIntervalMs: overrides.backstopPollIntervalMs }
+			: {}),
 		...(overrides.batchLimit !== undefined ? { batchLimit: overrides.batchLimit } : {}),
 	};
 }
@@ -298,6 +301,9 @@ export function createSurfaceWorkerLoop(
 		},
 		{
 			...(options.pollIntervalMs !== undefined ? { pollIntervalMs: options.pollIntervalMs } : {}),
+			...(options.backstopPollIntervalMs !== undefined
+				? { backstopPollIntervalMs: options.backstopPollIntervalMs }
+				: {}),
 			...(options.batchLimit !== undefined ? { batchLimit: options.batchLimit } : {}),
 		},
 	);
@@ -359,8 +365,6 @@ export function cloudRunnerOrchestratorServiceConfigFromEnvironment(
 	if (wakeMode !== "off" && wakeMode !== "realtime") {
 		throw new Error("QORPERA_RUNNER_ORCHESTRATOR_WAKE must be off or realtime");
 	}
-	// A backstop equal to the poll interval keeps the claim cadence as without wake-ups (the runtime contract's
-	// 250 ms poll); wake-ups then only bring claims and reconcile passes forward.
 	const wakeBackstopMs = Number(environment.QORPERA_RUNNER_ORCHESTRATOR_WAKE_BACKSTOP_MS?.trim() || "5000");
 	if (
 		wakeMode === "realtime" &&
@@ -388,7 +392,6 @@ export function cloudRunnerOrchestratorServiceConfigFromEnvironment(
 	};
 }
 
-/** Logs a wake-up channel's state when it changes (a refused join retries every 30 s; it is logged once). */
 function wakeStateLogger(): (state: RealtimeOrchestratorWakeState, reason?: string) => void {
 	let last: string | undefined;
 	return (state, reason) => {
@@ -413,7 +416,6 @@ export async function runCloudRunnerOrchestratorService(options: CloudRunnerOrch
 		{
 			...(controlTokens.pending ? { pendingControlToken: controlTokens.pending } : {}),
 			persistControlTokens: (state) => controlTokenStore.save(state),
-			// Every start rotates the control token on its first reconcile pass: follow it to its new topic.
 			onControlRotated: () => wake?.refresh(),
 		},
 	);
@@ -455,7 +457,9 @@ export async function runCloudRunnerOrchestratorService(options: CloudRunnerOrch
 	const surfaceWorkerLoop = surfaceWorkerConfig
 		? createSurfaceWorkerLoop(controlPlane, {
 				...surfaceWorkerConfig,
-				...(surfaceWorkerConfig.pollIntervalMs === undefined && options.config.wake
+				...(surfaceWorkerConfig.backstopPollIntervalMs === undefined &&
+				surfaceWorkerConfig.pollIntervalMs === undefined &&
+				options.config.wake
 					? { backstopPollIntervalMs: options.config.wake.backstopMs }
 					: {}),
 				...(!surfaceWorkerConfig.onEvent && options.onError

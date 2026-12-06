@@ -1236,7 +1236,12 @@ function fitTextFieldJson(payload: Record<string, JsonValue>, textField?: "conte
 		let best: string | undefined;
 		while (low <= high) {
 			const mid = Math.floor((low + high) / 2);
-			const candidate = render({ ...payload, [textField]: raw.slice(0, mid), truncated: true });
+			let cut = mid;
+			if (cut > 0 && cut < raw.length) {
+				const code = raw.charCodeAt(cut - 1);
+				if (code >= 0xd800 && code <= 0xdbff) cut -= 1;
+			}
+			const candidate = render({ ...payload, [textField]: raw.slice(0, cut), truncated: true });
 			if (candidate !== undefined) {
 				best = candidate;
 				low = mid + 1;
@@ -1284,16 +1289,21 @@ export function cloudCodeTools(options: {
 		signal: AbortSignal,
 	): Promise<CloudCompanyCodeRequestV2 | undefined> => {
 		const until = Date.now() + maxWaitMs;
-		let step = 0;
-		for (let left = maxWaitMs; left > 0; left = until - Date.now()) {
-			const pause =
-				expectedKind === "undo"
-					? Math.min(lookMs, left)
-					: step < 3
-						? Math.min(lookMs, 500, left)
-						: Math.min(lookMs, left);
-			step += 1;
-			await cloudControlPause(pause, signal);
+		if (expectedKind === "undo") {
+			for (let left = maxWaitMs; left > 0; left = until - Date.now()) {
+				await cloudControlPause(Math.min(lookMs, left), signal);
+				let now: CloudCompanyCodeRequestV2 | undefined;
+				try {
+					now = await folder.codeRequestV2(requestId, signal);
+				} catch {
+					signal.throwIfAborted();
+				}
+				if (now && now.kind !== expectedKind) throw new Error("Code request differs");
+				if (now && now.state !== "queued" && now.state !== "running") return now;
+			}
+			return undefined;
+		}
+		for (let step = 0; ; step += 1) {
 			let now: CloudCompanyCodeRequestV2 | undefined;
 			try {
 				now = await folder.codeRequestV2(requestId, signal);
@@ -1302,8 +1312,16 @@ export function cloudCodeTools(options: {
 			}
 			if (now && now.kind !== expectedKind) throw new Error("Code request differs");
 			if (now && now.state !== "queued" && now.state !== "running") return now;
+			const left = until - Date.now();
+			if (left <= 0) return undefined;
+			const pause =
+				step === 0
+					? Math.min(lookMs, 50, left)
+					: step < 3
+						? Math.min(lookMs, 250, left)
+						: Math.min(lookMs, 500, left);
+			await cloudControlPause(pause, signal);
 		}
-		return undefined;
 	};
 
 	const status = async (request: CodeStatus, context: CloudToolContext): Promise<CloudToolContent> => {
@@ -1868,7 +1886,8 @@ export function cloudCodeTools(options: {
 				operationKey: {
 					type: "string",
 					pattern: OPERATION_KEY.source,
-					description: "Required for undo, describe, bring_in, create, archive, unarchive, tag and prune.",
+					description:
+						"Required for undo, describe, bring_in, create, archive, unarchive, tag, prune, sync, pull, push and create_pr.",
 				},
 				owner: { type: "string", minLength: 1, maxLength: 39 },
 				name: { type: "string", minLength: 1, maxLength: 100 },

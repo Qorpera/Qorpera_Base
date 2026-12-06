@@ -15,10 +15,10 @@ import {
 	rename,
 	rm,
 	rmdir,
-	unlink,
 } from "node:fs/promises";
 import { constants as osConstants, totalmem } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { performance } from "node:perf_hooks";
 import type { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -58,16 +58,6 @@ import {
 import { codingErrorCode } from "./cloud-coding-error-code.ts";
 import { ensureFolderCacheDir, FOLDER_CACHE } from "./cloud-folder-cache-dir.ts";
 
-// The agent inside a member's coding machine (F3 step 5g-2b; RUNTIME-FOLDER-CODING-MACHINES.md "The guest agent").
-// The executor pushes this file to /opt/qorpera-guest/agent.mjs at each start and runs one verb per LXD exec as root,
-// with the request on stdin and one answer line on stdout (contracts' cloud-coding-guest). Each session gets its own
-// Linux user (passwd files, never deleted), its own network namespace behind the machine's NAT, its own folder view
-// at /run/qorpera-folder/mounts/<worker32> and a user manager that sees it at /company. Each command runs in its own
-// transient unit as the session's user, through `agent.mjs relay`, which writes its output into a ring of files and
-// its exit into exit.json. The machine's disk keeps each command's intent and outcome; nothing here is the truth the
-// executor keeps in SQL, only what this machine saw. The machine's package caches, which all its sessions and
-// Qorpera's checks share (CODING_PACKAGE_CACHES), are made and trimmed at the first mount of each boot.
-
 const executeFile = promisify(execFile);
 const COMPACT = /^[0-9a-f]{32}$/;
 const SESSION_CACHE = /^s-([0-9a-f]{32})$/;
@@ -76,14 +66,17 @@ const SIGNAL = /^SIG[A-Z0-9]{2,12}$/;
 const ENDED = new Set<string>(["exited", "cancelled", "timed_out", "lost"]);
 const SUBID_BASE = 1048576;
 const SUBID_COUNT = 65536;
-/** One past the highest sub-id a range may hold ((uid_t)-1 is no id). */
 const SUBID_LIMIT = 4294967295;
 const NETWORKS = 16384;
 const FOLDER_POLLS = 100;
 const POLL_MS = 200;
 const OUTPUT_POLL_BACKOFF_MS = [15, 30, 60, 150] as const;
+const OUTPUT_SYSTEMCTL_RECHECK_MS = 1000;
+const OUTPUT_NOISE_BACKOFF_MS = 10;
 const PRUNE_INTERVAL_MS = 60_000;
+const ENDED_COMMAND_RETENTION = 1024;
 const CACHE_STAT_BATCH = 32;
+const PROC_STAT_CONCURRENCY = 32;
 const USER_SCHEMA = "qorpera.coding-guest-session-user/v1";
 const NETWORK_SCHEMA = "qorpera.coding-guest-network/v1";
 const INTENT_SCHEMA = "qorpera.coding-guest-intent/v1";
@@ -126,23 +119,16 @@ export interface CodingGuestAgentPorts {
 	runtimeRoot?: string;
 	folderRoot?: string;
 	folderCacheRoot?: string;
-	/** Where the user managers' drop-ins go. */
 	systemdRoot?: string;
-	/** The machine's package caches (CODING_PACKAGE_CACHES): their folder, the tmpfiles file that makes them, and the most
-	 * their tool folders may hold at boot. */
 	packageCaches?: { root: string; config: string; limitBytes: number };
 	checkCaches?: { root: string; limitBytes: number };
 	subidFiles?: { uid: string; gid: string };
-	/** systemd-resolved's upstream list, bound over a session's /etc/resolv.conf (the stub is not in its netns). */
 	resolvConf?: string;
 	dataCommand?: string;
 	agent?: string;
-	/** Runs a tool; throws CODING_GUEST_SYSTEM_UNCONFIRMED with the exit status (null when it did not exit). */
 	system?: (executable: string, args: readonly string[]) => Promise<string>;
 	bootId?: () => Promise<string>;
-	/** This boot's clock (/proc/uptime), which a status's usage is read on. */
 	uptimeMs?: () => Promise<number>;
-	/** Where the cgroup tree and the processes' files are read, for a status's usage. */
 	cgroupRoot?: string;
 	procRoot?: string;
 	nowMs?: () => number;
@@ -154,7 +140,6 @@ export interface CodingGuestAgentPorts {
 	lockWaitSeconds?: number;
 	ring?: { segmentBytes: number; segments: number };
 	requireRoot?: boolean;
-	/** The uid the relay runs as, which its request must name. */
 	processUid?: () => number;
 	onTerminate?: (listener: () => void) => () => void;
 	netnsExists?: (namespace: string) => Promise<boolean>;
@@ -235,9 +220,8 @@ async function system(executable: string, args: readonly string[]): Promise<stri
 		return (
 			await executeFile(executable, [...args], {
 				env: { PATH: "/usr/sbin:/usr/bin:/sbin:/bin", LANG: "C.UTF-8" },
-				// Above the folder unit's TimeoutStopSec, so a stop is seen to its end.
 				timeout: 30000,
-				maxBuffer: 65536,
+				maxBuffer: 262144,
 			})
 		).stdout;
 	} catch (error) {
@@ -270,7 +254,7 @@ async function readJson(path: string, maxBytes: number): Promise<unknown> {
 	const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
 	try {
 		if (!(await handle.stat()).isFile()) throw new Error("CODING_GUEST_FILE_INVALID");
-		// Bounded as read, not as stat'd: some of these files are the session user's, who may grow them meanwhile.
+		// WHY: Bound reads rather than stat.size because session-owned files can grow concurrently.
 		const buffer = Buffer.alloc(maxBytes + 1);
 		let size = 0;
 		while (size < buffer.length) {
@@ -287,13 +271,10 @@ async function readJson(path: string, maxBytes: number): Promise<unknown> {
 async function writeJson(path: string, value: unknown, mode = 0o600): Promise<void> {
 	await writeText(path, JSON.stringify(value), mode);
 }
-/** Written whole, synced, then renamed into place. */
 async function writeText(path: string, text: string, mode: number): Promise<void> {
 	await rename(await writtenAside(path, text, mode), path);
 	await syncDirectory(dirname(path));
 }
-/** Created once, whole: written and synced under a name of its own, then linked to its own name, which fails when a
- * record is there. So no reader sees part of one, and an existing record is never replaced. */
 async function retain(path: string, value: unknown): Promise<boolean> {
 	const temporary = await writtenAside(path, JSON.stringify(value), 0o400);
 	try {
@@ -307,8 +288,6 @@ async function retain(path: string, value: unknown): Promise<boolean> {
 	await syncDirectory(dirname(path));
 	return true;
 }
-/** The text in a new synced file next to `path`, named `<name>.<uuid>.tmp`: no reader takes such a name, so one a crash
- * left behind is passed over. */
 async function writtenAside(path: string, text: string, mode: number): Promise<string> {
 	const temporary = `${path}.${randomUUID()}.tmp`;
 	const handle = await open(
@@ -327,7 +306,6 @@ async function writtenAside(path: string, text: string, mode: number): Promise<s
 	await handle.close();
 	return temporary;
 }
-/** A folder's names synced, so one just made there outlives a crash. */
 async function syncDirectory(path: string): Promise<void> {
 	const handle = await open(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
 	try {
@@ -348,7 +326,6 @@ async function exists(path: string): Promise<boolean> {
 	return (await missing(() => lstat(path))) !== undefined;
 }
 
-/** An id's 32 hex digits, for names and paths. */
 function compact(id: string): string {
 	if (!isUuid(id)) throw new Error("CODING_GUEST_REQUEST_INVALID");
 	return id.replaceAll("-", "").toLowerCase();
@@ -362,14 +339,11 @@ function places(at: Agent, workerId: string) {
 	return {
 		worker,
 		session,
-		/** The session's user, kept so a later request for another uid is refused. */
 		user: join(session, "user.json"),
 		commands: join(session, "commands"),
 		lock: join(at.runtimeRoot, "locks", worker),
 		view: join(at.folderRoot, "views", `${worker}.json`),
 		folderState: join(at.folderRoot, "state", worker),
-		/** The program's local folder, on the machine's disk: the session's own git files. It outlives a new view (the
-		 * program keeps what is still the session's) and goes with the session. */
 		folderLocal: join(session, "folder-local"),
 		folderCache: join(at.folderCacheRoot, `s-${worker}`),
 		mountpoint: join(at.folderRoot, "mounts", worker),
@@ -399,12 +373,10 @@ function commandPlaces(at: Agent, session: Places, commandId: string) {
 	};
 }
 type CommandPlaces = ReturnType<typeof commandPlaces>;
-/** The machine's lock, for its users, sub-ids and networks; always taken inside a session's lock, never around one. */
 function machineLock(at: Agent): string {
 	return join(at.runtimeRoot, "locks", "machine");
 }
 
-/** The top mount a path is on, from mountinfo. */
 function mountOf(mountinfo: string, path: string): { mountpoint: string; fstype: string; source: string } | undefined {
 	const decode = (field: string) =>
 		field.replace(/\\([0-7]{3})/g, (_, octal: string) => String.fromCharCode(Number.parseInt(octal, 8)));
@@ -421,11 +393,8 @@ function mountOf(mountinfo: string, path: string): { mountpoint: string; fstype:
 	return top;
 }
 
-/** Takes a lock: util-linux flock locks the open file it shares with the agent, so the lock outlives flock and goes
- * when the agent closes the file or dies. False when another holds it past the wait. */
 function lockOpenFile(fd: number, waitSeconds: number): Promise<boolean> {
 	return new Promise((done, fail) => {
-		// The open file is the child's fd 3; flock exits 75 when the wait runs out.
 		const args = ["--exclusive", "--wait", String(waitSeconds), "--conflict-exit-code", "75", "3"];
 		const child = spawn("/usr/bin/flock", args, {
 			env: { PATH: "/usr/bin:/bin", LANG: "C.UTF-8" },
@@ -449,7 +418,6 @@ async function locked<T>(at: Agent, path: string, busy: string, work: () => Prom
 		await handle.close();
 	}
 }
-/** A record this agent wrote, read back. */
 function stored(value: unknown, keys: readonly string[]): Record<string, unknown> {
 	try {
 		return parseClosedRecord(value, "coding guest state", keys);
@@ -465,7 +433,6 @@ async function makeDirectory(path: string, mode: number): Promise<void> {
 	}
 }
 
-/** A passwd or group entry's fields by id; undefined when there is none (getent exits 2). */
 async function lookup(at: Agent, database: "passwd" | "group", id: number): Promise<string[] | undefined> {
 	try {
 		return (await at.system(TOOLS.getent, [database, String(id)])).trim().split(":");
@@ -474,8 +441,6 @@ async function lookup(at: Agent, database: "passwd" | "group", id: number): Prom
 		throw error;
 	}
 }
-/** The session's user, in the passwd files: made once and never deleted, so its files keep their owner. The image
- * ships the qorpera-coding group and its sudo rule; useradd adds no sub-ids, they come explicitly next. */
 async function ensureUser(at: Agent, uid: number, gid: number): Promise<string> {
 	const name = `qorpera-${uid}`;
 	const user = await lookup(at, "passwd", uid);
@@ -530,8 +495,6 @@ function parseSubids(text: string): SubidRange[] {
 			return { owner: fields[0], start: Number(fields[1]), count: Number(fields[2]) };
 		});
 }
-/** The user's own 65536 sub-ids for rootless containers: the lowest aligned range from 1048576 that no line of either
- * file overlaps, never shared with another user. */
 async function ensureSubids(at: Agent, name: string, uid: number): Promise<void> {
 	const read = async (path: string) => parseSubids((await missing(() => readFile(path, "utf8"))) ?? "");
 	const uids = await read(at.subidFiles.uid);
@@ -556,13 +519,6 @@ async function ensureSubids(at: Agent, name: string, uid: number): Promise<void>
 	]);
 }
 
-/** The tmpfiles lines of the machine's package caches under `root` (CODING_PACKAGE_CACHES): the folder and one per tool,
- * root's in the group qorpera-coding, setgid so that what is made in them keeps the group, with the group's rwx as access
- * and default ACL entries, so that what one session (or `sudo`) makes in them the next can add to, whatever its umask
- * (tmpfiles adds the base entries and the mask; no setfacl). The age is tmpfiles' own: systemd-tmpfiles-clean.timer
- * removes what was not read, written or changed for 30 days. Each tool folder is a line of its own, so it is only ever
- * emptied, never removed. The tools' trees are left out of it (`x`, their contents too): a browser or an unpacked
- * package missing a file it has not read for 30 days is broken, so the agent ages each whole (ageCodingPackageTrees). */
 export function codingPackageCachesTmpfiles(
 	root: string,
 	checkCachesRoot = join(dirname(root), "qorpera-check-caches"),
@@ -583,8 +539,6 @@ export function codingPackageCachesTmpfiles(
 		"",
 	].join("\n");
 }
-/** Every path below `folder` that a tree pattern names (CodingPackageCacheTool.trees: names, `*` any part of one, `/`
- * between them), each not followed through a link. */
 async function treesMatching(folder: string, pattern: string): Promise<string[]> {
 	let paths = [folder];
 	for (const part of pattern.split("/")) {
@@ -614,9 +568,6 @@ async function lstatBatch(paths: readonly string[]): Promise<(Stats | undefined)
 	return results;
 }
 
-/** The last use of what is at or below `path`, never followed through a link: the newest read, write or change of a
- * file, and of a folder its newest write or change (this walk's own listing moves a folder's read time); 0 when there
- * is nothing. */
 async function lastUse(path: string): Promise<number> {
 	let usedMs = 0;
 	const rootStat = await missing(() => lstat(path));
@@ -640,10 +591,6 @@ async function lastUse(path: string): Promise<number> {
 	}
 	return usedMs;
 }
-/** The tools' trees under `root` (CodingPackageCacheTool.trees) that nothing in was read, written or changed for
- * `ageMs` before `nowMs`, each removed whole: a browser, an npx package, a pnpm link tree, a uv archive or environment.
- * Answers what went, below `root`. At boot, before any session's command: none of them runs. (The read time moves on
- * the machine's file system, relatime: at the first read after a write, then at most once a day.) */
 export async function ageCodingPackageTrees(root: string, nowMs: number, ageMs: number): Promise<string[]> {
 	const removed: string[] = [];
 	for (const { folder, trees } of CODING_PACKAGE_CACHES.tools)
@@ -864,9 +811,12 @@ export async function trimCodingCheckCaches(root: string, limitBytes: number, no
 		usedMs: number;
 	}[] = [];
 	const repoDirs = (await missing(() => readdir(root))) ?? [];
-	for (const repoName of repoDirs) {
-		const repoPath = join(root, repoName);
-		const repoStat = await missing(() => lstat(repoPath));
+	const repoPaths = repoDirs.map((repoName) => join(root, repoName));
+	const repoStats = await lstatBatch(repoPaths);
+	for (let repoIndex = 0; repoIndex < repoDirs.length; repoIndex += 1) {
+		const repoName = repoDirs[repoIndex]!;
+		const repoPath = repoPaths[repoIndex]!;
+		const repoStat = repoStats[repoIndex];
 		if (!repoStat) continue;
 		if (repoName.startsWith(".staging-")) {
 			if (nowMs - Math.max(repoStat.mtimeMs, repoStat.ctimeMs) > STAGING_TTL_MS) {
@@ -876,9 +826,12 @@ export async function trimCodingCheckCaches(root: string, limitBytes: number, no
 		}
 		if (!repoStat.isDirectory()) continue;
 		const keyNames = (await missing(() => readdir(repoPath))) ?? [];
-		for (const keyName of keyNames) {
-			const entryPath = join(repoPath, keyName);
-			const entryStat = await missing(() => lstat(entryPath));
+		const keyPaths = keyNames.map((keyName) => join(repoPath, keyName));
+		const keyStats = await lstatBatch(keyPaths);
+		for (let keyIndex = 0; keyIndex < keyNames.length; keyIndex += 1) {
+			const keyName = keyNames[keyIndex]!;
+			const entryPath = keyPaths[keyIndex]!;
+			const entryStat = keyStats[keyIndex];
 			if (!entryStat) continue;
 			if (keyName.startsWith(".staging-")) {
 				if (nowMs - Math.max(entryStat.mtimeMs, entryStat.ctimeMs) > STAGING_TTL_MS) {
@@ -886,6 +839,8 @@ export async function trimCodingCheckCaches(root: string, limitBytes: number, no
 				}
 				continue;
 			}
+			const marker = entryStat.isDirectory() ? await missing(() => lstat(join(entryPath, ".last-used"))) : undefined;
+			const hasMarker = Boolean(marker?.isFile());
 			const seen = new Set<string>();
 			let bytes = trackCacheInode(held, seen, entryStat.dev, entryStat.ino, entryStat.blocks * 512);
 			let fileUsedMs = 0;
@@ -893,15 +848,18 @@ export async function trimCodingCheckCaches(root: string, limitBytes: number, no
 			if (entryStat.isDirectory()) {
 				for (const stack = [entryPath]; stack.length > 0; ) {
 					const current = stack.pop() as string;
-					for (const childName of (await missing(() => readdir(current))) ?? []) {
-						const child = join(current, childName);
-						const childStat = await missing(() => lstat(child));
+					const childNames = (await missing(() => readdir(current))) ?? [];
+					if (childNames.length === 0) continue;
+					const childPaths = childNames.map((childName) => join(current, childName));
+					const childStats = await lstatBatch(childPaths);
+					for (let childIndex = 0; childIndex < childPaths.length; childIndex += 1) {
+						const childStat = childStats[childIndex];
 						if (!childStat) continue;
 						bytes += trackCacheInode(held, seen, childStat.dev, childStat.ino, childStat.blocks * 512);
 						if (childStat.isDirectory()) {
-							dirUsedMs = Math.max(dirUsedMs, childStat.mtimeMs, childStat.ctimeMs);
-							stack.push(child);
-						} else if (childStat.isFile()) {
+							if (!hasMarker) dirUsedMs = Math.max(dirUsedMs, childStat.mtimeMs, childStat.ctimeMs);
+							stack.push(childPaths[childIndex]!);
+						} else if (!hasMarker && childStat.isFile()) {
 							fileUsedMs = Math.max(fileUsedMs, childStat.atimeMs, childStat.mtimeMs, childStat.ctimeMs);
 						}
 					}
@@ -909,9 +867,8 @@ export async function trimCodingCheckCaches(root: string, limitBytes: number, no
 			} else if (entryStat.isFile()) {
 				fileUsedMs = Math.max(entryStat.atimeMs, entryStat.mtimeMs, entryStat.ctimeMs);
 			}
-			const marker = await missing(() => lstat(join(entryPath, ".last-used")));
-			const usedMs = marker?.isFile()
-				? Math.max(marker.atimeMs, marker.mtimeMs, marker.ctimeMs)
+			const usedMs = hasMarker
+				? Math.max(marker!.atimeMs, marker!.mtimeMs, marker!.ctimeMs)
 				: fileUsedMs > 0
 					? fileUsedMs
 					: dirUsedMs;
@@ -1057,7 +1014,6 @@ async function collectOrphanFolderCaches(at: Agent, activeWorker: string): Promi
 	return staging;
 }
 
-/** The machine's NAT for the sessions' namespaces, which may reach out but not each other. Replaced whole. */
 const NAT_RULES = `table inet qorpera_guest
 delete table inet qorpera_guest
 table inet qorpera_guest {
@@ -1071,7 +1027,6 @@ table inet qorpera_guest {
 	}
 }
 `;
-/** A network's /30: .1 on the machine's side (end 1), .2 inside (end 2). */
 function address(index: number, end: 1 | 2): string {
 	const n = 4 * index + end;
 	return `10.253.${n >> 8}.${n & 255}`;
@@ -1168,7 +1123,6 @@ async function ensureNetwork(at: Agent, session: Places): Promise<void> {
 		await writeJson(session.networkRecord, { schema: NETWORK_SCHEMA, worker: session.worker, index, namespace: ns });
 	});
 }
-/** The session's network index: the file named by it holds the session's worker; the lowest free one otherwise. */
 async function networkIndex(networks: string, worker: string): Promise<number> {
 	const taken = new Set<number>();
 	for (const name of await readdir(networks)) {
@@ -1183,7 +1137,6 @@ async function networkIndex(networks: string, worker: string): Promise<number> {
 	}
 	throw new Error("CODING_GUEST_NETWORKS_EXHAUSTED");
 }
-/** The network a session holds, if any. */
 async function heldNetwork(networks: string, worker: string): Promise<number | undefined> {
 	for (const name of (await missing(() => readdir(networks))) ?? []) {
 		if (/^(0|[1-9][0-9]{0,4})$/.test(name) && (await readFile(join(networks, name), "utf8")) === worker)
@@ -1199,14 +1152,11 @@ interface UnitState {
 	mainStatus: string;
 }
 const LIVE = new Set(["active", "activating", "deactivating", "reloading"]);
-async function unitState(at: Agent, unit: string): Promise<UnitState> {
-	const text = await at.system(TOOLS.systemctl, [
-		"show",
-		unit,
-		"--property=LoadState,ActiveState,Result,ExecMainCode,ExecMainStatus",
-	]);
+const UNIT_SHOW_PROPERTIES = "--property=LoadState,ActiveState,Result,ExecMainCode,ExecMainStatus";
+
+function parseUnitStateBlock(block: string): UnitState {
 	const fields = new Map<string, string>();
-	for (const line of text.split("\n")) {
+	for (const line of block.split("\n")) {
 		const equals = line.indexOf("=");
 		if (equals > 0) fields.set(line.slice(0, equals), line.slice(equals + 1));
 	}
@@ -1217,9 +1167,24 @@ async function unitState(at: Agent, unit: string): Promise<UnitState> {
 		mainStatus: fields.get("ExecMainStatus") ?? "",
 	};
 }
-/** Whether the folder program's own mount is the top one at the session's mountpoint. The program mounts directly as
- * root, so the kernel lists it as `fuse qorpera-company` (cloud-machine-guest.ts reads it the same way); `fuse.qorpera`
- * is a mount made through fusermount. The source names the program either way. */
+
+async function unitState(at: Agent, unit: string): Promise<UnitState> {
+	const text = await at.system(TOOLS.systemctl, ["show", unit, UNIT_SHOW_PROPERTIES]);
+	return parseUnitStateBlock(text);
+}
+
+async function unitStates(at: Agent, units: readonly string[]): Promise<Map<string, UnitState>> {
+	const result = new Map<string, UnitState>();
+	if (units.length === 0) return result;
+	const text = await at.system(TOOLS.systemctl, ["show", ...units, UNIT_SHOW_PROPERTIES]);
+	const normalized = text.replace(/\r\n/g, "\n").replace(/\n+$/, "");
+	const blocks = normalized.length === 0 ? [] : normalized.split("\n\n");
+	for (let index = 0; index < units.length; index += 1) {
+		result.set(units[index]!, parseUnitStateBlock(blocks[index] ?? ""));
+	}
+	return result;
+}
+
 async function folderMountedAt(at: Agent, mountpoint: string): Promise<boolean> {
 	const top = mountOf(await at.readMountinfo(), mountpoint);
 	return (
@@ -1243,7 +1208,6 @@ function folderArgs(session: Places, uid: number, gid: number): string[] {
 		"StartLimitIntervalSec=0",
 		"Restart=always",
 		"RestartSec=2s",
-		// The program exits 3 when the node closed or refused the view: a new view is needed, not a restart.
 		"RestartPreventExitStatus=3",
 		`ExecStopPost=-${TOOLS.umount} -l ${session.mountpoint}`,
 		"KillMode=mixed",
@@ -1325,8 +1289,6 @@ async function ensureViewTarget(at: Agent): Promise<void> {
 	if (!stat.isFile()) throw new Error("CODING_GUEST_FILE_INVALID");
 }
 
-/** Shows the request's view. Another view stops the program first and, once it ended, starts it on fresh state; a
- * stopped or failed program starts again. Then waits until it mounted, the node closed the view, or the wait ran out. */
 async function showView(
 	at: Agent,
 	session: Places,
@@ -1343,7 +1305,6 @@ async function showView(
 	if (held === undefined || JSON.stringify(held) !== wanted) {
 		await ignore(at.system(TOOLS.systemctl, ["stop", session.folderUnit]));
 		const stopped = (await unitState(at, session.folderUnit)).active;
-		// A program that outlived its stop, mounted or still starting, may yet use its state and its view's pass.
 		if (stopped !== "inactive" && stopped !== "failed") throw new Error("CODING_GUEST_FOLDER_STILL_RUNNING");
 		if (stopped === "failed") await ignore(at.system(TOOLS.systemctl, ["reset-failed", session.folderUnit]));
 		if (await anythingMountedAt(at, session.mountpoint)) throw new Error("CODING_GUEST_FOLDER_STILL_MOUNTED");
@@ -1352,7 +1313,6 @@ async function showView(
 		await writeText(session.view, wanted, 0o600);
 	}
 	await makeDirectory(session.mountpoint, 0o755);
-	// The program refuses a cache folder it does not find root's and closed, and makes none of it itself.
 	await ensureFolderCacheDir(session.folderCache);
 	let state = await unitState(at, session.folderUnit);
 	if (state.active === "failed") {
@@ -1461,15 +1421,12 @@ async function readSessionUser(session: Places): Promise<{ uid: number; gid: num
 	return { uid: user.uid as number, gid: user.gid as number };
 }
 
-/** `mount`: the machine's package caches once a boot, the session's user, network and view; then its user manager once
- * the folder is up. Asked in v2, the answer also says whether the caches are ready. */
 export async function mountCodingGuestSession(
 	request: CodingGuestMountRequest,
 	ports: CodingGuestAgentPorts = {},
 ): Promise<CodingGuestMountAnswer> {
 	const at = settle(ports);
 	const session = places(at, request.workerId);
-	// The view's pass and the program's state must never reach the machine's disk.
 	if (mountOf(await at.readMountinfo(), at.folderRoot)?.fstype !== "tmpfs")
 		throw new Error("CODING_GUEST_FOLDER_NOT_IN_MEMORY");
 	let trash: string | undefined;
@@ -1515,7 +1472,6 @@ export async function mountCodingGuestSession(
 			);
 		}
 	}
-	// Said only when asked (v2): an executor from before reads exactly the v1 answer.
 	return Object.freeze({
 		schema: "qorpera.coding-guest-mounted/v1",
 		workerId: request.workerId,
@@ -1525,7 +1481,6 @@ export async function mountCodingGuestSession(
 	});
 }
 
-/** What a run request asks for, without keeping any of it: the same commandId with the same digest is the same run. */
 function runDigest(request: CodingGuestRunRequest): string {
 	const environment = Object.entries(request.environment).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
 	return createHash("sha256")
@@ -1547,7 +1502,6 @@ async function readIntent(command: CommandPlaces): Promise<{ digest: string; boo
 		throw new Error("CODING_GUEST_STATE_INVALID");
 	return { digest: intent.digest, bootId: intent.bootId };
 }
-/** How bash ended, as the relay wrote it; undefined when there is no such record or it is not one. */
 function parseExit(value: unknown): CodingGuestExit | undefined {
 	if (
 		!value ||
@@ -1562,7 +1516,6 @@ function parseExit(value: unknown): CodingGuestExit | undefined {
 		return { code, signal: null };
 	return undefined;
 }
-/** The relay's record, in the session user's folder: read as untrusted data. */
 async function readExit(command: CommandPlaces): Promise<CodingGuestExit | undefined> {
 	return parseExit(await readJson(join(command.output, "exit.json"), 4096).catch(() => undefined));
 }
@@ -1590,8 +1543,6 @@ interface Segment {
 	size: number;
 	handle: FileHandle;
 }
-/** The command's output ring, its segments open: at most RING_ENTRIES names, each a regular file, end to end. A segment
- * the relay dropped while it was listed is listed again. No ring is an empty one. */
 async function openRing(output: string): Promise<Segment[]> {
 	for (let attempt = 1; ; attempt++) {
 		const names: string[] = [];
@@ -1641,7 +1592,6 @@ async function openRing(output: string): Promise<Segment[]> {
 async function closeRing(segments: readonly Segment[]): Promise<void> {
 	for (const segment of segments) await segment.handle.close().catch(() => undefined);
 }
-/** Up to `length` bytes from `from`, within the sizes the ring was opened with; stops at a segment that ends early. */
 async function readPage(segments: readonly Segment[], from: number, length: number): Promise<Buffer> {
 	const page = Buffer.alloc(length);
 	let filled = 0;
@@ -1668,9 +1618,18 @@ async function ringEnd(output: string): Promise<number> {
 	return last ? last.start + last.size : 0;
 }
 
-/** A command's state now. An ended command's outcome is kept once, with its last byte; the relay's exit record says how
- * bash ended, the cancel record and the unit's timeout what ended it. */
-async function observe(at: Agent, command: CommandPlaces, commandId: string): Promise<CodingGuestCommand> {
+interface ObserveHints {
+	readonly bootId?: string;
+	readonly unit?: UnitState;
+	readonly ringEndBytes?: number;
+}
+
+async function observe(
+	at: Agent,
+	command: CommandPlaces,
+	commandId: string,
+	hints?: ObserveHints,
+): Promise<CodingGuestCommand> {
 	const held = await readOutcome(command, commandId);
 	if (held) {
 		await ignore(rm(command.active, { force: true }));
@@ -1678,9 +1637,10 @@ async function observe(at: Agent, command: CommandPlaces, commandId: string): Pr
 	}
 	const intent = await readIntent(command);
 	if (!intent) throw new Error("CODING_GUEST_COMMAND_UNKNOWN");
-	const sameBoot = intent.bootId === (await at.bootId());
+	const bootId = hints?.bootId ?? (await at.bootId());
+	const sameBoot = intent.bootId === bootId;
 	const starting = sameBoot && (await young(at, command.input));
-	const unit = sameBoot ? await unitState(at, command.unit) : undefined;
+	const unit = sameBoot ? (hints?.unit ?? (await unitState(at, command.unit))) : undefined;
 	let state: CodingGuestCommandState;
 	let exit: CodingGuestExit | undefined;
 	if (unit && LIVE.has(unit.active)) state = "running";
@@ -1693,7 +1653,7 @@ async function observe(at: Agent, command: CommandPlaces, commandId: string): Pr
 		else if (starting) state = "running";
 		else state = "lost";
 	}
-	const end = await ringEnd(command.output);
+	const end = hints?.ringEndBytes ?? (await ringEnd(command.output));
 	if (state === "running") return { commandId, state, exit: null, end };
 	const ended = state === "lost" ? null : (exit ?? null);
 	if (!(await retain(command.outcome, { schema: OUTCOME_SCHEMA, state, exit: ended, end }))) {
@@ -1725,7 +1685,6 @@ function runArgs(at: Agent, session: Places, command: CommandPlaces, request: Co
 		`BindPaths=${session.mountpoint}:/company`,
 		`BindReadOnlyPaths=${session.view}:${SESSION_VIEW_FILE}`,
 		...(resolv ? [`BindReadOnlyPaths=${at.resolvConf}:/etc/resolv.conf`] : []),
-		// systemd opens the input as root and hands it over as stdin; the relay never sees its path.
 		`StandardInput=file:${command.input}`,
 		"StandardOutput=null",
 		"StandardError=journal",
@@ -1750,21 +1709,35 @@ function runArgs(at: Agent, session: Places, command: CommandPlaces, request: Co
 }
 async function pruneEnded(at: Agent, session: Places): Promise<void> {
 	const now = at.nowMs();
-	for (const name of (await missing(() => readdir(session.commands))) ?? []) {
-		if (!COMPACT.test(name)) continue;
-		const directory = join(session.commands, name);
-		const outcome = await missing(() => lstat(join(directory, "outcome.json")));
+	const names = ((await missing(() => readdir(session.commands))) ?? []).filter((name) => COMPACT.test(name));
+	const outcomePaths = names.map((name) => join(session.commands, name, "outcome.json"));
+	const outcomeStats = await lstatBatch(outcomePaths);
+	const endedEntries: { name: string; directory: string; mtimeMs: number }[] = [];
+	for (let index = 0; index < names.length; index += 1) {
+		const outcome = outcomeStats[index];
 		if (!outcome?.isFile()) continue;
+		const name = names[index]!;
+		const directory = join(session.commands, name);
 		await ignore(rm(join(session.activeDir, name), { force: true }));
-		if (now - outcome.mtimeMs <= OUTCOME_KEEP_MS) continue;
-		const output = join(directory, "output");
-		for (const entry of (await missing(() => readdir(output))) ?? []) await ignore(unlink(join(output, entry)));
-		await ignore(rmdir(output));
+		endedEntries.push({ name, directory, mtimeMs: outcome.mtimeMs });
+		if (now - outcome.mtimeMs > OUTCOME_KEEP_MS) {
+			await ignore(rm(join(directory, "output"), { recursive: true, force: true }));
+		}
+	}
+	if (endedEntries.length > ENDED_COMMAND_RETENTION) {
+		endedEntries.sort((a, b) => b.mtimeMs - a.mtimeMs || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+		for (const stale of endedEntries.slice(ENDED_COMMAND_RETENTION)) {
+			if (now - stale.mtimeMs > OUTCOME_KEEP_MS) {
+				await ignore(rm(stale.directory, { recursive: true, force: true }));
+			}
+		}
 	}
 	const inputs = join(at.runtimeRoot, "inputs");
-	for (const name of (await missing(() => readdir(inputs))) ?? []) {
-		if (name.startsWith(`${session.worker}-`) && !(await young(at, join(inputs, name))))
-			await rm(join(inputs, name), { force: true });
+	const inputNames = ((await missing(() => readdir(inputs))) ?? []).filter((name) =>
+		name.startsWith(`${session.worker}-`),
+	);
+	for (const name of inputNames) {
+		if (!(await young(at, join(inputs, name)))) await rm(join(inputs, name), { force: true });
 	}
 }
 async function maybePruneEnded(at: Agent, session: Places): Promise<void> {
@@ -1791,7 +1764,6 @@ async function knownRun(
 	return observe(at, command, commandId);
 }
 
-/** `run`: starts the command once; the same request again reads its state. */
 export async function runCodingGuestCommand(
 	request: CodingGuestRunRequest,
 	ports: CodingGuestAgentPorts = {},
@@ -1832,7 +1804,6 @@ export async function runCodingGuestCommand(
 	return Object.freeze({ schema: "qorpera.coding-guest-command/v1", workerId: request.workerId, ...now });
 }
 
-/** `output`: the command's bytes from `offset`, after waiting up to `waitMs` for new ones while it runs. */
 export async function readCodingGuestOutput(
 	request: CodingGuestOutputRequest,
 	ports: CodingGuestAgentPorts = {},
@@ -1841,6 +1812,8 @@ export async function readCodingGuestOutput(
 	const command = commandPlaces(at, places(at, request.workerId), request.commandId);
 	const budgetMs = Math.max(0, request.waitMs);
 	const customSleep = ports.sleep !== undefined;
+	const deadlineWallMs = performance.now() + budgetMs;
+	const bootId = await at.bootId();
 	let waitedMs = 0;
 	let stepIndex = 0;
 	let watcher: FSWatcher | undefined;
@@ -1867,25 +1840,53 @@ export async function readCodingGuestOutput(
 			dirWatcher = undefined;
 		}
 	}
+	let current: CodingGuestCommand | undefined;
+	let lastSystemctlWallMs = -Infinity;
+	let lastRingEnd = -1;
+	let idleFsWakes = 0;
 	try {
 		for (;;) {
 			woke = false;
-			const now = await observe(at, command, request.commandId);
 			const segments = await openRing(command.output);
+			let progressed = false;
 			try {
 				const last = segments.at(-1);
-				// An ended command's last byte is its outcome's, even once its ring was dropped.
-				const end = now.state === "running" ? (last ? last.start + last.size : 0) : now.end;
+				const ringEndBytes = last ? last.start + last.size : 0;
+				progressed = ringEndBytes !== lastRingEnd;
+				lastRingEnd = ringEndBytes;
+				const nowWallMs = performance.now();
+				if (current === undefined) {
+					current = await observe(at, command, request.commandId, { bootId, ringEndBytes });
+					lastSystemctlWallMs = performance.now();
+				} else if (current.state === "running") {
+					const outcome = await readOutcome(command, request.commandId);
+					if (outcome) {
+						await ignore(rm(command.active, { force: true }));
+						current = outcome;
+					} else {
+						const [hasExit, hasCancel] = await Promise.all([
+							exists(join(command.output, "exit.json")),
+							exists(command.cancel),
+						]);
+						const recheckDue = nowWallMs - lastSystemctlWallMs >= OUTPUT_SYSTEMCTL_RECHECK_MS;
+						if (hasExit || hasCancel || recheckDue) {
+							current = await observe(at, command, request.commandId, { bootId, ringEndBytes });
+							lastSystemctlWallMs = performance.now();
+						}
+					}
+				}
+				const end = current.state === "running" ? ringEndBytes : current.end;
 				if (request.offset > end) throw new Error("CODING_GUEST_OUTPUT_OFFSET_INVALID");
-				// The ring is the session user's: a first segment past the end shows nothing.
 				const gap = Math.max(0, Math.min(segments[0]?.start ?? end, end) - request.offset);
 				const from = request.offset + gap;
-				if (from < end || now.state !== "running" || waitedMs >= budgetMs) {
+				const remainingWallMs = Math.max(0, deadlineWallMs - performance.now());
+				const budgetExhausted = customSleep ? waitedMs >= budgetMs || remainingWallMs <= 0 : remainingWallMs <= 0;
+				if (from < end || current.state !== "running" || budgetExhausted) {
 					const bytes = await readPage(segments, from, Math.min(request.maxBytes, end - from));
 					const answer: CodingGuestOutputAnswer = Object.freeze({
 						schema: "qorpera.coding-guest-output/v1",
 						workerId: request.workerId,
-						...now,
+						...current,
 						end,
 						offset: from,
 						bytes: bytes.length,
@@ -1896,15 +1897,21 @@ export async function readCodingGuestOutput(
 			} finally {
 				await closeRing(segments);
 			}
-			if (woke) continue;
-			const remaining = budgetMs - waitedMs;
-			const step = Math.min(
-				remaining,
-				OUTPUT_POLL_BACKOFF_MS[Math.min(stepIndex, OUTPUT_POLL_BACKOFF_MS.length - 1)] as number,
-			);
-			stepIndex++;
-			const startedAt = Date.now();
-			const wokeByFs = await new Promise<boolean>((resolve) => {
+			const remainingWallMs = Math.max(0, deadlineWallMs - performance.now());
+			const remaining = customSleep ? Math.min(budgetMs - waitedMs, remainingWallMs) : remainingWallMs;
+			if (remaining <= 0) continue;
+			if (progressed) idleFsWakes = 0;
+			else if (woke) idleFsWakes += 1;
+			const suppressImmediateFsWake = idleFsWakes >= 2;
+			const step = suppressImmediateFsWake
+				? Math.min(remaining, OUTPUT_NOISE_BACKOFF_MS)
+				: Math.min(
+						remaining,
+						OUTPUT_POLL_BACKOFF_MS[Math.min(stepIndex, OUTPUT_POLL_BACKOFF_MS.length - 1)] as number,
+					);
+			if (!suppressImmediateFsWake) stepIndex += 1;
+			const waitStartedAt = performance.now();
+			const wokeByFs = await new Promise<boolean>((resolveWait) => {
 				let settled = false;
 				let timer: ReturnType<typeof setTimeout> | undefined;
 				const finish = (fromFs: boolean) => {
@@ -1912,13 +1919,15 @@ export async function readCodingGuestOutput(
 					settled = true;
 					if (timer !== undefined) clearTimeout(timer);
 					if (notifyWaiter === wake) notifyWaiter = undefined;
-					resolve(fromFs);
+					resolveWait(fromFs);
 				};
 				const wake = () => finish(true);
-				notifyWaiter = wake;
-				if (woke) {
-					finish(true);
-					return;
+				if (!suppressImmediateFsWake) {
+					notifyWaiter = wake;
+					if (woke) {
+						finish(true);
+						return;
+					}
 				}
 				if (customSleep) {
 					void at.sleep(step).then(() => finish(false));
@@ -1926,7 +1935,13 @@ export async function readCodingGuestOutput(
 					timer = setTimeout(() => finish(false), step);
 				}
 			});
-			waitedMs += wokeByFs ? Math.max(1, Date.now() - startedAt) : step;
+			if (wokeByFs) {
+				idleFsWakes += 1;
+				waitedMs += Math.max(1, Math.round(performance.now() - waitStartedAt));
+			} else {
+				idleFsWakes = 0;
+				waitedMs += step;
+			}
 		}
 	} finally {
 		notifyWaiter = undefined;
@@ -1935,7 +1950,6 @@ export async function readCodingGuestOutput(
 	}
 }
 
-/** `cancel`: a running command is recorded as cancelled and its unit stopped; an ended one is only read. */
 export async function cancelCodingGuestCommand(
 	request: CodingGuestCancelRequest,
 	ports: CodingGuestAgentPorts = {},
@@ -2004,41 +2018,48 @@ async function readProcIoBySession(
 	for (const target of targets) ioByWorker.set(target.worker, 0);
 	const listed = await readdir(at.procRoot).catch(() => undefined);
 	const pids = (listed ?? []).filter((pid) => /^[1-9][0-9]*$/.test(pid));
+	const limitedPids = pids.slice(0, CODING_GUEST.usageProcesses);
 	const kernel = (path: string) => readFile(path, "utf8").catch(() => "");
-	for (const pid of pids.slice(0, CODING_GUEST.usageProcesses)) {
-		const group = /^0::(.*)$/m.exec(await kernel(join(at.procRoot, pid, "cgroup")))?.[1] ?? "";
-		if (!group) continue;
-		let matched: { worker: string; groups: readonly string[] } | undefined;
-		for (const target of targets) {
-			if (target.groups.some((top) => group === top || group.startsWith(`${top}/`))) {
-				matched = target;
-				break;
+	let cursor = 0;
+	const workers = Array.from({ length: Math.min(PROC_STAT_CONCURRENCY, limitedPids.length) }, async () => {
+		while (cursor < limitedPids.length) {
+			const pid = limitedPids[cursor]!;
+			cursor += 1;
+			const group = /^0::(.*)$/m.exec(await kernel(join(at.procRoot, pid, "cgroup")))?.[1] ?? "";
+			if (!group) continue;
+			let matched: { worker: string; groups: readonly string[] } | undefined;
+			for (const target of targets) {
+				if (target.groups.some((top) => group === top || group.startsWith(`${top}/`))) {
+					matched = target;
+					break;
+				}
 			}
+			if (!matched) continue;
+			const argv = (await kernel(join(at.procRoot, pid, "cmdline"))).replace(/\0$/, "").split("\0");
+			if (
+				argv.at(-4) === at.agent &&
+				argv.at(-3) === "relay" &&
+				argv.at(-2) === matched.worker &&
+				COMPACT.test(argv.at(-1) ?? "")
+			)
+				continue;
+			const pidIo = idleRuleProcessIoBytes(await kernel(join(at.procRoot, pid, "io")));
+			ioByWorker.set(matched.worker, (ioByWorker.get(matched.worker) ?? 0) + pidIo);
 		}
-		if (!matched) continue;
-		const argv = (await kernel(join(at.procRoot, pid, "cmdline"))).replace(/\0$/, "").split("\0");
-		if (
-			argv.at(-4) === at.agent &&
-			argv.at(-3) === "relay" &&
-			argv.at(-2) === matched.worker &&
-			COMPACT.test(argv.at(-1) ?? "")
-		)
-			continue;
-		ioByWorker.set(
-			matched.worker,
-			(ioByWorker.get(matched.worker) ?? 0) + idleRuleProcessIoBytes(await kernel(join(at.procRoot, pid, "io"))),
-		);
-	}
+	});
+	await Promise.all(workers);
 	return {
 		ioByWorker,
 		ioComplete: listed !== undefined && pids.length <= CODING_GUEST.usageProcesses,
 	};
 }
 
-async function readSessionUsage(at: Agent, session: Places): Promise<CodingGuestUsage> {
-	const bootId = await at.bootId();
-	const uptimeMs = await at.uptimeMs();
-	const sample = await readSessionCgroupSample(at, session);
+async function readSessionUsage(at: Agent, session: Places, bootIdHint?: string): Promise<CodingGuestUsage> {
+	const [bootId, uptimeMs, sample] = await Promise.all([
+		bootIdHint === undefined ? at.bootId() : Promise.resolve(bootIdHint),
+		at.uptimeMs(),
+		readSessionCgroupSample(at, session),
+	]);
 	if (sample.ioFromCgroup) {
 		return Object.freeze({
 			bootId,
@@ -2058,52 +2079,51 @@ async function readSessionUsage(at: Agent, session: Places): Promise<CodingGuest
 	});
 }
 
-async function readActiveRunningCommands(at: Agent, session: Places): Promise<CodingGuestCommand[]> {
+interface ActiveCandidateSession {
+	readonly workerId: string;
+	readonly session: Places;
+	readonly needsSeed: boolean;
+	readonly commandIds: string[];
+	readonly sample: CgroupSample;
+}
+
+async function collectActiveCandidates(at: Agent, workerId: string): Promise<ActiveCandidateSession> {
+	const session = places(at, workerId);
 	const seeded = join(session.activeDir, ".seeded");
-	const running: CodingGuestCommand[] = [];
-	if (!(await exists(seeded))) {
-		const openEntries: { name: string; mtimeMs: number }[] = [];
-		for (const name of (await missing(() => readdir(session.commands))) ?? []) {
-			if (!COMPACT.test(name) || !isUuid(dashed(name))) continue;
-			const intent = await missing(() => lstat(join(session.commands, name, "intent.json")));
-			if (!intent?.isFile()) continue;
-			const outcome = await missing(() => lstat(join(session.commands, name, "outcome.json")));
-			if (!outcome?.isFile()) openEntries.push({ name, mtimeMs: intent.mtimeMs });
-		}
-		openEntries.sort((a, b) => b.mtimeMs - a.mtimeMs || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-		await mkdir(session.activeDir, { recursive: true, mode: 0o700 });
-		for (const entry of openEntries) {
-			const commandId = dashed(entry.name);
-			const cmd = commandPlaces(at, session, commandId);
-			const seen = Object.freeze(await observe(at, cmd, commandId));
-			if (seen.state === "running") {
-				await writeText(cmd.active, "", 0o600);
-				running.push(seen);
-			}
-		}
-		await writeText(seeded, "", 0o600);
-	} else {
-		const names = ((await missing(() => readdir(session.activeDir))) ?? []).filter(
+	const [isSeeded, sample] = await Promise.all([exists(seeded), readSessionCgroupSample(at, session)]);
+	if (!isSeeded) {
+		const rawNames = ((await missing(() => readdir(session.commands))) ?? []).filter(
 			(name) => COMPACT.test(name) && isUuid(dashed(name)),
 		);
-		names.sort();
-		for (const name of names) {
-			const commandId = dashed(name);
-			const cmd = commandPlaces(at, session, commandId);
-			try {
-				const seen = Object.freeze(await observe(at, cmd, commandId));
-				if (seen.state === "running") running.push(seen);
-			} catch (error) {
-				if (error instanceof Error && error.message === "CODING_GUEST_COMMAND_UNKNOWN") {
-					await ignore(rm(cmd.active, { force: true }));
-					continue;
-				}
-				throw error;
-			}
+		const [intentStats, outcomeStats] = await Promise.all([
+			lstatBatch(rawNames.map((name) => join(session.commands, name, "intent.json"))),
+			lstatBatch(rawNames.map((name) => join(session.commands, name, "outcome.json"))),
+		]);
+		const openEntries: { name: string; mtimeMs: number }[] = [];
+		for (let index = 0; index < rawNames.length; index += 1) {
+			const intent = intentStats[index];
+			if (!intent?.isFile()) continue;
+			if (!outcomeStats[index]?.isFile()) openEntries.push({ name: rawNames[index]!, mtimeMs: intent.mtimeMs });
 		}
+		openEntries.sort((a, b) => b.mtimeMs - a.mtimeMs || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+		return {
+			workerId,
+			session,
+			needsSeed: true,
+			commandIds: openEntries.map((entry) => dashed(entry.name)),
+			sample,
+		};
 	}
-	if (running.length > CODING_GUEST.maxStatusCommands) throw new Error("CODING_GUEST_STATUS_OVERFLOW");
-	return running;
+	const names = ((await missing(() => readdir(session.activeDir))) ?? [])
+		.filter((name) => COMPACT.test(name) && isUuid(dashed(name)))
+		.sort();
+	return {
+		workerId,
+		session,
+		needsSeed: false,
+		commandIds: names.map((name) => dashed(name)),
+		sample,
+	};
 }
 
 export async function readCodingGuestStatusAll(
@@ -2112,19 +2132,68 @@ export async function readCodingGuestStatusAll(
 ): Promise<CodingGuestStatusAllAnswer> {
 	const at = settle(ports);
 	const [bootId, uptimeMs] = await Promise.all([at.bootId(), at.uptimeMs()]);
+	const candidates = await Promise.all(request.workerIds.map((workerId) => collectActiveCandidates(at, workerId)));
+	const unitsToShow: string[] = [];
+	const seenUnits = new Set<string>();
+	for (const candidate of candidates) {
+		for (const commandId of candidate.commandIds) {
+			const cmd = commandPlaces(at, candidate.session, commandId);
+			if (seenUnits.has(cmd.unit)) continue;
+			const held = await readOutcome(cmd, commandId).catch(() => undefined);
+			if (held) continue;
+			const intent = await readIntent(cmd).catch(() => undefined);
+			if (intent && intent.bootId === bootId) {
+				seenUnits.add(cmd.unit);
+				unitsToShow.push(cmd.unit);
+			}
+		}
+	}
+	const prefetchedUnits = unitsToShow.length > 0 ? await unitStates(at, unitsToShow) : new Map<string, UnitState>();
 	const collected: {
 		workerId: string;
 		session: Places;
 		commands: CodingGuestCommand[];
 		sample: CgroupSample;
 	}[] = [];
-	for (const workerId of request.workerIds) {
-		const session = places(at, workerId);
-		const [commands, sample] = await Promise.all([
-			readActiveRunningCommands(at, session),
-			readSessionCgroupSample(at, session),
-		]);
-		collected.push({ workerId, session, commands, sample });
+	for (const candidate of candidates) {
+		const running: CodingGuestCommand[] = [];
+		if (candidate.needsSeed) {
+			await mkdir(candidate.session.activeDir, { recursive: true, mode: 0o700 });
+			for (const commandId of candidate.commandIds) {
+				const cmd = commandPlaces(at, candidate.session, commandId);
+				const seen = Object.freeze(
+					await observe(at, cmd, commandId, { bootId, unit: prefetchedUnits.get(cmd.unit) }),
+				);
+				if (seen.state === "running") {
+					await writeText(cmd.active, "", 0o600);
+					running.push(seen);
+				}
+			}
+			await writeText(join(candidate.session.activeDir, ".seeded"), "", 0o600);
+		} else {
+			for (const commandId of candidate.commandIds) {
+				const cmd = commandPlaces(at, candidate.session, commandId);
+				try {
+					const seen = Object.freeze(
+						await observe(at, cmd, commandId, { bootId, unit: prefetchedUnits.get(cmd.unit) }),
+					);
+					if (seen.state === "running") running.push(seen);
+				} catch (error) {
+					if (error instanceof Error && error.message === "CODING_GUEST_COMMAND_UNKNOWN") {
+						await ignore(rm(cmd.active, { force: true }));
+						continue;
+					}
+					throw error;
+				}
+			}
+		}
+		if (running.length > CODING_GUEST.maxStatusCommands) throw new Error("CODING_GUEST_STATUS_OVERFLOW");
+		collected.push({
+			workerId: candidate.workerId,
+			session: candidate.session,
+			commands: running,
+			sample: candidate.sample,
+		});
 	}
 	const procFallback = collected
 		.filter(({ sample }) => !sample.ioFromCgroup)
@@ -2154,48 +2223,52 @@ export async function readCodingGuestStatusAll(
 	});
 }
 
-/** `status`: every command of the session that still runs, then the newest of the rest, at most maxStatusCommands,
- * and the session's usage. Each command without an outcome is observed, however old, so none that runs is left out;
- * more running than one answer holds is refused. */
 export async function readCodingGuestStatus(
 	request: CodingGuestSessionRequest,
 	ports: CodingGuestAgentPorts = {},
 ): Promise<CodingGuestStatusAnswer> {
 	const at = settle(ports);
 	const session = places(at, request.workerId);
-	const open: { name: string; mtimeMs: number }[] = [];
+	const bootId = await at.bootId();
+	const rawNames = ((await missing(() => readdir(session.commands))) ?? []).filter(
+		(name) => COMPACT.test(name) && isUuid(dashed(name)),
+	);
+	const [intentStats, outcomeStats] = await Promise.all([
+		lstatBatch(rawNames.map((name) => join(session.commands, name, "intent.json"))),
+		lstatBatch(rawNames.map((name) => join(session.commands, name, "outcome.json"))),
+	]);
+	const openEntries: { name: string; mtimeMs: number }[] = [];
 	const ended: { name: string; mtimeMs: number; seen?: CodingGuestCommand }[] = [];
-	for (const name of (await missing(() => readdir(session.commands))) ?? []) {
-		if (!COMPACT.test(name) || !isUuid(dashed(name))) continue;
-		const intent = await missing(() => lstat(join(session.commands, name, "intent.json")));
+	for (let index = 0; index < rawNames.length; index += 1) {
+		const intent = intentStats[index];
 		if (!intent?.isFile()) continue;
-		const outcome = await missing(() => lstat(join(session.commands, name, "outcome.json")));
-		(outcome?.isFile() ? ended : open).push({ name, mtimeMs: intent.mtimeMs });
+		const outcome = outcomeStats[index];
+		(outcome?.isFile() ? ended : openEntries).push({ name: rawNames[index]!, mtimeMs: intent.mtimeMs });
 	}
 	const newest = (a: { name: string; mtimeMs: number }, b: { name: string; mtimeMs: number }) =>
 		b.mtimeMs - a.mtimeMs || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
 	const commands: CodingGuestCommand[] = [];
-	for (const entry of open.sort(newest)) {
+	for (const entry of openEntries.sort(newest)) {
 		const commandId = dashed(entry.name);
-		const seen = Object.freeze(await observe(at, commandPlaces(at, session, commandId), commandId));
+		const seen = Object.freeze(await observe(at, commandPlaces(at, session, commandId), commandId, { bootId }));
 		if (seen.state === "running") commands.push(seen);
 		else ended.push({ ...entry, seen });
 	}
 	if (commands.length > CODING_GUEST.maxStatusCommands) throw new Error("CODING_GUEST_STATUS_OVERFLOW");
 	for (const { name, seen } of ended.sort(newest).slice(0, CODING_GUEST.maxStatusCommands - commands.length)) {
 		const commandId = dashed(name);
-		commands.push(seen ?? Object.freeze(await observe(at, commandPlaces(at, session, commandId), commandId)));
+		commands.push(
+			seen ?? Object.freeze(await observe(at, commandPlaces(at, session, commandId), commandId, { bootId })),
+		);
 	}
 	return Object.freeze({
 		schema: "qorpera.coding-guest-status/v2",
 		workerId: request.workerId,
 		commands: Object.freeze(commands),
-		usage: await readSessionUsage(at, session),
+		usage: await readSessionUsage(at, session, bootId),
 	});
 }
 
-/** Stops the session's commands and its user manager, which lingers no more; answers the units that must have ended
- * and the session's user. */
 async function stopSessionWork(
 	at: Agent,
 	session: Places,
@@ -2210,9 +2283,6 @@ async function stopSessionWork(
 	return { user, units: [session.slice, ...(userManager ? [userManager] : [])] };
 }
 
-/** `quiesce`: ends everything the session runs (its commands, its user manager and what that started) and keeps its
- * view mounted, so the view's final boundary comes after the last write anything of the session makes. A later `mount`
- * brings the user manager back. Refuses while anything of it still runs. */
 export async function quiesceCodingGuestSession(
 	request: CodingGuestSessionRequest,
 	ports: CodingGuestAgentPorts = {},
@@ -2227,9 +2297,6 @@ export async function quiesceCodingGuestSession(
 	return Object.freeze({ schema: "qorpera.coding-guest-session-quiesced/v1", workerId: request.workerId });
 }
 
-/** `stop-session`: ends everything the session runs, then removes its view, mount, network and files. Its user stays,
- * so files it owns on the machine keep their owner. Refuses, removing nothing more, while anything still runs or is
- * mounted there. */
 export async function stopCodingGuestSession(
 	request: CodingGuestSessionRequest,
 	ports: CodingGuestAgentPorts = {},
@@ -2284,15 +2351,12 @@ export async function stopCodingGuestSession(
 		const inputs = join(at.runtimeRoot, "inputs");
 		for (const name of (await missing(() => readdir(inputs))) ?? [])
 			if (name.startsWith(`${session.worker}-`)) await rm(join(inputs, name), { force: true });
-		// Nothing of the session runs any more, so nothing moves in its output folders while they go.
 		await rm(session.session, { recursive: true, force: true });
 		await rm(session.folderCache, { recursive: true, force: true });
 	});
 	return Object.freeze({ schema: "qorpera.coding-guest-session-stopped/v1", workerId: request.workerId });
 }
 
-/** The relay's output ring: files named by their first byte's offset, each at most segmentBytes, the newest
- * `segments` kept. Written synchronously in arrival order; a failed write breaks it. */
 function ringWriter(output: string, ring: { segmentBytes: number; segments: number }, onBroken: () => void) {
 	const kept: number[] = [];
 	let fd = -1;
@@ -2334,9 +2398,6 @@ function ringWriter(output: string, ring: { segmentBytes: number; segments: numb
 	};
 }
 
-/** `relay <worker32> <command32>`, inside the command's unit as the session's user: reads the run request systemd
- * handed it as stdin, runs bash with exactly its environment, keeps both output streams in the ring and how bash
- * ended in exit.json. Stopped by systemd (cancel or deadline), it leaves no exit record. */
 export async function relayCodingGuestCommand(
 	argv: readonly string[],
 	input: Readable,
@@ -2348,15 +2409,12 @@ export async function relayCodingGuestCommand(
 		const [worker, commandName, ...rest] = argv;
 		if (rest.length > 0 || !COMPACT.test(worker ?? "") || !COMPACT.test(commandName ?? ""))
 			throw new Error("CODING_GUEST_ARGUMENTS_INVALID");
-		// The agent wrote it from a request of at most maxInputBytes; its own encoding may be longer.
 		const request = await readRequest("run", input, 2 * CODING_GUEST.maxInputBytes);
 		const session = places(at, request.workerId);
 		const command = commandPlaces(at, session, request.commandId);
 		if (session.worker !== worker || command.command !== commandName) throw new Error("CODING_GUEST_REQUEST_INVALID");
 		if (request.uid !== at.processUid()) throw new Error("CODING_GUEST_RELAY_USER_INVALID");
-		// The agent made it and gave it to this user; the relay has no right the user lacks, so its owner is not checked.
 		if (!(await lstat(command.output)).isDirectory()) throw new Error("CODING_GUEST_OUTPUT_INVALID");
-		// Cancelled before its unit started: nothing runs.
 		if (await exists(command.cancel)) return 0;
 		checked = { request, command };
 	} catch (error) {
@@ -2415,7 +2473,6 @@ async function readInput(input: Readable, maxBytes: number, timeoutMs: number): 
 	}
 	return Buffer.concat(chunks);
 }
-/** Never says what was wrong with the request: a pass or a secret may be in it. */
 async function readRequest<V extends CodingGuestVerb>(
 	verb: V,
 	input: Readable,
@@ -2424,12 +2481,11 @@ async function readRequest<V extends CodingGuestVerb>(
 	try {
 		return parseCodingGuestRequest(verb, JSON.parse((await readInput(input, maxBytes, 15000)).toString("utf8")));
 	} catch {
+		// WHY: Never quote request contents in errors because the input may contain a view pass or secret.
 		throw new Error("CODING_GUEST_REQUEST_INVALID");
 	}
 }
 
-/** The agent's entry: one verb, its request on stdin, one answer line on stdout (`output` adds its bytes). Exits 0
- * with a refusal line when the verb refused. */
 export async function runCodingGuestAgent(
 	argv: readonly string[],
 	input: Readable,

@@ -463,10 +463,12 @@ it("runs every served company's connector token revocations in turn, on the comp
 	await waiting;
 	await companies.close();
 	await running;
-	const first = [...claims.values()].find((claim) => claim.mock.calls.length === 2)!;
-	expect((first.mock.calls[1]![1] as AbortSignal).aborted).toBe(true);
+	for (const claim of claims.values()) {
+		expect(claim).toHaveBeenCalledTimes(2);
+		expect((claim.mock.calls[1]![1] as AbortSignal).aborted).toBe(true);
+	}
 	await companies.revokeTokens();
-	expect([...claims.values()].reduce((total, claim) => total + claim.mock.calls.length, 0)).toBe(3);
+	expect([...claims.values()].reduce((total, claim) => total + claim.mock.calls.length, 0)).toBe(4);
 });
 
 it("checks the signed deliveries of each served company that has some due, on the company's own authority", async () => {

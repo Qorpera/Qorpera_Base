@@ -82,8 +82,6 @@ import {
 import { type CloudNativeToolOperations, cloudNativeToolOperationEnvelope } from "./cloud-native-tool-operations.ts";
 import { type CloudRuntimeToolOperation, cloudRuntimeErrorCategory } from "./cloud-runtime-observability.ts";
 
-/** The vault, for save_coding_value (20260930705000): the same two calls an office's capture of a coding value makes
- * (HttpCloudSecretBrokerClient): the value's capture key before the machine reads its clipboard, and the box after. */
 export interface CloudMachineCodingValues {
 	codingValuePrepare(
 		call: CodingValueCaptureCall,
@@ -95,28 +93,12 @@ export interface CloudMachineCodingValues {
 	): Promise<CodingValueCaptureAnswer | CodingValueRefusal>;
 }
 
-// Machines (2026-09-28): virtual machines an agent starts for tests, builds
-// and long jobs, of the size it picks, on the company's own nodes. The
-// cloud derives the company, the agent and the run; the model chooses only
-// names, sizes, commands and handles. Starting and running are receipted
-// operations (exactly once per operationKey); stopping and deleting are
-// desired states the machine's executor carries out.
-
 const NAME = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const KEY = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,191}$/;
-/** How long machine_run's start may take, in all, with its sends again: the limit of one tool request. */
 export const CLOUD_MACHINE_START_ANSWER_MS = CLOUD_TOOL_REQUEST_MAX_MS;
-/** How long machine_read waits: what the gateway and the executor give one request, not the 5 s of a database read. It
- * crosses the executor and the machine (0.7 s when all is well), and one given up sooner costs the agent a model round
- * to ask again. A read leaves nothing open, so it is not sent again. */
 export const CLOUD_MACHINE_READ_MS = 30_000;
-/** How often a waiting worker looks at the machine's status again, when no word from its executor ends the wait first. */
 const WAIT_STEP_MS = 5000;
-/** How long a run waits for the executor to take a wake it does not wait on. A lost word costs only the executor's next
- * pass, 10 s at most. */
 const WAKE_SENT_MS = 2000;
-/** How many times a waiting start asks the machine's executor for a word: a machine in line is placed first and boots
- * after, each a step the executor tells of (agent-box B1). */
 const WAKE_WORDS = 3;
 const SCRIPT_READ_MS = 20_000;
 const SCRIPT_START_MS = 15_000;
@@ -124,10 +106,8 @@ const SCRIPT_READ_POLL_MS = 300;
 const REMEMBERED_SCRIPTS = 64;
 
 class ScriptReadFailure extends Error {}
-/** How long a run gives its report of a wait (20260930755000): beside the answer, never holding it long. */
 const WAIT_REPORT_MS = 5000;
 
-/** A pause that the run's abort ends early. */
 function pause(ms: number, signal: AbortSignal): Promise<void> {
 	return new Promise((resolve, reject) => {
 		if (signal.aborted) return reject(signal.reason);
@@ -143,10 +123,6 @@ function pause(ms: number, signal: AbortSignal): Promise<void> {
 	});
 }
 
-/** The company folder's report on a read asked again with a smaller page: the executor says each path it let go unsaved
- * once (F3 6e-2a, `notSaved`), so the report shown keeps those of the tries before, within the report's limits, and
- * counts the rest. The paths still not saved (`stillNotSaved`) come on every try, so the last try's are shown, as is
- * the rest of its report; over the bytes they go first, as the next receipt says them again. */
 function carried(
 	before: CloudMachineCommandFolder | undefined,
 	folder: CloudMachineCommandFolder | undefined,
@@ -186,31 +162,12 @@ function carried(
 	return parseCloudMachineCommandFolder(shown());
 }
 
-/** The least a machine with a desktop has: what machine_start's desktop true asks for, and what the machine's own
- * `desktop start` wants before it starts one (deploy/machine/desktop, MIN_CPUS and MIN_MEMORY_KB). */
 export const CLOUD_MACHINE_DESKTOP_LEAST = Object.freeze({ cpus: 2, memoryGiB: 4 });
-/** Only a company agent's run shares an app (share_app, v195): a worker's machine tools leave these out. */
 const SHARE_APP_START =
 	"To let members open a server in their browser, run it on an always-on machine and share its port with share_app.";
 const SHARE_APP_RUN = "To let members open one in their browser, share its port with share_app.";
-/** How long machine_start waits for its machine in one call (agent-box B1, 13 Nov 2026). It waits by default, for
- * `byDefault` seconds, unless waitSeconds asks for less (0: not at all) or, in a worker's run, for more: a wait the model
- * must remember to ask for mostly does not happen (v244's first live start did not ask). A boot is p50 15 to 23 s, p90
- * 28 to 31 s, and a new machine is often first in line for about 2 s while its node's executor frees a sleeping machine's
- * disk (22 of 36 new machines, 7 to 13 Nov), so the wait goes on through that line too. A conversation's run holds its
- * slot and its conversation meanwhile (one run of an agent at a time: a member's next message waits for it), so its wait
- * is a minute at most; past it the run is woken when the machine runs, as before (20260930747000). A worker has no
- * conversation to be woken in: it may wait up to 300 s a call. */
 export const CLOUD_MACHINE_START_WAIT_SECONDS = Object.freeze({ worker: 300, conversation: 60, byDefault: 60 });
 const CONVERSATION_START_WAIT = `The call waits up to ${CLOUD_MACHINE_START_WAIT_SECONDS.byDefault} s while it starts, with no model turn spent (waitSeconds: less, 0 for none); if it is not running yet, finish this run normally: you are woken when it runs. `;
-/** Why an agent asks for more than the default 2 cpus (Jonas, 13 Nov 2026, on renders that did not look real: custom
- * machines are "built, just not used well enough"). No machine had been started with more than 4 cpus, and the agent
- * whose render raised the question ran Blender with -t 2 on a default machine. The figures are measured
- * (deploy/machine/README.md, "Sizing a machine for the job": one full HD Cycles frame at 256 samples with
- * OpenImageDenoise on a 7950X): 22 minutes on 2 threads, 5 on 8, the same processor seconds either way.
- * Computer hours count max(cpus / 4, GiB / 8) times the time awake (RUNTIME-COMPUTER-HOURS.md), so 8 cpus for a
- * quarter of the time cost what 2 cpus cost, while an idle hour before a large machine sleeps costs more than the job
- * did: hence machine_stop. */
 const MACHINE_SIZE_FOR_THE_JOB =
 	"Rendering, encoding and big builds use every cpu: a frame that takes 22 minutes on 2 cpus takes 5 on 8, and hours count size times time awake, so it costs the same: start 8 cpus and 8 GiB, tell the program to use them all, and stop the machine with machine_stop when done.";
 export const CLOUD_MACHINE_START_DESCRIPTION = [
@@ -223,7 +180,6 @@ export const CLOUD_MACHINE_START_DESCRIPTION = [
 	"The machine is the company's: every member sees it and can stop it, and any agent of the company may use it. It holds no credentials or logins; it reaches the internet but no private network, and nothing reaches it from outside.",
 	`The result says its state. With no room on any server it waits in line and gives its place. When the company is out of computer hours it waits until hours are added (waitingFor COMPUTER_HOURS_EXHAUSTED); an hour after the company runs out, its running machines sleep, keeping their disks, and wake by themselves once hours are added. ${CONVERSATION_START_WAIT}refused started nothing and says why (the name is taken, too large for any server, no such machine).`,
 ].join("\n");
-/** A worker (an agent's background helper) is never woken: it has no conversation to continue. */
 export const CLOUD_MACHINE_START_WORKER_DESCRIPTION = CLOUD_MACHINE_START_DESCRIPTION.replace(
 	` ${SHARE_APP_START}`,
 	"",
@@ -232,7 +188,6 @@ export const CLOUD_MACHINE_START_WORKER_DESCRIPTION = CLOUD_MACHINE_START_DESCRI
 	`You are a worker: nothing wakes you. The call waits up to ${CLOUD_MACHINE_START_WAIT_SECONDS.byDefault} s while it starts, with no model turn spent (waitSeconds: 0 to ${CLOUD_MACHINE_START_WAIT_SECONDS.worker}); to wait longer, call machine_start again with the same operationKey and arguments. ` +
 		"If it still waits in line for room, use another running machine from machine_list, or say in your report that it is waiting so your agent can retry. ",
 );
-/** What a command's result says of the company folder (F3 6e-2a). */
 const FOLDER_REPORT =
 	"companyFolder, on a machine with the company folder: company says whether this boot of the machine has /company (mounted, pending, or none with why); heldBack, why the output and the end are not shown yet; notSaved, the files the company folder did not save from the machine and let go, with why, each said once (moreNotSaved counts the rest); stillNotSaved, the files it did not save but holds to try again, with why, said on every result while that lasts (moreStillNotSaved counts the rest); lost, why the machine lost a lost command, also on a MACHINE_COMMAND_ENDED refusal.";
 const RUN_NOTIFY =
@@ -244,7 +199,6 @@ export const CLOUD_MACHINE_RUN_DESCRIPTION = [
 	"refused started nothing: the machine is not running, or the start with this operationKey was given up (start it again with a new operationKey).",
 	FOLDER_REPORT,
 ].join("\n");
-/** A worker waits for its commands within its own run. */
 export const CLOUD_MACHINE_RUN_WORKER_DESCRIPTION = CLOUD_MACHINE_RUN_DESCRIPTION.replace(
 	` ${SHARE_APP_RUN}`,
 	"",
@@ -257,7 +211,6 @@ export const CLOUD_MACHINE_READ_DESCRIPTION = [
 	`A page holds as much as one result does, up to about 31 KiB of plain output (less where characters need escaping); limit (4 to ${MAX_CLOUD_TOOL_RESULT_BYTES}) asks for less. Logs keep 64 MiB; limitReached means later output was dropped. running or unconfirmed is not success; lost means the machine stopped or restarted under it. After the machine moved to another server, its earlier commands have no log (refused).`,
 	"companyFolder is as machine_run says.",
 ].join("\n");
-/** A worker waits for its commands within its own run. */
 export const CLOUD_MACHINE_READ_WORKER_DESCRIPTION = `${CLOUD_MACHINE_READ_DESCRIPTION}\nwaitSeconds (1 to 300) waits until the command ends or that time passes, and answers at once when it has already ended; no model turn is spent.`;
 export const CLOUD_MACHINE_CANCEL_DESCRIPTION =
 	"Stop a running machine command and everything it started. Files on the machine stay. companyFolder is as machine_run says.";
@@ -265,8 +218,6 @@ export const CLOUD_MACHINE_STOP_DESCRIPTION =
 	"Stop a machine: every program on it stops and it takes no room on the servers. Its disk is kept for a wake on the same server, unless that server runs out of disk, has no room at the wake, or is gone or moved: then it comes back with an empty disk and its status says diskFreed. Wake it with machine_start and its name. A task machine is deleted after 30 days asleep.";
 export const CLOUD_MACHINE_DELETE_DESCRIPTION =
 	"Delete a machine and its disk. This cannot be undone. Save what you need first.";
-/** The services a coding value may be taken from (qorpera_coding_value_services, 20260930695000); the database checks
- * the call again. */
 const CODING_VALUE_SERVICES = ["npm", "github", "stripe", "resend"] as const;
 export const CLOUD_MACHINE_SAVE_CODING_VALUE_DESCRIPTION = [
 	"Save a key you made on a service's website (npm, github, stripe or resend) into the company's vault as a coding value: an environment variable the company's coding sessions in one repository get. A key of another service, or one only a person has, comes from a member: ask_member with surface secret and connectorId environment.",
@@ -274,11 +225,8 @@ export const CLOUD_MACHINE_SAVE_CODING_VALUE_DESCRIPTION = [
 	"The vault stores it (a new version when the variable exists) and grants it to the repository in the name of the member you work for, who must be an owner or an admin. The result says saved, with the version, or why not; the clipboard is cleared either way, so copy the key again (or make a new one) before you call again.",
 	"A key is never typed, pasted, printed, echoed or written anywhere (a command, a file, a message), and no desktop shot is taken while one is on the screen: shots are kept in the company folder.",
 ].join("\n");
-/** What the agent is told when a member holds a machine's desktop (20260930713000): what it means, and what to do. A
- * member's hand-back wakes the agent only through its takeover card ("I'm done"). */
 const MEMBER_IN_CONTROL =
 	"a member is using this computer's screen: until they hand it back you get no pictures of it, and you cannot act on it, start commands on it or save a key off it. Tell the member what you need (for a sign-in, a captcha or a payment, ask_member with surface takeover says what to do) and end your turn: their I'm done on that card hands the computer back and wakes you";
-/** What the agent does about each refusal of the machine's (the clipboard is cleared in each). */
 const CODING_VALUE_REFUSED: Readonly<Record<CloudMachineCodingValueRefusalCode, string>> = {
 	MACHINE_NOT_RUNNING: "the machine is not running: start it, make or copy the key again, then call again",
 	DESKTOP_MEMBER_IN_CONTROL: `${MEMBER_IN_CONTROL}; then copy the key again and call again`,
@@ -304,12 +252,8 @@ export const CLOUD_MACHINE_FILL_COMPANY_ACCOUNT_DESCRIPTION =
 	"The vault types only into the account's site or one of its sign-in hosts over https, into the page itself and not a frame inside it, into a box of the field's kind, and never on a page that shows a CAPTCHA, a human check, an unusual activity warning or a block. " +
 	"Never type, paste, read aloud, write down or screenshot a password. Take a desktop shot of a page only before the vault types into it: once fill_company_account was called on a page, take no desktop shot or machine_screen look and add no --shot until its tab is closed or has gone to another page (after you send the form, or by opening the sign-in page again with desktop open), since a page can copy a value anywhere at any time and shots are kept in the company folder; reach the next field with desktop key Tab, or click where the earlier shot showed it. On a CAPTCHA, a bot check, an unusual activity warning or a block, stop at once and never retry: set the account needs_person with company_account state and tell a member what a person must do. " +
 	"The result says filled, or why not and what to do. Each call types once: give every call a new operationKey, and keep it only to repeat a call whose result was uncertain.";
-/** Every result of fill_company_account's ends with this (reviews of #1644): a page the vault typed into can copy the
- * value anywhere at any time, so no result suggests a screenshot, and each says when one is safe again. */
 const ACCOUNT_FILL_NO_SCREENSHOT =
 	"Take no screenshot of this tab until it is closed (desktop key ctrl+w) or has gone to another page: a page can copy a value the vault typed into it at any time, and screenshots are kept in the company folder.";
-/** What the agent does about each refusal of fill_company_account's: nothing was set (every refusal but FILL_LOST), or
- * the value may still be on the page (FILL_LOST). None suggests a screenshot; the result adds when one is safe again. */
 const ACCOUNT_FILL_REFUSED: Readonly<Record<Exclude<CloudMachineAccountFillRefusalCode, "VAULT_REFUSED">, string>> = {
 	MACHINE_NOT_RUNNING:
 		"the machine is not running: start it, open the sign-in page again with desktop open, then call again",
@@ -357,7 +301,6 @@ export const CLOUD_MACHINE_SCREEN_DESCRIPTION = [
 	"An action needs operationKey, and every action but move and scroll needs intent. An action runs once per operationKey: after an uncertain result, look before you act again.",
 	"On a machine with the company folder the picture is held back (heldBack) until the folder released what the machine read: look again.",
 ].join("\n");
-/** What the agent does about each refusal of the machine's screen (20260930708000). */
 const SCREEN_REFUSED: Readonly<Record<CloudMachineScreenRefusalCode, string>> = {
 	MACHINE_NOT_RUNNING: "the machine is not running: start it with machine_start, then look",
 	MACHINE_NEEDS_COMPANY_VIEW:
@@ -378,7 +321,6 @@ const SCREEN_REFUSED: Readonly<Record<CloudMachineScreenRefusalCode, string>> = 
 		"the desktop is not running, and no action runs on a screen you have not seen: look first (a look starts it)",
 	SCREEN_REQUEST_INVALID: "the machine could not take this request: look again",
 };
-/** How long an action may take, in all: the gateway's 30 s and the picture's conversion. */
 const CLOUD_MACHINE_SCREEN_PERFORM_MS = 35_000;
 export const CLOUD_MACHINE_LIST_DESCRIPTION =
 	"List the company's machines: name, purpose, size, state (waiting, starting, running, stopping, stopped, deleting), place in line, who started it and how many commands run.";
@@ -396,11 +338,7 @@ export function cloudMachineTools(options: {
 	control: CloudCompanyPathControl;
 	operations: Pick<CloudNativeToolOperations, "execute">;
 	gateway: CloudMachineCommandGateway;
-	/** The run is an agent's worker: no notify and no waking; it waits inside machine_start and machine_read. Any other
-	 * run may wait inside machine_start only, and less long (CLOUD_MACHINE_START_WAIT_SECONDS). */
 	worker?: boolean;
-	/** The vault (20260930705000): with it, and a gateway that runs the machine's clipboard helper, a company agent's
-	 * own run (never a worker's) is offered save_coding_value. */
 	codingValues?: CloudMachineCodingValues;
 	accountFills?: boolean;
 }): readonly CloudNativeTool[] {
@@ -440,7 +378,7 @@ export function cloudMachineTools(options: {
 		if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Machine result differs");
 		return value as Record<string, JsonValue>;
 	};
-	// WHY: Cache resolved running machine IDs per run so consecutive machine_screen calls skip the redundant list RPC.
+	// WHY: Cache resolved running machine IDs per run so consecutive machine calls skip redundant list RPCs.
 	const runningMachines = new Map<string, { readonly machineId: string; readonly name: string }>();
 	const rememberMachine = (machine: MachineView | null | undefined): void => {
 		if (!machine || typeof machine.name !== "string") return;
@@ -462,36 +400,49 @@ export function cloudMachineTools(options: {
 			(machine) =>
 				machine.name === name && typeof machine.machineId === "string" && UUID_PATTERN.test(machine.machineId),
 		);
+	const resolveRunning = async (
+		machineNameValue: string,
+		signal: AbortSignal,
+	): Promise<
+		| { readonly machine: MachineView; readonly fromCache: boolean }
+		| { readonly notFound: true }
+		| { readonly notRunning: MachineView }
+	> => {
+		const cached = runningMachines.get(machineNameValue);
+		if (cached) return { machine: { ...cached, state: "running" }, fromCache: true };
+		const found = await find(machineNameValue, signal);
+		if (!found) return { notFound: true };
+		if (found.state !== "running") return { notRunning: found };
+		return { machine: found, fromCache: false };
+	};
 	const refused = (reason: string, message: string, extra: Record<string, JsonValue> = {}) => ({
 		kind: "text" as const,
 		value: cloudToolJsonText({ refused: { reason, message, ...extra } }),
 	});
-	/** Why the machine lost a command that already ended, when the company folder made it (6e-2a): the executor's
-	 * refusal carries SQL's cause. */
 	const folderLost = (error: unknown): Record<string, JsonValue> =>
 		error instanceof CloudMachineCommandRefusal && isCloudMachineFolderLost(error.folderLost)
 			? { lost: CLOUD_MACHINE_FOLDER_LOST[error.folderLost] }
 			: {};
-	/** The executor's refusal to read or cancel a command, as the agent's result. */
 	const commandGone = (error: unknown, machine: string) => {
 		const refusal = cloudMachineCommandRefusal(error);
-		if (refusal === "MACHINE_COMMAND_ENDED")
+		if (refusal === "MACHINE_COMMAND_ENDED") {
+			runningMachines.delete(machine);
 			return refused(
 				refusal,
 				"that command ended when its machine stopped or moved; its log went with the old disk",
 				folderLost(error),
 			);
-		if (refusal === "MACHINE_NOT_RUNNING")
+		}
+		if (refusal === "MACHINE_NOT_RUNNING") {
+			runningMachines.delete(machine);
 			return refused(refusal, `${machine} stopped; its commands stopped with it`);
+		}
 		throw error;
 	};
-	/** What a run is told when the kernel says it may no longer work: a worker's agent cancels it; a conversation's run is
-	 * stopped by a member. */
 	const stoppedText = worker
 		? "your work was stopped (your agent cancelled it, or the company paused work); end your run"
 		: "your work was stopped (a member stopped it, or the company paused work); end your run";
 	const workStopped = () => refused("WORK_STOPPED", stoppedText);
-	/** One machine's state and, with commandId, how that command stands as the executor last recorded it. */
 	const status = async (
 		machine: string,
 		commandId: string | undefined,
@@ -502,20 +453,11 @@ export function cloudMachineTools(options: {
 			signal,
 		);
 		if (result.schema !== "qorpera.machine-status/v1") throw new Error("Machine status differs");
-		return result as { workStopped?: true; machine?: MachineView | null; command?: { state: string } | null };
+		const typed = result as { workStopped?: true; machine?: MachineView | null; command?: { state: string } | null };
+		if (typed.machine === null) runningMachines.delete(machine);
+		else if (typed.machine) rememberMachine(typed.machine);
+		return typed;
 	};
-	/**
-	 * machine_run's start, sent again as it was only while the executor gives no answer AND the kernel has no record of
-	 * the command: the case an executor's freeze leaves, a start that never reached the database, whose open receipt
-	 * would refuse everything the run does after it (four runs on 6 and 7 Nov 2026).
-	 *
-	 * A record means the start may have reached the machine, and then a send again could report what it did not do, or
-	 * reach a command that already ended and open its folder window for good. So at the first record, or a machine no
-	 * longer running, this stops and the outcome stays unknown, as it always did. Only a first send's refusal says
-	 * nothing started; after any unanswered send a refusal proves only that that send started nothing, so it too leaves
-	 * the outcome unknown. What the executor did answer (a refusal, its 403) is never sent again. The command id is the
-	 * receipt's on every send, the guest runs it at most once, and each send is authorized on the executor as the first.
-	 */
 	const startWhileUnrecorded = async (
 		machine: string,
 		commandId: string,
@@ -546,10 +488,6 @@ export function cloudMachineTools(options: {
 			}
 		}
 	};
-	/** A run waits: it looks every few seconds until settled, the time passes or its work is stopped, and at once when a
-	 * word comes from `listen` (its machine's executor saying a step took the machine somewhere). Told, it looks now and
-	 * asks for the next word, at most WAKE_WORDS in all; not told, the looks go on every few seconds. No model turn is
-	 * spent. A failed look is only a failed look; the answer comes after the wait either way. */
 	const waitUntil = async (
 		seconds: number,
 		signal: AbortSignal,
@@ -558,40 +496,67 @@ export function cloudMachineTools(options: {
 	): Promise<"stopped" | undefined> => {
 		const deadline = Date.now() + seconds * 1000;
 		let words = listen ? WAKE_WORDS : 0;
-		const ask = (): Promise<boolean> | undefined => {
-			if (!listen || words <= 0) return undefined;
+		let woke = false;
+		let notify: (() => void) | undefined;
+		let finished = false;
+		const startListen = (): void => {
+			if (finished || !listen || words <= 0) return;
 			words -= 1;
-			return listen();
+			void listen().then(
+				(told) => {
+					if (finished) return;
+					if (told) {
+						woke = true;
+						notify?.();
+						startListen();
+					}
+				},
+				() => undefined,
+			);
 		};
-		let waiting = ask();
-		for (;;) {
-			try {
-				const outcome = await settled();
-				if (outcome === "stopped") return "stopped";
-				if (outcome) return undefined;
-			} catch {
+		startListen();
+		try {
+			for (;;) {
+				woke = false;
+				try {
+					const outcome = await settled();
+					if (outcome === "stopped") return "stopped";
+					if (outcome) return undefined;
+				} catch {
+					signal.throwIfAborted();
+				}
+				if (woke) continue;
+				const left = deadline - Date.now();
+				if (left <= 0) return undefined;
+				await new Promise<void>((resolve, reject) => {
+					if (signal.aborted) return reject(signal.reason);
+					if (woke) return resolve();
+					const done = (): void => {
+						clearTimeout(timer);
+						signal.removeEventListener("abort", onAbort);
+						notify = undefined;
+						resolve();
+					};
+					const onAbort = (): void => {
+						clearTimeout(timer);
+						notify = undefined;
+						reject(signal.reason);
+					};
+					const timer = setTimeout(done, Math.min(WAIT_STEP_MS, left));
+					notify = done;
+					signal.addEventListener("abort", onAbort, { once: true });
+				}).catch(() => undefined);
 				signal.throwIfAborted();
 			}
-			const left = deadline - Date.now();
-			if (left <= 0) return undefined;
-			const cut = new AbortController();
-			const heard = waiting;
-			void heard?.then((told) => {
-				if (told) cut.abort();
-				// Each word is taken once, by the first look that hears it.
-				if (waiting === heard) waiting = told ? ask() : undefined;
-			});
-			await pause(Math.min(WAIT_STEP_MS, left), AbortSignal.any([signal, cut.signal])).catch(() => undefined);
-			signal.throwIfAborted();
+		} finally {
+			finished = true;
+			notify = undefined;
 		}
 	};
-	/** Asks the machine's executor for a pass now. It never fails the call: a lost word only means its next pass. */
 	const wake = (machine: MachineView, wait: boolean, signal: AbortSignal): Promise<boolean> =>
 		options.gateway.wake
 			? options.gateway.wake({ machineId: machine.machineId }, wait, signal).catch(() => false)
 			: Promise.resolve(false);
-	/** A worker waits in machine_start and machine_read; a conversation's run only in machine_start, and less long. A
-	 * start waits by default; its waitSeconds may be 0 (no wait). A read waits only when asked. */
 	const waitMost = worker ? CLOUD_MACHINE_START_WAIT_SECONDS.worker : CLOUD_MACHINE_START_WAIT_SECONDS.conversation;
 	const waitSecondsOf = (value: JsonValue, least: number): number => {
 		if (!Number.isSafeInteger(value) || Number(value) < least || Number(value) > waitMost)
@@ -602,8 +567,6 @@ export function cloudMachineTools(options: {
 	const startWaitSchema = { type: "integer", minimum: 0, maximum: waitMost };
 	const fits = cloudCommandFits;
 	const receipt = (value: CloudMachineCommandReceipt, machine: string) => {
-		// As much of a start's or a cancel's first page as fits; a handle without a preview is still a complete, honest
-		// cursor.
 		const fitted = fitCloudCommandPage(value, false, (page) => fits({ machine, ...page }));
 		const shown: CloudMachineCommandReceipt =
 			fitted && "page" in fitted
@@ -616,7 +579,6 @@ export function cloudMachineTools(options: {
 					};
 		return { kind: "text" as const, value: cloudToolJsonText({ machine, ...shown } as unknown as JsonValue) };
 	};
-	/** `answer` with the company folder's report the executor told on this call's reads (6e-2a), when it told one. */
 	const withFolder = (answer: CloudToolContent, folder: CloudMachineCommandFolder | undefined): CloudToolContent =>
 		folder === undefined || answer.kind !== "text"
 			? answer
@@ -627,13 +589,6 @@ export function cloudMachineTools(options: {
 						companyFolder: folder as unknown as JsonValue,
 					}),
 				};
-	/**
-	 * One page of a command's log, as much as one result holds or the read's own smaller limit: asked once and cut to fit
-	 * at an exact cursor, and asked again only for exactly the bytes that fit when the page cannot tell its cut's cursor
-	 * (fitCloudCommandPage). What the executor reports once (6e-2a) stays in `reported`, across the reads of one call,
-	 * whichever read it came on: it spends a report when it tells it. `refused`: the executor refused the read, for the
-	 * command or its machine ended.
-	 */
 	const readPage = async (
 		machine: MachineView,
 		query: CloudCodingCommandRead,
@@ -673,19 +628,13 @@ export function cloudMachineTools(options: {
 						kind: "text",
 						value: cloudToolJsonText({ machine: machine.name, ...fitted.page } as unknown as JsonValue),
 					},
-					// Running and unconfirmed may yet go either way (the tool's own words).
 					ended: got.state !== "running" && got.state !== "unconfirmed",
 					refused: false,
 				};
-			// Each ask is less than the page before it held, so this ends.
 			if (!fitted || fitted.ask >= limit) throw new Error("Machine command page exceeds result budget");
 			limit = fitted.ask;
 		}
 	};
-	/** A start's answer, or in its place one read of its command at once from the start of its log, as much as one result
-	 * holds, when the start shows less than a read can: on a machine with the company folder a start holds its output
-	 * back (heldBack), and a command that already ended may have printed more than a start's first page. Nothing waits
-	 * for the command: the read shows it running when it runs. A refused or failed read keeps the start's answer. */
 	const readStarted = async (
 		machine: MachineView,
 		content: CloudToolContent,
@@ -721,7 +670,6 @@ export function cloudMachineTools(options: {
 		} catch {
 			context.signal.throwIfAborted();
 		}
-		// What a read reported once before it failed still reaches the agent (6e-2a), with the start's own answer.
 		return withFolder(content, reported.folder);
 	};
 	const closed = (
@@ -786,7 +734,6 @@ export function cloudMachineTools(options: {
 				["name", "purpose", "cpus", "memoryGiB", "diskGiB", "lifetime", "desktop", "machine", "waitSeconds"],
 			);
 			key(input.operationKey);
-			// The wait is how this call answers, never part of the start or its receipt.
 			const wait: Record<string, JsonValue> =
 				input.waitSeconds === undefined ? {} : { waitSeconds: waitSecondsOf(input.waitSeconds, 0) };
 			if (Object.hasOwn(input, "machine")) {
@@ -807,8 +754,6 @@ export function cloudMachineTools(options: {
 				throw new Error("Invalid machine lifetime");
 			if (input.desktop !== undefined && typeof input.desktop !== "boolean")
 				throw new Error("Invalid machine desktop");
-			// A desktop computer is a machine large enough for its desktop (deploy/machine/desktop refuses a smaller one):
-			// a smaller size asked beside desktop true is raised to it. Only the size reaches the start and its receipt.
 			const least = input.desktop === true ? CLOUD_MACHINE_DESKTOP_LEAST : { cpus: 1, memoryGiB: 1 };
 			return {
 				operationKey: input.operationKey,
@@ -877,12 +822,6 @@ export function cloudMachineTools(options: {
 					return { content: { kind: "json", value: result } };
 				},
 			});
-			// The call waits while its machine starts, by default (agent-box B1): in line for room too (a new machine is
-			// often first in line for about 2 s while its node's executor frees a sleeping machine's disk), but not for
-			// computer hours, which only a member adds. waitSeconds asks for less (0: not at all), or in a worker's run for
-			// more. A conversation's run stays on the machine's list of runs to tell (the kernel's, at the start): when its
-			// wait ends first, it is woken when the machine runs, and its look that sees it running keeps it from being woken
-			// for it (20260930747000). Each wait is reported to the kernel when it ends (20260930755000).
 			const started = result.kind === "json" ? (result.value as Record<string, JsonValue>) : undefined;
 			const machine = started?.machine as MachineView | undefined;
 			const pending = (view: MachineView): boolean => view.state === "starting" || view.state === "waiting";
@@ -898,7 +837,6 @@ export function cloudMachineTools(options: {
 						{
 							action: "waited",
 							machine: machine.name,
-							// The machine the start answered, never a later one of its name (review r1 F1 of #1771).
 							machineId: machine.machineId,
 							wait: {
 								asked,
@@ -917,7 +855,6 @@ export function cloudMachineTools(options: {
 				}
 			};
 			if (limit === 0 || forHours(machine)) {
-				// Not waited on: its executor need not wait for its next pass to see it.
 				await wake(machine, false, AbortSignal.any([context.signal, AbortSignal.timeout(WAKE_SENT_MS)]));
 				await report(0, limit === 0 ? "not_asked" : "hours", machine);
 				return result;
@@ -937,6 +874,7 @@ export function cloudMachineTools(options: {
 				() => wake(machine, true, AbortSignal.any([context.signal, stopWord.signal])),
 			);
 			stopWord.abort();
+			rememberMachine(latest);
 			check(context);
 			await report(
 				Date.now() - began,
@@ -953,7 +891,6 @@ export function cloudMachineTools(options: {
 									: "stopped",
 				latest,
 			);
-			// The machine was started either way: a stopped run is told so beside it, not refused.
 			return {
 				kind: "json",
 				value: {
@@ -1139,11 +1076,14 @@ export function cloudMachineTools(options: {
 			const found = cloudCommandScripts(String(input.command));
 			if (found.files.length === 0 && found.notShown.length === 0) return value;
 			check(context);
-			const machine = await find(String(input.machine), context.signal);
-			if (!machine) throw new CloudToolRefusal(`MACHINE_NOT_FOUND: no machine is named ${String(input.machine)}`);
-			if (machine.state !== "running")
-				throw new CloudToolRefusal(`MACHINE_NOT_RUNNING: ${machine.name} is ${machine.state}`);
-			const files = await readScripts(machine, found.files, context);
+			const resolved = await resolveRunning(String(input.machine), context.signal);
+			if ("notFound" in resolved)
+				throw new CloudToolRefusal(`MACHINE_NOT_FOUND: no machine is named ${String(input.machine)}`);
+			if ("notRunning" in resolved)
+				throw new CloudToolRefusal(
+					`MACHINE_NOT_RUNNING: ${resolved.notRunning.name} is ${resolved.notRunning.state}`,
+				);
+			const files = await readScripts(resolved.machine, found.files, context);
 			return { ...input, scripts: { files, notShown: found.notShown } as unknown as JsonValue };
 		},
 		reviewContents(parsed) {
@@ -1157,10 +1097,14 @@ export function cloudMachineTools(options: {
 		async execute(value, context) {
 			check(context);
 			const { scripts: _scripts, ...input } = value as Record<string, JsonValue>;
-			const machine = await find(String(input.machine), context.signal);
-			if (!machine) return refused("MACHINE_NOT_FOUND", `no machine is named ${String(input.machine)}`);
-			if (machine.state !== "running")
-				return refused("MACHINE_NOT_RUNNING", `${machine.name} is ${machine.state}`, { state: machine.state });
+			const resolved = await resolveRunning(String(input.machine), context.signal);
+			if ("notFound" in resolved)
+				return refused("MACHINE_NOT_FOUND", `no machine is named ${String(input.machine)}`);
+			if ("notRunning" in resolved)
+				return refused("MACHINE_NOT_RUNNING", `${resolved.notRunning.name} is ${resolved.notRunning.state}`, {
+					state: resolved.notRunning.state,
+				});
+			const { machine, fromCache } = resolved;
 			const scope = { machineId: machine.machineId };
 			const started = await options.operations.execute({
 				operation: {
@@ -1198,11 +1142,11 @@ export function cloudMachineTools(options: {
 							effect.signal,
 						);
 					} catch (error) {
-						// The executor refused before anything started.
 						const refusal = cloudMachineCommandRefusal(error);
-						if (refusal === "MACHINE_NOT_RUNNING")
+						if (refusal === "MACHINE_NOT_RUNNING") {
+							runningMachines.delete(machine.name);
 							return { content: refused(refusal, `${machine.name} stopped before the command started`) };
-						// 20260930713000: nothing started; commands that run already go on.
+						}
 						if (refusal === "DESKTOP_MEMBER_IN_CONTROL")
 							return {
 								content: refused(
@@ -1211,6 +1155,7 @@ export function cloudMachineTools(options: {
 								),
 							};
 						if (refusal === "MACHINE_COMMAND_ENDED") {
+							runningMachines.delete(machine.name);
 							const lost = folderLost(error);
 							return {
 								content: refused(
@@ -1222,6 +1167,7 @@ export function cloudMachineTools(options: {
 								),
 							};
 						}
+						if (fromCache) runningMachines.delete(machine.name);
 						throw error;
 					}
 					return { content: receipt(started, machine.name) };
@@ -1257,7 +1203,6 @@ export function cloudMachineTools(options: {
 			);
 			name(input.machine);
 			const { machine, waitSeconds, ...rest } = input;
-			// Without a limit, a read asks for what one result holds; a limit asks for less, up to one result's bound.
 			const read = parseCloudCodingCommandRead(rest);
 			if (rest.limit !== undefined && Number(rest.limit) > MAX_CLOUD_TOOL_RESULT_BYTES)
 				throw new Error("Invalid coding log read");
@@ -1271,27 +1216,22 @@ export function cloudMachineTools(options: {
 		async execute(value, context) {
 			check(context);
 			const { machine: machineNameValue, waitSeconds, ...query } = value as Record<string, JsonValue>;
-			const machine = await find(String(machineNameValue), context.signal);
-			if (!machine) return refused("MACHINE_NOT_FOUND", `no machine is named ${String(machineNameValue)}`);
-			if (machine.state !== "running")
+			const resolved = await resolveRunning(String(machineNameValue), context.signal);
+			if ("notFound" in resolved)
+				return refused("MACHINE_NOT_FOUND", `no machine is named ${String(machineNameValue)}`);
+			if ("notRunning" in resolved)
 				return refused(
 					"MACHINE_NOT_RUNNING",
-					`${machine.name} is ${machine.state}; its commands can be read while it runs`,
+					`${resolved.notRunning.name} is ${resolved.notRunning.state}; its commands can be read while it runs`,
 					{
-						state: machine.state,
+						state: resolved.notRunning.state,
 					},
 				);
-			// What the executor reports once stays with the answer, whichever read it came on, a refusal or a stop too: it
-			// spends a report when it tells it (6e-2a).
+			const { machine, fromCache } = resolved;
 			const reported: { folder?: CloudMachineCommandFolder } = {};
 			const told = (answer: CloudToolContent): CloudToolContent => withFolder(answer, reported.folder);
 			const page = () => readPage(machine, query as unknown as CloudCodingCommandRead, reported, context);
 			if (waitSeconds !== undefined) {
-				// A worker waits until the executor recorded the command's end (a pass every 10 s), its machine stopped
-				// or the time passed. It looks at the kernel's status, which also says whether its work was stopped. A
-				// command may have ended long before the kernel hears of it, and most short ones have by the time the
-				// model reads them (7 Nov 2026): after the first look that finds it running, the machine is asked once.
-				// That read is a look too: if it fails, the wait goes on. The read below answers otherwise.
 				let asked = false;
 				let answer: CloudToolContent | undefined;
 				const outcome = await waitUntil(Number(waitSeconds), context.signal, async () => {
@@ -1311,8 +1251,7 @@ export function cloudMachineTools(options: {
 			try {
 				return (await page()).content;
 			} catch (error) {
-				// The executor has spent what it reports once, on a read before this one, and a run that is still going can
-				// act on it, so it gets it now. A stopped run's goes with it: nothing would read it.
+				if (fromCache) runningMachines.delete(machine.name);
 				context.signal.throwIfAborted();
 				if (!reported.folder?.notSaved?.length && !reported.folder?.moreNotSaved) throw error;
 				return told(
@@ -1346,12 +1285,18 @@ export function cloudMachineTools(options: {
 		async execute(value, context) {
 			check(context);
 			const input = value as Record<string, JsonValue>;
-			const machine = await find(String(input.machine), context.signal);
-			if (!machine) return refused("MACHINE_NOT_FOUND", `no machine is named ${String(input.machine)}`);
-			if (machine.state !== "running")
-				return refused("MACHINE_NOT_RUNNING", `${machine.name} is ${machine.state}; its commands stopped with it`, {
-					state: machine.state,
-				});
+			const resolved = await resolveRunning(String(input.machine), context.signal);
+			if ("notFound" in resolved)
+				return refused("MACHINE_NOT_FOUND", `no machine is named ${String(input.machine)}`);
+			if ("notRunning" in resolved)
+				return refused(
+					"MACHINE_NOT_RUNNING",
+					`${resolved.notRunning.name} is ${resolved.notRunning.state}; its commands stopped with it`,
+					{
+						state: resolved.notRunning.state,
+					},
+				);
+			const { machine, fromCache } = resolved;
 			return options.operations.execute({
 				operation: {
 					tool: "machine_cancel",
@@ -1375,6 +1320,7 @@ export function cloudMachineTools(options: {
 							effect.signal,
 						);
 					} catch (error) {
+						if (fromCache && !cloudMachineCommandRefusal(error)) runningMachines.delete(machine.name);
 						return { content: commandGone(error, machine.name) };
 					}
 					return { content: receipt(cancelled, machine.name) };
@@ -1399,8 +1345,6 @@ export function cloudMachineTools(options: {
 		},
 		async execute(value, context) {
 			check(context);
-			// The tool's first effect: a refusal of it is the tool's answer (control calls, 4 Oct 2026), unless an earlier
-			// attempt at the same change ended unknown.
 			const machine = (value as { machine: string }).machine;
 			runningMachines.delete(machine);
 			const result = await refusals.call(`${action}:${machine}`, () => manage({ action, machine }, context.signal));
@@ -1432,14 +1376,6 @@ export function cloudMachineTools(options: {
 		},
 	};
 
-	/**
-	 * save_coding_value (20260930705000): a key the agent made on a service's site in its machine's browser and copied,
-	 * from the machine's clipboard into the vault. The model passes only where it goes (the service, the variable, the
-	 * repository, why) and the machine; never the value. One receipted call: the vault makes or keeps the value's capture
-	 * key (the office's prepare, bound to this receipt), the executor runs the image's clipboard helper on the machine for
-	 * this receipt (it seals the key to that capture key and clears the clipboard), and the vault opens the box, checks the
-	 * key against the service's pattern again, stores it and grants it to the repository. The answer names the version.
-	 */
 	const codingValues = options.codingValues;
 	const codingValueSaving = !worker && codingValues !== undefined && options.gateway.codingValue !== undefined;
 	const notSaved = (reason: string, message: string, extra: Record<string, JsonValue> = {}) => ({
@@ -1512,10 +1448,13 @@ export function cloudMachineTools(options: {
 		async execute(value, context) {
 			check(context);
 			const input = value as Record<string, string>;
-			const machine = await find(input.machine, context.signal);
-			if (!machine) return notSaved("MACHINE_NOT_FOUND", `no machine is named ${input.machine}`);
-			if (machine.state !== "running")
-				return notSaved("MACHINE_NOT_RUNNING", `${machine.name} is ${machine.state}`, { state: machine.state });
+			const resolved = await resolveRunning(input.machine, context.signal);
+			if ("notFound" in resolved) return notSaved("MACHINE_NOT_FOUND", `no machine is named ${input.machine}`);
+			if ("notRunning" in resolved)
+				return notSaved("MACHINE_NOT_RUNNING", `${resolved.notRunning.name} is ${resolved.notRunning.state}`, {
+					state: resolved.notRunning.state,
+				});
+			const { machine, fromCache } = resolved;
 			const vault = codingValues as CloudMachineCodingValues;
 			const sealer = options.gateway.codingValue?.bind(options.gateway);
 			if (!sealer) throw new Error("Coding values are unavailable");
@@ -1535,7 +1474,6 @@ export function cloudMachineTools(options: {
 					if (!isDeepStrictEqual(admitted, identity)) throw new Error("Coding value identity changed");
 				},
 				perform: async (operation, effect) => {
-					// The vault's calls and the executor's are bound to this receipt and this exact call (its digest).
 					const call: CodingValueCaptureCall = {
 						binding,
 						receiptId: effect.receiptId,
@@ -1554,8 +1492,12 @@ export function cloudMachineTools(options: {
 							effect.signal,
 						);
 					} catch (error) {
-						if (error instanceof CloudMachineCodingValueRefusal)
+						if (error instanceof CloudMachineCodingValueRefusal) {
+							if (error.code === "MACHINE_NOT_RUNNING" || error.code === "MACHINE_BOOT_CHANGED")
+								runningMachines.delete(machine.name);
 							return { content: notSaved(error.code, CODING_VALUE_REFUSED[error.code]) };
+						}
+						if (fromCache) runningMachines.delete(machine.name);
 						throw error;
 					}
 					const stored = await vault.codingValueCapture({ ...call, box: sealed.box }, effect.signal);
@@ -1636,10 +1578,11 @@ export function cloudMachineTools(options: {
 		async execute(value, context) {
 			check(context);
 			const input = value as Record<string, string>;
-			const machine = await find(input.machine, context.signal);
-			if (!machine) return notFilled("MACHINE_NOT_FOUND", `no machine is named ${input.machine}`);
-			if (machine.state !== "running")
-				return notFilled("MACHINE_NOT_RUNNING", `${machine.name} is ${machine.state}`);
+			const resolved = await resolveRunning(input.machine, context.signal);
+			if ("notFound" in resolved) return notFilled("MACHINE_NOT_FOUND", `no machine is named ${input.machine}`);
+			if ("notRunning" in resolved)
+				return notFilled("MACHINE_NOT_RUNNING", `${resolved.notRunning.name} is ${resolved.notRunning.state}`);
+			const { machine, fromCache } = resolved;
 			const typist = options.gateway.accountFill?.bind(options.gateway);
 			if (!typist) throw new Error("Company account fills are unavailable");
 			return options.operations.execute({
@@ -1653,14 +1596,12 @@ export function cloudMachineTools(options: {
 				},
 				signal: context.signal,
 				observation: context.observation,
-				// The executor's request is 30 s at most, and is sent once.
 				performMs: 45_000,
 				authorize: async (_operation, admitted) => {
 					if (!isDeepStrictEqual(admitted, identity)) throw new Error("Company account fill identity changed");
 				},
 				perform: async (operation, effect) => {
 					try {
-						// The executor and the vault are bound to this receipt and this exact call (its digest).
 						await typist(
 							{ machineId: machine.machineId },
 							{
@@ -1671,7 +1612,12 @@ export function cloudMachineTools(options: {
 							effect.signal,
 						);
 					} catch (error) {
-						if (!(error instanceof CloudMachineAccountFillRefusal)) throw error;
+						if (!(error instanceof CloudMachineAccountFillRefusal)) {
+							if (fromCache) runningMachines.delete(machine.name);
+							throw error;
+						}
+						if (error.code === "MACHINE_NOT_RUNNING" || error.code === "MACHINE_BOOT_CHANGED")
+							runningMachines.delete(machine.name);
 						if (error.code === "VAULT_REFUSED")
 							return { content: notFilled(error.code, error.vault ?? "the vault refused this account") };
 						return { content: notFilled(error.code, ACCOUNT_FILL_REFUSED[error.code]) };
@@ -1690,23 +1636,12 @@ export function cloudMachineTools(options: {
 		},
 	};
 
-	/**
-	 * machine_screen (20260930708000; Jonas, 10 November 2026: agents ask for a desktop computer and must see and drive
-	 * it). A look carries no receipt and changes nothing; an action is one receipted call (exactly once per operationKey:
-	 * the receipt, and the machine's own marker for it). The executor of the machine's node runs the image's screen helper
-	 * once; its PNG is converted here (cloud-folder-images.ts: our own decoder, fitted to the fence's size) and shown with
-	 * the answer that names its hash. Only that answer is kept (the receipt, the run log); the picture never is. A replay of
-	 * a completed action never runs it again and shows no picture.
-	 */
 	const screenGateway = options.gateway.screen?.bind(options.gateway);
-	/** The active window this run last saw on each machine: its next action's card names it (prepare). */
 	const lastWindow = new Map<string, string>();
 	const screenRefusal = (machine: string, reason: string, message: string): CloudToolContent => ({
 		kind: "json",
 		value: { machine, kind: "screen", refused: { reason, message } },
 	});
-	/** The answer the model reads, and the picture shown with it: the screen's size and the picture's, what the action
-	 * did, the titles, and why anything is held back, fitted to one result. */
 	const present = async (
 		machine: string,
 		answer: CloudMachineScreenAnswer,
@@ -1743,7 +1678,6 @@ export function cloudMachineTools(options: {
 		if (header.started) value.started = true;
 		if (answer.heldBack !== undefined)
 			value.heldBack = `${answer.heldBack}; the picture and the titles stay on the machine: look again`;
-		// 20260930734000: members share the screen with the agent; one of them used it since the agent was last told.
 		if (answer.memberTouched !== undefined)
 			value.memberTouched = `${[...answer.memberTouched.name].slice(0, 80).join("")} used this screen ${answer.memberTouched.secondsAgo} seconds ago (members can use it with you): what you saw before may have changed, so ${image ? "go by this picture" : "look again"} before you act`;
 		value.activeWindow = header.activeWindow;
@@ -1840,7 +1774,6 @@ export function cloudMachineTools(options: {
 				...(intent !== undefined ? { intent } : {}),
 			};
 		},
-		// An action's card names the window the agent last saw on that machine, as this run's own looks told it.
 		async prepare(value) {
 			const input = value as Record<string, JsonValue>;
 			const window = lastWindow.get(String(input.machine));
@@ -1866,7 +1799,6 @@ export function cloudMachineTools(options: {
 			const settleMs = Number(args.settleMs);
 			const look = args.look !== false;
 			if (args.action === undefined) {
-				// A look: nothing changes, so an unanswered one is only looked at again.
 				let answer: CloudMachineScreenAnswer;
 				try {
 					answer = await screenGateway(scope, { commandId: null, envelope: null, settleMs, look }, context.signal);
@@ -1908,7 +1840,6 @@ export function cloudMachineTools(options: {
 				},
 				perform: async (operation, effect) => {
 					performed = true;
-					// Sent once: an action that went unanswered is never sent again (the machine's marker refuses it too).
 					const input: CloudMachineScreenInput = {
 						commandId: effect.receiptId,
 						envelope: cloudNativeToolOperationEnvelope(effect.identity, operation),
@@ -1943,7 +1874,6 @@ export function cloudMachineTools(options: {
 					content.value.imageSha256 === shownImage.sha256;
 				return showsIt ? { ...content, image: shownImage } : content;
 			}
-			// This operationKey's action ran before: it is never run again, and its picture is not kept.
 			if (
 				content.kind !== "json" ||
 				!content.value ||

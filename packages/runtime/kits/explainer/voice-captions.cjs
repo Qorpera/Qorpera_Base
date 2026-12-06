@@ -1,14 +1,4 @@
-// The explainer kit's caption reader (deploy/first-node/RUNTIME-INTERFACE-APPS.md §3a): run on a company machine, it
-// opens an explainer's page as a member's browser would and prints the captions the video speaks, each with the name
-// of its voice clip. The engine decides what a caption is (a read of scenes.js can only guess), so the captions are
-// taken from the running video. The runtime holds this file's text (cloud-app-kit-explainer-voice.generated.ts,
-// written by scripts/generate-app-kits.mjs) and runs it on the machine; change it here, then run that script.
-//
-//   node voice-captions.cjs /company/apps/<name>/index.html
-//
-// It prints one line, `QORPERA-VOICE {"captions":[{"text":"…","hash":"3f0a9c1e"}]}`, or with `"problem"` when the
-// page says something is wrong with the video (a scenes.js that stops halfway leaves some captions behind: they are
-// not the video's) or has no started video.
+const { pathToFileURL } = require("node:url");
 const { chromium } = require(process.env.QORPERA_PLAYWRIGHT || "playwright");
 
 // WHY: the page is an agent's own script, opened by a tool that is not reviewed, on a machine that reaches the
@@ -21,6 +11,24 @@ const NO_NETWORK = [
 	"--disable-quic",
 	"--disable-background-networking",
 ];
+const BLOCKED = ["RTCPeerConnection", "webkitRTCPeerConnection", "RTCDataChannel", "RTCIceTransport", "WebTransport"];
+const EVALUATE_MS = Math.max(100, Number(process.env.QORPERA_VOICE_EVAL_MS) || 15000);
+const CLOSE_MS = Math.max(100, Number(process.env.QORPERA_VOICE_CLOSE_MS) || 5000);
+
+const withDeadline = (promise, ms, message) =>
+	new Promise((resolve, reject) => {
+		const timer = setTimeout(() => reject(new Error(message)), ms);
+		Promise.resolve(promise).then(
+			(value) => {
+				clearTimeout(timer);
+				resolve(value);
+			},
+			(error) => {
+				clearTimeout(timer);
+				reject(error);
+			},
+		);
+	});
 
 (async () => {
 	const [index] = process.argv.slice(2);
@@ -35,35 +43,65 @@ const NO_NETWORK = [
 			for (const name of ["RTCPeerConnection", "webkitRTCPeerConnection", "RTCDataChannel", "RTCIceTransport", "WebTransport"]) {
 				try {
 					Object.defineProperty(window, name, { value: undefined, writable: false, configurable: false });
-				} catch {}
+				} catch (error) {
+					window.__qorperaIsolationError = `could not disable ${name}: ${error && error.message ? error.message : error}`;
+					return;
+				}
+				if (window[name] !== undefined) {
+					window.__qorperaIsolationError = `could not disable ${name}`;
+					return;
+				}
 			}
 		});
 		const page = await context.newPage();
-		await page.goto(`file://${index}`, { waitUntil: "load", timeout: 30000 });
-		const read = await page.evaluate(() => {
-			// What the page says is wrong comes first: a video that failed may still hold the captions it got to.
-			const failed = document.querySelector(".vp-fail");
-			if (failed) return { problem: failed.textContent };
-			// The page's video, or the one a scenes.js made for itself.
-			const video = typeof V === "undefined" ? null : V;
-			if (!video || !Array.isArray(video.segments) || typeof captionHash !== "function")
-				return { problem: "The page has no started video." };
-			const codes = Array.isArray(video.languages) && video.languages.length > 0 && typeof video.language === "function" ? [...video.languages] : [null];
-			const shown = video.lang;
-			const captions = [];
-			for (const code of codes) {
-				if (code !== null) video.language(code);
-				for (const segment of video.segments) captions.push({ text: segment.text, hash: captionHash(segment.text), ...(code === null ? {} : { lang: code }) });
-			}
-			if (codes[0] !== null && shown) video.language(shown);
-			const failedLater = document.querySelector(".vp-fail");
-			return failedLater ? { problem: failedLater.textContent } : { captions };
-		});
+		await page.goto(pathToFileURL(index).href, { waitUntil: "load", timeout: 30000 });
+		const read = await withDeadline(
+			page.evaluate((blocked) => {
+				if (typeof window !== "undefined") {
+					if (window.__qorperaIsolationError) return { isolationError: window.__qorperaIsolationError };
+					for (const name of blocked) {
+						if (window[name] !== undefined) return { isolationError: `could not disable ${name}` };
+					}
+				}
+				const failed = document.querySelector(".vp-fail");
+				if (failed) return { problem: failed.textContent };
+				const video = typeof V === "undefined" ? null : V;
+				if (!video || !Array.isArray(video.segments) || typeof captionHash !== "function") {
+					return { problem: "The page has no started video." };
+				}
+				const codes =
+					Array.isArray(video.languages) && video.languages.length > 0 && typeof video.language === "function"
+						? [...video.languages]
+						: [null];
+				const shown = video.lang;
+				const captions = [];
+				for (const code of codes) {
+					if (code !== null) video.language(code);
+					for (const segment of video.segments) {
+						captions.push({
+							text: segment.text,
+							hash: captionHash(segment.text),
+							...(code === null ? {} : { lang: code }),
+						});
+					}
+				}
+				if (codes[0] !== null && shown) video.language(shown);
+				const failedLater = document.querySelector(".vp-fail");
+				return failedLater ? { problem: failedLater.textContent } : { captions };
+			}, BLOCKED),
+			EVALUATE_MS,
+			"timed out reading captions from the page",
+		);
+		if (read && read.isolationError) throw new Error(read.isolationError);
 		console.log(`QORPERA-VOICE ${JSON.stringify(read)}`);
 	} finally {
-		await browser.close();
+		await withDeadline(browser.close(), CLOSE_MS, "timed out closing browser").catch(() => {
+			if (typeof browser.process === "function") browser.process()?.kill("SIGKILL");
+		});
 	}
 })().catch((error) => {
-	console.log(`QORPERA-VOICE ${JSON.stringify({ problem: String(error && error.message ? error.message : error).slice(0, 300) })}`);
+	console.log(
+		`QORPERA-VOICE ${JSON.stringify({ problem: String(error && error.message ? error.message : error).slice(0, 300) })}`,
+	);
 	process.exit(1);
 });

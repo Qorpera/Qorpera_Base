@@ -18,20 +18,6 @@ import {
 import { ConnectorRequestError } from "./cloud-connector-http.ts";
 import type { CloudSecretKeyring } from "./cloud-secret-crypto.ts";
 
-/**
- * The company bank sync (Bank interface, part 2; migration 20260930523000). A company's vault claims its
- * bank sync when it is due (right after a connect, then every six hours), opens the sealed session, fetches
- * each shared account's balances and transactions from Enable Banking, keeps the booked transactions in the
- * database (a bank hands out its full history only shortly after the member signs in), reduces everything
- * to the bank summary the Bank page draws, and records it. Writing the summary to the company folder is the
- * object gateway's. Before the summary it records the company's days by kind (money in and out each day, summed by a
- * kind word, migration 20260930769000), from the same accounts: only the vault knows which accounts the member shares
- * now.
- *
- * Nothing here logs or records a session id, an account number or a transaction: errors are fixed phrases,
- * accounts are known to the database by a hash of their bank identity, transactions by a hash of their own.
- */
-
 export interface BankSyncAuthority {
 	claimBankSync(signal: AbortSignal): Promise<unknown>;
 	recordBankTransactions(
@@ -44,8 +30,6 @@ export interface BankSyncAuthority {
 		},
 		signal: AbortSignal,
 	): Promise<unknown>;
-	/** Replaces the company's days by kind from `from` to `to` (the leased sync's; 20260930769000), counted from the
-	 * accounts `accountKeys` names: days counted from another set of accounts are cleared first. */
 	recordBankDays(
 		input: {
 			secretId: string;
@@ -66,7 +50,6 @@ export interface BankSyncAuthority {
 			outcome: "current" | "ended" | "failed";
 			summary: BankSummaryFile | null;
 			consentUntil: string | null;
-			/** What a current fetch covered: the whole history (`deep`) or the weeks from the claim's day (`since`). */
 			fetch: BankFetchCover;
 			error: string | null;
 		},
@@ -74,7 +57,6 @@ export interface BankSyncAuthority {
 	): Promise<unknown>;
 }
 
-/** A booked transaction as the database keeps it. */
 export interface KeptBankTransaction {
 	readonly accountKey: string;
 	readonly key: string;
@@ -95,16 +77,11 @@ const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 const CURRENCY = /^[A-Z]{3}$/;
 const TIME_ZONE = /^[A-Za-z0-9_+-]+(\/[A-Za-z0-9_+-]+){0,2}$/;
-/** When the consent ends, as Enable Banking writes it (microseconds and an offset); the database parses it. */
 const TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/;
 const DATABASE_DEADLINE_MS = 10_000;
-/** The whole fetch: every account's balances and transaction pages. */
 const FETCH_DEADLINE_MS = 4 * 60_000;
 const PASS_EVERY_MS = 60_000;
-/** Transaction pages per account, only as a guard against a bank that never ends its pages: a fetch reads to the
- * bank's last page, and one that does not get there (this guard, or the fetch's deadline) publishes nothing. */
 const PAGES = 1000;
-/** Booked transactions per call that keeps them (SQL takes at most 20000). */
 const RECORD_BATCH = 5000;
 
 interface Claim {
@@ -160,8 +137,6 @@ function parseClaim(value: unknown): Claim | null {
 	};
 }
 
-/** What the database kept, and the company's time zone (20260930769000; absent from an earlier database, and then
- * the reduction's fallback). A zone of another shape is taken as none. */
 function parseKept(value: unknown): { transactions: Omit<KeptBankTransaction, "key">[]; timeZone: string | null } {
 	const input = value as Record<string, unknown>;
 	if (
@@ -204,7 +179,6 @@ function parseKept(value: unknown): { transactions: Omit<KeptBankTransaction, "k
 	return { transactions, timeZone };
 }
 
-/** The sealed session: its id, the accounts the member shared, the bank's name and when the consent ends. */
 function parseSession(fields: Readonly<Record<string, string>>): {
 	sessionId: string;
 	accounts: EnableBankingAccount[];
@@ -241,7 +215,6 @@ function parseSession(fields: Readonly<Record<string, string>>): {
 	};
 }
 
-/** A failure whose message is a fixed phrase, safe to record. */
 class BankSyncError extends Error {
 	constructor(message: string) {
 		super(message);
@@ -249,14 +222,11 @@ class BankSyncError extends Error {
 	}
 }
 
-/** The account as the database knows it: a hash of the bank's own identity for it, the same in every session. */
 export function bankAccountKey(account: EnableBankingAccount): string {
 	const identity = account.identificationHash ?? account.iban ?? account.otherIdentification ?? account.uid;
 	return createHash("sha256").update(`qorpera.bank-account/v1\n${identity}`).digest("hex");
 }
 
-/** A booked transaction's key: the bank's own reference when it gives one, else its content and how many
- * identical ones came before it in the same fetch (two equal payments on one day stay two). */
 export function bankTransactionKeys(accountKey: string, transactions: readonly EnableBankingTransaction[]): string[] {
 	const seen = new Map<string, number>();
 	return transactions.map((transaction) => {
@@ -274,7 +244,6 @@ export function bankTransactionKeys(accountKey: string, transactions: readonly E
 interface Fetched {
 	readonly bank: string;
 	readonly validUntil: string | null;
-	/** Every account's transactions came to their end. */
 	readonly complete: boolean;
 	readonly accounts: readonly {
 		readonly key: string;
@@ -284,7 +253,6 @@ interface Fetched {
 	}[];
 }
 
-/** One company authority's bank sync. */
 export class CloudBankSyncs {
 	readonly #authority: BankSyncAuthority;
 	readonly #keyring: Pick<CloudSecretKeyring, "use">;
@@ -303,8 +271,6 @@ export class CloudBankSyncs {
 		this.#now = options.now ?? (() => new Date());
 	}
 
-	/** Claims the company's sync if it is due, fetches, keeps, reduces and records. A sync claimed but not
-	 * finished (the vault stopped) is offered again when its lease ends. */
 	async pass(signal: AbortSignal): Promise<BankSyncOutcome> {
 		const claim = parseClaim(
 			await withAbortScopes(
@@ -320,7 +286,6 @@ export class CloudBankSyncs {
 			consentUntil: string | null,
 			error: string | null,
 		) =>
-			// Recorded even when the pass is closing: the bank has been asked.
 			withAbortScopes(
 				[],
 				(dbSignal) =>
@@ -366,7 +331,6 @@ export class CloudBankSyncs {
 					text: transaction.text,
 				}));
 			});
-			// Kept in batches; each answer is everything kept so far, so the last one is the summary's.
 			let answer: unknown;
 			for (let start = 0; start === 0 || start < booked.length; start += RECORD_BATCH) {
 				answer = await withAbortScopes(
@@ -385,8 +349,6 @@ export class CloudBankSyncs {
 					DATABASE_DEADLINE_MS,
 				);
 			}
-			// What a fetch that did not reach the bank's last page brought is kept, but no summary is made of it: it
-			// would understate the history. The summary stays as it was, and the sync is tried again later.
 			if (!fetched.complete) {
 				await finish("failed", null, consentUntil, "the bank's history did not fit in one fetch");
 				return "failed";
@@ -414,7 +376,6 @@ export class CloudBankSyncs {
 				payTo,
 				accounts: fetched.accounts.map((account) => ({
 					balances: account.balances,
-					// What the database keeps (booked, from every fetch so far) and what is still pending now.
 					transactions: [
 						...(keptByAccount.get(account.key) ?? []).map((transaction) => ({
 							reference: null,
@@ -430,8 +391,6 @@ export class CloudBankSyncs {
 				})),
 			};
 			const { summary, days } = reduceBankSummaryAndDays(reading);
-			// The days are the company's numbers, not the Bank page's: a failure to record them leaves the days as they
-			// were (the next sync writes them again) and never holds the summary back.
 			try {
 				await withAbortScopes(
 					[],
@@ -461,14 +420,12 @@ export class CloudBankSyncs {
 		}
 	}
 
-	/** Opens the session only for the fetch; what comes back holds no secret. */
 	async #fetch(claim: Claim, signal: AbortSignal): Promise<Fetched> {
 		const envelope = Buffer.from(claim.encryptedEnvelopeBase64, "base64");
 		try {
 			if (createHash("sha256").update(envelope).digest("hex") !== claim.envelopeSha256)
 				throw new BankSyncError("the envelope digest differs");
-			// The keyring hides an error thrown inside it, so the outcome comes back as a value and is thrown here.
-			const outcome = await this.#keyring.use(
+			return await this.#keyring.use(
 				envelope,
 				{
 					companyId: claim.companyId,
@@ -477,63 +434,55 @@ export class CloudBankSyncs {
 					version: claim.version,
 					keyId: claim.keyId,
 				},
-				async (fields): Promise<{ fetched: Fetched } | { error: unknown }> => {
+				async (fields): Promise<Fetched> => {
 					const batchAbort = new AbortController();
-					try {
-						const session = parseSession(fields);
-						const results: Array<Fetched["accounts"][number]> = new Array(session.accounts.length);
-						let nextIndex = 0;
-						let complete = true;
-						let firstError: unknown;
-						let hasError = false;
-						await withAbortScopes([signal, batchAbort.signal], async (accountSignal) => {
-							const worker = async (): Promise<void> => {
-								while (!hasError) {
-									const index = nextIndex;
-									if (index >= session.accounts.length) return;
-									nextIndex += 1;
-									const account = session.accounts[index] as EnableBankingAccount;
-									try {
-										const [balances, fetchedTransactions] = await Promise.all([
-											this.#bank.balances(account.uid, accountSignal),
-											this.#bank.transactions(
-												account.uid,
-												claim.deep ? null : claim.since,
-												accountSignal,
-												PAGES,
-											),
-										]);
-										complete &&= fetchedTransactions.complete;
-										results[index] = {
-											key: bankAccountKey(account),
-											account,
-											balances,
-											transactions: fetchedTransactions.transactions,
-										};
-									} catch (error) {
-										if (!hasError) {
-											hasError = true;
-											firstError = error;
-											batchAbort.abort();
-										}
-										return;
+					const session = parseSession(fields);
+					const results: Array<Fetched["accounts"][number]> = new Array(session.accounts.length);
+					let nextIndex = 0;
+					let complete = true;
+					let firstError: unknown;
+					let hasError = false;
+					await withAbortScopes([signal, batchAbort.signal], async (accountSignal) => {
+						const worker = async (): Promise<void> => {
+							while (!hasError) {
+								const index = nextIndex;
+								if (index >= session.accounts.length) return;
+								nextIndex += 1;
+								const account = session.accounts[index] as EnableBankingAccount;
+								try {
+									const [balances, fetchedTransactions] = await Promise.all([
+										this.#bank.balances(account.uid, accountSignal),
+										this.#bank.transactions(
+											account.uid,
+											claim.deep ? null : claim.since,
+											accountSignal,
+											PAGES,
+										),
+									]);
+									complete &&= fetchedTransactions.complete;
+									results[index] = {
+										key: bankAccountKey(account),
+										account,
+										balances,
+										transactions: fetchedTransactions.transactions,
+									};
+								} catch (error) {
+									if (!hasError) {
+										hasError = true;
+										firstError = error;
+										batchAbort.abort();
 									}
+									return;
 								}
-							};
-							const workers = Math.min(4, session.accounts.length);
-							await Promise.all(Array.from({ length: workers }, () => worker()));
-						});
-						if (hasError) return { error: firstError };
-						return {
-							fetched: { bank: session.bank, validUntil: session.validUntil, complete, accounts: results },
+							}
 						};
-					} catch (error) {
-						return { error };
-					}
+						const workers = Math.min(4, session.accounts.length);
+						await Promise.all(Array.from({ length: workers }, () => worker()));
+					});
+					if (hasError) throw firstError;
+					return { bank: session.bank, validUntil: session.validUntil, complete, accounts: results };
 				},
 			);
-			if ("error" in outcome) throw outcome.error;
-			return outcome.fetched;
 		} catch (error) {
 			if (error instanceof BankSyncError || error instanceof EnableBankingSessionEnded) throw error;
 			if (error instanceof ConnectorRequestError) throw error;
@@ -555,8 +504,6 @@ function failurePhrase(error: unknown): string {
 	return "the bank fetch failed";
 }
 
-/** A single-company vault's loop: one pass a minute (a single cheap claim); a sync is due only right after a connect and
- * then every six hours, so most passes find nothing. */
 export class CloudBankSyncUpkeep {
 	readonly #syncs: Pick<CloudBankSyncs, "pass">;
 	readonly #passEveryMs: number;
@@ -604,7 +551,6 @@ export class CloudBankSyncUpkeep {
 	}
 }
 
-/** Runs one pass and logs its outcome, never a bank, account or amount. */
 export async function logBankSyncPass(syncs: Pick<CloudBankSyncs, "pass">, signal: AbortSignal): Promise<void> {
 	try {
 		const outcome = await syncs.pass(signal);

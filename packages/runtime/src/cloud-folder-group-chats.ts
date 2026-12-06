@@ -5,7 +5,9 @@ import {
 	writeGroupFile,
 } from "@qorpera/cloud-client/company-state-files";
 import type { CloudCompanyFolderClient, CloudCompanyFolderUnit } from "./cloud-company-folder-client.ts";
+import { unavailable } from "./cloud-folder-file-tools.ts";
 import { hashedId, invalidMessage } from "./cloud-folder-hiring.ts";
+import { folderWriterRefusal } from "./cloud-folder-writer-shared.ts";
 import type { CloudNativeToolIdentity } from "./cloud-native-tool-authority.ts";
 import {
 	CloudToolArgumentRefusal,
@@ -16,22 +18,8 @@ import {
 } from "./cloud-native-tool-boundary.ts";
 import type { CloudNativeToolOperations } from "./cloud-native-tool-operations.ts";
 
-/*
- * `create_group_chat` as a thin writer of a folder-v2 company's group chats (deploy/first-node/RUNTIME-COMPANY-STATE-FILES.md
- * §2 "group.md", §5; RUNTIME-COMPANY-FOLDER-C2.md §4): one `new_folder` unit `QorperaOS/agents/groups/<handle>`
- * holding `group.md`. Its agents are the run's own agent and the coworkers named; its people the run's requester,
- * unless the call leaves them out (an agent's change may add only that member). The commit opens the chat's room and
- * conversation in the same transaction. A new `group.md` is delegation, so the save carries the automatic review's
- * approval of this call, recorded for exactly this unit (C2 R1).
- *
- * As the hire (cloud-folder-hiring.ts): the file is checked with the arguments, before the review (`check`); every
- * other refusal comes before the receipt; the chat's id comes from the run and the operation key, and the receipt's
- * target is that id, so a call that already completed replays its stored result.
- */
-
 const TOOL_VERSION = "folder-v2/1";
 const GROUPS = osPath("agents/groups");
-/** The group folder listing this writer reads, at most: far beyond any company's chats. */
 const MAX_GROUPS = 10_000;
 const PLACEHOLDER_ID = "00000000-0000-4000-8000-000000000000";
 
@@ -39,12 +27,10 @@ export interface CloudFolderGroupChat {
 	readonly operationKey: string;
 	readonly name: string;
 	readonly purpose: string;
-	/** Other agents of the company, sorted; never the run's own agent. */
 	readonly coworkerIds: readonly string[];
 	readonly includeRequestingMember: boolean;
 }
 
-/** Opens group chats as folders of the company. */
 export class CloudFolderGroupChats {
 	readonly #folder: CloudCompanyFolderClient;
 	readonly #operations: CloudNativeToolOperations;
@@ -77,7 +63,6 @@ export class CloudFolderGroupChats {
 		return parsed.ok ? [] : parsed.problems;
 	}
 
-	/** The file's own checks, which need no reads: with the arguments, before the automatic review. */
 	check(request: CloudFolderGroupChat): void {
 		const problems = this.#problems(`${GROUPS}/group/group.md`, this.#text(request, PLACEHOLDER_ID));
 		if (problems.length)
@@ -88,7 +73,6 @@ export class CloudFolderGroupChats {
 
 	async create(request: CloudFolderGroupChat, context: CloudToolContext): Promise<CloudToolContent> {
 		const signal = context.signal;
-		// A commit no one can complete would fence this run's later operations: refuse before writing anything.
 		if (!this.#operations.completesFolderCommits) throw new Error("This run cannot complete folder writes");
 		const actionReviewId = context.actionReviewId;
 		if (!actionReviewId)
@@ -98,9 +82,12 @@ export class CloudFolderGroupChats {
 		const runId = this.#identity.runId;
 		const chatId = hashedId("qorpera.folder-group/v1", runId, request.operationKey);
 		const text = this.#text(request, chatId);
-		// The handle: the name as a folder name, numbered past the chats there (§1 "Names"). QorperaOS/agents/groups is
-		// seeded and can be neither deleted nor moved, so it is always there.
-		const listing = await this.#folder.listAll(GROUPS, { maxEntries: MAX_GROUPS }, signal);
+		let listing: Awaited<ReturnType<CloudCompanyFolderClient["listAll"]>>;
+		try {
+			listing = await this.#folder.listAll(GROUPS, { maxEntries: MAX_GROUPS }, signal);
+		} catch (error) {
+			return unavailable(error, "saved");
+		}
 		const taken = new Set<string>();
 		for (const entry of listing.entries) taken.add((entry.path.split("/").at(-1) ?? "").toLowerCase());
 		const handle = freeCompanyStateName(request.name, "group", taken);
@@ -129,8 +116,8 @@ export class CloudFolderGroupChats {
 				target: { chatId },
 				requiresCompanyRevision: true,
 			},
-			// The folder core decides at the commit, under this call's receipt.
 			authorize: async () => {},
+			refused: folderWriterRefusal,
 			perform: async (_operation, { receiptId, signal: performSignal }) => {
 				const staged = await this.#folder.stage(units, performSignal);
 				const reviewId = await this.#folder.recordReview(

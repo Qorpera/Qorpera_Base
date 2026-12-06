@@ -2,33 +2,12 @@ import { createHash } from "node:crypto";
 import { UUID_PATTERN as UUID } from "@qorpera/contracts";
 import { withAbortScope, withAbortScopes } from "./abort-scope.ts";
 import { cloudConnector } from "./cloud-connector-catalog.ts";
-import { type EnableBankingClient, EnableBankingSessionEnded } from "./cloud-connector-enable-banking.ts";
+import { EnableBankingSessionEnded } from "./cloud-connector-enable-banking.ts";
 import { GITHUB_API_VERSION } from "./cloud-connector-github.ts";
 import type { GoogleOAuthClient } from "./cloud-connector-google.ts";
 import { connectorRequest } from "./cloud-connector-http.ts";
 import type { CloudSecretKeyring } from "./cloud-secret-crypto.ts";
 import { cloudVaultFailureClass } from "./cloud-vault-database-failure.ts";
-
-/**
- * Upstream revoke of connected-account tokens (company delete D6, migration 20260928269500). When a
- * Gmail, Drive or GitHub connection is disconnected or its company deleted, SQL queues each stored
- * version for the broker that sealed it. The broker claims its entries, opens each envelope, cancels the
- * token at the provider and records the outcome; an error is recorded and SQL offers the entry again
- * later. SQL has already skipped Google entries whose account is still connected in a living company
- * (Google withdraws the whole grant to our client), so every entry claimed here is revoked.
- *
- * - Google: `POST oauth2.googleapis.com/revoke` with the refresh token in the form body (never in the
- *   URL, so it stays out of logs); 200 revoked, 400 `invalid_token` already invalid.
- * - GitHub (one OAuth App): `DELETE api.github.com/applications/{client_id}/token` with the app's basic
- *   auth; 204 revoked. Any other answer is checked with `POST …/token` (the documented token check):
- *   404 there means the token is already invalid. It revokes that one token, never the user's whole
- *   grant (`/grant` would disconnect the user's GitHub in every company). A typed personal token is not
- *   ours to revoke.
- * - The company bank (Enable Banking, 20260930523000): `DELETE /sessions/{id}` closes the sealed session
- *   at Enable Banking, signed as Qorpera's application; a session that already ended counts as closed.
- *
- * Nothing here logs or records a token or a provider's answer text: errors are fixed phrases.
- */
 
 export type ConnectorTokenOutcome = "revoked" | "already_invalid" | "not_ours";
 
@@ -44,16 +23,13 @@ const KEY_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const SHA = /^[0-9a-f]{64}$/;
 const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
 const CONNECTORS = new Set(["gmail", "google_drive", "github", "bank"]);
-/** GitHub's OAuth App user tokens; anything else stored for GitHub is a typed personal token. */
 const GITHUB_APP_TOKEN = /^gho_[A-Za-z0-9_]{16,251}$/;
 const TOKEN = /^[\x21-\x7e]{1,4096}$/;
-/** Entries per claim (SQL allows 20) and claims per pass. */
 const CLAIM_LIMIT = 20;
 const CLAIMS_PER_PASS = 3;
 const PASS_EVERY_MS = 60_000;
 const DATABASE_DEADLINE_MS = 10_000;
 
-/** A failure whose message is a fixed phrase, safe to record. */
 export class ConnectorTokenRevocationError extends Error {
 	constructor(message: string) {
 		super(message);
@@ -76,7 +52,6 @@ function parseClaims(value: unknown): Claim[] {
 	if (!Array.isArray(value) || value.length > CLAIM_LIMIT) throw new Error("Token revocation claim is invalid");
 	return value.map((item) => {
 		const input = item as Record<string, unknown>;
-		// One base64 line; a line-broken encoding (Postgres breaks at 76 characters) is joined.
 		const base64 =
 			typeof input?.encryptedEnvelopeBase64 === "string" ? input.encryptedEnvelopeBase64.replace(/\r?\n/g, "") : "";
 		if (
@@ -113,18 +88,20 @@ function parseClaims(value: unknown): Claim[] {
 	});
 }
 
-/** The provider calls. Google's revoke needs no client; GitHub's needs the OAuth App's credentials, the bank's
- * Enable Banking's application. */
+interface BankSessionCloser {
+	closeSession(sessionId: string, signal: AbortSignal): Promise<"closed" | "already_ended" | undefined>;
+}
+
 export class CloudConnectorTokenRevoker {
 	readonly #fetch: typeof fetch;
 	readonly #github: GoogleOAuthClient | undefined;
-	readonly #bank: Pick<EnableBankingClient, "closeSession"> | undefined;
+	readonly #bank: BankSessionCloser | undefined;
 
 	constructor(
 		options: {
 			github?: GoogleOAuthClient;
 			fetch?: typeof fetch;
-			bank?: Pick<EnableBankingClient, "closeSession">;
+			bank?: BankSessionCloser;
 		} = {},
 	) {
 		this.#fetch = options.fetch ?? fetch;
@@ -155,8 +132,8 @@ export class CloudConnectorTokenRevoker {
 		const bank = this.#bank;
 		if (!bank) throw new ConnectorTokenRevocationError("Enable Banking is not configured");
 		try {
-			await bank.closeSession(session, signal);
-			return "revoked";
+			const result = await bank.closeSession(session, signal);
+			return result === "already_ended" ? "already_invalid" : "revoked";
 		} catch (error) {
 			if (error instanceof EnableBankingSessionEnded) return "already_invalid";
 			throw new ConnectorTokenRevocationError("Enable Banking did not close the session");
@@ -195,8 +172,6 @@ export class CloudConnectorTokenRevoker {
 		};
 		const response = await this.#request("GitHub", { ...request, method: "DELETE", signal });
 		if (response.status === 204) return "revoked";
-		// Whether GitHub answers 404 or 422 for a token it no longer knows is not documented for the
-		// delete: its token check is (404 for an invalid token).
 		const check = await this.#request("GitHub", { ...request, method: "POST", signal });
 		if (check.status === 404) return "already_invalid";
 		throw new ConnectorTokenRevocationError(`GitHub answered ${response.status}`);
@@ -221,7 +196,6 @@ function errorCode(bytes: Uint8Array): string | undefined {
 	}
 }
 
-/** One company authority's queue: claims, opens each envelope, revokes, records. */
 export class CloudConnectorTokenRevocations {
 	readonly #authority: ConnectorTokenRevocationAuthority;
 	readonly #keyring: Pick<CloudSecretKeyring, "use">;
@@ -237,8 +211,6 @@ export class CloudConnectorTokenRevocations {
 		this.#revoker = options.revoker;
 	}
 
-	/** Up to three claims of twenty; stops when a claim brings nothing or the pass is closed. An entry
-	 * claimed but not reached before a close is offered again when its lease ends. */
 	async pass(signal: AbortSignal): Promise<{ completed: number; failed: number }> {
 		let completed = 0,
 			failed = 0;
@@ -255,7 +227,6 @@ export class CloudConnectorTokenRevocations {
 				const answer = await this.#revoke(claim, signal);
 				if (answer.outcome) completed += 1;
 				else failed += 1;
-				// Recorded even when the pass is closing: the revoke has happened.
 				await withAbortScopes(
 					[],
 					(completeSignal) =>
@@ -266,7 +237,6 @@ export class CloudConnectorTokenRevocations {
 					DATABASE_DEADLINE_MS,
 				);
 			}
-			// SQL completes kept and superseded entries itself: a short claim may still leave some due.
 			if (claims.length === 0) break;
 		}
 		return { completed, failed };
@@ -277,10 +247,10 @@ export class CloudConnectorTokenRevocations {
 		signal: AbortSignal,
 	): Promise<{ outcome: ConnectorTokenOutcome; error: null } | { outcome: null; error: string }> {
 		const envelope = Buffer.from(claim.encryptedEnvelopeBase64, "base64");
+		let opened = false;
 		try {
 			if (createHash("sha256").update(envelope).digest("hex") !== claim.envelopeSha256)
 				return { outcome: null, error: "the envelope digest differs" };
-			// The keyring hides any error thrown inside: the revoke's own answer is returned instead.
 			return await this.#keyring.use(
 				envelope,
 				{
@@ -291,25 +261,19 @@ export class CloudConnectorTokenRevocations {
 					keyId: claim.keyId,
 				},
 				async (fields) => {
-					try {
-						return { outcome: await this.#revoker.revoke(claim.connectorId, fields, signal), error: null };
-					} catch (error) {
-						return {
-							outcome: null,
-							error: error instanceof ConnectorTokenRevocationError ? error.message : "the revoke failed",
-						};
-					}
+					opened = true;
+					return { outcome: await this.#revoker.revoke(claim.connectorId, fields, signal), error: null };
 				},
 			);
-		} catch {
-			return { outcome: null, error: "the envelope could not be opened" };
+		} catch (error) {
+			if (error instanceof ConnectorTokenRevocationError) return { outcome: null, error: error.message };
+			return { outcome: null, error: opened ? "the revoke failed" : "the envelope could not be opened" };
 		} finally {
 			envelope.fill(0);
 		}
 	}
 }
 
-/** A single-company broker's loop: one pass a minute, so a Disconnect reaches the provider promptly. */
 export class CloudConnectorTokenRevocationUpkeep {
 	readonly #revocations: Pick<CloudConnectorTokenRevocations, "pass">;
 	readonly #passEveryMs: number;
@@ -348,7 +312,6 @@ export class CloudConnectorTokenRevocationUpkeep {
 		await this.#running;
 	}
 
-	/** One pass; its failure is logged by fact only. */
 	async pass(): Promise<void> {
 		await withAbortScope(this.#closing.signal, (signal) =>
 			logConnectorTokenRevocationPass(this.#revocations, signal),
@@ -356,7 +319,6 @@ export class CloudConnectorTokenRevocationUpkeep {
 	}
 }
 
-/** Runs one pass and logs what happened, by count and never by token or account. */
 export async function logConnectorTokenRevocationPass(
 	revocations: Pick<CloudConnectorTokenRevocations, "pass">,
 	signal: AbortSignal,

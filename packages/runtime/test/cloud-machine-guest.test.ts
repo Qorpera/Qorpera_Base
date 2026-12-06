@@ -79,8 +79,16 @@ async function machine() {
 				unit,
 				"LoadState=loaded\nActiveState=active\nSubState=running\nResult=success\nExecMainCode=0\nExecMainStatus=0\n",
 			);
-		} else if (executable === "/usr/bin/systemctl" && args[0] === "show")
-			return units.get(args[1]) ?? "LoadState=not-found\nActiveState=inactive\nSubState=dead\nResult=success\n";
+		} else if (executable === "/usr/bin/systemctl" && args[0] === "show") {
+			const shownUnits = args.slice(1).filter((arg) => !arg.startsWith("--"));
+			return `${shownUnits
+				.map((unit) =>
+					(
+						units.get(unit) ?? "LoadState=not-found\nActiveState=inactive\nSubState=dead\nResult=success\n"
+					).trimEnd(),
+				)
+				.join("\n\n")}\n`;
+		}
 		// Stopping the commands' slice ends every command unit in it, and systemd forgets them.
 		else if (executable === "/usr/bin/systemctl" && args[0] === "stop" && args[1] === "qorpera-machine.slice") {
 			for (const unit of [...units.keys()]) if (unit.startsWith("qorpera-machine-command-")) units.delete(unit);
@@ -1524,5 +1532,41 @@ describe("managed app supervision, rolling NDJSON logs, and crash summaries", ()
 		expect(bigLogs.crashSummary).not.toBeNull();
 		expect(bigLogs.crashSummary?.exitCode).toBe(1);
 		expect(bigLogs.crashSummary?.stderrTail.length).toBeGreaterThan(0);
+	});
+
+	it("clears stale crash and state files on clean app restart, preserves UTF-8 boundaries, and batches high-volume ring logs", async () => {
+		const m = await machine();
+		await prepareMachineGuest(m.machineId, 900_000, m.ports);
+		await refreshMachineLease(900_000, m.ports);
+		await startMachineApp({ slug: "restart-clean", command: "echo fail >&2; exit 2", port: 4060 }, m.ports);
+		expect(await executeMachineApp("restart-clean", m.ports)).toBe(2);
+		expect((await probeMachineAppHealth("restart-clean", m.ports)).crashSummary).not.toBeNull();
+
+		await startMachineApp({ slug: "restart-clean", command: "echo ok", port: 4060 }, m.ports);
+		expect((await probeMachineAppHealth("restart-clean", m.ports)).crashSummary).toBeNull();
+
+		const burstPorts: MachineGuestPorts = { ...m.ports, appLogSegments: 4, appLogSegmentBytes: 4096 };
+		const ring = new MachineAppRingLogger("utf8-burst", burstPorts);
+		await ring.init();
+		const emojiPrefix = "😀".repeat(2050);
+		void ring.write("stdout", emojiPrefix);
+		for (let index = 2; index <= 500; index += 1) {
+			void ring.write(index % 4 === 0 ? "stderr" : "stdout", `burst-line-${index}`);
+		}
+		await ring.flush();
+		const tail = await queryMachineAppLogs("utf8-burst", { tail: 15 }, burstPorts);
+		expect(tail.lines).toHaveLength(15);
+		expect(tail.truncated).toBe(true);
+		expect(tail.lines.at(-1)?.line).toBe("burst-line-500");
+		expect(tail.lines.at(-1)?.seq).toBe(500);
+		expect(tail.totalMatched).toBeGreaterThan(15);
+
+		const emojiRing = new MachineAppRingLogger("utf8-boundary", m.ports);
+		await emojiRing.init();
+		await emojiRing.write("stdout", emojiPrefix);
+		await emojiRing.flush();
+		const emojiLogs = await queryMachineAppLogs("utf8-boundary", { tail: 5 }, m.ports);
+		expect(emojiLogs.lines[0]?.line.endsWith("...")).toBe(true);
+		expect(emojiLogs.lines[0]?.line.includes("\uFFFD")).toBe(false);
 	});
 });

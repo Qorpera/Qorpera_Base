@@ -1896,4 +1896,88 @@ describe("warm conversations", () => {
 		releaseKill();
 		await reconciling;
 	});
+
+	it("escalates an in-flight parking retirement when stop(revoked) races during runner stop and awaits full host termination", async () => {
+		const f = await fixture({ warmIdleMs: 300_000, slotCount: 2 });
+		const signal = new AbortController().signal;
+		const runner = await f.backend.acquire(runId, work(), signal);
+		f.units.activeUnits.delete(runnerUnit(0));
+
+		let enteredRunnerStop!: () => void;
+		let releaseRunnerStop!: () => void;
+		const runnerStopStarted = new Promise<void>((resolve) => {
+			enteredRunnerStop = resolve;
+		});
+		const runnerStopGate = new Promise<void>((resolve) => {
+			releaseRunnerStop = resolve;
+		});
+		const origStop = f.units.stop.bind(f.units);
+		f.units.stop = async (unit: string, stopSignal?: AbortSignal, waitMs?: number) => {
+			if (unit === runnerUnit(0)) {
+				enteredRunnerStop();
+				await runnerStopGate;
+			}
+			return origStop(unit, stopSignal, waitMs);
+		};
+
+		const reconciling = f.backend.reconcile(signal);
+		await runnerStopStarted;
+
+		let stopSettled = false;
+		const revoking = f.backend.stop(runner, "revoked", signal).then(() => {
+			stopSettled = true;
+		});
+		await delay(20);
+		expect(stopSettled).toBe(false);
+		expect(f.units.activeUnits.has(hostUnit(0))).toBe(true);
+
+		releaseRunnerStop();
+		await Promise.all([reconciling, revoking]);
+		expect(stopSettled).toBe(true);
+		expect(f.units.activeUnits.has(hostUnit(0))).toBe(false);
+		await expect(stat(join(f.stateRoot, "warm", "0.json"))).rejects.toThrow();
+		await expect(stat(join(f.runRoot, "slots", "0"))).rejects.toThrow();
+	});
+
+	it("escalates an in-flight parking retirement when stop(revoked) races during capacity release and never writes a warm slot", async () => {
+		let enteredRelease!: () => void;
+		let releaseRelease!: () => void;
+		const releaseStarted = new Promise<void>((resolve) => {
+			enteredRelease = resolve;
+		});
+		const releaseGate = new Promise<void>((resolve) => {
+			releaseRelease = resolve;
+		});
+		const f = await fixture({
+			warmIdleMs: 300_000,
+			slotCount: 2,
+			onRpc: async (name) => {
+				if (name === "qorpera_release_runtime_machine") {
+					enteredRelease();
+					await releaseGate;
+				}
+			},
+		});
+		const signal = new AbortController().signal;
+		const runner = await f.backend.acquire(runId, work(), signal);
+		f.units.activeUnits.delete(runnerUnit(0));
+
+		const reconciling = f.backend.reconcile(signal);
+		await releaseStarted;
+		expect(f.units.activeUnits.has(hostUnit(0))).toBe(true);
+
+		let stopSettled = false;
+		const revoking = f.backend.stop(runner, "revoked", signal).then(() => {
+			stopSettled = true;
+		});
+		await delay(20);
+		expect(stopSettled).toBe(false);
+
+		releaseRelease();
+		await Promise.all([reconciling, revoking]);
+		expect(stopSettled).toBe(true);
+		expect(f.units.activeUnits.has(hostUnit(0))).toBe(false);
+		await expect(stat(join(f.stateRoot, "warm", "0.json"))).rejects.toThrow();
+		await expect(stat(join(f.runRoot, "slots", "0"))).rejects.toThrow();
+	});
 });

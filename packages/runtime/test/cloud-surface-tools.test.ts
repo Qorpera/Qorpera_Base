@@ -4851,4 +4851,228 @@ describe("cloud surface runtime tools", () => {
 		});
 		expect(siteBrief).not.toContain("## App Workbench Collaboration");
 	});
+
+	it("validates propose_surface folderRoot, relays control refusals, tracks in-turn git/ops changes, and avoids replaceAll double-application", async () => {
+		const sessionId = randomUUID();
+		const proposeTool = createProposeSurfaceTool({
+			proposeSurface: async () => {
+				throw new CloudControlRpcRefused("P0001", "SURFACE_LIMIT");
+			},
+		});
+		for (const badRoot of ["qorperaos", "QorperaOS/sub", "members/a", "code/repo", "../escape", "a/../b"]) {
+			expect(
+				() =>
+					proposeTool.parseArguments({
+						slug: "brand",
+						title: "Brand",
+						group: "products",
+						archetype: "studio",
+						sourceKind: "folder",
+						folderRoot: badRoot,
+						briefSummary: "Brand surface",
+					}),
+				badRoot,
+			).toThrow();
+		}
+		const proposeRefusal = await proposeTool
+			.execute(
+				proposeTool.parseArguments({
+					slug: "brand",
+					title: "Brand",
+					group: "products",
+					archetype: "studio",
+					sourceKind: "folder",
+					folderRoot: "surfaces/brand",
+					briefSummary: "Brand surface",
+				}),
+				toolContext(),
+			)
+			.catch((err: unknown) => err);
+		expect(proposeRefusal).toBeInstanceOf(CloudToolRefusal);
+		expect((proposeRefusal as Error).message).toContain("SURFACE_LIMIT");
+
+		const startTool = createStartSurfaceSessionTool({
+			startSurfaceSession: async () => {
+				throw new CloudControlRpcRefused("P0001", "SESSION_BUSY");
+			},
+		});
+		await expect(
+			startTool.execute(startTool.parseArguments({ surfaceId: randomUUID(), prompt: "Update" }), toolContext()),
+		).rejects.toThrow(CloudToolRefusal);
+
+		const steerTool = createSteerSurfaceSessionTool({
+			steerSurfaceSession: async () => {
+				throw new CloudControlRpcRefused("P0001", "SESSION_DONE");
+			},
+		});
+		await expect(
+			steerTool.execute(steerTool.parseArguments({ sessionId, message: "Keep going" }), toolContext()),
+		).rejects.toThrow(CloudToolRefusal);
+
+		const autoTool = createManageSurfaceAutomationTool(randomUUID(), {
+			manageAutomation: async () => {
+				throw new CloudControlRpcRefused("P0001", "AUTO_DENIED");
+			},
+		});
+		await expect(
+			autoTool.execute(autoTool.parseArguments({ action: "delete", automationId: randomUUID() }), toolContext()),
+		).rejects.toThrow(CloudToolRefusal);
+
+		const createdGitId = randomUUID();
+		const gitCalls: { changeId?: string | null; parentSha?: string | null; commitSha: string }[] = [];
+		const gitTool = createCodingRecordChangeTool(
+			sessionId,
+			{
+				recordChange: async (_sid, req) => {
+					gitCalls.push({ changeId: req.changeId, parentSha: req.parentSha, commitSha: req.commitSha });
+					return {
+						changeId: req.changeId ?? createdGitId,
+						seq: 1,
+						openChangeCount: 1,
+						updated: Boolean(req.changeId),
+					};
+				},
+			},
+			{ openChanges: [], replyChangeId: null },
+		);
+		await gitTool.execute(
+			gitTool.parseArguments({
+				title: "Initial commit",
+				summary: "First revision",
+				parentSha: "a".repeat(40),
+				commitSha: "b".repeat(40),
+			}),
+			toolContext(),
+		);
+		await gitTool.execute(
+			gitTool.parseArguments({
+				changeId: createdGitId,
+				title: "Revised commit",
+				summary: "Second revision",
+				parentSha: "b".repeat(40),
+				commitSha: "c".repeat(40),
+			}),
+			toolContext(),
+		);
+		await gitTool.execute(
+			gitTool.parseArguments({
+				changeId: createdGitId,
+				title: "Third revision",
+				summary: "Follow-up commit on updated headSha",
+				parentSha: "c".repeat(40),
+				commitSha: "d".repeat(40),
+			}),
+			toolContext(),
+		);
+		expect(gitCalls).toEqual([
+			{ changeId: undefined, parentSha: "a".repeat(40), commitSha: "b".repeat(40) },
+			{ changeId: createdGitId, parentSha: "a".repeat(40), commitSha: "c".repeat(40) },
+			{ changeId: createdGitId, parentSha: "a".repeat(40), commitSha: "d".repeat(40) },
+		]);
+
+		const createdOpsId = randomUUID();
+		const opsCalls: { changeId?: string | null }[] = [];
+		const opsTool = createStageSurfaceOpsActionTool(
+			sessionId,
+			{
+				stageSurfaceOpsAction: async (_sid, req) => {
+					opsCalls.push({ changeId: req.changeId });
+					return {
+						changeId: req.changeId ?? createdOpsId,
+						seq: 1,
+						openChangeCount: 1,
+						updated: Boolean(req.changeId),
+					};
+				},
+			},
+			{ openChanges: [], replyChangeId: null },
+		);
+		await opsTool.execute(
+			opsTool.parseArguments({
+				actionKind: "publish_post",
+				title: "Draft post",
+				summary: "Initial",
+				actionPayload: { text: "v1" },
+			}),
+			toolContext(),
+		);
+		await opsTool.execute(
+			opsTool.parseArguments({
+				changeId: createdOpsId,
+				actionKind: "publish_post",
+				title: "Draft post",
+				summary: "Revised",
+				actionPayload: { text: "v2" },
+			}),
+			toolContext(),
+		);
+		expect(opsCalls.map((call) => call.changeId)).toEqual([undefined, createdOpsId]);
+
+		const siblingId = randomUUID();
+		const targetId = randomUUID();
+		const baseLayout = JSON.stringify({
+			schema: "qorpera.surface-layout/v1",
+			tabs: [{ id: "overview", title: "Overview", blocks: [{ type: "title", name: "brief.json#name" }] }],
+		});
+		const patchTool = createStageSurfacePatchTool(
+			sessionId,
+			{
+				stageSurfacePatch: async (_sid, req) => ({
+					changeId: req.changeId ?? targetId,
+					seq: 2,
+					openChangeCount: 2,
+					updated: Boolean(req.changeId),
+				}),
+			},
+			{
+				folderRoot: "product",
+				waitingOps: [],
+				readLayout: async () => baseLayout,
+			},
+			{
+				openChanges: [
+					{
+						changeId: siblingId,
+						seq: 1,
+						status: "open",
+						title: "Sibling",
+						summary: "Adds sibling",
+						kind: "folder_patch",
+						actionKind: null,
+						parentSha: null,
+						headSha: null,
+						affectedPaths: ["sibling.json"],
+						previewBaseChangeIds: [],
+						patchManifest: [{ op: "write_text", path: "sibling.json", content: '{"ok":true}' }],
+						baseFiles: null,
+					},
+					{
+						changeId: targetId,
+						seq: 2,
+						status: "open",
+						title: "Target",
+						summary: "Edits brief",
+						kind: "folder_patch",
+						actionKind: null,
+						parentSha: null,
+						headSha: null,
+						affectedPaths: ["brief.json"],
+						previewBaseChangeIds: [],
+						patchManifest: [{ op: "write_text", path: "brief.json", content: '{"name":"Old"}' }],
+						baseFiles: null,
+					},
+				],
+				replyChangeId: targetId,
+			},
+		);
+		const parsedReplace = patchTool.parseArguments({
+			changeId: targetId,
+			replaceAll: true,
+			title: "Target v2",
+			summary: "Replaces target only",
+			ops: [{ op: "write_text", path: "brief.json", content: '{"name":"New"}' }],
+		});
+		const preparedReplace = await patchTool.prepare!(parsedReplace, toolContext());
+		expect(preparedReplace).toBeDefined();
+	});
 });

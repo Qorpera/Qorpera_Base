@@ -282,14 +282,16 @@ describe("the Enable Banking client", () => {
 		await expect(answer("oops", 500)).rejects.toMatchObject({ reason: "provider_error" });
 	});
 
-	it("closes a session, and a session already gone counts as closed", async () => {
+	it("closes a session, and a session already gone counts as already_ended", async () => {
 		const closed = enableBanking((url, init) => {
 			expect(init?.method).toBe("DELETE");
 			expect(url.pathname).toBe("/sessions/s-1");
 			return json({}, 200);
 		});
-		await new EnableBankingClient(app, closed, () => now).closeSession("s-1", signal);
+		await expect(new EnableBankingClient(app, closed, () => now).closeSession("s-1", signal)).resolves.toBe("closed");
 		const gone = enableBanking(() => json({ error: "CLOSED_SESSION" }, 400));
-		await expect(new EnableBankingClient(app, gone, () => now).closeSession("s-1", signal)).resolves.toBeUndefined();
+		await expect(new EnableBankingClient(app, gone, () => now).closeSession("s-1", signal)).resolves.toBe(
+			"already_ended",
+		);
 	});
 });

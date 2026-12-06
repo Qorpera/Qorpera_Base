@@ -20,6 +20,7 @@ import {
 	type CloudVoiceUsage,
 } from "@qorpera/runtime/cloud-voice-channel";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createNarrationCommandWatcher } from "../src/cloud-narration-peer.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PLAYWRIGHT_STUB = join(HERE, "fixtures/voice-playwright-stub.cjs");
@@ -879,6 +880,98 @@ describe("recordStudioChatGptVoiceClips", () => {
 			.split("\n")
 			.map((row) => JSON.parse(row) as Record<string, unknown>);
 		expect(closeEvents).toContainEqual({ kind: "closing-socket" });
+	});
+
+	it("keeps raw output opt-in and bounded across multi-page audio reads and large log streams", async () => {
+		const bigLogChunk = `${"ffmpeg progress line\n".repeat(4096)}`;
+		let logPage = 0;
+		const logWatcher = createNarrationCommandWatcher({
+			readPage: async (offset) => {
+				logPage += 1;
+				if (logPage <= 10) {
+					const output = logPage === 10 ? `${bigLogChunk}${MARK}{"done":true}\n` : bigLogChunk;
+					const nextOffset = offset + Buffer.byteLength(output);
+					return {
+						output,
+						nextOffset,
+						totalBytes: nextOffset,
+						ended: logPage === 10,
+					};
+				}
+				return { output: "", nextOffset: offset, totalBytes: offset, ended: true };
+			},
+			now: Date.now,
+			pollMs: 1,
+			lookMs: 5000,
+			signal: new AbortController().signal,
+		});
+		const found = await logWatcher.until((line) => line.done === true, Date.now() + 5000);
+		expect(found).toEqual({ done: true });
+		expect(logWatcher.rawText()).toBe("");
+
+		const rawParts = ["QORPERA_CLIP:4:abc:\n", "AAAA", "BB=="];
+		let rawIndex = 0;
+		const rawWatcher = createNarrationCommandWatcher({
+			readPage: async (offset) => {
+				const output = rawParts[rawIndex++] ?? "";
+				const nextOffset = offset + Buffer.byteLength(output);
+				return {
+					output,
+					nextOffset,
+					totalBytes: nextOffset,
+					ended: rawIndex >= rawParts.length,
+				};
+			},
+			now: Date.now,
+			pollMs: 1,
+			lookMs: 5000,
+			signal: new AbortController().signal,
+			captureRaw: true,
+			maxRawBytes: 64,
+		});
+		await rawWatcher.finish(Date.now() + 5000);
+		expect(rawWatcher.rawText()).toBe("QORPERA_CLIP:4:abc:\nAAAABB==");
+		expect(rawWatcher.state.partial).toBe("");
+		expect(rawWatcher.state.rawOverflow).toBe(false);
+
+		const overflowWatcher = createNarrationCommandWatcher({
+			initialPage: { output: "x".repeat(128), nextOffset: 128, totalBytes: 128, ended: true },
+			readPage: async () => undefined,
+			now: Date.now,
+			pollMs: 1,
+			lookMs: 5000,
+			signal: new AbortController().signal,
+			captureRaw: true,
+			maxRawBytes: 64,
+		});
+		expect(overflowWatcher.state.rawOverflow).toBe(true);
+		expect(overflowWatcher.rawText()).toBe("");
+
+		const multiPageAudio = new Uint8Array(120 * 1024);
+		for (let i = 0; i < multiPageAudio.length; i += 1) multiPageAudio[i] = i & 0xff;
+		const fake = makeFakeMachine({ audioPayload: multiPageAudio });
+		const captionText = "Multi-page audio clip transfers cleanly without quadratic buffering.";
+		const res = await recordStudioChatGptVoiceClips({
+			voice: {
+				usage: vi.fn(async () => ({ windows: [{ usedPercent: 10 }] })),
+				open: vi.fn(async () => ({
+					answerSdp: "v=0\r\ns=answer\r\n",
+					speak: vi.fn(async () => {
+						fake.recordTurn();
+						return { transcript: captionText };
+					}),
+					close: vi.fn(async () => undefined),
+				})),
+			},
+			machine: fake.machine,
+			callId: "call-multipage",
+			captions: [{ hash: captionHash(captionText), text: captionText }],
+			signal: new AbortController().signal,
+			timing: { pollMs: 5 },
+		});
+		expect(res.stopReason).toBeNull();
+		expect(res.clips).toHaveLength(1);
+		expect(Buffer.from(res.clips[0]!.audio).equals(Buffer.from(multiPageAudio))).toBe(true);
 	});
 });
 

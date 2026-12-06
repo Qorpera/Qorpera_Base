@@ -975,4 +975,50 @@ describe("runner provider HTTP service", () => {
 		expect(provider.acquire).toHaveBeenCalledOnce();
 		expect(provider.acquire.mock.calls[0]?.[1]?.payload).toMatchObject({ note: "på maskinen æøå" });
 	});
+
+	it("accepts surface_session deliveries carrying repositorySubpath and defaultBranch and rejects invalid values", async () => {
+		const provider = backend();
+		const delivered: Array<{ session: unknown; machineId: string }> = [];
+		provider.deliverSurfaceSession = vi.fn(async (session, machineId) => {
+			delivered.push({ session, machineId });
+		});
+		const service = new HttpCloudRunnerProviderService(provider, token);
+		services.push(service);
+		const port = await service.start();
+		const machineId = "11111111-1111-4111-8111-111111111111";
+		const adapter = new HttpCloudRunnerProviderAdapter(`http://127.0.0.1:${port}`, "managed", token);
+		const sessionWithBranch = {
+			sessionId: "22222222-2222-4222-8222-222222222222",
+			surfaceId: "33333333-3333-4333-8333-333333333333",
+			profileId: "44444444-4444-4444-8444-444444444444",
+			state: "queued" as const,
+			prompt: "Update app",
+			originKind: "member",
+			originRef: null,
+			repositoryKey: "acme/monorepo",
+			repositorySubpath: "apps/marketing",
+			defaultBranch: "master",
+			placement: { strategy: "reuse_machine" as const, machineId, activeTurns: 0, targetDensity: 6 },
+		};
+		await adapter.deliverSurfaceSession(sessionWithBranch, machineId, new AbortController().signal);
+		await vi.waitFor(() => expect(delivered).toHaveLength(1));
+		expect(delivered[0]?.session).toMatchObject({
+			repositoryKey: "acme/monorepo",
+			repositorySubpath: "apps/marketing",
+			defaultBranch: "master",
+		});
+
+		const invalidRes = await fetch(`http://127.0.0.1:${port}/v1/qorpera-runner-provider`, {
+			method: "POST",
+			headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+			body: JSON.stringify({
+				schema: "qorpera.runner-provider/v1",
+				action: "surface_session",
+				adapter_id: "managed",
+				machine_id: machineId,
+				session: { ...sessionWithBranch, repositorySubpath: "../escape" },
+			}),
+		});
+		expect(invalidRes.status).toBe(422);
+	});
 });

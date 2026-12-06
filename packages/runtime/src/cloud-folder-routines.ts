@@ -20,7 +20,14 @@ import type {
 	CloudCompanyFolderRoutine,
 	CloudCompanyFolderUnit,
 } from "./cloud-company-folder-client.ts";
+import { unavailable } from "./cloud-folder-file-tools.ts";
 import { hashedId, invalidMessage } from "./cloud-folder-hiring.ts";
+import {
+	fitListCount,
+	folderWriterRefusal,
+	readFolderEntry,
+	readStructuredFolderText,
+} from "./cloud-folder-writer-shared.ts";
 import type { CloudNativeToolIdentity } from "./cloud-native-tool-authority.ts";
 import {
 	CloudToolArgumentRefusal,
@@ -31,39 +38,16 @@ import {
 } from "./cloud-native-tool-boundary.ts";
 import type { CloudNativeToolOperations } from "./cloud-native-tool-operations.ts";
 
-/*
- * `manage_routine` as a thin writer of a folder-v2 agent's routine files (deploy/first-node/RUNTIME-COMPANY-STATE-FILES.md
- * §2 "routine", §5 "Plan (W4c)"; RUNTIME-COMPANY-FOLDER-C2.md §4):
- * `QorperaOS/agents/<handle>/routines/<routineKey>.md`, whose name is the routine's key. The folder core's commit
- * decides each save and keeps the routine index with the files. A routine change is delegation (later runs read its
- * instructions as their request), so every save carries the automatic review's approval of this call, recorded for
- * exactly its change set (C2 R1).
- *
- * An upsert's file is checked with the arguments, before the review (`check`). Every other refusal, and every answer
- * that changes nothing, comes before the receipt: a begun receipt that ends in an error holds the run's other
- * operations until it is resolved. A repeat of a saved call finds nothing to change, so it is answered, never refused.
- * The receipt binds the model's request; the commit carries the version read, so a file changed in between is a
- * conflict the model redoes under a new operation key. A new routine's id comes from the run and the operation key.
- *
- * The platform records three pauses in the index only (a member's Stop, a failing model account, a wait for one), so
- * the file still says active: a resume then saves the file unchanged, which ends that pause and pays like a resume
- * (20260929990000). A list reads the routine index, which the commit keeps (one read, as W1's todo list).
- */
-
 const TOOL_VERSION = "folder-v2/1";
-/** A routine's file name is its key (§1 "Names"). */
 export const CLOUD_FOLDER_ROUTINE_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 export const CLOUD_FOLDER_ROUTINE_NAME_BYTES = 64;
 const PLACEHOLDER_ID = "00000000-0000-4000-8000-000000000000";
-/** The pauses the platform records in the index only, an archive's (`agent_archived`, P15's follow-up queue) included. */
 const PLATFORM_PAUSES = new Set(["member", "authorization_failed", "needs_model_account", "agent_archived"]);
 const UNREADABLE = "That routine's file does not read as a routine; correct it with the file tools first";
 const MISSING = "You have no routine with that routineKey: list your routines to see their keys";
 const INVALID = "This routine cannot be saved as the company's files";
-/** An upsert restates the whole routine, so a cut view is never its source. */
 const CUT =
 	"Some instructions are cut here: read the routine's file (company_read at its path) before restating them in an upsert.";
-/** A routine file to check a conclusion against before the review. */
 const PLACEHOLDER_FILE = writeRoutineFile({
 	id: "00000000-0000-4000-8000-000000000000",
 	title: "Routine",
@@ -79,14 +63,11 @@ const PLACEHOLDER_FILE = writeRoutineFile({
 	instructions: "Routine.",
 });
 
-/** A file concluded with the summary: the file's conclusion is one line, so line breaks and tabs become spaces. */
 const concludedFile = (text: string, summary: string) =>
 	setCompanyStateSettings(text, { status: "concluded", conclusion: summary.replace(/\s+/g, " ").trim() });
 
 type Reply = RoutineFile["reply"];
 
-/** manage_routine's compiled trigger (cloud-routine-tools.ts): a clock trigger, a file change (P29, read from the
- * folder journal) or an event at one of the company's hooks (E2, W2's listener). */
 export type CloudFolderRoutineTrigger =
 	| {
 			readonly kind: "schedule";
@@ -100,7 +81,6 @@ export type CloudFolderRoutineTrigger =
 	| {
 			readonly kind: "once";
 			readonly at?: string;
-			/** A listener (when_done): the todo's or human task's path; the run comes once nothing open is left there. */
 			readonly after?: string;
 			readonly timeZone: string;
 			readonly replyPolicy: Reply;
@@ -149,7 +129,6 @@ export type CloudFolderRoutineTrigger =
 
 export interface CloudFolderRoutineListing {
 	readonly routineKey?: string;
-	/** The cursor of the last routine an earlier page showed (its nextCursor). */
 	readonly cursor?: string;
 }
 
@@ -183,11 +162,8 @@ interface Current {
 	readonly routine: RoutineFile;
 }
 
-/** The platform's form of an instant (the compiled trigger's are ISO strings). */
 const instant = (value: string) => canonicalCompanyStateInstant(value) ?? value;
 
-/** The file an upsert writes: the whole routine, as today's upsert replaces it. A dynamic routine's next run is the
- * one given, else the file's while it is still ahead, else now. */
 function upsertFile(request: CloudFolderRoutineUpsert, id: string, current: RoutineFile | null, now: number) {
 	const given = request.trigger;
 	let trigger: RoutineTrigger;
@@ -230,7 +206,6 @@ function upsertFile(request: CloudFolderRoutineUpsert, id: string, current: Rout
 		};
 		timezone = given.timeZone ?? null;
 	} else {
-		// every has no time zone of its own: quiet hours carry theirs.
 		trigger = {
 			when: "every",
 			minutes: given.intervalMinutes,
@@ -266,7 +241,6 @@ function parsed(path: string, text: string): { routine: RoutineFile | null; prob
 		: { routine: null, problems: [{ message: `${path} is not a routine` }] };
 }
 
-/** A routine as the index has it, for the model: how it runs now, and what its file says. */
 function shown(routine: CloudCompanyFolderRoutine) {
 	const { kind: _kind, id: _id, ...file } = routine.file ?? {};
 	return {
@@ -281,7 +255,6 @@ function shown(routine: CloudCompanyFolderRoutine) {
 	};
 }
 
-/** What a routine that is paused now still needs, in words for the model. */
 function waiting(routine: CloudCompanyFolderRoutine): string | null {
 	if (routine.status !== "paused") return null;
 	if (routine.pauseReason === "needs_model_account")
@@ -294,8 +267,6 @@ function waiting(routine: CloudCompanyFolderRoutine): string | null {
 	return null;
 }
 
-/** The run agent's routines as files. `handle` is the agent's folder name from the run context; `ownRoutineId` is the
- * routine that woke this run, if one did. */
 export class CloudFolderRoutines {
 	readonly #folder: CloudCompanyFolderClient;
 	readonly #operations: CloudNativeToolOperations;
@@ -317,7 +288,6 @@ export class CloudFolderRoutines {
 		this.#ownRoutineId = options.ownRoutineId;
 	}
 
-	/** The path of a routine, or a refusal the model can act on. */
 	path(routineKey: string): string {
 		if (
 			!CLOUD_FOLDER_ROUTINE_NAME.test(routineKey) ||
@@ -329,8 +299,6 @@ export class CloudFolderRoutines {
 		return `${this.#routines}/${routineKey}.md`;
 	}
 
-	/** The checks that need no reads: with the arguments, before the automatic review. An upsert's file is made with a
-	 * placeholder id; the real one cannot add a problem. */
 	check(request: CloudFolderRoutineChange): void {
 		const path = this.path(request.routineKey);
 		if (request.action === "conclude") {
@@ -339,31 +307,30 @@ export class CloudFolderRoutines {
 			return;
 		}
 		if (request.action !== "upsert") return;
-		// A saved routine whose end has passed ends again at once.
 		if (request.expiresAt !== undefined && Date.parse(request.expiresAt) <= Date.now())
 			throw new CloudToolArgumentRefusal("expiresAt has already passed: choose a later end, or leave it out");
 		const { problems } = parsed(path, upsertFile(request, PLACEHOLDER_ID, null, Date.now()));
 		if (problems.length) throw new CloudToolArgumentRefusal(invalidMessage(problems, INVALID));
 	}
 
-	/**
-	 * The agent's routines from the routine index, newest first, as many as fit one result (`fits`), with the cursor
-	 * for the next page; `routineKey` shows one, whole. Each shows how it runs now (status, the platform's pause reason,
-	 * the next run, the runs used) and what its file says.
-	 */
 	async list(
 		request: CloudFolderRoutineListing,
 		context: CloudToolContext,
 		fits: (text: string) => boolean,
 	): Promise<CloudToolContent> {
-		const page = await this.#folder.agentRoutines(
-			request.routineKey !== undefined
-				? { routineKey: request.routineKey }
-				: request.cursor !== undefined
-					? { cursor: request.cursor }
-					: {},
-			context.signal,
-		);
+		let page: Awaited<ReturnType<CloudCompanyFolderClient["agentRoutines"]>>;
+		try {
+			page = await this.#folder.agentRoutines(
+				request.routineKey !== undefined
+					? { routineKey: request.routineKey }
+					: request.cursor !== undefined
+						? { cursor: request.cursor }
+						: {},
+				context.signal,
+			);
+		} catch (error) {
+			return unavailable(error, "read");
+		}
 		const routines = page.routines.map(shown);
 		const render = (count: number) => {
 			const left = page.moreRoutines + page.routines.length - count;
@@ -377,14 +344,11 @@ export class CloudFolderRoutines {
 				...(listed.some((routine) => routine.instructionsTruncated) ? { next: CUT } : {}),
 			});
 		};
-		// Grown from one routine, so a wide page is never rendered whole.
-		let count = Math.min(page.routines.length, 1);
-		while (count < page.routines.length && fits(render(count + 1))) count++;
-		// One routine that does not fit one result (its instructions hold up to 32 KiB): its instructions are cut, at a
-		// character, to fit, and marked.
+		const fitted = fitListCount(page.routines.length, render, fits);
+		const count = fitted.count;
 		const first = routines[0];
 		const whole = typeof first?.file?.instructions === "string" ? Array.from(first.file.instructions) : null;
-		if (first?.file && whole && !fits(render(count))) {
+		if (first?.file && whole && !fits(fitted.text)) {
 			const cut = (length: number) => {
 				routines[0] = {
 					...first,
@@ -394,19 +358,25 @@ export class CloudFolderRoutines {
 			};
 			let low = 0;
 			let high = whole.length;
+			let bestText: string | null = null;
 			while (low < high) {
 				const middle = Math.ceil((low + high) / 2);
 				cut(middle);
-				if (fits(render(count))) low = middle;
-				else high = middle - 1;
+				const candidate = render(count);
+				if (fits(candidate)) {
+					low = middle;
+					bestText = candidate;
+				} else {
+					high = middle - 1;
+				}
 			}
+			if (bestText !== null) return { kind: "text", value: bestText };
 			cut(low);
+			return { kind: "text", value: render(count) };
 		}
-		return { kind: "text", value: render(count) };
+		return { kind: "text", value: fitted.text };
 	}
 
-	/** A change, and whether the routine is now concluded (a dynamic routine's run that concluded its own owes no
-	 * decision). */
 	async change(
 		request: CloudFolderRoutineChange,
 		context: CloudToolContext,
@@ -414,21 +384,51 @@ export class CloudFolderRoutines {
 		const signal = context.signal;
 		const { routineKey } = request;
 		const path = this.path(routineKey);
-		// A commit no one can complete would fence this run's later operations: refuse before writing anything.
 		if (!this.#operations.completesFolderCommits) throw new Error("This run cannot complete folder writes");
-		const found = await this.#folder.readText(path, COMPANY_STATE_FILE_MAX_BYTES, signal);
+		let found: Awaited<ReturnType<CloudCompanyFolderClient["readText"]>>;
+		let routinesDirEntry: Awaited<ReturnType<typeof readFolderEntry>> | undefined;
+		let indexResult: PromiseSettledResult<Awaited<ReturnType<CloudCompanyFolderClient["agentRoutines"]>>> | undefined;
+		if (request.action === "upsert") {
+			const [foundResult, dirResult] = await Promise.allSettled([
+				readStructuredFolderText(this.#folder, path, COMPANY_STATE_FILE_MAX_BYTES, signal, UNREADABLE, "saved"),
+				readFolderEntry(this.#folder, this.#routines, signal, "saved"),
+			]);
+			if (foundResult.status === "rejected") throw foundResult.reason;
+			found = foundResult.value;
+			if (!found) {
+				if (dirResult.status === "rejected") throw dirResult.reason;
+				routinesDirEntry = dirResult.value;
+			}
+		} else {
+			const [foundResult, settledIndex] = await Promise.allSettled([
+				readStructuredFolderText(this.#folder, path, COMPANY_STATE_FILE_MAX_BYTES, signal, UNREADABLE, "saved"),
+				this.#folder.agentRoutines({ routineKey }, signal),
+			]);
+			if (foundResult.status === "rejected") throw foundResult.reason;
+			found = foundResult.value;
+			indexResult = settledIndex;
+		}
 		let current: Current | null = null;
 		if (found) {
 			const { routine } = parsed(path, found.text);
 			if (!routine) throw new CloudToolRefusal(UNREADABLE);
 			current = { entry: found.entry, text: found.text, routine };
 		}
-		// How it runs now, from the index: the row of this file's routine, if it has one.
-		const indexed = current
-			? ((await this.#folder.agentRoutines({ routineKey }, signal)).routines.find(
-					(routine) => routine.routineId === current.routine.id,
-				) ?? null)
-			: null;
+		let indexed: CloudCompanyFolderRoutine | null = null;
+		if (current) {
+			let indexPage: Awaited<ReturnType<CloudCompanyFolderClient["agentRoutines"]>>;
+			if (indexResult) {
+				if (indexResult.status === "rejected") unavailable(indexResult.reason, "saved");
+				indexPage = indexResult.value;
+			} else {
+				try {
+					indexPage = await this.#folder.agentRoutines({ routineKey }, signal);
+				} catch (error) {
+					return unavailable(error, "saved");
+				}
+			}
+			indexed = indexPage.routines.find((routine) => routine.routineId === current.routine.id) ?? null;
+		}
 		const unchanged = (next: string, concluded = false) => ({
 			content: {
 				kind: "text" as const,
@@ -464,7 +464,6 @@ export class CloudFolderRoutines {
 				);
 		} else {
 			if (!current) {
-				// A repeat of a saved removal finds no file.
 				if (request.action === "remove")
 					return unchanged("Nothing to change: there is no routine with that routineKey.");
 				throw new CloudToolRefusal(MISSING);
@@ -489,7 +488,6 @@ export class CloudFolderRoutines {
 					);
 				if (status === "active" && !platformPause)
 					return unchanged("Nothing to change: the routine is already on.");
-				// A pause in the file is lifted in the file; the platform's pause by saving the file unchanged.
 				text = status === "paused" ? setCompanyStateSettings(current.text, { status: "active" }) : current.text;
 			} else if (request.action === "conclude") {
 				if (status === "concluded") return unchanged("Nothing to change: the routine is already concluded.", true);
@@ -504,8 +502,7 @@ export class CloudFolderRoutines {
 		}
 		const actionReviewId = context.actionReviewId;
 		const units: CloudCompanyFolderUnit[] = [];
-		// The folder core never invents a parent folder.
-		if (!current && !(await this.#folder.read(this.#routines, signal)).entry)
+		if (!current && !(routinesDirEntry ?? (await readFolderEntry(this.#folder, this.#routines, signal, "saved"))))
 			units.push({ op: "mkdir", path: this.#routines });
 		units.push(
 			request.action === "remove" && current
@@ -517,10 +514,13 @@ export class CloudFolderRoutines {
 						...(current ? { expectedVersion: current.entry.version } : {}),
 					},
 		);
-		// The login that pays, last before the receipt: for the saves that start or extend work. The consent it records is
-		// the requester's standing consent, so it stays if the save is then refused.
 		if (request.action === "upsert" || request.action === "resume") {
-			const prepared = await this.#folder.prepareRoutineLogin(signal);
+			let prepared: Awaited<ReturnType<CloudCompanyFolderClient["prepareRoutineLogin"]>>;
+			try {
+				prepared = await this.#folder.prepareRoutineLogin(signal);
+			} catch (error) {
+				return unavailable(error, "saved");
+			}
 			if ("refused" in prepared)
 				throw new CloudToolRefusal(
 					prepared.refused === "acknowledgement"
@@ -529,7 +529,6 @@ export class CloudFolderRoutines {
 							? "This run already sent its final reply, so it starts no more work"
 							: "The company's work is paused, so nothing can be saved now",
 				);
-			// A resume changes nothing while no login pays: the routine would wait for one all the same.
 			if (request.action === "resume" && prepared.login === null)
 				return unchanged(
 					"Nothing was changed: no model account of the member you work for allows unattended runs yet, so the routine stays as it is. Tell the member it is a one-time account setting, then resume it again.",
@@ -540,13 +539,12 @@ export class CloudFolderRoutines {
 				tool: "manage_routine",
 				toolVersion: TOOL_VERSION,
 				logicalOperationKey: `routine:${request.operationKey}`,
-				// The model's request as parsed (its compiled trigger included), never the defaults filled in here.
 				arguments: JSON.parse(JSON.stringify(request)) as JsonValue,
 				target: { path },
 				requiresCompanyRevision: true,
 			},
-			// The folder core decides at the commit, under this call's receipt.
 			authorize: async () => {},
+			refused: folderWriterRefusal,
 			perform: async (_operation, { receiptId, signal: performSignal }) => {
 				let committed: Awaited<ReturnType<CloudCompanyFolderClient["commit"]>>;
 				if (actionReviewId) {
@@ -581,7 +579,6 @@ export class CloudFolderRoutines {
 					outcome: written.outcome,
 					...(written.reason ? { reason: written.reason } : {}),
 					...(written.problems.length ? { problems: written.problems } : {}),
-					// A removed file's version is its deletion's, which shows the model nothing.
 					routine: {
 						routineKey,
 						path,
@@ -611,7 +608,6 @@ export class CloudFolderRoutines {
 		const value = JSON.parse(content.kind === "text" ? content.value : "{}") as Record<string, unknown>;
 		const concluded = request.action === "conclude" && value.outcome === "saved";
 		if (value.outcome !== "saved" || request.action === "remove") return { content, concluded };
-		// How it runs now, read back after the receipt, best effort: a failed read never turns a saved change into an error.
 		const now = await this.#folder
 			.agentRoutines({ routineKey }, signal)
 			.then((page) => page.routines[0] ?? null)

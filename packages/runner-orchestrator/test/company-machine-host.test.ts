@@ -1468,7 +1468,8 @@ function answering(f: Fixture, action: string, reply: string) {
 	if (!exec || !read) throw new Error("no simulated guest");
 	const nonces = new Set<string>();
 	f.client.execInstance.mockImplementation(async (project, name, asked) => {
-		if (asked[3] === action) nonces.add(asked[2]);
+		const command = asked[0] === "/bin/sh" && asked[4] === "/usr/bin/node" ? asked.slice(4) : asked;
+		if (command[3] === action) nonces.add(command[2]!);
 		return exec(project, name, asked);
 	});
 	f.client.readInstanceFile.mockImplementation(async (project, name, path) =>
@@ -6366,36 +6367,25 @@ describe("a member's action on a desktop (20260930713000)", () => {
 		}
 	});
 
-	it("skips qorpera_machine_desktop_picture_check for passVerified memberAct while still enforcing observed generation bumps", async () => {
+	it("always enforces qorpera_machine_desktop_picture_check in memberAct and rejects stale or member-controlled seats", async () => {
 		const { f } = await piped(async () => answer(0, output("click")));
 		expect(
-			await f.host.memberAct(
-				{ ...act({ type: "click", x: 10, y: 20 }), seat: 4, shared: true, passVerified: true },
-				f.signal,
-			),
+			await f.host.memberAct({ ...act({ type: "click", x: 10, y: 20 }), seat: 4, shared: true }, f.signal),
 		).toEqual({ done: { exitCode: 0 } });
-		expect(f.calls.filter((call) => call.method === "qorpera_machine_desktop_picture_check")).toHaveLength(0);
-		f.host.memberPointer({
-			placementId: id(6),
-			bootId: id(7),
-			userId: id(22),
-			generation: 5,
-			private: true,
-			x: 1,
-			y: 1,
-		});
+		expect(f.calls.filter((call) => call.method === "qorpera_machine_desktop_picture_check")).toHaveLength(1);
+		const refusedPicture = {
+			schema: "qorpera.machine-desktop-picture/v1",
+			state: "refused",
+			reason: "DESKTOP_MEMBER_IN_CONTROL",
+		};
+		f.pictureChecks.push(refusedPicture, refusedPicture);
 		expect(
-			await f.host.memberAct(
-				{ ...act({ type: "click", x: 10, y: 20 }, id(41)), seat: 4, shared: true, passVerified: true },
-				f.signal,
-			),
+			await f.host.memberAct({ ...act({ type: "click", x: 10, y: 20 }, id(41)), seat: 4, shared: true }, f.signal),
 		).toEqual({ refused: "DESKTOP_MEMBER_IN_CONTROL" });
 		expect(
-			await f.host.memberAct(
-				{ ...act({ type: "click", x: 10, y: 20 }, id(42)), seat: 4, shared: false, passVerified: true },
-				f.signal,
-			),
+			await f.host.memberAct({ ...act({ type: "click", x: 10, y: 20 }, id(42)), seat: 4, shared: false }, f.signal),
 		).toEqual({ refused: "DESKTOP_CONTROL_ENDED" });
+		expect(f.calls.filter((call) => call.method === "qorpera_machine_desktop_picture_check")).toHaveLength(3);
 	});
 
 	it("clears the selections after a pasted text that failed or was cut off too, and logs only a fixed word when the clear fails", async () => {
@@ -8522,7 +8512,10 @@ describe("the agent's home in the company folder (slice 3, 20260930754000)", () 
 		);
 		const health = await f.host.appHealth(authority, "my-shop", f.signal);
 		expect(health).toMatchObject({ slug: "my-shop", healthy: true, port: 3000, restarts: 1 });
-		expect(f.client.execInstance.mock.calls.at(-1)?.[2].slice(3)).toEqual(["app-health", "my-shop"]);
+		const lastHealthCommand = f.client.execInstance.mock.calls.at(-1)?.[2] ?? [];
+		expect(lastHealthCommand.slice(0, 2)).toEqual(["/bin/sh", "-c"]);
+		expect(lastHealthCommand[3]).toBe(authority.bootId);
+		expect(lastHealthCommand.slice(7)).toEqual(["app-health", "my-shop"]);
 
 		answering(
 			f,
@@ -8875,5 +8868,241 @@ describe("company machine host abort scoping, stream teardown, and pass pacing",
 		releaseOpen?.();
 		await passing;
 		expect(f.service.requests.filter((request) => request.op === "open")).toHaveLength(6);
+	});
+
+	it("enforces post-capture folder release, boot-ID fencing, and strict guest JSON validation across app supervision methods", async () => {
+		const f = await fixture({ folder: true });
+		expect(await f.host.pass(f.signal)).toEqual([
+			{ placementId: id(6), step: "start", state: "done", folder: "FOLDER_MOUNTED" },
+		]);
+		const authority = { machineId: id(2), placementId: id(6), bootId: f.boot, runId: id(31) };
+
+		let inheritCalls = 0;
+		const origCall = f.control.call.getMockImplementation()!;
+		f.control.call.mockImplementation(async (method, args) => {
+			if (method === "qorpera_folder_test_machine_inherit_reads") {
+				inheritCalls += 1;
+				if (inheritCalls === 2) {
+					throw new CodingControlRefused("unreadable", "qorpera.test-machine/unreadable");
+				}
+			}
+			return origCall(method, args);
+		});
+		answering(
+			f,
+			"app-logs",
+			JSON.stringify({
+				schema: "qorpera.machine-app-logs/v1",
+				slug: "my-shop",
+				lines: [{ ts: "2026-11-22T06:00:00.000Z", seq: 1, stream: "stdout", line: "SECRET_FROM_COMPANY_FOLDER" }],
+				totalMatched: 1,
+				truncated: false,
+				crashSummary: null,
+			}),
+		);
+		await expect(f.host.appLogs(authority, { slug: "my-shop" }, f.signal)).rejects.toThrow(
+			"COMPANY_MACHINE_FOLDER_HELD",
+		);
+		expect(inheritCalls).toBe(2);
+
+		const f2 = await fixture({ folder: true });
+		expect(await f2.host.pass(f2.signal)).toEqual([
+			{ placementId: id(6), step: "start", state: "done", folder: "FOLDER_MOUNTED" },
+		]);
+		const auth2 = { machineId: id(2), placementId: id(6), bootId: f2.boot, runId: id(31) };
+		await expect(f2.host.appHealth({ ...auth2, bootId: id(99) }, "my-shop", f2.signal)).rejects.toThrow(
+			"MACHINE_BOOT_CHANGED",
+		);
+		await expect(
+			f2.host.appHealth({ machineId: id(2), placementId: id(6), runId: id(31) }, "my-shop", f2.signal),
+		).rejects.toThrow("COMPANY_MACHINE_APP_INVALID");
+
+		const f3 = await fixture();
+		const auth3 = { machineId: id(2), placementId: id(6), bootId: f3.boot, runId: id(31) };
+		f3.reboot();
+		await expect(f3.host.appStop(auth3, "my-shop", f3.signal)).rejects.toThrow("LXD instance command failed");
+
+		const auth3Current = { machineId: id(2), placementId: id(6), bootId: f3.boot, runId: id(31) };
+		answering(f3, "app-health", "{not valid json");
+		await expect(f3.host.appHealth(auth3Current, "my-shop", f3.signal)).rejects.toThrow(
+			"COMPANY_MACHINE_APP_INVALID",
+		);
+
+		answering(
+			f3,
+			"app-logs",
+			JSON.stringify({
+				schema: "qorpera.machine-app-logs/v1",
+				slug: "my-shop",
+				lines: [{ ts: "2026-11-22T06:00:00.000Z", seq: 1, stream: "invalid", line: "bad" }],
+				totalMatched: 1,
+				truncated: false,
+				crashSummary: null,
+			}),
+		);
+		await expect(f3.host.appLogs(auth3Current, { slug: "my-shop" }, f3.signal)).rejects.toThrow(
+			"COMPANY_MACHINE_APP_INVALID",
+		);
+	});
+
+	it("closes superseded desktop streams when currentBoot is undefined or mismatched and clears placement state on stop and disappearance", async () => {
+		const created: Array<{ bootId: string; closed: boolean }> = [];
+		const f = await fixture({
+			desktopStreams: (spec, onEnded) => {
+				const bootId = spec.command[3] ?? "unknown";
+				const record = { bootId, closed: false };
+				created.push(record);
+				const desktop = {
+					ended: null as string | null,
+					close: () => {
+						desktop.ended = "stopping";
+						record.closed = true;
+						onEnded();
+					},
+					watch: async () => "closed",
+				};
+				return desktop;
+			},
+			desktopStartGapMs: 0,
+			nodeStartGapMs: 0,
+		});
+		Object.assign(f.client, { execInstancePipe: vi.fn() });
+		const ac = new AbortController();
+		expect(
+			await f.host.memberStream(
+				{ placementId: id(6), bootId: id(70), userId: id(11), generation: 1, epoch: null },
+				{ send: async () => {} },
+				ac.signal,
+			),
+		).toBe("closed");
+		expect(
+			await f.host.memberStream(
+				{ placementId: id(6), bootId: id(71), userId: id(11), generation: 1, epoch: null },
+				{ send: async () => {} },
+				ac.signal,
+			),
+		).toBe("closed");
+		expect(created).toEqual([
+			{ bootId: id(70), closed: true },
+			{ bootId: id(71), closed: false },
+		]);
+
+		expect(await f.host.pass(f.signal)).toEqual([{ placementId: id(6), step: "start", state: "done" }]);
+		f.running();
+		f.entry.stopDue = true;
+		expect(await f.host.pass(f.signal)).toEqual([{ placementId: id(6), step: "stop", state: "done" }]);
+		expect(created[1]?.closed).toBe(true);
+		expect(f.host.placementStateCounts().placements).toBe(0);
+
+		expect(
+			await f.host.memberStream(
+				{ placementId: id(6), bootId: f.boot, userId: id(11), generation: 2, epoch: null },
+				{ send: async () => {} },
+				ac.signal,
+			),
+		).toBe("closed");
+		expect(f.host.placementStateCounts().placements).toBe(1);
+		const origCall = f.control.call.getMockImplementation()!;
+		f.control.call.mockImplementation(async (method, args) => {
+			if (method === "qorpera_list_executor_machines") return [];
+			return origCall(method, args);
+		});
+		await f.host.pass(f.signal);
+		expect(created[2]?.closed).toBe(true);
+		expect(f.host.placementStateCounts()).toEqual({ placements: 0, endings: 0, endedAt: 0 });
+	});
+
+	it("folds steady-state prepare, refresh-lease, and observe into one heartbeat exec when supported and falls back when unsupported", async () => {
+		const f = await fixture();
+		let heartbeatSupported = true;
+		const customReplies = new Map<string, unknown>();
+		const origExec = f.client.execInstance.getMockImplementation()!;
+		const origRead = f.client.readInstanceFile.getMockImplementation()!;
+		f.client.execInstance.mockImplementation(async (project, name, asked) => {
+			const command = asked[0] === "/bin/sh" && asked[4] === "/usr/bin/node" ? asked.slice(4) : asked;
+			if (command[0] === "/usr/bin/node") {
+				const [nonce, action, ...args] = command.slice(2);
+				if (action === "prepare") {
+					await origExec(project, name, asked);
+					const raw = await origRead(project, name, `/run/qorpera-machine/replies/${nonce}.json`);
+					const parsed = JSON.parse(raw.content.toString("utf8")) as Record<string, unknown>;
+					parsed.heartbeat = true;
+					customReplies.set(nonce!, parsed);
+					return;
+				}
+				if (action === "heartbeat") {
+					if (!heartbeatSupported) {
+						customReplies.set(nonce!, {
+							schema: "qorpera.machine-guest-refusal/v1",
+							code: "INVALID_MACHINE_GUEST_ARGUMENTS",
+						});
+						return;
+					}
+					customReplies.set(nonce!, {
+						schema: "qorpera.machine-heartbeat/v1",
+						prepared: {
+							schema: "qorpera.machine-guest/v1",
+							machineId: args[0],
+							bootId: f.boot,
+							generation: Number(args[1]),
+							heartbeat: true,
+						},
+						lease: {
+							schema: "qorpera.machine-guest-lease-receipt/v1",
+							machineId: id(2),
+							bootId: f.boot,
+							validForMs: Number(args[2]),
+						},
+						observation: {
+							schema: "qorpera.machine-observation/v2",
+							machineId: id(2),
+							bootId: f.boot,
+							at: 2000,
+							cpuUsec: 0,
+							ioBytes: 0,
+							ended: [],
+						},
+					});
+					return;
+				}
+			}
+			return origExec(project, name, asked);
+		});
+		f.client.readInstanceFile.mockImplementation(async (project, name, path) => {
+			const nonce = /\/replies\/([0-9a-f-]{36})\.json$/.exec(path)?.[1];
+			if (nonce && customReplies.has(nonce)) {
+				return {
+					content: Buffer.from(JSON.stringify(customReplies.get(nonce))),
+					uid: 0,
+					gid: 0,
+					mode: 0o600,
+				};
+			}
+			return origRead(project, name, path);
+		});
+
+		expect(await f.host.pass(f.signal)).toEqual([{ placementId: id(6), step: "start", state: "done" }]);
+		f.running();
+		f.client.execInstance.mockClear();
+		expect(await f.host.pass(f.signal)).toEqual([{ placementId: id(6), step: "commands", state: "done" }]);
+		expect(f.client.execInstance.mock.calls.map((call) => call[2][3])).toEqual(["heartbeat"]);
+
+		heartbeatSupported = false;
+		f.client.execInstance.mockClear();
+		expect(await f.host.pass(f.signal)).toEqual([{ placementId: id(6), step: "commands", state: "done" }]);
+		expect(f.client.execInstance.mock.calls.map((call) => call[2][3])).toEqual([
+			"heartbeat",
+			"prepare",
+			"refresh-lease",
+			"observe",
+		]);
+
+		f.client.execInstance.mockClear();
+		expect(await f.host.pass(f.signal)).toEqual([{ placementId: id(6), step: "commands", state: "done" }]);
+		expect(f.client.execInstance.mock.calls.map((call) => call[2][3])).toEqual([
+			"prepare",
+			"refresh-lease",
+			"observe",
+		]);
 	});
 });

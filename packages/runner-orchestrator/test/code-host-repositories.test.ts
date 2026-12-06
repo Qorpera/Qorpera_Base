@@ -26,6 +26,7 @@ import {
 	type CodeHostJob,
 	CodeHostJobFailure,
 	CodeHostRefusal,
+	type CodeHostShell,
 	CodeWorktreeNamesRefused,
 	exportCodeBranch,
 	landCodeBranch,
@@ -100,6 +101,28 @@ afterEach(async () => {
 const COMPANY = "11111111-1111-4111-8111-111111111111";
 const ENVIRONMENT = "33333333-3333-4333-8333-333333333333";
 const GIT = "/usr/bin/git";
+function compatShell(log: CodeHostCommand[]): CodeHostShell {
+	const base = localShell(log);
+	if (process.platform !== "darwin") return base;
+	return {
+		run(command, signal) {
+			let argv = [...command.argv];
+			if (argv[0] === "/usr/bin/mkdir") argv[0] = "/bin/mkdir";
+			else if (argv[0] === "/usr/bin/rm") argv[0] = "/bin/rm";
+			else if (argv[0] === "/usr/bin/cat") argv[0] = "/bin/cat";
+			else if (argv[0] === "/bin/sh" && argv[1] === "-c" && typeof argv[2] === "string") {
+				argv[2] = argv[2]
+					.replaceAll("mv -fT -- ", "mv -f -- ")
+					.replaceAll("sha256sum <", "shasum -a 256 <")
+					.replaceAll("/usr/bin/head", "head");
+			}
+			if (argv[0] === GIT || argv[0]?.endsWith("/git")) {
+				argv = argv.filter((arg) => arg !== "--ref-format=files");
+			}
+			return base.run({ ...command, argv }, signal);
+		},
+	};
+}
 const TOKEN = "github_pat_fixture_token_1234567890";
 const GITHUB = "https://github.com/qorpera/example.git";
 const REPOSITORY: CloudCodingRepository = { host: "github.com", owner: "qorpera", name: "example", baseBranch: "main" };
@@ -222,7 +245,7 @@ async function fixture() {
 	/** What the next job's save fails with, once its steps are done. */
 	let saveFailure: Error | undefined;
 	const commands: CodeHostCommand[] = [];
-	const shell = localShell(commands);
+	const shell = compatShell(commands);
 	const unused = async (): Promise<never> => {
 		throw new Error("CODE_HOST_GC_UNUSED");
 	};
@@ -338,7 +361,7 @@ describe("CodeHostRepositories", () => {
 		const head = await f.commit(f.tree, "more.js");
 		// Care's jobs, as its loop runs them: on the company's code host, between the session's turns.
 		const care: CodeHostJob = {
-			shell: localShell([]),
+			shell: compatShell([]),
 			layout: { companyRoot: f.companyRoot, scratchRoot: join(f.root, "scratch"), git: GIT },
 			signal: signal(),
 		};
@@ -3156,7 +3179,7 @@ describe("per-repository landing queue and inline record batching", () => {
 		const f = await fixture();
 		const repo: CloudCodingRepository = { host: "qorpera", owner: "qorpera", name: "example", baseBranch: "main" };
 		const commands: CodeHostCommand[] = [];
-		const shell = localShell(commands);
+		const shell = compatShell(commands);
 		const unused = async (): Promise<never> => {
 			throw new Error("CODE_HOST_GC_UNUSED");
 		};
@@ -3277,7 +3300,7 @@ describe("per-repository landing queue and inline record batching", () => {
 		resetMocks();
 		const f = await fixture();
 		const repo: CloudCodingRepository = { host: "qorpera", owner: "qorpera", name: "example", baseBranch: "main" };
-		const shell = localShell([]);
+		const shell = compatShell([]);
 		const unused = async (): Promise<never> => {
 			throw new Error("CODE_HOST_GC_UNUSED");
 		};
@@ -3528,5 +3551,49 @@ describe("per-repository landing queue and inline record batching", () => {
 		});
 		expect((await f.repositories.verifyStaged(gatedSession, optOutHead, signal())).headSha).toBe(optOutHead);
 		expect(runChecks.mock.calls.length).toBe(callsBeforeOptOut + 1);
+	});
+
+	it("runs checksSwitch and assertAuthorized concurrently across speculative batch members", async () => {
+		resetMocks();
+		const f = await fixture();
+		const repositories = new CodeHostRepositories(f.jobs, { batchCoalesceMs: 10 });
+		const repo: CloudCodingRepository = { host: "qorpera", owner: "qorpera", name: "example", baseBranch: "main" };
+		const checksBase = await startCheckedRepo(f, repo, repositories);
+
+		let inFlightSwitch = 0;
+		let peakSwitch = 0;
+		let inFlightAuth = 0;
+		let peakAuth = 0;
+		const sessions: { session: CodingFolderRepositorySession; head: string }[] = [];
+		for (let i = 0; i < 4; i += 1) {
+			const worker = await makeWorkerSession(f, repo, checksBase, repositories, {
+				checksSwitch: async () => {
+					inFlightSwitch += 1;
+					peakSwitch = Math.max(peakSwitch, inFlightSwitch);
+					await new Promise((resolve) => setTimeout(resolve, 25));
+					inFlightSwitch -= 1;
+					return { checks: true, site: false };
+				},
+				runChecks: async () => PASSED_RUN,
+			});
+			const baseAuth = worker.session.assertAuthorized;
+			const wrappedSession: CodingFolderRepositorySession = {
+				...worker.session,
+				assertAuthorized: async (sig) => {
+					inFlightAuth += 1;
+					peakAuth = Math.max(peakAuth, inFlightAuth);
+					await new Promise((resolve) => setTimeout(resolve, 25));
+					inFlightAuth -= 1;
+					await baseAuth(sig);
+				},
+			};
+			const head = await f.commit(worker.tree, `parallel-${i}.js`);
+			sessions.push({ session: wrappedSession, head });
+		}
+
+		const landed = await Promise.all(sessions.map(({ session, head }) => repositories.land(session, head, signal())));
+		expect(landed).toHaveLength(4);
+		expect(peakSwitch).toBeGreaterThanOrEqual(3);
+		expect(peakAuth).toBe(4);
 	});
 });

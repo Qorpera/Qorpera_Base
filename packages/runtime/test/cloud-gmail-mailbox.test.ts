@@ -1132,3 +1132,20 @@ it("chunks Gmail history label changes at 200 entries per RPC call", async () =>
 	expect(chunkSizes).toEqual([200, 50]);
 	keyring.close();
 });
+
+it("reuses one decrypted OAuth session and profile across read, sends, and actions in a single pass", async () => {
+	const gmail = new FakeGmail(3);
+	const f = fixture({
+		claims: [claim()],
+		gmail,
+		sends: [
+			send(),
+			send({ mailId: "66666666-6666-4666-8666-666666666667", leaseId: "77777777-7777-4777-8777-777777777778" }),
+		],
+	});
+	const outcome = await f.mailboxes.pass(signal);
+	expect(outcome.messages).toBe(3);
+	expect(outcome.sent).toBe(2);
+	expect(gmail.calls.filter((call) => call === "POST /token")).toHaveLength(1);
+	expect(gmail.calls.filter((call) => call === "GET /gmail/v1/users/me/profile")).toHaveLength(1);
+});

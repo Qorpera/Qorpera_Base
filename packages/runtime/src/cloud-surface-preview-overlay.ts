@@ -11,10 +11,12 @@ import {
 } from "@qorpera/contracts";
 import { CloudCompanyPathNotText } from "./cloud-company-path-gateway.ts";
 import type { SurfaceFolderTextReader } from "./cloud-surface-session-runner.ts";
+import { runBoundedConcurrency } from "./cloud-surface-shared.ts";
 
 const MAX_OVERLAY_BASE_FILES = 48;
 const MAX_OVERLAY_BASE_FILE_BYTES = 128 * 1024;
 const MAX_OVERLAY_BASE_TOTAL_CHARS = 512_000;
+const OVERLAY_BASE_READ_CONCURRENCY = 8;
 
 export interface SurfacePreviewBaseChange {
 	readonly changeId: string;
@@ -351,10 +353,23 @@ function collectTouchedPaths(
 	folderRoot: string,
 	changes: readonly StudioPatchChange[],
 	reconciliations: readonly StudioPreviewReconciliation[],
-): { readonly paths: readonly string[]; readonly deletedPaths: ReadonlySet<string> } {
+): {
+	readonly paths: readonly string[];
+	readonly deletedPaths: ReadonlySet<string>;
+	readonly baseRequiredKeys: ReadonlySet<string>;
+} {
 	const byKey = new Map<string, string>();
 	const deletedPaths = new Set<string>();
-	const visitOps = (ops: readonly StudioPatchOp[]) => {
+	const changeCountByKey = new Map<string, number>();
+	const baseRequiredKeys = new Set<string>();
+
+	const visitOps = (
+		ops: readonly StudioPatchOp[],
+		isChange: boolean,
+		baseFiles?: Readonly<Record<string, string | null>> | null,
+	) => {
+		const seenInThisChange = new Set<string>();
+		const writtenWholeBeforeMerge = new Set<string>();
 		for (const op of ops) {
 			let resolved: string;
 			try {
@@ -364,14 +379,52 @@ function collectTouchedPaths(
 			}
 			const key = folderKey(resolved);
 			if (!byKey.has(key)) byKey.set(key, resolved);
-			if (op.op === "delete") deletedPaths.add(key);
+			if (op.op === "delete") {
+				deletedPaths.add(key);
+				writtenWholeBeforeMerge.add(key);
+			} else if (op.op === "write_text" || op.op === "write_file") {
+				writtenWholeBeforeMerge.add(key);
+			} else if (op.op === "merge_json" && !writtenWholeBeforeMerge.has(key)) {
+				baseRequiredKeys.add(key);
+			}
+			if (
+				baseFiles &&
+				(op.op === "write_text" || op.op === "delete") &&
+				(Object.hasOwn(baseFiles, resolved) || Object.hasOwn(baseFiles, op.path))
+			) {
+				baseRequiredKeys.add(key);
+			}
+			if (isChange && !seenInThisChange.has(key)) {
+				seenInThisChange.add(key);
+				const nextCount = (changeCountByKey.get(key) ?? 0) + 1;
+				changeCountByKey.set(key, nextCount);
+				if (nextCount > 1) baseRequiredKeys.add(key);
+			}
 		}
 	};
-	for (const change of changes) visitOps(change.ops);
+	for (const change of changes) visitOps(change.ops, true, change.baseFiles);
 	for (const rec of reconciliations) {
-		if (rec.status === "ready" && rec.patchManifest) visitOps(rec.patchManifest);
+		if (rec.status === "ready" && rec.patchManifest) visitOps(rec.patchManifest, false, null);
 	}
-	return { paths: [...byKey.values()], deletedPaths };
+	return { paths: [...byKey.values()], deletedPaths, baseRequiredKeys };
+}
+
+function awaitWithCallerSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+	if (signal.aborted) return Promise.reject(signal.reason);
+	return new Promise<T>((resolve, reject) => {
+		const onAbort = () => reject(signal.reason);
+		signal.addEventListener("abort", onAbort, { once: true });
+		promise.then(
+			(value) => {
+				signal.removeEventListener("abort", onAbort);
+				resolve(value);
+			},
+			(error) => {
+				signal.removeEventListener("abort", onAbort);
+				reject(error);
+			},
+		);
+	});
 }
 
 export function createSurfaceFolderPreviewOverlay(options: {
@@ -418,7 +471,11 @@ export function createSurfaceFolderPreviewOverlay(options: {
 	const reconciliations = options.previewReconciliations ?? [];
 	const rootKey = folderKey(normalizedRoot);
 	const rootPrefix = `${rootKey}/`;
-	const { paths: touchedPaths, deletedPaths } = collectTouchedPaths(normalizedRoot, patchChanges, reconciliations);
+	const {
+		paths: touchedPaths,
+		deletedPaths,
+		baseRequiredKeys,
+	} = collectTouchedPaths(normalizedRoot, patchChanges, reconciliations);
 	if (touchedPaths.length === 0) return null;
 
 	type BaseReadOutcome =
@@ -427,154 +484,183 @@ export function createSurfaceFolderPreviewOverlay(options: {
 		| { readonly kind: "unreadable"; readonly fullPath: string };
 
 	let snapshotPromise: Promise<OverlaySnapshot> | null = null;
-	const loadSnapshot = (signal: AbortSignal): Promise<OverlaySnapshot> => {
-		if (snapshotPromise) return snapshotPromise;
-		const promise = (async (): Promise<OverlaySnapshot> => {
-			if (hasTruncatedPaths) {
-				return {
-					status: "truncated",
-					entries: new Map(),
-					virtualFolders: new Map(),
-					skippedPaths: [],
-				};
-			}
-			const liveBaseFiles: Record<string, string> = {};
-			const unreadableByKey = new Map<string, string>(truncatedByKey);
-			let totalChars = 0;
-			const toRead = touchedPaths.slice(0, MAX_OVERLAY_BASE_FILES);
-			for (const overflowPath of touchedPaths.slice(MAX_OVERLAY_BASE_FILES)) {
-				const key = folderKey(overflowPath);
-				if (!unreadableByKey.has(key)) unreadableByKey.set(key, overflowPath);
-			}
-			const reads: BaseReadOutcome[] = await Promise.all(
-				toRead.map(async (fullPath): Promise<BaseReadOutcome> => {
+	let snapshotAbort: AbortController | null = null;
+	let activeWaiters = 0;
+
+	const loadSnapshot = (callerSignal: AbortSignal): Promise<OverlaySnapshot> => {
+		if (callerSignal.aborted) return Promise.reject(callerSignal.reason);
+		if (!snapshotPromise) {
+			const fetchAbort = new AbortController();
+			const fetchSignal = fetchAbort.signal;
+			const promise = (async (): Promise<OverlaySnapshot> => {
+				if (hasTruncatedPaths) {
+					return {
+						status: "truncated",
+						entries: new Map(),
+						virtualFolders: new Map(),
+						skippedPaths: [],
+					};
+				}
+				const liveBaseFiles: Record<string, string> = {};
+				const unreadableByKey = new Map<string, string>(truncatedByKey);
+				let totalChars = 0;
+				const pathsNeedingBase = touchedPaths.filter((fullPath) => baseRequiredKeys.has(folderKey(fullPath)));
+				const toRead = pathsNeedingBase.slice(0, MAX_OVERLAY_BASE_FILES);
+				for (const overflowPath of pathsNeedingBase.slice(MAX_OVERLAY_BASE_FILES)) {
+					const key = folderKey(overflowPath);
+					if (!unreadableByKey.has(key)) unreadableByKey.set(key, overflowPath);
+				}
+				const reads: BaseReadOutcome[] = new Array(toRead.length);
+				await runBoundedConcurrency(toRead, OVERLAY_BASE_READ_CONCURRENCY, fetchSignal, async (fullPath, index) => {
 					if (unreadableByKey.has(folderKey(fullPath))) {
-						return { kind: "unreadable", fullPath };
+						reads[index] = { kind: "unreadable", fullPath };
+						return;
 					}
 					try {
-						const found = await options.liveReader.readText(fullPath, MAX_OVERLAY_BASE_FILE_BYTES, signal);
-						if (found === null) return { kind: "missing", fullPath };
-						if (found === undefined) return { kind: "unreadable", fullPath };
+						const found = await options.liveReader.readText(fullPath, MAX_OVERLAY_BASE_FILE_BYTES, fetchSignal);
+						if (found === null) {
+							reads[index] = { kind: "missing", fullPath };
+							return;
+						}
+						if (found === undefined) {
+							reads[index] = { kind: "unreadable", fullPath };
+							return;
+						}
 						const text = typeof found === "string" ? found : found.text;
-						return { kind: "text", fullPath, text };
+						reads[index] = { kind: "text", fullPath, text };
 					} catch (error) {
-						if (signal.aborted || (error instanceof Error && error.name === "AbortError")) throw error;
-						return { kind: "unreadable", fullPath };
+						if (fetchSignal.aborted || (error instanceof Error && error.name === "AbortError")) throw error;
+						reads[index] = { kind: "unreadable", fullPath };
 					}
-				}),
-			);
-			for (const item of reads) {
-				if (item.kind === "unreadable") {
-					const key = folderKey(item.fullPath);
-					if (!unreadableByKey.has(key)) unreadableByKey.set(key, item.fullPath);
-					continue;
-				}
-				if (item.kind === "missing") continue;
-				if (totalChars + item.text.length > MAX_OVERLAY_BASE_TOTAL_CHARS) {
-					const key = folderKey(item.fullPath);
-					if (!unreadableByKey.has(key)) unreadableByKey.set(key, item.fullPath);
-					continue;
-				}
-				liveBaseFiles[item.fullPath] = item.text;
-				totalChars += item.text.length;
-			}
-
-			const skippedPaths = [...unreadableByKey.values()].sort();
-			const isUnreadableOpPath = (rawPath: string): boolean => {
-				try {
-					return unreadableByKey.has(folderKey(resolveStudioFolderPath(normalizedRoot, rawPath)));
-				} catch {
-					return false;
-				}
-			};
-			// WHY: Exclude unread or over-cap paths before composing so merge_json never fabricates partial files from an empty base.
-			const filteredPatchChanges =
-				unreadableByKey.size === 0
-					? patchChanges
-					: patchChanges
-							.map((change) => ({
-								...change,
-								ops: change.ops.filter((op) => !isUnreadableOpPath(op.path)),
-							}))
-							.filter((change) => change.ops.length > 0);
-			const filteredReconciliations =
-				unreadableByKey.size === 0
-					? reconciliations
-					: reconciliations.map((rec) => ({
-							...rec,
-							patchManifest: rec.patchManifest?.filter((op) => !isUnreadableOpPath(op.path)) ?? null,
-							...(rec.conflictPaths
-								? { conflictPaths: rec.conflictPaths.filter((path) => !isUnreadableOpPath(path)) }
-								: {}),
-						}));
-
-			const composed = composeStudioPreview(
-				liveBaseFiles,
-				filteredPatchChanges,
-				normalizedRoot,
-				{},
-				{ reconciliations: filteredReconciliations },
-			);
-			if (composed.status !== "ready") {
-				return {
-					status: "conflicted",
-					entries: new Map(),
-					virtualFolders: new Map(),
-					skippedPaths,
-				};
-			}
-
-			const entries = new Map<string, CloudFolderPreviewOverlayLookup>();
-			const virtualFolders = new Map<string, string>();
-			const registerAncestors = (fullPath: string) => {
-				const parts = fullPath.split("/");
-				for (let i = 1; i < parts.length; i += 1) {
-					const dir = parts.slice(0, i).join("/");
-					const dirKey = folderKey(dir);
-					if (!virtualFolders.has(dirKey)) virtualFolders.set(dirKey, dir);
-				}
-			};
-
-			const composedByKey = new Map<string, { readonly path: string; readonly content: string }>();
-			for (const [path, content] of Object.entries(composed.files)) {
-				composedByKey.set(folderKey(path), { path, content });
-			}
-			const composedBinaryKeys = new Set<string>(Object.keys(composed.binaries).map((path) => folderKey(path)));
-			const liveByKey = new Map<string, string>();
-			for (const [path, content] of Object.entries(liveBaseFiles)) {
-				liveByKey.set(folderKey(path), content);
-			}
-
-			for (const path of touchedPaths) {
-				const key = folderKey(path);
-				if (unreadableByKey.has(key)) continue;
-				const next = composedByKey.get(key);
-				const hadLive = liveByKey.has(key);
-				if (!next) {
-					if (composedBinaryKeys.has(key)) continue;
-					if (hadLive || deletedPaths.has(key)) {
-						entries.set(key, { kind: "deleted", path });
-					}
-					continue;
-				}
-				const bytes = Buffer.from(next.content, "utf8");
-				const sha256 = createHash("sha256").update(bytes).digest("hex");
-				entries.set(key, {
-					kind: "file",
-					path: next.path,
-					content: next.content,
-					bytes,
-					sha256,
 				});
-				registerAncestors(next.path);
+				for (const item of reads) {
+					if (!item || item.kind === "missing") continue;
+					if (item.kind === "unreadable") {
+						const key = folderKey(item.fullPath);
+						if (!unreadableByKey.has(key)) unreadableByKey.set(key, item.fullPath);
+						continue;
+					}
+					if (totalChars + item.text.length > MAX_OVERLAY_BASE_TOTAL_CHARS) {
+						const key = folderKey(item.fullPath);
+						if (!unreadableByKey.has(key)) unreadableByKey.set(key, item.fullPath);
+						continue;
+					}
+					liveBaseFiles[item.fullPath] = item.text;
+					totalChars += item.text.length;
+				}
+
+				const skippedPaths = [...unreadableByKey.values()].sort();
+				const isUnreadableOpPath = (rawPath: string): boolean => {
+					try {
+						return unreadableByKey.has(folderKey(resolveStudioFolderPath(normalizedRoot, rawPath)));
+					} catch {
+						return false;
+					}
+				};
+				// WHY: Exclude unread or over-cap paths before composing so merge_json never fabricates partial files from an empty base.
+				const filteredPatchChanges =
+					unreadableByKey.size === 0
+						? patchChanges
+						: patchChanges
+								.map((change) => ({
+									...change,
+									ops: change.ops.filter((op) => !isUnreadableOpPath(op.path)),
+								}))
+								.filter((change) => change.ops.length > 0);
+				const filteredReconciliations =
+					unreadableByKey.size === 0
+						? reconciliations
+						: reconciliations.map((rec) => ({
+								...rec,
+								patchManifest: rec.patchManifest?.filter((op) => !isUnreadableOpPath(op.path)) ?? null,
+								...(rec.conflictPaths
+									? { conflictPaths: rec.conflictPaths.filter((path) => !isUnreadableOpPath(path)) }
+									: {}),
+							}));
+
+				const composed = composeStudioPreview(
+					liveBaseFiles,
+					filteredPatchChanges,
+					normalizedRoot,
+					{},
+					{ reconciliations: filteredReconciliations },
+				);
+				if (composed.status !== "ready") {
+					return {
+						status: "conflicted",
+						entries: new Map(),
+						virtualFolders: new Map(),
+						skippedPaths,
+					};
+				}
+
+				const entries = new Map<string, CloudFolderPreviewOverlayLookup>();
+				const virtualFolders = new Map<string, string>();
+				const registerAncestors = (fullPath: string) => {
+					const parts = fullPath.split("/");
+					for (let i = 1; i < parts.length; i += 1) {
+						const dir = parts.slice(0, i).join("/");
+						const dirKey = folderKey(dir);
+						if (!virtualFolders.has(dirKey)) virtualFolders.set(dirKey, dir);
+					}
+				};
+
+				const composedByKey = new Map<string, { readonly path: string; readonly content: string }>();
+				for (const [path, content] of Object.entries(composed.files)) {
+					composedByKey.set(folderKey(path), { path, content });
+				}
+				const composedBinaryKeys = new Set<string>(Object.keys(composed.binaries).map((path) => folderKey(path)));
+				const liveByKey = new Map<string, string>();
+				for (const [path, content] of Object.entries(liveBaseFiles)) {
+					liveByKey.set(folderKey(path), content);
+				}
+
+				for (const path of touchedPaths) {
+					const key = folderKey(path);
+					if (unreadableByKey.has(key)) continue;
+					const next = composedByKey.get(key);
+					const hadLive = liveByKey.has(key);
+					if (!next) {
+						if (composedBinaryKeys.has(key)) continue;
+						if (hadLive || deletedPaths.has(key)) {
+							entries.set(key, { kind: "deleted", path });
+						}
+						continue;
+					}
+					const bytes = Buffer.from(next.content, "utf8");
+					const sha256 = createHash("sha256").update(bytes).digest("hex");
+					entries.set(key, {
+						kind: "file",
+						path: next.path,
+						content: next.content,
+						bytes,
+						sha256,
+					});
+					registerAncestors(next.path);
+				}
+				return { status: "ready", entries, virtualFolders, skippedPaths };
+			})();
+			snapshotPromise = promise;
+			snapshotAbort = fetchAbort;
+			void promise.then(
+				() => {
+					if (snapshotAbort === fetchAbort) snapshotAbort = null;
+				},
+				() => {
+					if (snapshotPromise === promise) snapshotPromise = null;
+					if (snapshotAbort === fetchAbort) snapshotAbort = null;
+				},
+			);
+		}
+		const currentPromise = snapshotPromise;
+		const currentAbort = snapshotAbort;
+		activeWaiters += 1;
+		return awaitWithCallerSignal(currentPromise, callerSignal).finally(() => {
+			activeWaiters = Math.max(0, activeWaiters - 1);
+			if (activeWaiters === 0 && currentAbort && snapshotAbort === currentAbort && !currentAbort.signal.aborted) {
+				currentAbort.abort(callerSignal.reason);
 			}
-			return { status: "ready", entries, virtualFolders, skippedPaths };
-		})();
-		snapshotPromise = promise;
-		void promise.catch(() => {
-			if (snapshotPromise === promise) snapshotPromise = null;
 		});
-		return promise;
 	};
 
 	const isUnderRoot = (companyPath: string): boolean => {

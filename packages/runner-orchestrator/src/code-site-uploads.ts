@@ -1,7 +1,8 @@
 import { type CloudCodingRepository, isUuid, parseCloudCodingRepository } from "@qorpera/contracts";
 import { withAbortScope } from "./abort-scope.ts";
 import { type CodeChangeRecordsOptions, codeChangeErrorCode } from "./code-change-records.ts";
-import { type CodeHostJob, CodeHostJobFailure } from "./code-host-jobs.ts";
+import { type CodeHostJob, CodeHostJobFailure, SHA } from "./code-host-jobs.ts";
+import type { CodeSiteTreeFile, readCodeSiteTree } from "./code-host-sites.ts";
 import type { CodeHostJobs } from "./code-host-views.ts";
 import { CodingControlBusy } from "./coding-executor.ts";
 import {
@@ -10,30 +11,6 @@ import {
 	type NativeEdgeHostingConfig,
 	parseNativeCodeSiteSpec,
 } from "./native-webapp-deploy.ts";
-
-/** The upload of a repository's site (own code storage, step 4, part U; STEP4-RELEASES-PLAN.md 8.5 as STEP4-BUILD.md
- * section 1 replaced it). A landing whose checks passed keeps the site its checks built as a git tree in the
- * repository's storage, and its row names the tree. This pass takes each site the kernel says is due, reads its tree
- * in a code host job that yields to a turn's, and uploads it into the site tables as a version a member can put live
- * on What's new:
- *
- *   begin     the site (made at the first upload) and the version for the tree, with the manifest, the count, the bytes
- *   list      the files, in pages; left out when the version is listed already (an upload that stopped half way)
- *   missing   the files with no bytes yet, in pages: the kernel copies a file another version of the site has
- *   put       their bytes, in parts: small files share a call, a larger one is cut
- *   finish    the version is ready
- *
- * No request is over 120 KiB and no answer near 256 KiB, the executor's control's bounds. A refusal is an answer of its
- * own (a raised error reaches the pass only as CODING_CONTROL_UNCONFIRMED). Whatever stops a site, a refusal, a call
- * that did not answer or a job that failed, is told to the kernel with `qorpera_code_site_failed` and its code: the
- * kernel counts it, waits longer before it names the site again, and stops trying a change after five. The pass then
- * goes on to the next site. A job that gave way to a turn's failed nothing: the next pass reads the tree again.
- *
- * A site Qorpera took down (own code storage step 5.1; the review of #1774, round 3) is a plain stop: any step's refusal
- * `SITE_TAKEN_DOWN` (begin, list, put or finish) ends the site's upload where it is, logged (`code-site`, step
- * `taken-down`), and nothing is told: the kernel's due list leaves such a site out until Qorpera restores it, so the
- * pass asks nothing more of it meanwhile, and no try is counted against the change (it is not given up). Restored, the
- * site is due again and the next pass goes on with the same version where this one stopped. */
 
 export const CODE_SITE_RPCS = [
 	"qorpera_code_sites_due",
@@ -45,57 +22,32 @@ export const CODE_SITE_RPCS = [
 	"qorpera_code_site_failed",
 ] as const;
 
-/** The most a request of the pass is as JSON: the control refuses one over 128 KiB. */
 export const CODE_SITE_REQUEST_BYTES = 120 * 1024;
-/** The most file bytes one put carries, before base64: its base64 and the parts' paths stay within a request. A file
- * larger than this is cut into parts of this size, numbered from 0 (a site's largest file, 10 MiB, into 117). */
 export const CODE_SITE_PART_BYTES = 88 * 1024;
-/** The most parts one put carries (the kernel's bound; a site's 500 files never need more). */
 export const CODE_SITE_PUT_PARTS = 500;
 export const CODE_SITE_PUT_CONCURRENCY = 8;
 const CODE_SITE_MAX_PUT_CONCURRENCY = 16;
-/** The most files one call lists, and the most its request is as JSON. */
 export const CODE_SITE_LIST_FILES = 150;
 export const CODE_SITE_LIST_BYTES = 100 * 1024;
-/** The most paths one `missing` names: a hundred of a site path's 512 bytes are an answer of about 60 KiB. */
 export const CODE_SITE_MISSING_PATHS = 100;
 
 const CALL_MS = 30_000;
 const SHA256 = /^[0-9a-f]{64}$/;
-/** A code the kernel keeps as the repository's site problem. */
 const PROBLEM = /^[A-Z0-9_:]{1,120}$/;
 const YIELDED = "CODE_HOST_JOB_YIELDED";
-/** A call that did not answer, or answered what the pass cannot read. */
 const UPLOAD_FAILED = "SITE_UPLOAD_FAILED";
-/** A kernel that was busy (a lock it waited for, a statement out of time) wrote nothing and is no failure of the site:
- * the next pass tries again. Only a site whose call is busy this many passes in a row is told as a call that did not
- * answer, so a put that can never finish in time is backed off and given up like any other failure. */
 const BUSY_PASSES = 3;
-/** A step's refusal for a site Qorpera took down: a plain stop, not a failure (the header says why). */
 const TAKEN_DOWN = "SITE_TAKEN_DOWN";
-/** A read that failed without a code of its own. */
 const READ_FAILED = "CODE_HOST_SITE_READ_FAILED";
 const STATES = ["ready", "live", "kept"] as const;
 type Done = (typeof STATES)[number];
 
-// STAND-IN for part B (`code-host-sites.ts`, STEP4-RELEASES-PLAN.md 8.2) until it is merged. `readCodeSiteTree`
-// answers files of this shape (its `CodeSiteTreeFile`) and the manifest over them; once B is in, `read` is
-// `typeof readCodeSiteTree` and these two go.
-/** One file of a site's tree as the code host read it: its path in the site, its bytes and their SHA-256. */
-export interface CodeSiteUploadFile {
-	readonly path: string;
-	readonly bytes: number;
-	readonly sha256: string;
-	readonly content: Uint8Array;
-}
-/** Reads one site tree of a repository kept in Qorpera, in a code host job: every file, and the manifest (lines `path
- * TAB sha256 TAB bytes` in C order joined by LF, then SHA-256, as `publish_site` makes it). */
+export type CodeSiteUploadFile = CodeSiteTreeFile;
 export type CodeSiteTreeRead = (
 	job: CodeHostJob,
-	value: { repository: CloudCodingRepository; tree: string },
-) => Promise<{ files: readonly CodeSiteUploadFile[]; manifestSha256: string }>;
+	value: Parameters<typeof readCodeSiteTree>[1],
+) => Promise<{ files: readonly CodeSiteTreeFile[]; manifestSha256: string }>;
 
-/** A repository kept in Qorpera whose site is due. */
 export interface CodeSiteTarget {
 	companyId: string;
 	environmentId: string;
@@ -105,7 +57,12 @@ export interface CodeSiteTarget {
 
 export type CodeSiteSourceExport = (
 	job: CodeHostJob,
-	value: { repository: CloudCodingRepository; tree: string; kind?: "static" | "server" | "hybrid" },
+	value: {
+		repository: CloudCodingRepository;
+		tree: string;
+		kind?: "static" | "server" | "hybrid";
+		useTreeDirectly?: boolean;
+	},
 ) => Promise<{ sourceDir: string; cleanup?: () => Promise<void> }>;
 
 export interface CodeSiteUploadsOptions {
@@ -126,10 +83,10 @@ export interface CodeSiteUploadsOptions {
 interface Due {
 	target: CodeSiteTarget;
 	change: number;
+	mainSha?: string;
 	site: NativeCodeSiteSpec | null;
 }
 
-/** What stopped a site: the step, the code the kernel is told, and what the log shows of why. */
 class SiteStopped extends Error {
 	readonly step: string;
 	readonly code: string;
@@ -141,7 +98,6 @@ class SiteStopped extends Error {
 		this.path = path;
 	}
 }
-/** The kernel says this executor does not hold the company any more: nothing is told, and nothing asked again. */
 class SiteLost extends Error {
 	readonly step: string;
 	constructor(step: string) {
@@ -155,7 +111,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 const whole = (value: unknown, least = 0): value is number => Number.isSafeInteger(value) && (value as number) >= least;
 const jsonBytes = (value: unknown): number => Buffer.byteLength(JSON.stringify(value));
-/** C order: the database's (collate "C"), byte by byte in UTF-8. */
 const cOrder = (a: string, b: string): number => Buffer.compare(Buffer.from(a), Buffer.from(b));
 
 export class CodeSiteUploads {
@@ -172,7 +127,6 @@ export class CodeSiteUploads {
 	readonly #serialize: (<T>(repoKey: string, fn: () => Promise<T>) => Promise<T>) | undefined;
 	readonly #shouldSkipNative: ((changeKey: string) => boolean) | undefined;
 	readonly #busy = new Map<string, number>();
-	/** A wake that came while nothing waited: the next wait ends at once. */
 	#woken = false;
 	readonly #waiting = new Set<() => void>();
 
@@ -197,12 +151,11 @@ export class CodeSiteUploads {
 		this.#owner = options.owner;
 		this.#machineIdSha256 = options.machineIdSha256;
 		const report = options.report;
-		// The log must never change what happens: a reporter that throws is not heard.
 		this.#report = (event) => {
 			try {
 				report?.(event);
 			} catch {
-				/* not heard */
+				undefined;
 			}
 		};
 		this.#limit = limit;
@@ -213,14 +166,11 @@ export class CodeSiteUploads {
 		this.#shouldSkipNative = options.shouldSkipNative;
 	}
 
-	/** A landing kept a site: the wait between passes ends now, or the next one does not begin. */
 	wake(): void {
 		this.#woken = true;
 		for (const end of [...this.#waiting]) end();
 	}
 
-	/** The wait between passes: `ms`, or until a wake, or until `signal` aborts. It never rejects. A wake that came
-	 * since the last wait ended ends this one at once. */
 	wait(ms: number, signal: AbortSignal): Promise<void> {
 		return new Promise<void>((resolve) => {
 			if (this.#woken || signal.aborted) {
@@ -241,12 +191,8 @@ export class CodeSiteUploads {
 		});
 	}
 
-	/** One pass: each due site in turn. It never throws, for one site nor for a kernel that does not answer: those are
-	 * reported (`code-site-error`). `uploaded` counts the sites whose version is ready (or was), `failed` those the kernel
-	 * was told of, or that it says are not this executor's. One whose job gave way to a turn's is in neither. */
 	async pass(signal: AbortSignal): Promise<{ uploaded: number; failed: number }> {
 		const counts = { uploaded: 0, failed: 0 };
-		// The pass's signal may live as long as the process: it is handed to no `AbortSignal.any` (abort-scope.ts).
 		await withAbortScope(signal, async (scoped) => {
 			let due: Due[];
 			try {
@@ -275,28 +221,29 @@ export class CodeSiteUploads {
 			throw new Error("CODE_SITE_DUE_UNCONFIRMED");
 		const due: Due[] = [];
 		for (const entry of answer.sites.slice(0, this.#limit)) {
-			const { companyId, environmentId, owner, name, change, site } = isRecord(entry) ? entry : {};
+			const { companyId, environmentId, owner, name, change, site, mainSha } = isRecord(entry) ? entry : {};
 			let target: CodeSiteTarget;
 			try {
 				if (!isUuid(companyId) || !isUuid(environmentId) || !whole(change, 1)) throw new Error("not a site");
 				const repository = parseCloudCodingRepository({ host: "qorpera", owner, name, baseBranch: "main" });
 				target = { companyId, environmentId, owner: repository.owner, name: repository.name };
 			} catch {
-				// One entry that names no repository kept here does not hold up the others.
 				this.#report({ event: "code-site-error", step: "due", error: new Error("CODE_SITE_DUE_UNCONFIRMED") });
 				continue;
 			}
 			const read = parseNativeCodeSiteSpec(site);
-			due.push({ target, change, site: read });
+			due.push({
+				target,
+				change,
+				...(typeof mainSha === "string" && SHA.test(mainSha) ? { mainSha } : {}),
+				site: read,
+			});
 		}
 		return due;
 	}
 
-	/** One site: its tree read in a job that yields, then uploaded. */
 	async #site(due: Due, signal: AbortSignal): Promise<"uploaded" | "failed" | undefined> {
 		const site = due.site;
-		// A row whose site the pass cannot read is told as a call that did not answer: the kernel waits before it names
-		// the site again, and gives the change up after five.
 		if (!site) return await this.#failed(due, "due", UPLOAD_FAILED, new Error("CODE_SITE_DUE_UNCONFIRMED"), signal);
 		const started = performance.now();
 		const repository: CloudCodingRepository = parseCloudCodingRepository({
@@ -320,7 +267,6 @@ export class CodeSiteUploads {
 				),
 			);
 		} catch (error) {
-			// A turn's job joined the line, or the pass was stopped: nothing failed, and the site stays due.
 			if (signal.aborted || (error instanceof CodeHostJobFailure && error.code === YIELDED)) return undefined;
 			const code = codeChangeErrorCode(error);
 			return await this.#failed(due, "read", code === "UNCLASSIFIED" ? READ_FAILED : code, error, signal);
@@ -355,7 +301,6 @@ export class CodeSiteUploads {
 				return "failed";
 			}
 			const stopped = error instanceof SiteStopped ? error : new SiteStopped("upload", UPLOAD_FAILED, error);
-			// Qorpera took the site down: a plain stop, told to no one (the header says why).
 			if (stopped.code === TAKEN_DOWN) {
 				this.#busy.delete(key);
 				this.#report({ event: "code-site", step: "taken-down", ...named(due), at: stopped.step });
@@ -364,7 +309,6 @@ export class CodeSiteUploads {
 			if (stopped.cause instanceof CodingControlBusy) {
 				const passes = (this.#busy.get(key) ?? 0) + 1;
 				if (passes < BUSY_PASSES) {
-					// Nothing was written and nothing failed: the site stays due, and the next pass goes on where this one stopped.
 					if (this.#busy.size >= 200) this.#busy.clear();
 					this.#busy.set(key, passes);
 					this.#report({ event: "code-site", step: "busy", ...named(due), at: stopped.step, passes });
@@ -427,7 +371,13 @@ export class CodeSiteUploads {
 							due.target.companyId,
 							due.target.environmentId,
 							signal,
-							(job) => exportFn(job, { repository, tree: site.tree, kind: site.kind }),
+							(job) =>
+								exportFn(job, {
+									repository,
+									tree: due.mainSha ?? site.tree,
+									kind: site.kind,
+									useTreeDirectly: true,
+								}),
 							{ yields: true },
 						);
 					} catch (error) {
@@ -510,7 +460,6 @@ export class CodeSiteUploads {
 		return this.#serialize ? await this.#serialize(repoKey, run) : await run();
 	}
 
-	/** Begin, list, missing, put and finish, for one read tree. Throws `SiteStopped` or `SiteLost`. */
 	async #upload(
 		due: Due,
 		tree: { files: readonly CodeSiteUploadFile[]; bytes: number; manifestSha256: string },
@@ -533,10 +482,8 @@ export class CodeSiteUploads {
 			!(state === "uploading" ? typeof listed === "boolean" : STATES.includes(state as Done))
 		)
 			throw unread("begin");
-		// The tree's version is complete already (an earlier pass finished it, or a member put it live): nothing to send.
 		if (state !== "uploading") return { state: state as Done, versionId, slug, sent: 0, calls };
 		const version = { p_owner: this.#owner, p_machine_id_sha256: this.#machineIdSha256, p_version_id: versionId };
-		// An upload that stopped after its listing goes on from the bytes.
 		const left = listed ? undefined : await this.#list(version, tree.files, ask);
 		const missing = left === 0 ? [] : await this.#missing(version, tree.files, ask);
 		const sent = await this.#put(version, missing, ask, signal);
@@ -545,8 +492,6 @@ export class CodeSiteUploads {
 		return { state: finished.state as Done, versionId, slug, sent, calls };
 	}
 
-	/** The files, in pages of at most 150 and 100 KiB of JSON, the last one marked. Answers how many have no bytes. A
-	 * version the kernel has listed already answers `listed` to any page: the listing ends there. */
 	async #list(
 		version: Record<string, unknown>,
 		files: readonly CodeSiteUploadFile[],
@@ -576,8 +521,6 @@ export class CodeSiteUploads {
 		throw unread("list");
 	}
 
-	/** The files the kernel has no bytes of, asked a page at a time in C order: each one of the read tree's, at its size,
-	 * every page after the one before, and no more pages than the tree's files fill (and one that finds nothing more). */
 	async #missing(
 		version: Record<string, unknown>,
 		files: readonly CodeSiteUploadFile[],
@@ -604,15 +547,11 @@ export class CodeSiteUploads {
 				after = file.path;
 			}
 			if (!more) return found;
-			// A page that says there is more and names nothing would be asked again for ever.
 			if (!missing.length) throw unread("missing");
 		}
 		throw unread("missing");
 	}
 
-	/** The files' bytes as parts of at most 88 KiB, in C order: parts share a call while together they are at most 88 KiB,
-	 * 500 parts and a request of 120 KiB. A file's parts are cut at fixed places, so an upload that stopped half way
-	 * sends the same parts again. Answers the bytes sent, before base64. */
 	// WHY: qorpera_code_site_put locks site FOR SHARE then version FOR UPDATE and reassembles parts ORDER BY part, so concurrent batches overlap WAN RTT without deadlocks or part races.
 	async #put(
 		version: Record<string, unknown>,
@@ -672,8 +611,6 @@ export class CodeSiteUploads {
 		return sent;
 	}
 
-	/** One call of an upload: its answer, of its schema. A refusal stops the site with the kernel's code; an answer that
-	 * did not come, or one of another shape, with SITE_UPLOAD_FAILED. */
 	async #ask(step: string, args: Record<string, unknown>, signal: AbortSignal): Promise<Record<string, unknown>> {
 		let answer: unknown;
 		try {
@@ -692,8 +629,6 @@ export class CodeSiteUploads {
 		return answer;
 	}
 
-	/** Reports what stopped a site and tells the kernel, which counts it and waits longer before it names the site
-	 * again. An answer that does not come is reported; the site is failed either way. */
 	async #failed(
 		due: Due,
 		step: string,
@@ -742,8 +677,6 @@ export class CodeSiteUploads {
 	}
 }
 
-/** The read tree's files in C order with their bytes together, or CODE_HOST_SITE_READ_FAILED when the read answered
- * something else: each file's content is the size it says, since the parts are cut from it. */
 function treeOf(value: { files: readonly CodeSiteUploadFile[]; manifestSha256: string }): {
 	files: CodeSiteUploadFile[];
 	bytes: number;
@@ -770,7 +703,6 @@ function treeOf(value: { files: readonly CodeSiteUploadFile[]; manifestSha256: s
 	return { files, bytes: files.reduce((sum, file) => sum + file.bytes, 0), manifestSha256: value.manifestSha256 };
 }
 
-/** An answer the pass cannot read: as a call that did not answer. */
 function unread(step: string): SiteStopped {
 	return new SiteStopped(step, UPLOAD_FAILED, new Error("CODE_SITE_ANSWER_UNCONFIRMED"));
 }

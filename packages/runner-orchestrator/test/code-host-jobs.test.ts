@@ -37,19 +37,23 @@ import {
 	type CodeHostGcBlock,
 	type CodeHostJob,
 	CodeHostRefusal,
+	type CodeHostShell,
 	CodeWorktreeNamesRefused,
 	checkCodeArea,
 	codeAreaPath,
 	codeRefsSha256,
 	collectCodeGarbage,
+	commitCodeBranchBatch,
 	diffCodeArea,
 	exportCodeBranch,
 	fsckCodeArea,
 	inspectCodeArea,
 	landCodeBranch,
+	landCodeBranchBatch,
 	listCodeBranches,
 	listCodeChangeArchives,
 	logCodeArea,
+	MAX_REFS,
 	previewCodeMerge,
 	pruneCodeArea,
 	removeCodeDownloads,
@@ -71,6 +75,43 @@ afterEach(async () => {
 	await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
 const GIT = "/usr/bin/git";
+function compatShell(log: CodeHostCommand[]): CodeHostShell {
+	const base = localShell(log);
+	if (process.platform !== "darwin") return base;
+	return {
+		run(command, signal) {
+			let argv = [...command.argv];
+			if (argv[0] === "/usr/bin/mkdir") argv[0] = "/bin/mkdir";
+			else if (argv[0] === "/usr/bin/rm") argv[0] = "/bin/rm";
+			else if (argv[0] === "/usr/bin/cat") argv[0] = "/bin/cat";
+			else if (argv[0] === "/usr/bin/find" && argv.includes("-printf")) {
+				const rootDir = argv[1] ?? ".";
+				const fmt = argv[argv.indexOf("-printf") + 1] ?? "";
+				if (fmt === "%y\\0%s\\0%P\\0") {
+					argv = [
+						process.execPath,
+						"-e",
+						'const fs=require("node:fs"),p=require("node:path");function w(d,r){for(const e of fs.readdirSync(d)){const f=p.join(d,e),rel=r?r+"/"+e:e,s=fs.lstatSync(f);const k=s.isSymbolicLink()?"l":s.isDirectory()?"d":s.isFile()?"f":"o";process.stdout.write(k+"\\0"+s.size+"\\0"+rel+"\\0");if(s.isDirectory())w(f,rel);}}w(process.argv[1],"");',
+						rootDir,
+					];
+				}
+			} else if (argv[0] === "/bin/sh" && argv[1] === "-c" && typeof argv[2] === "string") {
+				argv[2] = argv[2]
+					.replaceAll("mv -fT -- ", "mv -f -- ")
+					.replaceAll("sha256sum <", "shasum -a 256 <")
+					.replaceAll("/usr/bin/head", "head")
+					.replaceAll(
+						'exec find "$1" -mindepth 1 -maxdepth 1 -type d -printf "%f\\0"',
+						'for d in "$1"/*; do [ -d "$d" ] || continue; printf "%s\\0" "$(basename -- "$d")"; done',
+					);
+			}
+			if (argv[0] === GIT || argv[0]?.endsWith("/git")) {
+				argv = argv.filter((arg) => arg !== "--ref-format=files");
+			}
+			return base.run({ ...command, argv }, signal);
+		},
+	};
+}
 const exists = (path: string) =>
 	lstat(path).then(
 		() => true,
@@ -118,7 +159,7 @@ async function fixture() {
 		await mkdir(scratchRoot, { recursive: true });
 		const log: CodeHostCommand[] = [];
 		const job: CodeHostJob = {
-			shell: localShell(log),
+			shell: compatShell(log),
 			layout: { companyRoot, scratchRoot, git: GIT },
 			signal: new AbortController().signal,
 		};
@@ -4115,5 +4156,188 @@ describe("read-only git queries, conflict messages, v2 undo, tags, and prune", (
 		const freshAtOldBase = randomUUID();
 		const addedOld = await addCodeWorktree(c.job, { repository: kept, workerId: freshAtOldBase, baseSha });
 		expect(addedOld).toMatchObject({ state: "added", headSha: baseSha });
+	});
+
+	it("prunes >59 merged coding branches within the 64-arg cap using MAX_REFS and a single update-ref --stdin batch", async () => {
+		const f = await fixture();
+		const c = await f.company();
+		const { baseSha } = await startCodeArea(c.job, { repository: kept });
+		const s1 = await session(f, c, baseSha);
+		const h1 = await s1.commit({ "seed.txt": "ok\n" }, "seed commit");
+		const landed = await landCodeBranch(c.job, { repository: kept, workerId: s1.workerId, headSha: h1 });
+
+		const mergedIds: string[] = [];
+		const stdinLines: string[] = [];
+		for (let i = 0; i < 80; i += 1) {
+			const id = randomUUID();
+			mergedIds.push(id);
+			stdinLines.push(`create refs/heads/qorpera/coding/${id} ${landed.mainSha}\n`);
+		}
+		const unmergedId = randomUUID();
+		const sUnmerged = await session(f, c, landed.mainSha);
+		const unmergedSha = await sUnmerged.commit({ "wip.txt": "wip\n" }, "unmerged");
+		stdinLines.push(`create refs/heads/qorpera/coding/${unmergedId} ${unmergedSha}\n`);
+
+		const created = await compatShell([]).run(
+			{
+				argv: [GIT, "--git-dir", c.repo, "update-ref", "--no-deref", "--stdin"],
+				env: f.env,
+				cwd: f.root,
+				stdin: Buffer.from(stdinLines.join(""), "utf8"),
+				maximumOutputBytes: 65536,
+			},
+			new AbortController().signal,
+		);
+		expect(created.status).toBe(0);
+
+		c.log.length = 0;
+		const pruned = await pruneCodeArea(c.job, {
+			repository: kept,
+			workerIds: [...mergedIds, unmergedId],
+			phase: "git-folder",
+			deleteMergedBranches: true,
+		});
+		expect(pruned.deletedBranches).toHaveLength(80);
+		expect(pruned.deletedBranches.sort()).toEqual(mergedIds.map((id) => `qorpera/coding/${id}`).sort());
+		expect(
+			await f.git(c.repo, "--git-dir=.", "show-ref", "--verify", `refs/heads/qorpera/coding/${unmergedId}`),
+		).toContain(unmergedSha);
+
+		for (const cmd of c.log) {
+			expect(cmd.argv.length).toBeLessThanOrEqual(64);
+		}
+		const mergedQuery = c.log.find((cmd) => cmd.argv.includes("for-each-ref") && cmd.argv.includes("--merged"));
+		expect(mergedQuery?.maximumOutputBytes).toBe(MAX_REFS);
+		const updateRefCalls = c.log.filter((cmd) => cmd.argv.includes("update-ref"));
+		expect(updateRefCalls).toHaveLength(1);
+		expect(updateRefCalls[0]?.argv).toContain("--stdin");
+	});
+
+	it("batches checkNamesIncremental across deep directory trees and parallelizes commitCodeBranchBatch", async () => {
+		const f = await fixture();
+		const c = await f.company();
+		const { baseSha } = await startCodeArea(c.job, { repository: kept });
+
+		const s1 = await session(f, c, baseSha);
+		const h1 = await s1.commit(
+			{
+				"a/b/c/d/e/leaf.txt": "deep\n",
+				"a/keep.txt": "keep\n",
+			},
+			"deep tree",
+		);
+		c.log.length = 0;
+		const landed1 = await landCodeBranch(c.job, { repository: kept, workerId: s1.workerId, headSha: h1 });
+		expect(landed1.state).toBe("fast-forward");
+		const lsTreeCalls = c.log.filter((cmd) => cmd.argv.includes("ls-tree"));
+		expect(lsTreeCalls.length).toBeLessThanOrEqual(2);
+
+		const collisionWorker = randomUUID();
+		const blobSha = (
+			await compatShell([]).run(
+				{
+					argv: [GIT, "--git-dir", c.repo, "hash-object", "-w", "--stdin"],
+					env: f.env,
+					cwd: f.root,
+					stdin: Buffer.from("clash\n", "utf8"),
+					maximumOutputBytes: 1024,
+				},
+				new AbortController().signal,
+			)
+		).stdout
+			.toString("utf8")
+			.trim();
+		const bUpperTree = (
+			await compatShell([]).run(
+				{
+					argv: [GIT, "--git-dir", c.repo, "mktree"],
+					env: f.env,
+					cwd: f.root,
+					stdin: Buffer.from(`100644 blob ${blobSha}\tclash.txt\n`, "utf8"),
+					maximumOutputBytes: 1024,
+				},
+				new AbortController().signal,
+			)
+		).stdout
+			.toString("utf8")
+			.trim();
+		const existingATree = await f.git(c.repo, "--git-dir=.", "ls-tree", landed1.mainSha, "a/");
+		const mergedATree = (
+			await compatShell([]).run(
+				{
+					argv: [GIT, "--git-dir", c.repo, "mktree"],
+					env: f.env,
+					cwd: f.root,
+					stdin: Buffer.from(
+						`${existingATree
+							.split("\n")
+							.filter(Boolean)
+							.map((line) => line.replace("\ta/", "\t"))
+							.join("\n")}\n040000 tree ${bUpperTree}\tB\n`,
+						"utf8",
+					),
+					maximumOutputBytes: 1024,
+				},
+				new AbortController().signal,
+			)
+		).stdout
+			.toString("utf8")
+			.trim();
+		const rootClashTree = (
+			await compatShell([]).run(
+				{
+					argv: [GIT, "--git-dir", c.repo, "mktree"],
+					env: f.env,
+					cwd: f.root,
+					stdin: Buffer.from(`040000 tree ${mergedATree}\ta\n`, "utf8"),
+					maximumOutputBytes: 1024,
+				},
+				new AbortController().signal,
+			)
+		).stdout
+			.toString("utf8")
+			.trim();
+		const hCollision = await f.git(
+			c.repo,
+			"--git-dir=.",
+			"commit-tree",
+			rootClashTree,
+			"-p",
+			landed1.mainSha,
+			"-m",
+			"case clash at depth 2",
+		);
+		await f.git(c.repo, "--git-dir=.", "update-ref", `refs/heads/qorpera/coding/${collisionWorker}`, hCollision);
+		await expect(
+			landCodeBranch(c.job, { repository: kept, workerId: collisionWorker, headSha: hCollision }),
+		).rejects.toMatchObject({ code: "CODE_HOST_NAMES_DIFFER_BY_CASE" });
+
+		const s2 = await session(f, c, landed1.mainSha);
+		const h2 = await s2.commit({ "batch1.txt": "1\n" }, "batch 1");
+		const s3 = await session(f, c, landed1.mainSha);
+		const h3 = await s3.commit({ "batch2.txt": "2\n" }, "batch 2");
+		const prepared = await landCodeBranchBatch(c.job, {
+			repository: kept,
+			candidates: [
+				{ workerId: s2.workerId, headSha: h2 },
+				{ workerId: s3.workerId, headSha: h3 },
+			],
+		});
+		expect(prepared.accepted).toHaveLength(2);
+		const committed = await commitCodeBranchBatch(c.job, {
+			repository: kept,
+			steps: prepared.accepted.map((step) => ({
+				workerId: step.workerId,
+				headSha: step.headSha,
+				how: step.how,
+				mainBefore: step.mainBefore,
+				mainAfter: step.mainAfter,
+			})),
+		});
+		expect(committed.steps).toHaveLength(2);
+		expect(committed.steps[0]?.diff.filesChanged).toBe(1);
+		expect(committed.steps[1]?.diff.filesChanged).toBe(1);
+		expect(await readFile(join(c.code, "main/batch1.txt"), "utf8")).toBe("1\n");
+		expect(await readFile(join(c.code, "main/batch2.txt"), "utf8")).toBe("2\n");
 	});
 });

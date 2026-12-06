@@ -44,55 +44,18 @@ import {
 } from "./code-import.ts";
 import { CodingControlBusy, withinBytes } from "./coding-executor.ts";
 
-/** The work on a repository kept in Qorpera that no coding turn carries (own code storage, step 2b): the coding
- * executor's side. An agent asks for an undo, a member for a download of the code, an operator for a restore from a
- * stored copy; each is a row of `qorpera_code_requests` (migration `20260930720000`), and this is the one loop that
- * does them. A pass claims what this executor may do now (`qorpera_code_requests_claim`, which leases each request),
- * and every request it claimed ends with `qorpera_code_request_finish`:
- *
- *   undo       a code host job in the company's line, which does not give way: as urgent as a landing. Inside the job,
- *              once main has moved, the finish (the kernel writes the undo's row while the line is held) and then the
- *              record's files that are due. A pass runs its undos to their finish, one after another.
- *   download   a job that yields to a turn's: the kernel is asked first (`qorpera_code_request_step`), then the file
- *              is made under `code/<owner>/<name>/downloads/`, or an expired one removed. The finish comes after the
- *              job, since the file is there only once the job has saved. The step is more than a look at the lease:
- *              it is where the kernel ends the made download whose file this job replaces, and gives the request the
- *              repository's artifact generation, in which its file is made. So no download reads ready with its file
- *              gone, whatever becomes of this job or of its finish, and a finish that comes after a restore's job was
- *              let go to move the place is not taken as made.
- *   restore    part R's `CodeRestore` runs its steps; without one the request is finished failed (`NOT_BUILT`). A
- *              restore that put the repository back was recorded by the job that opened its place
- *              (`qorpera_code_restore_record`), as an undo's row is written inside its job: the finish here, after
- *              that job has saved, only ends the request. The sessions whose work it took away are archived around
- *              that finish (`qorpera_code_restore_strand`), and nothing of that changes how the restore ended.
- *   import     existing code brought in (step 6): part C3's `CodeImport` runs its steps (`options.imports`), and
- *              its outcome is finished when the run ends. One at a time: while one runs, a claim does not ask for
- *              another (`p_kinds`), and without `options.imports` it never asks for one. An import the claim did not
- *              ask for is put back (`busy`) at once.
- *
- * A download, a restore and an import may take minutes (an import up to about an hour): they run on beside the
- * passes, so that an undo never waits behind one, nor does a pass. What they came to is counted in the pass after they
- * ended, and `settled` waits for them. */
-
 export const CODE_REQUEST_RPCS = [
 	"qorpera_code_requests_claim",
 	"qorpera_code_request_step",
 	"qorpera_code_request_finish",
-	// A restore's own: `CodeRestore` makes it (`CODE_RESTORE_RPCS`). It is named here because this list is the one the
-	// executor's control allows the requests.
 	"qorpera_code_restore_record",
-	// The sessions a restore stranded, archived around its finish (`#strand`).
 	"qorpera_code_restore_strand",
-	// An import's own: `CodeImport` makes them (the look, and the record inside the job that opens the place).
 	...CODE_IMPORT_RPCS,
 	"qorpera_emit_code_change_routine_wakes",
 ] as const;
 
-/** The kinds a claim asks for (`p_kinds` of `qorpera_code_requests_claim`); `import` with them only while this executor
- * can take one. */
-const KINDS = ["undo", "download", "restore"] as const;
+const DEFAULT_MAX_BESIDE = 4;
 
-/** How many stranded sessions one `qorpera_code_restore_strand` names at most. */
 export const CODE_RESTORE_STRAND_IDS = 200;
 
 export interface CodeRequestJobs {
@@ -246,6 +209,7 @@ export interface CodeHostRequestsOptions {
 	machineIdSha256: string;
 	report?: (event: Record<string, unknown>) => void;
 	limit?: number;
+	maxBeside?: number;
 	recordMs?: number;
 	strandMs?: number;
 }
@@ -272,7 +236,6 @@ const sha = (value: unknown): value is string => typeof value === "string" && SH
 const whole = (value: unknown, least = 0): value is number => Number.isSafeInteger(value) && (value as number) >= least;
 const zero = (): Counts => ({ done: 0, refused: 0, failed: 0, busy: 0 });
 
-/** The kernel did not let a job go on: the request's lease is gone, or the company is busy. */
 class RequestStopped extends Error {
 	readonly stop: "busy" | "lost";
 	constructor(stop: "busy" | "lost") {
@@ -281,7 +244,6 @@ class RequestStopped extends Error {
 	}
 }
 
-/** A claimed request, checked field by field. It throws for one that is not a request this executor knows. */
 function requestOf(value: unknown): CodeRequest {
 	const entry = isRecord(value) ? value : {};
 	const { requestId, token, companyId, environmentId } = entry;
@@ -300,7 +262,6 @@ function requestOf(value: unknown): CodeRequest {
 		owner: repository.owner,
 		name: repository.name,
 	};
-	// An import's item is part C1's to read, closed: its input, progress and look as well.
 	if (entry.kind === "import") return codeImportRequestOf(value);
 	if (entry.kind === "github_sync") return codeGitHubSyncRequestOf(value);
 	if (entry.kind === "undo") {
@@ -384,7 +345,6 @@ function requestOf(value: unknown): CodeRequest {
 			(work !== "make" && work !== "remove") ||
 			(file !== "files" && file !== "history") ||
 			typeof fileName !== "string" ||
-			// The kernel names the file, and the finish takes no other path: a name the job takes, with its kind's ending.
 			!/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,190}\.(?:zip|bundle)$/.test(fileName) ||
 			fileName.endsWith(file === "files" ? ".bundle" : ".zip") ||
 			path !== `code/${claimed.owner}/${claimed.name}/downloads/${fileName}`
@@ -436,9 +396,12 @@ export class CodeHostRequests {
 	readonly #machineIdSha256: string;
 	readonly #report: (event: Record<string, unknown>) => void;
 	readonly #limit: number;
+	readonly #maxBeside: number;
 	readonly #recordMs: number;
 	readonly #strandMs: number;
 	readonly #beside = new Set<Promise<void>>();
+	#activeBeside = 0;
+	readonly #besideWaiters: (() => void)[] = [];
 	#importing: Promise<void> | undefined;
 	#ended: Counts = zero();
 	#woken = false;
@@ -446,6 +409,7 @@ export class CodeHostRequests {
 
 	constructor(options: CodeHostRequestsOptions) {
 		const limit = options.limit ?? 10,
+			maxBeside = options.maxBeside ?? DEFAULT_MAX_BESIDE,
 			recordMs = options.recordMs ?? 10_000,
 			strandMs = options.strandMs ?? CALL_MS / 2;
 		if (
@@ -455,6 +419,8 @@ export class CodeHostRequests {
 			!SHA256_HEX_PATTERN.test(options.machineIdSha256) ||
 			!whole(limit, 1) ||
 			limit > 20 ||
+			!whole(maxBeside, 1) ||
+			maxBeside > 20 ||
 			!whole(recordMs, 1) ||
 			!whole(strandMs, 1)
 		)
@@ -479,6 +445,7 @@ export class CodeHostRequests {
 			}
 		};
 		this.#limit = limit;
+		this.#maxBeside = maxBeside;
 		this.#recordMs = recordMs;
 		this.#strandMs = strandMs;
 	}
@@ -557,25 +524,74 @@ export class CodeHostRequests {
 		return counts;
 	}
 
-	/** Every download, restore and import that runs beside the passes has ended (after a stop, each ends as busy). */
 	async settled(): Promise<void> {
 		while (this.#beside.size) await Promise.allSettled([...this.#beside]);
 	}
 
-	/** A download, a restore or an import, on beside the passes, under a signal of its own that ends with the
-	 * executor's. An import runs only when this executor has an import runner and runs no other: otherwise it was not
-	 * asked for, and it is put back at once. */
+	#acquireBesideSlot(signal: AbortSignal): Promise<boolean> | true {
+		if (this.#activeBeside < this.#maxBeside) {
+			this.#activeBeside += 1;
+			return true;
+		}
+		if (signal.aborted) return Promise.resolve(false);
+		return new Promise<boolean>((resolve) => {
+			let settled = false;
+			const onAbort = () => {
+				if (settled) return;
+				settled = true;
+				const index = this.#besideWaiters.indexOf(grant);
+				if (index >= 0) this.#besideWaiters.splice(index, 1);
+				resolve(false);
+			};
+			const grant = () => {
+				if (settled) return;
+				settled = true;
+				signal.removeEventListener("abort", onAbort);
+				this.#activeBeside += 1;
+				resolve(true);
+			};
+			signal.addEventListener("abort", onAbort, { once: true });
+			this.#besideWaiters.push(grant);
+		});
+	}
+
+	#releaseBesideSlot(): void {
+		this.#activeBeside -= 1;
+		const next = this.#besideWaiters.shift();
+		if (next) next();
+	}
+
 	#start(
 		request: CodeDownloadRequest | CodeRestoreRequest | CodeImportRequest | CodeGitHubSyncRequest,
 		signal: AbortSignal,
 	): void {
 		const runner = request.kind === "import" && this.#importing === undefined ? this.#imports : undefined;
+		const runBeside = (scoped: AbortSignal): Promise<Ended> => {
+			if (request.kind === "download") return this.#download(request, scoped);
+			if (request.kind === "restore") return this.#restoring(request, scoped);
+			if (request.kind === "github_sync") return this.#githubSyncing(request, scoped);
+			return runner ? this.#imported(runner, request, scoped) : this.#putBack(request, scoped);
+		};
 		const work: Promise<void> = withAbortScope(signal, (scoped) =>
-			this.#guarded(request, () => {
-				if (request.kind === "download") return this.#download(request, scoped);
-				if (request.kind === "restore") return this.#restoring(request, scoped);
-				if (request.kind === "github_sync") return this.#githubSyncing(request, scoped);
-				return runner ? this.#imported(runner, request, scoped) : this.#putBack(request, scoped);
+			this.#guarded(request, async () => {
+				const slot = this.#acquireBesideSlot(scoped);
+				if (slot === true) {
+					try {
+						return await runBeside(scoped);
+					} finally {
+						this.#releaseBesideSlot();
+					}
+				}
+				const acquired = await slot;
+				if (!acquired) {
+					const outcome: CodeRequestOutcome = { schema: SCHEMA, state: "busy" };
+					return this.#said(request, outcome, await this.#finish(request, outcome, scoped, 2));
+				}
+				try {
+					return await runBeside(scoped);
+				} finally {
+					this.#releaseBesideSlot();
+				}
 			}),
 		)
 			.then((ended) => {
@@ -589,7 +605,6 @@ export class CodeHostRequests {
 		if (runner) this.#importing = work;
 	}
 
-	/** One request to its end, whatever it throws. */
 	async #guarded(request: CodeRequest, run: () => Promise<Ended>): Promise<Ended> {
 		try {
 			return await run();
@@ -610,11 +625,13 @@ export class CodeHostRequests {
 	}
 
 	async #claim(signal: AbortSignal): Promise<CodeRequest[]> {
-		const kinds: string[] = [...KINDS];
-		if (this.#imports !== undefined && this.#importing === undefined) kinds.push("import");
+		const besideAvailable = this.#beside.size < this.#maxBeside;
+		const kinds: string[] = ["undo"];
+		if (besideAvailable) kinds.push("download", "restore");
+		if (besideAvailable && this.#imports !== undefined && this.#importing === undefined) kinds.push("import");
 		if (this.#hasQueryJobs()) kinds.push("query");
 		if (this.#hasLifecycleJobs()) kinds.push("lifecycle");
-		if (this.#githubSync !== undefined) kinds.push("github_sync");
+		if (besideAvailable && this.#githubSync !== undefined) kinds.push("github_sync");
 		const answer = await this.#call(
 			CODE_REQUEST_RPCS[0],
 			{ p_owner: this.#owner, p_machine_id_sha256: this.#machineIdSha256, p_limit: this.#limit, p_kinds: kinds },
@@ -1144,11 +1161,6 @@ export class CodeHostRequests {
 		return this.#said(request, outcome, await this.#finish(request, outcome, signal, 2));
 	}
 
-	/** A download: the file made, or an expired one removed, in a job that yields to a turn's. With its place in the
-	 * company's line, before its first command, the job asks the kernel whether the request is still this executor's.
-	 * That step must stay the first thing the job does: on `go` the kernel has ended the made download whose file the
-	 * job is about to replace (`qorpera_code_request_step`), and a job whose step was not answered `go` writes
-	 * nothing. */
 	async #download(request: CodeDownloadRequest, signal: AbortSignal): Promise<Ended> {
 		const repository = repositoryOf(request);
 		let outcome: CodeRequestOutcome;
@@ -1191,7 +1203,6 @@ export class CodeHostRequests {
 			);
 		} catch (error) {
 			if (error instanceof RequestStopped && error.stop === "lost") {
-				// The lease is another's, or gone: nothing is this executor's to finish.
 				this.#report({
 					event: "code-request-error",
 					step: "step",
@@ -1200,8 +1211,6 @@ export class CodeHostRequests {
 				});
 				return "failed";
 			}
-			// A turn's job joined the line, the kernel's rows were busy, or the executor is stopping: the job saved nothing,
-			// and the request is asked again.
 			if (
 				signal.aborted ||
 				error instanceof RequestStopped ||
@@ -1216,12 +1225,9 @@ export class CodeHostRequests {
 				this.#report({ event: "code-request-error", step: "job", ...named(request), error });
 			}
 		}
-		// The file is in the folder only once its job has saved: the finish comes after it.
 		return this.#said(request, outcome, await this.#finish(request, outcome, signal, 2));
 	}
 
-	/** A restore: part R's steps, and their outcome finished. A restore that put the repository back and names sessions
-	 * it stranded has them archived before the finish and, for what that left, once more after it (`#strand`). */
 	async #restoring(request: CodeRestoreRequest, signal: AbortSignal): Promise<Ended> {
 		let outcome: CodeRequestOutcome;
 		const restore = this.#restore;
@@ -1247,16 +1253,6 @@ export class CodeHostRequests {
 		return ended;
 	}
 
-	/** The sessions a restore stranded, archived (`qorpera_code_restore_strand`, at most 200 a call): the repository's
-	 * sessions whose branch and base commit the restored repository does not hold, whose next turn could not start.
-	 * The kernel archives those whose worker is not active and counts the others, and leaves a request whose restore it
-	 * has not recorded alone (`lost`). Asked before the finish, so that the sessions are archived as soon as can be; and
-	 * once more after it for what that left: the ids of a call that was not heard, or that found a session at work (its
-	 * turn began after the open, and may have ended by now). What the second call leaves is left: such a session's next
-	 * turn fails at its start. Each call is tried once and given `strandMs` (5 s) at most, also when the control does not
-	 * heed its signal, and none is made once the executor is stopping: so nothing of it holds the finish up, and how the
-	 * restore ended never depends on it. (A restore whose finish the kernel did not take is claimed again, and its next
-	 * run names the sessions still stranded.) Answers the ids to ask again. */
 	async #strand(
 		request: CodeRestoreRequest,
 		ids: readonly string[],
@@ -1284,7 +1280,6 @@ export class CodeHostRequests {
 				);
 				if (isRecord(answer) && answer.schema === STRAND) {
 					if (answer.state === "lost") {
-						// Not this executor's, or no restore the kernel recorded: asking again would change nothing.
 						this.#report({
 							event: "code-request-error",
 							step: "strand",
@@ -1310,8 +1305,6 @@ export class CodeHostRequests {
 				}
 				throw new Error("CODE_RESTORE_STRAND_UNCONFIRMED");
 			} catch (error) {
-				// The executor is stopping: this call was cut off, or never made (`answeredBefore` makes none under a signal
-				// that has ended), and none follows it.
 				if (signal.aborted) return [];
 				this.#report({ event: "code-request-error", step: "strand", ...named(request), at, error });
 				again.push(...part);
@@ -1320,14 +1313,6 @@ export class CodeHostRequests {
 		return again;
 	}
 
-	/** An import: part C3's steps, beside the passes, and their outcome finished once the run has ended. The run keeps
-	 * the request's lease itself and makes its own calls (the steps, the look, the record). An outcome not of the kernel's
-	 * shape is finished failed (`CODE_REQUEST_ANSWER_INVALID`). A run that throws once the executor is stopping, or whose
-	 * job gave way to a turn's, is put off (`busy`), as a restore's is; when stopping, the finish has the few seconds
-	 * `#finish` gives it, and a finish not heard leaves the request leased until its lease runs out. A run that answered
-	 * `busy` because the step that first names its look met a company that was not quiet finds its finish `lost`: the
-	 * kernel put the import back in the queue there and gave its claim back (20260930736000). That is a wait, not a
-	 * failure: one quiet line (`code-import-waiting`) and it counts as busy. */
 	async #imported(
 		runner: NonNullable<CodeHostRequestsOptions["imports"]>,
 		request: CodeImportRequest,
@@ -1380,8 +1365,6 @@ export class CodeHostRequests {
 		return this.#said(request, outcome, await this.#finish(request, outcome, signal, 2));
 	}
 
-	/** An import this executor did not ask for: it has no import runner, or one runs already. It is put back (`busy`)
-	 * for a claim that asks for it. */
 	async #putBack(request: CodeImportRequest, signal: AbortSignal): Promise<Ended> {
 		this.#report({
 			event: "code-request-error",
@@ -1393,7 +1376,6 @@ export class CodeHostRequests {
 		return this.#said(request, outcome, await this.#finish(request, outcome, signal, 2));
 	}
 
-	/** Renews the request's lease and asks whether it is still this executor's to do. */
 	async #step(request: CodeRequest, signal: AbortSignal): Promise<"go" | "busy" | "lost"> {
 		const answer = await this.#call(
 			CODE_REQUEST_RPCS[1],
@@ -1507,7 +1489,6 @@ export class CodeHostRequests {
 	}
 }
 
-/** The sessions a restore that put the repository back says it stranded, each once; none for any other outcome. */
 function strandedOf(outcome: CodeRequestOutcome): string[] {
 	if (outcome.state !== "done" || outcome.result !== "restored" || !Array.isArray(outcome.stranded)) return [];
 	return [...new Set(outcome.stranded.filter((id) => isUuid(id)))];

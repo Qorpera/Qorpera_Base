@@ -238,11 +238,6 @@ function parseEnvelope(value: Uint8Array, expected: CloudSecretEnvelopeIdentity)
 	return input as unknown as CloudSecretEnvelope;
 }
 
-/**
- * Plaintext is scoped to this callback. Callers must not retain, return, log,
- * serialize, or copy the fields; the cloud broker applies a separate output
- * fence to the callback result before releasing anything.
- */
 export async function withCloudSecretFields<T>(
 	envelopeBytes: Uint8Array,
 	wrappingKey: Uint8Array,
@@ -272,22 +267,28 @@ export async function withCloudSecretFields<T>(
 	let plaintext: Buffer | undefined;
 	let fields: Record<string, string> | undefined;
 	try {
-		const wrapDecipher = createDecipheriv("aes-256-gcm", kek, wrapIv);
-		wrapDecipher.setAAD(associatedData);
-		wrapDecipher.setAuthTag(wrapTag);
-		dataKey = Buffer.concat([wrapDecipher.update(wrappedKey), wrapDecipher.final()]);
-		if (dataKey.byteLength !== 32) throw new Error("Cloud secret data key is invalid");
-		const payloadDecipher = createDecipheriv("aes-256-gcm", dataKey, payloadIv);
-		payloadDecipher.setAAD(associatedData);
-		payloadDecipher.setAuthTag(payloadTag);
-		plaintext = Buffer.concat([payloadDecipher.update(payloadCiphertext), payloadDecipher.final()]);
-		if (plaintext.byteLength > MAX_PLAINTEXT_BYTES) throw new Error("Cloud secret payload is too large");
-		const payload = exactRecord(JSON.parse(plaintext.toString("utf8")), ["schema", "fields"], "Cloud secret payload");
-		if (payload.schema !== PAYLOAD_SCHEMA) throw new Error("Cloud secret payload schema is invalid");
-		fields = normalizedFields(payload.fields as Readonly<Record<string, string>>);
+		try {
+			const wrapDecipher = createDecipheriv("aes-256-gcm", kek, wrapIv);
+			wrapDecipher.setAAD(associatedData);
+			wrapDecipher.setAuthTag(wrapTag);
+			dataKey = Buffer.concat([wrapDecipher.update(wrappedKey), wrapDecipher.final()]);
+			if (dataKey.byteLength !== 32) throw new Error("Cloud secret data key is invalid");
+			const payloadDecipher = createDecipheriv("aes-256-gcm", dataKey, payloadIv);
+			payloadDecipher.setAAD(associatedData);
+			payloadDecipher.setAuthTag(payloadTag);
+			plaintext = Buffer.concat([payloadDecipher.update(payloadCiphertext), payloadDecipher.final()]);
+			if (plaintext.byteLength > MAX_PLAINTEXT_BYTES) throw new Error("Cloud secret payload is too large");
+			const payload = exactRecord(
+				JSON.parse(plaintext.toString("utf8")),
+				["schema", "fields"],
+				"Cloud secret payload",
+			);
+			if (payload.schema !== PAYLOAD_SCHEMA) throw new Error("Cloud secret payload schema is invalid");
+			fields = normalizedFields(payload.fields as Readonly<Record<string, string>>);
+		} catch {
+			throw new Error("Cloud secret envelope could not be opened");
+		}
 		return await use(fields);
-	} catch {
-		throw new Error("Cloud secret envelope could not be opened");
 	} finally {
 		associatedData.fill(0);
 		payloadIv.fill(0);
@@ -303,21 +304,16 @@ export async function withCloudSecretFields<T>(
 	}
 }
 
-/** A company's wrapping key under a derived key id (Vault By Default): HKDF-SHA256 of the master key
- * with the company id, so both copies of the shared vault get the same key and nothing is stored. */
 function derivedWrappingKey(masterKey: Uint8Array, companyId: string): Buffer {
 	if (!UUID.test(companyId)) throw new Error("Cloud secret company is invalid");
 	return Buffer.from(hkdfSync("sha256", masterKey, "qorpera.company-kek/v1", companyId.toLowerCase(), 32));
 }
 
-/** A member's wrapping key (account model logins): HKDF-SHA256 of the shared vault's master key with the member's
- * user id under its own label, so it is never a company's key and both copies of the vault derive the same one. */
 function memberWrappingKey(masterKey: Uint8Array, memberId: string): Buffer {
 	if (!UUID.test(memberId)) throw new Error("Cloud secret member is invalid");
 	return Buffer.from(hkdfSync("sha256", masterKey, "qorpera.member-kek/v1", memberId.toLowerCase(), 32));
 }
 
-/** Whose sealed secret a member envelope holds: the member and the login, under one of the vault's master keys. */
 export interface CloudSecretMemberEnvelopeIdentity {
 	readonly memberId: string;
 	readonly loginId: string;
@@ -325,8 +321,6 @@ export interface CloudSecretMemberEnvelopeIdentity {
 	readonly keyId: string;
 }
 
-/** A member envelope is bound to its member and login: both identity fields name the member, the secret is the
- * login. Its key is the member's, so a company envelope never opens as one, nor one as a company envelope. */
 export function memberEnvelopeIdentity(identity: CloudSecretMemberEnvelopeIdentity): CloudSecretEnvelopeIdentity {
 	const memberId = identity.memberId.toLowerCase();
 	return {
@@ -338,12 +332,9 @@ export function memberEnvelopeIdentity(identity: CloudSecretMemberEnvelopeIdenti
 	};
 }
 
-/** The PKCS#8 prefix (RFC 8410) of an X25519 private key, for a raw 32-byte seed. */
 const PKCS8_X25519 = Buffer.from("302e020100300506032b656e04220420", "hex");
 const SPKI_X25519_BYTES = 12;
 
-/** Which capture key: the secret a captured value goes to (a Stripe hook's reserved secret, E3c; a coding value's,
- * 20260930695000), under one of the company's keys. */
 export interface CloudHookCaptureKeyIdentity {
 	readonly companyId: string;
 	readonly environmentId: string;
@@ -351,16 +342,12 @@ export interface CloudHookCaptureKeyIdentity {
 	readonly keyId: string;
 }
 
-/** The HKDF info of each kind of capture key: a hook's and a coding value's never coincide for one secret id. */
 const CAPTURE_KEY_INFO = {
 	hook: { info: "qorpera.event-hook-capture-key/v1", label: "Hook capture key identity" },
 	codingValue: { info: "qorpera.coding-value-capture-key/v1", label: "Coding value capture key identity" },
 } as const;
 type CaptureKeyKind = keyof typeof CAPTURE_KEY_INFO;
 
-/** A capture key pair from the company's key: HKDF-SHA256 with its kind's own info, salted with the secret id and the
- * environment (lowercase, "secretId:environmentId"), as an X25519 seed. Nothing is stored: both copies of the vault
- * derive the same pair, and the office seals to its public half. */
 function captureKey(companyKey: Uint8Array, identity: CloudHookCaptureKeyIdentity, kind: CaptureKeyKind): KeyObject {
 	if (![identity.companyId, identity.environmentId, identity.secretId].every((value) => UUID.test(value)))
 		throw new Error(`${CAPTURE_KEY_INFO[kind].label} is invalid`);
@@ -375,23 +362,16 @@ function captureKey(companyKey: Uint8Array, identity: CloudHookCaptureKeyIdentit
 	}
 }
 
-/** A private key's raw public half (32 bytes, base64url). */
 function rawPublicKey(privateKey: KeyObject): string {
 	const spki = createPublicKey(privateKey).export({ format: "der", type: "spki" });
 	return Buffer.from(spki.subarray(SPKI_X25519_BYTES)).toString("base64url");
 }
 
-/** A broker keyring never exposes raw key material to an adapter. It holds each company's own keys
- * and, for the shared vault (Vault By Default), master keys from which each company's key is derived. */
 export class CloudSecretKeyring {
 	readonly #keys = new Map<string, Buffer>();
 	readonly #derived = new Map<string, Buffer>();
 
-	constructor(
-		keys: Readonly<Record<string, Uint8Array>>,
-		/** Master keys by key id: a company's key under such an id is derived for that company. */
-		derivedKeys: Readonly<Record<string, Uint8Array>> = {},
-	) {
+	constructor(keys: Readonly<Record<string, Uint8Array>>, derivedKeys: Readonly<Record<string, Uint8Array>> = {}) {
 		for (const [target, entries] of [
 			[this.#keys, keys],
 			[this.#derived, derivedKeys],
@@ -441,12 +421,10 @@ export class CloudSecretKeyring {
 		}
 	}
 
-	/** Whether this keyring can derive a member's key under a key id: only a shared vault's master key can. */
 	hasMemberKey(keyId: string): boolean {
 		return this.#derived.has(keyId);
 	}
 
-	/** Seals a member's own secret (an account model login) under the member's key. */
 	sealMember(fields: Readonly<Record<string, string>>, identity: CloudSecretMemberEnvelopeIdentity): Uint8Array {
 		const master = this.#derived.get(identity.keyId);
 		if (!master) throw new Error("Cloud secret member key is unavailable");
@@ -473,7 +451,6 @@ export class CloudSecretKeyring {
 		}
 	}
 
-	/** A capture private key, under the key the company's envelopes use: its own key, or the derived one. */
 	#captureKey(identity: CloudHookCaptureKeyIdentity, kind: CaptureKeyKind): KeyObject {
 		if (!KEY_ID.test(identity.keyId)) throw new Error(`${CAPTURE_KEY_INFO[kind].label} is invalid`);
 		const own = this.#keys.get(identity.keyId);
@@ -488,12 +465,10 @@ export class CloudSecretKeyring {
 		}
 	}
 
-	/** The public half the office seals a hook's captured secret to (32 raw bytes, base64url). */
 	capturePublicKey(identity: CloudHookCaptureKeyIdentity): string {
 		return rawPublicKey(this.#captureKey(identity, "hook"));
 	}
 
-	/** The captured secret inside a box the office sealed to this hook's capture key for exactly this call. */
 	async openCapture<T>(
 		identity: CloudHookCaptureKeyIdentity,
 		box: unknown,
@@ -505,13 +480,10 @@ export class CloudSecretKeyring {
 		return openEventHookCapture(privateKey, rawPublicKey(privateKey), box, expected, callback, nowMs);
 	}
 
-	/** The public half the office seals a captured coding value to (20260930695000): the value's secret id's own pair,
-	 * under its own info, never a hook's. */
 	codingValueCapturePublicKey(identity: CloudHookCaptureKeyIdentity): string {
 		return rawPublicKey(this.#captureKey(identity, "codingValue"));
 	}
 
-	/** The coding value inside a box the office sealed to this value's capture key for exactly this call. */
 	async openCodingValueCapture<T>(
 		identity: CloudHookCaptureKeyIdentity,
 		box: unknown,
@@ -523,8 +495,6 @@ export class CloudSecretKeyring {
 		return openCodingValueCapture(privateKey, rawPublicKey(privateKey), box, expected, callback, nowMs);
 	}
 
-	/** The coding value inside a box a company machine's helper sealed to the same capture key for exactly this
-	 * save_coding_value call on that machine's boot (20260930705000). */
 	async openCodingValueMachineCapture<T>(
 		identity: CloudHookCaptureKeyIdentity,
 		box: unknown,

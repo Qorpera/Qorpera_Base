@@ -43,26 +43,10 @@ export interface RuntimeNodeInfrastructure {
 	configurationSha256: string;
 	cpuMillis: number;
 	memoryBytes: number;
-	/** A shared execution host (deploy/shared-execution): the node's login
-	 * gateway hot-plugs each Compute Identity volume into it. Only devices of
-	 * exactly that shape are left out of its digest (execution-host-identity.ts)
-	 * and reported as the entry's `identities`; the registry accepts only
-	 * identities whose login machine this node reserved. */
 	identityVolumes?: ExecutionHostIdentityVolumes;
-	/** Listed by its job, so a rebuild onto a new image needs no new policy.
-	 * Only `execution-host`, the node's shared execution host: LXD's `image.*`
-	 * keys are left out of its digest, and its image (`volatile.base_image`)
-	 * must be the runner image a signed release on the node pins
-	 * (runtime-node-releases.ts). Everything else stays exact. */
 	role?: RuntimeNodeInfrastructureRole;
 }
 export type RuntimeNodeInfrastructureRole = "execution-host";
-/** A declared space for image build machines (a builder and its verifier).
- * Every instance in `project` is a build machine (buildMachine below). Together
- * they may use at most the declared CPU and memory, which the policy always
- * counts against the node's headroom whether a build runs or not. So a build
- * never makes the node unavailable, and nothing else can hide in the build
- * project. `network` is the only network a build machine may join. */
 export interface RuntimeNodeBuildSpace {
 	project: string;
 	network: string;
@@ -171,28 +155,30 @@ export interface RuntimeNodeInventoryPolicy {
 	operatingMemoryBytes: number;
 	infrastructure: RuntimeNodeInfrastructure[];
 	buildSpace?: RuntimeNodeBuildSpace;
-	/** The node's code hosts (code-host.ts): each company's `code-host` VM in its own project, made by the coding
-	 * executor under the same policy. `running` of them are always reserved, like the build space; a code host
-	 * is accepted only exactly as the executor makes it. Without it, anything in such a project is unregistered. */
 	codeHosts?: CodeHostPolicy;
 	codingAuxiliary?: CodingAuxiliaryPolicy;
 	webApps?: RuntimeNodeWebAppsPolicy;
 }
-/** What the policy holds back from the node's headroom whether anything runs or not. */
 export function runtimeNodeReserved(p: RuntimeNodeInventoryPolicy): { cpuMillis: number; memoryBytes: number } {
 	const hosts = codeHostReservation(p.codeHosts);
 	const aux = codingAuxiliaryReservation(p.codingAuxiliary);
+	let infraCpu = 0;
+	let infraMemory = 0;
+	for (const i of p.infrastructure) {
+		infraCpu += i.cpuMillis;
+		infraMemory += i.memoryBytes;
+	}
 	return {
 		cpuMillis:
 			p.operatingCpuMillis +
-			p.infrastructure.reduce((sum, i) => sum + i.cpuMillis, 0) +
+			infraCpu +
 			(p.buildSpace?.cpuMillis ?? 0) +
 			hosts.cpuMillis +
 			aux.cpuMillis +
 			(p.webApps?.cpuMillis ?? 0),
 		memoryBytes:
 			p.operatingMemoryBytes +
-			p.infrastructure.reduce((sum, i) => sum + i.memoryBytes, 0) +
+			infraMemory +
 			(p.buildSpace?.memoryBytes ?? 0) +
 			hosts.memoryBytes +
 			aux.memoryBytes +
@@ -271,14 +257,13 @@ export function parseRuntimeNodeInventoryPolicy(value: unknown): RuntimeNodeInve
 	let webApps: RuntimeNodeWebAppsPolicy | undefined;
 	if (hostingWebApps) webApps = parseWebAppsPolicy(p.webApps);
 	if (
-		new Set(infrastructure.map((i) => JSON.stringify([i.project, i.name]))).size !== infrastructure.length ||
+		new Set(infrastructure.map((i) => `${i.project}\0${i.name}`)).size !== infrastructure.length ||
 		new Set(infrastructure.map((i) => i.physicalId)).size !== infrastructure.length ||
 		(buildSpace && infrastructure.some((i) => i.project === buildSpace.project)) ||
 		(buildSpace && codingAuxiliary && buildSpace.project === codingAuxiliary.project) ||
 		(webApps && infrastructure.some((i) => i.project === webApps.project)) ||
 		(webApps && buildSpace && webApps.project === buildSpace.project) ||
 		(webApps && codingAuxiliary && webApps.project === codingAuxiliary.project) ||
-		// A code host project holds its code host and nothing else.
 		infrastructure.some((i) => CODE_HOST_PROJECT.test(i.project)) ||
 		(buildSpace && CODE_HOST_PROJECT.test(buildSpace.project))
 	)
@@ -321,9 +306,6 @@ export interface RuntimeNodeInventoryContext {
 	headroomCpuMillis: number;
 	headroomMemoryBytes: number;
 	allocations: RuntimeNodeInventoryAllocation[];
-	/** Only when the policy declares an identity host: every identity this node
-	 * reserved a login or account-refresh machine for, which is when its login
-	 * gateway creates the identity's volume. The host may mount no other. */
 	acceptedIdentities?: string[];
 }
 export function parseRuntimeNodeInventoryContext(value: unknown): RuntimeNodeInventoryContext {
@@ -339,6 +321,7 @@ export function parseRuntimeNodeInventoryContext(value: unknown): RuntimeNodeInv
 	)
 		throw new Error("INVALID_NODE_INVENTORY_CONTEXT");
 	if (!Array.isArray(c.allocations) || c.allocations.length > 4096) throw new Error("INVALID_NODE_INVENTORY_CONTEXT");
+	const seenAllocationIds = new Set<string>();
 	const allocations = c.allocations.map((value) => {
 		const a = officeFields(
 			value,
@@ -348,8 +331,11 @@ export function parseRuntimeNodeInventoryContext(value: unknown): RuntimeNodeInv
 			a.physical === null ? null : officeFields(a.physical, "project,name,physicalId,configurationSha256");
 		if (!["native", "office", "login", "coding", "machine"].includes(a.providerKind as string))
 			throw new Error("INVALID_NODE_INVENTORY_CONTEXT");
+		const allocationId = text(a.allocationId, UUID_PATTERN);
+		if (seenAllocationIds.has(allocationId)) throw new Error("INVALID_NODE_INVENTORY_CONTEXT");
+		seenAllocationIds.add(allocationId);
 		return {
-			allocationId: text(a.allocationId, UUID_PATTERN),
+			allocationId,
 			providerKind: a.providerKind as RuntimeNodeInventoryAllocation["providerKind"],
 			providerId: text(a.providerId, a.providerKind === "office" ? UUID_PATTERN : /^[a-z][a-z0-9_-]{0,63}$/),
 			policySha256: officeSha(a.policySha256),
@@ -367,8 +353,6 @@ export function parseRuntimeNodeInventoryContext(value: unknown): RuntimeNodeInv
 						},
 		};
 	});
-	if (new Set(allocations.map((a) => a.allocationId)).size !== allocations.length)
-		throw new Error("INVALID_NODE_INVENTORY_CONTEXT");
 	return {
 		policy: parseRuntimeNodeInventoryPolicy(c.policy),
 		nodeVersion: integer(c.nodeVersion, Number.MAX_SAFE_INTEGER),
@@ -410,15 +394,10 @@ export interface RuntimeNodeInventoryEntry {
 		| "CODING_STANDBY_SPACE_EXCEEDED"
 		| "WEB_APP_SPACE_EXCEEDED"
 		| null;
-	/** Only on an infrastructure entry whose policy declares identityVolumes:
-	 * the identities of its identity devices, sorted. */
 	identities?: string[];
 }
 
 const SESSION_DEVICE = /^(data|custody)-([0-9a-f]{32})$/;
-/** A session's NAS folder exactly as the coding executor hot-plugs it: a
- * required directory disk at that session's data or custody root, from that
- * session's own NAS folder. Anything else under such a name is enrollment. */
 function sessionFolder(name: string, device: Readonly<Record<string, string>>): boolean {
 	const match = SESSION_DEVICE.exec(name);
 	if (!match) return false;
@@ -442,18 +421,7 @@ function sessionFolder(name: string, device: Readonly<Record<string, string>>): 
 	);
 }
 
-/** Hash configuration without disclosing cloud-init or other host secrets.
- * Volatile runtime bookkeeping is not enrollment policy; the actual physical
- * UUID is bound separately. Both local and effective configuration are hashed.
- * A member's coding machine hot-plugs each session's two NAS folders while
- * that session's turn runs (data-<worker>, custody-<worker>); they are not its
- * enrollment, so its digest covers everything else. Only a device of exactly
- * that shape is left out (sessionFolder); the coding executor checks the
- * folders' NAS placement itself. Likewise a shared execution host enrolled
- * with identityVolumes: its identity devices are left out of the digest and
- * returned as `identities`, which the registry checks one by one. An entry
- * listed by role also leaves out the `image.*` keys LXD copies from the image;
- * the observer checks the image itself against the node's signed releases. */
+// WHY: Exclude volatile.*, role image.*, and hot-plugged sessionFolder/identity devices from the digest because they are verified separately.
 export function runtimeNodeInstanceConfiguration(
 	i: LxdHostInventoryInstance,
 	identityVolumes?: ExecutionHostIdentityVolumes,
@@ -493,10 +461,6 @@ export function runtimeNodeInstanceConfigurationSha256(
 ): string {
 	return runtimeNodeInstanceConfiguration(i, identityVolumes, role).configurationSha256;
 }
-/** Configuration a build machine may carry: its limits and boot settings, the
- * keys LXD itself keeps (`volatile.*`) or copies from the image (`image.*`),
- * and the builder's own two markers. Anything else, known today or added to
- * LXD later, is refused. */
 const BUILD_CONFIG = new Set([
 	"limits.cpu",
 	"limits.memory",
@@ -517,11 +481,17 @@ const BUILD_NIC = new Set([
 	"security.mac_filtering",
 	"security.port_isolation",
 ]);
-/** A build machine as the image lane makes one: a virtual machine with an
- * allowlisted configuration (never autostarting), one root disk of a declared
- * size from a storage pool, and network interfaces only on the build space's
- * network with MAC, IPv4 and IPv6 filtering and port isolation on, like every runtime guest. It can mount no host path or
- * volume (so no company, identity or login disk) and reach no other network. */
+const BUILD_DISK_KEYS = new Set(["type", "path", "pool", "size", "size.state"]);
+const AUXILIARY_DISK_KEYS = new Set(["type", "path", "pool", "size"]);
+const INSTANCE_STATES: Readonly<Record<number, readonly [string, RuntimeNodePhysicalState]>> = {
+	102: ["Stopped", "suspended"],
+	103: ["Running", "running"],
+	106: ["Starting", "starting"],
+	107: ["Stopping", "stopping"],
+	109: ["Freezing", "stopping"],
+	110: ["Frozen", "suspended"],
+	112: ["Error", "failed"],
+};
 function buildMachine(i: LxdHostInventoryInstance, space: RuntimeNodeBuildSpace): boolean {
 	if (i.type !== "virtual-machine") return false;
 	for (const config of [i.config, i.expandedConfig])
@@ -531,7 +501,6 @@ function buildMachine(i: LxdHostInventoryInstance, space: RuntimeNodeBuildSpace)
 			if (key === "user.qorpera.image_builder" && value !== "true") return false;
 			if (key === "boot.autostart" && value !== "false") return false;
 		}
-	// The root may come from a profile (only in the expanded devices) or be the instance's own.
 	for (const [devices, required] of [
 		[i.devices, false],
 		[i.expandedDevices, true],
@@ -556,7 +525,7 @@ function buildMachine(i: LxdHostInventoryInstance, space: RuntimeNodeBuildSpace)
 				typeof device.pool !== "string" ||
 				typeof device.size !== "string" ||
 				!/^[1-9][0-9]*(\.[0-9]+)?[A-Za-z]{0,3}$/.test(device.size) ||
-				Object.keys(device).some((k) => !["type", "path", "pool", "size", "size.state"].includes(k))
+				Object.keys(device).some((k) => !BUILD_DISK_KEYS.has(k))
 			)
 				return false;
 			roots += 1;
@@ -566,16 +535,8 @@ function buildMachine(i: LxdHostInventoryInstance, space: RuntimeNodeBuildSpace)
 	return true;
 }
 function state(i: LxdHostInventoryInstance): RuntimeNodePhysicalState {
-	const states: Record<number, [string, RuntimeNodePhysicalState]> = {
-		102: ["Stopped", "suspended"],
-		103: ["Running", "running"],
-		106: ["Starting", "starting"],
-		107: ["Stopping", "stopping"],
-		109: ["Freezing", "stopping"],
-		110: ["Frozen", "suspended"],
-		112: ["Error", "failed"],
-	};
-	return states[i.statusCode]?.[0] === i.status ? states[i.statusCode][1] : "unavailable";
+	const entry = INSTANCE_STATES[i.statusCode];
+	return entry?.[0] === i.status ? entry[1] : "unavailable";
 }
 function cost(i: LxdHostInventoryInstance): { cpuMillis: number | null; memoryBytes: number | null } {
 	let cpuMillis: number | null = null,
@@ -583,39 +544,36 @@ function cost(i: LxdHostInventoryInstance): { cpuMillis: number | null; memoryBy
 	try {
 		const cpu = text(i.expandedConfig["limits.cpu"], /^[1-9][0-9]{0,3}$/);
 		cpuMillis = integer(Number(cpu) * 1000, MAX_CPU);
-	} catch {
-		/* Unlimited or pinned CPU sets have no supported exact cost. */
-	}
+	} catch {}
 	try {
 		const memory = i.expandedConfig["limits.memory"];
 		memoryBytes = integer(/^[1-9][0-9]{0,15}$/.test(memory) ? Number(memory) : lxdResourceBytes(memory), MAX_MEMORY);
-	} catch {
-		/* Unknown is not zero, including for a stopped instance. */
-	}
+	} catch {}
 	return { cpuMillis, memoryBytes };
 }
 function allocation(
 	i: LxdHostInventoryInstance,
-	c: RuntimeNodeInventoryContext,
+	allocationsById: ReadonlyMap<string, RuntimeNodeInventoryAllocation>,
 ): RuntimeNodeInventoryAllocation | null {
 	const tag = (name: string): string | undefined => {
 		const k = `user.qorpera.${name}`;
 		return i.config[k] === i.expandedConfig[k] ? i.config[k] : undefined;
 	};
+	const schema = tag("schema");
 	const kind =
-		tag("schema") === "qorpera.lxd-office-guest/v2"
+		schema === "qorpera.lxd-office-guest/v2"
 			? "office"
-			: tag("schema") === "qorpera.native-login-vm/v2"
+			: schema === "qorpera.native-login-vm/v2"
 				? "login"
-				: tag("schema") === "qorpera.native-job-vm/v1"
+				: schema === "qorpera.native-job-vm/v1"
 					? "native"
-					: tag("schema") === "qorpera.lxd-coding-vm/v2" || tag("schema") === "qorpera.lxd-coding-machine/v1"
+					: schema === "qorpera.lxd-coding-vm/v2" || schema === "qorpera.lxd-coding-machine/v1"
 						? "coding"
-						: tag("schema") === "qorpera.lxd-company-machine/v2"
+						: schema === "qorpera.lxd-company-machine/v2"
 							? "machine"
 							: null;
 	const id = kind === "native" ? tag("acquisition_id") : tag("allocation_id");
-	const expected = c.allocations.find((a) => a.allocationId === id);
+	const expected = id !== undefined ? allocationsById.get(id) : undefined;
 	if (
 		!expected ||
 		i.type !== "virtual-machine" ||
@@ -626,8 +584,7 @@ function allocation(
 		tag("instance_sha256") !== expected.instanceSha256
 	)
 		return null;
-	// Runtime plans always set local limits. Inherited overrides cannot reduce
-	// the charge or change the effective reservation behind a matching marker.
+	// WHY: Require local limits to match expanded limits so profile overrides cannot alter effective reservations.
 	if (
 		i.config["limits.cpu"] !== i.expandedConfig["limits.cpu"] ||
 		i.config["limits.memory"] !== i.expandedConfig["limits.memory"]
@@ -666,7 +623,7 @@ function auxiliaryRootDiskMatches(
 	policy: CodingAuxiliaryPolicy,
 	exactSize: boolean,
 ): boolean {
-	if (!device || Object.keys(device).some((k) => !["type", "path", "pool", "size"].includes(k))) return false;
+	if (!device || Object.keys(device).some((k) => !AUXILIARY_DISK_KEYS.has(k))) return false;
 	if (device.type !== "disk" || device.path !== "/" || device.pool !== policy.storagePool) return false;
 	if (!/^[1-9][0-9]{0,15}$/.test(device.size ?? "")) return false;
 	const bytes = Number(device.size);
@@ -831,8 +788,6 @@ export function webAppContainerMatches(space: RuntimeNodeWebAppsPolicy, i: LxdHo
 	return true;
 }
 
-/** `releasedImages`: the runner images the node's signed releases pin
- * (readNodeReleaseImages). Only entries listed by role consult it. */
 export function reconcileRuntimeNodeInventory(
 	inventory: LxdHostInventory,
 	context: RuntimeNodeInventoryContext,
@@ -852,11 +807,34 @@ export function reconcileRuntimeNodeInventory(
 		inventory.instances.length > 4096
 	)
 		throw new Error("NODE_INVENTORY_HOST_DIFFERS");
+	const allocationsById = new Map<string, RuntimeNodeInventoryAllocation>();
+	for (const item of c.allocations) {
+		allocationsById.set(item.allocationId, item);
+	}
+	const infrastructureByKey = new Map<string, RuntimeNodeInfrastructure>();
+	for (const item of p.infrastructure) {
+		infrastructureByKey.set(`${item.project}\0${item.name}`, item);
+	}
 	const seen = new Set<string>(),
 		physical = new Set<string>(),
 		managed = new Set<string>();
-	const entries: RuntimeNodeInventoryEntry[] = inventory.instances.map((i) => {
-		const key = JSON.stringify([text(i.project, NAME), text(i.name, NAME)]);
+	const builds: RuntimeNodeInventoryEntry[] = [];
+	const runningHosts: RuntimeNodeInventoryEntry[] = [];
+	const snapshotBuilders: RuntimeNodeInventoryEntry[] = [];
+	const standbys: RuntimeNodeInventoryEntry[] = [];
+	const webApps: RuntimeNodeInventoryEntry[] = [];
+	const webAppPolicy = p.webApps;
+	let buildCpu = 0;
+	let buildMemory = 0;
+	let webAppRunningCpu = 0;
+	let webAppTotalMemory = 0;
+	let webAppSingleExceeded = false;
+	let allReasonsNull = true;
+
+	const entries: RuntimeNodeInventoryEntry[] = new Array(inventory.instances.length);
+	for (let idx = 0; idx < inventory.instances.length; idx += 1) {
+		const i = inventory.instances[idx]!;
+		const key = `${text(i.project, NAME)}\0${text(i.name, NAME)}`;
 		if (seen.has(key)) throw new Error("NODE_INVENTORY_DUPLICATE_INSTANCE");
 		seen.add(key);
 		const physicalId =
@@ -866,22 +844,17 @@ export function reconcileRuntimeNodeInventory(
 				: null;
 		if (physicalId && physical.has(physicalId)) throw new Error("NODE_INVENTORY_DUPLICATE_INSTANCE");
 		if (physicalId) physical.add(physicalId);
-		// The policy keeps code host projects apart from the build space and infrastructure.
 		const host = CODE_HOST_PROJECT.test(i.project),
 			build = p.buildSpace?.project === i.project,
-			webApp = p.webApps?.project === i.project,
-			a = build || host || webApp ? null : allocation(i, c),
-			infra =
-				a || build || host || webApp
-					? undefined
-					: p.infrastructure.find((v) => v.project === i.project && v.name === i.name),
+			webApp = webAppPolicy?.project === i.project,
+			a = build || host || webApp ? null : allocation(i, allocationsById),
+			infra = a || build || host || webApp ? undefined : infrastructureByKey.get(key),
 			{ configurationSha256, identities } = runtimeNodeInstanceConfiguration(i, infra?.identityVolumes, infra?.role),
 			resources = cost(i),
 			s = state(i);
 		let category: RuntimeNodeInventoryEntry["category"] = "unmanaged",
 			reason: RuntimeNodeInventoryEntry["reason"] = "UNREGISTERED_INSTANCE";
 		if (build) {
-			// Build machines never stand for an allocation or infrastructure entry.
 			category = "build";
 			reason =
 				physicalId &&
@@ -897,13 +870,11 @@ export function reconcileRuntimeNodeInventory(
 				physicalId &&
 				resources.cpuMillis !== null &&
 				resources.memoryBytes !== null &&
-				p.webApps &&
-				webAppContainerMatches(p.webApps, i)
+				webAppPolicy &&
+				webAppContainerMatches(webAppPolicy, i)
 					? null
 					: "INSTANCE_AUTHORITY_DIFFERS";
 		} else if (host) {
-			// Exactly as the executor makes it, or unregistered. The executor never freezes one, and a frozen VM
-			// would keep its memory outside the running count.
 			if (p.codeHosts && physicalId && codeHostInstanceMatches(p.codeHosts, i.project, i)) {
 				category = "code-host";
 				reason = i.statusCode === 110 ? "INSTANCE_AUTHORITY_DIFFERS" : null;
@@ -917,23 +888,23 @@ export function reconcileRuntimeNodeInventory(
 				a.cpuMillis === resources.cpuMillis &&
 				a.memoryBytes === resources.memoryBytes &&
 				(a.physical === null ||
-					isDeepStrictEqual(a.physical, { project: i.project, name: i.name, physicalId, configurationSha256 }))
+					(a.physical.project === i.project &&
+						a.physical.name === i.name &&
+						a.physical.physicalId === physicalId &&
+						a.physical.configurationSha256 === configurationSha256))
 					? null
 					: "INSTANCE_AUTHORITY_DIFFERS";
 		} else if (infra) {
 			category = "infrastructure";
 			const image = i.config["volatile.base_image"];
 			reason = !(
-				isDeepStrictEqual(infra, {
-					project: i.project,
-					name: i.name,
-					physicalId,
-					type: i.type,
-					configurationSha256,
-					...resources,
-					...(infra.identityVolumes ? { identityVolumes: infra.identityVolumes } : {}),
-					...(infra.role ? { role: infra.role } : {}),
-				}) &&
+				infra.project === i.project &&
+				infra.name === i.name &&
+				infra.physicalId === physicalId &&
+				infra.type === i.type &&
+				infra.configurationSha256 === configurationSha256 &&
+				infra.cpuMillis === resources.cpuMillis &&
+				infra.memoryBytes === resources.memoryBytes &&
 				(identities ?? []).every((id) => accepted.has(id)) &&
 				!Object.keys(i.expandedConfig).some(
 					(k) => k.startsWith("user.qorpera.") && k !== "user.qorpera.management_vm",
@@ -973,7 +944,8 @@ export function reconcileRuntimeNodeInventory(
 			}
 		}
 		if (!reason && s === "unavailable") reason = "INSTANCE_STATE_UNAVAILABLE";
-		return {
+		if (reason !== null) allReasonsNull = false;
+		const entry: RuntimeNodeInventoryEntry = {
 			project: i.project,
 			name: i.name,
 			physicalId,
@@ -986,42 +958,78 @@ export function reconcileRuntimeNodeInventory(
 			reason,
 			...(identities ? { identities } : {}),
 		};
-	});
-	// Build machines share one declared space, stopped ones included.
-	const builds = entries.filter((e) => e.category === "build");
-	if (
-		p.buildSpace &&
-		(builds.reduce((sum, e) => sum + (e.cpuMillis ?? 0), 0) > p.buildSpace.cpuMillis ||
-			builds.reduce((sum, e) => sum + (e.memoryBytes ?? 0), 0) > p.buildSpace.memoryBytes)
-	)
-		for (const e of builds) if (e.reason === null) e.reason = "BUILD_SPACE_EXCEEDED";
-	// At most the policy's `running` code hosts are not stopped; each is the policy's size.
-	const hosts = entries.filter((e) => e.category === "code-host" && e.state !== "suspended");
-	if (p.codeHosts && hosts.length > p.codeHosts.running)
-		for (const e of hosts) if (e.reason === null) e.reason = "CODE_HOST_SPACE_EXCEEDED";
-	const snapshotBuilders = entries.filter((e) => e.category === "coding-snapshot-builder");
-	if (p.codingAuxiliary && snapshotBuilders.length > p.codingAuxiliary.maxBuilders)
-		for (const e of snapshotBuilders) if (e.reason === null) e.reason = "CODING_SNAPSHOT_BUILDER_SPACE_EXCEEDED";
-	const standbys = entries.filter((e) => e.category === "coding-standby");
-	if (p.codingAuxiliary && standbys.length > p.codingAuxiliary.maxStandby)
-		for (const e of standbys) if (e.reason === null) e.reason = "CODING_STANDBY_SPACE_EXCEEDED";
-	const webApps = entries.filter((e) => e.category === "web-app");
-	const webAppPolicy = p.webApps;
+		entries[idx] = entry;
+		if (category === "build") {
+			builds.push(entry);
+			buildCpu += entry.cpuMillis ?? 0;
+			buildMemory += entry.memoryBytes ?? 0;
+		} else if (category === "code-host") {
+			if (entry.state !== "suspended") runningHosts.push(entry);
+		} else if (category === "coding-snapshot-builder") {
+			snapshotBuilders.push(entry);
+		} else if (category === "coding-standby") {
+			standbys.push(entry);
+		} else if (category === "web-app") {
+			webApps.push(entry);
+			const entryCpu = entry.cpuMillis ?? 0;
+			const entryMemory = entry.memoryBytes ?? 0;
+			if (webAppPolicy && (entryCpu > webAppPolicy.cpuMillis || entryMemory > webAppPolicy.memoryBytes)) {
+				webAppSingleExceeded = true;
+			}
+			if (entry.state !== "suspended") webAppRunningCpu += entryCpu;
+			webAppTotalMemory += entryMemory;
+		}
+	}
+	if (p.buildSpace && (buildCpu > p.buildSpace.cpuMillis || buildMemory > p.buildSpace.memoryBytes)) {
+		for (const e of builds) {
+			if (e.reason === null) {
+				e.reason = "BUILD_SPACE_EXCEEDED";
+				allReasonsNull = false;
+			}
+		}
+	}
+	if (p.codeHosts && runningHosts.length > p.codeHosts.running) {
+		for (const e of runningHosts) {
+			if (e.reason === null) {
+				e.reason = "CODE_HOST_SPACE_EXCEEDED";
+				allReasonsNull = false;
+			}
+		}
+	}
+	if (p.codingAuxiliary && snapshotBuilders.length > p.codingAuxiliary.maxBuilders) {
+		for (const e of snapshotBuilders) {
+			if (e.reason === null) {
+				e.reason = "CODING_SNAPSHOT_BUILDER_SPACE_EXCEEDED";
+				allReasonsNull = false;
+			}
+		}
+	}
+	if (p.codingAuxiliary && standbys.length > p.codingAuxiliary.maxStandby) {
+		for (const e of standbys) {
+			if (e.reason === null) {
+				e.reason = "CODING_STANDBY_SPACE_EXCEEDED";
+				allReasonsNull = false;
+			}
+		}
+	}
 	if (
 		webAppPolicy &&
 		(webApps.length > webAppPolicy.maxContainers ||
-			webApps.some(
-				(e) => (e.cpuMillis ?? 0) > webAppPolicy.cpuMillis || (e.memoryBytes ?? 0) > webAppPolicy.memoryBytes,
-			) ||
-			webApps.filter((e) => e.state !== "suspended").reduce((sum, e) => sum + (e.cpuMillis ?? 0), 0) >
-				webAppPolicy.cpuMillis ||
-			webApps.reduce((sum, e) => sum + (e.memoryBytes ?? 0), 0) > webAppPolicy.memoryBytes)
-	)
-		for (const e of webApps) if (e.reason === null) e.reason = "WEB_APP_SPACE_EXCEEDED";
+			webAppSingleExceeded ||
+			webAppRunningCpu > webAppPolicy.cpuMillis ||
+			webAppTotalMemory > webAppPolicy.memoryBytes)
+	) {
+		for (const e of webApps) {
+			if (e.reason === null) {
+				e.reason = "WEB_APP_SPACE_EXCEEDED";
+				allReasonsNull = false;
+			}
+		}
+	}
 	const reserved = runtimeNodeReserved(p);
 	const headroomValid = reserved.cpuMillis <= c.headroomCpuMillis && reserved.memoryBytes <= c.headroomMemoryBytes;
 	return {
-		state: headroomValid && entries.every((i) => i.reason === null) ? ("ready" as const) : ("unavailable" as const),
+		state: headroomValid && allReasonsNull ? ("ready" as const) : ("unavailable" as const),
 		entries,
 		headroomValid,
 	};

@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import {
 	appendWorkerFollowUp,
 	COMPANY_STATE_FILE_MAX_BYTES,
@@ -23,10 +22,19 @@ import {
 	type CloudCompanyFolderWorkerRequest,
 	CODING_ARCHIVE_REFUSALS,
 	CODING_QUESTION_STALE,
-	sha256Hex,
 } from "./cloud-company-folder-client.ts";
+import { CloudCompanyPathNotText } from "./cloud-company-path-gateway.ts";
 import { CloudCompanyFolderRpcError } from "./cloud-company-path-refusal.ts";
+import { unavailable } from "./cloud-folder-file-tools.ts";
 import { hashedId } from "./cloud-folder-hiring.ts";
+import {
+	fitCutText,
+	fitListCount,
+	folderWriterRefusal,
+	readFolderEntry,
+	readStructuredFolderText,
+	releaseToolText,
+} from "./cloud-folder-writer-shared.ts";
 import type { CloudNativeToolIdentity } from "./cloud-native-tool-authority.ts";
 import {
 	CloudToolArgumentRefusal,
@@ -34,40 +42,14 @@ import {
 	type CloudToolContext,
 	CloudToolRefusal,
 	cloudToolJsonText,
+	redactCloudWebhookSecrets,
 } from "./cloud-native-tool-boundary.ts";
 import type { CloudNativeToolOperations } from "./cloud-native-tool-operations.ts";
 
-/*
- * `manage_worker` and `report_work` as thin writers of a folder-v2 agent's worker files (deploy/first-node/
- * RUNTIME-COMPANY-STATE-FILES.md §8 "Plan (F2-5b)" §7): each worker is a folder
- * `QorperaOS/agents/<handle>/todos/<todo>/<worker>` holding `brief.md` (what it was asked) and `results.md` (what it
- * reported, and the agent's decision). The platform's worker tool writes them as the run, through
- * `qorpera_folder_worker_commit`, which carries the tool's request so the folder core's hook checks the files against
- * it and indexes the worker in the same transaction (F2-5b-2). The commit starts nothing: the worker drain (F2-5b-3)
- * dispatches and revives.
- *
- * - dispatch: the todo's folder when it is missing, and the worker's folder with its brief; delegation, so the save
- *   carries the automatic review's approval of this call (C2 R1).
- * - followup: the brief with one more follow-up, and its earlier results removed; delegation too.
- * - decide: the results with the agent's decision; plain.
- * - report (the worker's own run): its results; plain.
- * - cancel: a run effect under its own receipt (`qorpera_folder_cancel_agent_worker`); no file.
- * - archive: a coding session's, a run effect too (`qorpera_folder_archive_coding_worker`, C3b); no file.
- *
- * A coding session is a worker whose brief names its harness and repository (C3a): the database checks it as the legacy
- * dispatch did and queues its session, and the executor's claim starts it.
- * - status: one todo's workers from the worker index, and one worker's whole results, read from its file.
- *
- * As the todo writer does, a call refuses before its receipt only what can never succeed, and every such check still
- * passes once the call's own change is saved, so a replay of the same call reaches its receipt and its stored result.
- */
-
 const TOOL_VERSION = "folder-v2/1";
-/** A todo's file name is its key (§1 "Names"), as manage_todo's. */
+const RELEASE_NAMESPACE = "qorpera.worker-release/v1";
 const TODO_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const TODO_NAME_BYTES = 64;
-/** A worker's folder below QorperaOS/, as the worker wake names it (its outputFolder, spelled
- * `QorperaOS/agents/<handle>/todos/<todo>/<worker>`, as the database takes it). */
 const WORKER_FOLDER =
 	/^agents\/([a-z0-9]+(?:-[a-z0-9]+)*)\/todos\/([a-z0-9]+(?:-[a-z0-9]+)*)\/([a-z0-9]+(?:-[a-z0-9]+)*)$/;
 
@@ -109,15 +91,6 @@ export interface CloudFolderWorkerReport {
 	readonly outputs?: readonly string[];
 }
 
-/** One release id per tool call and output, as the todo writer's (a replay showing the same read reuses it). */
-function releaseIdFor(runId: string, callId: string, outputSha256: string): string {
-	const hex = createHash("sha256")
-		.update(`qorpera.worker-release/v1:${runId}:${callId}:${outputSha256}`)
-		.digest("hex");
-	return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-${((Number.parseInt(hex[16] ?? "0", 16) & 3) | 8).toString(16)}${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
-}
-
-/** A writer's refusal of model text (a line that would start a section, a path the file cannot hold), in its words. */
 function written<T>(write: () => T): T {
 	try {
 		return write();
@@ -129,9 +102,10 @@ function written<T>(write: () => T): T {
 
 const NO_WORKER = "You have no worker with that workerKey in that todo";
 const NO_TODO = "You have no todo with that todoKey: create it with manage_todo first";
+const UNREADABLE_TODO = "That todo's file does not read as a todo; correct it with the file tools first";
+const UNREADABLE_BRIEF = "That worker's brief file is not readable text; correct it with the file tools first";
+const UNREADABLE_RESULTS = "That worker's results file is not readable text; correct it with the file tools first";
 
-/** The run agent's workers as folders of its todos. `handle` is the agent's folder name from the run context; a worker
- * run's `outputFolder` is its own folder, from its wake. */
 export class CloudFolderWorkers {
 	readonly #folder: CloudCompanyFolderClient;
 	readonly #operations: CloudNativeToolOperations;
@@ -153,7 +127,6 @@ export class CloudFolderWorkers {
 		this.#outputFolder = options.outputFolder;
 	}
 
-	/** A todo's folder and a worker's in it, or a refusal the model can act on. */
 	#where(todoKey: string, workerKey?: string): { todo: string; todoFolder: string; folder: string } {
 		if (!TODO_NAME.test(todoKey) || Buffer.byteLength(todoKey) > TODO_NAME_BYTES)
 			throw new CloudToolRefusal(
@@ -169,20 +142,30 @@ export class CloudFolderWorkers {
 		const where = this.#where(request.todoKey, request.workerKey);
 		if (request.action === "cancel") return this.#cancel(request, where.folder, context);
 		if (request.action === "archive") return this.#archive(request, where.folder, context);
-		// A commit no one can complete would fence this run's later operations: refuse before writing anything.
 		if (!this.#operations.completesFolderCommits) throw new Error("This run cannot complete folder writes");
 		const signal = context.signal;
 		const now = new Date().toISOString();
 		if (request.action === "dispatch") {
 			const actionReviewId = this.#approval(context);
-			const found = await this.#folder.readText(where.todo, COMPANY_STATE_FILE_MAX_BYTES, signal);
+			const [todoResult, todoFolderResult] = await Promise.allSettled([
+				readStructuredFolderText(
+					this.#folder,
+					where.todo,
+					COMPANY_STATE_FILE_MAX_BYTES,
+					signal,
+					UNREADABLE_TODO,
+					"saved",
+				),
+				readFolderEntry(this.#folder, where.todoFolder, signal, "saved"),
+			]);
+			if (todoResult.status === "rejected") throw todoResult.reason;
+			const found = todoResult.value;
 			const parsed = found ? parseCompanyStateFile(where.todo, found.text) : null;
 			const todo: TodoFile | null = parsed?.ok && parsed.file.kind === "todo" ? parsed.file : null;
 			if (!todo) throw new CloudToolRefusal(NO_TODO);
 			if (todo.status !== "open" && todo.status !== "blocked")
 				throw new CloudToolRefusal("That todo is closed: a worker belongs to an open or blocked todo");
 			const species = request.species ?? "in-house";
-			// A coding session's brief names its harness and repository: without them it can never be written.
 			if (species === "coding" && (request.harness === undefined || request.repository === undefined))
 				throw new CloudToolRefusal("A coding session needs a harness, a repository and read access");
 			const coding =
@@ -217,10 +200,9 @@ export class CloudFolderWorkers {
 					followUp: null,
 				}),
 			);
+			if (todoFolderResult.status === "rejected") throw todoFolderResult.reason;
 			const units: CloudCompanyFolderUnit[] = [];
-			// The folder core never invents a parent folder.
-			if (!(await this.#folder.read(where.todoFolder, signal)).entry)
-				units.push({ op: "mkdir", path: where.todoFolder });
+			if (!todoFolderResult.value) units.push({ op: "mkdir", path: where.todoFolder });
 			units.push({
 				op: "new_folder",
 				path: where.folder,
@@ -285,9 +267,22 @@ export class CloudFolderWorkers {
 		if (request.action === "followup") {
 			const actionReviewId = this.#approval(context);
 			const briefPath = `${where.folder}/brief.md`;
-			const brief = await this.#folder.readText(briefPath, COMPANY_STATE_FILE_MAX_BYTES, signal);
+			const [briefResult, resultsResult] = await Promise.allSettled([
+				readStructuredFolderText(
+					this.#folder,
+					briefPath,
+					COMPANY_STATE_FILE_MAX_BYTES,
+					signal,
+					UNREADABLE_BRIEF,
+					"saved",
+				),
+				readFolderEntry(this.#folder, `${where.folder}/results.md`, signal, "saved"),
+			]);
+			if (briefResult.status === "rejected") throw briefResult.reason;
+			const brief = briefResult.value;
 			if (!brief) throw new CloudToolRefusal(NO_WORKER);
-			const results = (await this.#folder.read(`${where.folder}/results.md`, signal)).entry;
+			if (resultsResult.status === "rejected") throw resultsResult.reason;
+			const results = resultsResult.value;
 			const text = workerTextNormal(request.text ?? "");
 			const next = written(() => appendWorkerFollowUp(briefPath, brief.text, text, now));
 			const units: CloudCompanyFolderUnit[] = [
@@ -298,7 +293,6 @@ export class CloudFolderWorkers {
 					expectedVersion: brief.entry.version,
 				},
 			];
-			// The earlier report goes with the follow-up: the worker reports again.
 			if (results)
 				units.push({ op: "delete", path: `${where.folder}/results.md`, expectedVersion: results.version });
 			return this.#commit(
@@ -311,9 +305,15 @@ export class CloudFolderWorkers {
 				actionReviewId,
 			);
 		}
-		// decide
 		const resultsPath = `${where.folder}/results.md`;
-		const found = await this.#folder.readText(resultsPath, COMPANY_STATE_FILE_MAX_BYTES, signal);
+		const found = await readStructuredFolderText(
+			this.#folder,
+			resultsPath,
+			COMPANY_STATE_FILE_MAX_BYTES,
+			signal,
+			UNREADABLE_RESULTS,
+			"saved",
+		);
 		const parsed = found ? parseCompanyStateFile(resultsPath, found.text) : null;
 		const results: WorkerResultsFile | null =
 			parsed?.ok && parsed.file.kind === "worker-results" ? parsed.file : null;
@@ -345,11 +345,9 @@ export class CloudFolderWorkers {
 		);
 	}
 
-	/** The worker run's report: its results file, in the folder its wake names. */
 	async report(request: CloudFolderWorkerReport, context: CloudToolContext): Promise<CloudToolContent> {
 		const folder = this.#outputFolder;
 		const below = folder === undefined ? null : osRelative(folder);
-		// Spelled exactly as the database takes a worker's folder: QorperaOS/, then the folder's key.
 		const match = below === null || folder !== osPath(below) ? null : WORKER_FOLDER.exec(below);
 		if (!folder || !match || osPath(`agents/${match[1]}/todos`) !== this.#todos)
 			throw new Error("This worker's folder is not known");
@@ -367,7 +365,7 @@ export class CloudFolderWorkers {
 				files: [...(request.outputs ?? [])],
 			}),
 		);
-		const current = (await this.#folder.read(resultsPath, signal)).entry;
+		const current = await readFolderEntry(this.#folder, resultsPath, signal, "saved");
 		const units: CloudCompanyFolderUnit[] = [
 			{
 				op: "write",
@@ -390,8 +388,8 @@ export class CloudFolderWorkers {
 				target: { path: resultsPath },
 				requiresCompanyRevision: true,
 			},
-			// The folder core decides at the commit, under this call's receipt.
 			authorize: async () => {},
+			refused: folderWriterRefusal,
 			perform: async (_operation, { receiptId, signal: performSignal }) => {
 				const staged = await this.#folder.stage(units, performSignal);
 				const committed = await this.#folder.workerCommitStaged(
@@ -422,8 +420,6 @@ export class CloudFolderWorkers {
 		});
 	}
 
-	/** One todo's workers, newest first, as many as fit one result (`fits`); `workerKey` shows one worker with its whole
-	 * results, read from its file and released with the result. */
 	async status(
 		request: CloudFolderWorkerStatus,
 		context: CloudToolContext,
@@ -437,7 +433,6 @@ export class CloudFolderWorkers {
 		const where = this.#where(request.todoKey, request.workerKey);
 		let page: CloudCompanyFolderWorkerPage;
 		try {
-			// The index filters and pages (16 at most, newest first): only what one result can show crosses the wire.
 			page = await this.#folder.agentWorkers(
 				{
 					todoKey: request.todoKey,
@@ -455,7 +450,7 @@ export class CloudFolderWorkers {
 					: new CloudToolArgumentRefusal(
 							"cursor must be a nextCursor from an earlier page of this todo, unchanged; if it is refused, start again without it",
 						);
-			throw error;
+			return unavailable(error, "read");
 		}
 		const shown = page.workers;
 		const frame = { schema: "qorpera.agent-workers/v1", runId: this.#identity.runId, todoKey: request.todoKey };
@@ -466,34 +461,68 @@ export class CloudFolderWorkers {
 		if (request.workerKey !== undefined) {
 			const one = shown[0];
 			const resultsPath = `${where.folder}/results.md`;
-			const found = one ? await this.#folder.readText(resultsPath, COMPANY_STATE_FILE_MAX_BYTES, signal) : null;
+			let found: Awaited<ReturnType<CloudCompanyFolderClient["readText"]>> = null;
+			if (one) {
+				try {
+					found = await this.#folder.readText(resultsPath, COMPANY_STATE_FILE_MAX_BYTES, signal);
+				} catch (error) {
+					if (!(error instanceof CloudCompanyPathNotText)) unavailable(error, "read");
+				}
+			}
 			const parsed = found ? parseCompanyStateFile(resultsPath, found.text) : null;
 			const results = parsed?.ok && parsed.file.kind === "worker-results" ? parsed.file : null;
-			const output = cloudToolJsonText({
-				...frame,
-				workers: one
-					? [
-							{
-								...view(one),
-								...(results
-									? {
-											summary: results.summary,
-											needs: results.needs,
-											outputs: results.files,
-											results: resultsPath,
-										}
-									: {}),
-							},
-						]
-					: [],
-				moreWorkers: 0,
-				nextCursor: null,
-			});
+			const renderWorker = (summary: string, needs: string | null, truncated: boolean) =>
+				redactCloudWebhookSecrets(
+					cloudToolJsonText({
+						...frame,
+						workers: one
+							? [
+									{
+										...view(one),
+										...(results
+											? {
+													summary,
+													needs,
+													outputs: results.files,
+													results: resultsPath,
+													...(truncated ? { resultsTruncated: true } : {}),
+												}
+											: {}),
+									},
+								]
+							: [],
+						moreWorkers: 0,
+						nextCursor: null,
+					}),
+				);
+			let output: string;
+			if (one && results) {
+				const full = renderWorker(results.summary, results.needs, false);
+				if (fits(full)) {
+					output = full;
+				} else {
+					const cutSummary = fitCutText(
+						results.summary,
+						(summary, truncated) => renderWorker(summary, results.needs, truncated),
+						fits,
+					);
+					output =
+						fits(cutSummary) || results.needs === null
+							? cutSummary
+							: fitCutText(results.needs, (needs) => renderWorker("", needs, true), fits);
+				}
+			} else {
+				output = renderWorker("", null, false);
+			}
 			if (found && results) {
-				const outputSha256 = sha256Hex(new TextEncoder().encode(output));
-				await this.#folder.release(
-					releaseIdFor(this.#identity.runId, context.callId, outputSha256),
-					[
+				const released = await releaseToolText({
+					folder: this.#folder,
+					runId: this.#identity.runId,
+					callId: context.callId,
+					namespace: RELEASE_NAMESPACE,
+					rawOutput: output,
+					alreadyRedacted: true,
+					reads: [
 						{
 							path: found.entry.path,
 							version: found.entry.version,
@@ -501,9 +530,9 @@ export class CloudFolderWorkers {
 							fileSha256: found.entry.file.fileSha256,
 						},
 					],
-					outputSha256,
 					signal,
-				);
+				});
+				return { kind: "text", value: released };
 			}
 			return { kind: "text", value: output };
 		}
@@ -516,19 +545,14 @@ export class CloudFolderWorkers {
 				nextCursor: left === 0 ? null : (shown[count - 1]?.cursor ?? null),
 			});
 		};
-		// Grown from one worker, so a wide page is never rendered whole.
-		let count = Math.min(shown.length, 1);
-		while (count < shown.length && fits(render(count + 1))) count++;
-		return { kind: "text", value: render(count) };
+		const fitted = fitListCount(shown.length, render, fits);
+		return { kind: "text", value: fitted.text };
 	}
 
-	/** The automatic review's approval of this call, which a dispatch or follow-up (delegation) carries. */
 	#approval(context: CloudToolContext): string | undefined {
 		return context.actionReviewId;
 	}
 
-	/** The unit that says how the change set went: a dispatch's worker folder (its last unit; a todo folder another
-	 * dispatch made first is no failure), a follow-up's brief (its first), and the one file of a decision or a report. */
 	#unit(committed: CloudCompanyFolderCommitResult, decisive: "first" | "last") {
 		const unit = decisive === "first" ? committed.units[0] : committed.units.at(-1);
 		if (!unit) throw new Error("Company folder commit answered no unit");
@@ -562,6 +586,7 @@ export class CloudFolderWorkers {
 				requiresCompanyRevision: true,
 			},
 			authorize: async () => {},
+			refused: folderWriterRefusal,
 			perform: async (_operation, { receiptId, signal: performSignal }) => {
 				const staged = await this.#folder.stage(units, performSignal);
 				const reviewId =
@@ -645,8 +670,6 @@ export class CloudFolderWorkers {
 		});
 	}
 
-	/** A coding session's archive (C3b): SQL's refusal (not a coding session, or a new turn since the agent was asked)
-	 * is the tool's answer, in SQL's words. */
 	async #archive(
 		request: CloudFolderWorkerChange,
 		folder: string,
@@ -684,8 +707,6 @@ export class CloudFolderWorkers {
 		};
 	}
 
-	/** A worker's cancel (F2-5b): a coding session with a new turn since the agent was asked about it (C3c) is SQL's
-	 * refusal, in SQL's words. */
 	async #cancel(
 		request: CloudFolderWorkerChange,
 		folder: string,

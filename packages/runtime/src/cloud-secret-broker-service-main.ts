@@ -92,8 +92,6 @@ function brokerDatabase(value: string): {
 	return { host: url.hostname, port, user, password, database: "postgres" };
 }
 
-/** An optional credential: absent means the feature stays off. Any other
- * failure still fails closed. */
 async function readOptionalCredential(directory: string, name: string): Promise<string | undefined>;
 async function readOptionalCredential<T>(
 	directory: string,
@@ -175,8 +173,6 @@ function parseLoginHelper(value: string): { socketPath: string; token: string } 
 	return { socketPath: input.socketPath, token: input.token };
 }
 
-/** A company's own keys (`qorpera.cloud-secret-keyring/v1`), or the shared vault's master keys
- * (`qorpera.cloud-secret-master-keys/v1`), from which each company's key is derived. */
 function parseKeyring(value: string, masterKeys = false): CloudSecretKeyring {
 	const input = closedPlainRecord(JSON.parse(value), ["schema", "keys"], "Cloud secret keyring");
 	if (
@@ -212,11 +208,6 @@ function parseKeyring(value: string, masterKeys = false): CloudSecretKeyring {
 	}
 }
 
-/**
- * Runs only in the independently credentialed cloud broker process. Connector
- * adapters are compiled into this process; none can be supplied by a model,
- * Company File recipe, runner, or database row.
- */
 export async function runCloudSecretBrokerServiceMain(
 	environment: NodeJS.ProcessEnv = process.env,
 	adapters: readonly CloudSecretConnectorAdapter[] = [],
@@ -225,10 +216,7 @@ export async function runCloudSecretBrokerServiceMain(
 	const directory = environment.CREDENTIALS_DIRECTORY;
 	if (!directory || !isAbsolute(directory)) throw new Error("Cloud secret broker requires systemd credentials");
 	const configValue: unknown = JSON.parse(await readCredential(directory, "qorpera-cloud-secret-config"));
-	// memberOrigins (optional, v2): the member app origins allowed to post a capture from a browser.
 	const withOrigins = !!configValue && typeof configValue === "object" && Object.hasOwn(configValue, "memberOrigins");
-	// v2 is one company's broker (`brokerAuthorityId`); v3 is the shared vault (`principalId`, Vault By
-	// Default), which serves every company created after its start time.
 	const shared =
 		!!configValue &&
 		typeof configValue === "object" &&
@@ -259,30 +247,19 @@ export async function runCloudSecretBrokerServiceMain(
 		},
 		"Cloud secret broker",
 	);
-	// One company's broker proves its authority with its capability; the shared vault derives every
-	// company's capability, and its own, from its principal secret.
 	const brokerCapability = await readCredential(
 		directory,
 		shared ? "qorpera-cloud-secret-principal" : "qorpera-cloud-secret-control",
 	);
 	const runtimeToken = await readCredential(directory, "qorpera-cloud-secret-runtime");
-	// Bundle v88: the coding executor's own bearer for repository credentials.
-	// Only a broker whose company runs coding sessions gets it (a drop-in);
-	// without it the route answers 404. Never the runtime token guests hold.
 	const codingExecutorToken = await readOptionalCredential(directory, "qorpera-cloud-secret-coding-executor");
-	// Model logins in the vault (Stateless Compute step 1, change 2): the login helper's socket
-	// and token. Without it the vault hands logins out as stored and never renews them.
 	const loginHelperText = await readOptionalCredential(directory, "qorpera-cloud-secret-login-helper");
 	const loginHelper = loginHelperText === undefined ? undefined : parseLoginHelper(loginHelperText);
-	// Sign in with ChatGPT (built switched off): Qorpera's client registration with OpenAI, which the
-	// operator adds once OpenAI approves Qorpera. Without it no plan sign-in starts, and plan logins are
-	// neither renewed nor ended here.
 	const chatGptPlanText = await readOptionalCredential(directory, "qorpera-cloud-secret-chatgpt-plan");
 	let chatGptPlanClient: ReturnType<typeof parseChatGptPlanClient> | undefined;
 	try {
 		chatGptPlanClient = chatGptPlanText === undefined ? undefined : parseChatGptPlanClient(chatGptPlanText);
 	} catch {
-		// A broken plan registration must not stop every company's vault: plans stay off, and the operator sees it.
 		console.error("Cloud secret broker: the ChatGPT plan credential is invalid; ChatGPT plan sign-ins stay off.");
 	}
 	const chatGptPlan = chatGptPlanClient ? new ChatGptPlanOAuth({ client: chatGptPlanClient }) : undefined;
@@ -305,9 +282,6 @@ export async function runCloudSecretBrokerServiceMain(
 	const keyring = shared
 		? parseKeyring(await readCredential(directory, "qorpera-cloud-secret-master-keys"), true)
 		: parseKeyring(await readCredential(directory, "qorpera-cloud-secret-keyring"));
-	// Step 7 production connectors and their OAuth routes exist only when the
-	// operator supplies the connectors credential. The canary and any adapters
-	// passed by the caller are kept either way.
 	const connectorsText = await readOptionalCredential(directory, "qorpera-cloud-secret-connectors");
 	const connectors = connectorsText
 		? composeCloudConnectorService(parseCloudConnectorServiceConfig(connectorsText), memberOrigins)
@@ -323,7 +297,6 @@ export async function runCloudSecretBrokerServiceMain(
 		database: database.database,
 		ssl,
 		application_name: shared ? "qorpera-shared-vault" : "qorpera-cloud-secret-broker",
-		// The shared vault runs every company's calls and background passes on one pool.
 		max: shared ? 8 : 2,
 		min: 0,
 		allowExitOnIdle: true,
@@ -332,15 +305,11 @@ export async function runCloudSecretBrokerServiceMain(
 		statement_timeout: 4000,
 		idle_in_transaction_session_timeout: 4000,
 	});
-	// An idle session the pooler or the server ends is an `error` on the pool; without a listener it would end the
-	// vault. The pool drops that client and opens a new one on demand.
 	pool.on("error", (error) => {
 		console.error(
 			`Cloud secret broker: an idle database session ended (class: ${cloudVaultFailureClass(markCloudVaultDatabaseFailure(error))}); the next call opens a new one.`,
 		);
 	});
-	// The vault's one door to its database: a failure leaves it marked with its class, so a request answers 503 `busy`
-	// for a lost session and the background passes log the class (3 November 2026).
 	const databaseClient = {
 		async query<Row extends Record<string, unknown>>(text: string, values: readonly unknown[]) {
 			try {
@@ -350,8 +319,6 @@ export async function runCloudSecretBrokerServiceMain(
 			}
 		},
 	};
-	// G2-6a: a native host's request holds its run's lease before a runtime-token route serves its binding. The holder
-	// travels as a bound parameter, never in the statement text.
 	const proveBinding: NativeBindingProof = async (binding, holder) => {
 		const result = await databaseClient.query<{ proven: boolean }>(
 			"select public.qorpera_native_binding_proven($1::jsonb, $2) as proven",
@@ -403,7 +370,6 @@ export async function runCloudSecretBrokerServiceMain(
 			adapters: [...adapters, ...(connectors?.adapters ?? [])],
 		});
 		const helper = loginHelper ? new ModelLoginHelperClient(loginHelper) : undefined;
-		// Members' sign-ins to the vault: the broker collects finished Codex ones in the background.
 		const signIns =
 			helper || chatGptPlan
 				? new CloudModelLoginSignIns({
@@ -413,26 +379,17 @@ export async function runCloudSecretBrokerServiceMain(
 						...(chatGptPlan ? { plan: new ChatGptPlanSignIns({ oauth: chatGptPlan, authority, keyring }) } : {}),
 					})
 				: undefined;
-		// Model logins in the vault (Stateless Compute step 1). The helper renews and runs a
-		// member's sign-in; without it a login is handed out as stored, nothing renews it, and
-		// the sign-in route answers 404.
 		const modelLogins = new CloudModelLoginVault({
 			authority,
 			keyring,
 			...(helper ? { renewer: helper } : {}),
 			...(chatGptPlan ? { chatGptPlan } : {}),
 		});
-		// The vault's upkeep: it renews idle logins itself (Codex logins only with the helper, plan logins
-		// only with the plan client) and ends unused plan logins at OpenAI.
-		// Usage of vault logins needs no helper: the broker reads it with the pass, also for the daily usage check of the
-		// logins at their usage limit (20260930575000).
 		const modelLoginUsage = new CloudModelLoginUsage({ authority, keyring });
 		const upkeep = new CloudModelLoginUpkeep({
 			vault: modelLogins,
 			usage: { recheck: (signal) => modelLoginUsage.recheck(signal) },
 		});
-		// Disconnected and deleted connections' tokens, cancelled at the provider once a minute (D6).
-		// Without the connectors credential Google's revoke still works; GitHub's waits for its client.
 		const revocations = new CloudConnectorTokenRevocationUpkeep({
 			revocations: new CloudConnectorTokenRevocations({
 				authority,
@@ -440,15 +397,12 @@ export async function runCloudSecretBrokerServiceMain(
 				revoker: connectors?.revoker ?? new CloudConnectorTokenRevoker(),
 			}),
 		});
-		// Deliveries to the company's signed hooks, checked against their signing secrets every five seconds (W1b).
 		const verifications = new CloudEventVerificationUpkeep({
 			verifications: new CloudEventVerifications({ authority, keyring }),
 		});
-		// The company's bank summary, kept current when the vault has the Enable Banking application.
 		const bankSyncs = connectors?.bank
 			? new CloudBankSyncUpkeep({ syncs: new CloudBankSyncs({ authority, keyring, bank: connectors.bank }) })
 			: undefined;
-		// The company's Digital Post, fetched into the database when the vault has Qorpera's certificate.
 		const digitalPostSyncs = connectors?.digitalPost
 			? new CloudDigitalPostSyncUpkeep({
 					syncs: new CloudDigitalPostSyncs({
@@ -496,8 +450,6 @@ export async function runCloudSecretBrokerServiceMain(
 		} finally {
 			process.removeListener("SIGINT", shutdown);
 			process.removeListener("SIGTERM", shutdown);
-			// All at once: the server stops taking requests while a renewal in flight finishes, so a
-			// stop stays within the unit's 90 s.
 			await Promise.all([
 				upkeep.close(),
 				revocations.close(),
@@ -506,6 +458,7 @@ export async function runCloudSecretBrokerServiceMain(
 				digitalPostSyncs?.close(),
 				gmailMailboxes?.close(),
 				signIns?.close(),
+				modelLoginUsage.close(),
 				service.close(),
 			]);
 		}
@@ -515,8 +468,6 @@ export async function runCloudSecretBrokerServiceMain(
 	}
 }
 
-/** The shared vault (Vault By Default): every company created after its start time, each on its own
- * authority, with the same routes and background work as one company's broker. */
 async function runSharedVault(options: {
 	principal: PostgresCloudSecretBrokerPrincipal;
 	database: ReturnType<typeof brokerDatabase>;
@@ -631,11 +582,14 @@ async function listenSharedVaultCompanies(
 		}
 		if (signal.aborted) return;
 		await new Promise<void>((resolveWait) => {
-			const timer = setTimeout(resolveWait, backoffMs);
 			const stopWait = (): void => {
 				clearTimeout(timer);
 				resolveWait();
 			};
+			const timer = setTimeout(() => {
+				signal.removeEventListener("abort", stopWait);
+				resolveWait();
+			}, backoffMs);
 			signal.addEventListener("abort", stopWait, { once: true });
 		});
 		backoffMs = Math.min(backoffMs * 2, 30_000);

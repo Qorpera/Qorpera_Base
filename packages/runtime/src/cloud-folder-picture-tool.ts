@@ -1,22 +1,3 @@
-/*
- * make_picture (deploy/first-node/RUNTIME-INTERFACE-APPS.md §3c; Jonas, 13 November 2026: "I would also turn on agents
- * generating images of course"): an agent makes one picture from a prompt, and it is saved as a PNG file in the company
- * folder, as company_write saves a file.
- *
- * - The picture is made through the run's picture lane (cloud-picture-channel.ts): a side thread of the run's own Codex,
- *   on the run's own sign-in, the one thread of the run with Codex's image tool on. The lane is attached only for a
- *   Codex login's run, and the company runtime offers this tool only there.
- * - Where it may be saved is company_write's rule: the folder core decides at the commit, a protected path parks the
- *   change for review, a missing folder is refused. Before anything is spent, the tool refuses a path whose folder is
- *   not there and a path that is a folder or a link. A file already there is replaced only under the version the
- *   agent gives (`expectedVersion`), checked at the commit as company_write's is, so a repeat of a call that was saved
- *   reaches its receipt (it makes a picture it then throws away).
- * - Under `apps/<name>/` the owner check is save_app's: a picture in another agent's or a member's app is reviewed as
- *   delegation (`prepare` says so); an app's `icons/` hold save_app's SVGs and take no picture.
- * - The answer is company_write's with the picture's facts, and the picture itself follows it, fitted as company_read
- *   fits an image (cloud-folder-images.ts), when it was saved or parked for review and is the one just made.
- */
-
 import { APP_ICONS_FOLDER } from "@qorpera/cloud-client/app-icons";
 import { companyPathKey, osRelative } from "@qorpera/cloud-client/company-state-files";
 import {
@@ -69,28 +50,21 @@ import type { CloudRuntimeToolOperation } from "./cloud-runtime-observability.ts
 import { fitsOneResult } from "./cloud-worker-tools.ts";
 
 const MIB = 1024 * 1024;
-/** The calls a run's make_picture remembers, by operationKey, for the run's life: the newest this many, each with its
- * answer (or that its outcome is unconfirmed), and the picture itself for the newest few. A repeat of the same call is
- * answered from here and makes no picture: the receipt would answer it the same way, but only after a picture was
- * made, since the ledger has no read of a completed operation by key that starts nothing. */
 const REMEMBERED_CALLS = 256;
 const REMEMBERED_PICTURES = 4;
 
-/** What make_picture tells the agent (at most 4096 bytes, as every tool's description). */
 export const CLOUD_MAKE_PICTURE_DESCRIPTION = [
 	"Make one picture of something that does not exist yet (the company's own product idea, a scene, a look, an illustration for an app) and save it as a PNG at path; one picture per call. A real thing is shown by its real picture: for a real product, person or place, or a competitor's product, save a screenshot of the maker's own picture instead. A generated picture is never passed off as a photo of something real: where an app shows one, it says drawn or illustration.",
 	"The answer shows you the picture: look at it, and when it is not good enough, call again with a better prompt and a new operationKey, with the answer's version as expectedVersion to replace it. The result's state is applied only when it was saved.",
 	`path ends in .png, in a folder that exists (COMPANY_FILE_PARENT_MISSING otherwise: make it with company_mkdir); pictures for an app go into its folder, such as apps/<name>/pictures/, before the save_app that shows them. A picture is at most ${MAX_CLOUD_PICTURE_BYTES / MIB} MiB. Each picture uses the member's own ChatGPT plan, which limits how many it makes: make the ones the work needs.`,
 ].join("\n");
 
-/** What follows a saved picture's answer. */
 const SAVED_NEXT =
 	"Saved. Look at the picture: if it is not good enough, call again with a better prompt, a new operationKey and this version as expectedVersion.";
 
-/** A path among the company's pages and tables, whose change shows in the run's conversation with Undo (I10). */
-const pagesPath = (path: string): boolean => /^(?:interfaces|tables)\//.test(osRelative(companyPathKey(path)) ?? "");
+const pagesPath = (targetPath: string): boolean =>
+	/^(?:interfaces|tables)\//.test(osRelative(companyPathKey(targetPath)) ?? "");
 
-/** A refusal before anything was saved: the call's own words for each reason no picture came back. */
 function pictureRefusal(error: unknown): never {
 	if (error instanceof CloudPictureUnavailable)
 		throw new CloudToolRefusal(
@@ -127,13 +101,13 @@ function pictureRefusal(error: unknown): never {
 
 export async function cloudPictureForeignOwner(
 	folder: CloudCompanyFolderClient,
-	path: string,
+	targetPath: string,
 	owner: string,
 	signal: AbortSignal,
 ): Promise<boolean> {
-	const app = appPath(path);
+	const app = appPath(targetPath);
 	if (!app) return false;
-	await refuseRetiredPath(folder, path, signal, "saved");
+	await refuseRetiredPath(folder, targetPath, signal, "saved");
 	let stored: Awaited<ReturnType<CloudCompanyFolderClient["readText"]>> = null;
 	try {
 		stored = await folder.readText(`${APPS_FOLDER}/${app.name}/${APP_MANIFEST}`, APP_MANIFEST_MAX_BYTES, signal);
@@ -149,12 +123,9 @@ interface PictureRequest {
 	readonly path: string;
 	readonly prompt: string;
 	readonly expectedVersion: string | null;
-	/** Read before the review (prepare): the picture goes into another agent's or a member's app. */
 	readonly foreignOwner?: true;
 }
 
-/** make_picture of a folder-v2 run whose login makes pictures. `operations` takes the receipt of its change;
- * `pictures` is the run's picture lane, which the session attaches. */
 export function cloudPictureTool(options: {
 	folder: CloudCompanyFolderClient;
 	operations: CloudNativeToolOperations;
@@ -163,14 +134,12 @@ export function cloudPictureTool(options: {
 }): CloudNativeTool {
 	const { folder, operations, identity, pictures } = options;
 	const owner = identity.staffAgentId.toLowerCase();
-	// The calls this run answered past their receipt, by operationKey (REMEMBERED_CALLS): `reply` null for one whose
-	// outcome is unconfirmed. Oldest first.
+	// WHY: Ledger has no read-only lookup by operationKey, so caching answered calls avoids generating a second paid picture on replay.
 	const answered = new Map<string, { readonly call: string; reply: CloudToolContent | null }>();
 	const remember = (key: string, call: string, reply: CloudToolContent | null): void => {
 		answered.delete(key);
 		answered.set(key, { call, reply });
 		while (answered.size > REMEMBERED_CALLS) answered.delete(answered.keys().next().value as string);
-		// Only the newest few keep their picture: up to 1 MiB each.
 		let pictured = 0;
 		for (const entry of [...answered.values()].reverse()) {
 			if (!entry.reply?.image) continue;
@@ -248,8 +217,6 @@ export function cloudPictureTool(options: {
 				expectedVersion: value.expectedVersion === undefined ? null : version(value.expectedVersion, true),
 			};
 		},
-		// A picture in another agent's or a member's app changes that app, as save_app does: it is reviewed as delegation.
-		// Read before the review, so its effect class is the one that runs.
 		async prepare(value, context) {
 			const request = value as unknown as PictureRequest;
 			return (await cloudPictureForeignOwner(folder, request.path, owner, context.signal))
@@ -259,10 +226,8 @@ export function cloudPictureTool(options: {
 		refused: cloudFolderRefusal,
 		async execute(value, context) {
 			const request = value as unknown as PictureRequest;
-			// A commit no one can complete would fence this run's later operations: refuse before anything is spent.
 			if (!operations.completesFolderCommits) throw new Error("This run cannot complete folder writes");
 			context.observation?.update({ inputBytes: Buffer.byteLength(request.prompt) });
-			// A repeat of a call this run already answered (its answer was lost on the way) costs no second picture.
 			const call = sha256Hex(
 				Buffer.from(
 					cloudToolJsonText({
@@ -279,16 +244,12 @@ export function cloudPictureTool(options: {
 					throw new CloudToolRefusal(
 						"OPERATION_KEY_USED: this operationKey was used for another picture in this run; nothing was made. Use a new operationKey for a new picture.",
 					);
-				// Its outcome stays as unconfirmed as the receipt would leave it, without another picture.
 				if (earlier.reply === null) throw new Error("An earlier call of this picture has an unconfirmed outcome");
-				// A saved or parked picture among the company's pages is noted again, as a repeat of company_write's change
-				// is: the note of the call before may have failed, and SQL notes each commit once.
 				const state = (earlier.reply.value as Record<string, JsonValue> | null)?.state;
 				if ((state === "applied" || state === "proposed") && pagesPath(request.path))
 					await folder.noteInterfaceChanges(context.signal);
 				return { ...earlier.reply };
 			}
-			// What would refuse the picture anyway is checked before it is made: the member's plan pays for each one.
 			await refuseRetiredPath(folder, request.path, context.signal, "saved");
 			const parent = request.path.split("/").slice(0, -1).join("/");
 			if (parent !== "") {
@@ -318,18 +279,17 @@ export function cloudPictureTool(options: {
 				return pictureRefusal(error);
 			}
 			if (made.png.byteLength > MAX_CLOUD_PICTURE_BYTES) pictureRefusal(new CloudPictureFailure("too_large"));
-			// The picture decodes as a PNG, or it is not saved; the model sees it fitted as company_read fits an image.
 			let view: FolderImageView;
 			try {
-				view = await oneImageAtATime(context.signal, async () => folderImageView(made.png));
+				view = await oneImageAtATime(context.signal, async () =>
+					folderImageView(made.png, { fastPathValidPng: true }),
+				);
 			} catch (error) {
 				if (!(error instanceof FolderImageRefusal)) throw error;
 				return pictureRefusal(new CloudPictureFailure("invalid"));
 			}
 			if (view.format !== "png") pictureRefusal(new CloudPictureFailure("invalid"));
 			const fileSha256 = sha256Hex(made.png);
-			// The picture model's own words for the prompt, when they differ: never more than a description's bound (the lane
-			// cuts them there), and left out when the answer would not reach the model whole with them (below).
 			const revised =
 				made.revisedPrompt !== undefined && made.revisedPrompt !== request.prompt
 					? Buffer.byteLength(made.revisedPrompt) <= MAX_CLOUD_PICTURE_PROMPT_BYTES && !made.revisedPromptCut
@@ -343,7 +303,6 @@ export function cloudPictureTool(options: {
 						tool: "make_picture",
 						toolVersion: TOOL_VERSION,
 						logicalOperationKey: request.operationKey,
-						// The call, not the picture: a repeat of the same call is the same operation, and replays its receipt.
 						arguments: {
 							path: request.path,
 							expectedVersion: request.expectedVersion,
@@ -352,11 +311,9 @@ export function cloudPictureTool(options: {
 						target: { path: request.path },
 						requiresCompanyRevision: true,
 					},
-					// The folder core decides at the commit, under this call's receipt.
 					authorize: async () => {},
 					refused: cloudFolderRefusal,
 					perform: async (_operation, { receiptId, signal }) => {
-						// The commit's operation key for the model's: fixed length, and distinct per tool.
 						const key = `make_picture:${sha256Hex(Buffer.from(request.operationKey, "utf8"))}`;
 						const unit: CloudCompanyFolderUnit = {
 							op: "write",
@@ -388,9 +345,6 @@ export function cloudPictureTool(options: {
 							...(made.transparent === undefined ? {} : { transparent: made.transparent }),
 							...(result.outcome === "saved" ? { next: SAVED_NEXT } : {}),
 						};
-						// The answer must reach the model whole, since its picture follows it and the context view reads the picture's
-						// hash from it; the revised prompt goes first when it would not fit (an envelope past the bound is cut, and a
-						// stored result past 48 KiB fails its receipt).
 						if (fitsOneResult(cloudToolJsonText({ ...answer, ...revised }))) Object.assign(answer, revised);
 						else if (Object.keys(revised).length > 0) answer.revisedPromptCut = true;
 						return {
@@ -403,16 +357,12 @@ export function cloudPictureTool(options: {
 					...(context.observation ? { observation: context.observation } : {}),
 				});
 			} catch (error) {
-				// Past its receipt's begin the outcome may be unknown: a repeat stays so, and makes no picture. A refusal began
-				// nothing, and a repeat may be answered otherwise.
 				if (!(error instanceof CloudToolRefusal)) remember(request.operationKey, call, null);
 				throw error;
 			}
 			if (content.kind !== "json" || content.value === null || typeof content.value !== "object")
 				throw new Error("A picture's answer is not its JSON");
 			const answer = content.value as Record<string, JsonValue>;
-			// The picture follows its answer when it was saved or parked for review and is the one made now: an answer from
-			// the receipt (the call made in an earlier attempt of the run) names the picture saved then.
 			const shown =
 				(answer.state === "applied" || answer.state === "proposed") &&
 				answer.fileSha256 === fileSha256 &&
@@ -421,8 +371,6 @@ export function cloudPictureTool(options: {
 			const plain: CloudToolContent = { kind: "json", value: answer };
 			const reply = shown ? { ...plain, image: { png: view.png, sha256: view.sha256 } } : plain;
 			remember(request.operationKey, call, reply);
-			// A picture that is part of the company's pages shows in the run's conversation with Undo, as company_write's
-			// change does (Interfaces I10).
 			if (pagesPath(request.path)) await folder.noteInterfaceChanges(context.signal);
 			return reply;
 		},

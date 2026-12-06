@@ -1,8 +1,8 @@
-import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmod, lstat, mkdtemp, readdir, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, open, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { PassThrough } from "node:stream";
 import { type CloudCodingRepository, isSurfaceRepositorySubpath } from "@qorpera/contracts";
 import {
 	CODE_AREA_IN_QORPERA_REF,
@@ -32,13 +32,6 @@ import {
 	type SurfacePreviewPlan,
 } from "./surface-preview-runner.ts";
 
-/** A repository's website as the code host reads it (own code storage, step 4, part B; STEP4-RELEASES-PLAN.md 8.2).
- * Once a change's checks passed, the executor's collect writes the web files of the folder the checks file names into
- * the repository's storage as git objects, one tree of them that no ref names, and the change's row keeps the tree's
- * id. The upload pass reads that tree here, by git and never from a worktree, to put it into the site tables as a
- * version. */
-
-/** One file of a site tree: its path in the site, its size, the SHA-256 of its bytes, and the bytes. */
 export interface CodeSiteTreeFile {
 	readonly path: string;
 	readonly bytes: number;
@@ -46,7 +39,6 @@ export interface CodeSiteTreeFile {
 	readonly content: Uint8Array;
 }
 
-/** A site tree that breaks the site's rules (`codeSiteTreeProblem`), naming the problem and its path. */
 export class CodeSiteTreeInvalid extends CodeHostRefusal {
 	readonly problem: CodeSiteProblem;
 	constructor(problem: CodeSiteProblem) {
@@ -59,12 +51,7 @@ export class CodeSiteTreeInvalid extends CodeHostRefusal {
 
 const READ_FAILED = "CODE_HOST_SITE_READ_FAILED";
 
-/** Objects of one kind, each read whole once by one `cat-file --batch` (`<id> <kind> <size>\n<bytes>\n` each), and each
- * proven to be its id's: git's id is the SHA-1 of `<kind> <size>\0<bytes>`, which cat-file never checks and ls-tree
- * checks only for the tree it is named (not the folders below it), while a session may write a loose object under any
- * name (care's repack then carries it into a pack as it is) and the collect skips an object the repository already has
- * by its name. The hash is taken here, over the bytes this read answered, so no object of the repository's can vouch
- * for itself. `named` gives an id's path for the words. */
+// WHY: git cat-file never re-hashes returned objects, so verify each SHA-1 against its header+bytes to defeat planted loose/packed objects.
 async function readObjects(
 	run: Run,
 	kind: "tree" | "blob",
@@ -104,18 +91,6 @@ async function readObjects(
 	return read;
 }
 
-/** One site tree of a repository kept in Qorpera, read by git and never from a worktree, whether or not a ref reaches
- * it: the tree's type (`cat-file --batch-check`); then its folders a level at a time, each level's trees read and proven
- * by `readObjects` and their entries taken from exactly those bytes (never `ls-tree`, which reads the folders below the
- * top without checking them); the files' sizes (`cat-file --batch-check`); then one `cat-file --batch` over its file
- * versions (each once, however many paths share it), each proven the same way. So every byte answered is the tree's,
- * as its id fixes it. The files come in C order with each one's SHA-256, and the manifest over them. Refused:
- * `CODE_HOST_SITE_TREE_UNKNOWN` when the repository has no tree of that id (nothing of that id, or an object of another
- * kind), `CODE_HOST_SITE_TREE_INVALID` (`CodeSiteTreeInvalid`) when the tree breaks the site's rules, found on its
- * entries before any file is read (more folders than a site may have, found while they are walked: at most 100 trees
- * are read below the top); and as every step 2b job, a place a restore works on, one not seeded, and a GitHub copy. A
- * command that failed, a file version or folder the tree names that is not there, and an object whose bytes are not its
- * id's: `CodeHostJobFailure` `CODE_HOST_SITE_READ_FAILED`. */
 export async function readCodeSiteTree(
 	job: CodeHostJob,
 	value: { repository: CloudCodingRepository; tree: string },
@@ -125,21 +100,18 @@ export async function readCodeSiteTree(
 		tree = input.tree;
 	if (typeof tree !== "string" || !SHA.test(tree)) throw new Error("INVALID_CODE_HOST_JOB");
 	return withJob(job, repository, async (run) => {
-		// The place as the step 2b jobs take it, without the default branch: the tree is read by its id alone.
 		if (job.preparedKeptArea !== run.area) {
 			if (!(await run.prepare(undefined, { readOnly: true })).seeded)
 				throw new CodeHostRefusal("CODE_HOST_NOT_SEEDED", [run.area]);
 			if ((await run.ref(CODE_AREA_IN_QORPERA_REF)) === null)
 				throw new CodeHostRefusal("CODE_HOST_AREA_FROM_GITHUB", [run.area]);
 		}
-		// git answers `missing` for an object it does not have and fails only when it cannot look.
 		const kind = (
 			await run.gitOk(run.repo, ["cat-file", "--batch-check"], READ_FAILED, { stdin: Buffer.from(`${tree}\n`) })
 		).toString("latin1");
 		if (kind !== `${tree} missing\n` && !/^[0-9a-f]{40} [a-z]+ \d+\n$/.test(kind))
 			throw new CodeHostJobFailure(READ_FAILED, "cat-file's line is not git's");
 		if (!kind.startsWith(`${tree} tree `)) throw new CodeHostRefusal("CODE_HOST_SITE_TREE_UNKNOWN", [tree]);
-		// The folders, a level at a time. A tree's entries are `<mode> <name>\0<20-byte id>`; a folder's mode is 40000.
 		const entries: { mode: string; type: string; name: string; path: string; bytes: number }[] = [];
 		let level = [{ id: tree, path: "" }],
 			folders = 0;
@@ -159,7 +131,6 @@ export async function readCodeSiteTree(
 						id = bytes.toString("hex", end + 1, end + 21),
 						path = folder.path ? `${folder.path}/${name}` : name;
 					at = end + 21;
-					// A regular file is a blob of its mode; anything else (a link, a submodule) the rules refuse by its mode.
 					if (mode === "40000") next.push({ id, path });
 					else
 						entries.push({
@@ -171,15 +142,12 @@ export async function readCodeSiteTree(
 						});
 				}
 			}
-			// A site has at most 100 folders below its top: no more trees are read than that.
 			folders += next.length;
 			if (folders > CODE_SITE_MAX_FOLDERS)
 				throw new CodeSiteTreeInvalid({ code: "SITE_TOO_MANY_FOLDERS", path: null, variable: null });
 			level = next;
 		}
-		// C order, as the manifest and the site's rules take them (a refused path may be any bytes).
 		entries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-		// The files' sizes, for the rules, before any is read: git answers `missing` for a file version it does not have.
 		const blobs = entries.filter((entry) => entry.type === "blob");
 		if (blobs.length) {
 			const sized = (
@@ -203,7 +171,6 @@ export async function readCodeSiteTree(
 		}
 		const problem = codeSiteTreeProblem(entries);
 		if (problem) throw new CodeSiteTreeInvalid(problem);
-		// Each file version once; its size is proven with its bytes, since the id covers both.
 		const versions = [...new Map(entries.map((entry) => [entry.name, entry.bytes])).entries()],
 			length = versions.reduce((sum, [name, bytes]) => sum + `${name} blob ${bytes}\n`.length + bytes + 1, 0);
 		const read = await readObjects(
@@ -879,40 +846,336 @@ export async function pinCodeSiteTree(
 }
 
 const MAX_APP_SOURCE_TAR_BYTES = 128 * 1024 * 1024;
+const MAX_TAR_PAX_BYTES = 64 * 1024;
+const TAR_BLOCK_BYTES = 512;
 const EXPORT_FAILED = "CODE_HOST_SITE_EXPORT_FAILED";
 
-async function normalizeExtractedPermissions(dir: string): Promise<void> {
-	const entries = await readdir(dir, { withFileTypes: true });
-	for (const entry of entries) {
-		const fullPath = join(dir, entry.name);
-		const info = await lstat(fullPath);
-		if (info.isSymbolicLink()) continue;
-		if (info.isDirectory()) {
-			await chmod(fullPath, (info.mode & 0o777) | 0o755);
-			await normalizeExtractedPermissions(fullPath);
-		} else if (info.isFile()) {
-			const execBits = (info.mode & 0o100) !== 0 ? 0o111 : 0;
-			await chmod(fullPath, (info.mode & 0o777) | 0o644 | execBits);
+function normalizeSafeExportRelativePath(rawPath: string, allowRoot: boolean): string | null {
+	if (rawPath.includes("\0")) return null;
+	let trimmed = rawPath;
+	while (trimmed.startsWith("./")) trimmed = trimmed.slice(2);
+	while (trimmed.endsWith("/")) trimmed = trimmed.slice(0, -1);
+	if (trimmed === "" || trimmed === ".") return allowRoot ? "" : null;
+	if (trimmed.startsWith("/")) return null;
+	const parts = trimmed.split("/");
+	for (const part of parts) {
+		if (!part || part === "." || part === "..") return null;
+	}
+	return parts.join("/");
+}
+
+function parseTarOctal(block: Buffer, start: number, length: number): number {
+	const raw = block
+		.subarray(start, start + length)
+		.toString("latin1")
+		.replace(/\0.*$/, "")
+		.trim();
+	if (!raw) return 0;
+	if (!/^[0-7]+$/.test(raw)) throw new CodeHostJobFailure(EXPORT_FAILED, "invalid tar header numeric field");
+	return Number.parseInt(raw, 8);
+}
+
+function parseTarSize(block: Buffer, start: number, length: number): number {
+	const first = block[start] ?? 0;
+	if ((first & 0x80) !== 0) {
+		let value = 0;
+		for (let i = 1; i < length; i++) {
+			value = value * 256 + (block[start + i] ?? 0);
+			if (!Number.isSafeInteger(value)) throw new CodeHostJobFailure(EXPORT_FAILED, "tar size overflow");
 		}
+		return value;
+	}
+	return parseTarOctal(block, start, length);
+}
+
+function parseTarString(block: Buffer, start: number, length: number): string {
+	const slice = block.subarray(start, start + length);
+	const nul = slice.indexOf(0);
+	return (nul >= 0 ? slice.subarray(0, nul) : slice).toString("utf8");
+}
+
+function isZeroTarBlock(block: Buffer): boolean {
+	for (let i = 0; i < TAR_BLOCK_BYTES; i++) {
+		if (block[i] !== 0) return false;
+	}
+	return true;
+}
+
+function verifyTarChecksum(block: Buffer): void {
+	const expected = parseTarOctal(block, 148, 8);
+	let unsignedSum = 0;
+	for (let i = 0; i < TAR_BLOCK_BYTES; i++) {
+		unsignedSum += i >= 148 && i < 156 ? 0x20 : (block[i] ?? 0);
+	}
+	if (unsignedSum !== expected) throw new CodeHostJobFailure(EXPORT_FAILED, "tar header checksum mismatch");
+}
+
+function parsePaxRecords(payload: Buffer): { path?: string; size?: number } {
+	const out: { path?: string; size?: number } = {};
+	let offset = 0;
+	while (offset < payload.length) {
+		const space = payload.indexOf(0x20, offset);
+		if (space <= offset) throw new CodeHostJobFailure(EXPORT_FAILED, "malformed pax header");
+		const lenText = payload.subarray(offset, space).toString("latin1");
+		const recordLen = Number(lenText);
+		if (!Number.isSafeInteger(recordLen) || recordLen <= space - offset + 1 || offset + recordLen > payload.length) {
+			throw new CodeHostJobFailure(EXPORT_FAILED, "invalid pax record length");
+		}
+		const record = payload.subarray(space + 1, offset + recordLen);
+		if (record[record.length - 1] !== 0x0a) throw new CodeHostJobFailure(EXPORT_FAILED, "unterminated pax record");
+		const body = record.subarray(0, record.length - 1).toString("utf8");
+		const eq = body.indexOf("=");
+		if (eq > 0) {
+			const key = body.slice(0, eq);
+			const value = body.slice(eq + 1);
+			if (key === "path") out.path = value;
+			else if (key === "size") {
+				const parsed = Number(value);
+				if (!Number.isSafeInteger(parsed) || parsed < 0) {
+					throw new CodeHostJobFailure(EXPORT_FAILED, "invalid pax size");
+				}
+				out.size = parsed;
+			}
+		}
+		offset += recordLen;
+	}
+	return out;
+}
+
+class TarChunkReader {
+	readonly #iterator: AsyncIterator<Buffer>;
+	readonly #signal: AbortSignal;
+	readonly #queue: Buffer[] = [];
+	#offset = 0;
+	#buffered = 0;
+	#eof = false;
+
+	constructor(stream: AsyncIterable<Buffer>, signal: AbortSignal) {
+		this.#iterator = stream[Symbol.asyncIterator]();
+		this.#signal = signal;
+	}
+
+	async #fill(minBytes: number): Promise<boolean> {
+		while (this.#buffered < minBytes && !this.#eof) {
+			this.#signal.throwIfAborted();
+			const next = await this.#iterator.next();
+			this.#signal.throwIfAborted();
+			if (next.done) {
+				this.#eof = true;
+				break;
+			}
+			if (next.value.length > 0) {
+				this.#queue.push(next.value);
+				this.#buffered += next.value.length;
+			}
+		}
+		return this.#buffered >= minBytes;
+	}
+
+	async readExact(bytes: number): Promise<Buffer | null> {
+		if (bytes === 0) return Buffer.alloc(0);
+		if (!(await this.#fill(bytes))) {
+			if (this.#buffered === 0) return null;
+			throw new CodeHostJobFailure(EXPORT_FAILED, "unexpected end of tar stream");
+		}
+		const first = this.#queue[0]!;
+		if (first.length - this.#offset >= bytes) {
+			const slice = first.subarray(this.#offset, this.#offset + bytes);
+			this.#offset += bytes;
+			this.#buffered -= bytes;
+			if (this.#offset === first.length) {
+				this.#queue.shift();
+				this.#offset = 0;
+			}
+			return slice;
+		}
+		const out = Buffer.allocUnsafe(bytes);
+		let copied = 0;
+		while (copied < bytes) {
+			const head = this.#queue[0]!;
+			const avail = head.length - this.#offset;
+			const take = Math.min(avail, bytes - copied);
+			head.copy(out, copied, this.#offset, this.#offset + take);
+			copied += take;
+			this.#offset += take;
+			this.#buffered -= take;
+			if (this.#offset === head.length) {
+				this.#queue.shift();
+				this.#offset = 0;
+			}
+		}
+		return out;
+	}
+
+	async pipeExact(bytes: number, write: (chunk: Buffer) => Promise<void>): Promise<void> {
+		let remaining = bytes;
+		while (remaining > 0) {
+			if (!(await this.#fill(1))) throw new CodeHostJobFailure(EXPORT_FAILED, "truncated tar file entry");
+			const head = this.#queue[0]!;
+			const avail = head.length - this.#offset;
+			const take = Math.min(avail, remaining);
+			const slice = head.subarray(this.#offset, this.#offset + take);
+			this.#offset += take;
+			this.#buffered -= take;
+			if (this.#offset === head.length) {
+				this.#queue.shift();
+				this.#offset = 0;
+			}
+			remaining -= take;
+			await write(slice);
+		}
+	}
+
+	async discardExact(bytes: number): Promise<void> {
+		if (bytes === 0) return;
+		await this.pipeExact(bytes, async () => undefined);
 	}
 }
 
-async function extractTarBuffer(tarBytes: Buffer, targetDir: string): Promise<void> {
-	await new Promise<void>((resolve, reject) => {
-		const child = spawn("tar", ["-xf", "-", "-C", targetDir], { stdio: ["pipe", "ignore", "pipe"] });
-		let errText = "";
-		child.stderr?.on("data", (chunk: Buffer) => {
-			if (errText.length < 1024) errText += chunk.toString("utf8");
-		});
-		child.on("error", (err) => reject(new CodeHostJobFailure(EXPORT_FAILED, err.message)));
-		child.on("close", (code) => {
-			if (code === 0) resolve();
-			else reject(new CodeHostJobFailure(EXPORT_FAILED, errText.trim() || `tar exited ${String(code)}`));
-		});
-		child.stdin?.on("error", () => undefined);
-		child.stdin?.end(tarBytes);
+async function ensureSubdirectories(targetDir: string, relativeDir: string, createdDirs: Set<string>): Promise<void> {
+	if (!relativeDir || relativeDir === ".") return;
+	const segments = relativeDir.split("/");
+	let currentRel = "";
+	for (const segment of segments) {
+		currentRel = currentRel ? `${currentRel}/${segment}` : segment;
+		if (createdDirs.has(currentRel)) continue;
+		const full = join(targetDir, currentRel);
+		await mkdir(full, { recursive: true });
+		await chmod(full, 0o755);
+		createdDirs.add(currentRel);
+	}
+}
+
+async function extractSafeTarStream(
+	stream: AsyncIterable<Buffer>,
+	targetDir: string,
+	signal: AbortSignal,
+): Promise<void> {
+	const resolvedRoot = resolve(targetDir);
+	const reader = new TarChunkReader(stream, signal);
+	const createdDirs = new Set<string>();
+	let pendingPax: { path?: string; size?: number } | null = null;
+	let zeroBlocks = 0;
+	for (;;) {
+		signal.throwIfAborted();
+		const header = await reader.readExact(TAR_BLOCK_BYTES);
+		if (header === null) break;
+		if (isZeroTarBlock(header)) {
+			zeroBlocks += 1;
+			if (zeroBlocks >= 2) break;
+			continue;
+		}
+		zeroBlocks = 0;
+		verifyTarChecksum(header);
+		const name = parseTarString(header, 0, 100);
+		const prefix = parseTarString(header, 345, 155);
+		const rawPath = prefix ? `${prefix}/${name}` : name;
+		const mode = parseTarOctal(header, 100, 8);
+		const headerSize = parseTarSize(header, 124, 12);
+		const typeFlag = String.fromCharCode(header[156] ?? 0);
+		const padding = (size: number) => (TAR_BLOCK_BYTES - (size % TAR_BLOCK_BYTES)) % TAR_BLOCK_BYTES;
+
+		if (typeFlag === "g" || typeFlag === "x") {
+			if (headerSize > MAX_TAR_PAX_BYTES) {
+				throw new CodeHostJobFailure(EXPORT_FAILED, "tar pax header exceeds limit");
+			}
+			const payload = await reader.readExact(headerSize);
+			if (payload === null) throw new CodeHostJobFailure(EXPORT_FAILED, "truncated tar pax header");
+			await reader.discardExact(padding(headerSize));
+			if (typeFlag === "x") {
+				const parsed = parsePaxRecords(payload);
+				pendingPax = { ...(pendingPax ?? {}), ...parsed };
+			}
+			continue;
+		}
+		if (typeFlag === "L") {
+			if (headerSize > 4096) throw new CodeHostJobFailure(EXPORT_FAILED, "tar longname exceeds limit");
+			const payload = await reader.readExact(headerSize);
+			if (payload === null) throw new CodeHostJobFailure(EXPORT_FAILED, "truncated tar longname");
+			await reader.discardExact(padding(headerSize));
+			const nul = payload.indexOf(0);
+			const longPath = (nul >= 0 ? payload.subarray(0, nul) : payload).toString("utf8");
+			pendingPax = { ...(pendingPax ?? {}), path: longPath };
+			continue;
+		}
+
+		const effectivePath = pendingPax?.path ?? rawPath;
+		const effectiveSize = pendingPax?.size ?? headerSize;
+		pendingPax = null;
+
+		if (typeFlag === "1" || typeFlag === "2") {
+			throw new CodeHostRefusal("CODE_HOST_SITE_SYMLINK_REFUSED", [effectivePath]);
+		}
+		if (typeFlag === "5") {
+			if (effectiveSize !== 0) throw new CodeHostJobFailure(EXPORT_FAILED, "tar directory has non-zero size");
+			const safeDir = normalizeSafeExportRelativePath(effectivePath, true);
+			if (safeDir === null) throw new CodeHostRefusal("CODE_HOST_SITE_UNSUPPORTED_ENTRY", [effectivePath]);
+			if (safeDir !== "") {
+				const destDir = resolve(resolvedRoot, safeDir);
+				if (!destDir.startsWith(`${resolvedRoot}/`)) {
+					throw new CodeHostRefusal("CODE_HOST_SITE_UNSUPPORTED_ENTRY", [effectivePath]);
+				}
+				await ensureSubdirectories(resolvedRoot, safeDir, createdDirs);
+			}
+			continue;
+		}
+		if (typeFlag !== "0" && typeFlag !== "\0") {
+			throw new CodeHostRefusal("CODE_HOST_SITE_UNSUPPORTED_ENTRY", [effectivePath]);
+		}
+		if (!Number.isSafeInteger(effectiveSize) || effectiveSize < 0 || effectiveSize > MAX_APP_SOURCE_TAR_BYTES) {
+			throw new CodeHostJobFailure(EXPORT_FAILED, "tar file size out of range");
+		}
+		const safePath = normalizeSafeExportRelativePath(effectivePath, false);
+		if (safePath === null) throw new CodeHostRefusal("CODE_HOST_SITE_UNSUPPORTED_ENTRY", [effectivePath]);
+		const destFile = resolve(resolvedRoot, safePath);
+		if (!destFile.startsWith(`${resolvedRoot}/`)) {
+			throw new CodeHostRefusal("CODE_HOST_SITE_UNSUPPORTED_ENTRY", [effectivePath]);
+		}
+		const parentRel = dirname(safePath);
+		if (parentRel !== ".") await ensureSubdirectories(resolvedRoot, parentRel, createdDirs);
+		const fileMode = (mode & 0o100) !== 0 ? 0o755 : 0o644;
+		const handle = await open(destFile, "wx", 0o600);
+		try {
+			await reader.pipeExact(effectiveSize, async (piece) => {
+				let offset = 0;
+				while (offset < piece.length) {
+					const written = await handle.write(piece, offset, piece.length - offset);
+					if (written.bytesWritten <= 0) throw new CodeHostJobFailure(EXPORT_FAILED, "short write");
+					offset += written.bytesWritten;
+				}
+			});
+			await handle.chmod(fileMode);
+		} finally {
+			await handle.close();
+		}
+		await reader.discardExact(padding(effectiveSize));
+	}
+}
+
+async function assertSafeExportTreeEntries(run: Run, archiveSpec: string): Promise<void> {
+	const listing = await run.gitOk(run.repo, ["ls-tree", "-r", "-z", "--", archiveSpec], EXPORT_FAILED, {
+		maximumOutputBytes: MAX_LISTING,
 	});
-	await normalizeExtractedPermissions(targetDir);
+	for (let at = 0; at < listing.length; ) {
+		const end = listing.indexOf(0, at);
+		if (end < 0) throw new CodeHostJobFailure(EXPORT_FAILED, "truncated ls-tree entry");
+		const entry = listing.subarray(at, end);
+		at = end + 1;
+		const tab = entry.indexOf(0x09);
+		if (tab < 0) throw new CodeHostJobFailure(EXPORT_FAILED, "malformed ls-tree entry");
+		const meta = entry.subarray(0, tab).toString("latin1");
+		const path = entry.subarray(tab + 1).toString("utf8");
+		const mode = meta.slice(0, meta.indexOf(" "));
+		if (mode === "120000") {
+			throw new CodeHostRefusal("CODE_HOST_SITE_SYMLINK_REFUSED", [path]);
+		}
+		if (mode !== "100644" && mode !== "100755") {
+			throw new CodeHostRefusal("CODE_HOST_SITE_UNSUPPORTED_ENTRY", [path]);
+		}
+		if (normalizeSafeExportRelativePath(path, false) === null) {
+			throw new CodeHostRefusal("CODE_HOST_SITE_UNSUPPORTED_ENTRY", [path]);
+		}
+	}
 }
 
 export async function exportCodeSiteSource(
@@ -955,26 +1218,21 @@ export async function exportCodeSiteSource(
 	if (useTreeDirectly !== undefined && typeof useTreeDirectly !== "boolean") {
 		throw new Error("INVALID_CODE_HOST_JOB");
 	}
-	const tarBytes = await withJob(job, repository, async (run) => {
-		if (job.preparedKeptArea !== run.area) {
-			if (!(await run.prepare(undefined, { readOnly: true })).seeded)
-				throw new CodeHostRefusal("CODE_HOST_NOT_SEEDED", [run.area]);
-			if ((await run.ref(CODE_AREA_IN_QORPERA_REF)) === null) {
-				throw new CodeHostRefusal("CODE_HOST_AREA_FROM_GITHUB", [run.area]);
+	const sourceDir = await mkdtemp(join(tmpdir(), "qorpera-app-src-"));
+	try {
+		await withJob(job, repository, async (run) => {
+			if (job.preparedKeptArea !== run.area) {
+				if (!(await run.prepare(undefined, { readOnly: true })).seeded)
+					throw new CodeHostRefusal("CODE_HOST_NOT_SEEDED", [run.area]);
+				if ((await run.ref(CODE_AREA_IN_QORPERA_REF)) === null) {
+					throw new CodeHostRefusal("CODE_HOST_AREA_FROM_GITHUB", [run.area]);
+				}
 			}
-		}
-		let target = tree;
-		if (kind === "hybrid" && useTreeDirectly !== true) {
-			const mainRef = await run.ref(`refs/heads/${repository.baseBranch}`);
-			if (mainRef === null) throw new CodeHostRefusal("CODE_HOST_SITE_TREE_UNKNOWN", [tree]);
-			target = mainRef;
-		}
-		let archiveSpec = target;
-		if (subpath !== null) {
-			const subSpec = `${target}:${subpath}`;
+			const target = tree;
+			const probeInput = subpath !== null ? `${target}\n${target}:${subpath}\n` : `${target}\n`;
 			const probe = (
 				await run.gitOk(run.repo, ["cat-file", "--batch-check"], EXPORT_FAILED, {
-					stdin: Buffer.from(`${target}\n${subSpec}\n`),
+					stdin: Buffer.from(probeInput),
 				})
 			)
 				.toString("latin1")
@@ -982,19 +1240,64 @@ export async function exportCodeSiteSource(
 			if (!/^[0-9a-f]{40} (commit|tree) \d+$/.test(probe[0] ?? "")) {
 				throw new CodeHostRefusal("CODE_HOST_SITE_TREE_UNKNOWN", [target]);
 			}
-			const subLine = probe[1] ?? "";
-			if (!/^[0-9a-f]{40} tree \d+$/.test(subLine)) {
-				throw new CodeSiteTreeInvalid({ code: "SITE_FOLDER_MISSING", path: subpath, variable: null });
+			let archiveSpec = target;
+			if (subpath !== null) {
+				const subLine = probe[1] ?? "";
+				if (!/^[0-9a-f]{40} tree \d+$/.test(subLine)) {
+					throw new CodeSiteTreeInvalid({ code: "SITE_FOLDER_MISSING", path: subpath, variable: null });
+				}
+				archiveSpec = subLine.slice(0, 40);
 			}
-			archiveSpec = subLine.slice(0, 40);
-		}
-		return await run.gitOk(run.repo, ["archive", "--format=tar", archiveSpec], EXPORT_FAILED, {
-			maximumOutputBytes: MAX_APP_SOURCE_TAR_BYTES,
+			await assertSafeExportTreeEntries(run, archiveSpec);
+
+			const extractAbort = new AbortController();
+			const onJobAbort = () => extractAbort.abort(job.signal.reason);
+			if (job.signal.aborted) extractAbort.abort(job.signal.reason);
+			else job.signal.addEventListener("abort", onJobAbort, { once: true });
+
+			const stream = new PassThrough();
+			let totalArchiveBytes = 0;
+			let streamFailure: unknown;
+			const extractPromise = extractSafeTarStream(stream, sourceDir, extractAbort.signal).catch((error) => {
+				if (streamFailure === undefined) streamFailure = error;
+				extractAbort.abort(error);
+				throw error;
+			});
+
+			let archiveResult: Awaited<ReturnType<Run["git"]>> | undefined;
+			let archiveError: unknown;
+			try {
+				archiveResult = await run.git(run.repo, ["archive", "--format=tar", archiveSpec], {
+					maximumOutputBytes: MAX_APP_SOURCE_TAR_BYTES,
+					signal: extractAbort.signal,
+					onStdout(chunk) {
+						totalArchiveBytes += chunk.length;
+						if (totalArchiveBytes > MAX_APP_SOURCE_TAR_BYTES) {
+							const overflow = new CodeHostJobFailure(EXPORT_FAILED, "app source archive exceeds 128 MB limit");
+							if (streamFailure === undefined) streamFailure = overflow;
+							stream.destroy(overflow);
+							extractAbort.abort(overflow);
+							return;
+						}
+						stream.write(Buffer.from(chunk));
+					},
+				});
+			} catch (error) {
+				archiveError = error;
+				stream.destroy(error instanceof Error ? error : new Error(String(error)));
+			} finally {
+				job.signal.removeEventListener("abort", onJobAbort);
+				if (!stream.destroyed) stream.end();
+			}
+
+			const [extractOutcome] = await Promise.allSettled([extractPromise]);
+			if (streamFailure !== undefined) throw streamFailure;
+			if (extractOutcome.status === "rejected") throw extractOutcome.reason;
+			if (archiveError !== undefined) throw archiveError;
+			if (!archiveResult || archiveResult.status !== 0) {
+				throw new CodeHostJobFailure(EXPORT_FAILED, archiveResult?.stderr.trim() || "git archive failed");
+			}
 		});
-	});
-	const sourceDir = await mkdtemp(join(tmpdir(), "qorpera-app-src-"));
-	try {
-		await extractTarBuffer(tarBytes, sourceDir);
 	} catch (error) {
 		await rm(sourceDir, { recursive: true, force: true }).catch(() => undefined);
 		throw error;
@@ -1038,15 +1341,23 @@ export async function readRepoDeployConfig(
 		const diffOut = (
 			await run.gitOk(
 				run.repo,
-				["diff-tree", "--no-commit-id", "--name-only", "-r", "-m", "--first-parent", commitSha],
+				[
+					"-c",
+					"core.quotePath=false",
+					"diff-tree",
+					"--no-commit-id",
+					"--name-only",
+					"-r",
+					"-m",
+					"--first-parent",
+					"-z",
+					commitSha,
+				],
 				READ_FAILED,
 				{ maximumOutputBytes: 256 * 1024 },
 			)
 		).toString("utf8");
-		const paths = diffOut
-			.split(/\r?\n/)
-			.map((line) => line.trim())
-			.filter((line) => line.length > 0);
+		const paths = diffOut.split("\0").filter((entry) => entry.length > 0);
 		return { rawConfig, paths };
 	});
 }
