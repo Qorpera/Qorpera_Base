@@ -1,15 +1,10 @@
 // @vitest-environment jsdom
-import type {
-	SurfaceCombineTracksResult,
-	SurfacePreviewCompositionState,
-	SurfaceSession,
-	SurfaceSessionArtifact,
-} from "@qorpera/contracts";
+import type { SurfacePreviewCompositionState, SurfaceSession, SurfaceSessionArtifact } from "@qorpera/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { isAppWorkbenchSurface } from "../src/app/surface-kinds.ts";
 import { SITE_DOOR_PASS, SITE_DOOR_READY, SITE_DOOR_SHOWN } from "../src/app/views/site-view.ts";
 import { SurfaceRail } from "../src/app/views/surface-rail.ts";
-import { SurfaceView } from "../src/app/views/surface-view.ts";
+import { type SurfaceMount, SurfaceView, type SurfaceViewHost } from "../src/app/views/surface-view.ts";
 import { PAGE_CONTENT, PAGE_FRAME_URL, PAGE_READY } from "../src/ui/page-frame.ts";
 import {
 	CHANGES,
@@ -32,7 +27,11 @@ import {
 const SESSION_2 = "33333333-3333-4333-8333-333333333334";
 const ARTIFACT_MOCKUP = "88888888-8888-4888-8888-888888888881";
 const ARTIFACT_PLAN = "88888888-8888-4888-8888-888888888882";
+const ARTIFACT_MOCKUP_2 = "88888888-8888-4888-8888-888888888883";
 const HOSTED_SITE = "99999999-9999-4999-8999-999999999991";
+const DOOR_URL = "https://stifteren-web-app--p0.qorpera.site/__qorpera/member";
+
+type Store = ReturnType<typeof storeWith>;
 
 function flush(): Promise<void> {
 	return new Promise((resolve) => setTimeout(resolve, 0));
@@ -102,6 +101,81 @@ function planArtifact(overrides: Partial<SurfaceSessionArtifact> = {}): SurfaceS
 	};
 }
 
+function trackPreview(
+	sessionId: string | null,
+	overrides: Partial<SurfacePreviewCompositionState["primary"]> = {},
+): SurfacePreviewCompositionState {
+	return {
+		surfaceId: SURFACE,
+		mode: "single",
+		selectedSessionId: sessionId,
+		previewScope: "track",
+		primary: {
+			previewId: PREVIEW_IDS[0],
+			status: "ready",
+			doorActionUrl: DOOR_URL,
+			memberPass: VALID_PASS,
+			activeRoute: "/",
+			toggledChangeIds: [CHANGES[0]],
+			conflictReport: null,
+			errorDetail: null,
+			...overrides,
+		},
+		compareFrames: [],
+	};
+}
+
+async function mountApp(store: Store, host: Partial<SurfaceViewHost> = {}, turns = 3): Promise<SurfaceView> {
+	const view = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined, ...host }, "web-app");
+	document.body.append(view.el);
+	for (let i = 0; i < turns; i++) {
+		await flush();
+		view.update();
+	}
+	return view;
+}
+
+function q<T extends Element = HTMLElement>(view: SurfaceView, selector: string): T {
+	const found = view.el.querySelector<T>(selector);
+	if (!found) throw new Error(`Missing ${selector}`);
+	return found;
+}
+
+function press(view: SurfaceView, selector: string): void {
+	q<HTMLElement>(view, selector).click();
+}
+
+async function openSession(view: SurfaceView, sessionId: string): Promise<void> {
+	press(view, `[data-act="open-session"][data-session="${sessionId}"]`);
+	await flush();
+	view.update();
+}
+
+async function closeSession(view: SurfaceView): Promise<void> {
+	press(view, '[data-act="close-session"]');
+	await flush();
+	view.update();
+}
+
+const sheet = (view: SurfaceView) => q(view, ".workbench-sheet");
+const panel = (view: SurfaceView) => q(view, ".workbench-panel");
+const headState = (view: SurfaceView) => view.el.querySelector(".workbench-sheet-head .workbench-session-state");
+const doorStage = (view: SurfaceView) => q(view, ".workbench-preview-pane .surface-door-stage");
+const panelButton = (view: SurfaceView, tab: string) =>
+	q<HTMLButtonElement>(view, `[data-act="panel"][data-tab="${tab}"]`);
+
+function pressEscape(): KeyboardEvent {
+	const event = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+	(document.activeElement ?? document.body).dispatchEvent(event);
+	return event;
+}
+
+function sendDoorMessage(source: Window, type: string): void {
+	const event = new MessageEvent("message", { origin: location.origin, data: { type } });
+	Object.defineProperty(event, "source", { value: source });
+	window.dispatchEvent(event);
+}
+
 describe("AppWorkbenchView", () => {
 	const { showModal: originalShowModal, show: originalShow, close: originalClose } = HTMLDialogElement.prototype;
 
@@ -124,7 +198,7 @@ describe("AppWorkbenchView", () => {
 		vi.restoreAllMocks();
 	});
 
-	it("mounts AppWorkbenchView only for code_repo app surfaces and leaves website, studio, and ops unchanged", async () => {
+	it("mounts AppWorkbenchView only for code_repo app surfaces, lists sessions first, and leaves website, studio, and ops unchanged", async () => {
 		const webApp = appSummary();
 		const website = summary({ id: "22222222-2222-4222-8222-222222222223", slug: "website", kind: "website" });
 		const studio = summary({
@@ -152,11 +226,13 @@ describe("AppWorkbenchView", () => {
 		expect(isAppWorkbenchSurface(ops, { kind: "inbox" })).toBe(false);
 
 		const setPreviewSelection = vi.fn();
+		const selectSurfaceTrackPreview = vi.fn(async () => trackPreview(SESSION));
 		const trackA = session(["staged"], { id: SESSION, surfaceId: webApp.id, title: "Auth refactor" });
 		const trackB = session(["staged"], {
 			id: SESSION_2,
 			surfaceId: webApp.id,
 			title: "Billing webhook",
+			state: "running",
 			changes: [
 				change(CHANGES[1], 1, "staged", { sessionId: SESSION_2, surfaceId: webApp.id, title: "Add webhook" }),
 			],
@@ -167,20 +243,30 @@ describe("AppWorkbenchView", () => {
 				id === webApp.id ? workspace([trackA, trackB], { surface: webApp }) : workspace([], { surface: website }),
 			),
 			setPreviewSelection,
+			selectSurfaceTrackPreview,
 		});
 		const store = storeWith(client);
 		await store.load();
 
-		const appView = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, "web-app");
-		document.body.append(appView.el);
-		for (let i = 0; i < 3; i++) {
-			await flush();
-			appView.update();
-		}
+		const appView = await mountApp(store);
 		expect(appView.el.classList.contains("is-workbench")).toBe(true);
 		expect(appView.el.querySelector(".workbench")).not.toBeNull();
-		expect(appView.el.querySelectorAll(".workbench-track-item").length).toBe(2);
+		const rows = [...appView.el.querySelectorAll<HTMLElement>(".workbench-session-row")];
+		expect(rows.map((row) => row.querySelector(".workbench-session-title")?.textContent)).toEqual([
+			"Auth refactor",
+			"Billing webhook",
+		]);
+		expect(rows.map((row) => row.querySelector(".workbench-session-state")?.textContent)).toEqual([
+			"Ready",
+			"Working",
+		]);
+		expect(rows[1]?.querySelector(".surface-state.is-running")).not.toBeNull();
+		expect(store.selectedTrackOf(SURFACE)).toBeNull();
+		expect(sheet(appView).hidden).toBe(true);
+		expect(appView.el.querySelector(".workbench-page-composer .workbench-composer")).not.toBeNull();
+		expect(appView.el.querySelector(".workbench-history")).toBeNull();
 		expect(setPreviewSelection).not.toHaveBeenCalled();
+		expect(selectSurfaceTrackPreview).not.toHaveBeenCalled();
 
 		const siteView = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, "website");
 		document.body.append(siteView.el);
@@ -204,7 +290,193 @@ describe("AppWorkbenchView", () => {
 		store.dispose();
 	});
 
-	it("starts isolated tracks with empty previewBaseChangeIds, stops running turns non-destructively, and answers questions", async () => {
+	it("opens a session as a sheet over the list, toggles the side panel, closes layers with Escape, and approves in two steps", async () => {
+		const webApp = appSummary({ autoPublish: false });
+		const trackA = session(["staged"], { id: SESSION, surfaceId: webApp.id, title: "New sidebar" });
+		const trackB = session(["staged"], {
+			id: SESSION_2,
+			surfaceId: webApp.id,
+			title: "Dark tokens",
+			changes: [
+				change(CHANGES[1], 1, "staged", { sessionId: SESSION_2, surfaceId: webApp.id, title: "Dark palette" }),
+			],
+		});
+		let discarded = false;
+		let shipped = false;
+		const shippedA = {
+			...trackA,
+			state: "completed" as const,
+			changes: trackA.changes.map((c) => ({ ...c, status: "merging" as const })),
+			openChangeCount: 0,
+		};
+		const shipSurfaceTrack = vi.fn(async () => {
+			shipped = true;
+			return shippedA;
+		});
+		const discardSurfaceSession = vi.fn(async () => {
+			discarded = true;
+			return {
+				...trackB,
+				state: "discarded" as const,
+				changes: trackB.changes.map((c) => ({ ...c, status: "discarded" as const })),
+				openChangeCount: 0,
+			};
+		});
+		const client = fakeClient({
+			listSurfaces: vi.fn(async () => [webApp]),
+			getSurfaceWorkspace: vi.fn(async () =>
+				workspace([...(shipped ? [] : [trackA]), ...(discarded ? [] : [trackB])], {
+					surface: webApp,
+					recentHistory: shipped ? [shippedA] : [],
+				}),
+			),
+			shipSurfaceTrack,
+			discardSurfaceSession,
+		});
+		const store = storeWith(client);
+		await store.load();
+		const view = await mountApp(store);
+		const page = q(view, ".workbench-page");
+		const composer = q(view, ".workbench-composer");
+
+		const row = q(view, `[data-act="open-session"][data-session="${SESSION}"]`);
+		row.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 2 }));
+		view.update();
+		expect(store.selectedTrackOf(SURFACE)).toBeNull();
+		expect(sheet(view).hidden).toBe(true);
+
+		row.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 }));
+		view.update();
+		expect(store.selectedTrackOf(SURFACE)).toBe(SESSION);
+		expect(sheet(view).hidden).toBe(false);
+		expect(page.inert).toBe(true);
+		expect(q(view, ".workbench-sheet-title").textContent).toBe("New sidebar");
+		expect(headState(view)?.textContent).toBe("Ready");
+		expect(composer.parentElement).toBe(q(view, ".workbench-thread"));
+		expect(q<HTMLTextAreaElement>(view, ".workbench-composer-input").placeholder).toBe("Reply…");
+		expect(panel(view).hidden).toBe(true);
+
+		const approve = () => q<HTMLButtonElement>(view, '[data-act="approve-session"]');
+		approve().dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 2 }));
+		await flush();
+		view.update();
+		expect(approve().classList.contains("is-confirming")).toBe(false);
+		expect(shipSurfaceTrack).not.toHaveBeenCalled();
+
+		panelButton(view, "files").click();
+		expect(panel(view).hidden).toBe(false);
+		expect(panelButton(view, "files").getAttribute("aria-pressed")).toBe("true");
+		const panes = [...view.el.querySelectorAll<HTMLElement>(".workbench-panel-content > *")];
+		expect(panes.map((pane) => pane.hidden)).toEqual([true, false, true]);
+		expect(panes[1]?.textContent).toContain("No files in this session yet. Ask for a plan or a checklist.");
+		panelButton(view, "design").click();
+		expect(panelButton(view, "files").getAttribute("aria-pressed")).toBe("false");
+		expect(panelButton(view, "design").getAttribute("aria-pressed")).toBe("true");
+		expect(panes.map((pane) => pane.hidden)).toEqual([true, true, false]);
+		expect(panes[2]?.textContent).toContain("No designs in this session yet. Ask for a sketch of the screen.");
+		panelButton(view, "design").click();
+		expect(panel(view).hidden).toBe(true);
+		panelButton(view, "browser").click();
+		expect(panel(view).hidden).toBe(false);
+		expect(panes.map((pane) => pane.hidden)).toEqual([false, true, true]);
+		expect(view.el.querySelector(".workbench-preview-empty")?.textContent).toContain(
+			"Getting this session's version ready…",
+		);
+		press(view, '.workbench-preview-pane [data-act="close-panel"]');
+		expect(panel(view).hidden).toBe(true);
+		expect(sheet(view).hidden).toBe(false);
+
+		panelButton(view, "files").click();
+		expect(pressEscape().defaultPrevented).toBe(true);
+		expect(panel(view).hidden).toBe(true);
+		expect(sheet(view).hidden).toBe(false);
+		expect(pressEscape().defaultPrevented).toBe(true);
+		expect(sheet(view).hidden).toBe(true);
+		expect(store.selectedTrackOf(SURFACE)).toBeNull();
+		expect(page.inert).toBe(false);
+		expect(composer.parentElement).toBe(q(view, ".workbench-page-composer"));
+		expect(pressEscape().defaultPrevented).toBe(false);
+
+		await openSession(view, SESSION);
+		expect(document.activeElement).toBe(q(view, '[data-act="close-session"]'));
+		panelButton(view, "design").focus();
+		panelButton(view, "design").click();
+		expect(document.activeElement).toBe(panelButton(view, "design"));
+		panelButton(view, "design").click();
+		const input = q<HTMLTextAreaElement>(view, ".workbench-composer-input");
+		input.value = "half a reply";
+		input.dispatchEvent(new Event("input"));
+		input.focus();
+		const composing = new KeyboardEvent("keydown", {
+			key: "Escape",
+			bubbles: true,
+			cancelable: true,
+			isComposing: true,
+		});
+		input.dispatchEvent(composing);
+		expect(composing.defaultPrevented).toBe(false);
+		expect(sheet(view).hidden).toBe(false);
+		expect(pressEscape().defaultPrevented).toBe(true);
+		expect(sheet(view).hidden).toBe(true);
+		expect(input.value).toBe("");
+		await openSession(view, SESSION);
+		expect(input.value).toBe("half a reply");
+		input.value = "";
+		input.dispatchEvent(new Event("input"));
+		await closeSession(view);
+
+		await openSession(view, SESSION);
+		const tryHere = () => q<HTMLButtonElement>(view, '[data-act="try-here"]');
+		expect(tryHere().getAttribute("aria-pressed")).toBe("false");
+		tryHere().click();
+		expect(panel(view).hidden).toBe(false);
+		expect(tryHere().getAttribute("aria-pressed")).toBe("true");
+		expect(panelButton(view, "browser").getAttribute("aria-pressed")).toBe("true");
+		expect(q(view, '[data-act="browser-scope"][data-scope="session"]').getAttribute("aria-pressed")).toBe("true");
+		tryHere().click();
+		expect(panel(view).hidden).toBe(true);
+		await closeSession(view);
+		expect(sheet(view).hidden).toBe(true);
+		expect(document.activeElement).toBe(q(view, ".workbench-composer-input"));
+
+		await openSession(view, SESSION);
+		expect(approve().title).toBe("Approve without publishing yet");
+		approve().click();
+		expect(approve().classList.contains("is-confirming")).toBe(true);
+		expect(shipSurfaceTrack).not.toHaveBeenCalled();
+		approve().click();
+		await flush();
+		view.update();
+		expect(shipSurfaceTrack).toHaveBeenCalledTimes(1);
+		expect(shipSurfaceTrack).toHaveBeenCalledWith(SESSION, false);
+		expect(view.el.querySelector(".surface-toast")?.textContent).toContain("Merging “New sidebar”…");
+		expect(sheet(view).hidden).toBe(false);
+		expect(headState(view)?.textContent).toBe("Approved");
+		expect(view.el.querySelector('[data-act="approve-session"]')).toBeNull();
+		await closeSession(view);
+
+		await openSession(view, SESSION_2);
+		press(view, '[data-act="discard-track"]');
+		await flush();
+		document.querySelector<HTMLButtonElement>(".confirm-dialog .modal-actions button:first-child")!.click();
+		await flush();
+		expect(discardSurfaceSession).not.toHaveBeenCalled();
+		expect(sheet(view).hidden).toBe(false);
+		press(view, '[data-act="discard-track"]');
+		await flush();
+		document.querySelector<HTMLButtonElement>(".confirm-dialog .modal-actions button:last-child")!.click();
+		await flush();
+		await flush();
+		view.update();
+		expect(discardSurfaceSession).toHaveBeenCalledWith(SESSION_2);
+		expect(store.selectedTrackOf(SURFACE)).toBeNull();
+		expect(sheet(view).hidden).toBe(true);
+
+		view.dispose();
+		store.dispose();
+	});
+
+	it("starts sessions from the page with empty previewBaseChangeIds, stops running turns non-destructively, and answers questions", async () => {
 		const webApp = appSummary();
 		let trackA: SurfaceSession = session(["staged"], {
 			id: SESSION,
@@ -279,17 +551,16 @@ describe("AppWorkbenchView", () => {
 		});
 		const store = storeWith(client);
 		await store.load();
-		const view = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, "web-app");
-		document.body.append(view.el);
-		for (let i = 0; i < 3; i++) {
-			await flush();
-			view.update();
-		}
+		const view = await mountApp(store);
 
+		expect(view.el.textContent).not.toContain("Updating session middleware");
+		await openSession(view, SESSION);
 		expect(view.el.textContent).toContain("Updating session middleware");
 		expect(view.el.textContent).toContain("Add cookie check");
 		expect(view.el.textContent).toContain("Checks passed");
-		const threadScroll = view.el.querySelector<HTMLElement>(".workbench-thread-scroll")!;
+		expect(headState(view)?.textContent).toBe("Working");
+		expect(view.el.querySelector('[data-act="approve-session"]')).toBeNull();
+		const threadScroll = q(view, ".workbench-thread-scroll");
 		expect(threadScroll.children[0]?.className).toBe("workbench-messages");
 		expect(threadScroll.children[1]?.className).toBe("workbench-progress-slot");
 		Object.defineProperty(threadScroll, "scrollHeight", {
@@ -320,172 +591,120 @@ describe("AppWorkbenchView", () => {
 			"https://github.com/qorpera/qorpera-base/pull/42",
 		);
 		expect(view.el.querySelectorAll('[data-act="stop-turn"]').length).toBe(1);
-		const runningInput = view.el.querySelector<HTMLTextAreaElement>(".workbench-composer-input")!;
-		expect(runningInput.rows).toBe(1);
-		expect(runningInput.placeholder).toBe("Working…");
+		const input = q<HTMLTextAreaElement>(view, ".workbench-composer-input");
+		expect(input.rows).toBe(1);
+		expect(input.placeholder).toBe("Working…");
+		expect(input.disabled).toBe(true);
 
-		view.el.querySelector<HTMLButtonElement>('[data-act="stop-turn"]')!.click();
+		press(view, '[data-act="stop-turn"]');
 		await flush();
 		view.update();
 		expect(cancelSurfaceSessionTurn).toHaveBeenCalledWith(SESSION);
 		expect(view.el.querySelector('[data-act="stop-turn"]')).toBeNull();
+		expect(input.disabled).toBe(false);
 
-		view.el.querySelector<HTMLButtonElement>(`[data-act="select-track"][data-session="${SESSION_2}"]`)!.click();
-		view.update();
-		expect(view.el.querySelector(".workbench-track-head .workbench-pill")?.textContent).toBe("Needs input");
-		expect(view.el.querySelector<HTMLElement>(".workbench-progress-slot")!.hidden).toBe(true);
+		await closeSession(view);
+		await openSession(view, SESSION_2);
+		expect(headState(view)?.textContent).toBe("Needs you");
+		expect(q(view, ".workbench-progress-slot").hidden).toBe(true);
 		expect(view.el.querySelector('[data-act="stop-turn"]')).toBeNull();
-		const questionInput = view.el.querySelector<HTMLTextAreaElement>(".workbench-composer-input")!;
-		expect(questionInput.disabled).toBe(false);
-		expect(questionInput.placeholder).toBe("Answer or reply…");
-		expect(view.el.textContent).toContain("Which sidebar width?");
-		view.el.querySelector<HTMLButtonElement>('[data-act="answer-option"][data-option="Compact (240px)"]')!.click();
+		expect(view.el.querySelector('[data-act="approve-session"]')).toBeNull();
+		expect(input.disabled).toBe(false);
+		expect(input.placeholder).toBe("Answer or reply…");
+		const answers = [
+			...view.el.querySelectorAll<HTMLButtonElement>('.workbench-question-card [data-act="answer-option"]'),
+		];
+		expect(q(view, ".workbench-question-card .workbench-question-text").textContent).toBe("Which sidebar width?");
+		expect(answers.map((button) => button.textContent)).toEqual(["Compact (240px)", "Roomy (300px)"]);
+		answers[0]!.click();
 		await flush();
 		expect(replySurfaceSession).toHaveBeenCalledWith(SESSION_2, "Compact (240px)");
 
-		view.el.querySelector<HTMLButtonElement>('[data-act="new-track"]')!.click();
-		view.update();
-		expect(view.el.textContent).toContain("Start a new update track");
-		const input = view.el.querySelector<HTMLTextAreaElement>(".workbench-composer-input")!;
+		await closeSession(view);
+		expect(input.placeholder).toBe("Describe a change…");
+		expect(q(view, ".workbench-send").getAttribute("aria-label")).toBe("Start session");
 		input.value = "Add CSV export to orders";
 		input.dispatchEvent(new Event("input"));
-		view.el
-			.querySelector<HTMLFormElement>(".workbench-composer")!
-			.dispatchEvent(new Event("submit", { cancelable: true }));
+		q(view, ".workbench-composer").dispatchEvent(new Event("submit", { cancelable: true }));
 		await flush();
+		view.update();
 		expect(startSurfaceSession).toHaveBeenCalledWith(
 			SURFACE,
 			"Add CSV export to orders",
 			expect.objectContaining({ previewBaseChangeIds: [] }),
 		);
+		expect(replySurfaceSession).toHaveBeenCalledTimes(1);
 		expect(store.selectedTrackOf(SURFACE)).toBe(createdTrack.id);
+		expect(sheet(view).hidden).toBe(false);
+		expect(q(view, ".workbench-sheet-title").textContent).toBe("Export CSV");
+		expect(input.value).toBe("");
 
 		view.dispose();
 		store.dispose();
 	});
 
-	it("lazy-loads mockups in a strict sandboxed iframe, renders markdown plans, previews isolated tracks, combines tracks, and ships tracks", async () => {
+	it("opens artifact chips in the right pane: sandboxed mockup frames in Design, markdown plans in Files, and a picker for several", async () => {
 		const webApp = appSummary();
 		const trackA = session(["staged"], {
 			id: SESSION,
 			surfaceId: webApp.id,
 			title: "New sidebar",
-			artifacts: [mockupArtifact(), planArtifact()],
-		});
-		const trackB = session(["staged"], {
-			id: SESSION_2,
-			surfaceId: webApp.id,
-			title: "Dark tokens",
-			changes: [
-				change(CHANGES[1], 1, "staged", { sessionId: SESSION_2, surfaceId: webApp.id, title: "Dark palette" }),
+			artifacts: [
+				mockupArtifact(),
+				planArtifact(),
+				mockupArtifact({ id: ARTIFACT_MOCKUP_2, artifactKey: "checkout", title: "Checkout Mockup", revision: 1 }),
 			],
 		});
-		const isolatedPreview: SurfacePreviewCompositionState = {
-			surfaceId: webApp.id,
-			mode: "single",
-			selectedSessionId: SESSION,
-			previewScope: "track",
-			primary: {
-				previewId: PREVIEW_IDS[0],
-				status: "ready",
-				doorActionUrl: "https://stifteren-web-app--p0.qorpera.site/__qorpera_preview_door",
-				memberPass: VALID_PASS,
-				activeRoute: "/",
-				toggledChangeIds: [CHANGES[0]],
-				conflictReport: null,
-				errorDetail: null,
-			},
-			compareFrames: [],
-		};
-		const combinedPreview: SurfacePreviewCompositionState = {
-			surfaceId: webApp.id,
-			mode: "single",
-			selectedSessionId: null,
-			previewScope: "explicit",
-			primary: {
-				previewId: PREVIEW_IDS[1],
-				status: "ready",
-				doorActionUrl: "https://stifteren-web-app--p1.qorpera.site/__qorpera_preview_door",
-				memberPass: VALID_PASS,
-				activeRoute: "/",
-				toggledChangeIds: [CHANGES[0], CHANGES[1]],
-				conflictReport: null,
-				errorDetail: null,
-			},
-			compareFrames: [],
-		};
-
 		const getSurfaceSessionArtifact = vi.fn(async (id: string) =>
 			id === ARTIFACT_MOCKUP
 				? mockupArtifact({
 						contentText:
 							'<!doctype html><html><head><link rel="preconnect" href="https://evil.example"><style>h1{color:#111}</style></head><body><h1>Mockup Hero</h1><noscript>nope</noscript></body></html>',
 					})
-				: planArtifact({ contentText: "## Rollout\n\n- Step one\n- Step two" }),
+				: id === ARTIFACT_MOCKUP_2
+					? mockupArtifact({
+							id: ARTIFACT_MOCKUP_2,
+							title: "Checkout Mockup",
+							revision: 1,
+							contentText: "<!doctype html><html><body><h1>Checkout</h1></body></html>",
+						})
+					: planArtifact({ contentText: "## Rollout\n\n- Step one\n- Step two" }),
 		);
-		const selectSurfaceTrackPreview = vi.fn(async (_surfaceId: string, opts?: { activeRoute?: string }) => ({
-			...isolatedPreview,
-			primary: { ...isolatedPreview.primary, activeRoute: opts?.activeRoute ?? "/" },
-		}));
-		const combineSurfaceTracks = vi.fn(
-			async (
-				_surfaceId: string,
-				sessionIds: readonly string[],
-				land = false,
-			): Promise<SurfaceCombineTracksResult> =>
-				land
-					? {
-							mode: "land",
-							sessionIds,
-							changeIds: [CHANGES[0], CHANGES[1]],
-							jobId: "77777777-7777-4777-8777-777777777779",
-						}
-					: { mode: "preview", sessionIds, previewState: combinedPreview },
-		);
-		const shipSurfaceTrack = vi.fn(async () => ({
-			...trackA,
-			state: "completed" as const,
-			changes: trackA.changes.map((c) => ({ ...c, status: "merging" as const })),
-			openChangeCount: 0,
-		}));
-
-		const hosting = fakeSiteHosting({ entry: { isPublic: true, domains: [] } });
 		const client = fakeClient({
 			listSurfaces: vi.fn(async () => [webApp]),
-			getSurfaceWorkspace: vi.fn(async () => workspace([trackA, trackB], { surface: webApp })),
+			getSurfaceWorkspace: vi.fn(async () => workspace([trackA], { surface: webApp })),
 			getSurfaceSessionArtifact,
-			selectSurfaceTrackPreview,
-			combineSurfaceTracks,
-			shipSurfaceTrack,
 		});
 		const store = storeWith(client);
 		await store.load();
+		const view = await mountApp(store);
+		await openSession(view, SESSION);
 
-		const view = new SurfaceView(
-			{
-				store,
-				mount: () => undefined,
-				openMigration: () => undefined,
-				isSiteLive: () => true,
-				siteHosting: () => ({ siteId: HOSTED_SITE, client: hosting.client }),
-				managesSites: () => true,
-			},
-			"web-app",
-		);
-		document.body.append(view.el);
-		for (let i = 0; i < 3; i++) {
-			await flush();
-			view.update();
-		}
+		const chips = [
+			...view.el.querySelectorAll<HTMLButtonElement>('.workbench-artifact-chips [data-act="open-artifact"]'),
+		];
+		expect(chips.map((chip) => chip.querySelector(".workbench-artifact-chip-title")?.textContent)).toEqual([
+			"Sidebar Redesign Mockup",
+			"Migration Plan",
+			"Checkout Mockup",
+		]);
+		expect(chips.map((chip) => chip.querySelector(".workbench-artifact-chip-kind")?.textContent)).toEqual([
+			"Mockup",
+			"Plan",
+			"Mockup",
+		]);
+		expect(getSurfaceSessionArtifact).not.toHaveBeenCalled();
 
-		view.el
-			.querySelector<HTMLButtonElement>(`[data-act="open-artifact"][data-artifact="${ARTIFACT_MOCKUP}"]`)!
-			.click();
+		press(view, `[data-act="open-artifact"][data-artifact="${ARTIFACT_MOCKUP}"]`);
 		await flush();
 		view.update();
+		expect(panel(view).hidden).toBe(false);
+		expect(panelButton(view, "design").getAttribute("aria-pressed")).toBe("true");
+		expect(
+			q(view, `[data-act="open-artifact"][data-artifact="${ARTIFACT_MOCKUP}"]`).getAttribute("aria-pressed"),
+		).toBe("true");
 		expect(getSurfaceSessionArtifact).toHaveBeenCalledWith(ARTIFACT_MOCKUP, expect.any(AbortSignal));
-		const mockupFrame = view.el.querySelector<HTMLIFrameElement>(".workbench-artifact-iframe")!;
-		expect(mockupFrame).not.toBeNull();
+		const mockupFrame = q<HTMLIFrameElement>(view, ".workbench-artifact-iframe");
 		expect(mockupFrame.getAttribute("sandbox")).toBe("allow-scripts");
 		expect(mockupFrame.getAttribute("referrerpolicy")).toBe("no-referrer");
 		expect(mockupFrame.getAttribute("src")).toBe(PAGE_FRAME_URL);
@@ -504,9 +723,7 @@ describe("AppWorkbenchView", () => {
 		expect(handed.html).not.toContain("preconnect");
 		expect(handed.html).not.toContain("noscript");
 
-		view.el
-			.querySelector<HTMLButtonElement>(`[data-act="expand-artifact"][data-artifact="${ARTIFACT_MOCKUP}"]`)!
-			.click();
+		press(view, `[data-act="expand-artifact"][data-artifact="${ARTIFACT_MOCKUP}"]`);
 		const expandedDialog = document.body.querySelector<HTMLDialogElement>("dialog.page-preview-dialog");
 		expect(expandedDialog).not.toBeNull();
 		expect(expandedDialog?.querySelector<HTMLIFrameElement>(".page-preview-frame")?.getAttribute("src")).toBe(
@@ -515,75 +732,134 @@ describe("AppWorkbenchView", () => {
 		expandedDialog?.querySelector<HTMLButtonElement>(".surface-close")?.click();
 		expect(document.body.querySelector("dialog.page-preview-dialog")).toBeNull();
 
-		view.el.querySelector<HTMLButtonElement>(`[data-act="open-artifact"][data-artifact="${ARTIFACT_PLAN}"]`)!.click();
+		const designSelect = q<HTMLSelectElement>(view, '.workbench-artifact-select[data-group="design"]');
+		expect([...designSelect.options].map((option) => option.textContent)).toEqual([
+			"Sidebar Redesign Mockup",
+			"Checkout Mockup",
+		]);
+		designSelect.value = ARTIFACT_MOCKUP_2;
+		designSelect.dispatchEvent(new Event("change"));
 		await flush();
 		view.update();
-		expect(getSurfaceSessionArtifact).toHaveBeenCalledWith(ARTIFACT_PLAN, expect.any(AbortSignal));
-		expect(view.el.querySelector(".workbench-artifact-markdown")?.textContent).toContain("Step one");
-
-		view.el.querySelector<HTMLButtonElement>(`[data-act="preview-track"][data-session="${SESSION}"]`)!.click();
-		await flush();
-		view.update();
-		expect(selectSurfaceTrackPreview).toHaveBeenCalledWith(SURFACE, { sessionId: SESSION, activeRoute: "/" });
-		expect(view.el.querySelector(".workbench-preview-scope")?.textContent).toBe("Isolated track preview");
-
-		const routeInput = view.el.querySelector<HTMLInputElement>(".workbench-route-input")!;
-		routeInput.value = "/settings";
-		routeInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
-		await flush();
-		expect(selectSurfaceTrackPreview).toHaveBeenLastCalledWith(SURFACE, {
-			sessionId: SESSION,
-			activeRoute: "/settings",
-		});
-
-		view.el.querySelector<HTMLButtonElement>('[data-act="toggle-combine"]')!.click();
-		view.update();
-		view.el.querySelector<HTMLButtonElement>(`[data-act="toggle-combine-item"][data-session="${SESSION}"]`)!.click();
-		view.el
-			.querySelector<HTMLButtonElement>(`[data-act="toggle-combine-item"][data-session="${SESSION_2}"]`)!
-			.click();
-		view.update();
-		view.el.querySelector<HTMLButtonElement>('[data-act="combine-preview"]')!.click();
-		await flush();
-		view.update();
-		expect(combineSurfaceTracks).toHaveBeenCalledWith(SURFACE, [SESSION, SESSION_2], false);
-		expect(view.el.querySelector(".workbench-preview-scope")?.textContent).toBe("Combined (2 tracks)");
-
-		expect(view.el.querySelector(".workbench-track-head-top .workbench-track-head-title")?.textContent).toBe(
-			"New sidebar",
+		expect(getSurfaceSessionArtifact).toHaveBeenCalledWith(ARTIFACT_MOCKUP_2, expect.any(AbortSignal));
+		expect(view.el.querySelectorAll(".workbench-artifact-iframe").length).toBe(1);
+		expect(q<HTMLSelectElement>(view, '.workbench-artifact-select[data-group="design"]').value).toBe(
+			ARTIFACT_MOCKUP_2,
 		);
-		expect(view.el.querySelector('.workbench-track-head-top [data-act="discard-track"]')).not.toBeNull();
-		expect(view.el.querySelector('.workbench-track-head-row [data-act="ship-publish-track"]')).not.toBeNull();
 
-		view.el.querySelector<HTMLButtonElement>('[data-act="combine-land"]')!.click();
-		view.update();
-		expect(combineSurfaceTracks).toHaveBeenCalledTimes(1);
-		view.el.querySelector<HTMLButtonElement>('[data-act="combine-land"]')!.click();
+		press(view, `[data-act="open-artifact"][data-artifact="${ARTIFACT_PLAN}"]`);
 		await flush();
-		expect(combineSurfaceTracks).toHaveBeenCalledWith(SURFACE, [SESSION, SESSION_2], true);
-
-		const shipPublishBtn = () => view.el.querySelector<HTMLButtonElement>('[data-act="ship-publish-track"]')!;
-		shipPublishBtn().click();
 		view.update();
-		expect(shipSurfaceTrack).not.toHaveBeenCalled();
-		shipPublishBtn().click();
-		await flush();
-		expect(shipSurfaceTrack).toHaveBeenCalledWith(SESSION, true);
-
-		view.el.querySelector<HTMLButtonElement>('[data-act="full-preview"]')!.click();
-		view.update();
-		expect(view.el.classList.contains("is-workbench")).toBe(false);
-		const backBtn = view.el.querySelector<HTMLButtonElement>('[data-act="back-to-workbench"]')!;
-		expect(backBtn.hidden).toBe(false);
-		backBtn.click();
-		view.update();
-		expect(view.el.classList.contains("is-workbench")).toBe(true);
+		expect(panelButton(view, "files").getAttribute("aria-pressed")).toBe("true");
+		expect(getSurfaceSessionArtifact).toHaveBeenCalledWith(ARTIFACT_PLAN, expect.any(AbortSignal));
+		expect(view.el.querySelector(".workbench-artifact-iframe")).toBeNull();
+		expect(view.el.querySelector(".workbench-artifact-select")).toBeNull();
+		expect(q(view, ".workbench-artifact-heading").textContent).toBe("Migration Plan");
+		expect(q(view, ".workbench-artifact-markdown").textContent).toContain("Step one");
 
 		view.dispose();
 		store.dispose();
 	});
 
-	it("stops automatic artifact retries on failure, re-points preview on track switch, and keeps parked workbench inactive in full preview", async () => {
+	it("tries a session in the browser panel through the SITE_DOOR handshake, navigates routes, and switches to the live mount", async () => {
+		const webApp = appSummary();
+		const trackA = session(["staged"], { id: SESSION, surfaceId: webApp.id, title: "New sidebar" });
+		const isolated = trackPreview(SESSION);
+		const selectSurfaceTrackPreview = vi.fn(async (_surfaceId: string, opts?: { activeRoute?: string }) => ({
+			...isolated,
+			primary: { ...isolated.primary, activeRoute: opts?.activeRoute ?? "/" },
+		}));
+		const liveEl = document.createElement("div");
+		liveEl.className = "fake-live-app";
+		const liveMount = {
+			el: liveEl,
+			update: vi.fn(),
+			park: vi.fn(),
+			activate: vi.fn(),
+			dispose: vi.fn(),
+		} satisfies SurfaceMount;
+		const mount = vi.fn(() => liveMount);
+		const client = fakeClient({
+			listSurfaces: vi.fn(async () => [webApp]),
+			getSurfaceWorkspace: vi.fn(async () => workspace([trackA], { surface: webApp, previewState: isolated })),
+			selectSurfaceTrackPreview,
+		});
+		const store = storeWith(client);
+		await store.load();
+		const view = await mountApp(store, { mount });
+		expect(mount).not.toHaveBeenCalled();
+		await openSession(view, SESSION);
+		expect(view.el.querySelector(".surface-door-stage iframe")).toBeNull();
+
+		press(view, '[data-act="try-here"]');
+		await flush();
+		view.update();
+		expect(selectSurfaceTrackPreview).not.toHaveBeenCalled();
+		expect(doorStage(view).hidden).toBe(false);
+		expect(q(view, ".workbench-live-mount").hidden).toBe(true);
+		const staging = q<HTMLIFrameElement>(view, ".surface-door-stage iframe.is-staging");
+		const postMessage = vi.fn();
+		const fakeWin = { postMessage } as unknown as Window;
+		Object.defineProperty(staging, "contentWindow", { configurable: true, value: fakeWin });
+		sendDoorMessage(fakeWin, SITE_DOOR_READY);
+		expect(postMessage).toHaveBeenCalledWith(
+			expect.objectContaining({ type: SITE_DOOR_PASS, pass: VALID_PASS }),
+			location.origin,
+		);
+		sendDoorMessage(fakeWin, SITE_DOOR_SHOWN);
+		expect(view.el.querySelector(".surface-door-stage iframe.is-shown")).toBe(staging);
+
+		const routeInput = q<HTMLInputElement>(view, ".workbench-route-input");
+		expect(routeInput.hidden).toBe(false);
+		routeInput.value = "settings";
+		routeInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+		await flush();
+		expect(routeInput.value).toBe("/settings");
+		expect(selectSurfaceTrackPreview).toHaveBeenLastCalledWith(SURFACE, {
+			sessionId: SESSION,
+			activeRoute: "/settings",
+		});
+
+		const viewport = q(view, ".workbench-preview-viewport");
+		expect(viewport.dataset.device).toBe("desktop");
+		press(view, '[data-act="preview-device"][data-device="mobile"]');
+		expect(viewport.dataset.device).toBe("mobile");
+		expect(q(view, '[data-act="preview-device"][data-device="mobile"]').getAttribute("aria-pressed")).toBe("true");
+
+		press(view, '[data-act="browser-scope"][data-scope="live"]');
+		expect(mount).toHaveBeenCalledTimes(1);
+		expect(q(view, '[data-act="browser-scope"][data-scope="live"]').getAttribute("aria-pressed")).toBe("true");
+		expect(q(view, '[data-act="try-here"]').getAttribute("aria-pressed")).toBe("false");
+		expect(doorStage(view).hidden).toBe(true);
+		expect(view.el.querySelector(".surface-door-stage iframe")).toBeNull();
+		expect(q(view, ".workbench-live-mount").hidden).toBe(false);
+		expect(q(view, ".workbench-live-mount").firstElementChild).toBe(liveEl);
+		expect(routeInput.hidden).toBe(true);
+		expect(liveMount.update).toHaveBeenCalled();
+
+		press(view, '[data-act="browser-scope"][data-scope="session"]');
+		await flush();
+		view.update();
+		expect(doorStage(view).hidden).toBe(false);
+		expect(liveMount.dispose).toHaveBeenCalledTimes(1);
+		expect(q(view, ".workbench-live-mount").hidden).toBe(true);
+		expect(q(view, ".workbench-live-mount").childElementCount).toBe(0);
+
+		press(view, '[data-act="browser-scope"][data-scope="live"]');
+		expect(mount).toHaveBeenCalledTimes(2);
+		press(view, '.workbench-preview-pane [data-act="close-panel"]');
+		expect(panel(view).hidden).toBe(true);
+		expect(liveMount.park).toHaveBeenCalledTimes(1);
+		press(view, '[data-act="panel"][data-tab="browser"]');
+		expect(q(view, '[data-act="browser-scope"][data-scope="live"]').getAttribute("aria-pressed")).toBe("true");
+		expect(liveMount.activate).toHaveBeenCalledTimes(1);
+		expect(mount).toHaveBeenCalledTimes(2);
+
+		view.dispose();
+		store.dispose();
+	});
+
+	it("stops automatic artifact retries on failure, points the browser at each session's own preview, and keeps a parked workbench inactive in full preview", async () => {
 		const webApp = appSummary();
 		const trackA = session(["staged"], {
 			id: SESSION,
@@ -598,86 +874,72 @@ describe("AppWorkbenchView", () => {
 			changes: [],
 			openChangeCount: 0,
 		});
-		const previewFor = (sessionId: string | null): SurfacePreviewCompositionState => ({
-			surfaceId: webApp.id,
-			mode: "single",
-			selectedSessionId: sessionId,
-			previewScope: "track",
-			primary: {
-				previewId: sessionId === SESSION ? PREVIEW_IDS[0] : PREVIEW_IDS[1],
-				status: sessionId === SESSION ? "ready" : "live_baseline",
-				doorActionUrl:
-					sessionId === SESSION ? "https://stifteren-web-app--p0.qorpera.site/__qorpera_preview_door" : null,
-				memberPass: sessionId === SESSION ? VALID_PASS : null,
-				activeRoute: "/",
-				toggledChangeIds: sessionId === SESSION ? [CHANGES[0]] : [],
-				conflictReport: null,
-				errorDetail: null,
-			},
-			compareFrames: [],
-		});
-		let currentPreview = previewFor(SESSION);
 		const getSurfaceSessionArtifact = vi.fn(async () => {
 			throw new Error("Artifact offline");
 		});
-		const selectSurfaceTrackPreview = vi.fn(async (_surfaceId: string, opts?: { sessionId?: string | null }) => {
-			currentPreview = previewFor(opts?.sessionId ?? null);
-			return currentPreview;
-		});
+		const selectSurfaceTrackPreview = vi.fn(async (_surfaceId: string, opts?: { sessionId?: string | null }) =>
+			opts?.sessionId === null ? workspace([]).previewState : trackPreview(SESSION),
+		);
 		const client = fakeClient({
 			listSurfaces: vi.fn(async () => [webApp]),
 			getSurfaceWorkspace: vi.fn(async () =>
-				workspace([trackA, trackB], { surface: webApp, previewState: currentPreview }),
+				workspace([trackA, trackB], { surface: webApp, previewState: trackPreview(SESSION) }),
 			),
 			getSurfaceSessionArtifact,
 			selectSurfaceTrackPreview,
 		});
 		const store = storeWith(client);
 		await store.load();
-		const view = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, "web-app");
-		document.body.append(view.el);
+		const view = await mountApp(store);
 		const unsub = store.store.subscribe(() => view.update());
-		for (let i = 0; i < 3; i++) {
-			await flush();
-			view.update();
-		}
 
-		expect(view.el.querySelector(".workbench-preview-scope")?.textContent).toBe("Isolated track preview");
+		await openSession(view, SESSION);
+		press(view, '[data-act="try-here"]');
+		await flush();
+		expect(doorStage(view).hidden).toBe(false);
+		expect(view.el.querySelector(".workbench .surface-door-stage iframe")).not.toBeNull();
 
-		view.el.querySelector<HTMLButtonElement>('[data-act="full-preview"]')!.click();
+		expect(store.state.mode).toBe("preview");
+		press(view, '[data-act="try-live"]');
+		expect(store.state.mode).toBe("live");
 		view.update();
+		expect(view.el.classList.contains("is-workbench")).toBe(false);
 		view.park();
 		view.activate();
 		await flush();
 		view.update();
-		expect(view.el.querySelector<HTMLElement>(".workbench")?.hidden).toBe(true);
-		expect(view.el.querySelector(".workbench iframe.surface-frame")).toBeNull();
-		view.el.querySelector<HTMLButtonElement>('[data-act="back-to-workbench"]')!.click();
+		expect(q(view, ".workbench").hidden).toBe(true);
+		expect(view.el.querySelector(".workbench iframe")).toBeNull();
+		const backBtn = q<HTMLButtonElement>(view, '[data-act="back-to-workbench"]');
+		expect(backBtn.hidden).toBe(false);
+		backBtn.click();
 		view.update();
-		expect(view.el.querySelector<HTMLElement>(".workbench")?.hidden).toBe(false);
-
-		view.el.querySelector<HTMLButtonElement>(`[data-act="select-track"][data-session="${SESSION_2}"]`)!.click();
-		view.update();
-		expect(view.el.querySelector(".workbench-preview-scope")?.textContent).toBe("Live baseline");
-		expect(view.el.querySelector(".workbench iframe.surface-frame")).toBeNull();
 		await flush();
-		expect(selectSurfaceTrackPreview).toHaveBeenCalledWith(SURFACE, { sessionId: SESSION_2, activeRoute: "/" });
+		expect(view.el.classList.contains("is-workbench")).toBe(true);
+		expect(q(view, ".workbench").hidden).toBe(false);
+		expect(sheet(view).hidden).toBe(false);
+		expect(doorStage(view).hidden).toBe(false);
+		expect(view.el.querySelector(".workbench .surface-door-stage iframe")).not.toBeNull();
 
-		view.el.querySelector<HTMLButtonElement>(`[data-act="select-track"][data-session="${SESSION}"]`)!.click();
+		await closeSession(view);
+		expect(view.el.querySelector(".workbench .surface-door-stage iframe")).toBeNull();
+		await openSession(view, SESSION_2);
+		expect(panel(view).hidden).toBe(true);
+		press(view, '[data-act="try-here"]');
 		await flush();
-		view.update();
-		expect(selectSurfaceTrackPreview).toHaveBeenLastCalledWith(SURFACE, { sessionId: SESSION, activeRoute: "/" });
+		expect(doorStage(view).hidden).toBe(true);
+		expect(view.el.querySelector(".workbench-preview-empty")?.textContent).toContain(
+			"This session has nothing to try yet.",
+		);
+		expect(selectSurfaceTrackPreview).toHaveBeenCalledTimes(1);
+		expect(selectSurfaceTrackPreview).toHaveBeenCalledWith(SURFACE, expect.objectContaining({ sessionId: null }));
+		press(view, '.workbench-preview-empty [data-act="browser-scope"][data-scope="live"]');
+		expect(q(view, '[data-act="browser-scope"][data-scope="live"]').getAttribute("aria-pressed")).toBe("true");
+		expect(view.el.querySelector(".workbench-preview-empty")?.textContent).toContain("This app is not live yet.");
 
-		view.el.querySelector<HTMLButtonElement>('[data-act="new-track"]')!.click();
-		await flush();
-		expect(selectSurfaceTrackPreview).toHaveBeenLastCalledWith(SURFACE, { sessionId: null, activeRoute: "/" });
-
-		view.el.querySelector<HTMLButtonElement>(`[data-act="select-track"][data-session="${SESSION}"]`)!.click();
-		await flush();
-		view.update();
-		view.el
-			.querySelector<HTMLButtonElement>(`[data-act="open-artifact"][data-artifact="${ARTIFACT_MOCKUP}"]`)!
-			.click();
+		await closeSession(view);
+		await openSession(view, SESSION);
+		press(view, `[data-act="open-artifact"][data-artifact="${ARTIFACT_MOCKUP}"]`);
 		await flush();
 		view.update();
 		await flush();
@@ -686,9 +948,10 @@ describe("AppWorkbenchView", () => {
 		await flush();
 		view.update();
 		expect(getSurfaceSessionArtifact).toHaveBeenCalledTimes(1);
-		const retryBtn = view.el.querySelector<HTMLButtonElement>('[data-act="retry-artifact"]')!;
-		expect(retryBtn).not.toBeNull();
-		retryBtn.click();
+		expect(view.el.querySelector(".workbench-artifact-pane:not([hidden])")?.textContent).toContain(
+			"Artifact content is unavailable.",
+		);
+		press(view, '[data-act="retry-artifact"]');
 		await flush();
 		expect(getSurfaceSessionArtifact).toHaveBeenCalledTimes(2);
 
@@ -697,7 +960,7 @@ describe("AppWorkbenchView", () => {
 		store.dispose();
 	});
 
-	it("auto-syncs isolated track preview when new changes are staged and falls back from stale explicit combine on reopen", async () => {
+	it("syncs the session preview only once Try it is open, falls back from a stale combine, and auto-syncs newly staged changes", async () => {
 		const webApp = appSummary();
 		const trackA = session(["staged"], { id: SESSION, surfaceId: webApp.id, title: "Track A" });
 		let trackB: SurfaceSession = session([], {
@@ -707,45 +970,23 @@ describe("AppWorkbenchView", () => {
 			changes: [],
 			openChangeCount: 0,
 		});
-		let currentPreview: SurfacePreviewCompositionState = {
-			surfaceId: webApp.id,
-			mode: "single",
-			selectedSessionId: null,
+		const staleCombine: SurfacePreviewCompositionState = {
+			...trackPreview(null, { previewId: PREVIEW_IDS[1], toggledChangeIds: [CHANGES[0], CHANGES[1]] }),
 			previewScope: "explicit",
-			primary: {
-				previewId: PREVIEW_IDS[1],
-				status: "ready",
-				doorActionUrl: "https://stifteren-web-app--p1.qorpera.site/__qorpera_preview_door",
-				memberPass: VALID_PASS,
-				activeRoute: "/",
-				toggledChangeIds: [CHANGES[0], CHANGES[1]],
-				conflictReport: null,
-				errorDetail: null,
-			},
-			compareFrames: [],
 		};
+		let currentPreview = staleCombine;
 		const selectSurfaceTrackPreview = vi.fn(
 			async (_surfaceId: string, opts?: { sessionId?: string | null; activeRoute?: string }) => {
 				const sid = opts?.sessionId ?? null;
 				const toggled = sid === SESSION ? [CHANGES[0]] : sid === SESSION_2 ? trackB.changes.map((c) => c.id) : [];
-				currentPreview = {
-					surfaceId: webApp.id,
-					mode: "single",
-					selectedSessionId: sid,
-					previewScope: "track",
-					primary: {
-						previewId: toggled.length > 0 ? PREVIEW_IDS[0] : null,
-						status: toggled.length > 0 ? "ready" : "live_baseline",
-						doorActionUrl:
-							toggled.length > 0 ? "https://stifteren-web-app--p0.qorpera.site/__qorpera_preview_door" : null,
-						memberPass: toggled.length > 0 ? VALID_PASS : null,
-						activeRoute: opts?.activeRoute ?? "/",
-						toggledChangeIds: toggled,
-						conflictReport: null,
-						errorDetail: null,
-					},
-					compareFrames: [],
-				};
+				currentPreview = trackPreview(sid, {
+					previewId: toggled.length > 0 ? PREVIEW_IDS[0] : null,
+					status: toggled.length > 0 ? "ready" : "live_baseline",
+					doorActionUrl: toggled.length > 0 ? DOOR_URL : null,
+					memberPass: toggled.length > 0 ? VALID_PASS : null,
+					activeRoute: opts?.activeRoute ?? "/",
+					toggledChangeIds: toggled,
+				});
 				return currentPreview;
 			},
 		);
@@ -758,16 +999,18 @@ describe("AppWorkbenchView", () => {
 		});
 		const store = storeWith(client);
 		await store.load();
-		const view = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, "web-app");
-		document.body.append(view.el);
+		const view = await mountApp(store);
 		const unsub = store.store.subscribe(() => view.update());
-		for (let i = 0; i < 3; i++) {
-			await flush();
-			view.update();
-		}
 
-		expect(view.el.querySelector(".workbench-preview-scope")?.textContent).toBe("Live baseline");
-		const routeInput = view.el.querySelector<HTMLInputElement>(".workbench-route-input")!;
+		await openSession(view, SESSION);
+		expect(selectSurfaceTrackPreview).not.toHaveBeenCalled();
+		press(view, '[data-act="try-here"]');
+		await flush();
+		expect(selectSurfaceTrackPreview).toHaveBeenCalledTimes(1);
+		expect(selectSurfaceTrackPreview).toHaveBeenCalledWith(SURFACE, { sessionId: SESSION, activeRoute: "/" });
+		expect(doorStage(view).hidden).toBe(false);
+
+		const routeInput = q<HTMLInputElement>(view, ".workbench-route-input");
 		routeInput.value = "/orders";
 		routeInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
 		await flush();
@@ -784,21 +1027,27 @@ describe("AppWorkbenchView", () => {
 		};
 		await store.refreshWorkspace(SURFACE);
 		view.update();
-		view.el.querySelector<HTMLButtonElement>('[data-act="refresh-preview"]')!.click();
+		expect(doorStage(view).hidden).toBe(true);
+		press(view, '[data-act="refresh-preview"]');
 		await flush();
 		expect(selectSurfaceTrackPreview).toHaveBeenLastCalledWith(SURFACE, {
 			sessionId: SESSION,
 			activeRoute: "/orders",
 		});
+		expect(doorStage(view).hidden).toBe(false);
 
-		view.el.querySelector<HTMLButtonElement>(`[data-act="select-track"][data-session="${SESSION_2}"]`)!.click();
+		await closeSession(view);
+		await openSession(view, SESSION_2);
+		press(view, '[data-act="try-here"]');
 		await flush();
-		view.update();
+		const callsBeforeStage = selectSurfaceTrackPreview.mock.calls.length;
 		expect(selectSurfaceTrackPreview).toHaveBeenLastCalledWith(SURFACE, {
-			sessionId: SESSION_2,
+			sessionId: null,
 			activeRoute: "/orders",
 		});
-		const callsBeforeStage = selectSurfaceTrackPreview.mock.calls.length;
+		expect(view.el.querySelector(".workbench-preview-empty")?.textContent).toContain(
+			"This session has nothing to try yet.",
+		);
 
 		trackB = {
 			...trackB,
@@ -813,329 +1062,189 @@ describe("AppWorkbenchView", () => {
 			sessionId: SESSION_2,
 			activeRoute: "/orders",
 		});
-		expect(view.el.querySelector(".workbench-preview-scope")?.textContent).toBe("Isolated track preview");
+		expect(doorStage(view).hidden).toBe(false);
 
-		unsub();
-		view.dispose();
-		store.dispose();
-	});
-
-	it("renders a single tab strip, toggles the tracks rail, opens code source from the repo chip, and auto-loads ready track previews", async () => {
-		const webApp = appSummary();
-		const trackA = session(["staged"], { id: SESSION, surfaceId: webApp.id, title: "3D Canvas Studio" });
-		const trackB = session(["staged"], {
-			id: SESSION_2,
-			surfaceId: webApp.id,
-			title: "Guided Vibe Flow",
+		trackB = {
+			...trackB,
 			changes: [
-				change(CHANGES[1], 1, "staged", { sessionId: SESSION_2, surfaceId: webApp.id, title: "Guided flow" }),
+				...trackB.changes,
+				change(CHANGES[2], 2, "staged", { sessionId: SESSION_2, surfaceId: webApp.id, title: "Stage B2" }),
 			],
-		});
-		let currentPreview: SurfacePreviewCompositionState = {
-			surfaceId: webApp.id,
-			mode: "single",
-			selectedSessionId: null,
-			previewScope: "track",
-			primary: {
-				previewId: null,
-				status: "live_baseline",
-				doorActionUrl: null,
-				memberPass: null,
-				activeRoute: "/",
-				toggledChangeIds: [],
-				conflictReport: null,
-				errorDetail: null,
-			},
-			compareFrames: [],
-		};
-		const selectSurfaceTrackPreview = vi.fn(
-			async (_surfaceId: string, opts?: { sessionId?: string | null; activeRoute?: string }) => {
-				currentPreview = {
-					surfaceId: webApp.id,
-					mode: "single",
-					selectedSessionId: opts?.sessionId ?? null,
-					previewScope: "track",
-					primary: {
-						previewId: PREVIEW_IDS[0],
-						status: "ready",
-						doorActionUrl: "https://stifteren-web-app--p0.qorpera.site/__qorpera/member",
-						memberPass: VALID_PASS,
-						activeRoute: opts?.activeRoute ?? "/",
-						toggledChangeIds: [CHANGES[0]],
-						conflictReport: null,
-						errorDetail: null,
-					},
-					compareFrames: [],
-				};
-				return currentPreview;
-			},
-		);
-		const hosting = fakeSiteHosting({ entry: { isPublic: false, domains: [] } });
-		const getSurfaceAppRuntimeConfig = vi.fn(async () => ({
-			surfaceId: webApp.id,
-			profileId: COMPANY,
-			slug: webApp.slug,
-			siteId: HOSTED_SITE,
-			deploymentKind: "static" as const,
-			linkedDatabaseName: null,
-			runtimeEnvConfig: {},
-			canManage: true,
-			grants: [],
-			availableSecrets: [],
-		}));
-		const setSurfaceAppRuntimeConfig = vi.fn(async () => ({
-			surfaceId: webApp.id,
-			profileId: COMPANY,
-			slug: webApp.slug,
-			siteId: HOSTED_SITE,
-			deploymentKind: "static" as const,
-			linkedDatabaseName: "shop",
-			runtimeEnvConfig: { API_BASE_URL: "https://api.example.com" },
-			canManage: true,
-			grants: [],
-			availableSecrets: [],
-		}));
-		const client = fakeClient({
-			listSurfaces: vi.fn(async () => [webApp]),
-			getSurfaceWorkspace: vi.fn(async () =>
-				workspace([trackA, trackB], { surface: webApp, previewState: currentPreview }),
-			),
-			selectSurfaceTrackPreview,
-			listCompanyCodeRepositories: vi.fn(async () => []),
-			getSurfaceAppRuntimeConfig,
-			setSurfaceAppRuntimeConfig,
-		});
-		const store = storeWith(client);
-		await store.load();
-		const view = new SurfaceView(
-			{
-				store,
-				mount: () => undefined,
-				openMigration: () => undefined,
-				isSiteLive: () => false,
-				siteHosting: () => ({ siteId: HOSTED_SITE, client: hosting.client }),
-				managesSites: () => true,
-			},
-			"web-app",
-		);
-		document.body.append(view.el);
-		const unsub = store.store.subscribe(() => view.update());
-		for (let i = 0; i < 3; i++) {
-			await flush();
-			view.update();
-		}
-
-		expect(view.el.querySelector(".workbench-panel-head")).toBeNull();
-		expect(view.el.querySelectorAll('.workbench-tab-group [data-act="panel-tab"]').length).toBe(4);
-		expect(selectSurfaceTrackPreview).toHaveBeenCalledTimes(1);
-		expect(selectSurfaceTrackPreview).toHaveBeenCalledWith(SURFACE, { sessionId: SESSION, activeRoute: "/" });
-		expect(view.el.querySelector(".workbench-preview-scope")?.textContent).toBe("Isolated track preview");
-		expect(view.el.querySelector(".workbench-bar-left > .surface-pill-address")).not.toBeNull();
-		expect(view.el.querySelector('.workbench-inline-changes [data-act="approve-change"]')).toBeNull();
-
-		currentPreview = {
-			...currentPreview,
-			selectedSessionId: SESSION_2,
-			previewScope: "track",
-			primary: {
-				...currentPreview.primary,
-				previewId: PREVIEW_IDS[1],
-				toggledChangeIds: [CHANGES[1]],
-			},
+			openChangeCount: 2,
 		};
 		await store.refreshWorkspace(SURFACE);
 		await flush();
 		view.update();
-		expect(selectSurfaceTrackPreview).toHaveBeenCalledTimes(1);
-		expect(view.el.querySelector('.workbench-preview-empty [data-act="preview-track"]')).not.toBeNull();
-
-		const tracksRail = view.el.querySelector<HTMLElement>(".workbench-tracks")!;
-		expect(tracksRail.hidden).toBe(false);
-		view.el.querySelector<HTMLButtonElement>('[data-act="toggle-tracks"]')!.click();
-		view.update();
-		expect(tracksRail.hidden).toBe(true);
-		expect(view.el.querySelector(".workbench-tracks-toggle .workbench-count-badge")?.textContent).toBe("2");
-		view.el.querySelector<HTMLButtonElement>('[data-act="toggle-tracks"]')!.click();
-		view.update();
-		expect(tracksRail.hidden).toBe(false);
-
-		const body = view.el.querySelector<HTMLElement>(".workbench-body")!;
-		const panel = view.el.querySelector<HTMLElement>(".workbench-panel")!;
-		Object.defineProperty(body, "clientWidth", { configurable: true, value: 1000 });
-		view.update();
-		expect(Number.parseInt(panel.style.width, 10)).toBeLessThanOrEqual(1000 - 236 - 340);
-
-		const resizer = view.el.querySelector<HTMLElement>(".workbench-panel-resizer")!;
-		resizer.dispatchEvent(new MouseEvent("pointerdown", { button: 0, clientX: 500, bubbles: true }));
-		window.dispatchEvent(new MouseEvent("pointermove", { clientX: 580, bubbles: true }));
-		window.dispatchEvent(new MouseEvent("pointerup", { bubbles: true }));
-		expect(Number.parseInt(panel.style.width, 10)).toBe(344);
-		resizer.dispatchEvent(new MouseEvent("pointerdown", { button: 0, clientX: 580, bubbles: true }));
-		window.dispatchEvent(new MouseEvent("pointermove", { clientX: 530, bubbles: true }));
-		window.dispatchEvent(new MouseEvent("pointerup", { bubbles: true }));
-		expect(Number.parseInt(panel.style.width, 10)).toBe(394);
-
-		Object.defineProperty(body, "clientWidth", { configurable: true, value: 680 });
-		view.update();
-		expect(tracksRail.hidden).toBe(true);
-		expect(panel.hidden).toBe(false);
-
-		const thread = view.el.querySelector<HTMLElement>(".workbench-thread")!;
-		body.style.flexDirection = "column";
-		Object.defineProperty(body, "clientWidth", { configurable: true, value: 420 });
-		view.update();
-		expect(tracksRail.hidden).toBe(true);
-		expect(panel.hidden).toBe(true);
-		expect(thread.hidden).toBe(false);
-		view.el.querySelector<HTMLButtonElement>('[data-act="toggle-tracks"]')!.click();
-		view.update();
-		expect(tracksRail.hidden).toBe(false);
-		expect(panel.hidden).toBe(true);
-		expect(thread.hidden).toBe(true);
-		view.el.querySelector<HTMLButtonElement>(`[data-act="select-track"][data-session="${SESSION}"]`)!.click();
-		view.update();
-		expect(tracksRail.hidden).toBe(true);
-		expect(panel.hidden).toBe(true);
-		expect(thread.hidden).toBe(false);
-
-		const previewTabBtn = () =>
-			view.el.querySelector<HTMLButtonElement>('.workbench-tab-group [data-act="panel-tab"][data-tab="preview"]')!;
-		previewTabBtn().click();
-		view.update();
-		expect(panel.hidden).toBe(false);
-		expect(thread.hidden).toBe(true);
-		previewTabBtn().click();
-		view.update();
-		expect(panel.hidden).toBe(true);
-		expect(thread.hidden).toBe(false);
-
-		body.style.flexDirection = "row";
-		Object.defineProperty(body, "clientWidth", { configurable: true, value: 1000 });
-		view.update();
-		expect(tracksRail.hidden).toBe(false);
-		expect(panel.hidden).toBe(false);
-		expect(thread.hidden).toBe(false);
-		previewTabBtn().click();
-		view.update();
-		expect(panel.hidden).toBe(false);
-		view.el.querySelector<HTMLButtonElement>('.workbench [data-act="toggle-panel"]')!.click();
-		view.update();
-		expect(panel.hidden).toBe(true);
-		previewTabBtn().click();
-		view.update();
-		expect(panel.hidden).toBe(false);
-
-		view.el.querySelector<HTMLButtonElement>('.workbench-repo-chip[data-act="open-source"]')!.click();
+		expect(selectSurfaceTrackPreview).toHaveBeenCalledTimes(callsBeforeStage + 2);
+		expect(currentPreview.primary.toggledChangeIds).toEqual([CHANGES[1], CHANGES[2]]);
+		await store.refreshWorkspace(SURFACE);
 		await flush();
-		expect(view.el.querySelector('.surface-address-page[data-page="source"]')).not.toBeNull();
-		view.el.querySelector<HTMLButtonElement>(".surface-address-back")!.click();
+		view.update();
+		expect(selectSurfaceTrackPreview).toHaveBeenCalledTimes(callsBeforeStage + 2);
+
+		press(view, '[data-act="close-panel"]');
+		trackB = {
+			...trackB,
+			changes: [
+				...trackB.changes,
+				change("44444444-4444-4444-8444-444444444444", 3, "staged", {
+					sessionId: SESSION_2,
+					surfaceId: webApp.id,
+					title: "Stage B3",
+				}),
+			],
+		};
+		await store.refreshWorkspace(SURFACE);
 		await flush();
-		view.el.querySelector<HTMLButtonElement>('[data-key="runtime-config"]')!.click();
-		await flush();
-		view.el.querySelector<HTMLButtonElement>('[data-key="runtime-save"]')!.click();
-		await flush();
-		expect(setSurfaceAppRuntimeConfig).toHaveBeenCalledTimes(1);
-		expect(view.el.querySelector(".surface-address-saved")?.textContent).toContain("Saved");
+		view.update();
+		expect(selectSurfaceTrackPreview).toHaveBeenCalledTimes(callsBeforeStage + 2);
 
 		unsub();
 		view.dispose();
 		store.dispose();
 	});
 
-	it("hides merge-only Ship when autoPublish is enabled, preserves History accordion state, trims titles, and formats shipped toasts", async () => {
-		const webApp = appSummary({ autoPublish: true });
+	it("lets autoPublish decide Approve's publish flag, keeps an approved session open, preserves the History accordion, and opens code source from the repo chip", async () => {
+		const current = appSummary({ autoPublish: true });
 		const activeTrack = session(["staged"], {
 			id: SESSION,
-			surfaceId: webApp.id,
+			surfaceId: current.id,
 			title: "Polish checkout ",
 		});
 		let historyTrack = session([], {
 			id: SESSION_2,
-			surfaceId: webApp.id,
+			surfaceId: current.id,
 			title: "Guided Vibe Flow",
 			state: "completed",
 			changes: [
 				change(CHANGES[1], 1, "merged", {
 					sessionId: SESSION_2,
-					surfaceId: webApp.id,
+					surfaceId: current.id,
 					title: "Guided flow",
 				}),
 			],
 			openChangeCount: 0,
 		});
-		const shipSurfaceTrack = vi.fn(async () => ({
+		const shippedTrack = {
 			...activeTrack,
 			state: "completed" as const,
 			changes: activeTrack.changes.map((c) => ({ ...c, status: "merged" as const, canUndo: true })),
 			openChangeCount: 0,
-		}));
+		};
+		let shipped = false;
+		const shipSurfaceTrack = vi.fn(async () => {
+			shipped = true;
+			return shippedTrack;
+		});
+		const hosting = fakeSiteHosting({ entry: { isPublic: false, domains: [] } });
+		const runtimeConfig = (linkedDatabaseName: string | null) => ({
+			surfaceId: current.id,
+			profileId: COMPANY,
+			slug: current.slug,
+			siteId: HOSTED_SITE,
+			deploymentKind: "static" as const,
+			linkedDatabaseName,
+			runtimeEnvConfig: {},
+			canManage: true,
+			grants: [],
+			availableSecrets: [],
+		});
+		const setSurfaceAppRuntimeConfig = vi.fn(async () => runtimeConfig("shop"));
 		const client = fakeClient({
-			listSurfaces: vi.fn(async () => [webApp]),
+			listSurfaces: vi.fn(async () => [current]),
 			getSurfaceWorkspace: vi.fn(async () =>
-				workspace([activeTrack], { surface: webApp, recentHistory: [historyTrack] }),
+				shipped
+					? workspace([], { surface: current, recentHistory: [shippedTrack, historyTrack] })
+					: workspace([activeTrack], { surface: current, recentHistory: [historyTrack] }),
 			),
 			shipSurfaceTrack,
+			listCompanyCodeRepositories: vi.fn(async () => []),
+			getSurfaceAppRuntimeConfig: vi.fn(async () => runtimeConfig(null)),
+			setSurfaceAppRuntimeConfig,
 		});
 		const store = storeWith(client);
 		await store.load();
-		const view = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, "web-app");
-		document.body.append(view.el);
-		for (let i = 0; i < 3; i++) {
-			await flush();
-			view.update();
-		}
+		const view = await mountApp(store, {
+			isSiteLive: () => false,
+			siteHosting: () => ({ siteId: HOSTED_SITE, client: hosting.client }),
+			managesSites: () => true,
+		});
 
-		expect(view.el.querySelector(".workbench-track-head-title")?.textContent).toBe("Polish checkout");
-		expect(view.el.querySelector('[data-act="ship-track"]')).toBeNull();
-		expect(view.el.querySelector('[data-act="ship-publish-track"]')).not.toBeNull();
-
-		const initialHistory = view.el.querySelector<HTMLDetailsElement>(".workbench-history")!;
+		expect(view.el.querySelector(".workbench-bar-left > .surface-pill-address")).not.toBeNull();
+		expect(q(view, ".workbench-session-list > .workbench-session-row .workbench-session-title").textContent).toBe(
+			"Polish checkout",
+		);
+		const initialHistory = q<HTMLDetailsElement>(view, ".workbench-history");
+		expect(initialHistory.querySelector(".workbench-history-summary")?.textContent).toContain(
+			"Approved and closed (1)",
+		);
 		expect(initialHistory.open).toBe(false);
 		initialHistory.open = true;
 		initialHistory.dispatchEvent(new Event("toggle"));
 		historyTrack = { ...historyTrack, updatedAt: "2026-11-27T11:00:00Z" };
 		await store.refreshWorkspace(SURFACE);
 		view.update();
-		const reopenedHistory = view.el.querySelector<HTMLDetailsElement>(".workbench-history")!;
+		const reopenedHistory = q<HTMLDetailsElement>(view, ".workbench-history");
 		expect(reopenedHistory.open).toBe(true);
 		reopenedHistory.open = false;
 		reopenedHistory.dispatchEvent(new Event("toggle"));
 		historyTrack = { ...historyTrack, updatedAt: "2026-11-27T11:05:00Z" };
 		await store.refreshWorkspace(SURFACE);
 		view.update();
-		expect(view.el.querySelector<HTMLDetailsElement>(".workbench-history")?.open).toBe(false);
+		expect(q<HTMLDetailsElement>(view, ".workbench-history").open).toBe(false);
+		q<HTMLDetailsElement>(view, ".workbench-history").open = true;
+		q(view, ".workbench-history").dispatchEvent(new Event("toggle"));
 
-		const searchInput = view.el.querySelector<HTMLInputElement>(".workbench-search")!;
-		searchInput.value = "Vibe";
-		searchInput.dispatchEvent(new Event("input"));
-		expect(view.el.querySelector<HTMLDetailsElement>(".workbench-history")?.open).toBe(true);
-		searchInput.value = "";
-		searchInput.dispatchEvent(new Event("input"));
+		await openSession(view, SESSION_2);
+		expect(headState(view)?.textContent).toBe("Approved");
+		expect(view.el.querySelector('[data-act="approve-session"]')).toBeNull();
+		expect(view.el.querySelector('[data-act="discard-track"]')).toBeNull();
+		expect(view.el.querySelector('[data-act="try-here"]')).toBeNull();
+		expect(q<HTMLTextAreaElement>(view, ".workbench-composer-input").placeholder).toBe("Ask for a follow-up change…");
+		await closeSession(view);
+		expect(q<HTMLDetailsElement>(view, ".workbench-history").open).toBe(true);
 
-		view.el.querySelector<HTMLButtonElement>(`[data-act="select-track"][data-session="${SESSION_2}"]`)!.click();
-		view.update();
-		expect(view.el.querySelector<HTMLDetailsElement>(".workbench-history")?.open).toBe(true);
-		expect(view.el.querySelector<HTMLTextAreaElement>(".workbench-composer-input")?.placeholder).toBe(
-			"Ask for a follow-up change…",
-		);
-
-		view.el.querySelector<HTMLButtonElement>(`[data-act="select-track"][data-session="${SESSION}"]`)!.click();
-		view.update();
-		const shipPublish = () => view.el.querySelector<HTMLButtonElement>('[data-act="ship-publish-track"]')!;
-		shipPublish().click();
-		view.update();
-		shipPublish().click();
+		await openSession(view, SESSION);
+		expect(q(view, ".workbench-sheet-title").textContent).toBe("Polish checkout");
+		const approve = () => q<HTMLButtonElement>(view, '[data-act="approve-session"]');
+		expect(approve().title).toBe("Approve and publish live");
+		approve().click();
+		approve().click();
 		await flush();
 		view.update();
-		expect(view.el.querySelector(".surface-toast")?.textContent).toContain("Shipped “Polish checkout”");
-		expect(view.el.querySelector(".surface-toast")?.textContent).not.toContain("into Base");
+		expect(shipSurfaceTrack).toHaveBeenCalledWith(SESSION, true);
+		expect(view.el.querySelector(".surface-toast")?.textContent).toContain("Approved “Polish checkout”");
+		await flush();
+		view.update();
+		expect(store.selectedTrackOf(SURFACE)).toBe(SESSION);
+		expect(sheet(view).hidden).toBe(false);
+		expect(headState(view)?.textContent).toBe("Approved");
+		expect(view.el.querySelector('[data-act="approve-session"]')).toBeNull();
+		await closeSession(view);
+		expect(view.el.querySelector(".workbench-session-list > .workbench-session-row")).toBeNull();
+		expect(view.el.querySelector(".workbench-session-empty")?.textContent).toBe(
+			"No sessions yet. Describe a change below to start one.",
+		);
+		expect(q(view, ".workbench-history-summary").textContent).toContain("Approved and closed (2)");
+
+		press(view, '.workbench-repo-chip[data-act="open-source"]');
+		await flush();
+		expect(view.el.querySelector('.surface-address-page[data-page="source"]')).not.toBeNull();
+		press(view, ".surface-address-back");
+		await flush();
+		press(view, '[data-key="runtime-config"]');
+		await flush();
+		press(view, '[data-key="runtime-save"]');
+		await flush();
+		expect(setSurfaceAppRuntimeConfig).toHaveBeenCalledTimes(1);
+		expect(view.el.querySelector(".surface-address-saved")?.textContent).toContain("Saved");
 
 		view.dispose();
 		store.dispose();
 	});
 
-	it("formats chopped track titles, pins shipped track in History, and wires Auto-publish", async () => {
-		const webApp = appSummary({
+	it("formats chopped session titles and approves without publishing once Auto-publish is switched off", async () => {
+		let current = appSummary({
 			autoPublish: true,
 			liveUrl: "https://dekura.qorpera.site/",
 			repositoryKey: "surfaces/web-app",
@@ -1145,14 +1254,14 @@ describe("AppWorkbenchView", () => {
 		const choppedTitle = choppedPrompt.slice(0, 80);
 		const readyTrack = session([], {
 			id: SESSION,
-			surfaceId: webApp.id,
+			surfaceId: current.id,
 			title: choppedTitle,
 			prompt: choppedPrompt,
 			state: "ready",
 			changes: [
 				change(CHANGES[0], 1, "staged", {
 					sessionId: SESSION,
-					surfaceId: webApp.id,
+					surfaceId: current.id,
 					title: "Shopping List CSV export",
 				}),
 			],
@@ -1160,82 +1269,59 @@ describe("AppWorkbenchView", () => {
 		});
 		const noChangeChopped = session([], {
 			id: SESSION_2,
-			surfaceId: webApp.id,
+			surfaceId: current.id,
 			title: choppedTitle,
 			prompt: choppedPrompt,
 			state: "needs_input",
 			changes: [],
 			openChangeCount: 0,
 		});
-		const shippedTrack = {
+		const setSurfaceAutoPublish = vi.fn(async (_id: string, enabled: boolean) => {
+			current = { ...current, autoPublish: enabled };
+			return current;
+		});
+		const shipSurfaceTrack = vi.fn(async () => ({
 			...readyTrack,
 			state: "completed" as const,
 			changes: readyTrack.changes.map((c) => ({ ...c, status: "merged" as const, canUndo: true })),
 			openChangeCount: 0,
-		};
-		let shipped = false;
-		const setSurfaceAutoPublish = vi.fn(async (_id: string, enabled: boolean) => ({
-			...webApp,
-			autoPublish: enabled,
 		}));
 		const client = fakeClient({
-			listSurfaces: vi.fn(async () => [webApp]),
-			getSurfaceWorkspace: vi.fn(async () =>
-				shipped
-					? workspace([noChangeChopped], { surface: webApp, recentHistory: [shippedTrack] })
-					: workspace([readyTrack, noChangeChopped], { surface: webApp }),
-			),
-			shipSurfaceTrack: vi.fn(async () => {
-				shipped = true;
-				return shippedTrack;
-			}),
+			listSurfaces: vi.fn(async () => [current]),
+			getSurfaceWorkspace: vi.fn(async () => workspace([readyTrack, noChangeChopped], { surface: current })),
+			shipSurfaceTrack,
 			setSurfaceAutoPublish,
 		});
 		const store = storeWith(client);
 		await store.load();
-		const view = new SurfaceView(
-			{
-				store,
-				mount: () => undefined,
-				openMigration: () => undefined,
-				managesSites: () => true,
-			},
-			"web-app",
-		);
-		document.body.append(view.el);
-		for (let i = 0; i < 3; i++) {
-			await flush();
-			view.update();
-		}
+		const view = await mountApp(store, { managesSites: () => true });
 
-		expect(view.el.querySelector(".workbench-track-head-title")?.textContent).toBe("Shopping List CSV export");
-		const railTitles = [...view.el.querySelectorAll(".workbench-track-title")].map((el) => el.textContent);
-		expect(railTitles[0]).toBe("Shopping List CSV export");
-		expect(railTitles[1]).toBe("Before writing any code, please ask me one quick clarifying question with 3…");
+		expect([...view.el.querySelectorAll(".workbench-session-title")].map((el) => el.textContent)).toEqual([
+			"Shopping List CSV export",
+			"Before writing any code, please ask me one quick clarifying question with 3…",
+		]);
 
-		view.el.querySelector<HTMLButtonElement>(".surface-pill-address")!.click();
+		press(view, ".surface-pill-address");
 		await flush();
 		view.update();
-		const autoSwitch = view.el.querySelector<HTMLButtonElement>('[data-key="auto-publish"]')!;
+		const autoSwitch = q<HTMLButtonElement>(view, '[data-key="auto-publish"]');
 		expect(autoSwitch.getAttribute("aria-checked")).toBe("true");
 		autoSwitch.click();
 		await flush();
 		expect(setSurfaceAutoPublish).toHaveBeenCalledWith(SURFACE, false);
-		view.el.querySelector<HTMLButtonElement>(".surface-pill-address")!.click();
+		press(view, ".surface-pill-address");
 		view.update();
 
-		const shipPublish = () => view.el.querySelector<HTMLButtonElement>('[data-act="ship-publish-track"]')!;
-		shipPublish().click();
-		view.update();
-		shipPublish().click();
+		await openSession(view, SESSION);
+		expect(q(view, ".workbench-sheet-title").textContent).toBe("Shopping List CSV export");
+		const approve = () => q<HTMLButtonElement>(view, '[data-act="approve-session"]');
+		expect(approve().title).toBe("Approve without publishing yet");
+		approve().click();
+		approve().click();
 		await flush();
 		view.update();
-
-		const toastText = view.el.querySelector(".surface-toast")?.textContent ?? "";
-		expect(toastText).toContain("Shipped “Shopping List CSV export”");
-		expect(store.selectedTrackOf(SURFACE)).toBe(SESSION);
-		expect(view.el.querySelector<HTMLDetailsElement>(".workbench-history")?.open).toBe(true);
-		expect(view.el.querySelector(".workbench-track-head-title")?.textContent).toBe("Shopping List CSV export");
+		expect(shipSurfaceTrack).toHaveBeenCalledWith(SESSION, false);
+		expect(view.el.querySelector(".surface-toast")?.textContent).toContain("Approved “Shopping List CSV export”");
 
 		view.dispose();
 		store.dispose();
@@ -1263,7 +1349,7 @@ describe("AppWorkbenchView", () => {
 			startedFix = session([], {
 				id: SESSION_2,
 				surfaceId: failedSurface.id,
-				title: prompt.slice(0, 80),
+				title: "Fix the publish build",
 				prompt,
 				state: "running",
 				openChangeCount: 0,
@@ -1286,14 +1372,9 @@ describe("AppWorkbenchView", () => {
 			})),
 		});
 		await store.load();
-		const view = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, "web-app");
-		document.body.append(view.el);
-		for (let i = 0; i < 3; i++) {
-			await flush();
-			view.update();
-		}
+		const view = await mountApp(store);
 
-		const warnBanner = view.el.querySelector(".workbench-banner.is-warn")!;
+		const warnBanner = q(view, ".workbench-banner.is-warn");
 		expect(warnBanner.textContent).toContain("The site could not be built, so nothing was published.");
 		expect(warnBanner.textContent).not.toContain("PREVIEW_BUILD_FAILED");
 		expect(warnBanner.querySelector('[data-act="open-publish"]')?.textContent).toBe("Retry");
@@ -1303,7 +1384,7 @@ describe("AppWorkbenchView", () => {
 		);
 		details.open = true;
 		view.update();
-		expect(view.el.querySelector<HTMLDetailsElement>(".workbench-banner-details")?.open).toBe(true);
+		expect(q<HTMLDetailsElement>(view, ".workbench-banner-details").open).toBe(true);
 
 		warnBanner.querySelector<HTMLButtonElement>('[data-act="open-publish"]')!.click();
 		await flush();
@@ -1312,6 +1393,11 @@ describe("AppWorkbenchView", () => {
 		);
 		document.querySelector<HTMLButtonElement>('[data-act="cancel"]')?.click();
 		await flush();
+
+		const input = q<HTMLTextAreaElement>(view, ".workbench-composer-input");
+		const attachBtn = q<HTMLButtonElement>(view, ".workbench-composer .surface-attach");
+		expect(input.disabled).toBe(false);
+		expect(attachBtn.disabled).toBe(false);
 
 		warnBanner.querySelector<HTMLButtonElement>('[data-act="fix-publish"]')!.click();
 		await flush();
@@ -1324,6 +1410,8 @@ describe("AppWorkbenchView", () => {
 			"Being fixed",
 		);
 		expect(view.el.querySelector('[data-act="fix-publish"]')).toBeNull();
+		expect(store.selectedTrackOf(SURFACE)).toBe(SESSION_2);
+		expect(q(view, ".workbench-sheet-title").textContent).toBe("Fix the publish build");
 
 		failedSurface = {
 			...failedSurface,
@@ -1346,8 +1434,8 @@ describe("AppWorkbenchView", () => {
 		);
 		expect(view.el.querySelector('[data-act="fix-publish"]')).toBeNull();
 
-		const input = view.el.querySelector<HTMLTextAreaElement>(".workbench-composer-input")!;
-		const attachBtn = view.el.querySelector<HTMLButtonElement>(".workbench-composer .surface-attach")!;
+		await closeSession(view);
+		await openSession(view, SESSION);
 		input.style.height = "56px";
 		view.update();
 		expect(input.disabled).toBe(true);
@@ -1355,15 +1443,14 @@ describe("AppWorkbenchView", () => {
 		expect(attachBtn.hidden).toBe(false);
 		expect(attachBtn.disabled).toBe(true);
 
-		const shell = view.el.querySelector<HTMLElement>(".workbench-composer-shell")!;
+		const shell = q(view, ".workbench-composer-shell");
 		const file = new File(["png"], "shot.png", { type: "image/png" });
 		const pasteEvent = new Event("paste", { bubbles: true, cancelable: true }) as ClipboardEvent;
 		Object.defineProperty(pasteEvent, "clipboardData", { value: { files: [file] } });
 		shell.dispatchEvent(pasteEvent);
 		expect(view.el.querySelectorAll(".workbench-composer .attachment-chip").length).toBe(0);
 
-		view.el.querySelector<HTMLButtonElement>('[data-act="new-track"]')!.click();
-		view.update();
+		await closeSession(view);
 		expect(input.disabled).toBe(false);
 		expect(attachBtn.disabled).toBe(false);
 		expect(input.placeholder).toBe("Describe a change…");
@@ -1391,24 +1478,20 @@ describe("AppWorkbenchView", () => {
 		});
 		const store = storeWith(client);
 		await store.load();
-		const view = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, "web-app");
-		document.body.append(view.el);
-		for (let i = 0; i < 3; i++) {
-			await flush();
-			view.update();
-		}
+		const view = await mountApp(store);
 		store.selectTrack(webApp.id, SESSION);
 		view.update();
 
-		const input = view.el.querySelector<HTMLTextAreaElement>(".workbench-composer-input")!;
-		const form = view.el.querySelector<HTMLFormElement>(".workbench-composer")!;
-		const note = view.el.querySelector<HTMLElement>(".workbench-composer-length")!;
-		const send = () => view.el.querySelector<HTMLButtonElement>(".workbench-send")!;
+		const input = q<HTMLTextAreaElement>(view, ".workbench-composer-input");
+		const form = q<HTMLFormElement>(view, ".workbench-composer");
+		const note = q(view, ".workbench-composer-length");
+		const send = () => q<HTMLButtonElement>(view, ".workbench-send");
 		const write = (text: string) => {
 			input.value = text;
 			input.dispatchEvent(new Event("input", { bubbles: true }));
 		};
-		expect(input.placeholder).toBe("Reply or refine this track…");
+		expect(input.placeholder).toBe("Reply…");
+		expect(send().getAttribute("aria-label")).toBe("Send reply");
 
 		write("Make the sidebar narrower.");
 		expect(note.textContent).toBe("");
@@ -1466,33 +1549,13 @@ describe("AppWorkbenchView", () => {
 		store.dispose();
 	});
 
-	it("formats singular and plural diff stats and plain-English app-host deploy failure banners", async () => {
+	it("formats plain-English app-host deploy failure banners", async () => {
 		let failedSurface = appSummary({
 			publishStatus: "failed",
 			lastPublishError: "APP_HOST_DEPLOY_FAILED_422",
 			publishBeingFixed: false,
 		});
-		const track = session([], {
-			id: SESSION,
-			surfaceId: failedSurface.id,
-			title: "Hybrid config",
-			state: "ready",
-			openChangeCount: 2,
-			changes: [
-				change(CHANGES[0], 1, "staged", {
-					sessionId: SESSION,
-					surfaceId: failedSurface.id,
-					title: "Single-file config fix",
-					diffStats: { filesChanged: 1, additions: 2, deletions: 9 },
-				}),
-				change(CHANGES[1], 2, "staged", {
-					sessionId: SESSION,
-					surfaceId: failedSurface.id,
-					title: "Multi-file feature",
-					diffStats: { filesChanged: 2, additions: 14, deletions: 3 },
-				}),
-			],
-		});
+		const track = session(["staged"], { id: SESSION, surfaceId: failedSurface.id, title: "Hybrid config" });
 		const client = fakeClient({
 			listSurfaces: vi.fn(async () => [failedSurface]),
 			getSurfaceWorkspace: vi.fn(async () => workspace([track], { surface: failedSurface })),
@@ -1500,18 +1563,9 @@ describe("AppWorkbenchView", () => {
 		});
 		const store = storeWith(client);
 		await store.load();
-		const view = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, "web-app");
-		document.body.append(view.el);
-		for (let i = 0; i < 3; i++) {
-			await flush();
-			view.update();
-		}
+		const view = await mountApp(store);
 
-		expect(view.el.textContent).toContain("1 file · +2 / -9");
-		expect(view.el.textContent).not.toContain("1 files · +2 / -9");
-		expect(view.el.textContent).toContain("2 files · +14 / -3");
-
-		const warnBanner = view.el.querySelector(".workbench-banner.is-warn")!;
+		const warnBanner = q(view, ".workbench-banner.is-warn");
 		expect(warnBanner.textContent).toContain("The app server could not start cleanly, so nothing was published.");
 		expect(warnBanner.querySelector(".workbench-banner-detail-text")?.textContent).toBe("APP_HOST_DEPLOY_FAILED_422");
 
@@ -1521,7 +1575,7 @@ describe("AppWorkbenchView", () => {
 		};
 		await store.refreshSurfaces();
 		view.update();
-		const timeoutBanner = view.el.querySelector(".workbench-banner.is-warn")!;
+		const timeoutBanner = q(view, ".workbench-banner.is-warn");
 		expect(timeoutBanner.textContent).toContain(
 			"Publishing timed out before finishing, so nothing was published. Try again.",
 		);
@@ -1533,7 +1587,105 @@ describe("AppWorkbenchView", () => {
 		store.dispose();
 	});
 
-	it("syncs reminted kept preview passes, singularizes Combine selection, restores track preview on Combine exit, and settles stale step dots", async () => {
+	it("puts the preview back to the live app when a session closes, and keeps a failed reply as that session's draft", async () => {
+		const mobile = appSummary({ kind: "mobile_app" });
+		const trackA = session(["staged"], { id: SESSION, surfaceId: mobile.id, title: "Bigger photos" });
+		const baseline = workspace([]).previewState;
+		let serverPreview = baseline;
+		let holdNext: Promise<void> | undefined;
+		const selectSurfaceTrackPreview = vi.fn(async (_surfaceId: string, opts?: { sessionId?: string | null }) => {
+			const held = holdNext;
+			holdNext = undefined;
+			if (held) await held;
+			serverPreview = opts?.sessionId ? trackPreview(opts.sessionId) : baseline;
+			return serverPreview;
+		});
+		let failReply: (error: Error) => void = () => undefined;
+		const replySurfaceSession = vi.fn(
+			() =>
+				new Promise<never>((_resolve, reject) => {
+					failReply = reject;
+				}),
+		);
+		const client = fakeClient({
+			listSurfaces: vi.fn(async () => [mobile]),
+			getSurfaceWorkspace: vi.fn(async () => workspace([trackA], { surface: mobile, previewState: serverPreview })),
+			selectSurfaceTrackPreview,
+			replySurfaceSession,
+		});
+		const store = storeWith(client);
+		await store.load();
+		const view = await mountApp(store);
+		const unsub = store.store.subscribe(() => view.update());
+		expect(view.el.classList.contains("is-workbench")).toBe(true);
+
+		await openSession(view, SESSION);
+		press(view, '[data-act="try-here"]');
+		await flush();
+		expect(selectSurfaceTrackPreview).toHaveBeenLastCalledWith(
+			SURFACE,
+			expect.objectContaining({ sessionId: SESSION }),
+		);
+		expect(store.workspace(SURFACE)?.previewState.selectedSessionId).toBe(SESSION);
+		await closeSession(view);
+		await flush();
+		expect(selectSurfaceTrackPreview).toHaveBeenLastCalledWith(SURFACE, expect.objectContaining({ sessionId: null }));
+		expect(store.workspace(SURFACE)?.previewState.primary.status).toBe("live_baseline");
+
+		await openSession(view, SESSION);
+		const input = q<HTMLTextAreaElement>(view, ".workbench-composer-input");
+		input.value = "Make the photos square";
+		input.dispatchEvent(new Event("input"));
+		input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+		await flush();
+		expect(replySurfaceSession).toHaveBeenCalledTimes(1);
+		expect(input.value).toBe("");
+		await closeSession(view);
+		failReply(new Error("offline"));
+		await flush();
+		await flush();
+		view.update();
+		expect(input.value).toBe("");
+		await openSession(view, SESSION);
+		expect(input.value).toBe("Make the photos square");
+		input.value = "";
+		input.dispatchEvent(new Event("input"));
+
+		let release: () => void = () => undefined;
+		holdNext = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		press(view, '[data-act="try-here"]');
+		await flush();
+		expect(selectSurfaceTrackPreview).toHaveBeenLastCalledWith(
+			SURFACE,
+			expect.objectContaining({ sessionId: SESSION }),
+		);
+		expect(store.workspace(SURFACE)?.previewState.primary.status).toBe("live_baseline");
+		await closeSession(view);
+		release();
+		await flush();
+		await flush();
+		expect(selectSurfaceTrackPreview).toHaveBeenLastCalledWith(SURFACE, expect.objectContaining({ sessionId: null }));
+		expect(store.workspace(SURFACE)?.previewState.primary.status).toBe("live_baseline");
+
+		serverPreview = trackPreview(SESSION);
+		await store.refreshWorkspace(SURFACE);
+		view.update();
+		expect(sheet(view).hidden).toBe(true);
+		const callsBeforeTryLive = selectSurfaceTrackPreview.mock.calls.length;
+		press(view, '[data-act="try-live"]');
+		await flush();
+		expect(selectSurfaceTrackPreview.mock.calls.length).toBe(callsBeforeTryLive + 1);
+		expect(selectSurfaceTrackPreview).toHaveBeenLastCalledWith(SURFACE, expect.objectContaining({ sessionId: null }));
+		expect(store.workspace(SURFACE)?.previewState.primary.status).toBe("live_baseline");
+
+		unsub();
+		view.dispose();
+		store.dispose();
+	});
+
+	it("syncs reminted kept preview passes, settles stale step dots, and retries a failed session", async () => {
 		const webApp = appSummary();
 		let trackA: SurfaceSession = session(["staged"], {
 			id: SESSION,
@@ -1555,78 +1707,21 @@ describe("AppWorkbenchView", () => {
 				change(CHANGES[1], 1, "staged", { sessionId: SESSION_2, surfaceId: webApp.id, title: "Badge overlay" }),
 			],
 		});
-		let currentPreview: SurfacePreviewCompositionState = {
-			surfaceId: webApp.id,
-			mode: "single",
-			selectedSessionId: SESSION,
-			previewScope: "track",
-			primary: {
-				previewId: PREVIEW_IDS[0],
-				status: "failed",
-				doorActionUrl: null,
-				memberPass: null,
-				activeRoute: "/",
-				toggledChangeIds: [CHANGES[0]],
-				conflictReport: null,
-				errorDetail: "Reconciliation session timed out after worker retry",
-				kept: {
-					previewId: PREVIEW_IDS[1],
-					doorActionUrl: "https://stifteren-web-app--p0.qorpera.site/__qorpera/member",
-					memberPass: null,
-				},
-				fixing: false,
-			},
-			compareFrames: [],
-		};
+		const currentPreview = trackPreview(SESSION, {
+			status: "failed",
+			doorActionUrl: null,
+			memberPass: null,
+			errorDetail: "Reconciliation session timed out after worker retry",
+			kept: { previewId: PREVIEW_IDS[1], doorActionUrl: DOOR_URL, memberPass: null },
+			fixing: false,
+		});
 		const mintPreviewPass = vi.fn(async (previewId: string) => ({
 			previewId,
-			doorActionUrl: "https://stifteren-web-app--p0.qorpera.site/__qorpera/member",
+			doorActionUrl: DOOR_URL,
 			memberPass: VALID_PASS,
 		}));
-		const selectSurfaceTrackPreview = vi.fn(
-			async (_surfaceId: string, opts?: { sessionId?: string | null; activeRoute?: string }) => {
-				currentPreview = {
-					surfaceId: webApp.id,
-					mode: "single",
-					selectedSessionId: opts?.sessionId ?? null,
-					previewScope: "track",
-					primary: {
-						previewId: PREVIEW_IDS[0],
-						status: "ready",
-						doorActionUrl: "https://stifteren-web-app--p0.qorpera.site/__qorpera/member",
-						memberPass: VALID_PASS,
-						activeRoute: opts?.activeRoute ?? "/",
-						toggledChangeIds: [CHANGES[0]],
-						conflictReport: null,
-						errorDetail: null,
-					},
-					compareFrames: [],
-				};
-				return currentPreview;
-			},
-		);
-		const combineSurfaceTracks = vi.fn(
-			async (_surfaceId: string, sessionIds: readonly string[]): Promise<SurfaceCombineTracksResult> => {
-				currentPreview = {
-					surfaceId: webApp.id,
-					mode: "single",
-					selectedSessionId: null,
-					previewScope: "explicit",
-					primary: {
-						previewId: PREVIEW_IDS[1],
-						status: "ready",
-						doorActionUrl: "https://stifteren-web-app--p0.qorpera.site/__qorpera/member",
-						memberPass: VALID_PASS,
-						activeRoute: "/",
-						toggledChangeIds: [CHANGES[0], CHANGES[1]],
-						conflictReport: null,
-						errorDetail: null,
-					},
-					compareFrames: [],
-				};
-				return { mode: "preview", sessionIds, previewState: currentPreview };
-			},
-		);
+		const selectSurfaceTrackPreview = vi.fn(async () => currentPreview);
+		const replySurfaceSession = vi.fn(async () => ({ ...trackB, state: "queued" as const }));
 		const client = fakeClient({
 			listSurfaces: vi.fn(async () => [webApp]),
 			getSurfaceWorkspace: vi.fn(async () =>
@@ -1634,268 +1729,56 @@ describe("AppWorkbenchView", () => {
 			),
 			mintPreviewPass,
 			selectSurfaceTrackPreview,
-			combineSurfaceTracks,
+			replySurfaceSession,
 		});
 		const store = storeWith(client);
 		await store.load();
-		const view = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, "web-app");
-		document.body.append(view.el);
+		const view = await mountApp(store);
 		const unsub = store.store.subscribe(() => view.update());
-		for (let i = 0; i < 4; i++) {
-			await flush();
-			view.update();
-		}
 
-		expect(mintPreviewPass).toHaveBeenCalledWith(PREVIEW_IDS[1]);
-		const staging = view.el.querySelector<HTMLIFrameElement>(".surface-door-stage iframe.is-staging")!;
-		expect(staging).not.toBeNull();
-		const postMessage = vi.fn();
-		const fakeWin = { postMessage } as unknown as Window;
-		Object.defineProperty(staging, "contentWindow", { configurable: true, value: fakeWin });
-		const readyEvent = new MessageEvent("message", {
-			origin: location.origin,
-			data: { type: SITE_DOOR_READY },
-		});
-		Object.defineProperty(readyEvent, "source", { value: fakeWin });
-		window.dispatchEvent(readyEvent);
-		expect(postMessage).toHaveBeenCalledWith(
-			expect.objectContaining({ type: SITE_DOOR_PASS, pass: VALID_PASS }),
-			location.origin,
-		);
-		const shownEvent = new MessageEvent("message", {
-			origin: location.origin,
-			data: { type: SITE_DOOR_SHOWN },
-		});
-		Object.defineProperty(shownEvent, "source", { value: fakeWin });
-		window.dispatchEvent(shownEvent);
-		expect(view.el.querySelector(".surface-door-stage iframe.is-shown")).toBe(staging);
-		expect(view.el.querySelector<HTMLElement>(".surface-door-stage .surface-frame.is-waiting")?.hidden).toBe(true);
-		expect(view.el.querySelector<HTMLElement>(".surface-preview-pill")?.textContent).toBe(
-			"The preview could not be built.",
-		);
-
-		const stepDots = [...view.el.querySelectorAll(".workbench-step-dot")].map((el) => el.className);
-		expect(stepDots).toEqual(["workbench-step-dot is-done", "workbench-step-dot is-done"]);
-
-		trackA = { ...trackA, state: "needs_input" };
-		await store.refreshWorkspace(SURFACE);
-		view.update();
-		expect([...view.el.querySelectorAll(".workbench-step-dot")].map((el) => el.className)).toEqual([
-			"workbench-step-dot is-done",
-			"workbench-step-dot is-pending",
-		]);
-
-		trackA = { ...trackA, state: "running" };
-		await store.refreshWorkspace(SURFACE);
-		view.update();
-		expect([...view.el.querySelectorAll(".workbench-step-dot")].map((el) => el.className)).toEqual([
-			"workbench-step-dot is-done",
-			"workbench-step-dot is-in_progress",
-		]);
-
-		view.el.querySelector<HTMLButtonElement>(`[data-act="select-track"][data-session="${SESSION_2}"]`)!.click();
-		await flush();
-		view.update();
-		expect([...view.el.querySelectorAll(".workbench-step-dot")].map((el) => el.className)).toEqual([
-			"workbench-step-dot is-failed",
-		]);
-
-		view.el.querySelector<HTMLButtonElement>(`[data-act="select-track"][data-session="${SESSION}"]`)!.click();
-		await flush();
-		view.update();
-		view.el.querySelector<HTMLButtonElement>('[data-act="toggle-combine"]')!.click();
-		view.update();
-		view.el.querySelector<HTMLButtonElement>(`[data-act="toggle-combine-item"][data-session="${SESSION}"]`)!.click();
-		view.update();
-		expect(view.el.querySelector(".workbench-combine-hint")?.textContent).toBe("1 track selected");
-
-		view.el
-			.querySelector<HTMLButtonElement>(`[data-act="toggle-combine-item"][data-session="${SESSION_2}"]`)!
-			.click();
-		view.update();
-		expect(view.el.querySelector(".workbench-combine-hint")?.textContent).toBe("2 tracks selected");
-
-		view.el.querySelector<HTMLButtonElement>('[data-act="combine-preview"]')!.click();
-		await flush();
-		view.update();
-		expect(view.el.querySelector(".workbench-preview-scope")?.textContent).toBe("Combined (2 tracks)");
-
-		const selectCallsBeforeExit = selectSurfaceTrackPreview.mock.calls.length;
-		view.el.querySelector<HTMLButtonElement>('[data-act="toggle-combine"]')!.click();
-		await flush();
-		view.update();
-		expect(selectSurfaceTrackPreview).toHaveBeenCalledTimes(selectCallsBeforeExit + 1);
-		expect(selectSurfaceTrackPreview).toHaveBeenLastCalledWith(SURFACE, { sessionId: SESSION, activeRoute: "/" });
-		expect(view.el.querySelector(".workbench-preview-scope")?.textContent).toBe("Isolated track preview");
-
-		unsub();
-		view.dispose();
-		store.dispose();
-	});
-
-	it("resyncs isolated preview when active tracks drop below two during combine and guards against late combine responses", async () => {
-		const webApp = appSummary();
-		const trackA = session(["staged"], { id: SESSION, surfaceId: webApp.id, title: "Track A" });
-		const trackB = session(["staged"], {
-			id: SESSION_2,
-			surfaceId: webApp.id,
-			title: "Track B",
-			changes: [change(CHANGES[1], 1, "staged", { sessionId: SESSION_2, surfaceId: webApp.id, title: "Stage B" })],
-		});
-		let activeSessions: SurfaceSession[] = [trackA, trackB];
-		let currentPreview: SurfacePreviewCompositionState = {
-			surfaceId: webApp.id,
-			mode: "single",
-			selectedSessionId: SESSION_2,
-			previewScope: "track",
-			primary: {
-				previewId: PREVIEW_IDS[0],
-				status: "ready",
-				doorActionUrl: "https://stifteren-web-app--p0.qorpera.site/__qorpera/member",
-				memberPass: VALID_PASS,
-				activeRoute: "/",
-				toggledChangeIds: [CHANGES[1]],
-				conflictReport: null,
-				errorDetail: null,
-			},
-			compareFrames: [],
-		};
-		const selectSurfaceTrackPreview = vi.fn(
-			async (_surfaceId: string, opts?: { sessionId?: string | null; activeRoute?: string }) => {
-				const sid = opts?.sessionId ?? null;
-				currentPreview = {
-					surfaceId: webApp.id,
-					mode: "single",
-					selectedSessionId: sid,
-					previewScope: "track",
-					primary: {
-						previewId: PREVIEW_IDS[0],
-						status: sid ? "ready" : "live_baseline",
-						doorActionUrl: sid ? "https://stifteren-web-app--p0.qorpera.site/__qorpera/member" : null,
-						memberPass: sid ? VALID_PASS : null,
-						activeRoute: opts?.activeRoute ?? "/",
-						toggledChangeIds: sid === SESSION ? [CHANGES[0]] : sid === SESSION_2 ? [CHANGES[1]] : [],
-						conflictReport: null,
-						errorDetail: null,
-					},
-					compareFrames: [],
-				};
-				return currentPreview;
-			},
-		);
-		let releaseCombine: ((value: SurfaceCombineTracksResult) => void) | undefined;
-		const combineSurfaceTracks = vi.fn(
-			(_surfaceId: string, sessionIds: readonly string[]): Promise<SurfaceCombineTracksResult> =>
-				new Promise((resolve) => {
-					releaseCombine = resolve;
-					if (!holdCombine) {
-						currentPreview = {
-							surfaceId: webApp.id,
-							mode: "single",
-							selectedSessionId: null,
-							previewScope: "explicit",
-							primary: {
-								previewId: PREVIEW_IDS[1],
-								status: "ready",
-								doorActionUrl: "https://stifteren-web-app--p0.qorpera.site/__qorpera/member",
-								memberPass: VALID_PASS,
-								activeRoute: "/",
-								toggledChangeIds: [CHANGES[0], CHANGES[1]],
-								conflictReport: null,
-								errorDetail: null,
-							},
-							compareFrames: [],
-						};
-						resolve({ mode: "preview", sessionIds, previewState: currentPreview });
-					}
-				}),
-		);
-		let holdCombine = true;
-		const client = fakeClient({
-			listSurfaces: vi.fn(async () => [webApp]),
-			getSurfaceWorkspace: vi.fn(async () =>
-				workspace(activeSessions, { surface: webApp, previewState: currentPreview }),
-			),
-			selectSurfaceTrackPreview,
-			combineSurfaceTracks,
-		});
-		const store = storeWith(client);
-		await store.load();
-		store.selectTrack(SURFACE, SESSION_2);
-		const view = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, "web-app");
-		document.body.append(view.el);
-		const unsub = store.store.subscribe(() => view.update());
+		await openSession(view, SESSION);
+		expect(mintPreviewPass).not.toHaveBeenCalled();
+		press(view, '[data-act="try-here"]');
 		for (let i = 0; i < 3; i++) {
 			await flush();
 			view.update();
 		}
+		expect(selectSurfaceTrackPreview).not.toHaveBeenCalled();
+		expect(mintPreviewPass).toHaveBeenCalledWith(PREVIEW_IDS[1]);
+		const staging = q<HTMLIFrameElement>(view, ".surface-door-stage iframe.is-staging");
+		const postMessage = vi.fn();
+		const fakeWin = { postMessage } as unknown as Window;
+		Object.defineProperty(staging, "contentWindow", { configurable: true, value: fakeWin });
+		sendDoorMessage(fakeWin, SITE_DOOR_READY);
+		expect(postMessage).toHaveBeenCalledWith(
+			expect.objectContaining({ type: SITE_DOOR_PASS, pass: VALID_PASS }),
+			location.origin,
+		);
+		sendDoorMessage(fakeWin, SITE_DOOR_SHOWN);
+		expect(view.el.querySelector(".surface-door-stage iframe.is-shown")).toBe(staging);
+		expect(q(view, ".surface-door-stage .surface-frame.is-waiting").hidden).toBe(true);
+		expect(q(view, ".surface-preview-pill").textContent).toBe("The preview could not be built.");
 
-		view.el.querySelector<HTMLButtonElement>('[data-act="toggle-combine"]')!.click();
-		view.update();
-		view.el.querySelector<HTMLButtonElement>(`[data-act="toggle-combine-item"][data-session="${SESSION}"]`)!.click();
-		view.el
-			.querySelector<HTMLButtonElement>(`[data-act="toggle-combine-item"][data-session="${SESSION_2}"]`)!
-			.click();
-		view.update();
-		view.el.querySelector<HTMLButtonElement>('[data-act="combine-preview"]')!.click();
-		await flush();
-		view.update();
-		expect(view.el.querySelector<HTMLButtonElement>('[data-act="toggle-combine"]')?.disabled).toBe(true);
+		const stepDots = () => [...view.el.querySelectorAll(".workbench-step-dot")].map((el) => el.className);
+		expect(stepDots()).toEqual(["workbench-step-dot is-done", "workbench-step-dot is-done"]);
 
-		view.el.querySelector<HTMLButtonElement>('[data-act="new-track"]')!.click();
-		await flush();
-		view.update();
-		const callsBeforeLateCombine = selectSurfaceTrackPreview.mock.calls.length;
-		const lateExplicit: SurfacePreviewCompositionState = {
-			surfaceId: webApp.id,
-			mode: "single",
-			selectedSessionId: null,
-			previewScope: "explicit",
-			primary: {
-				previewId: PREVIEW_IDS[1],
-				status: "ready",
-				doorActionUrl: "https://stifteren-web-app--p0.qorpera.site/__qorpera/member",
-				memberPass: VALID_PASS,
-				activeRoute: "/",
-				toggledChangeIds: [CHANGES[0], CHANGES[1]],
-				conflictReport: null,
-				errorDetail: null,
-			},
-			compareFrames: [],
-		};
-		currentPreview = lateExplicit;
-		releaseCombine?.({ mode: "preview", sessionIds: [SESSION, SESSION_2], previewState: lateExplicit });
-		await flush();
-		await flush();
-		view.update();
-		expect(selectSurfaceTrackPreview).toHaveBeenCalledTimes(callsBeforeLateCombine + 1);
-		expect(selectSurfaceTrackPreview).toHaveBeenLastCalledWith(SURFACE, { sessionId: null, activeRoute: "/" });
-
-		holdCombine = false;
-		view.el.querySelector<HTMLButtonElement>(`[data-act="select-track"][data-session="${SESSION_2}"]`)!.click();
-		await flush();
-		view.update();
-		view.el.querySelector<HTMLButtonElement>('[data-act="toggle-combine"]')!.click();
-		view.update();
-		view.el.querySelector<HTMLButtonElement>(`[data-act="toggle-combine-item"][data-session="${SESSION}"]`)!.click();
-		view.el
-			.querySelector<HTMLButtonElement>(`[data-act="toggle-combine-item"][data-session="${SESSION_2}"]`)!
-			.click();
-		view.update();
-		view.el.querySelector<HTMLButtonElement>('[data-act="combine-preview"]')!.click();
-		await flush();
-		view.update();
-		expect(view.el.querySelector(".workbench-preview-scope")?.textContent).toBe("Combined (2 tracks)");
-
-		const callsBeforeDrop = selectSurfaceTrackPreview.mock.calls.length;
-		activeSessions = [trackB];
+		trackA = { ...trackA, state: "needs_input" };
 		await store.refreshWorkspace(SURFACE);
-		await flush();
-		await flush();
 		view.update();
-		expect(selectSurfaceTrackPreview).toHaveBeenCalledTimes(callsBeforeDrop + 1);
-		expect(selectSurfaceTrackPreview).toHaveBeenLastCalledWith(SURFACE, { sessionId: SESSION_2, activeRoute: "/" });
-		expect(view.el.querySelector(".workbench-preview-scope")?.textContent).toBe("Isolated track preview");
+		expect(stepDots()).toEqual(["workbench-step-dot is-done", "workbench-step-dot is-pending"]);
+
+		trackA = { ...trackA, state: "running" };
+		await store.refreshWorkspace(SURFACE);
+		view.update();
+		expect(stepDots()).toEqual(["workbench-step-dot is-done", "workbench-step-dot is-in_progress"]);
+
+		await closeSession(view);
+		await openSession(view, SESSION_2);
+		expect(stepDots()).toEqual(["workbench-step-dot is-failed"]);
+		expect(headState(view)?.textContent).toBe("Failed");
+		press(view, `[data-act="retry-track"][data-session="${SESSION_2}"]`);
+		await flush();
+		expect(replySurfaceSession).toHaveBeenCalledWith(SESSION_2, "Retry and complete the requested changes.");
 
 		unsub();
 		view.dispose();

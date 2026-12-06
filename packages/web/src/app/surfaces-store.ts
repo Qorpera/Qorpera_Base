@@ -6011,12 +6011,9 @@ export class SurfacesStore {
 	selectedTrackOf(surfaceId: string): string | null {
 		const workspace = this.workspace(surfaceId);
 		const explicit = this.state.selectedTrackId[surfaceId];
-		if (explicit === null) return null;
+		if (!explicit) return null;
 		const sessions = [...(workspace?.activeSessions ?? []), ...(workspace?.recentHistory ?? [])];
-		if (explicit && sessions.some((session) => session.id === explicit)) return explicit;
-		const previewSelected = workspace?.previewState.selectedSessionId;
-		if (previewSelected && sessions.some((session) => session.id === previewSelected)) return previewSelected;
-		return workspace?.activeSessions[0]?.id ?? null;
+		return sessions.some((session) => session.id === explicit) ? explicit : null;
 	}
 
 	selectTrack(surfaceId: string, sessionId: string | null): void {

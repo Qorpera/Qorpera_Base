@@ -1989,7 +1989,7 @@ describe("unified agents, the retired Members surface, and Thetaband orchestrati
 				view.update();
 			}
 			expect(view.el.classList.contains("is-workbench")).toBe(true);
-			view.el.querySelector<HTMLButtonElement>('[data-act="full-preview"]')!.click();
+			view.el.querySelector<HTMLButtonElement>('[data-act="try-live"]')!.click();
 			const viewport = view.el.querySelector<HTMLElement>(".surface-viewport")!;
 			vi.spyOn(viewport, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 1200, 900));
 			const bar = view.el.querySelector<HTMLElement>(".surface-bar")!;
