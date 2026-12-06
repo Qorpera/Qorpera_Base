@@ -877,7 +877,9 @@ describe("AppWorkbenchView", () => {
 		const getSurfaceSessionArtifact = vi.fn(async () => {
 			throw new Error("Artifact offline");
 		});
-		const selectSurfaceTrackPreview = vi.fn(async () => trackPreview(SESSION));
+		const selectSurfaceTrackPreview = vi.fn(async (_surfaceId: string, opts?: { sessionId?: string | null }) =>
+			opts?.sessionId === null ? workspace([]).previewState : trackPreview(SESSION),
+		);
 		const client = fakeClient({
 			listSurfaces: vi.fn(async () => [webApp]),
 			getSurfaceWorkspace: vi.fn(async () =>
@@ -929,7 +931,8 @@ describe("AppWorkbenchView", () => {
 		expect(view.el.querySelector(".workbench-preview-empty")?.textContent).toContain(
 			"This session has nothing to try yet.",
 		);
-		expect(selectSurfaceTrackPreview).not.toHaveBeenCalled();
+		expect(selectSurfaceTrackPreview).toHaveBeenCalledTimes(1);
+		expect(selectSurfaceTrackPreview).toHaveBeenCalledWith(SURFACE, expect.objectContaining({ sessionId: null }));
 		press(view, '.workbench-preview-empty [data-act="browser-scope"][data-scope="live"]');
 		expect(q(view, '[data-act="browser-scope"][data-scope="live"]').getAttribute("aria-pressed")).toBe("true");
 		expect(view.el.querySelector(".workbench-preview-empty")?.textContent).toContain("This app is not live yet.");
@@ -1039,7 +1042,7 @@ describe("AppWorkbenchView", () => {
 		await flush();
 		const callsBeforeStage = selectSurfaceTrackPreview.mock.calls.length;
 		expect(selectSurfaceTrackPreview).toHaveBeenLastCalledWith(SURFACE, {
-			sessionId: SESSION,
+			sessionId: null,
 			activeRoute: "/orders",
 		});
 		expect(view.el.querySelector(".workbench-preview-empty")?.textContent).toContain(
@@ -1580,6 +1583,67 @@ describe("AppWorkbenchView", () => {
 			"The operation was aborted due to timeout",
 		);
 
+		view.dispose();
+		store.dispose();
+	});
+
+	it("puts the preview back to the live app when a session closes, and keeps a failed reply as that session's draft", async () => {
+		const mobile = appSummary({ kind: "mobile_app" });
+		const trackA = session(["staged"], { id: SESSION, surfaceId: mobile.id, title: "Bigger photos" });
+		const baseline = workspace([]).previewState;
+		const selectSurfaceTrackPreview = vi.fn(async (_surfaceId: string, opts?: { sessionId?: string | null }) =>
+			opts?.sessionId ? trackPreview(opts.sessionId) : baseline,
+		);
+		let failReply: (error: Error) => void = () => undefined;
+		const replySurfaceSession = vi.fn(
+			() =>
+				new Promise<never>((_resolve, reject) => {
+					failReply = reject;
+				}),
+		);
+		const client = fakeClient({
+			listSurfaces: vi.fn(async () => [mobile]),
+			getSurfaceWorkspace: vi.fn(async () => workspace([trackA], { surface: mobile, previewState: baseline })),
+			selectSurfaceTrackPreview,
+			replySurfaceSession,
+		});
+		const store = storeWith(client);
+		await store.load();
+		const view = await mountApp(store);
+		const unsub = store.store.subscribe(() => view.update());
+		expect(view.el.classList.contains("is-workbench")).toBe(true);
+
+		await openSession(view, SESSION);
+		press(view, '[data-act="try-here"]');
+		await flush();
+		expect(selectSurfaceTrackPreview).toHaveBeenLastCalledWith(
+			SURFACE,
+			expect.objectContaining({ sessionId: SESSION }),
+		);
+		expect(store.workspace(SURFACE)?.previewState.selectedSessionId).toBe(SESSION);
+		await closeSession(view);
+		await flush();
+		expect(selectSurfaceTrackPreview).toHaveBeenLastCalledWith(SURFACE, expect.objectContaining({ sessionId: null }));
+		expect(store.workspace(SURFACE)?.previewState.primary.status).toBe("live_baseline");
+
+		await openSession(view, SESSION);
+		const input = q<HTMLTextAreaElement>(view, ".workbench-composer-input");
+		input.value = "Make the photos square";
+		input.dispatchEvent(new Event("input"));
+		input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+		await flush();
+		expect(replySurfaceSession).toHaveBeenCalledTimes(1);
+		expect(input.value).toBe("");
+		await closeSession(view);
+		failReply(new Error("offline"));
+		await flush();
+		await flush();
+		view.update();
+		expect(input.value).toBe("");
+		await openSession(view, SESSION);
+		expect(input.value).toBe("Make the photos square");
+
+		unsub();
 		view.dispose();
 		store.dispose();
 	});

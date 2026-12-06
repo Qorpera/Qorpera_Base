@@ -765,9 +765,21 @@ export class AppWorkbenchView {
 		const surface = this.#surface;
 		if (!surface || !this.#openSession()) return false;
 		if (this.#panelOpen) this.#panelOpen = false;
-		else this.#host.store.selectTrack(surface.id, null);
+		else this.#closeSession(surface);
 		this.update(surface);
 		return true;
+	}
+
+	#closeSession(surface: SurfaceSummary): void {
+		const store = this.#host.store;
+		store.selectTrack(surface.id, null);
+		const preview = store.workspace(surface.id)?.previewState;
+		if (preview && (preview.selectedSessionId != null || preview.primary.status !== "live_baseline")) {
+			void store.selectTrackPreview(surface.id, {
+				sessionId: null,
+				activeRoute: preview.primary.activeRoute || "/",
+			});
+		}
 	}
 
 	#sheetBodyWidth(): number {
@@ -2348,7 +2360,7 @@ export class AppWorkbenchView {
 				return;
 			}
 			case "close-session":
-				store.selectTrack(surface.id, null);
+				this.#closeSession(surface);
 				this.update(surface);
 				this.focus();
 				return;
@@ -2426,7 +2438,7 @@ export class AppWorkbenchView {
 				const confirmed = await confirmDialog(message, t("Discard"), true);
 				if (!confirmed) return;
 				if (await store.discardSession(sessionId)) {
-					store.selectTrack(surface.id, null);
+					this.#closeSession(surface);
 					this.update(surface);
 				}
 				return;
