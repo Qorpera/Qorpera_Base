@@ -297,9 +297,16 @@ begin
 	);
 
 	perform pg_temp.soob_assert(
-		pg_temp.soob_open(v_viewer, v_surface, null, '/' || repeat('ü', 1023)) ->> 'state' = 'open'
-		and pg_temp.soob_open_error(v_viewer, v_surface, null, '/' || repeat('ü', 1024)) = '22023',
+		pg_temp.soob_open(v_viewer, v_surface, null, '/' || repeat('a', 2047)) ->> 'state' = 'open'
+		and pg_temp.soob_open_error(v_viewer, v_surface, null, '/' || repeat('a', 2048)) = '22023',
 		'a route is at most 2048 bytes, as the router counts it'
+	);
+	v_open := pg_temp.soob_open(v_viewer, v_surface, null, '/' || repeat('ü', 682));
+	perform pg_temp.soob_assert(
+		v_open ->> 'state' = 'open'
+		and char_length(substring(v_open ->> 'url' from '&path=(.*)$')) = 4093
+		and pg_temp.soob_open_error(v_viewer, v_surface, null, '/' || repeat('ü', 683)) = '22023',
+		'a route whose redirect would not fit the router''s 4096-character Location is refused before any ticket'
 	);
 
 	begin

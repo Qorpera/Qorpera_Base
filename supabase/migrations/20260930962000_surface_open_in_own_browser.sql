@@ -187,6 +187,22 @@ begin
 		raise exception 'Route must be a path on the site' using errcode = '22023';
 	end if;
 
+	v_route_bytes := convert_to(v_route, 'UTF8');
+	select string_agg(
+		case
+			when bytes.b between 48 and 57 or bytes.b between 65 and 90 or bytes.b between 97 and 122
+				or bytes.b in (45, 46, 47, 95, 126) then chr(bytes.b)
+			else '%' || upper(lpad(to_hex(bytes.b), 2, '0'))
+		end, '' order by bytes.i)
+	into v_path
+	from (
+		select i, get_byte(v_route_bytes, i) as b
+		from generate_series(0, length(v_route_bytes) - 1) as i
+	) as bytes;
+	if char_length(v_path) > 4096 then
+		raise exception 'Route must be a path on the site' using errcode = '22023';
+	end if;
+
 	if p_session_id is not null then
 		select s.* into v_session
 		from public.qorpera_surface_sessions s
@@ -269,19 +285,6 @@ begin
 	v_expires_at := v_now + interval '2 minutes';
 	insert into public.qorpera_company_site_tickets (ticket_sha256, site_id, version_id, user_id, host, created_at, expires_at)
 	values (public.qorpera_site_sha256(v_ticket), v_site.id, v_version_id, v_user_id, lower(v_host), v_now, v_expires_at);
-
-	v_route_bytes := convert_to(v_route, 'UTF8');
-	select string_agg(
-		case
-			when bytes.b between 48 and 57 or bytes.b between 65 and 90 or bytes.b between 97 and 122
-				or bytes.b in (45, 46, 47, 95, 126) then chr(bytes.b)
-			else '%' || upper(lpad(to_hex(bytes.b), 2, '0'))
-		end, '' order by bytes.i)
-	into v_path
-	from (
-		select i, get_byte(v_route_bytes, i) as b
-		from generate_series(0, length(v_route_bytes) - 1) as i
-	) as bytes;
 
 	return jsonb_build_object(
 		'schema', c_schema,

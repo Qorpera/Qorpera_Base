@@ -4173,6 +4173,7 @@ async fn a_ticket_opens_a_preview_slot_or_a_private_live_site_in_a_plain_tab() {
     let auth = Arc::new(MemoryAuthBackend::default());
     auth.insert_ticket("atelier-nord--p1.qorpera.site", "tk-p1", ticket("site-atelier", Some("ver-1")));
     auth.insert_ticket("atelier-nord--p1.qorpera.site", "tk-p1-again", ticket("site-atelier", Some("ver-1")));
+    auth.insert_ticket("atelier-nord--p1.qorpera.site", "tk-p1-long", ticket("site-atelier", Some("ver-1")));
     auth.insert_ticket("atelier-nord--p1.qorpera.site", "tk-p1-no-version", ticket("site-atelier", None));
     auth.insert_ticket("atelier-nord--p1.qorpera.site", "tk-p1-other-site", ticket("site-kaffe", Some("ver-1")));
     auth.insert_ticket("atelier-nord.qorpera.site", "tk-live", ticket("site-atelier", None));
@@ -4230,6 +4231,22 @@ async fn a_ticket_opens_a_preview_slot_or_a_private_live_site_in_a_plain_tab() {
     .await;
     assert_eq!(st, StatusCode::SEE_OTHER);
     assert_eq!(hdrs.get("location").unwrap(), "/");
+
+    let long_path = format!("/{}", "%C3%BC".repeat(700));
+    let (st, hdrs, _) = http_call(
+        pub_addr,
+        get("atelier-nord--p1.qorpera.site", &format!("/.qorpera/enter?t=tk-p1-long&path={long_path}"), &[]),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(hdrs.get("set-cookie").is_none());
+    let (st, hdrs, _) = http_call(
+        pub_addr,
+        get("atelier-nord--p1.qorpera.site", "/.qorpera/enter?t=tk-p1-long&path=/shop", &[]),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    assert_eq!(hdrs.get("location").unwrap(), "/shop");
 
     for refused in ["tk-p1-no-version", "tk-p1-other-site", "tk-live"] {
         let (st, hdrs, _) = http_call(

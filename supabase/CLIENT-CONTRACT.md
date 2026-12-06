@@ -2002,7 +2002,7 @@ instead of per-preview `--p<8chars>` hosts on `site-serve`:
 `qorpera_open_surface_in_own_browser(surface, session = null, route = '/')`: any member of the surface's company
 (42501 otherwise, and for a session of another surface; P0002 "Surface not found"; 22023 "Route must be a path on the
 site" for a route that is not `/...`, starts `//`, holds a backslash or a control character, or is over 2048
-bytes in UTF-8). The session's track preview is its waiting changes, picked as `qorpera_select_surface_track_preview` picks
+bytes in UTF-8 or 4096 characters percent-encoded). The session's track preview is its waiting changes, picked as `qorpera_select_surface_track_preview` picks
 them; the call finds or composes that preview itself (it does not change the member's selection) and keeps it 24 more
 hours. A session with no waiting change, a surface that is not a code surface, and `session = null` open the live site.
 Answers `{schema: "qorpera.surface-own-browser/v1", state, target: "preview" | "live", previewId, url, expiresAt}`:
@@ -2023,7 +2023,8 @@ host as before, which ignores `path`): it redeems the ticket with `qorpera_web_e
 opens a ticket only on the host it names, for a member of the company, and a preview ticket only while its version is a
 ready surface preview. It sets an HttpOnly, Secure, `SameSite=Lax`, not partitioned `__Host-qorpera_site` cookie for 12
 hours, signed as the in-app door's (`preview:<slot>` and the version on a slot host, `site` on the live hosts), and
-sends `303` to `path`. A refused ticket answers 401 with the host's usual page.
+sends `303` to `path`. A refused ticket answers 401 with the host's usual page; a `path` whose `Location` would be
+over 4096 characters answers 400 before the ticket is redeemed, so the ticket is not spent.
 
 ### Coding environment secrets (20260928549440_coding_environment_secrets)
 

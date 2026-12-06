@@ -2103,6 +2103,14 @@ async fn handle_enter(
             refusal_response(site, StatusCode::UNAUTHORIZED, language.as_deref(), &next_path, false)
         }
     };
+    let redirect_to = if scope == HostScope::NextHost {
+        "/".to_string()
+    } else {
+        location_path(&next_path)
+    };
+    if sanitize_redirect_location(&redirect_to).is_none() {
+        return html_response(StatusCode::BAD_REQUEST, render_not_found_page(), true);
+    }
     let Some(backend) = state.auth_backend.as_ref() else {
         return refused();
     };
@@ -2145,11 +2153,6 @@ async fn handle_enter(
             expires_unix,
         ),
         _ => return refused(),
-    };
-    let redirect_to = if scope == HostScope::NextHost {
-        "/".to_string()
-    } else {
-        location_path(&next_path)
     };
     let set_cookie = format!(
         "{SITE_SESSION_COOKIE}={token}; Path=/; Max-Age={}; HttpOnly; Secure; SameSite=Lax",
