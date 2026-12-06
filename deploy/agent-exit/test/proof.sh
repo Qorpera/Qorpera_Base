@@ -467,7 +467,7 @@ ip link add lan0 type veth peer name lan1 netns lan
 ip addr add 192.168.1.42/24 dev lan0
 ip link set lan0 up
 ip route replace default via 192.168.1.1
-for address in 192.168.1.1/24 192.168.1.40/24 192.168.1.27/24; do ip -n lan addr add "$address" dev lan1; done
+for address in 192.168.1.1/24 192.168.1.40/24 192.168.1.27/24 192.168.1.250/24; do ip -n lan addr add "$address" dev lan1; done
 ip -n lan link set lan1 up
 for address in 1.1.1.1/32 1.0.0.1/32 9.9.9.9/32 93.164.62.162/32; do ip -n lan addr add "$address" dev lo; done
 # The office network has no route to the exit's addresses: what arrives must come from the node's own address.
@@ -486,7 +486,7 @@ ip netns add agent
 ip -n agent link set lo up
 
 background lan "$work/lan.out" python3 "$work/serve.py" "$work/lan-peers" 1.1.1.1:443 1.1.1.1:25 192.168.1.40:2049 \
-	192.168.1.1:80 192.168.1.27:22 93.164.62.162:443
+	192.168.1.1:80 192.168.1.27:22 93.164.62.162:443 192.168.1.250:443
 background lan "$work/resolver.out" python3 "$work/resolver.py"
 background lan "$work/udpseen.out" python3 "$work/udpseen.py" "$work/nas-udp" 192.168.1.40 9999
 background lan "$work/hold.out" python3 "$work/hold.py" 1.1.1.1 8443
@@ -682,10 +682,15 @@ else
 	echo "SKIP: br_netfilter is not loaded here (the nodes have it); E2's proof on LXD covers the node's table"
 fi
 for target in 1.1.1.1:25 192.168.1.40:2049 192.168.1.1:80 192.168.1.27:22 192.168.1.42:22 10.209.255.1:22 \
-	100.75.4.70:22 93.164.62.162:443; do
+	100.75.4.70:22 93.164.62.162:80 192.168.1.250:443; do
 	refused_now agent "${target%:*}" "${target#*:}" || fail "$target is not refused at once"
 done
-pass "mail servers, the NAS, the router, both nodes, the uplink, Tailscale and our public address are refused at once"
+pass "mail servers, the NAS, the router, both nodes, the uplink, Tailscale, our public address but on 443, and the web edge's own address are refused at once"
+connects agent 93.164.62.162 443 || fail "the agent machine cannot reach our web edge"
+wait_for "grep -q '192.168.1.250:443 192.168.1.42' $work/lan-peers"
+grep -q '^93.164.62.162:443 ' "$work/lan-peers" && fail "the web edge was reached at our public address, not at its own"
+connects qexit 192.168.1.250 443 && fail "the exit's own uplink reaches the web edge's address"
+pass "our web edge is reached on 443 alone, at its own address on the office network, from the node's address"
 connects agent 10.210.0.1 2222 && fail "the exit itself answers more than DNS and DHCP"
 pass "the exit itself is closed to agent machines"
 connects qexit 192.168.1.40 2049 && fail "the exit's own uplink reaches the NAS"

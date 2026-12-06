@@ -152,6 +152,7 @@ export interface CloudMemberMachineStartRequest {
 	readonly token: string;
 	/** What to open once the desktop runs (20260930758000): a path of the company folder, relative to its root. */
 	readonly open?: string;
+	readonly session?: string;
 }
 /** The plain part of the company folder's path rule, as the listener checks a start's `open` before anything is asked
  * (SQL decides the whole rule): 1 to 500 bytes, no empty piece, `.` or `..`, so no leading or trailing `/`, no control
@@ -304,14 +305,20 @@ async function readPointer(
 /** The member's start: a JSON body of at most START_BODY_BYTES that is exactly `{}`, or `{"open": path}` with a path the
  * plain rule takes (20260930758000): `{}` for the one, the path for the other, null for anything else (never guessed: a
  * bad request). */
-async function readStart(request: IncomingMessage, signal: AbortSignal): Promise<{ open?: string } | null> {
+async function readStart(
+	request: IncomingMessage,
+	signal: AbortSignal,
+): Promise<{ open?: string; session?: string } | null> {
 	const body = await readJsonObject(request, signal, START_BODY_BYTES);
 	if (!body) return null;
 	try {
 		const keys = Object.keys(body);
 		if (keys.length === 0) return {};
+		if (keys.length !== 1) return null;
 		const open = (body as { open?: unknown }).open;
-		return keys.length === 1 && keys[0] === "open" && cloudMemberMachineOpenPathValid(open) ? { open } : null;
+		if (keys[0] === "open") return cloudMemberMachineOpenPathValid(open) ? { open } : null;
+		const session = (body as { session?: unknown }).session;
+		return keys[0] === "session" && typeof session === "string" && UUID_PATTERN.test(session) ? { session } : null;
 	} catch {
 		return null;
 	}
@@ -498,6 +505,7 @@ export class HttpCloudMemberMachineScreenService {
 						machineId: route[2] as string,
 						token: bearer[1] as string,
 						...(asked.open === undefined ? {} : { open: asked.open }),
+						...(asked.session === undefined ? {} : { session: asked.session }),
 					},
 					controller.signal,
 				);
@@ -547,7 +555,8 @@ export class HttpCloudMemberMachineScreenService {
 					error instanceof CloudMemberMachineStartRefusal &&
 					(error.code === "DESKTOP_DID_NOT_START" ||
 						error.code === "DESKTOP_DID_NOT_OPEN" ||
-						error.code === "DESKTOP_OPEN_NO_FOLDER")
+						error.code === "DESKTOP_OPEN_NO_FOLDER" ||
+						error.code === "SITE_UNREACHABLE")
 				)
 					this.#options.failed?.(error.code);
 				replyJson(reply, 409, { code: error.code });

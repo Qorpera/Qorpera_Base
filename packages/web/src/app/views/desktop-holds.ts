@@ -154,6 +154,7 @@ export class DesktopHoldLedger {
 	 * the page made of it, and stamps a late move with the fence of then (v242 release review r1 F1). A hold or sharing
 	 * made anew for the same desktop (Back and in again), or another window, waits for them as the one that sent them. */
 	readonly #moves = new Map<string, { readonly going: Set<Promise<void>>; unsure: number }>();
+	readonly #readers = new Map<string, (signal: AbortSignal) => Promise<MemberAgentMachines>>();
 
 	constructor(computer: WebCompanyComputer | undefined, signal?: AbortSignal) {
 		this.#computer = computer;
@@ -679,6 +680,10 @@ export class DesktopHoldLedger {
 		this.#changed();
 	}
 
+	reader(key: string, read: (signal: AbortSignal) => Promise<MemberAgentMachines>): void {
+		this.#readers.set(key, read);
+	}
+
 	/** Whether the page owes something of the machine, or has a hand-back of it unanswered. */
 	#busy(hold: Hold): boolean {
 		return hold.unanswered || hold.mine !== undefined || hold.seen !== undefined || hold.calling;
@@ -694,7 +699,12 @@ export class DesktopHoldLedger {
 		const computer = this.#computer;
 		if (!computer || this.#left) return undefined;
 		try {
-			const list = await withAbortScopes([], (signal) => computer.agentMachines(agentId, signal), HOLD_CALL_MS);
+			const read = this.#readers.get(agentId);
+			const list = await withAbortScopes(
+				[],
+				(signal) => read?.(signal) ?? computer.agentMachines(agentId, signal),
+				HOLD_CALL_MS,
+			);
 			this.listed(list, agentId);
 			return list;
 		} catch {

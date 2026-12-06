@@ -4,7 +4,7 @@ flush table inet qorpera_web_edge
 table inet qorpera_web_edge {
 	chain prerouting {
 		type filter hook prerouting priority raw; policy accept;
-		iifname != { "lo", "tailscale0" } tcp dport { 80, 443 } tcp flags & (fin|syn|rst|ack) == syn notrack
+		iifname != { "lo", "tailscale0", "qx-up" } tcp dport { 80, 443 } tcp flags & (fin|syn|rst|ack) == syn notrack
 	}
 
 	chain input {

@@ -62,6 +62,10 @@ const START_REFUSED = new Set([
 	"DESKTOP_OPEN_PATH_INVALID",
 	"DESKTOP_OPEN_NOT_FOUND",
 	"DESKTOP_MEMBER_IN_CONTROL",
+	"SITE_UNAVAILABLE",
+	"SITE_NOT_LIVE",
+	"PREVIEW_NOT_READY",
+	"SESSION_COMPUTER_GONE",
 ]);
 
 /** The member's side of a look at a desktop (20260930712000), of an action on one they hold (20260930713000) or share
@@ -251,23 +255,27 @@ export class MemberMachineScreenControl {
 	 * none, as before. */
 	async start(
 		token: string,
-		start: { companyId: string; machineId: string; open?: string },
+		start: { companyId: string; machineId: string; open?: string; session?: string },
 		signal: AbortSignal,
 	): Promise<{ startId: string }> {
 		if (!TOKEN.test(token)) throw new CloudMemberMachineScreenSignIn();
 		if (
 			!UUID.test(start.companyId) ||
 			!UUID.test(start.machineId) ||
-			(start.open !== undefined && !cloudMemberMachineOpenPathValid(start.open))
+			(start.open !== undefined && !cloudMemberMachineOpenPathValid(start.open)) ||
+			(start.session !== undefined && (start.open !== undefined || !UUID.test(start.session)))
 		)
 			throw new Error("MEMBER_START_BEGIN_INVALID");
 		const answer = await this.#call(
 			token,
-			"qorpera_member_machine_desktop_start_begin",
+			start.session === undefined
+				? "qorpera_member_machine_desktop_start_begin"
+				: "qorpera_member_session_computer_open_begin",
 			{
 				p_profile_id: start.companyId,
 				p_machine_id: start.machineId,
 				...(start.open === undefined ? {} : { p_open: start.open }),
+				...(start.session === undefined ? {} : { p_surface_session_id: start.session }),
 			},
 			"MEMBER_START_BEGIN",
 			signal,

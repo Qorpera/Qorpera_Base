@@ -611,6 +611,29 @@ describe("a member's start of the desktop through the executor's member listener
 			);
 		}
 	});
+	it("passes an interface session on, and answers that its site opened (20260930961000)", async () => {
+		const s = await service(
+			async () => ({ etag, png: picture }),
+			undefined,
+			async () => ({ outcome: "opened" }),
+		);
+		const session = randomUUID();
+		const done = await post(s.url("/start"), JSON.stringify({ session }));
+		expect(await done.json()).toEqual({ schema: "qorpera.member-machine-start/v1", outcome: "opened" });
+		expect(s.started).toHaveBeenLastCalledWith(
+			{ companyId: s.companyId, machineId: s.machineId, token, session },
+			expect.any(AbortSignal),
+		);
+		const status = async (body: string) => (await post(s.url("/start"), body)).status;
+		for (const body of [
+			'{"session": "not-an-id"}',
+			'{"session": 5}',
+			`{"session": "${randomUUID().toUpperCase()}"}`,
+			`{"session": "${session}", "open": "apps/shop"}`,
+		])
+			expect(await status(body), body).toBe(400);
+		expect(s.started).toHaveBeenCalledTimes(1);
+	});
 	it("refuses a body that is not `{}` as 400, by method and token first; without the route it is 404", async () => {
 		const s = await service(
 			async () => ({ etag, png: picture }),
@@ -676,6 +699,8 @@ describe("a member's start of the desktop through the executor's member listener
 			"DESKTOP_MEMBER_IN_CONTROL",
 			"DESKTOP_OPEN_NO_FOLDER",
 			"DESKTOP_DID_NOT_OPEN",
+			"PREVIEW_NOT_READY",
+			"SITE_UNREACHABLE",
 		] as const) {
 			next = new CloudMemberMachineStartRefusal(code);
 			expect(await ask()).toEqual({ status: 409, body: JSON.stringify({ code }) });
@@ -686,6 +711,7 @@ describe("a member's start of the desktop through the executor's member listener
 			["DESKTOP_DID_NOT_START"],
 			["DESKTOP_OPEN_NO_FOLDER"],
 			["DESKTOP_DID_NOT_OPEN"],
+			["SITE_UNREACHABLE"],
 		]);
 		next = new CloudMemberMachineScreenSignIn();
 		expect((await ask()).status).toBe(401);
@@ -827,6 +853,34 @@ describe("a member's action begun as the member (deploy/coding-worker/member-con
 			p_seat: 11,
 		});
 		expect(String(init?.body)).not.toContain("hunter2");
+	});
+
+	it("calls the session computer's begin for a start that opens a session's site (20260930961000)", async () => {
+		const startId = randomUUID();
+		const session = randomUUID();
+		const c = control(200, { schema, state: "ok", startId });
+		expect(await c.control.start(token, { ...start, session }, signal)).toEqual({ startId });
+		const [url, init] = c.fetcher.mock.calls[0]!;
+		expect(url).toBe("https://project.supabase.co/rest/v1/rpc/qorpera_member_session_computer_open_begin");
+		expect(JSON.parse(String(init?.body))).toEqual({
+			p_profile_id: start.companyId,
+			p_machine_id: start.machineId,
+			p_surface_session_id: session,
+		});
+		for (const reason of ["SITE_UNAVAILABLE", "SITE_NOT_LIVE", "PREVIEW_NOT_READY", "SESSION_COMPUTER_GONE"]) {
+			const error = await control(200, { schema, state: "refused", reason })
+				.control.start(token, { ...start, session }, signal)
+				.catch((caught: unknown) => caught);
+			expect(error).toMatchObject({ code: reason });
+		}
+		const never = control(200, {});
+		await expect(never.control.start(token, { ...start, session: "x" }, signal)).rejects.toThrow(
+			"MEMBER_START_BEGIN_INVALID",
+		);
+		await expect(never.control.start(token, { ...start, session, open: "apps/a" }, signal)).rejects.toThrow(
+			"MEMBER_START_BEGIN_INVALID",
+		);
+		expect(never.fetcher).not.toHaveBeenCalled();
 	});
 
 	it("turns the begin's refusals into the member's, and fails closed on anything else", async () => {

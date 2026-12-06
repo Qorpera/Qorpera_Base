@@ -4,11 +4,15 @@ import {
 	type MemberAgentMachines,
 	type MemberDesktopHandBack,
 	type MemberDesktopHold,
+	type MemberSessionComputer,
+	type MemberSessionComputerStart,
+	type MemberSessionComputerStop,
+	type MemberSessionComputerTarget,
 } from "@qorpera/cloud-client/cloud-member-company-computer";
 import { isUuid } from "@qorpera/contracts";
 import type { Cloud } from "./client.ts";
 import { memberRouteTarget } from "./deployment-config.ts";
-import { createWebMachineScreens, type WebMachineScreens } from "./machine-screens.ts";
+import { createWebMachineScreens, type SessionSiteOpenAnswer, type WebMachineScreens } from "./machine-screens.ts";
 import type { HostedProfile } from "./types.ts";
 
 /** Member-only transport. Every request rechecks the account and company
@@ -84,6 +88,30 @@ export class WebCompanyComputer {
 	/** Starts a desktop computer for an agent that has none, or answers its own one (owners, admins and contributors). */
 	startAgentComputer(staffAgentId: string, signal: AbortSignal): Promise<MemberAgentComputerStart> {
 		return this.client.startAgentComputer(staffAgentId, signal);
+	}
+	sessionComputer(surfaceSessionId: string, signal: AbortSignal): Promise<MemberSessionComputer> {
+		return this.client.sessionComputer(surfaceSessionId, signal);
+	}
+	startSessionComputer(
+		surfaceSessionId: string,
+		target: MemberSessionComputerTarget,
+		signal: AbortSignal,
+	): Promise<MemberSessionComputerStart> {
+		return this.client.startSessionComputer(surfaceSessionId, target, signal);
+	}
+	openSessionComputer(
+		machineId: string,
+		surfaceSessionId: string,
+		signal: AbortSignal,
+	): Promise<SessionSiteOpenAnswer> {
+		return this.screens.openSessionSite(machineId, surfaceSessionId, signal);
+	}
+	stopSessionComputer(
+		surfaceSessionId: string,
+		action: "stop" | "delete",
+		signal: AbortSignal,
+	): Promise<MemberSessionComputerStop> {
+		return this.client.stopSessionComputer(surfaceSessionId, action, signal);
 	}
 	/** Takes a desktop over, or takes this member's own hold over again (migration 20260930713000), at this member's
 	 * hand-back `epoch` for the machine as the page knows it: accepted only at the current one. `press` is the id this

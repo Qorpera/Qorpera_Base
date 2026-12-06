@@ -1,0 +1,132 @@
+// @vitest-environment jsdom
+
+import type { MemberSessionComputer } from "@qorpera/cloud-client/cloud-member-company-computer";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+	mountSessionComputer,
+	sessionComputerKey,
+	startSessionComputerForPanel,
+} from "../src/app/views/session-computer.ts";
+import type { WebCompanyComputer } from "../src/cloud/computer.ts";
+import { createWebMachineScreens } from "../src/cloud/machine-screens.ts";
+import type { HostedStaffAgent } from "../src/cloud/types.ts";
+
+const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+const agent: HostedStaffAgent = {
+	profileId: id(1),
+	id: id(30),
+	displayName: "Mira",
+	role: "Co-Founder",
+	charter: "",
+	appearance: { color: "blue", shape: "round" },
+	employmentStatus: "active",
+	lifecycleState: "active",
+	version: 1,
+	createdAt: "2026-12-01T00:00:00Z",
+	updatedAt: "2026-12-01T00:00:00Z",
+	updatedByUserId: id(2),
+};
+
+beforeEach(() => {
+	vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
+	vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+});
+afterEach(() => {
+	vi.restoreAllMocks();
+	vi.unstubAllGlobals();
+	document.body.replaceChildren();
+});
+
+describe("a session computer's window (20260930961000)", () => {
+	it("reads the session's machine, never the agent's, and goes when disposed", async () => {
+		const read: MemberSessionComputer = {
+			surfaceSessionId: id(40),
+			target: null,
+			staffAgentId: null,
+			machines: { canWake: true, canTakeOver: true, machines: [] },
+		};
+		const computer = {
+			canRequestWake: true,
+			sessionComputer: vi.fn(async () => read),
+			agentMachines: vi.fn(async () => {
+				throw new Error("not the agent's list");
+			}),
+		} as unknown as WebCompanyComputer;
+		const view = mountSessionComputer({ computer, sessionId: id(40), agent, target: () => "session" });
+		document.body.append(view.el);
+		expect(view.el.querySelector(".computer-panel")).not.toBeNull();
+		expect(view.panel.agentId).toBe(sessionComputerKey(id(40)));
+		await vi.waitFor(() => expect(computer.sessionComputer).toHaveBeenCalledWith(id(40), expect.any(AbortSignal)));
+		expect(computer.agentMachines).not.toHaveBeenCalled();
+		view.refresh();
+		view.dispose();
+	});
+
+	it("starts the session's machine for the window's Start one, in the panel's own answer", async () => {
+		const answers = [
+			{
+				kind: "started" as const,
+				machineId: id(20),
+				name: "brooks-app-try",
+				state: "waiting",
+				target: "live" as const,
+				staffAgentId: id(30),
+			},
+			{ kind: "refused" as const, reason: "START_TOO_SOON" as const },
+			{ kind: "refused" as const, reason: "SITE_UNAVAILABLE" as const },
+		];
+		const computer = { startSessionComputer: vi.fn(async () => answers.shift()!) };
+		const signal = new AbortController().signal;
+		expect(await startSessionComputerForPanel(computer, id(40), "live", signal)).toEqual({
+			kind: "started",
+			machineId: id(20),
+			name: "brooks-app-try",
+			state: "waiting",
+		});
+		expect(computer.startSessionComputer).toHaveBeenCalledWith(id(40), "live", signal);
+		expect(await startSessionComputerForPanel(computer, id(40), "live", signal)).toEqual({
+			kind: "refused",
+			reason: "START_TOO_SOON",
+		});
+		await expect(startSessionComputerForPanel(computer, id(40), "live", signal)).rejects.toThrow("SITE_UNAVAILABLE");
+	});
+
+	it("opens a session's site through the start route with the session alone, and reads only an opened or a code", async () => {
+		const bodies: unknown[] = [];
+		const replies: Response[] = [
+			Response.json({ schema: "qorpera.member-machine-start/v1", outcome: "opened" }),
+			Response.json({ code: "PREVIEW_NOT_READY" }, { status: 409 }),
+			Response.json({ code: "SITE_UNREACHABLE" }, { status: 409 }),
+			Response.json({ code: "SOMETHING_ELSE" }, { status: 409 }),
+			Response.json({ schema: "qorpera.member-machine-start/v1", outcome: "started" }),
+		];
+		const screens = createWebMachineScreens({
+			companyId: id(1),
+			objectGatewayUrl: "https://gateway.example.invalid",
+			route: (url) => url,
+			accessToken: async () => "fixture-token",
+			fetch: (async (url: string | URL | Request, init?: RequestInit) => {
+				expect(String(url)).toBe(
+					`https://gateway.example.invalid/v1/member-machine-screens/${id(1)}/${id(20)}/start`,
+				);
+				bodies.push(JSON.parse(String(init?.body)));
+				return replies.shift()!;
+			}) as typeof fetch,
+		});
+		const signal = new AbortController().signal;
+		expect(await screens.openSessionSite(id(20), id(40), signal)).toEqual({ kind: "opened" });
+		expect(bodies).toEqual([{ session: id(40) }]);
+		expect(await screens.openSessionSite(id(20), id(40), signal)).toEqual({
+			kind: "refused",
+			code: "PREVIEW_NOT_READY",
+		});
+		expect(await screens.openSessionSite(id(20), id(40), signal)).toEqual({
+			kind: "refused",
+			code: "SITE_UNREACHABLE",
+		});
+		await expect(screens.openSessionSite(id(20), id(40), signal)).rejects.toThrow("Invalid machine start answer");
+		await expect(screens.openSessionSite(id(20), id(40), signal)).rejects.toThrow("Invalid machine start answer");
+		await expect(screens.openSessionSite(id(20), "session", signal)).rejects.toThrow("Invalid machine start");
+		expect(bodies).toHaveLength(5);
+	});
+});

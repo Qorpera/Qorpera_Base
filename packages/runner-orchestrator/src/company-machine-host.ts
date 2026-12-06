@@ -38,6 +38,14 @@ import {
 } from "./company-machine.ts";
 import { type CompanyMachineDiskPlacement, CompanyMachineDiskReader } from "./company-machine-disk.ts";
 import { COMPANY_MACHINE_DESKTOP_FIGURE, companyMachineDesktopFigure } from "./company-machine-figure.ts";
+import {
+	type CompanyMachineSiteDoor,
+	companyMachineSiteOpenCommand,
+	SITE_DOOR_ORIGIN,
+	siteOpenCheck,
+	siteOpenInput,
+	siteOpenOutcome,
+} from "./company-machine-site-open.ts";
 import type { CompanyMachineStandbyPool } from "./company-machine-standby-pool.ts";
 import {
 	COMPANY_MACHINE_DESKTOP_VIEW,
@@ -788,6 +796,7 @@ const MEMBER_OPEN_UNIT_SECONDS = 8;
 const MEMBER_OPEN_MS = 10000;
 /** What an open's unit is called in the journal: a fixed few words, never its path. */
 const MEMBER_OPEN_DESCRIPTION = "qorpera member desktop open";
+const MEMBER_SITE_OPEN_MS = 16000;
 /** How long an open waits for the desktop's one actor (an agent's action, a member's) to be done before it says the
  * desktop is busy. */
 const MEMBER_OPEN_WAIT_MS = 3000;
@@ -962,6 +971,7 @@ export const COMPANY_MACHINE_HOST_RPCS = [
 	"qorpera_folder_home_session_window",
 	// A member's open, right before it touches the desktop (20260930758000, review r1 F1 of #1781).
 	"qorpera_member_machine_desktop_open_check",
+	"qorpera_member_session_computer_open_check",
 	"qorpera_register_machine_standby",
 	"qorpera_unregister_machine_standby",
 	"qorpera_sync_machine_standbys",
@@ -1030,6 +1040,8 @@ export interface CompanyMachineHostOptions {
 	memberStartTimeoutMs?: number;
 	/** A member's open's deadline (20260930758000; the tests' own). */
 	memberOpenTimeoutMs?: number;
+	memberSiteOpenTimeoutMs?: number;
+	siteDoorOrigin?: string;
 	/** How long one write of a word the desktop reads may take (default 2 s, DESKTOP_WORD_MS): the tests' own shorter one. */
 	desktopWordTimeoutMs?: number;
 	/** Watches a desktop for members' live pictures (20260930745000): the executor's starts a process of its own for
@@ -1322,6 +1334,7 @@ export interface CompanyMachineMemberStart {
 	/** What the start opens on the desktop once it runs (20260930758000): a path of the company folder relative to its
 	 * root, as SQL kept it on the start (the company folder's own path rule, at most 500 bytes). */
 	open?: string;
+	openSite?: true;
 }
 /** The desktop runs now (started by this start, or running already; with `open`, and what it opens is open), or why not:
  * too small, the machine changed, no desktop in the image, the desktop did not start (DESKTOP_DID_NOT_START); and for an
@@ -3787,7 +3800,8 @@ export class LxdCompanyMachineHost {
 		if (!pipe) throw new Error("COMPANY_MACHINE_MEMBER_START_UNAVAILABLE");
 		if (
 			![start.placementId, start.bootId, start.startId].every((id) => UUID_PATTERN.test(id)) ||
-			(start.open !== undefined && !memberOpenPathValid(start.open))
+			(start.open !== undefined && !memberOpenPathValid(start.open)) ||
+			(start.openSite !== undefined && (start.openSite !== true || start.open !== undefined))
 		)
 			throw new Error("COMPANY_MACHINE_MEMBER_START_INVALID");
 		let exitCode: number;
@@ -3814,7 +3828,7 @@ export class LxdCompanyMachineHost {
 			return { refused: "DESKTOP_DID_NOT_START" };
 		}
 		const started = MEMBER_START_EXITS[exitCode] ?? { refused: "DESKTOP_DID_NOT_START" };
-		if (start.open === undefined || "refused" in started) return started;
+		if ((start.open === undefined && start.openSite !== true) || "refused" in started) return started;
 		// The desktop runs. What the member chose opens on it (20260930758000), and an open is a member's action on the
 		// desktop (review r1 F1 of #1781): right before it touches the desktop it passes what a member's click passes on
 		// this host and in SQL. The one-actor rule (#holdDesktop, its grace as it stands: an agent's action or a member's
@@ -3826,8 +3840,22 @@ export class LxdCompanyMachineHost {
 			return { refused: "DESKTOP_BUSY" };
 		this.#moveFence(start.placementId);
 		let checked: string;
+		let door: CompanyMachineSiteDoor | undefined;
 		try {
-			checked = await this.#openAllowed(start, signal);
+			if (start.openSite) {
+				const site = siteOpenCheck(
+					await this.#call(
+						"qorpera_member_session_computer_open_check",
+						{ p_start_id: start.startId, p_placement_id: start.placementId, p_boot_id: start.bootId },
+						signal,
+					),
+				);
+				if ("refused" in site) checked = site.refused;
+				else {
+					door = site;
+					checked = "ok";
+				}
+			} else checked = await this.#openAllowed(start, signal);
 			if (checked === "ok") await this.#confirmFence(pipe, start.placementId, start.bootId, signal);
 		} catch (error) {
 			this.#releaseDesktop(start.placementId, true);
@@ -3837,24 +3865,33 @@ export class LxdCompanyMachineHost {
 			this.#releaseDesktop(start.placementId, true);
 			return { refused: checked };
 		}
-		const openPath = start.open;
+		const stdin = door
+			? siteOpenInput(door, this.#options.siteDoorOrigin ?? SITE_DOOR_ORIGIN)
+			: Buffer.from(start.open ?? "", "utf8");
 		let ended = false;
 		try {
 			exitCode = (
-				await withTimeoutScope(signal, this.#options.memberOpenTimeoutMs ?? MEMBER_OPEN_MS, (checked) =>
-					pipe(
-						this.#policy.project,
-						lxdCompanyMachineName(start.placementId),
-						{
-							command: companyMachineMemberOpenCommand(start.bootId),
-							environment: {},
-							cwd: "/",
-							stdin: Buffer.from(openPath, "utf8"),
-							maxStdoutBytes: 4096,
-							stderrTailBytes: 0,
-						},
-						checked,
-					),
+				await withTimeoutScope(
+					signal,
+					door
+						? (this.#options.memberSiteOpenTimeoutMs ?? MEMBER_SITE_OPEN_MS)
+						: (this.#options.memberOpenTimeoutMs ?? MEMBER_OPEN_MS),
+					(checked) =>
+						pipe(
+							this.#policy.project,
+							lxdCompanyMachineName(start.placementId),
+							{
+								command: door
+									? companyMachineSiteOpenCommand(start.bootId)
+									: companyMachineMemberOpenCommand(start.bootId),
+								environment: {},
+								cwd: "/",
+								stdin,
+								maxStdoutBytes: 4096,
+								stderrTailBytes: 0,
+							},
+							checked,
+						),
 				)
 			).exitCode;
 			// systemd-run answered: its unit ended (by itself, or at its limit) with everything in it.
@@ -3868,6 +3905,7 @@ export class LxdCompanyMachineHost {
 			const now = this.#options.now ?? Date.now;
 			this.#screenBusy.set(start.placementId, now() + (ended ? MEMBER_OPEN_SETTLE_MS : SCREEN_ACTION_GRACE_MS));
 		}
+		if (door) return siteOpenOutcome(exitCode);
 		return MEMBER_OPEN_EXITS[exitCode] ?? { refused: "DESKTOP_DID_NOT_OPEN" };
 	}
 

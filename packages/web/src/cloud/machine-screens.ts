@@ -117,6 +117,24 @@ const START_REFUSALS: ReadonlySet<string> = new Set<MachineStartRefusal>([
 ]);
 /** Every refusal the start route answers, as the window acts on each (its tests go through them all). */
 export const MACHINE_START_REFUSALS: ReadonlySet<string> = START_REFUSALS;
+export type SessionSiteOpenRefusal =
+	| MachineStartRefusal
+	| "SITE_UNAVAILABLE"
+	| "SITE_NOT_LIVE"
+	| "PREVIEW_NOT_READY"
+	| "SESSION_COMPUTER_GONE"
+	| "SITE_UNREACHABLE";
+export const SESSION_SITE_OPEN_REFUSALS: ReadonlySet<string> = new Set<SessionSiteOpenRefusal>([
+	...(START_REFUSALS as ReadonlySet<MachineStartRefusal>),
+	"SITE_UNAVAILABLE",
+	"SITE_NOT_LIVE",
+	"PREVIEW_NOT_READY",
+	"SESSION_COMPUTER_GONE",
+	"SITE_UNREACHABLE",
+]);
+export type SessionSiteOpenAnswer =
+	| { readonly kind: "opened" }
+	| { readonly kind: "refused"; readonly code: SessionSiteOpenRefusal };
 /** The desktop runs (started now, or running already; with something to open, it runs and that is open), or why not. */
 export type MachineStartAnswer =
 	| { readonly kind: "started" | "running" | "opened" }
@@ -221,6 +239,7 @@ export interface WebMachineScreens {
 	 * is `{}`; with `open`, a path of the company folder (20260930758000), `{"open": path}`: the desktop is turned on and
 	 * that path opened on it. */
 	start(machineId: string, signal: AbortSignal, open?: string): Promise<MachineStartAnswer>;
+	openSessionSite(machineId: string, sessionId: string, signal: AbortSignal): Promise<SessionSiteOpenAnswer>;
 	/** The desktop's live picture (20260930745000), on the member's pointer pass of a hold or a sharing: a ticket bought on
 	 * the pointer route, then one stream on it, every message to `onMessage`, until it ends (why) or `signal` aborts.
 	 * Absent when the build names no stream address: the window keeps its looks. */
@@ -522,41 +541,14 @@ export function createWebMachineScreens(options: {
 				return Promise.reject(new MachineScreenError("Invalid machine start"));
 			return withCloudDeadline(
 				async (requestSignal) => {
-					const origin = new URL(options.objectGatewayUrl).origin;
-					const token = await options.accessToken(requestSignal);
-					const url = options.route(
-						`${origin}/v1/member-machine-screens/${options.companyId.toLowerCase()}/${machineId.toLowerCase()}/start`,
-					);
-					const response = await options.fetch(url, {
-						method: "POST",
-						headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-						body: open === undefined ? "{}" : JSON.stringify({ open }),
-						signal: requestSignal,
-						redirect: "error",
-						// WHY: Omit cache: "no-store" on cross-origin POST so Chrome caches the CORS preflight instead of adding an OPTIONS RTT per action.
-						credentials: "omit",
-					});
-					if (response.status !== 200 && response.status !== 409) {
-						void response.body?.cancel().catch(() => undefined);
-						throw new MachineScreenError(`Machine start is unavailable (${response.status})`, response.status);
-					}
-					let answer: { code?: unknown; schema?: unknown; outcome?: unknown } | null;
-					try {
-						answer = JSON.parse(
-							new TextDecoder("utf-8", { fatal: true }).decode(
-								await readBoundedCloudResponse(response, 4096, requestSignal),
-							),
-						) as typeof answer;
-					} catch {
-						answer = null;
-					}
-					if (response.status === 409) {
-						if (typeof answer?.code !== "string" || !START_REFUSALS.has(answer.code))
+					const answer = await startRequest(machineId, open === undefined ? {} : { open }, requestSignal);
+					if (answer.status === 409) {
+						if (typeof answer.code !== "string" || !START_REFUSALS.has(answer.code))
 							throw new MachineScreenError("Invalid machine start answer", 409);
 						return { kind: "refused", code: answer.code as MachineStartRefusal };
 					}
 					if (
-						answer?.schema !== "qorpera.member-machine-start/v1" ||
+						answer.schema !== "qorpera.member-machine-start/v1" ||
 						(answer.outcome !== "started" && answer.outcome !== "running" && answer.outcome !== "opened") ||
 						(answer.outcome === "opened") !== (open !== undefined)
 					)
@@ -567,7 +559,61 @@ export function createWebMachineScreens(options: {
 				signal,
 			);
 		},
+		openSessionSite: (machineId, sessionId, signal) => {
+			if (!UUID_PATTERN.test(options.companyId) || !UUID_PATTERN.test(machineId) || !UUID_PATTERN.test(sessionId))
+				return Promise.reject(new MachineScreenError("Invalid machine start"));
+			return withCloudDeadline(
+				async (requestSignal) => {
+					const answer = await startRequest(machineId, { session: sessionId }, requestSignal);
+					if (answer.status === 409) {
+						if (typeof answer.code !== "string" || !SESSION_SITE_OPEN_REFUSALS.has(answer.code))
+							throw new MachineScreenError("Invalid machine start answer", 409);
+						return { kind: "refused", code: answer.code as SessionSiteOpenRefusal };
+					}
+					if (answer.schema !== "qorpera.member-machine-start/v1" || answer.outcome !== "opened")
+						throw new MachineScreenError("Invalid machine start answer");
+					return { kind: "opened" };
+				},
+				TIMEOUT_MS,
+				signal,
+			);
+		},
 	};
+	async function startRequest(
+		machineId: string,
+		body: { readonly open?: string; readonly session?: string },
+		requestSignal: AbortSignal,
+	): Promise<{ status: 200 | 409; code?: unknown; schema?: unknown; outcome?: unknown }> {
+		const origin = new URL(options.objectGatewayUrl).origin;
+		const token = await options.accessToken(requestSignal);
+		const url = options.route(
+			`${origin}/v1/member-machine-screens/${options.companyId.toLowerCase()}/${machineId.toLowerCase()}/start`,
+		);
+		const response = await options.fetch(url, {
+			method: "POST",
+			headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+			body: JSON.stringify(body),
+			signal: requestSignal,
+			redirect: "error",
+			// WHY: Omit cache: "no-store" on cross-origin POST so Chrome caches the CORS preflight instead of adding an OPTIONS RTT per action.
+			credentials: "omit",
+		});
+		if (response.status !== 200 && response.status !== 409) {
+			void response.body?.cancel().catch(() => undefined);
+			throw new MachineScreenError(`Machine start is unavailable (${response.status})`, response.status);
+		}
+		let answer: { code?: unknown; schema?: unknown; outcome?: unknown } | null;
+		try {
+			answer = JSON.parse(
+				new TextDecoder("utf-8", { fatal: true }).decode(
+					await readBoundedCloudResponse(response, 4096, requestSignal),
+				),
+			) as typeof answer;
+		} catch {
+			answer = null;
+		}
+		return { status: response.status as 200 | 409, ...answer };
+	}
 	const streamUrl = options.streamUrl;
 	if (streamUrl)
 		screens.stream = async (machineId, on, onMessage, signal) => {

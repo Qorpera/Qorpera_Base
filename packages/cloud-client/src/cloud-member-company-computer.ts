@@ -111,6 +111,34 @@ export type MemberAgentComputerRefusal = (typeof MEMBER_AGENT_COMPUTER_REFUSALS)
 export type MemberAgentComputerStart =
 	| { kind: "started" | "existing"; machineId: string; name: string; state: string }
 	| { kind: "refused"; reason: MemberAgentComputerRefusal };
+export type MemberSessionComputerTarget = "session" | "live";
+export const MEMBER_SESSION_COMPUTER_REFUSALS = [
+	"SITE_UNAVAILABLE",
+	"AGENT_UNAVAILABLE",
+	"START_TOO_SOON",
+	"MACHINE_TOO_LARGE",
+	"MACHINES_UNAVAILABLE",
+] as const;
+export type MemberSessionComputerRefusal = (typeof MEMBER_SESSION_COMPUTER_REFUSALS)[number];
+export type MemberSessionComputerStart =
+	| {
+			kind: "started" | "existing";
+			machineId: string;
+			name: string;
+			state: string;
+			target: MemberSessionComputerTarget;
+			staffAgentId: string;
+	  }
+	| { kind: "refused"; reason: MemberSessionComputerRefusal };
+export type MemberSessionComputerStop =
+	| { kind: "stopped"; machineId: string; name: string; state: string }
+	| { kind: "none" };
+export interface MemberSessionComputer {
+	surfaceSessionId: string;
+	target: MemberSessionComputerTarget | null;
+	staffAgentId: string | null;
+	machines: MemberAgentMachines;
+}
 /** A hand-back's answer (review r5 of #1661, F26): whether it gave a live lease of the caller's back, the caller's
  * current epoch for the machine, and whether the caller holds the machine now (another tab of theirs, at that epoch)
  * and, if so, that hold's seat. Once an epoch above e came, nothing taken or sent at e or earlier holds the desktop or
@@ -227,11 +255,13 @@ export class CloudMemberCompanyComputerClient {
 		if (
 			value.schema !== "qorpera.agent-machines/v1" ||
 			value.profileId !== this.#options.companyId ||
-			value.staffAgentId !== staffAgentId ||
-			typeof value.canWake !== "boolean" ||
-			!Array.isArray(value.machines) ||
-			value.machines.length > 20
+			value.staffAgentId !== staffAgentId
 		)
+			throw new Error(invalid);
+		return this.#machines(value, invalid);
+	}
+	#machines(value: Record<string, unknown>, invalid: string): MemberAgentMachines {
+		if (typeof value.canWake !== "boolean" || !Array.isArray(value.machines) || value.machines.length > 20)
 			throw new Error(invalid);
 		const text = (input: unknown, max: number): input is string =>
 			typeof input === "string" && input.length > 0 && [...input].length <= max;
@@ -307,6 +337,101 @@ export class CloudMemberCompanyComputerClient {
 		if (new Set(machines.map((machine) => machine.machineId)).size !== machines.length) throw new Error(invalid);
 		if (value.canTakeOver !== undefined && typeof value.canTakeOver !== "boolean") throw new Error(invalid);
 		return { canWake: value.canWake, canTakeOver: value.canTakeOver === true, machines };
+	}
+	async sessionComputer(surfaceSessionId: string, signal: AbortSignal): Promise<MemberSessionComputer> {
+		if (!COMPANY_COMPUTER_UUID.test(surfaceSessionId)) throw new Error("Invalid session computer request");
+		const invalid = "Invalid session computer";
+		const value = field(
+			(
+				await this.#rpc(
+					"qorpera_list_session_computer",
+					{ p_profile_id: this.#options.companyId, p_surface_session_id: surfaceSessionId },
+					signal,
+				)
+			).data,
+			invalid,
+		);
+		if (
+			value.schema !== "qorpera.session-computer-list/v1" ||
+			value.profileId !== this.#options.companyId ||
+			value.surfaceSessionId !== surfaceSessionId ||
+			(value.target !== null && value.target !== "session" && value.target !== "live") ||
+			(value.staffAgentId !== null &&
+				(typeof value.staffAgentId !== "string" || !COMPANY_COMPUTER_UUID.test(value.staffAgentId))) ||
+			(value.staffAgentId === null) !== (value.target === null)
+		)
+			throw new Error(invalid);
+		const machines = this.#machines(value, invalid);
+		if (machines.machines.length > 1 || (value.staffAgentId === null && machines.machines.length > 0))
+			throw new Error(invalid);
+		return {
+			surfaceSessionId,
+			target: value.target as MemberSessionComputerTarget | null,
+			staffAgentId: value.staffAgentId as string | null,
+			machines,
+		};
+	}
+	async startSessionComputer(
+		surfaceSessionId: string,
+		target: MemberSessionComputerTarget,
+		signal: AbortSignal,
+	): Promise<MemberSessionComputerStart> {
+		if (!COMPANY_COMPUTER_UUID.test(surfaceSessionId) || (target !== "session" && target !== "live"))
+			throw new Error("Invalid session computer start");
+		const invalid = "Invalid session computer start";
+		const value = field(
+			(
+				await this.#rpc(
+					"qorpera_member_start_session_computer",
+					{ p_profile_id: this.#options.companyId, p_surface_session_id: surfaceSessionId, p_target: target },
+					signal,
+				)
+			).data,
+			invalid,
+		);
+		if (value.schema !== "qorpera.session-computer/v1") throw new Error(invalid);
+		if (value.state === "refused") {
+			closedComputerRecord(value, "reason,schema,state");
+			if (!(MEMBER_SESSION_COMPUTER_REFUSALS as readonly unknown[]).includes(value.reason)) throw new Error(invalid);
+			return { kind: "refused", reason: value.reason as MemberSessionComputerRefusal };
+		}
+		closedComputerRecord(value, "machine,schema,staffAgentId,state,target");
+		const machine = machineAnswer(value.machine, invalid);
+		if (
+			(value.state !== "started" && value.state !== "existing") ||
+			value.target !== target ||
+			typeof value.staffAgentId !== "string" ||
+			!COMPANY_COMPUTER_UUID.test(value.staffAgentId)
+		)
+			throw new Error(invalid);
+		return { kind: value.state, ...machine, target, staffAgentId: value.staffAgentId };
+	}
+	async stopSessionComputer(
+		surfaceSessionId: string,
+		action: "stop" | "delete",
+		signal: AbortSignal,
+	): Promise<MemberSessionComputerStop> {
+		if (!COMPANY_COMPUTER_UUID.test(surfaceSessionId) || (action !== "stop" && action !== "delete"))
+			throw new Error("Invalid session computer stop");
+		const invalid = "Invalid session computer stop";
+		const value = field(
+			(
+				await this.#rpc(
+					"qorpera_member_stop_session_computer",
+					{ p_profile_id: this.#options.companyId, p_surface_session_id: surfaceSessionId, p_action: action },
+					signal,
+				)
+			).data,
+			invalid,
+		);
+		if (value.schema !== "qorpera.session-computer-stop/v1") throw new Error(invalid);
+		if (value.state === "none") {
+			closedComputerRecord(value, "schema,state");
+			return { kind: "none" };
+		}
+		closedComputerRecord(value, "machine,schema,state");
+		if (value.state !== "ok") throw new Error(invalid);
+		return { kind: "stopped", ...machineAnswer(value.machine, invalid) };
 	}
 	/** Takes the machine's desktop over for the caller (qorpera_member_take_machine_desktop, 20260930713000), or takes
 	 * the caller's own hold over again (a new seat: the hold seated before ends for its page): until when and the seat,
@@ -465,4 +590,19 @@ export class CloudMemberCompanyComputerClient {
 			throw new Error("Invalid computer start");
 		return { kind: value.state, machineId: machine.machineId, name: machine.name, state: machine.state };
 	}
+}
+
+function machineAnswer(value: unknown, invalid: string): { machineId: string; name: string; state: string } {
+	const machine = field(value, invalid);
+	closedComputerRecord(machine, "machineId,name,state");
+	if (
+		typeof machine.machineId !== "string" ||
+		!COMPANY_COMPUTER_UUID.test(machine.machineId) ||
+		typeof machine.name !== "string" ||
+		!/^[a-z0-9][a-z0-9-]{0,39}$/.test(machine.name) ||
+		typeof machine.state !== "string" ||
+		!/^[a-z]{1,20}$/.test(machine.state)
+	)
+		throw new Error(invalid);
+	return { machineId: machine.machineId, name: machine.name, state: machine.state };
 }
