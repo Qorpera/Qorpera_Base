@@ -480,6 +480,7 @@ export interface MemberMachineStartAuthority {
 	served: boolean;
 	/** What the start opens once the desktop runs (20260930758000): a path of the company folder, as SQL kept it. */
 	open?: string;
+	openSite?: true;
 }
 
 /** A start's single-use id, begun as the member, read again live in SQL (qorpera_member_machine_desktop_start_authority,
@@ -499,13 +500,17 @@ export async function authorizeMemberMachineStart(
 	if (result.schema !== "qorpera.member-machine-desktop-start-authority/v1") throw new Error("MEMBER_START_AUTHORITY_INVALID");
 	if (result.state === "refused" && (result.reason === "MACHINE_NOT_RUNNING" || result.reason === "MACHINE_NEEDS_COMPANY_VIEW" ||
 		result.reason === "DESKTOP_MACHINE_TOO_SMALL" || result.reason === "DESKTOP_OPEN_NOT_FOUND" ||
-		result.reason === "DESKTOP_MEMBER_IN_CONTROL"))
+		result.reason === "DESKTOP_MEMBER_IN_CONTROL" || result.reason === "SESSION_COMPUTER_GONE"))
 		throw new CloudMemberMachineStartRefusal(result.reason);
 	// A start that opens something carries `open` (20260930758000); a plain start's answer is as before.
 	const opens = "open" in result;
+	const opensSite = "openSite" in result;
+	const keys = ["bootId", "executorOwner", "machineId", "placementId", "providerId", "schema", "served", "startId", "state",
+		"userId", ...(opens ? ["open"] : []), ...(opensSite ? ["openSite"] : [])].sort().join();
 	if (result.state !== "authorized" ||
-		Object.keys(result).sort().join() !== (opens ? "bootId,executorOwner,machineId,open,placementId,providerId,schema,served,startId,state,userId"
-			: "bootId,executorOwner,machineId,placementId,providerId,schema,served,startId,state,userId") ||
+		Object.keys(result).sort().join() !== keys ||
+		(opens && opensSite) ||
+		(opensSite && result.openSite !== true) ||
 		(opens && !cloudMemberMachineOpenPathValid(result.open)) ||
 		result.startId !== request.startId ||
 		![result.machineId, result.placementId, result.bootId, result.userId].every((id) => typeof id === "string" && UUID.test(id)) ||
@@ -517,7 +522,8 @@ export async function authorizeMemberMachineStart(
 	signal.throwIfAborted();
 	return { startId: result.startId, machineId: result.machineId as string, placementId: result.placementId as string,
 		bootId: result.bootId as string, executorOwner: result.executorOwner, providerId: result.providerId,
-		userId: result.userId as string, served: result.served as boolean, ...(opens ? { open: result.open as string } : {}) };
+		userId: result.userId as string, served: result.served as boolean, ...(opens ? { open: result.open as string } : {}),
+		...(opensSite ? { openSite: true as const } : {}) };
 }
 
 /** What SQL says about one member's action on a desktop (20260930713000): where the machine runs, and whether this

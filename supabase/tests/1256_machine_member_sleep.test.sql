@@ -846,7 +846,7 @@ begin
 			'qorpera_fill_company_account_on_machine', 'qorpera_mark_company_machine_running', 'qorpera_member_keep_machine_desktop', 'qorpera_member_machine_desktop_act_begin',
 			'qorpera_member_machine_desktop_pointer_authority', 'qorpera_member_machine_desktop_share_begin',
 			'qorpera_member_machine_desktop_start_begin', 'qorpera_member_machine_screen_authority',
-			'qorpera_member_manage_company_machine', 'qorpera_member_take_machine_desktop', 'qorpera_native_machine_start',
+			'qorpera_member_manage_company_machine', 'qorpera_member_start_session_computer', 'qorpera_member_take_machine_desktop', 'qorpera_native_machine_start',
 			'qorpera_record_company_machine_commands'],
 		'6: a function that moves a machine''s last use is new or gone: see the note above this check (20260930759000): '
 			|| (select string_agg(distinct proc.proname::text, ', ' order by proc.proname::text)

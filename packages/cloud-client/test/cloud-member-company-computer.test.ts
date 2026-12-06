@@ -472,4 +472,101 @@ describe("member Company Computer transport", () => {
 		await expect(f.client.startAgentComputer("agent", signal)).rejects.toThrow();
 		expect(f.fetch.mock.calls.length).toBe(calls);
 	});
+	it("starts, reads and stops an interface session's computer (20260930961000), the closed answers only", async () => {
+		const f = fixture(),
+			signal = new AbortController().signal;
+		const answer = (value: unknown) => f.fetch.mockResolvedValueOnce(Response.json(value));
+		const schema = "qorpera.session-computer/v1";
+		const machine = { machineId: id(20), name: "brooks-app-try", state: "waiting" };
+		answer({ schema, state: "started", target: "session", staffAgentId: id(30), machine });
+		expect(await f.client.startSessionComputer(id(40), "session", signal)).toEqual({
+			kind: "started",
+			...machine,
+			target: "session",
+			staffAgentId: id(30),
+		});
+		expect(f.fetch.mock.calls[0]![0]).toBe("https://control.test/rest/v1/rpc/qorpera_member_start_session_computer");
+		expect(JSON.parse(f.fetch.mock.calls[0]![1]!.body as string)).toEqual({
+			p_profile_id: id(1),
+			p_surface_session_id: id(40),
+			p_target: "session",
+		});
+		answer({ schema, state: "existing", target: "live", staffAgentId: id(30), machine });
+		expect(await f.client.startSessionComputer(id(40), "live", signal)).toMatchObject({
+			kind: "existing",
+			target: "live",
+		});
+		for (const reason of ["SITE_UNAVAILABLE", "AGENT_UNAVAILABLE", "START_TOO_SOON", "MACHINES_UNAVAILABLE"]) {
+			answer({ schema, state: "refused", reason });
+			expect(await f.client.startSessionComputer(id(40), "live", signal)).toEqual({ kind: "refused", reason });
+		}
+		for (const wrong of [
+			{ schema, state: "refused", reason: "SOMETHING_ELSE" },
+			{ schema, state: "started", target: "session", staffAgentId: id(30), machine },
+			{ schema, state: "started", target: "live", staffAgentId: "agent", machine },
+			{ schema, state: "started", target: "live", staffAgentId: id(30), machine, more: 1 },
+		]) {
+			answer(wrong);
+			await expect(f.client.startSessionComputer(id(40), "live", signal)).rejects.toThrow();
+		}
+		const before = f.fetch.mock.calls.length;
+		await expect(f.client.startSessionComputer(id(40), "preview" as "live", signal)).rejects.toThrow();
+		await expect(f.client.startSessionComputer("session", "live", signal)).rejects.toThrow();
+		expect(f.fetch.mock.calls.length).toBe(before);
+
+		const row = {
+			machineId: id(20),
+			name: "brooks-app-try",
+			purpose: "Desktop computer to try Brooks App.",
+			state: "running",
+			lifetime: "task",
+			desktopCapable: true,
+			startedByAgent: true,
+			screenUsedAt: null,
+			screenAgentName: null,
+			waitingFor: null,
+		};
+		const list = (extra: Record<string, unknown>) => ({
+			schema: "qorpera.session-computer-list/v1",
+			profileId: id(1),
+			surfaceSessionId: id(40),
+			target: "live",
+			staffAgentId: id(30),
+			canWake: true,
+			canTakeOver: true,
+			machines: [row],
+			...extra,
+		});
+		answer(list({}));
+		const read = await f.client.sessionComputer(id(40), signal);
+		expect(read).toMatchObject({ surfaceSessionId: id(40), target: "live", staffAgentId: id(30) });
+		expect(read.machines.machines.map((one) => one.machineId)).toEqual([id(20)]);
+		answer(list({ target: null, staffAgentId: null, machines: [] }));
+		expect(await f.client.sessionComputer(id(40), signal)).toMatchObject({ target: null, staffAgentId: null });
+		for (const wrong of [
+			list({ surfaceSessionId: id(41) }),
+			list({ target: null }),
+			list({ machines: [row, { ...row, machineId: id(21) }] }),
+			list({ schema: "qorpera.agent-machines/v1" }),
+		]) {
+			answer(wrong);
+			await expect(f.client.sessionComputer(id(40), signal)).rejects.toThrow();
+		}
+
+		answer({ schema: "qorpera.session-computer-stop/v1", state: "ok", machine: { ...machine, state: "stopping" } });
+		expect(await f.client.stopSessionComputer(id(40), "stop", signal)).toEqual({
+			kind: "stopped",
+			...machine,
+			state: "stopping",
+		});
+		expect(JSON.parse(f.fetch.mock.calls.at(-1)![1]!.body as string)).toEqual({
+			p_profile_id: id(1),
+			p_surface_session_id: id(40),
+			p_action: "stop",
+		});
+		answer({ schema: "qorpera.session-computer-stop/v1", state: "none" });
+		expect(await f.client.stopSessionComputer(id(40), "delete", signal)).toEqual({ kind: "none" });
+		answer({ schema: "qorpera.session-computer-stop/v1", state: "none", more: 1 });
+		await expect(f.client.stopSessionComputer(id(40), "delete", signal)).rejects.toThrow();
+	});
 });

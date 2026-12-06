@@ -3443,6 +3443,51 @@ describe("a member's start of a desktop (20260930714000)", () => {
 		);
 	});
 
+	it("opens a session's site: the begin takes the session, the host is told to open it (20260930961000)", async () => {
+		const f = fixture();
+		const session = randomUUID();
+		f.call.mockResolvedValueOnce({ ...f.answer("mx-a"), openSite: true });
+		f.host.memberStart.mockResolvedValueOnce({ outcome: "opened" });
+		expect(await f.router.memberStart({ ...f.start, session }, f.signal)).toEqual({ outcome: "opened" });
+		expect(f.memberStartBegin).toHaveBeenLastCalledWith(
+			"eyJh.eyJz.c2ln",
+			{ companyId: f.companyId, machineId: f.machineId, session },
+			f.signal,
+		);
+		expect(f.host.memberStart).toHaveBeenLastCalledWith(
+			{ placementId: f.placementId, bootId: f.bootId, startId: f.startId, openSite: true },
+			f.signal,
+		);
+		for (const refused of [
+			"SITE_UNREACHABLE",
+			"PREVIEW_NOT_READY",
+			"SESSION_COMPUTER_GONE",
+			"DESKTOP_DID_NOT_OPEN",
+		]) {
+			f.call.mockResolvedValueOnce({ ...f.answer("mx-a"), openSite: true });
+			f.host.memberStart.mockResolvedValueOnce({ refused });
+			await expect(f.router.memberStart({ ...f.start, session }, f.signal)).rejects.toMatchObject({ code: refused });
+		}
+		f.call.mockResolvedValueOnce({
+			schema: "qorpera.member-machine-desktop-start-authority/v1",
+			state: "refused",
+			reason: "SESSION_COMPUTER_GONE",
+		});
+		await expect(f.router.memberStart({ ...f.start, session }, f.signal)).rejects.toMatchObject({
+			code: "SESSION_COMPUTER_GONE",
+		});
+		for (const bad of [
+			{ ...f.answer("mx-a"), openSite: false },
+			{ ...f.answer("mx-a"), openSite: "yes" },
+			{ ...f.answer("mx-a"), openSite: true, open: "apps/brooks" },
+		]) {
+			f.call.mockResolvedValueOnce(bad);
+			await expect(f.router.memberStart({ ...f.start, session }, f.signal), JSON.stringify(bad)).rejects.toThrow(
+				"MEMBER_START_AUTHORITY_INVALID",
+			);
+		}
+	});
+
 	it("reads SQL's answer strictly: the start asked, exactly its fields, served only to the machine's own executor", async () => {
 		const f = fixture();
 		for (const [name, value] of [

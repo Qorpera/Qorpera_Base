@@ -425,6 +425,11 @@ export const CLOUD_MEMBER_MACHINE_START_REFUSALS = [
 	"DESKTOP_DID_NOT_OPEN",
 	// The desktop's one actor (an agent's action, a member's) did not let the open through in time (review r1 F1 of #1781).
 	"DESKTOP_BUSY",
+	"SITE_UNAVAILABLE",
+	"SITE_NOT_LIVE",
+	"PREVIEW_NOT_READY",
+	"SESSION_COMPUTER_GONE",
+	"SITE_UNREACHABLE",
 ] as const;
 export type CloudMemberMachineStartRefusalCode = (typeof CLOUD_MEMBER_MACHINE_START_REFUSALS)[number];
 export class CloudMemberMachineStartRefusal extends Error {

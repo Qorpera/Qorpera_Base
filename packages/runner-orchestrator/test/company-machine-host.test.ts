@@ -42,6 +42,7 @@ import {
 	LxdCompanyMachineHost,
 	MAX_WATCHED_DESKTOPS,
 } from "../src/company-machine-host.ts";
+import { companyMachineSiteOpenCommand } from "../src/company-machine-site-open.ts";
 import { CompanyMachineStandbyPool } from "../src/company-machine-standby-pool.ts";
 import {
 	COMPANY_MACHINE_DESKTOP_VIEW,
@@ -193,6 +194,7 @@ async function fixture(
 	const pictureChecks: unknown[] = [];
 	/** The host's check right before a member's open (20260930758000), in turn (then ok). */
 	const openChecks: unknown[] = [];
+	const siteChecks: unknown[] = [];
 	/** What a live picture's release cycle answers, in turn (then ok; 20260930745000). */
 	const streamReleases: unknown[] = [];
 	/** What qorpera_machine_desktop_clipboard_cleared answers, in turn (then ok; F32). */
@@ -285,6 +287,18 @@ async function fixture(
 				const next = memberReads.shift();
 				if (next instanceof Error) throw next;
 				return next ?? { schema: "qorpera.folder-member-reads/v1", viewId: null, reads: 0 };
+			}
+			if (method === "qorpera_member_session_computer_open_check") {
+				const next = siteChecks.shift();
+				if (next instanceof Error) throw next;
+				return (
+					next ?? {
+						schema: "qorpera.member-session-computer-open-check/v1",
+						state: "ok",
+						url: "https://brooks-app--p0.qorpera.site/",
+						pass: "P".repeat(43),
+					}
+				);
 			}
 			if (method === "qorpera_member_machine_desktop_open_check") {
 				const next = openChecks.shift();
@@ -561,6 +575,7 @@ async function fixture(
 		memberReads,
 		pictureChecks,
 		openChecks,
+		siteChecks,
 		streamReleases,
 		clipboardClears,
 		homeSessions,
@@ -7351,6 +7366,79 @@ describe("a member's start of a desktop (20260930714000)", () => {
 			expect(run()).toBe(1);
 		},
 	);
+});
+
+describe("a member opens a session computer's site on its desktop (20260930961000)", () => {
+	const answer = (exitCode: number) => ({ exitCode, stdout: Buffer.alloc(0), stderrTail: Buffer.alloc(0) });
+	const start = () => ({ placementId: id(6), bootId: id(7), startId: id(40), openSite: true as const });
+	async function piped(reply: (given: LxdExecPipeRequest) => Promise<ReturnType<typeof answer>>) {
+		const f = await fixture();
+		const calls: LxdExecPipeRequest[] = [];
+		const pipe = vi.fn(async (_project: string, _name: string, given: LxdExecPipeRequest) => {
+			calls.push(given);
+			return reply(given);
+		});
+		Object.assign(f.client, { execInstancePipe: pipe });
+		return { f, pipe, calls };
+	}
+
+	it("starts first, asks SQL for the site and a pass, then opens it with the pass on stdin alone", async () => {
+		const { f, calls } = await piped(async (given) =>
+			answer(given.command.includes(COMPANY_MACHINE_MEMBER_START) ? 92 : 0),
+		);
+		expect(await f.host.memberStart(start(), f.signal)).toEqual({ outcome: "opened" });
+		expect(calls.map((call) => call.command)).toEqual([
+			companyMachineMemberStartCommand(id(7)),
+			companyMachineSiteOpenCommand(id(7)),
+		]);
+		expect(f.calls.find((call) => call.method === "qorpera_member_session_computer_open_check")?.args).toEqual({
+			p_start_id: id(40),
+			p_placement_id: id(6),
+			p_boot_id: id(7),
+		});
+		expect(JSON.parse(Buffer.from(calls[1]!.stdin as Uint8Array).toString("utf8"))).toEqual({
+			url: "https://brooks-app--p0.qorpera.site/",
+			pass: "P".repeat(43),
+			origin: "https://app.qorpera.com",
+		});
+		expect(JSON.stringify(calls.map((call) => call.command))).not.toContain("P".repeat(43));
+		expect(f.methods()).not.toContain("qorpera_member_machine_desktop_open_check");
+	});
+
+	it("maps SQL's refusals and the script's exits to the member's outcomes, and fails on a check of another shape", async () => {
+		for (const reason of ["SESSION_COMPUTER_GONE", "DESKTOP_MEMBER_IN_CONTROL", "SITE_UNAVAILABLE"]) {
+			const one = await piped(async () => answer(0));
+			one.f.siteChecks.push({ schema: "qorpera.member-session-computer-open-check/v1", state: "refused", reason });
+			expect(await one.f.host.memberStart(start(), one.f.signal)).toEqual({ refused: reason });
+			expect(one.calls).toHaveLength(1);
+		}
+		for (const [exitCode, outcome] of [
+			[0, { outcome: "opened" }],
+			[93, { refused: "SITE_UNREACHABLE" }],
+			[94, { refused: "DESKTOP_DID_NOT_OPEN" }],
+			[97, { refused: "MACHINE_BOOT_CHANGED" }],
+			[137, { refused: "DESKTOP_DID_NOT_OPEN" }],
+		] as const) {
+			const { f } = await piped(async (given) =>
+				answer(given.command.includes(COMPANY_MACHINE_MEMBER_START) ? 0 : exitCode),
+			);
+			expect(await f.host.memberStart(start(), f.signal), String(exitCode)).toEqual(outcome);
+		}
+		const odd = await piped(async () => answer(0));
+		odd.f.siteChecks.push({
+			schema: "qorpera.member-session-computer-open-check/v1",
+			state: "ok",
+			url: "x",
+			pass: "y",
+		});
+		await expect(odd.f.host.memberStart(start(), odd.f.signal)).rejects.toThrow("COMPANY_MACHINE_SITE_CHECK_INVALID");
+		expect(odd.calls).toHaveLength(1);
+		const never = await piped(async () => answer(0));
+		await expect(never.f.host.memberStart({ ...start(), open: "apps/brooks" }, never.f.signal)).rejects.toThrow(
+			"COMPANY_MACHINE_MEMBER_START_INVALID",
+		);
+		expect(never.pipe).not.toHaveBeenCalled();
+	});
 });
 
 describe("a member opens something on a desktop (20260930758000)", () => {

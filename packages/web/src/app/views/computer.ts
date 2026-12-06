@@ -192,6 +192,9 @@ export interface ComputerPanelOptions {
 	/** Open's "A file…": the company folder's own browser in its choose mode (company-folder-choose.ts), answering the
 	 * path of the file or folder the member picked, or null; without it, Open lists the apps alone. */
 	readonly chooseFile?: (signal: AbortSignal) => Promise<string | null>;
+	readonly key?: string;
+	readonly machines?: (signal: AbortSignal) => Promise<MemberAgentMachines>;
+	readonly startComputer?: (signal: AbortSignal) => Promise<MemberAgentComputerStart>;
 }
 
 /** The member's choice of something to open (20260930758000): which, on which computer, its generation, and whether a
@@ -617,6 +620,8 @@ export class ComputerPanel {
 	readonly #apps: () => readonly ComputerOpenApp[];
 	/** Open's "A file…" (the company folder's browser in choose mode); a pick there is one more choice. */
 	readonly #chooseFile: ((signal: AbortSignal) => Promise<string | null>) | undefined;
+	readonly #machines: ((signal: AbortSignal) => Promise<MemberAgentMachines>) | undefined;
+	readonly #startOne: ((signal: AbortSignal) => Promise<MemberAgentComputerStart>) | undefined;
 	/** The file dialog open now: the computer Open was pressed on, and what closes it (review r1 F1 of #1808). */
 	#fileDialog: { readonly machineId: string; readonly stop: AbortController } | undefined;
 	readonly #opener: HTMLButtonElement;
@@ -720,7 +725,9 @@ export class ComputerPanel {
 		options: ComputerPanelOptions = {},
 		open: ComputerOpen = {},
 	) {
-		this.agentId = agent.id;
+		this.agentId = options.key ?? agent.id;
+		this.#machines = options.machines;
+		this.#startOne = options.startComputer;
 		this.#name = agent.displayName;
 		this.#agent = agent;
 		this.#timeZone = options.timeZone ?? (() => undefined);
@@ -728,6 +735,7 @@ export class ComputerPanel {
 		this.#body = h("div", { class: "computer-panel-body" }, this.#scene.el, this.#loading);
 		this.#parentGone = () => parentSignal?.aborted === true;
 		this.#ledger = options.ledger ?? new DesktopHoldLedger(computer, parentSignal);
+		if (options.machines) this.#ledger.reader(this.agentId, options.machines);
 		const signal = AbortSignal.any([this.#stop.signal, ...(parentSignal ? [parentSignal] : [])]);
 		this.#apps = () => options.apps?.() ?? [];
 		this.#chooseFile = options.chooseFile;
@@ -1161,7 +1169,7 @@ export class ComputerPanel {
 				this.#listStale = false;
 				const read = ++this.#listReads;
 				try {
-					this.#listed = await computer.agentMachines(this.agentId, signal);
+					this.#listed = await (this.#machines?.(signal) ?? computer.agentMachines(this.agentId, signal));
 					this.#listedAt = Date.now();
 					this.#listedRead = read;
 					this.#failures = 0;
@@ -3005,7 +3013,7 @@ export class ComputerPanel {
 		this.#show("making");
 		let answer: MemberAgentComputerStart | undefined;
 		try {
-			answer = await computer.startAgentComputer(this.agentId, signal);
+			answer = await (this.#startOne?.(signal) ?? computer.startAgentComputer(this.agentId, signal));
 		} catch {
 			answer = undefined;
 		} finally {

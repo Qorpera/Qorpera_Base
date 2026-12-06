@@ -869,6 +869,44 @@ Undo: from a checkout of the previous release, `install-agent-exit.sh` with its 
 `systemctl restart qorpera-agent-exit-names.service qorpera-agent-plug.service qorpera-agent-exit-log.service`. The
 checker's unit and files stay, unused.
 
+## Our web edge (session computers, 20260930961000)
+
+`*.qorpera.site` resolves to our own public address, 93.164.62.162, which `internal4` refuses. A member's session
+computer (an app interface's "Try it on a desktop machine") opens the app's live site or track preview in the machine's
+browser, so agent road machines may reach our web edge, and nothing else of ours:
+
+- In the exit, `web_edge4` (93.164.62.162) on TCP 443 goes through the machine's company rules (`reach`: open, or
+  "only listed" with `*.qorpera.site` listed), before `internal4` refuses the address on any other port. UDP 443
+  (HTTP/3) stays refused; browsers fall back to TCP.
+- On the node, the `web_edge` chain (nat prerouting) rewrites that flow, as it arrives on `qx-up` from the exit, to the
+  edge's floating address on the office network, 192.168.1.250:443 (Caddy, `deploy/web-hosting`), so it never
+  depends on the router looping our public address back. Only a flow so rewritten passes the forward and input
+  checks to 192.168.1.250:443; on the node that holds the address it is delivered locally, on the other it is
+  masqueraded to the node's own address like any office client. The exit's own uplink still reaches nothing on the
+  office network, the edge's address included.
+- `deploy/web-hosting/nftables-edge.nft` no longer marks SYNs from `qx-up` untracked (its SYN proxy is for the
+  internet), so the rewrite can see them.
+
+The floating address is written in `qorpera-agent-exit-host.nft`; if `keepalived-ha.conf` moves it, change both.
+
+### Adding the web edge to a node that runs the exit
+
+On node 1 and node 2, as root, from a checkout of the release head with the reader's package built:
+
+```bash
+bash deploy/agent-exit/install-agent-exit.sh /tmp/agent-exit-rules
+systemctl reload qorpera-agent-exit.service
+install -m 0644 deploy/web-hosting/nftables-edge.nft /etc/qorpera-web/nftables-edge.nft
+nft -c -f /etc/qorpera-web/nftables-edge.nft && nft -f /etc/qorpera-web/nftables-edge.nft
+```
+
+Check: `X verify` prints `qorpera-agent-exit: healthy`; from a company machine on each node,
+`curl -sS -o /dev/null -w '%{http_code}\n' https://<a site's slug>.qorpera.site/` answers (200, 401 or 404), not a
+reset or a timeout. The web router must take `https://app.qorpera.com` as a member pass's Origin
+(`QORPERA_WEB_ORIGINS`, its default); the machine host sends that one.
+
+Undo: the previous release's `install-agent-exit.sh` and `nftables-edge.nft`, the same two reloads.
+
 ## Test
 
 `qorpera-agent-exit.test.mjs` checks the pins, the logger's parsers and pause decision, the logs' tender (a day sealed

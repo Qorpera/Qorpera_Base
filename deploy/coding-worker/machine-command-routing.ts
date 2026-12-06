@@ -132,7 +132,8 @@ interface MachineCommandRouterOptions {
 	memberActLocal?(authority: MemberMachineActAuthority, action: MachineScreenAction, signal: AbortSignal): Promise<CloudMemberMachineAct>;
 	/** A member's start of the desktop (20260930714000): begins it as the member (member-control.ts); absent when this
 	 * executor takes no member's requests. */
-	memberStartBegin?(token: string, start: { companyId: string; machineId: string; open?: string }, signal: AbortSignal): Promise<{ startId: string }>;
+	memberStartBegin?(token: string, start: { companyId: string; machineId: string; open?: string; session?: string },
+		signal: AbortSignal): Promise<{ startId: string }>;
 	/** A member's start on this node's machine; absent when the executor carries no machines. */
 	memberStartLocal?(authority: MemberMachineStartAuthority, signal: AbortSignal): Promise<CloudMemberMachineStart>;
 	/** A member's pointer pass (20260930744000): begun as the member (member-control.ts); absent when this executor takes
@@ -625,7 +626,8 @@ export class MachineCommandRouter {
 	async memberStart(request: CloudMemberMachineStartRequest, signal: AbortSignal): Promise<CloudMemberMachineStart> {
 		if (!this.#options.memberStartBegin) throw new Error("MACHINE_COMMAND_ROUTE_UNAVAILABLE");
 		const begun = await this.#options.memberStartBegin(request.token, { companyId: request.companyId,
-			machineId: request.machineId, ...(request.open === undefined ? {} : { open: request.open }) }, signal);
+			machineId: request.machineId, ...(request.open === undefined ? {} : { open: request.open }),
+			...(request.session === undefined ? {} : { session: request.session }) }, signal);
 		return this.#memberStartServe(begun.startId, signal, false);
 	}
 	/** A member's start another executor sent here (the peer listener): read again, and run on this node only. */
@@ -1144,7 +1146,8 @@ export function localMemberMachineStart(host: {
 }): (authority: MemberMachineStartAuthority, signal: AbortSignal) => Promise<CloudMemberMachineStart> {
 	return async (authority, signal) => {
 		const outcome = await host.memberStart({ placementId: authority.placementId, bootId: authority.bootId,
-			startId: authority.startId, ...(authority.open === undefined ? {} : { open: authority.open }) }, signal);
+			startId: authority.startId, ...(authority.open === undefined ? {} : { open: authority.open }),
+			...(authority.openSite ? { openSite: true } : {}) }, signal);
 		if ("refused" in outcome) {
 			if (isCloudMemberMachineStartRefusal(outcome.refused)) throw new CloudMemberMachineStartRefusal(outcome.refused);
 			throw new Error("MEMBER_MACHINE_START_FAILED");
