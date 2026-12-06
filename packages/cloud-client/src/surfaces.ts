@@ -153,6 +153,48 @@ export interface SurfacePreviewPassGrant {
 	readonly memberPass: string;
 }
 
+export type SurfaceOwnBrowserState = "open" | "building" | "failed" | "unavailable" | "off";
+
+export interface SurfaceOwnBrowserLink {
+	readonly state: SurfaceOwnBrowserState;
+	readonly target: "preview" | "live";
+	readonly url: string | null;
+	readonly previewId: string | null;
+	readonly expiresAt: string | null;
+}
+
+const OWN_BROWSER_STATES: readonly SurfaceOwnBrowserState[] = ["open", "building", "failed", "unavailable", "off"];
+
+function isOwnBrowserEnterUrl(url: string | null): boolean {
+	if (!url) return false;
+	try {
+		const parsed = new URL(url);
+		return (
+			parsed.protocol === "https:" && parsed.pathname === "/.qorpera/enter" && Boolean(parsed.searchParams.get("t"))
+		);
+	} catch {
+		return false;
+	}
+}
+
+function parseSurfaceOwnBrowserLink(data: unknown): SurfaceOwnBrowserLink {
+	const invalid = (): CloudSurfacesError =>
+		new CloudSurfacesError("Invalid qorpera_open_surface_in_own_browser payload");
+	if (!data || typeof data !== "object" || Array.isArray(data)) throw invalid();
+	const record = data as Record<string, unknown>;
+	const state = OWN_BROWSER_STATES.find((candidate) => candidate === record.state);
+	if (!state || (record.target !== "preview" && record.target !== "live")) throw invalid();
+	const url = typeof record.url === "string" ? record.url : null;
+	if (state === "open" && !isOwnBrowserEnterUrl(url)) throw invalid();
+	return {
+		state,
+		target: record.target,
+		url: state === "open" ? url : null,
+		previewId: typeof record.previewId === "string" && record.previewId ? record.previewId : null,
+		expiresAt: typeof record.expiresAt === "string" ? record.expiresAt : null,
+	};
+}
+
 function surfaceImageRows(
 	images: readonly SurfaceImageRef[],
 ): { objectSha256: string; bytes: number; mediaType: string }[] {
@@ -529,6 +571,18 @@ export class CloudSurfacesClient {
 			p_active_route: options.activeRoute ?? "/",
 		});
 		return parseSurfacePreviewCompositionState(data, "previewState");
+	}
+
+	async openSurfaceInOwnBrowser(
+		surfaceId: string,
+		options: { readonly sessionId?: string | null; readonly route?: string } = {},
+	): Promise<SurfaceOwnBrowserLink> {
+		const data = await this.#rpc("qorpera_open_surface_in_own_browser", {
+			p_surface_id: surfaceId,
+			p_session_id: options.sessionId ?? null,
+			p_route: options.route ?? "/",
+		});
+		return parseSurfaceOwnBrowserLink(data);
 	}
 
 	async shipSurfaceTrack(sessionId: string, publish = false): Promise<SurfaceSession> {

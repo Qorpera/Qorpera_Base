@@ -1997,6 +1997,35 @@ instead of per-preview `--p<8chars>` hosts on `site-serve`:
   and sends `private, max-age=31536000, immutable` only on non-HTML assets whose basename carries a mixed alphanumeric
   content hash (unhashed assets such as `assets/hero.png` receive `private, no-cache, no-transform` with `ETag`).
 
+### Opening a session's preview or the live site in a plain tab (20260930962000_surface_open_in_own_browser)
+
+`qorpera_open_surface_in_own_browser(surface, session = null, route = '/')`: any member of the surface's company
+(42501 otherwise, and for a session of another surface; P0002 "Surface not found"; 22023 "Route must be a path on the
+site" for a route that is not `/...`, starts `//`, holds a backslash or a control character, or is over 2048
+bytes in UTF-8 or 4096 characters percent-encoded). The session's track preview is its waiting changes, picked as `qorpera_select_surface_track_preview` picks
+them; the call finds or composes that preview itself (it does not change the member's selection) and keeps it 24 more
+hours. A session with no waiting change, a surface that is not a code surface, and `session = null` open the live site.
+Answers `{schema: "qorpera.surface-own-browser/v1", state, target: "preview" | "live", previewId, url, expiresAt}`:
+
+- `open` with `url`, `https://<host>/.qorpera/enter?t=<43 characters>&path=<route, percent-encoded>`: a one-time ticket
+  of 2 minutes, bound to the caller, the host and (for a preview) the preview's version; a member keeps the newest
+  20 of a site, apart from Look first's, which keep their own newest 20. A preview opens on
+  `<slug>--p<n>.<hosts_domain>`, `n` the session's place among the surface's sessions by start time, modulo 8, so two
+  sessions open side by side in tabs rarely share a slot; the live site on its primary verified custom domain while
+  custom domains are on, else on `<slug>.<hosts_domain>`. Open a blank tab within the click, set its `opener` to null,
+  then send it to `url`.
+- `building` (the preview is composing or building: ask again later) or `failed` (it failed or conflicts), with
+  `previewId`; no ticket.
+- `unavailable` (the surface has no site, or it was taken down) or `off` (own hosts are off); no ticket.
+
+`qorpera-web-router` answers `GET /.qorpera/enter?t=&path=` on preview-slot, own and custom-domain hosts (the `--next`
+host as before, which ignores `path`): it redeems the ticket with `qorpera_web_edge_redeem_ticket(host, ticket)`, which
+opens a ticket only on the host it names, for a member of the company, and a preview ticket only while its version is a
+ready surface preview. It sets an HttpOnly, Secure, `SameSite=Lax`, not partitioned `__Host-qorpera_site` cookie for 12
+hours, signed as the in-app door's (`preview:<slot>` and the version on a slot host, `site` on the live hosts), and
+sends `303` to `path`. A refused ticket answers 401 with the host's usual page; a `path` whose `Location` would be
+over 4096 characters answers 400 before the ticket is redeemed, so the ticket is not spent.
+
 ### Coding environment secrets (20260928549440_coding_environment_secrets)
 
 The environment variables of a coding session's commands (an npm token, a Sentry DSN). Each is a vault secret captured

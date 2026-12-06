@@ -82,6 +82,10 @@ export const SURFACES: Record<string, string> = {
 	"The built site does not fit within the limits of a site, so nothing was published.":
 		"Den byggede hjemmeside er større end det, en hjemmeside kan rumme, så intet blev udgivet.",
 	"The preview could not be opened.": "Forhåndsvisningen kunne ikke åbnes.",
+	"The preview is still being built. Try again in a moment.":
+		"Forhåndsvisningen er ved at blive bygget. Prøv igen om et øjeblik.",
+	"This site cannot be opened in your own browser right now.":
+		"Hjemmesiden kan ikke åbnes i din egen browser lige nu.",
 	"Reconnecting preview…": "Genopretter forhåndsvisning…",
 	"Preview appears here when a change is ready.": "Forhåndsvisningen vises her, når en ændring er klar.",
 	"Opening surface…": "Åbner surface…",

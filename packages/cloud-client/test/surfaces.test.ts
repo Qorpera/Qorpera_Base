@@ -555,3 +555,66 @@ describe("cloud-client surface change option groups", () => {
 		expect(artifact.revision).toBe(2);
 	});
 });
+
+describe("cloud-client surface own browser links", () => {
+	const surfaceId = "29600000-0000-4000-8000-000000000101";
+	const sessionId = "29600000-0000-4000-8000-000000000102";
+	const enterUrl = `https://atelier--p1.qorpera.site/.qorpera/enter?t=${"T".repeat(43)}&path=/shop%3Fid%3D3`;
+
+	function fixture(data: unknown) {
+		const rpc = vi.fn(async () => ({ data, error: null }));
+		return { rpc, client: new CloudSurfacesClient({ rpc } as unknown as SupabaseClient) };
+	}
+
+	it("asks for a session's preview link and returns it", async () => {
+		const { rpc, client } = fixture({
+			schema: "qorpera.surface-own-browser/v1",
+			state: "open",
+			target: "preview",
+			previewId: "29600000-0000-4000-8000-000000000103",
+			url: enterUrl,
+			expiresAt: "2026-12-06T00:10:00Z",
+		});
+		const link = await client.openSurfaceInOwnBrowser(surfaceId, { sessionId, route: "/shop?id=3" });
+		expect(rpc).toHaveBeenCalledWith("qorpera_open_surface_in_own_browser", {
+			p_surface_id: surfaceId,
+			p_session_id: sessionId,
+			p_route: "/shop?id=3",
+		});
+		expect(link).toEqual({
+			state: "open",
+			target: "preview",
+			url: enterUrl,
+			previewId: "29600000-0000-4000-8000-000000000103",
+			expiresAt: "2026-12-06T00:10:00Z",
+		});
+	});
+
+	it("asks for the live site with no session and the root route", async () => {
+		const { rpc, client } = fixture({ state: "building", target: "preview", previewId: "p", url: null });
+		const link = await client.openSurfaceInOwnBrowser(surfaceId);
+		expect(rpc).toHaveBeenCalledWith("qorpera_open_surface_in_own_browser", {
+			p_surface_id: surfaceId,
+			p_session_id: null,
+			p_route: "/",
+		});
+		expect(link).toEqual({ state: "building", target: "preview", url: null, previewId: "p", expiresAt: null });
+	});
+
+	it("refuses a payload whose open link is no enter link", async () => {
+		for (const payload of [
+			{ state: "open", target: "live", url: null },
+			{ state: "open", target: "live", url: "http://atelier.qorpera.site/.qorpera/enter?t=x" },
+			{ state: "open", target: "live", url: "https://atelier.qorpera.site/elsewhere?t=x" },
+			{ state: "open", target: "live", url: "https://atelier.qorpera.site/.qorpera/enter" },
+			{ state: "maybe", target: "live", url: null },
+			{ state: "off", target: "elsewhere", url: null },
+			[],
+		]) {
+			const { client } = fixture(payload);
+			await expect(client.openSurfaceInOwnBrowser(surfaceId)).rejects.toThrow(
+				"Invalid qorpera_open_surface_in_own_browser payload",
+			);
+		}
+	});
+});
