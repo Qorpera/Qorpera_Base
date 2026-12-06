@@ -8,8 +8,8 @@ import type { TreeEntry } from "./view-tree.ts";
 export const CHUNK_BYTES = 4 * 1024 * 1024;
 const MAX_CHUNKS = 64;
 const MAX_MANIFEST_BYTES = 32 * 1024;
+const UTF8_FATAL = new TextDecoder("utf-8", { fatal: true });
 
-/** The bytes on the storage server do not match what the core named. Never served. */
 export class ObjectIntegrityError extends Error {
 	constructor(message: string) {
 		super(message);
@@ -17,7 +17,6 @@ export class ObjectIntegrityError extends Error {
 	}
 }
 
-/** The storage server did not answer in time, or the object is missing. The machine may ask again. */
 export class ObjectUnavailableError extends Error {
 	constructor(message: string) {
 		super(message);
@@ -25,7 +24,6 @@ export class ObjectUnavailableError extends Error {
 	}
 }
 
-/** The object is not on the storage server at all: asking again will not find it. */
 export class ObjectMissingError extends ObjectUnavailableError {
 	constructor(message: string) {
 		super(message);
@@ -36,7 +34,6 @@ export class ObjectMissingError extends ObjectUnavailableError {
 interface Chunk {
 	readonly sha256: string;
 	readonly bytes: number;
-	/** Offset of the chunk's first byte in the file. */
 	readonly start: number;
 }
 
@@ -60,7 +57,7 @@ function digest(bytes: Uint8Array): string {
 function parseManifestRecord(text: Uint8Array, entry: TreeEntry): ParsedManifest {
 	let value: unknown;
 	try {
-		value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(text));
+		value = JSON.parse(UTF8_FATAL.decode(text));
 	} catch {
 		throw new ObjectIntegrityError("Manifest is not JSON");
 	}
@@ -97,7 +94,6 @@ function parseManifestRecord(text: Uint8Array, entry: TreeEntry): ParsedManifest
 			!Number.isSafeInteger(c.bytes) ||
 			(c.bytes as number) < 1 ||
 			(c.bytes as number) > CHUNK_BYTES ||
-			// v1 cut every chunk but the last at exactly 4 MiB.
 			(!v2 && index < (m.chunks as unknown[]).length - 1 && c.bytes !== CHUNK_BYTES)
 		)
 			throw new ObjectIntegrityError("Manifest chunk is invalid");
@@ -114,8 +110,6 @@ function parseManifestRecord(text: Uint8Array, entry: TreeEntry): ParsedManifest
 	};
 }
 
-/** Checks a manifest's text against the entry the core named it for, and works out where each chunk starts. Both
- * schemas are read: v2 (every folder-v2 writer) and v1 (fixtures, and files carried over from the old core). */
 export function parseManifest(text: Uint8Array, entry: TreeEntry): Manifest {
 	return parseManifestRecord(text, entry).manifest;
 }
@@ -214,19 +208,12 @@ class ByteCache {
 }
 
 export interface NasObjectsOptions {
-	/** The object gateway's store on the storage server's share, laid out `<profileId>/<sha256>`, e.g.
-	 * `/srv/qorpera/objects` (the store bound into the service's namespace; README "Reading the objects"). */
 	readonly root: string;
-	/** Memory for chunks and manifests. */
 	readonly cacheBytes: number;
-	/** Reads from the share at once; more wait in turn. */
 	readonly parallel?: number;
-	/** One object read's deadline. A hung NFS read keeps its slot until it returns. */
 	readonly timeoutMs?: number;
 }
 
-/** Reads company objects straight from the storage server's share, after the core named them. Every object is
- * checked against its hash before it is used or kept; nothing is ever written. */
 export class NasObjects {
 	readonly #root: string;
 	readonly #cache: ByteCache;
@@ -283,19 +270,24 @@ export class NasObjects {
 		this.#cache.set(key, copy);
 	}
 
-	/** `length` bytes of a file from `offset` (fewer at its end). */
-	async read(profileId: string, entry: TreeEntry, offset: number, length: number): Promise<Buffer> {
+	async read(
+		profileId: string,
+		entry: TreeEntry,
+		offset: number,
+		length: number,
+		priority: ReadPriority = "interactive",
+	): Promise<Buffer> {
 		if (entry.kind !== "file" || entry.manifestSha256 === undefined) throw new Error("Only files have bytes");
 		const end = Math.min(entry.bytes, offset + length);
 		if (offset >= end) return Buffer.alloc(0);
-		const manifest = await this.#manifest(profileId, entry);
+		const manifest = await this.#manifest(profileId, entry, priority);
 		const needed = manifest.chunks.filter((c) => c.start < end && c.start + c.bytes > offset);
 		if (needed.length === 1) {
 			const c = needed[0]!;
-			const bytes = await this.#object(profileId, c.sha256, c.bytes, c.bytes);
+			const bytes = await this.#object(profileId, c.sha256, c.bytes, c.bytes, priority);
 			return bytes.subarray(Math.max(0, offset - c.start), Math.min(c.bytes, end - c.start));
 		}
-		const parts = await Promise.all(needed.map((c) => this.#object(profileId, c.sha256, c.bytes, c.bytes)));
+		const parts = await Promise.all(needed.map((c) => this.#object(profileId, c.sha256, c.bytes, c.bytes, priority)));
 		return Buffer.concat(
 			parts.map((bytes, i) => {
 				const c = needed[i]!;
@@ -304,8 +296,6 @@ export class NasObjects {
 		);
 	}
 
-	/** `length` bytes from `offset` of a file given as its chunks (a view's pending bytes, F3 step 3: every chunk is on the
-	 * share, put under the view's own intents). */
 	async readChunks(
 		profileId: string,
 		chunks: readonly { readonly sha256: string; readonly bytes: number }[],
@@ -340,15 +330,14 @@ export class NasObjects {
 		return this.#object(profileId, sha256, bytes, bytes, priority);
 	}
 
-	/** The chunks of a live file's manifest, checked against its entry. */
 	async manifestChunks(profileId: string, entry: TreeEntry): Promise<{ sha256: string; bytes: number }[]> {
 		if (entry.kind !== "file" || entry.manifestSha256 === undefined) throw new Error("Only files have bytes");
 		const manifest = await this.#manifest(profileId, entry);
 		return manifest.chunks.map((c) => ({ sha256: c.sha256, bytes: c.bytes }));
 	}
 
-	async #manifest(profileId: string, entry: TreeEntry): Promise<Manifest> {
-		const raw = await this.#object(profileId, entry.manifestSha256!, MAX_MANIFEST_BYTES);
+	async #manifest(profileId: string, entry: TreeEntry, priority: ReadPriority = "interactive"): Promise<Manifest> {
+		const raw = await this.#object(profileId, entry.manifestSha256!, MAX_MANIFEST_BYTES, undefined, priority);
 		const cached = this.#manifests.get(raw);
 		if (cached) {
 			if (
@@ -407,8 +396,6 @@ export class NasObjects {
 			const code = (error as NodeJS.ErrnoException).code;
 			if (code === "ELOOP") throw new ObjectIntegrityError("Object is a link");
 			if (code === "ENOENT") {
-				// Missing only when the company's objects are there: with no profile folder at all (the store is not
-				// bound here, e.g. the drop-in is missing) nothing can be read now, and the page fails rather than look empty.
 				if (!(await this.#profileThere(profileId)))
 					throw new ObjectUnavailableError("The company's objects are not on the storage server now");
 				throw new ObjectMissingError("Object is not on the storage server");

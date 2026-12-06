@@ -4382,4 +4382,221 @@ describe("app relay overhaul: flow control, SSE, auth modes, custom domains, hea
 		assert.equal(drainRes.text, "drain:complete");
 		await drainPromise;
 	});
+
+	it("caches public sites under canonical null-token key, enforces admitPublic with random cookies, and protects other sites from cache eviction", async (t) => {
+		const publicSiteId = randomUUID();
+		const privateSiteId = randomUUID();
+		const privateToken = "p".repeat(32);
+		const pubClaim = `c${"p".repeat(42)}`;
+		const pubKey = `k${"p".repeat(42)}`;
+		const privClaim = `c${"q".repeat(42)}`;
+		const privKey = `k${"q".repeat(42)}`;
+		const sessionCalls = [];
+
+		const app = createServer((_req, res) => {
+			res.writeHead(200, { "content-type": "text/plain" });
+			res.end("ok");
+		});
+		const appPort = await listen(app);
+		const fetcher = async (url, init) => {
+			const body = JSON.parse(init.body);
+			if (url.endsWith("/qorpera_site_app_connect")) {
+				if (body.p_slug === "shop") {
+					return Response.json({
+						state: "ok",
+						siteId: publicSiteId,
+						port: appPort,
+						key: body.p_secret === pubClaim ? pubKey : null,
+						authMode: "public",
+					});
+				}
+				return Response.json({
+					state: "ok",
+					siteId: privateSiteId,
+					port: appPort,
+					key: body.p_secret === privClaim ? privKey : null,
+					authMode: "password",
+				});
+			}
+			if (url.endsWith("/qorpera_site_app_session")) {
+				sessionCalls.push(body);
+				if (body.p_slug === "shop") return Response.json({ state: "open", siteId: publicSiteId, authMode: "public" });
+				if (body.p_slug === "lab" && body.p_token === privateToken)
+					return Response.json({ state: "open", siteId: privateSiteId, authMode: "password" });
+				return Response.json({ state: "locked", authMode: "password" });
+			}
+			return Response.json({ state: "locked" });
+		};
+		const relay = createRelay({
+			api: "http://database.invalid",
+			...RELAY,
+			hostSuffix: SUFFIX,
+			fetch: fetcher,
+			maxSessionsKept: 2,
+			publicRateLimitBurst: 3,
+			publicRateLimitPerMinute: 3,
+			recheckMs: 0,
+			log: () => {},
+		});
+		const relayPort = await listen(relay);
+		const pubBridge = await startBridge(relayPort, HOST);
+		const privBridge = await startBridge(relayPort, LAB);
+		const pubChild = spawn(process.execPath, [CLIENT, "shop", String(appPort), pubClaim, SUFFIX], {
+			env: { ...process.env, QORPERA_APP_RELAY_ORIGIN: `ws://127.0.0.1:${pubBridge.port}` },
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		const privChild = spawn(process.execPath, [CLIENT, "lab", String(appPort), privClaim, SUFFIX], {
+			env: { ...process.env, QORPERA_APP_RELAY_ORIGIN: `ws://127.0.0.1:${privBridge.port}` },
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		t.after(async () => {
+			pubChild.kill("SIGKILL");
+			privChild.kill("SIGKILL");
+			await pubBridge.close();
+			await privBridge.close();
+			relay.closeAllConnections();
+			await new Promise((r) => relay.close(r));
+			app.closeAllConnections();
+			await new Promise((r) => app.close(r));
+		});
+		await until(() => relay.isConnected("shop") && relay.isConnected("lab"), "both clients connected", 5_000);
+
+		const priv1 = await httpGet(relayPort, LAB, "/one", { cookie: `${GATE_COOKIE}=${privateToken}` });
+		assert.equal(priv1.status, 200);
+		assert.equal(sessionCalls.length, 1);
+
+		const statuses = [];
+		for (let i = 0; i < 6; i++) {
+			const randomCookie = randomBytes(24).toString("base64url");
+			const res = await httpGet(relayPort, HOST, `/r${i}`, {
+				cookie: `${GATE_COOKIE}=${randomCookie}`,
+				"cf-connecting-ip": "203.0.113.55",
+			});
+			statuses.push(res.status);
+		}
+		assert.deepEqual(statuses.slice(0, 3), [200, 200, 200]);
+		assert.ok(statuses.slice(3).includes(429), `expected 429 rate limit, got ${JSON.stringify(statuses)}`);
+		const pubSessionCalls = sessionCalls.filter((c) => c.p_slug === "shop");
+		assert.equal(pubSessionCalls.length, 1);
+		assert.equal(pubSessionCalls[0].p_token, null);
+
+		const priv2 = await httpGet(relayPort, LAB, "/two", { cookie: `${GATE_COOKIE}=${privateToken}` });
+		assert.equal(priv2.status, 200);
+		assert.equal(
+			sessionCalls.filter((c) => c.p_slug === "lab").length,
+			1,
+		);
+	});
+
+	it("pauses WebSocketConnection drain immediately on backpressure across multi-frame bursts and pipelined head frames", async () => {
+		class FakeSocket extends EventEmitter {
+			writableLength = 0;
+			writableNeedDrain = false;
+			destroyed = false;
+			paused = false;
+			setNoDelay() {}
+			setTimeout() {}
+			setKeepAlive() {}
+			pause() {
+				this.paused = true;
+			}
+			resume() {
+				this.paused = false;
+			}
+			write() {
+				return true;
+			}
+			end() {
+				this.emit("close");
+			}
+			destroy() {
+				this.destroyed = true;
+				this.emit("close");
+			}
+		}
+		const f1 = encodeFrame(0x2, Buffer.from("one"), { mask: randomBytes(4) });
+		const f2 = encodeFrame(0x2, Buffer.from("two"), { mask: randomBytes(4) });
+		const f3 = encodeFrame(0x2, Buffer.from("three"), { mask: randomBytes(4) });
+
+		const sock = new FakeSocket();
+		sock.pause();
+		const received = [];
+		const ws = new WebSocketConnection(sock, Buffer.concat([f1, f2, f3]));
+		ws.onMessage = (msg) => {
+			received.push(msg.toString());
+			if (received.length === 1) ws.pause();
+		};
+		await sleep(10);
+		assert.deepEqual(received, ["one"]);
+		assert.equal(sock.paused, true);
+		ws.resume();
+		assert.deepEqual(received, ["one", "two", "three"]);
+		assert.equal(sock.paused, false);
+	});
+
+	it("keeps stream accounting active after res.end() until finish so server.drain() does not truncate slow readers", async (t) => {
+		const siteId = randomUUID();
+		const token = "d".repeat(32);
+		const claim = `c${"d".repeat(42)}`;
+		const key = `k${"d".repeat(42)}`;
+		const payload = randomBytes(512 * 1024);
+
+		const app = createServer((_req, res) => {
+			res.writeHead(200, { "content-type": "application/octet-stream", "content-length": String(payload.length) });
+			res.end(payload);
+		});
+		const appPort = await listen(app);
+		const fetcher = async (url, init) => {
+			const body = JSON.parse(init.body);
+			if (url.endsWith("/qorpera_site_app_connect"))
+				return Response.json({ state: "ok", siteId, port: appPort, key: body.p_secret === claim ? key : null });
+			if (url.endsWith("/qorpera_site_app_session"))
+				return Response.json(body.p_token === token ? { state: "open", siteId } : { state: "locked" });
+			return Response.json({ state: "locked" });
+		};
+		const relay = createRelay({
+			api: "http://database.invalid",
+			...RELAY,
+			hostSuffix: SUFFIX,
+			fetch: fetcher,
+			recheckMs: 0,
+			log: () => {},
+		});
+		const relayPort = await listen(relay);
+		const bridge = await startBridge(relayPort, HOST);
+		const child = spawn(process.execPath, [CLIENT, "shop", String(appPort), claim, SUFFIX], {
+			env: { ...process.env, QORPERA_APP_RELAY_ORIGIN: `ws://127.0.0.1:${bridge.port}` },
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		t.after(async () => {
+			child.kill("SIGKILL");
+			await bridge.close();
+			relay.closeAllConnections();
+			await new Promise((r) => relay.close(r));
+			app.closeAllConnections();
+			await new Promise((r) => app.close(r));
+		});
+		await until(() => relay.isConnected("shop"), "drain slow-reader client connected", 5_000);
+
+		const clientSock = connect(relayPort, "127.0.0.1");
+		clientSock.pause();
+		clientSock.write(
+			`GET /big-flush HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Forwarded-Host: ${HOST}\r\nCookie: ${GATE_COOKIE}=${token}\r\nConnection: close\r\n\r\n`,
+		);
+		await sleep(120);
+		const drainPromise = relay.drain(5_000);
+		await sleep(50);
+		const receivedChunks = [];
+		clientSock.on("data", (chunk) => receivedChunks.push(chunk));
+		const closed = new Promise((resolve) => clientSock.once("end", resolve));
+		clientSock.resume();
+		await closed;
+		await drainPromise;
+		const raw = Buffer.concat(receivedChunks);
+		const splitAt = raw.indexOf("\r\n\r\n");
+		assert.ok(splitAt > 0);
+		const body = raw.subarray(splitAt + 4);
+		assert.equal(body.length, payload.length);
+		assert.equal(sha(body), sha(payload));
+	});
 });

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { isRecord } from "@qorpera/contracts";
+import { isRecord, SHA256_HEX_PATTERN as SHA256 } from "@qorpera/contracts";
+import { withAbortScopes } from "./abort-scope.ts";
 import { ObjectDependencyError } from "./dependency.ts";
 import type { MemberCompanyAuthority, MemberCompanyPublisherRpc } from "./member-company-authority.ts";
 import { UUID } from "./native-objects.ts";
@@ -11,22 +12,13 @@ import {
 } from "./object-store.ts";
 import type { ObjectGatewayReplication } from "./replication.ts";
 
-/*
- * The folder core's platform writes for the gateway's own workers (core §3 "Who calls it"): the vault's
- * connection-file writer (P22b, connection-files.ts) and company creation (F2's P14b). A worker claims its work with
- * a lease from its own SQL function and finishes it there; between the two it uses this: stage a file's bytes as the
- * platform (an upload intent for its version-2 manifest, the objects the catalog lacks put into this gateway's store
- * and confirmed, then the seal into the file's reference), read a folder file back from the store, and commit as the
- * platform. Each call goes to the database with the service key; nothing here holds a lease or a lock.
- */
-
 export const PLATFORM_ACTOR: { readonly kind: "platform" } = Object.freeze({ kind: "platform" });
-const SHA256 = /^[0-9a-f]{64}$/;
-/** A chunk and the manifest's bound (C1D §2): 64 chunks of 4 MiB. */
 const CHUNK_BYTES = 4 * 1024 * 1024;
 const MAX_CHUNKS = 64;
 const MAX_MANIFEST_BYTES = 32 * 1024;
 export const PLATFORM_STAGE_CONCURRENCY = 4;
+export const PLATFORM_CLAIM_CALL_MS = 15_000;
+const REASON_CODE = /^[a-z][a-z0-9_]{0,63}$/;
 
 export async function mapBounded<T, R>(
 	items: readonly T[],
@@ -104,7 +96,6 @@ export async function mapBounded<T, R>(
 	return results;
 }
 
-/** Why a platform write could not be done as asked: a code a worker's finish keeps, never a message. */
 export class PlatformFolderProblem extends Error {
 	readonly code: string;
 	constructor(code: string) {
@@ -118,7 +109,82 @@ export const platformFolderProblem = (code: string): never => {
 	throw new PlatformFolderProblem(code);
 };
 
-/** A worker's problem code for any failure: its own, the database's lock conflict or outage, or a refusal. */
+export function commitReasonCode(reason: string): string {
+	return REASON_CODE.test(reason) ? reason : "refused";
+}
+
+export function validatePlatformWorkerLease(
+	label: string,
+	workerId: string,
+	leaseSeconds: number | undefined,
+	defaultLeaseSeconds: number,
+): number {
+	if (!UUID.test(workerId)) throw new Error(`${label} identity is invalid`);
+	const resolved = leaseSeconds ?? defaultLeaseSeconds;
+	if (!Number.isSafeInteger(resolved) || resolved < 30 || resolved > 900) throw new Error(`${label} lease is invalid`);
+	return resolved;
+}
+
+export function platformClaimCall(
+	authority: Pick<MemberCompanyAuthority, "publisher">,
+	method: MemberCompanyPublisherRpc,
+	args: Record<string, unknown>,
+	timeoutMs = PLATFORM_CLAIM_CALL_MS,
+): Promise<unknown> {
+	return withAbortScopes([], (callSignal) => authority.publisher(method, args, callSignal), timeoutMs);
+}
+
+export async function finishPlatformClaim(
+	authority: Pick<MemberCompanyAuthority, "publisher">,
+	method: MemberCompanyPublisherRpc,
+	args: Record<string, unknown>,
+	expectedSchema: string,
+): Promise<void> {
+	const answer = (await platformClaimCall(authority, method, args)) as {
+		schema?: unknown;
+		finished?: unknown;
+	} | null;
+	if (answer?.schema !== expectedSchema || typeof answer.finished !== "boolean") {
+		platformFolderProblem("finish_invalid");
+	}
+}
+
+export async function runPlatformClaimOnce<TClaim>(options: {
+	readonly authority: Pick<MemberCompanyAuthority, "publisher">;
+	readonly workerId: string;
+	readonly leaseSeconds: number;
+	readonly claimMethod: MemberCompanyPublisherRpc;
+	readonly parseClaim: (answer: unknown) => TClaim | null;
+	readonly onInvalidClaim?: (answer: unknown, code: string) => Promise<void>;
+	readonly execute: (claim: TClaim, signal: AbortSignal) => Promise<string | null | undefined>;
+	readonly finish: (claim: TClaim, code: string | null) => Promise<void>;
+	readonly signal: AbortSignal;
+}): Promise<boolean> {
+	// WHY: Give claim RPC its own timeout scope so an expiring drain budget cannot orphan a claim the database already committed.
+	const answer = await platformClaimCall(options.authority, options.claimMethod, {
+		p_worker: options.workerId,
+		p_lease_seconds: options.leaseSeconds,
+	});
+	let claim: TClaim | null;
+	try {
+		claim = options.parseClaim(answer);
+	} catch (error) {
+		if (error instanceof PlatformFolderProblem && options.onInvalidClaim) {
+			await options.onInvalidClaim(answer, error.code);
+		}
+		throw error;
+	}
+	if (!claim) return false;
+	let code: string | null = null;
+	try {
+		code = (await options.execute(claim, options.signal)) ?? null;
+	} catch (error) {
+		code = platformFolderProblemCode(error);
+	}
+	await options.finish(claim, code);
+	return true;
+}
+
 export function platformFolderProblemCode(error: unknown): string {
 	return error instanceof PlatformFolderProblem
 		? error.code
@@ -131,8 +197,6 @@ export function platformFolderProblemCode(error: unknown): string {
 			: "writer_failed";
 }
 
-/** Runs `claimOne` until it reports that nothing is due, `max` were handled or `signal` ended (no new claim is taken
- * then); returns how many were handled. */
 export async function drainPlatformClaims(
 	max: number,
 	claimOne: () => Promise<boolean>,
@@ -143,7 +207,6 @@ export async function drainPlatformClaims(
 	return handled;
 }
 
-/** A staged file, as a commit unit's `file` names it. */
 export interface PlatformFileReference {
 	readonly manifestSha256: string;
 	readonly fileSha256: string;
@@ -170,8 +233,55 @@ export type PlatformFolderRpc = Extract<
 	| "qorpera_folder_commit"
 >;
 
-/** The hex SHA-256 of content the writer stages or reads. */
 export const contentHash = (bytes: Uint8Array | string): string => createHash("sha256").update(bytes).digest("hex");
+
+function parseManifestBytes(manifestBytes: Uint8Array): PlatformFileManifest {
+	let manifest: {
+		schema?: unknown;
+		fileSha256?: unknown;
+		bytes?: unknown;
+		mediaType?: unknown;
+		executable?: unknown;
+		chunks?: unknown;
+	} | null;
+	try {
+		manifest = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(manifestBytes));
+	} catch {
+		return platformFolderProblem("file_unreadable");
+	}
+	if (!manifest || typeof manifest !== "object") return platformFolderProblem("file_unreadable");
+	const { fileSha256, bytes, mediaType, executable, chunks } = manifest;
+	if (
+		manifest.schema !== "qorpera.cloud-file-manifest/v2" ||
+		typeof fileSha256 !== "string" ||
+		!SHA256.test(fileSha256) ||
+		typeof bytes !== "number" ||
+		!Number.isSafeInteger(bytes) ||
+		bytes < 0 ||
+		typeof mediaType !== "string" ||
+		typeof executable !== "boolean" ||
+		!Array.isArray(chunks) ||
+		chunks.length > MAX_CHUNKS
+	)
+		return platformFolderProblem("file_unreadable");
+	const parts: { sha256: string; bytes: number }[] = [];
+	let declared = 0;
+	for (const chunk of chunks as { sha256?: unknown; bytes?: unknown }[]) {
+		if (
+			typeof chunk?.sha256 !== "string" ||
+			!SHA256.test(chunk.sha256) ||
+			typeof chunk.bytes !== "number" ||
+			!Number.isSafeInteger(chunk.bytes) ||
+			chunk.bytes < 1 ||
+			chunk.bytes > CHUNK_BYTES
+		)
+			return platformFolderProblem("file_unreadable");
+		declared += chunk.bytes;
+		parts.push({ sha256: chunk.sha256, bytes: chunk.bytes });
+	}
+	if (declared !== bytes) platformFolderProblem("file_unreadable");
+	return { fileSha256, bytes, mediaType, executable, chunks: parts };
+}
 
 function canonicalSingleChunkManifestSha256(file: {
 	readonly fileSha256: string;
@@ -199,7 +309,6 @@ export function closedFolderRecord(value: unknown, keys: readonly string[], code
 	return value;
 }
 
-/** A one-unit commit's outcome (`qorpera.folder-commit/v1`): `saved`, or the outcome and its reason. */
 export function commitUnitOutcome(value: unknown): { readonly outcome: string; readonly reason: string | null } {
 	const units = (value as { schema?: unknown; units?: unknown } | null)?.units;
 	if (
@@ -230,18 +339,13 @@ function sealedFile(value: unknown): PlatformFileReference {
 	return file as unknown as PlatformFileReference;
 }
 
-/** Who stages and commits: the platform, or a member whose own actor the database answered for their token
- * (`qorpera_member_folder_writer`, the member commit route, folder core C4 P34a). */
 export type FolderWriterActor = { readonly kind: "platform" } | { readonly kind: "member"; readonly userId: string };
 
 export interface PlatformFolderWriterOptions {
 	readonly authority: Pick<MemberCompanyAuthority, "publisher">;
-	/** The platform when left out. */
 	readonly actor?: FolderWriterActor;
 	readonly store: Pick<FileSystemObjectStore, "get">;
 	readonly replication: Pick<ObjectGatewayReplication, "uploadWithAuthority">;
-	/** Where an object this gateway's store lacks (or cannot reach for a moment) is read instead: its Storage copy, as
-	 * the gateway's other readers fall back to it. */
 	readonly readFallback?: (profileId: string, sha256: string) => Promise<Uint8Array>;
 }
 
@@ -254,7 +358,6 @@ export class PlatformFolderWriter {
 		this.#actor = options.actor ?? PLATFORM_ACTOR;
 	}
 
-	/** Stages `bytes` as the writer's actor in one folder-v2 environment and returns the file's reference for a commit. */
 	async stage(
 		environmentId: string,
 		bytes: Uint8Array,
@@ -294,7 +397,6 @@ export class PlatformFolderWriter {
 			}
 			fileSha256 = whole ? whole.digest("hex") : (chunks[0]?.sha256 ?? contentHash(bytes));
 		}
-		// The canonical version-2 manifest: keys in this order, no spaces, so the same file gives the same manifest.
 		const manifestText = JSON.stringify({
 			schema: "qorpera.cloud-file-manifest/v2",
 			fileSha256,
@@ -373,7 +475,6 @@ export class PlatformFolderWriter {
 		};
 		await putAll([...objects.keys()].filter((hash) => !present.has(hash)));
 		let sealed = await this.#seal(environmentId, intentId, signal);
-		// An object the catalog lost meanwhile is put once more.
 		if (sealed.state === "incomplete") {
 			await putAll(sealed.missing);
 			sealed = await this.#seal(environmentId, intentId, signal);
@@ -390,10 +491,6 @@ export class PlatformFolderWriter {
 		return file;
 	}
 
-	/** A folder file's bytes, read from this gateway's store by its manifest, at most `maxBytes`. The reference and the
-	 * manifest may come from a caller, so no object is fetched before its size is known to fit: the manifest's within
-	 * its bound, and each chunk's the one the manifest gives it (the core's chunk rules), all of them summing to the
-	 * file's bytes. */
 	async read(
 		environmentId: string,
 		file: {
@@ -410,44 +507,17 @@ export class PlatformFolderWriter {
 		// WHY: canonical manifest hash proves chunks === [{ sha256: fileSha256, bytes }] without a manifest download round trip.
 		if (canonicalSingleChunkManifestSha256(file) === file.manifestSha256) {
 			const bytes = await this.#object(environmentId, file.fileSha256, file.bytes, signal);
-			if (bytes.byteLength !== file.bytes || contentHash(bytes) !== file.fileSha256)
-				platformFolderProblem("file_unreadable");
+			if (bytes.byteLength !== file.bytes) platformFolderProblem("file_unreadable");
 			return bytes;
 		}
 		const manifestBytes = await this.#object(environmentId, file.manifestSha256, MAX_MANIFEST_BYTES, signal);
-		let manifest: { schema?: unknown; fileSha256?: unknown; bytes?: unknown; chunks?: unknown };
-		try {
-			manifest = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(manifestBytes));
-		} catch {
-			return platformFolderProblem("file_unreadable");
-		}
-		if (
-			manifest.schema !== "qorpera.cloud-file-manifest/v2" ||
-			manifest.fileSha256 !== file.fileSha256 ||
-			manifest.bytes !== file.bytes ||
-			!Array.isArray(manifest.chunks) ||
-			manifest.chunks.length > MAX_CHUNKS
-		)
+		const manifest = parseManifestBytes(manifestBytes);
+		if (manifest.fileSha256 !== file.fileSha256 || manifest.bytes !== file.bytes)
 			platformFolderProblem("file_unreadable");
-		const chunks = manifest.chunks as { sha256?: unknown; bytes?: unknown }[];
-		let declared = 0;
-		for (const chunk of chunks) {
-			if (
-				typeof chunk?.sha256 !== "string" ||
-				!SHA256.test(chunk.sha256) ||
-				!Number.isSafeInteger(chunk.bytes) ||
-				(chunk.bytes as number) < 1 ||
-				(chunk.bytes as number) > CHUNK_BYTES
-			)
-				platformFolderProblem("file_unreadable");
-			declared += chunk.bytes as number;
-		}
-		if (declared !== file.bytes) platformFolderProblem("file_unreadable");
 		const parts = await mapBounded(
-			chunks,
+			manifest.chunks,
 			PLATFORM_STAGE_CONCURRENCY,
-			(chunk, _index, stepSignal) =>
-				this.#object(environmentId, chunk.sha256 as string, chunk.bytes as number, stepSignal),
+			(chunk, _index, stepSignal) => this.#object(environmentId, chunk.sha256, chunk.bytes, stepSignal),
 			signal,
 		);
 		const bytes = Buffer.concat(parts);
@@ -458,52 +528,9 @@ export class PlatformFolderWriter {
 
 	async manifest(environmentId: string, manifestSha256: string, signal: AbortSignal): Promise<PlatformFileManifest> {
 		const manifestBytes = await this.#object(environmentId, manifestSha256, MAX_MANIFEST_BYTES, signal);
-		let manifest: {
-			schema?: unknown;
-			fileSha256?: unknown;
-			bytes?: unknown;
-			mediaType?: unknown;
-			executable?: unknown;
-			chunks?: unknown;
-		} | null;
-		try {
-			manifest = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(manifestBytes));
-		} catch {
-			return platformFolderProblem("file_unreadable");
-		}
-		if (!manifest || typeof manifest !== "object") return platformFolderProblem("file_unreadable");
-		const { fileSha256, bytes, mediaType, executable, chunks } = manifest;
-		if (
-			manifest.schema !== "qorpera.cloud-file-manifest/v2" ||
-			typeof fileSha256 !== "string" ||
-			!SHA256.test(fileSha256) ||
-			typeof bytes !== "number" ||
-			!Number.isSafeInteger(bytes) ||
-			bytes < 0 ||
-			typeof mediaType !== "string" ||
-			typeof executable !== "boolean" ||
-			!Array.isArray(chunks) ||
-			chunks.length > MAX_CHUNKS
-		)
-			return platformFolderProblem("file_unreadable");
-		const parts: { sha256: string; bytes: number }[] = [];
-		for (const chunk of chunks as { sha256?: unknown; bytes?: unknown }[]) {
-			if (
-				typeof chunk?.sha256 !== "string" ||
-				!SHA256.test(chunk.sha256) ||
-				typeof chunk.bytes !== "number" ||
-				!Number.isSafeInteger(chunk.bytes) ||
-				chunk.bytes < 1 ||
-				chunk.bytes > CHUNK_BYTES
-			)
-				return platformFolderProblem("file_unreadable");
-			parts.push({ sha256: chunk.sha256, bytes: chunk.bytes });
-		}
-		if (parts.reduce((sum, part) => sum + part.bytes, 0) !== bytes) platformFolderProblem("file_unreadable");
-		return { fileSha256, bytes, mediaType, executable, chunks: parts };
+		return parseManifestBytes(manifestBytes);
 	}
 
-	/** Commits `units` as the writer's actor under `operationKey`; the answer is the commit's (`qorpera.folder-commit/v1`). */
 	commit(
 		environmentId: string,
 		operationKey: string,
@@ -517,7 +544,6 @@ export class PlatformFolderWriter {
 		);
 	}
 
-	/** An object the actor may read, fetched only if the catalog's size for it is at most `maxBytes`. */
 	async #object(environmentId: string, hash: string, maxBytes: number, signal: AbortSignal): Promise<Uint8Array> {
 		const answer = (await this.#rpc(
 			"qorpera_folder_authorize_object_download",
@@ -533,8 +559,10 @@ export class PlatformFolderWriter {
 		)
 			return platformFolderProblem("file_unreadable");
 		let bytes: Uint8Array;
+		let fromStore = false;
 		try {
 			bytes = await this.#options.store.get(answer.profileId, hash, answer.bytes as number);
+			fromStore = true;
 		} catch (error) {
 			const missing =
 				error instanceof Error &&
@@ -543,11 +571,12 @@ export class PlatformFolderWriter {
 			try {
 				bytes = await this.#options.readFallback(answer.profileId, hash);
 			} catch (fallback) {
-				// A busy NAS lane and no Storage copy yet is the lane's outage, as the folder route answers it.
 				throw error instanceof ObjectDependencyError && error.unavailable ? error : fallback;
 			}
 		}
-		if (bytes.byteLength !== answer.bytes || contentHash(bytes) !== hash) platformFolderProblem("file_unreadable");
+		// WHY: FileSystemObjectStore.get already verifies exact length and SHA-256; only readFallback bytes require hashing here.
+		if (bytes.byteLength !== answer.bytes || (!fromStore && contentHash(bytes) !== hash))
+			platformFolderProblem("file_unreadable");
 		return bytes;
 	}
 

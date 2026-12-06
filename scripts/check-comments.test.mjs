@@ -145,16 +145,16 @@ test("Rust: lifetimes, characters and raw strings do not start or hide comments"
 	assert.deepEqual(problems("lib.rs", source), ["plain", "plain", "plain", null]);
 });
 
-test("shell: whole-line comments, without the interpreter line or text handed to a command", () => {
+test("shell: whole-line and inline comments, without the interpreter line or text handed to a command", () => {
 	const shell = [
 		"#!/bin/sh",
 		"# shellcheck disable=SC2086",
-		"set -eu  # trailing notes are not read",
+		"set -eu  # trailing note",
 		"cat <<'EOF' > /etc/thing.conf",
 		"# a line of the written file",
 		"EOF",
 		"\t# after the text",
-		"echo ${#name} \"it's fine\" # one quote mark in a trailing note: it's ignored",
+		"echo ${#name} \"it's fine\" # one quote mark in a trailing note: it's read",
 		"python3 -c '",
 		"# a line of the program handed over",
 		"print(1)'",
@@ -170,19 +170,23 @@ test("shell: whole-line comments, without the interpreter line or text handed to
 		"\t# a line of the piped text",
 		"\tEND",
 		"# after the piped text",
+		'foo="bar#not-a-comment"  # WHY: inline reason passes',
 	].join("\n");
 	assert.deepEqual(texts("run.sh", shell), [
 		"shellcheck disable=SC2086",
+		"trailing note",
 		"after the text",
+		"one quote mark in a trailing note: it's read",
 		"back in the script",
 		"after two angle marks inside quotes",
 		"after a shift and a here-string",
 		"after the piped text",
+		"WHY: inline reason passes",
 	]);
-	assert.deepEqual(problems("run.sh", shell), [null, "plain", "plain", "plain", "plain", "plain"]);
+	assert.deepEqual(problems("run.sh", shell), [null, "plain", "plain", "plain", "plain", "plain", "plain", "plain", null]);
 });
 
-test("Python: whole-line comments, without the interpreter line or lines inside long strings", () => {
+test("Python: whole-line and inline comments, strings with triple quotes and escapes do not blind the checker", () => {
 	const python = [
 		"#!/usr/bin/env python3",
 		"# -*- coding: utf-8 -*-",
@@ -191,11 +195,26 @@ test("Python: whole-line comments, without the interpreter line or lines inside 
 		"# a heading in the help text",
 		'"""',
 		"    # note",
-		"x = '''one line''' # trailing notes are not read",
+		"x = '''one line''' # trailing note",
+		's = \'"""\'',
+		"# visible after triple-quote inside single quotes",
+		't = "escaped \\" quote # still in string"  # after escaped string',
+		'u = r"raw\\"#not-comment"  # noqa: E501',
+		'# comment with """ does not start a docstring',
+		"y = 1",
 		"# last",
 	].join("\n");
-	assert.deepEqual(texts("tool.py", python), ["-*- coding: utf-8 -*-", "note", "last"]);
-	assert.deepEqual(problems("tool.py", python), [null, "plain", "plain"]);
+	assert.deepEqual(texts("tool.py", python), [
+		"-*- coding: utf-8 -*-",
+		"note",
+		"trailing note",
+		"visible after triple-quote inside single quotes",
+		"after escaped string",
+		"noqa: E501",
+		'comment with """ does not start a docstring',
+		"last",
+	]);
+	assert.deepEqual(problems("tool.py", python), [null, "plain", "plain", "plain", "plain", null, "plain", "plain"]);
 });
 
 test("generated and vendored files, and other file kinds, are left alone", () => {

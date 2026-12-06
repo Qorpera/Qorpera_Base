@@ -4,24 +4,6 @@ import type { MemberCompanyAuthority } from "./member-company-authority.ts";
 import { memberFolderWriter } from "./member-folder-commits.ts";
 import { UUID } from "./native-objects.ts";
 
-/*
- * A member's erase of one message (summary trees M3c; deploy/first-node/RUNTIME-AGENT-MEMORY-TREE.md §10, migration
- * 20260930441000). An owner or admin asks to erase one message, question, answer or authorization of a room's
- * conversation, and reads where the erase stands; the eraser (memory-message-eraser.ts) carries it out.
- * - `POST …/<environmentId>/<sessionId>/<eventId>`, with no body: the writer check
- *   (`qorpera_member_folder_writer`, with the member's token) names the member, and the request
- *   (`qorpera_memory_message_erase_request`, with the service key) records the erase for that member, or answers the
- *   one already asked for the event.
- * - `GET …/<environmentId>/<eraseId>`: where the erase stands (`qorpera_memory_message_erase_status`), the member
- *   named the same way.
- * Both answer the erase (`qorpera.memory-message-erase/v1`) as the database gave it, with the copies it leaves
- * (`copies`, migration 20260930470000): files at other paths, in any environment of the company, that hold the
- * message's memory, each `{environmentId, path, live}`, which the member erases there by their paths. The database's
- * refusals keep their statuses: 42501 (not a member, or not an owner or admin asking) is 403, P0002 (no such
- * conversation, message or erase, or one a member who is no owner or admin reads) 404, 22023 400, and 55000 (a paused
- * company) 423.
- */
-
 const ROUTE = /^\/v1\/member-message-erases\/([0-9a-f-]{36})\/([0-9a-f-]{36})(?:\/([0-9a-f-]{36}))?$/;
 const KEYS = ["schema", "eraseId", "state", "sessionId", "eventId", "blocks", "runsPending", "copies"] as const;
 const STATES = new Set(["pending", "open", "rewritten", "requested", "done", "refused"]);
@@ -30,10 +12,6 @@ export interface MemberMessageEraseOptions {
 	readonly authority: Pick<MemberCompanyAuthority, "member" | "publisher">;
 }
 
-/**
- * A copy the erase leaves: its environment and path, and whether the path is in that folder now (else only its history
- * holds it).
- */
 function copy(value: unknown): boolean {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
 	const { environmentId, path, live, ...rest } = value as Record<string, unknown>;
@@ -47,7 +25,6 @@ function copy(value: unknown): boolean {
 	);
 }
 
-/** The database's answer: one erase, with the ids the route asked for in `expected`; 503 otherwise. */
 function erase(value: unknown, expected: Record<string, string>): Record<string, unknown> {
 	if (!value || typeof value !== "object" || Array.isArray(value)) throw new ObjectDependencyError(503);
 	const item = value as Record<string, unknown>;
@@ -75,7 +52,6 @@ function erase(value: unknown, expected: Record<string, string>): Record<string,
 	return item;
 }
 
-/** The member is the one the database names for the token; a request's body or headers never name them. */
 export async function serveMemberMessageErase(
 	request: IncomingMessage,
 	response: ServerResponse,
@@ -93,6 +69,10 @@ export async function serveMemberMessageErase(
 		throw new ObjectDependencyError(400);
 	const token = header.slice(7);
 	const controller = new AbortController();
+	const disconnected = () => {
+		if (!response.writableFinished) controller.abort(new ObjectDependencyError(503));
+	};
+	response.once("close", disconnected);
 	const timer = setTimeout(() => controller.abort(new ObjectDependencyError(503)), 30_000);
 	const signal = controller.signal;
 	try {
@@ -127,5 +107,6 @@ export async function serveMemberMessageErase(
 		response.end(JSON.stringify(answer));
 	} finally {
 		clearTimeout(timer);
+		response.off("close", disconnected);
 	}
 }

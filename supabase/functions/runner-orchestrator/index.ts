@@ -1,5 +1,5 @@
-import { DEFAULT_RPC_TIMEOUT_MS, jsonResponse, preferredServiceKey, sha256Hex as sha256, withAbortSignal } from "../_shared/http-guards.ts";
-import { createPostgrestClient, type PostgrestClient } from "../_shared/postgrest-rpc.ts";
+import { DEFAULT_RPC_TIMEOUT_MS, jsonResponse, preferredServiceKey, sha256HexSync, withAbortSignal } from "../_shared/http-guards.ts";
+import { getCachedPostgrestClient } from "../_shared/postgrest-rpc.ts";
 import {
 	FOLDER_DRAINS,
 	orchestratorAuthFailure,
@@ -8,16 +8,6 @@ import {
 	runnerOrchestratorRpcStatus,
 	type RunnerOrchestratorRequest,
 } from "./runner-orchestrator.ts";
-
-let cachedClient: { readonly key: string; readonly client: PostgrestClient } | undefined;
-
-function getClient(supabaseUrl: string, serviceKey: string): PostgrestClient {
-	const key = `${supabaseUrl}\0${serviceKey}`;
-	if (cachedClient?.key === key) return cachedClient.client;
-	const client = createPostgrestClient(supabaseUrl, serviceKey, { timeoutMs: DEFAULT_RPC_TIMEOUT_MS });
-	cachedClient = { key, client };
-	return client;
-}
 
 Deno.serve(async (request) => {
 	if (request.method !== "POST") return jsonResponse({ error: "Method not allowed" }, 405);
@@ -32,8 +22,8 @@ Deno.serve(async (request) => {
 	} catch {
 		return jsonResponse({ error: "Invalid orchestrator request" }, 400);
 	}
-	const client = getClient(supabaseUrl, serviceKey);
-	const tokenSha256 = await sha256(token);
+	const client = getCachedPostgrestClient(supabaseUrl, serviceKey, { timeoutMs: DEFAULT_RPC_TIMEOUT_MS });
+	const tokenSha256 = sha256HexSync(token);
 	try {
 		let rpc: string;
 		let args: Record<string, unknown>;

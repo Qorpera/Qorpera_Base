@@ -4,6 +4,7 @@ import { programUploadPath } from "@qorpera/cloud-client/app-program";
 import { parseCloudMemberFolderRead } from "@qorpera/cloud-client/cloud-member-folder";
 import { parseCloudCompanyPath } from "@qorpera/cloud-client/company-path-schema";
 import { appMediaType } from "@qorpera/cloud-client/interface-apps";
+import { SHA256_HEX_PATTERN as SHA256 } from "@qorpera/contracts";
 import { drainBoundedIncomingBody, ObjectDependencyError, readBoundedIncomingBody } from "./dependency.ts";
 import type { MemberCompanyAuthority, MemberCompanyPublisherRpc } from "./member-company-authority.ts";
 import { memberFolderWriter } from "./member-folder-commits.ts";
@@ -23,7 +24,6 @@ const RENEW_MS = 10 * 60_000;
 const ALIVE_MS = 13 * 60_000;
 const REQUEST_MS = 30_000;
 const OPERATION_KEY = /^[A-Za-z0-9._:-]{1,128}$/;
-const SHA256 = /^[0-9a-f]{64}$/;
 const PATH =
 	/^\/v1\/member-program-uploads\/([0-9a-f-]{36})(?:\/([0-9a-f-]{36})(?:\/(0|[1-9]|[1-5][0-9]|6[0-3]|stop))?)?$/;
 
@@ -45,9 +45,10 @@ interface Upload {
 	readonly pieces: readonly string[];
 	readonly mediaType: string;
 	readonly manifestSha256: string;
-	readonly present: ReadonlySet<string>;
+	readonly present: Set<string>;
 	readonly hash: Hash;
 	readonly held: Map<number, Uint8Array>;
+	readonly inFlightPieces: Set<number>;
 	next: number;
 	digest: string | null;
 	touched: number;
@@ -71,7 +72,6 @@ type Publish = (
 
 const uploads = new Map<string, Upload>();
 const openingUsers = new Set<string>();
-let clock: () => number = Date.now;
 let sweeping: ReturnType<typeof setInterval> | undefined;
 
 function drop(userId: string): void {
@@ -80,7 +80,11 @@ function drop(userId: string): void {
 }
 
 function sweep(now: number): void {
-	for (const [user, upload] of uploads) if (now - upload.touched > IDLE_MS) drop(user);
+	for (const [user, upload] of uploads) {
+		if (upload.finishing === 0 && upload.inFlightPieces.size === 0 && now - upload.touched > IDLE_MS) {
+			drop(user);
+		}
+	}
 }
 
 function activeUploads(): number {
@@ -187,12 +191,16 @@ function waitTurn(previous: Promise<void>, signal: AbortSignal): Promise<void> {
 	});
 }
 
-async function json(request: IncomingMessage, observation?: MemberRequestObservationSpan): Promise<unknown> {
+async function json(
+	request: IncomingMessage,
+	signal: AbortSignal,
+	observation?: MemberRequestObservationSpan,
+): Promise<unknown> {
 	const length = request.headers["content-length"];
 	if (!length || !/^[1-9][0-9]{0,5}$/.test(length) || request.headers["content-type"] !== "application/json")
 		throw new ObjectDependencyError(400);
 	if (Number(length) > MAX_REQUEST_BYTES) throw new ObjectDependencyError(413);
-	const bytes = await body(request, Number(length));
+	const bytes = await body(request, Number(length), signal);
 	observation?.update({ requestBodyBytes: bytes.byteLength });
 	try {
 		return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
@@ -268,9 +276,17 @@ async function open(
 	const manifestVerified = hashAndVerifyObjectBytes(manifestBytes);
 	const manifestSha256 = manifestVerified.sha256;
 	const mine = uploads.get(userId);
-	if (mine && (mine.finished || now - mine.renewed >= ALIVE_MS)) drop(userId);
+	if (
+		mine &&
+		mine.finishing === 0 &&
+		mine.inFlightPieces.size === 0 &&
+		(mine.finished || now - mine.renewed >= ALIVE_MS)
+	)
+		drop(userId);
 	else if (
 		mine &&
+		!mine.finished &&
+		now - mine.renewed < ALIVE_MS &&
 		mine.environmentId === environmentId &&
 		mine.path === request.path &&
 		mine.manifestSha256 === manifestSha256
@@ -314,6 +330,7 @@ async function open(
 			present: new Set(opened.present.filter((hash): hash is string => typeof hash === "string")),
 			hash: createHash("sha256"),
 			held: new Map(),
+			inFlightPieces: new Set(),
 			next: 0,
 			digest: null,
 			touched: now,
@@ -322,15 +339,17 @@ async function open(
 			finishing: 0,
 			finishTail: Promise.resolve(),
 		};
-		if (!upload.present.has(manifestSha256))
+		if (!upload.present.has(manifestSha256)) {
 			await put(upload, manifestSha256, manifestBytes, manifestVerified, publish, options);
+			upload.present.add(manifestSha256);
+		}
 		if (uploads.has(userId)) {
 			send(response, 429, { error: "Another file of this member is going up" });
 			return;
 		}
 		uploads.set(userId, upload);
 		if (!sweeping) {
-			sweeping = setInterval(() => sweep(clock()), IDLE_MS);
+			sweeping = setInterval(() => sweep(Date.now()), IDLE_MS);
 			sweeping.unref?.();
 		}
 		send(response, 200, { schema: "qorpera.member-program-upload/v1", uploadId: upload.id, have: [] });
@@ -357,36 +376,51 @@ async function piece(
 	)
 		throw new ObjectDependencyError(400);
 	const fresh = index >= upload.next && !upload.held.has(index);
-	if (fresh && index >= upload.next + HELD_AHEAD) {
+	if (
+		upload.inFlightPieces.has(index) ||
+		(fresh && index >= upload.next + HELD_AHEAD) ||
+		upload.held.size + upload.inFlightPieces.size >= HELD_AHEAD
+	) {
 		await drainBoundedIncomingBody(request, size, REQUEST_MS, { signal });
 		send(response, 409, { error: "Send the earlier pieces first" });
 		return;
 	}
-	const bytes = await body(request, size, signal);
-	const hash = upload.pieces[index]!;
-	let verified: VerifiedObjectBytes;
+	upload.inFlightPieces.add(index);
 	try {
-		verified = verifyObjectBytes(hash, bytes);
-	} catch {
-		throw new ObjectDependencyError(400);
-	}
-	if (now() - upload.renewed > RENEW_MS) {
-		schema(await publish("qorpera_folder_renew_upload", { p_intent: upload.id }), "qorpera.folder-upload-renew/v1");
-		upload.renewed = now();
-	}
-	if (!upload.present.has(hash)) await put(upload, hash, bytes, verified, publish, options);
-	if (uploads.get(upload.userId) !== upload) throw new ObjectDependencyError(404);
-	if (index >= upload.next && !upload.held.has(index)) {
-		upload.held.set(index, bytes);
-		for (let next = upload.held.get(upload.next); next; next = upload.held.get(upload.next)) {
-			upload.hash.update(next);
-			upload.held.delete(upload.next);
-			upload.next++;
+		const bytes = await body(request, size, signal);
+		const hash = upload.pieces[index]!;
+		let verified: VerifiedObjectBytes;
+		try {
+			verified = verifyObjectBytes(hash, bytes);
+		} catch {
+			throw new ObjectDependencyError(400);
 		}
-		if (upload.next === upload.pieces.length) upload.digest = upload.hash.digest("hex");
+		if (now() - upload.renewed > RENEW_MS) {
+			schema(
+				await publish("qorpera_folder_renew_upload", { p_intent: upload.id }),
+				"qorpera.folder-upload-renew/v1",
+			);
+			upload.renewed = now();
+		}
+		if (!upload.present.has(hash)) {
+			await put(upload, hash, bytes, verified, publish, options);
+			upload.present.add(hash);
+		}
+		if (uploads.get(upload.userId) !== upload) throw new ObjectDependencyError(404);
+		if (index >= upload.next && !upload.held.has(index)) {
+			upload.held.set(index, bytes);
+			for (let next = upload.held.get(upload.next); next; next = upload.held.get(upload.next)) {
+				upload.hash.update(next);
+				upload.held.delete(upload.next);
+				upload.next++;
+			}
+			if (upload.next === upload.pieces.length) upload.digest = upload.hash.digest("hex");
+		}
+		upload.touched = now();
+		send(response, 200, { schema: "qorpera.member-program-piece/v1", piece: index, bytes: size });
+	} finally {
+		upload.inFlightPieces.delete(index);
 	}
-	upload.touched = now();
-	send(response, 200, { schema: "qorpera.member-program-piece/v1", piece: index, bytes: size });
 }
 
 type Placed = { readonly fileSha256: string; readonly bytes: number; readonly version: string } | null;
@@ -483,8 +517,6 @@ export async function serveMemberProgramUpload(
 	const token = header.slice(7);
 	const observation = kind === "finish" ? options.observation : undefined;
 	observation?.operation("command_submit");
-	const opening = kind === "open" ? memberProgramUploadRequest(await json(request)) : undefined;
-	const operationKey = kind === "finish" ? finishKey(await json(request, observation)) : undefined;
 	const controller = new AbortController();
 	const timer = setTimeout(() => controller.abort(new ObjectDependencyError(503)), REQUEST_MS);
 	const onClose = () => {
@@ -493,6 +525,8 @@ export async function serveMemberProgramUpload(
 	response.once("close", onClose);
 	const signal = controller.signal;
 	try {
+		const opening = kind === "open" ? memberProgramUploadRequest(await json(request, signal)) : undefined;
+		const operationKey = kind === "finish" ? finishKey(await json(request, signal, observation)) : undefined;
 		const member = memberFolderWriter(
 			await options.authority.member(
 				"qorpera_member_folder_writer",
@@ -505,7 +539,6 @@ export async function serveMemberProgramUpload(
 		const actor = member.actor;
 		const publish: Publish = (method, args) =>
 			options.authority.publisher(method, { p_environment_id: environmentId, p_actor: actor, ...args }, signal);
-		clock = now;
 		sweep(now());
 		if (opening) {
 			await open(response, actor.userId, member.profileId, environmentId, opening, publish, options, now());
@@ -516,7 +549,7 @@ export async function serveMemberProgramUpload(
 			throw new ObjectDependencyError(404);
 		upload.touched = now();
 		if (kind === "stop") {
-			if (!upload.finished && upload.finishing === 0) drop(actor.userId);
+			if (!upload.finished && upload.finishing === 0 && upload.inFlightPieces.size === 0) drop(actor.userId);
 			response.writeHead(204, { "cache-control": "private, no-store" });
 			response.end();
 			return;

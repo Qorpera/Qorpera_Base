@@ -28,13 +28,6 @@ import {
 	v,
 } from "./folder-service-fixtures.ts";
 
-/** Coding views on the folder (F3 step 5, slice 5c: deploy/first-node/RUNTIME-FOLDER-CODING-MACHINES.md, "Reads" and
- * "Boundaries"): a coding session's view is served to its own coding machine alone, and a code host's to its company's
- * code host. The service records every read it serves a coding machine before the answer leaves, and releases every
- * read of the machine before any of its saves and before it answers a boundary the executor asks over the control
- * socket. A read a machine was served that went unreleased leaves the machine unproven, its views gone or not, until
- * the executor says it restarted the machine. A clean stop clears `served_by`; a run that did not stop cleanly leaves
- * it, and the core refuses its views to the next. */
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
 	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
@@ -43,9 +36,7 @@ afterEach(async () => {
 const SESSION = "c0d1e5e5-0001-4a00-8b00-000000000001";
 const SECOND = "c0d1e5e5-0002-4a00-8b00-000000000002";
 const HOST_VIEW = "c0d1e5e5-0003-4a00-8b00-000000000003";
-/** A session's view the executor opens on the machine after it restarted it (open in the core only once a test does). */
 const THIRD = "c0d1e5e5-0004-4a00-8b00-000000000004";
-/** Another coding machine, which a run before vouched for. */
 const OTHER_MACHINE = "c0d1e5e5-00ff-4a00-8b00-0000000000ff";
 const PASSES: Record<string, string> = {
 	[SESSION]: "codepass_0123456789-abcdefghijklmnopqrstuvw",
@@ -59,9 +50,6 @@ const MACHINE_SET = `machine:${CODING_MACHINE_ID}`;
 const PLAN = { path: "docs/plan.md", version: v(1), offset: 0, length: 16 };
 const NOTES = { path: "docs/notes.md", version: v(2), offset: 0, length: 16 };
 
-/** A company folder with two files, two sessions' views on one coding machine and a code host's view, and the node's
- * service with its coding project configured. `serve` starts another run of the service on the same core. `vouched`:
- * the machines the run before vouched for (`FolderServiceOptions.vouched`), for the first service and `serve`'s. */
 async function company(vouched?: readonly string[]) {
 	const root = await mkdtemp(join(tmpdir(), "qorpera-folder-coding-"));
 	const core = new FakeCore();
@@ -104,7 +92,6 @@ async function company(vouched?: readonly string[]) {
 	return { core, service, serve, open, session: core.views.get(SESSION)! };
 }
 
-/** A small file, written as the folder program writes it: opened with truncate, its one chunk, closed. */
 async function write(view: ViewHandle, path: string, text: string): Promise<void> {
 	const { handle } = await view.open({ path, create: true, exclusive: false, truncate: true });
 	const data = Buffer.from(text);
@@ -112,7 +99,6 @@ async function write(view: ViewHandle, path: string, text: string): Promise<void
 	await view.close(handle, data.byteLength);
 }
 
-/** Each release the core heard: the view it came under, and the path and version of each read. */
 const releasesOf = (core: FakeCore) =>
 	core.releases.map((r) => [r.viewId, r.reads.map((read) => [read.path, read.version])]);
 const settle = () => new Promise((resolve) => setTimeout(resolve, 50));
@@ -145,14 +131,11 @@ describe("coding views", () => {
 		const otherMachine = at({ ...CODING, name: `qorpera-coding-machine-${"f".repeat(32)}` }, 97);
 		const unlisted = at({ ...CODING, project: "qn25b2-coding-old" }, 98);
 		const otherHost = at({ ...CODE_HOST, project: `qorpera-codehost-${"e".repeat(32)}` }, 99);
-		// Not another coding machine, an office, the execution host, a coding machine of that name in a project the node
-		// does not list, or the code host.
 		for (const bridge of [otherMachine, at(OFFICE, 90), at(EXEC_HOST, 77), unlisted, AT_HOST])
 			await expect(open(SESSION, bridge)).rejects.toMatchObject({ code: "VIEW_REFUSED" });
 		const view = await open();
 		expect(view.writable).toBe(true);
 		await expect(open(SESSION, otherMachine)).rejects.toMatchObject({ code: "VIEW_REFUSED" });
-		// A code host's view: not another company's code host, nor a coding machine or an office.
 		for (const bridge of [otherHost, AT_CODING, at(OFFICE, 90)])
 			await expect(open(HOST_VIEW, bridge)).rejects.toMatchObject({ code: "VIEW_REFUSED" });
 		expect((await open(HOST_VIEW, AT_HOST)).writable).toBe(true);
@@ -163,12 +146,10 @@ describe("coding views", () => {
 		const view = await open();
 		expect((await view.list("docs", undefined)).entries.map((e) => e.name).sort()).toEqual(["notes.md", "plan.md"]);
 		expect((await view.read(PLAN)).toString()).toBe("the plan");
-		// The log the machine sends counts for nothing, its loss included: root on the machine could rewrite it.
 		const log = v(80);
 		const reads = [{ seq: 1, path: "docs/notes.md", version: v(2) }];
 		expect(await view.reads({ log, reads, lost: true })).toEqual({ log, taken: 1, released: 1 });
 		expect(core.releases).toEqual([]);
-		// The service's own record is released, under the view, into the machine's read set, before the answer.
 		expect(await service.boundary(CODING_MACHINE_ID)).toMatchObject({
 			machine: CODING_MACHINE_ID,
 			reads: "released",
@@ -184,12 +165,9 @@ describe("coding views", () => {
 			],
 		]);
 		expect([...core.readSets.get(MACHINE_SET)!.keys()].sort()).toEqual(["docs", "docs/plan.md"]);
-		// A read released already is not recorded again.
 		await view.read(PLAN);
 		await service.boundary(CODING_MACHINE_ID);
 		expect(core.releases).toHaveLength(1);
-		// A view that closes with a read it served and never released leaves the machine unable to show its reads
-		// released: the record was made when the read was answered.
 		const second = await open(SECOND);
 		await second.read(NOTES);
 		await write(view, "docs/out.txt", "o");
@@ -223,7 +201,6 @@ describe("coding views", () => {
 			lift = resolve;
 		});
 		const order: string[] = [];
-		// A read the second view serves while the first's save is asked: released before the answer too.
 		core.commitHook = (asked) => {
 			order.push(`commit after ${core.releases.length} release(s)`);
 			return asked === 0 ? second.list("docs", undefined).then(() => undefined) : undefined;
@@ -256,7 +233,6 @@ describe("coding views", () => {
 			[SECOND, [["docs", null]]],
 		]);
 		expect(core.entries.get("docs/out.txt")?.fileSha256).toBe(hashOf("o"));
-		// A view of the machine this service does not hold, named final, has no report.
 		expect((await service.boundary(CODING_MACHINE_ID, [HOST_VIEW])).views).toContainEqual({
 			viewId: HOST_VIEW,
 			error: { code: "VIEW_CLOSED", message: "This service holds no open view of the machine by that id" },
@@ -268,8 +244,6 @@ describe("coding views", () => {
 		const first = await open();
 		const second = await open(SECOND);
 		await write(first, "docs/out.txt", "o");
-		// While the first view's save is asked, the second is served a listing. While that listing is released, after
-		// the release that found nothing in the first view, the first is served a file.
 		let armed = false;
 		core.commitHook = (asked) => {
 			if (asked !== 0) return undefined;
@@ -297,7 +271,6 @@ describe("coding views", () => {
 
 	it("keeps a read a coding machine lost once its last view has gone, until the executor says it restarted the machine", async () => {
 		const { core, service, open } = await company();
-		// The machine's last view closes with a read it was served and never released: the machine holds the read still.
 		const first = await open();
 		await first.read(PLAN);
 		core.views.get(SESSION)!.state = "closed";
@@ -307,15 +280,12 @@ describe("coding views", () => {
 			reads: "unproven",
 			views: [],
 		});
-		// A view opened on it cannot show its reads released either.
 		const second = await open(SECOND);
 		await write(second, "docs/b.txt", "b");
 		expect(await service.boundary(CODING_MACHINE_ID)).toMatchObject({
 			reads: "unproven",
 			views: [{ viewId: SECOND, report: { commitId: null, refused: "unproven" } }],
 		});
-		// The executor closes the machine's views, restarts it and says so: a view opened after is served as any. The
-		// answer says a read went unreleased: what the machine kept from before cannot be kept.
 		core.views.get(SECOND)!.state = "closed";
 		await service.renewLeases();
 		expect(service.restarted(CODING_MACHINE_ID)).toBe(true);
@@ -328,8 +298,6 @@ describe("coding views", () => {
 			views: [{ viewId: THIRD, report: { paths: [{ path: "docs/c.txt", outcome: "saved" }] } }],
 		});
 		expect(releasesOf(core)).toEqual([[THIRD, [["docs/plan.md", v(1)]]]]);
-		// A restart while a view of the machine is still open with a read unreleased: the read is forgotten with the
-		// machine it was served to, the view is unproven, and its closing later makes nothing lost.
 		await third.read(NOTES);
 		expect(service.restarted(CODING_MACHINE_ID)).toBe(true);
 		await write(third, "docs/d.txt", "d");
@@ -346,7 +314,6 @@ describe("coding views", () => {
 		});
 		expect(releasesOf(core)).toHaveLength(1);
 		expect(core.commits).toHaveLength(1);
-		// A restart with nothing lost and no read unreleased drops nothing.
 		expect(service.restarted(CODING_MACHINE_ID)).toBe(false);
 	});
 
@@ -355,9 +322,6 @@ describe("coding views", () => {
 		const first = await open();
 		const second = await open(SECOND);
 		await write(first, "docs/out.txt", "o");
-		// While the first view's save is asked, the second is served a listing. While that listing is released, in the
-		// boundary's last release, the first view is served a file and goes with it unreleased, and the executor says it
-		// restarted the machine (on another connection), which clears the loss.
 		let armed = false;
 		core.commitHook = (asked) => {
 			if (asked !== 0) return undefined;
@@ -382,9 +346,7 @@ describe("coding views", () => {
 			],
 		});
 		expect(armed).toBe(false);
-		// The core never heard the read that went.
 		expect(releasesOf(core)).toEqual([[SECOND, [["docs", null]]]]);
-		// A boundary begun after the restart answers for the machine as it is now; the view open across it stays unproven.
 		expect(await service.boundary(CODING_MACHINE_ID)).toMatchObject({
 			reads: "released",
 			views: [{ viewId: SECOND, report: { commitId: null, refused: "unproven" } }],
@@ -445,8 +407,6 @@ describe("coding views", () => {
 		const reportOf = (boundary: MachineBoundary) => boundary.views.find((view) => view.viewId === SECOND)?.report;
 		const byPath = (boundary: MachineBoundary) =>
 			[...(reportOf(boundary)?.paths ?? [])].sort((a, b) => (a.path < b.path ? -1 : 1));
-		// The second view read nothing, but its machine did: its save is refused, and the executor moves the machine
-		// (rule 4). Nothing of it is let go.
 		core.hidden = (path) => path === "docs/plan.md";
 		await write(second, "docs/b.txt", "b");
 		await second.mkdir("docs/new");
@@ -464,8 +424,6 @@ describe("coding views", () => {
 			{ path: "docs/b.txt", outcome: "refused", reason: "denied", kept: true },
 			{ path: "docs/new", outcome: "refused", reason: "denied", kept: true },
 		]);
-		// At the view's final boundary a denial is final: what it refused is let go, as a desktop's is, but for bytes the
-		// core never had.
 		const last = await service.boundary(CODING_MACHINE_ID, [SECOND]);
 		expect(reportOf(last)?.refused).toBe("denied");
 		expect(byPath(last)).toEqual([
@@ -495,11 +453,8 @@ describe("coding views", () => {
 		expect(core.stopped).toHaveLength(1);
 		expect(session.servedBy).toBeNull();
 		expect(core.views.get(HOST_VIEW)?.servedBy).toBeNull();
-		// It serves nothing more.
 		await expect(view.list("docs", undefined)).rejects.toMatchObject({ code: "UNAVAILABLE" });
 		await expect(service.boundary(CODING_MACHINE_ID)).rejects.toMatchObject({ code: "UNAVAILABLE" });
-		// The next run serves the view; a run after that one, which did not stop cleanly, is refused it, and the core
-		// closes it (the executor restarts the machine).
 		const next = serve();
 		expect((await (await open(SESSION, AT_CODING, next)).list("docs", undefined)).entries.length).toBe(4);
 		await expect(open(SESSION, AT_CODING, serve())).rejects.toMatchObject({ code: "VIEW_CLOSED" });
@@ -528,7 +483,6 @@ describe("coding views", () => {
 	});
 
 	it("counts a machine the run before did not vouch for lost until the executor says it restarted, a view of it open or not", async () => {
-		// The run before vouched for another machine alone: this one may hold a read it served and never released.
 		const { core, service, open } = await company([OTHER_MACHINE]);
 		expect(await service.boundary(CODING_MACHINE_ID)).toEqual({
 			machine: CODING_MACHINE_ID,
@@ -542,7 +496,6 @@ describe("coding views", () => {
 			views: [{ viewId: SESSION, report: { commitId: null, refused: "unproven" } }],
 		});
 		expect(service.vouched()).toEqual([OTHER_MACHINE]);
-		// Restarted, it is vouched for, and the answer says what it kept from before cannot be kept.
 		core.views.get(SESSION)!.state = "closed";
 		await service.renewLeases();
 		expect(service.restarted(CODING_MACHINE_ID)).toBe(true);
@@ -555,7 +508,6 @@ describe("coding views", () => {
 			views: [{ viewId: SECOND, report: { paths: [{ path: "docs/b.txt", outcome: "saved" }] } }],
 		});
 		expect(core.entries.has("docs/a.txt")).toBe(false);
-		// A read it loses takes it out again, until its next restart.
 		await second.read(NOTES);
 		core.views.get(SECOND)!.state = "closed";
 		await service.renewLeases();
@@ -565,14 +517,12 @@ describe("coding views", () => {
 	});
 
 	it("leaves the next run the machines it vouches for at a clean stop; a view unproven only for not being vouched for holds up none", async () => {
-		// The run before left no note: every machine is lost until it restarts.
 		const { core, service, serve, open } = await company([]);
 		expect(service.restarted(CODING_MACHINE_ID)).toBe(true);
 		const view = await open();
 		await view.read(PLAN);
 		expect(await service.stopCleanly()).toBe(true);
 		expect(service.vouched()).toEqual([CODING_MACHINE_ID]);
-		// The next run, from that note, serves the machine's views proven.
 		const next = serve(service.vouched());
 		await write(await open(SESSION, AT_CODING, next), "docs/next.txt", "n");
 		expect(await next.boundary(CODING_MACHINE_ID)).toMatchObject({
@@ -580,8 +530,6 @@ describe("coding views", () => {
 			views: [{ viewId: SESSION, report: { paths: [{ path: "docs/next.txt", outcome: "saved" }] } }],
 		});
 		expect(await next.stopCleanly()).toBe(true);
-		// A run from no note serves them unproven. What such a view holds it could never save: it stops cleanly all the
-		// same, and vouches for the machine no more than the run before it did.
 		const last = serve([]);
 		await write(await open(SESSION, AT_CODING, last), "docs/last.txt", "l");
 		expect(await last.boundary(CODING_MACHINE_ID)).toMatchObject({
@@ -596,18 +544,14 @@ describe("coding views", () => {
 });
 
 describe("the control socket", () => {
-	/** A machine's key and one value's hashes under it, from secret-scan.test.ts's vectors (the value "test-value-0001"). */
 	const KEY = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
 	const VALUE = { length: 15, start: 629920, whole: "5X_nxV1CHyqs5ZYNTg0gzw" };
-	/** `count` values, each written as long as a value's hashes are. */
 	const most = (count: number) =>
 		Array.from({ length: count }, (_, i) => {
 			const whole = Buffer.alloc(16);
 			whole.writeUInt32BE(i, 12);
 			return { length: 32 * 1024, start: 2 ** 20 - 1, whole: whole.toString("base64url") };
 		});
-	/** One connection: the lines sent, if any (then its side ends), and each answer until the service ended its side. A
-	 * refusal closes the connection once it is out: an error after it is the close. */
 	const ask = (path: string, text = "") =>
 		new Promise<unknown[]>((resolve, reject) => {
 			const socket = connect(path);
@@ -629,7 +573,6 @@ describe("the control socket", () => {
 		});
 
 	it("answers the coding executor's boundaries, restarts and secret values, and refuses every peer while the socket's file lets another connect", async () => {
-		// Under /tmp (root's, sticky), not $TMPDIR: every folder above the socket counts.
 		const dir = await realpath(await mkdtemp("/tmp/qfc-"));
 		cleanups.push(() => rm(dir, { recursive: true, force: true }));
 		const path = join(dir, "control.sock");
@@ -642,7 +585,6 @@ describe("the control socket", () => {
 				asked.push([machine, final]);
 				return { machine, reads: "released", views: [] };
 			},
-			// The first restart dropped a read, the second none.
 			restarted: (machine: string) => {
 				restarts.push(machine);
 				return restarts.length === 1;
@@ -655,7 +597,6 @@ describe("the control socket", () => {
 			},
 		};
 		const close = (server: Server) => new Promise<void>((resolve) => server.close(() => resolve()));
-		/** A control server on the socket, for an executor of `executorUid`, the socket's file made `mode`. */
 		const listen = async (executorUid: number | undefined, mode: number) => {
 			await rm(path, { force: true });
 			const server = createControlServer({ target, path, executorUid, log: () => undefined });
@@ -668,8 +609,6 @@ describe("the control socket", () => {
 		const refused = { error: { code: "VIEW_REFUSED", message: REFUSED } };
 		const MACHINE = "machine is a coding machine's id or a test machine's placement id";
 
-		// The kernel lets a uid connect only with write permission on the file, so a connection is served only while the
-		// file is the executor's and no one else's: otherwise any peer may be calling, as this test's is.
 		let server = await listen(uid + 1, 0o600);
 		expect(socketRefusal(path, uid + 1)).toMatch(/not the executor's/);
 		expect(await ask(path)).toEqual([refused]);
@@ -681,7 +620,6 @@ describe("the control socket", () => {
 		server = await listen(uid, 0o660);
 		expect(socketRefusal(path, uid)).toMatch(/lets other users connect/);
 		expect(await ask(path)).toEqual([refused]);
-		// Nor in a folder another user may change: they could put their own socket there.
 		await chmod(path, 0o600);
 		await chmod(dir, 0o777);
 		expect(socketRefusal(path, uid)).toMatch(/may be changed by another user/);
@@ -691,7 +629,6 @@ describe("the control socket", () => {
 		expect(asked).toEqual([]);
 		expect(restarts).toEqual([]);
 
-		// The executor's alone: each request answered in order, a bad one with why.
 		expect(socketRefusal(path, uid)).toBeUndefined();
 		const answers = await ask(
 			path,
@@ -705,7 +642,6 @@ describe("the control socket", () => {
 				{ op: "restarted", machine: CODING_MACHINE_ID },
 				{ op: "restarted", machine: CODING_MACHINE_ID, dropped: false },
 				{ op: "restarted", machine: CODING_MACHINE_ID },
-				// A coding machine's secret values (5j-5): keyed hashes, each once. The most a request holds fits a line.
 				{ op: "secrets", machine: CODING_MACHINE_ID, key: KEY, values: [VALUE, VALUE] },
 				{ op: "secrets", machine: CODING_MACHINE_ID, key: KEY, values: [] },
 				{ op: "secrets", machine: CODING_MACHINE_ID, key: KEY, values: most(4096) },
@@ -772,7 +708,6 @@ describe("the control socket", () => {
 			[CODING_MACHINE_ID, 0],
 			[CODING_MACHINE_ID, 4096],
 		]);
-		// What the service takes are the hashes the executor made (secret-scan.test.ts), under its key.
 		expect(sets[0]?.[1].carries("a test-value-0001 in a name")).toBe(true);
 		expect(sets[0]?.[1].carries("a test-value-0002 in a name")).toBe(false);
 	});
@@ -831,5 +766,250 @@ describe("the control socket", () => {
 		expect(res2.reads).toBe("released");
 		expect(commitCalls).toBe(1);
 		expect(core.entries.has("docs/pending-only.txt")).toBe(true);
+	});
+
+	it("invalidates boundary coalescing on live deletions, handle close/discard, secrets updates, restarts, and closeWindow", async () => {
+		const { core, service, open } = await company();
+		const first = await open(SESSION);
+		const second = await open(SECOND);
+
+		await write(first, "docs/initial.txt", "v1");
+		let commitGateResolve!: () => void;
+		let commitEntered!: () => void;
+		const commitStarted = new Promise<void>((resolve) => {
+			commitEntered = resolve;
+		});
+		const commitGate = new Promise<void>((resolve) => {
+			commitGateResolve = resolve;
+		});
+		const origCommit = core.commit.bind(core);
+		let commitCalls = 0;
+		core.commit = async (...args) => {
+			commitCalls += 1;
+			if (commitCalls === 1) {
+				commitEntered();
+				await commitGate;
+			}
+			return origCommit(...args);
+		};
+		const b1 = service.boundary(CODING_MACHINE_ID);
+		await commitStarted;
+		const deletePending = second.unlink("docs/notes.md", undefined);
+		await wait(10);
+		const b2 = service.boundary(CODING_MACHINE_ID);
+		commitGateResolve();
+		await Promise.all([b1, deletePending, b2]);
+		expect(commitCalls).toBe(2);
+		expect(core.entries.has("docs/notes.md")).toBe(false);
+
+		core.commit = origCommit;
+		const openDraft = await first.open({
+			path: "docs/plan.md",
+			create: false,
+			exclusive: false,
+			truncate: false,
+		});
+		let releaseEntered!: () => void;
+		let releaseGateResolve!: () => void;
+		const releaseStarted = new Promise<void>((resolve) => {
+			releaseEntered = resolve;
+		});
+		const releaseGate = new Promise<void>((resolve) => {
+			releaseGateResolve = resolve;
+		});
+		const origRelease = core.releaseReads.bind(core);
+		let releaseCalls = 0;
+		core.releaseReads = async (...args) => {
+			releaseCalls += 1;
+			if (releaseCalls === 1) {
+				releaseEntered();
+				await releaseGate;
+			}
+			return origRelease(...args);
+		};
+		await second.read(PLAN);
+		const bOpen = service.boundary(CODING_MACHINE_ID);
+		await releaseStarted;
+		await first.discard(openDraft.handle);
+		const bAfterDiscard = service.boundary(CODING_MACHINE_ID);
+		releaseGateResolve();
+		const [rOpen, rAfterDiscard] = await Promise.all([bOpen, bAfterDiscard]);
+		expect(rOpen.views.find((v) => v.viewId === SESSION)?.report?.paths).toEqual([
+			expect.objectContaining({ path: "docs/plan.md", outcome: "waiting" }),
+		]);
+		expect(rAfterDiscard.views.find((v) => v.viewId === SESSION)?.report?.paths).toEqual([]);
+		core.releaseReads = origRelease;
+
+		let firstBlocked!: () => void;
+		let unblockFirst!: () => void;
+		const firstStarted = new Promise<void>((resolve) => {
+			firstBlocked = resolve;
+		});
+		const firstGate = new Promise<void>((resolve) => {
+			unblockFirst = resolve;
+		});
+		let restartCommitCalls = 0;
+		core.commit = async (...args) => {
+			restartCommitCalls += 1;
+			if (restartCommitCalls === 1) {
+				firstBlocked();
+				await firstGate;
+			}
+			return origCommit(...args);
+		};
+		await write(first, "docs/r1.txt", "1");
+		const flight1 = service.boundary(CODING_MACHINE_ID);
+		await firstStarted;
+		await write(second, "docs/r2.txt", "2");
+		const queued = service.boundary(CODING_MACHINE_ID);
+		service.restarted(CODING_MACHINE_ID);
+		const postRestart = service.boundary(CODING_MACHINE_ID);
+		unblockFirst();
+		await Promise.all([flight1, queued, postRestart]);
+		expect(core.entries.has("docs/r1.txt")).toBe(true);
+		expect(core.entries.has("docs/r2.txt")).toBe(true);
+		core.commit = origCommit;
+
+		let cwCalls = 0;
+		let cwEntered!: () => void;
+		let cwRelease!: () => void;
+		const cwStarted = new Promise<void>((resolve) => {
+			cwEntered = resolve;
+		});
+		const cwGate = new Promise<void>((resolve) => {
+			cwRelease = resolve;
+		});
+		core.commit = async (...args) => {
+			cwCalls += 1;
+			if (cwCalls === 1) {
+				cwEntered();
+				await cwGate;
+			}
+			return origCommit(...args);
+		};
+		await write(first, "docs/cw.txt", "cw");
+		const bWindow = service.boundary(CODING_MACHINE_ID);
+		await cwStarted;
+		const cwBoundary = service.closeWindow(CODING_MACHINE_ID, "00000000-0000-4000-8000-0000000000aa");
+		cwRelease();
+		const [resB, resCw] = await Promise.all([bWindow, cwBoundary]);
+		expect(resB.reads).toBe("released");
+		expect(resCw.reads).toBe("released");
+		expect(cwCalls).toBe(1);
+		core.commit = origCommit;
+	});
+
+	it("invalidates boundary coalescing when secrets arrive during an unchecked in-flight boundary", async () => {
+		const root = await mkdtemp(join(tmpdir(), "qorpera-folder-coding-sec-"));
+		const core = new FakeCore();
+		core.seed([folder("docs"), await storeFile(root, "docs/plan.md", "the plan", 1)]);
+		core.openView(SESSION, PASSES[SESSION]!, { kind: "coding_session", codingMachineId: CODING_MACHINE_ID });
+		const objects = new NasObjects({ root, cacheBytes: 64 * 1024 * 1024 });
+		const service = new FolderService({
+			core,
+			objects,
+			grants: codingGrants(),
+			staging: new FolderStaging(core, new FakeUploads(root, core), objects),
+			log: () => undefined,
+		});
+		const handle = await service.open(
+			{ protocol: 3, environmentId: ENV, viewId: SESSION, pass: PASSES[SESSION]!, role: "io" },
+			AT_CODING,
+		);
+		cleanups.push(async () => {
+			handle.release();
+			service.stop();
+			await rm(root, { recursive: true, force: true });
+		});
+
+		await write(handle, "docs/waiting-secrets.txt", "ready");
+		await handle.read(PLAN);
+		let releaseEntered!: () => void;
+		let releaseUnblock!: () => void;
+		const releaseStarted = new Promise<void>((resolve) => {
+			releaseEntered = resolve;
+		});
+		const releaseGate = new Promise<void>((resolve) => {
+			releaseUnblock = resolve;
+		});
+		const origRelease = core.releaseReads.bind(core);
+		let calls = 0;
+		core.releaseReads = async (...args) => {
+			calls += 1;
+			if (calls === 1) {
+				releaseEntered();
+				await releaseGate;
+			}
+			return origRelease(...args);
+		};
+		const b1 = service.boundary(CODING_MACHINE_ID);
+		await releaseStarted;
+		service.secrets(CODING_MACHINE_ID, noSecrets());
+		const b2 = service.boundary(CODING_MACHINE_ID);
+		releaseUnblock();
+		const [r1, r2] = await Promise.all([b1, b2]);
+		expect(r1.views[0]?.report?.paths).toEqual([
+			expect.objectContaining({ path: "docs/waiting-secrets.txt", outcome: "not_applied" }),
+		]);
+		expect(r2.views[0]?.report?.paths).toEqual([
+			expect.objectContaining({ path: "docs/waiting-secrets.txt", outcome: "saved" }),
+		]);
+		expect(core.entries.has("docs/waiting-secrets.txt")).toBe(true);
+	});
+
+	it("bounds control server close grace and rejects oversized multi-byte UTF-8 lines", async () => {
+		const dir = await realpath(await mkdtemp("/tmp/qfc-bound-"));
+		cleanups.push(() => rm(dir, { recursive: true, force: true }));
+		const path = join(dir, "control.sock");
+		const uid = process.getuid?.() ?? 0;
+		const target = {
+			boundary: async (machine: string): Promise<MachineBoundary> => ({ machine, reads: "released", views: [] }),
+			restarted: () => false,
+			openWindow: () => undefined,
+			closeWindow: async (machine: string): Promise<MachineBoundary> => ({ machine, reads: "released", views: [] }),
+			secrets: () => 0,
+		};
+		const server = createControlServer({
+			target,
+			path,
+			executorUid: uid,
+			closeGraceMs: 40,
+			drainMs: 100,
+			log: () => undefined,
+		});
+		await new Promise<void>((resolve) => server.listen(path, resolve));
+		cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+		await chmod(path, 0o600);
+
+		const stalled = connect(path);
+		let reply = "";
+		const closedAt = new Promise<number>((resolve) => {
+			stalled.on("data", (chunk: Buffer) => {
+				reply += chunk.toString("utf8");
+			});
+			stalled.on("close", () => resolve(performance.now()));
+			stalled.on("error", () => undefined);
+		});
+		const started = performance.now();
+		const bigUtf8 = `${"€".repeat(120 * 1024)}\n`;
+		expect(bigUtf8.length).toBeLessThan(320 * 1024);
+		expect(Buffer.byteLength(bigUtf8, "utf8")).toBeGreaterThan(320 * 1024);
+		stalled.write(bigUtf8);
+		const elapsed = (await closedAt) - started;
+		expect(elapsed).toBeLessThan(1_000);
+		expect(JSON.parse(reply.trim())).toEqual({
+			error: { code: "BAD_REQUEST", message: "The request is too long" },
+		});
+
+		const halfOpen = connect(path);
+		halfOpen.resume();
+		const halfOpenClosed = new Promise<number>((resolve) => {
+			halfOpen.on("close", () => resolve(performance.now()));
+			halfOpen.on("error", () => undefined);
+		});
+		const badStart = performance.now();
+		halfOpen.write(`{"op":"unknown"}\n`);
+		halfOpen.end();
+		expect((await halfOpenClosed) - badStart).toBeLessThan(1_000);
 	});
 });

@@ -17,8 +17,9 @@ import {
 import type { MemberCompanyPresenceReply } from "@qorpera/cloud-client/member-company-path-presence";
 import { PresenceSignatures } from "@qorpera/cloud-client/presence-signatures";
 import { isRecord } from "@qorpera/contracts";
-import { ObjectDependencyError } from "./dependency.ts";
+import { ObjectDependencyError, readBoundedIncomingBody } from "./dependency.ts";
 import type { MemberCompanyAuthority } from "./member-company-authority.ts";
+import { mapBounded } from "./platform-folder-writer.ts";
 
 const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
 
@@ -40,8 +41,6 @@ function current(
 		statement.issuedAt >= now - COMPANY_PATH_PRESENCE_TTL_MS
 	);
 }
-/** Two independently authenticated readers. Native subject transactions retain
- * job-before-file lock order; no request receives a native binding or secret. */
 export async function observeMemberCompanyPresence(options: {
 	authority: MemberCompanyAuthority;
 	token: string;
@@ -100,51 +99,52 @@ export async function observeMemberCompanyPresence(options: {
 		{ statement: CompanyPathPresenceWire; identity: CompanyPresenceIdentity; allowed: CompanyPresencePathRoutes[] }
 	>();
 	const entries = [...groups.entries()];
-	for (let index = 0; index < entries.length; index += 4)
-		await Promise.all(
-			entries.slice(index, index + 4).map(async ([clientId, statements]) => {
-				try {
-					signal.throwIfAborted();
-					const value = await authority.publisher(
-						"qorpera_native_presence_subject",
-						{ p_environment_id: environmentId, p_client_id: clientId, p_paths: paths },
-						signal,
-					);
-					if (value === null) return;
-					const row = presenceRecord(value, "identity,paths,schema");
-					if (row.schema !== "qorpera.native-presence-subject/v1") throw new ObjectDependencyError(503);
-					const identity = parseCompanyPresenceIdentity(row.identity),
-						allowed = parseCompanyPresenceRoutes(row.paths, paths);
+	await mapBounded(
+		entries,
+		4,
+		async ([clientId, statements], _index, stepSignal) => {
+			try {
+				stepSignal.throwIfAborted();
+				const value = await authority.publisher(
+					"qorpera_native_presence_subject",
+					{ p_environment_id: environmentId, p_client_id: clientId, p_paths: paths },
+					stepSignal,
+				);
+				if (value === null) return;
+				const row = presenceRecord(value, "identity,paths,schema");
+				if (row.schema !== "qorpera.native-presence-subject/v1") throw new ObjectDependencyError(503);
+				const identity = parseCompanyPresenceIdentity(row.identity),
+					allowed = parseCompanyPresenceRoutes(row.paths, paths);
+				if (
+					identity.companyId !== companyId ||
+					identity.environmentId !== environmentId ||
+					identity.clientId !== clientId ||
+					identity.expiresAt > Date.now() + COMPANY_PATH_PRESENCE_TTL_MS + 2000
+				)
+					throw new ObjectDependencyError(503);
+				const ordered = [...statements].sort((a, b) => b.sequence - a.sequence);
+				for (const statement of ordered) {
+					stepSignal.throwIfAborted();
 					if (
-						identity.companyId !== companyId ||
-						identity.environmentId !== environmentId ||
-						identity.clientId !== clientId ||
-						identity.expiresAt > Date.now() + COMPANY_PATH_PRESENCE_TTL_MS + 2000
+						identity.expiresAt < statement.expiresAt ||
+						!current(statement, companyId, environmentId) ||
+						!(await PresenceSignatures.verify(
+							identity.publicKey,
+							companyPresenceBytes(statement),
+							statement.signature,
+						))
 					)
-						throw new ObjectDependencyError(503);
-					const ordered = [...statements].sort((a, b) => b.sequence - a.sequence);
-					for (const statement of ordered) {
-						signal.throwIfAborted();
-						if (
-							identity.expiresAt < statement.expiresAt ||
-							!current(statement, companyId, environmentId) ||
-							!(await PresenceSignatures.verify(
-								identity.publicKey,
-								companyPresenceBytes(statement),
-								statement.signature,
-							))
-						)
-							continue;
-						newest.set(clientId, { statement, identity, allowed });
-						break;
-					}
-				} catch {
-					if (signal.aborted) throw signal.reason;
-					partial = true;
+						continue;
+					newest.set(clientId, { statement, identity, allowed });
+					break;
 				}
-			}),
-		);
-	// Refresh receiver permissions and HMAC namespaces after asynchronous checks.
+			} catch {
+				if (signal.aborted) throw signal.reason;
+				partial = true;
+			}
+		},
+		signal,
+	);
 	if (!isDeepStrictEqual(await scope(), scoped)) throw new ObjectDependencyError(403);
 	signal.throwIfAborted();
 	const observedAt = Date.now(),
@@ -248,28 +248,9 @@ export async function serveMemberCompanyPresence(
 	try {
 		const result = await withCloudDeadline(
 			async (signal) => {
-				const chunks: Buffer[] = [];
-				let count = 0;
-				const abortBody = () => {
-					if (!request.complete) request.destroy();
-				};
-				signal.addEventListener("abort", abortBody, { once: true });
-				try {
-					signal.throwIfAborted();
-					for await (const chunk of request) {
-						signal.throwIfAborted();
-						const part = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-						count += part.length;
-						if (count > Number(length)) throw new ObjectDependencyError(413);
-						chunks.push(part);
-					}
-				} finally {
-					signal.removeEventListener("abort", abortBody);
-				}
-				if (count !== Number(length)) throw new ObjectDependencyError(400);
+				const raw = await readBoundedIncomingBody(request, Number(length), 2_500, { signal });
 				let input: unknown;
 				try {
-					const raw = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, count);
 					input = JSON.parse(UTF8_DECODER.decode(raw));
 				} catch {
 					throw new ObjectDependencyError(400);

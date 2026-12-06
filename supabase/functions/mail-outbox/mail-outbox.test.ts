@@ -56,6 +56,7 @@ function outbox(
 	};
 	const keys: string[] = [];
 	const sleeps: number[] = [];
+	let clock = 1_000;
 	const store: MailOutboxStore = {
 		async claim(limit, leaseId) {
 			calls.claim.push([limit, leaseId]);
@@ -92,8 +93,10 @@ function outbox(
 				...(objects ? { objects: () => objects } : {}),
 				sender,
 				leaseId: () => LEASE,
+				now: () => clock,
 				sleep: async (ms) => {
 					sleeps.push(ms);
+					clock += ms;
 				},
 			}),
 	};
@@ -801,6 +804,11 @@ describe("mail outbox attachments", () => {
 			"fc00::1",
 			"fd12:3456::1",
 			"2001:db8::1",
+			"2001:2::1",
+			"2001:10::1",
+			"2001:1f::1",
+			"2001:20::1",
+			"2001:2f::1",
 			"::ffff:127.0.0.1",
 			"not-an-ip",
 		]) {
@@ -970,6 +978,7 @@ describe("mail outbox attachments", () => {
 			sender,
 			pace: 0,
 			budgetMs: 500,
+			unsubscribeConcurrency: 1,
 			now: () => clock,
 			resolveHost: async () => ["93.184.216.34"],
 			unsubscribeFetch: (async () => new Response("ok", { status: 200 })) as typeof fetch,
@@ -987,5 +996,127 @@ describe("mail outbox attachments", () => {
 		});
 		assert.deepEqual(completed, [u1]);
 		assert.deepEqual(released, [u2, u3]);
+	});
+
+	it("bounds DNS timeout, runs unsubscribes concurrently (4), isolates completeUnsubscribe errors, and caps email chunk concurrency at 4", async () => {
+		await assert.rejects(
+			() =>
+				sendOneClickUnsubscribe("https://tarpit.example.org/unsub", {
+					dnsTimeoutMs: 25,
+					timeoutMs: 1_000,
+					resolveHost: () => new Promise<readonly string[]>(() => {}),
+					fetchImpl: async () => assert.fail("fetch must not run after DNS timeout"),
+				}),
+			(err: unknown) => err instanceof MailSendError && err.retryable,
+		);
+
+		let activeUnsub = 0;
+		let peakUnsub = 0;
+		const failedUnsub: string[] = [];
+		const unsubIds = Array.from({ length: 8 }, (_, idx) => `73300000-0000-4000-8000-000000000c0${idx}`);
+		const unsubStore: MailOutboxStore = {
+			claim: async () => [],
+			complete: async () => undefined,
+			fail: async () => undefined,
+			messageIdsDue: async () => [],
+			recordMessageId: async () => undefined,
+			claimUnsubscribes: async (_limit, leaseId) =>
+				unsubIds.map((id, idx) => ({
+					unsubscribeId: id,
+					leaseId,
+					url: `https://news.example.org/u/${idx}`,
+					attemptCount: 1,
+				})),
+			completeUnsubscribe: async (id) => {
+				if (id === unsubIds[0]) throw new Error("transient db completion error");
+			},
+			failUnsubscribe: async (id) => {
+				failedUnsub.push(id);
+			},
+		};
+		const unsubRes = await handleMailOutbox(post(), {
+			keys: [KEY],
+			store: () => unsubStore,
+			sender: { send: async () => "unused", messageId: async () => null },
+			pace: 0,
+			resolveHost: async () => ["93.184.216.34"],
+			unsubscribeFetch: async () => {
+				activeUnsub += 1;
+				peakUnsub = Math.max(peakUnsub, activeUnsub);
+				await new Promise((resolve) => setTimeout(resolve, 10));
+				activeUnsub -= 1;
+				return new Response("ok", { status: 200 });
+			},
+		});
+		assert.equal(peakUnsub, 4);
+		assert.deepEqual(failedUnsub, []);
+		assert.deepEqual(await unsubRes.json(), {
+			claimed: 0,
+			sent: 0,
+			retrying: 0,
+			failed: 0,
+			rejected: 0,
+			deferred: 0,
+			messageIds: 0,
+			unsubscribed: 7,
+			unsubscribeFailed: 0,
+		});
+
+		const chunkObjects = new Map<string, Uint8Array>();
+		const make5MiB = (seed: number) => new Uint8Array(5 * 1024 * 1024).map((_, i) => (i * 17 + seed) & 0xff);
+		const multiFiles = [
+			companyFile(chunkObjects, make5MiB(1), "a.bin"),
+			companyFile(chunkObjects, make5MiB(2), "b.bin"),
+			companyFile(chunkObjects, make5MiB(3), "c.bin"),
+			companyFile(chunkObjects, make5MiB(4), "d.bin"),
+		];
+		let activeChunks = 0;
+		let peakChunks = 0;
+		const cappedReader: ObjectReader = {
+			async get(_companyId, sha256) {
+				activeChunks += 1;
+				peakChunks = Math.max(peakChunks, activeChunks);
+				await new Promise((resolve) => setTimeout(resolve, 8));
+				activeChunks -= 1;
+				return chunkObjects.get(sha256) ?? null;
+			},
+		};
+		const { sender } = recording();
+		const harness = outbox([job(1, { companyId: COMPANY, attachments: multiFiles })], sender, cappedReader);
+		const res = await handleMailOutbox(post(), {
+			keys: [KEY],
+			store: () => harness.store,
+			objects: () => cappedReader,
+			sender,
+			pace: 0,
+		});
+		assert.equal((await res.json()).sent, 1);
+		assert.ok(peakChunks <= 4, `expected email-wide chunk concurrency <= 4, got ${peakChunks}`);
+
+		const siblingSignals: AbortSignal[] = [];
+		let firstFailed = false;
+		const abortingReader: ObjectReader = {
+			async get(_companyId, sha256, signal) {
+				if (signal) siblingSignals.push(signal);
+				if (!firstFailed && sha256 === multiFiles[0]!.manifestSha256) {
+					firstFailed = true;
+					await new Promise((resolve) => setTimeout(resolve, 5));
+					throw new MailSendError("first attachment failed", true);
+				}
+				await new Promise((resolve) => setTimeout(resolve, 40));
+				return chunkObjects.get(sha256) ?? null;
+			},
+		};
+		const abortHarness = outbox([job(1, { companyId: COMPANY, attachments: multiFiles })], sender, abortingReader);
+		const abortRes = await handleMailOutbox(post(), {
+			keys: [KEY],
+			store: () => abortHarness.store,
+			objects: () => abortingReader,
+			sender,
+			pace: 0,
+		});
+		assert.equal((await abortRes.json()).retrying, 1);
+		assert.ok(siblingSignals.length >= 2);
+		assert.ok(siblingSignals.every((sig) => sig.aborted));
 	});
 });

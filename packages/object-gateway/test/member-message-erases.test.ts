@@ -205,4 +205,33 @@ describe("a member's erase of one message", () => {
 		service.state.reply = { ...answer(), eraseId: eventId };
 		expect((await service.request(read)).status).toBe(503);
 	});
+
+	it("aborts upstream RPC immediately when the client disconnects", async () => {
+		const service = await fixture();
+		let sawAbort = false;
+		let entered!: () => void;
+		const rpcEntered = new Promise<void>((resolve) => {
+			entered = resolve;
+		});
+		vi.mocked(service.publisher).mockImplementationOnce(
+			async (_method, _args, signal) =>
+				await new Promise((_resolve, reject) => {
+					entered();
+					signal.addEventListener(
+						"abort",
+						() => {
+							sawAbort = true;
+							reject(signal.reason ?? new Error("aborted"));
+						},
+						{ once: true },
+					);
+				}),
+		);
+		const ac = new AbortController();
+		const pending = service.request(read, { signal: ac.signal }).catch(() => undefined);
+		await rpcEntered;
+		ac.abort();
+		await pending;
+		await vi.waitFor(() => expect(sawAbort).toBe(true));
+	});
 });

@@ -1,55 +1,4 @@
 #!/usr/bin/env python3
-"""Qorpera agent exit (E2): the agent plug and its client map.
-
-A machine creator (the creators of agents' machines, coding machines and Company Computers: members of group
-qorpera-agent-plug) calls `plug` before it
-creates a machine that plugs into the agents' bridge qagent0. `plug` gives the machine the lowest free address in
-10.210.0.0/16 outside 10.210.0.0/24 (kept for the exit's own services) and a MAC made from all four bytes of it, and
-writes two files:
-- the client map entry clients/<address>.json (address, MAC, kind, company, machine, member, LXD project and
-  instance, since), created exclusively, so two creators never get the same address;
-- dnsmasq's static lease dhcp-hosts/<address> ("mac,address"), which dnsmasq reads by itself.
-The machine's LXD card then carries the MAC: nictype bridged, parent qagent0, hwaddr, ipv6.address none, MAC and IPv6
-filtering and port isolation; not ipv4.address (LXD 6.9 refuses it on a bridge it does not manage unless its IPv4
-filter is on: the address lives in the client map, the lease and the bridge rules), and not LXD's IPv4 filtering
-(its forward chain has no DHCP exception, so on a bridge LXD does not manage it drops every DHCP request on its way to
-the exit). The exit's own bridge rules
-(qorpera-agent-exit-bridge.nft) tie each port to its MAC and each MAC to its address instead: a set of LXD ports and
-their MACs, a set of MAC and address pairs, and one DHCP rule per machine (its own MAC, naming itself). Only entries
-LXD backs get into them: a claim LXD does not back gets no traffic at all.
-
-A creator calls `plug` right before each create, after the old instance (if any) is gone, and never reuses an address
-it stored: `plug` is the only source of a machine's address. A repeated `plug` for the
-same instance returns its entry with a new time: the machine is about to be made (again), so one that was seen is not
-unplugged as gone, and one never seen has a new hour to appear.
-
-The reconciler (root, the plug unit) reads LXD every few seconds and keeps the map true:
-- a machine that stopped (asleep) keeps its address and its entry, and its connections are flushed once;
-- a machine that is gone (missing from two reads of LXD in a row after it was seen, or never created within an hour of
-  its last plug) is unplugged: under the plug lock its address is quarantined for 15 minutes and marked unflushed, its
-  lease and per-machine nft state (counts, refused flows, brake, DNS, and reach elements) are cleared, and its entry
-  and seen marker are removed; after releasing the plug lock dnsmasq reloads and its connections are flushed, removing
-  the unflushed marker once the flush succeeds;
-- every entry is checked against its machine's LXD config, a running machine's card must be a port of qagent0, and
-  every machine on qagent0 must have an entry. Anything else is a problem, and a problem makes the exit unhealthy
-  (`qorpera-agent-exit.sh verify` reads <run-dir>/plug.json);
-- the bridge rules (the ports and pairs sets and the per-machine DHCP rules) are kept equal to the entries LXD backs.
-Flushing covers both connection tables: the exit's own, and the node's masqueraded twin of each connection (phase 1).
-A flush that fails is tried again every pass, and its address is not given out until it succeeds.
-
-Creators write the entries, so an entry is only a claim until the reconciler has matched it with LXD. The history,
-<log-dir>/clients-YYYY-MM-DD.jsonl, ties an address to a company only for a matched entry: "plugged" (at the entry's
-time) once it matches, "unplugged" when it goes. An entry that does not match gets a "mismatch" line with the claim,
-what LXD says and the problems (again whenever they change), and is never "plugged"; one that goes without ever
-matching gets "dropped". A machine on qagent0 without an entry gets an "unattributed" line. So the log stays honest
-also against a forged entry, and an address stays tied to its company as long as the flow log is kept.
-
-  qorpera-agent-plug.py plug --kind K --company C --machine M [--member U] --project P --instance I
-  qorpera-agent-plug.py list
-  qorpera-agent-plug.py elements                      (nft statements that fill the bridge rules for `up`)
-  qorpera-agent-plug.py reconcile [--once]            (root)
-  qorpera-agent-plug.py --parse-conntrack             (test: stdin conntrack -L lines; stdout: twins as JSON lines)
-"""
 
 import argparse
 import concurrent.futures
@@ -70,28 +19,21 @@ import time
 import urllib.parse
 
 AGENTS = ipaddress.ip_network("10.210.0.0/16")
-# The exit (10.210.0.1) and any later service of its own live here; machines never get one of these.
 RESERVED = ipaddress.ip_network("10.210.0.0/24")
 BRIDGE = "qagent0"
 EXIT_TABLE = ("inet", "qorpera_agent_exit")
 BRIDGE_TABLE = ("bridge", "qorpera_agent_exit_bridge")
-# The exit's per-machine sets: a machine's counts and refused flows go with it.
 EXIT_SETS = ("new_by_client", "refused_by_client", "open_by_client", "refusal_rate", "refused_flows", "refused_other",
              "dns_allowed")
-# The exit's side of its uplink: in phase 1 the node masquerades it, so each agent connection has a twin on the node.
 UPLINK = "10.209.255.2"
 KINDS = ("machine", "coding", "office")
-# The LXD key that names each kind's machine (the creators set it; company-machine.ts, coding-machine.ts,
-# lxd-office-guest.ts).
 MACHINE_KEY = {
     "machine": "user.qorpera.machine_id",
     "coding": "user.qorpera.machine_id",
     "office": "user.qorpera.office_id",
 }
 QUARANTINE_SECONDS = 15 * 60
-# A plug whose machine never appears in LXD is given up after this long.
 PENDING_SECONDS = 60 * 60
-# Temporary files older than this in the creators' folders are left from a crash and removed.
 STALE_TMP_SECONDS = 10 * 60
 SUBPROCESS_TIMEOUT = 15
 _TIMEOUT_EXPIRED = subprocess.TimeoutExpired
@@ -132,11 +74,9 @@ def candidates():
 
 class Paths:
     def __init__(self, state_dir, run_dir, log_dir):
-        # Written by creators (group qorpera-agent-plug, setgid and sticky):
         self.clients = os.path.join(state_dir, "clients")
         self.dhcp = os.path.join(state_dir, "dhcp-hosts")
         self.lock = os.path.join(state_dir, "plug.lock")
-        # The reconciler's alone (root, 0755): creators only read them.
         self.quarantine = os.path.join(state_dir, "quarantine")
         self.seen = os.path.join(state_dir, "seen")
         self.verified = os.path.join(state_dir, "verified")
@@ -300,12 +240,10 @@ def held(paths, address, at):
     except FileNotFoundError:
         return False
     except (OSError, ValueError, AttributeError):
-        # An unreadable quarantine file keeps the address out of use; the reconciler replaces or removes it.
         return True
 
 
 def seen_since(paths, address):
-    """The time of the entry whose machine the reconciler saw at this address, or None."""
     try:
         return json.loads(read_file(os.path.join(paths.seen, address))).get("since")
     except (OSError, ValueError, AttributeError):
@@ -313,7 +251,6 @@ def seen_since(paths, address):
 
 
 def lock(paths):
-    # flock needs no write access: every creator can take the lock, whoever made the file.
     fd = os.open(paths.lock, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
     fcntl.flock(fd, fcntl.LOCK_EX)
     return fd
@@ -340,9 +277,6 @@ def plug(paths, kind, company, machine, member, project, instance):
             wanted = {"kind": kind, "company": company, "machine": machine, "member": member}
             if any(entry.get(key) != value for key, value in wanted.items()):
                 raise SystemExit(f"{project}/{instance} is already plugged in for another machine ({entry['address']})")
-            # The creator plugs it again: the machine is about to be made (again). A new time tells the reconciler so.
-            # A machine it saw is a new one, not unplugged as gone; one it never saw has a new hour to appear, so a
-            # create retried late is not unplugged as never created while it lands.
             entry = dict(entry, since=now_iso(max(at, parse_iso(entry["since"]) + 1)))
             try:
                 write_replace(paths.entry(entry["address"]), json.dumps(entry, sort_keys=True) + "\n")
@@ -384,7 +318,6 @@ def ensure_lease(paths, entry):
             return
     except (OSError, ValueError, UnicodeDecodeError):
         pass
-    # dnsmasq's unprivileged user reads it: mode 0644 whatever the caller's umask.
     write_replace(path, line, 0o644)
 
 
@@ -483,9 +416,6 @@ def backed(paths, entries, instances, loaded=()):
         if port:
             ports.add((port, entry["hwaddr"]))
     return ok, ports
-
-
-# --- The reconciler (root) ----------------------------------------------------------------------------------------
 
 
 class UnixHTTPConnection(http.client.HTTPConnection):
@@ -616,7 +546,6 @@ def parse_twins(text):
         tokens = line.split()
         if len(tokens) < 3 or tokens[0] not in ("tcp", "udp", "icmp"):
             continue
-        # The first src, dst, ports and icmp id are the original direction, the second ones the reply.
         original, reply = {}, {}
         for token in tokens:
             key, _, value = token.partition("=")
@@ -778,42 +707,37 @@ class Reconciler:
         return len(twins) if done else None
 
     def forget(self, address):
-        """Takes the address out of the exit's per-machine sets: its counts and refused flows are not the next
-        machine's."""
         if not self.nft:
-            return
+            return True
         family, table = EXIT_TABLE
+        ok = True
         statements = []
         listed = self.run(["ip", "netns", "exec", self.args.netns, "nft", "-j", "list", "table", family, table])
         if listed.returncode == 0:
-            # destroy, not delete: an element that times out between the listing and this batch is no error, so
-            # it cannot keep the others in place.
             statements = [f"destroy element {family} {table} {name} {{ {key} }}"
                           for name, key in table_set_keys(listed.stdout, address, EXIT_SETS)]
+        else:
+            ok = False
+            msg = f"cannot list the exit's sets for {address}: {listed.stderr.strip()[:200]}"
+            self.problems.append(msg)
+            print(msg, flush=True)
         if statements:
             result = self.run(["ip", "netns", "exec", self.args.netns, "nft", "-f", "-"],
                               input="\n".join(statements) + "\n")
             if result.returncode != 0:
-                print(f"cannot clear {address} from the exit's sets: {result.stderr.strip()[:200]}", flush=True)
-        # The brake's map too, without a listing (destroying no element is no error): while the guard is down, a
-        # machine's element can outlive the quarantine and brake the next machine at this address. On its own, so
-        # rules without the map still have their sets cleared.
-        result = self.run(["ip", "netns", "exec", self.args.netns, "nft", "destroy", "element", family, table, "braked",
-                           f"{{ {address} }}"])
-        if result.returncode != 0:
-            print(f"cannot clear {address} from the exit's braked map: {result.stderr.strip()[:200]}", flush=True)
-        # And its names (E8b): the names reconciler drops an unverified machine's element within a pass, but while it is
-        # down the next machine at this address would ask the old company's resolver.
-        result = self.run(["ip", "netns", "exec", self.args.netns, "nft", "destroy", "element", family, table, "dns_port",
-                           f"{{ {address} }}"])
-        if result.returncode != 0:
-            print(f"cannot clear {address} from the exit's DNS map: {result.stderr.strip()[:200]}", flush=True)
-        # And where it may go (E8c), for the same reason: the next machine at this address would get the old
-        # company's rules.
-        result = self.run(["ip", "netns", "exec", self.args.netns, "nft", "destroy", "element", family, table, "reach",
-                           f"{{ {address} }}"])
-        if result.returncode != 0:
-            print(f"cannot clear {address} from the exit's reach map: {result.stderr.strip()[:200]}", flush=True)
+                ok = False
+                msg = f"cannot clear {address} from the exit's sets: {result.stderr.strip()[:200]}"
+                self.problems.append(msg)
+                print(msg, flush=True)
+        for map_name, label in (("braked", "braked map"), ("dns_port", "DNS map"), ("reach", "reach map")):
+            result = self.run(["ip", "netns", "exec", self.args.netns, "nft", "destroy", "element", family, table,
+                               map_name, f"{{ {address} }}"])
+            if result.returncode != 0:
+                ok = False
+                msg = f"cannot clear {address} from the exit's {label}: {result.stderr.strip()[:200]}"
+                self.problems.append(msg)
+                print(msg, flush=True)
+        return ok
 
     def bridge_state(self):
         """What the bridge rules hold now: the ports and pairs sets, the dhcp chain's per-machine rules (by their
@@ -852,17 +776,14 @@ class Reconciler:
         return ports, clients, comments, bare_drop
 
     def sync_bridge(self, entries, ports):
-        """Keeps the bridge rules equal to the entries LXD backs and their ports, in one transaction. Read back every
-        pass, so a restart or a crash (and the plain hand edits) are set right within a pass."""
         if not self.nft:
             return
         state = self.bridge_state() if self._pass_bridge_state is _UNSET else self._pass_bridge_state
         if state is None:
             return
-        current_ports = {(t[0].lower(), t[1]) if len(t) == 2 else t for t in state[0]}
-        wanted = ({(p.lower(), m) for p, m in ports}, {(e["hwaddr"], e["address"]) for e in entries.values()},
+        wanted = ({(p, m) for p, m in ports}, {(e["hwaddr"], e["address"]) for e in entries.values()},
                   sorted(entries), True)
-        if (current_ports, state[1], state[2], state[3]) == wanted:
+        if (state[0], state[1], state[2], state[3]) == wanted:
             return
         batch = elements(entries, ports, fresh=True)
         result = self.run(["nft", "-f", "-"], input="\n".join(batch) + "\n")
@@ -870,11 +791,9 @@ class Reconciler:
             self.problems.append(f"cannot update the bridge rules: {result.stderr.strip()[:200]}")
 
     def unplug(self, entry, reason):
-        """Takes the plug lock to re-read the entry (aborting on a newer re-plug), write quarantine and unflushed
-        markers, clear per-machine nft state, and remove lease/entry/seen state; then releases the lock before
-        reloading dnsmasq and flushing connections (removing unflushed once flush succeeds)."""
         address = entry["address"]
         fd = lock(self.paths)
+        forgot = False
         try:
             try:
                 now = read_entry(self.paths.entry(address), address)
@@ -884,7 +803,6 @@ class Reconciler:
                 now = entry
             if now is not None and now["since"] != entry["since"]:
                 return False
-            # Quarantine first: from here on no plug can take the address, whatever happens next.
             quarantine = {"until": time.time() + QUARANTINE_SECONDS, "reason": reason, "company": entry["company"],
                           "machine": entry["machine"], "instance": f"{entry['project']}/{entry['instance']}"}
             write_replace(os.path.join(self.paths.quarantine, address), json.dumps(quarantine, sort_keys=True) + "\n")
@@ -894,10 +812,9 @@ class Reconciler:
             verified = os.path.lexists(os.path.join(self.paths.verified, address))
             for directory in (self.paths.verified, self.paths.noted, self.paths.stopped, self.paths.missing):
                 remove(os.path.join(directory, address))
-            self.forget(address)
+            forgot = self.forget(address)
             self.history("unplugged" if verified else "dropped", entry, reason=reason)
             remove(self.paths.entry(address))
-            # Last: while the seen marker is there, no plug takes the address.
             remove(os.path.join(self.paths.seen, address))
         finally:
             os.close(fd)
@@ -905,7 +822,7 @@ class Reconciler:
         if reload.returncode != 0:
             why = reload.stderr.strip()[:200]
             self.problems.append(f"cannot reload the name service after unplugging {address}: {why}")
-        if self.flush(address) is not None:
+        if self.flush(address) is not None and forgot:
             remove(os.path.join(self.paths.unflushed, address))
         print(f"unplugged {address} ({entry['project']}/{entry['instance']}): {reason}", flush=True)
         return True
@@ -936,11 +853,9 @@ class Reconciler:
     def pass_once(self):
         self.problems = []
         at = time.time()
-        # LXD first, then the map: a plug always comes before its machine, so every machine in this view of LXD
-        # already has its entry, and an entry's machine missing from it was really gone when LXD was read.
         try:
             instances = lxd_instances(self.args.lxd_socket, self.args.lxd_fixture)
-        except Exception as error:  # noqa: BLE001 - LXD unreadable: change nothing, report it
+        except Exception as error:
             self.problems.append(f"cannot read LXD: {error}")
             return self.write_status(at, read_entries(self.paths)[0])
         entries, broken = read_entries(self.paths)
@@ -956,7 +871,7 @@ class Reconciler:
                 try:
                     self.note(f"stray-{project}-{name}", json.dumps(cards, sort_keys=True),
                               lambda: self.history("unattributed", stray, cards=cards))
-                except Exception as error:  # noqa: BLE001 - logged as a problem; the pass goes on
+                except Exception as error:
                     self.problems.append(f"cannot log {project}/{name}: {error}"[:300])
         sorted_entries = sorted(entries.items(), key=lambda item: ipaddress.ip_address(item[0]))
         recheck_keys = []
@@ -974,7 +889,7 @@ class Reconciler:
             for project, name in recheck_keys:
                 try:
                     fresh = lxd_instance(self.args.lxd_socket, self.args.lxd_fixture, project, name)
-                except Exception as error:  # noqa: BLE001 - fail closed if confirmation read fails
+                except Exception as error:
                     self.problems.append(f"cannot re-read {project}/{name}: {error}"[:300])
                     continue
                 if fresh is None:
@@ -984,12 +899,12 @@ class Reconciler:
         for address, entry in sorted_entries:
             try:
                 self.reconcile_entry(at, address, entry, by_name.get((entry["project"], entry["instance"])))
-            except Exception as error:  # noqa: BLE001 - one entry never stops the pass for the others
+            except Exception as error:
                 self.problems.append(f"{where(entry)}: {type(error).__name__}: {error}"[:300])
         for stage in (lambda: self.after_entries(at, entries), lambda: self.tidy(at)):
             try:
                 stage()
-            except Exception as error:  # noqa: BLE001 - a later stage, and the bridge rules, still run
+            except Exception as error:
                 self.problems.append(f"{type(error).__name__}: {error}"[:300])
         entries = read_entries(self.paths)[0]
         state = self.bridge_state() if self.nft else None
@@ -1010,7 +925,6 @@ class Reconciler:
         missing = os.path.join(self.paths.missing, address)
         if instance is None:
             if seen_since(self.paths, address) == entry["since"]:
-                # Gone only when two reads in a row miss it: one odd read of LXD never unplugs anything.
                 if os.path.lexists(missing):
                     self.unplug(entry, "the machine is gone")
                 else:
@@ -1027,7 +941,6 @@ class Reconciler:
         self.problems += check_port(entry, instance)
         problems = check_machine(entry, instance)
         if problems:
-            # A claim LXD does not back: unhealthy, logged, never attributed.
             self.problems += problems
             self.mismatch(entry, instance, problems)
         else:
@@ -1043,7 +956,6 @@ class Reconciler:
             remove(stopped)
 
     def after_entries(self, at, entries):
-        # A seen marker without its entry: the entry was removed by hand. Unplug the address from the marker's copy.
         for name in os.listdir(self.paths.seen):
             if name.startswith(".") or name in entries or os.path.lexists(self.paths.entry(name)):
                 continue
@@ -1058,8 +970,7 @@ class Reconciler:
                 continue
             if self.flush(name) is None:
                 self.problems.append(f"the connections of {name}, unplugged, could not be ended yet")
-            else:
-                self.forget(name)
+            elif self.forget(name):
                 remove(os.path.join(self.paths.unflushed, name))
 
     def write_status(self, at, entries):
@@ -1094,8 +1005,6 @@ def main():
     )
     parser.add_argument("--netns", default="qexit")
     parser.add_argument("--lxd-socket", default="/var/snap/lxd/common/lxd/unix.socket")
-    # Test only: the instances from a JSON file instead of LXD, another way to reload the name service, and flushes
-    # written to a file instead of done (QORPERA_AGENT_PLUG_NFT=0 also leaves nft alone).
     parser.add_argument("--lxd-fixture", default=env("QORPERA_AGENT_PLUG_LXD_FIXTURE"))
     parser.add_argument("--reload-dns", default=env("QORPERA_AGENT_PLUG_RELOAD_DNS",
                                                     "systemctl reload qorpera-agent-exit-dns.service"))
@@ -1123,8 +1032,6 @@ def main():
         entries = sorted(read_entries(paths)[0].values(), key=lambda e: ipaddress.ip_address(e["address"]))
         print(json.dumps(entries, indent=1))
     elif args.command == "elements":
-        # For `up`: entries LXD backed when last seen, and the ports the bridge rules hold now (LXD is never asked:
-        # at boot it waits for the exit). The reconciler sets both right within a pass.
         entries = {a: e for a, e in read_entries(paths)[0].items() if os.path.lexists(os.path.join(paths.verified, a))}
         for line in elements(entries, current_ports()):
             print(line)
@@ -1135,11 +1042,11 @@ def main():
         while True:
             try:
                 reconciler.pass_once()
-            except Exception as error:  # noqa: BLE001 - one bad pass is reported; the next one runs
+            except Exception as error:
                 reconciler.problems = [f"{type(error).__name__}: {error}"[:300]]
                 try:
                     reconciler.write_status(time.time(), {})
-                except Exception as status_error:  # noqa: BLE001
+                except Exception as status_error:
                     print(f"cannot write plug status: {status_error}", file=sys.stderr, flush=True)
             if args.once:
                 return

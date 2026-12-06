@@ -12,21 +12,15 @@ import {
 import { validTarget } from "./protocol.ts";
 
 const UTF8_FATAL = new TextDecoder("utf-8", { fatal: true });
+const CORE_COOLDOWN_MS = 2_000;
 
-/** Who a mount reads as. A step 1 operator mount reads as a member or the platform; a machine view (step 2 on) as
- * the core's view actor, whose pass the folder service holds. */
 export type FolderActor =
 	| { readonly kind: "member"; readonly userId: string }
 	| { readonly kind: "platform" }
 	| { readonly kind: "view"; readonly viewId: string; readonly pass: string };
 
-/** Who a change set is committed as. A command view's last one says `final` (F3 4b, migration 20260930183000): the core
- * closes the view with it, whether it saved anything or not. */
 export type CommitActor = FolderActor | (Extract<FolderActor, { kind: "view" }> & { readonly final: true });
 
-/** The authority an agent's listing names for an entry (C1b-2 `qorpera_folder_read_receipt`). A run box's mount
- * logs it with each read and the run's native host releases it, so the core files the read without checking the path
- * again; a stale or missing one only costs the core that check. Members and the platform get none. */
 export interface CoreReceipt {
 	readonly resourceId: string;
 	readonly resourceRevision: number;
@@ -34,13 +28,10 @@ export interface CoreReceipt {
 	readonly grantRevision: number | null;
 }
 
-/** An entry as `qorpera_folder_entry_json` gives it (20260928120000). */
 export interface CoreEntry {
 	readonly path: string;
 	readonly kind: "file" | "folder" | "symlink";
-	/** The core's version id of the path (a uuid). */
 	readonly version: string;
-	/** A link's target (20260930380000), as written; only a link has one. */
 	readonly target?: string;
 	readonly manifestSha256?: string;
 	readonly fileSha256?: string;
@@ -48,7 +39,7 @@ export interface CoreEntry {
 	readonly mediaType?: string;
 	readonly executable?: boolean;
 	readonly updatedAt?: string;
-	/** Only in an agent's listing (a run box's view). */
+	readonly updatedAtMs?: number;
 	readonly authority?: CoreReceipt;
 }
 
@@ -65,8 +56,6 @@ export interface ViewFingerprint {
 	readonly entriesDigest: string;
 }
 
-/** One change of a change set on the feed (20260928237000). A move's arrival names the version the path had where it
- * came from (`priorVersion`), when the actor may read that path too. */
 export interface FeedChange extends CoreEntry {
 	readonly op: "write" | "mkdir" | "delete" | "move_out" | "move_in" | "copy";
 	readonly priorVersion?: string;
@@ -85,13 +74,11 @@ export interface FeedPage {
 	readonly asOfSeq: number;
 	readonly resync: boolean;
 	readonly events: readonly FeedEvent[];
-	/** Where to continue; null on a resync answer. */
 	readonly next: { readonly afterSeq: number; readonly cursor: FeedCursor | null } | null;
 	readonly more: boolean;
 }
 
 export interface FolderCore {
-	/** One page of the actor's whole tree, in the core's key order, after the path `after`. */
 	list(environmentId: string, actor: FolderActor, after: string | null, signal?: AbortSignal): Promise<ListPage>;
 	viewFingerprint?(environmentId: string, actor: FolderActor, signal?: AbortSignal): Promise<ViewFingerprint>;
 	feed(
@@ -101,16 +88,8 @@ export interface FolderCore {
 		cursor: FeedCursor | null,
 		signal?: AbortSignal,
 	): Promise<FeedPage>;
-	/** The change number of each company folder named (missing ones are left out). */
 	clocks(environmentIds: readonly string[], signal?: AbortSignal): Promise<Map<string, number>>;
-	/** The company's storage profile, through the core's download check of one object the actor may read. The check
-	 * also refuses a company being deleted, for every actor. */
 	objectProfile(environmentId: string, actor: FolderActor, sha256: string, signal?: AbortSignal): Promise<string>;
-	/** Extends a machine view's lease (120 s) or learns that it closed (C1b-3a `qorpera_folder_view_renew`). An open
-	 * answer says what the view is and which machine it belongs to (F3 4a). `unsavedSince`: since when the view has
-	 * had changes not published (an ISO time), or null; a desktop's keeps its seat in use. `service`: this service's id
-	 * (F3 5a `served_by`): a coding view's first renewal names its service, and a renewal from another service while
-	 * that one has not stopped cleanly closes the view (`service_crashed`). Other kinds ignore it. */
 	renewView(
 		viewId: string,
 		pass: string,
@@ -118,13 +97,8 @@ export interface FolderCore {
 		service: string,
 		signal?: AbortSignal,
 	): Promise<ViewRenewal>;
-	/** Clears `served_by` on every view this service served (F3 5a `qorpera_folder_service_stopped`), once every read it
-	 * recorded is released and everything is published; the views stay open for the next service. The views cleared. */
 	serviceStopped(service: string, signal?: AbortSignal): Promise<number>;
-	/** Opens an upload intent for a manifest (C1D §3.1): which of its objects the actor holds already. */
 	openUpload(environmentId: string, actor: FolderActor, manifest: string, signal?: AbortSignal): Promise<UploadOpen>;
-	/** The company an intent's object goes to (C1D §3.2's authorization, a plain read): the storage profile, for a view
-	 * with no file to learn it from yet. */
 	uploadProfile(
 		environmentId: string,
 		actor: FolderActor,
@@ -133,11 +107,8 @@ export interface FolderCore {
 		bytes: number,
 		signal?: AbortSignal,
 	): Promise<string>;
-	/** Seals an intent once all its objects are held or put (C1D §3.4). */
 	sealUpload(environmentId: string, actor: FolderActor, intentId: string, signal?: AbortSignal): Promise<UploadSeal>;
-	/** Extends an open or sealed intent (C1D §3.5); returns its new expiry. */
 	renewUpload(environmentId: string, actor: FolderActor, intentId: string, signal?: AbortSignal): Promise<string>;
-	/** One change set (core §3). A final one may be empty. */
 	commit(
 		environmentId: string,
 		actor: CommitActor,
@@ -145,10 +116,7 @@ export interface FolderCore {
 		units: readonly unknown[],
 		signal?: AbortSignal,
 	): Promise<CommitAnswer>;
-	/** The files one commit kept as conflict copies on its receipt (P17), by unit and file. */
 	conflictCopies(environmentId: string, commitId: string, signal?: AbortSignal): Promise<readonly ConflictCopy[]>;
-	/** Releases a view's reads (core §6, at most 10,000): the core files them in the view's read set, and in its run's
-	 * when it acts for one. The same id with the same reads replays; with other reads it is refused. */
 	releaseReads(
 		environmentId: string,
 		actor: Extract<FolderActor, { kind: "view" }>,
@@ -156,15 +124,12 @@ export interface FolderCore {
 		reads: readonly ReleasedRead[],
 		signal?: AbortSignal,
 	): Promise<ReleaseAnswer>;
-	/** Takes the lease on one shared git file for a view creating its lock file `<path>.lock` (5b, core §6): the view
-	 * holds it until it renames the lock onto the file (`gitPublish`) or removes it (`gitLeaseRelease`). */
 	gitLeaseTake(
 		environmentId: string,
 		actor: Extract<FolderActor, { kind: "view" }>,
 		path: string,
 		signal?: AbortSignal,
 	): Promise<GitLease>;
-	/** Ends a lease: with no units it publishes nothing; with deletes of the file and its reflog it publishes those. */
 	gitLeaseRelease(
 		environmentId: string,
 		actor: Extract<FolderActor, { kind: "view" }>,
@@ -172,13 +137,11 @@ export interface FolderCore {
 		units: readonly unknown[] | null,
 		signal?: AbortSignal,
 	): Promise<GitPublish | null>;
-	/** Drops every lease the view holds, as at a boundary; answers the files whose leases it dropped. */
 	gitLeasesDrop(
 		environmentId: string,
 		actor: Extract<FolderActor, { kind: "view" }>,
 		signal?: AbortSignal,
 	): Promise<readonly string[]>;
-	/** Publishes a lease's file and reflog with the objects they name, whole or not at all; a publish ends the lease. */
 	gitPublish(
 		environmentId: string,
 		actor: Extract<FolderActor, { kind: "view" }>,
@@ -193,6 +156,7 @@ export interface FolderCore {
 		database: string | null,
 		signal?: AbortSignal,
 	): Promise<MachineDataPass>;
+	circuitOpen?(): boolean;
 	close?(): void;
 }
 
@@ -205,8 +169,6 @@ export const NO_SUCH_DATABASE = "Data pass has no such database";
 export const TOO_MANY_DATA_FOLDERS = "Data pass would look through more than 5,000 folders under data/";
 export const TOO_MANY_DATA_FILES = "Data pass would keep more than 1,000 files";
 
-/** One file or link a commit kept on its receipt: the unit (1-based, as the answer numbers them) and the file in it.
- * A link's copy holds its target and no manifest. */
 export type ConflictCopy = {
 	readonly unit: number;
 	readonly file: number;
@@ -218,7 +180,6 @@ export type ConflictCopy = {
 
 export interface UploadOpen {
 	readonly intentId: string;
-	/** The objects the actor holds already: it puts only the others. */
 	readonly present: readonly string[];
 }
 
@@ -237,13 +198,11 @@ export type UploadSeal =
 
 export type CommitOutcomeKind = "saved" | "conflict" | "refused" | "denied" | "waiting_for_review";
 
-/** One unit's outcome, in the change set's order. */
 export interface CommitOutcome {
 	readonly unit: number;
 	readonly outcome: CommitOutcomeKind;
 	readonly reason: string | null;
 	readonly version: string | null;
-	/** A rule's refusal: the first problem the core names, its stable code and plain message (C6: layout_authoring). */
 	readonly problem?: CommitProblem;
 }
 
@@ -254,15 +213,12 @@ export interface CommitProblem {
 
 export interface CommitAnswer {
 	readonly commitId: string;
-	/** Null when nothing saved. */
 	readonly seq: number | null;
 	readonly units: readonly CommitOutcome[];
 }
 
 const OUTCOMES = new Set(["saved", "conflict", "refused", "denied", "waiting_for_review"]);
 
-/** The output hash a view's release names: none (the core wants 64 hex digits; a run's release names the text it
- * showed). */
 const NO_OUTPUT = "0".repeat(64);
 
 function hashOf(value: unknown, what: string): string {
@@ -317,8 +273,6 @@ export function parseCommitAnswer(value: unknown, units: number): CommitAnswer {
 			if (u.unit !== index + 1 || typeof u.outcome !== "string" || !OUTCOMES.has(u.outcome))
 				invalidAnswer("commit unit");
 			if (u.reason !== undefined && typeof u.reason !== "string") invalidAnswer("commit reason");
-			// The first problem a rule names, when it has a code and a message; only the report's words, so never a reason
-			// to refuse the answer.
 			const first: unknown = Array.isArray(u.problems) ? u.problems[0] : undefined;
 			const problem =
 				typeof first === "object" &&
@@ -356,11 +310,6 @@ export function parseConflictCopies(value: unknown): ConflictCopy[] {
 	});
 }
 
-/** An open view's `kind` (`run_box`, `computer_desktop`, `coding_session`, `code_host`, …), `machineId`: the machine
- * allocation it was opened on (migration 20260930104000), null for a run box and a code host's; `companyId`: its
- * company (the storage profile, every kind); `codingMachineId`: a coding session's machine (F3 5a,
- * `qorpera_coding_machines.id`), null for every other kind. `service_crashed`: the service that served a coding view
- * did not stop cleanly, so reads it served may never have been released (F3 5a). */
 export type ViewRenewal =
 	| {
 			readonly state: "open";
@@ -411,11 +360,6 @@ export function parseViewRenewal(value: unknown): ViewRenewal {
 	invalidAnswer("view renewal");
 }
 
-/** The core refused: `denied` (42501, the actor may not read this any more), `unreadable` (42501, a read being
- * released is no longer readable: the view's saves wait until its reads are released, which never happens now),
- * `run_ended` (42501, the run the view acts for has ended), `stopped` (55000, the company is paused or being deleted),
- * `invalid` (the request or the company does not fit: 22023, 0A000, P0002). `said` keeps the core's message. The
- * database answered, so the dependency circuit stays closed. */
 export class CoreRefusal extends ObjectDependencyError {
 	readonly reason: "denied" | "unreadable" | "run_ended" | "stopped" | "invalid";
 	readonly said: string | undefined;
@@ -427,26 +371,15 @@ export class CoreRefusal extends ObjectDependencyError {
 		this.said = said;
 	}
 
-	/** 42501, for whichever reason: the actor may not do this (any more). */
 	get forbidden(): boolean {
 		return this.status === 403;
 	}
 }
 
-/** The core's refusal of a member-held view's release (20260928259230): such a view records no reads. */
 export const MEMBER_HELD_READS = "A member-held view records no reads";
-
-/** The core's refusal of a command view's save after its command ended (20260930183000): only the final one saves
- * now, so the view waits for it. */
 export const COMMAND_ENDED = "Folder view command has ended";
-
-/** The core's refusal of a save whose actor's read set holds a read no longer readable (a run's, and from F3 5a a
- * coding machine's, rechecked at rank 10). Kept `denied` for a run box, a desktop and a command (4c); a coding view's
- * is `unreadable`, which moves its machine (F3 step 5, "Reads" rule 4). */
 export const READ_UNREADABLE = "A read is no longer readable";
 
-/** One read a view releases, as `qorpera_folder_record_release` takes it: the path, the version read (null for a
- * folder's listing), and the receipt it was read under. */
 export interface ReleasedRead {
 	readonly path: string;
 	readonly version: string | null;
@@ -455,7 +388,6 @@ export interface ReleasedRead {
 
 export interface ReleaseAnswer {
 	readonly releaseId: string;
-	/** True when the core had filed this release already (the same id and reads). */
 	readonly replay: boolean;
 }
 
@@ -497,22 +429,17 @@ export function parseMachineDataPass(value: unknown): MachineDataPass {
 	};
 }
 
-/** The versions a git lease's holder writes over (5b): the file, its reflog and `packed-refs`, each null when no such
- * file is live. */
 export interface GitVersions {
 	readonly file: string | null;
 	readonly reflog: string | null;
 	readonly packedRefs: string | null;
 }
 
-/** A lease on one shared git file (5b `qorpera_folder_git_lease_take`, core §6's lock protocol): held by this view,
- * busy while another view (or the platform's maintenance) holds it, or refused for the path. */
 export type GitLease =
 	| { readonly state: "held"; readonly leaseId: string; readonly path: string; readonly versions: GitVersions }
 	| { readonly state: "busy"; readonly leaseUntil: string; readonly reason: string | null }
 	| { readonly state: "refused"; readonly reason: string };
 
-/** A git publish: one change set, saved whole or not at all. */
 export interface GitPublish extends CommitAnswer {
 	readonly published: boolean;
 }
@@ -558,7 +485,6 @@ export function parseDroppedLeases(value: unknown): readonly string[] {
 	return value as string[];
 }
 
-/** The core's answer did not have the shape this service knows. Counted as an unavailable dependency. */
 export class CoreAnswerError extends ObjectDependencyError {
 	constructor(what: string) {
 		super(503);
@@ -581,7 +507,6 @@ function answerRecord(value: unknown, what: string): Record<string, unknown> {
 	}
 }
 
-/** A version id, as the core makes them (`gen_random_uuid()`). */
 function versionOf(value: unknown): string {
 	if (typeof value !== "string" || !isUuid(value)) invalidAnswer("version");
 	return value;
@@ -596,16 +521,21 @@ function seqOf(value: unknown, what: string): number {
 	return value;
 }
 
-/** A receipt, checked whole: the core gives exactly these four, the grant's two together (a rules path has none). */
+function isRevision(value: unknown): value is number {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
 function receiptOf(value: unknown): CoreReceipt {
 	const r = answerRecord(value, "receipt");
-	const keys = Object.keys(r).sort().join();
-	const revision = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 	if (
-		keys !== "grantId,grantRevision,resourceId,resourceRevision" ||
+		Object.keys(r).length !== 4 ||
+		!Object.hasOwn(r, "resourceId") ||
+		!Object.hasOwn(r, "resourceRevision") ||
+		!Object.hasOwn(r, "grantId") ||
+		!Object.hasOwn(r, "grantRevision") ||
 		!isUuid(r.resourceId) ||
-		!revision(r.resourceRevision) ||
-		(r.grantId === null ? r.grantRevision !== null : !isUuid(r.grantId) || !revision(r.grantRevision))
+		!isRevision(r.resourceRevision) ||
+		(r.grantId === null ? r.grantRevision !== null : !isUuid(r.grantId) || !isRevision(r.grantRevision))
 	)
 		invalidAnswer("receipt");
 	return {
@@ -616,9 +546,6 @@ function receiptOf(value: unknown): CoreReceipt {
 	};
 }
 
-/** An entry or a feed change, checked field by field; unknown fields (seq, priorVersion) are dropped. A removal on the
- * feed names no content. An agent's listing gives each entry its receipt (null where the path has no resource). A
- * link holds its target and nothing of a file's; the feed gives every other change a null target. */
 function entryOf(value: unknown, removal = false): CoreEntry {
 	const e = answerRecord(value, "entry");
 	if (
@@ -638,6 +565,7 @@ function entryOf(value: unknown, removal = false): CoreEntry {
 		mediaType?: string;
 		executable?: boolean;
 		updatedAt?: string;
+		updatedAtMs?: number;
 		authority?: CoreReceipt;
 	} = { path: e.path, kind: e.kind, version: versionOf(e.version) };
 	if (e.authority !== undefined && e.authority !== null) out.authority = receiptOf(e.authority);
@@ -659,8 +587,11 @@ function entryOf(value: unknown, removal = false): CoreEntry {
 		out.executable = e.executable;
 	}
 	if (e.updatedAt !== undefined) {
-		if (typeof e.updatedAt !== "string" || Number.isNaN(Date.parse(e.updatedAt))) invalidAnswer("time");
+		if (typeof e.updatedAt !== "string") invalidAnswer("time");
+		const ms = Date.parse(e.updatedAt);
+		if (Number.isNaN(ms)) invalidAnswer("time");
 		out.updatedAt = e.updatedAt;
+		out.updatedAtMs = ms;
 	}
 	if (!removal && out.kind === "file" && (out.manifestSha256 === undefined || out.bytes === undefined))
 		invalidAnswer("file entry");
@@ -814,7 +745,13 @@ export class SupabaseFolderCore implements FolderCore {
 			this.#ownedTransport = createNodeTransport(options.ca !== undefined ? { ca: options.ca } : {});
 			this.#transport = this.#ownedTransport.request;
 		}
-		this.#api = new ObjectDependency(options.requestTimeoutMs ?? 15_000, 2_000);
+		this.#api = new ObjectDependency(options.requestTimeoutMs ?? 15_000, CORE_COOLDOWN_MS);
+	}
+
+	circuitOpen(): boolean {
+		const health = this.#api.health();
+		if (health.status !== "unavailable" || health.checkedAt === undefined) return false;
+		return Date.now() - Date.parse(health.checkedAt) < CORE_COOLDOWN_MS;
 	}
 
 	close(): void {
@@ -843,6 +780,8 @@ export class SupabaseFolderCore implements FolderCore {
 				"qorpera_folder_view_fingerprint",
 				{ p_environment_id: environmentId, p_actor: actorJson(actor) },
 				signal,
+				[],
+				true,
 			),
 		);
 	}
@@ -892,6 +831,8 @@ export class SupabaseFolderCore implements FolderCore {
 				"qorpera_folder_authorize_object_download",
 				{ p_environment_id: environmentId, p_actor: actorJson(actor), p_sha256: sha256 },
 				signal,
+				[],
+				true,
 			),
 			"download check",
 		);
@@ -916,6 +857,8 @@ export class SupabaseFolderCore implements FolderCore {
 				"qorpera_folder_view_renew",
 				{ p_view_id: viewId, p_pass: pass, p_unsaved_since: unsavedSince, p_service: service },
 				signal,
+				[],
+				true,
 			),
 		);
 	}
@@ -953,6 +896,8 @@ export class SupabaseFolderCore implements FolderCore {
 					p_bytes: bytes,
 				},
 				signal,
+				[],
+				true,
 			),
 			"upload check",
 		);
@@ -977,6 +922,8 @@ export class SupabaseFolderCore implements FolderCore {
 				"qorpera_folder_renew_upload",
 				{ p_environment_id: environmentId, p_actor: actorJson(actor), p_intent: intentId },
 				signal,
+				[],
+				true,
 			),
 			"upload renewal",
 		);
@@ -1007,6 +954,8 @@ export class SupabaseFolderCore implements FolderCore {
 					p_units: units,
 				},
 				signal,
+				[],
+				true,
 			),
 			units.length,
 		);
@@ -1018,6 +967,8 @@ export class SupabaseFolderCore implements FolderCore {
 				"qorpera_folder_conflict_copies_of",
 				{ p_environment_id: environmentId, p_commit_id: commitId },
 				signal,
+				[],
+				true,
 			),
 		);
 	}
@@ -1040,6 +991,8 @@ export class SupabaseFolderCore implements FolderCore {
 					p_output_sha256: NO_OUTPUT,
 				},
 				signal,
+				[],
+				true,
 			),
 			releaseId,
 			reads.length,
@@ -1106,6 +1059,8 @@ export class SupabaseFolderCore implements FolderCore {
 					p_units: units,
 				},
 				signal,
+				[],
+				true,
 			),
 			units.length,
 		);
@@ -1123,6 +1078,7 @@ export class SupabaseFolderCore implements FolderCore {
 				{ p_environment_id: environmentId, p_actor: actorJson(actor), p_database: database },
 				signal,
 				["54000"],
+				true,
 			),
 		);
 	}
@@ -1131,14 +1087,14 @@ export class SupabaseFolderCore implements FolderCore {
 		try {
 			return await this.#request(
 				`/rest/v1/rpc/${name}`,
-				{ method: "POST", body: JSON.stringify({ ...args, p_limit: CORE_PAGE }) },
+				{ method: "POST", body: JSON.stringify({ ...args, p_limit: CORE_PAGE }), idempotent: true },
 				signal,
 				[],
 				true,
 			);
 		} catch (error) {
 			if (!(error instanceof CoreResponseTooLarge)) throw error;
-			return this.#rpc(name, { ...args, p_limit: CORE_PAGE_FALLBACK }, signal);
+			return this.#rpc(name, { ...args, p_limit: CORE_PAGE_FALLBACK }, signal, [], true);
 		}
 	}
 
@@ -1147,13 +1103,19 @@ export class SupabaseFolderCore implements FolderCore {
 		args: Record<string, unknown>,
 		signal?: AbortSignal,
 		invalid: readonly string[] = [],
+		idempotent = false,
 	): Promise<unknown> {
-		return this.#request(`/rest/v1/rpc/${name}`, { method: "POST", body: JSON.stringify(args) }, signal, invalid);
+		return this.#request(
+			`/rest/v1/rpc/${name}`,
+			{ method: "POST", body: JSON.stringify(args), ...(idempotent ? { idempotent: true } : {}) },
+			signal,
+			invalid,
+		);
 	}
 
 	async #request(
 		path: string,
-		init: { method: "GET" | "POST"; body?: string },
+		init: { method: "GET" | "POST"; body?: string; idempotent?: boolean },
 		caller?: AbortSignal,
 		invalid: readonly string[] = [],
 		retryTooLarge = false,
@@ -1180,7 +1142,6 @@ export class SupabaseFolderCore implements FolderCore {
 				value = undefined;
 			}
 			if (response.status < 200 || response.status > 299) {
-				// PostgREST's error code: the core's refusals are one company's state, not the database's health.
 				const error = value && typeof value === "object" ? (value as Record<string, unknown>) : {};
 				const said = typeof error.message === "string" ? error.message : undefined;
 				if (error.code === "42501")

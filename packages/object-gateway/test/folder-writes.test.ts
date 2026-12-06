@@ -4,6 +4,7 @@ import { type AddressInfo, connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { CoreRefusal, type ViewFingerprint } from "../src/folder-service/core.ts";
 import { NasObjects } from "../src/folder-service/objects.ts";
 import { MAX_COMMIT_STRUCTURED_BYTES, STRUCTURED_TOO_LARGE } from "../src/folder-service/plan.ts";
 import {
@@ -30,6 +31,7 @@ import {
 	manifestText,
 	STAGE_CONCURRENCY,
 } from "../src/folder-service/staging.ts";
+import { ViewTree } from "../src/folder-service/view-tree.ts";
 import {
 	ALLOCATION,
 	BRIDGE,
@@ -54,11 +56,8 @@ import {
 	writableGrants,
 } from "./folder-service-fixtures.ts";
 
-/** Writes through the mount (F3 step 3c): the folder service's pending changes, staging and boundaries, against the
- * stand-in core and share (RUNTIME-FOLDER-WRITES.md). */
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
-	// Last in, first out: a socket's clients go before the server, which closes only once they have.
 	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
@@ -73,6 +72,8 @@ async function fixture(
 		platform?: boolean;
 		cacheBytes?: number;
 		maxBoundaryBatches?: number;
+		retryBackoffMs?: number;
+		reloadMs?: number;
 		wrapUploads?: (inner: FakeUploads) => FolderUploads;
 	} = {},
 ) {
@@ -90,6 +91,8 @@ async function fixture(
 			log: () => undefined,
 			...(options.now ? { now: options.now } : {}),
 			...(options.maxBoundaryBatches !== undefined ? { maxBoundaryBatches: options.maxBoundaryBatches } : {}),
+			...(options.retryBackoffMs !== undefined ? { retryBackoffMs: options.retryBackoffMs } : {}),
+			...(options.reloadMs !== undefined ? { reloadMs: options.reloadMs } : {}),
 		});
 	let service = start();
 	const handles: ViewHandle[] = [];
@@ -103,7 +106,6 @@ async function fixture(
 		handles.push(handle);
 		return handle;
 	};
-	/** The service stopped and started again: what was pending is gone; the machine's version map is not. */
 	const restart = (): void => {
 		for (const h of handles.splice(0)) h.release();
 		service.stop();
@@ -112,7 +114,6 @@ async function fixture(
 	return { root, core, objects, uploads, service, open, restart };
 }
 
-/** A small file, written as the folder program writes it: opened with truncate, its one chunk, closed. */
 async function write(view: ViewHandle, path: string, text: string, base?: string): Promise<void> {
 	const { handle } = await view.open({
 		path,
@@ -136,7 +137,6 @@ async function read(view: ViewHandle, path: string): Promise<string> {
 	return (await view.read({ path, version: entry.version, offset: 0, length: 1024 * 1024 })).toString();
 }
 
-/** A save as the folder program makes it, and the version its close answered (what its version map then holds). */
 async function save(view: ViewHandle, path: string, text: string, base?: string): Promise<string> {
 	const { handle } = await view.open({
 		path,
@@ -172,7 +172,6 @@ describe("writes through the mount", () => {
 		expect(report.paths).toEqual([{ path: "docs/new.md", outcome: "saved" }]);
 		const entry = core.entries.get("docs/new.md");
 		expect(entry).toMatchObject({ kind: "file", bytes: 5, mediaType: "text/markdown", fileSha256: hashOf("hello") });
-		// The chunk went under its own intent, the manifest under the file's; the chunk was not put twice.
 		expect(uploads.puts).toEqual([hashOf("hello"), entry!.manifestSha256]);
 		const live = (await view.list("docs", undefined)).entries.find((e) => e.name === "new.md");
 		expect(live?.version).toBe(entry!.version);
@@ -247,7 +246,6 @@ describe("writes through the mount", () => {
 			{ path: "plan.md", outcome: "denied", reason: "denied", kept: true },
 		]);
 		expect(await read(view, "plan.md")).toBe("mine");
-		// Kept, the save still replaces the version the editor renamed over, so it saves instead of conflicting.
 		core.refuse = () => false;
 		expect((await view.publish()).paths).toEqual([{ path: "plan.md", outcome: "saved" }]);
 		expect(core.commits.at(-1)!.units).toEqual([
@@ -262,12 +260,10 @@ describe("writes through the mount", () => {
 		const view = await open();
 		const plan = core.entries.get("plan.md")!.version;
 		const todo = core.entries.get("todo.md")!.version;
-		// A save through a temporary file, and a file made again, in another case, where one was removed.
 		await write(view, "plan.md.new", "mine");
 		await view.rename({ from: "plan.md.new", to: "plan.md", toBase: plan, noReplace: false });
 		await view.unlink("todo.md", todo);
 		await write(view, "TODO.md", "mine");
-		// Another machine removes both before the boundary, and its change reaches the view: the saves still show.
 		core.remove("plan.md");
 		core.remove("todo.md");
 		await service.poll();
@@ -305,7 +301,6 @@ describe("writes through the mount", () => {
 		core.remove("todo.md");
 		await service.poll();
 		await service.settled();
-		// Each renamed only in case after the change reached the view: still the next version of the file it replaced.
 		await view.rename({ from: "plan.md", to: "Plan.md", noReplace: false });
 		await view.rename({ from: "TODO.md", to: "todo.md", noReplace: false });
 		expect(await read(view, "Plan.md")).toBe("mine");
@@ -334,14 +329,12 @@ describe("writes through the mount", () => {
 		const old = core.entries.get("plan.md")!;
 		await write(view, "plan.md.new", "mine");
 		await view.rename({ from: "plan.md.new", to: "plan.md", toBase: old.version, noReplace: false });
-		// Another machine renames the file only in case, and its change reaches the view.
 		core.commitChanges([
 			{ ...old, op: "move_out" },
 			{ ...old, path: "Plan.md", version: v(8), op: "move_in", priorVersion: old.version },
 		]);
 		await service.poll();
 		await service.settled();
-		// The save renamed over it replaces the version the machine saw there, as one unit.
 		await view.rename({ from: "plan.md", to: "Plan.md", toBase: v(8), noReplace: false });
 		expect(await read(view, "Plan.md")).toBe("mine");
 		expect((await view.publish()).paths).toEqual([{ path: "Plan.md", outcome: "saved" }]);
@@ -358,15 +351,12 @@ describe("writes through the mount", () => {
 		const old = core.entries.get("plan.md")!;
 		await write(view, "plan.md.new", "mine");
 		await view.rename({ from: "plan.md.new", to: "plan.md", toBase: old.version, noReplace: false });
-		// Another machine renames the file only in case, and its change reaches the view: both names show.
 		core.commitChanges([
 			{ ...old, op: "move_out" },
 			{ ...old, path: "Plan.md", version: v(8), op: "move_in", priorVersion: old.version },
 		]);
 		await service.poll();
 		await service.settled();
-		// Another save renamed over the new name, at the version there: in the core a unit at the first save's path too.
-		// The first save still replaces the version it saw (a conflict, kept on the receipt): it never takes v8.
 		await write(view, "plan.md.new", "next");
 		await view.rename({ from: "plan.md.new", to: "Plan.md", toBase: v(8), noReplace: false });
 		expect(await read(view, "plan.md")).toBe("mine");
@@ -399,14 +389,12 @@ describe("writes through the mount", () => {
 		const old = core.entries.get("plan.md")!;
 		await write(view, "plan.md.new", "mine");
 		await view.rename({ from: "plan.md.new", to: "plan.md", toBase: old.version, noReplace: false });
-		// Another machine renames the file only in case, and its change reaches the view: both names show.
 		core.commitChanges([
 			{ ...old, op: "move_out" },
 			{ ...old, path: "Plan.md", version: v(8), op: "move_in", priorVersion: old.version },
 		]);
 		await service.poll();
 		await service.settled();
-		// An edit in place of the new name, at v8: a unit of its own, and the save still replaces the version it saw.
 		await write(view, "Plan.md", "edited", v(8));
 		const report = await view.publish();
 		expect(core.commits).toHaveLength(1);
@@ -432,15 +420,12 @@ describe("writes through the mount", () => {
 		const old = core.entries.get("plan.md")!;
 		await write(view, "plan.md.new", "mine");
 		await view.rename({ from: "plan.md.new", to: "plan.md", toBase: old.version, noReplace: false });
-		// Another machine renames the file only in case, and its change reaches the view: both names show.
 		core.commitChanges([
 			{ ...old, op: "move_out" },
 			{ ...old, path: "Plan.md", version: v(8), op: "move_in", priorVersion: old.version },
 		]);
 		await service.poll();
 		await service.settled();
-		// The new name moved away, then removed: v8's removal is a unit of its own, and the save still replaces the
-		// version it saw (a conflict), never v8.
 		await view.rename({ from: "Plan.md", to: "moved.md", fromBase: v(8), noReplace: false });
 		await view.unlink("moved.md", v(8));
 		const report = await view.publish();
@@ -468,8 +453,6 @@ describe("writes through the mount", () => {
 		const old = core.entries.get("notes.SWP")!;
 		await write(view, "notes.SWP.new", "mine");
 		await view.rename({ from: "notes.SWP.new", to: "notes.SWP", toBase: old.version, noReplace: false });
-		// Another machine renames the file only in case, to a name this machine never publishes (the member route takes
-		// it), and its change reaches the view; the machine then removes it there.
 		core.commitChanges([
 			{ ...old, op: "move_out" },
 			{ ...old, path: "notes.swp", version: v(8), op: "move_in", priorVersion: old.version },
@@ -477,7 +460,6 @@ describe("writes through the mount", () => {
 		await service.poll();
 		await service.settled();
 		await view.unlink("notes.swp", v(8));
-		// The removal is a unit of its own; the save still replaces the version it saw, so it conflicts.
 		const report = await view.publish();
 		expect(core.commits).toHaveLength(1);
 		expect(core.commits[0]!.units).toEqual([
@@ -500,13 +482,11 @@ describe("writes through the mount", () => {
 		core.seed([await storeFile(root, "plan.md", "v1", 1, BIG)]);
 		const before = await open();
 		expect(await read(before, "plan.md")).toBe("v1");
-		// What the folder program's version map (in /run) holds for the path: the version it read.
 		const read1 = (await before.list("", undefined)).entries.find((e) => e.name === "plan.md")!.version;
 		restart();
 		core.write(await storeFile(root, "plan.md", "theirs", 2, BIG));
 		const view = await open();
 		expect(await read(view, "plan.md")).toBe("theirs");
-		// The editor saves its buffer in place, based on what it read before the restart.
 		await write(view, "plan.md", "mine", read1);
 		const report = await view.publish();
 		expect(report.paths).toEqual([
@@ -541,17 +521,14 @@ describe("writes through the mount", () => {
 			expect(report.paths.length).toBeGreaterThan(0);
 			for (const entry of report.paths)
 				expect([target, entry.path, entry.outcome === "saved"]).toEqual([target, entry.path, !failed(entry.path)]);
-			// New bytes are live, or still pending in this view and reported as kept.
 			for (const [path, text] of Object.entries(files)) {
 				if (core.entries.get(path)?.fileSha256 === hashOf(text)) continue;
 				expect(report.paths.find((e) => e.path === path)).toMatchObject({ kept: true });
 				expect(await read(view, path)).toBe(text);
 			}
-			// A move or a removal that failed leaves what it would have moved or removed live, and the view shows it.
 			if (target === "keep/old.txt") expect(await read(view, "old.txt")).toBe("old");
 			if (target === "gone.txt") expect(await read(view, "gone.txt")).toBe("gone");
 			expect(core.entries.has("old.txt") !== core.entries.has("keep/old.txt")).toBe(true);
-			// The next boundary saves what was kept.
 			core.refuse = () => false;
 			await view.publish();
 			for (const [path, text] of Object.entries(files))
@@ -566,7 +543,6 @@ describe("writes through the mount", () => {
 		const { handle } = await view.open({ path: "A/open.txt", create: true, exclusive: false, truncate: true });
 		await refused(view.rename({ from: "A", to: "B", noReplace: false }), "BUSY");
 		expect(core.entries.has("B")).toBe(false);
-		// Closed, the file is published first, then the folder moves.
 		await view.close(handle, 0);
 		await view.rename({ from: "A", to: "B", noReplace: false });
 		expect((await view.publish()).paths).toEqual([{ path: "B", outcome: "saved" }]);
@@ -615,7 +591,6 @@ describe("writes through the mount", () => {
 		core.seed([folder("A"), await storeFile(root, "A/x", "x", 2, BIG)]);
 		const view = await open();
 		await view.rename({ from: "A", to: "B", noReplace: false });
-		// A change inside the renamed folder: the rename is published first, then the change lands at B.
 		await write(view, "B/y", "y");
 		expect(core.commits.map((c) => c.units.map((u) => u.op))).toEqual([["move"]]);
 		expect((await view.publish()).paths).toEqual([{ path: "B/y", outcome: "saved" }]);
@@ -632,12 +607,10 @@ describe("writes through the mount", () => {
 		]);
 		core.commitFailures = { mode: "down", count: 3 };
 		await refused(view.mkdir("g"), "BUSY");
-		// The core answers again: the next change first gets the old boundary's answer, under the same key.
 		await view.mkdir("g");
 		const keys = core.commits.map((c) => c.key);
 		expect(new Set(keys).size).toBe(1);
 		expect(core.entries.has("f.txt")).toBe(true);
-		// A reply lost after the commit landed: asked again, the core answers the same, and nothing is applied twice.
 		await view.publish();
 		await write(view, "h.txt", "h");
 		core.commitFailures = { mode: "lost", count: 1 };
@@ -670,14 +643,12 @@ describe("writes through the mount", () => {
 
 	it("takes a write handle on any connection of the view, and abandons it when the last one ends", async () => {
 		const { core, open } = await fixture();
-		// The folder program pools its connections: a file opened on one goes on through another.
 		const first = await open();
 		const second = await open();
 		const { handle } = await first.open({ path: "pooled.txt", create: true, exclusive: false, truncate: true });
 		const data = Buffer.from("pooled");
 		await second.chunk({ handle, index: 0, sha256: hashOf(data), bytes: data.byteLength, offset: 0, data });
 		await first.close(handle, data.byteLength);
-		// Opened again without truncating (a truncate is fixed at once, as O_TRUNC is), and changed in place.
 		const left = await second.open({ path: "pooled.txt", create: false, exclusive: false, truncate: false });
 		first.release();
 		await second.chunk({
@@ -688,7 +659,6 @@ describe("writes through the mount", () => {
 			offset: 0,
 			data: Buffer.from("x"),
 		});
-		// The last connection ends with the file open: it is abandoned, and the bytes closed before stay.
 		second.release();
 		const third = await open();
 		await refused(third.close(left.handle, 1), "BAD_REQUEST");
@@ -707,7 +677,6 @@ describe("writes through the mount", () => {
 		const data = Buffer.from("drafted");
 		const fill = (handle: number) =>
 			view.chunk({ handle, index: 0, sha256: hashOf(data), bytes: data.byteLength, offset: 0, data });
-		// Written but not closed, neither a new file nor one over a live file is in the view, nor published.
 		const fresh = await draft("docs/new.md");
 		const over = await draft("docs/live.md");
 		await fill(fresh.handle);
@@ -715,7 +684,6 @@ describe("writes through the mount", () => {
 		expect((await view.list("docs", undefined)).entries.map((e) => e.name)).toEqual(["live.md"]);
 		expect(await read(view, "docs/live.md")).toBe("live");
 		expect((await view.publish()).paths).toEqual([]);
-		// The close lands it, as a save there would.
 		await view.close(fresh.handle, data.byteLength);
 		await view.close(over.handle, data.byteLength);
 		expect(await read(view, "docs/new.md")).toBe("drafted");
@@ -725,7 +693,6 @@ describe("writes through the mount", () => {
 			{ path: "docs/new.md", outcome: "saved" },
 		]);
 		expect(core.entries.get("docs/live.md")?.fileSha256).toBe(hashOf("drafted"));
-		// One given up, and one whose view's last connection ends, leave nothing.
 		const given = await draft("docs/given.md");
 		await fill(given.handle);
 		await view.discard(given.handle);
@@ -738,7 +705,6 @@ describe("writes through the mount", () => {
 		expect((await again.list("docs", undefined)).entries.map((e) => e.name)).toEqual(["live.md", "new.md"]);
 		expect((await again.publish()).paths).toEqual([]);
 		expect(core.entries.has("docs/given.md") || core.entries.has("docs/lost.md")).toBe(false);
-		// A draft never takes a git lock (that it starts empty is checked where its request is read).
 		const lock = "code/o/n/repo.git/packed-refs.lock";
 		await refused(
 			again.open({ path: lock, create: true, exclusive: true, truncate: true, draft: true }),
@@ -754,7 +720,6 @@ describe("writes through the mount", () => {
 		const data = Buffer.from("drafted");
 		const fill = (handle: number) =>
 			view.chunk({ handle, index: 0, sha256: hashOf(data), bytes: data.byteLength, offset: 0, data });
-		// Opened where nothing was and over the live file; another machine then creates the one and changes the other.
 		const fresh = await draft("docs/raced.md");
 		const over = await draft("docs/live.md");
 		await fill(fresh.handle);
@@ -774,7 +739,6 @@ describe("writes through the mount", () => {
 		expect(core.entries.get("docs/live.md")?.fileSha256).toBe(hashOf("theirs"));
 		expect(await read(view, "docs/raced.md")).toBe("theirs");
 		expect(await read(view, "docs/live.md")).toBe("theirs");
-		// Over the view's own unsaved file, a draft holds it unpublished, and its close is that file's next save.
 		await write(view, "docs/mine.md", "mine");
 		const mine = await draft("docs/mine.md");
 		await fill(mine.handle);
@@ -783,7 +747,6 @@ describe("writes through the mount", () => {
 		await view.close(mine.handle, data.byteLength);
 		expect((await view.publish()).paths).toEqual([{ path: "docs/mine.md", outcome: "saved" }]);
 		expect(core.entries.get("docs/mine.md")?.fileSha256).toBe(hashOf("drafted"));
-		// Given up, it lets the file go as it was.
 		await write(view, "docs/kept.md", "kept");
 		const kept = await draft("docs/kept.md");
 		await fill(kept.handle);
@@ -814,7 +777,6 @@ describe("writes through the mount", () => {
 		await view.rename({ from: "docs/c.md", to: "docs/c-old.md", noReplace: false });
 		await view.rename({ from: "docs/d.md", to: "docs/d-old.md", noReplace: false });
 		await write(view, "docs/e.md", "own");
-		// Removed or moved away, and landed before a boundary: the removal and the new file publish as one.
 		await view.close(a, data.byteLength);
 		await view.close(c, data.byteLength);
 		const first = await view.publish();
@@ -823,7 +785,6 @@ describe("writes through the mount", () => {
 		expect(core.entries.get("docs/c.md")?.fileSha256).toBe(hashOf("drafted"));
 		expect(core.entries.has("docs/b.md") || core.entries.has("docs/d.md")).toBe(false);
 		expect(core.entries.get("docs/e.md")?.fileSha256).toBe(hashOf("own"));
-		// Removed, moved away or saved, published, then landed: over what the view published there, not as a conflict.
 		await view.close(b, data.byteLength);
 		await view.close(d, data.byteLength);
 		await view.close(e, data.byteLength);
@@ -852,7 +813,6 @@ describe("writes through the mount", () => {
 			await view.chunk({ handle, index: 0, sha256: hashOf(data), bytes: data.byteLength, offset: 0, data });
 			handles.push(handle);
 		}
-		// Another machine deletes both; this view makes each anew, then removes the one and moves the other away.
 		core.remove("docs/a.md");
 		core.remove("docs/b.md");
 		await service.poll();
@@ -890,8 +850,6 @@ describe("writes through the mount", () => {
 					await view.chunk({ handle, index: 0, sha256: hashOf(data), bytes: data.byteLength, offset: 0, data });
 					return handle;
 				};
-				// The draft opens before or after this view moves the file away; another machine makes a file where it goes, so
-				// the move is a conflict.
 				const first = openFirst ? await draft() : undefined;
 				await view.rename({ from: "docs/p.md", to: "docs/r.md", noReplace: false });
 				const handle = first ?? (await draft());
@@ -899,8 +857,6 @@ describe("writes through the mount", () => {
 				await service.poll();
 				await service.settled();
 				if (after === "noBoundary") {
-					// Closed while the move is pending, the draft is a new file, as a create would be: where the move then fails,
-					// that meets the file the move left, a conflict.
 					await view.close(handle, data.byteLength);
 					const { paths } = await view.publish();
 					expect(paths.find((p) => p.path === "docs/p.md")?.outcome).toBe("conflict");
@@ -913,7 +869,6 @@ describe("writes through the mount", () => {
 				expect(core.entries.get("docs/p.md")?.fileSha256).toBe(hashOf("v1"));
 				expect(await read(view, "docs/p.md")).toBe("v1");
 				if (after === "theirsGone") {
-					// The draft lands against that file, as one opened over it does: another machine's delete after is a conflict.
 					core.remove("docs/p.md");
 					await service.poll();
 					await service.settled();
@@ -967,7 +922,6 @@ describe("writes through the mount", () => {
 			draft: true,
 		});
 		await view.chunk({ handle, index: 0, sha256: hashOf(data), bytes: data.byteLength, offset: 0, data });
-		// The new folder moves with the file the draft holds: the draft's path has no folder now.
 		await view.rename({ from: "n", to: "m", noReplace: false });
 		await refused(view.close(handle, data.byteLength), "NOT_FOUND");
 		await refused(view.close(handle, data.byteLength), "BAD_REQUEST");
@@ -983,7 +937,6 @@ describe("writes through the mount", () => {
 				const { root, core, service, open } = await fixture();
 				core.seed([folder("docs"), await storeFile(root, "docs/p.md", "v1", 1, BIG)]);
 				const view = await open();
-				// The view takes the live file away, writes its own there, opens a draft over that and takes its own away too.
 				if (took === "move") await view.rename({ from: "docs/p.md", to: "docs/r.md", noReplace: false });
 				else await view.unlink("docs/p.md", undefined);
 				await write(view, "docs/p.md", "mine");
@@ -998,8 +951,6 @@ describe("writes through the mount", () => {
 				await view.chunk({ handle, index: 0, sha256: hashOf(data), bytes: data.byteLength, offset: 0, data });
 				if (gone === "unlink") await view.unlink("docs/p.md", undefined);
 				else await view.rename({ from: "docs/p.md", to: "docs/s.md", noReplace: false });
-				// The boundary lets the view's taking away go: another machine took the move's destination, or the core
-				// refuses the removal.
 				if (took === "move") {
 					core.write(await storeFile(root, "docs/r.md", "theirs", 2, BIG));
 					await service.poll();
@@ -1010,7 +961,6 @@ describe("writes through the mount", () => {
 				expect(core.entries.get("docs/p.md")?.fileSha256).toBe(hashOf("v1"));
 				expect(await read(view, "docs/p.md")).toBe("v1");
 				await view.close(handle, data.byteLength);
-				// The view's own file, moved on, is published once the draft no longer holds it.
 				const { paths } = await view.publish();
 				expect(paths.map((p) => [p.path, p.outcome]).sort()).toEqual(
 					[["docs/p.md", "saved"], ...(gone === "rename" ? [["docs/s.md", "saved"]] : [])].sort(),
@@ -1059,7 +1009,6 @@ describe("writes through the mount", () => {
 			truncate: true,
 			draft: true,
 		});
-		// The quiet period's boundary passes the file by while the draft holds it.
 		await new Promise((resolve) => setTimeout(resolve, 900));
 		expect(core.entries.has("held.md")).toBe(false);
 		await view.discard(handle);
@@ -1071,7 +1020,6 @@ describe("writes through the mount", () => {
 		const { root, core, service, open } = await fixture();
 		core.seed([folder("docs")]);
 		const view = await open();
-		// What the folder program's version map holds after a save: the version the close (or the bit) answered.
 		const save = async (path: string, text: string, base?: string) => {
 			const { handle } = await view.open({
 				path,
@@ -1090,9 +1038,7 @@ describe("writes through the mount", () => {
 		await view.publish();
 		const [liveA, liveB] = [core.entries.get("docs/a.md")!.version, core.entries.get("new/b.md")!.version];
 		expect([liveA, liveB]).not.toContain(first);
-		// A file held open from before the boundary reads the same bytes under the version its save made.
 		expect((await view.read({ path: "docs/a.md", version: first, offset: 0, length: 16 })).toString()).toBe("one");
-		// The next saves name the versions the machine's own saves made: based on what those published, they save.
 		const bit = (await view.setExecutable("new/b.md", true, inner)).version;
 		const second = await save("docs/a.md", "two", first);
 		expect(byPath((await view.publish()).paths)).toEqual([
@@ -1105,7 +1051,6 @@ describe("writes through the mount", () => {
 		]);
 		await save("new/b.md", "b2", bit);
 		expect((await view.publish()).paths).toEqual([{ path: "new/b.md", outcome: "saved" }]);
-		// Another machine's change after that: a save based on the machine's own last save is a conflict.
 		core.write(await storeFile(root, "docs/a.md", "theirs", 50, BIG));
 		await service.poll();
 		await service.settled();
@@ -1121,7 +1066,6 @@ describe("writes through the mount", () => {
 			view.subscribe({ change: (message) => paths.push(...message.paths), closed: () => undefined });
 			return paths;
 		};
-		// A moved folder: the machine may have listed it empty between the feed's round and the settle.
 		{
 			const { root, core, open } = await fixture();
 			core.seed([folder("a"), await storeFile(root, "a/x", "x", 1, BIG)]);
@@ -1134,7 +1078,6 @@ describe("writes through the mount", () => {
 			expect(paths).not.toContain("b");
 			expect((await view.list("b", undefined)).entries.map((entry) => entry.name)).toEqual(["x"]);
 		}
-		// A folder another machine made too, with a file in it: the machine listed it empty while it was the view's own.
 		{
 			const { root, core, service, open } = await fixture();
 			const view = await open();
@@ -1154,7 +1097,6 @@ describe("writes through the mount", () => {
 	it("reads the version the view's own folder showed while pending as its live one: an rmdir after its publish removes it", async () => {
 		const shownIn = async (view: ViewHandle, parent: string, name: string): Promise<string> =>
 			(await view.list(parent, undefined)).entries.find((entry) => entry.name === name)!.version;
-		// A new folder: the folder above lists it at the version it showed while pending, which the publish replaces.
 		{
 			const { core, open } = await fixture();
 			const view = await open();
@@ -1166,7 +1108,6 @@ describe("writes through the mount", () => {
 			await view.publish();
 			expect(core.entries.has("out")).toBe(false);
 		}
-		// A folder moved into another folder.
 		{
 			const { core, open } = await fixture();
 			core.seed([folder("a"), folder("c")]);
@@ -1179,7 +1120,6 @@ describe("writes through the mount", () => {
 			await view.publish();
 			expect(core.entries.has("c/a")).toBe(false);
 		}
-		// A folder another machine made too.
 		{
 			const { core, service, open } = await fixture();
 			const view = await open();
@@ -1209,13 +1149,10 @@ describe("writes through the mount", () => {
 		const [q1, notes] = [core.entries.get("reports/2026/q1.md")!.version, core.entries.get("notes.md")!.version];
 		await view.rename({ from: "reports/2026", to: "archive/2026", noReplace: false });
 		await view.rename({ from: "notes.md", fromBase: notes, to: "notes-old.md", noReplace: false });
-		// While the moves are pending, the files show at their new paths the versions they had: what the machine reads,
-		// and what its version map takes as their bases.
 		expect((await view.list("archive/2026", undefined)).entries.find((e) => e.name === "q1.md")?.version).toBe(q1);
 		expect((await view.read({ path: "archive/2026/q1.md", version: q1, offset: 0, length: 16 })).toString()).toBe(
 			"q1 first",
 		);
-		// Saves in place: each publishes the move first, which gives the file a new version; the save is based on it.
 		await save(view, "archive/2026/q1.md", "q1 second", q1);
 		await save(view, "notes-old.md", "notes second", notes);
 		const [movedQ1, movedNotes] = [
@@ -1232,7 +1169,6 @@ describe("writes through the mount", () => {
 			expect.objectContaining({ op: "write", path: "archive/2026/q1.md", expectedVersion: movedQ1 }),
 			expect.objectContaining({ op: "write", path: "notes-old.md", expectedVersion: movedNotes }),
 		]);
-		// Another machine's change after the move: a save based on the version from before the move is a conflict.
 		core.write(await storeFile(root, "archive/2026/q1.md", "theirs", 50, BIG));
 		await service.poll();
 		await service.settled();
@@ -1246,15 +1182,12 @@ describe("writes through the mount", () => {
 		const { root, core, open } = await fixture();
 		core.seed([await storeFile(root, "a.md", "one", 1, BIG), await storeFile(root, "c.md", "c one", 2, BIG)]);
 		const view = await open();
-		// A save, then a move of the file it saved: the machine's version map takes the version the save made along to
-		// the new name. The move publishes the save first, and the next save there publishes the move first.
 		const made = await save(view, "a.md", "one two", core.entries.get("a.md")!.version);
 		await view.rename({ from: "a.md", fromBase: made, to: "b.md", noReplace: false });
 		await save(view, "b.md", "one two three", made);
 		expect((await view.publish()).paths).toEqual([{ path: "b.md", outcome: "saved" }]);
 		expect(core.entries.has("a.md")).toBe(false);
 		expect(core.entries.get("b.md")?.fileSha256).toBe(hashOf("one two three"));
-		// Twice over: a file saved, moved, published, and moved on.
 		const madeC = await save(view, "c.md", "c two", core.entries.get("c.md")!.version);
 		await view.rename({ from: "c.md", fromBase: madeC, to: "d.md", noReplace: false });
 		await view.publish();
@@ -1271,7 +1204,6 @@ describe("writes through the mount", () => {
 		const made = await save(view, "a.md", "one two", core.entries.get("a.md")!.version);
 		await view.rename({ from: "a.md", fromBase: made, to: "t.md", noReplace: false });
 		await view.publish();
-		// Back at a.md, the machine's version map holds the save's version there again, as it did before the move.
 		await view.rename({ from: "t.md", fromBase: core.entries.get("t.md")!.version, to: "a.md", noReplace: false });
 		await save(view, "a.md", "one two three", made);
 		const back = core.entries.get("a.md")!.version;
@@ -1283,7 +1215,6 @@ describe("writes through the mount", () => {
 	});
 
 	it("keeps a conflicting save pending until the core holds it on the receipt, a platform mount's too", async () => {
-		// The platform may download any catalogued object, so only the receipt's own rows say a copy was kept.
 		const { root, core, service, open } = await fixture({ platform: true });
 		core.seed([await storeFile(root, "plan.md", "v1", 1, BIG)]);
 		const view = await open();
@@ -1292,8 +1223,6 @@ describe("writes through the mount", () => {
 		await service.poll();
 		await service.settled();
 		await write(view, "plan.md", "mine", read1);
-		// The core decided the conflict but kept no copy (P17 keeps one only when the bytes would have passed): the
-		// save is not dropped, it stays this view's and is tried again.
 		core.copyConflicts = false;
 		expect((await view.publish()).paths).toEqual([
 			{ path: "plan.md", outcome: "conflict", reason: "version_changed", kept: true },
@@ -1339,12 +1268,9 @@ describe("writes through the mount", () => {
 		const { core, open, service } = await fixture();
 		const view = await open();
 		const made = await save(view, "f.txt", "one");
-		// The commit lands; the feed does not answer (the service's three tries, then the next change's).
 		core.feedFailures = 4;
 		expect((await view.publish()).paths).toEqual([{ path: "f.txt", outcome: "saved" }]);
 		await refused(view.mkdir("g"), "BUSY");
-		// The feed is back: the view settles, and a save based on the version its close answered is based on the
-		// version it published.
 		await service.poll();
 		await service.settled();
 		await view.mkdir("g");
@@ -1370,7 +1296,6 @@ describe("writes through the mount", () => {
 		core.seed([await storeFile(root, "document.md", "v1", 1, BIG, { mediaType: "text/markdown" })]);
 		const view = await open();
 		const base = core.entries.get("document.md")!.version;
-		// Staged at close as the temporary name gives it, then renamed.
 		await write(view, "draft.tmp", "edited");
 		await view.rename({ from: "draft.tmp", to: "document.md", toBase: base, noReplace: false });
 		await write(view, "new.tmp", "notes");
@@ -1388,18 +1313,15 @@ describe("writes through the mount", () => {
 		const view = await open();
 		await view.mkdir("new");
 		const made = await save(view, "new/f.md", "one");
-		// The feed fails each time the service asks it to settle the boundary.
 		core.feedFailures = 3;
 		expect(byPath((await view.publish()).paths)).toEqual([
 			{ path: "new", outcome: "saved" },
 			{ path: "new/f.md", outcome: "saved" },
 		]);
-		// Another machine commits, and an access change has the view listed again past the boundary's change set.
 		core.write(await storeFile(root, "other.md", "other", 7, BIG));
 		core.authority(() => false);
 		await service.poll();
 		await service.settled();
-		// The machine saves again on the version its close answered: based on the version the new folder gave the file.
 		await save(view, "new/f.md", "two", made);
 		expect((await view.publish()).paths).toEqual([{ path: "new/f.md", outcome: "saved" }]);
 		expect(core.entries.get("new/f.md")?.fileSha256).toBe(hashOf("two"));
@@ -1414,7 +1336,6 @@ describe("writes through the mount", () => {
 			made.push(await save(view, "log.md", `${i}`, made.at(-1)));
 			await view.publish();
 		}
-		// The current version and the 16 replaced before it are readable: the 2nd save's own version still reads.
 		expect((await view.read({ path: "log.md", version: made[1]!, offset: 0, length: 16 })).toString()).toBe("2");
 		await refused(view.read({ path: "log.md", version: made[0]!, offset: 0, length: 16 }), "STALE");
 	});
@@ -1439,7 +1360,6 @@ describe("writes through the mount", () => {
 		const big = "x".repeat(10 * 1024 * 1024);
 		core.seed([await storeFile(root, "big.bin", big, 1, BIG), await storeFile(root, "log.txt", "lines", 1, BIG)]);
 		const view = await open();
-		// `truncate -s 8M` and `truncate -s 0`: opened without truncating, cut, closed.
 		const bin = await view.open({ path: "big.bin", create: false, exclusive: false, truncate: false });
 		await view.close(bin.handle, 8 * 1024 * 1024);
 		const log = await view.open({ path: "log.txt", create: false, exclusive: false, truncate: false });
@@ -1458,8 +1378,6 @@ describe("writes through the mount", () => {
 		core.seed([folder("locked")]);
 		core.refuse = (path) => path.startsWith("locked/");
 		const view = await open();
-		// A new folder with a file saves, and a refused write stays pending. The view's feed reaches the change set,
-		// but reading the change set for the new folder's file versions fails three times, so it does not settle.
 		await view.mkdir("build");
 		await write(view, "build/out.txt", "out");
 		await write(view, "locked/x.txt", "x");
@@ -1473,7 +1391,6 @@ describe("writes through the mount", () => {
 			reads++;
 			if (reads === 1) return undefined;
 			if (reads <= 4) throw new Error("The core did not answer this page");
-			// The next read, the new file's settling, is held; any later one goes through.
 			return reads === 5 ? readHeld : undefined;
 		};
 		expect(byPath((await view.publish()).paths)).toEqual([
@@ -1481,8 +1398,6 @@ describe("writes through the mount", () => {
 			{ path: "build/out.txt", outcome: "saved" },
 			{ path: "locked/x.txt", outcome: "denied", reason: "denied", kept: true },
 		]);
-		// A new file is asked for first; a boundary is asked for meanwhile, and its commit is held. The file must not
-		// land while that boundary decides and settles.
 		const tick = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 20));
 		let releaseCommit!: () => void;
 		core.commitGate = new Promise<void>((resolve) => {
@@ -1498,7 +1413,6 @@ describe("writes through the mount", () => {
 		const [{ handle }] = await Promise.all([opening, publishing]);
 		core.commitGate = undefined;
 		core.feedHook = undefined;
-		// The file landed after the boundary settled, and stays.
 		const data = Buffer.from("new");
 		await view.chunk({ handle, index: 0, sha256: hashOf(data), bytes: 3, offset: 0, data });
 		await view.close(handle, 3);
@@ -1514,18 +1428,15 @@ describe("writes through the mount", () => {
 		const { core, open } = await fixture();
 		core.seed([folder("logs")]);
 		const view = await open();
-		// A new folder with a file, and the live folder moved away: its name is free only once that is published.
 		await view.mkdir("build");
 		await write(view, "build/out.txt", "out");
 		await view.rename({ from: "logs", to: "logs.old", noReplace: false });
-		// The boundary's change set reaches the view, but its new folder's file versions cannot be read yet.
 		let reads = 0;
 		core.feedHook = (afterSeq) => {
 			if (afterSeq === 0 && reads++ > 0) throw new Error("The core did not answer this page");
 			return undefined;
 		};
 		await refused(view.mkdir("logs"), "BUSY");
-		// Once it settles, the change is made, and published; nothing undoes it.
 		core.feedHook = undefined;
 		await view.mkdir("logs");
 		expect(byPath((await view.publish()).paths)).toEqual([{ path: "logs", outcome: "saved" }]);
@@ -1546,7 +1457,6 @@ describe("writes through the mount", () => {
 			});
 			return { held, release };
 		};
-		// The company's storage profile is being learnt when the renewal round runs.
 		const profile = gate();
 		core.uploadProfileGate = profile.held;
 		const one = await view.open({ path: "one.bin", create: true, exclusive: false, truncate: true });
@@ -1558,7 +1468,6 @@ describe("writes through the mount", () => {
 		expect(core.renewals).toEqual([...core.intents.keys()]);
 		profile.release();
 		await sendingA;
-		// The gateway is finishing the put of another chunk when the round runs.
 		const end = gate();
 		uploads.endGate = end.held;
 		const two = await view.open({ path: "two.bin", create: true, exclusive: false, truncate: true });
@@ -1592,7 +1501,6 @@ describe("writes through the mount", () => {
 		const { handle } = await view.open({ path: "a.bin", create: true, exclusive: false, truncate: true });
 		const data = Buffer.from("abc");
 		const part = { handle, index: 0, sha256: hashOf(data), bytes: 3, offset: 0, data };
-		// The company's storage profile cannot be learnt now.
 		const down = Promise.reject(new Error("The database did not answer"));
 		down.catch(() => undefined);
 		core.uploadProfileGate = down;
@@ -1608,7 +1516,6 @@ describe("writes through the mount", () => {
 		core.seed([folder("QorperaOS"), folder("QorperaOS/vision")]);
 		const view = await open();
 		await write(view, "QorperaOS/vision/vision.md", "# Where we are going");
-		// The staged manifest is gone from the share before the boundary reads the file to parse it.
 		await rm(join(root, PROFILE, uploads.puts.at(-1)!));
 		await refused(view.publish(), "UNAVAILABLE");
 		expect(core.entries.has("QorperaOS/vision/vision.md")).toBe(false);
@@ -1620,7 +1527,6 @@ describe("writes through the mount", () => {
 		core.seed([entry]);
 		const view = await open();
 		const { handle } = await view.open({ path: "log.txt", create: false, exclusive: false, truncate: false });
-		// The share cannot give the origin's manifest now: the close is refused as a request, not a broken connection.
 		await rm(join(root, PROFILE, entry.manifestSha256!));
 		await refused(view.close(handle, 0), "UNAVAILABLE");
 		await storeFile(root, "log.txt", "lines", 1, BIG);
@@ -1636,7 +1542,6 @@ describe("writes through the mount", () => {
 	});
 });
 
-/** One chunk part as a frame payload: its header's length, the header, the bytes. */
 function part(header: Record<string, unknown>, data: Buffer): Buffer {
 	const head = Buffer.from(JSON.stringify(header));
 	const length = Buffer.alloc(4);
@@ -1764,10 +1669,7 @@ describe("protocol 2", () => {
 		const v1 = await client(1);
 		expect(v1.hello.body).toMatchObject({ protocol: 1, readOnly: true });
 		expect(await v1.ask(Kind.mkdir, { path: "x" })).toMatchObject({ kind: Kind.error, body: { code: "READ_ONLY" } });
-		// The connection carries on after a refused request.
 		expect((await v1.ask(Kind.list, { path: "" })).kind).toBe(Kind.listing);
-		// A feed's hello says what the view takes, so the folder program mounts read-write; the feed itself takes only
-		// acknowledgements.
 		const feed = await client(2, "feed");
 		expect(feed.hello.body).toMatchObject({ protocol: 2, readOnly: false });
 		expect(await feed.ask(Kind.mkdir, { path: "y" })).toMatchObject({
@@ -1779,7 +1681,6 @@ describe("protocol 2", () => {
 
 describe("the gateway's upload", () => {
 	it("fails a part waiting for the socket to drain when the put ends, and when it is aborted", async () => {
-		// A gateway that takes the request and reads nothing, then drops it.
 		const server = createHttpServer((request) => {
 			request.pause();
 			setTimeout(() => request.socket.destroy(), 100);
@@ -1813,10 +1714,6 @@ describe("the gateway's upload", () => {
 	});
 });
 
-/** A draft against every pair of events it can meet between its open and its close, with and without a boundary between
- * them (RUNTIME-FOLDER-SERVICE.md, drafts). It lands as the view's newest change at its path, over what this view itself
- * did there since its open, published or not; against what another machine did there since, it is a conflict. The quiet
- * period's boundary is this same boundary on a timer (the quiet-period tests above). */
 describe("a draft against every pair of events", () => {
 	const P = "docs/p.md";
 	const Q = "docs/q.md";
@@ -1836,13 +1733,6 @@ describe("a draft against every pair of events", () => {
 	] as const;
 	const SECOND = [...FIRST, "close", "discard"] as const;
 	type Event = (typeof SECOND)[number];
-	/** The view's own change at P not yet published: whether it shows a file there, the live version it is based on,
-	 * whether it took away what was there (removed it, or made or moved a file in over that), whether the draft holds
-	 * it (it was opened over that file), the view's move of the live file there away (to where, and what it moved; that
-	 * hides the path until it publishes, whatever another machine does there), and whether that move fails at its
-	 * boundary because another machine took its destination; where it failed under the file the draft holds, the
-	 * version of the file it left there (`under`); and whether the file it shows there is a new one over what it took
-	 * away (`fresh`: that file replaces the version it took, as one unit, where a file moved in over it lets it go). */
 	type Own = {
 		present: boolean;
 		base: string | undefined;
@@ -1860,7 +1750,6 @@ describe("a draft against every pair of events", () => {
 	);
 	const name = (sha: string | undefined) => (sha === undefined ? "nothing" : `"${names.get(sha) ?? sha.slice(0, 8)}"`);
 
-	/** One sequence from `start`: what went wrong, "skip" where an event cannot happen, or nothing. */
 	async function sequence(
 		start: (typeof STARTS)[number],
 		[first, second]: readonly [Event, Event],
@@ -1882,7 +1771,6 @@ describe("a draft against every pair of events", () => {
 			own = { present: false, base: version(), replaced: true, held: false };
 			if (start === "movedAway") own.away = { to: "docs/gone.md", text: "p1" };
 		} else if (start === "movedHeld") {
-			// The view moved the live file away and wrote its own file there: the draft holds that one.
 			await view.rename({ from: P, to: "docs/gone.md", noReplace: false });
 			own = { present: true, base: version(), replaced: true, held: true, away: { to: "docs/gone.md", text: "p1" } };
 			await write(view, P, "mine");
@@ -1890,18 +1778,12 @@ describe("a draft against every pair of events", () => {
 		const before = await shown(P);
 		const { handle } = await view.open({ path: P, create: true, exclusive: false, truncate: true, draft: true });
 		if ((await shown(P)) !== before) return "its open changed what the view shows";
-		/** What the draft lands against when the view has no change of its own at P: the live version its open saw, none
-		 * once the view took the file away or moved another over it, or what the view's own save or move published. */
 		let origin = own ? (own.present ? own.base : undefined) : version();
 		let filled = false;
 		let qShown = true;
 		let ended: "close" | "discard" | undefined;
-		/** A boundary published the view's own change at P: saved where it was based on what the core had, a conflict
-		 * otherwise. Either way the view has no change of its own there after it (unless the draft holds the file). */
 		const published = (prior: string | undefined) => {
 			if (!own) return;
-			// The file the draft holds stays the view's, a new file there once the view's move away is published (through,
-			// or let go: then it meets the file the move left).
 			if (own.held) {
 				const now = version();
 				if (own.away)
@@ -1914,26 +1796,20 @@ describe("a draft against every pair of events", () => {
 					};
 				return;
 			}
-			// A move of the view's away goes (through, or let go) before what it made at P: with P gone, P is free.
 			if (own.base === prior || (own.away && prior === undefined)) origin = version();
 			own = undefined;
 		};
-		/** A change; where it had to publish first (the core moved, or the view's move away no longer shows at its
-		 * destination: it was let go), that boundary came before it. */
 		const change = async (act: () => Promise<unknown>) => {
 			const [prior, seq] = [version(), core.seq];
 			await act();
 			if (core.seq !== seq || (own?.away && (await shown(own.away.to)) !== own.away.text)) published(prior);
 		};
-		/** The view's own change at P, a file there after it or none. */
 		const mine = (present: boolean, moved: boolean, away?: Own["away"]) => {
 			const now = version();
 			if (!own) {
 				own = { present, base: now, replaced: !present || (moved && now !== undefined), held: false };
 				if (away) own.away = away;
 			} else if (present) {
-				// A move in over the view's own file replaces the file a failed move left under it too: that move in fails
-				// against it (the view never saw it), and the draft then lands against it.
 				const base = moved && own.under !== undefined ? own.under : own.base;
 				own = {
 					...own,
@@ -1941,7 +1817,6 @@ describe("a draft against every pair of events", () => {
 					base,
 					replaced: own.replaced || (moved && base !== undefined),
 					held: own.held && !moved,
-					// A save over what the view took away makes a new file there, and one into that file keeps it new.
 					fresh: !moved && (own.fresh === true || !own.present),
 				};
 			} else if (own.base === undefined) own = undefined;
@@ -1961,9 +1836,6 @@ describe("a draft against every pair of events", () => {
 			}
 			await service.poll();
 			await service.settled();
-			// What the view took away there is moot once another machine changed or removed it: that removal goes, but a new
-			// file of the view's there still replaces the version it took (the core's conflict). The view's move away keeps
-			// hiding the path until its boundary (where it fails, its source changed).
 			if (own?.replaced && !own.away && !own.fresh)
 				own = own.present ? { ...own, base: undefined, replaced: false } : undefined;
 		};
@@ -2037,7 +1909,6 @@ describe("a draft against every pair of events", () => {
 					await theirs("move", n);
 					return;
 				case "theirsAway":
-					// Another machine makes files where the view's moves away go: those moves fail at their boundary.
 					for (const [i, path] of ["docs/away.md", "docs/gone.md"].entries())
 						core.write(await storeFile(root, path, `theirs ${n}`, 120 + 2 * n + i, BIG));
 					await service.poll();
@@ -2045,7 +1916,6 @@ describe("a draft against every pair of events", () => {
 					if (own?.away) own = { ...own, doomed: true };
 					return;
 				case "theirsQ":
-					// Another machine changes the file the view's move in takes: that move fails at its boundary.
 					core.write(await storeFile(root, Q, `theirs ${n}`, 130 + n, BIG));
 					await service.poll();
 					await service.settled();
@@ -2063,7 +1933,6 @@ describe("a draft against every pair of events", () => {
 		};
 		for (const [n, event] of [first, second].entries()) {
 			if (n === 1 && boundary) {
-				// After a boundary the view has no change of its own at P left (saved, a conflict, or a move let go).
 				const prior = version();
 				await view.publish();
 				published(prior);
@@ -2084,8 +1953,6 @@ describe("a draft against every pair of events", () => {
 		const sha = core.entries.get(P)?.fileSha256;
 		const drafted = hashOf(filled ? DRAFTED : "");
 		if (ended === "close") {
-			// Over the view's move of the file at P away, the draft lands as a new file there (as a create would): saved
-			// where that move goes through or P is gone by then, a conflict with the file the move left where it fails.
 			const lands = own?.away
 				? (!own.doomed && priorVersion === own.base) || priorVersion === undefined
 				: priorVersion === landing;
@@ -3202,5 +3069,283 @@ describe("multi-batch boundary commits", () => {
 		expect(openSpy).toHaveBeenCalledTimes(2);
 		expect([...core.intents.keys()].at(-1)).not.toBe(chunkIntentId);
 		expect(await read(view, "lapsed.txt")).toBe("lapsed chunk intent");
+	});
+
+	it("clears lapsed staged refs across hard links in renewIntents and re-stages cleanly", async () => {
+		let clock = 1_000_000;
+		const { core, service, open } = await fixture({ now: () => clock });
+		const view = await open();
+		await write(view, "orig.txt", "shared-staged-body");
+		await view.link({ from: "orig.txt", to: "alias.txt" });
+
+		const origRenew = core.renewUpload.bind(core);
+		let lapsedCount = 0;
+		core.renewUpload = async (env, actor, id) => {
+			lapsedCount++;
+			if (lapsedCount === 1) throw new CoreRefusal("denied", "intent_expired");
+			return origRenew(env, actor, id);
+		};
+		clock += 11 * 60_000;
+		await service.renewIntents();
+		expect(lapsedCount).toBeGreaterThanOrEqual(1);
+
+		const report = await view.publish();
+		expect(report.paths).toEqual([
+			{ path: "orig.txt", outcome: "saved" },
+			{ path: "alias.txt", outcome: "saved" },
+		]);
+		expect(await read(view, "orig.txt")).toBe("shared-staged-body");
+		expect(await read(view, "alias.txt")).toBe("shared-staged-body");
+	});
+
+	it("prunes deleted superseded versions on fingerprint match, clears stale view.times, and resolves moved aliases", async () => {
+		let clock = 10_000;
+		const { root, core, service, open } = await fixture({ now: () => clock, reloadMs: 100 });
+		const doomed = await storeFile(root, "doomed.txt", "before-delete", 1);
+		core.seed([doomed]);
+		Object.assign(core, {
+			viewFingerprint: async (): Promise<ViewFingerprint> => {
+				const snapshot = new ViewTree();
+				for (const entry of core.entries.values()) {
+					if (!core.hidden(entry.path)) snapshot.put(entry);
+				}
+				return {
+					seq: core.seq,
+					authoritySeq: 0,
+					entryCount: snapshot.explicitSize,
+					entriesDigest: snapshot.entriesDigest,
+				};
+			},
+		});
+		const view = await open();
+		const oldVer = doomed.version;
+		expect((await view.read({ path: "doomed.txt", version: oldVer, offset: 0, length: 64 })).toString()).toBe(
+			"before-delete",
+		);
+		core.remove("doomed.txt");
+		await service.poll();
+		await service.settled();
+		expect((await view.read({ path: "doomed.txt", version: oldVer, offset: 0, length: 64 })).toString()).toBe(
+			"before-delete",
+		);
+		const listsBefore = core.listCalls;
+		clock += 100;
+		await service.poll();
+		await service.settled();
+		expect(core.listCalls).toBe(listsBefore);
+		await expect(view.read({ path: "doomed.txt", version: oldVer, offset: 0, length: 64 })).rejects.toMatchObject({
+			code: "NOT_FOUND",
+		});
+
+		await save(view, "alpha.txt", "first-body");
+		await view.publish();
+		const publishedAlpha = (await view.list("", undefined)).entries.find((e) => e.name === "alpha.txt")!;
+		expect(publishedAlpha.mtimeMs).toBe(clock);
+		clock += 5_000;
+		const recreated = await storeFile(root, "alpha.txt", "external-v2", 99);
+		core.remove("alpha.txt");
+		core.write(recreated);
+		await service.poll();
+		await service.settled();
+		const reloadedAlpha = (await view.list("", undefined)).entries.find((e) => e.name === "alpha.txt")!;
+		expect(reloadedAlpha.version).toBe(recreated.version);
+		expect(reloadedAlpha.mtimeMs).toBe(Date.parse(recreated.updatedAt!));
+
+		const origMade = await save(view, "mv-orig.txt", "move-body");
+		await view.publish();
+		await view.rename({ from: "mv-orig.txt", to: "mv-dest.txt", noReplace: false });
+		await view.publish();
+		await write(view, "mv-dest.txt", "edited-after-move", origMade);
+		const editReport = await view.publish();
+		expect(editReport.paths).toEqual([{ path: "mv-dest.txt", outcome: "saved" }]);
+		expect(await read(view, "mv-dest.txt")).toBe("edited-after-move");
+	});
+
+	it("stops commit retries when circuitOpen is true and applies bounded backoff on transient errors", async () => {
+		const { core, open } = await fixture({ retryBackoffMs: 25 });
+		const view = await open();
+		await write(view, "backoff.txt", "retry-me");
+		const origCommit = core.commit.bind(core);
+		let attempts = 0;
+		core.commit = async (...args) => {
+			attempts++;
+			if (attempts === 1) throw new Error("transient failure");
+			return origCommit(...args);
+		};
+		const started = performance.now();
+		const report = await view.publish();
+		expect(performance.now() - started).toBeGreaterThanOrEqual(20);
+		expect(attempts).toBe(2);
+		expect(report.paths).toEqual([{ path: "backoff.txt", outcome: "saved" }]);
+
+		let openCircuitAttempts = 0;
+		Object.assign(core, { circuitOpen: () => true });
+		core.commit = async () => {
+			openCircuitAttempts++;
+			throw new Error("core unreachable");
+		};
+		await write(view, "circuit.txt", "no-storm");
+		const unanswered = await view.publish();
+		expect(openCircuitAttempts).toBe(1);
+		expect(unanswered.commitId).toBeNull();
+		expect(unanswered.paths).toEqual([
+			{ path: "circuit.txt", outcome: "not_applied", reason: "the save did not get through yet", kept: true },
+		]);
+	});
+
+	it("reserves chunk slots synchronously, checks handle liveness after awaits, and avoids dirtying node content on invalid close", async () => {
+		let abortedUploads = 0;
+		const { root, core, open } = await fixture({
+			wrapUploads: (inner) => ({
+				start(env, actor, intentId, sha256, bytes) {
+					const put = inner.start(env, actor, intentId, sha256, bytes);
+					return {
+						write: (part) => put.write(part),
+						end: () => put.end(),
+						abort: () => {
+							abortedUploads++;
+							put.abort();
+						},
+					};
+				},
+			}),
+		});
+		const seeded = await storeFile(root, "unchanged.txt", "exact-bytes", 1, 100);
+		core.seed([seeded]);
+		const view = await open();
+
+		const badClose = await view.open({
+			path: "unchanged.txt",
+			create: false,
+			exclusive: false,
+			truncate: false,
+		});
+		await expect(view.close(badClose.handle, seeded.bytes! + 5)).rejects.toMatchObject({ code: "BAD_REQUEST" });
+		await view.close(badClose.handle, seeded.bytes!);
+		expect(await view.publish()).toEqual({ commitId: null, seq: null, paths: [] });
+		expect(core.commits).toHaveLength(0);
+
+		const race = await view.open({
+			path: "race.txt",
+			create: true,
+			exclusive: false,
+			truncate: true,
+		});
+		let firstEntered!: () => void;
+		let releaseFirst!: () => void;
+		const firstStarted = new Promise<void>((resolve) => {
+			firstEntered = resolve;
+		});
+		const firstGate = new Promise<void>((resolve) => {
+			releaseFirst = resolve;
+		});
+		const origOpenUpload = core.openUpload.bind(core);
+		let openCalls = 0;
+		core.openUpload = async (...args) => {
+			openCalls++;
+			if (openCalls === 1) {
+				firstEntered();
+				await firstGate;
+			}
+			return origOpenUpload(...args);
+		};
+		const firstBytes = Buffer.from("stale-first-attempt");
+		const secondBytes = Buffer.from("winning-second-attempt");
+		const p1 = view.chunk({
+			handle: race.handle,
+			index: 0,
+			sha256: hashOf(firstBytes),
+			bytes: firstBytes.byteLength,
+			offset: 0,
+			data: firstBytes,
+		});
+		await firstStarted;
+		const p2 = view.chunk({
+			handle: race.handle,
+			index: 0,
+			sha256: hashOf(secondBytes),
+			bytes: secondBytes.byteLength,
+			offset: 0,
+			data: secondBytes,
+		});
+		await p2;
+		releaseFirst();
+		await expect(p1).rejects.toMatchObject({ code: "BAD_REQUEST" });
+		await view.close(race.handle, secondBytes.byteLength);
+		const saved = await view.publish();
+		expect(saved.paths).toEqual([{ path: "race.txt", outcome: "saved" }]);
+		expect(await read(view, "race.txt")).toBe("winning-second-attempt");
+		expect(abortedUploads).toBeGreaterThanOrEqual(0);
+
+		const discarded = await view.open({
+			path: "discarded.txt",
+			create: true,
+			exclusive: false,
+			truncate: true,
+		});
+		let discardEntered!: () => void;
+		let releaseDiscard!: () => void;
+		const discardStarted = new Promise<void>((resolve) => {
+			discardEntered = resolve;
+		});
+		const discardGate = new Promise<void>((resolve) => {
+			releaseDiscard = resolve;
+		});
+		core.openUpload = async (...args) => {
+			discardEntered();
+			await discardGate;
+			return origOpenUpload(...args);
+		};
+		const orphanBytes = Buffer.from("after-discard");
+		const pendingChunk = view.chunk({
+			handle: discarded.handle,
+			index: 0,
+			sha256: hashOf(orphanBytes),
+			bytes: orphanBytes.byteLength,
+			offset: 0,
+			data: orphanBytes,
+		});
+		await discardStarted;
+		view.discard(discarded.handle);
+		releaseDiscard();
+		await expect(pendingChunk).rejects.toMatchObject({ code: "BAD_REQUEST" });
+		core.openUpload = origOpenUpload;
+	});
+
+	it("reads and parses multiple structured company-state files concurrently in unit order", async () => {
+		const { core, objects, open } = await fixture();
+		core.seed([folder("QorperaOS"), folder("QorperaOS/rules")]);
+		const view = await open();
+		for (let i = 0; i < 6; i++) await write(view, `QorperaOS/rules/r${i}.md`, `# Rule ${i}\n\nBody ${i}\n`);
+		let inFlight = 0;
+		let peak = 0;
+		const origRead = objects.read.bind(objects);
+		objects.read = async (profileId, entry, offset, length, priority) => {
+			inFlight++;
+			peak = Math.max(peak, inFlight);
+			try {
+				await new Promise((resolve) => setTimeout(resolve, 15));
+				return await origRead(profileId, entry, offset, length, priority);
+			} finally {
+				inFlight--;
+			}
+		};
+		const report = await view.publish();
+		expect(peak).toBeGreaterThan(1);
+		expect(report.paths).toHaveLength(6);
+		expect(report.paths.every((p) => p.outcome === "saved")).toBe(true);
+		expect(core.commits).toHaveLength(1);
+		const committedPaths = core.commits[0]!.units.map((u) => (u.op === "write" ? u.path : ""));
+		expect(committedPaths).toEqual([
+			"QorperaOS/rules/r0.md",
+			"QorperaOS/rules/r1.md",
+			"QorperaOS/rules/r2.md",
+			"QorperaOS/rules/r3.md",
+			"QorperaOS/rules/r4.md",
+			"QorperaOS/rules/r5.md",
+		]);
+		for (const unit of core.commits[0]!.units) {
+			expect(unit.op === "write" && Array.isArray(unit.structured) && unit.structured.length === 1).toBe(true);
+		}
 	});
 });

@@ -1,41 +1,25 @@
+import { Buffer } from "node:buffer";
+import { allowedOriginSet, clientAddress } from "../_shared/http-guards.ts";
+
 const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}";
-/** A member's bytes of a folder-v2 company, one manifest or chunk (folder core C4, P27b). */
 const FOLDER_OBJECT = new RegExp(`^/v1/member-folder-objects/${UUID}/[0-9a-f]{64}$`);
-/** A member's change set to a folder-v2 company (folder core C4, P34a). */
 const FOLDER_COMMIT = new RegExp(`^/v1/member-folder-commits/${UUID}$`);
 const PRESENCE = new RegExp(`^/v1/member-company-presence/${UUID}/${UUID}$`);
-/** A chat image: its upload for one pending input, or a canonical input's bytes (the gateway's attachment route). */
-const ATTACHMENT = new RegExp(`^/v1/member-session-attachments/(upload|input|surface-upload|surface-input)/${UUID}/${UUID}/[0-9a-f]{64}$`);
-/** A member's erase of one message: its request (an event id after the session) or where it stands (M3c). */
+const ATTACHMENT = new RegExp(
+	`^/v1/member-session-attachments/(upload|input|surface-upload|surface-input)/${UUID}/${UUID}/[0-9a-f]{64}$`,
+);
 const ERASE = new RegExp(`^/v1/member-message-erases/${UUID}/${UUID}(/${UUID})?$`);
 const PROGRAM_UPLOAD = new RegExp(`^/v1/member-program-uploads/${UUID}(/${UUID}(/(0|[1-9]|[1-5][0-9]|6[0-3]|stop))?)?$`);
 const MAX_PROGRAM_PIECE_BYTES = 4 * 1024 * 1024;
 const MAX_PROGRAM_STEP_BYTES = 16 * 1024;
-/** A member's look at an agent's desktop computer (20260930712000): a company and a machine, and `/watching` when the
- * member says they still watch. The coding executor of the bridge's node answers it (deploy/coding-worker/README.md). */
 const MACHINE_SCREEN = new RegExp(`^/v1/member-machine-screens/${UUID}/${UUID}(/watching)?$`);
-/** A member's action on an agent's desktop they took over (20260930713000): one click, drag, scroll, key or text, with
- * the epoch and the seat of the hold the member's page captured it under (F24 and F26 of #1661; the executor and SQL
- * check both), at most 16 KiB. The body passes through as it came: what the member typed is in it, never kept or logged
- * here. */
 const MACHINE_ACT = new RegExp(`^/v1/member-machine-screens/${UUID}/${UUID}/act$`);
 const MAX_ACT_BYTES = 16 * 1024;
-/** A member turns an agent's desktop computer's screen on (20260930714000): `{}` today (a later stage may say what to
- * open), at most 1 KiB, which the executor checks. The node's mux passes POST for this location. */
 const MACHINE_START = new RegExp(`^/v1/member-machine-screens/${UUID}/${UUID}/start$`);
 const MAX_START_BYTES = 1024;
-/** A member's pointer on an agent's desktop (20260930744000): a pointer pass's begin or one move, at most 256 bytes of
- * numbers and an id, many a second while the member's pointer moves (the window keeps one in flight; the executor admits
- * at most 30 a second on a pass). Its body is read without asking the auth service first: a body this small is no hold
- * on the bridge, and the executor checks the member's token itself (SQL for a begin, the pass's own for a move), so a
- * move costs the auth service nothing. A browser keeps the preflight for 10 minutes. The node's mux already passes POST
- * for the location. */
 const MACHINE_POINTER = new RegExp(`^/v1/member-machine-screens/${UUID}/${UUID}/pointer$`);
 const MAX_POINTER_BYTES = 256;
-/** A pointer move is worth little once a newer one exists: the window gives up on it after this. */
 const POINTER_TIMEOUT_MS = 5_000;
-/** How long a browser keeps a preflight of the pointer route (seconds). On production the API gateway in front of the
- * functions answers every preflight itself, so this is for a bridge without one; nothing depends on a preflight. */
 const POINTER_PREFLIGHT_SECONDS = 600;
 const COMPANY_DATA = new RegExp(`^/v1/company-data/${UUID}/(query|watch|apply|describe|rows|edit|change|changes)$`);
 const COMPANY_DATA_PUBLIC = new RegExp(`^/v1/company-data-public/${UUID}/(query|change)$`);
@@ -45,58 +29,30 @@ const DATA_WRITES: Record<string, string> = {
 	edit: "Company data is unavailable just now. A change sent may still apply.",
 	change: "Company data is unavailable just now. A change sent may still apply.",
 };
-/** A question or a look at a database: names, parameters, and a question's text when asked for. */
 const MAX_DATA_BYTES = 64 * 1024;
-/** A watch: up to 24 questions with their etags, and their texts of up to 16 KiB each when asked for. */
 const MAX_WATCH_BYTES = 512 * 1024;
-/** A watch is held by the data gateway for up to 20 s after its own reads, and the bridge's sign-in check may take
- * 5 s before it. */
 const WATCH_TIMEOUT_MS = 30_000;
 
-/** The signing algorithms of the project's own access tokens (its legacy secret, or its asymmetric keys). */
 const MEMBER_TOKEN_ALGORITHMS: ReadonlySet<string> = new Set(["HS256", "ES256", "RS256"]);
 const MEMBER_ID = new RegExp(`^${UUID}$`);
 
-/** Two issuers that differ only by a trailing slash are the same one (a deployment may write it either way). */
 function same(claimed: unknown, issuer: string): boolean {
 	return typeof claimed === "string" && claimed.replace(/\/$/, "") === issuer.replace(/\/$/, "");
 }
 
 const UTF8_FATAL_DECODER = new TextDecoder("utf-8", { fatal: true });
 
-/** One part of a token: base64url of a JSON object, or undefined. */
 function tokenPart(segment: string): Record<string, unknown> | undefined {
-	if (!/^[A-Za-z0-9_-]{2,4096}$/.test(segment)) return undefined;
+	if (!/^[A-Za-z0-9_-]{2,4096}$/.test(segment) || segment.length % 4 === 1) return undefined;
 	try {
-		const binary = atob(
-			segment.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (segment.length % 4)) % 4),
-		);
-		const value: unknown = JSON.parse(
-			UTF8_FATAL_DECODER.decode(Uint8Array.from(binary, (char) => char.charCodeAt(0))),
-		);
+		const decoded = Buffer.from(segment, "base64url");
+		const value: unknown = JSON.parse(UTF8_FATAL_DECODER.decode(decoded));
 		return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
 	} catch {
 		return undefined;
 	}
 }
 
-/**
- * Whether a bearer is a member's own access token that has not run out (step 2 of the member's pointer,
- * 20260930745000), read here alone: three base64url parts, a JSON header naming one of the project's signing
- * algorithms, and the claims of a signed-in member: role and audience `authenticated`, a user id, and an expiry still
- * ahead. The project's publishable (anon) key, a service key, an expired token or any other string is no member's.
- *
- * `issuer` is checked only when the deployment names one (`QORPERA_MEMBER_TOKEN_ISSUER`): the string the auth service
- * itself puts in `iss`, copied unchanged from the stack's own environment (on the pinned self-hosted configuration,
- * `API_EXTERNAL_URL` as it stands, with nothing appended: review r2 F2 of #1746). Nothing here derives it, and no shape
- * of it is assumed; deriving it from `SUPABASE_URL`, the address the functions reach the stack at, would have refused
- * every real member token (review r1 F2). Unnamed, every other check still holds.
- *
- * The signature is not checked here (no key, no call out): the executor has the database (PostgREST) check it before
- * any SQL runs for a pass's begin, and a move or a live picture's ticket is matched in the executor's memory against
- * the pass that token began (no SQL, no call). So nobody's request leaves the bridge, and a forged one that looks
- * right costs the executor one refused call to PostgREST, within its own bound on begins.
- */
 export function memberTokenShaped(authorization: string, issuer: string | undefined, nowSeconds: number): boolean {
 	const parts = /^Bearer ([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]{16,1024})$/.exec(authorization);
 	if (!parts || authorization.length > 8192) return false;
@@ -116,13 +72,10 @@ export function memberTokenShaped(authorization: string, issuer: string | undefi
 		(claims.exp as number) > nowSeconds
 	);
 }
+
 const MAX_BYTES = 8 * 1024 * 1024;
-/** The gateway's bound for a folder commit and a presence report. */
 const MAX_WRITE_BYTES = 1024 * 1024;
 const TIMEOUT_MS = 25_000;
-/** An image upload: past the client's own 30 s, so the member's deadline decides (the browser's 8 MiB, the hop and
- * the gateway's commit). A retry with the same input id is safe: the begin and the commit answer the same file as
- * saved until the input is posted. */
 const UPLOAD_TIMEOUT_MS = 35_000;
 const MAX_STREAM_MS = 120_000;
 const FOLDER_UNAVAILABLE = "Company File gateway is unavailable. A submitted change may still apply.";
@@ -130,40 +83,26 @@ const IMAGE_UNAVAILABLE = "Chat images are unavailable just now. An uploaded ima
 const PROGRAM_UNAVAILABLE = "Programs are unavailable just now. A finished program may still be saved.";
 
 export interface MemberCompanyGatewayOptions {
-	/** Operator-owned origin. Never selected by a request, path, or member token. */
 	upstreamUrl?: string;
 	allowedOrigins?: readonly string[];
 	fetchImplementation?: typeof fetch;
 	timeoutMs?: number;
 	maxStreamMs?: number;
-	/** Whether the auth service knows this `Bearer` token. A write's body is read only after it says yes, so no one
-	 * signed out can make the bridge hold a body. */
 	memberSignedIn?: (authorization: string, signal: AbortSignal) => Promise<boolean>;
-	/** Exactly what the auth service puts in a token's `iss`, copied unchanged from the stack's own environment, when
-	 * the deployment names one (`QORPERA_MEMBER_TOKEN_ISSUER`): a token of another issuer is then refused here. Nothing
-	 * is appended to it and no path is demanded of it — the pinned self-hosted configuration issues with
-	 * `API_EXTERNAL_URL` as it stands (review r2 F2 of #1746) — and it is never derived from the address the functions
-	 * reach the stack at, which is not the issuer (review r1 F2 of #1746). */
 	memberTokenIssuer?: string;
-	/** The clock, in milliseconds (the tests'). */
 	now?: () => number;
 }
 
 interface RoutePolicy {
 	method: string;
 	headers: string[];
-	proxyHeaders?: string[];
+	forwardsClientIp?: boolean;
 	maxBody?: number;
 	timeoutMs?: number;
 	unavailable: string;
-	/** A body small enough to read before asking the auth service (the destination checks the member's token itself). */
 	readsSmallBodyFirst?: boolean;
-	/** How long a browser keeps this route's preflight (seconds). */
 	preflightSeconds?: number;
-	/** The browser's Origin goes with it (already one of the allowed origins): the executor binds a live-picture ticket
-	 * to it, so only that Origin can open the stream (20260930745000). */
 	forwardsOrigin?: boolean;
-	/** Only a member's own unexpired token of this project goes on (memberTokenShaped): the route asks no auth service. */
 	memberToken?: boolean;
 	publicRoute?: boolean;
 	passesBodyThrough?: boolean;
@@ -187,7 +126,6 @@ function route(path: string): RoutePolicy | undefined {
 			unavailable: "Presence is unavailable just now.",
 		};
 	const attachment = ATTACHMENT.exec(path);
-	// An upload is one image of at most 8 MiB, as the gateway takes it.
 	if (attachment)
 		return attachment[1].endsWith("upload")
 			? {
@@ -197,13 +135,13 @@ function route(path: string): RoutePolicy | undefined {
 					timeoutMs: UPLOAD_TIMEOUT_MS,
 					unavailable: IMAGE_UNAVAILABLE,
 				}
-			: { method: "GET", headers: ["authorization"], unavailable: IMAGE_UNAVAILABLE };
-	// A picture of at most 8 MiB, or 304 to the etag the member has: its If-None-Match goes with it.
+			: { method: "GET", headers: ["authorization"], unavailable: IMAGE_UNAVAILABLE, passesBodyThrough: true };
 	if (MACHINE_SCREEN.test(path))
 		return {
 			method: "GET",
 			headers: ["authorization", "if-none-match"],
 			unavailable: "The computer's screen is unavailable just now.",
+			passesBodyThrough: true,
 		};
 	if (MACHINE_ACT.test(path))
 		return {
@@ -245,7 +183,7 @@ function route(path: string): RoutePolicy | undefined {
 		return {
 			method: "POST",
 			headers: ["content-type"],
-			proxyHeaders: ["x-forwarded-for"],
+			forwardsClientIp: true,
 			maxBody: MAX_DATA_BYTES,
 			publicRoute: true,
 			unavailable: DATA_WRITES[publicVerb] ?? "Company data is unavailable just now.",
@@ -279,9 +217,6 @@ function route(path: string): RoutePolicy | undefined {
 class BodyTooLarge extends Error {}
 class BodyInvalid extends Error {}
 
-/** A deadline bounds request and response streaming, including peers that never close. A request is read into one
- * buffer of its declared length; a reply's chunks are joined once at the end, so nothing is reserved ahead of the
- * bytes received or copied while it grows. */
 async function bytes(
 	message: Request | Response,
 	limit: number,
@@ -470,15 +405,11 @@ function passedThrough(
 	});
 }
 
-/** Public transport for the governed member routes only. The destination verifies the
- * original member JWT and current path authority. There are no service credentials,
- * public runtime routes, fallback destinations, or replayed writes. */
 export async function forwardMemberCompanyGateway(
 	request: Request,
 	options: MemberCompanyGatewayOptions,
 ): Promise<Response> {
 	const origin = request.headers.get("origin");
-	const allowed = options.allowedOrigins ?? ["https://app.qorpera.com"];
 	const headers = new Headers({
 		"cache-control": "no-store",
 		"x-content-type-options": "nosniff",
@@ -492,20 +423,8 @@ export async function forwardMemberCompanyGateway(
 		: url.pathname.startsWith(`${prefix}/`)
 			? url.pathname.slice(prefix.length)
 			: "";
-	const policy = !url.search && route(path);
-	if (
-		origin &&
-		!policy?.publicRoute &&
-		!allowed.some((value) => {
-			if (origin !== value) return false;
-			try {
-				const parsed = new URL(value);
-				return parsed.protocol === "https:" && parsed.origin === value;
-			} catch {
-				return false;
-			}
-		})
-	)
+	const policy = url.search ? undefined : route(path);
+	if (origin && !policy?.publicRoute && !allowedOriginSet(options.allowedOrigins).has(origin))
 		return fail(403, "Browser origin is not allowed");
 	if (origin) headers.set("access-control-allow-origin", policy?.publicRoute ? "*" : origin);
 	if (!policy) return fail(404, "Member route is not available");
@@ -559,8 +478,6 @@ export async function forwardMemberCompanyGateway(
 	let watch: UpstreamWatch | undefined;
 	let handedOffWatch = false;
 	try {
-		// A write states its length, within the gateway's bound for its route: a folder commit, a presence report, a chat
-		// image or a call to the company's data. A chunked body of unknown length is refused unread.
 		const length = request.headers.get("content-length");
 		const refuse = (status: number, error: string) => {
 			void request.body?.cancel().catch(() => {});
@@ -572,8 +489,6 @@ export async function forwardMemberCompanyGateway(
 			return refuse(400, "Member gateway request could not be read");
 		const size = Number(length ?? "0");
 		if (size > (policy.maxBody ?? MAX_WRITE_BYTES)) return refuse(413, "Member gateway request could not be read");
-		// A route that asks no auth service takes only a member's own token that has not run out, and of the issuer the
-		// deployment names when it names one: nobody's request goes further than here (20260930745000).
 		if (
 			policy.memberToken &&
 			!memberTokenShaped(
@@ -605,9 +520,13 @@ export async function forwardMemberCompanyGateway(
 		watch = policy.passesBodyThrough ? watchUpstream(request.signal, timeout, maxStreamMs) : undefined;
 		try {
 			const forwarded = new Headers();
-			for (const name of [...policy.headers, ...(policy.proxyHeaders ?? [])]) {
+			for (const name of policy.headers) {
 				const value = request.headers.get(name);
 				if (value !== null) forwarded.set(name, value);
+			}
+			if (policy.forwardsClientIp) {
+				const clientIp = clientAddress(request.headers.get("cf-connecting-ip"));
+				if (clientIp) forwarded.set("x-forwarded-for", clientIp);
 			}
 			if (body) forwarded.set("content-length", String(body.byteLength));
 			if (policy.forwardsOrigin && origin) forwarded.set("origin", origin);
@@ -621,14 +540,18 @@ export async function forwardMemberCompanyGateway(
 				credentials: "omit",
 			});
 			watch?.rest();
-			const empty = [204, 205, 304].includes(response.status);
+			const empty = response.status === 204 || response.status === 205 || response.status === 304;
 			const answered = new Headers(headers);
 			for (const name of ["content-type", "x-qorpera-access-mode", "etag"]) {
 				const value = response.headers.get(name);
 				if (value !== null) answered.set(name, value);
 			}
 			answered.set("access-control-expose-headers", "x-qorpera-access-mode, etag");
-			if (watch && response.body && !empty) {
+			if (empty) {
+				void response.body?.cancel().catch(() => undefined);
+				return new Response(null, { status: response.status, headers: answered });
+			}
+			if (watch && response.body) {
 				if (Number(response.headers.get("content-length") ?? "0") > MAX_BYTES) {
 					void response.body.cancel().catch(() => {});
 					return fail(502, policy.unavailable);
@@ -640,7 +563,7 @@ export async function forwardMemberCompanyGateway(
 				});
 			}
 			const content = await bytes(response, MAX_BYTES, signal);
-			return new Response(empty ? null : content, { status: response.status, headers: answered });
+			return new Response(content, { status: response.status, headers: answered });
 		} catch (error) {
 			watch?.rest();
 			return fail(error instanceof BodyTooLarge ? 502 : 503, policy.unavailable);

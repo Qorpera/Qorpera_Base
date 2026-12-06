@@ -1,8 +1,4 @@
 #!/usr/bin/env node
-// Removes what earlier runtime updates left behind on a node: LXD images nothing
-// live can use, and image transfer files. A dry run unless --apply. Run it under
-// `flock --nonblock /run/lock/qorpera-node-update.lock`; update lanes take the same
-// lock around image transfer, import and cleanup, so a held lock means "not now".
 
 import { execFile } from "node:child_process";
 import { constants } from "node:fs";
@@ -23,17 +19,6 @@ const LXD_TIMEOUT_MS = 180_000;
 const SYSTEMCTL_TIMEOUT_MS = 30_000;
 const HOUR_MS = 60 * 60_000;
 
-/** Decides which LXD images stay. Pure: every input is an observation of the node.
- * - images: [{ fingerprint, project, size, uploadedAt, description }]
- * - instances: [{ project, name, status, baseImage }]
- * - referenced: fingerprints named by files the live units read
- * - pins: [{ version, fingerprint, live }] from the node agent's releases (version = revision; `live` = the release the
- *   provider role runs) or, on a node without the agent, from the provider env files (`live` when a live unit reads it)
- * - held: [{ fingerprint, reason }] kept as they are: on a node agent node, the pins of the old lane's env files that
- *   an installed but inactive unit still starts from (its rollback), until those units are archived
- * Keeps images of any instance, configured ones, the live runtime pin, every newer (staged) pin and the newest
- * older pin with another fingerprint (the rollback), images named by live configuration, base images and
- * recent uploads. Refuses to delete anything when the live pin cannot be found or names no local image. */
 export function planImages({ images, instances, referenced, pins, held = [], now, config }) {
 	const reasons = new Map();
 	const keep = (fingerprint, reason) => {
@@ -75,7 +60,6 @@ export function planImages({ images, instances, referenced, pins, held = [], now
 	};
 }
 
-/** Image transfer files older than the configured age. */
 export function planStaging(files, now, maxAgeHours, heldStaging = new Set()) {
 	return files.filter((file) => !heldStaging.has(basename(file.path)) && now - file.mtimeMs >= maxAgeHours * HOUR_MS);
 }
@@ -187,7 +171,6 @@ export function parseConfig(value) {
 		"staging",
 		"stagingMaxAgeHours",
 	];
-	// agentRoot is optional: a node that runs the node agent names its folder (/opt/qorpera-node).
 	const given = Object.keys(value ?? {}).filter((key) => key !== "agentRoot" && key !== "holdDir");
 	if (!value || typeof value !== "object" || given.sort().join() !== [...keys].sort().join())
 		throw new Error("Node tidy configuration has unexpected fields");
@@ -225,8 +208,6 @@ export function parseConfig(value) {
 	return value;
 }
 
-/** The node agent's image pins, one per staged release, or null on a node without the agent. The live release is the one
- * the provider role's link names (`roles/provider -> ../releases/<n>`), which a deferred or rolled-back role keeps. */
 export async function agentPins(agentRoot) {
 	const current = await readlink(join(agentRoot, "current")).catch((error) => {
 		if (error.code === "ENOENT") return null;
@@ -264,7 +245,6 @@ export async function agentPins(agentRoot) {
 	return pins;
 }
 
-/** Expands a path whose last segment may contain `*`. */
 async function expand(pattern) {
 	if (!basename(pattern).includes("*")) return (await present(pattern)) ? [pattern] : [];
 	const matcher = new RegExp(`^${basename(pattern).replace(/[.+?^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*")}$`);
@@ -314,14 +294,16 @@ export async function readBoundedTraceFile(path) {
 	}
 }
 
-/** Reads the files a set of starting paths name, following paths named inside them (three levels). */
 async function trace(starts, readCache = new Map(), readTraceFile = readBoundedTraceFile) {
 	const seen = new Map();
+	const attempted = new Set();
 	let frontier = starts;
 	for (let depth = 0; depth < 4 && frontier.length; depth++) {
 		const next = [];
+		const queued = new Set();
 		for (const path of frontier) {
-			if (seen.has(path)) continue;
+			if (attempted.has(path)) continue;
+			attempted.add(path);
 			let text;
 			if (readCache.has(path)) {
 				text = readCache.get(path);
@@ -331,7 +313,12 @@ async function trace(starts, readCache = new Map(), readTraceFile = readBoundedT
 			}
 			if (text === null) continue;
 			seen.set(path, text);
-			next.push(...(text.match(FILE_PATH) ?? []));
+			for (const match of text.match(FILE_PATH) ?? []) {
+				if (!attempted.has(match) && !queued.has(match)) {
+					queued.add(match);
+					next.push(match);
+				}
+			}
 		}
 		frontier = next;
 	}
@@ -434,10 +421,57 @@ export function nodeLxd(socketPath) {
 	};
 }
 
+const SYSTEMCTL_SHOW_BATCH_SIZE = 64;
+
+function parseUnitFiles(filesOut) {
+	const enabled = new Set();
+	const installed = [];
+	for (const line of filesOut.split("\n")) {
+		const [name, state] = line.trim().split(/\s+/);
+		if (!name) continue;
+		if (state === "enabled" || state === "enabled-runtime") enabled.add(name);
+		if (name.endsWith(".service") && !name.includes("@.")) installed.push(name);
+	}
+	return { enabled, installed };
+}
+
+function parseLiveUnits(listOut, enabled) {
+	// WHY: Keep reloading, deactivating, and enabled-but-transiently-failed units (including template instances) live.
+	const liveStates = new Set(["active", "activating", "reloading", "deactivating"]);
+	const isEnabled = (name) => enabled.has(name) || enabled.has(name.replace(/@.+\.([^.]+)$/, "@.$1"));
+	return listOut
+		.split("\n")
+		.map((line) => line.trim().split(/\s+/))
+		.filter(([name, , active]) => name && (liveStates.has(active) || (active === "failed" && isEnabled(name))))
+		.map(([name]) => name);
+}
+
 const run = promisify(execFile);
 export function createNodeSystemd(exec = run) {
+	const startPathsMany = async (unitList) => {
+		if (unitList.length === 0) return [];
+		const paths = [];
+		const pids = new Set();
+		for (let offset = 0; offset < unitList.length; offset += SYSTEMCTL_SHOW_BATCH_SIZE) {
+			const batch = unitList.slice(offset, offset + SYSTEMCTL_SHOW_BATCH_SIZE);
+			const { stdout } = await exec(
+				"/usr/bin/systemctl",
+				["show", ...batch, "-p", "ExecStart", "-p", "ExecStartPre", "-p", "EnvironmentFiles", "-p", "MainPID"],
+				{ timeout: SYSTEMCTL_TIMEOUT_MS },
+			);
+			paths.push(...(stdout.match(FILE_PATH) ?? []));
+			for (const match of stdout.matchAll(/^MainPID=(\d+)$/gm)) {
+				if (match[1] !== "0") pids.add(match[1]);
+			}
+		}
+		const cmdlines = await Promise.all([...pids].map((pid) => readFile(`/proc/${pid}/cmdline`, "utf8").catch(() => "")));
+		for (const command of cmdlines) {
+			paths.push(...(command.replaceAll("\0", " ").match(FILE_PATH) ?? []));
+		}
+		return paths;
+	};
 	return {
-		async units(pattern) {
+		async unitInventory(pattern) {
 			const [{ stdout: listOut }, { stdout: filesOut }] = await Promise.all([
 				exec("/usr/bin/systemctl", ["list-units", "--all", "--plain", "--no-legend", pattern], {
 					timeout: SYSTEMCTL_TIMEOUT_MS,
@@ -446,58 +480,21 @@ export function createNodeSystemd(exec = run) {
 					timeout: SYSTEMCTL_TIMEOUT_MS,
 				}),
 			]);
-			const enabled = new Set(
-				filesOut
-					.split("\n")
-					.map((line) => line.trim().split(/\s+/))
-					.filter(([name, state]) => name && (state === "enabled" || state === "enabled-runtime"))
-					.map(([name]) => name),
-			);
-			// WHY: Keep reloading, deactivating, and enabled-but-transiently-failed units (including template instances) live.
-			const liveStates = new Set(["active", "activating", "reloading", "deactivating"]);
-			const isEnabled = (name) => enabled.has(name) || enabled.has(name.replace(/@.+\.([^.]+)$/, "@.$1"));
-			return listOut
-				.split("\n")
-				.map((line) => line.trim().split(/\s+/))
-				.filter(([name, , active]) => name && (liveStates.has(active) || (active === "failed" && isEnabled(name))))
-				.map(([name]) => name);
+			const { enabled, installed } = parseUnitFiles(filesOut);
+			return { live: parseLiveUnits(listOut, enabled), installed };
 		},
-		/** Every installed unit file matching the pattern, whatever its state (a disabled unit may not be loaded). */
+		async units(pattern) {
+			return (await this.unitInventory(pattern)).live;
+		},
 		async installedUnits(pattern) {
 			const { stdout } = await exec("/usr/bin/systemctl", ["list-unit-files", "--no-legend", "--plain", pattern], {
 				timeout: SYSTEMCTL_TIMEOUT_MS,
 			});
-			return stdout
-				.split("\n")
-				.map((line) => line.trim().split(/\s+/)[0])
-				.filter((name) => name?.endsWith(".service"));
+			return parseUnitFiles(stdout).installed;
 		},
-		/** The files a live unit really starts from: its effective start commands, environment files and the
-		 * running process's command line. Overridden drop-ins are not followed, so their old pins are not live. */
+		startPathsMany,
 		async startPaths(unit) {
-			const { stdout } = await exec(
-				"/usr/bin/systemctl",
-				[
-					"show",
-					unit,
-					"-p",
-					"ExecStart",
-					"-p",
-					"ExecStartPre",
-					"-p",
-					"EnvironmentFiles",
-					"-p",
-					"MainPID",
-				],
-				{ timeout: SYSTEMCTL_TIMEOUT_MS },
-			);
-			const paths = stdout.match(FILE_PATH) ?? [];
-			const pid = /^MainPID=(\d+)$/m.exec(stdout)?.[1];
-			if (pid && pid !== "0") {
-				const command = await readFile(`/proc/${pid}/cmdline`, "utf8").catch(() => "");
-				paths.push(...(command.replaceAll("\0", " ").match(FILE_PATH) ?? []));
-			}
-			return paths;
+			return startPathsMany([unit]);
 		},
 	};
 }
@@ -513,18 +510,35 @@ export async function tidy({
 	removeFile = unlink,
 	readTraceFile = readBoundedTraceFile,
 }) {
-	const units = await systemd.units(config.unitPattern);
-	const starts = [];
-	for (const unit of units) starts.push(...(await systemd.startPaths(unit)));
+	let units;
+	let preloadedInstalled = null;
+	if (typeof systemd.unitInventory === "function") {
+		const inventory = await systemd.unitInventory(config.unitPattern);
+		units = inventory.live;
+		preloadedInstalled = inventory.installed;
+	} else {
+		units = await systemd.units(config.unitPattern);
+	}
+	const collectStartPaths = async (unitList) => {
+		if (typeof systemd.startPathsMany === "function") return systemd.startPathsMany(unitList);
+		const collected = [];
+		for (const unit of unitList) collected.push(...(await systemd.startPaths(unit)));
+		return collected;
+	};
+	const starts = await collectStartPaths(units);
 	for (const root of config.extraRoots) starts.push(...(await expand(root)));
-	// Launchers name their env file relative to a base folder, so a pin file is live when a live file names it.
 	const pinFiles = await expand(config.pinFiles);
 	// WHY: Share only a file-read cache across both passes so files are read once without shrinking BFS depth from live pins.
 	const readCache = new Map();
 	const firstTrace = await trace(starts, readCache, readTraceFile);
 	const direct = [...firstTrace.values()];
 	const livePins = new Set(pinFiles.filter((path) => direct.some((text) => text.includes(basename(path)))));
-	const traced = livePins.size > 0 ? await trace([...starts, ...livePins], readCache, readTraceFile) : firstTrace;
+	const traced = new Map(firstTrace);
+	if (livePins.size > 0) {
+		for (const [path, text] of await trace([...livePins], readCache, readTraceFile)) {
+			traced.set(path, text);
+		}
+	}
 	const referenced = new Set();
 	for (const text of traced.values()) for (const match of text.match(FINGERPRINT) ?? []) referenced.add(match);
 	const envPins = [];
@@ -535,15 +549,14 @@ export async function tidy({
 		if (typeof fingerprint === "string" && /^[0-9a-f]{64}$/.test(fingerprint))
 			envPins.push({ version: Number(version), fingerprint, live: livePins.has(path), path });
 	}
-	// On a node agent node the releases decide. An old lane unit stays installed (disabled) for its rollback until it is
-	// archived, so the env file its launcher names is held until then; other old env files are not.
 	const released = config.agentRoot ? await agentPins(config.agentRoot) : null;
 	const pins = released ?? envPins;
 	let held = [];
 	if (released) {
-		const resting = (await systemd.installedUnits(config.unitPattern)).filter((unit) => !units.includes(unit));
-		const restingStarts = [];
-		for (const unit of resting) restingStarts.push(...(await systemd.startPaths(unit)));
+		const liveSet = new Set(units);
+		const installed = preloadedInstalled ?? (await systemd.installedUnits(config.unitPattern));
+		const resting = installed.filter((unit) => !liveSet.has(unit));
+		const restingStarts = await collectStartPaths(resting);
 		const restingTexts = [...(await trace(restingStarts, readCache, readTraceFile)).values()];
 		held = envPins
 			.filter((pin) => restingTexts.some((text) => text.includes(basename(pin.path))))
@@ -567,7 +580,6 @@ export async function tidy({
 			}
 			if (info.isFile()) stagingFiles.push({ path, size: info.size, mtimeMs: info.mtimeMs });
 		}
-	// A refusal means the node looks unlike what the rules expect: delete nothing at all.
 	const staging = plan.refusal ? [] : planStaging(stagingFiles, now, config.stagingMaxAgeHours, holdState.stagingFiles);
 	const report = {
 		mode: apply ? "apply" : "dry-run",

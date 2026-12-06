@@ -116,6 +116,9 @@ describe("mail intake signatures", () => {
 			await verifySignature(SECRET, headers(sign("msg_1", NOW, '{"a":1}').replace("v1,", "v2,")), body, NOW),
 			false,
 		);
+		const tooMany = [...Array.from({ length: 20 }, () => "v1,AAAA"), sign("msg_1", NOW, '{"a":1}')].join(" ");
+		assert.equal(await verifySignature(SECRET, headers(tooMany), body, NOW), false);
+		assert.equal(await verifySignature("whsec_not!valid!base64", headers(sign("msg_1", NOW, '{"a":1}')), body, NOW), false);
 	});
 
 	it("matches the Standard Webhooks example", async () => {

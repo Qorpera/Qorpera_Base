@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -8,46 +8,20 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "esbuild";
+import {
+	postgrestEndpoints,
+	psqlConnectionEnv,
+	sha256 as sha256hex,
+	sqlLiteral as literal,
+} from "./lib/prove-standin.mjs";
 import { expandTestFixture } from "./test-hosted-db.mjs";
 import { hostedDatabase } from "./test-hosted-db-cluster.mjs";
 
-// The folder core's acceptance (deploy/first-node/RUNTIME-COMPANY-FOLDER-CORE.md, "Core acceptance (C5)"): one line
-// per C5 item, PASS, FAIL or NOT RUN with the reason. Exits 1 when any line fails.
-//
-// * With no arguments (the hosted-db step): a migrated hosted database, a folder-v2 company founded the real way (the
-//   creation worker as built, the founder's own model login), and every item the database and the node's folder
-//   service can prove, written through change sets as the member route writes them.
-// * With `--company <profileId>`: an existing company through the database URL in QORPERA_ACCEPTANCE_DATABASE_URL
-//   (psql). Read-only checks only; with `--write` it also writes under `acceptance/<stamp>/` (folders and copies of an
-//   existing file, so no bytes are staged) and deletes that folder again. The folder service's search reads bytes from
-//   QORPERA_ACCEPTANCE_OBJECT_ROOT (the storage server's object share), when set. Nothing here prints the URL.
-//
-// The hosted run also proves F3 step 3 (deploy/first-node/RUNTIME-FOLDER-WRITES.md), one line per item: the node
-// folder service, as built, takes a machine's writes through its view, stages them through the object gateway's
-// folder service route, and publishes each boundary with the real commit, all through a PostgREST stand-in.
-//
-// And F3 step 4c (RUNTIME-FOLDER-SERVICE.md, "Step 4c: read releases"; RUNTIME-FOLDER-COMPANY-MACHINES.md, "Reads"), on
-// a database of its own with SQL test 639's company: a company machine's reads, taken through its desktop view as the
-// program logs them, are released to the core with the real release before each boundary's commit, and a read that is
-// no longer readable refuses the boundaries after it.
-
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const databaseName = "qorpera_folder_acceptance";
-/** Step 4c's database: a copy of the one above, taken before anything is written to it. */
 const readsDatabase = "qorpera_folder_reads";
 const SERVICE = { role: "service_role" };
 
-/** A SQL literal for one value. */
-const literal = (value) =>
-	value === null || value === undefined
-		? "null"
-		: typeof value === "number" || typeof value === "boolean"
-			? String(value)
-			: `'${(typeof value === "object" ? JSON.stringify(value) : String(value)).replaceAll("'", "''")}'${typeof value === "object" ? "::jsonb" : ""}`;
-
-const sha256hex = (bytes) => createHash("sha256").update(bytes).digest("hex");
-
-/** One database, through psql. `claims` set the JWT the functions read (auth.role(), auth.uid()) for that call. */
 class Database {
 	constructor(run, spawnSession) {
 		this.run = run;
@@ -63,8 +37,6 @@ class Database {
 		return out ? JSON.parse(out) : null;
 	}
 
-	/** `select to_jsonb(public.<method>(p_a => …))` with the given claims, in one transaction. An error names its
-	 * SQLSTATE (`ERROR:  42501: …`), as PostgREST's `code` does. */
 	rpc(method, args, claims = SERVICE) {
 		const parameters = Object.entries(args).map(([name, value]) => {
 			assert(/^p_[a-z][a-z0-9_]*$/.test(name));
@@ -77,7 +49,6 @@ class Database {
 			commit;`);
 	}
 
-	/** Several `rpc` calls at once, each in its own session; resolves with their answers in order. */
 	async concurrently(calls) {
 		const sessions = calls.map(({ method, args, claims = SERVICE }) => {
 			const parameters = Object.entries(args).map(([name, value]) => `${name}=>${literal(value)}`);
@@ -102,8 +73,6 @@ class Database {
 	}
 }
 
-/** The code the checks drive, as built: the creation worker, the member route's staging and structured entries, the
- * node folder service (its tree, object reads, search, and writes with their staging) and the object gateway. */
 async function bundle(scratch) {
 	const modulePath = join(scratch, "acceptance.mjs");
 	await build({
@@ -137,7 +106,6 @@ async function bundle(scratch) {
 	return import(pathToFileURL(modulePath).href);
 }
 
-/** The folder service's view of the core, answered by the database as the service role. */
 function sqlFolderCore(db, code) {
 	return {
 		list: async (environmentId, actor, after) =>
@@ -181,9 +149,6 @@ function sqlFolderCore(db, code) {
 	};
 }
 
-/** Searches the company folder with the node folder service's search (search.ts, what `company_search` runs) over the
- * actor's whole listing from the core, reading bytes from the object share as the service does. The service serves
- * search only to a run's own view, which needs a leased run (C4); here the listing is the actor's. */
 async function searchFolder(db, code, objectRoot, environmentId, actor, query) {
 	const core = sqlFolderCore(db, code);
 	const tree = new code.ViewTree();
@@ -217,58 +182,10 @@ async function searchFolder(db, code, objectRoot, environmentId, actor, query) {
 	return { hits, searched };
 }
 
-/** PostgREST's HTTP status for an error's SQLSTATE (its error table). */
-function postgrestStatus(code) {
-	if (code === "42501") return 403;
-	if (code === "23503" || code === "23505") return 409;
-	if (code === "P0001") return 400;
-	if (code === "42883" || code === "42P01") return 404;
-	const group = code.slice(0, 2);
-	if (group === "08" || group === "53") return 503;
-	if (["0L", "0P", "28"].includes(group)) return 403;
-	if (["09", "25", "2D", "38", "39", "3B", "40", "54", "55", "57", "58", "F0", "HV", "P0", "XX"].includes(group)) return 500;
-	return 400;
-}
-
-/** PostgREST in front of the database, for the clients the folder service and the object gateway run as built
- * (SupabaseFolderCore's transport, SupabaseObjectAuthority's fetch): a function as the service role, and the folder
- * clocks' read. An error answers PostgREST's status with its SQLSTATE as the `code`, which the clients read. */
 function postgrest(db) {
-	const answer = (method, url, body) => {
-		try {
-			const rpc = /^\/rest\/v1\/rpc\/(qorpera_[a-z0-9_]+)$/.exec(url.pathname);
-			if (method === "POST" && rpc) return { status: 200, value: db.rpc(rpc[1], JSON.parse(body ?? "{}")) };
-			if (method === "GET" && url.pathname === "/rest/v1/qorpera_folder_clocks") {
-				assert.equal(url.searchParams.get("select"), "environment_id,last_seq");
-				const ids = /^in\.\(([0-9a-f,-]+)\)$/.exec(url.searchParams.get("environment_id") ?? "");
-				assert(ids, "the clocks are read by environment");
-				return {
-					status: 200,
-					value: db.json(`select coalesce(jsonb_agg(jsonb_build_object('environment_id', environment_id,
-						'last_seq', last_seq)), '[]') from public.qorpera_folder_clocks
-						where environment_id = any(${literal(`{${ids[1]}}`)}::uuid[])`),
-				};
-			}
-			return { status: 404, value: { code: "PGRST202", details: null, hint: null, message: `No ${method} ${url.pathname}` } };
-		} catch (error) {
-			const failed = /ERROR:\s+([0-9A-Z]{5}):\s*(.*)/.exec(error?.message ?? "");
-			if (!failed) throw error;
-			return { status: postgrestStatus(failed[1]), value: { code: failed[1], details: null, hint: null, message: failed[2] } };
-		}
-	};
-	return {
-		transport: async (url, request) => {
-			const { status, value } = answer(request.method, url, request.body);
-			return { status, body: Buffer.from(JSON.stringify(value)) };
-		},
-		fetch: async (input, init = {}) => {
-			const { status, value } = answer(init.method ?? "GET", new URL(String(input)), init.body);
-			return new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } });
-		},
-	};
+	return postgrestEndpoints(db);
 }
 
-/** The C5 lines, in the core document's order. */
 const LINES = [
 	"the seeded tree exists, and creation wrote exactly one kickoff and its turn request; the first-run wake once P28 materializes it",
 	"read, list, search and write through change sets, and disjoint writes never conflict",
@@ -285,7 +202,6 @@ const LINES = [
 	"the launch items of the layout amendment that do not need the mount pass: 3, 4, 5, 11, 15, 17, 19 and 21",
 ];
 
-/** F3 step 3's lines: the folder service's writes through a machine's view (RUNTIME-FOLDER-WRITES.md). */
 const SERVICE_LINES = [
 	"new files written through a machine's view are staged through the object gateway, published as one change set, catalogued and read back",
 	"an edit in place, based on the version the machine read, saves",
@@ -294,7 +210,6 @@ const SERVICE_LINES = [
 	"a new folder, a move and deletes publish as the core's units",
 ];
 
-/** The folder links' lines (RUNTIME-FOLDER-LINKS.md, LK3): links through a machine's view on protocol 4. */
 const LINK_LINES = [
 	"a machine on protocol 4 makes a link (`Y`), which reads back and publishes as a symlink unit",
 	"`ln -sf` (a new link renamed over the old one) publishes as one symlink unit at the replaced version",
@@ -302,7 +217,6 @@ const LINK_LINES = [
 		"link as a link with its target",
 ];
 
-/** F3 step 4c's lines: a company machine's reads, released through its desktop view (RUNTIME-FOLDER-SERVICE.md). */
 const READ_LINES = [
 	"a read a company machine logged is released through its desktop view into the view's read set " +
 		"(and its holder run's) before the boundary's change set, which saves; asked again under the same id, the core " +
@@ -315,10 +229,8 @@ const READ_LINES = [
 
 class Report {
 	results = new Map();
-	/** What the company mode's cleanup left in place, and why; and, on the hosted run, whether it kept a member's write. */
 	cleanup = [];
 	cleanupFailure = null;
-	/** Lines printed after the results (the folder service's log, when a line failed). */
 	notes = [];
 
 	constructor(prefix = "C5", lines = LINES) {
@@ -356,14 +268,9 @@ class Report {
 	}
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
-// The hosted database: a company founded the real way, and every item written through change sets.
-
 const OWNER = "90300000-0000-4000-8000-000000000001";
 const CREATION = "90300000-0000-4000-8000-000000000100";
 
-/** The founder's own model login (Settings), as test 856 connects it, so creation writes the kickoff's turn request and
- * a member's routine has its payer. */
 function connectLogin(db, profileId) {
 	db.query(`begin;
 		create function pg_temp.as_user(p_user uuid) returns void language sql as $f$
@@ -412,8 +319,6 @@ async function hosted(report) {
 	const database = await hostedDatabase(databaseName);
 	let scratch;
 	try {
-		// A copy, not a database made like the first: on a cluster of this script's own that replays the test bootstrap,
-		// whose cluster-wide roles exist by then.
 		database.cluster.drop(readsDatabase);
 		database.cluster.admin(`create database ${readsDatabase} template ${databaseName};`);
 		scratch = await mkdtemp(join(tmpdir(), "qorpera-folder-acceptance-"));
@@ -422,7 +327,6 @@ async function hosted(report) {
 			() => database.cluster.spawnPsql(databaseName, ["-qAt", "-v", "ON_ERROR_STOP=1"]),
 		);
 		const code = await bundle(scratch);
-		/** A platform path, under QorperaOS/. */
 		const os = code.osPath;
 		const objectRoot = join(scratch, "objects");
 		const store = new code.FileSystemObjectStore(objectRoot);
@@ -446,8 +350,6 @@ async function hosted(report) {
 			const entry = code.memberFolderStructured(path, value);
 			return entry ? [entry] : undefined;
 		};
-		// As the object gateway's member commit route: the commit, then its follow-ups at once (P15: a hire's grant and
-		// first run, an archive's routine pause), one subject a call while the core answers `more`.
 		const commit = async (env, label, units) => {
 			const answer = db.rpc("qorpera_folder_commit", {
 				p_environment_id: env, p_actor: member, p_operation_key: key(label), p_units: units,
@@ -473,7 +375,6 @@ async function hosted(report) {
 				and e.key_text = public.qorpera_folder_key(${literal(path)}) and e.kind <> 'claim'`);
 		const lastSeq = (env) => Number(db.query(`select last_seq from public.qorpera_folder_clocks where environment_id = ${literal(env)}`));
 
-		// The company: opened and seeded as the founding path does, the founder's own login, the worker as built.
 		db.query(`insert into auth.users(id, email, email_confirmed_at, raw_user_meta_data)
 			values (${literal(OWNER)}, 'founder@acceptance.test', clock_timestamp(), '{"display_name":"Ada"}')`);
 		const opened = db.json(`select public.qorpera_folder_company_open(${literal(OWNER)}, ${literal(CREATION)}, 'Acceptance Works')`);
@@ -527,7 +428,6 @@ async function hosted(report) {
 
 		await report.check(2, async () => {
 			saved(await commit(env, "folders", [{ op: "mkdir", path: "docs" }, { op: "mkdir", path: "notes" }]), "the folders");
-			// Two writers at once, on different paths, each from its own session: both save, one after the other.
 			const alpha = await writeUnit(env, "notes/alpha.md", "# Alpha\n\nThe zebra-lantern plan.\n");
 			const beta = await writeUnit(env, "notes/beta.md", "# Beta\n\nAnother note.\n");
 			const [a, b] = await db.concurrently([
@@ -586,7 +486,6 @@ async function hosted(report) {
 			return "move saved; a delete that did not see work/b/y.md refused (unseen_change); then it deleted the subtree";
 		});
 
-		// Hiring, a routine that watches docs/, a group chat and sections, as a member; archiving follows the listener.
 		const nora = "90300000-0000-4000-8000-0000000000d1";
 		const routine = "90300000-0000-4000-8000-0000000000d2";
 		const group = "90300000-0000-4000-8000-0000000000d3";
@@ -605,7 +504,6 @@ async function hosted(report) {
 			assert.equal(staff?.folder_path, "QorperaOS/agents/nora/agent.md", "the agent's index row");
 			assert.equal(staff.folder_path_version, entry(env, os("agents/nora/agent.md")).version);
 			assert.equal(staff.employment_status, "active");
-			// The hire's follow-up: Nora's default grant and her kickoff.
 			const followUps = db.rpc("qorpera_folder_follow_up_status", { p_environment_id: env });
 			assert.deepEqual(followUps.dirty, [], `the hire's follow-up converged: ${JSON.stringify(followUps)}`);
 			assert.equal(db.query(`select count(*) from public.qorpera_agent_first_runs f
@@ -707,7 +605,6 @@ async function hosted(report) {
 		report.notRun(10, "the C1e load test (P24) proves it under load");
 
 		await report.check(11, async () => {
-			// Every intent's time runs out; the sweep and the claim then run as the GC worker does.
 			db.query(`update public.qorpera_folder_upload_intents set expires_at = clock_timestamp() - interval '2 days'
 				where environment_id = ${literal(env)}`);
 			for (let round = 0; round < 20 && db.rpc("qorpera_folder_sweep_upload_intents", { p_limit: 100 }) > 0; round++);
@@ -733,18 +630,14 @@ async function hosted(report) {
 				where environment_id = ${literal(env)} and kind = 'file'`);
 			const platform = new code.PlatformFolderWriter({ authority: publisher, store, replication });
 			for (const file of files) await platform.read(env, file, 8 * 1024 * 1024, signal);
-			// The races themselves (a reference against the claim, the sweep, the finish) are SQL test 767's (dblink R1–R10):
-			// this script runs the worker's steps one after another, so it proves the outcome, not the races.
 			report.notRun(11, `the races are proven by SQL test 767 (dblink R1–R10); run here one after another: ${live.length} live ` +
 				`objects, the claim took ${claimed.length} unrooted ones and none live, ${files.length} live files read back`);
 		});
 
 		report.notRun(13, "the launch items are proven on the proof company (P38); run this script with --company there");
 
-		// F3 step 3: a machine's writes through the folder service, on the same company.
 		const service = new Report("F3-3c", SERVICE_LINES);
 		report.serviceReport = service;
-		// Links (LK3): the same service and view, through a machine on protocol 4.
 		const links = new Report("F3-LK", LINK_LINES);
 		report.linksReport = links;
 		try {
@@ -757,13 +650,11 @@ async function hosted(report) {
 				});
 		}
 
-		// F3 step 4c: a company machine's reads through its desktop view, on SQL test 639's company.
 		const reads = new Report("F3-4c", READ_LINES);
 		report.readsReport = reads;
 		try {
 			await machineReads(reads, { cluster: database.cluster, code, objectRoot });
 		} catch (error) {
-			// The first line, and psql's error where it gave one.
 			const lines = (error?.message ?? String(error)).split("\n");
 			const why = lines.find((line) => /\bERROR:/.test(line))?.trim();
 			const detail = `the read releases did not start: ${[lines[0], why].filter(Boolean).join(" ").slice(0, 500)}`;
@@ -772,9 +663,6 @@ async function hosted(report) {
 			});
 		}
 
-		// The --company mode's own checks, on the company founded here (with --write), so they run on every suite.
-		// While it runs, a member writes a note under its scratch folder before the script's next commits: the cleanup
-		// must leave the folder, and the note, in place.
 		const second = new Report();
 		let note = null;
 		await existing(second, db, code, profileId, true, objectRoot, {
@@ -795,10 +683,6 @@ async function hosted(report) {
 	}
 }
 
-/** F3 step 3 on the company founded above (RUNTIME-FOLDER-WRITES.md): the node folder service as built, with a writable
- * operator mount, takes a machine's writes through its view (the calls the protocol's frames make), stages their bytes
- * through the object gateway's folder service route (served here, over HTTP), and publishes each boundary with the real
- * commit. Both reach the database through `postgrest(db)`, as their clients call PostgREST. */
 async function serviceWrites(report, context) {
 	const { db, code, objectRoot, store, replication, env, profileId, member, commit, writeUnit, entry, saved, links } = context;
 	const CHUNK = 4 * 1024 * 1024;
@@ -838,7 +722,6 @@ async function serviceWrites(report, context) {
 	let linking;
 	let finished = false;
 	try {
-		// The core as built, but an answer can be lost on its way back (line 4): the commit has run when one is.
 		const core = new (class extends code.SupabaseFolderCore {
 			lose = 0;
 			commits = [];
@@ -874,7 +757,6 @@ async function serviceWrites(report, context) {
 		);
 		assert(view.writable, "the operator mount's view takes writes");
 
-		// As the machine's program writes a file: open, each 4 MiB chunk in parts of at most 1 MiB, close.
 		const save = async (path, bytes, base) => {
 			const { handle } = await view.open({ path, ...(base ? { base } : {}), create: true, exclusive: false, truncate: true });
 			for (let index = 0; index * CHUNK < bytes.length; index++) {
@@ -900,7 +782,6 @@ async function serviceWrites(report, context) {
 				throw new Error(`${what} did not save: ${JSON.stringify(answer)}`);
 			return answer;
 		};
-		/** The units of the boundary's own commit. */
 		const ops = (answer) => {
 			const last = core.commits.at(-1);
 			assert.equal(last?.commitId, answer.commitId, "the boundary's own commit");
@@ -1029,7 +910,6 @@ async function serviceWrites(report, context) {
 			);
 		});
 
-		// Links (LK3): the same view, through a machine on protocol 4.
 		linking = await service.open(
 			{ protocol: 4, environmentId: env, viewId: "acceptance", pass, role: "io" },
 			{ cid: 3, lookup: "found", machine },
@@ -1061,7 +941,6 @@ async function serviceWrites(report, context) {
 		});
 
 		await links.check(2, async () => {
-			// The new link under a temporary name, renamed over the old one at the version the machine showed.
 			const old = (await shown("latest"))?.version;
 			assert(old, "machine/latest is listed");
 			const temp = await linking.symlink("machine/CuAccept", "stale.md");
@@ -1106,11 +985,6 @@ async function serviceWrites(report, context) {
 	}
 }
 
-/** F3 step 4c (RUNTIME-FOLDER-SERVICE.md, "Step 4c: read releases") on a database of its own (`readsDatabase`)
- * with SQL test 639's company, its fixture committed: a run holds agent A's screen, and the company machine on its
- * allocation presents the desktop view the core opened for it. The node folder service as built takes the reads the
- * machine's program logs (the calls the protocol's `I` frame makes) and releases them to the core, as the view, before
- * each boundary's commit, through `postgrest(db)`. The boundaries make folders only, so nothing is staged. */
 async function machineReads(report, { cluster, code, objectRoot }) {
 	const name = readsDatabase;
 	const ENV = "63200000-0000-4000-8000-000000000020";
@@ -1132,8 +1006,6 @@ async function machineReads(report, { cluster, code, objectRoot }) {
 		);
 		const end = views.indexOf("-- A run box: opened by its run");
 		if (end < 0) throw new Error("SQL test 639's run box section moved: update this script");
-		// Two folders the machine reads, and a run holding agent A's screen, with the desktop view the core opened for
-		// it.
 		const out = db.query(`${views.slice(0, end)}
 			create temp table reads_opened(what text primary key, value jsonb not null);
 			do $reads$
@@ -1166,7 +1038,6 @@ async function machineReads(report, { cluster, code, objectRoot }) {
 		const { run, view: desktop } = opened;
 		assert(run?.runId && desktop?.viewId && desktop?.pass, `the desktop view was not opened: ${out.slice(-300)}`);
 
-		// The core as built, noting each release and commit the service asks, and what the database said to it.
 		core = new (class extends code.SupabaseFolderCore {
 			calls = [];
 			async noted(call, ask) {
@@ -1208,7 +1079,6 @@ async function machineReads(report, { cluster, code, objectRoot }) {
 			staging: new code.FolderStaging(core, uploads, objects),
 			log: (line) => logs.push(line),
 		});
-		// The company machine named after the view's allocation, in a company machine project.
 		const machine = {
 			project: "acceptance-office",
 			name: `qorpera-office-${ALLOCATION.replaceAll("-", "")}`,
@@ -1224,12 +1094,10 @@ async function machineReads(report, { cluster, code, objectRoot }) {
 		const live = (path) =>
 			db.json(`select to_jsonb(e) from public.qorpera_folder_entries e where e.environment_id = ${literal(ENV)}
 				and e.key_text = public.qorpera_folder_key(${literal(path)}) and e.kind <> 'claim'`);
-		/** The reads filed for the view (`view`) or its holder run (`run`), as [path, version] pairs. */
 		const recorded = (owner) =>
 			db.json(`select coalesce(jsonb_agg(jsonb_build_array(x ->> 'path', x ->> 'version') order by x ->> 'path'),
 				'[]') from public.qorpera_folder_${owner}_read_records rec, jsonb_array_elements(rec.reads) x
 				where rec.${owner}_id = ${literal(owner === "view" ? desktop.viewId : run.runId)}`);
-		/** A read log entry, as the machine's program logs a read of a listed entry. */
 		const logged = (seq, path, entry) => ({
 			seq,
 			path,
@@ -1334,8 +1202,6 @@ async function machineReads(report, { cluster, code, objectRoot }) {
 		});
 		finished = true;
 	} finally {
-		// Let go, the view publishes once more what it still holds (line 3's refused read): that finishes before the
-		// database goes.
 		view?.release();
 		for (let seen = -1, round = 0; core && round < 100; round++) {
 			if (seen === core.calls.length && core.calls.every((c) => c.done)) break;
@@ -1348,16 +1214,10 @@ async function machineReads(report, { cluster, code, objectRoot }) {
 	}
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
-// An existing company (P38's proof company, a founder's first company): read-only, or with --write under a scratch
-// folder it removes again.
-
-/** The checks for an existing company. `objectRoot` is the object share to read bytes from, when there is one. */
 async function existing(report, db, code, profileId, write, objectRoot, hooks = {}) {
 	const env = db.query(`select environment_id from public.qorpera_company_files where profile_id = ${literal(profileId)}
 		and core = 'folder-v2'`);
 	if (!env) throw new Error("That company has no folder-v2 environment");
-	/** A platform path, under QorperaOS/. */
 	const os = code.osPath;
 	const platform = { kind: "platform" };
 	const entry = (path) =>
@@ -1371,7 +1231,6 @@ async function existing(report, db, code, profileId, write, objectRoot, hooks = 
 		for (const path of [os("vision/vision.md"), os("agents/sections.md"), os("agents/co-founder/agent.md"),
 			os("skills/human-task/skill.md")])
 			assert.equal(entry(path)?.kind, "file", `${path} is in the folder`);
-		// The founding's kickoff is the first run of the creation's Co-Founder; agents hired since have first runs of their own.
 		const kickoffs = db.json(`select coalesce(jsonb_agg(f.session_id), '[]') from public.qorpera_agent_first_runs f
 			join public.qorpera_folder_company_creations c on c.profile_id = f.profile_id and c.cofounder_id = f.staff_agent_id
 			join public.qorpera_session_inputs i on i.id = f.input_id
@@ -1387,10 +1246,7 @@ async function existing(report, db, code, profileId, write, objectRoot, hooks = 
 
 	const scratchRoot = `acceptance/${new Date().toISOString().replace(/[^0-9]/g, "").slice(0, 14)}-${randomBytes(4).toString("hex")}`;
 	let createdParent = false;
-	/** The sequence number of this run's last change under the scratch folder, which the move and the stale delete below
-	 * are made as of. */
 	let scratchSeq = 0;
-	/** This run's own commits. A delete goes only through a subtree whose every entry one of them wrote. */
 	const ours = new Set();
 	let keys = 0;
 	const key = (label) => `acceptance-${scratchRoot.slice(11)}-${label}-${++keys}`;
@@ -1401,9 +1257,6 @@ async function existing(report, db, code, profileId, write, objectRoot, hooks = 
 		if (answer?.commitId) ours.add(answer.commitId);
 		return answer;
 	};
-	/** Deletes a folder this run made, only if every entry in it is still as one of this run's commits left it. The check
-	 * and the clock are one snapshot, and the delete is made as of that clock: anything written there before the snapshot
-	 * shows as another commit's entry, and anything after it refuses the delete (unseen_change). */
 	const guardedDelete = (path) => {
 		const seen = db.json(`select jsonb_build_object('seq', c.last_seq,
 				'version', (select e.version from public.qorpera_folder_entries e where e.environment_id = c.environment_id
@@ -1443,7 +1296,6 @@ async function existing(report, db, code, profileId, write, objectRoot, hooks = 
 			createdParent = !entry("acceptance");
 			saved(commit([{ op: "mkdir", path: "acceptance" }].filter(() => createdParent).concat([{ op: "mkdir", path: scratchRoot }])),
 				"the scratch folder");
-			// Folders only: nothing is staged in an existing company, and no structured file moves.
 			const [a, b] = await db.concurrently(["a", "b"].map((name) => ({
 				method: "qorpera_folder_commit",
 				args: { p_environment_id: env, p_actor: platform, p_operation_key: key(`disjoint-${name}`),
@@ -1520,8 +1372,6 @@ async function existing(report, db, code, profileId, write, objectRoot, hooks = 
 		report.notRun(11, "the races are proven by SQL test 767; read-only here: every live file's manifest is catalogued, and none is held for deletion");
 	});
 
-	// The scratch folder goes again, then acceptance/ when this run made it, each only while everything in it is still this
-	// run's own (guardedDelete); otherwise it stays for whoever wrote there. Their history stays, as any change's does.
 	const tidy = (path) => {
 		const done = guardedDelete(path);
 		if (!done.saved) report.cleanup.push(`${path} left in place: ${done.left}`);
@@ -1533,21 +1383,22 @@ async function existing(report, db, code, profileId, write, objectRoot, hooks = 
 	report.notRun(13, "the launch items are walked by hand on the proof company (P38)");
 }
 
-/** An existing company through the database URL in QORPERA_ACCEPTANCE_DATABASE_URL. */
 async function company(report, profileId, write) {
 	const url = process.env.QORPERA_ACCEPTANCE_DATABASE_URL;
 	if (!url) throw new Error("Set QORPERA_ACCEPTANCE_DATABASE_URL to the database to check (psql connection string)");
-	const psqlArgs = [url, "-X", "-qAt", "-v", "ON_ERROR_STOP=1"];
-	const db = new Database(
-		(sql) => {
-			const run = spawnSync("psql", psqlArgs, { input: sql, encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
-			if (run.status !== 0) throw new Error((run.stderr || "psql failed").trim().split("\n")[0]);
-			return run.stdout;
-		},
-		() => spawn("psql", psqlArgs, { stdio: ["pipe", "pipe", "pipe"] }),
-	);
 	const scratch = await mkdtemp(join(tmpdir(), "qorpera-folder-acceptance-"));
 	try {
+		// WHY: Pass connection parameters via PG* env vars instead of psql argv so credentials never appear in ps.
+		const psqlEnv = psqlConnectionEnv(url, { serviceFile: join(scratch, "pg_service.conf") });
+		const psqlArgs = ["-X", "-qAt", "-v", "ON_ERROR_STOP=1"];
+		const db = new Database(
+			(sql) => {
+				const run = spawnSync("psql", psqlArgs, { env: psqlEnv, input: sql, encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
+				if (run.status !== 0) throw new Error((run.stderr || "psql failed").trim().split("\n")[0]);
+				return run.stdout;
+			},
+			() => spawn("psql", psqlArgs, { env: psqlEnv, stdio: ["pipe", "pipe", "pipe"] }),
+		);
 		await existing(report, db, await bundle(scratch), profileId, write, process.env.QORPERA_ACCEPTANCE_OBJECT_ROOT);
 	} finally {
 		await rm(scratch, { recursive: true, force: true });

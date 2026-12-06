@@ -1,10 +1,4 @@
--- Brings a store made from an earlier store/template.sql to today's. Run as the server's superuser inside the template
--- database and inside every company's database (kit/update-store.sh does both, on the primary; a standby follows it).
--- Safe to run again: each part replaces what it changes. Each part says what it carries and since when; the same text
--- stands in template.sql, and deploy/company-data/gateway/gateway.test.mjs holds the two to each other.
-
--- 14 November 2026 (named changes, slice 7): deleted rows are recorded only in a step's session. A change deletes rows
--- as the write login and is committed, so the record of its deletes was kept for good, one row for every change.
+-- WHY: Delete row counts are only recorded for folder owner sessions (_o<n>) during apply steps; writer DML deletes are committed and unread.
 create or replace function qorpera_data.rows_gone() returns trigger language plpgsql security definer set search_path = '' as $$
 declare v_rows bigint;
 begin
@@ -26,8 +20,6 @@ begin
 	return null;
 end $$;
 
--- What an earlier store kept of changes' deleted rows: records of transactions that are over, which nothing reads (a
--- step's record is read only inside the step's own transaction).
 delete from qorpera_data.step_effects where txid < txid_snapshot_xmin(txid_current_snapshot());
 
 do $$
@@ -88,8 +80,19 @@ create table if not exists qorpera_data.change_log (
 	by_id text,
 	via text
 );
-alter table qorpera_data.change_log drop constraint if exists change_log_by_kind_check;
-alter table qorpera_data.change_log add constraint change_log_by_kind_check check (by_kind in ('member', 'agent', 'machine', 'step', 'public', 'hook'));
+-- WHY: Skip ALTER TABLE when change_log_by_kind_check already matches to avoid acquiring AccessExclusiveLock on no-op re-runs.
+do $$
+declare v_kinds text[];
+begin
+	select array_agg(m[1] order by m[1]) into v_kinds
+	from pg_catalog.pg_constraint c,
+		lateral pg_catalog.regexp_matches(pg_catalog.pg_get_constraintdef(c.oid), '''([a-z]+)''', 'g') m
+	where c.conrelid = 'qorpera_data.change_log'::regclass and c.conname = 'change_log_by_kind_check';
+	if v_kinds is distinct from array['agent', 'hook', 'machine', 'member', 'public', 'step'] then
+		alter table qorpera_data.change_log drop constraint if exists change_log_by_kind_check;
+		alter table qorpera_data.change_log add constraint change_log_by_kind_check check (by_kind in ('member', 'agent', 'machine', 'step', 'public', 'hook'));
+	end if;
+end $$;
 create index if not exists change_log_at_idx on qorpera_data.change_log (at);
 
 create table if not exists qorpera_data.record_limit (
@@ -103,12 +106,49 @@ create table if not exists qorpera_data.record_bytes (
 	bytes bigint not null
 );
 
-revoke all on qorpera_data.row_changes, qorpera_data.change_log, qorpera_data.record_limit, qorpera_data.record_bytes from public;
+create table if not exists qorpera_data.table_meta (
+	relid oid primary key,
+	key_cols text[],
+	other_cols text[] not null
+);
+
+revoke all on qorpera_data.row_changes, qorpera_data.change_log, qorpera_data.record_limit, qorpera_data.record_bytes, qorpera_data.table_meta from public;
 grant select on qorpera_data.row_changes to qorpera_data_keeper;
 grant select, insert, delete on qorpera_data.change_log to qorpera_data_keeper;
 grant select, insert, update, delete on qorpera_data.row_changes, qorpera_data.record_bytes to qorpera_data_recorder;
-grant select on qorpera_data.record_limit to qorpera_data_recorder;
-grant select on qorpera_data.change_log to qorpera_data_recorder;
+grant select on qorpera_data.record_limit, qorpera_data.change_log, qorpera_data.table_meta to qorpera_data_recorder;
+
+create or replace function qorpera_data.refresh_table_meta(p_relid oid) returns void
+language plpgsql security definer set search_path = '' as $$
+declare v_rel record;
+begin
+	for v_rel in
+		with recursive tree(relid) as (
+			select p_relid
+			union
+			select inh.inhrelid
+			from pg_catalog.pg_inherits inh
+			join tree t on t.relid = inh.inhparent
+		)
+		select c.oid as relid
+		from tree t
+		join pg_catalog.pg_class c on c.oid = t.relid
+		where c.relkind in ('r', 'p') and c.relpersistence = 'p'
+			and c.relnamespace <> 'qorpera_data'::regnamespace
+	loop
+		insert into qorpera_data.table_meta (relid, key_cols, other_cols)
+		select v_rel.relid,
+			array_agg(a.attname::text order by k.n) filter (where k.n is not null),
+			coalesce(array_agg(a.attname::text) filter (where k.n is null), '{}')
+		from pg_catalog.pg_attribute a
+		left join pg_catalog.pg_index i on i.indrelid = a.attrelid and i.indisprimary
+		left join lateral unnest(i.indkey::int2[]) with ordinality k(attnum, n) on k.attnum = a.attnum
+		where a.attrelid = v_rel.relid and a.attnum > 0 and not a.attisdropped
+		on conflict (relid) do update
+			set key_cols = excluded.key_cols, other_cols = excluded.other_cols;
+	end loop;
+end $$;
+revoke all on function qorpera_data.refresh_table_meta(oid) from public;
 
 create or replace function qorpera_data.keep_record(p_bytes bigint) returns void
 language plpgsql security definer set search_path = '' as $$
@@ -201,68 +241,122 @@ grant execute on function qorpera_data.forget_record(timestamptz) to qorpera_dat
 
 create or replace function qorpera_data.recorded() returns trigger language plpgsql security definer set search_path = '' as $$
 declare
-	v_key text[]; v_others text[]; v_rows bigint; v_bytes bigint; v_old jsonb[]; v_new jsonb[];
+	v_key text[]; v_rows bigint; v_bytes bigint; v_old jsonb[]; v_new jsonb[];
 	v_names bigint := octet_length(tg_table_schema) + octet_length(tg_table_name);
 begin
 	if tg_table_schema ~ '^qorpera_test_[0-9a-f]{16}$' then
 		return null;
 	end if;
 	if tg_op = 'INSERT' then
-		select count(*) into v_rows from added;
+		select array_agg(pg_catalog.to_jsonb(t.*)) into v_new from (select * from added limit 1001) t;
+		v_rows := coalesce(array_length(v_new, 1), 0);
+		if v_rows = 0 then
+			return null;
+		end if;
+		if v_rows > 1000 then
+			select count(*) into v_rows from added;
+			insert into qorpera_data.row_changes (schema, relation, op, rows, bytes)
+			values (tg_table_schema, tg_table_name, 'add', v_rows, v_names);
+			perform qorpera_data.keep_record(v_names);
+			return null;
+		end if;
 	elsif tg_op = 'UPDATE' then
-		select count(*) into v_rows from after_rows;
+		select array_agg(pg_catalog.to_jsonb(t.*)) into v_new from (select * from after_rows limit 1001) t;
+		v_rows := coalesce(array_length(v_new, 1), 0);
+		if v_rows = 0 then
+			return null;
+		end if;
+		if v_rows > 1000 then
+			select count(*) into v_rows from after_rows;
+			insert into qorpera_data.row_changes (schema, relation, op, rows, bytes)
+			values (tg_table_schema, tg_table_name, 'change', v_rows, v_names);
+			perform qorpera_data.keep_record(v_names);
+			return null;
+		end if;
+		select array_agg(pg_catalog.to_jsonb(t.*)) into v_old from before_rows t;
 	else
-		select count(*) into v_rows from removed;
+		select array_agg(pg_catalog.to_jsonb(t.*)) into v_old from (select * from removed limit 1001) t;
+		v_rows := coalesce(array_length(v_old, 1), 0);
+		if v_rows = 0 then
+			return null;
+		end if;
+		if v_rows > 1000 then
+			select count(*) into v_rows from removed;
+			insert into qorpera_data.row_changes (schema, relation, op, rows, bytes)
+			values (tg_table_schema, tg_table_name, 'remove', v_rows, v_names);
+			perform qorpera_data.keep_record(v_names);
+			return null;
+		end if;
 	end if;
-	if v_rows = 0 then
-		return null;
+	select m.key_cols into v_key
+	from qorpera_data.table_meta m where m.relid = tg_relid;
+	if not found then
+		select array_agg(a.attname::text order by k.n)
+		into v_key
+		from pg_catalog.pg_index i
+		join lateral unnest(i.indkey::int2[]) with ordinality k(attnum, n) on true
+		join pg_catalog.pg_attribute a on a.attrelid = i.indrelid and a.attnum = k.attnum and not a.attisdropped
+		where i.indrelid = tg_relid and i.indisprimary;
 	end if;
-	if v_rows > 1000 then
-		insert into qorpera_data.row_changes (schema, relation, op, rows, bytes)
-		values (tg_table_schema, tg_table_name, case tg_op when 'INSERT' then 'add' when 'UPDATE' then 'change' else 'remove' end, v_rows, v_names);
-		perform qorpera_data.keep_record(v_names);
-		return null;
-	end if;
-	select array_agg(a.attname::text order by k.n) filter (where k.n is not null),
-		coalesce(array_agg(a.attname::text) filter (where k.n is null), '{}')
-	into v_key, v_others
-	from pg_catalog.pg_attribute a
-	left join pg_catalog.pg_index i on i.indrelid = a.attrelid and i.indisprimary
-	left join lateral unnest(i.indkey::int2[]) with ordinality k(attnum, n) on k.attnum = a.attnum
-	where a.attrelid = tg_relid and a.attnum > 0 and not a.attisdropped;
 	if tg_op = 'INSERT' then
 		with lines as (
 			insert into qorpera_data.row_changes (schema, relation, op, key, after, rows, bytes)
-			select tg_table_schema, tg_table_name, 'add', l.key, l.doc, 1, v_names + coalesce(octet_length(l.key::text), 0) + octet_length(l.doc::text)
-			from (select r.doc, case when v_key is null then null else r.doc - v_others end as key
-				from (select pg_catalog.to_jsonb(t.*) as doc from added t) r) l
+			select tg_table_schema, tg_table_name, 'add', l.key, l.doc, 1,
+				v_names + coalesce(octet_length(l.key::text), 0) + octet_length(l.doc::text)
+			from (
+				select r.doc,
+					case
+						when v_key is null then null
+						when array_length(v_key, 1) = 1 then pg_catalog.jsonb_build_object(v_key[1], r.doc -> v_key[1])
+						else (select pg_catalog.jsonb_object_agg(k, r.doc -> k) from unnest(v_key) k)
+					end as key
+				from unnest(v_new) r(doc)) l
 			returning bytes)
 		select coalesce(sum(lines.bytes), 0) into v_bytes from lines;
 	elsif tg_op = 'UPDATE' then
-		select array_agg(pg_catalog.to_jsonb(t.*)) into v_old from before_rows t;
-		select array_agg(pg_catalog.to_jsonb(t.*)) into v_new from after_rows t;
-		with lines as (
-			insert into qorpera_data.row_changes (schema, relation, op, key, before, after, rows, bytes)
-			select tg_table_schema, tg_table_name, 'change', l.key, l.before, l.after, 1,
-				v_names + coalesce(octet_length(l.key::text), 0) + octet_length(l.before::text) + octet_length(l.after::text)
-			from (
-				select case when v_key is null then null else z.new - v_others end as key,
-					case when v_key is null then z.old else x.before end as before,
-					case when v_key is null then z.new else x.after end as after
+		if v_key is null then
+			with lines as (
+				insert into qorpera_data.row_changes (schema, relation, op, key, before, after, rows, bytes)
+				select tg_table_schema, tg_table_name, 'change', null, z.old, z.new, 1,
+					v_names + octet_length(z.old::text) + octet_length(z.new::text)
 				from unnest(v_old, v_new) z(old, new)
-				cross join lateral (
-					select pg_catalog.jsonb_object_agg(e.key, e.value) as before, pg_catalog.jsonb_object_agg(e.key, z.new -> e.key) as after
-					from pg_catalog.jsonb_each(z.old) e
-					where e.value is distinct from z.new -> e.key) x
-				where z.old is distinct from z.new) l
-			returning bytes)
-		select coalesce(sum(lines.bytes), 0) into v_bytes from lines;
+				where z.old is distinct from z.new
+				returning bytes)
+			select coalesce(sum(lines.bytes), 0) into v_bytes from lines;
+		else
+			with lines as (
+				insert into qorpera_data.row_changes (schema, relation, op, key, before, after, rows, bytes)
+				select tg_table_schema, tg_table_name, 'change', l.key, l.before, l.after, 1,
+					v_names + coalesce(octet_length(l.key::text), 0) + octet_length(l.before::text) + octet_length(l.after::text)
+				from (
+					select
+						case
+							when array_length(v_key, 1) = 1 then pg_catalog.jsonb_build_object(v_key[1], z.new -> v_key[1])
+							else (select pg_catalog.jsonb_object_agg(k, z.new -> k) from unnest(v_key) k)
+						end as key,
+						x.before, x.after
+					from unnest(v_old, v_new) z(old, new)
+					cross join lateral (
+						select pg_catalog.jsonb_object_agg(e.key, e.value) as before, pg_catalog.jsonb_object_agg(e.key, z.new -> e.key) as after
+						from pg_catalog.jsonb_each(z.old) e
+						where e.value is distinct from z.new -> e.key) x
+					where z.old is distinct from z.new) l
+				returning bytes)
+			select coalesce(sum(lines.bytes), 0) into v_bytes from lines;
+		end if;
 	else
 		with lines as (
 			insert into qorpera_data.row_changes (schema, relation, op, key, before, rows, bytes)
-			select tg_table_schema, tg_table_name, 'remove', l.key, l.doc, 1, v_names + coalesce(octet_length(l.key::text), 0) + octet_length(l.doc::text)
-			from (select r.doc, case when v_key is null then null else r.doc - v_others end as key
-				from (select pg_catalog.to_jsonb(t.*) as doc from removed t) r) l
+			select tg_table_schema, tg_table_name, 'remove', l.key, l.doc, 1,
+				v_names + coalesce(octet_length(l.key::text), 0) + octet_length(l.doc::text)
+			from (
+				select r.doc,
+					case
+						when v_key is null then null
+						when array_length(v_key, 1) = 1 then pg_catalog.jsonb_build_object(v_key[1], r.doc -> v_key[1])
+						else (select pg_catalog.jsonb_object_agg(k, r.doc -> k) from unnest(v_key) k)
+					end as key
+				from unnest(v_old) r(doc)) l
 			returning bytes)
 		select coalesce(sum(lines.bytes), 0) into v_bytes from lines;
 	end if;
@@ -298,11 +392,31 @@ create or replace trigger qorpera_record_change after update on qorpera_data.mod
 create or replace trigger qorpera_record_remove after delete on qorpera_data.model referencing old table as removed
 	for each statement execute function qorpera_data.recorded();
 
+create or replace function qorpera_data.dropped() returns event_trigger language plpgsql security definer set search_path = '' as $$
+declare gone record;
+begin
+	for gone in select * from pg_event_trigger_dropped_objects() where not is_temporary loop
+		if gone.object_type = 'trigger' and gone.original and gone.object_identity like 'qorpera\_% on %' then
+			raise exception 'Qorpera''s trigger % cannot be dropped', gone.object_identity;
+		end if;
+		if gone.object_type in ('table', 'table column') and gone.schema_name is distinct from 'qorpera_data' then
+			delete from qorpera_data.table_meta where relid = gone.objid;
+		end if;
+		if gone.object_type in ('table', 'table column', 'schema') and gone.schema_name is distinct from 'qorpera_data'
+			and (gone.original or gone.object_type in ('table', 'table column')) then
+			if exists (select 1 from qorpera_data.sealed s where s.txid = txid_current()) then
+				raise exception 'A step may not destroy data after it was checked: % was dropped', gone.object_identity;
+			end if;
+			insert into qorpera_data.step_effects (kind, object) values ('dropped ' || gone.object_type, gone.object_identity);
+		end if;
+	end loop;
+end $$;
+
 create or replace function qorpera_data.guard() returns event_trigger language plpgsql security definer set search_path = '' as $$
 declare touched record; wrong record; kept int;
 begin
 	for touched in
-		select distinct c.oid::regclass as tab, c.relpersistence, d.command_tag
+		select distinct c.oid as relid, c.oid::regclass as tab, c.relpersistence, d.command_tag
 		from pg_event_trigger_ddl_commands() d
 		join pg_catalog.pg_class c on c.oid = case when d.classid = 'pg_catalog.pg_trigger'::regclass
 			then (select t.tgrelid from pg_catalog.pg_trigger t where t.oid = d.objid) else d.objid end
@@ -322,7 +436,7 @@ begin
 		loop
 			raise exception 'Qorpera''s trigger % on % must stay as Qorpera made it', wrong.tgname, touched.tab;
 		end loop;
-		-- While a new table gets its triggers one by one, the first ones stand alone: so not for CREATE TRIGGER.
+		-- WHY: While a new table receives its triggers one by one, skip the total trigger count check during CREATE TRIGGER.
 		if touched.command_tag <> 'CREATE TRIGGER' then
 			select count(*) into kept from pg_catalog.pg_trigger t
 				join pg_catalog.pg_trigger m on m.tgrelid = 'qorpera_data.model'::regclass and m.tgname = t.tgname
@@ -330,6 +444,9 @@ begin
 			if kept < (select count(*) from pg_catalog.pg_trigger m where m.tgrelid = 'qorpera_data.model'::regclass) then
 				raise exception 'Qorpera''s triggers on % are missing', touched.tab;
 			end if;
+		end if;
+		if touched.command_tag = 'ALTER TABLE' then
+			perform qorpera_data.refresh_table_meta(touched.relid);
 		end if;
 	end loop;
 end $$;
@@ -353,7 +470,7 @@ create or replace function qorpera_data.new_table() returns event_trigger langua
 declare made record;
 begin
 	for made in
-		select distinct c.oid::regclass as tab, c.relpersistence from pg_event_trigger_ddl_commands() d
+		select distinct c.oid as relid, c.oid::regclass as tab, c.relpersistence from pg_event_trigger_ddl_commands() d
 		join pg_catalog.pg_class c on c.oid = d.objid
 		where d.classid = 'pg_catalog.pg_class'::regclass and c.relkind in ('r', 'p') and c.relpersistence <> 't'
 			and c.relnamespace <> 'qorpera_data'::regnamespace
@@ -362,6 +479,7 @@ begin
 			raise exception 'Qorpera keeps every table logged: % is not', made.tab;
 		end if;
 		perform qorpera_data.give_triggers(made.tab);
+		perform qorpera_data.refresh_table_meta(made.relid);
 	end loop;
 end $$;
 
@@ -371,7 +489,7 @@ language sql stable set search_path = '' as $$
 $$;
 grant execute on function qorpera_data.viewer() to public;
 
-select qorpera_data.give_triggers(c.oid::regclass)
+select qorpera_data.give_triggers(c.oid::regclass), qorpera_data.refresh_table_meta(c.oid)
 from pg_catalog.pg_class c join pg_catalog.pg_namespace s on s.oid = c.relnamespace
 where c.relkind in ('r', 'p') and c.relpersistence = 'p'
 	and s.nspname not in ('qorpera_data', 'qorpera_ext', 'pg_catalog', 'information_schema', 'pg_toast') and s.nspname !~ '^pg_';

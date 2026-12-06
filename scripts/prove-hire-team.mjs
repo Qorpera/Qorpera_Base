@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { answerOf, ENVIRONMENT, finish, pass, proveCompanyRun, repositoryRoot } from "./prove-company-run.mjs";
+import {
+	answerOf,
+	createProveCompanyRunContext,
+	ENVIRONMENT,
+	finish,
+	pass,
+	proveCompanyRun,
+	repositoryRoot,
+} from "./prove-company-run.mjs";
 
 const PROFILE = "92400000-0000-4000-8000-000000000010";
 const OWNER = "92400000-0000-4000-8000-000000000001";
@@ -87,7 +95,7 @@ const review = (code, { binding, paths }) =>
 		holdMs: 0,
 	});
 
-const team = () =>
+const team = (shared) =>
 	proveCompanyRun({
 		name: "qorpera_prove_hire_team",
 		prompt: REQUEST,
@@ -95,6 +103,7 @@ const team = () =>
 		objects: new Map(),
 		tools,
 		review,
+		shared,
 		calls: [
 			() => ({ name: "hire_team", arguments: TEAM }),
 			(outputs, db) => {
@@ -190,7 +199,7 @@ const corrected = (refused) => {
 	};
 };
 
-const refusals = () =>
+const refusals = (shared) =>
 	proveCompanyRun({
 		name: "qorpera_prove_hire_team_refusals",
 		prompt: REQUEST,
@@ -198,6 +207,7 @@ const refusals = () =>
 		objects: new Map(),
 		tools,
 		review,
+		shared,
 		calls: [
 			...SHAPES.map(([, args]) => () => ({ name: "hire_team", arguments: args })),
 			(outputs) => ({ name: "hire_team", arguments: corrected(answerOf(outputs[0].output).text) }),
@@ -216,4 +226,15 @@ const refusals = () =>
 		},
 	});
 
-finish(team().then(refusals));
+async function main() {
+	const shared = await createProveCompanyRunContext();
+	if (!shared) return;
+	try {
+		await team(shared);
+		await refusals(shared);
+	} finally {
+		await shared.close();
+	}
+}
+
+finish(main());

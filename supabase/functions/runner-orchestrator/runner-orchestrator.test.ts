@@ -725,7 +725,7 @@ describe("the edge function's route for the one call", () => {
 			},
 		});
 		const client =
-			"data:text/javascript,export const createPostgrestClient = (...values) => globalThis.qorperaEdgeTestClient(...values);";
+			"data:text/javascript,export const createPostgrestClient = (...values) => globalThis.qorperaEdgeTestClient(...values); export const getCachedPostgrestClient = createPostgrestClient;";
 		const hooks = registerHooks({
 			resolve: (specifier, context, nextResolve) =>
 				specifier.endsWith("/postgrest-rpc.ts") ? { url: client, shortCircuit: true } : nextResolve(specifier, context),
@@ -774,6 +774,11 @@ describe("the edge function's route for the one call", () => {
 		calls.length = 0;
 		answer = () => ({ error: { code: "42501" } });
 		assert.equal((await post({ action: "due_summary", orchestratorId })).status, 401);
+		assert.deepEqual(calls.map(([name]) => name), ["qorpera_runner_orchestrator_dispatch"]);
+
+		calls.length = 0;
+		answer = () => ({ error: { code: "22023" } });
+		assert.equal((await post({ action: "due_summary", orchestratorId })).status, 400);
 		assert.deepEqual(calls.map(([name]) => name), ["qorpera_runner_orchestrator_dispatch"]);
 
 		calls.length = 0;

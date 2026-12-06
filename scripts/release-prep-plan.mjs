@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { RELEASE_OWNED_FILES } from "./check-release-train-derived-files.mjs";
+import { isEmbeddedRuntimeAssetPath } from "./runtime-assets-plugin.mjs";
 
 const ACTIVATION_MIGRATION = /^supabase\/migrations\/\d{14}_runtime_bundle_activation(?:_v\d+)?\.sql$/;
 const ANY_MIGRATION = /^supabase\/migrations\/(\d{14})_([a-z0-9_]+)\.sql$/;
@@ -50,8 +51,12 @@ const TEST_ONLY_PATTERN = (file) =>
 	/^scripts\/(?:prove-|.*\.test\.mjs$)/.test(file) ||
 	SQL_TEST.test(file);
 
+function isQuietPath(file) {
+	return !isEmbeddedRuntimeAssetPath(file) && QUIET_PATH.test(file);
+}
+
 export function isReleaseDerivedPath(file) {
-	return RELEASE_DERIVED_EXACT.has(file) || ACTIVATION_MIGRATION.test(file) || QUIET_PATH.test(file);
+	return RELEASE_DERIVED_EXACT.has(file) || ACTIVATION_MIGRATION.test(file) || isQuietPath(file);
 }
 
 export function isReleaseDerivedOnly(files) {
@@ -93,7 +98,7 @@ export function classifyReleaseDiff(files, options = {}) {
 			}
 			continue;
 		}
-		if (QUIET_PATH.test(file) || WEB_DEPLOY_PATH.test(file)) {
+		if (isQuietPath(file) || WEB_DEPLOY_PATH.test(file)) {
 			continue;
 		}
 		if (RELEASE_OWNED_FILES.includes(file)) {
@@ -110,7 +115,7 @@ export function classifyReleaseDiff(files, options = {}) {
 		}
 		if (
 			file !== "packages/runtime/src/cloud-runtime-bundle.generated.ts" &&
-			RUNTIME_JS_PATTERNS.some((pattern) => pattern.test(file))
+			(isEmbeddedRuntimeAssetPath(file) || RUNTIME_JS_PATTERNS.some((pattern) => pattern.test(file)))
 		) {
 			runtimeJsChanged = true;
 		}

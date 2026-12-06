@@ -1,22 +1,3 @@
-/* Mail outbox (build step M2b; contract section 19, 2026-09-29 amendment "events wake agents", item 9; design
- * deploy/first-node/RUNTIME-EVENT-INTAKE.md, "Mail (M2)").
- *
- * POST /mail-outbox, called each minute by pg_cron + pg_net with a Supabase secret key, which the function checks
- * itself. It claims a batch of the email agents queued (qorpera_claim_company_mail, under a five-minute lease) and
- * sends each through the mail provider (Resend) with the platform's key, which no node or agent holds: from the
- * agent at the mailbox's address, plain text with the AI line the database added, and a reply's thread headers and
- * Auto-Submitted: auto-replied. An email a member sent themself (M2e, 20260930716000) waits in the same outbox and is
- * claimed and sent the same way: from the member, its text as written, with no AI line. An email with attachments (M2c-1) carries the company files as they were when queued,
- * read from the company's objects in Storage (each a manifest and its chunks, checked against their digests) and sent
- * as the email's attachments; a file whose bytes are not in Storage yet is tried again later. After the sends it reads
- * back the provider's Message-ID of a few sent emails (I5a), so an answer to an email an agent started joins its
- * thread; best effort, asked again after five minutes for a day.
- * Each email's provider idempotency key is its id, so a send repeated after a lost answer or an expired lease is
- * the same email. A sent email is completed; a failure the provider may get past (a timeout, a rate limit, a server
- * error) is retried after 1, 2, 4 ... minutes, and any other fails the email. Sends are paced, since the provider
- * limits requests a second for the whole platform. Answers: 200 with counts, 401 for a missing or wrong key, 405,
- * and 503 when the claim fails. */
-
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import { resolve4, resolve6 } from "node:dns/promises";
@@ -24,24 +5,30 @@ import { withTimeoutScope } from "../_shared/abort-timeout.ts";
 import {
 	BodyTooLargeError,
 	constantTimeIncludes,
+	jsonResponse,
+	parseResendError,
 	readBoundedBytes as readHttpBoundedBytes,
 	readBoundedJson,
+	serviceHeaders,
+	sha256HexSync,
 } from "../_shared/http-guards.ts";
+
+export { serviceHeaders as storageHeaders };
 
 export const BATCH = 10;
 export const UNSUBSCRIBE_BATCH = 20;
-/** Sent emails whose Message-ID is read back in one call, paced like the sends. */
+export const UNSUBSCRIBE_CONCURRENCY = 4;
 export const MESSAGE_ID_BATCH = 5;
-/** Between two sends: the provider allows a few requests a second across the platform's email. */
 export const PACE_MS = 600;
 const SEND_TIMEOUT_MS = 10_000;
 const UNSUBSCRIBE_TIMEOUT_MS = 10_000;
+const UNSUBSCRIBE_DNS_TIMEOUT_MS = 3_000;
 const UNSUBSCRIBE_MAX_RESPONSE_BYTES = 4096;
 const RESEND_RESPONSE_MAX_BYTES = 64 * 1024;
 const CHUNK_PREFETCH_WINDOW = 3;
+const MAX_EMAIL_CONCURRENT_CHUNKS = 4;
 const TRUSTED_BASE64_SEGMENTS = new WeakSet<readonly string[]>();
 const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
-/** The attachments an email may carry, as the database checks them: 28 MiB, which is 40 MB once encoded. */
 export const MAX_ATTACHMENT_BYTES = 28 * 1024 * 1024;
 const CHUNK_BYTES = 4 * 1024 * 1024;
 const OBJECT_BUCKET = "qorpera-profile-objects";
@@ -49,7 +36,47 @@ const FILE_SCHEMA = "qorpera.cloud-file-manifest/v1";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const SHA = /^[0-9a-f]{64}$/;
 
-/** A company file on a queued email, as it was when queued. */
+class AsyncSemaphore {
+	#available: number;
+	readonly #queue: Array<{ resolve: () => void; reject: (reason: unknown) => void; cleanup: () => void }> = [];
+
+	constructor(limit: number) {
+		this.#available = Math.max(1, limit);
+	}
+
+	acquire(signal?: AbortSignal): Promise<void> {
+		if (signal?.aborted) return Promise.reject(signal.reason);
+		if (this.#available > 0) {
+			this.#available -= 1;
+			return Promise.resolve();
+		}
+		return new Promise<void>((resolve, reject) => {
+			const onAbort = () => {
+				const idx = this.#queue.indexOf(entry);
+				if (idx >= 0) this.#queue.splice(idx, 1);
+				reject(signal?.reason);
+			};
+			const entry = {
+				resolve,
+				reject,
+				cleanup: () => signal?.removeEventListener("abort", onAbort),
+			};
+			signal?.addEventListener("abort", onAbort, { once: true });
+			this.#queue.push(entry);
+		});
+	}
+
+	release(): void {
+		const next = this.#queue.shift();
+		if (next) {
+			next.cleanup();
+			next.resolve();
+			return;
+		}
+		this.#available += 1;
+	}
+}
+
 export interface MailAttachment {
 	filename: string;
 	manifestSha256: string;
@@ -57,7 +84,6 @@ export interface MailAttachment {
 	bytes: number;
 }
 
-/** One claimed email, as the database hands it over. */
 export interface MailJob {
 	mailId: string;
 	leaseId: string;
@@ -68,12 +94,10 @@ export interface MailJob {
 	subject: string;
 	text: string;
 	headers: Record<string, string>;
-	/** The company whose files are attached; null when nothing is. */
 	companyId: string | null;
 	attachments: MailAttachment[];
 }
 
-/** The provider's send request (Resend's POST /emails). */
 export interface ProviderEmail {
 	from: string;
 	to: string[];
@@ -81,7 +105,6 @@ export interface ProviderEmail {
 	subject: string;
 	text: string;
 	headers?: Record<string, string>;
-	/** Each file's name and its bytes in base64. */
 	attachments?: { filename: string; content: string | readonly string[] }[];
 }
 
@@ -101,12 +124,10 @@ export interface MailUnsubscribeJob {
 	readonly attemptCount: number;
 }
 
-/** The database's side of the outbox. */
 export interface MailOutboxStore {
 	claim(limit: number, leaseId: string): Promise<unknown>;
 	complete(job: MailJob, providerMessageId: string): Promise<void>;
 	fail(mailId: string, leaseId: string, message: string, retryable: boolean): Promise<void>;
-	/** Sent emails whose Message-ID is still unknown: `[{mailId, providerMessageId}]`. */
 	messageIdsDue(limit: number): Promise<unknown>;
 	recordMessageId(mailId: string, providerMessageId: string, messageId: string): Promise<void>;
 	claimUnsubscribes?(limit: number, leaseId: string): Promise<unknown>;
@@ -115,26 +136,23 @@ export interface MailOutboxStore {
 	releaseUnsubscribe?(unsubscribeId: string, leaseId: string): Promise<void>;
 }
 
-/** Sends one email; resolves to the provider's message id or throws MailSendError. */
 export interface MailSender {
 	send(email: ProviderEmail, idempotencyKey: string): Promise<string>;
-	/** The Message-ID header the provider gave a sent email, or null when it has none (yet). */
 	messageId(providerMessageId: string): Promise<string | null>;
 }
 
-/** The company's objects: one object's bytes by its sha256, or null when Storage has none. */
 export interface ObjectReader {
 	get(companyId: string, sha256: string, signal?: AbortSignal): Promise<Uint8Array | null>;
 }
 
 export interface MailOutbox {
-	/** The Supabase secret keys the caller may present. */
 	keys: readonly string[];
 	store(secretKey: string): MailOutboxStore;
 	objects?(secretKey: string): ObjectReader;
 	sender: MailSender;
 	unsubscribeFetch?: typeof fetch;
-	resolveHost?: (hostname: string) => Promise<readonly string[]>;
+	resolveHost?: (hostname: string, signal?: AbortSignal) => Promise<readonly string[]>;
+	unsubscribeConcurrency?: number;
 	leaseId?: () => string;
 	pace?: number;
 	sleep?: (ms: number) => Promise<void>;
@@ -142,15 +160,10 @@ export interface MailOutbox {
 	now?: () => number;
 }
 
-function json(value: unknown, status = 200): Response {
-	return Response.json(value, { status, headers: { "cache-control": "no-store" } });
-}
-
 function strings(value: unknown): value is string[] {
 	return Array.isArray(value) && value.every((item) => typeof item === "string");
 }
 
-/** The attachments of a claimed email, or null when they cannot be read. */
 function attachments(job: Record<string, unknown>): { companyId: string | null; attachments: MailAttachment[] } | null {
 	if (job.attachments === undefined && job.companyId === undefined) return { companyId: null, attachments: [] };
 	if (typeof job.companyId !== "string" || !UUID.test(job.companyId) || !Array.isArray(job.attachments)) return null;
@@ -161,7 +174,6 @@ function attachments(job: Record<string, unknown>): { companyId: string | null; 
 		if (
 			typeof file.filename !== "string" ||
 			!file.filename ||
-			// Characters, as the database counts them.
 			[...file.filename].length > 255 ||
 			/[\u0000-\u001f\u007f/\\]/.test(file.filename) ||
 			typeof file.manifestSha256 !== "string" ||
@@ -183,7 +195,6 @@ function attachments(job: Record<string, unknown>): { companyId: string | null; 
 	return { companyId: job.companyId, attachments: files };
 }
 
-/** The claimed jobs, and the ones that cannot be read (failed for good, so they hold up no other). */
 export function parseMailClaim(value: unknown): {
 	jobs: MailJob[];
 	rejected: { mailId: string; leaseId: string; message: string }[];
@@ -238,24 +249,37 @@ async function verifiedManifestChunks(
 	companyId: string,
 	file: MailAttachment,
 	objects: ObjectReader,
+	parentSignal?: AbortSignal,
+	semaphore?: AsyncSemaphore,
 ): Promise<{
 	readonly object: (sha256: string, signal?: AbortSignal) => Promise<Uint8Array>;
 	readonly chunks: readonly { readonly sha256: string; readonly bytes: number }[];
 }> {
 	const object = async (sha256: string, signal?: AbortSignal): Promise<Uint8Array> => {
-		const bytes = await objects.get(companyId, sha256, signal);
+		let bytes: Uint8Array | null;
+		if (semaphore) {
+			await semaphore.acquire(signal);
+			try {
+				bytes = await objects.get(companyId, sha256, signal);
+			} finally {
+				semaphore.release();
+			}
+		} else {
+			bytes = await objects.get(companyId, sha256, signal);
+		}
 		if (!bytes) throw new MailSendError(`The attachment ${file.filename} is not in storage yet`, true);
-		if (createHash("sha256").update(bytes).digest("hex") !== sha256)
+		if (sha256HexSync(bytes) !== sha256)
 			throw new MailSendError(`The attachment ${file.filename} failed its integrity check`, false);
 		return bytes;
 	};
 	let manifest: Record<string, unknown>;
 	try {
-		const parsed: unknown = JSON.parse(UTF8_DECODER.decode(await object(file.manifestSha256)));
+		const parsed: unknown = JSON.parse(UTF8_DECODER.decode(await object(file.manifestSha256, parentSignal)));
 		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("not an object");
 		manifest = parsed as Record<string, unknown>;
 	} catch (error) {
 		if (error instanceof MailSendError) throw error;
+		if (parentSignal?.aborted) throw parentSignal.reason;
 		throw new MailSendError(`The attachment ${file.filename} has an unreadable manifest`, false);
 	}
 	const chunks = manifest.chunks;
@@ -282,18 +306,27 @@ async function verifiedManifestChunks(
 	return { object, chunks: chunks as { sha256: string; bytes: number }[] };
 }
 
-export async function attachmentBase64(companyId: string, file: MailAttachment, objects: ObjectReader): Promise<string[]> {
-	const { object, chunks } = await verifiedManifestChunks(companyId, file, objects);
+export async function attachmentBase64(
+	companyId: string,
+	file: MailAttachment,
+	objects: ObjectReader,
+	options?: { readonly signal?: AbortSignal; readonly semaphore?: AsyncSemaphore },
+): Promise<string[]> {
+	const parentSignal = options?.signal;
+	const { object, chunks } = await verifiedManifestChunks(companyId, file, objects, parentSignal, options?.semaphore);
 	const hash = createHash("sha256");
 	const parts: string[] = [];
 	const carry = new Uint8Array(3);
 	let carryLen = 0;
 	// WHY: Prefetch a bounded window of 3 chunks concurrently while encoding in order, aborting remaining prefetches on first error.
 	const prefetchController = new AbortController();
+	const onParentAbort = () => prefetchController.abort(parentSignal?.reason);
+	if (parentSignal?.aborted) prefetchController.abort(parentSignal.reason);
+	else parentSignal?.addEventListener("abort", onParentAbort, { once: true });
 	const inflight = new Map<number, Promise<Uint8Array>>();
 	let nextToFetch = 0;
 	const fillWindow = (): void => {
-		while (inflight.size < CHUNK_PREFETCH_WINDOW && nextToFetch < chunks.length) {
+		while (!prefetchController.signal.aborted && inflight.size < CHUNK_PREFETCH_WINDOW && nextToFetch < chunks.length) {
 			const idx = nextToFetch;
 			nextToFetch += 1;
 			const pending = object(chunks[idx]!.sha256, prefetchController.signal);
@@ -304,12 +337,15 @@ export async function attachmentBase64(companyId: string, file: MailAttachment, 
 	fillWindow();
 	try {
 		for (let index = 0; index < chunks.length; index += 1) {
+			prefetchController.signal.throwIfAborted();
 			const chunk = chunks[index]!;
-			const pending = inflight.get(index)!;
+			const pending = inflight.get(index);
+			if (!pending) throw new MailSendError(`The attachment ${file.filename} could not be read`, true);
 			inflight.delete(index);
 			const bytes = await pending;
 			fillWindow();
-			if (bytes.length !== chunk.bytes) throw new MailSendError(`The attachment ${file.filename} failed its integrity check`, false);
+			if (bytes.length !== chunk.bytes)
+				throw new MailSendError(`The attachment ${file.filename} failed its integrity check`, false);
 			hash.update(bytes);
 			let start = 0;
 			if (carryLen > 0) {
@@ -336,6 +372,8 @@ export async function attachmentBase64(companyId: string, file: MailAttachment, 
 	} catch (error) {
 		prefetchController.abort(error);
 		throw error;
+	} finally {
+		parentSignal?.removeEventListener("abort", onParentAbort);
 	}
 	if (carryLen > 0) parts.push(Buffer.from(carry.buffer, 0, carryLen).toString("base64"));
 	if (hash.digest("hex") !== file.fileSha256)
@@ -344,14 +382,6 @@ export async function attachmentBase64(companyId: string, file: MailAttachment, 
 	return parts;
 }
 
-/** Supabase Storage's headers for a secret key: a legacy JWT key goes as the bearer too. */
-export function storageHeaders(secretKey: string): Record<string, string> {
-	return /^eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(secretKey)
-		? { apikey: secretKey, authorization: `Bearer ${secretKey}` }
-		: { apikey: secretKey };
-}
-
-/** The company's objects in Storage, where every object is copied. */
 export class StorageObjectReader implements ObjectReader {
 	readonly #projectUrl: string;
 	readonly #secretKey: string;
@@ -370,12 +400,11 @@ export class StorageObjectReader implements ObjectReader {
 				try {
 					response = await this.#fetch(
 						`${this.#projectUrl}/storage/v1/object/authenticated/${OBJECT_BUCKET}/${companyId}/${sha256}`,
-						{ headers: storageHeaders(this.#secretKey), redirect: "error", signal },
+						{ headers: serviceHeaders(this.#secretKey), redirect: "error", signal },
 					);
 				} catch (error) {
 					throw new MailSendError(error instanceof Error ? error.message : "Storage request failed", true);
 				}
-				// Storage answers a missing object with 404, or 400 and its own 404 code; any other 400 is a refusal.
 				if (response.status === 404) {
 					void response.body?.cancel().catch(() => undefined);
 					return null;
@@ -383,12 +412,15 @@ export class StorageObjectReader implements ObjectReader {
 				if (response.status === 400) {
 					let code: unknown;
 					try {
-						const parsed = await readBoundedJson(response, 16 * 1024, { signal });
+						const parsed = await readBoundedJson(response, 16 * 1024, {
+							signal,
+							ignoreContentLength: response.headers.has("content-encoding"),
+						});
 						if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
 							code = (parsed as { statusCode?: unknown }).statusCode;
 						}
 					} catch {
-						// Not JSON.
+						code = undefined;
 					}
 					if (code === "404") return null;
 					throw new MailSendError("Storage refused the attachment's read (400)", true);
@@ -417,6 +449,7 @@ async function readObjectBytes(response: Response, maxBytes: number, signal: Abo
 	try {
 		return await readHttpBoundedBytes(response, maxBytes, {
 			signal,
+			ignoreContentLength: response.headers.has("content-encoding"),
 			sizeErrorMessage: "Object gateway response exceeded size limit",
 		});
 	} catch (error) {
@@ -509,7 +542,6 @@ export function createMailObjectReader(options: {
 	return new StorageObjectReader(options.supabaseUrl, options.secretKey, options.fetcher);
 }
 
-/** The sent emails due for their Message-ID; an answer that cannot be read is none. */
 export function parseMessageIdsDue(value: unknown): { mailId: string; providerMessageId: string }[] {
 	if (!Array.isArray(value) || value.length > 10) return [];
 	return value.flatMap((item) => {
@@ -524,7 +556,6 @@ export function parseMessageIdsDue(value: unknown): { mailId: string; providerMe
 	});
 }
 
-/** What the provider is asked to send: no empty cc, no empty headers, each file's bytes in base64. */
 export function providerEmail(job: MailJob, contents: readonly (string | readonly string[])[] = []): ProviderEmail {
 	if (contents.length !== job.attachments.length) throw new Error("The email's attachments are not all read");
 	return {
@@ -540,24 +571,9 @@ export function providerEmail(job: MailJob, contents: readonly (string | readonl
 	};
 }
 
-/** A provider refusal: worth another try only for a timeout, a rate limit, a server error or a concurrent send. */
 export async function providerFailure(response: Response, signal?: AbortSignal): Promise<MailSendError> {
-	let code = "";
-	let message = `Resend returned HTTP ${response.status}`;
-	try {
-		const body = await readBoundedJson(response, RESEND_RESPONSE_MAX_BYTES, { signal });
-		if (body && typeof body === "object" && !Array.isArray(body)) {
-			const input = body as Record<string, unknown>;
-			if (typeof input.name === "string") code = input.name;
-			if (typeof input.message === "string" && input.message.trim()) message = input.message.trim();
-		}
-	} catch {}
-	const retryable =
-		response.status === 408 ||
-		response.status === 429 ||
-		response.status >= 500 ||
-		(response.status === 409 && code === "concurrent_idempotent_requests");
-	return new MailSendError(`${message} (${response.status}${code ? `/${code}` : ""})`.slice(0, 1000), retryable);
+	const parsed = await parseResendError(response, signal);
+	return new MailSendError(parsed.message, parsed.retryable);
 }
 
 const SAFE_BASE64 = /^[A-Za-z0-9+/=]*$/;
@@ -587,7 +603,6 @@ function encodeResendPayload(email: ProviderEmail): { readonly body: string | Bl
 	return { body, byteLength: body.size };
 }
 
-/** Resend's send API with the platform's key. */
 export class ResendSender implements MailSender {
 	readonly #apiKey: string;
 	readonly #fetch: typeof fetch;
@@ -620,11 +635,15 @@ export class ResendSender implements MailSender {
 			if (!response.ok) throw await providerFailure(response, signal);
 			let body: unknown;
 			try {
-				body = await readBoundedJson(response, RESEND_RESPONSE_MAX_BYTES, { signal });
+				body = await readBoundedJson(response, RESEND_RESPONSE_MAX_BYTES, {
+					signal,
+					ignoreContentLength: response.headers.has("content-encoding"),
+				});
 			} catch {
 				throw new MailSendError("Resend returned an invalid response", true);
 			}
-			const id = body && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>).id : undefined;
+			const id =
+				body && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>).id : undefined;
 			if (typeof id !== "string" || !id.trim() || id.length > 256)
 				throw new MailSendError("Resend returned an invalid message id", true);
 			return id;
@@ -646,7 +665,10 @@ export class ResendSender implements MailSender {
 				void response.body?.cancel().catch(() => undefined);
 				throw new Error(`Resend returned HTTP ${response.status}`);
 			}
-			const body = await readBoundedJson(response, RESEND_RESPONSE_MAX_BYTES, { signal });
+			const body = await readBoundedJson(response, RESEND_RESPONSE_MAX_BYTES, {
+				signal,
+				ignoreContentLength: response.headers.has("content-encoding"),
+			});
 			const id =
 				body && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>).message_id : null;
 			return typeof id === "string" && id.length <= 998 ? id : null;
@@ -654,27 +676,31 @@ export class ResendSender implements MailSender {
 	}
 }
 
-/** The Edge Function. */
 export async function handleMailOutbox(request: Request, outbox: MailOutbox): Promise<Response> {
-	if (request.method !== "POST") return json({ error: "Method not allowed" }, 405);
+	if (request.method !== "POST") return jsonResponse({ error: "Method not allowed" }, 405);
 	const apiKey = request.headers.get("apikey")?.trim();
 	const authorization = request.headers.get("authorization")?.trim();
 	const presented = apiKey || (authorization?.startsWith("Bearer ") ? authorization.slice("Bearer ".length).trim() : "");
-	if (!presented || !constantTimeIncludes(outbox.keys, presented)) return json({ error: "Unauthorized" }, 401);
+	if (!presented || !constantTimeIncludes(outbox.keys, presented)) return jsonResponse({ error: "Unauthorized" }, 401);
 	const store = outbox.store(presented);
 	const leaseId = (outbox.leaseId ?? (() => crypto.randomUUID()))();
 	let claim: ReturnType<typeof parseMailClaim>;
 	try {
 		claim = parseMailClaim(await store.claim(BATCH, leaseId));
 	} catch {
-		return json({ error: "The mail claim failed" }, 503);
+		return jsonResponse({ error: "The mail claim failed" }, 503);
 	}
 	let rejected = 0;
 	for (const job of claim.rejected) {
 		try {
 			await store.fail(job.mailId, job.leaseId, job.message, false);
 			rejected += 1;
-		} catch {}
+		} catch (error) {
+			console.error("mail-outbox: failed rejecting unreadable mail", {
+				mailId: job.mailId,
+				error: error instanceof Error ? error.name : typeof error,
+			});
+		}
 	}
 	const pace = outbox.pace ?? PACE_MS;
 	const sleep = outbox.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
@@ -700,12 +726,16 @@ export async function handleMailOutbox(request: Request, outbox: MailOutbox): Pr
 		messageIds: 0,
 	};
 	let objects: ObjectReader | undefined;
+	let lastProviderCallAt: number | undefined;
 	for (const [index, job] of claim.jobs.entries()) {
 		if (now() >= deadline) {
 			counts.deferred = claim.jobs.length - index;
 			break;
 		}
-		if (index > 0 && pace > 0) await sleep(pace);
+		if (lastProviderCallAt !== undefined && pace > 0) {
+			const waitMs = Math.max(0, pace - (now() - lastProviderCallAt));
+			if (waitMs > 0) await sleep(waitMs);
+		}
 		if (now() >= deadline) {
 			counts.deferred = claim.jobs.length - index;
 			break;
@@ -718,30 +748,68 @@ export async function handleMailOutbox(request: Request, outbox: MailOutbox): Pr
 				const reader = objects;
 				const companyId = job.companyId;
 				if (!reader || !companyId) throw new MailSendError("Attachments cannot be read here", true);
-				if (job.attachments.length === 1) {
-					contents = [await attachmentBase64(companyId, job.attachments[0]!, reader)];
-				} else {
-					const results = new Array<string[]>(job.attachments.length);
-					let nextAttachment = 0;
-					const workers = Math.min(4, job.attachments.length);
-					await Promise.all(
-						Array.from({ length: workers }, async () => {
-							while (nextAttachment < job.attachments.length) {
-								const i = nextAttachment++;
-								results[i] = await attachmentBase64(companyId, job.attachments[i]!, reader);
+				const remainingForJob = Math.max(1, deadline - now());
+				contents = await withTimeoutScope(
+					remainingForJob,
+					async (budgetSignal) => {
+						const jobAbort = new AbortController();
+						const onBudgetAbort = () => jobAbort.abort(budgetSignal.reason);
+						if (budgetSignal.aborted) jobAbort.abort(budgetSignal.reason);
+						else budgetSignal.addEventListener("abort", onBudgetAbort, { once: true });
+						const chunkSemaphore = new AsyncSemaphore(MAX_EMAIL_CONCURRENT_CHUNKS);
+						try {
+							if (job.attachments.length === 1) {
+								return [
+									await attachmentBase64(companyId, job.attachments[0]!, reader, {
+										signal: jobAbort.signal,
+										semaphore: chunkSemaphore,
+									}),
+								];
 							}
-						}),
-					);
-					contents = results;
-				}
+							const results = new Array<string[]>(job.attachments.length);
+							let nextAttachment = 0;
+							let firstError: unknown;
+							const workers = Math.min(4, job.attachments.length);
+							await Promise.all(
+								Array.from({ length: workers }, async () => {
+									while (firstError === undefined && !jobAbort.signal.aborted) {
+										const i = nextAttachment;
+										if (i >= job.attachments.length) break;
+										nextAttachment += 1;
+										try {
+											results[i] = await attachmentBase64(companyId, job.attachments[i]!, reader, {
+												signal: jobAbort.signal,
+												semaphore: chunkSemaphore,
+											});
+										} catch (error) {
+											if (firstError === undefined) firstError = error;
+											jobAbort.abort(error);
+											break;
+										}
+									}
+								}),
+							);
+							if (firstError !== undefined) throw firstError;
+							return results;
+						} finally {
+							budgetSignal.removeEventListener("abort", onBudgetAbort);
+						}
+					},
+					request.signal,
+				);
 			}
 			// WHY: Recheck budget after reading attachments so slow object fetches do not start an upload past the worker deadline.
 			if (now() >= deadline) {
 				counts.deferred = claim.jobs.length - index;
 				break;
 			}
+			lastProviderCallAt = now();
 			providerMessageId = await outbox.sender.send(providerEmail(job, contents), `company-mail/${job.mailId}`);
 		} catch (error) {
+			if (now() >= deadline) {
+				counts.deferred = claim.jobs.length - index;
+				break;
+			}
 			const failure =
 				error instanceof MailSendError ? error : new MailSendError("The email could not be sent", true);
 			try {
@@ -752,7 +820,6 @@ export async function handleMailOutbox(request: Request, outbox: MailOutbox): Pr
 			}
 			continue;
 		}
-		// A completion that is lost leaves the lease to expire: the send is repeated with the same idempotency key.
 		try {
 			await store.complete(job, providerMessageId);
 			counts.sent += 1;
@@ -760,24 +827,36 @@ export async function handleMailOutbox(request: Request, outbox: MailOutbox): Pr
 			console.error("mail-outbox: failed recording delivery completion", { mailId: job.mailId });
 		}
 	}
-	// The provider's Message-ID of what was sent (I5a): best effort, the database asks again in five minutes.
 	let due: { mailId: string; providerMessageId: string }[] = [];
 	if (now() < deadline) {
 		try {
 			due = parseMessageIdsDue(await store.messageIdsDue(MESSAGE_ID_BATCH));
-		} catch {}
+		} catch (error) {
+			console.error("mail-outbox: failed loading message ids due", {
+				error: error instanceof Error ? error.name : typeof error,
+			});
+		}
 	}
-	for (const [index, item] of due.entries()) {
+	for (const item of due) {
 		if (now() >= deadline) break;
-		if ((claim.jobs.length > 0 || index > 0) && pace > 0) await sleep(pace);
+		if (lastProviderCallAt !== undefined && pace > 0) {
+			const waitMs = Math.max(0, pace - (now() - lastProviderCallAt));
+			if (waitMs > 0) await sleep(waitMs);
+		}
 		if (now() >= deadline) break;
 		try {
+			lastProviderCallAt = now();
 			const messageId = await outbox.sender.messageId(item.providerMessageId);
 			if (messageId) {
 				await store.recordMessageId(item.mailId, item.providerMessageId, messageId);
 				counts.messageIds += 1;
 			}
-		} catch {}
+		} catch (error) {
+			console.error("mail-outbox: failed polling message id", {
+				mailId: item.mailId,
+				error: error instanceof Error ? error.name : typeof error,
+			});
+		}
 	}
 	if (now() < deadline && store.claimUnsubscribes && store.completeUnsubscribe && store.failUnsubscribe) {
 		counts.unsubscribed = 0;
@@ -785,38 +864,82 @@ export async function handleMailOutbox(request: Request, outbox: MailOutbox): Pr
 		let jobs: MailUnsubscribeJob[] = [];
 		try {
 			jobs = parseUnsubscribeClaim(await store.claimUnsubscribes(UNSUBSCRIBE_BATCH, leaseId));
-		} catch {}
+		} catch (error) {
+			console.error("mail-outbox: failed claiming unsubscribes", {
+				error: error instanceof Error ? error.name : typeof error,
+			});
+		}
 		const resolveHost = outbox.resolveHost ?? defaultResolveHost;
 		const fetchImpl = outbox.unsubscribeFetch ?? fetch;
-		for (let index = 0; index < jobs.length; index += 1) {
-			const job = jobs[index]!;
-			if (now() >= deadline) {
-				if (store.releaseUnsubscribe) {
-					for (const remaining of jobs.slice(index)) {
+		const completeUnsubscribe = store.completeUnsubscribe;
+		const failUnsubscribe = store.failUnsubscribe;
+		let nextJob = 0;
+		let budgetExceeded = false;
+		const workerCount = Math.max(
+			1,
+			Math.min(outbox.unsubscribeConcurrency ?? UNSUBSCRIBE_CONCURRENCY, jobs.length || 1),
+		);
+		await Promise.all(
+			Array.from({ length: workerCount }, async () => {
+				for (;;) {
+					const remaining = deadline - now();
+					if (remaining <= 0 || request.signal.aborted) {
+						budgetExceeded = true;
+						return;
+					}
+					const index = nextJob;
+					if (index >= jobs.length) return;
+					nextJob += 1;
+					const job = jobs[index]!;
+					try {
+						await sendOneClickUnsubscribe(job.url, {
+							fetchImpl,
+							resolveHost,
+							timeoutMs: Math.min(UNSUBSCRIBE_TIMEOUT_MS, remaining),
+							signal: request.signal,
+						});
+					} catch (error) {
+						const failure =
+							error instanceof MailSendError
+								? error
+								: new MailSendError("The one-click unsubscribe request failed", true);
 						try {
-							await store.releaseUnsubscribe(remaining.unsubscribeId, remaining.leaseId);
-						} catch {}
+							await failUnsubscribe(job.unsubscribeId, job.leaseId, failure.message, failure.retryable);
+						} catch (failError) {
+							console.error("mail-outbox: failed recording unsubscribe failure", {
+								unsubscribeId: job.unsubscribeId,
+								error: failError instanceof Error ? failError.name : typeof failError,
+							});
+						}
+						counts.unsubscribeFailed = (counts.unsubscribeFailed ?? 0) + 1;
+						continue;
+					}
+					try {
+						await completeUnsubscribe(job.unsubscribeId, job.leaseId);
+						counts.unsubscribed = (counts.unsubscribed ?? 0) + 1;
+					} catch (completeError) {
+						console.error("mail-outbox: failed recording unsubscribe completion", {
+							unsubscribeId: job.unsubscribeId,
+							error: completeError instanceof Error ? completeError.name : typeof completeError,
+						});
 					}
 				}
-				break;
-			}
-			try {
-				await sendOneClickUnsubscribe(job.url, { fetchImpl, resolveHost });
-				await store.completeUnsubscribe(job.unsubscribeId, job.leaseId);
-				counts.unsubscribed += 1;
-			} catch (error) {
-				const failure =
-					error instanceof MailSendError
-						? error
-						: new MailSendError("The one-click unsubscribe request failed", true);
+			}),
+		);
+		if (budgetExceeded && nextJob < jobs.length && store.releaseUnsubscribe) {
+			for (const remainingJob of jobs.slice(nextJob)) {
 				try {
-					await store.failUnsubscribe(job.unsubscribeId, job.leaseId, failure.message, failure.retryable);
-				} catch {}
-				counts.unsubscribeFailed += 1;
+					await store.releaseUnsubscribe(remainingJob.unsubscribeId, remainingJob.leaseId);
+				} catch (releaseError) {
+					console.error("mail-outbox: failed releasing unsubscribe lease", {
+						unsubscribeId: remainingJob.unsubscribeId,
+						error: releaseError instanceof Error ? releaseError.name : typeof releaseError,
+					});
+				}
 			}
 		}
 	}
-	return json(counts);
+	return jsonResponse(counts);
 }
 
 function parseUnsubscribeClaim(value: unknown): MailUnsubscribeJob[] {
@@ -906,9 +1029,11 @@ export function isPublicIpAddress(ip: string): boolean {
 	if (isPublicIpv4(ip)) return true;
 	const groups = expandIpv6(ip);
 	if (!groups) return false;
-	const [g0, g1] = groups as [number, number];
+	const [g0, g1, g2] = groups as [number, number, number];
 	if ((g0 & 0xe000) !== 0x2000) return false;
 	if (g0 === 0x2001 && (g1 === 0x0db8 || g1 === 0x0000)) return false;
+	if (g0 === 0x2001 && g1 === 0x0002 && g2 === 0x0000) return false;
+	if (g0 === 0x2001 && ((g1 & 0xfff0) === 0x0010 || (g1 & 0xfff0) === 0x0020)) return false;
 	if (g0 === 0x2002) return false;
 	return true;
 }
@@ -931,11 +1056,35 @@ async function defaultResolveHost(hostname: string): Promise<readonly string[]> 
 	return [...v4, ...v6];
 }
 
+function raceWithSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+	if (signal.aborted) {
+		void promise.catch(() => undefined);
+		return Promise.reject(signal.reason);
+	}
+	return new Promise<T>((resolve, reject) => {
+		const onAbort = () => reject(signal.reason);
+		signal.addEventListener("abort", onAbort, { once: true });
+		promise.then(
+			(value) => {
+				signal.removeEventListener("abort", onAbort);
+				resolve(value);
+			},
+			(error: unknown) => {
+				signal.removeEventListener("abort", onAbort);
+				reject(error);
+			},
+		);
+	});
+}
+
 export async function sendOneClickUnsubscribe(
 	rawUrl: string,
 	options: {
 		readonly fetchImpl?: typeof fetch;
-		readonly resolveHost?: (hostname: string) => Promise<readonly string[]>;
+		readonly resolveHost?: (hostname: string, signal?: AbortSignal) => Promise<readonly string[]>;
+		readonly timeoutMs?: number;
+		readonly dnsTimeoutMs?: number;
+		readonly signal?: AbortSignal;
 	} = {},
 ): Promise<void> {
 	let parsed: URL;
@@ -965,30 +1114,48 @@ export async function sendOneClickUnsubscribe(
 		throw new MailSendError("The unsubscribe host is not a public domain", false);
 	}
 	const resolveHost = options.resolveHost ?? defaultResolveHost;
-	const ips = await resolveHost(hostname);
-	if (ips.length === 0) {
-		throw new MailSendError("The unsubscribe host could not be resolved", true);
-	}
-	if (ips.some((ip) => !isPublicIpAddress(ip))) {
-		throw new MailSendError("The unsubscribe host resolves to a non-public IP address", false);
-	}
 	const fetchImpl = options.fetchImpl ?? fetch;
-	const response = await withTimeoutScope(UNSUBSCRIBE_TIMEOUT_MS, (signal) =>
-		fetchImpl(parsed.href, {
-			method: "POST",
-			headers: {
-				"content-type": "application/x-www-form-urlencoded",
-				"user-agent": "QorperaMailUnsubscribe/1.0",
-			},
-			body: "List-Unsubscribe=One-Click",
-			redirect: "error",
-			signal,
-		}),
+	const totalTimeoutMs = Math.max(1, Math.min(UNSUBSCRIBE_TIMEOUT_MS, options.timeoutMs ?? UNSUBSCRIBE_TIMEOUT_MS));
+	const dnsCapMs = Math.max(1, Math.min(options.dnsTimeoutMs ?? UNSUBSCRIBE_DNS_TIMEOUT_MS, totalTimeoutMs));
+	const response = await withTimeoutScope(
+		totalTimeoutMs,
+		async (signal) => {
+			let ips: readonly string[];
+			try {
+				ips = await withTimeoutScope(
+					dnsCapMs,
+					(dnsSignal) => raceWithSignal(resolveHost(hostname, dnsSignal), dnsSignal),
+					signal,
+				);
+			} catch (error) {
+				if (error instanceof MailSendError) throw error;
+				throw new MailSendError("The unsubscribe host could not be resolved", true);
+			}
+			if (ips.length === 0) {
+				throw new MailSendError("The unsubscribe host could not be resolved", true);
+			}
+			if (ips.some((ip) => !isPublicIpAddress(ip))) {
+				throw new MailSendError("The unsubscribe host resolves to a non-public IP address", false);
+			}
+			const res = await fetchImpl(parsed.href, {
+				method: "POST",
+				headers: {
+					"content-type": "application/x-www-form-urlencoded",
+					"user-agent": "QorperaMailUnsubscribe/1.0",
+				},
+				body: "List-Unsubscribe=One-Click",
+				redirect: "error",
+				signal,
+			});
+			await readHttpBoundedBytes(res, UNSUBSCRIBE_MAX_RESPONSE_BYTES, {
+				timeoutMs: Math.min(3_000, totalTimeoutMs),
+				signal,
+				ignoreContentLength: true,
+			}).catch(() => undefined);
+			return res;
+		},
+		options.signal,
 	);
-	await readHttpBoundedBytes(response, UNSUBSCRIBE_MAX_RESPONSE_BYTES, {
-		timeoutMs: 3_000,
-		ignoreContentLength: true,
-	}).catch(() => undefined);
 	if (response.status >= 200 && response.status < 300) return;
 	const retryable = response.status === 408 || response.status === 429 || response.status >= 500;
 	throw new MailSendError(`The unsubscribe endpoint returned HTTP ${response.status}`, retryable);

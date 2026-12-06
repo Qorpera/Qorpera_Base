@@ -112,7 +112,11 @@ test("rolled-back @fixture tests sharing a prefix batch with SAVEPOINT and respe
 		"360_d.test.sql": '-- @fixture 300_base.test.sql until "-- END FIXTURE"\nselect 16;\nrollback;\n',
 		"370_e.test.sql": '-- @fixture 300_base.test.sql until "-- END FIXTURE"\nselect 17;\nrollback;\n',
 	};
-	const read = (name) => files[name];
+	const readCounts = new Map();
+	const read = (name) => {
+		readCounts.set(name, (readCounts.get(name) ?? 0) + 1);
+		return files[name];
+	};
 	const plan = planSqlTestBatches(Object.keys(files), read, 2);
 	assert.deepEqual(
 		plan.map((entry) => (entry.type === "single" ? ["single", entry.name] : ["batch", entry.items.map((item) => item.name)])),
@@ -126,6 +130,9 @@ test("rolled-back @fixture tests sharing a prefix batch with SAVEPOINT and respe
 			["batch", ["360_d.test.sql", "370_e.test.sql"]],
 		],
 	);
+	for (const [name, count] of readCounts) {
+		assert.equal(count, 1, `expected single read for ${name}, got ${count}`);
+	}
 	const firstBatch = plan[2];
 	assert.equal(firstBatch.prefix, "begin;\nselect 'commit';\n");
 	assert.equal(firstBatch.items[0].body, "--\nselect 11;\n");

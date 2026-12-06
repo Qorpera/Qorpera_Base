@@ -204,7 +204,11 @@ export async function acquireNativeAuthorityWithRollback(
 					p_lease_token_sha256: hashes.leaseTokenSha256,
 					p_status: "released",
 				});
-			} catch {}
+			} catch (rollbackError) {
+				console.error(
+					`runner-broker: lease rollback failed (${rollbackError instanceof Error ? rollbackError.name : typeof rollbackError})`,
+				);
+			}
 		}
 		return {
 			ok: false,

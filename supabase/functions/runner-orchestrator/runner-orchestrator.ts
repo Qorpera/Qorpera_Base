@@ -1,3 +1,4 @@
+import { Buffer } from "node:buffer";
 import { DEFAULT_BODY_READ_TIMEOUT_MS, readBoundedText } from "../_shared/http-guards.ts";
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -12,46 +13,34 @@ const SURFACE_LEASE_KINDS = new Set(["session", "preview", "job"]);
 const SURFACE_CLAIM_LANES = new Set(["all", "sessions", "folder", "code_repo"]);
 const GIT_SHA_PATTERN = /^[0-9a-f]{40}$/;
 
-/** The per-company folder drains (folder core C4, P29: deploy/first-node/RUNTIME-COMPANY-FOLDER-LISTENER.md §9): each name
- * the orchestrator may ask for, its due list's and one company's RPC (`(p_after_environment uuid, p_limit integer)` and
- * `(p_environment_id uuid, p_limit integer)`), and the most one company's request may take. A drain plugs in here and in
- * the orchestrator's list; an edge function without its entry answers 400, which pauses that drain alone. It may also
- * join qorpera_orchestrator_due_summary, which spares the idle pass its list; a drain not named there is listed as before. */
 export const FOLDER_DRAINS: Readonly<Record<string, Readonly<{ due: string; company: string; maximum: number }>>> = Object.freeze({
 	listen: Object.freeze({ due: "qorpera_folder_listen_due", company: "qorpera_folder_listen_company", maximum: 256 }),
-	// F2's worker drain (F2-5b-3): starts dispatched workers and revives their parents.
 	workers: Object.freeze({ due: "qorpera_folder_workers_due", company: "qorpera_folder_workers_company", maximum: 32 }),
-	// F2's human-task wakes (H2c, P31): a task's changes the listener marked, and overdue tasks.
 	human_tasks: Object.freeze({
 		due: "qorpera_folder_human_tasks_due",
 		company: "qorpera_folder_human_tasks_company",
 		maximum: 32,
 	}),
-	// A company machine's events, delivered to the runs that started the work (C1c-3i-b).
 	machine_events: Object.freeze({
 		due: "qorpera_folder_machine_events_due",
 		company: "qorpera_folder_machine_events_company",
 		maximum: 64,
 	}),
-	// C1c-3l part 2: wake an agent once the Company Computer it started is up (RUNTIME-COMPANY-FOLDER-C1C.md §6.18).
 	office_wakes: Object.freeze({
 		due: "qorpera_folder_office_wakes_due",
 		company: "qorpera_folder_office_wakes_company",
 		maximum: 40,
 	}),
-	// The one idle rule's check-ins (2026-10-03 amendment, item 5): busy programs' agents asked, in the runs' conversations.
 	machine_checkins: Object.freeze({
 		due: "qorpera_folder_machine_checkins_due",
 		company: "qorpera_folder_machine_checkins_company",
 		maximum: 64,
 	}),
-	// A quiet coding session's check-in question, to the run that started it (C3c).
 	coding_checkins: Object.freeze({
 		due: "qorpera_folder_coding_checkins_due",
 		company: "qorpera_folder_coding_checkins_company",
 		maximum: 32,
 	}),
-	// Event wakes (E2): a verified delivery to a hook or mailbox wakes the routines that listen to it.
 	events: Object.freeze({
 		due: "qorpera_folder_event_wakes_due",
 		company: "qorpera_folder_event_wakes_company",
@@ -311,16 +300,21 @@ function folderDrain(value: unknown): string {
 }
 
 function text(value: unknown, label: string, maximumBytes: number): string {
-	if (
-		typeof value !== "string" ||
-		value !== value.trim() ||
-		new TextEncoder().encode(value).byteLength < 1 ||
-		new TextEncoder().encode(value).byteLength > maximumBytes ||
-		/[\0\r\n]/.test(value)
-	) {
+	if (typeof value !== "string" || value !== value.trim() || /[\0\r\n]/.test(value)) {
+		throw new Error(`Invalid ${label}`);
+	}
+	const byteLength = Buffer.byteLength(value, "utf8");
+	if (byteLength < 1 || byteLength > maximumBytes) {
 		throw new Error(`Invalid ${label}`);
 	}
 	return value;
+}
+
+function tryParseIsoTimestamp(value: unknown): { readonly ms: number; readonly iso: string } | null {
+	if (typeof value !== "string") return null;
+	const ms = Date.parse(value);
+	if (!Number.isFinite(ms)) return null;
+	return { ms, iso: new Date(ms).toISOString() };
 }
 
 function errorDetail(value: unknown, label: string): string {
@@ -338,7 +332,7 @@ function errorDetail(value: unknown, label: string): string {
 
 function boundedRecord(value: unknown, label: string, maximumBytes: number): Record<string, unknown> {
 	const parsed = record(value, label);
-	if (new TextEncoder().encode(JSON.stringify(parsed)).byteLength > maximumBytes) {
+	if (Buffer.byteLength(JSON.stringify(parsed), "utf8") > maximumBytes) {
 		throw new Error(`Invalid ${label}`);
 	}
 	return parsed;
@@ -394,18 +388,20 @@ export function parseRunnerOrchestratorRequest(value: unknown): RunnerOrchestrat
 			};
 		case "enqueue_wake": {
 			const payload = record(input.payload, "wake payload");
-			if (new TextEncoder().encode(JSON.stringify(payload)).byteLength > 8 * 1024) {
+			if (Buffer.byteLength(JSON.stringify(payload), "utf8") > 8 * 1024) {
 				throw new Error("Invalid wake payload");
 			}
+			const scheduledFor = tryParseIsoTimestamp(input.scheduledFor);
+			const nextDueAt = tryParseIsoTimestamp(input.nextDueAt);
+			const expectedLast =
+				input.expectedLastScheduledFor === undefined
+					? undefined
+					: tryParseIsoTimestamp(input.expectedLastScheduledFor);
 			if (
-				typeof input.scheduledFor !== "string" ||
-				!Number.isFinite(Date.parse(input.scheduledFor)) ||
-				(input.expectedLastScheduledFor !== undefined &&
-					(typeof input.expectedLastScheduledFor !== "string" ||
-						!Number.isFinite(Date.parse(input.expectedLastScheduledFor)))) ||
-				typeof input.nextDueAt !== "string" ||
-				!Number.isFinite(Date.parse(input.nextDueAt)) ||
-				Date.parse(input.nextDueAt) <= Date.parse(input.scheduledFor)
+				!scheduledFor ||
+				!nextDueAt ||
+				(input.expectedLastScheduledFor !== undefined && !expectedLast) ||
+				nextDueAt.ms <= scheduledFor.ms
 			) {
 				throw new Error("Invalid wake schedule");
 			}
@@ -417,23 +413,22 @@ export function parseRunnerOrchestratorRequest(value: unknown): RunnerOrchestrat
 				occurrenceId: uuid(input.occurrenceId, "occurrence id"),
 				occurrenceKey: text(input.occurrenceKey, "occurrence key", 256),
 				triggerId: text(input.triggerId, "trigger id", 160),
-				scheduledFor: new Date(input.scheduledFor).toISOString(),
-				...(typeof input.expectedLastScheduledFor === "string"
-					? { expectedLastScheduledFor: new Date(input.expectedLastScheduledFor).toISOString() }
-					: {}),
-				nextDueAt: new Date(input.nextDueAt).toISOString(),
+				scheduledFor: scheduledFor.iso,
+				...(expectedLast ? { expectedLastScheduledFor: expectedLast.iso } : {}),
+				nextDueAt: nextDueAt.iso,
 				payload,
 			};
 		}
-		case "advance_next_due":
+		case "advance_next_due": {
+			const nextDueAt = tryParseIsoTimestamp(input.nextDueAt);
+			const expectedLast =
+				input.expectedLastScheduledFor === undefined
+					? undefined
+					: tryParseIsoTimestamp(input.expectedLastScheduledFor);
 			if (
-				(input.expectedLastScheduledFor !== undefined &&
-					(typeof input.expectedLastScheduledFor !== "string" ||
-						!Number.isFinite(Date.parse(input.expectedLastScheduledFor)))) ||
-				typeof input.nextDueAt !== "string" ||
-				!Number.isFinite(Date.parse(input.nextDueAt)) ||
-				(typeof input.expectedLastScheduledFor === "string" &&
-					Date.parse(input.nextDueAt) <= Date.parse(input.expectedLastScheduledFor))
+				!nextDueAt ||
+				(input.expectedLastScheduledFor !== undefined && !expectedLast) ||
+				(expectedLast && nextDueAt.ms <= expectedLast.ms)
 			) {
 				throw new Error("Invalid routine next due time");
 			}
@@ -443,22 +438,22 @@ export function parseRunnerOrchestratorRequest(value: unknown): RunnerOrchestrat
 				routineId: uuid(input.routineId, "routine id"),
 				expectedVersion: integer(input.expectedVersion, "routine version", 1_000_000),
 				triggerId: text(input.triggerId, "trigger id", 160),
-				...(typeof input.expectedLastScheduledFor === "string"
-					? { expectedLastScheduledFor: new Date(input.expectedLastScheduledFor).toISOString() }
-					: {}),
-				nextDueAt: new Date(input.nextDueAt).toISOString(),
+				...(expectedLast ? { expectedLastScheduledFor: expectedLast.iso } : {}),
+				nextDueAt: nextDueAt.iso,
 			};
-		case "check_routine_wake":
+		}
+		case "check_routine_wake": {
+			const scheduledFor = tryParseIsoTimestamp(input.scheduledFor);
+			const nextDueAt = tryParseIsoTimestamp(input.nextDueAt);
+			const expectedLast =
+				input.expectedLastScheduledFor === undefined
+					? undefined
+					: tryParseIsoTimestamp(input.expectedLastScheduledFor);
 			if (
-				typeof input.scheduledFor !== "string" ||
-				!Number.isFinite(Date.parse(input.scheduledFor)) ||
-				(input.expectedLastScheduledFor !== undefined &&
-					(typeof input.expectedLastScheduledFor !== "string" ||
-						!Number.isFinite(Date.parse(input.expectedLastScheduledFor)) ||
-						Date.parse(input.scheduledFor) <= Date.parse(input.expectedLastScheduledFor))) ||
-				typeof input.nextDueAt !== "string" ||
-				!Number.isFinite(Date.parse(input.nextDueAt)) ||
-				Date.parse(input.nextDueAt) <= Date.parse(input.scheduledFor) ||
+				!scheduledFor ||
+				!nextDueAt ||
+				(input.expectedLastScheduledFor !== undefined && (!expectedLast || scheduledFor.ms <= expectedLast.ms)) ||
+				nextDueAt.ms <= scheduledFor.ms ||
 				typeof input.healthy !== "boolean" ||
 				(input.detail !== undefined &&
 					input.detail !== null &&
@@ -472,15 +467,14 @@ export function parseRunnerOrchestratorRequest(value: unknown): RunnerOrchestrat
 				routineId: uuid(input.routineId, "routine id"),
 				expectedVersion: integer(input.expectedVersion, "routine version", 1_000_000),
 				triggerId: text(input.triggerId, "trigger id", 160),
-				scheduledFor: new Date(input.scheduledFor).toISOString(),
-				...(typeof input.expectedLastScheduledFor === "string"
-					? { expectedLastScheduledFor: new Date(input.expectedLastScheduledFor).toISOString() }
-					: {}),
-				nextDueAt: new Date(input.nextDueAt).toISOString(),
+				scheduledFor: scheduledFor.iso,
+				...(expectedLast ? { expectedLastScheduledFor: expectedLast.iso } : {}),
+				nextDueAt: nextDueAt.iso,
 				healthy: input.healthy,
 				summary: text(input.summary, "routine check summary", 500),
 				...(input.detail === undefined ? {} : { detail: input.detail }),
 			};
+		}
 		case "read_routine_code_checks":
 			if (
 				input.repo !== undefined &&
@@ -495,7 +489,6 @@ export function parseRunnerOrchestratorRequest(value: unknown): RunnerOrchestrat
 				routineId: uuid(input.routineId, "routine id"),
 				...(input.repo === undefined ? {} : { repo: input.repo }),
 			};
-		// Folder-v2 dynamic routines (folder core C1c-3e).
 		case "folder_dynamic_routines":
 			return {
 				action: input.action,
@@ -512,7 +505,6 @@ export function parseRunnerOrchestratorRequest(value: unknown): RunnerOrchestrat
 				routineId: uuid(input.routineId, "routine id"),
 				expectedVersion: integer(input.expectedVersion, "routine version", 1_000_000),
 			};
-		// Folder-v2 runs, one company per request (folder core C4, P28).
 		case "folder_materialize_due":
 			return {
 				action: input.action,
@@ -529,7 +521,6 @@ export function parseRunnerOrchestratorRequest(value: unknown): RunnerOrchestrat
 				profileId: uuid(input.profileId, "company id"),
 				limit: integer(input.limit, "materialization limit", 16),
 			};
-		// The per-company folder drains, one company per request (folder core C4, P29).
 		case "folder_drain_due":
 			return {
 				action: input.action,
@@ -550,7 +541,6 @@ export function parseRunnerOrchestratorRequest(value: unknown): RunnerOrchestrat
 				limit: integer(input.limit, "folder drain limit", FOLDER_DRAINS[drain].maximum),
 			};
 		}
-		// One answer for the ten lists of an idle pass (20260930612000).
 		case "due_summary":
 		case "reconcile":
 		case "retained":
@@ -830,6 +820,7 @@ export async function readRunnerOrchestratorRequest(
 
 export function runnerOrchestratorRpcStatus(error: { code?: string }): number {
 	if (error.code === "42501") return 401;
+	if (error.code === "22023") return 400;
 	if (error.code === "40001" || error.code === "23505") return 409;
 	if (error.code === "55000") return 423;
 	return 503;

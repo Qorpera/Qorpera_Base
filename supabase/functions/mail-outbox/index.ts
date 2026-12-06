@@ -1,5 +1,5 @@
 import { configuredSecretKeys, preferredServiceKey } from "../_shared/http-guards.ts";
-import { createPostgrestClient, type PostgrestClient } from "../_shared/postgrest-rpc.ts";
+import { getCachedPostgrestClient, type PostgrestClient } from "../_shared/postgrest-rpc.ts";
 import {
 	handleMailOutbox,
 	type MailOutboxStore,
@@ -15,18 +15,11 @@ function required(name: string): string {
 }
 
 const supabaseUrl = required("SUPABASE_URL");
-let cachedClient: { readonly key: string; readonly client: PostgrestClient } | undefined;
 
 function serviceClient(fallbackKey: string): PostgrestClient {
 	// WHY: Prefer locally verified SUPABASE_SERVICE_ROLE_KEY over KMS sb_secret keys and reuse the timed client across cron calls.
 	const key = preferredServiceKey((name) => Deno.env.get(name)) ?? fallbackKey;
-	if (!cachedClient || cachedClient.key !== key) {
-		cachedClient = {
-			key,
-			client: createPostgrestClient(supabaseUrl, key, { timeoutMs: 15_000 }),
-		};
-	}
-	return cachedClient.client;
+	return getCachedPostgrestClient(supabaseUrl, key, { timeoutMs: 15_000 });
 }
 
 const objectGatewayUrl = Deno.env.get("QORPERA_OBJECT_GATEWAY_URL")?.trim() || undefined;
@@ -84,7 +77,7 @@ function store(secretKey: string): MailOutboxStore {
 				p_limit: limit,
 				p_lease_id: leaseId,
 			});
-			if (error) return [];
+			if (error) throw new Error("The unsubscribe claim failed");
 			return data;
 		},
 		async completeUnsubscribe(unsubscribeId, leaseId) {

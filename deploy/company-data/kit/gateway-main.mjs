@@ -1,14 +1,3 @@
-// The data gateway's entry in the kit (docker-compose.yml, service data-gateway). It reads its settings from the
-// environment and its secrets from files, then serves the gateway (../gateway/gateway.mjs) over HTTP and starts its
-// watcher. scripts/package-company-data-gateway.mjs bundles it with the gateway and pg into the one file a machine runs.
-//   DATA_STORE_HOST, DATA_STORE_PORT   the store, on the compose network
-//   DATA_LOGINS                        a folder of one file per secret, as init.sh writes them (lib.sh says which):
-//                                      each file's name, in camelCase, is its key in the gateway's store.logins
-//   DATA_PLATFORM_URL, DATA_PLATFORM_KEY   the platform's API and its publishable key
-//   DATA_LISTEN                        address:port to listen on (inside the container)
-//   DATA_RUN_DOOR, DATA_RUN_SECRETS    the run door (run-door.yml): address:port to listen on, and the folder of its
-//                                      token, door.key and door.crt. Unset, no run door listens and the gateway holds
-//                                      no run token.
 import cluster from "node:cluster";
 import { readdirSync, readFileSync } from "node:fs";
 import { availableParallelism } from "node:os";
@@ -59,8 +48,6 @@ const address = (name) => {
 };
 const { host, port } = address("DATA_LISTEN");
 
-// The run door's secrets: read here, kept in memory, never logged. A door that cannot start (a secret missing or
-// unreadable) stays shut and says why; the members' door starts as always.
 let runs = null;
 let runsOff = null;
 if (process.env.DATA_RUN_DOOR) {
@@ -129,9 +116,9 @@ const buildFolderReader = ({ urlEnv, dirEnv, tokenEnv, tokenFileEnv, cacheEnv })
 	const url = process.env[urlEnv]?.trim() || "";
 	const dir = process.env[dirEnv]?.trim() || "";
 	if (url && dir) failConfig(`set only one of ${urlEnv} or ${dirEnv}`);
+	const cacheMs = readOptionalInt(cacheEnv, 0, 60_000, 0);
 	if (url) {
 		const token = readOptionalToken(tokenEnv, tokenFileEnv, 1);
-		const cacheMs = readOptionalInt(cacheEnv, 0, 60_000, 0);
 		try {
 			return createHttpPublicReader({ url, token, cacheMs });
 		} catch (error) {
@@ -140,7 +127,7 @@ const buildFolderReader = ({ urlEnv, dirEnv, tokenEnv, tokenFileEnv, cacheEnv })
 	}
 	if (dir) {
 		try {
-			return createDirectoryPublicReader({ rootDir: dir });
+			return createDirectoryPublicReader({ rootDir: dir, cacheMs });
 		} catch (error) {
 			failConfig(String(error?.message ?? error));
 		}
@@ -172,10 +159,39 @@ const triggerWakeUrl = process.env.DATA_TRIGGER_WAKE_URL?.trim() || null;
 const triggerWakeToken = readOptionalToken("DATA_TRIGGER_WAKE_TOKEN", "DATA_TRIGGER_WAKE_TOKEN_FILE", 1);
 const triggerWakeTimeoutMs = readOptionalInt("DATA_TRIGGER_WAKE_TIMEOUT_MS", 500, 30_000, 5_000);
 
-const safeSend = (target, message) => {
+const enabledDoors = [
+	adminToken || directLoginToken ? "direct-login" : null,
+	publicReader ? "public-reader" : null,
+	hookToken ? "hook-data" : null,
+	(adminToken || triggerToken) && triggerWakeUrl ? "triggers" : null,
+].filter(Boolean);
+
+const logDoorStatus = ({ runDoorOn, runDoorOff }) => {
+	if (runDoorOn && runs) console.log(`data gateway: run door listening on ${runs.host}:${runs.port} over TLS`);
+	else if (runDoorOff) console.error(`data gateway: run door: off (${runDoorOff})`);
+	else console.log("data gateway: no run door");
+	if (enabledDoors.length > 0) console.log(`data gateway: external doors enabled: ${enabledDoors.join(", ")}`);
+};
+
+const safeSend = (target, message, onError = null) => {
+	if (!target || typeof target.send !== "function") {
+		onError?.(new Error("IPC channel is unavailable"));
+		return false;
+	}
+	const connected = typeof target.isConnected === "function" ? target.isConnected() : target.connected !== false;
+	if (!connected) {
+		onError?.(new Error("IPC channel is closed"));
+		return false;
+	}
 	try {
-		target?.send?.(message, () => undefined);
-	} catch {}
+		target.send(message, (error) => {
+			if (error) onError?.(error);
+		});
+		return true;
+	} catch (error) {
+		onError?.(error);
+		return false;
+	}
 };
 
 const broadcastToWorkers = (message) => {
@@ -184,51 +200,59 @@ const broadcastToWorkers = (message) => {
 	}
 };
 
-const pendingTriggerRpc = new Map();
-let triggerRpcSeq = 0;
-const callPrimaryTriggerRpc = (op, payload) =>
-	new Promise((resolve, reject) => {
-		if (!process.connected) {
-			reject(Object.assign(new Error("The data gateway primary is unavailable"), { status: 503 }));
-			return;
+const createPrimaryRpcClient = (type, timeoutMessage) => {
+	const pending = new Map();
+	let seq = 0;
+	const call = (op, payload) =>
+		new Promise((resolve, reject) => {
+			if (!process.connected) {
+				reject(Object.assign(new Error("The data gateway primary is unavailable"), { status: 503 }));
+				return;
+			}
+			const reqId = `${process.pid}:${++seq}`;
+			const fail = (message, status = 503) => {
+				const entry = pending.get(reqId);
+				if (!entry) return;
+				pending.delete(reqId);
+				clearTimeout(entry.timer);
+				entry.reject(Object.assign(new Error(message), { status }));
+			};
+			const timer = setTimeout(() => fail(timeoutMessage, 503), 10_000);
+			timer.unref?.();
+			pending.set(reqId, { resolve, reject, timer });
+			safeSend(process, { type, reqId, op, payload }, () => fail("The data gateway primary is unavailable", 503));
+		});
+	const handleReply = (message) => {
+		if (typeof message?.reqId !== "string") return;
+		const entry = pending.get(message.reqId);
+		if (!entry) return;
+		pending.delete(message.reqId);
+		clearTimeout(entry.timer);
+		if (message.ok) entry.resolve(message.result);
+		else entry.reject(Object.assign(new Error(message.message ?? "The data gateway failed"), { status: message.status ?? 500 }));
+	};
+	const rejectAll = (message) => {
+		for (const entry of pending.values()) {
+			clearTimeout(entry.timer);
+			entry.reject(Object.assign(new Error(message), { status: 503 }));
 		}
-		const reqId = `${process.pid}:${++triggerRpcSeq}`;
-		const timer = setTimeout(() => {
-			pendingTriggerRpc.delete(reqId);
-			reject(Object.assign(new Error("Trigger operation timed out"), { status: 503 }));
-		}, 10_000);
-		timer.unref?.();
-		pendingTriggerRpc.set(reqId, { resolve, reject, timer });
-		safeSend(process, { type: "triggerRpc", reqId, op, payload });
-	});
+		pending.clear();
+	};
+	return { call, handleReply, rejectAll };
+};
 
-const pendingTestSchemaRpc = new Map();
-let testSchemaRpcSeq = 0;
-const callPrimaryTestSchemaRpc = (op, payload) =>
-	new Promise((resolve, reject) => {
-		if (!process.connected) {
-			reject(Object.assign(new Error("The data gateway primary is unavailable"), { status: 503 }));
-			return;
-		}
-		const reqId = `${process.pid}:${++testSchemaRpcSeq}`;
-		const timer = setTimeout(() => {
-			pendingTestSchemaRpc.delete(reqId);
-			reject(Object.assign(new Error("Test schema operation timed out"), { status: 503 }));
-		}, 10_000);
-		timer.unref?.();
-		pendingTestSchemaRpc.set(reqId, { resolve, reject, timer });
-		safeSend(process, { type: "testSchemaRpc", reqId, op, payload });
-	});
+const triggerRpcClient = createPrimaryRpcClient("triggerRpc", "Trigger operation timed out");
+const testSchemaRpcClient = createPrimaryRpcClient("testSchemaRpc", "Test schema operation timed out");
 
 const testSchemaConfig = cluster.isWorker
 	? {
 			reaper: false,
 			rpc: {
-				reserve: (payload) => callPrimaryTestSchemaRpc("reserve", payload),
-				release: (payload) => callPrimaryTestSchemaRpc("release", payload),
-				touch: (payload) => callPrimaryTestSchemaRpc("touch", payload),
-				check: (payload) => callPrimaryTestSchemaRpc("check", payload),
-				expiries: (payload) => callPrimaryTestSchemaRpc("expiries", payload),
+				reserve: (payload) => testSchemaRpcClient.call("reserve", payload),
+				release: (payload) => testSchemaRpcClient.call("release", payload),
+				touch: (payload) => testSchemaRpcClient.call("touch", payload),
+				check: (payload) => testSchemaRpcClient.call("check", payload),
+				expiries: (payload) => testSchemaRpcClient.call("expiries", payload),
 			},
 		}
 	: null;
@@ -258,9 +282,9 @@ const triggerConfig =
 				...(cluster.isWorker
 					? {
 							rpc: {
-								register: (payload) => callPrimaryTriggerRpc("register", payload),
-								list: (payload) => callPrimaryTriggerRpc("list", payload),
-								unregister: (payload) => callPrimaryTriggerRpc("unregister", payload),
+								register: (payload) => triggerRpcClient.call("register", payload),
+								list: (payload) => triggerRpcClient.call("list", payload),
+								unregister: (payload) => triggerRpcClient.call("unregister", payload),
 							},
 						}
 					: {}),
@@ -299,6 +323,7 @@ try {
 
 if (workerCount > 1 && cluster.isPrimary) {
 	let lastFull = [];
+	let reportedDoors = false;
 	const workerReads = new Map();
 	const stopWatcher = startWatcher(gateway, {
 		failed: (error) =>
@@ -322,6 +347,17 @@ if (workerCount > 1 && cluster.isPrimary) {
 			if (lastFull.length > 0 && worker.isConnected()) safeSend(worker, { type: "full", databases: lastFull });
 		});
 		worker.on("message", (message) => {
+			if (message?.type === "workerReady") {
+				const runDoorOn = Boolean(message.runDoorOn);
+				const runDoorOff = typeof message.runDoorOff === "string" ? message.runDoorOff : null;
+				if (!reportedDoors) {
+					reportedDoors = true;
+					logDoorStatus({ runDoorOn, runDoorOff });
+				} else if (runDoorOff) {
+					console.error(`data gateway: worker ${worker.process.pid} run door: off (${runDoorOff})`);
+				}
+				return;
+			}
 			if (message?.type === "unsettledTx" && typeof message.database === "string" && typeof message.txid === "string") {
 				gateway.noteUnsettledTx(message.database, message.txid);
 				return;
@@ -464,21 +500,8 @@ if (workerCount > 1 && cluster.isPrimary) {
 			if (message?.type === "full") gateway.setFullDatabases(message.databases);
 			else if (message?.type === "signalled" && Array.isArray(message.pids)) gateway.noteSignalled(message.pids);
 			else if (applyClusterBroadcast(gateway, message)) return;
-			else if (message?.type === "triggerRpcReply" && typeof message.reqId === "string") {
-				const pending = pendingTriggerRpc.get(message.reqId);
-				if (!pending) return;
-				pendingTriggerRpc.delete(message.reqId);
-				clearTimeout(pending.timer);
-				if (message.ok) pending.resolve(message.result);
-				else pending.reject(Object.assign(new Error(message.message ?? "The data gateway failed"), { status: message.status ?? 500 }));
-			} else if (message?.type === "testSchemaRpcReply" && typeof message.reqId === "string") {
-				const pending = pendingTestSchemaRpc.get(message.reqId);
-				if (!pending) return;
-				pendingTestSchemaRpc.delete(message.reqId);
-				clearTimeout(pending.timer);
-				if (message.ok) pending.resolve(message.result);
-				else pending.reject(Object.assign(new Error(message.message ?? "The data gateway failed"), { status: message.status ?? 500 }));
-			}
+			else if (message?.type === "triggerRpcReply") triggerRpcClient.handleReply(message);
+			else if (message?.type === "testSchemaRpcReply") testSchemaRpcClient.handleReply(message);
 		});
 	}
 	const server = await serve(gateway, { host, port });
@@ -490,41 +513,25 @@ if (workerCount > 1 && cluster.isPrimary) {
 			runsOff = `it did not start: ${String(error?.message ?? error).slice(0, 200)}`;
 		}
 	}
-	const stopWatcher =
-		cluster.isWorker
-			? () => undefined
-			: startWatcher(gateway, {
-					failed: (error) =>
-						console.error(`data gateway: the watcher's look failed: ${error?.code ?? ""} ${String(error?.message ?? error).slice(0, 200)}`),
-				});
-	if (!cluster.isWorker) {
+	const stopWatcher = cluster.isWorker
+		? () => undefined
+		: startWatcher(gateway, {
+				failed: (error) =>
+					console.error(`data gateway: the watcher's look failed: ${error?.code ?? ""} ${String(error?.message ?? error).slice(0, 200)}`),
+			});
+	if (cluster.isWorker) {
+		safeSend(process, { type: "workerReady", runDoorOn: Boolean(runServer), runDoorOff: runsOff });
+	} else {
 		console.log(`data gateway: listening on ${host}:${port}, store ${process.env.DATA_STORE_HOST}, secrets ${Object.keys(logins).join(", ")}`);
-		if (runServer) console.log(`data gateway: run door listening on ${runs.host}:${runs.port} over TLS`);
-		else if (runsOff) console.error(`data gateway: run door: off (${runsOff})`);
-		else console.log("data gateway: no run door");
-		const enabledDoors = [
-			adminToken || directLoginToken ? "direct-login" : null,
-			publicReader ? "public-reader" : null,
-			hookToken ? "hook-data" : null,
-			(adminToken || triggerToken) && triggerWakeUrl ? "triggers" : null,
-		].filter(Boolean);
-		if (enabledDoors.length > 0) console.log(`data gateway: external doors enabled: ${enabledDoors.join(", ")}`);
+		logDoorStatus({ runDoorOn: Boolean(runServer), runDoorOff: runsOff });
 	}
 	let stopping = false;
 	const stop = async () => {
 		if (stopping) return;
 		stopping = true;
 		stopWatcher();
-		for (const pending of pendingTriggerRpc.values()) {
-			clearTimeout(pending.timer);
-			pending.reject(Object.assign(new Error("The data gateway is stopping"), { status: 503 }));
-		}
-		pendingTriggerRpc.clear();
-		for (const pending of pendingTestSchemaRpc.values()) {
-			clearTimeout(pending.timer);
-			pending.reject(Object.assign(new Error("The data gateway is stopping"), { status: 503 }));
-		}
-		pendingTestSchemaRpc.clear();
+		triggerRpcClient.rejectAll("The data gateway is stopping");
+		testSchemaRpcClient.rejectAll("The data gateway is stopping");
 		const closings = [server, runServer].filter(Boolean).map((one) => {
 			one.closeIdleConnections?.();
 			return new Promise((resolve) => {

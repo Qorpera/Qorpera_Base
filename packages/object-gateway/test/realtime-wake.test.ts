@@ -291,4 +291,118 @@ describe("RealtimeTopicSubscriber and RealtimeFolderHints", () => {
 		]);
 		expect(pushed).toEqual({ kind: Kind.change, body: { seq: 1, resync: false, paths: ["notes/pushed.txt"] } });
 	});
+
+	it("recovers from phx_join error replies, delivers piggybacked 101 head frames, and aborts hung handshakes on close()", async () => {
+		const sockets = new Set<Socket>();
+		let joinReplies = 0;
+		let sawPong = false;
+		const server = createHttpServer();
+		server.on("upgrade", (req: IncomingMessage, socket: Socket) => {
+			const key = req.headers["sec-websocket-key"];
+			if (typeof key !== "string") {
+				socket.destroy();
+				return;
+			}
+			const accept = createHash("sha1").update(`${key}${ACCEPT_GUID}`).digest("base64");
+			const piggybacked = encodeServerTextFrame(
+				JSON.stringify({
+					topic: "realtime:qorpera-object-gateway-wake",
+					event: "broadcast",
+					payload: { event: "wake", payload: { kind: "surface_folder" } },
+				}),
+			);
+			const headers = Buffer.from(
+				`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
+				"utf8",
+			);
+			socket.write(Buffer.concat([headers, piggybacked]));
+			sockets.add(socket);
+			const frameState = { buffer: Buffer.alloc(0) };
+			socket.on("data", (chunk: Buffer) => {
+				if (chunk.byteLength >= 2 && (chunk[0]! & 0x0f) === 0x0a) sawPong = true;
+				for (const text of decodeClientFrames(frameState, chunk)) {
+					const parsed = JSON.parse(text) as Record<string, unknown>;
+					if (parsed.event === "phx_join") {
+						joinReplies++;
+						const status = joinReplies === 1 ? "error" : "ok";
+						socket.write(
+							encodeServerTextFrame(
+								JSON.stringify({
+									topic: parsed.topic,
+									event: "phx_reply",
+									ref: parsed.ref,
+									payload: { status, response: {} },
+								}),
+							),
+						);
+						if (status === "ok") {
+							socket.write(Buffer.from([0x89, 0x02, 0x68, 0x69]));
+						}
+					}
+				}
+			});
+			socket.once("close", () => sockets.delete(socket));
+		});
+		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+		const port = (server.address() as AddressInfo).port;
+		cleanup.push(
+			() =>
+				new Promise<void>((resolve) => {
+					for (const socket of sockets) socket.destroy();
+					server.close(() => resolve());
+				}),
+		);
+
+		const subscriber = new RealtimeTopicSubscriber({
+			supabaseUrl: `http://127.0.0.1:${port}`,
+			apiKey: "sb_secret_test",
+			reconnectInitialMs: 25,
+			reconnectMaximumMs: 50,
+		});
+		cleanup.push(() => subscriber.close());
+		const receivedEvents: Array<RealtimeBroadcastEvent | null> = [];
+		subscriber.subscribe("qorpera-object-gateway-wake", (event) => receivedEvents.push(event));
+
+		await waitFor(() => receivedEvents.some((ev) => ev?.payload?.kind === "surface_folder"));
+		await waitFor(() => subscriber.isJoined("qorpera-object-gateway-wake"));
+		await waitFor(() => sawPong);
+		expect(joinReplies).toBeGreaterThanOrEqual(2);
+		subscriber.close();
+		expect(subscriber.isJoined("qorpera-object-gateway-wake")).toBe(false);
+
+		let hungClosed = false;
+		const hungSockets: Socket[] = [];
+		const hungServer = createHttpServer((_req, _res) => {});
+		hungServer.on("upgrade", (_req, socket: Socket) => {
+			hungSockets.push(socket);
+			socket.resume();
+			socket.once("end", () => {
+				hungClosed = true;
+				socket.destroy();
+			});
+			socket.once("close", () => {
+				hungClosed = true;
+			});
+		});
+		await new Promise<void>((resolve) => hungServer.listen(0, "127.0.0.1", resolve));
+		const hungPort = (hungServer.address() as AddressInfo).port;
+		cleanup.push(
+			() =>
+				new Promise<void>((resolve) => {
+					for (const s of hungSockets) s.destroy();
+					hungServer.close(() => resolve());
+				}),
+		);
+		const hungSubscriber = new RealtimeTopicSubscriber({
+			supabaseUrl: `http://127.0.0.1:${hungPort}`,
+			apiKey: "sb_secret_test",
+			connectTimeoutMs: 10_000,
+		});
+		hungSubscriber.subscribe("qorpera-object-gateway-wake", () => undefined);
+		await waitFor(() => hungSockets.length === 1);
+		const closedAt = Date.now();
+		hungSubscriber.close();
+		await waitFor(() => hungClosed);
+		expect(Date.now() - closedAt).toBeLessThan(1_000);
+	});
 });

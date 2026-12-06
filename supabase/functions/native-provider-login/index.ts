@@ -1,11 +1,10 @@
-import { withTimeoutScope } from "../_shared/abort-timeout.ts";
-import { preferredServiceKey, readBoundedJson, serviceHeaders } from "../_shared/http-guards.ts";
+import { parseAllowedWebOrigins, preferredServiceKey, withAbortSignal } from "../_shared/http-guards.ts";
+import { getCachedPostgrestClient } from "../_shared/postgrest-rpc.ts";
 import { forwardNativeProviderLogin } from "./native-provider-login.ts";
 
 const RPC_TIMEOUT_MS = 5_000;
 const MAX_RPC_RESPONSE_BYTES = 16 * 1024;
 
-/** Asks the backend for the login gateway: the identity's home node when eligible, else the least loaded (qorpera_runtime_login_gateway_choose). */
 async function chooseLoginGateway(
 	capabilitySha256: string,
 	purpose?: "account_refresh",
@@ -14,43 +13,29 @@ async function chooseLoginGateway(
 	const base = Deno.env.get("SUPABASE_URL");
 	const key = preferredServiceKey((name) => Deno.env.get(name));
 	if (!base || !key) return undefined;
-	return withTimeoutScope(
-		RPC_TIMEOUT_MS,
-		async (signal) => {
-			const response = await fetch(new URL(`/rest/v1/rpc/qorpera_runtime_${purpose ?? "login"}_gateway_choose`, base), {
-				method: "POST",
-				headers: serviceHeaders(key, { "content-type": "application/json", accept: "application/json" }),
-				body: JSON.stringify({ p_capability_sha256: capabilitySha256 }),
-				redirect: "error",
-				signal,
-			});
-			if (!response.ok) {
-				void response.body?.cancel().catch(() => undefined);
-				return undefined;
-			}
-			const chosen = (await readBoundedJson(response, MAX_RPC_RESPONSE_BYTES, {
-				signal,
-				ignoreContentLength: response.headers.has("content-encoding"),
-			})) as { url?: unknown } | null;
-			return typeof chosen?.url === "string" ? chosen.url : undefined;
-		},
+	const client = getCachedPostgrestClient(base, key, {
+		timeoutMs: RPC_TIMEOUT_MS,
+		maxResponseBytes: MAX_RPC_RESPONSE_BYTES,
+	});
+	const { data, error } = await withAbortSignal(
+		client.rpc<{ url?: unknown }>(`qorpera_runtime_${purpose ?? "login"}_gateway_choose`, {
+			p_capability_sha256: capabilitySha256,
+		}),
 		parentSignal,
 	);
+	if (error || !data || typeof data !== "object" || Array.isArray(data)) return undefined;
+	return typeof data.url === "string" ? data.url : undefined;
 }
 
 let cachedOriginsRaw: string | undefined;
 let cachedOrigins: readonly string[] | undefined;
 
-/** Exact web origins this deployment serves, as a JSON array; absent means the production app only. */
 function allowedOrigins(): readonly string[] | undefined {
 	const value = Deno.env.get("QORPERA_WEB_ORIGINS");
 	if (!value) return undefined;
 	if (value === cachedOriginsRaw) return cachedOrigins;
-	const parsed: unknown = JSON.parse(value);
-	if (!Array.isArray(parsed) || parsed.length < 1 || parsed.length > 8 || parsed.some((item) => typeof item !== "string"))
-		throw new Error("QORPERA_WEB_ORIGINS must be a JSON array of one to eight origins");
+	cachedOrigins = [...parseAllowedWebOrigins(value, { strict: true, minLength: 1 })];
 	cachedOriginsRaw = value;
-	cachedOrigins = parsed as string[];
 	return cachedOrigins;
 }
 

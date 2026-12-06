@@ -6,21 +6,14 @@ import { gitObjectFolder, gitRefused, gitSharedPath, gitUnpublished } from "./gi
 import { ErrorCode, ProtocolError, type WireEntry } from "./protocol.ts";
 import { byteOrder, nameOf, parentOf, sortByteOrder, type TreeEntry, type ViewTree, wireEntry } from "./view-tree.ts";
 
-/** The version-2 manifest's limits (C1D §2): chunks of at most 4 MiB, at most 64 of them. */
 export const CHUNK_BYTES = 4 * 1024 * 1024;
 export const MAX_FILE_BYTES = 64 * CHUNK_BYTES;
 
-/** A live entry a pending change starts from: where it is in the live folder, and the writer's base
- * (RUNTIME-FOLDER-WRITES.md, "Pending changes and base versions"). */
 export interface LiveRef {
 	readonly path: string;
 	readonly kind: "file" | "folder" | "symlink";
-	/** For a save, the version the machine last read; for a move or removal, the version the name showed then. */
 	readonly version: string;
-	/** A folder's: the view's feed position when it was moved or removed (the unit's `asOfSeq`). */
 	readonly asOfSeq?: number;
-	/** A file's or link's live entry then: a file's manifest, for a new manifest over the same chunks (the executable
-	 * bit); a link's target. */
 	readonly entry?: TreeEntry;
 }
 
@@ -29,13 +22,11 @@ export interface ChunkRef {
 	readonly bytes: number;
 }
 
-/** A file's new bytes: chunks on the 4 MiB grid, every one on the storage server under the view's own intents. */
 export interface Content {
 	readonly chunks: readonly ChunkRef[];
 	readonly size: number;
 }
 
-/** A sealed upload: what a write unit names (C1D §3). */
 export interface FileRef {
 	readonly manifestSha256: string;
 	readonly fileSha256: string;
@@ -46,89 +37,60 @@ export interface FileRef {
 
 export interface PendingFile {
 	readonly kind: "file";
-	/** The live file it was opened, renamed or moved from; none for a new file. */
 	origin: LiveRef | undefined;
-	/** A new file's: the live file or link it replaces, at the writer's base (`PendingView`, "A new file or link that
-	 * replaces a live one"). */
 	replaces: LiveRef | undefined;
-	/** New bytes; none while its bytes are still the origin's (a rename, or only the executable bit), or the live
-	 * version's a hard link copied (`copyOf`). */
 	content: Content | undefined;
-	/** A hard link's new name, made from a live file's version (`J`): a new file whose bytes are still that version's,
-	 * none sent or stored again. */
 	copyOf: TreeEntry | undefined;
 	executable: boolean;
-	/** The origin's media type; a new file's comes from its name when it is staged. */
 	mediaType: string | undefined;
-	/** Handles open for writing on it. A file open for writing is never published (§2 "Never published"). */
 	open: number;
-	/** The version the machine reads it at: the origin's while it has the origin's bytes and bit, else a new id at
-	 * each change. */
 	version: string;
 	mtimeMs: number;
-	/** The staged reference for `version`, once the service sealed it. */
 	staged: { readonly version: string; readonly file: FileRef } | undefined;
 }
 
 export interface PendingFolder {
 	readonly kind: "folder";
-	/** The live folder it was moved or renamed from; none for a new folder. */
 	origin: LiveRef | undefined;
 	version: string;
 	mtimeMs: number;
 }
 
-/** A symbolic link (protocol 4): its target, as written. A link is never changed in place, only made, moved or
- * removed. */
 export interface PendingLink {
 	readonly kind: "symlink";
-	/** The live link it was renamed or moved from; none for a new link. */
 	origin: LiveRef | undefined;
-	/** A new link's: the live file or link it replaces, at the writer's base (`ln -sf`). */
 	replaces: LiveRef | undefined;
 	readonly target: string;
 	version: string;
 	mtimeMs: number;
 }
 
-/** Hides a live path the view removed, or moved away. */
 interface Gone {
 	readonly kind: "gone";
 }
 
 type Node = PendingFile | PendingFolder | PendingLink | Gone;
 
-/** Where a read finds a path's bytes (`PendingView.source`). */
 export type Source =
 	| { readonly live: TreeEntry }
 	| { readonly content: Content }
 	| { readonly target: string; readonly live: TreeEntry | undefined };
 
-/** Where a draft's close lands it, and the view's own file there that its open holds unpublished, if any (the
- * draft's file carries what else the open saw: the live file at the open's base, or none). */
 interface Draft {
 	readonly path: string;
 	readonly held?: PendingFile;
-	/** The live file this view took away there (removed or moved it), before the draft's open or since, until a
-	 * boundary publishes that. If the boundary lets it go (the move fails, the removal is refused), so the path shows
-	 * that file again, the draft lands against it (`settle`). */
 	took?: LiveRef;
 }
 
-/** What a path shows in this view: a pending node, or a live entry (inside a moved folder, through its origin). */
 export type Resolved =
 	| {
 			readonly kind: "node";
 			readonly path: string;
 			readonly node: PendingFile | PendingFolder | PendingLink;
-			/** The live folder whose children a moved folder shows; null for a new one, a file or a link. */
 			readonly source: string | null;
 	  }
 	| { readonly kind: "live"; readonly path: string; readonly entry: TreeEntry; readonly source: string };
 
-/** A change that cannot join what is pending in one change set without a unit needing a version the change set
- * itself makes, or one unit's failure losing another's work (RUNTIME-FOLDER-WRITES.md, "Changes that publish what is
- * pending first"). The service publishes what is pending, then makes the change again. */
 export class PublishFirst extends Error {
 	constructor(why: string) {
 		super(why);
@@ -136,8 +98,6 @@ export class PublishFirst extends Error {
 	}
 }
 
-/** Names a program uses for its own bookkeeping, published never (§2 "Never published"): lock, swap, backup and trash
- * files. They stay in this view, and go when it closes. */
 export function neverPublished(name: string): boolean {
 	return (
 		/^\.~lock\..*#$/.test(name) ||
@@ -150,20 +110,14 @@ export function neverPublished(name: string): boolean {
 	);
 }
 
-/** A path in a place never published: a lock, swap, backup or trash name, or inside a trash folder; in a git
- * directory, what git has not finished, and its shared files, which only their lease publishes (git.ts; fewer in the
- * code host's view, `codeHost`). */
 export function unpublished(path: string, codeHost: boolean, workerId?: string | null): boolean {
 	return (
 		path.split("/").some(neverPublished) || gitUnpublished(path, codeHost, workerId) || gitSharedPath(path, codeHost)
 	);
 }
 
-/** The seeded paths by key: QorperaOS/ and the platform's folders and files under it. */
 const SEEDED = new Set<string>(COMPANY_STATE_SEEDED_PATHS.map((path) => folderKey(path)));
 
-/** The core's reserved paths (`qorpera_folder_path_reserved`), by folded key: git's directories only below
- * code/<owner>/<name>/ (20260930446100). */
 function reserved(key: string): boolean {
 	const parts = key.split("/");
 	const code = parts[0] === "code";
@@ -215,7 +169,6 @@ function decAncestors(counts: Map<string, number>, path: string): void {
 	}
 }
 
-/** `path` is `folder` or below it. */
 function within(path: string, folder: string): boolean {
 	return folder === "" || path === folder || path.startsWith(`${folder}/`);
 }
@@ -224,7 +177,6 @@ function fail(code: ErrorCode, message: string): never {
 	throw new ProtocolError(code, message);
 }
 
-/** A new name the folder accepts: the Company File's path rules (`EINVAL`), and not a reserved path (`EPERM`). */
 function checkNewPath(path: string, codeHost: boolean): void {
 	try {
 		parseCloudCompanyPath(path);
@@ -235,8 +187,6 @@ function checkNewPath(path: string, codeHost: boolean): void {
 	if (gitRefused(path, codeHost)) fail(ErrorCode.notPermitted, "Git keeps this file on the machine, or refuses it");
 }
 
-/** Seeded paths, a lone `agent.md` or `group.md`, and agent and group folders (all under QorperaOS/agents/) may not
- * go, or go elsewhere (§2, contract 5.6). The core refuses them too; here the machine hears at once. */
 function checkRemovable(path: string): void {
 	const key = folderKey(path);
 	if (SEEDED.has(key)) fail(ErrorCode.notPermitted, "A seeded path stays");
@@ -247,7 +197,6 @@ function checkRemovable(path: string): void {
 
 function checkMove(from: string, to: string): void {
 	checkRemovable(from);
-	// Below QorperaOS/; "" for a path outside it, which is no agent's or group's folder.
 	const source = osRelative(folderKey(from)) ?? "";
 	const target = osRelative(folderKey(to)) ?? "";
 	const agent = (key: string) => /^agents\/[^/]+$/.test(key) && key !== "agents/groups";
@@ -256,25 +205,11 @@ function checkMove(from: string, to: string): void {
 		fail(ErrorCode.notPermitted, "An agent's or group's folder stays in its place");
 }
 
-/**
- * One view's pending changes over its live tree (RUNTIME-FOLDER-WRITES.md): what the view's own machine sees until a
- * boundary publishes them. Memory only.
- *
- * Pending nodes are keyed by the view's paths; a live path the view removed or moved away is hidden by a gone node,
- * and a moved folder shows its live origin's children. A new file or link that replaces a live file or link (an
- * editor's save through a temporary file, `ln -sf`, or one made where the view removed one) holds that one's base
- * itself (`replaces`) until it is published or goes: no other change, at that path in any case, moves it. Every other
- * live entry the view removed is kept by its live path, with its base, as a removal of its own. A change that would
- * need what is pending published first throws `PublishFirst`, so that every boundary is one change set whose units
- * each name a live path as it is: no unit needs a version another makes, and no unit's failure loses another's work.
- * Outside a moved folder, the view's paths are the live paths.
- */
 export class PendingView {
 	#live: () => ViewTree;
 	#seq: () => number;
 	readonly #now: () => number;
 	readonly #nodes = new Map<string, Node>();
-	/** The names of nodes under each folder path. */
 	readonly #children = new Map<string, Set<string>>();
 	readonly #sortedChildren = new Map<string, string[]>();
 	readonly #childrenByKey = new Map<string, Map<string, Set<string>>>();
@@ -293,24 +228,19 @@ export class PendingView {
 	readonly #filePaths = new Map<PendingFile, string>();
 	readonly #treeCounts = new Map<string, number>();
 	readonly #treeChildren = new Map<string, Set<string>>();
-	/** Live entries the view removed, by their live path. */
 	readonly #removed = new Map<string, LiveRef>();
 	readonly #removedByParent = new Map<string, Set<string>>();
 	readonly #removedFoldersByKey = new Map<string, Set<string>>();
 	readonly #removedFilesByKey = new Map<string, Set<string>>();
 	readonly #removedKeyDescendantCounts = new Map<string, number>();
-	/** Open handles, and the file each writes; a draft's is in the view only once its close lands it (`openWrite`). */
 	readonly #handles = new Map<number, { readonly node: PendingFile; readonly draft?: Draft }>();
-	/** Files with chunks written, through any handle, since their state was last fixed. */
 	readonly #unfixed = new WeakSet<PendingFile>();
-	/** Each file open for writing as its last close (or its open, a truncate included) fixed it: what an abandoned
-	 * handle goes back to. Writes no close fixed are not in it. */
 	readonly #fixed = new WeakMap<PendingFile, Pick<PendingFile, "content" | "version" | "staged" | "executable">>();
 	#nextHandle = 1;
+	#mutationSeq = 0;
 	readonly #codeHost: boolean;
 	readonly #workerId: string | null | undefined;
 
-	/** `codeHost`: the code host's view, which writes git's session-local files too (git.ts `gitRefused`). */
 	constructor(
 		live: () => ViewTree,
 		seq: () => number,
@@ -325,13 +255,16 @@ export class PendingView {
 		this.#workerId = workerId;
 	}
 
-	/** Whether this is the code host's view (git.ts `gitShared`, `gitRefused`). */
 	get codeHost(): boolean {
 		return this.#codeHost;
 	}
 
 	get workerId(): string | null | undefined {
 		return this.#workerId;
+	}
+
+	get mutationSeq(): number {
+		return this.#mutationSeq;
 	}
 
 	#unpublished(path: string): boolean {
@@ -342,13 +275,9 @@ export class PendingView {
 		return gitUnpublished(path, this.#codeHost, this.#workerId);
 	}
 
-	/** The service atomically moves this overlay, including open handles, onto a successor desktop's live tree. */
 	rebind(live: () => ViewTree, seq: () => number): void {
 		this.#live = live;
 		this.#seq = seq;
-		// A sealed reference proves possession only for the actor that sealed it. The successor must stage again,
-		// including a last-fixed save that an abandoned reopened handle can restore. Bytes and versions stay intact;
-		// the service retains their old intents and any unanswered commit's original actor and exact units.
 		const files = new Set<PendingFile>();
 		for (const node of this.#nodes.values()) if (node.kind === "file") files.add(node);
 		for (const { node } of this.#handles.values()) files.add(node);
@@ -357,20 +286,17 @@ export class PendingView {
 			const fixed = this.#fixed.get(node);
 			if (fixed) this.#fixed.set(node, { ...fixed, staged: undefined });
 		}
+		this.#mutationSeq++;
 	}
 
-	/** The files open drafts write, which are at no path until their close lands them. */
 	drafts(): PendingFile[] {
 		return [...this.#handles.values()].flatMap((open) => (open.draft ? [open.node] : []));
 	}
 
-	/** No pending change at all. */
 	get empty(): boolean {
 		return this.#nodes.size === 0 && this.#removed.size === 0;
 	}
 
-	/** Some change a boundary publishes, or waits to: a removal, or a new, moved or changed file or folder. Names never
-	 * published (they stay until the view closes) and files opened but not changed are no unsaved work. */
 	get unsaved(): boolean {
 		if (this.#removed.size > 0) return true;
 		for (const [path, node] of this.#nodes) {
@@ -383,7 +309,6 @@ export class PendingView {
 		return false;
 	}
 
-	/** What `path` shows in this view, or undefined when it is absent. */
 	resolve(path: string): Resolved | undefined {
 		if (path === "") return { kind: "live", path: "", entry: this.#live().get("")!, source: "" };
 		let source: string | null = "";
@@ -394,7 +319,6 @@ export class PendingView {
 			const node = this.#nodes.get(at);
 			if (node) {
 				if (node.kind === "gone") return undefined;
-				// Nothing is below a file, and a path through a link is absent: a link is never followed.
 				if (node.kind === "file" || node.kind === "symlink")
 					return last ? { kind: "node", path, node, source: null } : undefined;
 				source = node.origin ? node.origin.path : null;
@@ -468,7 +392,6 @@ export class PendingView {
 		return names;
 	}
 
-	/** The entry `path` shows, as a listing gives it. */
 	get(path: string): TreeEntry | undefined {
 		const r = this.resolve(path);
 		if (!r) return undefined;
@@ -476,9 +399,6 @@ export class PendingView {
 		return this.#nodeEntry(path, r.node);
 	}
 
-	/** Where a read of `path` at `version` finds its bytes: the live entry it shows (its own version), the pending
-	 * chunks, or a link's target (with the live link it shows, if any). Undefined when the path no longer shows that
-	 * version. */
 	source(path: string, version: string): Source | undefined {
 		const r = this.resolve(path);
 		if (!r) return undefined;
@@ -495,7 +415,6 @@ export class PendingView {
 		return origin ? { live: origin } : undefined;
 	}
 
-	/** One page of a folder's names, as `ViewTree.children` gives them; links only when `links` (protocol 4). */
 	children(path: string, after: string | undefined, limit: number, links = true) {
 		if (this.empty) return this.#live().children(path, after, limit, links);
 		const r = this.resolve(path);
@@ -538,7 +457,6 @@ export class PendingView {
 		return { entries, next: hasMore && lastVisible !== undefined ? lastVisible : null };
 	}
 
-	/** Whether the folder at `path` shows any child. */
 	#hasChildren(path: string): boolean {
 		const r = this.resolve(path);
 		if (!r) return false;
@@ -560,9 +478,6 @@ export class PendingView {
 		return false;
 	}
 
-	// ---- The rules that keep a boundary one change set -------------------------------------------------------------
-
-	/** A folder above `path` (or `path` itself, with `self`) that the view moved from elsewhere. */
 	#insideMoved(path: string, self = false): boolean {
 		for (let p = self ? path : parentOf(path); p !== ""; p = parentOf(p)) {
 			const node = this.#nodes.get(p);
@@ -571,7 +486,6 @@ export class PendingView {
 		return false;
 	}
 
-	/** A path a live folder the view moved or removed left, at or above `path` (by folded key). */
 	#freedFolder(path: string): boolean {
 		for (let anc = folderKey(path); anc !== ""; anc = parentOf(anc)) {
 			if (this.#removedFoldersByKey.has(anc)) return true;
@@ -581,8 +495,6 @@ export class PendingView {
 		return false;
 	}
 
-	/** Moving the live entry at `origin` to `target` would close a cycle of moves (a swap, or a longer ring): the entry
-	 * moved away from `target`, the one moved away from where that went, and so on, comes back to `origin`. */
 	#cycle(origin: string, target: string): boolean {
 		const home = folderKey(origin);
 		let at = folderKey(target);
@@ -601,8 +513,6 @@ export class PendingView {
 		}
 	}
 
-	/** Pending changes at or below the live folder `path`: nodes below it, or entries moved out from below it. By folded
-	 * key: a change made under the folder before another machine renamed it only in case is below it in the core. */
 	#pendingBelow(path: string, live: string): boolean {
 		const key = folderKey(path);
 		const liveKey = folderKey(live);
@@ -632,8 +542,6 @@ export class PendingView {
 		return false;
 	}
 
-	/** A pending file, link or folder below the folder `path` by folded key. One made in it before another machine
-	 * renamed it only in case does not show in it, but in the core it is in it. A name never published is no unit. */
 	#hiddenBelow(path: string): boolean {
 		const key = folderKey(path);
 		return key !== "" && (this.#publishedKeyDescendantCounts.get(key) ?? 0) > 0;
@@ -644,14 +552,10 @@ export class PendingView {
 		return (this.#originPathDescendantCounts.get(live) ?? 0) > 0;
 	}
 
-	/** A file the view moved here (its origin is another live path). */
 	#moved(path: string, node: PendingFile | PendingFolder | PendingLink): boolean {
 		return node.origin !== undefined && node.origin.path !== path;
 	}
 
-	// ---- Changes -------------------------------------------------------------------------------------------------
-
-	/** Opens a file for writing (creating it when asked) and returns its handle. */
 	openWrite(
 		path: string,
 		options: {
@@ -673,6 +577,7 @@ export class PendingView {
 		node.open++;
 		const handle = this.#nextHandle++;
 		this.#handles.set(handle, { node });
+		this.#mutationSeq++;
 		return {
 			handle,
 			size: node.content ? node.content.size : ((node.origin?.entry ?? node.copyOf)?.bytes ?? 0),
@@ -680,7 +585,6 @@ export class PendingView {
 		};
 	}
 
-	/** The file a write at `path` goes to: a new one, the live one's change at the writer's base, or the pending one. */
 	#writable(
 		path: string,
 		options: { readonly create: boolean; readonly exclusive: boolean; readonly base?: string },
@@ -696,7 +600,6 @@ export class PendingView {
 			return node;
 		}
 		if (options.exclusive) fail(ErrorCode.exists, "The file exists");
-		// The kernel follows a link before opening; a program that reaches one here asked for its name to be new.
 		if ((r.kind === "live" ? r.entry.kind : r.node.kind) === "symlink")
 			fail(ErrorCode.exists, "A link has this name");
 		if (r.kind === "live") {
@@ -710,11 +613,6 @@ export class PendingView {
 		return r.node;
 	}
 
-	/** A write that is in the view only once it closes (a cache folder's file moving in: `crates/qorpera-folder`,
-	 * `mount/on_disk.rs`). It is checked as an open of the path is, and its file is the change that open would make,
-	 * against what it saw: a new file, or the live file's at the open's base. The view's own file there is held as an
-	 * open one is, never published, so the close lands on it. Given up (`discard`) or abandoned, a draft leaves
-	 * nothing. */
 	#openDraft(
 		path: string,
 		options: { readonly create: boolean; readonly exclusive: boolean; readonly base?: string },
@@ -741,14 +639,12 @@ export class PendingView {
 			held.open++;
 		}
 		const handle = this.#nextHandle++;
-		// Over nothing or the view's own file there, the live file the view took away from the path, if it did.
 		const took = r?.kind === "live" ? undefined : this.#tookAway(path);
 		this.#handles.set(handle, { node, draft: { path, ...(held ? { held } : {}), ...(took ? { took } : {}) } });
+		this.#mutationSeq++;
 		return { handle, size: 0, version: node.version };
 	}
 
-	/** Whether a change of this view's still takes the live entry at `path` away: a removal or move of it or of a folder
-	 * above it, or a new file or link that replaces it (in any case). */
 	#takesAway(path: string): boolean {
 		const key = folderKey(path);
 		for (let anc = key; anc !== ""; anc = parentOf(anc)) {
@@ -760,7 +656,6 @@ export class PendingView {
 		return this.#replacesByKey.has(key);
 	}
 
-	/** The live file at `path` this view removed, moved away, or replaced with a new one of its own, if it did. */
 	#tookAway(path: string): LiveRef | undefined {
 		const removed = this.#removed.get(path);
 		if (removed) return removed.kind === "file" ? removed : undefined;
@@ -788,43 +683,36 @@ export class PendingView {
 		return undefined;
 	}
 
-	/** Where a handle's draft lands when it is closed; none for a handle that is not a draft's. */
 	draftPath(handle: number): string | undefined {
 		return this.#handles.get(handle)?.draft?.path;
 	}
 
-	/** The view's own file a handle's draft holds unpublished, if any. */
 	draftHeld(handle: number): PendingFile | undefined {
 		return this.#handles.get(handle)?.draft?.held;
 	}
 
-	/** Whether the handle is still open (a draft whose close could not land it is given up). */
 	isOpen(handle: number): boolean {
 		return this.#handles.has(handle);
 	}
 
-	/** The file a handle writes. */
 	file(handle: number): PendingFile {
 		const open = this.#handles.get(handle);
 		if (!open) fail(ErrorCode.badRequest, "No such handle");
 		return open.node;
 	}
 
-	/** The live entry whose chunks a handle's first chunk replaces one of, when the file still has its origin's bytes
-	 * (or a hard link's source's): the service reads its manifest and calls `beginContent` first. */
 	originToCopy(handle: number): TreeEntry | undefined {
 		const node = this.file(handle);
 		return node.content === undefined ? (node.origin?.entry ?? node.copyOf) : undefined;
 	}
 
-	/** The file's bytes become its own, starting from its origin's chunks. */
 	beginContent(handle: number, originChunks: readonly ChunkRef[]): void {
 		const node = this.file(handle);
 		if (node.content !== undefined) return;
 		node.content = { chunks: [...originChunks], size: (node.origin?.entry ?? node.copyOf)?.bytes ?? 0 };
+		this.#mutationSeq++;
 	}
 
-	/** Chunk `index` of the file's bytes is now `chunk` (already on the storage server). */
 	setChunk(handle: number, index: number, chunk: ChunkRef): void {
 		const node = this.file(handle);
 		if (node.content === undefined) fail(ErrorCode.badRequest, "The file's bytes were not started");
@@ -836,10 +724,9 @@ export class PendingView {
 		node.content = { chunks, size: node.content.size };
 		node.mtimeMs = this.#now();
 		this.#unfixed.add(node);
+		this.#mutationSeq++;
 	}
 
-	/** The handle is closed at `size`. The chunks must tile the file, every one but the last exactly 4 MiB; until they
-	 * do, the close is refused and the handle stays open. */
 	close(handle: number, size: number): PendingFile {
 		const open = this.#handles.get(handle);
 		if (!open) fail(ErrorCode.badRequest, "No such handle");
@@ -859,7 +746,6 @@ export class PendingView {
 				fail(ErrorCode.badRequest, "The file's chunks do not make up its size");
 			const before = node.content;
 			node.content = { chunks, size };
-			// Any handle's writes since the last fix make a new version: writes share the file.
 			if (this.#unfixed.has(node) || before.size !== size || before.chunks.length !== chunks.length)
 				this.#changed(node);
 		}
@@ -867,7 +753,6 @@ export class PendingView {
 			try {
 				return this.#land(handle, open.draft, node);
 			} catch (error) {
-				// Refused for good (its path is a folder now, say): the draft is given up and leaves nothing.
 				if (!(error instanceof PublishFirst)) this.abandon(handle);
 				throw error;
 			}
@@ -875,15 +760,10 @@ export class PendingView {
 		node.open--;
 		this.#fix(node);
 		if (node.open === 0) this.#fixed.delete(node);
+		this.#mutationSeq++;
 		return node;
 	}
 
-	/** A draft's close: on the view's own file at its path (the one its open held, or one written since), its bytes
-	 * are that file's next save. Otherwise its file lands there as the change its open would have made: a file another
-	 * machine created or changed there since is a conflict when it is published, not overwritten; a path this view
-	 * removed or moved the file away from takes it as a new file, as a create there would (if that move then fails,
-	 * the new file meets the file it left: a conflict, both kept). It takes the executable bit of what it lands over
-	 * (none for a new file), whether or not a boundary came between. */
 	#land(handle: number, draft: Draft, written: PendingFile): PendingFile {
 		const path = draft.path;
 		if (this.#insideMoved(path)) throw new PublishFirst("a change inside a folder this view moved");
@@ -901,7 +781,6 @@ export class PendingView {
 			if (r?.entry.kind === "folder") fail(ErrorCode.notAFile, "Not a file");
 			if (!r) {
 				this.#newName(path);
-				// Over what the view removed there: it replaces that, as a create there would.
 				if (!written.origin) written.replaces = this.#takeRemoved(path);
 			}
 			written.executable = r?.entry.executable ?? false;
@@ -913,15 +792,12 @@ export class PendingView {
 		this.#unfixed.delete(written);
 		if (draft.held === node) node.open--;
 		else if (draft.held) this.#letGo(draft.held);
-		// Writes share the file: a handle still open on it goes back to these bytes if it is abandoned.
 		this.#fix(node);
 		if (node.open === 0) this.#fixed.delete(node);
+		this.#mutationSeq++;
 		return node;
 	}
 
-	/** A still-open handle is abandoned: what was written and no close fixed is lost (founder
-	 * decision 3). Writes share the file, as in a page cache: while another handle is still open, its close will fix
-	 * them; when this was the last, the file goes back to how the last close (or open) left it. A draft leaves nothing. */
 	abandon(handle: number): void {
 		const open = this.#handles.get(handle);
 		if (!open) return;
@@ -930,9 +806,9 @@ export class PendingView {
 			this.#unfixed.delete(open.node);
 			if (open.draft.held) this.#letGo(open.draft.held);
 		} else this.#letGo(open.node);
+		this.#mutationSeq++;
 	}
 
-	/** A handle on the file, or a draft's hold of it, ends without a close. */
 	#letGo(node: PendingFile): void {
 		node.open--;
 		if (node.open > 0) return;
@@ -959,7 +835,6 @@ export class PendingView {
 		this.#set(path, { kind: "folder", origin: undefined, version: randomUUID(), mtimeMs: this.#now() });
 	}
 
-	/** symlink(2) (`Y`): a new link at `path`, whose target the service checked. Answers its version. */
 	symlink(path: string, target: string): string {
 		if (this.#insideMoved(path)) throw new PublishFirst("a change inside a folder this view moved");
 		if (this.resolve(path)) fail(ErrorCode.exists, "The path exists");
@@ -970,10 +845,6 @@ export class PendingView {
 		return version;
 	}
 
-	/** link(2) (`J`): a new name `to` for what `from` shows at `base` (the version the machine showed; its current one
-	 * when none). A file's new name is a new file whose bytes are still that version's, sent and stored once; a link's
-	 * is a new link with its target. `replaced` finds a version of a live path the view still serves after a newer one
-	 * replaced it. Answers the new name's version. */
 	link(
 		from: string,
 		to: string,
@@ -1006,7 +877,6 @@ export class PendingView {
 			if (base !== undefined && base !== node.version) fail(ErrorCode.stale, "That version is no longer served");
 			if (node.kind === "symlink") made = link(node.target);
 			else {
-				// What a file open for writing will be is not known yet (P1).
 				if (node.open > 0) fail(ErrorCode.busy, "The file is open for writing");
 				const copyOf = node.content === undefined ? (node.origin?.entry ?? node.copyOf) : undefined;
 				made = {
@@ -1036,6 +906,8 @@ export class PendingView {
 
 	rmdir(path: string, base?: string): void {
 		if (path === "") fail(ErrorCode.notPermitted, "The folder's root stays");
+		if (gitRefused(path, this.#codeHost))
+			fail(ErrorCode.notPermitted, "Git keeps this file on the machine, or refuses it");
 		if (this.#insideMoved(path)) throw new PublishFirst("a change inside a folder this view moved");
 		const r = this.resolve(path);
 		if (!r) fail(ErrorCode.notFound, "No such folder");
@@ -1044,7 +916,6 @@ export class PendingView {
 		if (this.#hasChildren(path)) fail(ErrorCode.notEmpty, "The folder is not empty");
 		if (r.kind === "live" && !this.#codeHost && gitObjectFolder(r.source))
 			fail(ErrorCode.notPermitted, "Git's object folders stay");
-		// What moved out of it publishes first: its removal must not be able to take them if their moves fail.
 		if (r.kind === "live" && this.#movesOutBelow(r.source))
 			throw new PublishFirst("removing a folder something was moved out of");
 		if (r.kind === "live" && this.#hiddenBelow(path))
@@ -1052,7 +923,6 @@ export class PendingView {
 		this.#remove(r, base);
 	}
 
-	/** rename(2): `to` is replaced when it exists, unless `noReplace`. */
 	rename(
 		from: string,
 		to: string,
@@ -1074,11 +944,9 @@ export class PendingView {
 			fail(ErrorCode.notFound, "No such folder");
 		checkMove(from, to);
 		const live = source.kind === "live" || source.node.origin !== undefined;
-		// A live entry's move is published as one: it never goes where nothing is published.
 		if (live && this.#unpublished(to))
 			fail(ErrorCode.notHere, "A published path cannot go where nothing is published");
 		if (source.kind === "node" && source.node.kind === "file" && source.node.origin) {
-			// A file open for writing cannot move: what it writes after would be a change to a moved file.
 			if (source.node.open > 0) fail(ErrorCode.busy, "The file is open for writing");
 			if (source.node.content || source.node.executable !== source.node.origin.entry?.executable)
 				throw new PublishFirst("moving a file this view changed");
@@ -1096,23 +964,17 @@ export class PendingView {
 			if (target.kind === "live" && target.entry.kind === "folder" && this.#pendingBelow(to, target.source))
 				throw new PublishFirst("replacing a folder with changes inside it");
 		} else {
-			// A moved folder goes back where it came from at once: only it left that path.
 			const origin = source.kind === "live" ? source.source : source.node.origin?.path;
-			// A name never published renamed only in case to a published one is a new name there too.
 			if (folderKey(from) !== folderKey(to) || (this.#unpublished(from) && !this.#unpublished(to)))
 				this.#newName(to, from, origin === to);
 			if (origin !== to && this.#freedFolder(to))
 				throw new PublishFirst("reusing a path a folder this view moved or removed left");
-			// Moves that take each other's places (a swap, a ring) publish one at a time.
 			if (origin !== undefined && this.#cycle(origin, to))
 				throw new PublishFirst("moves that take each other's places");
 		}
-		// A new folder's pending nodes move with it, each to a name the folder takes there (a name only code/ holds stays
-		// in code/): all checked before anything moves.
 		const moved: [string, Node][] = [];
 		this.#collectUnder(from, moved);
 		for (const [path, n] of moved) if (n.kind !== "gone") checkNewPath(to + path.slice(from.length), this.#codeHost);
-		// The moving node: a pending one as it is, or one made from the live entry, at the writer's base.
 		let node: PendingFile | PendingFolder | PendingLink;
 		if (source.kind === "node") node = source.node;
 		else if (source.entry.kind === "file") node = this.#fromLive(source.entry, source.source, options.fromBase);
@@ -1147,9 +1009,6 @@ export class PendingView {
 			this.#forget(from);
 			if (source.node.origin) this.#forget(source.node.origin.path, source.node.origin);
 		}
-		// A new file or link renamed only in case still replaces the live one it replaced. Renamed elsewhere, over another
-		// path, or to a name never published, it lets that one go; over a file or link, it replaces that one instead, and
-		// elsewhere what the view removed at its new name. (One renamed from a name never published replaced nothing.)
 		const fresh = node.kind !== "folder" && node.origin === undefined ? node : undefined;
 		const lets =
 			fresh &&
@@ -1160,25 +1019,23 @@ export class PendingView {
 		if (fresh && lets) this.#release(fresh, from);
 		const take = fresh !== undefined && !this.#unpublished(to);
 		const replaces = target ? this.#replaced(target, to, options.toBase, take) : undefined;
-		// Then `from` is hidden if the live folder still shows what the node holds there.
 		for (const [path] of moved) this.#unset(path);
 		this.#unset(from);
 		this.#dropUnder(to);
 		if (fresh && lets) fresh.replaces = target ? replaces : this.#takeRemoved(to);
 		this.#hideHeld(from, node);
-		// Back where it came from, a moved folder is the live one again.
 		if (node.kind === "folder" && node.origin?.path === to) this.#unset(to);
 		else this.#set(to, node);
 		for (const [path, n] of moved) this.#set(to + path.slice(from.length), n);
 		node.mtimeMs = this.#now();
 	}
 
-	/** chmod: only the executable bit is kept. */
 	setExecutable(path: string, executable: boolean, base?: string): void {
+		if (gitRefused(path, this.#codeHost))
+			fail(ErrorCode.notPermitted, "Git keeps this file on the machine, or refuses it");
 		if (this.#insideMoved(path)) throw new PublishFirst("a change inside a folder this view moved");
 		const r = this.resolve(path);
 		if (!r) fail(ErrorCode.notFound, "No such file");
-		// A folder's and a link's modes are the folder's own.
 		if ((r.kind === "live" ? r.entry.kind : r.node.kind) !== "file") return;
 		if (r.kind === "live" && r.entry.executable === executable) return;
 		if (r.kind === "node" && this.#moved(path, r.node)) throw new PublishFirst("a change to a file this view moved");
@@ -1187,26 +1044,14 @@ export class PendingView {
 		if (node.executable === executable) return;
 		node.executable = executable;
 		this.#changed(node);
-		// A bit set on a file open for writing is fixed at once, like the bit itself.
 		const fixed = this.#fixed.get(node);
 		if (fixed) this.#fixed.set(node, { ...fixed, executable, version: node.version, staged: undefined });
 	}
 
-	/** The feed changed these live paths. A removal whose live entry changed since is dropped, so the view shows the
-	 * newer version again: a removal never takes a version the machine did not see. (A subtree removal or a move
-	 * refuses changes it did not see by its `asOfSeq`; a save conflicts by its base.) A new file or link keeps the base
-	 * of the live one it replaces: its unit names that version, so the core refuses it as a conflict rather than writing
-	 * over, or bringing back, a version the machine never saw. */
 	liveChanged(paths: readonly string[]): void {
 		for (const path of paths) this.#dropStale(path);
 	}
 
-	// ---- Inside ----------------------------------------------------------------------------------------------------
-
-	/** A new name in an existing folder: allowed, and not a sibling's spelled otherwise (`EEXIST`); a path a moved or
-	 * removed live folder left, or one a pending file, link or folder spells otherwise, or a folder above it (beside a
-	 * live one another machine made or renamed), publishes what is pending first. `except`: what a rename moves from;
-	 * `back`, it moves there from `path`, which only it left. */
 	#newName(path: string, except?: string, back = false): void {
 		const parent = this.resolve(parentOf(path));
 		if (!parent) fail(ErrorCode.notFound, "No such folder");
@@ -1225,10 +1070,6 @@ export class PendingView {
 		if (parent.source !== null) for (const name of this.#live().namesForKey(parent.source, key)) checkSibling(name);
 		if (!back && this.#freedFolder(path))
 			throw new PublishFirst("reusing a path a folder this view moved or removed left");
-		// Under a parent spelled otherwise (another machine made or renamed one only in case), a pending file, link or
-		// folder at its path is no sibling, and does not show: in the core it is the same path, whose unit this one's
-		// would need the version of, or a new folder this name would go into, so it publishes first. A name never
-		// published is no unit: it folds with nothing.
 		if (this.#unpublished(path)) return;
 		let at = "";
 		for (const name of path.split("/")) {
@@ -1273,7 +1114,6 @@ export class PendingView {
 		};
 	}
 
-	/** A hard link's new file, its bytes still those of the live version `entry`. */
 	#copied(entry: TreeEntry | undefined, version: string, mtimeMs: number): PendingFile {
 		return {
 			kind: "file",
@@ -1294,10 +1134,9 @@ export class PendingView {
 		node.version = randomUUID();
 		node.staged = undefined;
 		node.mtimeMs = this.#now();
+		this.#mutationSeq++;
 	}
 
-	/** Takes whatever `path` shows out of the view: a live entry is recorded as removed at the writer's base, a pending
-	 * one's origin with it. */
 	#remove(r: Resolved, base: string | undefined, save = false): void {
 		if (r.kind === "live") {
 			// WHY: Git-unpublished paths (such as non-owned worktree indexes or object indexes)
@@ -1307,8 +1146,6 @@ export class PendingView {
 				this.#set(r.path, { kind: "gone" });
 				return;
 			}
-			// The machine removes what its name showed; a newer version it never saw is not taken (ESTALE: it looks again).
-			// A file replaced by a save keeps the save's base, so the save conflicts instead.
 			if (!save && r.entry.kind !== "folder" && base !== undefined && base !== r.entry.version)
 				fail(ErrorCode.stale, "The file changed since the machine saw it");
 			this.#addRemoved(r.source, {
@@ -1321,45 +1158,26 @@ export class PendingView {
 			return;
 		}
 		const origin = r.node.origin;
-		// A changed file whose live version moved on since its base is not removed with it: the change goes, and the
-		// newer version shows again, as a conflict would have left it.
 		const current = origin && this.#live().get(origin.path)?.version === origin.version;
 		this.#dropUnder(r.path);
 		this.#unset(r.path);
-		// Its live origin moved on: the newer version shows again where it is, not hidden by this change's move.
 		if (origin && !current) {
 			if (this.#nodes.get(origin.path)?.kind === "gone") this.#unset(origin.path);
 		} else {
-			// What the view had at the path goes: a draft open there lands over that, as a new file.
 			this.#forget(r.path);
 			if (origin) {
 				this.#addRemoved(origin.path, origin.kind === "folder" ? { ...origin, asOfSeq: this.#seq() } : origin);
 				this.#forget(origin.path, origin);
-			}
-			// A new file or link lets the live one it replaced go: removed at its base, or shown again if newer.
-			else if (r.node.kind !== "folder") this.#release(r.node);
+			} else if (r.node.kind !== "folder") this.#release(r.node);
 		}
-		// What the live folder still shows at the path stays hidden if the view moved it away; anything else there the
-		// view never took: what the node held is removed now, so it is another machine's (made, or renamed there only in
-		// case), and shows again.
 		this.#hideMoved(r.path);
 	}
 
-	// ---- A new file or link that replaces a live one ---------------------------------------------------------------
-	//
-	// It holds the live one's base itself, taken once: when it is renamed over the live one (an editor's save through
-	// a temporary file, `ln -sf`), over a pending one that replaced it, or made where the view removed it. Its unit
-	// names that version; nothing the view does at that path later, in any case, changes it. Only the node's own
-	// removal, its move to another path (or over another), or its publication lets it go.
-
-	/** What a new file or link renamed over `target` (at `to`, a published name when `take`) replaces: the live file or
-	 * link there, at the writer's base, or what a pending one there replaced or was opened from. The target goes. */
 	#replaced(target: Resolved, to: string, base: string | undefined, take: boolean): LiveRef | undefined {
 		if (take && target.kind === "node" && target.node.kind !== "folder" && !this.#moved(target.path, target.node)) {
 			const ref = target.node.replaces ?? target.node.origin;
 			this.#dropUnder(target.path);
 			this.#unset(target.path);
-			// As its removal would: a draft open there lands over what replaces it, as a new file.
 			this.#forget(target.path);
 			if (ref) this.#forget(ref.path, ref);
 			return ref;
@@ -1368,8 +1186,6 @@ export class PendingView {
 		return take ? this.#takeRemoved(to) : undefined;
 	}
 
-	/** The removal of a live file or link at `path` (in any case) that a new one made there replaces instead: it leaves
-	 * the removals, and the live one stays hidden. A name never published replaces nothing: it is no unit. */
 	#takeRemoved(path: string): LiveRef | undefined {
 		if (this.#unpublished(path)) return undefined;
 		const matches = this.#removedFilesByKey.get(folderKey(path));
@@ -1383,8 +1199,6 @@ export class PendingView {
 		return undefined;
 	}
 
-	/** A new file or link lets the live one it replaced go: that one is removed at the writer's base if the feed has not
-	 * changed it since; else its newer version shows again, as a conflict would leave it. */
 	#release(node: PendingFile | PendingLink, at?: string): void {
 		const base = node.replaces;
 		if (!base) return;
@@ -1393,11 +1207,11 @@ export class PendingView {
 			removeIndex(this.#replacesByKey, folderKey(base.path), at);
 		}
 		node.replaces = undefined;
+		this.#mutationSeq++;
 		if (this.#live().get(base.path)?.version === base.version) this.#addRemoved(base.path, base);
 		else if (this.#nodes.get(base.path)?.kind === "gone") this.#unset(base.path);
 	}
 
-	/** Drops a file's or link's removal whose live entry changed since the machine saw it. Answers whether it did. */
 	#dropStale(path: string): boolean {
 		const removed = this.#removed.get(path);
 		if (!removed || removed.kind === "folder") return false;
@@ -1407,20 +1221,22 @@ export class PendingView {
 		return true;
 	}
 
-	/** This view took the live entry at `path` away (removed or moved it; `ref`, under the view's own file there): a
-	 * draft opened over it, or over a file in it, lands as a new file, over what the view did there, not against the
-	 * version its open saw, unless the view's change never happens. */
 	#forget(path: string, ref?: LiveRef): void {
+		let mutated = false;
 		for (const { node, draft } of this.#handles.values()) {
 			if (!draft) continue;
 			if (node.origin && within(node.origin.path, path)) {
 				draft.took = node.origin;
 				node.origin = undefined;
-			} else if (!node.origin && ref && draft.path === ref.path) draft.took = ref;
+				mutated = true;
+			} else if (!node.origin && ref && draft.path === ref.path) {
+				draft.took = ref;
+				mutated = true;
+			}
 		}
+		if (mutated) this.#mutationSeq++;
 	}
 
-	/** The live version now at a live path (the planner checks a removal it would fold into its folder's). */
 	liveVersion(path: string): string | undefined {
 		return this.#live().get(path)?.version;
 	}
@@ -1443,7 +1259,6 @@ export class PendingView {
 		}
 	}
 
-	/** Nodes left under a path that now holds something else hide nothing there. */
 	#dropUnder(path: string): void {
 		const children = this.#treeChildren.get(path);
 		if (!children) return;
@@ -1452,14 +1267,10 @@ export class PendingView {
 		for (const [key] of under) this.#unset(key);
 	}
 
-	/** A path the live folder would still show something at gets a gone node. */
 	#hide(path: string): void {
 		if (this.resolve(path)) this.#set(path, { kind: "gone" });
 	}
 
-	/** After `node` left `path`: a gone node there if the live folder still shows what the node holds (its origin, or
-	 * the live one it still replaces), or what the view moved away. Anything else there the view never took, and it
-	 * shows: another machine's (made, or renamed there only in case), or a newer version the node let go. */
 	#hideHeld(path: string, node: PendingFile | PendingFolder | PendingLink): void {
 		const r = this.resolve(path);
 		if (r?.kind !== "live") return;
@@ -1468,9 +1279,6 @@ export class PendingView {
 		else this.#hideMoved(path);
 	}
 
-	/** A gone node at `path` if the live folder still shows there an entry the view moved away (a pending node at
-	 * another path holds it as its origin): a new file or link made where it left, then removed or moved on, does not
-	 * bring it back. */
 	#hideMoved(path: string): void {
 		const r = this.resolve(path);
 		if (r?.kind !== "live") return;
@@ -1484,6 +1292,7 @@ export class PendingView {
 		const key = folderKey(path);
 		addIndex(ref.kind === "folder" ? this.#removedFoldersByKey : this.#removedFilesByKey, key, path);
 		incAncestors(this.#removedKeyDescendantCounts, key);
+		this.#mutationSeq++;
 	}
 
 	#deleteRemoved(path: string): void {
@@ -1494,11 +1303,13 @@ export class PendingView {
 		const key = folderKey(path);
 		removeIndex(ref.kind === "folder" ? this.#removedFoldersByKey : this.#removedFilesByKey, key, path);
 		decAncestors(this.#removedKeyDescendantCounts, key);
+		this.#mutationSeq++;
 	}
 
 	#set(path: string, node: Node): void {
 		if (this.#nodes.has(path)) this.#unset(path);
 		this.#nodes.set(path, node);
+		this.#mutationSeq++;
 		const parent = parentOf(path);
 		const name = nameOf(path);
 		let names = this.#children.get(parent);
@@ -1550,6 +1361,7 @@ export class PendingView {
 		const node = this.#nodes.get(path);
 		if (!node) return;
 		this.#nodes.delete(path);
+		this.#mutationSeq++;
 		const parent = parentOf(path);
 		const name = nameOf(path);
 		const names = this.#children.get(parent);
@@ -1594,13 +1406,10 @@ export class PendingView {
 		}
 	}
 
-	// ---- What a boundary publishes ------------------------------------------------------------------------------
-
 	pathOf(node: PendingFile): string | undefined {
 		return this.#filePaths.get(node);
 	}
 
-	/** Every pending node, by path. */
 	nodes(): ReadonlyMap<string, PendingFile | PendingFolder | PendingLink | { readonly kind: "gone" }> {
 		return this.#nodes;
 	}
@@ -1611,39 +1420,29 @@ export class PendingView {
 		return out;
 	}
 
-	/** The live paths below the live folder `path`: what a move of it takes along. */
 	*liveBelow(path: string): Generator<string> {
 		for (const entry of this.#live().walk(path)) if (entry.path !== path) yield entry.path;
 	}
 
-	/** What a file open for writing goes back to if its last handle is abandoned (its last close or truncating open):
-	 * bytes the service must keep holding while the file is open. */
 	fixedState(node: PendingFile): Pick<PendingFile, "content" | "staged"> | undefined {
 		return this.#fixed.get(node);
 	}
 
-	/** After a boundary: this view's own save or move gave `path` the live version `version`. A draft open there lands
-	 * over it, as over the view's file before the boundary; a change another machine makes after it is a conflict. */
 	publishedAt(path: string, version: string): void {
 		const entry = this.#live().get(path);
+		let mutated = false;
 		for (const { node, draft } of this.#handles.values())
-			if (draft?.path === path)
+			if (draft?.path === path) {
 				node.origin = { path, kind: "file", version, ...(entry?.version === version ? { entry } : {}) };
+				mutated = true;
+			}
+		if (mutated) this.#mutationSeq++;
 	}
 
-	/** Live entries the view removed, by live path. */
 	removed(): ReadonlyMap<string, LiveRef> {
 		return this.#removed;
 	}
 
-	/** After a boundary: the view shows the live folder again, except the nodes the boundary keeps (`keep`: files
-	 * still open, names never published, new bytes the core did not save, and what the save check refused or held back
-	 * with it, 5j-5) and the removals it did not publish (`removals`, `BoundaryPlan.removals`: held back so, 5j-5). Every
-	 * other removal and move was published (saved, or failed losing nothing), so the gone nodes and the removals go too.
-	 * A kept move still takes the live entry it moves away: it shows only where the move put it, and moving it back
-	 * changes nothing. A kept new file or link that replaces a live one (an editor's save or `ln -sf` the core did not
-	 * take) keeps its base, and replaces the same version again at the next boundary; the live one stays hidden where it
-	 * is spelled otherwise. */
 	settle(keep: ReadonlySet<string>, removals: ReadonlySet<string>): void {
 		for (const path of [...this.#nodes.keys()]) if (!keep.has(path)) this.#unset(path);
 		for (const path of [...this.#removed.keys()]) if (!removals.has(path)) this.#deleteRemoved(path);
@@ -1655,24 +1454,18 @@ export class PendingView {
 			}
 			if (node.kind !== "folder" && node.replaces && node.replaces.path !== path) this.#hide(node.replaces.path);
 		}
-		// Where a removal or move of the view's failed, the path shows the file it would have taken away: a draft open
-		// there lands against that file, as one opened over it does (a change another machine makes after is a conflict).
-		// A move or removal the boundary kept (one waiting on another), or a kept new file or link that replaces it, still
-		// takes it away.
+		let draftUpdated = false;
 		for (const { node, draft } of this.#handles.values()) {
 			if (!draft?.took || this.#takesAway(draft.took.path)) continue;
 			const live = this.#live().get(draft.took.path);
 			if (!node.origin && live?.kind === "file" && live.version === draft.took.version)
 				node.origin = { path: draft.took.path, kind: "file", version: live.version, entry: live };
 			draft.took = undefined;
+			draftUpdated = true;
 		}
+		if (draftUpdated) this.#mutationSeq++;
 	}
 
-	/** After a git publish (git.ts): the view shows the live files again where `made` names the version it published,
-	 * unless the file changed or opened since. The new folders above them (an objects folder git made, `refs/heads` in a
-	 * new `repo.git`) show live again too once the core has them, all of them up to a folder the view shows live: one
-	 * left would hide what was published below it (nothing live shows in a new folder). What is still pending in them
-	 * (`refs/tags`, an object not published yet) stays, in the live folder. */
 	settlePaths(made: ReadonlyMap<string, string>): void {
 		for (const [path, version] of made) {
 			const node = this.#nodes.get(path);
@@ -1693,14 +1486,11 @@ export class PendingView {
 		}
 	}
 
-	/** Before a git lock is taken (git.ts): what the view holds of the files the lock guards goes, so git reads them as
-	 * the core has them. A file still open stays. */
 	drop(paths: readonly string[]): void {
 		for (const path of paths) {
 			const node = this.#nodes.get(path);
 			if (node?.kind === "gone" || (node?.kind === "file" && node.open === 0)) {
 				this.#unset(path);
-				// The live file a new one replaced shows again too, where it is spelled otherwise.
 				const replaced = node.kind === "file" ? node.replaces?.path : undefined;
 				if (replaced && replaced !== path && this.#nodes.get(replaced)?.kind === "gone") this.#unset(replaced);
 			}
@@ -1708,7 +1498,6 @@ export class PendingView {
 		}
 	}
 
-	/** Forgets everything (the view closed). Open handles stay valid but detached. */
 	clear(): void {
 		this.#nodes.clear();
 		this.#children.clear();
@@ -1734,5 +1523,6 @@ export class PendingView {
 		this.#removedFoldersByKey.clear();
 		this.#removedFilesByKey.clear();
 		this.#removedKeyDescendantCounts.clear();
+		this.#mutationSeq++;
 	}
 }

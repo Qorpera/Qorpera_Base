@@ -266,7 +266,6 @@ describe("git paths", () => {
 		const [ab, ab2, cd] = [object(171), object(371), object(205)];
 		const ref = { path: MAIN };
 		expect(gitBatches([ab, ab2, cd, ref], 5)).toEqual([[ab, ab2], [cd], [ref]]);
-		// 800 objects in 200 folders: the first 799 with `objects` and its 200 folders make 1000.
 		const units = Array.from({ length: 800 }, (_, i) => object(i));
 		const batches = gitBatches(units);
 		expect(batches.map((batch) => batch.length)).toEqual([799, 1]);
@@ -379,7 +378,6 @@ const MAIN_LOG = `${R}/logs/refs/heads/main`;
 const TOPIC = `${R}/refs/heads/topic`;
 const TOPIC_LOG = `${R}/logs/refs/heads/topic`;
 const OBJECT = `${R}/objects/ab/${"cdef01".padEnd(38, "0")}`;
-/** A second loose object, in a folder of its own. */
 const NAME_CD = "ef0123".padEnd(38, "0");
 const OBJECT_CD = `${R}/objects/cd/${NAME_CD}`;
 const LOG = "7a8b9c0d-1e2f-4a3b-8c4d-5e6f7a8b9c0d";
@@ -389,12 +387,8 @@ const receipt = (n: number): CoreReceipt => ({
 	grantId: v(61),
 	grantRevision: 1,
 });
-/** A read of `main` the machine logged, as its read log hands it over. */
 const readOfMain = (seq: number): ReadLogEntry => ({ seq, path: MAIN, version: v(101), authority: receipt(1) });
 
-/** A code area's git directory with two branches, two shell commands' views on it (two sessions, as the core opens
- * them), and the node's service. `coding`: the two are coding sessions' views on one coding machine (F3 5c), whose
- * executor sent `secrets` as its secret values (5j-5), or none yet. */
 async function repo(grants = companyGrants(), coding = false, secrets: SecretSet | null = noSecrets()) {
 	const root = await mkdtemp(join(tmpdir(), "qorpera-folder-git-"));
 	const core = new FakeCore();
@@ -440,8 +434,6 @@ async function repo(grants = companyGrants(), coding = false, secrets: SecretSet
 	return { core, service, open, openAs };
 }
 
-/** A small file, written as the folder program writes it: opened (exclusively, as git takes a lock), its one chunk,
- * closed. */
 async function write(view: ViewHandle, path: string, text: string | Buffer, exclusive = false): Promise<void> {
 	const { handle } = await view.open({ path, create: true, exclusive, truncate: true });
 	const data = typeof text === "string" ? Buffer.from(text) : text;
@@ -462,7 +454,6 @@ describe("the lock protocol in the folder service", () => {
 		const { core, open } = await repo();
 		const view = await open("first");
 		await write(view, OBJECT, "blob");
-		// Not an object but git's own index of them: no publish carries it (nor a boundary: it stays in this view).
 		await view.mkdir(`${R}/objects/info`);
 		await write(view, `${R}/objects/info/packs`, "P pack-1.pack\n");
 		await write(view, `${MAIN}.lock`, "3333\n", true);
@@ -506,7 +497,6 @@ describe("the lock protocol in the folder service", () => {
 	it("saves a publish's objects first when it would take more than the core's 1000 units", async () => {
 		const { core, open } = await repo();
 		const view = await open("first");
-		// 740 objects in 256 folders, with `objects`, the ref, its log and their folders: 1004 units in one change set.
 		for (let n = 0; n < 256; n++) {
 			const folder = n.toString(16).padStart(2, "0");
 			if (folder !== "ab") await view.mkdir(`${R}/objects/${folder}`);
@@ -680,7 +670,6 @@ describe("the lock protocol in the folder service", () => {
 		await host.unlink(`${R}/tXXXXXX`, undefined);
 		await write(host, `${R}/HEAD.lock`, "ref: refs/heads/main\n", true);
 		await host.rename({ from: `${R}/HEAD.lock`, to: `${R}/HEAD`, noReplace: false });
-		// A ref is still written only under its lock.
 		await refused(write(host, MAIN, "4444\n"), "NOT_PERMITTED");
 		await host.publish();
 		expect(core.entries.get(`${R}/HEAD`)?.fileSha256).toBe(hashOf("ref: refs/heads/main\n"));
@@ -701,15 +690,12 @@ describe("the lock protocol in the folder service", () => {
 		for (const folder of ["code/acme/fresh", fresh, `${fresh}/refs`, `${fresh}/refs/heads`, `${fresh}/refs/tags`])
 			await host.mkdir(folder);
 		await write(host, `${fresh}/HEAD`, "ref: refs/heads/main\n", true);
-		// The core makes only the folders below a git directory for a lease's change set (446300).
 		await write(host, `${fresh}/refs/heads/main.lock`, "5555\n", true);
 		await host.rename({ from: `${fresh}/refs/heads/main.lock`, to: `${fresh}/refs/heads/main`, noReplace: false });
 		expect(core.entries.get(fresh)?.kind).toBe("folder");
 		expect(core.entries.get(`${fresh}/HEAD`)?.fileSha256).toBe(hashOf("ref: refs/heads/main\n"));
 		expect(core.entries.get(`${fresh}/refs/heads/main`)?.fileSha256).toBe(hashOf("5555\n"));
 		expect(core.gitPublishes.map((publish) => publish.published)).toEqual([true]);
-		// The view shows the ref it published, in the folders the lease's change set made, beside its own empty
-		// `refs/tags` (leased: no boundary publishes it).
 		expect(await names(host, `${fresh}/refs`)).toEqual(["heads", "tags"]);
 		const listed = (await host.list(`${fresh}/refs/heads`, undefined)).entries.find((e) => e.name === "main");
 		expect(listed?.version).toBe(core.entries.get(`${fresh}/refs/heads/main`)?.version);
@@ -721,17 +707,14 @@ describe("the lock protocol in the folder service", () => {
 		const host = await openAs(CODE_HOST);
 		const packed = `${R}/packed-refs`;
 		const lines = "1111 refs/heads/main\n2222 refs/heads/topic\n";
-		// packed-refs.new is a file packed-refs' lease guards, in the code host's view too.
 		await refused(write(host, `${packed}.new`, lines, true), "NOT_PERMITTED");
 		await write(host, `${packed}.lock`, "", true);
 		await write(host, `${packed}.new`, lines, true);
-		// The rename is the publish, as a lock's onto its ref: it ends the lease, and the lock goes when git removes it.
 		await host.rename({ from: `${packed}.new`, to: packed, noReplace: false });
 		expect(core.entries.get(packed)?.fileSha256).toBe(hashOf(lines));
 		expect(core.entries.has(`${packed}.new`)).toBe(false);
 		expect(core.gitLeases.has(packed)).toBe(false);
 		await refused(write(host, `${packed}.new`, lines, true), "NOT_PERMITTED");
-		// The lock is git's until git removes it: another git's create of it fails as on a disk, and that git waits.
 		await refused(write(host, `${packed}.lock`, "", true), "EXISTS");
 		await host.unlink(`${packed}.lock`, undefined);
 		expect(await names(host, R)).not.toContain("packed-refs.lock");
@@ -744,7 +727,6 @@ describe("the lock protocol in the folder service", () => {
 			[`write ${packed}`],
 			[`delete ${MAIN}`],
 		]);
-		// A packed-refs that changed since the lease found it fails the rename, so git stops before it prunes a ref.
 		await write(host, `${packed}.lock`, "", true);
 		await write(host, `${packed}.new`, "2222 refs/heads/topic\n", true);
 		const live = core.entries.get(packed)!;
@@ -762,7 +744,6 @@ describe("the lock protocol in the folder service", () => {
 		core.openView(CODE_HOST.viewId, CODE_HOST.pass, { kind: "code_host", machineId: null });
 		const host = await openAs(CODE_HOST);
 		expect(await names(host, `${R}/refs/heads`)).toEqual(["main", "topic"]);
-		// Another session deleted the loose topic (`git branch -D`); the view has not read the feed since.
 		core.remove(TOPIC);
 		core.remove(TOPIC_LOG);
 		await write(host, `${R}/packed-refs.lock`, "", true);
@@ -1124,7 +1105,6 @@ describe("the lock protocol in the folder service", () => {
 			core.releases
 				.filter((r) => r.viewId === SESSIONS.second.viewId)
 				.flatMap((r) => r.reads.map((read) => read.path));
-		// The other view's reads the core had when each git change reached it (a ref's update, a lease's release with units).
 		const atPublish: string[][] = [];
 		const publish = core.gitPublish.bind(core);
 		core.gitPublish = async (...args) => {
@@ -1136,7 +1116,6 @@ describe("the lock protocol in the folder service", () => {
 			if (args[3] !== null) atPublish.push(otherReads());
 			return release(...args);
 		};
-		// git on the machine read a branch's log through the other view.
 		await other.read({ path: MAIN_LOG, version: v(102), offset: 0, length: 10 });
 		await write(view, `${MAIN}.lock`, "3333\n", true);
 		expect(otherReads()).toEqual([]);
@@ -1156,7 +1135,6 @@ describe("the lock protocol in the folder service", () => {
 		const view = await open("first");
 		const other = await open("second");
 		await other.read({ path: MAIN_LOG, version: v(102), offset: 0, length: 10 });
-		// The branch's log is no longer readable: the read the machine made of it through the other view is refused.
 		core.hidden = (path) => path === MAIN_LOG;
 		await write(view, `${MAIN}.lock`, "3333\n", true);
 		await refused(view.rename({ from: `${MAIN}.lock`, to: MAIN, noReplace: false }), "DENIED");
@@ -1181,12 +1159,10 @@ describe("the lock protocol in the folder service", () => {
 		expect(core.entries.has(TOPIC)).toBe(true);
 		expect(core.entries.has(TOPIC_LOG)).toBe(true);
 		expect(core.gitLeases.has(TOPIC)).toBe(true);
-		// A lock git gives up publishes nothing, so its lease goes.
 		await write(view, `${R}/refs/heads/other.lock`, "", true);
 		expect(core.gitLeases.has(`${R}/refs/heads/other`)).toBe(true);
 		await view.unlink(`${R}/refs/heads/other.lock`, undefined);
 		expect(core.gitLeases.has(`${R}/refs/heads/other`)).toBe(false);
-		// Once they are in, git's retries publish each.
 		service.secrets(CODING_MACHINE_ID, noSecrets());
 		await view.rename({ from: `${MAIN}.lock`, to: MAIN, noReplace: false });
 		await view.unlink(`${TOPIC}.lock`, undefined);
@@ -1268,7 +1244,6 @@ describe("the lock protocol in the folder service", () => {
 		await write(view, `${TOPIC}.lock`, "", true);
 		await view.unlink(TOPIC, undefined);
 		await view.unlink(TOPIC_LOG, undefined);
-		// The core dropped the view's leases meanwhile.
 		core.gitLeases.clear();
 		await refused(view.unlink(`${TOPIC}.lock`, undefined), "BUSY");
 		expect(core.entries.has(TOPIC)).toBe(true);
@@ -1334,5 +1309,25 @@ describe("the lock protocol in the folder service", () => {
 		await service.settled();
 		const mainEntry = (await second.list(`${R}/refs/heads`, undefined)).entries.find((e) => e.name === "main");
 		expect(mainEntry?.version).toBe(core.entries.get(MAIN)?.version);
+	});
+
+	it("enforces git guard in setExecutable and rejects git-refused rmdir while allowing empty ref folder cleanup", async () => {
+		const { core, open } = await repo();
+		const tmp = await mkdtemp(join(tmpdir(), "qorpera-folder-git-exec-"));
+		cleanups.push(() => rm(tmp, { recursive: true, force: true }));
+		const hookFile = await storeFile(tmp, `${R}/hooks/pre-commit`, "#!/bin/sh\n", 301);
+		core.seed([
+			...core.entries.values(),
+			folder(`${R}/hooks`),
+			folder(`${R}/hooks/empty`),
+			hookFile,
+			folder(`${R}/refs/heads/feature`),
+		]);
+		const view = await open("first");
+		await refused(view.setExecutable(`${R}/hooks/pre-commit`, true, undefined), "NOT_PERMITTED");
+		await refused(view.setExecutable(MAIN, true, undefined), "NOT_PERMITTED");
+		await refused(view.rmdir(`${R}/hooks/empty`, undefined), "NOT_PERMITTED");
+		await view.rmdir(`${R}/refs/heads/feature`, undefined);
+		expect(await names(view, `${R}/refs/heads`)).not.toContain("feature");
 	});
 });

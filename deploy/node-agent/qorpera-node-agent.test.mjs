@@ -1096,3 +1096,45 @@ test("quiet blocks transitional LXD states, bounds --wait sleep, rollback clears
 		await node.close();
 	}
 });
+
+test("automatic rollback never restarts a healthy completed role without isQuiet when a later role fails before restart", async () => {
+	const nodeLxd = await nodeFixture();
+	try {
+		await adopted(nodeLxd);
+		await staged(nodeLxd, 1, { provider: "p1", orchestrator: "o1" });
+		let checks = 0;
+		nodeLxd.agent.ports.instances = async () => {
+			checks++;
+			if (checks === 3) throw new Error("LXD request timed out");
+			return [];
+		};
+		await assert.rejects(nodeLxd.agent.apply(1), /APPLY_FAILED_NO_AUTOMATIC_ROLLBACK LXD request timed out/);
+		assert.deepEqual(nodeLxd.state.restarts, [UNITS.provider]);
+		assert.equal(await nodeLxd.link("roles/provider"), "../releases/1");
+		const receipt = await lastRecord(nodeLxd, /-apply-receipt-r1-/);
+		assert.equal(receipt.rolledBack, false);
+		assert.deepEqual(receipt.onNew, ["provider"]);
+	} finally {
+		await nodeLxd.close();
+	}
+
+	const nodePoint = await nodeFixture();
+	try {
+		await adopted(nodePoint);
+		await staged(nodePoint, 1, { provider: "p1", orchestrator: "o1" });
+		const origPoint = nodePoint.agent.point.bind(nodePoint.agent);
+		nodePoint.agent.point = async (link, revision) => {
+			if (link === "roles/orchestrator" && revision === 1) throw new Error("ENOSPC");
+			return origPoint(link, revision);
+		};
+		nodePoint.state.runningAfterChecks = { after: 3, names: [`qorpera-${"e".repeat(32)}`] };
+		await assert.rejects(nodePoint.agent.apply(1), /APPLY_ROLLED_BACK_PARTLY provider ENOSPC/);
+		assert.deepEqual(nodePoint.state.restarts, [UNITS.provider]);
+		assert.equal(await nodePoint.link("roles/provider"), "../releases/1");
+		const receipt = await lastRecord(nodePoint, /-apply-receipt-r1-/);
+		assert.equal(receipt.state, "rolled-back-partly");
+		assert.deepEqual(receipt.stillOnNew, ["provider"]);
+	} finally {
+		await nodePoint.close();
+	}
+});

@@ -318,6 +318,93 @@ test("gateway-main wires all four external doors from env and secret files witho
 	}
 });
 
+test("gateway-main emits canonical run-door and external-door startup logs in cluster mode", async () => {
+	const temporary = await mkdtemp(join(tmpdir(), "qorpera-gateway-main-cluster-"));
+	let child = null;
+	try {
+		const loginsDir = join(temporary, "logins");
+		mkdirSync(loginsDir, { recursive: true });
+		for (const name of ["admin", "keeper", "watch"]) writeFileSync(join(loginsDir, name), "pass-secret\n");
+		writeFileSync(join(loginsDir, "folder-key"), `${"cd".repeat(32)}\n`);
+		const adminTok = randomBytes(32).toString("base64url");
+		writeFileSync(join(temporary, "admin.tok"), `${adminTok}\n`);
+		const freePort = await new Promise((resolve, reject) => {
+			const s = net.createServer();
+			s.on("error", reject);
+			s.listen(0, "127.0.0.1", () => {
+				const p = s.address().port;
+				s.close(() => resolve(p));
+			});
+		});
+		child = spawn(process.execPath, [join(kit, "gateway-main.mjs")], {
+			stdio: ["ignore", "pipe", "pipe"],
+			env: {
+				PATH: process.env.PATH,
+				DATA_STORE_HOST: "127.0.0.1",
+				DATA_STORE_PORT: "1",
+				DATA_LOGINS: loginsDir,
+				DATA_PLATFORM_URL: "http://127.0.0.1:1",
+				DATA_PLATFORM_KEY: "test-key",
+				DATA_LISTEN: `127.0.0.1:${freePort}`,
+				DATA_WORKERS: "2",
+				DATA_ADMIN_TOKEN_FILE: join(temporary, "admin.tok"),
+			},
+		});
+		let stdout = "";
+		let stderr = "";
+		child.stdout.on("data", (chunk) => {
+			stdout += chunk;
+		});
+		child.stderr.on("data", (chunk) => {
+			stderr += chunk;
+		});
+		for (let i = 0; i < 120 && !stdout.includes("external doors enabled:"); i++) await new Promise((r) => setTimeout(r, 50));
+		assert.match(stdout, /^data gateway: primary started 2 workers /m, `${stdout}\n${stderr}`);
+		assert.match(stdout, /^data gateway: no run door$/m, `${stdout}\n${stderr}`);
+		assert.match(stdout, /^data gateway: external doors enabled: direct-login$/m, `${stdout}\n${stderr}`);
+	} finally {
+		if (child && child.exitCode === null) {
+			const exited = new Promise((resolve) => child.once("exit", resolve));
+			child.kill("SIGTERM");
+			await Promise.race([exited, new Promise((r) => setTimeout(r, 5_000))]);
+		}
+		await rm(temporary, { recursive: true, force: true });
+	}
+});
+
+test("list_base_backups ignores non-timestamp 2*Z folders and sorts strictly chronologically", async () => {
+	const temporary = await mkdtemp(join(tmpdir(), "qorpera-base-backup-list-"));
+	try {
+		const binDir = join(temporary, "bin");
+		const backupDir = join(temporary, "nas folder", "base");
+		mkdirSync(binDir, { recursive: true });
+		mkdirSync(join(backupDir, "20261110T010203Z"), { recursive: true });
+		mkdirSync(join(backupDir, "20261112T040506Z"), { recursive: true });
+		mkdirSync(join(backupDir, "2099-stray-dirZ"), { recursive: true });
+		mkdirSync(join(backupDir, "20261113T000000Z.partial"), { recursive: true });
+		writeFileSync(join(binDir, "id"), "#!/bin/sh\necho 0\n", { mode: 0o755 });
+		const out = execFileSync(
+			"bash",
+			["-c", `. "$1/lib.sh"; list_base_backups "$2"`, "bash", kit, backupDir],
+			{
+				env: {
+					PATH: `${binDir}:${process.env.PATH}`,
+					COMPOSE_PROJECT_NAME: "list-test",
+					DATA_LOCAL: join(temporary, "local"),
+					DATA_BACKUP: join(temporary, "nas folder"),
+				},
+				encoding: "utf8",
+			},
+		)
+			.trim()
+			.split("\n")
+			.filter(Boolean);
+		assert.deepEqual(out, ["20261110T010203Z", "20261112T040506Z"]);
+	} finally {
+		await rm(temporary, { recursive: true, force: true });
+	}
+});
+
 test("archive-wal.sh and restore-wal.sh verify copies and leave no temp remnants on errors", async () => {
 	const temporary = await mkdtemp(join(tmpdir(), "qorpera-company-data-wal-test-"));
 	try {

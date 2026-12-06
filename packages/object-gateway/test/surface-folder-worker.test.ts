@@ -2463,4 +2463,174 @@ describe("SurfaceFolderWorker", () => {
 		});
 		expect(hOverlap.readText("identity/guide.md")).toBe("line 1\nline 2\nline 3\nline 4\nline 5 concurrent\n");
 	});
+
+	it("fails fast on attempt-0 423/55000 completion rejections and aborts hung pre-commit snapshot RPCs on jobTimeoutMs", async () => {
+		const h423 = createHarness({ "brand/voice.md": "Old." });
+		const job423 = randomUUID();
+		const change423 = randomUUID();
+		h423.setCompleteMergeAttemptErrors([new ObjectDependencyError(423), new ObjectDependencyError(423)]);
+		h423.setPendingClaim({
+			merges: [
+				{
+					jobId: job423,
+					kind: "land_change",
+					surfaceId: h423.surfaceId,
+					profileId: h423.profileId,
+					environmentId: h423.environmentId,
+					leaseToken: randomUUID(),
+					folderRoot: "brand",
+					payload: { changeIds: [change423] },
+					preMergeSnapshot: null,
+					approvedChanges: [
+						{
+							changeId: change423,
+							kind: "folder_patch",
+							title: "Update",
+							summary: "Update",
+							affectedPaths: ["voice.md"],
+							patchManifest: [{ op: "write_text", path: "voice.md", content: "New." }],
+						},
+					],
+				},
+			],
+		});
+		expect(await h423.worker.processDue(8)).toBe(1);
+		expect(h423.completedMerges).toHaveLength(0);
+		expect(h423.events.some((ev) => ev.kind === "surface_folder_merge_completion_failed")).toBe(true);
+		expect(h423.events.some((ev) => ev.kind === "surface_folder_merge_completion_unconfirmed")).toBe(false);
+
+		const h55000 = createHarness({ "brand/voice.md": "Old." });
+		const job55000 = randomUUID();
+		const change55000 = randomUUID();
+		const notRunning = Object.assign(new Error("Surface job is not running"), { code: "55000" });
+		h55000.setCompleteMergeAttemptErrors([notRunning, notRunning]);
+		h55000.setPendingClaim({
+			merges: [
+				{
+					jobId: job55000,
+					kind: "land_change",
+					surfaceId: h55000.surfaceId,
+					profileId: h55000.profileId,
+					environmentId: h55000.environmentId,
+					leaseToken: randomUUID(),
+					folderRoot: "brand",
+					payload: { changeIds: [change55000] },
+					preMergeSnapshot: null,
+					approvedChanges: [
+						{
+							changeId: change55000,
+							kind: "folder_patch",
+							title: "Update",
+							summary: "Update",
+							affectedPaths: ["voice.md"],
+							patchManifest: [{ op: "write_text", path: "voice.md", content: "New." }],
+						},
+					],
+				},
+			],
+		});
+		expect(await h55000.worker.processDue(8)).toBe(1);
+		expect(h55000.events.some((ev) => ev.kind === "surface_folder_merge_completion_failed")).toBe(true);
+		expect(h55000.events.some((ev) => ev.kind === "surface_folder_merge_landed")).toBe(false);
+
+		let publishCalls = 0;
+		const publishFailed: Record<string, unknown>[] = [];
+		const publishWorker = new SurfaceFolderWorker({
+			authority: {
+				async publisher(method, args) {
+					if (method === "qorpera_surface_claim_pending_jobs_for_lane") {
+						return {
+							merges: [],
+							publishes: [
+								{
+									jobId: randomUUID(),
+									surfaceId: randomUUID(),
+									profileId: randomUUID(),
+									environmentId: randomUUID(),
+									leaseToken: randomUUID(),
+								},
+							],
+						};
+					}
+					if (method === "qorpera_surface_complete_publish") {
+						if (args.p_status === "published") {
+							publishCalls++;
+							throw new ObjectDependencyError(403);
+						}
+						publishFailed.push(args);
+						return { ok: true };
+					}
+					return { renewed: true };
+				},
+			},
+			store: { get: async () => new Uint8Array() },
+			replication: { uploadWithAuthority: async () => "stored" },
+			completionRetryDelaysMs: [500, 500, 500],
+		});
+		const pubStarted = Date.now();
+		expect(await publishWorker.processDue(8)).toBe(1);
+		expect(publishCalls).toBe(1);
+		expect(publishFailed).toHaveLength(1);
+		expect(Date.now() - pubStarted).toBeLessThan(400);
+
+		let loadAborted = false;
+		const snapWorker = new SurfaceFolderWorker({
+			authority: {
+				async publisher(method, _args, signal) {
+					if (method === "qorpera_surface_claim_pending_jobs_for_lane") {
+						return {
+							merges: [
+								{
+									jobId: randomUUID(),
+									kind: "land_change",
+									surfaceId: randomUUID(),
+									profileId: randomUUID(),
+									environmentId: randomUUID(),
+									leaseToken: randomUUID(),
+									folderRoot: "brand",
+									payload: { changeIds: [randomUUID()] },
+									preMergeSnapshot: null,
+									approvedChanges: [
+										{
+											changeId: randomUUID(),
+											kind: "folder_patch",
+											title: "Hung snapshot",
+											summary: "Hung snapshot",
+											affectedPaths: ["voice.md"],
+											patchManifest: [{ op: "write_text", path: "voice.md", content: "New." }],
+										},
+									],
+								},
+							],
+							publishes: [],
+						};
+					}
+					if (method === "qorpera_surface_load_folder_snapshot") {
+						return await new Promise((_resolve, reject) => {
+							signal.addEventListener(
+								"abort",
+								() => {
+									loadAborted = true;
+									reject(signal.reason ?? new Error("aborted"));
+								},
+								{ once: true },
+							);
+						});
+					}
+					if (method === "qorpera_folder_read") {
+						return { schema: "qorpera.folder-read/v1", asOfSeq: 1, found: false, entry: null };
+					}
+					return { ok: true };
+				},
+			},
+			store: { get: async () => new Uint8Array() },
+			replication: { uploadWithAuthority: async () => "stored" },
+			jobTimeoutMs: 60,
+			completionRetryDelaysMs: [500],
+		});
+		const snapStart = Date.now();
+		expect(await snapWorker.processDue(8)).toBe(1);
+		expect(loadAborted).toBe(true);
+		expect(Date.now() - snapStart).toBeLessThan(1_000);
+	});
 });

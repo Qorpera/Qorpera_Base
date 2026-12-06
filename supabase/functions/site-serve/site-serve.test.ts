@@ -15,7 +15,6 @@ import {
 	HOST_COOKIE,
 	HOST_PAGE_SECURITY_POLICY,
 	handleSiteServe,
-	INSPECTOR_PATH,
 	isSitePath,
 	language,
 	MAX_FILE_BYTES,
@@ -3381,81 +3380,70 @@ describe("site-serve: a page view's count", () => {
 });
 
 
-describe("site-serve: isolated preview origins (--p<id>) and Point-to-Change inspector", () => {
-	const PREVIEW = "look-shop--pab12cd34.qorpera.com";
-	const MEMBER_PASS = "A".repeat(43);
-
-	it("parses valid --p<8chars> preview hosts and rejects malformed preview suffixes", () => {
-		assert.deepEqual(siteHost(PREVIEW), {
-			host: PREVIEW,
-			slug: "look-shop",
-			scope: "preview",
-			previewId: "ab12cd34",
+describe("site-serve: EF-01 qorpera.site redirects, dead preview removal, and single-roundtrip Range fallback", () => {
+	it("allows both qorpera.com and qorpera.site in parseOldHostAnswer and redirects with 308/303", async () => {
+		const nativeUrl = "https://look-shop.qorpera.site/";
+		assert.deepEqual(parseOldHostAnswer({ state: "moved", url: nativeUrl }, "look-shop"), {
+			state: "moved",
+			url: nativeUrl,
 		});
-		assert.equal(siteHost("look-shop--p123.qorpera.com"), null);
-		assert.equal(siteHost("look-shop--pab12cd345.qorpera.com"), null);
-		assert.equal(siteHost("look-shop--preview.qorpera.com"), null);
+		const movedGet = await serve(
+			request("/look-shop/about.html?ref=1"),
+			store(undefined, undefined, { serveHost: { state: "moved", url: nativeUrl } }).store,
+		);
+		assert.equal(movedGet.status, 308);
+		assert.equal(movedGet.headers.get("location"), "https://look-shop.qorpera.site/about.html?ref=1");
+
+		const movedPost = await serve(
+			post("look-shop", "password=secret"),
+			store(undefined, undefined, { serveHost: { state: "moved", url: nativeUrl } }).store,
+		);
+		assert.equal(movedPost.status, 303);
+		assert.equal(movedPost.headers.get("location"), nativeUrl);
 	});
 
-	it("serves preview HTML framed by webOrigins with inspector tag, skips view counting, and keeps live HTML untouched", async () => {
-		const previewStore = store({}, {}, { serveHost: hostFile(HTML, { scope: "preview" }) });
-		const previewRes = await handleSiteServe(
-			hostRequest(PREVIEW, "/", { headers: { cookie: `${HOST_COOKIE}=${TOKEN}`, "sec-fetch-dest": "iframe", "sec-fetch-mode": "navigate", "sec-fetch-site": "same-site" } }),
-			{ origin: ORIGIN, store: previewStore.store },
-		);
-		assert.equal(previewRes.status, 200);
-		assert.equal(previewRes.headers.get("content-security-policy"), "frame-ancestors 'self' https://app.qorpera.com");
-		assert.equal(previewRes.headers.get("etag"), null);
-		const previewBody = await previewRes.text();
-		assert.ok(previewBody.includes(`<script src="${INSPECTOR_PATH}" defer></script>`));
-		assert.equal(previewStore.calls.countView.length, 0);
-
-		const inspectorRes = await handleSiteServe(hostRequest(PREVIEW, INSPECTOR_PATH), {
-			origin: ORIGIN,
-			store: previewStore.store,
-		});
-		assert.equal(inspectorRes.status, 200);
-		assert.equal(inspectorRes.headers.get("content-type"), "text/javascript; charset=utf-8");
-		const inspectorBody = await inspectorRes.text();
-		assert.ok(inspectorBody.includes("qorpera-inspector-pick"));
-		assert.ok(inspectorBody.includes("qorpera:identity-tokens-css"));
-
+	it("rejects removed --p<8chars> preview hosts and returns 404 for /__qorpera/inspector.js", async () => {
+		for (const host of [
+			"look-shop--pab12cd34.qorpera.com",
+			"look-shop--p123.qorpera.com",
+			"look-shop--pab12cd345.qorpera.com",
+			"look-shop--preview.qorpera.com",
+		]) {
+			assert.equal(siteHost(host), null, host);
+		}
 		const liveStore = store({}, {}, { serveHost: hostFile(HTML, { scope: "site" }) });
-		const liveRes = await handleSiteServe(
-			hostRequest(OWN, "/", { headers: { cookie: `${HOST_COOKIE}=${TOKEN}` } }),
-			{ origin: ORIGIN, store: liveStore.store },
-		);
-		assert.equal(liveRes.status, 200);
-		assert.equal(await liveRes.text(), HTML);
-
-		const liveInspectorRes = await handleSiteServe(hostRequest(OWN, INSPECTOR_PATH), {
+		const inspectorOnLive = await handleSiteServe(hostRequest(OWN, "/__qorpera/inspector.js"), {
 			origin: ORIGIN,
 			store: liveStore.store,
 		});
-		assert.equal(liveInspectorRes.status, 404);
-	});
-
-	it("accepts member pass on preview host for isolated cookie jar and refuses password unlock", async () => {
-		const previewStore = store(
-			{},
-			{},
+		assert.equal(inspectorOnLive.status, 404);
+		const inspectorOnDeadPreview = await handleSiteServe(
+			hostRequest("look-shop--pab12cd34.qorpera.com", "/__qorpera/inspector.js"),
 			{
-				memberPass: { state: "open", token: NEW_TOKEN, maxAge: 3600 },
+				origin: ORIGIN,
+				store: liveStore.store,
 			},
 		);
-		const passRes = await handleSiteServe(
-			memberOn(PREVIEW, `pass=${MEMBER_PASS}&path=/preorder`, { origin: "https://app.qorpera.com" }),
-			{ origin: ORIGIN, store: previewStore.store },
-		);
-		assert.equal(passRes.status, 303);
-		assert.equal(passRes.headers.get("location"), "/preorder");
-		assert.ok((passRes.headers.get("set-cookie") ?? "").includes(`${HOST_COOKIE}=${NEW_TOKEN}`));
+		assert.equal(inspectorOnDeadPreview.status, 404);
+	});
 
-		const unlockRes = await handleSiteServe(unlockOn(PREVIEW, "password=secret&next=/"), {
-			origin: ORIGIN,
-			store: previewStore.store,
-		});
-		assert.equal(unlockRes.status, 401);
-		assert.equal(previewStore.calls.unlockHost.length, 0);
+	it("reuses full file fetched via Range: bytes=0- without a duplicate DB call on fallback", async () => {
+		const nextStore = store(undefined, undefined, { serveHost: hostFile(HTML, { scope: "next" }) });
+		const nextRes = await serve(
+			hostRequest(NEXT, "/", { headers: { ...WITH_SESSION, range: "bytes=0-" } }),
+			nextStore.store,
+		);
+		assert.equal(nextRes.status, 200);
+		assert.equal(await nextRes.text(), HTML + nextBar("en"));
+		assert.equal(nextStore.calls.serveHost.length, 1);
+
+		const oldStore = store(file("0123456789", { path: "v.mp4", contentType: "video/mp4" }));
+		const staleRes = await serve(
+			request(`/shop/~${TOKEN}/v.mp4`, { headers: { range: "bytes=0-", "if-range": '"old"' } }),
+			oldStore.store,
+		);
+		assert.equal(staleRes.status, 200);
+		assert.equal(await staleRes.text(), "0123456789");
+		assert.equal(oldStore.calls.serve.length, 1);
 	});
 });

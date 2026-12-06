@@ -45,14 +45,25 @@ class WakeWebSocket {
 	static connect(
 		url: URL,
 		handlers: WakeSocketHandlers,
-		options: { readonly timeoutMs?: number; readonly ca?: string } = {},
+		options: { readonly timeoutMs?: number; readonly ca?: string; readonly signal?: AbortSignal } = {},
 	): Promise<WakeWebSocket> {
 		if (url.protocol !== "wss:" && url.protocol !== "ws:") {
 			return Promise.reject(new Error("WebSocket URL must use ws: or wss:"));
 		}
+		if (options.signal?.aborted) {
+			return Promise.reject(new Error("WebSocket handshake aborted"));
+		}
 		const secure = url.protocol === "wss:";
 		const key = randomBytes(16).toString("base64");
 		return new Promise((resolve, reject) => {
+			let settled = false;
+			const signal = options.signal;
+			const finish = (fn: () => void): void => {
+				if (settled) return;
+				settled = true;
+				if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+				fn();
+			};
 			const request = (secure ? httpsRequest : httpRequest)({
 				protocol: secure ? "https:" : "http:",
 				hostname: url.hostname,
@@ -68,29 +79,47 @@ class WakeWebSocket {
 				timeout: options.timeoutMs ?? 10_000,
 				...(secure && options.ca !== undefined ? { ca: options.ca } : {}),
 			});
+			const onAbort = (): void => {
+				request.destroy(new Error("WebSocket handshake aborted"));
+				finish(() => reject(new Error("WebSocket handshake aborted")));
+			};
+			if (signal) signal.addEventListener("abort", onAbort, { once: true });
 			request.once("upgrade", (response, socket: Socket, head: Buffer) => {
 				const accept = createHash("sha1").update(`${key}${ACCEPT_GUID}`).digest("base64");
 				if (
+					signal?.aborted ||
 					response.statusCode !== 101 ||
 					String(response.headers.upgrade ?? "").toLowerCase() !== "websocket" ||
 					response.headers["sec-websocket-accept"] !== accept
 				) {
 					socket.destroy();
-					reject(new Error("WebSocket handshake was refused"));
+					finish(() =>
+						reject(
+							new Error(signal?.aborted ? "WebSocket handshake aborted" : "WebSocket handshake was refused"),
+						),
+					);
 					return;
 				}
+				socket.pause();
 				const connection = new WakeWebSocket(socket, handlers);
-				if (head.byteLength > 0) connection.#receive(head);
-				resolve(connection);
+				finish(() => resolve(connection));
+				// WHY: Defer piggybacked 101 head frames so caller assigns this.#socket before message/close callbacks fire.
+				queueMicrotask(() => connection.#start(head));
 			});
 			request.once("response", (response) => {
 				response.resume();
-				reject(new Error(`WebSocket handshake was refused (${response.statusCode ?? 0})`));
+				finish(() => reject(new Error(`WebSocket handshake was refused (${response.statusCode ?? 0})`)));
 			});
 			request.once("timeout", () => request.destroy(new Error("WebSocket handshake timed out")));
-			request.once("error", reject);
+			request.once("error", (error) => finish(() => reject(error)));
 			request.end();
 		});
+	}
+
+	#start(head: Buffer): void {
+		if (this.#closed) return;
+		if (head.byteLength > 0) this.#receive(head);
+		if (!this.#closed) this.#socket.resume();
 	}
 
 	get closed(): boolean {
@@ -185,8 +214,16 @@ class WakeWebSocket {
 					this.#end("WebSocket closed by server");
 					return;
 				}
-				if (opcode === 0x9) this.#write(0xa, payload);
-				else if (opcode !== 0xa) {
+				if (opcode === 0x9) {
+					if (!this.#closing && !this.#closed && !this.#socket.destroyed) {
+						try {
+							this.#write(0xa, payload);
+						} catch {
+							this.#fail("WebSocket pong write failed");
+							return;
+						}
+					}
+				} else if (opcode !== 0xa) {
 					this.#fail("WebSocket opcode is unknown");
 					return;
 				}
@@ -269,8 +306,11 @@ export class RealtimeTopicSubscriber {
 	readonly #reconnectMaximumMs: number;
 	readonly #topics = new Map<string, Set<(event: RealtimeBroadcastEvent | null) => void>>();
 	readonly #joinRefs = new Map<string, string>();
+	readonly #joinTimers = new Map<string, ReturnType<typeof setTimeout>>();
+	readonly #joinAttempts = new Map<string, number>();
 	readonly #joined = new Set<string>();
 	#socket: WakeWebSocket | undefined;
+	#connectAbort: AbortController | undefined;
 	#connecting = false;
 	#stopped = false;
 	#heartbeatRef: string | undefined;
@@ -301,6 +341,10 @@ export class RealtimeTopicSubscriber {
 		this.#reconnectMaximumMs = options.reconnectMaximumMs ?? 30_000;
 	}
 
+	isJoined(topic: string): boolean {
+		return this.#joined.has(topic);
+	}
+
 	subscribe(topic: string, listener: (event: RealtimeBroadcastEvent | null) => void): () => void {
 		if (this.#stopped) return () => undefined;
 		let listeners = this.#topics.get(topic);
@@ -325,6 +369,8 @@ export class RealtimeTopicSubscriber {
 				this.#topics.delete(topic);
 				this.#joined.delete(topic);
 				this.#joinRefs.delete(topic);
+				this.#joinAttempts.delete(topic);
+				this.#clearJoinTimer(topic);
 				if (this.#socket && !this.#socket.closed) this.#leave(topic);
 				if (this.#topics.size === 0) this.#disconnect();
 			}
@@ -340,6 +386,11 @@ export class RealtimeTopicSubscriber {
 	#disconnect(): void {
 		if (this.#timer) clearTimeout(this.#timer);
 		this.#timer = undefined;
+		for (const timer of this.#joinTimers.values()) clearTimeout(timer);
+		this.#joinTimers.clear();
+		this.#joinAttempts.clear();
+		this.#connectAbort?.abort();
+		this.#connectAbort = undefined;
 		this.#heartbeatRef = undefined;
 		this.#joined.clear();
 		this.#joinRefs.clear();
@@ -351,6 +402,8 @@ export class RealtimeTopicSubscriber {
 	async #connect(): Promise<void> {
 		if (this.#stopped || this.#connecting || this.#topics.size === 0) return;
 		this.#connecting = true;
+		const connectAbort = new AbortController();
+		this.#connectAbort = connectAbort;
 		let socket: WakeWebSocket | undefined;
 		try {
 			socket = await WakeWebSocket.connect(
@@ -363,13 +416,19 @@ export class RealtimeTopicSubscriber {
 						if (socket && socket === this.#socket) this.#drop();
 					},
 				},
-				{ timeoutMs: this.#connectTimeoutMs, ...(this.#ca !== undefined ? { ca: this.#ca } : {}) },
+				{
+					timeoutMs: this.#connectTimeoutMs,
+					signal: connectAbort.signal,
+					...(this.#ca !== undefined ? { ca: this.#ca } : {}),
+				},
 			);
 		} catch {
+			if (this.#connectAbort === connectAbort) this.#connectAbort = undefined;
 			this.#connecting = false;
 			if (!this.#stopped && this.#topics.size > 0) this.#retry();
 			return;
 		}
+		if (this.#connectAbort === connectAbort) this.#connectAbort = undefined;
 		this.#connecting = false;
 		if (this.#stopped || this.#topics.size === 0 || socket.closed) {
 			socket.close();
@@ -383,8 +442,13 @@ export class RealtimeTopicSubscriber {
 	}
 
 	#join(topic: string): void {
+		this.#clearJoinTimer(topic);
 		const joinRef = this.#nextRef();
 		this.#joinRefs.set(topic, joinRef);
+		this.#setJoinTimer(topic, this.#connectTimeoutMs, () => {
+			if (this.#joinRefs.get(topic) !== joinRef || this.#joined.has(topic)) return;
+			this.#drop();
+		});
 		this.#send({
 			topic: `realtime:${topic}`,
 			event: "phx_join",
@@ -435,14 +499,20 @@ export class RealtimeTopicSubscriber {
 		const listeners = this.#topics.get(topic);
 		if (!listeners) return;
 		if (frame.event === "phx_reply" && frame.ref === this.#joinRefs.get(topic)) {
+			this.#clearJoinTimer(topic);
 			const status =
 				frame.payload && typeof frame.payload === "object" && !Array.isArray(frame.payload)
 					? (frame.payload as { status?: unknown }).status
 					: undefined;
 			if (status === "ok") {
 				this.#attempt = 0;
+				this.#joinAttempts.delete(topic);
 				this.#joined.add(topic);
 				this.#notify(listeners, null);
+			} else {
+				this.#joined.delete(topic);
+				this.#joinRefs.delete(topic);
+				this.#scheduleRejoin(topic);
 			}
 			return;
 		}
@@ -501,6 +571,36 @@ export class RealtimeTopicSubscriber {
 			this.#socket?.send(JSON.stringify(message));
 		} catch {
 			this.#drop();
+		}
+	}
+
+	#scheduleRejoin(topic: string): void {
+		if (this.#stopped || !this.#topics.has(topic) || !this.#socket || this.#socket.closed) return;
+		const attempt = this.#joinAttempts.get(topic) ?? 0;
+		const delay = Math.min(this.#reconnectMaximumMs, this.#reconnectInitialMs * 2 ** Math.min(attempt, 10));
+		this.#joinAttempts.set(topic, attempt + 1);
+		this.#setJoinTimer(topic, delay, () => {
+			if (!this.#stopped && this.#topics.has(topic) && this.#socket && !this.#socket.closed) {
+				this.#join(topic);
+			}
+		});
+	}
+
+	#setJoinTimer(topic: string, ms: number, run: () => void): void {
+		this.#clearJoinTimer(topic);
+		const timer = setTimeout(() => {
+			if (this.#joinTimers.get(topic) === timer) this.#joinTimers.delete(topic);
+			run();
+		}, ms);
+		timer.unref();
+		this.#joinTimers.set(topic, timer);
+	}
+
+	#clearJoinTimer(topic: string): void {
+		const timer = this.#joinTimers.get(topic);
+		if (timer) {
+			clearTimeout(timer);
+			this.#joinTimers.delete(topic);
 		}
 	}
 

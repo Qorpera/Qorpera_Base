@@ -1,43 +1,21 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
-import { join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 import { build } from "esbuild";
 import { chromium } from "playwright-core";
+import {
+	listenLoopback,
+	loadHeadersMatcher,
+	REPOSITORY_ROOT,
+	requireTestBrowser,
+	WEB_ROOT,
+} from "./lib/web-browser-harness.mjs";
 
-const executablePath = process.env.QORPERA_WEB_TEST_BROWSER;
-if (!executablePath) throw new Error("Set QORPERA_WEB_TEST_BROWSER to an existing Chromium executable");
-const repository = resolve(fileURLToPath(new URL("..", import.meta.url)));
-const web = join(repository, "packages/web");
-
-const rules = [];
-for (const line of (await readFile(join(web, "public/_headers"), "utf8")).split("\n").map((text) => text.trim())) {
-	if (!line || line.startsWith("#")) continue;
-	if (line.startsWith("/")) rules.push({ pattern: line, unset: [], set: [] });
-	else if (line.startsWith("!")) rules.at(-1).unset.push(line.slice(1).trim().toLowerCase());
-	else
-		rules
-			.at(-1)
-			.set.push([line.slice(0, line.indexOf(":")).trim().toLowerCase(), line.slice(line.indexOf(":") + 1).trim()]);
-}
-function headersFor(path) {
-	const headers = new Map();
-	for (const rule of rules) {
-		if (!new RegExp(`^${rule.pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*")}$`).test(path)) continue;
-		for (const name of rule.unset) headers.delete(name);
-		for (const [name, value] of rule.set) headers.set(name, headers.has(name) ? `${headers.get(name)}, ${value}` : value);
-	}
-	const policy = headers.get("content-security-policy");
-	if (policy) {
-		headers.set(
-			"content-security-policy",
-			policy.replace(" __QORPERA_WEB_CONNECT_SRC__", "").replace("; upgrade-insecure-requests", ""),
-		);
-	}
-	headers.delete("strict-transport-security");
-	return Object.fromEntries(headers);
-}
+const executablePath = requireTestBrowser();
+const repository = REPOSITORY_ROOT;
+const web = WEB_ROOT;
+const headersFor = await loadHeadersMatcher();
 
 const RAW_MAIL_HTML = [
 	"<!doctype html><html><head><style>.card { padding: 24px; border: 1px solid #d0d7de; border-radius: 8px; font-family: sans-serif; } .cta { display: inline-block; padding: 10px 16px; background: #1a56db; color: #fff; text-decoration: none; }</style></head>",
@@ -111,12 +89,12 @@ const server = createServer((req, res) => {
 	res.end('<!doctype html><html><head><script type="module" src="/app.js"></script></head><body></body></html>');
 });
 
-await new Promise((done) => server.listen(0, "127.0.0.1", done));
-const { port } = server.address();
-const base = `http://127.0.0.1:${port}`;
-const browser = await chromium.launch({ executablePath, headless: true });
+const serverHandle = await listenLoopback(server);
+const base = serverHandle.origin;
+let browser;
 
 try {
+	browser = await chromium.launch({ executablePath, headless: true });
 	const context = await browser.newContext();
 	const page = await context.newPage();
 	const consoleErrors = [];
@@ -179,6 +157,6 @@ try {
 	await context.close();
 	console.log("test-web-mail-preview-browser: PASS");
 } finally {
-	await browser.close();
-	server.close();
+	await browser?.close();
+	await serverHandle.close();
 }

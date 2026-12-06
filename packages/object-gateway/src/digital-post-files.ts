@@ -1,31 +1,22 @@
 import { createHash } from "node:crypto";
 import { parseCloudCompanyPath } from "@qorpera/cloud-client/company-path-schema";
-import { withAbortScopes, withDefaultTimeout } from "./abort-scope.ts";
+import { SHA256_HEX_PATTERN as SHA256 } from "@qorpera/contracts";
+import { withDefaultTimeout } from "./abort-scope.ts";
 import type { MemberCompanyAuthority } from "./member-company-authority.ts";
 import { UUID } from "./native-objects.ts";
 import type { FileSystemObjectStore } from "./object-store.ts";
 import {
 	closedFolderRecord,
+	commitReasonCode,
 	drainPlatformClaims,
+	finishPlatformClaim,
 	mapBounded,
-	PlatformFolderProblem,
 	PlatformFolderWriter,
 	platformFolderProblem,
-	platformFolderProblemCode,
+	runPlatformClaimOnce,
+	validatePlatformWorkerLease,
 } from "./platform-folder-writer.ts";
 import type { ObjectGatewayReplication } from "./replication.ts";
-
-/*
- * The Digital Post letters' writer (deploy/first-node/RUNTIME-DIGITAL-POST.md, part 3; migration 20260930530000). The
- * vault keeps each letter and its files in the database (part 2) and never writes the folder; this writer claims one
- * kept letter, reads its staged files back in pieces and checks each one's size and SHA-256, stages them, and commits
- * as the platform under the claim's operation key, in one change set: `digital-post/` and the year's folder when they
- * are missing, the letter's folder with all its files (one unit, so a letter is in the folder whole or not at all), and
- * the index `digital-post/letters.json` at the version the claim read. A letter's folder that is already there (an
- * earlier commit whose finish was lost) gets only the files it lacks; nothing is overwritten, and a path that holds
- * something else (`blocked`) writes nothing. Problems are reported as
- * codes, never with a message. Built switched off: the gateway runs it only with QORPERA_DIGITAL_POST_WRITER=1.
- */
 
 const CLAIM_KEYS = [
 	"schema",
@@ -47,22 +38,17 @@ const CLAIM_KEYS = [
 const FILE_KEYS = ["name", "mediaType", "bytes", "sha256", "version"] as const;
 export const DIGITAL_POST_ROOT = "digital-post";
 export const DIGITAL_POST_INDEX = "digital-post/letters.json";
-/** The chunk size the vault staged in, and the piece the database answers at most (its answers stay under 1 MiB). */
 const CHUNK_BYTES = 1024 * 1024;
 const PIECE_BYTES = 512 * 1024;
 const MAX_STAGING_IN_FLIGHT_BYTES = 32 * 1024 * 1024;
-/** The index stays within what the Mailbox reads of a folder file (256 KiB): the oldest letters are left out first. */
 export const DIGITAL_POST_INDEX_MAX_BYTES = 240 * 1024;
 const MEDIA_TYPE = /^[a-z0-9][a-z0-9!#$&^_.+-]{0,126}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}$/;
-const SHA256 = /^[0-9a-f]{64}$/;
-const FINISH_MS = 15_000;
 
 export interface DigitalPostLetterFile {
 	readonly name: string;
 	readonly mediaType: string;
 	readonly bytes: number;
 	readonly sha256: string;
-	/** The file's version in the folder now, when the letter's folder already holds it. */
 	readonly version: string | null;
 }
 
@@ -75,7 +61,6 @@ export interface DigitalPostLetterClaim {
 	readonly rootPresent: boolean;
 	readonly yearPresent: boolean;
 	readonly folderPresent: boolean;
-	/** A path the letter needs holds something else: a folder or a link where a file goes, or the other way round. */
 	readonly blocked: boolean;
 	readonly files: readonly DigitalPostLetterFile[];
 	readonly indexVersion: string | null;
@@ -83,12 +68,10 @@ export interface DigitalPostLetterClaim {
 }
 
 const problem = platformFolderProblem;
-const reasonCode = (reason: string): string => (/^[a-z][a-z0-9_]{0,63}$/.test(reason) ? reason : "refused");
 const flag = (value: unknown): boolean => (typeof value === "boolean" ? value : problem("claim_invalid"));
 const version = (value: unknown): string | null =>
 	value === null ? null : typeof value === "string" && UUID.test(value) ? value : problem("claim_invalid");
 
-/** A claim answer (`qorpera.digital-post-letter-claim/v1`), checked field by field; null when nothing is due. */
 export function parseDigitalPostLetterClaim(value: unknown): DigitalPostLetterClaim | null {
 	if (value === null) return null;
 	const input = closedFolderRecord(value, CLAIM_KEYS, "claim_invalid");
@@ -166,8 +149,6 @@ export function parseDigitalPostLetterClaim(value: unknown): DigitalPostLetterCl
 	};
 }
 
-/** The index's text: the letters newest first as the vault summarized them, compact JSON with a final line break,
- * leaving out the oldest until it fits the Mailbox's read limit. */
 export function digitalPostIndexText(letters: readonly Record<string, unknown>[]): string {
 	const encode = (kept: number): string =>
 		`${JSON.stringify({ schema: "qorpera.digital-post-letters/v1", letters: letters.slice(0, kept) })}\n`;
@@ -189,7 +170,6 @@ export function digitalPostIndexText(letters: readonly Record<string, unknown>[]
 	return best;
 }
 
-/** Each unit's outcome of a commit (`qorpera.folder-commit/v1`), in order. */
 function commitOutcomes(value: unknown, count: number): { outcome: string; reason: string | null }[] {
 	const units = (value as { schema?: unknown; units?: unknown } | null)?.units;
 	if ((value as { schema?: unknown } | null)?.schema !== "qorpera.folder-commit/v1" || !Array.isArray(units))
@@ -216,60 +196,49 @@ export class DigitalPostLetterWriter {
 	readonly #leaseSeconds: number;
 
 	constructor(options: DigitalPostLetterWriterOptions) {
-		if (!UUID.test(options.workerId)) throw new Error("Digital Post letter writer identity is invalid");
+		this.#leaseSeconds = validatePlatformWorkerLease(
+			"Digital Post letter writer",
+			options.workerId,
+			options.leaseSeconds,
+			300,
+		);
 		this.#options = options;
 		this.#folder = new PlatformFolderWriter(options);
-		this.#leaseSeconds = options.leaseSeconds ?? 300;
-		if (!Number.isSafeInteger(this.#leaseSeconds) || this.#leaseSeconds < 30 || this.#leaseSeconds > 900)
-			throw new Error("Digital Post letter writer lease is invalid");
 	}
 
-	/** Writes due letters until none is due or `max` were handled. Returns how many were handled. */
 	writeDue(max = 10, signal?: AbortSignal): Promise<number> {
 		return withDefaultTimeout(signal, 120_000, (scoped) =>
 			drainPlatformClaims(max, () => this.writeOne(scoped), scoped),
 		);
 	}
 
-	/** Claims one kept letter and writes it into the company folder; false when nothing is due. */
 	writeOne(signal?: AbortSignal): Promise<boolean> {
 		return withDefaultTimeout(signal, 120_000, (scoped) => this.#writeOne(scoped));
 	}
 
-	async #writeOne(signal: AbortSignal): Promise<boolean> {
-		const answer = await withAbortScopes(
-			[],
-			(claimSignal) =>
-				this.#options.authority.publisher(
-					"qorpera_claim_digital_post_letter_file",
-					{ p_worker: this.#options.workerId, p_lease_seconds: this.#leaseSeconds },
-					claimSignal,
-				),
-			FINISH_MS,
-		);
-		let claim: DigitalPostLetterClaim | null;
-		try {
-			claim = parseDigitalPostLetterClaim(answer);
-		} catch (error) {
-			// A claim that names its letter is finished with the problem; anything else is left to its lease.
-			const input = answer as { letterId?: unknown } | null;
-			if (error instanceof PlatformFolderProblem && typeof input?.letterId === "string" && UUID.test(input.letterId))
-				await this.#finish(input.letterId, error.code);
-			throw error;
-		}
-		if (!claim) return false;
-		let code: string | null = null;
-		try {
-			await this.#write(claim, signal);
-		} catch (error) {
-			code = platformFolderProblemCode(error);
-		}
-		await this.#finish(claim.letterId, code);
-		return true;
+	#writeOne(signal: AbortSignal): Promise<boolean> {
+		return runPlatformClaimOnce({
+			authority: this.#options.authority,
+			workerId: this.#options.workerId,
+			leaseSeconds: this.#leaseSeconds,
+			claimMethod: "qorpera_claim_digital_post_letter_file",
+			parseClaim: parseDigitalPostLetterClaim,
+			onInvalidClaim: async (answer, code) => {
+				const input = answer as { letterId?: unknown } | null;
+				if (typeof input?.letterId === "string" && UUID.test(input.letterId)) {
+					await this.#finish(input.letterId, code);
+				}
+			},
+			execute: async (claim, scoped) => {
+				await this.#write(claim, scoped);
+				return null;
+			},
+			finish: (claim, code) => this.#finish(claim.letterId, code),
+			signal,
+		});
 	}
 
 	async #write(claim: DigitalPostLetterClaim, signal: AbortSignal): Promise<void> {
-		// Something else stands where the letter goes: nothing is written, and the letter keeps its bytes and backs off.
 		if (claim.blocked) problem("path_taken");
 		const missing = claim.files.map((file, index) => ({ file, index })).filter(({ file }) => file.version === null);
 		const toStage = claim.folderPresent ? missing : claim.files.map((file, index) => ({ file, index }));
@@ -322,13 +291,10 @@ export class DigitalPostLetterWriter {
 			await this.#folder.commit(claim.environmentId, claim.operationKey, units, signal),
 			units.length,
 		);
-		// Any unit not saved (a folder made by someone since the claim read it, an index changed since): back off with its
-		// reason; the next claim reads the folder again and writes only what is still missing.
 		const failed = outcomes.find((unit) => unit.outcome !== "saved");
-		if (failed) problem(reasonCode(failed.reason ?? failed.outcome));
+		if (failed) problem(commitReasonCode(failed.reason ?? failed.outcome));
 	}
 
-	/** One staged file, read back in pieces and checked against the size and SHA-256 it was kept with. */
 	async #staged(
 		claim: DigitalPostLetterClaim,
 		file: DigitalPostLetterFile,
@@ -370,19 +336,12 @@ export class DigitalPostLetterWriter {
 		return bytes;
 	}
 
-	/** Closes a claim on its own short deadline. `finished: false` means another writer holds the letter now. */
-	async #finish(letterId: string, code: string | null): Promise<void> {
-		const answer = (await withAbortScopes(
-			[],
-			(finishSignal) =>
-				this.#options.authority.publisher(
-					"qorpera_finish_digital_post_letter_file",
-					{ p_worker: this.#options.workerId, p_letter_id: letterId, p_problem: code },
-					finishSignal,
-				),
-			FINISH_MS,
-		)) as { schema?: unknown; finished?: unknown } | null;
-		if (answer?.schema !== "qorpera.digital-post-letter-finish/v1" || typeof answer.finished !== "boolean")
-			problem("finish_invalid");
+	#finish(letterId: string, code: string | null): Promise<void> {
+		return finishPlatformClaim(
+			this.#options.authority,
+			"qorpera_finish_digital_post_letter_file",
+			{ p_worker: this.#options.workerId, p_letter_id: letterId, p_problem: code },
+			"qorpera.digital-post-letter-finish/v1",
+		);
 	}
 }

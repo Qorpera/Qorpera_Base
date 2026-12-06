@@ -1,45 +1,4 @@
 #!/usr/bin/env python3
-"""Qorpera agent exit (E8b, E8c-1): each company's names, and where its machines may go.
-
-The rules reader (E8b-1, qorpera-agent-exit-rules.service) keeps the network rules of every company with a machine
-plugged in in one file, <state-dir>/rules/rules.json: null for a company without rules, its mode and its block and allow
-lists otherwise; a company not listed is not known yet. This reconciler (root, the names unit) reads it and the agent
-plug's verified machines every 2 seconds and keeps the exit's names true to it:
-- a company with rules and a machine gets a resolver of its own: dnsmasq in the exit's namespace on 10.210.0.1, on a
-  port of its own (10001-19999, kept in <state-dir>/names/ports.json, so a company keeps its port across restarts),
-  run as qorpera-agent-exit-resolver@<port>.service. Its servers file, <run-dir>/names/<port>.servers, holds a line
-  `server=/name/` for each blocked name: dnsmasq answers it itself, with no hosts to look in, "no such name", for the
-  name and every name under it (`server=/*.name/` for `*.name`: only the names under it). In "open" mode every other
-  name goes to the main dnsmasq's upstreams. In "only listed" mode (<port>.mode says which) the file starts with
-  `server=/#/`, so every name is "no such name", and names each upstream for each allowed name not blocked; the
-  resolver then has no upstreams of its own and puts each address it answers in the set allow_<port>. A wider list
-  rewrites the file and reloads the resolver (SIGHUP: dnsmasq reads the servers file again and empties its cache), so
-  a change applies within seconds. A narrower "only listed" list, or a switch of mode, restarts it instead (about a
-  second without names): the marker <port>.owed is written first, then the resolver is stopped, its set emptied and it
-  is started again; a marker left by a reconciler that stopped half way is carried out at the next start;
-- the exit's map dns_port sends each verified machine's DNS (to any address, the exit's own included) to its company's
-  resolver, or to the main dnsmasq on 53 for a company without rules, and the set dns_allowed lets in exactly that. A
-  machine whose company is not known yet, whose company's rules are not usable or whose company has no port yet has no
-  element, and its DNS is dropped: the exit fails closed. A company that just got rules keeps the main dnsmasq until its
-  new resolver answers (at most 10 seconds after it was started; then its machines have no DNS). A machine whose
-  resolver changes has its DNS connections ended, so none goes on to the old one;
-- the exit's map reach (E8c-1, set in the same transaction as dns_port) sends each verified machine's new flows to
-  the chain open (a company without rules or in "open" mode), or to its company's chain only_<port> ("only listed":
-  TCP 443 to an address in allow_<port>, nothing else). A machine without an element (company not known yet, rules
-  not usable, no port, no chain yet) is refused everything, and a machine whose element went has its connections
-  ended. When a company becomes "only listed", or its list narrower, its machines' connections are ended once the map
-  is right, so none made before goes on;
-- a resolver no machine needs any more is stopped, its files removed and its port given back; then its chain and set.
-Each pass ends in <run-dir>/names.json with its problems; `qorpera-agent-exit.sh verify` fails on any: no rules file or
-one that cannot be used, a company not in it for 30 seconds or with rules that cannot be used, the rules reader silent
-for 30 seconds or failing for 2 minutes, a resolver not answering, a map, chain or set that cannot be read or set.
-
-"Only listed" goes by address: an allowed name's address lets out any name on it. E8c-2 checks the name too.
-
-  qorpera-agent-exit-names.py reconcile [--once]     (root)
-  qorpera-agent-exit-names.py elements               (nft statements for `up`: the only-listed sets and chains, and
-                                                      the elements of dns_port, dns_allowed and reach)
-"""
 
 import argparse
 import concurrent.futures
@@ -73,21 +32,15 @@ MAIN_PORT = 53
 PORTS = range(10001, 20000)
 UNIT = re.compile(r"^qorpera-agent-exit-resolver@([0-9]{1,5})\.service$")
 MODES = ("open", "only-listed")
-# The name rule of RUNTIME-AGENT-EXIT.md §10 (packages/cloud-client/src/network-rules.ts, and the database's).
 LABEL = "[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 NAME = re.compile(rf"(?:\*\.)?(?:{LABEL}\.)*{LABEL}")
 LAST_LABEL_DIGITS = re.compile(r"(?:^|\.)[0-9]+\Z")
 MAX_NAMES = 1000
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 MAX_RULES_BYTES = 64 * 1024 * 1024
-# A resolver has this long to answer after it was started before it is a problem.
 START_GRACE = 10
-# The rules reader writes its status every 2 seconds; it may fail this long (the last rules stay in force) before it is a
-# problem.
 READER_SILENT = 30
 READER_FAILING = 120
-# The rules reader adds a new machine's company within a pass or two; a company it still has not listed after this long is
-# a problem (its machines have no DNS meanwhile).
 UNKNOWN_GRACE = 30
 SUBPROCESS_TIMEOUT = 15
 _TIMEOUT_EXPIRED = subprocess.TimeoutExpired
@@ -167,14 +120,32 @@ def covers(block, name):
 
 
 def servers_text(rules, upstreams=()):
-    """A company's servers file. Both modes: one line per blocked name. "Only listed" (E8c) adds `server=/#/`, so the
-    resolver answers every name itself ("no such name"), and a line per upstream for each allowed name no blocked one
-    covers, so those (and only those) are asked; a blocked name under an allowed one stays unanswered, as dnsmasq takes
-    the most specific line."""
-    blocked = "".join(f"server=/{name}/\n" for name in sorted(set(rules["block"])))
+    blocked_names = sorted(set(rules["block"]))
+    blocked = "".join(f"server=/{name}/\n" for name in blocked_names)
     if rules["mode"] != "only-listed":
         return blocked
-    allowed = [name for name in sorted(set(rules["allow"])) if not any(covers(b, name) for b in rules["block"])]
+    block_exact = set()
+    block_wild = set()
+    for b in blocked_names:
+        if b.startswith("*."):
+            block_wild.add(b[2:])
+        else:
+            block_exact.add(b)
+            block_wild.add(b)
+
+    def is_covered(name):
+        wild = name.startswith("*.")
+        narrow = name[2:] if wild else name
+        if narrow in block_exact or (wild and narrow in block_wild):
+            return True
+        dot = narrow.find(".")
+        while dot != -1:
+            if narrow[dot + 1:] in block_wild:
+                return True
+            dot = narrow.find(".", dot + 1)
+        return False
+
+    allowed = [name for name in sorted(set(rules["allow"])) if not is_covered(name)]
     return "server=/#/\n" + "".join(f"server=/{name}/{u}\n" for name in allowed for u in upstreams) + blocked
 
 
@@ -392,19 +363,12 @@ class Names:
         self.started = {}
         self.restarted = {}
         self.unflushed = set()
-        # What a reconciler before this one still owed (a reload after replacing a servers file, connections to end
-        # after changing the map) is known only to it. So the first pass reloads every resolver that runs, and every
-        # table not seen yet (the first, or one `up` made again from the files) has every machine's DNS connections
-        # ended once its map is right.
         self.reload_all = True
         self.table = None
         self.flush_all = False
         self.machines = set()
         self.upstreams = args.upstreams.split()
-        # "Only listed" (E8c): a resolver whose list got narrower is owed a restart with its set emptied, and its
-        # machines' connections are ended once the reach map is right. A marker <port>.owed (written before the servers
-        # file) keeps that across a restart of this reconciler: "cut" when connections are to end too. It goes only once
-        # nothing is owed for the port: a narrower list while a cut is still owed waits for its own restart.
+        self._servers_cache = {}
         self.owed = {}
         self.cut = set()
         for name in os.listdir(self.names_dir) if os.path.isdir(self.names_dir) else ():
@@ -414,9 +378,6 @@ class Names:
         self.objects_table = None
         self.reach_right = False
         self.reach_now = {}
-        # A machine whose reach element went has every connection ended (the exit lets an established one go on): those
-        # still to end. A table not seen yet has it done for every machine without an element, which keeps it across a
-        # restart of this reconciler.
         self.uncut = set()
         self.problems = []
         self._heartbeat_at = 0.0
@@ -467,8 +428,6 @@ class Names:
 
     def unit(self, port):
         return f"qorpera-agent-exit-resolver@{port}.service"
-
-    # --- what is wanted ---
 
     def check_reader(self, at, mono=None):
         """The rules reader's status: alive, and not failing for long. The last rules stay in force meanwhile."""
@@ -529,10 +488,7 @@ class Names:
             plug.write_replace(self.ports_path, json.dumps(ports, sort_keys=True) + "\n", 0o644)
         return ports
 
-    # --- the resolvers ---
-
     def units(self):
-        """{port: active state} of the resolver units systemd has loaded, or None when systemd cannot be asked."""
         result = self.run([*self.systemctl, "list-units", "--all", "--plain", "--no-legend", "--full",
                            "qorpera-agent-exit-resolver@*.service"])
         if result.returncode != 0:
@@ -541,7 +497,6 @@ class Names:
         found = {}
         for line in result.stdout.splitlines():
             fields = line.split()
-            # A failed unit's line may start with a mark; the unit's name is the first field that is one.
             for i, field in enumerate(fields[:2]):
                 m = UNIT.match(field)
                 if m and len(fields) > i + 2:
@@ -564,45 +519,56 @@ class Names:
                     found.setdefault(int(port), set()).add(fields[0])
         return {port for port, kinds in found.items() if kinds == {"udp", "tcp"}}
 
+    @staticmethod
+    def _stat_key(path):
+        try:
+            st = os.lstat(path)
+            return (st.st_ino, st.st_mtime_ns, st.st_size) if stat.S_ISREG(st.st_mode) else None
+        except OSError:
+            return None
+
     def write_servers(self, ports, rules, units):
-        """Each wanted resolver's servers file; a resolver that runs reloads one that changed."""
         os.makedirs(self.names_dir, mode=0o755, exist_ok=True)
+        upstreams_key = tuple(self.upstreams)
         for company, port in ports.items():
             path = os.path.join(self.names_dir, f"{port}.servers")
-            text, mode = servers_text(rules[company], self.upstreams), rules[company]["mode"]
+            mode_path = os.path.join(self.names_dir, f"{port}.mode")
+            company_rule = rules[company]
+            rule_sig = (company, company_rule["version"], company_rule["mode"], tuple(company_rule["allow"]),
+                        tuple(company_rule["block"]), upstreams_key)
+            s_key = self._stat_key(path)
+            m_key = self._stat_key(mode_path)
+            if s_key is not None and m_key is not None and self._servers_cache.get(port) == (rule_sig, s_key, m_key):
+                continue
+            text, mode = servers_text(company_rule, self.upstreams), company_rule["mode"]
             try:
                 before = plug.read_file(path, MAX_RULES_BYTES)
             except FileNotFoundError:
                 before = None
             try:
-                mode_before = plug.read_file(os.path.join(self.names_dir, f"{port}.mode")).strip()
+                mode_before = plug.read_file(mode_path).strip()
             except FileNotFoundError:
                 mode_before = None if before is None else "open"
             if before == text and mode_before == mode:
+                if s_key is not None and m_key is not None:
+                    self._servers_cache[port] = (rule_sig, s_key, m_key)
                 continue
-            # A reload only adds: dnsmasq reads the file again, but an address it already put in the set stays, and
-            # whether it asks with --nftset is fixed when it starts. So an "only listed" resolver that is new or whose
-            # list got narrower, and one that switches mode, restarts instead, with its set emptied; its machines'
-            # connections then end ("cut") unless it is open now.
             restart = (mode == "only-listed" and (before is None or mode_before != mode or narrower(before, text))) or (
                 mode_before == "only-listed" and mode != "only-listed")
             if restart:
                 plug.write_replace(os.path.join(self.names_dir, f"{port}.owed"),
                                    "cut\n" if mode == "only-listed" else "restart\n")
                 self.owed[port] = mode == "only-listed"
-            # dnsmasq reads it as nobody on a reload: 0644. The lists are the company's rules, which its agents
-            # and members read anyway. The mode file says how the resolver starts (qorpera-agent-exit.sh resolver).
             plug.write_replace(path, text, 0o644)
-            plug.write_replace(os.path.join(self.names_dir, f"{port}.mode"), mode + "\n", 0o644)
+            plug.write_replace(mode_path, mode + "\n", 0o644)
+            self._servers_cache[port] = (rule_sig, self._stat_key(path), self._stat_key(mode_path))
             if not restart:
                 self.reload_pending.add(port)
         if self.reload_all:
-            # A reconciler before this one may have replaced a file and stopped before its reload.
             self.reload_pending |= set(ports.values())
             self.reload_all = False
         for port in sorted(self.reload_pending):
             if units.get(port) != "active" or port in self.owed:
-                # Not running, or to be restarted: it reads the new file when it starts.
                 self.reload_pending.discard(port)
                 continue
             result = self.run([*self.systemctl, "reload", self.unit(port)])
@@ -637,7 +603,6 @@ class Names:
             if cut:
                 self.cut.add(port)
             else:
-                # Open now: a cut owed for an earlier narrower list has nothing left to end.
                 self.cut.discard(port)
                 plug.remove(os.path.join(self.names_dir, f"{port}.owed"))
 
@@ -676,14 +641,15 @@ class Names:
         self.started.setdefault(port, at)
 
     def stop_unwanted(self, ports, units):
-        """Stops each resolver no company needs, then removes its file."""
         wanted = set(ports.values())
         stopped = set()
+        still_running = set()
         for port in sorted(set(units) - wanted):
             if units[port] not in ("inactive", "failed"):
                 result = self.run([*self.systemctl, "stop", self.unit(port)])
                 if result.returncode != 0:
                     self.problems.append(f"cannot stop the resolver on port {port}: {result.stderr.strip()[:200]}")
+                    still_running.add(port)
                     continue
             self.run([*self.systemctl, "reset-failed", self.unit(port)])
             stopped.add(port)
@@ -692,12 +658,14 @@ class Names:
             if kind in ("servers", "mode", "owed") and port.isdigit() and int(port) not in wanted and (
                     int(port) in stopped or int(port) not in units):
                 plug.remove(os.path.join(self.names_dir, name))
+                self._servers_cache.pop(int(port), None)
         for times in (self.started, self.restarted):
             for port in set(times) - wanted:
                 del times[port]
         self.reload_pending &= wanted
         self.owed = {port: cut for port, cut in self.owed.items() if port in wanted}
         self.cut &= wanted
+        return still_running
 
     def read_table(self):
         family, table = plug.EXIT_TABLE
@@ -710,17 +678,7 @@ class Names:
         except ValueError as error:
             return None, ("parse", str(error)[:200])
 
-    # --- the map ---
-
     def sync_map(self, mapped, waiting=frozenset(), reach=None, snapshot=None):
-        """Makes dns_port and dns_allowed hold `mapped` and the reach map `reach` (None: empty, every machine refused),
-        in one transaction, and ends the DNS connections of every machine whose resolver changed or went, and of every
-        machine once in each table not seen before; and every connection of a machine whose reach element went (the
-        exit judges only new ones), and once in each table not seen before of every machine without one. While a
-        resolver is in `waiting` (started under START_GRACE ago, not answering yet) a machine of it keeps the element
-        it has if that is the main dnsmasq or this resolver, and gets none otherwise: a company that just got rules has
-        names meanwhile, and its rules apply once its resolver answers. Returns the map as it is now ({} when it cannot
-        be read)."""
         self.reach_right, self.reach_now, reach = False, {}, {} if reach is None else reach
         if not self.kernel:
             self.reach_right, self.reach_now = True, reach
@@ -733,13 +691,10 @@ class Names:
         handle, _, loaded, allowed, reached = parsed
         self.reach_now = reached
         if handle != self.table:
-            # Connections made before this table may still go where an older map sent them, to the main dnsmasq
-            # before a company had rules (an exit upgraded to E8b-2 included).
             self.table, self.flush_all = handle, True
         mapped = {address: loaded[address] if port in waiting else port for address, port in mapped.items()
                   if port not in waiting or loaded.get(address) in (MAIN_PORT, port)}
         if loaded != mapped or allowed != set(mapped.items()) or reached != reach:
-            # The reach map in the same transaction (E8c): a machine's names and where it may go change together.
             lines = element_lines(mapped, fresh=True) + reach_lines(reach, fresh=True)
             result = self.in_exit("nft", "-f", "-", input="\n".join(lines) + "\n")
             if result.returncode != 0:
@@ -775,8 +730,6 @@ class Names:
             if result.returncode != 0 and not (result.returncode == 1 and "0 flow entries" in result.stderr):
                 done = False
         return done
-
-    # --- "only listed" (E8c): each such company's set and chain ---
 
     def sync_objects(self, needed, snapshot=None):
         """Makes the exit's table hold allow_P and only_P for each port in `needed`, before its resolver starts and its
@@ -816,8 +769,6 @@ class Names:
         if result.returncode != 0:
             self.problems.append(f"cannot remove the only-listed chains: {result.stderr.strip()[:200]}")
 
-    # --- one pass ---
-
     def pass_once(self):
         self.problems = []
         at = time.time()
@@ -841,8 +792,6 @@ class Names:
         units = self.units()
         table_snapshot = self.read_table() if self.kernel else None
         if units is None:
-            # Without systemd's view no port is handed out or given back (one may still have a resolver): the
-            # machines of the companies with a port keep it, and nothing is started or stopped.
             ports = {c: p for c, p in read_ports(self.ports_path).items() if c in wanted}
             present, _ = self.sync_objects(
                 {p for c, p in ports.items() if rules[c]["mode"] == "only-listed"}, snapshot=table_snapshot)
@@ -860,25 +809,24 @@ class Names:
                 self.start(port, mono)
         waiting = set()
         answering = self.listening() if self.kernel and ports else set(ports.values())
-        for company, port in sorted(ports.items()):
-            if answering is None:
-                break
-            if port in answering:
-                self.started.pop(port, None)
-                self.restarted.pop(port, None)
-            elif mono - self.started.setdefault(port, mono) <= START_GRACE:
-                waiting.add(port)
-            else:
-                # Waited on once (start keeps the first time), not again: its machines have no DNS until it answers.
-                # One that is not running was started above.
-                self.problems.append(f"the resolver of {company} (port {port}) is not answering")
-                if units.get(port) == "active":
-                    self.start(port, mono, again=True)
+        if answering is None:
+            waiting = {port for port in ports.values() if port in self.started or units.get(port) != "active"}
+        else:
+            for company, port in sorted(ports.items()):
+                if port in answering:
+                    self.started.pop(port, None)
+                    self.restarted.pop(port, None)
+                elif mono - self.started.setdefault(port, mono) <= START_GRACE:
+                    waiting.add(port)
+                else:
+                    self.problems.append(f"the resolver of {company} (port {port}) is not answering")
+                    if units.get(port) == "active":
+                        self.start(port, mono, again=True)
         mapped = self.sync_map(wanted_map(clients, rules, ports), waiting,
                                wanted_reach(clients, rules, ports, present or set()), snapshot=table_snapshot)
         self.cut_owed(clients, ports)
-        self.stop_unwanted(ports, units)
-        self.drop_objects(extra)
+        still_running = self.stop_unwanted(ports, units)
+        self.drop_objects(extra - still_running)
         return self.write_status(at, ports, mapped)
 
     def write_status(self, at, ports, mapped):
@@ -916,7 +864,6 @@ def main():
     parser.add_argument("--rules-status", default=env("QORPERA_AGENT_EXIT_RULES_STATUS",
                                                       "/run/qorpera-agent-exit-rules/status.json"))
     parser.add_argument("--netns", default="qexit")
-    # The main dnsmasq's upstreams (qorpera-agent-exit.sh passes its own): an "only listed" servers file names them.
     parser.add_argument("--upstreams", default=env("QORPERA_AGENT_EXIT_UPSTREAMS", "9.9.9.9 1.1.1.1"))
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--interval", type=float, default=float(env("QORPERA_AGENT_EXIT_NAMES_INTERVAL", "2")))
@@ -933,7 +880,7 @@ def main():
     while True:
         try:
             names.pass_once()
-        except Exception as error:  # noqa: BLE001 - one bad pass is reported; the next one runs
+        except Exception as error:
             names.problems = [f"{type(error).__name__}: {error}"[:300]]
             names.write_status(time.time(), {}, {})
         if args.once:

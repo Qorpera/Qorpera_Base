@@ -1,13 +1,3 @@
-/**
- * Sign in with ChatGPT's callback (built switched off). OpenAI sends the member's browser here, the
- * one address registered with OpenAI, with `code` and `state` (or `error`). The state's prefix names the
- * company; the database names that company's vault (`qorpera_chatgpt_plan_callback_target`), and this
- * function forwards the state and code there, server to server. The vault parks the code under a one-time
- * confirmation id; nothing is exchanged here and no token ever passes through. The browser is sent back to
- * the web app with the confirmation id, or the failure, in the page fragment (never the query, so no
- * server log keeps it), where the page that started the sign-in confirms it with its own capability.
- */
-
 import { withTimeoutScope } from "../_shared/abort-timeout.ts";
 import { readBoundedJson } from "../_shared/http-guards.ts";
 
@@ -19,15 +9,12 @@ const REASONS = new Set(["state_unknown", "expired", "declined", "provider_error
 const MAX_RESPONSE_BYTES = 16 * 1024;
 
 export interface ChatGptPlanCallbackOptions {
-	/** The page the member returns to: an HTTPS page of an allowed web origin. */
 	readonly returnUrl: string;
-	/** The company's vault callback address for a state, or undefined (the database's answer). */
 	readonly resolveTarget: (state: string, signal?: AbortSignal) => Promise<string | undefined>;
 	readonly fetchImplementation?: typeof fetch;
 	readonly timeoutMs?: number;
 }
 
-/** The return page with the outcome after its fragment, as the connector callback does. */
 export function chatGptPlanReturnLocation(
 	returnUrl: string,
 	outcome: { readonly confirmation: string } | { readonly reason: string },
@@ -42,9 +29,6 @@ export function chatGptPlanReturnLocation(
 	return url.href;
 }
 
-/** Reads the deployment's return page: HTTPS, an allowed web origin, no query, no credentials, and no `?`
- * in its fragment (the web client reads the outcome from the fragment's first `?`). Unset or empty means
- * the first allowed origin's root. */
 export function chatGptPlanReturnUrl(value: string | undefined, allowedOrigins: readonly string[]): string {
 	const origins = allowedOrigins.length > 0 ? allowedOrigins : ["https://app.qorpera.com"];
 	const url = new URL(value ? value : `${origins[0]}/`);
@@ -93,7 +77,6 @@ export async function handleChatGptPlanCallback(request: Request, options: ChatG
 				signal.throwIfAborted();
 				if (!target) return failed("state_unknown");
 				const url = new URL(target);
-				// The database names the vault; it must also be the state's own company's callback route.
 				const company = state.slice(0, state.indexOf("."));
 				if (
 					url.protocol !== "https:" ||
@@ -136,7 +119,6 @@ export async function handleChatGptPlanCallback(request: Request, options: ChatG
 			request.signal,
 		);
 	} catch {
-		// The vault's detail stays private: the member sees a generic failure and starts again.
 		return failed("provider_error");
 	}
 }

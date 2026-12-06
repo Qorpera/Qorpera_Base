@@ -1,3 +1,4 @@
+import { Buffer } from "node:buffer";
 import { DEFAULT_BODY_READ_TIMEOUT_MS, readBoundedText } from "../_shared/http-guards.ts";
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -22,7 +23,6 @@ export type RunnerControlRequest =
 			assignmentCapability: string;
 	  }
 	| {
-			/** Accept, describe and (when asked) native authority in one transaction. */
 			action: "start";
 			runnerId: string;
 			assignmentId: string;
@@ -72,23 +72,15 @@ export function runnerControlRpcName(action: RunnerControlRequest["action"]): st
 export function runnerControlRpcStatus(error: { code?: string }): number {
 	if (error.code === "42501") return 401;
 	if (error.code === "40001") return 409;
-	// Unique violations are replay-divergence rejections: retrying the same
-	// request can never succeed, so surface them as terminal conflicts rather
-	// than a retryable 503.
 	if (error.code === "23505") return 409;
 	if (error.code === "55000") return 423;
 	return 503;
 }
 
-/** A start that a database without qorpera_start_runner_assignment refused before running
- * anything (PostgREST PGRST202) answers 501, so the runner makes the separate calls instead. */
 export function runnerStartRpcStatus(error: { code?: string }): number {
 	return error.code === "PGRST202" ? 501 : runnerControlRpcStatus(error);
 }
 
-/** The one line a rejected call logs: the function's name and its SQLSTATE (or PostgREST code), so a refused
- * completion is seen where it happens (30 October 2026). Never the error's message, details or hint, which can name
- * the run's work, and never an argument or token. A code of any other shape is logged as "other". */
 export function runnerControlRejectionLog(action: RunnerControlRequest["action"], error: { code?: string }): string {
 	const code = error.code
 		? /^(?:[0-9A-Z]{5}|PGRST[0-9]{3})$/.test(error.code)
@@ -115,7 +107,7 @@ function token(value: unknown, label: string): string {
 
 function objectPayload(value: unknown, label: string): Record<string, unknown> {
 	const payload = record(value, label);
-	if (new TextEncoder().encode(JSON.stringify(payload)).byteLength > 64 * 1024) {
+	if (Buffer.byteLength(JSON.stringify(payload), "utf8") > 64 * 1024) {
 		throw new Error(`Invalid ${label}`);
 	}
 	return payload;

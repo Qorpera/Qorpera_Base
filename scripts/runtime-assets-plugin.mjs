@@ -4,6 +4,11 @@ import { fileURLToPath } from "node:url";
 import { transform } from "esbuild";
 
 const defaultRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const EMBEDDED_RUNTIME_ASSET_PATH = /^packages\/runtime\/(?:kits|skills)\//;
+
+export function isEmbeddedRuntimeAssetPath(file) {
+	return typeof file === "string" && EMBEDDED_RUNTIME_ASSET_PATH.test(file);
+}
 
 const TEXT_EXPORTS = Object.freeze({
 	MODEL_KIT_GUIDE: "packages/runtime/kits/model/KIT.md",
@@ -49,35 +54,59 @@ export async function runtimeEmbeddedAssetPaths(root = defaultRoot) {
 	return paths;
 }
 
+async function buildEmbeddedAssetsModule(root) {
+	const [textLines, figureEntries, skillEntries] = await Promise.all([
+		Promise.all(
+			Object.entries(TEXT_EXPORTS).map(async ([name, rel]) => {
+				let text = await readFile(join(root, rel), "utf8");
+				if ((rel.endsWith(".js") || rel.endsWith(".cjs")) && !rel.includes("/vendor/")) {
+					text = (await transform(text, { loader: "js", minify: true, legalComments: "none" })).code;
+				}
+				return `export const ${name} = ${JSON.stringify(text)};`;
+			}),
+		),
+		(async () => {
+			const figureFolder = join(root, "packages/runtime/kits/figures");
+			const names = (await readdir(figureFolder)).filter((each) => each.endsWith(".webp")).sort();
+			return Promise.all(
+				names.map(async (name) => {
+					const bytes = await readFile(join(figureFolder, name));
+					return [name.slice(0, -".webp".length), `data:image/webp;base64,${bytes.toString("base64")}`];
+				}),
+			);
+		})(),
+		(async () => {
+			const skillsFolder = join(root, "packages/runtime/skills");
+			const entries = (await readdir(skillsFolder, { withFileTypes: true }))
+				.filter((each) => each.isDirectory())
+				.sort((a, b) => a.name.localeCompare(b.name, "en"));
+			return Promise.all(
+				entries.map(async (entry) => [entry.name, await readFile(join(skillsFolder, entry.name, "SKILL.md"), "utf8")]),
+			);
+		})(),
+	]);
+
+	const figures = Object.fromEntries(figureEntries);
+	const skills = Object.fromEntries(skillEntries);
+	const lines = [
+		...textLines,
+		`export const KIT_FIGURES = Object.freeze(${JSON.stringify(figures)});`,
+		`export const PLATFORM_SKILL_FILES = Object.freeze(${JSON.stringify(skills)});`,
+	];
+	return { contents: `${lines.join("\n")}\n`, loader: "js" };
+}
+
 export function runtimeAssetsPlugin(root = defaultRoot) {
+	let cachedModule = null;
 	return {
 		name: "qorpera-runtime-embedded-assets",
 		setup(build) {
-			build.onLoad({ filter: /[\\/]packages[\\/]runtime[\\/]src[\\/]cloud-embedded-assets\.ts$/ }, async () => {
-				const lines = [];
-				for (const [name, rel] of Object.entries(TEXT_EXPORTS)) {
-					let text = await readFile(join(root, rel), "utf8");
-					if ((rel.endsWith(".js") || rel.endsWith(".cjs")) && !rel.includes("/vendor/")) {
-						text = (await transform(text, { loader: "js", minify: true, legalComments: "none" })).code;
-					}
-					lines.push(`export const ${name} = ${JSON.stringify(text)};`);
-				}
-				const figureFolder = join(root, "packages/runtime/kits/figures");
-				const figures = {};
-				for (const name of (await readdir(figureFolder)).filter((each) => each.endsWith(".webp")).sort()) {
-					const bytes = await readFile(join(figureFolder, name));
-					figures[name.slice(0, -".webp".length)] = `data:image/webp;base64,${bytes.toString("base64")}`;
-				}
-				lines.push(`export const KIT_FIGURES = Object.freeze(${JSON.stringify(figures)});`);
-				const skillsFolder = join(root, "packages/runtime/skills");
-				const skills = {};
-				for (const entry of (await readdir(skillsFolder, { withFileTypes: true }))
-					.filter((each) => each.isDirectory())
-					.sort((a, b) => a.name.localeCompare(b.name, "en"))) {
-					skills[entry.name] = await readFile(join(skillsFolder, entry.name, "SKILL.md"), "utf8");
-				}
-				lines.push(`export const PLATFORM_SKILL_FILES = Object.freeze(${JSON.stringify(skills)});`);
-				return { contents: `${lines.join("\n")}\n`, loader: "js" };
+			build.onLoad({ filter: /[\\/]packages[\\/]runtime[\\/]src[\\/]cloud-embedded-assets\.ts$/ }, () => {
+				cachedModule ??= buildEmbeddedAssetsModule(root).catch((error) => {
+					cachedModule = null;
+					throw error;
+				});
+				return cachedModule;
 			});
 		},
 	};

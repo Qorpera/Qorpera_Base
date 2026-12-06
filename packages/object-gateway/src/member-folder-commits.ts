@@ -22,49 +22,23 @@ import {
 } from "./platform-folder-writer.ts";
 import type { ObjectGatewayReplication } from "./replication.ts";
 
-/*
- * A member's change to a folder-v2 company (deploy/first-node/RUNTIME-COMPANY-FOLDER-C4-MEMBERS.md §5, P34a):
- * `POST /v1/member-folder-commits/<environmentId>` with the member's own token. The database answers the member's own
- * actor for that token (`qorpera_member_folder_writer`); the gateway stages each file's bytes and commits the change set
- * as that actor with the service key, and the core checks the member's authority on every path, as for any member.
- * Each state file carries its parse from the shared parser, made from the bytes staged, or its problems, as the
- * runtime's commits do. A `symlink` unit saves a link with its target exactly as sent, no bytes staged
- * (RUNTIME-FOLDER-LINKS.md, LK3), so a restore of a link's old version saves its target. A `write` names its text, or
- * a file already in the folder by its reference (the restore of a file's old version, LK6): the core checks that the
- * member may read it, and at a state path the gateway reads those bytes back for the parse. A unit at or under
- * QorperaOS/human-tasks/ is refused until P31 delivers the wakes a person's save there queues (H2c). Members share the
- * platform's operation-key scope in the core, so the member's key is sent as `member:<userId>:<key>`, a namespace the
- * platform's writers never use. Every shape, size and the hold are checked before any byte is staged, and a member has
- * at most one change set in flight here. After a commit that saved anything, the route asks the core to follow it up at once
- * (F2's P15: a hire's grants, connectors and first run, an archive's clean-up), one subject a call while it says there
- * is more, as a best effort: the core's own step does whatever is left within seconds.
- */
-
 const MAX_BODY_BYTES = 1024 * 1024;
 const MAX_UNITS = 16;
 const MAX_CONTENTS = 64;
 const MAX_FILE_BYTES = 64 * 1024;
 const MAX_TEXT_BYTES = 512 * 1024;
-/** A link's target, as the core bounds it. */
 const MAX_TARGET_BYTES = 4095;
-/** Files staged one after another must fit the member gateway's 25 s; a hire sends two. */
 const MAX_FILES = 32;
 const OPERATION_KEY = /^[A-Za-z0-9._:-]{1,128}$/;
-/** A file's media type, as the core checks it. */
 const MEDIA_TYPE = /^[a-z0-9!#$&^_.+-]{1,127}\/[a-z0-9!#$&^_.+-]{1,127}$/;
-/** Follow-up calls after one commit, the time they may take, and how late in the request they may still start: the
- * member gateway's bridge gives a request 25 s, and a saved commit's answer must reach the member inside it. */
 const MAX_FOLLOW_UPS = 8;
 const FOLLOW_UP_MS = 3_000;
 const FOLLOW_UP_LATEST_MS = 20_000;
-/** The members with a change set in flight on this gateway. */
 const inFlight = new Set<string>();
 const LONE_SURROGATE = /[\ud800-\udfff]/u;
 
 export interface MemberFolderCommitOptions {
 	readonly authority: Pick<MemberCompanyAuthority, "member" | "publisher">;
-	/** The follow-up's own database client (its own circuit), so a failing follow-up never refuses members' commits.
-	 * Without one there is no follow-up: the core's own step converges each commit within seconds. */
 	readonly followUps?: Pick<MemberCompanyAuthority, "publisher">;
 	readonly store: Pick<FileSystemObjectStore, "get">;
 	readonly replication: Pick<ObjectGatewayReplication, "uploadWithAuthority">;
@@ -72,12 +46,10 @@ export interface MemberFolderCommitOptions {
 	readonly observation?: MemberRequestObservationSpan;
 }
 
-/** A new folder's entry; a file keeps its whole stored path too (the folder's path joined with its own). */
 type Content =
 	| { readonly path: string; readonly kind: "folder" }
 	| { readonly path: string; readonly whole: string; readonly kind: "file"; readonly text: string };
 
-/** One unit as the member sends it, checked. */
 type Unit =
 	| { readonly op: "write"; readonly path: string; readonly text: string; readonly expectedVersion?: string }
 	| {
@@ -137,14 +109,12 @@ function text(value: unknown): string {
 	return value;
 }
 
-/** A link's target: 1 to 4,095 bytes of text, kept exactly and never resolved. */
 function target(value: unknown): string {
 	if (typeof value !== "string" || !value || value.includes("\0") || LONE_SURROGATE.test(value)) return invalid();
 	if (Buffer.byteLength(value) > MAX_TARGET_BYTES) return invalid();
 	return value;
 }
 
-/** A file already in the folder, as an entry or a version names it: the core checks the member may read its bytes. */
 function reference(value: unknown): PlatformFileReference {
 	const input = object(value, ["manifestSha256", "fileSha256", "bytes", "mediaType", "executable"]);
 	if (
@@ -184,7 +154,6 @@ function unit(value: unknown): Unit {
 	const op = (value as { op?: unknown } | null)?.op;
 	switch (op) {
 		case "write": {
-			// Its text, or a file already in the folder: exactly one.
 			const input = object(value, ["op", "path"], ["text", "file", "expectedVersion"]);
 			if (Object.hasOwn(input, "text") === Object.hasOwn(input, "file")) return invalid();
 			return Object.hasOwn(input, "text")
@@ -206,7 +175,6 @@ function unit(value: unknown): Unit {
 				path: folder,
 				contents: input.contents.map((item): Content => {
 					const kind = (item as { kind?: unknown } | null)?.kind;
-					// Each entry's joined path is checked here, as the core checks it, so a refusal never follows staged bytes.
 					if (kind === "folder") return { path: innerPath(folder, object(item, ["path", "kind"]).path), kind };
 					if (kind !== "file") return invalid();
 					const file = object(item, ["path", "kind", "text"]);
@@ -228,7 +196,6 @@ function unit(value: unknown): Unit {
 	}
 }
 
-/** The member's request, checked: its operation key (the member's part) and units. */
 export function memberFolderCommitRequest(value: unknown): { operationKey: string; units: Unit[] } {
 	const input = object(value, ["schema", "operationKey", "units"]);
 	if (input.schema !== "qorpera.member-folder-commit/v1") invalid();
@@ -242,7 +209,6 @@ export function memberFolderCommitRequest(value: unknown): { operationKey: strin
 			total += Buffer.byteLength(item.text);
 			files++;
 		}
-		// A state file's bytes are read back for its parse, as a text is staged; any other file is the core's alone.
 		if (item.op === "write" && "file" in item && companyStatePath(item.path)) {
 			if (item.file.bytes > MAX_FILE_BYTES) throw new ObjectDependencyError(413);
 			total += item.file.bytes;
@@ -259,8 +225,7 @@ export function memberFolderCommitRequest(value: unknown): { operationKey: strin
 	return { operationKey: input.operationKey as string, units };
 }
 
-/** A unit at or under QorperaOS/human-tasks/: a person's save there queues a wake only P31 delivers (H2c), so it
- * waits. */
+// WHY: Writes under QorperaOS/human-tasks/ are held until P31 wake delivery ships.
 export function memberFolderUnitHeld(item: Unit): boolean {
 	const held = (value: string) => {
 		const below = osRelative(companyPathKey(value));
@@ -269,8 +234,6 @@ export function memberFolderUnitHeld(item: Unit): boolean {
 	return item.op === "move" ? held(item.from) || held(item.to) : held(item.path);
 }
 
-/** A state file's entry for the commit's hook, from the text being staged: its parse, or its problems. Null for any
- * other path (RUNTIME-COMPANY-STATE-FILES.md §8, as the runtime's `structured`). */
 export function memberFolderStructured(filePath: string, fileText: string): Record<string, unknown> | null {
 	const where = companyStatePath(filePath);
 	if (!where) return null;
@@ -287,8 +250,6 @@ export function memberFolderStructured(filePath: string, fileText: string): Reco
 		: { path: filePath, kind: where.kind, problems: parsed.problems };
 }
 
-/** As `memberFolderStructured`, from a file's bytes: bytes that are not strict UTF-8 are the writer's own `encoding`
- * problem (RUNTIME-COMPANY-STATE-FILES.md §8). */
 export function memberFolderStructuredBytes(filePath: string, bytes: Uint8Array): Record<string, unknown> | null {
 	const where = companyStatePath(filePath);
 	if (!where) return null;
@@ -307,12 +268,17 @@ export function memberFolderStructuredBytes(filePath: string, bytes: Uint8Array)
 
 const mediaType = (filePath: string) => (filePath.toLowerCase().endsWith(".md") ? "text/markdown" : "text/plain");
 
-async function body(request: IncomingMessage, observation?: MemberRequestObservationSpan): Promise<unknown> {
+async function body(
+	request: IncomingMessage,
+	signal: AbortSignal,
+	observation?: MemberRequestObservationSpan,
+): Promise<unknown> {
 	const length = request.headers["content-length"];
 	if (!length || !/^[1-9][0-9]{0,6}$/.test(length) || request.headers["content-type"] !== "application/json")
 		throw new ObjectDependencyError(400);
 	if (Number(length) > MAX_BODY_BYTES) throw new ObjectDependencyError(413);
 	const bytes = await readBoundedIncomingBody(request, Number(length), 5_000, {
+		signal,
 		onBytes: (count) => observation?.update({ requestBodyBytes: count }),
 	});
 	try {
@@ -324,7 +290,6 @@ async function body(request: IncomingMessage, observation?: MemberRequestObserva
 
 type MemberActor = Extract<FolderWriterActor, { kind: "member" }>;
 
-/** The writer check's answer: the member's own actor and the company (the chat image route's member too). */
 export function memberFolderWriter(value: unknown): { actor: MemberActor; profileId: string } {
 	const input = value as { schema?: unknown; actor?: unknown; profileId?: unknown } | null;
 	const actor = input?.actor as { kind?: unknown; userId?: unknown } | null | undefined;
@@ -346,9 +311,6 @@ export function memberFolderWriter(value: unknown): { actor: MemberActor; profil
 	return { actor: { kind: "member", userId: actor.userId }, profileId: input.profileId };
 }
 
-/** Asks the core to follow a saved commit up now (`qorpera_folder_follow_up_commit`, F2's P15): one subject a call,
- * again while it answers `more`. A best effort: any error, an unexpected answer, the call budget or the time budget ends
- * it, and the core's own step converges the rest. Before P15 the function does not exist and the first call fails. */
 export async function followUpMemberCommit(
 	authority: Pick<MemberCompanyAuthority, "publisher">,
 	environmentId: string,
@@ -376,7 +338,7 @@ export async function followUpMemberCommit(
 			if (answer?.schema !== "qorpera.folder-follow-up/v1" || answer.more !== true) break;
 		}
 	} catch {
-		/* Best effort: the core's own step follows the commit up. */
+		// WHY: Best-effort immediate convergence; the background follow-up queue retries within seconds.
 	} finally {
 		clearTimeout(timer);
 		signal.removeEventListener("abort", onAbort);
@@ -399,12 +361,16 @@ export async function serveMemberFolderCommit(
 	const environmentId = match[1]!;
 	const observation = options.observation;
 	observation?.operation("command_submit");
-	const { operationKey, units } = memberFolderCommitRequest(await body(request, observation));
 	const controller = new AbortController();
+	const disconnected = () => {
+		if (!response.writableFinished) controller.abort(new ObjectDependencyError(503));
+	};
+	response.once("close", disconnected);
 	const timer = setTimeout(() => controller.abort(new ObjectDependencyError(503)), 30_000);
 	const signal = controller.signal;
 	let held: string | undefined;
 	try {
+		const { operationKey, units } = memberFolderCommitRequest(await body(request, signal, observation));
 		const member = memberFolderWriter(
 			await options.authority.member(
 				"qorpera_member_folder_writer",
@@ -438,20 +404,26 @@ export async function serveMemberFolderCommit(
 				stepSignal,
 				{ profileId: member.profileId, objectConcurrency },
 			);
-		// A state file named by its reference is read back for its parse before any byte is staged, as the member may
-		// read it: bytes it may not read, or that are not the reference's, refuse the change set.
-		const readBack = new Map<Unit, Record<string, unknown> | null>();
-		for (const item of units)
-			if (item.op === "write" && "file" in item && companyStatePath(item.path)) {
+		const stateFileUnits = units.filter(
+			(item): item is Extract<Unit, { op: "write"; file: PlatformFileReference }> =>
+				item.op === "write" && "file" in item && Boolean(companyStatePath(item.path)),
+		);
+		const readBackEntries = await mapBounded(
+			stateFileUnits,
+			PLATFORM_STAGE_CONCURRENCY,
+			async (item, _index, stepSignal) => {
 				let bytes: Uint8Array;
 				try {
-					bytes = await folder.read(environmentId, item.file, MAX_FILE_BYTES, signal);
+					bytes = await folder.read(environmentId, item.file, MAX_FILE_BYTES, stepSignal);
 				} catch (error) {
 					if (!(error instanceof PlatformFolderProblem)) throw error;
 					throw new ObjectDependencyError(error.code === "file_too_large" ? 413 : 400);
 				}
-				readBack.set(item, memberFolderStructuredBytes(item.path, bytes));
-			}
+				return [item, memberFolderStructuredBytes(item.path, bytes)] as const;
+			},
+			signal,
+		);
+		const readBack = new Map<Unit, Record<string, unknown> | null>(readBackEntries);
 		const structuredByUnit = new Map<Unit, Record<string, unknown>[]>();
 		const toStage: { path: string; text: string }[] = [];
 		for (const item of units) {
@@ -470,7 +442,7 @@ export async function serveMemberFolderCommit(
 				if (entries.length) structuredByUnit.set(item, entries);
 			}
 		}
-		const objectConcurrency = toStage.length > 1 ? 1 : PLATFORM_STAGE_CONCURRENCY;
+		const objectConcurrency = toStage.length > 1 ? 2 : PLATFORM_STAGE_CONCURRENCY;
 		const stagedFiles = await mapBounded(
 			toStage,
 			PLATFORM_STAGE_CONCURRENCY,
@@ -527,10 +499,6 @@ export async function serveMemberFolderCommit(
 		} | null;
 		if (answer?.schema !== "qorpera.folder-commit/v1" || !Array.isArray(answer.units))
 			throw new ObjectDependencyError(503);
-		// Something was saved: what it starts, a hire's first run or an archive's clean-up, is done before the answer,
-		// while the request has time left. The member's slot is free meanwhile. A replay of a saved change set is
-		// followed up again on purpose: it is harmless (a subject already followed up has nothing left to do), and a
-		// replay is usually the retry of an answer that was lost, perhaps before its follow-up ran.
 		inFlight.delete(member.actor.userId);
 		held = undefined;
 		const left = FOLLOW_UP_LATEST_MS - (Date.now() - started);
@@ -554,6 +522,7 @@ export async function serveMemberFolderCommit(
 		response.end(encoded);
 	} finally {
 		clearTimeout(timer);
+		response.off("close", disconnected);
 		if (held) inFlight.delete(held);
 	}
 }

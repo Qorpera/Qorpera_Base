@@ -15,51 +15,32 @@ import {
 	writeHookFile,
 	writeMailboxFile,
 } from "@qorpera/cloud-client/company-state-files";
-import { withAbortScopes, withDefaultTimeout } from "./abort-scope.ts";
+import { SHA256_HEX_PATTERN as SHA256 } from "@qorpera/contracts";
+import { withDefaultTimeout } from "./abort-scope.ts";
 import type { MemberCompanyAuthority } from "./member-company-authority.ts";
 import { UUID } from "./native-objects.ts";
 import type { FileSystemObjectStore } from "./object-store.ts";
 import {
 	closedFolderRecord,
+	commitReasonCode,
 	commitUnitOutcome,
 	drainPlatformClaims,
-	PlatformFolderProblem,
+	finishPlatformClaim,
 	PlatformFolderWriter,
 	type PlatformFolderWriterOptions,
 	platformFolderProblem,
-	platformFolderProblemCode,
+	runPlatformClaimOnce,
+	validatePlatformWorkerLease,
 } from "./platform-folder-writer.ts";
 import type { ObjectGatewayReplication } from "./replication.ts";
 
-/*
- * The vault's connection-file writer (core C3, P22b; deploy/first-node/RUNTIME-COMPANY-STATE-FILES.md §2 "How it is
- * written"). The vault marks a company connection's file due in its own transaction (P22a); this writer claims one
- * due connection at a time, brings `QorperaOS/connections/<name>.md` to what the claim says (write, or delete when the
- * account is gone), commits it as the platform in one unit, and finishes the claim. The vault stays the authority: no
- * tool reads the file to act, and the file may trail the vault by seconds.
- *
- * Nothing secret ever reaches the file: the settings come from the claim's allow-list only, a claim carrying any
- * other field is refused unread, and the text below the settings is the company's own (kept as it is). Problems are
- * reported as codes, never with a message. Built switched off: the gateway runs it only with
- * QORPERA_CONNECTION_FILE_WRITER=1.
- *
- * Since E1 (folder core C4, 20260930060000) a claim's subject is a vault secret, a hook or a mailbox (`subjectKind`), and
- * the file is QorperaOS/connections/<name>.md, QorperaOS/connections/hook-<name>.md or
- * QorperaOS/connections/mailbox-<name>.md. A hook's file never shows its address (a capability) or a signing secret, and
- * a new one starts with the hook's purpose (`body`). A claim without `subjectKind` (before E1's migration) is a vault
- * secret's.
- */
-
-const SHA256 = /^[0-9a-f]{64}$/;
 const OPERATION = /^[a-z][a-z0-9_]{0,63}$/;
-/** Each subject's own file names, below QorperaOS/: a vault file never takes a hook's or a mailbox's prefix. */
 const SUBJECT_PATHS = {
 	vault: /^connections\/(?!hook-|mailbox-)[a-z0-9]+(?:-[a-z0-9]+)*\.md$/,
 	hook: /^connections\/hook-[a-z0-9]+(?:-[a-z0-9]+)*\.md$/,
 	mailbox: /^connections\/mailbox-[a-z0-9]+(?:-[a-z0-9]+)*\.md$/,
 } as const;
 export type ConnectionSubjectKind = keyof typeof SUBJECT_PATHS;
-/** Every field a claim may carry; any other refuses it (E1 adds subjectKind, and body for a hook or a mailbox). */
 const CLAIM_KEYS = [
 	"schema",
 	"secretId",
@@ -74,23 +55,16 @@ const CLAIM_KEYS = [
 	"path",
 	"current",
 ] as const;
-/** The allow-list of a connection file's settings (P22a's): nothing else of the vault's rows is written. */
 const SETTINGS_KEYS = ["id", "service", "account", "status", "actions", "connectedBy", "connectedAt"] as const;
 const WEBSITE_KEYS = ["site", "twoStep", "openedFor"] as const;
 const CURRENT_KEYS = ["path", "version", "manifestSha256", "fileSha256", "bytes", "mediaType"] as const;
 const STATUSES = new Set(["connected", "broken", "pending", "needs_person"]);
-/** The allow-lists of a hook's and a mailbox's settings (E1's state): never an address of a hook, never a secret. */
 const HOOK_KEYS = ["id", "name", "proof", "status", "maxBodyBytes", "perMinute", "createdBy", "createdAt"] as const;
 const MAILBOX_KEYS = ["id", "address", "status", "createdBy", "createdAt"] as const;
 const HOOK_STATUSES = new Set(["active", "paused"]);
 const MEDIA_TYPE = "text/markdown";
-/** A structured file is at most 64 KiB (core §5). */
 const MAX_FILE_BYTES = 64 * 1024;
-/** A taken name is numbered -2, -3 …, at most this many times. */
 const NAME_TRIES = 20;
-/** A claim and a finish get their own short deadline, so a drain that ran out of time still takes and closes a claim
- * whole. */
-const FINISH_MS = 15_000;
 
 export type ConnectionSettings = Omit<ConnectionFile, "kind" | "purpose">;
 export type HookSettings = Omit<HookFile, "kind" | "purpose">;
@@ -111,26 +85,18 @@ export interface ConnectionFileClaim {
 	readonly environmentId: string;
 	readonly generation: number;
 	readonly operationKey: string;
-	/** False: the file goes (a revoked secret, a closed account). */
 	readonly present: boolean;
 	readonly settings: ConnectionSettings | HookSettings | MailboxSettings | null;
-	/** A hook's or a mailbox's purpose, which a new file starts with; null for a vault secret's. */
 	readonly body: string | null;
-	/** A new file's path. */
 	readonly path: string | null;
 	readonly current: CurrentFile | null;
 }
 
 const problem = platformFolderProblem;
 
-/** A commit's reason as a problem code the finish accepts; anything else is `refused`. */
-const reasonCode = (reason: string): string => (/^[a-z][a-z0-9_]{0,63}$/.test(reason) ? reason : "refused");
-
-/** Text of 1 to `max` characters, counted as the database and the parser count them (code points). */
 const text = (value: unknown, max: number): string =>
 	typeof value === "string" && value.length >= 1 && [...value].length <= max ? value : problem("claim_invalid");
 
-/** The claim's settings, by the allow-list: a field outside it, or a value of the wrong shape, refuses the claim. */
 export function parseConnectionSettings(value: unknown): ConnectionSettings {
 	const website = (value as Record<string, unknown> | null)?.service === "website";
 	const input = closedFolderRecord(
@@ -174,7 +140,6 @@ const WHOLE = (value: unknown, min: number, max: number): number =>
 		? (value as number)
 		: problem("claim_invalid");
 
-/** A hook's claimed settings, by E1's allow-list. */
 export function parseHookSettings(value: unknown): HookSettings {
 	const input = closedFolderRecord(value, HOOK_KEYS, "claim_invalid");
 	const name = text(input.name, 64);
@@ -193,7 +158,6 @@ export function parseHookSettings(value: unknown): HookSettings {
 	};
 }
 
-/** A mailbox's claimed settings, by E1's allow-list. */
 export function parseMailboxSettings(value: unknown): MailboxSettings {
 	const input = closedFolderRecord(value, MAILBOX_KEYS, "claim_invalid");
 	const address = text(input.address, 254);
@@ -209,19 +173,16 @@ export function parseMailboxSettings(value: unknown): MailboxSettings {
 	};
 }
 
-/** The subject a claim names: `subjectKind` when it carries one (E1), else a vault secret. */
 function claimSubjectKind(input: Record<string, unknown> | null): ConnectionSubjectKind {
 	if (!input || !Object.hasOwn(input, "subjectKind")) return "vault";
 	const kind = input.subjectKind;
 	return kind === "vault" || kind === "hook" || kind === "mailbox" ? kind : problem("claim_invalid");
 }
 
-/** The operation key the database gives a subject's claim. */
 export function connectionFileOperationKey(kind: ConnectionSubjectKind, id: string, generation: number): string {
 	return `${kind === "vault" ? "connection" : kind}-file:${id}:${generation}`;
 }
 
-/** A claim answer (`qorpera.connection-file-claim/v1`), checked field by field; null when nothing is due. */
 export function parseConnectionFileClaim(value: unknown): ConnectionFileClaim | null {
 	if (value === null) return null;
 	const kind = claimSubjectKind(value && typeof value === "object" ? (value as Record<string, unknown>) : null);
@@ -294,7 +255,6 @@ export function parseConnectionFileClaim(value: unknown): ConnectionFileClaim | 
 	};
 }
 
-/** The file's settings as setCompanyStateSettings names them. */
 function settingsChanges(settings: ConnectionSettings): Record<string, CompanyStateSetting> {
 	return {
 		id: settings.id,
@@ -310,11 +270,6 @@ function settingsChanges(settings: ConnectionSettings): Record<string, CompanySt
 	};
 }
 
-/**
- * The file's text for the claim's settings. An existing connection file keeps every byte but the settings that
- * changed (its text below them is the company's, and its layout the writer's or a member's); a file the parser
- * refuses keeps its text below the settings block; a new file is the canonical writer's.
- */
 export function connectionFileText(path: string, settings: ConnectionSettings, current: string | null): string {
 	if (current !== null) {
 		const parsed = parseCompanyStateFile(path, current);
@@ -343,7 +298,6 @@ export function connectionFileText(path: string, settings: ConnectionSettings, c
 	return writeConnectionFile({ ...settings, purpose: current === null ? "" : bodyOf(current) });
 }
 
-/** A hook's settings as setCompanyStateSettings names them. */
 function hookChanges(settings: HookSettings): Record<string, CompanyStateSetting> {
 	return {
 		id: settings.id,
@@ -357,7 +311,6 @@ function hookChanges(settings: HookSettings): Record<string, CompanyStateSetting
 	};
 }
 
-/** A mailbox's settings as setCompanyStateSettings names them. */
 function mailboxChanges(settings: MailboxSettings): Record<string, CompanyStateSetting> {
 	return {
 		id: settings.id,
@@ -368,11 +321,6 @@ function mailboxChanges(settings: MailboxSettings): Record<string, CompanyStateS
 	};
 }
 
-/**
- * A hook's or a mailbox's file text for the claim's settings (E1), as connectionFileText does a vault file's: an existing
- * file of the kind keeps every byte but the settings that changed; anything else keeps its text below the settings; a new
- * file is the canonical writer's, starting with the hook's purpose.
- */
 export function hookFileText(
 	kind: "hook" | "mailbox",
 	path: string,
@@ -402,7 +350,6 @@ export function hookFileText(
 		: writeMailboxFile({ ...(settings as MailboxSettings), purpose });
 }
 
-/** The text below a settings block, trimmed as a parse keeps it; the whole text when there is no block. */
 function bodyOf(text: string): string {
 	const lines = (text.charCodeAt(0) === 0xfeff ? text.slice(1) : text).split("\n");
 	const bare = (line: string) => line.replace(/\r$/, "");
@@ -411,8 +358,6 @@ function bodyOf(text: string): string {
 	return (close < 0 ? text : lines.slice(close + 1).join("\n")).trim();
 }
 
-/** The next name to try after `path` (QorperaOS/connections/<name>.md) was taken: -2, -3 …, cut so the name stays
- * within the name rule. */
 export function numberedConnectionPath(path: string, number: number): string {
 	const base = (osRelative(path) ?? "").slice("connections/".length, -".md".length);
 	const suffix = `-${number}`;
@@ -426,7 +371,6 @@ export interface ConnectionFileWriterOptions {
 	readonly authority: Pick<MemberCompanyAuthority, "publisher">;
 	readonly store: Pick<FileSystemObjectStore, "get">;
 	readonly replication: Pick<ObjectGatewayReplication, "uploadWithAuthority">;
-	/** Where a file this gateway's store lacks is read instead (PlatformFolderWriter's). */
 	readonly readFallback?: PlatformFolderWriterOptions["readFallback"];
 	readonly leaseSeconds?: number;
 }
@@ -437,71 +381,56 @@ export class ConnectionFileWriter {
 	readonly #leaseSeconds: number;
 
 	constructor(options: ConnectionFileWriterOptions) {
-		if (!UUID.test(options.workerId)) throw new Error("Connection file writer identity is invalid");
+		this.#leaseSeconds = validatePlatformWorkerLease(
+			"Connection file writer",
+			options.workerId,
+			options.leaseSeconds,
+			120,
+		);
 		this.#options = options;
 		this.#folder = new PlatformFolderWriter(options);
-		this.#leaseSeconds = options.leaseSeconds ?? 120;
-		if (!Number.isSafeInteger(this.#leaseSeconds) || this.#leaseSeconds < 30 || this.#leaseSeconds > 900)
-			throw new Error("Connection file writer lease is invalid");
 	}
 
-	/** Writes due files until none is due or `max` were handled. Returns how many were handled. */
 	writeDue(max = 20, signal?: AbortSignal): Promise<number> {
 		return withDefaultTimeout(signal, 240_000, (scoped) =>
 			drainPlatformClaims(max, () => this.writeOne(scoped), scoped),
 		);
 	}
 
-	/** Claims one due connection and brings its file to the claim; false when nothing is due. */
 	writeOne(signal?: AbortSignal): Promise<boolean> {
 		return withDefaultTimeout(signal, 60_000, (scoped) => this.#writeOne(scoped));
 	}
 
-	async #writeOne(signal: AbortSignal): Promise<boolean> {
-		// The claim gets its own short deadline, as the finish does: a drain whose budget ends during the call would
-		// otherwise reject a claim the database may already have committed.
-		const answer = await withAbortScopes(
-			[],
-			(claimSignal) =>
-				this.#options.authority.publisher(
-					"qorpera_claim_connection_file",
-					{ p_worker: this.#options.workerId, p_lease_seconds: this.#leaseSeconds },
-					claimSignal,
-				),
-			FINISH_MS,
-		);
-		let claim: ConnectionFileClaim | null;
-		try {
-			claim = parseConnectionFileClaim(answer);
-		} catch (error) {
-			// A claim that names its connection and generation is finished with the problem; anything else is left to its
-			// lease.
-			const input = answer as { secretId?: unknown; generation?: unknown } | null;
-			if (
-				error instanceof PlatformFolderProblem &&
-				typeof input?.secretId === "string" &&
-				UUID.test(input.secretId) &&
-				Number.isSafeInteger(input.generation)
-			) {
-				let kind: ConnectionSubjectKind;
-				try {
-					kind = claimSubjectKind(answer as Record<string, unknown>);
-				} catch {
-					throw error;
+	#writeOne(signal: AbortSignal): Promise<boolean> {
+		return runPlatformClaimOnce({
+			authority: this.#options.authority,
+			workerId: this.#options.workerId,
+			leaseSeconds: this.#leaseSeconds,
+			claimMethod: "qorpera_claim_connection_file",
+			parseClaim: parseConnectionFileClaim,
+			onInvalidClaim: async (answer, code) => {
+				const input = answer as { secretId?: unknown; generation?: unknown } | null;
+				if (
+					typeof input?.secretId === "string" &&
+					UUID.test(input.secretId) &&
+					Number.isSafeInteger(input.generation)
+				) {
+					let kind: ConnectionSubjectKind;
+					try {
+						kind = claimSubjectKind(answer as Record<string, unknown>);
+					} catch {
+						return;
+					}
+					await this.#finish(kind, input.secretId, input.generation as number, code);
 				}
-				await this.#finish(kind, input.secretId, input.generation as number, error.code);
-			}
-			throw error;
-		}
-		if (!claim) return false;
-		let code: string | null = null;
-		try {
-			await this.#converge(claim, signal);
-		} catch (error) {
-			code = platformFolderProblemCode(error);
-		}
-		await this.#finish(claim.subjectKind, claim.secretId, claim.generation, code);
-		return true;
+			},
+			execute: async (claim, scoped) => {
+				await this.#converge(claim, scoped);
+				return null;
+			},
+			finish: (claim, code) => this.#finish(claim.subjectKind, claim.secretId, claim.generation, code),
+			signal,
+		});
 	}
 
 	async #converge(claim: ConnectionFileClaim, signal: AbortSignal): Promise<void> {
@@ -516,8 +445,7 @@ export class ConnectionFileWriter {
 					signal,
 				),
 			);
-			// Not saved (a member moved the file meanwhile, say): back off; the next claim finds it through the index.
-			if (unit.outcome !== "saved") problem(reasonCode(unit.reason ?? unit.outcome));
+			if (unit.outcome !== "saved") problem(commitReasonCode(unit.reason ?? unit.outcome));
 			return;
 		}
 		const fileKind = claim.subjectKind === "vault" ? "connection" : claim.subjectKind;
@@ -546,7 +474,6 @@ export class ConnectionFileWriter {
 		if (existing !== null && next === existing) return;
 		const bytes = new TextEncoder().encode(next);
 		if (bytes.byteLength > MAX_FILE_BYTES) return problem("file_too_large");
-		// The same bytes under any name: staged once.
 		const file = await this.#folder.stage(
 			claim.environmentId,
 			bytes,
@@ -581,39 +508,24 @@ export class ConnectionFileWriter {
 				),
 			);
 			if (unit.outcome === "saved") return;
-			// A new file whose name another file took gets the next number; anything else is the claim's problem.
-			if (current || unit.reason !== "exists") return problem(reasonCode(unit.reason ?? unit.outcome));
+			if (current || unit.reason !== "exists") return problem(commitReasonCode(unit.reason ?? unit.outcome));
 			path = numberedConnectionPath(claim.path as string, attempt + 1);
 		}
 		problem("name_taken");
 	}
 
-	/** Closes a claim on its own short deadline. `finished: false` means another writer holds the connection now: its
-	 * claim converges the file, so there is nothing to do. */
-	async #finish(
-		kind: ConnectionSubjectKind,
-		secretId: string,
-		generation: number,
-		code: string | null,
-	): Promise<void> {
-		const answer = (await withAbortScopes(
-			[],
-			(finishSignal) =>
-				this.#options.authority.publisher(
-					"qorpera_finish_connection_file",
-					{
-						p_worker: this.#options.workerId,
-						p_secret_id: secretId,
-						p_generation: generation,
-						p_problem: code,
-						// A vault secret's finish names no kind, so a database from before E1 takes it as before.
-						...(kind === "vault" ? {} : { p_subject_kind: kind }),
-					},
-					finishSignal,
-				),
-			FINISH_MS,
-		)) as { schema?: unknown; finished?: unknown } | null;
-		if (answer?.schema !== "qorpera.connection-file-finish/v1" || typeof answer.finished !== "boolean")
-			problem("finish_invalid");
+	#finish(kind: ConnectionSubjectKind, secretId: string, generation: number, code: string | null): Promise<void> {
+		return finishPlatformClaim(
+			this.#options.authority,
+			"qorpera_finish_connection_file",
+			{
+				p_worker: this.#options.workerId,
+				p_secret_id: secretId,
+				p_generation: generation,
+				p_problem: code,
+				...(kind === "vault" ? {} : { p_subject_kind: kind }),
+			},
+			"qorpera.connection-file-finish/v1",
+		);
 	}
 }
