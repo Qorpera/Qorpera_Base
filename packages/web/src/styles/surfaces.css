@@ -575,6 +575,7 @@ a.surface-address-row:hover { text-decoration: none; }
 }
 
 .surface-stage { position: relative; flex: 1; min-height: 0; display: flex; overflow: hidden; background: var(--bg); }
+.surface-stage[hidden] { display: none; }
 .surface-stage.is-resizing { user-select: none; cursor: col-resize; }
 .surface-stage.is-resizing .surface-canvas iframe { pointer-events: none; }
 .surface-canvas {

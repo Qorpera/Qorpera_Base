@@ -89,6 +89,12 @@ describe("surface notch track spacing", () => {
 		);
 	});
 
+	it("takes the hidden stage out of the page, so the framed workbench is the page's only child that grows", () => {
+		expect(declarations(".surface-stage")).toContain("display: flex");
+		expect(declarations(".surface-stage[hidden]")).toContain("display: none");
+		expect(declarations(".surface-page.is-workbench > .workbench")).toContain("flex: 1 1 0");
+	});
+
 	it("nests no :has() inside :has() in surfaces.css", () => {
 		const nested = [...surfacesCss.matchAll(/:has\(/g)].filter(({ index }) => {
 			let depth = 1;
