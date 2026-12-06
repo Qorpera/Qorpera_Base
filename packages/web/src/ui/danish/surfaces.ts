@@ -741,6 +741,8 @@ export const SURFACES: Record<string, string> = {
 	Version: "Version",
 	Session: "Session",
 	"Try live": "Prøv live",
+	"Ready to approve": "Klar til godkendelse",
+	"Nothing to approve yet": "Intet at godkende endnu",
 	"Approved and closed ({count})": "Godkendt og lukket ({count})",
 	"Back to sessions": "Tilbage til sessioner",
 	"Side panel": "Sidepanel",

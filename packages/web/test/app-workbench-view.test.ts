@@ -251,16 +251,19 @@ describe("AppWorkbenchView", () => {
 		const appView = await mountApp(store);
 		expect(appView.el.classList.contains("is-workbench")).toBe(true);
 		expect(appView.el.querySelector(".workbench")).not.toBeNull();
+		const sections = [...appView.el.querySelectorAll<HTMLElement>(".workbench-section")];
+		expect(sections.map((section) => section.querySelector(".workbench-section-head")?.textContent)).toEqual([
+			"Working1",
+			"Ready to approve1",
+		]);
 		const rows = [...appView.el.querySelectorAll<HTMLElement>(".workbench-session-row")];
 		expect(rows.map((row) => row.querySelector(".workbench-session-title")?.textContent)).toEqual([
-			"Auth refactor",
 			"Billing webhook",
+			"Auth refactor",
 		]);
-		expect(rows.map((row) => row.querySelector(".workbench-session-state")?.textContent)).toEqual([
-			"Ready",
-			"Working",
-		]);
-		expect(rows[1]?.querySelector(".surface-state.is-running")).not.toBeNull();
+		expect(rows[0]?.classList.contains("is-running")).toBe(true);
+		expect(rows.every((row) => row.querySelector(".workbench-session-time"))).toBe(true);
+		expect(appView.el.querySelector(".workbench-page .workbench-dot, .workbench-page .surface-state")).toBeNull();
 		expect(store.selectedTrackOf(SURFACE)).toBeNull();
 		expect(sheet(appView).hidden).toBe(true);
 		expect(appView.el.querySelector(".workbench-page-composer .workbench-composer")).not.toBeNull();
@@ -1171,7 +1174,7 @@ describe("AppWorkbenchView", () => {
 		});
 
 		expect(view.el.querySelector(".workbench-bar-left > .surface-pill-address")).not.toBeNull();
-		expect(q(view, ".workbench-session-list > .workbench-session-row .workbench-session-title").textContent).toBe(
+		expect(q(view, ".workbench-session-list > .workbench-section .workbench-session-title").textContent).toBe(
 			"Polish checkout",
 		);
 		const initialHistory = q<HTMLDetailsElement>(view, ".workbench-history");
@@ -1221,7 +1224,7 @@ describe("AppWorkbenchView", () => {
 		expect(headState(view)?.textContent).toBe("Approved");
 		expect(view.el.querySelector('[data-act="approve-session"]')).toBeNull();
 		await closeSession(view);
-		expect(view.el.querySelector(".workbench-session-list > .workbench-session-row")).toBeNull();
+		expect(view.el.querySelector(".workbench-session-list > .workbench-section")).toBeNull();
 		expect(view.el.querySelector(".workbench-session-empty")?.textContent).toBe(
 			"No sessions yet. Describe a change below to start one.",
 		);
@@ -1239,6 +1242,73 @@ describe("AppWorkbenchView", () => {
 		expect(setSurfaceAppRuntimeConfig).toHaveBeenCalledTimes(1);
 		expect(view.el.querySelector(".surface-address-saved")?.textContent).toContain("Saved");
 
+		view.dispose();
+		store.dispose();
+	});
+
+	it("groups failed, conflicted and quiet sessions into their blocks and keeps rows across progress ticks", async () => {
+		const webApp = appSummary();
+		const ids = [
+			"33333333-3333-4333-8333-333333333341",
+			"33333333-3333-4333-8333-333333333342",
+			"33333333-3333-4333-8333-333333333343",
+			"33333333-3333-4333-8333-333333333344",
+		];
+		const failed = session(["staged"], { id: ids[0], surfaceId: webApp.id, title: "Broken build", state: "failed" });
+		const conflicted = session([], {
+			id: ids[1],
+			surfaceId: webApp.id,
+			title: "Clashing header",
+			changes: [change(CHANGES[1], 1, "conflicted", { sessionId: ids[1], surfaceId: webApp.id })],
+		});
+		const quiet = session([], {
+			id: ids[2],
+			surfaceId: webApp.id,
+			title: "Just a question",
+			changes: [],
+			openChangeCount: 0,
+		});
+		let running = session([], {
+			id: ids[3],
+			surfaceId: webApp.id,
+			title: "Long refactor",
+			state: "running",
+			updatedAt: "2026-12-06T10:00:01Z",
+		});
+		const client = fakeClient({
+			listSurfaces: vi.fn(async () => [webApp]),
+			getSurfaceWorkspace: vi.fn(async () => workspace([failed, conflicted, quiet, running], { surface: webApp })),
+		});
+		const store = storeWith(client);
+		await store.load();
+		const view = await mountApp(store);
+		const unsub = store.store.subscribe(() => view.update());
+
+		const blocks = () =>
+			[...view.el.querySelectorAll<HTMLElement>(".workbench-section")].map((section) => [
+				section.querySelector(".workbench-section-head span")?.textContent,
+				[...section.querySelectorAll(".workbench-session-title")].map((el) => el.textContent),
+			]);
+		expect(blocks()).toEqual([
+			["Needs you", ["Broken build", "Clashing header"]],
+			["Working", ["Long refactor"]],
+			["Nothing to approve yet", ["Just a question"]],
+		]);
+		const failedRow = q(view, `[data-act="open-session"][data-session="${ids[0]}"]`);
+		expect(failedRow.querySelector(".workbench-session-state")?.textContent).toBe("Failed");
+		expect(failedRow.querySelector(".workbench-session-time")).toBeNull();
+		expect(
+			q(view, `[data-act="open-session"][data-session="${ids[1]}"]`).querySelector(".workbench-session-time"),
+		).not.toBeNull();
+
+		const runningRow = q(view, `[data-act="open-session"][data-session="${ids[3]}"]`);
+		running = { ...running, updatedAt: "2026-12-06T10:00:07Z", currentActivity: "Still going" };
+		await store.refreshWorkspace(SURFACE);
+		await flush();
+		view.update();
+		expect(q(view, `[data-act="open-session"][data-session="${ids[3]}"]`)).toBe(runningRow);
+
+		unsub();
 		view.dispose();
 		store.dispose();
 	});
@@ -1297,8 +1367,12 @@ describe("AppWorkbenchView", () => {
 		const view = await mountApp(store, { managesSites: () => true });
 
 		expect([...view.el.querySelectorAll(".workbench-session-title")].map((el) => el.textContent)).toEqual([
-			"Shopping List CSV export",
 			"Before writing any code, please ask me one quick clarifying question with 3…",
+			"Shopping List CSV export",
+		]);
+		expect([...view.el.querySelectorAll(".workbench-section-head")].map((el) => el.textContent)).toEqual([
+			"Needs you1",
+			"Ready to approve1",
 		]);
 
 		press(view, ".surface-pill-address");
