@@ -568,10 +568,10 @@ do $$ begin execute pg_temp.session_desktop_machine_patched(
 
 do $$ begin execute pg_temp.session_desktop_machine_patched(
 	'public.qorpera_list_agent_machines(uuid,uuid)'::regprocedure,
-	array[$old$					'machineId', listed.id,$old$,
-	$new$					'machineId', listed.id,
-					'surfaceSessionId', (select link.surface_session_id from public.qorpera_surface_session_computers as link
-						where link.machine_id = listed.id),$new$
+	array[$old$select jsonb_agg(jsonb_build_object($old$,
+	$new$select jsonb_agg(coalesce((select jsonb_build_object('surfaceSessionId', link.surface_session_id)
+				from public.qorpera_surface_session_computers as link where link.machine_id = listed.id), '{}'::jsonb)
+				|| jsonb_build_object($new$
 	]); end $$;
 
 do $$

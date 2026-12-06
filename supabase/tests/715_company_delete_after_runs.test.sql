@@ -75,7 +75,9 @@ begin
 			'public.qorpera_enqueue_deleted_profile_object_gc_on_profile_delete()'::regprocedure,
 			-- WHY: BEFORE DELETE trigger enqueues unrooted staged surface change files for GC (20260930924000); skips during company purge and never refuses a delete.
 			'public.qorpera_surface_changes_release_files_trigger()'::regprocedure,
-			'public.qorpera_capture_purged_member_chat_images()'::regprocedure);
+			'public.qorpera_capture_purged_member_chat_images()'::regprocedure,
+			-- WHY: AFTER DELETE on a session's machine link deletes that machine (20260930961000); skips during a company purge, never refuses.
+			'public.qorpera_surface_session_computer_unlinked()'::regprocedure);
 	if v_unexpected is not null then
 		raise exception 'Delete triggers the company purge does not know: %', v_unexpected;
 	end if;
