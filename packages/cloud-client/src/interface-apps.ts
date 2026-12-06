@@ -4,13 +4,6 @@ import { AGENT_COLOURS, type AgentColour, companyPathKey } from "./company-state
 import { INTERFACE_EMBLEMS, type InterfaceEmblem, isInterfaceName } from "./interfaces.ts";
 import { parseTomlSubset, TomlSubsetError } from "./toml-subset.ts";
 
-/* Interface apps (deploy/first-node/RUNTIME-INTERFACE-APPS.md, Jonas 5 November 2026): a small web page an agent makes
- * to show members something, kept as ordinary files in `apps/<name>/` of the Company File with an `app.toml` manifest.
- * The web runs it in the Company File's locked frame (packages/web/src/ui/page-frame.ts) and shows it as a page of its own.
- * This module is the format both sides read: names, the manifest's parser, which files an app may load, and the one
- * edit a reviewed post makes (`setAppPosted`). Browser-safe. */
-
-/** The folder at the top of the Company File that holds the apps. */
 export const APPS_FOLDER = "apps";
 export const APP_MANIFEST = "app.toml";
 export const APP_MANIFEST_MAX_BYTES = 4 * 1024;
@@ -19,9 +12,6 @@ export const APP_ABOUT_MAX_CHARS = 200;
 export const APP_DEFAULT_ENTRY = "index.html";
 export const APP_DEFAULT_EMBLEM: InterfaceEmblem = "page";
 export const OWED_APPS = Object.freeze(["products", "money", "ads"] as const);
-/** The live sources a manifest may ask for (§5). `questions`: the agents' open question cards that point at the app;
- * `data`: the company's databases, asked by their questions; `reading`: the company's reading of itself
- * (QorperaOS/vision/reading.md), its agents and whether it can run, as plain names (the `map` kit's first layer). */
 export const APP_READS = Object.freeze([
 	"files",
 	"tables",
@@ -34,20 +24,13 @@ export const APP_READS = Object.freeze([
 	"site",
 ] as const);
 export type AppRead = (typeof APP_READS)[number];
-/** The database name no company database may carry (the data gateway refuses it): its questions are the platform's own
- * numbers of the company (supabase/CLIENT-CONTRACT.md "The company's numbers"), answered in the data gateway's shape. */
 export const APP_NUMBERS_DATABASE = "qorpera";
 
-/** The read a question of the platform's numbers needs: `money` for `money-*`, `site` for `sites` and `site-*`; null for
- * a name that is neither, which is no question there. */
 export function appNumbersRead(question: string): "money" | "site" | null {
 	if (/^money-[a-z0-9]/.test(question)) return "money";
 	if (question === "sites" || /^site-[a-z0-9]/.test(question) || /^app-[a-z0-9]/.test(question)) return "site";
 	return null;
 }
-/** The folders at the top of the Company File that the platform writes or keeps (the agents' prompt: "the platform
- * writes digital-post/, bank/, members/ and hooks/"), by their keys (`companyPathKey`): an app's page reads no file in
- * them and its links open none (§4, §5). */
 export const APP_CLOSED_FOLDERS: readonly string[] = Object.freeze([
 	"qorperaos",
 	"hooks",
@@ -56,9 +39,6 @@ export const APP_CLOSED_FOLDERS: readonly string[] = Object.freeze([
 	"members",
 	"code",
 ]);
-/** What a manifest's `writes` may list (§5): `answers`, an answer to an agent's open question that points at the app,
- * and `table:<name>`, a row of that company table. The page only asks; the member allows each one on a bar the web
- * draws outside the app's frame, and the save is the member's own. */
 export const APP_WRITE_ANSWERS = "answers";
 export const APP_WRITE_TABLE = "table:";
 export const APP_WRITE_DATA = "data:";
@@ -67,12 +47,9 @@ export type AppWrite =
 	| `${typeof APP_WRITE_TABLE}${string}`
 	| `${typeof APP_WRITE_DATA}${string}/${string}`;
 export const APP_WRITES_MAX = 16;
-/** Tables no app writes: the platform's own pages keep them (who owns and supervises what, on Members). */
 export const APP_WRITE_KEPT_TABLES: readonly string[] = Object.freeze(["areas"]);
-/** What `writes` must be, as a problem says it. */
 export const APP_WRITES_SHAPE = `a list of at most ${APP_WRITES_MAX} of ${APP_WRITE_ANSWERS}, ${APP_WRITE_TABLE}<name>, and ${APP_WRITE_DATA}<database>/<change>`;
 
-/** The table a `writes` entry names, or null when the entry is not a table's. */
 export function appWriteTable(write: string): string | null {
 	return write.startsWith(APP_WRITE_TABLE) ? write.slice(APP_WRITE_TABLE.length) : null;
 }
@@ -91,7 +68,6 @@ export function appWriteData(write: string): { readonly database: string; readon
 	return { database, change };
 }
 
-/** A manifest's `writes` as given (a TOML or JSON list), checked: the entries without repeats, or why not. */
 export function parseAppWrites(
 	value: unknown,
 ): { readonly writes: readonly AppWrite[] } | { readonly problem: string } {
@@ -109,16 +85,6 @@ export function parseAppWrites(
 	return { writes };
 }
 
-/** The kits an app can be made from (RUNTIME-INTERFACE-APPS.md §3a and §3b): `save_app` writes the kit's own files
- * into the app's folder, and the agent writes only what the kit leaves to it. `explainer` is a short narrated video:
- * the kit writes `engine.js` and `index.html`, the agent `scenes.js`. `model`, `board`, `path` and `object` each draw
- * one visual form from one data file (Jonas, 13 November 2026: apps "are supposed to be objects, models, apps and
- * videos that are visual-first to let you see the company"): the kit writes `engine.js` and `index.html`, the agent
- * `<kit>.json` and the pictures it names. `curve`, `stack` and `shelf` are data kits of the same kind, each one big
- * shape (Jonas, 14 November 2026): a value over time, things that want a member's yes, the company's things side by
- * side. `map` draws the company, or an owner's area, as its things with layers to dive into (Jonas, 15 November 2026:
- * "Use a map kit"). `ring` and `flow` are two more such shapes (company views plan step 5): a year, a month or a week
- * as a ring, and money or people from where they come to where they go. */
 export const APP_KITS = Object.freeze([
 	"explainer",
 	"model",
@@ -227,20 +193,13 @@ export interface AppManifest {
 	readonly about: string | null;
 	readonly emblem: InterfaceEmblem;
 	readonly colour: AgentColour | null;
-	/** The page that opens, relative to the app's folder. */
 	readonly entry: string;
-	/** The agent that made it (its staff agent id), or null when a member wrote the manifest without one. */
 	readonly owner: string | null;
 	readonly posted: boolean;
 	readonly reads: readonly AppRead[];
-	/** What the page may ask the member to change (§5); empty for a page that only shows. */
 	readonly writes: readonly AppWrite[];
-	/** A concept of the company's product (Jonas, 8 November 2026: "vision alignment through concepts"): it shows in the
-	 * Concepts viewer, beside the company's other concepts, not as an app of its own. */
 	readonly concept: boolean;
-	/** A picture of the app, relative to its folder (.png, .jpg or .webp), shown as its thumbnail; null for none. */
 	readonly cover: string | null;
-	/** The kit the app is made from, or null for a page the agent wrote whole. A kit's page is `index.html`. */
 	readonly kit: AppKit | null;
 }
 
@@ -267,18 +226,14 @@ const KEYS = [
 	"cover",
 	"kit",
 ];
-/** The kinds a cover may be. */
 export const APP_COVER_KINDS: ReadonlySet<string> = new Set(["png", "jpg", "jpeg", "webp"]);
 
-/** A file's kind: its extension, lowercase, or "" for none. */
 export function appFileKind(path: string): string {
 	const name = path.slice(path.lastIndexOf("/") + 1);
 	const dot = name.lastIndexOf(".");
 	return dot > 0 ? name.slice(dot + 1).toLowerCase() : "";
 }
 
-/** A path inside an app's folder, as a manifest or a page names it: relative, `/`-separated, with no empty, `.` or `..`
- * part, no scheme, query or fragment, and no backslash. Answers the plain path, or null. `./` in front is allowed. */
 export function appRelativePath(value: string): string | null {
 	if (value.length === 0 || value.length > 1024 || /[\\\0?#]/.test(value) || /^[a-z][a-z0-9+.-]*:/i.test(value))
 		return null;
@@ -288,13 +243,10 @@ export function appRelativePath(value: string): string | null {
 	return path;
 }
 
-/** Where an app named `name` lives, or null for a name that is not an app's. */
 export function appFolder(name: string): string | null {
 	return isInterfaceName(name) ? `${APPS_FOLDER}/${name}` : null;
 }
 
-/** The app a company-relative path is in, with the path inside it: `apps/<name>/<inner>`. The folder itself has an
- * empty `inner`. Null for any other path, or a badly named app folder. */
 export function appPath(path: string): { readonly name: string; readonly inner: string } | null {
 	const key = companyPathKey(path);
 	if (!key.startsWith(`${APPS_FOLDER}/`)) return null;
@@ -305,13 +257,11 @@ export function appPath(path: string): { readonly name: string; readonly inner: 
 	return { name, inner: slash === -1 ? "" : rest.slice(slash + 1) };
 }
 
-/** Whether a path is an app's manifest. */
 export function isAppManifestPath(path: string): boolean {
 	const app = appPath(path);
 	return app !== null && app.inner === APP_MANIFEST;
 }
 
-/** Reads an `app.toml`. Every problem is found, with its line, so one fix can deal with all of them. */
 export function parseAppManifest(text: string): AppManifestParse {
 	if (new TextEncoder().encode(text).byteLength > APP_MANIFEST_MAX_BYTES)
 		return {
@@ -410,7 +360,6 @@ export function parseAppManifest(text: string): AppManifestParse {
 		else writes = parsed.writes;
 	}
 	const kit = choice("kit", APP_KITS);
-	// A kit writes its own page, so there is one place it opens.
 	if (kit !== null && entry !== APP_DEFAULT_ENTRY)
 		problem("entry", `an app made from a kit opens ${APP_DEFAULT_ENTRY}: leave entry out`);
 	if (problems.length > 0 || name === null) return { ok: false, problems };
@@ -420,12 +369,10 @@ export function parseAppManifest(text: string): AppManifestParse {
 	};
 }
 
-/** A TOML basic string. */
 export function tomlString(value: string): string {
 	return `"${value.replace(/[\\"]/g, (char) => `\\${char}`).replace(/[\0-\x1f\x7f]/g, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`)}"`;
 }
 
-/** A manifest written out, as `save_app` makes a new one. */
 export function writeAppManifest(manifest: AppManifest): string {
 	const lines = [`name = ${tomlString(manifest.name)}`];
 	if (manifest.about) lines.push(`about = ${tomlString(manifest.about)}`);
@@ -442,8 +389,6 @@ export function writeAppManifest(manifest: AppManifest): string {
 	return `${lines.join("\n")}\n`;
 }
 
-/** A manifest's text with `posted` set, every other byte as written: the line that sets it is changed in place, or a
- * line is added at the end. Null when the text is not a manifest that parses. */
 export function setAppPosted(text: string, posted: boolean): string | null {
 	const parsed = parseAppManifest(text);
 	if (!parsed.ok) return null;
@@ -455,7 +400,6 @@ export function setAppPosted(text: string, posted: boolean): string | null {
 	return check.ok && check.manifest.posted === posted ? next : null;
 }
 
-/** A link to an app in a message: `app:<name>`, exactly so. Answers the name, or undefined. */
 export function appLinkName(href: string): string | undefined {
 	if (!href.startsWith("app:")) return undefined;
 	const name = href.slice(4);

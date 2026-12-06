@@ -1,28 +1,26 @@
-/** Interfaces (contract, 2026-10-02 amendment "interfaces project company state from the company folder";
- * deploy/first-node/RUNTIME-INTERFACES.md): pages the company keeps as TOML files in its folder, and the tables
- * they read. Every writer and every reader (the web client's blocks, the runtime's interface tools, the folder's
- * save check) reads them through this one parser, so a file means the same thing wherever it is opened.
- *
- * A file is a strict subset of TOML 1.0 (./toml-subset.ts) with a closed set of keys per table: a key that isn't listed is refused, so a typo
- * never silently changes a page. Nothing here runs code from a file; the blocks and verbs are fixed lists.
- * Browser-safe, and the same bytes always give the same result, problems included. */
-
 import { UUID_PATTERN } from "@qorpera/contracts";
-import { AGENT_COLOURS, type AgentColour, companyPathKey, osPath, osRelative } from "./company-state-shared.ts";
+import {
+	AGENT_COLOURS,
+	type AgentColour,
+	capStateProblems,
+	clipShownText,
+	codePointLength,
+	companyPathKey,
+	LONE_SURROGATE_PATTERN,
+	osPath,
+	osRelative,
+} from "./company-state-shared.ts";
 import { parseTomlSubset, TomlSubsetError } from "./toml-subset.ts";
 
 export const INTERFACE_FORMAT = "qorpera.interface/v0";
 export const TABLE_FORMAT = "qorpera.table/v0";
 
-/** The folder core's bound for a checked file (RUNTIME-COMPANY-FOLDER-CORE.md §5). */
 export const INTERFACE_FILE_MAX_BYTES = 64 * 1024;
 export const INTERFACE_ORDER_MAX_BYTES = 16 * 1024;
 export const TABLE_FILE_MAX_BYTES = 16 * 1024;
-/** Every rows file is checked at save, inside the core's bound; a bigger table waits for the table store. */
 export const TABLE_ROWS_MAX_BYTES = 64 * 1024;
 export const INTERFACE_MAX_PROBLEMS = 50;
 const NAME_MAX_CHARS = 64;
-/** A table has 1–40 columns; a rows file's first line names at most as many. */
 const TABLE_MAX_COLUMNS = 40;
 
 export const INTERFACE_BLOCKS = Object.freeze([
@@ -47,7 +45,6 @@ export const INTERFACE_VERBS = Object.freeze([
 	"release",
 	"answer",
 ] as const);
-/** Verbs a block may list without defining a button for them. */
 export const INTERFACE_BUILT_IN_BUTTONS = Object.freeze(["answer", "take", "offer", "release"] as const);
 export const INTERFACE_EMBLEMS = Object.freeze([
 	"pulse",
@@ -60,7 +57,6 @@ export const INTERFACE_EMBLEMS = Object.freeze([
 	"hire",
 	"chart",
 	"page",
-	// 12 November 2026 (design page 6gSTTCcz3D8AjBpV3GmrH6): 14 more, so a member's picker has 24 to choose from.
 	"map",
 	"mountain",
 	"tent",
@@ -78,8 +74,6 @@ export const INTERFACE_EMBLEMS = Object.freeze([
 ] as const);
 export const INTERFACE_WIDTHS = Object.freeze(["full", "half", "third", "two-thirds"] as const);
 
-/** The sources a block may read, with the columns each one has (RUNTIME-INTERFACES.md §4). `table:<name>` and
- * `file:<path>` are not listed: a table's columns live in its own file, and a file is text. */
 export const INTERFACE_SOURCE_COLUMNS: Readonly<Record<string, readonly string[]>> = Object.freeze(
 	Object.fromEntries(
 		Object.entries({
@@ -152,18 +146,13 @@ export type InterfaceProblemCode =
 	| "outside_value"
 	| "row"
 	| "claim"
-	/** The save check's own codes (RUNTIME-INTERFACES.md §6.1): a file the format doesn't place or keep; no main
-	 * interface or two; an owners-only interface changed by someone else; `[write]`; `QorperaOS/tables/areas/`'s rules. */
 	| "placement"
 	| "main"
 	| "owners"
 	| "write"
 	| "areas"
-	/** An agent's change to a page or a table's layout (20260930510000, C6): agents author none. */
 	| "layout_authoring";
 
-/** One reason a file can't be saved, or a row can't be read. Lines count from 1 over the whole file; `key` is
- * the dotted place in the file, `view[1].block[0].from`. */
 export interface InterfaceProblem {
 	readonly line: number | null;
 	readonly key: string | null;
@@ -204,17 +193,13 @@ export interface InterfaceBlock {
 	readonly kind: InterfaceBlockKind;
 	readonly id: string | null;
 	readonly title: string | null;
-	/** The sources, in order; one except for a calendar, and none for a text block with inline text or a board
-	 * (whose parts name theirs). */
 	readonly from: readonly string[];
 	readonly width: InterfaceWidth;
 	readonly query: InterfaceQuery;
 	readonly buttons: readonly string[];
 	readonly opens: string | null;
-	/** text */
 	readonly show: "all" | "first-paragraph" | null;
 	readonly text: string | null;
-	/** numbers, chart, detail */
 	readonly value: string | null;
 	readonly target: string | null;
 	readonly trend: { readonly over: string; readonly weeks: number } | null;
@@ -228,23 +213,19 @@ export interface InterfaceBlock {
 		readonly target: string | null;
 		readonly weeks: number | null;
 	} | null;
-	/** list */
 	readonly line: string | null;
 	readonly sub: string | null;
 	readonly figure: string | null;
 	readonly status: string | null;
 	readonly chips: string | null;
 	readonly layout: "rows" | "cards";
-	/** table, detail, form */
 	readonly columns: readonly string[];
 	readonly lookups: Readonly<Record<string, InterfaceLookup>>;
 	readonly fields: readonly string[];
-	/** board */
 	readonly lanes: string | null;
 	readonly shared: string | null;
 	readonly openPile: boolean;
 	readonly parts: readonly InterfaceBoardPart[];
-	/** calendar */
 	readonly days: number | null;
 }
 
@@ -334,13 +315,10 @@ export type InterfaceStatePathKind = "interface" | "interface-order" | "table" |
 
 export interface InterfaceStatePath {
 	readonly kind: InterfaceStatePathKind;
-	/** The interface's folder name, or the table's stem; null for `QorperaOS/interfaces/order.md`. */
 	readonly name: string | null;
 }
 
 const UUID = UUID_PATTERN;
-/** The id a new interface or table is given, as its refusal says: the pattern refuses many a made-up one, like
- * 11111111-2222-3333-4444-555555555555, so "a lowercase uuid" alone does not say what to change. */
 const NEW_UUID =
 	"a new random lowercase uuid (version 4): 8-4-4-4-12 hex digits, the third group starting with 4 and the fourth with 8, 9, a or b";
 const NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
@@ -351,17 +329,11 @@ const TEMPLATE_PUBLISHER = /^[a-z0-9]+(?:-[a-z0-9]+)*\/[a-z0-9]+(?:-[a-z0-9]+)*$
 const SEMVER = /^(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})$/;
 const CURRENCY = /^[A-Z]{3}$/;
 const NOT_ONE_LINE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
-/** Controls a multi-line text never holds: everything but tab and line feed. */
 const NOT_TEXT = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/;
-/** Direction controls, which can make a text read differently from what it says. */
 const BIDI = /[\u202a-\u202e\u2066-\u2069]/;
-const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
 const encoder = new TextEncoder();
 
-/** Decodes a file's bytes the way the save path must: strict UTF-8 that keeps a leading byte order mark, so the
- * text's sha256 matches the saved bytes (the commit compares them). A default TextDecoder drops the mark, which
- * would make a `rows.csv` exported from a spreadsheet fail that comparison. The parsers drop the mark themselves
- * where the format allows one (rows and order.md) and refuse it in TOML. Null when the bytes aren't UTF-8. */
+// WHY: Preserve leading BOM so decoded text sha256 matches committed bytes; parsers strip BOM where permitted.
 export function decodeInterfaceFile(bytes: Uint8Array): string | null {
 	try {
 		return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
@@ -370,8 +342,6 @@ export function decodeInterfaceFile(bytes: Uint8Array): string | null {
 	}
 }
 
-/** Which interface file a path is, decided on the folder's key like the state files: under QorperaOS/interfaces/ and
- * QorperaOS/tables/. */
 export function interfaceStatePath(path: string): InterfaceStatePath | null {
 	const below = osRelative(companyPathKey(path));
 	if (below === null) return null;
@@ -390,16 +360,12 @@ export function interfaceStatePath(path: string): InterfaceStatePath | null {
 	return null;
 }
 
-/** A folder or table name: lowercase a–z, digits and single hyphens, at most 64 characters. */
 export function isInterfaceName(value: string): boolean {
 	return value.length > 0 && value.length <= NAME_MAX_CHARS && NAME.test(value);
 }
 
-/** Problems with the path itself: a file under `QorperaOS/interfaces/` or `QorperaOS/tables/` that the format doesn't
- * place. */
 export function interfacePathProblems(path: string): InterfaceProblem[] {
 	if (encoder.encode(path).length > 4096) {
-		// Too long to be anywhere in the folder; only this format's own paths are refused here.
 		const head = (osRelative(path.replace(/^\/+/, "").slice(0, 32)) ?? "").slice(0, 11).toLowerCase();
 		return head.startsWith("interfaces/") || head.startsWith("tables/") || head === "interfaces" || head === "tables"
 			? [problem(null, null, "too_large", "The path is longer than the folder allows (4,096 bytes).")]
@@ -409,14 +375,11 @@ export function interfacePathProblems(path: string): InterfaceProblem[] {
 	let end = path.length;
 	while (start < end && path[start] === "/") start++;
 	while (end > start && path[end - 1] === "/") end--;
-	// Below QorperaOS/, whose own spelling is the folder's.
 	const written = osRelative(path.slice(start, end));
 	if (written === null) return [];
 	const key = companyPathKey(written);
 	const parts = key.split("/");
 	if (parts[0] !== "interfaces" && parts[0] !== "tables") return [];
-	// Names are written as the format names them, like the state files: `QorperaOS/interfaces/Pulse/` is refused, not
-	// read.
 	if (written !== key && written.replace(/README\.md$/, "readme.md") !== key) {
 		return [
 			problem(
@@ -454,9 +417,6 @@ function problem(
 	return { line, key, code, message };
 }
 
-/* ---------------- reading TOML ---------------- */
-
-/** The dotted key a reader sees, `view[1].block[0].from`, from the scanner's `view.1.block.0.from`. */
 function displayKey(path: string): string {
 	return path.replace(/\.(\d+)(?=\.|$)/g, "[$1]");
 }
@@ -483,7 +443,6 @@ class Reader {
 		return null;
 	}
 
-	/** Problems past the cap, counted for the closing "and K more problems", with the first one's code. */
 	dropped = 0;
 	droppedCode: InterfaceProblemCode | null = null;
 
@@ -494,11 +453,10 @@ class Reader {
 			return;
 		}
 		this.problems.push(
-			problem(path ? this.lineOf(path) : null, path ? shown(displayKey(path)) : null, code, message),
+			problem(path ? this.lineOf(path) : null, path ? clipShownText(displayKey(path), 100) : null, code, message),
 		);
 	}
 
-	/** Refuses every key not in `allowed`. */
 	keys(bag: Bag, path: string, allowed: readonly string[]): void {
 		for (const key of Object.keys(bag)) {
 			if (!allowed.includes(key)) {
@@ -561,7 +519,7 @@ class Reader {
 			return null;
 		}
 		const min = opts.min ?? (opts.required ? 1 : 0);
-		const length = [...value].length;
+		const length = codePointLength(value);
 		if (length < min || length > opts.max) {
 			this.add(
 				at,
@@ -570,7 +528,7 @@ class Reader {
 			);
 			return null;
 		}
-		if (LONE_SURROGATE.test(value)) {
+		if (LONE_SURROGATE_PATTERN.test(value)) {
 			this.add(at, "encoding", `${displayKey(at)} holds a broken character.`);
 			return null;
 		}
@@ -670,35 +628,14 @@ function isBag(value: unknown): value is Bag {
 }
 
 function clip(value: string): string {
-	return [...value].length > 60 ? `${[...value].slice(0, 57).join("")}…` : value;
+	return clipShownText(value, 60, 57);
 }
 
-/** Input quoted in a problem's key, at most 100 characters. */
-function shown(text: string): string {
-	return [...text].length > 100 ? `${[...text].slice(0, 100).join("")}…` : text;
-}
-
-/** The list a refusal carries: at most 50 problems, then "and K more problems", like the state files. */
-function withMore(
-	problems: readonly InterfaceProblem[],
-	dropped = 0,
-	droppedCode: InterfaceProblemCode | null = null,
-): InterfaceProblem[] {
-	const first = problems.slice(0, INTERFACE_MAX_PROBLEMS);
-	const more = problems.length - first.length + dropped;
-	// The code of the first problem left out, as the state files report it.
-	const code = problems[INTERFACE_MAX_PROBLEMS]?.code ?? droppedCode;
-	if (more > 0 && code)
-		first.push(problem(null, null, code, `and ${more} more ${more === 1 ? "problem" : "problems"}`));
-	return first;
-}
-
-/** Reads the TOML, or returns why it can't. Size and encoding are checked before parsing. */
 function readToml(text: string, maxBytes: number): { bag: Bag; reader: Reader } | InterfaceProblem[] {
 	if (encoder.encode(text).length > maxBytes) {
 		return [problem(null, null, "too_large", `The file is larger than ${Math.round(maxBytes / 1024)} KiB.`)];
 	}
-	if (LONE_SURROGATE.test(text) || text.includes("\ufeff")) {
+	if (LONE_SURROGATE_PATTERN.test(text) || text.includes("\ufeff")) {
 		return [problem(null, null, "encoding", "The file must be UTF-8 text without a byte order mark.")];
 	}
 	try {
@@ -712,13 +649,14 @@ function readToml(text: string, maxBytes: number): { bag: Bag; reader: Reader } 
 
 function done<T>(reader: Reader, file: T): InterfaceParseResult<T> {
 	if (reader.problems.length > 0)
-		return { ok: false, file: null, problems: withMore(reader.problems, reader.dropped, reader.droppedCode) };
+		return {
+			ok: false,
+			file: null,
+			problems: capStateProblems(reader.problems, INTERFACE_MAX_PROBLEMS, reader.dropped, reader.droppedCode),
+		};
 	return { ok: true, file, problems: [] };
 }
 
-/* ---------------- sources and queries ---------------- */
-
-/** True for a source a block may name: a listed source, `table:<name>` or `file:<path>`. */
 export function isInterfaceSource(source: string): boolean {
 	if (Object.hasOwn(INTERFACE_SOURCE_COLUMNS, source)) return true;
 	if (source.startsWith("table:")) return isInterfaceName(source.slice(6));
@@ -726,7 +664,6 @@ export function isInterfaceSource(source: string): boolean {
 	return false;
 }
 
-/** The columns a source is known to have, or null when they live elsewhere (a table) or it is text (a file). */
 export function interfaceSourceColumns(source: string): readonly string[] | null {
 	if (Object.hasOwn(INTERFACE_SOURCE_COLUMNS, source)) return INTERFACE_SOURCE_COLUMNS[source] ?? null;
 	if (source.startsWith("file:")) return ["text"];
@@ -740,7 +677,6 @@ function isFolderFilePath(path: string): boolean {
 }
 
 const QUERY_KEYS = ["where", "since", "order", "limit", "latest_by"] as const;
-/** Keys a table block takes for itself, so a column of that name can't also be a lookup. */
 const RESERVED_BLOCK_KEYS: ReadonlySet<string> = new Set([
 	"kind",
 	"id",
@@ -809,26 +745,16 @@ function readQuery(reader: Reader, bag: Bag, path: string): InterfaceQuery {
 	return { where, since, order, limit, latestBy };
 }
 
-/** The columns of each source that carry outside content (RUNTIME-INTERFACES.md §4; contract 11.1), apart from a
- * `file:` source's text under `hooks/` or `QorperaOS/human-tasks/`, which `interfaceOutsideColumns` adds. */
 export const INTERFACE_OUTSIDE_COLUMNS: Readonly<Record<string, readonly string[]>> = Object.freeze({
 	mail: Object.freeze(["from_name", "from_address", "subject"]),
 });
 
-/** The sources whose outside values can travel as a quote (the contract's closed quote list: the 2026-10-02
- * amendment "quoted outside content in a member's message", item 1). */
 export const INTERFACE_QUOTE_SOURCES: readonly string[] = Object.freeze(["mail"]);
 
-/** At most this many outside values in one message button's text (RUNTIME-INTERFACES.md §3.3). */
 export const INTERFACE_OUTSIDE_VALUES_MAX = 16;
 
-/** A client cuts each outside value to this many characters before it fills it in, the longest a quote may be
- * (RUNTIME-INTERFACES.md §3.3; the quote provenance amendment, item 1). */
 export const INTERFACE_OUTSIDE_VALUE_MAX_CHARS = 2000;
 
-/** The columns of a source that carry outside content. A `file:` source's text is outside content under `hooks/`
- * (saved events) or `QorperaOS/human-tasks/` (what a contact sent back), found by folder key as the folder finds
- * files. */
 export function interfaceOutsideColumns(source: string): readonly string[] {
 	if (source.startsWith("file:")) {
 		const key = companyPathKey(source.slice("file:".length));
@@ -837,7 +763,6 @@ export function interfaceOutsideColumns(source: string): readonly string[] {
 	return Object.hasOwn(INTERFACE_OUTSIDE_COLUMNS, source) ? (INTERFACE_OUTSIDE_COLUMNS[source] ?? []) : [];
 }
 
-/** The `{column}` names a text uses; null when its braces are malformed. */
 export function interfaceTemplateColumns(text: string): string[] | null {
 	const out: string[] = [];
 	let i = 0;
@@ -855,8 +780,6 @@ export function interfaceTemplateColumns(text: string): string[] | null {
 	}
 	return out;
 }
-
-/* ---------------- interface.toml ---------------- */
 
 const TOP_KEYS = ["format", "interface", "template", "access", "view", "button"];
 const INTERFACE_KEYS = ["id", "name", "about", "emblem", "colour", "main", "status", "needs", "badge"];
@@ -997,8 +920,6 @@ export function parseInterfaceFile(text: string): InterfaceParseResult<Interface
 		views.push({ name: viewName ?? "", fromView, where, blocks });
 	});
 
-	// References inside the file: buttons a block lists, the detail or mail block a block opens, and the columns
-	// of sources whose columns are known.
 	views.forEach((view, n) => {
 		const detailIds = new Set(
 			view.blocks
@@ -1012,8 +933,6 @@ export function parseInterfaceFile(text: string): InterfaceParseResult<Interface
 					reader.add(`${path}.buttons`, "unknown_button", `No button has the id "${clip(id)}".`);
 				}
 			}
-			// A message button fills its text from the block's rows. A value from outside content must travel as a
-			// quote, which only the quote list's sources can do, and at most 16 of them (RUNTIME-INTERFACES.md §3.3).
 			for (const source of block.from) {
 				const outside = interfaceOutsideColumns(source);
 				if (outside.length === 0) continue;
@@ -1166,7 +1085,6 @@ function readButton(reader: Reader, bag: Bag, path: string): InterfaceButton | n
 	return { id, verb, label, who, target, to, text, table, column, value, fields };
 }
 
-/** The source columns a block names (not its lookups, which name their own tables). */
 function blockColumns(block: InterfaceBlock): string[] {
 	const out = new Set<string>();
 	const add = (value: string | null) => {
@@ -1200,7 +1118,6 @@ function isOpenTarget(target: string): boolean {
 function readBlock(reader: Reader, bag: Bag, path: string): InterfaceBlock | null {
 	const kind = reader.choice(bag, "kind", path, INTERFACE_BLOCKS, null, true);
 	if (!kind) return null;
-	// A table block's lookup columns are keys named after entries of its columns list.
 	const lookupKeys =
 		kind === "table" && Array.isArray(bag.columns)
 			? bag.columns.filter(
@@ -1218,7 +1135,6 @@ function readBlock(reader: Reader, bag: Bag, path: string): InterfaceBlock | nul
 	const query = readQuery(reader, bag, path);
 	const buttons = reader.list(bag, "buttons", path, { max: 12, what: "a button id", item: (b) => ID.test(b) });
 
-	// from: one source, or a list for a calendar; a board's parts and an inline text block name none.
 	let from: string[] = [];
 	if (bag.from !== undefined) {
 		if (kind === "calendar")
@@ -1282,7 +1198,6 @@ function readBlock(reader: Reader, bag: Bag, path: string): InterfaceBlock | nul
 		else chart = readChart(reader, bag.chart, `${path}.chart`, false);
 	}
 
-	// Own keys only: a column named like an object built-in is never taken for a lookup.
 	const lookups: Record<string, InterfaceLookup> = Object.create(null);
 	let columns: string[] = [];
 	if (kind === "table") {
@@ -1458,8 +1373,6 @@ function readChart(reader: Reader, bag: Bag, path: string, top: boolean): Interf
 	};
 }
 
-/* ---------------- tables ---------------- */
-
 const TABLE_KEYS = ["id", "name", "about", "rows", "key", "holder", "time"];
 const COLUMN_KEYS = ["name", "type", "optional", "needs_yes", "max", "choices", "currency", "to"];
 
@@ -1508,16 +1421,18 @@ export function parseTableFile(text: string): InterfaceParseResult<TableFile> {
 			choices = reader.list(cb, "choices", path, {
 				max: 50,
 				what: "a short choice",
-				// One line of text as the folder hook checks it (§6.1 rule 1): 1–60 code points, no control, line
-				// separator, direction character or broken character, and no comma or quote (they would split a CSV field).
-				item: (c) =>
-					[...c].length > 0 &&
-					[...c].length <= 60 &&
-					!NOT_ONE_LINE.test(c) &&
-					!BIDI.test(c) &&
-					!LONE_SURROGATE.test(c) &&
-					!c.includes(",") &&
-					!c.includes('"'),
+				item: (c) => {
+					const len = codePointLength(c);
+					return (
+						len > 0 &&
+						len <= 60 &&
+						!NOT_ONE_LINE.test(c) &&
+						!BIDI.test(c) &&
+						!LONE_SURROGATE_PATTERN.test(c) &&
+						!c.includes(",") &&
+						!c.includes('"')
+					);
+				},
 			});
 			if (choices.length === 0) reader.add(`${path}.choices`, "missing_key", "A choice column needs 1–50 choices.");
 		} else if (cb.choices !== undefined)
@@ -1565,8 +1480,6 @@ export function parseTableFile(text: string): InterfaceParseResult<TableFile> {
 		const c = byName.get(k);
 		if (!c) reader.add("table.key", "unknown_column", `table.key names "${clip(k)}", which is not a column.`);
 		else if (c.optional) reader.add("table.key", "bad_value", `The key column "${k}" can't be optional.`);
-		// A number keys differently in JS and SQL (1.10 and 1.1, -0 and 0): a key is text, a time, a date, an id or a
-		// choice (RUNTIME-INTERFACES.md §6.1 rule 6).
 		else if (c.type === "number" || c.type === "money" || c.type === "percent")
 			reader.add("table.key", "bad_value", `The key column "${k}" can't be a number; use text or an id.`);
 	}
@@ -1612,16 +1525,13 @@ export function parseTableFile(text: string): InterfaceParseResult<TableFile> {
 	});
 }
 
-/* ---------------- QorperaOS/interfaces/order.md ---------------- */
-
 export function parseInterfaceOrderFile(text: string): InterfaceParseResult<InterfaceOrderFile> {
 	if (encoder.encode(text).length > INTERFACE_ORDER_MAX_BYTES) {
 		return { ok: false, file: null, problems: [problem(null, null, "too_large", "order.md is larger than 16 KiB.")] };
 	}
-	if (LONE_SURROGATE.test(text)) {
+	if (LONE_SURROGATE_PATTERN.test(text)) {
 		return { ok: false, file: null, problems: [problem(null, null, "encoding", "order.md must be UTF-8 text.")] };
 	}
-	// A leading byte order mark carries nothing, as in the state files.
 	const body = text.startsWith("\ufeff") ? text.slice(1) : text;
 	const problems: InterfaceProblem[] = [];
 	const ids: string[] = [];
@@ -1642,7 +1552,8 @@ export function parseInterfaceOrderFile(text: string): InterfaceParseResult<Inte
 		seen.add(match[1]);
 		ids.push(match[1]);
 	});
-	if (problems.length > 0) return { ok: false, file: null, problems: withMore(problems) };
+	if (problems.length > 0)
+		return { ok: false, file: null, problems: capStateProblems(problems, INTERFACE_MAX_PROBLEMS) };
 	return { ok: true, file: { kind: "interface-order", ids }, problems: [] };
 }
 
@@ -1654,7 +1565,7 @@ export function writeInterfaceOrderFile(ids: readonly string[], names?: Readonly
 				? Array.from(
 						name
 							.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, " ")
-							.replace(new RegExp(LONE_SURROGATE.source, "g"), "")
+							.replace(new RegExp(LONE_SURROGATE_PATTERN.source, "g"), "")
 							.trim(),
 					)
 						.slice(0, 120)
@@ -1666,22 +1577,15 @@ export function writeInterfaceOrderFile(ids: readonly string[], names?: Readonly
 		.concat(ids.length > 0 ? "\n" : "");
 }
 
-/* ---------------- CSV rows ---------------- */
-
 export type TableValue = string | number | boolean | readonly string[] | null;
 export type TableRow = Readonly<Record<string, TableValue>>;
 
 export interface TableRowsResult {
-	/** The rows that fit, typed. A time is kept as its canonical text; compare with `interfaceInstant`. */
 	readonly rows: readonly TableRow[];
-	/** One problem per row that doesn't fit (it is left out), plus header and size problems. A save is refused when
-	 * there is any; a reader shows the rows that fit and the problems. */
 	readonly problems: readonly InterfaceProblem[];
-	/** False when the file can't be read at all: a wrong header, too large, or not UTF-8. */
 	readonly readable: boolean;
 }
 
-/** Splits RFC 4180 CSV into records, linear in the input. Each record carries the line it starts on. */
 export function splitCsv(text: string): {
 	records: { line: number; fields: string[] }[];
 	error: { line: number; message: string } | null;
@@ -1761,7 +1665,6 @@ const NUMBER_TEXT = /^-?(?:0|[1-9][0-9]{0,14})(?:\.[0-9]{1,8})?$/;
 const DATE_TEXT = /^(\d{4})-(\d{2})-(\d{2})$/;
 const TIME_TEXT = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?Z$/;
 
-/** A time's epoch milliseconds, or null; accepts the CSV's `…T09:44Z` and `…T09:44:10Z`. */
 export function interfaceInstant(text: string): number | null {
 	const m = TIME_TEXT.exec(text) ?? (DATE_TEXT.test(text) ? DATE_TEXT.exec(text) : null);
 	if (!m) return null;
@@ -1774,14 +1677,13 @@ export function interfaceInstant(text: string): number | null {
 	return ms;
 }
 
-/** A raw CSV field typed as the column reads it, or why it does not fit; the rows file's own reading, field by field. */
 export function tableFieldValue(column: TableColumn, raw: string): { value: TableValue } | { problem: string } {
 	if (raw === "") return column.optional ? { value: null } : { problem: `${column.name} is empty` };
 	switch (column.type) {
 		case "text":
-			if ([...raw].length > (column.max ?? 500))
+			if (codePointLength(raw) > (column.max ?? 500))
 				return { problem: `${column.name} is longer than ${column.max ?? 500} characters` };
-			if (LONE_SURROGATE.test(raw) || /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(raw))
+			if (LONE_SURROGATE_PATTERN.test(raw) || /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(raw))
 				return { problem: `${column.name} holds a control character` };
 			return { value: raw };
 		case "number":
@@ -1791,7 +1693,6 @@ export function tableFieldValue(column: TableColumn, raw: string): { value: Tabl
 				? { value: Number(raw) }
 				: { problem: `${column.name} is not a number` };
 		case "time":
-			// One canonical form, seconds always, so two spellings of one time are one key.
 			return raw.length <= 25 && TIME_TEXT.test(raw) && interfaceInstant(raw) !== null
 				? { value: raw.length === 17 ? `${raw.slice(0, 16)}:00Z` : raw }
 				: { problem: `${column.name} is not a time like 2026-10-02T09:44Z` };
@@ -1818,15 +1719,12 @@ export function tableFieldValue(column: TableColumn, raw: string): { value: Tabl
 				: { problem: `${column.name} is not a list of agent ids` };
 		}
 		case "link":
-			return [...raw].length <= 200 && !NOT_ONE_LINE.test(raw)
+			return codePointLength(raw) <= 200 && !NOT_ONE_LINE.test(raw)
 				? { value: raw }
 				: { problem: `${column.name} is not a row key` };
 	}
 }
 
-/** Reads a table's rows against its definition (RUNTIME-INTERFACES.md §5). Rows that don't fit are left out with a
- * problem each; `readable` is false when the whole file must be refused (the header doesn't match, it is too large,
- * or it isn't UTF-8). The save check refuses a rows file with any problem. */
 export function parseTableRows(table: TableFile, text: string): TableRowsResult {
 	const fail = (p: InterfaceProblem): TableRowsResult => ({ rows: [], problems: [p], readable: false });
 	if (encoder.encode(text).length > TABLE_ROWS_MAX_BYTES) {
@@ -1834,9 +1732,8 @@ export function parseTableRows(table: TableFile, text: string): TableRowsResult 
 			problem(null, null, "too_large", "The rows are larger than 64 KiB; a bigger table waits for the table store."),
 		);
 	}
-	// Spreadsheet exports start CSV with a byte order mark; it carries nothing, so it is ignored.
 	const body = text.startsWith("\ufeff") ? text.slice(1) : text;
-	if (LONE_SURROGATE.test(body)) return fail(problem(null, null, "encoding", "The rows must be UTF-8 text."));
+	if (LONE_SURROGATE_PATTERN.test(body)) return fail(problem(null, null, "encoding", "The rows must be UTF-8 text."));
 	const { records, error } = splitCsv(body);
 	if (error) return fail(problem(error.line, null, "row", error.message));
 	const header = records[0];
@@ -1889,11 +1786,9 @@ export function parseTableRows(table: TableFile, text: string): TableRowsResult 
 		keys.add(key);
 		rows.push(row);
 	}
-	return { rows, problems: withMore(problems), readable: true };
+	return { rows, problems: capStateProblems(problems, INTERFACE_MAX_PROBLEMS), readable: true };
 }
 
-/** A number as a rows file writes it: decimal text, the shortest that reads back as the number, never in exponent form
- * (`5e-7`), which the reader refuses. */
 export function tableNumberText(value: number): string {
 	const text = String(value);
 	const power = /^(-?)([0-9])(?:\.([0-9]+))?e([+-][0-9]+)$/.exec(text);
@@ -1905,7 +1800,6 @@ export function tableNumberText(value: number): string {
 		: `${sign}${first}${rest}${"0".repeat(Math.max(0, shift - rest.length))}`;
 }
 
-/** A typed value as a CSV field, quoted when it must be. */
 export function csvField(value: TableValue): string {
 	if (value === null) return "";
 	if (typeof value === "number") return tableNumberText(value);
@@ -1914,33 +1808,24 @@ export function csvField(value: TableValue): string {
 	return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
 }
 
-/** Writes rows in the table's column order, with the header line; LF line ends. */
 export function writeTableRows(table: TableFile, rows: readonly TableRow[]): string {
 	const lines = [table.columns.map((c) => c.name).join(",")];
 	for (const row of rows) lines.push(table.columns.map((c) => csvField(row[c.name] ?? null)).join(","));
 	return `${lines.join("\n")}\n`;
 }
 
-/* ---------------- the folder hook's entry point (P16) ---------------- */
-
-/** A rows file as the folder hook stores its parse: the header and each row's raw fields, before any definition. The
- * save check types them against the table's definition as it is at commit (RUNTIME-INTERFACES.md §6.1). */
 export interface TableRowsFile {
 	readonly kind: "table-rows";
-	/** The column names the first line gives, in its order. */
 	readonly header: readonly string[];
-	/** Each row's fields as written, in the header's order, with the line the row starts on. Blank lines are left out. */
 	readonly rows: readonly { readonly line: number; readonly fields: readonly string[] }[];
 }
 
 export type InterfaceStateFile = InterfaceFile | InterfaceOrderFile | TableFile | TableRowsFile;
 
-/** Where an interface file sits, in the shape of the state files' `CompanyStatePath`. */
 export interface InterfaceStateFilePath {
 	readonly kind: InterfaceStatePathKind;
 	readonly agent: null;
 	readonly group: null;
-	/** The interface's folder name or the table's name, as its key; null for `QorperaOS/interfaces/order.md`. */
 	readonly name: string | null;
 	readonly todo: null;
 	readonly worker: null;
@@ -1950,16 +1835,18 @@ export type InterfaceStateFileResult =
 	| { readonly ok: true; readonly path: InterfaceStateFilePath; readonly file: InterfaceStateFile }
 	| { readonly ok: false; readonly path: InterfaceStateFilePath; readonly problems: readonly InterfaceProblem[] };
 
-/** Reads a rows file without its definition: the size, the encoding, the CSV, a header of unique column names, and
- * rows of the header's width. What the values mean is the save check's, against the definition at commit. */
 export function parseTableRowsText(text: string): InterfaceParseResult<TableRowsFile> {
-	const refused = (problems: InterfaceProblem[]) => ({ ok: false as const, file: null, problems: withMore(problems) });
+	const refused = (problems: InterfaceProblem[]) => ({
+		ok: false as const,
+		file: null,
+		problems: capStateProblems(problems, INTERFACE_MAX_PROBLEMS),
+	});
 	if (encoder.encode(text).length > TABLE_ROWS_MAX_BYTES)
 		return refused([
 			problem(null, null, "too_large", "The rows are larger than 64 KiB; a bigger table waits for the table store."),
 		]);
 	const body = text.startsWith("\ufeff") ? text.slice(1) : text;
-	if (LONE_SURROGATE.test(body) || body.includes("\u0000"))
+	if (LONE_SURROGATE_PATTERN.test(body) || body.includes("\u0000"))
 		return refused([problem(null, null, "encoding", "The rows must be UTF-8 text.")]);
 	const { records, error } = splitCsv(body);
 	if (error) return refused([problem(error.line, null, "row", error.message)]);
@@ -1972,9 +1859,10 @@ export function parseTableRowsText(text: string): InterfaceParseResult<TableRows
 	for (const name of header) {
 		if (!COLUMN.test(name) || name.length > 40)
 			return refused([
-				problem(1, null, "row", `The first line names "${shown(name)}", which is not a column name.`),
+				problem(1, null, "row", `The first line names "${clipShownText(name, 100)}", which is not a column name.`),
 			]);
-		if (seen.has(name)) return refused([problem(1, null, "row", `The first line names "${shown(name)}" twice.`)]);
+		if (seen.has(name))
+			return refused([problem(1, null, "row", `The first line names "${clipShownText(name, 100)}" twice.`)]);
 		seen.add(name);
 	}
 	const problems: InterfaceProblem[] = [];
@@ -1993,8 +1881,6 @@ export function parseTableRowsText(text: string): InterfaceParseResult<TableRows
 	return { ok: true, file: { kind: "table-rows", header, rows }, problems: [] };
 }
 
-/** An interface file's kind, decided on the path's shape like the state files: a badly named folder is still this
- * kind, and its name is one of the parse's problems, so no interface or table file is ever saved unchecked. */
 function interfaceStateShape(path: string): InterfaceStateFilePath | null {
 	const below = osRelative(companyPathKey(path.replace(/^\/+|\/+$/g, "")));
 	if (below === null) return null;
@@ -2016,12 +1902,6 @@ function interfaceStateShape(path: string): InterfaceStateFilePath | null {
 	return null;
 }
 
-/**
- * The folder hook's one call for interface files (RUNTIME-INTERFACES.md §2, §6; F2's P16): the result of
- * `parseCompanyStateFile`'s shape for `QorperaOS/interfaces/order.md`, `QorperaOS/interfaces/<name>/interface.toml`,
- * `QorperaOS/tables/<name>/table.toml` and `QorperaOS/tables/<name>/rows.csv`, and null for every other path. The parse is what the
- * client sends with its unit; the database checks its shape and the rules that need other files (§6.1).
- */
 export function parseInterfaceStateFile(path: string, text: string): InterfaceStateFileResult | null {
 	const where = interfaceStateShape(path);
 	if (!where) return null;
@@ -2033,22 +1913,16 @@ export function parseInterfaceStateFile(path: string, text: string): InterfaceSt
 				: where.kind === "table"
 					? parseTableFile(text)
 					: parseTableRowsText(text);
-	// A path the format doesn't place (a badly named folder) is refused for that alone: renaming comes first, and the
-	// content's own problems, already counted and capped by its parser, follow once the path is right.
 	const placed = interfacePathProblems(path);
 	if (placed.length) return { ok: false, path: where, problems: placed };
 	if (!parsed.ok) return { ok: false, path: where, problems: parsed.problems };
 	return { ok: true, path: where, file: parsed.file };
 }
 
-/* ---------------- the claim rule ---------------- */
-
 export type InterfaceActor =
 	| { readonly kind: "member"; readonly memberId: string }
 	| { readonly kind: "agent"; readonly agentId: string; readonly supervisorId: string | null };
 
-/** An open offer of one row's cell, kept by the platform with its request card. `row` is the row's key as
- * `tableRowKey` writes it; `from` is the member it was made by or for, `was` the cell's value when it was made. */
 export interface InterfaceOffer {
 	readonly row: string;
 	readonly column: string;
@@ -2057,36 +1931,21 @@ export interface InterfaceOffer {
 	readonly was: string | null;
 }
 
-/** The columns of `QorperaOS/tables/areas/` that agents never change: who owns an area, who supervises it, its agents. */
 export const AREA_MEMBER_ONLY_COLUMNS = Object.freeze(["owner", "supervisor", "agents"] as const);
 
-/** The key a row is matched on across versions of its file. */
 export function tableRowKey(table: TableFile, row: TableRow): string {
 	return JSON.stringify(table.key.map((k) => (Object.hasOwn(row, k) ? row[k] : null) ?? null));
 }
 
-/** The claim rule (RUNTIME-INTERFACES.md §5, contract amendment item 6) for a save that changes a rows file:
- * - take: a member puts their own id in an empty cell;
- * - release: a member clears a cell that names them;
- * - accept: the member an open offer names puts their own id in that cell, while the cell still holds what it held
- *   when the offer was made, and the offer came from that holder (or the cell was empty);
- * - an agent acts for its supervisor, taking for them and releasing what they hold, and never touches the
- *   member-only columns (by default those of `QorperaOS/tables/areas/`), needs_yes or not;
- * - given the company's `members`, a cell that names someone who left counts as empty for a member's take and accept
- *   (C6d). Nothing clears it, and an agent's check never counts it as empty.
- * A removed row counts as clearing its cells. Anything else that changes a needs_yes column is a problem; an offer
- * itself is a request card, never a save. */
 export function tableClaimProblems(
 	table: TableFile,
 	before: readonly TableRow[],
 	after: readonly TableRow[],
 	actor: InterfaceActor,
 	options: {
-		/** The table's folder name, always given: `areas` brings its member-only columns. */
 		readonly folder: string;
 		readonly offers?: readonly InterfaceOffer[];
 		readonly memberOnly?: readonly string[];
-		/** The company's current members' ids. Without it, every named cell counts as held. */
 		readonly members?: ReadonlySet<string>;
 	},
 ): InterfaceProblem[] {
@@ -2100,7 +1959,6 @@ export function tableClaimProblems(
 	const note = (column: string, message: string) => problems.push(problem(null, column, "claim", message));
 	const cell = (row: TableRow | undefined, column: string): TableValue =>
 		row && Object.hasOwn(row, column) ? (row[column] ?? null) : null;
-	// A cell naming someone who is no longer a member, for a member's check given the members.
 	const left = (value: TableValue): boolean =>
 		actor.kind === "member" &&
 		options.members !== undefined &&
@@ -2146,5 +2004,5 @@ export function tableClaimProblems(
 		if (afterRows.has(key)) continue;
 		for (const column of claimed) check(key, column.name, cell(row, column.name), null);
 	}
-	return withMore(problems);
+	return capStateProblems(problems, INTERFACE_MAX_PROBLEMS);
 }

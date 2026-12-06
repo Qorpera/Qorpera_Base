@@ -1,15 +1,15 @@
 import { type JsonValue, parseRecord, UUID_ANY_CASE_PATTERN as UUID_PATTERN } from "@qorpera/contracts";
 import type { NativeProviderLoginAuthorization } from "./cloud-native-subscription-control.ts";
-import { readBoundedCloudResponse } from "./cloud-request.ts";
+import { readBoundedCloudResponse, withCloudDeadline } from "./cloud-request.ts";
 
 const BRIDGE_LOGIN_REQUEST_SCHEMA = "qorpera.native-provider-login/v1";
 const BRIDGE_LOGIN_RESPONSE_SCHEMA = "qorpera.native-provider-login-result/v1";
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 const MAX_BRIDGE_RESPONSE_BYTES = 64 * 1024;
+const DEFAULT_BRIDGE_TIMEOUT_MS = 30_000;
 
 export interface NativeProviderLoginPrompt {
 	loginId: string;
-	/** `preparing`: the node is still booting or recovering the login machine; post the same login again shortly. */
 	status: "awaiting_member" | "completed" | "preparing";
 	interactionUrl?: string;
 	userCode?: string;
@@ -37,10 +37,20 @@ export class HttpNativeProviderIdentityBridge implements NativeProviderIdentityB
 	readonly #loginUrl: string;
 	readonly #fetch: typeof fetch;
 	readonly #signal?: AbortSignal;
-	constructor(baseUrl: string, fetchImplementation: typeof fetch = fetch, options: { signal?: AbortSignal } = {}) {
+	readonly #timeoutMs: number;
+	constructor(
+		baseUrl: string,
+		fetchImplementation: typeof fetch = fetch,
+		options: { signal?: AbortSignal; timeoutMs?: number } = {},
+	) {
+		const timeoutMs = options.timeoutMs ?? DEFAULT_BRIDGE_TIMEOUT_MS;
+		if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 120_000) {
+			throw new Error("Native provider bridge timeout is invalid");
+		}
 		this.#loginUrl = new URL("login", bridgeUrl(baseUrl)).href;
 		this.#fetch = fetchImplementation;
 		this.#signal = options.signal;
+		this.#timeoutMs = timeoutMs;
 	}
 
 	async beginLogin(authorization: NativeProviderLoginAuthorization): Promise<NativeProviderLoginPrompt> {
@@ -70,41 +80,29 @@ export class HttpNativeProviderIdentityBridge implements NativeProviderIdentityB
 		) {
 			throw new Error("Native provider login authority is invalid");
 		}
-		const stop = new AbortController();
-		const onAbort = (): void => stop.abort(this.#signal?.reason);
-		if (this.#signal?.aborted) onAbort();
-		else this.#signal?.addEventListener("abort", onAbort, { once: true });
-		const timer = stop.signal.aborted
-			? undefined
-			: setTimeout(
-					() => stop.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError")),
-					30_000,
-				);
-		timer?.unref?.();
-		let raw: unknown;
-		try {
-			raw = await this.#request(
-				this.#loginUrl,
-				{
-					schema: BRIDGE_LOGIN_REQUEST_SCHEMA,
-					login_id: authorization.loginId,
-					client_connection_id: authorization.clientConnectionId,
-					compute_identity_id: authorization.computeIdentityId,
-					compute_identity_ownership_kind: authorization.computeIdentityOwnershipKind,
-					compute_identity_owner_user_id: authorization.computeIdentityOwnerUserId ?? null,
-					compute_identity_owner_scope_key: authorization.computeIdentityOwnerScopeKey ?? null,
-					provider: authorization.provider,
-					native_harness: authorization.nativeHarness,
-					login_capability: authorization.capability,
-					expires_at: authorization.expiresAt,
-				},
-				stop.signal,
-				authorization.capability,
-			);
-		} finally {
-			clearTimeout(timer);
-			this.#signal?.removeEventListener("abort", onAbort);
-		}
+		const raw = await withCloudDeadline(
+			(signal) =>
+				this.#request(
+					this.#loginUrl,
+					{
+						schema: BRIDGE_LOGIN_REQUEST_SCHEMA,
+						login_id: authorization.loginId,
+						client_connection_id: authorization.clientConnectionId,
+						compute_identity_id: authorization.computeIdentityId,
+						compute_identity_ownership_kind: authorization.computeIdentityOwnershipKind,
+						compute_identity_owner_user_id: authorization.computeIdentityOwnerUserId ?? null,
+						compute_identity_owner_scope_key: authorization.computeIdentityOwnerScopeKey ?? null,
+						provider: authorization.provider,
+						native_harness: authorization.nativeHarness,
+						login_capability: authorization.capability,
+						expires_at: authorization.expiresAt,
+					},
+					signal,
+					authorization.capability,
+				),
+			this.#timeoutMs,
+			this.#signal,
+		);
 		const value = parseRecord(raw, "Native provider login response");
 		if (
 			value.schema !== BRIDGE_LOGIN_RESPONSE_SCHEMA ||
@@ -143,41 +141,26 @@ export class HttpNativeProviderIdentityBridge implements NativeProviderIdentityB
 	async #request(url: string, body: JsonValue, signal: AbortSignal, bearerToken: string): Promise<unknown> {
 		if (!bearerToken) throw new Error("Native provider bridge capability is not configured");
 		signal.throwIfAborted();
-		let abort = (): void => {};
-		const cancelled = new Promise<never>((_resolve, reject) => {
-			abort = () => reject(new Error("Native provider bridge request stopped"));
-			signal.addEventListener("abort", abort, { once: true });
+		const response = await this.#fetch(url, {
+			method: "POST",
+			headers: {
+				accept: "application/json",
+				authorization: `Bearer ${bearerToken}`,
+				"content-type": "application/json",
+			},
+			body: JSON.stringify(body),
+			redirect: "error",
+			signal,
 		});
+		if (!response.ok) {
+			void response.body?.cancel().catch(() => undefined);
+			throw new Error(`Native provider bridge request failed (${response.status})`);
+		}
+		const bytes = await readBoundedCloudResponse(response, MAX_BRIDGE_RESPONSE_BYTES, signal);
 		try {
-			return await Promise.race([
-				cancelled,
-				Promise.resolve().then(async () => {
-					signal.throwIfAborted();
-					const response = await this.#fetch(url, {
-						method: "POST",
-						headers: {
-							accept: "application/json",
-							authorization: `Bearer ${bearerToken}`,
-							"content-type": "application/json",
-						},
-						body: JSON.stringify(body),
-						redirect: "error",
-						signal,
-					});
-					if (!response.ok) {
-						void response.body?.cancel().catch(() => undefined);
-						throw new Error(`Native provider bridge request failed (${response.status})`);
-					}
-					const bytes = await readBoundedCloudResponse(response, MAX_BRIDGE_RESPONSE_BYTES, signal);
-					try {
-						return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as unknown;
-					} catch {
-						throw new Error("Native provider bridge returned invalid JSON");
-					}
-				}),
-			]);
-		} finally {
-			signal.removeEventListener("abort", abort);
+			return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as unknown;
+		} catch {
+			throw new Error("Native provider bridge returned invalid JSON");
 		}
 	}
 }

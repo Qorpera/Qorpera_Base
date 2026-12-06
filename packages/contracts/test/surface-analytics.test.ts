@@ -302,6 +302,28 @@ describe("an ask source", () => {
 			".from.against needs a question asked over days",
 		],
 		[
+			"against with an impossible calendar date",
+			chart({
+				ask: "shop/sales-days",
+				x: "day",
+				y: "sales",
+				params: { from: "2026-02-31", to: "2026-03-10" },
+				against: "previous",
+			}),
+			".from.against needs a question asked over days",
+		],
+		[
+			"against with from after to",
+			chart({
+				ask: "shop/sales-days",
+				x: "day",
+				y: "sales",
+				params: { from: "2026-03-10", to: "2026-03-01" },
+				against: "previous",
+			}),
+			".from.against needs a question asked over days",
+		],
+		[
 			"a unit on a table",
 			{ type: "table", from: { ask: "a/b", unit: "kr." } },
 			".from.unit is not taken by table.from's ask",

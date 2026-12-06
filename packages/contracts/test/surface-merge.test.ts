@@ -104,6 +104,38 @@ describe("surface-merge", () => {
 		expect(mergeStudioTextContent("tokens.json", baseInline, oursInline, theirsInline)).toEqual({ ok: false });
 	});
 
+	it("rejects duplicate JSON object keys created by disjoint line insertions and detects conflicts", () => {
+		const base = '{\n  "a": 1,\n  "b": 2,\n  "c": 3\n}\n';
+		const oursConflict = '{\n  "theme": "dark",\n  "a": 1,\n  "b": 2,\n  "c": 3\n}\n';
+		const theirsConflict = '{\n  "a": 1,\n  "b": 2,\n  "c": 3,\n  "theme": "light"\n}\n';
+		expect(mergeJsonThreeWay(base, oursConflict, theirsConflict)).toEqual({ ok: false });
+		expect(mergeStudioTextContent("identity/tokens.json", base, oursConflict, theirsConflict)).toEqual({ ok: false });
+
+		const theirsSame = '{\n  "a": 1,\n  "b": 2,\n  "c": 3,\n  "theme": "dark"\n}\n';
+		const mergedSame = mergeStudioTextContent("identity/tokens.json", base, oursConflict, theirsSame);
+		expect(mergedSame.ok).toBe(true);
+		if (mergedSame.ok && mergedSame.content !== null) {
+			expect(mergedSame.content.match(/"theme"/g)).toHaveLength(1);
+			expect(JSON.parse(mergedSame.content)).toEqual({ a: 1, b: 2, c: 3, theme: "dark" });
+		}
+
+		const theirsEscaped = '{\n  "a": 1,\n  "b": 2,\n  "c": 3,\n  "\\u0074heme": "light"\n}\n';
+		expect(mergeJsonThreeWay(base, oursConflict, theirsEscaped)).toEqual({ ok: false });
+
+		const nestedBase = '{\n  "nested": {\n    "a": 1,\n    "b": 2\n  }\n}\n';
+		const nestedOurs = '{\n  "nested": {\n    "x": 1,\n    "a": 1,\n    "b": 2\n  }\n}\n';
+		const nestedTheirs = '{\n  "nested": {\n    "a": 1,\n    "b": 2,\n    "x": 2\n  }\n}\n';
+		expect(mergeJsonThreeWay(nestedBase, nestedOurs, nestedTheirs)).toEqual({ ok: false });
+
+		const arrayBase = '[\n  "one",\n  "two",\n  "three"\n]\n';
+		const arrayOurs = '[\n  "ONE",\n  "two",\n  "three"\n]\n';
+		const arrayTheirs = '[\n  "one",\n  "two",\n  "THREE"\n]\n';
+		expect(mergeStudioTextContent("items.json", arrayBase, arrayOurs, arrayTheirs)).toEqual({
+			ok: true,
+			content: '[\n  "ONE",\n  "two",\n  "THREE"\n]\n',
+		});
+	});
+
 	it("preserves non-conflicting ops and rejects reconciled manifests missing required conflict paths", () => {
 		const changeA = {
 			changeId: "a",

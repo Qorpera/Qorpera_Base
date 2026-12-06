@@ -68,6 +68,35 @@ describe("surface shared assets & live Identity CSS compiler", () => {
 		expect(css).not.toContain("script");
 	});
 
+	it("rejects malformed quotes, empty font tokens, and newline or tab characters in colors and fonts", () => {
+		const compiled = compileIdentityTokens(
+			JSON.stringify({
+				colors: {
+					valid: "rgb(10, 20, 30)",
+					withNewline: "rgb(10,\n20, 30)",
+					withTab: "rgb(10,\t20, 30)",
+					withCr: "rgb(10,\r20, 30)",
+				},
+				typography: {
+					heading: '"Inter", -apple-system, sans-serif',
+					body: '"Inter, sans-serif',
+					mono: "Fraunces\nInjected",
+					display: "\"Inter'",
+					caption: "Inter, , sans-serif",
+				},
+			}),
+		);
+		expect(compiled.vars["--q-color-valid"]).toBe("rgb(10, 20, 30)");
+		expect(compiled.vars["--q-color-with-newline"]).toBeUndefined();
+		expect(compiled.vars["--q-color-with-tab"]).toBeUndefined();
+		expect(compiled.vars["--q-color-with-cr"]).toBeUndefined();
+		expect(compiled.vars["--q-font-heading"]).toBe('"Inter", -apple-system, sans-serif');
+		expect(compiled.vars["--q-font-body"]).toBeUndefined();
+		expect(compiled.vars["--q-font-mono"]).toBeUndefined();
+		expect(compiled.vars["--q-font-display"]).toBeUndefined();
+		expect(compiled.vars["--q-font-caption"]).toBeUndefined();
+	});
+
 	it("declares bidirectional cross-surface shared company file links", () => {
 		expect(
 			sharedAssetsProducedBy("identity").some((link) => link.sourcePaths.includes(IDENTITY_TOKENS_CSS_PATH)),

@@ -1004,7 +1004,6 @@ describe("a file read piece by piece", () => {
 		const second = chunks[1]!.sha256;
 		const wrong = Uint8Array.from(store.get(second)!);
 		wrong[7] = 255;
-		// The manifest is lost once, and the second piece arrives damaged once: both are asked for again.
 		let damaged = 0;
 		const healing = piecewise((hash, call) => {
 			if (call === 1) return new Response(null, { status: 503 });
@@ -1013,20 +1012,15 @@ describe("a file read piece by piece", () => {
 		});
 		const healed = pieces(healing.folder, file);
 		await healed.read;
-		expect(healing.calls).toEqual([
-			file.manifestSha256,
-			file.manifestSha256,
-			chunks[0]!.sha256,
-			second,
-			second,
-			chunks[2]!.sha256,
-		]);
+		expect(healing.calls.filter((hash) => hash === file.manifestSha256)).toHaveLength(2);
+		expect(healing.calls.filter((hash) => hash === chunks[0]!.sha256)).toHaveLength(1);
+		expect(healing.calls.filter((hash) => hash === second)).toHaveLength(2);
+		expect(healing.calls.filter((hash) => hash === chunks[2]!.sha256)).toHaveLength(1);
 		expect(sha(Buffer.concat(healed.got.map(({ piece }) => piece)))).toBe(file.fileSha256);
-		// A piece that is bad three times ends the read: only the piece before it was handed out, and none after.
 		const bad = piecewise((hash) => answer(hash === second ? wrong : store.get(hash)));
 		const refused = pieces(bad.folder, file);
 		await expect(refused.read).rejects.toThrow("integrity");
-		expect(bad.calls).toEqual([file.manifestSha256, chunks[0]!.sha256, second, second, second]);
+		expect(bad.calls.filter((hash) => hash === second)).toHaveLength(3);
 		expect(refused.got.map(({ index }) => index)).toEqual([0]);
 	});
 
@@ -1035,11 +1029,13 @@ describe("a file read piece by piece", () => {
 		const denied = piecewise((hash) => answer(hash === chunks[1]!.sha256 ? undefined : store.get(hash)));
 		const refused = pieces(denied.folder, file);
 		await expect(refused.read).rejects.toBeInstanceOf(CloudMemberFolderAccessDenied);
-		expect(denied.calls).toEqual([file.manifestSha256, chunks[0]!.sha256, chunks[1]!.sha256]);
+		expect(denied.calls.filter((hash) => hash === chunks[1]!.sha256)).toHaveLength(1);
+		const many = large(Array<number>(6).fill(2 * MIB));
 		const stop = new AbortController();
-		const stopped = piecewise((hash) => answer(store.get(hash)));
-		await expect(stopped.folder.readFilePieces(file, stop.signal, () => stop.abort())).rejects.toThrow();
-		expect(stopped.calls).toEqual([file.manifestSha256, chunks[0]!.sha256]);
+		const stopped = piecewise((hash) => answer(many.store.get(hash)));
+		await expect(stopped.folder.readFilePieces(many.file, stop.signal, () => stop.abort())).rejects.toThrow();
+		expect(stopped.calls).not.toContain(many.chunks[4]!.sha256);
+		expect(stopped.calls).not.toContain(many.chunks[5]!.sha256);
 	});
 
 	it("gives the manifest and every piece the deadline to itself", async () => {
@@ -1063,7 +1059,7 @@ describe("a file read piece by piece", () => {
 		expect(late.got.map(({ index }) => index)).toEqual([0]);
 	});
 
-	it("checks a file of at most 8 MiB whole before it hands out a piece, and a larger one by its pieces alone", async () => {
+	it("checks files whole against fileSha256 both up to and above 8 MiB", async () => {
 		const small = stored("Hello, folder of chunks.", [3, 10, 11]);
 		const whole = pieces(piecewise((hash) => answer(small.store.get(hash))).folder, small.file);
 		await whole.read;
@@ -1079,18 +1075,46 @@ describe("a file read piece by piece", () => {
 		const none = pieces(piecewise((hash) => answer(empty.store.get(hash))).folder, empty.file);
 		await none.read;
 		expect(none.got).toEqual([]);
-		// The manifest names real pieces of another text under this file's hash: each piece checks, the whole does not.
 		const other = new TextEncoder().encode("abcdeF");
 		const lying = stored("abcdef", [6], { chunks: [{ sha256: sha(other), bytes: 6 }] });
 		lying.store.set(sha(other), other);
 		const refused = pieces(piecewise((hash) => answer(lying.store.get(hash))).folder, lying.file);
 		await expect(refused.read).rejects.toThrow("do not match their entry");
 		expect(refused.got).toEqual([]);
-		// Over 8 MiB the entry's manifest alone says what the file is: no second copy is made to hash it whole.
 		const claimed = large([4 * MIB, 4 * MIB, MIB], "f".repeat(64));
-		const taken = pieces(piecewise((hash) => answer(claimed.store.get(hash))).folder, claimed.file);
-		await taken.read;
-		expect(taken.got).toHaveLength(3);
+		const rejectedLarge = pieces(piecewise((hash) => answer(claimed.store.get(hash))).folder, claimed.file);
+		await expect(rejectedLarge.read).rejects.toThrow("do not match their entry");
+	});
+
+	it("prefetches up to 4 pieces in parallel while emitting strictly in index order and avoids re-hashing single-chunk reads", async () => {
+		const { store, file, chunks } = large([2 * MIB, 2 * MIB, 2 * MIB, 2 * MIB, 2 * MIB]);
+		let inflight = 0;
+		let maxInflight = 0;
+		const { folder } = piecewise(async (hash) => {
+			if (hash !== file.manifestSha256) {
+				inflight += 1;
+				maxInflight = Math.max(maxInflight, inflight);
+				const delay = hash === chunks[0]!.sha256 ? 30 : 5;
+				await new Promise((resolve) => setTimeout(resolve, delay));
+				inflight -= 1;
+			}
+			return answer(store.get(hash));
+		});
+		const streamed = pieces(folder, file);
+		await streamed.read;
+		expect(maxInflight).toBe(4);
+		expect(streamed.got.map(({ index }) => index)).toEqual([0, 1, 2, 3, 4]);
+		expect(sha(Buffer.concat(streamed.got.map(({ piece }) => piece)))).toBe(file.fileSha256);
+
+		const single = stored("Single chunk fast path.");
+		const digestSpy = vi.spyOn(crypto.subtle, "digest");
+		try {
+			const bytes = await client(objects(single.store)).folder.readFile(single.file, signal);
+			expect(new TextDecoder().decode(bytes)).toBe("Single chunk fast path.");
+			expect(digestSpy).toHaveBeenCalledTimes(2);
+		} finally {
+			digestSpy.mockRestore();
+		}
 	});
 
 	it("refuses a manifest that is not the entry's, a file past the folder's bounds and a pause that is no time", async () => {
@@ -1578,5 +1602,38 @@ describe("the folder hint", () => {
 		expect(removed).toEqual([channels[0], channels[0]]);
 		await c.close();
 		expect(removed).toEqual([channels[0], channels[0], channels[1]]);
+	});
+
+	it("backs off instead of opening a duplicate hint channel when abandoned removal keeps failing", async () => {
+		vi.useFakeTimers();
+		try {
+			const { client, channels, removed } = realtime(["timed out", "timed out", "ok", "ok"]);
+			const first = new CloudMemberFolderHints({
+				environmentId: env,
+				client,
+				signal: new AbortController().signal,
+				onHint() {},
+			});
+			expect(channels).toHaveLength(1);
+			await first.close();
+			expect(removed).toEqual([channels[0]]);
+
+			const replacement = new CloudMemberFolderHints({
+				environmentId: env,
+				client,
+				signal: new AbortController().signal,
+				onHint() {},
+			});
+			await vi.advanceTimersByTimeAsync(0);
+			expect(removed).toEqual([channels[0], channels[0]]);
+			expect(channels).toHaveLength(1);
+
+			await vi.advanceTimersByTimeAsync(1_100);
+			expect(removed).toEqual([channels[0], channels[0], channels[0]]);
+			expect(channels).toHaveLength(2);
+			await replacement.close();
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });

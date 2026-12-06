@@ -1,4 +1,5 @@
 import type { SurfaceEpistemicTier } from "./surface-economics.ts";
+import { isRecord } from "./wire-values.ts";
 
 export const STRATEGY_PLAY_STATUSES = ["recommended", "active", "exploring", "parked", "rejected"] as const;
 export type StrategyPlayStatus = (typeof STRATEGY_PLAY_STATUSES)[number];
@@ -86,10 +87,6 @@ export interface StrategyLandscapeDocument {
 	readonly players: readonly StrategyRival[];
 }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-	return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
 function asText(value: unknown): string | undefined {
 	return typeof value === "string" && value.trim() !== "" ? value.trim() : undefined;
 }
@@ -146,15 +143,11 @@ function slugId(raw: string, fallback: string): string {
 }
 
 export function parseStrategyPlaysDocument(value: unknown): StrategyPlaysDocument | null {
-	const rawList = Array.isArray(value)
-		? value
-		: isPlainRecord(value) && Array.isArray(value.plays)
-			? value.plays
-			: null;
+	const rawList = Array.isArray(value) ? value : isRecord(value) && Array.isArray(value.plays) ? value.plays : null;
 	if (!rawList) return null;
 	const plays: StrategyPlay[] = [];
 	rawList.forEach((item, index) => {
-		if (!isPlainRecord(item)) return;
+		if (!isRecord(item)) return;
 		const name = asText(item.name) ?? asText(item.title);
 		const thesis = asText(item.thesis) ?? asText(item.summary);
 		if (!name || !thesis) return;
@@ -189,8 +182,8 @@ export function parseStrategyPlaysDocument(value: unknown): StrategyPlaysDocumen
 		});
 	});
 	if (plays.length === 0) return null;
-	const summary = isPlainRecord(value) ? asText(value.summary) : undefined;
-	const verdict = isPlainRecord(value) ? asText(value.verdict) : undefined;
+	const summary = isRecord(value) ? asText(value.summary) : undefined;
+	const verdict = isRecord(value) ? asText(value.verdict) : undefined;
 	return {
 		...(summary ? { summary } : {}),
 		...(verdict ? { verdict } : {}),
@@ -201,15 +194,15 @@ export function parseStrategyPlaysDocument(value: unknown): StrategyPlaysDocumen
 export function parseStrategyHypothesesDocument(value: unknown): StrategyHypothesesDocument | null {
 	const rawList = Array.isArray(value)
 		? value
-		: isPlainRecord(value) && Array.isArray(value.hypotheses)
+		: isRecord(value) && Array.isArray(value.hypotheses)
 			? value.hypotheses
-			: isPlainRecord(value) && Array.isArray(value.assumptions)
+			: isRecord(value) && Array.isArray(value.assumptions)
 				? value.assumptions
 				: null;
 	if (!rawList) return null;
 	const hypotheses: StrategyHypothesis[] = [];
 	rawList.forEach((item, index) => {
-		if (!isPlainRecord(item)) return;
+		if (!isRecord(item)) return;
 		const bet = asText(item.bet) ?? asText(item.hypothesis) ?? asText(item.claim);
 		if (!bet) return;
 		const id = asText(item.id) ?? `h-${index + 1}`;
@@ -234,7 +227,7 @@ export function parseStrategyHypothesesDocument(value: unknown): StrategyHypothe
 		});
 	});
 	if (hypotheses.length === 0) return null;
-	const summary = isPlainRecord(value) ? asText(value.summary) : undefined;
+	const summary = isRecord(value) ? asText(value.summary) : undefined;
 	return {
 		...(summary ? { summary } : {}),
 		hypotheses,
@@ -244,17 +237,17 @@ export function parseStrategyHypothesesDocument(value: unknown): StrategyHypothe
 export function parseStrategyLandscapeDocument(value: unknown): StrategyLandscapeDocument | null {
 	const rawList = Array.isArray(value)
 		? value
-		: isPlainRecord(value) && Array.isArray(value.players)
+		: isRecord(value) && Array.isArray(value.players)
 			? value.players
-			: isPlainRecord(value) && Array.isArray(value.rivals)
+			: isRecord(value) && Array.isArray(value.rivals)
 				? value.rivals
-				: isPlainRecord(value) && Array.isArray(value.competitors)
+				: isRecord(value) && Array.isArray(value.competitors)
 					? value.competitors
 					: null;
 	if (!rawList) return null;
 	const players: StrategyRival[] = [];
 	rawList.forEach((item, index) => {
-		if (!isPlainRecord(item)) return;
+		if (!isRecord(item)) return;
 		const name = asText(item.name);
 		if (!name) return;
 		const id = asText(item.id) ?? slugId(name, `rival-${index + 1}`);
@@ -290,7 +283,7 @@ export function parseStrategyLandscapeDocument(value: unknown): StrategyLandscap
 	});
 	if (players.length === 0) return null;
 	let axes: StrategyLandscapeAxes | undefined;
-	if (isPlainRecord(value) && isPlainRecord(value.axes)) {
+	if (isRecord(value) && isRecord(value.axes)) {
 		const xLabel = asText(value.axes.xLabel);
 		const yLabel = asText(value.axes.yLabel);
 		if (xLabel && yLabel) {
@@ -308,8 +301,8 @@ export function parseStrategyLandscapeDocument(value: unknown): StrategyLandscap
 			};
 		}
 	}
-	const summary = isPlainRecord(value) ? asText(value.summary) : undefined;
-	const wedge = isPlainRecord(value) ? asText(value.wedge) : undefined;
+	const summary = isRecord(value) ? asText(value.summary) : undefined;
+	const wedge = isRecord(value) ? asText(value.wedge) : undefined;
 	return {
 		...(summary ? { summary } : {}),
 		...(wedge ? { wedge } : {}),

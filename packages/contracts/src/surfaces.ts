@@ -1,5 +1,7 @@
+import { isReservedBaseEnvName } from "./env-allowlist.ts";
 import type { SurfaceStarterKind } from "./surface-layout.ts";
 import {
+	isRecord,
 	parseBoundedText,
 	parseClosedRecord,
 	parseInteger,
@@ -7,6 +9,7 @@ import {
 	parseSha256Hex,
 	parseTimestamp,
 	parseUuid,
+	utf8ByteLength,
 	WireValueError,
 } from "./wire-values.ts";
 
@@ -750,11 +753,9 @@ export function normalizeSurfaceRepositorySubpath(value: string | null | undefin
 	return cleaned;
 }
 
-const UTF8_ENCODER = new TextEncoder();
-
 export function isSurfaceRepositorySubpath(value: unknown): value is string {
 	if (typeof value !== "string") return false;
-	if (value.length === 0 || UTF8_ENCODER.encode(value).byteLength > SURFACE_MAX_REPOSITORY_SUBPATH_CHARS) return false;
+	if (value.length === 0 || utf8ByteLength(value) > SURFACE_MAX_REPOSITORY_SUBPATH_CHARS) return false;
 	if (
 		value.startsWith("/") ||
 		value.endsWith("/") ||
@@ -775,7 +776,7 @@ export function isSurfaceRepositorySubpath(value: unknown): value is string {
 
 export function isSurfaceDefaultBranch(value: unknown): value is string {
 	if (typeof value !== "string") return false;
-	if (value.length === 0 || UTF8_ENCODER.encode(value).byteLength > SURFACE_MAX_DEFAULT_BRANCH_CHARS) return false;
+	if (value.length === 0 || utf8ByteLength(value) > SURFACE_MAX_DEFAULT_BRANCH_CHARS) return false;
 	const lower = value.toLowerCase();
 	if (lower === "qorpera" || lower.startsWith("qorpera/")) return false;
 	if (
@@ -973,6 +974,8 @@ export function parseSurfaceSummary(value: unknown, label = "surface"): SurfaceS
 	};
 }
 
+const DISALLOWED_BASE_FILE_KEYS = /* @__PURE__ */ new Set(["__proto__", "constructor", "prototype"]);
+
 function parseOptionalBaseFiles(
 	value: unknown,
 	label: string,
@@ -984,7 +987,9 @@ function parseOptionalBaseFiles(
 	if (keys.length > 256) throw new WireValueError(label);
 	const out: Record<string, string | null> = {};
 	for (const key of keys) {
-		if (key.length === 0 || key.length > 512) throw new WireValueError(`${label}.${key}`);
+		if (key.length === 0 || key.length > 512 || key.includes("\0") || DISALLOWED_BASE_FILE_KEYS.has(key)) {
+			throw new WireValueError(`${label}.${key}`);
+		}
 		const entry = raw[key];
 		if (entry === null) {
 			out[key] = null;
@@ -1133,10 +1138,7 @@ export function parseSurfaceSessionArtifact(value: unknown, label = "artifact"):
 	const contentFormat = parseEnum(raw.contentFormat, SURFACE_SESSION_ARTIFACT_FORMATS, `${label}.contentFormat`);
 	let contentText: string | null = null;
 	if (raw.contentText !== null && raw.contentText !== undefined) {
-		if (
-			typeof raw.contentText !== "string" ||
-			UTF8_ENCODER.encode(raw.contentText).byteLength > SURFACE_SESSION_ARTIFACT_MAX_BYTES
-		) {
+		if (typeof raw.contentText !== "string" || utf8ByteLength(raw.contentText) > SURFACE_SESSION_ARTIFACT_MAX_BYTES) {
 			throw new WireValueError(`${label}.contentText`);
 		}
 		contentText = raw.contentText;
@@ -1180,7 +1182,7 @@ export function parseSurfaceSessionChecksSummary(value: unknown, label = "checks
 	const raw = parseRecord(value, label);
 	const summary = raw.summary === undefined ? undefined : parseOptionalText(raw.summary, `${label}.summary`, 500);
 	const updatedAt =
-		raw.updatedAt === undefined ? undefined : parseOptionalText(raw.updatedAt, `${label}.updatedAt`, 64);
+		raw.updatedAt === undefined ? undefined : parseOptionalTimestamp(raw.updatedAt, `${label}.updatedAt`);
 	let commands: SurfaceSessionCheckCommand[] | undefined;
 	if (raw.commands !== undefined && raw.commands !== null) {
 		if (!Array.isArray(raw.commands) || raw.commands.length > 16) throw new WireValueError(`${label}.commands`);
@@ -1231,7 +1233,7 @@ export function parseSurfaceSessionExternalPr(value: unknown, label = "externalP
 				? null
 				: parseEnum(raw.checksStatus, SURFACE_CHECKS_STATUSES, `${label}.checksStatus`);
 	const updatedAt =
-		raw.updatedAt === undefined ? undefined : parseOptionalText(raw.updatedAt, `${label}.updatedAt`, 64);
+		raw.updatedAt === undefined ? undefined : parseOptionalTimestamp(raw.updatedAt, `${label}.updatedAt`);
 	return {
 		...(provider !== undefined ? { provider } : {}),
 		...(repository !== undefined ? { repository } : {}),
@@ -1404,10 +1406,14 @@ export function parseSurfaceSessionImages(value: unknown): SurfaceSessionImages 
 				message.images.length > SURFACE_IMAGE_MAX_COUNT
 			)
 				throw new WireValueError(`${at}.images`);
+			const images = message.images.map((image, slot) => parseSurfaceImageRef(image, `${at}.images[${slot}]`));
+			let totalBytes = 0;
+			for (const image of images) totalBytes += image.bytes;
+			if (totalBytes > SURFACE_IMAGE_MAX_TOTAL_BYTES) throw new WireValueError(`${at}.images`);
 			return {
 				messageId: parseUuid(message.messageId, `${at}.messageId`),
 				clientInputId: parseUuid(message.clientInputId, `${at}.clientInputId`),
-				images: message.images.map((image, slot) => parseSurfaceImageRef(image, `${at}.images[${slot}]`)),
+				images,
 			};
 		}),
 	};
@@ -1728,6 +1734,7 @@ export function normalizeStudioFolderRoot(folderRoot: string | null | undefined)
 }
 
 export function resolveStudioFolderPath(folderRoot: string, rawPath: string): string {
+	const root = normalizeStudioFolderRoot(folderRoot);
 	const normalized = rawPath.trim().replace(/^\/+|\/+$/g, "");
 	if (!normalized || normalized.includes("\\") || normalized.includes("\0")) {
 		throw new Error(`Invalid studio patch path: ${rawPath}`);
@@ -1736,9 +1743,8 @@ export function resolveStudioFolderPath(folderRoot: string, rawPath: string): st
 	if (segments.some((segment) => segment === "" || segment === "." || segment === "..")) {
 		throw new Error(`Unsafe studio patch path: ${rawPath}`);
 	}
-	const prefixed =
-		normalized === folderRoot || normalized.startsWith(`${folderRoot}/`) ? normalized : `${folderRoot}/${normalized}`;
-	if (!prefixed.startsWith(`${folderRoot}/`)) {
+	const prefixed = normalized === root || normalized.startsWith(`${root}/`) ? normalized : `${root}/${normalized}`;
+	if (!prefixed.startsWith(`${root}/`)) {
 		throw new Error(`Patch path escapes surface folder root: ${rawPath}`);
 	}
 	return prefixed;
@@ -1770,58 +1776,39 @@ export type SurfaceDeploymentKind = (typeof SURFACE_DEPLOYMENT_KINDS)[number];
 export const SURFACE_RUNTIME_ENV_KEY_PATTERN = /^[A-Z][A-Z0-9_]{0,63}$/;
 export const SURFACE_LINKED_DATABASE_NAME_PATTERN = /^[a-z][a-z0-9_]{0,39}$/;
 
-const SURFACE_RUNTIME_ENV_REFUSED_PREFIX = /^(LC|GIT|LD|DYLD|QORPERA|SSH|XDG|DOCKER|CLAUDE|CODEX)_/;
-const SURFACE_RUNTIME_ENV_RESERVED = new Set([
-	"HOME",
-	"PATH",
-	"TMPDIR",
+const SURFACE_RUNTIME_ENV_EXTRA_RESERVED = /* @__PURE__ */ new Set([
 	"TMP",
 	"TEMP",
-	"USER",
-	"LOGNAME",
-	"SHELL",
 	"PWD",
 	"OLDPWD",
 	"TERM",
 	"COLORTERM",
 	"COLUMNS",
 	"LINES",
-	"LANG",
 	"LANGUAGE",
 	"TZ",
-	"BASH_ENV",
-	"ENV",
-	"IFS",
 	"PS1",
 	"PS2",
 	"PS4",
-	"PROMPT_COMMAND",
-	"SHELLOPTS",
-	"BASHOPTS",
-	"CDPATH",
-	"GLOBIGNORE",
 	"HOSTNAME",
 	"SHLVL",
 	"MAIL",
 	"MAILPATH",
-	"HTTP_PROXY",
-	"HTTPS_PROXY",
-	"NO_PROXY",
-	"ALL_PROXY",
-	"FTP_PROXY",
-	"SSL_CERT_FILE",
-	"SSL_CERT_DIR",
-	"NODE_EXTRA_CA_CERTS",
 	"PORT",
 	"NODE_ENV",
 	"DATABASE_URL",
 ]);
+const SURFACE_RUNTIME_ENV_CONTROL_CHARS = /[\x00-\x1f\x7f]/;
+const SURFACE_RUNTIME_ENV_MAX_ENTRIES = 64;
+const SURFACE_RUNTIME_ENV_MAX_TOTAL_BYTES = 32_768;
+const SURFACE_RUNTIME_MAX_GRANTS = 256;
+const SURFACE_RUNTIME_MAX_AVAILABLE_SECRETS = 256;
 
 export function isSurfaceRuntimeEnvKey(name: string): boolean {
 	return (
 		SURFACE_RUNTIME_ENV_KEY_PATTERN.test(name) &&
-		!SURFACE_RUNTIME_ENV_REFUSED_PREFIX.test(name) &&
-		!SURFACE_RUNTIME_ENV_RESERVED.has(name)
+		!isReservedBaseEnvName(name) &&
+		!SURFACE_RUNTIME_ENV_EXTRA_RESERVED.has(name)
 	);
 }
 
@@ -1872,10 +1859,24 @@ export function parseSurfaceAppRuntimeConfig(value: unknown, label = "runtimeCon
 		throw new WireValueError(`${label}.schema`);
 	}
 	const envRaw = parseRecord(raw.runtimeEnvConfig ?? {}, `${label}.runtimeEnvConfig`);
+	const envEntries = Object.entries(envRaw);
+	if (envEntries.length > SURFACE_RUNTIME_ENV_MAX_ENTRIES) {
+		throw new WireValueError(`${label}.runtimeEnvConfig`);
+	}
 	const runtimeEnvConfig: Record<string, string> = {};
-	for (const [key, entry] of Object.entries(envRaw)) {
-		if (!isSurfaceRuntimeEnvKey(key) || typeof entry !== "string" || entry.length > 4096) {
+	let totalEnvBytes = 0;
+	for (const [key, entry] of envEntries) {
+		if (
+			!isSurfaceRuntimeEnvKey(key) ||
+			typeof entry !== "string" ||
+			entry.length > 4096 ||
+			SURFACE_RUNTIME_ENV_CONTROL_CHARS.test(entry)
+		) {
 			throw new WireValueError(`${label}.runtimeEnvConfig.${key}`);
+		}
+		totalEnvBytes += utf8ByteLength(key) + utf8ByteLength(entry);
+		if (totalEnvBytes > SURFACE_RUNTIME_ENV_MAX_TOTAL_BYTES) {
+			throw new WireValueError(`${label}.runtimeEnvConfig`);
 		}
 		runtimeEnvConfig[key] = entry;
 	}
@@ -1883,7 +1884,9 @@ export function parseSurfaceAppRuntimeConfig(value: unknown, label = "runtimeCon
 	if (linkedDatabaseName !== null && !isSurfaceLinkedDatabaseName(linkedDatabaseName)) {
 		throw new WireValueError(`${label}.linkedDatabaseName`);
 	}
-	if (!Array.isArray(raw.grants)) throw new WireValueError(`${label}.grants`);
+	if (!Array.isArray(raw.grants) || raw.grants.length > SURFACE_RUNTIME_MAX_GRANTS) {
+		throw new WireValueError(`${label}.grants`);
+	}
 	const grants: SurfaceAppSecretGrantSummary[] = raw.grants.map((item, index) => {
 		const entry = parseRecord(item, `${label}.grants[${index}]`);
 		return {
@@ -1898,7 +1901,9 @@ export function parseSurfaceAppRuntimeConfig(value: unknown, label = "runtimeCon
 			createdAt: parseTimestamp(entry.createdAt, `${label}.grants[${index}].createdAt`).text,
 		};
 	});
-	if (!Array.isArray(raw.availableSecrets)) throw new WireValueError(`${label}.availableSecrets`);
+	if (!Array.isArray(raw.availableSecrets) || raw.availableSecrets.length > SURFACE_RUNTIME_MAX_AVAILABLE_SECRETS) {
+		throw new WireValueError(`${label}.availableSecrets`);
+	}
 	const availableSecrets: SurfaceAvailableSecretSummary[] = raw.availableSecrets.map((item, index) => {
 		const entry = parseRecord(item, `${label}.availableSecrets[${index}]`);
 		return {
@@ -2007,10 +2012,6 @@ export function surfaceLegacyModelKey(value: Readonly<Record<string, unknown>>):
 	return Object.keys(value).find((name) => (SURFACE_MODEL_GROUPS as readonly string[]).includes(name.toLowerCase()));
 }
 
-function isPlainJsonObject(value: unknown): value is Record<string, unknown> {
-	return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
-
 export function surfaceFilesHaveModel(
 	files: Readonly<Record<string, string>>,
 	binaryPaths: readonly string[],
@@ -2025,9 +2026,9 @@ export function surfaceFilesHaveModel(
 		} catch {
 			continue;
 		}
-		if (!isPlainJsonObject(parsed)) continue;
+		if (!isRecord(parsed)) continue;
 		const key = surfaceLegacyModelKey(parsed);
-		if (key !== undefined) return isPlainJsonObject(parsed[key]);
+		if (key !== undefined && isRecord(parsed[key])) return true;
 	}
 	return false;
 }

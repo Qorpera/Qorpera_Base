@@ -286,6 +286,25 @@ describe("memory step blocks", () => {
 		accepts(LOG, lines(ordinary({ tool: "😀".repeat(128), call: "😀".repeat(256) })), "memory-steps");
 		refuses(LOG, lines(ordinary({ tool: "😀".repeat(129) })));
 		refuses(LOG, `${raw.replace('"result":null', '"result":1e131073')}\n`);
+		refuses(LOG, `${raw.replace('"result":null', '"result":1e-16384')}\n`);
+		accepts(LOG, `${raw.replace('"result":null', '"result":1e131071')}\n`, "memory-steps");
+		accepts(LOG, `${raw.replace('"result":null', '"result":1e-16383')}\n`, "memory-steps");
+		accepts(LOG, `${raw.replace('"result":null', '"result":"\\uD83D\\uDE00"')}\n`, "memory-steps");
+		accepts(LOG, `${raw.replace('"result":null', '"result":"\\\\u0000"')}\n`, "memory-steps");
+		for (const badEsc of ['"\\u0000"', '"\\uD83D"', '"\\uDE00"', '"\\uD83D\\u0041"', '"\\uD83D\\uD83D\\uDE00"']) {
+			refuses(LOG, `${raw.replace('"result":null', `"result":${badEsc}`)}\n`);
+		}
+		const deep = `${"[".repeat(256)}1${"]".repeat(256)}`;
+		accepts(LOG, `${raw.replace('"result":null', `"result":${deep}`)}\n`, "memory-steps");
+		const withResult = JSON.stringify(ordinary({ result: {} }));
+		accepts(
+			LOG,
+			`${withResult.replace('"reads":[]', '"reads":[ { "path" : "a/b.md" , "version" : null } , { "version" : "v1" , "path" : "c.md" } ]')}\n`,
+			"memory-steps",
+		);
+		refuses(LOG, `${withResult.replace('"reads":[]', '"reads":[{"path":"\\u0000","version":null}]')}\n`);
+		refuses(LOG, `${withResult.replace('"reads":[]', '"reads":[{"path":"a","version":"\\uD800"}]')}\n`);
+		refuses(LOG, `${withResult.replace('"reads":[]', '"reads":[{"path":"a","version":null,"extra":1}]')}\n`);
 	});
 });
 

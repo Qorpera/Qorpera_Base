@@ -1,49 +1,15 @@
 import { companyPathKey, osRelative } from "./company-state-shared.ts";
 
-/* An agent's wall (Jonas, 5 November 2026: "a poster or wall of updates kept within rules, instead of many new
- * messages"): what the agent has done, with links, what it is working on, and what waits on a member, kept in place in
- * `QorperaOS/agents/<handle>/wall.md`. Agents kept it with `update_wall` until 14 November 2026, when the founder dropped
- * the wall for agents ("it's the wrong medium for activity"); the web pins it above the agent's
- * thread. It is an ordinary file of the folder, so a member may edit it too; the write tools refuse a wall that breaks
- * the rules below. This module is the format both sides read. Browser-safe.
- *
- *     # Wall
- *
- *     ## Now
- *     - Prices set, picking suppliers now
- *
- *     ## Waits on you
- *     - Pick a shop name
- *       My pick is Båndklar, and baandklar.dk is free. [The names](folder:research/shop-names.md)
- *
- *     ## Working on
- *     - Checking five shops' prices
- *
- *     ## Done
- *     - 2026-11-05: Team hired
- *
- * An item is a short headline (Jonas, 5 November 2026: no more text per headline than a glance takes), and under it,
- * indented, an optional detail of a sentence or two in Markdown, links included (`folder:` for a file, `app:` for an
- * interface app). The web shows the headlines and opens an item's detail on a click, with a preview of a picture or app
- * it links. A done item starts with the day it was done, newest first.
- *
- * Now is one line, no detail: where the agent's work stands at this moment, which the sidebar shows under its name
- * (Jonas, 11 November 2026: the newest done headline there read as a work log). A wall written before it has none. */
-
 export const WALL_FILE = "wall.md";
 export const WALL_MAX_BYTES = 16 * 1024;
-/** An item's detail, in characters. */
 export const WALL_DETAIL_MAX_CHARS = 240;
-/** The most a headline in the file may hold. */
 export const WALL_ITEM_MAX_CHARS = 240;
 export const WALL_WAITING_MAX = 6;
 export const WALL_WORKING_MAX = 6;
-/** Done items a wall kept; `update_wall` dropped the oldest past it until 14 November 2026. */
 export const WALL_DONE_MAX = 40;
 
 export type WallPart = "now" | "waiting" | "working" | "done";
 
-/** The parts' headings, as written and read (in any case). */
 export const WALL_HEADINGS: Readonly<Record<WallPart, string>> = Object.freeze({
 	now: "Now",
 	waiting: "Waits on you",
@@ -59,44 +25,33 @@ const LIMITS: Readonly<Record<WallPart, number>> = {
 };
 
 export interface WallItem {
-	/** The headline. */
 	readonly text: string;
-	/** A sentence or two under it, shown when the item opens. */
 	readonly detail?: string;
 }
 
 export interface WallDone extends WallItem {
-	/** `YYYY-MM-DD`. */
 	readonly day: string;
 }
 
 export interface Wall {
-	/** Where the agent's work stands now, one line; absent on a wall written before it. */
 	readonly now?: string;
 	readonly waiting: readonly WallItem[];
 	readonly working: readonly WallItem[];
-	/** Newest first. */
 	readonly done: readonly WallDone[];
 }
 
 export interface WallProblem {
-	/** `line`: a line that reads as no item, so a writer that rewrites the wall would drop it; `size`: the file is too
-	 * large; `limit`: a part holds too many items; `shape`: a part written twice, or done items out of order, which the
-	 * writer puts right without losing anything. */
 	readonly code: "line" | "size" | "limit" | "shape";
 	readonly line: number;
 	readonly message: string;
 }
 
-/** The wall as read, and what breaks its rules. A wall with problems still holds every item that reads, for the web. */
 export interface WallParse {
 	readonly wall: Wall;
 	readonly problems: readonly WallProblem[];
-	/** The file's own text before its first part (its title and any note under it), as written; the writer keeps it. */
 	readonly head: string;
 }
 
-/** The agent folder name a wall path is in (as written), or null when the path is no agent's wall. */
 export function wallHandle(path: string): string | null {
 	const below = osRelative(companyPathKey(path));
 	if (below === null) return null;
@@ -108,7 +63,6 @@ export function wallHandle(path: string): string | null {
 
 const DAY = /^(\d{4})-(\d{2})-(\d{2})$/;
 
-/** Whether a `YYYY-MM-DD` names a real day. */
 export function isWallDay(value: string): boolean {
 	const match = DAY.exec(value);
 	if (!match) return false;
@@ -116,8 +70,6 @@ export function isWallDay(value: string): boolean {
 	return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
 }
 
-/** An item's headline as kept: one line, runs of spaces as one, or a problem in plain words. `max` is the most it may
- * hold: what the file holds by default, a shorter headline for what `update_wall` wrote until 14 November 2026. */
 export function wallItemProblem(text: string, max = WALL_ITEM_MAX_CHARS): string | null {
 	if (/[\0-\x1f\x7f]/.test(text)) return "an item is one line, with no tabs or control characters";
 	const trimmed = text.trim();
@@ -129,7 +81,6 @@ export function wallItemProblem(text: string, max = WALL_ITEM_MAX_CHARS): string
 	return null;
 }
 
-/** An item's detail as kept, or a problem in plain words. */
 export function wallDetailProblem(text: string): string | null {
 	if (/[\0-\x1f\x7f]/.test(text))
 		return "a detail is one or two sentences on one line, with no tabs or control characters";
@@ -142,8 +93,6 @@ export function wallItemText(text: string): string {
 	return text.trim().replace(/ {2,}/g, " ");
 }
 
-/** Reads a wall. The text before the first part (the title, a note under it) is the file's own: kept, not read.
- * Anything else that is no item of a part is a problem. */
 export function parseWall(text: string): WallParse {
 	const problems: WallProblem[] = [];
 	const parts: { now: WallItem[]; waiting: WallItem[]; working: WallItem[]; done: WallDone[] } = {
@@ -160,7 +109,6 @@ export function parseWall(text: string): WallParse {
 	const lines = text.split("\n");
 	const first = lines.findIndex((line) => /^##[ \t]/.test(line));
 	const head = (first < 0 ? lines : lines.slice(0, first)).join("\n").replace(/\s+$/, "");
-	/** The line the last item (or its detail) ended on: a detail follows right under it. */
 	let lastLine = 0;
 	lines.forEach((raw, index) => {
 		const line = raw.replace(/\r$/, "");
@@ -185,8 +133,6 @@ export function parseWall(text: string): WallParse {
 			return;
 		}
 		if (part === null || !line.trim()) return;
-		// A line indented two spaces (or a tab) right under an item is its detail; more than one join as one. Anything else
-		// that starts with "- " at any indent is an item, as walls were written before details.
 		const last = (parts[part] as WallItem[]).at(-1);
 		const indented = /^(?: {2,}|\t)\S/.test(line) && last && lastLine === at - 1 ? line.trim() : null;
 		const item = indented === null ? /^[ \t]*[-*][ \t]+(.*)$/.exec(line) : null;
@@ -226,7 +172,6 @@ export function parseWall(text: string): WallParse {
 			problems.push({ code: "line", line: at, message: problem });
 			return;
 		}
-		// A second Now line is never kept: a writer would drop it, so it reads as a line out of shape, not a full part.
 		if (part === "now" && parts.now.length) {
 			problems.push({
 				code: "line",

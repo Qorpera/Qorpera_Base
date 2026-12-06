@@ -213,4 +213,10 @@ describe("machine command receipt", () => {
 			"Invalid machine command folder report",
 		);
 	});
+
+	it("rejects lone surrogates in command receipt output", () => {
+		expect(() => parseCloudMachineCommandReceipt(machineReceipt({ output: "bad\uD800out" }))).toThrow(
+			"Invalid coding command result",
+		);
+	});
 });

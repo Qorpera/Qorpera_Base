@@ -1,4 +1,4 @@
-import { WireValueError } from "./wire-values.ts";
+import { isRecord, utf8ByteLength, WireValueError } from "./wire-values.ts";
 
 export const SURFACE_LAYOUT_PATH = "layout.json";
 export const SURFACE_LAYOUT_SCHEMA = "qorpera.surface-layout/v1";
@@ -716,10 +716,6 @@ export interface SurfaceSourceValue {
 
 const NOT_FOUND: SurfaceSourceValue = { found: false, value: undefined };
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-	return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
 function walkPointer(document: unknown, pointer: string): SurfaceSourceValue {
 	let current = document;
 	if (pointer !== "") {
@@ -728,7 +724,7 @@ function walkPointer(document: unknown, pointer: string): SurfaceSourceValue {
 			if (Array.isArray(current)) {
 				if (!/^(?:0|[1-9][0-9]*)$/.test(token) || Number(token) >= current.length) return NOT_FOUND;
 				current = current[Number(token)];
-			} else if (isPlainObject(current) && Object.hasOwn(current, token)) {
+			} else if (isRecord(current) && Object.hasOwn(current, token)) {
 				current = current[token];
 			} else {
 				return NOT_FOUND;
@@ -739,7 +735,7 @@ function walkPointer(document: unknown, pointer: string): SurfaceSourceValue {
 }
 
 export function isSurfaceAskSource(source: unknown): source is SurfaceAskSource {
-	return isPlainObject(source) && typeof source.ask === "string";
+	return isRecord(source) && typeof source.ask === "string";
 }
 
 export function splitSurfaceAsk(ask: string): { readonly database: string; readonly question: string } | null {
@@ -776,7 +772,7 @@ export function surfaceAskPreviousParams(
 
 function resolveSourceChoice(source: unknown, readJson: SurfaceJsonReader): SurfaceSourceValue {
 	if (isSurfaceAskSource(source)) return NOT_FOUND;
-	if (isPlainObject(source)) {
+	if (isRecord(source)) {
 		return Object.hasOwn(source, "value") && source.value !== undefined
 			? { found: true, value: source.value }
 			: NOT_FOUND;
@@ -821,51 +817,186 @@ function parseGlob(value: unknown, label: string): string {
 	return value;
 }
 
-function namePartMatches(pattern: readonly string[], name: readonly string[]): boolean {
-	let at = 0;
-	let from = 0;
-	let star = -1;
-	let resume = 0;
-	while (from < name.length) {
-		const want = pattern[at];
-		if (want !== undefined && want !== "*" && (want === "?" || want === name[from])) {
-			at += 1;
-			from += 1;
-		} else if (want === "*") {
-			star = at;
-			at += 1;
-			resume = from;
-		} else if (star >= 0) {
-			at = star + 1;
-			resume += 1;
-			from = resume;
+type CompiledSurfaceSegment =
+	| { readonly kind: "deep" }
+	| { readonly kind: "any" }
+	| { readonly kind: "lit"; readonly value: string }
+	| { readonly kind: "suffix"; readonly suffix: string }
+	| { readonly kind: "prefix"; readonly prefix: string }
+	| { readonly kind: "affix"; readonly prefix: string; readonly suffix: string }
+	| { readonly kind: "wild"; readonly pattern: string };
+
+interface CompiledSurfaceGlob {
+	readonly rooted: boolean;
+	readonly segments: readonly CompiledSurfaceSegment[];
+}
+
+const MAX_COMPILED_SURFACE_GLOBS = 256;
+const COMPILED_SURFACE_GLOB_CACHE = /* @__PURE__ */ new Map<string, CompiledSurfaceGlob>();
+
+function compileSurfaceSegment(part: string): CompiledSurfaceSegment {
+	if (part === "**") return { kind: "deep" };
+	if (part === "*") return { kind: "any" };
+	let starCount = 0;
+	let firstStar = -1;
+	let hasQuestion = false;
+	for (let i = 0; i < part.length; i += 1) {
+		const code = part.charCodeAt(i);
+		if (code === 0x2a) {
+			if (firstStar < 0) firstStar = i;
+			starCount += 1;
+		} else if (code === 0x3f) {
+			hasQuestion = true;
+		}
+	}
+	if (starCount === 0 && !hasQuestion) return { kind: "lit", value: part };
+	if (!hasQuestion && starCount === 1) {
+		if (firstStar === 0) return { kind: "suffix", suffix: part.slice(1) };
+		if (firstStar === part.length - 1) return { kind: "prefix", prefix: part.slice(0, -1) };
+		return { kind: "affix", prefix: part.slice(0, firstStar), suffix: part.slice(firstStar + 1) };
+	}
+	let collapsed = "";
+	let prevStar = false;
+	for (let i = 0; i < part.length; i += 1) {
+		const isStar = part.charCodeAt(i) === 0x2a;
+		if (isStar && prevStar) continue;
+		collapsed += part[i]!;
+		prevStar = isStar;
+	}
+	return { kind: "wild", pattern: collapsed };
+}
+
+function compileSurfaceGlob(glob: string): CompiledSurfaceGlob {
+	const cached = COMPILED_SURFACE_GLOB_CACHE.get(glob);
+	if (cached !== undefined) return cached;
+	const rooted = glob.startsWith("/");
+	const body = rooted ? glob.slice(1) : glob;
+	const segments: CompiledSurfaceSegment[] = [];
+	for (const part of body.split("/")) {
+		const seg = compileSurfaceSegment(part);
+		if (seg.kind === "deep" && segments.at(-1)?.kind === "deep") continue;
+		segments.push(seg);
+	}
+	const compiled: CompiledSurfaceGlob = { rooted, segments };
+	if (COMPILED_SURFACE_GLOB_CACHE.size >= MAX_COMPILED_SURFACE_GLOBS) {
+		const oldest = COMPILED_SURFACE_GLOB_CACHE.keys().next().value;
+		if (oldest !== undefined) COMPILED_SURFACE_GLOB_CACHE.delete(oldest);
+	}
+	COMPILED_SURFACE_GLOB_CACHE.set(glob, compiled);
+	return compiled;
+}
+
+function stepCodePoint(text: string, index: number): number {
+	const code = text.charCodeAt(index);
+	if (code >= 0xd800 && code <= 0xdbff && index + 1 < text.length) {
+		const low = text.charCodeAt(index + 1);
+		if (low >= 0xdc00 && low <= 0xdfff) return index + 2;
+	}
+	return index + 1;
+}
+
+function matchSurfaceWildcard(pattern: string, name: string): boolean {
+	let pi = 0;
+	let ni = 0;
+	let starPi = -1;
+	let starNi = 0;
+	const pLen = pattern.length;
+	const nLen = name.length;
+	while (ni < nLen) {
+		if (pi < pLen && pattern.charCodeAt(pi) !== 0x2a) {
+			const pCode = pattern.codePointAt(pi)!;
+			const nCode = name.codePointAt(ni)!;
+			if (pCode === 0x3f || pCode === nCode) {
+				pi += pCode > 0xffff ? 2 : 1;
+				ni += nCode > 0xffff ? 2 : 1;
+				continue;
+			}
+		} else if (pi < pLen && pattern.charCodeAt(pi) === 0x2a) {
+			starPi = pi;
+			pi += 1;
+			starNi = ni;
+			continue;
+		}
+		if (starPi >= 0) {
+			pi = starPi + 1;
+			starNi = stepCodePoint(name, starNi);
+			ni = starNi;
 		} else {
 			return false;
 		}
 	}
-	while (pattern[at] === "*") at += 1;
-	return at === pattern.length;
+	while (pi < pLen && pattern.charCodeAt(pi) === 0x2a) pi += 1;
+	return pi === pLen;
+}
+
+function matchSurfaceSegment(seg: Exclude<CompiledSurfaceSegment, { readonly kind: "deep" }>, name: string): boolean {
+	switch (seg.kind) {
+		case "any":
+			return true;
+		case "lit":
+			return name === seg.value;
+		case "suffix":
+			return name.endsWith(seg.suffix);
+		case "prefix":
+			return name.startsWith(seg.prefix);
+		case "affix":
+			return (
+				name.length >= seg.prefix.length + seg.suffix.length &&
+				name.startsWith(seg.prefix) &&
+				name.endsWith(seg.suffix)
+			);
+		case "wild":
+			return matchSurfaceWildcard(seg.pattern, name);
+	}
 }
 
 export function surfaceGlobMatches(glob: string, path: string): boolean {
-	if (glob.startsWith("/") !== path.startsWith("/")) return false;
-	const globParts = glob.split("/").map((part) => (part === "**" ? null : Array.from(part)));
-	const pathParts = path.split("/").map((part) => Array.from(part));
-	let next: boolean[] = pathParts.map(() => false);
-	next.push(true);
-	for (let index = globParts.length - 1; index >= 0; index -= 1) {
-		const part = globParts[index];
-		const here: boolean[] = new Array(pathParts.length + 1).fill(false);
-		for (let from = pathParts.length; from >= 0; from -= 1) {
-			const name = pathParts[from];
-			here[from] =
-				part === null || part === undefined
-					? Boolean(next[from]) || (name !== undefined && Boolean(here[from + 1]))
-					: name !== undefined && Boolean(next[from + 1]) && namePartMatches(part, name);
-		}
-		next = here;
+	const compiled = compileSurfaceGlob(glob);
+	if (compiled.rooted !== path.startsWith("/")) return false;
+	const body = compiled.rooted ? path.slice(1) : path;
+	const segments = compiled.segments;
+	const pLen = segments.length;
+	if (pLen === 1) {
+		const only = segments[0]!;
+		if (only.kind === "deep") return true;
+		return body.indexOf("/") < 0 && matchSurfaceSegment(only, body);
 	}
-	return Boolean(next[0]);
+	if (pLen === 2) {
+		const first = segments[0]!;
+		const second = segments[1]!;
+		if (first.kind === "deep" && second.kind !== "deep") {
+			const slash = body.lastIndexOf("/");
+			return matchSurfaceSegment(second, slash < 0 ? body : body.slice(slash + 1));
+		}
+		if (first.kind === "lit" && second.kind === "deep") {
+			return body === first.value || (body.startsWith(first.value) && body.charCodeAt(first.value.length) === 0x2f);
+		}
+	}
+	const pathParts = body.split("/");
+	const sLen = pathParts.length;
+	let pi = 0;
+	let si = 0;
+	let starPi = -1;
+	let starSi = 0;
+	while (si < sLen) {
+		const seg = segments[pi];
+		if (seg !== undefined && seg.kind !== "deep" && matchSurfaceSegment(seg, pathParts[si]!)) {
+			pi += 1;
+			si += 1;
+		} else if (seg !== undefined && seg.kind === "deep") {
+			starPi = pi;
+			pi += 1;
+			starSi = si;
+		} else if (starPi >= 0) {
+			pi = starPi + 1;
+			starSi += 1;
+			si = starSi;
+		} else {
+			return false;
+		}
+	}
+	while (pi < pLen && segments[pi]!.kind === "deep") pi += 1;
+	return pi === pLen;
 }
 
 function parseText(value: unknown, label: string, max: number, what: string): string {
@@ -893,7 +1024,7 @@ function parseSource(value: unknown, label: string, asks = false): SurfaceSource
 	if (!Array.isArray(value)) return parseSourceChoice(value, label);
 	return parseList(value, label, SURFACE_SOURCE_MIN_CHOICES, SURFACE_SOURCE_MAX_CHOICES, (item, at) => {
 		if (Array.isArray(item)) fail(at, "is a list inside a list; a list of sources holds sources only");
-		if (asks && isPlainObject(item) && Object.hasOwn(item, "ask")) {
+		if (asks && isRecord(item) && Object.hasOwn(item, "ask")) {
 			fail(at, "is an ask inside a list of sources; an ask stands alone, never in a list");
 		}
 		return parseSourceChoice(item, at);
@@ -901,7 +1032,7 @@ function parseSource(value: unknown, label: string, asks = false): SurfaceSource
 }
 
 function parseLiveSource(value: unknown, label: string, use: SurfaceAskUse | undefined): SurfaceLiveSource {
-	if (use && isPlainObject(value) && Object.hasOwn(value, "ask")) return parseAsk(value, label, use);
+	if (use && isRecord(value) && Object.hasOwn(value, "ask")) return parseAsk(value, label, use);
 	return parseSource(value, label, use !== undefined);
 }
 
@@ -910,7 +1041,7 @@ function parseColumn(value: unknown, label: string): string {
 }
 
 function parseAskParams(value: unknown, label: string): Record<string, SurfaceAskParam> {
-	if (!isPlainObject(value)) fail(label, 'must be an object of named values, as {"from": "2026-11-01"}');
+	if (!isRecord(value)) fail(label, 'must be an object of named values, as {"from": "2026-11-01"}');
 	const entries = Object.entries(value);
 	if (entries.length > SURFACE_ASK_MAX_PARAMS) fail(label, `names more than ${SURFACE_ASK_MAX_PARAMS} values`);
 	const params: Record<string, SurfaceAskParam> = {};
@@ -1000,12 +1131,18 @@ function parseAsk(value: Record<string, unknown>, label: string, use: SurfaceAsk
 			fail(`${label}.against`, `must be ${SURFACE_ASK_AGAINST.map((one) => `"${one}"`).join(" or ")}`);
 		}
 		const params = ask.params as Record<string, SurfaceAskParam> | undefined;
-		const ranged =
-			(SURFACE_ASK_DAY_RANGE_QUESTIONS as readonly string[]).includes(raw.ask) ||
-			(typeof params?.from === "string" &&
-				SURFACE_ASK_DAY.test(params.from) &&
-				typeof params.to === "string" &&
-				SURFACE_ASK_DAY.test(params.to));
+		const isBuiltInDayRange = (SURFACE_ASK_DAY_RANGE_QUESTIONS as readonly string[]).includes(raw.ask);
+		const hasFrom = params !== undefined && Object.hasOwn(params, "from");
+		const hasTo = params !== undefined && Object.hasOwn(params, "to");
+		const first = typeof params?.from === "string" ? dayNumber(params.from) : null;
+		const last = typeof params?.to === "string" ? dayNumber(params.to) : null;
+		const explicitValidRange = first !== null && last !== null && first <= last;
+		const builtInParamsValid =
+			isBuiltInDayRange &&
+			(!hasFrom || first !== null) &&
+			(!hasTo || last !== null) &&
+			(first === null || last === null || first <= last);
+		const ranged = explicitValidRange || builtInParamsValid;
 		if (!ranged) {
 			fail(
 				`${label}.against`,
@@ -1058,7 +1195,7 @@ export function parseSurfaceLayoutColors(value: unknown, label = "layout.colors"
 }
 
 function parseChartColors(value: unknown, label: string): SurfaceChartColors {
-	if (!isPlainObject(value)) fail(label, 'must be an object of series name to colour, as {"Refunds": "down"}');
+	if (!isRecord(value)) fail(label, 'must be an object of series name to colour, as {"Refunds": "down"}');
 	const entries = Object.entries(value);
 	if (entries.length < 1 || entries.length > SURFACE_CHART_COLORS_MAX) {
 		fail(label, `must hold 1 to ${SURFACE_CHART_COLORS_MAX} series, not ${entries.length}`);
@@ -1078,7 +1215,7 @@ function parseChartColors(value: unknown, label: string): SurfaceChartColors {
 }
 
 function parseSourceChoice(value: unknown, label: string): SurfaceSourceChoice {
-	if (isPlainObject(value)) {
+	if (isRecord(value)) {
 		if (Object.hasOwn(value, "ask")) fail(label, ASK_ONLY_ON);
 		const keys = Object.keys(value);
 		if (keys.length !== 1 || keys[0] !== "value" || value.value === undefined) {
@@ -1118,7 +1255,7 @@ function parseClosed(
 	fields: readonly string[],
 	required: readonly string[],
 ): Record<string, unknown> {
-	if (!isPlainObject(value)) fail(label, `must be an object (${what})`);
+	if (!isRecord(value)) fail(label, `must be an object (${what})`);
 	if (Object.keys(value).some((key) => !fields.includes(key))) {
 		fail(label, `has a field that ${what} does not take; its fields are ${fields.join(", ")}`);
 	}
@@ -1260,7 +1397,7 @@ function finishBlock(type: SurfaceBlockType, block: Record<string, unknown>, lab
 }
 
 function parseBlock(value: unknown, label: string): SurfaceBlock {
-	if (!isPlainObject(value)) fail(label, "must be an object with a type");
+	if (!isRecord(value)) fail(label, "must be an object with a type");
 	const type = value.type;
 	if (type === "row") fail(`${label}.type`, "is row, and a row cannot hold a row");
 	if (typeof type !== "string" || !(SURFACE_BLOCK_TYPES as readonly string[]).includes(type)) {
@@ -1297,7 +1434,7 @@ function parseRowShell(value: Record<string, unknown>, label: string): unknown[]
 }
 
 function parseNode(value: unknown, label: string): SurfaceLayoutNode {
-	if (isPlainObject(value) && value.type === "row") {
+	if (isRecord(value) && value.type === "row") {
 		const blocks = parseRowShell(value, label).map((item, index) => parseBlock(item, `${label}.blocks[${index}]`));
 		return { type: "row", blocks };
 	}
@@ -1317,7 +1454,7 @@ function readBlock(value: unknown, label: string): SurfaceReadBlock {
 }
 
 function readNode(value: unknown, label: string): SurfaceReadNode {
-	if (!isPlainObject(value) || value.type !== "row") return readBlock(value, label);
+	if (!isRecord(value) || value.type !== "row") return readBlock(value, label);
 	try {
 		const blocks = parseRowShell(value, label).map((item, index) => readBlock(item, `${label}.blocks[${index}]`));
 		return { type: "row", blocks };
@@ -1376,9 +1513,8 @@ function checkAcrossBlocks(
 	const seen = new Map<string, string>();
 	tabs.forEach((tab, tabIndex) => {
 		const placed = placedBlocks(tab, `layout.tabs[${tabIndex}]`);
-		const stages = new Set(
-			placed.flatMap((place) => (place.block.type === "stage_3d" && place.block.id ? [place.block.id] : [])),
-		);
+		const stages = new Set<string>();
+		const surviving: PlacedBlock[] = [];
 		for (const place of placed) {
 			const block = place.block;
 			if (block.type === "unknown") continue;
@@ -1390,6 +1526,11 @@ function checkAcrossBlocks(
 				}
 				seen.set(block.id, place.label);
 			}
+			surviving.push(place);
+			if (block.type === "stage_3d" && block.id !== undefined) stages.add(block.id);
+		}
+		for (const place of surviving) {
+			const block = place.block;
 			if (block.type === "swatch_row" && block.tints !== undefined && !stages.has(block.tints)) {
 				onProblem(place, `${place.label}.tints`, "names no stage_3d block on this tab");
 			}
@@ -1405,21 +1546,7 @@ function parseTabShell(value: unknown, label: string): { id: string; title: stri
 	return { id, title, blocks: raw.blocks };
 }
 
-function utf8Bytes(text: string): number {
-	return new TextEncoder().encode(text).byteLength;
-}
-
-export function parseSurfaceLayout(value: unknown): SurfaceLayout {
-	let encoded: string | undefined;
-	try {
-		encoded = JSON.stringify(value);
-	} catch {
-		encoded = undefined;
-	}
-	if (encoded === undefined) fail("layout", "is not JSON");
-	if (utf8Bytes(encoded) > SURFACE_LAYOUT_MAX_BYTES) {
-		fail("layout", `is larger than ${SURFACE_LAYOUT_MAX_BYTES} bytes; split long values into their own files`);
-	}
+function parseSurfaceLayoutValidated(value: unknown): SurfaceLayout {
 	const raw = parseClosed(value, "layout", "the layout", ["schema", "colors", "tabs"], ["schema", "tabs"]);
 	if (raw.schema !== SURFACE_LAYOUT_SCHEMA) fail("layout.schema", `must be "${SURFACE_LAYOUT_SCHEMA}"`);
 	const tabs = parseList(raw.tabs, "layout.tabs", 1, SURFACE_LAYOUT_MAX_TABS, (item, at) => {
@@ -1454,8 +1581,22 @@ export function parseSurfaceLayout(value: unknown): SurfaceLayout {
 	return { schema: SURFACE_LAYOUT_SCHEMA, ...(colors && { colors }), tabs };
 }
 
+export function parseSurfaceLayout(value: unknown): SurfaceLayout {
+	let encoded: string | undefined;
+	try {
+		encoded = JSON.stringify(value);
+	} catch {
+		encoded = undefined;
+	}
+	if (encoded === undefined) fail("layout", "is not JSON");
+	if (utf8ByteLength(encoded) > SURFACE_LAYOUT_MAX_BYTES) {
+		fail("layout", `is larger than ${SURFACE_LAYOUT_MAX_BYTES} bytes; split long values into their own files`);
+	}
+	return parseSurfaceLayoutValidated(value);
+}
+
 export function parseSurfaceLayoutText(text: string): SurfaceLayout {
-	if (utf8Bytes(text) > SURFACE_LAYOUT_MAX_BYTES) {
+	if (utf8ByteLength(text) > SURFACE_LAYOUT_MAX_BYTES) {
 		fail("layout", `is larger than ${SURFACE_LAYOUT_MAX_BYTES} bytes; split long values into their own files`);
 	}
 	let value: unknown;
@@ -1464,7 +1605,7 @@ export function parseSurfaceLayoutText(text: string): SurfaceLayout {
 	} catch {
 		fail("layout", "is not valid JSON");
 	}
-	return parseSurfaceLayout(value);
+	return parseSurfaceLayoutValidated(value);
 }
 
 function readLayoutColors(value: unknown): SurfaceLayoutColors | undefined {
@@ -1477,21 +1618,22 @@ function readLayoutColors(value: unknown): SurfaceLayoutColors | undefined {
 }
 
 export function readSurfaceLayout(text: string): SurfaceLayoutReadResult {
-	if (utf8Bytes(text) > SURFACE_LAYOUT_MAX_BYTES) return { problem: `larger than ${SURFACE_LAYOUT_MAX_BYTES} bytes` };
+	if (utf8ByteLength(text) > SURFACE_LAYOUT_MAX_BYTES)
+		return { problem: `larger than ${SURFACE_LAYOUT_MAX_BYTES} bytes` };
 	let value: unknown;
 	try {
 		value = JSON.parse(text);
 	} catch {
 		return { problem: "not valid JSON" };
 	}
-	if (!isPlainObject(value)) return { problem: "not a JSON object" };
+	if (!isRecord(value)) return { problem: "not a JSON object" };
 	if (value.schema !== SURFACE_LAYOUT_SCHEMA) return { problem: `schema is not ${SURFACE_LAYOUT_SCHEMA}` };
 	if (!Array.isArray(value.tabs)) return { problem: "no tabs list" };
 	const tabs: { id: string; title: string; blocks: SurfaceReadNode[] }[] = [];
 	const tabIds = new Set<string>();
 	let budget = SURFACE_LAYOUT_MAX_BLOCKS;
 	value.tabs.forEach((item, index) => {
-		if (tabs.length >= SURFACE_LAYOUT_MAX_TABS) return;
+		if (tabs.length >= SURFACE_LAYOUT_MAX_TABS || budget <= 0) return;
 		let shell: { id: string; title: string; blocks: unknown[] };
 		try {
 			shell = parseTabShell(item, `layout.tabs[${index}]`);
@@ -1499,7 +1641,6 @@ export function readSurfaceLayout(text: string): SurfaceLayoutReadResult {
 			return;
 		}
 		if (tabIds.has(shell.id)) return;
-		tabIds.add(shell.id);
 		const blocks: SurfaceReadNode[] = [];
 		let nodes = 0;
 		for (const [slot, raw] of shell.blocks.entries()) {
@@ -1511,6 +1652,8 @@ export function readSurfaceLayout(text: string): SurfaceLayoutReadResult {
 			budget -= leaves;
 			blocks.push(node);
 		}
+		if (blocks.length === 0) return;
+		tabIds.add(shell.id);
 		tabs.push({ id: shell.id, title: shell.title, blocks });
 	});
 	if (tabs.length === 0) return { problem: "no usable tab" };

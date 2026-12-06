@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
+	hasExactKeys,
+	hasLoneSurrogate,
 	isRecord,
 	isUuid,
 	isUuidAnyCase,
@@ -15,6 +17,7 @@ import {
 	parseUuid,
 	UUID_ANY_CASE_PATTERN,
 	UUID_PATTERN,
+	utf8ByteLength,
 	WireValueError,
 } from "../src/index.ts";
 
@@ -205,5 +208,23 @@ describe("wire values", () => {
 				expect((error as Error).message).not.toContain(secret);
 			}
 		}
+	});
+
+	it("computes browser-safe UTF-8 byte lengths, detects lone surrogates, and checks exact keys", () => {
+		const encoder = new TextEncoder();
+		for (const sample of ["", "ascii", "café", "日本語", "😀🚀", "a\uD800b", "\uDC00", "a\uD83D\uDE00z"]) {
+			expect(utf8ByteLength(sample)).toBe(encoder.encode(sample).byteLength);
+		}
+		expect(hasLoneSurrogate("plain text 😀")).toBe(false);
+		expect(hasLoneSurrogate("\uD800")).toBe(true);
+		expect(hasLoneSurrogate("\uDC00")).toBe(true);
+		expect(hasLoneSurrogate("\uD800a")).toBe(true);
+		expect(hasLoneSurrogate("a\uDC00")).toBe(true);
+		expect(hasLoneSurrogate("\uD83D\uDE00")).toBe(false);
+
+		expect(hasExactKeys({ a: 1, b: 2 }, ["a", "b"])).toBe(true);
+		expect(hasExactKeys({ a: 1 }, ["a", "b"])).toBe(false);
+		expect(hasExactKeys({ a: 1, b: 2, c: 3 }, ["a", "b"])).toBe(false);
+		expect(hasExactKeys(Object.assign(Object.create({ a: 1 }), { b: 2 }), ["a", "b"])).toBe(false);
 	});
 });

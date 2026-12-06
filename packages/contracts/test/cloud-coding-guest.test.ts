@@ -328,4 +328,20 @@ describe("coding guest answers", () => {
 			ageDays: 30,
 		});
 	});
+
+	it("rejects unknown verbs in parseCodingGuestAnswer instead of falling through to status", () => {
+		const call = parseCodingGuestAnswer as (verb: string, request: unknown, answer: unknown) => unknown;
+		expect(() =>
+			call(
+				"bogus",
+				{ schema: "qorpera.coding-guest-status/v1", workerId },
+				{
+					schema: "qorpera.coding-guest-status/v1",
+					workerId,
+					mount: "none",
+					command: null,
+				},
+			),
+		).toThrow("Invalid coding guest answer");
+	});
 });

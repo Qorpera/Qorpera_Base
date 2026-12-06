@@ -1,7 +1,8 @@
 import { normalizeStudioFolderRoot, resolveStudioFolderPath, type StudioPatchOp } from "./surfaces.ts";
+import { isRecord } from "./wire-values.ts";
 
 const MAX_MYERS_EDIT_DISTANCE = 1024;
-const DISALLOWED_JSON_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const DISALLOWED_JSON_KEYS = /* @__PURE__ */ new Set(["__proto__", "constructor", "prototype"]);
 const MIN_SAFE_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
 const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 
@@ -221,10 +222,6 @@ export function mergeTextThreeWay(base: string, ours: string, theirs: string): T
 	return { ok: true, content: out.join("") };
 }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-	return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
-
 function jsonDeepEqual(a: unknown, b: unknown): boolean {
 	if (a === b) return true;
 	if (a === null || b === null || typeof a !== typeof b) return false;
@@ -277,8 +274,8 @@ function mergeJsonRecordThreeWay(
 			if (hasO) merged[key] = structuredClone(oVal);
 			continue;
 		}
-		if (hasO && hasT && isPlainRecord(oVal) && isPlainRecord(tVal)) {
-			const nested = mergeJsonRecordThreeWay(hasB && isPlainRecord(bVal) ? bVal : {}, oVal, tVal);
+		if (hasO && hasT && isRecord(oVal) && isRecord(tVal)) {
+			const nested = mergeJsonRecordThreeWay(hasB && isRecord(bVal) ? bVal : {}, oVal, tVal);
 			if (!nested.ok) return { ok: false };
 			merged[key] = nested.value;
 			continue;
@@ -340,13 +337,81 @@ function hasUnsafeOrNonCanonicalJsonNumber(text: string): boolean {
 	return false;
 }
 
-export function mergeJsonThreeWay(base: string, ours: string, theirs: string): TextMergeResult {
+type StrictJsonParseResult = { readonly ok: true; readonly value: unknown } | { readonly ok: false };
+
+type JsonScanFrame =
+	| { readonly kind: "obj"; readonly keys: Set<string>; expectKey: boolean }
+	| { readonly kind: "arr" };
+
+function hasDuplicateJsonObjectKeys(text: string): boolean {
+	const stack: JsonScanFrame[] = [];
+	const len = text.length;
+	let i = 0;
+	while (i < len) {
+		const code = text.charCodeAt(i);
+		if (code === 0x22) {
+			const start = i;
+			let hasEscape = false;
+			i += 1;
+			while (i < len) {
+				const c = text.charCodeAt(i);
+				if (c === 0x5c) {
+					hasEscape = true;
+					i += 2;
+					continue;
+				}
+				i += 1;
+				if (c === 0x22) break;
+			}
+			const top = stack.at(-1);
+			if (top?.kind === "obj" && top.expectKey) {
+				const key = hasEscape ? (JSON.parse(text.slice(start, i)) as string) : text.slice(start + 1, i - 1);
+				if (top.keys.has(key)) return true;
+				top.keys.add(key);
+			}
+			continue;
+		}
+		if (code === 0x7b) {
+			stack.push({ kind: "obj", keys: new Set<string>(), expectKey: true });
+		} else if (code === 0x5b) {
+			stack.push({ kind: "arr" });
+		} else if (code === 0x7d || code === 0x5d) {
+			stack.pop();
+		} else if (code === 0x3a) {
+			const top = stack.at(-1);
+			if (top?.kind === "obj") top.expectKey = false;
+		} else if (code === 0x2c) {
+			const top = stack.at(-1);
+			if (top?.kind === "obj") top.expectKey = true;
+		}
+		i += 1;
+	}
+	return false;
+}
+
+function tryParseStrictJson(text: string): StrictJsonParseResult {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(text);
+	} catch {
+		return { ok: false };
+	}
+	if (hasDuplicateJsonObjectKeys(text)) return { ok: false };
+	return { ok: true, value: parsed };
+}
+
+function mergeJsonThreeWayInternal(
+	base: string,
+	ours: string,
+	theirs: string,
+	allowNonObjectLineMerge: boolean,
+): TextMergeResult {
 	const lineMerged = mergeTextThreeWay(base, ours, theirs);
 	if (lineMerged.ok) {
-		try {
-			const parsed: unknown = JSON.parse(lineMerged.content);
-			if (isPlainRecord(parsed)) return lineMerged;
-		} catch {}
+		const strictLine = tryParseStrictJson(lineMerged.content);
+		if (strictLine.ok && (allowNonObjectLineMerge || isRecord(strictLine.value))) {
+			return lineMerged;
+		}
 	}
 	if (
 		hasUnsafeOrNonCanonicalJsonNumber(base) ||
@@ -355,22 +420,27 @@ export function mergeJsonThreeWay(base: string, ours: string, theirs: string): T
 	) {
 		return { ok: false };
 	}
-	let baseParsed: unknown;
-	let oursParsed: unknown;
-	let theirsParsed: unknown;
-	try {
-		baseParsed = base.trim().length === 0 ? {} : JSON.parse(base);
-		oursParsed = JSON.parse(ours);
-		theirsParsed = JSON.parse(theirs);
-	} catch {
+	const baseResult: StrictJsonParseResult =
+		base.trim().length === 0 ? { ok: true, value: {} } : tryParseStrictJson(base);
+	const oursResult = tryParseStrictJson(ours);
+	const theirsResult = tryParseStrictJson(theirs);
+	if (
+		!baseResult.ok ||
+		!oursResult.ok ||
+		!theirsResult.ok ||
+		!isRecord(baseResult.value) ||
+		!isRecord(oursResult.value) ||
+		!isRecord(theirsResult.value)
+	) {
 		return { ok: false };
 	}
-	if (!isPlainRecord(baseParsed) || !isPlainRecord(oursParsed) || !isPlainRecord(theirsParsed)) {
-		return { ok: false };
-	}
-	const merged = mergeJsonRecordThreeWay(baseParsed, oursParsed, theirsParsed);
+	const merged = mergeJsonRecordThreeWay(baseResult.value, oursResult.value, theirsResult.value);
 	if (!merged.ok) return { ok: false };
 	return { ok: true, content: `${JSON.stringify(merged.value, null, 2)}\n` };
+}
+
+export function mergeJsonThreeWay(base: string, ours: string, theirs: string): TextMergeResult {
+	return mergeJsonThreeWayInternal(base, ours, theirs, false);
 }
 
 export function mergeStudioTextContent(
@@ -384,16 +454,7 @@ export function mergeStudioTextContent(
 	if (theirs === base) return { ok: true, content: ours };
 	if (base === null || ours === null || theirs === null) return { ok: false };
 	if (path.toLowerCase().endsWith(".json")) {
-		const lineMerged = mergeTextThreeWay(base, ours, theirs);
-		if (lineMerged.ok) {
-			try {
-				JSON.parse(lineMerged.content);
-				return lineMerged;
-			} catch {}
-		}
-		const jsonMerged = mergeJsonThreeWay(base, ours, theirs);
-		if (jsonMerged.ok) return jsonMerged;
-		return { ok: false };
+		return mergeJsonThreeWayInternal(base, ours, theirs, true);
 	}
 	return mergeTextThreeWay(base, ours, theirs);
 }

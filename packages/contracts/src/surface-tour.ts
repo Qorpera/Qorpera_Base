@@ -1,3 +1,5 @@
+import { isRecord } from "./wire-values.ts";
+
 export const STUDIO_TOUR_PATH = "tour.json";
 
 export const STUDIO_TOUR_EFFECTS = ["spotlight", "pulse", "glow", "pan"] as const;
@@ -29,10 +31,6 @@ export interface StudioTourDocument {
 export const STUDIO_TOUR_FORMAT =
 	'A guided voice walkthrough (`tour.json`) is {"title","summary","beats":[{"id","label","tab","focus","effect":"spotlight"|"pulse"|"glow"|"pan","action":{"scenario","view","expand","select"},"say":"..." or {"en":"...","da":"..."}}]}. `focus` targets any block (`block:<id>`), play (`play:<id>`), rival (`rival:<id>`), hypothesis (`hypothesis:<id>`), economics zone (`econ:scenarios`, `econ:hero`, `econ:visual`, `econ:levers`), `plays:verdict`, `landscape:wedge`, `landscape:map`, `hypotheses:track`, or custom `data-tour-id`. `action.view` takes `flow`, `waterfall` or `curve`. Call `narrate_explainer` with `scenesPath: "tour.json"` to synthesize spoken audio clips for every beat.';
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-	return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
 function asText(value: unknown): string | undefined {
 	return typeof value === "string" && value.trim() !== "" ? value.trim() : undefined;
 }
@@ -47,7 +45,7 @@ function parseSay(value: unknown): string | Readonly<Record<string, string>> | n
 		const trimmed = value.trim();
 		return trimmed ? trimmed : null;
 	}
-	if (!isPlainRecord(value)) return null;
+	if (!isRecord(value)) return null;
 	const out: Record<string, string> = {};
 	for (const [lang, raw] of Object.entries(value)) {
 		const key = lang.trim().toLowerCase();
@@ -58,7 +56,7 @@ function parseSay(value: unknown): string | Readonly<Record<string, string>> | n
 }
 
 function parseAction(value: unknown): StudioTourAction | undefined {
-	if (!isPlainRecord(value)) return undefined;
+	if (!isRecord(value)) return undefined;
 	const scenario = asText(value.scenario);
 	const view = asText(value.view);
 	const expand = asText(value.expand);
@@ -106,12 +104,12 @@ export function parseStudioTourDocument(value: unknown): StudioTourDocument | nu
 			return null;
 		}
 	}
-	if (!isPlainRecord(parsed) || !Array.isArray(parsed.beats)) return null;
+	if (!isRecord(parsed) || !Array.isArray(parsed.beats)) return null;
 	const beats: StudioTourBeat[] = [];
 	const seen = new Set<string>();
 	for (let index = 0; index < parsed.beats.length && beats.length < 40; index += 1) {
 		const raw = parsed.beats[index];
-		if (!isPlainRecord(raw)) continue;
+		if (!isRecord(raw)) continue;
 		const say = parseSay(raw.say);
 		if (!say) continue;
 		const baseId = asText(raw.id) ?? `beat-${index + 1}`;

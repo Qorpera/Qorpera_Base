@@ -913,4 +913,195 @@ describe("studio surface folder_patch overlay engine", () => {
 			}
 		});
 	});
+
+	describe("RFC 7396 merge_json semantics, key ownership, and rollback", () => {
+		it("deletes keys set to null and clones inserted values without mutating patch input", () => {
+			const c1 = randomUUID();
+			const nestedPatch = { colors: { accent: null, paper: "#f8f6f2" }, tags: ["a"] };
+			const result = composeStudioPreview(
+				{ "brand/tokens.json": JSON.stringify({ colors: { accent: "#d76f45", ink: "#111" }, font: "SF" }) },
+				[{ changeId: c1, ops: [{ op: "merge_json", path: "brand/tokens.json", patch: nestedPatch }] }],
+			);
+			nestedPatch.tags.push("mutated");
+			expect(result.status).toBe("ready");
+			const parsed = JSON.parse(result.files["brand/tokens.json"]!);
+			expect(parsed).toEqual({ colors: { ink: "#111", paper: "#f8f6f2" }, font: "SF", tags: ["a"] });
+			expect(Object.hasOwn(parsed.colors, "accent")).toBe(false);
+		});
+
+		it("ignores __proto__, constructor, and prototype keys without prototype pollution", () => {
+			const c1 = randomUUID();
+			const maliciousPatch = JSON.parse(
+				'{"__proto__":{"polluted":true},"constructor":{"prototype":{"polluted":true}},"prototype":{"x":1},"nested":{"__proto__":{"bad":true},"ok":2},"safe":1}',
+			) as Record<string, unknown>;
+			const result = composeStudioPreview({ "brand/tokens.json": JSON.stringify({ existing: true }) }, [
+				{ changeId: c1, ops: [{ op: "merge_json", path: "brand/tokens.json", patch: maliciousPatch }] },
+			]);
+			expect(result.status).toBe("ready");
+			expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+			const parsed = JSON.parse(result.files["brand/tokens.json"]!);
+			expect(parsed).toEqual({ existing: true, nested: { ok: 2 }, safe: 1 });
+			expect(Object.hasOwn(parsed, "__proto__")).toBe(false);
+			expect(Object.hasOwn(parsed.nested, "__proto__")).toBe(false);
+		});
+
+		it("detects parent-vs-child merge_json conflicts in both directions and distinguishes dotted keys", () => {
+			const c1 = randomUUID();
+			const c2 = randomUUID();
+			const c3 = randomUUID();
+			const base = { "tokens.json": JSON.stringify({ a: { x: 0, y: 0 }, b: 0 }) };
+
+			const childThenFlat = composeStudioPreview(base, [
+				{ changeId: c1, ops: [{ op: "merge_json", path: "tokens.json", patch: { a: { x: 1 } } }] },
+				{ changeId: c2, ops: [{ op: "merge_json", path: "tokens.json", patch: { a: "flat" } }] },
+			]);
+			expect(childThenFlat.status).toBe("conflicted");
+			if (childThenFlat.status !== "conflicted") throw new Error("expected conflict");
+			expect(childThenFlat.conflictReport).toEqual({ changeIds: [c1, c2], paths: ["tokens.json"] });
+			expect(JSON.parse(childThenFlat.files["tokens.json"]!)).toEqual({ a: { x: 1, y: 0 }, b: 0 });
+
+			const childThenNull = composeStudioPreview(base, [
+				{ changeId: c1, ops: [{ op: "merge_json", path: "tokens.json", patch: { a: { x: 1 } } }] },
+				{ changeId: c2, ops: [{ op: "merge_json", path: "tokens.json", patch: { a: null } }] },
+			]);
+			expect(childThenNull.status).toBe("conflicted");
+			if (childThenNull.status !== "conflicted") throw new Error("expected conflict");
+			expect(childThenNull.conflictReport).toEqual({ changeIds: [c1, c2], paths: ["tokens.json"] });
+
+			const scalarToObjThenChild = composeStudioPreview({ "tokens.json": JSON.stringify({ a: "flat" }) }, [
+				{ changeId: c1, ops: [{ op: "merge_json", path: "tokens.json", patch: { a: { x: 1 } } }] },
+				{ changeId: c2, ops: [{ op: "merge_json", path: "tokens.json", patch: { a: { y: 2 } } }] },
+			]);
+			expect(scalarToObjThenChild.status).toBe("conflicted");
+			if (scalarToObjThenChild.status !== "conflicted") throw new Error("expected conflict");
+			expect(scalarToObjThenChild.conflictReport).toEqual({ changeIds: [c1, c2], paths: ["tokens.json"] });
+
+			const dottedVsNested = composeStudioPreview({ "tokens.json": JSON.stringify({ a: { x: 0 }, "a.x": 0 }) }, [
+				{ changeId: c1, ops: [{ op: "merge_json", path: "tokens.json", patch: { a: { x: 1 } } }] },
+				{ changeId: c2, ops: [{ op: "merge_json", path: "tokens.json", patch: { "a.x": 2 } }] },
+			]);
+			expect(dottedVsNested.status).toBe("ready");
+			expect(JSON.parse(dottedVsNested.files["tokens.json"]!)).toEqual({ a: { x: 1 }, "a.x": 2 });
+
+			const preciseOwners = composeStudioPreview(base, [
+				{ changeId: c1, ops: [{ op: "merge_json", path: "tokens.json", patch: { a: { x: 1 } } }] },
+				{ changeId: c2, ops: [{ op: "merge_json", path: "tokens.json", patch: { b: 2 } }] },
+				{ changeId: c3, ops: [{ op: "merge_json", path: "tokens.json", patch: { a: { x: 9 } } }] },
+			]);
+			expect(preciseOwners.status).toBe("conflicted");
+			if (preciseOwners.status !== "conflicted") throw new Error("expected conflict");
+			expect(preciseOwners.conflictReport).toEqual({ changeIds: [c1, c3], paths: ["tokens.json"] });
+		});
+
+		it("allows repeated merge_json and write_file ops on the same path within one change without self-conflict", () => {
+			const c1 = randomUUID();
+			const fileRef = {
+				manifestSha256: "1".repeat(64),
+				fileSha256: "2".repeat(64),
+				bytes: 64,
+				mediaType: "application/octet-stream",
+			};
+			const repeatedMerge = composeStudioPreview({ "tokens.json": JSON.stringify({ a: { x: 1, y: 2 } }) }, [
+				{
+					changeId: c1,
+					ops: [
+						{ op: "merge_json", path: "tokens.json", patch: { a: { x: 3 } } },
+						{ op: "merge_json", path: "tokens.json", patch: { a: { x: 4, z: 5 } } },
+					],
+				},
+			]);
+			expect(repeatedMerge.status).toBe("ready");
+			expect(JSON.parse(repeatedMerge.files["tokens.json"]!)).toEqual({ a: { x: 4, y: 2, z: 5 } });
+
+			const mergeThenWriteFile = composeStudioPreview({ "tokens.json": JSON.stringify({ a: 1 }) }, [
+				{
+					changeId: c1,
+					ops: [
+						{ op: "merge_json", path: "tokens.json", patch: { a: 2 } },
+						{ op: "write_file", path: "tokens.json", file: fileRef },
+					],
+				},
+			]);
+			expect(mergeThenWriteFile.status).toBe("ready");
+			expect(mergeThenWriteFile.binaries).toEqual({ "tokens.json": fileRef });
+			expect(mergeThenWriteFile.files["tokens.json"]).toBeUndefined();
+		});
+
+		it("conflicts instead of clobbering valid non-object JSON files on merge_json", () => {
+			const c1 = randomUUID();
+			for (const raw of ["[1, 2, 3]", '"hello"', "42", "null"]) {
+				const result = composeStudioPreview({ "data.json": raw }, [
+					{ changeId: c1, ops: [{ op: "merge_json", path: "data.json", patch: { a: 1 } }] },
+				]);
+				expect(result.status).toBe("conflicted");
+				if (result.status !== "conflicted") throw new Error("expected conflict");
+				expect(result.conflictReport.paths).toEqual(["data.json"]);
+				expect(result.files["data.json"]).toBe(raw);
+			}
+		});
+
+		it("rolls back deferred merge_json mutations cleanly when a later op in the same change conflicts", () => {
+			const c1 = randomUUID();
+			const c2 = randomUUID();
+			const base = {
+				"tokens.json": JSON.stringify({ a: 0, b: 0 }),
+				"note.md": "Base\n",
+			};
+			const result = composeStudioPreview(base, [
+				{
+					changeId: c1,
+					ops: [
+						{ op: "merge_json", path: "tokens.json", patch: { a: 1 } },
+						{ op: "write_text", path: "note.md", content: "C1\n" },
+					],
+				},
+				{
+					changeId: c2,
+					ops: [
+						{ op: "merge_json", path: "tokens.json", patch: { b: 2 } },
+						{ op: "write_text", path: "note.md", content: "C2\n" },
+					],
+				},
+			]);
+			expect(result.status).toBe("conflicted");
+			if (result.status !== "conflicted") throw new Error("expected conflict");
+			expect(result.appliedChangeIds).toEqual([c1]);
+			expect(JSON.parse(result.files["tokens.json"]!)).toEqual({ a: 1, b: 0 });
+			expect(result.files["note.md"]).toBe("C1\n");
+		});
+
+		it("materializes deferred merge_json state before a subsequent write_text three-way merge", () => {
+			const c1 = randomUUID();
+			const c2 = randomUUID();
+			const base = {
+				"tokens.json": `${JSON.stringify({ a: 0, b: 0 }, null, 2)}\n`,
+			};
+			const result = composeStudioPreview(base, [
+				{ changeId: c1, ops: [{ op: "merge_json", path: "tokens.json", patch: { a: 1 } }] },
+				{
+					changeId: c2,
+					ops: [
+						{ op: "write_text", path: "tokens.json", content: `${JSON.stringify({ a: 0, b: 2 }, null, 2)}\n` },
+					],
+				},
+			]);
+			expect(result.status).toBe("ready");
+			expect(JSON.parse(result.files["tokens.json"]!)).toEqual({ a: 1, b: 2 });
+		});
+
+		it("detects chain reconciliation across deep transitive lineage graphs", () => {
+			const ids = Array.from({ length: 24 }, () => randomUUID());
+			const descriptors = ids.map((id, i) => ({
+				id,
+				affectedPaths: i === 0 || i === 23 ? ["shared.json", `file-${i}.md`] : [`file-${i}.md`],
+				...(i > 0 && i < 23 ? { previewBaseChangeIds: [ids[i - 1]!] } : {}),
+			}));
+			const target = detectLineageReconciliationTarget(descriptors, ids);
+			expect(target).toEqual({
+				kind: "chain",
+				changeIds: ids,
+				conflictPaths: ["shared.json"],
+			});
+		});
+	});
 });

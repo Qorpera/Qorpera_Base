@@ -7,38 +7,69 @@ interface UnrefTimer {
 	unref?: () => void;
 }
 
+const MAX_TIMER_MS = 2_147_483_647;
+
+function timeoutReason(): DOMException {
+	return new DOMException("The operation was aborted due to timeout", "TimeoutError");
+}
+
 export function createAbortScope(parents: readonly (AbortSignal | undefined)[], timeoutMs?: number): AbortScope {
 	const scope = new AbortController();
-	const listeners: Array<readonly [AbortSignal, () => void]> = [];
 	for (const parent of parents) {
-		if (!parent) continue;
-		if (parent.aborted) {
+		if (parent?.aborted) {
 			scope.abort(parent.reason);
-			break;
+			return { signal: scope.signal, dispose: () => undefined };
 		}
-		const forward = (): void => scope.abort(parent.reason);
+	}
+	if (timeoutMs !== undefined) {
+		if (Number.isNaN(timeoutMs)) {
+			throw new RangeError("AbortScope timeoutMs must not be NaN");
+		}
+		if (timeoutMs <= 0) {
+			scope.abort(timeoutReason());
+			return { signal: scope.signal, dispose: () => undefined };
+		}
+	}
+	const listeners: Array<readonly [AbortSignal, () => void]> = [];
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	let disposed = false;
+	const dispose = (): void => {
+		if (disposed) return;
+		disposed = true;
+		if (timer !== undefined) {
+			clearTimeout(timer);
+			timer = undefined;
+		}
+		for (const [parent, forward] of listeners) parent.removeEventListener("abort", forward);
+		listeners.length = 0;
+	};
+	for (const parent of parents) {
+		if (!parent || listeners.some(([seen]) => seen === parent)) continue;
+		const forward = (): void => {
+			dispose();
+			scope.abort(parent.reason);
+		};
 		parent.addEventListener("abort", forward, { once: true });
 		listeners.push([parent, forward]);
 	}
-	let timer: ReturnType<typeof setTimeout> | undefined;
-	if (!scope.signal.aborted && timeoutMs !== undefined) {
-		timer = setTimeout(
-			() => scope.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError")),
-			timeoutMs,
-		);
-		(timer as UnrefTimer).unref?.();
+	if (timeoutMs !== undefined && Number.isFinite(timeoutMs)) {
+		const schedule = (remaining: number): void => {
+			const delay = remaining > MAX_TIMER_MS ? MAX_TIMER_MS : remaining;
+			timer = setTimeout(() => {
+				if (disposed) return;
+				const next = remaining - delay;
+				if (next > 0) {
+					schedule(next);
+					return;
+				}
+				dispose();
+				scope.abort(timeoutReason());
+			}, delay);
+			(timer as UnrefTimer).unref?.();
+		};
+		schedule(timeoutMs);
 	}
-	return {
-		signal: scope.signal,
-		dispose: () => {
-			if (timer !== undefined) {
-				clearTimeout(timer);
-				timer = undefined;
-			}
-			for (const [parent, forward] of listeners) parent.removeEventListener("abort", forward);
-			listeners.length = 0;
-		},
-	};
+	return { signal: scope.signal, dispose };
 }
 
 export async function withAbortScope<T>(parent: AbortSignal, use: (signal: AbortSignal) => Promise<T>): Promise<T> {

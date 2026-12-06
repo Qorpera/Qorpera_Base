@@ -1,5 +1,6 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { describe, expect, it, vi } from "vitest";
+import { CloudRequestTimeoutError } from "../src/cloud-request.ts";
 import { CloudSurfacesClient } from "../src/surfaces.ts";
 
 describe("cloud-client surface session images", () => {
@@ -553,5 +554,29 @@ describe("cloud-client surface change option groups", () => {
 		});
 		expect(artifact.contentText).toBe("<main>Billing</main>");
 		expect(artifact.revision).toBe(2);
+	});
+
+	it("bounds hung surface RPCs with a deadline and threads caller AbortSignal to mutations", async () => {
+		let receivedSignal: AbortSignal | undefined;
+		const hungRpc = vi.fn(() => ({
+			abortSignal(signal: AbortSignal) {
+				receivedSignal = signal;
+				return new Promise(() => undefined);
+			},
+		}));
+		const fastTimeoutClient = new CloudSurfacesClient({ rpc: hungRpc } as unknown as SupabaseClient, {
+			timeoutMs: 20,
+		});
+		await expect(fastTimeoutClient.deleteAutomation(surfaceId)).rejects.toBeInstanceOf(CloudRequestTimeoutError);
+		expect(receivedSignal?.aborted).toBe(true);
+
+		const caller = new AbortController();
+		const reason = new Error("SURFACE_MUTATION_ABORTED");
+		const abortClient = new CloudSurfacesClient({ rpc: hungRpc } as unknown as SupabaseClient, { timeoutMs: 5_000 });
+		const pending = abortClient.archiveSurface(surfaceId, caller.signal);
+		await Promise.resolve();
+		caller.abort(reason);
+		await expect(pending).rejects.toBe(reason);
+		expect(receivedSignal?.aborted).toBe(true);
 	});
 });

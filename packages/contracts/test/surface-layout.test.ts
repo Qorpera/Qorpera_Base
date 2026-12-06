@@ -561,13 +561,27 @@ describe("readSurfaceLayout", () => {
 		expect(blocks[2]).toEqual({ type: "swatch_row", from: "a.json" });
 	});
 
-	it("skips unusable tabs and cuts past the limits", () => {
+	it("drops swatch_row.tints when a duplicate stage_3d id on that tab was turned unknown", () => {
+		const blocks = read(
+			layoutWith([
+				{ type: "artifacts", id: "hero" },
+				{ type: "stage_3d", id: "hero" },
+				{ type: "swatch_row", from: "a.json", tints: "hero" },
+			]),
+		);
+		expect(blocks[0]).toEqual({ type: "artifacts", id: "hero" });
+		expect(blocks[1]).toMatchObject({ type: "unknown", reason: expect.stringContaining("repeats the id") });
+		expect(blocks[2]).toEqual({ type: "swatch_row", from: "a.json" });
+	});
+
+	it("skips unusable and empty tabs and cuts past the limits", () => {
 		const result = readSurfaceLayout(
 			JSON.stringify({
 				schema: SCHEMA,
 				extra: "ignored",
 				tabs: [
 					{ id: "bad id", title: "x", blocks: [] },
+					{ id: "empty", title: "Empty", blocks: [] },
 					{ id: "a", title: "A", blocks: many(30, () => ({ type: "artifacts" })) },
 					{ id: "a", title: "Again", blocks: [{ type: "artifacts" }] },
 					...many(14, (index) => ({
@@ -579,11 +593,21 @@ describe("readSurfaceLayout", () => {
 			}),
 		);
 		if (!("layout" in result)) throw new Error(result.problem);
-		expect(result.layout.tabs).toHaveLength(12);
+		expect(result.layout.tabs).toHaveLength(9);
 		expect(result.layout.tabs[0]).toMatchObject({ id: "a" });
 		expect(result.layout.tabs[0]?.blocks).toHaveLength(24);
+		expect(result.layout.tabs.every((tab) => tab.blocks.length > 0)).toBe(true);
 		const total = result.layout.tabs.reduce((sum, tab) => sum + tab.blocks.length, 0);
 		expect(total).toBe(64);
+
+		const twelveTabs = readSurfaceLayout(
+			JSON.stringify({
+				schema: SCHEMA,
+				tabs: many(15, (index) => ({ id: `tab-${index}`, title: `T${index}`, blocks: [{ type: "artifacts" }] })),
+			}),
+		);
+		if (!("layout" in twelveTabs)) throw new Error(twelveTabs.problem);
+		expect(twelveTabs.layout.tabs).toHaveLength(12);
 	});
 
 	it("reads every starter as it parses", () => {
@@ -743,6 +767,8 @@ describe("bindings", () => {
 		expect(surfaceGlobMatches("notes/**", "notes/a/b.md")).toBe(true);
 		expect(surfaceGlobMatches("v?.md", "v1.md")).toBe(true);
 		expect(surfaceGlobMatches("v?.md", "v10.md")).toBe(false);
+		expect(surfaceGlobMatches("v?.md", "v😀.md")).toBe(true);
+		expect(surfaceGlobMatches("v?.md", "v😀a.md")).toBe(false);
 		expect(surfaceGlobMatches("a+b.(x).md", "a+b.(x).md")).toBe(true);
 		expect(surfaceGlobMatches("*.md", "aXmd")).toBe(false);
 	});

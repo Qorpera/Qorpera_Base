@@ -1,38 +1,16 @@
 import { isInterfaceName } from "./interfaces.ts";
 
-/* An app's own icons (Jonas, 12 November 2026: "change the icons of the interfaces and have a generate icon button too
- * for them to create a new custom one based on it's name or contents"; design page 6gSTTCcz3D8AjBpV3GmrH6). The agent
- * that made an app draws them on a member's ask and saves them with the app, `apps/<name>/icons/<id>.svg`; any member
- * may then pick one for their own drawer. An icon is drawn as the built-in emblems are: one shape on a 48 by 48 grid,
- * black where the app's colour goes and white where lines are cut out, so it takes any colour and sits beside them.
- *
- * The file is a small SVG of a fixed subset, read here without a DOM, so the web (which draws it) and save_app (which
- * refuses one it could not draw) read it alike:
- *   - `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">` and its closing tag; width and height may stand;
- *   - inside it only `path`, `circle`, `rect`, `ellipse`, `line`, `polyline` and `polygon`, each empty, at most 40;
- *   - fill and stroke are black (`#000`, `#000000`, `black`), white (`#fff`, `#ffffff`, `white`) or `none`; a shape
- *     with no fill is filled black, as SVG fills it;
- *   - their geometry (`d`, `points`, `x`, `y`, `width`, `height`, `cx`, `cy`, `r`, `rx`, `ry`, `x1`, `y1`, `x2`,
- *     `y2`) and `stroke-width`, `stroke-linecap`, `stroke-linejoin` and `fill-rule`; nothing else: no transform,
- *     style, class, id, text, image, link, gradient or group;
- *   - an XML declaration and comments may stand before the svg tag; nothing else outside it.
- * White cuts through every black part, whatever order they come in, as the built-in emblems' cuts do. At most 8 KiB.
- * Browser-safe. */
-
 export const APP_ICONS_FOLDER = "icons";
 export const APP_ICON_MAX_BYTES = 8 * 1024;
-/** How many icons an app keeps: an agent drawing more removes its oldest. */
 export const APP_ICONS_MAX = 12;
 export const APP_ICON_PARTS_MAX = 40;
 export const APP_ICON_ID_MAX_CHARS = 40;
 const ID = /^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/;
 
-/** What a part paints: the app's colour, a hole, or nothing. */
 export type AppIconPaint = "ink" | "cut" | "none";
 export type AppIconTag = "path" | "circle" | "rect" | "ellipse" | "line" | "polyline" | "polygon";
 export interface AppIconPart {
 	readonly tag: AppIconTag;
-	/** Geometry and line attributes, as written (each checked); fill and stroke are in `fill` and `stroke`. */
 	readonly attrs: Readonly<Record<string, string>>;
 	readonly fill: AppIconPaint;
 	readonly stroke: AppIconPaint;
@@ -48,21 +26,18 @@ export function isAppIconId(value: string): boolean {
 	return value.length <= APP_ICON_ID_MAX_CHARS && ID.test(value);
 }
 
-/** An icon's id from its file's name (`compass.svg` is `compass`), or null for any other name. */
 export function appIconIdOf(fileName: string): string | null {
 	if (!fileName.toLowerCase().endsWith(".svg")) return null;
 	const id = fileName.slice(0, -4);
 	return isAppIconId(id) ? id : null;
 }
 
-/** Where an app's icon is, from the app's name and the icon's id; null for a name or id that is neither. */
 export function appIconPath(app: string, id: string): string | null {
 	return isInterfaceName(app) && isAppIconId(id) ? `apps/${app}/${APP_ICONS_FOLDER}/${id}.svg` : null;
 }
 
 const TAGS: ReadonlySet<string> = new Set(["path", "circle", "rect", "ellipse", "line", "polyline", "polygon"]);
 const NUMBER = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i;
-// Maps, not objects: an attribute named like an object's own (constructor, toString) is no geometry (review F3).
 const GEOMETRY: ReadonlyMap<string, RegExp> = new Map([
 	["d", /^[MmLlHhVvCcSsQqTtAaZz0-9.,\s+eE-]{1,4000}$/],
 	["points", /^[0-9.,\s+eE-]{1,2000}$/],
@@ -85,7 +60,6 @@ function paint(value: string | undefined, fallback: AppIconPaint): AppIconPaint 
 	return INK.has(colour) ? "ink" : CUT.has(colour) ? "cut" : colour === "none" ? "none" : null;
 }
 
-/** A tag's attributes, or null when they are not `name="value"` pairs (single or double quotes) without entities. */
 function attributes(text: string): Map<string, string> | null {
 	const found = new Map<string, string>();
 	const pair = /\s*([A-Za-z][A-Za-z0-9:-]*)\s*=\s*(?:"([^"<&]*)"|'([^'<&]*)')/y;
@@ -103,12 +77,10 @@ function attributes(text: string): Map<string, string> | null {
 	return found;
 }
 
-/** Reads an icon file; what it cannot draw it refuses whole, with what to change. */
 export function parseAppIcon(text: string): AppIconRead {
 	const refuse = (problem: string): AppIconRead => ({ ok: false, problem });
 	if (new TextEncoder().encode(text).length > APP_ICON_MAX_BYTES)
 		return refuse(`an icon is at most ${APP_ICON_MAX_BYTES / 1024} KiB`);
-	// What may stand before the svg tag: an XML declaration, comments and white space.
 	let rest = text.replace(/^﻿/, "");
 	for (;;) {
 		const before = rest;
@@ -147,7 +119,6 @@ export function parseAppIcon(text: string): AppIconRead {
 		const tag = match[1]!.toLowerCase();
 		if (!TAGS.has(tag))
 			return refuse(`${tag} is not a shape an icon may use: path, circle, rect, ellipse, line, polyline or polygon`);
-		// An element written open must be closed at once: shapes hold nothing.
 		if (!match[3] && !match[0].includes("</")) return refuse(`write <${tag} … /> with nothing inside it`);
 		const found = attributes(match[2]!);
 		if (!found) return refuse(`the attributes of a ${tag} must be name="value" pairs`);
