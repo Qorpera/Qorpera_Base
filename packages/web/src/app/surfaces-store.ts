@@ -6077,7 +6077,9 @@ export class SurfacesStore {
 
 	async openInOwnBrowser(
 		surfaceId: string,
-		target: { readonly sessionId: string; readonly route?: string } | { readonly live: true; readonly route?: string },
+		target:
+			| { readonly sessionId: string; readonly route?: string }
+			| { readonly live: true; readonly route?: string },
 	): Promise<string | null> {
 		if (isLocalSurfaceId(surfaceId)) {
 			this.store.set({ error: this.#options.unavailableMessage });

@@ -169,14 +169,17 @@ function isOwnBrowserEnterUrl(url: string | null): boolean {
 	if (!url) return false;
 	try {
 		const parsed = new URL(url);
-		return parsed.protocol === "https:" && parsed.pathname === "/.qorpera/enter" && Boolean(parsed.searchParams.get("t"));
+		return (
+			parsed.protocol === "https:" && parsed.pathname === "/.qorpera/enter" && Boolean(parsed.searchParams.get("t"))
+		);
 	} catch {
 		return false;
 	}
 }
 
 function parseSurfaceOwnBrowserLink(data: unknown): SurfaceOwnBrowserLink {
-	const invalid = (): CloudSurfacesError => new CloudSurfacesError("Invalid qorpera_open_surface_in_own_browser payload");
+	const invalid = (): CloudSurfacesError =>
+		new CloudSurfacesError("Invalid qorpera_open_surface_in_own_browser payload");
 	if (!data || typeof data !== "object" || Array.isArray(data)) throw invalid();
 	const record = data as Record<string, unknown>;
 	const state = OWN_BROWSER_STATES.find((candidate) => candidate === record.state);
