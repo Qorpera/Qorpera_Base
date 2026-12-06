@@ -251,16 +251,19 @@ describe("AppWorkbenchView", () => {
 		const appView = await mountApp(store);
 		expect(appView.el.classList.contains("is-workbench")).toBe(true);
 		expect(appView.el.querySelector(".workbench")).not.toBeNull();
+		const sections = [...appView.el.querySelectorAll<HTMLElement>(".workbench-section")];
+		expect(sections.map((section) => section.querySelector(".workbench-section-head")?.textContent)).toEqual([
+			"Working1",
+			"Ready to approve1",
+		]);
 		const rows = [...appView.el.querySelectorAll<HTMLElement>(".workbench-session-row")];
 		expect(rows.map((row) => row.querySelector(".workbench-session-title")?.textContent)).toEqual([
-			"Auth refactor",
 			"Billing webhook",
+			"Auth refactor",
 		]);
-		expect(rows.map((row) => row.querySelector(".workbench-session-state")?.textContent)).toEqual([
-			"Ready",
-			"Working",
-		]);
-		expect(rows[1]?.querySelector(".surface-state.is-running")).not.toBeNull();
+		expect(rows[0]?.classList.contains("is-running")).toBe(true);
+		expect(rows.every((row) => row.querySelector(".workbench-session-time"))).toBe(true);
+		expect(appView.el.querySelector(".workbench-page .workbench-dot, .workbench-page .surface-state")).toBeNull();
 		expect(store.selectedTrackOf(SURFACE)).toBeNull();
 		expect(sheet(appView).hidden).toBe(true);
 		expect(appView.el.querySelector(".workbench-page-composer .workbench-composer")).not.toBeNull();
@@ -1171,7 +1174,7 @@ describe("AppWorkbenchView", () => {
 		});
 
 		expect(view.el.querySelector(".workbench-bar-left > .surface-pill-address")).not.toBeNull();
-		expect(q(view, ".workbench-session-list > .workbench-session-row .workbench-session-title").textContent).toBe(
+		expect(q(view, ".workbench-session-list > .workbench-section .workbench-session-title").textContent).toBe(
 			"Polish checkout",
 		);
 		const initialHistory = q<HTMLDetailsElement>(view, ".workbench-history");
@@ -1221,7 +1224,7 @@ describe("AppWorkbenchView", () => {
 		expect(headState(view)?.textContent).toBe("Approved");
 		expect(view.el.querySelector('[data-act="approve-session"]')).toBeNull();
 		await closeSession(view);
-		expect(view.el.querySelector(".workbench-session-list > .workbench-session-row")).toBeNull();
+		expect(view.el.querySelector(".workbench-session-list > .workbench-section")).toBeNull();
 		expect(view.el.querySelector(".workbench-session-empty")?.textContent).toBe(
 			"No sessions yet. Describe a change below to start one.",
 		);
@@ -1297,8 +1300,12 @@ describe("AppWorkbenchView", () => {
 		const view = await mountApp(store, { managesSites: () => true });
 
 		expect([...view.el.querySelectorAll(".workbench-session-title")].map((el) => el.textContent)).toEqual([
-			"Shopping List CSV export",
 			"Before writing any code, please ask me one quick clarifying question with 3…",
+			"Shopping List CSV export",
+		]);
+		expect([...view.el.querySelectorAll(".workbench-section-head")].map((el) => el.textContent)).toEqual([
+			"Needs you1",
+			"Ready to approve1",
 		]);
 
 		press(view, ".surface-pill-address");

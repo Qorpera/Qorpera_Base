@@ -137,6 +137,31 @@ function trackStateMeta(session: SurfaceSession): { readonly label: string; read
 	return { label: "", tone: "idle" };
 }
 
+type SessionSection = "needs" | "working" | "ready" | "quiet";
+
+const SESSION_SECTIONS: readonly SessionSection[] = ["needs", "working", "ready", "quiet"];
+
+function sessionSection(session: SurfaceSession): SessionSection {
+	const tone = trackStateMeta(session).tone;
+	if (tone === "attention" || tone === "danger") return "needs";
+	if (tone === "running") return "working";
+	if (tone === "ready") return "ready";
+	return "quiet";
+}
+
+function sessionSectionLabel(section: SessionSection): string {
+	switch (section) {
+		case "needs":
+			return t("Needs you");
+		case "working":
+			return t("Working");
+		case "ready":
+			return t("Ready to approve");
+		case "quiet":
+			return t("Nothing to approve yet");
+	}
+}
+
 function checksMeta(checks: SurfaceSessionChecksSummary): { readonly label: string; readonly tone: string } {
 	switch (checks.status) {
 		case "passed":
@@ -1076,14 +1101,15 @@ export class AppWorkbenchView {
 		const key = JSON.stringify([
 			surface.id,
 			this.#historyOpen,
-			active.map((s) => [s.id, formatTrackTitle(s), trackStateMeta(s).label]),
-			history.map((s) => [s.id, formatTrackTitle(s), s.state]),
+			active.map((s) => [s.id, formatTrackTitle(s), trackStateMeta(s).label, s.updatedAt]),
+			history.map((s) => [s.id, formatTrackTitle(s), s.state, s.updatedAt]),
 		]);
 		if (key === this.#sessionsKey) return;
 		this.#sessionsKey = key;
 
 		const row = (session: SurfaceSession): HTMLElement => {
 			const meta = trackStateMeta(session);
+			const closed = isClosedSession(session);
 			return h(
 				"button",
 				{
@@ -1092,13 +1118,34 @@ export class AppWorkbenchView {
 					"data-act": "open-session",
 					"data-session": session.id,
 				},
-				meta.tone === "running"
-					? h("span", { class: "surface-state is-running", "aria-hidden": "true" })
-					: h("span", { class: `workbench-dot is-${meta.tone}`, "aria-hidden": "true" }),
 				h("span", { class: "workbench-session-title" }, formatTrackTitle(session)),
-				meta.label ? h("span", { class: `workbench-session-state is-${meta.tone}` }, meta.label) : null,
+				closed || meta.tone === "danger"
+					? h("span", { class: "workbench-session-state" }, meta.label)
+					: h(
+							"time",
+							{ class: "workbench-session-time", datetime: session.updatedAt },
+							fmtTime(session.updatedAt),
+						),
 			);
 		};
+		const sections = SESSION_SECTIONS.flatMap((section) => {
+			const members = active.filter((session) => sessionSection(session) === section);
+			if (members.length === 0) return [];
+			const label = sessionSectionLabel(section);
+			return [
+				h(
+					"section",
+					{ class: `workbench-section is-${section}`, "aria-label": label },
+					h(
+						"h3",
+						{ class: "workbench-section-head" },
+						h("span", null, label),
+						h("span", { class: "workbench-section-count" }, String(members.length)),
+					),
+					...members.map(row),
+				),
+			];
+		});
 
 		const historyEl =
 			history.length > 0
@@ -1120,8 +1167,8 @@ export class AppWorkbenchView {
 
 		replace(
 			this.#sessionList,
-			...(active.length > 0
-				? active.map(row)
+			...(sections.length > 0
+				? sections
 				: [
 						h(
 							"p",
@@ -1220,9 +1267,6 @@ export class AppWorkbenchView {
 				},
 				icon("back"),
 			),
-			meta.tone === "running"
-				? h("span", { class: "surface-state is-running", "aria-hidden": "true" })
-				: h("span", { class: `workbench-dot is-${meta.tone}`, "aria-hidden": "true" }),
 			h("h2", { class: "workbench-sheet-title", title }, title),
 			meta.label ? h("span", { class: `workbench-session-state is-${meta.tone}` }, meta.label) : null,
 			prUrl

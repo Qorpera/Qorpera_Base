@@ -287,14 +287,7 @@
 :root[data-theme="dark"] :is(.workbench-panel-btn.is-active, .workbench-switch-btn.is-active) {
 	background: rgba(255, 255, 255, 0.12); box-shadow: none;
 }
-:root[data-theme="dark"] :is(
-	.surface-address-saved,
-	.workbench-session-state.is-ready,
-	.workbench-session-state.is-done,
-	.workbench-pill.is-ok,
-	.workbench-cmd-chip.is-passed
-) { color: #5ed6a9; }
-:root[data-theme="dark"] .workbench-session-state.is-attention { color: #f2c35d; }
+:root[data-theme="dark"] :is(.surface-address-saved, .workbench-pill.is-ok, .workbench-cmd-chip.is-passed) { color: #5ed6a9; }
 
 :root[data-theme="dark"] :is(.lib, .po-page) {
 	--lib-brand-ink: color-mix(in srgb, var(--lib-brand) 55%, #ffffff);
