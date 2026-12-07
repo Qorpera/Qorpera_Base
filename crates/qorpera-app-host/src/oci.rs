@@ -9,7 +9,9 @@ use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+#[cfg(any(test, not(unix)))]
+use std::io::{Seek, SeekFrom};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Command, Stdio};
@@ -30,14 +32,14 @@ const MAX_TOTAL_LAYER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_UNCOMPRESSED_IMAGE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_SYMLINK_HOPS: usize = 16;
 const MAX_IDLE_ALIAS_LOCKS: usize = 64;
-const MAX_CONCURRENT_LAYER_DOWNLOADS: usize = 4;
-const MAX_CONCURRENT_LAYER_DECOMPRESS: usize = 4;
+const MAX_CONCURRENT_LAYER_DOWNLOADS: usize = 6;
 const MAX_DECOMPRESS_STDERR_BYTES: usize = 8 * 1024;
 const ZERO_BLOCK: [u8; 512] = [0u8; 512];
 const REGISTRY_TIMEOUT: Duration = Duration::from_secs(30);
 const LAYER_TIMEOUT: Duration = Duration::from_secs(180);
 const LXD_IMAGE_UPLOAD_TIMEOUT: Duration = Duration::from_secs(180);
 const LXD_CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
+const LXD_GC_WAIT_TIMEOUT: Duration = Duration::from_secs(40);
 const MANIFEST_ACCEPT: &str = "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json";
 
 #[derive(Debug, Clone)]
@@ -61,10 +63,13 @@ impl Default for OciImportConfig {
 pub struct OciImportLocks {
     by_alias: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     gc_lock: Arc<tokio::sync::RwLock<()>>,
+    gc_run_lock: Arc<tokio::sync::Mutex<()>>,
     pinned_fingerprints: Arc<Mutex<HashMap<String, usize>>>,
     gc_requested_gen: AtomicU64,
     gc_completed_gen: AtomicU64,
     gc_worker_active: AtomicBool,
+    #[cfg(unix)]
+    lxd_clients: Mutex<HashMap<PathBuf, LxdUnixClient>>,
 }
 
 #[derive(Debug)]
@@ -100,6 +105,15 @@ impl OciImportLocks {
         )
     }
 
+    #[cfg(unix)]
+    fn lxd_client(&self, socket_path: &Path) -> LxdUnixClient {
+        let mut guard = self.lxd_clients.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .entry(socket_path.to_path_buf())
+            .or_insert_with(|| LxdUnixClient::new(socket_path.to_path_buf()))
+            .clone()
+    }
+
     pub fn pin_fingerprint(&self, fingerprint: &str) -> OciFingerprintPin {
         let mut guard = self.pinned_fingerprints.lock().unwrap_or_else(|e| e.into_inner());
         *guard.entry(fingerprint.to_string()).or_insert(0) += 1;
@@ -125,6 +139,10 @@ impl OciImportLocks {
 
     fn gc_rwlock(&self) -> Arc<tokio::sync::RwLock<()>> {
         Arc::clone(&self.gc_lock)
+    }
+
+    fn gc_run_lock(&self) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(&self.gc_run_lock)
     }
 
     fn prune_idle_aliases(&self) {
@@ -355,6 +373,8 @@ fn validate_digest(digest: &str) -> Result<&str, String> {
     Ok(hex)
 }
 
+const HEX_CHARS: &[u8; 16] = b"0123456789abcdef";
+
 fn random_hex_16() -> String {
     let mut buf = [0u8; 16];
     let filled = File::open("/dev/urandom")
@@ -369,12 +389,12 @@ fn random_hex_16() -> String {
         let mixed = nanos ^ (pid << 64);
         buf.copy_from_slice(&mixed.to_be_bytes());
     }
-    let mut out = String::with_capacity(32);
-    for b in buf {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{b:02x}");
+    let mut out = [0u8; 32];
+    for (i, b) in buf.iter().enumerate() {
+        out[i * 2] = HEX_CHARS[(b >> 4) as usize];
+        out[i * 2 + 1] = HEX_CHARS[(b & 0x0f) as usize];
     }
-    out
+    String::from_utf8(out.to_vec()).unwrap()
 }
 
 pub fn compute_oci_cache_alias(manifest_digest_hex: &str, init_sha256_hex: &str) -> String {
@@ -387,8 +407,8 @@ pub fn compute_oci_cache_alias(manifest_digest_hex: &str, init_sha256_hex: &str)
 
 struct Sha256Hasher {
     state: [u32; 8],
-    buf: [u8; 64],
-    buf_len: usize,
+    block: [u8; 64],
+    block_len: usize,
     total_len: u64,
 }
 
@@ -410,21 +430,18 @@ impl Sha256Hasher {
                 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
                 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
             ],
-            buf: [0u8; 64],
-            buf_len: 0,
+            block: [0u8; 64],
+            block_len: 0,
             total_len: 0,
         }
     }
 
-    fn compress(state: &mut [u32; 8], chunk: &[u8; 64]) {
+    #[inline]
+    fn compress_block(state: &mut [u32; 8], chunk: &[u8; 64]) {
         let mut w = [0u32; 64];
         for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                chunk[i * 4],
-                chunk[i * 4 + 1],
-                chunk[i * 4 + 2],
-                chunk[i * 4 + 3],
-            ]);
+            let base = i * 4;
+            w[i] = u32::from_be_bytes([chunk[base], chunk[base + 1], chunk[base + 2], chunk[base + 3]]);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -468,53 +485,52 @@ impl Sha256Hasher {
 
     fn update(&mut self, mut data: &[u8]) {
         self.total_len = self.total_len.wrapping_add(data.len() as u64);
-        if self.buf_len > 0 {
-            let need = 64 - self.buf_len;
-            if data.len() < need {
-                self.buf[self.buf_len..self.buf_len + data.len()].copy_from_slice(data);
-                self.buf_len += data.len();
-                return;
+        if self.block_len > 0 {
+            let need = 64 - self.block_len;
+            let take = need.min(data.len());
+            self.block[self.block_len..self.block_len + take].copy_from_slice(&data[..take]);
+            self.block_len += take;
+            data = &data[take..];
+            if self.block_len == 64 {
+                Self::compress_block(&mut self.state, &self.block);
+                self.block_len = 0;
             }
-            self.buf[self.buf_len..64].copy_from_slice(&data[..need]);
-            let block = self.buf;
-            Self::compress(&mut self.state, &block);
-            self.buf_len = 0;
-            data = &data[need..];
         }
         let mut chunks = data.chunks_exact(64);
         for chunk in &mut chunks {
             let block: &[u8; 64] = chunk.try_into().unwrap();
-            Self::compress(&mut self.state, block);
+            Self::compress_block(&mut self.state, block);
         }
         let rem = chunks.remainder();
         if !rem.is_empty() {
-            self.buf[..rem.len()].copy_from_slice(rem);
-            self.buf_len = rem.len();
+            self.block[..rem.len()].copy_from_slice(rem);
+            self.block_len = rem.len();
         }
     }
 
     fn finalize_hex(mut self) -> String {
         let bit_len = self.total_len.wrapping_mul(8);
-        self.buf[self.buf_len] = 0x80;
-        self.buf_len += 1;
-        if self.buf_len > 56 {
-            self.buf[self.buf_len..64].fill(0);
-            let block = self.buf;
-            Self::compress(&mut self.state, &block);
-            self.buf.fill(0);
-        } else {
-            self.buf[self.buf_len..56].fill(0);
+        self.block[self.block_len] = 0x80;
+        self.block_len += 1;
+        if self.block_len > 56 {
+            self.block[self.block_len..64].fill(0);
+            Self::compress_block(&mut self.state, &self.block);
+            self.block_len = 0;
         }
-        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
-        let block = self.buf;
-        Self::compress(&mut self.state, &block);
+        self.block[self.block_len..56].fill(0);
+        self.block[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        Self::compress_block(&mut self.state, &self.block);
 
-        let mut out = String::with_capacity(64);
-        for word in self.state {
-            use std::fmt::Write;
-            let _ = write!(&mut out, "{word:08x}");
+        let mut out = [0u8; 64];
+        for (i, word) in self.state.iter().enumerate() {
+            let bytes = word.to_be_bytes();
+            let base = i * 8;
+            for (j, &b) in bytes.iter().enumerate() {
+                out[base + j * 2] = HEX_CHARS[(b >> 4) as usize];
+                out[base + j * 2 + 1] = HEX_CHARS[(b & 0x0f) as usize];
+            }
         }
-        out
+        String::from_utf8(out.to_vec()).unwrap()
     }
 }
 
@@ -589,61 +605,129 @@ fn load_cached_init_binary(path: &Path) -> Result<(Bytes, String), String> {
     Ok((bytes, sha))
 }
 
-fn try_reserve_budget(remaining: &AtomicU64, amount: u64) -> bool {
-    let mut cur = remaining.load(Ordering::Acquire);
-    loop {
-        if amount > cur {
-            return false;
+struct RegistryHttpPool {
+    host_port: String,
+    idle: Mutex<Vec<hyper::client::conn::http1::SendRequest<Full<Bytes>>>>,
+}
+
+impl RegistryHttpPool {
+    fn new(host_port: String) -> Self {
+        Self {
+            host_port,
+            idle: Mutex::new(Vec::new()),
         }
-        match remaining.compare_exchange_weak(
-            cur,
-            cur - amount,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => return true,
-            Err(next) => cur = next,
+    }
+
+    fn take_idle(&self) -> Option<hyper::client::conn::http1::SendRequest<Full<Bytes>>> {
+        let mut guard = self.idle.lock().ok()?;
+        while let Some(sender) = guard.pop() {
+            if !sender.is_closed() {
+                return Some(sender);
+            }
         }
+        None
+    }
+
+    fn return_idle(&self, sender: hyper::client::conn::http1::SendRequest<Full<Bytes>>) {
+        if sender.is_closed() {
+            return;
+        }
+        if let Ok(mut guard) = self.idle.lock() {
+            if guard.len() < 16 {
+                guard.push(sender);
+            }
+        }
+    }
+
+    async fn connect(
+        &self,
+        timeout: Duration,
+        err_prefix: &str,
+    ) -> Result<hyper::client::conn::http1::SendRequest<Full<Bytes>>, String> {
+        let stream = tokio::time::timeout(timeout, tokio::net::TcpStream::connect(&self.host_port))
+            .await
+            .map_err(|_| format!("{err_prefix}_connect_timeout: {}", self.host_port))?
+            .map_err(|e| format!("{err_prefix}_connect_failed ({}): {e}", self.host_port))?;
+        let _ = stream.set_nodelay(true);
+        let io = TokioIo::new(stream);
+        let (sender, conn) = tokio::time::timeout(timeout, hyper::client::conn::http1::handshake(io))
+            .await
+            .map_err(|_| format!("{err_prefix}_handshake_timeout"))?
+            .map_err(|e| format!("{err_prefix}_handshake_failed: {e}"))?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        Ok(sender)
+    }
+
+    async fn send_get(
+        &self,
+        path: &str,
+        accept: Option<&str>,
+        auth_header: Option<&str>,
+        timeout: Duration,
+        err_prefix: &str,
+    ) -> Result<(hyper::client::conn::http1::SendRequest<Full<Bytes>>, hyper::Response<hyper::body::Incoming>), String> {
+        for attempt in 0..2 {
+            let pooled = attempt == 0;
+            let mut sender = if pooled {
+                match self.take_idle() {
+                    Some(s) => s,
+                    None => self.connect(timeout, err_prefix).await?,
+                }
+            } else {
+                self.connect(timeout, err_prefix).await?
+            };
+            if tokio::time::timeout(timeout, sender.ready())
+                .await
+                .map_err(|_| format!("{err_prefix}_request_timeout: {path}"))?
+                .is_err()
+            {
+                if pooled {
+                    continue;
+                }
+                return Err(format!("{err_prefix}_request_failed ({path}): connection closed"));
+            }
+            let mut req_builder = Request::builder()
+                .method(Method::GET)
+                .uri(path)
+                .header("host", &self.host_port);
+            if let Some(a) = accept {
+                req_builder = req_builder.header("accept", a);
+            }
+            if let Some(auth) = auth_header {
+                req_builder = req_builder.header("authorization", auth);
+            }
+            let req = req_builder
+                .body(Full::new(Bytes::new()))
+                .map_err(|e| format!("{err_prefix}_request_build_failed: {e}"))?;
+            match tokio::time::timeout(timeout, sender.send_request(req)).await {
+                Ok(Ok(res)) => return Ok((sender, res)),
+                Ok(Err(_)) if pooled => continue,
+                Ok(Err(e)) => return Err(format!("{err_prefix}_request_failed ({path}): {e}")),
+                Err(_) => return Err(format!("{err_prefix}_request_timeout: {path}")),
+            }
+        }
+        Err(format!("{err_prefix}_request_failed ({path}): exhausted retries"))
     }
 }
 
+fn take_atomic_budget(budget: &AtomicU64, amount: u64) -> Result<(), String> {
+    budget
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| cur.checked_sub(amount))
+        .map(|_| ())
+        .map_err(|_| "oci_image_exceeds_max_size".to_string())
+}
+
 async fn registry_get_bytes(
-    host_port: &str,
+    pool: &RegistryHttpPool,
     path: &str,
     accept: Option<&str>,
     auth_header: Option<&str>,
 ) -> Result<(StatusCode, Option<String>, Bytes), String> {
-    let stream = tokio::time::timeout(REGISTRY_TIMEOUT, tokio::net::TcpStream::connect(host_port))
-        .await
-        .map_err(|_| format!("oci_registry_connect_timeout: {host_port}"))?
-        .map_err(|e| format!("oci_registry_connect_failed ({host_port}): {e}"))?;
-    let io = TokioIo::new(stream);
-    let (mut sender, conn) = tokio::time::timeout(REGISTRY_TIMEOUT, hyper::client::conn::http1::handshake(io))
-        .await
-        .map_err(|_| "oci_registry_handshake_timeout".to_string())?
-        .map_err(|e| format!("oci_registry_handshake_failed: {e}"))?;
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-
-    let mut req_builder = Request::builder()
-        .method(Method::GET)
-        .uri(path)
-        .header("host", host_port);
-    if let Some(a) = accept {
-        req_builder = req_builder.header("accept", a);
-    }
-    if let Some(auth) = auth_header {
-        req_builder = req_builder.header("authorization", auth);
-    }
-    let req = req_builder
-        .body(Full::new(Bytes::new()))
-        .map_err(|e| format!("oci_request_build_failed: {e}"))?;
-
-    let res = tokio::time::timeout(REGISTRY_TIMEOUT, sender.send_request(req))
-        .await
-        .map_err(|_| format!("oci_registry_request_timeout: {path}"))?
-        .map_err(|e| format!("oci_registry_request_failed ({path}): {e}"))?;
+    let (sender, res) = pool
+        .send_get(path, accept, auth_header, REGISTRY_TIMEOUT, "oci_registry")
+        .await?;
     let status = res.status();
     let content_digest = res
         .headers()
@@ -658,83 +742,87 @@ async fn registry_get_bytes(
     .map_err(|_| format!("oci_registry_body_timeout: {path}"))?
     .map_err(|e| format!("oci_registry_body_failed ({path}): {e}"))?
     .to_bytes();
+    pool.return_idle(sender);
     Ok((status, content_digest, body))
 }
 
-async fn registry_download_blob(
-    host_port: &str,
+async fn registry_download_blob_verified(
+    pool: &RegistryHttpPool,
     path: &str,
-    dest: &Path,
     expected_digest_hex: &str,
+    dest: &Path,
     remaining_budget: &AtomicU64,
     auth_header: Option<&str>,
 ) -> Result<(), String> {
-    let stream = tokio::time::timeout(REGISTRY_TIMEOUT, tokio::net::TcpStream::connect(host_port))
-        .await
-        .map_err(|_| format!("oci_blob_connect_timeout: {host_port}"))?
-        .map_err(|e| format!("oci_blob_connect_failed ({host_port}): {e}"))?;
-    let io = TokioIo::new(stream);
-    let (mut sender, conn) = tokio::time::timeout(REGISTRY_TIMEOUT, hyper::client::conn::http1::handshake(io))
-        .await
-        .map_err(|_| "oci_blob_handshake_timeout".to_string())?
-        .map_err(|e| format!("oci_blob_handshake_failed: {e}"))?;
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-
-    let mut req_builder = Request::builder()
-        .method(Method::GET)
-        .uri(path)
-        .header("host", host_port);
-    if let Some(auth) = auth_header {
-        req_builder = req_builder.header("authorization", auth);
-    }
-    let req = req_builder
-        .body(Full::new(Bytes::new()))
-        .map_err(|e| format!("oci_blob_request_build_failed: {e}"))?;
-
-    let res = tokio::time::timeout(LAYER_TIMEOUT, sender.send_request(req))
-        .await
-        .map_err(|_| format!("oci_blob_request_timeout: {path}"))?
-        .map_err(|e| format!("oci_blob_request_failed ({path}): {e}"))?;
+    let deadline = tokio::time::Instant::now() + LAYER_TIMEOUT;
+    let first_timeout = deadline
+        .saturating_duration_since(tokio::time::Instant::now())
+        .max(Duration::from_millis(1));
+    let (sender, res) = pool
+        .send_get(path, None, auth_header, first_timeout, "oci_blob")
+        .await?;
     if !res.status().is_success() {
         return Err(format!("oci_blob_http_{}: {path}", res.status().as_u16()));
     }
 
-    let mut file = tokio::fs::File::create(dest)
+    let file = tokio::fs::File::create(dest)
         .await
         .map_err(|e| format!("oci_blob_create_failed: {e}"))?;
+    let mut writer = tokio::io::BufWriter::with_capacity(128 * 1024, file);
     let mut hasher = Sha256Hasher::new();
     let mut incoming = res.into_body();
-    while let Some(frame_res) = tokio::time::timeout(LAYER_TIMEOUT, incoming.frame())
-        .await
-        .map_err(|_| format!("oci_blob_read_timeout: {path}"))?
-    {
-        let frame = frame_res.map_err(|e| format!("oci_blob_stream_failed: {e}"))?;
-        if let Some(chunk) = frame.data_ref() {
-            let len = chunk.len() as u64;
-            if !try_reserve_budget(remaining_budget, len) {
-                drop(file);
+    loop {
+        let Some(rem) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+            drop(writer);
+            let _ = tokio::fs::remove_file(dest).await;
+            return Err(format!("oci_blob_read_timeout: {path}"));
+        };
+        let frame_res = match tokio::time::timeout(rem, incoming.frame()).await {
+            Ok(frame) => frame,
+            Err(_) => {
+                drop(writer);
                 let _ = tokio::fs::remove_file(dest).await;
-                return Err("oci_image_exceeds_max_size".to_string());
+                return Err(format!("oci_blob_read_timeout: {path}"));
+            }
+        };
+        let Some(frame_res) = frame_res else {
+            break;
+        };
+        let frame = match frame_res {
+            Ok(f) => f,
+            Err(e) => {
+                drop(writer);
+                let _ = tokio::fs::remove_file(dest).await;
+                return Err(format!("oci_blob_stream_failed: {e}"));
+            }
+        };
+        if let Some(chunk) = frame.data_ref() {
+            if let Err(err) = take_atomic_budget(remaining_budget, chunk.len() as u64) {
+                drop(writer);
+                let _ = tokio::fs::remove_file(dest).await;
+                return Err(err);
             }
             hasher.update(chunk);
-            file.write_all(chunk)
-                .await
-                .map_err(|e| format!("oci_blob_write_failed: {e}"))?;
+            if let Err(e) = writer.write_all(chunk).await {
+                drop(writer);
+                let _ = tokio::fs::remove_file(dest).await;
+                return Err(format!("oci_blob_write_failed: {e}"));
+            }
         }
     }
-    file.flush()
+    writer
+        .flush()
         .await
         .map_err(|e| format!("oci_blob_flush_failed: {e}"))?;
+    drop(writer);
     let actual_hex = hasher.finalize_hex();
     if !actual_hex.eq_ignore_ascii_case(expected_digest_hex) {
-        drop(file);
         let _ = tokio::fs::remove_file(dest).await;
         return Err(format!(
             "oci_layer_digest_mismatch: expected {expected_digest_hex}, got {actual_hex}"
         ));
     }
+    pool.return_idle(sender);
     Ok(())
 }
 
@@ -752,9 +840,9 @@ async fn lxd_upload_image_tar(
         .await
         .map_err(|e| format!("oci_tar_open_failed: {e}"))?;
 
-    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, io::Error>>(4);
+    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, io::Error>>(8);
     tokio::spawn(async move {
-        let mut buf = vec![0u8; 64 * 1024];
+        let mut buf = vec![0u8; 256 * 1024];
         loop {
             match file.read(&mut buf).await {
                 Ok(0) => break,
@@ -902,7 +990,7 @@ pub async fn gc_unused_oci_images(
     project: &str,
     locks: &OciImportLocks,
 ) -> Result<usize, String> {
-    let client = LxdUnixClient::new(socket_path.to_path_buf());
+    let client = locks.lxd_client(socket_path);
     gc_unused_oci_images_inner(&client, project, locks, false).await
 }
 
@@ -913,98 +1001,110 @@ async fn gc_unused_oci_images_inner(
     locks: &OciImportLocks,
     skip_if_up_to_date: bool,
 ) -> Result<usize, String> {
-    let gc_rwlock = locks.gc_rwlock();
-    let _gc_guard = gc_rwlock.write().await;
+    let gc_run_lock = locks.gc_run_lock();
+    let _gc_serial = gc_run_lock.lock().await;
     let req_gen = locks.gc_requested_gen.load(Ordering::Acquire);
     if skip_if_up_to_date && locks.gc_completed_gen.load(Ordering::Acquire) >= req_gen {
         return Ok(0);
     }
 
-    let sweep_result = async {
-        let aliases_path = lxd_project_path_with_query("/1.0/images/aliases", project, "recursion=1");
-        let (a_status, a_env) = client
-            .request_json(Method::GET, &aliases_path, None, LXD_CONTROL_TIMEOUT)
-            .await?;
-        if a_status.as_u16() >= 400 || a_env.kind == "error" {
-            return Err(format!("lxd_gc_aliases_error: {}", a_env.error));
-        }
-        let Some(alias_list) = a_env.metadata.as_array() else {
-            return Ok(0);
-        };
+    let sweep_result: Result<usize, String> = async {
+        let mut deleted = 0usize;
+        let mut pending_waits: Vec<String> = Vec::new();
+        {
+            let gc_rwlock = locks.gc_rwlock();
+            let _gc_guard = gc_rwlock.write().await;
 
-        let inst_path = lxd_project_path_with_query("/1.0/instances", project, "recursion=1");
-        let (i_status, i_env) = client
-            .request_json(Method::GET, &inst_path, None, LXD_CONTROL_TIMEOUT)
-            .await?;
-        if i_status.as_u16() >= 400 || i_env.kind == "error" {
-            return Err(format!("lxd_gc_instances_error: {}", i_env.error));
-        }
+            let aliases_path = lxd_project_path_with_query("/1.0/images/aliases", project, "recursion=1");
+            let inst_path = lxd_project_path_with_query("/1.0/instances", project, "recursion=1");
+            let ((a_status, a_env), (i_status, i_env)) = tokio::try_join!(
+                client.request_json(Method::GET, &aliases_path, None, LXD_CONTROL_TIMEOUT),
+                client.request_json(Method::GET, &inst_path, None, LXD_CONTROL_TIMEOUT),
+            )?;
+            if a_status.as_u16() >= 400 || a_env.kind == "error" {
+                return Err(format!("lxd_gc_aliases_error: {}", a_env.error));
+            }
+            let Some(alias_list) = a_env.metadata.as_array() else {
+                return Ok(0);
+            };
+            if i_status.as_u16() >= 400 || i_env.kind == "error" {
+                return Err(format!("lxd_gc_instances_error: {}", i_env.error));
+            }
 
-        let mut referenced: HashSet<String> = HashSet::new();
-        if let Some(instances) = i_env.metadata.as_array() {
-            for inst in instances {
-                if let Some(fp) = inst
-                    .get("config")
-                    .and_then(|c| c.get("volatile.base_image"))
-                    .and_then(|v| v.as_str())
-                {
-                    if !fp.is_empty() {
-                        referenced.insert(fp.to_string());
+            let mut referenced: HashSet<String> = HashSet::new();
+            if let Some(instances) = i_env.metadata.as_array() {
+                for inst in instances {
+                    if let Some(fp) = inst
+                        .get("config")
+                        .and_then(|c| c.get("volatile.base_image"))
+                        .and_then(|v| v.as_str())
+                    {
+                        if !fp.is_empty() {
+                            referenced.insert(fp.to_string());
+                        }
                     }
                 }
             }
-        }
 
-        let in_flight = locks.active_aliases();
-        let pinned = locks.pinned_set();
-        let mut fp_to_aliases: HashMap<String, Vec<String>> = HashMap::new();
-        for entry in alias_list {
-            let Some(name) = entry.get("name").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            let Some(target) = entry.get("target").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            if !name.starts_with("qoci-") || target.is_empty() {
-                continue;
-            }
-            fp_to_aliases
-                .entry(target.to_string())
-                .or_default()
-                .push(name.to_string());
-        }
-
-        let mut deleted = 0usize;
-        for (fp, aliases) in fp_to_aliases {
-            if referenced.contains(&fp)
-                || pinned.contains(&fp)
-                || aliases.iter().any(|a| in_flight.contains(a))
-            {
-                continue;
-            }
-            let img_del_path = lxd_project_path(&format!("/1.0/images/{fp}"), project);
-            let Ok((d_status, d_env)) = client
-                .request_json(Method::DELETE, &img_del_path, None, LXD_CONTROL_TIMEOUT)
-                .await
-            else {
-                continue;
-            };
-            if d_status.as_u16() < 400 && d_env.kind != "error" {
-                if d_env.kind == "async" && !d_env.operation.is_empty() {
-                    let wait_path = match d_env.operation.split_once('?') {
-                        Some((base, q)) if !q.is_empty() => {
-                            format!("{}/wait?{q}&timeout=30", base.trim_end_matches('/'))
-                        }
-                        Some((base, _)) => format!("{}/wait?timeout=30", base.trim_end_matches('/')),
-                        None => format!("{}/wait?timeout=30", d_env.operation.trim_end_matches('/')),
-                    };
-                    let _ = client
-                        .request_json(Method::GET, &wait_path, None, LXD_CONTROL_TIMEOUT)
-                        .await;
+            let mut fp_to_aliases: HashMap<String, Vec<String>> = HashMap::new();
+            for entry in alias_list {
+                let Some(name) = entry.get("name").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let Some(target) = entry.get("target").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                if !name.starts_with("qoci-") || target.is_empty() {
+                    continue;
                 }
-                deleted += 1;
+                fp_to_aliases
+                    .entry(target.to_string())
+                    .or_default()
+                    .push(name.to_string());
+            }
+
+            let in_flight = locks.active_aliases();
+            let pinned = locks.pinned_set();
+            for (fp, aliases) in fp_to_aliases {
+                if referenced.contains(&fp)
+                    || pinned.contains(&fp)
+                    || aliases.iter().any(|a| in_flight.contains(a))
+                {
+                    continue;
+                }
+                let img_del_path = lxd_project_path(&format!("/1.0/images/{fp}"), project);
+                let Ok((d_status, d_env)) = client
+                    .request_json(Method::DELETE, &img_del_path, None, LXD_CONTROL_TIMEOUT)
+                    .await
+                else {
+                    continue;
+                };
+                if d_status.as_u16() < 400 && d_env.kind != "error" {
+                    if d_env.kind == "async" && !d_env.operation.is_empty() {
+                        let wait_path = match d_env.operation.split_once('?') {
+                            Some((base, q)) if !q.is_empty() => {
+                                format!("{}/wait?{q}&timeout=30", base.trim_end_matches('/'))
+                            }
+                            Some((base, _)) => format!("{}/wait?timeout=30", base.trim_end_matches('/')),
+                            None => format!("{}/wait?timeout=30", d_env.operation.trim_end_matches('/')),
+                        };
+                        pending_waits.push(wait_path);
+                    }
+                    deleted += 1;
+                }
             }
         }
+
+        let mut wait_set = JoinSet::new();
+        for wait_path in pending_waits {
+            let c = client.clone();
+            wait_set.spawn(async move {
+                let _ = c
+                    .request_json(Method::GET, &wait_path, None, LXD_GC_WAIT_TIMEOUT)
+                    .await;
+            });
+        }
+        while wait_set.join_next().await.is_some() {}
         Ok(deleted)
     }
     .await;
@@ -1163,19 +1263,15 @@ fn parse_tar_number(field: &[u8]) -> Result<u64, String> {
         }
         return Ok(val);
     }
-    let trimmed = field
-        .split(|&b| b == 0)
-        .next()
-        .unwrap_or(&[])
-        .iter()
-        .copied()
-        .skip_while(|&b| b == b' ')
-        .take_while(|&b| b != b' ' && b != 0)
-        .collect::<Vec<u8>>();
+    let prefix = field.split(|&b| b == 0).next().unwrap_or(&[]);
+    let start = prefix.iter().position(|&b| b != b' ').unwrap_or(prefix.len());
+    let rest = &prefix[start..];
+    let end = rest.iter().position(|&b| b == b' ').unwrap_or(rest.len());
+    let trimmed = &rest[..end];
     if trimmed.is_empty() {
         return Ok(0);
     }
-    let s = std::str::from_utf8(&trimmed).map_err(|_| "oci_tar_invalid_octal".to_string())?;
+    let s = std::str::from_utf8(trimmed).map_err(|_| "oci_tar_invalid_octal".to_string())?;
     u64::from_str_radix(s, 8).map_err(|_| format!("oci_tar_invalid_octal: {s}"))
 }
 
@@ -1231,22 +1327,26 @@ fn verify_tar_checksum(block: &[u8; 512]) -> bool {
     let Ok(expected) = parse_tar_number(&block[148..156]) else {
         return false;
     };
-    let mut unsigned_sum: u64 = 0;
-    let mut signed_sum: i64 = 0;
-    for (i, &b) in block.iter().enumerate() {
-        let v = if (148..156).contains(&i) { b' ' } else { b };
-        unsigned_sum += v as u64;
-        signed_sum += (v as i8) as i64;
+    let mut unsigned_sum: u64 = 8 * (b' ' as u64);
+    let mut signed_sum: i64 = 8 * (b' ' as i64);
+    for &b in &block[..148] {
+        unsigned_sum += b as u64;
+        signed_sum += (b as i8) as i64;
+    }
+    for &b in &block[156..] {
+        unsigned_sum += b as u64;
+        signed_sum += (b as i8) as i64;
     }
     expected == unsigned_sum || (signed_sum >= 0 && expected == signed_sum as u64)
 }
 
 fn read_tar_records(tar_path: &Path) -> Result<Vec<ParsedTarRecord>, String> {
-    let mut file = File::open(tar_path).map_err(|e| format!("oci_tar_open_failed: {e}"))?;
+    let file = File::open(tar_path).map_err(|e| format!("oci_tar_open_failed: {e}"))?;
     let file_len = file
         .metadata()
         .map_err(|e| format!("oci_tar_stat_failed: {e}"))?
         .len();
+    let mut reader = io::BufReader::with_capacity(256 * 1024, file);
     let mut records = Vec::new();
     let mut global_pax: HashMap<String, String> = HashMap::new();
     let mut next_pax: HashMap<String, String> = HashMap::new();
@@ -1256,9 +1356,8 @@ fn read_tar_records(tar_path: &Path) -> Result<Vec<ParsedTarRecord>, String> {
     let mut block = [0u8; 512];
 
     while offset + 512 <= file_len {
-        file.seek(SeekFrom::Start(offset))
-            .map_err(|e| format!("oci_tar_seek_failed: {e}"))?;
-        file.read_exact(&mut block)
+        reader
+            .read_exact(&mut block)
             .map_err(|e| format!("oci_tar_read_failed: {e}"))?;
         offset += 512;
 
@@ -1280,10 +1379,17 @@ fn read_tar_records(tar_path: &Path) -> Result<Vec<ParsedTarRecord>, String> {
             if header_size > MAX_JSON_BYTES as u64 {
                 return Err("oci_tar_metadata_too_large".to_string());
             }
-            let mut meta = vec![0u8; header_size as usize];
-            file.read_exact(&mut meta)
-                .map_err(|e| format!("oci_tar_meta_read_failed: {e}"))?;
             let padded = header_size.div_ceil(512) * 512;
+            let mut meta = vec![0u8; header_size as usize];
+            reader
+                .read_exact(&mut meta)
+                .map_err(|e| format!("oci_tar_meta_read_failed: {e}"))?;
+            let skip = (padded - header_size) as i64;
+            if skip > 0 {
+                reader
+                    .seek_relative(skip)
+                    .map_err(|e| format!("oci_tar_seek_failed: {e}"))?;
+            }
             offset = offset.checked_add(padded).ok_or_else(|| "oci_tar_offset_overflow".to_string())?;
             match typeflag {
                 b'x' => {
@@ -1348,6 +1454,16 @@ fn read_tar_records(tar_path: &Path) -> Result<Vec<ParsedTarRecord>, String> {
         if next_off > file_len {
             return Err("oci_tar_truncated".to_string());
         }
+        if padded > 0 {
+            let mut rem = padded;
+            while rem > 0 {
+                let step = rem.min(i64::MAX as u64);
+                reader
+                    .seek_relative(step as i64)
+                    .map_err(|e| format!("oci_tar_seek_failed: {e}"))?;
+                rem -= step;
+            }
+        }
         offset = next_off;
 
         records.push(ParsedTarRecord {
@@ -1368,12 +1484,22 @@ fn read_tar_records(tar_path: &Path) -> Result<Vec<ParsedTarRecord>, String> {
     Ok(records)
 }
 
+fn take_uncompressed_budget(budget: &AtomicU64, amount: u64) -> Result<(), String> {
+    budget
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| cur.checked_sub(amount))
+        .map(|_| ())
+        .map_err(|_| "oci_image_exceeds_max_uncompressed_size".to_string())
+}
+
 fn decompress_layer_capped(
     src: &Path,
     dst: &Path,
     remaining_budget: &AtomicU64,
     aborted: &AtomicBool,
 ) -> Result<(), String> {
+    if aborted.load(Ordering::Acquire) {
+        return Err("oci_decompress_aborted".to_string());
+    }
     let mut magic = [0u8; 4];
     let read_magic = {
         let mut f = File::open(src).map_err(|e| format!("oci_layer_open_failed: {e}"))?;
@@ -1388,10 +1514,10 @@ fn decompress_layer_capped(
         None
     };
 
-    let mut out = File::create(dst).map_err(|e| format!("oci_layer_dst_create_failed: {e}"))?;
-    let mut buf = vec![0u8; 64 * 1024];
-
     if let Some((prog, args)) = decompressor {
+        let out_file = File::create(dst).map_err(|e| format!("oci_layer_dst_create_failed: {e}"))?;
+        let mut out = io::BufWriter::with_capacity(128 * 1024, out_file);
+        let mut buf = vec![0u8; 128 * 1024];
         let src_file = File::open(src).map_err(|e| format!("oci_layer_open_failed: {e}"))?;
         let mut child = Command::new(prog)
             .args(args)
@@ -1437,15 +1563,14 @@ fn decompress_layer_capped(
             if n == 0 {
                 break;
             }
-            let len = n as u64;
-            if !try_reserve_budget(remaining_budget, len) {
+            if let Err(err) = take_uncompressed_budget(remaining_budget, n as u64) {
                 aborted.store(true, Ordering::Release);
                 let _ = child.kill();
                 let _ = child.wait();
                 if let Some(h) = stderr_reader {
                     let _ = h.join();
                 }
-                return Err("oci_image_exceeds_max_uncompressed_size".to_string());
+                return Err(err);
             }
             out.write_all(&buf[..n])
                 .map_err(|e| format!("oci_layer_write_failed: {e}"))?;
@@ -1459,30 +1584,40 @@ fn decompress_layer_capped(
         if !status.success() {
             return Err(format!("oci_decompress_failed ({prog}): {}", err_text.trim()));
         }
-    } else {
-        let mut inp = File::open(src).map_err(|e| format!("oci_layer_open_failed: {e}"))?;
-        loop {
-            if aborted.load(Ordering::Acquire) {
-                return Err("oci_decompress_aborted".to_string());
-            }
-            let n = inp
-                .read(&mut buf)
-                .map_err(|e| format!("oci_layer_read_failed: {e}"))?;
-            if n == 0 {
-                break;
-            }
-            let len = n as u64;
-            if !try_reserve_budget(remaining_budget, len) {
-                aborted.store(true, Ordering::Release);
-                return Err("oci_image_exceeds_max_uncompressed_size".to_string());
-            }
-            out.write_all(&buf[..n])
-                .map_err(|e| format!("oci_layer_write_failed: {e}"))?;
+        out.flush()
+            .map_err(|e| format!("oci_layer_flush_failed: {e}"))?;
+        return Ok(());
+    }
+
+    let len = fs::metadata(src)
+        .map_err(|e| format!("oci_layer_open_failed: {e}"))?
+        .len();
+    if let Err(err) = take_uncompressed_budget(remaining_budget, len) {
+        aborted.store(true, Ordering::Release);
+        return Err(err);
+    }
+    if fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    let mut inp = File::open(src).map_err(|e| format!("oci_layer_open_failed: {e}"))?;
+    let out_file = File::create(dst).map_err(|e| format!("oci_layer_dst_create_failed: {e}"))?;
+    let mut out = io::BufWriter::with_capacity(128 * 1024, out_file);
+    let mut buf = vec![0u8; 128 * 1024];
+    loop {
+        if aborted.load(Ordering::Acquire) {
+            return Err("oci_decompress_aborted".to_string());
         }
+        let n = inp
+            .read(&mut buf)
+            .map_err(|e| format!("oci_layer_read_failed: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        out.write_all(&buf[..n])
+            .map_err(|e| format!("oci_layer_write_failed: {e}"))?;
     }
     out.flush()
-        .map_err(|e| format!("oci_layer_flush_failed: {e}"))?;
-    Ok(())
+        .map_err(|e| format!("oci_layer_flush_failed: {e}"))
 }
 
 fn normalize_tar_path(raw: &str) -> Result<Option<String>, String> {
@@ -1532,9 +1667,26 @@ fn join_virtual_symlink_target(parent: &[String], target: &str) -> Result<Vec<St
 
 fn resolve_virtual_path(
     entries: &BTreeMap<String, VirtualEntry>,
+    symlinks: &HashSet<String>,
     raw_rel: &str,
     follow_last: bool,
 ) -> Result<String, String> {
+    if symlinks.is_empty() {
+        let mut out = String::with_capacity(raw_rel.len());
+        for seg in raw_rel.split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                return Err(format!("oci_tar_path_traversal: {raw_rel}"));
+            }
+            if !out.is_empty() {
+                out.push('/');
+            }
+            out.push_str(seg);
+        }
+        return Ok(out);
+    }
     let mut remaining: Vec<String> = raw_rel
         .split('/')
         .filter(|s| !s.is_empty() && *s != ".")
@@ -1542,6 +1694,7 @@ fn resolve_virtual_path(
         .collect();
     remaining.reverse();
     let mut resolved: Vec<String> = Vec::new();
+    let mut cur_key = String::with_capacity(raw_rel.len());
     let mut hops = 0usize;
 
     while let Some(part) = remaining.pop() {
@@ -1549,11 +1702,12 @@ fn resolve_virtual_path(
             return Err(format!("oci_tar_path_traversal: {raw_rel}"));
         }
         let is_last = remaining.is_empty();
+        if !cur_key.is_empty() {
+            cur_key.push('/');
+        }
+        cur_key.push_str(&part);
         resolved.push(part);
-        let cur_key = resolved.join("/");
-        if (!is_last || follow_last)
-            && entries.get(&cur_key).map(|e| e.is_symlink()).unwrap_or(false)
-        {
+        if (!is_last || follow_last) && symlinks.contains(&cur_key) {
             hops += 1;
             if hops > MAX_SYMLINK_HOPS {
                 return Err(format!("oci_symlink_loop: {raw_rel}"));
@@ -1565,13 +1719,14 @@ fn resolve_virtual_path(
             resolved.pop();
             let expanded = join_virtual_symlink_target(&resolved, &target)?;
             resolved.clear();
+            cur_key.clear();
             for seg in expanded.into_iter().rev() {
                 remaining.push(seg);
             }
         }
     }
 
-    Ok(resolved.join("/"))
+    Ok(cur_key)
 }
 
 fn is_standard_virtual_rootfs_target(key: &str) -> bool {
@@ -1625,12 +1780,18 @@ fn is_safe_internal_abs_symlink(entries: &BTreeMap<String, VirtualEntry>, target
         .is_some_and(|(k, _)| k.starts_with(&prefix))
 }
 
-fn remove_virtual_subtree(entries: &mut BTreeMap<String, VirtualEntry>, target: &str) {
+fn remove_virtual_subtree(
+    entries: &mut BTreeMap<String, VirtualEntry>,
+    symlinks: &mut HashSet<String>,
+    target: &str,
+) {
     if target.is_empty() {
         entries.clear();
+        symlinks.clear();
         return;
     }
     entries.remove(target);
+    symlinks.remove(target);
     let prefix = format!("{target}/");
     let to_remove: Vec<String> = entries
         .range(prefix.clone()..)
@@ -1639,12 +1800,18 @@ fn remove_virtual_subtree(entries: &mut BTreeMap<String, VirtualEntry>, target: 
         .collect();
     for k in to_remove {
         entries.remove(&k);
+        symlinks.remove(&k);
     }
 }
 
-fn remove_virtual_children(entries: &mut BTreeMap<String, VirtualEntry>, dir: &str) {
+fn remove_virtual_children(
+    entries: &mut BTreeMap<String, VirtualEntry>,
+    symlinks: &mut HashSet<String>,
+    dir: &str,
+) {
     if dir.is_empty() {
         entries.clear();
+        symlinks.clear();
         return;
     }
     let prefix = format!("{dir}/");
@@ -1655,6 +1822,7 @@ fn remove_virtual_children(entries: &mut BTreeMap<String, VirtualEntry>, dir: &s
         .collect();
     for k in to_remove {
         entries.remove(&k);
+        symlinks.remove(&k);
     }
 }
 
@@ -1663,12 +1831,14 @@ fn ensure_virtual_parent_dirs(
     path: &str,
     mtime: u64,
 ) {
-    let parts: Vec<&str> = path.split('/').collect();
-    if parts.len() <= 1 {
+    let Some((immediate_parent, _)) = path.rsplit_once('/') else {
+        return;
+    };
+    if entries.contains_key(immediate_parent) {
         return;
     }
-    let mut cur = String::new();
-    for part in &parts[..parts.len() - 1] {
+    let mut cur = String::with_capacity(immediate_parent.len());
+    for part in immediate_parent.split('/') {
         if !cur.is_empty() {
             cur.push('/');
         }
@@ -1681,10 +1851,14 @@ fn ensure_virtual_parent_dirs(
 
 fn apply_virtual_layer(
     entries: &mut BTreeMap<String, VirtualEntry>,
+    symlinks: &mut HashSet<String>,
     layer_idx: usize,
     records: &[ParsedTarRecord],
 ) -> Result<(), String> {
     for rec in records {
+        if !rec.path.contains(".wh.") {
+            continue;
+        }
         let Some(norm) = normalize_tar_path(&rec.path)? else {
             continue;
         };
@@ -1696,22 +1870,22 @@ fn apply_virtual_layer(
             let resolved_parent = if parent.is_empty() {
                 String::new()
             } else {
-                resolve_virtual_path(entries, parent, true)?
+                resolve_virtual_path(entries, symlinks, parent, true)?
             };
-            remove_virtual_children(entries, &resolved_parent);
+            remove_virtual_children(entries, symlinks, &resolved_parent);
         } else if let Some(target_name) = name.strip_prefix(".wh.") {
             if !target_name.is_empty() && target_name != "." && target_name != ".." {
                 let resolved_parent = if parent.is_empty() {
                     String::new()
                 } else {
-                    resolve_virtual_path(entries, parent, true)?
+                    resolve_virtual_path(entries, symlinks, parent, true)?
                 };
                 let full_target = if resolved_parent.is_empty() {
                     target_name.to_string()
                 } else {
                     format!("{resolved_parent}/{target_name}")
                 };
-                remove_virtual_subtree(entries, &full_target);
+                remove_virtual_subtree(entries, symlinks, &full_target);
             }
         }
     }
@@ -1734,7 +1908,7 @@ fn apply_virtual_layer(
         if !matches!(normalized_type, b'0' | b'1' | b'2' | b'5' | b'6') {
             return Err(format!("oci_tar_unsupported_entry_type: {normalized_type}"));
         }
-        let resolved = resolve_virtual_path(entries, &norm, false)?;
+        let resolved = resolve_virtual_path(entries, symlinks, &norm, false)?;
         if resolved.is_empty() {
             continue;
         }
@@ -1743,7 +1917,7 @@ fn apply_virtual_layer(
         let mut hardlink_fallback_payload = VirtualPayload::None;
         if normalized_type == b'1' {
             if let Some(norm_link) = normalize_tar_path(&rec.linkname)? {
-                linkname = resolve_virtual_path(entries, &norm_link, false)?;
+                linkname = resolve_virtual_path(entries, symlinks, &norm_link, false)?;
                 if let Some(target_entry) = entries.get(&linkname) {
                     hardlink_fallback_payload = target_entry.payload.clone();
                 }
@@ -1754,7 +1928,7 @@ fn apply_virtual_layer(
 
         if let Some(existing) = entries.get(&resolved) {
             if existing.is_dir() && normalized_type != b'5' {
-                remove_virtual_subtree(entries, &resolved);
+                remove_virtual_subtree(entries, symlinks, &resolved);
             }
         }
 
@@ -1770,6 +1944,11 @@ fn apply_virtual_layer(
         } else {
             VirtualPayload::None
         };
+        if normalized_type == b'2' {
+            symlinks.insert(resolved.clone());
+        } else if !symlinks.is_empty() {
+            symlinks.remove(&resolved);
+        }
         entries.insert(
             resolved,
             VirtualEntry {
@@ -1790,16 +1969,12 @@ fn apply_virtual_layer(
     Ok(())
 }
 
-fn format_octal_field(dest: &mut [u8], value: u64) {
+fn format_octal_field(dest: &mut [u8], mut value: u64) {
     let digits = dest.len().saturating_sub(1);
-    let formatted = format!("{value:0width$o}", width = digits);
-    let bytes = formatted.as_bytes();
-    let slice = if bytes.len() > digits {
-        &bytes[bytes.len() - digits..]
-    } else {
-        bytes
-    };
-    dest[..slice.len()].copy_from_slice(slice);
+    for idx in (0..digits).rev() {
+        dest[idx] = b'0' + (value & 7) as u8;
+        value >>= 3;
+    }
     dest[digits] = 0;
 }
 
@@ -1814,8 +1989,10 @@ fn finalize_tar_header(hdr: &mut [u8; 512]) {
     hdr[263..265].copy_from_slice(b"00");
     hdr[148..156].fill(b' ');
     let sum: u64 = hdr.iter().map(|&b| b as u64).sum();
-    let chk = format!("{sum:06o}\0 ");
-    hdr[148..156].copy_from_slice(chk.as_bytes());
+    let mut chk = [b' '; 8];
+    format_octal_field(&mut chk[..7], sum);
+    chk[7] = b' ';
+    hdr[148..156].copy_from_slice(&chk);
 }
 
 fn build_pax_payload(fields: &[(&str, String)]) -> Vec<u8> {
@@ -1941,15 +2118,14 @@ fn assemble_lxd_tarball_with_limit(
     let unpacked_paths: Vec<PathBuf> = (0..layer_blobs.len())
         .map(|idx| work_dir.join(format!("unpacked-{idx}.tar")))
         .collect();
-    if layer_blobs.len() <= 1 {
-        if let Some(blob) = layer_blobs.first() {
-            decompress_layer_capped(blob, &unpacked_paths[0], &decompress_budget, &aborted)?;
-            let _ = fs::remove_file(blob);
-        }
-    } else {
+    let parsed_layers: Mutex<Vec<Option<Vec<ParsedTarRecord>>>> =
+        Mutex::new(vec![None; layer_blobs.len()]);
+    if !layer_blobs.is_empty() {
+        let max_workers = std::thread::available_parallelism()
+            .map_or(4, |n| n.get().clamp(2, 8));
+        let worker_count = layer_blobs.len().clamp(1, max_workers);
         let next_idx = AtomicUsize::new(0);
         let first_err: Mutex<Option<String>> = Mutex::new(None);
-        let worker_count = MAX_CONCURRENT_LAYER_DECOMPRESS.min(layer_blobs.len());
         std::thread::scope(|scope| {
             for _ in 0..worker_count {
                 scope.spawn(|| loop {
@@ -1974,6 +2150,21 @@ fn assemble_lxd_tarball_with_limit(
                         break;
                     }
                     let _ = fs::remove_file(&layer_blobs[idx]);
+                    match read_tar_records(&unpacked_paths[idx]) {
+                        Ok(records) => {
+                            if let Ok(mut slots) = parsed_layers.lock() {
+                                slots[idx] = Some(records);
+                            }
+                        }
+                        Err(err) => {
+                            aborted.store(true, Ordering::Release);
+                            let mut slot = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                            if slot.is_none() {
+                                *slot = Some(err);
+                            }
+                            break;
+                        }
+                    }
                 });
             }
         });
@@ -1983,9 +2174,11 @@ fn assemble_lxd_tarball_with_limit(
     }
 
     let mut entries: BTreeMap<String, VirtualEntry> = BTreeMap::new();
-    for (idx, tar_path) in unpacked_paths.iter().enumerate() {
-        let records = read_tar_records(tar_path)?;
-        apply_virtual_layer(&mut entries, idx, &records)?;
+    let mut symlinks: HashSet<String> = HashSet::new();
+    let layer_records = parsed_layers.into_inner().unwrap_or_default();
+    for (idx, maybe_records) in layer_records.into_iter().enumerate() {
+        let records = maybe_records.ok_or_else(|| "oci_tar_missing_records".to_string())?;
+        apply_virtual_layer(&mut entries, &mut symlinks, idx, &records)?;
     }
 
     let now_secs = SystemTime::now()
@@ -1993,16 +2186,16 @@ fn assemble_lxd_tarball_with_limit(
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
-    let sbin_dir = resolve_virtual_path(&entries, "sbin", true)?;
-    let etc_dir = resolve_virtual_path(&entries, "etc", true)?;
-    let tmp_dir = resolve_virtual_path(&entries, "tmp", true)?;
+    let sbin_dir = resolve_virtual_path(&entries, &symlinks, "sbin", true)?;
+    let etc_dir = resolve_virtual_path(&entries, &symlinks, "etc", true)?;
+    let tmp_dir = resolve_virtual_path(&entries, &symlinks, "tmp", true)?;
 
     for (dir, mode) in [(&sbin_dir, 0o755u32), (&etc_dir, 0o755u32), (&tmp_dir, 0o1777u32)] {
         if !dir.is_empty() {
             ensure_virtual_parent_dirs(&mut entries, dir, now_secs);
             if let Some(existing) = entries.get_mut(dir) {
                 if !existing.is_dir() {
-                    remove_virtual_subtree(&mut entries, dir);
+                    remove_virtual_subtree(&mut entries, &mut symlinks, dir);
                     entries.insert(dir.clone(), default_dir_entry(mode, now_secs));
                 } else if mode == 0o1777 {
                     existing.mode = 0o1777;
@@ -2020,6 +2213,7 @@ fn assemble_lxd_tarball_with_limit(
     };
     if entries.get(&resolv_key).map(|e| e.is_symlink()).unwrap_or(false) {
         entries.remove(&resolv_key);
+        symlinks.remove(&resolv_key);
     }
 
     let spec = OciInitSpecFile {
@@ -2057,7 +2251,7 @@ fn assemble_lxd_tarball_with_limit(
         format!("{sbin_dir}/init")
     };
     if entries.get(&init_key).map(|e| e.is_dir()).unwrap_or(false) {
-        remove_virtual_subtree(&mut entries, &init_key);
+        remove_virtual_subtree(&mut entries, &mut symlinks, &init_key);
     }
     entries.insert(
         init_key,
@@ -2083,7 +2277,7 @@ fn assemble_lxd_tarball_with_limit(
 
     let tar_path = work_dir.join("lxd-image.tar");
     let out_file = File::create(&tar_path).map_err(|e| format!("oci_tar_create_failed: {e}"))?;
-    let mut writer = io::BufWriter::with_capacity(64 * 1024, out_file);
+    let mut writer = io::BufWriter::with_capacity(256 * 1024, out_file);
     let mut write_budget = max_uncompressed_bytes;
 
     write_raw_tar_entry(
@@ -2124,11 +2318,13 @@ fn assemble_lxd_tarball_with_limit(
         &mut write_budget,
     )?;
 
+    #[cfg_attr(unix, allow(unused_mut))]
     let mut layer_files: Vec<File> = Vec::with_capacity(unpacked_paths.len());
     for path in &unpacked_paths {
         layer_files.push(File::open(path).map_err(|e| format!("oci_layer_reopen_failed: {e}"))?);
     }
-    let mut copy_buf = vec![0u8; 64 * 1024];
+    let mut copy_buf = vec![0u8; 256 * 1024];
+    let mut tar_path_buf = String::with_capacity(128);
 
     let mut emit_entry = |rel_path: &str,
                           entry: &VirtualEntry,
@@ -2136,11 +2332,12 @@ fn assemble_lxd_tarball_with_limit(
                           emit_linkname: &str,
                           emit_payload: &VirtualPayload|
      -> Result<(), String> {
-        let tar_entry_path = if emit_type == b'5' {
-            format!("rootfs/{rel_path}/")
-        } else {
-            format!("rootfs/{rel_path}")
-        };
+        tar_path_buf.clear();
+        tar_path_buf.push_str("rootfs/");
+        tar_path_buf.push_str(rel_path);
+        if emit_type == b'5' {
+            tar_path_buf.push('/');
+        }
         let size = match emit_payload {
             VirtualPayload::None => 0,
             VirtualPayload::LayerFile { size, .. } => *size,
@@ -2148,7 +2345,7 @@ fn assemble_lxd_tarball_with_limit(
         };
         write_raw_tar_entry(
             &mut writer,
-            &tar_entry_path,
+            &tar_path_buf,
             emit_type,
             entry.mode,
             entry.uid,
@@ -2181,18 +2378,38 @@ fn assemble_lxd_tarball_with_limit(
                     return Err("oci_image_exceeds_max_uncompressed_size".to_string());
                 }
                 write_budget -= *size;
-                let src = &mut layer_files[*layer_idx];
-                src.seek(SeekFrom::Start(*offset))
-                    .map_err(|e| format!("oci_layer_seek_failed: {e}"))?;
-                let mut left = *size;
-                while left > 0 {
-                    let want = (left as usize).min(copy_buf.len());
-                    src.read_exact(&mut copy_buf[..want])
-                        .map_err(|e| format!("oci_layer_copy_read_failed: {e}"))?;
-                    writer
-                        .write_all(&copy_buf[..want])
-                        .map_err(|e| format!("oci_layer_copy_write_failed: {e}"))?;
-                    left -= want as u64;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::FileExt;
+                    let src = &layer_files[*layer_idx];
+                    let mut cur_off = *offset;
+                    let mut left = *size;
+                    while left > 0 {
+                        let want = (left as usize).min(copy_buf.len());
+                        src.read_exact_at(&mut copy_buf[..want], cur_off)
+                            .map_err(|e| format!("oci_layer_copy_read_failed: {e}"))?;
+                        writer
+                            .write_all(&copy_buf[..want])
+                            .map_err(|e| format!("oci_layer_copy_write_failed: {e}"))?;
+                        cur_off += want as u64;
+                        left -= want as u64;
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let src = &mut layer_files[*layer_idx];
+                    src.seek(SeekFrom::Start(*offset))
+                        .map_err(|e| format!("oci_layer_seek_failed: {e}"))?;
+                    let mut left = *size;
+                    while left > 0 {
+                        let want = (left as usize).min(copy_buf.len());
+                        src.read_exact(&mut copy_buf[..want])
+                            .map_err(|e| format!("oci_layer_copy_read_failed: {e}"))?;
+                        writer
+                            .write_all(&copy_buf[..want])
+                            .map_err(|e| format!("oci_layer_copy_write_failed: {e}"))?;
+                        left -= want as u64;
+                    }
                 }
                 write_tar_padding(&mut writer, *size, &mut write_budget)
             }
@@ -2271,7 +2488,7 @@ pub async fn ensure_oci_image_imported(
     config: &OciImportConfig,
     locks: &OciImportLocks,
 ) -> Result<(String, OciFingerprintPin), String> {
-    let client = LxdUnixClient::new(socket_path.to_path_buf());
+    let client = locks.lxd_client(socket_path);
     ensure_oci_image_imported_with_client(&client, project, server, alias_ref, config, locks).await
 }
 
@@ -2291,9 +2508,10 @@ pub(crate) async fn ensure_oci_image_imported_with_client(
             .await
             .map_err(|e| format!("oci_init_read_join_failed: {e}"))??;
     let auth = config.registry_auth_header.as_deref();
+    let reg_pool = Arc::new(RegistryHttpPool::new(parsed.host_port.clone()));
 
     let (manifest_digest_hex, manifest_doc) =
-        fetch_resolved_manifest(&parsed.host_port, &parsed.repo, &parsed.reference, auth).await?;
+        fetch_resolved_manifest(&reg_pool, &parsed.repo, &parsed.reference, auth).await?;
     let lxd_alias = compute_oci_cache_alias(&manifest_digest_hex, &init_sha);
 
     let gc_rwlock = locks.gc_rwlock();
@@ -2310,6 +2528,7 @@ pub(crate) async fn ensure_oci_image_imported_with_client(
     let res = ensure_oci_image_imported_locked(
         client,
         project,
+        &reg_pool,
         &parsed,
         &lxd_alias,
         manifest_doc,
@@ -2328,6 +2547,7 @@ pub(crate) async fn ensure_oci_image_imported_with_client(
 async fn ensure_oci_image_imported_locked(
     client: &LxdUnixClient,
     project: &str,
+    reg_pool: &Arc<RegistryHttpPool>,
     parsed: &ParsedOciRef,
     lxd_alias: &str,
     manifest_doc: OciManifestOrIndex,
@@ -2360,7 +2580,7 @@ async fn ensure_oci_image_imported_locked(
     }
 
     let cfg_path = format!("/v2/{}/blobs/{}", parsed.repo, cfg_desc.digest);
-    let (cfg_status, _, cfg_bytes) = registry_get_bytes(&parsed.host_port, &cfg_path, None, auth).await?;
+    let (cfg_status, _, cfg_bytes) = registry_get_bytes(reg_pool, &cfg_path, None, auth).await?;
     if !cfg_status.is_success() {
         return Err(format!("oci_config_http_{}", cfg_status.as_u16()));
     }
@@ -2391,42 +2611,42 @@ async fn ensure_oci_image_imported_locked(
     let cleanup = AsyncDirCleanup::new(work_dir.clone());
 
     let remaining_budget = Arc::new(AtomicU64::new(MAX_TOTAL_LAYER_BYTES));
-    let mut layer_paths = vec![PathBuf::new(); layer_specs.len()];
     let dl_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_LAYER_DOWNLOADS));
-    let mut join_set: JoinSet<Result<(usize, PathBuf), String>> = JoinSet::new();
+    let mut layer_paths = Vec::with_capacity(layer_specs.len());
+    let mut dl_set: JoinSet<Result<(), String>> = JoinSet::new();
     for (idx, (digest, expected_hex)) in layer_specs.into_iter().enumerate() {
-        let permit = Arc::clone(&dl_sem)
-            .acquire_owned()
-            .await
-            .map_err(|_| "oci_download_semaphore_closed".to_string())?;
-        let host_port = parsed.host_port.clone();
         let blob_path = format!("/v2/{}/blobs/{digest}", parsed.repo);
         let dest = work_dir.join(format!("layer-{idx}.blob"));
+        layer_paths.push(dest.clone());
+        let sem = Arc::clone(&dl_sem);
+        let pool = Arc::clone(reg_pool);
         let budget = Arc::clone(&remaining_budget);
         let auth_owned = config.registry_auth_header.clone();
-        join_set.spawn(async move {
-            let _permit = permit;
-            registry_download_blob(
-                &host_port,
+        dl_set.spawn(async move {
+            let _permit = sem
+                .acquire()
+                .await
+                .map_err(|_| "oci_download_semaphore_closed".to_string())?;
+            registry_download_blob_verified(
+                &pool,
                 &blob_path,
-                &dest,
                 &expected_hex,
+                &dest,
                 &budget,
                 auth_owned.as_deref(),
             )
-            .await?;
-            Ok((idx, dest))
+            .await
         });
     }
-    while let Some(joined) = join_set.join_next().await {
+    while let Some(joined) = dl_set.join_next().await {
         match joined {
-            Ok(Ok((idx, dest))) => layer_paths[idx] = dest,
+            Ok(Ok(())) => {}
             Ok(Err(err)) => {
-                join_set.abort_all();
+                dl_set.abort_all();
                 return Err(err);
             }
             Err(err) => {
-                join_set.abort_all();
+                dl_set.abort_all();
                 return Err(format!("oci_download_join_failed: {err}"));
             }
         }
@@ -2445,16 +2665,15 @@ async fn ensure_oci_image_imported_locked(
     .await
     .map_err(|e| format!("oci_assemble_join_failed: {e}"))??;
 
-    // WHY: Upload tarball outside gc_rwlock so slow LXD imports never stall GC sweeps or cache lookups; unaliased images are invisible to GC.
-    let fp = lxd_upload_image_tar(client, project, &tar_path).await?;
-    let (fingerprint, pin) = {
+    let (fp, pin) = {
         let _gc_read = gc_rwlock.read().await;
+        let fp = lxd_upload_image_tar(client, project, &tar_path).await?;
         let pin = locks.pin_fingerprint(&fp);
         lxd_register_alias(client, project, lxd_alias, &fp).await?;
         (fp, pin)
     };
     cleanup.remove_now().await;
-    Ok((fingerprint, pin))
+    Ok((fp, pin))
 }
 
 #[cfg(not(unix))]
@@ -2482,14 +2701,14 @@ pub(crate) async fn ensure_oci_image_imported_with_client(
 }
 
 async fn fetch_resolved_manifest(
-    host_port: &str,
+    pool: &RegistryHttpPool,
     repo: &str,
     reference: &str,
     auth_header: Option<&str>,
 ) -> Result<(String, OciManifestOrIndex), String> {
     let path = format!("/v2/{repo}/manifests/{reference}");
     let (status, header_digest, bytes) =
-        registry_get_bytes(host_port, &path, Some(MANIFEST_ACCEPT), auth_header).await?;
+        registry_get_bytes(pool, &path, Some(MANIFEST_ACCEPT), auth_header).await?;
     if !status.is_success() {
         return Err(format!("oci_manifest_http_{}: {path}", status.as_u16()));
     }
@@ -2539,7 +2758,7 @@ async fn fetch_resolved_manifest(
         let chosen_hex = validate_digest(&chosen.digest)?.to_ascii_lowercase();
         let child_path = format!("/v2/{repo}/manifests/{}", chosen.digest);
         let (c_status, c_header, c_bytes) =
-            registry_get_bytes(host_port, &child_path, Some(MANIFEST_ACCEPT), auth_header).await?;
+            registry_get_bytes(pool, &child_path, Some(MANIFEST_ACCEPT), auth_header).await?;
         if !c_status.is_success() {
             return Err(format!("oci_child_manifest_http_{}: {child_path}", c_status.as_u16()));
         }

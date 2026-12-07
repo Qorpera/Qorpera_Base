@@ -404,7 +404,6 @@ fn serve_ready(mut conn: PeerConn, heard: &(dyn Fn(Heard) + Send + Sync)) -> Opt
 		} else {
 			false
 		};
-
 		let mut pos = 0usize;
 		while let Some(rel) = memchr::memchr(b'\n', &conn.buf[pos..]) {
 			if rel > LINE_MAX {
@@ -633,20 +632,46 @@ impl Teller {
 					Err(e) => fail(&name, e),
 				}
 			}
-			for mut told in sent {
-				match answers(&mut told.stream, first, window.len(), deadline) {
-					Ok(()) => {
-						{
-							let mut idle = self.idle.lock().unwrap();
-							let pool = idle.entry(told.name.clone()).or_default();
-							if pool.len() < MAX_IDLE_PER_PEER {
-								pool.push(told.stream);
+			if sent.len() <= 1 {
+				for mut told in sent {
+					match answers(&mut told.stream, first, window.len(), deadline) {
+						Ok(()) => {
+							{
+								let mut idle = self.idle.lock().unwrap();
+								let pool = idle.entry(told.name.clone()).or_default();
+								if pool.len() < MAX_IDLE_PER_PEER {
+									pool.push(told.stream);
+								}
 							}
+							programs.push(told.name);
 						}
-						programs.push(told.name);
+						Err(_) if self.gone(&told.name) => {}
+						Err(e) => fail(&told.name, e),
 					}
-					Err(_) if self.gone(&told.name) => {}
-					Err(e) => fail(&told.name, e),
+				}
+			} else {
+				let results = answers_all(&mut sent, first, window.len(), deadline);
+				let mut idle_guard = self.idle.lock().unwrap();
+				let mut check_gone = Vec::new();
+				for (told, (res, reusable)) in sent.into_iter().zip(results) {
+					match res {
+						Ok(()) => {
+							if reusable {
+								let pool = idle_guard.entry(told.name.clone()).or_default();
+								if pool.len() < MAX_IDLE_PER_PEER {
+									pool.push(told.stream);
+								}
+							}
+							programs.push(told.name);
+						}
+						Err(e) => check_gone.push((told.name, e)),
+					}
+				}
+				drop(idle_guard);
+				for (name, e) in check_gone {
+					if !self.gone(&name) {
+						fail(&name, e);
+					}
 				}
 			}
 		}
@@ -701,7 +726,7 @@ impl Teller {
 		}
 		let path = self.dir.join(name);
 		let mut stream = match connect(&path, self.wait) {
-			Ok(s) => BufReader::new(s),
+			Ok(s) => BufReader::with_capacity(512, s),
 			Err(e) if e.raw_os_error() == Some(libc::ECONNREFUSED) => {
 				let _ = fs::remove_file(&path);
 				return Ok(None);
@@ -735,20 +760,191 @@ fn write(stream: &mut UnixStream, text: &[u8], deadline: Instant) -> io::Result<
 	stream.write_all(text).map_err(timed)
 }
 
+fn parse_ack_seq(raw: &[u8]) -> Option<u64> {
+	let trimmed = raw.strip_suffix(b"\r").unwrap_or(raw);
+	if let Some(rest) = trimmed.strip_prefix(b"{\"seq\":").and_then(|s| s.strip_suffix(b"}")) {
+		if !rest.is_empty() && rest.iter().all(|b| b.is_ascii_digit()) {
+			return std::str::from_utf8(rest).ok().and_then(|s| s.parse::<u64>().ok());
+		}
+	}
+	serde_json::from_slice::<Ack>(trimmed).ok().map(|a| a.seq)
+}
 fn answers(stream: &mut BufReader<UnixStream>, first: u64, count: usize, deadline: Instant) -> io::Result<()> {
-	let mut line = String::new();
+	let mut line = Vec::with_capacity(32);
 	for i in 0..count as u64 {
 		stream.get_ref().set_read_timeout(Some(left(deadline)?))?;
 		line.clear();
-		if stream.by_ref().take(64).read_line(&mut line).map_err(timed)? == 0 {
+		if stream.by_ref().take(64).read_until(b'\n', &mut line).map_err(timed)? == 0 {
 			return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "closed before its answer"));
 		}
-		match serde_json::from_str::<Ack>(line.trim_end()) {
-			Ok(Ack { seq }) if seq == first + i => {}
-			_ => return Err(io::Error::new(io::ErrorKind::InvalidData, format!("answered {:?}", line.trim_end()))),
+		let content = line.strip_suffix(b"\n").unwrap_or(&line);
+		match parse_ack_seq(content) {
+			Some(seq) if seq == first + i => {}
+			_ => {
+				return Err(io::Error::new(
+					io::ErrorKind::InvalidData,
+					format!("answered {:?}", String::from_utf8_lossy(content)),
+				));
+			}
 		}
 	}
 	Ok(())
+}
+
+struct PeerRecvState {
+	buf: Vec<u8>,
+	pos: usize,
+	seen: u64,
+	done: Option<io::Result<()>>,
+}
+
+impl PeerRecvState {
+	fn consume_acks(&mut self, first: u64, count: usize) {
+		while self.done.is_none() && self.seen < count as u64 {
+			let avail = &self.buf[self.pos..];
+			let scan_len = avail.len().min(64);
+			if let Some(nl) = memchr::memchr(b'\n', &avail[..scan_len]) {
+				let content = &avail[..nl];
+				match parse_ack_seq(content) {
+					Some(seq) if seq == first + self.seen => {
+						self.pos += nl + 1;
+						self.seen += 1;
+					}
+					_ => {
+						self.done = Some(Err(io::Error::new(
+							io::ErrorKind::InvalidData,
+							format!("answered {:?}", String::from_utf8_lossy(content)),
+						)));
+						return;
+					}
+				}
+			} else if avail.len() >= 64 {
+				self.done = Some(Err(io::Error::new(
+					io::ErrorKind::InvalidData,
+					format!("answered {:?}", String::from_utf8_lossy(&avail[..64])),
+				)));
+				return;
+			} else {
+				break;
+			}
+		}
+		if self.done.is_none() && self.seen == count as u64 {
+			self.done = Some(Ok(()));
+		}
+		if self.pos > 0 && (self.pos == self.buf.len() || self.pos >= 512) {
+			self.buf.drain(..self.pos);
+			self.pos = 0;
+		}
+	}
+}
+
+fn answers_all(
+	sent: &mut [Telling],
+	first: u64,
+	count: usize,
+	deadline: Instant,
+) -> Vec<(io::Result<()>, bool)> {
+	let mut states: Vec<PeerRecvState> = sent
+		.iter_mut()
+		.map(|told| {
+			let buffered = told.stream.buffer().to_vec();
+			let blen = buffered.len();
+			if blen > 0 {
+				told.stream.consume(blen);
+			}
+			let mut st = PeerRecvState { buf: buffered, pos: 0, seen: 0, done: None };
+			st.consume_acks(first, count);
+			st
+		})
+		.collect();
+
+	let mut pfds = Vec::with_capacity(sent.len());
+	let mut idx_map = Vec::with_capacity(sent.len());
+	let mut tmp = [0u8; 4096];
+
+	loop {
+		pfds.clear();
+		idx_map.clear();
+		for (idx, st) in states.iter().enumerate() {
+			if st.done.is_none() {
+				pfds.push(libc::pollfd {
+					fd: sent[idx].stream.get_ref().as_raw_fd(),
+					events: libc::POLLIN,
+					revents: 0,
+				});
+				idx_map.push(idx);
+			}
+		}
+		if pfds.is_empty() {
+			break;
+		}
+		let rem = match deadline.checked_duration_since(Instant::now()) {
+			Some(d) if !d.is_zero() => d,
+			_ => {
+				for &idx in &idx_map {
+					states[idx].done = Some(Err(io::Error::new(io::ErrorKind::TimedOut, "no answer in time")));
+				}
+				break;
+			}
+		};
+		let timeout_ms = rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+		let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
+		if rc < 0 {
+			let err = io::Error::last_os_error();
+			if err.kind() == io::ErrorKind::Interrupted {
+				continue;
+			}
+			for &idx in &idx_map {
+				states[idx].done = Some(Err(io::Error::from_raw_os_error(err.raw_os_error().unwrap_or(libc::EIO))));
+			}
+			break;
+		}
+		if rc == 0 {
+			continue;
+		}
+		for (pfd, &idx) in pfds.iter().zip(idx_map.iter()) {
+			if pfd.revents == 0 {
+				continue;
+			}
+			let st = &mut states[idx];
+			loop {
+				let n = unsafe {
+					libc::recv(pfd.fd, tmp.as_mut_ptr().cast(), tmp.len(), libc::MSG_DONTWAIT)
+				};
+				if n > 0 {
+					st.buf.extend_from_slice(&tmp[..n as usize]);
+					st.consume_acks(first, count);
+					if st.done.is_some() {
+						break;
+					}
+				} else if n == 0 {
+					st.done = Some(Err(io::Error::new(
+						io::ErrorKind::UnexpectedEof,
+						"closed before its answer",
+					)));
+					break;
+				} else {
+					let err = io::Error::last_os_error();
+					match err.kind() {
+						io::ErrorKind::WouldBlock => break,
+						io::ErrorKind::Interrupted => continue,
+						_ => {
+							st.done = Some(Err(err));
+							break;
+						}
+					}
+				}
+			}
+		}
+	}
+
+	states
+		.into_iter()
+		.map(|st| {
+			let reusable = st.pos == st.buf.len();
+			(st.done.unwrap_or_else(|| Err(io::Error::new(io::ErrorKind::TimedOut, "no answer in time"))), reusable)
+		})
+		.collect()
 }
 
 fn left(deadline: Instant) -> io::Result<Duration> {
@@ -964,5 +1160,62 @@ mod tests {
 		assert_eq!(heard_b.lock().unwrap().len(), 16 * 32);
 		let pooled = teller.idle.lock().unwrap().get(b.name()).map_or(0, Vec::len);
 		assert!(pooled <= MAX_IDLE_PER_PEER, "pooled {pooled} > {MAX_IDLE_PER_PEER}");
+	}
+
+	#[test]
+	fn answers_all_times_out_stalled_peer_while_delivering_to_healthy_peer() {
+		let dir = programs();
+		let (healthy, heard_healthy) = listening(&dir);
+		let _stalled = UnixListener::bind(dir.join("9.57a11ed0")).unwrap();
+		let teller = Teller::waiting(&dir, "a", Duration::from_millis(250)).unwrap();
+		let started = Instant::now();
+		let err = teller.tell(&[Change::ino(A)]).unwrap_err();
+		assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+		assert!(started.elapsed() < Duration::from_secs(3));
+		assert_eq!(*heard_healthy.lock().unwrap(), vec![Heard::Change(Change::ino(A))]);
+		let idle = teller.idle.lock().unwrap();
+		assert_eq!(idle.get(healthy.name()).map(Vec::len), Some(1));
+		assert!(!idle.contains_key("9.57a11ed0"));
+	}
+
+	#[test]
+	fn answers_all_drops_connection_with_trailing_bytes_and_reconnects() {
+		let dir = programs();
+		let (healthy, heard_healthy) = listening(&dir);
+		let extra_name = "8.e77ab7e5";
+		let extra_sock = UnixListener::bind(dir.join(extra_name)).unwrap();
+		let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+		let accepts_srv = Arc::clone(&accepts);
+		let handle = std::thread::spawn(move || {
+			for _ in 0..2 {
+				let (mut stream, _) = extra_sock.accept().unwrap();
+				accepts_srv.fetch_add(1, Ordering::SeqCst);
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut line = String::new();
+				reader.read_line(&mut line).unwrap();
+				let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+				let seq = v["seq"].as_u64().unwrap();
+				stream
+					.write_all(format!("{{\"seq\":{seq}}}\nextra-trailing-bytes").as_bytes())
+					.unwrap();
+				stream.flush().unwrap();
+				let mut drain = [0u8; 16];
+				let _ = stream.read(&mut drain);
+			}
+		});
+		let teller = Teller::waiting(&dir, "a", Duration::from_secs(2)).unwrap();
+		teller.tell(&[Change::ino(A)]).unwrap();
+		{
+			let idle = teller.idle.lock().unwrap();
+			assert_eq!(idle.get(healthy.name()).map(Vec::len), Some(1));
+			assert!(!idle.contains_key(extra_name));
+		}
+		teller.tell(&[Change::ino(B)]).unwrap();
+		handle.join().unwrap();
+		assert_eq!(accepts.load(Ordering::SeqCst), 2);
+		assert_eq!(
+			*heard_healthy.lock().unwrap(),
+			vec![Heard::Change(Change::ino(A)), Heard::Change(Change::ino(B))]
+		);
 	}
 }

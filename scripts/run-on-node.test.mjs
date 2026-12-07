@@ -15,7 +15,7 @@ import {
 	utimesSync,
 	writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import { join, relative } from "node:path";
 import test from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -81,6 +81,7 @@ import {
 	quickMemoryLine,
 	RUNNERS,
 	rankMachines,
+	resolveGatewaySettings,
 	roomyScript,
 	runCommandLine,
 	runOrder,
@@ -96,6 +97,8 @@ import {
 	shellQuote,
 	slotsTaken,
 	suiteCommand,
+	TMP_IDLE_HOURS,
+	tmpTidyLine,
 	treeDigest,
 	WIDE_SLOTS,
 	wholeBlocks,
@@ -1314,6 +1317,9 @@ test(
 			await exited;
 		};
 		const free = (file) => spawnSync("flock", ["--nonblock", file, "true"]).status === 0;
+		// WHY: a live session's grow locks each free slot for the instant of its probe, every turn, so a free slot can be
+		// found locked just then. A slot it took stays locked however long this waits.
+		const freeBetweenProbes = (file) => spawnSync("flock", ["--timeout", "5", file, "true"]).status === 0;
 		const until = async (what, check) => {
 			for (const end = Date.now() + 15_000; !check(); await sleep(25)) if (Date.now() > end) assert.fail(`timed out waiting for ${what}`);
 		};
@@ -1381,12 +1387,12 @@ test(
 			// A run waits in the queue: slots 3 and 2 free, and it takes neither, saying so once.
 			const owner = join(queue, "1760650000000000000-2");
 			await hold(owner);
+			await until("the wait", () => second.out.includes(waits));
 			await release(slot(3));
 			await release(slot(2));
-			await until("the wait", () => second.out.includes(waits));
 			await sleep(350);
 			assert.doesNotMatch(second.out, /too/);
-			assert.deepEqual([free(slot(3)), free(slot(2))], [true, true]);
+			assert.deepEqual([freeBetweenProbes(slot(3)), freeBetweenProbes(slot(2))], [true, true]);
 			// A ticket nobody holds is a run that died, not one that waits: once the live one has gone, it takes slot 3, and
 			// leaves slot 2, the last free one, for the next run that comes, saying so once.
 			writeFileSync(join(queue, "1760640000000000000-3"), "");
@@ -1395,7 +1401,7 @@ test(
 			await until("the last free slot", () => second.out.includes(last));
 			await sleep(350);
 			assert.equal(second.out, `started\n${waits}== run-on-node: slot 3 too: 2 slots, 4 cores\n${last}`);
-			assert.deepEqual([free(slot(2)), budget()], [true, "4"]);
+			assert.deepEqual([freeBetweenProbes(slot(2)), budget()], [true, "4"]);
 			await end(second);
 			// A --front run's growing ticket, a quick run's and a copy under way each count as a run that waits; a copy's marker
 			// older than 10 minutes does not. Slots 2 and 3 free: once none waits, it takes slot 3.
@@ -1443,7 +1449,7 @@ test(
 			await until("slot 3 and the last free slot", () => sixth.out.includes(last));
 			// Its first turn may come before the session's own line.
 			assert.equal(sixth.out.replace("started\n", ""), `== run-on-node: slot 3 too: 2 slots, 4 cores\n${last}`);
-			assert.deepEqual([free(slot(2)), budget()], [true, "4"]);
+			assert.deepEqual([freeBetweenProbes(slot(2)), budget()], [true, "4"]);
 			await end(sixth);
 			// While a run waits, it gives its extra slots back, the last taken first: one slot's cores less at once, so its steps
 			// start nothing past them, and the slot on a later turn, once its running steps fit in the slots it keeps.
@@ -1501,7 +1507,7 @@ test(
 			answer(500, 1);
 			await until("slot 4 back", () => seventh.out.includes("== run-on-node: slot 4 back for a run that waits: 1 slot, 2 cores\n"));
 			assert.match(seventh.out, /== run-on-node: slot 3 back for a run that waits: 2 slots, 4 cores\n[^]*== run-on-node: slot 4 back/);
-			assert.deepEqual([budget(), free(slot(3)), free(slot(4))], ["2", true, true]);
+			assert.deepEqual([budget(), freeBetweenProbes(slot(3)), freeBetweenProbes(slot(4))], ["2", true, true]);
 			// Two steps that need more than one slot gives are not one alone: from three slots, none goes back.
 			await end(seventh);
 			assert.deepEqual([free(slot(3)), free(slot(4)), existsSync(cores)], [true, true, false]);
@@ -2069,7 +2075,7 @@ test("untracked files that look like secrets are named", () => {
 test("cleanup prunes runs by the UTC time in their name, never by mtime", () => {
 	const script = pruneScript()
 		.split("\n")
-		.filter((line) => line !== laneTidyLine())
+		.filter((line) => line !== laneTidyLine() && line !== tmpTidyLine())
 		.join("\n");
 	assert.match(script, /date -u -d '-1 day' \+%Y%m%dT%H%M%S/);
 	assert.match(script, /\$\{n%%-\*\}" < "\$cutoff"/);
@@ -2313,6 +2319,62 @@ test("a stale lane goes; a kept, linked, fresh or unreadable one stays", { skip:
 	}
 });
 
+test("cleanup removes what runner users left in /tmp once nothing in it changed for a day", () => {
+	assert.equal(TMP_IDLE_HOURS, 24);
+	const line = tmpTidyLine();
+	assert.ok(pruneScript().split("\n").includes(line));
+	assert.match(line, /^if \[ -z "\$\(find \/home\/tester\/\.tmp-tidy -mmin -60 2>\/dev\/null\)" \]; then touch \/home\/tester\/\.tmp-tidy; /);
+	assert.match(line, /sudo -n find \/tmp -mindepth 1 -maxdepth 1 \\\( -type f -o -type d \\\) ! -mmin -1440 ! -cmin -1440 -printf '%u %p\\0' 2>\/dev\/null \| while /);
+	assert.match(line, /case " ci01 ci02 [ci0-9 ]+ ci16 " in \*" \$\{e%% \*\} "\*\) ;; \*\) continue ;; esac; p=\$\{e#\* \};/);
+	assert.match(line, /recent=\$\(sudo -n find "\$p" \\\( -mmin -1440 -o -cmin -1440 \\\) -print -quit 2>\/dev\/null\) \|\| continue;/);
+	assert.match(line, /\[ -z "\$recent" \] && sudo -n rm -rf -- "\$p"; done; fi$/);
+	assert.equal(spawnSync("bash", ["-n", "-c", line]).status, 0);
+});
+
+test("a runner's stale temp file or folder goes; a fresh one, another owner's, a pipe and one that cannot be read stay", { skip: gnuFind ? false : "no GNU find here; the test machines have it" }, () => {
+	const root = mkdtempSync(join(tmpdir(), "run-on-node-tmp-"));
+	try {
+		const tmp = join(root, "tmp");
+		mkdirSync(join(tmp, "left by a run", "client"), { recursive: true });
+		writeFileSync(join(tmp, "left by a run", "client", "cache.bin"), "x");
+		writeFileSync(join(tmp, "left.log"), "x");
+		writeFileSync(join(root, "precious"), "x");
+		const stamp = join(root, "stamp");
+		const me = userInfo().username;
+		const tidy = (options) => {
+			rmSync(stamp, { force: true });
+			const line = tmpTidyLine({ tmp, owners: [`${me}-other`, me], sudo: "", stamp, ...options });
+			const result = spawnSync("bash", ["-c", line], { encoding: "utf8" });
+			assert.equal(result.stderr, "");
+		};
+		tidy({ idleMinutes: 60 });
+		assert.deepEqual(readdirSync(tmp).sort(), ["left by a run", "left.log"]);
+		tidy({ idleMinutes: 0, owners: [`${me}-other`, `other-${me}`] });
+		assert.deepEqual(readdirSync(tmp).sort(), ["left by a run", "left.log"]);
+		tidy({ idleMinutes: 0, sudo: "/nonexistent/sudo " });
+		assert.deepEqual(readdirSync(tmp).sort(), ["left by a run", "left.log"]);
+		assert.equal(spawnSync("mkfifo", [join(tmp, "pipe")]).status, 0);
+		mkdirSync(join(tmp, "locked", "inner"), { recursive: true });
+		chmodSync(join(tmp, "locked", "inner"), 0o000);
+		const kept = process.getuid() === 0 ? ["pipe"] : ["locked", "pipe"];
+		tidy({ idleMinutes: 0 });
+		assert.deepEqual(readdirSync(tmp).sort(), kept);
+		assert.deepEqual(readdirSync(root).sort(), ["precious", "stamp", "tmp"]);
+		rmSync(join(tmp, "pipe"));
+		if (kept.includes("locked")) {
+			chmodSync(join(tmp, "locked", "inner"), 0o755);
+			tidy({ idleMinutes: 0 });
+			assert.deepEqual(readdirSync(tmp), []);
+		}
+		writeFileSync(join(tmp, "new.log"), "x");
+		spawnSync("bash", ["-c", tmpTidyLine({ tmp, owners: [me], idleMinutes: 0, sudo: "", stamp })]);
+		assert.deepEqual(readdirSync(tmp), ["new.log"]);
+	} finally {
+		if (existsSync(join(root, "tmp", "locked", "inner"))) chmodSync(join(root, "tmp", "locked", "inner"), 0o755);
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
 test("a machine short of disk ranks after every machine with room, in every lane, and the probe line says so", () => {
 	assert.equal(LOW_DISK_MIB, 15 * 1024);
 	const idle = (name) => ({ name, busy: 0, waiting: 0, quickBusy: 0, quickWaiting: 0, arriving: 0, frontWaiting: 0, closed: false, setUp: true, cpus: 10, load: 0.1 });
@@ -2468,4 +2530,49 @@ test("auto-wake only wakes caretaker-slept VMs with matching jump-host marker an
 	assert.equal(spawnSync("bash", ["-n", "-c", clearScript]).status, 0);
 	assert.match(closeScript, /noclobber/);
 	assert.match(clearScript, new RegExp(CARETAKER_CLOSE_REASON));
+});
+
+test("gateway flags and environment resolution control ops-gateway dispatch", () => {
+	const explicit = parseArgs(["--gateway", "https://ops.qorpera.com/", "hosted-db", "--", "--only", "810"]);
+	assert.equal(explicit.gateway, "https://ops.qorpera.com");
+	assert.equal(explicit.noGateway, false);
+	assert.deepEqual(explicit.extraArgs, ["--only", "810"]);
+	assert.deepEqual(resolveGatewaySettings(explicit, { QORPERA_OPS_GATEWAY_TOKEN: "tok" }), {
+		url: "https://ops.qorpera.com",
+		token: "tok",
+	});
+
+	const disabled = parseArgs(["--no-gateway", "changed"]);
+	assert.equal(disabled.noGateway, true);
+	assert.equal(
+		resolveGatewaySettings(disabled, {
+			QORPERA_OPS_GATEWAY_URL: "https://ops.qorpera.com",
+			QORPERA_OPS_GATEWAY_TOKEN: "tok",
+		}),
+		null,
+	);
+
+	const fromEnv = parseArgs(["changed"]);
+	assert.deepEqual(
+		resolveGatewaySettings(fromEnv, {
+			OPS_GATEWAY_URL: "https://ops.qorpera.com",
+			OPS_GATEWAY_TOKEN: "tok1",
+		}),
+		{ url: "https://ops.qorpera.com", token: "tok1" },
+	);
+	assert.deepEqual(
+		resolveGatewaySettings(fromEnv, {
+			QORPERA_OPS_GATEWAY_URL: "https://ops.qorpera.com",
+			QORPERA_OPS_GATEWAY_TOKEN: "tok2",
+		}),
+		{ url: "https://ops.qorpera.com", token: "tok2" },
+	);
+	assert.equal(resolveGatewaySettings(fromEnv, {}), null);
+	assert.throws(() => parseArgs(["--gateway", "ftp://bad.example", "changed"]), /Invalid --gateway/);
+	assert.throws(() => parseArgs(["--gateway", "http://ops.qorpera.com", "changed"]), /https required/);
+	assert.equal(parseArgs(["--gateway", "http://127.0.0.1:8890", "changed"]).gateway, "http://127.0.0.1:8890");
+	assert.throws(
+		() => resolveGatewaySettings(fromEnv, { OPS_GATEWAY_URL: "http://ops.qorpera.com", OPS_GATEWAY_TOKEN: "tok" }),
+		/https required/,
+	);
 });

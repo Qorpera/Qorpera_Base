@@ -131,8 +131,10 @@ export async function readReleaseKeys({ folder, legacy, owner = 0 }) {
 		need(folderInfo.isDirectory() && ownedSafely(folderInfo, owner), "RELEASE_KEYS_FOLDER");
 		const names = (await readdir(folder)).sort();
 		need(names.length <= MAX_RELEASE_KEYS, "RELEASE_KEYS_COUNT");
-		for (const name of names) {
-			const info = await lstat(join(folder, name));
+		const stats = await Promise.all(names.map((name) => lstat(join(folder, name))));
+		for (let i = 0; i < names.length; i++) {
+			const name = names[i];
+			const info = stats[i];
 			need(info.isFile(), `RELEASE_KEYS_ENTRY ${name}`);
 			need(ownedSafely(info, owner) && info.size <= MAX_RELEASE_KEY_BYTES, `RELEASE_KEYS_FILE ${name}`);
 			need(RELEASE_KEY_NAME.test(name), `RELEASE_KEYS_NAME ${name}`);
@@ -148,10 +150,17 @@ export async function readReleaseKeys({ folder, legacy, owner = 0 }) {
 		files.push({ path: legacy, info: legacyInfo, label: "legacy" });
 	}
 	const keys = new Map();
-	for (const { path, info, label } of files) {
-		const key = await readReleaseKey(path, info, owner, label);
-		const id = sha256(key.export({ type: "spki", format: "der" })).slice(0, 16);
-		need(label === "legacy" || label === `${id}.pem`, `RELEASE_KEYS_NAME ${label}`);
+	const settled = await Promise.allSettled(
+		files.map(async ({ path, info, label }) => {
+			const key = await readReleaseKey(path, info, owner, label);
+			const id = sha256(key.export({ type: "spki", format: "der" })).slice(0, 16);
+			need(label === "legacy" || label === `${id}.pem`, `RELEASE_KEYS_NAME ${label}`);
+			return [id, key];
+		}),
+	);
+	for (const outcome of settled) {
+		if (outcome.status === "rejected") throw outcome.reason;
+		const [id, key] = outcome.value;
 		keys.set(id, key);
 	}
 	need(keys.size <= MAX_RELEASE_KEYS, "RELEASE_KEYS_COUNT");
@@ -260,9 +269,36 @@ async function copyAndHashBoundedRegularFile(sourcePath, destinationPath, expect
 	}
 }
 
+async function runBoundedReleaseFiles(items, workerCount, work) {
+	const errors = new Array(items.length);
+	let next = 0;
+	const workers = Math.min(workerCount, items.length);
+	await Promise.all(
+		Array.from({ length: workers }, async () => {
+			while (next < items.length) {
+				const index = next++;
+				try {
+					await work(items[index]);
+				} catch (error) {
+					errors[index] = error;
+				}
+			}
+		}),
+	);
+	for (let i = 0; i < errors.length; i++) {
+		if (errors[i] !== undefined) throw errors[i];
+	}
+}
+
 async function verifyReleaseManifest(folder, keys) {
-	const bytes = await readBoundedRegularFile(join(folder, "release.json"), MAX_MANIFEST_BYTES, "RELEASE_MANIFEST_UNSAFE");
-	const sigBytes = await readBoundedRegularFile(join(folder, "release.sig"), MAX_SIGNATURE_BYTES, "RELEASE_SIGNATURE_UNSAFE");
+	const [manifestRes, sigRes] = await Promise.allSettled([
+		readBoundedRegularFile(join(folder, "release.json"), MAX_MANIFEST_BYTES, "RELEASE_MANIFEST_UNSAFE"),
+		readBoundedRegularFile(join(folder, "release.sig"), MAX_SIGNATURE_BYTES, "RELEASE_SIGNATURE_UNSAFE"),
+	]);
+	if (manifestRes.status === "rejected") throw manifestRes.reason;
+	if (sigRes.status === "rejected") throw sigRes.reason;
+	const bytes = manifestRes.value;
+	const sigBytes = sigRes.value;
 	const signature = Buffer.from(sigBytes.toString("utf8").trim(), "base64");
 	const keyId = keys.find(({ key }) => verify(null, bytes, key, signature))?.id;
 	need(keyId, "RELEASE_SIGNATURE");
@@ -272,10 +308,10 @@ async function verifyReleaseManifest(folder, keys) {
 
 export async function verifyReleaseFolder(folder, keys) {
 	const { release, bytes, keyId } = await verifyReleaseManifest(folder, keys);
-	for (const file of release.files) {
+	await runBoundedReleaseFiles(release.files, 4, async (file) => {
 		const digest = await hashBoundedRegularFile(join(folder, file.name), file.bytes, `RELEASE_FILE_MISMATCH ${file.name}`);
 		need(digest === file.sha256, `RELEASE_FILE_MISMATCH ${file.name}`);
-	}
+	});
 	return { release, bytes, keyId };
 }
 
@@ -402,9 +438,11 @@ export class NodeAgent {
 		const temporary = join(this.releases, `.stage-${release.revision}-${randomUUID()}`);
 		await mkdir(temporary, { mode: 0o700 });
 		try {
-			await writeVerifiedRegularFile(join(temporary, "release.json"), bytes, this.owner, "RELEASE_MANIFEST_UNSAFE");
-			await writeVerifiedRegularFile(join(temporary, "release.sig"), sigBytes, this.owner, "RELEASE_SIGNATURE_UNSAFE");
-			for (const file of release.files) {
+			await Promise.all([
+				writeVerifiedRegularFile(join(temporary, "release.json"), bytes, this.owner, "RELEASE_MANIFEST_UNSAFE"),
+				writeVerifiedRegularFile(join(temporary, "release.sig"), sigBytes, this.owner, "RELEASE_SIGNATURE_UNSAFE"),
+			]);
+			await runBoundedReleaseFiles(release.files, 4, async (file) => {
 				const code = `RELEASE_FILE_MISMATCH ${file.name}`;
 				const digest = await copyAndHashBoundedRegularFile(
 					join(source, file.name),
@@ -414,7 +452,7 @@ export class NodeAgent {
 					code,
 				);
 				need(digest === file.sha256, code);
-			}
+			});
 			if (this.owner !== null) await chown(temporary, this.owner, this.owner);
 			await syncPath(temporary);
 			await rename(temporary, target);
@@ -494,7 +532,11 @@ export class NodeAgent {
 			await this.ports.sleep(500);
 		}
 		need(same(command, expected), `ROLE_COMMAND ${role} ${command.join(" ")}`);
-		for (const url of settings.health) need(await this.ports.healthy(url), `ROLE_HEALTH ${role} ${url}`);
+		await Promise.all(
+			settings.health.map(async (url) => {
+				need(await this.ports.healthy(url), `ROLE_HEALTH ${role} ${url}`);
+			}),
+		);
 		// WHY: Filter journalctl with millisecond --since and --grep so any refusal since restart (including a failed first try before Restart=always) is caught without maxBuffer overflow.
 		need(
 			!(await this.ports.journalSince(settings.unit, since, { grep: REFUSAL })).includes(REFUSAL),
@@ -504,8 +546,10 @@ export class NodeAgent {
 	}
 
 	async assertSwitched(config, roles) {
-		const unswitched = [];
-		for (const role of roles) if (!(await this.ports.isEnabled(config.roles[role].unit))) unswitched.push(role);
+		const checks = await Promise.all(
+			roles.map(async (role) => ((await this.ports.isEnabled(config.roles[role].unit)) ? null : role)),
+		);
+		const unswitched = checks.filter((role) => role !== null);
 		need(!unswitched.length, `ROLES_NOT_SWITCHED ${unswitched.join(",")}`);
 	}
 

@@ -19,6 +19,7 @@ import { cloudMemoryTools } from "@qorpera/runtime/cloud-memory-tools";
 import { cloudCompanyContextTool, parseCloudNativeCompanyContext } from "@qorpera/runtime/cloud-native-company-context";
 import { CloudNativeToolRun } from "@qorpera/runtime/cloud-native-tool-authority";
 import type { CloudNativeTool } from "@qorpera/runtime/cloud-native-tool-boundary";
+import { cloudPhoneTools } from "@qorpera/runtime/cloud-phone-tools";
 import { CloudPictureChannel } from "@qorpera/runtime/cloud-picture-channel";
 import { cloudRecordReflectionTool } from "@qorpera/runtime/cloud-platform-updates";
 import { cloudReviewRuleTools } from "@qorpera/runtime/cloud-review-rule-tools";
@@ -121,6 +122,7 @@ export async function catalogs() {
 		cloudRecordReflectionTool({ folder, operations, identity }),
 		cloudReadingTool(identity, standIn()),
 		...cloudEventTools(binding, identity, standIn(), folder),
+		...cloudPhoneTools(binding, identity, standIn()),
 		...cloudSiteTools({
 			binding,
 			identity,

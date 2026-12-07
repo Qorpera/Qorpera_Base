@@ -31,6 +31,8 @@ import {
 	collectFolderPatchBaseFiles,
 	createStudioTurnOverlayLedger,
 	folderText,
+	MAX_STUDIO_TEXT_READ_BYTES,
+	normalizeStudioRelativePath,
 	prepareSurfaceFolderOverlays,
 	type SurfaceSessionTurnInput,
 	surfaceStudioPageView,
@@ -494,6 +496,13 @@ export async function prepareSurfaceCodingWorkspace(options: {
 						MAX_STAGED_LAYOUT_READ_BYTES,
 						readSignal,
 					),
+				readText: readStudioText,
+				readSaved: async (relativePath, readSignal) => {
+					const rel = normalizeStudioRelativePath(relativePath, folderRoot);
+					return rel && folder
+						? folderText(folder, `${folderRoot}/${rel}`, MAX_STUDIO_TEXT_READ_BYTES, readSignal)
+						: null;
+				},
 			}
 		: undefined;
 	const hasMakePicture =
@@ -642,6 +651,7 @@ export async function prepareSurfaceCodingWorkspace(options: {
 								readCurrentLayoutText: readCurrentLayoutTextStrict,
 								surfacePatch: trackedSurfacePatch,
 								patchTracker,
+								staging: layoutStaging,
 							}),
 						]
 					: [];

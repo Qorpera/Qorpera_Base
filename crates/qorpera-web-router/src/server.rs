@@ -5,16 +5,17 @@ use crate::blob_store::{
 use crate::dns_verify::{default_dns_servers, verify_domains_once};
 use crate::postgres_sync::{DbClientSlot, DEFAULT_DB_RECONNECT_BACKOFF};
 use crate::proxy::{
-    apply_preview_framing_to_headers, full_body, is_websocket_upgrade, proxy_http_or_ws,
-    proxy_retry_request, ActivityTracker, BoxBody, PooledProxyClient, ProxyError, WakeCoordinator,
-    WakeRequest, WsLimiter, DEFAULT_WS_ACTIVITY_HEARTBEAT, DEFAULT_WS_IDLE_TIMEOUT,
-    MAX_ACTIVE_WS_CONNS, MAX_ACTIVE_WS_PER_DEPLOYMENT, MAX_ACTIVE_WS_PER_IP,
+    apply_preview_framing_to_headers, full_body, is_websocket_upgrade, proxy_buffered_request,
+    proxy_http_or_ws, proxy_retry_request, ActivityTracker, BoxBody, PooledProxyClient, ProxyError,
+    WakeCoordinator, WakeRequest, WsLimiter, DEFAULT_WS_ACTIVITY_HEARTBEAT,
+    DEFAULT_WS_IDLE_TIMEOUT, MAX_ACTIVE_WS_CONNS, MAX_ACTIVE_WS_PER_DEPLOYMENT,
+    MAX_ACTIVE_WS_PER_IP,
 };
 use crate::ratelimit::RateLimiter;
 use crate::routes::{
-    is_reserved_platform_path, normalize_host_cow, resolve_static_path, CompiledHeaderRule,
-    DeploymentKind, EdgeSnapshot, HostScope, ManifestFile, ResolvedHost, RouteTable, SharedRoutes,
-    SiteRecord, StaticResolution,
+    apply_compiled_custom_headers, is_reserved_platform_path, normalize_host_cow,
+    resolve_static_path, CompiledHeaderRule, DeploymentKind, DeploymentRecord, EdgeSnapshot,
+    HostScope, ManifestFile, ResolvedHost, RouteTable, SharedRoutes, SiteRecord, StaticResolution,
 };
 use crate::security::{
     check_cross_site_write, constant_time_eq, extract_client_ip_parts, frame_ancestors_csp,
@@ -50,6 +51,7 @@ use tokio::sync::{watch, Semaphore};
 
 const MAX_FORM_BODY_BYTES: usize = 16 * 1024;
 const MAX_CONTROL_JSON_BYTES: usize = 64 * 1024;
+const MAX_RETRYABLE_BODY_BYTES: usize = 1024 * 1024;
 const MAX_BLOB_EXISTS_BODY_BYTES: usize = 256 * 1024;
 const MAX_BLOB_EXISTS_BATCH: usize = 1024;
 const MAX_BLOB_BATCH_BODY_BYTES: usize = 48 * 1024 * 1024;
@@ -1247,7 +1249,7 @@ async fn handle_internal_inner(state: Arc<RouterState>, req: Request<Incoming>) 
             };
             RouteTable::from_snapshot(snapshot)
         };
-        state.routes.update(|table| table.apply_prebuilt(prebuilt));
+        state.routes.apply_prebuilt(prebuilt);
         state.ready.store(true, Ordering::Release);
         return json_response(StatusCode::OK, HealthBody { ok: true });
     }
@@ -1585,31 +1587,32 @@ async fn handle_public_inner(
         && site.is_public
         && !matches!(scope, HostScope::NextHost | HostScope::PreviewSlot(_))
         && !static_credential_on_platform_host;
-    let now_unix = if canonical_redirect.is_some() || !is_public {
+    let now_unix = if scope == HostScope::OwnHost || canonical_redirect.is_some() || !is_public {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs())
     } else {
         0
     };
+    let has_own_host_site_session = scope == HostScope::OwnHost
+        && parse_cookie(req.headers(), SITE_SESSION_COOKIE).map_or(false, |cookie| {
+            verify_session_cookie(
+                &cookie,
+                &state.cookie_secret,
+                &site.id,
+                "site",
+                site.password_version,
+                now_unix,
+            )
+        });
 
     if let Some(primary) = canonical_redirect {
-        let in_app_iframe = scope == HostScope::OwnHost
+        let in_app_iframe = has_own_host_site_session
             && req
                 .headers()
                 .get("sec-fetch-dest")
                 .and_then(|v| v.to_str().ok())
-                .map_or(false, |v| v.eq_ignore_ascii_case("iframe"))
-            && parse_cookie(req.headers(), SITE_SESSION_COOKIE).map_or(false, |cookie| {
-                verify_session_cookie(
-                    &cookie,
-                    &state.cookie_secret,
-                    &site.id,
-                    "site",
-                    site.password_version,
-                    now_unix,
-                )
-            });
+                .map_or(false, |v| v.eq_ignore_ascii_case("iframe"));
         if !in_app_iframe {
             let pq = req
                 .uri()
@@ -1683,7 +1686,8 @@ async fn handle_public_inner(
                     false
                 }
             }),
-            HostScope::OwnHost | HostScope::CustomDomain => {
+            HostScope::OwnHost => has_own_host_site_session,
+            HostScope::CustomDomain => {
                 parse_cookie(req.headers(), SITE_SESSION_COOKIE).map_or(false, |cookie| {
                     verify_session_cookie(
                         &cookie,
@@ -1720,7 +1724,7 @@ async fn handle_public_inner(
         HostScope::PreviewSlot(_) => PreviewMode::SurfaceInspector,
         HostScope::OwnHost | HostScope::CustomDomain => PreviewMode::None,
     };
-    let frame_ancestors = if preview_mode == PreviewMode::SurfaceInspector {
+    let frame_ancestors = if preview_mode == PreviewMode::SurfaceInspector || has_own_host_site_session {
         Some(&state.frame_ancestors_header)
     } else {
         None
@@ -1845,16 +1849,7 @@ async fn handle_public_inner(
                 }
                 Err(_) => {
                     record_telemetry(StatusCode::SERVICE_UNAVAILABLE);
-                    let mut res = html_response(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        render_app_unavailable_page(),
-                        true,
-                    );
-                    if let Some(csp) = frame_ancestors {
-                        res.headers_mut()
-                            .insert(HeaderName::from_static("content-security-policy"), csp.clone());
-                    }
-                    return res;
+                    return app_unavailable_response(StatusCode::SERVICE_UNAVAILABLE, frame_ancestors);
                 }
             }
         }
@@ -1863,6 +1858,121 @@ async fn handle_public_inner(
     let host_s = host.to_string();
     let raw_ip_s = client_ip_raw.to_string();
     let bucket_ip_s = client_ip_bucket.to_string();
+
+    let retryable_write = was_cached
+        && matches!(
+            *req.method(),
+            Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+        )
+        && !req.headers().contains_key(http::header::TRANSFER_ENCODING)
+        && req
+            .headers()
+            .get(http::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .is_some_and(|len| len <= MAX_RETRYABLE_BODY_BYTES);
+
+    if retryable_write {
+        let (parts, body) = req.into_parts();
+        let pq = parts
+            .uri
+            .path_and_query()
+            .map(|pq| pq.as_str().to_string())
+            .unwrap_or_else(|| "/".to_string());
+        let body_bytes =
+            match read_limited_body(body, MAX_RETRYABLE_BODY_BYTES, state.body_read_timeout).await {
+                Ok(bytes) => bytes,
+                Err(BodyReadError::TooLarge) => {
+                    record_telemetry(StatusCode::PAYLOAD_TOO_LARGE);
+                    return text_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+                }
+                Err(BodyReadError::Timeout) => {
+                    record_telemetry(StatusCode::REQUEST_TIMEOUT);
+                    return text_response(StatusCode::REQUEST_TIMEOUT, "request body timeout");
+                }
+                Err(BodyReadError::Failed) => {
+                    record_telemetry(StatusCode::BAD_REQUEST);
+                    return text_response(StatusCode::BAD_REQUEST, "invalid request body");
+                }
+            };
+        let proxy_started = Instant::now();
+        return match proxy_buffered_request(
+            &state.proxy_client,
+            &upstream,
+            parts.method.clone(),
+            &pq,
+            &parts.headers,
+            body_bytes.clone(),
+            &host_s,
+            &raw_ip_s,
+            !is_public,
+            frame_ancestors,
+        )
+        .await
+        {
+            Ok(mut res) => {
+                append_server_timing(
+                    res.headers_mut(),
+                    "proxy",
+                    proxy_started.elapsed().as_secs_f64() * 1000.0,
+                );
+                record_telemetry(res.status());
+                res
+            }
+            Err(ProxyError::ConnectRefused { .. }) => {
+                let retry_wake_started = Instant::now();
+                if let Ok(new_upstream) = resolve_stale_upstream(
+                    &state,
+                    deployment,
+                    &upstream,
+                    wake_deployment(),
+                    Some(wake_tp),
+                )
+                .await
+                {
+                    let retry_wake_ms = retry_wake_started.elapsed().as_secs_f64() * 1000.0;
+                    let retry_proxy_started = Instant::now();
+                    if let Ok(mut res) = proxy_buffered_request(
+                        &state.proxy_client,
+                        &new_upstream,
+                        parts.method,
+                        &pq,
+                        &parts.headers,
+                        body_bytes,
+                        &host_s,
+                        &raw_ip_s,
+                        !is_public,
+                        frame_ancestors,
+                    )
+                    .await
+                    {
+                        append_server_timing(res.headers_mut(), "wake", retry_wake_ms);
+                        append_server_timing(
+                            res.headers_mut(),
+                            "proxy",
+                            retry_proxy_started.elapsed().as_secs_f64() * 1000.0,
+                        );
+                        record_telemetry(res.status());
+                        return res;
+                    }
+                }
+                record_telemetry(StatusCode::BAD_GATEWAY);
+                app_unavailable_response(StatusCode::BAD_GATEWAY, frame_ancestors)
+            }
+            Err(ProxyError::ConnectFailed { .. }) => {
+                state.routes.update(|table| {
+                    table.clear_upstream_if_matches(&deployment.id, &upstream);
+                });
+                record_telemetry(StatusCode::BAD_GATEWAY);
+                app_unavailable_response(StatusCode::BAD_GATEWAY, frame_ancestors)
+            }
+            Err(_) => {
+                record_telemetry(StatusCode::BAD_GATEWAY);
+                app_unavailable_response(StatusCode::BAD_GATEWAY, frame_ancestors)
+            }
+        };
+    }
+
     let proxy_started = Instant::now();
 
     match proxy_http_or_ws(
@@ -1902,23 +2012,18 @@ async fn handle_public_inner(
                 "too many websocket connections",
             )
         }
-        Err(ProxyError::ConnectFailed { retry, .. }) => {
-            let existing_replacement = state.routes.update(|table| {
-                if table.clear_upstream_if_matches(&deployment.id, &upstream) {
-                    None
-                } else {
-                    table
-                        .upstream_for(deployment)
-                        .filter(|addr| addr != &upstream)
-                }
-            });
+        Err(ProxyError::ConnectRefused { retry, .. } | ProxyError::ConnectFailed { retry, .. }) => {
             if let Some(retry_req) = retry {
                 let retry_wake_started = Instant::now();
-                let next_upstream = match existing_replacement {
-                    Some(addr) => Ok(addr),
-                    None => wake_and_record(&state, wake_deployment(), Some(wake_tp)).await,
-                };
-                if let Ok(new_upstream) = next_upstream {
+                if let Ok(new_upstream) = resolve_stale_upstream(
+                    &state,
+                    deployment,
+                    &upstream,
+                    wake_deployment(),
+                    Some(wake_tp),
+                )
+                .await
+                {
                     let retry_wake_ms = retry_wake_started.elapsed().as_secs_f64() * 1000.0;
                     let retry_proxy_started = Instant::now();
                     match proxy_retry_request(
@@ -1958,32 +2063,52 @@ async fn handle_public_inner(
                         Err(_) => {}
                     }
                 }
+            } else {
+                state.routes.update(|table| {
+                    table.clear_upstream_if_matches(&deployment.id, &upstream);
+                });
             }
             record_telemetry(StatusCode::BAD_GATEWAY);
-            let mut res = html_response(
-                StatusCode::BAD_GATEWAY,
-                render_app_unavailable_page(),
-                true,
-            );
-            if let Some(csp) = frame_ancestors {
-                res.headers_mut()
-                    .insert(HeaderName::from_static("content-security-policy"), csp.clone());
-            }
-            res
+            app_unavailable_response(StatusCode::BAD_GATEWAY, frame_ancestors)
         }
         Err(ProxyError::UpstreamFailed(_)) => {
             record_telemetry(StatusCode::BAD_GATEWAY);
-            let mut res = html_response(
-                StatusCode::BAD_GATEWAY,
-                render_app_unavailable_page(),
-                true,
-            );
-            if let Some(csp) = frame_ancestors {
-                res.headers_mut()
-                    .insert(HeaderName::from_static("content-security-policy"), csp.clone());
-            }
-            res
+            app_unavailable_response(StatusCode::BAD_GATEWAY, frame_ancestors)
         }
+    }
+}
+
+fn app_unavailable_response(
+    status: StatusCode,
+    frame_ancestors: Option<&HeaderValue>,
+) -> Response<BoxBody> {
+    let mut res = html_response(status, render_app_unavailable_page(), true);
+    if let Some(csp) = frame_ancestors {
+        res.headers_mut()
+            .insert(HeaderName::from_static("content-security-policy"), csp.clone());
+    }
+    res
+}
+
+async fn resolve_stale_upstream(
+    state: &Arc<RouterState>,
+    deployment: &DeploymentRecord,
+    stale_upstream: &str,
+    wake_req: WakeRequest,
+    traceparent: Option<String>,
+) -> Result<String, String> {
+    let existing_replacement = state.routes.update(|table| {
+        if table.clear_upstream_if_matches(&deployment.id, stale_upstream) {
+            None
+        } else {
+            table
+                .upstream_for(deployment)
+                .filter(|addr| addr != stale_upstream)
+        }
+    });
+    match existing_replacement {
+        Some(addr) => Ok(addr),
+        None => wake_and_record(state, wake_req, traceparent).await,
     }
 }
 
@@ -2351,7 +2476,7 @@ async fn handle_member_pass(
         }
     }
     let mut res = safe_redirect_response(StatusCode::SEE_OTHER, &next_path, Some(&set_cookie));
-    if is_preview_slot {
+    if matches!(scope, HostScope::PreviewSlot(_) | HostScope::OwnHost) {
         res.headers_mut().insert(
             HeaderName::from_static("content-security-policy"),
             state.frame_ancestors_header.clone(),
@@ -2928,16 +3053,15 @@ fn build_static_response(
         );
     }
     if let Some(rules) = custom_headers {
-        for rule in rules {
-            if rule.matches_path(resolved_path) {
-                for (name, val) in rule.headers(is_public) {
-                    headers.insert(name.clone(), val.clone());
-                }
-            }
-        }
+        apply_compiled_custom_headers(rules, resolved_path, is_public, headers);
     }
     if let Some(csp) = frame_ancestors {
-        apply_preview_framing_to_headers(headers, csp);
+        if preview_mode == PreviewMode::SurfaceInspector {
+            headers.remove(HeaderName::from_static("x-frame-options"));
+            headers.insert(HeaderName::from_static("content-security-policy"), csp.clone());
+        } else {
+            apply_preview_framing_to_headers(headers, csp);
+        }
     }
     res
 }

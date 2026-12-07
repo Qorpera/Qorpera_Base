@@ -7,21 +7,21 @@
 # with its mount unit (F3). Nothing in the pinned image is replaced.
 set -euo pipefail
 
-EXPECTED_SERVICE_SHA256="476f7ebcfa2dfe7476a9463f0f878cb680c19f608059328eb8081029976b273b"
+EXPECTED_SERVICE_SHA256="1898dccce0bc78b36df9840df4e8e08f737f77b9b2324bbb0c1e3ef160dd3dcc"
 EXPECTED_SERVICE_UNIT_SHA256="52d595b4e1c8ebe71b6ef81e6e1689532c9ac820fa3314268f221b25edf8bd8a"
-EXPECTED_HOST_UNIT_SHA256="41190ac8a6fe28d3525af2ef04279f4e365b2202e441b8fc7a7c820524b77183"
+EXPECTED_HOST_UNIT_SHA256="c1f8b8e1a8ddf6a168618cf5db19e1aa33c484f135cc00ac0638ec16c5b5529c"
 EXPECTED_RUNNER_UNIT_SHA256="09070c9dd6d8f1a4c2dd5aab25f251e5e3da1735ce9dab50f6591d9b59becbfd"
-EXPECTED_ENV_EXAMPLE_SHA256="c32b9c13488ab27c1dcdb88b94662b5ceeb2911960b6c5f24b71e23a37bc3383"
-EXPECTED_ORCHESTRATOR_SHA256="bda8cc9cce9ed60044a513911af2c65589f35d62c98ad7c7be2129ed04238f44"
+EXPECTED_ENV_EXAMPLE_SHA256="f6c12052b1837c9d69261f82af4b8302c0f0ef4d61972b5b386b8ae46b0e86f6"
+EXPECTED_ORCHESTRATOR_SHA256="b16c806d38324c05ef1579de1a1690d7504aa8234a067efd3c0fe90db798f654"
 EXPECTED_ORCHESTRATOR_UNIT_SHA256="b3631ba1ce3b5c480547915e74bf55b79e134c3bc714382586d3ac03e1a34de2"
 # The folder program's recorded build (deploy/folder-service/folder-program-linux-x64.json) and its mount unit.
-EXPECTED_FOLDER_PROGRAM_SHA256="b7affbed40ccf61ae27469321e171cedc3b38e0bacbf7df2723c4ae6676d207c"
+EXPECTED_FOLDER_PROGRAM_SHA256="4da37660c3da2f3b7e6ee1c257ed01e284f673999cd0198d951d1a33f16130cf"
 EXPECTED_FOLDER_MOUNT_UNIT_SHA256="77b56d0e10600dc2e2b5a600a73261d904637128e83b9400d876a27feafec17c"
 # The folder search relay (F3): a socket per slot to the node's folder service, started by the service when it is on.
 EXPECTED_FOLDER_RELAY_SOCKET_SHA256="0ca111b290e8b6dd6783c45fe420d96bd2f84e92d1e1a5645fafd8366ace0738"
 EXPECTED_FOLDER_RELAY_UNIT_SHA256="ce97d2d0840bacc269e4c43abc63f921acadd86cb4bc049ff3b794fcbcd8c56b"
 STAGING_ROOT="/var/lib/qorpera-bootstrap/shared-execution"
-SLOT_COUNT="${QORPERA_SHARED_EXECUTION_SLOTS:-16}"
+SLOT_COUNT="${QORPERA_SHARED_EXECUTION_SLOTS:-32}"
 INSTALL_ROOT="/opt/qorpera/shared-execution"
 ORCHESTRATOR_ROOT="/opt/qorpera/runner-orchestrator"
 STATE_ROOT="/var/lib/qorpera-shared-execution"
@@ -32,8 +32,8 @@ if [[ ${EUID} -ne 0 ]]; then
 	echo "Run this script as root inside the execution host VM." >&2
 	exit 1
 fi
-if ! [[ ${SLOT_COUNT} =~ ^[1-9][0-9]?$ ]] || ((SLOT_COUNT > 64)); then
-	echo "QORPERA_SHARED_EXECUTION_SLOTS must be 1..64." >&2
+if ! [[ ${SLOT_COUNT} =~ ^[1-9][0-9]{0,2}$ ]] || ((SLOT_COUNT > 128)); then
+	echo "QORPERA_SHARED_EXECUTION_SLOTS must be 1..128." >&2
 	exit 1
 fi
 install -o root -g root -m 0644 /dev/null "${INSTALL_LOG}"

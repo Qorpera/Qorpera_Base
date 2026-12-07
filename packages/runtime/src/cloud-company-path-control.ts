@@ -175,7 +175,8 @@ export class HttpCloudCompanyPathControl implements CloudCompanyPathControl {
 					if (
 						refused &&
 						(cloudControlRefusalCode(refused.code) ||
-							(method === "qorpera_memory_run_resume_record" && refused.code === "23505"))
+							(method === "qorpera_memory_run_resume_record" && refused.code === "23505") ||
+							(method === "qorpera_native_surface_archive" && refused.code === "P0002"))
 					)
 						throw new CloudControlRpcRefused(refused.code, refused.message, "Company File authority unavailable");
 					const category =

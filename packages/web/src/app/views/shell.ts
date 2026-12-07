@@ -1692,7 +1692,15 @@ export function renderRail(container: HTMLElement, company: CompanyController, c
 		const chat = memberChats![userId]!;
 		const presence = memberPresence(state, userId);
 		const href = `#/c/${profileId}/member/${userId}`;
-		const waiting = chat.unread > 0 && chat.last?.authorUserId === userId ? chat.last.text : undefined;
+		const waiting =
+			chat.unread > 0 && chat.last?.authorUserId === userId
+				? (chat.last.text ??
+					(chat.last.images?.length === 1
+						? t("Photo")
+						: chat.last.images?.length
+							? t("{count} photos", { count: String(chat.last.images.length) })
+							: undefined))
+				: undefined;
 		const where = waiting || !presence?.online ? undefined : personWhereIn(company, userId);
 		const model: MemberModel = {
 			userId,
@@ -2493,7 +2501,7 @@ function syncAgentsHub(company: CompanyController, input: AgentsHubInput): HTMLE
 						"data-hub-session": session.id,
 						onclick: () => {
 							location.hash = surfaceHash(input.profileId, surface.slug);
-							store.openDrawer(surface.id, session.id);
+							if (!store.isDirectApply(surface)) store.openDrawer(surface.id, session.id);
 						},
 					},
 					stand,

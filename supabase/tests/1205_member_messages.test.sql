@@ -106,12 +106,12 @@ select pg_temp.chat_assert(
 		and not has_function_privilege('service_role', signature, 'EXECUTE'),
 	'authenticated alone may call ' || signature)
 from unnest(array['public.qorpera_list_member_chats(uuid)', 'public.qorpera_read_member_chat(uuid,uuid,bigint,integer)',
-	'public.qorpera_send_member_message(uuid,uuid,uuid,text)', 'public.qorpera_mark_member_chat_read(uuid,uuid,bigint)',
+	'public.qorpera_send_member_message(uuid,uuid,uuid,text,jsonb)', 'public.qorpera_mark_member_chat_read(uuid,uuid,bigint)',
 	'public.qorpera_delete_member_message(uuid,uuid)']) as signature;
 select pg_temp.chat_assert(
 	not has_function_privilege(role_name, signature, 'EXECUTE'), role_name || ' may not call ' || signature)
 from unnest(array['public.qorpera_member_chat_pair(uuid,uuid)',
-		'public.qorpera_member_message_json(uuid,bigint,uuid,timestamptz,timestamptz,text,uuid)',
+		'public.qorpera_member_message_json(uuid,bigint,uuid,timestamptz,timestamptz,text,uuid,jsonb)',
 		'public.qorpera_member_chat_hint()']) as signature,
 	unnest(array['anon', 'authenticated', 'service_role']) as role_name;
 select pg_temp.chat_assert(

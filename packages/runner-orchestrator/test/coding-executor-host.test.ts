@@ -143,6 +143,7 @@ const mocked = vi.hoisted(() => ({
 	guestStatus: vi.fn(),
 	guestStatusAll: vi.fn(),
 	guestMount: vi.fn(),
+	guestClose: vi.fn(),
 	folderTransports: [] as Record<string, unknown>[],
 	/** The folder model's transports the host builds are the real ones, over the guest agent's client faked here. */
 	realTransports: false,
@@ -203,6 +204,7 @@ vi.mock("../src/coding-guest-client.ts", () => ({
 		status = mocked.guestStatus;
 		statusAll = mocked.guestStatusAll;
 		mount = mocked.guestMount;
+		close = mocked.guestClose;
 	},
 	CodingGuestRefused: class extends Error {
 		readonly code: string;
@@ -2982,6 +2984,7 @@ describe("a coding session on the folder model", () => {
 					machine: f.machine,
 					bootId: f.bootId,
 					uid: 200000,
+					guest: expect.objectContaining({ mount: expect.any(Function) }),
 				},
 				expect.any(Number),
 				f.signal,
@@ -4687,6 +4690,77 @@ describe("a coding session on the folder model", () => {
 		]);
 		expect(f.boundary.mock.invocationCallOrder[1]).toBeLessThan(f.repositories.export.mock.invocationCallOrder[0]!);
 	});
+	it("hands in on its own view's save: another session's view, unsaved or still saving, holds nothing of it", async () => {
+		const f = await folderFixture();
+		const viewOf = vi.fn<CodingFolderViews["viewOf"]>(async () => f.viewId);
+		Object.assign(f.views, { viewOf });
+		await f.host.prepareWorkspace(f.claim, f.turn(), f.signal);
+		f.boundary.mockResolvedValueOnce({
+			machine: f.machine.machineId,
+			reads: "released" as const,
+			views: [
+				{ viewId: f.viewId, unsaved: 0 },
+				{ viewId: randomUUID(), unsaved: 769, unsavedOutcome: "not_applied" },
+				{ viewId: randomUUID(), error: "SAVING" },
+			],
+		});
+		expect(await f.host.publish(f.claim, f.submission, f.signal)).toEqual({
+			pullRequest: f.pullRequest,
+			noChange: false,
+		});
+		expect(viewOf.mock.calls).toEqual([[f.claim.workerId, f.signal]]);
+		expect(f.boundary.mock.calls).toEqual([[f.machine.machineId, [], f.signal]]);
+	});
+	it("asks the boundary again while its own view is still saving, and hands in once it saved", async () => {
+		const f = await folderFixture();
+		Object.assign(f.views, { viewOf: vi.fn<CodingFolderViews["viewOf"]>(async () => f.viewId) });
+		await f.host.prepareWorkspace(f.claim, f.turn(), f.signal);
+		f.boundary.mockResolvedValueOnce({
+			machine: f.machine.machineId,
+			reads: "released" as const,
+			views: [{ viewId: f.viewId, error: "SAVING" }],
+		});
+		expect(await f.host.publish(f.claim, f.submission, f.signal)).toEqual({
+			pullRequest: f.pullRequest,
+			noChange: false,
+		});
+		expect(f.boundary.mock.calls).toEqual([
+			[f.machine.machineId, [], f.signal],
+			[f.machine.machineId, [], f.signal],
+		]);
+		expect(f.boundary.mock.invocationCallOrder[1]).toBeLessThan(f.repositories.export.mock.invocationCallOrder[0]!);
+	});
+	it("does not wait on its own view's BUSY, which is not a save still running: the hand-in is held at once", async () => {
+		const f = await folderFixture();
+		Object.assign(f.views, { viewOf: vi.fn<CodingFolderViews["viewOf"]>(async () => f.viewId) });
+		await f.host.prepareWorkspace(f.claim, f.turn(), f.signal);
+		f.boundary.mockResolvedValueOnce({
+			machine: f.machine.machineId,
+			reads: "released" as const,
+			views: [{ viewId: f.viewId, error: "BUSY" }],
+		});
+		await expect(f.host.publish(f.claim, f.submission, f.signal)).rejects.toThrow(
+			new Error("CODING_FOLDER_BOUNDARY_HELD:BUSY"),
+		);
+		expect(f.boundary.mock.calls).toEqual([[f.machine.machineId, [], f.signal]]);
+	});
+	it("publishes nothing when its own view's save did not get through, though every other view saved", async () => {
+		const f = await folderFixture();
+		Object.assign(f.views, { viewOf: vi.fn<CodingFolderViews["viewOf"]>(async () => f.viewId) });
+		await f.host.prepareWorkspace(f.claim, f.turn(), f.signal);
+		f.boundary.mockResolvedValueOnce({
+			machine: f.machine.machineId,
+			reads: "released" as const,
+			views: [
+				{ viewId: randomUUID(), unsaved: 0 },
+				{ viewId: f.viewId, unsaved: 30, unsavedOutcome: "not_applied" },
+			],
+		});
+		await expect(f.host.publish(f.claim, f.submission, f.signal)).rejects.toThrow(
+			new Error("CODING_FOLDER_BOUNDARY_HELD:UNSAVED_NOT_APPLIED"),
+		);
+		expect(f.repositories.export).not.toHaveBeenCalled();
+	});
 	it("checks a publication against the session's values and its environment asked again, the pull request first", async () => {
 		const f = await folderFixture();
 		// Made-up values.
@@ -6210,6 +6284,7 @@ describe("a run of a repository's checks in the session's machine (own code stor
 			BUN_INSTALL_CACHE_DIR: "/var/cache/qorpera-packages/bun",
 			TURBO_CACHE_DIR: "/var/cache/qorpera-packages/turbo",
 			SCCACHE_DIR: "/var/cache/qorpera-packages/sccache",
+			NODE_COMPILE_CACHE: "/var/cache/qorpera-packages/node-compile-cache",
 		});
 		const company = Object.fromEntries(
 			Object.keys(CODING_PACKAGE_CACHE_ENVIRONMENT).map((name) => [name, `/company/value/of/${name}`]),
@@ -11503,5 +11578,42 @@ describe("coding machine load reporting and horizontal overflow (step 5k)", () =
 			.catch((error: unknown) => error);
 		expect(nasError).toBeInstanceOf(CodingWorkspaceFailed);
 		expect((nasError as CodingWorkspaceFailed).message).toBe("CODING_SURFACE_FOLDER_MODEL_REQUIRED");
+	});
+
+	it("caches guest clients per machine boot and closes them on boot change, machine sleep, and host close", async () => {
+		const f = await folderFixture();
+		await f.host.prepareWorkspace(f.claim, f.turn(), f.signal);
+		f.host.endTurn(f.claim);
+		f.state.listed = [f.entry()];
+		await f.host.keep(f.signal);
+		expect(mocked.guestClose).not.toHaveBeenCalled();
+
+		const rebooted = randomUUID();
+		f.files.set("/proc/sys/kernel/random/boot_id", {
+			uid: 0,
+			gid: 0,
+			mode: 0o444,
+			content: Buffer.from(`${rebooted}\n`),
+		});
+		mocked.guestStatus.mockResolvedValue(f.status([], { bootId: rebooted }));
+		await f.host.keep(f.signal);
+		expect(mocked.guestClose).toHaveBeenCalledTimes(1);
+
+		f.state.listed = [f.entry({ sleepDue: true })];
+		expect(await f.host.housekeep(f.signal)).toEqual([
+			{ machineId: f.machine.machineId, step: "sleep", state: "done" },
+		]);
+		expect(mocked.guestClose).toHaveBeenCalledTimes(2);
+
+		const g = await folderFixture();
+		await g.host.prepareWorkspace(g.claim, g.turn(), g.signal);
+		g.host.endTurn(g.claim);
+		g.state.listed = [g.entry()];
+		await g.host.keep(g.signal);
+		expect(mocked.guestClose).toHaveBeenCalledTimes(2);
+		g.host.close();
+		expect(mocked.guestClose).toHaveBeenCalledTimes(3);
+		g.host.close();
+		expect(mocked.guestClose).toHaveBeenCalledTimes(3);
 	});
 });

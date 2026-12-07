@@ -140,31 +140,22 @@ begin
 		'composition key helper is revoked from all API roles'
 	);
 
-	-- WHY: Verify qorpera_approve_proposed_surface provisions a site for proposed live_build/code_repo surfaces.
+	-- WHY: Verify qorpera_propose_surface activates live_build/code_repo surfaces and provisions a site immediately.
 	perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
 	set local role service_role;
-	v_proposed_id := (public.qorpera_propose_surface(
+	v_approved_surface := public.qorpera_propose_surface(
 		v_company_a, 'proposed-shop', 'Proposed Shop', 'products', 'live_build', 'code_repo',
 		'globe', 'surfaces/proposed-shop', null, 'static_site', 'Shop brief', 'website', '#112233', false, false
-	) ->> 'id')::uuid;
-	reset role;
-
-	perform pg_temp.sprmh_assert(
-		(select site_id from public.qorpera_surfaces where id = v_proposed_id) is null,
-		'proposed surface starts without site_id before approval'
 	);
-
-	perform pg_temp.sprmh_as(v_owner);
-	set local role authenticated;
-	v_approved_surface := public.qorpera_approve_proposed_surface(v_proposed_id);
 	reset role;
+	v_proposed_id := (v_approved_surface ->> 'id')::uuid;
 
 	perform pg_temp.sprmh_assert(
 		v_approved_surface ->> 'status' = 'active'
 		and nullif(v_approved_surface ->> 'siteSlug', '') is not null
 		and nullif(v_approved_surface ->> 'liveUrl', '') is not null
 		and (select site_id from public.qorpera_surfaces where id = v_proposed_id) is not null,
-		'qorpera_approve_proposed_surface provisions company site for live_build/code_repo surfaces'
+		'qorpera_propose_surface activates and provisions company site immediately for live_build/code_repo surfaces'
 	);
 
 	-- WHY: Test preview freshness, retry reset, superseding, newest-first claim, expiry cap, selection filtering, and compare mode.

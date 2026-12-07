@@ -44,7 +44,8 @@
 		"pack:model-login-helper": "node scripts/package-model-login-helper.mjs",
 		"pack:lxd-runner-guest": "node scripts/package-lxd-runner-guest.mjs",
 		"pack:lxd-provider": "node scripts/package-lxd-provider.mjs",
-		"pack:runner-orchestrator": "node scripts/package-runner-orchestrator.mjs"
+		"pack:runner-orchestrator": "node scripts/package-runner-orchestrator.mjs",
+		"pack:phone-call-bridge": "node scripts/package-phone-call-bridge.mjs"
 	},
 	"devDependencies": {
 		"@biomejs/biome": "2.3.5",

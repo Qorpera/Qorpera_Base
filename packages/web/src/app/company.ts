@@ -1,5 +1,6 @@
 import type { CloudMemberDataDescription } from "@qorpera/cloud-client/cloud-member-data";
 import type { NativeExecutionConnections } from "@qorpera/cloud-client/cloud-native-subscription-control";
+import type { MemberPhoneSettings, PhoneCallControlAction, PhoneCallRecord } from "@qorpera/contracts";
 import { withAbortScopes } from "../cloud/abort-scope.ts";
 import type { CloudApi } from "../cloud/api.ts";
 import type { AppTreeNode, MemberAppLayout, MemberAppLayoutRead } from "../cloud/app-groups.ts";
@@ -16,6 +17,7 @@ import {
 	WebCompanyFolderRejectedError,
 	type WebMemberFolder,
 } from "../cloud/company-folder-writes.ts";
+import { createWebConnectors } from "../cloud/connectors.ts";
 import {
 	type EmailDraftAction,
 	EmailDraftClient,
@@ -24,6 +26,7 @@ import {
 	type EmailDraftState,
 } from "../cloud/email-drafts.ts";
 import { createWebEventHooks } from "../cloud/event-hooks.ts";
+import { createWebGitHubAutosync } from "../cloud/github-autosync.ts";
 import { type GroupChatDetails, listGroupChatDetails, readGroupChatDetails } from "../cloud/group-details.ts";
 import type { InteractionAnswer, InteractionOutcome, InteractionRequest } from "../cloud/interactions.ts";
 import { type MemberChatSummary, memberChatCalls } from "../cloud/member-chats.ts";
@@ -33,6 +36,11 @@ import type { OpenQuestion } from "../cloud/open-questions.ts";
 import { buildCompanyHierarchy, type CompanyHierarchy, type HostedCompanyOrganization } from "../cloud/organization.ts";
 import type { PageCursor } from "../cloud/pagination.ts";
 import { UUID_PATTERN } from "../cloud/parse.ts";
+import type {
+	PhoneCallContextResolutionResult,
+	PhoneCallControlResult,
+	PhoneCallQuestionAnswerResult,
+} from "../cloud/phone-calls.ts";
 import type { CloudPresenceHandle, PresenceMember } from "../cloud/presence.ts";
 import type { FolderProposalPage } from "../cloud/proposals.ts";
 import { type MessageQuote, QUOTES_MAX, sameQuotes } from "../cloud/quotes.ts";
@@ -88,6 +96,7 @@ import { type AgentAtComputer, type AgentsAtComputers, AtComputerWatch } from ".
 import type { MailState } from "./company-mail.ts";
 import { memberTimeZone, rememberTimeZoneRefused, timeZoneRefused } from "./company-time-zone.ts";
 import { deepEqual } from "./deep-equal.ts";
+import { GitHubAutosyncWatch } from "./github-autosync.ts";
 import type { CompanyApp, CompanyAppIcon } from "./interface-apps.ts";
 import type { InterfaceFolderState } from "./interface-folder.ts";
 import type { InterfacePagesState } from "./interface-pages.ts";
@@ -424,6 +433,7 @@ export interface ConversationState {
 		roomTarget?: RoomMessageTarget;
 	};
 	codingSessions?: CodingSession[];
+	phoneCalls?: readonly PhoneCallRecord[];
 	proposals?: FolderProposalPage;
 	discardingProposals?: readonly string[];
 	optimistic: {
@@ -693,6 +703,7 @@ export class CompanyController {
 	readonly conversations = new Map<string, Store<ConversationState>>();
 	readonly #api: CloudApi;
 	#emailDraftClient: EmailDraftClient | undefined;
+	#githubAutosync: GitHubAutosyncWatch | undefined;
 	#worksFor: WorksForCalls | undefined;
 	readonly #emailDraftEditors = new Map<string, EmailDraftEditor>();
 	readonly #userId: string;
@@ -826,6 +837,7 @@ export class CompanyController {
 		});
 		const chatCalls = memberChatCalls(api.cloud, profile.profileId);
 		this.memberChats = new MemberChats({
+			profileId: profile.profileId,
 			userId,
 			calls: () => chatCalls,
 			available: () => {
@@ -952,6 +964,7 @@ export class CompanyController {
 		this.#refreshStaffSoon.reset();
 		this.#refreshTeamSoon.reset();
 		this.#refreshCompanyFileSoon.reset();
+		this.#refreshPhoneCallsSoon.reset();
 	}
 
 	// WHY: Park inactive companies in the warm LRU by pausing Realtime, presence, and timers without discarding warm state.
@@ -1060,6 +1073,7 @@ export class CompanyController {
 		this.#visitAbort.abort();
 		this.#abort.abort();
 		this.#atComputers.dispose();
+		this.#githubAutosync?.stop();
 		this.#emailDraftEditors.clear();
 		this.#discardedProposals.clear();
 		this.#recoveryReads.clear();
@@ -2994,6 +3008,12 @@ export class CompanyController {
 						hasEarlier: earlier,
 					});
 				}
+				if (
+					projection.items.some((item) => item.kind === "phone_call") ||
+					(latest.phoneCalls && latest.phoneCalls.length > 0)
+				) {
+					void this.refreshPhoneCalls(sessionId);
+				}
 			} catch (error) {
 				failed = true;
 				if (this.#stopped || signal.aborted) {
@@ -3544,6 +3564,14 @@ export class CompanyController {
 		return role === "owner" || role === "admin";
 	}
 
+	githubAutosync(): GitHubAutosyncWatch {
+		this.#githubAutosync ??= new GitHubAutosyncWatch({
+			calls: createWebGitHubAutosync(this.#api.cloud, this.profile.profileId),
+			connectors: createWebConnectors(this.#api.cloud, this.profile),
+		});
+		return this.#githubAutosync;
+	}
+
 	mailAddressCalls(sessionId: string, interactionId: string): MailAddressCalls {
 		const hooks = createWebEventHooks(this.#api.cloud, this.profile);
 		return {
@@ -3897,6 +3925,82 @@ export class CompanyController {
 		for (const recovery of waiting) this.#recheckRecovery(recovery.runId);
 		if (waiting.length) void this.refreshActivity();
 	}, 250);
+	readonly #refreshPhoneCallsSoon = readOnHint(() => {
+		if (this.#stopped || this.#suspended || !this.#openSessionId) return;
+		void this.refreshPhoneCalls(this.#openSessionId);
+	}, 250);
+
+	async refreshPhoneCalls(sessionId: string): Promise<void> {
+		if (this.#stopped || this.#suspended) return;
+		const store = this.conversations.get(sessionId);
+		if (!store) return;
+		try {
+			const list = await this.#api.listSessionPhoneCalls(sessionId);
+			if (this.#stopped || this.conversations.get(sessionId) !== store) return;
+			const prev = store.get().phoneCalls;
+			if (!prev || !deepEqual(prev, list)) {
+				store.set({ phoneCalls: list });
+			}
+		} catch {
+			return;
+		}
+	}
+
+	#mergePhoneCall(sessionId: string, updated: PhoneCallRecord | undefined): void {
+		if (!updated) return;
+		const store = this.conversations.get(sessionId);
+		if (!store) return;
+		const existing = store.get().phoneCalls ?? [];
+		const index = existing.findIndex((entry) => entry.callId === updated.callId);
+		const next =
+			index >= 0 ? existing.map((entry, idx) => (idx === index ? updated : entry)) : [...existing, updated];
+		store.set({ phoneCalls: next });
+	}
+
+	async controlPhoneCall(
+		sessionId: string,
+		callId: string,
+		control: PhoneCallControlAction,
+		transferPhoneNumber?: string,
+	): Promise<PhoneCallControlResult> {
+		const res = await this.#api.controlPhoneCall(callId, control, transferPhoneNumber);
+		this.#mergePhoneCall(sessionId, res.call);
+		return res;
+	}
+
+	async answerPhoneCallQuestion(
+		sessionId: string,
+		questionId: string,
+		action: "send" | "skip",
+		answer?: string,
+	): Promise<PhoneCallQuestionAnswerResult> {
+		const res = await this.#api.answerPhoneCallQuestion(questionId, action, answer);
+		this.#mergePhoneCall(sessionId, res.call);
+		return res;
+	}
+
+	async resolvePhoneCallContext(
+		sessionId: string,
+		requestId: string,
+		decision: "approved" | "denied",
+		context?: string,
+	): Promise<PhoneCallContextResolutionResult> {
+		const res = await this.#api.resolvePhoneCallContext(requestId, decision, context);
+		this.#mergePhoneCall(sessionId, res.call);
+		return res;
+	}
+
+	downloadPhoneCallRecording(storagePath: string): Promise<Blob> {
+		return this.#api.downloadPhoneCallRecording(storagePath);
+	}
+
+	getMemberPhoneSettings(): Promise<MemberPhoneSettings> {
+		return this.#api.getMemberPhoneSettings();
+	}
+
+	setMemberPhoneNumber(phoneNumber: string | null): Promise<MemberPhoneSettings> {
+		return this.#api.setMemberPhoneNumber(phoneNumber);
+	}
 
 	#onHint(resource: RealtimeResource): void {
 		if (this.#stopped || this.#suspended) return;
@@ -3918,6 +4022,8 @@ export class CompanyController {
 			this.#refreshCompanyFileSoon();
 		} else if (resource === "activity") {
 			this.#refreshActivityOnHint();
+		} else if (resource === "phone-calls") {
+			this.#refreshPhoneCallsSoon();
 		}
 	}
 

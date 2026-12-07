@@ -127,7 +127,38 @@ export type CompanyMachineRequestShape = (
 	instanceSha256: string,
 ) => LxdCreateInstanceRequest;
 
-export const EARLIER_COMPANY_MACHINE_REQUESTS: readonly CompanyMachineRequestShape[] = [];
+export const COMPANY_MACHINE_QEMU_CONF =
+	'[device "qemu_balloon"]\nfree-page-reporting = "on"\n[object "mem0"]\nmerge = "on"\n';
+
+export const EARLIER_COMPANY_MACHINE_REQUESTS: readonly CompanyMachineRequestShape[] = [
+	(binding, instanceSha256) => ({
+		name: lxdCompanyMachineName(binding.placementId),
+		type: "virtual-machine",
+		profiles: [],
+		source: { type: "image", fingerprint: binding.imageFingerprint },
+		config: {
+			"boot.mode": "uefi-secureboot",
+			"boot.autostart": "false",
+			"limits.cpu": String(binding.cpus),
+			"limits.memory": String(binding.memoryBytes),
+			"security.devlxd": "false",
+			"user.qorpera.schema": binding.schema,
+			"user.qorpera.machine_id": binding.machineId,
+			"user.qorpera.placement_id": binding.placementId,
+			"user.qorpera.allocation_id": binding.placementId,
+			"user.qorpera.company_id": binding.companyId,
+			"user.qorpera.environment_id": binding.environmentId,
+			"user.qorpera.provider_id": binding.providerId,
+			"user.qorpera.instance_sha256": instanceSha256,
+			"user.qorpera.provider_policy_sha256": binding.providerPolicySha256,
+			"user.qorpera.bootstrap_sha256": binding.bootstrapSha256,
+		},
+		devices: {
+			root: { type: "disk", path: "/", pool: binding.storagePool, size: String(binding.rootDiskBytes) },
+			network: agentPlugCard("eth0"),
+		},
+	}),
+];
 
 function companyMachineRequest(
 	binding: Readonly<LxdCompanyMachineBinding>,
@@ -143,6 +174,7 @@ function companyMachineRequest(
 			"boot.autostart": "false",
 			"limits.cpu": String(binding.cpus),
 			"limits.memory": String(binding.memoryBytes),
+			"raw.qemu.conf": COMPANY_MACHINE_QEMU_CONF,
 			"security.devlxd": "false",
 			"user.qorpera.schema": binding.schema,
 			"user.qorpera.machine_id": binding.machineId,

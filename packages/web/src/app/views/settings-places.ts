@@ -8,7 +8,7 @@ export const SETTINGS_TABS = [
 		label: phrase("General"),
 		icon: "settings",
 		keywords:
-			"account language region time zone timezone good will goodwill appearance theme light dark composer color colour blue green grey gray interface size big small generelt konto sprog dansk engelsk område tidszone udseende tema lys mørk skrivefelt farve blå grøn grå grænseflade størrelse stor lille",
+			"account language region time zone timezone good will goodwill appearance theme light dark composer color colour blue green grey gray interface size big small phone call number transfer generelt konto sprog dansk engelsk område tidszone udseende tema lys mørk skrivefelt farve blå grøn grå grænseflade størrelse stor lille telefon telefonnummer opkald",
 	},
 	{
 		id: "company",
@@ -76,7 +76,7 @@ export function settingsPlaces(deletes: boolean): SettingsPlace[] {
 			"general",
 			t("Account"),
 			general,
-			"name email password picture konto navn adgangskode billede",
+			"name email password picture phone number call transfer konto navn adgangskode billede telefon telefonnummer opkald",
 			t("Account"),
 		),
 		place(

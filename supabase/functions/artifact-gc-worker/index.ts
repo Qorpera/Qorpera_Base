@@ -12,9 +12,11 @@ import {
 	runCompanyObjectGcWorkerJob,
 	runCompanyStorageDeletions,
 	runFolderObjectGc,
+	runMemberChatImageGc,
 	type ArtifactGcStorageProvider,
 	type CompanyObjectGcWorkerStore,
 	type FolderObjectGcResult,
+	type MemberChatImageGcResult,
 } from "./artifact-gc-worker.ts";
 
 const OBJECT_BUCKET = "qorpera-profile-objects";
@@ -53,7 +55,7 @@ Deno.serve(tracedEdgeHandler("artifact_gc", async (request, trace) => {
 	const config = configuration(request);
 	if (config instanceof Response) return config;
 	const client = getCachedPostgrestClient(config.supabaseUrl, config.secretKey, { timeoutMs: 15_000 });
-	// WHY: Share a 110 s total wall-clock budget across all four GC phases so slow upstream storage never blows past the Edge Function timeout.
+	// WHY: Share a 110 s total wall-clock budget across all GC phases so slow upstream storage never blows past the Edge Function timeout.
 	const workerDeadline = Date.now() + WORKER_BUDGET_MS;
 	const remainingMs = () => Math.max(0, workerDeadline - Date.now());
 	return withTimeoutScope(
@@ -112,7 +114,7 @@ Deno.serve(tracedEdgeHandler("artifact_gc", async (request, trace) => {
 								if (error) throw new Error("Company storage cleanup completion failed");
 							},
 						},
-						{ budgetMs: Math.min(35_000, remainingMs()), concurrency: 4 },
+						{ budgetMs: Math.min(35_000, remainingMs()), concurrency: 12 },
 					);
 			}
 
@@ -295,7 +297,7 @@ Deno.serve(tracedEdgeHandler("artifact_gc", async (request, trace) => {
 									reconciliationFailed += 1;
 								}
 							},
-							{ budgetMs: Math.min(30_000, remainingMs()), concurrency: 4 },
+							{ budgetMs: Math.min(30_000, remainingMs()), concurrency: 12 },
 						);
 					} catch {
 						reconciliationFailed += 1;
@@ -304,7 +306,7 @@ Deno.serve(tracedEdgeHandler("artifact_gc", async (request, trace) => {
 			}
 
 			const storage: ArtifactGcStorageProvider = createRoutedArtifactGcStorageProvider({
-				concurrency: 4,
+				concurrency: 12,
 				hasBudget: () => remainingMs() > 2_000 && !workerSignal.aborted,
 				removeSupabase: async (object, gcLeaseId) => {
 					const { data, error } = await withAbortSignal(
@@ -390,6 +392,17 @@ Deno.serve(tracedEdgeHandler("artifact_gc", async (request, trace) => {
 					}
 					if (!claimInvalid) {
 						const deletedProfileStore: CompanyObjectGcWorkerStore = {
+							renewLease: async (job) => {
+								const { error } = await withAbortSignal(
+									client.rpc("qorpera_renew_deleted_profile_object_gc", {
+										p_profile_id: job.profileId,
+										p_lease_id: job.leaseId,
+										p_object_sha256s: job.objects.map((object) => object.sha256),
+									}),
+									workerSignal,
+								);
+								if (error) throw new Error("Deleted profile object cleanup lease renewal failed");
+							},
 							complete: async (job) => {
 								const { error } = await withAbortSignal(
 									client.rpc("qorpera_complete_deleted_profile_object_gc", {
@@ -420,10 +433,50 @@ Deno.serve(tracedEdgeHandler("artifact_gc", async (request, trace) => {
 					}
 				}
 			}
+
+			let memberChatImages: MemberChatImageGcResult | { error: true } | { deferred: true };
+			const memberChatImageBudgetMs = Math.min(25_000, remainingMs());
+			if (memberChatImageBudgetMs <= 2_000 || workerSignal.aborted) {
+				memberChatImages = { deferred: true };
+			} else {
+				try {
+					memberChatImages = await runMemberChatImageGc(
+						{
+							claim: async (limit) => {
+								const { data, error } = await withAbortSignal(
+									client.rpc("qorpera_claim_member_chat_image_gc", { p_limit: limit }),
+									workerSignal,
+								);
+								if (error) throw new Error("Member chat image cleanup claim failed");
+								return data;
+							},
+							remove: async (paths) => {
+								const { error } = await client.storage.from("qorpera-member-chat-images").remove(paths, workerSignal);
+								if (error) throw new Error("Member chat image removal failed");
+							},
+							complete: async (paths) => {
+								const { data, error } = await withAbortSignal(
+									client.rpc("qorpera_complete_member_chat_image_gc", {
+										p_object_names: paths,
+									}),
+									workerSignal,
+								);
+								if (error || !Number.isSafeInteger(data)) throw new Error("Member chat image cleanup completion failed");
+								return data as number;
+							},
+						},
+						{ limit: 100, batchSize: 25, budgetMs: memberChatImageBudgetMs },
+					);
+				} catch {
+					memberChatImages = { error: true };
+				}
+			}
+
 			return jsonResponse({
 				deletedProfileObjects,
 				companyStorage,
 				folderObjects,
+				memberChatImages,
 				...(reconciliationFailed > 0 ? { reconciliationFailed } : {}),
 			});
 		},

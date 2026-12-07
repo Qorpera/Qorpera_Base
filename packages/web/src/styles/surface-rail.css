@@ -11,7 +11,6 @@
 .rail-compact .rail-surface-group { justify-items: center; width: 100%; }
 .rail-compact .rail-surface-title,
 .rail-compact .rail-surface-text,
-.rail-compact .rail-surface-proposed,
 .rail-compact .surface-conflict-paths { display: none; }
 .rail-compact .rail-surface {
 	width: 56px; min-height: 56px; padding: 4px; justify-content: center; gap: 0;
@@ -201,27 +200,6 @@
 .rail-surface.active .rail-surface-sub,
 .rail-surface.active .rail-surface-crew-more { color: var(--rail-selection-sub); }
 @keyframes surface-breathe { 50% { opacity: 0.35; transform: scale(0.8); } }
-.rail-surface-proposed {
-	display: flex; align-items: center; gap: 10px; min-height: 44px; margin-top: 2px; padding: 0 6px 0 10px;
-	border: 1px dashed color-mix(in srgb, var(--text) 14%, transparent); border-radius: 12px;
-	background: color-mix(in srgb, var(--text) 2.5%, transparent); color: var(--rail-small); font-size: 13px; font-weight: 520;
-}
-.rail-surface-proposed .rail-surface-name { flex: 1; color: var(--rail-small); font-size: 13px; font-weight: 550; }
-.rail-surface-proposed .surface-tile { opacity: 0.78; }
-.rail-proposed-tag {
-	flex: none; padding: 1px 6px; border-radius: 999px; background: color-mix(in srgb, var(--text) 7%, transparent);
-	color: var(--rail-small); font-size: 10.5px; font-weight: 600;
-}
-.rail-proposed-actions { display: inline-flex; align-items: center; gap: 2px; flex: none; }
-.rail-proposed-btn {
-	display: grid; place-items: center; width: 22px; height: 22px; padding: 0; border: 0; border-radius: 50%;
-	background: none; color: var(--rail-small); cursor: default;
-	transition: background-color var(--motion-fast) ease, color var(--motion-fast) ease;
-}
-.rail-proposed-btn .icon { width: 12px; height: 12px; stroke-width: 2.3; }
-.rail-proposed-btn.is-approve:hover:not(:disabled) { background: var(--agent-active); color: #fff; }
-.rail-proposed-btn.is-dismiss:hover:not(:disabled) { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger); }
-.rail-proposed-btn:disabled { opacity: 0.45; cursor: default; }
 
 .rail-surface-sub.rail-surface-crew { display: flex; align-items: center; gap: 2px; min-height: 22px; overflow: visible; }
 .surface-crew.is-mini.is-highlighted { border-radius: 50%; box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 55%, transparent); }
@@ -256,7 +234,6 @@
 .rail-surface.active .surface-tile > .rail-mention {
 	background: var(--rail-selection-text); color: var(--rail-selection); box-shadow: 0 0 0 2px var(--rail-selection);
 }
-.surface-changes { display: grid; grid-template-columns: minmax(0, 1fr); padding: 1px 0 4px; }
 .surface-change, .surface-variant {
 	display: flex; align-items: center; gap: 8px; min-height: 30px; padding: 0 6px 0 46px; border-radius: 8px;
 	color: var(--text); font-size: 12.5px;
@@ -275,8 +252,6 @@
 .surface-change.is-hidden .surface-change-title, .surface-change.is-merged .surface-change-title { color: var(--rail-small); }
 .surface-change.is-conflicted { align-items: center; }
 .surface-change.is-conflicted .surface-change-title { color: var(--text); }
-.surface-change-mark { display: grid; place-items: center; width: 24px; color: var(--agent-active); }
-.surface-change-mark .icon { width: 12px; height: 12px; stroke-width: 2.6; }
 .surface-change-merged { color: var(--agent-active); font-size: 11px; font-weight: 600; }
 .surface-variant { width: 100%; border: 0; background: none; font: inherit; text-align: left; cursor: default; }
 .surface-radio {

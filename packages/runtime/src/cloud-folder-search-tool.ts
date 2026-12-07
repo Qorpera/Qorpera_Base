@@ -867,7 +867,6 @@ export function folderSearchText(
 		const token = seal(laid.next, carried, showsFile, nextPrior);
 		return `${laid.prefix}. More: call again with cursor ${token}`;
 	};
-
 	const whole = lay(units.length);
 	if (units.length === 0 || fitsOneResult(whole.text)) return finish(units.length, whole);
 
@@ -890,7 +889,6 @@ export function folderSearchText(
 			return finish(low, best);
 		}
 	}
-
 	const hit = page.hits[0];
 	if (hit && (hit.before?.length || hit.after?.length)) {
 		const bare = hitUnit(hit, false);

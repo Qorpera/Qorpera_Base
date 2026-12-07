@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import type { JsonValue } from "@qorpera/contracts";
 import { type ConnectorOperationContext, defineConnectorAdapters } from "./cloud-connector-adapter.ts";
 import { cloudConnector } from "./cloud-connector-catalog.ts";
@@ -44,40 +44,151 @@ const GMAIL_METADATA_CONCURRENCY = 5;
 const EMAIL = /^[^\s@<>"]+@[^\s@<>"]+\.[^\s@<>"]+$/;
 const GOOGLE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
-export function createGoogleAccessTokenExchange(client: GoogleOAuthClient) {
+export type GoogleAccessTokenExchange = ((
+	refreshToken: string,
+	fetchImplementation: typeof fetch,
+	signal: AbortSignal,
+) => Promise<string>) & {
+	evict: (refreshToken: string, fetchImplementation: typeof fetch) => void;
+};
+
+const MAX_GOOGLE_TOKEN_CACHE_ENTRIES = 1024;
+
+export function createGoogleAccessTokenExchange(client: GoogleOAuthClient): GoogleAccessTokenExchange {
 	if (!client.clientId || !client.clientSecret || /[\s\0]/.test(client.clientId + client.clientSecret))
 		throw new Error("Google OAuth client is invalid");
-	return async (refreshToken: string, fetchImplementation: typeof fetch, signal: AbortSignal): Promise<string> => {
+	const cacheSecret = randomBytes(32);
+	const cacheKeyFor = (refreshToken: string): string =>
+		createHmac("sha256", cacheSecret).update(refreshToken).digest("base64url");
+	const cachedByFetch = new WeakMap<
+		typeof fetch,
+		Map<string, { readonly token: string; readonly expiresAt: number }>
+	>();
+	interface InflightExchange {
+		readonly promise: Promise<string>;
+		readonly controller: AbortController;
+		waiters: number;
+	}
+	const inflightByFetch = new WeakMap<typeof fetch, Map<string, InflightExchange>>();
+	const exchange = async (
+		refreshToken: string,
+		fetchImplementation: typeof fetch,
+		signal: AbortSignal,
+	): Promise<string> => {
 		if (!/^[A-Za-z0-9_./-]{20,512}$/.test(refreshToken)) throw new Error("Google credential shape is invalid");
-		const body = new URLSearchParams({
-			client_id: client.clientId,
-			client_secret: client.clientSecret,
-			refresh_token: refreshToken,
-			grant_type: "refresh_token",
-		}).toString();
-		const response = await connectorRequest({
-			fetch: fetchImplementation,
-			origin: GOOGLE_TOKEN_ORIGIN,
-			path: GOOGLE_TOKEN_PATH,
-			method: "POST",
-			headers: { "content-type": "application/x-www-form-urlencoded" },
-			body,
-			signal,
-			maximumBytes: 64 * 1024,
-		});
-		if (response.status !== 200) {
-			const refusal = providerRefusal(response, "Google sign-in");
-			throw new ConnectorRequestError(
-				response.status === 400 || response.status === 401 ? "authorization_required" : refusal.reason,
-				response.status === 400 || response.status === 401
-					? "Google no longer accepts this connection. Ask the member to connect the account again."
-					: refusal.message,
-			);
+		if (signal.aborted) {
+			throw signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason ?? "Aborted"));
 		}
-		const token = jsonString(jsonRecord(parseJsonResponse(response)).access_token, 4096);
-		if (!token || !/^[A-Za-z0-9_./-]{20,4096}$/.test(token)) throw new Error("Google access token is invalid");
-		return token;
+		const cacheKey = cacheKeyFor(refreshToken);
+		let cache = cachedByFetch.get(fetchImplementation);
+		if (!cache) {
+			cache = new Map();
+			cachedByFetch.set(fetchImplementation, cache);
+		}
+		const now = Date.now();
+		const cached = cache.get(cacheKey);
+		if (cached) {
+			if (cached.expiresAt > now) return cached.token;
+			cache.delete(cacheKey);
+		}
+		let inflight = inflightByFetch.get(fetchImplementation);
+		if (!inflight) {
+			inflight = new Map();
+			inflightByFetch.set(fetchImplementation, inflight);
+		}
+		let entry = inflight.get(cacheKey);
+		if (!entry) {
+			const controller = new AbortController();
+			const promise = (async (): Promise<string> => {
+				const body = new URLSearchParams({
+					client_id: client.clientId,
+					client_secret: client.clientSecret,
+					refresh_token: refreshToken,
+					grant_type: "refresh_token",
+				}).toString();
+				const response = await connectorRequest({
+					fetch: fetchImplementation,
+					origin: GOOGLE_TOKEN_ORIGIN,
+					path: GOOGLE_TOKEN_PATH,
+					method: "POST",
+					headers: { "content-type": "application/x-www-form-urlencoded" },
+					body,
+					signal: controller.signal,
+					maximumBytes: 64 * 1024,
+				});
+				if (response.status !== 200) {
+					const refusal = providerRefusal(response, "Google sign-in");
+					throw new ConnectorRequestError(
+						response.status === 400 || response.status === 401 ? "authorization_required" : refusal.reason,
+						response.status === 400 || response.status === 401
+							? "Google no longer accepts this connection. Ask the member to connect the account again."
+							: refusal.message,
+					);
+				}
+				const parsed = jsonRecord(parseJsonResponse(response));
+				const token = jsonString(parsed.access_token, 4096);
+				if (!token || !/^[A-Za-z0-9_./-]{20,4096}$/.test(token)) throw new Error("Google access token is invalid");
+				const expiresSec =
+					typeof parsed.expires_in === "number" && Number.isFinite(parsed.expires_in) ? parsed.expires_in : 300;
+				const ttlMs = Math.max(1_000, Math.min(3_000_000, (expiresSec - 60) * 1000));
+				const storeNow = Date.now();
+				if (cache.size >= MAX_GOOGLE_TOKEN_CACHE_ENTRIES && !cache.has(cacheKey)) {
+					for (const [k, v] of cache) {
+						if (v.expiresAt <= storeNow) cache.delete(k);
+					}
+					while (cache.size >= MAX_GOOGLE_TOKEN_CACHE_ENTRIES) {
+						const oldest = cache.keys().next().value;
+						if (oldest === undefined) break;
+						cache.delete(oldest);
+					}
+				}
+				cache.set(cacheKey, { token, expiresAt: storeNow + ttlMs });
+				return token;
+			})();
+			entry = { promise, controller, waiters: 0 };
+			inflight.set(cacheKey, entry);
+			promise
+				.finally(() => {
+					if (inflight?.get(cacheKey) === entry) inflight.delete(cacheKey);
+				})
+				.catch(() => {});
+		}
+		entry.waiters += 1;
+		let active = true;
+		return await new Promise<string>((resolve, reject) => {
+			const onAbort = () => {
+				if (!active) return;
+				active = false;
+				entry.waiters = Math.max(0, entry.waiters - 1);
+				if (entry.waiters === 0) {
+					if (inflight?.get(cacheKey) === entry) inflight.delete(cacheKey);
+					entry.controller.abort(signal.reason);
+				}
+				reject(signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason ?? "Aborted")));
+			};
+			signal.addEventListener("abort", onAbort, { once: true });
+			entry.promise.then(
+				(token) => {
+					if (!active) return;
+					active = false;
+					entry.waiters = Math.max(0, entry.waiters - 1);
+					signal.removeEventListener("abort", onAbort);
+					resolve(token);
+				},
+				(err) => {
+					if (!active) return;
+					active = false;
+					entry.waiters = Math.max(0, entry.waiters - 1);
+					signal.removeEventListener("abort", onAbort);
+					reject(err);
+				},
+			);
+		});
 	};
+	exchange.evict = (refreshToken: string, fetchImplementation: typeof fetch): void => {
+		cachedByFetch.get(fetchImplementation)?.delete(cacheKeyFor(refreshToken));
+	};
+	return exchange;
 }
 
 async function google(
@@ -358,7 +469,16 @@ async function gmailDraftMessage(
 	const to = addressList(args.to, "recipient");
 	const cc = args.cc === undefined ? [] : addressList(args.cc, "cc");
 	const subject = headerValue(String(args.subject));
-	const from = await gmailProfile(context);
+	const replyId =
+		typeof args.reply_to_message_id === "string" ? googleId(args.reply_to_message_id, "message id") : null;
+	const [from, originalRaw] = await Promise.all([
+		gmailProfile(context),
+		replyId
+			? google(context, `/gmail/v1/users/me/messages/${replyId}`, {
+					query: { format: "metadata", metadataHeaders: ["Message-ID", "References"] },
+				})
+			: Promise.resolve(null),
+	]);
 	const lines = [
 		`From: ${from}`,
 		`To: ${to.join(", ")}`,
@@ -369,15 +489,8 @@ async function gmailDraftMessage(
 		"Content-Transfer-Encoding: base64",
 	];
 	let threadId: string | undefined;
-	if (typeof args.reply_to_message_id === "string") {
-		const id = googleId(args.reply_to_message_id, "message id");
-		const original = jsonRecord(
-			(
-				await google(context, `/gmail/v1/users/me/messages/${id}`, {
-					query: { format: "metadata", metadataHeaders: ["Message-ID", "References"] },
-				})
-			).json,
-		);
+	if (originalRaw) {
+		const original = jsonRecord(originalRaw.json);
 		const payload = jsonRecord(original.payload);
 		const messageId = header(payload, "Message-ID");
 		threadId = jsonString(original.threadId, 64) ?? undefined;
@@ -702,13 +815,13 @@ export function createGmailConnectorAdapters(options: {
 					return addsTrash && filterMatchesBlockedSender(jsonString(criteria.from, 320), normalized);
 				});
 				if (args.unblock === true) {
-					let removed = 0;
-					for (const filter of matchingFilters) {
-						const filterId = jsonString(filter.id, 128);
-						if (!filterId || !GOOGLE_ID.test(filterId)) continue;
-						await google(context, `${filtersPath}/${filterId}`, { method: "DELETE" });
-						removed += 1;
-					}
+					const removeIds = matchingFilters
+						.map((filter) => jsonString(filter.id, 128))
+						.filter((filterId): filterId is string => Boolean(filterId && GOOGLE_ID.test(filterId)));
+					await runBoundedGmailCalls(removeIds, context, async (filterId, scopedContext) => {
+						await google(scopedContext, `${filtersPath}/${filterId}`, { method: "DELETE" });
+					});
+					const removed = removeIds.length;
 					const result: Record<string, JsonValue> = {
 						sender: normalized.sender,
 						blocked: false,

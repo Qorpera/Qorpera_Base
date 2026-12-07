@@ -20,6 +20,7 @@ import { foldLong, shownLength } from "./card-fold.ts";
 import { stoppedCardNote } from "./card-notes.ts";
 import { badge, button, fmtTime, h, icon } from "./dom.ts";
 import { renderEmailDraftCard } from "./email-draft-card.ts";
+import { type GitHubAutosyncCardWatch, renderGitHubAutosyncCard } from "./github-autosync-card.ts";
 import { interfaceEmblem } from "./interface-emblem.ts";
 import {
 	cleanHandle,
@@ -88,6 +89,7 @@ export interface InteractionCardContext {
 	loadEmailDraft?: () => Promise<EmailDraftState>;
 	actEmailDraft?: (action: "save" | "send" | "discard", content: EmailDraftContent) => Promise<EmailDraftState>;
 	mailAddress?: MailAddressCalls;
+	githubAutosync?: GitHubAutosyncCardWatch;
 	image?: (path: string, signal: AbortSignal) => Promise<Blob | null>;
 	app?: (name: string) => InteractionCardApp | undefined;
 	signal?: AbortSignal;
@@ -426,6 +428,7 @@ const SURFACE_LABEL = {
 	takeover: phrase("Computer"),
 	draft: phrase("Draft"),
 	credential: phrase("Sign-in"),
+	github_autosync: phrase("GitHub"),
 } as const;
 
 const OUTCOME_LABEL: Record<InteractionOutcome, string> = {
@@ -473,6 +476,7 @@ function pill(label: string, onClick: () => void, kind: "primary" | "secondary" 
 export function renderInteractionCard(item: InteractionCardItem, context: InteractionCardContext): HTMLElement {
 	const { request } = item;
 	if (isGmailDraft(request)) return renderEmailDraftCard(item, context);
+	if (request.surface === "github_autosync") return renderGitHubAutosyncCard(item, context);
 	const state = interactionState(request, item.answer, context.now);
 	let busy = false;
 	const isBusy = () => busy;

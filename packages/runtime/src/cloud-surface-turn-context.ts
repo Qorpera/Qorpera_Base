@@ -4,6 +4,7 @@ import {
 	IDENTITY_LOGO_PATH,
 	IDENTITY_TOKENS_CSS_PATH,
 	IDENTITY_TOKENS_JSON_PATH,
+	isDirectApplySurface,
 	type PointToChangeTarget,
 	PRODUCT_CATALOG_PATH,
 	PRODUCT_SPECS_PATH,
@@ -12,6 +13,7 @@ import {
 	type StudioPatchOp,
 	SURFACE_IDENTITY_CSS_MOUNT_PATH,
 	SURFACE_KINDS,
+	SURFACE_MAX_PROMPT_CHARS,
 	SURFACE_SHARED_DIR,
 	type SurfaceArchetype,
 	type SurfaceKind,
@@ -530,6 +532,7 @@ export function buildCompanyInterfacesSection(
 
 export interface SurfaceTurnBriefInput {
 	readonly sessionId: string;
+	readonly surfaceId?: string;
 	readonly surfaceSlug: string;
 	readonly surfaceTitle: string;
 	readonly sourceKind?: SurfaceSourceKind;
@@ -565,7 +568,10 @@ export interface SurfaceTurnBriefInput {
 	readonly recordChange?: CloudSurfaceToolsPort["recordChange"];
 	readonly publishArtifact?: CloudSurfaceToolsPort["publishArtifact"];
 	readonly reportProgress?: CloudSurfaceToolsPort["reportProgress"];
+	readonly configureSurfaceRuntime?: CloudSurfaceToolsPort["configureSurfaceRuntime"];
 	readonly surfaceKind?: string;
+	readonly surfaceIcon?: string | null;
+	readonly surfaceArchetype?: SurfaceArchetype | null;
 	readonly memberImages?: readonly SurfaceMemberImage[] | null;
 	readonly viewAttachment?: SurfaceAttachmentReader;
 }
@@ -587,15 +593,32 @@ export interface SurfaceCodingNarratePort {
 	}) => Promise<StudioChatGptVoiceBatchResult>;
 }
 
+export interface SurfaceWholeTurnInput {
+	readonly recorded: string;
+	readonly whole: string;
+}
+
+function firstCharacters(text: string, limit: number): string {
+	return text.length <= limit ? text : Array.from(text).slice(0, limit).join("");
+}
+
+export function parseSurfaceWholeTurnInput(raw: unknown): SurfaceWholeTurnInput | null {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+	const { recorded, whole } = raw as Record<string, unknown>;
+	if (typeof recorded !== "string" || typeof whole !== "string" || !recorded || !whole) return null;
+	if (firstCharacters(whole, SURFACE_MAX_PROMPT_CHARS) !== whole) return null;
+	return { recorded, whole };
+}
+
 export interface SurfaceCodingTurnBinding extends SurfaceTurnBriefInput {
+	readonly wholeTurnInput?: SurfaceWholeTurnInput | null;
 	readonly recordChange?: CloudSurfaceToolsPort["recordChange"];
 	readonly publishArtifact?: CloudSurfaceToolsPort["publishArtifact"];
 	readonly reportProgress?: CloudSurfaceToolsPort["reportProgress"];
+	readonly configureSurfaceRuntime?: CloudSurfaceToolsPort["configureSurfaceRuntime"];
 	readonly stageSurfacePatch?: SurfacePatchToolPort["stageSurfacePatch"];
 	readonly stageSurfaceOpsAction?: SurfaceOpsActionToolPort["stageSurfaceOpsAction"];
-	readonly surfaceIcon?: string | null;
 	readonly surfaceIsGlobal?: boolean | null;
-	readonly surfaceArchetype?: SurfaceArchetype | null;
 	readonly openLayoutOps?: readonly StudioPatchOp[] | null;
 	readonly openScenesOps?: readonly StudioPatchOp[];
 	readonly previewReconciliations?: readonly StudioPreviewReconciliation[] | null;
@@ -611,20 +634,27 @@ export interface SurfaceCodingTurnBinding extends SurfaceTurnBriefInput {
 	readonly getStagedNotePaths?: () => readonly string[];
 }
 
+export const SURFACE_SESSION_REVIEW =
+	"Founders review one session at a time: Preview shows Base (the work already approved) with the open session's staged work on top, never other sessions' unapproved work unless the member combines app tracks, and they approve or discard that session as a whole.";
+
+export const SURFACE_SESSION_CLOSING =
+	"Leave the session as one coherent piece and say in your closing summary what it did as a whole: the founder judges the session by the page and that summary, not change by change.";
+
 export const SURFACE_STAGED_CODING_INSTRUCTIONS =
 	"IMPORTANT — Surface Staged Mode: " +
 	"This session is scoped to a Qorpera Surface — a direct live projection of its codebase or Company Files folder. " +
 	"Commits you make on this session branch stay STAGED for founder Preview and approval and do NOT land on main until the founder approves them. " +
-	"Founders preview multiple unmerged staged changes from concurrent sessions toggled on or off simultaneously in Preview before approving or publishing any of them. " +
+	`${SURFACE_SESSION_REVIEW} ` +
 	'Preview renders static web assets directly from the edge (up to 10,000 files and 512 MiB, 100 MiB per file). For bundled static apps (Vite, React, Next static export, Astro, TypeScript, etc.), configure "preview": { "run": "npm ci && npm run build", "folder": "dist" } (or your stack\'s build command and output folder) in .qorpera/checks.json instead of committing dist/ or other build outputs into git — Qorpera runs warm incremental builds with lockfile-cached dependencies and pre-builds staged changes automatically. For full-stack or server-rendered webapps (Node, Next.js, Astro, SvelteKit, Python, Go, or Docker), declare "site": { "kind": "server" | "hybrid", "folder": "dist", "port": 3000, "healthPath": "/health", "dockerfile": "Dockerfile" } (listen on process.env.PORT and return HTTP 200 on healthPath; omit dockerfile for Railpack builds; on "hybrid", include "preview" to build static assets in "folder" while Qorpera automatically proxies dynamic/API routes to the container; valid site keys are strictly kind, folder, port, healthPath, dockerfile, idleTimeoutSec, memoryMb, vcpuLimit, spaFallback, name, and title — never add unknown keys such as server or proxy; granted app secrets and any linked company database\'s DATABASE_URL are injected into the container at runtime, where DATABASE_URL is read-only in Preview and read-write once published). For simple static sites with no bundler, Preview serves site.folder in .qorpera/checks.json, root index.html, dist/build/out/public, or apps/<repo>*/index.html. ' +
 	"Every staged commit MUST be a real, publishable website or app — NEVER embed a concept switcher, A/B/C option bar, comparison view, or design-question UI into the page itself. " +
-	"When the founder asks for multiple design ideas, website directions, or a multiple choice to flick through, build each direction as its own real, standalone publishable version and stage each commit with coding_record_change using the same optionGroup slug (and optional optionGroupTitle) and the same shared parentSha (capture BASE=$(git rev-parse HEAD) before option 1). Between options, reset the working tree and index cleanly to $BASE with `git read-tree --reset -u $BASE` (and remove any untracked scratch files) without moving HEAD, then build and commit the next option so HEAD advances linearly on the session branch with zero file bleed between options; each option then appears in the Changes sidebar as a multiple-choice picker where the founder can flick through real previews, unselect all, and keep one before approving. " +
+	"When the founder asks for multiple design ideas, website directions, or a multiple choice to flick through, build each direction as its own real, standalone publishable version and stage each commit with coding_record_change using the same optionGroup slug (and optional optionGroupTitle) and the same shared parentSha (capture BASE=$(git rev-parse HEAD) before option 1). Between options, reset the working tree and index cleanly to $BASE with `git read-tree --reset -u $BASE` (and remove any untracked scratch files) without moving HEAD, then build and commit the next option so HEAD advances linearly on the session branch with zero file bleed between options; each option then appears in the session as a multiple-choice picker where the founder can flick through real previews, unselect all, and keep one before approving the session. " +
 	'A .qorpera/checks.json file is optional for simple static Surfaces; for multi-file codebases, run .qorpera/checks.json pre-flight via coding_run_command (runChecks: true) before coding_finish, and optionally set "surfaceGate": "stage" in .qorpera/checks.json to enforce checks automatically before staging (default "none" keeps Preview staging instant). ' +
 	"Keep each staged change atomic, self-contained, and conflict-minimizing: touch only the files needed for this deliverable and avoid unrequested sweeping refactors across shared files. " +
 	"When the founder shares a reference website URL as inspiration, visually study the entire reference page before writing code: open it with headless Chromium or Playwright, dismiss cookie or promo overlays, capture multiple scrolled viewport-sized slices (for example 1440x900 from top to bottom covering hero, mid-page product/app/feature showcases, social proof or comparison bands, and offer/footer, plus mobile 390x844), and inspect each slice individually with coding_run_command (inspectImage). Never stop at a single above-the-fold screenshot and never rely on one tall full-page screenshot (inspectImage fits images within 1920x1200, which shrinks tall full-page shots into unreadable strips). Use the reference website as the structural skeleton and visual vibe — matching its section depth, scroll cadence, typography scale, dark/light contrast rhythm, card and UI framing, and product/app showcase craft — while applying the company's qorpera-identity.css tokens (colors, fonts, radii) unless the founder explicitly asks to change colors. When the founder rejects earlier sketches and points to a reference site, rebuild cleanly around that reference instead of keeping a cramped earlier stub or multi-variant switcher unless they asked for multiple variants. " +
 	"For each cohesive user-visible deliverable you complete, commit cleanly on the current branch and call coding_record_change with a plain founder-facing title, short summary, parentSha, and commitSha before moving to the next change. " +
 	"When this session already has an open staged change and the member's follow-up revises, adjusts, or fixes it, update that existing change in place by passing its changeId to coding_record_change (keeping its original parentSha and passing the new commitSha) instead of creating a duplicate change; pass createNew: true only when adding a distinct new deliverable alongside existing open changes. " +
-	"When all requested deliverables are committed and verified, call coding_finish with the final headSha to stage the session as ready for review.";
+	"When all requested deliverables are committed and verified, call coding_finish with the final headSha to stage the session as ready for review. " +
+	SURFACE_SESSION_CLOSING;
 
 // WHY: Injects global company Identity assets, Surface domain taste (brief.md), Point-to-Change DOM context, and conflict paths directly into scoped coding turns.
 export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
@@ -646,19 +676,42 @@ export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 	if (folderRoot) headerLines.push(`Folder root: ${folderRoot}`);
 
 	const isFolderOnly = Boolean(folderRoot && !repositoryKey);
+	const effectiveArchetype: SurfaceArchetype =
+		binding.surfaceArchetype ??
+		(isFolderOnly ? "studio" : binding.sourceKind === "native_ops" ? "ops" : "live_build");
+	const effectiveSourceKind: SurfaceSourceKind =
+		binding.sourceKind ?? (isFolderOnly ? "folder" : repositoryKey ? "code_repo" : "native_ops");
+	const resolvedKind =
+		binding.surfaceKind && (SURFACE_KINDS as readonly string[]).includes(binding.surfaceKind)
+			? (binding.surfaceKind as SurfaceKind)
+			: undefined;
+	const isDirectApply = isDirectApplySurface({
+		archetype: effectiveArchetype,
+		sourceKind: effectiveSourceKind,
+		kind: resolvedKind,
+		slug: binding.surfaceSlug,
+		icon: binding.surfaceIcon ?? (resolvedKind === "custom" ? "star" : ""),
+	});
 	const sections: string[] = [
 		headerLines.join("\n"),
 		isFolderOnly
-			? "## Surface Projection & Parallel Preview\n" +
-				"This Surface projects its Company Files folder directly into live Preview. " +
-				"Founders can toggle multiple unmerged staged changes from concurrent sessions on and off together in Preview before approving them. " +
+			? "## Surface Projection & Direct Apply\n" +
+				"This Surface projects its Company Files folder directly into the live interface. " +
+				"Changes you stage with `stage_surface_patch` apply automatically when your turn finishes (no preview switch or manual approval step; members can step Back and Forward across versions at any time). " +
 				(binding.isInternalReconciliation
 					? "This is an internal reconciliation turn: submit one `stage_surface_patch` call covering every overlapping file listed below."
-					: "Keep each staged change atomic, self-contained, and conflict-minimizing: stage one `stage_surface_patch` call per independent deliverable (for example, one change per report, article, blog post, or layout/section update) rather than bundling unrelated deliverables into a single change.")
-			: "## Surface Projection & Parallel Preview\n" +
-				'This Surface projects its underlying codebase or Company Files folder directly into the live edge Preview (up to 10,000 files / 512 MiB). For bundled static apps, configure `"preview": { "run": "...", "folder": "dist" }` in `.qorpera/checks.json` instead of committing `dist/` into git (Qorpera runs warm incremental builds with lockfile-cached dependencies). For full-stack server or hybrid apps, set `"site": { "kind": "server" | "hybrid", "folder": "dist", "port": 3000, "healthPath": "/health", "dockerfile": "Dockerfile" }` (valid `site` keys are strictly `kind`, `folder`, `port`, `healthPath`, `dockerfile`, `idleTimeoutSec`, `memoryMb`, `vcpuLimit`, `spaFallback`, `name`, `title`; listen on `process.env.PORT`; granted secrets and linked company `DATABASE_URL` are injected at runtime, where `DATABASE_URL` is read-only in Preview and read-write once published). Simple static sites without a bundler resolve `site.folder`, root `index.html`, `dist`/`build`/`out`/`public`, or `apps/<repo>*/index.html`. ' +
-				"Founders can toggle multiple unmerged staged changes from concurrent sessions on and off together in Preview before approving or publishing them. " +
-				'Whenever you create or edit `.qorpera/checks.json` (and for multi-file codebases), run `coding_run_command` (`runChecks: true`) before `coding_finish` so schema and build checks are verified pre-flight (opt into `"surfaceGate": "stage"` to enforce checks automatically on `coding_finish`, or leave default `"none"` for instant Preview staging). ' +
+					: "Keep each staged change atomic, self-contained, and conflict-minimizing: stage one `stage_surface_patch` call per independent deliverable (for example, one change per report, article, blog post, or layout/section update) rather than bundling unrelated deliverables into a single change, and avoid option groups unless the member explicitly asks to compare choices.")
+			: (isDirectApply ? "## Surface Projection & Direct Apply\n" : "## Surface Projection & Session Review\n") +
+				'This Surface projects its underlying codebase or Company Files folder directly into the live hosted interface (up to 10,000 files / 512 MiB). For bundled static apps, configure `"preview": { "run": "...", "folder": "dist" }` in `.qorpera/checks.json` instead of committing `dist/` into git (Qorpera runs warm incremental builds with lockfile-cached dependencies). For full-stack server or hybrid apps, set `"site": { "kind": "server" | "hybrid", "folder": "dist", "port": 3000, "healthPath": "/health", "dockerfile": "Dockerfile" }` (valid `site` keys are strictly `kind`, `folder`, `port`, `healthPath`, `dockerfile`, `idleTimeoutSec`, `memoryMb`, `vcpuLimit`, `spaFallback`, `name`, `title`; listen on `process.env.PORT`; granted secrets and linked company `DATABASE_URL` are injected at runtime, where `DATABASE_URL` is read-only in Preview and read-write once published). Simple static sites without a bundler resolve `site.folder`, root `index.html`, `dist`/`build`/`out`/`public`, or `apps/<repo>*/index.html`. ' +
+				(binding.sourceKind === "native_ops"
+					? ""
+					: isDirectApply
+						? "Changes you commit and record apply automatically to the live interface when your turn finishes (rebuilding and health-checking before promoting live, with no manual approval ceremony; members can step Back and Forward across versions at any time). Avoid option groups unless the member explicitly asks to compare choices. "
+						: `${SURFACE_SESSION_REVIEW} `) +
+				'Whenever you create or edit `.qorpera/checks.json` (and for multi-file codebases), run `coding_run_command` (`runChecks: true`) before `coding_finish` so schema and build checks are verified pre-flight (opt into `"surfaceGate": "stage"` to enforce checks automatically on `coding_finish`, or leave default `"none"` for instant staging). ' +
+				(binding.configureSurfaceRuntime
+					? 'When this hosted app needs company Vault secrets, runtime environment variables, or a linked company database, call `configure_surface_runtime` with `action: "inspect"` to see available company Vault secret names (never values) and `action: "configure"` (`grantSecrets`, `runtimeEnvConfig`, `linkedDatabaseName`) to wire them directly before finishing — do not stop at a setup banner asking the member to grant saved secrets in Settings. '
+					: "") +
 				"Keep each staged change atomic, self-contained, and conflict-minimizing — touch only the files required for your deliverable and avoid unnecessary edits to unrelated shared files.",
 	];
 
@@ -773,8 +826,8 @@ export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 	}
 
 	const fullPrompt = binding.fullPrompt?.trim();
-	if (fullPrompt && fullPrompt.length > 1400) {
-		sections.push(`## Full Surface Request\n${fullPrompt.slice(0, 16000)}`);
+	if (fullPrompt && Buffer.byteLength(fullPrompt) > 1400) {
+		sections.push(`## Full Surface Request\n${firstCharacters(fullPrompt, SURFACE_MAX_PROMPT_CHARS)}`);
 	}
 
 	const target = binding.pointToChangeTarget;
@@ -1146,7 +1199,9 @@ export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 				lines.push(`- ...and ${conflictDetails.length - maxDetails} more staged changes`);
 			}
 			if (omittedBaseChanges.length > 0) {
-				lines.push("### Omitted Preview Base Changes (removed or toggled off — NOT active in this variant)");
+				lines.push(
+					"### Omitted Preview Base Changes (removed or no longer shown in Preview — NOT active in this variant)",
+				);
 				for (const omitted of omittedBaseChanges.slice(0, 12)) {
 					lines.push(`- ${omitted.title.slice(0, 160)} (${omitted.status})`);
 					if (omitted.summary) lines.push(`  - Summary: ${omitted.summary.slice(0, 400)}`);
@@ -1232,7 +1287,9 @@ export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 				}
 			}
 			if (omittedBaseChanges.length > 0) {
-				lines.push("Omitted preview base changes (removed or toggled off — NOT included in this variant):");
+				lines.push(
+					"Omitted preview base changes (removed or no longer shown in Preview — NOT included in this variant):",
+				);
 				for (const omitted of omittedBaseChanges.slice(0, 12)) {
 					const parts: string[] = [`${omitted.title.slice(0, 160)} (${omitted.status})`];
 					if (omitted.parentSha && omitted.headSha) {

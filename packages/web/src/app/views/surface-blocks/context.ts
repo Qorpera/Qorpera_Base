@@ -77,6 +77,7 @@ export interface SurfaceBlockContext extends SurfaceFileLayer {
 		skip?: readonly string[] | undefined,
 	) => readonly SurfaceFolderFile[];
 	readonly askSurface?: (prompt: string, title?: string) => Promise<void>;
+	readonly why?: (pointer: string | undefined, at: string) => HTMLElement | null;
 }
 
 export interface SurfaceBlockContextInput extends SurfaceFileLayer {
@@ -117,23 +118,19 @@ const STARTER_WORDS: ReadonlySet<string> = new Set([
 	phrase("Grand plan"),
 	phrase("Strategy walkthrough"),
 	phrase("Competing plays"),
-	phrase("Briefings & posts"),
 	phrase("Sketches & visuals"),
 	phrase("Economics"),
 	phrase("How the money works"),
 	phrase("Unit economics"),
-	phrase("Financial memos"),
 	phrase("Market"),
 	phrase("Market & wedge"),
 	phrase("Competitive landscape"),
-	phrase("Market research"),
 	phrase("Market visuals"),
 	phrase("Hypotheses"),
 	phrase("Critical bets"),
 	phrase("Assumptions & kill criteria"),
 	phrase("Video breakdowns"),
-	phrase("Written breakdowns"),
-	phrase("Deep dives"),
+	phrase("Research"),
 	phrase("Now"),
 	phrase("Sales"),
 	phrase("Money"),

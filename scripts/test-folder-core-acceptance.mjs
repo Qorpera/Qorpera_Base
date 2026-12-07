@@ -9,23 +9,25 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "esbuild";
 import {
-	postgrestEndpoints,
+	postgrestStatus,
 	psqlConnectionEnv,
 	sha256 as sha256hex,
 	sqlLiteral as literal,
 } from "./lib/prove-standin.mjs";
 import { expandTestFixture } from "./test-hosted-db.mjs";
-import { hostedDatabase } from "./test-hosted-db-cluster.mjs";
+import { hostedDatabase, sessionOutput } from "./test-hosted-db-cluster.mjs";
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const databaseName = "qorpera_folder_acceptance";
 const readsDatabase = "qorpera_folder_reads";
 const SERVICE = { role: "service_role" };
+// WHY: PostgREST's role gives one call 8 s (migration 20260913000100); the stand-in holds the service's calls to it.
+const ROLE_STATEMENT_TIMEOUT = "8s";
 
 class Database {
-	constructor(run, spawnSession) {
+	constructor(run, runInBackground) {
 		this.run = run;
-		this.spawnSession = spawnSession;
+		this.runInBackground = runInBackground;
 	}
 
 	query(sql) {
@@ -37,42 +39,36 @@ class Database {
 		return out ? JSON.parse(out) : null;
 	}
 
-	rpc(method, args, claims = SERVICE) {
-		const parameters = Object.entries(args).map(([name, value]) => {
-			assert(/^p_[a-z][a-z0-9_]*$/.test(name));
-			return `${name}=>${literal(value)}`;
-		});
-		return this.json(`\\set VERBOSITY verbose
-			begin;
-			select set_config('request.jwt.claims', ${literal(JSON.stringify(claims))}, true) \\g /dev/null
-			select to_jsonb(public.${method}(${parameters.join(",")}));
-			commit;`);
+	async jsonInBackground(sql) {
+		const out = (await this.runInBackground(sql)).trim();
+		return out ? JSON.parse(out) : null;
 	}
 
-	async concurrently(calls) {
-		const sessions = calls.map(({ method, args, claims = SERVICE }) => {
-			const parameters = Object.entries(args).map(([name, value]) => `${name}=>${literal(value)}`);
-			const child = this.spawnSession();
-			let out = "";
-			let err = "";
-			child.stdout.on("data", (d) => {
-				out += d;
-			});
-			child.stderr.on("data", (d) => {
-				err += d;
-			});
-			child.stdin.end(`begin;
-				select set_config('request.jwt.claims', ${literal(JSON.stringify(claims))}, true) \\g /dev/null
-				select to_jsonb(public.${method}(${parameters.join(",")}));
-				commit;\n`);
-			return new Promise((done, fail) =>
-				child.on("close", (code) => (code === 0 ? done(JSON.parse(out.trim())) : fail(new Error(err.trim())))),
-			);
-		});
-		return Promise.all(sessions);
+	rpc(method, args, claims = SERVICE) {
+		return this.json(rpcSql(method, args, claims));
+	}
+
+	rpcInBackground(method, args, claims = SERVICE, statementTimeout = undefined) {
+		return this.jsonInBackground(rpcSql(method, args, claims, statementTimeout));
+	}
+
+	concurrently(calls) {
+		return Promise.all(calls.map(({ method, args, claims }) => this.rpcInBackground(method, args, claims)));
 	}
 }
 
+function rpcSql(method, args, claims, statementTimeout) {
+	const parameters = Object.entries(args).map(([name, value]) => {
+		assert(/^p_[a-z][a-z0-9_]*$/.test(name));
+		return `${name}=>${literal(value)}`;
+	});
+	return `\\set VERBOSITY verbose
+		begin;
+		${statementTimeout ? `set local statement_timeout = ${literal(statementTimeout)};` : ""}
+		select set_config('request.jwt.claims', ${literal(JSON.stringify(claims))}, true) \\g /dev/null
+		select to_jsonb(public.${method}(${parameters.join(",")}));
+		commit;\n`;
+}
 async function bundle(scratch) {
 	const modulePath = join(scratch, "acceptance.mjs");
 	await build({
@@ -183,7 +179,50 @@ async function searchFolder(db, code, objectRoot, environmentId, actor, query) {
 }
 
 function postgrest(db) {
-	return postgrestEndpoints(db);
+	const cancel = { next: null, cancelled: 0 };
+	const answer = async (method, url, body) => {
+		try {
+			const rpc = /^\/rest\/v1\/rpc\/(qorpera_[a-z0-9_]+)$/.exec(url.pathname);
+			if (method === "POST" && rpc) {
+				const cut = cancel.next === rpc[1];
+				if (cut) {
+					cancel.next = null;
+					cancel.cancelled++;
+				}
+				return {
+					status: 200,
+					value: await db.rpcInBackground(rpc[1], JSON.parse(body ?? "{}"), SERVICE, cut ? "1ms" : ROLE_STATEMENT_TIMEOUT),
+				};
+			}
+			if (method === "GET" && url.pathname === "/rest/v1/qorpera_folder_clocks") {
+				assert.equal(url.searchParams.get("select"), "environment_id,last_seq");
+				const ids = /^in\.\(([0-9a-f,-]+)\)$/.exec(url.searchParams.get("environment_id") ?? "");
+				assert(ids, "the clocks are read by environment");
+				return {
+					status: 200,
+					value: await db.jsonInBackground(`select coalesce(jsonb_agg(jsonb_build_object('environment_id', environment_id,
+						'last_seq', last_seq)), '[]') from public.qorpera_folder_clocks
+						where environment_id = any(${literal(`{${ids[1]}}`)}::uuid[])`),
+				};
+			}
+			return { status: 404, value: { code: "PGRST202", details: null, hint: null, message: `No ${method} ${url.pathname}` } };
+		} catch (error) {
+			const failed = /ERROR:\s+([0-9A-Z]{5}):\s*(.*)/.exec(error?.message ?? "");
+			if (!failed) throw error;
+			return { status: postgrestStatus(failed[1]), value: { code: failed[1], details: null, hint: null, message: failed[2] } };
+		}
+	};
+	return {
+		cancel,
+		transport: async (url, request) => {
+			const { status, value } = await answer(request.method, url, request.body);
+			return { status, body: Buffer.from(JSON.stringify(value)) };
+		},
+		fetch: async (input, init = {}) => {
+			const { status, value } = await answer(init.method ?? "GET", new URL(String(input)), init.body);
+			return new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } });
+		},
+	};
 }
 
 const LINES = [
@@ -208,6 +247,8 @@ const SERVICE_LINES = [
 	"a stale save is kept as a conflict copy on its receipt, and the live file stays the other writer's",
 	"a boundary whose answer was lost is asked again under the same key, and saves once",
 	"a new folder, a move and deletes publish as the core's units",
+	"a save of 600 and of 1,500 units publishes in change sets of at most 200 units, each inside the database's " +
+		"8 s; when the database cancels one for its time, nothing of it is saved and the rest goes in smaller ones",
 ];
 
 const LINK_LINES = [
@@ -322,9 +363,13 @@ async function hosted(report) {
 		database.cluster.drop(readsDatabase);
 		database.cluster.admin(`create database ${readsDatabase} template ${databaseName};`);
 		scratch = await mkdtemp(join(tmpdir(), "qorpera-folder-acceptance-"));
+		const storeWrites = { underWay: 0, heldUp: 0 };
 		const db = new Database(
-			(sql) => database.cluster.psql(databaseName, sql, ["-qAt"]),
-			() => database.cluster.spawnPsql(databaseName, ["-qAt", "-v", "ON_ERROR_STOP=1"]),
+			(sql) => {
+				if (storeWrites.underWay > 0) storeWrites.heldUp++;
+				return database.cluster.psql(databaseName, sql, ["-qAt"]);
+			},
+			(sql) => database.cluster.psqlInBackground(databaseName, sql, ["-qAt"]),
 		);
 		const code = await bundle(scratch);
 		const os = code.osPath;
@@ -333,12 +378,25 @@ async function hosted(report) {
 		const replication = {
 			async uploadWithAuthority(profile, hash, bytes, callbacks) {
 				await callbacks.authorize();
-				const result = await store.put(profile, hash, bytes);
+				storeWrites.underWay++;
+				let result;
+				try {
+					result = await store.put(profile, hash, bytes);
+				} finally {
+					storeWrites.underWay--;
+				}
 				await callbacks.confirm();
 				return result;
 			},
 		};
-		const publisher = { publisher: async (method, args) => db.rpc(method, args) };
+		const neverHeldUp = () =>
+			assert.equal(
+				storeWrites.heldUp,
+				0,
+				`${storeWrites.heldUp} database call(s) blocked this process while the object store was writing: the store ` +
+					"gives a write 5 s on this process's clock, so the calls of the code under test go through rpcInBackground",
+			);
+		const publisher = { publisher: (method, args) => db.rpcInBackground(method, args) };
 		const member = { kind: "member", userId: OWNER };
 		const writer = new code.PlatformFolderWriter({ authority: publisher, actor: member, store, replication });
 		const signal = AbortSignal.timeout(600_000);
@@ -397,6 +455,7 @@ async function hosted(report) {
 
 		await report.check(1, async () => {
 			assert.equal(await creator.createDue(5), 1, "one creation is due");
+			neverHeldUp();
 			const made = db.json(`select to_jsonb(c) from public.qorpera_folder_company_creations c where c.profile_id = ${literal(profileId)}`);
 			assert.equal(made.state, "completed", JSON.stringify(made));
 			const tree = code.companyStateSeedTree({
@@ -641,7 +700,7 @@ async function hosted(report) {
 		const links = new Report("F3-LK", LINK_LINES);
 		report.linksReport = links;
 		try {
-			await serviceWrites(service, { db, code, objectRoot, store, replication, env, profileId, member, commit, writeUnit, entry, saved, links });
+			await serviceWrites(service, { db, code, objectRoot, store, replication, env, profileId, member, commit, writeUnit, entry, saved, links, neverHeldUp });
 		} catch (error) {
 			const detail = `the folder service did not start: ${(error?.message ?? String(error)).split("\n")[0].slice(0, 300)}`;
 			for (const [lines, part] of [[SERVICE_LINES, service], [LINK_LINES, links]])
@@ -684,7 +743,7 @@ async function hosted(report) {
 }
 
 async function serviceWrites(report, context) {
-	const { db, code, objectRoot, store, replication, env, profileId, member, commit, writeUnit, entry, saved, links } = context;
+	const { db, code, objectRoot, store, replication, env, profileId, member, commit, writeUnit, entry, saved, links, neverHeldUp } = context;
 	const CHUNK = 4 * 1024 * 1024;
 	const PART = 1024 * 1024;
 	const origin = "https://postgrest.acceptance.invalid";
@@ -819,6 +878,7 @@ async function serviceWrites(report, context) {
 				where not exists (select 1 from public.qorpera_profile_objects o where o.profile_id = ${literal(profileId)} and o.sha256 = h)`);
 			assert.deepEqual(uncatalogued, [], "every manifest and chunk is catalogued");
 			assert(puts > 0, "nothing was put through the gateway's folder service route");
+			neverHeldUp();
 			assert(small.equals(await readBack("machine", "small.md")), "small.md reads back");
 			assert(data.equals(await readBack("machine", "data.bin")), "data.bin reads back");
 			return `${puts} objects put through the gateway's folder service route, change set ${answer.seq}`;
@@ -910,6 +970,51 @@ async function serviceWrites(report, context) {
 			);
 		});
 
+		await report.check(6, async () => {
+			const sizes = (from) => core.commits.slice(from).map((c) => c.ops.length);
+			const folderOf = (round, i) => `machine/bulk/${round}${String(i).padStart(4, "0")}`;
+			const text = (i) => Buffer.from(`cut file ${i}\n`);
+			// WHY: a file's staging costs this stand-in a psql process per call; a new folder is a unit of its own too.
+			const timed = async (round, folders, files = 0) => {
+				for (let i = 0; i < folders; i++) await view.mkdir(folderOf(round, i));
+				for (let i = 0; i < files; i++) await save(`${folderOf(round, i)}.txt`, text(i));
+				const from = core.commits.length;
+				const began = performance.now();
+				let saved = 0;
+				let answer;
+				// WHY: a cancelled call with no other call answered meanwhile opens the core client's circuit for 2 s.
+				for (let asked = 0; asked < 4 && saved < folders + files; asked++) {
+					if (asked > 0) await new Promise((resolve) => setTimeout(resolve, 2_500));
+					answer = await view.publish();
+					saved += answer.paths.filter((p) => p.outcome === "saved").length;
+				}
+				assert.equal(saved, folders + files, `${round}: ${JSON.stringify(answer).slice(0, 400)}`);
+				assert.equal(live(folderOf(round, folders - 1))?.kind, "folder", `${folderOf(round, folders - 1)} is live`);
+				return { from, seconds: (performance.now() - began) / 1000 };
+			};
+			await view.mkdir("machine/bulk");
+			await published("the folder the bulk goes in");
+			const plain = [];
+			for (const count of [600, 1500]) {
+				const { from, seconds } = await timed(`plain${count}-`, count);
+				const whole = Array.from({ length: Math.floor(count / 200) }, () => 200);
+				assert.deepEqual(sizes(from), count % 200 ? [...whole, count % 200] : whole, "change sets of 200 units");
+				plain.push(`${count} units in ${sizes(from).length} change sets in ${seconds.toFixed(1)} s`);
+			}
+
+			stand.cancel.next = "qorpera_folder_commit";
+			const cut = await timed("cut", 200, 10);
+			assert.equal(stand.cancel.cancelled, 1, "the database cancelled one commit");
+			assert.deepEqual(sizes(cut.from), [50, 50, 50, 50, 10], "the cancelled 200 never saved; a quarter the size did");
+			assert(logs.some((line) => line.includes("ran past the database's time limit")), "the cancel was logged");
+			assert.equal(live(`${folderOf("cut", 9)}.txt`)?.file_sha256, sha256hex(text(9)), "a file's bytes after the cancel");
+			assert.equal(
+				db.query(`select count(*) from public.qorpera_folder_entries where environment_id = ${literal(env)}
+					and kind <> 'claim' and path like 'machine/bulk/%'`),
+				String(600 + 1500 + 210),
+			);
+			return `${plain.join("; ")}; 210 units after one cancelled commit in ${cut.seconds.toFixed(1)} s`;
+		});
 		linking = await service.open(
 			{ protocol: 4, environmentId: env, viewId: "acceptance", pass, role: "io" },
 			{ cid: 3, lookup: "found", machine },
@@ -999,7 +1104,7 @@ async function machineReads(report, { cluster, code, objectRoot }) {
 	try {
 		const db = new Database(
 			(sql) => cluster.psql(name, sql, ["-qAt"]),
-			() => cluster.spawnPsql(name, ["-qAt", "-v", "ON_ERROR_STOP=1"]),
+			(sql) => cluster.psqlInBackground(name, sql, ["-qAt"]),
 		);
 		const views = expandTestFixture("639_folder_core_views.test.sql", (file) =>
 			readFileSync(join(repositoryRoot, "supabase/tests", file), "utf8"),
@@ -1397,7 +1502,7 @@ async function company(report, profileId, write) {
 				if (run.status !== 0) throw new Error((run.stderr || "psql failed").trim().split("\n")[0]);
 				return run.stdout;
 			},
-			() => spawn("psql", psqlArgs, { env: psqlEnv, stdio: ["pipe", "pipe", "pipe"] }),
+			(sql) => sessionOutput(spawn("psql", psqlArgs, { env: psqlEnv, stdio: ["pipe", "pipe", "pipe"] }), sql),
 		);
 		await existing(report, db, await bundle(scratch), profileId, write, process.env.QORPERA_ACCEPTANCE_OBJECT_ROOT);
 	} finally {

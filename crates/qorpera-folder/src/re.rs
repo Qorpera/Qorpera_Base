@@ -1735,6 +1735,18 @@ impl Regex {
 		self.meta.find(folded_text).map(|m| m.start())
 	}
 
+	pub fn find_in_ascii_bytes(&self, ascii_bytes: &[u8]) -> Option<usize> {
+		if self.run_on_folded {
+			if let Some(ref meta_ascii) = self.meta_ascii_icase {
+				meta_ascii.find(ascii_bytes).map(|m| m.start())
+			} else {
+				self.meta.find(ascii_bytes).map(|m| m.start())
+			}
+		} else {
+			self.meta.find(ascii_bytes).map(|m| m.start())
+		}
+	}
+
 	pub fn find_in_ascii_folded(&self, ascii_bytes: &[u8]) -> Option<usize> {
 		if self.has_non_ascii_required {
 			return None;

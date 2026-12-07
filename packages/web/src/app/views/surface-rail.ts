@@ -19,7 +19,7 @@ import {
 	sectionNameOk,
 } from "../../cloud/surface-rail-layout.ts";
 import { type MenuEntry, menuPoint, openContextMenu, pressToOpenMenu } from "../../ui/context-menu.ts";
-import { confirmDialog, h, icon, linkHref, setLinkHref } from "../../ui/dom.ts";
+import { confirmDialog, h, linkHref, setLinkHref } from "../../ui/dom.ts";
 import { matchesKey } from "../../ui/keys.ts";
 import { nameDialog } from "../../ui/name-dialog.ts";
 import { presentationLocale, t } from "../../ui/preferences.ts";
@@ -335,46 +335,6 @@ function syncSurfaceRow(
 	}
 }
 
-function proposedSurfaceRow(surface: SurfaceSummary, look: SurfaceLook, busy: boolean): HTMLElement {
-	return h(
-		"div",
-		{ class: "rail-surface-proposed", "data-proposed-surface": surface.slug },
-		surfaceTile(surface, look, "is-small"),
-		h("span", { class: "rail-surface-name" }, surface.title),
-		h("span", { class: "rail-proposed-tag" }, t("Proposed")),
-		h(
-			"span",
-			{ class: "rail-proposed-actions" },
-			h(
-				"button",
-				{
-					type: "button",
-					class: "rail-proposed-btn is-approve",
-					disabled: busy,
-					"aria-label": t("Approve {title}", { title: surface.title }),
-					title: t("Approve surface"),
-					"data-act": "approve-surface",
-					"data-surface": surface.id,
-				},
-				icon("check"),
-			),
-			h(
-				"button",
-				{
-					type: "button",
-					class: "rail-proposed-btn is-dismiss",
-					disabled: busy,
-					"aria-label": t("Dismiss {title}", { title: surface.title }),
-					title: t("Dismiss proposed surface"),
-					"data-act": "dismiss-surface",
-					"data-surface": surface.id,
-				},
-				icon("close"),
-			),
-		),
-	);
-}
-
 export interface SurfaceRailArranger {
 	layout(): SurfaceRailLayout | undefined;
 	canArrange(): boolean;
@@ -399,16 +359,15 @@ export class SurfaceRail {
 	readonly #groups = new Map<string, HTMLElement>();
 	readonly #sectionHeads = new Map<string, { readonly el: HTMLElement; readonly key: string }>();
 	readonly #rows = new Map<string, SurfaceRowEntry & { readonly item: HTMLElement }>();
-	readonly #proposedRows = new Map<string, { readonly el: HTMLElement; readonly key: string }>();
 	readonly #deleting = new Set<string>();
 	readonly #savingFigures = new Map<string, SurfaceFigureId>();
 	#hoveredFigure: { readonly surfaceId: string; readonly figure: SurfaceFigureId } | undefined;
 	#activeSlug: string | undefined;
 	#pendingRevealSlug: string | undefined;
-	#dockObserver: ResizeObserver | undefined;
+	#railObserver: ResizeObserver | undefined;
 	#observedScroll: HTMLElement | undefined;
 	#observedDock: HTMLElement | undefined;
-	#lastDockHeight = 0;
+	#lastVisibleSpan = 0;
 	#shown: readonly unknown[] | undefined;
 	#arranged: ArrangedRail<SurfaceSummary> = { loose: [], sections: [] };
 
@@ -435,7 +394,7 @@ export class SurfaceRail {
 		this.el.addEventListener("contextmenu", (event) => this.#menu(event), { signal });
 		pressToOpenMenu(this.el, signal, (event) => this.#menu(event));
 		this.el.addEventListener("keydown", (event) => this.#keydown(event), { signal });
-		signal.addEventListener("abort", () => this.#stopDockObserver(), { once: true });
+		signal.addEventListener("abort", () => this.#stopRailObserver(), { once: true });
 	}
 
 	canDrag(itemId: string): boolean {
@@ -805,9 +764,7 @@ export class SurfaceRail {
 			(surface) => surfaceLookOf(surface, looks).kind === "inbox",
 		);
 		this.#arranged = arrangeSurfaces(companyOrder, layout);
-		const proposed = state.surfaces.filter((surface) => surface.status === "proposed");
 		const seenActive = new Set<string>();
-		const seenProposed = new Set<string>();
 		const item = (listed: SurfaceSummary): HTMLElement => {
 			const asksMe = askedToPublish(listed, this.#store.userId);
 			const look = surfaceLookOf(listed, looks);
@@ -856,25 +813,6 @@ export class SurfaceRail {
 			}
 			return entry.item;
 		};
-		const proposedItem = (surface: SurfaceSummary): HTMLElement => {
-			seenProposed.add(surface.id);
-			const look = surfaceLookOf(surface, looks);
-			const busy = Boolean(state.busy[`surface:${surface.id}`]);
-			const key = JSON.stringify([
-				surface.slug,
-				surface.title,
-				surfaceFigureOf(surface, look),
-				surfaceTint(look),
-				busy,
-				presentationLocale(),
-			]);
-			let entry = this.#proposedRows.get(surface.id);
-			if (!entry || entry.key !== key) {
-				entry = { el: proposedSurfaceRow(surface, look, busy), key };
-				this.#proposedRows.set(surface.id, entry);
-			}
-			return entry.el;
-		};
 		const group = (id: string): HTMLElement => {
 			let el = this.#groups.get(id);
 			if (!el) {
@@ -886,7 +824,7 @@ export class SurfaceRail {
 		const loose = group(LOOSE_ZONE);
 		loose.className = `rail-surface-group rail-surface-loose${this.#arranged.loose.length ? "" : " is-empty"}`;
 		loose.dataset.dropZone = LOOSE_ZONE;
-		reconcileChildren(loose, [...this.#arranged.loose.map(item), ...proposed.map(proposedItem)]);
+		reconcileChildren(loose, this.#arranged.loose.map(item));
 		const sections = this.#arranged.sections.map((section) => {
 			const titleId = `rail-surface-section-${section.id}`;
 			const el = group(`${SECTION_ZONE}${section.id}`);
@@ -920,17 +858,16 @@ export class SurfaceRail {
 		for (const id of [...this.#groups.keys()]) if (!zones.has(id)) this.#groups.delete(id);
 		for (const id of [...this.#sectionHeads.keys()]) if (!sectionIds.has(id)) this.#sectionHeads.delete(id);
 		for (const id of [...this.#rows.keys()]) if (!seenActive.has(id)) this.#rows.delete(id);
-		for (const id of [...this.#proposedRows.keys()]) if (!seenProposed.has(id)) this.#proposedRows.delete(id);
 		if (activeSlug !== this.#activeSlug) this.#pendingRevealSlug = activeSlug;
 		reconcileChildren(this.el, [loose, ...sections]);
-		this.el.hidden = this.#arranged.loose.length + proposed.length + this.#arranged.sections.length === 0;
+		this.el.hidden = this.#arranged.loose.length + this.#arranged.sections.length === 0;
 		this.#shown = deps;
 		this.#activeSlug = activeSlug;
 		this.revealActive();
 	}
 
 	revealActive(): void {
-		this.#syncDockObserver();
+		this.#syncRailObserver();
 		if (this.#pendingRevealSlug) this.#revealActiveRow();
 	}
 
@@ -941,9 +878,9 @@ export class SurfaceRail {
 		const active = [...this.#rows.values()].find((entry) => entry.el.dataset.surfaceSlug === slug)?.el;
 		if (!scroll || !active) return;
 		this.#pendingRevealSlug = undefined;
-		const dock = scroll.querySelector<HTMLElement>(":scope > .rail-dock");
+		const dock = scroll.querySelector<HTMLElement>(":scope > .rail-dock") ?? undefined;
 		const dockRect = dock?.getBoundingClientRect();
-		this.#lastDockHeight = dockRect?.height ?? 0;
+		this.#lastVisibleSpan = this.#visibleSpan(scroll, dock);
 		if (scroll.scrollHeight <= scroll.clientHeight) return;
 		const scrollRect = scroll.getBoundingClientRect();
 		const rowRect = active.getBoundingClientRect();
@@ -960,58 +897,61 @@ export class SurfaceRail {
 		}
 	}
 
-	#stopDockObserver(): void {
-		this.#dockObserver?.disconnect();
-		this.#dockObserver = undefined;
-		this.#observedScroll = undefined;
-		this.#observedDock = undefined;
-		this.#lastDockHeight = 0;
+	#visibleSpan(scroll: HTMLElement, dock: HTMLElement | undefined): number {
+		const dockRect = dock?.getBoundingClientRect();
+		const dockHeight = dockRect && dockRect.height > 0 ? dockRect.height : 0;
+		return Math.max(0, scroll.getBoundingClientRect().height - dockHeight);
 	}
 
-	#syncDockObserver(): void {
+	#observeRailElements(scroll: HTMLElement, dock: HTMLElement | undefined): void {
+		this.#railObserver?.disconnect();
+		this.#railObserver = undefined;
+		if (typeof ResizeObserver === "undefined") return;
+		this.#railObserver = new ResizeObserver(() => this.#handleRailResize());
+		this.#railObserver.observe(scroll);
+		if (dock) this.#railObserver.observe(dock);
+	}
+
+	#stopRailObserver(): void {
+		this.#railObserver?.disconnect();
+		this.#railObserver = undefined;
+		this.#observedScroll = undefined;
+		this.#observedDock = undefined;
+		this.#lastVisibleSpan = 0;
+	}
+
+	#syncRailObserver(): void {
 		const scroll = this.el.closest<HTMLElement>(".rail-scroll") ?? undefined;
 		const dock = scroll?.querySelector<HTMLElement>(":scope > .rail-dock") ?? undefined;
 		if (!scroll) {
-			this.#stopDockObserver();
+			this.#stopRailObserver();
 			return;
 		}
 		if (scroll !== this.#observedScroll) {
-			this.#dockObserver?.disconnect();
-			this.#dockObserver = undefined;
 			this.#observedScroll = scroll;
 			this.#observedDock = dock;
-			this.#lastDockHeight = dock?.getBoundingClientRect().height ?? 0;
-			if (dock && typeof ResizeObserver !== "undefined") {
-				this.#dockObserver = new ResizeObserver(() => this.#handleDockResize());
-				this.#dockObserver.observe(dock);
-			}
+			this.#lastVisibleSpan = this.#visibleSpan(scroll, dock);
+			this.#observeRailElements(scroll, dock);
 			return;
 		}
 		if (dock === this.#observedDock) return;
-		this.#dockObserver?.disconnect();
-		this.#dockObserver = undefined;
 		this.#observedDock = dock;
-		if (dock) {
-			if (typeof ResizeObserver !== "undefined") {
-				this.#dockObserver = new ResizeObserver(() => this.#handleDockResize());
-				this.#dockObserver.observe(dock);
-			}
-			this.#handleDockResize();
-		} else {
-			this.#lastDockHeight = 0;
-		}
+		this.#observeRailElements(scroll, dock);
+		this.#handleRailResize();
 	}
 
-	#handleDockResize(): void {
+	#handleRailResize(): void {
 		const scroll = this.#observedScroll;
-		const dock = this.#observedDock;
-		if (!scroll || !dock || !scroll.isConnected || !dock.isConnected) return;
-		const dockRect = dock.getBoundingClientRect();
-		const nextHeight = dockRect.height;
-		const prevHeight = this.#lastDockHeight;
-		this.#lastDockHeight = nextHeight;
+		if (!scroll || !scroll.isConnected) return;
+		const dock = this.#observedDock?.isConnected ? this.#observedDock : undefined;
+		const scrollRect = scroll.getBoundingClientRect();
+		const dockRect = dock?.getBoundingClientRect();
+		const dockHeight = dockRect && dockRect.height > 0 ? dockRect.height : 0;
+		const nextSpan = Math.max(0, scrollRect.height - dockHeight);
+		const prevSpan = this.#lastVisibleSpan;
+		this.#lastVisibleSpan = nextSpan;
 		if (
-			nextHeight <= prevHeight + 0.5 ||
+			nextSpan >= prevSpan - 0.5 ||
 			!this.#activeSlug ||
 			this.#pendingRevealSlug ||
 			scroll.scrollHeight <= scroll.clientHeight
@@ -1020,15 +960,13 @@ export class SurfaceRail {
 		}
 		const active = [...this.#rows.values()].find((entry) => entry.el.dataset.surfaceSlug === this.#activeSlug)?.el;
 		if (!active) return;
-		const scrollRect = scroll.getBoundingClientRect();
 		const rowRect = active.getBoundingClientRect();
 		const scale = uiScale();
 		const margin = 8 * scale;
 		const visibleTop = scrollRect.top + 16 * scale;
-		const prevVisibleBottom =
-			prevHeight > 0 ? Math.min(scrollRect.bottom, scrollRect.bottom - prevHeight) : scrollRect.bottom;
+		const prevVisibleBottom = scrollRect.top + prevSpan;
 		if (rowRect.top >= prevVisibleBottom || rowRect.bottom <= visibleTop) return;
-		const visibleBottom = Math.min(scrollRect.bottom, dockRect.top);
+		const visibleBottom = dockHeight > 0 ? Math.min(scrollRect.bottom, dockRect!.top) : scrollRect.bottom;
 		if (rowRect.bottom + margin <= visibleBottom) return;
 		const maxPush = Math.max(0, rowRect.top - margin - visibleTop);
 		const needed = Math.min(maxPush, rowRect.bottom + margin - visibleBottom);
@@ -1041,20 +979,6 @@ export class SurfaceRail {
 		const title = (event.target as Element).closest<HTMLElement>("[data-surface-section]");
 		if (title) {
 			this.#sectionMenu(event, title);
-			return;
-		}
-		const target = (event.target as Element).closest<HTMLElement>("[data-act]");
-		if (!target || !this.el.contains(target)) return;
-		event.preventDefault();
-		const { act, surface } = target.dataset;
-		const store = this.#store;
-		switch (act) {
-			case "approve-surface":
-				if (surface) void store.approveProposedSurface(surface);
-				return;
-			case "dismiss-surface":
-				if (surface) void store.archiveSurface(surface);
-				return;
 		}
 	}
 }

@@ -119,60 +119,6 @@ describe("the surface rail", () => {
 		store.dispose();
 	});
 
-	it("renders proposed surfaces calmly with 1-click Approve and Dismiss actions", async () => {
-		const proposedApp = summary({
-			id: "55555555-5555-4555-8555-555555555511",
-			slug: "meditation-app",
-			title: "Meditation App",
-			status: "proposed",
-		});
-		const proposedPress = summary({
-			id: "55555555-5555-4555-8555-555555555512",
-			slug: "press-kit",
-			title: "Press Kit",
-			status: "proposed",
-		});
-		const approveProposedSurface = vi.fn(async () => ({ ...proposedApp, status: "active" as const }));
-		const archiveSurface = vi.fn(async () => ({ ...proposedPress, status: "archived" as const }));
-		const store = storeWith(
-			fakeClient({
-				listSurfaces: vi.fn(async () => [summary(), proposedApp, proposedPress]),
-				approveProposedSurface,
-				archiveSurface,
-			}),
-		);
-		await store.load();
-		const rail = new SurfaceRail(store, COMPANY, new AbortController().signal);
-		document.body.append(rail.el);
-		rail.update("website");
-
-		const proposedRows = [...rail.el.querySelectorAll(".rail-surface-proposed")];
-		expect(proposedRows.map((row) => row.querySelector(".rail-surface-name")?.textContent)).toEqual([
-			"Meditation App",
-			"Press Kit",
-		]);
-		expect(proposedRows[0]?.querySelector(".rail-proposed-tag")?.textContent).toBe("Proposed");
-		expect(rail.el.querySelectorAll("a.rail-surface")).toHaveLength(1);
-
-		rail.el
-			.querySelector<HTMLButtonElement>(`[data-act="approve-surface"][data-surface="${proposedApp.id}"]`)!
-			.click();
-		await flush();
-		rail.update("website");
-		expect(approveProposedSurface).toHaveBeenCalledWith(proposedApp.id);
-		expect(rail.el.querySelectorAll("a.rail-surface")).toHaveLength(2);
-		expect(rail.el.querySelectorAll(".rail-surface-proposed")).toHaveLength(1);
-
-		rail.el
-			.querySelector<HTMLButtonElement>(`[data-act="dismiss-surface"][data-surface="${proposedPress.id}"]`)!
-			.click();
-		await flush();
-		rail.update("website");
-		expect(archiveSurface).toHaveBeenCalledWith(proposedPress.id);
-		expect(rail.el.querySelectorAll(".rail-surface-proposed")).toHaveLength(0);
-		store.dispose();
-	});
-
 	describe("Delete in the right-click menu", () => {
 		const inbox = summary({
 			id: "55555555-5555-4555-8555-555555555555",
@@ -416,14 +362,17 @@ describe("the surface rail", () => {
 });
 
 describe("the surface page", () => {
-	it("draws a thin bar with Publish, mounts the real view, and holds a session merged with its drawer open", async () => {
+	it("draws a thin bar with Publish, mounts the real view, and approves the open session from its two-step Approve", async () => {
+		const approveSessionAll = vi.fn(async () =>
+			session(["merged", "merged", "merged"], { state: "completed", hasActiveChat: false }),
+		);
 		const client = fakeClient({
 			listSurfaces: vi.fn(async () => [summary({ unpublishedChangeCount: 2 })]),
 			getSurfaceWorkspace: vi.fn(async () => ({
 				...workspace([session(["merged", "merged", "staged"])]),
 				surface: summary({ unpublishedChangeCount: 2 }),
 			})),
-			approveSurfaceChange: vi.fn(async () => session(["merged", "merged", "merged"], { hasActiveChat: true })),
+			approveSessionAll,
 		});
 		const store = storeWith(client);
 		await store.load();
@@ -448,27 +397,30 @@ describe("the surface page", () => {
 		view.update();
 		const drawer = view.el.querySelector(".surface-drawer")!;
 		expect(drawer.classList.contains("is-open")).toBe(true);
-		expect(drawer.querySelector(".surface-changes-toggle")?.textContent).toBe("1 change ready");
+		expect(store.state.mode).toBe("preview");
+		expect(drawer.querySelector(".surface-changes, .surface-changes-toggle, .surface-switch")).toBeNull();
+		expect(drawer.querySelector(".surface-drawer-change")).toBeNull();
 		expect(drawer.querySelector('[data-act="approve"]')).toBeNull();
-		drawer.querySelector<HTMLButtonElement>(".surface-changes-toggle")!.click();
-		drawer.querySelector<HTMLButtonElement>(`[data-act="open-change"][data-change="${CHANGES[2]}"]`)?.click();
-		const approveBtn = drawer.querySelector<HTMLElement>(`[data-act="approve"][data-change="${CHANGES[2]}"]`)!;
+		const acts = drawer.querySelector<HTMLElement>(".surface-session-acts")!;
+		expect(acts.querySelector(".surface-session-discard")?.textContent).toBe("Discard");
+		const approveBtn = acts.querySelector<HTMLElement>('.surface-session-approve[data-act="approve-all"]')!;
+		expect(approveBtn.textContent).toBe("Approve");
 		expect(approveBtn.querySelector(".surface-approve-face.is-ghost")?.getAttribute("data-text")).toBe("Confirm");
 		approveBtn.click();
-		const confirmBtn = drawer.querySelector<HTMLElement>(`[data-act="approve"][data-change="${CHANGES[2]}"]`)!;
+		const confirmBtn = drawer.querySelector<HTMLElement>('.surface-session-approve[data-act="approve-all"]')!;
 		expect(confirmBtn.classList.contains("is-confirming")).toBe(true);
+		expect(confirmBtn.dataset.armed).toBe("true");
 		expect(confirmBtn.textContent).toBe("Confirm");
+		expect(confirmBtn.getAttribute("aria-label")).toBe("Confirm");
 		expect(confirmBtn.querySelector(".surface-approve-face.is-ghost")?.getAttribute("data-text")).toBe("Approve");
+		expect(approveSessionAll).not.toHaveBeenCalled();
 		confirmBtn.click();
 		await flush();
 		await flush();
 		view.update();
-		expect(drawer.querySelector(".surface-done strong")?.textContent).toBe("All changes merged");
-		expect(view.el.querySelector(".surface-toast")?.textContent).toContain("Change 3");
-		drawer.querySelector<HTMLElement>(".surface-done [data-act='close']")!.click();
-		await flush();
-		view.update();
-		expect(drawer.classList.contains("is-open")).toBe(false);
+		expect(approveSessionAll).toHaveBeenCalledWith(SESSION);
+		expect(view.el.querySelector(".surface-toast")?.textContent).toContain("Forudbestilling & konvertering");
+		expect(store.state.drawer).toBeUndefined();
 		expect(store.workspace(SURFACE)?.recentHistory.map((item) => item.id)).toEqual([SESSION]);
 		view.dispose();
 		store.dispose();
@@ -798,6 +750,8 @@ describe("the surface page", () => {
 		const input = view.el.querySelector<HTMLTextAreaElement>(".surface-input")!;
 		expect(document.activeElement).toBe(input);
 
+		store.openDrawer(SURFACE, SESSION);
+		view.update();
 		input.value = "Gør knappen roligere";
 		view.el
 			.querySelector<HTMLFormElement>(".surface-composer")!
@@ -807,7 +761,6 @@ describe("the surface page", () => {
 			target,
 			originKind: "point_to_change",
 			originLabel: "PreorderCta · /pricing",
-			previewBaseChangeIds: [CHANGES[0]],
 		});
 		expect(view.el.querySelector(".surface-target-pill")).toBeNull();
 		view.dispose();
@@ -848,15 +801,14 @@ describe("the surface page", () => {
 		const drawer = view.el.querySelector(".surface-drawer")!;
 		expect(drawer.querySelector(".surface-drawer-change.is-conflicted")).toBeNull();
 		expect(drawer.querySelector('[data-act="reconcile"]')).toBeNull();
-		drawer.querySelector<HTMLButtonElement>(".surface-changes-toggle")!.click();
-		drawer.querySelector<HTMLButtonElement>(`[data-act="open-change"][data-change="${CHANGES[0]}"]`)?.click();
-		expect(drawer.querySelector(`[data-act="approve"][data-change="${CHANGES[0]}"]`)).not.toBeNull();
+		expect(drawer.querySelector('.surface-session-acts [data-act="approve-all"]')).not.toBeNull();
 		view.dispose();
 		store.dispose();
 	});
 
-	it("folds an agent's changes into one box, keeps focus on its controls, and approves them all from it", async () => {
-		const approveSessionAll = vi.fn(async () => session(["merged", "merged"], { state: "completed" }));
+	it("holds a session's Approve and Discard until it stops working, arms one at a time, and approves it all on the second press", async () => {
+		const approved = deferred<SurfaceSession>();
+		const approveSessionAll = vi.fn(() => approved.promise);
 		let state: SurfaceSession["state"] = "running";
 		const client = fakeClient({
 			getSurfaceWorkspace: vi.fn(async () => workspace([session(["staged", "staged"], { state })])),
@@ -870,40 +822,43 @@ describe("the surface page", () => {
 		store.openDrawer(SURFACE, SESSION);
 		view.update();
 		const drawer = view.el.querySelector(".surface-drawer")!;
-		const toggle = () => drawer.querySelector<HTMLButtonElement>(".surface-changes-toggle")!;
-		expect(toggle().textContent).toBe("2 changes ready");
-		expect(drawer.querySelector('[data-act="approve-all"]')).toBeNull();
-		toggle().focus();
-		toggle().click();
-		expect(toggle().getAttribute("aria-expanded")).toBe("true");
-		expect(document.activeElement).toBe(toggle());
-		expect(drawer.querySelectorAll(".surface-drawer-change")).toHaveLength(2);
-		expect(drawer.querySelector('[data-act="approve-all"]')).toBeNull();
+		expect(drawer.querySelector(".surface-drawer-working")).not.toBeNull();
+		expect(drawer.querySelector(".surface-session-acts")).toBeNull();
+		expect(drawer.querySelector('[data-act="approve-all"], [data-act="discard-session-armed"]')).toBeNull();
+		expect(
+			drawer.querySelector(
+				'.surface-changes, .surface-switch, [data-act="toggle"], [data-act="fold-changes"], [data-act="open-change"]',
+			),
+		).toBeNull();
 
 		state = "ready";
 		await store.refreshWorkspace(SURFACE);
 		view.update();
-		const row = drawer.querySelector<HTMLButtonElement>(`[data-act="open-change"][data-change="${CHANGES[1]}"]`)!;
-		row.click();
-		expect(document.activeElement).toBe(
-			drawer.querySelector(`[data-act="open-change"][data-change="${CHANGES[1]}"]`),
-		);
-		expect(drawer.querySelector(".surface-drawer-change.is-expanded")?.getAttribute("data-change")).toBe(CHANGES[1]);
-		drawer.querySelector<HTMLButtonElement>(".surface-changes-fold")!.click();
-		expect(document.activeElement).toBe(drawer.querySelector(".surface-changes-fold"));
-		expect(drawer.querySelectorAll(".surface-drawer-change")).toHaveLength(0);
-		drawer.querySelector<HTMLButtonElement>(".surface-changes-fold")!.click();
+		const approveOf = () => drawer.querySelector<HTMLButtonElement>(".surface-session-approve")!;
+		const discardOf = () => drawer.querySelector<HTMLButtonElement>(".surface-session-discard")!;
+		expect(drawer.querySelectorAll(".surface-session-acts")).toHaveLength(1);
+		expect(drawer.querySelectorAll('[data-act="approve-all"]')).toHaveLength(1);
+		expect(approveOf().textContent).toBe("Approve");
+		expect(discardOf().textContent).toBe("Discard");
+		expect(drawer.querySelector(".surface-drawer-change, .surface-changes")).toBeNull();
 
-		const approveAll = drawer.querySelector<HTMLButtonElement>('[data-act="approve-all"]')!;
-		expect(approveAll.textContent).toBe("Approve all");
-		approveAll.click();
-		const confirm = drawer.querySelector<HTMLButtonElement>('[data-act="approve-all"]')!;
-		expect(confirm.classList.contains("is-confirming")).toBe(true);
-		expect(confirm.textContent).toBe("Confirm");
+		discardOf().click();
+		expect(discardOf().classList.contains("is-confirming")).toBe(true);
+		approveOf().click();
+		expect(approveOf().classList.contains("is-confirming")).toBe(true);
+		expect(approveOf().textContent).toBe("Confirm");
+		expect(discardOf().classList.contains("is-confirming")).toBe(false);
+		expect(discardOf().textContent).toBe("Discard");
 		expect(approveSessionAll).not.toHaveBeenCalled();
-		confirm.click();
+		approveOf().click();
 		await flush();
 		expect(approveSessionAll).toHaveBeenCalledWith(SESSION);
+		view.update();
+		expect(approveOf().disabled).toBe(true);
+		expect(discardOf().disabled).toBe(true);
+		approved.resolve(session(["merged", "merged"], { state: "completed" }));
+		await flush();
+		expect(approveSessionAll).toHaveBeenCalledTimes(1);
 		view.dispose();
 		store.dispose();
 	});
@@ -1664,7 +1619,7 @@ describe("the surface page", () => {
 		}
 	});
 
-	it("renders Retry preview button on failed door frames, Failed session badges & Retry action, pending merge toast, and publish errors in the publish window", async () => {
+	it("renders Retry preview button on failed door frames, Failed session lines & Retry in the open session, pending merge toast, and publish errors in the publish window", async () => {
 		const controller = new AbortController();
 		const onRetry = vi.fn();
 		const door = new SurfaceDoorStage(controller.signal, { onRetry });
@@ -1747,14 +1702,28 @@ describe("the surface page", () => {
 
 		expect(view.el.querySelector(".surface-bar")?.textContent).not.toContain("Failed");
 
-		const cards = [...view.el.querySelectorAll<HTMLElement>(".surface-overview-card.is-agent")];
-		expect(cards[0]?.dataset.session).toBe(failedSession.id);
-		expect(cards[0]?.classList.contains("is-failed")).toBe(true);
-		const retrySessionBtn = cards[0]!.querySelector<HTMLButtonElement>('[data-act="retry-session"]')!;
+		const rows = [...view.el.querySelectorAll<HTMLElement>(".surface-session-row")];
+		expect(rows.map((row) => row.dataset.session)).toEqual([failedSession.id, readySession.id]);
+		expect(rows[0]!.querySelector(".surface-state")?.classList.contains("is-failed")).toBe(true);
+		expect(rows[0]!.querySelector(".surface-session-row-meta")?.textContent).toBe("Failed");
+		expect(rows[1]!.querySelector(".surface-session-row-meta")?.textContent).toBe("Ready");
+		expect(view.el.querySelector('[data-act="retry-session"]')).toBeNull();
+		rows[0]!.click();
+		view.update();
+		expect(store.state.drawer?.sessionId).toBe(failedSession.id);
+		const drawer = view.el.querySelector<HTMLElement>(".surface-drawer")!;
+		expect(
+			[...drawer.querySelectorAll<HTMLButtonElement>(".surface-session-acts button")].map(
+				(button) => button.textContent,
+			),
+		).toEqual(["Approve", "Discard"]);
+		const retrySessionBtn = drawer.querySelector<HTMLButtonElement>('.surface-failed [data-act="retry-session"]')!;
 		expect(retrySessionBtn).not.toBeNull();
 		retrySessionBtn.click();
 		await flush();
 		expect(replySurfaceSession).toHaveBeenCalledWith(failedSession.id, expect.any(String));
+		drawer.querySelector<HTMLButtonElement>('[data-act="back-overview"]')!.click();
+		view.update();
 
 		currentChangeStatus = "merging";
 		await store.approveChange(readySession.id, CHANGES[0]);
@@ -1814,7 +1783,7 @@ describe("the surface page", () => {
 		store.dispose();
 	});
 
-	it("discards one change from its overview card on a second press, keeping the button's size", async () => {
+	it("lists one line per session and discards an open session as a whole on a second press, keeping the button's size", async () => {
 		const ready = session(["staged", "staged"], { id: "33333333-3333-4333-8333-333333333351", title: "Ready" });
 		const waiting = session(["staged"], {
 			id: "33333333-3333-4333-8333-333333333352",
@@ -1829,18 +1798,20 @@ describe("the surface page", () => {
 			title: "Working",
 			state: "running",
 		});
-		const discardSurfaceChange = vi.fn(async (changeId: string) =>
-			changeId === CHANGES[0]
-				? {
-						...ready,
-						changes: [change(CHANGES[0], 1, "discarded"), change(CHANGES[1], 2, "staged")],
-						openChangeCount: 1,
-					}
-				: { ...waiting, changes: [change(CHANGES[2], 1, "discarded")], openChangeCount: 0 },
-		);
+		const quiet = session([], { id: "33333333-3333-4333-8333-333333333354", title: "Quiet" });
+		let active = [ready, waiting, working, quiet];
+		const discardSurfaceSession = vi.fn(async (sessionId: string) => {
+			const ended = active.find((item) => item.id === sessionId)!;
+			active = active.filter((item) => item.id !== sessionId);
+			return {
+				...ended,
+				state: "discarded" as const,
+				changes: ended.changes.map((item) => ({ ...item, status: "discarded" as const })),
+			};
+		});
 		const client = fakeClient({
-			getSurfaceWorkspace: vi.fn(async () => workspace([ready, waiting, working])),
-			discardSurfaceChange,
+			getSurfaceWorkspace: vi.fn(async () => workspace(active)),
+			discardSurfaceSession,
 		});
 		const store = storeWith(client);
 		await store.load();
@@ -1849,42 +1820,74 @@ describe("the surface page", () => {
 		await flush();
 		view.update();
 
-		const card = (id: string) =>
-			view.el.querySelector<HTMLElement>(`.surface-overview-card.is-agent[data-session="${id}"]`)!;
-		const discardOf = (id: string, changeId: string) =>
-			card(id).querySelector<HTMLElement>(`[data-act="discard-change-armed"][data-change="${changeId}"]`);
-		expect(discardOf(working.id, CHANGES[0])).toBeNull();
-		expect(discardOf(waiting.id, CHANGES[2])).not.toBeNull();
+		const drawer = view.el.querySelector<HTMLElement>(".surface-drawer")!;
+		expect(drawer.querySelector(".surface-drawer-head h2")?.textContent).toBe("Sessions");
+		expect(drawer.querySelector('[data-act="approve-shown"]')).toBeNull();
+		const rows = () => [...drawer.querySelectorAll<HTMLButtonElement>(".surface-session-rail .surface-session-row")];
+		const row = (id: string) => rows().find((item) => item.dataset.session === id);
+		expect(rows().map((item) => item.dataset.session)).toEqual([waiting.id, working.id, ready.id, quiet.id]);
+		expect(rows().every((item) => item.dataset.act === "focus-session")).toBe(true);
+		expect(rows().map((item) => item.querySelector(".surface-session-row-title")?.textContent)).toEqual([
+			"Waiting",
+			"Working",
+			"Ready",
+			"Quiet",
+		]);
+		expect(rows().map((item) => item.querySelector(".surface-session-row-meta")?.textContent ?? null)).toEqual([
+			"Needs you",
+			null,
+			"Ready",
+			null,
+		]);
+		expect(row(waiting.id)!.querySelector(".surface-state")?.classList.contains("is-asking")).toBe(true);
+		expect(row(working.id)!.querySelector(".surface-state")?.classList.contains("is-running")).toBe(true);
+		expect(row(ready.id)!.querySelector(".surface-state")?.classList.contains("is-ready")).toBe(true);
+		expect(row(quiet.id)!.querySelector(".surface-state")?.className).toBe("surface-state");
+		expect(
+			drawer.querySelector(
+				'.surface-overview-card.is-agent, .surface-overview-change, .surface-overview-deliverable, .surface-question, .surface-switch, [data-act="discard-change-armed"], [data-act="approve"], [data-act="retry-session"]',
+			),
+		).toBeNull();
 
-		const first = discardOf(ready.id, CHANGES[0])!;
+		row(working.id)!.click();
+		view.update();
+		expect(drawer.querySelector(".surface-session-acts")).toBeNull();
+		drawer.querySelector<HTMLButtonElement>('[data-act="back-overview"]')!.click();
+		view.update();
+		row(waiting.id)!.click();
+		view.update();
+		expect(drawer.querySelector(".surface-question")?.textContent).toContain("Which one?");
+		drawer.querySelector<HTMLButtonElement>('[data-act="back-overview"]')!.click();
+		view.update();
+
+		row(ready.id)!.click();
+		view.update();
+		expect(store.state.drawer?.sessionId).toBe(ready.id);
+		const discardOf = () =>
+			drawer.querySelector<HTMLElement>('.surface-session-discard[data-act="discard-session-armed"]');
+		const first = discardOf()!;
 		expect(first.textContent).toBe("Discard");
 		expect(first.querySelector(".surface-approve-face.is-ghost")?.getAttribute("data-text")).toBe("Confirm");
 		first.click();
-		const armed = discardOf(ready.id, CHANGES[0])!;
+		const armed = discardOf()!;
 		expect(armed.classList.contains("is-confirming")).toBe(true);
 		expect(armed.dataset.armed).toBe("true");
 		expect(armed.textContent).toBe("Confirm");
+		expect(armed.getAttribute("aria-label")).toBe("Confirm");
 		expect(armed.querySelector(".surface-approve-face.is-ghost")?.getAttribute("data-text")).toBe("Discard");
-		expect(discardOf(ready.id, CHANGES[1])!.classList.contains("is-confirming")).toBe(false);
-		expect(discardSurfaceChange).not.toHaveBeenCalled();
+		expect(drawer.querySelector(".surface-session-approve")!.classList.contains("is-confirming")).toBe(false);
+		expect(discardSurfaceSession).not.toHaveBeenCalled();
 
 		armed.click();
 		await flush();
 		await flush();
-		expect(discardSurfaceChange).toHaveBeenCalledWith(CHANGES[0]);
+		expect(discardSurfaceSession).toHaveBeenCalledTimes(1);
+		expect(discardSurfaceSession).toHaveBeenCalledWith(ready.id);
 		view.update();
-		expect(discardOf(ready.id, CHANGES[0])).toBeNull();
-		expect(discardOf(ready.id, CHANGES[1])?.classList.contains("is-confirming")).toBe(false);
-
-		discardOf(waiting.id, CHANGES[2])!.click();
-		discardOf(waiting.id, CHANGES[2])!.click();
-		await flush();
-		await flush();
-		view.update();
-		expect(store.workspace(SURFACE)?.activeSessions.map((item) => item.id)).toContain(waiting.id);
-		expect(card(waiting.id)?.querySelector(".surface-question")?.textContent).toContain("Which one?");
-		expect(discardSurfaceChange).toHaveBeenLastCalledWith(CHANGES[2]);
-		expect(discardOf(waiting.id, CHANGES[2])).toBeNull();
+		expect(store.state.drawer).toBeUndefined();
+		expect(store.workspace(SURFACE)?.activeSessions.map((item) => item.id)).not.toContain(ready.id);
+		expect(row(ready.id)).toBeUndefined();
+		expect(rows().map((item) => item.dataset.session)).toEqual([waiting.id, working.id, quiet.id]);
 		view.dispose();
 		store.dispose();
 	});
@@ -2193,13 +2196,14 @@ describe("the surface page", () => {
 		store.dispose();
 	});
 
-	it("shows per-change deliverable pills in the sidepanel, deduplicates session Notes, and opens staged articles and HTML pages directly", async () => {
+	it("shows an open session's articles in one row, deduplicates session Notes, and opens staged articles and HTML pages directly", async () => {
 		const studio = summary({
 			id: "22222222-2222-4222-8222-222222222261",
 			slug: "marketing",
 			title: "Marketing",
 			archetype: "studio",
 			kind: "custom",
+			directApply: false,
 			sourceKind: "folder",
 			repositoryKey: null,
 			folderRoot: "surfaces/marketing",
@@ -2273,46 +2277,47 @@ describe("the surface page", () => {
 
 		const drawer = view.el.querySelector<HTMLElement>(".surface-drawer")!;
 		expect(drawer.querySelectorAll(".surface-agent-note")).toHaveLength(0);
-		const overviewPills = [...drawer.querySelectorAll<HTMLButtonElement>(".surface-overview-deliverable")];
-		expect(overviewPills).toHaveLength(2);
-		expect(overviewPills.map((pill) => pill.textContent)).toEqual(["Article", "HTML"]);
-
-		await store.toggleChange(studio.id, c1.id);
-		view.update();
+		expect(drawer.querySelector(".surface-overview-deliverable, .surface-drawer-deliverable")).toBeNull();
 		expect(store.isChangeShown(c1.id)).toBe(false);
+		expect(store.isChangeShown(c2.id)).toBe(false);
 
-		drawer.querySelectorAll<HTMLButtonElement>(".surface-overview-deliverable")[0]!.click();
-		await flush();
+		drawer.querySelector<HTMLButtonElement>(`[data-act="focus-session"][data-session="${SESSION}"]`)!.click();
 		view.update();
 		expect(store.isChangeShown(c1.id)).toBe(true);
+		expect(store.isChangeShown(c2.id)).toBe(true);
+		expect(drawer.querySelectorAll(".surface-agent-note")).toHaveLength(0);
+		expect(drawer.querySelectorAll(".surface-drawer-change-summary")).toHaveLength(0);
+		const pills = () => [
+			...drawer.querySelectorAll<HTMLButtonElement>(
+				'.surface-drawer-tail .surface-drawer-deliverables button.surface-drawer-deliverable[data-act="open-deliverable"]',
+			),
+		];
+		expect(drawer.querySelectorAll(".surface-drawer-deliverables")).toHaveLength(1);
+		expect(pills()).toHaveLength(2);
+		expect(pills()[0]!.textContent).toContain("Q3 Retention Report");
+		expect(pills()[1]!.textContent).toContain("Launch Post");
+		expect(pills().map((pill) => pill.dataset.change)).toEqual([c1.id, c2.id]);
+
+		pills()[0]!.click();
+		await flush();
+		view.update();
 		expect(store.state.mode).toBe("report");
 		expect(store.state.activeReportSlug).toBe("q3-retention");
 		expect(view.el.querySelector<HTMLElement>(".surface-report-slot")?.hidden).toBe(false);
 		expect(view.el.querySelector(".report-headline")?.textContent).toBe("Q3 Retention Report");
+		expect(pills()[0]!.classList.contains("is-open")).toBe(true);
+		expect(pills()[1]!.classList.contains("is-open")).toBe(false);
+		const htmlSlug = pills()[1]!.dataset.report!;
+		const htmlPath = pills()[1]!.dataset.path;
 
-		drawer.querySelector<HTMLButtonElement>('[data-act="focus-session"]')!.click();
+		drawer.querySelector<HTMLButtonElement>('[data-act="back-overview"]')!.click();
 		view.update();
-		expect(drawer.querySelectorAll(".surface-agent-note")).toHaveLength(0);
-		drawer.querySelector<HTMLButtonElement>(".surface-changes-toggle")!.click();
-		expect(drawer.querySelectorAll(".surface-drawer-change-summary")).toHaveLength(0);
-		const openRow = (index: number): void =>
-			drawer.querySelectorAll<HTMLButtonElement>('[data-act="open-change"]')[index]!.click();
-		openRow(0);
-		const firstSummary = drawer.querySelector(".surface-drawer-change-summary")?.textContent;
-		const firstDeliverables = [...drawer.querySelectorAll<HTMLButtonElement>(".surface-drawer-deliverable")];
-		expect(firstDeliverables).toHaveLength(1);
-		expect(firstDeliverables[0]!.textContent).toContain("Q3 Retention Report");
-		expect(firstDeliverables[0]!.classList.contains("is-open")).toBe(true);
-		openRow(1);
-		expect([firstSummary, drawer.querySelector(".surface-drawer-change-summary")?.textContent]).toEqual([
-			"Adds cohort metrics and recommendations.",
-			"Standalone HTML post for the launch.",
-		]);
-		const secondDeliverables = [...drawer.querySelectorAll<HTMLButtonElement>(".surface-drawer-deliverable")];
-		expect(secondDeliverables).toHaveLength(1);
-		secondDeliverables[0]!.click();
+		expect(store.isChangeShown(c2.id)).toBe(false);
+		await store.openChangeDeliverable(studio.id, c2.id, htmlSlug, htmlPath);
 		await flush();
 		view.update();
+		expect(store.state.drawer?.sessionId).toBe(SESSION);
+		expect(store.isChangeShown(c2.id)).toBe(true);
 		expect(store.state.activeReportSlug).toBe("doc:surfaces/marketing/posts/launch.html");
 		expect(view.el.querySelector(".report-html-card h2")?.textContent).toBe("Launch Post");
 
@@ -2320,13 +2325,198 @@ describe("the surface page", () => {
 		store.dispose();
 	});
 
-	it("opens a staged PDF deliverable from its sidepanel PDF pill and compares it against Base", async () => {
+	it("reads an open session as one conversation: articles where they were staged, the question last, outputs behind a button", async () => {
+		const studio = summary({
+			id: "22222222-2222-4222-8222-222222222262",
+			slug: "strategy",
+			title: "Strategy",
+			archetype: "studio",
+			kind: "custom",
+			directApply: false,
+			sourceKind: "folder",
+			repositoryKey: null,
+			folderRoot: "surfaces/strategy",
+			siteSlug: null,
+			liveUrl: null,
+			activeSessionCount: 1,
+			pendingChangeCount: 2,
+		});
+		const article = (id: string, seq: number, slug: string, headline: string) =>
+			change(id, seq, "staged", {
+				surfaceId: studio.id,
+				title: headline,
+				kind: "folder_patch",
+				affectedPaths: [`research/${slug}.report.json`],
+				patchManifest: [
+					{
+						op: "write_text",
+						path: `research/${slug}.report.json`,
+						content: JSON.stringify({
+							slug,
+							headline,
+							readingTime: "4 min",
+							sections: [{ id: "s1", heading: "Answer", paragraphs: ["It depends."] }],
+						}),
+					},
+				],
+			});
+		const cost = article(CHANGES[0], 1, "cost", "What does it cost?");
+		const pilot = article(CHANGES[1], 2, "pilot", "What must be in place?");
+		const sess = session([], {
+			surfaceId: studio.id,
+			title: "Build the strategy",
+			state: "needs_input",
+			changes: [cost, pilot],
+			openChangeCount: 2,
+			question: { text: "Which one first?", options: ["Cost", "Pilot"] },
+			messages: [
+				sessionMessage(MESSAGE_IDS[0], "member", "Build the strategy."),
+				sessionMessage(MESSAGE_IDS[1], "system", "Staged change: What does it cost?", { changeId: cost.id }),
+				sessionMessage(MESSAGE_IDS[2], "session", "The first article is in."),
+				sessionMessage("77777777-7777-4777-8777-777777777779", "system", "Staged change: What does it cost?", {
+					changeId: cost.id,
+				}),
+			],
+		});
+		const store = storeWith(
+			fakeClient({
+				listSurfaces: vi.fn(async () => [studio]),
+				getSurfaceWorkspace: vi.fn(async () => workspace([sess], { surface: studio })),
+			}),
+			{ loadCloudFiles: vi.fn(async () => folderContents({})) },
+		);
+		await store.load();
+		const view = new SurfaceView(
+			{
+				store,
+				mount: () => ({ el: document.createElement("div"), update: vi.fn(), dispose: vi.fn() }),
+				openMigration: () => undefined,
+			},
+			studio.slug,
+		);
+		document.body.append(view.el);
+		await flush();
+		view.update();
+		const drawer = view.el.querySelector<HTMLElement>(".surface-drawer")!;
+		drawer.querySelector<HTMLButtonElement>(`[data-act="focus-session"][data-session="${SESSION}"]`)!.click();
+		view.update();
+
+		const inner = drawer.querySelector<HTMLElement>(".surface-drawer-inner")!;
+		expect([...inner.children].map((child) => child.className)).toEqual([
+			"surface-drawer-head",
+			"surface-drawer-scroll",
+			"surface-drawer-foot",
+		]);
+		expect([...inner.querySelector(".surface-drawer-scroll")!.children].map((child) => child.className)).toEqual([
+			"surface-drawer-body",
+			"surface-drawer-tail",
+		]);
+		const rows = [...drawer.querySelectorAll<HTMLElement>(".surface-drawer-body > *")];
+		expect(rows.map((row) => row.classList.contains("surface-drawer-deliverables"))).toEqual([false, false, true]);
+		expect(rows[1]!.textContent).toBe("The first article is in.");
+		expect(
+			[...rows[2]!.querySelectorAll<HTMLElement>(".surface-drawer-deliverable")].map((chip) => chip.dataset.change),
+		).toEqual([cost.id]);
+
+		const tail = drawer.querySelector<HTMLElement>(".surface-drawer-tail")!;
+		expect(
+			[...tail.querySelectorAll<HTMLElement>(".surface-drawer-deliverable")].map((chip) => chip.dataset.change),
+		).toEqual([pilot.id]);
+		const card = tail.querySelector<HTMLElement>(".surface-question")!;
+		expect(tail.lastElementChild).toBe(card);
+		expect(card.querySelector(".surface-question-text")?.textContent).toBe("Which one first?");
+		expect(
+			[...card.querySelectorAll<HTMLButtonElement>('.surface-answer[data-act="answer"]')].map((answer) => [
+				answer.dataset.answer,
+				answer.classList.contains("is-first"),
+			]),
+		).toEqual([
+			["Cost", true],
+			["Pilot", false],
+		]);
+
+		const outputs = drawer.querySelector<HTMLButtonElement>('.surface-drawer-head [data-act="outputs"]')!;
+		expect(outputs.getAttribute("aria-expanded")).toBe("false");
+		outputs.click();
+		const menu = openMenu()!;
+		expect(outputs.getAttribute("aria-expanded")).toBe("true");
+		expect([...menu.el.querySelectorAll(".context-menu-label")].map((label) => label.textContent)).toEqual([
+			"What does it cost?",
+			"What must be in place?",
+		]);
+		[...menu.el.querySelectorAll<HTMLElement>(".context-menu-item")].at(-1)!.click();
+		await flush();
+		view.update();
+		expect(openMenu()).toBeUndefined();
+		expect(outputs.getAttribute("aria-expanded")).toBe("false");
+		expect(store.state.activeReportSlug).toBe("pilot");
+		expect(view.el.querySelector(".report-headline")?.textContent).toBe("What must be in place?");
+
+		outputs.click();
+		expect(openMenu()).toBeDefined();
+		outputs.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+		expect(openMenu()).toBeUndefined();
+		outputs.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
+		expect(openMenu()).toBeUndefined();
+		outputs.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
+		expect(openMenu()).toBeDefined();
+		rows[1]!.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+		expect(openMenu()).toBeUndefined();
+		outputs.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 0 }));
+		expect(openMenu()).toBeDefined();
+		outputs.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+		outputs.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 0 }));
+		expect(openMenu()).toBeDefined();
+		openMenu()?.close();
+		view.dispose();
+		store.dispose();
+	});
+
+	it("shows no outputs button on a session that made nothing, and lets the last message speak for a stopped one", async () => {
+		const stopped = "The session stopped before it finished.";
+		const sess = session(["staged"], {
+			state: "failed",
+			messages: [
+				sessionMessage(MESSAGE_IDS[0], "member", "Tighten the hero."),
+				sessionMessage(MESSAGE_IDS[1], "system", stopped),
+			],
+		});
+		const store = storeWith(fakeClient({ getSurfaceWorkspace: vi.fn(async () => workspace([sess])) }));
+		await store.load();
+		const view = new SurfaceView(
+			{
+				store,
+				mount: () => ({ el: document.createElement("div"), update: vi.fn(), dispose: vi.fn() }),
+				openMigration: () => undefined,
+			},
+			"website",
+		);
+		document.body.append(view.el);
+		await flush();
+		view.update();
+		const drawer = view.el.querySelector<HTMLElement>(".surface-drawer")!;
+		drawer.querySelector<HTMLButtonElement>(`[data-act="focus-session"][data-session="${SESSION}"]`)!.click();
+		view.update();
+		expect(drawer.querySelector('[data-act="outputs"]')).toBeNull();
+		expect(drawer.querySelector(".surface-drawer-head")?.textContent).toBe(sess.title);
+		const failed = drawer.querySelector<HTMLElement>(".surface-drawer-tail .surface-failed")!;
+		expect(failed.classList.contains("is-said")).toBe(true);
+		expect(failed.getAttribute("aria-label")).toBe(stopped);
+		expect(failed.querySelector("p")).toBeNull();
+		expect(failed.querySelector('[data-act="retry-session"]')).not.toBeNull();
+		expect(drawer.querySelector(".surface-drawer-body")?.textContent).toContain(stopped);
+		view.dispose();
+		store.dispose();
+	});
+
+	it("opens a staged PDF deliverable from its open session's PDF row and compares it against Base", async () => {
 		const studio = summary({
 			id: "22222222-2222-4222-8222-222222222262",
 			slug: "marketing",
 			title: "Marketing",
 			archetype: "studio",
 			kind: "custom",
+			directApply: false,
 			icon: "star",
 			sourceKind: "folder",
 			repositoryKey: null,
@@ -2385,8 +2575,11 @@ describe("the surface page", () => {
 			await flush();
 			view.update();
 
-			const pill = view.el.querySelector<HTMLButtonElement>(".surface-overview-deliverable")!;
-			expect(pill.textContent).toBe("PDF");
+			expect(view.el.querySelector(".surface-drawer-deliverable")).toBeNull();
+			view.el.querySelector<HTMLButtonElement>(`[data-act="focus-session"][data-session="${SESSION}"]`)!.click();
+			view.update();
+			const pill = view.el.querySelector<HTMLButtonElement>(".surface-drawer-deliverable")!;
+			expect(pill.querySelector("small")?.textContent).toBe("PDF");
 			pill.click();
 			await flush();
 			view.update();
@@ -2401,7 +2594,7 @@ describe("the surface page", () => {
 				expect(card.querySelector("iframe.studio-pdf-frame")?.getAttribute("src")).toBe("./pdf-preview/"),
 			);
 			expect(card.querySelector('a[download="q3-deck.pdf"]')?.getAttribute("href")).toBe("blob:q3-deck");
-			expect(view.el.querySelector(".surface-overview-deliverable")?.classList.contains("is-open")).toBe(true);
+			expect(view.el.querySelector(".surface-drawer-deliverable")?.classList.contains("is-open")).toBe(true);
 
 			const dedicated = new SurfaceReportView({
 				store,
@@ -2493,6 +2686,7 @@ describe("the surface page", () => {
 			);
 			await store.load();
 			await store.openSurface(reportSurface.slug);
+			store.openDrawer(reportSurface.id, SESSION);
 			const reportView = new SurfaceReportView({
 				store,
 				surface: reportSurface,
@@ -2567,7 +2761,7 @@ describe("the surface page", () => {
 	});
 });
 
-describe("removing an agent from the Changes list", () => {
+describe("removing a session from the Sessions list", () => {
 	afterEach(async () => {
 		openMenu()?.close();
 		await new Promise((resolve) => setTimeout(resolve, 0));
@@ -2612,8 +2806,7 @@ describe("removing an agent from the Changes list", () => {
 		await flush();
 		view.update();
 
-		const card = (id: string) =>
-			view.el.querySelector<HTMLElement>(`.surface-overview-card.is-agent[data-session="${id}"]`);
+		const card = (id: string) => view.el.querySelector<HTMLElement>(`.surface-session-row[data-session="${id}"]`);
 		const writeText = vi.fn(async () => undefined);
 		Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
 		card(routine.id)!.dispatchEvent(
@@ -2669,7 +2862,7 @@ describe("removing an agent from the Changes list", () => {
 		store.dispose();
 	});
 
-	it("forwards the targeted changeId when replying via Change (including option groups) and omits it on an exploration variant without a staged change", async () => {
+	it("replies to a plain session without a Change button, forwards the changeId via Change on an option, and omits it on an exploration variant without a staged change", async () => {
 		const explorationId = "88888888-8888-4888-8888-888888888891";
 		const emptyVariantId = "33333333-3333-4333-8333-333333333392";
 		const optionSessionId = "33333333-3333-4333-8333-333333333393";
@@ -2742,26 +2935,15 @@ describe("removing an agent from the Changes list", () => {
 		store.openDrawer(SURFACE, SESSION);
 		view.update();
 		const drawer = view.el.querySelector(".surface-drawer")!;
-		drawer.querySelector<HTMLButtonElement>('[data-act="fold-changes"]')!.click();
-		view.update();
-		drawer.querySelector<HTMLButtonElement>(`[data-act="open-change"][data-change="${CHANGES[1]}"]`)!.click();
-		view.update();
-		drawer.querySelector<HTMLButtonElement>(`[data-act="quote-change"][data-change="${CHANGES[1]}"]`)!.click();
-		view.update();
+		expect(drawer.querySelector('[data-act="quote-change"]')).toBeNull();
 		const input = drawer.querySelector<HTMLInputElement>(".surface-drawer-input")!;
 		input.value = "Gør prisen strammere";
 		drawer
 			.querySelector<HTMLFormElement>(".surface-drawer-foot")!
 			.dispatchEvent(new Event("submit", { cancelable: true }));
 		await flush();
-		expect(replySurfaceSession).toHaveBeenNthCalledWith(
-			1,
-			SESSION,
-			"Re: [Pricing section]\nGør prisen strammere",
-			true,
-			undefined,
-			CHANGES[1],
-		);
+		expect(replySurfaceSession).toHaveBeenCalledTimes(1);
+		expect(replySurfaceSession.mock.calls[0]).toEqual([SESSION, "Gør prisen strammere"]);
 
 		store.openDrawer(SURFACE, optionSessionId);
 		view.update();
@@ -2841,7 +3023,7 @@ describe("removing an agent from the Changes list", () => {
 		store.dispose();
 	});
 
-	it("holds the loading skeleton instead of flashing the live mount while auto-syncing a live_baseline workspace with staged changes", async () => {
+	it("holds the loading skeleton instead of flashing the live mount while syncing a live_baseline workspace whose open session has staged changes", async () => {
 		let resolvePreview!: (value: SurfaceWorkspace["previewState"]) => void;
 		const setPreviewSelection = vi.fn(
 			() =>
@@ -2856,6 +3038,7 @@ describe("removing an agent from the Changes list", () => {
 			}),
 		);
 		await store.load();
+		store.openDrawer(SURFACE, SESSION);
 		const mounted = document.createElement("div");
 		mounted.className = "real-site-view";
 		const mount = vi.fn(() => ({ el: mounted, update: () => undefined, dispose: () => undefined }));
@@ -2864,7 +3047,8 @@ describe("removing an agent from the Changes list", () => {
 		await flush();
 		view.update();
 
-		expect(setPreviewSelection).toHaveBeenCalledTimes(1);
+		await vi.waitFor(() => expect(setPreviewSelection).toHaveBeenCalledTimes(1));
+		view.update();
 		expect(mount).not.toHaveBeenCalled();
 		expect(view.el.querySelector(".skeleton-surface")).not.toBeNull();
 

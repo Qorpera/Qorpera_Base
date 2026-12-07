@@ -2674,7 +2674,7 @@ function seedEntries(options: CompanyStateSeedOptions): CompanyStateSeedEntry[] 
 							status: "open",
 							requestedBy: options.firstTodo.requestedBy,
 							detail: surfaceFirst
-								? "Meet the founders in your thread, launch a 2-to-3-direction Identity exploration under identity/, ground the Strategy surface under surfaces/strategy, and activate 1 to 2 core product surfaces with concrete staged changes waiting in Changes.\n\nDone when the founders have previewable directions underway across their initial Interfaces."
+								? "Meet the founders in your thread, launch a 2-to-3-direction Identity exploration under identity/, ground the Strategy surface under surfaces/strategy, and activate 1 to 2 core product surfaces with concrete staged work waiting in sessions.\n\nDone when the founders have previewable directions underway across their initial Interfaces."
 								: "Meet the founders in your thread. Shape QorperaOS/vision/vision.md with them: what the company builds, for whom, why, and how it works.\n\nDone when every founder has agreed their part of the vision.",
 						}),
 					},

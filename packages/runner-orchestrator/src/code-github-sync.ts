@@ -1,5 +1,5 @@
 import { createReadStream } from "node:fs";
-import { mkdtemp, open, rm, stat } from "node:fs/promises";
+import { mkdtemp, open, readFile, realpath, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import {
 	type CloudCodingRepository,
@@ -23,8 +23,10 @@ import {
 	withJob,
 } from "./code-host-jobs.ts";
 import type { CodeHostJobs } from "./code-host-views.ts";
+import { CODE_IMPORT_IMPORTED_HEADS } from "./code-import.ts";
 import type { CodingRepositoryCredentials } from "./coding-executor-host.ts";
 import {
+	bundlePrerequisites,
 	type CodingBrokerGitOutput,
 	type CodingBrokerGitRunner,
 	maskedSafeDisplayText,
@@ -32,7 +34,7 @@ import {
 	streamGitPushObjects,
 } from "./coding-git.ts";
 import type { CodingSecretMask, CodingSecretMaskStream } from "./coding-secret-mask.ts";
-import { checkDirectory } from "./lxd-office-journal-files.ts";
+import { checkDirectory, code as errorCodeIs } from "./lxd-office-journal-files.ts";
 
 const SCHEMA = "qorpera.code-request-outcome/v1";
 const GITHUB_API_ORIGIN = "https://api.github.com";
@@ -43,6 +45,10 @@ const SECRET_REGEX_TAIL_CHARS = 1024;
 const MAX_FLAGGED_SECRET_PATHS = 20;
 const ENV_FILE_NAME = /(^|\/)\.env(?:\.[^/]+)?$/i;
 const ENV_FILE_EXEMPT = /\.(?:example|sample|template)$/i;
+const MAX_LISTED_BYTES = 16 * 1024 ** 2;
+const MAX_KNOWN_COMMITS = 1000;
+const SHALLOW_FETCH_DEPTHS: readonly number[] = Array.from({ length: 13 }, (_, step) => 16 * 2 ** step);
+const FETCH = ["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head"] as const;
 const BRANCH_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
 const REFUSAL_CODE_PATTERN = /^(CODE_HOST|GITHUB_SYNC)_[A-Z0-9_]{1,100}$/;
 const GITHUB_TOKEN_PATTERN = /^[A-Za-z0-9_]{20,512}$/;
@@ -142,10 +148,11 @@ export type CodeGitHubSyncOutcome = { readonly schema: typeof SCHEMA } & (
 export interface CodeGitHubSyncOptions {
 	readonly hosts: Pick<CodeHostJobs, "run">;
 	readonly credentials: CodingRepositoryCredentials;
-	readonly journalRoot: string;
+	readonly scratchRoot: string;
 	readonly runGit?: CodingBrokerGitRunner;
 	readonly fetch?: typeof fetch;
 	readonly report?: (event: Record<string, unknown>) => void;
+	readonly fetchDepths?: readonly number[];
 	readonly secrets?:
 		| CodingSecretMask
 		| ((request: CodeGitHubSyncRequest, signal: AbortSignal) => Promise<CodingSecretMask | undefined>);
@@ -487,11 +494,18 @@ function brokerGitEnv(scratch: string, remote?: string, token?: string): Record<
 	return env;
 }
 
+type RunLocal = (
+	args: readonly string[],
+	long?: boolean,
+	stream?: { readonly input?: Uint8Array; readonly output: CodingBrokerGitOutput },
+) => Promise<string>;
+
 function parseLsRemoteOutput(
 	output: string,
 	branchRef: string,
-): { defaultBranch: string | null; branchSha: string | null } {
+): { defaultBranch: string | null; headSha: string | null; branchSha: string | null } {
 	let defaultBranch: string | null = null;
+	let headSha: string | null = null;
 	let branchSha: string | null = null;
 	for (const line of output.split("\n")) {
 		const trimmed = line.trim();
@@ -505,8 +519,54 @@ function parseLsRemoteOutput(
 		if (match?.[1] && match[2] === branchRef) {
 			branchSha = match[1];
 		}
+		if (match?.[1] && match[2] === "HEAD") headSha = match[1];
 	}
-	return { defaultBranch, branchSha };
+	return { defaultBranch, headSha, branchSha };
+}
+
+function commitsListed(listing: string): string[] {
+	return listing.split("\n").flatMap((line) => {
+		const match = /^([0-9a-f]{40}) commit$/.exec(line);
+		return match?.[1] ? [match[1]] : [];
+	});
+}
+
+async function gitOutput(runLocal: RunLocal, args: readonly string[], input?: Uint8Array): Promise<string> {
+	const chunks: Buffer[] = [];
+	await runLocal(args, true, {
+		...(input ? { input } : {}),
+		output: { limit: MAX_LISTED_BYTES, write: (chunk) => void chunks.push(chunk) },
+	});
+	return Buffer.concat(chunks).toString("latin1");
+}
+
+async function shallowCommits(gitDir: string): Promise<ReadonlySet<string>> {
+	try {
+		return new Set((await readFile(join(gitDir, "shallow"), "latin1")).split("\n").filter((line) => SHA.test(line)));
+	} catch (error) {
+		if (errorCodeIs(error, "ENOENT")) return new Set();
+		throw error;
+	}
+}
+
+async function reachedKnown(
+	runLocal: RunLocal,
+	tip: string,
+	known: readonly string[],
+	boundary: ReadonlySet<string>,
+): Promise<{ readonly base: readonly string[]; readonly news: number } | null> {
+	const base = commitsListed(
+		await gitOutput(
+			runLocal,
+			["cat-file", "--batch-check=%(objectname) %(objecttype)"],
+			Buffer.from(known.map((sha) => `${sha}\n`).join("")),
+		),
+	);
+	if (base.length === 0) return null;
+	const news = (await gitOutput(runLocal, ["rev-list", tip, ...base.map((sha) => `^${sha}`)]))
+		.split("\n")
+		.filter(Boolean);
+	return news.some((sha) => boundary.has(sha)) ? null : { base, news: news.length };
 }
 
 async function inspectKeptRepo(run: Run): Promise<{
@@ -585,6 +645,38 @@ async function importBundleFromFile(run: Run, bundlePath: string, refName: strin
 		[`${scratch}/objects/pack`, `${run.repo}/objects/pack`],
 	);
 	if (moved.status !== 0) throw new CodeHostJobFailure("CODE_HOST_SYNC_FAILED", tail(moved.stderr));
+}
+
+async function readBundlePrerequisites(bundlePath: string): Promise<string[]> {
+	const handle = await open(bundlePath, "r");
+	try {
+		const chunks: Buffer[] = [];
+		let total = 0;
+		const maxHeaderBytes = 1024 * 1024;
+		while (total < maxHeaderBytes) {
+			const chunk = Buffer.allocUnsafe(Math.min(65536, maxHeaderBytes - total));
+			const { bytesRead } = await handle.read(chunk, 0, chunk.length, total);
+			if (bytesRead === 0) break;
+			chunks.push(chunk.subarray(0, bytesRead));
+			total += bytesRead;
+			if (Buffer.concat(chunks).includes("\n\n")) break;
+		}
+		return bundlePrerequisites(Buffer.concat(chunks));
+	} finally {
+		await handle.close();
+	}
+}
+
+async function keepRemoteCommit(
+	run: Run,
+	bundlePath: string | null,
+	refName: string,
+	remoteSha: string,
+): Promise<void> {
+	if ((await run.git(run.repo, ["cat-file", "-e", `${remoteSha}^{commit}`])).status === 0) return;
+	if (bundlePath === null)
+		throw new CodeHostJobFailure("CODE_HOST_SYNC_FAILED", `the kept repository lacks ${remoteSha}`);
+	await importBundleFromFile(run, bundlePath, refName, remoteSha);
 }
 
 async function readBoundedResponseText(response: Response, maxBytes: number): Promise<string> {
@@ -669,8 +761,9 @@ function parseGitHubPullRequest(
 export class CodeGitHubSync {
 	readonly #hosts: Pick<CodeHostJobs, "run">;
 	readonly #credentials: CodingRepositoryCredentials;
-	readonly #journalRoot: string;
+	readonly #scratchRoot: string;
 	readonly #runGit: CodingBrokerGitRunner;
+	readonly #fetchDepths: readonly number[];
 	readonly #fetch: typeof fetch;
 	readonly #report: (event: Record<string, unknown>) => void;
 	readonly #secrets: CodeGitHubSyncOptions["secrets"];
@@ -678,8 +771,9 @@ export class CodeGitHubSync {
 	constructor(options: CodeGitHubSyncOptions) {
 		this.#hosts = options.hosts;
 		this.#credentials = options.credentials;
-		this.#journalRoot = options.journalRoot;
+		this.#scratchRoot = options.scratchRoot;
 		this.#runGit = options.runGit ?? runCodingBrokerGit;
+		this.#fetchDepths = options.fetchDepths ?? SHALLOW_FETCH_DEPTHS;
 		this.#fetch = options.fetch ?? fetch;
 		this.#secrets = options.secrets;
 		const report = options.report;
@@ -765,16 +859,11 @@ export class CodeGitHubSync {
 			readonly scratch: string;
 			readonly cwd: string;
 			readonly remote: string;
-			runLocal(
-				args: readonly string[],
-				long?: boolean,
-				stream?: { readonly input?: Uint8Array; readonly output: CodingBrokerGitOutput },
-			): Promise<string>;
+			readonly runLocal: RunLocal;
 			runNetwork(args: readonly string[], long?: boolean): Promise<string>;
 		}) => Promise<T>,
 	): Promise<T> {
-		await checkDirectory(this.#journalRoot);
-		const scratch = await mkdtemp(join(this.#journalRoot, ".gh-sync-"));
+		const scratch = await mkdtemp(join(await realpath(this.#scratchRoot), ".gh-sync-"));
 		const cwd = join(scratch, "repo.git");
 		const remote = this.#remoteUrl(request);
 		const prefix = ["--no-replace-objects", ...brokerGitConfigs().flatMap((config) => ["-c", config])];
@@ -786,11 +875,7 @@ export class CodeGitHubSync {
 		};
 		try {
 			await checkDirectory(scratch);
-			const runLocal = async (
-				args: readonly string[],
-				long = false,
-				stream?: { readonly input?: Uint8Array; readonly output: CodingBrokerGitOutput },
-			): Promise<string> =>
+			const runLocal: RunLocal = async (args, long = false, stream) =>
 				this.#runGit({
 					cwd: args[0] === "init" ? scratch : cwd,
 					scratchRoot: scratch,
@@ -820,25 +905,56 @@ export class CodeGitHubSync {
 			await runLocal(["init", "--bare", "--template=", cwd]);
 			return await use({ scratch, cwd, remote, runLocal, runNetwork });
 		} finally {
-			await rm(scratch, { recursive: true, force: true });
+			await rm(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch((error: unknown) =>
+				this.#report({
+					event: "code-github-sync-cleanup-error",
+					requestId: request.requestId,
+					op: request.op,
+					githubRepo: request.githubRepo,
+					error,
+				}),
+			);
 		}
 	}
 
-	async #lsRemoteBranch(
-		request: CodeGitHubSyncRequest,
-		remoteBranch: string,
-		signal: AbortSignal,
-	): Promise<{ readonly defaultBranch: string | null; readonly branchSha: string | null }> {
-		const branchRef = `refs/heads/${remoteBranch}`;
-		return this.#withBrokerScratch(request, remoteBranch, signal, async ({ remote, runNetwork }) => {
-			const lsOut = await runNetwork(["ls-remote", "--symref", "--", remote, "HEAD", branchRef]);
-			return parseLsRemoteOutput(lsOut, branchRef);
-		});
+	async #knownCommits(request: CodeGitHubSyncRequest, remoteBranch: string, signal: AbortSignal): Promise<string[]> {
+		return this.#hosts.run(
+			request.companyId,
+			request.environmentId,
+			signal,
+			(job) =>
+				withJob(job, this.#qorperaRepository(request), async (run) => {
+					const { mainSha } = await inspectKeptRepo(run);
+					const refs = [
+						`refs/remotes/github/${remoteBranch}`,
+						`${CODE_IMPORT_IMPORTED_HEADS}${remoteBranch}`,
+						`refs/heads/${remoteBranch}`,
+					];
+					const named = await run.refsNamed(refs);
+					const tips = [...new Set([...refs.map(named).filter((sha): sha is string => sha !== null), mainSha])];
+					const listed = await run.gitOk(
+						run.repo,
+						["rev-list", "--first-parent", `--max-count=${MAX_KNOWN_COMMITS}`, ...tips],
+						"CODE_HOST_SYNC_FAILED",
+					);
+					return [
+						...new Set([
+							...tips,
+							...listed
+								.toString("latin1")
+								.split("\n")
+								.filter((line) => SHA.test(line)),
+						]),
+					];
+				}),
+			{ readOnly: true },
+		);
 	}
 
 	async #withFetchedRemoteBranch<T>(
 		request: CodeGitHubSyncRequest,
 		remoteBranch: string,
+		known: readonly string[],
 		signal: AbortSignal,
 		use: (fetched: { readonly remoteSha: string | null; readonly bundlePath: string | null }) => Promise<T>,
 	): Promise<T> {
@@ -847,29 +963,33 @@ export class CodeGitHubSync {
 			request,
 			remoteBranch,
 			signal,
-			async ({ scratch, remote, runLocal, runNetwork }) => {
+			async ({ scratch, cwd, remote, runLocal, runNetwork }) => {
 				const lsOut = await runNetwork(["ls-remote", "--symref", "--", remote, "HEAD", branchRef]);
 				const { branchSha } = parseLsRemoteOutput(lsOut, branchRef);
 				if (!branchSha) return use({ remoteSha: null, bundlePath: null });
-				await runNetwork(
-					[
-						"fetch",
-						"--quiet",
-						"--no-tags",
-						"--no-recurse-submodules",
-						"--no-write-fetch-head",
-						"--",
-						remote,
-						`${branchRef}:${branchRef}`,
-					],
+				if (known.includes(branchSha)) return use({ remoteSha: branchSha, bundlePath: null });
+				const fetchBranch = (options: readonly string[]) =>
+					runNetwork([...FETCH, ...options, remote, `+${branchSha}:${branchRef}`], true);
+				let reached: Awaited<ReturnType<typeof reachedKnown>> = null;
+				let shallow = false;
+				for (const depth of known.length > 0 ? this.#fetchDepths : []) {
+					await fetchBranch([`--depth=${depth}`]);
+					const boundary = await shallowCommits(cwd);
+					shallow = boundary.size > 0;
+					reached = await reachedKnown(runLocal, branchSha, known, boundary);
+					if (reached !== null || !shallow) break;
+				}
+				if (reached === null) {
+					if (shallow) await fetchBranch(["--unshallow"]);
+					else if (known.length === 0) await fetchBranch([]);
+					reached = await reachedKnown(runLocal, branchSha, known, new Set());
+				}
+				if (reached?.news === 0) return use({ remoteSha: branchSha, bundlePath: null });
+				const bundlePath = join(scratch, "fetched.bundle");
+				await runLocal(
+					["bundle", "create", "--quiet", bundlePath, branchRef, ...(reached?.base ?? []).map((sha) => `^${sha}`)],
 					true,
 				);
-				const fetchedSha = (
-					await runLocal(["rev-parse", "--verify", "--end-of-options", `${branchRef}^{commit}`])
-				).trim();
-				if (!SHA.test(fetchedSha)) throw new CodeHostJobFailure("CODE_HOST_SYNC_FAILED", "fetched ref invalid");
-				const bundlePath = join(scratch, "fetched.bundle");
-				await runLocal(["bundle", "create", "--quiet", bundlePath, "--end-of-options", branchRef], true);
 				const info = await stat(bundlePath);
 				if (info.size > MAX_SYNC_BUNDLE_BYTES) {
 					throw new GitHubSyncRefusal(
@@ -878,7 +998,7 @@ export class CodeGitHubSync {
 						["The fetched branch bundle exceeds the 128 MB sync limit."],
 					);
 				}
-				return use({ remoteSha: fetchedSha, bundlePath });
+				return use({ remoteSha: branchSha, bundlePath });
 			},
 		);
 	}
@@ -932,46 +1052,28 @@ export class CodeGitHubSync {
 
 	async #sync(request: CodeGitHubSyncRequest, signal: AbortSignal): Promise<CodeGitHubSyncOutcome> {
 		const remoteBranch = request.remoteBranch as string;
-		const { branchSha: initialRemoteSha } = await this.#lsRemoteBranch(request, remoteBranch, signal);
+		const known = await this.#knownCommits(request, remoteBranch, signal);
 		const qorperaRepo = this.#qorperaRepository(request);
 		const remoteTrackingRef = `refs/remotes/github/${remoteBranch}`;
 		const branchRef = `refs/heads/${remoteBranch}`;
 
-		const fast = await this.#hosts.run(request.companyId, request.environmentId, signal, (job) =>
-			withJob(job, qorperaRepo, async (run) => {
-				const { mainSha } = await inspectKeptRepo(run);
-				if (initialRemoteSha === null) {
-					return {
-						needsFetch: false as const,
-						stats: await this.#computeSyncStats(run, mainSha, null, remoteTrackingRef),
-					};
-				}
-				const hasCommit = await run.git(run.repo, ["cat-file", "-e", `${initialRemoteSha}^{commit}`]);
-				if (hasCommit.status !== 0) return { needsFetch: true as const };
-				return {
-					needsFetch: false as const,
-					stats: await this.#computeSyncStats(run, mainSha, initialRemoteSha, remoteTrackingRef),
-				};
-			}),
+		const stats = await this.#withFetchedRemoteBranch(
+			request,
+			remoteBranch,
+			known,
+			signal,
+			async ({ remoteSha, bundlePath }) =>
+				this.#hosts.run(request.companyId, request.environmentId, signal, (job) =>
+					withJob(job, qorperaRepo, async (run) => {
+						const { mainSha } = await inspectKeptRepo(run);
+						if (remoteSha === null) {
+							return this.#computeSyncStats(run, mainSha, null, remoteTrackingRef);
+						}
+						await keepRemoteCommit(run, bundlePath, branchRef, remoteSha);
+						return this.#computeSyncStats(run, mainSha, remoteSha, remoteTrackingRef);
+					}),
+				),
 		);
-
-		const stats = fast.needsFetch
-			? await this.#withFetchedRemoteBranch(request, remoteBranch, signal, async ({ remoteSha, bundlePath }) =>
-					this.#hosts.run(request.companyId, request.environmentId, signal, (job) =>
-						withJob(job, qorperaRepo, async (run) => {
-							const { mainSha } = await inspectKeptRepo(run);
-							if (remoteSha === null || bundlePath === null) {
-								return this.#computeSyncStats(run, mainSha, null, remoteTrackingRef);
-							}
-							const hasCommit = await run.git(run.repo, ["cat-file", "-e", `${remoteSha}^{commit}`]);
-							if (hasCommit.status !== 0) {
-								await importBundleFromFile(run, bundlePath, branchRef, remoteSha);
-							}
-							return this.#computeSyncStats(run, mainSha, remoteSha, remoteTrackingRef);
-						}),
-					),
-				)
-			: fast.stats;
 
 		return {
 			schema: SCHEMA,
@@ -1089,51 +1191,33 @@ export class CodeGitHubSync {
 
 	async #pull(request: CodeGitHubSyncRequest, signal: AbortSignal): Promise<CodeGitHubSyncOutcome> {
 		const remoteBranch = request.remoteBranch as string;
-		const { branchSha: initialRemoteSha } = await this.#lsRemoteBranch(request, remoteBranch, signal);
-		if (initialRemoteSha === null) {
-			throw new GitHubSyncRefusal(
-				"GITHUB_SYNC_REMOTE_BRANCH_MISSING",
-				[],
-				[`GitHub repository ${request.githubRepo} does not have branch ${remoteBranch}.`],
-			);
-		}
+		const known = await this.#knownCommits(request, remoteBranch, signal);
 		const qorperaRepo = this.#qorperaRepository(request);
 		const remoteTrackingRef = `refs/remotes/github/${remoteBranch}`;
 		const branchRef = `refs/heads/${remoteBranch}`;
 
-		const fast = await this.#hosts.run(request.companyId, request.environmentId, signal, (job) =>
-			withJob(job, qorperaRepo, async (run) => {
-				await inspectKeptRepo(run);
-				const hasCommit = await run.git(run.repo, ["cat-file", "-e", `${initialRemoteSha}^{commit}`]);
-				if (hasCommit.status !== 0) return { needsFetch: true as const };
-				return {
-					needsFetch: false as const,
-					pulled: await this.#applyPullInRepo(run, request, remoteBranch, remoteTrackingRef, initialRemoteSha),
-				};
-			}),
-		);
-
-		const pulled = fast.needsFetch
-			? await this.#withFetchedRemoteBranch(request, remoteBranch, signal, async ({ remoteSha, bundlePath }) => {
-					if (remoteSha === null || bundlePath === null) {
-						throw new GitHubSyncRefusal(
-							"GITHUB_SYNC_REMOTE_BRANCH_MISSING",
-							[],
-							[`GitHub repository ${request.githubRepo} does not have branch ${remoteBranch}.`],
-						);
-					}
-					return this.#hosts.run(request.companyId, request.environmentId, signal, (job) =>
-						withJob(job, qorperaRepo, async (run) => {
-							await inspectKeptRepo(run);
-							const hasCommit = await run.git(run.repo, ["cat-file", "-e", `${remoteSha}^{commit}`]);
-							if (hasCommit.status !== 0) {
-								await importBundleFromFile(run, bundlePath, branchRef, remoteSha);
-							}
-							return this.#applyPullInRepo(run, request, remoteBranch, remoteTrackingRef, remoteSha);
-						}),
+		const pulled = await this.#withFetchedRemoteBranch(
+			request,
+			remoteBranch,
+			known,
+			signal,
+			async ({ remoteSha, bundlePath }) => {
+				if (remoteSha === null) {
+					throw new GitHubSyncRefusal(
+						"GITHUB_SYNC_REMOTE_BRANCH_MISSING",
+						[],
+						[`GitHub repository ${request.githubRepo} does not have branch ${remoteBranch}.`],
 					);
-				})
-			: fast.pulled;
+				}
+				return this.#hosts.run(request.companyId, request.environmentId, signal, (job) =>
+					withJob(job, qorperaRepo, async (run) => {
+						await inspectKeptRepo(run);
+						await keepRemoteCommit(run, bundlePath, branchRef, remoteSha);
+						return this.#applyPullInRepo(run, request, remoteBranch, remoteTrackingRef, remoteSha);
+					}),
+				);
+			},
+		);
 
 		return {
 			schema: SCHEMA,
@@ -1153,7 +1237,7 @@ export class CodeGitHubSync {
 		request: CodeGitHubSyncRequest,
 		localRef: string,
 		remoteBranch: string,
-		previousRemoteSha: string | null,
+		remote: { readonly previousSha: string | null; readonly tips: readonly string[] },
 		bundlePath: string,
 		signal: AbortSignal,
 	): Promise<{ readonly headSha: string; readonly exported: boolean }> {
@@ -1176,9 +1260,36 @@ export class CodeGitHubSync {
 					if (resolved.status !== 0 || !SHA.test(headSha)) {
 						throw new CodeHostRefusal("CODE_HOST_REF_NOT_FOUND", [localRef]);
 					}
-					if (previousRemoteSha === headSha) {
+					if (remote.previousSha === headSha) {
 						return { headSha, exported: false };
 					}
+					const listed = await run.git(run.repo, ["cat-file", "--batch-check=%(objectname) %(objecttype)"], {
+						stdin: Buffer.from(remote.tips.map((sha) => `${sha}\n`).join("")),
+					});
+					if (listed.status !== 0) throw new CodeHostJobFailure("CODE_HOST_SYNC_FAILED", tail(listed.stderr));
+					const held = commitsListed(listed.stdout.toString("latin1"));
+					if (remote.previousSha !== null) {
+						const ancestor = held.includes(remote.previousSha)
+							? (await run.git(run.repo, ["merge-base", "--is-ancestor", remote.previousSha, headSha])).status
+							: 1;
+						if (ancestor === 1) {
+							throw new GitHubSyncRefusal(
+								"GITHUB_SYNC_NON_FAST_FORWARD",
+								[],
+								[
+									`Remote branch ${remoteBranch} on ${request.githubRepo} has commits not in ${localRef}; pull or rebase before pushing.`,
+								],
+							);
+						}
+						if (ancestor !== 0) throw new CodeHostJobFailure("CODE_HOST_SYNC_FAILED", "merge-base failed");
+					}
+					const exclusions = held.map((sha) => `^${sha}`);
+					const news = await run.gitOk(
+						run.repo,
+						["rev-list", "--max-count=1", headSha, ...exclusions],
+						"CODE_HOST_SYNC_FAILED",
+					);
+					if (news.length === 0) return { headSha, exported: false };
 					const scratch = `${run.directory}/export.git`;
 					await run.gitOk(
 						scratch,
@@ -1194,7 +1305,7 @@ export class CodeGitHubSync {
 					const bundleFile = `${run.directory}/push.bundle`;
 					await run.gitOk(
 						scratch,
-						["bundle", "create", "--quiet", bundleFile, "--end-of-options", targetRef],
+						["bundle", "create", "--quiet", bundleFile, targetRef, ...exclusions],
 						"CODE_HOST_SYNC_FAILED",
 					);
 					const measured = await run.sh('sha256sum <"$1" && exec wc -c <"$1"', [bundleFile]);
@@ -1250,13 +1361,9 @@ export class CodeGitHubSync {
 	}
 
 	async #scanForSecrets(
-		runLocal: (
-			args: readonly string[],
-			long?: boolean,
-			stream?: { readonly input?: Uint8Array; readonly output: CodingBrokerGitOutput },
-		) => Promise<string>,
+		runLocal: RunLocal,
 		headSha: string,
-		previousRemoteSha: string | null,
+		excluded: readonly string[],
 		mask: CodingSecretMask | undefined,
 		signal: AbortSignal,
 	): Promise<void> {
@@ -1281,7 +1388,7 @@ export class CodeGitHubSync {
 		} | null = null;
 		const outcome = await streamGitPushObjects({
 			head: headSha,
-			excluded: previousRemoteSha ? [previousRemoteSha] : [],
+			excluded,
 			filterBlobsOnly: true,
 			step: async (args, output, input) => {
 				try {
@@ -1388,7 +1495,11 @@ export class CodeGitHubSync {
 			signal,
 			async ({ scratch, remote, runLocal, runNetwork }) => {
 				const lsOut = await runNetwork(["ls-remote", "--symref", "--", remote, "HEAD", branchRef]);
-				const { defaultBranch, branchSha: previousRemoteSha } = parseLsRemoteOutput(lsOut, branchRef);
+				const {
+					defaultBranch,
+					headSha: remoteHeadSha,
+					branchSha: previousRemoteSha,
+				} = parseLsRemoteOutput(lsOut, branchRef);
 				if (defaultBranch && defaultBranch === remoteBranch && !request.allowDefaultBranch) {
 					throw new GitHubSyncRefusal(
 						"GITHUB_SYNC_DEFAULT_BRANCH_PROTECTED",
@@ -1398,54 +1509,39 @@ export class CodeGitHubSync {
 						],
 					);
 				}
-
+				const tips = [...new Set([previousRemoteSha, remoteHeadSha].filter((sha): sha is string => sha !== null))];
 				const bundlePath = join(scratch, "push.bundle");
 				const { headSha, exported } = await this.#exportLocalBundleToFile(
 					request,
 					localRef,
 					remoteBranch,
-					previousRemoteSha,
+					{ previousSha: previousRemoteSha, tips },
 					bundlePath,
 					signal,
 				);
+				if (previousRemoteSha === headSha) return { headSha, previousRemoteSha, created: false };
+
 				if (!exported) {
-					return { headSha, previousRemoteSha, created: false };
-				}
-
-				await runLocal(["bundle", "verify", bundlePath]);
-				await runLocal(["bundle", "unbundle", bundlePath]);
-				await runLocal(["fsck", "--strict", "--no-reflogs", "--no-dangling", headSha], true);
-
-				if (previousRemoteSha !== null) {
-					await runNetwork(
-						[
-							"fetch",
-							"--quiet",
-							"--no-tags",
-							"--no-recurse-submodules",
-							"--no-write-fetch-head",
-							"--",
-							remote,
-							`${branchRef}:refs/qorpera/remote-head`,
-						],
-						true,
-					);
-					try {
-						await runLocal(["merge-base", "--is-ancestor", previousRemoteSha, headSha]);
-					} catch {
-						throw new GitHubSyncRefusal(
-							"GITHUB_SYNC_NON_FAST_FORWARD",
-							[],
+					await runNetwork([...FETCH, "--depth=1", remote, `${headSha}:refs/qorpera/head`], true);
+				} else {
+					const prerequisites = await readBundlePrerequisites(bundlePath);
+					if (prerequisites.length > 0) {
+						await runNetwork(
 							[
-								`Remote branch ${remoteBranch} on ${request.githubRepo} has commits not in ${localRef}; pull or rebase before pushing.`,
+								...FETCH,
+								"--depth=1",
+								remote,
+								...prerequisites.map((sha, index) => `${sha}:refs/qorpera/prerequisite/${index}`),
 							],
+							true,
 						);
 					}
+					await runLocal(["bundle", "verify", "--quiet", bundlePath]);
+					await runLocal(["bundle", "unbundle", bundlePath]);
+					await runLocal(["fsck", "--strict", "--no-reflogs", "--no-dangling", headSha], true);
+					const mask = await this.#resolveSecretMask(request, signal);
+					await this.#scanForSecrets(runLocal, headSha, prerequisites, mask, signal);
 				}
-
-				const mask = await this.#resolveSecretMask(request, signal);
-				await this.#scanForSecrets(runLocal, headSha, previousRemoteSha, mask, signal);
-
 				await runNetwork(
 					[
 						"push",

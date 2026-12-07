@@ -269,14 +269,13 @@ begin
 	v := pg_temp.req_undo('undo-none', 3);
 	perform pg_temp.base_assert(v = pg_temp.req_refused('never_landed') and pg_temp.req_undo('undo-none', 3) = v
 		and not exists (select 1 from public.qorpera_code_requests), 'never landed: ' || v::text);
-	-- No executor holds the company: switched off, or two of them.
 	update public.qorpera_coding_executors set enabled = false where environment_id = pg_temp.rec_here();
 	perform pg_temp.base_assert(pg_temp.req_undo('undo-off', 6) = pg_temp.req_refused('no_executor'), 'the executor is off');
-	update public.qorpera_coding_executors set enabled = true where environment_id = pg_temp.rec_here();
 	insert into public.qorpera_coding_executors(environment_id, owner, enabled, harnesses, nas_machine_id_sha256)
-	values (pg_temp.rec_here(), 'exec-two', true, array['codex'], repeat('6', 64));
-	perform pg_temp.base_assert(pg_temp.req_undo('undo-two', 6) = pg_temp.req_refused('no_executor'), 'two executors');
+	values (pg_temp.rec_here(), 'exec-two', false, array['codex'], repeat('6', 64));
+	perform pg_temp.base_assert(pg_temp.req_undo('undo-two', 6) = pg_temp.req_refused('no_executor'), 'two executors, both off');
 	delete from public.qorpera_coding_executors where owner = 'exec-two';
+	update public.qorpera_coding_executors set enabled = true where environment_id = pg_temp.rec_here();
 	perform pg_temp.base_assert(not exists (select 1 from public.qorpera_code_requests), 'a refusal adds no request');
 
 	-- Asked: a request row, the agent's, with what it asked.

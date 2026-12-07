@@ -70,6 +70,7 @@ import {
 	createSurfaceExecutionHandlers,
 	parseSurfaceRepositoryKey,
 	prepareSurfaceRepository,
+	restoreSurfaceCodeRepoHistory,
 	type SurfaceExecutionControlPlane,
 	undoSurfaceCodeRepoChange,
 } from "./surface-execution-bridge.ts";
@@ -1516,6 +1517,15 @@ export class SurfaceCodeHostWorker {
 					landedMainBefore: input.landedMainBefore,
 					landedMainAfter: input.landedMainAfter,
 				}),
+			restoreCodeRepoHistory: async (input) =>
+				await restoreSurfaceCodeRepoHistory(codeHostJob, {
+					jobId: input.jobId,
+					repository: input.repository,
+					...(input.fromSha ? { fromSha: input.fromSha } : {}),
+					targetSha: input.targetSha,
+					...(input.expectMainSha ? { expectMainSha: input.expectMainSha } : {}),
+					...(input.title ? { title: input.title } : {}),
+				}),
 		});
 	}
 
@@ -2154,6 +2164,7 @@ export class SurfaceCodeHostWorker {
 			const directLoginGeneration = registered.deploymentState === "live" ? randomUUID() : undefined;
 			const resolvedRuntime = await resolveAppRuntimeEnv({
 				baseEnvSpec: envSpec,
+				companyId: input.profileId,
 				siteId: registered.siteId,
 				environmentId: input.environmentId,
 				deploymentId,

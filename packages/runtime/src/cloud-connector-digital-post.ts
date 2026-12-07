@@ -1,5 +1,5 @@
 import { createPrivateKey, X509Certificate } from "node:crypto";
-import { request as httpsRequest } from "node:https";
+import { Agent as HttpsAgent, request as httpsRequest } from "node:https";
 import { POSTGRES_UUID_PATTERN as UUID_PATTERN } from "@qorpera/contracts";
 import { withAbortScopes } from "./abort-scope.ts";
 import { ConnectorRequestError, decodeUtf8 } from "./cloud-connector-http.ts";
@@ -160,6 +160,17 @@ export function digitalPostTransport(
 	target?: { readonly host: string; readonly port: number; readonly ca: string },
 ): DigitalPostTransport {
 	const host = target?.host ?? new URL(DIGITAL_POST_ORIGINS[app.environment]).hostname;
+	const agent = new HttpsAgent({
+		keepAlive: true,
+		maxSockets: 16,
+		maxFreeSockets: 4,
+		keepAliveMsecs: 30_000,
+		maxCachedSessions: 16,
+		cert: app.certificatePem,
+		key: app.privateKeyPem,
+		minVersion: "TLSv1.2",
+		...(target ? { ca: target.ca } : {}),
+	});
 	return (request, maximumBytes, deadlineMs, signal) =>
 		withAbortScopes(
 			[signal],
@@ -172,14 +183,10 @@ export function digitalPostTransport(
 							host,
 							port: target?.port ?? 443,
 							servername: host,
-							...(target ? { ca: target.ca } : {}),
 							method: request.method,
 							path: request.path,
 							headers: { ...request.headers, ...(body ? { "content-length": String(body.byteLength) } : {}) },
-							cert: app.certificatePem,
-							key: app.privateKeyPem,
-							minVersion: "TLSv1.2",
-							agent: false,
+							agent,
 						},
 						(response) => {
 							const chunks: Buffer[] = [];

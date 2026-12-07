@@ -58,7 +58,7 @@ const PASS = /^[A-Za-z0-9_-]{43}$/;
 const TOML_PATH = /^data\/([a-z][a-z0-9_]{0,39})\/database\.toml$/;
 const FOLDER_LOGIN = /^c_[0-9a-f]{32}_([owr])[0-9]+$/;
 const TEST_ROLE_LOGIN = /^c_[0-9a-f]{32}_t([owr])_[0-9a-f]{16}$/;
-export const POOL_SIZE = Object.freeze({ o: 1, w: 8, r: 12, to: 1, tw: 4, tr: 4, qorpera_data_keeper: 4, qorpera_data_admin: 1, qorpera_data_watch: 2, record: 1 });
+export const POOL_SIZE = Object.freeze({ o: 1, w: 8, r: 12, to: 1, tw: 4, tr: 4, qorpera_data_keeper: 8, qorpera_data_admin: 1, qorpera_data_watch: 2, record: 1 });
 const STORED_DDL_MAX_BYTES = 64 * 1024;
 const TRIGGER_MAX_TOTAL = 1_000;
 const TRIGGER_MAX_PER_COMPANY = 256;
@@ -517,6 +517,8 @@ export class Gateway {
 	#swept = new Map();
 	#inFlightCounts = new Map();
 	#companyCountGates = new Map();
+	#watchedSchemas = new Map();
+	#dbSizes = new Map();
 	taken = { rows: 0, bytes: 0 };
 
 	constructor({
@@ -676,14 +678,14 @@ export class Gateway {
 	}
 
 	#pool(database, user, door = user) {
+		const folderKind = FOLDER_LOGIN.exec(user)?.[1];
+		const testKind = folderKind ? null : TEST_ROLE_LOGIN.exec(user)?.[1] ?? null;
+		const kind = folderKind ?? (testKind ? `t${testKind}` : undefined);
 		const key = `${door}@${database}`;
 		const currentPool = () => {
 			if (this.#closed) throw new Refusal(503, "The data store did not answer");
 			let entry = this.#pools.get(key);
 			if (!entry) {
-				const folderKind = FOLDER_LOGIN.exec(user)?.[1];
-				const testKind = folderKind ? null : TEST_ROLE_LOGIN.exec(user)?.[1] ?? null;
-				const kind = folderKind ?? (testKind ? `t${testKind}` : undefined);
 				const baseMax = POOL_SIZE[kind ?? door];
 				const max =
 					this.#workers > 1 && (kind === "r" || kind === "w" || kind === "tr" || kind === "tw" || door === "qorpera_data_keeper")
@@ -868,6 +870,8 @@ export class Gateway {
 		const key = `${database}/${schema}`;
 		// WHY: Use a monotonic counter with bounded storage so evicted schema keys can never reuse an older epoch value.
 		this.#rememberMap(this.#schemaEpoch, key, ++this.#schemaEpochSeq);
+		this.#watchedSchemas.delete(key);
+		this.#dbSizes.delete(database);
 		this.#storedCache.delete(key);
 		const prefix = `${key}/`;
 		for (const relKey of this.#relations.keys()) if (relKey.startsWith(prefix)) this.#relations.delete(relKey);
@@ -2111,10 +2115,13 @@ export class Gateway {
 			actorP = isTest ? Promise.resolve() : this.#actorLine(ready.database, txid, actor, { asyncCommit: true });
 			actorP.catch(() => undefined);
 			const answer = await work(client, undone, held);
-			const [checked] = await Promise.all([
-				client.query(`set constraints all immediate; select kind, object, rows from qorpera_data.effects()${full ? `; ${WRITTEN}` : ""}`),
-				actorP,
-			]);
+			const schemaKey = `${ready.database}/${schema}`;
+			const schemaWatched = (this.#watchedSchemas.get(schemaKey) ?? 0) + 15_000 > Date.now();
+			const checkQuery =
+				`set constraints all immediate; select kind, object, rows from qorpera_data.effects()` +
+				`${schemaWatched ? "" : `; select table_name, problem from qorpera_data.unwatched('${schema}')`}` +
+				`${full ? `; ${WRITTEN}` : ""}`;
+			const [checked] = await Promise.all([client.query(checkQuery), actorP]);
 			const effects = checked[1].rows;
 			const beyond = effects.filter((effect) => effect.kind !== "deleted rows");
 			if (beyond.length > 0)
@@ -2122,8 +2129,18 @@ export class Gateway {
 					400,
 					`A change adds, changes and deletes rows. This one also ${beyond.map((effect) => `${effect.kind} ${effect.object}`).join(", ")}, which is a step's work: nothing was changed`,
 				);
-			if (full && Number(checked[2].rows[0].rows) > before)
+			if (!schemaWatched) {
+				const unwatched = checked[2].rows;
+				if (unwatched.length > 0)
+					await undone(
+						400,
+						`A change may not remove or switch off Qorpera's triggers (${unwatched.map((row) => `${row.table_name} ${row.problem}`).join("; ")}): nothing was changed`,
+					);
+				this.#rememberMap(this.#watchedSchemas, schemaKey, Date.now());
+			}
+			if (full && Number(checked[checked.length - 1].rows[0].rows) > before)
 				await undone(507, `This company's database is at its size limit of ${amount(this.#limits.companyBytes)}: ${room}`);
+			this.#dbSizes.delete(ready.database);
 			const stream = client.connection?.stream;
 			let commitP;
 			let discardP;
@@ -2205,7 +2222,12 @@ export class Gateway {
 				`begin; set local statement_timeout = ${ms}; set local lock_timeout = ${ms}; set local timezone = 'UTC'; ` +
 				`set local datestyle = 'ISO'; set local search_path = ${quoted(schema)}, qorpera_ext${viewerSetting}; ` +
 				`select pg_catalog.txid_current()::text as txid${full ? `; ${WRITTEN}` : ""}`;
-			const checkSql = `set constraints all immediate; select kind, object, rows from qorpera_data.effects()${full ? `; ${WRITTEN}` : ""}`;
+			const schemaKey = `${ready.database}/${schema}`;
+			const schemaWatched = (this.#watchedSchemas.get(schemaKey) ?? 0) + 15_000 > Date.now();
+			const checkSql =
+				`set constraints all immediate; select kind, object, rows from qorpera_data.effects()` +
+				`${schemaWatched ? "" : `; select table_name, problem from qorpera_data.unwatched('${schema}')`}` +
+				`${full ? `; ${WRITTEN}` : ""}`;
 			// WHY: Await beginSql before pipelining queryP so a failed/cancelled BEGIN never executes ready.sql in autocommit mode.
 			const started = await client.query(beginSql);
 			const txid = (full ? started[started.length - 2] : started[started.length - 1]).rows[0].txid;
@@ -2244,8 +2266,18 @@ export class Gateway {
 					400,
 					`A change adds, changes and deletes rows. This one also ${beyond.map((effect) => `${effect.kind} ${effect.object}`).join(", ")}, which is a step's work: nothing was changed`,
 				);
-			if (full && Number(checked[2].rows[0].rows) > before)
+			if (!schemaWatched) {
+				const unwatched = checked[2].rows;
+				if (unwatched.length > 0)
+					await undone(
+						400,
+						`A change may not remove or switch off Qorpera's triggers (${unwatched.map((row) => `${row.table_name} ${row.problem}`).join("; ")}): nothing was changed`,
+					);
+				this.#rememberMap(this.#watchedSchemas, schemaKey, Date.now());
+			}
+			if (full && Number(checked[checked.length - 1].rows[0].rows) > before)
 				await undone(507, `This company's database is at its size limit of ${amount(this.#limits.companyBytes)}: ${room}`);
+			this.#dbSizes.delete(ready.database);
 			await actorP;
 			let commitP;
 			let discardP;
@@ -4030,9 +4062,29 @@ export class Gateway {
 			);
 			this.#cancelled = ended.rows.filter((row) => row.ended && !row.terminated).map((row) => row.statement);
 			for (const row of ended.rows) if (row.ended) this.#signal(row.pid);
+			const sizeNow = Date.now();
+			const cachedSizeDbs = [];
+			for (const [dbName, cached] of this.#dbSizes) {
+				if (sizeNow - cached.checkedAt < 30_000) cachedSizeDbs.push(dbName);
+				else this.#dbSizes.delete(dbName);
+			}
 			const sizes = await watch.query(
-				"select datname::text as database, pg_catalog.pg_database_size(oid) as bytes from pg_catalog.pg_database where datname ~ '^c_[0-9a-f]{32}$'",
+				"select datname::text as database, case when datname = any($1::text[]) then null else pg_catalog.pg_database_size(oid) end as bytes from pg_catalog.pg_database where datname ~ '^c_[0-9a-f]{32}$'",
+				[cachedSizeDbs],
 			);
+			const activeDbs = new Set();
+			for (const row of sizes.rows) {
+				activeDbs.add(row.database);
+				if (row.bytes !== null) {
+					this.#rememberMap(this.#dbSizes, row.database, { bytes: Number(row.bytes), checkedAt: sizeNow });
+					row.bytes = Number(row.bytes);
+				} else {
+					row.bytes = this.#dbSizes.get(row.database)?.bytes ?? 0;
+				}
+			}
+			for (const dbName of this.#dbSizes.keys()) {
+				if (!activeDbs.has(dbName)) this.#dbSizes.delete(dbName);
+			}
 			const near = [];
 			const full = new Set();
 			const candidates = sizes.rows.filter((row) => Number(row.bytes) >= NEAR_SHARE * this.#limits.companyBytes);

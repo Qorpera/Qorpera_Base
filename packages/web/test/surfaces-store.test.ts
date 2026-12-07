@@ -5,6 +5,7 @@ import { CloudSurfacesError } from "@qorpera/cloud-client/surfaces";
 import {
 	STUDIO_BINARY_MAX_BYTES,
 	type StudioBinaryRef,
+	type SurfacePreviewCompositionState,
 	type SurfaceSummary,
 	type SurfaceWorkspace,
 } from "@qorpera/contracts";
@@ -159,13 +160,18 @@ describe("SurfacesStore", () => {
 		expect(isOpenVariant(variantB, store.workspace(SURFACE))).toBe(true);
 		expect(isOpenVariant(baseSession, store.workspace(SURFACE))).toBe(false);
 		expect(taskIds()).toEqual([baseSession.id]);
-		expect(previewIds()).toEqual([baseSession.id, variantA.id]);
+		expect(previewIds()).toEqual([variantA.id]);
+		store.openDrawer(SURFACE, baseSession.id);
+		expect(previewIds()).toEqual([baseSession.id]);
+		store.closeDrawer();
 
 		current = workspace([baseSession, variantB], { explorations: [exploration("chosen")] });
 		await store.refreshWorkspace(SURFACE);
 		expect(isOpenVariant(variantB, store.workspace(SURFACE))).toBe(false);
 		expect(taskIds()).toEqual([baseSession.id, variantB.id]);
-		expect(previewIds()).toEqual([baseSession.id, variantB.id]);
+		expect(previewIds()).toEqual([]);
+		store.openDrawer(SURFACE, variantB.id);
+		expect(previewIds()).toEqual([variantB.id]);
 		store.dispose();
 	});
 
@@ -310,39 +316,34 @@ describe("SurfacesStore", () => {
 		store.dispose();
 	});
 
-	it("approves turned-on changes across sessions with one Undo that restores every session", async () => {
+	it("approves one whole session with one Undo that restores it and leaves other sessions staged", async () => {
 		const OTHER = "33333333-3333-4333-8333-333333333334";
-		const other = (status: "staged" | "merged") =>
-			session([], {
-				id: OTHER,
-				title: "Footer copy",
-				state: status === "merged" ? "completed" : "ready",
-				changes: [change(CHANGES[2], 1, status, { sessionId: OTHER, title: "Footer text" })],
-				openChangeCount: status === "staged" ? 1 : 0,
-			});
+		const other = session([], {
+			id: OTHER,
+			title: "Footer copy",
+			changes: [change(CHANGES[2], 1, "staged", { sessionId: OTHER, title: "Footer text" })],
+			openChangeCount: 1,
+		});
 		const client = fakeClient({
-			getSurfaceWorkspace: vi.fn(async () => workspace([session(["staged", "staged"]), other("staged")])),
-			approveSurfaceChange: vi.fn(async () => session(["merged", "staged"])),
-			approveSessionAll: vi.fn(async () => other("merged")),
+			getSurfaceWorkspace: vi.fn(async () => workspace([session(["staged", "staged"]), other])),
+			approveSessionAll: vi.fn(async () => session(["merged", "merged"], { state: "completed" })),
 			undoSurfaceChange: vi.fn(async (id: string) =>
-				id === CHANGES[2] ? other("staged") : session(["staged", "staged"]),
+				id === CHANGES[0] ? session(["staged", "merged"]) : session(["staged", "staged"]),
 			),
 		});
 		const store = storeWith(client);
 		await store.load();
 		await store.openSurface("website");
 
-		const approving = store.approveChanges(SURFACE, [
-			{ sessionId: SESSION, changeIds: [CHANGES[0]] },
-			{ sessionId: OTHER, changeIds: [CHANGES[2]] },
-		]);
-		expect(store.state.busy[`change:${CHANGES[0]}`]).toBe(true);
-		expect(store.state.busy[`change:${CHANGES[2]}`]).toBe(true);
+		const approving = store.approveAll(SESSION);
+		expect(store.state.busy[`session:${SESSION}`]).toBe(true);
+		expect(store.state.busy[`session:${OTHER}`]).toBeUndefined();
 		expect(await approving).toBe(true);
-		expect(store.state.busy[`change:${CHANGES[0]}`]).toBeUndefined();
-		expect(client.approveSurfaceChange).toHaveBeenCalledWith(CHANGES[0]);
-		expect(client.approveSessionAll).toHaveBeenCalledWith(OTHER);
-		expect(store.state.undo).toMatchObject({ label: "2 changes", changeIds: [CHANGES[0], CHANGES[2]] });
+		expect(store.state.busy[`session:${SESSION}`]).toBeUndefined();
+		expect(client.approveSessionAll).toHaveBeenCalledTimes(1);
+		expect(client.approveSessionAll).toHaveBeenCalledWith(SESSION);
+		expect(store.state.undo?.changeIds).toEqual([CHANGES[0], CHANGES[1]]);
+		expect(store.session(OTHER)?.changes.map((item) => item.status)).toEqual(["staged"]);
 
 		expect(await store.undo()).toBe(true);
 		expect(client.undoSurfaceChange).toHaveBeenCalledTimes(2);
@@ -351,7 +352,7 @@ describe("SurfacesStore", () => {
 		store.dispose();
 	});
 
-	it("keeps what was approved when Approve all fails partway", async () => {
+	it("keeps what was approved when approving the next session fails", async () => {
 		const OTHER = "33333333-3333-4333-8333-333333333334";
 		const client = fakeClient({
 			getSurfaceWorkspace: vi.fn(async () =>
@@ -363,74 +364,74 @@ describe("SurfacesStore", () => {
 					}),
 				]),
 			),
-			approveSurfaceChange: vi.fn(async () => session(["merged", "staged"])),
-			approveSessionAll: vi.fn(async () => Promise.reject(new Error("merge refused"))),
+			approveSessionAll: vi.fn(async (sessionId: string) =>
+				sessionId === SESSION
+					? session(["merged", "merged"], { state: "completed" })
+					: Promise.reject(new Error("merge refused")),
+			),
 		});
 		const store = storeWith(client);
 		await store.load();
 		await store.openSurface("website");
 
-		expect(
-			await store.approveChanges(SURFACE, [
-				{ sessionId: SESSION, changeIds: [CHANGES[0]] },
-				{ sessionId: OTHER, changeIds: [CHANGES[2]] },
-			]),
-		).toBe(false);
+		expect(await store.approveAll(SESSION)).toBe(true);
+		expect(await store.approveAll(OTHER)).toBe(false);
 		expect(store.state.error).toBe("merge refused");
-		expect(store.state.undo).toMatchObject({ label: "Change 1", changeIds: [CHANGES[0]] });
-		expect(store.state.busy[`change:${CHANGES[2]}`]).toBeUndefined();
+		expect(store.state.undo?.changeIds).toEqual([CHANGES[0], CHANGES[1]]);
+		expect(store.state.busy[`session:${OTHER}`]).toBeUndefined();
+		expect(store.session(OTHER)?.changes.map((item) => item.status)).toEqual(["staged"]);
+		expect(store.workspace(SURFACE)?.recentHistory.map((item) => item.id)).toEqual([SESSION]);
 		store.dispose();
 	});
 
-	it("approves distinct sessions concurrently and preserves dependency wave ordering within a session", async () => {
+	it("approves distinct sessions concurrently", async () => {
 		const OTHER = "33333333-3333-4333-8333-333333333334";
+		const OTHER_CHANGE = "55555555-5555-4555-8555-555555555555";
 		const approveA = deferred<ReturnType<typeof session>>();
 		const approveB = deferred<ReturnType<typeof session>>();
 		const order: string[] = [];
 		const client = fakeClient({
 			getSurfaceWorkspace: vi.fn(async () =>
 				workspace([
-					session([], {
-						changes: [
-							change(CHANGES[0], 1, "staged"),
-							change(CHANGES[1], 2, "staged", { dependsOnChangeIds: [CHANGES[0]] }),
-							change(CHANGES[2], 3, "staged"),
-						],
-					}),
+					session(["staged", "staged"]),
 					session([], {
 						id: OTHER,
-						changes: [change("55555555-5555-4555-8555-555555555555", 1, "staged", { sessionId: OTHER })],
+						changes: [change(OTHER_CHANGE, 1, "staged", { sessionId: OTHER })],
 					}),
 				]),
 			),
-			approveSurfaceChange: vi.fn(async (changeId: string) => {
-				order.push(changeId);
-				if (changeId === CHANGES[0]) return approveA.promise;
-				return session(["merged", "merged", "staged"]);
-			}),
-			approveSessionAll: vi.fn(async () => {
-				order.push(`all:${OTHER}`);
-				return approveB.promise;
+			approveSessionAll: vi.fn(async (sessionId: string) => {
+				order.push(sessionId);
+				return sessionId === SESSION ? approveA.promise : approveB.promise;
 			}),
 		});
 		const store = storeWith(client);
 		await store.load();
 		await store.openSurface("website");
 
-		const approving = store.approveChanges(SURFACE, [
-			{ sessionId: SESSION, changeIds: [CHANGES[0], CHANGES[1]] },
-			{ sessionId: OTHER, changeIds: ["55555555-5555-4555-8555-555555555555"] },
-		]);
-		await vi.waitFor(() => expect(order).toEqual([CHANGES[0], `all:${OTHER}`]));
+		const first = store.approveAll(SESSION);
+		const second = store.approveAll(OTHER);
+		await vi.waitFor(() => expect(order).toEqual([SESSION, OTHER]));
+		expect(store.state.busy[`session:${SESSION}`]).toBe(true);
+		expect(store.state.busy[`session:${OTHER}`]).toBe(true);
 		approveB.resolve(
 			session([], {
 				id: OTHER,
-				changes: [change("55555555-5555-4555-8555-555555555555", 1, "merged", { sessionId: OTHER })],
+				state: "completed",
+				changes: [change(OTHER_CHANGE, 1, "merged", { sessionId: OTHER })],
 			}),
 		);
-		approveA.resolve(session(["merged", "staged", "staged"]));
-		expect(await approving).toBe(true);
-		expect(order).toEqual([CHANGES[0], `all:${OTHER}`, CHANGES[1]]);
+		expect(await second).toBe(true);
+		expect(store.session(SESSION)?.changes.map((item) => item.status)).toEqual(["staged", "staged"]);
+		approveA.resolve(session(["merged", "merged"], { state: "completed" }));
+		expect(await first).toBe(true);
+		expect(store.workspace(SURFACE)?.activeSessions).toHaveLength(0);
+		expect(
+			store
+				.workspace(SURFACE)
+				?.recentHistory.map((item) => item.id)
+				.sort(),
+		).toEqual([SESSION, OTHER].sort());
 		store.dispose();
 	});
 
@@ -449,14 +450,12 @@ describe("SurfacesStore", () => {
 					}),
 				]),
 			),
-			approveSessionAll: vi.fn(async (sessionId: string) =>
-				sessionId === SESSION
-					? session(["merged", "merged"])
-					: session([], {
-							id: OTHER,
-							changes: [change(CHANGES[2], 1, "merged", { sessionId: OTHER })],
-						}),
-			),
+			combineSurfaceTracks: vi.fn(async (_surfaceId: string, sessionIds: readonly string[], land = false) => ({
+				mode: "land" as const,
+				sessionIds,
+				changeIds: land ? [CHANGES[0], CHANGES[1], CHANGES[2]] : [],
+				jobId: null,
+			})),
 			undoSurfaceChange: vi.fn(async (changeId: string) => {
 				started.push(changeId);
 				if (changeId === CHANGES[0]) return undoFirst.promise;
@@ -467,12 +466,8 @@ describe("SurfacesStore", () => {
 		const store = storeWith(client);
 		await store.load();
 		await store.openSurface("website");
-		expect(
-			await store.approveChanges(SURFACE, [
-				{ sessionId: SESSION, changeIds: [CHANGES[0], CHANGES[1]] },
-				{ sessionId: OTHER, changeIds: [CHANGES[2]] },
-			]),
-		).toBe(true);
+		expect((await store.combineTracks(SURFACE, [SESSION, OTHER], true))?.mode).toBe("land");
+		expect(store.state.undo?.changeIds).toEqual([CHANGES[0], CHANGES[1], CHANGES[2]]);
 
 		const undoing = store.undo();
 		await vi.waitFor(() => expect(started).toEqual([CHANGES[0], CHANGES[2]]));
@@ -488,18 +483,30 @@ describe("SurfacesStore", () => {
 		store.dispose();
 	});
 
-	it("previews every open change that is turned on", async () => {
+	it("previews every open change of the open session, and Base once it closes", async () => {
 		const client = fakeClient({
 			setPreviewSelection: vi.fn(async () => workspace([]).previewState),
 		});
 		const store = storeWith(client);
 		await store.load();
 		await store.openSurface("website");
-		await store.toggleChange(SURFACE, CHANGES[1]);
-		expect(client.setPreviewSelection).toHaveBeenCalledWith(SURFACE, {
-			toggledChangeIds: [CHANGES[0], CHANGES[2]],
-			explorationSessionId: null,
-		});
+		expect(store.previewSelection(SURFACE)).toEqual({ toggledChangeIds: [], explorationSessionId: null });
+
+		store.openDrawer(SURFACE, SESSION);
+		await vi.waitFor(() =>
+			expect(client.setPreviewSelection).toHaveBeenLastCalledWith(SURFACE, {
+				toggledChangeIds: [...CHANGES],
+				explorationSessionId: null,
+			}),
+		);
+
+		store.closeDrawer();
+		await vi.waitFor(() =>
+			expect(client.setPreviewSelection).toHaveBeenLastCalledWith(SURFACE, {
+				toggledChangeIds: [],
+				explorationSessionId: null,
+			}),
+		);
 		store.dispose();
 	});
 
@@ -722,7 +729,6 @@ describe("SurfacesStore", () => {
 			target,
 			originKind: "point_to_change",
 			originLabel: "PreorderCta · /pricing",
-			previewBaseChangeIds: [...CHANGES],
 		});
 		store.dispose();
 	});
@@ -775,7 +781,6 @@ describe("SurfacesStore", () => {
 		expect(uploadImage.mock.calls[1]?.[1]).toBe(inputId);
 		expect(uploadImage.mock.calls.map((call) => call[0])).toEqual([SURFACE, SURFACE]);
 		expect(startSurfaceSession).toHaveBeenCalledWith(SURFACE, "Ret knappen", {
-			previewBaseChangeIds: [...CHANGES],
 			clientInputId: inputId,
 			images: [
 				{ sha256: "a".repeat(64), bytes: 1, mediaType: "image/png" },
@@ -955,34 +960,23 @@ describe("SurfacesStore", () => {
 		store.dispose();
 	});
 
-	it("approves or dismisses proposed surfaces cleanly", async () => {
-		const proposedA = summary({
-			id: "22222222-2222-4222-8222-222222222241",
-			slug: "app",
-			title: "Meditation App",
-			status: "proposed",
-		});
-		const proposedB = summary({
+	it("archives surfaces cleanly", async () => {
+		const target = summary({
 			id: "22222222-2222-4222-8222-222222222242",
 			slug: "press",
 			title: "Press Kit",
-			status: "proposed",
+			status: "active",
 		});
-		const approveProposedSurface = vi.fn(async () => ({ ...proposedA, status: "active" as const }));
-		const archiveSurface = vi.fn(async () => ({ ...proposedB, status: "archived" as const }));
+		const archiveSurface = vi.fn(async () => ({ ...target, status: "archived" as const }));
 		const store = storeWith(
 			fakeClient({
-				listSurfaces: vi.fn(async () => [summary(), proposedA, proposedB]),
-				approveProposedSurface,
+				listSurfaces: vi.fn(async () => [summary(), target]),
 				archiveSurface,
 			}),
 		);
 		await store.load();
-		const approved = await store.approveProposedSurface(proposedA.id);
-		expect(approved?.status).toBe("active");
-		expect(store.state.surfaces.find((item) => item.id === proposedA.id)?.status).toBe("active");
-		expect(await store.archiveSurface(proposedB.id)).toBe(true);
-		expect(store.state.surfaces.find((item) => item.id === proposedB.id)).toBeUndefined();
+		expect(await store.archiveSurface(target.id)).toBe(true);
+		expect(store.state.surfaces.find((item) => item.id === target.id)).toBeUndefined();
 		store.dispose();
 	});
 
@@ -1204,7 +1198,7 @@ describe("SurfacesStore", () => {
 		store.dispose();
 	});
 
-	it("composes concurrent toggled changes alongside only the picked exploration variant", async () => {
+	it("composes the open session alone, and only the picked exploration variant while no session is open", async () => {
 		const explorationId = "88888888-8888-4888-8888-888888888881";
 		const variantA = "33333333-3333-4333-8333-333333333311";
 		const variantB = "33333333-3333-4333-8333-333333333312";
@@ -1270,29 +1264,42 @@ describe("SurfacesStore", () => {
 		await store.load();
 		await store.openSurface("website");
 
-		expect(store.activePreviewSessions(SURFACE).map((item) => item.id)).toEqual([variantA, SESSION, peerSession]);
+		expect(store.activePreviewSessions(SURFACE).map((item) => item.id)).toEqual([variantA]);
 		expect(store.previewSelection(SURFACE)).toEqual({
-			toggledChangeIds: [CHANGES[0], CHANGES[1], peerChange],
+			toggledChangeIds: [],
 			explorationSessionId: variantA,
 		});
 
 		await store.pickVariant(SURFACE, explorationId, variantB);
-		expect(store.activePreviewSessions(SURFACE).map((item) => item.id)).toEqual([variantB, SESSION, peerSession]);
+		expect(store.activePreviewSessions(SURFACE).map((item) => item.id)).toEqual([variantB]);
 		expect(setPreviewSelection).toHaveBeenLastCalledWith(SURFACE, {
-			toggledChangeIds: [CHANGES[0], CHANGES[1], peerChange],
+			toggledChangeIds: [],
 			explorationSessionId: variantB,
 		});
 
-		await store.toggleChange(SURFACE, CHANGES[1]);
-		expect(setPreviewSelection).toHaveBeenLastCalledWith(SURFACE, {
-			toggledChangeIds: [CHANGES[0], peerChange],
-			explorationSessionId: variantB,
-		});
-		expect(store.shownPreviewChangeCount(SURFACE)).toBe(3);
+		store.openDrawer(SURFACE, SESSION);
+		expect(store.activePreviewSessions(SURFACE).map((item) => item.id)).toEqual([SESSION]);
+		await vi.waitFor(() =>
+			expect(setPreviewSelection).toHaveBeenLastCalledWith(SURFACE, {
+				toggledChangeIds: [CHANGES[0], CHANGES[1]],
+				explorationSessionId: null,
+			}),
+		);
+		expect(store.visiblePreviewChangeIds(SURFACE)).toEqual([CHANGES[0], CHANGES[1]]);
+		expect(store.shownPreviewChangeCount(SURFACE)).toBe(2);
+		expect(store.isChangeShown(peerChange)).toBe(false);
+		expect(store.isChangeShown(changeB)).toBe(false);
 
-		await store.toggleChange(SURFACE, changeB);
-		expect(store.visiblePreviewChangeIds(SURFACE)).toEqual([CHANGES[0], peerChange]);
-		expect(store.shownPreviewChangeCount(SURFACE)).toBe(3);
+		store.closeDrawer();
+		expect(store.activePreviewSessions(SURFACE).map((item) => item.id)).toEqual([variantB]);
+		await vi.waitFor(() =>
+			expect(setPreviewSelection).toHaveBeenLastCalledWith(SURFACE, {
+				toggledChangeIds: [],
+				explorationSessionId: variantB,
+			}),
+		);
+		expect(store.visiblePreviewChangeIds(SURFACE)).toEqual([changeB]);
+		expect(store.shownPreviewChangeCount(SURFACE)).toBe(1);
 		store.dispose();
 	});
 
@@ -1307,17 +1314,19 @@ describe("SurfacesStore", () => {
 		await store.openSurface("identity");
 		const identitySession = store.workspace(identity.id)!.activeSessions[0]!;
 		const tokenChange = identitySession.changes[0]!;
+		expect(compiledCompanyIdentity(store.state)?.vars["--q-color-accent"]).toBe("#7c6fd6");
 
+		store.openDrawer(identity.id, identitySession.id);
 		const previewed = compiledCompanyIdentity(store.state);
 		expect(previewed).not.toBeNull();
 		expect(previewed?.vars["--q-color-accent"]).toBe("#6f61cf");
 		expect(previewed?.vars["--brand-accent"]).toBe("#6f61cf");
 		expect(previewed?.css).toContain("--q-color-accent: #6f61cf;");
 
-		await store.toggleChange(identity.id, tokenChange.id);
+		store.closeDrawer();
 		expect(store.companyIdentityTokens()?.vars["--q-color-accent"]).toBe("#7c6fd6");
 
-		await store.toggleChange(identity.id, tokenChange.id);
+		store.openDrawer(identity.id, identitySession.id);
 		expect(store.companyIdentityTokens()?.vars["--q-color-accent"]).toBe("#6f61cf");
 
 		store.setMode("live");
@@ -1347,9 +1356,7 @@ describe("SurfacesStore", () => {
 		store.setMode("live");
 		const before = store.companyIdentityTokens()?.vars["--q-color-accent"];
 
-		expect(await store.approveChanges(identity.id, [{ sessionId: identitySession.id, changeIds: staged }])).toBe(
-			true,
-		);
+		expect(await store.approveAll(identitySession.id)).toBe(true);
 		expect(store.companyIdentityTokens()?.vars["--q-color-accent"]).not.toBe(before);
 		expect(store.state.undo?.changeIds).toEqual(staged);
 
@@ -1556,7 +1563,9 @@ describe("SurfacesStore", () => {
 			}),
 			compareFrames: [],
 		};
-		const setPreviewSelection = vi.fn(async () => {
+		let staged = false;
+		const setPreviewSelection = vi.fn(async (_surfaceId: string, selection: { toggledChangeIds: string[] }) => {
+			if (selection.toggledChangeIds.length === 0) return workspace([]).previewState;
 			attempts += 1;
 			if (attempts === 1) throw new Error("transient offline");
 			serverPreview = readyPreview;
@@ -1564,12 +1573,23 @@ describe("SurfacesStore", () => {
 		});
 		const client = fakeClient({
 			getSurfaceWorkspace: vi.fn(async () =>
-				workspace([session(["staged"])], serverPreview ? { previewState: serverPreview } : {}),
+				workspace(
+					[staged ? session(["staged"]) : session([], { state: "running" })],
+					serverPreview ? { previewState: serverPreview } : {},
+				),
 			),
 			setPreviewSelection,
 		});
 		const store = storeWith(client);
 		await store.load();
+		await store.openSurface("website");
+		store.openDrawer(SURFACE, SESSION);
+		await new Promise((resolve) => setTimeout(resolve, 80));
+		expect(setPreviewSelection).toHaveBeenCalledTimes(1);
+		expect(store.state.error).toBeUndefined();
+		setPreviewSelection.mockClear();
+
+		staged = true;
 		await store.openSurface("website");
 		await new Promise((resolve) => setTimeout(resolve, 10));
 
@@ -1630,6 +1650,8 @@ describe("SurfacesStore", () => {
 		await store.load();
 		await store.openSurface("identity");
 		await Promise.resolve();
+		expect(store.companyIdentityTokens()?.vars["--q-color-accent"]).toBe("#2563eb");
+		store.openDrawer(identity.id, idSession.id);
 
 		const tokens = store.companyIdentityTokens();
 		expect(tokens?.vars["--q-color-primary"]).toBe("#18181b");
@@ -2186,7 +2208,7 @@ describe("SurfacesStore", () => {
 						mode: "single",
 						primary: previewFrame({
 							previewId: PREVIEW_IDS[0],
-							toggledChangeIds: [CHANGES[0], CHANGES[1]],
+							toggledChangeIds: [],
 						}),
 						compareFrames: [],
 					},
@@ -2198,33 +2220,40 @@ describe("SurfacesStore", () => {
 		const store = storeWith(client);
 		await store.load();
 		await store.openSurface("website");
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		expect(selections).toHaveLength(0);
 
-		const p1 = store.toggleChange(SURFACE, CHANGES[0]);
-		const p2 = store.toggleChange(SURFACE, CHANGES[1]);
+		store.openDrawer(SURFACE, SESSION);
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		store.closeDrawer();
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		store.openDrawer(SURFACE, SESSION);
+		await Promise.resolve();
 		expect(selections).toHaveLength(0);
 		await new Promise((resolve) => setTimeout(resolve, 180));
 		expect(selections).toHaveLength(1);
-		expect(selections[0]?.toggledChangeIds).toEqual([]);
+		expect(selections[0]).toEqual({ toggledChangeIds: [CHANGES[0], CHANGES[1]], explorationSessionId: null });
 
-		const p2b = store.toggleChange(SURFACE, CHANGES[0]);
+		store.closeDrawer();
+		await Promise.resolve();
 		firstSync.resolve({
 			surfaceId: SURFACE,
 			mode: "single",
-			primary: previewFrame({ previewId: PREVIEW_IDS[0], toggledChangeIds: [] }),
+			primary: previewFrame({ previewId: PREVIEW_IDS[0], toggledChangeIds: [CHANGES[0], CHANGES[1]] }),
 			compareFrames: [],
 		});
 		await new Promise((resolve) => setTimeout(resolve, 10));
 		expect(selections).toHaveLength(2);
-		expect(selections[1]?.toggledChangeIds).toEqual([CHANGES[0]]);
+		expect(selections[1]).toEqual({ toggledChangeIds: [], explorationSessionId: variantA.id });
 
 		secondSync.resolve({
 			surfaceId: SURFACE,
 			mode: "single",
-			primary: previewFrame({ previewId: PREVIEW_IDS[1], toggledChangeIds: [CHANGES[0]] }),
+			primary: previewFrame({ previewId: PREVIEW_IDS[1], toggledChangeIds: [] }),
 			compareFrames: [],
 		});
-		await Promise.all([p1, p2, p2b]);
-		expect(store.workspace(SURFACE)?.previewState.primary.previewId).toBe(PREVIEW_IDS[1]);
+		await vi.waitFor(() => expect(store.workspace(SURFACE)?.previewState.primary.previewId).toBe(PREVIEW_IDS[1]));
+		expect(selections).toHaveLength(2);
 
 		store.openExplorationDrawer(SURFACE, "66666666-6666-4666-8666-666666666601");
 		setSessionChatOpen.mockClear();
@@ -2596,6 +2625,13 @@ describe("SurfacesStore", () => {
 		const store = storeWith(client);
 		await store.load();
 		await store.openSurface("website");
+		store.openDrawer(SURFACE, SESSION);
+		await new Promise((resolve) => setTimeout(resolve, 80));
+		expect(setPreviewSelection).toHaveBeenLastCalledWith(SURFACE, {
+			toggledChangeIds: [CHANGES[0]],
+			explorationSessionId: null,
+		});
+		setPreviewSelection.mockClear();
 		await new Promise((resolve) => setTimeout(resolve, 10));
 		expect(setPreviewSelection).toHaveBeenCalledTimes(0);
 
@@ -2984,6 +3020,10 @@ describe("SurfacesStore", () => {
 		await store.openSurface("website");
 
 		expect(store.pickedOption(groupedSession, "concept")).toBe(opt1.id);
+		expect(store.isChangeShown(opt1.id)).toBe(false);
+		expect(store.previewSelection(SURFACE).toggledChangeIds).toEqual([]);
+		store.openDrawer(SURFACE, SESSION);
+		await new Promise((resolve) => setTimeout(resolve, 80));
 		expect(store.isChangeShown(opt1.id)).toBe(true);
 		expect(store.isChangeShown(opt2.id)).toBe(false);
 		expect(store.previewSelection(SURFACE).toggledChangeIds).toEqual([opt1.id]);
@@ -3057,8 +3097,9 @@ describe("SurfacesStore", () => {
 		const firstCall = deferred<ReturnType<typeof workspace>["previewState"]>();
 		const secondCall = deferred<ReturnType<typeof workspace>["previewState"]>();
 		let previewCalls = 0;
+		let racing = false;
 		const setPreviewSelection = vi.fn(async (_surfaceId: string, selection: { toggledChangeIds: string[] }) => {
-			previewCalls += 1;
+			if (racing) previewCalls += 1;
 			if (previewCalls === 1) return firstCall.promise;
 			if (previewCalls === 2) return secondCall.promise;
 			return {
@@ -3083,6 +3124,9 @@ describe("SurfacesStore", () => {
 		);
 		await store.load();
 		await store.openSurface("website");
+		store.openDrawer(SURFACE, SESSION);
+		await new Promise((resolve) => setTimeout(resolve, 80));
+		racing = true;
 
 		const p1 = store.pickOption(SURFACE, SESSION, "concept", opt2.id);
 		const p2 = store.pickOption(SURFACE, SESSION, "concept", opt3.id);
@@ -3108,11 +3152,7 @@ describe("SurfacesStore", () => {
 		expect(store.workspace(SURFACE)?.previewState.primary.toggledChangeIds).toEqual([opt2.id]);
 
 		await store.startSession(SURFACE, "Refine the picked option");
-		expect(startSurfaceSession).toHaveBeenLastCalledWith(
-			SURFACE,
-			"Refine the picked option",
-			expect.objectContaining({ previewBaseChangeIds: [opt2.id] }),
-		);
+		expect(startSurfaceSession).toHaveBeenLastCalledWith(SURFACE, "Refine the picked option", {});
 
 		await store.pickOption(SURFACE, SESSION, "concept", opt2.id);
 		expect(store.pickedOption(groupedSession, "concept")).toBeNull();
@@ -3163,6 +3203,8 @@ describe("SurfacesStore", () => {
 		await idStore.load();
 		await idStore.openSurface("identity");
 		await idStore.refreshCloudFiles(identity);
+		expect(idStore.companyIdentityFiles()?.files["identity/tokens.json"]).toContain("#111111");
+		idStore.openDrawer(identityId, SESSION);
 		expect(idStore.companyIdentityFiles()?.files["identity/tokens.json"]).toContain("#d76f45");
 
 		await idStore.pickOption(identityId, SESSION, "palette", idOpt2.id);
@@ -3174,32 +3216,41 @@ describe("SurfacesStore", () => {
 		idStore.dispose();
 	});
 
-	it("captures visible preview change IDs when starting a session in preview mode and omits them in live mode", async () => {
+	it("starts a new session on Base whichever session is open, carrying only changes that are merging", async () => {
 		const startSurfaceSession = vi.fn(async (_surfaceId: string, prompt: string) =>
 			session(["staged"], { id: "77777777-7777-4777-8777-777777777777", prompt }),
 		);
+		const open = session(["staged", "staged"]);
+		const landing = session([], {
+			id: "77777777-7777-4777-8777-777777777778",
+			changes: [change(CHANGES[2], 1, "merging", { sessionId: "77777777-7777-4777-8777-777777777778" })],
+		});
+		let active = [open];
 		const client = fakeClient({
-			getSurfaceWorkspace: vi.fn(async () => workspace([session(["staged", "staged"])])),
+			getSurfaceWorkspace: vi.fn(async () => workspace(active)),
+			setPreviewSelection: vi.fn(async () => workspace(active).previewState),
 			startSurfaceSession,
 		});
 		const store = storeWith(client);
 		await store.load();
 		await store.openSurface("website");
 
-		await store.startSession(SURFACE, "Build on active preview");
-		expect(startSurfaceSession).toHaveBeenLastCalledWith(
-			SURFACE,
-			"Build on active preview",
-			expect.objectContaining({ previewBaseChangeIds: [CHANGES[0], CHANGES[1]] }),
-		);
+		store.openDrawer(SURFACE, SESSION);
+		expect(store.visiblePreviewChangeIds(SURFACE)).toEqual([CHANGES[0], CHANGES[1]]);
+		await store.startSession(SURFACE, "A request of its own");
+		expect(startSurfaceSession).toHaveBeenLastCalledWith(SURFACE, "A request of its own", {});
 
-		await store.toggleChange(SURFACE, CHANGES[1]);
-		await store.startSession(SURFACE, "Build on first change only");
-		expect(startSurfaceSession).toHaveBeenLastCalledWith(
-			SURFACE,
-			"Build on first change only",
-			expect.objectContaining({ previewBaseChangeIds: [CHANGES[0]] }),
-		);
+		store.closeDrawer();
+		await store.startSession(SURFACE, "Build on Base");
+		expect(startSurfaceSession).toHaveBeenLastCalledWith(SURFACE, "Build on Base", {});
+
+		active = [open, landing];
+		await store.refreshWorkspace(SURFACE);
+		store.openDrawer(SURFACE, SESSION);
+		await store.startSession(SURFACE, "Build on what is landing");
+		expect(startSurfaceSession).toHaveBeenLastCalledWith(SURFACE, "Build on what is landing", {
+			previewBaseChangeIds: [CHANGES[2]],
+		});
 
 		store.setMode("live");
 		await store.startSession(SURFACE, "Build on live base");
@@ -3332,9 +3383,9 @@ describe("SurfacesStore", () => {
 			},
 		]);
 
-		await store.toggleChange(studio.id, c1.id);
 		expect(store.isChangeShown(c1.id)).toBe(false);
 		await store.openChangeDeliverable(studio.id, c1.id, "q3-retention");
+		expect(store.state.drawer).toEqual({ surfaceId: studio.id, sessionId: reportSession.id });
 		expect(store.isChangeShown(c1.id)).toBe(true);
 		expect(store.state.mode).toBe("report");
 		expect(store.state.activeReportSlug).toBe("q3-retention");
@@ -3557,6 +3608,9 @@ describe("SurfacesStore", () => {
 		const store = storeWith(client);
 		await store.load();
 		await store.openSurface("website");
+		store.openDrawer(SURFACE, SESSION);
+		await new Promise((resolve) => setTimeout(resolve, 80));
+		setPreviewSelection.mockClear();
 		await new Promise((resolve) => setTimeout(resolve, 10));
 		expect(setPreviewSelection).toHaveBeenCalledTimes(0);
 
@@ -3612,6 +3666,12 @@ describe("SurfacesStore", () => {
 		const store = storeWith(client);
 		await store.load();
 		await store.openSurface("website");
+		store.openDrawer(SURFACE, SESSION);
+		await new Promise((resolve) => setTimeout(resolve, 80));
+		expect(store.state.mode).toBe("preview");
+		setPreviewSelection.mockClear();
+
+		await store.refreshWorkspace(SURFACE);
 		await new Promise((resolve) => setTimeout(resolve, 10));
 
 		expect(setPreviewSelection).toHaveBeenCalledTimes(1);
@@ -3635,10 +3695,12 @@ describe("SurfacesStore", () => {
 			}),
 			compareFrames: [],
 		};
-		let calls = 0;
+		let failures = 0;
 		const setPreviewSelection = vi.fn(async () => {
-			calls += 1;
-			if (calls === 1) throw new Error("transient gateway timeout");
+			if (failures > 0) {
+				failures -= 1;
+				throw new Error("transient gateway timeout");
+			}
 			return readyBoth;
 		});
 		const client = fakeClient({
@@ -3648,6 +3710,13 @@ describe("SurfacesStore", () => {
 		const store = storeWith(client);
 		await store.load();
 		await store.openSurface("website");
+		store.openDrawer(SURFACE, SESSION);
+		await vi.advanceTimersByTimeAsync(80);
+		expect(store.workspace(SURFACE)?.previewState.primary.status).toBe("ready");
+		setPreviewSelection.mockClear();
+
+		failures = 1;
+		await store.refreshWorkspace(SURFACE);
 		await vi.advanceTimersByTimeAsync(10);
 		expect(setPreviewSelection).toHaveBeenCalledTimes(1);
 		expect(store.workspace(SURFACE)?.previewState.primary.status).toBe("live_baseline");
@@ -3659,7 +3728,10 @@ describe("SurfacesStore", () => {
 		expect(store.state.error).toBeUndefined();
 		store.dispose();
 
-		const alwaysFail = vi.fn(async () => Promise.reject(new Error("still offline")));
+		let offline = false;
+		const alwaysFail = vi.fn(async () =>
+			offline ? Promise.reject(new Error("still offline")) : Promise.resolve(readyBoth),
+		);
 		const failStore = storeWith(
 			fakeClient({
 				getSurfaceWorkspace: vi.fn(async () => workspace([session(["staged", "staged"])])),
@@ -3668,6 +3740,11 @@ describe("SurfacesStore", () => {
 		);
 		await failStore.load();
 		await failStore.openSurface("website");
+		failStore.openDrawer(SURFACE, SESSION);
+		await vi.advanceTimersByTimeAsync(80);
+		alwaysFail.mockClear();
+		offline = true;
+		await failStore.refreshWorkspace(SURFACE);
 		await vi.advanceTimersByTimeAsync(30_000);
 		expect(alwaysFail).toHaveBeenCalledTimes(4);
 		expect(failStore.state.error).toBeUndefined();
@@ -3675,19 +3752,45 @@ describe("SurfacesStore", () => {
 	});
 
 	it("syncs a background-hydrated live_baseline workspace as soon as it becomes active or returns to preview mode", async () => {
-		const readyBoth: SurfaceWorkspace["previewState"] = {
+		const explorationId = "66666666-6666-4666-8666-666666666641";
+		const variantA = session(["staged"], {
+			id: "33333333-3333-4333-8333-333333333341",
+			explorationId,
+			explorationVariantLabel: "Calm",
+		});
+		const variantB = session(["staged"], {
+			id: "33333333-3333-4333-8333-333333333342",
+			explorationId,
+			explorationVariantLabel: "Bold",
+		});
+		const exploring = () =>
+			workspace([variantA, variantB], {
+				explorations: [
+					{
+						id: explorationId,
+						surfaceId: SURFACE,
+						title: "Hero explorations",
+						status: "open",
+						chosenSessionId: null,
+						variantSessionIds: [variantA.id, variantB.id],
+						createdAt: "2026-10-16T09:00:00.000Z",
+						resolvedAt: null,
+					},
+				],
+			});
+		const readyVariant: SurfaceWorkspace["previewState"] = {
 			surfaceId: SURFACE,
 			mode: "single",
 			primary: previewFrame({
 				previewId: PREVIEW_IDS[0],
 				status: "ready",
-				toggledChangeIds: [CHANGES[0], CHANGES[1]],
+				toggledChangeIds: [],
 			}),
 			compareFrames: [],
 		};
-		const setPreviewSelection = vi.fn(async () => readyBoth);
+		const setPreviewSelection = vi.fn(async () => readyVariant);
 		const client = fakeClient({
-			getSurfaceWorkspace: vi.fn(async () => workspace([session(["staged", "staged"])])),
+			getSurfaceWorkspace: vi.fn(async () => exploring()),
 			setPreviewSelection,
 		});
 		const store = storeWith(client);
@@ -3700,13 +3803,17 @@ describe("SurfacesStore", () => {
 		store.setActiveSurface(SURFACE);
 		await new Promise((resolve) => setTimeout(resolve, 10));
 		expect(setPreviewSelection).toHaveBeenCalledTimes(1);
+		expect(setPreviewSelection).toHaveBeenCalledWith(SURFACE, {
+			toggledChangeIds: [],
+			explorationSessionId: variantA.id,
+		});
 		expect(store.workspace(SURFACE)?.previewState.primary.status).toBe("ready");
 
 		store.setMode("live");
 		store.store.set((state) => ({
 			workspaces: {
 				...state.workspaces,
-				[SURFACE]: workspace([session(["staged", "staged"])]),
+				[SURFACE]: exploring(),
 			},
 		}));
 		store.setMode("preview");
@@ -3969,7 +4076,7 @@ describe("SurfacesStore", () => {
 		store.dispose();
 	});
 
-	it("keeps staged changes on failed sessions unselected by default while letting members toggle them on", async () => {
+	it("shows a failed session's staged changes only while that session is open", async () => {
 		const failedSession = session(["staged"], {
 			id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1",
 			state: "failed",
@@ -4006,26 +4113,40 @@ describe("SurfacesStore", () => {
 			primary: previewFrame(),
 			compareFrames: [],
 		}));
+		const startSurfaceSession = vi.fn(async (_surfaceId: string, prompt: string) =>
+			session([], { id: "cccccccc-cccc-4ccc-8ccc-ccccccccccc3", state: "running", prompt }),
+		);
 		const store = storeWith(
 			fakeClient({
 				getSurfaceWorkspace: vi.fn(async () => workspace([failedSession, readySession])),
 				setPreviewSelection,
+				startSurfaceSession,
 			}),
 		);
 		await store.load();
 		await store.openSurface("website");
 
 		expect(store.isChangeShown(CHANGES[0])).toBe(false);
+		expect(store.isChangeShown(CHANGES[1])).toBe(false);
+		expect(store.previewSelection(SURFACE).toggledChangeIds).toEqual([]);
+		await store.startSession(SURFACE, "Build on Base");
+		expect(startSurfaceSession).toHaveBeenLastCalledWith(SURFACE, "Build on Base", {});
+
+		store.openDrawer(SURFACE, readySession.id);
+		expect(store.isChangeShown(CHANGES[0])).toBe(false);
 		expect(store.isChangeShown(CHANGES[1])).toBe(true);
 		expect(store.previewSelection(SURFACE).toggledChangeIds).toEqual([CHANGES[1]]);
 
-		await store.toggleChange(SURFACE, CHANGES[0]);
+		store.openDrawer(SURFACE, failedSession.id);
 		expect(store.isChangeShown(CHANGES[0])).toBe(true);
-		expect(store.previewSelection(SURFACE).toggledChangeIds).toEqual([CHANGES[0], CHANGES[1]]);
+		expect(store.isChangeShown(CHANGES[1])).toBe(false);
+		expect(store.previewSelection(SURFACE).toggledChangeIds).toEqual([CHANGES[0]]);
+		await store.startSession(SURFACE, "A request beside the failed session");
+		expect(startSurfaceSession).toHaveBeenLastCalledWith(SURFACE, "A request beside the failed session", {});
 
-		await store.toggleChange(SURFACE, CHANGES[0]);
+		store.closeDrawer();
 		expect(store.isChangeShown(CHANGES[0])).toBe(false);
-		expect(store.previewSelection(SURFACE).toggledChangeIds).toEqual([CHANGES[1]]);
+		expect(store.previewSelection(SURFACE).toggledChangeIds).toEqual([]);
 		store.dispose();
 	});
 });
@@ -4183,14 +4304,22 @@ describe("scheduled agent rename and delete across surface automations and legac
 		vi.useFakeTimers();
 		try {
 			const c1 = change(CHANGES[0], 1, "staged");
-			const setPreviewSelection = vi.fn(async () => ({
-				surfaceId: SURFACE,
-				mode: "single" as const,
-				primary: previewFrame({ toggledChangeIds: [CHANGES[0]] }),
-				compareFrames: [],
-			}));
+			let syncedPreview: SurfacePreviewCompositionState | undefined;
+			const setPreviewSelection = vi.fn(async () => {
+				syncedPreview = {
+					surfaceId: SURFACE,
+					mode: "single" as const,
+					primary: previewFrame({ toggledChangeIds: [CHANGES[0]] }),
+					compareFrames: [],
+				};
+				return syncedPreview;
+			});
 			const client = fakeClient({
-				getSurfaceWorkspace: vi.fn(async () => workspace([session([], { changes: [c1], openChangeCount: 1 })])),
+				getSurfaceWorkspace: vi.fn(async () =>
+					workspace([session([], { changes: [c1], openChangeCount: 1 })], {
+						...(syncedPreview ? { previewState: syncedPreview } : {}),
+					}),
+				),
 				setPreviewSelection,
 			});
 			const store = storeWith(client);
@@ -4198,12 +4327,12 @@ describe("scheduled agent rename and delete across surface automations and legac
 			await store.openSurface("website");
 			setPreviewSelection.mockClear();
 
-			const togglePromise = store.toggleChange(SURFACE, CHANGES[0]);
+			store.openDrawer(SURFACE, SESSION);
+			await Promise.resolve();
 			expect(store.state.previewSyncing[SURFACE]).toBe(true);
 			expect(store.state.busy[`preview:${SURFACE}`]).toBe(true);
 
 			store.suspend();
-			await togglePromise;
 			expect(store.state.previewSyncing[SURFACE]).toBeUndefined();
 			expect(store.state.busy[`preview:${SURFACE}`]).toBeUndefined();
 			expect(setPreviewSelection).not.toHaveBeenCalled();

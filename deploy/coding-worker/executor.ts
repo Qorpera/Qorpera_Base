@@ -59,6 +59,10 @@ import { parseCodingGuestConfiguration } from "../../packages/runtime/src/cloud-
 import { withAbortScope } from "../../packages/runner-orchestrator/src/abort-scope.ts";
 import { desktopRelay, LxdCompanyMachineHost } from "../../packages/runner-orchestrator/src/company-machine-host.ts";
 import {
+	CompanyMachineStandbyPool,
+	MACHINE_STANDBY_MAX_POOL_SIZE,
+} from "../../packages/runner-orchestrator/src/company-machine-standby-pool.ts";
+import {
 	DESKTOP_STREAM_IDLE_GRACE_MS, DESKTOP_STREAM_ROLE, type DesktopRelaySpec, desktopStreamProgramVersion,
 	InstanceDesktop, runDesktopStreamInstance,
 } from "../../packages/runner-orchestrator/src/company-machine-stream-process.ts";
@@ -132,11 +136,18 @@ interface Config {
 		housekeepIntervalMs?: number;
 	} | null;
 	standbyPoolSize: number;
+	machineStandby: {
+		poolSize: number;
+		cpus: number;
+		memoryBytes: number;
+		rootDiskBytes: number;
+		warm?: boolean;
+	} | null;
 }
 interface PinnedFile { path: string; sha256: string }
 const RESERVED_CREDENTIALS = new Set(["qorpera-coding-executor-config", "qorpera-coding-registry", "qorpera-coding-command", "qorpera-coding-peer-command"]);
 const CONFIG_KEYS = "commandPeers,commandPort,guest,owner,peerCommandPort,repositories,schema,storagePolicy,supabaseUrl,vmPolicy";
-const OPTIONAL_CONFIG_KEYS = new Set(["broker", "codeHost", "desktopStreams", "folder", "gitHttp", "machines", "memberScreens", "memberStreams", "snapshots", "standbyPoolSize", "supabasePublishableKey", "webHosting"]);
+const OPTIONAL_CONFIG_KEYS = new Set(["broker", "codeHost", "desktopStreams", "folder", "gitHttp", "machineStandby", "machines", "memberScreens", "memberStreams", "snapshots", "standbyPoolSize", "supabasePublishableKey", "webHosting"]);
 function object(value: unknown): Record<string, unknown> {
 	if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("CODING_EXECUTOR_CONFIG_INVALID");
 	return value as Record<string, unknown>;
@@ -392,6 +403,7 @@ export function parseCodingExecutorConfiguration(value: unknown): Config {
 		webHosting: webHostingConfig(config.webHosting),
 		snapshots: snapshotsConfig(config.snapshots),
 		standbyPoolSize: standbyPoolSizeConfig(config.standbyPoolSize),
+		machineStandby: machineStandbyConfig(config.machineStandby, machines),
 	};
 }
 
@@ -427,6 +439,45 @@ function standbyPoolSizeConfig(value: unknown): number {
 	return Number(value);
 }
 
+function machineStandbyConfig(value: unknown, machines: Config["machines"]): Config["machineStandby"] {
+	if (value === undefined) return null;
+	if (!machines) throw new Error("CODING_EXECUTOR_CONFIG_INVALID");
+	const input = object(value);
+	const keys = Object.keys(input).sort().join();
+	if (keys !== "cpus,memoryBytes,poolSize,rootDiskBytes" && keys !== "cpus,memoryBytes,poolSize,rootDiskBytes,warm")
+		throw new Error("CODING_EXECUTOR_CONFIG_INVALID");
+	const poolSize = input.poolSize;
+	const cpus = input.cpus;
+	const memoryBytes = input.memoryBytes;
+	const rootDiskBytes = input.rootDiskBytes;
+	const warm = input.warm;
+	if (
+		(warm !== undefined && typeof warm !== "boolean") ||
+		!Number.isSafeInteger(poolSize) ||
+		Number(poolSize) < 0 ||
+		Number(poolSize) > MACHINE_STANDBY_MAX_POOL_SIZE ||
+		!Number.isSafeInteger(cpus) ||
+		Number(cpus) < 1 ||
+		Number(cpus) > 64 ||
+		!Number.isSafeInteger(memoryBytes) ||
+		Number(memoryBytes) < 1073741824 ||
+		Number(memoryBytes) > 1099511627776 ||
+		Number(memoryBytes) % 1073741824 !== 0 ||
+		!Number.isSafeInteger(rootDiskBytes) ||
+		Number(rootDiskBytes) < 10737418240 ||
+		Number(rootDiskBytes) > 2199023255552 ||
+		Number(rootDiskBytes) % 1073741824 !== 0
+	) {
+		throw new Error("CODING_EXECUTOR_CONFIG_INVALID");
+	}
+	return {
+		poolSize: Number(poolSize),
+		cpus: Number(cpus),
+		memoryBytes: Number(memoryBytes),
+		rootDiskBytes: Number(rootDiskBytes),
+		...(warm !== undefined ? { warm } : {}),
+	};
+}
 export function errorCode(error: unknown): string {
 	const code = codingErrorCode(error);
 	return code === "UNCLASSIFIED" ? (codeHostErrorCode(error) ?? code) : code;
@@ -468,9 +519,9 @@ export function codeHostRequestsOf(parts: {
 	control: CodeHostRequestsOptions["control"]; hosts: Pick<CodeHostJobs, "run">; records: CodeHostRequestsOptions["records"];
 	sites?: CodeHostRequestsOptions["sites"];
 	bundles: CodeBundleStore | undefined; transports: CodeImportTransports; owner: string; machineIdSha256: string;
-	credentials?: CodingRepositoryCredentials | null; journalRoot?: string;
+	credentials?: CodingRepositoryCredentials | null; gitScratchRoot?: string;
 }): CodeHostRequests {
-	const { control, hosts, records, sites, bundles, transports, owner, machineIdSha256, credentials, journalRoot } = parts;
+	const { control, hosts, records, sites, bundles, transports, owner, machineIdSha256, credentials, gitScratchRoot } = parts;
 	return new CodeHostRequests({
 		control, hosts, records, ...(sites ? { sites } : {}), owner, machineIdSha256,
 		jobs: {
@@ -486,8 +537,8 @@ export function codeHostRequestsOf(parts: {
 			control, hosts, bundles, imports: bundles, transports, fetch: fetchGitHubImport, jobs: CODE_HOST_IMPORT_JOBS, owner,
 			machineIdSha256, report: logCodeRecord,
 		}) } : {}),
-		...(credentials && journalRoot ? { githubSync: new CodeGitHubSync({
-			hosts, credentials, journalRoot, report: logCodeRecord,
+		...(credentials && gitScratchRoot ? { githubSync: new CodeGitHubSync({
+			hosts, credentials, scratchRoot: gitScratchRoot, report: logCodeRecord,
 		}) } : {}),
 		report: logCodeRecord,
 	});
@@ -603,7 +654,9 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 		transports: codeImportTransports(config.broker ? { origin: config.broker.origin,
 			executorToken: await credential(config.broker.executorTokenCredential), executorOwner: config.owner } : null),
 		owner: config.owner, machineIdSha256,
-		credentials: brokered, journalRoot,
+		// WHY: GitHub sync's scratch repositories go on the node's own disk, not the NAS. PrivateTmp gives the unit a private
+		// /var/tmp there (writable under ProtectSystem=strict, removed when it stops); /tmp may be a tmpfs, held in memory.
+		credentials: brokered, gitScratchRoot: "/var/tmp",
 	}) : undefined;
 	const wakeKey =
 		config.memberScreens?.publishableKey ??
@@ -719,12 +772,72 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 	const shutdown = () => stop.abort(new Error("CODING_EXECUTOR_SHUTDOWN"));
 	process.on("SIGTERM", shutdown);
 	process.on("SIGINT", shutdown);
+	const machineLxd = config.machines ? new LxdUnixClient() : undefined;
+	const machineStandbyPool =
+		config.machines && config.machineStandby && config.machineStandby.poolSize > 0
+			? new CompanyMachineStandbyPool({
+					lxd: machineLxd!,
+					policy: {
+						project: config.machines.policy.project,
+						imageFingerprint: config.machines.policy.imageFingerprint,
+						storagePool: config.machines.policy.storagePool,
+						cpus: config.machineStandby.cpus,
+						memoryBytes: config.machineStandby.memoryBytes,
+						rootDiskBytes: config.machineStandby.rootDiskBytes,
+					},
+					standbyPoolSize: config.machineStandby.poolSize,
+					warm: config.machineStandby.warm,
+					...(config.machineStandby.warm
+						? {
+								registerStandby: async (record, signal) => {
+									await control.call(
+										"qorpera_register_machine_standby",
+										{
+											p_owner: config.owner,
+											p_machine_id_sha256: machineIdSha256,
+											p_placement_id: record.placementId,
+											p_image_fingerprint: record.imageFingerprint,
+											p_cpus: record.cpus,
+											p_memory_bytes: record.memoryBytes,
+											p_disk_bytes: record.rootDiskBytes,
+										},
+										signal,
+									);
+								},
+								unregisterStandby: async (placementId, signal) => {
+									await control.call(
+										"qorpera_unregister_machine_standby",
+										{
+											p_owner: config.owner,
+											p_machine_id_sha256: machineIdSha256,
+											p_placement_id: placementId,
+										},
+										signal,
+									);
+								},
+								syncStandbys: async (placementIds, signal) => {
+									await control.call(
+										"qorpera_sync_machine_standbys",
+										{
+											p_owner: config.owner,
+											p_machine_id_sha256: machineIdSha256,
+											p_placement_ids: [...placementIds],
+										},
+										signal,
+									);
+								},
+							}
+						: {}),
+					report: (event) => console.log(JSON.stringify(event)),
+				})
+			: undefined;
 	const machineHost = config.machines ? new LxdCompanyMachineHost({
 		control, owner: config.owner, machineIdSha256,
-		policy: config.machines.policy, client: new LxdUnixClient(), journalRoot, storagePolicy: config.storagePolicy,
+		policy: config.machines.policy, client: machineLxd!, journalRoot, storagePolicy: config.storagePolicy,
 		helperSha256: config.machines.helperSha256, previousHelperSha256s: config.machines.previousHelperSha256s,
 		...(config.machines.folderHelperSha256s ? { folderHelperSha256s: config.machines.folderHelperSha256s } : {}),
 		...(config.machines.folder ? { folder: new UnixFolderControl() } : {}),
+		...(machineStandbyPool ? { standbyPool: machineStandbyPool } : {}),
 		...(config.desktopStreams ? {
 			desktopStreams: (spec: DesktopRelaySpec, ended: () => void) => new InstanceDesktop(
 				(config.desktopStreams as { socket: string }).socket, spec, ended,
@@ -894,6 +1007,13 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 					console.error(JSON.stringify({ event: "coding-standby-sweep-error", ...loggedError(error) }));
 			});
 			standbyPool.start();
+		}
+		if (machineStandbyPool) {
+			await machineStandbyPool.sweepOrphans(stop.signal).catch((error) => {
+				if (!stop.signal.aborted)
+					console.error(JSON.stringify({ event: "machine-standby-sweep-error", ...loggedError(error) }));
+			});
+			machineStandbyPool.start();
 		}
 		const running = new CloudCodingExecutor({
 			control,
@@ -1125,13 +1245,18 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 		await closeStep("peer-commands", () => peerCommands.close());
 		await closeStep("executor-drain", () => executor?.drain());
 		await closeStep("code-requests", () => codeRequests?.settled());
-		await closeStep("machine-host", () => machineHost?.settled());
+		await closeStep("machine-host", async () => {
+			await machineHost?.settled();
+			machineHost?.close();
+		});
 		await closeStep("host-settled", async () => {
 			for (const outcome of await host.settled())
 				console.log(JSON.stringify({ event: outcome.state === "failed" ? "coding-session-error" : "coding-session", ...outcome }));
+			host.close();
 		});
 		await closeStep("snapshot-builder", () => snapshotBuilder?.close());
 		await closeStep("standby-pool", () => standbyPool?.close());
+		await closeStep("machine-standby-pool", () => machineStandbyPool?.close());
 		await closeStep("code-host-jobs", () => codeHostJobs?.close());
 		await closeStep("code-hosts", () => codeHosts?.close());
 		process.off("SIGTERM", shutdown);

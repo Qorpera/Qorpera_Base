@@ -33,7 +33,7 @@ const itemSelector = (itemId: string) => {
 };
 
 const LEAVES =
-	".rail-row, .rail-pin, .rail-section-title, .rail-hidden-toggle, .rail-drop-slot, .rail-empty, .rail-surface-item, .rail-surface-proposed";
+	".rail-row, .rail-pin, .rail-section-title, .rail-hidden-toggle, .rail-drop-slot, .rail-empty, .rail-surface-item";
 
 const THRESHOLD = 6;
 const EDGE = 40;

@@ -745,6 +745,7 @@ export class NativeSearchWorker {
 		let firstChunk = true;
 		let walked = 0;
 		let turnAt = performance.now();
+		const inFlight: Promise<WorkerResponse>[] = [];
 		try {
 			for (const entry of tree.walk("")) {
 				entries.push(entry);
@@ -753,26 +754,33 @@ export class NativeSearchWorker {
 				walked++;
 				if (chunk.length > SYNC_CHUNK_ENTRIES) {
 					const toSend = chunk.splice(0, SYNC_CHUNK_ENTRIES);
-					await this.#sendFrame(
+					const wasFirst = firstChunk;
+					firstChunk = false;
+					const sent = this.#sendFrame(
 						{
 							op: "syncTree",
 							snapshotId,
-							append: !firstChunk,
+							append: !wasFirst,
 							complete: false,
 							entries: toSend,
 						},
 						generation,
 					);
-					firstChunk = false;
+					sent.catch(() => {});
+					inFlight.push(sent);
 					serving?.();
-					await nextTurn();
-					turnAt = performance.now();
+					if (inFlight.length >= 8) {
+						await inFlight.shift()!;
+						await nextTurn();
+						turnAt = performance.now();
+					}
 				} else if ((walked & 255) === 0 && performance.now() - turnAt >= TURN_MS) {
 					serving?.();
 					await nextTurn();
 					turnAt = performance.now();
 				}
 			}
+			if (inFlight.length > 0) await Promise.all(inFlight);
 			await this.#sendFrame(
 				{
 					op: "syncTree",
@@ -785,6 +793,7 @@ export class NativeSearchWorker {
 			);
 			firstChunk = false;
 		} catch (error) {
+			await Promise.allSettled(inFlight);
 			if (!firstChunk && !this.#closed && this.#proc && this.#generation === generation) {
 				this.#sendDropTree(snapshotId);
 			}
@@ -873,10 +882,11 @@ export class NativeSearchWorker {
 		const proc = this.#proc;
 		if (!proc || this.#closed) return;
 		const frame: DropTreeFrame = { op: "dropTree", id: 0, snapshotId };
-		const payload = Buffer.from(JSON.stringify(frame), "utf8");
-		const packet = Buffer.allocUnsafe(4 + payload.byteLength);
-		packet.writeUInt32BE(payload.byteLength, 0);
-		payload.copy(packet, 4);
+		const jsonText = JSON.stringify(frame);
+		const byteLength = Buffer.byteLength(jsonText, "utf8");
+		const packet = Buffer.allocUnsafe(4 + byteLength);
+		packet.writeUInt32BE(byteLength, 0);
+		packet.write(jsonText, 4, "utf8");
 		try {
 			proc.stdin.write(packet);
 		} catch (error) {
@@ -894,12 +904,14 @@ export class NativeSearchWorker {
 		}
 		const proc = this.#ensureRunning();
 		const id = this.#nextId++;
-		const payload = Buffer.from(JSON.stringify({ id, ...request }), "utf8");
-		if (payload.byteLength === 0 || payload.byteLength > MAX_FRAME_BYTES) {
+		const jsonText = JSON.stringify({ id, ...request });
+		const byteLength = Buffer.byteLength(jsonText, "utf8");
+		if (byteLength === 0 || byteLength > MAX_FRAME_BYTES) {
 			return Promise.reject(new ObjectUnavailableError("Search request frame exceeds worker limit"));
 		}
-		const header = Buffer.allocUnsafe(4);
-		header.writeUInt32BE(payload.byteLength, 0);
+		const frame = Buffer.allocUnsafe(4 + byteLength);
+		frame.writeUInt32BE(byteLength, 0);
+		frame.write(jsonText, 4, "utf8");
 		const timeoutMs =
 			this.#frameTimeoutMs ??
 			Math.max(
@@ -915,8 +927,7 @@ export class NativeSearchWorker {
 			timer.unref();
 			this.#pending.set(id, { resolve, reject, timer });
 			try {
-				proc.stdin.write(header);
-				proc.stdin.write(payload);
+				proc.stdin.write(frame);
 			} catch (error) {
 				this.#failProc(proc, new ObjectUnavailableError(`Search worker write failed: ${(error as Error).message}`));
 			}

@@ -2,6 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { ObjectStatementTimeout } from "../src/dependency.ts";
 import { CoreAnswerError, type CoreReceipt, SupabaseFolderCore } from "../src/folder-service/core.ts";
 import {
 	type GitUnit,
@@ -494,7 +495,7 @@ describe("the lock protocol in the folder service", () => {
 		expect(core.entries.has(`${R}/objects/info/packs`)).toBe(false);
 	});
 
-	it("saves a publish's objects first when it would take more than the core's 1000 units", async () => {
+	it("saves a publish's objects first, in change sets of at most 200 units, when it would take more than one", async () => {
 		const { core, open } = await repo();
 		const view = await open("first");
 		for (let n = 0; n < 256; n++) {
@@ -512,9 +513,11 @@ describe("the lock protocol in the folder service", () => {
 		const before = core.commits.length;
 		await view.rename({ from: `${MAIN}.lock`, to: MAIN, noReplace: false });
 		const saves = core.commits.slice(before);
-		expect(saves).toHaveLength(1);
-		expect(saves[0]?.units.flatMap((u) => (u.op === "write" ? [u.path] : [])).sort()).toEqual([...objects].sort());
-		expect(saves[0]?.units.filter((u) => u.op === "mkdir")).toHaveLength(257);
+		expect(saves.length).toBeGreaterThan(1);
+		for (const save of saves) expect(save.units.length).toBeLessThanOrEqual(200);
+		expect(saves.flatMap((save) => save.units.flatMap((u) => (u.op === "write" ? [u.path] : []))).sort()).toEqual(
+			[...objects].sort(),
+		);
 		expect(core.gitPublishes).toEqual([
 			{
 				leaseId: expect.any(String),
@@ -526,6 +529,78 @@ describe("the lock protocol in the folder service", () => {
 		expect(core.entries.get(MAIN)?.fileSha256).toBe(hashOf("3333\n"));
 		expect(core.gitLeases.size).toBe(0);
 	}, 60_000);
+
+	it("fails a publish whose object change set the database cancels for its time, keeps the lock, and publishes at the next rename in smaller ones", async () => {
+		const { core, open } = await repo();
+		const view = await open("first");
+		const objects: string[] = [];
+		for (let i = 0; i < 300; i++) {
+			const path = `${R}/objects/ab/${i.toString(16).padStart(38, "0")}`;
+			await write(view, path, `object ${i}`);
+			objects.push(path);
+		}
+		await write(view, `${MAIN}.lock`, "3333\n", true);
+		await write(view, MAIN_LOG, "0000 1111\n1111 3333\n");
+		const commit = core.commit.bind(core);
+		const asked: number[] = [];
+		core.commit = async (...args) => {
+			asked.push(args[3].length);
+			if (args[3].length > 60) throw new ObjectStatementTimeout();
+			return commit(...args);
+		};
+		const before = core.commits.length;
+
+		await refused(view.rename({ from: `${MAIN}.lock`, to: MAIN, noReplace: false }), "UNAVAILABLE");
+		expect(asked).toHaveLength(1);
+		expect(asked[0]).toBeGreaterThan(60);
+		expect(core.commits).toHaveLength(before);
+		expect(core.gitPublishes).toEqual([]);
+		expect(core.gitLeases.get(MAIN)?.viewId).toBe(SESSIONS.first.viewId);
+
+		const quarter = Math.floor((asked[0] as number) / 4);
+		await view.rename({ from: `${MAIN}.lock`, to: MAIN, noReplace: false });
+		const saves = core.commits.slice(before);
+		expect(saves.length).toBeGreaterThan(1);
+		for (const save of saves) expect(save.units.length).toBeLessThanOrEqual(quarter);
+		expect(saves.flatMap((save) => save.units.flatMap((u) => (u.op === "write" ? [u.path] : []))).sort()).toEqual(
+			[...objects].sort(),
+		);
+		expect(core.gitPublishes).toEqual([
+			{
+				leaseId: expect.any(String),
+				units: [expect.objectContaining({ path: MAIN }), expect.objectContaining({ path: MAIN_LOG })],
+				published: true,
+			},
+		]);
+		expect(core.entries.get(MAIN)?.fileSha256).toBe(hashOf("3333\n"));
+		expect(core.gitLeases.size).toBe(0);
+	}, 60_000);
+
+	it("asks a git publish the database cancels for its time once, not three times, and publishes at the next rename", async () => {
+		const { core, open } = await repo();
+		const view = await open("first");
+		await write(view, OBJECT, "blob");
+		await write(view, `${MAIN}.lock`, "3333\n", true);
+		await write(view, MAIN_LOG, "0000 1111\n1111 3333\n");
+		const gitPublish = core.gitPublish.bind(core);
+		let asked = 0;
+		core.gitPublish = async (...args) => {
+			asked++;
+			if (asked === 1) throw new ObjectStatementTimeout();
+			return gitPublish(...args);
+		};
+
+		await refused(view.rename({ from: `${MAIN}.lock`, to: MAIN, noReplace: false }), "UNAVAILABLE");
+		expect(asked).toBe(1);
+		expect(core.gitPublishes).toEqual([]);
+		expect(core.gitLeases.get(MAIN)?.viewId).toBe(SESSIONS.first.viewId);
+
+		await view.rename({ from: `${MAIN}.lock`, to: MAIN, noReplace: false });
+		expect(asked).toBe(2);
+		expect(core.entries.get(MAIN)?.fileSha256).toBe(hashOf("3333\n"));
+		expect(core.entries.get(OBJECT)?.fileSha256).toBe(hashOf("blob"));
+		expect(core.gitLeases.size).toBe(0);
+	});
 
 	it("refuses a lock another session holds, a shared file written without its lock, and session-local files", async () => {
 		const { core, open } = await repo();

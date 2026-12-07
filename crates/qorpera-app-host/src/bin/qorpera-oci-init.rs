@@ -35,6 +35,7 @@ mod dhcp_proto {
     pub const DHCP_OFFER: u8 = 2;
     pub const DHCP_REQUEST: u8 = 3;
     pub const DHCP_ACK: u8 = 5;
+    pub const DHCP_NAK: u8 = 6;
     pub const DEFAULT_LEASE_TIME_SEC: u32 = 3600;
     pub const DEFAULT_PATH: &str =
         "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -306,7 +307,8 @@ mod linux_net {
     use super::dhcp_proto::{
         build_dhcp_packet, compute_lease_apply_diff, parse_dhcp_reply, renewal_retry_sleep_secs,
         renewal_sleep_secs, write_resolv_conf_atomic, DhcpLease, ParsedDhcp, SockFilter,
-        DEFAULT_LEASE_TIME_SEC, DHCP_ACK, DHCP_DISCOVER, DHCP_OFFER, DHCP_REQUEST, DHCP_UDP68_BPF,
+        DEFAULT_LEASE_TIME_SEC, DHCP_ACK, DHCP_DISCOVER, DHCP_NAK, DHCP_OFFER, DHCP_REQUEST,
+        DHCP_UDP68_BPF,
     };
     use std::fs;
     use std::mem;
@@ -487,23 +489,26 @@ mod linux_net {
         Some((fd, ifindex))
     }
 
-    fn recv_dhcp_until<F>(
+    enum RecvDhcpOutcome {
+        Reply(ParsedDhcp),
+        Nak,
+        Timeout,
+    }
+
+    fn recv_dhcp_until(
         fd: libc::c_int,
         buf: &mut [u8],
         xid: u32,
+        expected_msg: u8,
         timeout: Duration,
-        mut matches: F,
-    ) -> Option<ParsedDhcp>
-    where
-        F: FnMut(&ParsedDhcp) -> bool,
-    {
+    ) -> RecvDhcpOutcome {
         let deadline = Instant::now() + timeout;
         loop {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return None;
+                return RecvDhcpOutcome::Timeout;
             };
             if remaining.is_zero() {
-                return None;
+                return RecvDhcpOutcome::Timeout;
             }
             set_recv_timeout(fd, remaining);
             let n = unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
@@ -511,15 +516,18 @@ mod linux_net {
                 if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
                     continue;
                 }
-                return None;
+                return RecvDhcpOutcome::Timeout;
             }
             if n == 0 {
-                return None;
+                return RecvDhcpOutcome::Timeout;
             }
             if let Some(payload) = extract_udp_dhcp_payload(&buf[..n as usize]) {
                 if let Some(parsed) = parse_dhcp_reply(payload, xid) {
-                    if matches(&parsed) {
-                        return Some(parsed);
+                    if parsed.msg_type == DHCP_NAK {
+                        return RecvDhcpOutcome::Nak;
+                    }
+                    if parsed.msg_type == expected_msg && !parsed.yiaddr.is_unspecified() {
+                        return RecvDhcpOutcome::Reply(parsed);
                     }
                 }
             }
@@ -559,14 +567,14 @@ mod linux_net {
         let xid = make_xid(mac);
         let mut buf = [0u8; 1600];
         let mut result = None;
-        for _ in 0..2 {
+        for attempt in 0..2usize {
             let req = wrap_ip_udp_dhcp(
                 &build_dhcp_packet(
                     xid,
                     mac,
                     DHCP_REQUEST,
-                    Some(current.ip),
-                    current.server_id,
+                    None,
+                    None,
                     Some(current.ip),
                 ),
                 current.ip,
@@ -574,30 +582,32 @@ mod linux_net {
             if !send_broadcast_dhcp(fd, ifindex, &req) {
                 continue;
             }
-            let ack = recv_dhcp_until(fd, &mut buf, xid, DHCP_RECV_DEADLINE, |parsed| {
-                parsed.msg_type == DHCP_ACK && !parsed.yiaddr.is_unspecified()
-            });
-            if let Some(ack) = ack {
-                let router = ack.router.or(current.router);
-                let mut dns = if !ack.dns.is_empty() {
-                    ack.dns
-                } else {
-                    current.dns.clone()
-                };
-                if dns.is_empty() {
-                    if let Some(gw) = router {
-                        dns.push(gw);
+            let timeout = Duration::from_millis(if attempt == 0 { 350 } else { 600 });
+            match recv_dhcp_until(fd, &mut buf, xid, DHCP_ACK, timeout) {
+                RecvDhcpOutcome::Reply(ack) => {
+                    let router = ack.router.or(current.router);
+                    let mut dns = if !ack.dns.is_empty() {
+                        ack.dns
+                    } else {
+                        current.dns.clone()
+                    };
+                    if dns.is_empty() {
+                        if let Some(gw) = router {
+                            dns.push(gw);
+                        }
                     }
+                    result = Some(DhcpLease {
+                        ip: ack.yiaddr,
+                        mask: ack.mask.unwrap_or(current.mask),
+                        router,
+                        server_id: ack.server_id.or(current.server_id),
+                        dns,
+                        lease_time_sec: ack.lease_time_sec.unwrap_or(current.lease_time_sec),
+                    });
+                    break;
                 }
-                result = Some(DhcpLease {
-                    ip: ack.yiaddr,
-                    mask: ack.mask.unwrap_or(current.mask),
-                    router,
-                    server_id: ack.server_id.or(current.server_id),
-                    dns,
-                    lease_time_sec: ack.lease_time_sec.unwrap_or(current.lease_time_sec),
-                });
-                break;
+                RecvDhcpOutcome::Nak => break,
+                RecvDhcpOutcome::Timeout => {}
             }
         }
         unsafe {
@@ -610,9 +620,14 @@ mod linux_net {
         let (fd, ifindex) = open_dhcp_packet_socket(ifname)?;
         let xid = make_xid(mac);
         let mut buf = [0u8; 1600];
+        let attempt_timeouts = [
+            Duration::from_millis(120),
+            Duration::from_millis(250),
+            Duration::from_millis(500),
+        ];
 
         let mut result = None;
-        for _ in 0..3 {
+        for timeout in attempt_timeouts {
             let discover = wrap_ip_udp_dhcp(
                 &build_dhcp_packet(xid, mac, DHCP_DISCOVER, None, None, None),
                 Ipv4Addr::UNSPECIFIED,
@@ -620,10 +635,9 @@ mod linux_net {
             if !send_broadcast_dhcp(fd, ifindex, &discover) {
                 continue;
             }
-            let offer = recv_dhcp_until(fd, &mut buf, xid, DHCP_RECV_DEADLINE, |parsed| {
-                parsed.msg_type == DHCP_OFFER && !parsed.yiaddr.is_unspecified()
-            });
-            let Some(offer) = offer else {
+            let RecvDhcpOutcome::Reply(offer) =
+                recv_dhcp_until(fd, &mut buf, xid, DHCP_OFFER, timeout)
+            else {
                 continue;
             };
 
@@ -641,10 +655,9 @@ mod linux_net {
             if !send_broadcast_dhcp(fd, ifindex, &request) {
                 continue;
             }
-            let ack = recv_dhcp_until(fd, &mut buf, xid, DHCP_RECV_DEADLINE, |parsed| {
-                parsed.msg_type == DHCP_ACK && !parsed.yiaddr.is_unspecified()
-            });
-            if let Some(ack) = ack {
+            if let RecvDhcpOutcome::Reply(ack) =
+                recv_dhcp_until(fd, &mut buf, xid, DHCP_ACK, timeout)
+            {
                 let router = ack.router.or(offer.router);
                 let mut dns = if !ack.dns.is_empty() { ack.dns } else { offer.dns };
                 if dns.is_empty() {
@@ -682,12 +695,16 @@ mod linux_net {
         if diff.set_ip {
             let mut req = make_ifreq(ifname);
             req.ifr_ifru.ifru_addr = make_sockaddr_in(lease.ip);
-            let _ = unsafe { libc::ioctl(sock_fd, libc::SIOCSIFADDR as _, &mut req) };
+            if unsafe { libc::ioctl(sock_fd, libc::SIOCSIFADDR as _, &mut req) } != 0 {
+                eprintln!("qorpera-oci-init: SIOCSIFADDR failed on {ifname}");
+            }
         }
         if diff.set_mask {
             let mut mask_req = make_ifreq(ifname);
             mask_req.ifr_ifru.ifru_netmask = make_sockaddr_in(lease.mask);
-            let _ = unsafe { libc::ioctl(sock_fd, libc::SIOCSIFNETMASK as _, &mut mask_req) };
+            if unsafe { libc::ioctl(sock_fd, libc::SIOCSIFNETMASK as _, &mut mask_req) } != 0 {
+                eprintln!("qorpera-oci-init: SIOCSIFNETMASK failed on {ifname}");
+            }
         }
         if diff.set_router {
             if let Some(gw) = lease.router {
@@ -700,11 +717,27 @@ mod linux_net {
                     ifname.bytes().map(|b| b as libc::c_char).collect();
                 dev_bytes.push(0);
                 rt.rt_dev = dev_bytes.as_mut_ptr();
-                let _ = unsafe { libc::ioctl(sock_fd, libc::SIOCADDRT as _, &mut rt) };
+                if unsafe { libc::ioctl(sock_fd, libc::SIOCADDRT as _, &mut rt) } != 0 {
+                    let mut del_rt: libc::rtentry = unsafe { mem::zeroed() };
+                    del_rt.rt_dst = make_sockaddr_in(Ipv4Addr::UNSPECIFIED);
+                    del_rt.rt_genmask = make_sockaddr_in(Ipv4Addr::UNSPECIFIED);
+                    del_rt.rt_flags = libc::RTF_UP as u16;
+                    del_rt.rt_dev = dev_bytes.as_mut_ptr();
+                    let _ = unsafe { libc::ioctl(sock_fd, libc::SIOCDELRT as _, &mut del_rt) };
+                    if unsafe { libc::ioctl(sock_fd, libc::SIOCADDRT as _, &mut rt) } != 0 {
+                        eprintln!("qorpera-oci-init: SIOCADDRT failed for gw {gw} on {ifname}");
+                    }
+                }
             }
         }
         if diff.write_dns {
-            let _ = write_resolv_conf_atomic(Path::new("/etc/resolv.conf"), &lease.dns);
+            if write_resolv_conf_atomic(Path::new("/etc/resolv.conf"), &lease.dns).is_err() {
+                let mut content = String::new();
+                for ns in &lease.dns {
+                    content.push_str(&format!("nameserver {ns}\n"));
+                }
+                let _ = fs::write("/etc/resolv.conf", content);
+            }
         }
     }
 
@@ -1283,5 +1316,16 @@ mod tests {
                 ("HOME".to_string(), "/home/node".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn parses_dhcp_nak_reply() {
+        let xid: u32 = 0xdead_beef;
+        let mut nak = [0u8; 300];
+        nak[0] = 2;
+        nak[4..8].copy_from_slice(&xid.to_be_bytes());
+        nak[236..240].copy_from_slice(&DHCP_MAGIC);
+        nak[240..244].copy_from_slice(&[53, 1, DHCP_NAK, 255]);
+        assert_eq!(parse_dhcp_reply(&nak, xid).unwrap().msg_type, DHCP_NAK);
     }
 }

@@ -310,6 +310,7 @@ describe("coding guest answers", () => {
 			"bun",
 			"turbo",
 			"sccache",
+			"node-compile-cache",
 		]);
 		expect(CODING_PACKAGE_CACHE_ENVIRONMENT).toMatchObject({
 			CARGO_HOME: "/var/cache/qorpera-packages/cargo",
@@ -318,7 +319,9 @@ describe("coding guest answers", () => {
 			BUN_INSTALL_CACHE_DIR: "/var/cache/qorpera-packages/bun",
 			TURBO_CACHE_DIR: "/var/cache/qorpera-packages/turbo",
 			SCCACHE_DIR: "/var/cache/qorpera-packages/sccache",
+			NODE_COMPILE_CACHE: "/var/cache/qorpera-packages/node-compile-cache",
 		});
+		expect(CODING_GUEST.relayBinary).toBe("/opt/qorpera-guest/qorpera-coding-relay");
 		expect(CODING_CHECK_CACHES).toEqual({
 			root: "/var/cache/qorpera-check-caches",
 			owner: "root",

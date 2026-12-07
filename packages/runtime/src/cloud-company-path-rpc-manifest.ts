@@ -141,6 +141,12 @@ export const CLOUD_COMPANY_PATH_RPC_MANIFEST = {
 	qorpera_native_list_company_interfaces: STANDARD,
 	qorpera_native_surface_complete_turn: STANDARD,
 	qorpera_native_surface_renew_lease: STANDARD,
+	qorpera_native_surface_configure_runtime: STANDARD,
+	qorpera_native_surface_archive: STANDARD,
+	qorpera_check_phone_call_terms: STANDARD,
+	qorpera_record_phone_call_terms_acceptance: STANDARD,
+	qorpera_place_phone_call: STANDARD,
+	qorpera_get_phone_call: STANDARD,
 } as const satisfies Partial<Record<KnownRpcName, CloudCompanyPathRpcSpec>>;
 
 export type CloudCompanyPathRpc = keyof typeof CLOUD_COMPANY_PATH_RPC_MANIFEST;

@@ -5,6 +5,9 @@ import {
 	isRecord,
 	parseCloudCodingPullRequest,
 	parseCloudCodingRepository,
+	SURFACE_MAX_CHANGE_PATH_CHARS,
+	SURFACE_MAX_CHANGE_PATHS,
+	surfaceChangePaths,
 	UUID_PATTERN,
 } from "@qorpera/contracts";
 import { withAbortScope, withAbortScopes, withTimeoutScope } from "./abort-scope.ts";
@@ -117,6 +120,15 @@ export class CodingControlRefused extends Error {
 		this.reason = reason;
 	}
 }
+export class CodingControlInvalid extends Error {
+	constructor(code = "CODING_CONTROL_INVALID", options?: ErrorOptions) {
+		super(code, options);
+	}
+}
+const JSON_ESCAPED_UNIT_BYTES = "\\u0000".length;
+const JSON_ARRAY_STRING_BYTES = '"",'.length;
+export const CODING_STAGED_PATHS_REQUEST_BYTES =
+	SURFACE_MAX_CHANGE_PATHS * (SURFACE_MAX_CHANGE_PATH_CHARS * JSON_ESCAPED_UNIT_BYTES + JSON_ARRAY_STRING_BYTES);
 /** What carries one of a session's secret values in a publication (F3 5j-5 b): a commit by its short id, a file
  * or a folder's names by the path the push reached it at ("" for the top folder), or the pull request's title or
  * summary. The id and the path went through the mask, and are null when what is left is not plain text. */
@@ -294,6 +306,8 @@ export function landRefusal(
 /** A publication that failed for another reason than a refusal (the step's own code is in the executor's log). */
 export const PUBLICATION_UNFINISHED =
 	"Handing in the work did not finish, so it may not have reached the repository yet. The work is kept on the session's branch; finishing again hands it in. [code=CODING_PUBLICATION_UNFINISHED]";
+export const COMPLETION_REFUSED =
+	"The work this turn did is kept, but Qorpera could not save the turn's result, so it does not show as finished. The fault is on Qorpera's side, not in the work. Sending the same message again will fail the same way until it is fixed. [code=CODING_COMPLETION_REFUSED]";
 export const PUBLICATION_FOLDER_REFUSED =
 	"Handing in the work was refused by the company folder because the session has an unsaved change to a protected path outside its writable workspace. Revert or remove that change, or start a fresh session; finishing again without clearing it will fail the same way. [code=CODING_FOLDER_BOUNDARY_REFUSED]";
 /** The turn's step while the work of a session on a repository kept in Qorpera lands: its checks run, then it goes
@@ -759,7 +773,7 @@ function answerBefore<T>(call: () => Promise<T>, signal: AbortSignal): Promise<T
  * lease is another's): the kernel wrote what happened, and nothing is left for the executor to report. */
 export type CodingTurnOutcome = "completed" | "blocked" | "failed" | "deferred" | "released" | "recovery-required";
 /** Where a reported error happened. `watch`: a read of the running turn that stayed lost, which the turn outlives. */
-export type CodingReportStage = "turn" | "stop" | "defer" | "publish" | "watch" | "redeploy";
+export type CodingReportStage = "turn" | "stop" | "defer" | "publish" | "watch" | "redeploy" | "complete";
 
 /** Claims coding session turns and runs each to its end, many at once: every
  * member's sessions share that member's machine, and the node's capacity is
@@ -791,7 +805,7 @@ export class CloudCodingExecutor {
 		this.#control = options.control;
 		this.#host = options.host;
 		this.#owner = options.owner;
-		this.#turnPollMs = options.turnPollMs ?? 2000;
+		this.#turnPollMs = options.turnPollMs ?? 250;
 		this.#wake = options.wake;
 		this.#report = options.report;
 	}
@@ -983,7 +997,7 @@ export class CloudCodingExecutor {
 					outcome: "succeeded" | "blocked" | "failed",
 					summary: string,
 					extra: Record<string, unknown> = {},
-				) => {
+				): Promise<boolean> => {
 					active.throwIfAborted();
 					const report = {
 						...args,
@@ -1004,18 +1018,25 @@ export class CloudCodingExecutor {
 						try {
 							answer = await again("qorpera_complete_coding_turn", report);
 						} catch (error) {
-							if (active.aborted || attempt === 3) throw error;
+							if (active.aborted) throw error;
+							if (error instanceof CodingControlInvalid) {
+								if (summary === COMPLETION_REFUSED) throw error;
+								this.#reported("complete", error);
+								await complete("failed", COMPLETION_REFUSED);
+								return false;
+							}
+							if (attempt === 3) throw error;
 							try {
 								await describe();
 							} catch (described) {
-								if (described instanceof CodingControlRefused && !active.aborted) return;
+								if (described instanceof CodingControlRefused && !active.aborted) return true;
 								throw error;
 							}
 							continue;
 						}
 						const view = codingRecord(answer, "Coding completion unconfirmed");
 						if (view.workerId !== claimed.workerId) throw new Error("Coding completion unconfirmed");
-						return;
+						return true;
 					}
 				};
 				// The end of every turn: nothing more starts or publishes for it. The
@@ -1285,10 +1306,10 @@ export class CloudCodingExecutor {
 						claimed.workspaceKind === "surface_folder" || claimed.workspaceKind === "surface_ops";
 					if (isSurfaceWorkspace) {
 						end();
-						await complete("succeeded", submission.summary, {
+						const reported = await complete("succeeded", submission.summary, {
 							p_harness_session_ref: claimed.harnessSessionRef,
 						});
-						return "completed";
+						return reported ? "completed" : "failed";
 					}
 					const repository = claimed.repository;
 					if (!repository) throw new Error("Coding repository missing");
@@ -1404,7 +1425,7 @@ export class CloudCodingExecutor {
 									staged.filesChanged <= 2_147_483_647
 								? staged.filesChanged
 								: null;
-					await complete("succeeded", submission.summary, {
+					const reported = await complete("succeeded", submission.summary, {
 						p_pull_request: publication.pullRequest,
 						p_harness_session_ref: claimed.harnessSessionRef,
 						// Where a repository kept in Qorpera got the commit: the session's record, and its agent's report.
@@ -1417,7 +1438,7 @@ export class CloudCodingExecutor {
 											baseSha: staged.baseSha,
 											headSha: staged.headSha,
 											...(staged.affectedPaths && staged.affectedPaths.length > 0
-												? { affectedPaths: [...staged.affectedPaths] }
+												? { affectedPaths: surfaceChangePaths(staged.affectedPaths) }
 												: {}),
 											...(staged.diffStats ? { diffStats: staged.diffStats } : {}),
 										},
@@ -1495,16 +1516,16 @@ export class CloudCodingExecutor {
 							}
 						}
 					}
-					return "completed";
+					return reported ? "completed" : "failed";
 				}
 				end();
 				if (submission?.kind === "ask" && turn.jobStatus === "completed") {
-					await complete("blocked", submission.summary, {
+					const reported = await complete("blocked", submission.summary, {
 						p_needs: submission.question,
 						p_options: submission.options.length ? submission.options : null,
 						p_harness_session_ref: claimed.harnessSessionRef,
 					});
-					return "blocked";
+					return reported ? "blocked" : "failed";
 				}
 				const reason =
 					turn.jobStatus === "completed"

@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
-import test from "node:test";
+import test, { describe } from "node:test";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import {
 	ALL_STARTED,
 	beside,
 	describePlan,
+	LONG_STEP_LIMIT_SECONDS,
 	parallelCommands,
 	planChanged,
 	planReleaseCheck,
@@ -16,6 +18,7 @@ import {
 	RUNNER_ORCHESTRATOR_WAITING,
 	RUNTIME_WAITING,
 	SIDE_BY_SIDE,
+	STEP_LIMIT_SECONDS,
 	STEPS,
 	STOP,
 	splitPlan,
@@ -24,6 +27,7 @@ import {
 import { POSTGRES_IMAGE } from "./test-hosted-db.mjs";
 
 const repositoryRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
+const execFileAsync = promisify(execFile);
 
 /** Step names as a sorted set: the tests check which steps run; STEPS fixes their order. */
 const names = (files) => planChanged(files).steps.map((step) => step.name).sort();
@@ -516,26 +520,7 @@ test("fail-fast side by side: a failure ends the running steps' whole process tr
 		// A stand-in docker lists, until removed: a container named after the stopped step's grandchild, one named after
 		// another process, one binding a path in the run's directory and one binding a directory whose name only starts
 		// like it. It logs what it is asked to remove. (bash starts in the physical directory.)
-		const here = realpathSync(cwd);
-		const inspect = {
-			c1: `/qorpera-hosted-db-$(cat '${cwd}/grandchild.pid')-0123abcd`,
-			c2: "/qorpera-hosted-db-1-0123abcd",
-			c3: `/eager_turing /var/lib/docker/volumes/v/_data ${here}/crates/qorpera-folder`,
-			c4: `/other ${here}-other`,
-		};
-		writeFileSync(
-			join(bin, "docker"),
-			[
-				"#!/bin/sh",
-				'case "$1" in',
-				`ps) for c in c1 c2 c3 c4; do grep -qx "$c" '${cwd}/removed' 2>/dev/null || echo "$c"; done ;;`,
-				`inspect) shift 3; for c in "$@"; do case "$c" in ${Object.entries(inspect).map(([id, rest]) => `${id}) echo "${id} ${rest}" ;;`).join(" ")} esac; done ;;`,
-				`rm) echo "$*" >>'${cwd}/docker.log'; shift 3; for c in "$@"; do echo "$c" >>'${cwd}/removed'; done ;;`,
-				"esac",
-				"",
-			].join("\n"),
-			{ mode: 0o755 },
-		);
+		standInDocker(bin, cwd);
 		const steps = [
 			// A child that starts a grandchild, both waiting; the step waits for the child.
 			{ name: "slow", commands: ["sh -c 'sleep 60 & echo $! >grandchild.pid; wait' & echo $! >child.pid; wait"], seconds: 100 },
@@ -651,6 +636,248 @@ test("fail-fast side by side: an alone part that fails stops the rest at once, a
 	} finally {
 		rmSync(cwd, { recursive: true, force: true });
 	}
+});
+
+const SLOWEST_LOGGED_PASS_SECONDS = {
+	lint: 12,
+	typecheck: 20,
+	checks: 20,
+	"web-1": 73,
+	"web-2": 69,
+	contracts: 4,
+	"cloud-client": 27,
+	"runtime-1": 61,
+	"runtime-2": 72,
+	scripts: 242,
+	"object-gateway": 80,
+	"runner-orchestrator-1": 400,
+	"runner-orchestrator-2": 507,
+	"folder-program": 132,
+	"web-hosting-programs": 90,
+	functions: 7,
+	"deploy-node": 206,
+	"deploy-shell": 1,
+	"hosted-db": 454,
+	"folder-core-load": 166,
+};
+const AGENT_EXIT_PROOF_OWN_LIMIT_SECONDS = 540;
+
+test("every step has a time limit of at least three times its slowest logged pass, and of at least a quarter of an hour", () => {
+	assert.equal(STEP_LIMIT_SECONDS, 15 * 60);
+	assert.equal(LONG_STEP_LIMIT_SECONDS, 30 * 60);
+	const full = planChanged(["package-lock.json"]).steps;
+	assert.deepEqual(full.map((step) => step.name), STEPS.map((step) => step.name));
+	const release = planReleaseCheck(["scripts/generate-cloud-runtime-bundle.mjs"]).steps;
+	assert.deepEqual(release.slice(-2).map((step) => step.name), ["hosted-db-release", "release-provers"]);
+	const everyStep = [...full, ...release];
+	for (const name of Object.keys(SLOWEST_LOGGED_PASS_SECONDS)) assert.ok(full.some((step) => step.name === name), name);
+	for (const step of everyStep) {
+		assert.ok(Number.isInteger(step.limitSeconds) && step.limitSeconds >= STEP_LIMIT_SECONDS, step.name);
+		assert.ok(step.limitSeconds >= 3 * (SLOWEST_LOGGED_PASS_SECONDS[step.name] ?? 0), step.name);
+	}
+	const limitOf = (name) => everyStep.find((step) => step.name === name).limitSeconds;
+	assert.ok(limitOf("deploy-agent-exit-proof") > AGENT_EXIT_PROOF_OWN_LIMIT_SECONDS);
+	assert.deepEqual(
+		everyStep.filter((step) => step.limitSeconds !== STEP_LIMIT_SECONDS).map((step) => [step.name, step.limitSeconds]),
+		["runner-orchestrator-1", "runner-orchestrator-2", "hosted-db"].map((name) => [name, LONG_STEP_LIMIT_SECONDS]),
+	);
+	assert.match(planScript(full, { cores: 6 }), new RegExp(`^limits=\\(${full.map((step) => step.limitSeconds).join(" ")}\\)$`, "m"));
+});
+
+const bash = (script, options) =>
+	execFileAsync("bash", ["-c", script], { encoding: "utf8", timeout: 120_000, ...options }).then(
+		(ended) => ({ status: 0, ...ended }),
+		(error) => ({ status: error.code, stdout: error.stdout, stderr: error.stderr }),
+	);
+
+function standInDocker(bin, cwd) {
+	const here = realpathSync(cwd);
+	const inspect = {
+		c1: `/qorpera-hosted-db-$(cat '${cwd}/grandchild.pid')-0123abcd`,
+		c2: "/qorpera-hosted-db-1-0123abcd",
+		c3: `/eager_turing /var/lib/docker/volumes/v/_data ${here}/crates/qorpera-folder`,
+		c4: `/other ${here}-other`,
+	};
+	writeFileSync(
+		join(bin, "docker"),
+		[
+			"#!/bin/sh",
+			'case "$1" in',
+			`ps) for c in c1 c2 c3 c4; do grep -qx "$c" '${cwd}/removed' 2>/dev/null || echo "$c"; done ;;`,
+			`inspect) shift 3; for c in "$@"; do case "$c" in ${Object.entries(inspect).map(([id, rest]) => `${id}) echo "${id} ${rest}" ;;`).join(" ")} esac; done ;;`,
+			`rm) echo "$*" >>'${cwd}/docker.log'; shift 3; for c in "$@"; do echo "$c" >>'${cwd}/removed'; done ;;`,
+			"esac",
+			"",
+		].join("\n"),
+		{ mode: 0o755 },
+	);
+}
+
+describe("a step's time limit", { concurrency: true }, () => {
+	const STUCK_ALONE = "echo lint-out; sleep 600 & echo $! >child.pid; wait";
+	const AFTER_LINT = [
+		{ name: "typecheck", commands: [], alone: ["echo typecheck-ran"], readOnlyAlone: true },
+		{ name: "web", commands: ["echo web-rest"], alone: ["echo web-alone"] },
+	];
+	const LINT_STOPPED = /^== changed: lint\nlint-out\n== changed: lint: stopped after \d+ s for taking too long \(its limit is 1 s\)\n== changed: lint FAILED after \d+ s\n/m;
+	const inRunDirectory = async (check) => {
+		const cwd = mkdtempSync(join(tmpdir(), "plan-script-"));
+		try {
+			await check(cwd);
+		} finally {
+			rmSync(cwd, { recursive: true, force: true });
+		}
+	};
+
+	test("side by side: a step that never ends is stopped past its limit and fails by name, one that ends just inside its limit passes, and the other steps end as they would", () =>
+		inRunDirectory(async (cwd) => {
+			const steps = [
+				{ name: "stuck", commands: ["sh -c 'sleep 600 & echo $! >grandchild.pid; wait' & echo $! >child.pid; echo stuck-out; wait"], limitSeconds: 2, seconds: 100 },
+				{ name: "inside", commands: ["from=$(date +%s); until [ $(( $(date +%s) - from )) -ge 5 ]; do sleep 0.05; done; echo inside-done"], limitSeconds: 6, seconds: 90 },
+				{ name: "bad", commands: ["echo bad-out", "false"], seconds: 80 },
+				{ name: "both", commands: ["echo both-rest"], alone: ["echo both-alone"], seconds: 70 },
+				{ name: "waits", commands: ["echo waits-ran"], cores: 3, seconds: 1 },
+			];
+			const started = Date.now();
+			const result = await bash(planScript(steps, { cores: 4 }), { cwd, env: env() });
+			assert.equal(result.status, 1, `${result.stdout}\n${result.stderr}`);
+			assert.ok(Date.now() - started < 30_000, String(Date.now() - started));
+			const stopped = /== changed: stuck\nstuck-out\n== changed: stuck: stopped after (\d+) s for taking too long \(its limit is 2 s\)\n== changed: stuck FAILED after \1 s\n/.exec(result.stdout);
+			assert.ok(stopped && Number(stopped[1]) > 2 && Number(stopped[1]) <= 5, result.stdout);
+			for (const file of ["child.pid", "grandchild.pid"]) assert.ok(gone(Number(readFileSync(join(cwd, file), "utf8"))), file);
+			assert.match(result.stdout, /== changed: inside\ninside-done\n== changed: inside passed in \d+ s\n/);
+			assert.match(result.stdout, /== changed: bad\nbad-out\n== changed: bad FAILED after \d+ s\n/);
+			assert.match(result.stdout, /== changed: both\nboth-alone\nboth-rest\n== changed: both passed in \d+ s\n/);
+			assert.match(result.stdout, /== changed: waits\nwaits-ran\n== changed: waits passed in \d+ s\n/);
+			assert.ok(result.stdout.indexOf("== changed: waits\n") > result.stdout.indexOf("== changed: stuck FAILED"), result.stdout);
+			assert.equal(result.stdout.match(/^== changed: [a-z]+$/gm).length, steps.length);
+			assert.match(result.stdout, /== changed: failed: bad stuck\n$/);
+			assert.equal(readFileSync(join(cwd, ".run-on-node-status"), "utf8"), "failed_steps=bad,stuck\n");
+		}));
+
+	for (const readOnlyAlone of [false, true])
+		test(`side by side: an alone part that never ends is stopped past its step's limit, ${readOnlyAlone ? "beside the other read-only ones" : "alone"}, and the run goes on`, () =>
+			inRunDirectory(async (cwd) => {
+				const steps = [{ name: "lint", commands: [], alone: [STUCK_ALONE], readOnlyAlone, limitSeconds: 1 }, ...AFTER_LINT];
+				const result = await bash(planScript(steps, { cores: 2 }), { cwd, env: env() });
+				assert.equal(result.status, 1, `${result.stdout}\n${result.stderr}`);
+				assert.match(result.stdout, LINT_STOPPED);
+				assert.ok(gone(Number(readFileSync(join(cwd, "child.pid"), "utf8"))));
+				assert.match(result.stdout, /== changed: typecheck\ntypecheck-ran\n== changed: typecheck passed in \d+ s\n/);
+				assert.match(result.stdout, /== changed: web\nweb-alone\nweb-rest\n== changed: web passed in \d+ s\n/);
+				assert.match(result.stdout, /== changed: failed: lint\n$/);
+				assert.equal(readFileSync(join(cwd, ".run-on-node-status"), "utf8"), "failed_steps=lint\n");
+			}));
+
+	test("side by side: a step whose alone part was stopped past its limit is reported once and never starts its rest", () =>
+		inRunDirectory(async (cwd) => {
+			const steps = [
+				{ name: "web", commands: ["touch rest-started; echo web-rest"], alone: ["echo web-alone; sleep 600 & echo $! >child.pid; wait"], limitSeconds: 1, seconds: 100 },
+				{ name: "other", commands: ["echo other-ran"], alone: ["echo other-alone"], seconds: 50 },
+			];
+			const script = planScript(steps, { cores: 2 });
+			assert.match(script, /^pending="0 1";/m);
+			const result = await bash(script, { cwd, env: env() });
+			assert.equal(result.status, 1, `${result.stdout}\n${result.stderr}`);
+			assert.match(result.stdout, /^== changed: web\nweb-alone\n== changed: web: stopped after \d+ s for taking too long \(its limit is 1 s\)\n== changed: web FAILED after \d+ s\n/);
+			assert.equal(result.stdout.match(/stopped after/g).length, 1, result.stdout);
+			assert.equal(result.stdout.match(/^== changed: web$/gm).length, 1, result.stdout);
+			assert.doesNotMatch(result.stdout, /web-rest/);
+			assert.equal(existsSync(join(cwd, "rest-started")), false);
+			assert.ok(gone(Number(readFileSync(join(cwd, "child.pid"), "utf8"))));
+			assert.match(result.stdout, /== changed: other\nother-alone\nother-ran\n== changed: other passed in \d+ s\n/);
+			assert.match(result.stdout, /== changed: failed: web\n$/);
+			assert.equal(readFileSync(join(cwd, ".run-on-node-status"), "utf8"), "failed_steps=web\n");
+		}));
+
+	test("side by side: a step's limit covers its alone part and its rest together", () =>
+		inRunDirectory(async (cwd) => {
+			const steps = [{ name: "half", commands: ["echo half-rest; sleep 600"], alone: ["sleep 2.2"], limitSeconds: 3 }];
+			const result = await bash(planScript(steps, { cores: 2 }), { cwd, env: env() });
+			assert.equal(result.status, 1, `${result.stdout}\n${result.stderr}`);
+			const total = /== changed: half\nhalf-rest\n== changed: half: stopped after (\d+) s for taking too long \(its limit is 3 s\)\n== changed: half FAILED after \1 s\n/.exec(result.stdout);
+			assert.ok(total && Number(total[1]) > 3 && Number(total[1]) <= 5, result.stdout);
+		}));
+
+	test("fail-fast side by side: an alone part stopped past its step's limit is a failure, so no other step starts", () =>
+		inRunDirectory(async (cwd) => {
+			const steps = [{ name: "lint", commands: [], alone: [STUCK_ALONE], limitSeconds: 1 }, ...AFTER_LINT];
+			const result = await bash(planScript(steps, { cores: 2, failFast: true }), { cwd, env: env() });
+			assert.equal(result.status, 1, `${result.stdout}\n${result.stderr}`);
+			assert.match(result.stdout, LINT_STOPPED);
+			assert.doesNotMatch(result.stdout, /typecheck-ran|web-alone|web-rest/);
+			assert.match(result.stdout, /== changed: failed: lint\n== changed: stopped \(--fail-fast\): typecheck web\n$/);
+			assert.equal(readFileSync(join(cwd, ".run-on-node-status"), "utf8"), "failed_steps=lint\nstopped_steps=typecheck,web\n");
+		}));
+
+	test("one step at a time: a step that never ends is stopped past its limit and fails by name, and the next step runs", () =>
+		inRunDirectory(async (cwd) => {
+			const steps = [
+				{ name: "stuck", commands: ["echo stuck-out; sleep 600 & echo $! >child.pid; wait"], limitSeconds: 1 },
+				{ name: "next", commands: ["echo next-ran"], alone: ["echo next-alone"] },
+			];
+			const result = await bash(planScript(steps), { cwd });
+			assert.equal(result.status, 1, `${result.stdout}\n${result.stderr}`);
+			assert.match(
+				result.stdout,
+				/^== changed: stuck\nstuck-out\n== changed: stuck: stopped after \d+ s for taking too long \(its limit is 1 s\)\n== changed: stuck FAILED after \d+ s\n== changed: next\nnext-ran\nnext-alone\n== changed: next passed in \d+ s\n== changed: failed: stuck\n$/,
+			);
+			assert.ok(gone(Number(readFileSync(join(cwd, "child.pid"), "utf8"))));
+			assert.equal(readFileSync(join(cwd, ".run-on-node-status"), "utf8"), "failed_steps=stuck\n");
+		}));
+
+	test("side by side: a step stopped past its limit loses the containers named after its processes at once, and those that bind the run's directory only once every step has ended", () =>
+		inRunDirectory(async (cwd) => {
+			const bin = mkdtempSync(join(tmpdir(), "plan-docker-"));
+			try {
+				standInDocker(bin, cwd);
+				const withStandIn = { cwd, env: { ...env(), PATH: `${bin}:${process.env.PATH}` } };
+				const steps = [
+					{ name: "stuck", commands: ["sh -c 'sleep 600 & echo $! >grandchild.pid; wait' & wait"], limitSeconds: 1, seconds: 100 },
+					{ name: "beside", commands: ["until [ -e removed ]; do sleep 0.1; done; sleep 1; echo \"removed while it ran: $(tr '\\n' ' ' <removed)\""], seconds: 50 },
+				];
+				const result = await bash(planScript(steps, { cores: 2 }), withStandIn);
+				assert.equal(result.status, 1, `${result.stdout}\n${result.stderr}`);
+				assert.match(result.stdout, /== changed: stuck\n== changed: stuck: stopped after \d+ s for taking too long \(its limit is 1 s\)\n== changed: stuck FAILED after \d+ s\n/);
+				assert.match(result.stdout, /== changed: beside\nremoved while it ran: c1 \n== changed: beside passed in \d+ s\n/);
+				assert.equal(readFileSync(join(cwd, "docker.log"), "utf8"), "rm -f -v c1\nrm -f -v c3\n");
+				rmSync(join(cwd, "docker.log"));
+				rmSync(join(cwd, "removed"));
+				const healthy = await bash(planScript([{ name: "fine", commands: ["echo fine-ran"] }], { cores: 2 }), withStandIn);
+				assert.equal(healthy.status, 0, `${healthy.stdout}\n${healthy.stderr}`);
+				assert.equal(existsSync(join(cwd, "docker.log")), false);
+			} finally {
+				rmSync(bin, { recursive: true, force: true });
+			}
+		}));
+
+	test("side by side on docker: the containers of a step stopped past its limit end, and a step still running keeps its own", { skip: dockerUsable ? false : "needs Linux with Docker" }, async () => {
+		const cwd = mkdtempSync(join(repositoryRoot, ".plan-script-"));
+		const label = `qorpera.plan-test=${process.pid}-${Date.now()}-limit`;
+		const listed = () => spawnSync("docker", ["ps", "-aq", "--filter", `label=${label}`], { encoding: "utf8" }).stdout.split("\n").filter(Boolean);
+		const container = (args, command) => `docker run --rm --label ${label} --network none ${args} --entrypoint sh ${POSTGRES_IMAGE} -c '${command}'`;
+		try {
+			const steps = [
+				{ name: "program", commands: [`${container('-v "$PWD:/w:ro"', "sleep 600")} & echo $! >client.pid; wait`], limitSeconds: 4, seconds: 100 },
+				{ name: "db", commands: [`${container("--detach --name qorpera-hosted-db-$BASHPID-0123abcd", "sleep 600")} && sleep 600`], limitSeconds: 4, seconds: 90 },
+				{ name: "healthy", commands: [container('-v "$PWD:/w:ro"', "sleep 9; echo healthy-done")], seconds: 80 },
+			];
+			const started = Date.now();
+			const result = await bash(planScript(steps, { cores: 3 }), { cwd, env: env() });
+			assert.equal(result.status, 1, `${result.stdout}\n${result.stderr}`);
+			assert.ok(Date.now() - started < 60_000, String(Date.now() - started));
+			for (const name of ["program", "db"])
+				assert.match(result.stdout, new RegExp(`== changed: ${name}: stopped after \\d+ s for taking too long \\(its limit is 4 s\\)\\n== changed: ${name} FAILED after \\d+ s\\n`));
+			assert.match(result.stdout, /== changed: healthy\nhealthy-done\n== changed: healthy passed in \d+ s\n/);
+			assert.match(result.stdout, /== changed: failed: (program db|db program)\n$/);
+			assert.ok(gone(Number(readFileSync(join(cwd, "client.pid"), "utf8"))), "the docker client");
+			assert.deepEqual(listed(), []);
+		} finally {
+			const left = listed();
+			if (left.length) spawnSync("docker", ["rm", "-f", "-v", ...left], { stdio: "ignore" });
+			rmSync(cwd, { recursive: true, force: true });
+		}
+	});
 });
 
 test("side by side: a step's node --test and Go programs fan out within its width, or its cores rounded up; one at a time as before", () => {

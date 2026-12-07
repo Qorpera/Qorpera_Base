@@ -1,6 +1,8 @@
+import { isEmergencyPhoneInput, type MemberPhoneSettings, normalizeE164PhoneNumber } from "@qorpera/contracts";
 import type { Session, User } from "@supabase/supabase-js";
 import { type Cloud, forgetStoredSession, type SessionRejection } from "../cloud/client.ts";
 import { forgetMemberFiles } from "../cloud/company-files.ts";
+import { getMemberPhoneSettings, setMemberPhoneNumber } from "../cloud/phone-calls.ts";
 import { t } from "../ui/preferences.ts";
 import { deepEqual } from "./deep-equal.ts";
 import { Store } from "./state.ts";
@@ -452,6 +454,31 @@ export class AuthController {
 			user: data.user,
 			session: current.session ? { ...current.session, user: data.user! } : null,
 		}));
+	}
+
+	async getPhoneSettings(): Promise<MemberPhoneSettings> {
+		if (!this.userId) {
+			return { phoneNumber: null, termsAcceptedAt: null, termsVersion: null, termsCurrent: false };
+		}
+		return getMemberPhoneSettings(this.#cloud);
+	}
+
+	async setPhoneNumber(value: string): Promise<MemberPhoneSettings> {
+		if (!this.userId) throw new Error(t("Sign in to update your phone number."));
+		const trimmed = value.trim();
+		if (!trimmed) {
+			return setMemberPhoneNumber(this.#cloud, null);
+		}
+		if (isEmergencyPhoneInput(trimmed)) {
+			throw new Error(t("Emergency phone numbers are not allowed."));
+		}
+		const normalized = normalizeE164PhoneNumber(trimmed);
+		if (!normalized) {
+			throw new Error(
+				t("Enter a valid phone number with country code, such as +1 415 555 0199 or +45 12 34 56 78."),
+			);
+		}
+		return setMemberPhoneNumber(this.#cloud, normalized);
 	}
 }
 

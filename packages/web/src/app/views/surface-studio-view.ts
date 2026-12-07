@@ -374,6 +374,7 @@ export class SurfaceStudioView {
 		this.#tab = place.tab;
 		queueMicrotask(() => {
 			if (this.#lifetime.signal.aborted) return;
+			if (place.in === "library") this.#layout?.showPost(path);
 			this.update();
 			if (place.in === "files") this.#showFile(path, 40);
 		});
@@ -421,7 +422,8 @@ export class SurfaceStudioView {
 		if (
 			this.#active &&
 			!this.#lifetime.signal.aborted &&
-			this.#options.store.isActiveSurface(this.#options.surface.id)
+			this.#options.store.isActiveSurface(this.#options.surface.id) &&
+			!this.#options.store.isDirectApply(this.#options.surface.id)
 		) {
 			this.#options.store.openDrawer(this.#options.surface.id, session.id);
 		}
@@ -1491,6 +1493,9 @@ export class SurfaceStudioView {
 			baseFiles: () => this.#baseFiles,
 			askSurface: async (prompt, title) => {
 				await this.#askSurface(prompt, title);
+			},
+			reveal: (path) => {
+				this.#revealDeliverable(path);
 			},
 			...(this.#options.readBinary ? { readBinary: this.#options.readBinary } : {}),
 			...(this.#options.patches ? { patches: this.#options.patches } : {}),

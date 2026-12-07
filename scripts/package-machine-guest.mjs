@@ -19,6 +19,7 @@ const units = [
 	"qorpera-machine-memory-guard.service",
 	"qorpera-machine-desktop-dock.path",
 	"qorpera-machine-desktop-dock.service",
+	"qorpera-grow-root.service",
 ];
 const files = [
 	{ file: "desktop-session", installedPath: "/opt/qorpera-machine/desktop-session", mode: "0555" },
@@ -52,6 +53,13 @@ const files = [
 	{ file: "render-assets.md", installedPath: "/opt/qorpera-assets/README.md", mode: "0444" },
 	{ file: "render-assets-preview.jpg", installedPath: "/opt/qorpera-assets/preview.jpg", mode: "0444" },
 	{ file: "qorpera-agent.sudoers", installedPath: "/etc/sudoers.d/qorpera-agent", mode: "0440" },
+	{ file: "qorpera-grow-root", installedPath: "/usr/local/libexec/qorpera-machine/qorpera-grow-root", mode: "0555" },
+	{ file: "qorpera-cmd-exec.c", installedPath: "/tmp/qorpera-cmd-exec.c", mode: "0444" },
+	{
+		file: "99-qorpera-cpu-online.rules",
+		installedPath: "/etc/udev/rules.d/99-qorpera-cpu-online.rules",
+		mode: "0644",
+	},
 ];
 
 const staticNames = [...units, ...files.map((entry) => entry.file)];

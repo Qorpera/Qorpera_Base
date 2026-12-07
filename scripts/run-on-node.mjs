@@ -5,6 +5,7 @@ import { lstat, readFile, readlink } from "node:fs/promises";
 import { constants, homedir, hostname, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { createOpsClient } from "../deploy/ops-gateway/qops.mjs";
 import { check as checkComments, describeFindings } from "./check-comments.mjs";
 import {
 	ALL_STARTED,
@@ -75,6 +76,8 @@ Options: --install / --no-install   run npm ci --ignore-scripts first (default: 
                                     comparing file contents (for checkouts made fresh per run, such as
                                     pr-loop's merged trees)
          --no-status                do not post the result as a GitHub status on the commit
+         --gateway URL              dispatch through the Qorpera Ops Gateway instead of direct SSH (does not post GitHub statuses)
+         --no-gateway               force direct SSH even when OPS_GATEWAY_URL is set
          --dry-run                  print what would run and where, change nothing
 
 Machines: node02 (tester@10.201.0.2 via company41-node-02), node01 (tester@10.201.0.3 via company41-node-01).
@@ -85,12 +88,18 @@ long runs.
 Of the CPU lane's 5 slots, other runs take 4: the fifth is kept for --front runs. A --front run takes the machine
 with the fewest runs ahead of it: those in its slots and other --front runs.
 
+A step of changed / release-check that runs past its time limit (15 minutes; 30 for hosted-db and each half of
+runner-orchestrator) is stopped, its processes ended, and fails; the other steps run on and the run ends as failed.
+
 A named suite run on a clean, pushed commit posts its result as the commit status qorpera-ci/<suite>
 (pending while it runs), so the PR shows it as a check. Uncommitted changes or ad-hoc commands post none.
 
 Target (environment): QORPERA_TEST_MACHINE      one other machine instead of the list (default tester@10.201.0.2)
                       QORPERA_TEST_MACHINE_JUMP its jump host (default company41-node-02; empty: connect directly)
-                      QORPERA_TEST_MACHINE_KEY  default ~/.ssh/id_ed25519_qorpera_testvm`;
+                      QORPERA_TEST_MACHINE_KEY  default ~/.ssh/id_ed25519_qorpera_testvm
+                      QORPERA_TEST_MACHINE_KNOWN_HOSTS default ~/.ssh/known_hosts_qorpera_test_machines
+                      OPS_GATEWAY_URL           dispatch via Ops Gateway (https://... or loopback http://; does not post GitHub statuses; fallback QORPERA_OPS_GATEWAY_URL)
+                      OPS_GATEWAY_TOKEN         scoped Ops Gateway API token (qops_...; fallback QORPERA_OPS_GATEWAY_TOKEN)`;
 
 export const MACHINES = [
 	{ name: "node02", host: "tester@10.201.0.2", jump: "company41-node-02" },
@@ -110,6 +119,10 @@ export const LANE_TIDY_STAMP = `${HOME}/.lane-tidy`;
 export const LANE_TIDY_EVERY_MINUTES = 60;
 export const DISK_TIDY_STAMP = `${HOME}/.disk-tidy`;
 export const DISK_TIDY_EVERY_MINUTES = 60;
+export const TMP_FOLDER = "/tmp";
+export const TMP_IDLE_HOURS = 24;
+export const TMP_TIDY_STAMP = `${HOME}/.tmp-tidy`;
+export const TMP_TIDY_EVERY_MINUTES = 60;
 export const TREE_KEEP_COUNT = 12;
 export const LOW_DISK_MIB = 15 * 1024;
 export const TIDY_DISK_MIB = 25 * 1024;
@@ -175,6 +188,8 @@ export function parseArgs(argv) {
 		parts: null,
 		failFast: false,
 		quick: false,
+		gateway: null,
+		noGateway: false,
 	};
 	let i = 0;
 	for (; i < argv.length && argv[i] !== "--" && argv[i].startsWith("--"); i++) {
@@ -191,10 +206,14 @@ export function parseArgs(argv) {
 		else if (flag === "--front") options.front = true;
 		else if (flag === "--quick") options.quick = true;
 		else if (flag === "--fail-fast") options.failFast = true;
-		else if (["--env", "--record", "--base", "--from-release", "--machine", "--tree", "--cores", "--parts"].includes(flag)) {
+		else if (flag === "--no-gateway") options.noGateway = true;
+		else if (["--env", "--record", "--base", "--from-release", "--machine", "--tree", "--cores", "--parts", "--gateway"].includes(flag)) {
 			const value = argv[++i];
 			if (value === undefined) throw new Error(`${flag} needs a value`);
 			if (flag === "--record") options.record = value;
+			else if (flag === "--gateway") {
+				options.gateway = validateGatewayUrl(value, "--gateway");
+			}
 			else if (flag === "--cores") {
 				if (!/^[1-9][0-9]?$/.test(value)) throw new Error(`Invalid --cores ${value}`);
 				options.cores = Number(value);
@@ -253,6 +272,7 @@ export function parseArgs(argv) {
 				build: options.build,
 				suite,
 				command: [],
+				extraArgs: extra,
 				quick: false,
 				plain: plain(options, suite, extra),
 			};
@@ -268,7 +288,7 @@ export function parseArgs(argv) {
 	if (options.quick && suite && !only && !suite.startsWith("scripts/"))
 		throw new Error(`--quick is for one short command, after -- or scripts/<file>.mjs, not for ${suite}`);
 	if (quick && options.front) throw new Error(`--front is for the CPU lane; ${only ? "a hosted-db --only run" : "a --quick run"} has the quick lane`);
-	return { ...options, install, build, suite, command, quick, limit: options.quick ? QUICK_LIMIT_SECONDS : null, plain: plain(options, suite, extra) };
+	return { ...options, install, build, suite, command, extraArgs: extra, quick, limit: options.quick ? QUICK_LIMIT_SECONDS : null, plain: plain(options, suite, extra) };
 }
 
 function plain(options, suite, extra) {
@@ -394,6 +414,7 @@ export function pruneScript() {
 		`for f in ${CORES}*; do n=\${f#${CORES}}; if [[ "$n" =~ ^[0-9]{8}T[0-9]{6}- && "\${n%%-*}" < "$cutoff" ]]; then rm -f -- "$f"; fi; done`,
 		`find ${HOME}/trees -maxdepth 1 -name '*.lock' -mtime +2 2>/dev/null | while read -r l; do flock -n "$l" sudo -n rm -rf -- "\${l%.lock}" && rm -f -- "$l"; done`,
 		laneTidyLine(),
+		tmpTidyLine(),
 		`for id in $(docker ps -aq --filter name=^qorpera-hosted-db- 2>/dev/null; docker ps -aq --filter label=${RUN_LABEL} 2>/dev/null); do c=$(docker inspect -f '{{.Created}}' "$id") && [ $(( $(date +%s) - $(date -d "$c" +%s) )) -gt 21600 ] && docker rm -f "$id" >/dev/null; done`,
 		`for id in $(docker ps -aq --filter name=^cdgateway- 2>/dev/null; docker ps -aq --filter name=^qext- 2>/dev/null); do c=$(docker inspect -f '{{.Created}}' "$id") && [ $(( $(date +%s) - $(date -d "$c" +%s) )) -gt 7200 ] && docker rm -f -v "$id" >/dev/null; done`,
 		diskTidyLine(),
@@ -428,6 +449,19 @@ export function laneTidyLine({
 	return `if [ -z "$(find ${stamp} -mmin -${everyMinutes} 2>/dev/null)" ]; then touch ${stamp}; ${tidy}; fi`;
 }
 
+export function tmpTidyLine({
+	tmp = TMP_FOLDER,
+	owners = RUNNERS,
+	idleMinutes = TMP_IDLE_HOURS * 60,
+	sudo = "sudo -n ",
+	stamp = TMP_TIDY_STAMP,
+	everyMinutes = TMP_TIDY_EVERY_MINUTES,
+} = {}) {
+	const idle = `-mmin -${idleMinutes} -o -cmin -${idleMinutes}`;
+	// WHY: files and folders only. A socket or pipe keeps its old times while a process still listens on it.
+	const tidy = `${sudo}find ${tmp} -mindepth 1 -maxdepth 1 \\( -type f -o -type d \\) ! -mmin -${idleMinutes} ! -cmin -${idleMinutes} -printf '%u %p\\0' 2>/dev/null | while IFS= read -r -d '' e; do case " ${owners.join(" ")} " in *" \${e%% *} "*) ;; *) continue ;; esac; p=\${e#* }; recent=$(${sudo}find "$p" \\( ${idle} \\) -print -quit 2>/dev/null) || continue; [ -z "$recent" ] && ${sudo}rm -rf -- "$p"; done`;
+	return `if [ -z "$(find ${stamp} -mmin -${everyMinutes} 2>/dev/null)" ]; then touch ${stamp}; ${tidy}; fi`;
+}
 export function historyScript({ run, status, lane, front = false, suite = null, copySeconds, dir = HISTORY }) {
 	const label = suite === null ? "command" : /^[A-Za-z0-9:_./-]{1,80}$/.test(suite) ? suite : "other";
 	const fixed = [
@@ -931,6 +965,8 @@ export function describeProbes(probes) {
 }
 
 export function sshArgs(machine, key) {
+	const knownHosts =
+		process.env.QORPERA_TEST_MACHINE_KNOWN_HOSTS || join(homedir(), ".ssh", "known_hosts_qorpera_test_machines");
 	return [
 		"-o",
 		"BatchMode=yes",
@@ -939,7 +975,7 @@ export function sshArgs(machine, key) {
 		"-o",
 		"StrictHostKeyChecking=accept-new",
 		"-o",
-		`UserKnownHostsFile=${join(homedir(), ".ssh", "known_hosts_qorpera_test_machines")}`,
+		`UserKnownHostsFile=${knownHosts}`,
 		"-o",
 		"ServerAliveInterval=30",
 		"-o",
@@ -1331,9 +1367,168 @@ export function changedFiles(root, base, untracked) {
 	return { mergeBase, files: [...new Set([...tracked, ...untracked])].sort() };
 }
 
+function validateGatewayUrl(value, label) {
+	let parsedUrl;
+	try {
+		parsedUrl = new URL(value);
+	} catch {
+		throw new Error(`Invalid ${label} ${value}`);
+	}
+	const isLoopback = parsedUrl.hostname === "127.0.0.1" || parsedUrl.hostname === "localhost" || parsedUrl.hostname === "::1";
+	if (parsedUrl.protocol !== "https:" && !(parsedUrl.protocol === "http:" && isLoopback)) {
+		throw new Error(`Invalid ${label} ${value} (https required except loopback)`);
+	}
+	return parsedUrl.origin;
+}
+
+export function resolveGatewaySettings(options, env = process.env) {
+	if (options.noGateway) return null;
+	const rawUrl = options.gateway || env.OPS_GATEWAY_URL || env.QORPERA_OPS_GATEWAY_URL || "";
+	if (!rawUrl) return null;
+	const url = options.gateway ? rawUrl : validateGatewayUrl(rawUrl, "OPS_GATEWAY_URL");
+	return { url, token: env.OPS_GATEWAY_TOKEN || env.QORPERA_OPS_GATEWAY_TOKEN || "" };
+}
+
+export function buildGatewayTestPayload({ root, options, source, untracked }) {
+	if (options.sudo) {
+		throw new Error("--sudo is not supported through the ops gateway");
+	}
+	let gatewaySource;
+	const isPushedClean =
+		!source.dirty &&
+		(() => {
+			try {
+				return git(root, ["branch", "-r", "--contains", source.head]).toString("utf8").trim().length > 0;
+			} catch {
+				return false;
+			}
+		})();
+	if (isPushedClean) {
+		gatewaySource = { kind: "git", ref: source.head };
+	} else {
+		let baseRef = source.head;
+		try {
+			baseRef = git(root, ["merge-base", options.base, "HEAD"]).toString("utf8").trim() || source.head;
+		} catch {}
+		const diffTracked = git(root, ["diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", baseRef])
+			.toString("utf8")
+			.split("\0")
+			.filter(Boolean);
+		const changedPaths = [...new Set([...diffTracked, ...untracked])].sort();
+		const files = [];
+		const deleted = [];
+		for (const relPath of changedPaths) {
+			const abs = join(root, relPath);
+			if (!exists(root, relPath)) {
+				deleted.push(relPath);
+				continue;
+			}
+			const stat = lstatSync(abs);
+			if (stat.isSymbolicLink()) {
+				throw new Error(`Symbolic links are not supported in gateway patches: ${relPath}`);
+			}
+			files.push({
+				path: relPath,
+				contentBase64: readFileSync(abs).toString("base64"),
+				executable: Boolean(stat.mode & 0o111),
+			});
+		}
+		gatewaySource = { kind: "patch", baseRef, files, deleted };
+	}
+	return {
+		...(options.suite ? { suite: options.suite } : { command: options.command }),
+		source: gatewaySource,
+		options: {
+			base: options.base,
+			fromRelease: options.fromRelease,
+			machine: options.machine,
+			quick: options.quick,
+			front: options.front,
+			failFast: options.failFast,
+			install: options.install,
+			build: options.build,
+			cores: options.cores,
+			parts: options.parts,
+			extraArgs: options.extraArgs ?? [],
+			env: options.env,
+		},
+	};
+}
+
+export async function runViaGateway({
+	gateway,
+	root,
+	options,
+	source,
+	untracked,
+	fetchImpl = fetch,
+	stdout = process.stdout,
+	stderr = process.stderr,
+}) {
+	const payload = buildGatewayTestPayload({ root, options, source, untracked });
+	if (options.dryRun) {
+		stdout.write(
+			`${JSON.stringify(
+				{
+					mode: "gateway",
+					gatewayUrl: gateway.url,
+					suite: payload.suite ?? null,
+					command: payload.command ?? null,
+					source:
+						payload.source.kind === "git"
+							? payload.source
+							: {
+									kind: "patch",
+									baseRef: payload.source.baseRef,
+									filesCount: payload.source.files.length,
+									deletedCount: payload.source.deleted.length,
+								},
+					options: payload.options,
+				},
+				null,
+				2,
+			)}\n`,
+		);
+		return 0;
+	}
+	const client = createOpsClient({ url: gateway.url, token: gateway.token, fetchImpl });
+	const started = await client.startTestRun(payload);
+	stderr.write(`== run-on-node: gateway test run ${started.id} (${gateway.url})\n`);
+	let cancelling = false;
+	const onSignal = (sig, code) => () => {
+		if (cancelling) return;
+		cancelling = true;
+		stderr.write(`== run-on-node: cancelling gateway run ${started.id} (${sig})\n`);
+		void client.cancelTestRun(started.id).finally(() => process.exit(code));
+	};
+	const sigint = onSignal("SIGINT", 130);
+	const sigterm = onSignal("SIGTERM", 143);
+	process.once("SIGINT", sigint);
+	process.once("SIGTERM", sigterm);
+	let finalRecord = null;
+	try {
+		await client.streamTestRun(started.id, (event, raw) => {
+			if (event === "chunk") {
+				stdout.write(JSON.parse(raw).text);
+			} else if (event === "done") {
+				finalRecord = JSON.parse(raw);
+			}
+		});
+	} finally {
+		process.off("SIGINT", sigint);
+		process.off("SIGTERM", sigterm);
+	}
+	if (!finalRecord) finalRecord = await client.getTestRun(started.id);
+	if (options.record) {
+		writeWhole(options.record, `${JSON.stringify(finalRecord.resultRecord ?? finalRecord, null, 2)}\n`);
+	}
+	return finalRecord.exitCode ?? (finalRecord.status === "passed" ? 0 : 1);
+}
+
 async function main() {
 	const options = parseArgs(process.argv.slice(2));
 	const root = git(process.cwd(), ["rev-parse", "--show-toplevel"]).toString().trim();
+	const gateway = resolveGatewaySettings(options, process.env);
 	const machines = candidateMachines(options.machine, process.env);
 	const key = process.env.QORPERA_TEST_MACHINE_KEY || join(homedir(), ".ssh", "id_ed25519_qorpera_testvm");
 	const { files, untracked } = workingTreeFiles(root);
@@ -1375,6 +1570,12 @@ async function main() {
 		options.command = ["bash", "-c", planScript(plan.steps, { cores: options.cores, stepWorkers, failFast: options.failFast })];
 		options.build = options.build ?? plan.build;
 		if (options.build && !options.install) throw new Error("--build needs --install");
+	}
+	if (gateway) {
+		if (options.suite && !options.noStatus) {
+			console.log("== run-on-node: gateway mode does not post GitHub commit statuses");
+		}
+		return runViaGateway({ gateway, root, options, source, untracked });
 	}
 	const tree = options.tree ? `named-${options.tree}` : createHash("sha256").update(`${hostname()}:${root}`).digest("hex").slice(0, 16);
 	const run = `${new Date().toISOString().replace(/[-:]/g, "").replace(/\..*/, "")}-${process.pid}-${randomBytes(4).toString("hex")}`;

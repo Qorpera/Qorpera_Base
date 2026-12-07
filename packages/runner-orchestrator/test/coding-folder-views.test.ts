@@ -515,9 +515,11 @@ describe("CodingFolderViews", () => {
 				bootId: BOOT,
 				attachmentToken: TOKEN,
 			});
+			await expect(at.views.viewOf(WORKER, live())).resolves.toBe(VIEWS[0]);
 			await expect(at.views.endMachine(MACHINE, live())).resolves.toEqual([
 				{ workerId: WORKER, viewId: VIEWS[0], saved: true, closed: true },
 			]);
+			await expect(at.views.viewOf(WORKER, live())).resolves.toBeUndefined();
 			await expect(
 				at.views.attach(session({ attachmentToken: TOKEN_2, bootId: BOOT_2 }), later(), live()),
 			).resolves.toEqual({ viewId: VIEWS[1], packageCaches: true });
@@ -1322,5 +1324,95 @@ describe("CodingFolderViews", () => {
 		expect(at.events.filter((e) => e === "sha256sum")).toHaveLength(1);
 		await at.views.attach(session({ bootId: BOOT_2 }), later(), live());
 		expect(at.events.filter((e) => e === "sha256sum")).toHaveLength(2);
+	});
+
+	it("closes its guest daemon session when attach mount finishes", async () => {
+		const at = fixture();
+		let aborted = false;
+		let stdinEnded = false;
+		let execEnded = false;
+		Object.assign(at.options.client, {
+			execInstancePipe: vi.fn(
+				async (
+					_project: string,
+					_name: string,
+					req: { stdin?: AsyncIterable<Uint8Array>; stdout?: (chunk: Buffer) => void },
+					signal: AbortSignal,
+				) => {
+					req.stdout?.(
+						Buffer.from(`${JSON.stringify({ schema: "qorpera.coding-guest-daemon/v1", type: "ready" })}\n`),
+					);
+					void (async () => {
+						if (!req.stdin) return;
+						let buf = "";
+						for await (const chunk of req.stdin) {
+							buf += Buffer.from(chunk).toString("utf8");
+							let nl = buf.indexOf("\n");
+							while (nl >= 0) {
+								const line = buf.slice(0, nl).trim();
+								buf = buf.slice(nl + 1);
+								if (line) {
+									const frame = JSON.parse(line) as { id: string; request: CodingGuestRequests["mount"] };
+									req.stdout?.(
+										Buffer.from(
+											`${JSON.stringify({
+												schema: "qorpera.coding-guest-daemon/v1",
+												type: "reply",
+												id: frame.id,
+												line: JSON.parse(mounted(frame.request, "mounted", true)),
+											})}\n`,
+										),
+									);
+								}
+								nl = buf.indexOf("\n");
+							}
+						}
+						stdinEnded = true;
+					})();
+					await new Promise<void>((resolve) => {
+						signal.addEventListener(
+							"abort",
+							() => {
+								aborted = true;
+								resolve();
+							},
+							{ once: true },
+						);
+					});
+					execEnded = true;
+					return { exitCode: 0, stdout: Buffer.alloc(0), stderrTail: Buffer.alloc(0) };
+				},
+			),
+		});
+		const attached = await at.views.attach(session(), later(), live());
+		expect(attached.viewId).toBeTruthy();
+		await vi.waitFor(() => {
+			expect(aborted).toBe(true);
+			expect(stdinEnded).toBe(true);
+			expect(execEnded).toBe(true);
+		});
+	});
+
+	it("reuses a caller-supplied guest client without closing it and resets daemon support after program install", async () => {
+		const at = fixture({ installed: false });
+		const resetDaemonSupport = vi.fn();
+		const close = vi.fn();
+		const mount = vi.fn(async (request: CodingGuestRequests["mount"]) => ({
+			schema: "qorpera.coding-guest-mounted/v1" as const,
+			workerId: request.workerId,
+			viewId: request.view.viewId,
+			mount: "mounted" as const,
+			packageCaches: true,
+		}));
+		const attached = await at.views.attach(
+			session({ guest: { mount, resetDaemonSupport, close } as never }),
+			later(),
+			live(),
+		);
+		expect(attached.viewId).toBeTruthy();
+		expect(attached.packageCaches).toBe(true);
+		expect(resetDaemonSupport).toHaveBeenCalledTimes(1);
+		expect(mount).toHaveBeenCalledTimes(1);
+		expect(close).not.toHaveBeenCalled();
 	});
 });

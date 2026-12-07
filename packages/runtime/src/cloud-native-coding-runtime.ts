@@ -111,11 +111,17 @@ import {
 	createCodingPublishArtifactTool,
 	createCodingRecordChangeTool,
 	createCodingReportProgressTool,
+	createConfigureSurfaceRuntimeTool,
+	parseSurfaceAskOptions,
+	SURFACE_ASK_OPTIONS_SCHEMA,
+	surfaceAskButtonRules,
 } from "./cloud-surface-tools.ts";
 import {
 	buildCompanyInterfacesSection,
 	buildSurfaceTurnBrief,
 	type CompanyInterfacesContext,
+	SURFACE_SESSION_CLOSING,
+	SURFACE_SESSION_REVIEW,
 	SURFACE_STAGED_CODING_INSTRUCTIONS,
 	type SurfaceCodingTurnBinding,
 } from "./cloud-surface-turn-context.ts";
@@ -258,11 +264,13 @@ export const CLAUDE_SURFACE_CODING_SYSTEM_NOTE = [
 	"Your native tools (Bash, Read, Edit, Write, NotebookEdit, Grep, Glob) operate directly on the coding machine in this repository worktree (under /company and /tmp). The entire company folder is mounted live at /company — every active Company Interface listed under Company Interfaces lives under /company/<folderRoot> or /company/code/<repositoryKey>. Inspect any Interface across the company read-only via mcp__qorpera__company_search (when offered) or Read/Grep/Glob under /company, while keeping all edits and commits inside this Surface session's repository worktree.",
 	"Handing your commit in is the platform's work, through the MCP tools mcp__qorpera__coding_record_change and mcp__qorpera__coding_finish: never push or publish with credentials in the shell. Repository secret values, when provided, are environment variables of every Bash command under the names listed in secretNames; keep secret values out of files and commits in /company.",
 	"Commands on this machine can reach the company's databases under /company/data/ with the data CLI (data describe, data apply, data query, data change).",
-	"IMPORTANT — Surface Staged Mode: Commits you make on this session branch stay STAGED for founder Preview and approval and do NOT land on main until approved. Founders preview multiple unmerged staged changes from concurrent sessions toggled on or off simultaneously.",
+	"IMPORTANT — Surface Staged Mode: Commits you make on this session branch stay STAGED for founder Preview and approval and do NOT land on main until approved. " +
+		SURFACE_SESSION_REVIEW,
 	'Surface Preview serves directly from the edge (up to 10,000 files and 512 MiB, 100 MiB per file). For bundled apps, configure "preview": { "run": "npm ci && npm run build", "folder": "dist" } (or your stack\'s build command and output folder) in .qorpera/checks.json instead of committing dist/ into git — Qorpera runs warm incremental builds with lockfile-cached dependencies. For simple static sites without a bundler, Preview serves site.folder in .qorpera/checks.json, root index.html, dist/build/out/public, or apps/<repo>*/index.html; never commit secrets or temporary logs/screenshots.',
 	"Every staged commit MUST be a real, publishable website or app — NEVER embed a concept switcher, A/B/C option bar, comparison view, or design-question UI into the page itself. When asked for multiple design directions to flick through, build each as its own real standalone version and stage each commit with mcp__qorpera__coding_record_change using the same optionGroup slug (and optional optionGroupTitle) and shared parentSha (capture BASE=$(git rev-parse HEAD) before option 1; between options run `git read-tree --reset -u $BASE` and clean untracked scratch files without moving HEAD, then build and commit the next option linearly).",
 	"For UI/web changes, start a local dev or preview server, capture desktop (1280x800) and mobile (390x844) screenshots with headless Chromium or Playwright, inspect them directly with Read, fix issues, and stop temporary servers and remove temporary screenshots before committing. When given a reference website URL, capture multiple scrolled viewport slices (e.g. 1440x900 down the page plus 390x844 mobile), inspect each with Read, and adapt its structural skeleton and visual rhythm to the company's qorpera-identity.css tokens.",
-	"For each cohesive user-visible deliverable, commit cleanly and call mcp__qorpera__coding_record_change with title, summary, parentSha, and commitSha (passing an existing changeId when revising an open change in place; pass createNew: true only for a distinct new deliverable). Keep each change atomic and conflict-minimizing.",
+	"For each cohesive user-visible deliverable, commit cleanly and call mcp__qorpera__coding_record_change with title, summary, parentSha, and commitSha (passing an existing changeId when revising an open change in place; pass createNew: true only for a distinct new deliverable). Keep each change atomic and conflict-minimizing. " +
+		SURFACE_SESSION_CLOSING,
 	"Never pause with mcp__qorpera__coding_ask for taste or layout preferences — stage a clean visual Preview (or optionGroup variants) instead. Only when genuinely hard-blocked on a decision you cannot resolve from company files or context should you call mcp__qorpera__coding_ask in plain words without internal harness jargon (it escalates to the Co-Founder). For a read-only or no-change turn where HEAD still equals baseSha, call mcp__qorpera__coding_finish with that headSha and your factual summary.",
 	"Every turn MUST end with mcp__qorpera__coding_finish or mcp__qorpera__coding_ask; ending with plain text alone fails the turn and stages nothing. Stop modifying the repository after submitting.",
 ].join("\n");
@@ -792,7 +800,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 		if (!isSurfaceWorkspace && surfaceSession && !surfaceSession.recordChange)
 			throw new Error("CODING_SURFACE_RECORD_CHANGE_REQUIRED");
 		const scope = initial.scope;
-		const turn = parseCloudCodingTurnContext(
+		const recordedTurn = parseCloudCodingTurnContext(
 			await codingTurnRead(
 				(checked) => this.#control.call("qorpera_read_coding_turn_context", { p_binding: binding }, checked),
 				signal,
@@ -801,6 +809,18 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 			initial.repository,
 			initial.workspaceKind,
 		);
+		const offeredInput = surfaceSession?.wholeTurnInput;
+		const wholeInput = offeredInput && recordedTurn.input.text === offeredInput.recorded ? offeredInput : null;
+		const turn: CloudCodingTurnContext = wholeInput
+			? { ...recordedTurn, input: { ...recordedTurn.input, text: wholeInput.whole } }
+			: recordedTurn;
+		// WHY: The whole message is the member's own words and must arrive uncut, so it gets its own room on top of
+		// the budget; everything else is trimmed exactly as it would be beside the short record.
+		const promptBytes = wholeInput
+			? PROMPT_BYTES +
+				Buffer.byteLength(JSON.stringify(wholeInput.whole)) -
+				Buffer.byteLength(JSON.stringify(wholeInput.recorded))
+			: PROMPT_BYTES;
 		let pictures = context.pictures;
 		let attachPicturesToCodex = context.attachPicturesToCodex ?? (pictures !== undefined && !pictures.attached);
 		if (
@@ -882,12 +902,12 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 			brief ? `${compose(kept)}\n\n${brief}` : compose(kept);
 		const newest = (count: number) => turn.earlierTurns.slice(turn.earlierTurns.length - count);
 		let effectivePrompt = assemblePrompt(turn.earlierTurns, surfaceBrief);
-		if (Buffer.byteLength(effectivePrompt) > PROMPT_BYTES) {
+		if (Buffer.byteLength(effectivePrompt) > promptBytes) {
 			let activeBrief = surfaceBrief;
 			const emptyContextBytes = Buffer.byteLength(compose([]));
-			if (emptyContextBytes > PROMPT_BYTES) throw new Error("CODING_TURN_CONTEXT_TOO_LARGE");
+			if (emptyContextBytes > promptBytes) throw new Error("CODING_TURN_CONTEXT_TOO_LARGE");
 			if (activeBrief !== null) {
-				const maxBriefBytes = Math.max(0, PROMPT_BYTES - emptyContextBytes - 2);
+				const maxBriefBytes = Math.max(0, promptBytes - emptyContextBytes - 2);
 				if (Buffer.byteLength(activeBrief) > maxBriefBytes) {
 					activeBrief = trimUtf8ToBytes(activeBrief, maxBriefBytes);
 				}
@@ -896,19 +916,19 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 			let fails = turn.earlierTurns.length;
 			while (fails - fits > 1) {
 				const middle = Math.floor((fits + fails) / 2);
-				if (Buffer.byteLength(assemblePrompt(newest(middle), activeBrief)) <= PROMPT_BYTES) fits = middle;
+				if (Buffer.byteLength(assemblePrompt(newest(middle), activeBrief)) <= promptBytes) fits = middle;
 				else fails = middle;
 			}
 			effectivePrompt = assemblePrompt(newest(fits), activeBrief);
 			const previous = turn.earlierTurns.at(-1);
 			for (const limit of fits === 0 && previous ? [2000, 1000, 500, 200] : []) {
 				const shortened = assemblePrompt([shortenedTurn(previous as CloudCodingEarlierTurn, limit)], activeBrief);
-				if (Buffer.byteLength(shortened) <= PROMPT_BYTES) {
+				if (Buffer.byteLength(shortened) <= promptBytes) {
 					effectivePrompt = shortened;
 					break;
 				}
 			}
-			if (Buffer.byteLength(effectivePrompt) > PROMPT_BYTES) throw new Error("CODING_TURN_CONTEXT_TOO_LARGE");
+			if (Buffer.byteLength(effectivePrompt) > promptBytes) throw new Error("CODING_TURN_CONTEXT_TOO_LARGE");
 		}
 		const effectiveContextSha256 = createHash("sha256").update(effectivePrompt).digest("hex");
 		let submitted = false;
@@ -1143,8 +1163,8 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 		const ask: CloudNativeTool = {
 			name: "coding_ask" satisfies CloudRuntimeToolOperation,
 			source: "worker",
-			description: isSurfaceWorkspace
-				? "End the turn ONLY on a genuine hard blocker you cannot resolve or stage as a visual Preview variant. Give the exact question and, when there are natural choices, up to six short options. The session pauses and escalates to the Co-Founder (members are not badged directly on the Surface rail); your next turn continues when steered. Never use coding_ask for taste preferences or a completed report or no-change answer (call coding_finish instead), and never mention internal Qorpera tools, harnesses, or staging mechanics in the question."
+			description: surfaceSession
+				? `End the turn ONLY on a genuine hard blocker you cannot resolve or stage as a visual Preview variant. Give the exact question and, when there are natural choices, options. The session pauses and escalates to the Co-Founder (members are not badged directly on the Surface rail); your next turn continues when steered. Never use coding_ask for taste preferences or a completed report or no-change answer (call coding_finish instead), and never mention internal Qorpera tools, harnesses, or staging mechanics in the question. ${surfaceAskButtonRules("question")}`
 				: "End the turn with a blocker question to the dispatching agent (never directly to a human). Give the exact question and, when there are natural choices, up to six short options. The session pauses until the dispatching agent follows up; your next turn continues from their follow-up. Use it only for genuine blockers or decisions that change scope or behaviour — never for things you can find out in the repository, never to hand off a read-only or no-change report (when HEAD still equals the session's baseSha, use coding_finish with that headSha instead), and never mention internal Qorpera tools, harnesses, or landing mechanics in the question.",
 			inputSchema: {
 				type: "object",
@@ -1152,14 +1172,20 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 					operationKey: { type: "string", pattern: OPERATION_KEY.source },
 					summary: { type: "string", minLength: 1, maxLength: 4000 },
 					question: { type: "string", minLength: 1, maxLength: 1000 },
-					options: { type: "array", items: { type: "string", minLength: 1, maxLength: 120 }, maxItems: 6 },
+					options: surfaceSession
+						? SURFACE_ASK_OPTIONS_SCHEMA
+						: { type: "array", items: { type: "string", minLength: 1, maxLength: 120 }, maxItems: 6 },
 				},
 				required: ["operationKey", "summary", "question"],
 				additionalProperties: false,
 			},
 			parseArguments(value) {
 				const input = codingObject(value, "Invalid coding question");
-				const options = input.options === undefined ? [] : input.options;
+				const options: unknown = surfaceSession
+					? parseSurfaceAskOptions(input.options, "question")
+					: input.options === undefined
+						? []
+						: input.options;
 				if (
 					Object.keys(input).some((key) => !["operationKey", "summary", "question", "options"].includes(key)) ||
 					typeof input.operationKey !== "string" ||
@@ -1376,6 +1402,17 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 					? [
 							createCodingReportProgressTool(surfaceSession.sessionId, {
 								reportProgress: surfaceSession.reportProgress,
+							}),
+						]
+					: []),
+				...(surfaceSession && !surfaceSession.isInternalReconciliation && surfaceSession.configureSurfaceRuntime
+					? [
+							createConfigureSurfaceRuntimeTool({
+								port: { configureSurfaceRuntime: surfaceSession.configureSurfaceRuntime },
+								boundSession: {
+									sessionId: surfaceSession.sessionId,
+									surfaceId: surfaceSession.surfaceId ?? null,
+								},
 							}),
 						]
 					: []),

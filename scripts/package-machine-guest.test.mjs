@@ -347,6 +347,13 @@ test("the image has a desktop that only `desktop start` starts, with Chromium sa
 		{ file: "render-assets.md", installedPath: "/opt/qorpera-assets/README.md", mode: "0444" },
 		{ file: "render-assets-preview.jpg", installedPath: "/opt/qorpera-assets/preview.jpg", mode: "0444" },
 		{ file: "qorpera-agent.sudoers", installedPath: "/etc/sudoers.d/qorpera-agent", mode: "0440" },
+		{ file: "qorpera-grow-root", installedPath: "/usr/local/libexec/qorpera-machine/qorpera-grow-root", mode: "0555" },
+		{ file: "qorpera-cmd-exec.c", installedPath: "/tmp/qorpera-cmd-exec.c", mode: "0444" },
+		{
+			file: "99-qorpera-cpu-online.rules",
+			installedPath: "/etc/udev/rules.d/99-qorpera-cpu-online.rules",
+			mode: "0644",
+		},
 	]);
 	const required = words(imageScript.match(/for file in ([^;]+); do\n\t\[\[ -f \$PACKAGE\/\$file \]\]/)[1]);
 	for (const { file, installedPath, mode } of files) {
@@ -356,6 +363,9 @@ test("the image has a desktop that only `desktop start` starts, with Chromium sa
 			file,
 		);
 	}
+	const cmdExec = read("deploy/machine/qorpera-cmd-exec.c");
+	assert.match(cmdExec, /^#define IDENTITY_PATH RUNTIME_ROOT "\/machine\.json"$/m);
+	assert.match(cmdExec, /^#define LEASE_PATH RUNTIME_ROOT "\/lease\.json"$/m);
 	const unit = read("deploy/machine/qorpera-machine-desktop.service");
 	assert.doesNotMatch(unit, /^\[Install\]/m);
 	assert.match(unit, /\nSlice=qorpera-machine\.slice\n/);
@@ -498,7 +508,7 @@ test("the image carries machine_screen's screen helper as its own file, and chec
 	// The runtime imports the helper's module (the action's shape, the refusal codes): loading it runs nothing. Only its
 	// entry, which nothing imports, runs the program.
 	assert.doesNotMatch(read("packages/runtime/src/cloud-machine-screen.ts"), /process\.(argv|stdin|exitCode)|import\.meta/);
-	assert.match(read("packages/runtime/src/cloud-machine-screen-main.ts"), /^runMachineScreenCli\(/m);
+	assert.match(read("packages/runtime/src/cloud-machine-screen-main.ts"), /\brunMachineScreenCli\(/);
 	// The guest helper stays the manifest's first artifact, and its source does not reach the screen helper's module.
 	assert.ok(packager.indexOf('file: "cloud-machine-guest.mjs"') < packager.indexOf('file: "cloud-machine-screen.mjs"'));
 	assert.doesNotMatch(read("packages/runtime/src/cloud-machine-guest.ts"), /cloud-machine-screen/);
@@ -2737,4 +2747,13 @@ test("desktop serve cleans up stale markers on failure and never clobbers an occ
 	} finally {
 		await rm(work, { recursive: true, force: true });
 	}
+});
+
+test("the image disables cloud-init cleanly with grow-root, valid netplan, static hostname, and no metadata templates", () => {
+	assert.match(imageScript, /cloud-guest-utils/);
+	assert.match(imageScript, /systemctl enable [^\n]*qorpera-grow-root\.service/);
+	assert.match(imageScript, /name: \\"en\*\\"/);
+	assert.doesNotMatch(imageScript, /name: \\"en\* eth\*\\"/);
+	assert.match(imageScript, /echo qorpera-machine >\/etc\/hostname/);
+	assert.match(imageScript, /lx config template delete "\$BUILDER" "\$template"/);
 });

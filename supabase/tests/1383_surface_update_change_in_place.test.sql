@@ -182,7 +182,15 @@ begin
 	)
 	returning id into v_rec_id;
 
-	perform public.qorpera_surface_complete_session_turn(v_f_session, 'ready', 'Draft ready.', null, null, null, v_f_lease);
+	perform public.qorpera_surface_complete_session_turn(
+		v_f_session,
+		'needs_input',
+		'Draft ready.',
+		jsonb_build_object('text', 'Check draft?', 'options', '[]'::jsonb),
+		null,
+		null,
+		v_f_lease
+	);
 
 	begin
 		perform pg_temp.suci_as(v_owner);
@@ -318,7 +326,15 @@ begin
 		'replaceAll replaces full folder_patch manifest while still preserving original live base_files'
 	);
 
-	perform public.qorpera_surface_complete_session_turn(v_f_session, 'ready', 'Updated.', null, null, null, v_f_lease);
+	perform public.qorpera_surface_complete_session_turn(
+		v_f_session,
+		'needs_input',
+		'Updated.',
+		jsonb_build_object('text', 'Any more tweaks?', 'options', '[]'::jsonb),
+		null,
+		null,
+		v_f_lease
+	);
 
 	perform pg_temp.suci_as(v_owner);
 	perform public.qorpera_reply_surface_session(v_f_session, 'Plain follow-up without quote');

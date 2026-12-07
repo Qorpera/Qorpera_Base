@@ -14,6 +14,7 @@ import {
 	runSurfaceSessionTurn,
 	type SurfaceFolderTextReader,
 } from "../src/cloud-surface-session-runner.ts";
+import { SURFACE_SESSION_CLOSING, SURFACE_SESSION_REVIEW } from "../src/cloud-surface-turn-context.ts";
 import { folderWriterFixture } from "./fixtures/folder-writer-fixture.ts";
 import { pngFile, pngHeader, pngRows } from "./fixtures/png-fixture.ts";
 
@@ -1085,6 +1086,12 @@ describe("cloud surface session runner", () => {
 		await deliver("market-notes", "Market Notes", "report", "figure:book");
 		await deliver("inventory", "Inventory", "database", "figure:can");
 
+		for (const instructions of Object.values(seen)) {
+			expect(instructions).toContain(`${SURFACE_SESSION_REVIEW} ${SURFACE_SESSION_CLOSING} Change files in`);
+			expect(instructions).toContain("a single multiple-choice picker in the session");
+			expect(instructions).not.toContain("on or off together");
+		}
+		expect(seen.thetabands).toContain("it is approved with the session, like content");
 		expect(seen.thetabands).toContain(describeSurfaceBlocks());
 		expect(seen.thetabands).toContain(JSON.stringify(starterSurfaceLayout("product")));
 		expect(seen.thetabands).toContain("breakdowns/<slug>/scenes.js");

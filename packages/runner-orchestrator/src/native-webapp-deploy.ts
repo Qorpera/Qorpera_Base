@@ -438,6 +438,7 @@ export async function revokeCompanyDataDirectLogin(options: {
 
 export async function resolveAppRuntimeEnv(options: {
 	readonly baseEnvSpec: Readonly<Record<string, string>>;
+	readonly companyId: string;
 	readonly siteId: string;
 	readonly environmentId: string;
 	readonly deploymentId: string;
@@ -466,6 +467,7 @@ export async function resolveAppRuntimeEnv(options: {
 			executorToken: broker.executorToken,
 			executorOwner: broker.executorOwner,
 			machineIdSha256: broker.machineIdSha256,
+			companyId: options.companyId,
 			siteId: options.siteId,
 			scope: "runtime",
 			targetEnv: options.targetEnv,
@@ -544,6 +546,7 @@ export async function buildAppImageWithScript(
 				PATH: process.env.PATH ?? "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
 				...(input.dockerfile ? { QORPERA_DOCKERFILE: input.dockerfile } : {}),
 				QORPERA_APP_PORT: String(input.port),
+				QORPERA_BUILDAH_CACHE_SCOPE: input.target.companyId,
 			},
 		}),
 	);

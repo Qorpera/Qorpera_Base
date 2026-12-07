@@ -1,4 +1,4 @@
-use crate::postgres_sync::{DbClientSlot, DEFAULT_DB_RECONNECT_BACKOFF};
+use crate::postgres_sync::{connect_postgres_client, DbClientSlot, DEFAULT_DB_RECONNECT_BACKOFF};
 use serde::{Deserialize, Serialize};
 use std::borrow::Borrow;
 use std::collections::hash_map::RandomState;
@@ -338,37 +338,33 @@ impl AppTelemetryTracker {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FlushError {
+    Timeout,
+    Connection(String),
+}
+
+fn should_retry_telemetry_flush(attempt: usize, used_existing_client: bool, err: &FlushError) -> bool {
+    attempt == 0 && used_existing_client && matches!(err, FlushError::Connection(_))
+}
+
 async fn flush_batch_to_postgres(
-    database_url: &str,
-    slot: &DbClientSlot<tokio_postgres::Client>,
+    client: &tokio_postgres::Client,
     batch: &[AppTelemetryBucketPayload],
-) -> Result<i32, String> {
+) -> Result<i32, FlushError> {
     if batch.is_empty() {
         return Ok(0);
     }
-    let payload = serde_json::to_value(batch).map_err(|e| format!("serialize failed: {e}"))?;
-    let client = slot
-        .get_postgres_client(database_url, TELEMETRY_FLUSH_TIMEOUT)
-        .await
-        .ok_or_else(|| "postgres connect failed".to_string())?;
-    let res = tokio::time::timeout(
+    let payload =
+        serde_json::to_value(batch).map_err(|e| FlushError::Connection(format!("serialize failed: {e}")))?;
+    let row = tokio::time::timeout(
         TELEMETRY_FLUSH_TIMEOUT,
         client.query_one("SELECT public.qorpera_ingest_app_telemetry($1::jsonb)", &[&payload]),
     )
-    .await;
-    match res {
-        Ok(Ok(row)) => Ok(row.try_get::<_, i32>(0).unwrap_or(0)),
-        Ok(Err(e)) => {
-            if client.is_closed() {
-                slot.clear_if_same(&client, TELEMETRY_FLUSH_TIMEOUT).await;
-            }
-            Err(format!("postgres ingest failed: {e}"))
-        }
-        Err(_) => {
-            slot.clear_if_same(&client, TELEMETRY_FLUSH_TIMEOUT).await;
-            Err("postgres ingest timed out".to_string())
-        }
-    }
+    .await
+    .map_err(|_| FlushError::Timeout)?
+    .map_err(|e| FlushError::Connection(format!("postgres ingest failed: {e}")))?;
+    Ok(row.try_get::<_, i32>(0).unwrap_or(0))
 }
 
 async fn flush_telemetry_with_slot(
@@ -382,8 +378,47 @@ async fn flush_telemetry_with_slot(
     }
     let mut failed: Vec<AppTelemetryBucketPayload> = Vec::new();
     for chunk in drained.chunks(MAX_FLUSH_BATCH_SIZE) {
-        if let Err(err) = flush_batch_to_postgres(database_url, slot, chunk).await {
-            warn!(error = %err, buckets = chunk.len(), "failed flushing app telemetry batch");
+        let mut flushed = false;
+        for attempt in 0..2 {
+            let mut connected_fresh = false;
+            let client = slot
+                .get_or_connect(
+                    TELEMETRY_FLUSH_TIMEOUT,
+                    |c| !c.is_closed(),
+                    |remaining| {
+                        connected_fresh = true;
+                        async move {
+                            match connect_postgres_client(database_url, remaining).await {
+                                Ok(client) => Some(client),
+                                Err(err) => {
+                                    warn!(error = %err, "postgres client slot connect failed");
+                                    None
+                                }
+                            }
+                        }
+                    },
+                )
+                .await;
+            let Some(client) = client else {
+                break;
+            };
+            let used_existing_client = !connected_fresh;
+            match flush_batch_to_postgres(&client, chunk).await {
+                Ok(_) => {
+                    flushed = true;
+                    break;
+                }
+                Err(err) => {
+                    slot.clear_if_same(&client, TELEMETRY_FLUSH_TIMEOUT).await;
+                    if should_retry_telemetry_flush(attempt, used_existing_client, &err) {
+                        continue;
+                    }
+                    warn!(error = ?err, buckets = chunk.len(), "failed flushing app telemetry batch");
+                    break;
+                }
+            }
+        }
+        if !flushed {
             failed.extend_from_slice(chunk);
         }
     }
@@ -502,5 +537,26 @@ mod tests {
             .unwrap();
         assert_eq!(updated.requests, 2);
         assert_eq!(updated.latency_sum_ms, 40);
+    }
+
+    #[test]
+    fn retry_policy_skips_timeout_and_fresh_client_retries_stale_connection() {
+        assert!(!should_retry_telemetry_flush(0, true, &FlushError::Timeout));
+        assert!(!should_retry_telemetry_flush(0, false, &FlushError::Timeout));
+        assert!(!should_retry_telemetry_flush(
+            0,
+            false,
+            &FlushError::Connection("closed".to_string())
+        ));
+        assert!(should_retry_telemetry_flush(
+            0,
+            true,
+            &FlushError::Connection("broken pipe".to_string())
+        ));
+        assert!(!should_retry_telemetry_flush(
+            1,
+            true,
+            &FlushError::Connection("broken pipe".to_string())
+        ));
     }
 }

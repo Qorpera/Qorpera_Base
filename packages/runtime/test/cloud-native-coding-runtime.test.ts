@@ -46,6 +46,7 @@ import {
 	type CloudRuntimeObservation,
 } from "../src/cloud-runtime-observability.ts";
 import { SITE_NAME_RULE } from "../src/cloud-site-tools.ts";
+import { SURFACE_ASK_OPTIONS_SCHEMA, surfaceAskButtonRules } from "../src/cloud-surface-tools.ts";
 import type { CloudWakeEnvelope } from "../src/cloud-wake-bus.ts";
 import { folderWriterFixture } from "./fixtures/folder-writer-fixture.ts";
 import { nativeToolAuthorityFixture } from "./fixtures/native-tool-authority-fixture.ts";
@@ -1158,6 +1159,152 @@ describe("the coding composition of a native turn", () => {
 		expect(context.earlierTurns[0].submitted.question.startsWith("Keep the raw log?")).toBe(true);
 		expect(context.omittedEarlierTurns).toBe(1);
 	});
+
+	it("gives the session a long member reply whole when the turn's record is only its marked start", async () => {
+		const whole = `${'Ret prisen på forsiden — "linje" æøå.\n'.repeat(280)}END_OF_REPLY`;
+		const recorded = `${whole.slice(0, 1800)}\n[Cut here: this is the start of a message of ${Array.from(whole).length} characters.]`;
+		const composed = async (wholeTurnInput: { recorded: string; whole: string } | null) => {
+			const f = fixture();
+			f.coding.repository = { host: "qorpera", owner: "surfaces", name: "website", baseBranch: "main" };
+			Object.assign(f.coding, { sequence: 2 });
+			const wake = structuredClone(f.turn.wake) as unknown as { payload: { sequence: number } };
+			wake.payload.sequence = 2;
+			f.turnContext.earlierTurns = [
+				{ sequence: 1, input: { from: "dispatch", text: null }, submitted: null, outcome: null },
+			];
+			f.turnContext.input = { from: "member", text: recorded, answers: null };
+			let prompt = "";
+			vi.mocked(runCloudNativeRunToolSession).mockImplementationOnce(async (options) => {
+				prompt = options.prompt ?? "";
+				throw new Error("stop after composing");
+			});
+			await expect(
+				f.runtime.execute(f.request, "/private", f.context.signal, {
+					...f.turn,
+					wake: wake as unknown as CloudWakeEnvelope,
+					surfaceSession: {
+						sessionId: "22222222-2222-4222-8222-222222222222",
+						surfaceSlug: "website",
+						surfaceTitle: "Website",
+						repositoryKey: "surfaces/website",
+						briefMarkdown: "Brief ".repeat(1400),
+						fullPrompt: "Full prompt ".repeat(1400),
+						identityContext: {
+							briefMarkdown: "Identity ".repeat(500),
+							voiceSummary: "Voice ".repeat(400),
+							tokensJson: `{"brand":"${"t".repeat(3000)}"}`,
+						},
+						wholeTurnInput,
+						recordChange: vi.fn(),
+					},
+				}),
+			).rejects.toThrow("stop after composing");
+			const brief = prompt.indexOf("\n\n# Surface Context: Website (website)");
+			return {
+				prompt,
+				brief: prompt.slice(brief),
+				context: JSON.parse(prompt.slice(0, brief)) as { input: { from: string; text: string } },
+			};
+		};
+
+		expect(Array.from(whole).length).toBeGreaterThan(10_000);
+		const cut = await composed(null);
+		expect(cut.context.input.text).toBe(recorded);
+
+		const carried = await composed({ recorded, whole });
+		expect(carried.context.input).toEqual({ from: "member", text: whole, answers: null });
+		expect(carried.prompt).not.toContain("[Cut here:");
+		expect(carried.brief).toBe(cut.brief);
+		expect(Buffer.byteLength(carried.prompt) - Buffer.byteLength(cut.prompt)).toBe(
+			Buffer.byteLength(JSON.stringify(whole)) - Buffer.byteLength(JSON.stringify(recorded)),
+		);
+
+		const other = await composed({ recorded: `${recorded} `, whole });
+		expect(other.context.input.text).toBe(recorded);
+		expect(other.prompt).not.toContain("END_OF_REPLY");
+	});
+
+	it("keeps the brief and the earlier turns as they were when a whole reply joins a full prompt", async () => {
+		const whole = `${"Tilføj en kurv og en kasse, og vis momsen på hver linje. ".repeat(280)}END_OF_REPLY`;
+		const recorded = `${whole.slice(0, 1800)}\n[Cut here: this is the start of a message of ${whole.length} characters.]`;
+		const composed = async (wholeTurnInput: { recorded: string; whole: string } | null) => {
+			const f = fixture();
+			f.coding.repository = { host: "qorpera", owner: "surfaces", name: "website", baseBranch: "main" };
+			Object.assign(f.coding, { sequence: 13 });
+			const wake = structuredClone(f.turn.wake) as unknown as { payload: { sequence: number } };
+			wake.payload.sequence = 13;
+			f.turnContext.earlierTurns = Array.from({ length: 12 }, (_, index) => ({
+				sequence: index + 1,
+				input: {
+					from: index === 0 ? "dispatch" : "member",
+					text: index === 0 ? null : `Reply ${index}: ${"x".repeat(3200)}`,
+				},
+				submitted: {
+					kind: "finish",
+					summary: `Turn ${index + 1} summary ${"y".repeat(3200)}`,
+					question: null,
+					options: [],
+					headSha: "a".repeat(40),
+				},
+				outcome: {
+					state: "succeeded",
+					summary: `Outcome ${index + 1} ${"z".repeat(1200)}`,
+					reason: null,
+					needs: null,
+					options: [],
+					pullRequest: null,
+				},
+			}));
+			f.turnContext.input = { from: "member", text: recorded, answers: null };
+			let prompt = "";
+			vi.mocked(runCloudNativeRunToolSession).mockImplementationOnce(async (options) => {
+				prompt = options.prompt ?? "";
+				throw new Error("stop after composing");
+			});
+			await expect(
+				f.runtime.execute(f.request, "/private", f.context.signal, {
+					...f.turn,
+					wake: wake as unknown as CloudWakeEnvelope,
+					surfaceSession: {
+						sessionId: "22222222-2222-4222-8222-222222222222",
+						surfaceSlug: "website",
+						surfaceTitle: "Website",
+						repositoryKey: "surfaces/website",
+						briefMarkdown: "Brief ".repeat(1400),
+						fullPrompt: "Full prompt ".repeat(1400),
+						wholeTurnInput,
+						recordChange: vi.fn(),
+					},
+				}),
+			).rejects.toThrow("stop after composing");
+			const brief = prompt.indexOf("\n\n# Surface Context: Website (website)");
+			return {
+				prompt,
+				brief: prompt.slice(brief),
+				context: JSON.parse(prompt.slice(0, brief)) as {
+					input: { text: string };
+					earlierTurns: { sequence: number }[];
+					omittedEarlierTurns: number;
+				},
+			};
+		};
+
+		const cut = await composed(null);
+		const carried = await composed({ recorded, whole });
+		expect(Buffer.byteLength(cut.prompt)).toBeLessThanOrEqual(64 * 1024);
+		expect(cut.context.omittedEarlierTurns).toBeGreaterThan(0);
+		expect(carried.context.input.text).toBe(whole);
+		expect(carried.context.earlierTurns.map((turn) => turn.sequence)).toEqual(
+			cut.context.earlierTurns.map((turn) => turn.sequence),
+		);
+		expect(carried.context.omittedEarlierTurns).toBe(cut.context.omittedEarlierTurns);
+		expect(carried.brief).toBe(cut.brief);
+		expect(Buffer.byteLength(carried.prompt)).toBe(
+			Buffer.byteLength(cut.prompt) +
+				Buffer.byteLength(JSON.stringify(whole)) -
+				Buffer.byteLength(JSON.stringify(recorded)),
+		);
+	});
 	it("forwards verified coding screenshot images through the tool boundary and context view, and refuses forged image provenance", async () => {
 		const f = fixture();
 		const png = pngFile(pngHeader(2, 1, 8, 2), pngRows([[255, 0, 0, 0, 0, 255]]));
@@ -1873,6 +2020,35 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 					run,
 				);
 				offered = adapters.tools.map((tool) => tool.name);
+				const askTool = adapters.tools.find((tool) => tool.name === "coding_ask")!;
+				expect(askTool.description).toBe(
+					`End the turn ONLY on a genuine hard blocker you cannot resolve or stage as a visual Preview variant. Give the exact question and, when there are natural choices, options. The session pauses and escalates to the Co-Founder (members are not badged directly on the Surface rail); your next turn continues when steered. Never use coding_ask for taste preferences or a completed report or no-change answer (call coding_finish instead), and never mention internal Qorpera tools, harnesses, or staging mechanics in the question. ${surfaceAskButtonRules("question")}`,
+				);
+				expect(askTool.description).not.toContain("never directly to a human");
+				expect(askTool.description).not.toContain("up to six short options");
+				expect(Buffer.byteLength(askTool.description)).toBeLessThanOrEqual(4096);
+				expect((askTool.inputSchema as { properties: { options: unknown } }).properties.options).toEqual(
+					SURFACE_ASK_OPTIONS_SCHEMA,
+				);
+				const asked = {
+					operationKey: "surf-ask-price",
+					summary: "Blocked on the launch price.",
+					question: "Which launch price? A: 1,995 kr, sells faster. B: 2,995 kr, pays for the device sooner.",
+				};
+				expect(askTool.parseArguments({ ...asked, options: [" A: 1,995 kr ", "B: 2,995 kr"] })).toEqual({
+					...asked,
+					options: ["A: 1,995 kr", "B: 2,995 kr"],
+				});
+				expect(askTool.parseArguments(asked)).toEqual({ ...asked, options: [] });
+				expect(() =>
+					askTool.parseArguments({
+						...asked,
+						options: ["Sell the first hundred at 1,995 kr and raise the price after the reviews"],
+					}),
+				).toThrow(CloudToolArgumentRefusal);
+				expect(() => askTool.parseArguments({ ...asked, options: ["A", "B", "C", "D", "E"] })).toThrow(
+					"options must be an array of at most 4 strings, each the words on one button: name the choices A, B, C in question and offer fewer",
+				);
 				const boundary = new CloudNativeToolBoundary({
 					companyId: f.authority.identity.companyId,
 					runId: f.authority.identity.runId,
@@ -2071,6 +2247,19 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 						.description,
 				).toContain("Equals the session's baseSha when no commits exist beyond the session base.");
 				expect(ask.description).toContain("never to hand off a read-only or no-change report");
+				expect(ask.description).toContain(
+					"End the turn with a blocker question to the dispatching agent (never directly to a human). Give the exact question and, when there are natural choices, up to six short options.",
+				);
+				expect(ask.description).not.toContain("as buttons side by side");
+				const sixLong = Array.from({ length: 6 }, () => "x".repeat(120));
+				expect(
+					ask.parseArguments({
+						operationKey: "ask-long",
+						summary: "Blocked.",
+						question: "Which one?",
+						options: sixLong,
+					}),
+				).toMatchObject({ options: sixLong });
 				expect(ask.description).toContain("never mention internal Qorpera tools, harnesses, or landing mechanics");
 				const correction = await options.turnCorrection?.(options.signal);
 				expect(correction).toContain(
@@ -2668,6 +2857,9 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 			expect(note).not.toContain("coding_run_command");
 		}
 		expect(CLAUDE_SURFACE_CODING_SYSTEM_NOTE).toContain("mcp__qorpera__coding_record_change");
+		expect(CLAUDE_SURFACE_CODING_SYSTEM_NOTE).toContain("approve or discard that session as a whole");
+		expect(CLAUDE_SURFACE_CODING_SYSTEM_NOTE).toContain("say in your closing summary what it did as a whole");
+		expect(CLAUDE_SURFACE_CODING_SYSTEM_NOTE).not.toMatch(/toggl/i);
 
 		const twentyKib = `OPENING_STUDIO_CONTEXT\n${"a".repeat(20_000)}\nEvery turn MUST end with mcp__qorpera__coding_finish.`;
 		expect(boundClaudeSystemNote(twentyKib, 65_536)).toBe(twentyKib);

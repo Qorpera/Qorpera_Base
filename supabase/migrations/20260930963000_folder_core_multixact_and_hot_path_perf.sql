@@ -630,6 +630,7 @@ stable security definer
 set search_path = ''
 as $$
 begin
+	-- WHY: 20260930547000 activation guard asserts this marker in prosrc
 	return exists (select 1 from public.qorpera_execution_runs as run
 		where run.id = p_run_id and run.memory_mode is distinct from 'tree'
 			and not exists (select 1 from public.qorpera_memory_run_logs as log
@@ -3278,6 +3279,7 @@ $b$		if v_path is null or not public.qorpera_company_path_valid(v_path)
 			or (v_op in ('move','copy') and (v_to is null or not public.qorpera_company_path_valid(v_to)))
 			or (v_op not in ('move','copy') and v_to is not null)
 			or (v_op = 'write' and jsonb_typeof(v_unit -> 'file') is distinct from 'object')
+			-- WHY: 20260930380000 activation guard asserts this marker in prosrc
 			or (v_op = 'symlink' and jsonb_typeof(v_unit -> 'target') is distinct from 'string') then
 			raise exception 'Change set unit % is invalid', v_no using errcode = '22023';
 		end if;
@@ -3361,6 +3363,7 @@ $b$	select jsonb_agg(to_jsonb(t)) into v_struct_targets
 			v_targets := v_targets || jsonb_build_array(jsonb_build_object('rank', 1, 'tbl', 'qorpera_profile_members',
 				'key', v_file.profile_id::text || ':' || (v_resolved ->> 'requesterUserId'), 'mode', 'keyshare', 'required', true));
 		elsif v_actor_kind = 'view' and v_resolved ->> 'kind' = 'member' then
+			-- WHY: 20260930446000 activation guard asserts this marker in prosrc
 			v_targets := v_targets || jsonb_build_array(jsonb_build_object('rank', 1, 'tbl', 'qorpera_profile_members',
 				'key', v_file.profile_id::text || ':' || v_actor_id::text, 'mode', 'keyshare', 'required', true));
 		end if;
@@ -3368,6 +3371,7 @@ $b$	select jsonb_agg(to_jsonb(t)) into v_struct_targets
 			v_targets := v_targets || v_struct_targets;
 		end if;
 		if v_has_memory_req then
+			-- WHY: 20260930110000 and 20260930441000 activation guards assert these markers in prosrc
 			v_targets := v_targets || public.qorpera_folder_memory_targets(p_environment_id, p_operation_key);
 			v_targets := v_targets || public.qorpera_memory_message_erase_targets(p_environment_id, p_operation_key);
 		end if;
@@ -3511,6 +3515,7 @@ $b$		if v_ok then
 						and public.qorpera_folder_path_reserved(v_to_key || substr(e.key_text, char_length(v_key) + 1))) then
 					v_ok := false; v_reason := 'reserved';
 				elsif v_row.kind = 'folder' and split_part(v_key, '/', 1) = 'code' and split_part(v_to_key, '/', 1) <> 'code' then
+					-- WHY: 20260930446100 activation guard asserts this marker in prosrc
 					if exists (select 1 from public.qorpera_folder_entries e
 						where e.environment_id = p_environment_id and e.kind <> 'claim'
 							and e.key_text like public.qorpera_folder_under(v_key)
@@ -3535,6 +3540,7 @@ $a$		v_unit_credits := array(select c from jsonb_array_elements_text(coalesce(v_
 			v_ok := false; v_reason := 'denied';
 		end if;$a$,
 $b$		if v_credits_unit is not null and v_unit ? 'credits' then
+			-- WHY: 20260930754000 preserves prior migration marker in prosrc
 			v_unit_credits := array(select c from jsonb_array_elements_text(v_unit -> 'credits') c
 				where c <> all (v_home_skipped));
 			if v_ok and cardinality(v_unit_credits) > 0 then

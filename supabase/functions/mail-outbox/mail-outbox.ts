@@ -691,16 +691,25 @@ export async function handleMailOutbox(request: Request, outbox: MailOutbox): Pr
 		return jsonResponse({ error: "The mail claim failed" }, 503);
 	}
 	let rejected = 0;
-	for (const job of claim.rejected) {
-		try {
-			await store.fail(job.mailId, job.leaseId, job.message, false);
-			rejected += 1;
-		} catch (error) {
-			console.error("mail-outbox: failed rejecting unreadable mail", {
-				mailId: job.mailId,
-				error: error instanceof Error ? error.name : typeof error,
-			});
-		}
+	if (claim.rejected.length > 0) {
+		let nextRejected = 0;
+		const workers = Math.min(8, claim.rejected.length);
+		await Promise.all(
+			Array.from({ length: workers }, async () => {
+				while (nextRejected < claim.rejected.length) {
+					const job = claim.rejected[nextRejected++]!;
+					try {
+						await store.fail(job.mailId, job.leaseId, job.message, false);
+						rejected += 1;
+					} catch (error) {
+						console.error("mail-outbox: failed rejecting unreadable mail", {
+							mailId: job.mailId,
+							error: error instanceof Error ? error.name : typeof error,
+						});
+					}
+				}
+			}),
+		);
 	}
 	const pace = outbox.pace ?? PACE_MS;
 	const sleep = outbox.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
@@ -769,7 +778,7 @@ export async function handleMailOutbox(request: Request, outbox: MailOutbox): Pr
 							const results = new Array<string[]>(job.attachments.length);
 							let nextAttachment = 0;
 							let firstError: unknown;
-							const workers = Math.min(4, job.attachments.length);
+							const workers = Math.min(8, job.attachments.length);
 							await Promise.all(
 								Array.from({ length: workers }, async () => {
 									while (firstError === undefined && !jobAbort.signal.aborted) {
@@ -927,16 +936,19 @@ export async function handleMailOutbox(request: Request, outbox: MailOutbox): Pr
 			}),
 		);
 		if (budgetExceeded && nextJob < jobs.length && store.releaseUnsubscribe) {
-			for (const remainingJob of jobs.slice(nextJob)) {
-				try {
-					await store.releaseUnsubscribe(remainingJob.unsubscribeId, remainingJob.leaseId);
-				} catch (releaseError) {
-					console.error("mail-outbox: failed releasing unsubscribe lease", {
-						unsubscribeId: remainingJob.unsubscribeId,
-						error: releaseError instanceof Error ? releaseError.name : typeof releaseError,
-					});
-				}
-			}
+			const releaseUnsubscribe = store.releaseUnsubscribe;
+			await Promise.all(
+				jobs.slice(nextJob).map(async (remainingJob) => {
+					try {
+						await releaseUnsubscribe(remainingJob.unsubscribeId, remainingJob.leaseId);
+					} catch (releaseError) {
+						console.error("mail-outbox: failed releasing unsubscribe lease", {
+							unsubscribeId: remainingJob.unsubscribeId,
+							error: releaseError instanceof Error ? releaseError.name : typeof releaseError,
+						});
+					}
+				}),
+			);
 		}
 	}
 	return jsonResponse(counts);

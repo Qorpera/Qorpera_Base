@@ -51,6 +51,7 @@ import { prepareFacts } from "./surface-blocks/facts.ts";
 import { StudioFullscreen } from "./surface-blocks/fullscreen.ts";
 import { prepareHypotheses } from "./surface-blocks/hypotheses.ts";
 import { prepareLandscape } from "./surface-blocks/landscape.ts";
+import { SurfaceLibraries } from "./surface-blocks/library.ts";
 import { SurfaceAsks, type SurfaceLiveHosts } from "./surface-blocks/live.ts";
 import { moduleFolder, prepareModule } from "./surface-blocks/module.ts";
 import { preparePalette } from "./surface-blocks/palette.ts";
@@ -59,9 +60,11 @@ import { preparePlays } from "./surface-blocks/plays.ts";
 import { reportFiles, SurfaceReports } from "./surface-blocks/report.ts";
 import { prepareSpecList, prepareTable } from "./surface-blocks/specs.ts";
 import { hasStageModel, type LegacyStudioModel, SurfaceStages } from "./surface-blocks/stage.ts";
+import { SurfaceTalks } from "./surface-blocks/talks.ts";
 import { prepareTitle } from "./surface-blocks/title.ts";
 import { prepareTypeSpecimen } from "./surface-blocks/type-specimen.ts";
 import { prepareUnknown } from "./surface-blocks/unknown.ts";
+import { SurfaceWhys } from "./surface-blocks/why.ts";
 import type { StudioBinaryReader } from "./surface-studio-stage.ts";
 
 export interface SurfaceLayoutOptions {
@@ -74,6 +77,7 @@ export interface SurfaceLayoutOptions {
 	readonly timeSlice?: boolean;
 	readonly askSurface?: (prompt: string, title?: string) => Promise<void>;
 	readonly live?: SurfaceLiveHosts;
+	readonly reveal?: (path: string) => void;
 }
 
 export interface SurfaceLayoutInput {
@@ -142,6 +146,8 @@ function claimedFiles(
 	ctx: SurfaceBlockContext,
 	layoutPath: string,
 	apart: readonly string[],
+	libraries: SurfaceLibraries,
+	talks: SurfaceTalks,
 ): Set<string> {
 	const claimed = new Set([layoutPath]);
 	const tourPath = ctx.companyPath(STUDIO_TOUR_PATH);
@@ -162,6 +168,13 @@ function claimedFiles(
 		}
 		if (block.type === "explainer") {
 			for (const path of explainerClaimedPaths(block, ctx)) claimed.add(path);
+			continue;
+		}
+		if (block.type === "library") {
+			for (const path of libraries.claimed(block, ctx, apart)) claimed.add(path);
+		}
+		if (block.type === "talks") {
+			for (const path of talks.claimed(block, ctx)) claimed.add(path);
 			continue;
 		}
 		if (block.type === "module") {
@@ -247,6 +260,9 @@ export class SurfaceLayoutView {
 	readonly #fullscreen: StudioFullscreen;
 	readonly #stages: SurfaceStages;
 	readonly #reports: SurfaceReports;
+	readonly #libraries: SurfaceLibraries;
+	readonly #talks: SurfaceTalks;
+	readonly #whys: SurfaceWhys;
 	readonly #explainers: SurfaceExplainers;
 	readonly #pictures: SurfacePictures;
 	readonly #pdfs: SurfacePdfViewer;
@@ -259,6 +275,7 @@ export class SurfaceLayoutView {
 	#postTabs: readonly {
 		readonly id: string;
 		readonly posts: PathTest;
+		readonly library: PathTest;
 		readonly modules: PathTest;
 		readonly files: PathTest;
 	}[] = [];
@@ -274,6 +291,24 @@ export class SurfaceLayoutView {
 		this.#pdfs = new SurfacePdfViewer(read, options.signal);
 		this.#explainers = new SurfaceExplainers(read, options.signal, this.#fullscreen);
 		this.#asks = new SurfaceAsks(options.live ?? {}, options.signal);
+		this.#libraries = new SurfaceLibraries({
+			store: options.store,
+			pictures: this.#pictures,
+			signal: options.signal,
+		});
+		this.#talks = new SurfaceTalks({
+			companyName: options.store.companyName,
+			pictures: this.#pictures,
+			read,
+			signal: options.signal,
+			post: (path, ctx) => this.#libraries.post(path, ctx),
+			openPost: (path) => options.reveal?.(path),
+		});
+		this.#whys = new SurfaceWhys({
+			post: (path, ctx) => this.#libraries.whyPost(path, ctx),
+			openPost: options.reveal,
+			signal: options.signal,
+		});
 		this.#reports = new SurfaceReports({
 			store: options.store,
 			surface: options.surface,
@@ -306,6 +341,7 @@ export class SurfaceLayoutView {
 		const own = read && "layout" in read ? read.layout : undefined;
 		const layout: SurfaceLayoutRead = own ?? starterSurfaceLayout(input.starter);
 		const asked = new Set<string>();
+		this.#whys.begin(input.tab);
 		const ctx = createBlockContext({
 			surface: input.surface,
 			files: input.files,
@@ -329,11 +365,14 @@ export class SurfaceLayoutView {
 		this.#swatches = new Map();
 		const stageKeys = new Set<string>();
 		this.#apart = moduleFolders(layout, ctx);
-		const claimed = claimedFiles(layout, ctx, layoutPath, this.#apart);
+		const claimed = claimedFiles(layout, ctx, layoutPath, this.#apart, this.#libraries, this.#talks);
 		this.#postTabs = layout.tabs.map((tab) => {
 			const blocks = tab.blocks.flatMap((node) => (node.type === "row" ? node.blocks : [node]));
 			const posts = blocks.flatMap((block) =>
 				block.type === "report" ? [reportFiles(block, ctx, this.#apart).include] : [],
+			);
+			const libraries = blocks.flatMap((block) =>
+				block.type === "library" ? [this.#libraries.holds(block, ctx, this.#apart)] : [],
 			);
 			const files = blocks.flatMap((block) => (block.type === "artifacts" ? [artifactsHold(block, ctx)] : []));
 			const folders = blocks.flatMap((block) => {
@@ -343,6 +382,7 @@ export class SurfaceLayoutView {
 			return {
 				id: tab.id,
 				posts: (path: string) => posts.some((include) => include(path)),
+				library: (path: string) => libraries.some((holds) => holds(path)),
 				modules: (path: string) => folders.some((folder) => path.startsWith(`${folder}/`)),
 				files: (path: string) => !claimed.has(path) && files.some((hold) => hold(path)),
 			};
@@ -364,18 +404,34 @@ export class SurfaceLayoutView {
 		this.#stages.keep(layoutStageKeys);
 		this.#stages.pauseExcept(stageKeys);
 		this.#asks.keep(asked);
+		const placed = new Set(
+			layout.tabs.flatMap((tab) =>
+				tab.blocks.flatMap((node, index) =>
+					node.type === "row"
+						? node.blocks.map((block, slot) => nodeKey(block, `${tab.id}/${index}.${slot}`))
+						: [nodeKey(node, `${tab.id}/${index}`)],
+				),
+			),
+		);
+		this.#libraries.keep(placed);
+		this.#talks.keep(placed);
 		const activeExplainers = new Set<string>();
+		const activeTalks = new Set<string>();
 		currentTab.blocks.forEach((node, index) => {
 			if (node.type === "row") {
 				node.blocks.forEach((block, slot) => {
 					if (block.type === "explainer")
 						activeExplainers.add(nodeKey(block, `${currentTab.id}/${index}.${slot}`));
+					if (block.type === "talks") activeTalks.add(nodeKey(block, `${currentTab.id}/${index}.${slot}`));
 				});
 			} else if (node.type === "explainer") {
 				activeExplainers.add(nodeKey(node, `${currentTab.id}/${index}`));
+			} else if (node.type === "talks") {
+				activeTalks.add(nodeKey(node, `${currentTab.id}/${index}`));
 			}
 		});
 		this.#explainers.keep(activeExplainers);
+		this.#talks.shown(activeTalks);
 		const currentFilled = currentNodes.some(nodeFilled);
 		const tabBar =
 			layout.tabs.length > 1
@@ -400,7 +456,19 @@ export class SurfaceLayoutView {
 						}),
 					)
 				: null;
-		return { tab: currentTab.id, tabBar, tasks: this.#tasks(currentNodes) };
+		const tasks = this.#tasks(currentNodes);
+		const last = tasks.at(-1);
+		if (last)
+			tasks[tasks.length - 1] = {
+				...last,
+				build: () => {
+					const el = last.build();
+					this.#whys.built();
+					return el;
+				},
+			};
+		else this.#whys.built();
+		return { tab: currentTab.id, tabBar, tasks };
 	}
 
 	#isTabFilled(
@@ -469,6 +537,10 @@ export class SurfaceLayoutView {
 				const { include } = reportFiles(block, ctx, this.#apart);
 				return Object.keys(ctx.files).some(include) || Object.keys(ctx.binaries).some(include);
 			}
+			case "library":
+				return Object.keys(ctx.files).some(this.#libraries.holds(block, ctx, this.#apart));
+			case "talks":
+				return this.#talks.claimed(block, ctx).length > 0;
 			case "explainer":
 				return explainerHasItems(block, ctx);
 			case "artifacts":
@@ -583,6 +655,10 @@ export class SurfaceLayoutView {
 
 	#prepareBlockInner(block: SurfaceReadBlock, key: string, scope: TabScope, alone: boolean): SurfaceBlockPrepared {
 		const { ctx } = scope;
+		const figures: SurfaceBlockContext = {
+			...ctx,
+			why: (pointer, at) => this.#whys.pill(pointer, `${key}:${at}`, ctx),
+		};
 		switch (block.type) {
 			case "stage_3d": {
 				const rowKey = block.id ? scope.tinting.get(block.id) : undefined;
@@ -610,15 +686,19 @@ export class SurfaceLayoutView {
 			case "type_specimen":
 				return prepareTypeSpecimen(block, ctx);
 			case "facts":
-				return prepareFacts(block, ctx);
+				return prepareFacts(block, figures);
 			case "spec_list":
-				return prepareSpecList(block, ctx);
+				return prepareSpecList(block, figures);
 			case "table":
-				return prepareTable(block, ctx, this.#fullscreen);
+				return prepareTable(block, figures, this.#fullscreen);
 			case "cards":
-				return prepareCards(block, ctx);
+				return prepareCards(block, figures);
 			case "report":
 				return this.#reports.prepare(block, ctx, this.#apart, alone);
+			case "library":
+				return this.#libraries.prepare(key, block, ctx, this.#apart, alone);
+			case "talks":
+				return this.#talks.prepare(key, block, ctx, alone);
 			case "explainer":
 				return this.#explainers.prepare(key, block, ctx, alone);
 			case "artifacts":
@@ -634,18 +714,18 @@ export class SurfaceLayoutView {
 			case "module":
 				return prepareModule(block, ctx, scope.input.htmlPages, this.#fullscreen, { alone });
 			case "plays":
-				return preparePlays(block, ctx);
+				return preparePlays(block, figures);
 			case "economics":
-				return prepareEconomics(block, ctx, {
+				return prepareEconomics(block, figures, {
 					get: () => this.#economics.get(key),
 					set: (pick) => this.#economics.set(key, pick),
 				});
 			case "hypotheses":
-				return prepareHypotheses(block, ctx);
+				return prepareHypotheses(block, figures);
 			case "landscape":
-				return prepareLandscape(block, ctx);
+				return prepareLandscape(block, figures);
 			case "chart":
-				return prepareChart(block, ctx, this.#fullscreen);
+				return prepareChart(block, figures, this.#fullscreen);
 			default:
 				return prepareUnknown();
 		}
@@ -686,13 +766,17 @@ export class SurfaceLayoutView {
 		return tasks;
 	}
 
-	placeOf(path: string): { readonly tab: string; readonly in: "posts" | "module" | "files" } | undefined {
-		const posts = this.#postTabs.find((tab) => tab.posts(path));
-		if (posts) return { tab: posts.id, in: "posts" };
+	placeOf(path: string): { readonly tab: string; readonly in: "posts" | "library" | "module" | "files" } | undefined {
+		const posts = this.#postTabs.find((tab) => tab.posts(path) || tab.library(path));
+		if (posts) return { tab: posts.id, in: posts.library(path) ? "library" : "posts" };
 		const module = this.#postTabs.find((tab) => tab.modules(path));
 		if (module) return { tab: module.id, in: "module" };
 		const files = this.#postTabs.find((tab) => tab.files(path));
 		return files ? { tab: files.id, in: "files" } : undefined;
+	}
+
+	showPost(path: string): void {
+		this.#libraries.open(path);
 	}
 
 	click(target: HTMLElement, root: HTMLElement): boolean {
@@ -739,6 +823,9 @@ export class SurfaceLayoutView {
 		this.#asks.deactivate();
 		this.#stages.deactivate();
 		this.#reports.deactivate();
+		this.#libraries.deactivate();
+		this.#talks.deactivate();
+		this.#whys.deactivate();
 		this.#explainers.deactivate();
 	}
 
@@ -747,6 +834,9 @@ export class SurfaceLayoutView {
 		this.#fullscreen.close(false);
 		this.#stages.deactivate();
 		this.#reports.dispose();
+		this.#libraries.deactivate();
+		this.#talks.deactivate();
+		this.#whys.deactivate();
 		this.#explainers.dispose();
 		this.#pdfs.dispose();
 		this.#asks.dispose();

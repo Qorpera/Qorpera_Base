@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import {
+	compareSurfaceLibraryPosts,
 	IDENTITY_TOKENS_CSS_PATH,
 	isSurfaceAskSource,
 	isUuid,
@@ -10,9 +11,15 @@ import {
 	parseStrategyLandscapeDocument,
 	parseStrategyPlaysDocument,
 	parseSurfaceChartDocument,
+	parseSurfaceReportEvidence,
 	readSurfaceLayout,
+	readSurfaceLibrary,
+	readSurfaceTalk,
 	resolveSurfaceSource,
 	SURFACE_LAYOUT_PATH,
+	SURFACE_REPORT_GONE_LOOKS,
+	SURFACE_REPORT_LOOK_AGAIN_DAYS,
+	SURFACE_TALK_FILE,
 	type SurfaceAskSource,
 	type SurfaceAskUse,
 	type SurfaceChartDocument,
@@ -27,6 +34,11 @@ import {
 	surfaceCompanyPath,
 	surfaceGlobMatches,
 	surfaceLegacyModelKey,
+	surfaceLibraryThemeKey,
+	surfaceReportReadAgainDue,
+	surfaceReportStanding,
+	surfaceTalkSeconds,
+	surfaceWhyPointers,
 } from "@qorpera/contracts";
 import { decodeInspectImageOutput } from "./cloud-coding-image-inspect.ts";
 import { FolderImageRefusal, type FolderImageView, folderImageView, oneImageAtATime } from "./cloud-folder-images.ts";
@@ -1669,6 +1681,105 @@ function renderBlockHtml(
 				.join("");
 			return wrap(title, `<div class="pv-grid">${items}</div>`, true);
 		}
+		case "library": {
+			const title = block.heading ?? "Research";
+			const rootPrefix = snapshot.folderRoot ? `${snapshot.folderRoot}/` : "";
+			const read = reader.readSource(block.from);
+			const library = readSurfaceLibrary(read.found ? read.value : undefined);
+			const posts = Object.keys(snapshot.files)
+				.filter(
+					(p) =>
+						p.startsWith(rootPrefix) &&
+						/\.report\.json$/i.test(p) &&
+						surfaceGlobMatches(block.match, block.match.startsWith("/") ? `/${p}` : p.slice(rootPrefix.length)),
+				)
+				.flatMap((path) => {
+					let parsed: unknown;
+					try {
+						parsed = JSON.parse(snapshot.files[path] ?? "");
+					} catch {
+						return [];
+					}
+					if (!isPlainRecord(parsed)) return [];
+					const headline =
+						typeof parsed.headline === "string" && parsed.headline
+							? parsed.headline
+							: typeof parsed.title === "string"
+								? parsed.title
+								: "";
+					if (!headline) return [];
+					let theme = "";
+					try {
+						theme = parseSurfaceReportEvidence(parsed, { path }).theme ?? "";
+					} catch {}
+					return [{ path, headline, theme, date: typeof parsed.date === "string" ? parsed.date : "" }];
+				})
+				.sort(compareSurfaceLibraryPosts)
+				.reverse();
+			const themes = new Map(library.themes.map((theme) => [surfaceLibraryThemeKey(theme.name), theme.name]));
+			for (const post of posts)
+				if (post.theme && !themes.has(surfaceLibraryThemeKey(post.theme)))
+					themes.set(surfaceLibraryThemeKey(post.theme), post.theme);
+			if (posts.length === 0 && themes.size === 0)
+				return wrap(title, `<div class="pv-empty">No research posts staged yet</div>`, false);
+			const pills = [...themes]
+				.map(([key, name]) => {
+					const count = posts.filter((post) => surfaceLibraryThemeKey(post.theme) === key).length;
+					return `<span class="pv-pill">${escapeHtml(name)} · ${count === 0 ? "no post yet" : count === 1 ? "1 post" : `${count} posts`}</span>`;
+				})
+				.join("");
+			const cards = posts
+				.slice(0, 12)
+				.map(
+					(post) =>
+						`<article class="pv-card"><strong>${escapeHtml(post.headline)}</strong>${post.theme ? `<p>${escapeHtml(post.theme)}</p>` : ""}</article>`,
+				)
+				.join("");
+			return wrap(
+				title,
+				`${library.line ? `<p class="pv-sub">${escapeHtml(library.line)}</p>` : ""}<div class="pv-pills">${pills}</div><div class="pv-grid">${cards}</div>`,
+				posts.length > 0,
+			);
+		}
+		case "talks": {
+			const title = block.heading ?? "Talks";
+			const rootPrefix = snapshot.folderRoot ? `${snapshot.folderRoot}/` : "";
+			const cards = Object.keys(snapshot.files)
+				.filter(
+					(p) =>
+						p.startsWith(rootPrefix) &&
+						surfaceGlobMatches(block.match, block.match.startsWith("/") ? `/${p}` : p.slice(rootPrefix.length)),
+				)
+				.sort()
+				.flatMap((path) => {
+					let parsed: unknown;
+					try {
+						parsed = JSON.parse(snapshot.files[path] ?? "");
+					} catch {
+						return [];
+					}
+					const read = readSurfaceTalk(parsed);
+					if (!read.talk) {
+						warnings.push(
+							`Talk ${path.slice(rootPrefix.length)} does not read and is not shown: ${read.problems[0]}`,
+						);
+						return [];
+					}
+					const talk = read.talk;
+					const pictures = talk.chapters.reduce((sum, chapter) => sum + chapter.pictures.length, 0);
+					const state =
+						talk.state === "made"
+							? `${Math.max(1, Math.round(surfaceTalkSeconds(talk) / 60))} min · ${talk.chapters.length} chapters · ${pictures} pictures`
+							: talk.state === "points"
+								? `${talk.points.length} points for the founder's yes`
+								: `waits for the founder's words · ${talk.asks.length} questions`;
+					return [
+						`<article class="pv-card"><strong>${escapeHtml(talk.title)}</strong><p>${escapeHtml(state)}</p></article>`,
+					];
+				});
+			if (cards.length === 0) return wrap(title, `<div class="pv-empty">No talks staged yet</div>`, false);
+			return wrap(title, `<div class="pv-grid">${cards.join("")}</div>`, true);
+		}
 		case "explainer": {
 			const title = block.heading ?? "Explainer";
 			const rootPrefix = snapshot.folderRoot ? `${snapshot.folderRoot}/` : "";
@@ -1836,6 +1947,7 @@ interface ResolvedPreviewTab {
 	readonly read: ReturnType<typeof readSurfaceLayout> | undefined;
 	readonly tabs: readonly { readonly id: string; readonly title: string }[];
 	readonly activeTab: SurfaceTab<SurfaceReadNode>;
+	readonly layout: SurfaceLayoutRead;
 }
 
 function previewTab(snapshot: StudioInspectSnapshot, tabId: string | undefined): ResolvedPreviewTab {
@@ -1855,7 +1967,144 @@ function previewTab(snapshot: StudioInspectSnapshot, tabId: string | undefined):
 	} else {
 		activeTab = layout.tabs[0]!;
 	}
-	return { read, tabs, activeTab };
+	return { read, tabs, activeTab, layout };
+}
+
+const WHY_REPORT_FILE = /\.report\.json$/i;
+const WHY_JSON_FILE = /\.json$/i;
+
+export function studioWhyWarnings(snapshot: StudioInspectSnapshot, layout: SurfaceLayoutRead): string[] {
+	const root = snapshot.folderRoot ? `${snapshot.folderRoot}/` : "";
+	const posts = new Map<string, { readonly research: boolean; readonly changes: number }>();
+	const named = new Map<string, string>();
+	const warnings: string[] = [];
+	for (const [path, text] of Object.entries(snapshot.files)) {
+		if (!path.startsWith(root) || !WHY_JSON_FILE.test(path)) continue;
+		let value: unknown;
+		try {
+			value = JSON.parse(text);
+		} catch {
+			continue;
+		}
+		const file = path.slice(root.length);
+		if (WHY_REPORT_FILE.test(file) && isPlainRecord(value))
+			posts.set(file, {
+				research: typeof value.question === "string" && value.question.trim() !== "",
+				changes: Array.isArray(value.changes) ? value.changes.length : 0,
+			});
+		try {
+			for (const pointer of surfaceWhyPointers(value)) if (!named.has(pointer.post)) named.set(pointer.post, file);
+		} catch (error) {
+			warnings.push(
+				`${file}: ${error instanceof Error ? error.message : "a why does not read"}; no Why shows for it.`,
+			);
+		}
+	}
+	const blocks = layout.tabs.flatMap((tab) =>
+		tab.blocks.flatMap((node) => (node.type === "row" ? node.blocks : [node])),
+	);
+	const libraries = blocks.flatMap((block) => (block.type === "library" ? [block.match] : []));
+	const apart = blocks.flatMap((block) => (block.type === "module" ? [`${block.from}/`] : []));
+	const held = (post: string): boolean =>
+		!apart.some((folder) => post.startsWith(folder)) &&
+		libraries.some((match) =>
+			match.startsWith("/") ? surfaceGlobMatches(match, `/${root}${post}`) : surfaceGlobMatches(match, post),
+		);
+	for (const [post, file] of named) {
+		const known = posts.get(post);
+		if (!known)
+			warnings.push(
+				`A figure in ${file} names ${post} as its why, and no such post is in this folder: no Why shows.`,
+			);
+		else if (!known.research)
+			warnings.push(
+				`A figure in ${file} names ${post} as its why, and that report names no question: no Why shows.`,
+			);
+		else if (libraries.length > 0 && !held(post))
+			warnings.push(
+				`A figure in ${file} names ${post} as its why, and no library on this page holds that post: no Why shows.`,
+			);
+	}
+	if (named.size > 0 && libraries.length === 0)
+		warnings.push(
+			"Figures name posts as their why, and this page has no library block: no Why shows until one holds the posts.",
+		);
+	for (const [post, known] of posts) {
+		if (known.research && known.changes > 0 && !named.has(post))
+			warnings.push(
+				`${post} lists ${known.changes === 1 ? "1 line" : `${known.changes} lines`} under "changes", and no figure names it as its why: give each figure it changes its why.`,
+			);
+	}
+	return warnings;
+}
+
+const LOOK_TALK_FILE = new RegExp(`(?:^|/)${SURFACE_TALK_FILE.replace(".", "\\.")}$`, "i");
+const LOOK_WORDS_SHOWN = 4;
+
+function counted(count: number, one: string, many: string): string {
+	return count === 1 ? `1 ${one}` : `${count} ${many}`;
+}
+
+export function studioLookWarnings(snapshot: StudioInspectSnapshot, today: string): string[] {
+	const root = snapshot.folderRoot ? `${snapshot.folderRoot}/` : "";
+	const posts = new Map<string, ReturnType<typeof surfaceReportStanding>>();
+	const figures = new Map<string, number>();
+	const pictures = new Map<string, number>();
+	for (const [path, text] of Object.entries(snapshot.files)) {
+		if (!path.startsWith(root) || !WHY_JSON_FILE.test(path)) continue;
+		let value: unknown;
+		try {
+			value = JSON.parse(text);
+		} catch {
+			continue;
+		}
+		const file = path.slice(root.length);
+		if (WHY_REPORT_FILE.test(file)) {
+			if (!isPlainRecord(value) || typeof value.question !== "string") continue;
+			try {
+				posts.set(file, surfaceReportStanding(value, parseSurfaceReportEvidence(value, { path: file })));
+			} catch {}
+			continue;
+		}
+		if (LOOK_TALK_FILE.test(file)) {
+			const talk = readSurfaceTalk(value).talk;
+			for (const chapter of talk?.chapters ?? [])
+				for (const picture of chapter.pictures)
+					for (const post of new Set(
+						picture.from.flatMap((source) => (source.kind === "post" ? [source.path] : [])),
+					))
+						pictures.set(post, (pictures.get(post) ?? 0) + 1);
+			continue;
+		}
+		try {
+			for (const pointer of surfaceWhyPointers(value))
+				figures.set(pointer.post, (figures.get(pointer.post) ?? 0) + 1);
+		} catch {}
+	}
+	const warnings: string[] = [];
+	for (const [post, standing] of posts) {
+		const leaning = [
+			...(figures.has(post) ? [counted(figures.get(post) ?? 0, "figure", "figures")] : []),
+			...(pictures.has(post) ? [counted(pictures.get(post) ?? 0, "talk picture", "talk pictures")] : []),
+		].join(" and ");
+		const one = (figures.get(post) ?? 0) + (pictures.get(post) ?? 0) === 1;
+		if (standing.flags.length > 0) {
+			const said = standing.flags
+				.slice(0, LOOK_WORDS_SHOWN)
+				.map((flag) =>
+					flag.reason === "gone"
+						? `source ${flag.n} could not be read at ${SURFACE_REPORT_GONE_LOOKS} looks in a row`
+						: `source ${flag.n} no longer says "${flag.was ?? ""}", it now says "${flag.now ?? ""}"`,
+				);
+			warnings.push(
+				`${post} is flagged "Source changed": ${said.join("; ")}${standing.flags.length > said.length ? "; and more" : ""}. ${leaning ? `${leaning} ${one ? "rests on it and carries" : "rest on it and carry"} the mark. ` : ""}Nothing is rewritten by itself: prepare the fix for the founder (read_skill research-upkeep).`,
+			);
+		} else if (leaning && surfaceReportReadAgainDue(standing.oldest, today))
+			warnings.push(
+				`${post}: ${leaning} ${one ? "rests" : "rest"} on it, and a source of it was last read on ${standing.oldest}, more than ${SURFACE_REPORT_LOOK_AGAIN_DAYS} days ago: have the second reader look again (read_skill research-upkeep).`,
+			);
+	}
+	return warnings;
 }
 
 function asksInTab(activeTab: SurfaceTab<SurfaceReadNode>): SurfaceAskSource[] {
@@ -1913,9 +2162,10 @@ export function renderStudioPreviewHtml(options: {
 	readonly theme: InspectSurfaceTheme;
 	readonly assetUrls?: Readonly<Record<string, string>>;
 	readonly resolvedTab?: ResolvedPreviewTab;
+	readonly today?: string;
 }): RenderedStudioPreview {
 	const { snapshot, theme } = options;
-	const { read, tabs, activeTab } = options.resolvedTab ?? previewTab(snapshot, options.tabId);
+	const { read, tabs, activeTab, layout } = options.resolvedTab ?? previewTab(snapshot, options.tabId);
 
 	const dark = theme === "dark";
 	const asks: StudioInspectAskReport[] = [];
@@ -1957,6 +2207,8 @@ export function renderStudioPreviewHtml(options: {
 		})
 		.join("\n");
 
+	warnings.push(...studioWhyWarnings(snapshot, layout));
+	warnings.push(...studioLookWarnings(snapshot, options.today ?? new Date().toISOString().slice(0, 10)));
 	for (const one of asks) {
 		if (one.missing)
 			warnings.push(

@@ -84,7 +84,7 @@ describe("Slice 21 Batch 6 fixes (F02, F03, F06, F09, F10)", () => {
 		vi.restoreAllMocks();
 	});
 
-	it("F02: keeps #searchInput permanently mounted and focused across keystrokes in AppWorkbenchView", async () => {
+	it("F02: keeps composer mounted and focused across live updates in AppWorkbenchView", async () => {
 		const app = appSummary();
 		const s1 = session(["staged"], { id: SESSION, title: "Billing track", prompt: "Billing flow" });
 		const s2 = session([], { id: SESSION_2, title: "Onboarding track", prompt: "Welcome screen" });
@@ -101,29 +101,23 @@ describe("Slice 21 Batch 6 fixes (F02, F03, F06, F09, F10)", () => {
 		document.body.append(wb.el);
 		wb.update(app);
 
-		const input = wb.el.querySelector<HTMLInputElement>(".workbench-search")!;
+		const input = wb.el.querySelector<HTMLTextAreaElement>(".workbench-composer-input")!;
 		input.focus();
 		expect(document.activeElement).toBe(input);
 
-		input.value = "b";
-		input.setSelectionRange(1, 1);
+		input.value = "Draft";
+		input.setSelectionRange(5, 5);
 		input.dispatchEvent(new Event("input", { bubbles: true }));
-		expect(wb.el.querySelector(".workbench-search")).toBe(input);
+		wb.update(app);
+		expect(wb.el.querySelector(".workbench-composer-input")).toBe(input);
 		expect(document.activeElement).toBe(input);
-
-		input.value = "bill";
-		input.setSelectionRange(4, 4);
-		input.dispatchEvent(new Event("input", { bubbles: true }));
-		expect(wb.el.querySelector(".workbench-search")).toBe(input);
-		expect(document.activeElement).toBe(input);
-		expect(wb.el.querySelectorAll('[data-act="select-track"]')).toHaveLength(1);
-		expect(wb.el.querySelector(".workbench-track-title")?.textContent).toBe("Billing track");
+		expect(wb.el.querySelectorAll('[data-act="open-session"]')).toHaveLength(2);
 
 		abort.abort();
 		store.dispose();
 	});
 
-	it("F02: guards in-flight ship-track and failed composer sends against cross-surface switches", async () => {
+	it("F02: guards in-flight approve-session and failed composer sends against cross-surface switches", async () => {
 		const appA = appSummary({ id: SURFACE, slug: "app-a", title: "App A" });
 		const appB = appSummary({ id: SURFACE_B, slug: "app-b", title: "App B" });
 		const trackA = session(["staged"], { id: SESSION, surfaceId: SURFACE, title: "Track A" });
@@ -149,9 +143,9 @@ describe("Slice 21 Batch 6 fixes (F02, F03, F06, F09, F10)", () => {
 		store.selectTrack(appA.id, trackA.id);
 		wb.update(appA);
 
-		const shipBtn = wb.el.querySelector<HTMLButtonElement>('[data-act="ship-track"]')!;
-		shipBtn.click();
-		wb.el.querySelector<HTMLButtonElement>('[data-act="ship-track"]')!.click();
+		const approveBtn = () => wb.el.querySelector<HTMLButtonElement>('[data-act="approve-session"]')!;
+		approveBtn().click();
+		approveBtn().click();
 
 		wb.update(appB);
 		expect(wb.el.querySelector(".workbench-title")?.textContent).toBe("App B");
@@ -258,12 +252,12 @@ describe("Slice 21 Batch 6 fixes (F02, F03, F06, F09, F10)", () => {
 		store.selectTrack(app.id, s1.id);
 		wb.update(app);
 
-		wb.el.querySelector<HTMLButtonElement>('[data-act="panel-tab"][data-tab="plans"]')!.click();
+		wb.el.querySelector<HTMLButtonElement>('[data-act="panel"][data-tab="files"]')!.click();
 		wb.update(app);
 		expect(wb.el.querySelector(".workbench-artifact-iframe")).not.toBeNull();
 
 		const disposeBefore = disposeFrame.mock.calls.length;
-		wb.el.querySelector<HTMLButtonElement>('[data-act="panel-tab"][data-tab="preview"]')!.click();
+		wb.el.querySelector<HTMLButtonElement>('[data-act="panel"][data-tab="browser"]')!.click();
 		wb.update(app);
 		expect(disposeFrame.mock.calls.length).toBeGreaterThan(disposeBefore);
 
@@ -512,7 +506,7 @@ describe("Slice 21 Batch 6 fixes (F02, F03, F06, F09, F10)", () => {
 		document.body.append(view.el);
 		await flush();
 		view.update();
-		view.el.querySelector<HTMLButtonElement>('[data-act="full-preview"]')!.click();
+		view.el.querySelector<HTMLButtonElement>('[data-act="try-live"]')!.click();
 		await flush();
 
 		const addrBtn = view.el.querySelector<HTMLButtonElement>(".surface-pill-address")!;

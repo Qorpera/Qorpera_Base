@@ -1,4 +1,5 @@
 import { companyPathKey } from "@qorpera/cloud-client/company-state-shared";
+import type { PhoneCallRecord } from "@qorpera/contracts";
 import type { EmailDraftAction, EmailDraftContent } from "../../cloud/email-drafts.ts";
 import { isGmailDraft, questionInput } from "../../cloud/interactions.ts";
 import type { InterfaceChangeSubject } from "../../cloud/interface-changes.ts";
@@ -58,6 +59,7 @@ import { matchesKey } from "../../ui/keys.ts";
 import { appCard, type LinkedSite, markdown, markdownBubbles } from "../../ui/markdown.ts";
 import { findMentions, type MentionTarget, matchTargets, mentionParts, mentionQuery } from "../../ui/mentions.ts";
 import { easing, foldFrom, leave, playOnce, reducedMotion } from "../../ui/motion.ts";
+import { PhoneCallCardController } from "../../ui/phone-call-card.ts";
 import { presentationDay, presentationLocale, presentationTimeZone, t, timeZoneOption } from "../../ui/preferences.ts";
 import { renderProposalCard } from "../../ui/proposal-card.ts";
 import { quietScroll } from "../../ui/quiet-scroll.ts";
@@ -510,12 +512,17 @@ export class ConversationView {
 		| undefined;
 	#renderedMetaKey = "";
 	#renderedItems: readonly TranscriptItem[] | undefined;
+	readonly #phoneCallControllers = new Map<string, PhoneCallCardController>();
+	#memberPhoneNumber: string | null | undefined;
+	#memberPhoneRequested = false;
 	#messagesSnap:
 		| {
 				readonly projection: ConversationState["projection"];
 				readonly optimistic: ConversationState["optimistic"];
 				readonly proposals: ConversationState["proposals"];
 				readonly discardingProposals: ConversationState["discardingProposals"];
+				readonly phoneCalls: ConversationState["phoneCalls"];
+				readonly memberPhoneNumber: string | null | undefined;
 				readonly interactionAnswers: ConversationState["interactionAnswers"];
 				readonly interactionError: ConversationState["interactionError"];
 				readonly hasEarlier: ConversationState["hasEarlier"];
@@ -1159,6 +1166,10 @@ export class ConversationView {
 			drawn.message?.files?.view.dispose();
 		}
 		this.#drawn.clear();
+		for (const controller of this.#phoneCallControllers.values()) {
+			controller.dispose();
+		}
+		this.#phoneCallControllers.clear();
 		this.#foldPreviews.clear();
 		this.#messagesSnap = undefined;
 		this.#skillsCheckedProjection = undefined;
@@ -3036,6 +3047,8 @@ export class ConversationView {
 			prevSnap.optimistic === conversation.optimistic &&
 			prevSnap.proposals === conversation.proposals &&
 			prevSnap.discardingProposals === conversation.discardingProposals &&
+			prevSnap.phoneCalls === conversation.phoneCalls &&
+			prevSnap.memberPhoneNumber === this.#memberPhoneNumber &&
 			prevSnap.interactionAnswers === conversation.interactionAnswers &&
 			prevSnap.interactionError === conversation.interactionError &&
 			prevSnap.hasEarlier === conversation.hasEarlier &&
@@ -3190,12 +3203,16 @@ export class ConversationView {
 			conversation.optimistic.map((item) => item.inputId ?? null),
 			this.#ready?.shown,
 			this.#siteCards?.key,
+			conversation.phoneCalls,
+			this.#memberPhoneNumber,
 		]);
 		this.#messagesSnap = {
 			projection: conversation.projection,
 			optimistic: conversation.optimistic,
 			proposals: conversation.proposals,
 			discardingProposals: conversation.discardingProposals,
+			phoneCalls: conversation.phoneCalls,
+			memberPhoneNumber: this.#memberPhoneNumber,
 			interactionAnswers: conversation.interactionAnswers,
 			interactionError: conversation.interactionError,
 			hasEarlier: conversation.hasEarlier,
@@ -3583,6 +3600,69 @@ export class ConversationView {
 						renderInterfaceChangeLine(item.change, text),
 					),
 				);
+			} else if (item.kind === "phone_call") {
+				if (!this.#memberPhoneRequested) {
+					this.#memberPhoneRequested = true;
+					void this.#company
+						.getMemberPhoneSettings()
+						.then((settings) => {
+							if (this.#disposed) return;
+							if (this.#memberPhoneNumber !== settings.phoneNumber) {
+								this.#memberPhoneNumber = settings.phoneNumber;
+								this.#messagesSnap = undefined;
+								this.update();
+							}
+						})
+						.catch(() => undefined);
+				}
+				const liveCall: PhoneCallRecord = conversation.phoneCalls?.find(
+					(entry) => entry.callId === item.anchor.callId,
+				) ?? {
+					callId: item.anchor.callId,
+					companyId: this.#company.profile.profileId,
+					sessionId: this.#sessionId,
+					agentName: item.anchor.agentName || agentName,
+					voiceProvider: "xai",
+					calleeKind: item.anchor.calleeKind,
+					...(item.anchor.calleeName ? { name: item.anchor.calleeName } : {}),
+					toE164: item.anchor.toE164,
+					toDisplay: item.anchor.toDisplay,
+					purpose: item.anchor.purpose,
+					status: "queued",
+					startedAtMs: Date.parse(item.createdAt) || Date.now(),
+					liveTranscript: "live",
+					transferAvailable: true,
+					transcript: [],
+					questions: [],
+					contextRequests: [],
+				};
+				const canControlCall = canWrite && session?.status === "open";
+				const callbacks = {
+					canControl: canControlCall,
+					memberPhoneNumber: this.#memberPhoneNumber,
+					onControl: async (control: "hang_up" | "transfer" | "retry_recording", transferNumber?: string) => {
+						await this.#company.controlPhoneCall(this.#sessionId, liveCall.callId, control, transferNumber);
+					},
+					onAnswerQuestion: async (questionId: string, action: "send" | "skip", answer?: string) => {
+						await this.#company.answerPhoneCallQuestion(this.#sessionId, questionId, action, answer);
+					},
+					onResolveContext: async (requestId: string, decision: "approved" | "denied", context?: string) => {
+						await this.#company.resolvePhoneCallContext(this.#sessionId, requestId, decision, context);
+					},
+					onLoadRecording: (storagePath: string) => this.#company.downloadPhoneCallRecording(storagePath),
+					onSaveMemberPhoneNumber: async (e164: string) => {
+						const saved = await this.#company.setMemberPhoneNumber(e164);
+						this.#memberPhoneNumber = saved.phoneNumber;
+					},
+				};
+				let controller = this.#phoneCallControllers.get(liveCall.callId);
+				if (!controller) {
+					controller = new PhoneCallCardController(liveCall, callbacks);
+					this.#phoneCallControllers.set(liveCall.callId, controller);
+				} else {
+					controller.update(liveCall, callbacks);
+				}
+				nodes.push(keep(`phone-call ${liveCall.callId}`, liveCall.callId, "", () => controller.el));
 			} else if (item.kind === "authorization_request" && reviews.has(item.id.toLowerCase())) {
 				if (this.#decisions?.shows(item.id)) continue;
 				const review = reviews.get(item.id.toLowerCase())!;
@@ -3611,6 +3691,7 @@ export class ConversationView {
 								? (answer, ruleText) => void this.#answerActionReview(item.id, answer, ruleText)
 								: undefined,
 							memberName: (userId) => this.#company.memberName(userId),
+							agentName,
 						}),
 					),
 				);
@@ -3774,6 +3855,9 @@ export class ConversationView {
 								...(address && answers
 									? { mailAddress: this.#company.mailAddressCalls(this.#sessionId, item.id) }
 									: {}),
+								...(item.request.surface === "github_autosync"
+									? { githubAutosync: this.#company.githubAutosync() }
+									: {}),
 							},
 						),
 				);
@@ -3832,6 +3916,12 @@ export class ConversationView {
 			if (live.has(previous)) continue;
 			previous.abort?.();
 			previous.message?.files?.view.dispose();
+		}
+		for (const [callId, controller] of this.#phoneCallControllers) {
+			if (!drawn.has(`phone-call ${callId}`)) {
+				controller.dispose();
+				this.#phoneCallControllers.delete(callId);
+			}
 		}
 		this.#drawn = drawn;
 		const placeholderShown = this.#messagesPlaceholder?.isConnected === true;

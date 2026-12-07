@@ -71,7 +71,7 @@ const CHANGED_WHILE_LISTED =
 	"The folder changed while it was listed, so a path may show twice here or not at all; call again the same way for a clean listing.";
 const MAX_GLOB = 256;
 const MAX_PATHS = 24;
-const READ_MANY_CONCURRENCY = 6;
+const READ_MANY_CONCURRENCY = 16;
 const LINE_RANGE_READ_BYTES = 256 * 1024;
 const MAX_LINE_NUMBER = 1_000_000;
 const MANY_JSON_BYTES = MAX_PATHS * (MAX_READ_BYTES * 6 + 32 * 1024);
@@ -548,7 +548,7 @@ function enforceSurfaceFilePolicy(
 	}
 	if ((policy.mode === "cofounder" || policy.mode === "worker") && root === APPS_FOLDER) {
 		throw new CloudToolRefusal(
-			'SURFACE_FILE_POLICY_REFUSED: legacy "apps/" interfaces are retired in Surface-First mode. Use the Strategy surface (surfaces/strategy) or propose a Custom Studio Surface via propose_surface (archetype: "studio", sourceKind: "folder") and stage work via start_surface_session instead.',
+			'SURFACE_FILE_POLICY_REFUSED: legacy "apps/" interfaces are retired in Surface-First mode. Use the Strategy surface (surfaces/strategy) or create a Custom Studio Surface via create_surface (archetype: "studio", sourceKind: "folder") and stage work via start_surface_session instead.',
 		);
 	}
 	if (policy.mode === "worker") return null;

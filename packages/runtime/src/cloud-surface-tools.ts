@@ -15,13 +15,18 @@ import {
 	parseRecord,
 	parseSha256Hex,
 	parseStudioPatchOps,
+	parseSurfaceBinding,
 	parseSurfaceLayoutText,
+	parseSurfaceReportEvidence,
 	parseSurfaceSessionArtifact,
 	parseSurfaceSessionChecksSummary,
 	parseSurfaceSessionProgressStep,
 	parseSurfaceSlug,
 	parseUuid,
+	readSurfaceLayout,
+	readSurfaceTalk,
 	resolveStudioFolderPath,
+	resolveSurfaceSource,
 	type StudioPatchOp,
 	SURFACE_ARCHETYPES,
 	SURFACE_AUTOMATION_STATUSES,
@@ -43,6 +48,7 @@ import {
 	SURFACE_PREVIEW_MODES,
 	SURFACE_PROGRESS_STEP_STATUSES,
 	SURFACE_PUBLISH_STATUSES,
+	SURFACE_REPORT_RESEARCH_KEYS,
 	SURFACE_SESSION_ARTIFACT_FORMATS,
 	SURFACE_SESSION_ARTIFACT_KEY_PATTERN,
 	SURFACE_SESSION_ARTIFACT_KINDS,
@@ -50,6 +56,7 @@ import {
 	SURFACE_SESSION_STATES,
 	SURFACE_SOURCE_KINDS,
 	SURFACE_STATUSES,
+	SURFACE_TALK_FILE,
 	type SurfaceArchetype,
 	type SurfaceAutomationStatus,
 	type SurfaceChangeDiffStats,
@@ -66,9 +73,17 @@ import {
 	type SurfaceSessionState,
 	type SurfaceSourceKind,
 	type SurfaceStatus,
+	type SurfaceTalk,
+	surfaceReportLookDays,
+	surfaceReportMarkedKey,
+	surfaceTalkPosts,
+	surfaceTalkStarter,
+	surfaceWhyPointers,
+	WireValueError,
 } from "@qorpera/contracts";
 import { withAbortScopes } from "./abort-scope.ts";
 import type { CloudCompanyPathControl } from "./cloud-company-path-gateway.ts";
+import { type CloudNativeToolBinding, parseCloudNativeToolBinding } from "./cloud-native-tool-authority.ts";
 import {
 	type CloudNativeTool,
 	CloudToolArgumentRefusal,
@@ -95,8 +110,66 @@ const DISALLOWED_MERGE_JSON_KEYS = new Set(["__proto__", "constructor", "prototy
 const MAX_AUTOMATION_TITLE_CHARS = 120;
 const MAX_AUTOMATION_SCHEDULE_CHARS = 160;
 const MANAGE_SURFACE_AUTOMATION_ACTIONS = ["create", "update", "delete"] as const;
+const CONFIGURE_SURFACE_RUNTIME_ACTIONS = ["inspect", "configure"] as const;
+const RUNTIME_ENV_NAME_PATTERN = /^[A-Z][A-Z0-9_]{0,63}$/;
+const RUNTIME_SECRET_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
+const RUNTIME_LINKED_DB_PATTERN = /^[a-z][a-z0-9_]{0,39}$/;
+const RUNTIME_RESERVED_ENV_NAMES = new Set(["PORT", "NODE_ENV", "DATABASE_URL"]);
+const MAX_RUNTIME_SECRET_BATCH = 32;
+const MAX_RUNTIME_ENV_KEYS = 64;
+const MAX_RUNTIME_ENV_VALUE_CHARS = 4096;
 
 export type ManageSurfaceAutomationAction = (typeof MANAGE_SURFACE_AUTOMATION_ACTIONS)[number];
+export type ConfigureSurfaceRuntimeAction = (typeof CONFIGURE_SURFACE_RUNTIME_ACTIONS)[number];
+
+export interface ConfigureSurfaceRuntimeRequest {
+	readonly action: ConfigureSurfaceRuntimeAction;
+	readonly surfaceId?: string | null;
+	readonly surfaceSlug?: string | null;
+	readonly sessionId?: string | null;
+	readonly grantSecrets?: readonly string[];
+	readonly revokeSecrets?: readonly string[];
+	readonly runtimeEnvConfig?: Readonly<Record<string, string | null>>;
+	readonly linkedDatabaseName?: string | null;
+	readonly clearLinkedDatabase?: boolean;
+	readonly redeploy?: boolean;
+}
+
+export interface SurfaceRuntimeSecretGrant {
+	readonly grantId: string;
+	readonly secretId: string;
+	readonly siteId: string;
+	readonly name: string;
+	readonly scope: string;
+	readonly targetEnv: string;
+	readonly version: number;
+	readonly issuedByAgent: boolean;
+	readonly createdAt: string;
+}
+
+export interface SurfaceAvailableVaultSecret {
+	readonly secretId: string;
+	readonly name: string;
+	readonly purpose: string;
+	readonly version: number;
+}
+
+export interface SurfaceRuntimeConfigResult {
+	readonly surfaceId: string;
+	readonly surfaceSlug: string;
+	readonly siteId: string | null;
+	readonly slug: string | null;
+	readonly deploymentKind: string | null;
+	readonly runtimeEnvConfig: Readonly<Record<string, string>>;
+	readonly linkedDatabaseName: string | null;
+	readonly grants: readonly SurfaceRuntimeSecretGrant[];
+	readonly availableSecrets: readonly SurfaceAvailableVaultSecret[];
+	readonly changed: boolean;
+	readonly grantedSecrets: readonly string[];
+	readonly revokedSecrets: readonly string[];
+	readonly redeployQueued: boolean;
+	readonly previewsRefreshed: number;
+}
 
 export interface SurfaceSenseActiveSession {
 	readonly id: string;
@@ -214,14 +287,13 @@ export interface CodingReportProgressResult {
 	readonly updatedAt: string;
 }
 
-export interface ProposeSurfaceRequest {
+export interface CreateSurfaceRequest {
 	readonly slug: string;
 	readonly title: string;
 	readonly group: SurfaceGroup;
 	readonly archetype: SurfaceArchetype;
 	readonly kind?: SurfaceKind;
 	readonly isGlobal?: boolean;
-	readonly activateImmediately?: boolean;
 	readonly sourceKind: SurfaceSourceKind;
 	readonly icon: string;
 	readonly repositoryKey: string | null;
@@ -230,6 +302,11 @@ export interface ProposeSurfaceRequest {
 	readonly folderRoot: string | null;
 	readonly previewMode: SurfacePreviewMode;
 	readonly briefSummary: string | null;
+}
+
+export interface ArchiveSurfaceRequest {
+	readonly surfaceId?: string;
+	readonly slug?: string;
 }
 
 export interface StartSurfaceSessionToolRequest {
@@ -319,11 +396,16 @@ export interface CloudSurfaceToolsPort {
 		request: CodingReportProgressRequest,
 		context: CloudToolContext,
 	): Promise<CodingReportProgressResult>;
-	proposeSurface(
+	createSurface(
 		companyId: string,
-		request: ProposeSurfaceRequest,
+		request: CreateSurfaceRequest,
 		context: CloudToolContext,
-	): Promise<{ readonly id: string; readonly slug: string; readonly status: "proposed" | "active" }>;
+	): Promise<{ readonly id: string; readonly slug: string; readonly status: "active" }>;
+	archiveSurface?(
+		binding: CloudNativeToolBinding,
+		request: ArchiveSurfaceRequest,
+		context: CloudToolContext,
+	): Promise<{ readonly id: string; readonly slug: string; readonly status: "archived" }>;
 	startSurfaceSession(
 		request: StartSurfaceSessionToolRequest,
 		context: CloudToolContext,
@@ -332,6 +414,10 @@ export interface CloudSurfaceToolsPort {
 		request: SteerSurfaceSessionRequest,
 		context: CloudToolContext,
 	): Promise<{ readonly sessionId: string; readonly state: string }>;
+	configureSurfaceRuntime?(
+		request: ConfigureSurfaceRuntimeRequest,
+		context: CloudToolContext,
+	): Promise<SurfaceRuntimeConfigResult>;
 	stageSurfacePatch?: SurfacePatchToolPort["stageSurfacePatch"];
 	stageSurfaceOpsAction?: SurfaceOpsActionToolPort["stageSurfaceOpsAction"];
 	listSurfaceSenses?(companyId: string, signal?: AbortSignal): Promise<SurfaceCompanySenses>;
@@ -340,8 +426,10 @@ export interface CloudSurfaceToolsPort {
 
 export type SurfaceControlPlaneRpc =
 	| "qorpera_native_surface_propose"
+	| "qorpera_native_surface_archive"
 	| "qorpera_native_surface_start_session"
 	| "qorpera_native_surface_steer_session"
+	| "qorpera_native_surface_configure_runtime"
 	| "qorpera_native_surface_record_change"
 	| "qorpera_native_surface_upsert_artifact"
 	| "qorpera_native_surface_report_progress"
@@ -719,6 +807,70 @@ function parseManageSurfaceAutomationResult(value: unknown, label: string): Mana
 	};
 }
 
+function parseSurfaceRuntimeConfigResult(
+	value: unknown,
+	label = "configureSurfaceRuntime",
+): SurfaceRuntimeConfigResult {
+	const row = parseRecord(value, label);
+	const rawEnv = row.runtimeEnvConfig ?? {};
+	if (!rawEnv || typeof rawEnv !== "object" || Array.isArray(rawEnv)) {
+		throw new Error(`${label}.runtimeEnvConfig must be an object`);
+	}
+	const runtimeEnvConfig: Record<string, string> = {};
+	for (const [k, v] of Object.entries(rawEnv as Record<string, unknown>)) {
+		if (typeof v !== "string") throw new Error(`${label}.runtimeEnvConfig.${k} must be a string`);
+		runtimeEnvConfig[k] = v;
+	}
+	const rawGrants = row.grants ?? [];
+	if (!Array.isArray(rawGrants)) throw new Error(`${label}.grants must be an array`);
+	const grants: SurfaceRuntimeSecretGrant[] = rawGrants.map((item, index) => {
+		const entry = parseRecord(item, `${label}.grants[${index}]`);
+		return {
+			grantId: parseUuid(entry.grantId, `${label}.grants[${index}].grantId`),
+			secretId: parseUuid(entry.secretId, `${label}.grants[${index}].secretId`),
+			siteId: parseUuid(entry.siteId, `${label}.grants[${index}].siteId`),
+			name: parseBoundedText(entry.name, `${label}.grants[${index}].name`, 64),
+			scope: parseBoundedText(entry.scope, `${label}.grants[${index}].scope`, 32),
+			targetEnv: parseBoundedText(entry.targetEnv, `${label}.grants[${index}].targetEnv`, 32),
+			version: parseInteger(entry.version ?? 1, `${label}.grants[${index}].version`, 1, 1_000_000),
+			issuedByAgent: entry.issuedByAgent === true,
+			createdAt: parseBoundedText(entry.createdAt, `${label}.grants[${index}].createdAt`, 64),
+		};
+	});
+	const rawAvailable = row.availableSecrets ?? [];
+	if (!Array.isArray(rawAvailable)) throw new Error(`${label}.availableSecrets must be an array`);
+	const availableSecrets: SurfaceAvailableVaultSecret[] = rawAvailable.map((item, index) => {
+		const entry = parseRecord(item, `${label}.availableSecrets[${index}]`);
+		return {
+			secretId: parseUuid(entry.secretId, `${label}.availableSecrets[${index}].secretId`),
+			name: parseBoundedText(entry.name, `${label}.availableSecrets[${index}].name`, 64),
+			purpose: parseBoundedText(entry.purpose, `${label}.availableSecrets[${index}].purpose`, 512, 0),
+			version: parseInteger(entry.version ?? 1, `${label}.availableSecrets[${index}].version`, 1, 1_000_000),
+		};
+	});
+	const parseNames = (raw: unknown, field: string): string[] => {
+		if (raw === undefined || raw === null) return [];
+		if (!Array.isArray(raw)) throw new Error(`${label}.${field} must be an array`);
+		return raw.map((item, index) => parseBoundedText(item, `${label}.${field}[${index}]`, 64));
+	};
+	return {
+		surfaceId: parseUuid(row.surfaceId, `${label}.surfaceId`),
+		surfaceSlug: parseSurfaceSlug(row.surfaceSlug, `${label}.surfaceSlug`),
+		siteId: row.siteId === null || row.siteId === undefined ? null : parseUuid(row.siteId, `${label}.siteId`),
+		slug: parseOptionalWireText(row.slug, `${label}.slug`, 64),
+		deploymentKind: parseOptionalWireText(row.deploymentKind, `${label}.deploymentKind`, 32),
+		runtimeEnvConfig,
+		linkedDatabaseName: parseOptionalWireText(row.linkedDatabaseName, `${label}.linkedDatabaseName`, 64),
+		grants,
+		availableSecrets,
+		changed: row.changed === true,
+		grantedSecrets: parseNames(row.grantedSecrets, "grantedSecrets"),
+		revokedSecrets: parseNames(row.revokedSecrets, "revokedSecrets"),
+		redeployQueued: row.redeployQueued === true,
+		previewsRefreshed: parseInteger(row.previewsRefreshed ?? 0, `${label}.previewsRefreshed`, 0, 10_000),
+	};
+}
+
 export type ControlPlaneSurfaceToolsPort = CloudSurfaceToolsPort &
 	SurfacePatchToolPort &
 	SurfaceOpsActionToolPort &
@@ -833,7 +985,7 @@ export function createControlPlaneSurfaceToolsPort(
 			};
 		},
 
-		async proposeSurface(companyId, request, context) {
+		async createSurface(companyId, request, context) {
 			const response = await rpc(
 				"qorpera_native_surface_propose",
 				{
@@ -851,20 +1003,42 @@ export function createControlPlaneSurfaceToolsPort(
 					p_kind: request.kind ?? "custom",
 					p_accent_hex: null,
 					p_is_global: request.isGlobal ?? false,
-					p_activate_immediately: request.activateImmediately ?? false,
+					p_activate_immediately: true,
 					...(request.repositorySubpath !== undefined ? { p_repository_subpath: request.repositorySubpath } : {}),
 					...(request.defaultBranch !== undefined ? { p_default_branch: request.defaultBranch } : {}),
 				},
 				context.signal,
 			);
-			const row = parseRecord(response, "proposeSurface");
-			if (row.status !== "proposed" && row.status !== "active") {
-				throw new Error("proposeSurface.status is invalid");
+			const row = parseRecord(response, "createSurface");
+			if (row.status !== "active") {
+				throw new Error("createSurface.status is invalid");
 			}
 			return {
-				id: parseUuid(row.id, "proposeSurface.id"),
-				slug: parseSurfaceSlug(row.slug, "proposeSurface.slug"),
-				status: row.status,
+				id: parseUuid(row.id, "createSurface.id"),
+				slug: parseSurfaceSlug(row.slug, "createSurface.slug"),
+				status: "active",
+			};
+		},
+
+		async archiveSurface(binding, request, context) {
+			const admitted = parseCloudNativeToolBinding(binding);
+			const response = await rpc(
+				"qorpera_native_surface_archive",
+				{
+					p_binding: admitted as unknown as JsonValue,
+					p_surface_id: request.surfaceId ?? null,
+					p_slug: request.slug ?? null,
+				},
+				context.signal,
+			);
+			const row = parseRecord(response, "archiveSurface");
+			if (row.status !== "archived") {
+				throw new Error("archiveSurface.status is invalid");
+			}
+			return {
+				id: parseUuid(row.id, "archiveSurface.id"),
+				slug: parseSurfaceSlug(row.slug, "archiveSurface.slug"),
+				status: "archived",
 			};
 		},
 
@@ -914,6 +1088,28 @@ export function createControlPlaneSurfaceToolsPort(
 				sessionId: parseUuid(row.id ?? row.sessionId ?? request.sessionId, "steerSurfaceSession.sessionId"),
 				state: typeof row.state === "string" ? row.state : "queued",
 			};
+		},
+
+		async configureSurfaceRuntime(request, context) {
+			const response = await rpc(
+				"qorpera_native_surface_configure_runtime",
+				{
+					p_profile_id: context.companyId,
+					p_surface_id: request.surfaceId ?? null,
+					p_surface_slug: request.surfaceSlug ?? null,
+					p_session_id: request.sessionId ?? null,
+					p_lease_token: request.sessionId ? (options.leaseToken ?? null) : null,
+					p_action: request.action,
+					p_grant_secret_names: request.grantSecrets ? [...request.grantSecrets] : null,
+					p_revoke_secret_names: request.revokeSecrets ? [...request.revokeSecrets] : null,
+					p_runtime_env_config: request.runtimeEnvConfig ?? null,
+					p_linked_database_name: request.linkedDatabaseName ?? null,
+					p_clear_linked_database: request.clearLinkedDatabase === true,
+					p_redeploy: request.redeploy !== false,
+				},
+				context.signal,
+			);
+			return parseSurfaceRuntimeConfigResult(response, "configureSurfaceRuntime");
 		},
 
 		async stageSurfacePatch(sessionId, request, context) {
@@ -1127,7 +1323,7 @@ export function createCodingRecordChangeTool(
 		name: "coding_record_change",
 		source: "worker",
 		description:
-			"Stage one cohesive committed ChangeUnit on this Surface session branch without landing main, or update an existing open ChangeUnit in place by passing its changeId. Members toggle and approve each recorded change individually; pass parentSha (the base commit before this change unit, e.g. git rev-parse HEAD~1) and commitSha, calling once per distinct deliverable before coding_finish. When revising an existing open change on a follow-up turn, pass its changeId (keeping its original parentSha and passing the new commitSha, or rebase: true when moving its parentSha after rebasing); pass createNew: true only when adding a separate new deliverable alongside existing open changes. To propose 2-4 mutually exclusive design/website options as a sidebar multiple choice inside this single session (never as an in-page switcher), record each standalone option commit with the same optionGroup slug (and optional optionGroupTitle) and the same shared parentSha (resetting the working tree cleanly to that base commit with git read-tree --reset -u <baseSha> between option commits so each option is a clean publishable site).",
+			"Stage one cohesive committed ChangeUnit on this Surface session branch without landing main, or update an existing open ChangeUnit in place by passing its changeId. Members approve or discard the session as a whole, not each recorded change; pass parentSha (the base commit before this change unit, e.g. git rev-parse HEAD~1) and commitSha, calling once per distinct deliverable before coding_finish. When revising an existing open change on a follow-up turn, pass its changeId (keeping its original parentSha and passing the new commitSha, or rebase: true when moving its parentSha after rebasing); pass createNew: true only when adding a separate new deliverable alongside existing open changes. To propose 2-4 mutually exclusive design/website options as a sidebar multiple choice inside this single session (never as an in-page switcher), record each standalone option commit with the same optionGroup slug (and optional optionGroupTitle) and the same shared parentSha (resetting the working tree cleanly to that base commit with git read-tree --reset -u <baseSha> between option commits so each option is a clean publishable site).",
 		inputSchema: {
 			type: "object",
 			additionalProperties: false,
@@ -1347,12 +1543,12 @@ export function createCodingRecordChangeTool(
 	};
 }
 
-export function createProposeSurfaceTool(port: Pick<CloudSurfaceToolsPort, "proposeSurface">): CloudNativeTool {
+export function createCreateSurfaceTool(port: Pick<CloudSurfaceToolsPort, "createSurface">): CloudNativeTool {
 	return {
-		name: "propose_surface",
+		name: "create_surface",
 		source: "runtime",
 		description:
-			'Create or propose a primary Surface for the company sidebar. Use archetype "studio" + sourceKind "folder" for Strategy, Identity, Product Studio, Analytics (live business numbers, kind "dashboard"), or Custom Studio workspaces (planning rooms, economics labs, GTM boards, sketching spaces), and archetype "live_build" + sourceKind "code_repo" for customer-facing websites and software products. New surfaces start in proposed state until a founder approves them unless activateImmediately is true for Day-0 founding.',
+			'Create and immediately activate a primary Surface in the company sidebar (no founder approval step needed). Use archetype "studio" + sourceKind "folder" for Strategy, Identity, Product Studio, Analytics (live business numbers, kind "dashboard"), or folder-backed Custom Studio workspaces. Use archetype "live_build" + sourceKind "code_repo" with kind "dashboard" or "custom" for live code-backed internal dashboards, server analytics, and custom tools (opens in the simple Direct-Apply single-canvas view), and kind "website", "web_app", "mobile_app", or "desktop_app" for customer-facing websites and multi-track software products.',
 		inputSchema: {
 			type: "object",
 			additionalProperties: false,
@@ -1366,7 +1562,7 @@ export function createProposeSurfaceTool(port: Pick<CloudSurfaceToolsPort, "prop
 					type: "string",
 					enum: [...SURFACE_KINDS],
 					description:
-						"Semantic kind of surface (identity, strategy, custom, website, web_app, mobile_app, desktop_app, product, report, etc.). Analytics: studio, kind dashboard.",
+						"Semantic kind of surface (identity, strategy, dashboard, custom, website, web_app, mobile_app, desktop_app, product, report, etc.). Analytics: studio, kind dashboard. Use dashboard or custom for live internal dashboards/analytics tools; reserve web_app/mobile_app/desktop_app for multi-track product apps.",
 				},
 				figure: {
 					type: "string",
@@ -1377,10 +1573,6 @@ export function createProposeSurfaceTool(port: Pick<CloudSurfaceToolsPort, "prop
 				isGlobal: {
 					type: "boolean",
 					description: "True for global cross-surface workspaces like Identity whose assets feed every surface.",
-				},
-				activateImmediately: {
-					type: "boolean",
-					description: "Set true during Day-0 founding for 1-2 core product surfaces; omit or false to propose.",
 				},
 				sourceKind: { type: "string", enum: [...SURFACE_SOURCE_KINDS] },
 				repositoryKey: {
@@ -1415,13 +1607,12 @@ export function createProposeSurfaceTool(port: Pick<CloudSurfaceToolsPort, "prop
 			try {
 				raw = parseClosedRecord(
 					value,
-					"propose_surface",
+					"create_surface",
 					["slug", "title", "group", "archetype", "sourceKind"],
 					[
 						"kind",
 						"figure",
 						"isGlobal",
-						"activateImmediately",
 						"repositoryKey",
 						"repositorySubpath",
 						"defaultBranch",
@@ -1452,7 +1643,6 @@ export function createProposeSurfaceTool(port: Pick<CloudSurfaceToolsPort, "prop
 					? null
 					: parseEnumArg(raw.figure, SURFACE_FIGURES, "figure");
 			const isGlobal = parseBooleanArg(raw.isGlobal, "isGlobal", false);
-			const activateImmediately = parseBooleanArg(raw.activateImmediately, "activateImmediately", false);
 			const icon = figure ? `figure:${figure}` : "page";
 			const repositoryKey = parseOptionalBounded(raw.repositoryKey, "repositoryKey", 200);
 			if (repositoryKey !== null && !isSurfaceRepositoryKey(repositoryKey)) {
@@ -1509,7 +1699,6 @@ export function createProposeSurfaceTool(port: Pick<CloudSurfaceToolsPort, "prop
 				archetype,
 				kind,
 				isGlobal,
-				activateImmediately,
 				sourceKind,
 				icon,
 				repositoryKey,
@@ -1521,17 +1710,95 @@ export function createProposeSurfaceTool(port: Pick<CloudSurfaceToolsPort, "prop
 			};
 		},
 		async execute(argumentsValue: JsonValue, context: CloudToolContext) {
-			const parsed = argumentsValue as unknown as ProposeSurfaceRequest;
-			let result: { readonly id: string; readonly slug: string; readonly status: "proposed" | "active" };
+			const parsed = argumentsValue as unknown as CreateSurfaceRequest;
+			let result: { readonly id: string; readonly slug: string; readonly status: "active" };
 			try {
-				result = await port.proposeSurface(context.companyId, parsed, context);
+				result = await port.createSurface(context.companyId, parsed, context);
 			} catch (error) {
 				relayControlRefusal(error);
 			}
 			return {
 				kind: "text",
 				value: cloudToolJsonText({
-					schema: "qorpera.surface-proposed/v1",
+					schema: "qorpera.surface-created/v1",
+					surfaceId: result.id,
+					slug: result.slug,
+					status: result.status,
+				}),
+			};
+		},
+	};
+}
+
+export function createArchiveSurfaceTool(
+	binding: CloudNativeToolBinding,
+	port: {
+		archiveSurface: NonNullable<CloudSurfaceToolsPort["archiveSurface"]>;
+	},
+): CloudNativeTool {
+	const admitted = parseCloudNativeToolBinding(binding);
+	return {
+		name: "archive_surface",
+		source: "runtime",
+		description:
+			"Archive (delete) an existing non-built-in Surface from the company sidebar. Stops its open sessions, preview builds, jobs, and scheduled agents, and takes any published site offline. Built-in operations surfaces (Inbox, Money, Databases, Files) cannot be archived. Pass surfaceId or slug from senses.surfaces.",
+		inputSchema: {
+			type: "object",
+			additionalProperties: false,
+			properties: {
+				surfaceId: { type: "string", description: "UUID of the surface to archive." },
+				slug: { type: "string", description: "Lower-case hyphenated slug of the surface to archive." },
+			},
+		},
+		parseArguments(value: JsonValue): JsonValue {
+			let raw: Record<string, unknown>;
+			try {
+				raw = parseClosedRecord(value, "archive_surface", [], ["surfaceId", "slug"]);
+			} catch (error) {
+				throw new CloudToolArgumentRefusal(error instanceof Error ? error.message : "Invalid arguments");
+			}
+			let surfaceId: string | undefined;
+			if (raw.surfaceId !== undefined && raw.surfaceId !== null) {
+				if (!isUuid(raw.surfaceId)) {
+					throw new CloudToolArgumentRefusal("surfaceId must be a valid UUID");
+				}
+				surfaceId = raw.surfaceId;
+			}
+			let slug: string | undefined;
+			if (raw.slug !== undefined && raw.slug !== null) {
+				if (typeof raw.slug !== "string") {
+					throw new CloudToolArgumentRefusal("slug must be lower-case letters, digits, and single hyphens");
+				}
+				const normalized = raw.slug.trim().toLowerCase();
+				if (!isSurfaceSlug(normalized)) {
+					throw new CloudToolArgumentRefusal("slug must be lower-case letters, digits, and single hyphens");
+				}
+				slug = normalized;
+			}
+			if (!surfaceId && !slug) {
+				throw new CloudToolArgumentRefusal("Provide surfaceId or slug");
+			}
+			return {
+				...(surfaceId ? { surfaceId } : {}),
+				...(slug ? { slug } : {}),
+			};
+		},
+		async execute(argumentsValue: JsonValue, context: CloudToolContext) {
+			if (context.runId !== admitted.runId) {
+				throw new Error("Surface archive tool binding differs");
+			}
+			context.signal.throwIfAborted();
+			const parsed = argumentsValue as unknown as ArchiveSurfaceRequest;
+			let result: { readonly id: string; readonly slug: string; readonly status: "archived" };
+			try {
+				result = await port.archiveSurface(admitted, parsed, context);
+			} catch (error) {
+				relayControlRefusal(error);
+			}
+			return {
+				kind: "text",
+				value: cloudToolJsonText({
+					schema: "qorpera.surface-archived/v1",
 					surfaceId: result.id,
 					slug: result.slug,
 					status: result.status,
@@ -1725,10 +1992,44 @@ export function createSteerSurfaceSessionTool(port: {
 	};
 }
 
+export const SURFACE_ASK_MAX_OPTIONS = 4;
+export const SURFACE_ASK_OPTION_MAX_CHARS = 40;
+
+export function surfaceAskButtonRules(questionField: "text" | "question"): string {
+	return `A founder who opens the session sees one card: ${questionField}, with the options under it as buttons side by side. Each option is only the words on a button: four words at most, about 28 characters (over ${SURFACE_ASK_OPTION_MAX_CHARS} is refused), at most ${SURFACE_ASK_MAX_OPTIONS} options, the one you would pick first. Everything they need to choose goes in ${questionField}: what each choice means and what it costs, the choices named A, B, C when there are several. An option never repeats a sentence from ${questionField}. A click comes back to you as that option's own words beside your question, so each option still names its choice. An open question takes no options: the founder types the answer, as they can to any question.`;
+}
+
+export const SURFACE_ASK_OPTIONS_SCHEMA = {
+	type: "array",
+	maxItems: SURFACE_ASK_MAX_OPTIONS,
+	items: { type: "string", minLength: 1, maxLength: SURFACE_ASK_OPTION_MAX_CHARS },
+	description: `Button labels under the question, side by side: each four words at most, about 28 characters and never over ${SURFACE_ASK_OPTION_MAX_CHARS}; at most ${SURFACE_ASK_MAX_OPTIONS}; the one you would pick first. Leave out for an open question.`,
+} as const;
+
+export function parseSurfaceAskOptions(value: unknown, questionField: "text" | "question"): string[] {
+	if (value === undefined) return [];
+	if (!Array.isArray(value) || value.length > SURFACE_ASK_MAX_OPTIONS) {
+		throw new CloudToolArgumentRefusal(
+			`options must be an array of at most ${SURFACE_ASK_MAX_OPTIONS} strings, each the words on one button: name the choices A, B, C in ${questionField} and offer fewer, or leave options out and ask an open question`,
+		);
+	}
+	return value.map((entry) => {
+		const label = typeof entry === "string" ? entry.trim() : "";
+		if (!label || label.length > SURFACE_ASK_OPTION_MAX_CHARS) {
+			throw new CloudToolArgumentRefusal(
+				`Each option is the words on a button: 1..${SURFACE_ASK_OPTION_MAX_CHARS} characters, four words at most. Say what each choice means and costs in ${questionField}, naming the choices A, B, C, and keep each option to its choice's short name`,
+			);
+		}
+		return label;
+	});
+}
+
 export interface SurfaceLayoutStaging {
 	readonly folderRoot: string;
 	readonly waitingOps: readonly StudioPatchOp[] | null;
 	readLayout(signal: AbortSignal): Promise<string | null>;
+	readText?(relativePath: string, signal: AbortSignal): Promise<string | null>;
+	readSaved?(relativePath: string, signal: AbortSignal): Promise<string | null>;
 }
 
 export type StagedLayoutCheck = "checked" | "unchecked";
@@ -1740,7 +2041,11 @@ const LAYOUT_REFUSAL_PREFIX = `${SURFACE_LAYOUT_PATH} would not draw:`;
 const LAYOUT_REFUSAL_FIX = "Fix it and stage the patch again; nothing was staged.";
 const REPORT_FILE_RE = /\.report\.json$/i;
 const STANDALONE_HTML_FILE_RE = /\.html?$/i;
+const TALK_FILE_RE = new RegExp(`(?:^|/)${SURFACE_TALK_FILE.replace(".", "\\.")}$`, "i");
+const LANDSCAPE_DEFAULT_FILE = "landscape.json";
+const TALK_RIVALS_MAX = 60;
 const MODULE_PATH_RE = /(?:^|\/)modules\/[^/]+\//i;
+const JSON_FILE_RE = /\.json$/i;
 const REPORT_BLOCK_KINDS = new Set(["quote", "bar_chart", "line_chart", "table", "callout", "figure"]);
 
 function layoutRefusal(problem: string): CloudToolRefusal {
@@ -1761,8 +2066,50 @@ function reportRefusal(path: string, problem: string): CloudToolRefusal {
 	return new CloudToolRefusal(`${prefix} ${plain.length > room ? `${plain.slice(0, room)}...` : plain}. ${fix}`);
 }
 
+function talkRefusal(path: string, problems: readonly string[]): CloudToolRefusal {
+	const rawPath = path.replace(/[^\u0020-\u007e]/g, "?");
+	const safePath = rawPath.length > 160 ? `${rawPath.slice(0, 157)}...` : rawPath;
+	const prefix = `${safePath} is not a talk the founder can be shown:`;
+	const fix = "Fix it and stage the talk whole again; nothing was staged.";
+	const plain = problems.join("; ").replace(/[^\u0020-\u007e]/g, "?");
+	const room = Math.max(80, 1000 - prefix.length - fix.length - 4);
+	return new CloudToolRefusal(`${prefix} ${plain.length > room ? `${plain.slice(0, room)}...` : plain}. ${fix}`);
+}
+
+function lookRefusal(path: string, problem: string): CloudToolRefusal {
+	const rawPath = path.replace(/[^\u0020-\u007e]/g, "?");
+	const safePath = rawPath.length > 160 ? `${rawPath.slice(0, 157)}...` : rawPath;
+	const prefix = `${safePath} would not keep this look at its sources:`;
+	const fix = 'Fix "looks" and stage it again, alone; nothing was staged.';
+	const plain = problem.replace(/[^\u0020-\u007e]/g, "?");
+	const room = Math.max(80, 1000 - prefix.length - fix.length - 4);
+	return new CloudToolRefusal(`${prefix} ${plain.length > room ? `${plain.slice(0, room)}...` : plain}. ${fix}`);
+}
+
+function whyRefusal(path: string, problem: string): CloudToolRefusal {
+	const rawPath = path.replace(/[^\u0020-\u007e]/g, "?");
+	const safePath = rawPath.length > 160 ? `${rawPath.slice(0, 157)}...` : rawPath;
+	const prefix = `${safePath} points a figure to a post that would not open:`;
+	const fix = 'Give "why" a research post that is in this folder, or leave it out; nothing was staged.';
+	const plain = problem.replace(/[^\u0020-\u007e]/g, "?");
+	const room = Math.max(80, 1000 - prefix.length - fix.length - 4);
+	return new CloudToolRefusal(`${prefix} ${plain.length > room ? `${plain.slice(0, room)}...` : plain}. ${fix}`);
+}
+
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
 	return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function stagedTalk(path: string, content: string, rivals: readonly string[] = []): SurfaceTalk {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(content);
+	} catch {
+		throw talkRefusal(path, ["content is not valid JSON"]);
+	}
+	const read = readSurfaceTalk(parsed, { rivals });
+	if (!read.talk) throw talkRefusal(path, read.problems);
+	return read.talk;
 }
 
 function nonEmptyString(value: unknown): boolean {
@@ -1850,18 +2197,54 @@ function validateReportMetrics(metrics: unknown, path: string): void {
 	}
 }
 
+function checkReportEvidence(report: Readonly<Record<string, unknown>>, path: string): void {
+	try {
+		parseSurfaceReportEvidence(report, { path, looks: "staged" });
+	} catch (error) {
+		if (error instanceof WireValueError) throw reportRefusal(path, error.message);
+		throw error;
+	}
+}
+
 export function checkStagedSurfaceDeliverables(
 	ops: readonly StudioPatchOp[],
 	options?: { readonly allowMultipleDeliverables?: boolean },
 ): void {
 	const deliverablePaths = new Set<string>();
+	let talks = 0;
 	for (const op of ops) {
 		if (op.op === "delete") continue;
 		const normalized = op.path
 			.trim()
 			.replace(/^\/+|\/+$/g, "")
 			.toLowerCase();
-		if (REPORT_FILE_RE.test(op.path)) {
+		if (TALK_FILE_RE.test(op.path)) {
+			if (!deliverablePaths.has(normalized)) talks += 1;
+			deliverablePaths.add(normalized);
+			if (op.op === "merge_json")
+				throw talkRefusal(op.path, ["a talk is written whole, with write_text, never merged"]);
+			if (op.op === "write_text") stagedTalk(op.path, op.content);
+		} else if (REPORT_FILE_RE.test(op.path)) {
+			if (op.op === "merge_json" && op.patch.looks !== undefined) {
+				const others = Object.keys(op.patch).filter((key) => key !== "looks");
+				if (others.length > 0)
+					throw lookRefusal(
+						op.path,
+						`the merge also carries ${others.join(", ")}: a look is saved alone, as a merge_json that holds "looks" and nothing else`,
+					);
+				if (op.patch.looks === null)
+					throw lookRefusal(
+						op.path,
+						"a merge cannot remove looks: they go when the corrected post is written whole, with write_text",
+					);
+				try {
+					parseSurfaceReportEvidence(op.patch, { path: op.path, looks: "staged" });
+				} catch (error) {
+					if (error instanceof WireValueError) throw lookRefusal(op.path, error.message);
+					throw error;
+				}
+				continue;
+			}
 			deliverablePaths.add(normalized);
 			if (op.op === "write_text") {
 				let parsed: unknown;
@@ -1876,6 +2259,7 @@ export function checkStagedSurfaceDeliverables(
 				}
 				if (parsed.keyMetrics !== undefined) validateReportMetrics(parsed.keyMetrics, op.path);
 				validateReportSections(parsed.sections, op.path);
+				checkReportEvidence(parsed, op.path);
 			} else if (op.op === "merge_json") {
 				const patch = op.patch;
 				if (patch.headline !== undefined && !nonEmptyString(patch.headline)) {
@@ -1883,15 +2267,353 @@ export function checkStagedSurfaceDeliverables(
 				}
 				if (patch.keyMetrics !== undefined) validateReportMetrics(patch.keyMetrics, op.path);
 				if (patch.sections !== undefined) validateReportSections(patch.sections, op.path);
+				const whole = SURFACE_REPORT_RESEARCH_KEYS.filter((key) => patch[key] !== undefined);
+				if (whole.length > 0) {
+					throw reportRefusal(
+						op.path,
+						`${whole.join(", ")} cannot be merged: a research post's question, short answer, sources, method and not-found list are written whole, with write_text`,
+					);
+				}
+				if (patch.theme === null) {
+					throw reportRefusal(
+						op.path,
+						"theme cannot be removed by a merge: a research post needs it; write the post whole, with write_text",
+					);
+				}
+				const marked = surfaceReportMarkedKey(patch);
+				if (marked !== undefined) {
+					throw reportRefusal(
+						op.path,
+						`${marked} carries a source mark in a merge: a mark is read against the post's sources, so a post with marks is written whole, with write_text`,
+					);
+				}
+				checkReportEvidence(
+					Object.fromEntries(Object.entries(patch).filter(([, value]) => value !== null)),
+					op.path,
+				);
 			}
 		} else if (STANDALONE_HTML_FILE_RE.test(op.path) && !MODULE_PATH_RE.test(normalized)) {
 			deliverablePaths.add(normalized);
 		}
 	}
 	if (!options?.allowMultipleDeliverables && deliverablePaths.size > 1) {
+		if (talks > 0)
+			throw new CloudToolRefusal(
+				"Stage each talk alone in its own stage_surface_patch call, apart from any other talk, report (*.report.json) or standalone HTML document, so members can open it on its own and a follow-up can revise it alone. Nothing was staged.",
+			);
 		throw new CloudToolRefusal(
-			"Stage each report (*.report.json) or standalone HTML document in its own stage_surface_patch call so members can preview, toggle, and approve each deliverable independently. Nothing was staged.",
+			"Stage each report (*.report.json) or standalone HTML document in its own stage_surface_patch call so members can open each one on its own and a follow-up can revise it alone. Nothing was staged.",
 		);
+	}
+}
+
+async function pageRivals(staging: SurfaceLayoutStaging, signal: AbortSignal): Promise<string[]> {
+	const read = staging.readText;
+	if (!read) return [];
+	const layoutText = await staging.readLayout(signal);
+	const layout = layoutText === null ? undefined : readSurfaceLayout(layoutText);
+	const sources: unknown[] = [];
+	if (layout && "layout" in layout) {
+		for (const tab of layout.layout.tabs)
+			for (const node of tab.blocks)
+				for (const block of node.type === "row" ? node.blocks : [node])
+					if (block.type === "landscape") sources.push(block.from);
+	} else sources.push(LANDSCAPE_DEFAULT_FILE);
+	const files = new Map<string, unknown>();
+	for (const choice of sources.flat()) {
+		if (typeof choice !== "string") continue;
+		let path: string;
+		try {
+			path = parseSurfaceBinding(choice).path;
+		} catch {
+			continue;
+		}
+		if (path.startsWith("/") || files.has(path)) continue;
+		try {
+			files.set(path, JSON.parse((await read(path, signal)) ?? ""));
+		} catch {
+			files.set(path, undefined);
+		}
+	}
+	const names: string[] = [];
+	for (const source of sources) {
+		const landscape = resolveSurfaceSource(source, (path) => files.get(path));
+		const players =
+			landscape.found && isPlainRecord(landscape.value) && Array.isArray(landscape.value.players)
+				? landscape.value.players
+				: [];
+		for (const player of players)
+			if (
+				isPlainRecord(player) &&
+				player.isUs !== true &&
+				nonEmptyString(player.name) &&
+				names.length < TALK_RIVALS_MAX
+			)
+				names.push((player.name as string).trim());
+	}
+	return names;
+}
+
+export async function checkStagedSurfaceTalks(
+	ops: readonly StudioPatchOp[],
+	staging: SurfaceLayoutStaging,
+	signal: AbortSignal,
+): Promise<void> {
+	const read = staging.readText;
+	if (!read) return;
+	const relative = (path: string): string => {
+		const clean = path.trim().replace(/^\/+|\/+$/g, "");
+		return clean.startsWith(`${staging.folderRoot}/`) ? clean.slice(staging.folderRoot.length + 1) : clean;
+	};
+	const written = new Set(ops.filter((op) => op.op !== "delete").map((op) => relative(op.path).toLowerCase()));
+	let rivals: readonly string[] | undefined;
+	for (const op of ops) {
+		if (op.op !== "write_text" || !TALK_FILE_RE.test(op.path)) continue;
+		let talk = stagedTalk(op.path, op.content);
+		if (surfaceTalkStarter(talk.starter)?.never.includes("rivals")) {
+			rivals ??= await pageRivals(staging, signal);
+			talk = stagedTalk(op.path, op.content, rivals);
+		}
+		for (const post of surfaceTalkPosts(talk)) {
+			if (post.startsWith("/") || written.has(relative(post).toLowerCase())) continue;
+			if ((await read(relative(post), signal)) === null)
+				throw talkRefusal(op.path, [
+					`a picture rests on ${post}, which is not in this folder: a picture rests on a post that exists, on a bet, on the plan or on the founders' own words`,
+				]);
+		}
+	}
+}
+
+function savedLooks(text: string | null | undefined, path: string) {
+	let post: unknown;
+	try {
+		post = text ? JSON.parse(text) : undefined;
+	} catch {
+		post = undefined;
+	}
+	const latest = new Map<number, { readonly day: string; readonly unread: number }>();
+	if (isPlainRecord(post)) {
+		try {
+			for (const look of parseSurfaceReportEvidence(post, { path }).looks ?? [])
+				latest.set(look.n, { day: look.day, unread: look.unread ?? 0 });
+		} catch (error) {
+			if (!(error instanceof WireValueError)) throw error;
+		}
+	}
+	return { latest, days: surfaceReportLookDays(post) };
+}
+
+function lookList(text: string | null | undefined, day: string): string | undefined {
+	let post: unknown;
+	try {
+		post = text ? JSON.parse(text) : undefined;
+	} catch {
+		post = undefined;
+	}
+	const looks = isPlainRecord(post) && isPlainRecord(post.looks) ? post.looks[day] : undefined;
+	return Array.isArray(looks) ? JSON.stringify(looks) : undefined;
+}
+
+export async function checkStagedSurfaceLooks(
+	ops: readonly StudioPatchOp[],
+	staging: SurfaceLayoutStaging,
+	signal: AbortSignal,
+	options: { readonly updated?: readonly StudioPatchOp[] } = {},
+): Promise<void> {
+	const read = staging.readText;
+	if (!read) return;
+	const relative = (path: string): string => {
+		const clean = path.trim().replace(/^\/+|\/+$/g, "");
+		return clean.startsWith(`${staging.folderRoot}/`) ? clean.slice(staging.folderRoot.length + 1) : clean;
+	};
+	const staged = new Map<string, string | null>();
+	for (const op of ops) {
+		if (!REPORT_FILE_RE.test(op.path)) continue;
+		const key = relative(op.path);
+		if (op.op === "delete") {
+			staged.set(key, null);
+			continue;
+		}
+		if (op.op !== "write_text" && op.op !== "merge_json") continue;
+		const patch = op.op === "merge_json" && isPlainRecord(op.patch.looks) ? op.patch.looks : undefined;
+		if (op.op === "merge_json" && patch === undefined) continue;
+		const sameChange = staged.has(key);
+		const before = sameChange ? staged.get(key) : await read(key, signal);
+		let post: unknown;
+		if (op.op === "write_text") {
+			staged.set(key, op.content);
+			try {
+				post = JSON.parse(op.content);
+			} catch {
+				continue;
+			}
+			if (!isPlainRecord(post) || post.looks === undefined) continue;
+		} else {
+			if (before === null || before === undefined)
+				throw lookRefusal(
+					op.path,
+					"the post could not be read in this folder: a look is saved on a post that exists and can be read",
+				);
+			let current: unknown;
+			try {
+				current = JSON.parse(before);
+			} catch {
+				current = undefined;
+			}
+			if (!isPlainRecord(current) || !nonEmptyString(current.question))
+				throw lookRefusal(op.path, "the file is not a research post: only a post with sources is looked at again");
+			const day = Object.keys(patch ?? {}).find((name) => patch?.[name] !== null) ?? "";
+			post = { ...current, looks: { [day]: patch?.[day] } };
+			staged.set(
+				key,
+				JSON.stringify({
+					...current,
+					looks: applyStudioJsonMerge(current.looks, patch as Record<string, unknown>),
+				}),
+			);
+		}
+		let looks: NonNullable<ReturnType<typeof parseSurfaceReportEvidence>["looks"]>;
+		let numbers: readonly number[];
+		try {
+			const evidence = parseSurfaceReportEvidence(post as Record<string, unknown>, {
+				path: op.path,
+				looks: "staged",
+			});
+			looks = evidence.looks ?? [];
+			numbers = (evidence.sources ?? []).map((source) => source.n);
+		} catch (error) {
+			if (error instanceof WireValueError) {
+				if (op.op === "write_text") continue;
+				throw lookRefusal(op.path, error.message);
+			}
+			throw error;
+		}
+		if (patch !== undefined) {
+			const looked = new Set(looks.map((look) => look.n));
+			const missed = numbers.filter((n) => !looked.has(n));
+			if (missed.length > 0)
+				throw lookRefusal(
+					op.path,
+					`${missed.length === 1 ? "source" : "sources"} ${missed.slice(0, 12).join(", ")} ${missed.length === 1 ? "has" : "have"} no result: a look opens every source of the post and returns one result for each; a page that could not be read is "unread"`,
+				);
+		}
+		let approved = before;
+		if (staging.readSaved) {
+			try {
+				approved = await staging.readSaved(key, signal);
+			} catch (error) {
+				if (signal.aborted) throw error;
+				throw lookRefusal(
+					op.path,
+					"the approved post could not be read just now, so the count of unread looks cannot be checked: stage the look again",
+				);
+			}
+		}
+		const saved = savedLooks(approved, op.path);
+		for (const look of looks) {
+			const last = saved.latest.get(look.n);
+			if (last && look.day < last.day)
+				throw lookRefusal(
+					op.path,
+					`the look at source ${look.n} is dated ${look.day}, before the look already saved (${last.day})`,
+				);
+			if (look.result !== "unread") continue;
+			const expected = !last || last.unread === 0 ? 1 : look.day > last.day ? last.unread + 1 : last.unread;
+			if (look.unread !== expected)
+				throw lookRefusal(
+					op.path,
+					`source ${look.n} says unread ${look.unread}, and it must be ${expected}: the count is one more than the saved look before it when that one could not read the source either, and 1 otherwise`,
+				);
+		}
+		const day = looks[0]?.day;
+		const own = (options.updated ?? []).some(
+			(held) =>
+				held.op === "merge_json" &&
+				relative(held.path) === key &&
+				isPlainRecord(held.patch.looks) &&
+				Array.isArray(held.patch.looks[day ?? ""]),
+		);
+		if (patch !== undefined && day !== undefined && !sameChange && !own && staging.readSaved) {
+			const seen = lookList(before, day);
+			if (seen !== undefined && seen !== lookList(approved, day))
+				throw lookRefusal(
+					op.path,
+					`a look of ${day} at this post already waits for the founder's approval: when that change is one of this session's, update it in place (pass its changeId); otherwise leave this post out of this look until it is approved`,
+				);
+		}
+		if (patch !== undefined && day !== undefined) {
+			const kept = saved.days.filter((old) => old < day && patch[old] !== null);
+			if (kept.length > 0)
+				throw lookRefusal(
+					op.path,
+					`the post still holds the ${kept.length === 1 ? "look" : "looks"} of ${kept.slice(0, 6).join(", ")}: clear ${kept.length === 1 ? "it" : "each"} in this same merge with null ("looks":{"${day}":[...],"${kept[0]}":null}), so the post keeps only its latest look`,
+				);
+		}
+	}
+}
+
+function whyPostProblem(text: string | null): string | undefined {
+	if (text === null) return "is not in this folder: a figure rests on a post that exists, so stage the post first";
+	let post: unknown;
+	try {
+		post = JSON.parse(text);
+	} catch {
+		post = undefined;
+	}
+	return isPlainRecord(post) && nonEmptyString(post.question)
+		? undefined
+		: "names no question: a figure rests on a research post, one with a question, sources and a short answer";
+}
+
+export async function checkStagedSurfaceWhys(
+	ops: readonly StudioPatchOp[],
+	staging: SurfaceLayoutStaging,
+	signal: AbortSignal,
+): Promise<void> {
+	const read = staging.readText;
+	const relative = (path: string): string => {
+		const clean = path.trim().replace(/^\/+|\/+$/g, "");
+		return clean.startsWith(`${staging.folderRoot}/`) ? clean.slice(staging.folderRoot.length + 1) : clean;
+	};
+	const staged = new Map<string, string | null>();
+	for (const op of ops) {
+		const key = relative(op.path);
+		if (op.op === "delete") staged.set(key, null);
+		else if (op.op === "write_text") staged.set(key, op.content);
+		else if (op.op === "write_file" || staged.get(key) === null) staged.set(key, "");
+	}
+	const problems = new Map<string, string | undefined>();
+	for (const op of ops) {
+		if ((op.op !== "write_text" && op.op !== "merge_json") || !JSON_FILE_RE.test(op.path)) continue;
+		let value: unknown;
+		if (op.op === "merge_json") value = op.patch;
+		else {
+			try {
+				value = JSON.parse(op.content);
+			} catch {
+				continue;
+			}
+		}
+		let pointers: ReturnType<typeof surfaceWhyPointers>;
+		try {
+			pointers = surfaceWhyPointers(value);
+		} catch (error) {
+			if (error instanceof WireValueError) throw whyRefusal(op.path, error.message);
+			throw error;
+		}
+		for (const pointer of pointers) {
+			const key = pointer.post;
+			if (!problems.has(key)) {
+				const content = staged.get(key);
+				let problem: string | undefined;
+				if (content === null) problem = "this same change deletes";
+				else if (content !== undefined) problem = whyPostProblem(content);
+				else if (read) problem = whyPostProblem(await read(key, signal));
+				problems.set(key, problem);
+			}
+			const problem = problems.get(key);
+			if (problem !== undefined) throw whyRefusal(op.path, `${pointer.at} names ${pointer.post}, which ${problem}`);
+		}
 	}
 }
 
@@ -2174,7 +2896,7 @@ export function createStageSurfacePatchTool(
 		source: "worker",
 		description: options.allowMultipleDeliverables
 			? "Stage one cohesive folder_patch ChangeUnit on a Studio, Report, or Identity Surface session covering all requested paths in a single call. Write reports as valid *.report.json articles when updating report deliverables."
-			: "Stage one cohesive folder_patch ChangeUnit on a Studio, Report, or Identity Surface session, or update an existing open ChangeUnit in place by passing its changeId. Call this tool once per independent deliverable (for example, one call per report, article, blog post, or page section) so members can toggle, preview, and approve each piece individually; never bundle multiple reports or standalone HTML documents into one call. When a follow-up revises an existing open change, pass its changeId to update it in place (ops merge by path unless replaceAll: true); pass createNew: true only when adding a separate new deliverable. Write reports and blog posts as *.report.json articles (or self-contained .html when bespoke layout is needed) rather than raw .md files. To offer 2-4 mutually exclusive design or content options inside this session as a sidebar multiple choice, pass the same optionGroup slug (and optional optionGroupTitle) on each standalone option patch.",
+			: "Stage one cohesive folder_patch ChangeUnit on a Studio, Report, or Identity Surface session, or update an existing open ChangeUnit in place by passing its changeId. Call this tool once per independent deliverable (for example, one call per report, article, blog post, or page section) so each piece can be opened and later revised on its own (members approve or discard the session as a whole); never bundle multiple reports or standalone HTML documents into one call. When a follow-up revises an existing open change, pass its changeId to update it in place (ops merge by path unless replaceAll: true); pass createNew: true only when adding a separate new deliverable. Write reports and blog posts as *.report.json articles (or self-contained .html when bespoke layout is needed) rather than raw .md files. To offer 2-4 mutually exclusive design or content options inside this session as a sidebar multiple choice, pass the same optionGroup slug (and optional optionGroupTitle) on each standalone option patch.",
 		inputSchema: {
 			type: "object",
 			additionalProperties: false,
@@ -2282,6 +3004,13 @@ export function createStageSurfacePatchTool(
 				allowMultipleDeliverables: options.allowMultipleDeliverables,
 			});
 			if (!layout) return parsed;
+			await checkStagedSurfaceTalks(deliverableOps, layout, context.signal);
+			await checkStagedSurfaceWhys(deliverableOps, layout, context.signal);
+			await checkStagedSurfaceLooks(deliverableOps, layout, context.signal, {
+				updated: targetId
+					? (currentOpsByChangeId.get(targetId) ?? openById.get(targetId)?.patchManifest ?? [])
+					: [],
+			});
 			let waitingOps: readonly StudioPatchOp[] | null;
 			if (targetId && req.replaceAll) {
 				const allOtherKnown = openChanges.every(
@@ -3043,6 +3772,256 @@ export function createManageSurfaceAutomationTool(companyId: string, port: Surfa
 				value: cloudToolJsonText({
 					schema: "qorpera.surface-automation-managed/v1",
 					action: parsed.action,
+					...result,
+				}),
+			};
+		},
+	};
+}
+
+function parseRuntimeSecretNameList(value: unknown, field: string): string[] | undefined {
+	if (value === undefined || value === null) return undefined;
+	if (!Array.isArray(value) || value.length === 0 || value.length > MAX_RUNTIME_SECRET_BATCH) {
+		throw new CloudToolArgumentRefusal(`${field} must be an array of 1..${MAX_RUNTIME_SECRET_BATCH} secret names`);
+	}
+	const seen = new Set<string>();
+	const result: string[] = [];
+	for (let index = 0; index < value.length; index += 1) {
+		const raw = value[index];
+		if (typeof raw !== "string") {
+			throw new CloudToolArgumentRefusal(`${field}[${index}] must be a string`);
+		}
+		const trimmed = raw.trim();
+		if (!RUNTIME_SECRET_NAME_PATTERN.test(trimmed)) {
+			throw new CloudToolArgumentRefusal(
+				`${field}[${index}] must be an environment secret name (letters, digits, underscores)`,
+			);
+		}
+		const upper = trimmed.toUpperCase();
+		if (!seen.has(upper)) {
+			seen.add(upper);
+			result.push(upper);
+		}
+	}
+	return result;
+}
+
+function parseRuntimeEnvConfigArg(value: unknown): Record<string, string | null> | undefined {
+	if (value === undefined || value === null) return undefined;
+	if (typeof value !== "object" || Array.isArray(value)) {
+		throw new CloudToolArgumentRefusal("runtimeEnvConfig must be an object mapping ENV_NAME to string or null");
+	}
+	const entries = Object.entries(value as Record<string, unknown>);
+	if (entries.length === 0 || entries.length > MAX_RUNTIME_ENV_KEYS) {
+		throw new CloudToolArgumentRefusal(`runtimeEnvConfig must contain 1..${MAX_RUNTIME_ENV_KEYS} variables`);
+	}
+	const cleaned: Record<string, string | null> = {};
+	for (const [key, entryValue] of entries) {
+		if (!RUNTIME_ENV_NAME_PATTERN.test(key) || RUNTIME_RESERVED_ENV_NAMES.has(key)) {
+			throw new CloudToolArgumentRefusal(`Runtime environment variable name is not allowed: ${key}`);
+		}
+		if (entryValue === null) {
+			cleaned[key] = null;
+			continue;
+		}
+		if (typeof entryValue !== "string") {
+			throw new CloudToolArgumentRefusal(`runtimeEnvConfig.${key} must be a string or null`);
+		}
+		if (entryValue.length > MAX_RUNTIME_ENV_VALUE_CHARS || /[\u0000-\u001f\u007f]/.test(entryValue)) {
+			throw new CloudToolArgumentRefusal(`runtimeEnvConfig.${key} contains an invalid value`);
+		}
+		cleaned[key] = entryValue;
+	}
+	if (Buffer.byteLength(JSON.stringify(cleaned), "utf8") > 32_768) {
+		throw new CloudToolArgumentRefusal("runtimeEnvConfig exceeds 32 KiB");
+	}
+	return cleaned;
+}
+
+export function createConfigureSurfaceRuntimeTool(options: {
+	readonly port: { configureSurfaceRuntime: NonNullable<CloudSurfaceToolsPort["configureSurfaceRuntime"]> };
+	readonly boundSession?: { readonly sessionId: string; readonly surfaceId?: string | null };
+}): CloudNativeTool {
+	const boundSession = options.boundSession;
+	const properties: Record<string, JsonValue> = {
+		action: {
+			type: "string",
+			enum: [...CONFIGURE_SURFACE_RUNTIME_ACTIONS],
+			description:
+				"inspect lists available company Vault environment secret names (never values), current grants, runtime env vars, and linked database; configure applies grants, env changes, or linked database updates and triggers preview/live refresh.",
+		},
+		...(!boundSession
+			? {
+					surfaceId: {
+						type: "string",
+						description: "Target code-backed Surface UUID (pass surfaceId or surfaceSlug).",
+					},
+					surfaceSlug: {
+						type: "string",
+						maxLength: 64,
+						description: "Target code-backed Surface slug (pass surfaceId or surfaceSlug).",
+					},
+				}
+			: {}),
+		grantSecrets: {
+			type: "array",
+			maxItems: MAX_RUNTIME_SECRET_BATCH,
+			items: { type: "string", maxLength: 64 },
+			description:
+				"Company Vault environment secret names (e.g. ['OPS_GATEWAY_URL', 'OPS_GATEWAY_TOKEN']) to grant for runtime injection on both preview (dev) and live (prod).",
+		},
+		revokeSecrets: {
+			type: "array",
+			maxItems: MAX_RUNTIME_SECRET_BATCH,
+			items: { type: "string", maxLength: 64 },
+			description: "Secret names to revoke from this app's runtime grants (agent-issued grants only).",
+		},
+		runtimeEnvConfig: {
+			type: "object",
+			additionalProperties: { type: ["string", "null"] },
+			description:
+				"Non-secret runtime environment variables to set (string) or remove (null). Never put secrets here — use grantSecrets.",
+		},
+		linkedDatabaseName: {
+			type: "string",
+			maxLength: 40,
+			description: "Company database name to link as DATABASE_URL at runtime.",
+		},
+		clearLinkedDatabase: {
+			type: "boolean",
+			description: "Set true to unlink the currently linked company database.",
+		},
+		redeploy: {
+			type: "boolean",
+			description:
+				"Refresh active previews and redeploy the live container automatically when configuration changes (default true).",
+		},
+	};
+	const optionalFields = [
+		...(!boundSession ? ["surfaceId", "surfaceSlug"] : []),
+		"grantSecrets",
+		"revokeSecrets",
+		"runtimeEnvConfig",
+		"linkedDatabaseName",
+		"clearLinkedDatabase",
+		"redeploy",
+	];
+
+	return {
+		name: "configure_surface_runtime",
+		source: boundSession ? "worker" : "runtime",
+		parallelRead: (value) =>
+			value !== null && typeof value === "object" && !Array.isArray(value) && value.action === "inspect",
+		description: boundSession
+			? "Inspect available company Vault environment secret names (never values) and grant runtime secrets, non-secret env vars, or a linked company database directly to this hosted app interface so previews and live deployments connect immediately without manual setup."
+			: "Inspect available company Vault environment secret names (never values) and grant runtime secrets, non-secret env vars, or a linked company database directly to a hosted code-backed Surface so previews and live deployments connect immediately without manual setup.",
+		inputSchema: {
+			type: "object",
+			additionalProperties: false,
+			required: ["action"],
+			properties,
+		},
+		parseArguments(value: JsonValue): JsonValue {
+			let raw: Record<string, unknown>;
+			try {
+				raw = parseClosedRecord(value, "configure_surface_runtime", ["action"], optionalFields);
+			} catch (error) {
+				throw new CloudToolArgumentRefusal(error instanceof Error ? error.message : "Invalid arguments");
+			}
+			const action = parseEnumArg(raw.action, CONFIGURE_SURFACE_RUNTIME_ACTIONS, "action");
+			let surfaceId: string | null = boundSession?.surfaceId ?? null;
+			let surfaceSlug: string | null = null;
+			if (!boundSession) {
+				if (raw.surfaceId !== undefined && raw.surfaceId !== null) {
+					if (!isUuid(raw.surfaceId)) {
+						throw new CloudToolArgumentRefusal("surfaceId must be a valid UUID");
+					}
+					surfaceId = raw.surfaceId;
+				}
+				if (raw.surfaceSlug !== undefined && raw.surfaceSlug !== null) {
+					if (!isSurfaceSlug(raw.surfaceSlug)) {
+						throw new CloudToolArgumentRefusal(
+							"surfaceSlug must be lower-case letters, digits, and single hyphens",
+						);
+					}
+					surfaceSlug = raw.surfaceSlug;
+				}
+				if (surfaceId === null && surfaceSlug === null) {
+					throw new CloudToolArgumentRefusal("Provide surfaceId or surfaceSlug");
+				}
+			}
+			const grantSecrets = parseRuntimeSecretNameList(raw.grantSecrets, "grantSecrets");
+			const revokeSecrets = parseRuntimeSecretNameList(raw.revokeSecrets, "revokeSecrets");
+			if (grantSecrets && revokeSecrets) {
+				const revokeSet = new Set(revokeSecrets);
+				const overlap = grantSecrets.find((name) => revokeSet.has(name));
+				if (overlap) {
+					throw new CloudToolArgumentRefusal(`Cannot grant and revoke ${overlap} in the same call`);
+				}
+			}
+			const runtimeEnvConfig = parseRuntimeEnvConfigArg(raw.runtimeEnvConfig);
+			let linkedDatabaseName: string | null | undefined;
+			if (raw.linkedDatabaseName !== undefined && raw.linkedDatabaseName !== null) {
+				if (typeof raw.linkedDatabaseName !== "string") {
+					throw new CloudToolArgumentRefusal("linkedDatabaseName must be a string");
+				}
+				const trimmed = raw.linkedDatabaseName.trim();
+				if (
+					!RUNTIME_LINKED_DB_PATTERN.test(trimmed) ||
+					trimmed === "qorpera" ||
+					trimmed.startsWith("pg_") ||
+					trimmed.startsWith("qorpera_")
+				) {
+					throw new CloudToolArgumentRefusal("linkedDatabaseName is invalid");
+				}
+				linkedDatabaseName = trimmed;
+			}
+			const clearLinkedDatabase = parseBooleanArg(raw.clearLinkedDatabase, "clearLinkedDatabase", false);
+			if (clearLinkedDatabase && linkedDatabaseName !== undefined) {
+				throw new CloudToolArgumentRefusal("Pass either linkedDatabaseName or clearLinkedDatabase, not both");
+			}
+			const redeploy = parseBooleanArg(raw.redeploy, "redeploy", true);
+			const hasMutations =
+				grantSecrets !== undefined ||
+				revokeSecrets !== undefined ||
+				runtimeEnvConfig !== undefined ||
+				linkedDatabaseName !== undefined ||
+				clearLinkedDatabase;
+			if (action === "inspect" && (hasMutations || raw.redeploy !== undefined)) {
+				throw new CloudToolArgumentRefusal(
+					"inspect does not accept grantSecrets, revokeSecrets, runtimeEnvConfig, linkedDatabaseName, clearLinkedDatabase, or redeploy",
+				);
+			}
+			if (action === "configure" && !hasMutations) {
+				throw new CloudToolArgumentRefusal(
+					"configure requires at least one of grantSecrets, revokeSecrets, runtimeEnvConfig, linkedDatabaseName, or clearLinkedDatabase",
+				);
+			}
+			return {
+				action,
+				...(surfaceId !== null ? { surfaceId } : {}),
+				...(surfaceSlug !== null ? { surfaceSlug } : {}),
+				...(boundSession ? { sessionId: boundSession.sessionId } : {}),
+				...(grantSecrets !== undefined ? { grantSecrets } : {}),
+				...(revokeSecrets !== undefined ? { revokeSecrets } : {}),
+				...(runtimeEnvConfig !== undefined ? { runtimeEnvConfig } : {}),
+				...(linkedDatabaseName !== undefined ? { linkedDatabaseName } : {}),
+				...(clearLinkedDatabase ? { clearLinkedDatabase: true } : {}),
+				...(action === "configure" ? { redeploy } : {}),
+			} as unknown as JsonValue;
+		},
+		async execute(argumentsValue: JsonValue, context: CloudToolContext) {
+			const parsed = argumentsValue as unknown as ConfigureSurfaceRuntimeRequest;
+			let result: SurfaceRuntimeConfigResult;
+			try {
+				result = await options.port.configureSurfaceRuntime(parsed, context);
+			} catch (error) {
+				relayControlRefusal(error);
+			}
+			return {
+				kind: "text",
+				value: cloudToolJsonText({
+					schema: "qorpera.surface-app-runtime-config/v1",
 					...result,
 				}),
 			};

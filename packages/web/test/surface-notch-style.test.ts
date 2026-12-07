@@ -89,6 +89,12 @@ describe("surface notch track spacing", () => {
 		);
 	});
 
+	it("takes the hidden stage out of the page, so the framed workbench is the page's only child that grows", () => {
+		expect(declarations(".surface-stage")).toContain("display: flex");
+		expect(declarations(".surface-stage[hidden]")).toContain("display: none");
+		expect(declarations(".surface-page.is-workbench > .workbench")).toContain("flex: 1 1 0");
+	});
+
 	it("nests no :has() inside :has() in surfaces.css", () => {
 		const nested = [...surfacesCss.matchAll(/:has\(/g)].filter(({ index }) => {
 			let depth = 1;
@@ -148,5 +154,32 @@ describe("surface notch track spacing", () => {
 		expect(declarations(".surface-bar.is-phone-stacked.is-phone-tight > .surface-phone-corner.is-end")).toContain(
 			"grid-row: 3",
 		);
+	});
+
+	it("wraps long hostnames and change text inside the publish confirmation sheet without horizontal overflow", () => {
+		const headingSub = declarations(".surface-publish-heading p");
+		expect(headingSub).toContain("overflow-wrap: anywhere");
+		expect(headingSub).not.toContain("white-space: nowrap");
+		expect(declarations(".surface-publish-body")).toContain("grid-template-columns: minmax(0, 1fr)");
+		const list = declarations(".surface-publish-changes");
+		expect(list).toContain("grid-template-columns: minmax(0, 1fr)");
+		expect(list).toContain("overflow-x: hidden");
+		expect(declarations(".surface-publish-change")).toContain("grid-template-columns: minmax(0, 1fr)");
+		expect(declarations(".surface-publish-change-top strong")).toContain("overflow-wrap: anywhere");
+		expect(declarations(".surface-publish-change p")).toContain("overflow-wrap: anywhere");
+	});
+
+	it("hides default zoom and step buttons below 23em while keeping the zoomed menu and Hide panels", () => {
+		const tight = containerBlock("max-width: 23em");
+		expect(declarations(".surface-pill", tight)).toContain("padding: 0 2px");
+		expect(tight).toContain(".surface-pill > .surface-zoom:not(.is-zoomed)");
+		expect(tight).toContain(".surface-pill > .surface-pill-divider:has(+ .surface-zoom:not(.is-zoomed))");
+		expect(tight).toContain(".surface-pill > .surface-zoom:not(.is-zoomed):first-child + .surface-pill-divider");
+		expect(tight).toContain(".surface-pill > .surface-zoom .surface-zoom-step");
+		expect(declarations(".surface-pill > .surface-zoom .surface-zoom-value", tight)).toContain("min-width: 0");
+		expect(tight).not.toContain(".surface-zoom:only-child");
+		expect(declarations(".surface-pill > .surface-hide-panels", tight)).toContain("width: 26px");
+		expect(declarations(".surface-toggle > button", tight)).toContain("padding: 0 4px");
+		expect(declarations(".surface-page.has-drawer .surface-composer")).toContain("calc(100% - 24px)");
 	});
 });

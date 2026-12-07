@@ -1,4 +1,5 @@
 import type { SurfaceEpistemicTier } from "./surface-economics.ts";
+import { readSurfaceWhy } from "./surface-why.ts";
 import { isRecord } from "./wire-values.ts";
 
 export const STRATEGY_PLAY_STATUSES = ["recommended", "active", "exploring", "parked", "rejected"] as const;
@@ -20,6 +21,7 @@ export interface StrategyPlay {
 	readonly cons?: readonly string[];
 	readonly tier?: SurfaceEpistemicTier;
 	readonly source?: string;
+	readonly why?: string;
 }
 
 export interface StrategyPlaysDocument {
@@ -46,6 +48,7 @@ export interface StrategyHypothesis {
 	readonly source?: string;
 	readonly owner?: string;
 	readonly playId?: string;
+	readonly why?: string;
 }
 
 export interface StrategyHypothesesDocument {
@@ -76,6 +79,7 @@ export interface StrategyRival {
 	readonly ourEdge?: string;
 	readonly tier?: SurfaceEpistemicTier;
 	readonly source?: string;
+	readonly why?: string;
 	readonly x?: number;
 	readonly y?: number;
 }
@@ -163,6 +167,7 @@ export function parseStrategyPlaysDocument(value: unknown): StrategyPlaysDocumen
 		const cons = asTextList(item.cons);
 		const tier = asTier(item.tier);
 		const source = asText(item.source);
+		const why = readSurfaceWhy(item.why);
 		plays.push({
 			id,
 			name,
@@ -179,6 +184,7 @@ export function parseStrategyPlaysDocument(value: unknown): StrategyPlaysDocumen
 			...(cons ? { cons } : {}),
 			...(tier ? { tier } : {}),
 			...(source ? { source } : {}),
+			...(why ? { why } : {}),
 		});
 	});
 	if (plays.length === 0) return null;
@@ -212,6 +218,7 @@ export function parseStrategyHypothesesDocument(value: unknown): StrategyHypothe
 		const source = asText(item.source);
 		const owner = asText(item.owner);
 		const playId = asText(item.playId);
+		const why = readSurfaceWhy(item.why);
 		hypotheses.push({
 			id,
 			bet,
@@ -224,6 +231,7 @@ export function parseStrategyHypothesesDocument(value: unknown): StrategyHypothe
 			...(source ? { source } : {}),
 			...(owner ? { owner } : {}),
 			...(playId ? { playId } : {}),
+			...(why ? { why } : {}),
 		});
 	});
 	if (hypotheses.length === 0) return null;
@@ -261,6 +269,7 @@ export function parseStrategyLandscapeDocument(value: unknown): StrategyLandscap
 		const ourEdge = asText(item.ourEdge);
 		const tier = asTier(item.tier);
 		const source = asText(item.source);
+		const why = readSurfaceWhy(item.why);
 		const x = asCoord(item.x);
 		const y = asCoord(item.y);
 		players.push({
@@ -277,6 +286,7 @@ export function parseStrategyLandscapeDocument(value: unknown): StrategyLandscap
 			...(ourEdge ? { ourEdge } : {}),
 			...(tier ? { tier } : {}),
 			...(source ? { source } : {}),
+			...(why ? { why } : {}),
 			...(x !== undefined ? { x } : {}),
 			...(y !== undefined ? { y } : {}),
 		});

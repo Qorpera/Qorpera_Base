@@ -479,7 +479,7 @@ async fn refresh_snapshot(
     let Some((digest, prebuilt)) = parsed else {
         return Ok(());
     };
-    routes.update(|table| table.apply_prebuilt(prebuilt));
+    routes.apply_prebuilt(prebuilt);
     *last_hash = Some(digest);
     Ok(())
 }

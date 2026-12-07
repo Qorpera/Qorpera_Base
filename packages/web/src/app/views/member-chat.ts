@@ -1,4 +1,6 @@
 import type { MemberMessage } from "../../cloud/member-chats.ts";
+import { SESSION_IMAGE_TYPES, sessionAttachmentProblem } from "../../cloud/session-attachments.ts";
+import { AttachmentTray } from "../../ui/attachments.ts";
 import { menuPoint, openContextMenu } from "../../ui/context-menu.ts";
 import {
 	conversationTimestampLabel,
@@ -11,11 +13,12 @@ import { matchesKey } from "../../ui/keys.ts";
 import { playOnce } from "../../ui/motion.ts";
 import { presentationDay, presentationLocale, presentationTimeZone, t } from "../../ui/preferences.ts";
 import { quietScroll } from "../../ui/quiet-scroll.ts";
+import { type AttachmentMessage, ReceivedAttachments } from "../../ui/received-attachments.ts";
 import { uiScale } from "../../ui/scale.ts";
 import { sentTimeHover } from "../../ui/sent-time-hover.ts";
 import { messagesSkeleton } from "../../ui/skeleton.ts";
 import type { CompanyController } from "../company.ts";
-import type { MemberChatThread, OutgoingMemberMessage } from "../member-chats.ts";
+import { type MemberChatThread, memberChatAttachmentProblemText, type OutgoingMemberMessage } from "../member-chats.ts";
 import { memberPresence, personFace } from "./person-face.ts";
 
 export { memberPresence };
@@ -52,9 +55,41 @@ function place(parent: Element, children: readonly Node[]): void {
 	}
 }
 
+function messageAttachments(message: MemberMessage): AttachmentMessage {
+	const images = message.images ?? [];
+	return {
+		id: message.id,
+		attachmentCount: images.length,
+		attachments: images.map((image) => ({
+			kind: "image" as const,
+			name: t("Photo"),
+			mediaType: image.mediaType,
+			bytes: image.bytes,
+			reference: { sha256: image.sha256, bytes: image.bytes, mediaType: image.mediaType },
+		})),
+	};
+}
+
+function outgoingAttachments(outgoing: OutgoingMemberMessage): AttachmentMessage {
+	const files = outgoing.files ?? [];
+	return {
+		id: outgoing.clientMessageId,
+		attachmentCount: files.length,
+		attachments: files.map((file) => ({
+			kind: "image" as const,
+			name: file.name || t("Photo"),
+			mediaType: file.type,
+			bytes: file.size,
+			reference: { sha256: "", bytes: file.size, mediaType: file.type },
+		})),
+	};
+}
+
 interface Row {
 	readonly shown: string;
 	readonly element: HTMLElement;
+	readonly files?: ReceivedAttachments;
+	caption?: HTMLElement;
 }
 
 interface ComposerMetrics {
@@ -87,6 +122,8 @@ export class MemberChatView {
 	readonly #earlierButton: HTMLButtonElement;
 	readonly #status = h("div", { class: "thread-status" });
 	readonly #foot = h("div", { class: "thread-foot" });
+	readonly #attachments: AttachmentTray;
+	readonly #attach: HTMLButtonElement;
 	readonly #composer: HTMLTextAreaElement;
 	readonly #send: HTMLButtonElement;
 	readonly #shell: HTMLElement;
@@ -99,6 +136,7 @@ export class MemberChatView {
 	#lastFootHeight = -1;
 	#composerMetrics: ComposerMetrics | null = null;
 	#lastComposerHeight = -1;
+	#lastShellHeight = -1;
 	#lastComposerExpanded: boolean | null = null;
 	#lastComposerOverflow: string | null = null;
 	#stick = true;
@@ -112,6 +150,42 @@ export class MemberChatView {
 		this.#company = company;
 		this.userId = userId.toLowerCase();
 		const chats = company.memberChats;
+		const initial = chats.thread(this.userId).get();
+		this.#attachments = new AttachmentTray(
+			[...initial.attachments],
+			(files) => {
+				const hadFiles = Boolean(chats.thread(this.userId).get().attachments.length);
+				chats.setAttachments(this.userId, files);
+				this.#autosize();
+				this.update();
+				if (hadFiles && !files.length && !this.#composer.disabled) this.#composer.focus({ preventScroll: true });
+			},
+			t("Images stay on this device until you send. Up to 5 images, 8 MiB total."),
+		);
+		const fileInput = h("input", {
+			type: "file",
+			multiple: true,
+			hidden: true,
+			accept: [...SESSION_IMAGE_TYPES].join(","),
+			"aria-label": t("Attach images"),
+		}) as HTMLInputElement;
+		fileInput.onchange = () => {
+			if (!this.#composer.disabled) this.#attachments.add([...(fileInput.files ?? [])]);
+			fileInput.value = "";
+		};
+		this.#attach = h(
+			"button",
+			{
+				type: "button",
+				class: "composer-more icon-button",
+				title: t("Attach images"),
+				"aria-label": t("Attach images"),
+				onclick: () => {
+					if (!this.#composer.disabled) fileInput.click();
+				},
+			},
+			icon("attach"),
+		) as HTMLButtonElement;
 		this.#composer = h("textarea", {
 			class: "composer-input",
 			rows: 1,
@@ -128,7 +202,7 @@ export class MemberChatView {
 				this.#syncSend();
 			},
 		});
-		this.#composer.value = chats.thread(this.userId).get().draft;
+		this.#composer.value = initial.draft;
 		this.#send = h(
 			"button",
 			{
@@ -140,7 +214,35 @@ export class MemberChatView {
 			},
 			icon("send"),
 		);
-		this.#shell = h("div", { class: "composer-shell" }, this.#composer, this.#send);
+		this.#shell = h(
+			"div",
+			{ class: "composer-shell" },
+			this.#attachments.el,
+			this.#composer,
+			this.#attach,
+			this.#send,
+			fileInput,
+		);
+		this.#shell.addEventListener("paste", (event) => {
+			if (this.#composer.disabled) return;
+			const files = [...(event.clipboardData?.files ?? [])];
+			if (files.length) {
+				event.preventDefault();
+				this.#attachments.add(files);
+			}
+		});
+		this.#shell.addEventListener("dragover", (event) => {
+			if (!this.#composer.disabled && event.dataTransfer?.types.includes("Files")) {
+				event.preventDefault();
+				this.#shell.classList.add("is-dragging");
+			}
+		});
+		this.#shell.addEventListener("dragleave", () => this.#shell.classList.remove("is-dragging"));
+		this.#shell.addEventListener("drop", (event) => {
+			event.preventDefault();
+			this.#shell.classList.remove("is-dragging");
+			if (!this.#composer.disabled) this.#attachments.add([...(event.dataTransfer?.files ?? [])]);
+		});
 		this.#navigation = h(
 			"button",
 			{
@@ -177,7 +279,7 @@ export class MemberChatView {
 			this.#stick = scrollHeight - scrollTop - clientHeight < 48 * uiScale();
 		});
 		this.#messages.addEventListener("contextmenu", (event) => this.#openMenu(event));
-		this.#foot.append(this.#status, h("footer", { class: "composer" }, this.#shell));
+		this.#foot.append(this.#status, h("footer", { class: "composer" }, this.#shell, this.#attachments.status));
 		this.#pane = h("div", { class: "thread-conversation" }, this.#header, this.#messages, this.#foot);
 		this.el = h("section", { class: "thread member-thread" }, h("div", { class: "thread-body" }, this.#pane));
 		if (typeof ResizeObserver !== "undefined") {
@@ -270,17 +372,36 @@ export class MemberChatView {
 		this.#drawStatus(thread, gone);
 		this.#drawRows(thread, name);
 		if (this.#composer.disabled !== closed) this.#composer.disabled = closed;
+		if (this.#attach.disabled !== closed) this.#attach.disabled = closed;
+		if (closed) this.#shell.classList.remove("is-dragging");
+		const previousTrayCount = this.#attachments.count;
+		const problem = thread.attachments.length ? sessionAttachmentProblem(thread.attachments) : undefined;
+		this.#attachments.sync(
+			thread.attachments,
+			closed,
+			thread.attachments.length
+				? problem
+					? memberChatAttachmentProblemText(problem)
+					: t("Images stay on this device until you send. Up to 5 images, 8 MiB total.")
+				: undefined,
+		);
+		if (previousTrayCount !== this.#attachments.count) this.#autosize();
 		this.#syncSend();
 	}
 
 	#syncSend(): void {
-		this.#send.disabled = this.#composer.disabled || !this.#composer.value.trim();
+		const attachments = this.#company.memberChats.thread(this.userId).get().attachments;
+		const problem = attachments.length ? sessionAttachmentProblem(attachments) : undefined;
+		this.#send.disabled =
+			this.#composer.disabled || (!this.#composer.value.trim() && !attachments.length) || Boolean(problem);
 	}
 
 	#submit(): void {
 		if (this.#composer.disabled) return;
-		if (!this.#company.memberChats.send(this.userId, this.#composer.value)) return;
+		const attachments = this.#company.memberChats.thread(this.userId).get().attachments;
+		if (!this.#company.memberChats.send(this.userId, this.#composer.value, attachments)) return;
 		this.#composer.value = "";
+		this.#attachments.sync([], false, "");
 		this.#stick = true;
 		this.#autosize();
 		this.#syncSend();
@@ -324,6 +445,7 @@ export class MemberChatView {
 
 		const me = this.#company.userId;
 		if (!thread.loaded) {
+			for (const entry of this.#rows.values()) entry.files?.dispose();
 			if (thread.error) {
 				this.#rows = new Map();
 				place(this.#log, []);
@@ -337,16 +459,18 @@ export class MemberChatView {
 		const rows = new Map<string, Row>();
 		const children: HTMLElement[] = [];
 		const arriving: HTMLElement[] = [];
-		const row = (key: string, shown: string, build: () => HTMLElement, arrives = false) => {
+		const row = (key: string, shown: string, build: () => Omit<Row, "shown">, arrives = false) => {
 			const kept = this.#rows.get(key);
-			const entry = kept?.shown === shown ? kept : { shown, element: build() };
+			const entry: Row = kept?.shown === shown ? kept : { shown, ...build() };
 			if (!kept && arrives && this.#settled) arriving.push(entry.element);
+			if (kept && entry !== kept) kept.files?.dispose();
 			if (kept && entry !== kept && kept.element === document.activeElement) {
 				entry.element.tabIndex = -1;
 				queueMicrotask(() => entry.element.focus({ preventScroll: true }));
 			}
 			rows.set(key, entry);
 			children.push(entry.element);
+			return entry;
 		};
 		if (thread.hasMore) {
 			this.#earlierButton.disabled = thread.loadingEarlier;
@@ -357,8 +481,8 @@ export class MemberChatView {
 			const date = parseConversationTimestamp(iso);
 			if (!date) return;
 			if (needsConversationTimestamp(date, previous))
-				row(`time:${key}`, `${iso} ${clock}`, () =>
-					h(
+				row(`time:${key}`, `${iso} ${clock}`, () => ({
+					element: h(
 						"time",
 						{
 							class: "conversation-timestamp",
@@ -367,7 +491,7 @@ export class MemberChatView {
 						},
 						conversationTimestampLabel(date, now),
 					),
-				);
+				}));
 			previous = date;
 		};
 		const newest = thread.messages[thread.messages.length - 1];
@@ -380,33 +504,49 @@ export class MemberChatView {
 				!thread.outgoing.length &&
 				thread.theirReadSeq >= message.seq;
 			time(message.id, message.createdAt);
-			row(
+			const entry = row(
 				`message:${message.id}`,
-				JSON.stringify([message.text, message.deleted, mine, seen, mine ? "" : name]),
+				JSON.stringify([message.text, message.images, message.deleted, mine, mine ? "" : name]),
 				() => this.#message(message, mine, mine ? t("You") : name, seen),
 				!mine,
 			);
+			if (seen && !entry.caption) {
+				entry.caption = h("div", { class: "message-caption" }, t("Seen"));
+				entry.element.append(entry.caption);
+			} else if (!seen && entry.caption) {
+				entry.caption.remove();
+				entry.caption = undefined;
+			}
 		}
 		for (const outgoing of thread.outgoing) {
 			time(outgoing.clientMessageId, outgoing.createdAt);
 			const sent = outgoing.sent;
 			row(
 				`outgoing:${outgoing.clientMessageId}`,
-				JSON.stringify([outgoing.text, outgoing.failed, sent?.id, sent?.deleted]),
+				JSON.stringify([
+					outgoing.text,
+					outgoing.files?.map((file) => `${file.name}:${file.size}:${file.type}`),
+					outgoing.failed,
+					sent?.id,
+					sent?.deleted,
+				]),
 				() => (sent ? this.#message(sent, true, t("You"), false) : this.#outgoing(outgoing)),
 				true,
 			);
 		}
 		if (!children.length)
-			row("empty", name, () =>
-				h(
+			row("empty", name, () => ({
+				element: h(
 					"div",
 					{ class: "member-chat-empty" },
 					personAvatar(name, this.userId),
 					h("strong", null, name),
 					h("p", null, t("Write the first message to {name}.", { name })),
 				),
-			);
+			}));
+		for (const [key, kept] of this.#rows) {
+			if (!rows.has(key)) kept.files?.dispose();
+		}
 		const before = this.#messages.scrollHeight - this.#messages.scrollTop;
 		const grewAbove =
 			!this.#stick && thread.messages.length > 0 && !this.#rows.has(`message:${thread.messages[0]!.id}`);
@@ -419,47 +559,70 @@ export class MemberChatView {
 		this.#refreshFade();
 	}
 
-	#message(message: MemberMessage, mine: boolean, author: string, seen: boolean): HTMLElement {
+	#message(message: MemberMessage, mine: boolean, author: string, seen: boolean): Omit<Row, "shown"> {
 		const label = `${author} · ${fmtTime(message.createdAt)}`;
-		return h(
-			"article",
-			{
-				class: ["message", "from-member", mine && "mine", message.deleted && "message-erased"]
-					.filter(Boolean)
-					.join(" "),
-				"aria-label": label,
-				"data-message-id": message.id,
-				"data-sent-at": message.createdAt,
-			},
-			h(
-				"div",
-				{ class: "bubble" },
-				h("div", { class: "text" }, ...(message.deleted ? [t("Message deleted")] : linked(message.text ?? ""))),
+		const bubble = message.deleted
+			? h("div", { class: "bubble" }, h("div", { class: "text" }, t("Message deleted")))
+			: message.text
+				? h("div", { class: "bubble" }, h("div", { class: "text" }, ...linked(message.text)))
+				: null;
+		const files =
+			!message.deleted && message.images?.length
+				? new ReceivedAttachments(messageAttachments(message), (_id, index, signal) =>
+						this.#company.memberChats.downloadImage(message.images![index]!, signal),
+					)
+				: undefined;
+		const caption = seen ? h("div", { class: "message-caption" }, t("Seen")) : undefined;
+		return {
+			element: h(
+				"article",
+				{
+					class: ["message", "from-member", mine && "mine", message.deleted && "message-erased"]
+						.filter(Boolean)
+						.join(" "),
+					"aria-label": label,
+					"data-message-id": message.id,
+					"data-sent-at": message.createdAt,
+				},
+				bubble,
+				files?.el,
+				caption,
 			),
-			seen ? h("div", { class: "message-caption" }, t("Seen")) : null,
-		);
+			...(files ? { files } : {}),
+			...(caption ? { caption } : {}),
+		};
 	}
 
-	#outgoing(outgoing: OutgoingMemberMessage): HTMLElement {
+	#outgoing(outgoing: OutgoingMemberMessage): Omit<Row, "shown"> {
 		const chats = this.#company.memberChats;
-		return h(
-			"article",
-			{
-				class: `message from-member mine ${outgoing.failed ? "pending-failed" : "pending-queued"}`,
-				"aria-label": `${t("You")} · ${fmtTime(outgoing.createdAt)}`,
-				"data-sent-at": outgoing.createdAt,
-			},
-			h("div", { class: "bubble" }, h("div", { class: "text" }, ...linked(outgoing.text))),
-			outgoing.failed
-				? h(
-						"div",
-						{ class: "message-caption member-chat-failed", role: "alert" },
-						h("span", null, outgoing.failed),
-						button(t("Try again"), () => chats.retry(this.userId, outgoing.clientMessageId), { small: true }),
-						button(t("Delete"), () => chats.discard(this.userId, outgoing.clientMessageId), { small: true }),
-					)
-				: null,
-		);
+		const bubble = outgoing.text
+			? h("div", { class: "bubble" }, h("div", { class: "text" }, ...linked(outgoing.text)))
+			: null;
+		const files = outgoing.files?.length
+			? new ReceivedAttachments(outgoingAttachments(outgoing), async (_id, index) => outgoing.files![index]!)
+			: undefined;
+		return {
+			element: h(
+				"article",
+				{
+					class: `message from-member mine ${outgoing.failed ? "pending-failed" : "pending-queued"}`,
+					"aria-label": `${t("You")} · ${fmtTime(outgoing.createdAt)}`,
+					"data-sent-at": outgoing.createdAt,
+				},
+				bubble,
+				files?.el,
+				outgoing.failed
+					? h(
+							"div",
+							{ class: "message-caption member-chat-failed", role: "alert" },
+							h("span", null, outgoing.failed),
+							button(t("Try again"), () => chats.retry(this.userId, outgoing.clientMessageId), { small: true }),
+							button(t("Delete"), () => chats.discard(this.userId, outgoing.clientMessageId), { small: true }),
+						)
+					: null,
+			),
+			...(files ? { files } : {}),
+		};
 	}
 
 	async #showEarlier(): Promise<void> {
@@ -555,6 +718,7 @@ export class MemberChatView {
 			this.#composerMetrics = this.#measureMetrics();
 		}
 		const metrics = this.#composerMetrics;
+		const hasTray = this.#attachments.count > 0;
 		let contentHeight: number;
 		if (this.#composer.value === "" && !force && metrics.minHeight > 0) {
 			contentHeight = metrics.minHeight;
@@ -563,17 +727,22 @@ export class MemberChatView {
 			contentHeight = this.#composer.scrollHeight;
 		}
 		const targetHeight = Math.min(contentHeight, metrics.tallest);
-		const expanded = contentHeight > metrics.oneLine;
+		const expanded = contentHeight > metrics.oneLine || hasTray;
 		const overflowY = contentHeight > metrics.tallest ? "auto" : "hidden";
 		if (expanded !== this.#lastComposerExpanded || force) {
 			this.#shell.classList.toggle("is-expanded", expanded);
 			this.#lastComposerExpanded = expanded;
 		}
+		const attachmentsHeight = hasTray ? this.#attachments.el.getBoundingClientRect().height : 0;
+		const frame = expanded ? metrics.frameExpanded : metrics.frameCompact;
+		const shellHeight = Math.max(metrics.minHeight, targetHeight) + frame + attachmentsHeight;
 		if (targetHeight !== this.#lastComposerHeight || force || this.#composer.style.height === "auto") {
 			this.#composer.style.height = `${targetHeight}px`;
-			const frame = expanded ? metrics.frameExpanded : metrics.frameCompact;
-			this.#shell.style.height = `${Math.max(metrics.minHeight, targetHeight) + frame}px`;
 			this.#lastComposerHeight = targetHeight;
+		}
+		if (shellHeight !== this.#lastShellHeight || force) {
+			this.#shell.style.height = `${shellHeight}px`;
+			this.#lastShellHeight = shellHeight;
 		}
 		if (overflowY !== this.#lastComposerOverflow || force) {
 			this.#composer.style.overflowY = overflowY;
@@ -587,6 +756,9 @@ export class MemberChatView {
 		this.#lifetime.abort();
 		this.#sizes?.disconnect();
 		window.clearInterval(this.#timer);
+		this.#attachments.dispose();
+		for (const entry of this.#rows.values()) entry.files?.dispose();
+		this.#rows.clear();
 		if (this.#company.memberChats.open === this.userId) this.#company.memberChats.setOpen(undefined);
 	}
 }

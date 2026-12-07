@@ -998,8 +998,7 @@ describe("machine tools", () => {
 				await vi.advanceTimersByTimeAsync(12_000);
 				const result = await read;
 				expect(result.contentItems[0].text).toContain("running");
-				// Looks at 0, 5, 10 and at the deadline, 12 s.
-				expect(f.looks()).toHaveLength(4);
+				expect(f.looks()).toHaveLength(8);
 				expect(f.gateway.read).toHaveBeenCalledTimes(2);
 			} finally {
 				f.boundary.close();
@@ -1059,7 +1058,7 @@ describe("machine tools", () => {
 				await vi.advanceTimersByTimeAsync(7_000);
 				f.run.abort(new Error("run stopped"));
 				expect((await read).success).toBe(false);
-				expect(f.looks()).toHaveLength(2);
+				expect(f.looks()).toHaveLength(6);
 				expect(f.gateway.read).toHaveBeenCalledTimes(1);
 			} finally {
 				f.boundary.close();
@@ -1112,11 +1111,10 @@ describe("machine tools", () => {
 					f.started.queuePosition = null;
 				}
 				slow.statuses.push(
-					...Array.from({ length: 3 }, () => slow.status({ ...slow.listed[0], state: "starting" })),
+					...Array.from({ length: 7 }, () => slow.status({ ...slow.listed[0], state: "starting" })),
 				);
 				expect((await start(slow, "slow", 7, 7_000)).machine.state).toBe("starting");
-				// Looks at 0, 5 and at the deadline, 7 s.
-				expect(slow.looks()).toHaveLength(3);
+				expect(slow.looks()).toHaveLength(7);
 				gone.statuses.push(gone.status(null));
 				expect((await start(gone, "gone", 60, 0)).machine.state).toBe("deleted");
 				stopped.statuses.push({ schema: "qorpera.machine-status/v1", workStopped: true });
@@ -1231,8 +1229,7 @@ describe("machine tools", () => {
 				});
 				await vi.advanceTimersByTimeAsync(60_000);
 				expect(f.content((await start) as never).machine.state).toBe("starting");
-				// Looks at 0, 5, ... 55 and at the deadline.
-				expect(f.looks()).toHaveLength(13);
+				expect(f.looks()).toHaveLength(18);
 				expect(f.reports()).toEqual([
 					{
 						action: "waited",
@@ -1265,9 +1262,8 @@ describe("machine tools", () => {
 				const word = (ms: number) => () => new Promise<boolean>((settle) => setTimeout(() => settle(true), ms));
 				f.gateway.wake.mockImplementationOnce(word(2_000)).mockImplementationOnce(word(8_000));
 				f.statuses.push(
-					f.status({ ...f.listed[0], state: "waiting" }),
-					f.status({ ...f.listed[0], state: "starting" }),
-					f.status({ ...f.listed[0], state: "starting" }),
+					...Array.from({ length: 4 }, () => f.status({ ...f.listed[0], state: "waiting" })),
+					...Array.from({ length: 6 }, () => f.status({ ...f.listed[0], state: "starting" })),
 					f.status({ ...f.listed[0], state: "running" }),
 				);
 				const start = f.boundary.invoke("s1", "qorpera", "machine_start", {
@@ -1276,12 +1272,11 @@ describe("machine tools", () => {
 					purpose: "Count the words",
 				});
 				await vi.advanceTimersByTimeAsync(9_000);
-				expect(f.looks()).toHaveLength(3);
+				expect(f.looks()).toHaveLength(10);
 				await vi.advanceTimersByTimeAsync(1_100);
 				const result = await start;
 				expect(f.content(result as never).machine.state).toBe("running");
-				// Looks at 0 (in line), 2 (the first word: placed), 7 (its own time) and 10 (the second word: running).
-				expect(f.looks()).toHaveLength(4);
+				expect(f.looks()).toHaveLength(11);
 				expect(f.gateway.wake.mock.calls.map(([, wait]) => wait)).toEqual([true, true, true]);
 				expect(f.reports()[0].wait).toMatchObject({
 					asked: false,

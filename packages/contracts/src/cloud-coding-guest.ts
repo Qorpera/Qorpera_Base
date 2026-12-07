@@ -7,6 +7,7 @@ const ENVIRONMENT_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 export const CODING_GUEST = /* @__PURE__ */ Object.freeze({
 	node: "/usr/bin/node",
 	agent: "/opt/qorpera-guest/agent.mjs",
+	relayBinary: "/opt/qorpera-guest/qorpera-coding-relay",
 	state: "/var/lib/qorpera-guest",
 	runtime: "/run/qorpera-guest",
 	folder: "/run/qorpera-folder",
@@ -86,6 +87,12 @@ export const CODING_PACKAGE_CACHES = /* @__PURE__ */ Object.freeze({
 		/* @__PURE__ */ Object.freeze({
 			folder: "sccache",
 			variables: ["SCCACHE_DIR"],
+			settings: {},
+			trees: [],
+		}),
+		/* @__PURE__ */ Object.freeze({
+			folder: "node-compile-cache",
+			variables: ["NODE_COMPILE_CACHE"],
 			settings: {},
 			trees: [],
 		}),

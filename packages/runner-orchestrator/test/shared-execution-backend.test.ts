@@ -168,6 +168,7 @@ interface Fixture {
 async function fixture(
 	options: {
 		slotCount?: number;
+		maxActiveRuns?: number;
 		epoch?: number;
 		codingCommand?: { origin: string; token: string };
 		companyData?: { origin: string; token: string; caCertificate: string; caSha256: string };
@@ -259,6 +260,7 @@ async function fixture(
 		runRoot,
 		identityRoot,
 		slotCount: options.slotCount ?? 4,
+		...(options.maxActiveRuns === undefined ? {} : { maxActiveRuns: options.maxActiveRuns }),
 		portBase: 20_000,
 		hostUnitPrefix: "qorpera-shared-run-host@",
 		runnerUnitPrefix: "qorpera-shared-runner@",
@@ -1979,5 +1981,59 @@ describe("warm conversations", () => {
 		expect(f.units.activeUnits.has(hostUnit(0))).toBe(false);
 		await expect(stat(join(f.stateRoot, "warm", "0.json"))).rejects.toThrow();
 		await expect(stat(join(f.runRoot, "slots", "0"))).rejects.toThrow();
+	});
+
+	it("accepts up to 128 slots and rejects 129", async () => {
+		const max = await fixture({ slotCount: 128 });
+		expect(max.backend.slotCount).toBe(128);
+		await expect(fixture({ slotCount: 129 })).rejects.toThrow("Slot count is outside the supported range");
+	});
+
+	it("caps concurrent active runs at maxActiveRuns while preserving parked warm slots", async () => {
+		await expect(fixture({ slotCount: 4, maxActiveRuns: 0 })).rejects.toThrow(
+			"Max active runs is outside the supported range",
+		);
+		await expect(fixture({ slotCount: 4, maxActiveRuns: 5 })).rejects.toThrow(
+			"Max active runs is outside the supported range",
+		);
+
+		const f = await fixture({
+			slotCount: 4,
+			maxActiveRuns: 2,
+			warmIdleMs: 300_000,
+			runnerIdFor: (id) => id.replace(/^30000000/, "60000000"),
+		});
+		const signal = new AbortController().signal;
+		const run1 = "30000000-0000-4000-8000-0000000000c1";
+		const run2 = "30000000-0000-4000-8000-0000000000c2";
+		const run3 = "30000000-0000-4000-8000-0000000000c3";
+		const run4 = "30000000-0000-4000-8000-0000000000c4";
+
+		await f.backend.acquire(
+			run1,
+			work({ runId: run1, sourceId: run1, sessionId: "30000000-0000-4000-8000-0000000000d1" }),
+			signal,
+		);
+		await finishRun(f, 0);
+		expect(f.units.activeUnits.has(hostUnit(0))).toBe(true);
+
+		const w2 = work({ runId: run2, sourceId: run2, sessionId: "30000000-0000-4000-8000-0000000000d2" });
+		const w3 = work({ runId: run3, sourceId: run3, sessionId: "30000000-0000-4000-8000-0000000000d3" });
+		const w4 = work({ runId: run4, sourceId: run4, sessionId: "30000000-0000-4000-8000-0000000000d4" });
+		const r2 = await f.backend.acquire(run2, w2, signal);
+		await f.backend.acquire(run3, w3, signal);
+
+		await expect(f.backend.acquire(run4, w4, signal)).rejects.toMatchObject({
+			state: "deferred",
+			reason: "SANDBOX_CAPACITY_EXHAUSTED",
+		});
+		expect(f.units.activeUnits.has(hostUnit(0))).toBe(true);
+
+		const replay2 = await f.backend.acquire(run2, w2, signal);
+		expect(replay2.runnerId).toBe(r2.runnerId);
+
+		await finishRun(f, 1);
+		const r4 = await f.backend.acquire(run4, w4, signal);
+		expect(r4.runnerId).toBe(run4.replace(/^30000000/, "60000000"));
 	});
 });

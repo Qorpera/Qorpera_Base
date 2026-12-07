@@ -855,6 +855,7 @@ export function createNativeEdgeAutoRedeploy(
 		) => {
 			return await resolveAppRuntimeEnv({
 				baseEnvSpec: envSpec,
+				companyId: claim.profileId,
 				siteId,
 				environmentId: claim.environmentId,
 				deploymentId,

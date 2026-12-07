@@ -2829,6 +2829,14 @@ describe("cold-boot waterfall optimizations", () => {
 			surfaceId === webApp.id ? wsFor(webApp, PREVIEW_IDS[1]) : wsFor(website, PREVIEW_IDS[0]),
 		);
 		vi.spyOn(CloudSurfacesClient.prototype, "mintPreviewPass").mockImplementation(mintPreviewPass);
+		vi.spyOn(CloudSurfacesClient.prototype, "selectSurfaceTrackPreview").mockImplementation(
+			async (surfaceId: string, options = {}) => ({
+				...wsFor(webApp, PREVIEW_IDS[1]).previewState,
+				surfaceId,
+				selectedSessionId: options.sessionId ?? null,
+				previewScope: "track",
+			}),
+		);
 		vi.spyOn(CloudSurfacesClient.prototype, "listAutomations").mockResolvedValue([]);
 		vi.spyOn(CloudSurfacesClient.prototype, "getMigrationChecklist").mockRejectedValue(
 			new CloudRpcError("qorpera_surface_migration_checklist", { code: "PGRST202", message: "missing" }, 404),
@@ -2857,6 +2865,11 @@ describe("cold-boot waterfall optimizations", () => {
 
 		await draw();
 		await draw();
+		await draw();
+		expect(f.root.querySelector("main iframe.surface-frame")).toBeNull();
+		f.root.querySelector<HTMLButtonElement>('main .workbench [data-act="open-session"]')!.click();
+		await draw();
+		f.root.querySelector<HTMLButtonElement>('main .workbench [data-act="try-here"]')!.click();
 		await draw();
 		const firstAppFrame = f.root.querySelector<HTMLIFrameElement>("main iframe.surface-frame.is-staging")!;
 		expect(firstAppFrame).not.toBeNull();
@@ -2946,7 +2959,11 @@ describe("cold-boot waterfall optimizations", () => {
 		vi.spyOn(CloudSurfacesClient.prototype, "isSurfacesEnabled").mockResolvedValue(true);
 		vi.spyOn(CloudSurfacesClient.prototype, "listSurfaces").mockResolvedValue([website, webApp]);
 		vi.spyOn(CloudSurfacesClient.prototype, "getSurfaceWorkspace").mockImplementation(async (surfaceId: string) =>
-			surfaceWorkspace([], { surface: surfaceId === webApp.id ? webApp : website }),
+			surfaceId === webApp.id
+				? surfaceWorkspace([surfaceSession([], { surfaceId: webApp.id, title: "Try the live app" })], {
+						surface: webApp,
+					})
+				: surfaceWorkspace([], { surface: website }),
 		);
 		vi.spyOn(CloudSurfacesClient.prototype, "listAutomations").mockResolvedValue([]);
 		vi.spyOn(CloudSurfacesClient.prototype, "getMigrationChecklist").mockRejectedValue(
@@ -3006,6 +3023,13 @@ describe("cold-boot waterfall optimizations", () => {
 
 		await draw();
 		await draw();
+		await draw();
+		expect(f.root.querySelector("main iframe.site-frame")).toBeNull();
+		f.root.querySelector<HTMLButtonElement>('main .workbench [data-act="open-session"]')!.click();
+		await draw();
+		f.root.querySelector<HTMLButtonElement>('main .workbench [data-act="panel"][data-tab="browser"]')!.click();
+		await draw();
+		f.root.querySelector<HTMLButtonElement>('main .workbench [data-act="browser-scope"][data-scope="live"]')!.click();
 		await draw();
 		expect(completeSiteDoor()[0]).toMatchObject({ type: SITE_DOOR_PASS });
 		expect(f.root.querySelector("main .site-glass")?.classList.contains("is-shown")).toBe(true);

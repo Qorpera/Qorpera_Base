@@ -181,6 +181,7 @@ import {
 	CloudNativeToolOperations,
 } from "./cloud-native-tool-operations.ts";
 import { cloudToolsOnDemand } from "./cloud-native-tools-on-demand.ts";
+import { cloudPhoneTools } from "./cloud-phone-tools.ts";
 import { cloudRecordReflectionTool, readCloudPlatformUpdates } from "./cloud-platform-updates.ts";
 import { cloudReviewRuleTools } from "./cloud-review-rule-tools.ts";
 import { cloudRoutineDecisionTool, cloudRoutineTools } from "./cloud-routine-tools.ts";
@@ -247,13 +248,18 @@ import {
 import {
 	type CloudSurfaceToolsPort,
 	type ControlPlaneSurfaceToolsPortOptions,
+	createArchiveSurfaceTool,
+	createConfigureSurfaceRuntimeTool,
 	createControlPlaneSurfaceToolsPort,
+	createCreateSurfaceTool,
 	createManageSurfaceAutomationTool,
-	createProposeSurfaceTool,
 	createStartSurfaceSessionTool,
 	createSteerSurfaceSessionTool,
+	parseSurfaceAskOptions,
+	SURFACE_ASK_OPTIONS_SCHEMA,
 	type SurfaceCompanySenses,
 	type SurfaceToolsRpcClient,
+	surfaceAskButtonRules,
 } from "./cloud-surface-tools.ts";
 import {
 	type CompanyInterfacesContext,
@@ -261,6 +267,7 @@ import {
 	parseSurfaceConflictDetails,
 	parseSurfaceTurnOpenChanges,
 	parseSurfaceTurnResolvedChanges,
+	parseSurfaceWholeTurnInput,
 	type SurfaceCodingTurnBinding,
 } from "./cloud-surface-turn-context.ts";
 import {
@@ -423,8 +430,13 @@ function confirmNativeAdmission(answer: unknown, expected: Readonly<Record<strin
 
 export { type ControlPlaneSurfaceToolsPortOptions, createControlPlaneSurfaceToolsPort, type SurfaceToolsRpcClient };
 
-type CloudRuntimeSurfaceToolsPort = Pick<CloudSurfaceToolsPort, "proposeSurface" | "startSurfaceSession"> &
-	Partial<Pick<CloudSurfaceToolsPort, "listSurfaceSenses" | "manageAutomation" | "steerSurfaceSession">>;
+type CloudRuntimeSurfaceToolsPort = Pick<CloudSurfaceToolsPort, "createSurface" | "startSurfaceSession"> &
+	Partial<
+		Pick<
+			CloudSurfaceToolsPort,
+			"archiveSurface" | "listSurfaceSenses" | "manageAutomation" | "steerSurfaceSession" | "configureSurfaceRuntime"
+		>
+	>;
 
 const EXPLICIT_MEMBER_DOC_PATTERN =
 	/\b(?:write|create|draft|save|export|generate|make|put|prepare)\s+(?:a|an|me|us|the)?\s*(?:markdown|md|doc|document|memo|report|plan|brief|pdf|csv|spreadsheet|file)\b|\b(?:as\s+a\s+(?:markdown|md|doc|document|file|pdf|csv|memo|report))\b|\.(?:md|pdf|csv|docx|xlsx)\b/i;
@@ -1723,6 +1735,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 													]
 												: []),
 											...cloudEventTools(binding, identity, this.#paths, folder.client),
+											...cloudPhoneTools(binding, identity, this.#paths),
 											...cloudSiteTools({
 												binding,
 												identity,
@@ -1807,7 +1820,14 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 											...(work.isWorker || !this.#surfaceTools
 												? []
 												: [
-														createProposeSurfaceTool(this.#surfaceTools),
+														createCreateSurfaceTool(this.#surfaceTools),
+														...(context.agentKind === "cofounder" && this.#surfaceTools.archiveSurface
+															? [
+																	createArchiveSurfaceTool(binding, {
+																		archiveSurface: this.#surfaceTools.archiveSurface,
+																	}),
+																]
+															: []),
 														createStartSurfaceSessionTool({
 															startSurfaceSession: (sessionRequest, toolContext) =>
 																this.#surfaceTools!.startSurfaceSession(
@@ -1837,6 +1857,19 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 																				},
 																				toolContext,
 																			),
+																	}),
+																]
+															: []),
+														...(this.#surfaceTools.configureSurfaceRuntime
+															? [
+																	createConfigureSurfaceRuntimeTool({
+																		port: {
+																			configureSurfaceRuntime: (runtimeRequest, toolContext) =>
+																				this.#surfaceTools!.configureSurfaceRuntime!(
+																					runtimeRequest,
+																					toolContext,
+																				),
+																		},
 																	}),
 																]
 															: []),
@@ -2268,6 +2301,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 				: undefined;
 		return {
 			sessionId,
+			...(typeof sessionTurnRaw.surfaceId === "string" ? { surfaceId: sessionTurnRaw.surfaceId } : {}),
 			surfaceSlug,
 			surfaceTitle,
 			sourceKind,
@@ -2286,6 +2320,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			briefMarkdown:
 				briefMarkdown ?? (typeof sessionTurnRaw.briefSummary === "string" ? sessionTurnRaw.briefSummary : null),
 			fullPrompt: sessionTurnRaw.prompt,
+			wholeTurnInput: parseSurfaceWholeTurnInput(sessionTurnRaw.turnInput),
 			repositoryKey: typeof sessionTurnRaw.repositoryKey === "string" ? sessionTurnRaw.repositoryKey : null,
 			...(typeof sessionTurnRaw.repositorySubpath === "string"
 				? { repositorySubpath: sessionTurnRaw.repositorySubpath }
@@ -2314,6 +2349,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			recordChange: surfaceTools.recordChange,
 			publishArtifact: surfaceTools.publishArtifact,
 			reportProgress: surfaceTools.reportProgress,
+			...(sourceKind === "code_repo" ? { configureSurfaceRuntime: surfaceTools.configureSurfaceRuntime } : {}),
 			stageSurfacePatch: surfaceTools.stageSurfacePatch,
 			stageSurfaceOpsAction: surfaceTools.stageSurfaceOpsAction,
 			...(narratePort ? { narrateExplainer: narratePort, stageBytes: narratePort.stageBytes } : {}),
@@ -2590,8 +2626,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 				const surfaceAskTool: CloudNativeTool = {
 					name: "surface_ask",
 					source: "runtime",
-					description:
-						"Pause this Surface session turn ONLY on a genuine hard blocker you cannot resolve or stage as a visual Preview variant. Escalates to the Co-Founder (members are not badged directly on the Surface rail).",
+					description: `Pause this Surface session turn ONLY on a genuine hard blocker you cannot resolve or stage as a visual Preview variant. Escalates to the Co-Founder (members are not badged directly on the Surface rail). ${surfaceAskButtonRules("text")}`,
 					inputSchema: {
 						type: "object",
 						additionalProperties: false,
@@ -2599,11 +2634,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 						properties: {
 							text: { type: "string", minLength: 1, maxLength: 1000 },
 							replyText: { type: "string", minLength: 1, maxLength: 2000 },
-							options: {
-								type: "array",
-								maxItems: 6,
-								items: { type: "string", minLength: 1, maxLength: 160 },
-							},
+							options: SURFACE_ASK_OPTIONS_SCHEMA,
 						},
 					},
 					parseArguments(value) {
@@ -2626,22 +2657,9 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 						if (replyText === null) {
 							throw new CloudToolArgumentRefusal("replyText must be 1..2000 characters when supplied");
 						}
-						let options: string[] = [];
-						if (rec.options !== undefined) {
-							if (!Array.isArray(rec.options) || rec.options.length > 6) {
-								throw new CloudToolArgumentRefusal("options must be an array of at most 6 strings");
-							}
-							options = rec.options.map((entry) => {
-								const label = typeof entry === "string" ? entry.trim() : "";
-								if (!label || label.length > 160) {
-									throw new CloudToolArgumentRefusal("Each option must be a string of 1..160 characters");
-								}
-								return label;
-							});
-						}
 						return {
 							text: questionText,
-							options,
+							options: parseSurfaceAskOptions(rec.options, "text"),
 							...(replyText ? { replyText } : {}),
 						};
 					},

@@ -2866,8 +2866,11 @@ describe("SurfaceCodeHostWorker discarded session worktree cleanup", () => {
 						executorToken: "exec-tok",
 						executorOwner: "node-1",
 						machineIdSha256: "e".repeat(64),
-						fetchImpl: async () =>
-							new Response(
+						fetchImpl: async (input) => {
+							expect(String(input)).toBe(
+								`https://broker.internal/v1/app-secrets?company=${profileId.toLowerCase()}`,
+							);
+							return new Response(
 								JSON.stringify({
 									schema: "qorpera.app-secrets/v1",
 									siteId,
@@ -2877,7 +2880,8 @@ describe("SurfaceCodeHostWorker discarded session worktree cleanup", () => {
 									secrets: { STRIPE_KEY: stripeSecret },
 								}),
 								{ status: 200, headers: { "content-type": "application/json" } },
-							),
+							);
+						},
 					},
 					buildAppImage: async () => ({ ociImageRef: imageRef, builtMs: 8 }),
 					appHostFetchImpl: async (_url, init) => {

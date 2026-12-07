@@ -184,6 +184,10 @@ impl std::fmt::Debug for RetryableProxyRequest {
 
 #[derive(Debug)]
 pub enum ProxyError {
+    ConnectRefused {
+        reason: String,
+        retry: Option<Box<RetryableProxyRequest>>,
+    },
     ConnectFailed {
         reason: String,
         retry: Option<Box<RetryableProxyRequest>>,
@@ -195,6 +199,7 @@ pub enum ProxyError {
 impl std::fmt::Display for ProxyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            ProxyError::ConnectRefused { reason, .. } => write!(f, "connect_refused: {reason}"),
             ProxyError::ConnectFailed { reason, .. } => write!(f, "connect_failed: {reason}"),
             ProxyError::UpstreamFailed(e) => write!(f, "upstream_failed: {e}"),
             ProxyError::Overloaded => write!(f, "ws_overloaded"),
@@ -285,7 +290,12 @@ fn classify_client_error(
     err: hyper_util::client::legacy::Error,
     retry: Option<RetryableProxyRequest>,
 ) -> ProxyError {
-    if is_client_connect_error(&err) {
+    if err.is_connect() {
+        ProxyError::ConnectRefused {
+            reason: err.to_string(),
+            retry: retry.map(Box::new),
+        }
+    } else if is_client_connect_error(&err) {
         ProxyError::ConnectFailed {
             reason: err.to_string(),
             retry: retry.map(Box::new),
@@ -737,12 +747,13 @@ pub async fn proxy_retry_request(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn proxy_empty_request(
+pub async fn proxy_buffered_request(
     pool: &PooledProxyClient,
     upstream_addr: &str,
     method: http::Method,
     path_and_query: &str,
     incoming_headers: &HeaderMap,
+    body: Bytes,
     forwarded_host: &str,
     client_ip: &str,
     is_private: bool,
@@ -757,7 +768,7 @@ pub async fn proxy_empty_request(
         copy_request_headers(incoming_headers, headers, forwarded_host, client_ip, false);
     }
     let upstream_req = out_builder
-        .body(full_body(Bytes::new()))
+        .body(full_body(body))
         .map_err(|e| ProxyError::UpstreamFailed(format!("build_retry_request_failed: {e}")))?;
     let upstream_res = tokio::time::timeout(PROXY_RESPONSE_TIMEOUT, pool.client.request(upstream_req))
         .await
@@ -765,6 +776,33 @@ pub async fn proxy_empty_request(
         .map_err(|err| classify_client_error(err, None))?;
 
     build_proxied_response(upstream_res, is_private, frame_ancestors)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn proxy_empty_request(
+    pool: &PooledProxyClient,
+    upstream_addr: &str,
+    method: http::Method,
+    path_and_query: &str,
+    incoming_headers: &HeaderMap,
+    forwarded_host: &str,
+    client_ip: &str,
+    is_private: bool,
+    frame_ancestors: Option<&HeaderValue>,
+) -> Result<Response<BoxBody>, ProxyError> {
+    proxy_buffered_request(
+        pool,
+        upstream_addr,
+        method,
+        path_and_query,
+        incoming_headers,
+        Bytes::new(),
+        forwarded_host,
+        client_ip,
+        is_private,
+        frame_ancestors,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -793,7 +831,7 @@ async fn proxy_websocket_parts(
     let stream = match tokio::time::timeout(PROXY_CONNECT_TIMEOUT, TcpStream::connect(upstream_addr)).await {
         Ok(Ok(stream)) => stream,
         Ok(Err(e)) => {
-            return Err(ProxyError::ConnectFailed {
+            return Err(ProxyError::ConnectRefused {
                 reason: format!("upstream_connect_failed: {e}"),
                 retry: capture_retry.then(|| {
                     Box::new(RetryableProxyRequest::WebSocket {
@@ -806,7 +844,7 @@ async fn proxy_websocket_parts(
             });
         }
         Err(_) => {
-            return Err(ProxyError::ConnectFailed {
+            return Err(ProxyError::ConnectRefused {
                 reason: "upstream_connect_timeout".to_string(),
                 retry: capture_retry.then(|| {
                     Box::new(RetryableProxyRequest::WebSocket {

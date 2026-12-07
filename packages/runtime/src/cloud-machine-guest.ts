@@ -1,12 +1,22 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, constants } from "node:fs";
+import {
+	accessSync,
+	appendFileSync,
+	constants,
+	existsSync,
+	type FSWatcher,
+	readdirSync,
+	readFileSync,
+	watch as watchFs,
+} from "node:fs";
 import { type FileHandle, lstat, mkdir, open, readdir, readFile, rename, rm } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { connect as tcpConnect } from "node:net";
 import { join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
-import type { Readable } from "node:stream";
+import type { Readable, Writable } from "node:stream";
+import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import {
@@ -27,6 +37,29 @@ import { ensureFolderCacheDir, FOLDER_CACHE } from "./cloud-folder-cache-dir.ts"
 
 const executeFile = promisify(execFile);
 const PATHS = CLOUD_MACHINE_GUEST_PATHS;
+const CMD_EXEC_PATH = "/opt/qorpera-machine/qorpera-cmd-exec";
+let cmdExecAvailable: boolean | undefined;
+function hasCmdExec(ports: MachineGuestPorts): boolean {
+	if (
+		ports.helper !== undefined ||
+		ports.stateRoot !== undefined ||
+		ports.runtimeRoot !== undefined ||
+		ports.system !== undefined ||
+		ports.home !== undefined
+	)
+		return false;
+	if (cmdExecAvailable === undefined) {
+		try {
+			accessSync(CMD_EXEC_PATH, constants.X_OK);
+			cmdExecAvailable = true;
+		} catch {
+			cmdExecAvailable = false;
+		}
+	}
+	return cmdExecAvailable;
+}
+let cachedOwnUnitsBootId: string | undefined;
+const cachedOwnUnits = new Map<string, string | null>();
 export const MACHINE_GUEST_MAX_LOG_BYTES = 67108864;
 export const MACHINE_GUEST_REFUSED_EXIT_CODE = 125;
 const COMMAND_ENV = Object.freeze({
@@ -195,48 +228,39 @@ function requireRoot(ports: MachineGuestPorts): void {
 	if ((ports.requireRoot ?? true) && process.getuid?.() !== 0) throw new Error("MACHINE_GUEST_REQUIRES_ROOT");
 }
 
-function parseSystemctlBlock(block: string): Record<string, string> {
-	const fields: Record<string, string> = {};
-	for (const line of block.split("\n")) {
-		const sep = line.indexOf("=");
-		if (sep > 0) fields[line.slice(0, sep)] = line.slice(sep + 1);
+function parseKv(b: string): Record<string, string> {
+	const f: Record<string, string> = {};
+	for (const l of b.split("\n")) {
+		const i = l.indexOf("=");
+		if (i > 0) f[l.slice(0, i)] = l.slice(i + 1);
 	}
-	return fields;
+	return f;
 }
 
-async function showSystemdUnits(
-	ports: MachineGuestPorts,
-	units: readonly string[],
-	properties: string,
+async function showUnits(
+	p: MachineGuestPorts,
+	us: readonly string[],
+	props: string,
 ): Promise<Map<string, Record<string, string>>> {
-	const result = new Map<string, Record<string, string>>();
-	if (units.length === 0) return result;
-	const output = await (ports.system ?? system)("/usr/bin/systemctl", ["show", ...units, `--property=${properties}`]);
-	const normalized = output.replace(/\r\n/g, "\n").replace(/\n+$/, "");
-	const blocks = normalized.length === 0 ? [] : normalized.split("\n\n");
-	for (let index = 0; index < blocks.length; index += 1) {
-		const fields = parseSystemctlBlock(blocks[index]!);
-		const unitName = units[index];
-		if (unitName !== undefined) result.set(unitName, fields);
-		if (fields.Id && !result.has(fields.Id)) result.set(fields.Id, fields);
+	const r = new Map<string, Record<string, string>>();
+	if (!us.length) return r;
+	const out = (await ctl(p, ["show", ...us, `--property=${props}`])).replace(/\r\n/g, "\n").replace(/\n+$/, "");
+	const bs = out ? out.split("\n\n") : [];
+	for (let i = 0; i < bs.length; i++) {
+		const f = parseKv(bs[i]!);
+		if (us[i] !== undefined) r.set(us[i]!, f);
+		if (f.Id && !r.has(f.Id)) r.set(f.Id, f);
 	}
-	return result;
+	return r;
 }
 
-async function runBounded<T>(
-	items: readonly T[],
-	concurrency: number,
-	worker: (item: T) => Promise<void>,
-): Promise<void> {
-	let cursor = 0;
-	const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
-		while (cursor < items.length) {
-			const current = items[cursor]!;
-			cursor += 1;
-			await worker(current);
-		}
-	});
-	await Promise.all(workers);
+async function runPool<T>(xs: readonly T[], n: number, fn: (x: T) => Promise<void>): Promise<void> {
+	let i = 0;
+	await Promise.all(
+		Array.from({ length: Math.min(n, xs.length) }, async () => {
+			while (i < xs.length) await fn(xs[i++]!);
+		}),
+	);
 }
 
 async function identity(ports: MachineGuestPorts): Promise<Identity> {
@@ -326,7 +350,7 @@ async function leaseLive(ports: MachineGuestPorts): Promise<boolean> {
 export async function runMachineWatchdog(ports: MachineGuestPorts = {}): Promise<"live" | "stopped"> {
 	requireRoot(ports);
 	if (await leaseLive(ports)) return "live";
-	await (ports.system ?? system)("/usr/bin/systemctl", ["stop", PATHS.slice]);
+	await ctl(ports, ["stop", PATHS.slice]);
 	return "stopped";
 }
 
@@ -405,13 +429,7 @@ async function observe(
 			const launched = prefetched ? prefetched.launched : !!(await missing(() => lstat(paths.launched)));
 			const fields =
 				prefetched?.fields ??
-				parseSystemctlBlock(
-					await (ports.system ?? system)("/usr/bin/systemctl", [
-						"show",
-						paths.unit,
-						`--property=${COMMAND_SHOW_PROPERTIES}`,
-					]),
-				);
+				parseKv(await ctl(ports, ["show", paths.unit, `--property=${COMMAND_SHOW_PROPERTIES}`]));
 			const cancelled = !!(await missing(() => lstat(paths.cancel)));
 			if (fields.LoadState === "loaded") {
 				if (["active", "activating", "deactivating"].includes(fields.ActiveState) && fields.SubState !== "exited")
@@ -434,8 +452,7 @@ async function observe(
 	if (state === "lost") exitCode = null;
 	if (TERMINAL.has(state)) {
 		await retain(paths.completion, { schema: "qorpera.machine-command-completion/v1", state, exitCode });
-		if (state !== "lost")
-			await (ports.system ?? system)("/usr/bin/systemctl", ["stop", paths.unit]).catch(() => undefined);
+		if (state !== "lost") await ctl(ports, ["stop", paths.unit]).catch(() => undefined);
 	}
 	return { state, exitCode };
 }
@@ -505,8 +522,8 @@ export async function startMachineCommand(
 		constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
 		0o600,
 	);
-	await log.sync();
 	await log.close();
+	const useNativeExec = hasCmdExec(ports);
 	try {
 		await (ports.system ?? system)("/usr/bin/systemd-run", [
 			"--quiet",
@@ -520,21 +537,24 @@ export async function startMachineCommand(
 			"--property=TimeoutStopSec=10",
 			"--property=StandardOutput=null",
 			"--property=StandardError=journal",
-			"/usr/bin/env",
-			"-i",
-			`PATH=${COMMAND_ENV.PATH}`,
-			"LANG=C.UTF-8",
-			"/usr/bin/node",
-			ports.helper ?? PATHS.helper,
-			"execute",
-			commandId,
+			...(useNativeExec
+				? [CMD_EXEC_PATH, commandId]
+				: [
+						"/usr/bin/env",
+						"-i",
+						`PATH=${COMMAND_ENV.PATH}`,
+						"LANG=C.UTF-8",
+						"/usr/bin/node",
+						ports.helper ?? PATHS.helper,
+						"execute",
+						commandId,
+					]),
 		]);
 	} catch {
 		// WHY: Intent is already retained on disk; observe() resolves unknown systemd-run failures below.
 	}
 	await retain(paths.launched, { commandId });
-	if (await missing(() => lstat(paths.cancel)))
-		await (ports.system ?? system)("/usr/bin/systemctl", ["stop", paths.unit]).catch(() => undefined);
+	if (await missing(() => lstat(paths.cancel))) await ctl(ports, ["stop", paths.unit]).catch(() => undefined);
 	return receipt(ports, guest, commandId, {});
 }
 
@@ -558,7 +578,7 @@ export async function cancelMachineCommand(
 	if (!intent) throw new Error("MACHINE_COMMAND_UNKNOWN");
 	if (intent.bootId === guest.bootId && !(await readCompletion(ports, commandId))) {
 		await retain(paths.cancel, { commandId });
-		await (ports.system ?? system)("/usr/bin/systemctl", ["stop", paths.unit]).catch(() => undefined);
+		await ctl(ports, ["stop", paths.unit]).catch(() => undefined);
 	}
 	return receipt(ports, guest, commandId, {});
 }
@@ -589,9 +609,7 @@ function validCgroupPath(group: string): string | undefined {
 }
 
 async function unitCgroup(ports: MachineGuestPorts, unit: string): Promise<string> {
-	const fields = parseSystemctlBlock(
-		await (ports.system ?? system)("/usr/bin/systemctl", ["show", unit, "--property=ControlGroup"]),
-	);
+	const fields = parseKv(await ctl(ports, ["show", unit, "--property=ControlGroup"]));
 	const group = validCgroupPath(String(fields.ControlGroup ?? ""));
 	if (!group) throw new Error("MACHINE_GUEST_CGROUP_UNKNOWN");
 	return group;
@@ -648,60 +666,139 @@ async function relayUsec(ports: MachineGuestPorts, bootId: string, relays: Map<s
 		seen.delete(command);
 	}
 	for (const command of [...seen.keys()]) if (!relays.has(command)) seen.delete(command);
-	await writeJson(paths.relays, {
-		schema: "qorpera.machine-relays/v1",
-		bootId,
-		usec,
-		offset,
-		relays: Object.fromEntries(seen),
-	});
+	const sameRelays = same ? Object.keys((same.relays ?? {}) as Record<string, unknown>) : undefined;
+	const unchanged =
+		same !== undefined &&
+		usec === Number(same.usec) &&
+		offset === Number(same.offset) &&
+		seen.size === (sameRelays?.length ?? -1) &&
+		sameRelays?.every((command) => seen.get(command) === Number((same.relays as Record<string, unknown>)[command]));
+	if (!unchanged) {
+		await writeJson(paths.relays, {
+			schema: "qorpera.machine-relays/v1",
+			bootId,
+			usec,
+			offset,
+			relays: Object.fromEntries(seen),
+		});
+	}
 	return usec;
 }
-
-async function machineWork(ports: MachineGuestPorts, bootId: string): Promise<{ cpuUsec: number; ioBytes: number }> {
-	const ticks = (await (ports.readCpu ?? (() => readFile("/proc/stat", "utf8")))())
-		.split("\n")[0]
-		.trim()
-		.split(/\s+/)
-		.slice(1)
-		.map(Number);
-	const busy = [0, 1, 2, 5, 6].reduce((sum, field) => sum + (ticks[field] ?? 0), 0);
-	const shownUnits = await showSystemdUnits(ports, OWN_UNITS, "ControlGroup").catch(
-		() => new Map<string, Record<string, string>>(),
-	);
-	const own: string[] = [];
-	for (const unit of OWN_UNITS) {
-		const group = validCgroupPath(String(shownUnits.get(unit)?.ControlGroup ?? ""));
-		if (group !== undefined) own.push(group);
+function readFast(p: string): string {
+	try {
+		return readFileSync(p, "utf8");
+	} catch {
+		return "";
 	}
-	const ownUsages = await Promise.all(own.map((group) => cgroupUsec(ports, group).catch(() => 0)));
-	const ownUsec = ownUsages.reduce((sum, value) => sum + value, 0);
+}
+async function ownCgroups(ports: MachineGuestPorts, bootId: string): Promise<string[]> {
+	if (ports.system !== undefined) {
+		const m = await showUnits(ports, OWN_UNITS, "ControlGroup").catch(
+			() => new Map<string, Record<string, string>>(),
+		);
+		return OWN_UNITS.flatMap((u) => {
+			const g = validCgroupPath(String(m.get(u)?.ControlGroup ?? ""));
+			return g !== undefined ? [g] : [];
+		});
+	}
+	if (cachedOwnUnitsBootId !== bootId) {
+		cachedOwnUnitsBootId = bootId;
+		cachedOwnUnits.clear();
+	}
+	const miss = OWN_UNITS.filter((u) => !cachedOwnUnits.has(u));
+	if (miss.length > 0) {
+		const m = await showUnits(ports, miss, "ControlGroup").catch(() => undefined);
+		if (m) {
+			for (const u of miss) cachedOwnUnits.set(u, validCgroupPath(String(m.get(u)?.ControlGroup ?? "")) ?? null);
+		}
+	}
+	return OWN_UNITS.flatMap((u) => {
+		const g = cachedOwnUnits.get(u);
+		return g ? [g] : [];
+	});
+}
+function relayCmd(argv: readonly string[], hp: string): string | undefined {
+	const c = argv.at(-1) ?? "";
+	if (!UUID.test(c)) return undefined;
+	return (argv.at(-3) === hp && argv.at(-2) === "execute") || argv.at(-2) === CMD_EXEC_PATH ? c : undefined;
+}
+function cgroupOf(raw: string): string {
+	return (
+		raw
+			.split("\n")
+			.find((l) => l.startsWith("0::"))
+			?.slice(3) ?? ""
+	);
+}
+function statCpuUsec(raw: string): number | undefined {
+	const f = raw.split(") ").at(-1)?.split(" ") ?? [];
+	const [u, s] = [Number(f[11]), Number(f[12])];
+	return Number.isSafeInteger(u) && u >= 0 && Number.isSafeInteger(s) && s >= 0
+		? ((u + s) * 1000000) / CLOCK_TICKS_PER_SECOND
+		: undefined;
+}
+async function machineWork(ports: MachineGuestPorts, bootId: string): Promise<{ cpuUsec: number; ioBytes: number }> {
+	const sync =
+		ports.readCpu === undefined && ports.readSystemFile === undefined && ports.listSystemDirectory === undefined;
+	const st = sync
+		? readFileSync("/proc/stat", "utf8")
+		: await (ports.readCpu ?? (() => readFile("/proc/stat", "utf8")))();
+	const t = st.split("\n")[0].trim().split(/\s+/).slice(1).map(Number);
+	const busy = [0, 1, 2, 5, 6].reduce((a, i) => a + (t[i] ?? 0), 0);
+	const own = await ownCgroups(ports, bootId);
+	let ownUsec = 0;
+	if (sync) {
+		const cr = ports.cgroupRoot ?? "/sys/fs/cgroup";
+		for (const g of own) {
+			const u = Number(/^usage_usec ([0-9]+)$/m.exec(readFast(join(cr, g, "cpu.stat")))?.[1]);
+			if (Number.isSafeInteger(u)) ownUsec += u;
+		}
+	} else {
+		ownUsec = (await Promise.all(own.map((g) => cgroupUsec(ports, g).catch(() => 0)))).reduce((a, b) => a + b, 0);
+	}
 	let ioBytes = 0;
 	const relays = new Map<string, number>();
-	const helperPath = ports.helper ?? PATHS.helper;
-	const pids = (await systemDirectory(ports, "/proc").catch(() => [] as string[]))
-		.filter((pid) => /^[1-9][0-9]*$/.test(pid))
-		.slice(0, MACHINE_PROCESSES_READ);
-	await runBounded(pids, PROC_CONCURRENCY, async (pid) => {
-		const group =
-			(await systemFile(ports, `/proc/${pid}/cgroup`).catch(() => ""))
-				.split("\n")
-				.find((line) => line.startsWith("0::"))
-				?.slice(3) ?? "";
-		if (own.some((ownGroup) => group === ownGroup || group.startsWith(`${ownGroup}/`))) return;
-		const argv = (await systemFile(ports, `/proc/${pid}/cmdline`).catch(() => "")).replace(/\0$/, "").split("\0");
-		const command = argv.at(-1) ?? "";
-		if (argv.at(-3) === helperPath && argv.at(-2) === "execute" && UUID.test(command)) {
-			const fields =
-				(await systemFile(ports, `/proc/${pid}/stat`).catch(() => "")).split(") ").at(-1)?.split(" ") ?? [];
-			const [utime, stime] = [fields[11], fields[12]].map(Number);
-			if ([utime, stime].every((value) => Number.isSafeInteger(value) && value >= 0))
-				relays.set(command, ((utime + stime) * 1000000) / CLOCK_TICKS_PER_SECOND);
-			return;
+	const hp = ports.helper ?? PATHS.helper;
+	const inOwn = (g: string) => own.some((o) => g === o || g.startsWith(`${o}/`));
+	if (sync) {
+		let es: string[];
+		try {
+			es = readdirSync("/proc");
+		} catch {
+			es = [];
 		}
-		const pidIo = idleRuleProcessIoBytes(await systemFile(ports, `/proc/${pid}/io`).catch(() => ""));
-		ioBytes += pidIo;
-	});
+		let n = 0;
+		for (const pid of es) {
+			if (!/^[1-9][0-9]*$/.test(pid)) continue;
+			if (++n > MACHINE_PROCESSES_READ) break;
+			if (inOwn(cgroupOf(readFast(`/proc/${pid}/cgroup`)))) continue;
+			const cl = readFast(`/proc/${pid}/cmdline`);
+			const cmd = cl ? relayCmd(cl.replace(/\0$/, "").split("\0"), hp) : undefined;
+			if (cmd !== undefined) {
+				const u = statCpuUsec(readFast(`/proc/${pid}/stat`));
+				if (u !== undefined) relays.set(cmd, u);
+				continue;
+			}
+			ioBytes += idleRuleProcessIoBytes(readFast(`/proc/${pid}/io`));
+		}
+	} else {
+		const pids = (await systemDirectory(ports, "/proc").catch(() => [] as string[]))
+			.filter((pid) => /^[1-9][0-9]*$/.test(pid))
+			.slice(0, MACHINE_PROCESSES_READ);
+		await runPool(pids, PROC_CONCURRENCY, async (pid) => {
+			if (inOwn(cgroupOf(await systemFile(ports, `/proc/${pid}/cgroup`).catch(() => "")))) return;
+			const cmd = relayCmd(
+				(await systemFile(ports, `/proc/${pid}/cmdline`).catch(() => "")).replace(/\0$/, "").split("\0"),
+				hp,
+			);
+			if (cmd !== undefined) {
+				const u = statCpuUsec(await systemFile(ports, `/proc/${pid}/stat`).catch(() => ""));
+				if (u !== undefined) relays.set(cmd, u);
+				return;
+			}
+			ioBytes += idleRuleProcessIoBytes(await systemFile(ports, `/proc/${pid}/io`).catch(() => ""));
+		});
+	}
 	const relayed = await relayUsec(ports, bootId, relays).catch(() => 0);
 	return { cpuUsec: Math.max(0, (busy * 1000000) / CLOCK_TICKS_PER_SECOND - ownUsec - relayed), ioBytes };
 }
@@ -726,125 +823,108 @@ function tailWithin(text: string, budget: number): string {
 	return text.slice(low);
 }
 
-async function prefetchObservations(
-	ports: MachineGuestPorts,
-	commandIds: readonly string[],
+async function prefetchObs(
+	p: MachineGuestPorts,
+	ids: readonly string[],
 	bootId: string,
-): Promise<{
-	intents: Map<string, Intent | undefined>;
-	units: Map<string, PreFetchedUnitObservation>;
-}> {
+): Promise<{ intents: Map<string, Intent | undefined>; units: Map<string, PreFetchedUnitObservation> }> {
 	const intents = new Map<string, Intent | undefined>();
-	const pendingIds: { commandId: string; unit: string; launched: boolean }[] = [];
-	await runBounded(commandIds, PROC_CONCURRENCY, async (commandId) => {
-		const intent = await readIntent(ports, commandId);
-		intents.set(commandId, intent);
-		if (!intent || intent.bootId !== bootId) return;
-		if (await readCompletion(ports, commandId)) return;
-		const paths = commandPaths(ports, commandId);
+	const pend: { id: string; unit: string; launched: boolean }[] = [];
+	await runPool(ids, PROC_CONCURRENCY, async (id) => {
+		const intent = await readIntent(p, id);
+		intents.set(id, intent);
+		if (!intent || intent.bootId !== bootId || (await readCompletion(p, id))) return;
+		const cp = commandPaths(p, id);
 		// WHY: Read launched before the batched systemctl show so a concurrent start cannot be misread as cancelled.
-		const launched = !!(await missing(() => lstat(paths.launched)));
-		pendingIds.push({ commandId, unit: paths.unit, launched });
+		pend.push({ id, unit: cp.unit, launched: !!(await missing(() => lstat(cp.launched))) });
 	});
 	const units = new Map<string, PreFetchedUnitObservation>();
-	if (pendingIds.length > 0) {
-		const shown = await showSystemdUnits(
-			ports,
-			pendingIds.map((item) => item.unit),
+	if (pend.length) {
+		const m = await showUnits(
+			p,
+			pend.map((x) => x.unit),
 			COMMAND_SHOW_PROPERTIES,
 		).catch(() => undefined);
-		if (shown) {
-			for (const item of pendingIds) {
-				const fields = shown.get(item.unit);
-				if (fields) units.set(item.commandId, { launched: item.launched, fields });
+		if (m) {
+			for (const x of pend) {
+				const f = m.get(x.unit);
+				if (f) units.set(x.id, { launched: x.launched, fields: f });
 			}
 		}
 	}
 	return { intents, units };
 }
 
-export async function observeMachine(commandIds: readonly string[], ports: MachineGuestPorts = {}) {
-	requireRoot(ports);
+export async function observeMachine(commandIds: readonly string[], p: MachineGuestPorts = {}) {
+	requireRoot(p);
 	if (commandIds.length > 64) throw new Error("MACHINE_GUEST_OBSERVATION_INVALID");
-	const guest = await identity(ports);
-	const validatedIds = commandIds.map((commandId) => guestUuid(commandId));
-	const prefetched = await prefetchObservations(ports, validatedIds, guest.bootId);
+	const g = await identity(p);
+	const ids = commandIds.map((id) => guestUuid(id));
+	const pre = await prefetchObs(p, ids, g.bootId);
 	const ended: { commandId: string; state: string; exitCode: number | null; outputTail: string }[] = [];
-	let tailBytes = ENDED_TAIL_BUDGET;
-	for (const commandId of validatedIds) {
-		const intent = prefetched.intents.get(commandId);
+	let tb = ENDED_TAIL_BUDGET;
+	for (const id of ids) {
+		const intent = pre.intents.get(id);
 		if (!intent) {
-			ended.push({ commandId, state: "lost", exitCode: null, outputTail: "" });
+			ended.push({ commandId: id, state: "lost", exitCode: null, outputTail: "" });
 			continue;
 		}
-		const current = await receipt(
-			ports,
-			guest,
-			commandId,
-			{ tail: true, limit: Math.max(4, Math.min(2000, tailBytes)) },
+		const cur = await receipt(
+			p,
+			g,
+			id,
+			{ tail: true, limit: Math.max(4, Math.min(2000, tb)) },
 			intent,
-			prefetched.units.get(commandId),
+			pre.units.get(id),
 		);
-		if (TERMINAL.has(current.state)) {
-			const outputTail = tailWithin(current.output, Math.max(0, Math.min(2000, tailBytes)));
-			tailBytes -= jsonBytes(outputTail);
-			ended.push({ commandId, state: current.state, exitCode: current.exitCode, outputTail });
+		if (TERMINAL.has(cur.state)) {
+			const outputTail = tailWithin(cur.output, Math.max(0, Math.min(2000, tb)));
+			tb -= jsonBytes(outputTail);
+			ended.push({ commandId: id, state: cur.state, exitCode: cur.exitCode, outputTail });
 		}
 	}
-	const at = await (ports.nowMs ?? uptimeMs)();
-	const work = await machineWork(ports, guest.bootId);
+	const at = await (p.nowMs ?? uptimeMs)();
+	const w = await machineWork(p, g.bootId);
 	return {
 		schema: "qorpera.machine-observation/v2",
-		machineId: guest.machineId,
-		bootId: guest.bootId,
+		machineId: g.machineId,
+		bootId: g.bootId,
 		at,
-		cpuUsec: work.cpuUsec,
-		ioBytes: work.ioBytes,
+		cpuUsec: w.cpuUsec,
+		ioBytes: w.ioBytes,
 		ended,
 	};
 }
 
-export async function stopMachineCommands(ports: MachineGuestPorts = {}) {
-	requireRoot(ports);
-	const guest = await identity(ports);
-	const candidateNames = (await readdir(roots(ports).commands).catch(() => [] as string[])).filter((name) =>
-		UUID.test(name),
-	);
-	const prefetched = await prefetchObservations(ports, candidateNames, guest.bootId);
-	const running: { commandId: string; startedAt: number }[] = [];
-	for (const name of candidateNames) {
-		const intent = prefetched.intents.get(name);
-		if (!intent || intent.bootId !== guest.bootId) continue;
-		const status = await observe(ports, name, intent, guest.bootId, prefetched.units.get(name)).catch(
-			() => undefined,
-		);
-		if (status?.state !== "running") continue;
-		const started = await lstat(commandPaths(ports, name).intent).catch(() => undefined);
-		running.push({ commandId: name, startedAt: started?.mtimeMs ?? 0 });
+export async function stopMachineCommands(p: MachineGuestPorts = {}) {
+	requireRoot(p);
+	const g = await identity(p);
+	const ns = (await readdir(roots(p).commands).catch(() => [] as string[])).filter((n) => UUID.test(n));
+	const pre = await prefetchObs(p, ns, g.bootId);
+	const running: { id: string; at: number }[] = [];
+	for (const n of ns) {
+		const intent = pre.intents.get(n);
+		if (!intent || intent.bootId !== g.bootId) continue;
+		const st = await observe(p, n, intent, g.bootId, pre.units.get(n)).catch(() => undefined);
+		if (st?.state !== "running") continue;
+		running.push({ id: n, at: (await lstat(commandPaths(p, n).intent).catch(() => undefined))?.mtimeMs ?? 0 });
 	}
 	const commands = running
-		.sort((a, b) => a.startedAt - b.startedAt || (a.commandId < b.commandId ? -1 : 1))
+		.sort((a, b) => a.at - b.at || (a.id < b.id ? -1 : 1))
 		.slice(0, MACHINE_GUEST_STOP_LISTED)
-		.map((command) => command.commandId);
-	const cgroups = ports.cgroupRoot ?? "/sys/fs/cgroup";
+		.map((x) => x.id);
+	const cg = p.cgroupRoot ?? "/sys/fs/cgroup";
 	const containers =
-		(await systemDirectory(ports, join(cgroups, "system.slice")).catch(() => [] as string[])).some((name) =>
-			/^docker-[0-9a-f]{64}\.scope$/.test(name),
+		(await systemDirectory(p, join(cg, "system.slice")).catch(() => [] as string[])).some((n) =>
+			/^docker-[0-9a-f]{64}\.scope$/.test(n),
 		) ||
-		(await systemDirectory(ports, join(cgroups, "docker")).catch(() => [] as string[])).some((name) =>
-			/^[0-9a-f]{64}$/.test(name),
-		);
-	await (ports.system ?? system)("/usr/bin/systemctl", [
-		"stop",
-		PATHS.slice,
-		"docker.service",
-		"containerd.service",
-	]).catch(() => undefined);
-	await (ports.system ?? system)("/usr/bin/sync", []).catch(() => undefined);
+		(await systemDirectory(p, join(cg, "docker")).catch(() => [] as string[])).some((n) => /^[0-9a-f]{64}$/.test(n));
+	await ctl(p, ["stop", PATHS.slice, "docker.service", "containerd.service"]).catch(() => undefined);
+	await (p.system ?? system)("/usr/bin/sync", []).catch(() => undefined);
 	return {
 		schema: "qorpera.machine-commands-stopped/v1",
-		machineId: guest.machineId,
-		bootId: guest.bootId,
+		machineId: g.machineId,
+		bootId: g.bootId,
 		commands,
 		containers,
 	};
@@ -1084,7 +1164,7 @@ async function showFolderView(
 		);
 	};
 	const unitState = async (): Promise<Record<string, string>> =>
-		parseSystemctlBlock(
+		parseKv(
 			await run("/usr/bin/systemctl", [
 				"show",
 				MACHINE_FOLDER.unit,
@@ -1119,7 +1199,8 @@ async function showFolderView(
 			return { schema: "qorpera.machine-guest-folder/v1", viewId: view.viewId, mount: "closed" };
 		if (poll + 1 >= FOLDER_POLLS)
 			return { schema: "qorpera.machine-guest-folder/v1", viewId: view.viewId, mount: "unanswered" };
-		await (ports.sleep ?? ((ms: number) => new Promise((done) => setTimeout(done, ms))))(200);
+		const delayMs = poll === 0 ? 10 : poll === 1 ? 25 : poll === 2 ? 50 : 100;
+		await (ports.sleep ?? ((ms: number) => new Promise((done) => setTimeout(done, ms))))(delayMs);
 	}
 }
 
@@ -1132,17 +1213,17 @@ export const MACHINE_APP_RESTART_POLICY = Object.freeze({
 	startLimitBurst: 5,
 	startLimitIntervalSec: 60,
 });
-const APP_SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{1,46}[a-z0-9]$/;
-const APP_SCHEMA_PREFIX = "qorpera.machine-app-";
-const APP_ERROR_PREFIX = "MACHINE_APP_";
-const APP_LINE_MAX_BYTES = 8192;
-const APP_STDERR_TAIL_LINE_MAX_BYTES = 4096;
-const APP_STDERR_TAIL_MAX_BYTES = 32768;
-const APP_RING_PERSIST_BYTES = 65_536;
-const APP_RING_PERSIST_INTERVAL_MS = 250;
-const APP_RING_HIGH_WATER_BYTES = 262_144;
-const APP_RING_LOW_WATER_BYTES = 65_536;
-const APP_LOG_SCAN_CHUNK_BYTES = 65_536;
+const APP_SLUG = /^[a-z0-9][a-z0-9-]{1,46}[a-z0-9]$/;
+const APP_SCH = "qorpera.machine-app-";
+const APP_ERR = "MACHINE_APP_";
+const LINE_MAX = 8192;
+const TAIL_LINE_MAX = 4096;
+const TAIL_MAX = 32768;
+const RING_BYTES = 65_536;
+const RING_MS = 250;
+const RING_HI = 262_144;
+const RING_LO = 65_536;
+const SCAN_CHUNK = 65_536;
 
 export interface MachineAppSpec {
 	readonly slug: string;
@@ -1220,103 +1301,77 @@ interface MachineAppRingMetadata {
 	nextSeq: number;
 }
 
-function isPort(value: unknown): value is number {
-	return Number.isInteger(value) && (value as number) > 0 && (value as number) < 65536;
+const isPort = (v: unknown): v is number => Number.isInteger(v) && (v as number) > 0 && (v as number) < 65536;
+const isHp = (v: unknown): v is string =>
+	typeof v === "string" && (!v || (v[0] === "/" && v.length <= 256 && !/[\x00-\x1f\x7f\s]/.test(v)));
+const optJ = (f: string, n = 4096) => missing(() => readJson(f, n)).catch(() => undefined);
+const ctl = (p: MachineGuestPorts, a: readonly string[]) => (p.system ?? system)("/usr/bin/systemctl", a);
+function fail(c: string): never {
+	throw new Error(`${APP_ERR}${c}`);
 }
-
-function isHealthPath(value: unknown): value is string {
-	return (
-		typeof value === "string" &&
-		(!value || (value[0] === "/" && value.length <= 256 && !/[\x00-\x1f\x7f\s]/.test(value)))
-	);
+function cutUtf8(s: string, max: number): { t: string; c: boolean } {
+	if (Buffer.byteLength(s) <= max) return { t: s, c: false };
+	const b = Buffer.from(s, "utf8");
+	let e = max;
+	while (e > 0 && (b[e]! & 0xc0) === 0x80) e -= 1;
+	return { t: b.subarray(0, e).toString("utf8"), c: true };
 }
-
-function readOptionalJson(filePath: string, maxBytes = 4096): Promise<unknown> {
-	return missing(() => readJson(filePath, maxBytes)).catch(() => undefined);
+function cutDots(s: string, max: number): string {
+	const r = cutUtf8(s, max);
+	return r.c ? `${r.t}...` : r.t;
 }
-
-function systemctl(ports: MachineGuestPorts, args: readonly string[]): Promise<string> {
-	return (ports.system ?? system)("/usr/bin/systemctl", args);
-}
-
-function failApp(code: string): never {
-	throw new Error(`${APP_ERROR_PREFIX}${code}`);
-}
-
-function truncateUtf8(raw: string, maxBytes: number): { text: string; truncated: boolean } {
-	if (Buffer.byteLength(raw) <= maxBytes) return { text: raw, truncated: false };
-	const buffer = Buffer.from(raw, "utf8");
-	let end = maxBytes;
-	while (end > 0 && (buffer[end]! & 0xc0) === 0x80) end -= 1;
-	return { text: buffer.subarray(0, end).toString("utf8"), truncated: true };
-}
-
-function truncateUtf8WithEllipsis(raw: string, maxBytes: number): string {
-	const result = truncateUtf8(raw, maxBytes);
-	return result.truncated ? `${result.text}...` : result.text;
-}
-
-async function writeAllToHandle(handle: FileHandle, data: Buffer): Promise<void> {
-	let offset = 0;
-	while (offset < data.length) {
-		const written = await handle.write(data, offset, data.length - offset);
-		if (!written.bytesWritten) throw new Error("MACHINE_APP_LOG_WRITE_FAILED");
-		offset += written.bytesWritten;
+async function writeAll(fh: FileHandle, data: Buffer): Promise<void> {
+	for (let o = 0; o < data.length; ) {
+		const w = await fh.write(data, o, data.length - o);
+		if (!w.bytesWritten) throw new Error("MACHINE_APP_LOG_WRITE_FAILED");
+		o += w.bytesWritten;
 	}
 }
-
-function appPaths(ports: MachineGuestPorts, slugInput: unknown) {
-	if (typeof slugInput !== "string" || !APP_SLUG_PATTERN.test(slugInput)) failApp("SLUG_INVALID");
-	const slug = slugInput;
-	const directory = join(roots(ports).apps, slug);
-	const logsDir = join(directory, "logs");
+function appP(p: MachineGuestPorts, s: unknown) {
+	if (typeof s !== "string" || !APP_SLUG.test(s)) fail("SLUG_INVALID");
+	const d = join(roots(p).apps, s);
+	const l = join(d, "logs");
 	return {
-		slug,
-		logsDir,
-		ring: join(logsDir, "ring.json"),
-		spec: join(directory, "spec.json"),
-		state: join(directory, "state.json"),
-		crash: join(directory, "crash.json"),
-		unit: `qorpera-machine-app-${slug}.service`,
-		segment: (index: number) => join(logsDir, `segment-${index}.ndjson`),
+		s,
+		l,
+		ring: join(l, "ring.json"),
+		spec: join(d, "spec.json"),
+		state: join(d, "state.json"),
+		crash: join(d, "crash.json"),
+		unit: `qorpera-machine-app-${s}.service`,
+		seg: (i: number) => join(l, `segment-${i}.ndjson`),
 	};
 }
-
-async function authorizeApp(ports: MachineGuestPorts, requireLease = false): Promise<Identity> {
-	requireRoot(ports);
-	const guest = await identity(ports);
-	if (requireLease && !(await leaseLive(ports))) throw new Error("MACHINE_GUEST_LEASE_UNAVAILABLE");
-	return guest;
+async function authApp(p: MachineGuestPorts, needLease = false): Promise<Identity> {
+	requireRoot(p);
+	const g = await identity(p);
+	if (needLease && !(await leaseLive(p))) throw new Error("MACHINE_GUEST_LEASE_UNAVAILABLE");
+	return g;
 }
-
-function parseAppSpec(value: unknown): MachineAppSpec {
-	const raw = (
-		value && typeof value === "object" && !Array.isArray(value) ? value : failApp("SPEC_INVALID")
-	) as Record<string, unknown>;
-	const { slug, command, port, healthPath = "", cwd, env } = raw;
-	const invalid =
+function parseSpec(v: unknown): MachineAppSpec {
+	const r = (v && typeof v === "object" && !Array.isArray(v) ? v : fail("SPEC_INVALID")) as Record<string, unknown>;
+	const { slug, command, port, healthPath = "", cwd, env } = r;
+	if (
 		typeof slug !== "string" ||
-		!APP_SLUG_PATTERN.test(slug) ||
+		!APP_SLUG.test(slug) ||
 		typeof command !== "string" ||
 		!command.trim() ||
 		command.includes("\0") ||
 		Buffer.byteLength(command) > 16384 ||
 		Buffer.byteLength(JSON.stringify(command)) > 32768 ||
 		!isPort(port) ||
-		!isHealthPath(healthPath) ||
+		!isHp(healthPath) ||
 		(cwd != null && (typeof cwd !== "string" || cwd[0] !== "/" || cwd.length > 512 || /[\0\r\n]/.test(cwd))) ||
 		(env != null &&
 			(typeof env !== "object" ||
 				Array.isArray(env) ||
 				Object.keys(env).length > 128 ||
 				Object.entries(env).some(
-					([key, envValue]) =>
-						!/^[A-Za-z_]\w{0,127}$/.test(key) ||
-						typeof envValue !== "string" ||
-						envValue.length > 4096 ||
-						/\0/.test(envValue),
-				)));
-	if (invalid) failApp("SPEC_INVALID");
+					([k, ev]) =>
+						!/^[A-Za-z_]\w{0,127}$/.test(k) || typeof ev !== "string" || ev.length > 4096 || /\0/.test(ev),
+				)))
+	)
+		fail("SPEC_INVALID");
 	return {
 		slug: slug as string,
 		command: command as string,
@@ -1328,27 +1383,27 @@ function parseAppSpec(value: unknown): MachineAppSpec {
 }
 
 export class MachineAppRingLogger {
-	readonly #paths: ReturnType<typeof appPaths>;
-	readonly #meta: MachineAppRingMetadata;
-	readonly #stderrTail: string[] = [];
-	#stderrTailBytes = 0;
-	#pending: Buffer[] = [];
-	#pendingBytes = 0;
-	#handle: FileHandle | null = null;
-	#handleSegment: number | null = null;
-	#dirtySegment = false;
-	#dirtyMeta = false;
-	#bytesSincePersist = 0;
-	#lastPersistAt = performance.now();
-	#persistTimer: ReturnType<typeof setTimeout> | null = null;
-	#persistRequested: "none" | "periodic" | "flush" = "none";
-	#worker: Promise<void> | null = null;
-	#drainListeners: (() => void)[] = [];
+	readonly #p: ReturnType<typeof appP>;
+	readonly #m: MachineAppRingMetadata;
+	readonly #tail: string[] = [];
+	#tailB = 0;
+	#q: Buffer[] = [];
+	#qB = 0;
+	#fh: FileHandle | null = null;
+	#fhSeg: number | null = null;
+	#dSeg = false;
+	#dMeta = false;
+	#sinceB = 0;
+	#lastAt = performance.now();
+	#tm: ReturnType<typeof setTimeout> | null = null;
+	#req: 0 | 1 | 2 = 0;
+	#wk: Promise<void> | null = null;
+	#drains: (() => void)[] = [];
 
 	constructor(slug: string, ports: MachineGuestPorts = {}) {
-		this.#paths = appPaths(ports, slug);
-		this.#meta = {
-			schema: `${APP_SCHEMA_PREFIX}ring/v1`,
+		this.#p = appP(ports, slug);
+		this.#m = {
+			schema: `${APP_SCH}ring/v1`,
 			segments: Math.max(2, Math.min(16, ports.appLogSegments ?? MACHINE_APP_LOG_SEGMENTS)),
 			segmentBytes: Math.max(256, ports.appLogSegmentBytes ?? MACHINE_APP_LOG_SEGMENT_BYTES),
 			activeSegment: 0,
@@ -1358,216 +1413,187 @@ export class MachineAppRingLogger {
 	}
 
 	get backpressured(): boolean {
-		return this.#pendingBytes >= APP_RING_HIGH_WATER_BYTES;
+		return this.#qB >= RING_HI;
 	}
 
-	onDrain(listener: () => void): void {
-		if (this.#pendingBytes <= APP_RING_LOW_WATER_BYTES) {
-			listener();
-			return;
-		}
-		this.#drainListeners.push(listener);
+	onDrain(fn: () => void): void {
+		if (this.#qB <= RING_LO) fn();
+		else this.#drains.push(fn);
 	}
 
 	async init(): Promise<void> {
-		await mkdir(this.#paths.logsDir, { recursive: true, mode: 0o700 });
-		const meta = this.#meta;
-		const stored = (await readOptionalJson(this.#paths.ring)) as Record<string, unknown> | undefined;
-		if (stored?.schema === meta.schema && Number.isSafeInteger(stored.nextSeq)) {
-			meta.activeSegment = Math.max(0, Number(stored.activeSegment) || 0) % meta.segments;
-			meta.bytesInActive = Math.max(0, Number(stored.bytesInActive) || 0);
-			meta.nextSeq = Math.max(1, Number(stored.nextSeq));
-		} else {
-			await writeJson(this.#paths.ring, meta, 0o600);
-		}
-		this.#lastPersistAt = performance.now();
+		await mkdir(this.#p.l, { recursive: true, mode: 0o700 });
+		const m = this.#m;
+		const st = (await optJ(this.#p.ring)) as Record<string, unknown> | undefined;
+		if (st?.schema === m.schema && Number.isSafeInteger(st.nextSeq)) {
+			m.activeSegment = Math.max(0, Number(st.activeSegment) || 0) % m.segments;
+			m.bytesInActive = Math.max(0, Number(st.bytesInActive) || 0);
+			m.nextSeq = Math.max(1, Number(st.nextSeq));
+		} else await writeJson(this.#p.ring, m, 0o600);
+		this.#lastAt = performance.now();
 	}
 
 	write(stream: "stdout" | "stderr", raw: string): Promise<void> {
-		const line = truncateUtf8WithEllipsis(raw, APP_LINE_MAX_BYTES);
+		const line = cutDots(raw, LINE_MAX);
 		if (stream === "stderr") {
-			const tailLine = truncateUtf8WithEllipsis(line, APP_STDERR_TAIL_LINE_MAX_BYTES);
-			this.#stderrTail.push(tailLine);
-			this.#stderrTailBytes += Buffer.byteLength(tailLine);
-			while (
-				this.#stderrTail.length > MACHINE_APP_CRASH_STDERR_LINES ||
-				this.#stderrTailBytes > APP_STDERR_TAIL_MAX_BYTES
-			) {
-				const dropped = this.#stderrTail.shift();
-				if (dropped !== undefined) this.#stderrTailBytes -= Buffer.byteLength(dropped);
+			const tl = cutDots(line, TAIL_LINE_MAX);
+			this.#tail.push(tl);
+			this.#tailB += Buffer.byteLength(tl);
+			while (this.#tail.length > MACHINE_APP_CRASH_STDERR_LINES || this.#tailB > TAIL_MAX) {
+				const d = this.#tail.shift();
+				if (d !== undefined) this.#tailB -= Buffer.byteLength(d);
 			}
 		}
-		const encoded = Buffer.from(
-			`${JSON.stringify({ ts: new Date().toISOString(), seq: this.#meta.nextSeq++, stream, line })}\n`,
+		const b = Buffer.from(
+			`${JSON.stringify({ ts: new Date().toISOString(), seq: this.#m.nextSeq++, stream, line })}\n`,
 			"utf8",
 		);
-		this.#pending.push(encoded);
-		this.#pendingBytes += encoded.length;
-		return this.#ensureWorker();
-	}
-
-	#hasPendingWork(): boolean {
-		return this.#pending.length > 0 || this.#persistRequested !== "none" || this.#worker !== null;
+		this.#q.push(b);
+		this.#qB += b.length;
+		return this.#ensure();
 	}
 
 	async flush(): Promise<void> {
-		this.#clearPersistTimer();
-		this.#persistRequested = "flush";
-		while (this.#hasPendingWork()) {
-			await this.#ensureWorker();
-		}
+		this.#clearTm();
+		this.#req = 2;
+		while (this.#q.length > 0 || (this.#req as number) !== 0 || this.#wk !== null) await this.#ensure();
 	}
 
 	stderrTail(): readonly string[] {
-		return [...this.#stderrTail];
+		return [...this.#tail];
 	}
 
-	#notifyDrain(): void {
-		if (this.#pendingBytes > APP_RING_LOW_WATER_BYTES || this.#drainListeners.length === 0) return;
-		const listeners = this.#drainListeners;
-		this.#drainListeners = [];
-		for (const listener of listeners) listener();
-	}
-
-	#clearPersistTimer(): void {
-		if (this.#persistTimer !== null) {
-			clearTimeout(this.#persistTimer);
-			this.#persistTimer = null;
+	#clearTm(): void {
+		if (this.#tm !== null) {
+			clearTimeout(this.#tm);
+			this.#tm = null;
 		}
 	}
 
-	#armPersistTimer(): void {
-		if (this.#persistTimer !== null || !this.#dirtyMeta) return;
-		this.#persistTimer = setTimeout(() => {
-			this.#persistTimer = null;
-			if (this.#persistRequested === "none") this.#persistRequested = "periodic";
-			void this.#ensureWorker();
-		}, APP_RING_PERSIST_INTERVAL_MS);
-		this.#persistTimer.unref();
-	}
-
-	#ensureWorker(): Promise<void> {
-		if (this.#worker === null) {
-			this.#worker = this.#runWorker().finally(() => {
-				this.#worker = null;
-				if (this.#pending.length > 0 || this.#persistRequested !== "none") {
-					void this.#ensureWorker();
-				}
+	#ensure(): Promise<void> {
+		if (this.#wk === null) {
+			this.#wk = this.#run().finally(() => {
+				this.#wk = null;
+				if (this.#q.length > 0 || this.#req !== 0) void this.#ensure();
 			});
 		}
-		return this.#worker;
+		return this.#wk;
 	}
 
-	async #closeHandle(): Promise<void> {
-		const handle = this.#handle;
-		this.#handle = null;
-		this.#handleSegment = null;
-		if (handle !== null) await handle.close().catch(() => undefined);
+	async #close(): Promise<void> {
+		const fh = this.#fh;
+		this.#fh = null;
+		this.#fhSeg = null;
+		if (fh !== null) await fh.close().catch(() => undefined);
 	}
 
-	async #openActiveHandle(truncate: boolean): Promise<FileHandle> {
-		const segment = this.#meta.activeSegment;
-		if (!truncate && this.#handle !== null && this.#handleSegment === segment) return this.#handle;
-		await this.#closeHandle();
-		const flags =
+	async #open(trunc: boolean): Promise<FileHandle> {
+		const s = this.#m.activeSegment;
+		if (!trunc && this.#fh !== null && this.#fhSeg === s) return this.#fh;
+		await this.#close();
+		const fh = await open(
+			this.#p.seg(s),
 			constants.O_WRONLY |
-			constants.O_CREAT |
-			constants.O_NOFOLLOW |
-			(truncate ? constants.O_TRUNC : constants.O_APPEND);
-		const handle = await open(this.#paths.segment(segment), flags, 0o600);
-		this.#handle = handle;
-		this.#handleSegment = segment;
-		return handle;
+				constants.O_CREAT |
+				constants.O_NOFOLLOW |
+				(trunc ? constants.O_TRUNC : constants.O_APPEND),
+			0o600,
+		);
+		this.#fh = fh;
+		this.#fhSeg = s;
+		return fh;
 	}
 
 	async #writeBatch(batch: Buffer[]): Promise<void> {
-		const meta = this.#meta;
-		let rotated = false;
-		let segmentChunks: Buffer[] = [];
-		let segmentChunkBytes = 0;
-
-		const flushSegmentChunks = async (truncateCurrent: boolean): Promise<void> => {
-			if (segmentChunks.length === 0) return;
-			const handle = await this.#openActiveHandle(truncateCurrent);
-			const payload =
-				segmentChunks.length === 1 ? segmentChunks[0]! : Buffer.concat(segmentChunks, segmentChunkBytes);
-			await writeAllToHandle(handle, payload);
-			meta.bytesInActive += segmentChunkBytes;
-			this.#bytesSincePersist += segmentChunkBytes;
-			this.#dirtySegment = true;
-			this.#dirtyMeta = true;
-			segmentChunks = [];
-			segmentChunkBytes = 0;
+		const m = this.#m;
+		let rot = false;
+		let cs: Buffer[] = [];
+		let cb = 0;
+		const put = async (tr: boolean): Promise<void> => {
+			if (!cs.length) return;
+			const fh = await this.#open(tr);
+			await writeAll(fh, cs.length === 1 ? cs[0]! : Buffer.concat(cs, cb));
+			m.bytesInActive += cb;
+			this.#sinceB += cb;
+			this.#dSeg = true;
+			this.#dMeta = true;
+			cs = [];
+			cb = 0;
 		};
-
-		let needsTruncate = false;
+		let tr = false;
 		try {
-			for (const entry of batch) {
-				const projectedBytes = meta.bytesInActive + segmentChunkBytes;
-				if (projectedBytes > 0 && projectedBytes + entry.length > meta.segmentBytes) {
-					await flushSegmentChunks(needsTruncate);
-					if (this.#dirtySegment && this.#handle !== null) {
-						await this.#handle.datasync();
-						this.#dirtySegment = false;
+			for (const e of batch) {
+				if (m.bytesInActive + cb > 0 && m.bytesInActive + cb + e.length > m.segmentBytes) {
+					await put(tr);
+					if (this.#dSeg && this.#fh !== null) {
+						await this.#fh.datasync();
+						this.#dSeg = false;
 					}
-					await this.#closeHandle();
-					meta.activeSegment = (meta.activeSegment + 1) % meta.segments;
-					meta.bytesInActive = 0;
-					needsTruncate = true;
-					rotated = true;
+					await this.#close();
+					m.activeSegment = (m.activeSegment + 1) % m.segments;
+					m.bytesInActive = 0;
+					tr = true;
+					rot = true;
 				}
-				segmentChunks.push(entry);
-				segmentChunkBytes += entry.length;
+				cs.push(e);
+				cb += e.length;
 			}
-			await flushSegmentChunks(needsTruncate);
-			const dueByBytes = this.#bytesSincePersist >= APP_RING_PERSIST_BYTES;
-			const dueByTime = performance.now() - this.#lastPersistAt >= APP_RING_PERSIST_INTERVAL_MS;
-			if (rotated || dueByBytes || dueByTime) {
-				await this.#persistState(false);
-			} else if (this.#dirtyMeta) {
-				this.#armPersistTimer();
+			await put(tr);
+			if (rot || this.#sinceB >= RING_BYTES || performance.now() - this.#lastAt >= RING_MS) {
+				await this.#save(false);
+			} else if (this.#dMeta && this.#tm === null) {
+				this.#tm = setTimeout(() => {
+					this.#tm = null;
+					if (this.#req === 0) this.#req = 1;
+					void this.#ensure();
+				}, RING_MS);
+				this.#tm.unref();
 			}
 		} catch {
-			await this.#closeHandle();
+			await this.#close();
 		}
 	}
 
-	async #persistState(closing: boolean): Promise<void> {
+	async #save(closing: boolean): Promise<void> {
 		try {
-			if (this.#dirtySegment && this.#handle !== null) {
-				if (closing) await this.#handle.sync();
-				else await this.#handle.datasync();
-				this.#dirtySegment = false;
+			if (this.#dSeg && this.#fh !== null) {
+				if (closing) await this.#fh.sync();
+				else await this.#fh.datasync();
+				this.#dSeg = false;
 			}
-			if (this.#dirtyMeta) {
-				await writeJson(this.#paths.ring, this.#meta, 0o600);
-				this.#dirtyMeta = false;
-				this.#bytesSincePersist = 0;
-				this.#lastPersistAt = performance.now();
+			if (this.#dMeta) {
+				await writeJson(this.#p.ring, this.#m, 0o600);
+				this.#dMeta = false;
+				this.#sinceB = 0;
+				this.#lastAt = performance.now();
 			}
 		} catch {
-			await this.#closeHandle();
+			await this.#close();
 		} finally {
 			if (closing) {
-				this.#clearPersistTimer();
-				await this.#closeHandle();
+				this.#clearTm();
+				await this.#close();
 			}
 		}
 	}
 
-	async #runWorker(): Promise<void> {
-		while (this.#pending.length > 0 || this.#persistRequested !== "none") {
-			if (this.#pending.length > 0) {
-				const batch = this.#pending;
-				this.#pending = [];
-				this.#pendingBytes = 0;
-				this.#notifyDrain();
-				await this.#writeBatch(batch);
+	async #run(): Promise<void> {
+		while (this.#q.length > 0 || this.#req !== 0) {
+			if (this.#q.length > 0) {
+				const b = this.#q;
+				this.#q = [];
+				this.#qB = 0;
+				if (this.#drains.length > 0) {
+					const ls = this.#drains;
+					this.#drains = [];
+					for (const f of ls) f();
+				}
+				await this.#writeBatch(b);
 			}
-			const requested = this.#persistRequested;
-			if (requested !== "none") {
-				this.#persistRequested = "none";
-				await this.#persistState(requested === "flush");
+			const r = this.#req;
+			if (r !== 0) {
+				this.#req = 0;
+				await this.#save(r === 2);
 			}
 		}
 	}
@@ -1577,57 +1603,52 @@ export const parseCgroupOomKills = (text: string): number =>
 	Math.max(0, Number(/^oom_kill\s+(\d+)$/m.exec(text)?.[1] ?? 0) || 0);
 
 async function readCrash(ports: MachineGuestPorts, slug: string): Promise<MachineAppCrashSummary | null> {
-	const value = (await readOptionalJson(appPaths(ports, slug).crash, 65536)) as Record<string, unknown> | undefined;
-	return value?.schema === `${APP_SCHEMA_PREFIX}crash/v1` ? (value as unknown as MachineAppCrashSummary) : null;
+	const v = (await optJ(appP(ports, slug).crash, 65536)) as Record<string, unknown> | undefined;
+	return v?.schema === `${APP_SCH}crash/v1` ? (v as unknown as MachineAppCrashSummary) : null;
 }
 
-function probeApp(port: number, healthPath: string): Promise<{ healthy: boolean; status: number; latencyMs: number }> {
-	const startedAt = Date.now();
+function probeApp(port: number, hp: string): Promise<{ healthy: boolean; status: number; latencyMs: number }> {
+	const t0 = Date.now();
 	return new Promise((done) => {
-		let settled = false;
-		const finish = (healthy: boolean, status: number) => {
-			if (settled) return;
-			settled = true;
-			done({ healthy, status, latencyMs: Math.max(0, Date.now() - startedAt) });
+		let ok = false;
+		const end = (healthy: boolean, status: number) => {
+			if (ok) return;
+			ok = true;
+			done({ healthy, status, latencyMs: Math.max(0, Date.now() - t0) });
 		};
-		if (healthPath?.startsWith("/")) {
-			const request = httpRequest(
-				{ host: "127.0.0.1", port, path: healthPath, agent: false, timeout: 3000 },
-				(res) => {
-					res.resume();
-					const statusCode = res.statusCode ?? 0;
-					finish(statusCode >= 200 && statusCode < 400, statusCode);
-				},
-			);
-			request
-				.on("timeout", () => {
-					request.destroy();
-					finish(false, 0);
-				})
-				.on("error", () => finish(false, 0))
+		if (hp?.startsWith("/")) {
+			const r = httpRequest({ host: "127.0.0.1", port, path: hp, agent: false, timeout: 3000 }, (res) => {
+				res.resume();
+				const c = res.statusCode ?? 0;
+				end(c >= 200 && c < 400, c);
+			});
+			r.on("timeout", () => {
+				r.destroy();
+				end(false, 0);
+			})
+				.on("error", () => end(false, 0))
 				.end();
 			return;
 		}
-		const socket = tcpConnect({ host: "127.0.0.1", port }).setTimeout(3000);
-		const closeSocket = (healthy: boolean) => {
-			socket.destroy();
-			finish(healthy, healthy ? 200 : 0);
+		const s = tcpConnect({ host: "127.0.0.1", port }).setTimeout(3000);
+		const fin = (h: boolean) => {
+			s.destroy();
+			end(h, h ? 200 : 0);
 		};
-		socket
-			.once("connect", () => closeSocket(true))
-			.once("timeout", () => closeSocket(false))
-			.once("error", () => closeSocket(false));
+		s.once("connect", () => fin(true))
+			.once("timeout", () => fin(false))
+			.once("error", () => fin(false));
 	});
 }
 
 export async function startMachineApp(specInput: unknown, ports: MachineGuestPorts = {}) {
-	const guest = await authorizeApp(ports, true);
-	const spec = parseAppSpec(specInput);
-	const paths = appPaths(ports, spec.slug);
-	await mkdir(paths.logsDir, { recursive: true, mode: 0o700 });
-	await Promise.all([rm(paths.crash, { force: true }), rm(paths.state, { force: true })]);
-	await writeJson(paths.spec, spec, 0o600);
-	for (const op of ["stop", "reset-failed"]) await systemctl(ports, [op, paths.unit]).catch(() => undefined);
+	const g = await authApp(ports, true);
+	const spec = parseSpec(specInput);
+	const p = appP(ports, spec.slug);
+	await mkdir(p.l, { recursive: true, mode: 0o700 });
+	await Promise.all([rm(p.crash, { force: true }), rm(p.state, { force: true })]);
+	await writeJson(p.spec, spec, 0o600);
+	for (const op of ["stop", "reset-failed"]) await ctl(ports, [op, p.unit]).catch(() => undefined);
 	const { restart, restartSec, startLimitBurst, startLimitIntervalSec } = MACHINE_APP_RESTART_POLICY;
 	const props = [
 		`Slice=${PATHS.slice}`,
@@ -1643,8 +1664,8 @@ export async function startMachineApp(specInput: unknown, ports: MachineGuestPor
 	];
 	await (ports.system ?? system)("/usr/bin/systemd-run", [
 		"--quiet",
-		`--unit=${paths.unit}`,
-		...props.map((prop) => `--property=${prop}`),
+		`--unit=${p.unit}`,
+		...props.map((x) => `--property=${x}`),
 		"/usr/bin/env",
 		"-i",
 		`PATH=${COMMAND_ENV.PATH}`,
@@ -1654,83 +1675,70 @@ export async function startMachineApp(specInput: unknown, ports: MachineGuestPor
 		"app-execute",
 		spec.slug,
 	]);
-	return {
-		schema: `${APP_SCHEMA_PREFIX}started/v1`,
-		machineId: guest.machineId,
-		slug: spec.slug,
-		unit: paths.unit,
-		port: spec.port,
-	};
+	return { schema: `${APP_SCH}started/v1`, machineId: g.machineId, slug: spec.slug, unit: p.unit, port: spec.port };
 }
 
-function attachAppOutputStream(streamName: "stdout" | "stderr", readable: Readable, ring: MachineAppRingLogger): void {
-	let partial = "";
-	let partialBytes = 0;
-	let discardingLine = false;
+function attachLog(sn: "stdout" | "stderr", rd: Readable, ring: MachineAppRingLogger): void {
+	let buf = "";
+	let bb = 0;
+	let drop = false;
 	let paused = false;
-
-	const emitLine = (line: string): void => {
-		void ring.write(streamName, line);
+	const emit = (l: string): void => {
+		void ring.write(sn, l);
 		if (!paused && ring.backpressured) {
 			paused = true;
-			readable.pause();
+			rd.pause();
 			ring.onDrain(() => {
 				paused = false;
-				readable.resume();
+				rd.resume();
 			});
 		}
 	};
-
-	const appendPartial = (segment: string): void => {
-		if (discardingLine || segment.length === 0) return;
-		const segmentBytes = Buffer.byteLength(segment);
-		if (partialBytes + segmentBytes <= APP_LINE_MAX_BYTES) {
-			partial += segment;
-			partialBytes += segmentBytes;
+	const add = (seg: string): void => {
+		if (drop || !seg) return;
+		const sb = Buffer.byteLength(seg);
+		if (bb + sb <= LINE_MAX) {
+			buf += seg;
+			bb += sb;
 			return;
 		}
-		const remaining = APP_LINE_MAX_BYTES - partialBytes;
-		if (remaining > 0) {
-			partial += truncateUtf8(segment, remaining).text;
-			partialBytes = APP_LINE_MAX_BYTES;
+		if (LINE_MAX > bb) {
+			buf += cutUtf8(seg, LINE_MAX - bb).t;
+			bb = LINE_MAX;
 		}
-		discardingLine = true;
+		drop = true;
 	};
-
-	readable
-		.setEncoding("utf8")
-		.on("data", (chunk: string) => {
-			let start = 0;
-			for (;;) {
-				const newline = chunk.indexOf("\n", start);
-				if (newline === -1) {
-					appendPartial(chunk.slice(start));
+	rd.setEncoding("utf8")
+		.on("data", (c: string) => {
+			for (let s = 0; ; ) {
+				const nl = c.indexOf("\n", s);
+				if (nl === -1) {
+					add(c.slice(s));
 					break;
 				}
-				const end = newline > start && chunk.charCodeAt(newline - 1) === 0x0d ? newline - 1 : newline;
-				appendPartial(chunk.slice(start, end));
-				emitLine(discardingLine ? `${partial}...` : partial);
-				partial = "";
-				partialBytes = 0;
-				discardingLine = false;
-				start = newline + 1;
+				add(c.slice(s, nl > s && c.charCodeAt(nl - 1) === 0x0d ? nl - 1 : nl));
+				emit(drop ? `${buf}...` : buf);
+				buf = "";
+				bb = 0;
+				drop = false;
+				s = nl + 1;
 			}
 		})
 		.on("end", () => {
-			if (partial.length > 0 || discardingLine) {
-				emitLine(discardingLine ? `${partial}...` : partial);
-				partial = "";
-				partialBytes = 0;
-				discardingLine = false;
+			if (buf || drop) {
+				emit(drop ? `${buf}...` : buf);
+				buf = "";
+				bb = 0;
+				drop = false;
 			}
 		});
 }
 
 export async function executeMachineApp(slug: string, ports: MachineGuestPorts = {}): Promise<number> {
-	await authorizeApp(ports);
+	await authApp(ports);
 	if (!(await leaseLive(ports))) return MACHINE_GUEST_REFUSED_EXIT_CODE;
-	const paths = appPaths(ports, slug);
-	const spec = parseAppSpec(await readJson(paths.spec, 65536));
+	const p = appP(ports, slug);
+	const spec = parseSpec(await readJson(p.spec, 65536));
 	const ring = new MachineAppRingLogger(spec.slug, ports);
 	await ring.init();
 	const child = spawn("/bin/bash", ["-l", "-c", spec.command], {
@@ -1743,46 +1751,43 @@ export async function executeMachineApp(slug: string, ports: MachineGuestPorts =
 		},
 		stdio: ["ignore", "pipe", "pipe"],
 	});
-	attachAppOutputStream("stdout", child.stdout, ring);
-	attachAppOutputStream("stderr", child.stderr, ring);
+	attachLog("stdout", child.stdout, ring);
+	attachLog("stderr", child.stderr, ring);
 	const onTerm = () => child.kill("SIGTERM");
 	process.once("SIGTERM", onTerm);
-	const exitOutcome = await new Promise<{ exitCode: number | null; signal: string | null }>((done) => {
+	const ex = await new Promise<{ exitCode: number | null; signal: string | null }>((done) => {
 		child
 			.once("error", () => done({ exitCode: 127, signal: null }))
 			.once("close", (exitCode, signal) => done({ exitCode, signal }));
 	});
 	process.removeListener("SIGTERM", onTerm);
 	await ring.flush();
-	if (exitOutcome.exitCode !== 0 || exitOutcome.signal !== null) {
-		const previous = (await readOptionalJson(paths.state)) as { restartCount?: unknown } | undefined;
-		const restartCount = Number.isSafeInteger(previous?.restartCount) ? Number(previous?.restartCount) + 1 : 1;
+	if (ex.exitCode !== 0 || ex.signal !== null) {
+		const prev = (await optJ(p.state)) as { restartCount?: unknown } | undefined;
+		const restartCount = Number.isSafeInteger(prev?.restartCount) ? Number(prev?.restartCount) + 1 : 1;
 		const at = new Date().toISOString();
-		await writeJson(paths.state, { schema: `${APP_SCHEMA_PREFIX}state/v1`, restartCount, lastExitAt: at }, 0o600);
+		await writeJson(p.state, { schema: `${APP_SCH}state/v1`, restartCount, lastExitAt: at }, 0o600);
 		let oomKill = 0;
-		const cgroupPath = await unitCgroup(ports, paths.unit).catch(async () => {
-			const selfCgroup = await systemFile(ports, "/proc/self/cgroup").catch(() => "");
-			return (
-				selfCgroup
+		const cg = await unitCgroup(ports, p.unit).catch(
+			async () =>
+				(await systemFile(ports, "/proc/self/cgroup").catch(() => ""))
 					.split("\n")
-					.find((line) => line.startsWith("0::"))
-					?.slice(3) ?? ""
-			);
-		});
-		if (cgroupPath) {
-			const eventsPath = join(ports.cgroupRoot ?? "/sys/fs/cgroup", cgroupPath, "memory.events");
-			const eventsText = await (ports.readMemoryEvents ?? ((file: string) => systemFile(ports, file)))(
-				eventsPath,
+					.find((l) => l.startsWith("0::"))
+					?.slice(3) ?? "",
+		);
+		if (cg) {
+			const ev = await (ports.readMemoryEvents ?? ((f: string) => systemFile(ports, f)))(
+				join(ports.cgroupRoot ?? "/sys/fs/cgroup", cg, "memory.events"),
 			).catch(() => "");
-			if (eventsText) oomKill = parseCgroupOomKills(eventsText);
+			if (ev) oomKill = parseCgroupOomKills(ev);
 		}
 		await writeJson(
-			paths.crash,
+			p.crash,
 			{
-				schema: `${APP_SCHEMA_PREFIX}crash/v1`,
+				schema: `${APP_SCH}crash/v1`,
 				slug: spec.slug,
 				at,
-				...exitOutcome,
+				...ex,
 				oomKill,
 				oomKilled: oomKill > 0,
 				restartCount,
@@ -1791,90 +1796,77 @@ export async function executeMachineApp(slug: string, ports: MachineGuestPorts =
 			0o600,
 		);
 	}
-	return exitOutcome.exitCode ?? 128;
+	return ex.exitCode ?? 128;
 }
 
-function parseAppLogLine(rawLine: string): MachineAppLogEntry | undefined {
-	if (rawLine.length === 0) return undefined;
+function parseLogLine(raw: string): MachineAppLogEntry | undefined {
+	if (!raw) return undefined;
 	try {
-		const parsed = JSON.parse(rawLine) as Partial<MachineAppLogEntry>;
+		const j = JSON.parse(raw) as Partial<MachineAppLogEntry>;
 		if (
-			typeof parsed.ts === "string" &&
-			Number.isSafeInteger(parsed.seq) &&
-			(parsed.stream === "stdout" || parsed.stream === "stderr") &&
-			typeof parsed.line === "string"
-		) {
-			return { ts: parsed.ts, seq: Number(parsed.seq), stream: parsed.stream, line: parsed.line };
-		}
-	} catch {
-		return undefined;
-	}
+			typeof j.ts === "string" &&
+			Number.isSafeInteger(j.seq) &&
+			(j.stream === "stdout" || j.stream === "stderr") &&
+			typeof j.line === "string"
+		)
+			return { ts: j.ts, seq: Number(j.seq), stream: j.stream, line: j.line };
+	} catch {}
 	return undefined;
 }
 
-async function readFirstValidEntry(filePath: string): Promise<MachineAppLogEntry | undefined> {
-	const handle = await missing(() => open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW));
-	if (!handle) return undefined;
+async function firstLog(f: string): Promise<MachineAppLogEntry | undefined> {
+	const fh = await missing(() => open(f, constants.O_RDONLY | constants.O_NOFOLLOW));
+	if (!fh) return undefined;
 	try {
-		const buffer = Buffer.alloc(16384);
-		const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-		if (bytesRead === 0) return undefined;
-		for (const line of buffer.subarray(0, bytesRead).toString("utf8").split("\n")) {
-			const entry = parseAppLogLine(line);
-			if (entry) return entry;
+		const b = Buffer.alloc(16384);
+		const { bytesRead } = await fh.read(b, 0, b.length, 0);
+		if (!bytesRead) return undefined;
+		for (const l of b.subarray(0, bytesRead).toString("utf8").split("\n")) {
+			const e = parseLogLine(l);
+			if (e) return e;
 		}
 		return undefined;
 	} finally {
-		await handle.close();
+		await fh.close();
 	}
 }
 
-async function readSegmentEntriesReverse(filePath: string, onRawLine: (rawLine: string) => boolean): Promise<boolean> {
-	const handle = await missing(() => open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW));
-	if (!handle) return true;
+async function scanRev(f: string, cb: (line: string) => boolean): Promise<boolean> {
+	const fh = await missing(() => open(f, constants.O_RDONLY | constants.O_NOFOLLOW));
+	if (!fh) return true;
 	try {
-		const stat = await handle.stat();
-		if (!stat.isFile() || stat.size === 0) return true;
-		let position = stat.size;
-		let tailCarry: Buffer = Buffer.alloc(0);
-		const chunkBuffer = Buffer.allocUnsafe(Math.min(APP_LOG_SCAN_CHUNK_BYTES, stat.size));
-		while (position > 0) {
-			const readSize = Math.min(chunkBuffer.length, position);
-			position -= readSize;
-			let filled = 0;
-			while (filled < readSize) {
-				const { bytesRead } = await handle.read(chunkBuffer, filled, readSize - filled, position + filled);
-				if (bytesRead === 0) break;
-				filled += bytesRead;
+		const st = await fh.stat();
+		if (!st.isFile() || !st.size) return true;
+		let pos = st.size;
+		let carry: Buffer = Buffer.alloc(0);
+		const chunk = Buffer.allocUnsafe(Math.min(SCAN_CHUNK, st.size));
+		while (pos > 0) {
+			const sz = Math.min(chunk.length, pos);
+			pos -= sz;
+			let n = 0;
+			while (n < sz) {
+				const { bytesRead } = await fh.read(chunk, n, sz - n, pos + n);
+				if (!bytesRead) break;
+				n += bytesRead;
 			}
-			const combined =
-				tailCarry.length === 0
-					? chunkBuffer.subarray(0, filled)
-					: Buffer.concat([chunkBuffer.subarray(0, filled), tailCarry]);
-			let end = combined.length;
-			for (;;) {
-				const newline = combined.lastIndexOf(0x0a, end - 1);
-				if (newline === -1) {
-					tailCarry = Buffer.from(combined.subarray(0, end));
+			const all = carry.length ? Buffer.concat([chunk.subarray(0, n), carry]) : chunk.subarray(0, n);
+			for (let e = all.length; ; ) {
+				const nl = all.lastIndexOf(0x0a, e - 1);
+				if (nl === -1) {
+					carry = Buffer.from(all.subarray(0, e));
 					break;
 				}
-				if (newline + 1 < end) {
-					const rawLine = combined.subarray(newline + 1, end).toString("utf8");
-					if (!onRawLine(rawLine)) return false;
-				}
-				end = newline;
-				if (end === 0) {
-					tailCarry = Buffer.alloc(0);
+				if (nl + 1 < e && !cb(all.subarray(nl + 1, e).toString("utf8"))) return false;
+				e = nl;
+				if (!e) {
+					carry = Buffer.alloc(0);
 					break;
 				}
 			}
 		}
-		if (tailCarry.length > 0) {
-			return onRawLine(tailCarry.toString("utf8"));
-		}
-		return true;
+		return carry.length ? cb(carry.toString("utf8")) : true;
 	} finally {
-		await handle.close();
+		await fh.close();
 	}
 }
 
@@ -1883,9 +1875,9 @@ export async function queryMachineAppLogs(
 	query: MachineAppLogsQuery = {},
 	ports: MachineGuestPorts = {},
 ): Promise<MachineAppLogsAnswer> {
-	await authorizeApp(ports);
-	const paths = appPaths(ports, slug);
-	const streamFilter = query.stream ?? "all";
+	await authApp(ports);
+	const p = appP(ports, slug);
+	const sf = query.stream ?? "all";
 	const tail = query.tail ?? 100;
 	const since = query.since
 		? typeof query.since === "string" && query.since.length <= 64 && !Number.isNaN(Date.parse(query.since))
@@ -1893,152 +1885,132 @@ export async function queryMachineAppLogs(
 			: null
 		: "";
 	if (
-		!["stdout", "stderr", "all"].includes(streamFilter) ||
+		!["stdout", "stderr", "all"].includes(sf) ||
 		!Number.isInteger(tail) ||
 		tail < 1 ||
 		tail > 500 ||
 		(query.grep !== undefined && (typeof query.grep !== "string" || query.grep.length > 256)) ||
 		since === null
 	)
-		failApp("LOGS_QUERY_INVALID");
-	const meta = (await readOptionalJson(paths.ring)) as { segments?: unknown; activeSegment?: unknown } | undefined;
-	const segmentCount = Number.isSafeInteger(meta?.segments)
+		fail("LOGS_QUERY_INVALID");
+	const meta = (await optJ(p.ring)) as { segments?: unknown; activeSegment?: unknown } | undefined;
+	const sc = Number.isSafeInteger(meta?.segments)
 		? Math.max(1, Math.min(16, Number(meta?.segments)))
 		: (ports.appLogSegments ?? MACHINE_APP_LOG_SEGMENTS);
-	const segmentOrder: number[] = [];
+	const ord: number[] = [];
 	if (Number.isSafeInteger(meta?.activeSegment)) {
-		const active = ((Number(meta?.activeSegment) % segmentCount) + segmentCount) % segmentCount;
-		for (let offset = 0; offset < segmentCount; offset += 1) {
-			segmentOrder.push((active - offset + segmentCount) % segmentCount);
-		}
+		const a = ((Number(meta?.activeSegment) % sc) + sc) % sc;
+		for (let i = 0; i < sc; i++) ord.push((a - i + sc) % sc);
 	} else {
-		const found: { index: number; seq: number }[] = [];
-		for (let index = 0; index < segmentCount; index += 1) {
-			const first = await readFirstValidEntry(paths.segment(index));
-			if (first) found.push({ index, seq: first.seq });
+		const fd: { i: number; seq: number }[] = [];
+		for (let i = 0; i < sc; i++) {
+			const e = await firstLog(p.seg(i));
+			if (e) fd.push({ i, seq: e.seq });
 		}
-		found.sort((a, b) => b.seq - a.seq);
-		for (const item of found) segmentOrder.push(item.index);
+		fd.sort((a, b) => b.seq - a.seq);
+		for (const x of fd) ord.push(x.i);
 	}
-	const existingSegments: { index: number; path: string }[] = [];
-	for (const index of segmentOrder) {
-		const segmentPath = paths.segment(index);
-		const stat = await missing(() => lstat(segmentPath)).catch(() => undefined);
-		if (stat?.isFile() && stat.size > 0) existingSegments.push({ index, path: segmentPath });
+	const segs: string[] = [];
+	for (const i of ord) {
+		const sp = p.seg(i);
+		const st = await missing(() => lstat(sp)).catch(() => undefined);
+		if (st?.isFile() && st.size > 0) segs.push(sp);
 	}
-	const crashSummary = await readCrash(ports, paths.slug);
+	const crashSummary = await readCrash(ports, p.s);
 	const budget = Math.max(4096, 49152 - (crashSummary ? Buffer.byteLength(JSON.stringify(crashSummary)) : 0));
 	const needle = query.grep?.toLowerCase();
-	const streamToken = streamFilter === "all" ? null : `"stream":"${streamFilter}"`;
-	const hasFilter = streamFilter !== "all" || Boolean(needle) || Boolean(since);
-
-	const selectedNewestFirst: MachineAppLogEntry[] = [];
-	let selectedJsonBytes = 2;
-	let budgetFull = false;
+	const tok = sf === "all" ? null : `"stream":"${sf}"`;
+	const flt = sf !== "all" || Boolean(needle) || Boolean(since);
+	const out: MachineAppLogEntry[] = [];
+	let ob = 2;
+	let full = false;
 	let totalMatched = 0;
 	let truncated = false;
-	let newestSeq: number | null = null;
-	let stoppedEarly = false;
-
-	for (const segment of existingSegments) {
-		const finished = await readSegmentEntriesReverse(segment.path, (rawLine) => {
-			if (!hasFilter && (selectedNewestFirst.length >= tail || budgetFull)) {
+	let maxSeq: number | null = null;
+	let early = false;
+	for (const sp of segs) {
+		const ok = await scanRev(sp, (raw) => {
+			if (!flt && (out.length >= tail || full)) {
 				truncated = true;
-				stoppedEarly = true;
+				early = true;
 				return false;
 			}
-			if (streamToken !== null && !rawLine.includes(streamToken)) return true;
-			if (hasFilter && (selectedNewestFirst.length >= tail || budgetFull) && !needle && !since) {
-				if (rawLine.startsWith('{"ts":"') && rawLine.includes('"seq":')) {
-					totalMatched += 1;
-					truncated = true;
-					return true;
-				}
-			}
-			const entry = parseAppLogLine(rawLine);
-			if (!entry) return true;
-			if (newestSeq === null || entry.seq > newestSeq) newestSeq = entry.seq;
+			if (tok !== null && !raw.includes(tok)) return true;
 			if (
-				(streamFilter !== "all" && entry.stream !== streamFilter) ||
-				(since && entry.ts < since) ||
-				(needle && !entry.line.toLowerCase().includes(needle))
+				flt &&
+				(out.length >= tail || full) &&
+				!needle &&
+				!since &&
+				raw.startsWith('{"ts":"') &&
+				raw.includes('"seq":')
 			) {
+				totalMatched += 1;
+				truncated = true;
 				return true;
 			}
+			const e = parseLogLine(raw);
+			if (!e) return true;
+			if (maxSeq === null || e.seq > maxSeq) maxSeq = e.seq;
+			if (
+				(sf !== "all" && e.stream !== sf) ||
+				(since && e.ts < since) ||
+				(needle && !e.line.toLowerCase().includes(needle))
+			)
+				return true;
 			totalMatched += 1;
-			if (selectedNewestFirst.length < tail && !budgetFull) {
-				const entryBytes = Buffer.byteLength(JSON.stringify(entry));
-				const nextBytes = selectedJsonBytes + entryBytes + (selectedNewestFirst.length > 0 ? 1 : 0);
-				if (nextBytes <= budget) {
-					selectedNewestFirst.push(entry);
-					selectedJsonBytes = nextBytes;
+			if (out.length < tail && !full) {
+				const nb = ob + Buffer.byteLength(JSON.stringify(e)) + (out.length ? 1 : 0);
+				if (nb <= budget) {
+					out.push(e);
+					ob = nb;
 				} else {
-					budgetFull = true;
+					full = true;
 					truncated = true;
 				}
-			} else {
-				truncated = true;
-			}
+			} else truncated = true;
 			return true;
 		});
-		if (!finished) break;
+		if (!ok) break;
 	}
-
-	if (stoppedEarly && newestSeq !== null) {
-		const oldestSegment = existingSegments.at(-1);
-		const oldestEntry = oldestSegment ? await readFirstValidEntry(oldestSegment.path) : undefined;
-		if (oldestEntry && oldestEntry.seq <= newestSeq) {
-			totalMatched = Math.max(totalMatched + 1, newestSeq - oldestEntry.seq + 1);
-		} else {
-			totalMatched += 1;
-		}
+	if (early && maxSeq !== null) {
+		const old = segs.length ? await firstLog(segs.at(-1)!) : undefined;
+		totalMatched = old && old.seq <= maxSeq ? Math.max(totalMatched + 1, maxSeq - old.seq + 1) : totalMatched + 1;
 	}
-
-	const lines = selectedNewestFirst.reverse();
-	lines.sort((a, b) => a.seq - b.seq);
-	return {
-		schema: `${APP_SCHEMA_PREFIX}logs/v1`,
-		slug: paths.slug,
-		lines,
-		totalMatched,
-		truncated,
-		crashSummary,
-	};
+	const lines = out.reverse().sort((a, b) => a.seq - b.seq);
+	return { schema: `${APP_SCH}logs/v1`, slug: p.s, lines, totalMatched, truncated, crashSummary };
 }
 
 export async function probeMachineAppHealth(
 	slug: string,
 	ports: MachineGuestPorts = {},
 ): Promise<MachineAppHealthAnswer> {
-	await authorizeApp(ports);
-	const paths = appPaths(ports, slug);
-	const raw = await readOptionalJson(paths.spec, 65536);
-	const spec = raw ? parseAppSpec(raw) : null;
+	await authApp(ports);
+	const p = appP(ports, slug);
+	const raw = await optJ(p.spec, 65536);
+	const spec = raw ? parseSpec(raw) : null;
 	let activeState = "unknown";
 	let subState = "unknown";
 	let restarts = 0;
-	const shown = await systemctl(ports, ["show", paths.unit, "--property=ActiveState,SubState,NRestarts"]).catch(
-		() => undefined,
-	);
+	const shown = await ctl(ports, ["show", p.unit, "--property=ActiveState,SubState,NRestarts"]).catch(() => undefined);
 	if (shown !== undefined) {
-		const fields = parseSystemctlBlock(shown);
-		activeState = fields.ActiveState || "inactive";
-		subState = fields.SubState || "dead";
-		restarts = /^\d+$/.test(fields.NRestarts ?? "") ? Number(fields.NRestarts) : 0;
+		const f = parseKv(shown);
+		activeState = f.ActiveState || "inactive";
+		subState = f.SubState || "dead";
+		restarts = /^\d+$/.test(f.NRestarts ?? "") ? Number(f.NRestarts) : 0;
 	}
-	const probe = spec ? await (ports.probeApp ?? probeApp)(spec.port, spec.healthPath ?? "") : null;
+	const pr = spec ? await (ports.probeApp ?? probeApp)(spec.port, spec.healthPath ?? "") : null;
 	return {
-		schema: `${APP_SCHEMA_PREFIX}health/v1`,
-		slug: paths.slug,
-		unit: paths.unit,
+		schema: `${APP_SCH}health/v1`,
+		slug: p.s,
+		unit: p.unit,
 		activeState,
 		subState,
 		restarts,
 		port: spec?.port ?? null,
-		healthy: probe?.healthy ?? false,
-		lastStatus: probe?.status ?? null,
-		lastLatencyMs: probe?.latencyMs ?? null,
-		crashSummary: await readCrash(ports, paths.slug),
+		healthy: pr?.healthy ?? false,
+		lastStatus: pr?.status ?? null,
+		lastLatencyMs: pr?.latencyMs ?? null,
+		crashSummary: await readCrash(ports, p.s),
 	};
 }
 
@@ -2047,70 +2019,405 @@ export async function reloadMachineApp(
 	opts: { port?: number; healthPath?: string } = {},
 	ports: MachineGuestPorts = {},
 ): Promise<MachineAppReloadAnswer> {
-	await authorizeApp(ports, true);
-	const paths = appPaths(ports, slug);
-	const spec = parseAppSpec(await readJson(paths.spec, 65536));
+	await authApp(ports, true);
+	const p = appP(ports, slug);
+	const spec = parseSpec(await readJson(p.spec, 65536));
 	const activePort = opts.port ?? spec.port;
 	const healthPath = opts.healthPath ?? spec.healthPath ?? "";
-	if (!isPort(activePort) || !isHealthPath(healthPath)) failApp("SPEC_INVALID");
+	if (!isPort(activePort) || !isHp(healthPath)) fail("SPEC_INVALID");
 	const restarted = activePort === spec.port;
-	if (restarted) await systemctl(ports, ["restart", paths.unit]);
+	if (restarted) await ctl(ports, ["restart", p.unit]);
 	const { healthy } = await (ports.probeApp ?? probeApp)(activePort, healthPath);
 	if (!restarted) {
-		if (!healthy) failApp("TARGET_UNHEALTHY");
-		await writeJson(paths.spec, { ...spec, port: activePort, healthPath }, 0o600);
+		if (!healthy) fail("TARGET_UNHEALTHY");
+		await writeJson(p.spec, { ...spec, port: activePort, healthPath }, 0o600);
 	}
-	return {
-		schema: `${APP_SCHEMA_PREFIX}reload/v1`,
-		slug: paths.slug,
-		previousPort: spec.port,
-		activePort,
-		healthy,
-		restarted,
-	};
+	return { schema: `${APP_SCH}reload/v1`, slug: p.s, previousPort: spec.port, activePort, healthy, restarted };
 }
 
 export async function stopMachineApp(slug: string, ports: MachineGuestPorts = {}) {
-	await authorizeApp(ports);
-	const paths = appPaths(ports, slug);
-	await systemctl(ports, ["stop", paths.unit]).catch(() => undefined);
-	return { schema: `${APP_SCHEMA_PREFIX}stopped/v1`, slug: paths.slug, unit: paths.unit };
+	await authApp(ports);
+	const p = appP(ports, slug);
+	await ctl(ports, ["stop", p.unit]).catch(() => undefined);
+	return { schema: `${APP_SCH}stopped/v1`, slug: p.s, unit: p.unit };
 }
 
-async function readInboxOnce(ports: MachineGuestPorts, id: string, maxBytes: number) {
-	const filePath = join(roots(ports).inbox, `${guestUuid(id)}.json`);
-	const value = await readJson(filePath, maxBytes);
-	await rm(filePath, { force: true }).catch(() => undefined);
-	return value;
+async function readInboxOnce(p: MachineGuestPorts, id: string, max: number) {
+	const f = join(roots(p).inbox, `${guestUuid(id)}.json`);
+	const v = await readJson(f, max);
+	await rm(f, { force: true }).catch(() => undefined);
+	return v;
 }
 
-async function pruneOldRepliesIfDue(directory: string): Promise<void> {
-	const stampPath = join(directory, ".prune");
+async function pruneReplies(d: string): Promise<void> {
+	const sf = join(d, ".prune");
 	const now = Date.now();
-	const stampStat = await missing(() => lstat(stampPath)).catch(() => undefined);
-	if (stampStat && now - stampStat.mtimeMs < REPLY_PRUNE_INTERVAL_MS) return;
-	await writeJson(stampPath, { at: now }).catch(() => undefined);
-	const names = (await readdir(directory).catch(() => [] as string[])).filter((name) =>
-		/^[0-9a-f-]{36}\.json$/.test(name),
-	);
-	await runBounded(names, PROC_CONCURRENCY, async (name) => {
-		const entryPath = join(directory, name);
-		const stat = await lstat(entryPath).catch(() => undefined);
-		if (stat && now - stat.mtimeMs > REPLY_MAX_AGE_MS) await rm(entryPath, { force: true }).catch(() => undefined);
+	const st = await missing(() => lstat(sf)).catch(() => undefined);
+	if (st && now - st.mtimeMs < REPLY_PRUNE_INTERVAL_MS) return;
+	await writeJson(sf, { at: now }).catch(() => undefined);
+	const ns = (await readdir(d).catch(() => [] as string[])).filter((n) => /^[0-9a-f-]{36}\.json$/.test(n));
+	await runPool(ns, PROC_CONCURRENCY, async (n) => {
+		const fp = join(d, n);
+		const s = await lstat(fp).catch(() => undefined);
+		if (s && now - s.mtimeMs > REPLY_MAX_AGE_MS) await rm(fp, { force: true }).catch(() => undefined);
 	});
 }
 
-async function reply(ports: MachineGuestPorts, nonce: string, value: unknown): Promise<void> {
-	const directory = roots(ports).replies;
-	await mkdir(directory, { recursive: true, mode: 0o700 });
-	await pruneOldRepliesIfDue(directory);
-	await writeJson(join(directory, `${guestUuid(nonce)}.json`), value);
+async function reply(p: MachineGuestPorts, nonce: string, v: unknown): Promise<void> {
+	const d = roots(p).replies;
+	await mkdir(d, { recursive: true, mode: 0o700 });
+	await pruneReplies(d);
+	await writeJson(join(d, `${guestUuid(nonce)}.json`), v);
+}
+
+export const MACHINE_GUEST_DAEMON_SCHEMA = "qorpera.machine-guest-daemon/v1";
+
+function readArgs(args: readonly string[]) {
+	const [id, b, c] = args;
+	if (
+		(b !== undefined && b !== "tail" && !/^(0|[1-9][0-9]*)$/.test(b)) ||
+		(c !== undefined && !/^[1-9][0-9]*$/.test(c))
+	)
+		throw new Error("INVALID_MACHINE_GUEST_ARGUMENTS");
+	return {
+		id: id as string,
+		read:
+			b === undefined
+				? {}
+				: b === "tail"
+					? { tail: true, limit: Number(c ?? 4096) }
+					: { offset: Number(b), limit: Number(c ?? 4096) },
+	};
+}
+
+interface DaemonCtl {
+	readonly ser: <T>(w: () => Promise<T>) => Promise<T>;
+	readonly waitEnd: (id: string, ms: number) => Promise<void>;
+	readonly watch: (id: string) => void;
+}
+
+const WAIT_STEPS = [20, 40, 80, 150, 250] as const;
+
+async function runOp(
+	op: string,
+	args: readonly string[],
+	stdin: string | undefined,
+	waitMs: number | undefined,
+	p: MachineGuestPorts,
+	dm?: DaemonCtl,
+	expBoot?: string,
+): Promise<unknown> {
+	const [a, b] = args;
+	const ser = <T>(w: () => Promise<T>): Promise<T> => (dm ? dm.ser(w) : w());
+	if (op === "ping" && !args.length) return { ok: true };
+	if (op === "prepare" && args.length === 2) return ser(() => prepareMachineGuest(guestUuid(a), Number(b), p));
+	if (op === "refresh-lease" && args.length === 1 && /^[1-9][0-9]{4,6}$/.test(a))
+		return ser(() => refreshMachineLease(Number(a), p));
+	if (op === "start" && args.length === 1) {
+		let cur = await ser(async () => {
+			if (expBoot !== undefined && (await (p.bootId ?? currentBoot)().catch(() => undefined)) !== expBoot)
+				throw new Error("MACHINE_GUEST_BOOT_CHANGED");
+			if (stdin !== undefined) {
+				requireRoot(p);
+				const req = parseCloudMachineCommandRequest(JSON.parse(stdin));
+				if (req.commandId !== a) throw new Error("MACHINE_GUEST_COMMAND_SCOPE_CHANGED");
+				await mkdir(roots(p).inbox, { recursive: true, mode: 0o700 });
+				await writeJson(join(roots(p).inbox, `${guestUuid(a)}.json`), req, 0o400);
+			}
+			return startMachineCommand(a, p);
+		});
+		const bm = typeof waitMs === "number" && Number.isFinite(waitMs) ? Math.min(Math.max(0, waitMs), 10000) : 0;
+		const sl = p.sleep ?? ((ms: number) => new Promise<void>((d) => setTimeout(d, ms)));
+		if (bm > 0 && cur.state === "running") {
+			const dl = Date.now() + bm;
+			for (let i = 0; cur.state === "running" && Date.now() < dl; i++) {
+				const d = Math.min(WAIT_STEPS[Math.min(i, WAIT_STEPS.length - 1)]!, Math.max(1, dl - Date.now()));
+				if (dm) await dm.waitEnd(a, d);
+				else await sl(d);
+				cur = await readMachineCommand(a, {}, p);
+			}
+		}
+		if (dm && cur.state === "running") dm.watch(a);
+		return cur;
+	}
+	if (op === "cancel" && args.length === 1) return cancelMachineCommand(a, p);
+	if (op === "read" && args.length >= 1 && args.length <= 3) {
+		const { id, read } = readArgs(args);
+		return readMachineCommand(id, read, p);
+	}
+	if (op === "observe" && args.length === 1) return observeMachine(a === "-" ? [] : a.split(","), p);
+	if (op === "stop-commands" && !args.length) return ser(() => stopMachineCommands(p));
+	if (op === "folder-mount" && !args.length) {
+		return mountMachineFolder(
+			stdin !== undefined
+				? Buffer.from(stdin, "utf8")
+				: await (p.readInput ?? ((m: number) => readMachineInput(process.stdin, m)))(FOLDER_VIEW_MAX_BYTES),
+			p,
+		);
+	}
+	if (op === "app-start" && args.length === 1)
+		return startMachineApp(stdin !== undefined ? JSON.parse(stdin) : await readInboxOnce(p, a, 65536), p);
+	if (op === "app-health" && args.length === 1) return probeMachineAppHealth(a, p);
+	if (op === "app-reload" && args.length >= 1 && args.length <= 2)
+		return reloadMachineApp(
+			a,
+			(stdin !== undefined ? JSON.parse(stdin) : b ? await readInboxOnce(p, b, 4096) : {}) as {
+				port?: number;
+				healthPath?: string;
+			},
+			p,
+		);
+	if (op === "app-logs" && args.length >= 1 && args.length <= 2)
+		return queryMachineAppLogs(
+			a,
+			(stdin !== undefined ? JSON.parse(stdin) : b ? await readInboxOnce(p, b, 4096) : {}) as MachineAppLogsQuery,
+			p,
+		);
+	if (op === "app-stop" && args.length === 1) return stopMachineApp(a, p);
+	throw new Error("INVALID_MACHINE_GUEST_ARGUMENTS");
+}
+
+export async function runMachineGuestDaemon(
+	input: Readable,
+	output: Writable,
+	p: MachineGuestPorts = {},
+): Promise<number> {
+	requireRoot(p);
+	const boot = await (p.bootId ?? currentBoot)().catch(() => undefined);
+	const sl = p.sleep ?? ((ms: number) => new Promise<void>((d) => setTimeout(d, ms)));
+	const send = (f: Record<string, unknown>) => {
+		if (!output.destroyed && !output.writableEnded) output.write(`${JSON.stringify(f)}\n`);
+	};
+	send({
+		schema: MACHINE_GUEST_DAEMON_SCHEMA,
+		type: "ready",
+		...(boot ? { bootId: boot } : {}),
+		...(hasCmdExec(p) ? { screenDaemon: true } : {}),
+	});
+	const dec = new StringDecoder("utf8");
+	let buf = "";
+	const inf = new Set<Promise<void>>();
+	let tail: Promise<unknown> = Promise.resolve();
+	const ws = new Map<string, Set<() => void>>();
+	const wd = new Set<string>();
+	let off = 0;
+	let fsw: FSWatcher | undefined;
+	let tm: NodeJS.Timeout | undefined;
+	let rd = false;
+	let closed = false;
+
+	const emitEnd = (commandId: string, state: string, exitCode: number | null) =>
+		send({
+			schema: MACHINE_GUEST_DAEMON_SCHEMA,
+			type: "event",
+			event: "command-ended",
+			commandId,
+			data: { state, exitCode },
+		});
+
+	const checkEnd = async (id: string, n: number): Promise<void> => {
+		for (let i = 0; i <= n && !closed; i++) {
+			const r = await readMachineCommand(id, {}, p).catch(() => undefined);
+			if (!r) return;
+			if (TERMINAL.has(r.state)) {
+				emitEnd(id, r.state, r.exitCode);
+				return;
+			}
+			if (i < n) await sl(25);
+		}
+		if (!closed && wd.size < 64) {
+			wd.add(id);
+			arm();
+		}
+	};
+
+	const readEnded = async (): Promise<void> => {
+		if (rd || closed) return;
+		rd = true;
+		try {
+			const raw = await missing(async () => {
+				const fh = await open(roots(p).relaysEnded, constants.O_RDONLY | constants.O_NOFOLLOW);
+				try {
+					const st = await fh.stat();
+					if (st.size < off) off = 0;
+					if (st.size <= off) return "";
+					const b = Buffer.alloc(Math.min(st.size - off, 262144));
+					const { bytesRead } = await fh.read(b, 0, b.length, off);
+					return b.subarray(0, bytesRead).toString("utf8");
+				} finally {
+					await fh.close();
+				}
+			}).catch(() => "");
+			if (!raw) return;
+			const nl = raw.lastIndexOf("\n");
+			if (nl < 0) return;
+			const done = raw.slice(0, nl + 1);
+			off += Buffer.byteLength(done);
+			for (const l of done.split("\n")) {
+				const [lb, cid] = l.split(" ");
+				if (!cid || !UUID.test(cid) || (boot && lb !== boot)) continue;
+				const s = ws.get(cid);
+				if (s) {
+					ws.delete(cid);
+					for (const fn of s) fn();
+				}
+				if (wd.delete(cid)) void checkEnd(cid, 4);
+				if (hasCmdExec(p) && existsSync(commandPaths(p, cid).completion))
+					void ctl(p, ["stop", commandPaths(p, cid).unit]).catch(() => undefined);
+			}
+		} finally {
+			rd = false;
+		}
+	};
+
+	const watchDir = (): void => {
+		if (fsw || closed) return;
+		try {
+			fsw = watchFs(roots(p).runtime, (_e, fn) => {
+				if (!fn || fn === "relays-ended.log") void readEnded();
+			});
+			fsw.on("error", () => {
+				fsw?.close();
+				fsw = undefined;
+			});
+			fsw.unref?.();
+		} catch {
+			fsw = undefined;
+		}
+	};
+
+	const arm = (): void => {
+		if (tm || closed || !wd.size) return;
+		tm = setInterval(() => {
+			if (closed || !wd.size) {
+				if (tm) clearInterval(tm);
+				tm = undefined;
+				return;
+			}
+			void readEnded();
+			for (const cid of [...wd]) {
+				void readMachineCommand(cid, {}, p)
+					.then((r) => {
+						if (TERMINAL.has(r.state) && wd.delete(cid)) emitEnd(cid, r.state, r.exitCode);
+					})
+					.catch(() => {
+						wd.delete(cid);
+					});
+			}
+		}, 5000);
+		tm.unref();
+	};
+
+	const dm: DaemonCtl = {
+		ser: <T>(w: () => Promise<T>): Promise<T> => {
+			const r = tail.then(w);
+			tail = r.then(
+				() => undefined,
+				() => undefined,
+			);
+			return r;
+		},
+		waitEnd: async (id: string, ms: number): Promise<void> => {
+			watchDir();
+			await readEnded();
+			await new Promise<void>((res) => {
+				let ok = false;
+				const fin = () => {
+					if (ok) return;
+					ok = true;
+					const s = ws.get(id);
+					s?.delete(fin);
+					if (s && !s.size) ws.delete(id);
+					res();
+				};
+				let s = ws.get(id);
+				if (!s) {
+					s = new Set();
+					ws.set(id, s);
+				}
+				s.add(fin);
+				void sl(ms).then(fin);
+			});
+		},
+		watch: (id: string): void => {
+			if (closed || wd.size >= 64) return;
+			wd.add(id);
+			watchDir();
+			void readEnded();
+			arm();
+		},
+	};
+
+	try {
+		await new Promise<void>((done) => {
+			let fin = false;
+			const onLine = (line: string) => {
+				let j: Record<string, unknown>;
+				try {
+					j = JSON.parse(line) as Record<string, unknown>;
+				} catch {
+					return;
+				}
+				const id = typeof j.id === "string" ? j.id : "";
+				const op = typeof j.op === "string" ? j.op : "";
+				if (!id || !op) return;
+				const w = (async () => {
+					try {
+						const result = await runOp(
+							op,
+							Array.isArray(j.args) ? j.args.map(String) : [],
+							typeof j.stdin === "string" ? j.stdin : undefined,
+							typeof j.waitMs === "number" ? j.waitMs : undefined,
+							p,
+							dm,
+							typeof j.expectedBootId === "string" ? j.expectedBootId : undefined,
+						);
+						send({ schema: MACHINE_GUEST_DAEMON_SCHEMA, type: "reply", id, result });
+					} catch (e) {
+						send({ schema: MACHINE_GUEST_DAEMON_SCHEMA, type: "reply", id, error: codingErrorCode(e) });
+					}
+				})();
+				inf.add(w);
+				w.finally(() => inf.delete(w));
+			};
+			input.on("data", (c: Buffer | string) => {
+				buf += typeof c === "string" ? c : dec.write(c);
+				for (let nl = buf.indexOf("\n"); nl >= 0; nl = buf.indexOf("\n")) {
+					const l = buf.slice(0, nl).trim();
+					buf = buf.slice(nl + 1);
+					if (l) onLine(l);
+				}
+				if (Buffer.byteLength(buf) > 1048576) buf = "";
+			});
+			const end = () => {
+				if (fin) return;
+				fin = true;
+				buf += dec.end();
+				if (buf.trim()) {
+					onLine(buf.trim());
+					buf = "";
+				}
+				Promise.allSettled([...inf]).then(() => done());
+			};
+			input.once("end", end);
+			input.once("close", end);
+		});
+	} finally {
+		closed = true;
+		fsw?.close();
+		if (tm) clearInterval(tm);
+		wd.clear();
+		for (const s of ws.values()) for (const fn of s) fn();
+		ws.clear();
+	}
+	return 0;
 }
 
 export async function runMachineGuestCli(argv: readonly string[], ports: MachineGuestPorts = {}): Promise<number> {
 	const [first, second, ...rest] = argv;
-	if (first === "execute" && second && rest.length === 0) return executeMachineCommand(second, ports);
-	if (first === "app-execute" && second && rest.length === 0) return executeMachineApp(second, ports);
+	if (first === "daemon" && second === undefined) return runMachineGuestDaemon(process.stdin, process.stdout, ports);
+	if (first === "execute" && second && !rest.length) return executeMachineCommand(second, ports);
+	if (first === "app-execute" && second && !rest.length) return executeMachineApp(second, ports);
 	if (first === "watchdog" && second === undefined) {
 		await runMachineWatchdog(ports);
 		return 0;
@@ -2118,51 +2425,8 @@ export async function runMachineGuestCli(argv: readonly string[], ports: Machine
 	const nonce = guestUuid(first);
 	let result: unknown;
 	try {
-		const [arg1, arg2, arg3] = rest;
-		if (second === "prepare" && rest.length === 2)
-			result = await prepareMachineGuest(guestUuid(arg1), Number(arg2), ports);
-		else if (second === "refresh-lease" && rest.length === 1 && /^[1-9][0-9]{4,6}$/.test(arg1 ?? ""))
-			result = await refreshMachineLease(Number(arg1), ports);
-		else if (second === "start" && rest.length === 1) result = await startMachineCommand(arg1!, ports);
-		else if (second === "cancel" && rest.length === 1) result = await cancelMachineCommand(arg1!, ports);
-		else if (second === "read" && rest.length >= 1 && rest.length <= 3) {
-			if (
-				(arg2 !== undefined && arg2 !== "tail" && !/^(0|[1-9][0-9]*)$/.test(arg2)) ||
-				(arg3 !== undefined && !/^[1-9][0-9]*$/.test(arg3))
-			)
-				throw new Error("INVALID_MACHINE_GUEST_ARGUMENTS");
-			const read =
-				arg2 === undefined
-					? {}
-					: arg2 === "tail"
-						? { tail: true, limit: Number(arg3 ?? 4096) }
-						: { offset: Number(arg2), limit: Number(arg3 ?? 4096) };
-			result = await readMachineCommand(arg1!, read, ports);
-		} else if (second === "observe" && rest.length === 1)
-			result = await observeMachine(arg1 === "-" ? [] : arg1!.split(","), ports);
-		else if (second === "stop-commands" && rest.length === 0) result = await stopMachineCommands(ports);
-		else if (second === "folder-mount" && rest.length === 0)
-			result = await mountMachineFolder(
-				await (ports.readInput ?? ((max: number) => readMachineInput(process.stdin, max)))(FOLDER_VIEW_MAX_BYTES),
-				ports,
-			);
-		else if (second === "app-start" && rest.length === 1)
-			result = await startMachineApp(await readInboxOnce(ports, arg1!, 65536), ports);
-		else if (second === "app-health" && rest.length === 1) result = await probeMachineAppHealth(arg1!, ports);
-		else if (second === "app-reload" && rest.length >= 1 && rest.length <= 2)
-			result = await reloadMachineApp(
-				arg1!,
-				arg2 ? ((await readInboxOnce(ports, arg2, 4096)) as { port?: number; healthPath?: string }) : {},
-				ports,
-			);
-		else if (second === "app-logs" && rest.length >= 1 && rest.length <= 2)
-			result = await queryMachineAppLogs(
-				arg1!,
-				arg2 ? ((await readInboxOnce(ports, arg2, 4096)) as MachineAppLogsQuery) : {},
-				ports,
-			);
-		else if (second === "app-stop" && rest.length === 1) result = await stopMachineApp(arg1!, ports);
-		else throw new Error("INVALID_MACHINE_GUEST_ARGUMENTS");
+		if (!second) throw new Error("INVALID_MACHINE_GUEST_ARGUMENTS");
+		result = await runOp(second, rest, undefined, undefined, ports);
 	} catch (error) {
 		result = { schema: "qorpera.machine-guest-refusal/v1", code: codingErrorCode(error) };
 	}

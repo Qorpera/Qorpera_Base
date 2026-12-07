@@ -7,16 +7,19 @@ import {
 	parseCompanyObjectGcWorkerJob,
 	parseCompanyStorageDeletions,
 	parseFolderObjectGcClaim,
+	parseMemberChatImageGcClaim,
 	resolveArtifactGcWorkerAuthorization,
 	runCompanyObjectGcWorkerJob,
 	runCompanyStorageDeletions,
 	runFolderObjectGc,
+	runMemberChatImageGc,
 	reconcileAuthorizedArtifactGcWorkerObjects,
 	type CompanyObjectGcWorkerStore,
 	type CompanyStorageDeletion,
 	type CompanyStorageDeletionStore,
 	type FolderObjectGcClaim,
 	type FolderObjectGcStore,
+	type MemberChatImageGcStore,
 } from "./artifact-gc-worker.ts";
 
 const profileId = "9ec79fc8-a1a7-4eb6-a764-4bc704d4103f";
@@ -611,5 +614,69 @@ describe("folder object cleanup (C1D §9.10)", () => {
 		assert.equal(peak, 3);
 		assert.equal(result.stopped, true);
 		assert.ok(started < objects.length, `expected halt on busy, started ${started}`);
+	});
+});
+
+describe("member chat image cleanup", () => {
+	const pathA = `${profileId}/${profileId}/${leaseId}/${firstSha256}.png`;
+	const pathB = `${profileId}/${profileId}/${leaseId}/${secondSha256}.jpg`;
+	const pathC = `${profileId}/${profileId}/${leaseId}/${"c".repeat(64)}.webp`;
+
+	it("validates member chat image claims tightly", () => {
+		assert.deepEqual(parseMemberChatImageGcClaim([pathA, pathB]), [pathA, pathB]);
+		assert.deepEqual(parseMemberChatImageGcClaim([]), []);
+		for (const bad of [
+			null,
+			"not-an-array",
+			[""],
+			[`/${pathA}`],
+			[`${profileId}/../${firstSha256}.png`],
+			[`${pathA}\u0000`],
+			["x".repeat(257)],
+			[pathA, pathA],
+			Array.from({ length: 101 }, (_, idx) => `${profileId}/${idx}.png`),
+		]) {
+			assert.throws(() => parseMemberChatImageGcClaim(bad));
+		}
+	});
+
+	it("removes claimed images in batches and marks deletions complete, isolating chunk failures", async () => {
+		const removedBatches: string[][] = [];
+		const completedBatches: string[][] = [];
+		let batchIndex = 0;
+		const store: MemberChatImageGcStore = {
+			claim: async () => [pathA, pathB, pathC],
+			remove: async (paths) => {
+				batchIndex += 1;
+				if (batchIndex === 2) throw new Error("storage blip");
+				removedBatches.push(paths);
+			},
+			complete: async (paths) => {
+				completedBatches.push(paths);
+				return paths.length;
+			},
+		};
+		const result = await runMemberChatImageGc(store, { limit: 100, batchSize: 2, budgetMs: 10_000 });
+		assert.deepEqual(result, { claimed: 3, removed: 2, failed: 1 });
+		assert.deepEqual(removedBatches, [[pathA, pathB]]);
+		assert.deepEqual(completedBatches, [[pathA, pathB]]);
+	});
+
+	it("defers remaining batches once its time budget is spent", async () => {
+		let clock = 0;
+		const store: MemberChatImageGcStore = {
+			claim: async () => [pathA, pathB, pathC],
+			remove: async () => {
+				clock += 1_000;
+			},
+			complete: async (paths) => paths.length,
+		};
+		const result = await runMemberChatImageGc(store, {
+			limit: 100,
+			batchSize: 1,
+			budgetMs: 2_000,
+			now: () => clock,
+		});
+		assert.deepEqual(result, { claimed: 3, removed: 2, failed: 0, deferred: true });
 	});
 });

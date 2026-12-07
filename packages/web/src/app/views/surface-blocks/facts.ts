@@ -1,5 +1,6 @@
 import {
 	isSurfaceAskSource,
+	readSurfaceWhy,
 	SURFACE_FACT_FIGURE_CHARS,
 	type SurfaceAskSource,
 	type SurfaceFactsBlock,
@@ -36,6 +37,7 @@ interface Fact {
 	readonly source?: SurfaceAskSource;
 	readonly pick?: string;
 	readonly unit?: string | undefined;
+	readonly why?: string | undefined;
 }
 
 function factsFrom(value: unknown, base: unknown, skip: readonly string[]): Fact[] {
@@ -53,7 +55,14 @@ function factsFrom(value: unknown, base: unknown, skip: readonly string[]): Fact
 	return value.flatMap((item, index): Fact[] => {
 		if (!isPlainRecord(item) || typeof item.label !== "string" || !isShownScalar(item.value)) return [];
 		if (skipped.has(item.label.toLowerCase())) return [];
-		return [{ label: item.label, value: formatScalar(item.value), changed: !sameValue(baseList[index], item) }];
+		return [
+			{
+				label: item.label,
+				value: formatScalar(item.value),
+				changed: !sameValue(baseList[index], item),
+				why: readSurfaceWhy(item.why),
+			},
+		];
 	});
 }
 
@@ -210,6 +219,7 @@ export function prepareFacts(block: SurfaceFactsBlock, ctx: SurfaceBlockContext)
 					source: item.from,
 					pick: item.from.pick ?? "",
 					unit: item.from.unit,
+					why: item.why,
 				};
 			}
 			const read = ctx.read(item.from);
@@ -218,6 +228,7 @@ export function prepareFacts(block: SurfaceFactsBlock, ctx: SurfaceBlockContext)
 				label: ctx.words(item.label),
 				...(shown ? { value: formatScalar(read.value) } : {}),
 				changed: shown && read.changed,
+				why: shown ? item.why : undefined,
 			};
 		});
 	} else {
@@ -255,11 +266,13 @@ export function prepareFacts(block: SurfaceFactsBlock, ctx: SurfaceBlockContext)
 										? h("dd", { title: fact.value }, fact.value)
 										: h("dd", null, emptyMark);
 							}
+							const why = ctx.why?.(fact.why, fact.label);
 							return h(
 								"div",
 								{ class: `studio-fact${fact.changed ? " is-changed" : ""}` },
 								h("dt", null, fact.label),
 								dd,
+								why ? h("dd", { class: "studio-fact-why" }, why) : null,
 							);
 						}),
 					);

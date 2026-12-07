@@ -1,6 +1,7 @@
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { companyStatePath } from "@qorpera/cloud-client/company-state-files";
 import { withAbortScopes } from "../abort-scope.ts";
+import { ObjectStatementTimeout } from "../dependency.ts";
 import { memberFolderStructured } from "../member-folder-commits.ts";
 import type { FolderHintSource } from "../realtime-wake.ts";
 import {
@@ -144,6 +145,8 @@ export interface FolderServiceOptions {
 	readonly dataApplyMs?: number;
 	readonly maxBoundaryBatches?: number;
 	readonly retryBackoffMs?: number;
+	readonly commitBatchUnits?: number;
+	readonly boundaryAnswerMs?: number;
 	readonly hints?: FolderHintSource;
 }
 
@@ -167,6 +170,18 @@ const STAGING_PARALLEL = 8;
 const CHECK_WAIT_MS = 10_000;
 const RELEASE_READS = 10_000;
 const MAX_BOUNDARY_BATCHES = 100;
+// WHY: the database gives one commit 8 s and a unit costs it 2-4 ms, more as the change set grows: 770 units ran past it
+// on node 1 (1 Dec 2026), 200 take under half a second on an idle test database.
+const COMMIT_BATCH_UNITS = 200;
+const MIN_COMMIT_BATCH_UNITS = 10;
+// WHY: the executor's control client gives a boundary 20 s (coding-folder-control.ts): the answer leaves before that,
+// with a view still saving named so, and that view's save goes on.
+const BOUNDARY_ANSWER_MS = 15_000;
+const RELEASE_ANSWER_MS = 3_000;
+const SAVING = "SAVING";
+const STILL_SAVING = "The view is still saving; ask again";
+const SAVE_TOO_SLOW = "the company folder could not take the save in time";
+type Cancelled = "cancelled";
 const NO_RECEIPT = {
 	resourceId: "00000000-0000-0000-0000-000000000000",
 	resourceRevision: 0,
@@ -212,7 +227,7 @@ export interface MachineReadsRelease {
 export interface MachineViewReport {
 	readonly viewId: string;
 	readonly report?: Report;
-	readonly error?: { readonly code: ErrorCode; readonly message: string };
+	readonly error?: { readonly code: ErrorCode | typeof SAVING; readonly message: string };
 }
 
 interface ChunkUpload {
@@ -517,6 +532,8 @@ class View {
 		  }
 		| undefined;
 	askingFinal = false;
+	asked: { readonly pending: string; readonly step: Promise<Report> } | undefined;
+	batchUnits: number | undefined;
 	unsettled: Settlement | undefined;
 	readonly published = new Map<string, { readonly made: string; readonly live: string }[]>();
 	readonly publishedByLive = new Map<string, Set<string>>();
@@ -867,13 +884,11 @@ export class FolderService {
 	readonly #dataApplyMs: number;
 	readonly #maxBoundaryBatches: number;
 	readonly #retryBackoffMs: number;
+	readonly #commitBatchUnits: number;
+	readonly #boundaryAnswerMs: number;
 	readonly #hints: FolderHintSource | undefined;
 	readonly #hintUnsubs = new Map<string, () => void>();
 	readonly #dataCalls = new Map<string, { running: number; began: number[] }>();
-	readonly #boundaryFlights = new Map<
-		string,
-		{ restarts: number; pendingSig: string; running: Promise<MachineBoundary>; next?: Promise<MachineBoundary> }
-	>();
 	readonly #releaseReadsFlights = new Map<string, { restarts: number; promise: Promise<MachineReadsRelease> }>();
 
 	constructor(options: FolderServiceOptions) {
@@ -912,6 +927,8 @@ export class FolderService {
 		this.#dataApplyMs = options.dataApplyMs ?? DATA_APPLY_MS;
 		this.#maxBoundaryBatches = Math.max(1, options.maxBoundaryBatches ?? MAX_BOUNDARY_BATCHES);
 		this.#retryBackoffMs = Math.max(0, options.retryBackoffMs ?? DEFAULT_RETRY_BACKOFF_MS);
+		this.#commitBatchUnits = Math.max(1, options.commitBatchUnits ?? COMMIT_BATCH_UNITS);
+		this.#boundaryAnswerMs = options.boundaryAnswerMs ?? BOUNDARY_ANSWER_MS;
 		this.#hints = options.hints;
 	}
 
@@ -1020,36 +1037,7 @@ export class FolderService {
 	async boundary(machine: string, final: readonly string[] = []): Promise<MachineBoundary> {
 		if (this.#stopping) throw new ProtocolError(ErrorCode.unavailable, STOPPING);
 		this.#noteActivity();
-		if (final.length > 0) return this.#machineBoundary(machine, final);
-		const restarts = this.#restarts.get(machine) ?? 0;
-		const pendingSig = this.#pendingSignature(machine);
-		const active = this.#boundaryFlights.get(machine);
-		if (active && active.restarts === restarts) {
-			if (active.pendingSig === pendingSig && active.next === undefined) return active.running;
-			if (active.next !== undefined) return active.next;
-			const next = active.running
-				.then(
-					(result) => ({ ok: true as const, result }),
-					() => ({ ok: false as const }),
-				)
-				.then((prior) => {
-					if (this.#stopping) {
-						if (this.#boundaryFlights.get(machine) === active) this.#boundaryFlights.delete(machine);
-						throw new ProtocolError(ErrorCode.unavailable, STOPPING);
-					}
-					if ((this.#restarts.get(machine) ?? 0) !== active.restarts) {
-						if (this.#boundaryFlights.get(machine) === active) this.#boundaryFlights.delete(machine);
-						return prior.ok
-							? { ...prior.result, reads: "unproven" as const }
-							: { machine, reads: "unproven" as const, views: [] };
-					}
-					if (this.#boundaryFlights.get(machine) !== active) return this.boundary(machine, []);
-					return this.#startBoundaryFlight(machine);
-				});
-			active.next = next;
-			return next;
-		}
-		return this.#startBoundaryFlight(machine);
+		return this.#machineBoundary(machine, final);
 	}
 
 	async releaseReads(machine: string): Promise<MachineReadsRelease> {
@@ -1065,32 +1053,43 @@ export class FolderService {
 		return promise;
 	}
 
-	#startBoundaryFlight(machine: string): Promise<MachineBoundary> {
-		const restarts = this.#restarts.get(machine) ?? 0;
-		const pendingSig = this.#pendingSignature(machine);
-		const running = this.#machineBoundary(machine, []).finally(() => {
-			const current = this.#boundaryFlights.get(machine);
-			if (current?.running === running && current.next === undefined) this.#boundaryFlights.delete(machine);
-		});
-		this.#boundaryFlights.set(machine, { restarts, pendingSig, running });
-		return running;
+	#asked(view: View, last: boolean, start: () => Promise<Report>): Promise<Report> {
+		const pending = `${last ? "last" : ""}|${this.#pendingSignature(view)}`;
+		if (view.asked?.pending === pending) return view.asked.step;
+		const step = start();
+		const asked = { pending, step };
+		view.asked = asked;
+		const done = (): void => {
+			if (view.asked === asked) view.asked = undefined;
+		};
+		step.then(done, done);
+		return step;
 	}
 
-	#pendingSignature(machine: string): string {
-		const restarts = this.#restarts.get(machine) ?? 0;
-		const secretsVersion = this.#secretsVersion.get(machine) ?? 0;
-		const parts: string[] = [];
-		for (const view of this.#machineViews(machine)) {
-			const seq = view.pending?.mutationSeq ?? -1;
-			const unanswered = view.unanswered?.key ?? "";
-			const unsettled = view.unsettled
-				? view.unsettled.answer.commitId || String(view.unsettled.answer.seq ?? "n")
-				: "";
-			const unproven = view.unproven ? 1 : 0;
-			parts.push(`${view.key}:${seq}:${unanswered}:${unsettled}:${unproven}`);
+	#pendingSignature(view: View): string {
+		const machine = view.access?.machine;
+		const restarts = machine !== undefined ? (this.#restarts.get(machine) ?? 0) : 0;
+		const secretsVersion = machine !== undefined ? (this.#secretsVersion.get(machine) ?? 0) : 0;
+		const seq = view.pending?.mutationSeq ?? -1;
+		const unanswered = view.unanswered?.key ?? "";
+		const unsettled = view.unsettled
+			? view.unsettled.answer.commitId || String(view.unsettled.answer.seq ?? "n")
+			: "";
+		const unproven = view.unproven ? 1 : 0;
+		return `${restarts}|${secretsVersion}|${seq}|${unanswered}|${unsettled}|${unproven}`;
+	}
+
+	async #inTime<T>(work: Promise<T>, by: number): Promise<T | undefined> {
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const late = new Promise<undefined>((resolve) => {
+			if (Number.isFinite(by)) timer = setTimeout(() => resolve(undefined), Math.max(0, by - performance.now()));
+		});
+		work.catch(() => undefined);
+		try {
+			return await Promise.race([work, late]);
+		} finally {
+			clearTimeout(timer);
 		}
-		parts.sort();
-		return `${restarts}|${secretsVersion}|${parts.join("|")}`;
 	}
 
 	async #releaseMachineReads(machine: string): Promise<MachineReadsRelease> {
@@ -1107,7 +1106,6 @@ export class FolderService {
 		const lost = this.#machineLost(machine);
 		const unreleased = views.some((view) => view.unreleased);
 		this.#restarts.set(machine, (this.#restarts.get(machine) ?? 0) + 1);
-		this.#boundaryFlights.delete(machine);
 		this.#releaseReadsFlights.delete(machine);
 		this.#windows.clear(machine);
 		for (const view of this.#views.values())
@@ -1160,9 +1158,14 @@ export class FolderService {
 		return this.boundary(machine, []);
 	}
 
-	async #machineBoundary(machine: string, final: readonly string[]): Promise<MachineBoundary> {
+	async #machineBoundary(
+		machine: string,
+		final: readonly string[],
+		answerMs = this.#boundaryAnswerMs,
+	): Promise<MachineBoundary> {
 		const restarts = this.#restarts.get(machine);
 		const deadline = this.#checkDeadline();
+		const answerBy = performance.now() + answerMs;
 		const views = this.#machineViews(machine).flatMap((view) =>
 			view.lease ? [{ viewId: view.lease.viewId, view }] : [],
 		);
@@ -1175,13 +1178,17 @@ export class FolderService {
 			views.map(async ({ viewId, view }): Promise<MachineViewReport> => {
 				const last = final.includes(viewId);
 				try {
-					const report = await this.#inTurn(view, () => {
-						if (!last || !view.access?.testMachine) return this.#boundary(view, false, last, false, deadline);
-						if (view.quiet) clearTimeout(view.quiet);
-						view.quiet = undefined;
-						this.#windows.clear(machine);
-						return this.#boundary(view, true, true, false, deadline);
-					});
+					const step = (): Promise<Report> =>
+						this.#inTurn(view, () => {
+							if (!last || !view.access?.testMachine) return this.#boundary(view, false, last, false, deadline);
+							if (view.quiet) clearTimeout(view.quiet);
+							view.quiet = undefined;
+							this.#windows.clear(machine);
+							return this.#boundary(view, true, true, false, deadline);
+						});
+					if (view.access?.testMachine) return { viewId, report: await step() };
+					const report = await this.#inTime(this.#asked(view, last, step), answerBy);
+					if (report === undefined) return { viewId, error: { code: SAVING, message: STILL_SAVING } };
 					return { viewId, report };
 				} catch (error) {
 					if (!(error instanceof ProtocolError))
@@ -1217,9 +1224,19 @@ export class FolderService {
 						message: "This service holds no open view of the machine by that id",
 					},
 				});
-		let reads = await this.#releaseMachine(machine);
-		for (let round = 1; reads === "released" && this.#machineViews(machine).some((view) => view.unreleased); round++)
-			reads = round < MACHINE_RELEASE_ROUNDS ? await this.#releaseMachine(machine) : "unanswered";
+		const released = async (): Promise<Released> => {
+			let reads = await this.#releaseMachine(machine);
+			for (
+				let round = 1;
+				reads === "released" && this.#machineViews(machine).some((view) => view.unreleased);
+				round++
+			)
+				reads = round < MACHINE_RELEASE_ROUNDS ? await this.#releaseMachine(machine) : "unanswered";
+			return reads;
+		};
+		const reads = views.some(({ view }) => view.access?.testMachine)
+			? await released()
+			: ((await this.#inTime(released(), answerBy + RELEASE_ANSWER_MS)) ?? "unanswered");
 		const unproven = this.#machineLost(machine) || this.#restarts.get(machine) !== restarts;
 		return { machine, reads: unproven ? "unproven" : reads, views: reports };
 	}
@@ -1239,7 +1256,9 @@ export class FolderService {
 				const machine = view.access?.machine;
 				if (machine !== undefined && !view.closed) machines.add(machine);
 			}
-			await Promise.allSettled([...machines].map((machine) => this.#machineBoundary(machine, [])));
+			await Promise.allSettled(
+				[...machines].map((machine) => this.#machineBoundary(machine, [], Number.POSITIVE_INFINITY)),
+			);
 			await Promise.allSettled(
 				views.filter((view) => codeHost(view) && !view.closed).map((view) => this.#publish(view)),
 			);
@@ -2807,10 +2826,11 @@ export class FolderService {
 			return settled;
 		};
 		let first = 0;
-		if (gitBatches(units).length > 1) {
+		const most = view.batchUnits ?? this.#commitBatchUnits;
+		if (gitBatches(units, most).length > 1) {
 			first = units.findIndex((unit) => unit.op === "write" && unit.expectedVersion !== undefined);
 			let at = 0;
-			for (const batch of gitBatches(units.slice(0, first))) {
+			for (const batch of gitBatches(units.slice(0, first), most)) {
 				const folders = [...new Set(batch.flatMap((unit) => gitFolders(unit.path)))];
 				const writes = batch.flatMap((unit): CommitUnit[] =>
 					unit.op === "write" ? [{ op: "write", path: unit.path, file: unit.file }] : [],
@@ -2820,7 +2840,9 @@ export class FolderService {
 					...mkdirs,
 					...writes,
 				]);
-				if (!objects) throw new ProtocolError(ErrorCode.unavailable, "The git objects could not be saved now");
+				if (objects === "cancelled") this.#smaller(view, mkdirs.length + writes.length);
+				if (!objects || objects === "cancelled")
+					throw new ProtocolError(ErrorCode.unavailable, "The git objects could not be saved now");
 				if (objects.units.some((outcome) => outcome.outcome !== "saved"))
 					throw new ProtocolError(ErrorCode.denied, "The core refused the git objects");
 				const settled = saved(objects.units.slice(folders.length), made.slice(at, at + batch.length));
@@ -2834,6 +2856,10 @@ export class FolderService {
 			try {
 				answer = await this.#core.gitPublish(view.environmentId, actor, lock.leaseId, key, units.slice(first));
 			} catch (error) {
+				if (error instanceof ObjectStatementTimeout) {
+					this.#smaller(view, units.length - first);
+					throw this.#gitError(error);
+				}
 				if (error instanceof CoreRefusal || attempt === GIT_PUBLISH_TRIES || this.#core.circuitOpen?.())
 					throw this.#gitError(error);
 				await this.#retryDelay(attempt - 1);
@@ -3644,7 +3670,7 @@ export class FolderService {
 			const earlier = view.unanswered;
 			if (earlier?.final) {
 				const answer = await this.#commit(view, earlier.actor, earlier.key, earlier.units, true);
-				if (!answer) return { commitId: null, seq: null, paths: notYet(earlier.plan) };
+				if (!answer || answer === "cancelled") return { commitId: null, seq: null, paths: notYet(earlier.plan) };
 				view.unanswered = undefined;
 				if (answer.commitId) return await this.#closedBy(view, earlier.plan, answer, []);
 			}
@@ -3696,12 +3722,19 @@ export class FolderService {
 		let settled: ReportEntry[] = [];
 		if (view.unanswered) {
 			const earlier = view.unanswered;
-			const answer = await this.#commit(view, earlier.actor, earlier.key, earlier.units, earlier.final);
-			if (!answer) {
+			const asked = await this.#commit(view, earlier.actor, earlier.key, earlier.units, earlier.final);
+			if (!asked || (asked === "cancelled" && earlier.final)) {
 				view.heard = "open";
 				return { commitId: null, seq: null, paths: notYet(earlier.plan) };
 			}
 			view.unanswered = undefined;
+			if (asked === "cancelled") {
+				// WHY: a change set that committed answers its key again at once, so one cancelled for its time never did.
+				const stopped = this.#tooSlow(view, earlier.plan, earlier.units.length);
+				if (stopped) return stopped;
+				return await this.#planned(view, pending, final, last, unasked, deadline);
+			}
+			const answer = asked;
 			if (earlier.final && answer.commitId) return await this.#closedBy(view, earlier.plan, answer, []);
 			if (earlier.final && view.closed) throw this.#closedOtherwise(view);
 			if (
@@ -3804,9 +3837,22 @@ export class FolderService {
 			view.heard = "answered";
 			return { commitId: null, seq: null, paths: [...entries, ...dropped] };
 		}
-		const batches = final ? [] : planCommitBatches(plan.units);
+		const batches = final
+			? []
+			: planCommitBatches(plan.units, { maxUnits: view.batchUnits ?? this.#commitBatchUnits });
 		if (batches.length > 1)
-			return await this.#commitBatches(view, pending, plan, batches, credited, entries, dropped, last, unasked);
+			return await this.#commitBatches(
+				view,
+				pending,
+				plan,
+				batches,
+				credited,
+				entries,
+				dropped,
+				last,
+				unasked,
+				deadline,
+			);
 		const structured = await this.#structured(
 			view,
 			plan.units.map((u) => u.unit),
@@ -3825,12 +3871,18 @@ export class FolderService {
 				}
 		const actor = view.actor;
 		view.askingFinal = final;
-		let answer: Answer | undefined;
+		let asked: Answer | Cancelled | undefined;
 		try {
-			answer = await this.#commit(view, actor, key, units, final);
+			asked = await this.#commit(view, actor, key, units, final);
 		} finally {
 			view.askingFinal = false;
 		}
+		if (asked === "cancelled" && !final) {
+			const stopped = this.#tooSlow(view, plan, units.length);
+			if (stopped) return { ...stopped, paths: [...entries, ...stopped.paths] };
+			return await this.#planned(view, pending, final, last, unasked, deadline);
+		}
+		const answer = asked === "cancelled" ? undefined : asked;
 		view.heard = heardOf(answer);
 		if (!answer) {
 			view.unanswered = { key, actor, units, plan, made, final };
@@ -3850,6 +3902,22 @@ export class FolderService {
 		return this.#notice(view, unasked, { ...committed(answer), paths: entries });
 	}
 
+	#smaller(view: View, units: number): boolean {
+		if (units <= MIN_COMMIT_BATCH_UNITS) return false;
+		view.batchUnits = Math.max(MIN_COMMIT_BATCH_UNITS, Math.floor(units / 4));
+		return true;
+	}
+
+	#tooSlow(view: View, plan: BoundaryPlan, units: number): Report | undefined {
+		if (this.#smaller(view, units)) return undefined;
+		view.heard = "open";
+		return {
+			commitId: null,
+			seq: null,
+			paths: held(plan, () => ({ outcome: "not_applied", reason: SAVE_TOO_SLOW })),
+		};
+	}
+
 	async #commitBatches(
 		view: View,
 		pending: PendingView,
@@ -3860,7 +3928,9 @@ export class FolderService {
 		dropped: readonly ReportEntry[],
 		last: boolean,
 		unasked: boolean,
+		deadline: number,
 	): Promise<Report> {
+		const planned = entries.length;
 		const baseKey = `folder-view:${view.key}:${randomUUID()}`;
 		const actor = view.actor;
 		const keptNodes = new Set<string>(plan.keep);
@@ -3972,7 +4042,28 @@ export class FolderService {
 							if (node?.kind === "file" || node?.kind === "symlink") batchMade.set(path, node.version);
 						}
 
-				const answer = await this.#commit(view, actor, batchKey, units, false);
+				const asked = await this.#commit(view, actor, batchKey, units, false);
+				if (asked === "cancelled") {
+					await settleCommitted();
+					const rest: BoundaryPlan = {
+						units: batches.slice(i).flat(),
+						waiting: [],
+						dropped: i === 0 ? plan.dropped : [],
+						keep: keptNodes,
+						removals: plan.removals,
+						refused: [],
+						gitHeld: plan.gitHeld,
+					};
+					const stopped = this.#tooSlow(view, rest, batch.length);
+					if (stopped) return { commitId: lastCommitId, seq: lastSeq, paths: [...entries, ...stopped.paths] };
+					if (view.unsettled || view.closed) {
+						view.heard = "open";
+						return { commitId: lastCommitId, seq: lastSeq, paths: [...entries, ...notYet(rest)] };
+					}
+					const again = await this.#planned(view, pending, false, last, unasked, deadline);
+					return { ...again, paths: [...entries.slice(planned), ...again.paths] };
+				}
+				const answer = asked;
 				view.heard = heardOf(answer);
 
 				if (!answer) {
@@ -4485,12 +4576,19 @@ export class FolderService {
 		key: string,
 		units: readonly CommitUnit[],
 		final = false,
-	): Promise<Answer | undefined> {
+	): Promise<Answer | Cancelled | undefined> {
 		const as: CommitActor = final && actor.kind === "view" ? { ...actor, final: true } : actor;
 		for (let attempt = 0; attempt < 3; attempt++) {
 			try {
 				return await this.#core.commit(view.environmentId, as, key, units);
 			} catch (error) {
+				// WHY: the database rolled the whole commit back for its time limit, and asked again the same it runs as long.
+				if (error instanceof ObjectStatementTimeout) {
+					this.#log(
+						`folder-service: ${view.key}: commit of ${units.length} units ran past the database's time limit`,
+					);
+					return "cancelled";
+				}
 				if (error instanceof CoreRefusal) {
 					const reason =
 						view.access?.machine !== undefined && error.said === READ_UNREADABLE ? "unreadable" : error.reason;

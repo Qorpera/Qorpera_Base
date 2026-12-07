@@ -992,9 +992,9 @@ begin
 	perform pg_temp.awtb_assert(v_obs_check, 'qorpera_record_runtime_observation must admit both new workbench tools');
 
 	select strpos(pg_get_functiondef('public.qorpera_begin_native_coding_execution(jsonb,text,text,text,text,text,integer)'::regprocedure), '''coding_publish_artifact'', ''coding_report_progress''') > 0
-		and strpos(pg_get_functiondef('public.qorpera_begin_native_coding_execution(jsonb,text,text,text,text,text,integer)'::regprocedure), 'case when v_is_surface then 11 else 7 end') > 0
+		and strpos(pg_get_functiondef('public.qorpera_begin_native_coding_execution(jsonb,text,text,text,text,text,integer)'::regprocedure), 'case when v_is_surface then 12 else 7 end') > 0
 	into v_begin_check;
-	perform pg_temp.awtb_assert(v_begin_check, 'qorpera_begin_native_coding_execution must allow up to 11 tools with both workbench tools on surface runs');
+	perform pg_temp.awtb_assert(v_begin_check, 'qorpera_begin_native_coding_execution must allow up to 12 tools with workbench tools on surface runs');
 
 	select strpos(pg_get_functiondef('public.qorpera_cancel_surface_session_turn(uuid)'::regprocedure), 'v_session.worker_id is distinct from v_peek.worker_id') > 0
 	into v_cancel_guard_check;

@@ -3203,6 +3203,919 @@ async fn static_credential_site_blocked_on_platform_host_without_verified_primar
 }
 
 #[tokio::test]
+async fn stale_cached_upstream_post_wakes_and_replays_buffered_body() {
+    let stale_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stale_addr = stale_listener.local_addr().unwrap();
+    drop(stale_listener);
+
+    let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = backend_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = backend_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(|req: Request<Incoming>| async move {
+                    let method = req.method().clone();
+                    let collected = req.into_body().collect().await.unwrap().to_bytes();
+                    let text = String::from_utf8(collected.to_vec()).unwrap();
+                    Ok::<_, hyper::Error>(
+                        http::Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "text/plain")
+                            .body(Full::new(Bytes::from(format!("post:{method}:{text}"))))
+                            .unwrap(),
+                    )
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    });
+
+    let wake_count = Arc::new(AtomicUsize::new(0));
+    let app_host_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app_host_addr = app_host_listener.local_addr().unwrap();
+    let wake_counter = Arc::clone(&wake_count);
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = app_host_listener.accept().await else {
+                break;
+            };
+            let wc = Arc::clone(&wake_counter);
+            let b_addr = backend_addr;
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |_req: Request<Incoming>| {
+                    let wc2 = Arc::clone(&wc);
+                    async move {
+                        wc2.fetch_add(1, Ordering::SeqCst);
+                        let body = serde_json::json!({"upstream_addr": b_addr.to_string()}).to_string();
+                        Ok::<_, hyper::Error>(
+                            http::Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from(body)))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let blobs = Arc::new(BlobStore::new(dir.path().to_path_buf(), 8 * 1024 * 1024, 8 * 1024 * 1024));
+    let snapshot = EdgeSnapshot {
+        hosts_domain: "qorpera.site".to_string(),
+        hosts_enabled: true,
+        public_enabled: true,
+        domains_enabled: true,
+        sites: vec![SiteRecord {
+            id: "site-write-retry".to_string(),
+            slug: "write-retry-app".to_string(),
+            is_public: true,
+            taken_down: false,
+            password_sha256: None,
+            password_version: 1,
+            live_deployment: Some(DeploymentRecord {
+                id: "dep-write-retry-1".to_string(),
+                kind: DeploymentKind::Server,
+                manifest: SiteManifest::default(),
+                upstream_addr: Some(stale_addr.to_string()),
+                oci_image_ref: Some("registry.qorpera.internal/sites/write-retry@sha256:1234".to_string()),
+                app_port: Some(3000),
+                health_path: "/".to_string(),
+                idle_timeout_sec: 900,
+                memory_mb: 512,
+                vcpu_limit: 1.0,
+                env_spec: HashMap::new(),
+                has_credential_inputs: false,
+            }),
+            preview_deployments: HashMap::new(),
+            primary_custom_domain: None,
+            db_live: None,
+            db_previews: HashMap::new(),
+        }],
+        ..Default::default()
+    };
+
+    let cfg = test_config(Some(format!("http://{app_host_addr}")));
+    let state = Arc::new(RouterState::new(blobs, snapshot, &cfg));
+    let bound = BoundServers::bind(&cfg, state).await.unwrap();
+    let pub_addr = bound.public_addr;
+    let (_pub_h, _int_h) = bound.spawn();
+
+    let payload = r#"{"hello":"world","n":42}"#;
+    let (st, _, body) = http_call(
+        pub_addr,
+        Request::builder()
+            .method("POST")
+            .uri("/api/submit")
+            .header("host", "write-retry-app.qorpera.site")
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from_static(payload.as_bytes())))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        String::from_utf8(body.to_vec()).unwrap(),
+        format!("post:POST:{payload}")
+    );
+    assert_eq!(wake_count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn stale_cached_upstream_post_does_not_replay_after_upstream_reads_and_resets() {
+    use tokio::io::AsyncReadExt;
+
+    let post_hits = Arc::new(AtomicUsize::new(0));
+    let crash_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let crash_addr = crash_listener.local_addr().unwrap();
+    let post_hits_srv = Arc::clone(&post_hits);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = crash_listener.accept().await else {
+                break;
+            };
+            let hits = Arc::clone(&post_hits_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                hits.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            });
+        }
+    });
+
+    let wake_count = Arc::new(AtomicUsize::new(0));
+    let app_host_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app_host_addr = app_host_listener.local_addr().unwrap();
+    let wake_counter = Arc::clone(&wake_count);
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = app_host_listener.accept().await else {
+                break;
+            };
+            let wc = Arc::clone(&wake_counter);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |_req: Request<Incoming>| {
+                    let wc2 = Arc::clone(&wc);
+                    async move {
+                        wc2.fetch_add(1, Ordering::SeqCst);
+                        let body = serde_json::json!({"upstream_addr": "127.0.0.1:1"}).to_string();
+                        Ok::<_, hyper::Error>(
+                            http::Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from(body)))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let blobs = Arc::new(BlobStore::new(dir.path().to_path_buf(), 8 * 1024 * 1024, 8 * 1024 * 1024));
+    let snapshot = EdgeSnapshot {
+        hosts_domain: "qorpera.site".to_string(),
+        hosts_enabled: true,
+        public_enabled: true,
+        domains_enabled: true,
+        sites: vec![SiteRecord {
+            id: "site-write-no-replay".to_string(),
+            slug: "write-no-replay-app".to_string(),
+            is_public: true,
+            taken_down: false,
+            password_sha256: None,
+            password_version: 1,
+            live_deployment: Some(DeploymentRecord {
+                id: "dep-write-no-replay-1".to_string(),
+                kind: DeploymentKind::Server,
+                manifest: SiteManifest::default(),
+                upstream_addr: Some(crash_addr.to_string()),
+                oci_image_ref: Some("registry.qorpera.internal/sites/write-no-replay@sha256:1234".to_string()),
+                app_port: Some(3000),
+                health_path: "/".to_string(),
+                idle_timeout_sec: 900,
+                memory_mb: 512,
+                vcpu_limit: 1.0,
+                env_spec: HashMap::new(),
+                has_credential_inputs: false,
+            }),
+            preview_deployments: HashMap::new(),
+            primary_custom_domain: None,
+            db_live: None,
+            db_previews: HashMap::new(),
+        }],
+        ..Default::default()
+    };
+
+    let cfg = test_config(Some(format!("http://{app_host_addr}")));
+    let state = Arc::new(RouterState::new(blobs, snapshot, &cfg));
+    let bound = BoundServers::bind(&cfg, state).await.unwrap();
+    let pub_addr = bound.public_addr;
+    let (_pub_h, _int_h) = bound.spawn();
+
+    let (st, _, _) = http_call(
+        pub_addr,
+        Request::builder()
+            .method("POST")
+            .uri("/api/charge")
+            .header("host", "write-no-replay-app.qorpera.site")
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from_static(br#"{"amount":100}"#)))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY);
+    assert_eq!(post_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(wake_count.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn stale_cached_upstream_websocket_wakes_and_upgrades() {
+    let stale_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stale_addr = stale_listener.local_addr().unwrap();
+    drop(stale_listener);
+
+    let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = backend_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = backend_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(|mut req: Request<Incoming>| async move {
+                    if req.uri().path() == "/ws" {
+                        let on_upgrade = hyper::upgrade::on(&mut req);
+                        tokio::spawn(async move {
+                            if let Ok(upgraded) = on_upgrade.await {
+                                let mut ws = TokioIo::new(upgraded);
+                                let mut buf = [0u8; 64];
+                                if let Ok(n) = ws.read(&mut buf).await {
+                                    let _ = ws.write_all(&buf[..n]).await;
+                                }
+                            }
+                        });
+                        return Ok::<_, hyper::Error>(
+                            http::Response::builder()
+                                .status(StatusCode::SWITCHING_PROTOCOLS)
+                                .header("connection", "upgrade")
+                                .header("upgrade", "websocket")
+                                .body(Full::new(Bytes::new()))
+                                .unwrap(),
+                        );
+                    }
+                    Ok::<_, hyper::Error>(
+                        http::Response::builder()
+                            .status(StatusCode::OK)
+                            .body(Full::new(Bytes::new()))
+                            .unwrap(),
+                    )
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .with_upgrades()
+                    .await;
+            });
+        }
+    });
+
+    let wake_count = Arc::new(AtomicUsize::new(0));
+    let app_host_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app_host_addr = app_host_listener.local_addr().unwrap();
+    let wake_counter = Arc::clone(&wake_count);
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = app_host_listener.accept().await else {
+                break;
+            };
+            let wc = Arc::clone(&wake_counter);
+            let b_addr = backend_addr;
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |_req: Request<Incoming>| {
+                    let wc2 = Arc::clone(&wc);
+                    async move {
+                        wc2.fetch_add(1, Ordering::SeqCst);
+                        let body = serde_json::json!({"upstream_addr": b_addr.to_string()}).to_string();
+                        Ok::<_, hyper::Error>(
+                            http::Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from(body)))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let blobs = Arc::new(BlobStore::new(dir.path().to_path_buf(), 8 * 1024 * 1024, 8 * 1024 * 1024));
+    let snapshot = EdgeSnapshot {
+        hosts_domain: "qorpera.site".to_string(),
+        hosts_enabled: true,
+        public_enabled: true,
+        domains_enabled: true,
+        sites: vec![SiteRecord {
+            id: "site-ws-retry".to_string(),
+            slug: "ws-retry-app".to_string(),
+            is_public: true,
+            taken_down: false,
+            password_sha256: None,
+            password_version: 1,
+            live_deployment: Some(DeploymentRecord {
+                id: "dep-ws-retry-1".to_string(),
+                kind: DeploymentKind::Server,
+                manifest: SiteManifest::default(),
+                upstream_addr: Some(stale_addr.to_string()),
+                oci_image_ref: Some("registry.qorpera.internal/sites/ws-retry@sha256:1234".to_string()),
+                app_port: Some(3000),
+                health_path: "/".to_string(),
+                idle_timeout_sec: 900,
+                memory_mb: 512,
+                vcpu_limit: 1.0,
+                env_spec: HashMap::new(),
+                has_credential_inputs: false,
+            }),
+            preview_deployments: HashMap::new(),
+            primary_custom_domain: None,
+            db_live: None,
+            db_previews: HashMap::new(),
+        }],
+        ..Default::default()
+    };
+
+    let cfg = test_config(Some(format!("http://{app_host_addr}")));
+    let state = Arc::new(RouterState::new(blobs, snapshot, &cfg));
+    let bound = BoundServers::bind(&cfg, state).await.unwrap();
+    let pub_addr = bound.public_addr;
+    let (_pub_h, _int_h) = bound.spawn();
+
+    let stream = TcpStream::connect(pub_addr).await.unwrap();
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.with_upgrades().await;
+    });
+    let mut ws_res = sender
+        .send_request(
+            Request::builder()
+                .method("GET")
+                .uri("/ws")
+                .header("host", "ws-retry-app.qorpera.site")
+                .header("connection", "Upgrade")
+                .header("upgrade", "websocket")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ws_res.status(), StatusCode::SWITCHING_PROTOCOLS);
+    let upgraded = hyper::upgrade::on(&mut ws_res).await.unwrap();
+    let mut ws_io = TokioIo::new(upgraded);
+    ws_io.write_all(b"wake-ws-echo").await.unwrap();
+    let mut echoed = [0u8; 12];
+    ws_io.read_exact(&mut echoed).await.unwrap();
+    assert_eq!(&echoed, b"wake-ws-echo");
+    assert_eq!(wake_count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn retryable_write_respects_body_read_timeout() {
+    let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = backend_listener.local_addr().unwrap();
+    let dir = tempdir().unwrap();
+    let blobs = Arc::new(BlobStore::new(dir.path().to_path_buf(), 8 * 1024 * 1024, 8 * 1024 * 1024));
+    let snapshot = EdgeSnapshot {
+        hosts_domain: "qorpera.site".to_string(),
+        hosts_enabled: true,
+        public_enabled: true,
+        domains_enabled: true,
+        sites: vec![SiteRecord {
+            id: "site-slow-write".to_string(),
+            slug: "slow-write-app".to_string(),
+            is_public: true,
+            taken_down: false,
+            password_sha256: None,
+            password_version: 1,
+            live_deployment: Some(DeploymentRecord {
+                id: "dep-slow-write-1".to_string(),
+                kind: DeploymentKind::Server,
+                manifest: SiteManifest::default(),
+                upstream_addr: Some(backend_addr.to_string()),
+                oci_image_ref: Some("registry.qorpera.internal/sites/slow-write@sha256:1234".to_string()),
+                app_port: Some(3000),
+                health_path: "/".to_string(),
+                idle_timeout_sec: 900,
+                memory_mb: 512,
+                vcpu_limit: 1.0,
+                env_spec: HashMap::new(),
+                has_credential_inputs: false,
+            }),
+            preview_deployments: HashMap::new(),
+            primary_custom_domain: None,
+            db_live: None,
+            db_previews: HashMap::new(),
+        }],
+        ..Default::default()
+    };
+
+    let cfg = test_config(None);
+    let state = Arc::new(
+        RouterState::new(blobs, snapshot, &cfg).with_body_read_timeout(Duration::from_millis(120)),
+    );
+    let bound = BoundServers::bind(&cfg, state).await.unwrap();
+    let pub_addr = bound.public_addr;
+    let (_pub_h, _int_h) = bound.spawn();
+
+    let started = std::time::Instant::now();
+    let mut stream = TcpStream::connect(pub_addr).await.unwrap();
+    stream
+        .write_all(
+            b"POST /api/slow HTTP/1.1\r\nHost: slow-write-app.qorpera.site\r\nContent-Length: 100\r\n\r\npartial",
+        )
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    let elapsed = started.elapsed();
+    let text = String::from_utf8_lossy(&response);
+    assert!(text.starts_with("HTTP/1.1 408"), "expected 408 timeout response, got: {text}");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "expected custom 120ms body_read_timeout, took {elapsed:?}"
+    );
+    drop(backend_listener);
+}
+
+#[tokio::test]
+async fn stale_cached_upstream_post_connect_failed_clears_cached_upstream() {
+    let crash_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let crash_addr = crash_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = crash_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                drop(stream);
+            });
+        }
+    });
+
+    let healthy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let healthy_addr = healthy_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = healthy_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(|_req: Request<Incoming>| async move {
+                    Ok::<_, hyper::Error>(
+                        http::Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "text/plain")
+                            .body(Full::new(Bytes::from_static(b"woken-ok")))
+                            .unwrap(),
+                    )
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    });
+
+    let wake_count = Arc::new(AtomicUsize::new(0));
+    let app_host_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app_host_addr = app_host_listener.local_addr().unwrap();
+    let wake_counter = Arc::clone(&wake_count);
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = app_host_listener.accept().await else {
+                break;
+            };
+            let wc = Arc::clone(&wake_counter);
+            let h_addr = healthy_addr;
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |_req: Request<Incoming>| {
+                    let wc2 = Arc::clone(&wc);
+                    async move {
+                        wc2.fetch_add(1, Ordering::SeqCst);
+                        let body = serde_json::json!({"upstream_addr": h_addr.to_string()}).to_string();
+                        Ok::<_, hyper::Error>(
+                            http::Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from(body)))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    });
+
+    let dep = DeploymentRecord {
+        id: "dep-clear-upstream-1".to_string(),
+        kind: DeploymentKind::Server,
+        manifest: SiteManifest::default(),
+        upstream_addr: Some(crash_addr.to_string()),
+        oci_image_ref: Some("registry.qorpera.internal/sites/clear-upstream@sha256:1234".to_string()),
+        app_port: Some(3000),
+        health_path: "/".to_string(),
+        idle_timeout_sec: 900,
+        memory_mb: 512,
+        vcpu_limit: 1.0,
+        env_spec: HashMap::new(),
+        has_credential_inputs: false,
+    };
+    let dir = tempdir().unwrap();
+    let blobs = Arc::new(BlobStore::new(dir.path().to_path_buf(), 8 * 1024 * 1024, 8 * 1024 * 1024));
+    let snapshot = EdgeSnapshot {
+        hosts_domain: "qorpera.site".to_string(),
+        hosts_enabled: true,
+        public_enabled: true,
+        domains_enabled: true,
+        sites: vec![SiteRecord {
+            id: "site-clear-upstream".to_string(),
+            slug: "clear-upstream-app".to_string(),
+            is_public: true,
+            taken_down: false,
+            password_sha256: None,
+            password_version: 1,
+            live_deployment: Some(dep.clone()),
+            preview_deployments: HashMap::new(),
+            primary_custom_domain: None,
+            db_live: None,
+            db_previews: HashMap::new(),
+        }],
+        ..Default::default()
+    };
+
+    let cfg = test_config(Some(format!("http://{app_host_addr}")));
+    let state = Arc::new(RouterState::new(blobs, snapshot, &cfg));
+    let bound = BoundServers::bind(&cfg, Arc::clone(&state)).await.unwrap();
+    let pub_addr = bound.public_addr;
+    let (_pub_h, _int_h) = bound.spawn();
+
+    assert_eq!(state.routes.load().upstream_for(&dep), Some(crash_addr.to_string()));
+    let (st, _, _) = http_call(
+        pub_addr,
+        Request::builder()
+            .method("POST")
+            .uri("/api/write")
+            .header("host", "clear-upstream-app.qorpera.site")
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY);
+    assert_eq!(wake_count.load(Ordering::SeqCst), 0);
+    assert_eq!(state.routes.load().upstream_for(&dep), None);
+
+    let (st2, _, body2) = http_call(pub_addr, get("clear-upstream-app.qorpera.site", "/health", &[])).await;
+    assert_eq!(st2, StatusCode::OK);
+    assert_eq!(body2.as_ref(), b"woken-ok");
+    assert_eq!(wake_count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn own_host_member_session_rewrites_framing_headers_for_live_server_apps() {
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = upstream_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(|_req: Request<Incoming>| async move {
+                    Ok::<_, hyper::Error>(
+                        http::Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "text/html; charset=utf-8")
+                            .header("x-frame-options", "DENY")
+                            .header(
+                                "content-security-policy",
+                                "default-src 'self'; script-src 'self'; frame-ancestors 'self'",
+                            )
+                            .body(Full::new(Bytes::from_static(b"<h1>Analytics</h1>")))
+                            .unwrap(),
+                    )
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    });
+
+    let make_dep = |id: &str| DeploymentRecord {
+        id: id.to_string(),
+        kind: DeploymentKind::Server,
+        manifest: SiteManifest::default(),
+        upstream_addr: Some(upstream_addr.to_string()),
+        oci_image_ref: Some("registry.qorpera.internal/sites/analytics@sha256:1234".to_string()),
+        app_port: Some(3000),
+        health_path: "/healthz".to_string(),
+        idle_timeout_sec: 900,
+        memory_mb: 512,
+        vcpu_limit: 1.0,
+        env_spec: HashMap::new(),
+        has_credential_inputs: false,
+    };
+
+    let dir = tempdir().unwrap();
+    let blobs = Arc::new(BlobStore::new(dir.path().to_path_buf(), 8 * 1024 * 1024, 8 * 1024 * 1024));
+    let static_html = Bytes::from("<!doctype html><html><body><h1>Static</h1></body></html>");
+    let static_sha = sha256_hex(&static_html);
+    blobs.put(&static_sha, static_html.clone(), true).await.unwrap();
+    let mut static_files = HashMap::new();
+    static_files.insert(
+        "index.html".to_string(),
+        ManifestFile {
+            sha256: static_sha,
+            bytes: static_html.len(),
+            content_type: "text/html; charset=utf-8".to_string(),
+            immutable: false,
+        },
+    );
+    let mut static_dep = static_deployment("dep-static-csp", static_files);
+    static_dep.manifest.headers.push(HeaderRule {
+        path_prefix: "/".to_string(),
+        headers: HashMap::from([
+            ("x-frame-options".to_string(), "DENY".to_string()),
+            (
+                "content-security-policy".to_string(),
+                "default-src 'self'; script-src 'nonce-abc'; frame-ancestors 'none'".to_string(),
+            ),
+        ]),
+    });
+
+    let snapshot = EdgeSnapshot {
+        hosts_domain: "qorpera.site".to_string(),
+        hosts_enabled: true,
+        public_enabled: true,
+        domains_enabled: true,
+        sites: vec![
+            SiteRecord {
+                id: "site-priv-app".to_string(),
+                slug: "priv-analytics".to_string(),
+                is_public: false,
+                taken_down: false,
+                password_sha256: None,
+                password_version: 2,
+                live_deployment: Some(make_dep("dep-priv-app")),
+                preview_deployments: HashMap::new(),
+                primary_custom_domain: None,
+                db_live: None,
+                db_previews: HashMap::new(),
+            },
+            SiteRecord {
+                id: "site-pub-app".to_string(),
+                slug: "pub-analytics".to_string(),
+                is_public: true,
+                taken_down: false,
+                password_sha256: None,
+                password_version: 3,
+                live_deployment: Some(make_dep("dep-pub-app")),
+                preview_deployments: HashMap::new(),
+                primary_custom_domain: Some("analytics.example.com".to_string()),
+                db_live: None,
+                db_previews: HashMap::new(),
+            },
+            SiteRecord {
+                id: "site-static-csp".to_string(),
+                slug: "static-csp".to_string(),
+                is_public: true,
+                taken_down: false,
+                password_sha256: None,
+                password_version: 1,
+                live_deployment: Some(static_dep.clone()),
+                preview_deployments: HashMap::from([("ver-static-1".to_string(), static_dep)]),
+                primary_custom_domain: None,
+                db_live: None,
+                db_previews: HashMap::new(),
+            },
+        ],
+        custom_domains: vec![CustomDomainRecord {
+            id: "dom-analytics".to_string(),
+            site_id: "site-pub-app".to_string(),
+            hostname: "analytics.example.com".to_string(),
+            is_apex: false,
+            is_primary: true,
+            status: DomainStatus::TlsActive,
+            verification_token: "v-analytics".to_string(),
+            last_checked_at: None,
+            consecutive_misses: 0,
+        }],
+        ..Default::default()
+    };
+
+    let auth = Arc::new(MemoryAuthBackend::default());
+    auth.insert_member_pass(
+        "priv-analytics.qorpera.site",
+        "priv-pass-1",
+        RedeemedMemberPass {
+            site_id: "site-priv-app".to_string(),
+            version_id: None,
+            password_version: 2,
+            max_age: 43200,
+        },
+    );
+    auth.insert_member_pass(
+        "pub-analytics.qorpera.site",
+        "pub-pass-1",
+        RedeemedMemberPass {
+            site_id: "site-pub-app".to_string(),
+            version_id: None,
+            password_version: 3,
+            max_age: 43200,
+        },
+    );
+    auth.insert_member_pass(
+        "static-csp.qorpera.site",
+        "static-own-pass",
+        RedeemedMemberPass {
+            site_id: "site-static-csp".to_string(),
+            version_id: None,
+            password_version: 1,
+            max_age: 43200,
+        },
+    );
+    auth.insert_member_pass(
+        "static-csp--p0.qorpera.site",
+        "static-prev-pass",
+        RedeemedMemberPass {
+            site_id: "site-static-csp".to_string(),
+            version_id: Some("ver-static-1".to_string()),
+            password_version: 1,
+            max_age: 43200,
+        },
+    );
+
+    let mut cfg = test_config(None);
+    cfg.auth_backend = Some(Arc::clone(&auth) as Arc<dyn EdgeAuthBackend>);
+    let state = Arc::new(RouterState::new(blobs, snapshot, &cfg));
+    let bound = BoundServers::bind(&cfg, state).await.unwrap();
+    let pub_addr = bound.public_addr;
+    let (_p, _i) = bound.spawn();
+
+    let post_pass = |host: &str, pass: &str| {
+        Request::builder()
+            .method("POST")
+            .uri("/__qorpera/member")
+            .header("host", host)
+            .header("origin", "https://app.qorpera.com")
+            .header("sec-fetch-site", "cross-site")
+            .body(Full::new(Bytes::from(format!("pass={pass}&path=/"))))
+            .unwrap()
+    };
+
+    let (st_unauth, _, _) = http_call(pub_addr, get("priv-analytics.qorpera.site", "/", &[])).await;
+    assert_eq!(st_unauth, StatusCode::UNAUTHORIZED);
+
+    let (st_pass, hdrs_pass, _) = http_call(pub_addr, post_pass("priv-analytics.qorpera.site", "priv-pass-1")).await;
+    assert_eq!(st_pass, StatusCode::SEE_OTHER);
+    assert_eq!(
+        hdrs_pass.get("content-security-policy").unwrap(),
+        "frame-ancestors 'self' https://app.qorpera.com"
+    );
+    let priv_cookie = first_cookie(&hdrs_pass);
+
+    let (st_priv, hdrs_priv, body_priv) = http_call(
+        pub_addr,
+        get("priv-analytics.qorpera.site", "/", &[("cookie", priv_cookie.as_str())]),
+    )
+    .await;
+    assert_eq!(st_priv, StatusCode::OK);
+    assert_eq!(body_priv.as_ref(), b"<h1>Analytics</h1>");
+    assert!(hdrs_priv.get("x-frame-options").is_none());
+    assert_eq!(
+        hdrs_priv.get("content-security-policy").unwrap(),
+        "default-src 'self'; script-src 'self'; frame-ancestors 'self' https://app.qorpera.com"
+    );
+
+    let (st_pub_unauth, hdrs_pub_unauth, _) = http_call(pub_addr, get("analytics.example.com", "/", &[])).await;
+    assert_eq!(st_pub_unauth, StatusCode::OK);
+    assert_eq!(hdrs_pub_unauth.get("x-frame-options").unwrap(), "DENY");
+    assert_eq!(
+        hdrs_pub_unauth.get("content-security-policy").unwrap(),
+        "default-src 'self'; script-src 'self'; frame-ancestors 'self'"
+    );
+
+    let (st_pub_pass, hdrs_pub_pass, _) = http_call(pub_addr, post_pass("pub-analytics.qorpera.site", "pub-pass-1")).await;
+    assert_eq!(st_pub_pass, StatusCode::SEE_OTHER);
+    let pub_cookie = first_cookie(&hdrs_pub_pass);
+
+    let (st_pub_framed, hdrs_pub_framed, _) = http_call(
+        pub_addr,
+        get(
+            "pub-analytics.qorpera.site",
+            "/",
+            &[("cookie", pub_cookie.as_str()), ("sec-fetch-dest", "iframe")],
+        ),
+    )
+    .await;
+    assert_eq!(st_pub_framed, StatusCode::OK);
+    assert!(hdrs_pub_framed.get("x-frame-options").is_none());
+    assert_eq!(
+        hdrs_pub_framed.get("content-security-policy").unwrap(),
+        "default-src 'self'; script-src 'self'; frame-ancestors 'self' https://app.qorpera.com"
+    );
+
+    let (st_custom_with_cookie, hdrs_custom_with_cookie, _) = http_call(
+        pub_addr,
+        get("analytics.example.com", "/", &[("cookie", pub_cookie.as_str())]),
+    )
+    .await;
+    assert_eq!(st_custom_with_cookie, StatusCode::OK);
+    assert_eq!(hdrs_custom_with_cookie.get("x-frame-options").unwrap(), "DENY");
+    assert_eq!(
+        hdrs_custom_with_cookie.get("content-security-policy").unwrap(),
+        "default-src 'self'; script-src 'self'; frame-ancestors 'self'"
+    );
+
+    let (st_static_pub, hdrs_static_pub, _) = http_call(pub_addr, get("static-csp.qorpera.site", "/", &[])).await;
+    assert_eq!(st_static_pub, StatusCode::OK);
+    assert_eq!(hdrs_static_pub.get("x-frame-options").unwrap(), "DENY");
+    assert_eq!(
+        hdrs_static_pub.get("content-security-policy").unwrap(),
+        "default-src 'self'; script-src 'nonce-abc'; frame-ancestors 'none'"
+    );
+
+    let (st_static_pass, hdrs_static_pass, _) =
+        http_call(pub_addr, post_pass("static-csp.qorpera.site", "static-own-pass")).await;
+    assert_eq!(st_static_pass, StatusCode::SEE_OTHER);
+    let static_own_cookie = first_cookie(&hdrs_static_pass);
+
+    let (st_static_own, hdrs_static_own, _) = http_call(
+        pub_addr,
+        get("static-csp.qorpera.site", "/", &[("cookie", static_own_cookie.as_str())]),
+    )
+    .await;
+    assert_eq!(st_static_own, StatusCode::OK);
+    assert!(hdrs_static_own.get("x-frame-options").is_none());
+    assert_eq!(
+        hdrs_static_own.get("content-security-policy").unwrap(),
+        "default-src 'self'; script-src 'nonce-abc'; frame-ancestors 'self' https://app.qorpera.com"
+    );
+
+    let (st_static_prev_pass, hdrs_static_prev_pass, _) =
+        http_call(pub_addr, post_pass("static-csp--p0.qorpera.site", "static-prev-pass")).await;
+    assert_eq!(st_static_prev_pass, StatusCode::SEE_OTHER);
+    let static_prev_cookie = first_cookie(&hdrs_static_prev_pass);
+
+    let (st_static_prev, hdrs_static_prev, _) = http_call(
+        pub_addr,
+        get("static-csp--p0.qorpera.site", "/", &[("cookie", static_prev_cookie.as_str())]),
+    )
+    .await;
+    assert_eq!(st_static_prev, StatusCode::OK);
+    assert!(hdrs_static_prev.get("x-frame-options").is_none());
+    assert_eq!(
+        hdrs_static_prev.get("content-security-policy").unwrap(),
+        "frame-ancestors 'self' https://app.qorpera.com"
+    );
+}
+
+#[tokio::test]
 async fn hybrid_writes_spa_fallback_api_routes_and_server_reserved_paths() {
     let backend_hits = Arc::new(AtomicUsize::new(0));
     let backend_hits_ref = Arc::clone(&backend_hits);
@@ -3365,7 +4278,7 @@ async fn hybrid_writes_spa_fallback_api_routes_and_server_reserved_paths() {
 }
 
 #[tokio::test]
-async fn websocket_stale_cached_upstream_wakes_and_retries_and_preview_preserves_custom_csp() {
+async fn websocket_stale_cached_upstream_wakes_and_retries_and_preview_slot_framing() {
     let stale_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let stale_addr = stale_listener.local_addr().unwrap();
     drop(stale_listener);
@@ -3558,7 +4471,7 @@ async fn websocket_stale_cached_upstream_wakes_and_retries_and_preview_preserves
     assert!(hdrs.get("x-frame-options").is_none());
     assert_eq!(
         hdrs.get("content-security-policy").unwrap().to_str().unwrap(),
-        "default-src 'self'; script-src 'self'; frame-ancestors 'self' https://app.qorpera.com"
+        "frame-ancestors 'self' https://app.qorpera.com"
     );
 
     backend_task.abort();

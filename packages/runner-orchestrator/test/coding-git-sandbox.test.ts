@@ -3,7 +3,7 @@ import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { createCodingBrokerGitRunner } from "../src/coding-git.ts";
+import { codingBrokerGitFailure, createCodingBrokerGitRunner } from "../src/coding-git.ts";
 import { codingGitSandboxPlan, codingGitSocketFilter } from "../src/coding-git-sandbox.ts";
 
 const roots: string[] = [];
@@ -37,6 +37,58 @@ describe("mandatory coding Git parser containment", () => {
 		expect(codingGitSocketFilter("arm64").readUInt32LE(12)).toBe(0xc00000b7);
 		expect(() => codingGitSocketFilter("unknown")).toThrow("ARCH_UNSUPPORTED");
 	});
+	it("says how Git ended and its last stderr lines, without credentials or its arguments", () => {
+		const stderr = Buffer.from(
+			"remote: counting\rremote: done\nerror: index-pack died of signal 25\nfatal: could not read from https://x-access-token:ghs_AbCdEf0123456789AbCdEf0123456789@github.com/a/b.git (Authorization: Basic eC1hY2Nlc3M6dG9rZW4=)\n",
+		);
+		const args = [
+			"--no-replace-objects",
+			"-c",
+			"http.extraHeader=Authorization: Basic c2VjcmV0",
+			"fetch",
+			"--depth=16",
+		];
+		expect(codingBrokerGitFailure({ args, status: 128, signal: null, killed: null, stderr })).toBe(
+			"git fetch: exit 128: error: index-pack died of signal 25 | fatal: could not read from https://[redacted]@github.com/a/b.git (Authorization: [redacted]",
+		);
+		expect(codingBrokerGitFailure({ args, status: 153, signal: null, killed: null, stderr: Buffer.alloc(0) })).toBe(
+			"git fetch: exit 153 (SIGXFSZ: file size limit)",
+		);
+		expect(
+			codingBrokerGitFailure({ args, status: null, signal: "SIGKILL", killed: "timeout after 300 s", stderr }),
+		).toMatch(/^git fetch: killed \(timeout after 300 s\): error: index-pack/);
+		expect(
+			codingBrokerGitFailure({
+				args: ["-c", "a=b"],
+				status: 1,
+				signal: null,
+				killed: null,
+				stderr: Buffer.alloc(0),
+			}),
+		).toBe("git ?: exit 1");
+	});
+	it.runIf(linux)(
+		"names the limit that stopped Git and keeps its stderr's last lines without credentials",
+		async () => {
+			const command = await fixture();
+			const fail =
+				"!echo \"fatal: unable to access 'https://x-access-token:ghs_AbCdEf0123456789AbCdEf0123456789@github.com/a/b.git/'\" >&2; kill -s XFSZ $$";
+			const failed = await createCodingBrokerGitRunner(sandbox)({
+				...command,
+				args: ["-c", `alias.fail=${fail}`, "fail"],
+			}).then(
+				() => null,
+				(error: unknown) => error,
+			);
+			expect(failed).toBeInstanceOf(Error);
+			expect((failed as Error).message).toBe("CODING_GIT_PROCESS_UNCONFIRMED");
+			const reason = ((failed as Error).cause as Error).message;
+			expect(reason).toMatch(
+				/^git fail: exit 153 \(SIGXFSZ: file size limit\): fatal: unable to access 'https:\/\/\[redacted\]@github\.com/,
+			);
+			expect(reason).not.toContain("ghs_");
+		},
+	);
 	it.runIf(linux)("fails closed without a sandbox executable", async () => {
 		const command = await fixture();
 		await expect(
@@ -82,7 +134,7 @@ describe("mandatory coding Git parser containment", () => {
 				.trim()
 				.split("\n");
 			expect(outside).not.toMatch(/^Max processes\s+512\s/);
-			expect(inside).toBe("/usr/bin/prlimit --nproc=512 -- /usr/bin/git --version");
+			expect(inside).toBe("/usr/bin/prlimit --nproc=512 -- /usr/bin/git -c pack.threads=2 --version");
 			const limits = "!grep '^Max processes' /proc/self/limits";
 			expect(
 				await createCodingBrokerGitRunner(sandbox)({
@@ -92,6 +144,18 @@ describe("mandatory coding Git parser containment", () => {
 			).toMatch(/^Max processes\s+512\s+512\s/);
 		},
 	);
+	it.runIf(linux)("caps Git's pack threads, so a many-CPU host stays inside the address-space limit", async () => {
+		const command = await fixture();
+		const run = (args: string[]) => createCodingBrokerGitRunner(sandbox)({ ...command, args });
+		expect(await run(["config", "--get", "pack.threads"])).toBe("2\n");
+		await run(["init", "--quiet", "-b", "main"]);
+		await writeFile(join(command.cwd, "x"), "x\n");
+		await run(["add", "x"]);
+		await run(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "--quiet", "-m", "x"]);
+		const head = (await run(["rev-parse", "HEAD"])).trim();
+		await run(["bundle", "create", "--quiet", join(command.scratchRoot, "b.bundle"), "main"]);
+		expect(await run(["bundle", "list-heads", join(command.scratchRoot, "b.bundle")])).toContain(head);
+	});
 	it.runIf(linux)("streams stdin and stdout if asked, up to the caller's limit, and keeps the default's", async () => {
 		const command = await fixture();
 		const run = createCodingBrokerGitRunner(sandbox);

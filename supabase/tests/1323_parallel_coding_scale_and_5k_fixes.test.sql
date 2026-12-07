@@ -196,17 +196,19 @@ insert into public.qorpera_runtime_node_providers(provider_kind, provider_id, no
 	('coding', 'coding-1323-2', '13230000-0000-4000-8000-0000000000e2', repeat('d', 64), 2000, 4294967296),
 	('coding', 'coding-1323-big', '13230000-0000-4000-8000-0000000000e1', repeat('e', 64), 16000, 34359738368);
 
-insert into public.qorpera_coding_executors(environment_id, owner, enabled, harnesses, nas_machine_id_sha256, vm_policy, nas_policy) values
+insert into public.qorpera_coding_executors(environment_id, owner, enabled, harnesses, nas_machine_id_sha256, vm_policy, nas_policy,
+	session_cpu_millis, session_memory_bytes, max_attached_sessions) values
 	('13230000-0000-4000-8000-000000000020', 'exec-1323-1', true, array['codex'], encode(sha256(convert_to('node-1323-1', 'UTF8')), 'hex'),
 		jsonb_build_object('providerId', 'coding-1323-1', 'providerPolicySha256', repeat('d', 64), 'project', 'qorpera-coding',
 			'imageFingerprint', repeat('f', 64), 'bootstrapSha256', repeat('e', 64), 'storagePool', 'default', 'network', 'qorpera-coding',
 			'cpus', 2, 'memoryBytes', 4294967296, 'rootDiskBytes', 21474836480),
-		'{"rootPath":"/nas/coding-1"}'),
+		'{"rootPath":"/nas/coding-1"}', 1000, 2147483648, 6),
 	('13230000-0000-4000-8000-000000000020', 'exec-1323-2', true, array['codex'], encode(sha256(convert_to('node-1323-2', 'UTF8')), 'hex'),
 		jsonb_build_object('providerId', 'coding-1323-2', 'providerPolicySha256', repeat('d', 64), 'project', 'qorpera-coding',
 			'imageFingerprint', repeat('f', 64), 'bootstrapSha256', repeat('e', 64), 'storagePool', 'default', 'network', 'qorpera-coding',
 			'cpus', 2, 'memoryBytes', 4294967296, 'rootDiskBytes', 21474836480),
-		'{"rootPath":"/nas/coding-2"}'),
+		'{"rootPath":"/nas/coding-2"}', 1000, 2147483648, 6);
+insert into public.qorpera_coding_executors(environment_id, owner, enabled, harnesses, nas_machine_id_sha256, vm_policy, nas_policy) values
 	('13230000-0000-4000-8000-000000000021', 'exec-1323-big', true, array['codex'], encode(sha256(convert_to('node-1323-1', 'UTF8')), 'hex'),
 		jsonb_build_object('providerId', 'coding-1323-big', 'providerPolicySha256', repeat('e', 64), 'project', 'qorpera-coding',
 			'imageFingerprint', repeat('f', 64), 'bootstrapSha256', repeat('e', 64), 'storagePool', 'default', 'network', 'qorpera-coding',
@@ -295,9 +297,9 @@ declare
 	v_machines uuid[] := '{}';
 	v_machine_counts integer[];
 begin
-	perform pg_temp.t1323_ok((select session_cpu_millis = 1000 and session_memory_bytes = 2147483648 and max_attached_sessions = 6
+	perform pg_temp.t1323_ok((select session_cpu_millis = 250 and session_memory_bytes = 536870912 and max_attached_sessions = 16
 		from public.qorpera_coding_executors where environment_id = v_env_spread and owner = 'exec-1323-big'),
-		'sane non-zero defaults and max_attached_sessions=6 applied to new executors');
+		'sane non-zero defaults and max_attached_sessions=16 applied to new executors');
 	perform pg_temp.t1323_ok(pg_temp.t1323_error(format('select public.qorpera_configure_coding_session_size(%L, %L, 1000, 2147483648, 0)',
 		v_env_spread, 'exec-1323-big')) like '22023 %'
 		and pg_temp.t1323_error(format('select public.qorpera_configure_coding_session_size(%L, %L, 1000, 2147483648, 65)',
@@ -317,7 +319,7 @@ begin
 	perform public.qorpera_configure_coding_session_size(v_env_spread, 'exec-1323-big', 1000, 2147483648, 5);
 	perform public.qorpera_coding_executor_enroll(v_env_enroll, 'codex');
 	perform pg_temp.t1323_ok(exists (select 1 from public.qorpera_coding_executors
-		where environment_id = v_env_enroll and max_attached_sessions in (5, 6)),
+		where environment_id = v_env_enroll and max_attached_sessions in (5, 6, 16)),
 		'auto-enrolled executor inherits max_attached_sessions');
 	delete from public.qorpera_coding_executors where environment_id = v_env_enroll;
 	perform public.qorpera_configure_coding_session_size(v_env_spread, 'exec-1323-big', 1000, 2147483648, 6);
@@ -586,12 +588,13 @@ begin
 	values (v_node_id, '13230000-0000-4000-8000-0000000002e2', 1, repeat('a', 64), repeat('b', 64), '{}');
 	insert into public.qorpera_runtime_node_providers(provider_kind, provider_id, node_id, policy_sha256, cpu_millis, memory_bytes)
 	values ('coding', 'coding-1323-ctx', v_node_id, repeat('d', 64), 2000, 4294967296);
-	insert into public.qorpera_coding_executors(environment_id, owner, enabled, harnesses, nas_machine_id_sha256, vm_policy, nas_policy)
+	insert into public.qorpera_coding_executors(environment_id, owner, enabled, harnesses, nas_machine_id_sha256, vm_policy, nas_policy,
+		session_cpu_millis, session_memory_bytes, max_attached_sessions)
 	values (v_env, 'exec-1323-ctx', true, array['codex'], v_node_sha,
 		jsonb_build_object('providerId', 'coding-1323-ctx', 'providerPolicySha256', repeat('d', 64), 'project', 'qorpera-coding',
 			'imageFingerprint', repeat('f', 64), 'bootstrapSha256', repeat('e', 64), 'storagePool', 'default', 'network', 'qorpera-coding',
 			'cpus', 2, 'memoryBytes', 4294967296, 'rootDiskBytes', 21474836480),
-		'{"rootPath":"/nas/coding-ctx"}');
+		'{"rootPath":"/nas/coding-ctx"}', 1000, 2147483648, 6);
 	set local session_replication_role = origin;
 	perform public.qorpera_set_coding_repository_grant(v_env, '92400000-0000-4000-8000-000000000030', pg_temp.c3_repo(), true);
 
@@ -706,13 +709,14 @@ insert into public.qorpera_runtime_node_inventory_receipts(node_id, observation_
 values ('13230000-0000-4000-8000-0000000001e1', '13230000-0000-4000-8000-0000000001e2', 1, repeat('a', 64), repeat('b', 64), '{}');
 insert into public.qorpera_runtime_node_providers(provider_kind, provider_id, node_id, policy_sha256, cpu_millis, memory_bytes)
 values ('coding', 'coding-1323-race', '13230000-0000-4000-8000-0000000001e1', repeat('d', 64), 2000, 4294967296);
-insert into public.qorpera_coding_executors(environment_id, owner, enabled, harnesses, nas_machine_id_sha256, vm_policy, nas_policy)
+insert into public.qorpera_coding_executors(environment_id, owner, enabled, harnesses, nas_machine_id_sha256, vm_policy, nas_policy,
+	session_cpu_millis, session_memory_bytes, max_attached_sessions)
 values ('13230000-0000-4000-8000-000000000120', 'exec-1323-race', true, array['codex'],
 	encode(sha256(convert_to('node-1323-race', 'UTF8')), 'hex'),
 	jsonb_build_object('providerId', 'coding-1323-race', 'providerPolicySha256', repeat('d', 64), 'project', 'qorpera-coding',
 		'imageFingerprint', repeat('f', 64), 'bootstrapSha256', repeat('e', 64), 'storagePool', 'default', 'network', 'qorpera-coding',
 		'cpus', 2, 'memoryBytes', 4294967296, 'rootDiskBytes', 21474836480),
-	'{"rootPath":"/nas/coding-race"}');
+	'{"rootPath":"/nas/coding-race"}', 1000, 2147483648, 6);
 insert into public.qorpera_coding_repository_grants(environment_id, staff_agent_id, repository, enabled)
 values ('13230000-0000-4000-8000-000000000120', '13230000-0000-4000-8000-0000000001a1',
 	'{"host":"github.com","owner":"acme","name":"app","baseBranch":"main"}', true);

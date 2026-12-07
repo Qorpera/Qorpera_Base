@@ -337,6 +337,28 @@ describe("Company File bounded control transport", () => {
 		},
 	);
 
+	it("preserves P0002 Surface not found as a refusal on qorpera_native_surface_archive only", async () => {
+		const archiveTransport = vi.fn<typeof fetch>(async () =>
+			Response.json({ code: "P0002", message: "Surface not found", details: null, hint: null }, { status: 400 }),
+		);
+		const archiveError = await fixture(archiveTransport)
+			.call("qorpera_native_surface_archive", {}, new AbortController().signal)
+			.catch((error: unknown) => error);
+		expect(archiveError).toBeInstanceOf(CloudControlRpcRefused);
+		expect((archiveError as CloudControlRpcRefused).code).toBe("P0002");
+		expect((archiveError as CloudControlRpcRefused).detail).toBe("Surface not found");
+		expect(cloudControlRetryable(archiveError)).toBe(false);
+
+		const otherTransport = vi.fn<typeof fetch>(async () =>
+			Response.json({ code: "P0002", message: "Surface not found", details: null, hint: null }, { status: 400 }),
+		);
+		const otherError = await fixture(otherTransport)
+			.call("qorpera_send_agent_mail", {}, new AbortController().signal)
+			.catch((error: unknown) => error);
+		expect(otherError).not.toBeInstanceOf(CloudControlRpcRefused);
+		expect((otherError as CloudRuntimeDiagnosticError).category).toBe("invalid_arguments");
+	});
+
 	it.each([
 		[500, { code: "40001", message: "could not serialize access", details: null, hint: null }],
 		[500, { code: "57014", message: "canceling statement due to statement timeout", details: null, hint: null }],

@@ -97,7 +97,7 @@ const NAME = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const KEY = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,191}$/;
 export const CLOUD_MACHINE_START_ANSWER_MS = CLOUD_TOOL_REQUEST_MAX_MS;
 export const CLOUD_MACHINE_READ_MS = 30_000;
-const WAIT_STEP_MS = 5000;
+const WAIT_POLL_BACKOFF_MS = [250, 250, 500, 1000, 2000, 5000] as const;
 const WAKE_SENT_MS = 2000;
 const WAKE_WORDS = 3;
 const SCRIPT_READ_MS = 20_000;
@@ -378,12 +378,12 @@ export function cloudMachineTools(options: {
 		if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Machine result differs");
 		return value as Record<string, JsonValue>;
 	};
-	// WHY: Cache resolved running machine IDs per run so consecutive machine calls skip redundant list RPCs.
-	const runningMachines = new Map<string, { readonly machineId: string; readonly name: string }>();
+	// WHY: Cache resolved running machine views per run so consecutive machine_screen/machine_run calls skip redundant list RPCs.
+	const runningMachines = new Map<string, MachineView>();
 	const rememberMachine = (machine: MachineView | null | undefined): void => {
 		if (!machine || typeof machine.name !== "string") return;
 		if (machine.state === "running" && typeof machine.machineId === "string" && UUID_PATTERN.test(machine.machineId))
-			runningMachines.set(machine.name, { machineId: machine.machineId, name: machine.name });
+			runningMachines.set(machine.name, machine);
 		else runningMachines.delete(machine.name);
 	};
 	const list = async (signal: AbortSignal): Promise<MachineView[]> => {
@@ -499,6 +499,7 @@ export function cloudMachineTools(options: {
 		let woke = false;
 		let notify: (() => void) | undefined;
 		let finished = false;
+		let step = 0;
 		const startListen = (): void => {
 			if (finished || !listen || words <= 0) return;
 			words -= 1;
@@ -506,6 +507,7 @@ export function cloudMachineTools(options: {
 				(told) => {
 					if (finished) return;
 					if (told) {
+						step = 0;
 						woke = true;
 						notify?.();
 						startListen();
@@ -528,6 +530,8 @@ export function cloudMachineTools(options: {
 				if (woke) continue;
 				const left = deadline - Date.now();
 				if (left <= 0) return undefined;
+				const delay = WAIT_POLL_BACKOFF_MS[Math.min(step, WAIT_POLL_BACKOFF_MS.length - 1)]!;
+				step += 1;
 				await new Promise<void>((resolve, reject) => {
 					if (signal.aborted) return reject(signal.reason);
 					if (woke) return resolve();
@@ -542,7 +546,7 @@ export function cloudMachineTools(options: {
 						notify = undefined;
 						reject(signal.reason);
 					};
-					const timer = setTimeout(done, Math.min(WAIT_STEP_MS, left));
+					const timer = setTimeout(done, Math.min(delay, left));
 					notify = done;
 					signal.addEventListener("abort", onAbort, { once: true });
 				}).catch(() => undefined);

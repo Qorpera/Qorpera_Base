@@ -468,6 +468,10 @@ export class GmailMailboxClient {
 	async address(refreshToken: string, signal: AbortSignal): Promise<string> {
 		return (await (await this.api(refreshToken, signal)).profile(signal)).address;
 	}
+
+	invalidate(refreshToken: string): void {
+		this.#exchange.evict(refreshToken, this.fetch);
+	}
 }
 
 function clean(value: string): string {
@@ -1115,7 +1119,7 @@ const database = (): AbortSignal => AbortSignal.timeout(DATABASE_DEADLINE_MS);
 export class CloudGmailMailboxes {
 	readonly #authority: GmailMailboxAuthority;
 	readonly #keyring: Pick<CloudSecretKeyring, "use">;
-	readonly #gmail: Pick<GmailMailboxClient, "api">;
+	readonly #gmail: Pick<GmailMailboxClient, "api"> & { invalidate?: (refreshToken: string) => void };
 	readonly #now: () => number;
 	readonly #budgetMs: number;
 	readonly #messagesPerPass: number;
@@ -1123,7 +1127,7 @@ export class CloudGmailMailboxes {
 	constructor(options: {
 		authority: GmailMailboxAuthority;
 		keyring: Pick<CloudSecretKeyring, "use">;
-		gmail: Pick<GmailMailboxClient, "api">;
+		gmail: Pick<GmailMailboxClient, "api"> & { invalidate?: (refreshToken: string) => void };
 		now?: () => number;
 		budgetMs?: number;
 		messagesPerPass?: number;
@@ -1188,7 +1192,10 @@ export class CloudGmailMailboxes {
 				async (fields) => {
 					const api = await this.#gmail.api(fields.refresh_token ?? "", signal);
 					const profile = await api.profile(signal);
-					if (profile.address !== signIn.address) throw new GmailSignInRefused();
+					if (profile.address !== signIn.address) {
+						this.#gmail.invalidate?.(fields.refresh_token ?? "");
+						throw new GmailSignInRefused();
+					}
 					return { api, profile };
 				},
 			);

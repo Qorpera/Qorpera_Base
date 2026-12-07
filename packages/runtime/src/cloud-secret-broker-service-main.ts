@@ -18,6 +18,7 @@ import {
 } from "./cloud-connector-token-revocation.ts";
 import { CloudDigitalPostSyncs, CloudDigitalPostSyncUpkeep } from "./cloud-digital-post-sync.ts";
 import { CloudEventVerifications, CloudEventVerificationUpkeep } from "./cloud-event-verification.ts";
+import { CloudGitHubAutosyncs, CloudGitHubAutosyncUpkeep } from "./cloud-github-autosync.ts";
 import { CloudGmailMailboxes, CloudGmailMailboxUpkeep, type GmailMailboxClient } from "./cloud-gmail-mailbox.ts";
 import { ModelLoginHelperClient } from "./cloud-model-login-helper.ts";
 import { CloudModelLoginUpkeep } from "./cloud-model-login-upkeep.ts";
@@ -400,6 +401,9 @@ export async function runCloudSecretBrokerServiceMain(
 		const verifications = new CloudEventVerificationUpkeep({
 			verifications: new CloudEventVerifications({ authority, keyring }),
 		});
+		const githubAutosyncs = new CloudGitHubAutosyncUpkeep({
+			syncs: new CloudGitHubAutosyncs({ authority, keyring }),
+		});
 		const bankSyncs = connectors?.bank
 			? new CloudBankSyncUpkeep({ syncs: new CloudBankSyncs({ authority, keyring, bank: connectors.bank }) })
 			: undefined;
@@ -440,6 +444,7 @@ export async function runCloudSecretBrokerServiceMain(
 			upkeep.start();
 			revocations.start();
 			verifications.start();
+			githubAutosyncs.start();
 			bankSyncs?.start();
 			digitalPostSyncs?.start();
 			gmailMailboxes?.start();
@@ -454,6 +459,7 @@ export async function runCloudSecretBrokerServiceMain(
 				upkeep.close(),
 				revocations.close(),
 				verifications.close(),
+				githubAutosyncs.close(),
 				bankSyncs?.close(),
 				digitalPostSyncs?.close(),
 				gmailMailboxes?.close(),

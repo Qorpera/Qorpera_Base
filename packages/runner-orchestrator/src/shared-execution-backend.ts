@@ -72,6 +72,7 @@ export interface SharedExecutionProviderConfig {
 	runRoot: string;
 	identityRoot: string;
 	slotCount: number;
+	maxActiveRuns?: number;
 	portBase: number;
 	hostUnitPrefix: string;
 	runnerUnitPrefix: string;
@@ -317,8 +318,15 @@ function validateConfig(config: SharedExecutionProviderConfig): void {
 	] as const) {
 		if (!isAbsolute(path) || resolve(path) !== path) throw new Error(`${label} must be an absolute physical path`);
 	}
-	if (!Number.isSafeInteger(config.slotCount) || config.slotCount < 1 || config.slotCount > 64)
+	if (!Number.isSafeInteger(config.slotCount) || config.slotCount < 1 || config.slotCount > 128)
 		throw new Error("Slot count is outside the supported range");
+	if (
+		config.maxActiveRuns !== undefined &&
+		(!Number.isSafeInteger(config.maxActiveRuns) ||
+			config.maxActiveRuns < 1 ||
+			config.maxActiveRuns > config.slotCount)
+	)
+		throw new Error("Max active runs is outside the supported range");
 	if (
 		!Number.isSafeInteger(config.portBase) ||
 		config.portBase < 1024 ||
@@ -457,6 +465,7 @@ export class SharedExecutionProviderBackend implements CloudRunnerProviderServic
 	readonly #retiring = new Map<string, InFlightRetirement>();
 	readonly #recentParked = new Map<string, { readonly slot: number; readonly warm: SharedExecutionWarmSlot }>();
 	readonly #claimingSlots = new Set<number>();
+	readonly #claimingActive = new Set<string>();
 	// WHY: strict lock order #runLocks -> #slotLocks -> #serial prevents deadlocks while allowing distinct slots to progress concurrently.
 	readonly #runLocks = new Map<string, Promise<void>>();
 	readonly #slotLocks = new Map<number, Promise<void>>();
@@ -615,6 +624,18 @@ export class SharedExecutionProviderBackend implements CloudRunnerProviderServic
 			const warmKey = this.#config.warmIdleMs === undefined ? undefined : warmConversationKey(work);
 			const claimed = await this.#exclusive(async () => {
 				// WHY: Reserve candidate slots under #exclusive and run slow systemctl/rm/RPC eviction and validation outside it.
+				const maxActive = this.#config.maxActiveRuns ?? this.#config.slotCount;
+				if (maxActive < this.#config.slotCount) {
+					const activeCount =
+						(await this.#journals()).filter((entry) => !terminal(entry.physicalState)).length +
+						this.#claimingActive.size;
+					if (activeCount >= maxActive)
+						throw new ProviderAdmissionRefused(
+							"deferred",
+							REFUSAL_CAPACITY,
+							"Every active execution lane is busy",
+						);
+				}
 				const parked = await this.#parkedSlots();
 				const stale: SharedExecutionWarmSlot[] = [];
 				let warmCandidate: SharedExecutionWarmSlot | undefined;
@@ -635,6 +656,7 @@ export class SharedExecutionProviderBackend implements CloudRunnerProviderServic
 				if (warmCandidate) {
 					for (const s of stale) this.#claimingSlots.add(s.slot);
 					this.#claimingSlots.add(warmCandidate.slot);
+					this.#claimingActive.add(acquisitionId);
 					return { slot: warmCandidate.slot, warmCandidate, stale, evictSelected: false };
 				}
 				const free = await this.#freeSlot();
@@ -642,16 +664,19 @@ export class SharedExecutionProviderBackend implements CloudRunnerProviderServic
 				if (free !== undefined && (lowestStale === undefined || free < lowestStale)) {
 					for (const s of stale) this.#claimingSlots.add(s.slot);
 					this.#claimingSlots.add(free);
+					this.#claimingActive.add(acquisitionId);
 					return { slot: free, warmCandidate: undefined, stale, evictSelected: false };
 				}
 				if (lowestStale !== undefined) {
 					for (const s of stale) this.#claimingSlots.add(s.slot);
+					this.#claimingActive.add(acquisitionId);
 					return { slot: lowestStale, warmCandidate: undefined, stale, evictSelected: false };
 				}
 				const [oldest] = [...parked].sort((a, b) => Date.parse(a.warmUntil) - Date.parse(b.warmUntil));
 				if (!oldest) throw new ProviderAdmissionRefused("deferred", REFUSAL_CAPACITY, "Every sandbox slot is busy");
 				for (const s of stale) this.#claimingSlots.add(s.slot);
 				this.#claimingSlots.add(oldest.slot);
+				this.#claimingActive.add(acquisitionId);
 				return { slot: oldest.slot, warmCandidate: undefined, stale, evictSelected: true };
 			});
 			const { slot } = claimed;
@@ -752,10 +777,12 @@ export class SharedExecutionProviderBackend implements CloudRunnerProviderServic
 				await this.#exclusive(async () => {
 					await this.#writeJournal(created);
 					this.#clearRecentParkedForSlot(slot);
+					this.#claimingActive.delete(acquisitionId);
 					if (warm) await rm(this.#warmPath(warm.slot), { force: true });
 				});
 				return created;
 			} finally {
+				this.#claimingActive.delete(acquisitionId);
 				for (const ownedSlot of owned) this.#claimingSlots.delete(ownedSlot);
 			}
 		});

@@ -52,7 +52,7 @@ const CONNECT_RESET_MS = 15_000;
 
 type ServiceReturn = HostedConnectorReturn & { connector: HostedConnectorId };
 const isServiceReturn = (outcome: HostedConnectorReturn | undefined): outcome is ServiceReturn =>
-	outcome !== undefined && outcome.connector !== "bank" && outcome.signIn.target !== "mailbox";
+	outcome !== undefined && outcome.connector !== "bank" && outcome.signIn.target === undefined;
 
 const pendingReturns = new Map<string, ServiceReturn>();
 export function noteConnectorReturn(outcome: HostedConnectorReturn | undefined): void {

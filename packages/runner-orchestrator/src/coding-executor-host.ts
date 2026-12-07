@@ -52,9 +52,11 @@ import {
 	type LxdCodingFolderCommandTransportOptions,
 } from "./coding-folder-command-transport.ts";
 import {
+	CODING_FOLDER_SAVE_WAIT_MS,
 	type CodingFolderControl,
 	codingFolderBoundaryChecking,
 	codingFolderBoundaryHeld,
+	codingFolderBoundarySaving,
 	codingFolderBoundaryUnreadable,
 	codingFolderSaveRefused,
 } from "./coding-folder-control.ts";
@@ -296,7 +298,8 @@ export interface LxdCodingExecutorHostOptions {
 	agentPlug?: AgentPlug;
 	hostLeases?: CodingHostLeases;
 	folder?: {
-		views: Pick<CodingFolderViews, "attach" | "held" | "end" | "endMachine">;
+		views: Pick<CodingFolderViews, "attach" | "held" | "end" | "endMachine"> &
+			Partial<Pick<CodingFolderViews, "viewOf">>;
 		control: Pick<CodingFolderControl, "boundary" | "restarted" | "secrets"> &
 			Partial<Pick<CodingFolderControl, "releaseReads">>;
 		client: LxdInstanceExecStreamClient;
@@ -465,6 +468,7 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 	readonly #siteCollector: CodingSiteCollector;
 	readonly #setupLifecycle: CodingSetupLifecycle;
 	readonly #sessionSetups = new Map<string, { env: Readonly<Record<string, string>>; digest: string }>();
+	readonly #guestClients = new Map<string, { bootId: string | undefined; readonly client: LxdCodingGuestClient }>();
 	#archiveScanAt = Number.NEGATIVE_INFINITY;
 	constructor(options: LxdCodingExecutorHostOptions) {
 		if (
@@ -1949,6 +1953,7 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 				machine,
 				bootId: guest.bootId,
 				uid: guest.folder.uid,
+				guest: this.#guestClient(machine, folder.client, guest.bootId),
 			};
 			await this.#commandSecrets?.attached(
 				machine.machineId,
@@ -2066,12 +2071,19 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 		if (folder && ready.folder) {
 			const { machine, storage } = ready;
 			const starts = this.#folderStarts.get(machine.machineId) ?? 0;
+			// WHY: the export reads only what this session's own view saved; another session's unsaved view shows it nothing.
+			const own = await folder.views.viewOf?.(claim.workerId, signal);
+			const mine = own === undefined ? undefined : [own];
+			const savedBy = performance.now() + CODING_FOLDER_SAVE_WAIT_MS;
 			let boundary = await folder.control.boundary(machine.machineId, [], signal);
-			while (codingFolderBoundaryChecking(boundary)) {
+			for (;;) {
+				const saving = codingFolderBoundarySaving(boundary, mine);
+				if (saving && performance.now() >= savedBy) throw new Error("CODING_FOLDER_SAVE_SLOW");
+				if (!saving && !codingFolderBoundaryChecking(boundary, mine)) break;
 				await setTimeout(CODING_FOLDER_CHECK_RETRY_MS, undefined, { signal });
 				boundary = await folder.control.boundary(machine.machineId, [], signal);
 			}
-			const held = codingFolderBoundaryHeld(boundary),
+			const held = codingFolderBoundaryHeld(boundary, mine),
 				unreadable = codingFolderBoundaryUnreadable(boundary);
 			if (held === "READS_UNPROVEN" || unreadable)
 				await this.#exclusive(machine.machineId, signal, async () => {
@@ -2084,7 +2096,7 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 					await this.#stopForFolder(folder, machine, journal, signal, unreadable);
 					await this.#runFolder(folder, claim, machine, storage, journal, signal);
 				});
-			const refusal = codingFolderSaveRefused(boundary);
+			const refusal = codingFolderSaveRefused(boundary, mine);
 			if (refusal) throw new CodingSaveRefused(refusal === "unchecked");
 			if (held !== undefined) throw new Error(`CODING_FOLDER_BOUNDARY_HELD:${held}`);
 			this.#current(ready);
@@ -2241,7 +2253,7 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 			if (folder) {
 				if (instance) assertLxdCodingMachineInstance(machine, this.#placement, instance);
 				const awake = instance?.status === "Running" && instance.statusCode === 103;
-				const guest = new LxdCodingGuestClient({ machine, client: folder.client });
+				const guest = this.#guestClient(machine, folder.client);
 				const request = { schema: "qorpera.coding-guest-session/v1", workerId: session.workerId } as const;
 				if (awake) {
 					await this.#cancelCommands(machine, session.workerId, running, signal);
@@ -2324,7 +2336,7 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 	): Promise<void> {
 		const quiet = AbortSignal.any([signal, AbortSignal.timeout(CODING_SESSION_QUIESCE_MS)]);
 		const folder = this.#options.folder;
-		const guest = folder && new LxdCodingGuestClient({ machine, client: folder.client });
+		const guest = folder && this.#guestClient(machine, folder.client);
 		for (const commandId of commandIds) {
 			if (quiet.aborted) break;
 			await (guest
@@ -3276,7 +3288,7 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 		const bootId = boot.content.toString("utf8").trim();
 		if (boot.uid !== 0 || boot.gid !== 0 || !isUuid(bootId)) throw new Error("CODING_HOST_BOOT_UNCONFIRMED");
 		if (workerIds.length === 0) return { bootId, sessions: new Map() };
-		const guest = new LxdCodingGuestClient({ machine, client: folder.client });
+		const guest = this.#guestClient(machine, folder.client, bootId);
 		let batched: Awaited<ReturnType<LxdCodingGuestClient["statusAll"]>> | undefined;
 		if (typeof guest.statusAll === "function") {
 			try {
@@ -3526,7 +3538,7 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 			},
 			custody: ready.storage.custodySource,
 			limitBytes: this.#options.guest.resourceProfile.maxLogBytes,
-			guest: new LxdCodingGuestClient({ machine: ready.machine, client: folder.client }),
+			guest: this.#guestClient(ready.machine, folder.client, ready.bootId),
 			control: this.#folderBoundary(folder, ready.machine, () => {
 				unreadableSeen = true;
 			}),
@@ -3755,13 +3767,14 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 			}
 			if (folder) {
 				const settle = AbortSignal.any([budget, AbortSignal.timeout(CODING_SESSION_QUIESCE_MS)]);
-				const guest = new LxdCodingGuestClient({ machine: member, client: folder.client });
+				const guest = this.#guestClient(member, folder.client);
 				for (const quiesced of await Promise.allSettled(
 					entry.attached.map(({ workerId }) =>
 						guest.quiesce({ schema: "qorpera.coding-guest-session/v1", workerId }, settle),
 					),
 				))
 					if (quiesced.status === "rejected") failure ??= quiesced.reason;
+				this.#closeGuestClient(entry.machineId);
 			}
 		}
 		if (instance && instance.status === "Running" && instance.statusCode === 103) {
@@ -3894,7 +3907,36 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 		this.#cpuHighSamples.delete(machineId);
 		this.#setupLifecycle.forgetMachine(machineId);
 	}
+	close(): void {
+		for (const machineId of [...this.#guestClients.keys()]) this.#closeGuestClient(machineId);
+	}
+	#guestClient(
+		machine: Readonly<LxdCodingMachineBinding>,
+		client: FolderOptions["client"],
+		bootId?: string,
+	): LxdCodingGuestClient {
+		const existing = this.#guestClients.get(machine.machineId);
+		if (existing) {
+			if (bootId !== undefined && existing.bootId !== undefined && existing.bootId !== bootId) {
+				existing.client.close?.();
+				this.#guestClients.delete(machine.machineId);
+			} else {
+				if (existing.bootId === undefined && bootId !== undefined) existing.bootId = bootId;
+				return existing.client;
+			}
+		}
+		const created = new LxdCodingGuestClient({ machine, client });
+		this.#guestClients.set(machine.machineId, { bootId, client: created });
+		return created;
+	}
+	#closeGuestClient(machineId: string): void {
+		const existing = this.#guestClients.get(machineId);
+		if (!existing) return;
+		this.#guestClients.delete(machineId);
+		existing.client.close?.();
+	}
 	#clearChannelCaches(machineId: string): void {
+		this.#closeGuestClient(machineId);
 		this.#channelProxy.clearMachine(machineId);
 	}
 	#abortCodingChannels(workerId: string): void {

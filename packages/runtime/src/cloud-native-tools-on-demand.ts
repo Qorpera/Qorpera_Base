@@ -59,9 +59,11 @@ export const CLOUD_DIRECT_TOOLS: Readonly<Record<CloudToolKind, ReadonlySet<stri
 		"hire_agent",
 		"hire_team",
 		"update_reading",
-		"propose_surface",
+		"create_surface",
+		"archive_surface",
 		"start_surface_session",
 		"steer_surface_session",
+		"configure_surface_runtime",
 		"manage_surface_automation",
 	]),
 	employee: new Set(STAFF_DIRECT),
@@ -147,10 +149,15 @@ const INDEX_LINES: Readonly<Record<string, string>> = {
 	save_coding_value: "save a key made on npm, GitHub, Stripe or Resend as a coding value",
 	fill_company_account: "have the vault type a company account's login or password on a machine",
 	record_reflection: "record what the company decided about a platform update",
-	propose_surface: "create or propose a primary Surface for the company sidebar",
+	create_surface: "create a live primary Surface in the company sidebar",
+	archive_surface: "archive (delete) an existing non-built-in Surface from the company sidebar",
 	start_surface_session: "launch a scoped session or 2-3 comparable directions on a Surface",
 	steer_surface_session: "reply to or unblock a paused, conflicted, or failed Surface session",
+	configure_surface_runtime:
+		"inspect and grant company vault secrets, runtime env, or linked DB on a hosted app Surface",
 	manage_surface_automation: "create, update, pause, or delete a recurring Scheduled Agent targeting a Surface",
+	place_phone_call: "place a phone call",
+	read_phone_call: "read a phone call's transcript",
 };
 
 /** Bytes of a tool's description: the boundary's bound. */

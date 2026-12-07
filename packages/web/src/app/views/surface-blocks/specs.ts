@@ -282,6 +282,7 @@ export function prepareSpecList(block: SurfaceSpecListBlock, ctx: SurfaceBlockCo
 									{ class: "studio-kv is-empty", "aria-hidden": "true" },
 									EMPTY_ROWS.flatMap(() => [h("dt", null, paleBar()), h("dd", null, paleBar())]),
 								),
+						filled ? (ctx.why?.(block.why, "") ?? null) : null,
 					),
 			},
 		],
@@ -339,6 +340,7 @@ function liveTable(
 		head,
 		body,
 		caption ? h("p", { class: "studio-caption" }, caption) : null,
+		ctx.why?.(block.why, "") ?? null,
 	);
 	const renderSignal = ctx.renderSignal ?? ctx.signal;
 	let expand: HTMLElement | undefined;
@@ -448,6 +450,7 @@ export function prepareTable(
 								: null,
 						table ? renderSpecTable(table, ctx.signal) : paleTable(columns),
 						caption ? h("p", { class: "studio-caption" }, caption) : null,
+						table ? (ctx.why?.(block.why, "") ?? null) : null,
 					);
 				},
 			},

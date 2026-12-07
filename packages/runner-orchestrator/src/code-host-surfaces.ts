@@ -3,6 +3,7 @@ import {
 	compileIdentityTokensCss,
 	isUuid,
 	SURFACE_IDENTITY_CSS_MOUNT_PATH,
+	surfaceChangePaths,
 } from "@qorpera/contracts";
 import { CODE_FOLDER_ANY_SESSION, codeFolderRefuses } from "./code-folder-names.ts";
 import {
@@ -330,6 +331,75 @@ async function diffPathsBetween(run: Run, fromSha: string, toSha: string, errorC
 		maximumOutputBytes: MAX_READ,
 	});
 	return out.toString("utf8").split("\0").filter(Boolean);
+}
+
+export interface RestoreSurfaceHistoryCommitInput {
+	readonly repository: CloudCodingRepository;
+	readonly fromSha?: string;
+	readonly targetSha: string;
+	readonly expectMainSha?: string;
+	readonly jobId?: string;
+	readonly title?: string;
+}
+
+export interface RestoreSurfaceHistoryCommitResult {
+	readonly mainBefore: string;
+	readonly mainAfter: string;
+	readonly changed: boolean;
+	readonly restored: readonly string[];
+}
+
+export async function restoreSurfaceHistoryCommit(
+	job: CodeHostJob,
+	input: RestoreSurfaceHistoryCommitInput,
+): Promise<RestoreSurfaceHistoryCommitResult> {
+	const repository = keptRepositoryOf(input.repository);
+	const targetSha = assertSha(input.targetSha);
+	const fromSha = input.fromSha !== undefined ? assertSha(input.fromSha) : undefined;
+	if (input.expectMainSha !== undefined) assertSha(input.expectMainSha);
+	if (input.jobId !== undefined && !isUuid(input.jobId)) throw new Error("INVALID_CODE_HOST_JOB");
+	const message = (input.title?.trim() || "Restore surface version").replace(/\0/g, "").slice(0, 180);
+
+	return withJob(job, repository, async (run) => {
+		const { area, base, mainSha } = await prepareKeptArea(run);
+		if (input.jobId) {
+			const headBody = (
+				await run.gitOk(run.repo, ["show", "-s", "--format=%B", mainSha], "CODE_HOST_RESTORE_FAILED")
+			).toString("utf8");
+			if (headBody.includes(`Qorpera-History-Job: ${input.jobId}`)) {
+				return { mainBefore: mainSha, mainAfter: mainSha, changed: false, restored: run.restored };
+			}
+		}
+		const mainTree = await treeOfCommit(run, mainSha, "CODE_HOST_RESTORE_FAILED");
+		let nextTree: string;
+		if (fromSha !== undefined) {
+			if (fromSha === targetSha) {
+				return { mainBefore: mainSha, mainAfter: mainSha, changed: false, restored: run.restored };
+			}
+			await assertAllCommits(run, [fromSha, targetSha]);
+			const applied = await applyRange(run, mainSha, fromSha, targetSha, "CODE_HOST_RESTORE_FAILED");
+			if (!applied.ok) {
+				throw new CodeHostChangeConflict("CODE_HOST_RESTORE_CONFLICT", input.jobId ?? ZERO, applied.paths);
+			}
+			nextTree = applied.treeSha;
+		} else {
+			if (input.expectMainSha && mainSha !== input.expectMainSha) {
+				throw new CodeHostJobFailure("CODE_HOST_LAND_STALE", "default branch moved before history restore");
+			}
+			await assertAllCommits(run, [targetSha]);
+			nextTree = await treeOfCommit(run, targetSha, "CODE_HOST_RESTORE_FAILED");
+		}
+		if (nextTree === mainTree) {
+			return { mainBefore: mainSha, mainAfter: mainSha, changed: false, restored: run.restored };
+		}
+		const trailers = input.jobId ? [`Qorpera-History-Job: ${input.jobId}`] : [];
+		const nextSha = await commitTree(run, nextTree, mainSha, message, trailers, "CODE_HOST_RESTORE_FAILED");
+		const { records } = await run.checkNamesIncremental(run.repo, mainSha, nextSha);
+		const refused = codeFolderRefuses(run.area, records, CODE_FOLDER_ANY_SESSION);
+		if (refused.length > 0) throw new CodeHostRefusal("CODE_HOST_NAMES_FOLDER_REFUSES", refused);
+		await moveBase(run, area.main, base, nextSha, mainSha);
+		return { mainBefore: mainSha, mainAfter: nextSha, changed: true, restored: run.restored };
+	});
 }
 
 export async function cherryPickChangeUnits(
@@ -873,9 +943,6 @@ export async function composePreviewTree(
 	});
 }
 
-const MAX_STAGED_AFFECTED_PATHS = 500;
-const MAX_STAGED_AFFECTED_PATH_CHARS = 512;
-
 function parseGitNumstatZ(numstat: string): {
 	readonly affectedPaths: string[];
 	readonly diffStats: { readonly filesChanged: number; readonly additions: number; readonly deletions: number };
@@ -894,11 +961,8 @@ function parseGitNumstatZ(numstat: string): {
 		const filePath = parts.slice(2).join("\t");
 		if (filePath) allPaths.push(filePath);
 	}
-	const affectedPaths = allPaths
-		.slice(0, MAX_STAGED_AFFECTED_PATHS)
-		.map((filePath) => filePath.slice(0, MAX_STAGED_AFFECTED_PATH_CHARS));
 	return {
-		affectedPaths,
+		affectedPaths: surfaceChangePaths(allPaths),
 		diffStats: { filesChanged: allPaths.length, additions, deletions },
 	};
 }

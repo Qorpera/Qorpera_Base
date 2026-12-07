@@ -651,7 +651,7 @@ function parseClaimedSurfacePeerSession(value: unknown): ClaimedSurfacePeerSessi
 
 function parseClaimedSurfaceMergeJob(value: unknown): ClaimedSurfaceMergeJob {
 	const input = responseRecord(value, "claimed surface merge");
-	if (input.kind !== "land_change" && input.kind !== "undo_change") {
+	if (input.kind !== "land_change" && input.kind !== "undo_change" && input.kind !== "restore_history") {
 		throw new Error("Runner orchestrator returned invalid surface merge kind");
 	}
 	const sessionId =

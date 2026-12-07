@@ -7,7 +7,7 @@ import { CODE_REQUEST_RPCS } from "../../packages/runner-orchestrator/src/code-h
 import { CODE_HOST_RPCS } from "../../packages/runner-orchestrator/src/code-host-views.ts";
 import { CODE_SITE_RPCS } from "../../packages/runner-orchestrator/src/code-site-uploads.ts";
 import { NATIVE_WEB_HOSTING_RPCS } from "../../packages/runner-orchestrator/src/native-webapp-deploy.ts";
-import { CODING_EXECUTOR_RPCS, CodingControlBusy, CodingControlRefused } from "../../packages/runner-orchestrator/src/coding-executor.ts";
+import { CODING_EXECUTOR_RPCS, CODING_STAGED_PATHS_REQUEST_BYTES, CodingControlBusy, CodingControlInvalid, CodingControlRefused } from "../../packages/runner-orchestrator/src/coding-executor.ts";
 import { CODING_HOST_RPCS } from "../../packages/runner-orchestrator/src/coding-executor-host.ts";
 import { CODING_SNAPSHOT_RPCS } from "../../packages/runner-orchestrator/src/coding-snapshots.ts";
 import { COMPANY_MACHINE_HOST_RPCS } from "../../packages/runner-orchestrator/src/company-machine-host.ts";
@@ -53,6 +53,9 @@ const LEASE_REFUSALS: ReadonlyMap<string, readonly number[]> = new Map([
 	["42501", [401, 403]], ["55000", [500]], ["22023", [400]],
 ]);
 
+const CONTENT_JUDGED = new Set<string>(["qorpera_complete_coding_turn"]);
+const CONTENT_REFUSED = /^2[23]/;
+
 /** The core's refusals of a folder view, in their own words: SQL raised one of these, with 42501 or 22023. The
  * executor fails a coding session's attach with them (F3 5g-4), or, for a machine SQL marked to restart for the
  * folder (5g-5), restarts it first; a test machine's command receipts say why its boot has no /company (F3 6e-2a).
@@ -87,7 +90,10 @@ function postgrestError(body: Uint8Array): { code: string; message: string; deta
  * redacts and bounds it (codingErrorDetail); the message stays the fixed code, and nothing of the cause reaches an
  * agent or a member. An error's details and hint, where PostgreSQL puts a row's values, are never kept. */
 function unconfirmed(method: string, why: string): Error {
-	return new Error("CODING_CONTROL_UNCONFIRMED", { cause: new Error(`${method}: ${why.replace(/\s+/g, " ").slice(0, 300)}`) });
+	return new Error("CODING_CONTROL_UNCONFIRMED", said(method, why));
+}
+function said(method: string, why: string): ErrorOptions {
+	return { cause: new Error(`${method}: ${why.replace(/\s+/g, " ").slice(0, 300)}`) };
 }
 
 /** Service-role custody lives only in this dedicated control process. All
@@ -116,8 +122,11 @@ export class CodingExecutorHttpControl {
 				? 4 * 1024 * 1024
 				: method === "qorpera_code_request_finish"
 					? 512 * 1024
-					: 128 * 1024;
-		if (Buffer.byteLength(body) > maxRequestBytes) throw new Error("CODING_CONTROL_REQUEST_TOO_LARGE");
+					: method === "qorpera_complete_coding_turn"
+						? 128 * 1024 + CODING_STAGED_PATHS_REQUEST_BYTES
+						: 128 * 1024;
+		if (Buffer.byteLength(body) > maxRequestBytes)
+			throw new CodingControlInvalid("CODING_CONTROL_REQUEST_TOO_LARGE", said(method, `${Buffer.byteLength(body)} bytes`));
 		const refusals = VIEW_REFUSALS.get(method);
 		let failure: Error = unconfirmed(method, "no answer");
 		try {
@@ -141,6 +150,8 @@ export class CodingExecutorHttpControl {
 						),
 					);
 					if (error) failure = unconfirmed(method, `HTTP ${response.status} ${error.code} ${error.message}`);
+					if (error && CONTENT_JUDGED.has(method) && [400, 409].includes(response.status) && CONTENT_REFUSED.test(error.code))
+						failure = new CodingControlInvalid(undefined, said(method, `HTTP ${response.status} ${error.code} ${error.message}`));
 					if (response.status === 500 || response.status === 504 || refusable || kept || leased) {
 						const reason =
 							kept && error && ["42501", "22023"].includes(error.code) && refusals?.has(error.message)

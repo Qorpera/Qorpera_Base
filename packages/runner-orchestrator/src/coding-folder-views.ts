@@ -13,9 +13,11 @@ import {
 import { withTimeoutScope } from "./abort-scope.ts";
 import { CodingControlRefused } from "./coding-executor.ts";
 import {
+	CODING_FOLDER_SAVE_WAIT_MS,
 	type CodingFolderBoundary,
 	type CodingFolderReads,
 	codingFolderBoundaryChecking,
+	codingFolderBoundarySaving,
 	codingFolderBoundaryUnreadable,
 	codingFolderViewSaved,
 } from "./coding-folder-control.ts";
@@ -74,6 +76,7 @@ export interface CodingFolderViewSession {
 	readonly bootId: string;
 	/** The session's own user in the machine; its group has the same id. */
 	readonly uid: number;
+	readonly guest?: Pick<LxdCodingGuestClient, "mount"> & Partial<Pick<LxdCodingGuestClient, "resetDaemonSupport">>;
 }
 
 /** The attachment a session's view was opened under, by its record. */
@@ -179,20 +182,22 @@ export class CodingFolderViews {
 		this.#closeMs = options.closeMs ?? CLOSE_MS;
 	}
 
-	async install(machine: LxdCodingMachineBinding, signal: AbortSignal): Promise<void> {
+	async install(machine: LxdCodingMachineBinding, signal: AbortSignal): Promise<boolean> {
 		const { project, machineId } = lxdCodingMachinePlan(machine).binding;
 		const name = lxdCodingMachineName(machineId);
 		const differing = await this.#differing(project, name, signal);
 		for (const program of differing) await this.#write(project, name, program, signal);
 		if (differing.length > 0 && (await this.#differing(project, name, signal)).length > 0)
 			throw new Error("CODING_FOLDER_GUEST_INSTALL_UNCONFIRMED");
+		return differing.length > 0;
 	}
 
-	async #installForBoot(machine: LxdCodingMachineBinding, bootId: string, signal: AbortSignal): Promise<void> {
+	async #installForBoot(machine: LxdCodingMachineBinding, bootId: string, signal: AbortSignal): Promise<boolean> {
 		const { machineId } = lxdCodingMachinePlan(machine).binding;
-		if (this.#verifiedBoots.get(machineId) === bootId) return;
-		await this.install(machine, signal);
+		if (this.#verifiedBoots.get(machineId) === bootId) return false;
+		const updated = await this.install(machine, signal);
 		this.#verifiedBoots.set(machineId, bootId);
+		return updated;
 	}
 
 	/** Shows the session its view at /company: the one it has, on a later turn of the same attachment, or a new one.
@@ -236,7 +241,7 @@ export class CodingFolderViews {
 		const asked = { ...session, workerId, environmentId, attachmentToken, bootId };
 		return withTimeoutScope(signal, left, async (deadline) => {
 			try {
-				await this.#installForBoot(session.machine, bootId, deadline);
+				if (await this.#installForBoot(session.machine, bootId, deadline)) session.guest?.resetDaemonSupport?.();
 			} catch (error) {
 				throw stopped(signal, deadline, error, "CODING_FOLDER_GUEST_INSTALL_UNCONFIRMED");
 			}
@@ -283,6 +288,11 @@ export class CodingFolderViews {
 		const worker = normalizeUuid(workerId);
 		const view = worker ? await this.#held(worker, signal) : undefined;
 		return view && { machineId: view.machineId, bootId: view.bootId, attachmentToken: view.attachmentToken };
+	}
+
+	async viewOf(workerId: string, signal: AbortSignal): Promise<string | undefined> {
+		const worker = normalizeUuid(workerId);
+		return worker ? (await this.#held(worker, signal))?.viewId : undefined;
 	}
 
 	/** The session's view ends, once nothing of the session runs any more and before the guest unmounts it: its final
@@ -356,38 +366,43 @@ export class CodingFolderViews {
 		signal: AbortSignal,
 		deadline: AbortSignal,
 	): Promise<{ mount: "mounted" | "closed"; packageCaches: boolean }> {
-		const guest = new LxdCodingGuestClient({ machine: session.machine, client: this.#client });
-		// Asked in v2, the agent also says whether the machine's package caches are ready; one from before refuses v2 as an
-		// invalid request, having done nothing, and is asked the same in v1, whose answer says nothing of them.
-		let request: CodingGuestRequests["mount"] = {
-			schema: CODING_GUEST_MOUNT_V2,
-			workerId: session.workerId,
-			uid: session.uid,
-			gid: session.uid,
-			view: { environmentId: session.environmentId, viewId: view.viewId, pass: view.pass },
-		};
-		for (;;) {
-			try {
-				const { mount, packageCaches } = await guest.mount(request, deadline);
-				if (mount !== "unanswered") return { mount, packageCaches: packageCaches === true };
-			} catch (error) {
-				if (signal.aborted) throw signal.reason;
-				if (
-					error instanceof CodingGuestRefused &&
-					error.code === "CODING_GUEST_REQUEST_INVALID" &&
-					request.schema === CODING_GUEST_MOUNT_V2
-				) {
-					request = { ...request, schema: "qorpera.coding-guest-mount/v1" };
-					continue;
+		const owned = session.guest === undefined;
+		const guest = session.guest ?? new LxdCodingGuestClient({ machine: session.machine, client: this.#client });
+		try {
+			// Asked in v2, the agent also says whether the machine's package caches are ready; one from before refuses v2 as an
+			// invalid request, having done nothing, and is asked the same in v1, whose answer says nothing of them.
+			let request: CodingGuestRequests["mount"] = {
+				schema: CODING_GUEST_MOUNT_V2,
+				workerId: session.workerId,
+				uid: session.uid,
+				gid: session.uid,
+				view: { environmentId: session.environmentId, viewId: view.viewId, pass: view.pass },
+			};
+			for (;;) {
+				try {
+					const { mount, packageCaches } = await guest.mount(request, deadline);
+					if (mount !== "unanswered") return { mount, packageCaches: packageCaches === true };
+				} catch (error) {
+					if (signal.aborted) throw signal.reason;
+					if (
+						error instanceof CodingGuestRefused &&
+						error.code === "CODING_GUEST_REQUEST_INVALID" &&
+						request.schema === CODING_GUEST_MOUNT_V2
+					) {
+						request = { ...request, schema: "qorpera.coding-guest-mount/v1" };
+						continue;
+					}
+					if (error instanceof CodingGuestRefused && !GUEST_BUSY.has(error.code)) throw error;
+					// A request the client refuses, or an answer from the agent this executor just installed that is not
+					// one: trying again would hide it.
+					if (error instanceof Error && FINAL_GUEST_ERRORS.has(error.message)) throw error;
 				}
-				if (error instanceof CodingGuestRefused && !GUEST_BUSY.has(error.code)) throw error;
-				// A request the client refuses, or an answer from the agent this executor just installed that is not
-				// one: trying again would hide it.
-				if (error instanceof Error && FINAL_GUEST_ERRORS.has(error.message)) throw error;
+				// The same request again, after a busy agent, a failed exec or one that crashed: the agent starts the
+				// program only if it is not running.
+				await this.#pause(until, signal, deadline, "CODING_FOLDER_MOUNT_UNANSWERED");
 			}
-			// The same request again, after a busy agent, a failed exec or one that crashed: the agent starts the
-			// program only if it is not running.
-			await this.#pause(until, signal, deadline, "CODING_FOLDER_MOUNT_UNANSWERED");
+		} finally {
+			if (owned) (guest as LxdCodingGuestClient).close();
 		}
 	}
 
@@ -406,7 +421,13 @@ export class CodingFolderViews {
 			boundary = await this.#folder.boundary(machineId, ids, signal);
 			// A save check the boundary did not wait for to end (a large git pack's, 5j-5 a) goes on in the service: the
 			// views close once each such path is saved or refused, or when the caller gives up.
-			while (ids.length > 0 && boundary.machine === machineId && codingFolderBoundaryChecking(boundary, ids)) {
+			const savedBy = performance.now() + CODING_FOLDER_SAVE_WAIT_MS;
+			while (
+				ids.length > 0 &&
+				boundary.machine === machineId &&
+				(codingFolderBoundaryChecking(boundary, ids) ||
+					(codingFolderBoundarySaving(boundary, ids) && performance.now() < savedBy))
+			) {
 				await delay(this.#retryMs, undefined, { signal });
 				boundary = await this.#folder.boundary(machineId, ids, signal);
 			}

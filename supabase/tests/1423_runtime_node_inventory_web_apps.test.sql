@@ -120,7 +120,7 @@ select pg_temp.fails(
 	'Invalid node inventory policy'
 );
 select pg_temp.fails(
-	$q$select public.qorpera_enroll_runtime_node_inventory(pg_temp.policy('{"project":"qorpera-web-apps","profile":"qorpera-web-apps-egress","network":"qweb0","storagePool":"qorpera-vm","cpuMillis":4000,"memoryBytes":4294967296,"maxContainers":257}'))$q$,
+	$q$select public.qorpera_enroll_runtime_node_inventory(pg_temp.policy('{"project":"qorpera-web-apps","profile":"qorpera-web-apps-egress","network":"qweb0","storagePool":"qorpera-vm","cpuMillis":4000,"memoryBytes":4294967296,"maxContainers":2049}'))$q$,
 	'Invalid node inventory policy'
 );
 select pg_temp.fails(

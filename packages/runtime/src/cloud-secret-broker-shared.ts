@@ -20,6 +20,7 @@ import {
 import { CloudDigitalPostSyncs, logDigitalPostSyncPass } from "./cloud-digital-post-sync.ts";
 import { CloudEventVerifications, logEventVerificationPass } from "./cloud-event-verification.ts";
 import { CloudGeminiKeyVault } from "./cloud-gemini-key-vault.ts";
+import { CloudGitHubAutosyncs, logGitHubAutosyncPass } from "./cloud-github-autosync.ts";
 import { CloudGmailMailboxes, type GmailMailboxClient, logGmailMailboxPass } from "./cloud-gmail-mailbox.ts";
 import type { ModelLoginSignInHelper } from "./cloud-model-login-sign-in.ts";
 import { CloudModelLoginUpkeep } from "./cloud-model-login-upkeep.ts";
@@ -66,6 +67,7 @@ interface Served {
 	readonly upkeep: CloudModelLoginUpkeep;
 	readonly revocations: CloudConnectorTokenRevocations;
 	readonly verifications: CloudEventVerifications;
+	readonly githubAutosyncs: CloudGitHubAutosyncs;
 	readonly bankSyncs: CloudBankSyncs | undefined;
 	readonly digitalPostSyncs: CloudDigitalPostSyncs | undefined;
 	readonly gmailMailboxes: CloudGmailMailboxes | undefined;
@@ -100,6 +102,7 @@ type SharedVaultPrincipal = Pick<
 	PostgresCloudSecretBrokerPrincipal,
 	"companies" | "register" | "authority" | "eventVerificationsDue" | "bankSyncsDue" | "digitalPostSyncsDue"
 > &
+	Partial<Pick<PostgresCloudSecretBrokerPrincipal, "githubAutosyncDue">> &
 	Partial<Pick<PostgresCloudSecretBrokerPrincipal, "googleMailboxesDue">> &
 	Partial<AccountModelLoginAuthority> &
 	Partial<ClaudeLoginRenewalAuthority>;
@@ -175,6 +178,7 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 	readonly #upkeepEveryMs: number;
 	readonly #revokeEveryMs: number;
 	readonly #verifyEveryMs: number;
+	readonly #githubEveryMs: number;
 	readonly #bankEveryMs: number;
 	readonly #digitalPostEveryMs: number;
 	readonly #gmailEveryMs: number;
@@ -219,6 +223,7 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 		upkeepEveryMs?: number;
 		revokeEveryMs?: number;
 		verifyEveryMs?: number;
+		githubEveryMs?: number;
 		bankEveryMs?: number;
 		digitalPostEveryMs?: number;
 		gmailEveryMs?: number;
@@ -242,6 +247,7 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 		this.#upkeepEveryMs = options.upkeepEveryMs ?? 5 * 60_000;
 		this.#revokeEveryMs = options.revokeEveryMs ?? 60_000;
 		this.#verifyEveryMs = options.verifyEveryMs ?? 5000;
+		this.#githubEveryMs = options.githubEveryMs ?? 5000;
 		this.#bankEveryMs = options.bankEveryMs ?? 60_000;
 		this.#digitalPostEveryMs = options.digitalPostEveryMs ?? 60_000;
 		this.#gmailEveryMs = options.gmailEveryMs ?? 60_000;
@@ -479,6 +485,7 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 			}),
 			revocations: new CloudConnectorTokenRevocations({ authority, keyring: this.#keyring, revoker: this.#revoker }),
 			verifications: new CloudEventVerifications({ authority, keyring: this.#keyring }),
+			githubAutosyncs: new CloudGitHubAutosyncs({ authority, keyring: this.#keyring }),
 			bankSyncs: this.#bank
 				? new CloudBankSyncs({ authority, keyring: this.#keyring, bank: this.#bank })
 				: undefined,
@@ -565,6 +572,27 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 			await this.#forEachBounded([...new Set(answer.companyIds.map(company))], async (companyId) => {
 				const served = this.#served.get(companyId);
 				if (served) await logEventVerificationPass(served.verifications, signal);
+			});
+		});
+	}
+
+	syncGitHubHooks(): Promise<void> {
+		return withAbortScope(this.#closing.signal, async (signal) => {
+			const due = this.#principal.githubAutosyncDue;
+			if (this.#closed || !due) return;
+			const answer = parseRecord(
+				await withAbortScopes([signal], (dueSignal) => due.call(this.#principal, dueSignal), DEADLINE_MS),
+				"Shared vault GitHub auto-sync",
+			);
+			if (
+				answer.schema !== "qorpera.broker-principal-github-autosync/v1" ||
+				!Array.isArray(answer.companyIds) ||
+				answer.companyIds.length > 1000
+			)
+				throw new Error("Shared vault GitHub auto-sync is invalid");
+			await this.#forEachBounded([...new Set(answer.companyIds.map(company))], async (companyId) => {
+				const served = this.#served.get(companyId);
+				if (served) await logGitHubAutosyncPass(served.githubAutosyncs, signal);
 			});
 		});
 	}
@@ -683,6 +711,12 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 			this.#verifyEveryMs,
 			2000 + Math.floor(Math.random() * this.#verifyEveryMs),
 		);
+		if (this.#principal.githubAutosyncDue)
+			this.#loop(
+				() => this.syncGitHubHooks(),
+				this.#githubEveryMs,
+				3000 + Math.floor(Math.random() * this.#githubEveryMs),
+			);
 		if (this.#bank)
 			this.#loop(() => this.syncBanks(), this.#bankEveryMs, 20_000 + Math.floor(Math.random() * this.#bankEveryMs));
 		if (this.#digitalPost)

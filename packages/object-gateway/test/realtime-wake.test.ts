@@ -4,7 +4,7 @@ import { createServer as createHttpServer, type IncomingMessage } from "node:htt
 import { type AddressInfo, connect, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { NasObjects } from "../src/folder-service/objects.ts";
 import { encodeJson, type Frame, FrameReader, Kind } from "../src/folder-service/protocol.ts";
 import { createFolderServer } from "../src/folder-service/server.ts";
@@ -58,13 +58,18 @@ interface FakeRealtimeServer {
 	readonly url: string;
 	readonly received: Record<string, unknown>[];
 	readonly sockets: Set<Socket>;
+	readonly connectionCount: () => number;
 	broadcast(topic: string, event: string, payload: Record<string, unknown>): void;
+	sendRaw(frame: Record<string, unknown>): void;
 	dropAll(): void;
 }
 
-async function startFakeRealtimeServer(): Promise<FakeRealtimeServer> {
+async function startFakeRealtimeServer(options?: {
+	readonly onJoin?: (parsed: Record<string, unknown>, socket: Socket) => boolean;
+}): Promise<FakeRealtimeServer> {
 	const received: Record<string, unknown>[] = [];
 	const sockets = new Set<Socket>();
+	let connections = 0;
 	const server = createHttpServer();
 	server.on("upgrade", (req: IncomingMessage, socket: Socket) => {
 		const key = req.headers["sec-websocket-key"];
@@ -76,6 +81,7 @@ async function startFakeRealtimeServer(): Promise<FakeRealtimeServer> {
 		socket.write(
 			`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
 		);
+		connections += 1;
 		sockets.add(socket);
 		const frameState = { buffer: Buffer.alloc(0) };
 		socket.on("data", (chunk: Buffer) => {
@@ -83,16 +89,19 @@ async function startFakeRealtimeServer(): Promise<FakeRealtimeServer> {
 				const parsed = JSON.parse(text) as Record<string, unknown>;
 				received.push(parsed);
 				if (parsed.event === "phx_join") {
-					socket.write(
-						encodeServerTextFrame(
-							JSON.stringify({
-								topic: parsed.topic,
-								event: "phx_reply",
-								ref: parsed.ref,
-								payload: { status: "ok", response: {} },
-							}),
-						),
-					);
+					const shouldReply = options?.onJoin ? options.onJoin(parsed, socket) : true;
+					if (shouldReply) {
+						socket.write(
+							encodeServerTextFrame(
+								JSON.stringify({
+									topic: parsed.topic,
+									event: "phx_reply",
+									ref: parsed.ref,
+									payload: { status: "ok", response: {} },
+								}),
+							),
+						);
+					}
 				} else if (parsed.event === "heartbeat") {
 					socket.write(
 						encodeServerTextFrame(
@@ -122,6 +131,7 @@ async function startFakeRealtimeServer(): Promise<FakeRealtimeServer> {
 		url: `http://127.0.0.1:${port}`,
 		received,
 		sockets,
+		connectionCount: () => connections,
 		broadcast(topic, event, payload) {
 			const frame = encodeServerTextFrame(
 				JSON.stringify({
@@ -131,6 +141,10 @@ async function startFakeRealtimeServer(): Promise<FakeRealtimeServer> {
 				}),
 			);
 			for (const socket of sockets) socket.write(frame);
+		},
+		sendRaw(frame) {
+			const encoded = encodeServerTextFrame(JSON.stringify(frame));
+			for (const socket of sockets) socket.write(encoded);
 		},
 		dropAll() {
 			for (const socket of sockets) socket.destroy();
@@ -404,5 +418,116 @@ describe("RealtimeTopicSubscriber and RealtimeFolderHints", () => {
 		hungSubscriber.close();
 		await waitFor(() => hungClosed);
 		expect(Date.now() - closedAt).toBeLessThan(1_000);
+	});
+
+	it("isolates per-topic phx_error recovery without dropping sibling topics or the socket", async () => {
+		const realtime = await startFakeRealtimeServer();
+		const subscriber = new RealtimeTopicSubscriber({
+			supabaseUrl: realtime.url,
+			apiKey: "anon-key",
+			reconnectInitialMs: 25,
+			reconnectMaximumMs: 100,
+			random: () => 0.5,
+		});
+		cleanup.push(() => subscriber.close());
+
+		const eventsA: (RealtimeBroadcastEvent | null)[] = [];
+		const eventsB: (RealtimeBroadcastEvent | null)[] = [];
+		subscriber.subscribe("topic-a", (event) => eventsA.push(event));
+		subscriber.subscribe("topic-b", (event) => eventsB.push(event));
+
+		await waitFor(() => eventsA.length === 1 && eventsB.length === 1);
+		expect(realtime.connectionCount()).toBe(1);
+
+		realtime.sendRaw({ topic: "realtime:topic-a", event: "phx_error", payload: {} });
+		await waitFor(() => eventsA.length === 3);
+
+		expect(eventsA).toEqual([null, null, null]);
+		expect(eventsB).toEqual([null]);
+		expect(realtime.connectionCount()).toBe(1);
+
+		realtime.broadcast("topic-b", "folder", { seq: 7 });
+		await waitFor(() => eventsB.length === 2);
+		expect(eventsB[1]).toEqual({ topic: "topic-b", event: "folder", payload: { seq: 7 } });
+	});
+
+	it("retries topic join after joinTimeoutMs when phx_reply is dropped", async () => {
+		let topicAJoins = 0;
+		const realtime = await startFakeRealtimeServer({
+			onJoin(parsed) {
+				if (parsed.topic === "realtime:topic-a") {
+					topicAJoins += 1;
+					return topicAJoins >= 2;
+				}
+				return true;
+			},
+		});
+		const subscriber = new RealtimeTopicSubscriber({
+			supabaseUrl: realtime.url,
+			apiKey: "anon-key",
+			joinTimeoutMs: 40,
+			reconnectInitialMs: 20,
+			reconnectMaximumMs: 80,
+			random: () => 0.5,
+		});
+		cleanup.push(() => subscriber.close());
+
+		const eventsA: (RealtimeBroadcastEvent | null)[] = [];
+		subscriber.subscribe("topic-a", (event) => eventsA.push(event));
+
+		await waitFor(() => eventsA.length === 1 && topicAJoins >= 2);
+		expect(eventsA).toEqual([null]);
+		expect(realtime.connectionCount()).toBe(1);
+	});
+
+	it("applies bounded random jitter to consecutive reconnect backoff delays", async () => {
+		const server = createHttpServer();
+		server.on("upgrade", (_req, socket) => {
+			socket.destroy();
+		});
+		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+		const port = (server.address() as AddressInfo).port;
+		cleanup.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+
+		const delays: number[] = [];
+		const originalSetTimeout = globalThis.setTimeout;
+		const timeoutSpy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+			fn: (...args: unknown[]) => void,
+			ms?: number,
+			...args: unknown[]
+		) => {
+			if (typeof ms === "number" && ms >= 50 && ms <= 500) delays.push(ms);
+			return originalSetTimeout(fn, 10, ...args);
+		}) as typeof setTimeout);
+		cleanup.push(() => timeoutSpy.mockRestore());
+
+		const minSubscriber = new RealtimeTopicSubscriber({
+			supabaseUrl: `http://127.0.0.1:${port}`,
+			apiKey: "anon-key",
+			reconnectInitialMs: 100,
+			reconnectMaximumMs: 400,
+			random: () => 0,
+		});
+		cleanup.push(() => minSubscriber.close());
+		minSubscriber.subscribe("jitter-min", () => undefined);
+		await waitFor(() => delays.length >= 2);
+		minSubscriber.close();
+
+		const minDelays = delays.splice(0);
+		expect(minDelays.slice(0, 2)).toEqual([75, 150]);
+
+		const maxSubscriber = new RealtimeTopicSubscriber({
+			supabaseUrl: `http://127.0.0.1:${port}`,
+			apiKey: "anon-key",
+			reconnectInitialMs: 100,
+			reconnectMaximumMs: 400,
+			random: () => 1,
+		});
+		cleanup.push(() => maxSubscriber.close());
+		maxSubscriber.subscribe("jitter-max", () => undefined);
+		await waitFor(() => delays.length >= 2);
+		maxSubscriber.close();
+
+		expect(delays.slice(0, 2)).toEqual([125, 250]);
 	});
 });

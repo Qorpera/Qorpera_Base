@@ -20,6 +20,7 @@ import { constants as osConstants, totalmem } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import type { Readable, Writable } from "node:stream";
+import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import {
@@ -69,7 +70,6 @@ const SUBID_COUNT = 65536;
 const SUBID_LIMIT = 4294967295;
 const NETWORKS = 16384;
 const FOLDER_POLLS = 100;
-const POLL_MS = 200;
 const OUTPUT_POLL_BACKOFF_MS = [15, 30, 60, 150] as const;
 const OUTPUT_SYSTEMCTL_RECHECK_MS = 1000;
 const OUTPUT_NOISE_BACKOFF_MS = 10;
@@ -126,6 +126,7 @@ export interface CodingGuestAgentPorts {
 	resolvConf?: string;
 	dataCommand?: string;
 	agent?: string;
+	relayBinary?: string;
 	system?: (executable: string, args: readonly string[]) => Promise<string>;
 	bootId?: () => Promise<string>;
 	uptimeMs?: () => Promise<number>;
@@ -145,7 +146,7 @@ export interface CodingGuestAgentPorts {
 	netnsExists?: (namespace: string) => Promise<boolean>;
 	totalMemoryBytes?: () => Promise<number>;
 }
-type Agent = Required<CodingGuestAgentPorts>;
+type Agent = Required<CodingGuestAgentPorts> & { explicitRelayBinary: boolean };
 
 function settle(ports: CodingGuestAgentPorts): Agent {
 	return {
@@ -169,6 +170,8 @@ function settle(ports: CodingGuestAgentPorts): Agent {
 		resolvConf: ports.resolvConf ?? "/run/systemd/resolve/resolv.conf",
 		dataCommand: ports.dataCommand ?? "/usr/local/bin/data",
 		agent: ports.agent ?? CODING_GUEST.agent,
+		relayBinary: ports.relayBinary ?? CODING_GUEST.relayBinary,
+		explicitRelayBinary: ports.relayBinary !== undefined,
 		system: ports.system ?? system,
 		bootId: ports.bootId ?? currentBoot,
 		uptimeMs:
@@ -362,6 +365,7 @@ function commandPlaces(at: Agent, session: Places, commandId: string) {
 	const directory = join(session.commands, command);
 	return {
 		command,
+		slice: session.slice,
 		directory,
 		intent: join(directory, "intent.json"),
 		cancel: join(directory, "cancel.json"),
@@ -1331,7 +1335,8 @@ async function showView(
 		if (now.active === "failed" && now.result === "exit-code" && now.mainCode === "1" && now.mainStatus === "3")
 			return { mount: "closed", restarted };
 		if (poll >= FOLDER_POLLS) return { mount: "unanswered", restarted };
-		await at.sleep(POLL_MS);
+		const delayMs = poll === 1 ? 10 : poll === 2 ? 25 : poll <= 4 ? 50 : 100;
+		await at.sleep(delayMs);
 	}
 }
 async function writeUnitIfChanged(path: string, text: string): Promise<boolean> {
@@ -1618,6 +1623,17 @@ async function ringEnd(output: string): Promise<number> {
 	return last ? last.start + last.size : 0;
 }
 
+async function cgroupHasLiveProcess(at: Agent, command: CommandPlaces): Promise<boolean> {
+	for (const group of [
+		join(at.cgroupRoot, "qorpera.slice/qorpera-coding.slice", command.slice, command.unit, "cgroup.procs"),
+		join(at.cgroupRoot, "qorpera-coding.slice", command.slice, command.unit, "cgroup.procs"),
+	]) {
+		const procs = await missing(() => readFile(group, "utf8")).catch(() => undefined);
+		if (procs !== undefined && /^[1-9][0-9]*$/m.test(procs)) return true;
+	}
+	return false;
+}
+
 interface ObserveHints {
 	readonly bootId?: string;
 	readonly unit?: UnitState;
@@ -1639,6 +1655,9 @@ async function observe(
 	if (!intent) throw new Error("CODING_GUEST_COMMAND_UNKNOWN");
 	const bootId = hints?.bootId ?? (await at.bootId());
 	const sameBoot = intent.bootId === bootId;
+	if (sameBoot && (await cgroupHasLiveProcess(at, command))) {
+		return { commandId, state: "running", exit: null, end: hints?.ringEndBytes ?? (await ringEnd(command.output)) };
+	}
 	const starting = sameBoot && (await young(at, command.input));
 	const unit = sameBoot ? (hints?.unit ?? (await unitState(at, command.unit))) : undefined;
 	let state: CodingGuestCommandState;
@@ -1671,7 +1690,37 @@ async function young(at: Agent, path: string): Promise<boolean> {
 	return stat !== undefined && at.nowMs() - stat.mtimeMs < INPUT_GRACE_MS;
 }
 
-function runArgs(at: Agent, session: Places, command: CommandPlaces, request: CodingGuestRunRequest, resolv: boolean) {
+async function relayCommand(at: Agent, session: Places, command: CommandPlaces): Promise<readonly string[]> {
+	if (
+		at.explicitRelayBinary ||
+		(at.stateRoot === CODING_GUEST.state &&
+			at.ring.segmentBytes === CODING_GUEST.segmentBytes &&
+			at.ring.segments === CODING_GUEST.segments)
+	) {
+		const stat = await missing(() => lstat(at.relayBinary));
+		if (stat?.isFile() && (stat.mode & 0o111) !== 0) return [at.relayBinary, session.worker, command.command];
+	}
+	return [
+		"/usr/bin/env",
+		"-i",
+		"PATH=/usr/bin:/bin",
+		"LANG=C.UTF-8",
+		CODING_GUEST.node,
+		at.agent,
+		"relay",
+		session.worker,
+		command.command,
+	];
+}
+
+function runArgs(
+	at: Agent,
+	session: Places,
+	command: CommandPlaces,
+	request: CodingGuestRunRequest,
+	resolv: boolean,
+	relayExec: readonly string[],
+) {
 	const properties = [
 		"Type=exec",
 		"ExitType=cgroup",
@@ -1696,15 +1745,7 @@ function runArgs(at: Agent, session: Places, command: CommandPlaces, request: Co
 		`--uid=${request.uid}`,
 		`--gid=${request.gid}`,
 		...properties.flatMap((property) => ["--property", property]),
-		"/usr/bin/env",
-		"-i",
-		"PATH=/usr/bin:/bin",
-		"LANG=C.UTF-8",
-		CODING_GUEST.node,
-		at.agent,
-		"relay",
-		session.worker,
-		command.command,
+		...relayExec,
 	];
 }
 async function pruneEnded(at: Agent, session: Places): Promise<void> {
@@ -1795,7 +1836,8 @@ export async function runCodingGuestCommand(
 				const bootId = await at.bootId();
 				await retain(command.intent, { schema: INTENT_SCHEMA, commandId: request.commandId, digest, bootId });
 				await writeText(command.active, "", 0o600);
-				await at.system(TOOLS.systemdRun, runArgs(at, session, command, request, await exists(at.resolvConf)));
+				const [resolv, relayExec] = await Promise.all([exists(at.resolvConf), relayCommand(at, session, command)]);
+				await at.system(TOOLS.systemdRun, runArgs(at, session, command, request, resolv, relayExec));
 			} finally {
 				await rm(command.input, { force: true });
 			}
@@ -2037,10 +2079,14 @@ async function readProcIoBySession(
 			if (!matched) continue;
 			const argv = (await kernel(join(at.procRoot, pid, "cmdline"))).replace(/\0$/, "").split("\0");
 			if (
-				argv.at(-4) === at.agent &&
-				argv.at(-3) === "relay" &&
-				argv.at(-2) === matched.worker &&
-				COMPACT.test(argv.at(-1) ?? "")
+				(argv.at(-4) === at.agent &&
+					argv.at(-3) === "relay" &&
+					argv.at(-2) === matched.worker &&
+					COMPACT.test(argv.at(-1) ?? "")) ||
+				(argv.length === 3 &&
+					argv[0] === at.relayBinary &&
+					argv[1] === matched.worker &&
+					COMPACT.test(argv[2] ?? ""))
 			)
 				continue;
 			const pidIo = idleRuleProcessIoBytes(await kernel(join(at.procRoot, pid, "io")));
@@ -2486,6 +2532,127 @@ async function readRequest<V extends CodingGuestVerb>(
 	}
 }
 
+export const CODING_GUEST_DAEMON_SCHEMA = "qorpera.coding-guest-daemon/v1";
+
+async function dispatchCodingGuestVerb(
+	verb: CodingGuestVerb,
+	rawRequest: unknown,
+	ports: CodingGuestAgentPorts,
+): Promise<{ line: unknown; bytes: Buffer }> {
+	let parsed: CodingGuestRequests[CodingGuestVerb];
+	try {
+		parsed = parseCodingGuestRequest(verb, rawRequest);
+	} catch {
+		throw new Error("CODING_GUEST_REQUEST_INVALID");
+	}
+	if (verb === "mount")
+		return { line: await mountCodingGuestSession(parsed as CodingGuestMountRequest, ports), bytes: Buffer.alloc(0) };
+	if (verb === "run")
+		return { line: await runCodingGuestCommand(parsed as CodingGuestRunRequest, ports), bytes: Buffer.alloc(0) };
+	if (verb === "output") {
+		const { answer, bytes } = await readCodingGuestOutput(parsed as CodingGuestOutputRequest, ports);
+		return { line: answer, bytes };
+	}
+	if (verb === "cancel")
+		return {
+			line: await cancelCodingGuestCommand(parsed as CodingGuestCancelRequest, ports),
+			bytes: Buffer.alloc(0),
+		};
+	if (verb === "quiesce")
+		return {
+			line: await quiesceCodingGuestSession(parsed as CodingGuestSessionRequest, ports),
+			bytes: Buffer.alloc(0),
+		};
+	if (verb === "stop-session")
+		return { line: await stopCodingGuestSession(parsed as CodingGuestSessionRequest, ports), bytes: Buffer.alloc(0) };
+	if (verb === "status-all")
+		return {
+			line: await readCodingGuestStatusAll(parsed as CodingGuestStatusAllRequest, ports),
+			bytes: Buffer.alloc(0),
+		};
+	return { line: await readCodingGuestStatus(parsed as CodingGuestSessionRequest, ports), bytes: Buffer.alloc(0) };
+}
+
+export async function runCodingGuestDaemon(
+	input: Readable,
+	output: Writable,
+	ports: CodingGuestAgentPorts = {},
+): Promise<number> {
+	requireRoot(settle(ports));
+	const writeFrame = (frame: Record<string, unknown>) => {
+		if (!output.destroyed && !output.writableEnded) output.write(`${JSON.stringify(frame)}\n`);
+	};
+	writeFrame({ schema: CODING_GUEST_DAEMON_SCHEMA, type: "ready" });
+	const decoder = new StringDecoder("utf8");
+	let buffer = "";
+	const inflight = new Set<Promise<void>>();
+	await new Promise<void>((done) => {
+		let finished = false;
+		const handleLine = (line: string) => {
+			let parsed: Record<string, unknown>;
+			try {
+				parsed = JSON.parse(line) as Record<string, unknown>;
+			} catch {
+				return;
+			}
+			const id = typeof parsed.id === "string" ? parsed.id : "";
+			const verb = typeof parsed.verb === "string" ? parsed.verb : "";
+			if (!id || !verb) return;
+			const work = (async () => {
+				try {
+					if (verb === "ping") {
+						writeFrame({ schema: CODING_GUEST_DAEMON_SCHEMA, type: "reply", id, line: { ok: true } });
+						return;
+					}
+					if (!CODING_GUEST_VERBS.includes(verb as CodingGuestVerb))
+						throw new Error("CODING_GUEST_ARGUMENTS_INVALID");
+					const res = await dispatchCodingGuestVerb(verb as CodingGuestVerb, parsed.request, ports);
+					writeFrame({
+						schema: CODING_GUEST_DAEMON_SCHEMA,
+						type: "reply",
+						id,
+						line: res.line,
+						...(res.bytes.byteLength > 0 ? { bytesBase64: res.bytes.toString("base64") } : {}),
+					});
+				} catch (error) {
+					writeFrame({
+						schema: CODING_GUEST_DAEMON_SCHEMA,
+						type: "reply",
+						id,
+						line: { schema: "qorpera.coding-guest-refusal/v1", code: codingErrorCode(error) },
+					});
+				}
+			})();
+			inflight.add(work);
+			work.finally(() => inflight.delete(work));
+		};
+		input.on("data", (chunk: Buffer | string) => {
+			buffer += typeof chunk === "string" ? chunk : decoder.write(chunk);
+			let nl = buffer.indexOf("\n");
+			while (nl >= 0) {
+				const line = buffer.slice(0, nl).trim();
+				buffer = buffer.slice(nl + 1);
+				if (line) handleLine(line);
+				nl = buffer.indexOf("\n");
+			}
+			if (Buffer.byteLength(buffer) > 1048576) buffer = "";
+		});
+		const finish = () => {
+			if (finished) return;
+			finished = true;
+			buffer += decoder.end();
+			if (buffer.trim()) {
+				handleLine(buffer.trim());
+				buffer = "";
+			}
+			Promise.allSettled([...inflight]).then(() => done());
+		};
+		input.once("end", finish);
+		input.once("close", finish);
+	});
+	return 0;
+}
+
 export async function runCodingGuestAgent(
 	argv: readonly string[],
 	input: Readable,
@@ -2493,6 +2660,7 @@ export async function runCodingGuestAgent(
 	ports: CodingGuestAgentPorts = {},
 ): Promise<number> {
 	const [verb, ...rest] = argv;
+	if (verb === "daemon" && rest.length === 0) return runCodingGuestDaemon(input, output, ports);
 	if (verb === "relay") return relayCodingGuestCommand(rest, input, ports);
 	if (verb === "sweep-caches") return sweepCodingGuestCaches(rest, ports);
 	let line: unknown;

@@ -28,8 +28,8 @@ for name in VM PROJECT; do
 	[[ ${!name} =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$ ]] || { echo "EXEC_${name} is not an LXD name." >&2; exit 1; }
 done
 FRESH="${EXEC_FRESH:-}"
-if [[ ! ${SLOTS} =~ ^[1-9][0-9]?$ ]] || ((SLOTS > 64)); then
-	echo "EXEC_SLOTS must be 1-64." >&2
+if [[ ! ${SLOTS} =~ ^[1-9][0-9]{0,2}$ ]] || ((SLOTS > 128)); then
+	echo "EXEC_SLOTS must be 1-128." >&2
 	exit 1
 fi
 for name in EXEC_CLEAR_PARKED EXEC_START_ORCHESTRATOR; do

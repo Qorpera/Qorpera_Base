@@ -272,7 +272,7 @@ async function settle(): Promise<void> {
 }
 
 describe("SurfaceStudioView", () => {
-	it("composes toggled folder_patch ChangeUnits live over Brand palette, typography, and voice docs", async () => {
+	it("composes the open session's folder_patch ChangeUnits live over Brand palette, typography, and voice docs", async () => {
 		const brand = brandSummary();
 		const c1 = change(CHANGES[0], 1, "staged", {
 			surfaceId: BRAND_ID,
@@ -306,6 +306,7 @@ describe("SurfaceStudioView", () => {
 			},
 			{ op: "write_text", path: "brand/voice.md", content: "Warm, quiet, Danish craft.\n" },
 		]);
+		store.openDrawer(BRAND_ID, SESSION);
 
 		const view = new SurfaceStudioView({
 			store,
@@ -333,10 +334,16 @@ describe("SurfaceStudioView", () => {
 			"Warm, quiet, Danish craft.",
 		);
 
-		await store.toggleChange(BRAND_ID, CHANGES[0]);
+		store.closeDrawer();
 		view.update();
 		expect(view.el.querySelector('[data-token="colors.accent"] code')?.textContent).toBe("#d76f45");
 		expect(view.el.querySelector('[data-token="colors.accent"]')?.classList.contains("is-changed")).toBe(false);
+		expect(view.el.querySelector('[data-token="typography.display"] code')?.textContent).toBe("Georgia");
+		expect(view.el.querySelector('[data-file="brand/voice.md"]')?.textContent).toContain("Calm and direct.");
+
+		store.openDrawer(BRAND_ID, SESSION);
+		view.update();
+		expect(view.el.querySelector('[data-token="colors.accent"] code')?.textContent).toBe("#c9643b");
 		expect(view.el.querySelector('[data-file="brand/voice.md"]')?.textContent).toContain(
 			"Warm, quiet, Danish craft.",
 		);
@@ -387,6 +394,7 @@ describe("SurfaceStudioView", () => {
 		store.setStudioPatch(CHANGES[1], [
 			{ op: "merge_json", path: "brand/tokens.json", patch: { colors: { accent: "#1f5e5b" } } },
 		]);
+		store.openDrawer(BRAND_ID, SESSION);
 
 		const view = new SurfaceStudioView({
 			store,
@@ -620,6 +628,7 @@ describe("SurfaceStudioView", () => {
 			{ op: "write_text", path: "index.html", content: htmlDoc },
 			{ op: "write_text", path: "logo.svg", content: logoSvg },
 		]);
+		store.openDrawer(IDENTITY_ID, SESSION);
 
 		const view = new SurfaceStudioView({
 			store,
@@ -891,6 +900,7 @@ describe("SurfaceStudioView", () => {
 			{ op: "write_text", path: "config.yaml", content: "theme: evening\n" },
 			{ op: "write_text", path: "broken.json", content: "{not valid json" },
 		]);
+		store.openDrawer(IDENTITY_ID, SESSION);
 
 		const view = new SurfaceStudioView({
 			store,
@@ -996,6 +1006,7 @@ describe("SurfaceStudioView", () => {
 		await store.load();
 		await store.openSurface("brand");
 		await Promise.resolve();
+		store.openDrawer(BRAND_ID, SESSION);
 
 		const view = new SurfaceStudioView({
 			store,
@@ -1903,6 +1914,7 @@ describe("SurfaceReportView", () => {
 		store.setStudioPatch(CHANGES[0], [
 			{ op: "merge_json", path: "brand/q3.report.json", patch: { headline: "Q3, sharper" } },
 		]);
+		store.openDrawer(BRAND_ID, SESSION);
 
 		const view = new SurfaceReportView({
 			store,
@@ -1914,7 +1926,7 @@ describe("SurfaceReportView", () => {
 		expect(view.el.querySelector(".studio-badge")).toBeNull();
 		expect(view.el.textContent).toContain("Q3, sharper");
 
-		await store.toggleChange(BRAND_ID, CHANGES[0]);
+		store.closeDrawer();
 		view.update();
 		expect(view.el.textContent).not.toContain("Q3, sharper");
 		expect(view.el.textContent).toContain("Q3");
@@ -1985,7 +1997,7 @@ describe("SurfaceReportView", () => {
 		store.dispose();
 	});
 
-	it("silently reconciles a C1 -> C2 + C3 chain and standalone toggled C2 in Studio without exposing dependency jargon", async () => {
+	it("silently reconciles a C1 -> C2 + C3 chain in the open session and a lone change built on C1 in another, without exposing dependency jargon", async () => {
 		const identity = summary({
 			id: BRAND_ID,
 			slug: "identity",
@@ -2009,18 +2021,16 @@ describe("SurfaceReportView", () => {
 			baseFiles: { "identity/tokens.json": baseTokens },
 			patchManifest: [{ op: "write_text", path: "identity/tokens.json", content: afterC1 }],
 		});
-		const c2 = change(CHANGES[1], 1, "staged", {
+		const c2 = change(CHANGES[1], 2, "staged", {
 			surfaceId: BRAND_ID,
-			sessionId: "22222222-2222-4222-8222-222222222202",
 			kind: "folder_patch",
 			title: "Launch Promo",
 			previewBaseChangeIds: [CHANGES[0]],
 			affectedPaths: ["identity/voice.md"],
 			patchManifest: [{ op: "write_text", path: "identity/voice.md", content: "# Electric Blue Launch\n" }],
 		});
-		const c3 = change(CHANGES[2], 1, "staged", {
+		const c3 = change(CHANGES[2], 3, "staged", {
 			surfaceId: BRAND_ID,
-			sessionId: "22222222-2222-4222-8222-222222222203",
 			kind: "folder_patch",
 			title: "Sunset Orange",
 			affectedPaths: ["identity/tokens.json"],
@@ -2033,17 +2043,19 @@ describe("SurfaceReportView", () => {
 				},
 			],
 		});
-		const s1 = session(["staged"], { surfaceId: BRAND_ID, changes: [c1] });
-		const s2 = session(["staged"], {
-			id: "22222222-2222-4222-8222-222222222202",
+		const loneSessionId = "22222222-2222-4222-8222-222222222202";
+		const loneChangeId = "44444444-4444-4444-8444-444444444444";
+		const lone = change(loneChangeId, 1, "staged", {
 			surfaceId: BRAND_ID,
-			changes: [c2],
+			sessionId: loneSessionId,
+			kind: "folder_patch",
+			title: "Launch Teaser",
+			previewBaseChangeIds: [CHANGES[0]],
+			affectedPaths: ["identity/voice.md"],
+			patchManifest: [{ op: "write_text", path: "identity/voice.md", content: "# Electric Blue Teaser\n" }],
 		});
-		const s3 = session(["staged"], {
-			id: "22222222-2222-4222-8222-222222222203",
-			surfaceId: BRAND_ID,
-			changes: [c3],
-		});
+		const chain = session(["staged", "staged", "staged"], { surfaceId: BRAND_ID, changes: [c1, c2, c3] });
+		const loneSession = session(["staged"], { id: loneSessionId, surfaceId: BRAND_ID, changes: [lone] });
 
 		const ensureSurfaceReconciliation = vi.fn(
 			async (surfaceId: string, changeIds: readonly string[], conflictPaths: readonly string[]) => ({
@@ -2085,7 +2097,9 @@ describe("SurfaceReportView", () => {
 		];
 		const client = fakeClient({
 			listSurfaces: vi.fn(async () => [summary(), identity]),
-			getSurfaceWorkspace: vi.fn(async () => workspace([s1, s2, s3], { surface: identity, reconciliations })),
+			getSurfaceWorkspace: vi.fn(async () =>
+				workspace([chain, loneSession], { surface: identity, reconciliations }),
+			),
 			setPreviewSelection: vi.fn(async () => workspace([], { surface: identity }).previewState),
 			ensureSurfaceReconciliation,
 		});
@@ -2095,6 +2109,8 @@ describe("SurfaceReportView", () => {
 		store.setStudioPatch(CHANGES[0], c1.patchManifest!);
 		store.setStudioPatch(CHANGES[1], c2.patchManifest!);
 		store.setStudioPatch(CHANGES[2], c3.patchManifest!);
+		store.setStudioPatch(loneChangeId, lone.patchManifest!);
+		store.openDrawer(BRAND_ID, SESSION);
 
 		const view = new SurfaceStudioView({
 			store,
@@ -2148,11 +2164,10 @@ describe("SurfaceReportView", () => {
 		view.el.querySelector<HTMLButtonElement>('[data-act="studio-tab"][data-tab="voice"]')!.click();
 		expect(view.el.textContent).toContain("Sunset Orange Launch");
 
-		await store.toggleChange(BRAND_ID, CHANGES[0]);
-		await store.toggleChange(BRAND_ID, CHANGES[2]);
+		store.openDrawer(BRAND_ID, loneSessionId);
 		view.update();
 		await Promise.resolve();
-		expect(ensureSurfaceReconciliation).toHaveBeenCalledWith(BRAND_ID, [CHANGES[1]], ["voice.md"], false);
+		expect(ensureSurfaceReconciliation).toHaveBeenCalledWith(BRAND_ID, [loneChangeId], ["voice.md"], false);
 		expect(view.el.querySelector(".studio-updating-pill")?.textContent).toContain("Updating preview");
 
 		view.dispose();
@@ -2228,7 +2243,7 @@ describe("SurfaceReportView", () => {
 		await store.openSurface("identity");
 		store.setStudioPatch(CHANGES[0], c1.patchManifest!);
 		store.setStudioPatch(CHANGES[1], c2.patchManifest!);
-		await store.toggleChange(BRAND_ID, CHANGES[0]);
+		store.openDrawer(BRAND_ID, "22222222-2222-4222-8222-222222222292");
 
 		const view = new SurfaceStudioView({
 			store,
@@ -2319,6 +2334,7 @@ describe("SurfaceReportView", () => {
 		await store.load();
 		await store.openSurface(reportSurface.slug);
 		await Promise.resolve();
+		store.openDrawer(reportSurface.id, SESSION);
 		store.selectReport("q3-report");
 
 		const view = new SurfaceReportView({

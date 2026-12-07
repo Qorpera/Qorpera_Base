@@ -17,7 +17,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { Readable, Writable } from "node:stream";
+import { PassThrough, Readable, Writable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import {
 	CODING_CHECK_CACHES,
@@ -31,9 +31,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	ageAndTrimCodingPackageCaches,
 	ageCodingPackageTrees,
+	CODING_GUEST_DAEMON_SCHEMA,
 	type CodingGuestAgentPorts,
 	codingPackageCachesTmpfiles,
 	runCodingGuestAgent,
+	runCodingGuestDaemon,
 	trimCodingCheckCaches,
 	trimCodingPackageCaches,
 } from "../src/cloud-coding-guest-agent.ts";
@@ -808,7 +810,7 @@ describe("mounting a session", () => {
 		silent.state.folder = "silent";
 		expect((await call(silent, "mount", mountRequest(randomUUID()))).line.mount).toBe("unanswered");
 		expect(silent.calls.filter((entry) => entry[1] === "show")).toHaveLength(102);
-		expect(silent.sleeps).toEqual(Array.from({ length: 99 }, () => 200));
+		expect(silent.sleeps).toEqual([10, 25, 50, 50, ...Array.from({ length: 95 }, () => 100)]);
 		expect(silent.calls.some(([tool]) => tool === "loginctl")).toBe(false);
 	});
 	it("takes the program's mount as either type it lists as, and only from its own source", async () => {
@@ -1176,6 +1178,7 @@ describe("the machine's package caches (own code storage, step 6)", () => {
 				{ folder: "bun", variables: ["BUN_INSTALL_CACHE_DIR"], settings: {}, trees: ["*"] },
 				{ folder: "turbo", variables: ["TURBO_CACHE_DIR"], settings: {}, trees: [] },
 				{ folder: "sccache", variables: ["SCCACHE_DIR"], settings: {}, trees: [] },
+				{ folder: "node-compile-cache", variables: ["NODE_COMPILE_CACHE"], settings: {}, trees: [] },
 			],
 		});
 		const acl = "group:qorpera-coding:rwx,default:group:qorpera-coding:rwx";
@@ -1196,6 +1199,7 @@ describe("the machine's package caches (own code storage, step 6)", () => {
 					"/bun",
 					"/turbo",
 					"/sccache",
+					"/node-compile-cache",
 				].flatMap((folder) => [
 					`d /var/cache/qorpera-packages${folder} 2775 root qorpera-coding 30d`,
 					`a /var/cache/qorpera-packages${folder} - - - - ${acl}`,
@@ -2856,5 +2860,108 @@ describe("batched status-all, cgroup isolation, lock-free network reuse, and end
 		expect(status.line.sessions[0].commands.map((c: { commandId: string }) => c.commandId)).toEqual([liveId]);
 		await call(m, "cancel", { schema: "qorpera.coding-guest-cancel/v1", workerId, commandId: liveId });
 		await m.settle();
+	});
+
+	it("serves multiplexed status and ping frames in persistent daemon mode", async () => {
+		const m = await machine();
+		const workerId = randomUUID();
+		const stdin = new PassThrough();
+		const stdout = new PassThrough();
+		const frames: Record<string, unknown>[] = [];
+		let buf = "";
+		stdout.on("data", (chunk: Buffer) => {
+			buf += chunk.toString("utf8");
+			let nl = buf.indexOf("\n");
+			while (nl >= 0) {
+				const line = buf.slice(0, nl).trim();
+				buf = buf.slice(nl + 1);
+				if (line) frames.push(JSON.parse(line) as Record<string, unknown>);
+				nl = buf.indexOf("\n");
+			}
+		});
+		const run = runCodingGuestDaemon(stdin, stdout, m.ports);
+		await delay(10);
+		stdin.write(`${JSON.stringify({ id: "p1", verb: "ping", request: {} })}\n`);
+		stdin.write(
+			`${JSON.stringify({ id: "s1", verb: "status", request: { schema: "qorpera.coding-guest-session/v1", workerId } })}\n`,
+		);
+		stdin.end();
+		await expect(run).resolves.toBe(0);
+		expect(frames[0]).toMatchObject({ schema: CODING_GUEST_DAEMON_SCHEMA, type: "ready" });
+		expect(frames.find((f) => f.id === "p1")?.line).toEqual({ ok: true });
+		expect(frames.find((f) => f.id === "s1")?.line).toMatchObject({
+			schema: "qorpera.coding-guest-status/v2",
+			workerId,
+		});
+	});
+
+	it("dispatches the native C relay when executable, falls back when absent, and excludes native relay from /proc IO", async () => {
+		const m = await machine();
+		const workerId = await mounted(m);
+		const s = sessionAt(m, workerId);
+		const nativeRelay = join(m.root, "qorpera-coding-relay");
+		await writeFile(nativeRelay, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+		m.ports.relayBinary = nativeRelay;
+		m.state.command = "hold";
+
+		const cmdNative = randomUUID();
+		const xNative = commandAt(m, workerId, cmdNative);
+		expect((await call(m, "run", runRequest(m, workerId, cmdNative, "echo ok"))).line).toMatchObject({
+			commandId: cmdNative,
+			state: "running",
+		});
+		const runNativeArgs = m.calls.find(([tool]) => tool === "systemd-run") ?? [];
+		expect(runNativeArgs.slice(-3)).toEqual([nativeRelay, s.w, xNative.c]);
+		expect(runNativeArgs).not.toContain("/usr/bin/env");
+		expect(runNativeArgs).not.toContain(CODING_GUEST.node);
+
+		m.calls.length = 0;
+		await rm(nativeRelay);
+		const cmdFallback = randomUUID();
+		const xFallback = commandAt(m, workerId, cmdFallback);
+		expect((await call(m, "run", runRequest(m, workerId, cmdFallback, "echo ok"))).line).toMatchObject({
+			commandId: cmdFallback,
+			state: "running",
+		});
+		const runFallbackArgs = m.calls.find(([tool]) => tool === "systemd-run") ?? [];
+		expect(runFallbackArgs.slice(-5)).toEqual([CODING_GUEST.node, CODING_GUEST.agent, "relay", s.w, xFallback.c]);
+
+		const group = `qorpera.slice/qorpera-coding.slice/${s.slice}/${xNative.unit}`;
+		await mkdir(join(m.root, "proc", "701"), { recursive: true });
+		await writeFile(join(m.root, "proc", "701", "cgroup"), `0::/${group}\n`);
+		await writeFile(join(m.root, "proc", "701", "cmdline"), `${nativeRelay}\0${s.w}\0${xNative.c}\0`);
+		await writeFile(join(m.root, "proc", "701", "io"), "rchar: 500000\nwchar: 500000\n");
+		await mkdir(join(m.root, "proc", "702"), { recursive: true });
+		await writeFile(join(m.root, "proc", "702", "cgroup"), `0::/${group}\n`);
+		await writeFile(join(m.root, "proc", "702", "cmdline"), "/bin/bash\0-c\0echo ok\0");
+		await writeFile(join(m.root, "proc", "702", "io"), "rchar: 400\nwchar: 200\n");
+		expect((await call(m, "status", sessionRequest(workerId))).line.usage.ioBytes).toBe(600);
+	});
+
+	it("observes running commands directly from cgroup.procs without calling systemctl show until exited", async () => {
+		const m = await machine();
+		const workerId = await mounted(m);
+		const s = sessionAt(m, workerId);
+		m.state.command = "hold";
+		const commandId = randomUUID();
+		const x = commandAt(m, workerId, commandId);
+		await call(m, "run", runRequest(m, workerId, commandId, "sleep 30"));
+
+		const unitCgroup = join(m.root, "cgroup", "qorpera.slice", "qorpera-coding.slice", s.slice, x.unit);
+		await mkdir(unitCgroup, { recursive: true });
+		await writeFile(join(unitCgroup, "cgroup.procs"), "4242\n");
+		m.calls.length = 0;
+
+		const liveOutput = await call(m, "output", outputRequest(workerId, commandId, 0));
+		expect(liveOutput.line).toMatchObject({ state: "running", exit: null, end: 0 });
+		expect(m.calls).toEqual([]);
+
+		await writeFile(join(unitCgroup, "cgroup.procs"), "");
+		await writeFile(join(x.output, "exit.json"), EXIT_0);
+		m.units.set(x.unit, { ...INACTIVE });
+
+		const doneOutput = await call(m, "output", outputRequest(workerId, commandId, 0));
+		expect(doneOutput.line).toMatchObject({ state: "exited", exit: { code: 0, signal: null }, end: 0 });
+		expect(m.calls).toEqual([show(x.unit), ["systemctl", "reset-failed", x.unit]]);
 	});
 });

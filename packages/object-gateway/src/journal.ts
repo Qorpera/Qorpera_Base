@@ -6,13 +6,13 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 const MAX_RECORD_BYTES = 1024 * 1024;
 const MAX_RECORDS = 50_000;
 const MAX_TEMP_FILES = 256;
-const AUDIT_SEGMENT_MAX_BYTES = 32 * 1024 * 1024;
-const AUDIT_ROTATED_SEGMENTS = 3;
+const MAX_AUDIT_BYTES = 128 * 1024 * 1024;
+const MAX_AUDIT_ROTATIONS = 3;
 
 export type JournalMutationListener = (key: string, value: unknown) => void;
 
 export interface ObjectGatewayJournalOptions {
-	readonly auditSegmentMaxBytes?: number;
+	readonly maxAuditBytes?: number;
 	readonly auditRotatedSegments?: number;
 }
 
@@ -26,7 +26,7 @@ interface DirectoryTracker {
 export class ObjectGatewayJournal {
 	readonly #root: string;
 	readonly #maxRecords: number;
-	readonly #auditSegmentMaxBytes: number;
+	readonly #maxAuditBytes: number;
 	readonly #auditRotatedSegments: number;
 	readonly #locks = new Map<string, Promise<unknown>>();
 	readonly #tracked = new Map<string, DirectoryTracker>();
@@ -41,13 +41,13 @@ export class ObjectGatewayJournal {
 		if (!Number.isSafeInteger(maxRecords) || maxRecords < 1 || maxRecords > MAX_RECORDS)
 			throw new Error("Gateway journal capacity is invalid");
 		this.#maxRecords = maxRecords;
-		const segmentMaxBytes = options?.auditSegmentMaxBytes ?? AUDIT_SEGMENT_MAX_BYTES;
-		const rotatedSegments = options?.auditRotatedSegments ?? AUDIT_ROTATED_SEGMENTS;
-		if (!Number.isSafeInteger(segmentMaxBytes) || segmentMaxBytes < 16 * 1024 || segmentMaxBytes > 128 * 1024 * 1024)
-			throw new Error("Gateway audit segment size is invalid");
+		const maxAuditBytes = options?.maxAuditBytes ?? MAX_AUDIT_BYTES;
+		const rotatedSegments = options?.auditRotatedSegments ?? MAX_AUDIT_ROTATIONS;
+		if (!Number.isSafeInteger(maxAuditBytes) || maxAuditBytes < 16 * 1024 || maxAuditBytes > MAX_AUDIT_BYTES)
+			throw new Error("Gateway audit capacity is invalid");
 		if (!Number.isSafeInteger(rotatedSegments) || rotatedSegments < 0 || rotatedSegments > 16)
 			throw new Error("Gateway audit segment count is invalid");
-		this.#auditSegmentMaxBytes = segmentMaxBytes;
+		this.#maxAuditBytes = maxAuditBytes;
 		this.#auditRotatedSegments = rotatedSegments;
 	}
 
@@ -230,78 +230,103 @@ export class ObjectGatewayJournal {
 			while (offset < lines.length) {
 				let chunkBytes = 0;
 				let end = offset;
-				while (
-					end < lines.length &&
-					(end === offset || chunkBytes + lineSizes[end]! <= this.#auditSegmentMaxBytes)
-				) {
+				while (end < lines.length && (end === offset || chunkBytes + lineSizes[end]! <= this.#maxAuditBytes)) {
 					chunkBytes += lineSizes[end]!;
 					end++;
 				}
-				await this.#appendAuditChunk(lines.slice(offset, end).join(""), chunkBytes);
+				const encoded = lines.slice(offset, end).join("");
+				const outcome = await this.#writeAuditBytes(encoded, true);
+				if (outcome === "rotate") {
+					await this.#rotateAudit();
+					await this.#writeAuditBytes(encoded, false);
+					await this.#sync(this.#root);
+				} else if (outcome === "created") {
+					await this.#sync(this.#root);
+				}
 				offset = end;
 			}
 		});
 	}
 
-	async #appendAuditChunk(encoded: string, encodedBytes: number): Promise<void> {
-		const auditPath = join(this.#root, "audit.jsonl");
-		let needsDirSync = false;
-		let handle: Awaited<ReturnType<typeof open>>;
-		try {
-			handle = await open(auditPath, constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW);
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-			handle = await open(
-				auditPath,
-				constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
-				0o600,
-			);
-			needsDirSync = true;
-		}
+	#notify(key: string, value: unknown): void {
+		for (const listener of this.#listeners) listener(key, value);
+	}
+
+	async #writeAuditBytes(encoded: string, allowRotate: boolean): Promise<"appended" | "created" | "rotate"> {
+		const handle = await open(
+			join(this.#root, "audit.jsonl"),
+			constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW,
+			0o600,
+		);
 		try {
 			const metadata = await handle.stat();
 			this.#private(metadata.mode, metadata.uid);
-			if (!metadata.isFile()) throw new Error("Gateway audit target is invalid");
-			if (metadata.size > 0 && metadata.size + encodedBytes > this.#auditSegmentMaxBytes) {
-				await handle.close();
-				await this.#rotateAuditSegments(auditPath);
-				needsDirSync = true;
-				handle = await open(
-					auditPath,
-					constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
-					0o600,
-				);
+			if (!metadata.isFile()) throw new Error("Gateway audit capacity requires operator attention");
+			const encodedBytes = Buffer.byteLength(encoded);
+			if (metadata.size > 0 && metadata.size + encodedBytes > this.#maxAuditBytes) {
+				if (allowRotate) return "rotate";
+				throw new Error("Gateway audit capacity requires operator attention");
 			}
+			if (encodedBytes > this.#maxAuditBytes) throw new Error("Gateway audit event batch is too large");
 			await handle.writeFile(encoded);
 			await handle.sync();
+			return metadata.size === 0 ? "created" : "appended";
 		} finally {
-			await handle.close().catch(() => undefined);
+			await handle.close();
 		}
-		if (needsDirSync) await this.#sync(this.#root);
 	}
 
-	async #rotateAuditSegments(auditPath: string): Promise<void> {
-		if (this.#auditRotatedSegments === 0) {
-			await rm(auditPath, { force: true });
+	async #rotateAudit(): Promise<void> {
+		const retainedRotations = this.#auditRotatedSegments;
+		if (retainedRotations === 0) {
+			let droppedOldest = false;
+			const activePath = join(this.#root, "audit.jsonl");
+			try {
+				await lstat(activePath);
+				droppedOldest = true;
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+			}
+			await rm(activePath, { force: true });
+			await this.#sync(this.#root);
+			console.warn(
+				JSON.stringify({
+					event: "object_gateway_audit_rotated",
+					retainedRotations,
+					droppedOldest,
+				}),
+			);
 			return;
 		}
-		await rm(join(this.#root, `audit.jsonl.${this.#auditRotatedSegments}`), { force: true });
-		for (let i = this.#auditRotatedSegments - 1; i >= 1; i--) {
+		const oldestPath = join(this.#root, `audit.${retainedRotations}.jsonl`);
+		let droppedOldest = false;
+		try {
+			await lstat(oldestPath);
+			droppedOldest = true;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		}
+		await rm(oldestPath, { force: true });
+		for (let slot = retainedRotations - 1; slot >= 1; slot--) {
 			try {
-				await rename(join(this.#root, `audit.jsonl.${i}`), join(this.#root, `audit.jsonl.${i + 1}`));
+				await rename(join(this.#root, `audit.${slot}.jsonl`), join(this.#root, `audit.${slot + 1}.jsonl`));
 			} catch (error) {
 				if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 			}
 		}
 		try {
-			await rename(auditPath, join(this.#root, "audit.jsonl.1"));
+			await rename(join(this.#root, "audit.jsonl"), join(this.#root, "audit.1.jsonl"));
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 		}
-	}
-
-	#notify(key: string, value: unknown): void {
-		for (const listener of this.#listeners) listener(key, value);
+		await this.#sync(this.#root);
+		console.warn(
+			JSON.stringify({
+				event: "object_gateway_audit_rotated",
+				retainedRotations,
+				droppedOldest,
+			}),
+		);
 	}
 
 	#path(key: string): string {

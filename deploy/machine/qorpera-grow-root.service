@@ -1,0 +1,16 @@
+[Unit]
+Description=Grow the root file system to fill the machine disk
+DefaultDependencies=no
+After=systemd-udevd.service local-fs.target
+Before=basic.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/libexec/qorpera-machine/qorpera-grow-root
+TimeoutStartSec=30
+SyslogIdentifier=qorpera-grow-root
+
+[Install]
+WantedBy=basic.target

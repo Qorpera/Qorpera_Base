@@ -58,7 +58,7 @@ export interface CloudFolderRunMaterializerOptions {
 }
 
 export const ROUTINE_ADVANCE_RETRY_MS = 10 * 60 * 1000;
-export const DEFAULT_COMPANY_CONCURRENCY = 4;
+export const DEFAULT_COMPANY_CONCURRENCY = 8;
 export const MAX_COMPANY_CONCURRENCY = 16;
 
 const FOLDER_DRAIN_BACKOFF_MS = 1_000;

@@ -1,5 +1,11 @@
 import type { CloudSessionAttachment } from "@qorpera/cloud-client/cloud-session-attachments";
-import { SHA256_HEX_PATTERN, UUID_PATTERN } from "@qorpera/contracts";
+import {
+	PHONE_CALL_EVENT_SCHEMA,
+	type PhoneCallTranscriptAnchor,
+	parsePhoneCallTranscriptAnchor,
+	SHA256_HEX_PATTERN,
+	UUID_PATTERN,
+} from "@qorpera/contracts";
 import {
 	asksAgain,
 	type DecisionRound,
@@ -129,13 +135,22 @@ export interface TranscriptInteraction {
 	createdAt: string;
 }
 
+export interface TranscriptPhoneCall {
+	kind: "phone_call";
+	id: string;
+	sequence: number;
+	anchor: PhoneCallTranscriptAnchor;
+	createdAt: string;
+}
+
 export type TranscriptItem =
 	| TranscriptMessage
 	| TranscriptCard
 	| TranscriptPeerLink
 	| TranscriptNote
 	| TranscriptInterfaceChange
-	| TranscriptInteraction;
+	| TranscriptInteraction
+	| TranscriptPhoneCall;
 
 export function latestReworkingReplyAfter(
 	items: readonly TranscriptItem[],
@@ -658,6 +673,19 @@ export function projectTranscript(
 					};
 					pureEventProjectionCache.set(event, note);
 					items.push(note);
+				} else if (info?.schema === PHONE_CALL_EVENT_SCHEMA) {
+					const anchor = parsePhoneCallTranscriptAnchor(info);
+					if (anchor) {
+						const phoneCall: TranscriptPhoneCall = {
+							kind: "phone_call",
+							id: event.eventId,
+							sequence: event.sequence,
+							anchor,
+							createdAt: event.createdAt,
+						};
+						pureEventProjectionCache.set(event, phoneCall);
+						items.push(phoneCall);
+					}
 				} else {
 					const change = parseInterfaceChange(info);
 					if (change) {

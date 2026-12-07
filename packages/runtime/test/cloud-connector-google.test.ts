@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import type { JsonValue } from "@qorpera/contracts";
 import {
 	createGmailConnectorAdapters,
+	createGoogleAccessTokenExchange,
 	createGoogleDriveConnectorAdapters,
 	GOOGLE_TOKEN_ORIGIN,
 } from "@qorpera/runtime/cloud-connector-google";
@@ -825,4 +826,103 @@ it("blocks and unblocks Gmail senders via Trash filters and trashes existing mai
 		},
 	});
 	expect(deletedFilters).toEqual(["flt1"]);
+});
+
+it("caches and deduplicates Google OAuth token exchanges and isolates sibling callers on abort", async () => {
+	let tokenFetches = 0;
+	let releaseFetch!: () => void;
+	const gate = new Promise<void>((resolve) => {
+		releaseFetch = resolve;
+	});
+	const fetchImpl: typeof fetch = async () => {
+		tokenFetches += 1;
+		await gate;
+		return Response.json({ access_token: `${accessToken}-${tokenFetches}`, expires_in: 3599, token_type: "Bearer" });
+	};
+	const exchange = createGoogleAccessTokenExchange(client);
+	const ac1 = new AbortController();
+	const ac2 = new AbortController();
+	const p1 = exchange(refreshToken, fetchImpl, ac1.signal);
+	const p2 = exchange(refreshToken, fetchImpl, ac2.signal);
+	await new Promise((resolve) => setTimeout(resolve, 10));
+	expect(tokenFetches).toBe(1);
+
+	ac1.abort(new Error("caller-1 aborted"));
+	await expect(p1).rejects.toThrow("caller-1 aborted");
+
+	releaseFetch();
+	const token2 = await p2;
+	expect(token2).toBe(`${accessToken}-1`);
+	expect(await exchange(refreshToken, fetchImpl, new AbortController().signal)).toBe(`${accessToken}-1`);
+	expect(tokenFetches).toBe(1);
+
+	exchange.evict(refreshToken, fetchImpl);
+	expect(await exchange(refreshToken, fetchImpl, new AbortController().signal)).toBe(`${accessToken}-2`);
+	expect(tokenFetches).toBe(2);
+
+	const unhandled: unknown[] = [];
+	const onUnhandled = (reason: unknown) => unhandled.push(reason);
+	process.on("unhandledRejection", onUnhandled);
+	try {
+		const failFetch: typeof fetch = async () => Response.json({ error: "invalid_grant" }, { status: 401 });
+		await expect(exchange(refreshToken, failFetch, new AbortController().signal)).rejects.toMatchObject({
+			reason: "authorization_required",
+		});
+
+		let slowCalls = 0;
+		let releaseSlow!: () => void;
+		const slowGate = new Promise<void>((resolve) => {
+			releaseSlow = resolve;
+		});
+		const abortRaceFetch: typeof fetch = async (_url, init) => {
+			slowCalls += 1;
+			const callNum = slowCalls;
+			if (callNum === 1) {
+				await slowGate;
+				if (init?.signal?.aborted) throw new Error("aborted");
+			}
+			return Response.json({
+				access_token: `${accessToken}-live-${callNum}`,
+				expires_in: 3599,
+				token_type: "Bearer",
+			});
+		};
+		const soleAbort = new AbortController();
+		const doomed = exchange(refreshToken, abortRaceFetch, soleAbort.signal);
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		soleAbort.abort(new Error("sole caller aborted"));
+		await expect(doomed).rejects.toThrow("sole caller aborted");
+
+		const freshToken = await exchange(refreshToken, abortRaceFetch, new AbortController().signal);
+		expect(freshToken).toBe(`${accessToken}-live-2`);
+		releaseSlow();
+
+		await new Promise((resolve) => setTimeout(resolve, 25));
+		expect(unhandled).toEqual([]);
+	} finally {
+		process.off("unhandledRejection", onUnhandled);
+	}
+});
+
+it("bounds the Google OAuth access token cache at 1024 entries and evicts oldest tokens", async () => {
+	let calls = 0;
+	const fetchImpl: typeof fetch = async () => {
+		calls += 1;
+		return Response.json({
+			access_token: `${accessToken}-cap-${calls}`,
+			expires_in: 3599,
+			token_type: "Bearer",
+		});
+	};
+	const exchange = createGoogleAccessTokenExchange(client);
+	const tok = (i: number) => `1//refresh-token-cap-${String(i).padStart(8, "0")}`;
+	const ac = new AbortController();
+	for (let i = 0; i < 1025; i++) {
+		await exchange(tok(i), fetchImpl, ac.signal);
+	}
+	expect(calls).toBe(1025);
+	await exchange(tok(1024), fetchImpl, ac.signal);
+	expect(calls).toBe(1025);
+	await exchange(tok(0), fetchImpl, ac.signal);
+	expect(calls).toBe(1026);
 });

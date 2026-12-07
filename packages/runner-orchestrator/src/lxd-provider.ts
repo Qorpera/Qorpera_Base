@@ -720,7 +720,7 @@ export class HttpLxdGuestTransport implements LxdGuestTransport {
 				if (!(error instanceof Error)) throw error;
 			}
 			if (poweredOff) throw new Error("LXD guest powered off before activating its private assignment inbox");
-			const sleepMs = Math.min(250, Math.max(0, deadline - Date.now()));
+			const sleepMs = Math.min(50, Math.max(0, deadline - Date.now()));
 			if (sleepMs > 0) {
 				try {
 					await delay(sleepMs, undefined, { signal });
@@ -2016,7 +2016,7 @@ export class LxdCloudRunnerProviderBackend implements CloudRunnerProviderService
 				if (signal?.aborted) throw signal.reason;
 				lastError = error;
 			}
-			const sleepMs = Math.min(250, Math.max(0, deadline - Date.now()));
+			const sleepMs = Math.min(50, Math.max(0, deadline - Date.now()));
 			if (sleepMs > 0) {
 				try {
 					await delay(sleepMs, undefined, { signal });

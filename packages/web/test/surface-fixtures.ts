@@ -215,7 +215,6 @@ export function fakeClient(overrides: Partial<SurfacesClient> = {}): SurfacesCli
 	return {
 		listSurfaces: vi.fn(async () => [summary()]),
 		getSurfaceWorkspace: vi.fn(async () => workspace([session(["staged", "staged", "staged"])])),
-		approveProposedSurface: vi.fn(async (id: string) => summary({ id, status: "active" })),
 		archiveSurface: vi.fn(async (id: string) => summary({ id, status: "archived" })),
 		setSurfaceAutoPublish: vi.fn(async (_id: string, enabled: boolean) => summary({ autoPublish: enabled })),
 		startSurfaceSession: vi.fn(fail),
@@ -228,6 +227,7 @@ export function fakeClient(overrides: Partial<SurfacesClient> = {}): SurfacesCli
 		discardSurfaceOptionGroup: vi.fn(fail),
 		discardSurfaceSession: vi.fn(fail),
 		undoSurfaceChange: vi.fn(fail),
+		stepSurfaceHistory: vi.fn(fail),
 		chooseExploration: vi.fn(fail),
 		reconcileChanges: vi.fn(fail),
 		spawnCrossSurfaceSession: vi.fn(fail),

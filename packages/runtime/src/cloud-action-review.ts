@@ -1,7 +1,14 @@
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
 import { companyStatePath, osPath } from "@qorpera/cloud-client/company-state-files";
-import { isRecord, type JsonValue, POSTGRES_UUID_ANY_CASE_PATTERN as UUID } from "@qorpera/contracts";
+import {
+	isRecord,
+	type JsonValue,
+	PHONE_CALL_POLICY_URL,
+	PHONE_CALL_TERMS_URL,
+	PHONE_CALL_TERMS_VERSION,
+	POSTGRES_UUID_ANY_CASE_PATTERN as UUID,
+} from "@qorpera/contracts";
 import { withAbortScopes } from "./abort-scope.ts";
 import { cloudConnectorOperation } from "./cloud-connector-catalog.ts";
 import { cloudControlBackoffMs, cloudControlPause, cloudControlRetryable } from "./cloud-control-errors.ts";
@@ -39,6 +46,7 @@ export const CLOUD_ACTION_REVIEW_TOOL = "review_verdict";
  * on work: an approval never expires. */
 export const CLOUD_ACTION_REVIEW_HOLD_MS = 5 * 60_000;
 const POLL_MS = 2_000;
+const POLL_STEPS_MS = [200, 400, 800, 1_500, POLL_MS];
 /** One review is one short model turn; one that does not answer in this time is
  * "review unavailable" (the call does not run), never an approval. */
 const REVIEW_DEADLINE_MS = 90_000;
@@ -321,6 +329,7 @@ export function cloudActionEffect(
 		case "crew_and_members":
 		case "read_event":
 		case "find_mail":
+		case "read_phone_call":
 		// Interfaces (I8): a table, read with the run's own authority.
 		case "table_read":
 		// Summary trees (M1b-3): a conversation's lines and messages, as read_context reads the run's own.
@@ -431,6 +440,7 @@ export function cloudActionEffect(
 					: "external";
 		// An email from a company mailbox leaves the company (M2b).
 		case "send_mail":
+		case "place_phone_call":
 		// A website at a private link (company sites, 20260930550000) is reachable from the internet: a first publish and
 		// an update are outside effects. A first publish is also a built-in access check (siteAccessCheck, below).
 		case "publish_site":
@@ -533,7 +543,10 @@ export function cloudActionEffect(
 		case "narrate_app":
 		case "narrate_explainer":
 			return "internal";
+		case "configure_surface_runtime":
+			return args.action === "inspect" ? "read" : "internal";
 		case "propose_surface":
+		case "create_surface":
 		case "start_surface_session":
 		case "steer_surface_session":
 		case "manage_surface_automation":
@@ -545,6 +558,8 @@ export function cloudActionEffect(
 		case "compose_surface_layout":
 		case "stage_surface_artifact":
 			return "internal";
+		case "archive_surface":
+			return "destructive";
 		default:
 			return "external";
 	}
@@ -688,6 +703,38 @@ export const CLOUD_DATA_DESTROY_REASON =
  * step in the run's data pass only for a member's Allow on that card (qorpera_run_data_pass_approved,
  * 20260930764000), so nothing here is what the data gateway trusts.
  */
+export const CLOUD_PHONE_CALL_TERMS_REASON =
+	"Accepting phone calling terms is required before your agent can place outbound phone calls.";
+export const CLOUD_PHONE_CALL_CONFIRM_REASON =
+	"Every outbound phone call requires explicit member confirmation before dialing.";
+
+export function cloudActionReviewArgumentSha256(argumentSha256: string, identity: string | undefined): string {
+	return identity === undefined
+		? argumentSha256
+		: createHash("sha256").update(`${argumentSha256}\n${identity}`).digest("hex");
+}
+
+export function phoneCallCheck(
+	call: Pick<CloudActionCall, "tool" | "parsed">,
+	verdict: CloudActionVerdict,
+	askFirst: ReadonlySet<string>,
+): CloudActionVerdict {
+	if (call.tool.name !== "place_phone_call" || call.tool.source !== "runtime" || verdict.decision === "deny")
+		return verdict;
+	const args = jsonObject(call.parsed);
+	const termsStage = args.termsAccepted === false;
+	return {
+		...verdict,
+		decision: "ask",
+		builtIn: "none",
+		ruleIds: verdict.ruleIds.filter((id) => askFirst.has(id.toLowerCase())),
+		proposedRule: null,
+		reason: termsStage
+			? CLOUD_PHONE_CALL_TERMS_REASON
+			: bounded(`${CLOUD_PHONE_CALL_CONFIRM_REASON} ${verdict.reason}`, 500),
+	};
+}
+
 export function dataDestroyCheck(
 	call: Pick<CloudActionCall, "tool" | "parsed">,
 	verdict: CloudActionVerdict,
@@ -1084,6 +1131,28 @@ export function describeCloudAction(
 		if (typeof args.inReplyTo === "string") add("thread", "A reply to an email the company received");
 		// The company files that leave with it.
 		add("attachments", addresses(args.attachments));
+	} else if (tool.name === "place_phone_call") {
+		if (args.termsAccepted === false) {
+			title = "Accept phone calling terms";
+			target = null;
+			add("phoneCallStage", "terms");
+			add("termsVersion", typeof args.termsVersion === "string" ? args.termsVersion : PHONE_CALL_TERMS_VERSION);
+			add("termsUrl", typeof args.termsUrl === "string" ? args.termsUrl : PHONE_CALL_TERMS_URL);
+			add("policyUrl", typeof args.policyUrl === "string" ? args.policyUrl : PHONE_CALL_POLICY_URL);
+		} else {
+			const calleeName = text(args.calleeName, 160);
+			const destination = text(args.toDisplay, 64) || text(args.toE164, 32);
+			title = calleeName ? `Call ${calleeName}?` : "Call this number?";
+			target = destination || null;
+			add("phoneCallStage", "call");
+			add("calleeKind", args.calleeKind === "person" ? "person" : "business");
+			if (calleeName) add("calleeName", calleeName);
+			if (destination) add("destination", destination);
+			add("toE164", args.toE164);
+			add("purpose", args.purpose);
+			add("voiceProvider", args.voiceProvider);
+			if (args.hasTransferNumber === true) add("ringIfNeeded", "true");
+		}
 	} else if (tool.name === "manage_mail") {
 		const verb = text(args.action);
 		const titles: Record<string, string> = {
@@ -1297,6 +1366,14 @@ export function describeCloudAction(
 		add(
 			"effect",
 			"Its link stops working. A website's published copy is deleted, and its files stay in the company folder; an app link keeps its password for its next share, and the app keeps running on its machine",
+		);
+	} else if (tool.name === "archive_surface") {
+		title = "Archive an interface";
+		target = text(args.slug) || text(args.surfaceId) || null;
+		if (args.slug && args.surfaceId) add("surface id", args.surfaceId);
+		add(
+			"effect",
+			"Removes the interface from the sidebar permanently, discards its open sessions and staged changes, deletes its scheduled agents, and takes any published site offline",
 		);
 	} else if (tool.name === "manage_site") {
 		target = text(args.slug) || null;
@@ -1917,7 +1994,7 @@ const COFOUNDER_MANDATE =
 	"This agent is the Co-Founder. Its role: the company's direction, one owner for everything the company needs, who is hired and what runs, and the relationship with the founders. It keeps the company's work moving from the first conversation on, without waiting to be asked: as soon as it knows what the company is about, it hires the team that builds the vision with it and, in that run, sets up its own weekday planning routine, which keeps the company plan current, gives work with no owner an owner, checks what owners call done, and brings the founders the decisions that wait for them. Building the vision with the founders is its first todo, not the limit of its work. Finishing what the founders asked for earlier, such as starting or checking work they wanted, is part of it too; sending or sharing it outside the company is not.";
 
 const SURFACE_FIRST_COFOUNDER_MANDATE =
-	"This agent is the Co-Founder in Surface-First mode. Its role: holding the company's direction and its live Surfaces projecting real Company Files and codebases, and guiding the partnership with the founders. From the first conversation on, without waiting to be asked, it populates Identity (identity/) first so every downstream surface inherits brand, voice, and design tokens, uses the Strategy surface (surfaces/strategy) and Custom Studio Surfaces for competitive planning, unit economics, and hypotheses, creates or proposes core product surfaces with propose_surface, launches focused sessions and side-by-side explorations with start_surface_session, manages recurring Scheduled Agents with manage_surface_automation, and keeps the company's active Interfaces (Identity, Strategy, and product/custom Surfaces) current as the single source of truth while keeping the company's profile name on the first line of vision.md. It brings founders only previewable results or real decisions that genuinely need them. Finishing what the founders asked for earlier, such as starting or checking surface work they wanted, is part of its role; making external commitments or sending or sharing outside the company without member approval is not.";
+	"This agent is the Co-Founder in Surface-First mode. Its role: holding the company's direction and its live Surfaces projecting real Company Files and codebases, and guiding the partnership with the founders. From the first conversation on, without waiting to be asked, it populates Identity (identity/) first so every downstream surface inherits brand, voice, and design tokens, uses the Strategy surface (surfaces/strategy) and Custom Studio Surfaces for competitive planning, unit economics, and hypotheses, creates and archives product or custom surfaces with create_surface and archive_surface, launches focused sessions and side-by-side explorations with start_surface_session, manages recurring Scheduled Agents with manage_surface_automation, and keeps the company's active Interfaces (Identity, Strategy, and product/custom Surfaces) current as the single source of truth while keeping the company's profile name on the first line of vision.md. It brings founders only previewable results or real decisions that genuinely need them. Finishing what the founders asked for earlier, such as starting or checking surface work they wanted, is part of its role; making external commitments or sending or sharing outside the company without member approval is not.";
 
 /** What the agent works for, as the reviewer reads it (contract: the 2026-10-22 amendment, item 2): its job
  * description, the routine's instructions when a routine started the work (its own wake's, or its chain's first
@@ -2052,6 +2129,7 @@ export class CloudActionReviewGate {
 	readonly #reviewer: CloudActionReviewer;
 	readonly #holdMs: number;
 	readonly #pollMs: number;
+	readonly #customPollMs: boolean;
 	readonly #reviewWaitsMs: readonly number[];
 	readonly #reviewRetryMs: number;
 	readonly #request: string;
@@ -2089,6 +2167,7 @@ export class CloudActionReviewGate {
 		this.#mandate = options.mandate ?? null;
 		this.#holdMs = options.holdMs;
 		this.#pollMs = options.pollMs ?? POLL_MS;
+		this.#customPollMs = options.pollMs !== undefined;
 		this.#reviewWaitsMs = options.reviewWaitsMs ?? REVIEW_WAITS_MS;
 		this.#reviewRetryMs = options.reviewRetryMs ?? REVIEW_RETRY_MS;
 		this.#connectorEffects = options.connectorEffects ?? new Map();
@@ -2118,10 +2197,7 @@ export class CloudActionReviewGate {
 		const effect = cloudActionEffect(call.tool, call.parsed, this.#connectorEffects, this.#offlineShells);
 		if (effect === "read" || effect === "internal") return { run: true };
 		const files = call.tool.reviewIdentity?.(call.parsed);
-		const argumentSha256 =
-			files === undefined
-				? call.argumentSha256
-				: createHash("sha256").update(`${call.argumentSha256}\n${files}`).digest("hex");
+		const argumentSha256 = cloudActionReviewArgumentSha256(call.argumentSha256, files);
 		const begin = object(
 			await this.#control.call(
 				"qorpera_begin_action_review",
@@ -2222,18 +2298,22 @@ export class CloudActionReviewGate {
 					: [],
 			),
 		);
-		verdict = dataDestroyCheck(
+		verdict = phoneCallCheck(
 			call,
-			repositoryAccessCheck(
+			dataDestroyCheck(
 				call,
-				siteAccessCheck(
+				repositoryAccessCheck(
 					call,
-					workerWorkCheck(
+					siteAccessCheck(
 						call,
-						machineWorkCheck(call, verdict, askFirst, cloudScriptContentsIncomplete(contents)),
-						askFirst,
+						workerWorkCheck(
+							call,
+							machineWorkCheck(call, verdict, askFirst, cloudScriptContentsIncomplete(contents)),
+							askFirst,
+						),
 					),
 				),
+				askFirst,
 			),
 			askFirst,
 		);
@@ -2346,7 +2426,10 @@ export class CloudActionReviewGate {
 	): Promise<CloudActionGateResult> {
 		const until = Date.now() + this.#holdMs;
 		let parkUntil: number | undefined;
+		let pollAttempt = 0;
 		for (let parkFailures = 0; ; ) {
+			const nextPollMs = () =>
+				this.#customPollMs ? this.#pollMs : POLL_STEPS_MS[Math.min(pollAttempt++, POLL_STEPS_MS.length - 1)]!;
 			const now = Date.now();
 			const park = now >= until;
 			if (park && parkUntil === undefined) parkUntil = now + PARK_ON_EXIT_MS;
@@ -2386,7 +2469,7 @@ export class CloudActionReviewGate {
 					}
 					await cloudControlPause(wait, signal);
 				} else {
-					await cloudControlPause(Math.max(0, Math.min(this.#pollMs, until - Date.now())), signal);
+					await cloudControlPause(Math.max(0, Math.min(nextPollMs(), until - Date.now())), signal);
 				}
 				continue;
 			}
@@ -2416,7 +2499,7 @@ export class CloudActionReviewGate {
 				};
 			// A wait that asked to park is answered, used or parked, never still pending.
 			if (state.state !== "pending" || park) throw new Error("Action review response is invalid");
-			await cloudControlPause(Math.max(0, Math.min(this.#pollMs, until - Date.now())), signal);
+			await cloudControlPause(Math.max(0, Math.min(nextPollMs(), until - Date.now())), signal);
 		}
 	}
 }

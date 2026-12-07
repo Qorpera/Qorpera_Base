@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
 	countOpenSurfaceChanges,
+	isDirectApplySurface,
 	isSurfaceDefaultBranch,
 	isSurfaceLinkedDatabaseName,
 	isSurfaceOptionGroupKey,
@@ -13,6 +14,7 @@ import {
 	normalizeSurfaceRepositorySubpath,
 	parseCompanyCodeRepositorySummary,
 	parsePointToChangeTarget,
+	parseStepSurfaceHistoryResult,
 	parseStudioPatchOps,
 	parseSurfaceAppRuntimeConfig,
 	parseSurfaceChangeUnit,
@@ -31,8 +33,11 @@ import {
 	STUDIO_BINARY_MAX_BYTES,
 	STUDIO_BINARY_MEDIA_TYPES,
 	SURFACE_IMAGE_MAX_TOTAL_BYTES,
+	SURFACE_MAX_CHANGE_PATH_CHARS,
+	SURFACE_MAX_CHANGE_PATHS,
 	SURFACE_MAX_OPTION_GROUP_TITLE_CHARS,
 	SURFACE_SESSION_IMAGES_SCHEMA,
+	surfaceChangePaths,
 } from "../src/surfaces.ts";
 
 describe("surfaces contracts", () => {
@@ -361,6 +366,8 @@ describe("surfaces contracts", () => {
 		expect("publishAsk" in parseSurfaceSummary(base)).toBe(false);
 		expect(parseSurfaceSummary({ ...base, publishBeingFixed: true }).publishBeingFixed).toBe(true);
 		expect("publishBeingFixed" in parseSurfaceSummary(base)).toBe(false);
+		expect(parseSurfaceSummary({ ...base, status: "archived" }).status).toBe("archived");
+		expect(() => parseSurfaceSummary({ ...base, status: "proposed" })).toThrow("surface.status");
 		expect(() => parseSurfaceSummary({ ...base, publishAsk: { ...ask, status: "accepted" } })).toThrow(
 			"surface.publishAsk.status",
 		);
@@ -610,6 +617,67 @@ describe("surfaces contracts", () => {
 				closedAt: null,
 			}),
 		).toThrow("session.changes[0].previewBaseChangeIds[0]");
+	});
+
+	it("cuts a change's path list to exactly what a session's reader takes", () => {
+		const now = "2026-12-02T04:00:00Z";
+		const surfaceId = randomUUID();
+		const sessionId = randomUUID();
+		const session = (affectedPaths: readonly string[]) => ({
+			id: sessionId,
+			surfaceId,
+			workerId: null,
+			title: "Many files",
+			prompt: "Change many files",
+			state: "ready",
+			originKind: "member",
+			originLabel: null,
+			explorationId: null,
+			explorationVariantLabel: null,
+			hasActiveChat: false,
+			question: null,
+			changes: [
+				{
+					id: randomUUID(),
+					sessionId,
+					surfaceId,
+					seq: 1,
+					title: "Many files",
+					summary: "",
+					kind: "git_range",
+					status: "staged",
+					parentSha: "a".repeat(40),
+					headSha: "b".repeat(40),
+					dependsOnChangeIds: [],
+					affectedPaths,
+					diffStats: { filesChanged: 900, additions: 42, deletions: 7 },
+					conflictPaths: null,
+					landedChangeNumber: null,
+					canUndo: false,
+					createdAt: now,
+					resolvedAt: null,
+				},
+			],
+			messages: [],
+			createdAt: now,
+			updatedAt: now,
+			closedAt: null,
+		});
+		const changed = Array.from(
+			{ length: SURFACE_MAX_CHANGE_PATHS + 7 },
+			(_, index) => `${index}/${"é".repeat(SURFACE_MAX_CHANGE_PATH_CHARS + 90)}`,
+		);
+		const cut = surfaceChangePaths(changed);
+		expect(cut).toHaveLength(SURFACE_MAX_CHANGE_PATHS);
+		expect(cut.every((path) => path.length === SURFACE_MAX_CHANGE_PATH_CHARS)).toBe(true);
+		expect(cut[0]).toBe(changed[0]?.slice(0, SURFACE_MAX_CHANGE_PATH_CHARS));
+		expect(parseSurfaceSession(session(cut)).changes[0]?.affectedPaths).toEqual(cut);
+		expect(() => parseSurfaceSession(session(changed))).toThrow("session.changes[0].affectedPaths");
+
+		const split = `${"a".repeat(SURFACE_MAX_CHANGE_PATH_CHARS - 1)}\u{1F600}`;
+		expect(surfaceChangePaths([split])).toEqual(["a".repeat(SURFACE_MAX_CHANGE_PATH_CHARS - 1)]);
+		expect(surfaceChangePaths([split.slice(1)])).toEqual([split.slice(1)]);
+		expect(surfaceChangePaths(["src/app.ts"])).toEqual(["src/app.ts"]);
 	});
 
 	it("parses optional optionGroupKey and optionGroupTitle on surface changes and rejects invalid slugs", () => {
@@ -1150,5 +1218,169 @@ describe("surfaces contracts", () => {
 
 		expect(resolveStudioFolderPath("/identity/", "tokens.json")).toBe("identity/tokens.json");
 		expect(resolveStudioFolderPath("/identity/", "identity/tokens.json")).toBe("identity/tokens.json");
+	});
+
+	it("classifies Direct-Apply surfaces consistently with surfaceLookKind and parses version history metadata", () => {
+		expect(
+			isDirectApplySurface({
+				archetype: "studio",
+				sourceKind: "folder",
+				kind: "identity",
+				slug: "identity",
+				icon: "spark",
+			}),
+		).toBe(true);
+		expect(
+			isDirectApplySurface({
+				archetype: "studio",
+				sourceKind: "folder",
+				kind: "custom",
+				slug: "notes",
+				icon: "page",
+			}),
+		).toBe(true);
+		expect(
+			isDirectApplySurface({
+				archetype: "live_build",
+				sourceKind: "code_repo",
+				kind: "dashboard",
+				slug: "server-analytics",
+				icon: "figure:bars",
+			}),
+		).toBe(true);
+		expect(
+			isDirectApplySurface({
+				archetype: "live_build",
+				sourceKind: "code_repo",
+				kind: "custom",
+				slug: "status-board",
+				icon: "star",
+			}),
+		).toBe(true);
+		expect(
+			isDirectApplySurface({
+				archetype: "live_build",
+				sourceKind: "code_repo",
+				kind: "custom",
+				slug: "marketing",
+				icon: "page",
+			}),
+		).toBe(false);
+		expect(
+			isDirectApplySurface({
+				archetype: "live_build",
+				sourceKind: "code_repo",
+				kind: "custom",
+				slug: "marketing",
+				icon: "globe",
+			}),
+		).toBe(false);
+		expect(
+			isDirectApplySurface({
+				archetype: "live_build",
+				sourceKind: "code_repo",
+				kind: "web_app",
+				slug: "shop",
+				icon: "figure:monitor",
+			}),
+		).toBe(false);
+		expect(
+			isDirectApplySurface({
+				archetype: "live_build",
+				sourceKind: "code_repo",
+				kind: "website",
+				slug: "website",
+				icon: "globe",
+			}),
+		).toBe(false);
+		expect(
+			isDirectApplySurface({
+				archetype: "ops",
+				sourceKind: "native_ops",
+				kind: "inbox",
+				slug: "inbox",
+				icon: "mail",
+			}),
+		).toBe(false);
+		expect(
+			isDirectApplySurface({
+				archetype: "live_build",
+				sourceKind: "code_repo",
+				kind: "web_app",
+				slug: "shop",
+				icon: "figure:monitor",
+				directApply: true,
+			}),
+		).toBe(true);
+
+		const surfaceId = randomUUID();
+		const jobId = randomUUID();
+		const summary = parseSurfaceSummary({
+			id: surfaceId,
+			slug: "server-analytics",
+			title: "Server Analytics",
+			group: "products",
+			archetype: "live_build",
+			kind: "dashboard",
+			status: "active",
+			icon: "figure:bars",
+			sourceKind: "code_repo",
+			repositoryKey: "surfaces/server-analytics",
+			folderRoot: null,
+			siteSlug: "stifteren-server-analytics",
+			previewMode: "static_site",
+			autoPublish: true,
+			directApply: true,
+			history: {
+				totalCount: 3,
+				cursorSeq: 2,
+				canBack: true,
+				canForward: true,
+				busy: false,
+				backTitle: "Add temperature cards",
+				forwardTitle: "Tune spread chart",
+				lastError: "Conflict on server.js",
+				lastErrorDirection: "back",
+			},
+			liveUrl: "https://stifteren-server-analytics.qorpera.site/",
+			hasUnpublishedChanges: false,
+			unpublishedChangeCount: 0,
+			sortOrder: 4,
+		});
+		expect(summary.directApply).toBe(true);
+		expect(summary.history).toEqual({
+			totalCount: 3,
+			cursorSeq: 2,
+			canBack: true,
+			canForward: true,
+			busy: false,
+			backTitle: "Add temperature cards",
+			forwardTitle: "Tune spread chart",
+			lastError: "Conflict on server.js",
+			lastErrorDirection: "back",
+		});
+
+		const stepped = parseStepSurfaceHistoryResult({
+			jobId,
+			surfaceId,
+			direction: "back",
+			fromSeq: 2,
+			toSeq: 1,
+			history: {
+				totalCount: 3,
+				cursorSeq: 2,
+				canBack: true,
+				canForward: true,
+				busy: true,
+				backTitle: "Add temperature cards",
+				forwardTitle: "Tune spread chart",
+			},
+		});
+		expect(stepped.direction).toBe("back");
+		expect(stepped.toSeq).toBe(1);
+		expect(stepped.history?.busy).toBe(true);
+		expect(() => parseStepSurfaceHistoryResult({ ...stepped, direction: "sideways" })).toThrow(
+			"stepHistory.direction",
+		);
 	});
 });

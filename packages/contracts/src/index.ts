@@ -11,6 +11,7 @@ export * from "./company-computer-native-endpoint.ts";
 export * from "./env-allowlist.ts";
 export * from "./folder-key.ts";
 export * from "./idle-rule.ts";
+export * from "./phone-calls.ts";
 export type {
 	KnownRpcName,
 	RpcArgName,
@@ -25,10 +26,14 @@ export * from "./surface-chart.ts";
 export * from "./surface-colors.ts";
 export * from "./surface-economics.ts";
 export * from "./surface-layout.ts";
+export * from "./surface-library.ts";
 export * from "./surface-merge.ts";
+export * from "./surface-report.ts";
 export * from "./surface-shared-assets.ts";
 export * from "./surface-strategy.ts";
+export * from "./surface-talk.ts";
 export * from "./surface-tour.ts";
+export * from "./surface-why.ts";
 export * from "./surfaces.ts";
 export * from "./trace.ts";
 export * from "./wire-values.ts";
