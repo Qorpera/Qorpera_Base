@@ -2086,6 +2086,7 @@ export class Gateway {
 		const held = { cut: false };
 		let lost;
 		let discarded = false;
+		let actorP = null;
 		const onClientError = (error) => {
 			lost ??= error;
 		};
@@ -2106,7 +2107,7 @@ export class Gateway {
 			);
 			const txid = (full ? started[started.length - 2] : started[started.length - 1]).rows[0].txid;
 			const before = full ? Number(started[started.length - 1].rows[0].rows) : 0;
-			const actorP = isTest ? Promise.resolve() : this.#actorLine(ready.database, txid, actor, { asyncCommit: true });
+			actorP = isTest ? Promise.resolve() : this.#actorLine(ready.database, txid, actor, { asyncCommit: true });
 			actorP.catch(() => undefined);
 			const answer = await work(client, undone, held);
 			const [checked] = await Promise.all([
@@ -2151,6 +2152,7 @@ export class Gateway {
 			throw storeProblem(error);
 		} finally {
 			client.removeListener("error", onClientError);
+			if (actorP) await actorP.catch(() => undefined);
 			if (!held.cut) {
 				if (!lost && !discarded)
 					await client.query("discard all").catch((error) => {
@@ -2176,6 +2178,7 @@ export class Gateway {
 		const held = { cut: false };
 		let lost;
 		let discarded = false;
+		let actorP = null;
 		const onClientError = (error) => {
 			lost ??= error;
 		};
@@ -2206,7 +2209,7 @@ export class Gateway {
 			const started = await client.query(beginSql);
 			const txid = (full ? started[started.length - 2] : started[started.length - 1]).rows[0].txid;
 			const before = full ? Number(started[started.length - 1].rows[0].rows) : 0;
-			const actorP = isTest ? Promise.resolve() : this.#actorLine(ready.database, txid, actor, { asyncCommit: true });
+			actorP = isTest ? Promise.resolve() : this.#actorLine(ready.database, txid, actor, { asyncCommit: true });
 			actorP.catch(() => undefined);
 			let queryP;
 			let checkP;
@@ -2272,6 +2275,7 @@ export class Gateway {
 			throw error;
 		} finally {
 			client.removeListener("error", onClientError);
+			if (actorP) await actorP.catch(() => undefined);
 			if (!held.cut) {
 				if (!lost && !discarded)
 					await client.query("discard all").catch((error) => {

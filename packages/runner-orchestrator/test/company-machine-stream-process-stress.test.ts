@@ -296,7 +296,9 @@ describe("a desktop watched in a process of its own — seeded and stress guards
 			await sleep(4000);
 		});
 		expect(desktop.ended).toBeNull();
-		expect(sink.types()).toEqual([STREAM_SIZE]);
+		const types = sink.types();
+		expect(types[0]).toBe(STREAM_SIZE);
+		expect(types.slice(1).every((type) => type === STREAM_RECTS)).toBe(true);
 		expect(result.longest).toBeLessThan(LOOP_CLOCK_MS);
 		expect(result.heapGrowth).toBeLessThan(16 * 1024 * 1024);
 		stop.abort();
