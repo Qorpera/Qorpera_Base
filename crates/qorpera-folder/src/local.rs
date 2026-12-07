@@ -177,9 +177,15 @@ fn note_mirror_ancestors(dirs: &mut CacheDirs, dir: &str) {
 	}
 }
 
+struct InodeEntry {
+	names: Vec<(Up, String, Area)>,
+	// WHY: AtomicU64 lets shared-read lookup paths increment kernel lookup refcounts atomically before releasing self.names.
+	lookups: AtomicU64,
+}
+
 #[derive(Default)]
 struct Names {
-	by_ino: HashMap<u64, Vec<(Up, String, Area)>>,
+	by_ino: HashMap<u64, InodeEntry>,
 	child_refs: HashMap<u64, usize>,
 	deferred_forgets: HashSet<u64>,
 	gen: u64,
@@ -209,7 +215,28 @@ impl Names {
 	}
 
 	fn get(&self, ino: &u64) -> Option<&Vec<(Up, String, Area)>> {
-		self.by_ino.get(ino)
+		self.by_ino.get(ino).map(|entry| &entry.names)
+	}
+
+	fn lookups_of(&self, ino: u64) -> u64 {
+		self.by_ino.get(&ino).map_or(0, |entry| entry.lookups.load(Ordering::Relaxed))
+	}
+
+	fn add_lookups(&mut self, ino: u64, count: u64) {
+		if count > 0 {
+			if let Some(entry) = self.by_ino.get_mut(&ino) {
+				*entry.lookups.get_mut() += count;
+			}
+		}
+	}
+
+	fn hold(&self, ino: u64) -> bool {
+		if let Some(entry) = self.by_ino.get(&ino) {
+			entry.lookups.fetch_add(1, Ordering::Relaxed);
+			true
+		} else {
+			false
+		}
 	}
 
 	fn bump_gen(&mut self) {
@@ -219,37 +246,47 @@ impl Names {
 	#[cfg(test)]
 	fn insert(&mut self, ino: u64, entries: Vec<(Up, String, Area)>) {
 		self.deferred_forgets.remove(&ino);
-		if let Some(old) = self.by_ino.insert(ino, entries) {
-			for (up, _, _) in old {
+		if let Some(old) = self.by_ino.insert(ino, InodeEntry { names: entries, lookups: AtomicU64::new(0) }) {
+			for (up, _, _) in old.names {
 				sub_child_ref(&mut self.child_refs, &up);
 			}
 		}
 		if let Some(cur) = self.by_ino.get(&ino) {
-			for (up, _, _) in cur {
+			for (up, _, _) in &cur.names {
 				add_child_ref(&mut self.child_refs, up);
 			}
 		}
 	}
 
-	fn already_known(&self, ino: u64, up: &Up, name: &str, area: Area, is_dir: bool) -> bool {
+	fn already_known(&self, ino: u64, up: &Up, name: &str, area: Area, is_dir: bool, hold: bool) -> bool {
 		if self.deferred_forgets.contains(&ino) {
 			return false;
 		}
-		match self.by_ino.get(&ino) {
-			Some(all) => {
-				if is_dir {
-					all.len() == 1 && all[0].0 == *up && all[0].1 == name && all[0].2 == area
-				} else {
-					all.last().is_some_and(|(u, n, a)| u == up && n == name && *a == area)
-				}
-			}
-			None => false,
+		let Some(entry) = self.by_ino.get(&ino) else { return false };
+		let matched = if is_dir {
+			entry.names.len() == 1
+				&& entry.names[0].0 == *up
+				&& entry.names[0].1 == name
+				&& entry.names[0].2 == area
+		} else {
+			entry.names.last().is_some_and(|(u, n, a)| u == up && n == name && *a == area)
+		};
+		if matched && hold {
+			entry.lookups.fetch_add(1, Ordering::Relaxed);
 		}
+		matched
 	}
 
-	fn known(&mut self, ino: u64, up: Up, name: &str, area: Area, is_dir: bool) {
+	fn known(&mut self, ino: u64, up: Up, name: &str, area: Area, is_dir: bool, hold: bool) {
 		self.deferred_forgets.remove(&ino);
-		let all = self.by_ino.entry(ino).or_default();
+		let entry = self
+			.by_ino
+			.entry(ino)
+			.or_insert_with(|| InodeEntry { names: Vec::new(), lookups: AtomicU64::new(0) });
+		if hold {
+			*entry.lookups.get_mut() += 1;
+		}
+		let all = &mut entry.names;
 		if is_dir {
 			// WHY: Directories have a single parent on POSIX; retaining stale prior parents across cross-mount renames can create a cycle in chain().
 			for (old_up, _, _) in all.drain(..) {
@@ -270,8 +307,8 @@ impl Names {
 	}
 
 	fn forget(&mut self, ino: u64, up: &Up, name: &str) {
-		if let Some(all) = self.by_ino.get_mut(&ino) {
-			all.retain(|(u, n, _)| {
+		if let Some(entry) = self.by_ino.get_mut(&ino) {
+			entry.names.retain(|(u, n, _)| {
 				if u == up && n == name {
 					sub_child_ref(&mut self.child_refs, u);
 					false
@@ -279,7 +316,7 @@ impl Names {
 					true
 				}
 			});
-			if all.is_empty() {
+			if entry.names.is_empty() {
 				self.by_ino.remove(&ino);
 				self.deferred_forgets.remove(&ino);
 			}
@@ -288,8 +325,8 @@ impl Names {
 
 	fn forget_all(&mut self, gone: impl Fn(&Up, &str, Area) -> bool) {
 		let mut any_empty = false;
-		for all in self.by_ino.values_mut() {
-			all.retain(|(up, name, area)| {
+		for entry in self.by_ino.values_mut() {
+			entry.names.retain(|(up, name, area)| {
 				if gone(up, name, *area) {
 					sub_child_ref(&mut self.child_refs, up);
 					false
@@ -297,7 +334,7 @@ impl Names {
 					true
 				}
 			});
-			if all.is_empty() {
+			if entry.names.is_empty() {
 				any_empty = true;
 			}
 		}
@@ -305,8 +342,8 @@ impl Names {
 			return;
 		}
 		loop {
-			self.by_ino.retain(|ino, all| {
-				if all.is_empty() {
+			self.by_ino.retain(|ino, entry| {
+				if entry.names.is_empty() {
 					self.deferred_forgets.remove(ino);
 					false
 				} else {
@@ -315,9 +352,9 @@ impl Names {
 			});
 			let named: HashSet<u64> = self.by_ino.keys().copied().collect();
 			let mut changed = false;
-			for all in self.by_ino.values_mut() {
-				let len = all.len();
-				all.retain(|(up, _, _)| {
+			for entry in self.by_ino.values_mut() {
+				let len = entry.names.len();
+				entry.names.retain(|(up, _, _)| {
 					if matches!(up, Up::Local(ino) if !named.contains(ino)) {
 						sub_child_ref(&mut self.child_refs, up);
 						false
@@ -325,7 +362,7 @@ impl Names {
 						true
 					}
 				});
-				if all.len() != len {
+				if entry.names.len() != len {
 					changed = true;
 				}
 			}
@@ -336,8 +373,8 @@ impl Names {
 	}
 
 	fn rewrite_mount_prefix(&mut self, from: &str, to: &str) {
-		for all in self.by_ino.values_mut() {
-			for (up, _, area) in all.iter_mut() {
+		for entry in self.by_ino.values_mut() {
+			for (up, _, area) in entry.names.iter_mut() {
 				if let (Up::Mount(p), Area::Cache) = (&*up, *area) {
 					if under(p, from) {
 						*up = Up::Mount(format!("{to}{}", &p[from.len()..]));
@@ -348,8 +385,8 @@ impl Names {
 	}
 
 	fn reparent_local(&mut self, old_parent: u64, new_mount: &str, joined: Option<&HashSet<String>>) {
-		for all in self.by_ino.values_mut() {
-			for (up, n, area) in all.iter_mut() {
+		for entry in self.by_ino.values_mut() {
+			for (up, n, area) in entry.names.iter_mut() {
 				if *up == Up::Local(old_parent)
 					&& *area == Area::Cache
 					&& joined.is_none_or(|j| j.contains(n.as_str()))
@@ -361,13 +398,20 @@ impl Names {
 		}
 	}
 
-	fn prune_inode(&mut self, ino: u64, is_busy: impl Fn(u64) -> bool) -> Vec<u64> {
+	fn prune_inode(&mut self, ino: u64, count: u64, is_busy: impl Fn(u64) -> bool) -> Vec<u64> {
 		let mut removed = Vec::new();
-		if !self.by_ino.contains_key(&ino) {
-			self.deferred_forgets.remove(&ino);
-			return removed;
-		}
-		if is_busy(ino) {
+		let remaining = match self.by_ino.get_mut(&ino) {
+			Some(entry) => {
+				let lookups = entry.lookups.get_mut();
+				*lookups = lookups.saturating_sub(count);
+				*lookups
+			}
+			None => {
+				self.deferred_forgets.remove(&ino);
+				return removed;
+			}
+		};
+		if remaining > 0 || is_busy(ino) {
 			return removed;
 		}
 		if self.child_refs.get(&ino).copied().unwrap_or(0) > 0 {
@@ -376,13 +420,16 @@ impl Names {
 		}
 		let mut stack = vec![ino];
 		while let Some(cur) = stack.pop() {
-			if self.child_refs.get(&cur).copied().unwrap_or(0) > 0 || is_busy(cur) {
+			if self.child_refs.get(&cur).copied().unwrap_or(0) > 0
+				|| is_busy(cur)
+				|| self.by_ino.get_mut(&cur).is_some_and(|e| *e.lookups.get_mut() > 0)
+			{
 				continue;
 			}
 			self.deferred_forgets.remove(&cur);
-			if let Some(entries) = self.by_ino.remove(&cur) {
+			if let Some(entry) = self.by_ino.remove(&cur) {
 				removed.push(cur);
-				for (up, _, _) in entries {
+				for (up, _, _) in entry.names {
 					if let Some(parent_zero) = sub_child_ref(&mut self.child_refs, &up) {
 						if self.deferred_forgets.contains(&parent_zero) {
 							stack.push(parent_zero);
@@ -711,7 +758,7 @@ fn set_times(place: &File, times: (Option<std::time::SystemTime>, Option<std::ti
 }
 
 fn known(names: &mut Names, ino: u64, up: Up, name: &str, area: Area, is_dir: bool) {
-	names.known(ino, up, name, area, is_dir);
+	names.known(ino, up, name, area, is_dir, false);
 }
 
 fn forget(names: &mut Names, ino: u64, up: &Up, name: &str) {
@@ -1087,13 +1134,33 @@ impl Local {
 		HeldRead { names, lock }
 	}
 
-	pub fn forget_inode(&self, ino: u64) {
+	pub fn hold_inode(&self, ino: u64) -> bool {
+		self.names.read().unwrap().hold(ino)
+	}
+
+	pub fn forget_inode(&self, ino: u64, count: u64) {
+		self.forget_inodes_counts(&[(ino, count)]);
+	}
+
+	pub fn forget_inodes(&self, inodes: &[u64]) {
+		if inodes.is_empty() {
+			return;
+		}
+		let counts: Vec<(u64, u64)> = inodes.iter().map(|&ino| (ino, 1)).collect();
+		self.forget_inodes_counts(&counts);
+	}
+
+	fn forget_inodes_counts(&self, inodes: &[(u64, u64)]) {
 		let removed = {
 			let mut names = self.names.write().unwrap();
-			names.prune_inode(ino, |id| {
-				self.sealed.lock().unwrap().contains_key(&id)
-					|| self.handles.lock().unwrap().values().any(|h| h.ino == id)
-			})
+			let mut all_removed = Vec::new();
+			for &(ino, count) in inodes {
+				all_removed.extend(names.prune_inode(ino, count, |id| {
+					self.sealed.lock().unwrap().contains_key(&id)
+						|| self.handles.lock().unwrap().values().any(|h| h.ino == id)
+				}));
+			}
+			all_removed
 		};
 		if !removed.is_empty() {
 			let mut reached = self.reached.lock().unwrap();
@@ -1860,6 +1927,14 @@ impl Local {
 	}
 
 	pub fn entry(&self, up: Up, name: &str, area: Area) -> Result<FileAttr, i32> {
+		self.entry_inner(up, name, area, false)
+	}
+
+	pub fn entry_held(&self, up: Up, name: &str, area: Area) -> Result<FileAttr, i32> {
+		self.entry_inner(up, name, area, true)
+	}
+
+	fn entry_inner(&self, up: Up, name: &str, area: Area, hold: bool) -> Result<FileAttr, i32> {
 		let (ino, is_dir, attr, gen, resolved_area, needs_insert) = {
 			let names = self.names_shared();
 			let gen = names.gen;
@@ -1867,28 +1942,28 @@ impl Local {
 			let meta = fs::symlink_metadata(disk.path()).map_err(errno)?;
 			let ino = self.id(resolved_area, &meta)?;
 			let is_dir = meta.is_dir();
-			let needs_insert = !names.already_known(ino, &up, name, resolved_area, is_dir);
+			let needs_insert = !names.already_known(ino, &up, name, resolved_area, is_dir, hold);
 			(ino, is_dir, self.attr(ino, &meta), gen, resolved_area, needs_insert)
 		};
 		if needs_insert {
 			if !self.shared() {
 				let mut names = self.names.write().unwrap();
 				if names.gen == gen {
-					names.known(ino, up, name, resolved_area, is_dir);
+					names.known(ino, up, name, resolved_area, is_dir, hold);
 					return Ok(attr);
 				}
 			}
 			let mut names = self.names();
 			let (disk, resolved_area) = self.disk_under(&names, &up, name, area)?;
-			return self.known_at(&mut names, up, name, resolved_area, &disk);
+			return self.known_at(&mut names, up, name, resolved_area, &disk, hold);
 		}
 		Ok(attr)
 	}
 
-	fn known_at(&self, names: &mut Names, up: Up, name: &str, area: Area, disk: &Disk) -> Result<FileAttr, i32> {
+	fn known_at(&self, names: &mut Names, up: Up, name: &str, area: Area, disk: &Disk, hold: bool) -> Result<FileAttr, i32> {
 		let meta = fs::symlink_metadata(disk.path()).map_err(errno)?;
 		let ino = self.id(area, &meta)?;
-		known(names, ino, up, name, area, meta.is_dir());
+		names.known(ino, up, name, area, meta.is_dir(), hold);
 		Ok(self.attr(ino, &meta))
 	}
 
@@ -1937,6 +2012,14 @@ impl Local {
 	}
 
 	pub fn entries_of_plus(&self, dir: &str, area: Area) -> Vec<(u64, FileType, String, FileAttr)> {
+		self.entries_of_plus_inner(dir, area, false)
+	}
+
+	pub fn entries_of_plus_held(&self, dir: &str, area: Area) -> Vec<(u64, FileType, String, FileAttr)> {
+		self.entries_of_plus_inner(dir, area, true)
+	}
+
+	fn entries_of_plus_inner(&self, dir: &str, area: Area, hold: bool) -> Vec<(u64, FileType, String, FileAttr)> {
 		let (out, to_insert, gen) = {
 			let names = self.names_shared();
 			let gen = names.gen;
@@ -1951,22 +2034,32 @@ impl Local {
 				};
 				let Ok(ino) = self.id(area, &meta) else { continue };
 				let is_dir = meta.is_dir();
-				if !names.already_known(ino, &up, &name, area, is_dir) {
+				if !names.already_known(ino, &up, &name, area, is_dir, false) {
 					to_insert.push((ino, name.clone(), is_dir));
 				}
 				out.push((ino, kind(&meta.file_type()), name, self.attr(ino, &meta)));
 			}
+			if to_insert.is_empty() {
+				if hold {
+					for (ino, _, _, _) in &out {
+						names.hold(*ino);
+					}
+				}
+				return out;
+			}
 			(out, to_insert, gen)
 		};
-		if to_insert.is_empty() {
-			return out;
-		}
 		if !self.shared() {
 			let mut names = self.names.write().unwrap();
 			if names.gen == gen {
 				let up = Up::Mount(dir.to_string());
 				for (ino, name, is_dir) in to_insert {
-					names.known(ino, up.clone(), &name, area, is_dir);
+					names.known(ino, up.clone(), &name, area, is_dir, false);
+				}
+				if hold {
+					for (ino, _, _, _) in &out {
+						names.hold(*ino);
+					}
 				}
 				return out;
 			}
@@ -1980,13 +2073,13 @@ impl Local {
 				continue;
 			};
 			let Ok(ino) = self.id(area, &meta) else { continue };
-			known(&mut names, ino, Up::Mount(dir.to_string()), &name, area, meta.is_dir());
+			names.known(ino, Up::Mount(dir.to_string()), &name, area, meta.is_dir(), hold);
 			out.push((ino, kind(&meta.file_type()), name, self.attr(ino, &meta)));
 		}
 		out
 	}
 
-	pub fn children_plus(&self, ino: u64) -> Result<Vec<(u64, FileType, String, FileAttr)>, i32> {
+	pub fn children_plus_held(&self, ino: u64) -> Result<Vec<(u64, FileType, String, FileAttr)>, i32> {
 		let (out, to_insert, gen, area) = {
 			let names = self.names_shared();
 			let gen = names.gen;
@@ -2005,21 +2098,27 @@ impl Local {
 				};
 				let Ok(child) = self.id(area, &meta) else { continue };
 				let is_dir = meta.is_dir();
-				if !names.already_known(child, &up, &name, area, is_dir) {
+				if !names.already_known(child, &up, &name, area, is_dir, false) {
 					to_insert.push((child, name.clone(), is_dir));
 				}
 				out.push((child, kind(&meta.file_type()), name, self.attr(child, &meta)));
 			}
+			if to_insert.is_empty() {
+				for (child, _, _, _) in &out {
+					names.hold(*child);
+				}
+				return Ok(out);
+			}
 			(out, to_insert, gen, area)
 		};
-		if to_insert.is_empty() {
-			return Ok(out);
-		}
 		if !self.shared() {
 			let mut names = self.names.write().unwrap();
 			if names.gen == gen {
 				for (child, name, is_dir) in to_insert {
-					names.known(child, Up::Local(ino), &name, area, is_dir);
+					names.known(child, Up::Local(ino), &name, area, is_dir, false);
+				}
+				for (child, _, _, _) in &out {
+					names.hold(*child);
 				}
 				return Ok(out);
 			}
@@ -2037,7 +2136,7 @@ impl Local {
 				continue;
 			};
 			let Ok(child) = self.id(area, &meta) else { continue };
-			known(&mut names, child, Up::Local(ino), &name, area, meta.is_dir());
+			names.known(child, Up::Local(ino), &name, area, meta.is_dir(), true);
 			out.push((child, kind(&meta.file_type()), name, self.attr(child, &meta)));
 		}
 		Ok(out)
@@ -2084,7 +2183,7 @@ impl Local {
 					file.set_len(0).map_err(errno)?;
 				}
 				let meta = file.metadata().map_err(errno)?;
-				known(&mut names, ino, up.clone(), name, area, meta.is_dir());
+				names.known(ino, up.clone(), name, area, meta.is_dir(), true);
 				let fh = self.hold(file, ino, flags, top.keep());
 				drop(names);
 				Ok((self.attr(ino, &meta), fh))
@@ -2100,7 +2199,7 @@ impl Local {
 				let (disk, area) = self.disk_under(&names, &up, name, area)?;
 				let _record = self.record_new(&up, name, &disk, area, kind)?;
 				fs::DirBuilder::new().mode(mode & 0o7777).create(disk.path()).map_err(errno)?;
-				Ok(self.known_at(&mut names, up.clone(), name, area, &disk)?)
+				Ok(self.known_at(&mut names, up.clone(), name, area, &disk, true)?)
 			},
 		)
 	}
@@ -2113,7 +2212,7 @@ impl Local {
 				let (disk, area) = self.disk_under(&names, &up, name, area)?;
 				let _record = self.record_new(&up, name, &disk, area, kind)?;
 				std::os::unix::fs::symlink(target, disk.path()).map_err(errno)?;
-				Ok(self.known_at(&mut names, up.clone(), name, area, &disk)?)
+				Ok(self.known_at(&mut names, up.clone(), name, area, &disk, true)?)
 			},
 		)
 	}
@@ -2140,7 +2239,7 @@ impl Local {
 				let (to, area) = self.disk_under(&names, &up, name, area)?;
 				let _record = self.record_new(&up, name, &to, area, kind)?;
 				fs::hard_link(from.path(), to.path()).map_err(errno)?;
-				Ok(self.known_at(&mut names, up.clone(), name, area, &to)?)
+				Ok(self.known_at(&mut names, up.clone(), name, area, &to, true)?)
 			},
 		)
 	}
@@ -2365,15 +2464,19 @@ impl Local {
 					self.pause("records_renamed");
 					self.records_renamed(from, to, kind, exchange);
 				}
-				if let Some((ino, _)) = replaced_info {
-					forget(&mut names, ino, to.0, to.1);
+				if let Some((ino, is_dir)) = replaced_info {
+					if exchange {
+						known(&mut names, ino, from.0.clone(), from.1, area, is_dir);
+					}
+					if !exchange || !is_dir {
+						forget(&mut names, ino, to.0, to.1);
+					}
 				}
 				if let Some((ino, is_dir)) = moved_info {
-					forget(&mut names, ino, from.0, from.1);
 					known(&mut names, ino, to.0.clone(), to.1, area, is_dir);
-				}
-				if let (true, Some((ino, is_dir))) = (exchange, replaced_info) {
-					known(&mut names, ino, from.0.clone(), from.1, area, is_dir);
+					if !is_dir {
+						forget(&mut names, ino, from.0, from.1);
+					}
 				}
 				Ok((moved, replaced))
 			},
@@ -2659,18 +2762,26 @@ impl Local {
 					let _record = self.record_new(up, name, &target, area, kind)?;
 					let flags = if replaced.is_some() { libc::RENAME_EXCHANGE } else { libc::RENAME_NOREPLACE };
 					renameat2(&temp, &target.path(), flags)?;
+					let replaced_lookups = replaced.map_or(0, |old| names.lookups_of(old));
 					if let Some(old) = replaced {
 						forget(&mut names, old, up, name);
 					}
 					known(&mut names, ino, up.clone(), name, area, false);
-					Ok((ino, replaced))
+					Ok((ino, replaced, replaced_lookups))
 				},
 			)
 		});
 		match placed {
-			Ok((ino, replaced)) => {
-				Ok(Placed { local: self, up: up.clone(), name: name.to_string(), area, aside: temp, ino, replaced })
-			}
+			Ok((ino, replaced, replaced_lookups)) => Ok(Placed {
+				local: self,
+				up: up.clone(),
+				name: name.to_string(),
+				area,
+				aside: temp,
+				ino,
+				replaced,
+				replaced_lookups,
+			}),
 			Err(e) => {
 				let _ = fs::remove_file(&temp);
 				Err(e)
@@ -2724,6 +2835,7 @@ pub struct Placed<'a> {
 	aside: PathBuf,
 	ino: u64,
 	replaced: Option<u64>,
+	replaced_lookups: u64,
 }
 
 impl Placed<'_> {
@@ -2753,6 +2865,7 @@ impl Placed<'_> {
 					forget(&mut names, self.ino, up, name);
 					if let Some(old) = self.replaced {
 						known(&mut names, old, up.clone(), name, area, false);
+						names.add_lookups(old, self.replaced_lookups);
 					}
 				}
 				Ok(())
@@ -2910,7 +3023,7 @@ mod tests {
 		l.rename((&Up::Local(hooks_ino), "pre-commit"), (&Up::Local(hooks_ino), "post-commit"), Area::Git, true, false, None)
 			.unwrap();
 		assert_eq!(l.path(attr.ino.0).unwrap().0, "code/o/n/repo.git/hooks/post-commit");
-		let names: Vec<String> = l.children_plus(hooks_ino).unwrap().into_iter().map(|c| c.2).collect();
+		let names: Vec<String> = l.children_plus_held(hooks_ino).unwrap().into_iter().map(|c| c.2).collect();
 		assert_eq!(names, ["post-commit"]);
 		let roots: Vec<String> = l.entries_of("code/o/n/repo.git", Area::Git).into_iter().map(|c| c.2).collect();
 		assert_eq!(roots, ["hooks"]);
@@ -3863,13 +3976,13 @@ mod tests {
 		assert_eq!(made("new", libc::O_WRONLY), Err(libc::ESTALE));
 		assert_eq!(a.mkdir(Up::Local(d), "f", Area::Cache, 0o755, None).map(drop), Err(libc::ESTALE));
 		assert_eq!(a.entry(Up::Local(d), "x", Area::Cache).map(drop), Err(libc::ESTALE));
-		assert_eq!(a.children_plus(d).map(drop), Err(libc::ESTALE));
+		assert_eq!(a.children_plus_held(d).map(drop), Err(libc::ESTALE));
 		assert_eq!(fs::read(outside.join("x")).unwrap(), b"host bytes");
 		assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
 		fs::remove_file(a.disk(Area::Cache, "c/d")).unwrap();
 		b.mkdir(up.clone(), "d", Area::Cache, 0o755, None).unwrap();
 		assert_eq!(made("new", libc::O_WRONLY), Err(libc::ESTALE));
-		assert_eq!(a.children_plus(d).map(drop), Err(libc::ESTALE));
+		assert_eq!(a.children_plus_held(d).map(drop), Err(libc::ESTALE));
 		assert_eq!(fs::read_dir(a.disk(Area::Cache, "c/d")).unwrap().count(), 0);
 		assert_eq!(fs::read(a.disk(Area::Cache, "c/e").join("x")).unwrap(), b"keep");
 		drop((a, b));
@@ -4137,20 +4250,45 @@ mod tests {
 		let sub = l.mkdir(Up::Local(top.ino.0), "pkg", Area::Cache, 0o755, None).unwrap();
 		let (file, fh) = l.create(Up::Local(sub.ino.0), "index.js", Area::Cache, 0o644, libc::O_RDWR, None).unwrap();
 
-		l.forget_inode(file.ino.0);
+		l.forget_inode(file.ino.0, 1);
 		assert!(l.name(file.ino.0).is_some());
 
-		l.forget_inode(sub.ino.0);
+		l.forget_inode(sub.ino.0, 1);
 		assert!(l.name(sub.ino.0).is_some());
 
 		l.release(fh);
-		l.forget_inode(file.ino.0);
+		l.forget_inode(file.ino.0, 1);
 		assert!(l.name(file.ino.0).is_none());
 		assert!(l.name(sub.ino.0).is_none());
 		assert!(l.name(top.ino.0).is_some());
 
-		l.forget_inode(top.ino.0);
+		l.forget_inode(top.ino.0, 1);
 		assert!(l.name(top.ino.0).is_none());
+		fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn forget_inode_respects_concurrent_entry_held_and_preserves_lookups_across_rename() {
+		let (l, dir) = local("forget-race", "v1");
+		let up = Up::Mount("code/o/n/worktrees/w".to_string());
+		let placed = l.place(&up, "out.log", Area::Cache, b"built", false, false, None).unwrap();
+		placed.keep();
+
+		let first = l.entry_held(up.clone(), "out.log", Area::Cache).unwrap();
+		let second = l.entry_held(up.clone(), "out.log", Area::Cache).unwrap();
+		assert_eq!(first.ino.0, second.ino.0);
+
+		l.forget_inode(first.ino.0, 1);
+		assert!(l.name(first.ino.0).is_some());
+
+		l.rename((&up, "out.log"), (&up, "moved.log"), Area::Cache, false, false, None).unwrap();
+		let again = l.entry_held(up.clone(), "moved.log", Area::Cache).unwrap();
+		assert_eq!(again.ino.0, first.ino.0);
+
+		l.forget_inode(first.ino.0, 1);
+		assert!(l.name(first.ino.0).is_some());
+		l.forget_inode(first.ino.0, 1);
+		assert!(l.name(first.ino.0).is_none());
 		fs::remove_dir_all(&dir).unwrap();
 	}
 

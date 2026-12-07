@@ -817,7 +817,7 @@ impl FolderFs {
 				let ttl = self.ttl(&up, area);
 				let absent = area == Area::Cache && matches!(up, Up::Local(_)) && self.s.kernel.on();
 				let _held = self.s.kernel.hold(&up, name, ttl);
-				let found = local.entry(up, name, area);
+				let found = local.entry_held(up, name, area);
 				self.s.kernel.slow(name);
 				match found {
 					Ok(attr) => self.entry(reply, &ttl, &attr),
@@ -835,7 +835,7 @@ impl FolderFs {
 		let Some(dir) = self.s.cache_dir(parent) else { return Some(reply) };
 		let up = Up::Mount(dir);
 		let ttl = self.ttl(&up, Area::Cache);
-		match local.entry(up, name, Area::Cache) {
+		match local.entry_held(up, name, Area::Cache) {
 			Ok(attr) => self.entry(reply, &ttl, &attr),
 			Err(_) => return Some(reply),
 		}
@@ -859,7 +859,7 @@ impl FolderFs {
 		}
 		let listed = self.local().and_then(|l| {
 			let top = l.hold_dir(ino)?;
-			let children = l.children_plus(ino);
+			let children = l.children_plus_held(ino);
 			if let (Err(_), Some(key)) = (&children, top) {
 				l.let_go_top(key);
 			}
@@ -868,28 +868,35 @@ impl FolderFs {
 		match listed {
 			Ok((children, top)) => {
 				let mut entries = Vec::with_capacity(children.len() + 2);
+				let mut held = Vec::with_capacity(children.len());
 				entries.push(DirItem { ino, kind: FileType::Directory, name: ".".to_string(), plus: DirPlus::Dot });
 				entries.push(DirItem { ino, kind: FileType::Directory, name: "..".to_string(), plus: DirPlus::Dot });
-				entries.extend(
-					children
-						.into_iter()
-						.map(|(c_ino, kind, name, attr)| DirItem { ino: c_ino, kind, name, plus: DirPlus::Local(attr) }),
-				);
-				reply.opened(self.s.handle(Handle::Dir(Arc::new(entries), top, Vec::new())), FopenFlags::empty());
+				for (c_ino, kind, name, attr) in children {
+					held.push(c_ino);
+					entries.push(DirItem { ino: c_ino, kind, name, plus: DirPlus::Local(attr) });
+				}
+				reply.opened(self.s.handle(Handle::Dir(Arc::new(entries), top, held)), FopenFlags::empty());
 			}
 			Err(e) => reply.error(Errno::from_i32(e)),
 		}
 		None
 	}
 
-	pub(super) fn merge_local(&self, ino: u64, dir: &str, entries: &mut Vec<DirItem>) -> Result<(), i32> {
+	pub(super) fn merge_local(
+		&self,
+		ino: u64,
+		dir: &str,
+		entries: &mut Vec<DirItem>,
+		holds: &mut Vec<u64>,
+	) -> Result<(), i32> {
 		let Some(local) = &self.s.local else { return Ok(()) };
 		if let Some(seed) = local::seed_of(dir).filter(|_| !self.s.code_host) {
 			self.s.seed(local, &seed)?;
 			entries.retain(|e| !local::git_file(&join(dir, &e.name)));
+			let git_entries = local.entries_of_plus_held(dir, Area::Git);
+			holds.extend(git_entries.iter().map(|(c_ino, ..)| *c_ino));
 			entries.extend(
-				local
-					.entries_of_plus(dir, Area::Git)
+				git_entries
 					.into_iter()
 					.map(|(c_ino, kind, name, attr)| DirItem { ino: c_ino, kind, name, plus: DirPlus::Local(attr) }),
 			);
@@ -913,7 +920,9 @@ impl FolderFs {
 			};
 			local.mirrors(dir).into_iter().filter(no_folder).collect::<Vec<_>>()
 		};
-		let mut cached = if has_room { local.entries_of_plus(dir, Area::Cache) } else { Vec::new() };
+		let holds_start = holds.len();
+		let mut cached = if has_room { local.entries_of_plus_held(dir, Area::Cache) } else { Vec::new() };
+		holds.extend(cached.iter().map(|(c_ino, ..)| *c_ino));
 		let collides = !cached.is_empty() && {
 			let entry_names: HashSet<&str> = entries.iter().map(|e| e.name.as_str()).collect();
 			cached.iter().any(|c| entry_names.contains(c.2.as_str()))
@@ -946,8 +955,15 @@ impl FolderFs {
 			}
 		}
 		if changed {
+			let old_holds: Vec<u64> = holds.drain(holds_start..).collect();
+			local.forget_inodes(&old_holds);
 			let Ok(dir) = self.s.path_of(ino) else { return Ok(()) };
-			cached = if local.may_have_cache_room(&dir) { local.entries_of_plus(&dir, Area::Cache) } else { Vec::new() };
+			cached = if local.may_have_cache_room(&dir) {
+				local.entries_of_plus_held(&dir, Area::Cache)
+			} else {
+				Vec::new()
+			};
+			holds.extend(cached.iter().map(|(c_ino, ..)| *c_ino));
 		}
 		if !cached.is_empty() {
 			let to_add: Vec<DirItem> = {
@@ -1024,6 +1040,7 @@ impl FolderFs {
 							Ok(()) => {
 								let Some(reply) = self.noted(attr.ino.0, reply) else {
 									local.release(fh);
+									local.forget_inode(attr.ino.0, 1);
 									return None;
 								};
 								self.s.kernel.hand(attr.ino.0);
@@ -1033,6 +1050,7 @@ impl FolderFs {
 							}
 							Err(e) => {
 								local.release(fh);
+								local.forget_inode(attr.ino.0, 1);
 								reply.error(Errno::from_i32(e))
 							}
 						}
@@ -1161,7 +1179,10 @@ impl FolderFs {
 		let _held = self.s.kernel.hold(&up, name, ttl);
 		let made = local.mkdir(up, name, area, mode, kind).and_then(|attr| {
 			self.s.made(local, parent, name, true);
-			self.tell(area, || vec![Change::name(dir, name)])?;
+			if let Err(e) = self.tell(area, || vec![Change::name(dir, name)]) {
+				local.forget_inode(attr.ino.0, 1);
+				return Err(e);
+			}
 			Ok(attr)
 		});
 		match made {
@@ -1479,7 +1500,10 @@ impl FolderFs {
 				let _held = self.s.kernel.hold(&up, name, ttl);
 				let made = local.symlink(up, name, area, target, kind).and_then(|attr| {
 					self.s.made(local, parent, name, false);
-					self.tell(area, || vec![Change::name(dir, name)])?;
+					if let Err(e) = self.tell(area, || vec![Change::name(dir, name)]) {
+						local.forget_inode(attr.ino.0, 1);
+						return Err(e);
+					}
 					Ok(attr)
 				});
 				match made {
@@ -1508,7 +1532,10 @@ impl FolderFs {
 					let dir = told_parent(&up);
 					let attr = local.link(ino, up, to.1, area, kind)?;
 					self.s.made(local, to.0, to.1, false);
-					self.tell(area, || vec![Change { ino: Some(ino), name: Some((dir, to.1.to_string())) }])?;
+					if let Err(e) = self.tell(area, || vec![Change { ino: Some(ino), name: Some((dir, to.1.to_string())) }]) {
+						local.forget_inode(attr.ino.0, 1);
+						return Err(e);
+					}
 					Ok(attr)
 				}
 				_ => Err(libc::EXDEV),
@@ -1516,7 +1543,12 @@ impl FolderFs {
 		});
 		match done {
 			Ok(attr) => {
-				let reply = self.noted(ino, reply)?;
+				let Some(reply) = self.noted(ino, reply) else {
+					if let Some(local) = &self.s.local {
+						local.forget_inode(attr.ino.0, 1);
+					}
+					return None;
+				};
 				self.s.kernel.late("link", to.1);
 				self.entry(reply, &CREATED, &attr)
 			}

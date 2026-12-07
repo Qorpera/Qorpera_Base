@@ -459,14 +459,30 @@ impl Shared {
 		if inodes.is_empty() {
 			return;
 		}
-		let mut tree = self.tree.write().unwrap();
-		let mut forgotten = Vec::new();
+		let mut local_inodes = Vec::new();
+		let mut node_inodes = Vec::new();
 		for &ino in inodes {
-			if tree.forget(ino, 1) {
-				forgotten.push(ino);
+			if local::is_local(ino) {
+				local_inodes.push(ino);
+			} else {
+				node_inodes.push(ino);
 			}
 		}
-		self.kernel.forget_nodes(&forgotten);
+		if !node_inodes.is_empty() {
+			let mut tree = self.tree.write().unwrap();
+			let mut forgotten = Vec::new();
+			for ino in node_inodes {
+				if tree.forget(ino, 1) {
+					forgotten.push(ino);
+				}
+			}
+			self.kernel.forget_nodes(&forgotten);
+		}
+		if !local_inodes.is_empty() {
+			if let Some(local) = &self.local {
+				local.forget_inodes(&local_inodes);
+			}
+		}
 	}
 
 	fn attr(&self, ino: u64) -> Result<(Attr, bool), i32> {
@@ -971,10 +987,9 @@ impl Filesystem for FolderFs {
 
 	fn forget(&self, _req: &Request, ino: INodeNo, nlookup: u64) {
 		if local::is_local(ino.0) {
-			if self.s.kernel.forget(ino.0, nlookup) {
-				if let Some(local) = &self.s.local {
-					local.forget_inode(ino.0);
-				}
+			self.s.kernel.forget(ino.0, nlookup);
+			if let Some(local) = &self.s.local {
+				local.forget_inode(ino.0, nlookup);
 			}
 		} else {
 			let mut tree = self.s.tree.write().unwrap();
@@ -1033,7 +1048,7 @@ impl Filesystem for FolderFs {
 			name: c.name.clone(),
 			plus: DirPlus::Node { attr: c.attr.clone(), kept },
 		}));
-		if let Err(e) = self.merge_local(ino.0, &path, &mut entries) {
+		if let Err(e) = self.merge_local(ino.0, &path, &mut entries, &mut holds.inodes) {
 			return reply.error(Errno::from_i32(e));
 		}
 		let held = std::mem::take(&mut holds.inodes);
@@ -1181,11 +1196,13 @@ impl Filesystem for FolderFs {
 					}
 					Prepared::Local(file_attr) => {
 						// WHY: fuser sets dirent.ino = attr.ino so nodeid must stay non-zero; ttl=0 prevents caching dentry/attrs.
+						let held = self.s.local.as_ref().is_some_and(|local| local.hold_inode(item.ino));
 						self.s.kernel.hand(item.ino);
 						if reply.add(INodeNo(item.ino), next_off, &item.name, &Duration::ZERO, file_attr, Generation(0)) {
-							if self.s.kernel.forget(item.ino, 1) {
+							self.s.kernel.forget(item.ino, 1);
+							if held {
 								if let Some(local) = &self.s.local {
-									local.forget_inode(item.ino);
+									local.forget_inode(item.ino, 1);
 								}
 							}
 							full = true;
