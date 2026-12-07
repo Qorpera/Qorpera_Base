@@ -30,6 +30,7 @@ export * from "./surface-shared-assets.ts";
 export * from "./surface-strategy.ts";
 export * from "./surface-tour.ts";
 export * from "./surfaces.ts";
+export * from "./trace.ts";
 export * from "./wire-values.ts";
 
 export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
