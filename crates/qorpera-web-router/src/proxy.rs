@@ -470,6 +470,14 @@ impl WakeCoordinator {
     }
 
     pub async fn wake(&self, req: WakeRequest) -> Result<String, String> {
+        self.wake_with_trace(req, None).await
+    }
+
+    pub async fn wake_with_trace(
+        &self,
+        req: WakeRequest,
+        traceparent: Option<String>,
+    ) -> Result<String, String> {
         let Some(base_url) = self.app_host_base_url.clone() else {
             return Err("app_host_not_configured".to_string());
         };
@@ -499,7 +507,7 @@ impl WakeCoordinator {
                 };
                 let outcome = tokio::time::timeout(
                     wake_timeout,
-                    send_wake_http(&pool, &base_url, &control_token, &req),
+                    send_wake_http(&pool, &base_url, &control_token, &req, traceparent.as_deref()),
                 )
                 .await
                 .unwrap_or_else(|_| Err("wake_timeout".to_string()));
@@ -520,6 +528,7 @@ async fn send_wake_http(
     base_url: &str,
     token: &str,
     payload: &WakeRequest,
+    traceparent: Option<&str>,
 ) -> Result<String, String> {
     let trimmed = base_url.trim_end_matches('/');
     let full_url = format!("{trimmed}/_internal/apps/{}/wake", payload.deployment_id);
@@ -527,11 +536,15 @@ async fn send_wake_http(
     let body_bytes = Bytes::from(serde_json::to_vec(payload).map_err(|e| e.to_string())?);
 
     for attempt in 0..2 {
-        let request = Request::builder()
+        let mut builder = Request::builder()
             .method("POST")
             .uri(uri.clone())
             .header("content-type", "application/json")
-            .header("authorization", format!("Bearer {token}"))
+            .header("authorization", format!("Bearer {token}"));
+        if let Some(tp) = traceparent {
+            builder = builder.header("traceparent", tp);
+        }
+        let request = builder
             .body(full_body(body_bytes.clone()))
             .map_err(|e| e.to_string())?;
 
@@ -1302,6 +1315,69 @@ mod tests {
         let waiter_res = waiter.await.unwrap();
         assert_eq!(waiter_res.as_deref(), Ok("127.0.0.1:43210"));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn wake_with_trace_forwards_traceparent_header() {
+        use hyper::service::service_fn;
+
+        let seen = Arc::new(Mutex::new(None::<String>));
+        let seen_ref = Arc::clone(&seen);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let io = TokioIo::new(stream);
+            let svc = service_fn(move |req: Request<Incoming>| {
+                let s = Arc::clone(&seen_ref);
+                async move {
+                    let tp = req
+                        .headers()
+                        .get("traceparent")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    *s.lock().unwrap() = tp;
+                    Ok::<_, hyper::Error>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .body(Full::new(Bytes::from_static(
+                                br#"{"upstream_addr":"127.0.0.1:43211"}"#,
+                            )))
+                            .unwrap(),
+                    )
+                }
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(io, svc)
+                .await;
+        });
+
+        let coord = WakeCoordinator::new(
+            Some(format!("http://{addr}")),
+            "tok".to_string(),
+            Duration::from_secs(2),
+        );
+        let tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        let res = coord
+            .wake_with_trace(
+                WakeRequest {
+                    deployment_id: "dep-trace".to_string(),
+                    site_id: "site-trace".to_string(),
+                    oci_image_ref: None,
+                    health_path: "/".to_string(),
+                    idle_timeout_sec: 900,
+                    memory_mb: 512,
+                    vcpu_limit: 1.0,
+                    env: HashMap::new(),
+                },
+                Some(tp.to_string()),
+            )
+            .await;
+        assert_eq!(res.as_deref(), Ok("127.0.0.1:43211"));
+        assert_eq!(seen.lock().unwrap().as_deref(), Some(tp));
         server.abort();
     }
 }

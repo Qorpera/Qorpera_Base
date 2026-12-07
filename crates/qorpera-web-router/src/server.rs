@@ -27,6 +27,9 @@ use crate::security::{
     verify_surface_preview_cookie, HSTS_HEADER, INSPECTOR_PATH, SITE_SESSION_COOKIE,
 };
 use crate::telemetry::AppTelemetryTracker;
+use crate::trace::{
+    append_server_timing, resolve_incoming, stamp_trace_id, TraceContext, TRACEPARENT_HEADER,
+};
 use bytes::Bytes;
 use http::{HeaderName, HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Limited};
@@ -1148,6 +1151,19 @@ async fn persist_upstream_to_db(
 }
 
 async fn handle_internal(state: Arc<RouterState>, req: Request<Incoming>) -> Response<BoxBody> {
+    let started = Instant::now();
+    let trace = resolve_incoming(req.headers().get(TRACEPARENT_HEADER).and_then(|v| v.to_str().ok()));
+    let mut res = handle_internal_inner(state, req).await;
+    stamp_trace_id(res.headers_mut(), &trace);
+    append_server_timing(
+        res.headers_mut(),
+        "router_internal",
+        started.elapsed().as_secs_f64() * 1000.0,
+    );
+    res
+}
+
+async fn handle_internal_inner(state: Arc<RouterState>, req: Request<Incoming>) -> Response<BoxBody> {
     let path = req.uri().path().to_string();
     let method = req.method().clone();
 
@@ -1431,7 +1447,29 @@ fn extract_request_host<'a>(
 async fn handle_public(
     state: Arc<RouterState>,
     peer_ip: IpAddr,
+    mut req: Request<Incoming>,
+) -> Response<BoxBody> {
+    let started = Instant::now();
+    let trace = resolve_incoming(req.headers().get(TRACEPARENT_HEADER).and_then(|v| v.to_str().ok()));
+    if let Ok(val) = HeaderValue::from_str(&trace.format_traceparent()) {
+        req.headers_mut()
+            .insert(HeaderName::from_static(TRACEPARENT_HEADER), val);
+    }
+    let mut res = handle_public_inner(state, peer_ip, req, &trace).await;
+    stamp_trace_id(res.headers_mut(), &trace);
+    append_server_timing(
+        res.headers_mut(),
+        "router",
+        started.elapsed().as_secs_f64() * 1000.0,
+    );
+    res
+}
+
+async fn handle_public_inner(
+    state: Arc<RouterState>,
+    peer_ip: IpAddr,
     req: Request<Incoming>,
+    trace: &TraceContext,
 ) -> Response<BoxBody> {
     let raw_host = extract_request_host(req.headers(), req.uri(), peer_ip, &state.trusted_proxies);
     let Some(host_cow) = normalize_host_cow(raw_host) else {
@@ -1794,29 +1832,38 @@ async fn handle_public(
         env: deployment.env_spec.clone(),
     };
 
+    let wake_tp = trace.format_traceparent();
+    let mut wake_ms: Option<f64> = None;
     let (upstream, was_cached) = match current_upstream {
         Some(addr) => (addr, true),
-        None => match wake_and_record(&state, wake_deployment()).await {
-            Ok(addr) => (addr, false),
-            Err(_) => {
-                record_telemetry(StatusCode::SERVICE_UNAVAILABLE);
-                let mut res = html_response(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    render_app_unavailable_page(),
-                    true,
-                );
-                if let Some(csp) = frame_ancestors {
-                    res.headers_mut()
-                        .insert(HeaderName::from_static("content-security-policy"), csp.clone());
+        None => {
+            let wake_started = Instant::now();
+            match wake_and_record(&state, wake_deployment(), Some(wake_tp.clone())).await {
+                Ok(addr) => {
+                    wake_ms = Some(wake_started.elapsed().as_secs_f64() * 1000.0);
+                    (addr, false)
                 }
-                return res;
+                Err(_) => {
+                    record_telemetry(StatusCode::SERVICE_UNAVAILABLE);
+                    let mut res = html_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        render_app_unavailable_page(),
+                        true,
+                    );
+                    if let Some(csp) = frame_ancestors {
+                        res.headers_mut()
+                            .insert(HeaderName::from_static("content-security-policy"), csp.clone());
+                    }
+                    return res;
+                }
             }
-        },
+        }
     };
 
     let host_s = host.to_string();
     let raw_ip_s = client_ip_raw.to_string();
     let bucket_ip_s = client_ip_bucket.to_string();
+    let proxy_started = Instant::now();
 
     match proxy_http_or_ws(
         &state.proxy_client,
@@ -1836,7 +1883,15 @@ async fn handle_public(
     )
     .await
     {
-        Ok(res) => {
+        Ok(mut res) => {
+            if let Some(w) = wake_ms {
+                append_server_timing(res.headers_mut(), "wake", w);
+            }
+            append_server_timing(
+                res.headers_mut(),
+                "proxy",
+                proxy_started.elapsed().as_secs_f64() * 1000.0,
+            );
             record_telemetry(res.status());
             res
         }
@@ -1858,11 +1913,14 @@ async fn handle_public(
                 }
             });
             if let Some(retry_req) = retry {
+                let retry_wake_started = Instant::now();
                 let next_upstream = match existing_replacement {
                     Some(addr) => Ok(addr),
-                    None => wake_and_record(&state, wake_deployment()).await,
+                    None => wake_and_record(&state, wake_deployment(), Some(wake_tp)).await,
                 };
                 if let Ok(new_upstream) = next_upstream {
+                    let retry_wake_ms = retry_wake_started.elapsed().as_secs_f64() * 1000.0;
+                    let retry_proxy_started = Instant::now();
                     match proxy_retry_request(
                         &state.proxy_client,
                         &new_upstream,
@@ -1880,7 +1938,13 @@ async fn handle_public(
                     )
                     .await
                     {
-                        Ok(res) => {
+                        Ok(mut res) => {
+                            append_server_timing(res.headers_mut(), "wake", retry_wake_ms);
+                            append_server_timing(
+                                res.headers_mut(),
+                                "proxy",
+                                retry_proxy_started.elapsed().as_secs_f64() * 1000.0,
+                            );
                             record_telemetry(res.status());
                             return res;
                         }
@@ -1923,9 +1987,13 @@ async fn handle_public(
     }
 }
 
-async fn wake_and_record(state: &Arc<RouterState>, req: WakeRequest) -> Result<String, String> {
+async fn wake_and_record(
+    state: &Arc<RouterState>,
+    req: WakeRequest,
+    traceparent: Option<String>,
+) -> Result<String, String> {
     let dep_id = req.deployment_id.clone();
-    let addr = state.waker.wake(req).await?;
+    let addr = state.waker.wake_with_trace(req, traceparent).await?;
     state.routes.update(|table| {
         table.set_upstream_override(dep_id.clone(), Some(addr.clone()));
     });

@@ -1,4 +1,5 @@
 use crate::lifecycle::{AppLifecycleManager, DeployRequest};
+use crate::trace::{append_server_timing, resolve_incoming, stamp_trace_id, TRACEPARENT_HEADER};
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full, Limited};
@@ -8,7 +9,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
@@ -215,6 +216,33 @@ struct StopRequest {
 }
 
 async fn handle_request(
+    manager: Arc<AppLifecycleManager>,
+    expected_token: &str,
+    body_read_timeout: Duration,
+    req: Request<Incoming>,
+) -> Response<BoxBody> {
+    let started = Instant::now();
+    let trace = resolve_incoming(req.headers().get(TRACEPARENT_HEADER).and_then(|v| v.to_str().ok()));
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let mut res = handle_request_inner(manager, expected_token, body_read_timeout, req).await;
+    let duration_ms = started.elapsed().as_secs_f64() * 1000.0;
+    stamp_trace_id(res.headers_mut(), &trace);
+    append_server_timing(res.headers_mut(), "app_host", duration_ms);
+    tracing::info!(
+        trace_id = %trace.trace_id,
+        span_id = %trace.span_id,
+        parent_span_id = trace.parent_span_id.as_deref().unwrap_or(""),
+        method = %method,
+        path = %path,
+        status = res.status().as_u16(),
+        duration_ms = (duration_ms * 10.0).round() / 10.0,
+        "app_host_request"
+    );
+    res
+}
+
+async fn handle_request_inner(
     manager: Arc<AppLifecycleManager>,
     expected_token: &str,
     body_read_timeout: Duration,

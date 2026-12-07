@@ -7,3 +7,4 @@ pub mod routes;
 pub mod security;
 pub mod server;
 pub mod telemetry;
+pub mod trace;
