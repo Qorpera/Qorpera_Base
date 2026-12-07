@@ -525,12 +525,15 @@ describe("runner provider HTTP service", () => {
 				}),
 			});
 			expect(response.status).toBe(422);
+			const traceId = response.headers.get("x-qorpera-trace-id");
+			expect(traceId).toMatch(/^[0-9a-f]{32}$/);
 			expect(log).toHaveBeenCalledExactlyOnceWith(
 				JSON.stringify({
 					schema: "qorpera.provider-request-error/v1",
 					providerAdapter: "managed",
 					status: "rejected",
 					action: "acquire",
+					traceId,
 					errorCategory: "unknown",
 				}),
 			);
@@ -590,6 +593,7 @@ describe("runner provider HTTP service", () => {
 		services.push(service);
 		try {
 			const port = await service.start();
+			const traceIds: string[] = [];
 			for (let attempt = 0; attempt < 3; attempt += 1) {
 				const response = await fetch(`http://127.0.0.1:${port}/v1/qorpera-runner-provider`, {
 					method: "POST",
@@ -603,19 +607,23 @@ describe("runner provider HTTP service", () => {
 					}),
 				});
 				expect(response.status).toBe(422);
+				const traceId = response.headers.get("x-qorpera-trace-id");
+				expect(traceId).toMatch(/^[0-9a-f]{32}$/);
+				traceIds.push(traceId!);
 				expect(await response.text()).toBe('{"error":"request rejected"}\n');
 			}
-			const line = {
+			const line = (traceId: string) => ({
 				schema: "qorpera.provider-request-error/v1",
 				providerAdapter: "managed",
 				status: "rejected",
 				action: "acquire",
+				traceId,
 				errorCategory: "unknown",
-			};
+			});
 			expect(log.mock.calls).toEqual([
 				[
 					JSON.stringify({
-						...line,
+						...line(traceIds[0]!),
 						stage: "reserve",
 						rpc: "qorpera_reserve_runtime_machine",
 						rpcStatus: 500,
@@ -623,8 +631,8 @@ describe("runner provider HTTP service", () => {
 					}),
 				],
 				// A step name that is not a fixed name is not logged, nor anything with it.
-				[JSON.stringify(line)],
-				[JSON.stringify({ ...line, stage: "create" })],
+				[JSON.stringify(line(traceIds[1]!))],
+				[JSON.stringify({ ...line(traceIds[2]!), stage: "create" })],
 			]);
 		} finally {
 			log.mockRestore();
@@ -655,6 +663,8 @@ describe("runner provider HTTP service", () => {
 				}),
 			});
 			expect(response.status).toBe(422);
+			const traceId = response.headers.get("x-qorpera-trace-id");
+			expect(traceId).toMatch(/^[0-9a-f]{32}$/);
 			expect(await response.json()).toEqual({
 				error: "request rejected",
 				category: "admission_refused",
@@ -667,6 +677,7 @@ describe("runner provider HTTP service", () => {
 					providerAdapter: "managed",
 					status: "rejected",
 					action: "acquire",
+					traceId,
 					errorCategory: "admission_refused",
 					state: "refused",
 					reason: "NODE_NOT_PREFERRED",

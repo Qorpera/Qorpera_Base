@@ -42,8 +42,7 @@ export const SETTINGS_TABS = [
 		id: "diagnostics",
 		label: phrase("Diagnostics"),
 		icon: "info",
-		keywords:
-			"diagnostics traces latency slow errors timing performance health diagnostik spor ventetid fejl ydeevne",
+		keywords: "diagnostics traces timing slow errors speed performance health diagnostik spor ventetid fejl ydeevne",
 	},
 ] as const;
 
@@ -149,7 +148,7 @@ export function settingsPlaces(deletes: boolean): SettingsPlace[] {
 			"diagnostics",
 			phrase("Diagnostics"),
 			t("Settings"),
-			"diagnostics traces latency slow errors timing performance diagnostik spor ventetid fejl ydeevne",
+			"diagnostics traces timing slow errors speed performance diagnostik spor ventetid fejl ydeevne",
 		),
 	];
 }
