@@ -1,4 +1,5 @@
 import { readBoundedCloudResponse } from "@qorpera/cloud-client/cloud-request";
+import { parseServerTiming, QORPERA_TRACE_ID_HEADER, SERVER_TIMING_HEADER } from "@qorpera/contracts";
 import { withScopedCloudDeadline } from "./abort-scope.ts";
 import { type Cloud, CloudRpcError } from "./client.ts";
 
@@ -90,19 +91,36 @@ export async function fetchScopedCloudRpc(options: ScopedCloudRpcFetchOptions): 
 		throw new Error(authErrorMessage);
 	}
 	const endpoint = `${origin}/rest/v1/rpc/${method}`;
-	// WHY: Omit cache: "no-store" on cross-origin POST so Chrome reuses the CORS preflight cache across RPC calls.
-	const response = await fetchImplementation(endpoint, {
-		method: "POST",
-		headers: {
-			authorization: `Bearer ${data.session.access_token}`,
-			apikey: cloud.config.publishableKey,
-			"content-type": "application/json",
-		},
-		body,
-		signal: deadline,
-		redirect: "error",
-		credentials: "omit",
+	const span = cloud.traces?.startSpan({
+		service: "web",
+		name: `rpc:${method}`,
+		stage: "scoped_rpc",
 	});
+	let response: Response;
+	try {
+		// WHY: Omit cache: "no-store" on cross-origin POST so Chrome reuses the CORS preflight cache across RPC calls.
+		response = await fetchImplementation(endpoint, {
+			method: "POST",
+			headers: {
+				authorization: `Bearer ${data.session.access_token}`,
+				apikey: cloud.config.publishableKey,
+				"content-type": "application/json",
+			},
+			body,
+			signal: deadline,
+			redirect: "error",
+			credentials: "omit",
+		});
+	} catch (fetchError) {
+		span?.end({
+			status: "error",
+			error: fetchError instanceof Error ? fetchError.message : String(fetchError),
+		});
+		throw fetchError;
+	}
+	const serverTiming = parseServerTiming(response.headers?.get(SERVER_TIMING_HEADER));
+	const serverTraceId = response.headers?.get(QORPERA_TRACE_ID_HEADER);
+	const effectiveTraceId = serverTraceId ?? span?.traceId;
 	cloud.noticeResponse?.(endpoint, data.session.access_token, response);
 	try {
 		check();
@@ -128,20 +146,58 @@ export async function fetchScopedCloudRpc(options: ScopedCloudRpcFetchOptions): 
 			};
 		};
 		if (response.status !== 200) {
-			if (onStatus) return await onStatus(response, readError);
+			if (onStatus) {
+				const handled = await onStatus(response, readError);
+				span?.end({
+					status: response.ok ? "ok" : "error",
+					statusCode: response.status,
+					...(serverTiming.length > 0 ? { serverTiming } : {}),
+					...(serverTraceId ? { attributes: { serverTraceId } } : {}),
+				});
+				return handled;
+			}
 			if (response.status === 401 || response.status === 403) {
-				throw new CloudRpcError(method, { code: "42501", message: "Permission denied." }, response.status);
+				span?.end({
+					status: "error",
+					statusCode: response.status,
+					error: "Permission denied.",
+					...(serverTiming.length > 0 ? { serverTiming } : {}),
+				});
+				throw new CloudRpcError(
+					method,
+					{ code: "42501", message: "Permission denied." },
+					response.status,
+					effectiveTraceId,
+				);
 			}
 			const err = await readError();
-			throw new CloudRpcError(
-				method,
-				{ code: err.code, message: err.message ?? "Cloud RPC request failed." },
-				response.status,
-			);
+			const message = err.message ?? "Cloud RPC request failed.";
+			span?.end({
+				status: "error",
+				statusCode: response.status,
+				error: message,
+				...(serverTiming.length > 0 ? { serverTiming } : {}),
+			});
+			throw new CloudRpcError(method, { code: err.code, message }, response.status, effectiveTraceId);
 		}
 		const value = decodeUtf8Json(await readBoundedCloudResponse(response, maxBytes, deadline));
 		check();
+		span?.end({
+			status: "ok",
+			statusCode: response.status,
+			...(serverTiming.length > 0 ? { serverTiming } : {}),
+			...(serverTraceId ? { attributes: { serverTraceId } } : {}),
+		});
 		return value;
+	} catch (err) {
+		if (!(err instanceof CloudRpcError)) {
+			span?.end({
+				status: "error",
+				statusCode: response.status,
+				error: err instanceof Error ? err.message : String(err),
+			});
+		}
+		throw err;
 	} finally {
 		if (!response.body?.locked) void response.body?.cancel().catch(() => undefined);
 	}

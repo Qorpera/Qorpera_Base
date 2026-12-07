@@ -38,6 +38,13 @@ export const SETTINGS_TABS = [
 		keywords:
 			"company connections services accounts gmail google drive github token secrets agents import mail code virksomhedens forbindelser tjenester konti hemmeligheder agenter",
 	},
+	{
+		id: "diagnostics",
+		label: phrase("Diagnostics"),
+		icon: "info",
+		keywords:
+			"diagnostics traces latency slow errors timing performance health diagnostik spor ventetid fejl ydeevne",
+	},
 ] as const;
 
 export type SettingsCategory = (typeof SETTINGS_TABS)[number]["id"];
@@ -137,6 +144,12 @@ export function settingsPlaces(deletes: boolean): SettingsPlace[] {
 			t("Company connections"),
 			"company connections services accounts gmail google drive github token import mail code virksomhedens forbindelser tjenester konti",
 			t("Services"),
+		),
+		place(
+			"diagnostics",
+			phrase("Diagnostics"),
+			t("Settings"),
+			"diagnostics traces latency slow errors timing performance diagnostik spor ventetid fejl ydeevne",
 		),
 	];
 }
