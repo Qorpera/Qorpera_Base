@@ -22,8 +22,6 @@ import {
 	effectiveStudioBaseBinaries,
 	effectiveStudioBaseFiles,
 	isLocalSurfaceId,
-	isOpenChange,
-	normalizeStudioPatchOps,
 	type SurfacesStore,
 	type SurfaceUpdatePhase,
 } from "../surfaces-store.ts";
@@ -40,6 +38,7 @@ import {
 	svgDataUrl,
 } from "./surface-blocks/artifacts.ts";
 import {
+	isPlainRecord,
 	parseJsonObject,
 	readableName,
 	type StudioSectionTask,
@@ -58,6 +57,15 @@ import {
 	studioFrameBase,
 	studioHtmlDependencyChanged,
 } from "./surface-studio-html.ts";
+import {
+	collectOrderedStudioChanges,
+	MemoizedRecordMerge,
+	type PendingRetryTarget,
+	resolveStudioReconciliation,
+	sameDeps,
+	sameOrderedChanges,
+	updatingLabel,
+} from "./surface-studio-shared.ts";
 import type { StudioBinaryReader } from "./surface-studio-stage.ts";
 import { StudioTourController } from "./surface-tour.ts";
 
@@ -94,37 +102,6 @@ interface StudioHtmlPage {
 const OBJECT_JSON_RE = /(?:^|\/)object\.json$/i;
 const REPORT_JSON_RE = /\.report\.json$/i;
 
-function updatingLabel(phase: SurfaceUpdatePhase): string {
-	if (phase === "publishing") return t("Publishing…");
-	if (phase === "merging") return t("Applying…");
-	return t("Updating…");
-}
-
-function sameDeps(prev: readonly unknown[] | undefined, next: readonly unknown[]): boolean {
-	if (!prev || prev.length !== next.length) return false;
-	for (let i = 0; i < next.length; i++) {
-		if (!Object.is(prev[i], next[i])) return false;
-	}
-	return true;
-}
-
-function sameOrderedChanges(
-	prev: readonly StudioPatchChange[] | undefined,
-	next: readonly StudioPatchChange[],
-): boolean {
-	if (!prev || prev.length !== next.length) return false;
-	for (let i = 0; i < next.length; i++) {
-		if (
-			prev[i]!.changeId !== next[i]!.changeId ||
-			prev[i]!.ops !== next[i]!.ops ||
-			prev[i]!.baseFiles !== next[i]!.baseFiles ||
-			prev[i]!.previewBaseChangeIds !== next[i]!.previewBaseChangeIds
-		)
-			return false;
-	}
-	return true;
-}
-
 interface ParsedStudioFiles {
 	readonly specs: SpecSection[];
 	readonly docs: StudioDoc[];
@@ -159,7 +136,9 @@ function parseSingleStudioFile(
 		const baseParsed = parseJsonObject(baseContent);
 		if (!out.legacyModel) {
 			const key = surfaceLegacyModelKey(parsed);
-			if (key) out.legacyModel = { value: parsed[key], base: baseParsed?.[key] };
+			if (key !== undefined && isPlainRecord(parsed[key])) {
+				out.legacyModel = { value: parsed[key], base: baseParsed?.[key] };
+			}
 		}
 		if (!compare) return;
 		const entries: SpecEntry[] = [];
@@ -238,14 +217,19 @@ export class SurfaceStudioView {
 	readonly #options: SurfaceStudioOptions;
 	readonly #lifetime = new AbortController();
 	#baseFiles: Readonly<Record<string, string>>;
+	readonly #mergedBaseFiles = new MemoizedRecordMerge<string>();
+	readonly #mergedBaseBinaries = new MemoizedRecordMerge<StudioBinaryRef>();
 	#loading = false;
 	#showingSkeleton = false;
 	#renderSeq = 0;
-	#pendingRetryTarget: { readonly changeIds: readonly string[]; readonly paths: readonly string[] } | null = null;
+	#renderSettled: Promise<void> = Promise.resolve();
+	#resolveRenderSettled: (() => void) | null = null;
+	#pendingRetryTarget: PendingRetryTarget | null = null;
 	#layout: SurfaceLayoutView | undefined;
 	readonly #tour: StudioTourController;
-	readonly #htmlFrames: AppFrame[] = [];
+	readonly #htmlFrames: { readonly frame: AppFrame; readonly owner: symbol }[] = [];
 	#tab = "overview";
+	#shownTab: string | undefined;
 	#renderedTab: string | null = null;
 	#renderedGrid: HTMLElement | null = null;
 	#shownDeps: readonly unknown[] | undefined;
@@ -253,9 +237,16 @@ export class SurfaceStudioView {
 	#appliedIdentityVars: string[] = [];
 	#wasUpdating = false;
 	#settleTimer: ReturnType<typeof setTimeout> | undefined;
-	#pendingTell: { readonly bar: HTMLElement; readonly owner: symbol; readonly cancel: () => void } | null = null;
+	#pendingTell: {
+		readonly bar: HTMLElement;
+		readonly owner: symbol;
+		readonly cancel: () => void;
+		readonly isSending: () => boolean;
+		readonly onDone: (cb: () => void) => void;
+	} | null = null;
 	#lastTellAt = Number.NEGATIVE_INFINITY;
 	#active = true;
+	#parked = false;
 
 	constructor(options: SurfaceStudioOptions) {
 		this.#options = options;
@@ -271,6 +262,7 @@ export class SurfaceStudioView {
 				}
 			},
 			currentTab: () => this.#tab,
+			waitForRender: () => this.#renderSettled,
 		});
 		options.signal.addEventListener("abort", () => this.dispose(), { once: true, signal: this.#lifetime.signal });
 		this.el.addEventListener("click", (event) => this.#click(event), { signal: this.#lifetime.signal });
@@ -301,25 +293,76 @@ export class SurfaceStudioView {
 		this.update();
 	}
 
+	#clearSettleTimer(): void {
+		if (this.#settleTimer) {
+			clearTimeout(this.#settleTimer);
+			this.#settleTimer = undefined;
+		}
+	}
+
+	#finishRenderSettled(): void {
+		const resolve = this.#resolveRenderSettled;
+		if (!resolve) return;
+		this.#resolveRenderSettled = null;
+		resolve();
+	}
+
+	#beginRenderSettled(): void {
+		this.#finishRenderSettled();
+		this.#renderSettled = new Promise<void>((resolve) => {
+			this.#resolveRenderSettled = resolve;
+		});
+	}
+
+	park(): void {
+		if (this.#parked || this.#lifetime.signal.aborted) return;
+		this.#active = false;
+		this.#parked = true;
+		this.#renderSeq++;
+		this.#finishRenderSettled();
+		this.#cancelPendingTell();
+		this.#clearSettleTimer();
+		this.#disposeHtmlFrames();
+		this.#tour.deactivate();
+		this.#layout?.park();
+	}
+
+	activate(): void {
+		if (this.#lifetime.signal.aborted) return;
+		this.#active = true;
+		if (!this.#parked) return;
+		this.#parked = false;
+		this.#shownDeps = undefined;
+		this.#shownTab = undefined;
+		this.#shownOrdered = undefined;
+		this.#renderedTab = null;
+		this.#renderedGrid = null;
+		this.#layout?.activate();
+		this.update();
+	}
+
 	deactivate(): void {
 		this.#active = false;
+		this.#parked = false;
 		this.#renderSeq++;
+		this.#finishRenderSettled();
 		this.#renderedTab = null;
 		this.#renderedGrid = null;
 		this.#cancelPendingTell();
+		this.#clearSettleTimer();
+		this.#disposeHtmlFrames(true);
 		this.#tour.deactivate();
 		this.#layout?.deactivate();
 	}
 
 	dispose(): void {
 		this.#active = false;
+		this.#parked = false;
 		this.#renderSeq += 1;
+		this.#finishRenderSettled();
 		this.#cancelPendingTell();
 		this.#disposeHtmlFrames();
-		if (this.#settleTimer) {
-			clearTimeout(this.#settleTimer);
-			this.#settleTimer = undefined;
-		}
+		this.#clearSettleTimer();
 		this.#tour.dispose();
 		this.#layout?.dispose();
 		this.#lifetime.abort();
@@ -351,8 +394,19 @@ export class SurfaceStudioView {
 		card.addEventListener("animationend", () => card.classList.remove("is-revealed"), { once: true });
 	}
 
-	#disposeHtmlFrames(): void {
-		for (const frame of this.#htmlFrames) frame.dispose();
+	#disposeHtmlFrames(preserveInFlightTell = false): void {
+		const pending = preserveInFlightTell ? this.#pendingTell : null;
+		const keepOwner = pending?.isSending() ? pending.owner : undefined;
+		for (const entry of this.#htmlFrames) {
+			if (keepOwner !== undefined && entry.owner === keepOwner && pending) {
+				const frame = entry.frame;
+				pending.onDone(() => {
+					setTimeout(() => frame.dispose(), 0);
+				});
+			} else {
+				entry.frame.dispose();
+			}
+		}
 		this.#htmlFrames.length = 0;
 	}
 
@@ -429,6 +483,7 @@ export class SurfaceStudioView {
 				errorLine,
 				h("div", { class: "studio-tell-actions" }, cancelBtn, sendBtn),
 			);
+			const doneCallbacks: (() => void)[] = [];
 			const hostDialog = hostEl instanceof HTMLDialogElement ? hostEl : null;
 			const finish = (answer: AppAnswer) => {
 				if (settled) return;
@@ -437,6 +492,7 @@ export class SurfaceStudioView {
 				if (this.#pendingTell?.bar === bar) this.#pendingTell = null;
 				bar.remove();
 				resolve(answer);
+				for (const cb of doneCallbacks) cb();
 			};
 			const dismiss = () => {
 				if (settled) return;
@@ -491,7 +547,16 @@ export class SurfaceStudioView {
 				errorLine.hidden = false;
 				sendBtn.focus?.({ preventScroll: true });
 			});
-			this.#pendingTell = { bar, owner, cancel: dismiss };
+			this.#pendingTell = {
+				bar,
+				owner,
+				cancel: dismiss,
+				isSending: () => sending,
+				onDone: (cb) => {
+					if (settled) cb();
+					else doneCallbacks.push(cb);
+				},
+			};
 			hostEl.append(bar);
 			sendBtn.focus?.({ preventScroll: true });
 		});
@@ -662,7 +727,7 @@ export class SurfaceStudioView {
 				frame.dispose();
 			});
 		} else {
-			this.#htmlFrames.push(frame);
+			this.#htmlFrames.push({ frame, owner: frameOwner });
 		}
 		if (listen) {
 			window.addEventListener(
@@ -696,36 +761,26 @@ export class SurfaceStudioView {
 	}
 
 	#orderedChanges(folderRoot: string | null | undefined): StudioPatchChange[] {
-		const store = this.#options.store;
-		const state = store.state;
-		if (state.mode === "live") return [];
-		const ordered: StudioPatchChange[] = [];
-		for (const session of store.activePreviewSessions(this.#options.surface.id)) {
-			for (const change of session.changes) {
-				if (change.kind !== "folder_patch" || !isOpenChange(change) || !store.isChangeShown(change.id)) continue;
-				const ops = this.#options.patches?.[change.id] ?? state.studioPatches[change.id];
-				if (ops?.length)
-					ordered.push({
-						changeId: change.id,
-						ops: normalizeStudioPatchOps(ops, folderRoot),
-						...(change.baseFiles ? { baseFiles: change.baseFiles } : {}),
-						...(change.previewBaseChangeIds?.length ? { previewBaseChangeIds: change.previewBaseChangeIds } : {}),
-					});
-			}
-		}
-		return ordered;
+		return collectOrderedStudioChanges(
+			this.#options.store,
+			this.#options.surface.id,
+			folderRoot,
+			this.#options.patches,
+		);
 	}
 
 	#effectiveBaseFiles(surfaceId: string): Readonly<Record<string, string>> {
 		const state = this.#options.store.state;
 		const storeBase = effectiveStudioBaseFiles(state, surfaceId);
 		if (!storeBase) return this.#baseFiles;
-		return this.#options.baseFiles ? { ...this.#baseFiles, ...storeBase } : storeBase;
+		return this.#options.baseFiles ? this.#mergedBaseFiles.merge(this.#baseFiles, storeBase) : storeBase;
 	}
 
 	#effectiveBaseBinaries(surfaceId: string): Readonly<Record<string, StudioBinaryRef>> {
 		const storeBase = effectiveStudioBaseBinaries(this.#options.store.state, surfaceId);
-		return this.#options.baseBinaries ? { ...this.#options.baseBinaries, ...storeBase } : storeBase;
+		return this.#options.baseBinaries
+			? this.#mergedBaseBinaries.merge(this.#options.baseBinaries, storeBase)
+			: storeBase;
 	}
 
 	#applyIdentityVars(isIdentity: boolean, tokens: CompiledIdentityTokens | null): void {
@@ -744,7 +799,7 @@ export class SurfaceStudioView {
 	}
 
 	update(): void {
-		if (this.#lifetime.signal.aborted) return;
+		if (this.#lifetime.signal.aborted || this.#parked) return;
 		const store = this.#options.store;
 		const state = store.state;
 		const surface = state.surfaces.find((item) => item.id === this.#options.surface.id) ?? this.#options.surface;
@@ -792,7 +847,6 @@ export class SurfaceStudioView {
 			initialLoading,
 			updatingPhase,
 			state.mode,
-			this.#tab,
 			this.#baseFiles,
 			state.cloudSurfaceFiles[surface.id],
 			state.pendingStudioPatches[surface.id],
@@ -813,8 +867,14 @@ export class SurfaceStudioView {
 			workspace?.reconciliations,
 			state.reconciliationRequests,
 		];
-		if (sameDeps(this.#shownDeps, deps) && sameOrderedChanges(this.#shownOrdered, ordered)) return;
+		if (
+			this.#shownTab === this.#tab &&
+			sameDeps(this.#shownDeps, deps) &&
+			sameOrderedChanges(this.#shownOrdered, ordered)
+		)
+			return;
 		this.#shownDeps = deps;
+		this.#shownTab = this.#tab;
 		this.#shownOrdered = ordered;
 		const seq = ++this.#renderSeq;
 
@@ -851,10 +911,14 @@ export class SurfaceStudioView {
 					this.el.replaceChildren(surfaceSkeleton(t("Opening studio…"), "studio"));
 				}
 			}
-			void this.#renderSliced(renderParams);
+			this.#beginRenderSettled();
+			void this.#renderSliced(renderParams).finally(() => {
+				if (this.#renderSeq === seq) this.#finishRenderSettled();
+			});
 			return;
 		}
 		this.#renderSync(renderParams);
+		this.#finishRenderSettled();
 	}
 
 	#isRenderActive(seq: number): boolean {
@@ -1103,62 +1167,13 @@ export class SurfaceStudioView {
 			params;
 		const { specs, docs, htmlPages, svgs, legacyModel } = parsed;
 
-		let reconciliationFailed = false;
-		let reconcilingPreview = false;
-		if (composition.status === "conflicted") {
-			const conflictIds = composition.conflictReport.changeIds;
-			const conflictPaths = composition.conflictReport.paths;
-			const existingRec = this.#options.store.reconciliationFor(surface.id, conflictIds);
-			const reqState = this.#options.store.reconciliationRequestState(surface.id, conflictIds);
-			if (reqState === "pending" || existingRec?.status === "queued" || existingRec?.status === "running") {
-				reconcilingPreview = true;
-				this.#pendingRetryTarget = null;
-			} else if (existingRec?.status === "failed" || existingRec?.status === "ready" || reqState === "failed") {
-				reconciliationFailed = true;
-				this.#pendingRetryTarget = { changeIds: conflictIds, paths: conflictPaths };
-			} else if (!existingRec && this.#options.store.canEnsureReconciliation(surface.id)) {
-				void this.#options.store.ensureReconciliation(surface.id, conflictIds, conflictPaths);
-				reconcilingPreview = true;
-				this.#pendingRetryTarget = null;
-			} else {
-				this.#pendingRetryTarget = null;
-			}
-		} else {
-			const selectedIds = params.ordered.map((item) => item.changeId);
-			const lineageTarget = this.#options.store.lineageReconciliationTarget(surface.id, selectedIds);
-			if (lineageTarget) {
-				const existingRec = this.#options.store.reconciliationFor(surface.id, lineageTarget.changeIds);
-				const reqState = this.#options.store.reconciliationRequestState(surface.id, lineageTarget.changeIds);
-				if (reqState === "pending" || existingRec?.status === "queued" || existingRec?.status === "running") {
-					reconcilingPreview = true;
-					this.#pendingRetryTarget = null;
-				} else if (existingRec?.status === "failed" || (!existingRec && reqState === "failed")) {
-					reconciliationFailed = true;
-					this.#pendingRetryTarget = {
-						changeIds: lineageTarget.changeIds,
-						paths: lineageTarget.conflictPaths,
-					};
-				} else if (!existingRec && reqState === undefined) {
-					if (this.#options.store.canEnsureReconciliation(surface.id)) {
-						void this.#options.store.ensureReconciliation(
-							surface.id,
-							lineageTarget.changeIds,
-							lineageTarget.conflictPaths,
-						);
-						reconcilingPreview = true;
-					}
-					this.#pendingRetryTarget = null;
-				} else {
-					this.#pendingRetryTarget = null;
-				}
-			} else {
-				const activeRec = this.#options.store.activeReconciliationFor(surface.id, selectedIds);
-				if (activeRec?.status === "queued" || activeRec?.status === "running") {
-					reconcilingPreview = true;
-				}
-				this.#pendingRetryTarget = null;
-			}
-		}
+		const { reconcilingPreview, reconciliationFailed, retryTarget } = resolveStudioReconciliation(
+			this.#options.store,
+			surface.id,
+			composition,
+			params.ordered,
+		);
+		this.#pendingRetryTarget = retryTarget;
 
 		const effectiveUpdatingPhase = updatingPhase ?? (reconcilingPreview ? "updating" : null);
 		const updatingText =
@@ -1523,6 +1538,7 @@ export class SurfaceStudioView {
 			},
 		});
 		this.#tab = plan.tab;
+		this.#shownTab = plan.tab;
 		this.#tour.sync(files, binaries, params.surface.folderRoot);
 		if (plan.tabBar) children.push(plan.tabBar);
 		const leavingSkeleton = this.#showingSkeleton;

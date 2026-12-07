@@ -520,6 +520,21 @@ describe("calling a skill from the composer", () => {
 		expect(f.menu.hidden).toBe(true);
 		expect(f.view.el.querySelector(".composer-field")?.classList.contains("has-skills")).toBe(false);
 	});
+
+	it("skips closest walks on slash-free text nodes and avoids highlight DOM churn when typing plain text", () => {
+		const root = markdown("Plain paragraph with **bold** and *italic* words.");
+		const closestSpy = vi.spyOn(Element.prototype, "closest");
+		markSkillNames(root, new Set(["triage"]));
+		expect(closestSpy).not.toHaveBeenCalled();
+
+		const f = setup({ skills: vi.fn(async () => SKILLS) });
+		const highlight = f.view.el.querySelector<HTMLElement>(".composer-highlight")!;
+		const replaceSpy = vi.spyOn(highlight, "replaceChildren");
+		f.type("Hello");
+		f.type("Hello world");
+		f.type("Hello world!");
+		expect(replaceSpy).not.toHaveBeenCalled();
+	});
 });
 
 describe("reading the skill list", () => {

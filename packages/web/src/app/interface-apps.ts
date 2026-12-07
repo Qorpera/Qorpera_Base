@@ -80,47 +80,15 @@ import {
 import type { AppReadingAnswer, CompanyReading } from "./company-reading.ts";
 import { type AppLook, type AppScheme, appBaseStyle, appScheme, readAppBrand } from "./interface-app-style.ts";
 
-/* Interface apps on the web (deploy/first-node/RUNTIME-INTERFACE-APPS.md §2, §4 and §5; Jonas, 5 November 2026): the
- * company's apps as their manifests say (`readApps`, for the apps drawer and the cards), one app's page put together
- * from its files for the locked frame (`assembleApp`), and the answers to its live-data calls (`AppBridge`). Every read
- * is the member's own, through the member's folder client.
- * - The bridge reads only what the manifest's `reads` names, and only what an agent of the company reads too: the app's
- *   own folder always; with `files`, the company's own work (never QorperaOS/ or what the platform writes: mail, bank,
- *   members, events, digital post); with `tables`, a table's rows; with `agents` and `todos`, plain lines about them;
- *   with `reading`, the company's reading of itself, its agents and whether it can run, as plain names
- *   (app/company-reading.ts);
- *   with `questions`, the agents' open question cards that point at this app; with `data`, the answers of the company
- *   databases' named questions (`query`), and the same kept live (`watch`: CompanyData below); with `money` and `site`,
- *   the platform's own numbers of the company, asked the same way as questions of the reserved database `qorpera`
- *   (`qorpera/money-now`, `qorpera/site-now`) and kept live by asking again (CompanyNumbers below).
- *   It never hands over who the member is, a token, or anything of this app's own state.
- * - The bridge changes nothing by itself. A page may ask for what the manifest's `writes` names (an answer to such a
- *   question, a row of a named table): the request is checked (app/app-actions.ts), put to the member on the bar outside
- *   the frame (views/app-ask-bar.ts), and made as the member's own change only when they allow it there. Any app may
- *   ask the same way to send a note to the agent that owns it (`tell`), which the member writes on the bar.
- * - A link the member clicks in the page comes over the bridge too (`open`): checked here (`appLink`), it opens another
- *   app, a file of the company's own work or a web page, and nothing else. A web page is a request like the others: it
- *   opens only once the member has seen its whole address on the bar and pressed Open (Jonas, 13 November 2026: "Show
- *   the address first"), since a page can put what the member typed into an address. The page learns nothing from it.
- * - An app's page starts from Qorpera's base style (app/interface-app-style.ts), put first in its head when it is put
- *   together: the company's colours, the scheme, the system font and plain defaults, all of which the page's own
- *   styles override. */
-
-/** One app of the company, as its folder and manifest say. */
 export interface CompanyApp {
 	readonly name: string;
 	readonly path: string;
-	/** Null when the manifest is missing or has problems. */
 	readonly manifest: AppManifest | null;
 	readonly problems: readonly AppProblem[];
-	/** The manifest's version, so a change shows. */
 	readonly version: string | null;
-	/** When its folder or manifest last changed, as the folder's change number: the larger, the later. */
 	readonly changed?: number;
 }
 
-/** The company's concepts of its product (`concept = true`, with a manifest that reads), the most recently changed
- * first, for the Concepts viewer. */
 export function companyConcepts(apps: readonly CompanyApp[]): (CompanyApp & { readonly manifest: AppManifest })[] {
 	return apps
 		.filter((app): app is CompanyApp & { readonly manifest: AppManifest } => app.manifest?.concept === true)
@@ -131,13 +99,10 @@ type Folder = Pick<CloudMemberFolderClient, "read" | "list" | "readFile"> &
 	Partial<Pick<CloudMemberFolderClient, "readMany" | "readFilePieces">>;
 
 const LIST_PAGE = 50;
-/** Apps a company lists, at most. */
 const MAX_APPS = 200;
 const APP_READ_CONCURRENCY = 8;
 const NO_READ_MANY = new WeakSet<object>();
 const TEXT = new TextDecoder("utf-8", { fatal: true });
-/** Every read here reads a file's entry live, as the member, just before its bytes: those may come from the member's
- * file cache (company-files.ts). */
 const LIVE = { cached: true } as const;
 
 async function mapLimited<T, R>(
@@ -186,17 +151,12 @@ async function readText(folder: Folder, entry: CloudMemberFolderEntry, signal: A
 	}
 }
 
-/** One of an app's own icons (`apps/<name>/icons/<id>.svg`), drawn by its agent on a member's ask. */
 export interface CompanyAppIcon {
 	readonly id: string;
 	readonly icon: AppIcon;
-	/** When it was saved, as the folder counts: the newest first. */
 	readonly seq: number;
 }
 
-/** An app's own icons, newest first: each file of its `icons/` folder the shared reader can draw, at most 48; a file it
- * cannot read or draw is left out. With `known` (the last read, by file and its version), files that did not change are
- * not read again. */
 export async function readAppIcons(
 	folder: Folder,
 	app: string,
@@ -210,8 +170,6 @@ export async function readAppIcons(
 	const files = (await listAll(folder, path, signal, 4 * APP_ICONS_MAX))
 		.filter((entry) => entry.kind === "file" && appIconIdOf(entry.path.slice(entry.path.lastIndexOf("/") + 1)))
 		.sort((a, b) => b.seq - a.seq)
-		// More than 12 can stand (two saves at once, a file written another way): every one is read, so a member's pick
-		// is still drawn; the panel shows the newest 12 and the picked one (review F4 on #1696).
 		.slice(0, 4 * APP_ICONS_MAX);
 	await mapLimited(files, APP_READ_CONCURRENCY, signal, async (entry) => {
 		const key = `${entry.path}@${entry.seq}`;
@@ -228,10 +186,8 @@ export async function readAppIcons(
 	return { icons: [...byFile.values()].sort((a, b) => b.seq - a.seq), byFile };
 }
 
-/** The company's groups of apps, from `apps/groups.md` (cloud/app-groups.ts); undefined when it has none. */
 export async function readAppGroups(folder: Folder, signal: AbortSignal): Promise<AppTreeNode[] | undefined> {
 	const entry = (await folder.read(APP_GROUPS_PATH, signal)).entry;
-	// A bigger file is read too (up to a mebibyte): the reader keeps its first 64 KiB, as the agents' tool does.
 	const text = entry ? await readText(folder, entry, signal, 16 * APP_GROUPS_MAX_BYTES) : null;
 	return text === null ? undefined : parseAppGroups(text);
 }
@@ -268,7 +224,6 @@ async function readManifestEntries(
 	return mapLimited(paths, APP_READ_CONCURRENCY, signal, async (path) => (await folder.read(path, signal)).entry);
 }
 
-/** The company's apps, in name order: every folder of `apps/` with its manifest read. */
 export async function readApps(
 	folder: Folder,
 	signal: AbortSignal,
@@ -294,13 +249,8 @@ export async function readApps(
 		const manifest = manifests[index] ?? null;
 		const changed = Math.max(entry.seq, manifest?.seq ?? 0);
 		const prev = known.get(name);
-		// WHY: skip re-fetching manifest bytes when a valid manifest keeps the same server version.
-		if (
-			prev?.manifest !== null &&
-			prev?.manifest !== undefined &&
-			prev.version !== null &&
-			prev.version === manifest?.version
-		) {
+		// WHY: skip re-fetching manifest bytes when a manifest keeps the same server version.
+		if (prev !== undefined && prev.version !== null && prev.version === manifest?.version) {
 			return prev.changed === changed ? prev : { ...prev, changed };
 		}
 		const text = manifest ? await readText(folder, manifest, signal, APP_MANIFEST_MAX_BYTES) : null;
@@ -325,8 +275,6 @@ export async function readApps(
 	});
 }
 
-/* ---- Putting a page together ----------------------------------------------------------------------------------- */
-
 export type AssembledApp =
 	| {
 			readonly ok: true;
@@ -335,14 +283,10 @@ export type AssembledApp =
 			readonly key: string;
 			readonly files: number;
 			readonly bytes: number;
-			/** The scheme of the base style the page starts from; undefined for a page given none. */
 			readonly scheme?: AppScheme;
 	  }
 	| { readonly ok: false; readonly reason: "missing" | "not_shown"; readonly message: string };
 
-/** A path a page names, resolved against the folder of the file that names it (`base`, relative to the app's folder):
- * a plain relative path that stays inside the app's folder, or null. Query and fragment are dropped; percent-escapes
- * are decoded once, and an escaped slash, backslash or NUL is refused. */
 export function resolveAppPath(base: string, reference: string): string | null {
 	const raw = reference.trim().split(/[?#]/, 1)[0] ?? "";
 	if (raw === "" || /%(?:2f|5c|00)/i.test(raw)) return null;
@@ -366,18 +310,20 @@ export function resolveAppPath(base: string, reference: string): string | null {
 
 const dirOf = (path: string) => (path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "");
 
-/** An app's files read at once, at most, while its page is put together. */
 const FILES_AT_ONCE = 8;
 export const PAGE_TEXT_INLINE_BYTES = 128 * 1024;
 export const PAGE_MEDIA_FILE_BYTES = 2 * 1024 * 1024;
 export const PAGE_MEDIA_BYTES = 16 * 1024 * 1024;
 export const PAGE_MEDIA_FILES = 24;
 const WHOLE_READ_BYTES = 8 * 1024 * 1024;
+const MAX_PAGE_BLOB_BYTES = 64 * 1024 * 1024;
+const MAX_PAGE_TOTAL_BLOB_BYTES = 128 * 1024 * 1024;
 
-/** What a round of reading ahead (`warmApps`) may still read, in bytes, across all the apps. */
 interface WarmBudget {
 	left: number;
 }
+
+class BlobTooLargeError extends Error {}
 
 class AppFiles {
 	readonly #folder: Folder;
@@ -388,6 +334,9 @@ class AppFiles {
 	readonly #files = new Map<string, Promise<CloudMemberFolderFile | null>>();
 	readonly #read = new Map<string, Promise<Uint8Array | null>>();
 	readonly #large = new Map<string, Promise<Blob>>();
+	readonly #moduleTexts = new Map<string, Promise<string | null>>();
+	readonly #blobs = new Map<string, Promise<Blob | null>>();
+	#blobBytes = 0;
 	#active = 0;
 	readonly #waiting: (() => void)[] = [];
 	#asked: {
@@ -417,7 +366,7 @@ class AppFiles {
 	}
 
 	get count(): number {
-		return this.#read.size + this.#large.size;
+		return this.#read.size + this.#large.size + this.#moduleTexts.size;
 	}
 
 	#full(path: string): string | null {
@@ -456,8 +405,6 @@ class AppFiles {
 			this.onProgress?.();
 			return bytes;
 		})();
-		// Reading ahead, a file that fails is left for the open: the page waits for all its other reads, so a round
-		// never has more under way than it says.
 		const settled = this.#warm ? reading.catch(() => null) : reading;
 		this.#read.set(key, settled);
 		return settled;
@@ -476,25 +423,37 @@ class AppFiles {
 		const file = await this.file(path);
 		if (file === null) return null;
 		if (this.#warm || !this.#inPieces(file)) return this.text(path);
-		const folder = this.#folder;
-		const decoder = new TextDecoder("utf-8", { fatal: true });
-		const parts: string[] = [];
-		this.planned += file.bytes;
-		this.onProgress?.();
-		await this.#turn(() =>
-			folder.readFilePieces!(
-				file,
-				this.#signal,
-				(piece) => {
-					parts.push(decoder.decode(piece, { stream: true }));
-				},
-				LIVE,
-			),
-		);
-		parts.push(decoder.decode());
-		this.bytes += file.bytes;
-		this.onProgress?.();
-		return parts.join("");
+		const key = path.toLowerCase();
+		const known = this.#moduleTexts.get(key);
+		if (known) return known;
+		const reading = (async (): Promise<string | null> => {
+			const folder = this.#folder;
+			const decoder = new TextDecoder("utf-8", { fatal: true });
+			const parts: string[] = [];
+			this.planned += file.bytes;
+			this.onProgress?.();
+			try {
+				await this.#turn(() =>
+					folder.readFilePieces!(
+						file,
+						this.#signal,
+						(piece) => {
+							parts.push(decoder.decode(piece, { stream: true }));
+						},
+						LIVE,
+					),
+				);
+				parts.push(decoder.decode());
+			} catch (error: unknown) {
+				if (error instanceof TypeError) return null;
+				throw error;
+			}
+			this.bytes += file.bytes;
+			this.onProgress?.();
+			return parts.join("");
+		})();
+		this.#moduleTexts.set(key, reading);
+		return reading;
 	}
 
 	async pageBlob(path: string, type: string): Promise<Blob | null> {
@@ -519,16 +478,34 @@ class AppFiles {
 		return reading;
 	}
 
-	async blob(path: string): Promise<Blob | null> {
-		const full = this.#full(path);
-		if (full === null) return null;
-		const entry = await this.#entry(full);
-		const file = entry?.kind === "file" ? entry.file : null;
-		if (!file) return null;
-		const type = appMediaType(path);
-		if (this.#inPieces(file)) return this.#pieces(file, type);
-		const bytes = await this.#turn(() => this.#folder.readFile(file, this.#signal, file.bytes, LIVE));
-		return new Blob([bytes as BlobPart], { type });
+	blob(path: string): Promise<Blob | null> {
+		const key = path.toLowerCase();
+		const cached = this.#blobs.get(key);
+		if (cached) return cached;
+		const reading = (async (): Promise<Blob | null> => {
+			const file = await this.file(path);
+			if (!file) return null;
+			if (file.bytes > MAX_PAGE_BLOB_BYTES || this.#blobBytes + file.bytes > MAX_PAGE_TOTAL_BLOB_BYTES) {
+				throw new BlobTooLargeError(`${path} is too large to read in this page`);
+			}
+			this.#blobBytes += file.bytes;
+			try {
+				const type = appMediaType(path);
+				if (this.#inPieces(file)) return await this.#pieces(file, type);
+				const bytes = await this.#turn(() =>
+					this.#folder.readFile(file, this.#signal, Math.min(file.bytes, MAX_PAGE_BLOB_BYTES), LIVE),
+				);
+				return new Blob([bytes as BlobPart], { type });
+			} catch (error) {
+				this.#blobBytes -= file.bytes;
+				throw error;
+			}
+		})();
+		this.#blobs.set(key, reading);
+		reading.catch(() => {
+			if (this.#blobs.get(key) === reading) this.#blobs.delete(key);
+		});
+		return reading;
 	}
 
 	#inPieces(file: CloudMemberFolderFile): boolean {
@@ -551,7 +528,6 @@ class AppFiles {
 		return new Blob(parts, { type });
 	}
 
-	/** A path's entry, read live as the member: with the other paths asked for in the same moment, in one call. */
 	#entry(path: string): Promise<CloudMemberFolderEntry | null> {
 		if (!this.#folder.readMany || NO_READ_MANY.has(this.#folder)) return this.#readAlone(path);
 		return new Promise((resolve, reject) => {
@@ -563,10 +539,13 @@ class AppFiles {
 		return this.#turn(async () => (await this.#folder.read(path, this.#signal)).entry);
 	}
 
-	/** Reads the entries asked for, up to CLOUD_MEMBER_FOLDER_READ_MANY a call. A call that fails reads each of its paths
-	 * alone, so each answers or fails as its own read would; a database without the call is not asked again. */
 	#readAsked(): void {
 		const asked = this.#asked.splice(0);
+		if (this.#signal.aborted) {
+			const reason = this.#signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
+			for (const item of asked) item.reject(reason);
+			return;
+		}
 		const folder = this.#folder;
 		for (let start = 0; start < asked.length; start += CLOUD_MEMBER_FOLDER_READ_MANY) {
 			const part = asked.slice(start, start + CLOUD_MEMBER_FOLDER_READ_MANY);
@@ -578,14 +557,24 @@ class AppFiles {
 					for (const [index, item] of part.entries()) item.resolve(reads[index]?.entry ?? null);
 				},
 				(error: unknown) => {
-					if (error instanceof CloudMemberFolderError && error.status === 404) NO_READ_MANY.add(folder);
-					for (const item of part) this.#readAlone(item.path).then(item.resolve, item.reject);
+					if (this.#signal.aborted) {
+						for (const item of part) item.reject(error);
+						return;
+					}
+					if (
+						error instanceof CloudMemberFolderError &&
+						(error.status === 404 || error.status === 405 || error.status === 501)
+					) {
+						NO_READ_MANY.add(folder);
+						for (const item of part) this.#readAlone(item.path).then(item.resolve, item.reject);
+						return;
+					}
+					for (const item of part) item.reject(error);
 				},
 			);
 		}
 	}
 
-	/** Runs `read` once fewer than its share of reads are under way; a read that ends hands its turn to the next. */
 	async #turn<T>(read: () => Promise<T>): Promise<T> {
 		if (this.#active >= this.#atOnce) await new Promise<void>((resolve) => this.#waiting.push(resolve));
 		else this.#active++;
@@ -616,9 +605,6 @@ interface PageRead {
 	readonly later: readonly string[];
 }
 
-/** One app's page as the frame is handed it: its entry with the app's own stylesheets, scripts and pictures put in,
- * then through framePage (ui/page-frame.ts). With `look`, the page starts from Qorpera's base style
- * (app/interface-app-style.ts), first in its head, in the look's colours and in the scheme the page supports. */
 export async function assembleApp(
 	folder: Folder,
 	app: Pick<CompanyApp, "path"> & { readonly entry: string },
@@ -632,7 +618,6 @@ export async function assembleApp(
 	if (read === null)
 		return { ok: false, reason: "missing", message: `The app's page, ${app.entry}, is not in its folder.` };
 	const page = read.page;
-	// Before every style of the page, and in a layer of its own: whatever the page's styles say wins.
 	let scheme: AppScheme | undefined;
 	if (look) {
 		scheme = appScheme(page, look.scheme);
@@ -691,18 +676,29 @@ async function readPage(files: AppFiles, entry: string): Promise<PageRead | null
 	};
 	const css = async (text: string, from: string): Promise<string> => {
 		const found = [...text.matchAll(URL_IN_CSS)];
+		if (found.length === 0) return text;
 		const tokens = await Promise.all(
 			found.map((match) => {
 				const path = resolveAppPath(from, match[2] ?? "");
 				return path === null ? null : hand(path);
 			}),
 		);
-		let out = text;
-		for (const [index, match] of found.entries()) {
+		let cursor = 0;
+		const chunks: string[] = [];
+		let changed = false;
+		for (let index = 0; index < found.length; index++) {
 			const token = tokens[index];
-			if (token) out = out.split(match[0]).join(`url("${token}")`);
+			if (!token) continue;
+			const match = found[index]!;
+			const start = match.index ?? 0;
+			if (start > cursor) chunks.push(text.slice(cursor, start));
+			chunks.push(`url("${token}")`);
+			cursor = start + match[0].length;
+			changed = true;
 		}
-		return out;
+		if (!changed) return text;
+		if (cursor < text.length) chunks.push(text.slice(cursor));
+		return chunks.join("");
 	};
 	const changes: Promise<(() => void) | null>[] = [];
 	for (const link of [...page.querySelectorAll<HTMLLinkElement>("link[rel~='stylesheet' i][href]")]) {
@@ -831,6 +827,9 @@ async function readPage(files: AppFiles, entry: string): Promise<PageRead | null
 
 export class PageFiles {
 	readonly #files: AppFiles;
+	#inFlight = 0;
+	#minute = 0;
+	#calls = 0;
 
 	constructor(folder: Folder, root: string, signal: AbortSignal) {
 		this.#files = new AppFiles(folder, root, signal);
@@ -838,7 +837,21 @@ export class PageFiles {
 
 	async answer(call: AppCall): Promise<AppAnswer> {
 		if (call.method !== "file") return refuse("Only an app in apps/ reads the company's data");
-		return this.file(call.params);
+		const now = Math.floor(Date.now() / 60_000);
+		if (this.#minute !== now) {
+			this.#minute = now;
+			this.#calls = 0;
+		}
+		if (this.#inFlight >= MAX_IN_FLIGHT || this.#calls >= MAX_PER_MINUTE) {
+			return refuse("Too many calls: wait a moment and try again");
+		}
+		this.#calls += 1;
+		this.#inFlight += 1;
+		try {
+			return await this.file(call.params);
+		} finally {
+			this.#inFlight -= 1;
+		}
 	}
 
 	async file(params: Record<string, unknown>): Promise<AppAnswer> {
@@ -853,62 +866,39 @@ export class PageFiles {
 			const blob = await this.#files.blob(path);
 			return blob ? { ok: true, value: blob } : refuse(`${path} is not in the page's folder`);
 		} catch (error) {
+			if (error instanceof BlobTooLargeError) return refuse(error.message);
 			if (error instanceof CloudMemberFolderError) return refuse(`${path} could not be read now`);
 			throw error;
 		}
 	}
 }
 
-/* ---- The bridge --------------------------------------------------------------------------------------------- */
-
-/** What the bridge needs from the open company besides the member's folder. */
 export interface AppBridgeHost {
 	readonly folder: () => Folder;
 	readonly agents: () => readonly { readonly name: string; readonly role: string; readonly working: boolean }[];
-	/** The company's reading of itself, for an app that reads `reading`; absent where it can't be read. */
 	readonly reading?: Pick<CompanyReading, "read" | "watch">;
-	/** The agents' open questions and an agent by its id, for an app that shows or answers them; absent where the
-	 * company has none to show. */
 	readonly questions?: AppQuestionSource & {
 		readonly agent: (agentId: string) => { readonly displayName: string } | undefined;
 	};
-	/** The member's own client for a change they allowed, and the check that the company is still the one on screen
-	 * (it throws when it is not). Absent where nothing can be changed. */
 	readonly writer?: () => WebMemberFolder;
 	readonly current?: () => void;
-	/** The company's databases, asked and watched as the member; absent where the company has no member gateway
-	 * configured. */
 	readonly data?: CompanyData;
-	/** The platform's own numbers of the company (`qorpera/*`), asked and watched as the member; absent where none can
-	 * be asked. */
 	readonly numbers?: CompanyNumbers;
-	/** Who hears a note from an app, and the send (app/tell-agent.ts); absent where no note can be sent. */
 	readonly tell?: AppTellSource;
 }
 
-/** One app page's live values: the page they are sent to, and its lifetime. Its watches end when `signal` does. */
 export interface AppDataPage {
 	readonly signal: AbortSignal;
-	/** Sends a watch's new answer to the page. */
 	readonly send: (watch: number, value: unknown) => void;
 }
 
-/** Calls in flight, and calls a minute, for one app in this tab. */
 const MAX_IN_FLIGHT = 8;
 const MAX_PER_MINUTE = 120;
-/** An answer the page is handed, at most, as JSON. */
 const MAX_ANSWER_BYTES = 1024 * 1024;
 const MAX_PATH_CHARS = 1024;
 const MAX_PARAMS_CHARS = 4096;
-/** A row's cells may be longer than a read's few short values. */
 const MAX_ROW_PARAMS_CHARS = 16 * 1024;
-/** What a request put to the member on the bar spends of the minute's budget: a change, a note, or a web page to open. */
 const REQUEST_COST = 5;
-/** What a call spends of the minute's budget, when it is more than one: todos reads every agent's todos folder, a
- * request for a change reads the table or the questions before anything is shown, and a note costs as a change. A link
- * (`open`) costs one, and a link to a web page, which is put on the bar, what a request costs (`answer`). A question of
- * the company's databases (`query`) and the start of a watch (`watch`) cost one; what a watch sends later costs nothing.
- * Ending a watch (`unwatch`) is answered before the budget (`answer`). */
 const CALL_COST: Readonly<Record<string, number>> = {
 	todos: 10,
 	answer: REQUEST_COST,
@@ -922,9 +912,7 @@ const MAX_DATA_PARAM_BYTES = 64 * 1024;
 const MAX_DATA_CALL_PARAMS_CHARS = MAX_DATA_PARAM_BYTES + 4096;
 const DATA_PARAM = /^[a-z_][a-z0-9_]{0,39}$/;
 const NO_DATA_READ = 'Add "data" to reads in app.toml to ask the company\'s databases';
-/** A question of the platform's numbers that is not one, in the cloud's own words for it. */
 const noNumbersQuestion = (question: string) => `No question ${APP_NUMBERS_DATABASE}/${question} that you may read`;
-/** What a page is told when its request did not become a change. */
 const GATE_SAYS: Readonly<Record<Exclude<AppGateOutcome["outcome"], "saved" | "opened" | "told" | "failed">, string>> =
 	{
 		declined: "The member said not now",
@@ -933,17 +921,19 @@ const GATE_SAYS: Readonly<Record<Exclude<AppGateOutcome["outcome"], "saved" | "o
 		gone: "The page was put away, or what it may ask for changed, before the member answered",
 	};
 const TODO_FILES = 200;
-/** What `reading` answers where the company's reading can't be read from here: none yet, no team, no standing. */
 const NO_READING: AppReadingAnswer = { reading: null, team: [], standing: null };
-/** The budget of an app in this tab, kept across its frames, so a Reload starts no new one. */
+const MAX_TRACKED_BUDGETS = 64;
 const budgets = new Map<string, { inFlight: number; minute: number; calls: number }>();
-/** After the member sent a note from an app, its next note is refused this long: the bar comes back no sooner. */
 export const TELL_AGAIN_MS = 10_000;
-/** When each app in this tab last had a note sent (by its budget's key), kept across its frames as the budget is. */
 const told = new Map<string, number>();
 
 function budget(key: string): { inFlight: number; minute: number; calls: number } {
 	const now = Math.floor(Date.now() / 60_000);
+	if (budgets.size > MAX_TRACKED_BUDGETS) {
+		for (const [candidate, entry] of budgets) {
+			if (candidate !== key && entry.inFlight === 0 && entry.minute !== now) budgets.delete(candidate);
+		}
+	}
 	let entry = budgets.get(key);
 	if (!entry) {
 		entry = { inFlight: 0, minute: now, calls: 0 };
@@ -953,6 +943,15 @@ function budget(key: string): { inFlight: number; minute: number; calls: number 
 		entry.calls = 0;
 	}
 	return entry;
+}
+
+function recordTold(key: string, at: number): void {
+	if (told.size > MAX_TRACKED_BUDGETS) {
+		for (const [candidate, timestamp] of told) {
+			if (candidate !== key && at - timestamp >= TELL_AGAIN_MS) told.delete(candidate);
+		}
+	}
+	told.set(key, at);
 }
 
 function withinParamBudget(
@@ -994,17 +993,18 @@ function withinParamBudget(
 	const proto = Object.getPrototypeOf(obj);
 	if (proto !== Object.prototype && proto !== null) return false;
 	state.chars += 2;
-	for (const [k, v] of Object.entries(obj)) {
-		state.chars += k.length + 4;
+	const record = obj as Record<string, unknown>;
+	for (const key in record) {
+		if (!Object.hasOwn(record, key)) continue;
+		state.chars += key.length + 4;
 		if (state.chars > maxChars) return false;
-		if (!withinParamBudget(v, maxChars, state, depth + 1)) return false;
+		if (!withinParamBudget(record[key], maxChars, state, depth + 1)) return false;
 	}
 	return state.chars <= maxChars;
 }
 
 const refuse = (error: string): AppAnswer => ({ ok: false, error });
 
-/** A company path a page asked for, checked: plain, company-relative, outside the platform's folders. Null otherwise. */
 export function appReadablePath(value: unknown): string | null {
 	if (typeof value !== "string" || value.length > MAX_PATH_CHARS) return null;
 	const path = value.replace(/^\/+|\/+$/g, "");
@@ -1015,7 +1015,6 @@ export function appReadablePath(value: unknown): string | null {
 	return APP_CLOSED_FOLDERS.includes(top) ? null : plain;
 }
 
-/** Where a link in an app's page leads, once checked. */
 export type AppLink =
 	| { readonly kind: "app"; readonly name: string }
 	| { readonly kind: "file"; readonly path: string }
@@ -1023,10 +1022,6 @@ export type AppLink =
 
 const MAX_LINK_CHARS = 2048;
 
-/** A link's address as an app's page gave it, which is anything a page can write, checked. It leads to an app of the
- * company (`app:<name>`, as in a message), to a file or folder of the company's own work (`folder:<path>`, as in a
- * message, and under the rules a read is under: `appReadablePath`), or to a web page (`http:` or `https:`, checked as a
- * link in a message is). Null for anything else: a relative address, another scheme, a platform folder. */
 export function appLink(value: unknown): AppLink | null {
 	if (typeof value !== "string" || value.length > MAX_LINK_CHARS) return null;
 	const href = value.trim();
@@ -1040,7 +1035,6 @@ export function appLink(value: unknown): AppLink | null {
 	return web !== undefined && /^https?:/.test(web) ? { kind: "web", href: web } : null;
 }
 
-/** The answers to one app's live-data calls, with the member's own reads. */
 export class AppBridge {
 	readonly #host: AppBridgeHost;
 	readonly #app: CompanyApp & { readonly manifest: AppManifest };
@@ -1052,9 +1046,6 @@ export class AppBridge {
 	#files: PageFiles | undefined;
 	#preparing = false;
 
-	/** `gate`: where a request for a change is put to the member; without one the app only reads. `follow` opens a
-	 * link the member clicked in the page, once it is checked; without it no link opens. `page`: the page the calls come
-	 * from now, which a watch's later answers are sent to; without it nothing is watched. */
 	constructor(
 		host: AppBridgeHost,
 		app: CompanyApp & { readonly manifest: AppManifest },
@@ -1078,8 +1069,6 @@ export class AppBridge {
 	}
 
 	async answer(call: AppCall): Promise<AppAnswer> {
-		// A call is a method and a few short values (a row's cells may be longer): anything larger is no call this bridge
-		// takes.
 		const maxParams =
 			call.method === "query" || call.method === "watch" || call.method === "act"
 				? MAX_DATA_CALL_PARAMS_CHARS
@@ -1098,16 +1087,8 @@ export class AppBridge {
 			return refuse("Not a call the app answers");
 		}
 		if (serializedParams.length > maxParams) return refuse("Not a call the app answers");
-		// Ending a watch goes first, outside the budget and the calls in flight: it only takes work away, and a refused
-		// one would keep the watch's place taken until the page reloads, since the page's stop runs once.
+		// WHY: Unwatch runs outside the call budget because it only releases resources and must never leave a leaked watch.
 		if (call.method === "unwatch") return this.#unwatch(call);
-		if (call.method === "file") {
-			this.#files ??= new PageFiles(this.#host.folder(), this.#app.path, this.#signal);
-			return this.#files.file(call.params);
-		}
-		// The call's whole cost is known before anything is spent, and checked and charged in one step: a call that does
-		// not fit in the minute is refused and spends nothing (a note at 117 calls was let through to 122, and a web
-		// link refused there kept its first call; review r1 of #1770, F2).
 		const spent = budget(this.#key);
 		const cost =
 			call.method === "open" && appLink(call.params.href)?.kind === "web"
@@ -1118,8 +1099,12 @@ export class AppBridge {
 		spent.calls += cost;
 		spent.inFlight++;
 		try {
-			const value = await this.#value(call);
-			if (!value.ok) return value;
+			if (call.method === "file") {
+				this.#files ??= new PageFiles(this.#host.folder(), this.#app.path, this.#signal);
+				return await this.#files.file(call.params);
+			}
+			const { answer: value, prechecked } = await this.#value(call);
+			if (!value.ok || prechecked) return value;
 			if (JSON.stringify(value.value).length > MAX_ANSWER_BYTES) return refuse("The answer is larger than 1 MiB");
 			return value;
 		} finally {
@@ -1127,114 +1112,119 @@ export class AppBridge {
 		}
 	}
 
-	async #value(call: AppCall): Promise<AppAnswer> {
+	async #value(call: AppCall): Promise<{ readonly answer: AppAnswer; readonly prechecked?: boolean }> {
 		const folder = this.#host.folder();
 		switch (call.method) {
 			case "read":
 			case "list": {
 				const asked = appReadablePath(call.params.path);
-				if (asked === null) return refuse("An app reads only the company's own files");
-				// The app's own files are always its to read; anything else only with `files`.
+				if (asked === null) return { answer: refuse("An app reads only the company's own files") };
 				const root = companyPathKey(this.#app.path);
 				const inside =
 					asked !== "" && (companyPathKey(asked) === root || companyPathKey(asked).startsWith(`${root}/`));
 				if (!inside && !this.#may("files"))
-					return refuse('Add "files" to reads in app.toml to read the company\'s other files');
+					return { answer: refuse('Add "files" to reads in app.toml to read the company\'s other files') };
 				const target = asked;
 				if (call.method === "list") {
 					const entries = await listAll(folder, target, this.#signal, 500);
 					return {
-						ok: true,
-						value: entries
-							.filter((entry) => appReadablePath(entry.path) !== null)
-							.map((entry) => ({
-								name: entry.path.slice(entry.path.lastIndexOf("/") + 1),
-								path: entry.path,
-								kind: entry.kind,
-								bytes: entry.file?.bytes ?? null,
-								updatedAt: entry.updatedAt,
-							})),
+						answer: {
+							ok: true,
+							value: entries
+								.filter((entry) => appReadablePath(entry.path) !== null)
+								.map((entry) => ({
+									name: entry.path.slice(entry.path.lastIndexOf("/") + 1),
+									path: entry.path,
+									kind: entry.kind,
+									bytes: entry.file?.bytes ?? null,
+									updatedAt: entry.updatedAt,
+								})),
+						},
 					};
 				}
 				const entry = (await folder.read(target, this.#signal)).entry;
-				if (!entry || entry.kind !== "file") return refuse("No file is at that path");
+				if (!entry || entry.kind !== "file") return { answer: refuse("No file is at that path") };
 				const text = await readText(folder, entry, this.#signal, MAX_ANSWER_BYTES);
-				return text === null ? refuse("That file is not text, or larger than 1 MiB") : { ok: true, value: text };
+				return {
+					answer:
+						text === null ? refuse("That file is not text, or larger than 1 MiB") : { ok: true, value: text },
+				};
 			}
 			case "table": {
-				if (!this.#may("tables")) return refuse('Add "tables" to reads in app.toml to read tables');
+				if (!this.#may("tables")) return { answer: refuse('Add "tables" to reads in app.toml to read tables') };
 				const name = call.params.name;
-				if (typeof name !== "string" || !isInterfaceName(name)) return refuse("No table has that name");
+				if (typeof name !== "string" || !isInterfaceName(name)) return { answer: refuse("No table has that name") };
 				const definition = (await folder.read(`QorperaOS/tables/${name}/table.toml`, this.#signal)).entry;
 				const definitionText = definition ? await readText(folder, definition, this.#signal, 64 * 1024) : null;
-				if (definitionText === null) return refuse("No table has that name");
+				if (definitionText === null) return { answer: refuse("No table has that name") };
 				const parsed = parseTableFile(definitionText);
-				if (!parsed.ok) return refuse("That table's definition has problems");
+				if (!parsed.ok) return { answer: refuse("That table's definition has problems") };
 				const rowsEntry = (await folder.read(`QorperaOS/tables/${name}/rows.csv`, this.#signal)).entry;
 				const rowsText = rowsEntry ? await readText(folder, rowsEntry, this.#signal, 64 * 1024) : "";
 				const rows = rowsText === null ? { rows: [] } : parseTableRows(parsed.file, rowsText);
 				return {
-					ok: true,
-					value: {
-						name: parsed.file.name,
-						columns: parsed.file.columns.map((column) => column.name),
-						rows: rows.rows,
+					answer: {
+						ok: true,
+						value: {
+							name: parsed.file.name,
+							columns: parsed.file.columns.map((column) => column.name),
+							rows: rows.rows,
+						},
 					},
 				};
 			}
 			case "agents":
-				if (!this.#may("agents")) return refuse('Add "agents" to reads in app.toml to read the agents');
-				return { ok: true, value: this.#host.agents().map((agent) => ({ ...agent })) };
+				if (!this.#may("agents")) return { answer: refuse('Add "agents" to reads in app.toml to read the agents') };
+				return { answer: { ok: true, value: this.#host.agents().map((agent) => ({ ...agent })) } };
 			case "todos": {
-				if (!this.#may("todos")) return refuse('Add "todos" to reads in app.toml to read the todos');
-				return { ok: true, value: await this.#todos(folder) };
+				if (!this.#may("todos")) return { answer: refuse('Add "todos" to reads in app.toml to read the todos') };
+				return { answer: { ok: true, value: await this.#todos(folder) } };
 			}
 			case "reading": {
 				if (!this.#may("reading"))
-					return refuse('Add "reading" to reads in app.toml to read the company\'s reading of itself');
+					return { answer: refuse('Add "reading" to reads in app.toml to read the company\'s reading of itself') };
 				const reading = this.#host.reading;
-				return { ok: true, value: reading ? await reading.read(this.#signal) : NO_READING };
+				return { answer: { ok: true, value: reading ? await reading.read(this.#signal) : NO_READING } };
 			}
 			case "questions": {
 				if (!this.#may("questions"))
-					return refuse('Add "questions" to reads in app.toml to read the open questions');
+					return { answer: refuse('Add "questions" to reads in app.toml to read the open questions') };
 				const source = this.#host.questions;
-				if (!source) return { ok: true, value: [] };
+				if (!source) return { answer: { ok: true, value: [] }, prechecked: true };
 				return {
-					ok: true,
-					value: await appQuestions(source, this.#app.name, (id) => source.agent(id)?.displayName ?? ""),
+					answer: {
+						ok: true,
+						value: await appQuestions(source, this.#app.name, (id) => source.agent(id)?.displayName ?? ""),
+					},
 				};
 			}
 			case "answer":
 			case "setRow":
 			case "addRow":
 			case "tell":
-				return this.#change(call);
+				return { answer: await this.#change(call), prechecked: true };
 			case "act":
-				return this.#act(call);
+				return { answer: await this.#act(call), prechecked: true };
 			case "query":
 			case "watch":
-				return this.#data(call);
+				return { answer: await this.#data(call), prechecked: true };
 			case "open": {
-				// A link the member clicked (the frame document sends it; the page's `qorpera` object has no such call). It
-				// needs nothing in `reads`: nothing is read for it, and the answer is the same whether or not what it names
-				// is there, so a page learns nothing by it.
 				const link = appLink(call.params.href);
 				if (link === null || !this.#follow)
-					return refuse("A link opens an app (app:name), a company file (folder:path) or a web page (https://…)");
-				if (link.kind === "web") return this.#web(link, this.#follow);
+					return {
+						answer: refuse(
+							"A link opens an app (app:name), a company file (folder:path) or a web page (https://…)",
+						),
+					};
+				if (link.kind === "web") return { answer: await this.#web(link, this.#follow), prechecked: true };
 				this.#follow(link);
-				return { ok: true, value: null };
+				return { answer: { ok: true, value: null }, prechecked: true };
 			}
 			default:
-				return refuse("Not a call the app answers");
+				return { answer: refuse("Not a call the app answers") };
 		}
 	}
 
-	/** A request for a change: only what the manifest's `writes` names, checked, then put to the member; or a note to the
-	 * app's owner, which any app may ask for, since the page chooses neither who hears it nor the words that go. The page
-	 * is answered once the member chose and, when they allowed it, the change is saved or refused, or the note went
-	 * (`{sent: true}`) or waits in the agent's thread (`{sent: false, waiting: true}`). */
 	async #change(call: AppCall): Promise<AppAnswer> {
 		const writes = this.#app.manifest.writes;
 		const gate = this.#gate;
@@ -1242,14 +1232,11 @@ export class AppBridge {
 		if (call.method === "tell") {
 			const tell = this.#host.tell;
 			if (!gate || !tell) return refuse("Nothing can be sent from this page");
-			// The app's one note is kept still (on its way, or waiting for the member): the page waits, and a kept note no
-			// bar shows is on the bar again (one the bar shows already stays as it is).
 			const kept = noteKept(tell, this.#app.name);
 			if (kept) {
 				void this.restore();
 				return refuse(kept);
 			}
-			// A sent note leaves the page a pause before its next: no bar on the heels of the last.
 			if (Date.now() - (told.get(this.#key) ?? Number.NEGATIVE_INFINITY) < TELL_AGAIN_MS)
 				return refuse("A note was sent from this app a moment ago: ask again in a few seconds");
 			prepare = async () => prepareTell(tell, this.#app, call.params);
@@ -1267,7 +1254,6 @@ export class AppBridge {
 			if (!gate || !writer || !current) return refuse("Nothing can be changed from this page");
 			prepare = () => prepareRow(writer(), call.method === "addRow", call.params, this.#signal, current);
 		}
-		// One request at a time: while one waits for the member, another is refused before anything is read.
 		if (this.#preparing) return refuse(GATE_SAYS.busy);
 		const closed = gate.closed();
 		if (closed) return refuse(GATE_SAYS[closed]);
@@ -1289,7 +1275,6 @@ export class AppBridge {
 			if (result.outcome === "told")
 				return { ok: true, value: result.sent ? { sent: true } : { sent: false, waiting: true } };
 			if (result.outcome === "saved") return { ok: true, value: { saved: true } };
-			// Only a web page's request is opened; a change never is.
 			return refuse(result.outcome === "opened" ? "Not a change" : GATE_SAYS[result.outcome]);
 		} finally {
 			this.#preparing = false;
@@ -1327,35 +1312,33 @@ export class AppBridge {
 		}
 	}
 
-	/** A web page the member clicked a link to (Jonas, 13 November 2026: "Show the address first"): put on the bar, its
-	 * whole address shown, and opened in a new tab only by the member's press on Open there, which also lets the browser
-	 * open the tab. Like any request it costs a request's share of the budget, waits alone (a second while one waits is
-	 * refused) and is quiet after three Not now in a row. */
 	async #web(link: Extract<AppLink, { kind: "web" }>, follow: (link: AppLink) => void): Promise<AppAnswer> {
 		const gate = this.#gate;
 		if (!gate) return refuse("No web page opens from this page");
+		if (this.#preparing) return refuse(GATE_SAYS.busy);
 		const closed = gate.closed();
 		if (closed) return refuse(GATE_SAYS[closed]);
-		// The tab opens in the press itself: `follow` runs before the first await of the bar's perform.
-		const result = await gate.ask({ kind: "link", href: link.href }, async () => {
-			follow(link);
-			return undefined;
-		});
-		if (result.outcome === "opened") return { ok: true, value: null };
-		if (
-			result.outcome === "declined" ||
-			result.outcome === "busy" ||
-			result.outcome === "quiet" ||
-			result.outcome === "gone"
-		)
-			return refuse(GATE_SAYS[result.outcome]);
-		return refuse("message" in result ? result.message : "No web page opened");
+		this.#preparing = true;
+		try {
+			// WHY: Calling follow synchronously before any await preserves the browser user-gesture window for opening a tab.
+			const result = await gate.ask({ kind: "link", href: link.href }, async () => {
+				follow(link);
+				return undefined;
+			});
+			if (result.outcome === "opened") return { ok: true, value: null };
+			if (
+				result.outcome === "declined" ||
+				result.outcome === "busy" ||
+				result.outcome === "quiet" ||
+				result.outcome === "gone"
+			)
+				return refuse(GATE_SAYS[result.outcome]);
+			return refuse("message" in result ? result.message : "No web page opened");
+		} finally {
+			this.#preparing = false;
+		}
 	}
 
-	/** A named question of the company's databases: asked once (`query`), or asked and kept live (`watch`), whose later
-	 * answers go to the page as `qorpera-app-data` messages. A page gets each answer as `pageAnswer` makes it. A question
-	 * of the reserved database `qorpera` is one of the platform's own numbers: it needs `money` or `site` in `reads`
-	 * (`data` reads none of them, and they need no `data`), and goes to CompanyNumbers. */
 	async #data(call: AppCall): Promise<AppAnswer> {
 		const asked = appDataQuestion(call.params);
 		let source: CompanyLiveSource | undefined;
@@ -1367,7 +1350,6 @@ export class AppBridge {
 			source = this.#host.numbers;
 			if (!source) return refuse("The company's numbers can't be asked from here");
 		} else {
-			// A name of another shape from an app that asks only the platform's numbers is told what is wrong with it.
 			if (!this.#may("data"))
 				return refuse(
 					typeof asked === "string" && (this.#may("money") || this.#may("site")) ? asked : NO_DATA_READ,
@@ -1384,8 +1366,6 @@ export class AppBridge {
 			}
 			const page = this.#page?.();
 			if (!page || page.signal.aborted) return refuse("This page can't watch the company's databases");
-			// A later answer too large for the page is not sent: the watch ends there, its place is given back, and the
-			// page keeps the last answer it was sent.
 			const started = await live.watch(page.signal, asked, (watch, answer) => {
 				const shown = fittedAnswer(answer);
 				if (shown) page.send(watch, shown);
@@ -1393,7 +1373,6 @@ export class AppBridge {
 			});
 			const shown = fittedAnswer(started.answer);
 			if (shown) return { ok: true, value: { watch: started.watch, answer: shown } };
-			// A first answer too large: no watch is kept, and the page is told why.
 			live.unwatch(page.signal, started.watch);
 			return refuse(ANSWER_TOO_LARGE);
 		} catch (error) {
@@ -1405,7 +1384,6 @@ export class AppBridge {
 	#unwatch(call: AppCall): AppAnswer {
 		const page = this.#page?.();
 		const watch = call.params.watch;
-		// The databases' watches count up from 1 and the numbers' down from -1, so a watch is one source's alone.
 		return page &&
 			typeof watch === "number" &&
 			(this.#host.data?.unwatch(page.signal, watch) || this.#host.numbers?.unwatch(page.signal, watch))
@@ -1413,19 +1391,14 @@ export class AppBridge {
 			: refuse("No such watch");
 	}
 
-	/** A note's send, with the app's pause after it counted from when the note went or was left waiting in its thread:
-	 * there, not when the bar hears of it, as the bar may be put away (the member left the app) while the note goes. */
 	#told(perform: PreparedAsk["perform"]): PreparedAsk["perform"] {
 		return async (words) => {
 			const went = await perform(words);
-			if (went && !went.held) told.set(this.#key, Date.now());
+			if (went && !went.held) recordTold(this.#key, Date.now());
 			return went;
 		};
 	}
 
-	/** A note held for this app while its thread could not take it (app/app-actions.ts `HeldNote`), on the bar again
-	 * when the app's page is shown: the member's words as they left them, sent as any note is. Nothing when none is
-	 * held, or when the bar has a request already. */
 	async restore(): Promise<void> {
 		const tell = this.#host.tell;
 		const gate = this.#gate;
@@ -1434,7 +1407,6 @@ export class AppBridge {
 		if (prepared) await gate.ask(prepared.ask, this.#told(prepared.perform), prepared.keep);
 	}
 
-	/** Each agent's todos, as their files' first heading and status say. */
 	async #todos(folder: Folder) {
 		const agents = (await listAll(folder, "QorperaOS/agents", this.#signal, 200)).filter(
 			(entry) => entry.kind === "folder",
@@ -1483,14 +1455,64 @@ export class AppBridge {
 	}
 }
 
-/* ---- The company's databases ------------------------------------------------------------------------------- */
-
-/** A refusal of the company's watches, in words for the page. */
 export class AppDataRefused extends Error {}
 
-/** A page's question, checked: `name` is `<database>/<question>`, `params` at most 16 named short values (text, a
- * finite number, true, false or null), never `viewer`, which the gateway fills with the member looking. Otherwise the
- * words of the refusal. */
+function utf8ByteLength(text: string): number {
+	let bytes = 0;
+	for (let index = 0; index < text.length; index++) {
+		const code = text.charCodeAt(index);
+		if (code < 0x80) bytes += 1;
+		else if (code < 0x800) bytes += 2;
+		else if (code >= 0xd800 && code <= 0xdbff && index + 1 < text.length) {
+			const next = text.charCodeAt(index + 1);
+			if (next >= 0xdc00 && next <= 0xdfff) {
+				bytes += 4;
+				index++;
+			} else {
+				bytes += 3;
+			}
+		} else bytes += 3;
+	}
+	return bytes;
+}
+
+function buildRows(columns: readonly string[], rows: readonly (readonly unknown[])[]): Record<string, unknown>[] {
+	const columnCount = columns.length;
+	let hasProtoColumn = false;
+	for (let col = 0; col < columnCount; col++) {
+		if (columns[col] === "__proto__") {
+			hasProtoColumn = true;
+			break;
+		}
+	}
+	const out = new Array<Record<string, unknown>>(rows.length);
+	for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
+		const source = rows[rowIndex]!;
+		const record: Record<string, unknown> = {};
+		if (hasProtoColumn) {
+			for (let col = 0; col < columnCount; col++) {
+				const column = columns[col]!;
+				if (column === "__proto__") {
+					Object.defineProperty(record, column, {
+						value: source[col],
+						writable: true,
+						enumerable: true,
+						configurable: true,
+					});
+				} else {
+					record[column] = source[col];
+				}
+			}
+		} else {
+			for (let col = 0; col < columnCount; col++) {
+				record[columns[col]!] = source[col];
+			}
+		}
+		out[rowIndex] = record;
+	}
+	return out;
+}
+
 function isDataParamValue(
 	value: unknown,
 	state: { nodes: number; seen: Set<object> } = { nodes: 0, seen: new Set() },
@@ -1529,7 +1551,7 @@ export function appDataQuestion(params: Record<string, unknown>): CloudMemberDat
 		values.push([key, value]);
 	}
 	const built = Object.fromEntries(values);
-	if (UTF8.encode(JSON.stringify(built)).byteLength > MAX_DATA_PARAM_BYTES)
+	if (utf8ByteLength(JSON.stringify(built)) > MAX_DATA_PARAM_BYTES)
 		return "A question's parameters take at most 64 KiB together";
 	return { database, question, params: built };
 }
@@ -1558,7 +1580,7 @@ export function appDataChange(params: Record<string, unknown>): CloudMemberDataC
 		values.push([key, value]);
 	}
 	const built = Object.fromEntries(values);
-	if (UTF8.encode(JSON.stringify(built)).byteLength > MAX_DATA_PARAM_BYTES)
+	if (utf8ByteLength(JSON.stringify(built)) > MAX_DATA_PARAM_BYTES)
 		return "A change's parameters take at most 64 KiB together";
 	return { database, change, params: built };
 }
@@ -1578,15 +1600,15 @@ export function fittedChangeResult(changed: CloudMemberDataChanged): PageDataCha
 	};
 	if (changed.columns === undefined || changed.rows === undefined) return base;
 	const columns = [...changed.columns];
-	const rows = changed.rows.map((row) => Object.fromEntries(columns.map((column, index) => [column, row[index]])));
+	const rows = buildRows(columns, changed.rows);
 	const full: PageDataChangeResult = { ...base, columns, rows, more: changed.more ?? false };
-	if (UTF8.encode(JSON.stringify(full)).byteLength <= DATA_ANSWER_BYTES) return full;
+	if (utf8ByteLength(JSON.stringify(full)) <= DATA_ANSWER_BYTES) return full;
 	const kept: Record<string, unknown>[] = [];
-	const shellBytes = UTF8.encode(JSON.stringify({ ...base, columns, rows: [], more: true })).byteLength;
+	const shellBytes = utf8ByteLength(JSON.stringify({ ...base, columns, rows: [], more: true }));
 	if (shellBytes > DATA_ANSWER_BYTES) return { ...base, more: true };
 	let bytes = shellBytes;
 	for (const row of rows) {
-		const rowBytes = UTF8.encode(JSON.stringify(row)).byteLength + (kept.length > 0 ? 1 : 0);
+		const rowBytes = utf8ByteLength(JSON.stringify(row)) + (kept.length > 0 ? 1 : 0);
 		if (bytes + rowBytes > DATA_ANSWER_BYTES) break;
 		kept.push(row);
 		bytes += rowBytes;
@@ -1594,14 +1616,11 @@ export function fittedChangeResult(changed: CloudMemberDataChanged): PageDataCha
 	return { ...base, columns, rows: kept, more: true };
 }
 
-/** An answer as a page gets it, rows as objects by column name as `table` gives them: `{ columns, rows, more, asOf }`.
- * The etag stays here. Two columns of one name: the later one's value stands in the row, and `columns` names both.
- * `Object.fromEntries` makes each name an own property, so a column named `__proto__` or `constructor` is a plain key
- * and changes no prototype; the page gets a copy of it anyway. */
 export function pageAnswer(answer: CloudMemberDataAnswer): PageDataAnswer {
+	const columns = [...answer.columns];
 	return {
-		columns: [...answer.columns],
-		rows: answer.rows.map((row) => Object.fromEntries(answer.columns.map((column, index) => [column, row[index]]))),
+		columns,
+		rows: buildRows(columns, answer.rows),
 		more: answer.more,
 		asOf: answer.asOf,
 	};
@@ -1614,23 +1633,15 @@ export interface PageDataAnswer {
 	asOf: string;
 }
 
-/** An answer a page may be handed, at most, in UTF-8 bytes of JSON in the shape the page gets (rows as objects, each
- * repeating its column names): under the bridge's 1 MiB for any answer, with room for a watch's id around it. */
 const DATA_ANSWER_BYTES = MAX_ANSWER_BYTES - 1024;
-const UTF8 = new TextEncoder();
 const ANSWER_TOO_LARGE =
 	"The answer is larger than a page may be handed (1 MiB as rows of named columns): ask for fewer rows or columns";
 
-/** The answer as the page gets it, or null when that is too large: the one check for a question's answer, a watch's
- * first answer and each later one. */
 export function fittedAnswer(answer: CloudMemberDataAnswer): PageDataAnswer | null {
 	const shown = pageAnswer(answer);
-	// Bytes, not characters: a column name in another script takes up to three bytes a character.
-	return UTF8.encode(JSON.stringify(shown)).byteLength > DATA_ANSWER_BYTES ? null : shown;
+	return utf8ByteLength(JSON.stringify(shown)) > DATA_ANSWER_BYTES ? null : shown;
 }
 
-/** What a page's `query` and `watch` ask: the company's databases (CompanyData) or the platform's numbers
- * (CompanyNumbers). A watch's id is unique among both in a tab. */
 export interface CompanyLiveSource {
 	query(asked: CloudMemberDataQuestion, signal: AbortSignal): Promise<CloudMemberDataAnswer>;
 	watch(
@@ -1639,12 +1650,9 @@ export interface CompanyLiveSource {
 		push: (watch: number, answer: CloudMemberDataAnswer) => void,
 	): Promise<{ watch: number; answer: CloudMemberDataAnswer }>;
 	unwatch(page: AbortSignal, watch: number): boolean;
-	/** Ends the page's watches whose question `keep` does not keep (every one without it): the page may no longer ask
-	 * them, and keeps what it shows. */
 	release(page: AbortSignal, keep?: (asked: CloudMemberDataQuestion) => boolean): void;
 }
 
-/** What the company's watches need of the member's client of its databases (CloudMemberData). */
 export interface CompanyDataClient {
 	query(asked: CloudMemberDataQuestion, signal: AbortSignal): Promise<CloudMemberDataAnswer>;
 	watch(watches: readonly CloudMemberDataWatch[], signal: AbortSignal): Promise<CloudMemberDataWatchAnswer>;
@@ -1652,19 +1660,13 @@ export interface CompanyDataClient {
 	change?(asked: CloudMemberDataChangeRequest, signal: AbortSignal): Promise<CloudMemberDataChanged>;
 }
 
-/** Watches one page holds, at most. */
 const PAGE_WATCHES = 8;
-/** After a watch call failed: the waits before the next, the last one repeated. */
 const DATA_RETRY_MS = [2000, 5000, 10_000] as const;
-/** A watch call starts at most this soon after the one before, so a gateway that answers at once is not asked in a
- * loop. */
 const DATA_CALL_GAP_MS = 500;
 
-/** One question with its parameters, as the held call carries it, and who watches it. */
 interface DataEntry {
 	readonly key: string;
 	readonly asked: CloudMemberDataQuestion;
-	/** The answer as last read; undefined until the first one is there, and not in the call until then. */
 	answer: CloudMemberDataAnswer | undefined;
 	readonly first: Promise<CloudMemberDataAnswer>;
 	readonly watchers: Set<DataWatcher>;
@@ -1677,17 +1679,6 @@ interface DataWatcher {
 	readonly push: (watch: number, answer: CloudMemberDataAnswer) => void;
 }
 
-/** The open company's databases, asked as the member (deploy/first-node/RUNTIME-COMPANY-DATABASES.md §5): one per open
- * company, shared by every app's page. Every watch of every page travels in ONE held watch call at a time, at most
- * CLOUD_MEMBER_DATA_WATCHES questions; two watches of the same question and parameters are one question in it.
- * - When the set of questions changes, the call in flight ends and a new one starts. A call that answers `changed`
- *   takes the new answers' etags, sends each to the pages that watch it, and calls again; `same` calls again.
- * - A call that fails tells no page anything (each keeps what it shows); the next waits 2 s, then 5 s, then 10 s, and
- *   10 s from then on until one answers.
- * - It stops when no watch is left, when the company is put away (`signal`) and while the tab is hidden, and starts
- *   again when the tab is shown. A page's watches end when its own signal does (the app closed, or reloaded).
- * - Every call is the member's own, and `current` checks before and after it that the company is still the one on
- *   screen. */
 export class CompanyData implements CompanyLiveSource {
 	readonly #client: () => CompanyDataClient;
 	readonly #signal: AbortSignal;
@@ -1737,12 +1728,10 @@ export class CompanyData implements CompanyLiveSource {
 		if (document.visibilityState !== "hidden") this.#again();
 	}
 
-	/** The questions the held call carries now (each once, however many pages watch it). */
 	get questions(): number {
 		return this.#entries.size;
 	}
 
-	/** One question's answer, as the member. */
 	async query(asked: CloudMemberDataQuestion, signal: AbortSignal): Promise<CloudMemberDataAnswer> {
 		this.#current();
 		const answer = await withAbortScopes([signal, this.#signal], (scoped) => this.#client().query(asked, scoped));
@@ -1771,15 +1760,12 @@ export class CompanyData implements CompanyLiveSource {
 		return result;
 	}
 
-	/** Starts a watch for the page whose lifetime `page` is: its first answer and its id. Later answers that differ go
-	 * to `push`. */
 	async watch(
 		page: AbortSignal,
 		asked: CloudMemberDataQuestion,
 		push: (watch: number, answer: CloudMemberDataAnswer) => void,
 	): Promise<{ watch: number; answer: CloudMemberDataAnswer }> {
 		if (this.#signal.aborted || page.aborted) throw new AppDataRefused("This page was put away");
-		// Own keys in a fixed order: `{a, b}` and `{b, a}` are one question.
 		const key = JSON.stringify([
 			asked.database,
 			asked.question,
@@ -1800,7 +1786,6 @@ export class CompanyData implements CompanyLiveSource {
 			const made: DataEntry = { key, asked, answer: undefined, first, watchers: new Set() };
 			entry = made;
 			this.#entries.set(key, made);
-			// Its first answer puts it into the held call. One that fails ends it with its watchers, below.
 			first.then(
 				(answer) => {
 					made.answer ??= answer;
@@ -1819,7 +1804,7 @@ export class CompanyData implements CompanyLiveSource {
 					for (const watch of [...made.keys()]) this.unwatch(page, watch);
 					this.#pages.delete(page);
 				},
-				{ once: true },
+				{ once: true, signal: this.#signal },
 			);
 		}
 		const watcher: DataWatcher = { watch: ++this.#next, entry, page, push };
@@ -1836,7 +1821,6 @@ export class CompanyData implements CompanyLiveSource {
 		return { watch: watcher.watch, answer: entry.answer ?? answer };
 	}
 
-	/** Ends a watch of the page's; false when the page has no such watch. */
 	unwatch(page: AbortSignal, watch: number): boolean {
 		const watcher = this.#pages.get(page)?.get(watch);
 		if (!watcher) return false;
@@ -1845,20 +1829,17 @@ export class CompanyData implements CompanyLiveSource {
 		entry.watchers.delete(watcher);
 		if (entry.watchers.size === 0 && this.#entries.get(entry.key) === entry) {
 			this.#entries.delete(entry.key);
-			// Only a question in the call changes the call.
 			if (entry.answer !== undefined) this.#again();
 		}
 		return true;
 	}
 
-	/** Ends the page's watches whose question `keep` does not keep (every one without it). */
 	release(page: AbortSignal, keep: (asked: CloudMemberDataQuestion) => boolean = () => false): void {
 		const watchers = this.#pages.get(page);
 		if (!watchers) return;
 		for (const [watch, watcher] of [...watchers]) if (!keep(watcher.entry.asked)) this.unwatch(page, watch);
 	}
 
-	/** Ends the call in flight and any wait, and starts the next call in a moment, once the set has settled. */
 	#again(): void {
 		this.#call?.abort();
 		this.#call = undefined;
@@ -1913,7 +1894,6 @@ export class CompanyData implements CompanyLiveSource {
 				);
 				this.#current();
 			} catch {
-				// Ended for a new set, a hidden tab or the company put away: whoever ended it starts what follows.
 				if (this.#call !== call) return;
 				this.#call = undefined;
 				const wait = DATA_RETRY_MS[Math.min(this.#failures, DATA_RETRY_MS.length - 1)];
@@ -1930,14 +1910,13 @@ export class CompanyData implements CompanyLiveSource {
 			if ("changed" in answer)
 				for (const { index, answer: fresh } of answer.changed) {
 					const entry = held[index];
-					// A question no page watches any more is told to no one.
 					if (!entry || this.#entries.get(entry.key) !== entry) continue;
 					entry.answer = fresh;
 					for (const watcher of [...entry.watchers])
 						try {
 							watcher.push(watcher.watch, fresh);
 						} catch {
-							/* One page's trouble is not another's. */
+							/* WHY: Isolate one page's push error so other watchers on the same question still update. */
 						}
 				}
 			this.#run();
@@ -1945,27 +1924,22 @@ export class CompanyData implements CompanyLiveSource {
 	}
 }
 
-/* ---- The platform's numbers of the company ------------------------------------------------------------------ */
-
-/** How often a watched question of the platform's numbers is asked again while the tab is shown: who is on a site now
- * every 15 s, a site's other numbers every minute, money every 5 minutes (the vault fetches the bank at most every six
- * hours). */
 export function numbersPollMs(question: string): number {
 	if (question === "site-now") return 15_000;
 	return appNumbersRead(question) === "site" ? 60_000 : 300_000;
 }
 
-/** One question of the platform's numbers, asked as the member (cloud/company-numbers.ts). */
-export type CompanyNumbersClient = (asked: CloudMemberDataQuestion) => Promise<CloudMemberDataAnswer>;
+export type CompanyNumbersClient = (
+	asked: CloudMemberDataQuestion,
+	signal?: AbortSignal,
+) => Promise<CloudMemberDataAnswer>;
 
 interface NumbersEntry {
 	readonly key: string;
 	readonly asked: CloudMemberDataQuestion;
-	/** The answer as last read; undefined until the first one is there. */
 	answer: CloudMemberDataAnswer | undefined;
 	readonly first: Promise<CloudMemberDataAnswer>;
 	readonly watchers: Set<NumbersWatcher>;
-	/** When it is asked again, and the timer that asks it while the tab is shown. */
 	due: number;
 	timer: ReturnType<typeof setTimeout> | undefined;
 	asking: boolean;
@@ -1977,15 +1951,6 @@ interface NumbersWatcher {
 	readonly push: (watch: number, answer: CloudMemberDataAnswer) => void;
 }
 
-/** The open company's platform numbers (`qorpera/money-now` and the like), asked as the member: one per open company,
- * shared by every app's page. They are not held by any gateway: a watched question is asked again on its own clock
- * (`numbersPollMs`), and its watchers hear only an answer whose etag differs from the last.
- * - Two watches of the same question and parameters are one question; at most 8 watches a page and 24 questions a
- *   company, as for the databases.
- * - A question asked again that fails tells no page anything: it is asked again on its clock.
- * - Nothing is asked while the tab is hidden; when it is shown, a question whose time passed is asked at once.
- * - It stops when the company is put away (`signal`); a page's watches end when its own signal does.
- * - A watch's id counts down from -1, so it is never one of CompanyData's, which count up from 1. */
 export class CompanyNumbers implements CompanyLiveSource {
 	readonly #client: CompanyNumbersClient;
 	readonly #signal: AbortSignal;
@@ -2033,23 +1998,19 @@ export class CompanyNumbers implements CompanyLiveSource {
 		for (const entry of this.#entries.values()) this.#schedule(entry);
 	}
 
-	/** The questions watched now (each once, however many pages watch it). */
 	get questions(): number {
 		return this.#entries.size;
 	}
 
-	/** One question's answer, as the member. */
 	async query(asked: CloudMemberDataQuestion, signal: AbortSignal): Promise<CloudMemberDataAnswer> {
 		this.#current();
-		const answer = await this.#client(asked);
+		const answer = await withAbortScopes([signal, this.#signal], (scoped) => this.#client(asked, scoped));
 		signal.throwIfAborted();
 		this.#signal.throwIfAborted();
 		this.#current();
 		return answer;
 	}
 
-	/** Starts a watch for the page whose lifetime `page` is: its first answer and its id. Later answers that differ go
-	 * to `push`. */
 	async watch(
 		page: AbortSignal,
 		asked: CloudMemberDataQuestion,
@@ -2084,7 +2045,6 @@ export class CompanyNumbers implements CompanyLiveSource {
 			};
 			entry = made;
 			this.#entries.set(key, made);
-			// Its first answer starts its clock. One that fails ends it with its watchers, below.
 			first.then(
 				(answer) => {
 					made.answer ??= answer;
@@ -2104,7 +2064,7 @@ export class CompanyNumbers implements CompanyLiveSource {
 					for (const watch of [...made.keys()]) this.unwatch(page, watch);
 					this.#pages.delete(page);
 				},
-				{ once: true },
+				{ once: true, signal: this.#signal },
 			);
 		}
 		const watcher: NumbersWatcher = { watch: --this.#next, entry, push };
@@ -2121,7 +2081,6 @@ export class CompanyNumbers implements CompanyLiveSource {
 		return { watch: watcher.watch, answer: entry.answer ?? answer };
 	}
 
-	/** Ends a watch of the page's; false when the page has no such watch. */
 	unwatch(page: AbortSignal, watch: number): boolean {
 		const watcher = this.#pages.get(page)?.get(watch);
 		if (!watcher) return false;
@@ -2136,15 +2095,12 @@ export class CompanyNumbers implements CompanyLiveSource {
 		return true;
 	}
 
-	/** Ends the page's watches whose question `keep` does not keep (every one without it). */
 	release(page: AbortSignal, keep: (asked: CloudMemberDataQuestion) => boolean = () => false): void {
 		const watchers = this.#pages.get(page);
 		if (!watchers) return;
 		for (const [watch, watcher] of [...watchers]) if (!keep(watcher.entry.asked)) this.unwatch(page, watch);
 	}
 
-	/** Sets the question's timer for its next ask, or none while the tab is hidden, its first answer is not there yet or
-	 * it is being asked. */
 	#schedule(entry: NumbersEntry): void {
 		clearTimeout(entry.timer);
 		entry.timer = undefined;
@@ -2173,7 +2129,7 @@ export class CompanyNumbers implements CompanyLiveSource {
 		try {
 			fresh = await this.query(entry.asked, this.#signal);
 		} catch {
-			// The page keeps what it shows; the question is asked again on its clock.
+			/* WHY: Keep the last shown value on transient poll errors and retry on the next schedule. */
 		}
 		entry.asking = false;
 		entry.due = Date.now() + numbersPollMs(entry.asked.question);
@@ -2184,25 +2140,19 @@ export class CompanyNumbers implements CompanyLiveSource {
 				try {
 					watcher.push(watcher.watch, fresh);
 				} catch {
-					/* One page's trouble is not another's. */
+					/* WHY: Isolate one page's push error so other watchers on the same question still update. */
 				}
 		}
 		this.#schedule(entry);
 	}
 }
 
-/* ---- Following the company's apps ---------------------------------------------------------------------------- */
-
-/** What the reader needs: the member's folder, its hint, and the company's lifetime (as app/interface-folder.ts). */
 export interface CompanyAppsSource {
 	readonly signal: AbortSignal;
 	folder(): Folder;
-	/** `onState`: whether the hint's channel is subscribed, each time that changes. */
 	folderHints(onHint: (seq: number) => void, onState?: (connected: boolean) => void): { close(): Promise<void> };
 }
 
-/** One folder hint shared by every reader of the open company (its pages' and its apps'): one channel, each reader's
- * hint passed on, closed when the last reader closes it. */
 export function sharedFolderHints<T extends CompanyAppsSource>(
 	source: T,
 ): (onHint: (seq: number) => void, onState?: (connected: boolean) => void) => { close(): Promise<void> } {
@@ -2241,8 +2191,6 @@ export function sharedFolderHints<T extends CompanyAppsSource>(
 
 const APPS_POLL_MS = 60_000;
 const APPS_HINT_MS = 1000;
-/** After the apps are read, how long their pages wait before they are read ahead; how many apps are read at once, and
- * how many of each app's files; and the bytes a round reads at most (the member's file cache keeps 64 MiB). */
 const WARM_MS = 1500;
 const WARM_AT_ONCE = 2;
 const WARM_FILES_AT_ONCE = 4;
@@ -2272,9 +2220,6 @@ export async function warmApps(folder: Folder, apps: readonly CompanyApp[], sign
 	await Promise.all(Array.from({ length: WARM_AT_ONCE }, worker));
 }
 
-/** The company's apps, read when the company opens, after each folder hint (at most once a second) and each minute
- * (in a hidden tab only while the hint's channel is down), published when they change; and every hint passed on to the
- * open panels (`onChange`), which read their own app's files again. A read that fails keeps what was read before. */
 export class CompanyApps {
 	readonly #source: CompanyAppsSource;
 	readonly #publish: (apps: readonly CompanyApp[]) => void;
@@ -2288,17 +2233,14 @@ export class CompanyApps {
 	#poll?: ReturnType<typeof setInterval>;
 	#timer?: ReturnType<typeof setTimeout>;
 	#warming?: ReturnType<typeof setTimeout>;
-	/** The apps changed while a round was waiting or under way: another follows it. */
 	#warmAgain = false;
 	#shown: string | undefined;
 	#last: readonly CompanyApp[] = [];
-	/** The hint's channel is subscribed. */
 	#hintsLive = false;
 
 	constructor(
 		source: CompanyAppsSource,
 		publish: (apps: readonly CompanyApp[]) => void,
-		/** The company's groups of apps, read with the apps (apps/groups.md), when they change. */
 		publishGroups?: (groups: readonly AppTreeNode[] | undefined) => void,
 		shouldWarm: () => boolean = () => true,
 	) {
@@ -2311,9 +2253,6 @@ export class CompanyApps {
 
 	open(): void {
 		if (this.#stop.signal.aborted || this.#poll) return;
-		// A hidden tab whose hints work reads on no clock (a list, each app's manifest and its bytes, every minute all
-		// night); a hint still reads at once. Its first moment back reads, if the clock came due or it was away a whole
-		// period (a frozen tab's timers never fired, so no skip was noted).
 		let skipped = false;
 		let hiddenAt = document.visibilityState === "hidden" ? Date.now() : undefined;
 		this.#poll = setInterval(() => {
@@ -2326,6 +2265,10 @@ export class CompanyApps {
 				if (document.visibilityState === "hidden") {
 					hiddenAt ??= Date.now();
 					return;
+				}
+				if (this.#warmAgain && this.#warming === undefined) {
+					this.#warmAgain = false;
+					this.#warm();
 				}
 				const away = hiddenAt !== undefined && Date.now() - hiddenAt >= APPS_POLL_MS;
 				hiddenAt = undefined;
@@ -2343,7 +2286,7 @@ export class CompanyApps {
 				},
 			);
 		} catch {
-			/* The minute's poll still reads. */
+			/* WHY: The minute poll keeps apps updated even if realtime folder hints fail to connect. */
 		}
 		void this.read();
 	}
@@ -2360,21 +2303,18 @@ export class CompanyApps {
 		this.#icons.clear();
 	}
 
-	/** The apps as last read. */
 	get apps(): readonly CompanyApp[] {
 		return this.#last;
 	}
 
 	readonly #icons = new Map<string, ReadonlyMap<string, CompanyAppIcon>>();
 
-	/** An app's own icons, newest first, read now; files that did not change since its last read are not read again. */
 	async icons(app: string): Promise<CompanyAppIcon[]> {
 		const { icons, byFile } = await readAppIcons(this.#source.folder(), app, this.#stop.signal, this.#icons.get(app));
 		this.#icons.set(app, byFile);
 		return icons;
 	}
 
-	/** Called after each read of the apps that worked, changed or not. */
 	onRead(listener: () => void): () => void {
 		this.#readers.add(listener);
 		return () => this.#readers.delete(listener);
@@ -2388,7 +2328,6 @@ export class CompanyApps {
 	#reading: Promise<readonly CompanyApp[]> | undefined;
 	#readAgain = false;
 
-	/** Reads the apps now, and publishes them when they changed. */
 	async read(): Promise<readonly CompanyApp[]> {
 		if (this.#stop.signal.aborted) return this.#last;
 		if (this.#reading) {
@@ -2407,7 +2346,6 @@ export class CompanyApps {
 							readApps(folder, this.#stop.signal, this.#last),
 							this.#publishGroups ? readAppGroups(folder, this.#stop.signal).catch(() => null) : null,
 						]);
-						// A failed read of the groups keeps what was read before.
 						if (groups !== null) {
 							const shownGroups = JSON.stringify(groups ?? null);
 							if (shownGroups !== this.#shownGroups && !this.#stop.signal.aborted) {
@@ -2422,11 +2360,9 @@ export class CompanyApps {
 							this.#publish(apps);
 							this.#warm();
 						}
-						// After every read that worked, whatever woke it (a hint, the minute's clock, the tab coming back): what reads
-						// beside the apps (their icons) reads again too, as a change of those changes no manifest.
 						if (!this.#stop.signal.aborted) for (const reader of [...this.#readers]) reader();
 					} catch {
-						/* What was read before stands. */
+						/* WHY: Keep the last successfully read app list on transient folder read errors. */
 					}
 				} while (this.#readAgain && !this.#stop.signal.aborted);
 				return this.#last;
@@ -2439,8 +2375,6 @@ export class CompanyApps {
 		return run;
 	}
 
-	/** Reads the apps' pages ahead (`warmApps`), a moment after they changed, so the company's own first reads go
-	 * first; one round at a time, and the latest apps when it starts. */
 	warmIfNeeded(): void {
 		this.#warm(true);
 	}
@@ -2452,11 +2386,11 @@ export class CompanyApps {
 			this.#warmAgain = true;
 			return;
 		}
-		// A company with no app that reads has nothing to read ahead.
 		if (!this.#last.some((app) => app.manifest)) return;
 		this.#warming = setTimeout(() => {
 			if (this.#stop.signal.aborted) return;
 			if (typeof document !== "undefined" && document.hidden) {
+				this.#warmAgain = true;
 				this.#warming = undefined;
 				return;
 			}

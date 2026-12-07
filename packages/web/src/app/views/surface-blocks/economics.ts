@@ -13,6 +13,7 @@ import {
 } from "@qorpera/contracts";
 import { h, icon } from "../../../ui/dom.ts";
 import { t } from "../../../ui/preferences.ts";
+import { hasBrowserCompositor } from "../../../ui/time-slice.ts";
 import { type SurfaceBlockContext, type SurfaceBlockPrepared, sectionHead } from "./context.ts";
 import type * as StrategyCharts from "./strategy-charts.ts";
 import type {
@@ -302,13 +303,45 @@ function economicsBoard(
 	const money = (value: number) => amount(value, moneyShape, currency, true);
 
 	const levers = new Map<string, Lever>();
-	const setValue = (input: EconomicsInput, value: number) => {
+	const coalesceDrag = hasBrowserCompositor();
+	let dragRaf = 0;
+	const cancelDragRaf = () => {
+		if (dragRaf) {
+			cancelAnimationFrame(dragRaf);
+			dragRaf = 0;
+		}
+	};
+	const scheduleDragRefresh = () => {
+		if (!coalesceDrag) {
+			refresh();
+			return;
+		}
+		if (dragRaf) return;
+		dragRaf = requestAnimationFrame(() => {
+			dragRaf = 0;
+			if (!chartSignal.aborted) refresh();
+		});
+	};
+	const setValue = (input: EconomicsInput, value: number, coalesce = false) => {
 		const next = clampTo(input, value);
 		if (next === presetOf(input)) overrides.delete(input.id);
 		else overrides.set(input.id, next);
+		if (coalesce) {
+			const lever = levers.get(input.id);
+			if (lever) {
+				lever.range.style.setProperty("--fill", share(input, next));
+				const text = shown(input);
+				lever.output.textContent = text;
+				lever.range.setAttribute("aria-valuetext", text);
+			}
+			scheduleDragRefresh();
+			return;
+		}
+		cancelDragRaf();
 		refresh();
 	};
 	const pickScenario = (next: EconomicsScenario | undefined) => {
+		cancelDragRaf();
 		scenario = next;
 		overrides.clear();
 		refresh();
@@ -326,7 +359,7 @@ function economicsBoard(
 			step: String(input.step ?? "any"),
 			value: String(levelOf(input)),
 			oninput: () => {
-				setValue(input, Number(range.value));
+				setValue(input, Number(range.value), true);
 			},
 		});
 		const output = h("output", { class: "studio-econ-lever-value", for: id });
@@ -718,6 +751,7 @@ function economicsBoard(
 		chartHost.dataset.chart = next.view;
 	};
 	const chartSignal = ctx.renderSignal ?? ctx.signal;
+	chartSignal.addEventListener("abort", cancelDragRaf, { once: true });
 	const ready = (): typeof StrategyCharts | null => {
 		if (charts) return charts;
 		unmount();
@@ -834,12 +868,28 @@ function economicsBoard(
 		});
 	}
 
+	const presetCache = new Map<string, EconomicsEvaluation>();
+	const presetEvaluation = (item: EconomicsScenario | undefined): EconomicsEvaluation => {
+		const key = item?.id ?? "";
+		const cached = presetCache.get(key);
+		if (cached) return cached;
+		const evaluated = evaluateEconomicsModel(
+			doc,
+			Object.fromEntries(doc.inputs.map((input) => [input.id, presetFor(input, item)])),
+		);
+		presetCache.set(key, evaluated);
+		return evaluated;
+	};
+	let paintedScenarioId: string | undefined;
+	let staticCardsPainted = false;
+
 	function paintCards(): void {
+		const activeId = scenario?.id ?? "";
+		const scenarioChanged = !staticCardsPainted || paintedScenarioId !== activeId;
 		for (const card of cards) {
 			const on = card.scenario?.id === scenario?.id;
-			const preset = () =>
-				Object.fromEntries(doc.inputs.map((input) => [input.id, presetFor(input, card.scenario)]));
-			const result = on ? evaluation : evaluateEconomicsModel(doc, preset());
+			if (!on && !scenarioChanged) continue;
+			const result = on ? evaluation : presetEvaluation(card.scenario);
 			card.el.classList.toggle("is-on", on);
 			card.el.setAttribute("aria-pressed", String(on));
 			card.value.textContent = signedHeadline(result);
@@ -848,6 +898,8 @@ function economicsBoard(
 			card.dot.className = `studio-econ-scenario-dot is-${tone}`;
 			card.el.dataset.tone = tone;
 		}
+		paintedScenarioId = activeId;
+		staticCardsPainted = true;
 	}
 
 	function refresh(): void {

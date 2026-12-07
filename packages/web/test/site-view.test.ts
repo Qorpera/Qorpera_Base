@@ -201,7 +201,7 @@ describe("a member's pass into a website", () => {
 		const rpc = vi.fn(async () => raw());
 		const sites = createWebSites({ rpc } as unknown as Cloud, { profileId: id(3) });
 		expect(await sites.memberPass(shop)).toEqual(pass());
-		expect(rpc).toHaveBeenCalledWith("qorpera_site_member_pass", { p_site: shop.id });
+		expect(rpc).toHaveBeenCalledWith("qorpera_site_member_pass", { p_site: shop.id }, expect.any(AbortSignal));
 		await expect(sites.memberPass({ id: "x", slug: shop.slug })).rejects.toThrow("Invalid site.");
 	});
 });

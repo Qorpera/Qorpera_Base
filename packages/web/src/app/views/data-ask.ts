@@ -72,6 +72,7 @@ export class DataAskBox {
 		this.#sync();
 		try {
 			const result = await this.#send(agent.id, { text: words, quotes: [], header: dataAskLine(place) });
+			if (this.#company.signal.aborted || !this.el.isConnected) return;
 			if (result.held)
 				this.#say(
 					t("{name} already has a note of yours waiting.", {
@@ -85,9 +86,11 @@ export class DataAskBox {
 				location.hash = result.href;
 			}
 		} catch (error) {
+			if (this.#company.signal.aborted || !this.el.isConnected) return;
 			this.#say(error instanceof Error ? error.message : String(error));
+		} finally {
+			this.#busy = false;
+			if (!this.#company.signal.aborted && this.el.isConnected) this.#sync();
 		}
-		this.#busy = false;
-		this.#sync();
 	}
 }

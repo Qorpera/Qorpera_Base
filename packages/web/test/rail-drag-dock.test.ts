@@ -83,4 +83,32 @@ describe("dragging a contact over the rail's dock", () => {
 		expect(dock.scrollTop).toBe(600);
 		expect(list.scrollTop).toBeGreaterThan(0);
 	});
+
+	it("cleans up dragging state, ghost, and classes immediately on signal abort", () => {
+		const pinned = boxed(h("div", { "data-drop-zone": "pinned" }), 0, 80);
+		const sofie = boxed(h("a", { class: "rail-pin", "data-member-id": "sofie" }, "Sofie"), 0, 40);
+		const mads = boxed(h("a", { class: "rail-pin", "data-member-id": "mads" }, "Mads"), 40, 40);
+		pinned.append(sofie, mads);
+		const list = boxed(h("div", { class: "rail-scroll" }, pinned), 0, 400);
+		document.body.append(list);
+		document.elementsFromPoint = () => [pinned, list];
+		let ends = 0;
+		const controller = new AbortController();
+		new RailDrag(
+			list,
+			() => ({ canDrag: () => true, accepts: () => true, drop: () => undefined, end: () => ends++ }),
+			controller.signal,
+		);
+
+		sofie.dispatchEvent(pointer("pointerdown", 20));
+		document.dispatchEvent(pointer("pointermove", 34));
+		expect(list.dataset.dragging).toBe("member");
+		expect(document.querySelector(".rail-drag-ghost")).not.toBeNull();
+
+		controller.abort();
+		expect(list.dataset.dragging).toBeUndefined();
+		expect(document.querySelector(".rail-drag-ghost")).toBeNull();
+		expect(sofie.classList.contains("is-dragging")).toBe(false);
+		expect(ends).toBe(1);
+	});
 });

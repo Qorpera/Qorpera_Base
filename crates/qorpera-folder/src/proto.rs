@@ -1,40 +1,26 @@
-//! Folder protocol v4: what a machine's folder program and its node's folder service say to each other.
-//! The node side is `packages/object-gateway/src/folder-service/protocol.ts`; keep the two in step.
-//! Version 2 adds writes (deploy/first-node/RUNTIME-FOLDER-WRITES.md); a view the node does not let write answers
-//! the hello with `readOnly`. Version 3 adds the read log, and version 4 links (deploy/first-node/RUNTIME-FOLDER-LINKS.md).
-
 use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL: u32 = 4;
 // WHY: only `data` says 5; a mount keeps saying 4, so a node's folder service from before the `data` role still
 // serves every mount.
 pub const DATA_PROTOCOL: u32 = 5;
-/// The folder service's vsock port on the node (the host is always CID 2 from inside a VM).
 pub const VSOCK_PORT: u32 = 5250;
-/// The largest read a machine asks for in one request.
 pub const MAX_READ: u32 = 1024 * 1024;
-/// A file's chunks: every one but the last exactly this long (the version-2 manifest's chunk size).
 pub const CHUNK: u64 = 4 * 1024 * 1024;
-/// A chunk goes to the node in parts of at most this many bytes, so a frame stays under 2 MiB.
 pub const PART: usize = 1024 * 1024;
-/// The most chunks a file has: 256 MiB, the version-2 manifest's limit.
 pub const MAX_CHUNKS: u64 = 64;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
-	/// Lists and reads, one request at a time.
 	Io,
-	/// The node pushes changes; the machine acknowledges them.
 	Feed,
 }
 
-/// The first frame on every connection from a machine.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Hello {
 	pub protocol: u32,
-	/// The company folder (its environment id).
 	pub environment_id: String,
 	pub view_id: String,
 	pub pass: String,
@@ -63,18 +49,14 @@ impl std::fmt::Debug for Previous {
 pub struct HelloOk {
 	pub protocol: u32,
 	pub view_id: String,
-	/// The folder's change number when the view was checked.
 	pub as_of_seq: u64,
 	pub read_only: bool,
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub switchable: bool,
-	/// A company's code host: it publishes git's session-local files like any other, so none goes in `--local-dir`.
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub code_host: bool,
 }
 
-/// The first frame from the bridge on the node: the peer's CID as the node's kernel reported it, and the
-/// machine LXD says has that CID now.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Bridge {
 	pub cid: u32,
@@ -86,11 +68,8 @@ pub struct Bridge {
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Lookup {
-	/// A running machine has this CID (`machine` names it).
 	Found,
-	/// No running machine has it.
 	None,
-	/// LXD could not be asked or answered badly; the service answers UNAVAILABLE, not a refusal.
 	Unavailable,
 }
 
@@ -99,16 +78,13 @@ pub enum Lookup {
 pub struct Machine {
 	pub project: String,
 	pub name: String,
-	/// The instance's `volatile.uuid`.
 	pub physical_id: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct ListRequest {
-	/// A folder path relative to the view's root; "" is the root.
 	pub path: String,
-	/// Continue after this name (from the previous page's `next`).
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub after: Option<String>,
 }
@@ -118,11 +94,9 @@ pub struct ListRequest {
 pub enum EntryKind {
 	File,
 	Folder,
-	/// A symbolic link (protocol 4): its size is its target's length in bytes; `R` on its version reads the target.
 	Symlink,
 }
 
-/// The authority under which the service listed a path. The core rechecks it when the read is released.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Authority {
@@ -141,12 +115,10 @@ pub struct Entry {
 	pub kind: EntryKind,
 	#[serde(default)]
 	pub size: u64,
-	/// Milliseconds since 1970 of the current version; 0 when unknown.
 	#[serde(default)]
 	pub mtime_ms: i64,
 	#[serde(default)]
 	pub executable: bool,
-	/// The path's current version: the core's id for it, opaque here.
 	#[serde(default)]
 	pub version: String,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -157,7 +129,6 @@ pub struct Entry {
 #[serde(rename_all = "camelCase")]
 pub struct Listing {
 	pub entries: Vec<Entry>,
-	/// Set when more entries follow: pass it as `after` for the next page.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub next: Option<String>,
 }
@@ -166,14 +137,11 @@ pub struct Listing {
 #[serde(rename_all = "camelCase")]
 pub struct ReadRequest {
 	pub path: String,
-	/// The version the machine was shown; the node serves exactly that version or refuses.
 	pub version: String,
 	pub offset: u64,
 	pub length: u32,
 }
 
-/// Pushed on a feed connection. `paths` changed (added, changed, removed or moved away); `resync`
-/// means drop everything (for example after an access change). An empty change is a heartbeat.
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Change {
@@ -189,8 +157,6 @@ pub struct Ack {
 	pub seq: u64,
 }
 
-/// One successful file open, link read, hard link's source or non-root folder listing in a mount's durable,
-/// consecutive read log.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct LoggedRead {
@@ -225,10 +191,6 @@ pub struct PublishRequest {
 	pub final_boundary: bool,
 }
 
-// ---- Writes (protocol 2) ----------------------------------------------------------------------------------------
-
-/// `O`: a file opened for writing. `base` is the version the mount's version map holds for the path (left out for a
-/// path it never read): the node bases the save on it.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenRequest {
@@ -238,12 +200,10 @@ pub struct OpenRequest {
 	pub create: bool,
 	pub exclusive: bool,
 	pub truncate: bool,
-	/// The file joins the view only when this handle closes (with `truncate`): until then the view keeps what it had.
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub draft: bool,
 }
 
-/// `o`: the node's handle for the open file, its size and the version it shows now.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Opened {
 	pub handle: u32,
@@ -251,7 +211,6 @@ pub struct Opened {
 	pub version: String,
 }
 
-/// The header of a `K` part: the whole chunk's hash and length, and where this part starts in it.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct ChunkHeader {
 	pub handle: u32,
@@ -261,7 +220,6 @@ pub struct ChunkHeader {
 	pub offset: u64,
 }
 
-/// `G`: part of a chunk the open file has (sent before, or its version's own) back.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct GetChunk {
 	pub handle: u32,
@@ -270,8 +228,6 @@ pub struct GetChunk {
 	pub length: u32,
 }
 
-/// `C`: the file closed at `size`; its chunks must make up that size on the 4 MiB grid. With `discard` the handle is
-/// given up instead, as the end of its connection gives it up: what it wrote is dropped (a draft's leaves nothing).
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct CloseRequest {
 	pub handle: u32,
@@ -280,19 +236,16 @@ pub struct CloseRequest {
 	pub discard: bool,
 }
 
-/// `k` to a close or the executable bit: the version the save made (the version map takes it).
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Saved {
 	pub version: String,
 }
 
-/// `M`.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct PathRequest {
 	pub path: String,
 }
 
-/// `U` and `D`: `base` is the version the name showed.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct RemoveRequest {
 	pub path: String,
@@ -300,7 +253,6 @@ pub struct RemoveRequest {
 	pub base: Option<String>,
 }
 
-/// `N`: `fromBase` is the version the name showed; `toBase` the version map's for a file renamed over (a save).
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RenameRequest {
@@ -313,7 +265,6 @@ pub struct RenameRequest {
 	pub no_replace: bool,
 }
 
-/// `X`.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct ExecutableRequest {
 	pub path: String,
@@ -322,19 +273,14 @@ pub struct ExecutableRequest {
 	pub executable: bool,
 }
 
-// ---- Links (protocol 4) -----------------------------------------------------------------------------------------
-
-/// A link's target is 1 to 4,095 bytes (the kernel's bound, which it checks before the program sees one).
 pub const MAX_TARGET: u32 = 4095;
 
-/// `Y`: a symbolic link at a path nothing holds.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct SymlinkRequest {
 	pub path: String,
 	pub target: String,
 }
 
-/// `J`: `fromBase` is the version the source showed; the new name gets the bytes (or the target) of that version.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct LinkRequest {
@@ -344,7 +290,6 @@ pub struct LinkRequest {
 	pub to: String,
 }
 
-/// `p`: what a boundary did with each changed path.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Report {
@@ -362,14 +307,11 @@ pub struct Report {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct ReportEntry {
 	pub path: String,
-	/// saved, conflict, refused, denied, waiting_for_review, not_applied or waiting.
 	pub outcome: String,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub reason: Option<String>,
-	/// A conflict's receipt: the change set that keeps this mount's version.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub receipt: Option<String>,
-	/// Still pending in this mount.
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub kept: bool,
 }
@@ -381,7 +323,6 @@ pub struct ErrorReply {
 	pub message: String,
 }
 
-/// `null` is a value in these exact wire/journal records; an absent field is a malformed record.
 fn required_nullable<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
 	D: serde::Deserializer<'de>,
@@ -390,35 +331,26 @@ where
 	Option::<T>::deserialize(deserializer)
 }
 
-/// Error codes the node sends.
 pub mod code {
 	pub const NOT_FOUND: &str = "NOT_FOUND";
 	pub const NOT_A_FOLDER: &str = "NOT_A_FOLDER";
 	pub const NOT_A_FILE: &str = "NOT_A_FILE";
-	/// The version asked for is no longer the one this view may read.
 	pub const STALE: &str = "STALE";
 	pub const DENIED: &str = "DENIED";
 	pub const BAD_REQUEST: &str = "BAD_REQUEST";
-	/// The node cannot answer right now (database or storage server unreachable); try again.
 	pub const UNAVAILABLE: &str = "UNAVAILABLE";
-	/// The view was closed or its lease ran out: the folder program unmounts and exits.
 	pub const VIEW_CLOSED: &str = "VIEW_CLOSED";
-	/// The view, its pass or the calling machine did not match.
 	pub const VIEW_REFUSED: &str = "VIEW_REFUSED";
-	// Writes (protocol 2).
 	pub const EXISTS: &str = "EXISTS";
 	pub const NOT_EMPTY: &str = "NOT_EMPTY";
 	pub const NOT_PERMITTED: &str = "NOT_PERMITTED";
 	pub const TOO_LARGE: &str = "TOO_LARGE";
 	pub const READ_ONLY: &str = "READ_ONLY";
-	/// A published path cannot go where nothing is published (a trash folder); a file manager then deletes instead.
 	pub const NOT_HERE: &str = "NOT_HERE";
-	/// The change needed what was pending published first, and that could not be done now.
 	pub const BUSY: &str = "BUSY";
 }
 
 impl ErrorReply {
-	/// The errno a program on the machine sees for this error.
 	pub fn errno(&self) -> i32 {
 		match self.code.as_str() {
 			code::NOT_FOUND => libc::ENOENT,
@@ -439,8 +371,6 @@ impl ErrorReply {
 	}
 }
 
-/// A folder path: "" for the root, otherwise names joined by '/', none of them empty, "." or "..",
-/// none longer than 255 bytes or holding a NUL. The whole path is at most 4096 bytes.
 pub fn valid_path(path: &str) -> bool {
 	if path.is_empty() {
 		return true;
@@ -460,7 +390,6 @@ pub fn join(parent: &str, name: &str) -> String {
 	}
 }
 
-/// The parent folder and the last name of a non-root path.
 pub fn split(path: &str) -> (&str, &str) {
 	match path.rsplit_once('/') {
 		Some((parent, name)) => (parent, name),
@@ -552,7 +481,6 @@ mod tests {
 
 	#[test]
 	fn write_shapes() {
-		// As protocol.ts parses them: exact keys, a base only when there is one.
 		let open = OpenRequest { path: "a".into(), base: None, create: true, exclusive: false, truncate: true, draft: false };
 		assert_eq!(serde_json::to_string(&open).unwrap(), r#"{"path":"a","create":true,"exclusive":false,"truncate":true}"#);
 		let draft = OpenRequest { draft: true, ..open };

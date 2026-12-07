@@ -1,36 +1,10 @@
-//! The session's own files on the machine's disk (RUNTIME-FOLDER-CODING-MACHINES.md "Code areas and git" and "The
-//! cache list"): files the mount shows at their paths in the folder but never sends to the node, so they are never
-//! published and other views and machines see nothing of them.
-//!
-//! - **Session-local git files** (`git::session_local`): a repository's `config`, `hooks/**` and `info/**`, and a
-//!   worktree's `config.worktree`. The session gets its own copy, seeded from the published one the first time the
-//!   mount reaches the repository (or the worktree's git folder), and what git writes there stays here. The node's own
-//!   copy of those paths is never shown.
-//! - **The machine's caches** (`cache.rs`): a new folder an install or a build makes under a cache name, where the
-//!   node has nothing at that path, and what is in it. Whatever the node has at a path wins.
-//!
-//! They live in the local folder (`--local-dir`, by default `local/` in the mount's state folder), the caches in the
-//! cache folder when there is one (`--cache-dir`, which the programs serving one owner's mounts on the machine share).
-//! Git files are at `git/<path>`, by their paths in the folder. Caches are kept by the node's folder they are in: the
-//! top entries (a cache folder or file whose folder is the node's) of the folder `a/b` are in `caches/d/a/d/b/t/`, so a
-//! cache is told from the caches of a folder below its own, and the caches of a folder and of all below it move or go
-//! together with it. A folder of the node's whose caches are moving into the folder (`mount/on_disk.rs`) is marked
-//! (`w`, beside its `t/`) until all of them have, so the move goes on there under whatever name a rename gives it. A
-//! local folder that a program started for another view finds is that view's: its git files go (they are seeded again),
-//! its caches stay (they can be rebuilt at any time, and are only ever the machine's own). What goes is moved to the
-//! program's own folder in `gone/` first and taken off the disk there apart from the requests.
-//!
-//! The kernel knows a local file by its inode on the disk with the top bit set (`LOCAL`); the node's inodes never have
-//! it. So does a handle open on one. A cache's has the next bit set too (`CACHE`), as the caches may be on a disk of
-//! their own; a file on a disk mounted in the local or cache folder is not shown (`Local::id`).
-
 use crate::cache::CacheList;
 use crate::git;
 use crate::ignore::Patterns;
 use crate::records::{self, Kind, Record};
 use crate::writer::Writer;
 use fuser::{FileAttr, FileType, INodeNo};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -39,22 +13,18 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-/// The bit local inodes and handles have.
 pub const LOCAL: u64 = 1 << 63;
 
-/// The bit the local inodes of the caches have as well (`Local::id`).
 const CACHE: u64 = 1 << 62;
 
 pub fn is_local(ino: u64) -> bool {
 	ino & LOCAL != 0
 }
 
-/// A local file as an open found it (`Local::stamp`). On a disk with fine-grained times (`Local::probe`), the same stamp
-/// at a later open means nothing wrote the file in between.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stamp {
 	pub(crate) mtime: (i64, i64),
@@ -63,7 +33,6 @@ pub struct Stamp {
 	pub(crate) generation: u64,
 }
 
-/// Which local files a path is among.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Area {
 	Git,
@@ -79,37 +48,26 @@ impl Area {
 	}
 }
 
-/// Where what goes from the local folder waits to be taken off the disk.
 const GONE: &str = "gone";
 
-/// What a `--cache-dir` the program cannot use starts its error with, for its starter to tell it from another failure.
 pub const UNUSABLE: &str = "FOLDER_CACHE_DIR_UNUSABLE";
 
-/// The longest `--cache-dir`: the programs' sockets in it (`<dir>/programs/<name>`, `mount/peers.rs`) must fit a
-/// socket's 108 bytes.
 pub const CACHE_DIR_MAX: usize = 80;
 
-/// The mark of a folder whose caches are moving into the folder (`Local::whole`).
 const WHOLE: &str = "w";
 
-/// The most local folders held open as reached lately (`Local::reach`); one more lets go of them all.
 const REACHED: usize = 256;
 
-/// The folder a local file is in: a folder of the mount's (by its path), or a local one (by its inode).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Up {
 	Mount(String),
 	Local(u64),
 }
 
-/// Whether `path` is a session-local git file (`git::session_local`).
 pub fn git_file(path: &str) -> bool {
 	matches!(git::place(path), git::Place::Git { rest, .. } if git::session_local(rest))
 }
 
-/// What seeds the session-local git file `path`, or the folder `path` that holds some: the repository's
-/// (`<area>/repo.git`: its `config`, `hooks/` and `info/`), or a worktree's git folder's
-/// (`<area>/repo.git/worktrees/<worker>`: its `config.worktree`).
 pub fn seed_of(path: &str) -> Option<String> {
 	let git::Place::Git { area, rest } = git::place(path) else { return None };
 	if rest.is_empty() || git::session_local(rest) && !rest.starts_with("worktrees/") {
@@ -120,7 +78,6 @@ pub fn seed_of(path: &str) -> Option<String> {
 	(below.is_empty() || git::session_local(rest)).then(|| format!("{area}/repo.git/worktrees/{worker}"))
 }
 
-/// The names `seed` holds: what the published copy of it gives the session (its folders' contents included).
 pub fn seeded_names(seed: &str) -> &'static [&'static str] {
 	if seed.contains("/repo.git/worktrees/") {
 		&["config.worktree"]
@@ -129,10 +86,318 @@ pub fn seeded_names(seed: &str) -> &'static [&'static str] {
 	}
 }
 
-type Names = HashMap<u64, Vec<(Up, String, Area)>>;
+pub const IGNORE_CACHE_MAX: usize = 4096;
 
-/// A local file the mount has open: the file, its inode, whether the handle changes its bytes (`Local::seal`), which
-/// then holds the file's lock (`writer`), and the cache's top entry it holds (`Local::hold_top`).
+pub struct IgnoreCache {
+	entries: HashMap<String, (String, Option<Arc<Patterns>>, u64)>,
+	order: VecDeque<(String, u64)>,
+	next_seq: u64,
+	max: usize,
+}
+
+impl Default for IgnoreCache {
+	fn default() -> Self {
+		Self::new(IGNORE_CACHE_MAX)
+	}
+}
+
+impl IgnoreCache {
+	pub fn new(max: usize) -> Self {
+		Self { entries: HashMap::new(), order: VecDeque::new(), next_seq: 0, max: max.max(1) }
+	}
+
+	pub fn get_version(&mut self, key: &str, version: &str) -> Option<Option<Arc<Patterns>>> {
+		let entry = self.entries.get_mut(key)?;
+		if entry.0 != version {
+			return None;
+		}
+		let seq = self.next_seq;
+		self.next_seq = self.next_seq.wrapping_add(1);
+		entry.2 = seq;
+		let found = entry.1.clone();
+		self.order.push_back((key.to_string(), seq));
+		self.compact_order();
+		Some(found)
+	}
+
+	pub fn insert(&mut self, key: String, value: (String, Option<Arc<Patterns>>)) {
+		let seq = self.next_seq;
+		self.next_seq = self.next_seq.wrapping_add(1);
+		self.entries.insert(key.clone(), (value.0, value.1, seq));
+		self.order.push_back((key, seq));
+		while self.entries.len() > self.max {
+			let Some((old_key, old_seq)) = self.order.pop_front() else { break };
+			if self.entries.get(&old_key).is_some_and(|e| e.2 == old_seq) {
+				self.entries.remove(&old_key);
+			}
+		}
+		self.compact_order();
+	}
+
+	fn compact_order(&mut self) {
+		if self.order.len() > self.max * 2 {
+			let entries = &self.entries;
+			self.order.retain(|(k, s)| entries.get(k).is_some_and(|e| e.2 == *s));
+		}
+	}
+
+	#[cfg(test)]
+	pub fn len(&self) -> usize {
+		self.entries.len()
+	}
+}
+
+#[derive(Default)]
+struct CacheDirs {
+	rooms: HashSet<String>,
+	mirrors: HashSet<String>,
+	synced_gen: u64,
+}
+
+fn note_cache_dir_in(dirs: &mut CacheDirs, dir: &str) {
+	dirs.rooms.insert(dir.to_string());
+	let mut cur = dir;
+	while !cur.is_empty() {
+		let (parent, _) = crate::proto::split(cur);
+		if !dirs.mirrors.insert(parent.to_string()) {
+			break;
+		}
+		cur = parent;
+	}
+}
+
+fn note_mirror_ancestors(dirs: &mut CacheDirs, dir: &str) {
+	let mut cur = dir;
+	while !cur.is_empty() {
+		let (parent, _) = crate::proto::split(cur);
+		if !dirs.mirrors.insert(parent.to_string()) {
+			break;
+		}
+		cur = parent;
+	}
+}
+
+#[derive(Default)]
+struct Names {
+	by_ino: HashMap<u64, Vec<(Up, String, Area)>>,
+	child_refs: HashMap<u64, usize>,
+	deferred_forgets: HashSet<u64>,
+	gen: u64,
+}
+
+fn add_child_ref(child_refs: &mut HashMap<u64, usize>, up: &Up) {
+	if let Up::Local(parent) = up {
+		*child_refs.entry(*parent).or_default() += 1;
+	}
+}
+
+fn sub_child_ref(child_refs: &mut HashMap<u64, usize>, up: &Up) -> Option<u64> {
+	let Up::Local(parent) = up else { return None };
+	if let Some(count) = child_refs.get_mut(parent) {
+		*count = count.saturating_sub(1);
+		if *count == 0 {
+			child_refs.remove(parent);
+			return Some(*parent);
+		}
+	}
+	None
+}
+
+impl Names {
+	fn new() -> Self {
+		Self::default()
+	}
+
+	fn get(&self, ino: &u64) -> Option<&Vec<(Up, String, Area)>> {
+		self.by_ino.get(ino)
+	}
+
+	fn bump_gen(&mut self) {
+		self.gen = self.gen.wrapping_add(1);
+	}
+
+	#[cfg(test)]
+	fn insert(&mut self, ino: u64, entries: Vec<(Up, String, Area)>) {
+		self.deferred_forgets.remove(&ino);
+		if let Some(old) = self.by_ino.insert(ino, entries) {
+			for (up, _, _) in old {
+				sub_child_ref(&mut self.child_refs, &up);
+			}
+		}
+		if let Some(cur) = self.by_ino.get(&ino) {
+			for (up, _, _) in cur {
+				add_child_ref(&mut self.child_refs, up);
+			}
+		}
+	}
+
+	fn already_known(&self, ino: u64, up: &Up, name: &str, area: Area, is_dir: bool) -> bool {
+		if self.deferred_forgets.contains(&ino) {
+			return false;
+		}
+		match self.by_ino.get(&ino) {
+			Some(all) => {
+				if is_dir {
+					all.len() == 1 && all[0].0 == *up && all[0].1 == name && all[0].2 == area
+				} else {
+					all.last().is_some_and(|(u, n, a)| u == up && n == name && *a == area)
+				}
+			}
+			None => false,
+		}
+	}
+
+	fn known(&mut self, ino: u64, up: Up, name: &str, area: Area, is_dir: bool) {
+		self.deferred_forgets.remove(&ino);
+		let all = self.by_ino.entry(ino).or_default();
+		if is_dir {
+			// WHY: Directories have a single parent on POSIX; retaining stale prior parents across cross-mount renames can create a cycle in chain().
+			for (old_up, _, _) in all.drain(..) {
+				sub_child_ref(&mut self.child_refs, &old_up);
+			}
+		} else {
+			all.retain(|(u, n, _)| {
+				if *u == up && n == name {
+					sub_child_ref(&mut self.child_refs, u);
+					false
+				} else {
+					true
+				}
+			});
+		}
+		add_child_ref(&mut self.child_refs, &up);
+		all.push((up, name.to_string(), area));
+	}
+
+	fn forget(&mut self, ino: u64, up: &Up, name: &str) {
+		if let Some(all) = self.by_ino.get_mut(&ino) {
+			all.retain(|(u, n, _)| {
+				if u == up && n == name {
+					sub_child_ref(&mut self.child_refs, u);
+					false
+				} else {
+					true
+				}
+			});
+			if all.is_empty() {
+				self.by_ino.remove(&ino);
+				self.deferred_forgets.remove(&ino);
+			}
+		}
+	}
+
+	fn forget_all(&mut self, gone: impl Fn(&Up, &str, Area) -> bool) {
+		let mut any_empty = false;
+		for all in self.by_ino.values_mut() {
+			all.retain(|(up, name, area)| {
+				if gone(up, name, *area) {
+					sub_child_ref(&mut self.child_refs, up);
+					false
+				} else {
+					true
+				}
+			});
+			if all.is_empty() {
+				any_empty = true;
+			}
+		}
+		if !any_empty {
+			return;
+		}
+		loop {
+			self.by_ino.retain(|ino, all| {
+				if all.is_empty() {
+					self.deferred_forgets.remove(ino);
+					false
+				} else {
+					true
+				}
+			});
+			let named: HashSet<u64> = self.by_ino.keys().copied().collect();
+			let mut changed = false;
+			for all in self.by_ino.values_mut() {
+				let len = all.len();
+				all.retain(|(up, _, _)| {
+					if matches!(up, Up::Local(ino) if !named.contains(ino)) {
+						sub_child_ref(&mut self.child_refs, up);
+						false
+					} else {
+						true
+					}
+				});
+				if all.len() != len {
+					changed = true;
+				}
+			}
+			if !changed {
+				return;
+			}
+		}
+	}
+
+	fn rewrite_mount_prefix(&mut self, from: &str, to: &str) {
+		for all in self.by_ino.values_mut() {
+			for (up, _, area) in all.iter_mut() {
+				if let (Up::Mount(p), Area::Cache) = (&*up, *area) {
+					if under(p, from) {
+						*up = Up::Mount(format!("{to}{}", &p[from.len()..]));
+					}
+				}
+			}
+		}
+	}
+
+	fn reparent_local(&mut self, old_parent: u64, new_mount: &str, joined: Option<&HashSet<String>>) {
+		for all in self.by_ino.values_mut() {
+			for (up, n, area) in all.iter_mut() {
+				if *up == Up::Local(old_parent)
+					&& *area == Area::Cache
+					&& joined.is_none_or(|j| j.contains(n.as_str()))
+				{
+					sub_child_ref(&mut self.child_refs, up);
+					*up = Up::Mount(new_mount.to_string());
+				}
+			}
+		}
+	}
+
+	fn prune_inode(&mut self, ino: u64, is_busy: impl Fn(u64) -> bool) -> Vec<u64> {
+		let mut removed = Vec::new();
+		if !self.by_ino.contains_key(&ino) {
+			self.deferred_forgets.remove(&ino);
+			return removed;
+		}
+		if is_busy(ino) {
+			return removed;
+		}
+		if self.child_refs.get(&ino).copied().unwrap_or(0) > 0 {
+			self.deferred_forgets.insert(ino);
+			return removed;
+		}
+		let mut stack = vec![ino];
+		while let Some(cur) = stack.pop() {
+			if self.child_refs.get(&cur).copied().unwrap_or(0) > 0 || is_busy(cur) {
+				continue;
+			}
+			self.deferred_forgets.remove(&cur);
+			if let Some(entries) = self.by_ino.remove(&cur) {
+				removed.push(cur);
+				for (up, _, _) in entries {
+					if let Some(parent_zero) = sub_child_ref(&mut self.child_refs, &up) {
+						if self.deferred_forgets.contains(&parent_zero) {
+							stack.push(parent_zero);
+						}
+					}
+				}
+			}
+		}
+		if !removed.is_empty() {
+			self.bump_gen();
+		}
+		removed
+	}
+}
+
 struct Handle {
 	file: Arc<File>,
 	ino: u64,
@@ -140,12 +405,8 @@ struct Handle {
 	top: Option<u64>,
 }
 
-/// How long a cache's top entry no handle holds any more stays held (`Local::let_go_idle_tops`), so the many opens of
-/// one install or build lock its record once.
 pub const IDLE_HOLD: Duration = Duration::from_secs(60);
 
-/// A cache's top entry this program holds (`Local::hold_top`): its record, locked shared, how many of the mount's
-/// handles hold it, since when none has, and its last use as this program last read or wrote it.
 struct HeldTop {
 	record: File,
 	count: usize,
@@ -154,7 +415,6 @@ struct HeldTop {
 }
 
 impl HeldTop {
-	/// The top entry is used now: its record says so if it said an older use than `records::TOUCH_AFTER`.
 	fn used_now(&mut self) {
 		let now = std::time::SystemTime::now();
 		if now.duration_since(self.used).is_ok_and(|d| d >= records::TOUCH_AFTER) && records::touch(&self.record).is_ok() {
@@ -163,14 +423,12 @@ impl HeldTop {
 	}
 }
 
-/// A hold on a cache's top entry (`Local::hold_top`), let go of when dropped unless kept.
 struct Holding<'a> {
 	local: &'a Local,
 	key: Option<u64>,
 }
 
 impl Holding<'_> {
-	/// Kept past the drop: the key to let go of it by (`Local::let_go_top`), none if nothing was held.
 	fn keep(mut self) -> Option<u64> {
 		self.key.take()
 	}
@@ -184,19 +442,14 @@ impl Drop for Holding<'_> {
 	}
 }
 
-/// An error of a local file found again after a wait for a cache move (`Local::unsealed`): one not there any more is in
-/// the folder now, so the name or inode it was asked by is stale, for the kernel to look up again (ESTALE).
 fn stale(waited: bool) -> impl Fn(i32) -> i32 {
 	move |e| if waited && e == libc::ENOENT { libc::ESTALE } else { e }
 }
 
-/// Whether an open with `flags` changes the file's bytes: one for writing, or a truncate.
 fn changes_bytes(flags: i32) -> bool {
 	flags & libc::O_ACCMODE != libc::O_RDONLY || flags & libc::O_TRUNC != 0
 }
 
-/// A change to a local file's bytes not made (`Local::changing`): failed, or the file, opened, that a cache move of
-/// another program sharing these caches has sealed, made again once that move is done with it.
 enum Change {
 	Failed(i32),
 	Sealed(File),
@@ -208,9 +461,6 @@ impl From<i32> for Change {
 	}
 }
 
-/// `file`, a local file opened to change its bytes, with the shared lock a cache move's seal takes exclusively
-/// (`Local::seal`), held for as long as the file is: `Sealed` while a move has it, of this program or another sharing
-/// these caches.
 fn writer(file: File) -> Result<File, Change> {
 	match crate::viewfile::flock(&file, libc::LOCK_SH | libc::LOCK_NB) {
 		Ok(()) => Ok(file),
@@ -219,10 +469,6 @@ fn writer(file: File) -> Result<File, Change> {
 	}
 }
 
-/// `writer`, once `file` is still the file at `disk`: a cache move of another program sharing these caches may have
-/// sealed it, written it into the folder, taken it off the disk and let go of it between its open and the lock, and a
-/// change then would go to a file no one sees (ESTALE: the kernel looks its name up again). With the lock held, no move
-/// seals it.
 fn writer_at(file: File, disk: &Disk) -> Result<File, Change> {
 	#[cfg(test)]
 	tests::parked("open", &disk.at);
@@ -235,10 +481,6 @@ fn writer_at(file: File, disk: &Disk) -> Result<File, Change> {
 	}
 }
 
-/// The file at `disk`, locked as a writer's is (`writer_at`) for a rename or removal of its name, which another
-/// program's cache move that has sealed it then waits for (`Change::Sealed`): so the move never takes another file off
-/// the disk in its place (`Local::moved_file_out`). None for what no move seals: no file, a link, a folder, or one a
-/// read cannot open.
 fn named_file(disk: &Disk) -> Result<Option<File>, Change> {
 	let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
 	let file = match OpenOptions::new().read(true).custom_flags(flags).open(disk.path()) {
@@ -252,10 +494,6 @@ fn named_file(disk: &Disk) -> Result<Option<File>, Change> {
 	writer_at(file, disk).map(Some)
 }
 
-/// Where a local file is on the disk (`Local::folder`): the folder it is in, held open (`O_PATH`) as found from its
-/// area's folder one folder at a time and never through a link, and its name there; with where that is by its path
-/// (`at`). Another program sharing these caches may rename a folder above it, or put a link to a folder outside them
-/// in its place, meanwhile: what is made, opened, renamed or removed at `path` is in the folder found, or nowhere.
 struct Disk {
 	dir: File,
 	name: OsString,
@@ -263,19 +501,15 @@ struct Disk {
 }
 
 impl Disk {
-	/// The name in the folder found, through the folder's descriptor in /proc (as `set_mode`): never through what has
-	/// the folder's path now.
 	fn path(&self) -> PathBuf {
 		fd_path(&self.dir).join(&self.name)
 	}
 }
 
-/// What reaches `file`, opened, itself: its descriptor in /proc.
 fn fd_path(file: &File) -> PathBuf {
 	PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 
-/// The target of the link `place` is, opened itself (`O_PATH | O_NOFOLLOW`).
 fn target_of(place: &File) -> Result<Vec<u8>, i32> {
 	let mut target = vec![0u8; libc::PATH_MAX as usize];
 	// SAFETY: a descriptor, an empty NUL-ended path (the link the descriptor is), and a buffer of its length.
@@ -287,8 +521,6 @@ fn target_of(place: &File) -> Result<Vec<u8>, i32> {
 	Ok(target)
 }
 
-/// The folder `name` in `dir`, opened as a place to find what is in it (`O_PATH`), never through a link (`ENOTDIR`, or
-/// `ELOOP`). openat, as openat2's `RESOLVE_NO_SYMLINKS` is refused where the program runs (`command.rs`).
 fn open_dir(dir: &File, name: &OsStr) -> Result<File, i32> {
 	let name = CString::new(name.as_bytes()).map_err(|_| libc::EINVAL)?;
 	let flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
@@ -301,7 +533,6 @@ fn open_dir(dir: &File, name: &OsStr) -> Result<File, i32> {
 	Ok(unsafe { File::from_raw_fd(fd) })
 }
 
-/// Makes the folder `name` in `dir` (0755), unless one is there.
 fn make_dir(dir: &File, name: &OsStr) -> Result<(), i32> {
 	let name = CString::new(name.as_bytes()).map_err(|_| libc::EINVAL)?;
 	// SAFETY: a descriptor and a NUL-ended name.
@@ -314,45 +545,100 @@ fn make_dir(dir: &File, name: &OsStr) -> Result<(), i32> {
 	Ok(())
 }
 
-/// The names, held (`Local::names`): by this program, and, when the caches are shared, by the lock every program
-/// sharing them takes for its names, let go of with them; then the next turn at them is served.
+struct NamesFlock {
+	file: File,
+	// WHY: Linux flock(2) attaches to the open file description; refcount concurrent in-process readers so one unlock cannot drop another reader's LOCK_SH.
+	shared_readers: Mutex<usize>,
+}
+
+impl NamesFlock {
+	fn new(file: File) -> Self {
+		Self { file, shared_readers: Mutex::new(0) }
+	}
+
+	fn acquire_exclusive(&self) -> bool {
+		match crate::viewfile::flock(&self.file, libc::LOCK_EX) {
+			Ok(()) => true,
+			Err(e) => {
+				eprintln!("qorpera-folder: the names are held without their lock ({e})");
+				false
+			}
+		}
+	}
+
+	fn release_exclusive(&self) {
+		let _ = crate::viewfile::flock(&self.file, libc::LOCK_UN);
+	}
+
+	fn acquire_shared(&self) -> bool {
+		let mut count = self.shared_readers.lock().unwrap();
+		if *count == 0 {
+			if let Err(e) = crate::viewfile::flock(&self.file, libc::LOCK_SH) {
+				eprintln!("qorpera-folder: the names are held without their lock ({e})");
+				return false;
+			}
+		}
+		*count += 1;
+		true
+	}
+
+	fn release_shared(&self) {
+		let mut count = self.shared_readers.lock().unwrap();
+		*count = count.saturating_sub(1);
+		if *count == 0 {
+			let _ = crate::viewfile::flock(&self.file, libc::LOCK_UN);
+		}
+	}
+}
+
 struct Held<'a> {
-	names: MutexGuard<'a, Names>,
-	lock: Option<&'a File>,
+	names: RwLockWriteGuard<'a, Names>,
+	lock: Option<&'a NamesFlock>,
 	_turn: Turn<'a>,
 }
 
-/// The turns at the names (`Local::names`), served first come first served: the next turn given and the one served,
-/// and the wait for one's turn. A mutex alone lets the thread that lets go of it take it again at once, so one that
-/// changes names over and over (a link made and removed in a loop) could keep the others from them for long.
+struct HeldRead<'a> {
+	names: RwLockReadGuard<'a, Names>,
+	lock: Option<&'a NamesFlock>,
+}
+
 #[derive(Default)]
 struct Turns {
-	at: Mutex<(u64, u64)>,
-	served: Condvar,
+	state: Mutex<TurnsState>,
+}
+
+#[derive(Default)]
+struct TurnsState {
+	held: bool,
+	waiters: VecDeque<Arc<Condvar>>,
 }
 
 impl Turns {
-	/// Waits for a turn of its own.
 	fn take(&self) -> Turn<'_> {
-		let mut at = self.at.lock().unwrap();
-		let mine = at.0;
-		at.0 += 1;
-		while at.1 != mine {
-			at = self.served.wait(at).unwrap();
+		let mut state = self.state.lock().unwrap();
+		if !state.held && state.waiters.is_empty() {
+			state.held = true;
+			return Turn(self);
 		}
+		let my_cv = Arc::new(Condvar::new());
+		state.waiters.push_back(my_cv.clone());
+		while state.held || !state.waiters.front().is_some_and(|front| Arc::ptr_eq(front, &my_cv)) {
+			state = my_cv.wait(state).unwrap();
+		}
+		state.waiters.pop_front();
+		state.held = true;
 		Turn(self)
 	}
 }
 
-/// A turn at the names (`Turns::take`): the next one's once let go of.
 struct Turn<'a>(&'a Turns);
 
 impl Drop for Turn<'_> {
 	fn drop(&mut self) {
-		let mut at = self.0.at.lock().unwrap();
-		at.1 += 1;
-		if at.0 > at.1 {
-			self.0.served.notify_all();
+		let mut state = self.0.state.lock().unwrap();
+		state.held = false;
+		if let Some(next) = state.waiters.front() {
+			next.notify_one();
 		}
 	}
 }
@@ -373,14 +659,26 @@ impl DerefMut for Held<'_> {
 impl Drop for Held<'_> {
 	fn drop(&mut self) {
 		if let Some(lock) = self.lock {
-			let _ = crate::viewfile::flock(lock, libc::LOCK_UN);
+			lock.release_exclusive();
 		}
 	}
 }
 
-/// Sets `mode` on what `place` is (`Local::place_of`), which an `O_PATH` descriptor has no fchmod for: through its name in
-/// /proc, which reaches that inode itself, as glibc's fchmodat does for AT_SYMLINK_NOFOLLOW. Not a link, which has no
-/// mode of its own on Linux.
+impl Deref for HeldRead<'_> {
+	type Target = Names;
+	fn deref(&self) -> &Names {
+		&self.names
+	}
+}
+
+impl Drop for HeldRead<'_> {
+	fn drop(&mut self) {
+		if let Some(lock) = self.lock {
+			lock.release_shared();
+		}
+	}
+}
+
 fn set_mode(place: &File, mode: u32) -> Result<(), i32> {
 	if place.metadata().map_err(errno)?.is_symlink() {
 		return Err(libc::EOPNOTSUPP);
@@ -389,8 +687,6 @@ fn set_mode(place: &File, mode: u32) -> Result<(), i32> {
 	fs::set_permissions(at, fs::Permissions::from_mode(mode & 0o7777)).map_err(errno)
 }
 
-/// Sets the access and change times `times` gives (each kept where `None`) on what `place` is, a link too
-/// (`AT_EMPTY_PATH`, which takes an `O_PATH` descriptor).
 fn set_times(place: &File, times: (Option<std::time::SystemTime>, Option<std::time::SystemTime>)) -> Result<(), i32> {
 	if times == (None, None) {
 		return Ok(());
@@ -399,7 +695,6 @@ fn set_times(place: &File, times: (Option<std::time::SystemTime>, Option<std::ti
 		let (tv_sec, tv_nsec) = match t.map(|t| t.duration_since(UNIX_EPOCH)) {
 			None => (0, libc::UTIME_OMIT),
 			Some(Ok(d)) => (d.as_secs() as i64, d.subsec_nanos() as i64),
-			// Before 1970: whole seconds back, and nanoseconds on from there.
 			Some(Err(e)) => match (e.duration().as_secs() as i64, e.duration().subsec_nanos() as i64) {
 				(s, 0) => (-s, 0),
 				(s, ns) => (-s - 1, 1_000_000_000 - ns),
@@ -415,63 +710,22 @@ fn set_times(place: &File, times: (Option<std::time::SystemTime>, Option<std::ti
 	Ok(())
 }
 
-/// `ino` is known by `name` in `up`, its latest name.
 fn known(names: &mut Names, ino: u64, up: Up, name: &str, area: Area, is_dir: bool) {
-	let all = names.entry(ino).or_default();
-	if is_dir {
-		// WHY: Directories have a single parent on POSIX; retaining stale prior parents across cross-mount renames can create a cycle in chain().
-		all.clear();
-	} else {
-		all.retain(|(u, n, _)| !(*u == up && n == name));
-	}
-	all.push((up, name.to_string(), area));
+	names.known(ino, up, name, area, is_dir);
 }
 
-/// `name` in `up` no longer names `ino`.
 fn forget(names: &mut Names, ino: u64, up: &Up, name: &str) {
-	if let Some(all) = names.get_mut(&ino) {
-		all.retain(|(u, n, _)| !(u == up && n == name));
-		if all.is_empty() {
-			names.remove(&ino);
-		}
-	}
+	names.forget(ino, up, name);
 }
 
-/// `ino`'s latest name: its folder, name and area.
 fn latest(names: &Names, ino: u64) -> Option<(Up, String, Area)> {
 	names.get(&ino).and_then(|all| all.last()).cloned()
 }
 
-/// Forgets every name `gone` picks, and then every name in a local folder left with none.
 fn forget_all(names: &mut Names, gone: impl Fn(&Up, &str, Area) -> bool) {
-	let mut any_empty = false;
-	for all in names.values_mut() {
-		all.retain(|(up, name, area)| !gone(up, name, *area));
-		if all.is_empty() {
-			any_empty = true;
-		}
-	}
-	if !any_empty {
-		return;
-	}
-	loop {
-		names.retain(|_, all| !all.is_empty());
-		let named: HashSet<u64> = names.keys().copied().collect();
-		let mut changed = false;
-		for all in names.values_mut() {
-			let len = all.len();
-			all.retain(|(up, _, _)| !matches!(up, Up::Local(ino) if !named.contains(ino)));
-			if all.len() != len {
-				changed = true;
-			}
-		}
-		if !changed {
-			return;
-		}
-	}
+	names.forget_all(gone);
 }
 
-/// `ino` by its latest names: the mount folder above it, the names from there down to it, and its area.
 fn chain(names: &Names, ino: u64) -> Option<(String, Vec<String>, Area)> {
 	let (mut up, name, area) = latest(names, ino)?;
 	let mut parts = vec![name];
@@ -496,18 +750,15 @@ fn chain(names: &Names, ino: u64) -> Option<(String, Vec<String>, Area)> {
 	}
 }
 
-/// `ino`'s path in the folder by its latest names (`up` gives the path of a mount folder above it).
 fn path_in(names: &Names, ino: u64) -> Option<(String, Area)> {
 	let (dir, parts, area) = chain(names, ino)?;
 	Some((parts.iter().fold(dir, |path, name| crate::proto::join(&path, name)), area))
 }
 
-/// Whether the folder's `path` is `dir` or below it.
 fn under(path: &str, dir: &str) -> bool {
 	path == dir || dir.is_empty() || path.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// Where the local entries of the node's folder `dir` are in `area`'s folder on the disk (`Local::room`).
 fn room_in(dir: &str, area: Area) -> PathBuf {
 	match area {
 		Area::Git => PathBuf::from(dir),
@@ -515,7 +766,6 @@ fn room_in(dir: &str, area: Area) -> PathBuf {
 	}
 }
 
-/// Where the caches of the node's folder `dir` are in the caches' folder (`Local::mirror`).
 fn mirror_in(dir: &str) -> PathBuf {
 	let mut disk = PathBuf::new();
 	for name in dir.split('/').filter(|n| !n.is_empty()) {
@@ -525,8 +775,6 @@ fn mirror_in(dir: &str) -> PathBuf {
 	disk
 }
 
-/// Moves `disk` (a file or a folder) into `gone` (this program's, `Gone`) and takes it off the disk there, apart from
-/// the request.
 fn trash(gone: &Path, disk: &Path) -> io::Result<()> {
 	let to = aside(gone);
 	fs::rename(disk, &to)?;
@@ -534,7 +782,6 @@ fn trash(gone: &Path, disk: &Path) -> io::Result<()> {
 	Ok(())
 }
 
-/// A new name in `gone` (this program's, `Gone`) for what goes.
 fn aside(gone: &Path) -> PathBuf {
 	static NEXT: AtomicU64 = AtomicU64::new(0);
 	let started = std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
@@ -555,7 +802,6 @@ fn remove_from_disk(disk: &Path) {
 	}
 }
 
-/// Takes `disk` off the disk on a thread of its own, holding `held` (its lock, `Gone::open`) until it is gone.
 fn take_off(disk: PathBuf, held: Option<File>) {
 	// WHY: Route async removals through one dedicated worker thread instead of spawning unbounded OS threads under delete bursts.
 	static QUEUE: OnceLock<Option<mpsc::Sender<(PathBuf, Option<File>)>>> = OnceLock::new();
@@ -586,26 +832,19 @@ fn take_off(disk: PathBuf, held: Option<File>) {
 	}
 }
 
-/// This program's own folder in a `gone/`, locked while it runs: what goes waits in it to be taken off the disk, and so
-/// does a file being put in place (`Local::place`). The caches' `gone/` is shared by every program given the same
-/// `--cache-dir`, so a program starting takes off only what no running program holds.
 struct Gone {
 	dir: PathBuf,
 	_held: File,
 }
 
 impl Gone {
-	/// Takes off what programs no longer running left in `gone`, and makes this program's own folder there.
 	fn open(gone: &Path) -> io::Result<Gone> {
 		fs::DirBuilder::new().recursive(true).mode(0o700).create(gone)?;
 		for left in fs::read_dir(gone)? {
 			let path = left?.path();
 			match hold(&path) {
-				// Left by a program that stopped.
 				Ok(lock) => take_off(path, Some(lock)),
-				// Not a folder: left by a program from before these folders.
 				Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP)) => take_off(path, None),
-				// A running program's own, or one another program is taking off.
 				Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::NotFound) => {}
 				Err(e) => eprintln!("qorpera-folder: {} is left where it is ({e})", path.display()),
 			}
@@ -615,7 +854,6 @@ impl Gone {
 			let started = std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
 			let dir = gone.join(format!("p-{started}-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::SeqCst)));
 			fs::DirBuilder::new().mode(0o700).create(&dir)?;
-			// Another program starting may take it for one left before this one holds it: then another.
 			let lock = match hold(&dir) {
 				Ok(lock) => lock,
 				Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::NotFound) => continue,
@@ -630,7 +868,6 @@ impl Gone {
 	}
 }
 
-/// The folder `path` (never through a link), locked exclusively without waiting: `WouldBlock` while a program holds it.
 fn hold(path: &Path) -> io::Result<File> {
 	let file = OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(path)?;
 	crate::viewfile::flock(&file, libc::LOCK_EX | libc::LOCK_NB)?;
@@ -639,88 +876,53 @@ fn hold(path: &Path) -> io::Result<File> {
 
 pub struct Local {
 	root: PathBuf,
-	/// Where the caches are: `--cache-dir`, which several programs can share, or else `root`.
 	caches: PathBuf,
-	/// This program's own folders in `root`'s `gone/` and, with a cache folder of its own, in the caches' (`Gone`).
 	gone: Gone,
 	caches_gone: Option<Gone>,
-	/// By local inode: the names it is known by (the folder it is in, its name, its area), the latest last. A file with
-	/// more than one name (a hard link) is found by the latest, and by one left when that one goes.
-	names: Mutex<Names>,
-	/// The turns at `names` (`Local::names`).
+	names: RwLock<Names>,
 	turns: Turns,
-	/// With a cache folder: the lock the programs sharing it take with their names (`names`), `<cache-dir>/names`.
-	names_lock: Option<File>,
-	/// The seeds done, written through to `seeded` so a program started again does not seed over the session's changes.
+	names_lock: Option<NamesFlock>,
 	seeded: Mutex<HashSet<String>>,
-	/// Held while a seed is copied, so a second lookup waits for it rather than finding half of it.
 	pub seeding: Mutex<()>,
-	/// The local files open, by handle; each kept with the names held (`hold`), and the wait for one to be let go of.
 	handles: Mutex<HashMap<u64, Handle>>,
 	released: Condvar,
 	next_fh: AtomicU64,
-	/// The caches' top entries this program holds, by their records' inodes (`hold_top`); taken after the names.
 	held: Mutex<HashMap<u64, HeldTop>>,
-	/// The local files a cache move is writing into the folder, by inode, each with the file that holds its lock for
-	/// other programs (`seal`), and the wait for one to be done.
 	sealed: Mutex<HashMap<u64, File>>,
 	lifted: Condvar,
 	pub cache: Mutex<CacheList>,
-	/// Held while cache folders move into the folder (`mount/on_disk.rs`), so no two move the same; with the writes of a
-	/// move the node did not take, by the file's path, so the next move goes on through the same handle.
 	pub moving: Mutex<HashMap<String, Writer>>,
-	/// How many of its folders the node renamed for this view. Held from the node's rename of one until its caches have
-	/// moved with it (`mount.rs`), while the caches of a folder the node no longer has go, and through each of the
-	/// node's folders a move into the folder goes through (`mount/on_disk.rs`): so no listing takes a renamed folder's
-	/// caches for those of one that is gone, and no move goes on under a folder's old name.
 	pub folders: Mutex<u64>,
-	/// The `.gitignore` files read for the caches in worktrees (`ignore.rs`), by their paths: the version each was read
-	/// at, and its patterns.
-	pub ignores: Mutex<HashMap<String, (String, Option<Arc<Patterns>>)>>,
+	pub ignores: Mutex<IgnoreCache>,
 	pub git_gen: AtomicU64,
 	pub cache_gen: AtomicU64,
+	cache_dirs: RwLock<CacheDirs>,
+	cache_dirs_gen: AtomicU64,
+	cache_dirs_tracked: AtomicBool,
 	owner: (u32, u32),
-	/// The folders of the git files and of the caches, held open as places to find what is in them (`folder`).
 	areas: (File, File),
-	/// The disks the git files and the caches are on (`id`).
 	devs: (u64, u64),
-	/// Where those two folders are, as the kernel names them (`/proc/self/fd`, `reach`).
 	at: (PathBuf, PathBuf),
-	/// Local folders reached lately (`reach`), held open, by local inode.
 	reached: Mutex<HashMap<u64, File>>,
-	/// The view's hash, which the records of the caches it makes name (`records.rs`).
 	view: String,
-	/// With a cache folder of its own: the view's lock there, held while the program runs (`records::hold_view`), and
-	/// the file of the renames' lock (`renames_lock`).
 	_view_held: Option<File>,
 	renames: Option<File>,
-	/// With a cache folder of its own: the moves' locks it holds shared, by worktree, while it has caches there to move
-	/// into the folder (`hold_moves`); the worktrees with moves are read with it held.
 	moves: Mutex<HashMap<String, File>>,
-	/// Tests only: run once at the named point of a change (`pause`), so a test has another program act there.
 	#[cfg(test)]
 	paused: Mutex<HashMap<&'static str, Box<dyn FnOnce() + Send>>>,
 }
 
-/// Held from the node's rename of one of its folders for this view until the caches have moved with it
-/// (`Local::renames_lock`): this program's `folders` and, in a cache folder other programs share, a shared lock on the
-/// renames' file, which removing old caches takes exclusively without waiting (`mount/pass.rs`). So no program takes a
-/// folder another program's rename is moving for one that is gone, and removes the caches the rename is to move.
 pub struct Renaming<'a> {
-	// Dropped first: the lock is let go of before the mutex, so another rename of this program never takes the mutex
-	// while this one shares the lock still on the same open file (and lets go of it for both).
 	_shared: Option<Unlock<'a>>,
 	folders: MutexGuard<'a, u64>,
 }
 
 impl Renaming<'_> {
-	/// The node renamed the folder: one more rename for this view.
 	pub fn renamed(&mut self) {
 		*self.folders += 1;
 	}
 }
 
-/// A lock let go of when dropped.
 struct Unlock<'a>(&'a File);
 
 impl Drop for Unlock<'_> {
@@ -729,15 +931,12 @@ impl Drop for Unlock<'_> {
 	}
 }
 
-/// The renames' file in the shared cache folder `caches` (`Renaming`).
 fn renames_file(caches: &Path) -> io::Result<File> {
 	let mut options = OpenOptions::new();
 	options.read(true).write(true).create(true).mode(0o600).custom_flags(libc::O_NOFOLLOW);
 	options.open(caches.join("renames"))
 }
 
-/// The file of the moves' lock of the worktree `worktree` in the shared cache folder `caches` (`Local::hold_moves`),
-/// named by the SHA-256 of its path, as a view's lock is by its view's (`records::view_hash`).
 fn moves_file(caches: &Path, worktree: &str) -> io::Result<File> {
 	let dir = caches.join("moves");
 	fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
@@ -746,8 +945,6 @@ fn moves_file(caches: &Path, worktree: &str) -> io::Result<File> {
 	options.open(dir.join(records::view_hash(worktree)))
 }
 
-/// A cache top entry, or a record left without one, as removing old caches finds them (`Local::tops_recorded`): its
-/// node's folder and name, whether the top is there, and its record if it has one.
 pub struct Recorded {
 	pub dir: String,
 	pub name: String,
@@ -755,8 +952,6 @@ pub struct Recorded {
 	pub record: Option<Record>,
 }
 
-/// What removing an old cache took (`Local::remove_old`): nothing, a record left without its cache, or the cache, with
-/// the folder in `gone/` it is in to take off the disk.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Removal {
 	Nothing,
@@ -765,9 +960,6 @@ pub enum Removal {
 }
 
 impl Local {
-	/// The local folder `root` (made 0700 if missing) for view `view`, with the caches in `caches` (a folder its starter
-	/// made, `UNUSABLE` otherwise; none keeps them in `root`), its files owned by `owner` in the mount; `marker` is there
-	/// while a cache folder git came to track has not moved into the folder (`cache.rs`).
 	pub fn open(root: &Path, caches: Option<&Path>, view: &str, owner: (u32, u32), marker: Option<PathBuf>) -> io::Result<Local> {
 		fs::DirBuilder::new().recursive(true).mode(0o700).create(root)?;
 		let caches = match caches {
@@ -790,7 +982,6 @@ impl Local {
 		};
 		let mark = root.join("view");
 		if fs::read_to_string(&mark).ok().as_deref() != Some(view) {
-			// Another view's: its git files are not this session's.
 			for gone in [root.join("git"), root.join("seeded")] {
 				match fs::symlink_metadata(&gone) {
 					Ok(m) if m.is_dir() => fs::remove_dir_all(&gone)?,
@@ -802,8 +993,6 @@ impl Local {
 			let mut file = OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).open(&mark)?;
 			file.write_all(view.as_bytes())?;
 		}
-		// What an earlier program left to take off the disk goes (`Gone`); so do the caches of 5d's program, kept by their
-		// paths, and, given a cache folder, those an earlier program kept here.
 		let gone = Gone::open(&root.join(GONE))?;
 		let mut old = vec![root.join("cache")];
 		old.extend(caches.as_ref().map(|_| root.join(Area::Cache.dir())));
@@ -814,10 +1003,12 @@ impl Local {
 			}
 		}
 		let caches_gone = caches.as_ref().map(|dir| Gone::open(&dir.join(GONE))).transpose()?;
+		let shared = caches_gone.is_some();
 		let names_lock = match &caches {
 			Some(dir) => {
 				let flags = libc::O_NOFOLLOW;
-				Some(OpenOptions::new().read(true).write(true).create(true).mode(0o600).custom_flags(flags).open(dir.join("names"))?)
+				let file = OpenOptions::new().read(true).write(true).create(true).mode(0o600).custom_flags(flags).open(dir.join("names"))?;
+				Some(NamesFlock::new(file))
 			}
 			None => None,
 		};
@@ -845,7 +1036,7 @@ impl Local {
 			caches,
 			gone,
 			caches_gone,
-			names: Mutex::new(HashMap::new()),
+			names: RwLock::new(Names::new()),
 			turns: Turns::default(),
 			names_lock,
 			seeded: Mutex::new(seeded),
@@ -859,9 +1050,12 @@ impl Local {
 			cache: Mutex::new(CacheList::open(&root.join("cache-left.jsonl"), marker)?),
 			moving: Mutex::new(HashMap::new()),
 			folders: Mutex::new(0),
-			ignores: Mutex::new(HashMap::new()),
+			ignores: Mutex::new(IgnoreCache::default()),
 			git_gen: AtomicU64::new(0),
 			cache_gen: AtomicU64::new(0),
+			cache_dirs: RwLock::new(CacheDirs::default()),
+			cache_dirs_gen: AtomicU64::new(0),
+			cache_dirs_tracked: AtomicBool::new(!shared),
 			owner,
 			areas: (git, cache),
 			devs,
@@ -874,38 +1068,125 @@ impl Local {
 			#[cfg(test)]
 			paused: Mutex::new(HashMap::new()),
 		};
-		// The moves an earlier program left (`cache.rs`).
+		*local.cache_dirs.write().unwrap() = local.scan_cache_dirs(0);
 		local.hold_moves();
 		Ok(local)
 	}
 
-	/// The names, held, for this program and for the others sharing these caches (`names_lock`): so no two programs
-	/// change names in them at once, nor one between another's check of a name and its change of it (a seal's, a
-	/// rename's, a removal's). Nothing waits while they are held but for that lock, so every holder is soon done. They
-	/// go to this program's threads in turn (`turns`), first come first served.
 	fn names(&self) -> Held<'_> {
-		self.names_with(libc::LOCK_EX)
-	}
-
-	// WHY: Read-only local cache walks only need a shared cross-process flock while still serializing on the in-process names mutex.
-	fn names_shared(&self) -> Held<'_> {
-		self.names_with(libc::LOCK_SH)
-	}
-
-	fn names_with(&self, op: libc::c_int) -> Held<'_> {
 		let turn = self.turns.take();
-		let names = self.names.lock().unwrap();
-		let lock = self.names_lock.as_ref().filter(|lock| match crate::viewfile::flock(lock, op) {
-			Ok(()) => true,
-			Err(e) => {
-				eprintln!("qorpera-folder: the names are held without their lock ({e})");
-				false
-			}
-		});
+		let mut names = self.names.write().unwrap();
+		names.bump_gen();
+		let lock = self.names_lock.as_ref().filter(|lock| lock.acquire_exclusive());
 		Held { names, lock, _turn: turn }
 	}
 
-	/// `area`'s folder on the disk: by its path, and held open (`areas`).
+	fn names_shared(&self) -> HeldRead<'_> {
+		let names = self.names.read().unwrap();
+		let lock = self.names_lock.as_ref().filter(|lock| lock.acquire_shared());
+		HeldRead { names, lock }
+	}
+
+	pub fn forget_inode(&self, ino: u64) {
+		let removed = {
+			let mut names = self.names.write().unwrap();
+			names.prune_inode(ino, |id| {
+				self.sealed.lock().unwrap().contains_key(&id)
+					|| self.handles.lock().unwrap().values().any(|h| h.ino == id)
+			})
+		};
+		if !removed.is_empty() {
+			let mut reached = self.reached.lock().unwrap();
+			for id in removed {
+				reached.remove(&id);
+			}
+		}
+	}
+
+	fn scan_cache_dirs(&self, synced_gen: u64) -> CacheDirs {
+		let mut dirs = CacheDirs { rooms: HashSet::new(), mirrors: HashSet::new(), synced_gen };
+		let mut todo = vec![String::new()];
+		while let Some(dir) = todo.pop() {
+			let mirror = mirror_in(&dir);
+			if self.folder(Area::Cache, &mirror.join("t"), false).is_ok() {
+				dirs.rooms.insert(dir.clone());
+			}
+			let children = self.listed(Area::Cache, &mirror.join("d"));
+			if !children.is_empty() {
+				dirs.mirrors.insert(dir.clone());
+				for (name, _) in children {
+					if let Ok(name) = name.into_string() {
+						todo.push(crate::proto::join(&dir, &name));
+					}
+				}
+			}
+		}
+		dirs
+	}
+
+	fn resync_cache_dirs(&self, target_gen: u64) {
+		let scanned = self.scan_cache_dirs(target_gen);
+		let mut dirs = self.cache_dirs.write().unwrap();
+		if dirs.synced_gen != target_gen {
+			*dirs = scanned;
+		}
+	}
+
+	pub fn enable_cache_dir_tracking(&self) {
+		let gen = self.cache_dirs_gen.load(Ordering::Acquire);
+		*self.cache_dirs.write().unwrap() = self.scan_cache_dirs(gen);
+		self.cache_dirs_tracked.store(true, Ordering::Release);
+	}
+
+	pub fn disable_cache_dir_tracking(&self) {
+		self.cache_dirs_tracked.store(false, Ordering::Release);
+	}
+
+	pub fn invalidate_cache_dirs(&self) {
+		self.cache_dirs_gen.fetch_add(1, Ordering::Release);
+	}
+
+	pub fn note_cache_dir(&self, dir: &str) {
+		if self.cache_dirs.read().unwrap().rooms.contains(dir) {
+			return;
+		}
+		note_cache_dir_in(&mut self.cache_dirs.write().unwrap(), dir);
+	}
+
+	pub fn may_have_cache_room(&self, dir: &str) -> bool {
+		if self.shared() {
+			if !self.cache_dirs_tracked.load(Ordering::Acquire) {
+				return true;
+			}
+			let gen = self.cache_dirs_gen.load(Ordering::Acquire);
+			{
+				let dirs = self.cache_dirs.read().unwrap();
+				if dirs.synced_gen == gen {
+					return dirs.rooms.contains(dir);
+				}
+			}
+			self.resync_cache_dirs(gen);
+		}
+		self.cache_dirs.read().unwrap().rooms.contains(dir)
+	}
+
+	pub fn may_have_cache_mirror(&self, dir: &str) -> bool {
+		if self.shared() {
+			if !self.cache_dirs_tracked.load(Ordering::Acquire) {
+				return true;
+			}
+			let gen = self.cache_dirs_gen.load(Ordering::Acquire);
+			{
+				let dirs = self.cache_dirs.read().unwrap();
+				if dirs.synced_gen == gen {
+					return dirs.mirrors.contains(dir);
+				}
+			}
+			self.resync_cache_dirs(gen);
+		}
+		self.cache_dirs.read().unwrap().mirrors.contains(dir)
+	}
+
 	fn area_path(&self, area: Area) -> PathBuf {
 		match area {
 			Area::Git => self.root.join(Area::Git.dir()),
@@ -913,9 +1194,6 @@ impl Local {
 		}
 	}
 
-	/// The folder `rel` in `area`'s folder on the disk (made, folder by folder, where missing when `make`), found from
-	/// there one folder at a time and never through a link (`ENOTDIR` or `ELOOP` at one), and on `area`'s disk
-	/// (`EXDEV`, as `id` says).
 	fn folder(&self, area: Area, rel: &Path, make: bool) -> Result<File, i32> {
 		let (dir, dev) = match area {
 			Area::Git => (&self.areas.0, self.devs.0),
@@ -935,8 +1213,6 @@ impl Local {
 		Ok(found)
 	}
 
-	/// Where `disk`, a path in `area`'s folder on the disk, is: its name in the folder above it, found as `folder` finds
-	/// one.
 	fn beneath(&self, area: Area, disk: &Path) -> Result<Disk, i32> {
 		let rel = disk.strip_prefix(self.area_path(area)).map_err(|_| libc::EINVAL)?;
 		let name = rel.file_name().ok_or(libc::EINVAL)?;
@@ -944,19 +1220,17 @@ impl Local {
 		Ok(Disk { dir, name: name.to_os_string(), at: disk.to_path_buf() })
 	}
 
-	/// The local folder `ino`, at `rel` in `area`'s folder by the names (`disk_under`): found as `folder` finds one, and
-	/// checked to be `ino` (`ESTALE` if not, or if no folder is there). One reached so lately it is still held open
-	/// (`reached`) is not found again while the kernel names it at `rel` still (`/proc/self/fd`): that is the folder the
-	/// walk would reach. Moved, or with a link or another folder in its place, it is walked to again.
 	fn reach(&self, area: Area, rel: &Path, ino: u64) -> Result<File, i32> {
 		let at = match area {
 			Area::Git => self.at.0.join(rel),
 			Area::Cache => self.at.1.join(rel),
 		};
-		let mut reached = self.reached.lock().unwrap();
-		if let Some(dir) = reached.get(&ino) {
-			if fs::read_link(fd_path(dir)).is_ok_and(|now| now == at) {
-				return dir.try_clone().map_err(errno);
+		{
+			let reached = self.reached.lock().unwrap();
+			if let Some(dir) = reached.get(&ino) {
+				if fs::read_link(fd_path(dir)).is_ok_and(|now| now == at) {
+					return dir.try_clone().map_err(errno);
+				}
 			}
 		}
 		let stale = |e: i32| if matches!(e, libc::ENOENT | libc::ENOTDIR | libc::ELOOP) { libc::ESTALE } else { e };
@@ -964,17 +1238,15 @@ impl Local {
 		if self.id(area, &dir.metadata().map_err(errno)?) != Ok(ino) {
 			return Err(libc::ESTALE);
 		}
+		let cloned = dir.try_clone().map_err(errno)?;
+		let mut reached = self.reached.lock().unwrap();
 		if reached.len() >= REACHED {
 			reached.clear();
 		}
-		reached.insert(ino, dir.try_clone().map_err(errno)?);
+		reached.insert(ino, cloned);
 		Ok(dir)
 	}
 
-	/// The local inode the file `meta` gives in `area` is known by: its inode on the disk with `LOCAL`, and with `CACHE`
-	/// for the caches', which may be on a disk of their own (`--cache-dir`) with the git files' inodes; the same in every
-	/// program sharing them. Not for a file on another disk than its area's (one mounted in the local or cache folder,
-	/// whose inodes may be its area's too), which is not shown (`EXDEV`), nor for an inode with those bits (`EOVERFLOW`).
 	fn id(&self, area: Area, meta: &fs::Metadata) -> Result<u64, i32> {
 		let (dev, bit) = match area {
 			Area::Git => (self.devs.0, 0),
@@ -989,7 +1261,6 @@ impl Local {
 		Ok(meta.ino() | LOCAL | bit)
 	}
 
-	/// This program's own folder in the `gone/` on the disk of `area`'s files.
 	fn gone(&self, area: Area) -> &Path {
 		match (area, &self.caches_gone) {
 			(Area::Cache, Some(gone)) => &gone.dir,
@@ -997,78 +1268,61 @@ impl Local {
 		}
 	}
 
-	/// Where the local file at the folder's `path` is on the disk: a git file, or a cache's top entry.
 	pub fn disk(&self, area: Area, path: &str) -> PathBuf {
 		let (dir, name) = crate::proto::split(path);
 		self.room(dir, area).join(name)
 	}
 
-	/// Where the local entries of the node's folder `dir` are on the disk: its git files, or its top entries.
 	pub fn room(&self, dir: &str, area: Area) -> PathBuf {
 		self.area_path(area).join(room_in(dir, area))
 	}
 
-	/// Where the caches of the node's folder `dir` are on the disk: its top entries in `t/`, the caches of each folder
-	/// in it in `d/<name>/`.
 	fn mirror(&self, dir: &str) -> PathBuf {
 		self.area_path(Area::Cache).join(mirror_in(dir))
 	}
 
-	/// What is in the folder `rel` in `area`'s folder on the disk (`folder`), read through it: each name, and what it is
-	/// (never what a link names). None when it is not there.
 	fn listed(&self, area: Area, rel: &Path) -> Vec<(OsString, fs::Metadata)> {
 		let Ok(dir) = self.folder(area, rel, false) else { return Vec::new() };
 		let Ok(read) = fs::read_dir(fd_path(&dir)) else { return Vec::new() };
 		read.flatten().filter_map(|e| Some((e.file_name(), e.metadata().ok()?))).collect()
 	}
 
-	/// What `name` in the folder `rel` in `area`'s folder on the disk is (never what a link names).
 	fn stat_in(&self, area: Area, rel: &Path, name: &str) -> Result<fs::Metadata, i32> {
 		let dir = self.folder(area, rel, false)?;
 		fs::symlink_metadata(fd_path(&dir).join(name)).map_err(errno)
 	}
 
-	/// Whether the node's folder `dir` has a cache named `name`.
 	pub fn is_top(&self, dir: &str, name: &str) -> bool {
 		self.stat_in(Area::Cache, &room_in(dir, Area::Cache), name).is_ok()
 	}
 
-	/// Whether the node's folder `dir` has caches in it: it is not empty.
 	pub fn tops(&self, dir: &str) -> bool {
 		!self.listed(Area::Cache, &room_in(dir, Area::Cache)).is_empty()
 	}
 
-	/// The caches of the node's folder `dir`, by name (those named in UTF-8), with what each is (never what a link
-	/// names), read through the folders found as `folder` finds them.
 	pub fn tops_in(&self, dir: &str) -> Vec<(String, fs::Metadata)> {
 		let listed = self.listed(Area::Cache, &room_in(dir, Area::Cache)).into_iter();
 		listed.filter_map(|(name, meta)| Some((name.into_string().ok()?, meta))).collect()
 	}
 
-	/// Whether the node's folder `dir` has caches in it or in a folder below it, or did since the program started.
 	pub fn has_caches(&self, dir: &str) -> bool {
 		!self.listed(Area::Cache, &mirror_in(dir)).is_empty()
 	}
 
-	/// The names of the folders in the node's folder `dir` that have caches in them or below, or had.
 	pub fn mirrors(&self, dir: &str) -> Vec<String> {
 		let listed = self.listed(Area::Cache, &mirror_in(dir).join("d")).into_iter();
 		listed.filter_map(|(name, _)| name.into_string().ok()).collect()
 	}
 
-	/// Whether all the caches of the node's folder `dir`, and of the folders below it, are moving into the folder: it
-	/// was a cache, or was in one, and a move has not taken them all yet (`mount/on_disk.rs`).
 	pub fn whole(&self, dir: &str) -> bool {
 		self.stat_in(Area::Cache, &mirror_in(dir), WHOLE).is_ok()
 	}
 
-	/// Marks the node's folder `dir` as one whose caches all move (`whole`), or takes the mark off once they have.
 	pub fn mark_whole(&self, dir: &str, whole: bool) -> io::Result<()> {
 		let _names = self.names();
 		self.mark(dir, whole).map_err(io::Error::from_raw_os_error)
 	}
 
-	/// `mark_whole`, with the names held.
 	fn mark(&self, dir: &str, whole: bool) -> Result<(), i32> {
 		let folder = match self.folder(Area::Cache, &mirror_in(dir), whole) {
 			Ok(folder) => folder,
@@ -1086,9 +1340,6 @@ impl Local {
 		}
 	}
 
-	/// Whether caches are moving into the folder from the node's folder `path`, or from one below it: it is marked as one
-	/// whose caches all move (`whole`), or has a cache folder named one of `names` (those still to move in its worktree),
-	/// which a move has not reached yet.
 	pub fn moving_below(&self, path: &str, names: &[String]) -> bool {
 		let mut todo = vec![mirror_in(path)];
 		while let Some(rel) = todo.pop() {
@@ -1101,7 +1352,6 @@ impl Local {
 		false
 	}
 
-	/// The node has an entry where `dir` has the cache `name` (rule 1): the cache goes.
 	pub fn gone_top(&self, dir: &str, name: &str) {
 		let mut names = self.names();
 		let top = self.beneath(Area::Cache, &self.disk(Area::Cache, &crate::proto::join(dir, name)));
@@ -1114,54 +1364,35 @@ impl Local {
 		forget_all(&mut names, |u, n, area| area == Area::Cache && *u == up && n == name);
 	}
 
-	/// Whether other programs may serve these caches too: they are in a cache folder (`--cache-dir`). A folder one view
-	/// has not may then be another's (made there and not published yet), so no program drops caches because its own
-	/// view has no folder for them (`drop_mirror`).
 	pub fn shared(&self) -> bool {
 		self.caches_gone.is_some()
 	}
 
-	/// The folder the programs sharing the caches listen in (`crate::peers`), when they are shared.
 	pub fn programs(&self) -> Option<PathBuf> {
 		self.shared().then(|| self.caches.join("programs"))
 	}
 
-	/// The cache folder other programs share, when they do (`records::running`).
 	pub fn cache_folder(&self) -> Option<&Path> {
 		self.shared().then_some(self.caches.as_path())
 	}
 
-	/// The folder all the caches are in on their disk.
 	pub fn caches_disk(&self) -> PathBuf {
 		self.caches.join(Area::Cache.dir())
 	}
 
-	/// This view's hash, as the records of the caches it makes name it (`records.rs`).
 	pub fn view(&self) -> &str {
 		&self.view
 	}
 
-	/// Where the record of the cache `name` in the node's folder `dir` is (`records.rs`).
 	pub fn record(&self, dir: &str, name: &str) -> PathBuf {
 		self.mirror(dir).join("r").join(name)
 	}
 
-	/// The record of the cache `name` in the node's folder `dir` on the disk, as `folder` finds the folder it is in
-	/// (made where missing when `make`): never through a link another program sharing these caches put above it.
 	fn record_at(&self, dir: &str, name: &str, make: bool) -> io::Result<Disk> {
 		let found = self.folder(Area::Cache, &mirror_in(dir).join("r"), make).map_err(io::Error::from_raw_os_error)?;
 		Ok(Disk { dir: found, name: name.into(), at: self.record(dir, name) })
 	}
 
-	/// Writes the record of a new cache's top entry `name` in the mount folder `up` (in `area`), made by this view as
-	/// `kind`, and used now, before it is made at `disk`; with the names held until it is, so no other program sharing
-	/// these caches makes an entry there or writes its record meanwhile, and removing old caches never judges the new
-	/// entry by a record an earlier one of that name left (`mount/pass.rs`). Nothing is written where an entry is on the
-	/// disk already, one made since the mount found none: its own record stays. The record is locked shared until the
-	/// file returned is dropped; while a removal of an earlier cache of that name has it, or after one took it, the change
-	/// waits and is made again (`Change::Sealed`), as `hold_top`'s does. One that cannot be written (logged) leaves the
-	/// cache counted as kept. With no `kind`, the mount found an entry there (`target`), and one gone since makes the
-	/// change stale (`found_gone`).
 	fn record_new(
 		&self,
 		up: &Up,
@@ -1206,22 +1437,12 @@ impl Local {
 		Ok(Some(file))
 	}
 
-	/// Whether the mount's answer that a cache's top entry `name` is in `up` (`target`, which then gives no kind) went
-	/// stale before the change held the names, with none on the disk there now: the record written for the one gone
-	/// since is still there. The change is then ESTALE, so the kernel asks again, and the entry it makes is judged by the
-	/// rules, never by the record the gone one left (`record_new`, `rename`). With none there, or one that says nothing
-	/// (as `hold_top` leaves for an entry made with no kind), the new entry counts as kept, as with no record.
 	fn found_gone(&self, up: &Up, name: &str, area: Area) -> bool {
 		let (Up::Mount(dir), Area::Cache) = (up, area) else { return false };
 		let left = self.record_at(dir, name, false).ok().and_then(|record| records::read_path(&record.path()));
 		left.is_some_and(|record| record.view.is_some())
 	}
 
-	/// The records a rename within the caches changes (`rename`): an exchange of two top entries swaps their records,
-	/// and with them the locks programs hold on them, each saying what it said by its name, both used now
-	/// (`records::exchange`); otherwise the record of a top entry renamed onto another's place or a new one's goes with
-	/// it, and with it the locks, made as `kind` there (none given: as the place's own record says). One of a top entry
-	/// renamed into a folder of the caches stays for removing old caches to take (`mount/pass.rs`).
 	fn records_renamed(&self, from: (&Up, &str), to: (&Up, &str), kind: Option<Kind>, exchange: bool) {
 		let record = |up: &Up, name: &str| match up {
 			Up::Mount(dir) => Some(self.record_at(dir, name, true)),
@@ -1249,8 +1470,6 @@ impl Local {
 		}
 	}
 
-	/// Held across the node's rename of one of its folders until the caches have moved with it (`Renaming`): this
-	/// program's `folders`, then, when the caches are shared, the renames' lock, shared.
 	pub fn renames_lock(&self) -> io::Result<Renaming<'_>> {
 		let folders = self.folders.lock().unwrap();
 		let shared = match &self.renames {
@@ -1263,9 +1482,6 @@ impl Local {
 		Ok(Renaming { _shared: shared, folders })
 	}
 
-	/// The renames' lock taken exclusively, without waiting, on an open of its own (a lock on this program's open would
-	/// only change its own), for as long as the file is kept: `WouldBlock` while another program's rename of a folder
-	/// moves caches (`Renaming`). None needed when the caches are not shared: `folders` keeps this program's renames out.
 	pub fn no_renames(&self) -> io::Result<Option<File>> {
 		if !self.shared() {
 			return Ok(None);
@@ -1275,15 +1491,8 @@ impl Local {
 		Ok(Some(file))
 	}
 
-	/// Holds the moves' lock of each worktree this program has caches to move into the folder in (`cache.rs`), shared,
-	/// and lets go of those of the worktrees it has none to move in any more: at its start, at each round of moves and
-	/// once a move is asked for, so removing old caches in another program sharing them leaves the worktree's alone
-	/// meanwhile (`no_moves`). A removal that has a lock is waited for, so never with the names held. Nothing when the
-	/// caches are not shared.
 	pub fn hold_moves(&self) {
 		let Some(caches) = self.cache_folder() else { return };
-		// The worktrees with moves read with the locks held: a call that read them before a move was asked for never lets
-		// go of the lock a later call took for it.
 		let mut held = self.moves.lock().unwrap();
 		let moving: HashSet<String> = self.cache.lock().unwrap().moves(None).into_iter().map(|(w, _)| w).collect();
 		self.pause("hold_moves");
@@ -1302,7 +1511,6 @@ impl Local {
 		}
 	}
 
-	/// Tests only: runs what a test set for the point `at` (`paused`), once.
 	#[cfg(test)]
 	fn pause(&self, at: &'static str) {
 		let paused = self.paused.lock().unwrap().remove(at);
@@ -1314,9 +1522,6 @@ impl Local {
 	#[cfg(not(test))]
 	fn pause(&self, _at: &'static str) {}
 
-	/// The moves' lock of the worktree `worktree` taken exclusively, without waiting, on an open of its own, for as long
-	/// as the file is kept: `WouldBlock` while a program sharing the caches, this one too, has caches there to move into
-	/// the folder (`hold_moves`). None needed when the caches are not shared: this program's own list says (`cache.rs`).
 	pub fn no_moves(&self, worktree: &str) -> io::Result<Option<File>> {
 		let Some(caches) = self.cache_folder() else { return Ok(None) };
 		let file = moves_file(caches, worktree)?;
@@ -1324,12 +1529,10 @@ impl Local {
 		Ok(Some(file))
 	}
 
-	/// The caches' top entries, and the records left without one, of every node's folder (`Recorded`).
 	pub fn recorded(&self) -> Vec<Recorded> {
 		let mut found = Vec::new();
 		let mut todo = vec![String::new()];
 		while let Some(dir) = todo.pop() {
-			// Read as `folder` finds each folder: never through a link another program sharing these caches put there.
 			let mirror = mirror_in(&dir);
 			let names = |sub: &str| -> HashSet<String> {
 				let listed = self.listed(Area::Cache, &mirror.join(sub));
@@ -1349,14 +1552,7 @@ impl Local {
 		found
 	}
 
-	/// Removes the cache `name` of the node's folder `dir` (or, when it has none, its record), for removing old caches:
-	/// if no program holds its record (`hold_top`) and `old` still picks it by what the record says now (a cache
-	/// without one, as an empty record: kept, of no view). The cache moves into this program's `gone/` with the names
-	/// held, as `gone_top` takes one; the folder it is in there is returned to take off the disk after the caller let
-	/// go of its locks (`Removal`).
 	pub fn remove_old(&self, dir: &str, name: &str, old: impl Fn(&Record, bool) -> bool) -> io::Result<Removal> {
-		// The cache and its record found as `folder` finds a folder: never through a link another program sharing these
-		// caches put above them.
 		let top = match self.beneath(Area::Cache, &self.disk(Area::Cache, &crate::proto::join(dir, name))) {
 			Ok(top) => Some(top),
 			Err(libc::ENOENT) => None,
@@ -1383,7 +1579,6 @@ impl Local {
 		}
 		self.pause("removing");
 		let mut names = self.names();
-		// A rename moved it, or removing it took it, since it was opened.
 		if fs::symlink_metadata(record.path()).map(|m| m.ino()).ok() != Some(file.metadata()?.ino()) {
 			return Ok(Removal::Nothing);
 		}
@@ -1401,9 +1596,6 @@ impl Local {
 		Ok(gone.map_or(Removal::Record, Removal::Cache))
 	}
 
-	/// Whether the caches' disk gives a file a new mtime and ctime at each write, however soon after a stat: the kernel
-	/// cache's open-time check (`stamp`) needs that. Fifty rounds of a stat, a write of the same size and a stat, on a
-	/// file in this program's own `gone/` folder there.
 	pub fn probe(&self) -> io::Result<bool> {
 		use std::os::unix::fs::FileExt;
 		let path = self.gone(Area::Cache).join(format!("probe-{}", std::process::id()));
@@ -1425,8 +1617,6 @@ impl Local {
 		Ok(true)
 	}
 
-	/// What the open-time check compares for the open handle `fh`: the file's times and size, and its generation, which a
-	/// disk inode number reused after an unlink does not keep (0 where the disk has none).
 	pub fn stamp(&self, fh: u64) -> Result<Stamp, i32> {
 		const FS_IOC_GETVERSION: libc::c_ulong = 0x8008_7601;
 		let file = self.handles.lock().unwrap().get(&fh).ok_or(libc::EBADF)?.file.clone();
@@ -1442,9 +1632,6 @@ impl Local {
 		})
 	}
 
-	/// The node's folder `path` is gone from the view: its caches, and those of every folder below it, go. Not those of
-	/// a cache folder other programs share (`shared`): they stay until removing old caches finds the folder gone from
-	/// the folder (RUNTIME-FOLDER-MACHINE-CACHES.md "Removing old caches").
 	pub fn drop_mirror(&self, path: &str) {
 		if self.shared() {
 			return;
@@ -1457,14 +1644,11 @@ impl Local {
 			Err(e) => return eprintln!("qorpera-folder: the caches in {path:?} could not go ({e})"),
 		}
 		forget_all(&mut names, |u, _, area| area == Area::Cache && matches!(u, Up::Mount(p) if under(p, path)));
+		let mut dirs = self.cache_dirs.write().unwrap();
+		dirs.rooms.retain(|p| !under(p, path));
+		dirs.mirrors.retain(|p| !under(p, path));
 	}
 
-	/// The node took the rename of its folder `from` to `to`: the caches in it and below move with it. Those of a folder
-	/// it replaced at `to` go; in a repository's git folder, where no cache is shown, they go too. With none at `from`,
-	/// nothing changes: those at `to` may be another program's (`shared`), or ones another program's rename of the same
-	/// folder moved there already, which is looked for again once no other program is moving caches (`renaming`). A
-	/// rename of `to` the node took from another program before this one moved them still leaves them at `to`, where
-	/// removing old caches finds the folder gone. Whether the caches changed.
 	pub fn renamed(&self, from: &str, to: &str) -> bool {
 		let mirror = |dir: &str| self.beneath(Area::Cache, &self.mirror(dir)).map_err(io::Error::from_raw_os_error);
 		let there = || mirror(from).is_ok_and(|source| fs::symlink_metadata(source.path()).is_ok());
@@ -1495,23 +1679,34 @@ impl Local {
 		forget_all(&mut names, |u, _, area| area == Area::Cache && matches!(u, Up::Mount(p) if under(p, to)));
 		if into_git {
 			forget_all(&mut names, |u, _, area| area == Area::Cache && matches!(u, Up::Mount(p) if under(p, from)));
+			let mut dirs = self.cache_dirs.write().unwrap();
+			dirs.rooms.retain(|p| !under(p, to) && !under(p, from));
+			dirs.mirrors.retain(|p| !under(p, to) && !under(p, from));
 			return true;
 		}
-		for all in names.values_mut() {
-			for (up, _, area) in all.iter_mut() {
-				if let (Up::Mount(p), Area::Cache) = (&*up, *area) {
-					if under(p, from) {
-						*up = Up::Mount(format!("{to}{}", &p[from.len()..]));
+		names.rewrite_mount_prefix(from, to);
+		{
+			let mut dirs = self.cache_dirs.write().unwrap();
+			let rewrite = |set: &mut HashSet<String>| {
+				let old: Vec<String> = set.drain().collect();
+				for p in old {
+					if under(&p, to) {
+						continue;
+					}
+					if under(&p, from) {
+						set.insert(format!("{to}{}", &p[from.len()..]));
+					} else {
+						set.insert(p);
 					}
 				}
-			}
+			};
+			rewrite(&mut dirs.rooms);
+			rewrite(&mut dirs.mirrors);
+			note_mirror_ancestors(&mut dirs, to);
 		}
 		true
 	}
 
-	/// Held while one program moves caches with a folder the node renamed (`renamed`), for every program sharing these
-	/// caches: their folder, locked exclusively, taken before the names and never with them. None, logged, when it
-	/// cannot be: the move goes on as it would without.
 	fn renaming(&self) -> Option<File> {
 		let locked = OpenOptions::new()
 			.read(true)
@@ -1521,11 +1716,6 @@ impl Local {
 		locked.inspect_err(|e| eprintln!("qorpera-folder: the caches move without their lock ({e})")).ok()
 	}
 
-	/// Makes the cache folder `name` in `dir` the caches of the node's folder of that name, which a move has in the
-	/// folder now (`mount/on_disk.rs`): what is in it becomes that folder's top entries, all moving (`whole`) or (not
-	/// `whole`) those the move picks. When that folder has top entries of its own: `whole`, false, and nothing done;
-	/// not `whole`, what is in it joins them, but for a name they have, which is not shown (the node's folder is) and
-	/// goes with the cache folder.
 	pub fn convert(&self, dir: &str, name: &str, whole: bool) -> io::Result<bool> {
 		let mut names = self.names();
 		let path = crate::proto::join(dir, name);
@@ -1543,7 +1733,6 @@ impl Local {
 				if whole {
 					return Ok(false);
 				}
-				// Read and moved from through the folders themselves, the cache folder checked to be the one found.
 				let (from, to) = (open_dir(&top.dir, &top.name).map_err(failed)?, open_dir(&mirror, OsStr::new("t")).map_err(failed)?);
 				if self.id(Area::Cache, &from.metadata()?) != Ok(ino) {
 					return Err(failed(libc::ESTALE));
@@ -1568,13 +1757,8 @@ impl Local {
 		if joined.is_none() {
 			fs::rename(top.path(), &into)?;
 		}
-		for all in names.values_mut() {
-			for (up, n, area) in all.iter_mut() {
-				if *up == Up::Local(ino) && *area == Area::Cache && joined.as_ref().is_none_or(|j| j.contains(n.as_str())) {
-					*up = Up::Mount(path.clone());
-				}
-			}
-		}
+		self.note_cache_dir(&path);
+		names.reparent_local(ino, &path, joined.as_ref());
 		let up = Up::Mount(dir.to_string());
 		if joined.is_some() {
 			trash(self.gone(Area::Cache), &top.path())?;
@@ -1589,7 +1773,6 @@ impl Local {
 		self.seeded.lock().unwrap().contains(seed)
 	}
 
-	/// `seed` is copied; a failed write only means a program started again seeds it again.
 	pub fn mark_seeded(&self, seed: &str) {
 		self.seeded.lock().unwrap().insert(seed.to_string());
 		let written = OpenOptions::new()
@@ -1603,8 +1786,6 @@ impl Local {
 		}
 	}
 
-	/// Writes a seeded file (or, `bytes` None, folder) at the folder's `path`, the folders above it made as needed.
-	/// Never through a link the session made where a seeded folder or file was.
 	pub fn put(&self, path: &str, bytes: Option<&[u8]>, executable: bool) -> io::Result<()> {
 		let Some(bytes) = bytes else {
 			return self.folder(Area::Git, Path::new(path), true).map(drop).map_err(io::Error::from_raw_os_error);
@@ -1616,14 +1797,12 @@ impl Local {
 		options.open(disk.path())?.write_all(bytes)
 	}
 
-	/// Where the seeded file at the folder's `path` goes, the folders above it made as needed (`folder`).
 	fn seed_at(&self, path: &str) -> io::Result<Disk> {
 		let (dir, name) = crate::proto::split(path);
 		let found = self.folder(Area::Git, Path::new(dir), true).map_err(io::Error::from_raw_os_error)?;
 		Ok(Disk { dir: found, name: name.into(), at: self.disk(Area::Git, path) })
 	}
 
-	/// Makes a seeded link at the folder's `path` to `target`, in place of one an earlier seed left there.
 	pub fn put_link(&self, path: &str, target: &[u8]) -> io::Result<()> {
 		let disk = self.seed_at(path)?;
 		match fs::remove_file(disk.path()) {
@@ -1633,45 +1812,41 @@ impl Local {
 		std::os::unix::fs::symlink(OsStr::from_bytes(target), disk.path())
 	}
 
-	/// The local inode's folder, name and area.
 	pub fn name(&self, ino: u64) -> Option<(Up, String, Area)> {
-		latest(&self.names.lock().unwrap(), ino)
+		latest(&self.names.read().unwrap(), ino)
 	}
 
-	/// The local inode's path in the folder (`up` gives the path of a mount folder above it).
 	pub fn path(&self, ino: u64) -> Option<(String, Area)> {
-		path_in(&self.names.lock().unwrap(), ino)
+		path_in(&self.names.read().unwrap(), ino)
 	}
 
-	/// Where the local inode is on the disk, by `names`. What reads or changes a local file or its names finds it with
-	/// the names held until it is done, so no unlink or rename between finding and using it (of a hard link's name, or
-	/// a folder above) has it read or change another file by the same name. One no name reaches any more (removed, or
-	/// in the folder now, a cache move's) is stale: an entry the kernel still has for it is looked up again (ESTALE).
-	/// So is one in a local folder another program sharing these caches renamed, or put a link or another folder in
-	/// the place of, which this program's names do not know: the folder its names reach is found from its area's
-	/// folder one folder at a time (`folder`, never through a link) and checked to be the one they name, or is one
-	/// found so lately it is held open still, while it is where they say (`reach`).
 	fn disk_at(&self, names: &Names, ino: u64) -> Result<(Disk, Area), i32> {
 		let (up, name, area) = latest(names, ino).ok_or(libc::ESTALE)?;
 		self.disk_under(names, &up, &name, area)
 	}
 
-	/// Where `name` in `up` is on the disk, by `names` (`disk_at`), with its area (for a mount folder, the area `area`
-	/// says).
 	fn disk_under(&self, names: &Names, up: &Up, name: &str, area: Area) -> Result<(Disk, Area), i32> {
-		let (dir, area) = match up {
-			Up::Mount(path) => (self.folder(area, &room_in(path, area), false)?, area),
+		let (dir, area, at) = match up {
+			Up::Mount(path) => {
+				let dir = self.folder(area, &room_in(path, area), false)?;
+				let at = self.disk(area, &crate::proto::join(path, name));
+				(dir, area, at)
+			}
 			Up::Local(ino) => {
 				let (top, parts, area) = chain(names, *ino).ok_or(libc::ESTALE)?;
-				let rel: PathBuf = std::iter::once(room_in(&top, area)).chain(parts.iter().map(PathBuf::from)).collect();
-				(self.reach(area, &rel, *ino)?, area)
+				let mut rel = room_in(&top, area);
+				for part in &parts {
+					rel.push(part);
+				}
+				let dir = self.reach(area, &rel, *ino)?;
+				let mut at = self.area_path(area).join(&rel);
+				at.push(name);
+				(dir, area, at)
 			}
 		};
-		let at = self.at_under(names, up, name, area).ok_or(libc::ESTALE)?;
 		Ok((Disk { dir, name: name.into(), at }, area))
 	}
 
-	/// Where `name` in `up` is on the disk by its path, from `names` alone (`disk_under` finds it).
 	fn at_under(&self, names: &Names, up: &Up, name: &str, area: Area) -> Option<PathBuf> {
 		match up {
 			Up::Mount(path) => Some(self.disk(area, &crate::proto::join(path, name))),
@@ -1684,14 +1859,32 @@ impl Local {
 		}
 	}
 
-	/// The entry for `name` in `up`, from the disk, now known by its inode.
 	pub fn entry(&self, up: Up, name: &str, area: Area) -> Result<FileAttr, i32> {
-		let mut names = self.names_shared();
-		let (disk, area) = self.disk_under(&names, &up, name, area)?;
-		self.known_at(&mut names, up, name, area, &disk)
+		let (ino, is_dir, attr, gen, resolved_area, needs_insert) = {
+			let names = self.names_shared();
+			let gen = names.gen;
+			let (disk, resolved_area) = self.disk_under(&names, &up, name, area)?;
+			let meta = fs::symlink_metadata(disk.path()).map_err(errno)?;
+			let ino = self.id(resolved_area, &meta)?;
+			let is_dir = meta.is_dir();
+			let needs_insert = !names.already_known(ino, &up, name, resolved_area, is_dir);
+			(ino, is_dir, self.attr(ino, &meta), gen, resolved_area, needs_insert)
+		};
+		if needs_insert {
+			if !self.shared() {
+				let mut names = self.names.write().unwrap();
+				if names.gen == gen {
+					names.known(ino, up, name, resolved_area, is_dir);
+					return Ok(attr);
+				}
+			}
+			let mut names = self.names();
+			let (disk, resolved_area) = self.disk_under(&names, &up, name, area)?;
+			return self.known_at(&mut names, up, name, resolved_area, &disk);
+		}
+		Ok(attr)
 	}
 
-	/// `name` in `up`, at `disk`, now known by its inode (`names` held since it was found or made there).
 	fn known_at(&self, names: &mut Names, up: Up, name: &str, area: Area, disk: &Disk) -> Result<FileAttr, i32> {
 		let meta = fs::symlink_metadata(disk.path()).map_err(errno)?;
 		let ino = self.id(area, &meta)?;
@@ -1699,8 +1892,6 @@ impl Local {
 		Ok(self.attr(ino, &meta))
 	}
 
-	/// The attributes of a local inode, from the disk: of the mount's handle `fh` when it is one of `ino`'s (an fstat),
-	/// otherwise of what its name has (with the names held, as `disk_at` says), checked to be `ino` still (ESTALE).
 	pub fn getattr(&self, ino: u64, fh: Option<u64>) -> Result<FileAttr, i32> {
 		if let Some(file) = self.handle_of(fh, ino, false) {
 			return file.metadata().map(|m| self.attr(ino, &m)).map_err(errno);
@@ -1714,7 +1905,6 @@ impl Local {
 		Ok(self.attr(ino, &meta))
 	}
 
-	/// The attributes of the local inode `ino`, from the disk's `meta`.
 	fn attr(&self, ino: u64, meta: &fs::Metadata) -> FileAttr {
 		let time = |s: i64, ns: i64| {
 			if s >= 0 {
@@ -1742,14 +1932,46 @@ impl Local {
 		}
 	}
 
-	/// The local entries of a mount folder (`dir`, in `area`), each now known by its inode; not one on another disk
-	/// (`id`).
 	pub fn entries_of(&self, dir: &str, area: Area) -> Vec<(u64, FileType, String)> {
 		self.entries_of_plus(dir, area).into_iter().map(|(ino, kind, name, _)| (ino, kind, name)).collect()
 	}
 
 	pub fn entries_of_plus(&self, dir: &str, area: Area) -> Vec<(u64, FileType, String, FileAttr)> {
-		let mut names = self.names_shared();
+		let (out, to_insert, gen) = {
+			let names = self.names_shared();
+			let gen = names.gen;
+			let Ok(room) = self.folder(area, &room_in(dir, area), false) else { return Vec::new() };
+			let Ok(read) = fs::read_dir(fd_path(&room)) else { return Vec::new() };
+			let up = Up::Mount(dir.to_string());
+			let mut out = Vec::new();
+			let mut to_insert = Vec::new();
+			for entry in read.flatten() {
+				let (Ok(meta), Some(name)) = (entry.metadata(), entry.file_name().to_str().map(str::to_string)) else {
+					continue;
+				};
+				let Ok(ino) = self.id(area, &meta) else { continue };
+				let is_dir = meta.is_dir();
+				if !names.already_known(ino, &up, &name, area, is_dir) {
+					to_insert.push((ino, name.clone(), is_dir));
+				}
+				out.push((ino, kind(&meta.file_type()), name, self.attr(ino, &meta)));
+			}
+			(out, to_insert, gen)
+		};
+		if to_insert.is_empty() {
+			return out;
+		}
+		if !self.shared() {
+			let mut names = self.names.write().unwrap();
+			if names.gen == gen {
+				let up = Up::Mount(dir.to_string());
+				for (ino, name, is_dir) in to_insert {
+					names.known(ino, up.clone(), &name, area, is_dir);
+				}
+				return out;
+			}
+		}
+		let mut names = self.names();
 		let Ok(room) = self.folder(area, &room_in(dir, area), false) else { return Vec::new() };
 		let Ok(read) = fs::read_dir(fd_path(&room)) else { return Vec::new() };
 		let mut out = Vec::new();
@@ -1764,13 +1986,46 @@ impl Local {
 		out
 	}
 
-	pub fn children(&self, ino: u64) -> Result<Vec<(u64, FileType, String)>, i32> {
-		self.children_plus(ino).map(|v| v.into_iter().map(|(ino, kind, name, _)| (ino, kind, name)).collect())
-	}
-
 	pub fn children_plus(&self, ino: u64) -> Result<Vec<(u64, FileType, String, FileAttr)>, i32> {
+		let (out, to_insert, gen, area) = {
+			let names = self.names_shared();
+			let gen = names.gen;
+			let (disk, area) = self.disk_at(&names, ino)?;
+			let stale = |e: i32| if matches!(e, libc::ENOENT | libc::ENOTDIR | libc::ELOOP) { libc::ESTALE } else { e };
+			let dir = open_dir(&disk.dir, &disk.name).map_err(stale)?;
+			if self.id(area, &dir.metadata().map_err(errno)?) != Ok(ino) {
+				return Err(libc::ESTALE);
+			}
+			let up = Up::Local(ino);
+			let mut out = Vec::new();
+			let mut to_insert = Vec::new();
+			for entry in fs::read_dir(fd_path(&dir)).map_err(errno)?.flatten() {
+				let (Ok(meta), Some(name)) = (entry.metadata(), entry.file_name().to_str().map(str::to_string)) else {
+					continue;
+				};
+				let Ok(child) = self.id(area, &meta) else { continue };
+				let is_dir = meta.is_dir();
+				if !names.already_known(child, &up, &name, area, is_dir) {
+					to_insert.push((child, name.clone(), is_dir));
+				}
+				out.push((child, kind(&meta.file_type()), name, self.attr(child, &meta)));
+			}
+			(out, to_insert, gen, area)
+		};
+		if to_insert.is_empty() {
+			return Ok(out);
+		}
+		if !self.shared() {
+			let mut names = self.names.write().unwrap();
+			if names.gen == gen {
+				for (child, name, is_dir) in to_insert {
+					names.known(child, Up::Local(ino), &name, area, is_dir);
+				}
+				return Ok(out);
+			}
+		}
 		let mut out = Vec::new();
-		let mut names = self.names_shared();
+		let mut names = self.names();
 		let (disk, area) = self.disk_at(&names, ino)?;
 		let stale = |e: i32| if matches!(e, libc::ENOENT | libc::ENOTDIR | libc::ELOOP) { libc::ESTALE } else { e };
 		let dir = open_dir(&disk.dir, &disk.name).map_err(stale)?;
@@ -1788,16 +2043,16 @@ impl Local {
 		Ok(out)
 	}
 
-	/// Makes the folders a mount folder's local entries go in (as `folder` makes them), with the names held.
 	fn make_room(&self, up: &Up, area: Area) -> Result<(), i32> {
 		if let Up::Mount(path) = up {
 			self.folder(area, &room_in(path, area), true)?;
+			if area == Area::Cache {
+				self.note_cache_dir(path);
+			}
 		}
 		Ok(())
 	}
 
-	/// Creates a file and opens it: its attributes and the handle. A new cache's top entry made as `kind` has its
-	/// record written first (`record_new`); so has one of `mkdir`, `symlink`, `link` and `place`.
 	pub fn create(
 		&self,
 		up: Up,
@@ -1807,8 +2062,6 @@ impl Local {
 		flags: i32,
 		kind: Option<Kind>,
 	) -> Result<(FileAttr, u64), i32> {
-		// Truncated once it is locked (`writer`) and found to be on its area's disk, not before. Never through a link
-		// another program sharing these caches made at the name meanwhile: what it names may be outside them.
 		let mut options = open_options(flags & !libc::O_TRUNC);
 		options.create(true).mode(mode & 0o7777).custom_flags(libc::O_NOFOLLOW);
 		if flags & libc::O_EXCL != 0 {
@@ -1818,13 +2071,11 @@ impl Local {
 			|names| self.ino_under(names, &up, name, area),
 			|mut names, waited| {
 				if waited && self.ino_under(&names, &up, name, area).is_none() {
-					// The file of that name a cache move had is in the folder now, not made again here.
 					return Err(Change::Failed(libc::ESTALE));
 				}
 				self.make_room(&up, area)?;
 				let (disk, area) = self.disk_under(&names, &up, name, area)?;
 				let _record = self.record_new(&up, name, &disk, area, kind)?;
-				// Before the file is made: one made again after a wait for a removal would find it there.
 				let top = self.hold_top(&names, &up, name, area)?;
 				let file = options.open(disk.path()).map_err(errno)?;
 				let file = if changes_bytes(flags) { writer_at(file, &disk)? } else { file };
@@ -1867,7 +2118,6 @@ impl Local {
 		)
 	}
 
-	/// A local link's target: of the link its name has, checked to be `ino` still (`place_of`).
 	pub fn readlink(&self, ino: u64) -> Result<Vec<u8>, i32> {
 		let names = self.names_shared();
 		let place = self.place_of(&names, ino)?;
@@ -1875,7 +2125,6 @@ impl Local {
 		target_of(&place)
 	}
 
-	/// A second name for a local file, in the same area.
 	pub fn link(&self, ino: u64, up: Up, name: &str, area: Area, kind: Option<Kind>) -> Result<FileAttr, i32> {
 		self.changing(
 			|_| None,
@@ -1896,8 +2145,6 @@ impl Local {
 		)
 	}
 
-	/// Removes the file `name` in `up`: its inode. One a cache move has, of this program or another, once it is in the
-	/// folder (`named_file`).
 	pub fn unlink(&self, up: &Up, name: &str, area: Area) -> Result<u64, i32> {
 		self.changing(
 			|names| self.ino_under(names, up, name, area),
@@ -1912,7 +2159,6 @@ impl Local {
 		)
 	}
 
-	/// Removes the empty folder `name` in `up`: its inode.
 	pub fn rmdir(&self, up: &Up, name: &str, area: Area) -> Result<u64, i32> {
 		let mut names = self.names();
 		let (disk, area) = self.disk_under(&names, up, name, area)?;
@@ -1922,8 +2168,6 @@ impl Local {
 		Ok(ino)
 	}
 
-	/// Takes the file, or the empty folder, at `disk` off the disk once a cache move has it in the folder
-	/// (`mount/on_disk.rs`), with every name that reached it there: a hard link to it elsewhere keeps just its own.
 	pub fn moved_out(&self, disk: &Path) -> Result<(), i32> {
 		let mut names = self.names();
 		let disk = self.beneath(Area::Cache, disk)?;
@@ -1931,9 +2175,6 @@ impl Local {
 		self.take_off(&mut names, &disk, &meta)
 	}
 
-	/// `moved_out` for the file a cache move sealed (`seal`) as `ino`: not one that took its place at `disk` since
-	/// (`EBUSY`), which the move is made again for. No other program sharing these caches renames a file there between
-	/// the check and the removal: both are made with the names held (`names`).
 	pub fn moved_file_out(&self, disk: &Path, ino: u64) -> Result<(), i32> {
 		let mut names = self.names();
 		let found = self.beneath(Area::Cache, disk)?;
@@ -1963,25 +2204,12 @@ impl Local {
 		Ok(())
 	}
 
-	/// Seals the local file at `disk` for a cache move that writes it into the folder (`mount/on_disk.rs`): the file,
-	/// opened for reading, and its inode. Until `unseal`, an open of it for writing, a change of its attributes and one
-	/// of a name it has wait (`unsealed`), so what the move reads is all that was written to it, and nothing is written
-	/// to it once the move takes it off the disk. One the mount has open for writing, or another move has sealed, is not
-	/// sealed (`EBUSY`): the move is made again until its writers are done. So for the other programs sharing these
-	/// caches (`--cache-dir`), whose handles that change a file's bytes hold a shared lock on it (`writer`): the seal
-	/// takes it exclusively, without waiting, and keeps it until `unseal`, and their changes to the file's bytes wait for
-	/// it, as do their renames and removals of it or over it (`named_file`). Not their changes of its mode or times,
-	/// which this mount's wait for: one made while the move is leaves the file in the folder with the mode it had when
-	/// sealed. No byte written is lost.
 	pub fn seal(&self, disk: &Path) -> Result<(File, u64), i32> {
 		let names = self.names();
 		let disk = self.beneath(Area::Cache, disk)?;
 		self.seal_at(&names, Area::Cache, &disk)?.map_err(|_| libc::EBUSY)
 	}
 
-	/// `seal` for the cache file `name` in `up` (`mount/on_disk.rs`), and where it is on the disk. One the mount has open
-	/// for writing is waited for up to `wait`, as a program's close is done before the kernel lets go of its handle; one
-	/// another program has open for writing is not (`EBUSY` at once).
 	pub fn seal_name(&self, up: &Up, name: &str, area: Area, wait: Duration) -> Result<(File, u64, PathBuf), i32> {
 		let until = Instant::now() + wait;
 		loop {
@@ -2000,8 +2228,6 @@ impl Local {
 		}
 	}
 
-	/// `seal` with the names held; the handles, held still, when the mount has the file open for writing, so a wait for
-	/// one to be let go of (`release`) misses none.
 	#[allow(clippy::type_complexity)]
 	fn seal_at(
 		&self,
@@ -2009,7 +2235,6 @@ impl Local {
 		area: Area,
 		disk: &Disk,
 	) -> Result<Result<(File, u64), MutexGuard<'_, HashMap<u64, Handle>>>, i32> {
-		// Not a pipe that took its place since it was listed, whose open would wait with the names held.
 		let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
 		let file = OpenOptions::new().read(true).custom_flags(flags).open(disk.path()).map_err(errno)?;
 		let meta = file.metadata().map_err(errno)?;
@@ -2022,7 +2247,6 @@ impl Local {
 			return Ok(Err(handles));
 		}
 		drop(handles);
-		// Nor one another program has open to change it (`writer`), or has sealed.
 		match crate::viewfile::flock(&file, libc::LOCK_EX | libc::LOCK_NB) {
 			Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Err(libc::EBUSY),
 			locked => locked.map_err(errno)?,
@@ -2031,8 +2255,6 @@ impl Local {
 		Ok(Ok((file, ino)))
 	}
 
-	/// The cache move is done with the local file `ino` (`seal`): its lock goes too, though the move may hold the file
-	/// still.
 	pub fn unseal(&self, ino: u64) {
 		if let Some(file) = self.sealed.lock().unwrap().remove(&ino) {
 			let _ = crate::viewfile::flock(&file, libc::LOCK_UN);
@@ -2040,8 +2262,6 @@ impl Local {
 		self.lifted.notify_all();
 	}
 
-	/// The names, held once no cache move has the local file `changed` gives (with them held) sealed (`seal`), and
-	/// whether that waited for one, with the names let go of meanwhile.
 	fn unsealed(&self, changed: impl Fn(&Names) -> Option<u64>) -> (Held<'_>, bool) {
 		let mut waited = false;
 		loop {
@@ -2060,9 +2280,6 @@ impl Local {
 		}
 	}
 
-	/// `unsealed`, and `change` made with the names it gives and whether it waited: made again, with the names let go of
-	/// meanwhile, once the cache move of another program sharing these caches that has sealed the file `change` opened
-	/// (`Change::Sealed`) lets go of its lock (`unseal`), or that program ends.
 	fn changing<'a, T>(
 		&'a self,
 		changed: impl Fn(&Names) -> Option<u64>,
@@ -2082,17 +2299,26 @@ impl Local {
 		}
 	}
 
-	/// The local inode of the file `name` in `up` names, if one is on the disk.
+	fn changing_shared<'a, T>(&'a self, op: impl Fn(HeldRead<'a>, bool) -> Result<T, Change>) -> Result<T, i32> {
+		let mut waited = false;
+		loop {
+			let names = self.names_shared();
+			match op(names, waited) {
+				Ok(done) => return Ok(done),
+				Err(Change::Failed(e)) => return Err(e),
+				Err(Change::Sealed(file)) => {
+					crate::viewfile::flock(&file, libc::LOCK_SH).map_err(errno)?;
+					waited = true;
+				}
+			}
+		}
+	}
+
 	fn ino_under(&self, names: &Names, up: &Up, name: &str, area: Area) -> Option<u64> {
 		let (disk, area) = self.disk_under(names, up, name, area).ok()?;
 		fs::symlink_metadata(disk.path()).ok().and_then(|m| self.id(area, &m).ok())
 	}
 
-	/// Renames within one area; `exchange` swaps the two (RENAME_EXCHANGE), `no_replace` refuses an existing target. The
-	/// inodes moved and replaced. A cache's top entry made at `to` is one made as `kind` (`records_renamed`); with none,
-	/// one the mount found there and gone since makes the rename stale (`found_gone`). In the caches, the top entries at
-	/// both names are held first (`hold_top`), so a removal of either that another program has begun ends before
-	/// anything moves, and none begins until the records have followed the rename.
 	pub fn rename(
 		&self,
 		from: (&Up, &str),
@@ -2102,9 +2328,6 @@ impl Local {
 		exchange: bool,
 		kind: Option<Kind>,
 	) -> Result<(Option<u64>, Option<u64>), i32> {
-		// A file a cache move has, renamed once it is in the folder; one that takes its name meanwhile is moved again
-		// (`moved_file_out`). So for another program's move, of the files at both names (`named_file`); and the names, held
-		// for every program sharing these caches, keep one from taking either name between the check and the rename.
 		self.changing(
 			|names| self.ino_under(names, from.0, from.1, area),
 			|mut names, waited| {
@@ -2136,7 +2359,6 @@ impl Local {
 				tests::parked("rename", &target.at);
 				renameat2(&source.path(), &target.path(), flags).map_err(stale(waited))?;
 				if moved.is_some() && moved == replaced {
-					// Two names of one file: the rename left both.
 					return Ok((moved, replaced));
 				}
 				if area == Area::Cache {
@@ -2158,10 +2380,6 @@ impl Local {
 		)
 	}
 
-	/// Changes a local inode's mode, size or times, on that inode itself: through the mount's handle `fh` when it is one
-	/// of `ino`'s (a truncate of an open file), otherwise through what `ino`'s name has now, checked to be `ino` still
-	/// and never followed when a link (`place_of`). Another program sharing these caches may have renamed a file or a
-	/// link over the name. A size once the file is locked (`writer`), before anything changes.
 	pub fn setattr(
 		&self,
 		ino: u64,
@@ -2174,7 +2392,6 @@ impl Local {
 			|_| Some(ino),
 			|names, waited| {
 				let (place, truncate) = match self.handle_of(fh, ino, size.is_some()) {
-					// Its bytes change with the lock it has held since it was opened (`writer`).
 					Some(file) => (file.clone(), size.map(|size| (file, size))),
 					None => {
 						let place = Arc::new(self.place_of(&names, ino).map_err(stale(waited))?);
@@ -2208,16 +2425,12 @@ impl Local {
 		Ok(self.attr(ino, &meta))
 	}
 
-	/// The file of the mount's handle `fh`, when it is one of the local inode `ino`'s (and one that changes its bytes,
-	/// for `bytes`).
 	fn handle_of(&self, fh: Option<u64>, ino: u64, bytes: bool) -> Option<Arc<File>> {
 		let handles = self.handles.lock().unwrap();
 		let handle = handles.get(&fh?).filter(|h| h.ino == ino && (h.writes || !bytes))?;
 		Some(handle.file.clone())
 	}
 
-	/// What the local inode `ino`'s name has now (`disk_at`), opened as a place to read or change its attributes on
-	/// (`O_PATH`), a link itself and not what it names, and checked to be `ino` still (ESTALE).
 	fn place_of(&self, names: &Names, ino: u64) -> Result<File, i32> {
 		let (disk, area) = self.disk_at(names, ino)?;
 		let flags = libc::O_PATH | libc::O_NOFOLLOW;
@@ -2228,13 +2441,25 @@ impl Local {
 		Ok(place)
 	}
 
-	/// Opens a local file: the handle. It is found, opened and kept with the names held (`disk_at`, `hold`), once no
-	/// cache move has it sealed where the open changes it (`unsealed`, `writer`), and what was opened is checked to be
-	/// `ino` before a truncate touches it. A cache's file holds its top entry first (`hold_top`).
 	pub fn open_file(&self, ino: u64, flags: i32) -> Result<u64, i32> {
 		let changes = changes_bytes(flags);
+		if !changes {
+			return self.changing_shared(|names, waited| {
+				let (up, name, area) = latest(&names, ino).ok_or(libc::ESTALE)?;
+				let top = self.hold_top(&names, &up, &name, area)?;
+				let (disk, area) = self.disk_at(&names, ino).map_err(stale(waited))?;
+				let options = open_options(flags).custom_flags(libc::O_NOFOLLOW).open(disk.path());
+				let file = options.map_err(errno).map_err(stale(waited))?;
+				if self.id(area, &file.metadata().map_err(errno)?) != Ok(ino) {
+					return Err(Change::Failed(libc::ESTALE));
+				}
+				let fh = self.hold(file, ino, flags, top.keep());
+				drop(names);
+				Ok(fh)
+			});
+		}
 		self.changing(
-			|_| changes.then_some(ino),
+			|_| Some(ino),
 			|names, waited| {
 				let (up, name, area) = latest(&names, ino).ok_or(libc::ESTALE)?;
 				let top = self.hold_top(&names, &up, &name, area)?;
@@ -2244,7 +2469,7 @@ impl Local {
 				if self.id(area, &file.metadata().map_err(errno)?) != Ok(ino) {
 					return Err(Change::Failed(libc::ESTALE));
 				}
-				let file = if changes { writer_at(file, &disk)? } else { file };
+				let file = writer_at(file, &disk)?;
 				if flags & libc::O_TRUNC != 0 {
 					file.set_len(0).map_err(errno)?;
 				}
@@ -2255,20 +2480,12 @@ impl Local {
 		)
 	}
 
-	/// Keeps `file`, the local file `ino` opened with `flags`, holding the cache's top entry `top` (`hold_top`): its
-	/// handle. With the names held, so a cache move's `seal` sees every handle that changes the file's bytes.
 	fn hold(&self, file: File, ino: u64, flags: i32, top: Option<u64>) -> u64 {
 		let fh = self.next_fh.fetch_add(1, Ordering::SeqCst) | LOCAL;
 		self.handles.lock().unwrap().insert(fh, Handle { file: Arc::new(file), ino, writes: changes_bytes(flags), top });
 		fh
 	}
 
-	/// Holds the cache's top entry that `name` in `up` is (in a mount folder) or is in, with the names held, so removing
-	/// old caches leaves it (`remove_old`): its record, made if missing, locked shared, and its last use written if
-	/// older than `records::TOUCH_AFTER`. A lock this program has on it already is counted again. While a removal has
-	/// the record, or after one took it or a rename moved another record to its place, the change waits and is made
-	/// again (`Change::Sealed`). Nothing held for a git file, nor (logged) when the record cannot be opened or locked,
-	/// which no removal can then lock either.
 	fn hold_top(&self, names: &Names, up: &Up, name: &str, area: Area) -> Result<Holding<'_>, Change> {
 		let none = Holding { local: self, key: None };
 		let (dir, top) = match up {
@@ -2280,7 +2497,6 @@ impl Local {
 			Up::Mount(_) => return Ok(none),
 		};
 		let failed = |e: io::Error| eprintln!("qorpera-folder: the cache {top} in {dir:?} is not held ({e})");
-		// Found as `folder` finds a folder: never through a link another program sharing these caches put above it.
 		let at = match self.record_at(&dir, &top, true) {
 			Ok(at) => at,
 			Err(e) => {
@@ -2324,8 +2540,6 @@ impl Local {
 		Ok(Holding { local: self, key: Some(key) })
 	}
 
-	/// Lets go of a hold on a cache's top entry (`hold_top`): one no handle holds any more is idle from now, its last use
-	/// written if old, until `let_go_idle_tops`.
 	pub fn let_go_top(&self, key: u64) {
 		let mut held = self.held.lock().unwrap();
 		let Some(entry) = held.get_mut(&key) else { return };
@@ -2336,21 +2550,15 @@ impl Local {
 		}
 	}
 
-	/// Lets go of the caches' top entries no handle has held for `after`: their records' locks.
 	pub fn let_go_idle_tops(&self, after: Duration) {
 		self.held.lock().unwrap().retain(|_, entry| entry.idle.is_none_or(|since| since.elapsed() < after));
 	}
 
-	/// Holds the cache's top entry the local folder `ino` is, or is in (`hold_top`), while the mount has it open: the
-	/// key to let go of it by (`let_go_top`), none for a git folder.
 	pub fn hold_dir(&self, ino: u64) -> Result<Option<u64>, i32> {
-		self.changing(
-			|_| None,
-			|names, _| {
-				let (up, name, area) = latest(&names, ino).ok_or(libc::ESTALE)?;
-				Ok(self.hold_top(&names, &up, &name, area)?.keep())
-			},
-		)
+		self.changing_shared(|names, _| {
+			let (up, name, area) = latest(&names, ino).ok_or(libc::ESTALE)?;
+			Ok(self.hold_top(&names, &up, &name, area)?.keep())
+		})
 	}
 
 	pub fn read(&self, fh: u64, offset: u64, size: u32) -> Result<Vec<u8>, i32> {
@@ -2384,8 +2592,6 @@ impl Local {
 		Ok(data.len() as u32)
 	}
 
-	/// Under the test switch of the caches' disk size (`records::TEST_DISK_BYTES`): ENOSPC for a write of a cache's file
-	/// `file` (`ino`) up to `end` that grows the caches' files past `size`.
 	fn test_disk_full(&self, file: &File, ino: u64, end: u64, size: u64) -> Result<(), i32> {
 		if self.name(ino).is_none_or(|(_, _, area)| area != Area::Cache) {
 			return Ok(());
@@ -2402,13 +2608,11 @@ impl Local {
 		file.sync_data().map_err(errno)
 	}
 
-	/// The local inode the handle `fh` has open.
 	pub fn opened(&self, fh: u64) -> Option<u64> {
 		self.handles.lock().unwrap().get(&fh).map(|h| h.ino)
 	}
 
 	pub fn release(&self, fh: u64) {
-		// The file closed, and its writer's lock let go of, before a seal waiting for it wakes (`seal_name`).
 		let top = self.handles.lock().unwrap().remove(&fh).and_then(|h| h.top);
 		self.released.notify_all();
 		self.pause("released");
@@ -2417,11 +2621,6 @@ impl Local {
 		}
 	}
 
-	/// Puts `bytes` in place as a new file `name` in `up` (executable when `executable`) at once, as a rename puts a file
-	/// (`mount/on_disk.rs`): over the file there, kept aside until the move is kept or undone (`Placed`), unless
-	/// `no_replace` (`EEXIST`); never over a folder (`EISDIR`). One a cache move has sealed, of this program or another
-	/// sharing these caches (`named_file`), is waited for, and is gone into the folder after (`ESTALE`). A new cache's
-	/// top entry placed as `kind` has its record written first (`record_new`).
 	#[allow(clippy::too_many_arguments)]
 	pub fn place(
 		&self,
@@ -2479,9 +2678,6 @@ impl Local {
 		}
 	}
 
-	/// The files and folders under a cache folder's disk path, folders before what they hold, with their paths below
-	/// it: what moves into the folder when its name leaves the list. None of it on another disk (`id`): the walk stops
-	/// there (`EXDEV`). Each folder is read as `folder` finds it, never through a link.
 	pub fn walk(&self, disk: &Path) -> io::Result<Vec<(String, fs::Metadata)>> {
 		let base = disk.strip_prefix(self.area_path(Area::Cache)).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
 		let mut out = Vec::new();
@@ -2503,18 +2699,11 @@ impl Local {
 		Ok(out)
 	}
 
-	/// The file at the folder's `path` in `area`, opened to read, as `folder` finds it and never through a link (nor a
-	/// pipe's open that waits).
 	pub fn open_in(&self, area: Area, path: &str) -> io::Result<File> {
 		let disk = self.beneath(area, &self.disk(area, path)).map_err(io::Error::from_raw_os_error)?;
 		OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(disk.path())
 	}
 
-	/// The target of the link at the cache disk path `disk`, as `folder` finds it, the local inode of the link, and the
-	/// link: all of the one link opened there (`O_PATH`), so another program renaming or exchanging links there meanwhile
-	/// never gives one link's inode with another's target (which a cache move would publish, and then take the link off).
-	/// The move keeps the link open until it is off the disk (`moved_file_out`): while it is, a link another program
-	/// makes there after removing this one never has its inode.
 	pub fn read_link(&self, disk: &Path) -> Result<(PathBuf, u64, File), i32> {
 		let disk = self.beneath(Area::Cache, disk)?;
 		let flags = libc::O_PATH | libc::O_NOFOLLOW;
@@ -2527,28 +2716,23 @@ impl Local {
 	}
 }
 
-/// A file `Local::place` put in place, until the move it is for is kept (`keep`) or undone (`undo`).
 pub struct Placed<'a> {
 	local: &'a Local,
 	up: Up,
 	name: String,
 	area: Area,
-	/// Where the file it replaced is meanwhile.
 	aside: PathBuf,
 	ino: u64,
 	replaced: Option<u64>,
 }
 
 impl Placed<'_> {
-	/// The move is done: the file it replaced is taken off the disk.
 	pub fn keep(self) {
 		if self.replaced.is_some() {
 			take_off(self.aside, None);
 		}
 	}
 
-	/// The move is not made: the file it replaced is back, unless a change since put another in its place. Not while a
-	/// cache move has the file sealed, of this program or another sharing these caches (`named_file`).
 	pub fn undo(self) {
 		let local = self.local;
 		let (up, name, area) = (&self.up, self.name.as_str(), self.area);
@@ -2580,7 +2764,6 @@ impl Placed<'_> {
 	}
 }
 
-/// renameat2 of `from` to `to` with `flags`.
 fn renameat2(from: &Path, to: &Path, flags: u32) -> Result<(), i32> {
 	let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(|_| libc::EINVAL);
 	let (from, to) = (c(from)?, c(to)?);
@@ -2606,7 +2789,6 @@ fn kind(t: &fs::FileType) -> FileType {
 	}
 }
 
-/// The options an open with `flags` asks for (its access mode, append and truncate).
 fn open_options(flags: i32) -> OpenOptions {
 	let mut o = OpenOptions::new();
 	match flags & libc::O_ACCMODE {
@@ -2627,11 +2809,6 @@ pub fn errno(e: io::Error) -> i32 {
 	e.raw_os_error().unwrap_or(libc::EIO)
 }
 
-/// A name from the kernel as the local files take it.
-pub fn name_str(name: &OsStr) -> Option<&str> {
-	name.to_str().filter(|n| crate::proto::valid_name(n))
-}
-
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -2643,7 +2820,6 @@ mod tests {
 		(Local::open(&dir, None, view, (1000, 1000), None).unwrap(), dir)
 	}
 
-	/// A sealed file, unsealed when dropped: a check that fails lets the changes waiting on it end, and the test fail.
 	struct Sealed<'a>(&'a Local, u64);
 
 	impl Drop for Sealed<'_> {
@@ -2654,9 +2830,6 @@ mod tests {
 
 	type Park = (&'static str, PathBuf, std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
 
-	/// The files a test stops the next change to at a point: `open`, between its open and its lock (`writer_at`);
-	/// `rename`, just before a rename over it; `remove`, just before a cache move takes it off the disk
-	/// (`moved_file_out`); `link`, between a cache move's read of a link's inode and of its target (`read_link`). It is told when one stopped there, and tells it to go on (`park`).
 	static PARK: Mutex<Vec<Park>> = Mutex::new(Vec::new());
 
 	pub(super) fn parked(point: &str, disk: &Path) {
@@ -2668,8 +2841,6 @@ mod tests {
 		let _ = go.recv();
 	}
 
-	/// The next change to `disk` at `point`, stopped there (`parked`) until `go`: a stop not reached is taken off when
-	/// it is dropped, and one reached goes on.
 	struct Parked {
 		point: &'static str,
 		disk: PathBuf,
@@ -2678,7 +2849,6 @@ mod tests {
 	}
 
 	impl Parked {
-		/// Whether a change stopped there within `wait`.
 		fn stopped(&self, wait: Duration) -> bool {
 			self.stopped.recv_timeout(wait).is_ok()
 		}
@@ -2740,7 +2910,7 @@ mod tests {
 		l.rename((&Up::Local(hooks_ino), "pre-commit"), (&Up::Local(hooks_ino), "post-commit"), Area::Git, true, false, None)
 			.unwrap();
 		assert_eq!(l.path(attr.ino.0).unwrap().0, "code/o/n/repo.git/hooks/post-commit");
-		let names: Vec<String> = l.children(hooks_ino).unwrap().into_iter().map(|c| c.2).collect();
+		let names: Vec<String> = l.children_plus(hooks_ino).unwrap().into_iter().map(|c| c.2).collect();
 		assert_eq!(names, ["post-commit"]);
 		let roots: Vec<String> = l.entries_of("code/o/n/repo.git", Area::Git).into_iter().map(|c| c.2).collect();
 		assert_eq!(roots, ["hooks"]);
@@ -2762,13 +2932,10 @@ mod tests {
 		let cache = l.mkdir(top.clone(), "node_modules", Area::Cache, 0o755, None).unwrap();
 		assert_eq!((git.ino.0 & (LOCAL | CACHE), cache.ino.0 & (LOCAL | CACHE)), (LOCAL, LOCAL | CACHE));
 		assert_eq!(l.getattr(cache.ino.0, None).unwrap().ino, cache.ino);
-		// The caches may be on a disk of their own, with the git files' inodes: one inode is told apart by its area.
 		let disk = dir.join("caches/d/p/t/node_modules");
 		let meta = fs::symlink_metadata(&disk).unwrap();
 		assert_eq!((l.id(Area::Git, &meta), l.id(Area::Cache, &meta)), (Ok(meta.ino() | LOCAL), Ok(cache.ino.0)));
-		// A file on another disk than its area's is none of its files.
 		assert_eq!(l.id(Area::Git, &fs::symlink_metadata("/proc/self").unwrap()), Err(libc::EXDEV));
-		// As if a disk were mounted in the cache folder, with these caches on it: they are not shown, looked up or walked.
 		fs::create_dir(disk.join("x")).unwrap();
 		l.devs.1 = !l.devs.1;
 		assert!(l.entries_of("p", Area::Cache).is_empty());
@@ -2796,12 +2963,10 @@ mod tests {
 		let fh = l.open_file(a, libc::O_RDONLY).unwrap();
 		assert_eq!(l.read(fh, 0, 100).unwrap(), b"a");
 		l.release(fh);
-		// A name of a file replaced by a rename.
 		l.link(a, up.clone(), "c", Area::Cache, None).unwrap();
 		l.rename((&up, "b"), (&up, "c"), Area::Cache, false, false, None).unwrap();
 		assert_eq!(l.path(a).unwrap().0, "code/o/n/worktrees/w/target/a");
 		assert_eq!(l.path(b).unwrap().0, "code/o/n/worktrees/w/target/c");
-		// Two names of one file swapped: both stay.
 		l.link(a, up.clone(), "d", Area::Cache, None).unwrap();
 		l.rename((&up, "a"), (&up, "d"), Area::Cache, false, false, None).unwrap();
 		assert!(l.disk(Area::Cache, "code/o/n/worktrees/w/target/a").exists());
@@ -2822,7 +2987,6 @@ mod tests {
 		let victim = l.disk(Area::Cache, "code/o/n/worktrees/w/target/subdir").join("b");
 		let stop = AtomicBool::new(false);
 		std::thread::scope(|s| {
-			// `a`'s second name comes and goes, another file taking its place each time.
 			let other = s.spawn(|| {
 				while !stop.load(Ordering::SeqCst) {
 					l.link(a, sub.clone(), "b", Area::Cache, None).unwrap();
@@ -2856,7 +3020,6 @@ mod tests {
 		let sub = Up::Local(l.mkdir(up.clone(), "subdir", Area::Cache, 0o755, None).unwrap().ino.0);
 		let stop = AtomicBool::new(false);
 		std::thread::scope(|s| {
-			// `a`'s second name comes and goes, another link taking its place each time.
 			let other = s.spawn(|| {
 				while !stop.load(Ordering::SeqCst) {
 					l.link(a, sub.clone(), "b", Area::Cache, None).unwrap();
@@ -2892,7 +3055,6 @@ mod tests {
 			});
 			std::thread::sleep(Duration::from_millis(200));
 			assert!(!waiting.is_finished());
-			// Let go of and taken again at once, as by a thread that changes names in a loop: the one waiting goes first.
 			drop(held);
 			let names = l.names();
 			order.lock().unwrap().push("again");
@@ -2913,7 +3075,6 @@ mod tests {
 		let modules = l.mkdir(Up::Mount("code/o/n/worktrees/w".to_string()), "node_modules", Area::Cache, 0o755, None).unwrap();
 		l.link(a, Up::Local(modules.ino.0), "b", Area::Cache, None).unwrap();
 		assert_eq!(l.path(a), Some(("code/o/n/worktrees/w/node_modules/b".to_string(), Area::Cache)));
-		// Git came to track node_modules: the move has b in the folder, and takes it and its folder off the disk.
 		let modules = l.disk(Area::Cache, "code/o/n/worktrees/w/node_modules");
 		l.moved_out(&modules.join("b")).unwrap();
 		l.moved_out(&modules).unwrap();
@@ -2930,7 +3091,6 @@ mod tests {
 		let up = Up::Mount("code/o/n/worktrees/w/target".to_string());
 		let (attr, fh) = l.create(up.clone(), "a", Area::Cache, 0o644, libc::O_WRONLY, None).unwrap();
 		let (a, disk) = (attr.ino.0, l.disk(Area::Cache, "code/o/n/worktrees/w/target/a"));
-		// Open for writing: the move waits for its writer.
 		assert_eq!(l.seal(&disk).map(|(_, ino)| ino), Err(libc::EBUSY));
 		assert_eq!(l.write(fh, 0, b"ab").unwrap(), 2);
 		l.release(fh);
@@ -2938,8 +3098,6 @@ mod tests {
 		assert_eq!(ino, a);
 		std::thread::scope(|s| {
 			let sealed = Sealed(&l, ino);
-			// An open for writing, a truncate, a create, an unlink or a rename waits until the move is done with the
-			// file; a read does not.
 			let opened = s.spawn(|| l.open_file(a, libc::O_WRONLY).map(drop));
 			let truncated = s.spawn(|| l.setattr(a, None, None, Some(0), (None, None)).map(drop));
 			let made = s.spawn(|| l.create(up.clone(), "a", Area::Cache, 0o644, libc::O_WRONLY, None).map(drop));
@@ -2954,7 +3112,6 @@ mod tests {
 			let mut read = Vec::new();
 			file.read_to_end(&mut read).unwrap();
 			assert_eq!(read, b"ab");
-			// In the folder now: the name and the inode they asked by are stale, to be looked up again.
 			l.moved_file_out(&disk, ino).unwrap();
 			drop(sealed);
 			for waited in [opened, truncated, made, removed, renamed] {
@@ -2962,7 +3119,6 @@ mod tests {
 			}
 		});
 		assert!(!disk.exists() && !l.disk(Area::Cache, "code/o/n/worktrees/w/target/z").exists());
-		// A move that did not finish: the change goes on, with the file on the disk still.
 		let (attr, fh) = l.create(up.clone(), "b", Area::Cache, 0o644, libc::O_WRONLY, None).unwrap();
 		l.release(fh);
 		let disk = l.disk(Area::Cache, "code/o/n/worktrees/w/target/b");
@@ -2977,7 +3133,6 @@ mod tests {
 			assert_eq!(l.seal(&disk).map(|(_, ino)| ino), Err(libc::EBUSY));
 			l.release(fh);
 		});
-		// A rename over it waits for the move, which takes only its own file off the disk.
 		let (_, ino) = l.seal(&disk).unwrap();
 		let (_, fh) = l.create(up.clone(), "c", Area::Cache, 0o644, libc::O_WRONLY, None).unwrap();
 		l.write(fh, 0, b"c").unwrap();
@@ -2992,7 +3147,6 @@ mod tests {
 			over.join().unwrap().unwrap();
 		});
 		assert_eq!(fs::read(&disk).unwrap(), b"c");
-		// A file that took its name meanwhile behind the mount's back stays on the disk, for the move to be made again.
 		let (_, ino) = l.seal(&disk).unwrap();
 		fs::write(disk.with_file_name("d"), "d").unwrap();
 		fs::rename(disk.with_file_name("d"), &disk).unwrap();
@@ -3008,7 +3162,6 @@ mod tests {
 		let up = Up::Mount("code/o/n/worktrees/w/node_modules".to_string());
 		let (attr, fh) = l.create(up.clone(), "a", Area::Cache, 0o644, libc::O_WRONLY, None).unwrap();
 		let a = attr.ino.0;
-		// Open for writing: the seal waits for the mount to let go of it, and is not made if it does not in time.
 		let started = Instant::now();
 		assert_eq!(l.seal_name(&up, "a", Area::Cache, Duration::from_millis(200)).map(|s| s.1), Err(libc::EBUSY));
 		assert!(started.elapsed() >= Duration::from_millis(200));
@@ -3021,7 +3174,6 @@ mod tests {
 			let disk = l.disk(Area::Cache, "code/o/n/worktrees/w/node_modules/a");
 			assert_eq!(sealing.join().unwrap(), Ok((a, disk)));
 		});
-		// Sealed by another move: not sealed again, at once.
 		let started = Instant::now();
 		assert_eq!(l.seal_name(&up, "a", Area::Cache, Duration::from_secs(10)).map(|s| s.1), Err(libc::EBUSY));
 		assert!(started.elapsed() < Duration::from_secs(5));
@@ -3037,31 +3189,26 @@ mod tests {
 		let up = Up::Mount("code/o/n/worktrees/w".to_string());
 		let disk = |name: &str| l.disk(Area::Cache, &format!("code/o/n/worktrees/w/{name}"));
 		let ino = |name: &str| l.entry(up.clone(), name, Area::Cache).map(|a| a.ino.0);
-		// Onto a new name: a file of its own, executable as asked; undone, the name is free again.
 		l.place(&up, "a.log", Area::Cache, b"new", true, false, None).unwrap().keep();
 		assert_eq!(fs::read(disk("a.log")).unwrap(), b"new");
 		assert_eq!(fs::metadata(disk("a.log")).unwrap().permissions().mode() & 0o777, 0o755);
 		l.place(&up, "c.log", Area::Cache, b"new", false, false, None).unwrap().undo();
 		assert_eq!(ino("c.log"), Err(libc::ENOENT));
-		// Over a file unless told not to (EEXIST), and never over a folder (EISDIR).
 		let (old, fh) = l.create(up.clone(), "b.log", Area::Cache, 0o644, libc::O_WRONLY, None).unwrap();
 		l.write(fh, 0, b"old").unwrap();
 		l.release(fh);
 		l.mkdir(up.clone(), "d", Area::Cache, 0o755, None).unwrap();
 		assert_eq!(l.place(&up, "b.log", Area::Cache, b"x", false, true, None).map(drop), Err(libc::EEXIST));
 		assert_eq!(l.place(&up, "d", Area::Cache, b"x", false, false, None).map(drop), Err(libc::EISDIR));
-		// Undone: the file it replaced is back, by its name and inode.
 		let placed = l.place(&up, "b.log", Area::Cache, b"newer", false, false, None).unwrap();
 		assert_eq!(fs::read(disk("b.log")).unwrap(), b"newer");
 		assert_ne!(ino("b.log"), Ok(old.ino.0));
 		placed.undo();
 		assert_eq!(fs::read(disk("b.log")).unwrap(), b"old");
 		assert_eq!(ino("b.log"), Ok(old.ino.0));
-		// Kept: the new file has the name.
 		l.place(&up, "b.log", Area::Cache, b"newer", false, false, None).unwrap().keep();
 		assert_eq!(fs::read(disk("b.log")).unwrap(), b"newer");
 		assert_ne!(ino("b.log"), Ok(old.ino.0));
-		// A name a cache move has sealed is waited for: gone into the folder since, it is stale.
 		let (e, fh) = l.create(up.clone(), "e.log", Area::Cache, 0o644, libc::O_WRONLY, None).unwrap();
 		l.release(fh);
 		let (_, sealed, at) = l.seal_name(&up, "e.log", Area::Cache, Duration::ZERO).unwrap();
@@ -3076,7 +3223,6 @@ mod tests {
 			assert_eq!(placing.join().unwrap(), Err(libc::ESTALE));
 		});
 		assert!(!disk("e.log").exists());
-		// The files kept aside and the temporary ones of the refused places are all taken off the disk.
 		let gone = || fs::read_dir(&l.gone.dir).unwrap().count() == 0;
 		let started = Instant::now();
 		while !gone() && started.elapsed() < Duration::from_secs(5) {
@@ -3113,7 +3259,6 @@ mod tests {
 			l.release(fh);
 			attr.ino.0
 		};
-		// The folder's root, and a folder below it.
 		let store = made(Up::Mount(String::new()), ".pnpm-store");
 		assert_eq!(l.path(store), Some((".pnpm-store".to_string(), Area::Cache)));
 		assert!(dir.join("caches/t/.pnpm-store").is_dir());
@@ -3123,33 +3268,27 @@ mod tests {
 		assert!(l.is_top("a/b", "node_modules") && !l.is_top("a", "b") && !l.is_top("a/b", "x.js"));
 		assert!(l.tops("a/b") && !l.tops("a") && l.has_caches("a") && !l.has_caches("c"));
 		assert_eq!(l.mirrors("a"), ["b"]);
-		// A move of a name takes the cache folders of that name in and below a folder, not a file of that name.
 		let moving = |path: &str, name: &str| l.moving_below(path, &[name.to_string()]);
 		file(Up::Mount("e".to_string()), "dist");
 		assert!(moving("a", "node_modules") && moving("a/b", "node_modules") && !moving("a", "dist") && !moving("e", "dist"));
-		// The node renamed a to c, in place of an empty c whose folder below had caches.
 		made(Up::Mount("c/old".to_string()), "dist");
 		l.renamed("a", "c");
 		assert!(!l.has_caches("a") && !l.is_top("c/old", "dist") && l.mirrors("c") == ["b"]);
 		assert_eq!(l.path(x), Some(("c/b/node_modules/x.js".to_string(), Area::Cache)));
 		assert!(l.getattr(x, None).is_ok());
-		// The node took a folder git came to track in place of the cache: what was in it is that folder's caches now.
 		let built = made(Up::Mount("c/b".to_string()), "dist");
 		let y = file(Up::Local(built), "y.js");
 		assert_eq!(l.convert("c/b", "dist", true).unwrap(), true);
 		assert!(!l.is_top("c/b", "dist") && l.is_top("c/b/dist", "y.js"));
 		assert_eq!(l.name(y), Some((Up::Mount("c/b/dist".to_string()), "y.js".to_string(), Area::Cache)));
 		assert!(l.whole("c/b/dist") && l.moving_below("c", &[]) && !l.moving_below("e", &[]));
-		// One whose folder has caches of its own stays as it is.
 		let again = made(Up::Mount("c/b".to_string()), "dist");
 		assert_eq!(l.convert("c/b", "dist", true).unwrap(), false);
 		assert!(l.is_top("c/b", "dist") && l.is_top("c/b/dist", "y.js"));
-		// A folder git tracks paths in: the rest of it stays the caches of the node's folder, not all moving.
 		let tracked = made(Up::Mount("e".to_string()), "logs");
 		let kept = file(Up::Local(tracked), "keep.log");
 		assert_eq!(l.convert("e", "logs", false).unwrap(), true);
 		assert!(l.is_top("e/logs", "keep.log") && !l.whole("e/logs") && !l.moving_below("e", &[]));
-		// Again, where that folder has caches already: what is in it joins them, but for a name they have.
 		let more = made(Up::Mount("e".to_string()), "logs");
 		let (twin, new) = (file(Up::Local(more), "keep.log"), file(Up::Local(more), "new.log"));
 		assert_eq!(l.convert("e", "logs", false).unwrap(), true);
@@ -3157,12 +3296,10 @@ mod tests {
 		assert_eq!(l.name(new), Some((Up::Mount("e/logs".to_string()), "new.log".to_string(), Area::Cache)));
 		assert!(l.name(kept).is_some() && l.name(twin).is_none() && l.name(more).is_none());
 		assert!(!l.whole("e/logs") && !dir.join("caches/d/e/t/logs").exists());
-		// The node's entry wins (rule 1), and a folder gone takes the caches in and below it.
 		l.gone_top("c/b", "dist");
 		assert!(!l.is_top("c/b", "dist") && l.name(again).is_none() && l.getattr(again, None) == Err(libc::ESTALE));
 		l.drop_mirror("c");
 		assert!(!l.has_caches("c") && l.name(x).is_none() && l.name(modules).is_none() && l.name(y).is_none());
-		// Moved into a repository's git folder, where no cache is shown, they go too.
 		let z = file(Up::Mount("d".to_string()), "out");
 		l.renamed("d", "code/o/n/repo.git/d");
 		assert!(!l.has_caches("d") && !l.has_caches("code/o/n/repo.git/d") && l.name(z).is_none());
@@ -3187,9 +3324,7 @@ mod tests {
 		let base = std::env::temp_dir().join(format!("qorpera-local-shared-{}", std::process::id()));
 		let shared = base.join("cache");
 		fs::DirBuilder::new().recursive(true).mode(0o700).create(&shared).unwrap();
-		// The caches a program kept in its local folder before go once it has a cache folder.
 		fs::create_dir_all(base.join("a/caches/t/node_modules")).unwrap();
-		// What programs that stopped left to take off: one from before the programs' own folders, and one's own.
 		fs::create_dir_all(shared.join("gone/1-0/x")).unwrap();
 		fs::create_dir_all(shared.join("gone/p-1-1-0/y")).unwrap();
 		let a = Local::open(&base.join("a"), Some(&shared), "v1", (0, 0), None).unwrap();
@@ -3197,7 +3332,6 @@ mod tests {
 		a.mkdir(Up::Mount("p".to_string()), "node_modules", Area::Cache, 0o755, None).unwrap();
 		assert!(shared.join("caches/d/p/t/node_modules").is_dir());
 		assert!(a.gone(Area::Cache).starts_with(&shared) && a.gone(Area::Git).starts_with(base.join("a")));
-		// A second program, for another view, sees the first one's caches, and leaves its own folder in gone/ be.
 		let b = Local::open(&base.join("b"), Some(&shared), "v2", (0, 0), None).unwrap();
 		let tops = |l: &Local| l.entries_of("p", Area::Cache).into_iter().map(|e| e.2).collect::<Vec<_>>();
 		assert_eq!(tops(&b), ["node_modules"]);
@@ -3208,16 +3342,12 @@ mod tests {
 			std::thread::sleep(Duration::from_millis(20));
 		}
 		assert!(!left());
-		// What one takes off goes through its own folder, on the caches' disk.
 		b.gone_top("p", "node_modules");
 		assert!(tops(&a).is_empty() && a.gone(Area::Cache).is_dir());
-		// Started again, a program finds the caches it made.
 		a.mkdir(Up::Mount("p".to_string()), "dist", Area::Cache, 0o755, None).unwrap();
 		drop(a);
 		let again = Local::open(&base.join("a"), Some(&shared), "v1", (0, 0), None).unwrap();
 		assert_eq!(tops(&again), ["dist"]);
-		// The cache folder is one its starter made, only this account's, a short path, and neither it nor the local folder
-		// is inside the other.
 		let open = |root: &str, caches: &str| Local::open(&base.join(root), Some(&base.join(caches)), "v1", (0, 0), None);
 		let unusable = |r: io::Result<Local>| r.err().is_some_and(|e| e.to_string().starts_with(UNUSABLE));
 		assert!(unusable(open("c", "missing")) && !base.join("missing").exists());
@@ -3231,7 +3361,6 @@ mod tests {
 		fs::DirBuilder::new().mode(0o700).create(&long).unwrap();
 		assert!(unusable(Local::open(&base.join("e"), Some(&long), "v1", (0, 0), None)));
 		assert!(unusable(Local::open(&base.join("e"), Some(Path::new("cache")), "v1", (0, 0), None)));
-		// Given its local folder, a program keeps its caches there.
 		let same = open("f", "f").unwrap();
 		same.mkdir(Up::Mount(String::new()), ".pnpm-store", Area::Cache, 0o755, None).unwrap();
 		assert!(base.join("f/caches/t/.pnpm-store").is_dir());
@@ -3239,7 +3368,6 @@ mod tests {
 		fs::remove_dir_all(&base).unwrap();
 	}
 
-	/// Two programs, for the views v1 and v2, given one cache folder; and the folder they share.
 	fn sharing(tag: &str) -> (Local, Local, PathBuf) {
 		let base = std::env::temp_dir().join(format!("qorpera-local-{tag}-{}", std::process::id()));
 		let shared = base.join("cache");
@@ -3253,19 +3381,15 @@ mod tests {
 	fn no_program_takes_off_caches_another_shares_for_a_folder_its_own_view_has_not() {
 		let (a, b, base) = sharing("shared-keep");
 		assert!(a.shared() && b.shared());
-		// v2 made a folder p it has not published, with caches in it: v1's view has no p.
 		b.mkdir(Up::Mount("p/q".to_string()), "node_modules", Area::Cache, 0o755, None).unwrap();
 		a.drop_mirror("p");
 		assert!(a.has_caches("p") && a.is_top("p/q", "node_modules"));
-		// Nor a rename of a folder v1 has no caches in onto p: p's are v2's.
 		assert!(!a.renamed("r", "p"));
 		assert!(b.is_top("p/q", "node_modules"));
-		// One that has, moves them, as a program on its own does; the same rename by the other program finds none.
 		a.mkdir(Up::Mount("s".to_string()), "dist", Area::Cache, 0o755, None).unwrap();
 		assert!(a.renamed("s", "t"));
 		assert!(b.is_top("t", "dist") && !b.has_caches("s"));
 		assert!(!b.renamed("s", "t"));
-		// Not sharing them, a program takes off the caches of a folder gone from its view (`drop_mirror`).
 		let (alone, dir) = local("shared-alone", "v1");
 		alone.mkdir(Up::Mount("p".to_string()), "node_modules", Area::Cache, 0o755, None).unwrap();
 		assert!(!alone.shared());
@@ -3280,7 +3404,6 @@ mod tests {
 	fn a_folders_caches_another_program_moved_while_this_one_waited_are_not_moved_again() {
 		let (a, b, base) = sharing("shared-renaming");
 		a.mkdir(Up::Mount("s".to_string()), "dist", Area::Cache, 0o755, None).unwrap();
-		// v2's program is moving caches: v1's rename of the same folder waits, and then finds them moved.
 		let held = File::open(a.mirror("")).unwrap();
 		crate::viewfile::flock(&held, libc::LOCK_EX).unwrap();
 		std::thread::scope(|s| {
@@ -3303,12 +3426,10 @@ mod tests {
 		let modules = b.mkdir(up.clone(), "node_modules", Area::Cache, 0o755, None).unwrap().ino.0;
 		let (attr, fh) = b.create(Up::Local(modules), "x.js", Area::Cache, 0o644, libc::O_WRONLY, None).unwrap();
 		let any = |_: &Record, there: bool| there;
-		// Held by the other program's handle, then idle in it.
 		assert_eq!(a.remove_old("p", "node_modules", any).unwrap(), Removal::Nothing);
 		b.release(fh);
 		assert_eq!(a.remove_old("p", "node_modules", any).unwrap(), Removal::Nothing);
 		assert!(a.is_top("p", "node_modules"));
-		// Held again once let go of, its last use is written if old.
 		b.let_go_idle_tops(Duration::ZERO);
 		let record = a.record("p", "node_modules");
 		let old = std::time::SystemTime::now() - 2 * records::TOUCH_AFTER;
@@ -3317,7 +3438,6 @@ mod tests {
 		assert!(records::read_path(&record).unwrap().used > old);
 		b.release(fh);
 		b.let_go_idle_tops(Duration::ZERO);
-		// A removal that has the record: a hold waits for it.
 		let removing = File::open(&record).unwrap();
 		crate::viewfile::flock(&removing, libc::LOCK_EX).unwrap();
 		std::thread::scope(|s| {
@@ -3327,12 +3447,10 @@ mod tests {
 			drop(removing);
 			b.let_go_top(held.join().unwrap().unwrap().expect("a held top entry"));
 		});
-		// Let go of, it goes.
 		b.let_go_idle_tops(Duration::ZERO);
 		let Removal::Cache(gone) = a.remove_old("p", "node_modules", any).unwrap() else { panic!("a removed cache") };
 		assert!(!a.is_top("p", "node_modules") && !record.exists());
 		fs::remove_dir_all(gone).unwrap();
-		// A new cache whose name's record a removal has: its record is written in its place once the removal is done.
 		let dist = a.record("p", "dist");
 		records::write(&records::open(&dist).unwrap(), Kind::Name, a.view()).unwrap();
 		let removing = File::open(&dist).unwrap();
@@ -3362,8 +3480,6 @@ mod tests {
 		a.release(fh);
 		a.mkdir(up.clone(), "dist", Area::Cache, 0o755, None).unwrap();
 		a.let_go_idle_tops(Duration::ZERO);
-		// v2's removal of dist has its record, not yet the names (paused by the hook): v1's rename of node_modules onto
-		// dist waits until dist is gone, and the removal takes the old dist, not node_modules.
 		let any = |_: &Record, there: bool| there;
 		let (got_there, go_on) = pause_at(&b, "removing");
 		let gone = std::thread::scope(|s| {
@@ -3395,7 +3511,6 @@ mod tests {
 		let (_, fh) = b.create(Up::Local(modules), "x.js", Area::Cache, 0o644, libc::O_WRONLY, None).unwrap();
 		b.rename((&up, "node_modules"), (&up, "dist"), Area::Cache, false, true, None).unwrap();
 		b.let_go_idle_tops(Duration::ZERO);
-		// The open file's tree is dist now, held by the record that went with it; each says what its name's did.
 		let any = |_: &Record, there: bool| there;
 		assert_eq!(a.remove_old("p", "dist", any).unwrap(), Removal::Nothing);
 		assert_eq!(records::read_path(&a.record("p", "dist")).unwrap().kind, Kind::Kept);
@@ -3414,13 +3529,10 @@ mod tests {
 		let (a, b, base) = sharing("shared-made");
 		let up = Up::Mount("p".to_string());
 		let recorded = |name: &str| records::read_path(&a.record("p", name)).map(|r| (r.kind, r.view));
-		// v2 made dist, a kept file, since v1's mount found none there: v1's mkdir fails, and leaves dist's record.
 		let (_, fh) = b.create(up.clone(), "dist", Area::Cache, 0o644, libc::O_WRONLY, Some(Kind::Kept)).unwrap();
 		assert_eq!(a.mkdir(up.clone(), "dist", Area::Cache, 0o755, Some(Kind::Name)).map(drop), Err(libc::EEXIST));
 		assert_eq!(recorded("dist"), Some((Kind::Kept, Some(b.view().to_string()))));
 		b.release(fh);
-		// v1's mkdir of out has written its record, and not yet made out (paused by the hook): v2's create of out waits,
-		// and then finds the folder v1 made there.
 		let (got_there, go_on) = pause_at(&a, "record_new");
 		std::thread::scope(|s| {
 			let go_on = go_on;
@@ -3450,11 +3562,9 @@ mod tests {
 		let modules = a.mkdir(up.clone(), "node_modules", Area::Cache, 0o755, Some(Kind::Name)).unwrap().ino.0;
 		let (attr, fh) = a.create(Up::Local(modules), "x.js", Area::Cache, 0o644, libc::O_WRONLY, None).unwrap();
 		a.release(fh);
-		// v1's mount found v2's dist there (`target`, so with no kind); v2 removed it since, and its record is still there.
 		b.mkdir(up.clone(), "dist", Area::Cache, 0o755, Some(Kind::Name)).unwrap();
 		assert!(a.is_top("p", "dist"));
 		b.rmdir(&up, "dist", Area::Cache).unwrap();
-		// Each make there by that answer is stale: the kernel asks again, and the mount judges the new entry by the rules.
 		let stale = [
 			a.create(up.clone(), "dist", Area::Cache, 0o644, libc::O_WRONLY, None).map(|(_, fh)| a.release(fh)),
 			a.mkdir(up.clone(), "dist", Area::Cache, 0o755, None).map(drop),
@@ -3466,7 +3576,6 @@ mod tests {
 		assert_eq!(stale, [Err(libc::ESTALE); 6]);
 		assert!(!a.is_top("p", "dist") && a.is_top("p", "node_modules"));
 		assert_eq!(recorded("dist"), Some((Kind::Name, Some(b.view().to_string()))));
-		// Judged again, as a kept file: so its record says.
 		let (_, fh) = a.create(up.clone(), "dist", Area::Cache, 0o644, libc::O_WRONLY, Some(Kind::Kept)).unwrap();
 		a.release(fh);
 		assert_eq!(recorded("dist"), Some((Kind::Kept, Some(a.view().to_string()))));
@@ -3496,18 +3605,15 @@ mod tests {
 		let (a, b, base) = sharing("shared-moves");
 		let worktree = "code/o/n/worktrees/w";
 		assert!(a.no_moves(worktree).unwrap().is_some());
-		// v1 has caches there to move into the folder: no removal takes the worktree's, its own neither.
 		a.cache.lock().unwrap().track(worktree);
 		a.hold_moves();
 		for program in [&a, &b] {
 			assert_eq!(program.no_moves(worktree).map(drop).map_err(|e| e.kind()), Err(io::ErrorKind::WouldBlock));
 		}
-		// Moved: let go of.
 		let generation = a.cache.lock().unwrap().generation(worktree);
 		a.cache.lock().unwrap().moved(worktree, crate::cache::TRACKED, generation);
 		a.hold_moves();
 		assert!(b.no_moves(worktree).unwrap().is_some());
-		// Not sharing its caches, a program has its own list only.
 		let (alone, dir) = local("moves-alone", "v1");
 		assert!(alone.no_moves(worktree).unwrap().is_none());
 		drop((a, b, alone));
@@ -3515,8 +3621,6 @@ mod tests {
 		fs::remove_dir_all(&dir).unwrap();
 	}
 
-	/// Has `local` stop at the point `at` of its next change there (`Local::pause`): what says it got there, and what
-	/// lets it go on once sent to or dropped.
 	fn pause_at(local: &Local, at: &'static str) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
 		let ((there, got_there), (go_on, going_on)) = (mpsc::channel(), mpsc::channel());
 		let paused = move || {
@@ -3531,7 +3635,6 @@ mod tests {
 	fn a_refresh_of_the_moves_locks_from_before_a_move_was_asked_for_keeps_the_lock_taken_for_it() {
 		let (a, b, base) = sharing("shared-moves-refresh");
 		let worktree = "code/o/n/worktrees/w";
-		// v1 reads its worktrees with moves (none), and a move there is asked for, and its lock taken, before it goes on.
 		let (got_there, go_on) = pause_at(&a, "hold_moves");
 		std::thread::scope(|s| {
 			let go_on = go_on;
@@ -3560,8 +3663,6 @@ mod tests {
 		a.release(fh);
 		a.mkdir(up.clone(), "dist", Area::Cache, 0o755, None).unwrap();
 		a.let_go_idle_tops(Duration::ZERO);
-		// v2 opens x.js in `top` once v1's `rename` has moved the trees, before their records: it waits for the records,
-		// and holds the one that came with x.js's tree.
 		let opened_between = |top: &str, rename: &(dyn Fn() + Sync)| {
 			let (got_there, go_on) = pause_at(&a, "records_renamed");
 			std::thread::scope(|s| {
@@ -3587,7 +3688,6 @@ mod tests {
 		assert_eq!(a.remove_old("p", "dist", any).unwrap(), Removal::Nothing);
 		b.release(fh);
 		b.let_go_idle_tops(Duration::ZERO);
-		// So with a rename to a new name.
 		let fh = opened_between("out", &|| {
 			a.rename((&up, "dist"), (&up, "out"), Area::Cache, false, false, None).unwrap();
 		});
@@ -3603,7 +3703,6 @@ mod tests {
 		let (l, dir) = local("seal-woken", "v1");
 		let up = Up::Mount("code/o/n/worktrees/w/node_modules".to_string());
 		let (attr, fh) = l.create(up.clone(), "a", Area::Cache, 0o644, libc::O_WRONLY, None).unwrap();
-		// The release stops once it has woken the seal waiting for it, before it lets go of the cache's hold.
 		let (got_there, go_on) = pause_at(&l, "released");
 		std::thread::scope(|s| {
 			let go_on = go_on;
@@ -3629,7 +3728,6 @@ mod tests {
 			b.write(fh, 0, bytes.as_bytes()).unwrap();
 			b.release(fh);
 		}
-		// v1's move has x: v2's rename of y over it waits, so the move takes x off the disk, not y.
 		let (_, ino) = a.seal(&disk("x")).unwrap();
 		std::thread::scope(|s| {
 			let sealed = Sealed(&a, ino);
@@ -3641,7 +3739,6 @@ mod tests {
 			over.join().unwrap().unwrap();
 		});
 		assert_eq!(fs::read(disk("x")).unwrap(), b"peer");
-		// A removal or a rename of a file it has waits too, and finds it in the folder (stale).
 		let (_, u) = a.seal(&disk("u")).unwrap();
 		let (_, v) = a.seal(&disk("v")).unwrap();
 		std::thread::scope(|s| {
@@ -3667,7 +3764,6 @@ mod tests {
 		let (a, b, base) = sharing("shared-seal");
 		let up = Up::Mount("code/o/n/worktrees/w/target".to_string());
 		let disk = |name: &str| a.disk(Area::Cache, &format!("code/o/n/worktrees/w/target/{name}"));
-		// v2's program has it open for writing: v1's move is not made, at once.
 		let (attr, fh) = b.create(up.clone(), "a", Area::Cache, 0o644, libc::O_WRONLY, None).unwrap();
 		let ino = attr.ino.0;
 		assert_eq!(a.seal(&disk("a")).map(|(_, ino)| ino), Err(libc::EBUSY));
@@ -3676,8 +3772,6 @@ mod tests {
 		assert!(started.elapsed() < Duration::from_secs(5));
 		assert_eq!(b.write(fh, 0, b"ab").unwrap(), 2);
 		b.release(fh);
-		// Let go of: sealed. v2's changes to its bytes wait for the move, a read does not; a truncate truncates nothing
-		// meanwhile.
 		let (mut file, sealed) = a.seal(&disk("a")).unwrap();
 		assert_eq!(sealed, ino);
 		std::thread::scope(|s| {
@@ -3694,7 +3788,6 @@ mod tests {
 			let mut read = Vec::new();
 			file.read_to_end(&mut read).unwrap();
 			assert_eq!(read, b"ab");
-			// In the folder now: stale for v2 too, to be looked up again.
 			a.moved_file_out(&disk("a"), ino).unwrap();
 			drop(sealed);
 			for waited in [opened, emptied, truncated, made] {
@@ -3702,7 +3795,6 @@ mod tests {
 			}
 		});
 		assert!(!disk("a").exists());
-		// A move that did not finish: v2's change goes on, with the file as it was, and holds the next move off.
 		let (attr, fh) = b.create(up.clone(), "b", Area::Cache, 0o644, libc::O_WRONLY, None).unwrap();
 		assert_eq!(b.write(fh, 0, b"xy").unwrap(), 2);
 		b.release(fh);
@@ -3720,7 +3812,6 @@ mod tests {
 			b.release(fh);
 		});
 		let (_, sealed) = a.seal(&disk("b")).unwrap();
-		// Sealed by one program: not by the other.
 		assert_eq!(b.seal(&disk("b")).map(|(_, ino)| ino), Err(libc::EBUSY));
 		a.unseal(sealed);
 		let (_, sealed) = b.seal(&disk("b")).unwrap();
@@ -3737,13 +3828,9 @@ mod tests {
 		let (attr, fh) = b.create(up.clone(), "a", Area::Cache, 0o644, libc::O_WRONLY, None).unwrap();
 		b.release(fh);
 		std::thread::scope(|s| {
-			// In here, so a check that fails lets the open go on (`Parked`), and the test fail.
 			let mut parked = park("open", &disk);
 			let opened = s.spawn(|| b.open_file(attr.ino.0, libc::O_WRONLY));
 			assert!(parked.stopped(Duration::from_secs(10)));
-			// v1's move waits for the names v2's open holds: it never seals the file, or takes it off the disk, before
-			// the open locks it; then the file is open for writing, and is not sealed.
-			// A seal made too early goes with its handle, before the open goes on (`sealed` drops first).
 			let sealed = s.spawn(|| a.seal(&disk).map(|(_, ino)| Sealed(&a, ino)));
 			std::thread::sleep(Duration::from_millis(300));
 			assert!(!sealed.is_finished());
@@ -3766,7 +3853,6 @@ mod tests {
 		let (_, fh) = a.create(Up::Local(d), "x", Area::Cache, 0o644, libc::O_WRONLY, None).unwrap();
 		a.write(fh, 0, b"keep").unwrap();
 		a.release(fh);
-		// v2 renames d and puts a link to a folder outside the caches in its place, which v1's names do not know.
 		let outside = base.join("outside");
 		fs::create_dir(&outside).unwrap();
 		fs::write(outside.join("x"), "host bytes").unwrap();
@@ -3777,14 +3863,13 @@ mod tests {
 		assert_eq!(made("new", libc::O_WRONLY), Err(libc::ESTALE));
 		assert_eq!(a.mkdir(Up::Local(d), "f", Area::Cache, 0o755, None).map(drop), Err(libc::ESTALE));
 		assert_eq!(a.entry(Up::Local(d), "x", Area::Cache).map(drop), Err(libc::ESTALE));
-		assert_eq!(a.children(d).map(drop), Err(libc::ESTALE));
+		assert_eq!(a.children_plus(d).map(drop), Err(libc::ESTALE));
 		assert_eq!(fs::read(outside.join("x")).unwrap(), b"host bytes");
 		assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
-		// Another folder in its place: not the one v1's names name.
 		fs::remove_file(a.disk(Area::Cache, "c/d")).unwrap();
 		b.mkdir(up.clone(), "d", Area::Cache, 0o755, None).unwrap();
 		assert_eq!(made("new", libc::O_WRONLY), Err(libc::ESTALE));
-		assert_eq!(a.children(d).map(drop), Err(libc::ESTALE));
+		assert_eq!(a.children_plus(d).map(drop), Err(libc::ESTALE));
 		assert_eq!(fs::read_dir(a.disk(Area::Cache, "c/d")).unwrap().count(), 0);
 		assert_eq!(fs::read(a.disk(Area::Cache, "c/e").join("x")).unwrap(), b"keep");
 		drop((a, b));
@@ -3798,17 +3883,13 @@ mod tests {
 		let d = a.mkdir(up.clone(), "d", Area::Cache, 0o755, None).unwrap().ino.0;
 		let made = |name: &str| a.create(Up::Local(d), name, Area::Cache, 0o644, libc::O_WRONLY, None).map(|(_, fh)| a.release(fh));
 		made("x").unwrap();
-		// Reached once, so held open: the next use finds it there.
 		assert!(a.reached.lock().unwrap().contains_key(&d));
 		made("y").unwrap();
-		// v2 renames d, which v1's names do not know: v1 walks to it again and finds none.
 		b.rename((&up, "d"), (&up, "e"), Area::Cache, false, false, None).unwrap();
 		assert_eq!(made("z"), Err(libc::ESTALE));
 		assert_eq!(a.entry(Up::Local(d), "x", Area::Cache).map(drop), Err(libc::ESTALE));
-		// Back where v1's names say: found there again.
 		b.rename((&up, "e"), (&up, "d"), Area::Cache, false, false, None).unwrap();
 		made("z").unwrap();
-		// A link to a folder outside the caches in its place: never followed.
 		let outside = base.join("outside");
 		fs::create_dir(&outside).unwrap();
 		b.rename((&up, "d"), (&up, "e"), Area::Cache, false, false, None).unwrap();
@@ -3816,7 +3897,6 @@ mod tests {
 		assert_eq!(made("w"), Err(libc::ESTALE));
 		assert_eq!(a.entry(Up::Local(d), "x", Area::Cache).map(drop), Err(libc::ESTALE));
 		assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
-		// Another folder in its place: not the one v1's names name.
 		fs::remove_file(a.disk(Area::Cache, "c/d")).unwrap();
 		b.mkdir(up.clone(), "d", Area::Cache, 0o755, None).unwrap();
 		assert_eq!(made("w"), Err(libc::ESTALE));
@@ -3837,11 +3917,9 @@ mod tests {
 		b.write(fh, 0, b"peer").unwrap();
 		b.release(fh);
 		std::thread::scope(|s| {
-			// v2's rename of y over x found no x, and stops before it renames.
 			let (mut renaming, mut removing) = (park("rename", &disk("x")), park("remove", &disk("x")));
 			let over = s.spawn(|| b.rename((&up, "y"), (&up, "x"), Area::Cache, false, false, None).map(drop));
 			assert!(renaming.stopped(Duration::from_secs(10)));
-			// v1 makes x, writes it, and its move seals it and takes it off the disk: not before v2's rename is done.
 			let mine = s.spawn(|| {
 				let (_, fh) = a.create(up.clone(), "x", Area::Cache, 0o644, libc::O_WRONLY | libc::O_EXCL, None)?;
 				a.write(fh, 0, b"mine")?;
@@ -3871,7 +3949,6 @@ mod tests {
 		let (_, fh) = b.create(up.clone(), "x", Area::Cache, 0o644, libc::O_WRONLY, None).unwrap();
 		b.write(fh, 0, b"peer").unwrap();
 		b.release(fh);
-		// v2's move has x: v1's file put in its place waits, and finds it in the folder after (stale).
 		let (_, ino) = b.seal(&disk("x")).unwrap();
 		std::thread::scope(|s| {
 			let sealed = Sealed(&b, ino);
@@ -3884,7 +3961,6 @@ mod tests {
 			assert_eq!(placed.join().unwrap(), Err(libc::ESTALE));
 		});
 		assert!(!disk("x").exists());
-		// A file put in place that v2's move has: its undo waits, and leaves it to the move.
 		let placed = a.place(&up, "z", Area::Cache, b"new", false, false, None).unwrap();
 		let (_, ino) = b.seal(&disk("z")).unwrap();
 		std::thread::scope(|s| {
@@ -3912,15 +3988,12 @@ mod tests {
 		b.write(y, 0, b"peer").unwrap();
 		b.release(y);
 		b.rename((&up, "y"), (&up, "x"), Area::Cache, false, false, None).unwrap();
-		// v1's ftruncate: its own file, not v2's.
 		assert_eq!(a.setattr(x.ino.0, Some(fh), None, Some(0), (None, None)).map(|attr| attr.size), Ok(0));
 		assert_eq!(fs::read(disk("x")).unwrap(), b"peer");
-		// Without a handle (an fchmod): stale, and v2's file keeps its mode.
 		assert_eq!(a.setattr(x.ino.0, None, Some(0o600), None, (None, None)).map(drop), Err(libc::ESTALE));
 		assert_eq!(a.getattr(x.ino.0, None).map(drop), Err(libc::ESTALE));
 		assert_eq!(a.getattr(x.ino.0, Some(fh)).map(|attr| attr.size), Ok(0));
 		assert_eq!(fs::metadata(disk("x")).unwrap().mode() & 0o777, 0o644);
-		// A link renamed over it: what it names is never changed.
 		let victim = base.join("victim");
 		fs::write(&victim, "v").unwrap();
 		fs::set_permissions(&victim, fs::Permissions::from_mode(0o644)).unwrap();
@@ -3934,12 +4007,10 @@ mod tests {
 		assert_eq!(a.setattr(z.ino.0, None, None, None, (epoch, epoch)).map(drop), Err(libc::ESTALE));
 		assert_eq!(a.readlink(z.ino.0), Err(libc::ESTALE));
 		a.setattr(z.ino.0, Some(zfh), None, Some(0), (None, None)).unwrap();
-		// Nor by a create at a name a link took meanwhile.
 		let made = a.create(up.clone(), "z", Area::Cache, 0o644, libc::O_WRONLY | libc::O_TRUNC, None);
 		assert_eq!(made.map(drop), Err(libc::ELOOP));
 		let meta = fs::metadata(&victim).unwrap();
 		assert_eq!((fs::read(&victim).unwrap(), meta.mode() & 0o777, meta.modified().unwrap()), (b"v".to_vec(), 0o644, mtime));
-		// A link's own times change, never what it names; it has no mode of its own.
 		let s = b.symlink(up.clone(), "t", Area::Cache, &victim, None).unwrap();
 		let before = Some(UNIX_EPOCH - Duration::from_millis(1_500));
 		let set = b.setattr(s.ino.0, None, None, None, (before, before)).unwrap();
@@ -3949,7 +4020,6 @@ mod tests {
 		assert_eq!(b.setattr(s.ino.0, None, Some(0o600), None, (None, None)).map(drop), Err(libc::EOPNOTSUPP));
 		assert_eq!(b.readlink(s.ino.0), Ok(victim.as_os_str().as_bytes().to_vec()));
 		assert_eq!(fs::metadata(&victim).unwrap().modified().unwrap(), mtime);
-		// Its own file, by name: each change made.
 		let (w, wfh) = b.create(up.clone(), "w", Area::Cache, 0o644, libc::O_WRONLY, None).unwrap();
 		b.write(wfh, 0, b"abc").unwrap();
 		b.release(wfh);
@@ -3971,12 +4041,9 @@ mod tests {
 		b.symlink(up.clone(), "y", Area::Cache, Path::new("new"), None).unwrap();
 		let disk = a.disk(Area::Cache, "code/o/n/worktrees/w/target/x");
 		std::thread::scope(|s| {
-			// In here, so a check that fails lets the read go on (`Parked`), and the test fail.
 			let mut parked = park("link", &disk);
 			let read = s.spawn(|| a.read_link(&disk));
 			assert!(parked.stopped(Duration::from_secs(10)));
-			// v2 exchanges x and y between v1's read of x's inode and of its target: v1 has the target of the link whose
-			// inode it has, which is the link the move takes off the disk only while it is at x (`moved_file_out`).
 			b.rename((&up, "x"), (&up, "y"), Area::Cache, false, true, None).unwrap();
 			parked.go();
 			assert_eq!(read.join().unwrap().map(|(target, ino, _)| (target, ino)), Ok((PathBuf::from("old"), x.ino.0)));
@@ -3994,9 +4061,6 @@ mod tests {
 		let disk = a.disk(Area::Cache, "code/o/n/worktrees/w/target/x");
 		let (target, ino, link) = a.read_link(&disk).unwrap();
 		assert_eq!(target, PathBuf::from("old"));
-		// While v1's move publishes `old`, v2 removes x and makes it again, over and over. The link v1 holds open is still
-		// the one it read, off the disk but not freed, so no other file has its inode: none of v2's links, which the move
-		// takes none of off the disk.
 		for _ in 0..20 {
 			b.unlink(&up, "x", Area::Cache).unwrap();
 			let held = link.metadata().unwrap();
@@ -4063,5 +4127,97 @@ mod tests {
 		cyclic.insert(100, vec![(Up::Local(200), "a".into(), Area::Cache)]);
 		cyclic.insert(200, vec![(Up::Local(100), "b".into(), Area::Cache)]);
 		assert_eq!(chain(&cyclic, 100), None);
+	}
+
+	#[test]
+	fn forget_inode_prunes_leaf_and_cascades_deferred_parent_while_keeping_open_handles() {
+		let (l, dir) = local("forget-prune", "v1");
+		let up = Up::Mount("code/o/n/worktrees/w".to_string());
+		let top = l.mkdir(up.clone(), "node_modules", Area::Cache, 0o755, None).unwrap();
+		let sub = l.mkdir(Up::Local(top.ino.0), "pkg", Area::Cache, 0o755, None).unwrap();
+		let (file, fh) = l.create(Up::Local(sub.ino.0), "index.js", Area::Cache, 0o644, libc::O_RDWR, None).unwrap();
+
+		l.forget_inode(file.ino.0);
+		assert!(l.name(file.ino.0).is_some());
+
+		l.forget_inode(sub.ino.0);
+		assert!(l.name(sub.ino.0).is_some());
+
+		l.release(fh);
+		l.forget_inode(file.ino.0);
+		assert!(l.name(file.ino.0).is_none());
+		assert!(l.name(sub.ino.0).is_none());
+		assert!(l.name(top.ino.0).is_some());
+
+		l.forget_inode(top.ino.0);
+		assert!(l.name(top.ino.0).is_none());
+		fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn ignore_cache_enforces_fixed_capacity_lru() {
+		let mut cache = IgnoreCache::new(4);
+		for i in 0..4usize {
+			cache.insert(format!("dir/{i}/.gitignore"), (format!("v{i}"), None));
+		}
+		assert_eq!(cache.len(), 4);
+		assert_eq!(cache.get_version("dir/0/.gitignore", "v0"), Some(None));
+		cache.insert("dir/4/.gitignore".to_string(), ("v4".to_string(), None));
+		assert_eq!(cache.len(), 4);
+		assert_eq!(cache.get_version("dir/0/.gitignore", "v0"), Some(None));
+		assert_eq!(cache.get_version("dir/1/.gitignore", "v1"), None);
+		assert_eq!(cache.get_version("dir/4/.gitignore", "v4"), Some(None));
+	}
+
+	#[test]
+	fn cache_dirs_track_active_rooms_and_short_circuit_non_cached_dirs() {
+		let (l, dir) = local("cache-dirs", "v1");
+		let wt = "code/o/n/worktrees/w";
+		assert!(!l.may_have_cache_room(wt));
+		assert!(!l.may_have_cache_room("src/components"));
+		assert!(!l.may_have_cache_mirror("code/o/n"));
+
+		l.mkdir(Up::Mount(wt.to_string()), "node_modules", Area::Cache, 0o755, Some(Kind::Name)).unwrap();
+		assert!(l.may_have_cache_room(wt));
+		assert!(l.may_have_cache_mirror("code/o/n/worktrees"));
+		assert!(l.may_have_cache_mirror(""));
+		assert!(!l.may_have_cache_room("src/components"));
+
+		assert!(l.renamed(wt, "code/o/n/worktrees/w2"));
+		assert!(!l.may_have_cache_room(wt));
+		assert!(l.may_have_cache_room("code/o/n/worktrees/w2"));
+
+		l.drop_mirror("code/o/n/worktrees/w2");
+		assert!(!l.may_have_cache_room("code/o/n/worktrees/w2"));
+		fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn shared_readers_run_concurrently_under_rwlock_names() {
+		let (l, dir) = local("rwlock-read", "v1");
+		let up = Up::Mount("code/o/n/worktrees/w".to_string());
+		let top = l.mkdir(up, "node_modules", Area::Cache, 0o755, None).unwrap();
+		let (file, fh) = l.create(Up::Local(top.ino.0), "a.js", Area::Cache, 0o644, libc::O_RDWR, None).unwrap();
+		l.release(fh);
+
+		let hold1 = l.names_shared();
+		let entered = Arc::new(AtomicBool::new(false));
+		let entered2 = entered.clone();
+		std::thread::scope(|s| {
+			let t = s.spawn(|| {
+				let hold2 = l.names_shared();
+				entered2.store(true, Ordering::SeqCst);
+				drop(hold2);
+				assert!(l.getattr(file.ino.0, None).is_ok());
+			});
+			let start = Instant::now();
+			while !entered.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(2) {
+				std::thread::sleep(Duration::from_millis(1));
+			}
+			assert!(entered.load(Ordering::SeqCst));
+			drop(hold1);
+			t.join().unwrap();
+		});
+		fs::remove_dir_all(&dir).unwrap();
 	}
 }

@@ -46,16 +46,13 @@ export class LazyComputerPanels implements ComputerPanelsLike {
 
 	#initIfReady(): void {
 		if (this.#inner || this.#disposed || this.#signal?.aborted || !preloadedComputerPanels) return;
+		const options: ComputerPanelOptions = { ...this.#options, byItself: this.byItself };
 		if (typeof this.#computer === "function") {
 			if (!preloadedWebCompanyComputer) return;
-			this.#inner = new preloadedComputerPanels(
-				this.#computer(preloadedWebCompanyComputer),
-				this.#signal,
-				this.#options,
-			);
+			this.#inner = new preloadedComputerPanels(this.#computer(preloadedWebCompanyComputer), this.#signal, options);
 			return;
 		}
-		this.#inner = new preloadedComputerPanels(this.#computer, this.#signal, this.#options);
+		this.#inner = new preloadedComputerPanels(this.#computer, this.#signal, options);
 	}
 
 	isLoaded(): boolean {
@@ -86,8 +83,15 @@ export class LazyComputerPanels implements ComputerPanelsLike {
 		return this.#loading;
 	}
 
-	releaseAgent(agentId: string): Promise<boolean> {
-		return this.#inner ? this.#inner.releaseAgent(agentId) : Promise.resolve(true);
+	async releaseAgent(agentId: string): Promise<boolean> {
+		if (this.#disposed || this.#signal?.aborted) return false;
+		try {
+			await this.ensureLoaded();
+		} catch {
+			return false;
+		}
+		if (this.#disposed || this.#signal?.aborted || !this.#inner) return false;
+		return this.#inner.releaseAgent(agentId);
 	}
 
 	busy(): boolean {

@@ -16,6 +16,21 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     bool::from(a.ct_eq(b))
 }
 
+pub struct ExtractedClientIp<'a> {
+    pub raw: Cow<'a, str>,
+    pub bucket: Cow<'a, str>,
+}
+
+pub fn is_trusted_peer(peer_ip: IpAddr, trusted_proxies: &[IpAddr]) -> bool {
+    let canonical = match peer_ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(peer_ip, IpAddr::V4),
+        IpAddr::V4(_) => peer_ip,
+    };
+    canonical.is_loopback()
+        || trusted_proxies.contains(&canonical)
+        || trusted_proxies.contains(&peer_ip)
+}
+
 pub fn extract_client_ip(headers: &HeaderMap, peer_ip: IpAddr, trusted_proxies: &[IpAddr]) -> String {
     extract_client_ip_cow(headers, peer_ip, trusted_proxies).into_owned()
 }
@@ -25,33 +40,63 @@ pub fn extract_client_ip_cow<'a>(
     peer_ip: IpAddr,
     trusted_proxies: &[IpAddr],
 ) -> Cow<'a, str> {
-    let trusted = peer_ip.is_loopback() || trusted_proxies.contains(&peer_ip);
-    if trusted {
+    extract_client_ip_parts(headers, peer_ip, trusted_proxies).bucket
+}
+
+pub fn extract_client_ip_parts<'a>(
+    headers: &'a HeaderMap,
+    peer_ip: IpAddr,
+    trusted_proxies: &[IpAddr],
+) -> ExtractedClientIp<'a> {
+    if is_trusted_peer(peer_ip, trusted_proxies) {
         if let Some(val) = headers.get(CLIENT_IP_HEADER).and_then(|v| v.to_str().ok()) {
             let trimmed = val.trim();
             if let Ok(parsed) = trimmed.parse::<IpAddr>() {
-                if matches!(parsed, IpAddr::V4(_)) {
-                    return Cow::Borrowed(trimmed);
-                }
-                return Cow::Owned(normalize_ip_bucket(parsed));
+                return client_ip_from_parsed(Some(trimmed), parsed);
             }
         }
     }
     if peer_ip == IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) {
-        return Cow::Borrowed("127.0.0.1");
+        return ExtractedClientIp {
+            raw: Cow::Borrowed("127.0.0.1"),
+            bucket: Cow::Borrowed("127.0.0.1"),
+        };
     }
-    Cow::Owned(normalize_ip_bucket(peer_ip))
+    client_ip_from_parsed(None, peer_ip)
 }
 
-fn normalize_ip_bucket(ip: IpAddr) -> String {
+fn client_ip_from_parsed<'a>(borrowed: Option<&'a str>, ip: IpAddr) -> ExtractedClientIp<'a> {
     match ip {
-        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V4(v4) => {
+            if let Some(s) = borrowed {
+                ExtractedClientIp {
+                    raw: Cow::Borrowed(s),
+                    bucket: Cow::Borrowed(s),
+                }
+            } else {
+                let owned = v4.to_string();
+                ExtractedClientIp {
+                    raw: Cow::Owned(owned.clone()),
+                    bucket: Cow::Owned(owned),
+                }
+            }
+        }
         IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
-                v4.to_string()
+                let owned = v4.to_string();
+                ExtractedClientIp {
+                    raw: Cow::Owned(owned.clone()),
+                    bucket: Cow::Owned(owned),
+                }
             } else {
                 let segs = v6.segments();
-                format!("{:x}:{:x}:{:x}:{:x}::/64", segs[0], segs[1], segs[2], segs[3])
+                ExtractedClientIp {
+                    raw: Cow::Owned(v6.to_string()),
+                    bucket: Cow::Owned(format!(
+                        "{:x}:{:x}:{:x}:{:x}::/64",
+                        segs[0], segs[1], segs[2], segs[3]
+                    )),
+                }
             }
         }
     }
@@ -698,6 +743,21 @@ mod tests {
             extract_client_ip(&HeaderMap::new(), IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 2, 3, 4, 5, 6)), &[]),
             "2001:db8:1:2::/64"
         );
+
+        let v6_peer = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 2, 3, 4, 5, 6));
+        let direct = extract_client_ip_parts(&HeaderMap::new(), v6_peer, &[]);
+        assert_eq!(direct.raw.as_ref(), "2001:db8:1:2:3:4:5:6");
+        assert_eq!(direct.bucket.as_ref(), "2001:db8:1:2::/64");
+
+        let mut h_v6 = HeaderMap::new();
+        h_v6.insert(CLIENT_IP_HEADER, "2001:db8:1:2:3:4:5:6".parse().unwrap());
+        let trusted_proxy = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+        let forwarded = extract_client_ip_parts(&h_v6, trusted_proxy, &[trusted_proxy]);
+        assert_eq!(forwarded.raw.as_ref(), "2001:db8:1:2:3:4:5:6");
+        assert_eq!(forwarded.bucket.as_ref(), "2001:db8:1:2::/64");
+        assert!(is_trusted_peer(trusted_proxy, &[trusted_proxy]));
+        assert!(is_trusted_peer(IpAddr::V6(Ipv4Addr::new(10, 0, 0, 2).to_ipv6_mapped()), &[trusted_proxy]));
+        assert!(!is_trusted_peer(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)), &[trusted_proxy]));
     }
 
     #[test]

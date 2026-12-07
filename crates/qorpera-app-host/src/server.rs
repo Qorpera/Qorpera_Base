@@ -19,6 +19,66 @@ const MAX_CONTROL_BODY_BYTES: usize = 1024 * 1024;
 const MAX_CONNS: usize = 256;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+
+fn accept_error_backoff(err: &std::io::Error) -> Option<Duration> {
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::BrokenPipe
+    ) {
+        None
+    } else {
+        Some(ACCEPT_ERROR_BACKOFF)
+    }
+}
+
+async fn accept_with_backoff(
+    listener: &TcpListener,
+    shutdown: &mut Option<tokio::sync::watch::Receiver<bool>>,
+) -> Option<tokio::net::TcpStream> {
+    loop {
+        let accepted = if let Some(rx) = shutdown.as_mut() {
+            if *rx.borrow() {
+                return None;
+            }
+            tokio::select! {
+                biased;
+                changed = rx.changed() => {
+                    if changed.is_err() || *rx.borrow() {
+                        return None;
+                    }
+                    continue;
+                }
+                res = listener.accept() => res,
+            }
+        } else {
+            listener.accept().await
+        };
+        match accepted {
+            Ok((stream, _peer)) => return Some(stream),
+            Err(err) => {
+                if let Some(delay) = accept_error_backoff(&err) {
+                    if let Some(rx) = shutdown.as_mut() {
+                        tokio::select! {
+                            biased;
+                            changed = rx.changed() => {
+                                if changed.is_err() || *rx.borrow() {
+                                    return None;
+                                }
+                            }
+                            _ = tokio::time::sleep(delay) => {}
+                        }
+                    } else {
+                        tokio::time::sleep(delay).await;
+                    }
+                }
+            }
+        }
+    }
+}
 
 fn full_body(bytes: impl Into<Bytes>) -> BoxBody {
     Full::new(bytes.into())
@@ -73,32 +133,7 @@ impl AppHostServer {
     ) -> tokio::task::JoinHandle<()> {
         let sem = Arc::new(Semaphore::new(MAX_CONNS));
         tokio::spawn(async move {
-            loop {
-                let stream = if let Some(rx) = shutdown.as_mut() {
-                    if *rx.borrow() {
-                        break;
-                    }
-                    tokio::select! {
-                        biased;
-                        changed = rx.changed() => {
-                            if changed.is_err() || *rx.borrow() {
-                                break;
-                            }
-                            continue;
-                        }
-                        accepted = self.listener.accept() => {
-                            match accepted {
-                                Ok((stream, _peer)) => stream,
-                                Err(_) => continue,
-                            }
-                        }
-                    }
-                } else {
-                    match self.listener.accept().await {
-                        Ok((stream, _peer)) => stream,
-                        Err(_) => continue,
-                    }
-                };
+            while let Some(stream) = accept_with_backoff(&self.listener, &mut shutdown).await {
                 let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
                     drop(stream);
                     continue;
@@ -352,4 +387,27 @@ async fn handle_request(
     }
 
     json_res(StatusCode::NOT_FOUND, serde_json::json!({ "error": "not_found" }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accept_error_backoff_retries_per_conn_immediately_and_backs_off_resource_errors() {
+        for kind in [
+            std::io::ErrorKind::ConnectionReset,
+            std::io::ErrorKind::ConnectionAborted,
+            std::io::ErrorKind::BrokenPipe,
+            std::io::ErrorKind::ConnectionRefused,
+        ] {
+            let err = std::io::Error::new(kind, "transient");
+            assert_eq!(accept_error_backoff(&err), None);
+        }
+        #[cfg(unix)]
+        for errno in [libc::EMFILE, libc::ENFILE, libc::ENOMEM] {
+            let err = std::io::Error::from_raw_os_error(errno);
+            assert_eq!(accept_error_backoff(&err), Some(ACCEPT_ERROR_BACKOFF));
+        }
+    }
 }

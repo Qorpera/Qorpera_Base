@@ -82,7 +82,6 @@ impl WsLimiter {
     }
 
     pub fn try_acquire(&self, deployment_id: &str, client_ip: &str) -> Option<WsPermit> {
-        // WHY: Enforce per-deployment and per-IP caps atop the global semaphore so one tenant or client cannot starve others.
         let global_permit = Arc::clone(&self.global).try_acquire_owned().ok()?;
         let mut guard = self.counts.lock().ok()?;
         let dep_cur = guard.by_deployment.get(deployment_id).copied().unwrap_or(0);
@@ -156,9 +155,39 @@ pub fn full_body(bytes: impl Into<Bytes>) -> BoxBody {
         .boxed()
 }
 
-#[derive(Debug, Clone)]
+pub enum RetryableProxyRequest {
+    EmptyHttp {
+        method: http::Method,
+        uri: Uri,
+        headers: HeaderMap,
+    },
+    WebSocket {
+        method: http::Method,
+        uri: Uri,
+        headers: HeaderMap,
+        client_upgrade: hyper::upgrade::OnUpgrade,
+    },
+}
+
+impl std::fmt::Debug for RetryableProxyRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RetryableProxyRequest::EmptyHttp { method, uri, .. } => {
+                write!(f, "EmptyHttp({method} {uri})")
+            }
+            RetryableProxyRequest::WebSocket { method, uri, .. } => {
+                write!(f, "WebSocket({method} {uri})")
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
 pub enum ProxyError {
-    ConnectFailed(String),
+    ConnectFailed {
+        reason: String,
+        retry: Option<Box<RetryableProxyRequest>>,
+    },
     UpstreamFailed(String),
     Overloaded,
 }
@@ -166,7 +195,7 @@ pub enum ProxyError {
 impl std::fmt::Display for ProxyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ProxyError::ConnectFailed(e) => write!(f, "connect_failed: {e}"),
+            ProxyError::ConnectFailed { reason, .. } => write!(f, "connect_failed: {reason}"),
             ProxyError::UpstreamFailed(e) => write!(f, "upstream_failed: {e}"),
             ProxyError::Overloaded => write!(f, "ws_overloaded"),
         }
@@ -198,35 +227,72 @@ impl PooledProxyClient {
     }
 }
 
-fn classify_client_error(err: hyper_util::client::legacy::Error) -> ProxyError {
-    if err.is_connect() {
-        return ProxyError::ConnectFailed(err.to_string());
+fn is_io_connect_error(io: &std::io::Error) -> bool {
+    matches!(
+        io.kind(),
+        std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionRefused
+    )
+}
+
+fn is_hyper_connect_error(err: &hyper::Error) -> bool {
+    if err.is_closed() || err.is_incomplete_message() || err.is_canceled() {
+        return true;
     }
-    let mut cur: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(&err);
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(err);
+    for _ in 0..6 {
+        let Some(src) = cur else {
+            break;
+        };
+        if let Some(io) = src.downcast_ref::<std::io::Error>() {
+            if is_io_connect_error(io) {
+                return true;
+            }
+        }
+        cur = src.source();
+    }
+    false
+}
+
+fn is_client_connect_error(err: &hyper_util::client::legacy::Error) -> bool {
+    if err.is_connect() {
+        return true;
+    }
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(err);
     for _ in 0..6 {
         let Some(src) = cur else {
             break;
         };
         if let Some(he) = src.downcast_ref::<hyper::Error>() {
             if he.is_closed() || he.is_incomplete_message() || he.is_canceled() {
-                return ProxyError::ConnectFailed(err.to_string());
+                return true;
             }
         }
         if let Some(io) = src.downcast_ref::<std::io::Error>() {
-            if matches!(
-                io.kind(),
-                std::io::ErrorKind::ConnectionReset
-                    | std::io::ErrorKind::BrokenPipe
-                    | std::io::ErrorKind::UnexpectedEof
-                    | std::io::ErrorKind::ConnectionAborted
-                    | std::io::ErrorKind::ConnectionRefused
-            ) {
-                return ProxyError::ConnectFailed(err.to_string());
+            if is_io_connect_error(io) {
+                return true;
             }
         }
         cur = src.source();
     }
-    ProxyError::UpstreamFailed(err.to_string())
+    false
+}
+
+fn classify_client_error(
+    err: hyper_util::client::legacy::Error,
+    retry: Option<RetryableProxyRequest>,
+) -> ProxyError {
+    if is_client_connect_error(&err) {
+        ProxyError::ConnectFailed {
+            reason: err.to_string(),
+            retry: retry.map(Box::new),
+        }
+    } else {
+        ProxyError::UpstreamFailed(err.to_string())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -340,13 +406,13 @@ impl ActivityTracker {
     }
 }
 
-struct WakeFlightGuard<'a> {
-    map: &'a Mutex<HashMap<String, broadcast::Sender<Result<String, String>>>>,
+struct WakeFlightGuard {
+    map: Arc<Mutex<HashMap<String, broadcast::Sender<Result<String, String>>>>>,
     key: String,
     finished: bool,
 }
 
-impl<'a> WakeFlightGuard<'a> {
+impl WakeFlightGuard {
     fn complete(mut self, outcome: Result<String, String>) -> Result<String, String> {
         self.finished = true;
         if let Ok(mut map) = self.map.lock() {
@@ -358,7 +424,7 @@ impl<'a> WakeFlightGuard<'a> {
     }
 }
 
-impl Drop for WakeFlightGuard<'_> {
+impl Drop for WakeFlightGuard {
     fn drop(&mut self) {
         if !self.finished {
             if let Ok(mut map) = self.map.lock() {
@@ -375,7 +441,7 @@ pub struct WakeCoordinator {
     control_token: String,
     wake_timeout: Duration,
     pool: PooledProxyClient,
-    in_flight: Mutex<HashMap<String, broadcast::Sender<Result<String, String>>>>,
+    in_flight: Arc<Mutex<HashMap<String, broadcast::Sender<Result<String, String>>>>>,
 }
 
 impl WakeCoordinator {
@@ -399,7 +465,7 @@ impl WakeCoordinator {
             control_token,
             wake_timeout,
             pool,
-            in_flight: Mutex::new(HashMap::new()),
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -408,37 +474,44 @@ impl WakeCoordinator {
             return Err("app_host_not_configured".to_string());
         };
         let key = req.deployment_id.clone();
-        let existing_rx = {
+        let (mut rx, is_leader) = {
             let mut map = self.in_flight.lock().map_err(|_| "lock_poisoned".to_string())?;
             if let Some(tx) = map.get(&key) {
-                Some(tx.subscribe())
+                (tx.subscribe(), false)
             } else {
                 let (tx, _) = broadcast::channel(16);
+                let rx = tx.subscribe();
                 map.insert(key.clone(), tx);
-                None
+                (rx, true)
             }
         };
 
-        if let Some(mut rx) = existing_rx {
-            return match tokio::time::timeout(self.wake_timeout, rx.recv()).await {
-                Ok(Ok(result)) => result,
-                Ok(Err(_)) => Err("wake_channel_closed".to_string()),
-                Err(_) => Err("wake_timeout".to_string()),
-            };
+        if is_leader {
+            let in_flight = Arc::clone(&self.in_flight);
+            let pool = self.pool.clone();
+            let control_token = self.control_token.clone();
+            let wake_timeout = self.wake_timeout;
+            tokio::spawn(async move {
+                let guard = WakeFlightGuard {
+                    map: in_flight,
+                    key,
+                    finished: false,
+                };
+                let outcome = tokio::time::timeout(
+                    wake_timeout,
+                    send_wake_http(&pool, &base_url, &control_token, &req),
+                )
+                .await
+                .unwrap_or_else(|_| Err("wake_timeout".to_string()));
+                let _ = guard.complete(outcome);
+            });
         }
 
-        let guard = WakeFlightGuard {
-            map: &self.in_flight,
-            key,
-            finished: false,
-        };
-        let outcome = tokio::time::timeout(
-            self.wake_timeout,
-            send_wake_http(&self.pool, &base_url, &self.control_token, &req),
-        )
-        .await
-        .unwrap_or_else(|_| Err("wake_timeout".to_string()));
-        guard.complete(outcome)
+        match tokio::time::timeout(self.wake_timeout, rx.recv()).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err("wake_channel_closed".to_string()),
+            Err(_) => Err("wake_timeout".to_string()),
+        }
     }
 }
 
@@ -479,7 +552,7 @@ async fn send_wake_http(
                 return Ok(parsed.upstream_addr);
             }
             Err(err) => {
-                if attempt == 0 && matches!(classify_client_error(err), ProxyError::ConnectFailed(_)) {
+                if attempt == 0 && is_client_connect_error(&err) {
                     continue;
                 }
                 return Err("app_host_request_failed".to_string());
@@ -508,9 +581,94 @@ pub fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
 pub async fn proxy_http_or_ws(
     pool: &PooledProxyClient,
     upstream_addr: &str,
-    req: Request<Incoming>,
+    mut req: Request<Incoming>,
     forwarded_host: &str,
     client_ip: &str,
+    ws_rate_bucket: &str,
+    is_private: bool,
+    frame_ancestors: Option<&HeaderValue>,
+    ws_limiter: &Arc<WsLimiter>,
+    activity: &Arc<ActivityTracker>,
+    deployment_id: &str,
+    ws_heartbeat: Duration,
+    ws_idle_timeout: Duration,
+    capture_retry: bool,
+) -> Result<Response<BoxBody>, ProxyError> {
+    if is_websocket_upgrade(req.headers()) {
+        let client_upgrade = hyper::upgrade::on(&mut req);
+        let (parts, body) = req.into_parts();
+        return proxy_websocket_parts(
+            upstream_addr,
+            parts.method,
+            parts.uri,
+            parts.headers,
+            body.map_err(|e| Box::new(e) as BoxBodyError).boxed(),
+            client_upgrade,
+            forwarded_host,
+            client_ip,
+            ws_rate_bucket,
+            is_private,
+            frame_ancestors,
+            ws_limiter,
+            activity,
+            deployment_id,
+            ws_heartbeat,
+            ws_idle_timeout,
+            capture_retry,
+        )
+        .await;
+    }
+
+    let (parts, body) = req.into_parts();
+    let uri: Uri = {
+        let path_and_query = parts
+            .uri
+            .path_and_query()
+            .map(|pq| pq.as_str())
+            .unwrap_or("/");
+        format!("http://{upstream_addr}{path_and_query}")
+            .parse()
+            .map_err(|e| ProxyError::UpstreamFailed(format!("invalid_upstream_uri: {e}")))?
+    };
+
+    let mut out_builder = Request::builder().method(parts.method.clone()).uri(uri);
+    if let Some(headers) = out_builder.headers_mut() {
+        copy_request_headers(&parts.headers, headers, forwarded_host, client_ip, false);
+    }
+    let upstream_req = out_builder
+        .body(body.map_err(|e| Box::new(e) as BoxBodyError).boxed())
+        .map_err(|e| ProxyError::UpstreamFailed(format!("build_upstream_request_failed: {e}")))?;
+
+    let upstream_res = match tokio::time::timeout(PROXY_RESPONSE_TIMEOUT, pool.client.request(upstream_req)).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(err)) => {
+            let retry = if capture_retry
+                && matches!(parts.method, http::Method::GET | http::Method::HEAD | http::Method::OPTIONS)
+            {
+                Some(RetryableProxyRequest::EmptyHttp {
+                    method: parts.method,
+                    uri: parts.uri,
+                    headers: parts.headers,
+                })
+            } else {
+                None
+            };
+            return Err(classify_client_error(err, retry));
+        }
+        Err(_) => return Err(ProxyError::UpstreamFailed("upstream_response_timeout".to_string())),
+    };
+
+    build_proxied_response(upstream_res, is_private, frame_ancestors)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn proxy_retry_request(
+    pool: &PooledProxyClient,
+    upstream_addr: &str,
+    retry: RetryableProxyRequest,
+    forwarded_host: &str,
+    client_ip: &str,
+    ws_rate_bucket: &str,
     is_private: bool,
     frame_ancestors: Option<&HeaderValue>,
     ws_limiter: &Arc<WsLimiter>,
@@ -519,47 +677,50 @@ pub async fn proxy_http_or_ws(
     ws_heartbeat: Duration,
     ws_idle_timeout: Duration,
 ) -> Result<Response<BoxBody>, ProxyError> {
-    if is_websocket_upgrade(req.headers()) {
-        return proxy_websocket(
-            upstream_addr,
-            req,
-            forwarded_host,
-            client_ip,
-            is_private,
-            frame_ancestors,
-            ws_limiter,
-            activity,
-            deployment_id,
-            ws_heartbeat,
-            ws_idle_timeout,
-        )
-        .await;
+    match retry {
+        RetryableProxyRequest::EmptyHttp { method, uri, headers } => {
+            let path_and_query = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
+            proxy_empty_request(
+                pool,
+                upstream_addr,
+                method,
+                path_and_query,
+                &headers,
+                forwarded_host,
+                client_ip,
+                is_private,
+                frame_ancestors,
+            )
+            .await
+        }
+        RetryableProxyRequest::WebSocket {
+            method,
+            uri,
+            headers,
+            client_upgrade,
+        } => {
+            proxy_websocket_parts(
+                upstream_addr,
+                method,
+                uri,
+                headers,
+                full_body(Bytes::new()),
+                client_upgrade,
+                forwarded_host,
+                client_ip,
+                ws_rate_bucket,
+                is_private,
+                frame_ancestors,
+                ws_limiter,
+                activity,
+                deployment_id,
+                ws_heartbeat,
+                ws_idle_timeout,
+                false,
+            )
+            .await
+        }
     }
-
-    let path_and_query = req
-        .uri()
-        .path_and_query()
-        .map(|pq| pq.as_str())
-        .unwrap_or("/");
-    let uri: Uri = format!("http://{upstream_addr}{path_and_query}")
-        .parse()
-        .map_err(|e| ProxyError::UpstreamFailed(format!("invalid_upstream_uri: {e}")))?;
-
-    let (parts, body) = req.into_parts();
-    let mut out_builder = Request::builder().method(parts.method).uri(uri);
-    if let Some(headers) = out_builder.headers_mut() {
-        copy_request_headers(&parts.headers, headers, forwarded_host, client_ip, false);
-    }
-    let upstream_req = out_builder
-        .body(body.map_err(|e| Box::new(e) as BoxBodyError).boxed())
-        .map_err(|e| ProxyError::UpstreamFailed(format!("build_upstream_request_failed: {e}")))?;
-
-    let upstream_res = tokio::time::timeout(PROXY_RESPONSE_TIMEOUT, pool.client.request(upstream_req))
-        .await
-        .map_err(|_| ProxyError::UpstreamFailed("upstream_response_timeout".to_string()))?
-        .map_err(classify_client_error)?;
-
-    build_proxied_response(upstream_res, is_private, frame_ancestors)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -588,17 +749,22 @@ pub async fn proxy_empty_request(
     let upstream_res = tokio::time::timeout(PROXY_RESPONSE_TIMEOUT, pool.client.request(upstream_req))
         .await
         .map_err(|_| ProxyError::UpstreamFailed("upstream_response_timeout".to_string()))?
-        .map_err(classify_client_error)?;
+        .map_err(|err| classify_client_error(err, None))?;
 
     build_proxied_response(upstream_res, is_private, frame_ancestors)
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn proxy_websocket(
+async fn proxy_websocket_parts(
     upstream_addr: &str,
-    mut req: Request<Incoming>,
+    method: http::Method,
+    uri: Uri,
+    incoming_headers: HeaderMap,
+    body: BoxBody,
+    client_upgrade: hyper::upgrade::OnUpgrade,
     forwarded_host: &str,
     client_ip: &str,
+    ws_rate_bucket: &str,
     is_private: bool,
     frame_ancestors: Option<&HeaderValue>,
     ws_limiter: &Arc<WsLimiter>,
@@ -606,50 +772,115 @@ async fn proxy_websocket(
     deployment_id: &str,
     ws_heartbeat: Duration,
     ws_idle_timeout: Duration,
+    capture_retry: bool,
 ) -> Result<Response<BoxBody>, ProxyError> {
-    // WHY: Cap concurrent upgraded WebSockets globally, per deployment, and per client IP before dialing upstream.
     let ws_permit = ws_limiter
-        .try_acquire(deployment_id, client_ip)
+        .try_acquire(deployment_id, ws_rate_bucket)
         .ok_or(ProxyError::Overloaded)?;
-    let stream = tokio::time::timeout(PROXY_CONNECT_TIMEOUT, TcpStream::connect(upstream_addr))
-        .await
-        .map_err(|_| ProxyError::ConnectFailed("upstream_connect_timeout".to_string()))?
-        .map_err(|e| ProxyError::ConnectFailed(format!("upstream_connect_failed: {e}")))?;
+    let stream = match tokio::time::timeout(PROXY_CONNECT_TIMEOUT, TcpStream::connect(upstream_addr)).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(e)) => {
+            return Err(ProxyError::ConnectFailed {
+                reason: format!("upstream_connect_failed: {e}"),
+                retry: capture_retry.then(|| {
+                    Box::new(RetryableProxyRequest::WebSocket {
+                        method,
+                        uri,
+                        headers: incoming_headers,
+                        client_upgrade,
+                    })
+                }),
+            });
+        }
+        Err(_) => {
+            return Err(ProxyError::ConnectFailed {
+                reason: "upstream_connect_timeout".to_string(),
+                retry: capture_retry.then(|| {
+                    Box::new(RetryableProxyRequest::WebSocket {
+                        method,
+                        uri,
+                        headers: incoming_headers,
+                        client_upgrade,
+                    })
+                }),
+            });
+        }
+    };
     let _ = stream.set_nodelay(true);
     let io = TokioIo::new(stream);
-    let (mut sender, conn) = tokio::time::timeout(
+    let (mut sender, conn) = match tokio::time::timeout(
         WS_HANDSHAKE_TIMEOUT,
         hyper::client::conn::http1::handshake(io),
     )
     .await
-    .map_err(|_| ProxyError::ConnectFailed("upstream_handshake_timeout".to_string()))?
-    .map_err(|e| ProxyError::ConnectFailed(format!("upstream_handshake_failed: {e}")))?;
+    {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(e)) => {
+            return Err(ProxyError::ConnectFailed {
+                reason: format!("upstream_handshake_failed: {e}"),
+                retry: capture_retry.then(|| {
+                    Box::new(RetryableProxyRequest::WebSocket {
+                        method,
+                        uri,
+                        headers: incoming_headers,
+                        client_upgrade,
+                    })
+                }),
+            });
+        }
+        Err(_) => {
+            return Err(ProxyError::ConnectFailed {
+                reason: "upstream_handshake_timeout".to_string(),
+                retry: capture_retry.then(|| {
+                    Box::new(RetryableProxyRequest::WebSocket {
+                        method,
+                        uri,
+                        headers: incoming_headers,
+                        client_upgrade,
+                    })
+                }),
+            });
+        }
+    };
     tokio::spawn(async move {
         let _ = conn.with_upgrades().await;
     });
 
-    let path_and_query = req
-        .uri()
-        .path_and_query()
-        .map(|pq| pq.as_str().to_string())
-        .unwrap_or_else(|| "/".to_string());
-    let client_upgrade = hyper::upgrade::on(&mut req);
-    let method = req.method().clone();
-    let incoming_headers = req.headers().clone();
-
-    let mut out_builder = Request::builder().method(method).uri(path_and_query);
+    let mut out_builder = {
+        let path_and_query = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
+        Request::builder().method(method.clone()).uri(path_and_query)
+    };
     if let Some(headers) = out_builder.headers_mut() {
         copy_request_headers(&incoming_headers, headers, forwarded_host, client_ip, true);
     }
 
     let upstream_req = out_builder
-        .body(req.into_body())
+        .body(body)
         .map_err(|e| ProxyError::UpstreamFailed(format!("build_upstream_request_failed: {e}")))?;
 
-    let mut upstream_res = tokio::time::timeout(WS_HANDSHAKE_TIMEOUT, sender.send_request(upstream_req))
-        .await
-        .map_err(|_| ProxyError::UpstreamFailed("ws_handshake_timeout".to_string()))?
-        .map_err(|e| ProxyError::UpstreamFailed(format!("upstream_send_failed: {e}")))?;
+    let mut upstream_res =
+        match tokio::time::timeout(WS_HANDSHAKE_TIMEOUT, sender.send_request(upstream_req)).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(e)) if is_hyper_connect_error(&e) => {
+                return Err(ProxyError::ConnectFailed {
+                    reason: format!("upstream_send_failed: {e}"),
+                    retry: capture_retry.then(|| {
+                        Box::new(RetryableProxyRequest::WebSocket {
+                            method,
+                            uri,
+                            headers: incoming_headers,
+                            client_upgrade,
+                        })
+                    }),
+                });
+            }
+            Ok(Err(e)) => {
+                return Err(ProxyError::UpstreamFailed(format!("upstream_send_failed: {e}")));
+            }
+            Err(_) => {
+                return Err(ProxyError::UpstreamFailed("ws_handshake_timeout".to_string()));
+            }
+        };
 
     let status = upstream_res.status();
     let resp_headers = upstream_res.headers().clone();
@@ -754,7 +985,7 @@ fn copy_request_headers(
     );
 }
 
-fn rewrite_csp_frame_ancestors(upstream_csp: &str, frame_ancestors_header: &str) -> String {
+pub(crate) fn rewrite_csp_frame_ancestors(upstream_csp: &str, frame_ancestors_header: &str) -> String {
     let kept: Vec<&str> = upstream_csp
         .split(';')
         .map(str::trim)
@@ -770,6 +1001,33 @@ fn rewrite_csp_frame_ancestors(upstream_csp: &str, frame_ancestors_header: &str)
         frame_ancestors_header.to_string()
     } else {
         format!("{}; {frame_ancestors_header}", kept.join("; "))
+    }
+}
+
+pub(crate) fn apply_preview_framing_to_headers(
+    headers: &mut HeaderMap,
+    frame_ancestors: &HeaderValue,
+) {
+    let Ok(fa_str) = frame_ancestors.to_str() else {
+        return;
+    };
+    headers.remove("x-frame-options");
+    let rewritten: Vec<HeaderValue> = headers
+        .get_all("content-security-policy")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .filter_map(|raw| HeaderValue::from_str(&rewrite_csp_frame_ancestors(raw, fa_str)).ok())
+        .collect();
+    headers.remove("content-security-policy");
+    if rewritten.is_empty() {
+        headers.insert(
+            HeaderName::from_static("content-security-policy"),
+            frame_ancestors.clone(),
+        );
+    } else {
+        for hv in rewritten {
+            headers.append(HeaderName::from_static("content-security-policy"), hv);
+        }
     }
 }
 
@@ -949,5 +1207,101 @@ mod tests {
             empty_out.get("content-security-policy").unwrap().to_str().unwrap(),
             "frame-ancestors https://app.qorpera.com"
         );
+
+        let mut in_place = HeaderMap::new();
+        in_place.insert("x-frame-options", HeaderValue::from_static("SAMEORIGIN"));
+        in_place.insert(
+            "content-security-policy",
+            HeaderValue::from_static("default-src 'self'; frame-ancestors 'none'"),
+        );
+        apply_preview_framing_to_headers(&mut in_place, &allowed);
+        assert!(in_place.get("x-frame-options").is_none());
+        assert_eq!(
+            in_place.get("content-security-policy").unwrap().to_str().unwrap(),
+            "default-src 'self'; frame-ancestors https://app.qorpera.com"
+        );
+    }
+
+    #[test]
+    fn copy_request_headers_forwards_raw_ipv6_literal() {
+        let mut out = HeaderMap::new();
+        copy_request_headers(
+            &HeaderMap::new(),
+            &mut out,
+            "app.example.com",
+            "2001:db8:1:2:3:4:5:6",
+            false,
+        );
+        assert_eq!(out.get("x-forwarded-for").unwrap(), "2001:db8:1:2:3:4:5:6");
+        assert_eq!(out.get("x-real-ip").unwrap(), "2001:db8:1:2:3:4:5:6");
+    }
+
+    #[tokio::test]
+    async fn wake_coordinator_detaches_leader_so_dropping_first_caller_does_not_fail_waiter() {
+        use hyper::service::service_fn;
+        use std::sync::atomic::AtomicUsize;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let c = Arc::clone(&calls_ref);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |_req: Request<Incoming>| {
+                        let c2 = Arc::clone(&c);
+                        async move {
+                            c2.fetch_add(1, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(80)).await;
+                            Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from_static(
+                                        br#"{"upstream_addr":"127.0.0.1:43210"}"#,
+                                    )))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(io, svc)
+                        .await;
+                });
+            }
+        });
+
+        let coord = Arc::new(WakeCoordinator::new(
+            Some(format!("http://{addr}")),
+            "tok".to_string(),
+            Duration::from_secs(2),
+        ));
+        let make_req = || WakeRequest {
+            deployment_id: "dep-detach".to_string(),
+            site_id: "site-detach".to_string(),
+            oci_image_ref: None,
+            health_path: "/".to_string(),
+            idle_timeout_sec: 900,
+            memory_mb: 512,
+            vcpu_limit: 1.0,
+            env: HashMap::new(),
+        };
+
+        let c1 = Arc::clone(&coord);
+        let leader = tokio::spawn(async move { c1.wake(make_req()).await });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let c2 = Arc::clone(&coord);
+        let waiter = tokio::spawn(async move { c2.wake(make_req()).await });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        leader.abort();
+
+        let waiter_res = waiter.await.unwrap();
+        assert_eq!(waiter_res.as_deref(), Ok("127.0.0.1:43210"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        server.abort();
     }
 }

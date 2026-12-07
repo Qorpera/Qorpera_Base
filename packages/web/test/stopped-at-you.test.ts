@@ -83,7 +83,7 @@ describe("an agent stopped at the member", () => {
 		await f.company.refreshMentions();
 		await settle();
 		f.draw();
-		expect(f.work).toHaveBeenCalledWith(profileA.profileId);
+		expect(f.work).toHaveBeenCalledWith(profileA.profileId, expect.any(AbortSignal));
 		expect(f.company.agentState(staff.id)).toBe("decision");
 		const line = f.row().querySelector(".rail-row-copy small")!;
 		expect(line.textContent).toBe(`Stopped: ${question}`);

@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mountApplication } from "../src/app/application.ts";
 import { AuthController } from "../src/app/auth.ts";
 import { CompanyController } from "../src/app/company.ts";
+import { CompanyIdentityLogoCache } from "../src/app/company-identity-logo.ts";
 import {
 	CompanyWordmarkCache,
 	resolveCompanyWordmarks,
@@ -1181,5 +1182,29 @@ describe("sidepanel company selector wordmark", () => {
 		await store.refreshSurfaces();
 		await Promise.resolve();
 		expect(loadCloudFiles).toHaveBeenCalledTimes(1);
+	});
+
+	it("deduplicates identity/ readMany RPC across wordmark and identity logo caches", async () => {
+		const fake = folderFake();
+		fake.put("identity/wordmark.svg", LIGHT_SVG);
+		fake.put("identity/logo.svg", LIGHT_SVG);
+		const readManySpy = vi.spyOn(fake.folder, "readMany");
+		const wordmarks = new CompanyWordmarkCache("test-dedupe");
+		const identityLogos = new CompanyIdentityLogoCache("test-dedupe");
+		cleanup.push(() => {
+			wordmarks.dispose();
+			identityLogos.dispose();
+		});
+		wordmarks.setAccount(userA.id);
+		identityLogos.setAccount(userA.id);
+
+		await Promise.all([
+			wordmarks.prefetchMany([{ profileId: profileA.profileId, createFolder: () => fake.folder }]),
+			identityLogos.prefetchMany([{ profileId: profileA.profileId, createFolder: () => fake.folder }]),
+		]);
+
+		expect(readManySpy).toHaveBeenCalledTimes(1);
+		expect(wordmarks.get(profileA.profileId)?.light).toBeDefined();
+		expect(identityLogos.get(profileA.profileId)?.light).toBeDefined();
 	});
 });

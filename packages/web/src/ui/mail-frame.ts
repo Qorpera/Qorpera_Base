@@ -14,6 +14,7 @@ const MAX_HREF_LENGTH = 4096;
 
 const DROPPED_TAGS = new Set([
 	"script",
+	"style",
 	"noscript",
 	"noframes",
 	"iframe",
@@ -47,6 +48,45 @@ const DROPPED_TAGS = new Set([
 	"feimage",
 	"handler",
 	"listener",
+]);
+
+const SVG_URL_ATTRS = new Set([
+	"fill",
+	"stroke",
+	"filter",
+	"mask",
+	"clip-path",
+	"marker",
+	"marker-start",
+	"marker-mid",
+	"marker-end",
+	"cursor",
+]);
+
+const BLOCKED_CSS_FUNCTIONS = new Set([
+	"image-set",
+	"-webkit-image-set",
+	"image",
+	"cross-fade",
+	"-webkit-cross-fade",
+	"src",
+	"expression",
+	"element",
+	"-moz-element",
+	"paint",
+]);
+
+const BLOCKED_CSS_AT_RULES = new Set(["import", "charset", "namespace"]);
+const BLOCKED_CSS_PROPS = new Set(["-moz-binding", "behavior"]);
+const SAFE_POSITION_VALUES = new Set([
+	"static",
+	"relative",
+	"absolute",
+	"inherit",
+	"initial",
+	"unset",
+	"revert",
+	"revert-layer",
 ]);
 
 const DROPPED_ATTRS = new Set([
@@ -116,6 +156,7 @@ export interface SanitizedMailHtml {
 	readonly bodyDir: "ltr" | "rtl" | "auto" | "";
 	readonly remoteImageCount: number;
 	readonly hasContent: boolean;
+	readonly allowRemoteImages: boolean;
 }
 
 export interface MailFramePayload {
@@ -124,6 +165,7 @@ export interface MailFramePayload {
 	readonly bodyStyle: string;
 	readonly bodyBg: string;
 	readonly bodyDir: "ltr" | "rtl" | "auto" | "";
+	readonly allowRemoteImages?: boolean;
 }
 
 function stripControls(value: string): string {
@@ -162,68 +204,200 @@ function safeRasterDataUri(value: string): string | null {
 	return RASTER_DATA_IMAGE.test(cleaned) ? cleaned.replace(/\s+/g, "") : null;
 }
 
-function decodeCssEscapes(css: string): string {
-	return css
-		.replace(/\\([0-9a-fA-F]{1,6})[\t\n\f\r ]?/g, (match, hex: string) => {
-			const code = Number.parseInt(hex, 16);
-			if (code < 0x20 || code === 0x22 || code === 0x27 || code === 0x5c || code > 0x10ffff) return match;
-			if (code >= 0xd800 && code <= 0xdfff) return "\ufffd";
-			return String.fromCodePoint(code);
-		})
-		.replace(/\\([g-zG-Z])/g, "$1");
-}
-
 function escapeCssUrl(url: string): string {
 	return url.replace(/[\\"'\n\r\f]/g, (character) => `\\${character.codePointAt(0)!.toString(16)} `);
 }
 
-function replaceCssFunction(css: string, pattern: RegExp, replacement: string): string {
-	let out = "";
-	let cursor = 0;
-	pattern.lastIndex = 0;
-	for (;;) {
-		const match = pattern.exec(css);
-		if (!match) break;
-		out += css.slice(cursor, match.index) + replacement;
-		let depth = 1;
-		let index = match.index + match[0].length;
-		let quote = "";
-		while (index < css.length && depth > 0) {
-			const ch = css[index]!;
-			if (quote) {
-				if (ch === "\\") index += 2;
-				else {
-					if (ch === quote) quote = "";
-					index += 1;
-				}
-				continue;
-			}
-			if (ch === '"' || ch === "'") quote = ch;
-			else if (ch === "(") depth += 1;
-			else if (ch === ")") depth -= 1;
-			index += 1;
-		}
-		cursor = index;
-		pattern.lastIndex = cursor;
-	}
-	return out + css.slice(cursor);
+function isCssSpace(ch: string | undefined): boolean {
+	return ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f";
+}
+
+function isCssNewline(ch: string | undefined): boolean {
+	return ch === "\n" || ch === "\r" || ch === "\f";
+}
+
+function isCssValidEscape(css: string, slashIndex: number): boolean {
+	if (css[slashIndex] !== "\\") return false;
+	const after = css[slashIndex + 1];
+	return after !== undefined && !isCssNewline(after);
 }
 
 function readCssEscape(css: string, slashIndex: number): { readonly text: string; readonly next: number } {
 	const after = slashIndex + 1;
-	if (after >= css.length) return { text: "", next: css.length };
+	if (after >= css.length) return { text: "\ufffd", next: css.length };
 	const ch = css[after]!;
 	if (ch === "\r") return { text: "", next: css[after + 1] === "\n" ? after + 2 : after + 1 };
 	if (ch === "\n" || ch === "\f") return { text: "", next: after + 1 };
-	const hexMatch = /^[0-9a-fA-F]{1,6}[\t\n\f\r ]?/.exec(css.slice(after, after + 7));
-	if (hexMatch) {
-		const digits = /^[0-9a-fA-F]{1,6}/.exec(hexMatch[0])![0];
-		const code = Number.parseInt(digits, 16);
+	let hexEnd = after;
+	while (hexEnd < css.length && hexEnd - after < 6 && /[0-9a-fA-F]/.test(css[hexEnd]!)) hexEnd += 1;
+	if (hexEnd > after) {
+		const code = Number.parseInt(css.slice(after, hexEnd), 16);
+		let next = hexEnd;
+		if (css[next] === "\r" && css[next + 1] === "\n") next += 2;
+		else if (isCssSpace(css[next])) next += 1;
 		const char =
 			code === 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) ? "\ufffd" : String.fromCodePoint(code);
-		return { text: char, next: after + hexMatch[0].length };
+		return { text: char, next };
 	}
 	return { text: ch, next: after + 1 };
+}
+
+function isCssIdentChar(ch: string | undefined): boolean {
+	if (!ch) return false;
+	const code = ch.charCodeAt(0);
+	return (
+		(code >= 0x41 && code <= 0x5a) ||
+		(code >= 0x61 && code <= 0x7a) ||
+		(code >= 0x30 && code <= 0x39) ||
+		code === 0x2d ||
+		code === 0x5f ||
+		code >= 0x80
+	);
+}
+
+function isCssIdentStartChar(ch: string | undefined): boolean {
+	if (!ch) return false;
+	const code = ch.charCodeAt(0);
+	return (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a) || code === 0x5f || code >= 0x80;
+}
+
+function isCssIdentStart(css: string, index: number): boolean {
+	const ch = css[index];
+	if (!ch) return false;
+	if (isCssIdentStartChar(ch)) return true;
+	if (ch === "\\") return isCssValidEscape(css, index);
+	if (ch === "-") {
+		const next = css[index + 1];
+		return next === "-" || isCssIdentStartChar(next) || isCssValidEscape(css, index + 1);
+	}
+	return false;
+}
+
+function readCssIdent(
+	css: string,
+	start: number,
+): { readonly name: string; readonly raw: string; readonly next: number } {
+	let index = start;
+	let name = "";
+	while (index < css.length) {
+		const ch = css[index]!;
+		if (isCssIdentChar(ch)) {
+			name += ch;
+			index += 1;
+		} else if (isCssValidEscape(css, index)) {
+			const esc = readCssEscape(css, index);
+			name += esc.text;
+			index = esc.next;
+		} else {
+			break;
+		}
+	}
+	return { name, raw: css.slice(start, index), next: index };
+}
+
+function readCssString(
+	css: string,
+	start: number,
+): { readonly value: string; readonly raw: string; readonly next: number } {
+	const quote = css[start]!;
+	let index = start + 1;
+	let value = "";
+	while (index < css.length) {
+		const ch = css[index]!;
+		if (ch === quote) {
+			index += 1;
+			break;
+		}
+		if (isCssNewline(ch)) break;
+		if (ch === "\\") {
+			const esc = readCssEscape(css, index);
+			value += esc.text;
+			index = esc.next;
+			continue;
+		}
+		value += ch;
+		index += 1;
+	}
+	return { value, raw: css.slice(start, index), next: index };
+}
+
+function skipCssComment(css: string, start: number): number {
+	const close = css.indexOf("*/", start + 2);
+	return close === -1 ? css.length : close + 2;
+}
+
+function skipCssSpacesAndComments(css: string, start: number): { readonly next: number; readonly text: string } {
+	let index = start;
+	let text = "";
+	while (index < css.length) {
+		if (isCssSpace(css[index])) {
+			text += css[index]!;
+			index += 1;
+		} else if (css[index] === "/" && css[index + 1] === "*") {
+			text += " ";
+			index = skipCssComment(css, index);
+		} else {
+			break;
+		}
+	}
+	return { next: index, text };
+}
+
+function skipCssBalanced(css: string, start: number, open: "(" | "{" | "[", close: ")" | "}" | "]"): number {
+	let depth = 1;
+	let index = start;
+	while (index < css.length && depth > 0) {
+		const ch = css[index]!;
+		if (ch === "/" && css[index + 1] === "*") {
+			index = skipCssComment(css, index);
+		} else if (ch === '"' || ch === "'") {
+			index = readCssString(css, index).next;
+		} else if (ch === "\\") {
+			index = readCssEscape(css, index).next;
+		} else if (ch === open) {
+			depth += 1;
+			index += 1;
+		} else if (ch === close) {
+			depth -= 1;
+			index += 1;
+		} else {
+			index += 1;
+		}
+	}
+	return index;
+}
+
+function skipCssAtRuleStatement(css: string, start: number): number {
+	let index = start;
+	while (index < css.length) {
+		const ch = css[index]!;
+		if (ch === "/" && css[index + 1] === "*") index = skipCssComment(css, index);
+		else if (ch === '"' || ch === "'") index = readCssString(css, index).next;
+		else if (ch === "\\") index = readCssEscape(css, index).next;
+		else if (ch === "(") index = skipCssBalanced(css, index + 1, "(", ")");
+		else if (ch === "[") index = skipCssBalanced(css, index + 1, "[", "]");
+		else if (ch === "{") return skipCssBalanced(css, index + 1, "{", "}");
+		else if (ch === ";") return index + 1;
+		else index += 1;
+	}
+	return index;
+}
+
+function skipCssDeclaration(css: string, start: number): number {
+	let index = start;
+	while (index < css.length) {
+		const ch = css[index]!;
+		if (ch === "/" && css[index + 1] === "*") index = skipCssComment(css, index);
+		else if (ch === '"' || ch === "'") index = readCssString(css, index).next;
+		else if (ch === "\\") index = readCssEscape(css, index).next;
+		else if (ch === "(") index = skipCssBalanced(css, index + 1, "(", ")");
+		else if (ch === "[") index = skipCssBalanced(css, index + 1, "[", "]");
+		else if (ch === "{") index = skipCssBalanced(css, index + 1, "{", "}");
+		else if (ch === ";") return index + 1;
+		else if (ch === "}") return index;
+		else index += 1;
+	}
+	return index;
 }
 
 function classifyCssUrl(rawUrl: string, allowRemoteImages: boolean, counter: { remoteImages: number } | null): string {
@@ -238,91 +412,209 @@ function classifyCssUrl(rawUrl: string, allowRemoteImages: boolean, counter: { r
 	return "none";
 }
 
-function sanitizeCssUrls(css: string, allowRemoteImages: boolean, counter: { remoteImages: number } | null): string {
-	const pattern = /(?<![A-Za-z0-9_-])url\s*\(/gi;
-	let out = "";
-	let cursor = 0;
-	for (;;) {
-		const match = pattern.exec(css);
-		if (!match) break;
-		out += css.slice(cursor, match.index);
-		let index = match.index + match[0].length;
-		while (index < css.length && /[\t\n\f\r ]/.test(css[index]!)) index += 1;
-		let raw = "";
-		const opener = css[index];
-		if (opener === '"' || opener === "'") {
-			index += 1;
-			while (index < css.length) {
-				const ch = css[index]!;
-				if (ch === "\\") {
-					const esc = readCssEscape(css, index);
-					raw += esc.text;
-					index = esc.next;
-					continue;
-				}
-				if (ch === opener) {
-					index += 1;
-					break;
-				}
-				raw += ch;
-				index += 1;
-			}
-			let depth = 1;
-			let quote = "";
-			while (index < css.length && depth > 0) {
-				const ch = css[index]!;
-				if (quote) {
-					if (ch === "\\") index = readCssEscape(css, index).next;
-					else {
-						if (ch === quote) quote = "";
-						index += 1;
-					}
-					continue;
-				}
-				if (ch === "\\") {
-					index = readCssEscape(css, index).next;
-					continue;
-				}
-				if (ch === '"' || ch === "'") quote = ch;
-				else if (ch === "(") depth += 1;
-				else if (ch === ")") depth -= 1;
-				index += 1;
-			}
-		} else {
-			while (index < css.length) {
-				const ch = css[index]!;
-				if (ch === "\\") {
-					const esc = readCssEscape(css, index);
-					raw += esc.text;
-					index = esc.next;
-					continue;
-				}
-				if (ch === ")") {
-					index += 1;
-					break;
-				}
-				raw += ch;
-				index += 1;
-			}
-		}
-		out += classifyCssUrl(raw, allowRemoteImages, counter);
-		cursor = index;
-		pattern.lastIndex = cursor;
+function readCssUrlValue(css: string, start: number): { readonly value: string; readonly next: number } {
+	let index = skipCssSpacesAndComments(css, start).next;
+	const opener = css[index];
+	if (opener === '"' || opener === "'") {
+		const str = readCssString(css, index);
+		const end = skipCssBalanced(css, str.next, "(", ")");
+		return { value: str.value, next: end };
 	}
-	return out + css.slice(cursor);
+	let raw = "";
+	while (index < css.length) {
+		const ch = css[index]!;
+		if (ch === "\\") {
+			const esc = readCssEscape(css, index);
+			raw += esc.text;
+			index = esc.next;
+			continue;
+		}
+		if (ch === ")") {
+			index += 1;
+			break;
+		}
+		raw += ch;
+		index += 1;
+	}
+	return { value: raw, next: index };
 }
 
-function sanitizeCss(css: string, allowRemoteImages: boolean, counter: { remoteImages: number }): string {
-	let cleaned = css.replace(/\/\*[\s\S]*?(?:\*\/|$)/g, " ");
-	cleaned = decodeCssEscapes(cleaned);
-	cleaned = cleaned.replace(/@(?:import|charset|namespace)\b[^;{}]*(?:;|$)/gi, "");
-	cleaned = replaceCssFunction(cleaned, /(?:-webkit-)?image-set\s*\(/gi, "none");
-	cleaned = replaceCssFunction(cleaned, /\bexpression\s*\(/gi, "none");
-	cleaned = cleaned.replace(/(?:-moz-binding|behavior)\s*:[^;{}]*/gi, "");
-	cleaned = cleaned.replace(/\bposition\s*:\s*fixed\b/gi, "position: static");
-	cleaned = cleaned.replace(/@font-face\s*\{[^}]*(?:\}|$)/gi, (block) => sanitizeCssUrls(block, false, null));
-	cleaned = sanitizeCssUrls(cleaned, allowRemoteImages, counter);
-	return cleaned.trim();
+function sanitizePositionValue(css: string, start: number): { readonly out: string; readonly next: number } {
+	let index = start;
+	let keyword = "";
+	let important = false;
+	let invalid = false;
+	const leading = skipCssSpacesAndComments(css, index);
+	index = leading.next;
+	let trailing = "";
+	while (index < css.length) {
+		const ch = css[index]!;
+		if (ch === ";" || ch === "}") break;
+		if (isCssSpace(ch) || (ch === "/" && css[index + 1] === "*")) {
+			const gap = skipCssSpacesAndComments(css, index);
+			trailing += gap.text;
+			index = gap.next;
+			continue;
+		}
+		if (ch === "!") {
+			const afterBang = skipCssSpacesAndComments(css, index + 1);
+			if (isCssIdentStart(css, afterBang.next)) {
+				const word = readCssIdent(css, afterBang.next);
+				if (word.name.toLowerCase() === "important") {
+					important = true;
+					trailing = "";
+					index = word.next;
+					continue;
+				}
+			}
+			invalid = true;
+			index = skipCssDeclaration(css, index);
+			if (css[index - 1] === ";") index -= 1;
+			break;
+		}
+		if (isCssIdentStart(css, index)) {
+			const word = readCssIdent(css, index);
+			index = word.next;
+			if (css[index] === "(") {
+				invalid = true;
+				index = skipCssBalanced(css, index + 1, "(", ")");
+				continue;
+			}
+			const lower = word.name.toLowerCase();
+			if (!keyword && SAFE_POSITION_VALUES.has(lower)) keyword = lower;
+			else invalid = true;
+			trailing = "";
+			continue;
+		}
+		invalid = true;
+		if (ch === '"' || ch === "'") index = readCssString(css, index).next;
+		else if (ch === "(") index = skipCssBalanced(css, index + 1, "(", ")");
+		else if (ch === "[") index = skipCssBalanced(css, index + 1, "[", "]");
+		else if (ch === "{") index = skipCssBalanced(css, index + 1, "{", "}");
+		else index += 1;
+	}
+	const safe = invalid || !keyword ? "static" : keyword;
+	return { out: `${leading.text}${safe}${important ? " !important" : ""}${trailing}`, next: index };
+}
+
+function sanitizeCss(css: string, allowRemoteImages: boolean, counter: { remoteImages: number } | null): string {
+	let out = "";
+	let index = 0;
+	while (index < css.length) {
+		const ch = css[index]!;
+		if (ch === "/" && css[index + 1] === "*") {
+			out += " ";
+			index = skipCssComment(css, index);
+			continue;
+		}
+		if (ch === '"' || ch === "'") {
+			const str = readCssString(css, index);
+			out += str.raw;
+			index = str.next;
+			continue;
+		}
+		if (ch === "@" && isCssIdentStart(css, index + 1)) {
+			const atIdent = readCssIdent(css, index + 1);
+			const lower = atIdent.name.toLowerCase();
+			if (BLOCKED_CSS_AT_RULES.has(lower)) {
+				index = skipCssAtRuleStatement(css, atIdent.next);
+				continue;
+			}
+			if (lower === "font-face") {
+				const gap = skipCssSpacesAndComments(css, atIdent.next);
+				if (css[gap.next] === "{") {
+					const blockEnd = skipCssBalanced(css, gap.next + 1, "{", "}");
+					const closed = blockEnd > gap.next + 1 && css[blockEnd - 1] === "}";
+					const inner = css.slice(gap.next + 1, closed ? blockEnd - 1 : blockEnd);
+					out += `@font-face${gap.text}{${sanitizeCss(inner, false, null)}${closed ? "}" : ""}`;
+					index = blockEnd;
+					continue;
+				}
+				index = skipCssAtRuleStatement(css, gap.next);
+				continue;
+			}
+			out += `@${atIdent.raw}`;
+			index = atIdent.next;
+			continue;
+		}
+		if (isCssIdentStart(css, index)) {
+			const ident = readCssIdent(css, index);
+			const lower = ident.name.toLowerCase();
+			if (css[ident.next] === "(") {
+				if (lower === "url") {
+					const parsed = readCssUrlValue(css, ident.next + 1);
+					out += classifyCssUrl(parsed.value, allowRemoteImages, counter);
+					index = parsed.next;
+					continue;
+				}
+				if (BLOCKED_CSS_FUNCTIONS.has(lower)) {
+					out += "none";
+					index = skipCssBalanced(css, ident.next + 1, "(", ")");
+					continue;
+				}
+				out += `${ident.raw}(`;
+				index = ident.next + 1;
+				continue;
+			}
+			if (lower === "url") {
+				const gap = skipCssSpacesAndComments(css, ident.next);
+				if (css[gap.next] === "(") {
+					const parsed = readCssUrlValue(css, gap.next + 1);
+					out += classifyCssUrl(parsed.value, allowRemoteImages, counter);
+					index = parsed.next;
+					continue;
+				}
+			}
+			if (BLOCKED_CSS_PROPS.has(lower)) {
+				const gap = skipCssSpacesAndComments(css, ident.next);
+				if (css[gap.next] === ":" && css[gap.next + 1] !== ":") {
+					index = skipCssDeclaration(css, gap.next + 1);
+					continue;
+				}
+			}
+			if (lower === "position") {
+				const gap = skipCssSpacesAndComments(css, ident.next);
+				if (css[gap.next] === ":" && css[gap.next + 1] !== ":") {
+					const value = sanitizePositionValue(css, gap.next + 1);
+					out += `position${gap.text}:${value.out}`;
+					index = value.next;
+					continue;
+				}
+			}
+			out += ident.raw;
+			index = ident.next;
+			continue;
+		}
+		out += ch;
+		index += 1;
+	}
+	return out.trim();
+}
+
+function stripCssCommentsAndSimpleEscapes(css: string): string {
+	let out = "";
+	let index = 0;
+	while (index < css.length) {
+		const ch = css[index]!;
+		if (ch === "/" && css[index + 1] === "*") {
+			out += " ";
+			index = skipCssComment(css, index);
+		} else if (ch === "\\") {
+			const esc = readCssEscape(css, index);
+			out += esc.text;
+			index = esc.next;
+		} else {
+			out += ch;
+			index += 1;
+		}
+	}
+	return out;
+}
+
+function sanitizeSvgUrlAttr(value: string): string | null {
+	const cleaned = value.trim();
+	if (!/url\s*\(/i.test(cleaned)) return cleaned;
+	return /^url\(\s*['"]?#[A-Za-z0-9_-]+['"]?\s*\)$/i.test(cleaned) ? cleaned : null;
 }
 
 function parseCssPixels(style: string, prop: "width" | "height"): number | null {
@@ -344,7 +636,8 @@ function parseAttrPixels(el: Element, name: "width" | "height"): number | null {
 	return Number.isFinite(value) ? value : null;
 }
 
-function isTrackingPixel(el: Element, style: string): boolean {
+function isTrackingPixel(el: Element, rawStyle: string): boolean {
+	const style = stripCssCommentsAndSimpleEscapes(rawStyle);
 	if (
 		/(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\.0+)?(?:\s*;|\s*!important|\s*$))/i.test(
 			style,
@@ -428,7 +721,7 @@ export function sanitizeMailHtml(
 	const counter = { remoteImages: 0 };
 	const styles: string[] = [];
 
-	for (const styleTag of [...doc.querySelectorAll(`noframes[${inert.tagAttr}]`)]) {
+	for (const styleTag of [...doc.querySelectorAll(`noframes[${inert.tagAttr}], style`)]) {
 		if (!styleTag.closest("noscript, template")) {
 			const rawCss = (styleTag.textContent ?? "").split(inert.endNoframesToken).join("</noframes");
 			const cleaned = sanitizeCss(rawCss, allowRemoteImages, counter);
@@ -437,7 +730,10 @@ export function sanitizeMailHtml(
 		styleTag.remove();
 	}
 
-	const rawBodyStyle = doc.body.getAttribute(inert.styleAttr) ?? "";
+	const rawBodyStyle = [doc.body.getAttribute(inert.styleAttr), doc.body.getAttribute("style")]
+		.filter((part): part is string => Boolean(part))
+		.join("; ");
+	doc.body.removeAttribute("style");
 	const bodyStyle = rawBodyStyle ? sanitizeCss(rawBodyStyle, allowRemoteImages, counter) : "";
 	const bodyBg = safeColor(doc.body.getAttribute("bgcolor"));
 	const bodyDir = safeDir(doc.body.getAttribute("dir") ?? doc.documentElement.getAttribute("dir"));
@@ -450,23 +746,31 @@ export function sanitizeMailHtml(
 			el.remove();
 			continue;
 		}
-		const rawInlineStyle = el.getAttribute(inert.styleAttr) ?? "";
+		const rawInlineStyle = [el.getAttribute(inert.styleAttr), el.getAttribute("style")]
+			.filter((part): part is string => Boolean(part))
+			.join("; ");
 		const tracking = tag === "img" && isTrackingPixel(el, rawInlineStyle);
-		let sanitizedStyle = "";
-		if (rawInlineStyle) sanitizedStyle = sanitizeCss(rawInlineStyle, allowRemoteImages, counter);
+		const sanitizedStyle = rawInlineStyle
+			? sanitizeCss(rawInlineStyle, !tracking && allowRemoteImages, tracking ? null : counter)
+			: "";
 
 		let imageHasAllowedSrc = false;
 		let imageHasRemote = false;
 
 		for (const attr of [...el.attributes]) {
 			const lower = attr.name.toLowerCase();
-			if (lower === inert.styleAttr) {
-				if (sanitizedStyle) el.setAttribute(inert.styleAttr, sanitizedStyle);
-				else el.removeAttribute(attr.name);
+			if (lower === inert.styleAttr || lower === "style") {
+				el.removeAttribute(attr.name);
 				continue;
 			}
 			if (lower.startsWith("on") || lower.startsWith("data-qorpera-") || DROPPED_ATTRS.has(lower)) {
 				el.removeAttribute(attr.name);
+				continue;
+			}
+			if (SVG_URL_ATTRS.has(lower)) {
+				const safePaint = sanitizeSvgUrlAttr(attr.value);
+				if (safePaint !== null) el.setAttribute(attr.name, safePaint);
+				else el.removeAttribute(attr.name);
 				continue;
 			}
 			if (lower === "href" || lower === "xlink:href") {
@@ -530,7 +834,7 @@ export function sanitizeMailHtml(
 					continue;
 				}
 				const https = safeHttpsImageUrl(attr.value);
-				if (https) {
+				if (https && !tracking) {
 					counter.remoteImages += 1;
 					if (allowRemoteImages) {
 						el.setAttribute("background", https);
@@ -544,6 +848,8 @@ export function sanitizeMailHtml(
 				el.removeAttribute(attr.name);
 			}
 		}
+
+		if (sanitizedStyle) el.setAttribute(inert.styleAttr, sanitizedStyle);
 
 		if (tag === "img" && imageHasRemote && !tracking) counter.remoteImages += 1;
 
@@ -580,6 +886,7 @@ export function sanitizeMailHtml(
 		bodyDir,
 		remoteImageCount: counter.remoteImages,
 		hasContent: visibleText.length > 0 || hasVisual,
+		allowRemoteImages,
 	};
 }
 

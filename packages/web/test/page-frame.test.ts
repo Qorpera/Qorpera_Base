@@ -523,7 +523,7 @@ describe("an HTML page's frame", () => {
 		expect(script).toContain(
 			'apply(send, port, [{ type: "qorpera-app-call", id: ++next, method: "open", params: { href } }]);',
 		);
-		const api = script.slice(script.indexOf("const page = freeze({"), script.indexOf("// Sent as a call"));
+		const api = script.slice(script.indexOf("const page = freeze({"), script.indexOf("const follow = (href) =>"));
 		expect(api).toContain('read: freeze((path) => call("read", { path: String(path) })),');
 		expect(api).not.toMatch(/open|follow|href/);
 		expect(script.match(/app\.postMessage\(/g)).toHaveLength(2);
@@ -689,7 +689,7 @@ describe("an HTML page's frame", () => {
 
 	it("hands an app's page a note to its owner as one more call that only asks, its parts as plain values", () => {
 		const script = frameDocument.slice(frameDocument.indexOf("<script>"), frameDocument.indexOf("</script>"));
-		const api = script.slice(script.indexOf("const page = freeze({"), script.indexOf("// Sent as a call"));
+		const api = script.slice(script.indexOf("const page = freeze({"), script.indexOf("const follow = (href) =>"));
 		const source = /\n\t\t\ttell: (freeze\(\(note\) => \{[\s\S]*?\n\t\t\t\}\)),\n/.exec(api)?.[1];
 		expect(source).toBeDefined();
 		const calls: [string, unknown][] = [];
@@ -735,6 +735,103 @@ describe("an HTML page's frame", () => {
 		guarded('define(Document.prototype, "write", function writeRefused() {});');
 		guarded('define(Document.prototype, "writeln", function writelnRefused() {});');
 		guarded('define(Document.prototype, "open", function openRefused() {');
+		guarded('for (const prop of ["contentWindow", "contentDocument"])');
+		guarded('define(Document.prototype, "createElement", function createElementSafe(tagName, options) {');
+		guarded('define(Node.prototype, "appendChild", function appendChildSafe(child) {');
+		guarded("const ownUrl = dataOf(own);");
+		guarded(["await import($", "{quote(ownUrl)});"].join(""));
+		guarded(
+			'for (const name of ["SharedWorker", "ServiceWorker", "ServiceWorkerContainer", "ServiceWorkerRegistration"])',
+		);
+		guarded("const safeOptions = makeObj(null);");
+	});
+
+	it("neutralizes inline styles after HTML5 abrupt comments and --!> comment endings", () => {
+		const abrupt = parseHtmlInert('<!--><div style="color:red">A</div>-->');
+		expect(abrupt.doc.querySelector("div")?.hasAttribute("style")).toBe(false);
+		expect(abrupt.doc.querySelector("div")?.getAttribute(abrupt.styleAttr)).toBe("color:red");
+
+		const abruptDash = parseHtmlInert('<!---><div style="color:blue">B</div>-->');
+		expect(abruptDash.doc.querySelector("div")?.hasAttribute("style")).toBe(false);
+		expect(abruptDash.doc.querySelector("div")?.getAttribute(abruptDash.styleAttr)).toBe("color:blue");
+
+		const bang = parseHtmlInert('<!--x--!><div style="color:green">C</div>-->');
+		expect(bang.doc.querySelector("div")?.hasAttribute("style")).toBe(false);
+		expect(bang.doc.querySelector("div")?.getAttribute(bang.styleAttr)).toBe("color:green");
+	});
+
+	it("evaluates guardWorkers before dynamic import so module worker static imports cannot hoist past the guard", () => {
+		const script = frameDocument.slice(frameDocument.indexOf("<script>"), frameDocument.indexOf("</script>"));
+		const guardStart = script.indexOf("const guardWorkers = function guard(scope, source) {");
+		const guardEnd = script.indexOf(["guardWorkers(window, `$", "{guardWorkers}`);"].join(""));
+		const guardCode = script.slice(guardStart, guardEnd);
+		const captured: { url: string; options: Record<string, unknown> | undefined }[] = [];
+		function FakeWorker(this: Record<string, unknown>, url: string, options?: Record<string, unknown>) {
+			captured.push({ url, options });
+		}
+		class FakeXHR {
+			#url = "";
+			#status = 200;
+			get status() {
+				return this.#status;
+			}
+			get responseText() {
+				return 'import "data:text/javascript,postMessage(typeof RTCPeerConnection)";';
+			}
+			open(_method: string, url: string) {
+				this.#url = url;
+			}
+			send() {
+				if (!this.#url.startsWith("blob:")) this.#status = 404;
+			}
+		}
+		const fakeScope: Record<string, unknown> = {
+			RTCPeerConnection: function RTCPeerConnection() {},
+			webkitRTCPeerConnection: function webkitRTCPeerConnection() {},
+			SharedWorker: function SharedWorker() {},
+			ServiceWorker: function ServiceWorker() {},
+			Worker: FakeWorker,
+			URL: { createObjectURL: () => "blob:wrapped" },
+			Blob,
+			JSON,
+			Reflect,
+			Object,
+			String,
+			XMLHttpRequest: FakeXHR,
+			TextEncoder,
+			Uint8Array,
+			btoa,
+			console,
+		};
+		const run = new Function(`${guardCode}\nreturn guardWorkers;`)() as (
+			scope: Record<string, unknown>,
+			source: string,
+		) => void;
+		run(fakeScope, `${run}`);
+		expect(fakeScope.RTCPeerConnection).toBeUndefined();
+		expect(fakeScope.webkitRTCPeerConnection).toBeUndefined();
+		expect(fakeScope.SharedWorker).toBeUndefined();
+		expect(fakeScope.ServiceWorker).toBeUndefined();
+
+		let reads = 0;
+		const trickyOptions = {
+			get type() {
+				reads += 1;
+				return reads === 1 ? "module" : "classic";
+			},
+		};
+		const GuardedWorker = fakeScope.Worker as new (url: string, options?: unknown) => unknown;
+		new GuardedWorker("blob:evil-module", trickyOptions);
+		expect(reads).toBe(1);
+		expect(captured).toHaveLength(1);
+		expect(Object.getPrototypeOf(captured[0]!.options)).toBeNull();
+		expect(captured[0]!.options?.type).toBe("module");
+		const decoded = Buffer.from(captured[0]!.url.replace("data:text/javascript;base64,", ""), "base64").toString(
+			"utf8",
+		);
+		expect(decoded).not.toContain('import "data:text/javascript');
+		expect(decoded).toContain('await import("data:text/javascript;base64,');
+		expect(decoded.indexOf("eval")).toBeLessThan(decoded.indexOf("await import("));
 	});
 
 	it("keeps the frame document's policy and the site's rule for it in step, and locked down", () => {

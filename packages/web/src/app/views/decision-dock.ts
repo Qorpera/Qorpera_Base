@@ -8,6 +8,7 @@ import {
 	type OpenDraft,
 } from "../../cloud/open-decisions.ts";
 import type { ActionReviewAnswer } from "../../cloud/review-rules.ts";
+import type { TranscriptProjection } from "../../cloud/transcript.ts";
 import type { JsonValue } from "../../cloud/types.ts";
 import { type ActionReviewDraft, authorizationRequestId, renderActionReviewCard } from "../../ui/authorization-card.ts";
 import { agentFigure } from "../../ui/avatar.ts";
@@ -25,6 +26,39 @@ const MAX_TIMER_MS = 2 ** 31 - 1;
 const MAX_SENT_DECIDED = 50;
 export const UNDO_MS = 5_000;
 export const SETTLE_MS = 600;
+
+interface ProjectionIndex {
+	readonly failed: ReadonlySet<string>;
+	readonly settledApprovals: ReadonlySet<string>;
+	readonly settledInteractions: ReadonlySet<string>;
+}
+
+const PROJECTION_INDEX = new WeakMap<TranscriptProjection, ProjectionIndex>();
+
+function projectionIndex(projection: TranscriptProjection | undefined): ProjectionIndex | undefined {
+	if (!projection) return undefined;
+	let indexed = PROJECTION_INDEX.get(projection);
+	if (!indexed) {
+		const failed = new Set<string>();
+		const settledApprovals = new Set<string>();
+		const settledInteractions = new Set<string>();
+		for (const item of projection.items) {
+			if (item.kind === "authorization_decision") {
+				const requestId = authorizationRequestId(item.body);
+				if (requestId) settledApprovals.add(requestId.toLowerCase());
+			} else if (item.kind === "interaction") {
+				const id = item.id.toLowerCase();
+				if (item.answerFailed === true) failed.add(id);
+				else if (Boolean(item.answer) && !item.answer?.pending) settledInteractions.add(id);
+			} else if (item.kind === "authorization_request" && item.answerFailed === true) {
+				failed.add(item.id.toLowerCase());
+			}
+		}
+		indexed = { failed, settledApprovals, settledInteractions };
+		PROJECTION_INDEX.set(projection, indexed);
+	}
+	return indexed;
+}
 
 function expiry(decision: OpenDecision): number {
 	const at =
@@ -65,8 +99,14 @@ interface DecidedDraft extends DecidedState {
 
 export type Decided = DecidedCard | DecidedApproval | DecidedDraft;
 
+interface HeldTimer {
+	readonly timer: ReturnType<typeof setTimeout>;
+	readonly owner: DecisionDock;
+}
+
 interface Shared {
 	readonly decided: Decided[];
+	readonly holds: Map<string, HeldTimer>;
 	readonly errors: Map<string, string>;
 	readonly docks: Set<() => void>;
 }
@@ -109,7 +149,7 @@ export class DecisionDock {
 	readonly #host: QuestionDockHost;
 	readonly #lifetime = new AbortController();
 	readonly #decided: Decided[];
-	readonly #holds = new Map<string, ReturnType<typeof setTimeout>>();
+	readonly #holds: Map<string, HeldTimer>;
 	readonly #errors: Map<string, string>;
 	readonly #docks: Set<() => void>;
 	readonly #redraw = () => this.#draw();
@@ -136,6 +176,8 @@ export class DecisionDock {
 	readonly #voteCalls = new Map<string, number>();
 	#tabsKey = "";
 	#waiting = "";
+	#waitingSet: ReadonlySet<string> = new Set();
+	#decidedKey = "";
 	#told = "";
 	#narrow = false;
 	#expires: ReturnType<typeof setTimeout> | undefined;
@@ -146,10 +188,11 @@ export class DecisionDock {
 		this.#host = host;
 		let shared = SHARED.get(host.questions);
 		if (!shared) {
-			shared = { decided: [], errors: new Map(), docks: new Set() };
+			shared = { decided: [], holds: new Map(), errors: new Map(), docks: new Set() };
 			SHARED.set(host.questions, shared);
 		}
 		this.#decided = shared.decided;
+		this.#holds = shared.holds;
 		this.#errors = shared.errors;
 		this.#docks = shared.docks;
 		this.#docks.add(this.#redraw);
@@ -171,20 +214,20 @@ export class DecisionDock {
 		this.#lifetime.signal.addEventListener("abort", unsubscribe, { once: true });
 		if (typeof window !== "undefined") {
 			const signal = this.#lifetime.signal;
-			window.addEventListener("pagehide", () => this.#sendHeld(), { signal });
+			window.addEventListener("pagehide", () => this.#sendHeld(true), { signal });
 			document.addEventListener(
 				"visibilitychange",
 				() => {
-					if (document.visibilityState === "hidden") this.#sendHeld();
+					if (document.visibilityState === "hidden") this.#sendHeld(true);
 				},
 				{ signal },
 			);
 			window.addEventListener(
 				"beforeunload",
 				(event) => {
-					if (!this.#decided.some((entry) => entry.state === "held")) return;
+					if (!this.#hasOwnHeld()) return;
 					event.preventDefault();
-					this.#sendHeld();
+					this.#sendHeld(true);
 				},
 				{ signal },
 			);
@@ -202,22 +245,19 @@ export class DecisionDock {
 	}
 
 	shows(interactionId: string): boolean {
-		return this.waiting.split(" ").includes(interactionId.toLowerCase());
+		return this.#waitingSet.has(interactionId.toLowerCase());
 	}
 
 	get waiting(): string {
-		if (this.#dropUndelivered()) this.#waiting = this.#waitingNow(this.#cards());
 		return this.#waiting;
 	}
 
 	get decided(): readonly Decided[] {
-		this.#dropUndelivered();
 		return this.#decided;
 	}
 
 	get decidedKey(): string {
-		this.#dropUndelivered();
-		return this.#decided.map((entry) => `${entry.decision.interactionId}:${entry.state}`).join(" ");
+		return this.#decidedKey;
 	}
 
 	onChange(listener: () => void): () => void {
@@ -226,17 +266,22 @@ export class DecisionDock {
 	}
 
 	undo(interactionId: string): void {
+		const target = interactionId.toLowerCase();
 		const index = this.#decided.findIndex(
-			(entry) => entry.decision.interactionId === interactionId && entry.state === "held",
+			(entry) => entry.decision.interactionId.toLowerCase() === target && entry.state === "held",
 		);
 		if (index < 0) return;
-		clearTimeout(this.#holds.get(interactionId));
-		this.#holds.delete(interactionId);
+		const id = this.#decided[index]!.decision.interactionId;
+		const held = this.#holds.get(target);
+		if (held) {
+			clearTimeout(held.timer);
+			this.#holds.delete(target);
+		}
 		this.#decided.splice(index, 1);
-		this.#host.questions.release(interactionId);
-		this.#current = interactionId;
+		this.#host.questions.release(id);
+		this.#current = id;
 		this.#byMember = true;
-		this.#draw();
+		this.#everyDock();
 	}
 
 	renderDecided(entry: Decided): HTMLElement {
@@ -288,7 +333,7 @@ export class DecisionDock {
 	}
 
 	dispose(): void {
-		this.#sendHeld();
+		this.#sendHeld(this.#docks.size > 1);
 		this.#lifetime.abort();
 		this.#stageAbort?.abort();
 		this.#stageAbort = undefined;
@@ -305,39 +350,36 @@ export class DecisionDock {
 		this.el.remove();
 	}
 
+	#hasOwnHeld(): boolean {
+		for (const entry of this.#decided) {
+			if (entry.state !== "held") continue;
+			const held = this.#holds.get(entry.decision.interactionId.toLowerCase());
+			if (!held || held.owner === this) return true;
+		}
+		return false;
+	}
+
 	#settledInThread(entry: Decided): boolean {
 		if (entry.state !== "sent") return false;
 		const id = entry.decision.interactionId.toLowerCase();
-		const thread = this.#host.conversation(entry.decision.sessionId).get();
+		const thread = this.#host.questions.conversationState(entry.decision.sessionId);
+		if (!thread) return false;
 		if (thread.interactionAnswers?.[id]) return false;
-		const items = thread.projection?.items ?? [];
-		if (entry.decision.kind === "approval")
-			return items.some(
-				(item) => item.kind === "authorization_decision" && authorizationRequestId(item.body)?.toLowerCase() === id,
-			);
-		return items.some(
-			(item) =>
-				item.kind === "interaction" &&
-				item.id.toLowerCase() === id &&
-				Boolean(item.answer) &&
-				!item.answer?.pending &&
-				!item.answerFailed,
-		);
+		const indexed = projectionIndex(thread.projection);
+		if (!indexed) return false;
+		return entry.decision.kind === "approval"
+			? indexed.settledApprovals.has(id)
+			: indexed.settledInteractions.has(id);
 	}
 
 	#dropUndelivered(): boolean {
 		const filtered = this.#decided.filter((entry) => {
 			if (entry.state !== "sent") return true;
-			const id = entry.decision.interactionId;
+			const id = entry.decision.interactionId.toLowerCase();
 			const thread = this.#host.questions.conversationState(entry.decision.sessionId);
 			if (!thread) return true;
 			if (thread.interactionAnswers?.[id]) return true;
-			return !(thread.projection?.items ?? []).some(
-				(item) =>
-					(item.kind === "interaction" || item.kind === "authorization_request") &&
-					item.id.toLowerCase() === id &&
-					item.answerFailed === true,
-			);
+			return !projectionIndex(thread.projection)?.failed.has(id);
 		});
 		// WHY: Bound retained "sent" entries across long sessions so SHARED.decided cannot grow without limit.
 		let sentCount = 0;
@@ -373,10 +415,22 @@ export class DecisionDock {
 				this.#decidedThreads.set(sessionId, this.#host.conversation(sessionId).subscribe(this.#redraw));
 	}
 
-	#waitingNow(cards: OpenDecision[]): string {
-		return [...cards.map((card) => card.interactionId), ...this.#decided.map((entry) => entry.decision.interactionId)]
-			.map((id) => id.toLowerCase())
-			.join(" ");
+	#syncKeys(cards: readonly OpenDecision[]): void {
+		const waitingIds = new Set<string>();
+		const ordered: string[] = [];
+		for (const card of cards) {
+			const id = card.interactionId.toLowerCase();
+			waitingIds.add(id);
+			ordered.push(id);
+		}
+		for (const entry of this.#decided) {
+			const id = entry.decision.interactionId.toLowerCase();
+			waitingIds.add(id);
+			ordered.push(id);
+		}
+		this.#waitingSet = waitingIds;
+		this.#waiting = ordered.join(" ");
+		this.#decidedKey = this.#decided.map((entry) => `${entry.decision.interactionId}:${entry.state}`).join(" ");
 	}
 
 	#everyDock(): void {
@@ -384,7 +438,10 @@ export class DecisionDock {
 	}
 
 	#onItsWay(interactionId: string): boolean {
-		return this.#decided.some((entry) => entry.decision.interactionId === interactionId && entry.state !== "sent");
+		const target = interactionId.toLowerCase();
+		return this.#decided.some(
+			(entry) => entry.decision.interactionId.toLowerCase() === target && entry.state !== "sent",
+		);
 	}
 
 	#cards(): OpenDecision[] {
@@ -399,7 +456,7 @@ export class DecisionDock {
 						(expiry(decision) > now || (decision.kind === "draft" && questions.draftUnsettled(decision))) &&
 						!this.#onItsWay(decision.interactionId) &&
 						!this.#host.questions.conversationState(decision.sessionId)?.interactionAnswers?.[
-							decision.interactionId
+							decision.interactionId.toLowerCase()
 						],
 				),
 			...questions.unsettledDrafts(),
@@ -445,7 +502,7 @@ export class DecisionDock {
 		this.#shownVoting = current !== undefined && (current.othersAnswer === true || this.#picksOwn(current));
 		this.#current = current?.interactionId;
 		this.#watch(current?.sessionId);
-		this.#waiting = this.#waitingNow(cards);
+		this.#syncKeys(cards);
 		this.#watchDecided();
 		this.el.hidden = !current;
 		this.el.classList.toggle("is-narrow", this.#narrow);
@@ -463,7 +520,7 @@ export class DecisionDock {
 			replace(this.#stage);
 			replace(this.#tabs);
 		}
-		const told = `${this.#waiting}|${this.#decided.map((entry) => `${entry.decision.interactionId}:${entry.state}`).join(" ")}`;
+		const told = `${this.#waiting}|${this.#decidedKey}`;
 		if (told === this.#told) return;
 		this.#told = told;
 		for (const listener of this.#listeners) listener();
@@ -804,7 +861,7 @@ export class DecisionDock {
 					}
 					throw error;
 				}
-				if (!this.#decided.some((entry) => entry.decision.interactionId === id)) {
+				if (!this.#decided.some((entry) => entry.decision.interactionId.toLowerCase() === id.toLowerCase())) {
 					this.#decided.push({
 						decision: card,
 						outcome: "answered",
@@ -851,7 +908,7 @@ export class DecisionDock {
 		if (
 			(state.status !== "sent" && state.status !== "discarded") ||
 			state.notificationPending ||
-			this.#decided.some((entry) => entry.decision.interactionId === id)
+			this.#decided.some((entry) => entry.decision.interactionId.toLowerCase() === id.toLowerCase())
 		)
 			return state;
 		this.#decided.push({
@@ -945,27 +1002,39 @@ export class DecisionDock {
 
 	#hold(entry: Decided): void {
 		const id = entry.decision.interactionId;
+		const key = id.toLowerCase();
 		if (this.#onItsWay(id)) return;
 		this.#errors.delete(id);
 		this.#decided.push(entry);
 		this.#host.questions.hold(id);
-		this.#holds.set(
-			id,
-			setTimeout(() => void this.#send(entry), UNDO_MS),
-		);
+		this.#holds.set(key, {
+			timer: setTimeout(() => void this.#send(entry), UNDO_MS),
+			owner: this,
+		});
 		if (this.#current === id) this.#current = undefined;
-		this.#draw();
+		this.#everyDock();
 	}
 
-	#sendHeld(): void {
-		for (const entry of [...this.#decided]) if (entry.state === "held") void this.#send(entry);
+	#sendHeld(ownOnly: boolean): void {
+		for (const entry of [...this.#decided]) {
+			if (entry.state !== "held") continue;
+			if (ownOnly) {
+				const held = this.#holds.get(entry.decision.interactionId.toLowerCase());
+				if (held && held.owner !== this) continue;
+			}
+			void this.#send(entry);
+		}
 	}
 
 	async #send(entry: Decided): Promise<void> {
 		const { decision } = entry;
 		const id = decision.interactionId;
-		clearTimeout(this.#holds.get(id));
-		this.#holds.delete(id);
+		const key = id.toLowerCase();
+		const held = this.#holds.get(key);
+		if (held) {
+			clearTimeout(held.timer);
+			this.#holds.delete(key);
+		}
 		if (entry.state !== "held") return;
 		entry.state = "sending";
 		this.#everyDock();

@@ -1,7 +1,18 @@
 import type { CloudSessionRunState } from "@qorpera/cloud-client";
 import type { WebSessionRunControl } from "../../cloud/session-run-control.ts";
 
-/** Observes cloud-owned work. Local lifetime cancellation never stops a run. */
+const RECONCILE_RETRY_DELAYS_MS: readonly number[] = [2_000, 5_000, 10_000];
+
+interface RunRenderState {
+	readonly runId: string | undefined;
+	readonly status: string | undefined;
+	readonly canCancel: boolean;
+	readonly busy: boolean;
+	readonly uncertain: boolean;
+	readonly allowCancel: boolean;
+	readonly hidden: boolean;
+}
+
 export class SessionRunView {
 	readonly #control: WebSessionRunControl;
 	readonly #sessionId: string;
@@ -13,7 +24,7 @@ export class SessionRunView {
 	#poll: ReturnType<typeof setTimeout> | undefined;
 	#busy = false;
 	#uncertain = false;
-	#renderKey = "";
+	#lastRender: RunRenderState | undefined;
 
 	readonly #changed: () => void;
 	constructor(control: WebSessionRunControl, sessionId: string, signal: AbortSignal, changed: () => void = () => {}) {
@@ -68,7 +79,6 @@ export class SessionRunView {
 		}
 	}
 
-	/** The member can stop the agent's current run from the composer. */
 	get stoppable(): boolean {
 		return Boolean(
 			this.#canCancel && this.#state?.run?.canCancel && !this.#uncertain && !this.#lifetime.signal.aborted,
@@ -82,16 +92,28 @@ export class SessionRunView {
 		if (run) void this.#cancel(run.runId);
 	}
 
-	/** Refresh after admission without retrying the message or assuming a run exists. */
 	messageSent(): void {
 		if (this.#lifetime.signal.aborted || this.#uncertain) return;
-		// A pre-admission read may still be in flight. Replace only that local read.
 		if (this.#busy && !this.#state) {
 			this.#request?.abort();
 			this.#request = undefined;
 			this.#busy = false;
 		}
 		void this.refresh(5);
+	}
+
+	async #reconcileAfterCancelFailure(attempt = 0): Promise<void> {
+		if (this.#lifetime.signal.aborted || !this.#uncertain || !this.#staffAgentId) return;
+		await this.refresh();
+		if (this.#lifetime.signal.aborted || !this.#uncertain) return;
+		const delay = RECONCILE_RETRY_DELAYS_MS[attempt];
+		if (delay === undefined) {
+			this.#uncertain = false;
+			this.#render();
+			return;
+		}
+		clearTimeout(this.#poll);
+		this.#poll = setTimeout(() => void this.#reconcileAfterCancelFailure(attempt + 1), delay);
 	}
 
 	async #cancel(runId: string): Promise<void> {
@@ -126,15 +148,36 @@ export class SessionRunView {
 				if (!signal.aborted && !this.#lifetime.signal.aborted) this.#render();
 			}
 		}
+		if (this.#lifetime.signal.aborted) return;
 		if (confirmed) await this.refresh();
+		else await this.#reconcileAfterCancelFailure(0);
 	}
 
 	#render(): void {
 		const run = this.#state?.run;
 		const hidden = !this.#staffAgentId || this.#lifetime.signal.aborted || (!run && !this.#uncertain);
-		const key = JSON.stringify([run, this.#busy, this.#uncertain, this.#canCancel, hidden]);
-		if (key === this.#renderKey) return;
-		this.#renderKey = key;
+		const next: RunRenderState = {
+			runId: run?.runId,
+			status: run?.status,
+			canCancel: Boolean(run?.canCancel),
+			busy: this.#busy,
+			uncertain: this.#uncertain,
+			allowCancel: this.#canCancel,
+			hidden,
+		};
+		const prev = this.#lastRender;
+		if (
+			prev &&
+			prev.runId === next.runId &&
+			prev.status === next.status &&
+			prev.canCancel === next.canCancel &&
+			prev.busy === next.busy &&
+			prev.uncertain === next.uncertain &&
+			prev.allowCancel === next.allowCancel &&
+			prev.hidden === next.hidden
+		)
+			return;
+		this.#lastRender = next;
 		this.#changed();
 	}
 

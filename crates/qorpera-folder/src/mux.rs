@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 
 const READ_BUF_BYTES: usize = 128 * 1024;
 const MAX_PENDING_BYTES: usize = 256 * 1024;
+const MAX_READ_BYTES_PER_TURN: usize = 256 * 1024;
+const MAX_READS_PER_TURN: usize = 4;
 const SHRINK_THRESHOLD_BYTES: usize = 64 * 1024;
 const HALF_CLOSE_GRACE: Duration = Duration::from_millis(200);
 const WAKE_TOKEN: u64 = 0;
@@ -23,10 +25,39 @@ struct NewPair {
 	guard: Box<dyn Send + 'static>,
 }
 
+struct PendingState {
+	queue: Vec<NewPair>,
+	closed: bool,
+}
+
 struct MuxInner {
 	wake_fd: RawFd,
-	pending: Mutex<Vec<NewPair>>,
+	pending: Mutex<PendingState>,
 	stopped: AtomicBool,
+}
+
+impl MuxInner {
+	fn mark_stopped_and_drain(&self) {
+		self.stopped.store(true, Ordering::Release);
+		let dropped = {
+			let mut state = self.pending.lock().unwrap();
+			state.closed = true;
+			std::mem::take(&mut state.queue)
+		};
+		for pair in dropped {
+			pair.a.shutdown();
+			pair.b.shutdown();
+			drop(pair);
+		}
+	}
+}
+
+struct StopOnExit<'a>(&'a MuxInner);
+
+impl Drop for StopOnExit<'_> {
+	fn drop(&mut self) {
+		self.0.mark_stopped_and_drain();
+	}
 }
 
 impl Drop for MuxInner {
@@ -64,7 +95,7 @@ impl Mux {
 		}
 		let inner = Arc::new(MuxInner {
 			wake_fd,
-			pending: Mutex::new(Vec::new()),
+			pending: Mutex::new(PendingState { queue: Vec::new(), closed: false }),
 			stopped: AtomicBool::new(false),
 		});
 		let loop_inner = Arc::clone(&inner);
@@ -78,10 +109,27 @@ impl Mux {
 		Ok(Self { inner })
 	}
 
+	pub fn is_stopped(&self) -> bool {
+		self.inner.stopped.load(Ordering::Acquire)
+	}
+
 	pub fn add(&self, a: Stream, b: Stream, guard: impl Send + 'static) -> io::Result<()> {
+		if self.inner.stopped.load(Ordering::Acquire) {
+			a.shutdown();
+			b.shutdown();
+			return Err(io::Error::new(io::ErrorKind::BrokenPipe, "mux stopped"));
+		}
 		a.set_nonblocking(true)?;
 		b.set_nonblocking(true)?;
-		self.inner.pending.lock().unwrap().push(NewPair { a, b, guard: Box::new(guard) });
+		{
+			let mut state = self.inner.pending.lock().unwrap();
+			if state.closed {
+				a.shutdown();
+				b.shutdown();
+				return Err(io::Error::new(io::ErrorKind::BrokenPipe, "mux stopped"));
+			}
+			state.queue.push(NewPair { a, b, guard: Box::new(guard) });
+		}
 		wake_eventfd(self.inner.wake_fd);
 		Ok(())
 	}
@@ -150,6 +198,7 @@ enum Step {
 }
 
 fn event_loop(epfd: RawFd, inner: Arc<MuxInner>) {
+	let _stop = StopOnExit(&inner);
 	let mut conns: HashMap<u64, Conn> = HashMap::new();
 	let mut next_id: u64 = 1;
 	let mut scratch = vec![0u8; READ_BUF_BYTES];
@@ -191,23 +240,26 @@ fn event_loop(epfd: RawFd, inner: Arc<MuxInner>) {
 		sweep_deadlines(epfd, &mut conns);
 	}
 
+	inner.mark_stopped_and_drain();
 	let ids: Vec<u64> = conns.keys().copied().collect();
 	for id in ids {
 		remove_conn(epfd, &mut conns, id, true);
 	}
-	// SAFETY: epfd is owned solely by event_loop.
-	unsafe {
-		libc::close(epfd);
+	if epfd >= 0 {
+		// SAFETY: epfd is owned solely by event_loop.
+		unsafe {
+			libc::close(epfd);
+		}
 	}
 }
 
 fn admit_pending(epfd: RawFd, inner: &MuxInner, conns: &mut HashMap<u64, Conn>, next_id: &mut u64) {
 	let incoming = {
-		let mut pending = inner.pending.lock().unwrap();
-		if pending.is_empty() {
+		let mut state = inner.pending.lock().unwrap();
+		if state.queue.is_empty() {
 			return;
 		}
-		std::mem::take(&mut *pending)
+		std::mem::take(&mut state.queue)
 	};
 	let init_events = (libc::EPOLLIN | libc::EPOLLRDHUP) as u32;
 	for pair in incoming {
@@ -424,7 +476,10 @@ fn pump_read(
 	src_eof: &mut bool,
 	scratch: &mut [u8],
 ) -> io::Result<()> {
-	while !*src_eof && q.len() < MAX_PENDING_BYTES {
+	let mut bytes = 0usize;
+	let mut reads = 0usize;
+	// WHY: Bound work per epoll readiness event so a saturating bulk stream cannot starve peer connections or sweeps.
+	while !*src_eof && q.len() < MAX_PENDING_BYTES && bytes < MAX_READ_BYTES_PER_TURN && reads < MAX_READS_PER_TURN {
 		let n = match src.read(scratch) {
 			Ok(0) => {
 				*src_eof = true;
@@ -435,6 +490,8 @@ fn pump_read(
 			Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
 			Err(e) => return Err(e),
 		};
+		bytes += n;
+		reads += 1;
 		if q.is_empty() {
 			let mut pos = 0;
 			while pos < n {
@@ -508,5 +565,104 @@ impl Drop for WorkerPool {
 		let (lock, wake) = &*self.state;
 		lock.lock().unwrap().stopped = true;
 		wake.notify_all();
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use std::os::unix::net::UnixStream;
+	use std::sync::atomic::AtomicUsize;
+
+	struct DropCounter(Arc<AtomicUsize>);
+
+	impl Drop for DropCounter {
+		fn drop(&mut self) {
+			self.0.fetch_add(1, Ordering::AcqRel);
+		}
+	}
+
+	#[test]
+	fn event_loop_exit_marks_stopped_drains_pending_and_rejects_new_adds() {
+		// SAFETY: creating a valid non-blocking eventfd for unit test teardown verification.
+		let wake_fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+		assert!(wake_fd >= 0);
+		let inner = Arc::new(MuxInner {
+			wake_fd,
+			pending: Mutex::new(PendingState { queue: Vec::new(), closed: false }),
+			stopped: AtomicBool::new(false),
+		});
+		let mux = Mux { inner: Arc::clone(&inner) };
+		let dropped = Arc::new(AtomicUsize::new(0));
+		let (a1, _a2) = UnixStream::pair().unwrap();
+		let (b1, _b2) = UnixStream::pair().unwrap();
+		mux.add(Stream::Unix(a1), Stream::Unix(b1), DropCounter(Arc::clone(&dropped))).unwrap();
+
+		event_loop(-1, Arc::clone(&inner));
+
+		assert!(mux.is_stopped());
+		assert_eq!(dropped.load(Ordering::Acquire), 1);
+
+		let (a3, _a4) = UnixStream::pair().unwrap();
+		let (b3, _b4) = UnixStream::pair().unwrap();
+		let err = mux.add(Stream::Unix(a3), Stream::Unix(b3), DropCounter(Arc::clone(&dropped))).unwrap_err();
+		assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+		assert_eq!(dropped.load(Ordering::Acquire), 2);
+	}
+
+	#[test]
+	fn bulk_stream_does_not_starve_concurrent_interactive_pair() {
+		let mux = Mux::spawn("test-mux-fair").unwrap();
+		let (mut bulk_writer, bulk_a) = UnixStream::pair().unwrap();
+		let (bulk_b, mut bulk_reader) = UnixStream::pair().unwrap();
+		let (mut ping_client, ping_a) = UnixStream::pair().unwrap();
+		let (ping_b, mut ping_server) = UnixStream::pair().unwrap();
+
+		mux.add(Stream::Unix(bulk_a), Stream::Unix(bulk_b), ()).unwrap();
+		mux.add(Stream::Unix(ping_a), Stream::Unix(ping_b), ()).unwrap();
+
+		let total_bytes: usize = 8 * 1024 * 1024;
+		let writer_thread = std::thread::spawn(move || {
+			let chunk = vec![0x5au8; 64 * 1024];
+			let mut sent = 0;
+			while sent < total_bytes {
+				let n = (total_bytes - sent).min(chunk.len());
+				bulk_writer.write_all(&chunk[..n]).unwrap();
+				sent += n;
+			}
+			let _ = bulk_writer.shutdown(std::net::Shutdown::Write);
+		});
+		let reader_thread = std::thread::spawn(move || {
+			let mut buf = vec![0u8; 64 * 1024];
+			let mut got = 0;
+			loop {
+				let n = bulk_reader.read(&mut buf).unwrap();
+				if n == 0 {
+					break;
+				}
+				got += n;
+			}
+			got
+		});
+		let server_thread = std::thread::spawn(move || {
+			let mut buf = [0u8; 64];
+			for _ in 0..32 {
+				ping_server.read_exact(&mut buf).unwrap();
+				ping_server.write_all(&buf).unwrap();
+			}
+		});
+
+		let mut req = [0x11u8; 64];
+		let mut rep = [0u8; 64];
+		for i in 0..32u8 {
+			req[0] = i;
+			ping_client.write_all(&req).unwrap();
+			ping_client.read_exact(&mut rep).unwrap();
+			assert_eq!(rep, req);
+		}
+		let _ = ping_client.shutdown(std::net::Shutdown::Both);
+		server_thread.join().unwrap();
+		writer_thread.join().unwrap();
+		assert_eq!(reader_thread.join().unwrap(), total_bytes);
 	}
 }

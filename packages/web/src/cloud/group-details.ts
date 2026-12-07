@@ -23,13 +23,11 @@ export async function listGroupChatDetails(
 	signal: AbortSignal,
 ): Promise<GroupChatDetails[]> {
 	const response = await withCloudDeadline(
-		() => cloud.rpc("qorpera_list_company_rooms", { p_profile_id: profileId }),
+		(deadline) => cloud.rpc("qorpera_list_company_rooms", { p_profile_id: profileId }, deadline),
 		10_000,
 		signal,
 	);
 	signal.throwIfAborted();
-	// An archived room can be created before it ever owns a conversation. It
-	// has no avatar to render; malformed non-null session identities still fail.
 	const rooms = array(response, "group chats")
 		.map((value) => cloudRecord(value, "group chat"))
 		.filter((room) => room.sessionId !== null)
@@ -39,7 +37,6 @@ export async function listGroupChatDetails(
 	return rooms;
 }
 
-/** Membership comes from the room, never from its title or transcript authors. */
 export async function readGroupChatDetails(
 	cloud: Cloud,
 	session: HostedSession,

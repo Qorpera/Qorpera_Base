@@ -1,15 +1,4 @@
 <!doctype html>
-<!-- The frame an HTML page from the Company File runs in (src/ui/page-frame.ts). Its frame and public/_headers
-     sandbox it with no origin, so the page reaches none of this site's cookies, storage or sign-in. This policy lets
-     the page's own inline styles and scripts run and loads nothing from the network; eval adds nothing a page's own
-     scripts can't do in here, and some inlined libraries need it. No browser lets a policy stop WebRTC, so before the
-     page runs its WebRTC interfaces go, and a frame put into the page goes before it loads (a frame would be a window of
-     its own, with them). The frame waits for its page from the app that framed it, then becomes that page. Escape
-     pressed in the page (and not taken by it) is passed to the app, which has no other way to hear a key pressed in
-     here: it closes what the page is shown in, as Escape does everywhere else. An interface app's page is handed one
-     message port with it, which only this document holds: its `qorpera` object reads the company's data through it,
-     and asks for a change, which the app makes only when the member allows it outside this frame; and a link the
-     member clicks in the page goes to the app over it, which opens what it allows: the frame follows no link itself. -->
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -20,10 +9,8 @@
 <script>
 "use strict";
 (() => {
-	// Only a frame shows a page, and only the one its own app hands it.
 	if (window.parent === window) return;
 	const app = window.parent;
-	// Every function used below is taken now, before the page runs, so the page can't change what it does.
 	const apply = Reflect.apply;
 	const define = (target, name, value) =>
 		Object.defineProperty(target, name, { value, writable: false, configurable: false });
@@ -38,6 +25,40 @@
 	const remove = Element.prototype.remove;
 	const observe = MutationObserver.prototype.observe;
 	const attachShadow = Element.prototype.attachShadow;
+	const createElement = Document.prototype.createElement;
+	const createElementNS = Document.prototype.createElementNS;
+	const createDocumentFragment = Document.prototype.createDocumentFragment;
+	const queryDocument = Document.prototype.querySelectorAll;
+	const nativeAppendChild = Node.prototype.appendChild;
+	const nativeInsertBefore = Node.prototype.insertBefore;
+	const nativeReplaceChild = Node.prototype.replaceChild;
+	const nativeRemoveChild = Node.prototype.removeChild;
+	const nativeInsertAdjacentElement = Element.prototype.insertAdjacentElement;
+	const nativeInsertAdjacentHTML = Element.prototype.insertAdjacentHTML;
+	const nativeReplaceChildren = Element.prototype.replaceChildren;
+	const nativeFragmentReplaceChildren = DocumentFragment.prototype.replaceChildren;
+	const nativeReplaceWith = Element.prototype.replaceWith;
+	const nativeBefore = Element.prototype.before;
+	const nativeAfter = Element.prototype.after;
+	const nativePrepend = Element.prototype.prepend;
+	const nativeAppend = Element.prototype.append;
+	const nativeInnerHtml = Object.getOwnPropertyDescriptor(Element.prototype, "innerHTML");
+	const nativeOuterHtml = Object.getOwnPropertyDescriptor(Element.prototype, "outerHTML");
+	const nativeShadowInnerHtml = Object.getOwnPropertyDescriptor(ShadowRoot.prototype, "innerHTML");
+	const nativeInsertNode = Range.prototype.insertNode;
+	const nativeCreateContextualFragment = Range.prototype.createContextualFragment;
+	const templateContent =
+		typeof HTMLTemplateElement === "function" ? getter(HTMLTemplateElement.prototype, "content") : null;
+	const namespaceOf = getter(Element.prototype, "namespaceURI");
+	const localNameOf = getter(Element.prototype, "localName");
+	const firstChildOf = getter(Node.prototype, "firstChild");
+	const parentNodeOf = getter(Node.prototype, "parentNode");
+	const doctypeOf = getter(Document.prototype, "doctype");
+	const documentElementOf = getter(Document.prototype, "documentElement");
+	const Parser = DOMParser;
+	const parseHtml = DOMParser.prototype.parseFromString;
+	const Serializer = XMLSerializer;
+	const serializeNode = XMLSerializer.prototype.serializeToString;
 	const [open, write, close] = ["open", "write", "close"].map((name) => Document.prototype[name]);
 	const listen = EventTarget.prototype.addEventListener;
 	const later = setTimeout;
@@ -62,29 +83,40 @@
 	const removeAttribute = Element.prototype.removeAttribute;
 	const removeAttributeNS = Element.prototype.removeAttributeNS;
 	const codeAt = String.prototype.charCodeAt;
+	const lowerStr = String.prototype.toLowerCase;
+	const indexOfStr = String.prototype.indexOf;
+	const sliceStr = String.prototype.slice;
+	const toStr = String;
+	const testRe = RegExp.prototype.test;
+	const hasSet = Set.prototype.has;
 	const linkOf = WeakMap.prototype.get;
 	const setLink = WeakMap.prototype.set;
 	const removeLink = WeakMap.prototype.delete;
 	const inSet = WeakSet.prototype.has;
 	const addTo = WeakSet.prototype.add;
-	// Options handed to the browser are objects with no prototype: a property the page puts on Object.prototype
-	// (`clonable`, a throwing `attributeFilter`) is never read from them.
 	const create = Object.create;
 	const watching = create(null);
 	watching.childList = true;
 	watching.subtree = true;
 
-	// WebRTC reaches the network whatever the policy says (STUN and TURN servers, and the names they are given), so its
-	// interfaces are gone for good.
 	for (const name of Object.getOwnPropertyNames(window)) if (/^(?:webkit|moz)?RTC/.test(name)) define(window, name, undefined);
-	// A picture-in-picture window would be a window of its own too.
-	if ("documentPictureInPicture" in window) define(window, "documentPictureInPicture", undefined);
-	if ("SharedWorker" in window) define(window, "SharedWorker", undefined);
-	// WHY: a worker still has some of WebRTC's interfaces; each worker the page starts, and each it starts in turn,
-	// runs this first, from its own source text, before what the page gave it.
+	for (const name of [
+		"documentPictureInPicture",
+		"SharedWorker",
+		"ServiceWorker",
+		"ServiceWorkerContainer",
+		"ServiceWorkerRegistration",
+	])
+		if (name in window) define(window, name, undefined);
+	// WHY: a worker still has WebRTC and SharedWorker interfaces; each worker runs this before loading its own module.
 	const guardWorkers = function guard(scope, source) {
 		for (const name of Object.getOwnPropertyNames(scope))
 			if (/^(?:webkit|moz)?RTC/.test(name))
+				try {
+					Object.defineProperty(scope, name, { value: undefined, writable: false, configurable: false });
+				} catch {}
+		for (const name of ["SharedWorker", "ServiceWorker", "ServiceWorkerContainer", "ServiceWorkerRegistration"])
+			if (name in scope)
 				try {
 					Object.defineProperty(scope, name, { value: undefined, writable: false, configurable: false });
 				} catch {}
@@ -94,6 +126,8 @@
 		const BlobOf = scope.Blob;
 		const quote = scope.JSON.stringify;
 		const call = scope.Reflect.apply;
+		const makeObj = scope.Object.create;
+		const toText = scope.String;
 		const Request = scope.XMLHttpRequest;
 		const part = (name) => Request && scope.Object.getOwnPropertyDescriptor(Request.prototype, name);
 		const [open, send, status, text] = ["open", "send", "status", "responseText"].map(part);
@@ -112,8 +146,7 @@
 				binary += call(fromCodes, null, call(piece, bytes, [at, at + 32768]));
 			return `data:text/javascript;base64,${toBase64(binary)}`;
 		};
-		// WHY: in this opaque-origin frame a module worker starts from a data: address, never from a blob; its source is
-		// read here and run after the guard, and a data: worker keeps the frame's policy.
+		// WHY: opaque-origin module workers load from data: URLs; loading user code via dynamic import prevents static import hoisting.
 		const sourceOf = (address) => {
 			if (!open || !/^(?:blob|data):/i.test(address)) return null;
 			try {
@@ -126,20 +159,31 @@
 			}
 		};
 		const started = function Worker(address, options) {
-			const module = options && options.type === "module";
-			const own = module ? sourceOf(String(address)) : null;
+			const target = toText(address);
+			const safeOptions = makeObj(null);
+			if (options !== undefined && options !== null) {
+				const type = options.type;
+				const credentials = options.credentials;
+				const name = options.name;
+				if (type !== undefined) safeOptions.type = toText(type);
+				if (credentials !== undefined) safeOptions.credentials = toText(credentials);
+				if (name !== undefined) safeOptions.name = toText(name);
+			}
+			const module = safeOptions.type === "module";
+			const own = module ? sourceOf(target) : null;
 			const run = module ? "await import(" : "importScripts(";
 			if (own !== null) {
-				const data = dataOf(`((s) => (0, eval)("(" + s + ")")(self, s))(${quote(source)});\n${own}`);
-				if (data.length <= URL_CHARS) return new Real(data, options);
+				const ownUrl = dataOf(own);
+				const data = dataOf(`((s) => (0, eval)("(" + s + ")")(self, s))(${quote(source)});\nawait import(${quote(ownUrl)});`);
+				if (data.length <= URL_CHARS) return new Real(data, safeOptions);
 				try {
 					call(logError, consoleOf, [
 						`Qorpera: a module worker of ${Math.ceil(((data.length - 28) * 3) / 4096)} KiB is too large to start here (at most 1,532 KiB)`,
 					]);
 				} catch {}
 			}
-			const body = `(${source})(self, ${quote(source)});\n${run}${quote(String(address))});`;
-			return new Real(make(new BlobOf([body], { type: "text/javascript" })), options);
+			const body = `(${source})(self, ${quote(source)});\n${run}${quote(target)});`;
+			return new Real(make(new BlobOf([body], { type: "text/javascript" })), safeOptions);
 		};
 		started.prototype = Real.prototype;
 		Object.defineProperty(Real.prototype, "constructor", { value: started, writable: false, configurable: false });
@@ -147,20 +191,247 @@
 	};
 	guardWorkers(window, `${guardWorkers}`);
 
-	// A frame inside the page would be a window of its own, with WebRTC. Each one is taken out as soon as it is put
-	// into the page or into a shadow tree, before it loads: the document and every shadow root are watched from the
-	// start. A shadow root is only ever made by attachShadow (watched at once, and never cloned along with its host);
-	// the ways to make one from markup are gone: the app takes declarative shadow roots out of the page it hands over,
-	// and the page can't write into its own parse (a write could start a template the rest of the page finishes).
+	const nullGetter = () => null;
+	for (const proto of [
+		typeof HTMLIFrameElement === "function" && HTMLIFrameElement.prototype,
+		typeof HTMLFrameElement === "function" && HTMLFrameElement.prototype,
+		typeof HTMLObjectElement === "function" && HTMLObjectElement.prototype,
+		typeof HTMLEmbedElement === "function" && HTMLEmbedElement.prototype,
+	]) {
+		if (!proto) continue;
+		for (const prop of ["contentWindow", "contentDocument"]) {
+			if (prop in proto) {
+				try {
+					Object.defineProperty(proto, prop, { get: nullGetter, configurable: false });
+				} catch {}
+			}
+		}
+		if ("getSVGDocument" in proto) {
+			try {
+				define(proto, "getSVGDocument", nullGetter);
+			} catch {}
+		}
+	}
+	try {
+		const framesDesc = Object.getOwnPropertyDescriptor(window, "frames");
+		if (!framesDesc || framesDesc.configurable)
+			Object.defineProperty(window, "frames", { value: Object.freeze([]), writable: false, configurable: false });
+	} catch {}
+
 	const frames = "iframe, frame, object, embed, portal, fencedframe";
+	const allFrames = "iframe, frame, frameset, object, embed, portal, fencedframe";
+	const FRAME_NAMES = new Set(["iframe", "frame", "frameset", "object", "embed", "portal", "fencedframe"]);
+	const FRAME_TAG_RE = /<\s*(?:iframe|frame|frameset|object|embed|portal|fencedframe)[\t\n\f\r />]/i;
 	const each = (list, act) => {
 		for (let index = apply(count, list, []) - 1; index >= 0; index--) act(apply(item, list, [index]));
 	};
+	const isForbiddenFrame = (node) => {
+		if (!node || typeof node !== "object") return false;
+		try {
+			return apply(nodeType, node, []) === 1 && apply(matches, node, [allFrames]);
+		} catch {
+			return false;
+		}
+	};
 	const strip = (node) => {
-		const type = apply(nodeType, node, []);
-		if (type === 1 && apply(matches, node, [frames])) apply(remove, node, []);
-		else if (type === 1) each(apply(within, node, [frames]), (inner) => apply(remove, inner, []));
-		else if (type === 11) each(apply(withinFragment, node, [frames]), (inner) => apply(remove, inner, []));
+		if (!node || typeof node !== "object") return;
+		let type;
+		try {
+			type = apply(nodeType, node, []);
+		} catch {
+			return;
+		}
+		if (type === 1 && apply(matches, node, [allFrames])) {
+			apply(remove, node, []);
+			return;
+		}
+		if (type === 1 || type === 11) {
+			const query = type === 1 ? within : withinFragment;
+			each(apply(query, node, [allFrames]), (inner) => apply(remove, inner, []));
+			if (templateContent) {
+				each(apply(query, node, ["template"]), (tpl) => {
+					try {
+						strip(apply(templateContent, tpl, []));
+					} catch {}
+				});
+			}
+		}
+	};
+	const cleanInsertArgs = (args) => {
+		const out = [];
+		for (let index = 0; index < args.length; index++) {
+			const entry = args[index];
+			if (isForbiddenFrame(entry)) continue;
+			if (entry && typeof entry === "object") strip(entry);
+			out[out.length] = entry;
+		}
+		return out;
+	};
+	const parseDetachedFragment = (target, text) => {
+		const isSvg =
+			target &&
+			typeof target === "object" &&
+			apply(nodeType, target, []) === 1 &&
+			apply(namespaceOf, target, []) === "http://www.w3.org/2000/svg";
+		if (isSvg && nativeInnerHtml && nativeInnerHtml.set) {
+			const holder = apply(createElementNS, document, ["http://www.w3.org/2000/svg", apply(localNameOf, target, [])]);
+			apply(nativeInnerHtml.set, holder, [text]);
+			strip(holder);
+			const frag = apply(createDocumentFragment, document, []);
+			let child;
+			while ((child = apply(firstChildOf, holder, []))) apply(nativeAppendChild, frag, [child]);
+			return frag;
+		}
+		const holder = apply(createElement, document, ["template"]);
+		if (nativeInnerHtml && nativeInnerHtml.set) apply(nativeInnerHtml.set, holder, [text]);
+		const frag = templateContent ? apply(templateContent, holder, []) : holder;
+		strip(frag);
+		return frag;
+	};
+	// WHY: MutationObserver fires in a microtask, so frame creation and DOM insertion must strip synchronously to block window[0].
+	define(Document.prototype, "createElement", function createElementSafe(tagName, options) {
+		if (apply(hasSet, FRAME_NAMES, [apply(lowerStr, toStr(tagName), [])]))
+			return apply(createElement, this, ["qorpera-blocked"]);
+		return options === undefined
+			? apply(createElement, this, [tagName])
+			: apply(createElement, this, [tagName, options]);
+	});
+	define(Document.prototype, "createElementNS", function createElementNSSafe(ns, qualifiedName, options) {
+		const raw = apply(lowerStr, toStr(qualifiedName), []);
+		const colon = apply(indexOfStr, raw, [":"]);
+		const local = colon === -1 ? raw : apply(sliceStr, raw, [colon + 1]);
+		if (apply(hasSet, FRAME_NAMES, [local])) return apply(createElement, this, ["qorpera-blocked"]);
+		return options === undefined
+			? apply(createElementNS, this, [ns, qualifiedName])
+			: apply(createElementNS, this, [ns, qualifiedName, options]);
+	});
+	define(Node.prototype, "appendChild", function appendChildSafe(child) {
+		if (isForbiddenFrame(child)) return child;
+		strip(child);
+		return apply(nativeAppendChild, this, [child]);
+	});
+	define(Node.prototype, "insertBefore", function insertBeforeSafe(node, ref) {
+		if (isForbiddenFrame(node)) return node;
+		strip(node);
+		return apply(nativeInsertBefore, this, [node, ref]);
+	});
+	define(Node.prototype, "replaceChild", function replaceChildSafe(node, child) {
+		if (isForbiddenFrame(node)) {
+			if (child && apply(parentNodeOf, child, []) === this) apply(nativeRemoveChild, this, [child]);
+			return child;
+		}
+		strip(node);
+		return apply(nativeReplaceChild, this, [node, child]);
+	});
+	for (const [proto, name] of [
+		[Element.prototype, "append"],
+		[Element.prototype, "prepend"],
+		[Element.prototype, "before"],
+		[Element.prototype, "after"],
+		[Element.prototype, "replaceWith"],
+		[Element.prototype, "replaceChildren"],
+		[Document.prototype, "append"],
+		[Document.prototype, "prepend"],
+		[Document.prototype, "replaceChildren"],
+		[DocumentFragment.prototype, "append"],
+		[DocumentFragment.prototype, "prepend"],
+		[DocumentFragment.prototype, "replaceChildren"],
+	]) {
+		const nativeMethod = proto[name];
+		if (typeof nativeMethod !== "function") continue;
+		define(proto, name, function mutateSafe(...args) {
+			return apply(nativeMethod, this, cleanInsertArgs(args));
+		});
+	}
+	define(Element.prototype, "insertAdjacentElement", function insertAdjacentElementSafe(where, element) {
+		if (isForbiddenFrame(element)) return null;
+		strip(element);
+		return apply(nativeInsertAdjacentElement, this, [where, element]);
+	});
+	define(Element.prototype, "insertAdjacentHTML", function insertAdjacentHTMLSafe(position, value) {
+		const text = toStr(value);
+		if (!apply(testRe, FRAME_TAG_RE, [text])) return apply(nativeInsertAdjacentHTML, this, [position, text]);
+		const frag = parseDetachedFragment(this, text);
+		const where = apply(lowerStr, toStr(position), []);
+		if (where === "beforebegin") apply(nativeBefore, this, [frag]);
+		else if (where === "afterbegin") apply(nativePrepend, this, [frag]);
+		else if (where === "beforeend") apply(nativeAppend, this, [frag]);
+		else if (where === "afterend") apply(nativeAfter, this, [frag]);
+		else apply(nativeInsertAdjacentHTML, this, [position, ""]);
+	});
+	if (nativeInnerHtml && nativeInnerHtml.set) {
+		Object.defineProperty(Element.prototype, "innerHTML", {
+			configurable: false,
+			enumerable: true,
+			get: nativeInnerHtml.get,
+			set(value) {
+				const text = toStr(value);
+				if (!apply(testRe, FRAME_TAG_RE, [text])) return apply(nativeInnerHtml.set, this, [text]);
+				const frag = parseDetachedFragment(this, text);
+				apply(nativeReplaceChildren, this, [frag]);
+			},
+		});
+	}
+	if (nativeOuterHtml && nativeOuterHtml.set) {
+		Object.defineProperty(Element.prototype, "outerHTML", {
+			configurable: false,
+			enumerable: true,
+			get: nativeOuterHtml.get,
+			set(value) {
+				const text = toStr(value);
+				if (!apply(testRe, FRAME_TAG_RE, [text])) return apply(nativeOuterHtml.set, this, [text]);
+				const frag = parseDetachedFragment(this, text);
+				apply(nativeReplaceWith, this, [frag]);
+			},
+		});
+	}
+	if (nativeShadowInnerHtml && nativeShadowInnerHtml.set) {
+		Object.defineProperty(ShadowRoot.prototype, "innerHTML", {
+			configurable: false,
+			enumerable: true,
+			get: nativeShadowInnerHtml.get,
+			set(value) {
+				const text = toStr(value);
+				if (!apply(testRe, FRAME_TAG_RE, [text])) return apply(nativeShadowInnerHtml.set, this, [text]);
+				const frag = parseDetachedFragment(this, text);
+				apply(nativeFragmentReplaceChildren, this, [frag]);
+			},
+		});
+	}
+	define(Range.prototype, "insertNode", function insertNodeSafe(node) {
+		if (isForbiddenFrame(node)) return;
+		strip(node);
+		return apply(nativeInsertNode, this, [node]);
+	});
+	define(Range.prototype, "createContextualFragment", function createContextualFragmentSafe(html) {
+		const frag = apply(nativeCreateContextualFragment, this, [html]);
+		strip(frag);
+		return frag;
+	});
+	const stripMarkupFrames = (html) => {
+		if (!apply(testRe, FRAME_TAG_RE, [html])) return html;
+		const parsed = apply(parseHtml, new Parser(), [html, "text/html"]);
+		let found = false;
+		const walk = (root, query) => {
+			if (!root) return;
+			const foundFrames = apply(query, root, [allFrames]);
+			if (apply(count, foundFrames, []) > 0) {
+				found = true;
+				each(foundFrames, (inner) => apply(remove, inner, []));
+			}
+			if (templateContent) {
+				each(apply(query, root, ["template"]), (tpl) => {
+					try {
+						walk(apply(templateContent, tpl, []), withinFragment);
+					} catch {}
+				});
+			}
+		};
+		walk(parsed, queryDocument);
+		if (!found) return html;
+		const doctype = apply(doctypeOf, parsed, []);
+		const dt = doctype ? apply(serializeNode, new Serializer(), [doctype]) : "";
+		return `${dt}${apply(nativeOuterHtml.get, apply(documentElementOf, parsed, []), [])}`;
 	};
 	let seenFiles = null;
 	const watcher = new MutationObserver((records) => {
@@ -171,26 +442,6 @@
 	const watch = (target) => apply(observe, watcher, [target, watching]);
 	watch(document);
 
-	// Links (deploy/first-node/RUNTIME-INTERFACE-APPS.md §4). The frame follows no link itself: in an app's page a
-	// click on one is stopped, and where it leads goes to the app, which opens what it allows (`follow`, there once
-	// an app's page is handed over with its port; without it nothing below does anything).
-	// - The link is noted on the click's way down, before any handler of the page has the click: at the window, which
-	//   is heard first, and at the root of each shadow tree, where a closed tree's own nodes still show. It is the
-	//   innermost link on the click's path, also one around a slot that the clicked node sits in.
-	// - The click is settled when the page's handlers are done with it, and by what the browser itself then says of
-	//   it: a click a handler took, in any way a handler can, is the page's. Nothing the page reads or says of a
-	//   click is changed for that. The frame is heard behind the page's handlers: at the window, for a click that
-	//   travels all the way, and on every node of the click's path, each way, for a click a handler stops there.
-	//   Those listeners are put last again at every click, so a handler the page added since still comes first.
-	// - A handler that stops the click at once (stopImmediatePropagation) keeps every later listener from it, and so
-	//   do the two places where the frame cannot be behind the page's handlers in time: the window on the click's
-	//   way down, and a closed shadow tree's root on the way down. A click stopped so is settled when the handler
-	//   that stopped it returns (each handler of a real click runs on an empty stack, so that is before the browser
-	//   acts on the click).
-	// - Settling a click the page left alone keeps the browser from following the link, and sends where it leads once
-	//   the click is over. A click settled while a passive handler has it cannot be stopped; the link's address is
-	//   taken out of the link for as long as the click lasts instead (`park`).
-	// - A click a script made opens nothing: it is stopped on its way down, and never sent.
 	const links = "a[*|href], area[href]";
 	const clicked = new WeakMap();
 	const settled = new WeakSet();
@@ -201,13 +452,9 @@
 		try {
 			return apply(nodeType, node, []) === 1 && apply(matches, node, [links]);
 		} catch {
-			// The window is on the path too, and is no node.
 			return false;
 		}
 	};
-	// A jump inside the page (#…) is the page's own, like any click its scripts handle, and a javascript: address is
-	// the browser's to run or not, as before (Chromium runs none in this frame): neither is a place to go. Read as the
-	// browser reads an address: what it skips in front is skipped, and the scheme counts in any case.
 	const ownLink = (href) => {
 		let at = 0;
 		while (apply(codeAt, href, [at]) <= 32) at++;
@@ -217,16 +464,12 @@
 			if ((apply(codeAt, href, [at + index]) | 32) !== apply(codeAt, scheme, [index])) return false;
 		return apply(codeAt, href, [at + 10]) === 58;
 	};
-	// Where a link leads, as it is written now (a handler of the page may have changed it), or null for the page's own.
 	const older = "http://www.w3.org/1999/xlink";
 	const placeOf = (link) => {
 		let href = apply(attribute, link, ["href"]);
 		if (href === null) href = apply(attributeNS, link, [older, "href"]);
 		return typeof href === "string" && !ownLink(href) ? href : null;
 	};
-	// A click that a passive handler has at the moment cannot be stopped by anyone, the frame included. The link is
-	// then kept from leading anywhere while the click ends: its address is taken out of it, and put back once the
-	// click is over, unless the page has written one meanwhile.
 	const park = (link) => {
 		const plain = apply(attribute, link, ["href"]);
 		const drawn = apply(attributeNS, link, [older, "href"]);
@@ -241,21 +484,16 @@
 			0,
 		]);
 	};
-	// Once for each click, when the page's handlers are done with it.
 	const settle = (click) => {
 		const link = apply(linkOf, clicked, [click]);
 		if (!link || apply(inSet, settled, [click])) return;
 		apply(addTo, settled, [click]);
-		// A click the page took is the page's, and one that stays in the page is the browser's.
 		const href = apply(prevented, click, []) ? null : placeOf(link);
 		if (href === null) return;
 		apply(prevent, click, []);
 		if (!apply(prevented, click, [])) park(link);
-		// Only a click the member made goes on, once it is over, to where the link led when it was settled.
 		if (click.isTrusted === true && href.length <= 2048) apply(later, window, [() => follow(href), 0]);
 	};
-	// Heard behind the page's handlers on each node of the click's path: where one of them has stopped the click,
-	// no node after this one hears it, so this is where it is settled.
 	const settleStopped = (click) => {
 		if (apply(inSet, stops, [click]) || (bubble && apply(bubble.get, click, []) === true)) settle(click);
 	};
@@ -273,14 +511,10 @@
 		} catch {}
 		if (!link) return;
 		apply(setLink, clicked, [click, link]);
-		// A click a script made: stopped here and now, wherever it would travel, and no listener is moved for it (it
-		// may run inside a real click, whose listeners are being heard).
 		if (click.isTrusted !== true) {
 			if (placeOf(link) !== null) apply(prevent, click, []);
 			return;
 		}
-		// Not on the node that is hearing this very listener, on the way down: a listener put there now is not heard
-		// for this click (`unheard`).
 		const here = apply(currentOf, click, []);
 		for (let index = 0; index < path.length; index++) {
 			try {
@@ -289,14 +523,10 @@
 			} catch {}
 		}
 	};
-	// Heard first at the window (it is listened for before the page is written).
 	const hear = (click) => {
 		noteLink(click);
 		if (click.isTrusted === true) last(window, settle, false);
 	};
-	// The ways a handler stops a click from travelling on. They do what they did. A link's click that no listener of
-	// the frame will hear after the handler that stopped it is settled when that handler returns, or at once when a
-	// script made the click (its handlers do not run on an empty stack).
 	const unheard = (event) =>
 		apply(phaseOf, event, []) === 1 &&
 		(apply(currentOf, event, []) === window || apply(inSet, closed, [apply(currentOf, event, [])]));
@@ -315,7 +545,6 @@
 		stopping(this, true);
 		apply(stopNow, this, []);
 	};
-	// (The older way to say it, where a browser has it.)
 	if (bubble)
 		Object.defineProperty(Event.prototype, "cancelBubble", {
 			configurable: true,
@@ -348,7 +577,6 @@
 	])
 		if (name in target) define(target, name, undefined);
 
-	// The page can't write into itself, during its parse or after.
 	define(Document.prototype, "write", function writeRefused() {});
 	define(Document.prototype, "writeln", function writelnRefused() {});
 	define(Document.prototype, "open", function openRefused() {
@@ -414,24 +642,7 @@
 		return text === "" ? null : text;
 	};
 
-	// An interface app's live data (deploy/first-node/RUNTIME-INTERFACE-APPS.md §5) comes over the one port the app hands
-	// over with the page: kept in here, never on the page's reach, so only this document's own window ever talks to the
-	// app, and a document the frame later shows has none. The page gets a frozen `qorpera` object whose calls go out on
-	// it; the app checks each. A call that asks for a change (answer, setRow, addRow) or a note (tell) changes and sends
-	// nothing here: the app shows the member what it would save or send, outside this frame, and the promise settles
-	// once the member chose. A link the
-	// member clicked goes out on it too (`follow`), from this document alone: the page's object has no call for it.
-	// A question of the company's databases the page watches (`watch`) is asked once and its listener called with the
-	// answer; the app then sends each new answer with the watch's id, and only that watch's listener hears it. The
-	// platform's own numbers are asked the same way, as questions of the database `qorpera` (`qorpera/money-now`): the
-	// app asks them again on its own clock and sends only an answer that changed, with a watch id below zero. Its
-	// answers are handled here with plain callbacks, never a promise, so nothing the page changes on Promise or Object
-	// stands between an answer and its listener. A watch the app refuses to start calls the page's `failed`, when it
-	// gave one, once with the app's words; what goes wrong after a watch started is not shown (the page keeps what it
-	// shows).
 	const send = MessagePort.prototype.postMessage;
-	// An event's data is read with the browser's own getter: a page that redefines it would be handed the event, and
-	// through it the port.
 	const dataOf = getter(MessageEvent.prototype, "data");
 	const startPort = MessagePort.prototype.start;
 	const freeze = Object.freeze;
@@ -486,7 +697,6 @@
 					reject(new ErrorOf("The app could not read that"));
 				}
 			});
-		// A call answered to plain callbacks. One that can't be sent (its values can't be copied) is answered at once.
 		const ask = (method, params, done, failed) => {
 			const id = ++next;
 			apply(set, pending, [id, [done, failed]]);
@@ -576,7 +786,6 @@
 			table: freeze((name) => call("table", { name: String(name) })),
 			todos: freeze(() => call("todos", {})),
 			agents: freeze(() => call("agents", {})),
-			// The company's reading of itself, its agents and whether it can run, as plain names (app/company-reading.ts).
 			reading: freeze(() => call("reading", {})),
 			questions: freeze(() => call("questions", {})),
 			answer: freeze((id, value) => call("answer", { id: String(id), value })),
@@ -593,8 +802,6 @@
 				return call("act", { name: target, params: params === undefined ? {} : params });
 			}),
 			watch: freeze(watchQuestion),
-			// A note to the app's owner, about a thing in the app: the member writes it on the app's bar, where `text` is
-			// only the draft they start from.
 			tell: freeze((note) => {
 				const given = note !== null && typeof note === "object" ? note : {};
 				const kept = (value) => (value === undefined || value === null ? null : String(value));
@@ -606,7 +813,6 @@
 				if (typeof listener === "function") apply(push, changes, [listener]);
 			}),
 		});
-		// Sent as a call, so the app counts it as one; nothing here waits for its answer.
 		const follow = (href) =>
 			apply(send, port, [{ type: "qorpera-app-call", id: ++next, method: "open", params: { href } }]);
 		return { page, follow, fileUrl, readFile };
@@ -838,7 +1044,9 @@
 			for (const pair of data.files)
 				if (Array.isArray(pair) && typeof pair[0] === "string" && pair[1] instanceof BlobOf)
 					handed.set(pair[0], makeUrl(pair[1]));
-		const html = handed.size ? data.html.replace(TOKEN, (token) => handed.get(token) ?? token) : data.html;
+		const html = stripMarkupFrames(
+			handed.size ? data.html.replace(TOKEN, (token) => handed.get(token) ?? token) : data.html,
+		);
 		if (Array.isArray(data.missing))
 			for (const path of data.missing)
 				if (typeof path === "string") said(`${path} is not in the page's folder, so the page shows without it`);
@@ -847,17 +1055,11 @@
 		if (live) {
 			seenFiles = ownFiles(live, base);
 			define(window, "qorpera", live.page);
-			// Only for a page handed a port (an app's; the app refuses the links of any other page it hands one).
-			// Listened for now: after the document is opened, which drops the window's listeners, and before the page
-			// is written, so before any listener of the page's.
 			follow = live.follow;
 			apply(listen, window, ["click", hear, true]);
 		}
 		apply(write, document, [html]);
 		apply(close, document, []);
-		// Added once the page is written (opening the document drops the window's listeners). Passed on only after every
-		// handler of the page has had the key, also one it adds later: a page that takes Escape for itself (its own
-		// menu) keeps it.
 		apply(listen, window, [
 			"keydown",
 			function passEscape(pressed) {

@@ -110,6 +110,14 @@ export class SurfaceReports {
 		return view.el;
 	}
 
+	park(): void {
+		for (const view of this.#views.values()) view.park();
+	}
+
+	activate(): void {
+		for (const view of this.#views.values()) view.activate();
+	}
+
 	deactivate(): void {
 		for (const view of this.#views.values()) view.deactivate();
 	}

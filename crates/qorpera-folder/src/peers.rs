@@ -1,20 +1,11 @@
-//! The other programs on one `--cache-dir` (MC3a, `deploy/first-node/RUNTIME-FOLDER-MACHINE-CACHES.md` "The kernel
-//! cache"). Each one's kernel keeps cache names, attributes and pages, so a change one program makes in the shared
-//! caches is told to every other before its own reply: each listens on `<caches>/programs/<pid>.<8hex>`, forgets what
-//! it was told on its own mount, and only then answers. One JSON line per change, `{"seq":N}` back.
-//!
-//! A listener that does not answer within `WAIT` fails the teller's request (EIO); one that hears a change later than
-//! that may have answered stale meanwhile, which its handler learns as `Heard::Late`. A refused connection is a dead
-//! program, whose socket is removed. Local inode numbers are the disk's (`Local::id`), the same in every program; a cache
-//! top's folder goes by its node path, which each program maps to its own inode.
-
 use crate::local::LOCAL;
+use crate::mux::WorkerPool;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -23,26 +14,24 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// How long a teller waits for each listener's answer, and how old a change a listener takes as on time.
 pub const WAIT: Duration = Duration::from_secs(10);
-/// A longer line closes its connection.
 const LINE_MAX: usize = 1 << 20;
-/// Lines written before their answers are read, so neither side's socket buffer fills.
 const WINDOW: usize = 256;
+const PEER_WORKERS: usize = 4;
+const MAX_IDLE_PER_PEER: usize = 4;
+const LISTENER_TOKEN: u64 = 0;
+const WAKE_TOKEN: u64 = 1;
+const MAX_EVENTS: usize = 64;
 
-/// What a change made stale in another program's kernel: a cache file's attributes and pages (`ino`), and/or one name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change {
 	pub ino: Option<u64>,
 	pub name: Option<(Parent, String)>,
 }
 
-/// The folder a told name is in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Parent {
-	/// A local folder in the caches, by its inode.
 	Local(u64),
-	/// A node folder (a cache top's parent), by its path.
 	Dir(String),
 }
 
@@ -56,15 +45,11 @@ impl Change {
 	}
 }
 
-/// What a listener's handler hears. It answers once the handler returns.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Heard {
 	Change(Change),
-	/// Told more than `WAIT` after it was made: the teller has given up, and this kernel may have answered stale.
 	Late(Change),
-	/// A line that is no change. Its sender is a program of this account, so the handler forgets everything.
 	Malformed(String),
-	/// The listener can take no more changes (its socket is removed): nothing tells this program a change any more.
 	Deaf(String),
 }
 
@@ -72,7 +57,6 @@ pub enum Heard {
 #[serde(deny_unknown_fields)]
 struct Line {
 	seq: u64,
-	/// CLOCK_MONOTONIC in nanoseconds when the change was told, the same clock for every program on the machine.
 	at: u64,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	ino: Option<u64>,
@@ -82,6 +66,11 @@ struct Line {
 	up: Option<u64>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	dir: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SeqOnly {
+	seq: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -100,7 +89,6 @@ impl Line {
 		Line { seq, at, ino: change.ino, name, up, dir }
 	}
 
-	/// The change, if the line is one: local inodes have `LOCAL`, a name is one name in exactly one folder.
 	fn change(self) -> Option<Change> {
 		let local = |ino: u64| ino & LOCAL != 0;
 		if self.ino.is_some_and(|ino| !local(ino)) {
@@ -119,7 +107,6 @@ impl Line {
 	}
 }
 
-/// CLOCK_MONOTONIC in nanoseconds.
 fn now() -> u64 {
 	let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
 	// SAFETY: `t` is a valid timespec for the call to fill.
@@ -127,15 +114,12 @@ fn now() -> u64 {
 	t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
 }
 
-/// This program's socket in the programs folder. Its threads serve it until the program ends; `remove` takes its name
-/// away first, so no teller waits for this program again.
 pub struct Listener {
 	name: String,
 	path: PathBuf,
 }
 
 impl Listener {
-	/// The socket's name in the programs folder, which this program's own teller skips.
 	pub fn name(&self) -> &str {
 		&self.name
 	}
@@ -145,94 +129,334 @@ impl Listener {
 	}
 }
 
-/// Listens in the programs folder `dir`, making it (0700) if it is missing. `heard` runs on the connection's own thread
-/// for each line it reads, and the line is answered once it returns. A listener that can no longer accept removes its
-/// socket and tells `heard` it is deaf: nothing tells this program a change from then on.
+struct PeerConn {
+	stream: UnixStream,
+	buf: Vec<u8>,
+}
+
+struct RearmState {
+	queue: Vec<PeerConn>,
+	closed: bool,
+}
+
+struct Rearm {
+	wake_fd: RawFd,
+	state: Mutex<RearmState>,
+}
+
+impl Rearm {
+	fn push(&self, conn: PeerConn) {
+		let wake = {
+			let mut state = self.state.lock().unwrap();
+			if state.closed {
+				return;
+			}
+			state.queue.push(conn);
+			true
+		};
+		if wake {
+			let one: u64 = 1;
+			// SAFETY: writing an 8-byte u64 counter increment to a valid non-blocking eventfd.
+			unsafe {
+				let _ = libc::write(self.wake_fd, (&one as *const u64).cast(), std::mem::size_of::<u64>());
+			}
+		}
+	}
+
+	fn close(&self) {
+		let mut state = self.state.lock().unwrap();
+		state.closed = true;
+		state.queue.clear();
+	}
+}
+
+impl Drop for Rearm {
+	fn drop(&mut self) {
+		// SAFETY: wake_fd is owned exclusively by Rearm and closed when the listener and workers exit.
+		unsafe {
+			libc::close(self.wake_fd);
+		}
+	}
+}
+
+fn peer_epoll_ctl(epfd: RawFd, op: libc::c_int, fd: RawFd, events: u32, token: u64) -> io::Result<()> {
+	let mut ev = libc::epoll_event { events, u64: token };
+	let ptr = if op == libc::EPOLL_CTL_DEL { std::ptr::null_mut() } else { &mut ev as *mut libc::epoll_event };
+	// SAFETY: epfd and fd are open descriptors; ev is valid for ADD/MOD.
+	if unsafe { libc::epoll_ctl(epfd, op, fd, ptr) } < 0 {
+		Err(io::Error::last_os_error())
+	} else {
+		Ok(())
+	}
+}
+
+fn drain_eventfd(fd: RawFd) {
+	let mut val: u64 = 0;
+	loop {
+		// SAFETY: reading an 8-byte counter from a valid non-blocking eventfd.
+		let n = unsafe { libc::read(fd, (&mut val as *mut u64).cast(), std::mem::size_of::<u64>()) };
+		if n <= 0 {
+			break;
+		}
+	}
+}
+
 pub fn listen(dir: &Path, heard: impl Fn(Heard) + Send + Sync + 'static) -> io::Result<Listener> {
 	folder(dir)?;
 	let name = format!("{}.{:08x}", std::process::id(), random()?);
 	let hidden = dir.join(format!(".{name}"));
 	let path = dir.join(&name);
 	let listener = UnixListener::bind(&hidden)?;
-	// Listening before tellers see it: one that found it refusing would remove it as a dead program's.
+	listener.set_nonblocking(true)?;
+	// SAFETY: plain Linux syscalls creating cloexec epoll and eventfd descriptors.
+	let epfd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+	if epfd < 0 {
+		let e = io::Error::last_os_error();
+		let _ = fs::remove_file(&hidden);
+		return Err(e);
+	}
+	// SAFETY: plain Linux syscall creating a non-blocking cloexec eventfd.
+	let wake_fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+	if wake_fd < 0 {
+		let e = io::Error::last_os_error();
+		unsafe { libc::close(epfd) };
+		let _ = fs::remove_file(&hidden);
+		return Err(e);
+	}
+	let rearm = Arc::new(Rearm { wake_fd, state: Mutex::new(RearmState { queue: Vec::new(), closed: false }) });
+	if let Err(e) = peer_epoll_ctl(epfd, libc::EPOLL_CTL_ADD, listener.as_raw_fd(), libc::EPOLLIN as u32, LISTENER_TOKEN)
+		.and_then(|()| peer_epoll_ctl(epfd, libc::EPOLL_CTL_ADD, rearm.wake_fd, libc::EPOLLIN as u32, WAKE_TOKEN))
+	{
+		unsafe { libc::close(epfd) };
+		let _ = fs::remove_file(&hidden);
+		return Err(e);
+	}
+	let pool = match WorkerPool::new("peers-in", PEER_WORKERS) {
+		Ok(p) => p,
+		Err(e) => {
+			unsafe { libc::close(epfd) };
+			let _ = fs::remove_file(&hidden);
+			return Err(e);
+		}
+	};
+	// WHY: Rename socket into place only after binding so tellers never mistake an unbound socket for a dead peer.
 	if let Err(e) = fs::rename(&hidden, &path) {
+		unsafe { libc::close(epfd) };
 		let _ = fs::remove_file(&hidden);
 		return Err(e);
 	}
 	let heard: Arc<dyn Fn(Heard) + Send + Sync> = Arc::new(heard);
 	let socket = path.clone();
 	let spawned = std::thread::Builder::new().name("peers".into()).spawn(move || {
-		for stream in listener.incoming() {
-			let stream = match stream {
-				Ok(s) => s,
-				Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-				Err(e) if matches!(e.raw_os_error(), Some(libc::EBADF | libc::EINVAL | libc::ENOTSOCK)) => {
-					let _ = fs::remove_file(&socket);
-					heard(Heard::Deaf(format!("accept: {e}")));
-					return;
-				}
-				Err(e) => {
-					eprintln!("qorpera-folder: programs: accept: {e}");
-					std::thread::sleep(Duration::from_millis(100));
-					continue;
-				}
-			};
-			let heard = heard.clone();
-			let spawned = std::thread::Builder::new().name("peers-in".into()).spawn(move || serve(stream, &*heard));
-			// The teller's connection ends unanswered and it fails its request.
-			if let Err(e) = spawned {
-				eprintln!("qorpera-folder: programs: no thread for a connection: {e}");
-			}
-		}
+		listen_loop(epfd, listener, socket, heard, rearm, pool);
 	});
 	if let Err(e) = spawned {
+		unsafe { libc::close(epfd) };
 		let _ = fs::remove_file(&path);
 		return Err(e);
 	}
 	Ok(Listener { name, path })
 }
 
-/// Answers one teller's lines in order. A line without a sequence number to answer closes the connection, so its
-/// teller fails at once rather than at its time-out.
-fn serve(stream: UnixStream, heard: &(dyn Fn(Heard) + Send + Sync)) {
-	let mut out = match stream.try_clone() {
-		Ok(s) => s,
-		Err(e) => return eprintln!("qorpera-folder: programs: {e}"),
-	};
-	let _ = out.set_write_timeout(Some(WAIT));
-	let mut lines = BufReader::new(stream);
-	let mut line = Vec::new();
-	loop {
-		line.clear();
-		match (&mut lines).take(LINE_MAX as u64 + 1).read_until(b'\n', &mut line) {
-			Ok(0) => return,
-			Ok(_) => {}
-			Err(e) => return eprintln!("qorpera-folder: programs: {e}"),
+fn listen_loop(
+	epfd: RawFd,
+	listener: UnixListener,
+	socket: PathBuf,
+	heard: Arc<dyn Fn(Heard) + Send + Sync>,
+	rearm: Arc<Rearm>,
+	pool: WorkerPool,
+) {
+	let mut conns: HashMap<u64, PeerConn> = HashMap::new();
+	let mut next_id: u64 = 2;
+	let mut events = [libc::epoll_event { events: 0, u64: 0 }; MAX_EVENTS];
+	let peer_mask = (libc::EPOLLIN | libc::EPOLLRDHUP) as u32;
+
+	let register = |epfd: RawFd, conns: &mut HashMap<u64, PeerConn>, next_id: &mut u64, conn: PeerConn| {
+		let id = *next_id;
+		*next_id += 1;
+		if peer_epoll_ctl(epfd, libc::EPOLL_CTL_ADD, conn.stream.as_raw_fd(), peer_mask, id).is_ok() {
+			conns.insert(id, conn);
 		}
-		let Some(text) = line.strip_suffix(b"\n") else {
-			// Longer than LINE_MAX, or cut off: a change was made that this program cannot read.
-			let shown = String::from_utf8_lossy(&line[..line.len().min(200)]).into_owned();
-			return heard(Heard::Malformed(format!("{} bytes without an end of line: {shown}", line.len())));
-		};
-		let seq = match serde_json::from_slice::<Line>(text) {
-			Ok(told) => {
-				let (seq, at) = (told.seq, told.at);
-				match told.change() {
-					Some(change) if now().saturating_sub(at) > WAIT.as_nanos() as u64 => heard(Heard::Late(change)),
-					Some(change) => heard(Heard::Change(change)),
-					None => heard(Heard::Malformed(shown(text))),
+	};
+
+	loop {
+		// SAFETY: epfd is valid and events buffer has length MAX_EVENTS.
+		let ready = unsafe { libc::epoll_wait(epfd, events.as_mut_ptr(), MAX_EVENTS as libc::c_int, -1) };
+		if ready < 0 {
+			let e = io::Error::last_os_error();
+			if e.kind() == io::ErrorKind::Interrupted {
+				continue;
+			}
+			let _ = fs::remove_file(&socket);
+			heard(Heard::Deaf(format!("epoll: {e}")));
+			break;
+		}
+		for ev in &events[..ready as usize] {
+			match ev.u64 {
+				WAKE_TOKEN => {
+					drain_eventfd(rearm.wake_fd);
+					let returned = std::mem::take(&mut rearm.state.lock().unwrap().queue);
+					for conn in returned {
+						register(epfd, &mut conns, &mut next_id, conn);
+					}
 				}
-				Some(seq)
+				LISTENER_TOKEN => loop {
+					match listener.accept() {
+						Ok((stream, _)) => {
+							if stream.set_nonblocking(true).is_ok() {
+								register(epfd, &mut conns, &mut next_id, PeerConn { stream, buf: Vec::new() });
+							}
+						}
+						Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+						Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+						Err(e) if matches!(e.raw_os_error(), Some(libc::EBADF | libc::EINVAL | libc::ENOTSOCK)) => {
+							let _ = fs::remove_file(&socket);
+							heard(Heard::Deaf(format!("accept: {e}")));
+							rearm.close();
+							drop(conns);
+							drop(pool);
+							// SAFETY: epfd is owned solely by listen_loop.
+							unsafe { libc::close(epfd) };
+							return;
+						}
+						Err(e) => {
+							eprintln!("qorpera-folder: programs: accept: {e}");
+							std::thread::sleep(Duration::from_millis(100));
+							break;
+						}
+					}
+				},
+				id => {
+					let Some(conn) = conns.remove(&id) else { continue };
+					let _ = peer_epoll_ctl(epfd, libc::EPOLL_CTL_DEL, conn.stream.as_raw_fd(), 0, 0);
+					let heard = Arc::clone(&heard);
+					let rearm = Arc::clone(&rearm);
+					pool.submit(move || {
+						if let Some(conn) = serve_ready(conn, &*heard) {
+							rearm.push(conn);
+						}
+					});
+				}
 			}
-			Err(_) => {
-				heard(Heard::Malformed(shown(text)));
-				serde_json::from_slice::<serde_json::Value>(text).ok().and_then(|v| v.get("seq")?.as_u64())
+		}
+	}
+
+	rearm.close();
+	drop(conns);
+	drop(pool);
+	// SAFETY: epfd is owned solely by listen_loop.
+	unsafe { libc::close(epfd) };
+}
+
+fn write_all_nonblocking(stream: &mut UnixStream, mut data: &[u8], timeout: Duration) -> io::Result<()> {
+	let deadline = Instant::now() + timeout;
+	while !data.is_empty() {
+		match stream.write(data) {
+			Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "peer write zero")),
+			Ok(n) => data = &data[n..],
+			Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+			Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+				let rem = left(deadline)?;
+				let ms = (rem.as_millis().min(libc::c_int::MAX as u128) as libc::c_int).max(1);
+				let mut pfd = libc::pollfd { fd: stream.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
+				// SAFETY: `pfd` points to one valid pollfd for this live socket descriptor.
+				let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+				if rc < 0 {
+					let err = io::Error::last_os_error();
+					if err.kind() == io::ErrorKind::Interrupted {
+						continue;
+					}
+					return Err(err);
+				}
+				if rc == 0 {
+					return Err(io::Error::new(io::ErrorKind::TimedOut, "no answer in time"));
+				}
 			}
+			Err(e) => return Err(e),
+		}
+	}
+	Ok(())
+}
+
+fn serve_ready(mut conn: PeerConn, heard: &(dyn Fn(Heard) + Send + Sync)) -> Option<PeerConn> {
+	let mut tmp = [0u8; 8192];
+	loop {
+		let max_read = (LINE_MAX + 1).saturating_sub(conn.buf.len()).min(tmp.len());
+		let eof = if max_read > 0 {
+			match conn.stream.read(&mut tmp[..max_read]) {
+				Ok(0) => true,
+				Ok(n) => {
+					conn.buf.extend_from_slice(&tmp[..n]);
+					false
+				}
+				Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+				Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+					if conn.buf.is_empty() && conn.buf.capacity() > 8192 {
+						conn.buf = Vec::new();
+					}
+					return Some(conn);
+				}
+				Err(e) => {
+					eprintln!("qorpera-folder: programs: {e}");
+					return None;
+				}
+			}
+		} else {
+			false
 		};
-		let Some(seq) = seq else { return };
-		let ack = serde_json::to_string(&Ack { seq }).expect("serializes") + "\n";
-		if let Err(e) = out.write_all(ack.as_bytes()) {
-			return eprintln!("qorpera-folder: programs: {e}");
+
+		let mut pos = 0usize;
+		while let Some(rel) = memchr::memchr(b'\n', &conn.buf[pos..]) {
+			if rel > LINE_MAX {
+				let text = &conn.buf[pos..pos + rel.min(200)];
+				heard(Heard::Malformed(format!("{} bytes without an end of line: {}", rel, String::from_utf8_lossy(text))));
+				return None;
+			}
+			let text = &conn.buf[pos..pos + rel];
+			pos += rel + 1;
+			let seq = match serde_json::from_slice::<Line>(text) {
+				Ok(told) => {
+					let (seq, at) = (told.seq, told.at);
+					match told.change() {
+						Some(change) if now().saturating_sub(at) > WAIT.as_nanos() as u64 => heard(Heard::Late(change)),
+						Some(change) => heard(Heard::Change(change)),
+						None => heard(Heard::Malformed(shown(text))),
+					}
+					Some(seq)
+				}
+				Err(_) => {
+					heard(Heard::Malformed(shown(text)));
+					serde_json::from_slice::<SeqOnly>(text).ok().map(|s| s.seq)
+				}
+			};
+			let Some(seq) = seq else {
+				return None;
+			};
+			let mut ack_buf = [0u8; 40];
+			let ack_len = {
+				let mut cur = io::Cursor::new(&mut ack_buf[..]);
+				std::write!(cur, "{{\"seq\":{seq}}}\n").expect("fits in 40 bytes");
+				cur.position() as usize
+			};
+			if let Err(e) = write_all_nonblocking(&mut conn.stream, &ack_buf[..ack_len], WAIT) {
+				eprintln!("qorpera-folder: programs: {e}");
+				return None;
+			}
+		}
+		if pos > 0 {
+			conn.buf.drain(..pos);
+		}
+		if conn.buf.len() > LINE_MAX {
+			let shown_text = shown(&conn.buf);
+			heard(Heard::Malformed(format!("{} bytes without an end of line: {shown_text}", conn.buf.len())));
+			return None;
+		}
+		if eof {
+			if !conn.buf.is_empty() {
+				let shown_text = shown(&conn.buf);
+				heard(Heard::Malformed(format!("{} bytes without an end of line: {shown_text}", conn.buf.len())));
+			}
+			return None;
 		}
 	}
 }
@@ -241,7 +465,6 @@ fn shown(text: &[u8]) -> String {
 	String::from_utf8_lossy(&text[..text.len().min(200)]).into_owned()
 }
 
-/// The programs folder: made here, or one already there that is a folder only this account can use.
 fn folder(dir: &Path) -> io::Result<()> {
 	match fs::DirBuilder::new().mode(0o700).create(dir) {
 		Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -335,8 +558,6 @@ fn drain_watch(fd: &OwnedFd) -> WatchState {
 	}
 }
 
-/// Tells the other programs listening in the programs folder. Its connections stay open for the next change, one per
-/// request at a time, and a change told `later` goes from a thread of its own.
 pub struct Teller {
 	dir: PathBuf,
 	own: String,
@@ -347,14 +568,12 @@ pub struct Teller {
 	later: Mutex<mpsc::Sender<Vec<Change>>>,
 }
 
-/// One program being told one window of changes.
 struct Telling {
 	name: String,
 	stream: BufReader<UnixStream>,
 }
 
 impl Teller {
-	/// `own` is this program's own listener, which it never tells.
 	pub fn new(dir: &Path, own: &str) -> io::Result<Arc<Teller>> {
 		Teller::waiting(dir, own, WAIT)
 	}
@@ -373,16 +592,12 @@ impl Teller {
 		let told = teller.clone();
 		std::thread::Builder::new().name("peers-later".into()).spawn(move || {
 			for changes in queue {
-				// Logged by `tell`; nobody waits for it.
 				let _ = told.tell(&changes);
 			}
 		})?;
 		Ok(teller)
 	}
 
-	/// Tells every other listening program `changes`, and returns once each answered for all of them, so each has
-	/// forgotten them on its mount. A program that does not answer within the wait, or breaks off while it still
-	/// listens, fails the call (logged), and the caller fails its request.
 	pub fn tell(&self, changes: &[Change]) -> io::Result<()> {
 		if changes.is_empty() {
 			return Ok(());
@@ -395,7 +610,6 @@ impl Teller {
 			}
 			return Ok(());
 		}
-		// A program that removed its socket and ended is never listed again: its kept connections go now.
 		self.idle.lock().unwrap().retain(|name, _| programs.contains(name));
 		let mut failed = None;
 		let mut fail = |name: &str, e: io::Error| {
@@ -406,14 +620,14 @@ impl Teller {
 			let deadline = Instant::now() + self.wait;
 			let first = self.seq.fetch_add(window.len() as u64, Ordering::Relaxed);
 			let at = now();
-			let mut text = String::new();
+			let mut text = Vec::with_capacity(window.len() * 64);
 			for (i, change) in window.iter().enumerate() {
-				text += &serde_json::to_string(&Line::new(first + i as u64, at, change)).expect("serializes");
-				text.push('\n');
+				serde_json::to_writer(&mut text, &Line::new(first + i as u64, at, change)).expect("serializes");
+				text.push(b'\n');
 			}
 			let mut sent = Vec::new();
 			for name in std::mem::take(&mut programs) {
-				match self.send(&name, text.as_bytes(), deadline) {
+				match self.send(&name, &text, deadline) {
 					Ok(Some(stream)) => sent.push(Telling { name, stream }),
 					Ok(None) => {}
 					Err(e) => fail(&name, e),
@@ -422,10 +636,15 @@ impl Teller {
 			for mut told in sent {
 				match answers(&mut told.stream, first, window.len(), deadline) {
 					Ok(()) => {
-						self.idle.lock().unwrap().entry(told.name.clone()).or_default().push(told.stream);
+						{
+							let mut idle = self.idle.lock().unwrap();
+							let pool = idle.entry(told.name.clone()).or_default();
+							if pool.len() < MAX_IDLE_PER_PEER {
+								pool.push(told.stream);
+							}
+						}
 						programs.push(told.name);
 					}
-					// A program that ended meanwhile has no mount left to be stale.
 					Err(_) if self.gone(&told.name) => {}
 					Err(e) => fail(&told.name, e),
 				}
@@ -437,15 +656,12 @@ impl Teller {
 		}
 	}
 
-	/// Tells `changes` from the teller's own thread, for a change made behind the kernels' backs that no request waits
-	/// on.
 	pub fn later(&self, changes: Vec<Change>) {
 		if !changes.is_empty() {
 			let _ = self.later.lock().unwrap().send(changes);
 		}
 	}
 
-	/// The listening programs other than this one. A dot-name is not listening yet.
 	fn programs(&self) -> io::Result<Vec<String>> {
 		let mut cache = self.programs.lock().unwrap();
 		if let Some(fd) = &cache.watch {
@@ -476,7 +692,6 @@ impl Teller {
 		Ok(names)
 	}
 
-	/// Writes `text` to `name` over a kept connection, or a new one if that fails. `None`: the program is gone.
 	fn send(&self, name: &str, text: &[u8], deadline: Instant) -> io::Result<Option<BufReader<UnixStream>>> {
 		let kept = self.idle.lock().unwrap().get_mut(name).and_then(Vec::pop);
 		if let Some(mut stream) = kept {
@@ -498,7 +713,6 @@ impl Teller {
 		Ok(Some(stream))
 	}
 
-	/// Whether `name`'s program has ended: its socket refuses, or is removed. Its kept connections go.
 	fn gone(&self, name: &str) -> bool {
 		let path = self.dir.join(name);
 		let gone = match connect(&path, self.wait) {
@@ -521,7 +735,6 @@ fn write(stream: &mut UnixStream, text: &[u8], deadline: Instant) -> io::Result<
 	stream.write_all(text).map_err(timed)
 }
 
-/// Reads the answers to `count` lines from `first` on, in order.
 fn answers(stream: &mut BufReader<UnixStream>, first: u64, count: usize, deadline: Instant) -> io::Result<()> {
 	let mut line = String::new();
 	for i in 0..count as u64 {
@@ -545,7 +758,6 @@ fn left(deadline: Instant) -> io::Result<Duration> {
 	}
 }
 
-/// A socket time-out reads as EAGAIN.
 fn timed(e: io::Error) -> io::Error {
 	if e.kind() == io::ErrorKind::WouldBlock {
 		io::Error::new(io::ErrorKind::TimedOut, "no answer in time")
@@ -554,7 +766,6 @@ fn timed(e: io::Error) -> io::Error {
 	}
 }
 
-/// Connects with `wait` as the send time-out, which also bounds a connect to a listener whose queue is full.
 fn connect(path: &Path, wait: Duration) -> io::Result<UnixStream> {
 	// SAFETY: socket() has no preconditions; it returns a new descriptor or -1.
 	let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
@@ -605,7 +816,6 @@ mod tests {
 		BufReader::new(UnixStream::connect(dir.join(name)).unwrap())
 	}
 
-	/// Writes `line` and reads its answer ("" when the listener closed the connection).
 	fn say(stream: &mut BufReader<UnixStream>, line: &str) -> String {
 		stream.get_mut().write_all(format!("{line}\n").as_bytes()).unwrap();
 		let mut answer = String::new();
@@ -632,24 +842,20 @@ mod tests {
 		assert_eq!(*heard_b.lock().unwrap(), told);
 		assert_eq!(*heard_c.lock().unwrap(), told);
 
-		// Again over the kept connections, and more than one window in order.
 		let many: Vec<Change> = (0..600).map(|i| Change::ino(LOCAL | i)).collect();
 		a.tell(&many).unwrap();
 		assert_eq!(heard_b.lock().unwrap()[3..], many.iter().cloned().map(Heard::Change).collect::<Vec<_>>()[..]);
 		assert_eq!(a.idle.lock().unwrap().values().map(Vec::len).sum::<usize>(), 2);
 
-		// A program never tells itself.
 		let own = Teller::new(&dir, b.name()).unwrap();
 		own.tell(&changes[..1]).unwrap();
 		assert_eq!(heard_b.lock().unwrap().len(), 603);
 		assert_eq!(heard_c.lock().unwrap().len(), 604);
 
-		// A removed listener is told nothing, and its kept connection does not fail the teller.
 		b.remove();
 		a.tell(&changes[..1]).unwrap();
 		assert_eq!(heard_b.lock().unwrap().len(), 603);
 		assert_eq!(heard_c.lock().unwrap().len(), 605);
-		// Nor does it keep its connection open.
 		let idle = a.idle.lock().unwrap();
 		assert!(!idle.contains_key(b.name()));
 		assert_eq!(idle.values().map(Vec::len).sum::<usize>(), 1);
@@ -682,7 +888,6 @@ mod tests {
 	fn a_program_that_does_not_answer_fails_the_teller_in_time() {
 		let dir = programs();
 		fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
-		// Bound and listening, never accepting: a stopped program.
 		let _stopped = UnixListener::bind(dir.join("3.5709bed0")).unwrap();
 		let a = Teller::waiting(&dir, "a", Duration::from_millis(300)).unwrap();
 		let started = Instant::now();
@@ -736,5 +941,28 @@ mod tests {
 		b.remove();
 		a.tell(&[Change::ino(A)]).unwrap();
 		assert!(a.idle.lock().unwrap().is_empty());
+	}
+
+	#[test]
+	fn concurrent_tellers_cap_idle_sockets_per_peer() {
+		let dir = programs();
+		let (b, heard_b) = listening(&dir);
+		let teller = Teller::new(&dir, "a").unwrap();
+		let threads: Vec<_> = (0..16)
+			.map(|tid| {
+				let teller = Arc::clone(&teller);
+				std::thread::spawn(move || {
+					for i in 0..32u64 {
+						teller.tell(&[Change::ino(LOCAL | (tid * 100 + i))]).unwrap();
+					}
+				})
+			})
+			.collect();
+		for t in threads {
+			t.join().unwrap();
+		}
+		assert_eq!(heard_b.lock().unwrap().len(), 16 * 32);
+		let pooled = teller.idle.lock().unwrap().get(b.name()).map_or(0, Vec::len);
+		assert!(pooled <= MAX_IDLE_PER_PEER, "pooled {pooled} > {MAX_IDLE_PER_PEER}");
 	}
 }

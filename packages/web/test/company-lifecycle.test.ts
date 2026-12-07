@@ -1339,7 +1339,7 @@ describe("agent execution state", () => {
 		vi.mocked(api.listStaffActivity).mockResolvedValue([row("failed", "needs_attention")]);
 		await company.refreshActivity();
 		await settle();
-		expect(read).toHaveBeenCalledWith(id(70));
+		expect(read).toHaveBeenCalledWith(id(70), expect.any(AbortSignal));
 		expect(company.agentState(staff.id)).toBe("failed");
 		expect(company.failedRunFor(staff.id)?.recovery?.lastError).toBe("Provider failed");
 		// A plain failure changes only by being dismissed, so it is not read again.
@@ -1523,7 +1523,7 @@ describe("agent execution state", () => {
 		expect(company.agentState(staff.id)).toBe("working");
 		expect(company.activityFor(staff.id)?.runId).toBe(id(72));
 		// Its details are read, and it keeps its card, as the earlier failure, with Try again as before.
-		expect(read).toHaveBeenCalledExactlyOnceWith(id(70));
+		expect(read).toHaveBeenCalledExactlyOnceWith(id(70), expect.any(AbortSignal));
 		expect(company.failedRunFor(staff.id)).toEqual({ activity: earlier, recovery: details, earlier: true });
 		expect(company.canRetryFailedRun(company.failedRunFor(staff.id)!)).toBe(true);
 		// A queued newer run is the agent's work as well.
@@ -2253,5 +2253,44 @@ describe("warm company suspend/resume and deferred conversation loading", () => 
 		questions.resume();
 		await vi.advanceTimersByTimeAsync(0);
 		expect(listDecisions.mock.calls.length).toBeGreaterThan(beforePause);
+	});
+
+	it("resets earlierLoading when suspend aborts an in-flight pagination read", async () => {
+		const f = company();
+		const older = deferred<ReturnType<typeof event>[]>();
+		let calls = 0;
+		vi.spyOn(f.api, "readSessionEventsTail").mockImplementation(() => {
+			calls += 1;
+			return calls === 1 ? Promise.resolve([event(10, "Latest")]) : older.promise;
+		});
+
+		const store = f.controller.conversation(session.sessionId);
+		await vi.waitFor(() => expect(store.get().complete).toBe(true));
+		store.set({ hasEarlier: true });
+
+		const loading = f.controller.loadEarlier(session.sessionId);
+		expect(store.get().earlierLoading).toBe(true);
+
+		f.controller.suspend();
+		older.resolve([event(9, "Earlier")]);
+		await loading;
+		expect(store.get().earlierLoading).toBe(false);
+	});
+
+	it("skips eager refresh burst on rapid warm switch-back under 5 seconds", async () => {
+		const f = company();
+		await f.controller.start();
+		await settle();
+		const listStaffCalls = vi.mocked(f.api.listStaff).mock.calls.length;
+		const listSessionsCalls = vi.mocked(f.api.listSessions).mock.calls.length;
+		const getTeamCalls = vi.mocked(f.api.getTeam).mock.calls.length;
+
+		f.controller.suspend();
+		f.controller.resume();
+		await settle();
+
+		expect(vi.mocked(f.api.listStaff).mock.calls.length).toBe(listStaffCalls);
+		expect(vi.mocked(f.api.listSessions).mock.calls.length).toBe(listSessionsCalls);
+		expect(vi.mocked(f.api.getTeam).mock.calls.length).toBe(getTeamCalls);
 	});
 });

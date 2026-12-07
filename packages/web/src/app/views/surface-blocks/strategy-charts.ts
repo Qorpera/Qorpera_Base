@@ -10,6 +10,7 @@ import { type ECharts, type EChartsCoreOption, graphic, init, use } from "echart
 import { LabelLayout } from "echarts/features";
 import { SVGRenderer } from "echarts/renderers";
 import { h } from "../../../ui/dom.ts";
+import { hasBrowserCompositor } from "../../../ui/time-slice.ts";
 
 use([
 	SankeyChart,
@@ -239,40 +240,74 @@ export function createChartHost(
 	signal: AbortSignal,
 	fallback: ChartSize = DEFAULT_SIZE,
 ): ChartHost {
+	const deferUntilSized = hasBrowserCompositor();
 	const size = (): ChartSize => ({
 		width: container.clientWidth || fallback.width,
 		height: container.clientHeight || fallback.height,
 	});
+	const hasMeasuredBox = (): boolean =>
+		container.isConnected && (container.clientWidth > 0 || container.clientHeight > 0);
 	const chart = init(container, null, { renderer: "svg", ...size() });
-	let theme = readTheme(container);
+	let theme: ChartTheme | undefined;
 	let build: ((theme: ChartTheme) => Option) | null = null;
+	let painted = false;
 	let gone = false;
 	let seen = container.isConnected;
 	let last = size();
+	let resizeRaf = 0;
+	let connectRaf = 0;
 	const life = new AbortController();
+	const ensureTheme = (): ChartTheme => {
+		if (!theme) theme = readTheme(container);
+		return theme;
+	};
+	const paintNow = () => {
+		if (gone || !build) return;
+		painted = true;
+		chart.setOption(build(ensureTheme()), true);
+	};
+	const flushResize = () => {
+		resizeRaf = 0;
+		if (!alive()) return;
+		const next = size();
+		const resized = next.width !== last.width || next.height !== last.height;
+		if (resized) {
+			last = next;
+			chart.resize(next);
+		}
+		if (!painted && build && hasMeasuredBox()) {
+			theme = readTheme(container);
+			paintNow();
+		}
+	};
+	const scheduleResize = () => {
+		if (!deferUntilSized) {
+			flushResize();
+			return;
+		}
+		if (resizeRaf) return;
+		resizeRaf = requestAnimationFrame(flushResize);
+	};
 	const themeWatch =
 		typeof MutationObserver === "function"
 			? new MutationObserver(() => {
 					if (!alive()) return;
 					theme = readTheme(container);
-					if (build) chart.setOption(build(theme), true);
+					if (painted && build) chart.setOption(build(theme), true);
 				})
 			: null;
-	const sizeWatch =
-		typeof ResizeObserver === "function"
-			? new ResizeObserver(() => {
-					if (!alive()) return;
-					const next = size();
-					if (next.width === last.width && next.height === last.height) return;
-					last = next;
-					theme = readTheme(container);
-					chart.resize(next);
-					if (build) chart.setOption(build(theme), true);
-				})
-			: null;
+	const sizeWatch = typeof ResizeObserver === "function" ? new ResizeObserver(scheduleResize) : null;
 	function dispose(): void {
 		if (gone) return;
 		gone = true;
+		if (resizeRaf) {
+			cancelAnimationFrame(resizeRaf);
+			resizeRaf = 0;
+		}
+		if (connectRaf) {
+			cancelAnimationFrame(connectRaf);
+			connectRaf = 0;
+		}
 		life.abort();
 		themeWatch?.disconnect();
 		sizeWatch?.disconnect();
@@ -293,12 +328,29 @@ export function createChartHost(
 	if (signal.aborted) dispose();
 	return {
 		chart,
-		theme: () => theme,
+		theme: () => ensureTheme(),
 		paint: (next) => {
 			build = next;
 			if (gone) return;
-			theme = readTheme(container);
-			chart.setOption(next(theme), true);
+			if (deferUntilSized && !painted && !hasMeasuredBox()) {
+				if (!connectRaf) {
+					connectRaf = requestAnimationFrame(() => {
+						connectRaf = 0;
+						if (!alive() || painted || !build) return;
+						if (hasMeasuredBox()) {
+							const measured = size();
+							if (measured.width !== last.width || measured.height !== last.height) {
+								last = measured;
+								chart.resize(measured);
+							}
+							theme = readTheme(container);
+							paintNow();
+						}
+					});
+				}
+				return;
+			}
+			paintNow();
 		},
 		disposed: () => gone,
 		dispose,

@@ -2,11 +2,6 @@
 
 (() => {
 	const model = window.QORPERA_MOTION_MODEL;
-	// Eleven colours, spaced so that no two read alike on a figure (November 10,
-	// 2026: Red, Sky and Slate took the places of Coral, Teal and Gray; Green,
-	// Purple and Pink moved apart). Every figure's own shade is one of them
-	// (November 13, 2026: the Planet became Sky, the Flame Orange and the Heart
-	// Red).
 	const palette = Object.freeze([
 		{ name: "Charcoal", color: "#312f2d" },
 		{ name: "Brown", color: "#87674c" },
@@ -22,23 +17,24 @@
 	].map(Object.freeze));
 	const selected = new Map();
 	const originals = new Map();
+	const bodyRgbaCache = new Map();
+	const bodyRgbaTimers = new Map();
 	const rendered = new Map();
 	const materials = new Map();
-	// White-eye thresholds in each source's least-colored channel.
 	const eyeStarts = Object.freeze({ planet: 125, acorn: 100, flame: 72, rocket: 100, crown: 75, heart: 95, star: 41, cloud: 79, bolt: 84, mushroom: 56, moon: 51, puzzle: 32 });
-	// The shade a source was drawn in, where its own shade has since moved to a
-	// palette colour: the eyes are found in the source's least-colored channel.
 	const sourceShades = Object.freeze({ planet: "#5ec0b5", flame: "#fa752e", heart: "#fb672a" });
 	const linearChannels = Array.from({ length: 256 }, (_, index) => {
 		const channel = index / 255;
 		return channel <= .04045 ? channel / 12.92 : ((channel + .055) / 1.055) ** 2.4;
 	});
 	const encode = (channel) => Math.round(Math.max(0, Math.min(1, channel <= .0031308 ? channel * 12.92 : 1.055 * channel ** (1 / 2.4) - .055)) * 255);
-	// The material's tone ramp, sampled per 1/256 stop over the stops it reaches.
 	const toneLow = -1.6, toneHigh = .8, toneSamples = 615;
-	// The source renders' silhouettes fade over about 6 px at 512; their
-	// coverage is steepened around its middle so a figure's edge is crisp.
+	const toneScale = (toneSamples - 1) / (toneHigh - toneLow);
 	const edgeGain = 2;
+	const STOP_QUANT = 2048;
+	const INV_STOP_QUANT = 1 / STOP_QUANT;
+	const INV_255 = 1 / 255;
+	const BODY_RGBA_TTL_MS = 10000;
 
 	function toOklab([red, green, blue]) {
 		const l = Math.cbrt(.4122214708 * red + .5363325363 * green + .0514459929 * blue);
@@ -55,8 +51,6 @@
 		return [4.0767416621 * l - 3.3077115913 * m + .2309699292 * s, -1.2684380046 * l + 2.6097574011 * m - .3413193965 * s, -.0041960863 * l - .7034186147 * m + 1.707614701 * s];
 	}
 
-	// The strongest chroma below `limit` that stays inside sRGB at this
-	// lightness and hue.
 	function gamutChroma(lightness, hue, limit) {
 		const inside = (chroma) => fromOklch(lightness, chroma, hue).every((channel) => channel >= -.0005 && channel <= 1.0005);
 		if (inside(limit)) return limit;
@@ -69,8 +63,6 @@
 		return low;
 	}
 
-	// One smooth light field per plate, in stops: light-field.js, which runs it
-	// in a worker where it can, so preparing artwork leaves the page free to draw.
 	const light = window.QORPERA_LIGHT_FIELD;
 
 	function avatar(id) {
@@ -90,19 +82,12 @@
 		else selected.set(id, value);
 	}
 
-	// The chosen color as one smooth, saturated material: a tone ramp from
-	// stops of light (around the figure's median) to sRGB. Shade keeps its
-	// color instead of turning gray, light thins it only a little, and the
-	// color itself moves part of the way to the strongest sRGB chroma at its
-	// lightness and hue. Grays stay gray, muted colors (Brown) move less, and
-	// strong ones (Blue) are capped so they never turn electric.
 	function material(value) {
 		if (!/^#[\da-f]{6}$/.test(value)) throw new RangeError("Invalid avatar color");
 		if (materials.has(value)) return materials.get(value);
 		const [lightness, a, b] = toOklab([1, 3, 5].map((start) => linearChannels[Number.parseInt(value.slice(start, start + 2), 16)]));
 		const hue = Math.atan2(b, a), chroma = Math.hypot(a, b);
 		const vivid = chroma < .03 ? chroma : chroma + Math.min(.045, chroma * .25, (gamutChroma(lightness, hue, .4) - chroma) * .85 * Math.min(1, chroma / .1));
-		// Charcoal reads its form through a wider lift, not through depth.
 		const dark = lightness < .4;
 		const ramp = new Uint8ClampedArray(toneSamples * 3);
 		for (let sample = 0; sample < toneSamples; sample++) {
@@ -117,29 +102,84 @@
 		return ramp;
 	}
 
+	function releaseBodyRgba(figure) {
+		bodyRgbaCache.delete(figure);
+		const timer = bodyRgbaTimers.get(figure);
+		if (timer !== undefined) {
+			if (typeof clearTimeout === "function") clearTimeout(timer);
+			bodyRgbaTimers.delete(figure);
+		}
+	}
+
+	function holdBodyRgba(figure, rgba) {
+		releaseBodyRgba(figure);
+		bodyRgbaCache.set(figure, rgba);
+		if (typeof setTimeout === "function") {
+			bodyRgbaTimers.set(figure, setTimeout(() => releaseBodyRgba(figure), BODY_RGBA_TTL_MS));
+		}
+	}
+
+	function quantizeSamples(stops, median, alpha) {
+		const count = stops.length;
+		const samples = new Uint16Array(count);
+		for (let index = 0; index < count; index++) {
+			if (!alpha[index]) continue;
+			const tone = Math.max(toneLow, Math.min(toneHigh, stops[index] - median));
+			samples[index] = Math.round((tone - toneLow) * toneScale) * 3;
+		}
+		return samples;
+	}
+
 	function paint(id, value, original) {
 		const figure = id.endsWith("-face") ? id.slice(0, -5) : id;
 		const ramp = material(value);
 		const median = originals.get(figure)?.median ?? original.median;
-		const { width, height, stops, eyes } = original;
-		const pixels = new ImageData(new Uint8ClampedArray(original.pixels.data), width, height);
-		const data = pixels.data;
-		for (let index = 0; index < stops.length; index++) {
-			const offset = index * 4;
-			if (!data[offset + 3]) continue;
-			const tone = Math.max(toneLow, Math.min(toneHigh, stops[index] - median));
-			const sample = Math.round((tone - toneLow) / (toneHigh - toneLow) * (toneSamples - 1)) * 3;
-			const eye = eyes ? eyes[index] : 0;
-			for (let channel = 0; channel < 3; channel++) data[offset + channel] = ramp[sample + channel] + (255 - ramp[sample + channel]) * eye;
-			data[offset + 3] = (data[offset + 3] - 127.5) * edgeGain + 127.5;
+		const { width, height, alpha, eyeBox } = original;
+		let samples = original.samples;
+		if (!samples || original.median !== median) {
+			const count = width * height;
+			samples = new Uint16Array(count);
+			const quantized = original.stops;
+			for (let index = 0; index < count; index++) {
+				if (!alpha[index]) continue;
+				const tone = Math.max(toneLow, Math.min(toneHigh, quantized[index] * INV_STOP_QUANT - median));
+				samples[index] = Math.round((tone - toneLow) * toneScale) * 3;
+			}
 		}
-		return pixels;
+		const count = width * height;
+		const data = new Uint8ClampedArray(count * 4);
+		for (let index = 0; index < count; index++) {
+			const a = alpha[index];
+			if (!a) continue;
+			const offset = index * 4;
+			const sample = samples[index];
+			data[offset] = ramp[sample];
+			data[offset + 1] = ramp[sample + 1];
+			data[offset + 2] = ramp[sample + 2];
+			data[offset + 3] = (a - 127.5) * edgeGain + 127.5;
+		}
+		if (eyeBox) {
+			const { minX, maxX, minY, maxY, stride, data: eyeData } = eyeBox;
+			for (let py = minY; py <= maxY; py++) {
+				const rowOffset = py * width;
+				const eyeRow = (py - minY) * stride;
+				for (let px = minX; px <= maxX; px++) {
+					const eyeByte = eyeData[eyeRow + (px - minX)];
+					if (!eyeByte) continue;
+					const index = rowOffset + px;
+					if (!alpha[index]) continue;
+					const offset = index * 4;
+					const eye = eyeByte * INV_255;
+					data[offset] += (255 - data[offset]) * eye;
+					data[offset + 1] += (255 - data[offset + 1]) * eye;
+					data[offset + 2] += (255 - data[offset + 2]) * eye;
+				}
+			}
+		}
+		return new ImageData(data, width, height);
 	}
 
 	function matchFaceLighting(id, plate, body, width, height) {
-		// Fit a gentle RGB correction from the intact material surrounding each
-		// eye. This keeps generated clean plates seamless in native and recolored
-		// figures without replacing any of the approved body or silhouette.
 		const corrections = model.faces[id].map((eye) => {
 			const matrix = Array.from({ length: 3 }, () => Array(6).fill(0));
 			const angle = eye.rotation * Math.PI / 180;
@@ -218,8 +258,6 @@
 		}
 	}
 
-	// How white each pixel of a body is as part of an eye: the measured eye
-	// shapes, then the source's white in its least-colored channel.
 	function eyeCover(id, pixels, width, height) {
 		const shade = sourceShades[id] ?? avatar(id).color;
 		const source = [1, 3, 5].map((start) => Number.parseInt(shade.slice(start, start + 2), 16));
@@ -273,11 +311,25 @@
 				if (inEye) cover[index] = Math.max(0, (pixels[offset + eyeChannel] / 255 - eyeStart) * invEyeRange);
 			}
 		}
-		return cover;
+		return { cover, minX, maxX, minY, maxY };
 	}
 
-	// Prepares one plate; resolves once it can be drawn. A face plate waits for
-	// its body when the body is still being prepared.
+	function compactEyeBox(eyeResult, width) {
+		const { cover, minX, maxX, minY, maxY } = eyeResult;
+		if (maxX < minX || maxY < minY) return null;
+		const stride = maxX - minX + 1;
+		const data = new Uint8Array(stride * (maxY - minY + 1));
+		for (let py = minY; py <= maxY; py++) {
+			const rowOffset = py * width;
+			const eyeRow = (py - minY) * stride;
+			for (let px = minX; px <= maxX; px++) {
+				const value = cover[rowOffset + px];
+				if (value > 0) data[eyeRow + (px - minX)] = Math.min(255, Math.round(value * 255));
+			}
+		}
+		return { minX, maxX, minY, maxY, stride, data };
+	}
+
 	const preparing = new Map();
 	function prepare(id, image) {
 		const isFace = id.endsWith("-face");
@@ -295,48 +347,57 @@
 
 	async function prepareNow(id, image, isFace, figure) {
 		const body = isFace ? originals.get(figure) : null;
-		// A face plate is read at its body's size; the Planet plate's larger
-		// source is resampled here, as the other six plates were when exported.
 		const width = body ? body.width : image.naturalWidth;
 		const height = body ? body.height : image.naturalHeight;
 		const canvas = document.createElement("canvas");
 		canvas.width = width;
 		canvas.height = height;
-		// Decode once into an explicit sRGB buffer. CSS/SVG filter pipelines can
-		// reinterpret source channels on wide-gamut displays and wash out cyan.
+		// WHY: Decoding into explicit sRGB prevents wide-gamut displays from washing out cyan channels.
 		const context = canvas.getContext("2d", { colorSpace: "srgb", willReadFrequently: true });
 		context.drawImage(image, 0, 0, width, height);
 		const pixels = context.getImageData(0, 0, width, height);
+		canvas.width = canvas.height = 0;
+		const rgba = pixels.data;
 		if (id === "planet-face") {
-			// Match the blank face plate to the original body before recoloring.
 			const offsets = [-.03259, -.00343, -.01889];
-			for (let index = 0; index < pixels.data.length; index += 4) {
-				for (let channel = 0; channel < 3; channel++) pixels.data[index + channel] += offsets[channel] * 255;
+			for (let index = 0; index < rgba.length; index += 4) {
+				rgba[index] += offsets[0] * 255;
+				rgba[index + 1] += offsets[1] * 255;
+				rgba[index + 2] += offsets[2] * 255;
 			}
 		} else if (isFace && body) {
-			matchFaceLighting(figure, pixels.data, body.pixels.data, width, height);
+			const bodyRgba = bodyRgbaCache.get(figure);
+			if (bodyRgba) {
+				matchFaceLighting(figure, rgba, bodyRgba, width, height);
+				releaseBodyRgba(figure);
+			}
 		}
-		// The body's alpha is the silhouette: the Planet plate is opaque, and
-		// drawing clips every plate to its body.
-		const silhouette = body ? body.pixels.data : pixels.data;
-		const coverage = Float32Array.from({ length: width * height }, (_, index) => silhouette[index * 4 + 3] / 255);
-		const eyes = isFace ? null : eyeCover(figure, pixels.data, width, height);
-		const stops = light ? await light.compute(pixels.data, coverage, eyes, width, height) : null;
+		const count = width * height;
+		const alpha = new Uint8Array(count);
+		for (let index = 0; index < count; index++) alpha[index] = rgba[index * 4 + 3];
+		const coverage = new Float32Array(count);
+		if (body) {
+			const bodyAlpha = body.alpha;
+			for (let index = 0; index < count; index++) coverage[index] = bodyAlpha[index] / 255;
+		} else {
+			for (let index = 0; index < count; index++) coverage[index] = alpha[index] / 255;
+		}
+		const eyeResult = isFace ? null : eyeCover(figure, rgba, width, height);
+		const eyes = eyeResult ? eyeResult.cover : null;
+		const stops = light ? await light.compute(rgba, coverage, eyes, width, height) : null;
 		if (!stops) throw new Error("Avatar light field unavailable");
-		// Anchor the ramp to the body's median light, so a body and its plate
-		// meet without a seam.
 		let median = body ? body.median : 0;
 		if (!body) {
-			const lights = new Float32Array(stops.length);
-			let count = 0;
-			for (let index = 0; index < stops.length; index++) {
-				if (coverage[index] === 1 && !(eyes && eyes[index])) lights[count++] = stops[index];
+			const lights = new Float32Array(count);
+			let opaqueCount = 0;
+			for (let index = 0; index < count; index++) {
+				if (coverage[index] === 1 && !(eyes && eyes[index])) lights[opaqueCount++] = stops[index];
 			}
-			if (count) {
-				// WHY: Iterative quickselect finds the exact median in O(N) instead of O(N log N) Float32Array.sort on 262k floats.
-				const k = count >> 1;
+			if (opaqueCount) {
+				// WHY: Iterative quickselect finds the exact median in O(N) instead of O(N log N) sort on 262k floats.
+				const k = opaqueCount >> 1;
 				let left = 0;
-				let right = count - 1;
+				let right = opaqueCount - 1;
 				while (left < right) {
 					const mid = (left + right) >> 1;
 					const pivot = lights[mid];
@@ -358,9 +419,18 @@
 				}
 				median = lights[k];
 			}
+			if (!originals.has(`${figure}-face`)) holdBodyRgba(figure, rgba);
 		}
-		canvas.width = canvas.height = 0;
-		originals.set(id, { pixels, stops, eyes, median, width, height });
+		const eyeBox = eyeResult ? compactEyeBox(eyeResult, width) : null;
+		if (!isFace || body) {
+			originals.set(id, { alpha, samples: quantizeSamples(stops, median, alpha), stops: null, eyeBox, median, width, height });
+		} else {
+			const quantized = new Int16Array(count);
+			for (let index = 0; index < count; index++) {
+				quantized[index] = Math.max(-32768, Math.min(32767, Math.round(stops[index] * STOP_QUANT)));
+			}
+			originals.set(id, { alpha, samples: null, stops: quantized, eyeBox, median, width, height });
+		}
 	}
 
 	const MAX_RENDERED = 48;

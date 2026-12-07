@@ -78,32 +78,44 @@ export function fieldWeights(rows: readonly (number | undefined)[]): number[] {
 
 export function squarify(weights: readonly number[], box: DataBox): DataBox[] {
 	const out: DataBox[] = [];
+	const safeWeights = weights.map((weight) => (Number.isFinite(weight) && weight > 0 ? weight : 0));
 	let { x, y, w, h: tall } = box;
-	let rest = weights.reduce((sum, one) => sum + one, 0);
+	let rest = safeWeights.reduce((sum, one) => sum + one, 0);
 	let start = 0;
-	while (start < weights.length && rest > 0 && w > 0 && tall > 0) {
+	while (start < safeWeights.length && rest > 0 && w > 0 && tall > 0) {
+		if (safeWeights[start] === 0) {
+			out.push({ x, y, w: 0, h: 0 });
+			start++;
+			continue;
+		}
 		const area = w * tall;
 		const short = Math.min(w, tall);
 		let end = start;
 		let rowSum = 0;
+		let rowMin = Number.POSITIVE_INFINITY;
+		let rowMax = 0;
 		let worst = Number.POSITIVE_INFINITY;
-		while (end < weights.length) {
-			const sum = rowSum + (weights[end] ?? 0);
+		while (end < safeWeights.length) {
+			const current = safeWeights[end] ?? 0;
+			if (current <= 0) break;
+			const sum = rowSum + current;
+			const nextMin = Math.min(rowMin, current);
+			const nextMax = Math.max(rowMax, current);
 			const thick = ((sum / rest) * area) / short;
-			let ratio = 0;
-			for (let index = start; index <= end; index++) {
-				const long = ((weights[index] ?? 0) / sum) * short;
-				ratio = Math.max(ratio, thick / long, long / thick);
-			}
+			const minLong = (nextMin / sum) * short;
+			const maxLong = (nextMax / sum) * short;
+			const ratio = Math.max(thick / minLong, maxLong / thick);
 			if (ratio > worst) break;
 			worst = ratio;
 			rowSum = sum;
+			rowMin = nextMin;
+			rowMax = nextMax;
 			end++;
 		}
 		const thick = ((rowSum / rest) * area) / short;
 		let at = 0;
 		for (let index = start; index < end; index++) {
-			const long = ((weights[index] ?? 0) / rowSum) * short;
+			const long = ((safeWeights[index] ?? 0) / rowSum) * short;
 			out.push(w >= tall ? { x, y: y + at, w: thick, h: long } : { x: x + at, y, w: long, h: thick });
 			at += long;
 		}
@@ -117,6 +129,7 @@ export function squarify(weights: readonly number[], box: DataBox): DataBox[] {
 		rest -= rowSum;
 		start = end;
 	}
+	while (out.length < safeWeights.length) out.push({ x, y, w: 0, h: 0 });
 	return out;
 }
 
@@ -131,13 +144,29 @@ export class DataHome {
 	readonly el = h("div", { class: "data-plots" });
 	readonly #resized: ResizeObserver | undefined;
 	#laid: LaidGroup[] = [];
+	#layoutRaf: number | null = null;
+	#disposed = false;
 
 	constructor() {
-		this.#resized = typeof ResizeObserver === "function" ? new ResizeObserver(() => this.#layout()) : undefined;
+		this.#resized =
+			typeof ResizeObserver === "function"
+				? new ResizeObserver(() => {
+						if (this.#disposed || this.#layoutRaf !== null) return;
+						this.#layoutRaf = requestAnimationFrame(() => {
+							this.#layoutRaf = null;
+							if (!this.#disposed) this.#layout();
+						});
+					})
+				: undefined;
 		this.#resized?.observe(this.el);
 	}
 
 	dispose(): void {
+		this.#disposed = true;
+		if (this.#layoutRaf !== null) {
+			cancelAnimationFrame(this.#layoutRaf);
+			this.#layoutRaf = null;
+		}
 		this.#resized?.disconnect();
 	}
 
@@ -184,6 +213,10 @@ export class DataHome {
 			};
 		});
 		this.el.replaceChildren(...this.#laid.map((group) => group.el));
+		if (this.#layoutRaf !== null) {
+			cancelAnimationFrame(this.#layoutRaf);
+			this.#layoutRaf = null;
+		}
 		this.#layout();
 	}
 

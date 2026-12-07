@@ -1,11 +1,6 @@
 import { createClient, navigatorLock, processLock, type SupabaseClient } from "@supabase/supabase-js";
 import type { CloudConfig } from "./config.ts";
 
-/* The client is a viewing, input, approval, upload, download endpoint
- * (runtime contract §2). It holds the publishable key and the member's token,
- * nothing else. Every cloud call goes through `rpc` so failures carry the
- * PostgREST/Postgres code the views use to tell "not deployed" from "denied". */
-
 export class CloudRpcError extends Error {
 	readonly rpc: string;
 	readonly code: string | undefined;
@@ -27,22 +22,17 @@ export class CloudRpcError extends Error {
 		this.hint = error.hint ?? undefined;
 	}
 
-	/** PostgREST could not find the function: the machinery is not deployed. */
 	get missing(): boolean {
 		return this.code === "PGRST202";
 	}
 
-	/** The cloud authority refused: no membership, wrong role, or signed out. */
 	get denied(): boolean {
 		return this.code === "42501" || this.status === 401 || this.status === 403;
 	}
 }
 
-/** The cloud refused the member's stored session itself: the token, not the request. */
 export interface SessionRejection {
-	/** The access token the refused request carried (Auth's /user, PostgREST, functions, storage). */
 	accessToken?: string;
-	/** The refresh token a refused token refresh carried. */
 	refreshToken?: string;
 }
 
@@ -50,15 +40,10 @@ export interface Cloud {
 	readonly config: CloudConfig;
 	readonly supabase: SupabaseClient;
 	rpc(name: string, args?: Record<string, unknown>, signal?: AbortSignal): Promise<unknown>;
-	/** Tells the listener each time the cloud refuses the session token it was sent. */
 	onSessionRejected?(listener: (rejection: SessionRejection) => void): () => void;
-	/** The web's own requests outside the SDK (direct PostgREST and function calls) report their answer here, with the
-	 * session token they sent, so a refused session is noticed there too. */
 	noticeResponse?(url: string, accessToken: string, response: Response): void;
 }
 
-/** The words PostgREST, Auth and the functions gateway use when the token itself fails:
- * a key that no longer matches (new signing keys), a bad signature, an expired or malformed JWT. */
 const TOKEN_REFUSAL = /jwt|jws|no suitable key|wrong key type|invalid signature|token is expired/i;
 const TOKEN_REFUSAL_CODES = new Set(["PGRST301", "PGRST303", "bad_jwt", "session_not_found", "session_expired"]);
 
@@ -86,12 +71,6 @@ function refusesToken(text: string): boolean {
 	});
 }
 
-/**
- * Whether a cloud response refuses the member's session itself, and with which token.
- * Auth's /user and a token refresh answering 401/403 do; PostgREST, functions and storage
- * do when they answer 401 with a JWT error. A permission refusal (403, 42501), a network
- * failure or a 5xx never does: those keep the member signed in.
- */
 export async function sessionRejection(
 	projectUrl: string,
 	input: string | URL | Request,
@@ -130,16 +109,12 @@ export async function sessionRejection(
 	return refusesToken(text.slice(0, 4096)) ? { accessToken } : undefined;
 }
 
-/** Where this browser keeps the member's session (Auth's storage key). */
 export const AUTH_STORAGE_KEY = "qorpera-web-auth/v1";
 
-/** Removes the stored session when Auth's own sign-out could not (it keeps a session it failed to load). */
 export function forgetStoredSession(): void {
 	try {
 		globalThis.localStorage?.removeItem(AUTH_STORAGE_KEY);
-	} catch {
-		// Storage that cannot be written holds nothing to forget.
-	}
+	} catch {}
 }
 
 export const DATABASE_ANSWER_MS = 20_000;
@@ -252,9 +227,10 @@ async function answeredWithin(ms: number, input: string | URL | Request, init?: 
 				return;
 			}
 			controller.signal.addEventListener("abort", onBodyAbort, { once: true });
-			armTimer();
 		},
 		async pull(ctrl) {
+			// WHY: Arm the per-chunk body inactivity timer lazily on pull so responses whose body is never read leave no dangling timer.
+			if (!done) armTimer();
 			try {
 				const { value, done: ended } = await reader.read();
 				if (ended) {
@@ -262,7 +238,8 @@ async function answeredWithin(ms: number, input: string | URL | Request, init?: 
 					ctrl.close();
 					return;
 				}
-				if (!done) armTimer();
+				clearTimeout(timer);
+				timer = undefined;
 				if (value) ctrl.enqueue(value);
 			} catch (error) {
 				release();
@@ -287,17 +264,20 @@ async function answeredWithin(ms: number, input: string | URL | Request, init?: 
 
 export function createCloud(config: CloudConfig): Cloud {
 	const rejectionListeners = new Set<(rejection: SessionRejection) => void>();
-	// Every SDK request (Auth, PostgREST, functions, storage) passes here, so a session the
-	// cloud no longer accepts is noticed wherever it is first refused. The global fetch is
-	// looked up per call, as the SDK does without a custom fetch.
 	const notice = (input: string | URL | Request, init: RequestInit | undefined, response: Response): void => {
 		if ((response.status !== 401 && response.status !== 403) || rejectionListeners.size === 0) return;
-		void sessionRejection(config.projectUrl, input, init, response.clone()).then(
-			(rejection) => {
-				if (rejection) for (const listener of [...rejectionListeners]) listener(rejection);
-			},
-			() => {},
-		);
+		const needsClone = response.status === 401 && /\/(?:rest|functions|storage)\/v1\//.test(requestUrl(input));
+		const observed = needsClone ? response.clone() : response;
+		void sessionRejection(config.projectUrl, input, init, observed)
+			.then(
+				(rejection) => {
+					if (rejection) for (const listener of [...rejectionListeners]) listener(rejection);
+				},
+				() => {},
+			)
+			.finally(() => {
+				if (needsClone && !observed.body?.locked) void observed.body?.cancel().catch(() => undefined);
+			});
 	};
 	const base = config.projectUrl.replace(/\/+$/, "");
 	const database = `${base}/rest/v1/`;
@@ -315,13 +295,8 @@ export function createCloud(config: CloudConfig): Cloud {
 	const supabase = createClient(config.projectUrl, config.publishableKey, {
 		global: { fetch: observedFetch },
 		auth: {
-			// updateUser persists its captured session before notifying subscribers.
-			// Serialize it with sign-out, including across tabs, so a late name save
-			// cannot restore a session that the member has already signed out of.
 			lock:
 				typeof navigator !== "undefined" && "locks" in navigator && navigator.locks ? navigatorLock : processLock,
-			// A timeout must not steal a lock while the original request can still
-			// commit its session. Wait for that request (or its tab) to release it.
 			lockAcquireTimeout: -1,
 			flowType: "pkce",
 			persistSession: true,
@@ -374,8 +349,6 @@ export function describeError(error: unknown): string {
 	if (connectionLost(error)) return t("Qorpera can't be reached right now. Check your connection and try again.");
 	if (error instanceof CloudRpcError) {
 		if (error.missing) return `${error.rpc} is not deployed on this cloud yet.`;
-		// A refusal usually says exactly what rule was hit, and that sentence is
-		// worth more than a paraphrase of the code.
 		if (error.denied) {
 			return error.message.trim() ? error.message : "The cloud refused this operation for your account.";
 		}

@@ -2,41 +2,27 @@ import { PresenceSignatures } from "@qorpera/cloud-client/presence-signatures";
 import { REALTIME_SUBSCRIBE_STATES, type RealtimeChannel } from "@supabase/supabase-js";
 import { type Cloud, CloudRpcError } from "./client.ts";
 import { array, cloudRecord, cloudUuid, UUID_PATTERN } from "./parse.ts";
-
-/* Who is at a founding table now, who is writing, and where (migration 20260930531000, topic
- * qorpera-founding-{profileId}). The lossy lane: nothing is stored, and the table's rules never read it. Each tab
- * registers a device id with a signing key at the table and signs everything it tracks and sends; the others look
- * the device up, so the person behind a tab comes from the table's seats, never from what the tab claims (as on the
- * company's presence topic, presence.ts). A cloud without the calls, or a table you no longer sit at, has no live
- * presence: the table reads itself every few seconds as before. */
+import { freeTopicWithin, heldChannels } from "./realtime-channel.ts";
 
 export type FoundingField = "name" | "vision" | "role";
 
-/** One tab at the table, as it last said. */
 export interface FoundingPresenceTab {
 	clientId: string;
 	userId: string;
-	/** The table is on its screen. */
 	visible: boolean;
-	/** The field it is writing in, if any. */
 	field: FoundingField | null;
 }
 
-/** A tab's words in a field and where its caret stands. */
 export interface FoundingLive {
 	clientId: string;
 	userId: string;
 	field: FoundingField;
 	text: string;
-	/** The caret's place in the text (UTF-16 units), when the field has one. */
 	caret: number | null;
-	/** The words changed, not only the caret. */
 	typing: boolean;
-	/** The words are the tab's own edit, not the table's text or someone else's words it shows. */
 	own: boolean;
 }
 
-/** `unavailable`: this cloud has no presence for tables, or you are no longer at this one; it is not tried again. */
 export type FoundingPresenceHealth = "connecting" | "connected" | "degraded" | "unavailable" | "stopped";
 
 export interface FoundingPresenceListener {
@@ -46,63 +32,15 @@ export interface FoundingPresenceListener {
 }
 
 export interface FoundingPresenceHandle {
-	/** Where this tab is: the table on screen or not, and the field it writes in. */
 	setState(visible: boolean, field: FoundingField | null): void;
-	/** This tab's words and caret in a field. Callers throttle. */
 	sendLive(field: FoundingField, text: string, caret: number | null, typing: boolean, own: boolean): void;
 	stop(): Promise<void>;
 }
 
-/** The longest text a tab sends or takes: the idea box's limit. */
 export const FOUNDING_LIVE_MAX_UNITS = 5000;
-/** A device is looked up again after this long, so a seat given up stops resolving within it. */
 const IDENTITY_TTL_MS = 60_000;
-const LEAVE_WAIT_MS = 2_000;
 const MAX_TRACKED_CLIENTS = 512;
 const MAX_REPLAY_GUARD_CLIENTS = 4_096;
-const pendingRemovals = new WeakMap<RealtimeChannel, Promise<unknown>>();
-
-function heldChannels(supabase: Cloud["supabase"], topic: string): RealtimeChannel[] {
-	return (supabase.getChannels?.() ?? []).filter((each) => each.topic === `realtime:${topic}` || each.topic === topic);
-}
-
-function removeChannelOnce(supabase: Cloud["supabase"], each: RealtimeChannel): Promise<unknown> {
-	let leaving = pendingRemovals.get(each);
-	if (!leaving) {
-		// WHY: Send at most one leave push per channel; duplicate removeChannel calls trigger delayed topic-wide _remove calls that drop a successor channel.
-		leaving = supabase
-			.removeChannel(each)
-			.catch(() => undefined)
-			.finally(() => {
-				if (pendingRemovals.get(each) === leaving) pendingRemovals.delete(each);
-			});
-		pendingRemovals.set(each, leaving);
-	}
-	return leaving;
-}
-
-async function freeTopicWithin(
-	supabase: Cloud["supabase"],
-	topic: string,
-	active: RealtimeChannel | undefined,
-): Promise<boolean> {
-	const leaving = [...new Set([...(active ? [active] : []), ...heldChannels(supabase, topic)])];
-	await Promise.all(
-		leaving.map((each) => {
-			let timer: ReturnType<typeof setTimeout> | undefined;
-			// WHY: Bound removeChannel per held channel so a dropped Realtime socket cannot deadlock reconnect or stop.
-			return Promise.race([
-				removeChannelOnce(supabase, each),
-				new Promise<void>((resolve) => {
-					timer = setTimeout(resolve, LEAVE_WAIT_MS);
-				}),
-			]).finally(() => {
-				clearTimeout(timer);
-			});
-		}),
-	);
-	return heldChannels(supabase, topic).length === 0;
-}
 
 function capMap<K, V>(map: Map<K, V>, max: number): void {
 	while (map.size > max) {
@@ -111,11 +49,8 @@ function capMap<K, V>(map: Map<K, V>, max: number): void {
 		map.delete(oldest);
 	}
 }
-/** A device the cloud did not know is asked about again after this long. */
 const UNKNOWN_TTL_MS = 5_000;
-/** A sync whose lookup failed is tried again after this long. */
 const SYNC_RETRY_MS = 3_000;
-/** Each tab registers again this often; the cloud resolves a device for two minutes after. */
 const HEARTBEAT_MS = 60_000;
 const RETRY_MS = 1_000;
 const RETRY_MAX_MS = 30_000;
@@ -131,7 +66,6 @@ function sequenceOf(value: unknown): number | undefined {
 	return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined;
 }
 
-/** What a tab signs: the table, the tab, its sequence, and what it says. */
 function signedBytes(
 	profileId: string,
 	clientId: string,
@@ -161,8 +95,6 @@ function identity(value: unknown): Identity {
 	};
 }
 
-/** Join the founding table's presence topic. `listener.tabs` gets every other tab that is in, `listener.live` each
- * verified word and caret update; the handle says where this tab is and what it writes. */
 export function joinFoundingPresence(
 	cloud: Cloud,
 	profileId: string,
@@ -199,7 +131,6 @@ export function joinFoundingPresence(
 		listener.tabs(tabs);
 	};
 
-	/** The cloud says this table has no presence for this tab: stop for good. */
 	const finalRefusal = (error: unknown): boolean =>
 		error instanceof CloudRpcError && (error.missing || error.code === "42501");
 
@@ -245,7 +176,6 @@ export function joinFoundingPresence(
 		return registration;
 	};
 
-	/** The devices behind these tab ids, from the cache or in one call for the rest. */
 	const resolve = async (remotes: readonly string[]): Promise<Map<string, Identity>> => {
 		const resolved = new Map<string, Identity>();
 		const waits: Promise<void>[] = [];
@@ -382,7 +312,6 @@ export function joinFoundingPresence(
 				);
 			})
 			.catch(() => {
-				// The lookup failed: try this sync again, unless a newer one came.
 				if (source !== channel || stopped || generation !== syncGeneration) return;
 				syncTimer = setTimeout(() => {
 					syncTimer = undefined;

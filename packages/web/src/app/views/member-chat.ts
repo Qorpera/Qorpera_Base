@@ -22,12 +22,10 @@ export { memberPresence };
 
 const LINK = /https?:\/\/[^\s<>"']+/g;
 
-/** A message's words, with the web addresses in them as links. Nothing else is read into a person's words. */
 function linked(text: string): (string | HTMLElement)[] {
 	const parts: (string | HTMLElement)[] = [];
 	let at = 0;
 	for (const match of text.matchAll(LINK)) {
-		// A sentence's own punctuation after an address is not part of it.
 		const address = match[0].replace(/[.,!?;:)\]}]+$/, "");
 		let url: URL;
 		try {
@@ -54,10 +52,25 @@ function place(parent: Element, children: readonly Node[]): void {
 	}
 }
 
-/** One drawn row of the chat: a message or a time between two. Kept while what it shows is the same. */
 interface Row {
 	readonly shown: string;
 	readonly element: HTMLElement;
+}
+
+interface ComposerMetrics {
+	readonly minHeight: number;
+	readonly oneLine: number;
+	readonly tallest: number;
+	readonly frameCompact: number;
+	readonly frameExpanded: number;
+}
+
+function shellFrameHeight(shell: HTMLElement): number {
+	const styles = getComputedStyle(shell);
+	return [styles.paddingTop, styles.paddingBottom, styles.borderTopWidth, styles.borderBottomWidth].reduce(
+		(sum, value) => sum + (Number.parseFloat(value) || 0),
+		0,
+	);
 }
 
 export class MemberChatView {
@@ -82,7 +95,12 @@ export class MemberChatView {
 	readonly #sizes: ResizeObserver | undefined;
 	readonly #timer: number;
 	#rows = new Map<string, Row>();
-	/** The newest message is in view: new ones keep it so. */
+	#lastRowsTuple: readonly unknown[] | null = null;
+	#lastFootHeight = -1;
+	#composerMetrics: ComposerMetrics | null = null;
+	#lastComposerHeight = -1;
+	#lastComposerExpanded: boolean | null = null;
+	#lastComposerOverflow: string | null = null;
 	#stick = true;
 	#pinnedTop = -1;
 	#settled = false;
@@ -163,9 +181,19 @@ export class MemberChatView {
 		this.#pane = h("div", { class: "thread-conversation" }, this.#header, this.#messages, this.#foot);
 		this.el = h("section", { class: "thread member-thread" }, h("div", { class: "thread-body" }, this.#pane));
 		if (typeof ResizeObserver !== "undefined") {
-			this.#sizes = new ResizeObserver(() => {
-				// The messages keep room under their last line for the foot laid over them.
-				this.#pane.style.setProperty("--thread-foot", `${this.#foot.offsetHeight}px`);
+			this.#sizes = new ResizeObserver((entries) => {
+				if (this.#disposed) return;
+				const footChanged =
+					this.#lastFootHeight === -1 ||
+					entries.length === 0 ||
+					entries.some((entry) => entry.target === this.#foot);
+				if (footChanged) {
+					const nextHeight = this.#foot.offsetHeight;
+					if (nextHeight !== this.#lastFootHeight) {
+						this.#lastFootHeight = nextHeight;
+						this.#pane.style.setProperty("--thread-foot", `${nextHeight}px`);
+					}
+				}
 				this.#pin();
 			});
 			this.#sizes.observe(this.#messages);
@@ -178,8 +206,12 @@ export class MemberChatView {
 			"abort",
 			chats.thread(this.userId).subscribe(() => this.update()),
 		);
-		window.addEventListener("resize", () => this.#autosize(), { signal });
-		window.addEventListener("qorpera-rail-resize", () => this.#autosize(), { signal });
+		const onResize = () => {
+			this.#composerMetrics = null;
+			this.#autosize(true);
+		};
+		window.addEventListener("resize", onResize, { signal });
+		window.addEventListener("qorpera-rail-resize", onResize, { signal });
 		// WHY: Skip minute-tick redraws while hidden and refresh timestamps immediately on tab return.
 		const again = () => this.update();
 		this.#timer = window.setInterval(() => {
@@ -198,7 +230,10 @@ export class MemberChatView {
 		window.addEventListener("qorpera-time-zone-change", again, { signal });
 		chats.setOpen(this.userId);
 		this.update();
-		queueMicrotask(() => this.#autosize());
+		queueMicrotask(() => {
+			this.#composerMetrics = null;
+			this.#autosize(true);
+		});
 	}
 
 	focus(): void {
@@ -214,7 +249,6 @@ export class MemberChatView {
 		const state = this.#company.store.get();
 		const thread = this.#company.memberChats.thread(this.userId).get();
 		const member = state.team?.members.find((item) => item.userId === this.userId);
-		// The name a member who left had is not kept: their chat is closed, and says so.
 		const name = member?.displayName ?? t("Member");
 		const presence = member ? memberPresence(state, this.userId) : null;
 		const identity = JSON.stringify([name, presence]);
@@ -266,10 +300,30 @@ export class MemberChatView {
 	}
 
 	#drawRows(thread: MemberChatThread, name: string): void {
+		const now = new Date();
+		const clock = `${presentationLocale()} ${presentationTimeZone()} ${presentationDay(now)}`;
+		const tuple: readonly unknown[] = [
+			thread.loaded,
+			thread.error ?? "",
+			thread.messages,
+			thread.outgoing,
+			thread.hasMore,
+			thread.loadingEarlier,
+			thread.theirReadSeq,
+			name,
+			clock,
+		];
+		if (
+			this.#lastRowsTuple !== null &&
+			tuple.length === this.#lastRowsTuple.length &&
+			tuple.every((value, index) => value === this.#lastRowsTuple![index])
+		) {
+			return;
+		}
+		this.#lastRowsTuple = tuple;
+
 		const me = this.#company.userId;
 		if (!thread.loaded) {
-			// The first read is on its way: grey shapes where the messages will stand. One that failed leaves the thread
-			// empty; the line above the field says why.
 			if (thread.error) {
 				this.#rows = new Map();
 				place(this.#log, []);
@@ -287,7 +341,6 @@ export class MemberChatView {
 			const kept = this.#rows.get(key);
 			const entry = kept?.shown === shown ? kept : { shown, element: build() };
 			if (!kept && arrives && this.#settled) arriving.push(entry.element);
-			// A message redrawn (sent, seen, taken back) keeps the keyboard if it had it.
 			if (kept && entry !== kept && kept.element === document.activeElement) {
 				entry.element.tabIndex = -1;
 				queueMicrotask(() => entry.element.focus({ preventScroll: true }));
@@ -299,8 +352,6 @@ export class MemberChatView {
 			this.#earlierButton.disabled = thread.loadingEarlier;
 			children.push(this.#earlier);
 		}
-		const now = new Date();
-		const clock = `${presentationLocale()} ${presentationTimeZone()} ${presentationDay(now)}`;
 		let previous: Date | undefined;
 		const time = (key: string, iso: string) => {
 			const date = parseConversationTimestamp(iso);
@@ -322,7 +373,6 @@ export class MemberChatView {
 		const newest = thread.messages[thread.messages.length - 1];
 		for (const message of thread.messages) {
 			const mine = message.authorUserId === me;
-			// "Seen" stands under this member's newest message, while nothing was written after it.
 			const seen =
 				mine &&
 				message === newest &&
@@ -339,7 +389,6 @@ export class MemberChatView {
 		}
 		for (const outgoing of thread.outgoing) {
 			time(outgoing.clientMessageId, outgoing.createdAt);
-			// Sent, and waiting for the chat's next read: the message itself, drawn as any other of this member's.
 			const sent = outgoing.sent;
 			row(
 				`outgoing:${outgoing.clientMessageId}`,
@@ -358,7 +407,6 @@ export class MemberChatView {
 					h("p", null, t("Write the first message to {name}.", { name })),
 				),
 			);
-		// Earlier messages come in above what is read: what is on screen stays where it is.
 		const before = this.#messages.scrollHeight - this.#messages.scrollTop;
 		const grewAbove =
 			!this.#stick && thread.messages.length > 0 && !this.#rows.has(`message:${thread.messages[0]!.id}`);
@@ -392,7 +440,6 @@ export class MemberChatView {
 		);
 	}
 
-	/** A message on its way (faded), or one that was not sent: why, and the two ways on. */
 	#outgoing(outgoing: OutgoingMemberMessage): HTMLElement {
 		const chats = this.#company.memberChats;
 		return h(
@@ -420,12 +467,10 @@ export class MemberChatView {
 		await this.#company.memberChats.loadEarlier(this.userId);
 	}
 
-	/** A message's own menu: taking back one of this member's own, and on a touch screen copying any. */
 	#openMenu(event: MouseEvent): void {
 		const target = event.target instanceof Element ? event.target : null;
 		const element = target?.closest<HTMLElement>("article.message[data-message-id]") ?? null;
 		const thread = this.#company.memberChats.thread(this.userId).get();
-		// A message of the chat, or one this member sent that waits after them for the chat's next read.
 		const message = element
 			? (thread.messages.find((item) => item.id === element.dataset.messageId) ??
 				thread.outgoing.find((item) => item.sent?.id === element.dataset.messageId)?.sent)
@@ -433,7 +478,6 @@ export class MemberChatView {
 		if (!target || !element || !message || message.deleted) return;
 		const touch = (event as Partial<PointerEvent>).pointerType === "touch";
 		const keyboard = !(event.clientX || event.clientY);
-		// A link keeps the browser's own menu, and so does a selection made with a mouse.
 		if (!keyboard && (target.closest("a[href]") || (!touch && !document.getSelection()?.isCollapsed))) return;
 		const mine = message.authorUserId === this.#company.userId;
 		const text = message.text ?? "";
@@ -491,26 +535,50 @@ export class MemberChatView {
 		if (after !== before) this.#pinnedTop = after;
 	}
 
-	/** The field grows with its lines up to the stylesheet's tallest, as an agent's chat does. */
-	#autosize(): void {
-		if (this.#disposed) return;
+	#measureMetrics(): ComposerMetrics {
+		const wasExpanded = this.#shell.classList.contains("is-expanded");
 		this.#shell.classList.remove("is-expanded");
-		this.#composer.style.height = "auto";
 		const field = getComputedStyle(this.#composer);
 		const minHeight = Number.parseFloat(field.minHeight) || 0;
 		const oneLine = Math.ceil(minHeight);
 		const tallest = Number.parseFloat(field.maxHeight) || Number.POSITIVE_INFINITY;
-		const contentHeight = this.#composer.scrollHeight;
-		const targetHeight = Math.min(contentHeight, tallest);
-		this.#shell.classList.toggle("is-expanded", contentHeight > oneLine);
-		const shell = getComputedStyle(this.#shell);
-		const frame = [shell.paddingTop, shell.paddingBottom, shell.borderTopWidth, shell.borderBottomWidth].reduce(
-			(sum, value) => sum + (Number.parseFloat(value) || 0),
-			0,
-		);
-		this.#composer.style.height = `${targetHeight}px`;
-		this.#composer.style.overflowY = contentHeight > tallest ? "auto" : "hidden";
-		this.#shell.style.height = `${Math.max(minHeight, targetHeight) + frame}px`;
+		const frameCompact = shellFrameHeight(this.#shell);
+		this.#shell.classList.add("is-expanded");
+		const frameExpanded = shellFrameHeight(this.#shell);
+		this.#shell.classList.toggle("is-expanded", wasExpanded);
+		return { minHeight, oneLine, tallest, frameCompact, frameExpanded };
+	}
+
+	#autosize(force = false): void {
+		if (this.#disposed) return;
+		if (!this.#composerMetrics) {
+			this.#composerMetrics = this.#measureMetrics();
+		}
+		const metrics = this.#composerMetrics;
+		let contentHeight: number;
+		if (this.#composer.value === "" && !force && metrics.minHeight > 0) {
+			contentHeight = metrics.minHeight;
+		} else {
+			this.#composer.style.height = "auto";
+			contentHeight = this.#composer.scrollHeight;
+		}
+		const targetHeight = Math.min(contentHeight, metrics.tallest);
+		const expanded = contentHeight > metrics.oneLine;
+		const overflowY = contentHeight > metrics.tallest ? "auto" : "hidden";
+		if (expanded !== this.#lastComposerExpanded || force) {
+			this.#shell.classList.toggle("is-expanded", expanded);
+			this.#lastComposerExpanded = expanded;
+		}
+		if (targetHeight !== this.#lastComposerHeight || force || this.#composer.style.height === "auto") {
+			this.#composer.style.height = `${targetHeight}px`;
+			const frame = expanded ? metrics.frameExpanded : metrics.frameCompact;
+			this.#shell.style.height = `${Math.max(metrics.minHeight, targetHeight) + frame}px`;
+			this.#lastComposerHeight = targetHeight;
+		}
+		if (overflowY !== this.#lastComposerOverflow || force) {
+			this.#composer.style.overflowY = overflowY;
+			this.#lastComposerOverflow = overflowY;
+		}
 	}
 
 	dispose(): void {

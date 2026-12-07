@@ -889,10 +889,6 @@ fn clear_nonblock(fd: RawFd) -> io::Result<()> {
 	Ok(())
 }
 
-pub fn run_from_fd(spec_fd: RawFd) -> Result<ScanOutcome, String> {
-	run_pack_from_fd(spec_fd, &[], None)
-}
-
 pub fn run_pack_from_fd(
 	spec_fd: RawFd,
 	exclude_idx_paths: &[PathBuf],

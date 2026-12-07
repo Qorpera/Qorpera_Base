@@ -1,5 +1,8 @@
 use crate::logs::LogRingBuffer;
-use crate::oci::{ensure_oci_image_imported, gc_unused_oci_images, OciImportConfig, OciImportLocks};
+use crate::oci::{
+    ensure_oci_image_imported_with_client, trigger_background_oci_gc, OciImportConfig,
+    OciImportLocks,
+};
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full, Limited};
@@ -8,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -355,17 +358,17 @@ impl AppRuntimeDriver for LocalProcessDriver {
 }
 
 #[derive(Debug, Deserialize)]
-struct LxdEnvelope {
+pub(crate) struct LxdEnvelope {
     #[serde(rename = "type", default)]
-    kind: String,
+    pub(crate) kind: String,
     #[serde(default)]
-    status_code: u16,
+    pub(crate) status_code: u16,
     #[serde(default)]
-    operation: String,
+    pub(crate) operation: String,
     #[serde(default)]
-    error: String,
+    pub(crate) error: String,
     #[serde(default)]
-    metadata: serde_json::Value,
+    pub(crate) metadata: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -406,19 +409,23 @@ struct LxdOperationMetadata {
 const MAX_IDLE_LXD_CONNS: usize = 8;
 
 #[derive(Clone)]
-struct LxdUnixClient {
+pub(crate) struct LxdUnixClient {
     socket_path: PathBuf,
     #[cfg(unix)]
     pool: Arc<Mutex<Vec<hyper::client::conn::http1::SendRequest<Full<Bytes>>>>>,
 }
 
 impl LxdUnixClient {
-    fn new(socket_path: PathBuf) -> Self {
+    pub(crate) fn new(socket_path: PathBuf) -> Self {
         Self {
             socket_path,
             #[cfg(unix)]
             pool: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    pub(crate) fn socket_path(&self) -> &Path {
+        &self.socket_path
     }
 
     #[cfg(unix)]
@@ -471,7 +478,7 @@ impl LxdUnixClient {
     }
 
     #[cfg(unix)]
-    async fn request_json(
+    pub(crate) async fn request_json(
         &self,
         method: Method,
         path_and_query: &str,
@@ -541,7 +548,7 @@ impl LxdUnixClient {
     }
 
     #[cfg(not(unix))]
-    async fn request_json(
+    pub(crate) async fn request_json(
         &self,
         _method: Method,
         _path_and_query: &str,
@@ -867,6 +874,7 @@ pub struct LxdAppDriver {
     pub oci_registry_scheme: Option<String>,
     pub oci_import: Option<OciImportConfig>,
     pub budget: Option<WebAppBudget>,
+    client: LxdUnixClient,
     oci_locks: Arc<OciImportLocks>,
     budget_lock: Arc<tokio::sync::Mutex<()>>,
 }
@@ -887,6 +895,7 @@ impl LxdAppDriver {
         bind_ip: String,
         socket_path: PathBuf,
     ) -> Self {
+        let client = LxdUnixClient::new(socket_path.clone());
         Self {
             project,
             egress_profile,
@@ -895,8 +904,17 @@ impl LxdAppDriver {
             oci_registry_scheme: None,
             oci_import: None,
             budget: None,
+            client,
             oci_locks: Arc::new(OciImportLocks::new()),
             budget_lock: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
+    fn lxd_client(&self) -> LxdUnixClient {
+        if self.client.socket_path() == self.socket_path.as_path() {
+            self.client.clone()
+        } else {
+            LxdUnixClient::new(self.socket_path.clone())
         }
     }
 
@@ -937,8 +955,7 @@ impl AppRuntimeDriver for LxdAppDriver {
         let project = self.project.clone();
         let profile = self.egress_profile.clone();
         let bind_ip = self.bind_ip.clone();
-        let socket_path = self.socket_path.clone();
-        let client = LxdUnixClient::new(socket_path.clone());
+        let client = self.lxd_client();
         let oci_scheme = self.oci_registry_scheme.clone();
         let oci_import = self.oci_import.clone();
         let oci_locks = Arc::clone(&self.oci_locks);
@@ -1006,8 +1023,8 @@ impl AppRuntimeDriver for LxdAppDriver {
                                 .get("alias")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or_default();
-                            let (fp, pin) = ensure_oci_image_imported(
-                                &socket_path,
+                            let (fp, pin) = ensure_oci_image_imported_with_client(
+                                &client,
                                 &project,
                                 server,
                                 alias,
@@ -1060,9 +1077,15 @@ impl AppRuntimeDriver for LxdAppDriver {
                     client
                         .create_instance(&project, create_payload, LXD_CREATE_WAIT_SECS)
                         .await?;
-                    client
+                    if let Err(err) = client
                         .set_instance_state(&project, &cname, "start", false, LXD_STATE_WAIT_SECS)
-                        .await?;
+                        .await
+                    {
+                        let _ = client
+                            .delete_instance(&project, &cname, LXD_STATE_WAIT_SECS)
+                            .await;
+                        return Err(err);
+                    }
                     spec.port
                 }
                 Some(info) if info.status.eq_ignore_ascii_case("running") => {
@@ -1222,7 +1245,7 @@ impl AppRuntimeDriver for LxdAppDriver {
 
     fn stop(&self, deployment_id: &str) -> BoxFuture<'_, Result<(), String>> {
         let project = self.project.clone();
-        let client = LxdUnixClient::new(self.socket_path.clone());
+        let client = self.lxd_client();
         let cname = Self::container_name(deployment_id);
         Box::pin(async move {
             client
@@ -1233,8 +1256,7 @@ impl AppRuntimeDriver for LxdAppDriver {
 
     fn delete(&self, deployment_id: &str) -> BoxFuture<'_, Result<(), String>> {
         let project = self.project.clone();
-        let socket_path = self.socket_path.clone();
-        let client = LxdUnixClient::new(socket_path.clone());
+        let client = self.lxd_client();
         let cname = Self::container_name(deployment_id);
         let run_oci_gc = self.oci_import.is_some();
         let oci_locks = Arc::clone(&self.oci_locks);
@@ -1246,7 +1268,7 @@ impl AppRuntimeDriver for LxdAppDriver {
                 .delete_instance(&project, &cname, LXD_STATE_WAIT_SECS)
                 .await?;
             if run_oci_gc {
-                let _ = gc_unused_oci_images(&socket_path, &project, &oci_locks).await;
+                trigger_background_oci_gc(client, project, oci_locks);
             }
             Ok(())
         })
@@ -1254,7 +1276,7 @@ impl AppRuntimeDriver for LxdAppDriver {
 
     fn freeze(&self, deployment_id: &str) -> BoxFuture<'_, Result<(), String>> {
         let project = self.project.clone();
-        let client = LxdUnixClient::new(self.socket_path.clone());
+        let client = self.lxd_client();
         let cname = Self::container_name(deployment_id);
         Box::pin(async move {
             client
@@ -1265,7 +1287,7 @@ impl AppRuntimeDriver for LxdAppDriver {
 
     fn unfreeze(&self, deployment_id: &str) -> BoxFuture<'_, Result<(), String>> {
         let project = self.project.clone();
-        let client = LxdUnixClient::new(self.socket_path.clone());
+        let client = self.lxd_client();
         let cname = Self::container_name(deployment_id);
         let budget = self.budget;
         let budget_lock = Arc::clone(&self.budget_lock);
@@ -1307,7 +1329,7 @@ impl AppRuntimeDriver for LxdAppDriver {
 
     fn is_running(&self, deployment_id: &str) -> BoxFuture<'_, bool> {
         let project = self.project.clone();
-        let client = LxdUnixClient::new(self.socket_path.clone());
+        let client = self.lxd_client();
         let cname = Self::container_name(deployment_id);
         Box::pin(async move {
             match client.get_instance_status(&project, &cname).await {

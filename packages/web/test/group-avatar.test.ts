@@ -274,10 +274,13 @@ describe("approved group avatar compositor", () => {
 		canvas.remove();
 		await settle();
 		expect(canvas.dataset.avatarDisposed).toBe("true");
+		expect(canvas.width).toBe(0);
+		expect(canvas.height).toBe(0);
 
 		document.body.append(canvas);
 		reviveGroupAvatars(document.body);
 		expect(canvas.dataset.avatarDisposed).toBeUndefined();
+		expect(canvas.width).toBeGreaterThan(0);
 		expect(observed.observe).toHaveBeenCalledWith(canvas);
 		expect(context.drawImage).toHaveBeenCalled();
 

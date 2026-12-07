@@ -1,6 +1,3 @@
-//! The machine's side of the folder link: a pool of request connections and the feed connection.
-//! Each connection opens with the view's id and pass; the node checks them and the calling machine.
-
 use crate::frame::{kind, read_frame, write_frame, write_frame_parts};
 use crate::proto::{
 	code, Ack, Change, ChunkHeader, CloseRequest, Entry, ErrorReply, ExecutableRequest, GetChunk, Hello, HelloOk,
@@ -9,26 +6,21 @@ use crate::proto::{
 };
 use crate::reads::ReadLog;
 use crate::transport::{connect, Stream};
+use crate::viewfile::ViewFile;
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
-use crate::viewfile::ViewFile;
 
-/// How long a list or a read may wait for its answer, and a request to be sent. A cold read of a 4 MiB piece from the
-/// storage server takes well under a second (measured 28 September); this only catches a link that died silently. A
-/// change waits for its answer as long as the node takes (`change`).
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
-/// The node sends a heartbeat on the feed every 15 seconds; three missed ones mean the link is gone.
 pub const FEED_TIMEOUT: Duration = Duration::from_secs(45);
+const REFRESH_INTERVAL_NS: u64 = 250_000_000;
 
 #[derive(Debug)]
 pub enum Fail {
-	/// The node answered with an error.
 	Remote(ErrorReply),
-	/// The link broke or the answer made no sense.
 	Link(io::Error),
 }
 
@@ -53,8 +45,6 @@ impl std::fmt::Display for Fail {
 	}
 }
 
-/// A failed publication may still have an answered report whose receipts must reach the caller. Its release or
-/// final closure remains unproven; retaining the report never changes the failure into a success.
 #[derive(Debug)]
 pub struct PublishFailure {
 	pub failure: Fail,
@@ -83,7 +73,6 @@ pub struct View {
 
 impl std::fmt::Debug for View {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		// Never print the pass.
 		f.debug_struct("View")
 			.field("environment_id", &self.environment_id)
 			.field("view_id", &self.view_id)
@@ -95,8 +84,6 @@ pub struct Link {
 	addr: String,
 	view: Mutex<Current>,
 	view_file: Option<Arc<ViewFile>>,
-	/// A CLI publisher holds daemon.lock throughout all connections and publication when this is true. A mount never
-	/// sets it: it says so once, before it serves the folder (`abandon_earlier`).
 	abandon: bool,
 	grace: bool,
 	feed: Mutex<Option<Connection>>,
@@ -104,11 +91,12 @@ pub struct Link {
 	ready: Condvar,
 	open: Mutex<usize>,
 	max: usize,
-	/// Permanent closure after an immediate refusal or the desktop handoff grace expires.
 	closed: AtomicBool,
-	/// Called once when the view closes, so the mount can end instead of failing every call.
+	epoch: AtomicU64,
+	has_closed_at: AtomicBool,
+	started: Instant,
+	last_refresh_ns: AtomicU64,
 	on_closed: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-	/// REQUEST_TIMEOUT, shorter in tests.
 	timeout: Duration,
 	reads: Option<Arc<ReadLog>>,
 	handover_lock: Mutex<()>,
@@ -122,7 +110,6 @@ struct Current {
 	closed_at: Option<Instant>,
 }
 
-/// Every stream is tied to the hello that accepted it, never to whichever view the Link currently names.
 struct Connection {
 	stream: Stream,
 	epoch: u64,
@@ -157,13 +144,15 @@ impl Link {
 	pub fn has_reads(&self) -> bool { self.reads.is_some() }
 
 	pub fn reads_lost(&self) -> bool {
-		self.reads.as_ref().is_some_and(|log| log.locked().is_ok_and(|l| l.lost()))
+		self.reads.as_ref().is_some_and(|log| log.is_lost() || log.locked().is_ok_and(|l| l.lost()))
 	}
 
-	pub fn epoch(&self) -> u64 { self.view.lock().unwrap().epoch }
+	pub fn epoch(&self) -> u64 { self.epoch.load(Ordering::Acquire) }
 
-	/// Checks atomic primary-file replacement even while the filesystem is idle. A bad replacement never erases
-	/// accepted proof or extends the fixed closure grace. A successful hello invalidates old pools and the feed.
+	fn elapsed_ns(&self) -> u64 {
+		(self.started.elapsed().as_nanos().min(u64::MAX as u128) as u64).max(1)
+	}
+
 	pub fn refresh(&self) -> Result<bool, Fail> {
 		self.expire();
 		if self.closed() {
@@ -177,6 +166,7 @@ impl Link {
 				let (connection, _) = self.hello(Role::Io, self.timeout)?;
 				connection.shutdown();
 			}
+			self.last_refresh_ns.store(self.elapsed_ns(), Ordering::Release);
 		}
 		self.expire();
 		Ok(before != self.epoch())
@@ -204,6 +194,10 @@ impl Link {
 			open: Mutex::new(0),
 			max: max.max(1),
 			closed: AtomicBool::new(false),
+			epoch: AtomicU64::new(0),
+			has_closed_at: AtomicBool::new(false),
+			started: Instant::now(),
+			last_refresh_ns: AtomicU64::new(0),
 			on_closed: Mutex::new(None),
 			timeout: REQUEST_TIMEOUT,
 			reads: None,
@@ -220,7 +214,6 @@ impl Link {
 		self.reads.as_ref().map_or(Ok(()), |log| log.note(path, version, authority))
 	}
 
-	/// `f` runs once, on whichever thread first learns that the view closed.
 	pub fn when_closed(&self, f: impl FnOnce() + Send + 'static) {
 		*self.on_closed.lock().unwrap() = Some(Box::new(f));
 		if self.closed() {
@@ -239,10 +232,6 @@ impl Link {
 		self.closed.load(Ordering::SeqCst)
 	}
 
-	/// A mount holds daemon.lock from before its first hello, so no earlier program on this state is alive. One IO hello
-	/// says so, and the node abandons the files that program left open: a mount systemd restarted after a crash would
-	/// otherwise keep them open on the node for good, and those paths never publish again. It goes before the folder is
-	/// served, so no file this program opens is among them.
 	pub fn abandon_earlier(&self) -> Result<(), Fail> {
 		let (connection, _) = self.hello_as(Role::Io, self.timeout, true)?;
 		connection.shutdown();
@@ -254,8 +243,7 @@ impl Link {
 	}
 
 	fn hello_as(&self, role: Role, timeout: Duration, abandon: bool) -> Result<(Connection, HelloOk), Fail> {
-		// A fixed interprocess lock spans reading primary, authenticating and checkpointing the accepted view.
-		// No pool or journal lock is held: a stalled hello cannot deadlock the live mount's ordinary IO.
+		// WHY: Hold only the interprocess view lock across hello/checkpoint so a stalled hello cannot deadlock pool or journal IO.
 		let proof = self.view_file.as_ref().map(|store| store.prepare()).transpose().map_err(Fail::Link)?;
 		let target = proof.as_ref().map(|p| p.target.clone()).unwrap_or_else(|| self.view.lock().unwrap().view.clone());
 		let before = self.epoch();
@@ -275,7 +263,7 @@ impl Link {
 		let ok: HelloOk = match exchange(&mut stream, kind::HELLO, &json(&hello), kind::HELLO_OK).and_then(|b| parse(&b)) {
 			Ok(ok) => ok,
 			Err(f) => {
-				// A refused proposed successor does not close the accepted view, nor reset its existing deadline.
+				// WHY: A refused successor must not close the already-accepted view or reset its grace deadline.
 				let same = self.view.lock().unwrap().view == target;
 				if same { self.note(before, &f); }
 				return Err(f);
@@ -296,12 +284,17 @@ impl Link {
 				current.view = target;
 				current.epoch += 1;
 				current.closed_at = None;
+				self.epoch.store(current.epoch, Ordering::Release);
+				self.has_closed_at.store(false, Ordering::Release);
 				self.closed.store(false, Ordering::SeqCst);
 			}
 			current.accepted = true;
 			current.switchable = ok.switchable;
 			(current.epoch, changed)
 		};
+		if proof.is_some() {
+			self.last_refresh_ns.store(self.elapsed_ns(), Ordering::Release);
+		}
 		if changed {
 			self.drop_idle();
 			if let Some(feed) = self.feed.lock().unwrap().take() { feed.shutdown(); }
@@ -339,7 +332,6 @@ impl Link {
 	pub fn feed_failed(&self, feed: &Feed, fail: &Fail) { self.note(feed.connection.epoch, fail); }
 	pub fn feed_current(&self, feed: &Feed) -> bool { self.epoch() == feed.connection.epoch }
 
-	/// All entries of a folder, page by page.
 	pub fn list(&self, path: &str) -> Result<Vec<Entry>, Fail> {
 		let mut out = Vec::new();
 		let mut after = None;
@@ -349,7 +341,6 @@ impl Link {
 			let page: Listing = self.call(kind::LIST, &json(&req), kind::LISTING).and_then(|b| parse(&b))?;
 			let now = self.epoch();
 			if now != epoch {
-				// An old page's continuation is not a cursor in the successor's tree.
 				epoch = now;
 				out.clear();
 				after = None;
@@ -372,8 +363,6 @@ impl Link {
 		Ok(data)
 	}
 
-	/// One request on a pooled connection. A connection that breaks is dropped and the request is sent
-	/// once more on a fresh one (lists and reads change nothing, so a repeat is safe).
 	fn call(&self, request: u8, payload: &[u8], answer: u8) -> Result<Vec<u8>, Fail> {
 		let mut attempt = 0;
 		loop {
@@ -396,18 +385,19 @@ impl Link {
 					let current = s.epoch == self.epoch();
 					self.give(s);
 					if current { return Ok(data); }
-					// Lists and reads are repeatable; never return an old epoch's response into a new view.
 					continue;
 				}
 				Err(f @ Fail::Remote(_)) => {
-					let stale = s.epoch != self.epoch();
+					let epoch = s.epoch;
 					self.answered(s, &f);
-					if stale { continue; }
+					if f.view_closed() && self.view_file.is_some() && !self.closed() {
+						let _ = self.refresh();
+					}
+					if epoch != self.epoch() { continue; }
 					return Err(f);
 				}
 				Err(Fail::Link(e)) => {
 					self.lost();
-					// Pooled connections broke together (the node's service restarted): the next try opens a new one.
 					self.drop_idle();
 					if attempt > 1 {
 						return Err(Fail::Link(e));
@@ -417,16 +407,6 @@ impl Link {
 		}
 	}
 
-	// ---- Writes (protocol 2) --------------------------------------------------------------------------------------
-
-	/// One change on a pooled connection. Unlike a list or a read it is not sent again once it went out and the link
-	/// broke before the answer: the node may have made it, so the program sees EIO. A connection that could not be made,
-	/// or that would not take the request (a pooled one the node closed, when its service restarted), never delivered
-	/// it: every idle pooled connection is let go with it, and the change goes out once more on a new connection.
-	///
-	/// It waits for its answer as long as the node takes (a boundary the change waits for, or publishes first): the node
-	/// answers, or its service goes and the connection with it. Given up early, a change the node still made would be
-	/// lost to the program: a file opened there that nothing closes, a close whose version never comes.
 	fn change(&self, request: u8, payload: &[u8], answer: u8) -> Result<Vec<u8>, Fail> {
 		self.change_parts(request, &[payload], answer)
 	}
@@ -442,9 +422,12 @@ impl Link {
 			};
 			if let Err(f) = self.send_change_parts(&mut s, request, parts) {
 				if let Fail::Remote(_) = f {
-					let stale = s.epoch != self.epoch();
+					let epoch = s.epoch;
 					self.answered(s, &f);
-					if stale && f.view_closed() { continue; }
+					if f.view_closed() && self.view_file.is_some() && !self.closed() {
+						let _ = self.refresh();
+					}
+					if epoch != self.epoch() && f.view_closed() { continue; }
 					return Err(f);
 				}
 				self.lost();
@@ -462,6 +445,9 @@ impl Link {
 				Err(f @ Fail::Remote(_)) => {
 					let epoch = s.epoch;
 					self.answered(s, &f);
+					if f.view_closed() && self.view_file.is_some() && !self.closed() {
+						let _ = self.refresh();
+					}
 					if epoch != self.epoch() && f.view_closed() { continue; }
 					Err(f)
 				}
@@ -478,16 +464,21 @@ impl Link {
 	}
 
 	fn send_change_parts(&self, s: &mut Connection, request: u8, parts: &[&[u8]]) -> Result<u64, Fail> {
-		let _handover = self.reads.as_ref().map(|_| self.handover_lock.lock().unwrap());
 		let through = if let Some(reads) = &self.reads {
-			let (through, lost) = self.hand_over(s, reads)?;
-			if lost && request != kind::PUBLISH {
-				return Err(Fail::Remote(ErrorReply { code: code::DENIED.into(), message: "the read journal is unproven".into() }));
+			if request != kind::PUBLISH && s.intake_lost == Some(false) && !reads.needs_handover(s.taken) {
+				s.taken
+			} else {
+				let _handover = self.handover_lock.lock().unwrap();
+				let (through, lost) = self.hand_over(s, reads)?;
+				if lost && request != kind::PUBLISH {
+					return Err(Fail::Remote(ErrorReply { code: code::DENIED.into(), message: "the read journal is unproven".into() }));
+				}
+				through
 			}
-			through
 		} else {
 			0
 		};
+		// WHY: Mutations wait without a read timeout because the node may block on a boundary and still apply the write.
 		s.ensure_timeouts(None, Some(self.timeout)).map_err(Fail::Link)?;
 		write_frame_parts(&mut s.stream, request, parts).map_err(Fail::Link)?;
 		Ok(through)
@@ -495,18 +486,17 @@ impl Link {
 
 	fn hand_over(&self, s: &mut Connection, reads: &ReadLog) -> Result<(u64, bool), Fail> {
 		loop {
-			let request = {
+			let (payload, sent, lost) = {
 				let mut log = reads.locked().map_err(Fail::Link)?;
 				log.sync().map_err(Fail::Link)?;
 				let after = log.released().max(s.taken);
 				if after >= log.last() && s.intake_lost == Some(log.lost()) {
 					return Ok((log.last(), log.lost()));
 				}
-				log.request(after)
+				log.request_payload(after)
 			};
-			let sent = request.reads.last().map(|read| read.seq);
 			s.ensure_timeouts(Some(self.timeout), Some(self.timeout)).map_err(Fail::Link)?;
-			let answer: ReadsAnswer = exchange(s, kind::READS, &json(&request), kind::READS_OK).and_then(|b| parse(&b))?;
+			let answer: ReadsAnswer = exchange(s, kind::READS, &payload, kind::READS_OK).and_then(|b| parse(&b))?;
 			let done = {
 				let mut log = reads.locked().map_err(Fail::Link)?;
 				log.acknowledge(&answer).map_err(Fail::Link)?;
@@ -514,9 +504,9 @@ impl Link {
 					return Err(Fail::Link(io::Error::other("the service did not take the complete read prefix")));
 				}
 				s.taken = s.taken.max(answer.taken);
-				s.intake_lost = Some(request.lost);
+				s.intake_lost = Some(lost);
 				let after = s.taken.max(log.released());
-				(request.lost || after >= log.last()).then(|| (log.last(), log.lost()))
+				(lost || after >= log.last()).then(|| (log.last(), log.lost()))
 			};
 			if let Some(result) = done {
 				return Ok(result);
@@ -524,7 +514,6 @@ impl Link {
 		}
 	}
 
-	/// Every idle pooled connection, ended: one the node closed means its service went, and took the others with it.
 	fn drop_idle(&self) {
 		let idle = std::mem::take(&mut *self.free.lock().unwrap());
 		for s in idle {
@@ -533,8 +522,6 @@ impl Link {
 		}
 	}
 
-	/// A connection the node answered with an error: back to the pool, unless the error says the node may have ended it
-	/// (it ends a connection after a failure of its own, which it answers as UNAVAILABLE).
 	fn answered(&self, s: Connection, f: &Fail) {
 		let epoch = s.epoch;
 		match f {
@@ -551,8 +538,6 @@ impl Link {
 		self.change(kind::OPEN, &json(request), kind::OPENED).and_then(|b| parse(&b))
 	}
 
-	/// One chunk of an open file, hashed and sent in parts. The node starts a chunk over at a part from offset 0, so a
-	/// chunk whose sending broke off is sent again whole, once.
 	pub fn put_chunk(&self, handle: u32, index: u32, data: &[u8]) -> Result<(), Fail> {
 		let sha256 = hex(&Sha256::digest(data));
 		let mut attempt = 0;
@@ -579,8 +564,6 @@ impl Link {
 		}
 	}
 
-	/// Part of a chunk the open file has, back from the node (at most 1 MiB). Changes nothing, so it is asked again
-	/// when the link breaks.
 	pub fn get_chunk(&self, handle: u32, index: u32, offset: u64, length: u32) -> Result<Vec<u8>, Fail> {
 		let request = GetChunk { handle, index, offset, length: length.min(MAX_READ) };
 		let data = self.call(kind::GET_CHUNK, &json(&request), kind::DATA)?;
@@ -590,14 +573,12 @@ impl Link {
 		Ok(data)
 	}
 
-	/// Closes the open file at `size`; the answer is the version the save made.
 	pub fn close_write(&self, handle: u32, size: u64) -> Result<String, Fail> {
 		let request = CloseRequest { handle, size, discard: false };
 		let saved: Saved = self.change(kind::CLOSE, &json(&request), kind::DONE).and_then(|b| parse(&b))?;
 		Ok(saved.version)
 	}
 
-	/// Gives the open file up: what this handle wrote is dropped, and a draft leaves nothing in the view.
 	pub fn discard_write(&self, handle: u32) -> Result<(), Fail> {
 		self.change(kind::CLOSE, &json(&CloseRequest { handle, size: 0, discard: true }), kind::DONE).map(drop)
 	}
@@ -618,30 +599,23 @@ impl Link {
 		self.change(kind::RENAME, &json(request), kind::DONE).map(drop)
 	}
 
-	/// Sets or clears the executable bit; the answer is the version the change made.
 	pub fn set_executable(&self, path: &str, base: Option<String>, executable: bool) -> Result<String, Fail> {
 		let request = ExecutableRequest { path: path.to_string(), base, executable };
 		let saved: Saved = self.change(kind::EXECUTABLE, &json(&request), kind::DONE).and_then(|b| parse(&b))?;
 		Ok(saved.version)
 	}
 
-	/// A symbolic link (protocol 4); the answer is the version the link has. Its target reads back with `read`.
 	pub fn symlink(&self, path: &str, target: &str) -> Result<String, Fail> {
 		let request = SymlinkRequest { path: path.to_string(), target: target.to_string() };
 		let saved: Saved = self.change(kind::SYMLINK, &json(&request), kind::DONE).and_then(|b| parse(&b))?;
 		Ok(saved.version)
 	}
 
-	/// A hard link (protocol 4); the answer is the version the new name has.
 	pub fn hard_link(&self, request: &LinkRequest) -> Result<String, Fail> {
 		let saved: Saved = self.change(kind::LINK, &json(request), kind::DONE).and_then(|b| parse(&b))?;
 		Ok(saved.version)
 	}
 
-	/// Publishes what the mount has pending; the answer is the boundary's report. Sent once, on a connection of its own
-	/// that waits as long as the boundary takes (staging, the commit, the feed): the node answers, or its service goes
-	/// and the connection with it. When the link breaks after the request went out, the boundary may have run, and its
-	/// report is lost: a second one would publish only what is still pending, and leave the first one's conflicts out.
 	pub fn publish(&self) -> Result<Report, PublishFailure> {
 		self.publish_final(false)
 	}
@@ -663,22 +637,19 @@ impl Link {
 			let report = received.as_ref().unwrap();
 			if report.refused.is_none() && !report.closed {
 				if let Some(reads) = &self.reads {
-					let request = {
+					let (payload, _, _) = {
 						let log = reads.locked().map_err(Fail::Link)?;
-						// Poll only: reads begun after the boundary are for the next one. An empty paths report also
-						// represents an unanswered no-write release, so it is not by itself proof of completion.
-						log.request(log.last())
+						// WHY: Poll only without sending reads logged after the boundary; an empty report is not release proof.
+						log.request_payload(log.last())
 					};
 					s.ensure_timeouts(Some(self.timeout), Some(self.timeout)).map_err(Fail::Link)?;
-					let acknowledged: ReadsAnswer = exchange(&mut s, kind::READS, &json(&request), kind::READS_OK).and_then(|b| parse(&b))?;
+					let acknowledged: ReadsAnswer = exchange(&mut s, kind::READS, &payload, kind::READS_OK).and_then(|b| parse(&b))?;
 					let mut log = reads.locked().map_err(Fail::Link)?;
 					log.acknowledge(&acknowledged).map_err(Fail::Link)?;
 					if log.lost() || log.released() < through {
 						return Err(Fail::Link(io::Error::other("the boundary's read release did not complete; ask again")));
 					}
 				}
-				// Keep non-success path reports intact: the helper distinguishes a definitive refusal from a
-				// retryable one. Only an otherwise successful final needs this additional closure proof.
 				if final_boundary && report.paths.iter().all(|entry| entry.outcome == "saved") {
 					return Err(Fail::Link(io::Error::other("the final boundary did not close the view; ask again")));
 				}
@@ -701,7 +672,10 @@ impl Link {
 			let mut current = self.view.lock().unwrap();
 			if current.epoch != epoch { return; }
 			let defer = self.grace && current.accepted && current.switchable;
-			if defer { current.closed_at.get_or_insert_with(Instant::now); }
+			if defer {
+				current.closed_at.get_or_insert_with(Instant::now);
+				self.has_closed_at.store(true, Ordering::Release);
+			}
 			defer
 		};
 		if !defer { self.closed.store(true, Ordering::SeqCst); }
@@ -712,9 +686,20 @@ impl Link {
 		if !defer { self.fire_closed(); }
 	}
 
-	/// A free connection, or a new one while fewer than `max` are open, or a wait for one.
 	fn take(&self) -> Result<Connection, Fail> {
-		self.refresh()?;
+		if self.has_closed_at.load(Ordering::Acquire) {
+			self.expire();
+		}
+		if self.closed() {
+			return Err(Fail::Remote(ErrorReply { code: code::VIEW_CLOSED.into(), message: "the view is closed".into() }));
+		}
+		if self.view_file.is_some() {
+			let now_ns = self.elapsed_ns();
+			let last = self.last_refresh_ns.load(Ordering::Acquire);
+			if last == 0 || now_ns.saturating_sub(last) >= REFRESH_INTERVAL_NS || self.has_closed_at.load(Ordering::Acquire) {
+				self.refresh()?;
+			}
+		}
 		let mut free = self.free.lock().unwrap();
 		loop {
 			if self.closed() {
@@ -733,9 +718,8 @@ impl Link {
 					*open += 1;
 					drop(open);
 					drop(free);
-					return self.hello(Role::Io, self.timeout).map(|(s, _)| s).inspect_err(|f| {
+					return self.hello(Role::Io, self.timeout).map(|(s, _)| s).inspect_err(|_| {
 						self.lost();
-						let _ = f; // hello already recorded a refusal against its own epoch.
 					});
 				}
 			}
@@ -768,8 +752,6 @@ pub struct Feed {
 }
 
 impl Feed {
-	/// The next change; a heartbeat is a change with no paths. Errors when the link breaks or no
-	/// frame came within `FEED_TIMEOUT`.
 	pub fn next(&mut self) -> Result<Change, Fail> {
 		let (k, payload) = read_frame(&mut self.connection.stream).map_err(Fail::Link)?;
 		match k {
@@ -838,8 +820,6 @@ mod tests {
 		Entry { name: name.into(), kind: EntryKind::File, size: 3, mtime_ms: 0, executable: false, version: "v1".into(), authority: None }
 	}
 
-	/// A node stand-in on a Unix socket: checks the hello, pages a listing two entries at a time, serves
-	/// reads of "a" at version v1, and drops every connection after `drop_after` requests.
 	fn fake_node(dir: &std::path::Path, drop_after: usize, hellos: Arc<AtomicUsize>) -> String {
 		let path = dir.join("node.sock");
 		let listener = UnixListener::bind(&path).unwrap();
@@ -950,7 +930,7 @@ mod tests {
 			link.mkdir("third").unwrap();
 			assert_eq!(received.lock().unwrap()[1].reads.len(), 1);
 			assert_eq!(received.lock().unwrap()[1].reads[0].seq, count as u64 + 1);
-			link.drop_idle(); // A new stream represents a service with no volatile taken watermark.
+			link.drop_idle();
 			link.mkdir("after-reconnect").unwrap();
 			assert_eq!(received.lock().unwrap()[2].reads.len(), count + 1);
 			std::fs::write(state.join("reads.lost"), b"").unwrap();
@@ -992,7 +972,7 @@ mod tests {
 		let (_feed, _) = link.open_feed().unwrap();
 		link.abandon_earlier().unwrap();
 		link.mkdir("mine").unwrap();
-		link.drop_idle(); // The pool's next connection is a new hello: it never abandons this program's own files.
+		link.drop_idle();
 		link.mkdir("also-mine").unwrap();
 		assert_eq!(*hellos.lock().unwrap(), [(Role::Feed, false), (Role::Io, true), (Role::Io, false), (Role::Io, false)]);
 		link.drop_idle();
@@ -1019,11 +999,9 @@ mod tests {
 	fn a_broken_connection_is_replaced_once() {
 		let dir = tempdir();
 		let hellos = Arc::new(AtomicUsize::new(0));
-		// Every connection answers one request, then closes.
 		let addr = fake_node(&dir, 1, hellos.clone());
 		let link = Link::new(addr, view("right"), 1);
 		assert_eq!(link.read("a", "v1", 0, 3).unwrap(), b"abc");
-		// The pooled connection is closed now: the next request goes out again on a new one.
 		assert_eq!(link.read("a", "v1", 0, 3).unwrap(), b"abc");
 		assert_eq!(hellos.load(Ordering::SeqCst), 2);
 		std::fs::remove_dir_all(dir).unwrap();
@@ -1043,7 +1021,6 @@ mod tests {
 		assert!(err.view_closed(), "{err}");
 		assert!(link.closed());
 		assert_eq!(told.load(Ordering::SeqCst), 1, "the mount hears of it once");
-		// Later calls fail at once, without connecting.
 		assert!(link.read("a", "v1", 0, 1).unwrap_err().view_closed());
 		assert_eq!(told.load(Ordering::SeqCst), 1);
 		std::fs::remove_dir_all(dir).unwrap();
@@ -1068,8 +1045,6 @@ mod tests {
 
 	type Stored = Arc<std::sync::Mutex<std::collections::HashMap<(u32, u32), Vec<u8>>>>;
 
-	/// A node stand-in that takes writes: checks each chunk's parts come in order and add up to the hash the header
-	/// names, keeps the chunk, and serves it back.
 	fn fake_writer_node(dir: &std::path::Path) -> (String, Stored) {
 		let path = dir.join("node.sock");
 		let listener = UnixListener::bind(&path).unwrap();
@@ -1139,8 +1114,6 @@ mod tests {
 		(format!("unix:{}", path.display()), stored)
 	}
 
-	/// A node stand-in that takes writes and drops the connection the first time `drop` says so for a frame it got
-	/// (before answering it). Returns its address and every frame it got: its kind, and a chunk part's offset.
 	fn dropping_node(
 		dir: &std::path::Path,
 		drop: impl Fn(u8, &[u8]) -> bool + Send + Sync + 'static,
@@ -1191,8 +1164,6 @@ mod tests {
 		(format!("unix:{}", path.display()), got, stored)
 	}
 
-	/// A node stand-in whose answers take a moment (so requests at once each take a connection of their own), that
-	/// counts the mkdirs it got by path, and can end every connection at once (its service restarting).
 	struct ClosingNode {
 		addr: String,
 		streams: Arc<std::sync::Mutex<Vec<std::os::unix::net::UnixStream>>>,
@@ -1242,7 +1213,6 @@ mod tests {
 		let dir = tempdir();
 		let node = ClosingNode::start(&dir);
 		let link = Arc::new(Link::new(node.addr.clone(), view("right"), 4));
-		// Three changes at once: the pool keeps three connections.
 		let threads: Vec<_> = ["a", "b", "c"]
 			.into_iter()
 			.map(|p| {
@@ -1254,7 +1224,6 @@ mod tests {
 			t.join().unwrap();
 		}
 		assert_eq!(link.free.lock().unwrap().len(), 3);
-		// The node's service restarts: every pooled connection is dead. The next change still goes out, once.
 		node.close_all();
 		std::thread::sleep(Duration::from_millis(50));
 		link.mkdir("d").unwrap();
@@ -1265,19 +1234,16 @@ mod tests {
 	#[test]
 	fn a_change_whose_answer_is_lost_is_never_sent_twice() {
 		let dir = tempdir();
-		// The node takes the mkdir, then the link breaks before its answer: it may have made it.
 		let (addr, got, _) = dropping_node(&dir, |k, _| k == kind::MKDIR);
 		let link = Link::new(addr, view("right"), 2);
 		let err = link.mkdir("made").unwrap_err();
 		assert!(matches!(err, Fail::Link(_)), "{err}");
 		assert_eq!(err.errno(), libc::EIO);
 		assert_eq!(got.lock().unwrap().iter().filter(|(k, _)| *k == kind::MKDIR).count(), 1);
-		// The pool goes on with a new connection.
 		link.mkdir("next").unwrap();
 		std::fs::remove_dir_all(dir).unwrap();
 	}
 
-	/// A node stand-in that answers every request after `delay`: a list with an empty listing, anything else with `{}`.
 	fn slow_node(dir: &std::path::Path, delay: Duration) -> String {
 		let path = dir.join("node.sock");
 		let listener = UnixListener::bind(&path).unwrap();
@@ -1311,11 +1277,8 @@ mod tests {
 		let dir = tempdir();
 		let mut link = Link::new(slow_node(&dir, Duration::from_millis(600)), view("right"), 2);
 		link.timeout = Duration::from_millis(200);
-		// A list gives up on a node that does not answer in time.
 		assert!(matches!(link.list(""), Err(Fail::Link(_))));
-		// A change does not: the node may be waiting for a boundary, and it would still make a change given up on.
 		link.mkdir("slow").unwrap();
-		// Its connection goes back to the pool with the request timeout again.
 		assert_eq!(link.free.lock().unwrap().len(), 1);
 		assert!(matches!(link.list(""), Err(Fail::Link(_))));
 		std::fs::remove_dir_all(dir).unwrap();
@@ -1324,7 +1287,6 @@ mod tests {
 	#[test]
 	fn a_publish_whose_answer_is_lost_is_never_sent_twice() {
 		let dir = tempdir();
-		// The node takes the publish, then the link breaks before its report: the boundary may have run.
 		let (addr, got, _) = dropping_node(&dir, |k, _| k == kind::PUBLISH);
 		let link = Link::new(addr, view("right"), 2);
 		let err = link.publish().unwrap_err();
@@ -1337,7 +1299,6 @@ mod tests {
 	#[test]
 	fn a_chunk_whose_sending_broke_off_is_sent_again_whole() {
 		let dir = tempdir();
-		// The link breaks at the chunk's second part.
 		let (addr, got, stored) = dropping_node(&dir, |k, body| {
 			k == kind::CHUNK && {
 				let len = u32::from_be_bytes(body[..4].try_into().unwrap()) as usize;
@@ -1361,7 +1322,6 @@ mod tests {
 		let open =
 			OpenRequest { path: "a".into(), base: Some("v1".into()), create: true, exclusive: false, truncate: true, draft: false };
 		assert_eq!(link.open_write(&open).unwrap(), Opened { handle: 7, size: 0, version: "p0".into() });
-		// A chunk of more than two parts.
 		let data: Vec<u8> = (0..2 * PART + 10).map(|i| (i % 251) as u8).collect();
 		link.put_chunk(7, 0, &data).unwrap();
 		assert_eq!(stored.lock().unwrap()[&(7, 0)], data);
@@ -1461,5 +1421,61 @@ mod tests {
 		let msg = rx.recv_timeout(Duration::from_secs(2)).expect("expire wakes blocked take()");
 		assert!(msg.is_some());
 		waiter.join().unwrap();
+	}
+
+	#[test]
+	fn hot_take_skips_view_file_stat_until_interval_or_view_closed() {
+		use std::os::unix::fs::PermissionsExt;
+		let dir = tempdir();
+		std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+		let state = dir.join("state");
+		let log = Arc::new(ReadLog::open(&state, true).unwrap());
+		let primary = dir.join("primary.json");
+		let first = View { environment_id: "company".into(), view_id: "first".into(), pass: "private-first".into() };
+		let second = View { environment_id: "company".into(), view_id: "second".into(), pass: "private-second".into() };
+		std::fs::write(&primary, json(&first)).unwrap();
+		std::fs::set_permissions(&primary, std::fs::Permissions::from_mode(0o600)).unwrap();
+		let store = Arc::new(ViewFile::open(primary.clone(), &state, &first, log.created()).unwrap());
+		let socket = dir.join("switch-fast.sock");
+		let listener = UnixListener::bind(&socket).unwrap();
+		let close_first = Arc::new(AtomicBool::new(false));
+		let server_close = Arc::clone(&close_first);
+		std::thread::spawn(move || {
+			for connection in listener.incoming() {
+				let mut stream = connection.unwrap();
+				let close_first = Arc::clone(&server_close);
+				std::thread::spawn(move || {
+					let (_, bytes) = read_frame(&mut stream).unwrap();
+					let hello: Hello = serde_json::from_slice(&bytes).unwrap();
+					let old = hello.view_id == "first";
+					let ok = HelloOk { protocol: PROTOCOL, view_id: hello.view_id, as_of_seq: 1, read_only: false, switchable: true, code_host: false };
+					write_frame(&mut stream, kind::HELLO_OK, &json(&ok)).unwrap();
+					while let Ok((request, _)) = read_frame(&mut stream) {
+						assert_eq!(request, kind::READ);
+						let res = if old && close_first.load(Ordering::Acquire) {
+							write_frame(&mut stream, kind::ERROR, &json(&ErrorReply { code: code::VIEW_CLOSED.into(), message: "closed".into() }))
+						} else {
+							write_frame(&mut stream, kind::DATA, if old { b"old" } else { b"new" })
+						};
+						if res.is_err() { break; }
+					}
+				});
+			}
+		});
+		let link = Link::new(format!("unix:{}", socket.display()), first, 2).with_reads(log).with_view_file(store, true, false);
+		assert_eq!(link.read("f", "v1", 0, 3).unwrap(), b"old");
+		let stamp_before = link.last_refresh_ns.load(Ordering::Acquire);
+		assert!(stamp_before > 0);
+		assert_eq!(link.read("f", "v1", 0, 3).unwrap(), b"old");
+		assert_eq!(link.last_refresh_ns.load(Ordering::Acquire), stamp_before);
+		let replacement = dir.join("next.json");
+		std::fs::write(&replacement, json(&second)).unwrap();
+		std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(0o600)).unwrap();
+		std::fs::rename(replacement, primary).unwrap();
+		close_first.store(true, Ordering::Release);
+		assert_eq!(link.read("f", "v1", 0, 3).unwrap(), b"new");
+		assert_eq!(link.epoch(), 1);
+		link.drop_idle();
+		std::fs::remove_dir_all(dir).unwrap();
 	}
 }

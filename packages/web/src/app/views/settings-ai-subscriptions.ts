@@ -8,23 +8,14 @@ import { type ConnectionsClient, ConnectionsView, type ProviderSignIns } from ".
 import { DefaultModelsView } from "./settings-default-models.ts";
 import { GeminiKeyView } from "./settings-gemini-key.ts";
 
-/** One of the member's companies, as AI subscriptions with no company open reach it. */
 export interface AccountSubscriptionsCompany {
-	/** Reads (and Sign out everywhere) for this page. */
 	client: ConnectionsClient;
-	/** The member's sign-ins in this company, shared with its own AI subscriptions page. */
 	signIns: ProviderSignIns;
-	/** Starts a sign-in that outlives this page. */
 	begin: WebNativeSubscription["beginProviderLogin"];
 	defaultModels?: WebDefaultModels;
 	gemini?: WebGeminiKey;
 }
 
-/** AI subscriptions with no company open: the member's account logins (20260930548000), one ChatGPT sign-in used in
- * all their companies. A sign-in always begins in a company; the cloud makes a Codex sign-in that a member begins in a
- * company the shared vault serves an account sign-in, and links it into every other company of theirs. So the page
- * signs in through the first such company by company id (the order the cloud links them in): the result is the same
- * account login whichever company it is. */
 export class AccountSubscriptionsView {
 	readonly el = h("div");
 	readonly #profiles: readonly HostedProfile[];
@@ -78,8 +69,6 @@ export class AccountSubscriptionsView {
 			let usable: boolean;
 			try {
 				usable = (await company.client.listAccountLogins?.(signal))?.enabled === true;
-				// A sign-in begins only for an active identity of the member (a new one is made where there is none).
-				// One who left the company once keeps a retired identity there, and no account login is linked there.
 				const identity = usable ? (await company.client.listConnections(signal)).computeIdentity : undefined;
 				if (identity && identity.status !== "active") usable = false;
 			} catch {

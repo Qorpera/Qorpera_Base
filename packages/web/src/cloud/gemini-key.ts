@@ -10,6 +10,7 @@ import {
 	timestamp,
 	UUID_PATTERN,
 } from "./parse.ts";
+import { parseScopedCloudOrigin, postScopedCloudRpc } from "./scoped-rpc.ts";
 
 export const GEMINI_MIN_CAP_CENTS = 100;
 export const GEMINI_MAX_CAP_CENTS = 10_000_000;
@@ -138,19 +139,7 @@ function validateMonthlyCapCents(value: number | null): number | null {
 }
 
 function parseHttpsOrigin(value: unknown, label: string): string {
-	const raw = nonEmptyString(value, label, 2048);
-	const parsed = new URL(raw);
-	if (
-		parsed.protocol !== "https:" ||
-		parsed.username ||
-		parsed.password ||
-		parsed.pathname !== "/" ||
-		parsed.search ||
-		parsed.hash
-	) {
-		throw new CloudShapeError(label);
-	}
-	return parsed.origin;
+	return parseScopedCloudOrigin(nonEmptyString(value, label, 2048), () => new CloudShapeError(label));
 }
 
 export function parseGeminiKeyState(value: unknown): GeminiKeyState {
@@ -262,75 +251,38 @@ export function createWebGeminiKey(
 	}
 	const normalizedProfileId = profileId.toLowerCase();
 
-	const rpc = async (method: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> => {
-		return withScopedCloudDeadline(
-			[companySignal, signal],
-			async (deadline) => {
-				const check = () => {
-					deadline.throwIfAborted();
-					current();
-				};
-				check();
-				const { data, error } = await cloud.supabase.auth.getSession();
-				check();
-				if (
-					error ||
-					!data.session ||
-					data.session.user.id !== memberId ||
-					!/^[A-Za-z0-9._~-]{1,8192}$/.test(data.session.access_token)
-				) {
-					throw new Error("Sign in again to manage your Gemini API key.");
-				}
-				const response = await fetchImplementation(`${origin}/rest/v1/rpc/${method}`, {
-					method: "POST",
-					headers: {
-						authorization: `Bearer ${data.session.access_token}`,
-						apikey: cloud.config.publishableKey,
-						"content-type": "application/json",
-					},
-					body: JSON.stringify(args),
-					signal: deadline,
-					redirect: "error",
-					credentials: "omit",
-				});
-				cloud.noticeResponse?.(`${origin}/rest/v1/rpc/${method}`, data.session.access_token, response);
-				try {
-					check();
-					if (response.status === 401 || response.status === 403) {
-						throw new CloudRpcError(
-							method,
-							{ code: "42501", message: "You do not have permission to manage this Gemini API key." },
-							response.status,
-						);
-					}
-					const value: unknown = JSON.parse(
-						new TextDecoder("utf-8", { fatal: true }).decode(
-							await readBoundedCloudResponse(response, 32768, deadline),
-						),
+	const rpc = (method: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> =>
+		postScopedCloudRpc({
+			cloud,
+			origin,
+			memberId,
+			method,
+			args,
+			signals: [companySignal, signal],
+			timeoutMs: 15_000,
+			maxBytes: 32768,
+			checkCurrent: current,
+			authErrorMessage: "Sign in again to manage your Gemini API key.",
+			fetchImplementation,
+			onStatus: async (response, readError) => {
+				if (response.status === 401 || response.status === 403) {
+					throw new CloudRpcError(
+						method,
+						{ code: "42501", message: "You do not have permission to manage this Gemini API key." },
+						response.status,
 					);
-					check();
-					if (response.status !== 200) {
-						const body =
-							value && typeof value === "object" && !Array.isArray(value)
-								? (value as Record<string, unknown>)
-								: {};
-						throw new CloudRpcError(
-							method,
-							{
-								code: typeof body.code === "string" ? body.code : undefined,
-								message: typeof body.message === "string" ? body.message : "The Gemini API key request failed.",
-							},
-							response.status,
-						);
-					}
-					return value;
-				} finally {
-					if (!response.body?.locked) void response.body?.cancel().catch(() => undefined);
 				}
+				const failure = await readError();
+				throw new CloudRpcError(
+					method,
+					{
+						code: failure.code,
+						message: failure.message ?? "The Gemini API key request failed.",
+					},
+					response.status,
+				);
 			},
-			15_000,
-		);
-	};
+		});
 
 	const read = async (signal?: AbortSignal): Promise<GeminiKeyState> => {
 		return parseGeminiKeyState(await rpc("qorpera_get_gemini_key", { p_profile_id: normalizedProfileId }, signal));

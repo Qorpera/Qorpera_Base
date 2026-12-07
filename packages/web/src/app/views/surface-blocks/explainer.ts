@@ -4,6 +4,7 @@ import { h } from "../../../ui/dom.ts";
 import { framePage } from "../../../ui/page-frame.ts";
 import { t } from "../../../ui/preferences.ts";
 import { loadStudioExplainerEngine } from "../studio-explainer-engine.ts";
+import { bytesToBlobPart } from "../surface-studio-shared.ts";
 import type { StudioBinaryReader } from "../surface-studio-stage.ts";
 import {
 	folderRelative,
@@ -22,6 +23,7 @@ const CAPTION_HASH_RE = /^[0-9a-f]{8}$/;
 const CLIP_AUDIO_EXTS = new Set(["wav", "mp4", "m4a", "mp3", "webm"]);
 const CLIP_MAX_SECONDS = 60;
 const MAX_CLIPS = 400;
+const CLIP_LOAD_CONCURRENCY = 4;
 
 interface ExplainerClipMeta {
 	readonly caption: string;
@@ -138,16 +140,17 @@ function parseClipsJson(text: string | undefined): ExplainerClipMeta[] {
 }
 
 function parseExplainerTitle(metaText: string | undefined, dir: string, folderRoot: string): string {
-	if (metaText) {
-		try {
-			const parsed: unknown = JSON.parse(metaText);
-			if (isPlainRecord(parsed) && typeof parsed.title === "string" && parsed.title.trim()) {
-				return parsed.title.trim().slice(0, 120);
-			}
-		} catch {}
+	const fallback = dir && dir !== folderRoot ? readableName(dir) : t("Breakdowns");
+	if (!metaText) return fallback;
+	try {
+		const parsed: unknown = JSON.parse(metaText);
+		if (isPlainRecord(parsed) && typeof parsed.title === "string" && parsed.title.trim()) {
+			return parsed.title.trim().slice(0, 120);
+		}
+	} catch {
+		return fallback;
 	}
-	if (dir && dir !== folderRoot) return readableName(dir);
-	return t("Breakdowns");
+	return fallback;
 }
 
 function matchingScenePaths(block: SurfaceExplainerBlock, ctx: SurfaceBlockContext): string[] {
@@ -162,6 +165,13 @@ function matchingScenePaths(block: SurfaceExplainerBlock, ctx: SurfaceBlockConte
 	});
 	paths.sort((a, b) => a.localeCompare(b));
 	return paths;
+}
+
+export function explainerHasItems(block: SurfaceExplainerBlock, ctx: SurfaceBlockContext): boolean {
+	for (const path of matchingScenePaths(block, ctx)) {
+		if ((ctx.text(path).value ?? "").trim().length > 0) return true;
+	}
+	return false;
 }
 
 export function explainerClaimedPaths(block: SurfaceExplainerBlock, ctx: SurfaceBlockContext): string[] {
@@ -467,18 +477,28 @@ export class SurfaceExplainers {
 		if (!engineJs) throw new Error("Explainer engine unavailable");
 		const files: [string, Blob][] = [];
 		const audioTags: string[] = [];
-		const loaded = await Promise.all(
-			item.clips.map(async (clip) => {
-				const ref = item.voiceBinaries[clip.file];
-				if (!ref) return null;
-				try {
-					const bytes = await this.#read(ref, signal);
-					if (signal.aborted) return null;
-					const token = `qorpera-file-${ref.fileSha256.slice(0, 32)}-${fileExtToken(clip.file)}`;
-					const blob = new Blob([bytes.slice()], { type: audioMimeFor(clip.file, ref.mediaType) });
-					return { clip, token, blob };
-				} catch {
-					return null;
+		type LoadedClip = { readonly clip: ExplainerClipMeta; readonly token: string; readonly blob: Blob };
+		const loaded = new Array<LoadedClip | null>(item.clips.length).fill(null);
+		let cursor = 0;
+		const workerCount = Math.min(CLIP_LOAD_CONCURRENCY, item.clips.length);
+		await Promise.all(
+			Array.from({ length: workerCount }, async () => {
+				while (!signal.aborted) {
+					const idx = cursor;
+					cursor += 1;
+					if (idx >= item.clips.length) return;
+					const clip = item.clips[idx]!;
+					const ref = item.voiceBinaries[clip.file];
+					if (!ref) continue;
+					try {
+						const bytes = await this.#read(ref, signal);
+						if (signal.aborted) return;
+						const token = `qorpera-file-${ref.fileSha256.slice(0, 32)}-${fileExtToken(clip.file)}`;
+						const blob = new Blob([bytesToBlobPart(bytes)], { type: audioMimeFor(clip.file, ref.mediaType) });
+						loaded[idx] = { clip, token, blob };
+					} catch {
+						loaded[idx] = null;
+					}
 				}
 			}),
 		);

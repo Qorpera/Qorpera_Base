@@ -1,8 +1,8 @@
-import { readBoundedCloudResponse } from "@qorpera/cloud-client/cloud-request";
 import { isRecord, isUuidAnyCase } from "@qorpera/contracts";
 import { withScopedCloudDeadline } from "./abort-scope.ts";
 import { type Cloud, CloudRpcError } from "./client.ts";
 import { type MessageQuote, parseQuotes } from "./quotes.ts";
+import { fetchScopedCloudRpc, parseScopedCloudOrigin } from "./scoped-rpc.ts";
 
 export interface RoomMessageInput {
 	roomId: string;
@@ -10,9 +10,7 @@ export interface RoomMessageInput {
 	environmentId: string;
 	clientInputId: string;
 	text: string;
-	/** Staged uploads of this input: an agent thread takes them, a group chat since 20260928030000. */
 	images?: readonly { objectSha256: string; bytes: number; mediaType: string }[];
-	/** The text's quotes of outside content (20260928459100); a message without any leaves them out. */
 	quotes?: readonly MessageQuote[];
 	sponsorBindingId: string;
 	sponsorVersion: number;
@@ -39,9 +37,6 @@ function roomUuid(value: unknown): string {
 	return value;
 }
 
-/** Member room contracts: 20260828022000/23000, with the admission lock
- * correction in 20260907000200. The cloud creates the input and room wakes
- * atomically; this adapter never dispatches an agent or manufactures a run. */
 export function createWebRoomMessages(
 	cloud: Cloud,
 	profileId: string,
@@ -51,16 +46,7 @@ export function createWebRoomMessages(
 ): WebRoomMessages {
 	roomUuid(profileId);
 	roomUuid(memberId);
-	const origin = new URL(cloud.config.projectUrl);
-	if (
-		origin.protocol !== "https:" ||
-		origin.username ||
-		origin.password ||
-		origin.pathname !== "/" ||
-		origin.search ||
-		origin.hash
-	)
-		throw new Error("Invalid room configuration.");
+	const origin = parseScopedCloudOrigin(cloud.config.projectUrl, () => new Error("Invalid room configuration."));
 	return {
 		post: (input, signal) => {
 			const request = { ...input };
@@ -122,58 +108,31 @@ export function createWebRoomMessages(
 						request.sponsorVersion < 1
 					)
 						throw new Error("Room message is invalid.");
-					// Quotes are checked as the cloud checks them; a message without any leaves them out.
 					const quotes = request.quotes?.length ? parseQuotes(request.quotes, request.text) : undefined;
 					if (request.quotes?.length && !quotes) throw new Error("Room message quotes are invalid.");
-					const rpc = async (
+					const rpc = (
 						method: "qorpera_list_company_rooms" | "qorpera_post_company_room_message",
 						args: Record<string, unknown>,
-					): Promise<unknown> => {
-						const body = JSON.stringify(args);
-						check();
-						const { data, error } = await cloud.supabase.auth.getSession();
-						check();
-						if (
-							error ||
-							!data.session ||
-							data.session.user.id !== memberId ||
-							!/^[A-Za-z0-9._~-]{1,8192}$/.test(data.session.access_token)
-						)
-							throw new Error("Room member account changed.");
-						const response = await fetch(`${origin.origin}/rest/v1/rpc/${method}`, {
-							method: "POST",
-							headers: {
-								authorization: `Bearer ${data.session.access_token}`,
-								apikey: cloud.config.publishableKey,
-								"content-type": "application/json",
+					): Promise<unknown> =>
+						fetchScopedCloudRpc({
+							cloud,
+							origin,
+							memberId,
+							method,
+							body: JSON.stringify(args),
+							deadline,
+							checkCurrent: () => current(request.sessionId),
+							authErrorMessage: "Room member account changed.",
+							onStatus: (response) => {
+								if (response.status === 401 || response.status === 403)
+									throw new CloudRpcError(
+										method,
+										{ message: "You do not have permission to post in this room.", code: "42501" },
+										response.status,
+									);
+								throw new Error("Room response is unavailable.");
 							},
-							body,
-							signal: deadline,
-							redirect: "error",
-							// WHY: Omit cache: "no-store" on cross-origin POST so Chrome reuses the CORS preflight cache across room calls.
-							credentials: "omit",
 						});
-						cloud.noticeResponse?.(`${origin.origin}/rest/v1/rpc/${method}`, data.session.access_token, response);
-						try {
-							check();
-							if (response.status === 401 || response.status === 403)
-								throw new CloudRpcError(
-									method,
-									{ message: "You do not have permission to post in this room.", code: "42501" },
-									response.status,
-								);
-							if (response.status !== 200) throw new Error("Room response is unavailable.");
-							const value: unknown = JSON.parse(
-								new TextDecoder("utf-8", { fatal: true }).decode(
-									await readBoundedCloudResponse(response, 1024 * 1024, deadline),
-								),
-							);
-							check();
-							return value;
-						} finally {
-							if (!response.body?.locked) void response.body?.cancel().catch(() => undefined);
-						}
-					};
 					if (!request.skipDiscovery) {
 						const rooms = await rpc("qorpera_list_company_rooms", { p_profile_id: profileId });
 						check();

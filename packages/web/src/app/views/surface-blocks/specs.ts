@@ -86,7 +86,17 @@ function tableOf(
 	live = false,
 ): SpecTable {
 	const keys: string[] = columns ? columns.map((column) => column.key) : [];
-	if (!columns) for (const row of rows) for (const col of Object.keys(row)) if (!keys.includes(col)) keys.push(col);
+	if (!columns) {
+		const seen = new Set<string>();
+		for (const row of rows) {
+			for (const col of Object.keys(row)) {
+				if (!seen.has(col)) {
+					seen.add(col);
+					keys.push(col);
+				}
+			}
+		}
+	}
 	const texts = keys.map((col) =>
 		columnTexts(
 			rows.map((row) => row[col]),
@@ -330,8 +340,14 @@ function liveTable(
 		body,
 		caption ? h("p", { class: "studio-caption" }, caption) : null,
 	);
+	const renderSignal = ctx.renderSignal ?? ctx.signal;
 	let expand: HTMLElement | undefined;
+	let drawAbort: AbortController | undefined;
+	renderSignal.addEventListener("abort", () => drawAbort?.abort(), { once: true });
 	const draw = (state: SurfaceAskState) => {
+		drawAbort?.abort();
+		drawAbort = new AbortController();
+		const tableSignal = drawAbort.signal;
 		section.dataset.live = state.state;
 		section.removeAttribute("title");
 		expand?.remove();
@@ -362,7 +378,7 @@ function liveTable(
 		const table = tableOf("", rows, columns, true);
 		const age = answerAge(state.answer);
 		if (age) section.title = age;
-		body.replaceChildren(renderSpecTable(table, ctx.signal));
+		body.replaceChildren(renderSpecTable(table, tableSignal));
 		expand = expandButton(title, () =>
 			fullscreen.openContent(
 				title,
@@ -370,7 +386,7 @@ function liveTable(
 					h(
 						"div",
 						{ class: "studio-json-body" },
-						renderSpecTable(table, ctx.signal, true),
+						renderSpecTable(table, tableSignal, true),
 						caption ? h("p", { class: "studio-caption" }, caption) : null,
 					),
 				"wide",
@@ -379,7 +395,7 @@ function liveTable(
 		head.append(expand);
 	};
 	const handle = ctx.ask?.(source);
-	if (handle) handle.follow(draw, ctx.renderSignal ?? ctx.signal);
+	if (handle) handle.follow(draw, renderSignal);
 	else draw({ state: "unavailable" });
 	return section;
 }

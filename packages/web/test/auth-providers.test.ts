@@ -253,4 +253,32 @@ describe("deployed sign-in methods", () => {
 		await expect(auth.start()).rejects.toThrow("Initialization failed");
 		expect(location.hash).toBe("#/");
 	});
+
+	it("clears local session when signOut rejects and clears busy when signInWithOAuth throws", async () => {
+		const f = fixture();
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => Response.json({ external: { google: true } })),
+		);
+		Object.assign(f.cloud.supabase.auth, {
+			signOut: vi.fn(async () => {
+				throw new Error("Network unavailable");
+			}),
+			signInWithOAuth: vi.fn(async () => {
+				throw new Error("OAuth redirect blocked");
+			}),
+		});
+		auth = new AuthController(f.cloud);
+		await auth.start();
+		expect(auth.store.get().session).not.toBeNull();
+
+		await auth.signOut();
+		expect(auth.store.get().session).toBeNull();
+		expect(auth.store.get().user).toBeNull();
+
+		await settle();
+		await auth.signInWithOAuth("google");
+		expect(auth.store.get().busy).toBe(false);
+		expect(auth.store.get().error).toBeDefined();
+	});
 });

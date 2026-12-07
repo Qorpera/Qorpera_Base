@@ -63,6 +63,13 @@ describe("figure levels", () => {
 		expect(level("crown#fcb51b:body", image, 64)).toBe(scaled);
 		expect(draws).toEqual([]);
 		expect(level("crown#fcb51b:body", image, 512)).toBe(image);
+		const higher = level("crown#fcb51b:body", image, 128) as HTMLCanvasElement;
+		expect(higher.width).toBe(128);
+		expect(draws).toEqual([]);
+		const lower = level("crown#fcb51b:body", image, 32) as HTMLCanvasElement;
+		expect(lower.width).toBe(32);
+		expect(draws).toHaveLength(1);
+		expect(draws[0]!.source).toBe(scaled);
 	});
 
 	it("aligns a box outward, a pixel to spare, to whole pixels at a level", () => {

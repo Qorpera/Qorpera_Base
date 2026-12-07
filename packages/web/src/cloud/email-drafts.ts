@@ -20,9 +20,7 @@ export interface EmailDraftState {
 	notificationPending?: boolean;
 	actionId?: string;
 }
-/** Local editor state survives thread polling and navigation, including incomplete addresses. */
 export interface EmailDraftEditor {
-	/** Keep the member's receipt expanded through conversation refreshes. */
 	receiptExpanded?: boolean;
 	fields?: { to: string; cc: string; subject: string; body: string };
 	state?: EmailDraftState;
@@ -31,9 +29,7 @@ export interface EmailDraftEditor {
 	busy?: "load" | EmailDraftAction;
 	error?: string;
 	loaded?: boolean;
-	/** A lost response must be recovered before another action or edit is offered. */
 	unconfirmedAction?: EmailDraftAction;
-	/** The last acknowledged receipt, used to recognize a click that was never admitted. */
 	recoveryBase?: { actionId?: string; content: EmailDraftContent };
 }
 
@@ -112,9 +108,6 @@ export function parseEmailDraftState(value: unknown): DraftReceipt {
 	return result;
 }
 
-/** A member click, bound to one durable operation. A reload reuses its capability and
- * request id; an ambiguous delivery never becomes a fresh send. No provider token
- * reaches the browser. The short-lived capability is scoped to this one action. */
 export class EmailDraftClient {
 	readonly #cloud: Cloud;
 	readonly #scope: string;
@@ -136,9 +129,7 @@ export class EmailDraftClient {
 		try {
 			if (pending) sessionStorage.setItem(key, JSON.stringify(pending));
 			else sessionStorage.removeItem(key);
-		} catch {
-			/* In private storage modes, the current tab still retains the exact request. */
-		}
+		} catch {}
 	}
 	#restore(key: string): PendingAction | undefined {
 		const memory = this.#pending.get(key);
@@ -178,7 +169,11 @@ export class EmailDraftClient {
 		this.#signal.throwIfAborted();
 		const key = this.#key(sessionId, interactionId);
 		const state = parseEmailDraftState(
-			await this.#cloud.rpc("qorpera_get_email_draft", { p_session_id: sessionId, p_interaction_id: interactionId }),
+			await this.#cloud.rpc(
+				"qorpera_get_email_draft",
+				{ p_session_id: sessionId, p_interaction_id: interactionId },
+				this.#signal,
+			),
 		);
 		if (["sent", "discarded"].includes(state.status)) {
 			this.#remember(key);
@@ -237,24 +232,26 @@ export class EmailDraftClient {
 		let ticket: DraftReceipt;
 		try {
 			ticket = parseEmailDraftState(
-				await this.#cloud.rpc("qorpera_prepare_email_draft_action", {
-					p_session_id: sessionId,
-					p_interaction_id: interactionId,
-					p_client_action_id: pending.clientActionId,
-					p_action: pending.action,
-					p_content: pending.content,
-					p_capability_sha256: hash,
-					...(pending.sponsor
-						? {
-								p_sponsor_binding_id: pending.sponsor.sponsorBindingId,
-								p_sponsor_version: pending.sponsor.sponsorVersion,
-							}
-						: {}),
-				}),
+				await this.#cloud.rpc(
+					"qorpera_prepare_email_draft_action",
+					{
+						p_session_id: sessionId,
+						p_interaction_id: interactionId,
+						p_client_action_id: pending.clientActionId,
+						p_action: pending.action,
+						p_content: pending.content,
+						p_capability_sha256: hash,
+						...(pending.sponsor
+							? {
+									p_sponsor_binding_id: pending.sponsor.sponsorBindingId,
+									p_sponsor_version: pending.sponsor.sponsorVersion,
+								}
+							: {}),
+					},
+					this.#signal,
+				),
 			);
 		} catch (error) {
-			// A definite validation/authority refusal did not admit this click. Network
-			// and malformed responses retain the request because admission is unknown.
 			if (error instanceof CloudRpcError && (error.denied || ["22023", "P0002"].includes(error.code ?? "")))
 				this.#remember(key);
 			throw error;

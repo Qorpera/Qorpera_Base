@@ -6,11 +6,11 @@ use hyper_util::client::legacy::{connect::HttpConnector, Client};
 use hyper_util::rt::TokioExecutor;
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::future::{poll_fn, Future};
-use std::pin::Pin;
+use std::future::Future;
 use std::sync::{Arc, OnceLock};
-use std::task::Poll;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tracing::{info, warn};
 
 const ROUTER_HTTP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -33,34 +33,29 @@ fn router_http_client() -> &'static RouterClient {
     })
 }
 
-async fn run_bounded<'a, I, T, F, Fut>(items: I, limit: usize, mut f: F) -> Vec<Fut::Output>
+async fn run_bounded<I, T, F, Fut>(items: I, limit: usize, mut f: F) -> Vec<Fut::Output>
 where
     I: IntoIterator<Item = T>,
     F: FnMut(T) -> Fut,
-    Fut: Future + 'a,
+    Fut: Future + Send + 'static,
+    Fut::Output: Send + 'static,
 {
-    let cap = limit.max(1);
-    let mut iter = items.into_iter();
-    let mut active: Vec<Pin<Box<Fut>>> = Vec::with_capacity(cap);
-    let mut results = Vec::new();
-    while active.len() < cap {
-        let Some(item) = iter.next() else { break };
-        active.push(Box::pin(f(item)));
+    let sem = Arc::new(Semaphore::new(limit.max(1)));
+    let mut join_set = JoinSet::new();
+    for item in items {
+        let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
+            break;
+        };
+        let fut = f(item);
+        join_set.spawn(async move {
+            let _permit = permit;
+            fut.await
+        });
     }
-    while !active.is_empty() {
-        let (idx, out) = poll_fn(|cx| {
-            for (i, fut) in active.iter_mut().enumerate() {
-                if let Poll::Ready(val) = fut.as_mut().poll(cx) {
-                    return Poll::Ready((i, val));
-                }
-            }
-            Poll::Pending
-        })
-        .await;
-        active.swap_remove(idx);
-        results.push(out);
-        if let Some(item) = iter.next() {
-            active.push(Box::pin(f(item)));
+    let mut results = Vec::new();
+    while let Some(res) = join_set.join_next().await {
+        if let Ok(val) = res {
+            results.push(val);
         }
     }
     results
@@ -97,18 +92,35 @@ pub async fn reap_once_with_router(
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64);
-    let candidates = manager.idle_candidates_with_generation(&activity, now_ms);
+    let router_url: Arc<str> = Arc::from(router_internal_url);
+    let token: Arc<str> = Arc::from(control_token);
+    let candidates: Vec<(String, Option<u64>, u64, u64)> = manager
+        .idle_candidates_with_generation(&activity, now_ms)
+        .into_iter()
+        .map(|(dep_id, started_at, wake_gen)| {
+            let initial_activity_ms = activity.get(&dep_id).copied().unwrap_or(0);
+            (dep_id, started_at, wake_gen, initial_activity_ms)
+        })
+        .collect();
     let mut reaped = Vec::new();
     if !candidates.is_empty() {
-        let clear_results = run_bounded(candidates, MAX_CONCURRENT_REAP, |(dep_id, started_at, wake_gen)| async move {
-            match set_router_upstream(router_internal_url, control_token, &dep_id, None).await {
-                Ok(()) => Some((dep_id, started_at, wake_gen)),
-                Err(err) => {
-                    warn!(deployment_id = %dep_id, error = %err, "failed clearing idle upstream before freeze");
-                    None
+        let clear_results = run_bounded(
+            candidates,
+            MAX_CONCURRENT_REAP,
+            |(dep_id, started_at, wake_gen, initial_activity_ms)| {
+                let url = Arc::clone(&router_url);
+                let tok = Arc::clone(&token);
+                async move {
+                    match set_router_upstream(&url, &tok, &dep_id, None).await {
+                        Ok(()) => Some((dep_id, started_at, wake_gen, initial_activity_ms)),
+                        Err(err) => {
+                            warn!(deployment_id = %dep_id, error = %err, "failed clearing idle upstream before freeze");
+                            None
+                        }
+                    }
                 }
-            }
-        })
+            },
+        )
         .await;
         let cleared: Vec<_> = clear_results.into_iter().flatten().collect();
         if !cleared.is_empty() {
@@ -116,40 +128,53 @@ pub async fn reap_once_with_router(
 
             // WHY: Fail closed if the post-drain activity check fails so a router blip cannot freeze live apps with stale activity data.
             let latest_activity = match fetch_router_activity(router_internal_url, control_token).await {
-                Ok(map) => map,
+                Ok(map) => Arc::new(map),
                 Err(err) => {
                     warn!(error = %err, "post-drain activity check failed; restoring cleared upstreams");
-                    let _ = run_bounded(&cleared, MAX_CONCURRENT_REAP, |(dep_id, _, _)| async move {
-                        restore_running_upstream(manager, router_internal_url, control_token, dep_id)
-                            .await;
+                    let restore_ids: Vec<String> =
+                        cleared.iter().map(|(dep_id, _, _, _)| dep_id.clone()).collect();
+                    let _ = run_bounded(restore_ids, MAX_CONCURRENT_REAP, |dep_id| {
+                        let mgr = manager.clone_handle();
+                        let url = Arc::clone(&router_url);
+                        let tok = Arc::clone(&token);
+                        async move {
+                            restore_running_upstream(&mgr, &url, &tok, &dep_id).await;
+                        }
                     })
                     .await;
                     return Err(err);
                 }
             };
-            let latest_activity = &latest_activity;
-            let freeze_results = run_bounded(cleared, MAX_CONCURRENT_REAP, |(dep_id, started_at, wake_gen)| async move {
-                let saw_new_traffic = latest_activity
-                    .get(&dep_id)
-                    .copied()
-                    .is_some_and(|ts| ts >= now_ms);
-                if saw_new_traffic {
-                    restore_running_upstream(manager, router_internal_url, control_token, &dep_id)
-                        .await;
-                    return None;
-                }
-                if manager
-                    .freeze_if_unchanged_generation(&dep_id, started_at, wake_gen, now_ms)
-                    .await
-                {
-                    info!(deployment_id = %dep_id, "froze idle deployment after clearing router upstream");
-                    Some(dep_id)
-                } else {
-                    restore_running_upstream(manager, router_internal_url, control_token, &dep_id)
-                        .await;
-                    None
-                }
-            })
+            let freeze_results = run_bounded(
+                cleared,
+                MAX_CONCURRENT_REAP,
+                |(dep_id, started_at, wake_gen, initial_activity_ms)| {
+                    let mgr = manager.clone_handle();
+                    let url = Arc::clone(&router_url);
+                    let tok = Arc::clone(&token);
+                    let latest = Arc::clone(&latest_activity);
+                    async move {
+                        let saw_new_traffic = latest
+                            .get(&dep_id)
+                            .copied()
+                            .is_some_and(|ts| ts > initial_activity_ms);
+                        if saw_new_traffic {
+                            restore_running_upstream(&mgr, &url, &tok, &dep_id).await;
+                            return None;
+                        }
+                        if mgr
+                            .freeze_if_unchanged_generation(&dep_id, started_at, wake_gen, now_ms)
+                            .await
+                        {
+                            info!(deployment_id = %dep_id, "froze idle deployment after clearing router upstream");
+                            Some(dep_id)
+                        } else {
+                            restore_running_upstream(&mgr, &url, &tok, &dep_id).await;
+                            None
+                        }
+                    }
+                },
+            )
             .await;
             reaped.extend(freeze_results.into_iter().flatten());
         }
@@ -161,12 +186,15 @@ pub async fn reap_once_with_router(
     let deep_results = run_bounded(
         manager.deep_hibernate_candidates(now_after),
         MAX_CONCURRENT_REAP,
-        |(dep_id, frozen_at)| async move {
-            if manager.deep_hibernate_if_unchanged(&dep_id, frozen_at).await {
-                info!(deployment_id = %dep_id, "deep-hibernated frozen deployment to reclaim memory");
-                Some(dep_id)
-            } else {
-                None
+        |(dep_id, frozen_at)| {
+            let mgr = manager.clone_handle();
+            async move {
+                if mgr.deep_hibernate_if_unchanged(&dep_id, frozen_at).await {
+                    info!(deployment_id = %dep_id, "deep-hibernated frozen deployment to reclaim memory");
+                    Some(dep_id)
+                } else {
+                    None
+                }
             }
         },
     )
@@ -258,4 +286,31 @@ async fn set_router_upstream(
         return Err(format!("router_status_{}", status.as_u16()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn run_bounded_respects_concurrency_limit_and_collects_all_results() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        let mut results = run_bounded(0..20usize, 3, |i| {
+            let a = Arc::clone(&active);
+            let m = Arc::clone(&max_seen);
+            async move {
+                let cur = a.fetch_add(1, Ordering::SeqCst) + 1;
+                m.fetch_max(cur, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                a.fetch_sub(1, Ordering::SeqCst);
+                i * 2
+            }
+        })
+        .await;
+        results.sort_unstable();
+        assert_eq!(results, (0..20usize).map(|i| i * 2).collect::<Vec<_>>());
+        assert!(max_seen.load(Ordering::SeqCst) <= 3);
+    }
 }

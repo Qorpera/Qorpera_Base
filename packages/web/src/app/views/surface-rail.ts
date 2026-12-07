@@ -50,7 +50,7 @@ import {
 	type SurfacesStore,
 	type SurfaceTeammate,
 } from "../surfaces-store.ts";
-import { CrewFigures } from "./surface-crew.ts";
+import { CrewFigures, crewLook, explorationCrewLook } from "./surface-crew.ts";
 
 export function surfaceTile(
 	surface: Pick<SurfaceSummary, "icon">,
@@ -92,6 +92,41 @@ function hostOf(url: string): string {
 }
 
 const CREW_SHOWN = 6;
+
+function crewRowStateKey(
+	state: SurfacesState,
+	surface: SurfaceSummary,
+	turn: (session: SurfaceSession) => SurfaceTeammate | undefined,
+): string {
+	const workspace = state.workspaces[surface.id];
+	const sessions = workspace?.activeSessions ?? [];
+	const plain = sessions.filter((session) => !isOpenVariant(session, workspace));
+	const explorations = openExplorations(workspace);
+	if (!plain.length && !explorations.length) return "";
+	return JSON.stringify([
+		presentationLocale(),
+		plain.map((session) => {
+			const look = crewLook(session);
+			const holder = turn(session);
+			return [
+				session.id,
+				session.title,
+				look.tone,
+				look.activity,
+				look.ask ?? "",
+				look.alive,
+				holder?.userId ?? "",
+				holder?.name ?? "",
+				state.highlight?.sessionId === session.id,
+			];
+		}),
+		explorations.map((exploration) => {
+			const variants = sessions.filter((session) => session.explorationId === exploration.id);
+			const look = explorationCrewLook(variants);
+			return [exploration.id, exploration.title, look.tone, look.activity, look.ask ?? "", look.alive];
+		}),
+	]);
+}
 
 function crewRow(
 	state: SurfacesState,
@@ -156,9 +191,11 @@ function setRowActive(row: HTMLElement, active: boolean): void {
 interface SurfaceRowEntry {
 	readonly el: HTMLAnchorElement;
 	readonly nameEl: HTMLElement;
+	readonly crew: CrewFigures;
 	tileEl: HTMLElement;
 	tileKey: string;
 	subEl: HTMLElement;
+	crewKey: string;
 	noticeEl: HTMLElement | null;
 	noticeText: string | null;
 }
@@ -199,7 +236,9 @@ function createSurfaceRow(
 	look: SurfaceLook,
 	profileId: string,
 	active: boolean,
-	crew: HTMLElement | null,
+	crew: CrewFigures,
+	crewEl: HTMLElement | null,
+	crewKey: string,
 	notes: number,
 	site: SiteAnswer,
 ): SurfaceRowEntry {
@@ -208,7 +247,7 @@ function createSurfaceRow(
 	const tileKey = JSON.stringify([surfaceFigureOf(surface, look), state, tint, notes > 0]);
 	const tileEl = noteMark(surfaceTile(surface, look, "", state), notes);
 	const nameEl = h("span", { class: "rail-surface-name" }, surface.title);
-	const subEl = crew ?? h("span", { class: "rail-surface-sub" }, surfaceSubtitle(surface, look, site));
+	const subEl = crewEl ?? h("span", { class: "rail-surface-sub" }, surfaceSubtitle(surface, look, site));
 	const noticeText = rowNotice(surface, notes);
 	const noticeEl = noticeText ? h("span", { class: "visually-hidden" }, noticeText) : null;
 	const el = h(
@@ -227,7 +266,7 @@ function createSurfaceRow(
 		noticeEl,
 	);
 	el.style.setProperty("--surface-tint", tint);
-	return { el, nameEl, tileEl, tileKey, subEl, noticeEl, noticeText };
+	return { el, nameEl, crew, tileEl, tileKey, subEl, crewKey, noticeEl, noticeText };
 }
 
 function syncSurfaceRow(
@@ -236,7 +275,8 @@ function syncSurfaceRow(
 	look: SurfaceLook,
 	profileId: string,
 	active: boolean,
-	crew: HTMLElement | null,
+	crewKey: string,
+	buildCrew: () => HTMLElement | null,
 	notes: number,
 	site: SiteAnswer,
 ): void {
@@ -250,10 +290,25 @@ function syncSurfaceRow(
 	setRowActive(entry.el, active);
 	syncRowTile(entry, surface, look, notes);
 	if (entry.nameEl.textContent !== surface.title) entry.nameEl.textContent = surface.title;
-	if (crew) {
-		entry.subEl.replaceWith(crew);
-		entry.subEl = crew;
+	if (crewKey) {
+		const needsRebuild =
+			entry.crewKey !== crewKey ||
+			!entry.subEl.classList.contains("rail-surface-crew") ||
+			entry.subEl.querySelector("[data-figure-disposed], [data-motion-unavailable]") !== null;
+		if (needsRebuild) {
+			const crewEl = buildCrew();
+			entry.crew.settle();
+			if (crewEl) {
+				entry.subEl.replaceWith(crewEl);
+				entry.subEl = crewEl;
+				entry.crewKey = crewKey;
+			}
+		}
 	} else {
+		if (entry.crewKey !== "") {
+			entry.crewKey = "";
+			entry.crew.settle();
+		}
 		const subtitle = surfaceSubtitle(surface, look, site);
 		if (entry.subEl.classList.contains("rail-surface-crew")) {
 			const nextSub = h("span", { class: "rail-surface-sub" }, subtitle);
@@ -341,8 +396,8 @@ export class SurfaceRail {
 				readonly open: (surface: SurfaceSummary) => void;
 		  }
 		| undefined;
-	readonly #crew = new CrewFigures();
 	readonly #groups = new Map<string, HTMLElement>();
+	readonly #sectionHeads = new Map<string, { readonly el: HTMLElement; readonly key: string }>();
 	readonly #rows = new Map<string, SurfaceRowEntry & { readonly item: HTMLElement }>();
 	readonly #proposedRows = new Map<string, { readonly el: HTMLElement; readonly key: string }>();
 	readonly #deleting = new Set<string>();
@@ -762,18 +817,42 @@ export class SurfaceRail {
 			if (surface.activeSessionCount > 0 && !state.workspaces[surface.id]) {
 				this.#store.hydrateWorkspace(surface.id);
 			}
-			const crew = asksMe ? null : crewRow(state, surface, this.#crew, (session) => this.#store.turnHolder(session));
+			const turnHolder = (session: SurfaceSession) => this.#store.turnHolder(session);
+			const nextCrewKey = asksMe ? "" : crewRowStateKey(state, surface, turnHolder);
 			const notes = this.#store.unseenNotesOn(surface.id);
 			const shown = this.#withShownFigure(surface);
 			const site = this.#siteAnswer?.(listed) ?? "unknown";
 			const isActive = surface.slug === activeSlug;
 			let entry = this.#rows.get(surface.id);
 			if (!entry) {
-				const row = createSurfaceRow(shown, look, this.#profileId, isActive, crew, notes, site);
+				const crew = new CrewFigures();
+				const crewEl = nextCrewKey ? crewRow(state, surface, crew, turnHolder) : null;
+				if (crewEl) crew.settle();
+				const row = createSurfaceRow(
+					shown,
+					look,
+					this.#profileId,
+					isActive,
+					crew,
+					crewEl,
+					crewEl ? nextCrewKey : "",
+					notes,
+					site,
+				);
 				entry = { ...row, item: h("div", { class: "rail-surface-item", "data-surface-id": surface.id }, row.el) };
 				this.#rows.set(surface.id, entry);
 			} else {
-				syncSurfaceRow(entry, shown, look, this.#profileId, isActive, crew, notes, site);
+				syncSurfaceRow(
+					entry,
+					shown,
+					look,
+					this.#profileId,
+					isActive,
+					nextCrewKey,
+					() => crewRow(state, surface, entry!.crew, turnHolder),
+					notes,
+					site,
+				);
 			}
 			return entry.item;
 		};
@@ -815,29 +894,36 @@ export class SurfaceRail {
 			el.setAttribute("role", "group");
 			el.setAttribute("aria-labelledby", titleId);
 			el.dataset.dropZone = `${SECTION_ZONE}${section.id}`;
-			const title = h(
-				"div",
-				{
-					id: titleId,
-					class: "rail-section-title rail-surface-title",
-					"data-surface-section": section.id,
-					...(arrangeable ? { tabindex: "0", role: "button", "aria-haspopup": "menu" } : {}),
-				},
-				h("span", null, section.name),
-			);
-			const old = el.querySelector<HTMLElement>(":scope > [data-surface-section]");
-			const head = old && old.outerHTML === title.outerHTML ? old : title;
-			reconcileChildren(el, [head, ...section.surfaces.map(item)]);
+			const headKey = JSON.stringify([section.id, section.name, arrangeable]);
+			let cachedHead = this.#sectionHeads.get(section.id);
+			if (!cachedHead || cachedHead.key !== headKey) {
+				cachedHead = {
+					key: headKey,
+					el: h(
+						"div",
+						{
+							id: titleId,
+							class: "rail-section-title rail-surface-title",
+							"data-surface-section": section.id,
+							...(arrangeable ? { tabindex: "0", role: "button", "aria-haspopup": "menu" } : {}),
+						},
+						h("span", null, section.name),
+					),
+				};
+				this.#sectionHeads.set(section.id, cachedHead);
+			}
+			reconcileChildren(el, [cachedHead.el, ...section.surfaces.map(item)]);
 			return el;
 		});
+		const sectionIds = new Set(this.#arranged.sections.map((section) => section.id));
 		const zones = new Set([LOOSE_ZONE, ...this.#arranged.sections.map((section) => `${SECTION_ZONE}${section.id}`)]);
 		for (const id of [...this.#groups.keys()]) if (!zones.has(id)) this.#groups.delete(id);
+		for (const id of [...this.#sectionHeads.keys()]) if (!sectionIds.has(id)) this.#sectionHeads.delete(id);
 		for (const id of [...this.#rows.keys()]) if (!seenActive.has(id)) this.#rows.delete(id);
 		for (const id of [...this.#proposedRows.keys()]) if (!seenProposed.has(id)) this.#proposedRows.delete(id);
 		if (activeSlug !== this.#activeSlug) this.#pendingRevealSlug = activeSlug;
 		reconcileChildren(this.el, [loose, ...sections]);
 		this.el.hidden = this.#arranged.loose.length + proposed.length + this.#arranged.sections.length === 0;
-		this.#crew.settle();
 		this.#shown = deps;
 		this.#activeSlug = activeSlug;
 		this.revealActive();

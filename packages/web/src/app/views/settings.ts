@@ -476,6 +476,7 @@ export class SettingsView {
 					}),
 					this.#companyLifetime.signal,
 					{
+						profileId: company.profile.profileId,
 						access: {
 							canManage,
 							memberName: (userId) =>

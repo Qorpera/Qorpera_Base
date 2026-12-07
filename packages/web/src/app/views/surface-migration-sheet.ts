@@ -1,14 +1,5 @@
 import type { ApplySurfaceMigrationInput } from "@qorpera/cloud-client/surfaces";
-import {
-	type CompanyCodeRepositorySummary,
-	isSurfaceDefaultBranch,
-	isSurfaceRepositoryKey,
-	isSurfaceRepositorySubpath,
-	normalizeSurfaceRepositorySubpath,
-	type SurfaceAutomationSummary,
-	type SurfaceMigrationChecklist,
-	type SurfaceSummary,
-} from "@qorpera/contracts";
+import type { SurfaceAutomationSummary, SurfaceMigrationChecklist, SurfaceSummary } from "@qorpera/contracts";
 import { SurfaceDialog } from "../../ui/dialog.ts";
 import { h, icon } from "../../ui/dom.ts";
 import { phrase, t } from "../../ui/preferences.ts";
@@ -21,6 +12,7 @@ import {
 } from "../../ui/surface-figure.ts";
 import { type SurfaceKind, surfaceKindFigure, surfaceKindSubtitle } from "../surface-kinds.ts";
 import { migrationPending, type SurfacesStore } from "../surfaces-store.ts";
+import { createCodeSourceFields } from "./surface-repo-picker.ts";
 
 type AgentAction = ApplySurfaceMigrationInput["agentDecisions"][number]["action"];
 
@@ -286,206 +278,12 @@ function kindLine(preset: SurfacePreset): string {
 	return preset.line ? t(preset.line) : surfaceKindSubtitle(preset.kind);
 }
 
-const CUSTOM_REPO_VALUE = "__custom__";
-
-interface CodeSourceFields {
-	readonly el: HTMLElement;
-	readonly loadRepositories: () => void;
-	readonly read: () =>
-		| {
-				readonly ok: true;
-				readonly repositoryKey: string;
-				readonly repositorySubpath: string | null;
-				readonly defaultBranch: string;
-		  }
-		| { readonly ok: false; readonly message: string; readonly focusEl: HTMLElement };
-}
-
-function createCodeSourceFields(
-	store: SurfacesStore,
-	initial?: {
-		readonly repositoryKey?: string | null;
-		readonly repositorySubpath?: string | null;
-		readonly defaultBranch?: string | null;
-	},
-	signal?: AbortSignal,
-): CodeSourceFields {
-	const initialRepo = initial?.repositoryKey?.trim() ?? "";
-	let repos: readonly CompanyCodeRepositorySummary[] = [];
-	let loaded = false;
-	let loading = false;
-	let branchEdited = Boolean(initial?.defaultBranch && initial.defaultBranch !== "main");
-	const repoSelect = h("select", {
-		class: "surface-sheet-select surface-source-select",
-		"aria-label": t("Repository"),
-	});
-	const repoInput = h("input", {
-		type: "text",
-		class: "surface-create-input",
-		value: initialRepo,
-		placeholder: t("owner/repository"),
-		"aria-label": t("Repository key"),
-		autocomplete: "off",
-		autocapitalize: "none",
-		spellcheck: "false",
-	});
-	const subpathInput = h("input", {
-		type: "text",
-		class: "surface-create-input",
-		value: initial?.repositorySubpath ?? "",
-		placeholder: t("e.g. packages/web"),
-		"aria-label": t("Subfolder (optional)"),
-		autocomplete: "off",
-		autocapitalize: "none",
-		spellcheck: "false",
-	});
-	const branchInput = h("input", {
-		type: "text",
-		class: "surface-create-input",
-		value: initial?.defaultBranch?.trim() || "main",
-		placeholder: t("e.g. main"),
-		"aria-label": t("Upstream branch"),
-		autocomplete: "off",
-		autocapitalize: "none",
-		spellcheck: "false",
-	});
-	branchInput.addEventListener("input", () => {
-		branchEdited = true;
-	});
-	const customRow = h(
-		"label",
-		{ class: "surface-create-field surface-source-custom" },
-		h("span", null, t("Repository key")),
-		repoInput,
-	);
-	const selectRow = h(
-		"label",
-		{ class: "surface-create-field", hidden: true },
-		h("span", null, t("Repository")),
-		repoSelect,
-	);
-	const syncSelectVisibility = () => {
-		const hasRepos = repos.length > 0;
-		selectRow.hidden = !hasRepos;
-		customRow.hidden = hasRepos && repoSelect.value !== CUSTOM_REPO_VALUE;
-	};
-	const populateRepos = (list: readonly CompanyCodeRepositorySummary[]) => {
-		repos = list;
-		if (list.length === 0) {
-			syncSelectVisibility();
-			return;
-		}
-		const currentKey = repoInput.value.trim().toLowerCase();
-		const matched = list.find((item) => item.repositoryKey.toLowerCase() === currentKey);
-		const options = [
-			...list.map((item) => {
-				const label =
-					item.sourceBranch && item.sourceBranch !== "main"
-						? `${item.repositoryKey} (${item.sourceBranch})`
-						: item.repositoryKey;
-				return h("option", { value: item.repositoryKey }, label);
-			}),
-			h("option", { value: CUSTOM_REPO_VALUE }, t("Other repository…")),
-		];
-		repoSelect.replaceChildren(...options);
-		if (matched) {
-			repoSelect.value = matched.repositoryKey;
-		} else if (currentKey) {
-			repoSelect.value = CUSTOM_REPO_VALUE;
-		} else {
-			repoSelect.value = list[0]!.repositoryKey;
-			if (!branchEdited && list[0]!.sourceBranch) branchInput.value = list[0]!.sourceBranch;
-		}
-		syncSelectVisibility();
-	};
-	repoSelect.addEventListener("change", () => {
-		syncSelectVisibility();
-		if (repoSelect.value === CUSTOM_REPO_VALUE) {
-			repoInput.focus();
-			return;
-		}
-		const picked = repos.find((item) => item.repositoryKey === repoSelect.value);
-		if (picked && !branchEdited && picked.sourceBranch) {
-			branchInput.value = picked.sourceBranch;
-		}
-	});
-	const loadRepositories = () => {
-		if (loaded || loading) return;
-		loading = true;
-		void store
-			.listCodeRepositories(signal)
-			.then((list) => {
-				loaded = true;
-				populateRepos(list);
-			})
-			.catch(() => {
-				loaded = true;
-				syncSelectVisibility();
-			})
-			.finally(() => {
-				loading = false;
-			});
-	};
-	syncSelectVisibility();
-	const el = h(
-		"div",
-		{ class: "surface-source-fields" },
-		selectRow,
-		customRow,
-		h(
-			"div",
-			{ class: "surface-source-row" },
-			h("label", { class: "surface-create-field" }, h("span", null, t("Subfolder (optional)")), subpathInput),
-			h("label", { class: "surface-create-field" }, h("span", null, t("Upstream branch")), branchInput),
-		),
-	);
-	return {
-		el,
-		loadRepositories,
-		read: () => {
-			const rawRepo =
-				repos.length > 0 && repoSelect.value !== CUSTOM_REPO_VALUE ? repoSelect.value : repoInput.value.trim();
-			const repoKey = rawRepo.toLowerCase();
-			if (!isSurfaceRepositoryKey(repoKey)) {
-				return {
-					ok: false,
-					message: t("Enter a repository like owner/name."),
-					focusEl: customRow.hidden ? repoSelect : repoInput,
-				};
-			}
-			const rawSubpath = subpathInput.value.trim();
-			const normalizedSubpath = normalizeSurfaceRepositorySubpath(rawSubpath);
-			if (rawSubpath && normalizedSubpath !== null && !isSurfaceRepositorySubpath(normalizedSubpath)) {
-				return {
-					ok: false,
-					message: t("Use a relative subfolder like packages/web."),
-					focusEl: subpathInput,
-				};
-			}
-			const branch = branchInput.value.trim() || "main";
-			if (!isSurfaceDefaultBranch(branch)) {
-				return {
-					ok: false,
-					message: t("Enter a valid branch name."),
-					focusEl: branchInput,
-				};
-			}
-			return {
-				ok: true,
-				repositoryKey: repoKey,
-				repositorySubpath: normalizedSubpath,
-				defaultBranch: branch,
-			};
-		},
-	};
-}
-
 export function openSurfaceCodeSourceSheet(store: SurfacesStore, surface: SurfaceSummary): void {
 	if (surface.sourceKind !== "code_repo") return;
 	const abort = new AbortController();
 	const dialog = new SurfaceDialog(t("Code source"), "surface-sheet surface-source-sheet", () => abort.abort());
 	const fields = createCodeSourceFields(
-		store,
+		(signal) => store.listCodeRepositories(signal),
 		{
 			repositoryKey: surface.repositoryKey,
 			repositorySubpath: surface.repositorySubpath ?? null,
@@ -576,7 +374,7 @@ export function openCreateSurfaceSheet(
 		{ class: "surface-create-custom", hidden: selected.kind !== "custom" },
 		descriptionInput,
 	);
-	const sourceFields = createCodeSourceFields(store, undefined, abort.signal);
+	const sourceFields = createCodeSourceFields((signal) => store.listCodeRepositories(signal), undefined, abort.signal);
 	sourceFields.el.hidden = true;
 	const freshBtn = h(
 		"button",

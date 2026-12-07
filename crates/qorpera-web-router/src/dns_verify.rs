@@ -1,4 +1,4 @@
-use crate::postgres_sync::connect_postgres_client;
+use crate::postgres_sync::{DbClientSlot, DEFAULT_DB_RECONNECT_BACKOFF};
 use crate::routes::{DomainStatus, SharedRoutes};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -146,11 +146,35 @@ impl MergedDnsReply {
     }
 }
 
+const MULTI_LABEL_PUBLIC_SUFFIXES: &[&str] = &[
+    "ac.jp", "ac.uk", "co.id", "co.il", "co.in", "co.jp", "co.ke", "co.kr", "co.nz", "co.th",
+    "co.uk", "co.za", "com.ar", "com.au", "com.br", "com.cn", "com.co", "com.eg", "com.hk",
+    "com.mx", "com.my", "com.ng", "com.pe", "com.ph", "com.pl", "com.sa", "com.sg", "com.tr",
+    "com.tw", "com.ua", "com.ve", "com.vn", "edu.au", "gov.au", "gov.uk", "me.uk", "ne.jp",
+    "net.au", "net.br", "net.cn", "net.in", "net.nz", "net.uk", "or.jp", "org.au", "org.br",
+    "org.cn", "org.in", "org.nz", "org.uk",
+];
+
 pub fn registrable_domain(hostname: &str) -> &str {
     let trimmed = hostname.trim_end_matches('.');
-    match trimmed.rmatch_indices('.').nth(1) {
-        Some((dot, _)) => &trimmed[dot + 1..],
-        None => trimmed,
+    let mut dots = trimmed.rmatch_indices('.');
+    let Some(_) = dots.next() else {
+        return trimmed;
+    };
+    let Some((second_dot, _)) = dots.next() else {
+        return trimmed;
+    };
+    let two_label = &trimmed[second_dot + 1..];
+    if MULTI_LABEL_PUBLIC_SUFFIXES
+        .iter()
+        .any(|suffix| suffix.eq_ignore_ascii_case(two_label))
+    {
+        match dots.next() {
+            Some((third_dot, _)) => &trimmed[third_dot + 1..],
+            None => trimmed,
+        }
+    } else {
+        two_label
     }
 }
 
@@ -225,42 +249,24 @@ pub fn evaluate_dns(expectation: &DnsExpectation, answers: &DnsAnswers) -> DnsVe
             .iter()
             .any(|raw| txt_matches(raw, &expected_txt));
 
-    let routing_ok = if expectation.is_apex {
-        let v4_match = expectation
-            .expected_ipv4
-            .as_deref()
-            .map_or(false, |exp| answers.a_records.iter().any(|a| a.trim() == exp));
-        let v6_match = expectation
-            .expected_ipv6
-            .as_deref()
-            .map_or(false, |exp| {
-                answers
-                    .aaaa_records
-                    .iter()
-                    .any(|a| a.trim().eq_ignore_ascii_case(exp))
-            });
-        let cname_flatten_match = expectation.expected_cname_target.as_deref().map_or(false, |exp| {
-            let norm = exp.trim_end_matches('.').to_ascii_lowercase();
-            answers
-                .cname_records
-                .iter()
-                .any(|c| c.trim_end_matches('.').to_ascii_lowercase() == norm)
-        });
-        v4_match || v6_match || cname_flatten_match
-    } else {
-        let cname_match = expectation.expected_cname_target.as_deref().map_or(false, |exp| {
-            let norm = exp.trim_end_matches('.').to_ascii_lowercase();
-            answers
-                .cname_records
-                .iter()
-                .any(|c| c.trim_end_matches('.').to_ascii_lowercase() == norm)
-        });
-        let a_match = expectation
-            .expected_ipv4
-            .as_deref()
-            .map_or(false, |exp| answers.a_records.iter().any(|a| a.trim() == exp));
-        cname_match || a_match
-    };
+    let v4_match = expectation
+        .expected_ipv4
+        .as_deref()
+        .map_or(false, |exp| answers.a_records.iter().any(|a| a.trim() == exp));
+    let v6_match = expectation.expected_ipv6.as_deref().map_or(false, |exp| {
+        answers
+            .aaaa_records
+            .iter()
+            .any(|a| a.trim().eq_ignore_ascii_case(exp))
+    });
+    let cname_match = expectation.expected_cname_target.as_deref().map_or(false, |exp| {
+        let norm = exp.trim_end_matches('.').to_ascii_lowercase();
+        answers
+            .cname_records
+            .iter()
+            .any(|c| c.trim_end_matches('.').to_ascii_lowercase() == norm)
+    });
+    let routing_ok = v4_match || v6_match || cname_match;
 
     let verified = routing_ok && txt_ok;
     let reason = if verified {
@@ -275,28 +281,6 @@ pub fn evaluate_dns(expectation: &DnsExpectation, answers: &DnsAnswers) -> DnsVe
         txt_ok,
         reason,
     }
-}
-
-#[derive(Debug, Deserialize)]
-struct DohResponse {
-    #[serde(rename = "Answer", default)]
-    answer: Vec<DohAnswer>,
-}
-
-#[derive(Debug, Deserialize)]
-struct DohAnswer {
-    #[serde(rename = "type")]
-    record_type: u16,
-    data: String,
-}
-
-pub fn parse_doh_answers(json_body: &[u8]) -> Result<Vec<(u16, String)>, serde_json::Error> {
-    let parsed: DohResponse = serde_json::from_slice(json_body)?;
-    Ok(parsed
-        .answer
-        .into_iter()
-        .map(|a| (a.record_type, a.data))
-        .collect())
 }
 
 pub fn default_dns_servers() -> Vec<SocketAddr> {
@@ -594,12 +578,28 @@ pub async fn resolve_domain_dns(
     hostname: &str,
     timeout: Duration,
 ) -> DnsAnswers {
-    let txt_host = format!("_qorpera.{hostname}");
+    resolve_domain_dns_with_options(servers, hostname, true, timeout).await
+}
+
+pub async fn resolve_domain_dns_with_options(
+    servers: &[SocketAddr],
+    hostname: &str,
+    query_txt: bool,
+    timeout: Duration,
+) -> DnsAnswers {
+    let txt_future = async {
+        if query_txt {
+            let txt_host = format!("_qorpera.{hostname}");
+            query_all_servers(servers, &txt_host, DNS_TYPE_TXT, timeout).await
+        } else {
+            MergedDnsReply::default()
+        }
+    };
     let (a_res, aaaa_res, cname_res, txt_res) = tokio::join!(
         query_all_servers(servers, hostname, DNS_TYPE_A, timeout),
         query_all_servers(servers, hostname, DNS_TYPE_AAAA, timeout),
         query_all_servers(servers, hostname, DNS_TYPE_CNAME, timeout),
-        query_all_servers(servers, &txt_host, DNS_TYPE_TXT, timeout),
+        txt_future,
     );
     let mut answers = DnsAnswers::default();
     for (rt, val) in a_res
@@ -653,47 +653,7 @@ fn status_sql_str(status: DomainStatus) -> &'static str {
     }
 }
 
-struct DbClientSlot {
-    url: String,
-    client: tokio::sync::Mutex<Option<Arc<tokio_postgres::Client>>>,
-}
-
-impl DbClientSlot {
-    fn new(url: String) -> Self {
-        Self {
-            url,
-            client: tokio::sync::Mutex::new(None),
-        }
-    }
-
-    async fn get(&self) -> Option<Arc<tokio_postgres::Client>> {
-        let mut guard = self.client.lock().await;
-        if let Some(ref client) = *guard {
-            if !client.is_closed() {
-                return Some(Arc::clone(client));
-            }
-            *guard = None;
-        }
-        match connect_postgres_client(&self.url, DB_OP_TIMEOUT).await {
-            Ok(client) => {
-                let arc = Arc::new(client);
-                *guard = Some(Arc::clone(&arc));
-                Some(arc)
-            }
-            Err(err) => {
-                warn!(error = %err, "dns verifier postgres connect failed");
-                None
-            }
-        }
-    }
-
-    async fn clear_if_same(&self, failed: &Arc<tokio_postgres::Client>) {
-        let mut guard = self.client.lock().await;
-        if guard.as_ref().is_some_and(|held| Arc::ptr_eq(held, failed)) {
-            *guard = None;
-        }
-    }
-}
+type VerifierDbSlot = (String, DbClientSlot<tokio_postgres::Client>);
 
 pub async fn verify_domains_once(
     routes: &Arc<SharedRoutes>,
@@ -701,14 +661,19 @@ pub async fn verify_domains_once(
     database_url: Option<&str>,
     query_timeout: Duration,
 ) -> Vec<DomainCheckOutcome> {
-    let db_slot = database_url.map(|url| Arc::new(DbClientSlot::new(url.to_string())));
+    let db_slot = database_url.map(|url| {
+        Arc::new((
+            url.to_string(),
+            DbClientSlot::new(DEFAULT_DB_RECONNECT_BACKOFF),
+        ))
+    });
     verify_domains_once_with_tracker(routes, dns_servers, db_slot.as_ref(), query_timeout, None, true).await
 }
 
 async fn verify_domains_once_with_tracker(
     routes: &Arc<SharedRoutes>,
     dns_servers: &[SocketAddr],
-    db_slot: Option<&Arc<DbClientSlot>>,
+    db_slot: Option<&Arc<VerifierDbSlot>>,
     query_timeout: Duration,
     persist_tracker: Option<&Arc<DomainPersistTracker>>,
     force_all_persist: bool,
@@ -770,12 +735,18 @@ async fn verify_domains_once_with_tracker(
 
         set.spawn(async move {
             let _permit = permit;
-            let mut answers = resolve_domain_dns(&targets_ref.servers, &domain.hostname, query_timeout).await;
             let require_txt = domain.is_apex
                 && matches!(
                     domain.status,
                     DomainStatus::PendingDns | DomainStatus::Failed | DomainStatus::Moved
                 );
+            let mut answers = resolve_domain_dns_with_options(
+                &targets_ref.servers,
+                &domain.hostname,
+                require_txt,
+                query_timeout,
+            )
+            .await;
             let expectation = DnsExpectation {
                 hostname: domain.hostname.clone(),
                 is_apex: domain.is_apex,
@@ -824,15 +795,19 @@ async fn verify_domains_once_with_tracker(
             };
             let changed_in_memory =
                 next_status != domain.status || next_misses != domain.consecutive_misses;
-            // WHY: Always persist explicit rechecks or domains with NULL last_checked_at while throttling unchanged periodic writes.
+            let transient_verified_miss = !eval.verified
+                && next_status == domain.status
+                && matches!(domain.status, DomainStatus::DnsVerified | DomainStatus::TlsActive);
+            // WHY: Skip persisting transient misses 1-2 on verified domains because Postgres mark_checked resets consecutive_misses to 0 for dns_verified/tls_active.
             let force_persist =
                 force_all_persist || changed_in_memory || domain.last_checked_at.is_none();
-            let should_write_db = tracker_ref.as_ref().is_none_or(|t| {
-                t.should_persist(&domain.id, force_persist, UNCHANGED_DB_HEARTBEAT)
-            });
+            let should_write_db = !transient_verified_miss
+                && tracker_ref.as_ref().is_none_or(|t| {
+                    t.should_persist(&domain.id, force_persist, UNCHANGED_DB_HEARTBEAT)
+                });
             if should_write_db {
                 if let Some(ref slot) = db_slot_ref {
-                    if let Some(client) = slot.get().await {
+                    if let Some(client) = slot.1.get_postgres_client(&slot.0, DB_OP_TIMEOUT).await {
                         let res = tokio::time::timeout(
                             DB_OP_TIMEOUT,
                             client.execute(
@@ -845,12 +820,12 @@ async fn verify_domains_once_with_tracker(
                             Ok(Err(err)) => {
                                 warn!(domain = %domain.hostname, error = %err, "failed persisting domain check");
                                 if client.is_closed() {
-                                    slot.clear_if_same(&client).await;
+                                    slot.1.clear_if_same(&client, DB_OP_TIMEOUT).await;
                                 }
                             }
                             Err(_) => {
                                 warn!(domain = %domain.hostname, "timed out persisting domain check");
-                                slot.clear_if_same(&client).await;
+                                slot.1.clear_if_same(&client, DB_OP_TIMEOUT).await;
                             }
                             Ok(Ok(_)) => {
                                 if let Some(ref tracker) = tracker_ref {
@@ -915,7 +890,8 @@ pub fn spawn_dns_verifier(
     mut trigger_rx: mpsc::Receiver<()>,
 ) {
     let persist_tracker = Arc::new(DomainPersistTracker::new());
-    let db_slot = database_url.map(|url| Arc::new(DbClientSlot::new(url)));
+    let db_slot = database_url
+        .map(|url| Arc::new((url, DbClientSlot::new(DEFAULT_DB_RECONNECT_BACKOFF))));
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1449,5 +1425,84 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(records.records, vec![(DNS_TYPE_TXT, "qorpera-verify=tcp-fallback-token".to_string())]);
+    }
+
+    #[test]
+    fn registrable_domain_handles_multi_label_public_suffixes_and_subdomain_aaaa() {
+        assert_eq!(registrable_domain("shop.example.co.uk"), "example.co.uk");
+        assert_eq!(registrable_domain("example.co.uk."), "example.co.uk");
+        assert_eq!(registrable_domain("a.b.shop.com.au"), "shop.com.au");
+        assert_eq!(registrable_domain("www.example.org.nz"), "example.org.nz");
+        assert_eq!(registrable_domain("co.uk"), "co.uk");
+        assert_eq!(registrable_domain("shop.namah.dk"), "namah.dk");
+
+        let sub_v6 = DnsExpectation {
+            hostname: "app.example.co.uk".to_string(),
+            is_apex: false,
+            expected_ipv4: Some("93.164.62.162".to_string()),
+            expected_ipv6: Some("2001:db8::1".to_string()),
+            expected_cname_target: Some("sites.qorpera.site".to_string()),
+            verification_token: "tok".to_string(),
+            require_txt: false,
+        };
+        let eval = evaluate_dns(
+            &sub_v6,
+            &DnsAnswers {
+                aaaa_records: vec!["2001:DB8::1".to_string()],
+                ..Default::default()
+            },
+        );
+        assert!(eval.verified);
+        assert!(eval.routing_ok);
+    }
+
+    #[tokio::test]
+    async fn skips_txt_queries_when_not_required_and_reaches_moved_across_snapshot_reloads() {
+        use crate::routes::{CustomDomainRecord, EdgeSnapshot, RouteTable};
+        use std::sync::atomic::AtomicUsize;
+
+        let txt_queries = Arc::new(AtomicUsize::new(0));
+        let txt_counter = Arc::clone(&txt_queries);
+        let mock_dns = spawn_mock_dns(move |_qname, qtype| {
+            if qtype == DNS_TYPE_TXT {
+                txt_counter.fetch_add(1, Ordering::SeqCst);
+            }
+            (0, Vec::new())
+        })
+        .await;
+
+        let snapshot = EdgeSnapshot {
+            hosts_domain: "qorpera.site".to_string(),
+            hosts_enabled: true,
+            public_enabled: true,
+            domains_enabled: true,
+            edge_ipv4: Some("93.164.62.162".to_string()),
+            custom_domains: vec![CustomDomainRecord {
+                id: "dom-tls".to_string(),
+                site_id: "site-1".to_string(),
+                hostname: "shop.example.co.uk".to_string(),
+                is_apex: false,
+                is_primary: true,
+                status: DomainStatus::TlsActive,
+                verification_token: "tok".to_string(),
+                last_checked_at: Some("2026-01-01T00:00:00Z".to_string()),
+                consecutive_misses: 0,
+            }],
+            ..Default::default()
+        };
+        let routes = Arc::new(SharedRoutes::new(RouteTable::from_snapshot(snapshot.clone())));
+
+        let o1 = verify_domains_once(&routes, &[mock_dns], None, Duration::from_millis(300)).await;
+        assert_eq!(o1[0].next_status, DomainStatus::TlsActive);
+        assert_eq!(txt_queries.load(Ordering::SeqCst), 0);
+
+        routes.update(|t| t.apply_snapshot(snapshot.clone()));
+        let o2 = verify_domains_once(&routes, &[mock_dns], None, Duration::from_millis(300)).await;
+        assert_eq!(o2[0].next_status, DomainStatus::TlsActive);
+
+        routes.update(|t| t.apply_snapshot(snapshot));
+        let o3 = verify_domains_once(&routes, &[mock_dns], None, Duration::from_millis(300)).await;
+        assert_eq!(o3[0].next_status, DomainStatus::Moved);
+        assert_eq!(txt_queries.load(Ordering::SeqCst), 0);
     }
 }

@@ -18,6 +18,7 @@ import {
 	attachSurfaces,
 	changeDeliverables,
 	clearLocalSandboxCache,
+	companyIdentityFiles,
 	compiledCompanyIdentity,
 	effectiveStudioBaseBinaries,
 	effectiveStudioBaseFiles,
@@ -4176,5 +4177,119 @@ describe("scheduled agent rename and delete across surface automations and legac
 		expect(store.state.source).toBe("cloud");
 		expect(store.state.surfaces).toHaveLength(1);
 		store.dispose();
+	});
+
+	it("clears debounced previewSyncing on suspend and re-syncs after resume", async () => {
+		vi.useFakeTimers();
+		try {
+			const c1 = change(CHANGES[0], 1, "staged");
+			const setPreviewSelection = vi.fn(async () => ({
+				surfaceId: SURFACE,
+				mode: "single" as const,
+				primary: previewFrame({ toggledChangeIds: [CHANGES[0]] }),
+				compareFrames: [],
+			}));
+			const client = fakeClient({
+				getSurfaceWorkspace: vi.fn(async () => workspace([session([], { changes: [c1], openChangeCount: 1 })])),
+				setPreviewSelection,
+			});
+			const store = storeWith(client);
+			await store.load();
+			await store.openSurface("website");
+			setPreviewSelection.mockClear();
+
+			const togglePromise = store.toggleChange(SURFACE, CHANGES[0]);
+			expect(store.state.previewSyncing[SURFACE]).toBe(true);
+			expect(store.state.busy[`preview:${SURFACE}`]).toBe(true);
+
+			store.suspend();
+			await togglePromise;
+			expect(store.state.previewSyncing[SURFACE]).toBeUndefined();
+			expect(store.state.busy[`preview:${SURFACE}`]).toBeUndefined();
+			expect(setPreviewSelection).not.toHaveBeenCalled();
+
+			store.resume();
+			await vi.advanceTimersByTimeAsync(100);
+			expect(setPreviewSelection).toHaveBeenCalledTimes(1);
+			store.dispose();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("does not hijack navigation when createSurface finishes after suspend", async () => {
+		const created = deferred<SurfaceSummary>();
+		const onNavigateSurface = vi.fn();
+		const createdSummary = summary({
+			id: "22222222-2222-4222-8222-222222222299",
+			slug: "marketing",
+			title: "Marketing",
+		});
+		const client = fakeClient({
+			createSurface: vi.fn(() => created.promise),
+		});
+		const store = storeWith(client, { onNavigateSurface });
+		await store.load();
+
+		const creating = store.createSurface({
+			title: "Marketing",
+			archetype: "studio",
+			description: "Campaign assets",
+		});
+		store.suspend();
+		created.resolve(createdSummary);
+		await creating;
+
+		expect(onNavigateSurface).not.toHaveBeenCalled();
+		store.dispose();
+	});
+
+	it("keeps another company's identity cache intact when one SurfacesStore disposes", async () => {
+		const idA = summary({
+			id: "22222222-2222-4222-8222-2222222222a1",
+			slug: "identity",
+			title: "Identity A",
+			kind: "identity",
+			isGlobal: true,
+			archetype: "studio",
+			sourceKind: "folder",
+			repositoryKey: null,
+			folderRoot: "identity",
+			siteSlug: null,
+			liveUrl: null,
+			activeSessionCount: 0,
+		});
+		const idB = summary({
+			id: "22222222-2222-4222-8222-2222222222b2",
+			slug: "identity",
+			title: "Identity B",
+			kind: "identity",
+			isGlobal: true,
+			archetype: "studio",
+			sourceKind: "folder",
+			repositoryKey: null,
+			folderRoot: "identity",
+			siteSlug: null,
+			liveUrl: null,
+			activeSessionCount: 0,
+		});
+		const storeA = storeWith(fakeClient({ listSurfaces: vi.fn(async () => [idA]) }), {
+			loadCloudFiles: vi.fn(async () => folderContents({ "identity/brand.svg": "<svg>A</svg>" })),
+		});
+		const storeB = storeWith(fakeClient({ listSurfaces: vi.fn(async () => [idB]) }), {
+			loadCloudFiles: vi.fn(async () => folderContents({ "identity/brand.svg": "<svg>B</svg>" })),
+		});
+		await storeA.load();
+		await storeB.load();
+		await storeA.refreshCloudFiles(idA);
+		await storeB.refreshCloudFiles(idB);
+		expect(companyIdentityFiles(storeA.state)?.files["identity/brand.svg"]).toBe("<svg>A</svg>");
+		const firstB = companyIdentityFiles(storeB.state);
+		expect(firstB?.files["identity/brand.svg"]).toBe("<svg>B</svg>");
+
+		storeA.dispose();
+		const afterADisposeB = companyIdentityFiles({ ...storeB.state });
+		expect(afterADisposeB).toBe(firstB);
+		storeB.dispose();
 	});
 });

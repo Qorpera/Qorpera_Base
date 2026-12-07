@@ -51,24 +51,50 @@ describe("cloud run UI", () => {
 		expect(f.view.stoppable).toBe(false);
 	});
 
-	it("blocks a stop replay after a lost response until the status is read again", async () => {
+	it("blocks a stop replay after a lost response until the reconciling read succeeds", async () => {
 		const f = setup();
 		await settle();
+		const reconcile = deferred<CloudSessionRunState>();
 		f.cancel.mockRejectedValueOnce(new Error("lost response"));
+		f.read.mockReturnValueOnce(reconcile.promise);
 		f.view.stop();
 		await settle();
 		expect(f.view.stoppable).toBe(false);
+		expect(f.read).toHaveBeenCalledTimes(2);
 		f.view.stop();
 		f.view.messageSent();
 		await vi.advanceTimersByTimeAsync(20_000);
 		expect(f.cancel).toHaveBeenCalledTimes(1);
-		expect(f.read).toHaveBeenCalledTimes(1);
-		f.read.mockResolvedValue(state(id(91)));
-		await f.view.refresh();
+		expect(f.read).toHaveBeenCalledTimes(2);
+		reconcile.resolve(state(id(91)));
+		await settle();
 		expect(f.view.stoppable).toBe(true);
 		f.view.stop();
 		await settle();
 		expect(f.cancel).toHaveBeenLastCalledWith(session.sessionId, id(91), expect.any(AbortSignal));
+	});
+
+	it("retries reconciliation with bounded backoff after a cancel failure and unblocks messageSent", async () => {
+		const f = setup();
+		await settle();
+		f.cancel.mockRejectedValueOnce(new Error("lost response"));
+		f.read
+			.mockRejectedValueOnce(new Error("still offline"))
+			.mockRejectedValueOnce(new Error("still offline"))
+			.mockRejectedValueOnce(new Error("still offline"))
+			.mockRejectedValueOnce(new Error("still offline"));
+		f.view.stop();
+		await settle();
+		expect(f.view.stoppable).toBe(false);
+		expect(f.read).toHaveBeenCalledTimes(2);
+		await vi.advanceTimersByTimeAsync(20_000);
+		expect(f.read).toHaveBeenCalledTimes(5);
+		expect(f.view.stoppable).toBe(false);
+		f.read.mockResolvedValue(state(id(92)));
+		f.view.messageSent();
+		await settle();
+		expect(f.read).toHaveBeenCalledTimes(6);
+		expect(f.view.stoppable).toBe(true);
 	});
 
 	it("reads on reconnection and reopening without mutating runtime state", async () => {

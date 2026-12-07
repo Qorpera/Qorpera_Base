@@ -1,7 +1,6 @@
 import type {
 	SurfaceChangeUnit,
 	SurfaceExplorationSet,
-	SurfaceImageRef,
 	SurfaceSession,
 	SurfaceSessionMessage,
 	SurfaceSummary,
@@ -9,10 +8,8 @@ import type {
 } from "@qorpera/contracts";
 import { menuPoint, openContextMenu, pressToOpenMenu } from "../../ui/context-menu.ts";
 import { confirmDialog, fmtTime, h, icon, personAvatar, replace } from "../../ui/dom.ts";
-import { markdown } from "../../ui/markdown.ts";
 import { leadingMentions, type MentionTarget, matchTargets, mentionQuery } from "../../ui/mentions.ts";
 import { t } from "../../ui/preferences.ts";
-import { ReceivedAttachments } from "../../ui/received-attachments.ts";
 import { uiScale } from "../../ui/scale.ts";
 import type { SurfaceLook } from "../surface-kinds.ts";
 import {
@@ -37,6 +34,12 @@ import { CrewFigures } from "./surface-crew.ts";
 import { decorateSurfaceFigures } from "./surface-figure-row.ts";
 import { openPublishSheet } from "./surface-publish-sheet.ts";
 import { isActionChange } from "./surface-rail.ts";
+import {
+	cachedSurfaceMarkdown,
+	KeyedNodeReconciler,
+	type KeyedNodeSpec,
+	PendingImageStore,
+} from "./surface-thread-shared.ts";
 
 const DRAWER_WIDTH_KEY = "qorpera.web.surface-drawer-width.v1";
 const DRAWER_DEFAULT = 296;
@@ -52,26 +55,6 @@ const DISCARDED_OPTIONS_NOTE = "Discarded options: ";
 const SELECTED_OPTION_NOTE = "Selected option: ";
 const RESTORED_CHANGE_NOTE = "Restored change: ";
 export const APPROVE_ARM_MS = 4_500;
-const MARKDOWN_CACHE_MAX = 128;
-// WHY: Reuse parsed markdown DOM trees across streaming ticks so unchanged turns never re-parse markdown.
-const parsedMarkdownCache = new Map<string, HTMLElement>();
-
-function cachedMarkdown(text: string): HTMLElement {
-	const cached = parsedMarkdownCache.get(text);
-	if (cached) {
-		parsedMarkdownCache.delete(text);
-		parsedMarkdownCache.set(text, cached);
-		return cached.cloneNode(true) as HTMLElement;
-	}
-	const rendered = markdown(text, { surfaceRow: true });
-	parsedMarkdownCache.set(text, rendered);
-	while (parsedMarkdownCache.size > MARKDOWN_CACHE_MAX) {
-		const oldest = parsedMarkdownCache.keys().next().value;
-		if (oldest === undefined) break;
-		parsedMarkdownCache.delete(oldest);
-	}
-	return rendered.cloneNode(true) as HTMLElement;
-}
 
 interface QuotedChangeRef {
 	readonly sessionId: string;
@@ -335,7 +318,7 @@ function messageRow(
 		return h(
 			"div",
 			{ class: "surface-message is-session", title: fmtTime(message.createdAt) },
-			cachedMarkdown(message.text),
+			cachedSurfaceMarkdown(message.text),
 		);
 	if (message.authorKind === "agent") {
 		const label = message.authorLabel?.trim() || "Co-Founder";
@@ -393,14 +376,12 @@ function rankSessions(sessions: readonly SurfaceSession[]): SurfaceSession[] {
 	return [...sessions].sort((a, b) => score(a) - score(b));
 }
 
-function drawerHostWidth(container?: HTMLElement | null): number {
-	const stage = container?.clientWidth ?? 0;
-	return stage > 0 ? stage : window.innerWidth;
+function drawerHostWidth(stagePx: number): number {
+	return stagePx > 0 ? stagePx : window.innerWidth;
 }
 
-function drawerCap(container?: HTMLElement | null): number {
-	const scale = uiScale();
-	const hostDesign = Math.floor(drawerHostWidth(container) / scale);
+function drawerCapFromHost(hostPx: number, scale: number): number {
+	const hostDesign = Math.floor(drawerHostWidth(hostPx) / scale);
 	const byShare = Math.floor(hostDesign * DRAWER_MAX_SHARE);
 	const byCanvas = hostDesign - DRAWER_MIN_CANVAS;
 	return Math.max(DRAWER_MIN, Math.min(DRAWER_MAX, byShare, byCanvas));
@@ -466,8 +447,7 @@ export class SurfaceSessionDrawer {
 	});
 	readonly #form = h("form", { class: "surface-drawer-foot" }, this.#picker, this.#replyStrip, this.#compose);
 	readonly #images: SurfaceComposerImages;
-	readonly #sentImages = new Map<string, ReceivedAttachments>();
-	readonly #localImageUrls = new Map<File, string>();
+	readonly #media = new PendingImageStore();
 	readonly #store: SurfacesStore;
 	readonly #crew = new CrewFigures();
 	#preferredWidth: number | undefined;
@@ -479,7 +459,7 @@ export class SurfaceSessionDrawer {
 	#focusedHeadDeps: readonly unknown[] | undefined;
 	#focusedPinnedDeps: readonly unknown[] | undefined;
 	#bodyMode: "none" | "overview" | "thread" = "none";
-	readonly #renderedThread = new Map<string, { readonly key: string; readonly el: HTMLElement }>();
+	readonly #threadNodes = new KeyedNodeReconciler();
 	#sessionId = "";
 	#messages = 0;
 	#quotedChange: QuotedChangeRef | undefined;
@@ -492,6 +472,10 @@ export class SurfaceSessionDrawer {
 	readonly #signal: AbortSignal;
 	#stageObserver: ResizeObserver | undefined;
 	#observedStage: HTMLElement | undefined;
+	#cachedStageWidth = 0;
+	#cachedUiScale = 1;
+	#stageWidthMeasured = false;
+	#lastWidthKey = "";
 
 	constructor(store: SurfacesStore, signal: AbortSignal) {
 		this.#store = store;
@@ -513,10 +497,7 @@ export class SurfaceSessionDrawer {
 		signal.addEventListener(
 			"abort",
 			() => {
-				for (const view of this.#sentImages.values()) view.dispose();
-				this.#sentImages.clear();
-				for (const url of this.#localImageUrls.values()) URL.revokeObjectURL(url);
-				this.#localImageUrls.clear();
+				this.#media.clear();
 			},
 			{ once: true },
 		);
@@ -547,9 +528,15 @@ export class SurfaceSessionDrawer {
 			"submit",
 			(event) => {
 				event.preventDefault();
-				const sessionId = store.state.drawer?.sessionId;
+				const drawerState = store.state.drawer;
+				const sessionId = drawerState?.sessionId;
+				const surfaceId = drawerState?.surfaceId ?? this.#surfaceId;
 				const text = this.#input.value.trim();
 				if (!sessionId || !text) return;
+				const stillMatches = () =>
+					!this.#signal.aborted &&
+					store.state.drawer?.sessionId === sessionId &&
+					(store.state.drawer?.surfaceId ?? this.#surfaceId) === surfaceId;
 				const quoted = this.#quotedChange?.sessionId === sessionId ? this.#quotedChange : undefined;
 				const to = this.#noteTo(quoted);
 				if (to.length) {
@@ -562,7 +549,7 @@ export class SurfaceSessionDrawer {
 							to.map((target) => target.id),
 						)
 						.then((ok) => {
-							if (!ok && !this.#input.value) {
+							if (!ok && stillMatches() && !this.#input.value) {
 								this.#input.value = text;
 								this.#syncNoteMode();
 							}
@@ -577,11 +564,12 @@ export class SurfaceSessionDrawer {
 				this.#images.set([]);
 				this.#setQuotedChange(undefined);
 				void store.reply(sessionId, payload, files, targetChangeId).then((ok) => {
-					if (!ok && !this.#input.value) {
+					if (ok || !stillMatches()) return;
+					if (!this.#input.value) {
 						this.#input.value = text;
 						if (quoted) this.#setQuotedChange(quoted);
 					}
-					if (!ok && files.length && !this.#images.files.length) this.#images.set(files);
+					if (files.length && !this.#images.files.length) this.#images.set(files);
 				});
 			},
 			{ signal },
@@ -834,14 +822,14 @@ export class SurfaceSessionDrawer {
 		window.addEventListener(
 			"resize",
 			() => {
-				if (this.el.isConnected) this.#applyWidth();
+				if (this.el.isConnected) this.#applyWidth(true);
 			},
 			{ signal },
 		);
 		window.addEventListener(
 			"qorpera-rail-resize",
 			() => {
-				if (this.el.isConnected) this.#applyWidth();
+				if (this.el.isConnected) this.#applyWidth(true);
 			},
 			{ signal },
 		);
@@ -851,6 +839,7 @@ export class SurfaceSessionDrawer {
 				this.#stageObserver?.disconnect();
 				this.#stageObserver = undefined;
 				this.#observedStage = undefined;
+				this.#stageWidthMeasured = false;
 			},
 			{ once: true },
 		);
@@ -862,17 +851,46 @@ export class SurfaceSessionDrawer {
 		if (this.#observedStage === stage) return;
 		this.#stageObserver?.disconnect();
 		this.#observedStage = stage;
-		this.#stageObserver = new ResizeObserver(() => {
-			if (this.el.isConnected) this.#applyWidth();
+		this.#cachedStageWidth = stage.clientWidth;
+		this.#cachedUiScale = uiScale();
+		this.#stageWidthMeasured = true;
+		this.#stageObserver = new ResizeObserver((entries) => {
+			this.#cachedUiScale = uiScale();
+			const width = entries[0]?.contentRect?.width;
+			if (typeof width === "number" && width > 0) {
+				this.#cachedStageWidth = width;
+				this.#stageWidthMeasured = true;
+			} else if (stage.isConnected) {
+				this.#cachedStageWidth = stage.clientWidth;
+				this.#stageWidthMeasured = true;
+			}
+			if (this.el.isConnected) this.#applyWidth(false);
 		});
 		this.#stageObserver.observe(stage);
 	}
 
+	#stageWidth(measure: boolean): number {
+		const stage = this.el.parentElement;
+		if (!stage) {
+			if (measure) this.#cachedUiScale = uiScale();
+			return 0;
+		}
+		if (measure || !this.#stageObserver || this.#observedStage !== stage || !this.#stageWidthMeasured) {
+			this.#cachedStageWidth = stage.clientWidth;
+			this.#cachedUiScale = uiScale();
+			this.#stageWidthMeasured = true;
+		}
+		return this.#cachedStageWidth;
+	}
+
 	#setWidth(width: number, persist: boolean): void {
-		const clamped = Math.round(Math.max(DRAWER_MIN, Math.min(drawerCap(this.el.parentElement), width)));
+		const stagePx = this.#stageWidth(true);
+		const clamped = Math.round(
+			Math.max(DRAWER_MIN, Math.min(drawerCapFromHost(stagePx, this.#cachedUiScale), width)),
+		);
 		if (clamped === this.#width && this.#preferredWidth === clamped) return;
 		this.#preferredWidth = clamped;
-		this.#applyWidth();
+		this.#applyWidth(false);
 		if (persist) this.#persistWidth();
 	}
 
@@ -885,15 +903,19 @@ export class SurfaceSessionDrawer {
 		}
 	}
 
-	#applyWidth(): void {
+	#applyWidth(measure = true): void {
 		const stage = this.el.parentElement;
-		const max = drawerCap(stage);
+		const stagePx = this.#stageWidth(measure);
+		const scale = this.#cachedUiScale;
+		const max = drawerCapFromHost(stagePx, scale);
 		const width = Math.max(DRAWER_MIN, Math.min(this.#preferredWidth ?? DRAWER_DEFAULT, max));
 		this.#width = width;
-		const scale = uiScale();
-		const hostPx = drawerHostWidth(stage);
+		const hostPx = drawerHostWidth(stagePx);
 		const hostDesign = Math.floor(hostPx / scale);
 		const overlay = stage !== null && hostPx > 0 && hostDesign < DRAWER_MIN + DRAWER_MIN_CANVAS;
+		const nextKey = `${width}:${max}:${overlay}:${scale}`;
+		if (nextKey === this.#lastWidthKey) return;
+		this.#lastWidthKey = nextKey;
 		this.el.classList.toggle("is-overlay", overlay);
 		this.el.style.setProperty("--drawer-width", `${Math.round(width * scale)}px`);
 		this.#resizer.setAttribute("aria-valuemax", String(max));
@@ -1071,14 +1093,15 @@ export class SurfaceSessionDrawer {
 		this.el.inert = !open;
 		if (open) {
 			this.#ensureStageObserver();
-			this.#applyWidth();
+			this.#applyWidth(false);
 		}
 		if (!open) {
 			this.#shown = undefined;
 			this.#focusedHeadDeps = undefined;
 			this.#focusedPinnedDeps = undefined;
 			this.#bodyMode = "none";
-			this.#renderedThread.clear();
+			this.#threadNodes.clear();
+			this.#media.clear();
 			this.#sessionId = "";
 			this.#messages = 0;
 			this.#disarm(false);
@@ -1134,7 +1157,8 @@ export class SurfaceSessionDrawer {
 		this.#focusedHeadDeps = undefined;
 		this.#focusedPinnedDeps = undefined;
 		this.#bodyMode = "overview";
-		this.#renderedThread.clear();
+		this.#threadNodes.clear();
+		this.#media.clear();
 		const explorations = openExplorations(workspace);
 		const plainSessions = rankSessions(
 			(workspace?.activeSessions ?? []).filter((session) => !isOpenVariant(session, workspace)),
@@ -1382,7 +1406,7 @@ export class SurfaceSessionDrawer {
 				h(
 					"div",
 					{ class: "surface-question is-compact" },
-					h("div", { class: "surface-question-text" }, cachedMarkdown(session.question.text)),
+					h("div", { class: "surface-question-text" }, cachedSurfaceMarkdown(session.question.text)),
 					h(
 						"div",
 						{ class: "surface-question-options" },
@@ -1710,7 +1734,8 @@ export class SurfaceSessionDrawer {
 			this.#reconcileThread(picked, notes);
 		} else {
 			this.#bodyMode = "thread";
-			this.#renderedThread.clear();
+			this.#threadNodes.clear();
+			this.#media.clear();
 			this.#body.replaceChildren();
 		}
 		const activeId = picked?.id ?? exploration.id;
@@ -1926,7 +1951,7 @@ export class SurfaceSessionDrawer {
 				h(
 					"div",
 					{ class: "surface-question" },
-					h("div", { class: "surface-question-text" }, cachedMarkdown(session.question.text)),
+					h("div", { class: "surface-question-text" }, cachedSurfaceMarkdown(session.question.text)),
 					h(
 						"div",
 						{ class: "surface-question-options" },
@@ -2289,22 +2314,13 @@ export class SurfaceSessionDrawer {
 	#reconcileThread(session: SurfaceSession, notes: readonly SurfaceNote[]): void {
 		if (this.#bodyMode !== "thread") {
 			this.#bodyMode = "thread";
-			this.#renderedThread.clear();
+			this.#threadNodes.clear();
 		}
 		const store = this.#store;
 		store.ensureSessionImages(session);
 		const sent = store.state.sessionImages[session.id]?.messages ?? [];
 		const keepImages = new Set<string>();
-		const activeIds = new Set<string>();
-		const parts: HTMLElement[] = [];
-		const take = (id: string, key: string, build: () => HTMLElement): HTMLElement => {
-			activeIds.add(id);
-			const existing = this.#renderedThread.get(id);
-			if (existing && existing.key === key) return existing.el;
-			const el = build();
-			this.#renderedThread.set(id, { key, el });
-			return el;
-		};
+		const specs: KeyedNodeSpec[] = [];
 		if (session.messages.length > 0) {
 			for (const message of session.messages) {
 				if (
@@ -2321,7 +2337,9 @@ export class SurfaceSessionDrawer {
 					const key = `${session.id}:${attached.clientInputId}`;
 					keepImages.add(key);
 					imgKey = `${key}:${attached.images.length}`;
-					images = this.#sentImageView(key, session.id, attached).el;
+					images = this.#media.sentView(key, session.id, attached, (sid, cid, img, sig) =>
+						this.#store.readSessionImage(sid, cid, img, sig),
+					).el;
 				}
 				const author = this.#person(message.authorUserId);
 				const to =
@@ -2340,107 +2358,35 @@ export class SurfaceSessionDrawer {
 					imgKey,
 					to?.map((who) => `${who.userId}:${who.name}`) ?? null,
 				]);
-				parts.push(take(id, contentKey, () => messageRow(message, author, images, to)));
+				specs.push({ id, key: contentKey, build: () => messageRow(message, author, images, to) });
 			}
 		} else if (session.prompt) {
 			const creator = this.#person(session.createdByUserId);
-			parts.push(
-				take(
-					`prompt:${session.id}`,
-					JSON.stringify([session.prompt, creator?.userId ?? "", creator?.name ?? ""]),
-					() => memberBubble(session.prompt, "", undefined, creator),
-				),
-			);
+			specs.push({
+				id: `prompt:${session.id}`,
+				key: JSON.stringify([session.prompt, creator?.userId ?? "", creator?.name ?? ""]),
+				build: () => memberBubble(session.prompt, "", undefined, creator),
+			});
 		}
-		for (const [key, view] of this.#sentImages)
-			if (!keepImages.has(key)) {
-				view.dispose();
-				this.#sentImages.delete(key);
-			}
 		const sending = new Set<File>();
 		for (const note of notes) {
 			for (const file of note.files ?? []) sending.add(file);
 			const to = note.to?.flatMap((userId) => this.#person(userId) ?? []);
 			const fileKey = (note.files ?? []).map((file) => `${file.name}:${file.size}:${file.lastModified}`);
-			parts.push(
-				take(
-					`note:${note.id}`,
-					JSON.stringify([note.text, to?.map((who) => `${who.userId}:${who.name}`) ?? null, fileKey]),
-					() => memberBubble(note.text, "is-pending", undefined, undefined, this.#localImages(note.files), to),
-				),
-			);
+			specs.push({
+				id: `note:${note.id}`,
+				key: JSON.stringify([note.text, to?.map((who) => `${who.userId}:${who.name}`) ?? null, fileKey]),
+				build: () =>
+					memberBubble(note.text, "is-pending", undefined, undefined, this.#media.localImages(note.files), to),
+			});
 		}
-		for (const [file, url] of this.#localImageUrls)
-			if (!sending.has(file)) {
-				URL.revokeObjectURL(url);
-				this.#localImageUrls.delete(file);
-			}
-		for (const id of [...this.#renderedThread.keys()]) {
-			if (!activeIds.has(id)) this.#renderedThread.delete(id);
-		}
-		const kept = new Set<Element>(parts);
-		for (const child of [...this.#body.children]) {
-			if (!kept.has(child)) child.remove();
-		}
-		for (let i = 0; i < parts.length; i++) {
-			const node = parts[i]!;
-			if (this.#body.children[i] !== node) {
-				this.#body.insertBefore(node, this.#body.children[i] ?? null);
-			}
-		}
+		this.#media.prune(keepImages, sending);
+		this.#threadNodes.reconcile(this.#body, specs);
 	}
 
 	#person(userId: string | null | undefined): SurfaceTeammate | undefined {
 		const name = this.#store.memberName(userId);
 		return userId && name ? { userId, name } : undefined;
-	}
-
-	#sentImageView(
-		key: string,
-		sessionId: string,
-		attached: { readonly clientInputId: string; readonly images: readonly SurfaceImageRef[] },
-	): ReceivedAttachments {
-		const known = this.#sentImages.get(key);
-		if (known) return known;
-		const images = attached.images;
-		const view = new ReceivedAttachments(
-			{
-				id: attached.clientInputId,
-				attachmentCount: images.length,
-				attachments: images.map((image, index) => ({
-					kind: "image" as const,
-					name: images.length > 1 ? t("Image {n}", { n: index + 1 }) : t("Image"),
-					mediaType: image.mediaType,
-					bytes: image.bytes,
-					reference: { sha256: image.sha256, bytes: image.bytes, mediaType: image.mediaType },
-				})),
-			},
-			(_id, index, signal) => {
-				const image = images[index];
-				return image
-					? this.#store.readSessionImage(sessionId, attached.clientInputId, image, signal)
-					: Promise.reject(new Error(t("This image is not available.")));
-			},
-		);
-		view.el.classList.add("surface-message-images");
-		this.#sentImages.set(key, view);
-		return view;
-	}
-
-	#localImages(files: readonly File[] | undefined): HTMLElement | null {
-		if (!files?.length) return null;
-		return h(
-			"div",
-			{ class: "surface-message-images is-sending" },
-			...files.map((file) => {
-				let url = this.#localImageUrls.get(file);
-				if (!url) {
-					url = URL.createObjectURL(file);
-					this.#localImageUrls.set(file, url);
-				}
-				return h("img", { src: url, alt: file.name });
-			}),
-		);
 	}
 
 	#click(event: MouseEvent): void {

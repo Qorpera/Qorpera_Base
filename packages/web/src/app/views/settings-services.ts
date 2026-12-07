@@ -48,13 +48,19 @@ function returnReason(reason: unknown): string {
 	return text ? t(text) : t("Try again.");
 }
 
+const CONNECT_RESET_MS = 15_000;
+
 type ServiceReturn = HostedConnectorReturn & { connector: HostedConnectorId };
 const isServiceReturn = (outcome: HostedConnectorReturn | undefined): outcome is ServiceReturn =>
 	outcome !== undefined && outcome.connector !== "bank" && outcome.signIn.target !== "mailbox";
 
-let pendingReturn: ServiceReturn | undefined;
+const pendingReturns = new Map<string, ServiceReturn>();
 export function noteConnectorReturn(outcome: HostedConnectorReturn | undefined): void {
-	pendingReturn = isServiceReturn(outcome) ? outcome : undefined;
+	if (outcome === undefined) {
+		pendingReturns.clear();
+		return;
+	}
+	if (isServiceReturn(outcome)) pendingReturns.set(outcome.signIn.companyId, outcome);
 }
 
 export class ServicesView {
@@ -66,10 +72,13 @@ export class ServicesView {
 	#drawnAccess: string | undefined;
 	#connections: HostedConnectorConnection[] | undefined;
 	readonly #pendingGrants = new Set<HostedConnectorId>();
+	readonly #tokenDrafts = new Map<HostedConnectorId, string>();
 	#grantSeq = 0;
 	#loading = true;
 	#error: string | undefined;
 	#working: string | undefined;
+	#navigatingConnector: HostedConnectorId | undefined;
+	#connectTimer: ReturnType<typeof setTimeout> | undefined;
 	#tokenFor: HostedConnectorId | undefined;
 	#outcome: { connector: HostedConnectorId; tone: "ok" | "error"; text: string } | undefined;
 	#refreshing: Promise<void> | undefined;
@@ -77,15 +86,36 @@ export class ServicesView {
 	constructor(
 		client: ServicesClient,
 		signal: AbortSignal,
-		options: { navigate?: (url: string) => void; access?: ServicesAccess } = {},
+		options: { navigate?: (url: string) => void; access?: ServicesAccess; profileId?: string } = {},
 	) {
 		this.#client = client;
 		this.#navigate = options.navigate ?? ((url) => location.assign(url));
 		this.#access = options.access ?? FULL_ACCESS;
 		if (signal.aborted) this.#lifetime.abort();
 		else signal.addEventListener("abort", () => this.dispose(), { once: true, signal: this.#lifetime.signal });
-		const outcome = pendingReturn;
-		pendingReturn = undefined;
+		window.addEventListener(
+			"pageshow",
+			(event) => {
+				if (!event.persisted || !this.#navigatingConnector || this.#working !== this.#navigatingConnector) return;
+				clearTimeout(this.#connectTimer);
+				this.#connectTimer = undefined;
+				this.#navigatingConnector = undefined;
+				this.#working = undefined;
+				this.#draw();
+			},
+			{ signal: this.#lifetime.signal },
+		);
+		let outcome: ServiceReturn | undefined;
+		if (options.profileId) {
+			outcome = pendingReturns.get(options.profileId);
+			if (outcome) pendingReturns.delete(options.profileId);
+		} else if (pendingReturns.size === 1) {
+			const entry = pendingReturns.entries().next().value;
+			if (entry) {
+				pendingReturns.delete(entry[0]);
+				outcome = entry[1];
+			}
+		}
 		const label = (connector: string) => HOSTED_CONNECTORS.find((item) => item.id === connector)?.label ?? connector;
 		if (outcome?.connection === "failed") {
 			this.#outcome = {
@@ -149,6 +179,10 @@ export class ServicesView {
 	}
 
 	dispose(): void {
+		clearTimeout(this.#connectTimer);
+		this.#connectTimer = undefined;
+		this.#navigatingConnector = undefined;
+		this.#tokenDrafts.clear();
 		this.#lifetime.abort();
 		this.el.replaceChildren();
 		this.el.remove();
@@ -242,9 +276,26 @@ export class ServicesView {
 				this.#lifetime.signal,
 			);
 			if (this.#lifetime.signal.aborted) return;
+			this.#navigatingConnector = connectorId;
+			clearTimeout(this.#connectTimer);
+			this.#connectTimer = setTimeout(() => {
+				this.#connectTimer = undefined;
+				if (
+					!this.#lifetime.signal.aborted &&
+					this.#navigatingConnector === connectorId &&
+					this.#working === connectorId
+				) {
+					this.#navigatingConnector = undefined;
+					this.#working = undefined;
+					this.#draw();
+				}
+			}, CONNECT_RESET_MS);
 			this.#navigate(url);
 		} catch {
 			if (this.#lifetime.signal.aborted) return;
+			clearTimeout(this.#connectTimer);
+			this.#connectTimer = undefined;
+			this.#navigatingConnector = undefined;
 			this.#working = undefined;
 			this.#outcome = {
 				connector: connectorId,
@@ -257,6 +308,7 @@ export class ServicesView {
 
 	async #saveToken(connectorId: HostedConnectorId, token: string): Promise<void> {
 		if (this.#working || this.#lifetime.signal.aborted) return;
+		this.#tokenDrafts.set(connectorId, token);
 		if (!connectorTokenLooksValid(token)) {
 			this.#outcome = {
 				connector: connectorId,
@@ -277,6 +329,7 @@ export class ServicesView {
 				this.#lifetime.signal,
 			);
 			if (this.#lifetime.signal.aborted) return;
+			this.#tokenDrafts.delete(connectorId);
 			this.#tokenFor = undefined;
 			this.#working = undefined;
 			const label = HOSTED_CONNECTORS.find((item) => item.id === connectorId)?.label ?? connectorId;
@@ -294,7 +347,7 @@ export class ServicesView {
 				tone: "error",
 				text: t("The token could not be saved. Try again."),
 			};
-			this.#draw();
+			this.#draw(`service-token:${connectorId}`);
 		}
 	}
 
@@ -387,6 +440,10 @@ export class ServicesView {
 					spellcheck: "false",
 					placeholder: t("Paste the token"),
 					"aria-label": t("{service} token", { service: connector.label }),
+					value: this.#tokenDrafts.get(connector.id) ?? "",
+					oninput: () => {
+						this.#tokenDrafts.set(connector.id, field.value);
+					},
 				});
 				field.dataset.focusKey = `service-token:${connector.id}`;
 				const save = button(t("Save token"), () => void this.#saveToken(connector.id, field.value), {

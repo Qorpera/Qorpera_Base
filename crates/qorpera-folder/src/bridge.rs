@@ -1,10 +1,3 @@
-//! The node's vsock bridge: takes each machine's connection on the folder port and passes it to the
-//! folder service's Unix socket, after one frame that names the machine: its CID from the node's kernel
-//! (a machine cannot claim another's) and the instance LXD says has that CID now (`lxd.rs`). The service
-//! accepts that frame only first, and only on its own socket, which only this bridge's account may open.
-//!
-//! The bridge reads nothing a machine sends: every byte is passed through as it is.
-
 use crate::frame::{kind, write_frame};
 use crate::lxd::Machines;
 use crate::mux::{Mux, WorkerPool};
@@ -16,13 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const HANDSHAKE_WORKERS: usize = 4;
-
-/// Connections one machine may hold open at once. A guard against a machine (where an agent can be root)
-/// exhausting the node's threads, not a product limit: a folder program opens one feed and at most 16
-/// request connections per mount, and a company machine has at most twelve mounts.
 pub const PER_MACHINE: usize = 512;
-
-/// CIDs 0–2 are the hypervisor, the local loopback and the host itself; no machine has them.
 const FIRST_GUEST_CID: u32 = 3;
 
 struct MachineGuard {
@@ -48,6 +35,9 @@ pub fn run(listen: &str, service: &str, per_machine: usize, lxd_socket: &str) ->
 	let machines = Arc::new(Machines::new(lxd_socket));
 	let open: Arc<Mutex<HashMap<u32, usize>>> = Arc::new(Mutex::new(HashMap::new()));
 	loop {
+		if mux.is_stopped() {
+			return Err(io::Error::new(io::ErrorKind::BrokenPipe, "bridge mux stopped"));
+		}
 		let (stream, cid) = match listener.accept() {
 			Ok(accepted) => accepted,
 			Err(e) => {
@@ -92,7 +82,6 @@ fn release(open: &Mutex<HashMap<u32, usize>>, cid: u32) {
 	}
 }
 
-/// Names the machine, then passes its connection through to the service until either side closes.
 fn handshake_and_attach(
 	machine: Stream,
 	cid: u32,

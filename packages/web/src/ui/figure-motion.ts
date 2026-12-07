@@ -41,12 +41,9 @@ import {
 } from "./figure-work.ts";
 
 export type { Ask, Moment };
-/** The studio's activities, and "AtComputer": the agent uses its desktop computer (20260930742000). */
 export type Activity = MotionActivity | "AtComputer";
-/** The studio's own activity a state stands on: using its computer stands as Idle has settled. */
 const studio = (activity: Activity): MotionActivity => (activity === "AtComputer" ? "Idle" : activity);
 
-/** Where a figure's eye is drawn on its artwork, in the 100-unit frame (motion-model.js `faces`). */
 export interface EyeGeometry {
 	x: number;
 	y: number;
@@ -56,21 +53,15 @@ export interface EyeGeometry {
 }
 export interface FigureArtwork {
 	faces: Record<string, EyeGeometry[]>;
-	/** Resolves once the plate can be drawn (its light field runs in a worker where it can). */
 	prepare(id: string, image: HTMLImageElement): Promise<void> | void;
 	drawable(id: string, color: string): CanvasImageSource;
-	/** The approved shade of `color` on a dark surface. */
 	colorOnDark(id: string, color: string): string;
 }
 export interface MotionOptions {
 	activity?: Activity;
 	still?: boolean;
-	/** A local identity keeps the opening blink from restarting on view refresh. */
 	identity?: string;
-	/** What waits on the member, if anything does: a question to answer ("question") or anything else ("bang").
-	 * A figure that needs them (`Waiting`) becomes that symbol; one that works comes back as it between spells. */
 	ask?: Ask;
-	/** Left alone, the figure still blinks, looks around and moves now and then (the rail's figures). */
 	alive?: boolean;
 	gaze?: Gaze;
 }
@@ -80,19 +71,13 @@ export interface Gaze {
 }
 export interface FigureMotion {
 	dispose(): void;
-	/** A short act over whatever the figure is doing: a cheer when its work is done. */
 	play(kind: Moment): void;
 }
 
-/** The studio's motion sampler (the symbolic states' poses and each state's time), once its chunk has arrived.
- * A figure is `ready` only after it has, so everything that paints can rely on it. */
 let motion: typeof MotionData | undefined;
 let motionLoading: Promise<typeof MotionData> | undefined;
 let motionFailed = false;
 
-/** Fetch the sampler (its own chunk, about 140 KB before compression) once, on the first figure. A browser keeps
- * a module it failed to load for the page's life without fetching it again, so a failed load stays failed here
- * too: every figure keeps its still artwork until the page is reloaded. */
 export function loadFigureMotion(): Promise<typeof MotionData> {
 	motionLoading ??= import("./figure-motion-data.ts").then(
 		(loaded) => {
@@ -160,13 +145,10 @@ function clearCanvasPool(pool: Map<number, HTMLCanvasElement>): void {
 	for (const canvas of pool.values()) canvas.width = canvas.height = 0;
 	pool.clear();
 }
-/** One clock per agent and activity, shared by every view of that agent. */
 interface Clock {
 	elapsed: number;
 	users: number;
-	/** Which of its acts come when (figure-acts.ts): one agent's views agree, two agents differ. */
 	seed: number;
-	/** An idle figure's life: what it does now, and what it does next and when (on performance.now()'s clock). */
 	life?: IdleLife;
 	idle?: { kind: Moment; t: number };
 	next?: { at: number; kind: Moment };
@@ -177,7 +159,6 @@ const byHost = new Map<Element, LiveMotion>();
 let frame = 0;
 let last = 0;
 let due = 0;
-/** The timer for the next idle figure's move, while nothing else moves. */
 let wake = 0;
 let media: MediaQueryList | undefined;
 let visibility: IntersectionObserver | undefined;
@@ -191,39 +172,28 @@ interface LiveMotion {
 	artwork: FigureArtwork;
 	id: string;
 	color: string;
-	/** The colour on screen: `color`, or its dark-surface shade on the dark theme. */
 	shown: string;
 	activity: Activity;
 	still: boolean;
 	clock: Clock;
 	visible: boolean;
-	/** The visibility observer has reported on it: until then nobody knows whether it is in view. */
 	observed: boolean;
+	sized: boolean;
 	ready: boolean;
 	painted: string;
 	side: number;
-	/** This figure's eye boxes by level (figure-levels boxCanvas). */
 	boxes: Map<number, HTMLCanvasElement>;
 	ask?: Ask;
 	alive: boolean;
-	/** A one-play act, `t` seconds in; `cued` is how far its effects have gone off, `asked` when it was asked for
-	 * (performance.now()): one that could not start in time, on a figure out of view, is dropped. */
 	moment?: { kind: Moment; t: number; cued: number; asked: number };
-	/** How far the activity's own effects have gone off, in its clock's seconds. */
 	cued: number;
-	/** The transform on the canvas, so an unchanged pose writes nothing. */
 	posed: string;
 	work?: WorkFrame;
 	gaze?: Gaze;
-	air?: { behind: HTMLCanvasElement; front: HTMLCanvasElement; drawn: boolean };
-	/** Where the effects go (made with the first one). */
+	air?: { behind: HTMLCanvasElement; front: HTMLCanvasElement; behindDrawn: boolean; frontDrawn: boolean };
 	effects?: HTMLElement;
 }
 
-/* On the dark theme a figure takes its dark-surface shade from the approved
- * visual system: charcoal, the palette's ink and the company logos' ink,
- * turns light as text does. Only the painting changes, never the stored
- * colour. */
 function shownColor(entry: LiveMotion): string {
 	return document.documentElement.dataset.theme === "dark"
 		? entry.artwork.colorOnDark(entry.id, entry.color)
@@ -249,6 +219,48 @@ function capsule(
 	ctx.roundRect(-width / 2, -height / 2, width, height, Math.min(width, height) / 2);
 	ctx.fill();
 	ctx.restore();
+}
+
+export function paintBodySurface(
+	target: HTMLCanvasElement,
+	source: CanvasImageSource,
+	plate: CanvasImageSource,
+	eyes: readonly EyeGeometry[],
+	options?: { readonly willReadFrequently?: boolean },
+): CanvasRenderingContext2D | null {
+	target.width = target.height = 512;
+	const ctx = options?.willReadFrequently
+		? target.getContext("2d", { willReadFrequently: true })
+		: target.getContext("2d");
+	if (!ctx) {
+		target.width = target.height = 0;
+		return null;
+	}
+	ctx.drawImage(source, 0, 0, 512, 512);
+	const patch = document.createElement("canvas");
+	patch.width = patch.height = 512;
+	const pc = patch.getContext("2d");
+	if (!pc) {
+		patch.width = patch.height = 0;
+		target.width = target.height = 0;
+		return null;
+	}
+	pc.scale(5.12, 5.12);
+	pc.fillStyle = "#fff";
+	pc.filter = "blur(1.5px)";
+	for (const eye of eyes) capsule(pc, eye.x, eye.y, eye.width + 3.2, eye.height + 3.2, eye.rotation);
+	pc.setTransform(1, 0, 0, 1, 0, 0);
+	pc.filter = "none";
+	pc.globalCompositeOperation = "source-in";
+	pc.drawImage(plate, 0, 0, 512, 512);
+	pc.globalCompositeOperation = "destination-in";
+	pc.drawImage(source, 0, 0, 512, 512);
+	// WHY: source-atop clips the patched eye face-plate to the body's alpha so blurred edges cannot bleed outside the silhouette.
+	ctx.globalCompositeOperation = "source-atop";
+	ctx.drawImage(patch, 0, 0);
+	ctx.globalCompositeOperation = "source-over";
+	patch.width = patch.height = 0;
+	return ctx;
 }
 
 async function prepare(entry: LiveMotion): Promise<void> {
@@ -279,31 +291,10 @@ async function prepare(entry: LiveMotion): Promise<void> {
 	entry.shown = color;
 	const key = id + color;
 	if (!surfaces.has(key)) {
-		const source = artwork.drawable(id, color),
-			plate = artwork.drawable(`${id}-face`, color);
+		const source = artwork.drawable(id, color);
+		const plate = artwork.drawable(`${id}-face`, color);
 		const body = document.createElement("canvas");
-		body.width = body.height = 512;
-		const ctx = body.getContext("2d")!;
-		ctx.drawImage(source, 0, 0, 512, 512);
-		const patch = document.createElement("canvas");
-		patch.width = patch.height = 512;
-		const pc = patch.getContext("2d")!;
-		pc.scale(5.12, 5.12);
-		pc.fillStyle = "#fff";
-		pc.filter = "blur(1.5px)";
-		for (const eye of artwork.faces[id] ?? [])
-			capsule(pc, eye.x, eye.y, eye.width + 3.2, eye.height + 3.2, eye.rotation);
-		pc.setTransform(1, 0, 0, 1, 0, 0);
-		pc.filter = "none";
-		pc.globalCompositeOperation = "source-in";
-		pc.drawImage(plate, 0, 0, 512, 512);
-		pc.globalCompositeOperation = "destination-in";
-		pc.drawImage(source, 0, 0, 512, 512);
-		ctx.globalCompositeOperation = "source-atop";
-		ctx.drawImage(patch, 0, 0);
-		ctx.globalCompositeOperation = "source-over";
-		patch.width = patch.height = 0;
-		storeSurface(key, body);
+		if (paintBodySurface(body, source, plate, artwork.faces[id] ?? [])) storeSurface(key, body);
 	}
 }
 
@@ -340,8 +331,6 @@ function strokes(ctx: CanvasRenderingContext2D, paths: MotionPose["strokes"], fr
 	}
 }
 
-/** One drawn eye against the figure's own: a pill, or (from `smile` 0.5 up) an arch that rises into a smile.
- * `spacing` and `height` are the pair's, the units of the pose's place. */
 function drawnEye(
 	ctx: CanvasRenderingContext2D,
 	eye: EyeGeometry,
@@ -359,7 +348,6 @@ function drawnEye(
 		capsule(ctx, x, y, width, Math.max(0.2, tall * (1 - 1.7 * pose.smile)), rotation);
 		return;
 	}
-	// The shut eye (a flat pill as wide as the eye) bends up into an arch a little wider.
 	const rise = (pose.smile - 0.5) * 2;
 	const stroke = tall * 0.15 + (eye.width * 0.62 - tall * 0.15) * rise;
 	const reach = (width - stroke) / 2 + (spacing * 0.31 - (width - stroke) / 2) * rise;
@@ -376,7 +364,6 @@ function drawnEye(
 	ctx.restore();
 }
 
-/** The box drawn eyes cover, [left, top, right, bottom] in frame units, or undefined when none shows. */
 function drawnEyesBox(
 	eyes: EyeGeometry[],
 	poses: EyePose[],
@@ -389,7 +376,6 @@ function drawnEyesBox(
 		if (!pose || pose.alpha <= 0) return;
 		const x = eye.x + pose.x * spacing,
 			y = eye.y + pose.y * height;
-		// Whichever is larger: the pill, or the smile's arch with its stroke.
 		const reach =
 			Math.max(eye.width * pose.width, eye.height * pose.height, pose.smile > 0.5 ? spacing * 0.62 + eye.width : 0) /
 				2 +
@@ -415,15 +401,11 @@ const signature = (poses: EyePose[]) =>
 		)
 		.join("|");
 
-/* ---- acting: the body, the eyes, the symbol and the air around the figure (figure-acts.ts) ---- */
-
 const round = (value: number, places = 2) => Number(value.toFixed(places));
-/** The longest stretch of an activity's clock whose effects a figure still shows: past it, it missed them. */
 const EFFECTS_GAP = 0.5;
-// WHY: Jonas, 13 Nov 2026, found the asks "slightly too fast"; the working loop keeps the pace he approved on 15 Nov.
+// WHY: Ask cues run at 0.85x speed while the working loop keeps 1x timing.
 const PACE = 0.85;
 
-/** What the figure does this frame, and the effects that go off on the way. `elapsed` is the activity's clock. */
 function acting(entry: LiveMotion, elapsed: number, reduced: boolean): Act {
 	const act = ownAct(entry, elapsed, reduced);
 	const gaze = entry.gaze;
@@ -437,11 +419,8 @@ function ownAct(entry: LiveMotion, elapsed: number, reduced: boolean): Act {
 	const { clock, activity } = entry;
 	entry.work = undefined;
 	if (reduced) {
-		// Using its computer still: what waits on the member shows as its symbol, as for a working figure.
 		if (activity === "AtComputer")
 			return entry.ask ? askingStill(entry.ask) : atComputer(entry, atComputerFrame(0, clock.seed, true));
-		// What waits on the member shows at rest whatever the figure is busy with: the symbol alone, as the badge
-		// that stood beside a working or a writing figure did.
 		if (activity === "Waiting") return askingStill(entry.ask ?? "bang");
 		if (entry.ask && (activity === "Working" || activity === "Thinking")) return askingStill(entry.ask);
 		if (activity === "Working") return workingStill();
@@ -449,8 +428,6 @@ function ownAct(entry: LiveMotion, elapsed: number, reduced: boolean): Act {
 	}
 	const effects: Effect[] = [];
 	let act: Act = { body: REST };
-	// The effects since this figure last showed them. A figure that was out of view while another view of the
-	// agent kept the clock going, or a frame that came late, has a gap: nothing in it goes off now.
 	const since = elapsed - entry.cued > EFFECTS_GAP || elapsed < entry.cued ? elapsed : entry.cued;
 	if (activity === "Waiting") {
 		act = asking(elapsed * PACE, entry.ask ?? "bang", clock.seed);
@@ -464,14 +441,10 @@ function ownAct(entry: LiveMotion, elapsed: number, reduced: boolean): Act {
 		}
 		for (const cue of workingCues(since, elapsed, entry.ask, spell, PACE)) effects.push(cue.effect);
 	} else if (activity === "Thinking" && entry.ask) {
-		// The dots write on; every few seconds they become what waits on the member, at the pace of one that asks.
 		act = writingAsk(elapsed * PACE, entry.ask);
 		for (const cue of writingAskCues(since * PACE, elapsed * PACE)) effects.push(cue.effect);
 	} else if (activity === "AtComputer") {
-		// At its computer; with something waiting on the member it becomes that symbol now and then, as a writing
-		// figure does, so the ask is never out of sight for long.
 		const asked = entry.ask ? writingAsk(elapsed, entry.ask) : undefined;
-		// The ask's own act whenever it shows anything: the symbol (also held at rest) or the hops into and out of it.
 		act =
 			asked && (asked.symbol || asked.body !== REST)
 				? asked
@@ -479,12 +452,10 @@ function ownAct(entry: LiveMotion, elapsed: number, reduced: boolean): Act {
 		if (entry.ask) for (const cue of writingAskCues(since, elapsed)) effects.push(cue.effect);
 	} else if (activity === "Idle") act.eyes = idleOpening(elapsed);
 	else if (activity === "Done") {
-		// The studio's flourish, with the short cheer's jump under it.
 		act.body = moment("hooray", elapsed - 0.12).body;
 		for (const cue of momentCues("hooray", since - 0.12, elapsed - 0.12)) effects.push(cue.effect);
 	}
 	entry.cued = elapsed;
-	// An idle figure's own moves: the eyes' on every figure, the body's on figures large enough to show them.
 	const idle = clock.idle;
 	if (idle && entry.alive) {
 		const moved = moment(idle.kind, idle.t);
@@ -495,7 +466,6 @@ function ownAct(entry: LiveMotion, elapsed: number, reduced: boolean): Act {
 	if (playing) {
 		const played = moment(playing.kind, playing.t);
 		act.body = both(act.body, played.body);
-		// A cheer's smile is for a figure that has its eyes: the dots and the symbols have none.
 		if (played.eyes && act.eyes) act.eyes = played.eyes;
 		for (const cue of momentCues(playing.kind, playing.cued, playing.t)) effects.push(cue.effect);
 		playing.cued = playing.t;
@@ -504,8 +474,6 @@ function ownAct(entry: LiveMotion, elapsed: number, reduced: boolean): Act {
 	return act;
 }
 
-/** Using its computer (20260930742000; ui/at-computer-motion.ts): the eyes dart, kept inside the figure (as far toward
- * an edge as its eyes have room: a heart's sit near its right), and now and then a small lean toward the screen. */
 function atComputer(entry: LiveMotion, desk: AtComputerFrame): Act {
 	const [left, right] = entry.artwork.faces[entry.id] ?? [];
 	const spacing = left && right ? right.x - left.x : 1;
@@ -529,7 +497,6 @@ function atComputer(entry: LiveMotion, desk: AtComputerFrame): Act {
 	};
 }
 
-/** Puts the body's pose on the canvas, writing only what changed. */
 function place(entry: LiveMotion, act: Act): void {
 	const { body } = act;
 	const still = body.x === 0 && body.y === 0 && body.turn === 0 && body.scaleX === 1 && body.scaleY === 1;
@@ -543,7 +510,6 @@ function place(entry: LiveMotion, act: Act): void {
 	air(entry, act.body);
 }
 
-/** The effects' layer over the figure, made when first needed. */
 function effectsLayer(entry: LiveMotion): HTMLElement {
 	let layer = entry.effects;
 	if (!layer) {
@@ -570,11 +536,18 @@ const AIR_SPAN = 100 + 2 * AIR_MARGIN;
 const overPool = new Map<number, HTMLCanvasElement>();
 function air(entry: LiveMotion, body: Act["body"]): void {
 	const work = entry.work;
-	if (!work) {
-		if (entry.air?.drawn) {
-			for (const canvas of [entry.air.behind, entry.air.front])
-				canvas.getContext("2d")!.clearRect(0, 0, canvas.width, canvas.height);
-			entry.air.drawn = false;
+	const hasBehind = Boolean(work && work.behind.length > 0);
+	const hasFront = Boolean(work && (work.front.length > 0 || work.over.length > 0));
+	if (!hasBehind && !hasFront) {
+		if (entry.air) {
+			if (entry.air.behindDrawn) {
+				entry.air.behind.getContext("2d")!.clearRect(0, 0, entry.air.behind.width, entry.air.behind.height);
+				entry.air.behindDrawn = false;
+			}
+			if (entry.air.frontDrawn) {
+				entry.air.front.getContext("2d")!.clearRect(0, 0, entry.air.front.width, entry.air.front.height);
+				entry.air.frontDrawn = false;
+			}
 		}
 		return;
 	}
@@ -584,12 +557,16 @@ function air(entry: LiveMotion, body: Act["body"]): void {
 		entry.host.append(canvas);
 		return canvas;
 	};
-	entry.air ??= { behind: made("figure-air is-behind"), front: made("figure-air"), drawn: false };
+	entry.air ??= {
+		behind: made("figure-air is-behind"),
+		front: made("figure-air"),
+		behindDrawn: false,
+		frontDrawn: false,
+	};
 	const side = Math.max(1, Math.round(((entry.side * AIR_SPAN) / 100) * Math.min(window.devicePixelRatio || 1, 2)));
-	const k = side / AIR_SPAN,
-		margin = AIR_MARGIN * k;
-	const surface = touchSurface(entry.id + entry.shown);
-	const layered = (canvas: HTMLCanvasElement) => {
+	const k = side / AIR_SPAN;
+	const margin = AIR_MARGIN * k;
+	const prepareLayer = (canvas: HTMLCanvasElement) => {
 		if (canvas.width !== side) canvas.width = canvas.height = side;
 		const ctx = canvas.getContext("2d")!;
 		ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -597,30 +574,40 @@ function air(entry: LiveMotion, body: Act["body"]): void {
 		ctx.setTransform(k, 0, 0, k, margin, margin);
 		return ctx;
 	};
-	paintLayers(layered(entry.air.behind), work.behind, k);
-	const front = layered(entry.air.front);
-	if (work.over.length && surface) {
-		const overCanvas = pooledCanvas(overPool, side);
-		const oc = overCanvas.getContext("2d")!;
-		oc.setTransform(1, 0, 0, 1, 0, 0);
-		oc.globalCompositeOperation = "source-over";
-		oc.clearRect(0, 0, side, side);
-		oc.setTransform(k, 0, 0, k, margin, margin);
-		paintLayers(oc, work.over, k);
-		oc.globalCompositeOperation = "destination-in";
-		applyBody(oc, body);
-		oc.drawImage(surface, 0, 0, 100, 100);
-		oc.globalCompositeOperation = "source-over";
-		front.setTransform(1, 0, 0, 1, 0, 0);
-		front.drawImage(overCanvas, 0, 0);
-		front.setTransform(k, 0, 0, k, margin, margin);
+	if (hasBehind) {
+		paintLayers(prepareLayer(entry.air.behind), work!.behind, k);
+		entry.air.behindDrawn = true;
+	} else if (entry.air.behindDrawn) {
+		entry.air.behind.getContext("2d")!.clearRect(0, 0, entry.air.behind.width, entry.air.behind.height);
+		entry.air.behindDrawn = false;
 	}
-	paintLayers(front, work.front, k);
-	entry.air.drawn = true;
+	if (hasFront) {
+		const surface = work!.over.length ? touchSurface(entry.id + entry.shown) : undefined;
+		const front = prepareLayer(entry.air.front);
+		if (work!.over.length && surface) {
+			const overCanvas = pooledCanvas(overPool, side);
+			const oc = overCanvas.getContext("2d")!;
+			oc.setTransform(1, 0, 0, 1, 0, 0);
+			oc.globalCompositeOperation = "source-over";
+			oc.clearRect(0, 0, side, side);
+			oc.setTransform(k, 0, 0, k, margin, margin);
+			paintLayers(oc, work!.over, k);
+			oc.globalCompositeOperation = "destination-in";
+			applyBody(oc, body);
+			oc.drawImage(surface, 0, 0, 100, 100);
+			oc.globalCompositeOperation = "source-over";
+			front.setTransform(1, 0, 0, 1, 0, 0);
+			front.drawImage(overCanvas, 0, 0);
+			front.setTransform(k, 0, 0, k, margin, margin);
+		}
+		if (work!.front.length) paintLayers(front, work!.front, k);
+		entry.air.frontDrawn = true;
+	} else if (entry.air.frontDrawn) {
+		entry.air.front.getContext("2d")!.clearRect(0, 0, entry.air.front.width, entry.air.front.height);
+		entry.air.frontDrawn = false;
+	}
 }
 
-/** The symbol a figure has become, in the figure's colour, on the 100-unit frame: a "?" or a "!" standing on
- * the figure's ground. */
 function drawSymbol(ctx: CanvasRenderingContext2D, symbol: Ask, color: string): void {
 	ctx.save();
 	ctx.fillStyle = ctx.strokeStyle = color;
@@ -645,19 +632,12 @@ function drawSymbol(ctx: CanvasRenderingContext2D, symbol: Ask, color: string): 
 	ctx.restore();
 }
 
-/* The effects: a few small shapes that fly and fade (styles/app.css `.figure-bit`), each gone when its
- * animation ends. A cheer's stars take the vivid colours above; the stars of a change into a symbol are in the
- * figure's own colour. */
-/** The stars' colours: the vivid ones of the agents' own colour row (avatar-appearance.js: Gold, Pink, Sky,
- * Green, Purple, Orange), so they stand out on the rail and on a figure of any colour (Jonas, 13 Nov 2026: "more
- * vibrant"; the studio's Done accents were pastels). */
 const ACCENTS = ["#fcb51b", "#fa59ac", "#3faff3", "#0fbd59", "#a145f7", "#f96e2d"];
 const EASE_OUT = "cubic-bezier(0.2, 0.7, 0.2, 1)";
 const CENTRED = "translate(-50%, -50%)";
 
 function burst(entry: LiveMotion, effect: Effect): void {
 	const side = entry.side / 1.12;
-	// Too small to read, or nowhere to play.
 	if (!entry.visible || side < 30 || typeof entry.host.animate !== "function") return;
 	const layer = effectsLayer(entry);
 	const fly = (
@@ -679,8 +659,6 @@ function burst(entry: LiveMotion, effect: Effect): void {
 		const animation = bit.animate(frames, { fill: "both", easing: EASE_OUT, ...timing });
 		animation.onfinish = animation.oncancel = () => bit.remove();
 	};
-	/** A star that flies out from the figure's middle by (`x`, `y`), turning, and is gone at the end; a slow one
-	 * hangs a moment and sinks a little. */
 	const star = (x: number, y: number, size: number, duration: number, delay: number, sink: number, color: string) =>
 		fly(
 			"figure-sparkle",
@@ -699,7 +677,6 @@ function burst(entry: LiveMotion, effect: Effect): void {
 			color,
 		);
 	if (effect === "dust") {
-		// Two puffs pushed out along the ground, clear of the body.
 		const puff = Math.max(4, side * 0.11);
 		for (const way of [-1, 1])
 			fly(
@@ -713,7 +690,6 @@ function burst(entry: LiveMotion, effect: Effect): void {
 				{ duration: 460 },
 			);
 	} else if (effect === "pop") {
-		// The figure has become a symbol: five small stars in its own colour, out to all sides.
 		for (let index = 0; index < 5; index++) {
 			const angle = ((index * 72 - 20) * Math.PI) / 180;
 			const reach = side * (0.56 + 0.1 * (index % 2));
@@ -728,7 +704,6 @@ function burst(entry: LiveMotion, effect: Effect): void {
 			);
 		}
 	} else if (effect === "sparkles") {
-		// A burst over the head and shoulders.
 		for (let index = 0; index < 7; index++) {
 			const angle = ((-120 + index * 40 + (index % 2 ? 9 : -7)) * Math.PI) / 180;
 			const reach = side * (0.6 + 0.14 * (index % 2));
@@ -743,7 +718,6 @@ function burst(entry: LiveMotion, effect: Effect): void {
 			);
 		}
 	} else if (effect === "shower") {
-		// The twirl's: a full ring, wider, larger and slower, that hangs and sinks.
 		for (let index = 0; index < 10; index++) {
 			const angle = ((index * 36 + 14) * Math.PI) / 180;
 			const reach = side * (0.72 + 0.16 * (index % 3 === 0 ? 1 : 0));
@@ -758,7 +732,6 @@ function burst(entry: LiveMotion, effect: Effect): void {
 			);
 		}
 	} else {
-		// A twinkle: one star that pops beside the figure, turns on the spot and goes.
 		const way = Math.random() < 0.5 ? -1 : 1;
 		const size = Math.max(8, side * 0.24);
 		fly(
@@ -777,8 +750,6 @@ function burst(entry: LiveMotion, effect: Effect): void {
 	}
 }
 
-/** The symbolic states draw themselves from the studio's pose, which changes every frame; the others change
- * only when their drawn eyes do. */
 const SYMBOLIC: readonly MotionActivity[] = ["Blocked", "Thinking", "Done"];
 
 function stillPose(activity: MotionActivity): MotionPose {
@@ -854,22 +825,18 @@ function stillPose(activity: MotionActivity): MotionPose {
 	};
 }
 
-// The studio's 100-unit compositor. Bodies keep their original shading and silhouette; every eye is drawn.
 function paint(entry: LiveMotion): void {
 	const { canvas, artwork } = entry;
 	const activity = studio(entry.activity);
 	const reduced = Boolean(media?.matches) || entry.still;
 	const loaded = motion;
 	const duration = loaded ? loaded.timelines[activity].end - loaded.timelines[activity].start : 0;
-	// Using its computer: its own frame (the light, the eyes, the lean) over Idle's settled stand.
 	const desk =
 		entry.activity === "AtComputer" ? atComputerFrame(entry.clock.elapsed, entry.clock.seed, reduced) : undefined;
-	// A member who wants no motion sees each state's still: its end, or (working, which has none) one second in.
 	const elapsed = desk || reduced ? (activity === "Working" ? 1 : duration) : entry.clock.elapsed;
 	const sample = loaded
 		? Math.min(Math.round(duration * 60) - 1, Math.floor(loaded.localTime(activity, elapsed) * 60 + 1e-6))
 		: 0;
-	// Using its computer acts on its own clock (its frame, and the ask's turns), over Idle's settled stand.
 	const act = acting(entry, desk && !reduced ? entry.clock.elapsed : elapsed, reduced);
 	place(entry, act);
 	const p = loaded ? loaded.pose(activity, elapsed, { reduced }) : stillPose(activity);
@@ -893,7 +860,6 @@ function paint(entry: LiveMotion): void {
 	ctx.clearRect(0, 0, side, side);
 	ctx.scale(side / 100, side / 100);
 	strokes(ctx, p.strokes, false, entry.side);
-	// A figure that has become a symbol is drawn as the symbol, in its own colour.
 	if (symbol) drawSymbol(ctx, symbol, entry.shown);
 	else if (p.body > 0.001) {
 		const bucket = bucketOf(side),
@@ -902,19 +868,11 @@ function paint(entry: LiveMotion): void {
 		const scale = Math.min(512, bucket);
 		const spacing = eyes[1]!.x - eyes[0]!.x,
 			height = (eyes[0]!.height + eyes[1]!.height) / 2;
-		// The eyes are drawn at 512, halved to the body's level, then cut to the body there: the same
-		// silhouette (its level is cached) on a quarter or less of the pixels. All of it happens on canvases
-		// the size of the box the eyes cover, a fraction of the layer: in Safari, a full 512px layer per
-		// moving figure per frame was most of the page's main-thread time, and visible as dropped frames.
-		// `layer` is that box's canvas at the body's level, `at` where its corner sits on the figure (in
-		// 512px units), and `size` its extent there.
 		let layer: HTMLCanvasElement | undefined,
 			at: [number, number] = [0, 0],
 			size: [number, number] = [scale, scale];
 		const box = drawnEyesBox(eyes, drawn, spacing, height);
 		if (box) {
-			// Aligned to two pixels at the body's level, so the box's halvings and the final resampling
-			// fall on the same pixel grid as the whole layer's would.
 			const region = alignRegion(box.map((value) => value * 5.12) as Region, Math.max(1, scale / 2));
 			at = [region[0], region[1]];
 			let width = region[2] - region[0],
@@ -934,7 +892,6 @@ function paint(entry: LiveMotion): void {
 				level512 /= 2;
 				const next = boxCanvas(entry.boxes, level512, width / 2, tall / 2);
 				const nc = next.getContext("2d")!;
-				// At exactly 2:1 plain bilinear sampling is the 2x2 average (figure-levels.ts).
 				nc.imageSmoothingQuality = "low";
 				nc.drawImage(current, 0, 0, width, tall, 0, 0, width / 2, tall / 2);
 				width /= 2;
@@ -949,8 +906,7 @@ function paint(entry: LiveMotion): void {
 		if (layer) {
 			const lc = layer.getContext("2d")!;
 			lc.save();
-			// In layer pixels: at 512 nothing is halved, and the layer is the canvas the eyes were drawn on, still
-			// under their 5.12x (and box) transform.
+			// WHY: At 512px no halving occurs, so the eye canvas still carries the 5.12x box transform before clipping.
 			lc.setTransform(1, 0, 0, 1, 0, 0);
 			lc.beginPath();
 			lc.rect(0, 0, size[0], size[1]);
@@ -964,8 +920,6 @@ function paint(entry: LiveMotion): void {
 		ctx.rotate((p.turn * Math.PI) / 180);
 		ctx.scale(p.scaleX * p.body, p.scaleY * p.body);
 		ctx.translate(-50, -50);
-		// No feather: the edge comes from the artwork's own (tightened)
-		// coverage, smoothed by the halving (Jonas, 20 Oct).
 		ctx.drawImage(bodyLevel, 0, 0, 100, 100);
 		ctx.globalAlpha = p.eyes;
 		if (layer)
@@ -982,7 +936,6 @@ function paint(entry: LiveMotion): void {
 			);
 		ctx.restore();
 	}
-	// The screen lights the figure, not the symbol it has become for a moment.
 	if (desk && !symbol) deskLight(ctx, canvas, desk, side);
 	ctx.fillStyle = entry.shown;
 	if (p.stemWidth > 0.001) {
@@ -1005,12 +958,10 @@ function paint(entry: LiveMotion): void {
 		ctx.arc(50, p.alertDotY, p.alertDotR, 0, Math.PI * 2);
 		ctx.fill();
 	}
-	// The writing dots hop in turn; a member who wants no motion keeps the studio's still.
 	const dots =
 		activity === "Thinking" && !reduced
 			? hoppingDots(p.dots, elapsed)
 			: p.dots.map((dot) => ({ ...dot, scaleX: 1, scaleY: 1 }));
-	// A writing figure that has become its ask for a moment shows the symbol, not its dots.
 	for (const dot of dots)
 		if (dot.r > 0 && !symbol) {
 			ctx.globalAlpha = dot.alpha;
@@ -1021,13 +972,10 @@ function paint(entry: LiveMotion): void {
 	ctx.globalAlpha = 1;
 	strokes(ctx, p.strokes, true, entry.side);
 	ctx.setTransform(1, 0, 0, 1, 0, 0);
-	// Only on the first paint: rewriting an unchanged attribute every frame still costs a style check.
 	if (canvas.hidden) canvas.hidden = false;
 	if (!entry.fallback.hidden) entry.fallback.hidden = true;
 }
 
-/** The screen's light (20260930742000): a glow from below and in front, laid over the figure as light (screen blend,
- * on the figure only), and a soft pool of it under the figure. */
 const lightPool = new Map<number, HTMLCanvasElement>();
 function deskLight(
 	ctx: CanvasRenderingContext2D,
@@ -1044,7 +992,6 @@ function deskLight(
 	lc.globalCompositeOperation = "source-over";
 	lc.clearRect(0, 0, side, side);
 	lc.setTransform(side / 100, 0, 0, side / 100, 0, 0);
-	// From below and in front: the lower face takes the light, the top keeps its own colour.
 	const glow = lc.createRadialGradient(50, 118, 4, 50, 118, 72);
 	glow.addColorStop(0, `rgba(${r},${g},${b},${1 * s})`);
 	glow.addColorStop(0.55, `rgba(${r},${g},${b},${0.85 * s})`);
@@ -1058,7 +1005,6 @@ function deskLight(
 	ctx.setTransform(1, 0, 0, 1, 0, 0);
 	ctx.globalCompositeOperation = "screen";
 	ctx.drawImage(lightCanvas, 0, 0);
-	// The pool of light the screen throws under the figure, behind it.
 	ctx.globalCompositeOperation = "destination-over";
 	ctx.setTransform(side / 100, 0, 0, side / 100, 0, 0);
 	ctx.translate(50, 97);
@@ -1073,7 +1019,6 @@ function deskLight(
 	ctx.restore();
 }
 
-/** Repaint a ready figure whose shown colour the theme has changed. */
 function recolor(entry: LiveMotion): void {
 	if (!entry.ready || shownColor(entry) === entry.shown) return;
 	entry.ready = false;
@@ -1097,10 +1042,8 @@ function moving(entry: LiveMotion, now = performance.now()): boolean {
 	if (activity === "Working" || activity === "Thinking" || activity === "Waiting" || activity === "AtComputer")
 		return true;
 	const { timelines } = motion;
-	// Idle plays its drawn opening; Blocked and Done play the studio's time.
 	if (clock.elapsed < (activity === "Idle" ? IDLE_OPENING : timelines[activity].end - timelines[activity].start))
 		return true;
-	// An idle figure in the middle of a move of its own, or due one.
 	return Boolean(clock.life && (clock.idle || (clock.next && now >= clock.next.at)));
 }
 function schedule(): void {
@@ -1115,7 +1058,6 @@ function schedule(): void {
 	}
 	rest();
 }
-/** Nothing moves: wake for the next idle figure's move. */
 function rest(): void {
 	window.clearTimeout(wake);
 	wake = 0;
@@ -1140,7 +1082,6 @@ function rest(): void {
 		Math.max(0, soonest - performance.now()) + 8,
 	);
 }
-/** A clock's next second: its time, and an idle figure's life on it. */
 function advance(clock: Clock, activity: Activity, passed: number, now: number): void {
 	clock.elapsed += passed;
 	if (!clock.life || activity !== "Idle") return;
@@ -1153,7 +1094,6 @@ function advance(clock: Clock, activity: Activity, passed: number, now: number):
 		clock.next = { at: now + drawn.wait * 1000, kind: drawn.kind };
 	} else if (clock.next && now >= clock.next.at) clock.idle = { kind: clock.next.kind, t: 0 };
 }
-/** How long a one-play act waits for its figure to come on screen before it is dropped, in milliseconds. */
 const MOMENT_WAITS = 2000;
 const FIGURE_FRAME_MS = 1000 / 60;
 const FIGURE_FRAME_SLACK_MS = 2;
@@ -1166,17 +1106,14 @@ function tick(now: number): void {
 	}
 	due += (Math.floor((now + FIGURE_FRAME_SLACK_MS - due) / FIGURE_FRAME_MS) + 1) * FIGURE_FRAME_MS;
 	due = Math.min(due, now + FIGURE_FRAME_MS);
-	const elapsed = (now - last) / 1000;
+	const elapsed = Math.max(0, (now - last) / 1000);
 	last = now;
 	const advanced = new Set<LiveMotion["clock"]>();
 	const shown = (entry: LiveMotion) => entry.ready && entry.visible && entry.host.isConnected;
 	for (const entry of live) {
-		// A one-play act asked for on a figure that was out of view is stale by the time the figure shows: it goes.
 		const asked = entry.moment;
 		if (asked && asked.t === 0 && now - asked.asked > MOMENT_WAITS) entry.moment = undefined;
 	}
-	// An idle figure that cheers starts its opening blink once the cheer is over: its clock waits for it. Only a
-	// figure on screen holds the clock, so one out of view never stops the other views of its agent.
 	for (const entry of live)
 		if (
 			shown(entry) &&
@@ -1217,7 +1154,19 @@ function hash(text: string): number {
 	return seed;
 }
 
-/** UI-only motion. It neither reads nor binds an agent runtime. */
+function measureInitialSide(host: HTMLElement): { readonly side: number; readonly measured: boolean } {
+	if (host.isConnected) {
+		const width = host.getBoundingClientRect().width;
+		if (width > 0) return { side: width * 1.12, measured: true };
+	}
+	const inlineWidth = host.style.width;
+	if (inlineWidth.endsWith("px")) {
+		const parsed = Number.parseFloat(inlineWidth);
+		if (Number.isFinite(parsed) && parsed > 0) return { side: parsed * 1.12, measured: true };
+	}
+	return { side: 36, measured: false };
+}
+
 export function mountFigureMotion(
 	host: HTMLElement,
 	id: string,
@@ -1228,9 +1177,6 @@ export function mountFigureMotion(
 	const canvas = document.createElement("canvas");
 	canvas.className = "figure-canvas";
 	canvas.hidden = true;
-	// The still artwork is the figure's original look, in neither its saved colour nor its current own shade (the
-	// planet's is teal, its shade now sky): shown while the figure loads, every agent flashed a colour it does not
-	// have (Jonas, 14 Nov 2026). It stays hidden and is shown only when the drawn figure cannot come.
 	const fallback = new Image();
 	fallback.className = "figure-fallback";
 	fallback.alt = "";
@@ -1244,6 +1190,7 @@ export function mountFigureMotion(
 	const clock = clocks.get(clockKey) ?? { elapsed: 0, users: 0, seed: hash(identity) };
 	clock.users++;
 	clocks.set(clockKey, clock);
+	const initial = measureInitialSide(host);
 	const entry: LiveMotion = {
 		host,
 		canvas,
@@ -1257,9 +1204,10 @@ export function mountFigureMotion(
 		still: Boolean(options.still),
 		visible: false,
 		observed: false,
+		sized: initial.measured,
 		ready: false,
 		painted: "",
-		side: 36,
+		side: initial.side,
 		boxes: new Map(),
 		ask: options.ask,
 		alive: Boolean(options.alive),
@@ -1291,7 +1239,6 @@ export function mountFigureMotion(
 			},
 			{ signal: lifetime.signal },
 		);
-		// A window moved to a screen of another pixel density repaints its figures at that density.
 		const signal = lifetime.signal;
 		const watchDensity = () =>
 			window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`).addEventListener(
@@ -1319,7 +1266,6 @@ export function mountFigureMotion(
 			for (const record of records) {
 				const item = byHost.get(record.target);
 				if (!item) continue;
-				// Back in view: what went off around the agent's other views while it was away stays missed.
 				if (record.isIntersecting && !item.visible) item.cued = item.clock.elapsed;
 				item.visible = record.isIntersecting;
 				item.observed = true;
@@ -1331,19 +1277,25 @@ export function mountFigureMotion(
 			for (const record of records) {
 				const item = byHost.get(record.target);
 				if (!item || record.contentRect.width <= 0) continue;
-				item.side = record.contentRect.width * 1.12;
-				// Also before the first visibility report: a figure drawn at once is redrawn at its own size
-				// before the browser shows it (this observer reports before the paint, that one after).
-				if (item.ready && (item.visible || !item.observed)) paint(item);
+				const nextSide = record.contentRect.width * 1.12;
+				const changed = Math.abs(nextSide - item.side) >= 0.01;
+				item.side = nextSide;
+				item.sized = true;
+				if (changed && item.ready && (item.visible || !item.observed)) paint(item);
 			}
 		});
 	}
 	visibility!.observe(host);
 	sizes!.observe(host);
-	// Its clock starts at the first painted frame.
 	const begin = () => {
+		if (!entry.sized) {
+			const resolved = measureInitialSide(entry.host);
+			if (resolved.measured) {
+				entry.side = resolved.side;
+				entry.sized = true;
+			}
+		}
 		if (activity === "Idle" && entry.alive && !entry.still && !clock.life) {
-			// Its first move of its own comes after the opening blink has played.
 			clock.life = idleLife(clock.seed ^ Math.floor(Math.random() * 2 ** 32));
 			const drawn = nextIdle(clock.life);
 			clock.next = {
@@ -1355,7 +1307,6 @@ export function mountFigureMotion(
 		paint(entry);
 		if (!entry.visible) entry.painted = "";
 		schedule();
-		// The theme may have changed while the artwork loaded.
 		recolor(entry);
 	};
 	const showFallback = () => {
@@ -1368,9 +1319,6 @@ export function mountFigureMotion(
 	// WHY: Still avatars (other than Waiting) use deterministic static poses and never need the 118 KB motion chunk.
 	const needsMotion = !(entry.still && studio(activity) !== "Waiting");
 	if ((!needsMotion || motion) && surfaces.has(id + shown)) {
-		// Its artwork in this colour and the motion are here already (a row built anew, another view of the agent):
-		// its first frame is drawn now, before the view is shown, so its place is never empty for a frame. It moves
-		// only once the observer says it is in view.
 		entry.shown = shown;
 		try {
 			begin();
@@ -1382,11 +1330,7 @@ export function mountFigureMotion(
 			showFallback();
 		}
 	} else {
-		// Until the motion's code and the artwork in this colour are both here the figure's place stays empty, and
-		// the figure then fades in.
 		canvas.dataset.arrive = "";
-		// Once, ended or cut short: a panel shown again later must not fade its figures in anew. The fade is the
-		// figure's own: a view that waits for its own animation to end (the question dock) never hears of it.
 		const arrived = (event: AnimationEvent) => {
 			event.stopPropagation();
 			delete canvas.dataset.arrive;
@@ -1429,7 +1373,6 @@ export function mountFigureMotion(
 			}
 		},
 		play(kind) {
-			// A cheer takes over from a smaller act; nothing takes over from a cheer.
 			if (
 				!live.has(entry) ||
 				entry.still ||

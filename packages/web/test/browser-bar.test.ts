@@ -137,4 +137,16 @@ describe("the browser's bar takes the page's top-left colour", () => {
 		expect(rafSpy).toHaveBeenCalled();
 		expect(bar()).toBe("rgb(250, 250, 250)");
 	});
+
+	it("ignores nested class mutations inside dialogs and popovers", async () => {
+		const modal = layer("rgba(0, 0, 0, 0.3)");
+		const button = document.createElement("button");
+		modal.append(button);
+		stop = watchBrowserBar(document.body);
+		const rafSpy = vi.spyOn(globalThis, "requestAnimationFrame");
+		button.classList.add("is-hovered");
+		button.hidden = true;
+		await settle();
+		expect(rafSpy).not.toHaveBeenCalled();
+	});
 });

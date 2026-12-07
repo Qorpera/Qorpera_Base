@@ -543,13 +543,6 @@ pub fn parse_cli(args: &[String], leading_format: Option<Format>, mut stdin: imp
 	Ok(Command::Execute(ParsedCall { call: Call { verb, body }, format: format.unwrap_or(Format::Json), transform }))
 }
 
-pub fn call(args: &[String]) -> Result<Call, String> {
-	match parse_cli(args, None, std::io::empty())? {
-		Command::Execute(parsed) => Ok(parsed.call),
-		Command::Help => Err("help requested".into()),
-	}
-}
-
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Hello<'a> {
@@ -1003,11 +996,6 @@ pub fn run_parsed(addr: &str, view: &View, root: &Path, parsed: &ParsedCall, wai
 	}
 }
 
-pub fn run(addr: &str, view: &View, root: &Path, call: &Call, waits: &Waits, out: &mut impl Write, err: &mut impl Write) -> u8 {
-	let parsed = ParsedCall { call: call.clone(), format: Format::Json, transform: Transform::Identity };
-	run_parsed(addr, view, root, &parsed, waits, out, err)
-}
-
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -1026,9 +1014,23 @@ mod tests {
 		value.as_object().expect("an object").clone()
 	}
 
+	fn parse_call(line: &[&str]) -> Result<Call, String> {
+		match parse_cli(&args(line), None, std::io::empty())? {
+			Command::Execute(parsed) => Ok(parsed.call),
+			Command::Help => Err("help requested".into()),
+		}
+	}
+
+	fn parse_exec(line: &[&str]) -> ParsedCall {
+		match parse_cli(&args(line), None, std::io::empty()).unwrap() {
+			Command::Execute(parsed) => parsed,
+			Command::Help => panic!("unexpected help"),
+		}
+	}
+
 	#[test]
 	fn a_command_line_names_one_call() {
-		let parsed = |line: &[&str]| call(&args(line));
+		let parsed = |line: &[&str]| parse_call(line);
 		assert_eq!(parsed(&["describe"]), Ok(Call { verb: Verb::Describe, body: Map::new() }));
 		assert_eq!(parsed(&["describe", "shop"]), Ok(Call { verb: Verb::Describe, body: body(json!({"database": "shop"})) }));
 		assert_eq!(parsed(&["apply", "shop"]), Ok(Call { verb: Verb::Apply, body: body(json!({"database": "shop"})) }));
@@ -1105,7 +1107,7 @@ mod tests {
 			vec!["change", "shop", "../add"],
 			vec!["change", "shop", "add", "id"],
 		] {
-			let got = call(&args(&bad));
+			let got = parse_call(&bad);
 			assert!(got.as_ref().is_err_and(|words| !words.is_empty()), "{bad:?}: {got:?}");
 		}
 	}
@@ -1186,7 +1188,7 @@ mod tests {
 
 	fn printed(addr: &str, temp: &Temp, line: &[&str]) -> (u8, String, String) {
 		let (mut out, mut err) = (Vec::new(), Vec::new());
-		let code = run(addr, &view(), &temp.root(), &call(&args(line)).unwrap(), &quick(), &mut out, &mut err);
+		let code = run_parsed(addr, &view(), &temp.root(), &parse_exec(line), &quick(), &mut out, &mut err);
 		(code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
 	}
 
@@ -1366,7 +1368,7 @@ mod tests {
 		for (line, wrote) in [(&["change", "shop", "add"][..], true), (&["apply", "shop"][..], true), (&["query", "shop", "count"][..], false)] {
 			let (addr, _) = service(&temp, vec![hello_ok(), answer(200, json!({"changed": 1}))]);
 			let mut err = Vec::new();
-			let code = run(&addr, &view(), &temp.root(), &call(&args(line)).unwrap(), &quick(), &mut Gone, &mut err);
+			let code = run_parsed(&addr, &view(), &temp.root(), &parse_exec(line), &quick(), &mut Gone, &mut err);
 			let words = String::from_utf8(err).unwrap();
 			assert_eq!(code, EXIT_UNREACHABLE, "{line:?}");
 			assert!(words.starts_with("data: the answer could not be printed"), "{words}");
@@ -1429,7 +1431,7 @@ mod tests {
 	#[test]
 	fn accepts_json_arrays_objects_params_files_sql_files_stdin_dry_run_rows_changes_and_help() {
 		let temp = Temp::new();
-		let parsed = |line: &[&str]| call(&args(line));
+		let parsed = |line: &[&str]| parse_call(line);
 		assert_eq!(
 			parsed(&["query", "shop", "search", "tags:=[\"a\",\"b\"]", "vec:=[0.1,0.2]", "meta:={\"k\":1,\"ok\":true}"]),
 			Ok(Call {

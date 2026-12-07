@@ -4,7 +4,7 @@ use crate::driver::{
 use crate::logs::LogRingBuffer;
 use bytes::Bytes;
 use http::Request;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -16,6 +16,7 @@ use tokio::sync::broadcast;
 const DEFAULT_DEEP_HIBERNATE_SEC: u64 = 3600;
 const MAX_STOPPED_HISTORY: usize = 128;
 const MAX_IDLE_LOCKS: usize = 64;
+const MAX_HEALTH_BODY_BYTES: usize = 64 * 1024;
 const THAW_HEALTH_TIMEOUT: Duration = Duration::from_millis(1500);
 const THAW_HEALTH_INTERVAL: Duration = Duration::from_millis(10);
 const THAW_HEALTH_MAX_INTERVAL: Duration = Duration::from_millis(100);
@@ -109,13 +110,13 @@ struct ManagedDeployment {
     wake_generation: u64,
 }
 
-struct WakingGuard<'a> {
-    map: &'a Mutex<HashMap<String, broadcast::Sender<Result<WakeOutcome, String>>>>,
+struct WakingGuard {
+    map: Arc<Mutex<HashMap<String, broadcast::Sender<Result<WakeOutcome, String>>>>>,
     key: String,
     completed: bool,
 }
 
-impl<'a> WakingGuard<'a> {
+impl WakingGuard {
     fn finish(mut self, outcome: Result<WakeOutcome, String>) -> Result<WakeOutcome, String> {
         self.completed = true;
         if let Ok(mut waking) = self.map.lock() {
@@ -127,13 +128,53 @@ impl<'a> WakingGuard<'a> {
     }
 }
 
-impl Drop for WakingGuard<'_> {
+impl Drop for WakingGuard {
     fn drop(&mut self) {
         if !self.completed {
             if let Ok(mut waking) = self.map.lock() {
                 if let Some(tx) = waking.remove(&self.key) {
                     let _ = tx.send(Err("wake_cancelled".to_string()));
                 }
+            }
+        }
+    }
+}
+
+struct PortReservation {
+    reserved_ports: Arc<Mutex<HashSet<u16>>>,
+    port: Option<u16>,
+}
+
+impl PortReservation {
+    fn new(reserved_ports: Arc<Mutex<HashSet<u16>>>, port: u16) -> Self {
+        Self {
+            reserved_ports,
+            port: Some(port),
+        }
+    }
+
+    fn port(&self) -> u16 {
+        self.port.expect("port reservation already released")
+    }
+
+    fn replace(&mut self, new_port: u16) {
+        self.port = Some(new_port);
+    }
+
+    fn clear_without_release(&mut self) {
+        self.port = None;
+    }
+
+    fn disarm(mut self) -> u16 {
+        self.port.take().expect("port reservation already released")
+    }
+}
+
+impl Drop for PortReservation {
+    fn drop(&mut self) {
+        if let Some(port) = self.port.take() {
+            if let Ok(mut reserved) = self.reserved_ports.lock() {
+                reserved.remove(&port);
             }
         }
     }
@@ -147,10 +188,10 @@ pub struct AppLifecycleManager {
     drain_delay: Duration,
     deep_hibernate_delay: Option<Duration>,
     deployments: Arc<Mutex<HashMap<String, ManagedDeployment>>>,
-    live_by_site: Mutex<HashMap<String, String>>,
-    waking: Mutex<HashMap<String, broadcast::Sender<Result<WakeOutcome, String>>>>,
-    deploy_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    deployment_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    live_by_site: Arc<Mutex<HashMap<String, String>>>,
+    waking: Arc<Mutex<HashMap<String, broadcast::Sender<Result<WakeOutcome, String>>>>>,
+    deploy_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    deployment_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     reserved_ports: Arc<Mutex<HashSet<u16>>>,
 }
 
@@ -169,20 +210,37 @@ impl AppLifecycleManager {
             drain_delay,
             deep_hibernate_delay: Some(Duration::from_secs(DEFAULT_DEEP_HIBERNATE_SEC)),
             deployments: Arc::new(Mutex::new(HashMap::new())),
-            live_by_site: Mutex::new(HashMap::new()),
-            waking: Mutex::new(HashMap::new()),
-            deploy_locks: Mutex::new(HashMap::new()),
-            deployment_locks: Mutex::new(HashMap::new()),
+            live_by_site: Arc::new(Mutex::new(HashMap::new())),
+            waking: Arc::new(Mutex::new(HashMap::new())),
+            deploy_locks: Arc::new(Mutex::new(HashMap::new())),
+            deployment_locks: Arc::new(Mutex::new(HashMap::new())),
             reserved_ports: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
-    fn reserve_port(&self, preferred: Option<u16>) -> Result<u16, String> {
+    pub(crate) fn clone_handle(&self) -> Self {
+        Self {
+            driver: Arc::clone(&self.driver),
+            logs: Arc::clone(&self.logs),
+            health_timeout: self.health_timeout,
+            health_interval: self.health_interval,
+            drain_delay: self.drain_delay,
+            deep_hibernate_delay: self.deep_hibernate_delay,
+            deployments: Arc::clone(&self.deployments),
+            live_by_site: Arc::clone(&self.live_by_site),
+            waking: Arc::clone(&self.waking),
+            deploy_locks: Arc::clone(&self.deploy_locks),
+            deployment_locks: Arc::clone(&self.deployment_locks),
+            reserved_ports: Arc::clone(&self.reserved_ports),
+        }
+    }
+
+    fn reserve_port(&self, preferred: Option<u16>) -> Result<PortReservation, String> {
         if let Some(p) = preferred {
             if let Ok(mut reserved) = self.reserved_ports.lock() {
                 if !reserved.contains(&p) && is_loopback_port_available("127.0.0.1", p) {
                     reserved.insert(p);
-                    return Ok(p);
+                    return Ok(PortReservation::new(Arc::clone(&self.reserved_ports), p));
                 }
             }
         }
@@ -191,7 +249,10 @@ impl AppLifecycleManager {
             let candidate = self.driver.allocate_port()?;
             if let Ok(mut reserved) = self.reserved_ports.lock() {
                 if reserved.insert(candidate) {
-                    return Ok(candidate);
+                    return Ok(PortReservation::new(
+                        Arc::clone(&self.reserved_ports),
+                        candidate,
+                    ));
                 }
             }
         }
@@ -208,10 +269,11 @@ impl AppLifecycleManager {
 
     fn commit_bound_port(
         &self,
-        reserved_port: u16,
+        reservation: &mut PortReservation,
         bound_port: Option<u16>,
         allowed_existing_port: Option<u16>,
     ) -> Result<u16, String> {
+        let reserved_port = reservation.port();
         match bound_port {
             Some(actual) if actual != reserved_port => {
                 let mut reserved = self
@@ -220,10 +282,12 @@ impl AppLifecycleManager {
                     .map_err(|_| "lock_poisoned".to_string())?;
                 if Some(actual) != allowed_existing_port && reserved.contains(&actual) {
                     reserved.remove(&reserved_port);
+                    reservation.clear_without_release();
                     return Err(format!("port_reservation_conflict:{actual}"));
                 }
                 reserved.remove(&reserved_port);
                 reserved.insert(actual);
+                reservation.replace(actual);
                 Ok(actual)
             }
             Some(actual) => Ok(actual),
@@ -272,6 +336,16 @@ impl AppLifecycleManager {
     }
 
     pub async fn deploy_blue_green(&self, req: DeployRequest) -> Result<DeploymentStatus, String> {
+        let mgr = self.clone_handle();
+        tokio::spawn(async move { mgr.perform_deploy_blue_green(req).await })
+            .await
+            .map_err(|_| "deploy_task_panicked".to_string())?
+    }
+
+    async fn perform_deploy_blue_green(
+        &self,
+        req: DeployRequest,
+    ) -> Result<DeploymentStatus, String> {
         let site_lock = if req.is_preview {
             None
         } else {
@@ -292,7 +366,8 @@ impl AppLifecycleManager {
                     .and_then(|d| d.handle.as_ref().and_then(|h| parse_port(&h.upstream_addr)))
             };
 
-            let port = self.reserve_port(None)?;
+            let mut port_reservation = self.reserve_port(None)?;
+            let port = port_reservation.port();
             let launch = AppLaunchSpec {
                 deployment_id: req.deployment_id.clone(),
                 site_id: req.site_id.clone(),
@@ -306,16 +381,10 @@ impl AppLifecycleManager {
                 env: req.env.clone(),
             };
 
-            let handle = match self.driver.start(launch, Arc::clone(&self.logs)).await {
-                Ok(handle) => handle,
-                Err(err) => {
-                    self.release_port(Some(port));
-                    return Err(err);
-                }
-            };
+            let handle = self.driver.start(launch, Arc::clone(&self.logs)).await?;
 
             let bound_port = match self.commit_bound_port(
-                port,
+                &mut port_reservation,
                 parse_port(&handle.upstream_addr),
                 old_port,
             ) {
@@ -335,7 +404,6 @@ impl AppLifecycleManager {
             .await
             {
                 let _ = self.driver.delete(&req.deployment_id).await;
-                self.release_port(Some(bound_port));
                 self.logs.push(
                     &req.deployment_id,
                     "system",
@@ -345,11 +413,12 @@ impl AppLifecycleManager {
             }
 
             let now_ms = unix_ms();
-            let previous_live = if req.is_preview {
+            let site_id = req.site_id.clone();
+            let previous_live_id = if req.is_preview {
                 None
             } else {
                 let mut live_map = self.live_by_site.lock().map_err(|_| "lock_poisoned".to_string())?;
-                let prev = live_map.insert(req.site_id.clone(), req.deployment_id.clone());
+                let prev = live_map.insert(site_id.clone(), req.deployment_id.clone());
                 if prev.as_deref() == Some(req.deployment_id.as_str()) {
                     None
                 } else {
@@ -359,7 +428,7 @@ impl AppLifecycleManager {
 
             let status = DeploymentStatus {
                 deployment_id: req.deployment_id.clone(),
-                site_id: req.site_id.clone(),
+                site_id: site_id.clone(),
                 state: InstanceState::Running,
                 upstream_addr: Some(handle.upstream_addr.clone()),
                 idle_timeout_sec: req.idle_timeout_sec,
@@ -367,8 +436,12 @@ impl AppLifecycleManager {
                 frozen_at_ms: None,
             };
 
-            {
+            let previous_live = {
                 let mut map = self.deployments.lock().map_err(|_| "lock_poisoned".to_string())?;
+                let prev_info = previous_live_id.map(|prev_id| {
+                    let prev_gen = map.get(&prev_id).map(|d| d.wake_generation);
+                    (prev_id, site_id, prev_gen)
+                });
                 let next_gen = map
                     .get(&req.deployment_id)
                     .map_or(1, |d| d.wake_generation.wrapping_add(1));
@@ -387,36 +460,64 @@ impl AppLifecycleManager {
                         wake_generation: next_gen,
                     },
                 );
-            }
+                let _ = port_reservation.disarm();
+                prev_info
+            };
 
             (status, previous_live)
         };
 
-        if let Some(prev_id) = previous_live {
+        if let Some((prev_id, prev_site_id, prev_wake_gen)) = previous_live {
             if self.drain_delay.is_zero() {
                 let _ = self.stop_deployment(&prev_id).await;
             } else {
-                let driver = Arc::clone(&self.driver);
-                let deployments = Arc::clone(&self.deployments);
-                let logs = Arc::clone(&self.logs);
-                let reserved_ports = Arc::clone(&self.reserved_ports);
+                let mgr = self.clone_handle();
                 let prev_lock = self.deployment_lock(&prev_id)?;
                 let delay = self.drain_delay;
                 tokio::spawn(async move {
                     tokio::time::sleep(delay).await;
                     let _guard = prev_lock.lock().await;
+                    let still_superseded = {
+                        let re_promoted = mgr
+                            .live_by_site
+                            .lock()
+                            .is_ok_and(|m| m.get(&prev_site_id).map(String::as_str) == Some(prev_id.as_str()));
+                        let waking_busy = mgr
+                            .waking
+                            .lock()
+                            .is_ok_and(|w| w.contains_key(&prev_id));
+                        if re_promoted || waking_busy {
+                            false
+                        } else {
+                            mgr.deployments.lock().is_ok_and(|map| match map.get(&prev_id) {
+                                Some(entry) => {
+                                    prev_wake_gen.is_none_or(|g| entry.wake_generation == g)
+                                        && !(entry.state == InstanceState::Stopped
+                                            && entry.handle.is_none())
+                                }
+                                None => true,
+                            })
+                        }
+                    };
+                    if !still_superseded {
+                        return;
+                    }
                     // WHY: Delete superseded blue-green containers rather than merely stopping them so old qapp-* instances do not leak storage.
-                    let _ = driver.delete(&prev_id).await;
-                    let (evicted, released_port) = if let Ok(mut map) = deployments.lock() {
+                    let _ = mgr.driver.delete(&prev_id).await;
+                    let (evicted, released_port) = if let Ok(mut map) = mgr.deployments.lock() {
                         let released = if let Some(entry) = map.get_mut(&prev_id) {
-                            let port = entry
-                                .handle
-                                .as_ref()
-                                .and_then(|h| parse_port(&h.upstream_addr));
-                            entry.handle = None;
-                            entry.frozen_at_ms = None;
-                            entry.state = InstanceState::Stopped;
-                            port
+                            if prev_wake_gen.is_none_or(|g| entry.wake_generation == g) {
+                                let port = entry
+                                    .handle
+                                    .as_ref()
+                                    .and_then(|h| parse_port(&h.upstream_addr));
+                                entry.handle = None;
+                                entry.frozen_at_ms = None;
+                                entry.state = InstanceState::Stopped;
+                                port
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         };
@@ -425,12 +526,12 @@ impl AppLifecycleManager {
                         (Vec::new(), None)
                     };
                     if let Some(port) = released_port {
-                        if let Ok(mut reserved) = reserved_ports.lock() {
+                        if let Ok(mut reserved) = mgr.reserved_ports.lock() {
                             reserved.remove(&port);
                         }
                     }
                     for id in evicted {
-                        logs.remove(&id);
+                        mgr.logs.remove(&id);
                     }
                 });
             }
@@ -505,33 +606,34 @@ impl AppLifecycleManager {
             });
         }
 
-        let existing_rx = {
+        let mut rx = {
             let mut waking = self.waking.lock().map_err(|_| "lock_poisoned".to_string())?;
             if let Some(tx) = waking.get(deployment_id) {
-                Some(tx.subscribe())
+                tx.subscribe()
             } else {
-                let (tx, _) = broadcast::channel(16);
+                let (tx, rx) = broadcast::channel(16);
                 waking.insert(deployment_id.to_string(), tx);
-                None
+                let mgr = self.clone_handle();
+                let dep_id = deployment_id.to_string();
+                tokio::spawn(async move {
+                    let guard = WakingGuard {
+                        map: Arc::clone(&mgr.waking),
+                        key: dep_id.clone(),
+                        completed: false,
+                    };
+                    let outcome = mgr.perform_wake(&dep_id).await;
+                    let _ = guard.finish(outcome);
+                });
+                rx
             }
         };
 
-        if let Some(mut rx) = existing_rx {
-            let wait_limit = self.health_timeout + Duration::from_secs(5);
-            return match tokio::time::timeout(wait_limit, rx.recv()).await {
-                Ok(Ok(outcome)) => outcome,
-                Ok(Err(_)) => Err("wake_channel_closed".to_string()),
-                Err(_) => Err("wake_wait_timeout".to_string()),
-            };
+        let wait_limit = self.health_timeout + Duration::from_secs(5);
+        match tokio::time::timeout(wait_limit, rx.recv()).await {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(_)) => Err("wake_channel_closed".to_string()),
+            Err(_) => Err("wake_wait_timeout".to_string()),
         }
-
-        let guard = WakingGuard {
-            map: &self.waking,
-            key: deployment_id.to_string(),
-            completed: false,
-        };
-        let outcome = self.perform_wake(deployment_id).await;
-        guard.finish(outcome)
     }
 
     async fn perform_wake(&self, deployment_id: &str) -> Result<WakeOutcome, String> {
@@ -644,7 +746,8 @@ impl AppLifecycleManager {
             }
         }
 
-        let port = self.reserve_port(last_port)?;
+        let mut port_reservation = self.reserve_port(last_port)?;
+        let port = port_reservation.port();
         let launch = AppLaunchSpec {
             deployment_id: spec.deployment_id.clone(),
             site_id: spec.site_id.clone(),
@@ -657,15 +760,12 @@ impl AppLifecycleManager {
             pids_limit: spec.pids_limit,
             env: spec.env.clone(),
         };
-        let handle = match self.driver.start(launch, Arc::clone(&self.logs)).await {
-            Ok(handle) => handle,
-            Err(err) => {
-                self.release_port(Some(port));
-                return Err(err);
-            }
-        };
-        let bound_port = match self.commit_bound_port(port, parse_port(&handle.upstream_addr), None)
-        {
+        let handle = self.driver.start(launch, Arc::clone(&self.logs)).await?;
+        let bound_port = match self.commit_bound_port(
+            &mut port_reservation,
+            parse_port(&handle.upstream_addr),
+            None,
+        ) {
             Ok(bound) => bound,
             Err(err) => {
                 let _ = self.driver.stop(deployment_id).await;
@@ -681,12 +781,11 @@ impl AppLifecycleManager {
         .await
         {
             let _ = self.driver.stop(deployment_id).await;
-            self.release_port(Some(bound_port));
             return Err(format!("wake_health_failed: {err}"));
         }
         let addr = handle.upstream_addr.clone();
         let now_ms = unix_ms();
-        {
+        let committed = {
             let mut map = self.deployments.lock().map_err(|_| "lock_poisoned".to_string())?;
             if let Some(entry) = map.get_mut(deployment_id) {
                 entry.handle = Some(handle);
@@ -695,7 +794,15 @@ impl AppLifecycleManager {
                 entry.started_at_ms = Some(now_ms);
                 entry.frozen_at_ms = None;
                 entry.wake_generation = entry.wake_generation.wrapping_add(1);
+                let _ = port_reservation.disarm();
+                true
+            } else {
+                false
             }
+        };
+        if !committed {
+            let _ = self.driver.stop(deployment_id).await;
+            return Err("deployment_not_found".to_string());
         }
         Ok(WakeOutcome {
             upstream_addr: addr,
@@ -846,17 +953,6 @@ impl AppLifecycleManager {
         };
         self.release_port(released_port);
         Ok(())
-    }
-
-    pub fn idle_candidates(
-        &self,
-        activity_ms: &HashMap<String, u64>,
-        now_ms: u64,
-    ) -> Vec<(String, Option<u64>)> {
-        self.idle_candidates_with_generation(activity_ms, now_ms)
-            .into_iter()
-            .map(|(id, started_at, _)| (id, started_at))
-            .collect()
     }
 
     pub fn idle_candidates_with_generation(
@@ -1055,46 +1151,6 @@ impl AppLifecycleManager {
         }
     }
 
-    pub async fn hibernate_if_unchanged(
-        &self,
-        deployment_id: &str,
-        expected_started_at_ms: Option<u64>,
-    ) -> bool {
-        let Ok(dep_lock) = self.deployment_lock(deployment_id) else {
-            return false;
-        };
-        let _dep_guard = dep_lock.lock().await;
-        let still_matches = {
-            let waking_busy = self
-                .waking
-                .lock()
-                .is_ok_and(|w| w.contains_key(deployment_id));
-            if waking_busy {
-                false
-            } else {
-                self.deployments.lock().is_ok_and(|map| {
-                    map.get(deployment_id).is_some_and(|d| {
-                        d.state == InstanceState::Running && d.started_at_ms == expected_started_at_ms
-                    })
-                })
-            }
-        };
-        if !still_matches {
-            return false;
-        }
-        if self
-            .stop_deployment_unlocked(deployment_id, InstanceState::Hibernated, false)
-            .await
-            .is_ok()
-        {
-            self.logs
-                .push(deployment_id, "system", "hibernated idle deployment".to_string());
-            true
-        } else {
-            false
-        }
-    }
-
     pub async fn reap_idle(
         &self,
         activity_ms: &HashMap<String, u64>,
@@ -1277,8 +1333,12 @@ async fn probe_http_reused(
         .map_err(|_| "response_timeout".to_string())?
         .map_err(|e| format!("request: {e}"))?;
     let status = res.status();
-    let _ = tokio::time::timeout(Duration::from_millis(200), res.into_body().collect()).await;
-    if !sender.is_closed() {
+    let drained = tokio::time::timeout(
+        Duration::from_millis(200),
+        Limited::new(res.into_body(), MAX_HEALTH_BODY_BYTES).collect(),
+    )
+    .await;
+    if matches!(drained, Ok(Ok(_))) && !sender.is_closed() {
         *cached = Some(sender);
     }
     if status.is_success() {
@@ -1339,11 +1399,13 @@ mod tests {
             reserved.insert(41_000);
             reserved.insert(41_001);
         }
+        let mut res_41001 = PortReservation::new(Arc::clone(&manager.reserved_ports), 41_001);
 
         let err = manager
-            .commit_bound_port(41_001, Some(41_000), None)
+            .commit_bound_port(&mut res_41001, Some(41_000), None)
             .expect_err("foreign reserved port must conflict");
         assert!(err.contains("port_reservation_conflict:41000"));
+        drop(res_41001);
         let reserved = manager.reserved_ports.lock().unwrap();
         assert!(reserved.contains(&41_000));
         assert!(!reserved.contains(&41_001));
@@ -1353,12 +1415,69 @@ mod tests {
             let mut reserved = manager.reserved_ports.lock().unwrap();
             reserved.insert(41_002);
         }
+        let mut res_41002 = PortReservation::new(Arc::clone(&manager.reserved_ports), 41_002);
         let reused = manager
-            .commit_bound_port(41_002, Some(41_000), Some(41_000))
+            .commit_bound_port(&mut res_41002, Some(41_000), Some(41_000))
             .expect("own existing port may be reattached");
         assert_eq!(reused, 41_000);
+        assert_eq!(res_41002.disarm(), 41_000);
         let reserved = manager.reserved_ports.lock().unwrap();
         assert!(reserved.contains(&41_000));
         assert!(!reserved.contains(&41_002));
+    }
+
+    #[test]
+    fn port_reservation_releases_on_drop_unless_disarmed() {
+        let manager = AppLifecycleManager::new(
+            Arc::new(LocalProcessDriver::new()),
+            Arc::new(LogRingBuffer::new(16, 4096)),
+            Duration::from_secs(1),
+            Duration::ZERO,
+        );
+        let guard = manager.reserve_port(None).unwrap();
+        let port = guard.port();
+        assert!(manager.reserved_ports.lock().unwrap().contains(&port));
+        drop(guard);
+        assert!(!manager.reserved_ports.lock().unwrap().contains(&port));
+    }
+
+    #[tokio::test]
+    async fn probe_http_reused_truncates_oversized_health_body_without_reusing_dirty_conn() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut req_buf = [0u8; 512];
+            let _ = stream.read(&mut req_buf).await;
+            let body_len = MAX_HEALTH_BODY_BYTES + 16 * 1024;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {body_len}\r\nConnection: keep-alive\r\n\r\n"
+            );
+            let _ = stream.write_all(header.as_bytes()).await;
+            let chunk = vec![b'a'; 8192];
+            let mut remaining = body_len;
+            while remaining > 0 {
+                let n = remaining.min(chunk.len());
+                if stream.write_all(&chunk[..n]).await.is_err() {
+                    break;
+                }
+                remaining -= n;
+            }
+        });
+
+        let mut cached = None;
+        probe_http_reused(&addr.to_string(), "/health", &mut cached)
+            .await
+            .expect("200 response with oversized body should still succeed");
+        assert!(
+            cached.is_none(),
+            "connection with truncated unread body must not be cached for reuse"
+        );
+        srv.abort();
     }
 }

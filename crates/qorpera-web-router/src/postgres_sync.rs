@@ -4,7 +4,7 @@ use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{mpsc, Notify};
 use tokio_postgres_rustls::MakeRustlsConnect;
 use tracing::{error, info, warn};
@@ -13,6 +13,8 @@ pub const ROUTE_NOTIFY_CHANNEL: &str = "qorpera_web_route_changes";
 const DB_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DB_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 const SNAPSHOT_OFFLOAD_THRESHOLD_BYTES: usize = 64 * 1024;
+const CA_FILE_RECHECK_TTL: Duration = Duration::from_secs(5);
+pub const DEFAULT_DB_RECONNECT_BACKOFF: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct CaFileStamp {
@@ -57,6 +59,7 @@ impl CaFileStamp {
 struct CachedTlsConfig {
     ca_path: Option<PathBuf>,
     ca_stamp: Option<CaFileStamp>,
+    checked_at: Instant,
     config: rustls::ClientConfig,
 }
 
@@ -71,14 +74,26 @@ impl TlsConfigCache {
         }
     }
 
-    fn get_cached_no_ca(&self) -> Option<rustls::ClientConfig> {
+    fn get_cached_within(&self, extra_ca: Option<&Path>, ttl: Duration) -> Option<rustls::ClientConfig> {
         let guard = self.slot.lock().ok()?;
         let entry = guard.as_ref()?;
-        if entry.ca_path.is_none() {
+        if entry.ca_path.as_deref() != extra_ca {
+            return None;
+        }
+        if extra_ca.is_none() || entry.checked_at.elapsed() < ttl {
             Some(entry.config.clone())
         } else {
             None
         }
+    }
+
+    fn get_cached_fresh(&self, extra_ca: Option<&Path>) -> Option<rustls::ClientConfig> {
+        self.get_cached_within(extra_ca, CA_FILE_RECHECK_TTL)
+    }
+
+    #[cfg(test)]
+    fn get_cached_no_ca(&self) -> Option<rustls::ClientConfig> {
+        self.get_cached_fresh(None)
     }
 
     fn get_or_build(&self, explicit_ca: Option<&Path>) -> Result<rustls::ClientConfig, String> {
@@ -86,9 +101,10 @@ impl TlsConfigCache {
         let stamp = extra_ca.as_deref().and_then(CaFileStamp::from_path);
         let cacheable = extra_ca.is_none() || stamp.is_some();
         if cacheable {
-            if let Ok(guard) = self.slot.lock() {
-                if let Some(ref entry) = *guard {
+            if let Ok(mut guard) = self.slot.lock() {
+                if let Some(ref mut entry) = *guard {
                     if entry.ca_path == extra_ca && entry.ca_stamp == stamp {
+                        entry.checked_at = Instant::now();
                         return Ok(entry.config.clone());
                     }
                 }
@@ -100,6 +116,7 @@ impl TlsConfigCache {
             *guard = Some(CachedTlsConfig {
                 ca_path: extra_ca,
                 ca_stamp: stamp,
+                checked_at: Instant::now(),
                 config: cfg.clone(),
             });
         }
@@ -161,14 +178,113 @@ pub fn build_postgres_tls_connector(ca_file: Option<&Path>) -> Result<MakeRustls
 }
 
 async fn default_postgres_tls_connector() -> Result<MakeRustlsConnect, String> {
-    if env_ca_file().is_none() {
-        if let Some(cfg) = DEFAULT_TLS_CACHE.get_cached_no_ca() {
-            return Ok(MakeRustlsConnect::new(cfg));
-        }
+    let extra_ca = env_ca_file();
+    if let Some(cfg) = DEFAULT_TLS_CACHE.get_cached_fresh(extra_ca.as_deref()) {
+        return Ok(MakeRustlsConnect::new(cfg));
     }
     tokio::task::spawn_blocking(|| build_postgres_tls_connector(None))
         .await
         .map_err(|e| format!("tls init task failed: {e}"))?
+}
+
+struct DbClientState<T> {
+    client: Option<Arc<T>>,
+    last_failure: Option<Instant>,
+}
+
+impl<T> Default for DbClientState<T> {
+    fn default() -> Self {
+        Self {
+            client: None,
+            last_failure: None,
+        }
+    }
+}
+
+pub struct DbClientSlot<T> {
+    inner: tokio::sync::Mutex<DbClientState<T>>,
+    backoff: Duration,
+}
+
+impl<T> DbClientSlot<T> {
+    pub fn new(backoff: Duration) -> Self {
+        Self {
+            inner: tokio::sync::Mutex::new(DbClientState::default()),
+            backoff,
+        }
+    }
+
+    pub async fn get_or_connect<F, Fut>(
+        &self,
+        deadline: Duration,
+        is_open: impl Fn(&T) -> bool,
+        connect: F,
+    ) -> Option<Arc<T>>
+    where
+        F: FnOnce(Duration) -> Fut,
+        Fut: std::future::Future<Output = Option<T>>,
+    {
+        let start = Instant::now();
+        // WHY: Bound mutex wait plus connect within one deadline and fail fast during backoff so PG outages never build a k*5s serial queue.
+        let mut guard = tokio::time::timeout(deadline, self.inner.lock()).await.ok()?;
+        if let Some(ref c) = guard.client {
+            if is_open(c) {
+                return Some(Arc::clone(c));
+            }
+        }
+        if guard.last_failure.is_some_and(|at| at.elapsed() < self.backoff) {
+            return None;
+        }
+        let remaining = deadline.checked_sub(start.elapsed())?;
+        if remaining.is_zero() {
+            return None;
+        }
+        match connect(remaining).await {
+            Some(client) => {
+                guard.last_failure = None;
+                let arc = Arc::new(client);
+                guard.client = Some(Arc::clone(&arc));
+                Some(arc)
+            }
+            None => {
+                guard.client = None;
+                guard.last_failure = Some(Instant::now());
+                None
+            }
+        }
+    }
+
+    pub async fn clear_if_same(&self, failed: &Arc<T>, timeout: Duration) {
+        let Ok(mut guard) = tokio::time::timeout(timeout, self.inner.lock()).await else {
+            return;
+        };
+        if guard.client.as_ref().is_some_and(|c| Arc::ptr_eq(c, failed)) {
+            guard.client = None;
+        }
+    }
+}
+
+impl DbClientSlot<tokio_postgres::Client> {
+    pub async fn get_postgres_client(
+        &self,
+        database_url: &str,
+        deadline: Duration,
+    ) -> Option<Arc<tokio_postgres::Client>> {
+        self.get_or_connect(
+            deadline,
+            |c| !c.is_closed(),
+            |remaining| async move {
+                match connect_postgres_client(database_url, remaining).await {
+                    Ok(client) => Some(client),
+                    Err(err) => {
+                        warn!(error = %err, "postgres client slot connect failed");
+                        None
+                    }
+                }
+            },
+        )
+        .await
+    }
 }
 
 pub async fn connect_postgres_client(
@@ -429,6 +545,26 @@ mod tests {
 
         assert!(cache.get_or_build(None).is_ok());
         assert!(cache.get_cached_no_ca().is_some());
+    }
+
+    #[test]
+    fn tls_config_cache_serves_fresh_ca_entry_without_restat_and_expires_after_ttl() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = dir.path().join("ca.pem");
+        let cfg = build_tls_client_config_resolved(None).unwrap();
+        let cache = TlsConfigCache::new();
+        {
+            let mut guard = cache.slot.lock().unwrap();
+            *guard = Some(CachedTlsConfig {
+                ca_path: Some(ca_path.clone()),
+                ca_stamp: None,
+                checked_at: Instant::now(),
+                config: cfg,
+            });
+        }
+        assert!(cache.get_cached_within(Some(&ca_path), Duration::from_secs(60)).is_some());
+        assert!(cache.get_cached_within(Some(&ca_path), Duration::ZERO).is_none());
+        assert!(cache.get_cached_within(None, Duration::from_secs(60)).is_none());
     }
 
     #[tokio::test]

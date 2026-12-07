@@ -471,4 +471,47 @@ describe("groups in the drawer (Jonas, 11 Nov 2026)", () => {
 		element.querySelector<HTMLElement>('[data-app-key="b"]')!.classList.add("is-leaving");
 		expect(gridOrder(element)).toEqual(["a", "c"]);
 	});
+
+	it("cleans up lifted, sorting, merge classes, pending timers, and notifies end on signal abort", () => {
+		vi.useFakeTimers();
+		try {
+			const element = grid(["a", "b", "c"]);
+			let ends = 0;
+			const merges: [string, string][] = [];
+			const controller = new AbortController();
+			const drag = new AppGridDrag(
+				element,
+				() => ({
+					canDrag: () => true,
+					drop: () => {},
+					end: () => ends++,
+					canMerge: () => true,
+					merge: (dragged, onto) => merges.push([dragged, onto]),
+				}),
+				controller.signal,
+			);
+			const icon = (key: string) => element.querySelector<HTMLElement>(`[data-app-key="${key}"]`)!;
+			pointer("pointerdown", 25, 30, icon("a"));
+			pointer("pointermove", 40, 30);
+			pointer("pointermove", 75, 30);
+			vi.advanceTimersByTime(200);
+			expect(drag.dragging).toBe(true);
+			expect(element.classList.contains("is-sorting")).toBe(true);
+			expect(icon("a").classList.contains("is-lifted")).toBe(true);
+			expect(icon("a").classList.contains("is-merging")).toBe(true);
+			expect(icon("b").classList.contains("is-merge-target")).toBe(true);
+			controller.abort();
+			expect(drag.dragging).toBe(false);
+			expect(element.classList.contains("is-sorting")).toBe(false);
+			expect(icon("a").classList.contains("is-lifted")).toBe(false);
+			expect(icon("a").classList.contains("is-merging")).toBe(false);
+			expect(icon("a").style.translate).toBe("");
+			expect(icon("b").classList.contains("is-merge-target")).toBe(false);
+			expect(ends).toBe(1);
+			vi.advanceTimersByTime(500);
+			expect(merges).toEqual([]);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
 });

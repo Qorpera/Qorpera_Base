@@ -1,31 +1,13 @@
 "use strict";
 
-// The figures' light field (avatar-appearance.js prepare), shared by the page and
-// a worker. Loaded as a classic script it defines QORPERA_LIGHT_FIELD; started as
-// a worker (this same file, same version) it answers compute requests. The field
-// for one 512px plate is about 30 million weighted samples, so a page with seven
-// figures spent about half a second on it before the rail could draw (9 Nov
-// 2026); workers take it off the main thread and run the plates side by side.
-// Both run this one function, so a field is the same wherever it is computed.
 (() => {
 	const linearChannels = Array.from({ length: 256 }, (_, index) => {
 		const channel = index / 255;
 		return channel <= .04045 ? channel / 12.92 : ((channel + .055) / 1.055) ** 2.4;
 	});
-	// Range weights for the light smoothing, indexed by a difference in stops
-	// over its range (4 ranges at most) at 256 steps per range.
 	const lightRange = .16;
 	const rangeWeights = Float32Array.from({ length: 1025 }, (_, index) => Math.exp(-.5 * (index / 256) ** 2));
 
-	// One smooth light field per plate, in stops. The source renders carry a
-	// paper grain; neighbors across a real crease (Planet's ring, Acorn's cap)
-	// differ by far more than the grain does, so the edge-aware passes melt
-	// the grain and keep the creases. Eyes and transparent pixels never count
-	// as neighbors, so neither brightens nor darkens the rim around them.
-	// The same arithmetic, in the same order, as the first version (9 Nov 2026), so the same Float32 field, in a
-	// shape Safari's JavaScript engine runs well: it took 1.5-1.7 s per 512px plate in Safari 18.6 on a Mac (about
-	// 40 ms in Chromium), and 54 ms like this. Neighbours are checked through one mask made once, the centre value
-	// and the loop bounds are worked out once per pixel, and the passes swap two buffers.
 	function lightField(pixels, coverage, eyes, width, height) {
 		const count = width * height;
 		let stops = new Float32Array(count);
@@ -37,7 +19,6 @@
 		const scale = width / 512;
 		const radius = Math.round(9 * scale);
 		const spatial = Float32Array.from({ length: radius * 2 + 1 }, (_, index) => Math.exp(-.5 * ((index - radius) / (4.5 * scale)) ** 2));
-		// A neighbour counts when it is at least half covered and not an eye.
 		const counts = new Uint8Array(count);
 		for (let index = 0; index < count; index++) counts[index] = coverage[index] < .5 || (eyes && eyes[index]) ? 0 : 1;
 		let output = new Float32Array(count);
@@ -87,13 +68,38 @@
 		return;
 	}
 
-	// The worker is this file at the version the page loaded.
+	const IDLE_RELEASE_MS = 5000;
 	const url = document.currentScript?.src;
 	const pool = [];
 	const jobs = new Map();
 	let next = 0;
 	let jobCount = 0;
+	let idleTimer = 0;
 	let broken = !url || typeof Worker !== "function";
+
+	function clearIdleTimer() {
+		if (!idleTimer) return;
+		if (typeof clearTimeout === "function") clearTimeout(idleTimer);
+		idleTimer = 0;
+	}
+
+	function releasePool() {
+		clearIdleTimer();
+		if (jobs.size > 0) return;
+		for (let index = 0; index < pool.length; index++) {
+			try {
+				pool[index].terminate?.();
+			} catch {}
+		}
+		pool.length = 0;
+		next = 0;
+	}
+
+	function scheduleIdleRelease() {
+		clearIdleTimer();
+		if (jobs.size > 0 || pool.length === 0 || typeof setTimeout !== "function") return;
+		idleTimer = setTimeout(releasePool, IDLE_RELEASE_MS);
+	}
 
 	function worker() {
 		const size = Math.max(1, Math.min(4, (navigator.hardwareConcurrency || 2) - 1));
@@ -103,8 +109,8 @@
 				const job = jobs.get(data.job);
 				jobs.delete(data.job);
 				job?.resolve(data.stops);
+				if (jobs.size === 0) scheduleIdleRelease();
 			};
-			// A worker that cannot start or fails hands its jobs back to the page.
 			created.onerror = (event) => {
 				event.preventDefault?.();
 				broken = true;
@@ -112,6 +118,7 @@
 					jobs.delete(key);
 					job.resolve(lightField(...job.input));
 				}
+				releasePool();
 			};
 			pool.push(created);
 			return created;
@@ -119,10 +126,9 @@
 		return pool[next++ % pool.length];
 	}
 
-	// The field off the main thread when a worker can run, on it otherwise.
-	// The arrays are copied, so the caller keeps its own.
 	function compute(pixels, coverage, eyes, width, height) {
 		if (broken) return Promise.resolve(lightField(pixels, coverage, eyes, width, height));
+		clearIdleTimer();
 		const fallbackInput = [pixels, coverage, eyes, width, height];
 		const pixelsCopy = pixels.slice();
 		const coverageCopy = coverage.slice();
@@ -136,6 +142,7 @@
 				target = worker();
 			} catch {
 				broken = true;
+				releasePool();
 				resolve(lightField(...fallbackInput));
 				return;
 			}

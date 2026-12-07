@@ -3,25 +3,14 @@ import type { Cloud } from "./client.ts";
 import { createKeptReplacements, createSecretCapture, type SecretCaptureTarget } from "./connectors.ts";
 import { array, boundedInteger, CloudShapeError, cloudRecord, cloudUuid, oneOf, timestamp } from "./parse.ts";
 
-/* The company's Digital Post as a member reads it (deploy/first-node/RUNTIME-DIGITAL-POST.md; supabase/CLIENT-CONTRACT.md
- * "Digital Post"): the connection's state (`qorpera_member_digital_post`), the letters the folder holds (its index,
- * digital-post/letters.json, which the platform writes), and an owner's or admin's key saved straight into the company
- * vault (the vault's capture, connector `digital_post`, field `api_key`) or the connection revoked.
- *
- * What a letter says came from a public authority: it is only ever set as text. The index is read leniently: a letter
- * that does not read is left out, never the whole list. */
-
 export const DIGITAL_POST_INDEX_PATH = "digital-post/letters.json";
 export const DIGITAL_POST_CONNECTOR = "digital_post";
-/** The most the index may be: what the platform's writer keeps it under (240 KiB), with room. */
 export const DIGITAL_POST_INDEX_MAX_BYTES = 256 * 1024;
-/** The longest `letter.md` the Mailbox shows; a longer letter opens from its folder. */
 export const DIGITAL_POST_LETTER_MAX_BYTES = 1024 * 1024;
 
 export type DigitalPostStatus = "waiting" | "current" | "failed" | "refused" | "disconnected";
 const STATUSES = ["waiting", "current", "failed", "refused", "disconnected"] as const;
 
-/** What the setup steps show: where to set the system up, the supplier to name and the addresses to list. */
 export interface DigitalPostSupplier {
 	readonly environment: "test" | "production";
 	readonly cvr: string;
@@ -31,9 +20,7 @@ export interface DigitalPostSupplier {
 export interface DigitalPostConnection {
 	readonly connected: boolean;
 	readonly status: DigitalPostStatus;
-	/** The connection's secret, while connected: a new key replaces it, Disconnect revokes it. */
 	readonly secretId?: string;
-	/** Absent until operators set it: Digital Post can't be connected yet. */
 	readonly supplier?: DigitalPostSupplier;
 	readonly systemId?: string;
 	readonly fetchedAt?: string;
@@ -43,10 +30,8 @@ export interface DigitalPostConnection {
 	readonly held: number;
 }
 
-/** A letter as the folder's index lists it. */
 export interface DigitalPostLetter {
 	readonly messageUuid: string;
-	/** Its folder in the company folder, `digital-post/<year>/…`. */
 	readonly folder: string;
 	readonly title: string;
 	readonly sender: string;
@@ -58,13 +43,10 @@ export interface DigitalPostLetter {
 	readonly replyBy?: string;
 	readonly caseId?: string;
 	readonly files: number;
-	/** Whether `letter.md` holds the main document's text. */
 	readonly text: boolean;
 	readonly snippet?: string;
 }
 
-/** An id from Digital Post, a letter's or a system's, as the cloud keeps it: any UUID PostgreSQL takes, in lower case.
- * The runtime's MeMo reader, the SQL and the vault take the same. */
 function digitalPostId(value: unknown): value is string {
 	return typeof value === "string" && POSTGRES_UUID_PATTERN.test(value);
 }
@@ -99,7 +81,6 @@ function systemIdOf(value: unknown): string {
 	return value;
 }
 
-/** The connection's state; on a cloud without the call, nothing is connected. */
 export async function readDigitalPost(
 	cloud: Cloud,
 	environmentId: string,
@@ -168,7 +149,6 @@ function parseLetter(value: unknown): DigitalPostLetter | null {
 	};
 }
 
-/** The letters of the folder's index, newest first; an index that is not one lists none. */
 export function parseDigitalPostLetters(textOfIndex: string): DigitalPostLetter[] {
 	let input: unknown;
 	try {
@@ -188,15 +168,11 @@ export function parseDigitalPostLetters(textOfIndex: string): DigitalPostLetter[
 		.sort((a, b) => Date.parse(b.received) - Date.parse(a.received));
 }
 
-/** A letter's `letter.md` as the Mailbox shows it: its text, and its documents by name. */
 export interface DigitalPostLetterText {
 	readonly text: string;
 	readonly documents: readonly string[];
 }
 
-/** The `## Text` section and the `## Documents` names of a letter's `letter.md` (digital-post-letter-files.ts). The
- * text is the file's last section and may hold any line, a heading too: it runs from the first `## Text` to the end.
- * Every line before it is the platform's own, one line per item. */
 export function parseDigitalPostLetterText(markdown: string): DigitalPostLetterText {
 	const lines = markdown.replace(/\r\n?/g, "\n").split("\n");
 	const textAt = lines.indexOf("## Text");
@@ -213,7 +189,6 @@ export function parseDigitalPostLetterText(markdown: string): DigitalPostLetterT
 		} catch {
 			continue;
 		}
-		// A document is a file of the letter's own folder.
 		if (name && !name.includes("/") && name !== "." && name !== "..") documents.push(name);
 	}
 	return {
@@ -228,10 +203,6 @@ export function parseDigitalPostLetterText(markdown: string): DigitalPostLetterT
 	};
 }
 
-/**
- * Whether a pasted key reads as one Administrativ Adgang shows: the Basic credential of the system's id and its key,
- * base64. The vault checks it again before it seals it; this only spares a member a round trip with a typo.
- */
 export function digitalPostKeyLooksValid(pasted: string): boolean {
 	const compact = pasted.replace(/^\s*Basic\s+/i, "").replace(/\s+/g, "");
 	if (
@@ -255,12 +226,10 @@ export function digitalPostKeyLooksValid(pasted: string): boolean {
 	);
 }
 
-/** Administrativ Adgang, where a member with Digital Post's system administrator right sets the system up. */
 export function digitalPostAdminUrl(environment: DigitalPostSupplier["environment"]): string {
 	return environment === "test" ? "https://admin.test.digitalpost.dk/login" : "https://admin.digitalpost.dk/login";
 }
 
-/** An owner's or admin's calls: the key into the company vault (replacing `existingSecretId`'s), and Disconnect. */
 export interface DigitalPostKeys {
 	save(apiKey: string, existingSecretId: string | undefined, signal?: AbortSignal): Promise<void>;
 	disconnect(secretId: string, signal?: AbortSignal): Promise<void>;
@@ -272,7 +241,6 @@ export function createDigitalPostKeys(
 	fetchImplementation: typeof fetch = fetch,
 ): DigitalPostKeys {
 	const capture = createSecretCapture(cloud, profile, fetchImplementation);
-	// A new key whose send failed keeps its ticket for the next try (connectors.ts): SQL allows one open replacement.
 	const replace = createKeptReplacements(capture);
 	return {
 		async save(apiKey, existingSecretId, signal) {
@@ -286,14 +254,15 @@ export function createDigitalPostKeys(
 				existingSecretId,
 			};
 			const fields = { api_key: apiKey.trim() };
-			// A first connection asks for a fresh ticket each try: one an earlier try saved is refused at the start
-			// (23505), and Settings reads the connection again either way.
-			if (existingSecretId === undefined) await capture.send(await capture.ticket(target), fields, signal);
+			if (existingSecretId === undefined) await capture.send(await capture.ticket(target, signal), fields, signal);
 			else await replace(existingSecretId, target, fields, signal);
 		},
 		async disconnect(secretId, signal) {
 			signal?.throwIfAborted();
-			await cloud.rpc("qorpera_revoke_cloud_secret", { p_profile_id: profile.profileId, p_secret_id: secretId });
+			const args = { p_profile_id: profile.profileId, p_secret_id: secretId };
+			await (signal
+				? cloud.rpc("qorpera_revoke_cloud_secret", args, signal)
+				: cloud.rpc("qorpera_revoke_cloud_secret", args));
 		},
 	};
 }

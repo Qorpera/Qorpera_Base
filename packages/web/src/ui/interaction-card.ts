@@ -32,39 +32,11 @@ import {
 import { appCard, markdown } from "./markdown.ts";
 import { phrase, t } from "./preferences.ts";
 
-/* Cards an agent raises in its thread (THREAD-WIDGETS-DESIGN-20260922.md).
- * One shell for every surface: a quiet header with the agent's name, the
- * title, a state badge; the body per surface; pills at the foot, primary on
- * the left, Skip on the right, as the failed-run line does it. Once answered a
- * card stays in the thread, inert, showing what was chosen. Secret inputs go
- * directly to the vault broker through provideSecret, never into an answer.
- *
- * In a thread (`inThread`) a card that has its answer, or is past its time, is drawn as the exchange it was (Jonas,
- * 13 November 2026, on an answered question: "could we improve that visually too?"): what the agent asked as the
- * agent's bubble, a question's answer as the member's own bubble on their side, and anything else done with the card
- * (saved, handed back, declined, past its time) as one quiet line under the question, marked as a decided approval is.
- * It has no frame, and its label row is kept for a screen reader only: each part tells its time on a hover, as a
- * message does (ui/sent-time-hover.ts).
- *
- * A card that waits for this member in a thread is the one thing there to act on, and says so (Jonas, 13 November
- * 2026: "I still want some form of widget with proposed answers and a clear visual that indicates something to do"):
- * it keeps its frame, a quiet line on a soft shadow (Jonas, 14 November 2026: "the border is red and ugly"), and its
- * head is the agent's figure, waiting, beside "{name} asks you" in the accent colour, in place of the label row (kept
- * for a screen reader). The proposed answers are large pills, and an answer of the member's own has a Send button in
- * its field. Options with pictures are boxes over the pills; an app is linked once. */
-
-/** A body longer than this many lines, or than this many characters as shown, folds behind Show more (ui/card-fold.ts):
- * past what a card the agent may write holds (5 short lines), so a readable card shows whole. */
 const BODY_LINES = 5;
 const BODY_CHARS = 360;
-/** A list item's line. */
 const LIST = /^\s*(?:[-*+]|\d+[.)])\s/;
 
-/** A card's body drawn as a message draws Markdown (lines, lists, folder links), folded when long. `key`: the card's
- * id, which keeps it open across redraws. */
 export function cardBody(text: string, key: string): HTMLElement {
-	// A line right after a list that is no item of it starts a paragraph of its own (such as the link under the bullets),
-	// where Markdown would fold it into the last item; never inside a fenced code block.
 	const lines = text.split("\n");
 	let fenced = false;
 	const shaped = lines.map((line, index) => {
@@ -77,12 +49,9 @@ export function cardBody(text: string, key: string): HTMLElement {
 	return foldLong(body, long, key);
 }
 
-/** An app of the company an option's preview names (`app:<name>`), as the card shows it. */
 export interface InteractionCardApp {
-	/** The app's own title, never its folder name. */
 	readonly title: string;
 	readonly emblem: InterfaceEmblem;
-	/** Its cover's path in the company's folder, read as any other preview picture; null when it has none. */
 	readonly cover: string | null;
 }
 
@@ -103,41 +72,24 @@ function roundLine(round: DecisionRound, context: InteractionCardContext): HTMLE
 export interface InteractionCardContext {
 	agentName: string;
 	memberName: (userId: string | undefined) => string;
-	/** Whether this member may answer (the thread's own member, with write access). */
 	canAnswer: boolean;
-	/** The card stands in a thread: once it has its answer it is drawn as the exchange it was (see above). */
 	inThread?: boolean;
-	/** The card stands in the questions dock (app/views/question-dock.ts), which heads it with the agent's figure and
-	 * "{name} asks you" of its own: the label row is then a screen reader's, as in a thread. */
 	inDock?: boolean;
-	/** The member looking, whose own answer stands on their side of the thread. */
 	viewerId?: string;
-	/** The agent's figure, waiting: the head of a card that waits for this member in a thread. */
 	figure?: () => HTMLElement;
 	reworking?: boolean;
 	round?: DecisionRound;
 	vote?: { answerer: string; own?: true; pick?: (value: string) => void };
-	/** Sends the outcome and answer; the card shows its busy state until it resolves. */
 	answer: (outcome: InteractionOutcome, answer: Record<string, JsonValue>) => Promise<void>;
-	/** A takeover card's Open computer: the agent's computer in the thread (woken when it sleeps), its large view once
-	 * a picture shows; absent when the thread has none. It begins no private hold (Jonas, 14 Nov 2026). */
 	openComputer?: () => void;
-	/** Saves a secret card's value into the company vault and marks the card provided;
-	 * absent when this context cannot reach the vault. */
 	provideSecret?: (value: string) => Promise<void>;
-	/** A secret saved from this card is the company's, not the member's own (app/company.ts secretSavedForCompany): for a
-	 * coding value it decides which repositories' sessions get it, which the card says. */
 	savesForCompany?: boolean;
 	emailDraft?: EmailDraftEditor;
 	loadEmailDraft?: () => Promise<EmailDraftState>;
 	actEmailDraft?: (action: "save" | "send" | "discard", content: EmailDraftContent) => Promise<EmailDraftState>;
 	mailAddress?: MailAddressCalls;
-	/** Reads a picture of the company's folder for an option's preview; null when there is none to show. */
 	image?: (path: string, signal: AbortSignal) => Promise<Blob | null>;
-	/** An app of the company by its name, for an option whose preview names one; undefined when the company has no
-	 * such app, or where the apps cannot be reached. */
 	app?: (name: string) => InteractionCardApp | undefined;
-	/** WHY: optional per-card signal for callers to abort mail_address probes and timers before rerender. */
 	signal?: AbortSignal;
 	now?: number;
 }
@@ -201,7 +153,6 @@ function picture(read: NonNullable<InteractionCardContext["image"]>, path: strin
 			})
 			.catch(() => null);
 		cache.entries.set(path, shown);
-		// A picture that could not be read is read again by the next card that shows it.
 		const reading = shown;
 		void reading.then((url) => {
 			if (!url && active.entries.get(path) === reading) active.entries.delete(path);
@@ -213,14 +164,9 @@ function picture(read: NonNullable<InteractionCardContext["image"]>, path: strin
 type PictureReader = NonNullable<InteractionCardContext["image"]>;
 type AppReader = NonNullable<InteractionCardContext["app"]>;
 
-/** What an app preview shows of the app, to tell whether it is still what the company's apps say: "" for no app. */
 const appShown = (app: InteractionCardApp | undefined) =>
 	app ? JSON.stringify([app.title, app.emblem, app.cover]) : "";
 
-/** The picture area of a visual choice: the picture the agent made, or, for a preview that names an app, that app's
- * cover, or its emblem beside its title. Null when there is nothing to show (Jonas, 13 November 2026, on a question's
- * options: the previews "do not load their visual"): an empty grey frame is no preview, so none is drawn. `coverOnly`:
- * an app's cover or nothing, for the app's own card, which has its emblem and title already. */
 function choicePicture(
 	preview: string,
 	apps: AppReader | undefined,
@@ -232,7 +178,6 @@ function choicePicture(
 		const box = h("span", { class: "choice-picture is-loading", "aria-hidden": "true" });
 		void picture(read, path).then((url) => {
 			box.classList.remove("is-loading");
-			// A picture that is not there, or that cannot be shown, leaves no empty frame behind.
 			if (url) box.append(h("img", { src: url, alt: "", decoding: "async" }));
 			else box.remove();
 		});
@@ -240,8 +185,6 @@ function choicePicture(
 	};
 	const named = /^app:(.+)$/.exec(preview)?.[1];
 	if (named === undefined) return shown(preview);
-	// An app the company has: its cover is a picture of the folder like any other, and with none the app stands for
-	// itself, by its own emblem and title. An app that is not there has nothing to show.
 	const app = isInterfaceName(named) ? apps?.(named) : undefined;
 	if (!app) return null;
 	const cover = app.cover ? shown(app.cover) : null;
@@ -257,19 +200,16 @@ function choicePicture(
 	);
 }
 
-/** A question's options as big pictures to pick from (Jonas, 5 November 2026: a choice between something visual is two
- * big boxes, not a long text). Answered, the boxes stay, inert, the chosen one marked. */
 function visualChoices(
 	options: readonly QuestionOption[],
 	context: InteractionCardContext,
 	pick: ((option: QuestionOption, box: HTMLButtonElement) => void) | null,
 	chosen: ReadonlySet<string>,
-	busy: boolean,
+	isBusy: () => boolean,
 	multi = false,
 	others: HTMLElement | null = null,
 ): HTMLElement {
 	const boxes = options.map((option) => {
-		// A box that previews an app says which, and what of it it shows: refreshAppPreviews brings it up to date.
 		const app = appPreviewName(option.preview);
 		const box = h(
 			"button",
@@ -278,25 +218,22 @@ function visualChoices(
 				class: `choice-box${chosen.has(option.value) ? " is-chosen" : ""}`,
 				...(pick ? {} : { disabled: true }),
 				...(pick && multi ? { "aria-pressed": String(chosen.has(option.value)) } : {}),
-				...(busy ? { "aria-disabled": "true" } : {}),
+				...(isBusy() ? { "aria-disabled": "true" } : {}),
 				dataset: {
 					optionValue: option.value,
 					...(app ? { previewApp: app, previewShown: appShown(context.app?.(app)) } : {}),
 				},
 			},
-			// An option with no preview draws no preview: a box of its own, with its label, and nothing above it.
 			option.preview ? choicePicture(option.preview, context.app, context.image) : null,
 			h("strong", { class: "choice-label" }, option.label),
 			option.description ? h("span", { class: "choice-description" }, option.description) : null,
 		) as HTMLButtonElement;
 		if (pick)
 			box.addEventListener("click", () => {
-				if (!busy) pick(option, box);
+				if (!isBusy()) pick(option, box);
 			});
 		return box;
 	});
-	// An app's option opens the app's own page from its link: the box itself picks. Each app once, however many of the
-	// options show it (two headlines in one concept).
 	const apps = [
 		...new Set(options.map((option) => appPreviewName(option.preview)).filter((name) => name !== undefined)),
 	];
@@ -309,7 +246,6 @@ function visualChoices(
 			? h(
 					"div",
 					{ class: "choice-apps" },
-					// By the app's own title, never its folder name (Jonas, 13 November 2026).
 					h(
 						"div",
 						{ class: "app-cards" },
@@ -318,26 +254,17 @@ function visualChoices(
 				)
 			: null,
 	);
-	// Set through the style object: the page's CSP takes no inline style attribute.
-	// Never fewer than two columns: a lone picture is a box of a choice, not a banner across the card.
+	// WHY: set through style object because CSP forbids inline style attributes.
 	grid.style.setProperty("--choices", String(Math.max(2, Math.min(boxes.length, 3))));
 	return grid;
 }
 
-/** The app an option's preview names (`app:<name>`, a name an app may have), or undefined. */
 function appPreviewName(preview: string | undefined): string | undefined {
 	const name = /^app:(.+)$/.exec(preview ?? "")?.[1];
 	return name !== undefined && isInterfaceName(name) ? name : undefined;
 }
 
-/** Brings every question card under `root` up to the company's apps as they are now (review r1 of #1763, F1): a card
- * drawn before the apps were read showed no preview for an option that names an app, and kept none. Each such option
- * gets the app's cover, or its emblem and title, once the apps are read or when they change, and the app's card under
- * the options its title. Only those parts change, in place: the card itself, a picked option and an answer being
- * typed stay as they are. Called by app/application.ts after each read of the company's apps and each change on its
- * page, as the cards of apps in messages are brought up to date. */
 export function refreshAppPreviews(root: ParentNode, apps: AppReader, read?: PictureReader): void {
-	// The options' boxes, and the app cards of a question's words that carry the app's cover.
 	for (const box of root.querySelectorAll<HTMLElement>(
 		":is(.choice-box, .interaction-body .app-card)[data-preview-app]",
 	)) {
@@ -360,7 +287,7 @@ export function refreshAppPreviews(root: ParentNode, apps: AppReader, read?: Pic
 function mailAddressParts(
 	options: readonly QuestionOption[],
 	calls: MailAddressCalls | undefined,
-	busy: boolean,
+	isBusy: () => boolean,
 	use: (handle: string, refused: (text: string) => void) => void,
 	signal: AbortSignal,
 ): { body: HTMLElement[]; actions: HTMLElement[] } {
@@ -386,14 +313,21 @@ function mailAddressParts(
 		line.classList.toggle("is-ok", tone === "ok");
 		line.classList.toggle("is-error", tone === "error");
 	};
-	const submit = () => {
-		if (!able || mailOff || !check || !handleUsable(check.state)) return;
-		use(input.value, (text) => say(text, "error"));
+	const syncUseDisabled = () => {
+		const state = check?.state ?? "unknown";
+		if (useButton) useButton.disabled = isBusy() || mailOff || !handleUsable(state) || state === "checking";
 	};
-	const useButton = able ? pill(t("Use this address"), submit, "primary", busy) : null;
+	const submit = () => {
+		if (isBusy() || !able || mailOff || !check || !handleUsable(check.state)) return;
+		use(input.value, (text) => {
+			say(text, "error");
+			syncUseDisabled();
+		});
+	};
+	const useButton = able ? pill(t("Use this address"), submit, "primary", isBusy) : null;
 	const draw = () => {
 		const state = check?.state ?? "unknown";
-		if (useButton) useButton.disabled = mailOff || !handleUsable(state) || state === "checking";
+		syncUseDisabled();
 		if (!calls) say(t("The address can be chosen in the chat."), "");
 		else if (!able) say(t("Only founders and admins can choose the address"), "");
 		else if (mailOff) say(t("Company mail is not set up yet."), "error");
@@ -413,6 +347,7 @@ function mailAddressParts(
 	input.addEventListener(
 		"input",
 		() => {
+			if (isBusy()) return;
 			const cleaned = cleanHandle(input.value);
 			if (cleaned !== input.value) input.value = cleaned;
 			check?.set(cleaned);
@@ -448,13 +383,13 @@ function mailAddressParts(
 						pill(
 							handle,
 							() => {
-								if (input.getAttribute("aria-disabled") === "true") return;
+								if (isBusy() || input.getAttribute("aria-disabled") === "true") return;
 								input.value = handle;
 								check?.set(handle);
 								input.focus();
 							},
 							"secondary",
-							busy,
+							isBusy,
 						),
 					),
 				)
@@ -472,9 +407,7 @@ export interface InteractionCardItem {
 	actorUserId: string;
 	request: InteractionRequest;
 	answer?: InteractionAnswer;
-	/** An answer was sent but never reached the agent; the card is open again. */
 	answerFailed?: boolean;
-	/** A member stopped the work that raised the card; it stays open, and an answer starts new work. */
 	chainStopped?: boolean;
 	createdAt: string;
 }
@@ -495,7 +428,6 @@ const SURFACE_LABEL = {
 	credential: phrase("Sign-in"),
 } as const;
 
-/** What an answer did, for every outcome but a question's chosen options. */
 const OUTCOME_LABEL: Record<InteractionOutcome, string> = {
 	answered: phrase("Filled in"),
 	provided: phrase("Saved to the company vault"),
@@ -507,9 +439,6 @@ const OUTCOME_LABEL: Record<InteractionOutcome, string> = {
 	discarded: phrase("Discarded"),
 };
 
-/** The answer as the card shows it: a question's chosen options in the agent's own
- * words, otherwise what the member did. A question or a form the member passed with Skip says so: "Declined" under a
- * question would read as its answer being no. */
 function answerText(request: InteractionRequest, answer: InteractionAnswer): string {
 	if (answer.outcome === "declined" && (request.surface === "question" || request.surface === "form"))
 		return t(OUTCOME_LABEL.dismissed);
@@ -528,16 +457,16 @@ function named(line: string, name: string): (string | HTMLElement)[] {
 	return at < 0 ? [line] : [line.slice(0, at), h("b", null, name), line.slice(at + NAME_MARK.length)];
 }
 
-function pill(label: string, onClick: () => void, kind: "primary" | "secondary" | "quiet", busy: boolean) {
+function pill(label: string, onClick: () => void, kind: "primary" | "secondary" | "quiet", isBusy: () => boolean) {
 	const element = button(
 		label,
 		() => {
-			if (!busy) onClick();
+			if (!isBusy()) onClick();
 		},
 		{ primary: kind === "primary" },
 	);
 	element.classList.add(`interaction-${kind}`);
-	if (busy) element.setAttribute("aria-disabled", "true");
+	if (isBusy()) element.setAttribute("aria-disabled", "true");
 	return element;
 }
 
@@ -546,24 +475,42 @@ export function renderInteractionCard(item: InteractionCardItem, context: Intera
 	if (isGmailDraft(request)) return renderEmailDraftCard(item, context);
 	const state = interactionState(request, item.answer, context.now);
 	let busy = false;
+	const isBusy = () => busy;
 	let card: HTMLElement;
 	let disposeParts: (() => void) | undefined;
+	let disabledByBusy: (HTMLButtonElement | HTMLInputElement)[] = [];
+	const setBusy = (next: boolean) => {
+		busy = next;
+		if (next) {
+			disabledByBusy = [];
+			for (const control of card.querySelectorAll<HTMLButtonElement | HTMLInputElement>("button, input")) {
+				control.setAttribute("aria-disabled", "true");
+				if (!control.disabled) {
+					control.disabled = true;
+					disabledByBusy.push(control);
+				}
+			}
+			return;
+		}
+		for (const control of card.querySelectorAll<HTMLButtonElement | HTMLInputElement>("button, input"))
+			control.removeAttribute("aria-disabled");
+		for (const control of disabledByBusy) control.disabled = false;
+		disabledByBusy = [];
+	};
 	const rerender = () => {
 		disposeParts?.();
 		disposeParts = undefined;
+		if (context.signal?.aborted || !card.isConnected) return;
 		const next = renderInteractionCard(item, { ...context, now: context.now });
 		card.replaceWith(next);
 		card = next;
 	};
 	const answer = (outcome: InteractionOutcome, value: Record<string, JsonValue> = {}) => {
 		if (busy || !context.canAnswer) return;
-		busy = true;
-		for (const control of card.querySelectorAll<HTMLElement>("button, input"))
-			control.setAttribute("aria-disabled", "true");
+		setBusy(true);
 		void context.answer(outcome, value).then(rerender, () => {
-			busy = false;
-			for (const control of card.querySelectorAll<HTMLElement>("button, input"))
-				control.removeAttribute("aria-disabled");
+			if (context.signal?.aborted) return;
+			setBusy(false);
 		});
 	};
 	const open = state === "waiting" && context.canAnswer;
@@ -576,16 +523,13 @@ export function renderInteractionCard(item: InteractionCardItem, context: Intera
 			: undefined;
 	const stateTone = state === "waiting" ? "warn" : state === "answered" ? "ok" : "neutral";
 
-	// The card's own words, drawn as a message's Markdown.
 	const words = request.body ? cardBody(request.body, item.id) : null;
 	const body: (HTMLElement | null)[] = [];
 	const actions: (HTMLElement | null)[] = [];
 	const result: (HTMLElement | null)[] = [];
-	// In a thread a card with its answer is the exchange it was: the bubbles' own classes draw it (styles/conversation.css).
 	const note = typedNote(request, item.answer);
 	const reworking = context.inThread === true && context.reworking === true && note !== undefined;
 	const exchange = context.inThread === true && state !== "waiting" && !reworking;
-	// In a thread a card this member can answer says that it waits for them.
 	const asking = context.inThread === true && open;
 	const mark = (name: "check" | "close") =>
 		exchange
@@ -600,7 +544,6 @@ export function renderInteractionCard(item: InteractionCardItem, context: Intera
 	} else if (state === "answered" && item.answer) {
 		const { answeredBy, answeredAt, pending } = item.answer;
 		const own = !answeredBy || answeredBy === context.viewerId;
-		// A question's answer is what the member said: their bubble. Anything else is what they did: a line.
 		const said = request.surface === "question" && item.answer.outcome === "answered";
 		const who = answeredBy ? context.memberName(answeredBy) : t("You");
 		const asked =
@@ -612,7 +555,6 @@ export function renderInteractionCard(item: InteractionCardItem, context: Intera
 					? t("Your pick, sent by {sender}", { sender: who })
 					: t("{name}'s pick, sent by {sender}", { name: context.memberName(asked), sender: who })
 			: undefined;
-		// Beside the answer: whose it is when it is not the member's own, and that it is on its way.
 		const beside = [sentFor ?? (own ? null : who), pending ? t("Sending") : null].filter(Boolean).join(" · ");
 		const whole = `${sentFor ?? who}${answeredAt ? ` · ${fmtTime(answeredAt)}` : ""}${pending ? ` · ${t("Sending")}` : ""}`;
 		result.push(
@@ -629,9 +571,6 @@ export function renderInteractionCard(item: InteractionCardItem, context: Intera
 					answerText(request, item.answer),
 				),
 				" ",
-				// Who answered, when, and that it is on its way. In a thread the eye gets only `beside` (the time is on a
-				// hover) and a screen reader gets the whole line; both parts are always there, so an answer that is sent
-				// changes words only and its card is kept (views/conversation.ts sameShape).
 				exchange
 					? h(
 							"span",
@@ -673,10 +612,6 @@ export function renderInteractionCard(item: InteractionCardItem, context: Intera
 		const multi = request.payload.multiSelect === true;
 		const custom = request.payload.allowCustom === true;
 		const chosen = new Set<string>();
-		// An app the question's own words link is a card under them already, and is not shown again (Jonas, 14 November
-		// 2026: "the interface reference is there twice"): an option that previews it is a pill like any other, and its
-		// cover stands on that card. Only the options with a picture of their own are boxes, with the other options as
-		// pills under them ("the selections are unfitted"): never a picture's box beside an empty one.
 		const linked = new Map(
 			[...(words?.querySelectorAll<HTMLElement>(".app-card[data-app-name]") ?? [])].map((card) => [
 				card.dataset.appName ?? "",
@@ -704,7 +639,7 @@ export function renderInteractionCard(item: InteractionCardItem, context: Intera
 					new Set(
 						Array.isArray(values) ? values.filter((value): value is string => typeof value === "string") : [],
 					),
-					false,
+					() => false,
 				),
 			);
 		}
@@ -720,21 +655,17 @@ export function renderInteractionCard(item: InteractionCardItem, context: Intera
 			const parts = mailAddressParts(
 				options,
 				context.mailAddress,
-				busy,
+				isBusy,
 				(handle, refused) => {
 					if (busy || !context.mailAddress) return;
-					busy = true;
-					for (const control of card.querySelectorAll<HTMLElement>("button, input"))
-						control.setAttribute("aria-disabled", "true");
+					setBusy(true);
 					void context.mailAddress.choose(handle).then(
 						() => {
 							if (!cardAbort.signal.aborted) rerender();
 						},
 						(error: unknown) => {
 							if (cardAbort.signal.aborted) return;
-							busy = false;
-							for (const control of card.querySelectorAll<HTMLElement>("button, input"))
-								control.removeAttribute("aria-disabled");
+							setBusy(false);
 							refused(
 								error instanceof Error && error.message
 									? error.message
@@ -748,14 +679,14 @@ export function renderInteractionCard(item: InteractionCardItem, context: Intera
 			body.push(...parts.body);
 			actions.push(
 				...parts.actions,
-				pill(t("Skip"), () => answer("declined"), "quiet", busy),
+				pill(t("Skip"), () => answer("declined"), "quiet", isBusy),
 			);
 		} else if (open || vote) {
 			const send = () => {
+				if (busy) return;
 				const values = [...chosen];
 				if (values.length) answer("answered", { values });
 			};
-			// With pictures, the options without a box of their own are these pills under the boxes.
 			const optionButtons = options
 				.filter((option) => !boxed(option))
 				.map((option) => {
@@ -775,7 +706,7 @@ export function renderInteractionCard(item: InteractionCardItem, context: Intera
 							element.setAttribute("aria-pressed", String(chosen.has(option.value)));
 						},
 						option.style === "primary" ? "primary" : "secondary",
-						busy,
+						isBusy,
 					);
 					if (multi && !vote) element.setAttribute("aria-pressed", "false");
 					if (option.description) element.title = option.description;
@@ -807,7 +738,7 @@ export function renderInteractionCard(item: InteractionCardItem, context: Intera
 							context,
 							pickBox,
 							chosen,
-							busy,
+							isBusy,
 							multi && !vote,
 							optionButtons.length
 								? h("div", { class: "interaction-options choice-others" }, ...optionButtons)
@@ -830,11 +761,10 @@ export function renderInteractionCard(item: InteractionCardItem, context: Intera
 						}) as HTMLInputElement)
 					: null;
 			const sendOwn = () => {
+				if (busy) return;
 				const value = field?.value.trim();
 				if (value) answer("answered", { values: [value] });
 			};
-			// In a thread the field has a Send of its own, live once something is typed: Enter is not the only way. A
-			// question that takes several answers has its Send beside the field already.
 			let own: HTMLElement | null = field;
 			if (field && asking && !multi) {
 				const sendOwnButton = h(
@@ -843,30 +773,26 @@ export function renderInteractionCard(item: InteractionCardItem, context: Intera
 					icon("send"),
 				) as HTMLButtonElement;
 				field.addEventListener("input", () => {
-					sendOwnButton.disabled = !field.value.trim();
+					sendOwnButton.disabled = busy || !field.value.trim();
 				});
 				own = h("span", { class: "interaction-own" }, field, sendOwnButton);
 			}
-			const sendButton = multi && !vote ? pill(t("Send"), send, "primary", busy) : null;
-			actions.push(own, sendButton, vote ? null : pill(t("Skip"), () => answer("declined"), "quiet", busy));
+			const sendButton = multi && !vote ? pill(t("Send"), send, "primary", isBusy) : null;
+			actions.push(own, sendButton, vote ? null : pill(t("Skip"), () => answer("declined"), "quiet", isBusy));
 		}
 	} else if (request.surface === "takeover") {
 		const instruction = typeof request.payload.instruction === "string" ? request.payload.instruction : "";
 		if (instruction) body.push(h("p", { class: "interaction-text" }, instruction));
 		if (open) {
 			actions.push(
-				// Open computer takes the member to the agent's computer, where they do what the card asks as it is shared:
-				// nothing begins private typing in the web any more (Jonas, 14 Nov 2026). I'm done says it is done.
-				context.openComputer ? pill(t("Open computer"), context.openComputer, "primary", busy) : null,
-				pill(t("I'm done"), () => answer("handed_back"), context.openComputer ? "secondary" : "primary", busy),
-				pill(t("Skip"), () => answer("dismissed"), "quiet", busy),
+				context.openComputer ? pill(t("Open computer"), context.openComputer, "primary", isBusy) : null,
+				pill(t("I'm done"), () => answer("handed_back"), context.openComputer ? "secondary" : "primary", isBusy),
+				pill(t("Skip"), () => answer("dismissed"), "quiet", isBusy),
 			);
 		}
 	} else if (request.surface === "secret") {
 		const purpose = typeof request.payload.purpose === "string" ? request.payload.purpose : "";
 		if (purpose) body.push(h("p", { class: "interaction-text" }, purpose));
-		// A coding value (20260930693000): an environment variable the agent's coding sessions get, so the card says so
-		// instead of "the agent never sees it".
 		const coding = request.payload.connectorId === "environment";
 		const repository = typeof request.payload.repository === "string" ? request.payload.repository : "";
 		const variable = typeof request.payload.name === "string" ? request.payload.name.toUpperCase() : "";
@@ -882,18 +808,15 @@ export function renderInteractionCard(item: InteractionCardItem, context: Intera
 			const save = () => {
 				const value = field.value;
 				if (!value.trim() || busy || !context.provideSecret) return;
-				busy = true;
-				for (const control of card.querySelectorAll<HTMLElement>("button, input"))
-					control.setAttribute("aria-disabled", "true");
+				setBusy(true);
 				void context.provideSecret(value).then(
 					() => {
 						field.value = "";
 						rerender();
 					},
 					() => {
-						busy = false;
-						for (const control of card.querySelectorAll<HTMLElement>("button, input"))
-							control.removeAttribute("aria-disabled");
+						if (context.signal?.aborted) return;
+						setBusy(false);
 					},
 				);
 			};
@@ -903,7 +826,7 @@ export function renderInteractionCard(item: InteractionCardItem, context: Intera
 				save();
 			});
 			body.push(
-				h("div", { class: "interaction-secret-row" }, field, pill(t("Save securely"), save, "primary", busy)),
+				h("div", { class: "interaction-secret-row" }, field, pill(t("Save securely"), save, "primary", isBusy)),
 			);
 			body.push(
 				h(
@@ -925,7 +848,7 @@ export function renderInteractionCard(item: InteractionCardItem, context: Intera
 					}`,
 				),
 			);
-			actions.push(pill(t("Decline"), () => answer("declined"), "quiet", busy));
+			actions.push(pill(t("Decline"), () => answer("declined"), "quiet", isBusy));
 		} else if (open) {
 			body.push(
 				h(
@@ -935,7 +858,7 @@ export function renderInteractionCard(item: InteractionCardItem, context: Intera
 					` ${t("Saving a secret to the company vault is unavailable here. Do not paste it into chat.")}`,
 				),
 			);
-			actions.push(pill(t("Decline"), () => answer("declined"), "quiet", busy));
+			actions.push(pill(t("Decline"), () => answer("declined"), "quiet", isBusy));
 		}
 	} else if (request.surface === "form") {
 		const domain = typeof request.payload.domain === "string" ? request.payload.domain : "";
@@ -943,7 +866,7 @@ export function renderInteractionCard(item: InteractionCardItem, context: Intera
 		if (state === "waiting") {
 			body.push(h("p", { class: "interaction-note" }, t("Filling a webpage through this card is unavailable.")));
 		}
-		if (open) actions.push(pill(t("Skip"), () => answer("declined"), "quiet", busy));
+		if (open) actions.push(pill(t("Skip"), () => answer("declined"), "quiet", isBusy));
 	} else if (request.surface === "draft") {
 		const subject = typeof request.payload.subject === "string" ? request.payload.subject : "";
 		const text = typeof request.payload.body === "string" ? request.payload.body : "";
@@ -953,7 +876,7 @@ export function renderInteractionCard(item: InteractionCardItem, context: Intera
 			body.push(
 				h("p", { class: "interaction-note" }, t("Sending this draft from here needs a newer version of the app.")),
 			);
-			actions.push(pill(t("Discard"), () => answer("discarded"), "quiet", busy));
+			actions.push(pill(t("Discard"), () => answer("discarded"), "quiet", isBusy));
 		}
 	} else if (request.surface === "credential") {
 		const domain = typeof request.payload.domain === "string" ? request.payload.domain : "";
@@ -970,7 +893,6 @@ export function renderInteractionCard(item: InteractionCardItem, context: Intera
 		);
 	}
 
-	// What the agent asked stands together; a visual choice's pictures stand under it, as wide as the card.
 	const pictures = body.filter((part) => part?.classList.contains("interaction-choices"));
 	card = h(
 		"article",
@@ -994,7 +916,6 @@ export function renderInteractionCard(item: InteractionCardItem, context: Intera
 				class: `interaction-ask${exchange ? " bubble" : ""}`,
 				...(exchange ? { dataset: { sentAt: item.createdAt } } : {}),
 			},
-			// A card that waits for the member in a thread is headed by who asks: the label row is then a screen reader's.
 			asking || reworking || vote
 				? h(
 						"div",
@@ -1020,8 +941,6 @@ export function renderInteractionCard(item: InteractionCardItem, context: Intera
 				: null,
 			h(
 				"header",
-				// Who asks, when, and the card's state. In a thread, and in the questions dock, that already stands over
-				// the card: the row is then a screen reader's alone.
 				{
 					class: `interaction-heading${exchange || asking || reworking || vote || context.inDock === true ? " visually-hidden" : ""}`,
 				},

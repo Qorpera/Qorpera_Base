@@ -373,9 +373,17 @@ describe("sites client", () => {
 		const cloud = cloudWith((name) => (name === "qorpera_list_company_sites" ? [row()] : password));
 		const sites = createWebSites(cloud, { profileId: id(10) });
 		expect(await sites.list()).toEqual([shop]);
-		expect(cloud.rpc).toHaveBeenLastCalledWith("qorpera_list_company_sites", { p_profile_id: id(10) });
+		expect(cloud.rpc).toHaveBeenLastCalledWith(
+			"qorpera_list_company_sites",
+			{ p_profile_id: id(10) },
+			expect.any(AbortSignal),
+		);
 		expect(await sites.password(shop.id)).toEqual({ siteId: shop.id, password: "p", changedAt: timestamp });
-		expect(cloud.rpc).toHaveBeenLastCalledWith("qorpera_company_site_password", { p_site_id: shop.id });
+		expect(cloud.rpc).toHaveBeenLastCalledWith(
+			"qorpera_company_site_password",
+			{ p_site_id: shop.id },
+			expect.any(AbortSignal),
+		);
 		cloud.rpc.mockClear();
 		await expect(sites.password("not-a-site")).rejects.toThrow("Invalid site.");
 		expect(cloud.rpc).not.toHaveBeenCalled();

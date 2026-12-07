@@ -57,7 +57,7 @@
   ! X-Frame-Options
   ! Permissions-Policy
   Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()
-  Content-Security-Policy: sandbox allow-scripts; default-src 'none'; script-src 'sha256-bwHpGhgbig0e9he45LXM/65QkHLqrd0Jtyx/sCvCxxU='; style-src 'unsafe-inline'; img-src data: https:; font-src data:; connect-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'
+  Content-Security-Policy: sandbox allow-scripts; default-src 'none'; script-src 'sha256-xxhYlIilnvHW2zrNY/0FtVdPBfi9P9d2xvDHAnnTPm0='; style-src 'unsafe-inline'; img-src data: https:; font-src data:; connect-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'
   X-Frame-Options: SAMEORIGIN
 /assets/*
   ! Cache-Control

@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-bwHpGhgbig0e9he45LXM/65QkHLqrd0Jtyx/sCvCxxU='; style-src 'unsafe-inline'; img-src data: https:; font-src data:; connect-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-xxhYlIilnvHW2zrNY/0FtVdPBfi9P9d2xvDHAnnTPm0='; style-src 'unsafe-inline'; img-src data: https:; font-src data:; connect-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Email</title>
@@ -76,7 +76,7 @@ img[data-qorpera-broken="1"][alt=""] {
 		Object.defineProperty(target, name, { value, writable: false, configurable: false });
 	for (const name of Object.getOwnPropertyNames(window))
 		if (/^(?:webkit|moz)?RTC/.test(name)) define(window, name, undefined);
-	for (const name of ["Worker", "SharedWorker", "documentPictureInPicture"])
+	for (const name of ["Worker", "SharedWorker", "ServiceWorker", "ServiceWorkerContainer", "ServiceWorkerRegistration", "documentPictureInPicture"])
 		if (name in window) define(window, name, undefined);
 	for (const [target, name] of [
 		[Element.prototype, "setHTMLUnsafe"],
@@ -100,11 +100,70 @@ img[data-qorpera-broken="1"][alt=""] {
 	const unlisten = EventTarget.prototype.removeEventListener;
 	const dataOf = Object.getOwnPropertyDescriptor(MessageEvent.prototype, "data").get;
 	const FORBIDDEN =
-		"script, style, noscript, iframe, frame, frameset, object, embed, applet, portal, fencedframe, base, meta, link, template, foreignobject, animate, animatemotion, animatetransform, set, feimage";
+		"script, style, noscript, noframes, iframe, frame, frameset, object, embed, applet, portal, fencedframe, base, meta, link, audio, video, source, track, template, textarea, select, option, input, canvas, dialog, foreignobject, animate, animatemotion, animatetransform, set, feimage, handler, listener";
+	const BLOCKED_ATTRS = new Set([
+		"srcdoc",
+		"formaction",
+		"action",
+		"method",
+		"enctype",
+		"ping",
+		"autofocus",
+		"autoplay",
+		"shadowrootmode",
+		"shadowroot",
+		"integrity",
+		"nonce",
+		"is",
+		"poster",
+		"cite",
+		"longdesc",
+		"lowsrc",
+		"dynsrc",
+	]);
+	const SVG_URL_ATTRS = new Set([
+		"fill",
+		"stroke",
+		"filter",
+		"mask",
+		"clip-path",
+		"marker",
+		"marker-start",
+		"marker-mid",
+		"marker-end",
+		"cursor",
+	]);
+	const DATA_IMAGE_RE = /^data:image\/(?:png|jpe?g|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon);base64,[A-Za-z0-9+/=\s]+$/i;
 	const guard = document.querySelector("style[data-qorpera-guard]");
 	const root = document.createElement("div");
 	root.setAttribute("data-qorpera-mail-root", "");
 	document.body.insertBefore(root, document.body.firstChild);
+
+	const neutralizePosition = (style) => {
+		if (!style) return;
+		const pos = style.position;
+		if (pos === "fixed" || pos === "sticky") {
+			style.setProperty("position", "static", style.getPropertyPriority("position"));
+		}
+	};
+
+	const neutralizeCssRules = (rules) => {
+		if (!rules) return;
+		for (let i = 0; i < rules.length; i += 1) {
+			const rule = rules[i];
+			if (rule.style) neutralizePosition(rule.style);
+			if (rule.cssRules) neutralizeCssRules(rule.cssRules);
+		}
+	};
+
+	const scrubRemoteCss = (css) =>
+		css
+			.replace(/@(?:import|charset|namespace)\b[^;{}]*(?:;|$)/gi, "")
+			.replace(/url\s*\(([^)]*)\)/gi, (match, inner) => {
+				const raw = inner.trim().replace(/^(['"])([\s\S]*)\1$/, "$2").trim();
+				return DATA_IMAGE_RE.test(raw) ? match : "none";
+			})
+			.replace(/(?:-webkit-)?(?:image-set|cross-fade)\s*\([^)]*\)|(?<![A-Za-z0-9_-])(?:image|src|expression)\s*\([^)]*\)/gi, "none");
 
 	let port = null;
 	let lastHeight = -1;
@@ -141,19 +200,28 @@ img[data-qorpera-broken="1"][alt=""] {
 
 	const render = (payload) => {
 		if (!payload || typeof payload !== "object") return;
+		const allowRemote = payload.allowRemoteImages !== false;
 		for (const old of document.head.querySelectorAll("style[data-qorpera-email-style]")) old.remove();
 		if (Array.isArray(payload.styles)) {
 			for (const css of payload.styles) {
 				if (typeof css !== "string" || !css) continue;
 				const style = document.createElement("style");
 				style.setAttribute("data-qorpera-email-style", "");
-				style.textContent = css;
+				style.textContent = allowRemote ? css : scrubRemoteCss(css);
 				document.head.insertBefore(style, guard);
+				if (style.sheet) {
+					try {
+						neutralizeCssRules(style.sheet.cssRules);
+					} catch {}
+				}
 			}
 		}
 		root.removeAttribute("dir");
 		root.style.cssText = "";
-		if (typeof payload.bodyStyle === "string" && payload.bodyStyle) root.style.cssText = payload.bodyStyle;
+		if (typeof payload.bodyStyle === "string" && payload.bodyStyle) {
+			root.style.cssText = allowRemote ? payload.bodyStyle : scrubRemoteCss(payload.bodyStyle);
+			neutralizePosition(root.style);
+		}
 		if (typeof payload.bodyBg === "string" && payload.bodyBg && !root.style.backgroundColor)
 			root.style.backgroundColor = payload.bodyBg;
 		if (payload.bodyDir === "ltr" || payload.bodyDir === "rtl" || payload.bodyDir === "auto")
@@ -162,9 +230,44 @@ img[data-qorpera-broken="1"][alt=""] {
 		const parsed = new DOMParser().parseFromString(`<!doctype html><body>${html}</body>`, "text/html");
 		for (const bad of parsed.body.querySelectorAll(FORBIDDEN)) bad.remove();
 		for (const el of parsed.body.querySelectorAll("*")) {
+			const tag = el.localName.toLowerCase();
 			for (const attr of Array.from(el.attributes)) {
-				if (attr.name.toLowerCase().startsWith("on")) el.removeAttribute(attr.name);
+				const lower = attr.name.toLowerCase();
+				if (lower.startsWith("on") || BLOCKED_ATTRS.has(lower)) {
+					el.removeAttribute(attr.name);
+					continue;
+				}
+				if (SVG_URL_ATTRS.has(lower)) {
+					const trimmed = attr.value.trim();
+					if (/url\s*\(/i.test(trimmed) && !/^url\(\s*['"]?#[A-Za-z0-9_-]+['"]?\s*\)$/i.test(trimmed))
+						el.removeAttribute(attr.name);
+					continue;
+				}
+				if (lower === "href" || lower === "xlink:href") {
+					const trimmed = attr.value.trim();
+					if (tag === "a" || tag === "area") {
+						if (!/^(?:https?:|mailto:|#)/i.test(trimmed)) el.removeAttribute(attr.name);
+					} else if (!(tag === "use" && /^#[A-Za-z0-9_-]+$/.test(trimmed))) {
+						el.removeAttribute(attr.name);
+					}
+					continue;
+				}
+				if (lower === "src") {
+					if (tag !== "img" || (!allowRemote && !DATA_IMAGE_RE.test(attr.value.trim()))) el.removeAttribute(attr.name);
+					continue;
+				}
+				if (lower === "srcset") {
+					if (tag !== "img" || (!allowRemote && /https?:|\/\//i.test(attr.value))) el.removeAttribute(attr.name);
+					continue;
+				}
+				if (lower === "background" && !allowRemote && !DATA_IMAGE_RE.test(attr.value.trim())) {
+					el.removeAttribute(attr.name);
+				}
 			}
+			if (!allowRemote && el.hasAttribute("style")) {
+				el.setAttribute("style", scrubRemoteCss(el.getAttribute("style") || ""));
+			}
+			if (el.style) neutralizePosition(el.style);
 		}
 		const fragment = document.createDocumentFragment();
 		while (parsed.body.firstChild) fragment.appendChild(document.adoptNode(parsed.body.firstChild));

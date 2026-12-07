@@ -125,7 +125,64 @@ const DOMAIN_CHECK_REASONS = new Set<DomainCheckReason>([
 	"txt_verification_missing",
 	"domain_not_found",
 ]);
-const SECOND_LEVEL_LABELS = new Set(["ac", "co", "com", "edu", "gov", "ltd", "net", "nom", "org", "plc", "sch"]);
+const MULTI_LABEL_PUBLIC_SUFFIXES = new Set([
+	"ac.jp",
+	"ac.nz",
+	"ac.uk",
+	"co.id",
+	"co.il",
+	"co.in",
+	"co.jp",
+	"co.ke",
+	"co.kr",
+	"co.nz",
+	"co.th",
+	"co.uk",
+	"co.za",
+	"com.ar",
+	"com.au",
+	"com.br",
+	"com.cn",
+	"com.eg",
+	"com.hk",
+	"com.mx",
+	"com.my",
+	"com.ng",
+	"com.ph",
+	"com.pl",
+	"com.sa",
+	"com.sg",
+	"com.tr",
+	"com.tw",
+	"com.ua",
+	"com.vn",
+	"edu.au",
+	"go.jp",
+	"gov.au",
+	"gov.br",
+	"gov.uk",
+	"govt.nz",
+	"ltd.uk",
+	"me.uk",
+	"ne.jp",
+	"net.au",
+	"net.br",
+	"net.cn",
+	"net.in",
+	"net.nz",
+	"net.uk",
+	"or.jp",
+	"or.kr",
+	"org.au",
+	"org.br",
+	"org.cn",
+	"org.in",
+	"org.nz",
+	"org.uk",
+	"org.za",
+	"plc.uk",
+	"sch.uk",
+]);
 const DNS_SHOPS: readonly (readonly [suffix: string, shop: string])[] = [
 	["one.com", "one.com"],
 	["simply.com", "Simply.com"],
@@ -192,7 +249,7 @@ export function registrableDomain(hostname: string): string {
 	const labels = cleanHostname(hostname).split(".");
 	const tld = labels.at(-1) ?? "";
 	const second = labels.at(-2) ?? "";
-	const size = labels.length > 2 && tld.length === 2 && SECOND_LEVEL_LABELS.has(second) ? 3 : 2;
+	const size = labels.length > 2 && MULTI_LABEL_PUBLIC_SUFFIXES.has(`${second}.${tld}`) ? 3 : 2;
 	return labels.slice(-size).join(".");
 }
 
@@ -206,10 +263,10 @@ export function shopHostname(name: string, hostname: string): string {
 export function siteDnsRecords(hostname: string, dns: SiteDnsSetup): SiteDnsRecord[] {
 	const records: SiteDnsRecord[] = [];
 	const host = shopHostname(hostname, hostname);
-	if (dns.recordType === "A" && dns.ipv4) {
-		records.push({ type: "A", host, value: dns.ipv4 });
+	if (dns.recordType === "A") {
+		if (dns.ipv4) records.push({ type: "A", host, value: dns.ipv4 });
 		if (dns.ipv6) records.push({ type: "AAAA", host, value: dns.ipv6 });
-	} else if (dns.cnameTarget) {
+	} else if (dns.recordType === "CNAME" && dns.cnameTarget) {
 		records.push({ type: "CNAME", host, value: dns.cnameTarget });
 	}
 	records.push({ type: "TXT", host: shopHostname(dns.txtHost, hostname), value: dns.txtValue });
@@ -432,12 +489,17 @@ export function parseUpdatedSiteSlug(value: unknown, siteId: string): UpdatedSit
 	} catch {
 		throw new Error("Invalid site address response.");
 	}
+	const native = NATIVE_SITE_HOST.exec(parsedUrl.hostname);
 	if (
 		parsedUrl.protocol !== "https:" ||
 		parsedUrl.username ||
 		parsedUrl.password ||
 		parsedUrl.search ||
-		parsedUrl.hash
+		parsedUrl.hash ||
+		!native ||
+		native[1] !== input.slug ||
+		native[2] !== undefined ||
+		input.url !== `https://${parsedUrl.hostname}/`
 	) {
 		throw new Error("Invalid site address response.");
 	}

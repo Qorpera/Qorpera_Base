@@ -18,18 +18,10 @@ import {
 import { phrase, t } from "./preferences.ts";
 import { designPx } from "./scale.ts";
 
-/* Agent figures: the approved visual system, vendored under
- * `public/assets/avatars` and loaded by `index.html` before this bundle. This
- * module is the only place that touches those globals.
- *
- * Original artwork uses the Assets Room's 2D Motion Studio. Activity is a
- * presentation option only; the shell defaults to Idle. */
-
 interface MotionAvatar {
 	id: string;
 	name: string;
 	color: string;
-	origin: string;
 }
 interface AvatarGlobals {
 	QORPERA_MOTION_MODEL: {
@@ -51,8 +43,6 @@ function globals(): AvatarGlobals | undefined {
 	return scope as AvatarGlobals;
 }
 
-/** Shared approved artwork for static composites, using the same recolouring
- * and dark-surface shade as individual agent figures. */
 export function figureArtwork(): FigureArtwork | undefined {
 	const scope = globals();
 	if (
@@ -71,7 +61,6 @@ export function figureArtwork(): FigureArtwork | undefined {
 	};
 }
 
-/** The figures on offer, in the shared order (cloud-client staff-characters): the runtime walks the same list. */
 export const FIGURE_IDS = STAFF_CHARACTER_IDS;
 export type FigureId = StaffCharacterId;
 
@@ -90,28 +79,19 @@ const FIGURE_NAMES: Record<FigureId, string> = {
 	puzzle: phrase("puzzle"),
 };
 
-/** A figure's spoken name in the chosen language. */
 export function figureName(figure: FigureId): string {
 	return t(FIGURE_NAMES[figure]);
 }
 
-/* The shared resolution rules (cloud-client staff-characters), so a company's
- * saved appearance means the same thing in every client and on the agent's
- * desktop. The founding agent's template is not a hireable one. */
 const FIGURE_BY_TEMPLATE: Record<string, FigureId> = { "co-founder": "crown", ...STAFF_CHARACTER_BY_TEMPLATE };
 const COLOR_TOKENS: Record<string, string> = Object.fromEntries(
 	Object.entries(AGENT_COLOUR_HEX).map(([colour, hex]) => [`qorpera-${colour}`, hex]),
 );
 
-/** The hex of an agent colour name (`coral`), as `agent.md` and interface files write it. */
 export function colourNameHex(colour: string): string | undefined {
 	return COLOR_TOKENS[`qorpera-${colour}`];
 }
 
-/** The figure a saved appearance resolves to: the stored one when it is still
- * in the roster (a retired one's replacement: a saved ghost is drawn as the
- * moon), else the template's, else a stable one derived from identity so two
- * clients agree without anybody writing. */
 export function figureFor(agent: Pick<HostedStaffAgent, "id" | "displayName" | "appearance" | "templateId">): FigureId {
 	const saved = drawnStaffCharacter(agent.appearance?.creature);
 	if (saved) return saved;
@@ -123,13 +103,10 @@ export function figureFor(agent: Pick<HostedStaffAgent, "id" | "displayName" | "
 	return FIGURE_IDS[seed % FIGURE_IDS.length] ?? "crown";
 }
 
-/** The eleven creation colours, in the order the workspace's picker shows
- * them. Empty when the vendored scripts are absent. */
 export function PALETTE(): { name: string; color: string }[] {
 	return globals()?.QORPERA_AVATAR_APPEARANCE.palette ?? [];
 }
 
-/** The palette's names (avatar-appearance.js), so each has its Danish. */
 const COLOR_NAMES: readonly string[] = [
 	phrase("Charcoal"),
 	phrase("Brown"),
@@ -144,7 +121,6 @@ const COLOR_NAMES: readonly string[] = [
 	phrase("Slate"),
 ];
 
-/** A palette colour's spoken name in the chosen language. */
 export function colorName(name: string): string {
 	return COLOR_NAMES.includes(name) ? t(name) : name;
 }
@@ -153,7 +129,6 @@ function palette(): string[] {
 	return PALETTE().map((entry) => entry.color);
 }
 
-/** A figure's own shade, which bypasses recolouring entirely. */
 export function nativeColorOf(figure: FigureId): string {
 	return nativeColor(figure);
 }
@@ -163,10 +138,6 @@ function nativeColor(figure: FigureId): string {
 	return model?.color ?? "#fcb51b";
 }
 
-/** The colour an agent is drawn in, the Co-Founder's too: a palette token, a
- * palette hex, the nearest palette colour for a retired choice, else the
- * figure's own shade (an agent whose file names no colour is `native`). A
- * retired colour is never written back just by rendering it. */
 export function agentColor(
 	agent: Pick<HostedStaffAgent, "id" | "displayName" | "appearance" | "templateId">,
 	figure = figureFor(agent),
@@ -183,8 +154,61 @@ export function agentColor(
 	return [...choices].sort((left, right) => distance(left) - distance(right))[0] ?? nativeColor(figure);
 }
 
-/* Views build and insert figures synchronously. Sweep after DOM changes so
- * removed rigs are disposed even if no later figure is mounted. */
+const detachedWatchers = new Map<Element, () => void>();
+let sharedObserver: MutationObserver | undefined;
+let sharedSweepQueued = false;
+
+function runSharedSweep(): void {
+	sharedSweepQueued = false;
+	for (const [node, onDetached] of [...detachedWatchers]) {
+		if (node.isConnected) continue;
+		detachedWatchers.delete(node);
+		onDetached();
+	}
+	if (detachedWatchers.size === 0) {
+		sharedObserver?.disconnect();
+		sharedObserver = undefined;
+	}
+}
+
+function scheduleSharedSweep(): void {
+	if (sharedSweepQueued) return;
+	sharedSweepQueued = true;
+	queueMicrotask(runSharedSweep);
+}
+
+function mayAffectWatched(records: readonly MutationRecord[]): boolean {
+	for (let i = 0; i < records.length; i++) {
+		const removed = records[i]!.removedNodes;
+		for (let j = 0; j < removed.length; j++) {
+			const node = removed[j]!;
+			if (node.nodeType !== Node.ELEMENT_NODE) continue;
+			const el = node as Element;
+			if (detachedWatchers.has(el) || el.childElementCount > 0) return true;
+		}
+	}
+	return false;
+}
+
+export function watchDetachedNode(node: Element, onDetached: () => void): void {
+	detachedWatchers.set(node, onDetached);
+	if (!sharedObserver) {
+		sharedObserver = new MutationObserver((records) => {
+			if (mayAffectWatched(records)) scheduleSharedSweep();
+		});
+		sharedObserver.observe(document.documentElement, { childList: true, subtree: true });
+	}
+	scheduleSharedSweep();
+}
+
+export function unwatchDetachedNode(node: Element): void {
+	detachedWatchers.delete(node);
+	if (detachedWatchers.size === 0) {
+		sharedObserver?.disconnect();
+		sharedObserver = undefined;
+	}
+}
+
 interface ParkedFigure {
 	figure: FigureId;
 	color: string | undefined;
@@ -194,52 +218,20 @@ interface LiveFigure extends ParkedFigure {
 	host: HTMLElement;
 	rig: FigureMotion;
 }
-const live = new Set<LiveFigure>();
 const liveByHost = new Map<Element, LiveFigure>();
 const parked = new WeakMap<HTMLElement, ParkedFigure>();
-let observer: MutationObserver | undefined;
-let sweepQueued = false;
-
-function sweep(): void {
-	sweepQueued = false;
-	for (const entry of live) {
-		if (entry.host.isConnected) continue;
-		entry.rig.dispose();
-		live.delete(entry);
-		liveByHost.delete(entry.host);
-		parked.set(entry.host, { figure: entry.figure, color: entry.color, options: entry.options });
-		entry.host.dataset.figureDisposed = "true";
-	}
-	if (!live.size) {
-		observer?.disconnect();
-		observer = undefined;
-	}
-}
-
-function scheduleSweep(): void {
-	if (sweepQueued) return;
-	sweepQueued = true;
-	queueMicrotask(sweep);
-}
 
 export interface FigureOptions {
-	/** Initial rendered size; resizing is tracked from the actual element. */
 	size?: number;
-	/** A settled pose with no animation. */
 	still?: boolean;
 	activity?: Activity;
 	identity?: string;
 	className?: string;
-	/** What waits on the member, if anything does: a question ("question") or anything else ("bang"). A figure
-	 * that needs them becomes that symbol in its own colour; one that works comes back as it now and then. */
 	ask?: Ask;
-	/** Left alone, the figure still blinks, looks around and moves now and then. */
 	alive?: boolean;
 	gaze?: Gaze;
 }
 
-/** A short act on a figure built here (`figureElement`'s host): "cheer" when its work is done. Nothing happens on
- * any other element, or for a member who wants no motion. */
 export function playFigure(host: Element | null | undefined, kind: Moment): void {
 	if (!host) return;
 	liveByHost.get(host)?.rig.play(kind);
@@ -265,15 +257,14 @@ function mountFigure(host: HTMLElement, figure: FigureId, color: string | undefi
 		options,
 	);
 	const entry: LiveFigure = { host, rig, figure, color, options };
-	live.add(entry);
 	liveByHost.set(host, entry);
-	if (!observer) {
-		observer = new MutationObserver((records) => {
-			if (records.some((record) => record.removedNodes.length > 0)) scheduleSweep();
-		});
-		observer.observe(document.documentElement, { childList: true, subtree: true });
-	}
-	scheduleSweep();
+	watchDetachedNode(host, () => {
+		if (liveByHost.get(host) !== entry) return;
+		entry.rig.dispose();
+		liveByHost.delete(host);
+		parked.set(host, { figure: entry.figure, color: entry.color, options: entry.options });
+		host.dataset.figureDisposed = "true";
+	});
 }
 
 export function reviveFigures(root: ParentNode): void {
@@ -301,7 +292,6 @@ export function figureElement(figure: FigureId, color?: string, options: FigureO
 	return host;
 }
 
-/** The figure for one agent, resolved from its saved appearance. */
 export function agentFigure(
 	agent: Pick<HostedStaffAgent, "id" | "displayName" | "appearance" | "templateId"> | undefined,
 	fallbackName = "",

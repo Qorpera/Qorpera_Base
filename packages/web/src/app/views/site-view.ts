@@ -5,75 +5,43 @@ import { h, icon } from "../../ui/dom.ts";
 import { presentationLocale, t } from "../../ui/preferences.ts";
 import type { CompanyLiveSource } from "../interface-apps.ts";
 
-/* One of the company's websites, live, with its numbers (company views step 4, slice V2; Jonas, 14 Nov 2026: "Yes,
- * platform draws it"; the bar is the sketch's screen 38, without its heat glows). One big window: the real site in a
- * frame, opened with a member's pass, so no password is asked; its address above it, Reload, and a link out to it in a
- * new tab. Beside it on a wide page, under it on a narrow one: how many people are on the site now, a quiet line with
- * today's visits, one curve of the last 24 hours, and the three pages seen most today, each of which moves the frame to
- * that page.
- *
- * - The pass (`qorpera_site_member_pass`, V1) is good once, for a minute, on the site's own host. The frame first loads
- *   the site door (public/site-door/), a page of this app's own that holds a frame of its own; the view hands it the
- *   pass by postMessage, and the door posts it to `https://<host>/__qorpera/member` into the frame it holds, never in
- *   an address; site-serve opens the site's own session in that frame and answers with the page. The door is a page of its own because the site's host takes a
- *   pass only with this app's exact Origin, and this app sends no referrer, under which a form of its own would say
- *   `Origin: null`; the door alone sends its origin. A fresh pass is asked on open, on Reload and for each page picked.
- * - The door holds the frame the site shows in: the app frames only its own pages, and only the door's policy frames
- *   the sites' hosts (public/_headers), so no other frame of the app (a Company File page, an interface app) can go to
- *   one. The door says when the site's page has loaded. The frames are sandboxed so neither can move this app's page.
- * - The numbers are the company's own (`qorpera/site-now`, `site-hours`, `site-pages`), watched through CompanyNumbers
- *   only while the view is open; each is asked again on its own clock. A number that can't be read is a quiet dash.
- * - Members never see how: no pass, host or step is named. */
-
-/** What the view needs of the app. */
 export interface SiteViewHost {
-	/** The website as the company last read it; undefined once it is no live website of the company. */
 	site(): CompanySite | undefined;
-	/** A member's pass into the site (V1). */
 	pass(site: CompanySite, signal: AbortSignal): Promise<SiteMemberPass>;
-	/** The company's numbers, asked and watched as the member; absent where none can be asked. */
 	readonly numbers?: CompanyLiveSource;
-	/** The company's own time zone, whose day "today" is: the cloud counts days in it. */
 	timeZone(): string | null | undefined;
 	readonly siteAlone?: boolean;
+	readonly handshakeTimeoutMs?: number;
 }
 
-/** The site door, beside index.html, and the words it and the view speak (public/site-door/door.js). */
 export const SITE_DOOR_URL = "./site-door/";
 export const SITE_DOOR_READY = "qorpera-site-door-ready";
 export const SITE_DOOR_PASS = "qorpera-site-door";
 export const SITE_DOOR_SHOWN = "qorpera-site-door-shown";
 
-/** The numbers' zone while the company has none, the rule the cloud holds (20260930767000). */
 const DEFAULT_ZONE = "Europe/Copenhagen";
-/** The sandbox the site runs in: its own origin, scripts, forms and windows of its own; never this app's page. */
 const SANDBOX = "allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox";
-/** The hours the curve draws. */
+const DEFAULT_HANDSHAKE_TIMEOUT_MS = 15_000;
 const HOURS = 24;
-/** The pages listed. */
 const PAGES = 3;
 const DASH = "–";
 
-/** One page of the site as the counts name it (a file of its live version) and as its address has it. */
 export interface SitePage {
 	readonly path: string;
 	readonly views: number;
 }
 
-/** What the view shows of the numbers: undefined where they can't be read (yet). */
 interface Numbers {
 	now?: { here: number; visits: number };
 	hours?: number[];
 	pages?: SitePage[];
 }
 
-/** A count in an answer: a whole number from 0 (a bigint may come as text). */
 function count(value: unknown): number | undefined {
 	const number = typeof value === "string" && /^\d{1,15}$/.test(value) ? Number(value) : value;
 	return typeof number === "number" && Number.isSafeInteger(number) && number >= 0 ? number : undefined;
 }
 
-/** The answer's rows of the site `slug`, each as a record by column; undefined when the answer has not the columns. */
 function rowsOf(
 	answer: CloudMemberDataAnswer,
 	slug: string,
@@ -85,7 +53,6 @@ function rowsOf(
 		.filter((row) => row.site === slug);
 }
 
-/** `site-now`: who is here now and today's visits. */
 export function readNow(answer: CloudMemberDataAnswer, slug: string): Numbers["now"] {
 	const row = rowsOf(answer, slug, ["here_now", "visits_today"])?.[0];
 	const here = count(row?.here_now);
@@ -93,7 +60,6 @@ export function readNow(answer: CloudMemberDataAnswer, slug: string): Numbers["n
 	return here === undefined || visits === undefined ? undefined : { here, visits };
 }
 
-/** `site-hours`: the visits of the last 24 hours, oldest first, this hour last. */
 export function readHours(answer: CloudMemberDataAnswer, slug: string): number[] | undefined {
 	const rows = rowsOf(answer, slug, ["hour", "visits"]);
 	if (!rows?.length) return undefined;
@@ -104,7 +70,6 @@ export function readHours(answer: CloudMemberDataAnswer, slug: string): number[]
 	return visits.every((value) => value !== undefined) ? (visits as number[]) : undefined;
 }
 
-/** `site-pages`: the pages seen most, most seen first. */
 export function readPages(answer: CloudMemberDataAnswer, slug: string): SitePage[] | undefined {
 	const rows = rowsOf(answer, slug, ["path", "views"]);
 	if (!rows) return undefined;
@@ -117,8 +82,6 @@ export function readPages(answer: CloudMemberDataAnswer, slug: string): SitePage
 	return pages.sort((a, b) => b.views - a.views).slice(0, PAGES);
 }
 
-/** A page's address on the site, from the file the counts name: `index.html` is `/`, `shop/index.html` is `/shop/`,
- * any other file its own path. Undefined for a name that is no plain path. */
 export function pageAddress(path: string): string | undefined {
 	if (!/^[A-Za-z0-9._~!$&'()*+,;=:@%/-]{1,512}$/.test(path) || path.startsWith("/") || path.split("/").includes(".."))
 		return undefined;
@@ -127,15 +90,11 @@ export function pageAddress(path: string): string | undefined {
 	return `/${path}`;
 }
 
-/** A path segment as a member reads it: percent-decoded, without a .html or .htm ending, dashes and underscores as
- * spaces, its first letter a capital. */
 function readableSegment(segment: string): string {
 	let text = segment;
 	try {
 		text = decodeURIComponent(segment);
-	} catch {
-		/* A broken escape stays as it is. */
-	}
+	} catch {}
 	text = text
 		.replace(/\.html?$/i, "")
 		.replace(/[-_]+/g, " ")
@@ -145,9 +104,6 @@ function readableSegment(segment: string): string {
 	return text.charAt(0).toLocaleUpperCase(presentationLocale()) + text.slice(1);
 }
 
-/** The names the top pages show, by their addresses on the site: the front page as `front`, any other by its last
- * segment made readable ("/lampen/" "Lampen", "/saadan-virker-den.html" "Saadan virker den"); two that would read the
- * same each take their parent's name before theirs ("Om os · Kontakt"). Never a path: members see no technical text. */
 export function pageNames(addresses: readonly string[], front: string): string[] {
 	const parts = addresses.map((address) => address.split("/").filter(Boolean));
 	const names = parts.map((segments) => (segments.length ? readableSegment(segments.at(-1)!) : front));
@@ -161,7 +117,6 @@ export function pageNames(addresses: readonly string[], front: string): string[]
 	});
 }
 
-/** The company's day today, YYYY-MM-DD in its zone (its own, or the cloud's default when it has none or an unknown one). */
 export function companyToday(zone: string | null | undefined, now = new Date()): string {
 	const format = (timeZone: string) =>
 		new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" }).format(now);
@@ -172,7 +127,6 @@ export function companyToday(zone: string | null | undefined, now = new Date()):
 	}
 }
 
-/** The site's address as a member reads it: its host, and its path where it has one (an old link). */
 export function shownAddress(url: string): string {
 	try {
 		const parsed = new URL(url);
@@ -192,6 +146,7 @@ export class SiteView {
 	readonly #frame: HTMLIFrameElement;
 	readonly #glass: HTMLElement;
 	readonly #cover: HTMLElement;
+	readonly #coverRetry: HTMLButtonElement;
 	readonly #address: HTMLElement;
 	readonly #out: HTMLAnchorElement;
 	readonly #title: HTMLElement;
@@ -202,23 +157,17 @@ export class SiteView {
 	readonly #curve: SVGSVGElement;
 	readonly #pages: HTMLElement;
 	readonly #numbers: Numbers = {};
-	/** The open in flight: a newer one ends it. */
 	#opening: AbortController | undefined;
-	/** A page has shown in the frame since the view opened. */
 	#shown = false;
-	/** The door is opening in the frame to post this pass, at this path of the site. */
 	#pending: { action: string; pass: string; path: string | undefined } | undefined;
-	/** The door was handed a pass: its word that the site's page loaded shows the site. */
 	#awaiting = false;
+	#handshakeTimer: ReturnType<typeof setTimeout> | undefined;
 	#parked = false;
 	#doorWindow: Window | null = null;
-	/** The day today's pages are watched for, and their watch (undefined while it is not running). */
 	#pagesDay: string | undefined;
 	#pagesWatch: number | undefined;
-	/** The questions watched or being asked now, by name: one that failed is asked again on the minute. */
 	readonly #following = new Set<string>();
 	#drawnSite: string | undefined;
-	/** The site was no live website of the company at the last update. */
 	#gone = false;
 
 	constructor(host: SiteViewHost, slug: string, signal: AbortSignal) {
@@ -233,8 +182,6 @@ export class SiteView {
 			referrerpolicy: "no-referrer",
 			title: slug,
 		});
-		// The door in the frame says it is ready, and that the site's page loaded. Ready, it is handed the pass it opened
-		// for, once, and only to this app's origin.
 		window.addEventListener(
 			"message",
 			(event) => {
@@ -243,6 +190,7 @@ export class SiteView {
 				if (!door || event.source !== door || event.origin !== location.origin) return;
 				if (data?.type === SITE_DOOR_SHOWN) {
 					if (!this.#awaiting) return;
+					this.#clearHandshakeTimer();
 					this.#shown = true;
 					this.#glass.classList.add("is-shown");
 					this.#glass.classList.remove("is-opening");
@@ -277,10 +225,21 @@ export class SiteView {
 			},
 			{ signal: this.#lifetime.signal },
 		);
+		this.#coverRetry = h(
+			"button",
+			{
+				type: "button",
+				class: "btn btn-small site-cover-retry",
+				hidden: true,
+				onclick: () => this.#open(),
+			},
+			t("Retry"),
+		);
 		this.#cover = h(
 			"div",
 			{ class: "site-cover", hidden: true },
 			h("p", { class: "site-cover-words" }),
+			this.#coverRetry,
 			h("a", { class: "site-cover-link", target: "_blank", rel: "noopener noreferrer" }, t("Open it in a new tab")),
 		);
 		this.#glass = h("div", { class: "site-glass is-opening" }, this.#frame, this.#cover);
@@ -355,15 +314,16 @@ export class SiteView {
 		this.#open();
 	}
 
-	/** The company's sites were read again: the site's name and link follow; one no longer live shows so. */
 	update(): void {
 		const site = this.#host.site();
 		const drawn = JSON.stringify(site ? [site.title, site.url] : null);
 		if (drawn === this.#drawnSite) return;
 		this.#drawnSite = drawn;
 		if (!site) {
+			this.#clearHandshakeTimer();
 			this.#opening?.abort();
 			this.#pending = undefined;
+			this.#awaiting = false;
 			this.#gone = true;
 			this.#showCover(t("This website isn't live any more."), undefined);
 			this.#reload.disabled = true;
@@ -379,7 +339,6 @@ export class SiteView {
 		this.#out.hidden = false;
 		this.#reload.disabled = false;
 		this.#cover.querySelector<HTMLAnchorElement>(".site-cover-link")!.href = site.url;
-		// Live again (put back up after it was taken down): it opens anew.
 		if (this.#gone) {
 			this.#gone = false;
 			this.#shown = false;
@@ -391,6 +350,7 @@ export class SiteView {
 	park(): void {
 		if (this.#lifetime.signal.aborted || this.#parked) return;
 		this.#parked = true;
+		this.#clearHandshakeTimer();
 		this.#opening?.abort();
 		this.#opening = undefined;
 		this.#pending = undefined;
@@ -408,27 +368,36 @@ export class SiteView {
 	}
 
 	dispose(): void {
+		this.#clearHandshakeTimer();
 		this.#opening?.abort();
 		this.#pending = undefined;
+		this.#awaiting = false;
 		this.#doorWindow = null;
 		this.#parked = false;
 		this.#lifetime.abort();
+	}
+
+	#clearHandshakeTimer(): void {
+		if (this.#handshakeTimer !== undefined) {
+			clearTimeout(this.#handshakeTimer);
+			this.#handshakeTimer = undefined;
+		}
 	}
 
 	reload(): void {
 		this.#open();
 	}
 
-	/** Opens the site in the frame with a fresh pass, at `to` (a path of the site) or at its start. */
 	#open(to?: string): void {
 		const site = this.#host.site();
 		if (!site || this.#lifetime.signal.aborted || this.#parked) return;
+		this.#clearHandshakeTimer();
 		this.#opening?.abort();
 		const opening = new AbortController();
 		this.#opening = opening;
 		if (!this.#shown) this.#glass.classList.add("is-opening");
 		const without = (state: Exclude<SiteMemberPass["state"], "open"> | "failed") => {
-			// Taken down or not live: said so, whatever showed before.
+			this.#clearHandshakeTimer();
 			if (state === "gone" || state === "none") {
 				this.#showCover(
 					state === "gone" ? t("This website was taken offline.") : t("This website isn't live yet."),
@@ -436,8 +405,6 @@ export class SiteView {
 				);
 				return;
 			}
-			// Shown once already: the page stays as it is, for Reload and a page picked alike. The app can't move the frame
-			// to the site itself (it frames only its own pages), and a word over the page would hide it for a moment's wait.
 			if (this.#shown) return;
 			this.#showCover(
 				state === "limited" ? t("Try again in a moment.") : t("This website can't be shown here right now."),
@@ -460,18 +427,33 @@ export class SiteView {
 		);
 	}
 
-	/** Opens the door in the frame, which posts the pass once it is ready (the message listener above). */
 	#enter(action: string, pass: string, path: string | undefined): void {
+		this.#clearHandshakeTimer();
 		this.#cover.hidden = true;
+		this.#coverRetry.hidden = true;
 		this.#glass.classList.remove("is-covered");
 		this.#pending = { action, pass, path };
 		this.#awaiting = false;
 		this.#doorWindow = null;
+		const timeoutMs = this.#host.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
+		if (timeoutMs > 0) {
+			this.#handshakeTimer = setTimeout(() => {
+				this.#handshakeTimer = undefined;
+				if (this.#lifetime.signal.aborted || this.#parked || this.#gone) return;
+				this.#pending = undefined;
+				this.#awaiting = false;
+				this.#doorWindow = null;
+				if (this.#shown) return;
+				this.#frame.removeAttribute("src");
+				this.#showCover(t("This website can't be shown here right now."), this.#host.site()?.url, true);
+			}, timeoutMs);
+		}
 		this.#frame.src = SITE_DOOR_URL;
 	}
 
-	#showCover(words: string, url: string | undefined): void {
+	#showCover(words: string, url: string | undefined, retryable = false): void {
 		this.#cover.querySelector(".site-cover-words")!.textContent = words;
+		this.#coverRetry.hidden = !retryable;
 		const link = this.#cover.querySelector<HTMLAnchorElement>(".site-cover-link")!;
 		link.hidden = !url;
 		if (url) link.href = url;
@@ -480,13 +462,10 @@ export class SiteView {
 		this.#glass.classList.remove("is-opening");
 	}
 
-	/* ---- the numbers ---------------------------------------------------------------------------------------------- */
-
 	#asked(question: string, params: CloudMemberDataQuestion["params"] = {}): CloudMemberDataQuestion {
 		return { database: APP_NUMBERS_DATABASE, question, params: { site: this.#slug, ...params } };
 	}
 
-	/** Watches the site's numbers while the view is open; each that can't be read stays a dash. */
 	#watch(): void {
 		const numbers = this.#host.numbers;
 		if (!numbers) return;
@@ -512,11 +491,8 @@ export class SiteView {
 		page.addEventListener("abort", () => clearInterval(minute), { once: true });
 	}
 
-	/** What each followed question does with an answer. */
 	readonly #readers = new Map<string, (answer: CloudMemberDataAnswer) => void>();
 
-	/** Watches one of the site's questions, unless it is watched or being asked already. A first ask that fails leaves
-	 * it to the minute. */
 	#follow(question: string, read?: (answer: CloudMemberDataAnswer) => void): void {
 		const numbers = this.#host.numbers;
 		if (read) this.#readers.set(question, read);
@@ -531,12 +507,10 @@ export class SiteView {
 			);
 	}
 
-	/** Today's pages, watched for the company's day today; asked anew when the day turns. */
 	#watchPages(): void {
 		const numbers = this.#host.numbers;
 		if (!numbers || this.#lifetime.signal.aborted) return;
 		const today = companyToday(this.#host.timeZone());
-		// Watched for today, or being asked for it: nothing to do. A first ask that failed left no day.
 		if (today === this.#pagesDay) return;
 		this.#pagesDay = today;
 		if (this.#pagesWatch !== undefined) numbers.unwatch(this.#lifetime.signal, this.#pagesWatch);
@@ -585,7 +559,6 @@ export class SiteView {
 		this.#drawPages(this.#numbers.pages);
 	}
 
-	/** One line over the last 24 hours, its area a soft field under it; a dashed line where they can't be read. */
 	#drawCurve(hours: number[] | undefined): void {
 		const ns = "http://www.w3.org/2000/svg";
 		const width = 240;
@@ -609,7 +582,6 @@ export class SiteView {
 			index * step,
 			height - 1 - (value / most) * (height - 1 - top),
 		]);
-		// A smooth line: each point joined to the next by a curve whose handles stand level, halfway between them.
 		const [first] = points;
 		if (!first) return;
 		let d = `M${first[0].toFixed(1)} ${first[1].toFixed(1)}`;
@@ -628,7 +600,6 @@ export class SiteView {
 		this.#curve.replaceChildren(area, line);
 	}
 
-	/** The pages seen most today, each a soft bar as long as its share, which opens that page in the frame. */
 	#drawPages(pages: SitePage[] | undefined): void {
 		const shown = (pages ?? []).flatMap((page) => {
 			const address = pageAddress(page.path);
@@ -644,7 +615,6 @@ export class SiteView {
 		this.#pages.replaceChildren(
 			...shown.map((page, index) => {
 				const name = names[index]!;
-				// The page's address is where a press goes, and its tooltip; never its text.
 				const item = h(
 					"button",
 					{

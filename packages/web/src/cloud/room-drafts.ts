@@ -3,17 +3,12 @@ import type { Cloud } from "./client.ts";
 import { array, boundedInteger, CloudShapeError, cloudRecord, cloudUuid, timestamp } from "./parse.ts";
 import { type MessageQuote, parseQuotes, QUOTES_MAX } from "./quotes.ts";
 import type { RealtimePhase } from "./realtime.ts";
-
-/* Shared drafts (20260928000500): a room member's unsent message, which the
- * room's other members see and edit live. The cloud orders every change by
- * revision and names the editor; the member's own browser sends the message,
- * as an ordinary room post, when it is ready. */
+import { freeTopicWithin, heldChannels } from "./realtime-channel.ts";
 
 export interface RoomDraft {
 	roomId: string;
 	ownerUserId: string;
 	body: string;
-	/** The body's quotes of outside content (20260928469160), when it holds any. */
 	quotes?: readonly MessageQuote[];
 	revision: number;
 	editorUserId: string;
@@ -23,12 +18,9 @@ export interface RoomDraft {
 
 export type RoomDraftWrite =
 	| { status: "ok"; draft: RoomDraft }
-	/** Someone changed the draft first: nothing was written, and this is the draft now. */
 	| { status: "stale"; draft: RoomDraft }
-	/** The draft is not there to edit: its owner left the room, or never started it. */
 	| { status: "gone" };
 
-/** The cloud's limit on a draft, in UTF-8 bytes (the room post limit). */
 export const ROOM_DRAFT_BYTES = 65536;
 
 export function parseRoomDraft(value: unknown, roomId: string): RoomDraft {
@@ -37,10 +29,6 @@ export function parseRoomDraft(value: unknown, roomId: string): RoomDraft {
 		throw new CloudShapeError("room draft");
 	if (typeof input.body !== "string" || new TextEncoder().encode(input.body).length > ROOM_DRAFT_BYTES)
 		throw new CloudShapeError("room draft text");
-	// A draft carries `quotes` only when it holds any, checked as a message's are. A draft whose quotes this client
-	// can't hold (a quote whose words hold « or », which the cloud refuses since 20260930087000) is as good as absent:
-	// none of its text is shown, so none of it can become the member's own words. It keeps its revision, so the owner's
-	// next save lands over it, as any first save over a draft does; with no text, a teammate's is not listed.
 	const quotes = input.quotes === undefined ? undefined : parseQuotes(input.quotes, input.body);
 	const readable = input.quotes === undefined || quotes !== undefined;
 	return {
@@ -64,10 +52,7 @@ export async function listRoomDrafts(cloud: Cloud, roomId: string): Promise<Room
 	return array(input.drafts, "room drafts").map((draft) => parseRoomDraft(draft, roomId));
 }
 
-/** A draft's quotes this client can't write as they are: more than a message carries, or quotes that don't fit the
- * text. A write would fail the same way every time, so the draft waits for the member to change it. */
 export class DraftQuotesError extends Error {
-	/** More quotes than a message carries (the member removes some). */
 	readonly tooMany: boolean;
 
 	constructor(tooMany: boolean) {
@@ -77,9 +62,6 @@ export class DraftQuotesError extends Error {
 	}
 }
 
-/** Write a draft from `baseRevision`. This client knows quotes, so it always sends the draft's list: an empty one
- * when it holds none, which the cloud stores as none. A save that dropped a quote's record while keeping its words
- * is refused (22023); the composer never makes one (app/quotes.ts). */
 export async function putRoomDraft(
 	cloud: Cloud,
 	roomId: string,
@@ -88,7 +70,6 @@ export async function putRoomDraft(
 	body: string,
 	quotes: readonly MessageQuote[],
 ): Promise<RoomDraftWrite> {
-	// A lone surrogate is not text the cloud can store; one character stands in for it, so the quotes still fit.
 	const text = body.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "\uFFFD");
 	if (quotes.length && !parseQuotes(quotes, text)) throw new DraftQuotesError(quotes.length > QUOTES_MAX);
 	const input = cloudRecord(
@@ -113,56 +94,9 @@ export interface RoomDraftSubscription {
 	stop(): Promise<void>;
 }
 
-const LEAVE_WAIT_MS = 2_000;
 const RETRY_MS = 1_000;
 const RETRY_MAX_MS = 30_000;
-const pendingRemovals = new WeakMap<RealtimeChannel, Promise<unknown>>();
 
-function heldChannels(supabase: Cloud["supabase"], topic: string): RealtimeChannel[] {
-	return (supabase.getChannels?.() ?? []).filter((each) => each.topic === `realtime:${topic}` || each.topic === topic);
-}
-
-function removeChannelOnce(supabase: Cloud["supabase"], each: RealtimeChannel): Promise<unknown> {
-	let leaving = pendingRemovals.get(each);
-	if (!leaving) {
-		// WHY: Send at most one leave push per channel; duplicate removeChannel calls trigger delayed topic-wide _remove calls that drop a successor channel.
-		leaving = supabase
-			.removeChannel(each)
-			.catch(() => undefined)
-			.finally(() => {
-				if (pendingRemovals.get(each) === leaving) pendingRemovals.delete(each);
-			});
-		pendingRemovals.set(each, leaving);
-	}
-	return leaving;
-}
-
-async function freeTopicWithin(
-	supabase: Cloud["supabase"],
-	topic: string,
-	active: RealtimeChannel | undefined,
-): Promise<boolean> {
-	const leaving = [...new Set([...(active ? [active] : []), ...heldChannels(supabase, topic)])];
-	await Promise.all(
-		leaving.map((each) => {
-			let timer: ReturnType<typeof setTimeout> | undefined;
-			// WHY: Bound removeChannel per held channel so a dropped Realtime socket cannot deadlock room draft reopening.
-			return Promise.race([
-				removeChannelOnce(supabase, each),
-				new Promise<void>((resolve) => {
-					timer = setTimeout(resolve, LEAVE_WAIT_MS);
-				}),
-			]).finally(() => {
-				clearTimeout(timer);
-			});
-		}),
-	);
-	return heldChannels(supabase, topic).length === 0;
-}
-
-/** The room's private draft topic. Members receive it; only the cloud publishes,
- * so a change carries the editor the cloud named. Lossy: a missed change is
- * recovered by the next listing or by a write that comes back stale. */
 export function subscribeRoomDrafts(
 	cloud: Cloud,
 	roomId: string,
@@ -183,9 +117,7 @@ export function subscribeRoomDrafts(
 				if (stopped || next !== channel) return;
 				try {
 					onDraft(parseRoomDraft(message.payload, roomId));
-				} catch {
-					// A malformed change is skipped; the next listing restores the draft.
-				}
+				} catch {}
 			});
 		channel = next;
 		next.subscribe((status) => {

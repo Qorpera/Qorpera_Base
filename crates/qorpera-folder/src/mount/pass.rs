@@ -1,48 +1,21 @@
-//! Removing old caches (RUNTIME-FOLDER-MACHINE-CACHES.md "Removing old caches"): a pass when the program starts and
-//! each hour after, on a thread of its own, over the caches' top entries by their records (`records.rs`).
-//!
-//! - A record left without its top entry for `records::TOUCH_AFTER` goes.
-//! - The caches of a node's folder gone from the folder go, both kinds.
-//! - A top entry made by its name goes once unused for `records::UNUSED`.
-//! - With less than a tenth of the caches' disk free, those made by their names go, the least recently used first,
-//!   until 15% is.
-//!
-//! A kept one never goes by age or for room. In a cache folder other programs share, only this view's caches go with
-//! their gone folder (the folder may be one only another view has), and only this view's, or those of a view with no
-//! program running, go by age; any view's go for room. A top entry a program holds (its record's lock) never goes, nor
-//! one in a worktree any program sharing the caches has caches in to move into the folder (`Local::no_moves`,
-//! `settled`), nor one in a folder whose caches are moving into the folder (`Local::whole`).
-//!
-//! Each removal takes `Local::moving`, `Local::folders`, the renames' lock (`Local::no_renames`), the moves' lock of a
-//! top entry's worktree (`Local::no_moves`), the record's lock and the names, in that order, none of them waited for but
-//! the first two and the names; it lets go of them all before it tells the kernels (`Kernel::tell`, `Kernel::moved`)
-//! and takes the cache off the disk.
-//!
-//! Limits: a rename of a folder by none of the programs sharing the caches (the web app's, another machine's) leaves its
-//! caches where its old path was, so they go with that folder as gone at the next pass. A shell's working folder in a
-//! cache is not a handle the mount has open, so it does not hold the cache.
-
 use super::on_disk::{no_moves, settled};
 use super::Shared;
 use crate::link::Fail;
-use crate::local::{Local, Recorded, Removal};
+use crate::local::{Area, Local, Recorded, Removal};
 use crate::peers::{Change, Parent};
 use crate::records::{self, Kind, Record};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-/// Test switch: a pass each `n` milliseconds (`QORPERA_FOLDER_TEST_PASS_MS=<n>`), not each hour.
 const TEST_PASS_MS: &str = "QORPERA_FOLDER_TEST_PASS_MS";
-
-/// How long after a pass the next one starts.
 const EVERY: Duration = Duration::from_secs(3600);
 
-/// Starts the passes, while `watching`.
 pub(super) fn start(shared: Arc<Shared>, watching: Arc<AtomicBool>) {
 	let every = std::env::var(TEST_PASS_MS).ok().and_then(|n| n.parse().ok()).map_or(EVERY, Duration::from_millis);
 	std::thread::spawn(move || {
@@ -59,23 +32,43 @@ pub(super) fn start(shared: Arc<Shared>, watching: Arc<AtomicBool>) {
 	});
 }
 
-/// Whether less than `percent` of `space` (free and whole, in bytes) is free.
 fn below(space: (u64, u64), percent: u64) -> bool {
 	u128::from(space.0) * 100 < u128::from(space.1) * u128::from(percent)
 }
 
-/// Whether the node's answer `listed` to a listing of a folder says it is gone (an error of any other kind, or a broken
-/// link, says nothing).
 fn found_gone<T>(listed: &Result<T, Fail>) -> bool {
 	matches!(listed, Err(f) if matches!(f.errno(), libc::ENOENT | libc::ENOTDIR))
 }
 
-/// Whether the record `record` was last used longer than `unused` before `now`.
 fn unused(record: &Record, now: SystemTime, unused: Duration) -> bool {
 	now.duration_since(record.used).is_ok_and(|d| d > unused)
 }
 
-/// What a pass removed.
+fn room_ino(local: &Local, dir: &str) -> Option<u64> {
+	fs::symlink_metadata(local.room(dir, Area::Cache)).ok().map(|m| m.ino())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DirState {
+	folders: u64,
+	cache_gen: u64,
+	room_ino: Option<u64>,
+}
+
+impl DirState {
+	fn capture(local: &Local, dir: &str) -> DirState {
+		let folders = *local.folders.lock().unwrap();
+		let cache_gen = local.cache_gen.load(Ordering::Acquire);
+		DirState { folders, cache_gen, room_ino: room_ino(local, dir) }
+	}
+
+	fn unchanged(&self, local: &Local, dir: &str, folders: u64) -> bool {
+		folders == self.folders
+			&& local.cache_gen.load(Ordering::Acquire) == self.cache_gen
+			&& room_ino(local, dir) == self.room_ino
+	}
+}
+
 #[derive(Default)]
 struct Removed {
 	left: usize,
@@ -85,24 +78,20 @@ struct Removed {
 }
 
 impl Shared {
-	/// One pass (the module's doc).
 	fn pass(&self, local: &Local) {
 		let started = Instant::now();
 		let now = SystemTime::now();
 		let mut removed = Removed::default();
-		// This program's own holds no handle has keep nothing from it.
 		local.let_go_idle_tops(Duration::ZERO);
 		let found = local.recorded();
 		let shared = local.cache_folder();
 		let mine = |record: &Record| shared.is_none() || record.view.as_deref() == Some(local.view());
-		// A view no program serves: its records' views are only hex (`records::read`), so a name in `views/`.
 		let left = |record: &Record| {
 			shared.is_some_and(|dir| record.view.as_deref().is_some_and(|view| !records::running(dir, view)))
 		};
-		// A record is written before its top entry is made (`Local::record_new`), so a new one is left alone a while.
 		let left_alone = |record: &Record, there: bool| !there && unused(record, now, records::TOUCH_AFTER);
 		for entry in found.iter().filter(|e| !e.top && e.record.as_ref().is_some_and(|r| left_alone(r, false))) {
-			if self.remove(local, entry, false, left_alone) {
+			if self.remove(local, entry, None, left_alone) {
 				removed.left += 1;
 			}
 		}
@@ -111,17 +100,17 @@ impl Shared {
 			dirs.entry(&entry.dir).or_default().push(entry);
 		}
 		for (dir, entries) in dirs {
-			// With none of this view's, its folder is not listed.
 			if !entries.iter().any(|e| e.record.as_ref().map_or(shared.is_none(), mine)) {
 				continue;
 			}
+			// WHY: Snapshot folder/cache generations before the unlocked list RPC so remove() never runs RPCs under locks.
+			let before = DirState::capture(local, dir);
 			if !found_gone(&self.link.list(dir)) {
 				continue;
 			}
-			// One without a record is of no view (`records::read`): only a program with caches of its own takes it.
 			let old = |record: &Record, there: bool| there && mine(record);
 			for entry in entries {
-				if self.remove(local, entry, true, old) {
+				if self.remove(local, entry, Some(&before), old) {
 					removed.gone += 1;
 				}
 			}
@@ -131,7 +120,7 @@ impl Shared {
 			let old = |record: &Record, there: bool| {
 				there && by_name(record) && (mine(record) || left(record)) && unused(record, now, records::UNUSED)
 			};
-			if entry.top && entry.record.as_ref().is_some_and(|r| old(r, true)) && self.remove(local, entry, false, old) {
+			if entry.top && entry.record.as_ref().is_some_and(|r| old(r, true)) && self.remove(local, entry, None, old) {
 				removed.unused += 1;
 			}
 		}
@@ -146,7 +135,7 @@ impl Shared {
 						break;
 					}
 					let old = |record: &Record, there: bool| there && by_name(record);
-					if self.remove(local, entry, false, old) {
+					if self.remove(local, entry, None, old) {
 						removed.room += 1;
 					}
 				}
@@ -169,17 +158,19 @@ impl Shared {
 		);
 	}
 
-	/// Removes the cache (or the record) `entry`, if `old` still picks it by its record and nothing keeps it (the
-	/// module's doc); `listed` when its folder was found gone, which no rename may have moved since. Whether it
-	/// went (the cache, or its record alone).
-	fn remove(&self, local: &Local, entry: &Recorded, listed: bool, old: impl Fn(&Record, bool) -> bool) -> bool {
+	fn remove(
+		&self,
+		local: &Local,
+		entry: &Recorded,
+		gone_check: Option<&DirState>,
+		old: impl Fn(&Record, bool) -> bool,
+	) -> bool {
 		let (dir, name) = (entry.dir.as_str(), entry.name.as_str());
 		let gone = {
 			let _moving = local.moving.lock().unwrap();
-			let _folders = local.folders.lock().unwrap();
+			let folders = local.folders.lock().unwrap();
 			let _renames = match local.no_renames() {
 				Ok(held) => held,
-				// Another program's rename of a folder is moving caches: the next pass.
 				Err(e) if e.kind() == io::ErrorKind::WouldBlock => return false,
 				Err(e) => {
 					eprintln!("qorpera-folder: removing old caches: the renames' lock ({e})");
@@ -189,7 +180,6 @@ impl Shared {
 			let moves = if entry.top { no_moves(local, dir) } else { Ok(None) };
 			let _moves = match moves {
 				Ok(held) => held,
-				// A program sharing the caches has caches in the worktree to move into the folder: the next pass.
 				Err(e) if e.kind() == io::ErrorKind::WouldBlock => return false,
 				Err(e) => {
 					eprintln!("qorpera-folder: removing old caches: the moves' lock ({e})");
@@ -199,10 +189,10 @@ impl Shared {
 			if entry.top && (!settled(local, dir) || local.whole(dir)) {
 				return false;
 			}
-			// A folder found gone that is there again (another program's rename moved caches onto it since), or not found
-			// gone now, keeps them.
-			if listed && !found_gone(&self.link.list(dir)) {
-				return false;
+			if let Some(before) = gone_check {
+				if !before.unchanged(local, dir, *folders) {
+					return false;
+				}
 			}
 			match local.remove_old(dir, name, old) {
 				Ok(Removal::Nothing) => return false,
@@ -215,7 +205,6 @@ impl Shared {
 			}
 		};
 		let changes = vec![Change::name(Parent::Dir(dir.to_string()), name)];
-		// Refused, the other programs' kernels forget it as they fall back.
 		let _ = self.kernel.tell(&changes);
 		self.kernel.moved(changes);
 		take_off(&gone);
@@ -223,7 +212,6 @@ impl Shared {
 	}
 }
 
-/// Takes `disk` (a file or a folder) off the disk now.
 fn take_off(disk: &Path) {
 	let removed = match fs::symlink_metadata(disk) {
 		Ok(m) if m.is_dir() => fs::remove_dir_all(disk),
@@ -238,6 +226,7 @@ fn take_off(disk: &Path) {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::local::Up;
 	use crate::proto::{code, ErrorReply};
 
 	#[test]
@@ -259,5 +248,28 @@ mod tests {
 		assert!(!found_gone(&answer(code::UNAVAILABLE)));
 		assert!(!found_gone(&Err::<(), _>(Fail::Link(io::Error::other("the link broke")))));
 		assert!(!found_gone(&Ok::<_, Fail>(())));
+	}
+
+	#[test]
+	fn dir_state_detects_concurrent_renames_and_cache_updates() {
+		let root = std::env::temp_dir().join(format!("qorpera-pass-state-{}", std::process::id()));
+		let _ = fs::remove_dir_all(&root);
+		let local = Local::open(&root, None, "v1", (1000, 1000), None).unwrap();
+		let dir = "code/o/n/worktrees/w";
+		local.mkdir(Up::Mount(dir.to_string()), "node_modules", Area::Cache, 0o755, Some(Kind::Name)).unwrap();
+		let before = DirState::capture(&local, dir);
+		assert!(before.room_ino.is_some());
+		assert!(before.unchanged(&local, dir, 0));
+		assert!(!before.unchanged(&local, dir, 1));
+
+		local.cache_gen.fetch_add(1, Ordering::Release);
+		assert!(!before.unchanged(&local, dir, 0));
+
+		let fresh = DirState::capture(&local, dir);
+		assert!(fresh.unchanged(&local, dir, 0));
+		fs::remove_dir_all(local.room(dir, Area::Cache)).unwrap();
+		assert!(!fresh.unchanged(&local, dir, 0));
+
+		let _ = fs::remove_dir_all(&root);
 	}
 }
