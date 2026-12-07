@@ -112,5 +112,13 @@ describe("W3C trace context", () => {
 		const ops = summarizeOperations(recorder.snapshot());
 		expect(ops[0]?.name).toBe("op:slow");
 		expect(ops[0]?.errorCount).toBe(1);
+
+		const leakGuard = new TraceRecorder(10);
+		for (let i = 0; i < 60; i++) {
+			leakGuard.startSpan({ service: "web", name: `abandoned:${i}` });
+		}
+		expect(leakGuard.stats().activeCount).toBe(20);
+		expect(leakGuard.snapshot()[0]?.name).toBe("abandoned:59");
+		expect(parseTraceparent(`00-${"a".repeat(8192)}`)).toBeNull();
 	});
 });

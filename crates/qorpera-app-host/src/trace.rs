@@ -47,10 +47,11 @@ fn is_lower_hex_nonzero(s: &str, expected_len: usize) -> bool {
 }
 
 pub fn parse_traceparent(header: &str) -> Option<TraceContext> {
-    let trimmed = header.trim().to_ascii_lowercase();
-    if trimmed.len() < 55 || trimmed.len() > 256 {
+    let raw = header.trim();
+    if raw.len() < 55 || raw.len() > 256 {
         return None;
     }
+    let trimmed = raw.to_ascii_lowercase();
     let mut parts = trimmed.split('-');
     let version = parts.next()?;
     let trace_id = parts.next()?;
@@ -104,16 +105,32 @@ impl TraceContext {
     }
 }
 
+const MAX_UPSTREAM_SERVER_TIMING_BYTES: usize = 2048;
+
 pub fn append_server_timing(headers: &mut HeaderMap, stage: &str, duration_ms: f64) {
     let rounded = (duration_ms.max(0.0) * 10.0).round() / 10.0;
     let entry = format!("{stage};dur={rounded:.1}");
-    let combined = match headers
-        .get(SERVER_TIMING_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .filter(|s| !s.is_empty())
-    {
-        Some(existing) => format!("{existing}, {entry}"),
-        None => entry,
+    let mut existing = String::new();
+    for val in headers.get_all(SERVER_TIMING_HEADER) {
+        if let Ok(text) = val.to_str() {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let added = if existing.is_empty() { trimmed.len() } else { trimmed.len() + 2 };
+            if existing.len() + added > MAX_UPSTREAM_SERVER_TIMING_BYTES {
+                break;
+            }
+            if !existing.is_empty() {
+                existing.push_str(", ");
+            }
+            existing.push_str(trimmed);
+        }
+    }
+    let combined = if existing.is_empty() {
+        entry
+    } else {
+        format!("{existing}, {entry}")
     };
     if let Ok(val) = HeaderValue::from_str(&combined) {
         headers.insert(HeaderName::from_static(SERVER_TIMING_HEADER), val);

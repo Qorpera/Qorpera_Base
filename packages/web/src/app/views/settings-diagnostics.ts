@@ -5,6 +5,7 @@ import { t } from "../../ui/preferences.ts";
 export type DiagnosticsFilter = "all" | "active" | "slow" | "errors";
 
 const SLOW_THRESHOLD_MS = 500;
+const RENDER_THROTTLE_MS = 120;
 
 function formatMs(ms: number | null): string {
 	if (ms === null) return t("In progress");
@@ -36,6 +37,8 @@ export class DiagnosticsView {
 	#unsubscribe: (() => void) | undefined;
 	#disposed = false;
 	#scheduled = false;
+	#throttleTimer: ReturnType<typeof setTimeout> | undefined;
+	#lastRenderAtMs = -RENDER_THROTTLE_MS;
 	#copiedSpanId: string | null = null;
 	#copiedJson = false;
 	#copyResetTimer: ReturnType<typeof setTimeout> | undefined;
@@ -130,6 +133,8 @@ export class DiagnosticsView {
 		if (this.#disposed) return;
 		this.#disposed = true;
 		clearTimeout(this.#copyResetTimer);
+		clearTimeout(this.#throttleTimer);
+		this.#throttleTimer = undefined;
 		this.#unsubscribe?.();
 		this.#unsubscribe = undefined;
 	}
@@ -137,10 +142,20 @@ export class DiagnosticsView {
 	#scheduleRender(): void {
 		if (this.#disposed || this.#scheduled) return;
 		this.#scheduled = true;
-		queueMicrotask(() => {
+		const elapsed = performance.now() - this.#lastRenderAtMs;
+		if (elapsed >= RENDER_THROTTLE_MS) {
+			queueMicrotask(() => {
+				this.#scheduled = false;
+				if (!this.#disposed) this.render();
+			});
+			return;
+		}
+		const waitMs = Math.max(16, Math.ceil(RENDER_THROTTLE_MS - elapsed));
+		this.#throttleTimer = setTimeout(() => {
+			this.#throttleTimer = undefined;
 			this.#scheduled = false;
 			if (!this.#disposed) this.render();
-		});
+		}, waitMs);
 	}
 
 	#setFilter(next: DiagnosticsFilter): void {
@@ -177,6 +192,7 @@ export class DiagnosticsView {
 	}
 
 	render(): void {
+		this.#lastRenderAtMs = performance.now();
 		const allSpans = this.#traces.snapshot();
 		const stats = this.#traces.stats(SLOW_THRESHOLD_MS);
 		const ops = this.#traces.operations(8);

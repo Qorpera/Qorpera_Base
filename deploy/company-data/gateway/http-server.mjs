@@ -15,7 +15,9 @@ const ALL_ZERO_TRACE = "0".repeat(32);
 const ALL_ZERO_SPAN = "0".repeat(16);
 const dataTraceStorage = new AsyncLocalStorage();
 const MAX_DATA_TRACE_SPANS = 200;
-const dataTraceSpans = [];
+const dataTraceRing = new Array(MAX_DATA_TRACE_SPANS);
+let dataTraceHead = 0;
+let dataTraceCount = 0;
 
 function randomNonZeroHex(bytes) {
 	for (let attempt = 0; attempt < 8; attempt++) {
@@ -27,12 +29,17 @@ function randomNonZeroHex(bytes) {
 
 export function parseDataTraceparent(header) {
 	if (typeof header !== "string") return null;
-	const trimmed = header.trim().toLowerCase();
-	if (trimmed.length < 55 || trimmed.length > 256) return null;
+	let start = 0;
+	let end = header.length;
+	while (start < end && header.charCodeAt(start) <= 32) start++;
+	while (end > start && header.charCodeAt(end - 1) <= 32) end--;
+	const len = end - start;
+	if (len < 55 || len > 256) return null;
+	const trimmed = (start === 0 && end === header.length ? header : header.slice(start, end)).toLowerCase();
 	const match = TRACEPARENT_PATTERN.exec(trimmed);
 	if (!match) return null;
 	const [, version, traceId, spanId, flagsHex] = match;
-	if (version === "ff" || (version === "00" && trimmed.length !== 55)) return null;
+	if (version === "ff" || (version === "00" && len !== 55)) return null;
 	if (traceId === ALL_ZERO_TRACE || spanId === ALL_ZERO_SPAN) return null;
 	return { traceId, spanId, flags: Number.parseInt(flagsHex, 16) };
 }
@@ -64,14 +71,18 @@ export function outboundDataTraceHeaders() {
 }
 
 function recordDataTraceSpan(span) {
-	dataTraceSpans.push(span);
-	if (dataTraceSpans.length > MAX_DATA_TRACE_SPANS) {
-		dataTraceSpans.splice(0, dataTraceSpans.length - MAX_DATA_TRACE_SPANS);
-	}
+	dataTraceRing[dataTraceHead] = span;
+	dataTraceHead = (dataTraceHead + 1) % MAX_DATA_TRACE_SPANS;
+	if (dataTraceCount < MAX_DATA_TRACE_SPANS) dataTraceCount++;
 }
 
 export function snapshotDataTraces() {
-	const spans = [...dataTraceSpans].reverse();
+	const spans = [];
+	for (let i = 0; i < dataTraceCount; i++) {
+		const idx = (dataTraceHead - 1 - i + MAX_DATA_TRACE_SPANS) % MAX_DATA_TRACE_SPANS;
+		const span = dataTraceRing[idx];
+		if (span) spans.push(span);
+	}
 	const durations = spans.map((s) => s.durationMs).filter((d) => typeof d === "number").sort((a, b) => a - b);
 	const pct = (p) => (durations.length === 0 ? 0 : durations[Math.min(durations.length - 1, Math.max(0, Math.ceil(durations.length * p) - 1))]);
 	return {

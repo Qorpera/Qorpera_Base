@@ -131,8 +131,13 @@ export function generateSpanId(): string {
 
 export function parseTraceparent(header: string | null | undefined): TraceContext | null {
 	if (typeof header !== "string") return null;
-	const trimmed = header.trim().toLowerCase();
-	if (trimmed.length < 55 || trimmed.length > 256) return null;
+	let start = 0;
+	let end = header.length;
+	while (start < end && header.charCodeAt(start) <= 32) start++;
+	while (end > start && header.charCodeAt(end - 1) <= 32) end--;
+	const len = end - start;
+	if (len < 55 || len > 256) return null;
+	const trimmed = (start === 0 && end === header.length ? header : header.slice(start, end)).toLowerCase();
 	const match = TRACEPARENT_PATTERN.exec(trimmed);
 	if (!match) return null;
 	const version = match[1]!;
@@ -140,7 +145,7 @@ export function parseTraceparent(header: string | null | undefined): TraceContex
 	const spanId = match[3]!;
 	const flagsHex = match[4]!;
 	if (version === "ff") return null;
-	if (version === "00" && trimmed.length !== 55) return null;
+	if (version === "00" && len !== 55) return null;
 	if (!isValidTraceId(traceId) || !isValidSpanId(spanId)) return null;
 	return {
 		traceId,
@@ -303,13 +308,18 @@ function nowMonotonicMs(): number {
 
 export class TraceRecorder {
 	private readonly maxSpans: number;
-	private readonly completed: TraceSpan[] = [];
+	private readonly maxActive: number;
+	private readonly ring: (TraceSpan | undefined)[];
+	private ringHead = 0;
+	private ringCount = 0;
 	private readonly active = new Map<string, TraceSpan>();
 	private readonly listeners = new Set<() => void>();
 	private seq = 0;
 
 	constructor(maxSpans = 200) {
 		this.maxSpans = Math.max(10, maxSpans);
+		this.maxActive = this.maxSpans * 2;
+		this.ring = new Array<TraceSpan | undefined>(this.maxSpans);
 	}
 
 	private notify(): void {
@@ -318,6 +328,16 @@ export class TraceRecorder {
 				listener();
 			} catch {}
 		}
+	}
+
+	private readCompletedNewestFirst(): TraceSpan[] {
+		const out: TraceSpan[] = [];
+		for (let i = 0; i < this.ringCount; i++) {
+			const idx = (this.ringHead - 1 - i + this.maxSpans) % this.maxSpans;
+			const span = this.ring[idx];
+			if (span) out.push(span);
+		}
+		return out;
 	}
 
 	subscribe(listener: () => void): () => void {
@@ -329,10 +349,9 @@ export class TraceRecorder {
 
 	record(span: TraceSpan): void {
 		this.active.delete(span.id);
-		this.completed.push(span);
-		if (this.completed.length > this.maxSpans) {
-			this.completed.splice(0, this.completed.length - this.maxSpans);
-		}
+		this.ring[this.ringHead] = span;
+		this.ringHead = (this.ringHead + 1) % this.maxSpans;
+		if (this.ringCount < this.maxSpans) this.ringCount++;
 		this.notify();
 	}
 
@@ -343,9 +362,10 @@ export class TraceRecorder {
 		const startedMono = nowMonotonicMs();
 		let currentStage = options.stage;
 		let currentRetries = 0;
-		const attrs: Record<string, string | number | boolean | null | undefined> = options.attributes
+		let attrs: Record<string, string | number | boolean | null | undefined> | undefined = options.attributes
 			? { ...options.attributes }
-			: {};
+			: undefined;
+		let hasAttrs = attrs !== undefined && Object.keys(attrs).length > 0;
 		let ended = false;
 		let finalSpan: TraceSpan | null = null;
 
@@ -361,9 +381,13 @@ export class TraceRecorder {
 			durationMs: null,
 			status: "active",
 			...(currentRetries > 0 ? { retries: currentRetries } : {}),
-			...(Object.keys(attrs).length > 0 ? { attributes: { ...attrs } } : {}),
+			...(hasAttrs && attrs ? { attributes: { ...attrs } } : {}),
 		});
 
+		if (this.active.size >= this.maxActive) {
+			const oldestKey = this.active.keys().next().value;
+			if (oldestKey !== undefined) this.active.delete(oldestKey);
+		}
 		this.active.set(id, buildActive());
 		this.notify();
 
@@ -385,7 +409,9 @@ export class TraceRecorder {
 			},
 			setAttribute: (key: string, value: string | number | boolean | null | undefined) => {
 				if (ended) return;
+				if (!attrs) attrs = {};
 				attrs[key] = value;
+				hasAttrs = true;
 				this.active.set(id, buildActive());
 			},
 			end: (result?: EndSpanOptions): TraceSpan => {
@@ -393,7 +419,9 @@ export class TraceRecorder {
 				ended = true;
 				const durationMs = Math.max(0, Math.round((nowMonotonicMs() - startedMono) * 10) / 10);
 				if (result?.attributes) {
-					Object.assign(attrs, result.attributes);
+					if (!attrs) attrs = { ...result.attributes };
+					else Object.assign(attrs, result.attributes);
+					hasAttrs = Object.keys(attrs).length > 0;
 				}
 				const retries = result?.retries ?? currentRetries;
 				finalSpan = {
@@ -411,7 +439,7 @@ export class TraceRecorder {
 					...(retries > 0 ? { retries } : {}),
 					...(result?.error ? { error: result.error } : {}),
 					...(result?.serverTiming && result.serverTiming.length > 0 ? { serverTiming: result.serverTiming } : {}),
-					...(Object.keys(attrs).length > 0 ? { attributes: { ...attrs } } : {}),
+					...(hasAttrs && attrs ? { attributes: { ...attrs } } : {}),
 				};
 				this.record(finalSpan);
 				return finalSpan;
@@ -421,7 +449,7 @@ export class TraceRecorder {
 
 	snapshot(): readonly TraceSpan[] {
 		const activeSpans = [...this.active.values()].reverse();
-		const doneSpans = [...this.completed].reverse();
+		const doneSpans = this.readCompletedNewestFirst();
 		return [...activeSpans, ...doneSpans];
 	}
 
@@ -430,11 +458,13 @@ export class TraceRecorder {
 	}
 
 	operations(limit = 12): OperationLatencySummary[] {
-		return summarizeOperations(this.completed, limit);
+		return summarizeOperations(this.readCompletedNewestFirst(), limit);
 	}
 
 	clear(): void {
-		this.completed.length = 0;
+		this.ring.fill(undefined);
+		this.ringHead = 0;
+		this.ringCount = 0;
 		this.notify();
 	}
 }

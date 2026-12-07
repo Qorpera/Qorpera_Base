@@ -34,8 +34,13 @@ function randomNonZeroHex(bytes: number): string {
 
 export function parseTraceparent(header: string | null | undefined): EdgeTraceContext | null {
 	if (typeof header !== "string") return null;
-	const trimmed = header.trim().toLowerCase();
-	if (trimmed.length < 55 || trimmed.length > 256) return null;
+	let start = 0;
+	let end = header.length;
+	while (start < end && header.charCodeAt(start) <= 32) start++;
+	while (end > start && header.charCodeAt(end - 1) <= 32) end--;
+	const len = end - start;
+	if (len < 55 || len > 256) return null;
+	const trimmed = (start === 0 && end === header.length ? header : header.slice(start, end)).toLowerCase();
 	const match = TRACEPARENT_PATTERN.exec(trimmed);
 	if (!match) return null;
 	const version = match[1]!;
@@ -43,7 +48,7 @@ export function parseTraceparent(header: string | null | undefined): EdgeTraceCo
 	const spanId = match[3]!;
 	const flagsHex = match[4]!;
 	if (version === "ff") return null;
-	if (version === "00" && trimmed.length !== 55) return null;
+	if (version === "00" && len !== 55) return null;
 	if (!TRACE_ID_PATTERN.test(traceId) || traceId === ALL_ZERO_TRACE_ID) return null;
 	if (!SPAN_ID_PATTERN.test(spanId) || spanId === ALL_ZERO_SPAN_ID) return null;
 	return { traceId, spanId, flags: Number.parseInt(flagsHex, 16) };

@@ -16,7 +16,19 @@ import {
 	type TraceSpanAttributes,
 } from "@qorpera/contracts";
 
-const traceStorage = new AsyncLocalStorage<TraceContext>();
+const SHARED_TRACE_ALS_KEY = Symbol.for("qorpera.node.trace-context.als/v1");
+
+function sharedTraceStorage(): AsyncLocalStorage<TraceContext> {
+	const holder = globalThis as Record<symbol, AsyncLocalStorage<TraceContext> | undefined>;
+	let existing = holder[SHARED_TRACE_ALS_KEY];
+	if (!existing) {
+		existing = new AsyncLocalStorage<TraceContext>();
+		holder[SHARED_TRACE_ALS_KEY] = existing;
+	}
+	return existing;
+}
+
+const traceStorage = sharedTraceStorage();
 const defaultNodeRecorder = new TraceRecorder(250);
 
 export function getTraceContext(): TraceContext | undefined {

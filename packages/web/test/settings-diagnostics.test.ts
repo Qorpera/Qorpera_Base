@@ -71,4 +71,24 @@ describe("Settings Diagnostics view", () => {
 			view.el.remove();
 		}
 	});
+
+	it("throttles high-frequency async span bursts while still rendering final state", async () => {
+		const recorder = new TraceRecorder(100);
+		const view = new DiagnosticsView(recorder);
+		document.body.append(view.el);
+		const renderSpy = vi.spyOn(view, "render");
+		try {
+			for (let i = 0; i < 25; i++) {
+				const sp = recorder.startSpan({ service: "web", name: `rpc:burst_${i}` });
+				await new Promise((resolve) => setTimeout(resolve, 2));
+				sp.end({ status: "ok", statusCode: 200 });
+			}
+			await new Promise((resolve) => setTimeout(resolve, 180));
+			expect(renderSpy.mock.calls.length).toBeLessThan(6);
+			expect(view.el.querySelectorAll(".diagnostics-row")).toHaveLength(25);
+		} finally {
+			view.dispose();
+			view.el.remove();
+		}
+	});
 });

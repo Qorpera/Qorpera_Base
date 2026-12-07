@@ -3564,3 +3564,191 @@ async fn websocket_stale_cached_upstream_wakes_and_retries_and_preview_preserves
     backend_task.abort();
     app_host_task.abort();
 }
+
+#[tokio::test]
+async fn wake_storm_preserves_per_caller_trace_ids_server_timing_and_handles_header_flood() {
+    let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = backend_listener.local_addr().unwrap();
+    let backend_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = backend_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(|req: Request<Incoming>| async move {
+                    let tp = req
+                        .headers()
+                        .get("traceparent")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    let mut res = http::Response::builder()
+                        .status(StatusCode::OK)
+                        .body(Full::new(Bytes::from(tp)))
+                        .unwrap();
+                    res.headers_mut().append(
+                        http::HeaderName::from_static("server-timing"),
+                        http::HeaderValue::from_static("app_db;dur=4.2"),
+                    );
+                    res.headers_mut().append(
+                        http::HeaderName::from_static("server-timing"),
+                        http::HeaderValue::from_static("app_render;dur=7.8"),
+                    );
+                    Ok::<_, hyper::Error>(res)
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    });
+
+    let wake_count = Arc::new(AtomicUsize::new(0));
+    let wake_counter = Arc::clone(&wake_count);
+    let app_host_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app_host_addr = app_host_listener.local_addr().unwrap();
+    let app_host_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = app_host_listener.accept().await else {
+                break;
+            };
+            let wc = Arc::clone(&wake_counter);
+            let live_addr = backend_addr;
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |_req: Request<Incoming>| {
+                    let wc2 = Arc::clone(&wc);
+                    async move {
+                        wc2.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        let body = serde_json::json!({"upstream_addr": live_addr.to_string()}).to_string();
+                        Ok::<_, hyper::Error>(
+                            http::Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from(body)))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let blobs = Arc::new(BlobStore::new(dir.path().to_path_buf(), 8 * 1024 * 1024, 8 * 1024 * 1024));
+    let mut dep = static_deployment("dep-wake-storm", HashMap::new());
+    dep.kind = DeploymentKind::Server;
+    dep.upstream_addr = None;
+    let mut site = site_record("site-wake-storm", "wake-storm", true, None);
+    site.live_deployment = Some(dep);
+
+    let snapshot = EdgeSnapshot {
+        hosts_domain: "qorpera.site".to_string(),
+        hosts_enabled: true,
+        public_enabled: true,
+        domains_enabled: true,
+        sites: vec![site],
+        ..Default::default()
+    };
+
+    let mut cfg = test_config(Some(format!("http://{app_host_addr}")));
+    cfg.rate_limit_rps = 5000.0;
+    cfg.rate_limit_burst = 5000.0;
+    let state = Arc::new(RouterState::new(blobs, snapshot, &cfg));
+    let bound = BoundServers::bind(&cfg, state).await.unwrap();
+    let pub_addr = bound.public_addr;
+    let (_p, _i) = bound.spawn();
+
+    let mut handles = Vec::with_capacity(100);
+    for idx in 0..100usize {
+        handles.push(tokio::spawn(async move {
+            let valid = idx < 80;
+            let expected_trace = format!("{:032x}", idx + 1);
+            let tp_header = if valid {
+                format!("00-{expected_trace}-{:016x}-01", idx + 100)
+            } else {
+                format!("00-{}", "A".repeat(4096))
+            };
+            let req = Request::builder()
+                .method("GET")
+                .uri(format!("/item/{idx}"))
+                .header("host", "wake-storm.qorpera.site")
+                .header("traceparent", tp_header)
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            let (st, hdrs, body) = http_call(pub_addr, req).await;
+            let st_all: Vec<String> = hdrs
+                .get_all("server-timing")
+                .iter()
+                .filter_map(|v| v.to_str().ok().map(str::to_string))
+                .collect();
+            let st_joined = st_all.join(", ");
+            let resp_trace = hdrs
+                .get("x-qorpera-trace-id")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let upstream_tp = String::from_utf8_lossy(&body).to_string();
+            (valid, expected_trace, st, resp_trace, upstream_tp, st_joined)
+        }));
+    }
+
+    let mut status_ok = 0usize;
+    let mut trace_matches = 0usize;
+    let mut upstream_trace_matches = 0usize;
+    let mut app_db_preserved = 0usize;
+    let mut app_render_preserved = 0usize;
+    let mut router_timing_present = 0usize;
+    let mut wake_timing_present = 0usize;
+    let mut proxy_timing_present = 0usize;
+
+    for h in handles {
+        let (valid, expected_trace, st, resp_trace, upstream_tp, st_joined) = h.await.unwrap();
+        if st == StatusCode::OK {
+            status_ok += 1;
+        }
+        if valid {
+            if resp_trace == expected_trace {
+                trace_matches += 1;
+            }
+            if upstream_tp.starts_with(&format!("00-{expected_trace}-")) {
+                upstream_trace_matches += 1;
+            }
+        } else if resp_trace.len() == 32 && resp_trace.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            trace_matches += 1;
+        }
+        if st_joined.contains("app_db;dur=4.2") {
+            app_db_preserved += 1;
+        }
+        if st_joined.contains("app_render;dur=7.8") {
+            app_render_preserved += 1;
+        }
+        if st_joined.contains("router;dur=") {
+            router_timing_present += 1;
+        }
+        if st_joined.contains("wake;dur=") {
+            wake_timing_present += 1;
+        }
+        if st_joined.contains("proxy;dur=") {
+            proxy_timing_present += 1;
+        }
+    }
+
+    assert_eq!(wake_count.load(Ordering::SeqCst), 1);
+    assert_eq!(status_ok, 100);
+    assert_eq!(trace_matches, 100);
+    assert_eq!(upstream_trace_matches, 80);
+    assert_eq!(router_timing_present, 100);
+    assert_eq!(proxy_timing_present, 100);
+    assert_eq!(app_db_preserved, 100);
+    assert_eq!(app_render_preserved, 100);
+
+    backend_task.abort();
+    app_host_task.abort();
+}

@@ -67,6 +67,7 @@ describe("object-gateway trace propagation", () => {
 			});
 			expect(live.status).toBe(200);
 			expect(live.headers.get(QORPERA_TRACE_ID_HEADER)).toBe(root.traceId);
+			expect(live.headers.get("server-timing")).toMatch(/^object_gw;dur=\d+(?:\.\d+)?$/);
 
 			const unauthorized = await fetch(`${baseUrl}/v1/traces`);
 			expect(unauthorized.status).toBe(401);

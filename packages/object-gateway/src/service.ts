@@ -182,6 +182,40 @@ export function createObjectGatewayHandler(options: ObjectGatewayServiceOptions)
 		const startedAtMs = performance.now();
 		runWithIncomingTrace(readTraceHeader(request.headers), (trace) => {
 			response.setHeader(QORPERA_TRACE_ID_HEADER, trace.traceId);
+			const rawWriteHead = response.writeHead.bind(response);
+			response.writeHead = ((
+				statusCode: number,
+				statusMessageOrHeaders?: unknown,
+				maybeHeaders?: unknown,
+			): ServerResponse => {
+				if (!response.headersSent && !response.hasHeader(SERVER_TIMING_HEADER)) {
+					const headerBag =
+						typeof statusMessageOrHeaders === "object" && statusMessageOrHeaders !== null
+							? statusMessageOrHeaders
+							: typeof maybeHeaders === "object" && maybeHeaders !== null
+								? maybeHeaders
+								: undefined;
+					const alreadySet =
+						headerBag !== undefined &&
+						!Array.isArray(headerBag) &&
+						Object.keys(headerBag as Record<string, unknown>).some(
+							(k) => k.toLowerCase() === SERVER_TIMING_HEADER,
+						);
+					if (!alreadySet) {
+						response.setHeader(
+							SERVER_TIMING_HEADER,
+							formatServerTiming([
+								{ name: "object_gw", durationMs: Math.max(0, performance.now() - startedAtMs) },
+							]),
+						);
+					}
+				}
+				return (rawWriteHead as (...args: unknown[]) => ServerResponse)(
+					statusCode,
+					...(statusMessageOrHeaders !== undefined ? [statusMessageOrHeaders] : []),
+					...(maybeHeaders !== undefined ? [maybeHeaders] : []),
+				);
+			}) as typeof response.writeHead;
 			const isTraceRead = request.url?.split("?")[0] === OBJECT_GATEWAY_TRACES_PATH;
 			const traceSpan = isTraceRead
 				? undefined
