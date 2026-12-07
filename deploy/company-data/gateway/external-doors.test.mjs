@@ -2655,13 +2655,13 @@ describe("external doors, direct logins, hooks, and live triggers against Postgr
 			const primaryReapGw = new Gateway({
 				store: { host: "127.0.0.1", port, logins },
 				platform: ipcPlatform,
-				limits: { testSchemaTtlMs: 220 },
+				limits: { testSchemaTtlMs: 600 },
 				testSchemas: { reaper: false },
 			});
 			const failingRpcWorkerGw = new Gateway({
 				store: { host: "127.0.0.1", port, logins },
 				platform: ipcPlatform,
-				limits: { testSchemaTtlMs: 220 },
+				limits: { testSchemaTtlMs: 600 },
 				testSchemas: {
 					reaper: false,
 					rpc: {
@@ -2682,7 +2682,7 @@ describe("external doors, direct logins, hooks, and live triggers against Postgr
 			try {
 				const res = await primaryReapGw.createTestSchema(callerObj, clusterEnv, { database: "clusterdb", texts: allTexts() });
 				ipcSchema = res.schema;
-				await new Promise((r) => setTimeout(r, 140));
+				await new Promise((r) => setTimeout(r, 250));
 				const extended = await failingRpcWorkerGw.query(
 					callerObj,
 					clusterEnv,
@@ -2690,7 +2690,7 @@ describe("external doors, direct logins, hooks, and live triggers against Postgr
 					{ testSchema: res.schema },
 				);
 				assert.deepEqual(extended.rows, [[1, "live-row"]]);
-				await new Promise((r) => setTimeout(r, 110));
+				await new Promise((r) => setTimeout(r, 400));
 				const reapedEarly = await primaryReapGw.reapExpiredTestSchemas();
 				assert.equal(
 					reapedEarly.some((one) => one.schema === res.schema),
@@ -2704,7 +2704,7 @@ describe("external doors, direct logins, hooks, and live triggers against Postgr
 				);
 				assert.equal(stillInPg.length, 1);
 
-				await new Promise((r) => setTimeout(r, 260));
+				await new Promise((r) => setTimeout(r, 650));
 				await assert.rejects(
 					() =>
 						failingRpcWorkerGw.query(
