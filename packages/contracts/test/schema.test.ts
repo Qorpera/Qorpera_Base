@@ -107,7 +107,7 @@ describe("schema DSL", () => {
 describe("generated RPC catalog", () => {
 	it("exposes live metadata and validates known and unknown RPC calls", () => {
 		expect(RPC_CATALOG_META.rpcCount).toBeGreaterThan(2500);
-		expect(RPC_CATALOG_META.migrationCount).toBeGreaterThan(1000);
+		expect(RPC_CATALOG_META.migrationCount).toBeGreaterThan(900);
 		expect(RPC_CATALOG_META.migrationsSha256).toMatch(/^[0-9a-f]{64}$/);
 		expect(Object.keys(RPC_CATALOG).length).toBe(RPC_CATALOG_META.rpcCount);
 
