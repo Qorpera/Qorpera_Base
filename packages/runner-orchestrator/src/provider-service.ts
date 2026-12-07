@@ -7,16 +7,27 @@ import {
 } from "node:http";
 import { createServer as createHttpsServer, type Server as HttpsServer } from "node:https";
 import { isIP } from "node:net";
-import { isUuidAnyCase, parseRecord } from "@qorpera/contracts";
+import { performance } from "node:perf_hooks";
+import {
+	formatServerTiming,
+	isUuidAnyCase,
+	parseRecord,
+	QORPERA_TRACE_ID_HEADER,
+	SERVER_TIMING_HEADER,
+	TRACEPARENT_HEADER,
+	TraceRecorder,
+} from "@qorpera/contracts";
 import { withAbortScope } from "./abort-scope.ts";
 import { NODE_OBSERVATIONS_PATH, type ProviderNodeObservability } from "./node-observability.ts";
 import type { CloudRunnerAssignmentDelivery, CloudRunnerInstance, CloudRunnerWork } from "./orchestrator.ts";
 import { validateCloudRunnerWork } from "./orchestrator.ts";
 import { parseClaimedSurfaceSessionJobWire } from "./orchestrator-surface-wire.ts";
 import type { ClaimedSurfaceSessionJob } from "./surface-worker-loop.ts";
+import { runWithOrchestratorIncomingTrace } from "./trace-context.ts";
 
 const REQUEST_SCHEMA = "qorpera.runner-provider/v1";
 const REQUEST_PATH = "/v1/qorpera-runner-provider";
+const PROVIDER_TRACES_PATH = "/v1/traces";
 const ADAPTER_PATTERN = /^[a-z][a-z0-9_-]{0,63}$/;
 const MAX_REQUEST_BYTES = 256 * 1024;
 const DEFAULT_MAX_CONCURRENT_SURFACE_DELIVERIES = 32;
@@ -323,6 +334,7 @@ export class HttpCloudRunnerProviderService {
 	readonly #nodeObservations?: ProviderNodeObservability;
 	readonly #maxConcurrentSurfaceDeliveries: number;
 	readonly #surfaceDeliveries = new Set<Promise<void>>();
+	readonly #traces = new TraceRecorder(200);
 	#surfaceController = new AbortController();
 	#nodeObservationsStarted = false;
 	#server?: HttpServer | HttpsServer;
@@ -410,136 +422,196 @@ export class HttpCloudRunnerProviderService {
 	}
 
 	async #handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
-		response.setHeader("cache-control", "no-store");
-		if (this.#trustedSource && !sourceMatches(this.#trustedSource, request.socket.remoteAddress)) {
-			response.writeHead(403).end();
-			return;
-		}
-		if (request.method === "GET" && request.url === "/healthz") {
-			response.writeHead(200, { "content-type": "application/json" }).end('{"ok":true}\n');
-			return;
-		}
-		if (request.method === "GET" && request.url === NODE_OBSERVATIONS_PATH) {
+		const startedAtMs = performance.now();
+		return runWithOrchestratorIncomingTrace(request.headers[TRACEPARENT_HEADER], async (trace) => {
+			response.setHeader("cache-control", "no-store");
+			response.setHeader(QORPERA_TRACE_ID_HEADER, trace.traceId);
+			const stampTiming = (): void => {
+				if (!response.headersSent) {
+					response.setHeader(
+						SERVER_TIMING_HEADER,
+						formatServerTiming([{ name: "provider", durationMs: Math.max(0, performance.now() - startedAtMs) }]),
+					);
+				}
+			};
+			if (this.#trustedSource && !sourceMatches(this.#trustedSource, request.socket.remoteAddress)) {
+				stampTiming();
+				response.writeHead(403).end();
+				return;
+			}
+			if (request.method === "GET" && request.url === "/healthz") {
+				stampTiming();
+				response.writeHead(200, { "content-type": "application/json" }).end('{"ok":true}\n');
+				return;
+			}
+			if (request.method === "GET" && request.url === PROVIDER_TRACES_PATH) {
+				if (!tokenMatches(this.#token, request.headers.authorization)) {
+					stampTiming();
+					response.writeHead(401).end();
+					return;
+				}
+				stampTiming();
+				const encoded = `${JSON.stringify({
+					schema: "qorpera.service-traces/v1",
+					service: "runner-provider",
+					stats: this.#traces.stats(),
+					operations: this.#traces.operations(),
+					spans: this.#traces.snapshot(),
+				})}\n`;
+				response.writeHead(200, { "content-type": "application/json" }).end(encoded);
+				return;
+			}
+			if (request.method === "GET" && request.url === NODE_OBSERVATIONS_PATH) {
+				if (!tokenMatches(this.#token, request.headers.authorization)) {
+					stampTiming();
+					response.writeHead(401).end();
+					return;
+				}
+				try {
+					if (!this.#nodeObservations || !this.#nodeObservationsStarted)
+						throw new Error("Observations unavailable");
+					const encoded = `${JSON.stringify(this.#nodeObservations.snapshot())}\n`;
+					stampTiming();
+					response.writeHead(200, { "content-type": "application/json" }).end(encoded);
+				} catch {
+					stampTiming();
+					response.writeHead(503, { "content-type": "application/json" }).end(
+						`${JSON.stringify({
+							schema: "qorpera.node-observation-error/v1",
+							status: this.#nodeObservations ? "unavailable" : "unknown",
+							reason: this.#nodeObservations ? "observation_failed" : "not_configured",
+						})}\n`,
+					);
+				}
+				return;
+			}
+			if (request.method !== "POST" || request.url !== REQUEST_PATH) {
+				stampTiming();
+				response.writeHead(404).end();
+				return;
+			}
 			if (!tokenMatches(this.#token, request.headers.authorization)) {
+				stampTiming();
 				response.writeHead(401).end();
 				return;
 			}
+			const controller = new AbortController();
+			const abort = (): void => controller.abort(new Error("Provider request disconnected"));
+			const responseClosed = (): void => {
+				if (!response.writableFinished) abort();
+			};
+			request.once("aborted", abort);
+			response.once("close", responseClosed);
+			let action: ProviderRequest["action"] | "validation" = "validation";
+			const span = this.#traces.startSpan({
+				trace,
+				service: "runner-provider",
+				name: "provider_request",
+				stage: "parse",
+			});
 			try {
-				if (!this.#nodeObservations || !this.#nodeObservationsStarted) throw new Error("Observations unavailable");
-				const encoded = `${JSON.stringify(this.#nodeObservations.snapshot())}\n`;
-				response.writeHead(200, { "content-type": "application/json" }).end(encoded);
-			} catch {
-				response.writeHead(503, { "content-type": "application/json" }).end(
-					`${JSON.stringify({
-						schema: "qorpera.node-observation-error/v1",
-						status: this.#nodeObservations ? "unavailable" : "unknown",
-						reason: this.#nodeObservations ? "observation_failed" : "not_configured",
-					})}\n`,
-				);
-			}
-			return;
-		}
-		if (request.method !== "POST" || request.url !== REQUEST_PATH) {
-			response.writeHead(404).end();
-			return;
-		}
-		if (!tokenMatches(this.#token, request.headers.authorization)) {
-			response.writeHead(401).end();
-			return;
-		}
-		const controller = new AbortController();
-		const abort = (): void => controller.abort(new Error("Provider request disconnected"));
-		const responseClosed = (): void => {
-			if (!response.writableFinished) abort();
-		};
-		request.once("aborted", abort);
-		response.once("close", responseClosed);
-		let action: ProviderRequest["action"] | "validation" = "validation";
-		try {
-			const chunks: Buffer[] = [];
-			let totalBytes = 0;
-			for await (const chunk of request) {
-				const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf-8");
-				totalBytes += buf.byteLength;
-				if (totalBytes > MAX_REQUEST_BYTES) throw new Error("Provider request is too large");
-				chunks.push(buf);
-			}
-			const encoded =
-				chunks.length === 0
-					? ""
-					: chunks.length === 1
-						? chunks[0]!.toString("utf-8")
-						: Buffer.concat(chunks, totalBytes).toString("utf-8");
-			const parsed = parseRequest(JSON.parse(encoded) as unknown, this.#backend.adapterId);
-			action = parsed.action;
-			if (parsed.action === "surface_session") {
-				const deliver = this.#backend.deliverSurfaceSession;
-				if (!deliver) {
-					response
-						.writeHead(501, { "content-type": "application/json" })
-						.end(`${JSON.stringify({ error: "Surface session execution is not enabled on this provider" })}\n`);
+				const chunks: Buffer[] = [];
+				let totalBytes = 0;
+				for await (const chunk of request) {
+					const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf-8");
+					totalBytes += buf.byteLength;
+					if (totalBytes > MAX_REQUEST_BYTES) throw new Error("Provider request is too large");
+					chunks.push(buf);
+				}
+				const encoded =
+					chunks.length === 0
+						? ""
+						: chunks.length === 1
+							? chunks[0]!.toString("utf-8")
+							: Buffer.concat(chunks, totalBytes).toString("utf-8");
+				const parsed = parseRequest(JSON.parse(encoded) as unknown, this.#backend.adapterId);
+				action = parsed.action;
+				span.setStage(action);
+				if (parsed.action === "surface_session") {
+					const deliver = this.#backend.deliverSurfaceSession;
+					if (!deliver) {
+						span.end({ status: "error", statusCode: 501, error: "surface_session_disabled" });
+						stampTiming();
+						response
+							.writeHead(501, { "content-type": "application/json" })
+							.end(
+								`${JSON.stringify({ error: "Surface session execution is not enabled on this provider" })}\n`,
+							);
+						return;
+					}
+					if (this.#surfaceDeliveries.size >= this.#maxConcurrentSurfaceDeliveries) {
+						span.end({ status: "error", statusCode: 429, error: "surface_capacity_reached" });
+						stampTiming();
+						response
+							.writeHead(429, { "content-type": "application/json", "retry-after": "5" })
+							.end(`${JSON.stringify({ error: "Provider surface session capacity reached" })}\n`);
+						return;
+					}
+					// WHY: Acknowledge delivery immediately with 202 so a long surface turn never stalls orchestrator claim ticks.
+					const deliverySignal = this.#surfaceController.signal;
+					const delivery = Promise.resolve()
+						.then(() =>
+							withAbortScope(deliverySignal, (scoped) => deliver(parsed.session, parsed.machineId, scoped)),
+						)
+						.catch((error) => {
+							if (deliverySignal.aborted) return;
+							console.error(
+								JSON.stringify({
+									schema: "qorpera.provider-surface-error/v1",
+									providerAdapter: this.#backend.adapterId,
+									sessionId: parsed.session.sessionId,
+									errorCategory: error instanceof Error ? error.name : "unknown",
+								}),
+							);
+						})
+						.finally(() => {
+							this.#surfaceDeliveries.delete(delivery);
+						});
+					this.#surfaceDeliveries.add(delivery);
+					span.end({ status: "ok", statusCode: 202 });
+					stampTiming();
+					response.writeHead(202, { "content-type": "application/json" }).end('{"ok":true}\n');
 					return;
 				}
-				if (this.#surfaceDeliveries.size >= this.#maxConcurrentSurfaceDeliveries) {
-					response
-						.writeHead(429, { "content-type": "application/json", "retry-after": "5" })
-						.end(`${JSON.stringify({ error: "Provider surface session capacity reached" })}\n`);
+				const value = await executeParsedRequest(this.#backend, parsed, controller.signal);
+				span.end({ status: "ok", statusCode: 200 });
+				stampTiming();
+				response.writeHead(200, { "content-type": "application/json" }).end(`${JSON.stringify({ value })}\n`);
+			} catch (error) {
+				if (controller.signal.aborted) {
+					span.end({ status: "error", error: "aborted" });
 					return;
 				}
-				// WHY: Acknowledge delivery immediately with 202 so a long surface turn never stalls orchestrator claim ticks.
-				const deliverySignal = this.#surfaceController.signal;
-				const delivery = Promise.resolve()
-					.then(() =>
-						withAbortScope(deliverySignal, (scoped) => deliver(parsed.session, parsed.machineId, scoped)),
-					)
-					.catch((error) => {
-						if (deliverySignal.aborted) return;
-						console.error(
-							JSON.stringify({
-								schema: "qorpera.provider-surface-error/v1",
-								providerAdapter: this.#backend.adapterId,
-								sessionId: parsed.session.sessionId,
-								errorCategory: error instanceof Error ? error.name : "unknown",
-							}),
-						);
-					})
-					.finally(() => {
-						this.#surfaceDeliveries.delete(delivery);
-					});
-				this.#surfaceDeliveries.add(delivery);
-				response.writeHead(202, { "content-type": "application/json" }).end('{"ok":true}\n');
-				return;
-			}
-			const value = await executeParsedRequest(this.#backend, parsed, controller.signal);
-			response.writeHead(200, { "content-type": "application/json" }).end(`${JSON.stringify({ value })}\n`);
-		} catch (error) {
-			if (controller.signal.aborted) return;
-			// WHY: Never log raw backend exceptions to the journal because they can hold bodies, paths, or credentials.
-			const refusal = admissionRefusal(error);
-			const step = refusal ? undefined : stepFailure(error);
-			console.error(
-				JSON.stringify({
-					schema: "qorpera.provider-request-error/v1",
-					providerAdapter: this.#backend.adapterId,
-					status: "rejected",
-					action,
-					errorCategory:
-						error instanceof SyntaxError ? "invalid_arguments" : refusal ? "admission_refused" : "unknown",
-					...(refusal ? { state: refusal.state, reason: refusal.reason } : {}),
-					...step,
-				}),
-			);
-			const status = error instanceof SyntaxError ? 400 : 422;
-			response
-				.writeHead(status, { "content-type": "application/json" })
-				.end(
-					refusal
-						? `${JSON.stringify({ error: "request rejected", category: "admission_refused", state: refusal.state, reason: refusal.reason })}\n`
-						: '{"error":"request rejected"}\n',
+				// WHY: Never log raw backend exceptions to the journal because they can hold bodies, paths, or credentials.
+				const refusal = admissionRefusal(error);
+				const step = refusal ? undefined : stepFailure(error);
+				console.error(
+					JSON.stringify({
+						schema: "qorpera.provider-request-error/v1",
+						providerAdapter: this.#backend.adapterId,
+						status: "rejected",
+						action,
+						traceId: trace.traceId,
+						errorCategory:
+							error instanceof SyntaxError ? "invalid_arguments" : refusal ? "admission_refused" : "unknown",
+						...(refusal ? { state: refusal.state, reason: refusal.reason } : {}),
+						...step,
+					}),
 				);
-		} finally {
-			request.off("aborted", abort);
-			response.off("close", responseClosed);
-		}
+				const status = error instanceof SyntaxError ? 400 : 422;
+				span.end({ status: "error", statusCode: status, error: refusal?.reason ?? action });
+				stampTiming();
+				response
+					.writeHead(status, { "content-type": "application/json" })
+					.end(
+						refusal
+							? `${JSON.stringify({ error: "request rejected", category: "admission_refused", state: refusal.state, reason: refusal.reason })}\n`
+							: '{"error":"request rejected"}\n',
+					);
+			} finally {
+				request.off("aborted", abort);
+				response.off("close", responseClosed);
+			}
+		});
 	}
 }

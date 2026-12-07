@@ -1,5 +1,6 @@
 import { DEFAULT_RPC_TIMEOUT_MS, jsonResponse, preferredServiceKey, sha256HexSync, withAbortSignal } from "../_shared/http-guards.ts";
 import { getCachedPostgrestClient } from "../_shared/postgrest-rpc.ts";
+import { formatTraceparent, tracedEdgeHandler, withTraceparent } from "../_shared/trace.ts";
 import {
 	FOLDER_DRAINS,
 	orchestratorAuthFailure,
@@ -9,7 +10,8 @@ import {
 	type RunnerOrchestratorRequest,
 } from "./runner-orchestrator.ts";
 
-Deno.serve(async (request) => {
+Deno.serve(tracedEdgeHandler("runner_orchestrator", async (request, trace) => {
+	const traceparent = formatTraceparent(trace);
 	if (request.method !== "POST") return jsonResponse({ error: "Method not allowed" }, 405);
 	const supabaseUrl = Deno.env.get("SUPABASE_URL");
 	const serviceKey = preferredServiceKey((name) => Deno.env.get(name));
@@ -299,12 +301,15 @@ Deno.serve(async (request) => {
 		}
 		if (action.action !== "rotate_control") {
 			const { data: dispatched, error: dispatchError } = await withAbortSignal(
-				client.rpc("qorpera_runner_orchestrator_dispatch", {
-					p_orchestrator_id: action.orchestratorId,
-					p_control_token_sha256: tokenSha256,
-					p_rpc: rpc,
-					p_args: args,
-				}),
+				withTraceparent(
+					client.rpc("qorpera_runner_orchestrator_dispatch", {
+						p_orchestrator_id: action.orchestratorId,
+						p_control_token_sha256: tokenSha256,
+						p_rpc: rpc,
+						p_args: args,
+					}),
+					traceparent,
+				),
 				request.signal,
 			);
 			if (!dispatchError) return jsonResponse({ value: dispatched });
@@ -313,19 +318,22 @@ Deno.serve(async (request) => {
 			}
 			// WHY: fall back to the 2-RPC path when the Edge Function rolls out ahead of the dispatch migration.
 			const { data: valid, error: validationError } = await withAbortSignal(
-				client.rpc("qorpera_runner_orchestrator_control_valid", {
-					p_orchestrator_id: action.orchestratorId,
-					p_control_token_sha256: tokenSha256,
-				}),
+				withTraceparent(
+					client.rpc("qorpera_runner_orchestrator_control_valid", {
+						p_orchestrator_id: action.orchestratorId,
+						p_control_token_sha256: tokenSha256,
+					}),
+					traceparent,
+				),
 				request.signal,
 			);
 			const authFailure = orchestratorAuthFailure(validationError, valid);
 			if (authFailure) return jsonResponse({ error: authFailure.error }, authFailure.status);
 		}
-		const { data, error } = await withAbortSignal(client.rpc(rpc, args), request.signal);
+		const { data, error } = await withAbortSignal(withTraceparent(client.rpc(rpc, args), traceparent), request.signal);
 		if (error) return jsonResponse({ error: "Orchestrator request was rejected" }, runnerOrchestratorRpcStatus(error));
 		return jsonResponse({ value: data });
 	} catch {
 		return jsonResponse({ error: "Runner orchestration is unavailable" }, 503);
 	}
-});
+}));

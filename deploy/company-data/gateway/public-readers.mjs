@@ -1,7 +1,7 @@
 import { constants as fsConstants } from "node:fs";
 import { lstat, open, realpath } from "node:fs/promises";
 import { resolve, sep } from "node:path";
-import { isoNow, Refusal, refuse, withFetchTimeout } from "./http-server.mjs";
+import { isoNow, outboundDataTraceHeaders, Refusal, refuse, withFetchTimeout } from "./http-server.mjs";
 
 export const DATABASE_NAME = /^[a-z][a-z0-9_]{0,39}$/;
 export const FILE_NAME = /^[a-z0-9]+(-[a-z0-9]+)*$/;
@@ -246,7 +246,12 @@ export class Platform {
 			try {
 				response = await this.#fetch(`${this.#url}/rest/v1/rpc/${name}`, {
 					method: "POST",
-					headers: { apikey: this.#key, authorization: `Bearer ${token}`, "content-type": "application/json" },
+					headers: {
+						apikey: this.#key,
+						authorization: `Bearer ${token}`,
+						"content-type": "application/json",
+						...outboundDataTraceHeaders(),
+					},
 					body: JSON.stringify(args),
 					redirect: "error",
 					signal,
@@ -319,7 +324,7 @@ export class Platform {
 		return { files, more: !Array.isArray(after?.entries) || after.entries.length > 0 };
 	}
 	async redeemPass(pass) {
-		const headers = { apikey: this.#key, "content-type": "application/json" };
+		const headers = { apikey: this.#key, "content-type": "application/json", ...outboundDataTraceHeaders() };
 		// WHY: Legacy JWT anon keys require an Authorization bearer header alongside apikey; publishable keys do not.
 		if (this.#key.startsWith("eyJ") && this.#key.split(".").length === 3) headers.authorization = `Bearer ${this.#key}`;
 		const answer = await withFetchTimeout(8_000, async (signal) => {
@@ -430,6 +435,7 @@ export function createHttpPublicReader({
 						headers: {
 							"content-type": "application/json",
 							...(token ? { authorization: `Bearer ${token}` } : {}),
+							...outboundDataTraceHeaders(),
 						},
 						body: JSON.stringify({ environmentId, paths: missing }),
 						redirect: "error",
@@ -648,6 +654,7 @@ export function createTriggerWakeDispatcher({
 					headers: {
 						"content-type": "application/json",
 						...(token ? { authorization: `Bearer ${token}` } : {}),
+						...outboundDataTraceHeaders(),
 					},
 					body: JSON.stringify(event),
 					redirect: "error",

@@ -16,6 +16,7 @@ const FUNCTION_TESTS = [
 	"supabase/functions/site-serve/site-serve.test.ts",
 	"supabase/functions/_shared/profile-invitation-email.test.ts",
 	"supabase/functions/_shared/http-guards.test.ts",
+	"supabase/functions/_shared/trace.test.ts",
 	"supabase/functions/runner-broker/runner-broker.test.ts",
 ];
 const WEB_RELEASE_CONFIG = JSON.stringify({
@@ -255,7 +256,7 @@ export const STEPS = [
 		cores: 1.5,
 		width: 6,
 		commands: [
-			"node --test deploy/node-tidy/qorpera-node-tidy.test.mjs deploy/node-parity/qorpera-node-parity.test.mjs deploy/node-agent/qorpera-node-agent.test.mjs deploy/guest-guard/qorpera-guest-guard.test.mjs deploy/agent-exit/qorpera-agent-exit.test.mjs deploy/coding-worker/test/p3-driver.test.mjs deploy/coding-worker/test/p3-c1v.test.mjs deploy/sites/sites-route.test.mjs deploy/sites/envoy-front-sites.test.mjs deploy/sites/app-relay/relay.test.mjs deploy/company-data/gateway/sql-text.test.mjs deploy/company-data/gateway/gateway.test.mjs deploy/company-data/gateway/gateway-runs.test.mjs deploy/company-data/gateway/gateway-rows-and-edits.test.mjs deploy/company-data/gateway/gateway-resilience.test.mjs deploy/company-data/gateway/snapshot.test.mjs deploy/company-data/gateway/external-doors.test.mjs deploy/company-data/kit/kit.test.mjs deploy/screens-door/qorpera-screens-door.test.mjs",
+			"node --test deploy/node-tidy/qorpera-node-tidy.test.mjs deploy/node-parity/qorpera-node-parity.test.mjs deploy/node-agent/qorpera-node-agent.test.mjs deploy/guest-guard/qorpera-guest-guard.test.mjs deploy/agent-exit/qorpera-agent-exit.test.mjs deploy/coding-worker/test/p3-driver.test.mjs deploy/coding-worker/test/p3-c1v.test.mjs deploy/sites/sites-route.test.mjs deploy/sites/envoy-front-sites.test.mjs deploy/sites/app-relay/relay.test.mjs deploy/company-data/gateway/sql-text.test.mjs deploy/company-data/gateway/gateway.test.mjs deploy/company-data/gateway/gateway-runs.test.mjs deploy/company-data/gateway/gateway-rows-and-edits.test.mjs deploy/company-data/gateway/gateway-resilience.test.mjs deploy/company-data/gateway/snapshot.test.mjs deploy/company-data/gateway/external-doors.test.mjs deploy/company-data/gateway/trace.test.mjs deploy/company-data/kit/kit.test.mjs deploy/screens-door/qorpera-screens-door.test.mjs",
 			"python3 -m unittest discover -s deploy/node-agent -p 'test_*.py'",
 		],
 	},

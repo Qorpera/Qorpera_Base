@@ -34,6 +34,7 @@ import {
 } from "./orchestrator-surface-wire.ts";
 import { CloudRunnerProviderRequestError } from "./provider-http.ts";
 import type { ClaimedSurfaceJobs, SurfaceClaimLane } from "./surface-worker-loop.ts";
+import { outboundOrchestratorTraceHeaders } from "./trace-context.ts";
 
 export type CloudRunnerCapability = "agent_turn" | "git_worktree" | "company_substrate";
 export type CloudComputeIdentityOwnershipKind = "member" | "company" | "department" | "security_boundary";
@@ -2280,6 +2281,7 @@ export class SupabaseCloudRunnerOrchestratorControlPlane implements CloudRunnerO
 					apikey: this.#publishableKey,
 					authorization: `Bearer ${controlToken}`,
 					"content-type": "application/json",
+					...outboundOrchestratorTraceHeaders(),
 				},
 				body: JSON.stringify(body),
 				redirect: "error",

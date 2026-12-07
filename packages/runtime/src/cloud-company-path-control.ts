@@ -1,3 +1,4 @@
+import { outboundTraceHeaders } from "@qorpera/cloud-client/node/trace-context";
 import {
 	CloudCompanyHeadConflict,
 	type CloudCompanyPathControl,
@@ -61,7 +62,11 @@ export class HttpCloudCompanyPathControl implements CloudCompanyPathControl {
 		if (Buffer.byteLength(body) > 16 * 1024 * 1024) throw new Error("Company File control request too large");
 		return cloudToolRequest(
 			async (requestSignal) => {
-				const headers: Record<string, string> = { apikey: this.#serviceKey, "content-type": "application/json" };
+				const headers: Record<string, string> = {
+					apikey: this.#serviceKey,
+					"content-type": "application/json",
+					...outboundTraceHeaders(),
+				};
 				if (this.#serviceKey.startsWith("eyJ") && this.#serviceKey.split(".").length === 3)
 					headers.authorization = `Bearer ${this.#serviceKey}`;
 				const response = await this.#fetch(`${this.#url}/rest/v1/rpc/${method}`, {

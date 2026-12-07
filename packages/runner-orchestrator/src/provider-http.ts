@@ -9,6 +9,7 @@ import type {
 	CloudRunnerWork,
 } from "./orchestrator.ts";
 import type { ClaimedSurfaceSessionJob } from "./surface-worker-loop.ts";
+import { outboundOrchestratorTraceHeaders } from "./trace-context.ts";
 
 const PROVIDER_RESPONSE_LIMIT_BYTES = 64 * 1024;
 // WHY: Keep transport timeout above the 5-minute full-VM boot contract so claims renew instead of dropping healthy booting guests.
@@ -282,6 +283,7 @@ export class HttpCloudRunnerProviderAdapter implements CloudRunnerProviderAdapte
 				headers: {
 					authorization: `Bearer ${this.#token}`,
 					"content-type": "application/json",
+					...outboundOrchestratorTraceHeaders(),
 				},
 				body: JSON.stringify(body),
 				redirect: "error",

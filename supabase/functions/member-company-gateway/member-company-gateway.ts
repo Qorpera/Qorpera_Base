@@ -1,5 +1,14 @@
 import { Buffer } from "node:buffer";
 import { allowedOriginSet, clientAddress } from "../_shared/http-guards.ts";
+import {
+	createChildTraceContext,
+	formatEdgeServerTiming,
+	formatTraceparent,
+	parseTraceparent,
+	QORPERA_TRACE_ID_HEADER,
+	SERVER_TIMING_HEADER,
+	TRACEPARENT_HEADER,
+} from "../_shared/trace.ts";
 
 const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}";
 const FOLDER_OBJECT = new RegExp(`^/v1/member-folder-objects/${UUID}/[0-9a-f]{64}$`);
@@ -519,11 +528,15 @@ export async function forwardMemberCompanyGateway(
 		}
 		watch = policy.passesBodyThrough ? watchUpstream(request.signal, timeout, maxStreamMs) : undefined;
 		try {
+			const incomingTrace = parseTraceparent(request.headers.get(TRACEPARENT_HEADER));
+			const childTrace = incomingTrace ? createChildTraceContext(incomingTrace) : null;
+			const traceStartedMs = childTrace ? performance.now() : 0;
 			const forwarded = new Headers();
 			for (const name of policy.headers) {
 				const value = request.headers.get(name);
 				if (value !== null) forwarded.set(name, value);
 			}
+			if (childTrace) forwarded.set(TRACEPARENT_HEADER, formatTraceparent(childTrace));
 			if (policy.forwardsClientIp) {
 				const clientIp = clientAddress(request.headers.get("cf-connecting-ip"));
 				if (clientIp) forwarded.set("x-forwarded-for", clientIp);
@@ -545,6 +558,12 @@ export async function forwardMemberCompanyGateway(
 			for (const name of ["content-type", "x-qorpera-access-mode", "etag"]) {
 				const value = response.headers.get(name);
 				if (value !== null) answered.set(name, value);
+			}
+			if (childTrace) {
+				answered.set(QORPERA_TRACE_ID_HEADER, childTrace.traceId);
+				const upstreamTiming = response.headers.get(SERVER_TIMING_HEADER);
+				const edgeTiming = formatEdgeServerTiming("member_gw", performance.now() - traceStartedMs);
+				answered.set(SERVER_TIMING_HEADER, upstreamTiming ? `${upstreamTiming}, ${edgeTiming}` : edgeTiming);
 			}
 			answered.set("access-control-expose-headers", "x-qorpera-access-mode, etag");
 			if (empty) {

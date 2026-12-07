@@ -1,6 +1,7 @@
 import { Buffer } from "node:buffer";
 import { parseAllowedWebOrigins, preferredServiceKey, sha256HexSync, withAbortSignal } from "../_shared/http-guards.ts";
 import { getCachedPostgrestClient } from "../_shared/postgrest-rpc.ts";
+import { tracedEdgeHandler } from "../_shared/trace.ts";
 import {
 	type BillingStore,
 	BillingStoreError,
@@ -150,4 +151,4 @@ const options = {
 };
 const stripe = createStripeApi(stripeKey);
 
-Deno.serve((request) => handleComputerBilling(request, { store, goodWill, stripe, auth, options }));
+Deno.serve(tracedEdgeHandler("computer_billing", (request) => handleComputerBilling(request, { store, goodWill, stripe, auth, options })));

@@ -1,9 +1,100 @@
-import { createHash, timingSafeEqual } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import http from "node:http";
 import https from "node:https";
+import { performance } from "node:perf_hooks";
 
 export const RAW_JSON = Symbol("rawJson");
 export const BODY_READ_TIMEOUT_MS = 15_000;
+export const TRACEPARENT_HEADER = "traceparent";
+export const QORPERA_TRACE_ID_HEADER = "x-qorpera-trace-id";
+export const SERVER_TIMING_HEADER = "server-timing";
+
+const TRACEPARENT_PATTERN = /^([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})(?:-.+)?$/;
+const ALL_ZERO_TRACE = "0".repeat(32);
+const ALL_ZERO_SPAN = "0".repeat(16);
+const dataTraceStorage = new AsyncLocalStorage();
+const MAX_DATA_TRACE_SPANS = 200;
+const dataTraceSpans = [];
+
+function randomNonZeroHex(bytes) {
+	for (let attempt = 0; attempt < 8; attempt++) {
+		const hex = randomBytes(bytes).toString("hex");
+		if (hex !== "0".repeat(bytes * 2)) return hex;
+	}
+	return "1".padStart(bytes * 2, "0");
+}
+
+export function parseDataTraceparent(header) {
+	if (typeof header !== "string") return null;
+	const trimmed = header.trim().toLowerCase();
+	if (trimmed.length < 55 || trimmed.length > 256) return null;
+	const match = TRACEPARENT_PATTERN.exec(trimmed);
+	if (!match) return null;
+	const [, version, traceId, spanId, flagsHex] = match;
+	if (version === "ff" || (version === "00" && trimmed.length !== 55)) return null;
+	if (traceId === ALL_ZERO_TRACE || spanId === ALL_ZERO_SPAN) return null;
+	return { traceId, spanId, flags: Number.parseInt(flagsHex, 16) };
+}
+
+export function formatDataTraceparent(trace) {
+	return `00-${trace.traceId}-${trace.spanId}-${(trace.flags & 0xff).toString(16).padStart(2, "0")}`;
+}
+
+export function resolveDataTrace(header) {
+	const parsed = parseDataTraceparent(Array.isArray(header) ? header[0] : header);
+	if (parsed) {
+		return {
+			traceId: parsed.traceId,
+			spanId: randomNonZeroHex(8),
+			parentSpanId: parsed.spanId,
+			flags: parsed.flags,
+		};
+	}
+	return { traceId: randomNonZeroHex(16), spanId: randomNonZeroHex(8), flags: 1 };
+}
+
+export function currentDataTrace() {
+	return dataTraceStorage.getStore();
+}
+
+export function outboundDataTraceHeaders() {
+	const active = currentDataTrace();
+	return active ? { [TRACEPARENT_HEADER]: formatDataTraceparent(active) } : {};
+}
+
+function recordDataTraceSpan(span) {
+	dataTraceSpans.push(span);
+	if (dataTraceSpans.length > MAX_DATA_TRACE_SPANS) {
+		dataTraceSpans.splice(0, dataTraceSpans.length - MAX_DATA_TRACE_SPANS);
+	}
+}
+
+export function snapshotDataTraces() {
+	const spans = [...dataTraceSpans].reverse();
+	const durations = spans.map((s) => s.durationMs).filter((d) => typeof d === "number").sort((a, b) => a - b);
+	const pct = (p) => (durations.length === 0 ? 0 : durations[Math.min(durations.length - 1, Math.max(0, Math.ceil(durations.length * p) - 1))]);
+	return {
+		schema: "qorpera.service-traces/v1",
+		service: "company-data-gateway",
+		stats: {
+			count: spans.length,
+			errorCount: spans.filter((s) => s.status === "error").length,
+			p50Ms: pct(0.5),
+			p95Ms: pct(0.95),
+			p99Ms: pct(0.99),
+			maxMs: durations.at(-1) ?? 0,
+		},
+		spans,
+	};
+}
+
+function tracePathLabel(method, pathname) {
+	const verb = method ?? "POST";
+	const dataMatch = /^\/v1\/(company-data|company-data-public|run-data)\/(?:[^/]+\/)?([^/]+)$/.exec(pathname);
+	if (dataMatch) return `${verb} /v1/${dataMatch[1]}/${dataMatch[2]}`;
+	return `${verb} ${pathname}`;
+}
 
 export class Refusal extends Error {
 	constructor(status, message, extra = {}) {
@@ -52,91 +143,112 @@ export async function withFetchTimeout(timeoutMs, use) {
 
 export function answering(handle, bodyTimeoutMs = BODY_READ_TIMEOUT_MS) {
 	return async (request, response) => {
-		const gone = new AbortController();
-		response.once("close", () => {
-			if (!response.writableEnded) gone.abort();
-		});
-		const read = (maximum) =>
-			new Promise((resolve, reject) => {
-				const declared = Number(request.headers["content-length"]);
-				if (!Number.isSafeInteger(declared) || declared < 0) return reject(new Refusal(411, "Say the body's length"));
-				if (declared > maximum) return reject(new Refusal(413, "The body is too large"));
-				if (declared === 0 && request.complete) return resolve("");
-				const parts = [];
-				let bytes = 0;
-				let settled = false;
-				const finish = (fn, value) => {
-					if (settled) return;
-					settled = true;
-					clearTimeout(timer);
-					request.off("data", onData);
-					request.off("end", onEnd);
-					request.off("error", onFailed);
-					request.off("aborted", onFailed);
-					request.off("close", onFailed);
-					fn(value);
-				};
-				const onData = (part) => {
-					bytes += part.length;
-					if (bytes > maximum) {
-						request.pause();
-						finish(reject, new Refusal(413, "The body is too large"));
-					} else parts.push(part);
-				};
-				const onEnd = () =>
-					finish(resolve, parts.length === 0 ? "" : parts.length === 1 ? parts[0].toString("utf8") : Buffer.concat(parts).toString("utf8"));
-				const onFailed = () => finish(reject, new Refusal(400, "The body did not arrive"));
-				const timer = setTimeout(() => {
-					request.pause();
-					finish(reject, new Refusal(408, "The body took too long"));
-				}, bodyTimeoutMs);
-				timer.unref?.();
-				request.on("data", onData);
-				request.on("end", onEnd);
-				request.on("error", onFailed);
-				request.on("aborted", onFailed);
-				request.on("close", onFailed);
+		const startedAtMs = performance.now();
+		const startedWallMs = Date.now();
+		const trace = resolveDataTrace(request.headers[TRACEPARENT_HEADER]);
+		return dataTraceStorage.run(trace, async () => {
+			const gone = new AbortController();
+			response.once("close", () => {
+				if (!response.writableEnded) gone.abort();
 			});
-		let status = 200;
-		let value;
-		try {
-			const rawUrl = request.url ?? "/";
-			let pathname;
-			let search = "";
-			if (rawUrl.startsWith("/") && !rawUrl.includes("..") && !rawUrl.includes("#")) {
-				const q = rawUrl.indexOf("?");
-				pathname = q >= 0 ? rawUrl.slice(0, q) : rawUrl;
-				search = q >= 0 ? rawUrl.slice(q) : "";
-			} else {
-				const parsed = new URL(rawUrl, "http://gateway");
-				pathname = parsed.pathname;
-				search = parsed.search;
+			const read = (maximum) =>
+				new Promise((resolve, reject) => {
+					const declared = Number(request.headers["content-length"]);
+					if (!Number.isSafeInteger(declared) || declared < 0) return reject(new Refusal(411, "Say the body's length"));
+					if (declared > maximum) return reject(new Refusal(413, "The body is too large"));
+					if (declared === 0 && request.complete) return resolve("");
+					const parts = [];
+					let bytes = 0;
+					let settled = false;
+					const finish = (fn, value) => {
+						if (settled) return;
+						settled = true;
+						clearTimeout(timer);
+						request.off("data", onData);
+						request.off("end", onEnd);
+						request.off("error", onFailed);
+						request.off("aborted", onFailed);
+						request.off("close", onFailed);
+						fn(value);
+					};
+					const onData = (part) => {
+						bytes += part.length;
+						if (bytes > maximum) {
+							request.pause();
+							finish(reject, new Refusal(413, "The body is too large"));
+						} else parts.push(part);
+					};
+					const onEnd = () =>
+						finish(resolve, parts.length === 0 ? "" : parts.length === 1 ? parts[0].toString("utf8") : Buffer.concat(parts).toString("utf8"));
+					const onFailed = () => finish(reject, new Refusal(400, "The body did not arrive"));
+					const timer = setTimeout(() => {
+						request.pause();
+						finish(reject, new Refusal(408, "The body took too long"));
+					}, bodyTimeoutMs);
+					timer.unref?.();
+					request.on("data", onData);
+					request.on("end", onEnd);
+					request.on("error", onFailed);
+					request.on("aborted", onFailed);
+					request.on("close", onFailed);
+				});
+			let status = 200;
+			let value;
+			let pathname = "/";
+			try {
+				const rawUrl = request.url ?? "/";
+				let search = "";
+				if (rawUrl.startsWith("/") && !rawUrl.includes("..") && !rawUrl.includes("#")) {
+					const q = rawUrl.indexOf("?");
+					pathname = q >= 0 ? rawUrl.slice(0, q) : rawUrl;
+					search = q >= 0 ? rawUrl.slice(q) : "";
+				} else {
+					const parsed = new URL(rawUrl, "http://gateway");
+					pathname = parsed.pathname;
+					search = parsed.search;
+				}
+				const remoteAddress = request.socket?.remoteAddress ?? "";
+				value = await handle(request.method, pathname, request.headers, read, gone.signal, search, remoteAddress);
+			} catch (error) {
+				const refusal = error instanceof Refusal ? error : new Refusal(500, "The data gateway failed");
+				status = refusal.status;
+				value = { error: refusal.message, ...refusal.extra };
 			}
-			const remoteAddress = request.socket?.remoteAddress ?? "";
-			value = await handle(request.method, pathname, request.headers, read, gone.signal, search, remoteAddress);
-		} catch (error) {
-			const refusal = error instanceof Refusal ? error : new Refusal(500, "The data gateway failed");
-			status = refusal.status;
-			value = { error: refusal.message, ...refusal.extra };
-		}
-		if (gone.signal.aborted) {
-			request.destroy();
-			return;
-		}
-		const text = value && typeof value === "object" && typeof value[RAW_JSON] === "string" ? value[RAW_JSON] : JSON.stringify(value);
-		const payload = Buffer.from(text, "utf8");
-		const hasDeclaredBody =
-			(request.headers["content-length"] !== undefined && request.headers["content-length"] !== "0") ||
-			request.headers["transfer-encoding"] !== undefined;
-		const closeUnread = hasDeclaredBody && !request.complete;
-		response.writeHead(status, {
-			"content-type": "application/json",
-			"content-length": payload.length,
-			"cache-control": "no-store",
-			...(closeUnread ? { connection: "close" } : {}),
+			const durationMs = Math.max(0, Math.round((performance.now() - startedAtMs) * 10) / 10);
+			if (pathname !== "/v1/admin/traces") {
+				recordDataTraceSpan({
+					traceId: trace.traceId,
+					spanId: trace.spanId,
+					...(trace.parentSpanId ? { parentSpanId: trace.parentSpanId } : {}),
+					service: "company-data-gateway",
+					name: tracePathLabel(request.method, pathname),
+					startedAtMs: startedWallMs,
+					durationMs,
+					status: gone.signal.aborted || status >= 500 ? "error" : "ok",
+					statusCode: status,
+				});
+			}
+			if (gone.signal.aborted) {
+				request.destroy();
+				return;
+			}
+			const text = value && typeof value === "object" && typeof value[RAW_JSON] === "string" ? value[RAW_JSON] : JSON.stringify(value);
+			const payload = Buffer.from(text, "utf8");
+			const hasDeclaredBody =
+				(request.headers["content-length"] !== undefined && request.headers["content-length"] !== "0") ||
+				request.headers["transfer-encoding"] !== undefined;
+			const closeUnread = hasDeclaredBody && !request.complete;
+			response.writeHead(status, {
+				"content-type": "application/json",
+				"content-length": payload.length,
+				"cache-control": "no-store",
+				[QORPERA_TRACE_ID_HEADER]: trace.traceId,
+				[SERVER_TIMING_HEADER]: `data_gw;dur=${durationMs}`,
+				...(closeUnread ? { connection: "close" } : {}),
+			});
+			if (closeUnread) response.end(payload, () => request.destroy());
+			else response.end(payload);
 		});
-		if (closeUnread) response.end(payload, () => request.destroy());
-		else response.end(payload);
 	};
 }
 

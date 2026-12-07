@@ -20,6 +20,7 @@ export interface PostgrestRpcResult<T = unknown> {
 
 export interface PostgrestRpcPromise<T = unknown> extends PromiseLike<PostgrestRpcResult<T>> {
 	abortSignal(signal: AbortSignal): PostgrestRpcPromise<T>;
+	traceparent(header: string): PostgrestRpcPromise<T>;
 }
 
 export interface PostgrestAuthUserResult {
@@ -78,6 +79,7 @@ export function createPostgrestClient(
 		name: string,
 		args: Record<string, unknown> | undefined,
 		parentSignal?: AbortSignal,
+		traceparentHeader?: string,
 	): Promise<PostgrestRpcResult<T>> {
 		return withTimeoutScope(
 			timeoutMs,
@@ -86,7 +88,7 @@ export function createPostgrestClient(
 				try {
 					response = await fetcher(`${base}/rest/v1/rpc/${encodeURIComponent(name)}`, {
 						method: "POST",
-						headers: rpcHeaders,
+						headers: traceparentHeader ? { ...rpcHeaders, traceparent: traceparentHeader } : rpcHeaders,
 						body: JSON.stringify(args ?? {}),
 						redirect: "error",
 						signal,
@@ -142,14 +144,19 @@ export function createPostgrestClient(
 	return {
 		rpc<T = unknown>(name: string, args?: Record<string, unknown>): PostgrestRpcPromise<T> {
 			let attachedSignal: AbortSignal | undefined;
+			let attachedTraceparent: string | undefined;
 			let started: Promise<PostgrestRpcResult<T>> | undefined;
 			const run = (): Promise<PostgrestRpcResult<T>> => {
-				started ??= executeRpc<T>(name, args, attachedSignal);
+				started ??= executeRpc<T>(name, args, attachedSignal, attachedTraceparent);
 				return started;
 			};
 			const builder: PostgrestRpcPromise<T> = {
 				abortSignal(signal: AbortSignal) {
 					attachedSignal = signal;
+					return builder;
+				},
+				traceparent(header: string) {
+					attachedTraceparent = header;
 					return builder;
 				},
 				then(onFulfilled, onRejected) {

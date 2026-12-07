@@ -1,5 +1,6 @@
 import { DEFAULT_RPC_TIMEOUT_MS, jsonResponse, preferredServiceKey, sha256HexSync, withAbortSignal } from "../_shared/http-guards.ts";
 import { getCachedPostgrestClient } from "../_shared/postgrest-rpc.ts";
+import { formatTraceparent, tracedEdgeHandler, withTraceparent } from "../_shared/trace.ts";
 import {
 	parseRunnerBearer,
 	readRunnerControlRequest,
@@ -10,7 +11,8 @@ import {
 	type RunnerControlRequest,
 } from "./runner-control.ts";
 
-Deno.serve(async (request) => {
+Deno.serve(tracedEdgeHandler("runner_control", async (request, trace) => {
+	const traceparent = formatTraceparent(trace);
 	if (request.method !== "POST") return jsonResponse({ error: "Method not allowed" }, 405);
 	const supabaseUrl = Deno.env.get("SUPABASE_URL");
 	const serviceKey = preferredServiceKey((name) => Deno.env.get(name));
@@ -96,7 +98,7 @@ Deno.serve(async (request) => {
 	}
 	try {
 		const { data, error } = await withAbortSignal(
-			client.rpc(runnerControlRpcName(action.action), args),
+			withTraceparent(client.rpc(runnerControlRpcName(action.action), args), traceparent),
 			request.signal,
 		);
 		if (error) {
@@ -108,4 +110,4 @@ Deno.serve(async (request) => {
 	} catch {
 		return jsonResponse({ error: "Runner control is unavailable" }, 503);
 	}
-});
+}));

@@ -1,6 +1,7 @@
 import { withTimeoutScope } from "../_shared/abort-timeout.ts";
 import { configuredSecretKeys, jsonResponse, readBoundedJson, withAbortSignal } from "../_shared/http-guards.ts";
 import { getCachedPostgrestClient } from "../_shared/postgrest-rpc.ts";
+import { formatTraceparent, TRACEPARENT_HEADER, tracedEdgeHandler } from "../_shared/trace.ts";
 import {
 	createRoutedArtifactGcStorageProvider,
 	parseAuthorizedArtifactGcWorkerObjects,
@@ -46,7 +47,8 @@ function configuration(request: Request): { supabaseUrl: string; secretKey: stri
 	return { supabaseUrl, secretKey: resolved.serviceKey };
 }
 
-Deno.serve(async (request) => {
+Deno.serve(tracedEdgeHandler("artifact_gc", async (request, trace) => {
+	const traceparent = formatTraceparent(trace);
 	if (request.method !== "POST") return jsonResponse({ error: "Method not allowed" }, 405);
 	const config = configuration(request);
 	if (config instanceof Response) return config;
@@ -168,6 +170,7 @@ Deno.serve(async (request) => {
 												headers: {
 													authorization: `Bearer ${gatewayControlToken}`,
 													"x-qorpera-gc-lease-id": object.leaseId,
+													[TRACEPARENT_HEADER]: traceparent,
 												},
 												redirect: "error",
 												signal,
@@ -260,6 +263,7 @@ Deno.serve(async (request) => {
 								authorization: `Bearer ${gatewayControlToken}`,
 								"x-qorpera-deletion-authorization-id": input.authorizationId,
 								"x-qorpera-object-bytes": String(input.bytes),
+								[TRACEPARENT_HEADER]: traceparent,
 							},
 							redirect: "error",
 							signal,
@@ -340,6 +344,7 @@ Deno.serve(async (request) => {
 									authorization: `Bearer ${gatewayControlToken}`,
 									"x-qorpera-gc-lease-id": gcLeaseId,
 									"x-qorpera-object-bytes": String(object.bytes),
+									[TRACEPARENT_HEADER]: traceparent,
 								},
 								redirect: "error",
 								signal,
@@ -424,4 +429,4 @@ Deno.serve(async (request) => {
 		},
 		request.signal,
 	);
-});
+}));

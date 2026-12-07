@@ -26,6 +26,7 @@ import {
 	RoutineWakeAdmissionErrors,
 } from "./orchestrator-folder-reconcilers.ts";
 import { CloudRoutineScheduleReconciler } from "./orchestrator-schedule.ts";
+import { withOrchestratorSpan } from "./trace-context.ts";
 
 export {
 	type AdvanceCloudRoutineNextDueInput,
@@ -330,6 +331,23 @@ export class CloudRunnerOrchestrator {
 		initialClaim: CloudRunnerOrchestrationClaim,
 		signal?: AbortSignal,
 	): Promise<CloudRunnerOrchestratorResult> {
+		return withOrchestratorSpan(
+			{
+				name: "dispatch_claim",
+				stage: "validate",
+				attributes: { runId: initialClaim.work.runId, jobId: initialClaim.work.jobId },
+			},
+			async (traceSpan) => {
+				return this.#dispatchClaimInner(initialClaim, traceSpan, signal);
+			},
+		);
+	}
+
+	async #dispatchClaimInner(
+		initialClaim: CloudRunnerOrchestrationClaim,
+		traceSpan: { setStage(stage: string): void },
+		signal?: AbortSignal,
+	): Promise<CloudRunnerOrchestratorResult> {
 		let claim = initialClaim;
 		if (claim.orchestratorId !== this.#orchestratorId) {
 			throw new Error("Control plane returned another orchestrator's claim");
@@ -386,6 +404,7 @@ export class CloudRunnerOrchestrator {
 		let capabilitySha256: string;
 		let assignment: CloudRunnerAssignment;
 		try {
+			traceSpan.setStage("acquire");
 			const acquisition = this.#providerAdapter.acquire(claim.work, claimLeaseController.signal);
 			try {
 				runner = await Promise.race([acquisition, renewalFailure]);
@@ -424,6 +443,7 @@ export class CloudRunnerOrchestrator {
 			}
 			capability = this.#createCapability();
 			capabilitySha256 = cloudRunnerAssignmentCapabilitySha256(capability);
+			traceSpan.setStage("assign");
 			let renewalFailedBeforeAssign = false;
 			let renewalFailedDuringAssign = false;
 			try {
@@ -511,6 +531,7 @@ export class CloudRunnerOrchestrator {
 			throw new Error("Control plane returned an inconsistent runner assignment");
 		}
 		try {
+			traceSpan.setStage("deliver");
 			const delivery = { assignment, capability, work: claim.work };
 			if (signal) await this.#providerAdapter.deliver(runner, delivery, signal);
 			else await this.#providerAdapter.deliver(runner, delivery);

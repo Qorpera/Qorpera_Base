@@ -1,5 +1,6 @@
 import { configuredSecretKeys, preferredServiceKey } from "../_shared/http-guards.ts";
 import { getCachedPostgrestClient, type PostgrestClient } from "../_shared/postgrest-rpc.ts";
+import { tracedEdgeHandler } from "../_shared/trace.ts";
 import {
 	handleMailOutbox,
 	type MailOutboxStore,
@@ -106,13 +107,15 @@ function store(secretKey: string): MailOutboxStore {
 	};
 }
 
-Deno.serve((request) =>
-	handleMailOutbox(request, {
-		keys: configuredSecretKeys((name) => Deno.env.get(name)),
-		store,
-		objects: (secretKey) =>
-			gatewayObjects ??
-			new StorageObjectReader(supabaseUrl, preferredServiceKey((name) => Deno.env.get(name)) ?? secretKey),
-		sender,
-	}),
+Deno.serve(
+	tracedEdgeHandler("mail_outbox", (request) =>
+		handleMailOutbox(request, {
+			keys: configuredSecretKeys((name) => Deno.env.get(name)),
+			store,
+			objects: (secretKey) =>
+				gatewayObjects ??
+				new StorageObjectReader(supabaseUrl, preferredServiceKey((name) => Deno.env.get(name)) ?? secretKey),
+			sender,
+		}),
+	),
 );

@@ -1,4 +1,5 @@
 import { preferredServiceKey } from "../_shared/http-guards.ts";
+import { tracedEdgeHandler } from "../_shared/trace.ts";
 import { DEFAULT_SITES_ORIGIN, handleSiteServe, PostgrestSiteStore, webOrigins } from "./site-serve.ts";
 
 function required(name: string): string {
@@ -25,4 +26,4 @@ const origin = sitesOrigin();
 const store = new PostgrestSiteStore(required("SUPABASE_URL"), serviceKey());
 const web = webOrigins(Deno.env.get("QORPERA_WEB_ORIGINS"));
 
-Deno.serve((request) => handleSiteServe(request, { origin, store, webOrigins: web }));
+Deno.serve(tracedEdgeHandler("site_serve", (request) => handleSiteServe(request, { origin, store, webOrigins: web })));

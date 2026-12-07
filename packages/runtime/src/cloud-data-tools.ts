@@ -1,4 +1,5 @@
 import { Agent as HttpsAgent, request as httpsRequest } from "node:https";
+import { outboundTraceHeaders } from "@qorpera/cloud-client/node/trace-context";
 import { type JsonValue, parseRecord } from "@qorpera/contracts";
 import { withAbortScopes } from "./abort-scope.ts";
 import type {
@@ -921,6 +922,7 @@ export function httpsCompanyDataDoor(options: {
 									authorization: `Bearer ${options.token}`,
 									"content-type": "application/json",
 									"content-length": String(text.byteLength),
+									...outboundTraceHeaders(),
 								},
 								agent,
 							},

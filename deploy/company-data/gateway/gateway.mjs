@@ -11,6 +11,7 @@ import {
 	relayClusterBroadcast,
 	serve,
 	serveRuns,
+	snapshotDataTraces,
 } from "./http-server.mjs";
 import {
 	companyDatabase,
@@ -6011,6 +6012,12 @@ export class Gateway {
 				return { unregistered: this.unregisterDataTrigger(triggerId, environmentId), id: triggerId };
 			}
 			refuse(405, "Use GET, POST or DELETE");
+		}
+		if (pathname === "/v1/admin/traces") {
+			if (!this.#adminToken) refuse(404, "Not a call the data gateway answers");
+			if (!bearerIs(headers.authorization, this.#adminToken)) refuse(401, "Not allowed");
+			if (method !== "GET") refuse(405, "Use GET");
+			return snapshotDataTraces();
 		}
 		const adminRoute = /^\/v1\/admin\/company-data\/([^/]+)\/(drop-database|drop-company)$/.exec(pathname);
 		if (adminRoute) {
