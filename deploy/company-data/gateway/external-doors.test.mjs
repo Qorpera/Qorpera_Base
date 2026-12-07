@@ -2631,6 +2631,13 @@ describe("external doors, direct logins, hooks, and live triggers against Postgr
 			for (const r of afterReap) {
 				assert.equal(r.status, 404, `workers must return 404 after primary drop broadcast, got ${r.status}: ${JSON.stringify(r.value)}`);
 			}
+			// WHY: Stop the cluster child before testing reaper-disabled gateways so its periodic reaper cannot drop ipcSchema mid-test.
+			if (child && child.exitCode === null) {
+				const exited = new Promise((resolve) => child.once("exit", resolve));
+				child.kill("SIGTERM");
+				await Promise.race([exited, new Promise((r) => setTimeout(r, 5_000))]);
+				if (child.exitCode === null) child.kill("SIGKILL");
+			}
 
 			const ipcPlatform = {
 				async memberReads(_tok, _env, paths) {
