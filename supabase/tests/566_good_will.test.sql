@@ -225,6 +225,10 @@ $$;
 do $$
 declare v_month public.qorpera_good_will_months; v_tick jsonb;
 begin
+	update public.qorpera_good_will_months set status = 'open', sorting_since = null
+	where profile_id = '92400000-0000-4000-8000-000000000010' and month = '2026-11-01';
+	delete from public.qorpera_good_will_months
+	where profile_id = '92400000-0000-4000-8000-000000000010' and month > '2026-11-01';
 	v_tick := public.qorpera_good_will_tick('2026-12-01');
 	perform pg_temp.base_assert((v_tick ->> 'failed')::integer = 0, 'the tick: ' || v_tick::text);
 	perform pg_temp.base_assert((pg_temp.gw_month('2026-11-01')).status = 'sorting', 'November is sorting');

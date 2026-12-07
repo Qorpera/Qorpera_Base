@@ -892,7 +892,10 @@ export class Gateway {
 			return { state, needsDeallocate: false };
 		}
 		if (state.epoch !== epoch) {
-			if (state.names.size > 0) state.pendingDeallocate = true;
+			const hasParsed =
+				state.names.size > 0 ||
+				Boolean(client.connection?.parsedStatements && Object.keys(client.connection.parsedStatements).length > 0);
+			if (hasParsed) state.pendingDeallocate = true;
 			state.epoch = epoch;
 			state.names.clear();
 		}
@@ -902,7 +905,7 @@ export class Gateway {
 	#preparedName(client, database, schema, key) {
 		const { state } = this.#preparedState(client, database, schema);
 		const suffix = key.length <= 40 && /^[A-Za-z0-9_]+$/.test(key) ? key : sha256(key).slice(0, 20);
-		const name = `qp_${state.deallocGen}_${suffix}`;
+		const name = `qp_${state.epoch}_${state.deallocGen}_${suffix}`;
 		if (state.names.has(name)) return name;
 		if (state.names.size >= 64) return undefined;
 		state.names.add(name);
@@ -1471,6 +1474,7 @@ export class Gateway {
 				if (spec.name) {
 					const parsedStatements = client.connection?.parsedStatements;
 					const parsedOnServer = Boolean(parsedStatements && Object.hasOwn(parsedStatements, spec.name));
+					if (error?.code === "0A000" || error?.code === "26000") prepState.pendingDeallocate = true;
 					if (
 						(!existedBefore.has(spec.name) && !parsedOnServer) ||
 						error?.code === "0A000" ||
@@ -1779,6 +1783,7 @@ export class Gateway {
 					if (prepName) {
 						const parsedStatements = client.connection?.parsedStatements;
 						const parsedOnServer = Boolean(parsedStatements && Object.hasOwn(parsedStatements, prepName));
+						if (error?.code === "0A000" || error?.code === "26000") prepState.pendingDeallocate = true;
 						if (
 							(!existedBefore.has(prepName) && !parsedOnServer) ||
 							error?.code === "0A000" ||
@@ -3027,24 +3032,46 @@ export class Gateway {
 			try {
 				await admin.query("select pg_advisory_lock(hashtext('qorpera_data.company'), hashtext($1))", [database]);
 				try {
-					const exists = await admin.query("select 1 from pg_database where datname = $1", [database]);
-					if (exists.rowCount === 0) {
-						try {
-							await admin.query(`create database ${quoted(database)} template qorpera_company_template connection limit ${COMPANY_CONNECTIONS}`);
-						} catch (error) {
-							if (error.code !== "42P04") throw error;
-						}
-					}
-					await this.#onProvision(database, "created");
-					await admin.query(
-						`alter database ${quoted(database)} connection limit ${COMPANY_CONNECTIONS}; ` +
-							`alter database ${quoted(database)} set temp_file_limit = '256MB'; alter database ${quoted(database)} set work_mem = '16MB'; ` +
-							`alter database ${quoted(database)} set max_parallel_workers_per_gather = 0; ` +
-							LOG_SETTINGS.map(([name, value]) => `alter database ${quoted(database)} set ${name} = '${value}'`).join("; "),
+					const exists = await admin.query(
+						"select d.datconnlimit = $2 as conn_ok, " +
+							"pg_catalog.has_database_privilege('qorpera_data_keeper', d.oid, 'CONNECT') as keeper_ok, " +
+							"pg_catalog.has_database_privilege('qorpera_data_watch', d.oid, 'CONNECT') as watch_ok, " +
+							"not pg_catalog.has_database_privilege('public', d.oid, 'CONNECT') as public_revoked, " +
+							"coalesce((select s.setconfig @> $3::text[] from pg_catalog.pg_db_role_setting s where s.setdatabase = d.oid and s.setrole = 0), false) as settings_ok " +
+							"from pg_catalog.pg_database d where d.datname = $1",
+						[
+							database,
+							COMPANY_CONNECTIONS,
+							[
+								"temp_file_limit=256MB",
+								"work_mem=16MB",
+								"max_parallel_workers_per_gather=0",
+								...LOG_SETTINGS.map(([k, v]) => `${k}=${v}`),
+							],
+						],
 					);
-					await admin.query(`revoke all on database ${quoted(database)} from public`);
-					await this.#onProvision(database, "revoked");
-					await admin.query(`grant connect on database ${quoted(database)} to qorpera_data_keeper, qorpera_data_watch`);
+					const row = exists.rows[0];
+					const alreadyProvisioned =
+						row !== undefined && row.conn_ok && row.keeper_ok && row.watch_ok && row.public_revoked && row.settings_ok;
+					if (!alreadyProvisioned) {
+						if (exists.rowCount === 0) {
+							try {
+								await admin.query(`create database ${quoted(database)} template qorpera_company_template connection limit ${COMPANY_CONNECTIONS}`);
+							} catch (error) {
+								if (error.code !== "42P04") throw error;
+							}
+						}
+						await this.#onProvision(database, "created");
+						await admin.query(
+							`alter database ${quoted(database)} connection limit ${COMPANY_CONNECTIONS}; ` +
+								`alter database ${quoted(database)} set temp_file_limit = '256MB'; alter database ${quoted(database)} set work_mem = '16MB'; ` +
+								`alter database ${quoted(database)} set max_parallel_workers_per_gather = 0; ` +
+								LOG_SETTINGS.map(([name, value]) => `alter database ${quoted(database)} set ${name} = '${value}'`).join("; "),
+						);
+						await admin.query(`revoke all on database ${quoted(database)} from public`);
+						await this.#onProvision(database, "revoked");
+						await admin.query(`grant connect on database ${quoted(database)} to qorpera_data_keeper, qorpera_data_watch`);
+					}
 					const ready = await this.#pool(database, "qorpera_data_keeper").query(
 						"select 1 from pg_catalog.pg_namespace where nspname = 'qorpera_data'",
 					);
@@ -3083,12 +3110,7 @@ export class Gateway {
 					const options = `login noinherit connection limit ${limit} password '${this.#password(roleName)}'`;
 					await client.query(has.rowCount === 0 ? `create role ${role} ${options}` : `alter role ${role} ${options}`);
 				}
-				const readTimeoutMs = Math.max(1, Math.floor(this.#limits.questionMs));
-				await client.query(
-					`alter role ${read} set default_transaction_read_only = on; ` +
-						`alter role ${read} set statement_timeout = ${readTimeoutMs}; ` +
-						`grant connect on database ${quoted(database)} to ${owner}, ${write}, ${read}`,
-				);
+				await client.query(`grant connect on database ${quoted(database)} to ${owner}, ${write}, ${read}`);
 				const schema = quoted(name);
 				await client.query(`create schema if not exists ${schema} authorization ${owner}`);
 				await client.query(`grant usage on schema ${schema} to ${write}, ${read}`);
@@ -5164,11 +5186,8 @@ export class Gateway {
 					await admin.query(`create role ${quoted(roleName)} ${options}`);
 				}
 				const [ownerQ, writeQ, readQ, schemaQ] = [ownerRole, writeRole, readRole, testSchema].map(quoted);
-				const readTimeoutMs = Math.max(1, Math.floor(this.#limits.questionMs));
 				await admin.query(
-					`alter role ${readQ} set default_transaction_read_only = on; ` +
-						`alter role ${readQ} set statement_timeout = ${readTimeoutMs}; ` +
-						`grant connect on database ${quoted(database)} to ${ownerQ}, ${writeQ}, ${readQ}; ` +
+					`grant connect on database ${quoted(database)} to ${ownerQ}, ${writeQ}, ${readQ}; ` +
 						`create schema ${schemaQ} authorization ${ownerQ}; ` +
 						`grant usage on schema ${schemaQ} to ${writeQ}, ${readQ}; ` +
 						`alter default privileges for role ${ownerQ} in schema ${schemaQ} grant select on tables to ${writeQ}, ${readQ}; ` +

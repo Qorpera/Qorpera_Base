@@ -80,7 +80,16 @@ async function place(options: { start?: boolean } = {}) {
 		signal: new AbortController().signal,
 	};
 	const repo = join(companyRoot, "code/qorpera/example/repo.git");
-	const env = { PATH: "/usr/bin:/bin", HOME: root, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
+	const env = {
+		PATH: "/usr/bin:/bin",
+		HOME: root,
+		GIT_CONFIG_NOSYSTEM: "1",
+		GIT_CONFIG_GLOBAL: "/dev/null",
+		GIT_AUTHOR_NAME: "Test",
+		GIT_AUTHOR_EMAIL: "test@example.invalid",
+		GIT_COMMITTER_NAME: "Test",
+		GIT_COMMITTER_EMAIL: "test@example.invalid",
+	};
 	const git = async (cwd: string, args: readonly string[], more: Record<string, string> = {}) =>
 		(await exec(GIT, args, { cwd, env: { ...env, ...more }, maxBuffer: 64 * MiB })).stdout.trim();
 	/** git on repo.git, as the test's own hand. */

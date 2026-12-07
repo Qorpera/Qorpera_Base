@@ -572,7 +572,7 @@ impl TrigramBuilder {
 		if self.utf8_tail_len > 0 {
 			let tail_len = self.utf8_tail_len as usize;
 			let lead = self.utf8_tail[0];
-			let expected = if lead >= 0xf0 {
+			let expected: usize = if lead >= 0xf0 {
 				4
 			} else if lead >= 0xe0 {
 				3

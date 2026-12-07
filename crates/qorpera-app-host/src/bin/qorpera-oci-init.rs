@@ -735,12 +735,10 @@ mod linux_net {
                         let next = renew_dhcp_lease("eth0", mac, &lease)
                             .or_else(|| obtain_dhcp_lease("eth0", mac));
                         if let Some(renewed) = next {
-                            let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+                            let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0);
                             if fd >= 0 {
                                 apply_lease(fd, "eth0", &renewed, Some(&lease));
-                                unsafe {
-                                    libc::close(fd);
-                                }
+                                libc::close(fd);
                             }
                             lease = renewed;
                             failed_attempts = 0;

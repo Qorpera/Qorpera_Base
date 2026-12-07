@@ -745,7 +745,8 @@ mod tests {
         );
 
         let v6_peer = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 2, 3, 4, 5, 6));
-        let direct = extract_client_ip_parts(&HeaderMap::new(), v6_peer, &[]);
+        let empty_headers = HeaderMap::new();
+        let direct = extract_client_ip_parts(&empty_headers, v6_peer, &[]);
         assert_eq!(direct.raw.as_ref(), "2001:db8:1:2:3:4:5:6");
         assert_eq!(direct.bucket.as_ref(), "2001:db8:1:2::/64");
 

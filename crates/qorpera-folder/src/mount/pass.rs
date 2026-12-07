@@ -91,7 +91,7 @@ impl Shared {
 		};
 		let left_alone = |record: &Record, there: bool| !there && unused(record, now, records::TOUCH_AFTER);
 		for entry in found.iter().filter(|e| !e.top && e.record.as_ref().is_some_and(|r| left_alone(r, false))) {
-			if self.remove(local, entry, None, left_alone) {
+			if self.remove(local, entry, false, left_alone) {
 				removed.left += 1;
 			}
 		}
@@ -103,14 +103,12 @@ impl Shared {
 			if !entries.iter().any(|e| e.record.as_ref().map_or(shared.is_none(), mine)) {
 				continue;
 			}
-			// WHY: Snapshot folder/cache generations before the unlocked list RPC so remove() never runs RPCs under locks.
-			let before = DirState::capture(local, dir);
 			if !found_gone(&self.link.list(dir)) {
 				continue;
 			}
 			let old = |record: &Record, there: bool| there && mine(record);
 			for entry in entries {
-				if self.remove(local, entry, Some(&before), old) {
+				if self.remove(local, entry, true, old) {
 					removed.gone += 1;
 				}
 			}
@@ -120,7 +118,7 @@ impl Shared {
 			let old = |record: &Record, there: bool| {
 				there && by_name(record) && (mine(record) || left(record)) && unused(record, now, records::UNUSED)
 			};
-			if entry.top && entry.record.as_ref().is_some_and(|r| old(r, true)) && self.remove(local, entry, None, old) {
+			if entry.top && entry.record.as_ref().is_some_and(|r| old(r, true)) && self.remove(local, entry, false, old) {
 				removed.unused += 1;
 			}
 		}
@@ -135,7 +133,7 @@ impl Shared {
 						break;
 					}
 					let old = |record: &Record, there: bool| there && by_name(record);
-					if self.remove(local, entry, None, old) {
+					if self.remove(local, entry, false, old) {
 						removed.room += 1;
 					}
 				}
@@ -162,10 +160,20 @@ impl Shared {
 		&self,
 		local: &Local,
 		entry: &Recorded,
-		gone_check: Option<&DirState>,
+		listed: bool,
 		old: impl Fn(&Record, bool) -> bool,
 	) -> bool {
 		let (dir, name) = (entry.dir.as_str(), entry.name.as_str());
+		// WHY: Re-confirm folder absence outside locks and check DirState once locked so RPCs never stall FUSE ops.
+		let before = if listed {
+			let snapshot = DirState::capture(local, dir);
+			if !found_gone(&self.link.list(dir)) {
+				return false;
+			}
+			Some(snapshot)
+		} else {
+			None
+		};
 		let gone = {
 			let _moving = local.moving.lock().unwrap();
 			let folders = local.folders.lock().unwrap();
@@ -189,7 +197,7 @@ impl Shared {
 			if entry.top && (!settled(local, dir) || local.whole(dir)) {
 				return false;
 			}
-			if let Some(before) = gone_check {
+			if let Some(before) = before {
 				if !before.unchanged(local, dir, *folders) {
 					return false;
 				}

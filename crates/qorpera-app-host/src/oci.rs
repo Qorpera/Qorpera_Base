@@ -67,6 +67,7 @@ pub struct OciImportLocks {
     gc_worker_active: AtomicBool,
 }
 
+#[derive(Debug)]
 pub struct OciFingerprintPin {
     fingerprint: String,
     pinned: Arc<Mutex<HashMap<String, usize>>>,
