@@ -51,7 +51,7 @@ from (
 export function computeMigrationsDigest(repository = root) {
 	const migrationsDir = join(repository, "supabase", "migrations");
 	const files = readdirSync(migrationsDir)
-		.filter((name) => /^\d+.*\.sql$/.test(name))
+		.filter((name) => /^\d+.*\.sql$/.test(name) && !/^\d+_runtime_bundle_activation_v\d+\.sql$/.test(name))
 		.sort();
 	const hash = createHash("sha256");
 	hash.update("qorpera.rpc-catalog-migrations/v1\n");

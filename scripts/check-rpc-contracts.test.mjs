@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import {
 	checkAllContracts,
@@ -8,7 +11,7 @@ import {
 	extractSqlFunctions,
 	validateRpcCallAgainstCatalog,
 } from "./check-rpc-contracts.mjs";
-import { buildRpcCatalogData, renderRpcCatalogModule } from "./generate-rpc-contracts.mjs";
+import { buildRpcCatalogData, computeMigrationsDigest, renderRpcCatalogModule } from "./generate-rpc-contracts.mjs";
 
 test("extractRpcCallsFromSource captures direct, scoped, and edge-switch RPC calls", () => {
 	const src = `
@@ -138,4 +141,20 @@ test("live repository passes all RPC, company-data SQL, and edge action contract
 	assert.equal(all.ok, true, all.errors.join("\n"));
 	assert.ok(all.liveRpcs >= 2500);
 	assert.ok(all.callsChecked >= 300);
+});
+
+test("computeMigrationsDigest excludes runtime bundle activation migrations", () => {
+	const dir = mkdtempSync(join(tmpdir(), "qorpera-rpc-digest-"));
+	try {
+		const migDir = join(dir, "supabase", "migrations");
+		mkdirSync(migDir, { recursive: true });
+		writeFileSync(join(migDir, "20260101000000_init.sql"), "select 1;\n");
+		const before = computeMigrationsDigest(dir);
+		assert.equal(before.migrationCount, 1);
+		writeFileSync(join(migDir, "20260929030499_runtime_bundle_activation_v304.sql"), "select 2;\n");
+		const after = computeMigrationsDigest(dir);
+		assert.deepEqual(after, before);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
