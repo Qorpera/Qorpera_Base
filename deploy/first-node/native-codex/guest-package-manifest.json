@@ -102,8 +102,8 @@
     },
     {
       "file": "qorpera-ephemeral-runner.mjs",
-      "bytes": 125174,
-      "sha256": "e7c62ae72ba174324927fa760c588c200f5a4fbea20f4e47d9083a79f6d16085"
+      "bytes": 133839,
+      "sha256": "7390c0f895777f765563b474576b03c08ea4e975435aba137072eae5a9cb44ac"
     },
     {
       "file": "qorpera-ephemeral-runner.service",
@@ -112,13 +112,13 @@
     },
     {
       "file": "qorpera-identity-recovery-restore.mjs",
-      "bytes": 23913,
-      "sha256": "8f36a9a265323f1c48b57d39d82c5e171e00f3ebef803c36dc18de0c1a600c3d"
+      "bytes": 24157,
+      "sha256": "7141128a2e300953eba97ebd950543e49de832a6f0ef9437d11ce006231962df"
     },
     {
       "file": "qorpera-lxd-native-login-bootstrap.mjs",
-      "bytes": 47207,
-      "sha256": "0c629541cb95446a5b42f11e2be73834889ac4aabde853f95590e834ed85b4c1"
+      "bytes": 48047,
+      "sha256": "a99fbd98ea9f2e409304f8aaddda7a81c7720e981f5a4806c6e601c7421949ad"
     },
     {
       "file": "qorpera-lxd-native-login-bootstrap.service",
@@ -127,8 +127,8 @@
     },
     {
       "file": "qorpera-lxd-runner-bootstrap.mjs",
-      "bytes": 66692,
-      "sha256": "46b04610b8fdda7c337f441e73107e31ddc1a2bab00cc054f6241f3b56e93b84"
+      "bytes": 67532,
+      "sha256": "849b3bb7394403fed357eb54ea5f65ea6390494d1f924deab782ceb3aa269211"
     },
     {
       "file": "qorpera-lxd-runner-bootstrap.service",
@@ -152,8 +152,8 @@
     },
     {
       "file": "qorpera-native-provider-host.mjs",
-      "bytes": 5008840,
-      "sha256": "8505440f49f83de6d8095f6e378815fa84606a9f1bbc3f22cd8b94ccab758080"
+      "bytes": 5095651,
+      "sha256": "4761c100625ad758d6a427abf62c14c926a745ea7dfc1ff5b146d74f251244b6"
     },
     {
       "file": "qorpera-native-provider-host.service",
