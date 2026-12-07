@@ -1158,6 +1158,7 @@ async fn reaper_fails_closed_on_activity_error_and_already_running_wake_blocks_s
 
 struct ControlledDriver {
     running: Arc<Mutex<HashMap<String, (u16, tokio::task::JoinHandle<()>)>>>,
+    reserved_listeners: Arc<Mutex<HashMap<u16, std::net::TcpListener>>>,
     frozen: Arc<Mutex<HashSet<String>>>,
     forced_port_by_dep: Arc<Mutex<HashMap<String, u16>>>,
     freeze_entered: Arc<Notify>,
@@ -1173,6 +1174,7 @@ impl ControlledDriver {
     fn new() -> Self {
         Self {
             running: Arc::new(Mutex::new(HashMap::new())),
+            reserved_listeners: Arc::new(Mutex::new(HashMap::new())),
             frozen: Arc::new(Mutex::new(HashSet::new())),
             forced_port_by_dep: Arc::new(Mutex::new(HashMap::new())),
             freeze_entered: Arc::new(Notify::new()),
@@ -1185,10 +1187,21 @@ impl ControlledDriver {
         }
     }
 
-    async fn spawn_health_listener(port: u16) -> Result<tokio::task::JoinHandle<()>, String> {
-        let listener = TcpListener::bind(("127.0.0.1", port))
-            .await
-            .map_err(|e| format!("bind_{port}: {e}"))?;
+    async fn spawn_health_listener(
+        port: u16,
+        reserved: Option<std::net::TcpListener>,
+    ) -> Result<tokio::task::JoinHandle<()>, String> {
+        let listener = match reserved {
+            Some(std_listener) => {
+                std_listener
+                    .set_nonblocking(true)
+                    .map_err(|e| format!("bind_{port}: {e}"))?;
+                TcpListener::from_std(std_listener).map_err(|e| format!("bind_{port}: {e}"))?
+            }
+            None => TcpListener::bind(("127.0.0.1", port))
+                .await
+                .map_err(|e| format!("bind_{port}: {e}"))?,
+        };
         Ok(tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
@@ -1209,7 +1222,9 @@ impl ControlledDriver {
 impl AppRuntimeDriver for ControlledDriver {
     fn allocate_port(&self) -> Result<u16, String> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
-        Ok(listener.local_addr().map_err(|e| e.to_string())?.port())
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        self.reserved_listeners.lock().unwrap().insert(port, listener);
+        Ok(port)
     }
 
     fn start(
@@ -1218,13 +1233,15 @@ impl AppRuntimeDriver for ControlledDriver {
         _logs: Arc<LogRingBuffer>,
     ) -> BoxFuture<'_, Result<AppInstanceHandle, String>> {
         let running = Arc::clone(&self.running);
+        let reserved_listeners = Arc::clone(&self.reserved_listeners);
         let frozen = Arc::clone(&self.frozen);
         let forced = Arc::clone(&self.forced_port_by_dep);
         Box::pin(async move {
             let forced_port = forced.lock().unwrap().remove(&spec.deployment_id);
             let port = forced_port.unwrap_or(spec.port);
             if forced_port.is_none() {
-                let handle = Self::spawn_health_listener(port).await?;
+                let reserved = reserved_listeners.lock().unwrap().remove(&port);
+                let handle = Self::spawn_health_listener(port, reserved).await?;
                 if let Some((_, old)) = running.lock().unwrap().insert(spec.deployment_id.clone(), (port, handle)) {
                     old.abort();
                 }
