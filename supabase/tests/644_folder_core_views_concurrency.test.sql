@@ -622,7 +622,8 @@ $$;
 create function pg_temp.past_anchor(p_waiter text) returns boolean language sql as $$
 	select exists (select 1 from pg_locks where pid = current_setting('qorpera_test.pid_' || p_waiter)::integer and granted
 			and locktype = 'relation' and relation = 'public.qorpera_runtime_office_shell_commands'::regclass and mode = 'RowShareLock')
-		and not exists (select 1 from pg_locks where pid = current_setting('qorpera_test.pid_' || p_waiter)::integer and locktype = 'tuple')
+		and not exists (select 1 from pg_locks where pid = current_setting('qorpera_test.pid_' || p_waiter)::integer
+			and locktype = 'tuple' and relation <> 'public.qorpera_folder_clocks'::regclass)
 $$;
 select pg_temp.hold(current_setting('qorpera_test.run_one')::jsonb);
 select pg_temp.open_command(name) from unnest(array['cmd1','cmd2','cmd3']) name;

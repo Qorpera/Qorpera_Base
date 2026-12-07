@@ -9,10 +9,10 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1249,
-	lastMigration: "20260930941000_runtime_node_inventory_web_apps.sql",
-	migrationsSha256: "b30b609b6082f9f568452bf8d0b525c86b1bf1cda0bcf27f924dbcdd76a52e75",
-	rpcCount: 3027,
+	migrationCount: 1250,
+	lastMigration: "20260930963000_folder_core_multixact_and_hot_path_perf.sql",
+	migrationsSha256: "95fc7bc93f876b5df788bbd6d1629038611c89f0d5b0de271365d18d0a239f32",
+	rpcCount: 3029,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -1064,6 +1064,8 @@ export const RPC_CATALOG = {
 	qorpera_folder_cancel_agent_worker: { overloads: [{ r: ["p_binding","p_request"], o: [] }], roles: ["service_role"] },
 	qorpera_folder_change_set_sha256: { overloads: [{ r: ["p_units"], o: [] }], roles: ["service_role"] },
 	qorpera_folder_claim_object_gc: { overloads: [{ r: ["p_limit","p_lease"], o: [] }], roles: ["service_role"] },
+	qorpera_folder_clocks_delete_root: { overloads: [{ r: [], o: [] }], roles: [] },
+	qorpera_folder_clocks_ensure_root: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_folder_close_proposal: { overloads: [{ r: ["p_binding","p_request"], o: [] }], roles: ["service_role"] },
 	qorpera_folder_code_claim_overlaps: { overloads: [{ r: ["p_binding","p_request"], o: [] }], roles: ["service_role"] },
 	qorpera_folder_code_github_sync: { overloads: [{ r: ["p_binding","p_request"], o: [] }], roles: ["service_role"] },
